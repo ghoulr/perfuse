@@ -840,15 +840,17 @@ __global__ void ple_dequant_kernel(
 }
 
 // Fused norm_key + norm_query + signed-sqrt gate * value + norm_conv.
+// key_raw and normed_conv_out may alias because every thread finishes reading
+// key_raw before the barriers preceding normed_conv_out stores.
 __global__ void ple_norm_gate_kernel(
     const float* __restrict__ streams,     // [T, HC, H]
-    const fp16* __restrict__ key_raw,      // [T, HC, H]
+    const fp16* key_raw,                   // [T, HC, H]
     const fp16* __restrict__ value_raw,    // [T, H]
     const fp16* __restrict__ norm_key_w,   // [HC * H]
     const fp16* __restrict__ norm_query_w, // [HC * H]
     const fp16* __restrict__ norm_conv_w,  // [HC * H]
-    float* __restrict__ gated_out,         // [T, HC, H]
-    fp16* __restrict__ normed_conv_out,    // [T, HC, H]
+    float* __restrict__ gate_scalar_out,   // [T, HC]
+    fp16* normed_conv_out,                 // [T, HC, H]
     int HC, int H, float eps, float gate_scale
 ) {
     int t = blockIdx.x;
@@ -908,10 +910,12 @@ __global__ void ple_norm_gate_kernel(
     __syncthreads();
 
     float gv = gate_val;
+    if (threadIdx.x == 0) {
+        gate_scalar_out[static_cast<size_t>(t) * HC + h] = gv;
+    }
     float sq_g = 0.0f;
     for (int d = threadIdx.x; d < H; d += blockDim.x) {
-        float g_elem = gv * __half2float(vx[d]);
-        gated_out[off + d] = g_elem;
+        float g_elem = __fmul_rn(gv, __half2float(vx[d]));
         sq_g += g_elem * g_elem;
     }
     sq_g = warp_reduce_sum(sq_g);
@@ -925,7 +929,8 @@ __global__ void ple_norm_gate_kernel(
     __syncthreads();
 
     for (int d = threadIdx.x; d < H; d += blockDim.x) {
-        float y = gated_out[off + d] * inv_g * (1.0f + __half2float(nc[d]));
+        float g_elem = __fmul_rn(gv, __half2float(vx[d]));
+        float y = g_elem * inv_g * (1.0f + __half2float(nc[d]));
         normed_conv_out[off + d] = __float2half(y);
     }
 }
@@ -933,20 +938,24 @@ __global__ void ple_norm_gate_kernel(
 // Dilated causal conv1d (k=4, dilation=3, state_len=9) + SiLU + add to streams.
 template <bool WriteState = true>
 __global__ void ple_dilated_conv_add_kernel(
-    float* __restrict__ streams,          // [T, CH]
-    const float* __restrict__ gated,      // [T, CH]
-    const fp16* __restrict__ normed_conv, // [T, CH]
-    const fp16* __restrict__ conv_w,      // [CH, 4]
-    fp16* __restrict__ conv_state,        // [num_slots, CH, state_len]
+    float* __restrict__ streams,           // [T, CH]
+    const float* __restrict__ gate_scalar, // [T, HC]
+    const fp16* __restrict__ value_raw,    // [T, H]
+    const fp16* __restrict__ normed_conv,  // [T, CH]
+    const fp16* __restrict__ conv_w,       // [CH, 4]
+    fp16* __restrict__ conv_state,         // [num_slots, CH, state_len]
     const uint32_t* __restrict__ query_starts,
     const int32_t* __restrict__ seq_slots,
     const uint8_t* __restrict__ seq_resets,
-    int CH, int ksize, int dilation
+    int HC, int H, int ksize, int dilation
 ) {
+    const int CH = HC * H;
     int s = blockIdx.x;
     int c = blockIdx.y * blockDim.x + threadIdx.x;
     if (c >= CH) return;
 
+    int h = c / H;
+    int d = c - h * H;
     int qs = static_cast<int>(query_starts[s]);
     int qe = static_cast<int>(query_starts[s + 1]);
     int q_len = qe - qs;
@@ -976,8 +985,10 @@ __global__ void ple_dilated_conv_add_kernel(
             acc += w[k] * read_val(idx);
         }
         float conv_out = acc / (1.0f + expf(-acc));
-        size_t pos = static_cast<size_t>(qs + t) * CH + c;
-        streams[pos] += gated[pos] + conv_out;
+        size_t tok = static_cast<size_t>(qs + t);
+        size_t pos = tok * CH + c;
+        float g_elem = __fmul_rn(gate_scalar[tok * HC + h], __half2float(value_raw[tok * H + d]));
+        streams[pos] = __fadd_rn(streams[pos], __fadd_rn(g_elem, conv_out));
     }
 
     if constexpr (WriteState) {
@@ -2915,44 +2926,26 @@ struct Engine {
 
     // Scratchpads
     static constexpr int HC_FAST_MAX_ROWS = 8;
-    DeviceBuf streams_buf;      // [T, HC, H] fp32
+    // Persistent across layers / sublayer boundaries within a forward step.
+    DeviceBuf streams_buf;      // [T, HC, H] fp32 (reused by MTP after target export)
     DeviceBuf sample_streams;   // [NS, HC, H] fp32
-    DeviceBuf hc_normed_f32;    // [T, HC, H] fp32
-    DeviceBuf hc_normed_f16;    // [T, HC * H] fp16
-    DeviceBuf hc_tmp;           // [T, rank] fp16
     DeviceBuf hc_tmp_f32;       // [HC_FAST_MAX_ROWS, rank] fp32
-    DeviceBuf hc_w;             // [T, HC * H] fp16
     DeviceBuf hc_post;          // [T, HC] fp32
     DeviceBuf hc_inv_rms;       // [max(T, NS), HC] fp32
     DeviceBuf sublayer_in;      // [T, H] fp16
     DeviceBuf sublayer_out;     // [T, H] fp32
+    // Reserved small PLE conv buffer kept live across layers during MTP verify capture.
+    DeviceBuf ple_normed_conv;  // [<= HC_FAST_MAX_ROWS, HC * H] fp16 (verify-only)
 
-    // PLE scratch
-    DeviceBuf ple_emb;          // [T, ple_dim] fp16
-    DeviceBuf ple_key;          // [T, HC * H] fp16
-    DeviceBuf ple_val;          // [T, H] fp16
-    DeviceBuf ple_gated;        // [T, HC, H] fp32
-    DeviceBuf ple_normed_conv;  // [T, HC * H] fp16
-
-    // GDN scratch
-    DeviceBuf gdn_qkv_raw;      // [T, fdim_qkv] fp16
-    DeviceBuf gdn_qkv_conv;     // [T, fdim_qkv] fp16
-    DeviceBuf gdn_z;            // [T, v_dim] fp16
-    DeviceBuf gdn_beta;         // [T, NV] fp32
-    DeviceBuf gdn_g;            // [T, NV] fp32
-    DeviceBuf gdn_core_out;     // [T, v_dim] fp32
-    DeviceBuf gdn_normed_out;   // [T, v_dim] fp16
-    gdn_prefill::Scratch<DeviceBuf> gdn_prefill_scratch;
+    // Single-stream shared temporary scratchpad reused across mutually exclusive stages:
+    // HC mix, PLE, GDN, Full Attention + QSA, MoE + Shared Expert, and MTP input projections.
+    DeviceBuf stage_scratch;
 
     // Full attention scratch
     static constexpr int MAX_ATTN_PARTITIONS = 64;
     // Upper bound on T * NH * partitions when partitions > 1:
     // base_blocks = T * (NH / 8) <= 63 => base_blocks * ceil(128 / base_blocks) <= 190 => <= 1520 partials.
     static constexpr size_t MAX_ATTN_PARTIALS = 190 * 8;
-    DeviceBuf fa_qg;            // [T, NH * 2 * D] fp16
-    DeviceBuf fa_k;             // [T, NKV * D] fp16
-    DeviceBuf fa_v;             // [T, NKV * D] fp16
-    DeviceBuf fa_gate;          // [T, NH * D] fp16
     DeviceBuf attn_partials_d256; // Fixed address for CUDA Graph replay.
     bool attn_tc_prefill_ok = false;
 
@@ -2970,7 +2963,7 @@ struct Engine {
         return std::max(1, std::min(p, MAX_ATTN_PARTITIONS));
     }
 
-    // QSA indexer side planes & selection scratch
+    // QSA indexer side planes (persistent paged KV state).
     static constexpr int QSA_MAX_ROLLBACK = 4;
     static int next_pow2_int(int n) {
         int p = 1;
@@ -2987,29 +2980,260 @@ struct Engine {
     std::vector<DeviceBuf> qsa_raw_k_hist;     // [num_full_layers] each [pool_capacity, qsa_hist_len, idx_dk] fp16
     std::vector<DeviceBuf> qsa_pooled_k_cache; // [num_full_layers] each [num_kv_blocks * (block_size/cr), idx_dk] fp16
     DeviceBuf qsa_pos_cache;                   // [num_kv_blocks * (block_size / cr)] QsaRopePos (only when vision enabled)
-    DeviceBuf qsa_qk_buf;                      // [T, (H_idx + 1) * idx_dk] fp16
-    DeviceBuf qsa_q_buf;                       // [T, H_idx, idx_dk] fp16
-    DeviceBuf qsa_score_scratch;               // [QSA_CHUNK_TOKENS, max_pools] uint32
-    DeviceBuf qsa_sel_blocks;                  // [T, qsa_block_topk] int32
-    DeviceBuf qsa_sel_counts;                  // [T] int32
 
-    // MoE scratch
+    // MoE bounded metadata scratchpads.
     static constexpr int MOE_CHUNK_TOKENS = 64;
-    DeviceBuf moe_router_logits; // [T, E] float
-    DeviceBuf moe_topk_idx;      // [T, K] int32
-    DeviceBuf moe_topk_w;        // [T, K] float
-    DeviceBuf moe_x_rot_g;      // [MOE_CHUNK_M, H] fp16
-    DeviceBuf moe_x_rot_u;      // [MOE_CHUNK_M, H] fp16
-    DeviceBuf moe_partial_g;    // [splits * MOE_CHUNK_M * I] float
-    DeviceBuf moe_partial_u;    // [splits * MOE_CHUNK_M * I] float
-    DeviceBuf moe_act;          // [MOE_CHUNK_M, I] fp16
-    DeviceBuf moe_down_out;     // Full-width small chunks or one grouped output slice.
     MoeGroupedScratch moe_grouped;
     MoeSmallScratch moe_small;
-    DeviceBuf sh_gate_buf;      // [T, sh_I] fp16
-    DeviceBuf sh_up_buf;        // [T, sh_I] fp16
-    DeviceBuf sh_act_buf;       // [T, sh_I] fp16
-    DeviceBuf sh_out_buf;       // [T, H] fp32
+
+    struct ScratchArena {
+        uint8_t* base = nullptr;
+        size_t offset = 0;
+
+        static constexpr size_t align256(size_t n) {
+            return (n + 255) & ~static_cast<size_t>(255);
+        }
+
+        template <typename T>
+        T* alloc(size_t count) {
+            const size_t pos = align256(offset);
+            offset = pos + count * sizeof(T);
+            return base ? reinterpret_cast<T*>(base + pos) : nullptr;
+        }
+
+        size_t bytes() const { return align256(offset); }
+    };
+
+    bool hc_prefill_geom_ok() const {
+        return cfg.hc_count == static_cast<uint32_t>(hc_prefill::HC) &&
+               model_cfg.hidden_size == static_cast<uint32_t>(hc_prefill::H) &&
+               cfg.hc_lowrank > 0 && (cfg.hc_lowrank & 7U) == 0;
+    }
+
+    struct HcView {
+        fp16* work = nullptr;        // [rows, HC_H] (normed_f16 -> w_logits)
+        fp16* tmp = nullptr;         // [rows, RANK]
+        float* normed_f32 = nullptr; // [rows, HC_H] (small-T or non-prefill fallback only)
+        size_t bytes = 0;
+    };
+
+    HcView hc_view(size_t rows, void* base) const {
+        const size_t HC_H = static_cast<size_t>(cfg.hc_count) * model_cfg.hidden_size;
+        const size_t RANK = cfg.hc_lowrank;
+        const bool need_f32 = (rows <= static_cast<size_t>(HC_FAST_MAX_ROWS)) || !hc_prefill_geom_ok();
+        ScratchArena a{static_cast<uint8_t*>(base), 0};
+        HcView v;
+        v.work = a.alloc<fp16>(rows * HC_H);
+        v.tmp = a.alloc<fp16>(rows * RANK);
+        if (need_f32) {
+            v.normed_f32 = a.alloc<float>(rows * HC_H);
+        }
+        v.bytes = a.bytes();
+        return v;
+    }
+
+    struct PleView {
+        fp16* key = nullptr;         // [T_pad, HC_H] (aliased in-place as normed_conv on non-verify)
+        fp16* val = nullptr;         // [T_pad, H]
+        fp16* emb = nullptr;         // [T_pad, ple_embed_dim] (dead after key/val proj)
+        float* gate_scalar = nullptr;// [T_pad, HC] (reuses emb after key/val proj)
+        size_t bytes = 0;
+    };
+
+    PleView ple_view(size_t T, void* base) const {
+        const size_t H = model_cfg.hidden_size;
+        const size_t HC = cfg.hc_count;
+        const size_t HC_H = HC * H;
+        const size_t T_pad = (T + 15) & ~static_cast<size_t>(15);
+        ScratchArena a{static_cast<uint8_t*>(base), 0};
+        PleView v;
+        v.key = a.alloc<fp16>(T_pad * HC_H);
+        v.val = a.alloc<fp16>(T_pad * H);
+        ScratchArena a_emb = a;
+        ScratchArena a_gate = a;
+        v.emb = a_emb.alloc<fp16>(T_pad * cfg.ple_embed_dim);
+        v.gate_scalar = a_gate.alloc<float>(T_pad * HC);
+        v.bytes = std::max(a_emb.bytes(), a_gate.bytes());
+        return v;
+    }
+
+    struct GdnView {
+        fp16* qkv_raw = nullptr;     // [T_pad, fdim_qkv] (dead after conv1d_silu)
+        float* core_out = nullptr;   // [T_pad, v_dim] (reuses qkv_raw after conv1d_silu)
+        fp16* qkv_conv = nullptr;    // [T_pad, fdim_qkv] (dead after scan)
+        float* beta = nullptr;       // [T_pad, NV] (dead after scan)
+        float* g = nullptr;          // [T_pad, NV] (dead after scan)
+        gdn_prefill::ScratchView prefill;
+        fp16* z = nullptr;           // [T_pad, v_dim] (reuses qkv_conv branch after scan)
+        fp16* normed_out = nullptr;  // [T_pad, v_dim] (reuses qkv_conv branch after scan)
+        size_t bytes = 0;
+    };
+
+    GdnView gdn_view(size_t T, size_t num_seqs, void* base) const {
+        const size_t T_pad = (T + 15) & ~static_cast<size_t>(15);
+        const size_t NK = cfg.linear_num_key_heads;
+        const size_t NV = cfg.linear_num_value_heads;
+        ScratchArena a{static_cast<uint8_t*>(base), 0};
+        GdnView v;
+        const size_t slot_a_bytes = std::max(
+            T_pad * static_cast<size_t>(fdim_qkv) * sizeof(fp16),
+            T_pad * static_cast<size_t>(v_dim) * sizeof(float));
+        void* slot_a = a.alloc<uint8_t>(slot_a_bytes);
+        v.qkv_raw = static_cast<fp16*>(slot_a);
+        v.core_out = static_cast<float*>(slot_a);
+
+        ScratchArena a_scan = a;
+        v.qkv_conv = a_scan.alloc<fp16>(T_pad * static_cast<size_t>(fdim_qkv));
+        v.beta = a_scan.alloc<float>(T_pad * NV);
+        v.g = a_scan.alloc<float>(T_pad * NV);
+        if (T >= static_cast<size_t>(gdn_prefill::CHUNK_SIZE)) {
+            v.prefill = gdn_prefill::ScratchView::allocate(a_scan, T, num_seqs, NK, NV);
+        }
+
+        ScratchArena a_post = a;
+        v.z = a_post.alloc<fp16>(T_pad * static_cast<size_t>(v_dim));
+        v.normed_out = a_post.alloc<fp16>(T_pad * static_cast<size_t>(v_dim));
+
+        v.bytes = std::max(a_scan.bytes(), a_post.bytes());
+        return v;
+    }
+
+    struct FaView {
+        fp16* q_buf = nullptr;         // [T_pad, Q_DIM]
+        fp16* gate = nullptr;          // [T_pad, Q_DIM]
+        fp16* qg = nullptr;            // [T_pad, 2 * Q_DIM] (dead after write_attention_cache)
+        fp16* k = nullptr;             // [T_pad, KV_DIM] (dead after write_attention_cache)
+        fp16* v = nullptr;             // [T_pad, KV_DIM] (dead after write_attention_cache)
+        int32_t* qsa_sel_blocks = nullptr; // [T, qsa_block_topk] (reuses qg/k/v)
+        int32_t* qsa_sel_counts = nullptr; // [T] (reuses qg/k/v)
+        fp16* qsa_qk = nullptr;        // [T_pad, (idx_h + 1) * idx_dk] (dead before attention)
+        fp16* qsa_q = nullptr;         // [T_pad, idx_h * idx_dk] (dead before attention)
+        uint32_t* qsa_score = nullptr; // [QSA_CHUNK_TOKENS, max_pools] (dead before attention)
+        fp16* attn_out = nullptr;      // [T_pad, Q_DIM] (reuses qsa_qk/qsa_q/qsa_score)
+        size_t bytes = 0;
+    };
+
+    FaView fa_view(size_t T, void* base) const {
+        const size_t Q_DIM = static_cast<size_t>(model_cfg.num_attention_heads) * model_cfg.head_dim;
+        const size_t KV_DIM = static_cast<size_t>(model_cfg.num_key_value_heads) * model_cfg.head_dim;
+        const size_t T_pad = (T + 15) & ~static_cast<size_t>(15);
+        ScratchArena a{static_cast<uint8_t*>(base), 0};
+        FaView v;
+        v.q_buf = a.alloc<fp16>(T_pad * Q_DIM);
+        v.gate = a.alloc<fp16>(T_pad * Q_DIM);
+
+        ScratchArena a_proj = a;
+        v.qg = a_proj.alloc<fp16>(T_pad * 2 * Q_DIM);
+        v.k = a_proj.alloc<fp16>(T_pad * KV_DIM);
+        v.v = a_proj.alloc<fp16>(T_pad * KV_DIM);
+
+        ScratchArena a_attn = a;
+        if (qsa_active) {
+            v.qsa_sel_blocks = a_attn.alloc<int32_t>(T * static_cast<size_t>(qsa_block_topk));
+            v.qsa_sel_counts = a_attn.alloc<int32_t>(T);
+        }
+        ScratchArena a_qsa = a_attn;
+        if (qsa_active) {
+            const size_t idx_h = cfg.indexer_n_heads;
+            const size_t idx_dk = cfg.indexer_head_dim;
+            const size_t max_pools = std::max<size_t>(1, qsa_effective_cap / cfg.indexer_compress_ratio);
+            v.qsa_qk = a_qsa.alloc<fp16>(T_pad * (idx_h + 1) * idx_dk);
+            v.qsa_q = a_qsa.alloc<fp16>(T_pad * idx_h * idx_dk);
+            v.qsa_score = a_qsa.alloc<uint32_t>(static_cast<size_t>(QSA_CHUNK_TOKENS) * max_pools);
+        }
+        ScratchArena a_out = a_attn;
+        v.attn_out = a_out.alloc<fp16>(T_pad * Q_DIM);
+
+        v.bytes = std::max({a_proj.bytes(), a_qsa.bytes(), a_out.bytes()});
+        return v;
+    }
+
+    struct MoeView {
+        int32_t* topk_idx = nullptr;      // [T, K]
+        float* topk_w = nullptr;          // [T, K]
+        float* router_logits = nullptr;   // [T, E] (dead after router)
+        float* down_out_grouped = nullptr;// H13 sliced grouped output
+        fp16* x_rot_g = nullptr;          // [chunk_m, max(H, MOE_I)]
+        fp16* x_rot_u = nullptr;          // [chunk_m, H]
+        float* partial_g = nullptr;       // [max_part_elems]
+        size_t partial_g_bytes = 0;
+        float* partial_u = nullptr;       // [max_part_elems]
+        fp16* act = nullptr;              // [chunk_m, MOE_I]
+        float* down_out_ungrouped = nullptr; // [chunk_m, H]
+        // Shared expert branch (runs after routed experts finish)
+        fp16* sh_gate = nullptr;          // [T_pad, SH_I]
+        fp16* sh_up = nullptr;            // [T_pad, SH_I]
+        fp16* sh_act = nullptr;           // [T_pad, SH_I]
+        float* sh_out = nullptr;          // [T_pad, H]
+        size_t bytes = 0;
+    };
+
+    MoeView moe_view(size_t T, size_t exl_partial_bytes, void* base) const {
+        const size_t H = model_cfg.hidden_size;
+        const size_t E = cfg.num_experts;
+        const size_t K = cfg.num_experts_per_tok;
+        const size_t MOE_I = cfg.moe_intermediate_size;
+        const size_t SH_I = cfg.shared_expert_intermediate_size;
+        const size_t T_pad = (T + 15) & ~static_cast<size_t>(15);
+        const size_t chunk_m = static_cast<size_t>(MOE_CHUNK_TOKENS) * K;
+        const size_t max_part_elems = std::max(
+            chunk_m * std::max(H, MOE_I), static_cast<size_t>(32) * 32 * std::max(H, MOE_I));
+        const size_t grouped_t = moe_grouped_chunk_tokens(T, K, MOE_I, exl_partial_bytes);
+
+        MoeView v;
+        ScratchArena a_routed{static_cast<uint8_t*>(base), 0};
+        v.topk_idx = a_routed.alloc<int32_t>(T * K);
+        v.topk_w = a_routed.alloc<float>(T * K);
+
+        ScratchArena a_router = a_routed;
+        v.router_logits = a_router.alloc<float>(T * E);
+
+        ScratchArena a_grp = a_routed;
+        v.down_out_grouped = reinterpret_cast<float*>(
+            a_grp.alloc<uint8_t>(moe_grouped_down_bytes(grouped_t * K, H)));
+
+        ScratchArena a_ungrp = a_routed;
+        v.x_rot_g = a_ungrp.alloc<fp16>(chunk_m * std::max(H, MOE_I));
+        v.x_rot_u = a_ungrp.alloc<fp16>(chunk_m * H);
+        v.partial_g = a_ungrp.alloc<float>(max_part_elems);
+        v.partial_g_bytes = max_part_elems * sizeof(float);
+        v.partial_u = a_ungrp.alloc<float>(max_part_elems);
+        v.act = a_ungrp.alloc<fp16>(chunk_m * MOE_I);
+        v.down_out_ungrouped = a_ungrp.alloc<float>(chunk_m * H);
+
+        ScratchArena a_sh{static_cast<uint8_t*>(base), 0};
+        v.sh_gate = a_sh.alloc<fp16>(T_pad * SH_I);
+        v.sh_up = a_sh.alloc<fp16>(T_pad * SH_I);
+        v.sh_act = a_sh.alloc<fp16>(T_pad * SH_I);
+        v.sh_out = a_sh.alloc<float>(T_pad * H);
+
+        v.bytes = std::max({a_router.bytes(), a_grp.bytes(), a_ungrp.bytes(), a_sh.bytes()});
+        return v;
+    }
+
+    struct MtpInputView {
+        fp16* fc_hidden_out = nullptr; // [T_pad, HC_H]
+        fp16* normed_hidden = nullptr; // [T_pad, HC_H] (dead after fc_hidden)
+        fp16* normed_emb = nullptr;    // [T_pad, H] (reuses normed_hidden)
+        fp16* fc_emb_out = nullptr;    // [T_pad, H] (reuses normed_hidden)
+        size_t bytes = 0;
+    };
+
+    MtpInputView mtp_input_view(size_t T, void* base) const {
+        const size_t H = model_cfg.hidden_size;
+        const size_t HC_H = static_cast<size_t>(cfg.hc_count) * H;
+        const size_t T_pad = (std::max<size_t>(T, 1) + 15) & ~static_cast<size_t>(15);
+        ScratchArena a{static_cast<uint8_t*>(base), 0};
+        MtpInputView v;
+        v.fc_hidden_out = a.alloc<fp16>(T_pad * HC_H);
+        ScratchArena a_hid = a;
+        v.normed_hidden = a_hid.alloc<fp16>(T_pad * HC_H);
+        ScratchArena a_emb = a;
+        v.normed_emb = a_emb.alloc<fp16>(T_pad * H);
+        v.fc_emb_out = a_emb.alloc<fp16>(T_pad * H);
+        v.bytes = std::max(a_hid.bytes(), a_emb.bytes());
+        return v;
+    }
 
     static void build_ptr_table(const std::vector<exl3::Matrix>& mats, ExpertPtrTable& tab) {
         size_t n = mats.size();
@@ -3457,11 +3681,7 @@ struct Engine {
 
         moved |= streams_buf.ensure(T_pad * HC_H * sizeof(float));
         moved |= sample_streams.ensure(NS_pad * HC_H * sizeof(float));
-        moved |= hc_normed_f32.ensure(std::max(T_pad, NS_pad) * HC_H * sizeof(float));
-        moved |= hc_normed_f16.ensure(std::max(T_pad, NS_pad) * HC_H * sizeof(fp16));
-        moved |= hc_tmp.ensure(std::max(T_pad, NS_pad) * RANK * sizeof(fp16));
         moved |= hc_tmp_f32.ensure(static_cast<size_t>(HC_FAST_MAX_ROWS) * RANK * sizeof(float));
-        moved |= hc_w.ensure(std::max(T_pad, NS_pad) * HC_H * sizeof(fp16));
         moved |= hc_post.ensure(T_pad * HC * sizeof(float));
         moved |= hc_inv_rms.ensure(std::max(T_pad, NS_pad) * HC * sizeof(float));
         moved |= sublayer_in.ensure(T_pad * H * sizeof(fp16));
@@ -3471,64 +3691,36 @@ struct Engine {
             size_t ple_bytes = T * ngram.num_heads * ngram.row_words * sizeof(uint16_t);
             moved |= d_ple_packed[0].ensure(ple_bytes);
             moved |= d_ple_packed[1].ensure(ple_bytes);
-            moved |= ple_emb.ensure(T_pad * cfg.ple_embed_dim * sizeof(fp16));
-            moved |= ple_key.ensure(T_pad * HC_H * sizeof(fp16));
-            moved |= ple_val.ensure(T_pad * H * sizeof(fp16));
-            moved |= ple_gated.ensure(T_pad * HC_H * sizeof(float));
-            moved |= ple_normed_conv.ensure(T_pad * HC_H * sizeof(fp16));
+            if (capture_mtp_hidden) {
+                // Keep a small dedicated buffer live across layers for MTP verify PLE commit.
+                moved |= ple_normed_conv.ensure(static_cast<size_t>(HC_FAST_MAX_ROWS) * HC_H * sizeof(fp16));
+            }
         }
 
-        moved |= gdn_qkv_raw.ensure(T_pad * fdim_qkv * sizeof(fp16));
-        moved |= gdn_qkv_conv.ensure(T_pad * fdim_qkv * sizeof(fp16));
-        moved |= gdn_z.ensure(T_pad * v_dim * sizeof(fp16));
-        moved |= gdn_beta.ensure(T_pad * cfg.linear_num_value_heads * sizeof(float));
-        moved |= gdn_g.ensure(T_pad * cfg.linear_num_value_heads * sizeof(float));
-        moved |= gdn_core_out.ensure(T_pad * v_dim * sizeof(float));
-        moved |= gdn_normed_out.ensure(T_pad * v_dim * sizeof(fp16));
-        if (T >= gdn_prefill::CHUNK_SIZE) {
-            moved |= gdn_prefill_scratch.ensure(
-                T, num_seqs, cfg.linear_num_key_heads, cfg.linear_num_value_heads);
+        // Compute watermark across mutually exclusive single-stream stages.
+        const size_t hc_rows = std::max(T_pad, NS_pad);
+        size_t stage_need = std::max(
+            hc_view(hc_rows, nullptr).bytes,
+            hc_view(static_cast<size_t>(HC_FAST_MAX_ROWS), nullptr).bytes);
+        if (has_ple) {
+            stage_need = std::max(stage_need, ple_view(T, nullptr).bytes);
         }
-
-        moved |= fa_qg.ensure(T_pad * 2 * Q_DIM * sizeof(fp16));
-        moved |= fa_k.ensure(T_pad * KV_DIM * sizeof(fp16));
-        moved |= fa_v.ensure(T_pad * KV_DIM * sizeof(fp16));
-        moved |= fa_gate.ensure(T_pad * Q_DIM * sizeof(fp16));
-        if (qsa_active) {
-            const size_t idx_h = cfg.indexer_n_heads;
-            const size_t idx_dk = cfg.indexer_head_dim;
-            const size_t max_pools = std::max<size_t>(1, qsa_effective_cap / cfg.indexer_compress_ratio);
-            moved |= qsa_qk_buf.ensure(T_pad * (idx_h + 1) * idx_dk * sizeof(fp16));
-            moved |= qsa_q_buf.ensure(T_pad * idx_h * idx_dk * sizeof(fp16));
-            moved |= qsa_score_scratch.ensure(static_cast<size_t>(QSA_CHUNK_TOKENS) * max_pools * sizeof(uint32_t));
-            moved |= qsa_sel_blocks.ensure(T * static_cast<size_t>(qsa_block_topk) * sizeof(int32_t));
-            moved |= qsa_sel_counts.ensure(T * sizeof(int32_t));
+        if (num_gdn_layers > 0) {
+            stage_need = std::max(stage_need, gdn_view(T, num_seqs, nullptr).bytes);
         }
-        moved |= st.q_buf.ensure(T_pad * Q_DIM * sizeof(fp16));
-        moved |= st.attn_out_buf.ensure(T_pad * Q_DIM * sizeof(fp16));
+        if (num_full_layers > 0 || capture_mtp_hidden) {
+            stage_need = std::max(stage_need, fa_view(T, nullptr).bytes);
+        }
+        stage_need = std::max(stage_need, moe_view(T, st.exl_scratch.partial.bytes, nullptr).bytes);
+        if (capture_mtp_hidden) {
+            stage_need = std::max(stage_need, mtp_input_view(T, nullptr).bytes);
+        }
+        moved |= stage_scratch.ensure(stage_need);
 
-        const size_t chunk_m = static_cast<size_t>(MOE_CHUNK_TOKENS) * K;
-        moved |= moe_router_logits.ensure(T * cfg.num_experts * sizeof(float));
-        moved |= moe_topk_idx.ensure(T * K * sizeof(int32_t));
-        moved |= moe_topk_w.ensure(T * K * sizeof(float));
-        moved |= moe_x_rot_g.ensure(chunk_m * std::max(H, MOE_I) * sizeof(fp16));
-        moved |= moe_x_rot_u.ensure(chunk_m * H * sizeof(fp16));
-        // For splits: chunk_m * max(MOE_I, H) with up to 32 splits for small chunk_m.
-        size_t max_part_elems = std::max(chunk_m * std::max(H, MOE_I), static_cast<size_t>(32) * 32 * std::max(H, MOE_I));
-        moved |= moe_partial_g.ensure(max_part_elems * sizeof(float));
-        moved |= moe_partial_u.ensure(max_part_elems * sizeof(float));
-        moved |= moe_act.ensure(chunk_m * MOE_I * sizeof(fp16));
-        // Restore expert results in router order so atomic scheduling cannot perturb greedy decoding.
-        const size_t grouped_t = moe_grouped_chunk_tokens(T, K, MOE_I, st.exl_scratch.partial.bytes);
-        moved |= moe_down_out.ensure(std::max(chunk_m * H * sizeof(float), moe_grouped_down_bytes(grouped_t * K, H)));
         // Preallocate bounded bucketing metadata (~145 KiB for E=256, K=8) once to avoid
         // reallocations and decode-graph invalidation as T grows across steps.
         moved |= moe_grouped.ensure(cfg.num_experts, static_cast<size_t>(MOE_GROUPED_MAX_CHUNK_TOKENS) * K);
         moved |= moe_small.ensure(K, H, MOE_I, st.stream);
-        moved |= sh_gate_buf.ensure(T_pad * SH_I * sizeof(fp16));
-        moved |= sh_up_buf.ensure(T_pad * SH_I * sizeof(fp16));
-        moved |= sh_act_buf.ensure(T_pad * SH_I * sizeof(fp16));
-        moved |= sh_out_buf.ensure(T_pad * H * sizeof(float));
 
         moved |= st.sample_hidden_buf.ensure(NS_pad * H * sizeof(fp16));
         moved |= st.logits_buf.ensure(NS_pad * V * sizeof(fp16));
@@ -3639,6 +3831,8 @@ struct Engine {
             HC > 0 && H > 0 && RANK == 256 &&
             vec4_norm && (HC_H & 7) == 0;
 
+        const HcView hcv = hc_view(static_cast<size_t>(rows), stage_scratch.ptr);
+
         if (fast_small_t) {
             const bool do_inject = (out_post != nullptr) && (hc.inject.ptr != nullptr);
             const bool aligned_weights =
@@ -3647,13 +3841,13 @@ struct Engine {
                 (reinterpret_cast<uintptr_t>(hc.up.ptr) & 15) == 0 &&
                 (!do_inject || (reinterpret_cast<uintptr_t>(hc.inject.ptr) & 15) == 0);
             if (HC == 4 && H == 2048 && aligned_weights &&
-                in_streams != hc_normed_f32.as<float>()) {
+                in_streams != hcv.normed_f32) {
                 launch_hc_small_h2048_hc4_r256(
                     st.stream, in_streams,
                     hc.hc_norm.as<fp16>(), hc.down.as<fp16>(),
                     do_inject ? hc.inject.as<fp16>() : nullptr,
                     hc.up.as<fp16>(),
-                    hc_normed_f32.as<float>(), hc_tmp_f32.as<float>(),
+                    hcv.normed_f32, hc_tmp_f32.as<float>(),
                     out_mixed, do_inject ? out_post : nullptr,
                     rows, eps);
                 return;
@@ -3661,7 +3855,7 @@ struct Engine {
 
             gr_norm_vec4_kernel<<<dim3(rows, HC), 512, 0, st.stream>>>(
                 in_streams, hc.hc_norm.as<fp16>(),
-                hc_normed_f32.as<float>(), HC, H, eps);
+                hcv.normed_f32, HC, H, eps);
             check_cuda(cudaGetLastError(), "gr_norm_vec4_kernel");
 
             const int down_rows = RANK + (do_inject ? HC : 0);
@@ -3670,23 +3864,23 @@ struct Engine {
 
             if (rows == 1) {
                 gr_down_silu_inject_kernel<1><<<dim3(down_rows, 1), 128, 0, st.stream>>>(
-                    hc_normed_f32.as<float>(), hc.down.as<fp16>(), inj_w,
+                    hcv.normed_f32, hc.down.as<fp16>(), inj_w,
                     hc_tmp_f32.as<float>(), post_ptr, 1, RANK, HC, HC_H);
                 check_cuda(cudaGetLastError(), "gr_down_silu_inject_kernel<1>");
 
                 gr_up_collapse_r256_kernel<1, 8, 2><<<dim3((H + 15) / 16, 1), 256, 0, st.stream>>>(
-                    hc_tmp_f32.as<float>(), hc.up.as<fp16>(), hc_normed_f32.as<float>(),
+                    hc_tmp_f32.as<float>(), hc.up.as<fp16>(), hcv.normed_f32,
                     out_mixed, 1, HC, H);
                 check_cuda(cudaGetLastError(), "gr_up_collapse_r256_kernel<1>");
             } else {
                 const int t_tiles = (rows + 3) / 4;
                 gr_down_silu_inject_kernel<4><<<dim3(down_rows, t_tiles), 128, 0, st.stream>>>(
-                    hc_normed_f32.as<float>(), hc.down.as<fp16>(), inj_w,
+                    hcv.normed_f32, hc.down.as<fp16>(), inj_w,
                     hc_tmp_f32.as<float>(), post_ptr, rows, RANK, HC, HC_H);
                 check_cuda(cudaGetLastError(), "gr_down_silu_inject_kernel<4>");
 
                 gr_up_collapse_r256_kernel<4, 4, 2><<<dim3((H + 7) / 8, t_tiles), 128, 0, st.stream>>>(
-                    hc_tmp_f32.as<float>(), hc.up.as<fp16>(), hc_normed_f32.as<float>(),
+                    hc_tmp_f32.as<float>(), hc.up.as<fp16>(), hcv.normed_f32,
                     out_mixed, rows, HC, H);
                 check_cuda(cudaGetLastError(), "gr_up_collapse_r256_kernel<4>");
             }
@@ -3694,36 +3888,40 @@ struct Engine {
         }
 
         if (hc_prefill::can_use(rows, HC_FAST_MAX_ROWS, HC, H, RANK,
-                                in_streams, hc.hc_norm.as<fp16>(), hc_w.as<fp16>(),
-                                out_mixed, hc_tmp.as<fp16>())) {
+                                in_streams, hc.hc_norm.as<fp16>(), hcv.work,
+                                out_mixed, hcv.tmp)) {
             const bool do_apply = (prev_y != nullptr);
             const bool do_inject = (out_post != nullptr) && (hc.inject.ptr != nullptr);
             check_cuda(hc_prefill::launch_apply_norm_inject(
                 st.stream, do_apply, do_inject,
                 mut_streams, in_streams, prev_y,
                 hc.hc_norm.as<fp16>(), do_inject ? hc.inject.as<fp16>() : nullptr,
-                hc_inv_rms.as<float>(), hc_normed_f16.as<fp16>(), out_post, rows, eps
+                hc_inv_rms.as<float>(), hcv.work, out_post, rows, eps
             ), "hc_prefill::launch_apply_norm_inject");
 
             // down: [rows, HC_H] @ [RANK, HC_H]^T -> [rows, RANK]
             st.run_cublas_gemm(rows, RANK, HC_H,
-                               hc_normed_f16.as<__nv_bfloat16>(), hc.down.as<__nv_bfloat16>(),
-                               hc_tmp.as<__nv_bfloat16>(), false);
+                               reinterpret_cast<const __nv_bfloat16*>(hcv.work), hc.down.as<__nv_bfloat16>(),
+                               reinterpret_cast<__nv_bfloat16*>(hcv.tmp), false);
             check_cuda(hc_prefill::launch_silu_div_vec8(
-                st.stream, hc_tmp.as<fp16>(), static_cast<size_t>(rows) * RANK,
+                st.stream, hcv.tmp, static_cast<size_t>(rows) * RANK,
                 1.0f / static_cast<float>(HC)
             ), "hc_prefill::launch_silu_div_vec8");
 
-            // up: [rows, RANK] @ [HC_H, RANK]^T -> [rows, HC_H]
+            // up: [rows, RANK] @ [HC_H, RANK]^T -> [rows, HC_H] (reuses hcv.work)
             st.run_cublas_gemm(rows, HC_H, RANK,
-                               hc_tmp.as<__nv_bfloat16>(), hc.up.as<__nv_bfloat16>(),
-                               hc_w.as<__nv_bfloat16>(), false);
+                               reinterpret_cast<const __nv_bfloat16*>(hcv.tmp), hc.up.as<__nv_bfloat16>(),
+                               reinterpret_cast<__nv_bfloat16*>(hcv.work), false);
 
             check_cuda(hc_prefill::launch_collapse_from_streams(
                 st.stream, in_streams, hc_inv_rms.as<float>(),
-                hc.hc_norm.as<fp16>(), hc_w.as<fp16>(), out_mixed, rows
+                hc.hc_norm.as<fp16>(), hcv.work, out_mixed, rows
             ), "hc_prefill::launch_collapse_from_streams");
             return;
+        }
+
+        if (!hcv.normed_f32) {
+            throw std::runtime_error("HC prefill fallback requires 16-byte aligned stream buffers");
         }
 
         if (prev_y != nullptr) {
@@ -3732,33 +3930,34 @@ struct Engine {
 
         gr_norm_kernel<<<dim3(rows, HC), 256, 0, st.stream>>>(
             in_streams, hc.hc_norm.as<fp16>(),
-            hc_normed_f32.as<float>(), hc_normed_f16.as<fp16>(), HC, H, eps);
+            hcv.normed_f32, hcv.work, HC, H, eps);
         check_cuda(cudaGetLastError(), "gr_norm_kernel");
+
+        // Run inject before up GEMM overwrites hcv.work.
+        if (out_post && hc.inject.ptr) {
+            gr_inject_kernel<<<dim3(rows, HC), 256, 0, st.stream>>>(
+                hcv.work, hc.inject.as<fp16>(), out_post, HC, HC_H);
+            check_cuda(cudaGetLastError(), "gr_inject_kernel");
+        }
 
         // down: [rows, HC_H] @ [RANK, HC_H]^T -> [rows, RANK]
         st.run_cublas_gemm(rows, RANK, HC_H,
-                           hc_normed_f16.as<__nv_bfloat16>(), hc.down.as<__nv_bfloat16>(),
-                           hc_tmp.as<__nv_bfloat16>(), false);
+                           reinterpret_cast<const __nv_bfloat16*>(hcv.work), hc.down.as<__nv_bfloat16>(),
+                           reinterpret_cast<__nv_bfloat16*>(hcv.tmp), false);
         int tmp_n = rows * RANK;
         gr_silu_div_kernel<<<(tmp_n + 255) / 256, 256, 0, st.stream>>>(
-            hc_tmp.as<fp16>(), tmp_n, 1.0f / static_cast<float>(HC));
+            hcv.tmp, tmp_n, 1.0f / static_cast<float>(HC));
         check_cuda(cudaGetLastError(), "gr_silu_div_kernel");
 
-        // up: [rows, RANK] @ [HC_H, RANK]^T -> [rows, HC_H]
+        // up: [rows, RANK] @ [HC_H, RANK]^T -> [rows, HC_H] (reuses hcv.work)
         st.run_cublas_gemm(rows, HC_H, RANK,
-                           hc_tmp.as<__nv_bfloat16>(), hc.up.as<__nv_bfloat16>(),
-                           hc_w.as<__nv_bfloat16>(), false);
+                           reinterpret_cast<const __nv_bfloat16*>(hcv.tmp), hc.up.as<__nv_bfloat16>(),
+                           reinterpret_cast<__nv_bfloat16*>(hcv.work), false);
 
         size_t total = static_cast<size_t>(rows) * H;
         gr_collapse_kernel<<<(total + 255) / 256, 256, 0, st.stream>>>(
-            hc_normed_f32.as<float>(), hc_w.as<fp16>(), out_mixed, rows, HC, H);
+            hcv.normed_f32, hcv.work, out_mixed, rows, HC, H);
         check_cuda(cudaGetLastError(), "gr_collapse_kernel");
-
-        if (out_post && hc.inject.ptr) {
-            gr_inject_kernel<<<dim3(rows, HC), 256, 0, st.stream>>>(
-                hc_normed_f16.as<fp16>(), hc.inject.as<fp16>(), out_post, HC, HC_H);
-            check_cuda(cudaGetLastError(), "gr_inject_kernel");
-        }
     }
 
     template <typename State>
@@ -3788,10 +3987,11 @@ struct Engine {
     }
 
     template <typename State>
-    void run_moe_router(State& st, const fp16* x, const fp16* gate_w, int T, int H, int E, int K) {
+    void run_moe_router(State& st, const fp16* x, const fp16* gate_w,
+                        const MoeView& mv, int T, int H, int E, int K) {
         if (T == 1) {
             moe_router_logits_kernel<1><<<dim3(E, 1), 128, 0, st.stream>>>(
-                x, gate_w, moe_router_logits.as<float>(), T, H, E);
+                x, gate_w, mv.router_logits, T, H, E);
             check_cuda(cudaGetLastError(), "moe_router_logits_kernel<1>");
         } else if (T >= 8 && (H & 7) == 0 && (E & 7) == 0) {
             const auto& plan = dense_plan(st.gemm_cache, st.lt_handle, st.WORKSPACE_BYTES, CUDA_R_16F,
@@ -3801,16 +4001,16 @@ struct Engine {
             check_cublas(cublasLtMatmul(
                 st.lt_handle, plan.op_desc, &alpha,
                 gate_w, plan.a_desc, x, plan.b_desc, &beta,
-                moe_router_logits.ptr, plan.c_desc, moe_router_logits.ptr, plan.c_desc,
+                mv.router_logits, plan.c_desc, mv.router_logits, plan.c_desc,
                 &plan.algo, st.cublas_workspace.ptr, st.WORKSPACE_BYTES, st.stream
             ), "moe router cublasLtMatmul");
         } else {
             moe_router_logits_kernel<8><<<dim3(E, (T + 7) / 8), 128, 0, st.stream>>>(
-                x, gate_w, moe_router_logits.as<float>(), T, H, E);
+                x, gate_w, mv.router_logits, T, H, E);
             check_cuda(cudaGetLastError(), "moe_router_logits_kernel<8>");
         }
         moe_router_topk_softmax_kernel<<<T, 256, 0, st.stream>>>(
-            moe_router_logits.as<float>(), moe_topk_idx.as<int32_t>(), moe_topk_w.as<float>(), E, K);
+            mv.router_logits, mv.topk_idx, mv.topk_w, E, K);
         check_cuda(cudaGetLastError(), "moe_router_topk_softmax_kernel");
     }
 
@@ -3848,7 +4048,7 @@ struct Engine {
     // Zero query heads writes only K/V for MTP priming and refill.
     template <typename State>
     void write_attention_cache(State& st, const Qwen4Layer& ly, const StepMetadata& meta,
-                               void* layer_k_cache, void* layer_v_cache, int T, int NH,
+                               const FaView& fa, void* layer_k_cache, void* layer_v_cache, int T, int NH,
                                const ushort2* image_grid = nullptr) {
         const int NKV = static_cast<int>(model_cfg.num_key_value_heads);
         const int D = static_cast<int>(model_cfg.head_dim);
@@ -3857,8 +4057,8 @@ struct Engine {
             auto* k_int4 = static_cast<qwen4_kv::QuantTileD256*>(layer_k_cache);
             auto* v_int4 = static_cast<qwen4_kv::QuantTileD256*>(layer_v_cache);
             qwen4_kv::qk_norm_rope_cache_int4_kernel<<<dim3(T, NH + NKV), qwen4_kv::HEAD_DIM, 0, st.stream>>>(
-                fa_qg.as<fp16>(), fa_k.as<fp16>(), fa_v.as<fp16>(),
-                st.q_buf.template as<fp16>(), fa_gate.as<fp16>(),
+                fa.qg, fa.k, fa.v,
+                fa.q_buf, fa.gate,
                 ly.q_norm.as<fp16>(), ly.k_norm.as<fp16>(),
                 st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
                 meta.positions, meta.slots,
@@ -3870,8 +4070,8 @@ struct Engine {
             auto* k_fp16 = static_cast<fp16*>(layer_k_cache);
             auto* v_fp16 = static_cast<fp16*>(layer_v_cache);
             qwen4_qk_norm_rope_cache_kernel<<<dim3(T, NH + NKV), D, 0, st.stream>>>(
-                fa_qg.as<fp16>(), fa_k.as<fp16>(), fa_v.as<fp16>(),
-                st.q_buf.template as<fp16>(), fa_gate.as<fp16>(),
+                fa.qg, fa.k, fa.v,
+                fa.q_buf, fa.gate,
                 ly.q_norm.as<fp16>(), ly.k_norm.as<fp16>(),
                 st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
                 meta.positions, meta.slots,
@@ -3886,7 +4086,7 @@ struct Engine {
 
     template <typename State>
     void run_qsa_pool_and_history(
-        State& st,
+        State& st, const FaView& fa,
         const Qwen4Layer& ly,
         fp16* layer_qsa_raw_k_hist,
         int layer_qsa_hist_len,
@@ -3904,7 +4104,7 @@ struct Engine {
         const float eps = model_cfg.rms_norm_eps;
         const int max_new_pools = static_cast<int>(max_q_len / cr + 1);
         qwen4_kv::qsa_pool_update_kernel<<<dim3(max_new_pools, num_seqs), idx_dk, 0, st.stream>>>(
-            qsa_qk_buf.as<fp16>(), layer_qsa_raw_k_hist, layer_qsa_pooled_k, qsa_pos_ptr,
+            fa.qsa_qk, layer_qsa_raw_k_hist, layer_qsa_pooled_k, qsa_pos_ptr,
             ly.idx_k_norm.as<fp16>(),
             st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
             meta.starts, meta.contexts, meta.tables, seq_slots_dev,
@@ -3952,30 +4152,32 @@ struct Engine {
             run_hc_mix(st, ly.attn_hc, streams, T, sublayer_in.as<fp16>(), hc_post.as<float>());
         }
 
-        exl3::project(st.stream, ly.q_proj, T, H, 2 * Q_DIM, sublayer_in.as<fp16>(),
-                      fa_qg.as<fp16>(), st.exl_scratch, false);
-        exl3::project(st.stream, ly.k_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
-                      fa_k.as<fp16>(), st.exl_scratch, false);
-        exl3::project(st.stream, ly.v_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
-                      fa_v.as<fp16>(), st.exl_scratch, false);
+        const FaView fa = fa_view(static_cast<size_t>(T), stage_scratch.ptr);
 
-        write_attention_cache(st, ly, meta, layer_k_cache, layer_v_cache, T, NH, image_grid);
+        exl3::project(st.stream, ly.q_proj, T, H, 2 * Q_DIM, sublayer_in.as<fp16>(),
+                      fa.qg, st.exl_scratch, false);
+        exl3::project(st.stream, ly.k_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
+                      fa.k, st.exl_scratch, false);
+        exl3::project(st.stream, ly.v_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
+                      fa.v, st.exl_scratch, false);
+
+        write_attention_cache(st, ly, meta, fa, layer_k_cache, layer_v_cache, T, NH, image_grid);
 
         if (qsa_active) {
             const int idx_h = static_cast<int>(cfg.indexer_n_heads);
             const int idx_dk = static_cast<int>(cfg.indexer_head_dim);
             const int cr = static_cast<int>(cfg.indexer_compress_ratio);
             exl3::project(st.stream, ly.idx_qk_proj, T, H, (idx_h + 1) * idx_dk, sublayer_in.as<fp16>(),
-                          qsa_qk_buf.as<fp16>(), st.exl_scratch, false);
+                          fa.qsa_qk, st.exl_scratch, false);
             run_qsa_pool_and_history(
-                st, ly, layer_qsa_raw_k_hist, layer_qsa_hist_len, layer_qsa_pooled_k,
+                st, fa, ly, layer_qsa_raw_k_hist, layer_qsa_hist_len, layer_qsa_pooled_k,
                 meta, seq_slots_dev, num_seqs, max_blocks_stride, max_q_len, qsa_pos_ptr);
 
             if (use_qsa_sparse) {
                 qsa_stage_rope_q_kernel<<<dim3(T, idx_h), idx_dk, 0, st.stream>>>(
-                    qsa_qk_buf.as<fp16>(), ly.idx_q_norm.as<fp16>(),
+                    fa.qsa_qk, ly.idx_q_norm.as<fp16>(),
                     st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
-                    meta.positions, qsa_q_buf.as<fp16>(),
+                    meta.positions, fa.qsa_q,
                     idx_h, idx_dk, static_cast<int>(cfg.rotary_dim), eps, image_grid, cfg.mrope_h, cfg.mrope_w);
                 check_cuda(cudaGetLastError(), "qsa_stage_rope_q_kernel");
 
@@ -3985,24 +4187,24 @@ struct Engine {
                     if (idx_dk == 128 && idx_h == 4) {
                         int score_splits = (ct == 1) ? 32 : std::max(1, (128 + ct - 1) / ct);
                         qsa_score_pools_d128_h4_kernel<<<dim3(score_splits, ct), 256, 0, st.stream>>>(
-                            qsa_q_buf.as<fp16>(), layer_qsa_pooled_k,
+                            fa.qsa_q, layer_qsa_pooled_k,
                             meta.starts, meta.contexts, meta.tables,
-                            qsa_score_scratch.as<uint32_t>(), t0, num_seqs, max_blocks_stride,
+                            fa.qsa_score, t0, num_seqs, max_blocks_stride,
                             max_pools, static_cast<int>(st.block_size), cr, qsa_block_topk);
                         check_cuda(cudaGetLastError(), "qsa_score_pools_d128_h4_kernel");
 
                         qsa_select_topk_kernel<<<ct, 256, 0, st.stream>>>(
                             meta.starts, meta.contexts,
-                            qsa_score_scratch.as<uint32_t>(), qsa_sel_blocks.as<int32_t>(),
-                            qsa_sel_counts.as<int32_t>(), t0, num_seqs,
+                            fa.qsa_score, fa.qsa_sel_blocks,
+                            fa.qsa_sel_counts, t0, num_seqs,
                             max_pools, cr, qsa_block_topk);
                         check_cuda(cudaGetLastError(), "qsa_select_topk_kernel");
                     } else {
                         qsa_select_blocks_kernel<<<ct, 256, 0, st.stream>>>(
-                            qsa_q_buf.as<fp16>(), layer_qsa_pooled_k,
+                            fa.qsa_q, layer_qsa_pooled_k,
                             meta.starts, meta.contexts, meta.tables,
-                            qsa_score_scratch.as<uint32_t>(), qsa_sel_blocks.as<int32_t>(),
-                            qsa_sel_counts.as<int32_t>(), t0, num_seqs, max_blocks_stride,
+                            fa.qsa_score, fa.qsa_sel_blocks,
+                            fa.qsa_sel_counts, t0, num_seqs, max_blocks_stride,
                             max_pools, static_cast<int>(st.block_size), cr, idx_h, idx_dk, qsa_block_topk);
                         check_cuda(cudaGetLastError(), "qsa_select_blocks_kernel");
                     }
@@ -4028,10 +4230,10 @@ struct Engine {
                                                 : qwen4_attn::launch_d256_gqa8_prefill<false>;
                 check_cuda(launch(
                     st.stream,
-                    st.q_buf.template as<fp16>(), layer_k_cache, layer_v_cache,
+                    fa.q_buf, layer_k_cache, layer_v_cache,
                     meta.starts, meta.contexts, meta.tables,
-                    qsa_sel_blocks.as<int32_t>(), qsa_sel_counts.as<int32_t>(),
-                    st.attn_out_buf.template as<fp16>(),
+                    fa.qsa_sel_blocks, fa.qsa_sel_counts,
+                    fa.attn_out,
                     T, num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
                     static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk, use_qsa_sparse),
                     "qwen4_prefill_d256_gqa8");
@@ -4042,10 +4244,10 @@ struct Engine {
                     : (split ? qwen4_kv::paged_attention_d256_gqa8_int4_kernel<false, true>
                              : qwen4_kv::paged_attention_d256_gqa8_int4_kernel<false, false>);
                 attention<<<dim3(T, num_groups, partitions), 256, 0, st.stream>>>(
-                    st.q_buf.template as<fp16>(), k_int4, v_int4,
+                    fa.q_buf, k_int4, v_int4,
                     meta.starts, meta.contexts, meta.tables,
-                    qsa_sel_blocks.as<int32_t>(), qsa_sel_counts.as<int32_t>(),
-                    st.attn_out_buf.template as<fp16>(), attn_partials_d256.as<Partial256>(),
+                    fa.qsa_sel_blocks, fa.qsa_sel_counts,
+                    fa.attn_out, attn_partials_d256.as<Partial256>(),
                     num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
                     static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk);
                 check_cuda(cudaGetLastError(), "qwen4_kv::paged_attention_d256_gqa8_int4_kernel");
@@ -4054,10 +4256,10 @@ struct Engine {
                     ? (split ? qwen4_paged_attention_d256_gqa8_kernel<true, true> : qwen4_paged_attention_d256_gqa8_kernel<true, false>)
                     : (split ? qwen4_paged_attention_d256_gqa8_kernel<false, true> : qwen4_paged_attention_d256_gqa8_kernel<false, false>);
                 attention<<<dim3(T, num_groups, partitions), 256, 0, st.stream>>>(
-                    st.q_buf.template as<fp16>(), k_fp16, v_fp16,
+                    fa.q_buf, k_fp16, v_fp16,
                     meta.starts, meta.contexts, meta.tables,
-                    qsa_sel_blocks.as<int32_t>(), qsa_sel_counts.as<int32_t>(),
-                    st.attn_out_buf.template as<fp16>(), attn_partials_d256.as<Partial256>(),
+                    fa.qsa_sel_blocks, fa.qsa_sel_counts,
+                    fa.attn_out, attn_partials_d256.as<Partial256>(),
                     num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
                     static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk);
                 check_cuda(cudaGetLastError(), "qwen4_paged_attention_d256_gqa8_kernel");
@@ -4066,7 +4268,7 @@ struct Engine {
                 auto merge = use_qsa_sparse ? qwen4_kv::merge_d256_kernel<true> : qwen4_kv::merge_d256_kernel<false>;
                 merge<<<dim3(NH, T), 256, 0, st.stream>>>(
                     attn_partials_d256.as<Partial256>(), meta.starts, meta.contexts,
-                    qsa_sel_counts.as<int32_t>(), st.attn_out_buf.template as<fp16>(),
+                    fa.qsa_sel_counts, fa.attn_out,
                     num_seqs, partitions);
                 check_cuda(cudaGetLastError(), "qwen4_kv::merge_d256_kernel");
             }
@@ -4075,37 +4277,37 @@ struct Engine {
                 ? qwen4_kv::paged_attention_d256_generic_int4_kernel<true>
                 : qwen4_kv::paged_attention_d256_generic_int4_kernel<false>;
             attention<<<dim3(T, NH), 32, 0, st.stream>>>(
-                st.q_buf.template as<fp16>(), k_int4, v_int4,
+                fa.q_buf, k_int4, v_int4,
                 meta.starts, meta.contexts, meta.tables,
-                qsa_sel_blocks.as<int32_t>(), qsa_sel_counts.as<int32_t>(),
-                st.attn_out_buf.template as<fp16>(), num_seqs, NH, NKV,
+                fa.qsa_sel_blocks, fa.qsa_sel_counts,
+                fa.attn_out, num_seqs, NH, NKV,
                 static_cast<int>(st.block_size), max_blocks_stride,
                 static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk);
             check_cuda(cudaGetLastError(), "qwen4_kv::paged_attention_d256_generic_int4_kernel");
         } else if (use_qsa_sparse) {
             qsa_paged_attention_kernel<<<dim3(T, NH), 128, 0, st.stream>>>(
-                st.q_buf.template as<fp16>(), k_fp16, v_fp16,
+                fa.q_buf, k_fp16, v_fp16,
                 meta.starts, meta.contexts, meta.tables,
-                qsa_sel_blocks.as<int32_t>(), qsa_sel_counts.as<int32_t>(),
-                st.attn_out_buf.template as<fp16>(), num_seqs, NH, NKV, D,
+                fa.qsa_sel_blocks, fa.qsa_sel_counts,
+                fa.attn_out, num_seqs, NH, NKV, D,
                 static_cast<int>(st.block_size), max_blocks_stride,
                 static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk);
             check_cuda(cudaGetLastError(), "qsa_paged_attention_kernel");
         } else {
             paged_attention_generic_kernel<<<dim3(T, NH), 128, 0, st.stream>>>(
-                st.q_buf.template as<fp16>(), k_fp16, v_fp16,
+                fa.q_buf, k_fp16, v_fp16,
                 meta.starts, meta.contexts, meta.tables,
-                st.attn_out_buf.template as<fp16>(), num_seqs, NH, NKV, D,
+                fa.attn_out, num_seqs, NH, NKV, D,
                 static_cast<int>(st.block_size), max_blocks_stride);
             check_cuda(cudaGetLastError(), "paged_attention_generic_kernel(qwen4)");
         }
 
         size_t qn = static_cast<size_t>(T) * Q_DIM;
         mul_sigmoid_fp16_kernel<<<(qn + 255) / 256, 256, 0, st.stream>>>(
-            st.attn_out_buf.template as<fp16>(), fa_gate.as<fp16>(), qn);
+            fa.attn_out, fa.gate, qn);
         check_cuda(cudaGetLastError(), "mul_sigmoid_fp16_kernel");
 
-        exl3::project(st.stream, ly.o_proj, T, Q_DIM, H, st.attn_out_buf.template as<fp16>(),
+        exl3::project(st.stream, ly.o_proj, T, Q_DIM, H, fa.attn_out,
                       sublayer_out.as<float>(), st.exl_scratch, false);
         check_cuda(cudaGetLastError(), "qwen4 attn sublayer");
 
@@ -4116,47 +4318,49 @@ struct Engine {
     }
 
     template <typename State>
-    void run_moe_ungrouped(State& st, const Qwen4Layer& ly, int cm, int m_off, int H, int MOE_I, int K) {
+    void run_moe_ungrouped(State& st, const Qwen4Layer& ly, const MoeView& mv,
+                           int cm, int m_off, int H, int MOE_I, int K) {
         moe_exl3_transform_kernel<<<dim3(H / 128, cm), 32, 0, st.stream>>>(
-            sublayer_in.as<fp16>(), moe_topk_idx.as<int32_t>(),
-            ly.exp_gate_ptrs.suh.as<const fp16*>(), moe_x_rot_g.as<fp16>(), H, K, m_off, false);
+            sublayer_in.as<fp16>(), mv.topk_idx,
+            ly.exp_gate_ptrs.suh.as<const fp16*>(), mv.x_rot_g, H, K, m_off, false);
         moe_exl3_transform_kernel<<<dim3(H / 128, cm), 32, 0, st.stream>>>(
-            sublayer_in.as<fp16>(), moe_topk_idx.as<int32_t>(),
-            ly.exp_up_ptrs.suh.as<const fp16*>(), moe_x_rot_u.as<fp16>(), H, K, m_off, false);
+            sublayer_in.as<fp16>(), mv.topk_idx,
+            ly.exp_up_ptrs.suh.as<const fp16*>(), mv.x_rot_u, H, K, m_off, false);
 
         int sp_gu = moe_splits(cm, H, MOE_I);
-        launch_moe_product(st.stream, ly.exp_gate_ptrs, moe_x_rot_g.as<fp16>(),
-                           moe_topk_idx.as<int32_t>(), moe_partial_g.as<float>(), cm, H, MOE_I, sp_gu, m_off);
-        launch_moe_product(st.stream, ly.exp_up_ptrs, moe_x_rot_u.as<fp16>(),
-                           moe_topk_idx.as<int32_t>(), moe_partial_u.as<float>(), cm, H, MOE_I, sp_gu, m_off);
+        launch_moe_product(st.stream, ly.exp_gate_ptrs, mv.x_rot_g,
+                           mv.topk_idx, mv.partial_g, cm, H, MOE_I, sp_gu, m_off);
+        launch_moe_product(st.stream, ly.exp_up_ptrs, mv.x_rot_u,
+                           mv.topk_idx, mv.partial_u, cm, H, MOE_I, sp_gu, m_off);
 
         moe_exl3_finish_silu_mul_kernel<<<dim3(MOE_I / 128, cm), 32, 0, st.stream>>>(
-            moe_partial_g.as<float>(), moe_partial_u.as<float>(), moe_topk_idx.as<int32_t>(),
+            mv.partial_g, mv.partial_u, mv.topk_idx,
             ly.exp_gate_ptrs.svh.as<const fp16*>(), ly.exp_up_ptrs.svh.as<const fp16*>(),
-            moe_act.as<fp16>(), cm, MOE_I, sp_gu, m_off);
+            mv.act, cm, MOE_I, sp_gu, m_off);
         check_cuda(cudaGetLastError(), "moe_exl3_finish_silu_mul_kernel");
 
         moe_exl3_transform_kernel<<<dim3(MOE_I / 128, cm), 32, 0, st.stream>>>(
-            moe_act.as<fp16>(), moe_topk_idx.as<int32_t>(),
-            ly.exp_down_ptrs.suh.as<const fp16*>(), moe_x_rot_g.as<fp16>(), MOE_I, K, m_off, true);
+            mv.act, mv.topk_idx,
+            ly.exp_down_ptrs.suh.as<const fp16*>(), mv.x_rot_g, MOE_I, K, m_off, true);
 
         int sp_d = moe_splits(cm, MOE_I, H);
-        launch_moe_product(st.stream, ly.exp_down_ptrs, moe_x_rot_g.as<fp16>(),
-                           moe_topk_idx.as<int32_t>(), moe_partial_g.as<float>(), cm, MOE_I, H, sp_d, m_off);
+        launch_moe_product(st.stream, ly.exp_down_ptrs, mv.x_rot_g,
+                           mv.topk_idx, mv.partial_g, cm, MOE_I, H, sp_d, m_off);
 
         moe_exl3_finish_f32_kernel<<<dim3(H / 128, cm), 32, 0, st.stream>>>(
-            moe_partial_g.as<float>(), moe_topk_idx.as<int32_t>(),
-            ly.exp_down_ptrs.svh.as<const fp16*>(), moe_down_out.as<float>(), cm, H, sp_d, m_off);
+            mv.partial_g, mv.topk_idx,
+            ly.exp_down_ptrs.svh.as<const fp16*>(), mv.down_out_ungrouped, cm, H, sp_d, m_off);
         check_cuda(cudaGetLastError(), "moe_exl3_finish_f32_kernel");
     }
 
     template <typename State>
-    void run_moe_routed_experts(State& st, const Qwen4Layer& ly, int T, int H, int MOE_I, int E, int K) {
+    void run_moe_routed_experts(State& st, const Qwen4Layer& ly, const MoeView& mv,
+                                int T, int H, int MOE_I, int E, int K) {
         if (launch_moe_small_routed_experts(
-                st.stream, sublayer_in.as<fp16>(), moe_topk_idx.as<int32_t>(), moe_topk_w.as<float>(),
+                st.stream, sublayer_in.as<fp16>(), mv.topk_idx, mv.topk_w,
                 ly.exp_gate_ptrs, ly.exp_up_ptrs, ly.exp_down_ptrs, moe_small,
-                moe_partial_g.as<float>(), moe_partial_g.bytes,
-                moe_x_rot_g.as<fp16>(), moe_down_out.as<float>(), sublayer_out.as<float>(),
+                mv.partial_g, mv.partial_g_bytes,
+                mv.x_rot_g, mv.down_out_ungrouped, sublayer_out.as<float>(),
                 T, H, MOE_I, K)) {
             return;
         }
@@ -4177,20 +4381,20 @@ struct Engine {
             if (grouped) {
                 fp16* x_rot_down = st.exl_scratch.partial.template as<fp16>();
                 const int max_tiles = moe_grouped_max_tiles(cm, E);
-                launch_moe_buckets(st.stream, moe_grouped, moe_topk_idx.as<int32_t>(), cm, m_off, E);
+                launch_moe_buckets(st.stream, moe_grouped, mv.topk_idx, cm, m_off, E);
                 launch_moe_grouped_gate_up(
                     st.stream, sublayer_in.as<fp16>(), moe_grouped,
                     ly.exp_gate_ptrs, ly.exp_up_ptrs, ly.exp_down_ptrs,
                     x_rot_down, max_tiles, H, MOE_I, K, t0, cm, E);
                 launch_moe_grouped_down_reduce(
                     st.stream, x_rot_down, moe_grouped, ly.exp_down_ptrs,
-                    moe_down_out.as<float>(), moe_topk_w.as<float>(), sublayer_out.as<float>(),
+                    mv.down_out_grouped, mv.topk_w, sublayer_out.as<float>(),
                     max_tiles, ct, t0, K, MOE_I, H);
             } else {
-                run_moe_ungrouped(st, ly, cm, m_off, H, MOE_I, K);
+                run_moe_ungrouped(st, ly, mv, cm, m_off, H, MOE_I, K);
                 size_t red_n = static_cast<size_t>(ct) * H;
                 moe_weighted_reduce_kernel<<<(red_n + 255) / 256, 256, 0, st.stream>>>(
-                    moe_down_out.as<float>(), moe_topk_w.as<float>(), sublayer_out.as<float>(), ct, t0, K, H);
+                    mv.down_out_ungrouped, mv.topk_w, sublayer_out.as<float>(), ct, t0, K, H);
                 check_cuda(cudaGetLastError(), "moe_weighted_reduce_kernel");
             }
             t0 += ct;
@@ -4223,20 +4427,22 @@ struct Engine {
 
         run_hc_mix(st, ly.attn_hc, streams, T, sublayer_in.as<fp16>(), nullptr);
 
-        exl3::project(st.stream, ly.k_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
-                      fa_k.as<fp16>(), st.exl_scratch, false);
-        exl3::project(st.stream, ly.v_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
-                      fa_v.as<fp16>(), st.exl_scratch, false);
+        const FaView fa = fa_view(static_cast<size_t>(T), stage_scratch.ptr);
 
-        write_attention_cache(st, ly, meta, layer_k_cache, layer_v_cache, T, 0);
+        exl3::project(st.stream, ly.k_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
+                      fa.k, st.exl_scratch, false);
+        exl3::project(st.stream, ly.v_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
+                      fa.v, st.exl_scratch, false);
+
+        write_attention_cache(st, ly, meta, fa, layer_k_cache, layer_v_cache, T, 0);
 
         if (qsa_active) {
             const int idx_h = static_cast<int>(cfg.indexer_n_heads);
             const int idx_dk = static_cast<int>(cfg.indexer_head_dim);
             exl3::project(st.stream, ly.idx_qk_proj, T, H, (idx_h + 1) * idx_dk, sublayer_in.as<fp16>(),
-                          qsa_qk_buf.as<fp16>(), st.exl_scratch, false);
+                          fa.qsa_qk, st.exl_scratch, false);
             run_qsa_pool_and_history(
-                st, ly, layer_qsa_raw_k_hist, layer_qsa_hist_len, layer_qsa_pooled_k,
+                st, fa, ly, layer_qsa_raw_k_hist, layer_qsa_hist_len, layer_qsa_pooled_k,
                 meta, seq_slots_dev, num_seqs, max_blocks_stride, max_q_len);
         }
     }
@@ -4258,22 +4464,24 @@ struct Engine {
             run_hc_mix(st, ly.mlp_hc, streams, T, sublayer_in.as<fp16>(), hc_post.as<float>());
         }
 
-        run_moe_router(st, sublayer_in.as<fp16>(), ly.router_gate.as<fp16>(), T, H, E, K);
+        const MoeView mv = moe_view(static_cast<size_t>(T), st.exl_scratch.partial.bytes, stage_scratch.ptr);
 
-        run_moe_routed_experts(st, ly, T, H, MOE_I, E, K);
+        run_moe_router(st, sublayer_in.as<fp16>(), ly.router_gate.as<fp16>(), mv, T, H, E, K);
 
-        // Shared expert + sigmoid gate
+        run_moe_routed_experts(st, ly, mv, T, H, MOE_I, E, K);
+
+        // Shared expert + sigmoid gate (reuses stage_scratch after routed experts finish)
         exl3::project(st.stream, ly.sh_gate_proj, T, H, SH_I, sublayer_in.as<fp16>(),
-                      sh_gate_buf.as<fp16>(), st.exl_scratch, false);
+                      mv.sh_gate, st.exl_scratch, false);
         exl3::project(st.stream, ly.sh_up_proj, T, H, SH_I, sublayer_in.as<fp16>(),
-                      sh_up_buf.as<fp16>(), st.exl_scratch, false);
+                      mv.sh_up, st.exl_scratch, false);
         size_t sh_n = static_cast<size_t>(T) * SH_I;
         silu_mul_2buf_fp16_kernel<<<(sh_n + 255) / 256, 256, 0, st.stream>>>(
-            sh_gate_buf.as<fp16>(), sh_up_buf.as<fp16>(), sh_act_buf.as<fp16>(), sh_n);
-        exl3::project(st.stream, ly.sh_down_proj, T, SH_I, H, sh_act_buf.as<fp16>(),
-                      sh_out_buf.as<float>(), st.exl_scratch, false);
+            mv.sh_gate, mv.sh_up, mv.sh_act, sh_n);
+        exl3::project(st.stream, ly.sh_down_proj, T, SH_I, H, mv.sh_act,
+                      mv.sh_out, st.exl_scratch, false);
         moe_add_shared_gate_kernel<<<T, 256, 0, st.stream>>>(
-            sublayer_in.as<fp16>(), ly.shared_gate.as<fp16>(), sh_out_buf.as<float>(),
+            sublayer_in.as<fp16>(), ly.shared_gate.as<fp16>(), mv.sh_out,
             sublayer_out.as<float>(), H);
         check_cuda(cudaGetLastError(), "moe_add_shared_gate_kernel");
 
@@ -4336,10 +4544,11 @@ struct Engine {
         }
 
         // 2. Decoder layers
+        const HcView hcv_check = hc_view(static_cast<size_t>(T), stage_scratch.ptr);
         const bool fuse_hc_apply = !capture && hc_prefill::can_use(
             T, HC_FAST_MAX_ROWS, HC, H, static_cast<int>(cfg.hc_lowrank),
-            streams_buf.as<float>(), nullptr, hc_w.as<fp16>(),
-            sublayer_in.as<fp16>(), hc_tmp.as<fp16>());
+            streams_buf.as<float>(), nullptr, hcv_check.work,
+            sublayer_in.as<fp16>(), hcv_check.tmp);
         bool pending_apply = false;
 
         for (uint32_t l = 0; l < model_cfg.num_hidden_layers; ++l) {
@@ -4347,11 +4556,16 @@ struct Engine {
             if (has_ple && static_cast<int32_t>(l) == cfg.ple_layer_idx) {
                 cudaEvent_t ready_ev = verify ? verify->ple_ready_event : ple_ready[slot_idx];
                 const uint16_t* ple_in = verify ? verify->ple_packed : d_ple_packed[slot_idx].as<uint16_t>();
+                const PleView ple = ple_view(static_cast<size_t>(T), stage_scratch.ptr);
+                fp16* ple_conv_dst = verify ? ple_normed_conv.as<fp16>() : ple.key;
+                if (verify && static_cast<size_t>(T) * HC_H * sizeof(fp16) > ple_normed_conv.bytes) {
+                    throw std::runtime_error("verify PLE batch exceeds reserved ple_normed_conv buffer");
+                }
                 // A replay must wait for this step's host gather, not the record at capture time.
                 check_cuda(cudaStreamWaitEvent(st.stream, ready_ev, capture ? cudaEventWaitExternal : 0),
                            "wait ple ready");
                 ple_dequant_kernel<<<T * ngram.num_heads, ngram.head_dim, 0, st.stream>>>(
-                    ple_in, ngram.head_bias.as<fp16>(), ple_emb.as<fp16>(),
+                    ple_in, ngram.head_bias.as<fp16>(), ple.emb,
                     ngram.num_heads, ngram.head_dim, ngram.row_words, ngram.bits_k);
                 check_cuda(cudaGetLastError(), "ple_dequant_kernel");
 
@@ -4359,32 +4573,32 @@ struct Engine {
                 const int embed = static_cast<int>(cfg.ple_embed_dim);
                 const int step = verify ? 1 : T;
                 for (int t = 0; t < T; t += step) {
-                    const fp16* src = ple_emb.as<fp16>() + size_t(t) * embed;
+                    const fp16* src = ple.emb + size_t(t) * embed;
                     st.run_cublas_gemm(step, HC_H, embed, src, ple_w.key_proj.as<fp16>(),
-                                       ple_key.as<fp16>() + size_t(t) * HC_H, false);
+                                       ple.key + size_t(t) * HC_H, false);
                     st.run_cublas_gemm(step, H, embed, src, ple_w.value_proj.as<fp16>(),
-                                       ple_val.as<fp16>() + size_t(t) * H, false);
+                                       ple.val + size_t(t) * H, false);
                 }
 
                 ple_norm_gate_kernel<<<dim3(T, HC), 256, 0, st.stream>>>(
-                    streams_buf.as<float>(), ple_key.as<fp16>(), ple_val.as<fp16>(),
+                    streams_buf.as<float>(), ple.key, ple.val,
                     ple_w.norm_key.as<fp16>(), ple_w.norm_query.as<fp16>(), ple_w.norm_conv.as<fp16>(),
-                    ple_gated.as<float>(), ple_normed_conv.as<fp16>(),
+                    ple.gate_scalar, ple_conv_dst,
                     HC, H, eps, 1.0f / std::sqrt(static_cast<float>(H)));
                 check_cuda(cudaGetLastError(), "ple_norm_gate_kernel");
 
                 if (verify) {
                     ple_dilated_conv_add_kernel<false><<<dim3(num_seqs, (HC_H + 255) / 256), 256, 0, st.stream>>>(
-                        streams_buf.as<float>(), ple_gated.as<float>(), ple_normed_conv.as<fp16>(),
+                        streams_buf.as<float>(), ple.gate_scalar, ple.val, ple_conv_dst,
                         ple_w.conv1d.as<fp16>(), ple_conv_state.as<fp16>(),
                         meta.starts, seq_slots_dev, seq_resets_dev,
-                        HC_H, static_cast<int>(cfg.ple_conv_kernel_size), static_cast<int>(cfg.ngram_size));
+                        HC, H, static_cast<int>(cfg.ple_conv_kernel_size), static_cast<int>(cfg.ngram_size));
                 } else {
                     ple_dilated_conv_add_kernel<true><<<dim3(num_seqs, (HC_H + 255) / 256), 256, 0, st.stream>>>(
-                        streams_buf.as<float>(), ple_gated.as<float>(), ple_normed_conv.as<fp16>(),
+                        streams_buf.as<float>(), ple.gate_scalar, ple.val, ple_conv_dst,
                         ple_w.conv1d.as<fp16>(), ple_conv_state.as<fp16>(),
                         meta.starts, seq_slots_dev, seq_resets_dev,
-                        HC_H, static_cast<int>(cfg.ple_conv_kernel_size), static_cast<int>(cfg.ngram_size));
+                        HC, H, static_cast<int>(cfg.ple_conv_kernel_size), static_cast<int>(cfg.ngram_size));
                 }
                 check_cuda(cudaGetLastError(), "ple_dilated_conv_add_kernel");
             }
@@ -4413,23 +4627,23 @@ struct Engine {
                     run_hc_mix(st, ly.attn_hc, streams_buf.as<float>(), T, sublayer_in.as<fp16>(), hc_post.as<float>());
                 }
 
+                const GdnView gdn = gdn_view(static_cast<size_t>(T), static_cast<size_t>(num_seqs), stage_scratch.ptr);
+
                 fp16* qkv_raw_dst = verify
                     ? (verify->saved_gdn_qkv_raw + static_cast<size_t>(ly.gdn_idx) * verify->max_k * fdim_qkv)
-                    : gdn_qkv_raw.as<fp16>();
+                    : gdn.qkv_raw;
                 fp16* qkv_conv_dst = verify
                     ? (verify->saved_gdn_qkv_conv + static_cast<size_t>(ly.gdn_idx) * verify->max_k * fdim_qkv)
-                    : gdn_qkv_conv.as<fp16>();
+                    : gdn.qkv_conv;
                 float* beta_dst = verify
                     ? (verify->saved_gdn_beta + static_cast<size_t>(ly.gdn_idx) * verify->max_k * NV)
-                    : gdn_beta.as<float>();
+                    : gdn.beta;
                 float* g_dst = verify
                     ? (verify->saved_gdn_g + static_cast<size_t>(ly.gdn_idx) * verify->max_k * NV)
-                    : gdn_g.as<float>();
+                    : gdn.g;
 
                 exl3::project(st.stream, ly.gdn_qkv, T, H, fdim_qkv, sublayer_in.as<fp16>(),
                               qkv_raw_dst, st.exl_scratch, false);
-                exl3::project(st.stream, ly.gdn_z, T, H, v_dim, sublayer_in.as<fp16>(),
-                              gdn_z.as<fp16>(), st.exl_scratch, false);
 
                 launch_gdn_ba_gate(
                     st.stream, sublayer_in.as<fp16>(), ly.gdn_b.as<fp16>(), ly.gdn_a.as<fp16>(),
@@ -4447,7 +4661,7 @@ struct Engine {
 
                     gdn_recurrent_scan_d128_kernel<false><<<dim3(num_seqs, NV, 4), dim3(32, 4), 0, st.stream>>>(
                         qkv_conv_dst, beta_dst, g_dst,
-                        gdn_rec_states[ly.gdn_idx].as<float>(), gdn_core_out.as<float>(),
+                        gdn_rec_states[ly.gdn_idx].as<float>(), gdn.core_out,
                         meta.starts, seq_slots_dev, seq_resets_dev, NK, NV);
                     check_cuda(cudaGetLastError(), "gdn_recurrent_scan_d128_kernel");
                 } else {
@@ -4472,35 +4686,39 @@ struct Engine {
                     if (!capture && !media && max_q_len >= gdn_prefill::CHUNK_SIZE &&
                         NK > 0 && (NV % NK) == 0) {
                         check_cuda(gdn_prefill::launch_chunk_scan_d128(
-                            st.stream, gdn_prefill_scratch,
+                            st.stream, gdn.prefill,
                             qkv_conv_dst, beta_dst, g_dst,
-                            gdn_rec_states[ly.gdn_idx].as<float>(), gdn_core_out.as<float>(),
+                            gdn_rec_states[ly.gdn_idx].as<float>(), gdn.core_out,
                             meta.starts, seq_slots_dev, seq_resets_dev,
                             T, num_seqs, NK, NV), "gdn_prefill::launch_chunk_scan_d128");
                     } else {
                         gdn_recurrent_scan_d128_kernel<true><<<dim3(num_seqs, NV, 4), dim3(32, 4), 0, st.stream>>>(
                             qkv_conv_dst, beta_dst, g_dst,
-                            gdn_rec_states[ly.gdn_idx].as<float>(), gdn_core_out.as<float>(),
+                            gdn_rec_states[ly.gdn_idx].as<float>(), gdn.core_out,
                             meta.starts, seq_slots_dev, seq_resets_dev, NK, NV);
                         check_cuda(cudaGetLastError(), "gdn_recurrent_scan_d128_kernel");
                     }
                 }
 
+                // Project z after scan finishes so z/normed_out reuse qkv_conv/prefill storage.
+                exl3::project(st.stream, ly.gdn_z, T, H, v_dim, sublayer_in.as<fp16>(),
+                              gdn.z, st.exl_scratch, false);
+
                 if (T >= 32 && DV == 128) {
                     const size_t total_heads = static_cast<size_t>(T) * static_cast<size_t>(NV);
                     const unsigned int blocks = static_cast<unsigned int>((total_heads + 3) / 4);
                     gdn_gated_rmsnorm_warp_d128_kernel<<<blocks, 128, 0, st.stream>>>(
-                        gdn_core_out.as<float>(), gdn_z.as<fp16>(), ly.gdn_norm.as<fp16>(),
-                        gdn_normed_out.as<fp16>(), total_heads, eps, cfg.output_gate_sigmoid != 0);
+                        gdn.core_out, gdn.z, ly.gdn_norm.as<fp16>(),
+                        gdn.normed_out, total_heads, eps, cfg.output_gate_sigmoid != 0);
                     check_cuda(cudaGetLastError(), "gdn_gated_rmsnorm_warp_d128_kernel");
                 } else {
                     gdn_gated_rmsnorm_kernel<<<dim3(T, NV), DV, 0, st.stream>>>(
-                        gdn_core_out.as<float>(), gdn_z.as<fp16>(), ly.gdn_norm.as<fp16>(),
-                        gdn_normed_out.as<fp16>(), NV, DV, eps, cfg.output_gate_sigmoid != 0);
+                        gdn.core_out, gdn.z, ly.gdn_norm.as<fp16>(),
+                        gdn.normed_out, NV, DV, eps, cfg.output_gate_sigmoid != 0);
                     check_cuda(cudaGetLastError(), "gdn_gated_rmsnorm_kernel");
                 }
 
-                exl3::project(st.stream, ly.gdn_out, T, v_dim, H, gdn_normed_out.as<fp16>(),
+                exl3::project(st.stream, ly.gdn_out, T, v_dim, H, gdn.normed_out,
                               sublayer_out.as<float>(), st.exl_scratch, false);
                 check_cuda(cudaGetLastError(), "qwen4 attn sublayer");
 

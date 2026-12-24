@@ -234,12 +234,8 @@ struct Engine {
         void finish_recorded() { active = false; }
     };
 
-    // MTP-local scratchpads (target attention/MoE/HC scratchpads are reused from qwen4::Engine).
-    DeviceBuf normed_hidden;   // [T, HC * H] fp16
-    DeviceBuf fc_hidden_out;   // [T, HC * H] fp16
-    DeviceBuf normed_emb;      // [T, H] fp16
-    DeviceBuf fc_emb_out;      // [T, H] fp16
-    DeviceBuf streams_buf;     // [T, HC, H] fp32
+    // MTP-local scratchpads (input projections and streams_buf reuse qwen4::Engine's
+    // single-stream stage_scratch and streams_buf, which are dead between target steps).
     DeviceBuf out_hidden[2];   // [B, HC * H] fp16 ping-pong buffers for multi-step drafting
     DeviceBuf d_hidden_src;    // [T] int32
     DeviceBuf d_carry_src;     // [num_seqs] int32
@@ -375,19 +371,9 @@ struct Engine {
 
     template <typename State>
     void ensure_scratchpads(State& st, qwen4::Engine& q4, size_t T, size_t NS, size_t num_seqs, size_t bt_elems) try {
-        const size_t H = q4.model_cfg.hidden_size;
-        const size_t HC = q4.cfg.hc_count;
-        const size_t HC_H = HC * H;
-        const size_t T_pad = (std::max<size_t>(T, 1) + 15) & ~static_cast<size_t>(15);
-
         q4.ensure_scratchpads(st, std::max<size_t>(T, 1), NS, num_seqs, bt_elems);
 
         bool moved = false;
-        moved |= normed_hidden.ensure(T_pad * HC_H * sizeof(fp16));
-        moved |= fc_hidden_out.ensure(T_pad * HC_H * sizeof(fp16));
-        moved |= normed_emb.ensure(T_pad * H * sizeof(fp16));
-        moved |= fc_emb_out.ensure(T_pad * H * sizeof(fp16));
-        moved |= streams_buf.ensure(T_pad * HC_H * sizeof(float));
         moved |= d_hidden_src.ensure(std::max<size_t>(T, 1) * sizeof(int32_t));
         moved |= d_meta_packed.ensure(StepMetadata::bytes(std::max<size_t>(T, 1), NS, num_seqs, bt_elems));
         if (moved) ++buf_gen;
@@ -420,27 +406,29 @@ struct Engine {
         const int HC_H = HC * H;
         const int V = static_cast<int>(q4.model_cfg.vocab_size);
         const float eps = q4.model_cfg.rms_norm_eps;
+        float* streams = q4.streams_buf.as<float>();
+        const auto in_view = q4.mtp_input_view(static_cast<size_t>(T), q4.stage_scratch.ptr);
 
         // 1. MTP input layer: full-width norm(hidden) -> per-stream fc_hidden, norm(embed) -> fc_embedding
         mtp_norm_hidden_kernel<<<T, 256, 0, st.stream>>>(
             q4.mtp_target_hidden.as<fp16>(), carry_hidden.as<fp16>(), direct_hidden_dev,
-            hidden_src_dev, pre_fc_norm_hidden.as<fp16>(), normed_hidden.as<fp16>(), HC_H, eps);
+            hidden_src_dev, pre_fc_norm_hidden.as<fp16>(), in_view.normed_hidden, HC_H, eps);
         check_cuda(cudaGetLastError(), "mtp_norm_hidden_kernel");
 
-        exl3::project(st.stream, fc_hidden, T * HC, H, H, normed_hidden.as<fp16>(),
-                      fc_hidden_out.as<fp16>(), st.exl_scratch, false);
+        exl3::project(st.stream, fc_hidden, T * HC, H, H, in_view.normed_hidden,
+                      in_view.fc_hidden_out, st.exl_scratch, false);
 
         mtp_embed_norm_kernel<<<T, 256, 0, st.stream>>>(
             st.embed_tokens.template as<fp16>(), meta.tokens, prev_tokens_dev,
-            pre_fc_norm_embedding.as<fp16>(), normed_emb.as<fp16>(), H, eps);
+            pre_fc_norm_embedding.as<fp16>(), in_view.normed_emb, H, eps);
         check_cuda(cudaGetLastError(), "mtp_embed_norm_kernel");
 
-        exl3::project(st.stream, fc_embedding, T, H, H, normed_emb.as<fp16>(),
-                      fc_emb_out.as<fp16>(), st.exl_scratch, false);
+        exl3::project(st.stream, fc_embedding, T, H, H, in_view.normed_emb,
+                      in_view.fc_emb_out, st.exl_scratch, false);
 
         size_t total_stream_elems = static_cast<size_t>(T) * HC_H;
         mtp_combine_streams_kernel<<<(total_stream_elems + 255) / 256, 256, 0, st.stream>>>(
-            fc_hidden_out.as<fp16>(), fc_emb_out.as<fp16>(), streams_buf.as<float>(), T, HC, H);
+            in_view.fc_hidden_out, in_view.fc_emb_out, streams, T, HC, H);
         check_cuda(cudaGetLastError(), "mtp_combine_streams_kernel");
 
         // Fast KV-only path when neither hidden export nor sampling is requested (prefill priming / post-verify refill).
@@ -451,7 +439,7 @@ struct Engine {
                 q4.qsa_active ? qsa_raw_k_hist.as<fp16>() : nullptr,
                 qsa_hist_len,
                 q4.qsa_active ? qsa_pooled_k_cache.as<fp16>() : nullptr,
-                streams_buf.as<float>(), meta, seq_slots_dev, T, num_seqs, max_blocks_stride, max_q_len);
+                streams, meta, seq_slots_dev, T, num_seqs, max_blocks_stride, max_q_len);
             return;
         }
 
@@ -462,25 +450,25 @@ struct Engine {
             q4.qsa_active ? qsa_raw_k_hist.as<fp16>() : nullptr,
             qsa_hist_len,
             q4.qsa_active ? qsa_pooled_k_cache.as<fp16>() : nullptr,
-            streams_buf.as<float>(), meta, seq_slots_dev, T, num_seqs, max_blocks_stride,
+            streams, meta, seq_slots_dev, T, num_seqs, max_blocks_stride,
             use_qsa_sparse, max_q_len, qwen4::Engine::AttentionPass::Draft);
 
-        q4.run_moe_sublayer(st, layer, streams_buf.as<float>(), T);
+        q4.run_moe_sublayer(st, layer, streams, T);
 
         // 3. Export pre-mixer FP16 stream stack (and round streams to FP16 when feeding mixer)
         if (out_hidden_dev || sample_count > 0) {
             mtp_export_stack_kernel<<<(total_stream_elems + 255) / 256, 256, 0, st.stream>>>(
-                streams_buf.as<float>(), out_hidden_dev, total_stream_elems, sample_count > 0);
+                streams, out_hidden_dev, total_stream_elems, sample_count > 0);
             check_cuda(cudaGetLastError(), "mtp_export_stack_kernel");
         }
 
         if (sample_count <= 0) return;
 
         // 4. Terminal MTP mixer collapse + shared target lm_head + GPU sampling
-        const float* mixer_in = streams_buf.as<float>();
+        const float* mixer_in = streams;
         if (sample_count != T) {
             qwen4::gather_streams_kernel<<<sample_count, 256, 0, st.stream>>>(
-                streams_buf.as<float>(), meta.indices, q4.sample_streams.as<float>(), HC_H);
+                streams, meta.indices, q4.sample_streams.as<float>(), HC_H);
             check_cuda(cudaGetLastError(), "gather_streams_kernel(mtp)");
             mixer_in = q4.sample_streams.as<float>();
         }
