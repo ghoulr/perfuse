@@ -1,0 +1,380 @@
+namespace api
+
+pub struct ChatRequest {
+    pub model: str
+    pub messages: Vec<tokenizer.ChatMessage>
+    pub max_tokens: u32
+    pub sampling: core.SamplingParams
+    pub stream: bool
+    pub include_usage: bool
+    pub stop: Vec<str>
+    pub enable_thinking: bool
+}
+
+pub struct CompletionRequest {
+    pub model: str
+    pub prompt: str
+    pub max_tokens: u32
+    pub sampling: core.SamplingParams
+    pub stream: bool
+    pub include_usage: bool
+    pub stop: Vec<str>
+}
+
+pub enum ApiError {
+    BadRequest { msg: str }
+    NotFound { msg: str }
+    TooManyRequests { msg: str }
+    Internal { msg: str }
+}
+
+priv fn parse_stop_field(cur: std.json.Cursor) -> Vec<str> fails { std.json.Bad, ApiError } {
+    let stops: Vec<str> = []
+    if cur.get_field("stop")? is .Some(sc) {
+        let kind = sc.kind()?
+        if kind is .Null {
+            return stops
+        } else if kind is .Str {
+            let s = sc.as_str()?
+            if !s.is_empty() {
+                stops.push(s)
+            }
+        } else if kind is .Array {
+            let arr = sc
+            while true {
+                let opt = arr.next_elem()?
+                let .Some(item) = opt else { break }
+                let s = item.as_str()?
+                if !s.is_empty() {
+                    stops.push(s)
+                }
+            }
+            if stops.len() > 4u64 {
+                fail ApiError.BadRequest { msg: "'stop' accepts at most 4 sequences" }
+            }
+        } else {
+            fail ApiError.BadRequest { msg: "'stop' must be a string or array of strings" }
+        }
+    }
+    stops
+}
+
+priv fn parse_sampling(cur: std.json.Cursor) -> core.SamplingParams fails { std.json.Bad, ApiError } {
+    let temp = cur.f64_or("temperature", 1.0)?
+    let top_p = cur.f64_or("top_p", 1.0)?
+    let top_k = cur.u64_or("top_k", 0u64)?
+    let seed = cur.u64_or("seed", 0u64)?
+
+    if temp < 0.0 || temp > 2.0 {
+        fail ApiError.BadRequest { msg: "'temperature' must be between 0 and 2" }
+    }
+    if top_p <= 0.0 || top_p > 1.0 {
+        fail ApiError.BadRequest { msg: "'top_p' must be in (0, 1]" }
+    }
+    if top_k > 0xFFFFFFFFu64 || seed > 0xFFFFFFFFu64 {
+        fail ApiError.BadRequest { msg: "'top_k' or 'seed' exceeds u32" }
+    }
+    core.SamplingParams {
+        temperature: temp.to_f32(),
+        top_p: top_p.to_f32(),
+        top_k: top_k.to_u32(),
+        seed: seed.to_u32(),
+    }
+}
+
+priv fn parse_max_tokens(cur: std.json.Cursor, fallback: u32) -> u32 fails { std.json.Bad, ApiError } {
+    let raw = if cur.get_field("max_completion_tokens")? is .Some(c) && !(c.kind()? is .Null) {
+        c.as_u64()?
+    } else if cur.get_field("max_tokens")? is .Some(c) && !(c.kind()? is .Null) {
+        c.as_u64()?
+    } else {
+        fallback.to_u64()
+    }
+    if raw > 0xFFFFFFFFu64 {
+        fail ApiError.BadRequest { msg: "'max_tokens' exceeds u32" }
+    }
+    raw.to_u32()
+}
+
+priv fn parse_include_usage(cur: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if cur.get_field("stream_options")? is .Some(so) {
+        if so.kind()? is .Object {
+            return so.bool_or("include_usage", false)?
+        }
+    }
+    false
+}
+
+priv fn ensure_single_json_doc(body: [u8]) fails { std.json.Bad, ApiError } {
+    let check = std.json.Cursor.new(body)
+    check.skip_value()?
+    if !check.at_end() {
+        fail ApiError.BadRequest { msg: "trailing garbage after JSON object" }
+    }
+}
+
+pub fn parse_chat_request(body: [u8]) -> ChatRequest fails { ApiError } {
+    let cur = std.json.Cursor.new(body)
+    try {
+        ensure_single_json_doc(body)?
+        let model = cur.field("model")?.as_str()?
+        if model.is_empty() {
+            fail ApiError.BadRequest { msg: "'model' must not be empty" }
+        }
+        let msgs_cur = cur.field("messages")?
+        let messages: Vec<tokenizer.ChatMessage> = []
+        while true {
+            let opt = msgs_cur.next_elem()?
+            let .Some(item) = opt else { break }
+            let role = item.field("role")?.as_str()?
+            let content = item.str_or("content", "")?
+            messages.push(tokenizer.ChatMessage { role, content })
+        }
+        if messages.is_empty() {
+            fail ApiError.BadRequest { msg: "'messages' must be a non-empty array" }
+        }
+        let max_tokens = parse_max_tokens(cur, 512u32)?
+        let sampling = parse_sampling(cur)?
+        let stream = cur.bool_or("stream", false)?
+        let include_usage = parse_include_usage(cur)?
+        let stop = parse_stop_field(cur)?
+        let enable_thinking = cur.bool_or("enable_thinking", false)?
+        if !enable_thinking {
+            if cur.get_field("chat_template_kwargs")? is .Some(kw) {
+                if kw.kind()? is .Object {
+                    enable_thinking = kw.bool_or("enable_thinking", false)?
+                }
+            }
+        }
+        ChatRequest { model, messages, max_tokens, sampling, stream, include_usage, stop, enable_thinking }
+    } catch {
+        std.json.Bad { .. } => fail ApiError.BadRequest { msg: "invalid JSON in chat completion request" }
+        _ => ?
+    }
+}
+
+pub fn parse_completion_request(body: [u8]) -> CompletionRequest fails { ApiError } {
+    let cur = std.json.Cursor.new(body)
+    try {
+        ensure_single_json_doc(body)?
+        let model = cur.field("model")?.as_str()?
+        if model.is_empty() {
+            fail ApiError.BadRequest { msg: "'model' must not be empty" }
+        }
+        let prompt = cur.field("prompt")?.as_str()?
+        if prompt.is_empty() {
+            fail ApiError.BadRequest { msg: "'prompt' must be a non-empty string" }
+        }
+        let max_tokens = parse_max_tokens(cur, 256u32)?
+        let sampling = parse_sampling(cur)?
+        let stream = cur.bool_or("stream", false)?
+        let include_usage = parse_include_usage(cur)?
+        let stop = parse_stop_field(cur)?
+        CompletionRequest { model, prompt, max_tokens, sampling, stream, include_usage, stop }
+    } catch {
+        std.json.Bad { .. } => fail ApiError.BadRequest { msg: "invalid JSON in completion request" }
+        _ => ?
+    }
+}
+
+pub fn finish_reason_str(reason: core.FinishReason) -> str {
+    match reason {
+        .Stop => "stop"
+        .Length => "length"
+    }
+}
+
+pub fn encode_error_json(message: str, err_type: str, code: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("error")
+    w.begin_object()
+    w.field_str("message", message)
+    w.field_str("type", err_type)
+    w.field_null("param")
+    w.field_str("code", code)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_models_json(model_id: str, created: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("object", "list")
+    w.key("data")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("id", model_id)
+    w.field_str("object", "model")
+    w.field_u64("created", created)
+    w.field_str("owned_by", "perfuse")
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_chat_response_json(
+    req_id: str,
+    created: u64,
+    model_id: str,
+    content: str,
+    finish_reason: core.FinishReason,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+) -> str {
+    let w = std.json.Writer.with_capacity(256u64 + content.len())
+    w.begin_object()
+    w.field_str("id", req_id)
+    w.field_str("object", "chat.completion")
+    w.field_u64("created", created)
+    w.field_str("model", model_id)
+    w.key("choices")
+    w.begin_array()
+    w.begin_object()
+    w.field_u64("index", 0u64)
+    w.key("message")
+    w.begin_object()
+    w.field_str("role", "assistant")
+    w.field_str("content", content)
+    w.end_object()
+    w.field_str("finish_reason", finish_reason_str(finish_reason))
+    w.end_object()
+    w.end_array()
+    w.key("usage")
+    w.begin_object()
+    w.field_u64("prompt_tokens", prompt_tokens)
+    w.field_u64("completion_tokens", completion_tokens)
+    w.field_u64("total_tokens", prompt_tokens + completion_tokens)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_chat_chunk_json(
+    req_id: str,
+    created: u64,
+    model_id: str,
+    include_role: bool,
+    delta_content: Option<str>,
+    finish_reason: Option<core.FinishReason>,
+) -> str {
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("id", req_id)
+    w.field_str("object", "chat.completion.chunk")
+    w.field_u64("created", created)
+    w.field_str("model", model_id)
+    w.key("choices")
+    w.begin_array()
+    w.begin_object()
+    w.field_u64("index", 0u64)
+    w.key("delta")
+    w.begin_object()
+    if include_role {
+        w.field_str("role", "assistant")
+    }
+    if delta_content is .Some(text) {
+        w.field_str("content", text)
+    }
+    w.end_object()
+    match finish_reason {
+        .Some(fr) => w.field_str("finish_reason", finish_reason_str(fr))
+        .None => w.field_null("finish_reason")
+    }
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_completion_response_json(
+    req_id: str,
+    created: u64,
+    model_id: str,
+    text: str,
+    finish_reason: core.FinishReason,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+) -> str {
+    let w = std.json.Writer.with_capacity(256u64 + text.len())
+    w.begin_object()
+    w.field_str("id", req_id)
+    w.field_str("object", "text_completion")
+    w.field_u64("created", created)
+    w.field_str("model", model_id)
+    w.key("choices")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("text", text)
+    w.field_u64("index", 0u64)
+    w.field_null("logprobs")
+    w.field_str("finish_reason", finish_reason_str(finish_reason))
+    w.end_object()
+    w.end_array()
+    w.key("usage")
+    w.begin_object()
+    w.field_u64("prompt_tokens", prompt_tokens)
+    w.field_u64("completion_tokens", completion_tokens)
+    w.field_u64("total_tokens", prompt_tokens + completion_tokens)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_completion_chunk_json(
+    req_id: str,
+    created: u64,
+    model_id: str,
+    delta_text: str,
+    finish_reason: Option<core.FinishReason>,
+) -> str {
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("id", req_id)
+    w.field_str("object", "text_completion")
+    w.field_u64("created", created)
+    w.field_str("model", model_id)
+    w.key("choices")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("text", delta_text)
+    w.field_u64("index", 0u64)
+    w.field_null("logprobs")
+    match finish_reason {
+        .Some(fr) => w.field_str("finish_reason", finish_reason_str(fr))
+        .None => w.field_null("finish_reason")
+    }
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_usage_chunk_json(
+    req_id: str,
+    created: u64,
+    model_id: str,
+    is_chat: bool,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+) -> str {
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("id", req_id)
+    w.field_str("object", if is_chat { "chat.completion.chunk" } else { "text_completion" })
+    w.field_u64("created", created)
+    w.field_str("model", model_id)
+    w.key("choices")
+    w.begin_array()
+    w.end_array()
+    w.key("usage")
+    w.begin_object()
+    w.field_u64("prompt_tokens", prompt_tokens)
+    w.field_u64("completion_tokens", completion_tokens)
+    w.field_u64("total_tokens", prompt_tokens + completion_tokens)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}

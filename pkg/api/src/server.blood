@@ -1,0 +1,607 @@
+namespace api
+
+pub struct ServerOptions {
+    pub host_any: bool = false
+    pub port: u16 = 8000u16
+    pub model_id: str = "qwen3-0.6b"
+    pub max_queue: u64 = 64u64
+    pub drain_ms: u64 = 5000u64
+}
+
+priv linear struct FlightState {
+    id: u64
+    req_id: str
+    created: u64
+    stream: bool
+    include_usage: bool
+    is_chat: bool
+    prompt_tokens: u64
+    completion_tokens: u64
+    sent_role: bool
+    stop: Vec<str>
+    max_stop_len: u64
+    decoder: tokenizer.StreamDecoder
+    hold_buf: str
+    full_text: str
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>
+    rx: std.sync.Channel<TokenEvent>
+}
+
+priv fn flight_cancel_and_close(move f: FlightState) {
+    let FlightState {
+        id: _, req_id: _, created: _, stream: _, include_usage: _, is_chat: _, prompt_tokens: _,
+        completion_tokens: _, sent_role: _, stop: _, max_stop_len: _,
+        decoder: _, hold_buf: _, full_text: _, cancel, rx,
+    } = move f
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel, { a => a.store(true, std.sync.Ordering.Release) })
+    std.sync.Shared.release_atomic(move cancel)
+    std.sync.Channel.close(rx)
+    std.sync.Channel.release(move rx)
+}
+
+priv struct FlightsStore {
+    items: Vec<FlightState>
+    next_seq: u64
+}
+
+priv fn flights_store_new() -> std.sync.Shared<std.sync.Mutex<FlightsStore>> {
+    std.sync.Shared.new_mutex(FlightsStore { items: Vec.new_linear<FlightState>(), next_seq: 1u64 })
+}
+
+priv fn flights_store_drop(move s: std.sync.Shared<std.sync.Mutex<FlightsStore>>) {
+    std.sync.Shared.release_mutex_with(move s, { move store =>
+        let FlightsStore { items, next_seq: _ } = move store
+        std.Vec.drain_with(move items, { move f => flight_cancel_and_close(move f) })
+    })
+}
+
+priv fn find_earliest_stop(text: str, stops: [str]) -> Option<u64> {
+    let best: Option<u64> = .None
+    for s in stops {
+        if s.is_empty() {
+            continue
+        }
+        let found: Option<u64> = try {
+            Option<u64>.Some(text.find(s)?)
+        } catch {
+            NotFound => Option<u64>.None
+        }
+        if found is .Some(pos) {
+            best = match best {
+                .Some(prev) => if pos < prev { .Some(pos) } else { .Some(prev) }
+                .None => .Some(pos)
+            }
+        }
+    }
+    best
+}
+
+priv fn json_reply(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body).with_content_type("application/json")
+}
+
+priv fn error_reply(err: ApiError) -> http.Response {
+    match err {
+        .BadRequest { msg } => json_reply(400u16, encode_error_json(msg, "invalid_request_error", "invalid_request"))
+        .NotFound { msg } => json_reply(404u16, encode_error_json(msg, "invalid_request_error", "not_found"))
+        .TooManyRequests { msg } => json_reply(429u16, encode_error_json(msg, "rate_limit_error", "queue_full"))
+        .Internal { msg } => json_reply(500u16, encode_error_json(msg, "server_error", "internal_error"))
+    }
+}
+
+priv fn push_sse_data(mut out: std.bytes.Bytes, json_payload: str) {
+    out.push_str("data: ")
+    out.push_str(json_payload)
+    out.push_str("\n\n")
+}
+
+priv fn emit_delta(mut f: FlightState, model_id: str, delta: str, mut out: std.bytes.Bytes) {
+    if delta.is_empty() {
+        return
+    }
+    if f.stream {
+        if f.is_chat {
+            let include_role = !f.sent_role
+            f.sent_role = true
+            push_sse_data(mut out, encode_chat_chunk_json(f.req_id, f.created, model_id, include_role, .Some(delta.clone()), .None))
+        } else {
+            push_sse_data(mut out, encode_completion_chunk_json(f.req_id, f.created, model_id, delta, .None))
+        }
+    } else {
+        f.full_text.push(delta)
+    }
+}
+
+priv fn emit_final(mut f: FlightState, model_id: str, reason: core.FinishReason, mut out: std.bytes.Bytes) {
+    if f.stream {
+        if f.is_chat {
+            if !f.sent_role {
+                f.sent_role = true
+                push_sse_data(mut out, encode_chat_chunk_json(f.req_id, f.created, model_id, true, .Some(""), .None))
+            }
+            push_sse_data(mut out, encode_chat_chunk_json(f.req_id, f.created, model_id, false, .None, .Some(reason)))
+        } else {
+            push_sse_data(mut out, encode_completion_chunk_json(f.req_id, f.created, model_id, "", .Some(reason)))
+        }
+        if f.include_usage {
+            push_sse_data(mut out, encode_usage_chunk_json(f.req_id, f.created, model_id, f.is_chat, f.prompt_tokens, f.completion_tokens))
+        }
+        out.push_str("data: [DONE]\n\n")
+    } else {
+        let body = if f.is_chat {
+            encode_chat_response_json(f.req_id, f.created, model_id, f.full_text, reason, f.prompt_tokens, f.completion_tokens)
+        } else {
+            encode_completion_response_json(f.req_id, f.created, model_id, f.full_text, reason, f.prompt_tokens, f.completion_tokens)
+        }
+        out.push_str(body)
+    }
+}
+
+/// Processes a decoded text chunk through optional stop-sequence buffering.
+/// Returns `true` if a stop sequence matched (caller should finish with `.Stop` and cancel engine).
+priv fn feed_text_with_stops(mut f: FlightState, model_id: str, text: str, mut out: std.bytes.Bytes) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    if f.max_stop_len == 0u64 {
+        emit_delta(mut f, model_id, text, mut out)
+        return false
+    }
+    f.hold_buf.push(text)
+    if find_earliest_stop(f.hold_buf, f.stop.view_of()) is .Some(cut) {
+        if cut > 0u64 {
+            let prefix = f.hold_buf[0u64..cut].clone()
+            emit_delta(mut f, model_id, prefix, mut out)
+        }
+        f.hold_buf = ""
+        return true
+    }
+    let keep = f.max_stop_len - 1u64
+    if f.hold_buf.len() > keep {
+        let raw_split = f.hold_buf.len() - keep
+        let split = f.hold_buf.floor_char_boundary(raw_split)
+        if split > 0u64 {
+            let safe = f.hold_buf[0u64..split].clone()
+            let rem = f.hold_buf[split..f.hold_buf.len()].clone()
+            f.hold_buf = rem
+            emit_delta(mut f, model_id, safe, mut out)
+        }
+    }
+    false
+}
+
+priv fn flush_remaining_text(mut f: FlightState, model_id: str, mut out: std.bytes.Bytes) -> bool {
+    let tail = f.decoder.flush()
+    if !tail.is_empty() {
+        if feed_text_with_stops(mut f, model_id, tail, mut out) {
+            return true
+        }
+    }
+    if !f.hold_buf.is_empty() {
+        let rest = std.mem.replace(mut f.hold_buf, "")
+        emit_delta(mut f, model_id, rest, mut out)
+    }
+    false
+}
+
+priv fn now_unix_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns > 0i64 { (ns / 1000000000i64).to_u64() } else { 0u64 }
+}
+
+priv fn pull_flight(
+    mut f: FlightState,
+    tok: tokenizer.Tokenizer,
+    model_id: str,
+    mut out: std.bytes.Bytes,
+) -> http.PullStep {
+    while true {
+        match f.rx.try_recv() {
+            .Ok(ev) => {
+                match ev {
+                    .Token { id } => {
+                        f.completion_tokens = f.completion_tokens + 1u64
+                        let piece = f.decoder.push(tok, id)
+                        if feed_text_with_stops(mut f, model_id, piece, mut out) {
+                            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(f.cancel, { a => a.store(true, std.sync.Ordering.Release) })
+                            emit_final(mut f, model_id, .Stop, mut out)
+                            return http.PullStep.Done
+                        }
+                    }
+                    .Done { reason, completion_tokens } => {
+                        f.completion_tokens = completion_tokens
+                        let stopped = flush_remaining_text(mut f, model_id, mut out)
+                        let final_reason = if stopped { core.FinishReason.Stop } else { reason }
+                        emit_final(mut f, model_id, final_reason, mut out)
+                        return http.PullStep.Done
+                    }
+                    .Failed { msg } => {
+                        if f.stream {
+                            push_sse_data(mut out, encode_error_json(msg, "server_error", "engine_error"))
+                            return http.PullStep.Done
+                        }
+                        return http.PullStep.Abort
+                    }
+                }
+            }
+            .Err(.Empty) => {
+                // Returning Wait still flushes bytes already written to `out` on this turn.
+                return http.PullStep.Wait
+            }
+            .Err(.Closed) => {
+                // Channel closed before emitting Done (abnormal engine termination or slow-client eviction).
+                return http.PullStep.Abort
+            }
+        }
+    }
+    http.PullStep.Wait
+}
+
+priv fn submit_generation(
+    meta: http.RequestMeta,
+    move prompt_ids: Vec<u32>,
+    max_new_tokens: u32,
+    sampling: core.SamplingParams,
+    stream: bool,
+    include_usage: bool,
+    is_chat: bool,
+    move stop: Vec<str>,
+    max_seq_len: u32,
+    cmd_tx: std.sync.Sink<EngineRequest>,
+    flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
+) -> http.Outcome needs { std.sys.Clock } {
+    if prompt_ids.is_empty() {
+        return http.Outcome.Reply(error_reply(ApiError.BadRequest { msg: "encoded prompt is empty" }))
+    }
+    if prompt_ids.len() > max_seq_len.to_u64() {
+        return http.Outcome.Reply(error_reply(ApiError.BadRequest {
+            msg: "prompt has ${prompt_ids.len()} tokens, exceeding max_seq_len $max_seq_len",
+        }))
+    }
+
+    let max_stop_len = 0u64
+    for s in stop {
+        if s.len() > max_stop_len {
+            max_stop_len = s.len()
+        }
+    }
+
+    let ev_ch = std.sync.Channel.new<TokenEvent>(256u64)
+    let ev_tx = ev_ch.sink()
+    let cancel_a = std.sync.Shared.new_atomic<bool>(false)
+    let cancel_b = cancel_a.share()
+    let prompt_tokens = prompt_ids.len()
+
+    let eng_req = EngineRequest {
+        prompt_ids,
+        max_new_tokens,
+        sampling,
+        cancel: move cancel_b,
+        tx: move ev_tx,
+    }
+
+    match cmd_tx.try_send(move eng_req) {
+        .Ok(()) => ()
+        .Err(.Full { item }) => {
+            EngineRequest.drop_unused(move item)
+            std.sync.Shared.release_atomic(move cancel_a)
+            std.sync.Channel.release(move ev_ch)
+            return http.Outcome.Reply(error_reply(ApiError.TooManyRequests { msg: "inference queue is full" }))
+        }
+        .Err(.Closed { item }) => {
+            EngineRequest.drop_unused(move item)
+            std.sync.Shared.release_atomic(move cancel_a)
+            std.sync.Channel.release(move ev_ch)
+            return http.Outcome.Reply(error_reply(ApiError.Internal { msg: "inference engine stopped" }))
+        }
+    }
+
+    let created = now_unix_secs()
+    let fid = meta.request_id
+    let seq = std.sync.Shared.with_mutex(flights, { mut st =>
+        let s = st.next_seq
+        st.next_seq = s + 1u64
+        let req_id = if is_chat { "chatcmpl-perfuse-$s" } else { "cmpl-perfuse-$s" }
+        let fs = FlightState {
+            id: fid,
+            req_id,
+            created,
+            stream,
+            include_usage,
+            is_chat,
+            prompt_tokens,
+            completion_tokens: 0u64,
+            sent_role: false,
+            stop,
+            max_stop_len,
+            decoder: tokenizer.StreamDecoder.new(true),
+            hold_buf: "",
+            full_text: "",
+            cancel: move cancel_a,
+            rx: move ev_ch,
+        }
+        st.items.push_linear(move fs)
+        s
+    })
+    let _ = seq
+
+    let head = if stream {
+        http.ResponseHead.sse()
+    } else {
+        (try http.ResponseHead.ok().with_content_type("application/json")).ok() ?? http.ResponseHead.ok()
+    }
+    http.Outcome.Pull { head, flight: http.FlightId.new(fid) }
+}
+
+priv fn remove_flight(flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>, fid: u64) {
+    std.sync.Shared.with_mutex(flights, { mut st =>
+        let old = std.mem.replace(mut st.items, Vec.new_linear<FlightState>())
+        let kept = Vec.new_linear<FlightState>()
+        std.Vec.drain_with(move old, { move f =>
+            if f.id == fid {
+                flight_cancel_and_close(move f)
+            } else {
+                kept.push_linear(move f)
+            }
+        })
+        let empty = std.mem.replace(mut st.items, move kept)
+        std.Vec.drain_with(move empty, { move f => flight_cancel_and_close(move f) })
+    })
+}
+
+priv layer OpenAiExchange(
+    model_id: str,
+    model_created: u64,
+    max_seq_len: u32,
+    tok: tokenizer.Tokenizer,
+    cmd_tx: std.sync.Sink<EngineRequest>,
+    flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
+): http.Exchange needs { std.sys.Clock } {
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/health", 1u32)?
+        b.add(http.Method.Get, "/v1/models", 2u32)?
+        b.add(http.Method.Post, "/v1/chat/completions", 3u32)?
+        b.add(http.Method.Post, "/v1/completions", 4u32)?
+        b.add(http.Method.Options, "/v1/chat/completions", 5u32)?
+        b.add(http.Method.Options, "/v1/completions", 6u32)?
+        b.add(http.Method.Options, "/v1/models", 7u32)?
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        let _ = try head.headers.set("Access-Control-Allow-Origin", "*")
+        let _ = try head.headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+        let _ = try head.headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(res) {
+            return http.Outcome.Reply(move res)
+        }
+        match meta.route_id {
+            1u32 => http.Outcome.Reply(json_reply(200u16, r#"{"status":"ok"}"#))
+            2u32 => http.Outcome.Reply(json_reply(200u16, encode_models_json(model_id, model_created)))
+            3u32 => {
+                let parsed: Result<ChatRequest, ApiError> = try {
+                    Result<ChatRequest, ApiError>.Ok(parse_chat_request(req.body_bytes())?)
+                } catch {
+                    e => Result<ChatRequest, ApiError>.Err(e)
+                }
+                match parsed {
+                    .Err(err) => http.Outcome.Reply(error_reply(err))
+                    .Ok(chat_req) => {
+                        if chat_req.model != model_id {
+                            return http.Outcome.Reply(error_reply(ApiError.NotFound {
+                                msg: "model '${chat_req.model}' not found; loaded model is '$model_id'",
+                            }))
+                        }
+                        let formatted = tokenizer.format_chat_qwen3(chat_req.messages.view_of(), chat_req.enable_thinking)
+                        let prompt_ids = tok.encode(formatted)
+                        submit_generation(
+                            meta,
+                            move prompt_ids,
+                            chat_req.max_tokens,
+                            chat_req.sampling,
+                            chat_req.stream,
+                            chat_req.include_usage,
+                            true,
+                            move chat_req.stop,
+                            max_seq_len,
+                            cmd_tx,
+                            flights,
+                        )
+                    }
+                }
+            }
+            4u32 => {
+                let parsed: Result<CompletionRequest, ApiError> = try {
+                    Result<CompletionRequest, ApiError>.Ok(parse_completion_request(req.body_bytes())?)
+                } catch {
+                    e => Result<CompletionRequest, ApiError>.Err(e)
+                }
+                match parsed {
+                    .Err(err) => http.Outcome.Reply(error_reply(err))
+                    .Ok(cmpl_req) => {
+                        if cmpl_req.model != model_id {
+                            return http.Outcome.Reply(error_reply(ApiError.NotFound {
+                                msg: "model '${cmpl_req.model}' not found; loaded model is '$model_id'",
+                            }))
+                        }
+                        let prompt_ids = tok.encode(cmpl_req.prompt)
+                        submit_generation(
+                            meta,
+                            move prompt_ids,
+                            cmpl_req.max_tokens,
+                            cmpl_req.sampling,
+                            cmpl_req.stream,
+                            cmpl_req.include_usage,
+                            false,
+                            move cmpl_req.stop,
+                            max_seq_len,
+                            cmd_tx,
+                            flights,
+                        )
+                    }
+                }
+            }
+            5u32 | 6u32 | 7u32 => http.Outcome.Reply(http.Response.status(204u16))
+            _ => http.Outcome.Reply(error_reply(ApiError.NotFound { msg: "endpoint not found" }))
+        }
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let fid = flight.raw()
+        let step = std.sync.Shared.with_mutex(flights, { mut st =>
+            let res = http.PullStep.Done
+            for i in 0u64..st.items.len() {
+                if st.items[i].id == fid {
+                    res = pull_flight(mut st.items[i], tok, model_id, mut out)
+                    break
+                }
+            }
+            res
+        })
+        if step is http.PullStep.Done || step is http.PullStep.Abort {
+            remove_flight(flights, fid)
+        }
+        step
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        remove_flight(flights, meta.request_id)
+    }
+}
+
+/// Starts the OpenAI HTTP/SSE server paired with a dedicated Engine Actor on the caller's thread.
+/// Caller must open `signals` before spawning threads/loading native runtimes so SIGINT/SIGTERM
+/// are masked process-wide.
+pub fn serve_on_signals(
+    move model: core.LoadedModel,
+    tok: tokenizer.Tokenizer,
+    move signals: std.sys.SignalWatcher,
+    opts: ServerOptions,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    core.ModelRunner,
+} fails { core.EngineError } {
+    let model_created = now_unix_secs()
+    let addr = if opts.host_any { http.ANY_ADDR } else { http.LOOPBACK }
+    let (srv, handle) = try {
+        http.BoundServer.bind(http.ServerConfig {
+            addr,
+            port: opts.port,
+            drain_ms: opts.drain_ms,
+        })?
+    } catch {
+        std.sys.IoError { .. } => {
+            core.LoadedModel.close(move model)
+            std.sys.Signals.close(move signals) ?? ()
+            fail core.EngineError.Io { msg: "failed to bind port ${opts.port}" }
+        }
+    }
+    defer http.ServerHandle.release(move handle)
+
+    let bound_port = srv.port()
+    let host_str = if opts.host_any { "0.0.0.0" } else { "127.0.0.1" }
+    std.sys.Stdio.eprintln("perfuse-server: listening on http://${host_str}:${bound_port} (model=${opts.model_id}, max_seq_len=${model.meta.config.max_seq_len})")
+
+    let max_seq_len = model.meta.config.max_seq_len
+    let cmd_ch = std.sync.Channel.new<EngineRequest>(opts.max_queue)
+    let cmd_tx = cmd_ch.sink()
+    defer std.sync.Sink.release(move cmd_tx)
+    let wake_handle = handle.share()
+
+    let srv_ch = std.sync.Channel.new<http.BoundServer>(1u64)
+    match srv_ch.try_send(move srv) {
+        .Ok(()) => ()
+        .Err(.Full { item }) => http.BoundServer.close(move item)
+        .Err(.Closed { item }) => http.BoundServer.close(move item)
+    }
+    defer std.sync.Channel.close_drain(move srv_ch, { move s => http.BoundServer.close(move s) })
+
+    let sig_ch = std.sync.Channel.new<std.sys.SignalWatcher>(1u64)
+    match sig_ch.try_send(move signals) {
+        .Ok(()) => ()
+        .Err(.Full { item }) => { std.sys.Signals.close(move item) ?? () }
+        .Err(.Closed { item }) => { std.sys.Signals.close(move item) ?? () }
+    }
+    defer std.sync.Channel.close_drain(move sig_ch, { move w => std.sys.Signals.close(move w) ?? () })
+
+    let model_id_shared = std.sync.Shared.new(opts.model_id.clone())
+    defer std.sync.Shared.release(move model_id_shared)
+    let tok_shared = std.sync.Shared.new(tok.clone())
+    defer std.sync.Shared.release(move tok_shared)
+
+    let http_err: Option<str> = scope {
+        let t_http = fork {
+            let tx = cmd_tx.share()
+            defer std.sync.Sink.release(move tx)
+            let mid_ref = model_id_shared.share()
+            defer std.sync.Shared.release(move mid_ref)
+            let tok_ref = tok_shared.share()
+            defer std.sync.Shared.release(move tok_ref)
+
+            let model_id = std.sync.Shared.with<str, str>(mid_ref, { s => s.clone() })
+            let tok_copy = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(tok_ref, { t => t.clone() })
+
+            let srv_res: Option<http.BoundServer> = try {
+                Option<http.BoundServer>.Some(srv_ch.recv()?)
+            } catch {
+                std.sync.ChannelClosed { .. } => Option<http.BoundServer>.None
+            }
+            let out_err = match move srv_res {
+                .None => Option<str>.Some("failed to hand off bound server")
+                .Some(worker_srv) => {
+                    let sig_res: Option<std.sys.SignalWatcher> = try {
+                        Option<std.sys.SignalWatcher>.Some(sig_ch.recv()?)
+                    } catch {
+                        std.sync.ChannelClosed { .. } => Option<std.sys.SignalWatcher>.None
+                    }
+                    match move sig_res {
+                        .None => {
+                            http.BoundServer.close(move worker_srv)
+                            Option<str>.Some("failed to hand off signal watcher")
+                        }
+                        .Some(worker_sig) => {
+                            defer { std.sys.Signals.close(move worker_sig) ?? () }
+                            let flights = flights_store_new()
+                            defer flights_store_drop(move flights)
+
+                            provide {
+                                OpenAiExchange(model_id, model_created, max_seq_len, tok_copy, tx, flights),
+                                http.Ticker.None,
+                                http.SseHub.None,
+                                http.WorkerLane.None,
+                                http.PipeLane.None,
+                            } {
+                                try {
+                                    worker_srv.run_on_signals(worker_sig)?
+                                    Option<str>.None
+                                } catch {
+                                    std.sys.IoError { .. } => Option<str>.Some("http server I/O error")
+                                    _ => Option<str>.Some("route conflict")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            std.sync.Sink.close(tx)
+            out_err
+        }
+        // Main thread owns LoadedModel + CUDA context until HTTP reactor exits and closes cmd_tx.
+        run_engine_actor(move model, move cmd_ch, move wake_handle)
+        match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_http) {
+            .Ok(v) => v
+            .Err { .. } => Option<str>.Some("http task cancelled")
+        }
+    }
+    if http_err is .Some(msg) {
+        fail core.EngineError.Io { msg }
+    }
+}

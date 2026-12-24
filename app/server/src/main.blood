@@ -1,0 +1,128 @@
+namespace server
+
+priv struct ServerArgs {
+    model_dir: str
+    model_id: str
+    host_any: bool
+    port: u16
+    max_seq_len: u32
+    max_queue: u64
+    use_cuda: bool
+}
+
+priv fn parse_u64_flag(val: str, flag: str) -> u64 fails { core.EngineError } {
+    try {
+        std.num.parse_u64(val)?
+    } catch {
+        std.Malformed { .. } => fail core.EngineError.InvalidConfig { msg: "invalid $flag: $val" }
+        std.Overflow { .. } => fail core.EngineError.InvalidConfig { msg: "overflow $flag: $val" }
+    }
+}
+
+priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
+    let model_dir = ""
+    let model_id = "qwen3-0.6b"
+    let host_any = false
+    let port = 8000u16
+    let max_seq_len = 4096u32
+    let max_queue = 64u64
+    let use_cuda = true
+
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--model" && i + 1u64 < args.len() {
+            model_dir = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if arg == "--model-id" && i + 1u64 < args.len() {
+            model_id = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if arg == "--host" && i + 1u64 < args.len() {
+            let h = args[i + 1u64]
+            if h == "0.0.0.0" {
+                host_any = true
+            } else if h == "127.0.0.1" || h == "localhost" {
+                host_any = false
+            } else {
+                fail core.EngineError.InvalidConfig { msg: "unsupported --host (use 127.0.0.1 or 0.0.0.0): $h" }
+            }
+            i = i + 2u64
+        } else if arg == "--port" && i + 1u64 < args.len() {
+            let p = parse_u64_flag(args[i + 1u64], "--port")?
+            if p > 65535u64 {
+                fail core.EngineError.InvalidConfig { msg: "--port out of range: $p" }
+            }
+            port = p.to_u16()
+            i = i + 2u64
+        } else if arg == "--max-seq-len" && i + 1u64 < args.len() {
+            let v = parse_u64_flag(args[i + 1u64], "--max-seq-len")?
+            if v == 0u64 || v > 0xFFFFFFFFu64 {
+                fail core.EngineError.InvalidConfig { msg: "invalid --max-seq-len: $v" }
+            }
+            max_seq_len = v.to_u32()
+            i = i + 2u64
+        } else if arg == "--max-queue" && i + 1u64 < args.len() {
+            max_queue = parse_u64_flag(args[i + 1u64], "--max-queue")?
+            i = i + 2u64
+        } else if arg == "--cpu" {
+            use_cuda = false
+            i = i + 1u64
+        } else {
+            fail core.EngineError.InvalidConfig { msg: "unknown argument: $arg" }
+        }
+    }
+
+    if model_dir.is_empty() {
+        fail core.EngineError.InvalidConfig { msg: "missing required --model <dir>" }
+    }
+    ServerArgs { model_dir, model_id, host_any, port, max_seq_len, max_queue, use_cuda }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let cfg = parse_args(std.os.args())?
+
+            // Mask SIGINT/SIGTERM on the main thread before PoolTasks or LibTorch spawn worker threads.
+            let signals = try {
+                std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+            } catch {
+                std.sys.IoError { .. } => fail core.EngineError.Io { msg: "failed to open signal watcher" }
+            }
+            provide { std.tasks.Tasks = std.tasks.PoolTasks, backend_torch.Live } {
+                let loaded = try {
+                    let tok_path = std.path.join(cfg.model_dir, "tokenizer.json")
+                    let t0 = std.perf.now_ns()
+                    let tok = tokenizer.Tokenizer.from_file(tok_path)?
+                    let tok_ms = (std.perf.now_ns() - t0) / 1000000u64
+
+                    let t1 = std.perf.now_ns()
+                    let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda)?
+                    let model_ms = (std.perf.now_ns() - t1) / 1000000u64
+
+                    std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, cuda=${cfg.use_cuda})")
+                    (move model, tok)
+                } catch {
+                    e => {
+                        std.sys.Signals.close(move signals) ?? ()
+                        fail e
+                    }
+                }
+                let (model, tok) = move loaded
+                api.serve_on_signals(move model, tok, move signals, api.ServerOptions {
+                    host_any: cfg.host_any,
+                    port: cfg.port,
+                    model_id: cfg.model_id,
+                    max_queue: cfg.max_queue,
+                    drain_ms: 5000u64,
+                })?
+            }
+            0u8
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("perfuse-server error: $e")
+                1u8
+            }
+        }
+    }
+}
