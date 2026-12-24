@@ -400,6 +400,15 @@ __global__ void expand_streams_kernel(
     }
 }
 
+__global__ void streams_f32_to_f16_kernel(
+    const float* __restrict__ src,
+    fp16* __restrict__ dst,
+    size_t n
+) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __float2half(src[i]);
+}
+
 __global__ void gather_streams_kernel(
     const float* __restrict__ streams, // [T, HC, H]
     const uint32_t* __restrict__ indices, // [NS]
@@ -2503,6 +2512,12 @@ struct Engine {
         }
     }
 
+    // Optional pre-collapse stream stack export for Qwen4 MTP drafting.
+    // Disabled by default so the main path incurs zero extra VRAM or kernel launches.
+    bool capture_mtp_hidden = false;
+    DeviceBuf mtp_target_hidden; // [T, HC * H] fp16
+    int mtp_target_hidden_rows = 0;
+
     // Scratchpads
     DeviceBuf streams_buf;      // [T, HC, H] fp32
     DeviceBuf sample_streams;   // [NS, HC, H] fp32
@@ -2678,6 +2693,11 @@ struct Engine {
         return seq_map.emplace(seq_id, std::move(s)).first->second;
     }
 
+    int find_seq_slot(uint64_t seq_id) const {
+        auto it = seq_map.find(seq_id);
+        return (it == seq_map.end()) ? -1 : it->second.slot_idx;
+    }
+
     void release_seq(uint64_t seq_id) {
         auto it = seq_map.find(seq_id);
         if (it == seq_map.end()) return;
@@ -2687,7 +2707,74 @@ struct Engine {
     }
 
     template <typename State>
-    void finalize(State& st, uint32_t num_kv_blocks, uint32_t block_size) {
+    static GatedResidualWeights load_hc_weights(State& st, const std::string& prefix, bool with_inject,
+                                                int64_t hc, int64_t hc_h, int64_t rank) {
+        GatedResidualWeights w;
+        w.hc_norm = st.take_weight(prefix + ".hc_norm.weight", {hc_h});
+        w.down = st.take_weight(prefix + ".input_mix_weight_down.weight", {rank, hc_h});
+        w.up = st.take_weight(prefix + ".input_mix_weight_up.weight", {hc_h, rank});
+        if (with_inject) {
+            w.inject = st.take_weight(prefix + ".block_inject_weight.weight", {hc, hc_h});
+        }
+        return w;
+    }
+
+    template <typename State>
+    void load_full_layer_weights(State& st, const std::string& p, Qwen4Layer& ly, bool& saw_indexer) {
+        const int64_t H = model_cfg.hidden_size;
+        const int64_t HC = cfg.hc_count;
+        const int64_t HC_H = HC * H;
+        const int64_t RANK = cfg.hc_lowrank;
+        const int64_t NH = model_cfg.num_attention_heads;
+        const int64_t NKV = model_cfg.num_key_value_heads;
+        const int64_t D = model_cfg.head_dim;
+        const int64_t MOE_I = cfg.moe_intermediate_size;
+        const int64_t SH_I = cfg.shared_expert_intermediate_size;
+        const int64_t E = cfg.num_experts;
+
+        ly.is_full = true;
+        ly.attn_hc = load_hc_weights(st, p + "attn_hyper_connection", true, HC, HC_H, RANK);
+        ly.mlp_hc = load_hc_weights(st, p + "mlp_hyper_connection", true, HC, HC_H, RANK);
+
+        ly.q_norm = st.take_weight(p + "self_attn.q_norm.weight", {D});
+        ly.k_norm = st.take_weight(p + "self_attn.k_norm.weight", {D});
+        ly.q_proj = st.load_exl3({p + "self_attn.q_proj", NH * 2 * D}, static_cast<int>(H));
+        ly.k_proj = st.load_exl3({p + "self_attn.k_proj", NKV * D}, static_cast<int>(H));
+        ly.v_proj = st.load_exl3({p + "self_attn.v_proj", NKV * D}, static_cast<int>(H));
+        ly.o_proj = st.load_exl3({p + "self_attn.o_proj", H}, static_cast<int>(NH * D));
+        std::string ip = p + "self_attn.indexer.";
+        if (st.raw_weights.count(ip + "index_qk_proj.trellis")) {
+            int64_t idx_dk = cfg.indexer_head_dim;
+            int64_t idx_out = (static_cast<int64_t>(cfg.indexer_n_heads) + cfg.indexer_kv_heads) * idx_dk;
+            ly.idx_qk_proj = st.load_exl3({ip + "index_qk_proj", idx_out}, static_cast<int>(H));
+            ly.idx_q_norm = st.take_weight(ip + "q_layernorm.weight", {idx_dk});
+            ly.idx_k_norm = st.take_weight(ip + "k_layernorm.weight", {idx_dk});
+            ly.has_indexer = true;
+            saw_indexer = true;
+        }
+
+        ly.router_gate = st.take_weight(p + "mlp.gate.weight", {E, H});
+        ly.shared_gate = st.take_weight(p + "mlp.shared_expert_gate.weight", {1, H});
+        ly.sh_gate_proj = st.load_exl3({p + "mlp.shared_expert.gate_proj", SH_I}, static_cast<int>(H));
+        ly.sh_up_proj = st.load_exl3({p + "mlp.shared_expert.up_proj", SH_I}, static_cast<int>(H));
+        ly.sh_down_proj = st.load_exl3({p + "mlp.shared_expert.down_proj", H}, static_cast<int>(SH_I));
+
+        ly.exp_gate.reserve(E);
+        ly.exp_up.reserve(E);
+        ly.exp_down.reserve(E);
+        for (int64_t e = 0; e < E; ++e) {
+            std::string ep = p + "mlp.experts." + std::to_string(e) + ".";
+            ly.exp_gate.push_back(st.load_exl3({ep + "gate_proj", MOE_I}, static_cast<int>(H)));
+            ly.exp_up.push_back(st.load_exl3({ep + "up_proj", MOE_I}, static_cast<int>(H)));
+            ly.exp_down.push_back(st.load_exl3({ep + "down_proj", H}, static_cast<int>(MOE_I)));
+        }
+        build_ptr_table(ly.exp_gate, ly.exp_gate_ptrs);
+        build_ptr_table(ly.exp_up, ly.exp_up_ptrs);
+        build_ptr_table(ly.exp_down, ly.exp_down_ptrs);
+    }
+
+    template <typename State>
+    void finalize(State& st, uint32_t num_kv_blocks, uint32_t block_size, bool clear_raw_weights = true) {
         model_cfg = st.cfg;
         if (!st.use_exl3) {
             throw std::runtime_error("Qwen4-35B-A3B currently requires an EXL3 quantized checkpoint");
@@ -2732,18 +2819,7 @@ struct Engine {
         st.embed_tokens = st.take_weight("model.embed_tokens.weight", {V, H});
         st.lm_head = st.load_linear(H, {{"lm_head", V}}, nullptr);
 
-        auto load_hc = [&](const std::string& prefix, bool with_inject) -> GatedResidualWeights {
-            GatedResidualWeights w;
-            w.hc_norm = st.take_weight(prefix + ".hc_norm.weight", {HC_H});
-            w.down = st.take_weight(prefix + ".input_mix_weight_down.weight", {RANK, HC_H});
-            w.up = st.take_weight(prefix + ".input_mix_weight_up.weight", {HC_H, RANK});
-            if (with_inject) {
-                w.inject = st.take_weight(prefix + ".block_inject_weight.weight", {HC, HC_H});
-            }
-            return w;
-        };
-
-        final_mixer = load_hc("model.hyper_connection_mixer", false);
+        final_mixer = load_hc_weights(st, "model.hyper_connection_mixer", false, HC, HC_H, RANK);
 
         if (cfg.ple_layer_idx >= 0) {
             std::string ple_pfx = "model.layers." + std::to_string(cfg.ple_layer_idx) + ".ple";
@@ -2772,39 +2848,25 @@ struct Engine {
             std::string p = "model.layers." + std::to_string(l) + ".";
             Qwen4Layer& ly = layers[l];
             ly.is_full = ((cfg.layer_is_full_mask >> l) & 1ULL) != 0;
-            ly.attn_hc = load_hc(p + "attn_hyper_connection", true);
-            ly.mlp_hc = load_hc(p + "mlp_hyper_connection", true);
 
             if (ly.is_full) {
                 ly.full_idx = num_full_layers++;
-                ly.q_norm = st.take_weight(p + "self_attn.q_norm.weight", {D});
-                ly.k_norm = st.take_weight(p + "self_attn.k_norm.weight", {D});
-                ly.q_proj = st.load_exl3({p + "self_attn.q_proj", NH * 2 * D}, static_cast<int>(H));
-                ly.k_proj = st.load_exl3({p + "self_attn.k_proj", NKV * D}, static_cast<int>(H));
-                ly.v_proj = st.load_exl3({p + "self_attn.v_proj", NKV * D}, static_cast<int>(H));
-                ly.o_proj = st.load_exl3({p + "self_attn.o_proj", H}, static_cast<int>(NH * D));
-                std::string ip = p + "self_attn.indexer.";
-                if (st.raw_weights.count(ip + "index_qk_proj.trellis")) {
-                    int64_t idx_dk = cfg.indexer_head_dim;
-                    int64_t idx_out = (static_cast<int64_t>(cfg.indexer_n_heads) + cfg.indexer_kv_heads) * idx_dk;
-                    ly.idx_qk_proj = st.load_exl3({ip + "index_qk_proj", idx_out}, static_cast<int>(H));
-                    ly.idx_q_norm = st.take_weight(ip + "q_layernorm.weight", {idx_dk});
-                    ly.idx_k_norm = st.take_weight(ip + "k_layernorm.weight", {idx_dk});
-                    ly.has_indexer = true;
-                    has_qsa = true;
-                }
-            } else {
-                ly.gdn_idx = num_gdn_layers++;
-                ly.gdn_qkv = st.load_exl3({p + "linear_attn.in_proj_qkv", fdim_qkv}, static_cast<int>(H));
-                ly.gdn_z = st.load_exl3({p + "linear_attn.in_proj_z", v_dim}, static_cast<int>(H));
-                ly.gdn_out = st.load_exl3({p + "linear_attn.out_proj", H}, v_dim);
-                ly.gdn_b = st.take_weight(p + "linear_attn.in_proj_b.weight", {NV, H});
-                ly.gdn_a = st.take_weight(p + "linear_attn.in_proj_a.weight", {NV, H});
-                ly.gdn_conv1d = st.take_weight(p + "linear_attn.conv1d.weight", {fdim_qkv, 1, static_cast<int64_t>(cfg.linear_conv_kernel_dim)});
-                ly.gdn_a_log = st.take_weight(p + "linear_attn.A_log", {NV});
-                ly.gdn_dt_bias = st.take_weight(p + "linear_attn.dt_bias", {NV});
-                ly.gdn_norm = st.take_weight(p + "linear_attn.norm.weight", {DV});
+                load_full_layer_weights(st, p, ly, has_qsa);
+                continue;
             }
+
+            ly.attn_hc = load_hc_weights(st, p + "attn_hyper_connection", true, HC, HC_H, RANK);
+            ly.mlp_hc = load_hc_weights(st, p + "mlp_hyper_connection", true, HC, HC_H, RANK);
+            ly.gdn_idx = num_gdn_layers++;
+            ly.gdn_qkv = st.load_exl3({p + "linear_attn.in_proj_qkv", fdim_qkv}, static_cast<int>(H));
+            ly.gdn_z = st.load_exl3({p + "linear_attn.in_proj_z", v_dim}, static_cast<int>(H));
+            ly.gdn_out = st.load_exl3({p + "linear_attn.out_proj", H}, v_dim);
+            ly.gdn_b = st.take_weight(p + "linear_attn.in_proj_b.weight", {NV, H});
+            ly.gdn_a = st.take_weight(p + "linear_attn.in_proj_a.weight", {NV, H});
+            ly.gdn_conv1d = st.take_weight(p + "linear_attn.conv1d.weight", {fdim_qkv, 1, static_cast<int64_t>(cfg.linear_conv_kernel_dim)});
+            ly.gdn_a_log = st.take_weight(p + "linear_attn.A_log", {NV});
+            ly.gdn_dt_bias = st.take_weight(p + "linear_attn.dt_bias", {NV});
+            ly.gdn_norm = st.take_weight(p + "linear_attn.norm.weight", {DV});
 
             ly.router_gate = st.take_weight(p + "mlp.gate.weight", {E, H});
             ly.shared_gate = st.take_weight(p + "mlp.shared_expert_gate.weight", {1, H});
@@ -2826,7 +2888,7 @@ struct Engine {
             build_ptr_table(ly.exp_down, ly.exp_down_ptrs);
         }
         check_cuda(cudaStreamSynchronize(st.stream), "finalize qwen4 weights");
-        st.raw_weights.clear();
+        if (clear_raw_weights) st.raw_weights.clear();
 
         // Partial RoPE cos/sin cache (rotary_dim / 2 frequencies).
         size_t half_r = cfg.rotary_dim / 2;
@@ -2914,7 +2976,7 @@ struct Engine {
     }
 
     template <typename State>
-    void ensure_scratchpads(State& st, size_t T, size_t NS, size_t num_seqs, size_t bt_elems) {
+    void ensure_scratchpads(State& st, size_t T, size_t NS, size_t num_seqs, size_t bt_elems) try {
         const size_t H = model_cfg.hidden_size;
         const size_t HC = cfg.hc_count;
         const size_t HC_H = HC * H;
@@ -2937,9 +2999,11 @@ struct Engine {
 
         const size_t rows = std::min<size_t>(T_pad, exl3::chunk_rows);
         const size_t samples = std::min<size_t>(NS_pad, exl3::chunk_rows);
-        const size_t projection = std::max(rows * max_out_n, samples * V);
+        // The MTP hidden projection processes HC rows per token on the same workspace.
+        const size_t mtp_elems = capture_mtp_hidden ? std::min((T * HC + 15) & ~size_t(15), size_t(exl3::chunk_rows)) * H : 0;
+        const size_t projection = std::max({rows * max_out_n, samples * V, mtp_elems});
         bool moved = false;
-        moved |= st.exl_input.ensure(std::max(rows * max_in_k, samples * H) * sizeof(fp16));
+        moved |= st.exl_input.ensure(std::max({rows * max_in_k, samples * H, mtp_elems}) * sizeof(fp16));
         moved |= st.exl_partial.ensure((projection + exl3::extra_partials) * sizeof(float));
 
         moved |= streams_buf.ensure(T_pad * HC_H * sizeof(float));
@@ -3021,6 +3085,10 @@ struct Engine {
         moved |= d_seq_resets.ensure(num_seqs * sizeof(uint8_t));
         moved |= st.d_meta_packed.ensure(StepMetadata::bytes(T, NS, num_seqs, bt_elems));
         if (moved) invalidate_decode();
+    } catch (...) {
+        // Target and MTP share buffers. A failed allocation can free a captured pointer.
+        invalidate_decode();
+        throw;
     }
 
     // Prepares per-sequence recurrent slot mappings and schedules async PLE host gather + H2D upload.
@@ -3190,6 +3258,239 @@ struct Engine {
     }
 
     template <typename State>
+    void run_full_attention_sublayer(
+        State& st,
+        const Qwen4Layer& ly,
+        fp16* layer_k_cache,
+        fp16* layer_v_cache,
+        fp16* layer_qsa_raw_k,
+        fp16* layer_qsa_pooled_k,
+        float* streams,
+        const StepMetadata& meta,
+        int T,
+        int num_seqs,
+        int max_blocks_stride,
+        bool use_qsa_sparse,
+        uint32_t max_q_len
+    ) {
+        const int H = static_cast<int>(model_cfg.hidden_size);
+        const int HC = static_cast<int>(cfg.hc_count);
+        const int NH = static_cast<int>(model_cfg.num_attention_heads);
+        const int NKV = static_cast<int>(model_cfg.num_key_value_heads);
+        const int D = static_cast<int>(model_cfg.head_dim);
+        const int Q_DIM = NH * D;
+        const int KV_DIM = NKV * D;
+        const float eps = model_cfg.rms_norm_eps;
+
+        run_hc_mix(st, ly.attn_hc, streams, T, sublayer_in.as<fp16>(), hc_post.as<float>());
+
+        exl3::project(st.stream, ly.q_proj, T, H, 2 * Q_DIM, sublayer_in.as<fp16>(),
+                      fa_qg.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+        exl3::project(st.stream, ly.k_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
+                      fa_k.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+        exl3::project(st.stream, ly.v_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
+                      fa_v.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+
+        qwen4_qk_norm_rope_cache_kernel<<<dim3(T, NH + NKV), D, 0, st.stream>>>(
+            fa_qg.as<fp16>(), fa_k.as<fp16>(), fa_v.as<fp16>(),
+            st.q_buf.template as<fp16>(), fa_gate.as<fp16>(),
+            ly.q_norm.as<fp16>(), ly.k_norm.as<fp16>(),
+            st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
+            meta.positions, meta.slots,
+            layer_k_cache, layer_v_cache,
+            NH, NKV, D, static_cast<int>(cfg.rotary_dim), static_cast<int>(st.block_size), eps);
+        check_cuda(cudaGetLastError(), "qwen4_qk_norm_rope_cache_kernel");
+
+        if (qsa_active) {
+            const int idx_h = static_cast<int>(cfg.indexer_n_heads);
+            const int idx_dk = static_cast<int>(cfg.indexer_head_dim);
+            const int cr = static_cast<int>(cfg.indexer_compress_ratio);
+            exl3::project(st.stream, ly.idx_qk_proj, T, H, (idx_h + 1) * idx_dk, sublayer_in.as<fp16>(),
+                          qsa_qk_buf.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+            qsa_stage_rope_rawk_kernel<<<dim3(T, idx_h + 1), idx_dk, 0, st.stream>>>(
+                qsa_qk_buf.as<fp16>(), ly.idx_q_norm.as<fp16>(),
+                st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
+                meta.positions, meta.slots,
+                qsa_q_buf.as<fp16>(), layer_qsa_raw_k,
+                idx_h, idx_dk, static_cast<int>(cfg.rotary_dim), eps);
+            check_cuda(cudaGetLastError(), "qsa_stage_rope_rawk_kernel");
+
+            int max_new_pools = static_cast<int>(max_q_len / cr + 1);
+            qsa_pool_update_kernel<<<dim3(max_new_pools, num_seqs), idx_dk, 0, st.stream>>>(
+                layer_qsa_raw_k, layer_qsa_pooled_k,
+                ly.idx_k_norm.as<fp16>(),
+                st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
+                meta.starts, meta.contexts, meta.tables,
+                max_blocks_stride, static_cast<int>(st.block_size), cr, idx_dk,
+                static_cast<int>(cfg.rotary_dim), eps);
+            check_cuda(cudaGetLastError(), "qsa_pool_update_kernel");
+
+            if (use_qsa_sparse) {
+                const int max_pools = static_cast<int>(std::max<size_t>(1, qsa_effective_cap / cr));
+                for (int t0 = 0; t0 < T; t0 += QSA_CHUNK_TOKENS) {
+                    int ct = std::min(QSA_CHUNK_TOKENS, T - t0);
+                    if (idx_dk == 128 && idx_h == 4) {
+                        int score_splits = (ct == 1) ? 32 : std::max(1, (128 + ct - 1) / ct);
+                        qsa_score_pools_d128_h4_kernel<<<dim3(score_splits, ct), 256, 0, st.stream>>>(
+                            qsa_q_buf.as<fp16>(), layer_qsa_pooled_k,
+                            meta.starts, meta.contexts, meta.tables,
+                            qsa_score_scratch.as<uint32_t>(), t0, num_seqs, max_blocks_stride,
+                            max_pools, static_cast<int>(st.block_size), cr, qsa_block_topk);
+                        check_cuda(cudaGetLastError(), "qsa_score_pools_d128_h4_kernel");
+
+                        qsa_select_topk_kernel<<<ct, 256, 0, st.stream>>>(
+                            meta.starts, meta.contexts,
+                            qsa_score_scratch.as<uint32_t>(), qsa_sel_blocks.as<int32_t>(),
+                            qsa_sel_counts.as<int32_t>(), t0, num_seqs,
+                            max_pools, cr, qsa_block_topk);
+                        check_cuda(cudaGetLastError(), "qsa_select_topk_kernel");
+                    } else {
+                        qsa_select_blocks_kernel<<<ct, 256, 0, st.stream>>>(
+                            qsa_q_buf.as<fp16>(), layer_qsa_pooled_k,
+                            meta.starts, meta.contexts, meta.tables,
+                            qsa_score_scratch.as<uint32_t>(), qsa_sel_blocks.as<int32_t>(),
+                            qsa_sel_counts.as<int32_t>(), t0, num_seqs, max_blocks_stride,
+                            max_pools, static_cast<int>(st.block_size), cr, idx_h, idx_dk, qsa_block_topk);
+                        check_cuda(cudaGetLastError(), "qsa_select_blocks_kernel");
+                    }
+                }
+            }
+        }
+
+        if (uses_d256_gqa8()) {
+            const int num_groups = NH / 8;
+            const int partitions = attn_d256_partitions(T, num_groups);
+            const bool split = partitions > 1;
+            auto attention = use_qsa_sparse
+                ? (split ? qwen4_paged_attention_d256_gqa8_kernel<true, true> : qwen4_paged_attention_d256_gqa8_kernel<true, false>)
+                : (split ? qwen4_paged_attention_d256_gqa8_kernel<false, true> : qwen4_paged_attention_d256_gqa8_kernel<false, false>);
+            attention<<<dim3(T, num_groups, partitions), 256, 0, st.stream>>>(
+                st.q_buf.template as<fp16>(), layer_k_cache, layer_v_cache,
+                meta.starts, meta.contexts, meta.tables,
+                qsa_sel_blocks.as<int32_t>(), qsa_sel_counts.as<int32_t>(),
+                st.attn_out_buf.template as<fp16>(), attn_partials_d256.as<Partial256>(),
+                num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
+                static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk);
+            check_cuda(cudaGetLastError(), "qwen4_paged_attention_d256_gqa8_kernel");
+            if (split) {
+                auto merge = use_qsa_sparse ? qwen4_merge_d256_kernel<true> : qwen4_merge_d256_kernel<false>;
+                merge<<<dim3(NH, T), 256, 0, st.stream>>>(
+                    attn_partials_d256.as<Partial256>(), meta.starts, meta.contexts,
+                    qsa_sel_counts.as<int32_t>(), st.attn_out_buf.template as<fp16>(),
+                    num_seqs, partitions);
+                check_cuda(cudaGetLastError(), "qwen4_merge_d256_kernel");
+            }
+        } else if (use_qsa_sparse) {
+            qsa_paged_attention_kernel<<<dim3(T, NH), 128, 0, st.stream>>>(
+                st.q_buf.template as<fp16>(), layer_k_cache, layer_v_cache,
+                meta.starts, meta.contexts, meta.tables,
+                qsa_sel_blocks.as<int32_t>(), qsa_sel_counts.as<int32_t>(),
+                st.attn_out_buf.template as<fp16>(), num_seqs, NH, NKV, D,
+                static_cast<int>(st.block_size), max_blocks_stride,
+                static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk);
+            check_cuda(cudaGetLastError(), "qsa_paged_attention_kernel");
+        } else {
+            paged_attention_generic_kernel<<<dim3(T, NH), 128, 0, st.stream>>>(
+                st.q_buf.template as<fp16>(), layer_k_cache, layer_v_cache,
+                meta.starts, meta.contexts, meta.tables,
+                st.attn_out_buf.template as<fp16>(), num_seqs, NH, NKV, D,
+                static_cast<int>(st.block_size), max_blocks_stride);
+            check_cuda(cudaGetLastError(), "paged_attention_generic_kernel(qwen4)");
+        }
+
+        size_t qn = static_cast<size_t>(T) * Q_DIM;
+        mul_sigmoid_fp16_kernel<<<(qn + 255) / 256, 256, 0, st.stream>>>(
+            st.attn_out_buf.template as<fp16>(), fa_gate.as<fp16>(), qn);
+        check_cuda(cudaGetLastError(), "mul_sigmoid_fp16_kernel");
+
+        exl3::project(st.stream, ly.o_proj, T, Q_DIM, H, st.attn_out_buf.template as<fp16>(),
+                      sublayer_out.as<float>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+        check_cuda(cudaGetLastError(), "qwen4 attn sublayer");
+
+        size_t th_total = static_cast<size_t>(T) * H;
+        gr_apply_kernel<<<(th_total + 255) / 256, 256, 0, st.stream>>>(
+            streams, sublayer_out.as<float>(), hc_post.as<float>(), T, HC, H);
+        check_cuda(cudaGetLastError(), "gr_apply_kernel(attn)");
+    }
+
+    template <typename State>
+    void run_moe_sublayer(State& st, const Qwen4Layer& ly, float* streams, int T) {
+        const int H = static_cast<int>(model_cfg.hidden_size);
+        const int HC = static_cast<int>(cfg.hc_count);
+        const int MOE_I = static_cast<int>(cfg.moe_intermediate_size);
+        const int SH_I = static_cast<int>(cfg.shared_expert_intermediate_size);
+        const int E = static_cast<int>(cfg.num_experts);
+        const int K = static_cast<int>(cfg.num_experts_per_tok);
+
+        run_hc_mix(st, ly.mlp_hc, streams, T, sublayer_in.as<fp16>(), hc_post.as<float>());
+
+        run_moe_router(st, sublayer_in.as<fp16>(), ly.router_gate.as<fp16>(), T, H, E, K);
+
+        for (int t0 = 0; t0 < T; t0 += MOE_CHUNK_TOKENS) {
+            int ct = std::min(MOE_CHUNK_TOKENS, T - t0);
+            int cm = ct * K;
+            int m_off = t0 * K;
+
+            moe_exl3_transform_kernel<<<dim3(H / 128, cm), 32, 0, st.stream>>>(
+                sublayer_in.as<fp16>(), moe_topk_idx.as<int32_t>(),
+                ly.exp_gate_ptrs.suh.as<const fp16*>(), moe_x_rot_g.as<fp16>(), H, K, m_off, false);
+            moe_exl3_transform_kernel<<<dim3(H / 128, cm), 32, 0, st.stream>>>(
+                sublayer_in.as<fp16>(), moe_topk_idx.as<int32_t>(),
+                ly.exp_up_ptrs.suh.as<const fp16*>(), moe_x_rot_u.as<fp16>(), H, K, m_off, false);
+
+            int sp_gu = moe_splits(cm, H, MOE_I);
+            launch_moe_product(st.stream, ly.exp_gate_ptrs, moe_x_rot_g.as<fp16>(),
+                               moe_topk_idx.as<int32_t>(), moe_partial_g.as<float>(), cm, H, MOE_I, sp_gu, m_off);
+            launch_moe_product(st.stream, ly.exp_up_ptrs, moe_x_rot_u.as<fp16>(),
+                               moe_topk_idx.as<int32_t>(), moe_partial_u.as<float>(), cm, H, MOE_I, sp_gu, m_off);
+
+            moe_exl3_finish_silu_mul_kernel<<<dim3(MOE_I / 128, cm), 32, 0, st.stream>>>(
+                moe_partial_g.as<float>(), moe_partial_u.as<float>(), moe_topk_idx.as<int32_t>(),
+                ly.exp_gate_ptrs.svh.as<const fp16*>(), ly.exp_up_ptrs.svh.as<const fp16*>(),
+                moe_act.as<fp16>(), cm, MOE_I, sp_gu, m_off);
+            check_cuda(cudaGetLastError(), "moe_exl3_finish_silu_mul_kernel");
+
+            moe_exl3_transform_kernel<<<dim3(MOE_I / 128, cm), 32, 0, st.stream>>>(
+                moe_act.as<fp16>(), moe_topk_idx.as<int32_t>(),
+                ly.exp_down_ptrs.suh.as<const fp16*>(), moe_x_rot_g.as<fp16>(), MOE_I, K, m_off, true);
+
+            int sp_d = moe_splits(cm, MOE_I, H);
+            launch_moe_product(st.stream, ly.exp_down_ptrs, moe_x_rot_g.as<fp16>(),
+                               moe_topk_idx.as<int32_t>(), moe_partial_g.as<float>(), cm, MOE_I, H, sp_d, m_off);
+
+            moe_exl3_finish_f32_kernel<<<dim3(H / 128, cm), 32, 0, st.stream>>>(
+                moe_partial_g.as<float>(), moe_topk_idx.as<int32_t>(),
+                ly.exp_down_ptrs.svh.as<const fp16*>(), moe_down_out.as<float>(), cm, H, sp_d, m_off);
+            check_cuda(cudaGetLastError(), "moe_exl3_finish_f32_kernel");
+
+            size_t red_n = static_cast<size_t>(ct) * H;
+            moe_weighted_reduce_kernel<<<(red_n + 255) / 256, 256, 0, st.stream>>>(
+                moe_down_out.as<float>(), moe_topk_w.as<float>(), sublayer_out.as<float>(), ct, t0, K, H);
+            check_cuda(cudaGetLastError(), "moe_weighted_reduce_kernel");
+        }
+
+        // Shared expert + sigmoid gate
+        exl3::project(st.stream, ly.sh_gate_proj, T, H, SH_I, sublayer_in.as<fp16>(),
+                      sh_gate_buf.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+        exl3::project(st.stream, ly.sh_up_proj, T, H, SH_I, sublayer_in.as<fp16>(),
+                      sh_up_buf.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+        size_t sh_n = static_cast<size_t>(T) * SH_I;
+        silu_mul_2buf_fp16_kernel<<<(sh_n + 255) / 256, 256, 0, st.stream>>>(
+            sh_gate_buf.as<fp16>(), sh_up_buf.as<fp16>(), sh_act_buf.as<fp16>(), sh_n);
+        exl3::project(st.stream, ly.sh_down_proj, T, SH_I, H, sh_act_buf.as<fp16>(),
+                      sh_out_buf.as<float>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+        moe_add_shared_gate_kernel<<<T, 256, 0, st.stream>>>(
+            sublayer_in.as<fp16>(), ly.shared_gate.as<fp16>(), sh_out_buf.as<float>(),
+            sublayer_out.as<float>(), H);
+        check_cuda(cudaGetLastError(), "moe_add_shared_gate_kernel");
+
+        size_t th_total = static_cast<size_t>(T) * H;
+        gr_apply_kernel<<<(th_total + 255) / 256, 256, 0, st.stream>>>(
+            streams, sublayer_out.as<float>(), hc_post.as<float>(), T, HC, H);
+        check_cuda(cudaGetLastError(), "gr_apply_kernel(mlp)");
+    }
+
+    template <typename State>
     void forward(State& st, uint32_t slot_idx, int T, int num_seqs, int max_blocks_stride, int NS,
                  uint32_t max_ctx_len, uint32_t max_q_len) {
         const bool sparse = qsa_active && max_ctx_len > static_cast<uint32_t>(qsa_sparse_threshold);
@@ -3212,18 +3513,9 @@ struct Engine {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
         const int HC_H = HC * H;
-        const int NH = static_cast<int>(model_cfg.num_attention_heads);
-        const int NKV = static_cast<int>(model_cfg.num_key_value_heads);
-        const int D = static_cast<int>(model_cfg.head_dim);
-        const int Q_DIM = NH * D;
-        const int KV_DIM = NKV * D;
         const int NK = static_cast<int>(cfg.linear_num_key_heads);
         const int NV = static_cast<int>(cfg.linear_num_value_heads);
         const int DV = static_cast<int>(cfg.linear_value_head_dim);
-        const int MOE_I = static_cast<int>(cfg.moe_intermediate_size);
-        const int SH_I = static_cast<int>(cfg.shared_expert_intermediate_size);
-        const int E = static_cast<int>(cfg.num_experts);
-        const int K = static_cast<int>(cfg.num_experts_per_tok);
         const int V = static_cast<int>(model_cfg.vocab_size);
         const float eps = model_cfg.rms_norm_eps;
 
@@ -3272,131 +3564,17 @@ struct Engine {
             const Qwen4Layer& ly = layers[l];
 
             // --- Attention / GDN sublayer ---
-            run_hc_mix(st, ly.attn_hc, streams_buf.as<float>(), T, sublayer_in.as<fp16>(), hc_post.as<float>());
-
             if (ly.is_full) {
-                exl3::project(st.stream, ly.q_proj, T, H, 2 * Q_DIM, sublayer_in.as<fp16>(),
-                              fa_qg.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
-                exl3::project(st.stream, ly.k_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
-                              fa_k.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
-                exl3::project(st.stream, ly.v_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
-                              fa_v.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
-
-                qwen4_qk_norm_rope_cache_kernel<<<dim3(T, NH + NKV), D, 0, st.stream>>>(
-                    fa_qg.as<fp16>(), fa_k.as<fp16>(), fa_v.as<fp16>(),
-                    st.q_buf.template as<fp16>(), fa_gate.as<fp16>(),
-                    ly.q_norm.as<fp16>(), ly.k_norm.as<fp16>(),
-                    st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
-                    meta.positions, meta.slots,
-                    st.k_cache[ly.full_idx].template as<fp16>(), st.v_cache[ly.full_idx].template as<fp16>(),
-                    NH, NKV, D, static_cast<int>(cfg.rotary_dim), static_cast<int>(st.block_size), eps);
-                check_cuda(cudaGetLastError(), "qwen4_qk_norm_rope_cache_kernel");
-
-                if (qsa_active) {
-                    const int idx_h = static_cast<int>(cfg.indexer_n_heads);
-                    const int idx_dk = static_cast<int>(cfg.indexer_head_dim);
-                    const int cr = static_cast<int>(cfg.indexer_compress_ratio);
-                    exl3::project(st.stream, ly.idx_qk_proj, T, H, (idx_h + 1) * idx_dk, sublayer_in.as<fp16>(),
-                                  qsa_qk_buf.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
-                    qsa_stage_rope_rawk_kernel<<<dim3(T, idx_h + 1), idx_dk, 0, st.stream>>>(
-                        qsa_qk_buf.as<fp16>(), ly.idx_q_norm.as<fp16>(),
-                        st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
-                        meta.positions, meta.slots,
-                        qsa_q_buf.as<fp16>(), qsa_raw_k_cache[ly.full_idx].as<fp16>(),
-                        idx_h, idx_dk, static_cast<int>(cfg.rotary_dim), eps);
-                    check_cuda(cudaGetLastError(), "qsa_stage_rope_rawk_kernel");
-
-                    int max_new_pools = static_cast<int>(max_q_len / cr + 1);
-                    qsa_pool_update_kernel<<<dim3(max_new_pools, num_seqs), idx_dk, 0, st.stream>>>(
-                        qsa_raw_k_cache[ly.full_idx].as<fp16>(), qsa_pooled_k_cache[ly.full_idx].as<fp16>(),
-                        ly.idx_k_norm.as<fp16>(),
-                        st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
-                        meta.starts, meta.contexts, meta.tables,
-                        max_blocks_stride, static_cast<int>(st.block_size), cr, idx_dk,
-                        static_cast<int>(cfg.rotary_dim), eps);
-                    check_cuda(cudaGetLastError(), "qsa_pool_update_kernel");
-
-                    if (use_qsa_sparse) {
-                        const int max_pools = static_cast<int>(std::max<size_t>(1, qsa_effective_cap / cr));
-                        for (int t0 = 0; t0 < T; t0 += QSA_CHUNK_TOKENS) {
-                            int ct = std::min(QSA_CHUNK_TOKENS, T - t0);
-                            if (idx_dk == 128 && idx_h == 4) {
-                                int score_splits = (ct == 1) ? 32 : std::max(1, (128 + ct - 1) / ct);
-                                qsa_score_pools_d128_h4_kernel<<<dim3(score_splits, ct), 256, 0, st.stream>>>(
-                                    qsa_q_buf.as<fp16>(), qsa_pooled_k_cache[ly.full_idx].as<fp16>(),
-                                    meta.starts, meta.contexts, meta.tables,
-                                    qsa_score_scratch.as<uint32_t>(), t0, num_seqs, max_blocks_stride,
-                                    max_pools, static_cast<int>(st.block_size), cr, qsa_block_topk);
-                                check_cuda(cudaGetLastError(), "qsa_score_pools_d128_h4_kernel");
-
-                                qsa_select_topk_kernel<<<ct, 256, 0, st.stream>>>(
-                                    meta.starts, meta.contexts,
-                                    qsa_score_scratch.as<uint32_t>(), qsa_sel_blocks.as<int32_t>(),
-                                    qsa_sel_counts.as<int32_t>(), t0, num_seqs,
-                                    max_pools, cr, qsa_block_topk);
-                                check_cuda(cudaGetLastError(), "qsa_select_topk_kernel");
-                            } else {
-                                qsa_select_blocks_kernel<<<ct, 256, 0, st.stream>>>(
-                                    qsa_q_buf.as<fp16>(), qsa_pooled_k_cache[ly.full_idx].as<fp16>(),
-                                    meta.starts, meta.contexts, meta.tables,
-                                    qsa_score_scratch.as<uint32_t>(), qsa_sel_blocks.as<int32_t>(),
-                                    qsa_sel_counts.as<int32_t>(), t0, num_seqs, max_blocks_stride,
-                                    max_pools, static_cast<int>(st.block_size), cr, idx_h, idx_dk, qsa_block_topk);
-                                check_cuda(cudaGetLastError(), "qsa_select_blocks_kernel");
-                            }
-                        }
-                    }
-                }
-
-                if (uses_d256_gqa8()) {
-                    const int num_groups = NH / 8;
-                    const int partitions = attn_d256_partitions(T, num_groups);
-                    const bool split = partitions > 1;
-                    auto attention = use_qsa_sparse
-                        ? (split ? qwen4_paged_attention_d256_gqa8_kernel<true, true> : qwen4_paged_attention_d256_gqa8_kernel<true, false>)
-                        : (split ? qwen4_paged_attention_d256_gqa8_kernel<false, true> : qwen4_paged_attention_d256_gqa8_kernel<false, false>);
-                    attention<<<dim3(T, num_groups, partitions), 256, 0, st.stream>>>(
-                        st.q_buf.template as<fp16>(), st.k_cache[ly.full_idx].template as<fp16>(), st.v_cache[ly.full_idx].template as<fp16>(),
-                        meta.starts, meta.contexts, meta.tables,
-                        qsa_sel_blocks.as<int32_t>(), qsa_sel_counts.as<int32_t>(),
-                        st.attn_out_buf.template as<fp16>(), attn_partials_d256.as<Partial256>(),
-                        num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
-                        static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk);
-                    check_cuda(cudaGetLastError(), "qwen4_paged_attention_d256_gqa8_kernel");
-                    if (split) {
-                        auto merge = use_qsa_sparse ? qwen4_merge_d256_kernel<true> : qwen4_merge_d256_kernel<false>;
-                        merge<<<dim3(NH, T), 256, 0, st.stream>>>(
-                            attn_partials_d256.as<Partial256>(), meta.starts, meta.contexts,
-                            qsa_sel_counts.as<int32_t>(), st.attn_out_buf.template as<fp16>(),
-                            num_seqs, partitions);
-                        check_cuda(cudaGetLastError(), "qwen4_merge_d256_kernel");
-                    }
-                } else if (use_qsa_sparse) {
-                    qsa_paged_attention_kernel<<<dim3(T, NH), 128, 0, st.stream>>>(
-                        st.q_buf.template as<fp16>(), st.k_cache[ly.full_idx].template as<fp16>(), st.v_cache[ly.full_idx].template as<fp16>(),
-                        meta.starts, meta.contexts, meta.tables,
-                        qsa_sel_blocks.as<int32_t>(), qsa_sel_counts.as<int32_t>(),
-                        st.attn_out_buf.template as<fp16>(), num_seqs, NH, NKV, D,
-                        static_cast<int>(st.block_size), max_blocks_stride,
-                        static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk);
-                    check_cuda(cudaGetLastError(), "qsa_paged_attention_kernel");
-                } else {
-                    paged_attention_generic_kernel<<<dim3(T, NH), 128, 0, st.stream>>>(
-                        st.q_buf.template as<fp16>(), st.k_cache[ly.full_idx].template as<fp16>(), st.v_cache[ly.full_idx].template as<fp16>(),
-                        meta.starts, meta.contexts, meta.tables,
-                        st.attn_out_buf.template as<fp16>(), num_seqs, NH, NKV, D,
-                        static_cast<int>(st.block_size), max_blocks_stride);
-                    check_cuda(cudaGetLastError(), "paged_attention_generic_kernel(qwen4)");
-                }
-
-                size_t qn = static_cast<size_t>(T) * Q_DIM;
-                mul_sigmoid_fp16_kernel<<<(qn + 255) / 256, 256, 0, st.stream>>>(
-                    st.attn_out_buf.template as<fp16>(), fa_gate.as<fp16>(), qn);
-                check_cuda(cudaGetLastError(), "mul_sigmoid_fp16_kernel");
-
-                exl3::project(st.stream, ly.o_proj, T, Q_DIM, H, st.attn_out_buf.template as<fp16>(),
-                              sublayer_out.as<float>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+                run_full_attention_sublayer(
+                    st, ly,
+                    st.k_cache[ly.full_idx].template as<fp16>(),
+                    st.v_cache[ly.full_idx].template as<fp16>(),
+                    qsa_active ? qsa_raw_k_cache[ly.full_idx].as<fp16>() : nullptr,
+                    qsa_active ? qsa_pooled_k_cache[ly.full_idx].as<fp16>() : nullptr,
+                    streams_buf.as<float>(), meta, T, num_seqs, max_blocks_stride, use_qsa_sparse, max_q_len);
             } else {
+                run_hc_mix(st, ly.attn_hc, streams_buf.as<float>(), T, sublayer_in.as<fp16>(), hc_post.as<float>());
+
                 exl3::project(st.stream, ly.gdn_qkv, T, H, fdim_qkv, sublayer_in.as<fp16>(),
                               gdn_qkv_raw.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
                 exl3::project(st.stream, ly.gdn_z, T, H, v_dim, sublayer_in.as<fp16>(),
@@ -3428,80 +3606,24 @@ struct Engine {
 
                 exl3::project(st.stream, ly.gdn_out, T, v_dim, H, gdn_normed_out.as<fp16>(),
                               sublayer_out.as<float>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
-            }
-            check_cuda(cudaGetLastError(), "qwen4 attn sublayer");
+                check_cuda(cudaGetLastError(), "qwen4 attn sublayer");
 
-            size_t th_total = static_cast<size_t>(T) * H;
-            gr_apply_kernel<<<(th_total + 255) / 256, 256, 0, st.stream>>>(
-                streams_buf.as<float>(), sublayer_out.as<float>(), hc_post.as<float>(), T, HC, H);
-            check_cuda(cudaGetLastError(), "gr_apply_kernel(attn)");
+                size_t th_total = static_cast<size_t>(T) * H;
+                gr_apply_kernel<<<(th_total + 255) / 256, 256, 0, st.stream>>>(
+                    streams_buf.as<float>(), sublayer_out.as<float>(), hc_post.as<float>(), T, HC, H);
+                check_cuda(cudaGetLastError(), "gr_apply_kernel(attn)");
+            }
 
             // --- MoE MLP sublayer ---
-            run_hc_mix(st, ly.mlp_hc, streams_buf.as<float>(), T, sublayer_in.as<fp16>(), hc_post.as<float>());
+            run_moe_sublayer(st, ly, streams_buf.as<float>(), T);
+        }
 
-            run_moe_router(st, sublayer_in.as<fp16>(), ly.router_gate.as<fp16>(), T, H, E, K);
-
-            for (int t0 = 0; t0 < T; t0 += MOE_CHUNK_TOKENS) {
-                int ct = std::min(MOE_CHUNK_TOKENS, T - t0);
-                int cm = ct * K;
-                int m_off = t0 * K;
-
-                moe_exl3_transform_kernel<<<dim3(H / 128, cm), 32, 0, st.stream>>>(
-                    sublayer_in.as<fp16>(), moe_topk_idx.as<int32_t>(),
-                    ly.exp_gate_ptrs.suh.as<const fp16*>(), moe_x_rot_g.as<fp16>(), H, K, m_off, false);
-                moe_exl3_transform_kernel<<<dim3(H / 128, cm), 32, 0, st.stream>>>(
-                    sublayer_in.as<fp16>(), moe_topk_idx.as<int32_t>(),
-                    ly.exp_up_ptrs.suh.as<const fp16*>(), moe_x_rot_u.as<fp16>(), H, K, m_off, false);
-
-                int sp_gu = moe_splits(cm, H, MOE_I);
-                launch_moe_product(st.stream, ly.exp_gate_ptrs, moe_x_rot_g.as<fp16>(),
-                                   moe_topk_idx.as<int32_t>(), moe_partial_g.as<float>(), cm, H, MOE_I, sp_gu, m_off);
-                launch_moe_product(st.stream, ly.exp_up_ptrs, moe_x_rot_u.as<fp16>(),
-                                   moe_topk_idx.as<int32_t>(), moe_partial_u.as<float>(), cm, H, MOE_I, sp_gu, m_off);
-
-                moe_exl3_finish_silu_mul_kernel<<<dim3(MOE_I / 128, cm), 32, 0, st.stream>>>(
-                    moe_partial_g.as<float>(), moe_partial_u.as<float>(), moe_topk_idx.as<int32_t>(),
-                    ly.exp_gate_ptrs.svh.as<const fp16*>(), ly.exp_up_ptrs.svh.as<const fp16*>(),
-                    moe_act.as<fp16>(), cm, MOE_I, sp_gu, m_off);
-                check_cuda(cudaGetLastError(), "moe_exl3_finish_silu_mul_kernel");
-
-                moe_exl3_transform_kernel<<<dim3(MOE_I / 128, cm), 32, 0, st.stream>>>(
-                    moe_act.as<fp16>(), moe_topk_idx.as<int32_t>(),
-                    ly.exp_down_ptrs.suh.as<const fp16*>(), moe_x_rot_g.as<fp16>(), MOE_I, K, m_off, true);
-
-                int sp_d = moe_splits(cm, MOE_I, H);
-                launch_moe_product(st.stream, ly.exp_down_ptrs, moe_x_rot_g.as<fp16>(),
-                                   moe_topk_idx.as<int32_t>(), moe_partial_g.as<float>(), cm, MOE_I, H, sp_d, m_off);
-
-                moe_exl3_finish_f32_kernel<<<dim3(H / 128, cm), 32, 0, st.stream>>>(
-                    moe_partial_g.as<float>(), moe_topk_idx.as<int32_t>(),
-                    ly.exp_down_ptrs.svh.as<const fp16*>(), moe_down_out.as<float>(), cm, H, sp_d, m_off);
-                check_cuda(cudaGetLastError(), "moe_exl3_finish_f32_kernel");
-
-                size_t red_n = static_cast<size_t>(ct) * H;
-                moe_weighted_reduce_kernel<<<(red_n + 255) / 256, 256, 0, st.stream>>>(
-                    moe_down_out.as<float>(), moe_topk_w.as<float>(), sublayer_out.as<float>(), ct, t0, K, H);
-                check_cuda(cudaGetLastError(), "moe_weighted_reduce_kernel");
-            }
-
-            // Shared expert + sigmoid gate
-            exl3::project(st.stream, ly.sh_gate_proj, T, H, SH_I, sublayer_in.as<fp16>(),
-                          sh_gate_buf.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
-            exl3::project(st.stream, ly.sh_up_proj, T, H, SH_I, sublayer_in.as<fp16>(),
-                          sh_up_buf.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
-            size_t sh_n = static_cast<size_t>(T) * SH_I;
-            silu_mul_2buf_fp16_kernel<<<(sh_n + 255) / 256, 256, 0, st.stream>>>(
-                sh_gate_buf.as<fp16>(), sh_up_buf.as<fp16>(), sh_act_buf.as<fp16>(), sh_n);
-            exl3::project(st.stream, ly.sh_down_proj, T, SH_I, H, sh_act_buf.as<fp16>(),
-                          sh_out_buf.as<float>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
-            moe_add_shared_gate_kernel<<<T, 256, 0, st.stream>>>(
-                sublayer_in.as<fp16>(), ly.shared_gate.as<fp16>(), sh_out_buf.as<float>(),
-                sublayer_out.as<float>(), H);
-            check_cuda(cudaGetLastError(), "moe_add_shared_gate_kernel");
-
-            gr_apply_kernel<<<(th_total + 255) / 256, 256, 0, st.stream>>>(
-                streams_buf.as<float>(), sublayer_out.as<float>(), hc_post.as<float>(), T, HC, H);
-            check_cuda(cudaGetLastError(), "gr_apply_kernel(mlp)");
+        // Export pre-collapse stream stack in FP16 when Qwen4 MTP is enabled.
+        if (capture_mtp_hidden) {
+            size_t n = static_cast<size_t>(T) * HC_H;
+            streams_f32_to_f16_kernel<<<(n + 255) / 256, 256, 0, st.stream>>>(
+                streams_buf.as<float>(), mtp_target_hidden.as<fp16>(), n);
+            check_cuda(cudaGetLastError(), "streams_f32_to_f16_kernel");
         }
 
         if (NS <= 0) return;

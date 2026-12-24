@@ -78,6 +78,7 @@ int32_t perfuse_cuda_configure_draft(uint64_t handle, uint32_t vocab_size);
 int32_t perfuse_cuda_configure_exl3(uint64_t handle);
 int32_t perfuse_cuda_configure_qwen4(uint64_t handle, const PerfuseCudaQwen4Config* config,
                                      const uint8_t* model_dir_ptr, size_t model_dir_len);
+int32_t perfuse_cuda_configure_qwen4_mtp(uint64_t handle);
 int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionConfig* config);
 int32_t perfuse_cuda_supports_images(uint64_t handle);
 int32_t perfuse_cuda_can_encode_image(uint64_t handle);
@@ -164,6 +165,75 @@ int32_t perfuse_cuda_execute_step(
 );
 
 void perfuse_cuda_release_seq(uint64_t handle, uint64_t seq_id);
+
+/*
+ * Qwen4 single-layer MTP draft API (opt-in via perfuse_cuda_configure_qwen4_mtp).
+ *
+ * Sync / refill contract:
+ *   - seq_ids must already be active in the target model (created by submit_step).
+ *   - hidden_indices[i]: -2 = zero hidden (pos 0), -1 = sequence carry_hidden,
+ *     >= 0 = global row index into the latest trunk forward's exported pre-collapse hidden states.
+ *   - next_carry_indices[s]: < 0 = keep unchanged, >= 0 = trunk row to store as carry_hidden.
+ *   - Rollback after target batch verification accepting A tokens (1 <= A <= W + 1) for
+ *     sequence s starting at row base = target_query_starts[s]:
+ *     rejected draft KV slots need no GPU rewind (reset context_len to L + A);
+ *     pass T = A - 1 accepted draft tokens with hidden_indices [base .. base + A - 2] and
+ *     next_carry_indices[s] = base + A - 1 (or T = 0 when A == 1 to update carry only).
+ *   - Lifetime: exported trunk hidden states and out_tokens_dev (referenced by
+ *     initial_prev_slots) belong to the most recently submitted target step only;
+ *     issue mtp_sync / mtp_draft before submitting the next target step.
+ */
+int32_t perfuse_cuda_qwen4_mtp_sync(
+    uint64_t handle,
+    const uint32_t* token_ids_ptr,
+    size_t token_ids_len,
+    const int32_t* hidden_indices_ptr,
+    size_t hidden_indices_len,
+    const uint32_t* positions_ptr,
+    size_t positions_len,
+    const int32_t* slot_mapping_ptr,
+    size_t slot_mapping_len,
+    const uint32_t* query_starts_ptr,
+    size_t query_starts_len,
+    const uint32_t* context_lens_ptr,
+    size_t context_lens_len,
+    const uint64_t* seq_ids_ptr,
+    size_t seq_ids_len,
+    const int32_t* block_tables_ptr,
+    size_t block_tables_len,
+    uint32_t max_blocks_per_seq,
+    const int32_t* next_carry_indices_ptr,
+    size_t next_carry_indices_len
+);
+
+/*
+ * Runs num_steps autoregressive single-layer MTP draft steps per sequence.
+ * Step 0 consumes initial_tokens (or trunk out_tokens_dev when initial_prev_slots[s] >= 0)
+ * paired with each sequence's carry_hidden; subsequent steps relay token and hidden on GPU.
+ * If draft_slot_mapping_ptr is null (len == 0), slots are derived from block_tables.
+ * If out_draft_tokens_ptr is non-null, writes [num_seqs, num_steps] in seq-major order.
+ */
+int32_t perfuse_cuda_qwen4_mtp_draft(
+    uint64_t handle,
+    uint32_t num_steps,
+    const uint32_t* initial_tokens_ptr,
+    size_t initial_tokens_len,
+    const int32_t* initial_prev_slots_ptr,
+    size_t initial_prev_slots_len,
+    const uint32_t* initial_positions_ptr,
+    size_t initial_positions_len,
+    const uint32_t* initial_context_lens_ptr,
+    size_t initial_context_lens_len,
+    const uint64_t* seq_ids_ptr,
+    size_t seq_ids_len,
+    const int32_t* block_tables_ptr,
+    size_t block_tables_len,
+    uint32_t max_blocks_per_seq,
+    const int32_t* draft_slot_mapping_ptr,
+    size_t draft_slot_mapping_len,
+    uint32_t* out_draft_tokens_ptr,
+    size_t out_draft_tokens_len
+);
 
 void perfuse_cuda_destroy(uint64_t handle);
 
