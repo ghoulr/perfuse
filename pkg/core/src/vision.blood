@@ -132,6 +132,10 @@ pub struct VisionSlice {
     pub _pad: u32 = 0u32
 }
 
+pub fn LoadedModel.can_encode_image(m: LoadedModel) -> bool needs { ModelRunner } fails { EngineError } {
+    ModelRunner.can_encode_image(m.handle)?
+}
+
 pub fn LoadedModel.encode_image(m: LoadedModel, image: Image) -> VisionLease needs { ModelRunner } fails { EngineError } {
     let id = ModelRunner.encode_image(m.handle, image)?
     VisionLease { owner: m.handle, id, start: image.start, rows: image.rows, cols: image.cols }

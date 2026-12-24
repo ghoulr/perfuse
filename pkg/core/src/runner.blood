@@ -60,6 +60,7 @@ pub service ModelRunner {
     fn load_weight(handle: u64, name: [u8], dtype: DType, shape: [i64], data: [u8]) fails { EngineError }
     fn finalize_model(handle: u64, num_kv_blocks: u32, block_size: u32) fails { EngineError }
     fn supports_images(_handle: u64) -> bool { false }
+    fn can_encode_image(_handle: u64) -> bool fails { EngineError } { true }
     fn encode_image(_handle: u64, _image: Image) -> u64 fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "this backend does not support image input" }
     }

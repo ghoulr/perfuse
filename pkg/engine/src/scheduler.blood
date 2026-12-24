@@ -236,6 +236,7 @@ priv fn media_ready(mut s: SeqState, model: core.LoadedModel, end: u64) -> bool 
                 s.media_pending = false
             }
             if i >= s.images.len() || s.images[i].start.to_u64() >= end { return true }
+            if !model.can_encode_image()? { return false }
             s.leases.push_linear(model.encode_image(s.images[i])?)
             s.images[i].bytes = []
             s.media_pending = true

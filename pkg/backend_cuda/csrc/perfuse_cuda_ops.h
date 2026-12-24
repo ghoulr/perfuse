@@ -49,6 +49,7 @@ int32_t perfuse_cuda_configure_draft(uint64_t handle, uint32_t vocab_size);
 int32_t perfuse_cuda_configure_exl3(uint64_t handle);
 int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionConfig* config);
 int32_t perfuse_cuda_supports_images(uint64_t handle);
+int32_t perfuse_cuda_can_encode_image(uint64_t handle);
 int32_t perfuse_cuda_encode_image(uint64_t handle, const uint8_t* data, size_t len,
                                   uint32_t rows, uint32_t cols, uint64_t* out_id);
 int32_t perfuse_cuda_image_ready(uint64_t handle, uint64_t id);

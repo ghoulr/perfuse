@@ -7,7 +7,6 @@
 #include <cuda_runtime.h>
 #ifdef PERFUSE_NVJPEG
 #include <nvjpeg.h>
-#include <cublas_v2.h>
 #endif
 
 #include <algorithm>
@@ -127,10 +126,10 @@ struct GemmKey {
     int n;
     int k;
     int accum;
-    int fp8;
+    enum Kind { Dense, Fp8, Bias, GeluBias } kind;
 
     bool operator==(const GemmKey& o) const {
-        return m == o.m && n == o.n && k == o.k && accum == o.accum && fp8 == o.fp8;
+        return m == o.m && n == o.n && k == o.k && accum == o.accum && kind == o.kind;
     }
 };
 
@@ -140,7 +139,7 @@ struct GemmKeyHash {
         h = h * 1315423911ULL ^ static_cast<size_t>(k.n);
         h = h * 1315423911ULL ^ static_cast<size_t>(k.k);
         h = h * 1315423911ULL ^ static_cast<size_t>(k.accum);
-        h = h * 1315423911ULL ^ static_cast<size_t>(k.fp8);
+        h = h * 1315423911ULL ^ static_cast<size_t>(k.kind);
         return h;
     }
 };
@@ -186,6 +185,45 @@ struct GemmPlan {
         if (op_desc) { cublasLtMatmulDescDestroy(op_desc); op_desc = nullptr; }
     }
 };
+
+using GemmCache = std::unordered_map<GemmKey, GemmPlan, GemmKeyHash>;
+
+const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspace,
+                           cudaDataType_t dtype, const GemmKey& key, const void* bias = nullptr) {
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    GemmPlan plan;
+    check_cublas(cublasLtMatmulDescCreate(&plan.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F), "MatmulDescCreate");
+    auto set = [&](auto attr, auto value) {
+        check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, attr, &value, sizeof(value)), "set projection attribute");
+    };
+    set(CUBLASLT_MATMUL_DESC_TRANSA, CUBLAS_OP_T);
+    if (bias) {
+        set(CUBLASLT_MATMUL_DESC_EPILOGUE, key.kind == GemmKey::GeluBias ? CUBLASLT_EPILOGUE_GELU_BIAS : CUBLASLT_EPILOGUE_BIAS);
+        set(CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, dtype);
+        set(CUBLASLT_MATMUL_DESC_BIAS_POINTER, bias);
+    }
+    check_cublas(cublasLtMatrixLayoutCreate(&plan.a_desc, dtype, key.k, key.n, key.k), "LayoutA");
+    check_cublas(cublasLtMatrixLayoutCreate(&plan.b_desc, dtype, key.k, key.m, key.k), "LayoutB");
+    check_cublas(cublasLtMatrixLayoutCreate(&plan.c_desc, dtype, key.n, key.m, key.n), "LayoutC");
+
+    cublasLtMatmulPreference_t pref = nullptr;
+    check_cublas(cublasLtMatmulPreferenceCreate(&pref), "PrefCreate");
+    std::unique_ptr<std::remove_pointer_t<cublasLtMatmulPreference_t>, decltype(&cublasLtMatmulPreferenceDestroy)>
+        guard(pref, cublasLtMatmulPreferenceDestroy);
+    check_cublas(cublasLtMatmulPreferenceSetAttribute(
+        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace, sizeof(workspace)), "PrefWorkspace");
+    cublasLtMatmulHeuristicResult_t best{};
+    int returned = 0;
+    check_cublas(cublasLtMatmulAlgoGetHeuristic(
+        lt, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+        pref, 1, &best, &returned), "GetHeuristic");
+    if (!returned || best.state != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("cublasLt found no heuristic algorithm for dense GEMM");
+    }
+    plan.algo = best.algo;
+    return cache.emplace(key, std::move(plan)).first->second;
+}
 
 // ============================================================================
 // High-Bandwidth Vectorized + SM 8.9 Tensor Core Custom CUDA Kernels
@@ -1717,21 +1755,20 @@ __global__ void fp8_w8a16_generic_gemm_kernel(
 
 #include "exl3.cuh"
 #include "linear.cuh"
-#include "vision.cuh"
 
-struct DecodeGraphEntry {
+struct GraphEntry {
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
 
-    DecodeGraphEntry() = default;
-    ~DecodeGraphEntry() { destroy(); }
-    DecodeGraphEntry(const DecodeGraphEntry&) = delete;
-    DecodeGraphEntry& operator=(const DecodeGraphEntry&) = delete;
-    DecodeGraphEntry(DecodeGraphEntry&& o) noexcept : graph(o.graph), exec(o.exec) {
+    GraphEntry() = default;
+    ~GraphEntry() { destroy(); }
+    GraphEntry(const GraphEntry&) = delete;
+    GraphEntry& operator=(const GraphEntry&) = delete;
+    GraphEntry(GraphEntry&& o) noexcept : graph(o.graph), exec(o.exec) {
         o.graph = nullptr;
         o.exec = nullptr;
     }
-    DecodeGraphEntry& operator=(DecodeGraphEntry&& o) noexcept {
+    GraphEntry& operator=(GraphEntry&& o) noexcept {
         if (this != &o) {
             destroy();
             graph = o.graph;
@@ -1747,6 +1784,8 @@ struct DecodeGraphEntry {
         if (graph) { cudaGraphDestroy(graph); graph = nullptr; }
     }
 };
+
+#include "vision.cuh"
 
 // Both streams share the same compute buffers. A slot owns all host data until collect.
 struct StepSlot {
@@ -1804,13 +1843,28 @@ struct Qwen3CudaState {
     static constexpr size_t WORKSPACE_BYTES = 32ULL * 1024ULL * 1024ULL;
     static constexpr int GRAPH_MAX_BATCH = 32;
 
-    std::unordered_map<GemmKey, GemmPlan, GemmKeyHash> gemm_cache;
-    std::unordered_map<int, DecodeGraphEntry> decode_graphs;
+    GemmCache gemm_cache;
+    std::unordered_map<int, GraphEntry> decode_graphs;
 
     std::unordered_map<std::string, LoadedWeight> raw_weights;
 
 #ifdef PERFUSE_NVJPEG
     std::unique_ptr<vision::Encoder> encoder;
+    bool text_priority = false;
+
+    // Raise text priority only while competing with the vision transformer.
+    // A permanent priority boost also slows standalone decode graphs.
+    void update_text_priority() {
+        if (images.empty() && !text_priority) return;
+        auto rc = cudaStreamQuery(encoder->stream);
+        bool busy = rc == cudaErrorNotReady;
+        if (!busy) check_cuda(rc, "query media stream");
+        if (busy == text_priority) return;
+        cudaStreamAttrValue attr{};
+        attr.priority = busy ? -1 : 0;
+        check_cuda(cudaStreamSetAttribute(stream, cudaStreamAttributePriority, &attr), "set compute priority");
+        text_priority = busy;
+    }
 #endif
     uint64_t next_image = 1;
     std::unordered_map<uint64_t, std::unique_ptr<vision::Features>> images;
@@ -2017,49 +2071,8 @@ struct Qwen3CudaState {
     }
 
     const GemmPlan& get_or_create_plan(int M, int N, int K, bool accumulate) {
-        GemmKey key{M, N, K, accumulate ? 1 : 0, 0};
-        auto it = gemm_cache.find(key);
-        if (it != gemm_cache.end()) {
-            return it->second;
-        }
-        GemmPlan plan;
-        cublasLtMatmulPreference_t pref = nullptr;
-        try {
-            check_cublas(cublasLtMatmulDescCreate(&plan.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F), "MatmulDescCreate");
-            cublasOperation_t trans_a = CUBLAS_OP_T;
-            cublasOperation_t trans_b = CUBLAS_OP_N;
-            check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)), "SetTransA");
-            check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b)), "SetTransB");
-
-            auto dtype = use_exl3 ? CUDA_R_16F : CUDA_R_16BF;
-            check_cublas(cublasLtMatrixLayoutCreate(&plan.a_desc, dtype, K, N, K), "LayoutA");
-            check_cublas(cublasLtMatrixLayoutCreate(&plan.b_desc, dtype, K, M, K), "LayoutB");
-            check_cublas(cublasLtMatrixLayoutCreate(&plan.c_desc, dtype, N, M, N), "LayoutC");
-
-            size_t ws = WORKSPACE_BYTES;
-            check_cublas(cublasLtMatmulPreferenceCreate(&pref), "PrefCreate");
-            check_cublas(cublasLtMatmulPreferenceSetAttribute(
-                pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)
-            ), "PrefWorkspace");
-
-            cublasLtMatmulHeuristicResult_t best{};
-            int returned = 0;
-            check_cublas(cublasLtMatmulAlgoGetHeuristic(
-                lt_handle, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
-                pref, 1, &best, &returned
-            ), "GetHeuristic");
-            cublasLtMatmulPreferenceDestroy(pref);
-            pref = nullptr;
-            if (returned == 0 || best.state != CUBLAS_STATUS_SUCCESS) {
-                throw std::runtime_error("cublasLt found no heuristic algorithm for dense GEMM");
-            }
-
-            plan.algo = best.algo;
-        } catch (...) {
-            if (pref) cublasLtMatmulPreferenceDestroy(pref);
-            throw;
-        }
-        return gemm_cache.emplace(key, std::move(plan)).first->second;
+        return dense_plan(gemm_cache, lt_handle, WORKSPACE_BYTES, use_exl3 ? CUDA_R_16F : CUDA_R_16BF,
+                          {M, N, K, accumulate, GemmKey::Dense});
     }
 
     void run_cublas_gemm(
@@ -2127,7 +2140,7 @@ struct Qwen3CudaState {
         const Fp8Matrix* tune_W = nullptr,
         __nv_bfloat16* tune_Y = nullptr
     ) {
-        GemmKey key{M_pad, N, K, accumulate ? 1 : 0, 1};
+        GemmKey key{M_pad, N, K, accumulate, GemmKey::Fp8};
         auto it = gemm_cache.find(key);
         if (it != gemm_cache.end()) {
             return it->second;
@@ -2835,7 +2848,7 @@ struct Qwen3CudaState {
         auto* relay = out_tokens_dev.as<uint32_t>();
         StepMetadata real(d_meta_packed.ptr, batch, batch, batch);
         StepMetadata check(draft->metadata.ptr, n, n, batch);
-        DecodeGraphEntry entry;
+        GraphEntry entry;
         check_cuda(cudaGraphCreate(&entry.graph, 0), "create speculative graph");
         cudaGraphConditionalHandle handle;
         check_cuda(cudaGraphConditionalHandleCreate(&handle, entry.graph), "create speculative condition");
@@ -2941,7 +2954,7 @@ struct Qwen3CudaState {
         if (it != decode_graphs.end()) return it->second.exec;
         warm_projections(B);
 
-        DecodeGraphEntry entry;
+        GraphEntry entry;
         check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "BeginCapture");
         try {
             launch_decode(B, partitions);
@@ -3153,6 +3166,9 @@ struct Qwen3CudaState {
                 throw std::runtime_error("kv slot out of range: " + std::to_string(slot_mapping_ptr[i]));
             }
         }
+#ifdef PERFUSE_NVJPEG
+        update_text_priority();
+#endif
         vision::Batch media{vision_ptr, vision_len, images};
         if (vision_len) {
             image_grid.ensure(token_ids_len * sizeof(ushort2));
@@ -3448,6 +3464,22 @@ int32_t perfuse_cuda_supports_images(uint64_t handle) {
     return handle && reinterpret_cast<Qwen3CudaState*>(handle)->encoder;
 #else
     return 0;
+#endif
+}
+
+int32_t perfuse_cuda_can_encode_image(uint64_t handle) {
+#ifdef PERFUSE_NVJPEG
+    auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
+    try {
+        if (!state || !state->finalized || !state->encoder) throw std::runtime_error("no vision encoder");
+        return state->encoder->available();
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+#else
+    set_error("CUDA backend built without nvJPEG");
+    return -1;
 #endif
 }
 
