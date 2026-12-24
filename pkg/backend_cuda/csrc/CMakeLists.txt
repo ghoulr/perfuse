@@ -47,6 +47,7 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/linear.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/exl3.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/attention.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_kv.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_mtp.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/vision.cuh"
@@ -64,3 +65,14 @@ add_custom_command(
     VERBATIM
 )
 add_custom_target(check_q5_k DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_q5_k")
+
+set(QWEN4_KV_TEST "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test_cuda_qwen4_kv.cu")
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_qwen4_kv"
+    COMMAND "${CLANGXX_BIN}" ${CUDA_FLAGS} -Wall -Wextra -x cuda "${QWEN4_KV_TEST}"
+        -x none ${CUDA_RUNTIME} "${OUT_SO}" "-Wl,-rpath,${CMAKE_CURRENT_BINARY_DIR}"
+        -o "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_qwen4_kv"
+    DEPENDS "${QWEN4_KV_TEST}" "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_kv.cuh" "${OUT_SO}"
+    VERBATIM
+)
+add_custom_target(check_qwen4_kv DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_qwen4_kv")

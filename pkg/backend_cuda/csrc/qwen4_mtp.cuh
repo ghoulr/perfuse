@@ -330,7 +330,7 @@ struct Engine {
             throw std::runtime_error("long-context Qwen4 MTP requires mtp.layers.0.self_attn.indexer weights");
         }
 
-        size_t kv_bytes = static_cast<size_t>(num_kv_blocks) * NKV * block_size * D * sizeof(fp16);
+        size_t kv_bytes = q4.kv_layer_bytes(num_kv_blocks, block_size);
         k_cache.ensure(kv_bytes);
         v_cache.ensure(kv_bytes);
         if (q4.qsa_active) {
@@ -418,7 +418,7 @@ struct Engine {
         // 2. Single Qwen4 full-attention + MoE decoder layer (reusing qwen4::Engine helpers)
         q4.run_full_attention_sublayer(
             st, layer,
-            k_cache.as<fp16>(), v_cache.as<fp16>(),
+            k_cache.ptr, v_cache.ptr,
             q4.qsa_active ? qsa_raw_k_cache.as<fp16>() : nullptr,
             q4.qsa_active ? qsa_pooled_k_cache.as<fp16>() : nullptr,
             streams_buf.as<float>(), meta, T, num_seqs, max_blocks_stride,

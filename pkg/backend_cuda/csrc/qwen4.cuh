@@ -1560,19 +1560,14 @@ __global__ void qsa_select_topk_kernel(
     if (tid == 0) sel_counts[t] = total_written;
 }
 
-struct alignas(32) Partial256 {
-    float values[256];
-    float maximum;
-    float sum;
-};
+using qwen4_kv::Partial256;
 
 __device__ __forceinline__ int qwen4_dense_chunk_size(int attend_len, int partitions) {
-    int raw = (attend_len + partitions - 1) / partitions;
-    return max(8, (raw + 7) & ~7);
+    return qwen4_kv::dense_chunk_size(attend_len, partitions);
 }
 
 __device__ __forceinline__ int qwen4_sparse_block_chunk(int n_sel, int partitions) {
-    return max(2, (n_sel + partitions - 1) / partitions);
+    return qwen4_kv::sparse_block_chunk(n_sel, partitions);
 }
 
 // Vectorized GQA-8 Split-K paged attention for head_dim=256 (supports both dense and QSA sparse).
@@ -1767,83 +1762,6 @@ __global__ void qwen4_paged_attention_d256_gqa8_kernel(
         out_pack.v[k] = pack2<fp16>(acc[2 * k] * inv_l, acc[2 * k + 1] * inv_l);
     }
     reinterpret_cast<Pack8<fp16>*>(out_ptr)[lane] = out_pack;
-}
-
-// Merges up to 64 Split-K Partial256 blocks per (token, head) in FP32.
-// Grid: (num_heads, T), Block: 256.
-template<bool Sparse>
-__global__ void qwen4_merge_d256_kernel(
-    const Partial256* __restrict__ partials,
-    const uint32_t* __restrict__ query_starts,
-    const uint32_t* __restrict__ context_lens,
-    const int32_t* __restrict__ sel_counts,
-    fp16* __restrict__ attn_out,
-    int num_seqs, int partitions
-) {
-    int head = blockIdx.x;
-    int t = blockIdx.y;
-    int tid = threadIdx.x;
-
-    int s = 0;
-    while (s + 1 < num_seqs && static_cast<int>(query_starts[s + 1]) <= t) ++s;
-    int q_end = static_cast<int>(query_starts[s + 1]);
-    int attend_len = static_cast<int>(context_lens[s]) - (q_end - 1 - t);
-
-    int count = 0;
-    if (attend_len > 0) {
-        if constexpr (Sparse) {
-            int n_sel = sel_counts[t];
-            if (n_sel < 0) {
-                int chunk = qwen4_dense_chunk_size(attend_len, partitions);
-                count = (attend_len + chunk - 1) / chunk;
-            } else {
-                int blk_chunk = qwen4_sparse_block_chunk(n_sel, partitions);
-                count = max(1, (n_sel + blk_chunk - 1) / blk_chunk);
-            }
-        } else {
-            int chunk = qwen4_dense_chunk_size(attend_len, partitions);
-            count = (attend_len + chunk - 1) / chunk;
-        }
-    }
-
-    size_t row_idx = static_cast<size_t>(t) * gridDim.x + head;
-    if (count <= 0) {
-        attn_out[row_idx * 256 + tid] = __float2half(0.0f);
-        return;
-    }
-
-    const Partial256* blocks = partials + row_idx * partitions;
-    __shared__ float weights[64];
-    __shared__ float denominator;
-
-    if (tid < 32) {
-        float m0 = (tid < count) ? blocks[tid].maximum : -INFINITY;
-        float m1 = (tid + 32 < count) ? blocks[tid + 32].maximum : -INFINITY;
-        float s0 = (tid < count) ? blocks[tid].sum : 0.0f;
-        float s1 = (tid + 32 < count) ? blocks[tid + 32].sum : 0.0f;
-
-        float maximum = fmaxf(m0, m1);
-        #pragma unroll
-        for (int d = 16; d > 0; d >>= 1) {
-            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, d));
-        }
-
-        float w0 = (tid < count && s0 > 0.0f) ? expf(m0 - maximum) : 0.0f;
-        float w1 = (tid + 32 < count && s1 > 0.0f) ? expf(m1 - maximum) : 0.0f;
-        weights[tid] = w0;
-        weights[tid + 32] = w1;
-        float sum = warp_reduce_sum(w0 * s0 + w1 * s1);
-        if (tid == 0) denominator = sum;
-    }
-    __syncthreads();
-
-    float value = 0.0f;
-    #pragma unroll 4
-    for (int i = 0; i < count; ++i) {
-        value += weights[i] * blocks[i].values[tid];
-    }
-    float inv_denom = (denominator > 0.0f) ? (1.0f / denominator) : 0.0f;
-    attn_out[row_idx * 256 + tid] = __float2half(value * inv_denom);
 }
 
 // Sparse/dense unified paged GQA attention over QSA selected blocks + tail block.
@@ -2463,6 +2381,12 @@ struct Engine {
     int fdim_qkv = 0;
     int v_dim = 0;
     int ple_conv_state_len = 0;
+    bool use_int4_kv = false;
+
+    size_t kv_layer_bytes(uint32_t num_kv_blocks, uint32_t block_size) const {
+        return qwen4_kv::kv_layer_bytes(
+            num_kv_blocks, model_cfg.num_key_value_heads, block_size, model_cfg.head_dim, use_int4_kv);
+    }
 
     std::vector<Qwen4Layer> layers;
     GatedResidualWeights final_mixer;
@@ -2911,8 +2835,16 @@ struct Engine {
         check_cuda(cudaMemcpy(st.cos_cache.ptr, host_cos.data(), rope_elems * sizeof(fp16), cudaMemcpyHostToDevice), "upload qwen4 cos");
         check_cuda(cudaMemcpy(st.sin_cache.ptr, host_sin.data(), rope_elems * sizeof(fp16), cudaMemcpyHostToDevice), "upload qwen4 sin");
 
+        use_int4_kv = (st.kv_cache_dtype == PERFUSE_CUDA_KV_CACHE_INT4);
+        if (cfg.rotary_dim == 0 || cfg.rotary_dim > model_cfg.head_dim || (cfg.rotary_dim & 1U) != 0) {
+            throw std::runtime_error("Qwen4 rotary_dim must be an even integer in 2..head_dim");
+        }
+        if (use_int4_kv && model_cfg.head_dim != qwen4_kv::HEAD_DIM) {
+            throw std::runtime_error("Qwen4 INT4 KV cache requires head_dim == 256 (got " +
+                                     std::to_string(model_cfg.head_dim) + ")");
+        }
         // KV cache only for full_attention layers!
-        size_t layer_kv_bytes = static_cast<size_t>(num_kv_blocks) * NKV * block_size * D * sizeof(fp16);
+        size_t layer_kv_bytes = kv_layer_bytes(num_kv_blocks, block_size);
         st.k_cache.resize(num_full_layers);
         st.v_cache.resize(num_full_layers);
         for (int i = 0; i < num_full_layers; ++i) {
@@ -3261,8 +3193,8 @@ struct Engine {
     void run_full_attention_sublayer(
         State& st,
         const Qwen4Layer& ly,
-        fp16* layer_k_cache,
-        fp16* layer_v_cache,
+        void* layer_k_cache,
+        void* layer_v_cache,
         fp16* layer_qsa_raw_k,
         fp16* layer_qsa_pooled_k,
         float* streams,
@@ -3291,15 +3223,31 @@ struct Engine {
         exl3::project(st.stream, ly.v_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
                       fa_v.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
 
-        qwen4_qk_norm_rope_cache_kernel<<<dim3(T, NH + NKV), D, 0, st.stream>>>(
-            fa_qg.as<fp16>(), fa_k.as<fp16>(), fa_v.as<fp16>(),
-            st.q_buf.template as<fp16>(), fa_gate.as<fp16>(),
-            ly.q_norm.as<fp16>(), ly.k_norm.as<fp16>(),
-            st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
-            meta.positions, meta.slots,
-            layer_k_cache, layer_v_cache,
-            NH, NKV, D, static_cast<int>(cfg.rotary_dim), static_cast<int>(st.block_size), eps);
-        check_cuda(cudaGetLastError(), "qwen4_qk_norm_rope_cache_kernel");
+        if (use_int4_kv) {
+            auto* k_int4 = static_cast<qwen4_kv::QuantTileD256*>(layer_k_cache);
+            auto* v_int4 = static_cast<qwen4_kv::QuantTileD256*>(layer_v_cache);
+            qwen4_kv::qk_norm_rope_cache_int4_kernel<<<dim3(T, NH + NKV), qwen4_kv::HEAD_DIM, 0, st.stream>>>(
+                fa_qg.as<fp16>(), fa_k.as<fp16>(), fa_v.as<fp16>(),
+                st.q_buf.template as<fp16>(), fa_gate.as<fp16>(),
+                ly.q_norm.as<fp16>(), ly.k_norm.as<fp16>(),
+                st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
+                meta.positions, meta.slots,
+                k_int4, v_int4,
+                NH, NKV, static_cast<int>(cfg.rotary_dim), static_cast<int>(st.block_size), eps);
+            check_cuda(cudaGetLastError(), "qwen4_kv::qk_norm_rope_cache_int4_kernel");
+        } else {
+            auto* k_fp16 = static_cast<fp16*>(layer_k_cache);
+            auto* v_fp16 = static_cast<fp16*>(layer_v_cache);
+            qwen4_qk_norm_rope_cache_kernel<<<dim3(T, NH + NKV), D, 0, st.stream>>>(
+                fa_qg.as<fp16>(), fa_k.as<fp16>(), fa_v.as<fp16>(),
+                st.q_buf.template as<fp16>(), fa_gate.as<fp16>(),
+                ly.q_norm.as<fp16>(), ly.k_norm.as<fp16>(),
+                st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
+                meta.positions, meta.slots,
+                k_fp16, v_fp16,
+                NH, NKV, D, static_cast<int>(cfg.rotary_dim), static_cast<int>(st.block_size), eps);
+            check_cuda(cudaGetLastError(), "qwen4_qk_norm_rope_cache_kernel");
+        }
 
         if (qsa_active) {
             const int idx_h = static_cast<int>(cfg.indexer_n_heads);
@@ -3357,7 +3305,50 @@ struct Engine {
             }
         }
 
-        if (uses_d256_gqa8()) {
+        if (use_int4_kv) {
+            const auto* k_int4 = static_cast<const qwen4_kv::QuantTileD256*>(layer_k_cache);
+            const auto* v_int4 = static_cast<const qwen4_kv::QuantTileD256*>(layer_v_cache);
+            if (uses_d256_gqa8()) {
+                const int num_groups = NH / 8;
+                const int partitions = attn_d256_partitions(T, num_groups);
+                const bool split = partitions > 1;
+                auto attention = use_qsa_sparse
+                    ? (split ? qwen4_kv::paged_attention_d256_gqa8_int4_kernel<true, true>
+                             : qwen4_kv::paged_attention_d256_gqa8_int4_kernel<true, false>)
+                    : (split ? qwen4_kv::paged_attention_d256_gqa8_int4_kernel<false, true>
+                             : qwen4_kv::paged_attention_d256_gqa8_int4_kernel<false, false>);
+                attention<<<dim3(T, num_groups, partitions), 256, 0, st.stream>>>(
+                    st.q_buf.template as<fp16>(), k_int4, v_int4,
+                    meta.starts, meta.contexts, meta.tables,
+                    qsa_sel_blocks.as<int32_t>(), qsa_sel_counts.as<int32_t>(),
+                    st.attn_out_buf.template as<fp16>(), attn_partials_d256.as<Partial256>(),
+                    num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
+                    static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk);
+                check_cuda(cudaGetLastError(), "qwen4_kv::paged_attention_d256_gqa8_int4_kernel");
+                if (split) {
+                    auto merge = use_qsa_sparse ? qwen4_kv::merge_d256_kernel<true> : qwen4_kv::merge_d256_kernel<false>;
+                    merge<<<dim3(NH, T), 256, 0, st.stream>>>(
+                        attn_partials_d256.as<Partial256>(), meta.starts, meta.contexts,
+                        qsa_sel_counts.as<int32_t>(), st.attn_out_buf.template as<fp16>(),
+                        num_seqs, partitions);
+                    check_cuda(cudaGetLastError(), "qwen4_kv::merge_d256_kernel");
+                }
+            } else {
+                auto attention = use_qsa_sparse
+                    ? qwen4_kv::paged_attention_d256_generic_int4_kernel<true>
+                    : qwen4_kv::paged_attention_d256_generic_int4_kernel<false>;
+                attention<<<dim3(T, NH), 32, 0, st.stream>>>(
+                    st.q_buf.template as<fp16>(), k_int4, v_int4,
+                    meta.starts, meta.contexts, meta.tables,
+                    qsa_sel_blocks.as<int32_t>(), qsa_sel_counts.as<int32_t>(),
+                    st.attn_out_buf.template as<fp16>(), num_seqs, NH, NKV,
+                    static_cast<int>(st.block_size), max_blocks_stride,
+                    static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk);
+                check_cuda(cudaGetLastError(), "qwen4_kv::paged_attention_d256_generic_int4_kernel");
+            }
+        } else if (uses_d256_gqa8()) {
+            const auto* k_fp16 = static_cast<const fp16*>(layer_k_cache);
+            const auto* v_fp16 = static_cast<const fp16*>(layer_v_cache);
             const int num_groups = NH / 8;
             const int partitions = attn_d256_partitions(T, num_groups);
             const bool split = partitions > 1;
@@ -3365,7 +3356,7 @@ struct Engine {
                 ? (split ? qwen4_paged_attention_d256_gqa8_kernel<true, true> : qwen4_paged_attention_d256_gqa8_kernel<true, false>)
                 : (split ? qwen4_paged_attention_d256_gqa8_kernel<false, true> : qwen4_paged_attention_d256_gqa8_kernel<false, false>);
             attention<<<dim3(T, num_groups, partitions), 256, 0, st.stream>>>(
-                st.q_buf.template as<fp16>(), layer_k_cache, layer_v_cache,
+                st.q_buf.template as<fp16>(), k_fp16, v_fp16,
                 meta.starts, meta.contexts, meta.tables,
                 qsa_sel_blocks.as<int32_t>(), qsa_sel_counts.as<int32_t>(),
                 st.attn_out_buf.template as<fp16>(), attn_partials_d256.as<Partial256>(),
@@ -3373,16 +3364,18 @@ struct Engine {
                 static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk);
             check_cuda(cudaGetLastError(), "qwen4_paged_attention_d256_gqa8_kernel");
             if (split) {
-                auto merge = use_qsa_sparse ? qwen4_merge_d256_kernel<true> : qwen4_merge_d256_kernel<false>;
+                auto merge = use_qsa_sparse ? qwen4_kv::merge_d256_kernel<true> : qwen4_kv::merge_d256_kernel<false>;
                 merge<<<dim3(NH, T), 256, 0, st.stream>>>(
                     attn_partials_d256.as<Partial256>(), meta.starts, meta.contexts,
                     qsa_sel_counts.as<int32_t>(), st.attn_out_buf.template as<fp16>(),
                     num_seqs, partitions);
-                check_cuda(cudaGetLastError(), "qwen4_merge_d256_kernel");
+                check_cuda(cudaGetLastError(), "qwen4_kv::merge_d256_kernel");
             }
         } else if (use_qsa_sparse) {
+            const auto* k_fp16 = static_cast<const fp16*>(layer_k_cache);
+            const auto* v_fp16 = static_cast<const fp16*>(layer_v_cache);
             qsa_paged_attention_kernel<<<dim3(T, NH), 128, 0, st.stream>>>(
-                st.q_buf.template as<fp16>(), layer_k_cache, layer_v_cache,
+                st.q_buf.template as<fp16>(), k_fp16, v_fp16,
                 meta.starts, meta.contexts, meta.tables,
                 qsa_sel_blocks.as<int32_t>(), qsa_sel_counts.as<int32_t>(),
                 st.attn_out_buf.template as<fp16>(), num_seqs, NH, NKV, D,
@@ -3390,8 +3383,10 @@ struct Engine {
                 static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk);
             check_cuda(cudaGetLastError(), "qsa_paged_attention_kernel");
         } else {
+            const auto* k_fp16 = static_cast<const fp16*>(layer_k_cache);
+            const auto* v_fp16 = static_cast<const fp16*>(layer_v_cache);
             paged_attention_generic_kernel<<<dim3(T, NH), 128, 0, st.stream>>>(
-                st.q_buf.template as<fp16>(), layer_k_cache, layer_v_cache,
+                st.q_buf.template as<fp16>(), k_fp16, v_fp16,
                 meta.starts, meta.contexts, meta.tables,
                 st.attn_out_buf.template as<fp16>(), num_seqs, NH, NKV, D,
                 static_cast<int>(st.block_size), max_blocks_stride);
@@ -3567,8 +3562,8 @@ struct Engine {
             if (ly.is_full) {
                 run_full_attention_sublayer(
                     st, ly,
-                    st.k_cache[ly.full_idx].template as<fp16>(),
-                    st.v_cache[ly.full_idx].template as<fp16>(),
+                    st.k_cache[ly.full_idx].ptr,
+                    st.v_cache[ly.full_idx].ptr,
                     qsa_active ? qsa_raw_k_cache[ly.full_idx].as<fp16>() : nullptr,
                     qsa_active ? qsa_pooled_k_cache[ly.full_idx].as<fp16>() : nullptr,
                     streams_buf.as<float>(), meta, T, num_seqs, max_blocks_stride, use_qsa_sparse, max_q_len);

@@ -98,6 +98,7 @@ pub fn LoadedModel.from_dir(
     block_size: u32 = 16u32,
     use_fp8: bool = false,
     draft_model: str = "",
+    kv_cache_dtype: KvCacheDType = .Fp16,
 ) -> LoadedModel needs { std.sys.Fs, ModelRunner } fails { EngineError } {
     if num_kv_blocks == 0u32 || block_size == 0u32 {
         fail EngineError.InvalidConfig { msg: "num_kv_blocks and block_size must be > 0" }
@@ -107,6 +108,8 @@ pub fn LoadedModel.from_dir(
 
     let meta = load_config_json(config_path, max_seq_len, use_fp8)?
     meta.model_dir = model_dir.clone()
+    meta.kv_cache_dtype = kv_cache_dtype
+    meta.validate_kv_cache_dtype()?
     merge_generation_config(gen_config_path, mut meta)?
     let handle = ModelRunner.init_model(meta)?
     errdefer ModelRunner.destroy_model(handle)

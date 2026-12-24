@@ -1,0 +1,622 @@
+#pragma once
+
+#include <cuda_fp16.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace qwen4_kv {
+
+using fp16 = __half;
+
+constexpr int HEAD_DIM = 256;
+constexpr int GROUP_SIZE = 32;
+constexpr int NUM_GROUPS = HEAD_DIM / GROUP_SIZE; // 8
+constexpr int WORDS_PER_TOKEN = HEAD_DIM / 8;     // 32
+
+// Asymmetric per-group (G=32) INT4 KV tile for one (block, kv_head, offset) token.
+// Layout: 128 bytes packed unsigned 4-bit nibbles + 32 bytes FP16 (scale, min) pairs.
+// Total: 160 bytes (3.2x smaller than 512-byte FP16), 16-byte aligned for cp.async.cg.
+struct alignas(16) QuantTileD256 {
+    uint32_t packed[WORDS_PER_TOKEN]; // packed[i]: 8 nibbles for dims [8*i .. 8*i+7]
+    __half2 params[NUM_GROUPS];       // params[g]: (scale, min) for dims [32*g .. 32*g+31]
+};
+
+static_assert(sizeof(QuantTileD256) == 160, "QuantTileD256 must be 160 bytes");
+static_assert(alignof(QuantTileD256) == 16, "QuantTileD256 must be 16-byte aligned");
+static_assert(offsetof(QuantTileD256, params) == 128, "QuantTileD256 params offset must be 128");
+static_assert(sizeof(QuantTileD256) == 10 * sizeof(uint4), "QuantTileD256 must span 10 uint4 vectors");
+
+struct alignas(32) Partial256 {
+    float values[HEAD_DIM];
+    float maximum;
+    float sum;
+};
+
+inline size_t kv_layer_bytes(
+    uint32_t num_kv_blocks,
+    uint32_t num_kv_heads,
+    uint32_t block_size,
+    uint32_t head_dim,
+    bool use_int4
+) {
+    const size_t slots = static_cast<size_t>(num_kv_blocks) * num_kv_heads * block_size;
+    return use_int4
+        ? (slots * sizeof(QuantTileD256))
+        : (slots * head_dim * sizeof(fp16));
+}
+
+__device__ __forceinline__ float warp_sum(float v) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(0xffffffff, v, offset);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_min(float v) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v = fminf(v, __shfl_xor_sync(0xffffffff, v, offset));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_max(float v) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, offset));
+    }
+    return v;
+}
+
+__device__ __forceinline__ void cp_async_cg(void* smem_ptr, const void* gmem_ptr) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(addr), "l"(gmem_ptr) : "memory");
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+__device__ __forceinline__ int dense_chunk_size(int attend_len, int partitions) {
+    int raw = (attend_len + partitions - 1) / partitions;
+    return max(8, (raw + 7) & ~7);
+}
+
+__device__ __forceinline__ int sparse_block_chunk(int n_sel, int partitions) {
+    return max(2, (n_sel + partitions - 1) / partitions);
+}
+
+// Quantizes one 32-element group held across the 32 lanes of a warp into QuantTileD256.
+// Quantizes against the FP16-rounded (scale, min) so dequantization error is minimized.
+__device__ __forceinline__ void quantize_write_group32(
+    float val,
+    QuantTileD256* dst,
+    int group_idx,
+    int lane
+) {
+    float mn = warp_min(val);
+    float mx = warp_max(val);
+    mn = fminf(fmaxf(mn, -65504.0f), 65504.0f);
+    mx = fminf(fmaxf(mx, -65504.0f), 65504.0f);
+
+    fp16 min_h = __float2half(mn);
+    float min_f = __half2float(min_h);
+    float range = fmaxf(mx - min_f, 0.0f);
+    fp16 scale_h = __float2half(range * (1.0f / 15.0f));
+    float scale_f = __half2float(scale_h);
+    // Guard against FP16 scale rounding up so min + 15 * scale never overflows FP16 max.
+    if (scale_f > 0.0f && min_f + 15.0f * scale_f > 65504.0f) {
+        scale_h = __ushort_as_half(static_cast<uint16_t>(__half_as_ushort(scale_h) - 1u));
+        scale_f = __half2float(scale_h);
+    }
+
+    uint32_t q = 0u;
+    if (scale_f > 0.0f) {
+        float qf = rintf((val - min_f) / scale_f);
+        int qi = static_cast<int>(fminf(fmaxf(qf, 0.0f), 15.0f));
+        q = static_cast<uint32_t>(qi);
+    }
+
+    uint32_t packed = q << ((lane & 7) * 4);
+    packed |= __shfl_xor_sync(0xffffffff, packed, 1);
+    packed |= __shfl_xor_sync(0xffffffff, packed, 2);
+    packed |= __shfl_xor_sync(0xffffffff, packed, 4);
+
+    if ((lane & 7) == 0) {
+        dst->packed[group_idx * 4 + (lane >> 3)] = packed;
+    }
+    if (lane == 0) {
+        dst->params[group_idx] = __halves2half2(scale_h, min_h);
+    }
+}
+
+// Qwen4 QK-Norm (+1) + Partial RoPE + Group-32 INT4 Paged KV Scatter (head_dim == 256).
+// Grid: (T, NH + NKV), Block: 256 (8 warps, 1 warp per 32-dim quantization group).
+__global__ void qk_norm_rope_cache_int4_kernel(
+    const fp16* __restrict__ qg_buf, // [T, NH * 2 * 256]
+    const fp16* __restrict__ k_raw,  // [T, NKV * 256]
+    const fp16* __restrict__ v_raw,  // [T, NKV * 256]
+    fp16* __restrict__ q_out,        // [T, NH * 256]
+    fp16* __restrict__ gate_out,     // [T, NH * 256]
+    const fp16* __restrict__ q_norm, // [256] (+1 bias)
+    const fp16* __restrict__ k_norm, // [256] (+1 bias)
+    const fp16* __restrict__ cos_c,  // [max_seq, rotary_dim / 2]
+    const fp16* __restrict__ sin_c,  // [max_seq, rotary_dim / 2]
+    const uint32_t* __restrict__ positions,
+    const int32_t* __restrict__ slot_mapping,
+    QuantTileD256* __restrict__ k_cache,
+    QuantTileD256* __restrict__ v_cache,
+    int NH, int NKV, int rotary_dim, int block_size, float eps
+) {
+    const int t = blockIdx.x;
+    const int h = blockIdx.y; // 0..NH-1 -> Q/Gate, NH..NH+NKV-1 -> K/V
+    const int d = threadIdx.x;
+    const int lane = d & 31;
+    const int wid = d >> 5;
+    const int half_r = rotary_dim >> 1;
+    const uint32_t pos = positions[t];
+
+    __shared__ float sh_x[HEAD_DIM];
+    __shared__ float sums[8];
+
+    if (h < NH) {
+        size_t qg_base = (static_cast<size_t>(t) * NH + h) * (2 * HEAD_DIM);
+        float qv = __half2float(qg_buf[qg_base + d]);
+        gate_out[(static_cast<size_t>(t) * NH + h) * HEAD_DIM + d] = qg_buf[qg_base + HEAD_DIM + d];
+
+        float sq = warp_sum(qv * qv);
+        if (lane == 0) sums[wid] = sq;
+        __syncthreads();
+        __shared__ float inv_rms;
+        if (wid == 0) {
+            float tot = warp_sum(lane < 8 ? sums[lane] : 0.0f);
+            if (lane == 0) inv_rms = rsqrtf(tot * (1.0f / static_cast<float>(HEAD_DIM)) + eps);
+        }
+        __syncthreads();
+
+        float normed = qv * inv_rms * (1.0f + __half2float(q_norm[d]));
+        sh_x[d] = normed;
+        __syncthreads();
+
+        float out_v = normed;
+        if (d < rotary_dim) {
+            int j = d < half_r ? d : (d - half_r);
+            float c = __half2float(cos_c[static_cast<size_t>(pos) * half_r + j]);
+            float s = __half2float(sin_c[static_cast<size_t>(pos) * half_r + j]);
+            float x0 = sh_x[j];
+            float x1 = sh_x[j + half_r];
+            out_v = (d < half_r) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+        }
+        q_out[(static_cast<size_t>(t) * NH + h) * HEAD_DIM + d] = __float2half(out_v);
+    } else {
+        const int kh = h - NH;
+        const size_t kv_in = (static_cast<size_t>(t) * NKV + kh) * HEAD_DIM + d;
+        float kv = __half2float(k_raw[kv_in]);
+        float sq = warp_sum(kv * kv);
+        if (lane == 0) sums[wid] = sq;
+        __syncthreads();
+        __shared__ float inv_rms;
+        if (wid == 0) {
+            float tot = warp_sum(lane < 8 ? sums[lane] : 0.0f);
+            if (lane == 0) inv_rms = rsqrtf(tot * (1.0f / static_cast<float>(HEAD_DIM)) + eps);
+        }
+        __syncthreads();
+
+        float normed = kv * inv_rms * (1.0f + __half2float(k_norm[d]));
+        sh_x[d] = normed;
+        __syncthreads();
+
+        float out_k = normed;
+        if (d < rotary_dim) {
+            int j = d < half_r ? d : (d - half_r);
+            float c = __half2float(cos_c[static_cast<size_t>(pos) * half_r + j]);
+            float s = __half2float(sin_c[static_cast<size_t>(pos) * half_r + j]);
+            float x0 = sh_x[j];
+            float x1 = sh_x[j + half_r];
+            out_k = (d < half_r) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+        }
+
+        const float out_v = __half2float(v_raw[kv_in]);
+        const int slot = slot_mapping[t];
+        const int blk = slot / block_size;
+        const int off = slot % block_size;
+        const size_t dst_tile = (static_cast<size_t>(blk) * NKV + kh) * block_size + off;
+        quantize_write_group32(out_k, k_cache + dst_tile, wid, lane);
+        quantize_write_group32(out_v, v_cache + dst_tile, wid, lane);
+    }
+}
+
+// Vectorized GQA-8 Split-K paged attention over Group-32 INT4 KV for head_dim == 256.
+// Supports both dense and QSA sparse attention; graph-safe (reads context_lens/sel_counts on device).
+// Grid: (T, num_heads / 8, partitions), Block: 256.
+template<bool Sparse, bool Split>
+__global__ void paged_attention_d256_gqa8_int4_kernel(
+    const fp16* __restrict__ q_buf,
+    const QuantTileD256* __restrict__ k_cache,
+    const QuantTileD256* __restrict__ v_cache,
+    const uint32_t* __restrict__ query_starts,
+    const uint32_t* __restrict__ context_lens,
+    const int32_t* __restrict__ block_tables,
+    const int32_t* __restrict__ sel_blocks,
+    const int32_t* __restrict__ sel_counts,
+    fp16* __restrict__ attn_out,
+    Partial256* __restrict__ partials,
+    int num_seqs, int num_heads, int num_kv_heads,
+    int block_size, int max_blocks_per_seq, int cr, int block_topk
+) {
+    const int t = blockIdx.x;
+    const int grp = blockIdx.y;
+    const int part = Split ? static_cast<int>(blockIdx.z) : 0;
+    const int partitions = Split ? static_cast<int>(gridDim.z) : 1;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int group_idx = lane >> 2;
+
+    int s = 0;
+    while (s + 1 < num_seqs && static_cast<int>(query_starts[s + 1]) <= t) ++s;
+    const int q_end = static_cast<int>(query_starts[s + 1]);
+    const int ctx_len = static_cast<int>(context_lens[s]);
+    const int attend_len = ctx_len - (q_end - 1 - t);
+
+    const int head = grp * 8 + wid;
+    const int gqa_ratio = num_heads / num_kv_heads;
+    const int kv_head = (grp * 8) / gqa_ratio;
+
+    bool use_sparse = false;
+    int start = 0;
+    int b_start = 0;
+    int tok_count = 0;
+    int tail_start = 0;
+    int total_part_toks = 0;
+
+    if (attend_len <= 0) {
+        if (part > 0) return;
+    } else if constexpr (Sparse) {
+        int n_sel = sel_counts[t];
+        if (n_sel < 0) {
+            int chunk = dense_chunk_size(attend_len, partitions);
+            int active_parts = (attend_len + chunk - 1) / chunk;
+            if (part >= active_parts) return;
+            start = part * chunk;
+            total_part_toks = min(chunk, attend_len - start);
+        } else {
+            use_sparse = true;
+            int blk_chunk = sparse_block_chunk(n_sel, partitions);
+            int active_parts = max(1, (n_sel + blk_chunk - 1) / blk_chunk);
+            if (part >= active_parts) return;
+            b_start = part * blk_chunk;
+            int b_end = min(b_start + blk_chunk, n_sel);
+            tok_count = (b_end > b_start) ? ((b_end - b_start) * cr) : 0;
+            tail_start = (attend_len / cr) * cr;
+            int tail_len = (part == active_parts - 1) ? (attend_len - tail_start) : 0;
+            total_part_toks = tok_count + tail_len;
+        }
+    } else {
+        int chunk = dense_chunk_size(attend_len, partitions);
+        int active_parts = (attend_len + chunk - 1) / chunk;
+        if (part >= active_parts) return;
+        start = part * chunk;
+        total_part_toks = min(chunk, attend_len - start);
+    }
+
+    constexpr float scale = 0.0625f; // exact 1 / sqrt(256)
+    const uint4 q_raw = reinterpret_cast<const uint4*>(
+        q_buf + (static_cast<size_t>(t) * num_heads + head) * HEAD_DIM)[lane];
+    const __half2* q_h2 = reinterpret_cast<const __half2*>(&q_raw);
+    float q_reg[8];
+    float q_sum_lane = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float2 f = __half22float2(q_h2[k]);
+        q_reg[2 * k] = f.x * scale;
+        q_reg[2 * k + 1] = f.y * scale;
+        q_sum_lane += q_reg[2 * k] + q_reg[2 * k + 1];
+    }
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    const int32_t* seq_blocks = block_tables + static_cast<size_t>(s) * max_blocks_per_seq;
+    const int32_t* sb = use_sparse ? (sel_blocks + static_cast<size_t>(t) * block_topk) : nullptr;
+
+    __shared__ QuantTileD256 smem_k[2][8];
+    __shared__ QuantTileD256 smem_v[2][8];
+
+    auto load_tile = [&](int tile_idx, int buf) {
+        int local_i = tile_idx * 8 + wid;
+        if (local_i < total_part_toks) {
+            int kv_pos;
+            if (use_sparse) {
+                if (local_i < tok_count) {
+                    int b = (cr == 4) ? (b_start + (local_i >> 2)) : (b_start + local_i / cr);
+                    int off = (cr == 4) ? (local_i & 3) : (local_i % cr);
+                    kv_pos = sb[b] * cr + off;
+                } else {
+                    kv_pos = tail_start + (local_i - tok_count);
+                }
+            } else {
+                kv_pos = start + local_i;
+            }
+            int phys_blk = (block_size == 16) ? seq_blocks[kv_pos >> 4] : seq_blocks[kv_pos / block_size];
+            int blk_off = (block_size == 16) ? (kv_pos & 15) : (kv_pos % block_size);
+            size_t kv_tile = (static_cast<size_t>(phys_blk) * num_kv_heads + kv_head) * block_size + blk_off;
+            if (lane < 10) {
+                cp_async_cg(reinterpret_cast<uint4*>(&smem_k[buf][wid]) + lane,
+                            reinterpret_cast<const uint4*>(k_cache + kv_tile) + lane);
+            } else if (lane >= 16 && lane < 26) {
+                int v_lane = lane - 16;
+                cp_async_cg(reinterpret_cast<uint4*>(&smem_v[buf][wid]) + v_lane,
+                            reinterpret_cast<const uint4*>(v_cache + kv_tile) + v_lane);
+            }
+        }
+        cp_async_commit();
+    };
+
+    const int num_tiles = (total_part_toks + 7) >> 3;
+    if (num_tiles > 0) {
+        load_tile(0, 0);
+    }
+
+    for (int tile = 0; tile < num_tiles; ++tile) {
+        int cur = tile & 1;
+        if (tile + 1 < num_tiles) {
+            load_tile(tile + 1, cur ^ 1);
+            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        }
+        __syncthreads();
+
+        int valid = min(8, total_part_toks - tile * 8);
+        auto attend_smem = [&](int i) {
+            uint32_t k_word = smem_k[cur][i].packed[lane];
+            float2 k_pm = __half22float2(smem_k[cur][i].params[group_idx]);
+            float dot_q = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float qv = static_cast<float>((k_word >> (k * 4)) & 0xFu);
+                dot_q = fmaf(q_reg[k], qv, dot_q);
+            }
+            float score = warp_sum(fmaf(dot_q, k_pm.x, q_sum_lane * k_pm.y));
+            float m_new = fmaxf(m_max, score);
+            float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
+            float p = expf(score - m_new);
+            l_sum = l_sum * alpha + p;
+            m_max = m_new;
+
+            uint32_t v_word = smem_v[cur][i].packed[lane];
+            float2 v_pm = __half22float2(smem_v[cur][i].params[group_idx]);
+            float p_scale = p * v_pm.x;
+            float p_min = p * v_pm.y;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float vv = static_cast<float>((v_word >> (k * 4)) & 0xFu);
+                acc[k] = fmaf(acc[k], alpha, fmaf(p_scale, vv, p_min));
+            }
+        };
+        if (valid == 8) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) attend_smem(i);
+        } else {
+            for (int i = 0; i < valid; ++i) attend_smem(i);
+        }
+        if (tile + 2 < num_tiles) {
+            __syncthreads();
+        }
+    }
+
+    if constexpr (Split) {
+        Partial256& dst = partials[(static_cast<size_t>(t) * num_heads + head) * partitions + part];
+        float4* dst4 = reinterpret_cast<float4*>(dst.values + lane * 8);
+        dst4[0] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+        dst4[1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
+        if (lane == 0) {
+            dst.maximum = m_max;
+            dst.sum = l_sum;
+        }
+        return;
+    }
+
+    fp16* out_ptr = attn_out + (static_cast<size_t>(t) * num_heads + head) * HEAD_DIM;
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    alignas(16) __half2 out_h2[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        out_h2[k] = __floats2half2_rn(acc[2 * k] * inv_l, acc[2 * k + 1] * inv_l);
+    }
+    reinterpret_cast<uint4*>(out_ptr)[lane] = *reinterpret_cast<const uint4*>(out_h2);
+}
+
+// Warp-per-head fallback for head_dim == 256 when GQA ratio is not a multiple of 8.
+// Grid: (T, num_heads), Block: 32.
+template<bool Sparse>
+__global__ void paged_attention_d256_generic_int4_kernel(
+    const fp16* __restrict__ q_buf,
+    const QuantTileD256* __restrict__ k_cache,
+    const QuantTileD256* __restrict__ v_cache,
+    const uint32_t* __restrict__ query_starts,
+    const uint32_t* __restrict__ context_lens,
+    const int32_t* __restrict__ block_tables,
+    const int32_t* __restrict__ sel_blocks,
+    const int32_t* __restrict__ sel_counts,
+    fp16* __restrict__ attn_out,
+    int num_seqs, int num_heads, int num_kv_heads,
+    int block_size, int max_blocks_per_seq, int cr, int block_topk
+) {
+    const int t = blockIdx.x;
+    const int head = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int group_idx = lane >> 2;
+
+    int s = 0;
+    while (s + 1 < num_seqs && static_cast<int>(query_starts[s + 1]) <= t) ++s;
+    const int q_end = static_cast<int>(query_starts[s + 1]);
+    const int ctx_len = static_cast<int>(context_lens[s]);
+    const int attend_len = ctx_len - (q_end - 1 - t);
+
+    const int gqa_ratio = num_heads / num_kv_heads;
+    const int kv_head = head / gqa_ratio;
+    constexpr float scale = 0.0625f;
+
+    const uint4 q_raw = reinterpret_cast<const uint4*>(
+        q_buf + (static_cast<size_t>(t) * num_heads + head) * HEAD_DIM)[lane];
+    const __half2* q_h2 = reinterpret_cast<const __half2*>(&q_raw);
+    float q_reg[8];
+    float q_sum_lane = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float2 f = __half22float2(q_h2[k]);
+        q_reg[2 * k] = f.x * scale;
+        q_reg[2 * k + 1] = f.y * scale;
+        q_sum_lane += q_reg[2 * k] + q_reg[2 * k + 1];
+    }
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    const int32_t* seq_blocks = block_tables + static_cast<size_t>(s) * max_blocks_per_seq;
+
+    auto attend_pos = [&](int kv_pos) {
+        int phys_blk = seq_blocks[kv_pos / block_size];
+        int blk_off = kv_pos % block_size;
+        size_t kv_tile = (static_cast<size_t>(phys_blk) * num_kv_heads + kv_head) * block_size + blk_off;
+
+        uint32_t k_word = k_cache[kv_tile].packed[lane];
+        float2 k_pm = __half22float2(k_cache[kv_tile].params[group_idx]);
+        float dot_q = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float qv = static_cast<float>((k_word >> (k * 4)) & 0xFu);
+            dot_q = fmaf(q_reg[k], qv, dot_q);
+        }
+        float score = warp_sum(fmaf(dot_q, k_pm.x, q_sum_lane * k_pm.y));
+        float m_new = fmaxf(m_max, score);
+        float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
+        float p = expf(score - m_new);
+        l_sum = l_sum * alpha + p;
+        m_max = m_new;
+
+        uint32_t v_word = v_cache[kv_tile].packed[lane];
+        float2 v_pm = __half22float2(v_cache[kv_tile].params[group_idx]);
+        float p_scale = p * v_pm.x;
+        float p_min = p * v_pm.y;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float vv = static_cast<float>((v_word >> (k * 4)) & 0xFu);
+            acc[k] = fmaf(acc[k], alpha, fmaf(p_scale, vv, p_min));
+        }
+    };
+
+    if (attend_len > 0) {
+        if constexpr (Sparse) {
+            int n_sel = sel_counts[t];
+            if (n_sel < 0) {
+                for (int kv_pos = 0; kv_pos < attend_len; ++kv_pos) attend_pos(kv_pos);
+            } else {
+                const int32_t* sb = sel_blocks + static_cast<size_t>(t) * block_topk;
+                for (int i = 0; i < n_sel; ++i) {
+                    int base = sb[i] * cr;
+                    for (int off = 0; off < cr; ++off) attend_pos(base + off);
+                }
+                int tail_start = (attend_len / cr) * cr;
+                for (int kv_pos = tail_start; kv_pos < attend_len; ++kv_pos) attend_pos(kv_pos);
+            }
+        } else {
+            for (int kv_pos = 0; kv_pos < attend_len; ++kv_pos) attend_pos(kv_pos);
+        }
+    }
+
+    fp16* out_ptr = attn_out + (static_cast<size_t>(t) * num_heads + head) * HEAD_DIM;
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    alignas(16) __half2 out_h2[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        out_h2[k] = __floats2half2_rn(acc[2 * k] * inv_l, acc[2 * k + 1] * inv_l);
+    }
+    reinterpret_cast<uint4*>(out_ptr)[lane] = *reinterpret_cast<const uint4*>(out_h2);
+}
+
+// Merges up to 64 Split-K Partial256 blocks per (token, head) in FP32.
+// Shared by FP16 and INT4 D256 GQA-8 attention paths.
+// Grid: (num_heads, T), Block: 256.
+template<bool Sparse>
+__global__ void merge_d256_kernel(
+    const Partial256* __restrict__ partials,
+    const uint32_t* __restrict__ query_starts,
+    const uint32_t* __restrict__ context_lens,
+    const int32_t* __restrict__ sel_counts,
+    fp16* __restrict__ attn_out,
+    int num_seqs, int partitions
+) {
+    const int head = blockIdx.x;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+
+    int s = 0;
+    while (s + 1 < num_seqs && static_cast<int>(query_starts[s + 1]) <= t) ++s;
+    const int q_end = static_cast<int>(query_starts[s + 1]);
+    const int attend_len = static_cast<int>(context_lens[s]) - (q_end - 1 - t);
+
+    int count = 0;
+    if (attend_len > 0) {
+        if constexpr (Sparse) {
+            int n_sel = sel_counts[t];
+            if (n_sel < 0) {
+                int chunk = dense_chunk_size(attend_len, partitions);
+                count = (attend_len + chunk - 1) / chunk;
+            } else {
+                int blk_chunk = sparse_block_chunk(n_sel, partitions);
+                count = max(1, (n_sel + blk_chunk - 1) / blk_chunk);
+            }
+        } else {
+            int chunk = dense_chunk_size(attend_len, partitions);
+            count = (attend_len + chunk - 1) / chunk;
+        }
+    }
+
+    const size_t row_idx = static_cast<size_t>(t) * gridDim.x + head;
+    if (count <= 0) {
+        attn_out[row_idx * HEAD_DIM + tid] = __float2half(0.0f);
+        return;
+    }
+
+    const Partial256* blocks = partials + row_idx * partitions;
+    __shared__ float weights[64];
+    __shared__ float denominator;
+
+    if (tid < 32) {
+        float m0 = (tid < count) ? blocks[tid].maximum : -INFINITY;
+        float m1 = (tid + 32 < count) ? blocks[tid + 32].maximum : -INFINITY;
+        float s0 = (tid < count) ? blocks[tid].sum : 0.0f;
+        float s1 = (tid + 32 < count) ? blocks[tid + 32].sum : 0.0f;
+
+        float maximum = fmaxf(m0, m1);
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, d));
+        }
+
+        float w0 = (tid < count && s0 > 0.0f) ? expf(m0 - maximum) : 0.0f;
+        float w1 = (tid + 32 < count && s1 > 0.0f) ? expf(m1 - maximum) : 0.0f;
+        weights[tid] = w0;
+        weights[tid + 32] = w1;
+        float sum = warp_sum(w0 * s0 + w1 * s1);
+        if (tid == 0) denominator = sum;
+    }
+    __syncthreads();
+
+    float value = 0.0f;
+    #pragma unroll 4
+    for (int i = 0; i < count; ++i) {
+        value += weights[i] * blocks[i].values[tid];
+    }
+    float inv_denom = (denominator > 0.0f) ? (1.0f / denominator) : 0.0f;
+    attn_out[row_idx * HEAD_DIM + tid] = __float2half(value * inv_denom);
+}
+
+} // namespace qwen4_kv

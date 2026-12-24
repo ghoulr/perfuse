@@ -1850,6 +1850,7 @@ struct StepMetadata {
 
 #include "speculative.cuh"
 #include "eagle.cuh"
+#include "qwen4_kv.cuh"
 #include "qwen4.cuh"
 #include "qwen4_mtp.cuh"
 
@@ -1890,6 +1891,7 @@ struct Qwen3CudaState {
     std::unordered_map<uint64_t, std::unique_ptr<vision::Features>> images;
     DeviceBuf image_grid;
     bool use_exl3 = false;
+    uint32_t kv_cache_dtype = PERFUSE_CUDA_KV_CACHE_FP16;
     std::unique_ptr<qwen4::Engine> qwen4;
     std::unique_ptr<qwen4_mtp::Engine> qwen4_mtp;
     DeviceBuf exl_input, exl_partial;
@@ -3026,6 +3028,9 @@ struct Qwen3CudaState {
             finalized = true;
             return;
         }
+        if (kv_cache_dtype != PERFUSE_CUDA_KV_CACHE_FP16) {
+            throw std::runtime_error("INT4 KV cache is only supported for Qwen4 models");
+        }
 
         const int64_t V = cfg.vocab_size;
         const int64_t H = cfg.hidden_size;
@@ -3517,11 +3522,14 @@ int32_t perfuse_cuda_configure_qwen4(uint64_t handle, const PerfuseCudaQwen4Conf
     if (!handle || !config) { set_error("invalid Qwen4 configuration"); return -1; }
     try {
         auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
-        if (state->draft || state->finalized || !state->raw_weights.empty()) {
-            throw std::runtime_error("Qwen4 requires an empty model without a draft");
+        if (state->qwen4 || state->draft || state->finalized || !state->raw_weights.empty()) {
+            throw std::runtime_error("Qwen4 must be configured once on an empty model without a draft");
         }
         if (state->cfg.use_fp8) {
             throw std::runtime_error("--fp8 is not supported with Qwen4 EXL3");
+        }
+        if (config->rotary_dim == 0 || config->rotary_dim > state->cfg.head_dim || (config->rotary_dim & 1U) != 0) {
+            throw std::runtime_error("Qwen4 rotary_dim must be an even integer in 2..head_dim");
         }
         auto eng = std::make_unique<qwen4::Engine>();
         eng->cfg = *config;
@@ -3545,6 +3553,38 @@ int32_t perfuse_cuda_configure_qwen4_mtp(uint64_t handle) {
             throw std::runtime_error("Qwen4 MTP must be configured after Qwen4 and before weights");
         }
         state->qwen4_mtp = std::make_unique<qwen4_mtp::Engine>();
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_configure_kv_cache_dtype(uint64_t handle, uint32_t kv_cache_dtype) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
+        if (state->finalized || !state->raw_weights.empty()) {
+            throw std::runtime_error("kv_cache_dtype must be configured before loading weights");
+        }
+        if (kv_cache_dtype == PERFUSE_CUDA_KV_CACHE_FP16) {
+            state->kv_cache_dtype = PERFUSE_CUDA_KV_CACHE_FP16;
+            if (state->qwen4) state->qwen4->use_int4_kv = false;
+            return 0;
+        }
+        if (kv_cache_dtype != PERFUSE_CUDA_KV_CACHE_INT4) {
+            throw std::runtime_error("unsupported kv_cache_dtype: " + std::to_string(kv_cache_dtype));
+        }
+        if (!state->qwen4) {
+            throw std::runtime_error("INT4 KV cache is only supported for Qwen4 models");
+        }
+        if (state->cfg.head_dim != qwen4_kv::HEAD_DIM) {
+            throw std::runtime_error("Qwen4 INT4 KV cache requires head_dim == 256 (got " +
+                                     std::to_string(state->cfg.head_dim) + ")");
+        }
+        state->kv_cache_dtype = PERFUSE_CUDA_KV_CACHE_INT4;
+        state->qwen4->use_int4_kv = true;
         return 0;
     } catch (const std::exception& e) {
         set_error(e.what());

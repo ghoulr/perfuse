@@ -74,11 +74,15 @@ uint64_t perfuse_cuda_last_error(uint8_t* out_buf, size_t out_cap);
 
 int32_t perfuse_cuda_create(const PerfuseCudaModelConfig* cfg, uint64_t* out_handle);
 
+#define PERFUSE_CUDA_KV_CACHE_FP16 0u
+#define PERFUSE_CUDA_KV_CACHE_INT4 1u
+
 int32_t perfuse_cuda_configure_draft(uint64_t handle, uint32_t vocab_size);
 int32_t perfuse_cuda_configure_exl3(uint64_t handle);
 int32_t perfuse_cuda_configure_qwen4(uint64_t handle, const PerfuseCudaQwen4Config* config,
                                      const uint8_t* model_dir_ptr, size_t model_dir_len);
 int32_t perfuse_cuda_configure_qwen4_mtp(uint64_t handle);
+int32_t perfuse_cuda_configure_kv_cache_dtype(uint64_t handle, uint32_t kv_cache_dtype);
 int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionConfig* config);
 int32_t perfuse_cuda_supports_images(uint64_t handle);
 int32_t perfuse_cuda_can_encode_image(uint64_t handle);
