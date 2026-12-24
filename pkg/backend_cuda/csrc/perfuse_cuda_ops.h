@@ -19,7 +19,7 @@ typedef struct PerfuseCudaModelConfig {
     float rms_norm_eps;
     float rope_theta;
     uint8_t tie_word_embeddings;
-    uint8_t use_cuda;
+    uint8_t _reserved;
     uint8_t use_fp8;
     uint8_t _pad;
 } PerfuseCudaModelConfig;

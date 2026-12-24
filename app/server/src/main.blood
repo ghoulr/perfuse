@@ -1,11 +1,5 @@
 namespace server
 
-@derive(Copy, Eq)
-priv enum BackendKind {
-    Torch
-    Cuda
-}
-
 priv struct ServerArgs {
     image_dir: str
     model_dir: str
@@ -19,9 +13,7 @@ priv struct ServerArgs {
     max_num_seqs: u32
     prefix_caching: bool
     max_batched_tokens: u32
-    use_cuda: bool
     use_fp8: bool
-    backend: BackendKind
 }
 
 priv fn parse_u64_flag(val: str, flag: str) -> u64 fails { core.EngineError } {
@@ -37,7 +29,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let model_dir = ""
     let draft_model = ""
     let image_dir = ""
-    let model_id = "qwen3-0.6b"
+    let model_id = ""
     let host_any = false
     let port = 8000u16
     let max_seq_len = 4096u32
@@ -46,9 +38,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let max_num_seqs = 32u32
     let prefix_caching = true
     let max_batched_tokens = 512u32
-    let use_cuda = true
     let use_fp8 = false
-    let backend_opt: Option<BackendKind> = .None
 
     let i = 0u64
     while i < args.len() {
@@ -111,18 +101,10 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
             max_batched_tokens = v.to_u32()
             i = i + 2u64
         } else if arg == "--backend" && i + 1u64 < args.len() {
-            let b = args[i + 1u64]
-            if b == "cuda" {
-                backend_opt = .Some(BackendKind.Cuda)
-            } else if b == "torch" {
-                backend_opt = .Some(BackendKind.Torch)
-            } else {
-                fail core.EngineError.InvalidConfig { msg: "unknown --backend (use cuda or torch): $b" }
+            if args[i + 1u64] != "cuda" {
+                fail core.EngineError.InvalidConfig { msg: "only the CUDA backend is supported" }
             }
-            i = i + 2u64
-        } else if arg == "--cpu" {
-            use_cuda = false
-            i = i + 1u64
+            i += 2u64
         } else if arg == "--no-prefix-caching" {
             prefix_caching = false
             i += 1u64
@@ -143,19 +125,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     if model_dir.is_empty() {
         fail core.EngineError.InvalidConfig { msg: "missing required --model <dir>" }
     }
-    let backend = match backend_opt {
-        .Some(b) => {
-            if !use_cuda && b == .Cuda {
-                fail core.EngineError.InvalidConfig { msg: "--cpu cannot be combined with --backend cuda" }
-            }
-            b
-        }
-        .None => if use_cuda { BackendKind.Cuda } else { BackendKind.Torch }
-    }
-    if use_fp8 && (!use_cuda || backend != .Cuda) {
-        fail core.EngineError.InvalidConfig { msg: "--fp8 requires --backend cuda on GPU" }
-    }
-    ServerArgs { model_dir, image_dir, model_id, prefix_caching, host_any, port, max_seq_len, max_queue, num_kv_blocks, max_num_seqs, max_batched_tokens, use_cuda, use_fp8, draft_model, backend }
+    ServerArgs { model_dir, image_dir, model_id, prefix_caching, host_any, port, max_seq_len, max_queue, num_kv_blocks, max_num_seqs, max_batched_tokens, use_fp8, draft_model }
 }
 
 priv fn run_server(
@@ -178,11 +148,10 @@ priv fn run_server(
         let tok_ms = (std.perf.now_ns() - t0) / 1000000u64
 
         let t1 = std.perf.now_ns()
-        let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda, cfg.num_kv_blocks, 16u32, cfg.use_fp8, cfg.draft_model)?
+        let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.num_kv_blocks, 16u32, cfg.use_fp8, cfg.draft_model)?
         let model_ms = (std.perf.now_ns() - t1) / 1000000u64
-        let bname = if cfg.backend == .Cuda { "cuda" } else { "torch" }
 
-        std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=$bname, cuda=${cfg.use_cuda}, fp8=${cfg.use_fp8}, draft=${cfg.draft_model}, kv_blocks=${cfg.num_kv_blocks}x16)")
+        std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=cuda, fp8=${cfg.use_fp8}, draft=${cfg.draft_model}, kv_blocks=${cfg.num_kv_blocks}x16)")
         (move model, tok)
     } catch {
         e => {
@@ -191,11 +160,15 @@ priv fn run_server(
         }
     }
     let (model, tok) = move loaded
+    let model_id = if !cfg.model_id.is_empty() { cfg.model_id.clone() }
+        else if model.meta.qwen4.is_some() { "qwen4-35b-a3b" }
+        else if model.meta.vision.is_some() { "qwen3-vl" }
+        else { "qwen3" }
     api.serve_on_signals(move model, tok, move signals, api.ServerOptions {
         host_any: cfg.host_any,
         image_dir: cfg.image_dir.clone(),
         port: cfg.port,
-        model_id: cfg.model_id.clone(),
+        model_id,
         max_queue: cfg.max_queue,
         drain_ms: 5000u64,
         engine_cfg: engine.EngineConfig {
@@ -218,11 +191,7 @@ pub fn main() -> u8 {
                 std.sys.IoError { .. } => fail core.EngineError.Io { msg: "failed to open signal watcher" }
             }
             provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-                if cfg.backend == .Cuda {
-                    provide { backend_cuda.Live } { run_server(cfg, move signals)? }
-                } else {
-                    provide { backend_torch.Live } { run_server(cfg, move signals)? }
-                }
+                provide { backend_cuda.Live } { run_server(cfg, move signals)? }
             }
             0u8
         } catch {

@@ -94,7 +94,6 @@ pub fn LoadedModel.from_handle(
 pub fn LoadedModel.from_dir(
     model_dir: str,
     max_seq_len: u32,
-    use_cuda: bool,
     num_kv_blocks: u32 = 256u32,
     block_size: u32 = 16u32,
     use_fp8: bool = false,
@@ -106,7 +105,7 @@ pub fn LoadedModel.from_dir(
     let config_path = std.path.join(model_dir, "config.json")
     let gen_config_path = std.path.join(model_dir, "generation_config.json")
 
-    let meta = load_config_json(config_path, max_seq_len, use_cuda, use_fp8)?
+    let meta = load_config_json(config_path, max_seq_len, use_fp8)?
     meta.model_dir = model_dir.clone()
     merge_generation_config(gen_config_path, mut meta)?
     let handle = ModelRunner.init_model(meta)?

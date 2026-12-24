@@ -5,7 +5,6 @@ Package {
     deps: [
         Dep { name: "core" }
         Dep { name: "tokenizer" }
-        Dep { name: "backend_torch", allow_ffi: true }
         Dep { name: "backend_cuda", allow_ffi: true }
     ]
 }

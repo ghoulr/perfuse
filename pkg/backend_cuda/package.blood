@@ -9,7 +9,6 @@ Package {
         linux: Link {
             libs: ["perfuse_cuda_ops"]
             lib_dirs: ["csrc/build"]
-            ld_flags: ["-Wl,-rpath,csrc/build"]
         }
     }
 }

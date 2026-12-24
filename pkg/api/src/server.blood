@@ -4,7 +4,7 @@ pub struct ServerOptions {
     pub image_dir: str = ""
     pub host_any: bool = false
     pub port: u16 = 8000u16
-    pub model_id: str = "qwen3-0.6b"
+    pub model_id: str
     pub max_queue: u64 = 64u64
     pub drain_ms: u64 = 5000u64
     pub engine_cfg: engine.EngineConfig = engine.EngineConfig {}

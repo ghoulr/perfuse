@@ -1,10 +1,10 @@
 namespace api
 
 test "parse_chat_request handles defaults and stop variants" {
-    let raw = r#"{"model":"qwen3-0.6b","messages":[{"role":"user","content":"hi"}],"temperature":0.2,"stream":true,"stop":["END","\n"]}"#
+    let raw = r#"{"model":"test-model","messages":[{"role":"user","content":"hi"}],"temperature":0.2,"stream":true,"stop":["END","\n"]}"#
     let bytes: [u8] = raw
     let req = parse_chat_request(bytes)?
-    assert req.model == "qwen3-0.6b"
+    assert req.model == "test-model"
     assert req.messages.len() == 1u64
     assert req.messages[0].role == "user"
     assert req.messages[0].content == "hi"
@@ -23,13 +23,13 @@ test "parse_chat_request rejects trailing garbage and >4 stops" {
 }
 
 test "encode_chat_response_json and sse chunk produce valid JSON" {
-    let full = encode_chat_response_json("chatcmpl-1", 1700000000u64, "qwen3-0.6b", "hello", .Stop, 10u64, 5u64)
+    let full = encode_chat_response_json("chatcmpl-1", 1700000000u64, "test-model", "hello", .Stop, 10u64, 5u64)
     let fb: [u8] = full
     let cur = std.json.Cursor.new(fb)
     assert cur.field("object")?.as_str()? == "chat.completion"
     assert cur.field("usage")?.field("total_tokens")?.as_u64()? == 15u64
 
-    let chunk = encode_chat_chunk_json("chatcmpl-1", 1700000000u64, "qwen3-0.6b", true, .Some("hi"), .None)
+    let chunk = encode_chat_chunk_json("chatcmpl-1", 1700000000u64, "test-model", true, .Some("hi"), .None)
     let cb: [u8] = chunk
     let c2 = std.json.Cursor.new(cb)
     assert c2.field("object")?.as_str()? == "chat.completion.chunk"

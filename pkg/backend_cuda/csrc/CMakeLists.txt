@@ -37,7 +37,7 @@ add_custom_command(
         ${VISION_FLAGS}
         -x cuda "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.cu"
         -x none "${PERFUSE_CUDART_LIB}" "${PERFUSE_CUBLASLT_LIB}"
-        ${VISION_LIBS} "-Wl,-rpath,${CUDA_ROOT}/lib"
+        ${VISION_LIBS} "-Wl,-rpath,${CUDA_ROOT}/lib:${CUDA_ROOT}/lib64"
         -o "${OUT_SO}"
     DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.cu"

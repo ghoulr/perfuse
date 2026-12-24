@@ -84,7 +84,6 @@ priv fn test_model(num_blocks: u32, block_size: u32, max_seq_len: u32) -> core.L
         rms_norm_eps: 1e-6f32,
         rope_theta: 1000000.0f32,
         tie_word_embeddings: 1u8,
-        use_cuda: 0u8,
         use_fp8: 0u8,
         _pad: 0u8,
     }
