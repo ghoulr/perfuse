@@ -117,4 +117,41 @@ __global__ void prefill(const T* __restrict__ query, const T* __restrict__ keys,
     tile<128>(query + head*128, keys + kv_head*16*128, values + kv_head*16*128,
               out + head*128, base, end, past, limit, heads*128, heads*128, table, kv_heads);
 }
+
+// Keep each partition aligned to a 32-byte sector. Merging reads FP32
+// numerators and softmax statistics, so only the final result is rounded.
+struct alignas(32) Partial {
+    float values[128], maximum, sum;
+};
+
+__device__ __forceinline__ int chunk_size(int length, int partitions) {
+    return max(32, ((length-1)/partitions + 16) & ~15);
+}
+
+template<class T>
+__global__ void merge(const Partial* partials, const uint32_t* contexts, T* out, int partitions) {
+    int tid = threadIdx.x;
+    int length = contexts[blockIdx.y];
+    int count = (length-1)/chunk_size(length, partitions) + 1;
+    size_t head = size_t(blockIdx.y)*gridDim.x + blockIdx.x;
+    const Partial* blocks = partials + head*partitions;
+    __shared__ float weights[32];
+    __shared__ float denominator;
+    if (tid < 32) {
+        float x = tid < count ? blocks[tid].maximum : -INFINITY;
+        float sum = tid < count ? blocks[tid].sum : 0.f;
+        float maximum = x;
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, d));
+        float weight = __expf(x - maximum);
+        weights[tid] = weight;
+        sum = warp_reduce_sum(weight*sum);
+        if (!tid) denominator = sum;
+    }
+    __syncthreads();
+    float value = 0;
+    #pragma unroll 4
+    for (int i = 0; i < count; ++i) value += weights[i]*blocks[i].values[tid];
+    out[head*128 + tid] = T(value / denominator);
+}
 } // namespace attention

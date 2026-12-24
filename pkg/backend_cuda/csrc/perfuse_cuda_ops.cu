@@ -935,8 +935,10 @@ __global__ void fused_qkv_norm_rope_cache_kernel(
     }
 }
 
-// Prefill / Mixed-Batch Specialized PagedAttention for head_dim == 128.
-template<class T>
+#include "attention.cuh"
+
+// Split only canonical one-token rows. Other batches use the query offsets.
+template<class T, bool Split = false>
 __global__ void paged_attention_d128_kernel(
     const T* __restrict__ q_buf,
     const T* __restrict__ k_cache,
@@ -949,7 +951,7 @@ __global__ void paged_attention_d128_kernel(
     int num_heads,
     int num_kv_heads,
     int block_size,
-    int max_blocks_per_seq
+    int max_blocks_per_seq, attention::Partial* partials = nullptr
 ) {
     int t = blockIdx.x;
     int head = blockIdx.y;
@@ -957,13 +959,22 @@ __global__ void paged_attention_d128_kernel(
     int sw = tid >> 4;
     int slane = tid & 15;
 
-    int s = 0;
-    while (s + 1 < num_seqs && static_cast<int>(query_starts[s + 1]) <= t) {
+    int s = Split ? t : 0;
+    while (!Split && s + 1 < num_seqs && static_cast<int>(query_starts[s + 1]) <= t) {
         ++s;
     }
-    int q_end = static_cast<int>(query_starts[s + 1]);
+    int q_end = Split ? t+1 : static_cast<int>(query_starts[s + 1]);
     int ctx_len = static_cast<int>(context_lens[s]);
     int attend_len = ctx_len - (q_end - 1 - t);
+
+    int start = 0;
+    if constexpr (Split) {
+        int chunk = attention::chunk_size(attend_len, gridDim.z);
+        start = blockIdx.z * chunk;
+        if (start >= attend_len) return;
+        attend_len = start + min(chunk, attend_len-start);
+        block_size = 16;
+    }
 
     int gqa_ratio = num_heads / num_kv_heads;
     int kv_head = head / gqa_ratio;
@@ -986,7 +997,7 @@ __global__ void paged_attention_d128_kernel(
     const int32_t* seq_blocks = block_tables + static_cast<size_t>(s) * max_blocks_per_seq;
     const unsigned half_mask = (sw & 1) ? 0xffff0000u : 0x0000ffffu;
 
-    for (int kv_pos = sw; kv_pos < attend_len; kv_pos += 8) {
+    for (int kv_pos = start + sw; kv_pos < attend_len; kv_pos += 8) {
         int phys_blk = seq_blocks[kv_pos / block_size];
         int blk_off = kv_pos % block_size;
         size_t kv_base = ((static_cast<size_t>(phys_blk) * num_kv_heads + kv_head) * block_size + blk_off) * 128;
@@ -1046,6 +1057,15 @@ __global__ void paged_attention_d128_kernel(
             g_l += s_l[i] * w;
             g_val += s_acc[i][tid] * w;
         }
+    }
+    if constexpr (Split) {
+        auto& dst = partials[(size_t(t)*num_heads + head)*gridDim.z + blockIdx.z];
+        dst.values[tid] = g_val;
+        if (!tid) {
+            dst.maximum = g_max;
+            dst.sum = g_l;
+        }
+        return;
     }
     T* out_ptr = attn_out + (static_cast<size_t>(t) * num_heads + head) * 128;
     out_ptr[tid] = T((g_l > 0.0f) ? (g_val / g_l) : 0.0f);
@@ -1684,7 +1704,6 @@ __global__ void fp8_w8a16_generic_gemm_kernel(
 
 #include "exl3.cuh"
 #include "linear.cuh"
-#include "attention.cuh"
 #include "vision.cuh"
 
 struct DecodeGraphEntry {
@@ -1800,7 +1819,7 @@ struct Qwen3CudaState {
     DeviceBuf normed_buf;
     DeviceBuf qkv_buf;
     DeviceBuf q_buf;
-    DeviceBuf attn_out_buf;
+    DeviceBuf attn_out_buf, attn_partials;
     DeviceBuf gate_up_buf;
     DeviceBuf mlp_act_buf;
     DeviceBuf act_fp8_buf; // E4M3 quantized activations for SM 8.9 cuBLASLt FP8
@@ -2345,8 +2364,52 @@ struct Qwen3CudaState {
         }
     }
 
+    template<class Scalar>
+    void launch_attention(int l, const StepMetadata& meta, int T, int num_seqs, int max_blocks_stride,
+                          const ushort2* image_grid_ptr, int partitions) {
+        const auto& lw = layers[l];
+        const int NH = cfg.num_attention_heads, NKV = cfg.num_key_value_heads, D = cfg.head_dim;
+        dim3 qk_grid(T, NH + NKV);
+        fused_qkv_norm_rope_cache_kernel<<<qk_grid, 32, 0, stream>>>(
+            qkv_buf.as<Scalar>(), q_buf.as<Scalar>(),
+            lw.q_norm.as<Scalar>(), lw.k_norm.as<Scalar>(),
+            cos_cache.as<Scalar>(), sin_cache.as<Scalar>(),
+            meta.positions, meta.slots,
+            k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
+            NH, NKV, D, static_cast<int>(block_size), cfg.rms_norm_eps, image_grid_ptr);
+        check_cuda(cudaGetLastError(), "fused_qkv_norm_rope_cache_kernel");
+
+        dim3 attn_grid(T, NH);
+        if (partitions > 1) {
+            auto* partials = attn_partials.as<attention::Partial>();
+            paged_attention_d128_kernel<Scalar, true><<<dim3(T, NH, partitions), 128, 0, stream>>>(
+                q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
+                meta.starts, meta.contexts, meta.tables, attn_out_buf.as<Scalar>(),
+                num_seqs, NH, NKV, block_size, max_blocks_stride, partials);
+            attention::merge<<<dim3(NH, T), 128, 0, stream>>>(
+                partials, meta.contexts, attn_out_buf.as<Scalar>(), partitions);
+        } else if (D == 128 && block_size == 16 && T >= 32 && T / num_seqs >= 4) {
+            int tiles = (size_t(T) + size_t(num_seqs)*15) / 16;
+            attention::prefill<<<dim3(tiles, NH), 32, 0, stream>>>(
+                q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
+                meta.starts, meta.contexts, meta.tables, attn_out_buf.as<Scalar>(),
+                num_seqs, NKV, max_blocks_stride);
+        } else if (D == 128) {
+            paged_attention_d128_kernel<<<attn_grid, 128, 0, stream>>>(
+                q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
+                meta.starts, meta.contexts, meta.tables,
+                attn_out_buf.as<Scalar>(), num_seqs, NH, NKV, static_cast<int>(block_size), max_blocks_stride);
+        } else {
+            paged_attention_generic_kernel<<<attn_grid, 128, 0, stream>>>(
+                q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
+                meta.starts, meta.contexts, meta.tables,
+                attn_out_buf.as<Scalar>(), num_seqs, NH, NKV, D, static_cast<int>(block_size), max_blocks_stride);
+        }
+        check_cuda(cudaGetLastError(), "paged_attention_kernel");
+    }
+
     // Pure decode uses a fixed metadata layout and a graph per batch size.
-    void launch_decode_forward(int B) {
+    void launch_decode_forward(int B, int partitions) {
         const int H = static_cast<int>(cfg.hidden_size);
         const int I = static_cast<int>(cfg.intermediate_size);
         const int NH = static_cast<int>(cfg.num_attention_heads);
@@ -2365,7 +2428,7 @@ struct Qwen3CudaState {
         const uint32_t* p_context_lens = meta.contexts;
         const int32_t* p_block_tables = meta.tables;
 
-        const bool use_fused_gqa_d128 = (D == 128) && (gqa_ratio == 1 || gqa_ratio == 2 || gqa_ratio == 4);
+        const bool use_fused_gqa_d128 = partitions == 1 && (D == 128) && (gqa_ratio == 1 || gqa_ratio == 2 || gqa_ratio == 4);
         const bool fp8 = (cfg.use_fp8 != 0);
         const int B_pad = (B + 15) & ~15;
         // Use vectorized GEMV for small batches and cuBLASLt for larger projections.
@@ -2473,29 +2536,7 @@ struct Qwen3CudaState {
                 }
                 check_cuda(cudaGetLastError(), "fused_rope_gqa_decode_d128_kernel");
             } else {
-                dim3 qk_grid(B, NH + NKV);
-                fused_qkv_norm_rope_cache_kernel<<<qk_grid, 32, 0, stream>>>(
-                    qkv_buf.as<__nv_bfloat16>(), q_buf.as<__nv_bfloat16>(),
-                    lw.q_norm.as<__nv_bfloat16>(), lw.k_norm.as<__nv_bfloat16>(),
-                    cos_cache.as<__nv_bfloat16>(), sin_cache.as<__nv_bfloat16>(),
-                    p_positions, p_slot_mapping,
-                    k_cache[l].as<__nv_bfloat16>(), v_cache[l].as<__nv_bfloat16>(),
-                    NH, NKV, D, static_cast<int>(block_size), cfg.rms_norm_eps);
-                check_cuda(cudaGetLastError(), "fused_qkv_norm_rope_cache_kernel");
-
-                dim3 attn_grid(B, NH);
-                if (D == 128) {
-                    paged_attention_d128_kernel<<<attn_grid, 128, 0, stream>>>(
-                        q_buf.as<__nv_bfloat16>(), k_cache[l].as<__nv_bfloat16>(), v_cache[l].as<__nv_bfloat16>(),
-                        meta.starts, p_context_lens, p_block_tables,
-                        attn_out_buf.as<__nv_bfloat16>(), B, NH, NKV, static_cast<int>(block_size), graph_max_blocks);
-                } else {
-                    paged_attention_generic_kernel<<<attn_grid, 128, 0, stream>>>(
-                        q_buf.as<__nv_bfloat16>(), k_cache[l].as<__nv_bfloat16>(), v_cache[l].as<__nv_bfloat16>(),
-                        meta.starts, p_context_lens, p_block_tables,
-                        attn_out_buf.as<__nv_bfloat16>(), B, NH, NKV, D, static_cast<int>(block_size), graph_max_blocks);
-                }
-                check_cuda(cudaGetLastError(), "paged_attention_kernel");
+                launch_attention<__nv_bfloat16>(l, meta, B, B, graph_max_blocks, nullptr, partitions);
             }
 
             // 3. O-proj + Residual Add + Post-Attention RMSNorm
@@ -2612,14 +2653,10 @@ struct Qwen3CudaState {
     // Prefill, chunked prefill, and mixed batches.
     template<class Scalar>
     void launch_general_forward(int T, int num_seqs, int max_blocks_stride, int NS,
-                                const vision::Batch& media) {
+                                const vision::Batch& media, int partitions = 1) {
         const int H = static_cast<int>(cfg.hidden_size);
         const int I = static_cast<int>(cfg.intermediate_size);
-        const int NH = static_cast<int>(cfg.num_attention_heads);
-        const int NKV = static_cast<int>(cfg.num_key_value_heads);
-        const int D = static_cast<int>(cfg.head_dim);
         const int V = static_cast<int>(cfg.vocab_size);
-
 
         StepMetadata meta(d_meta_packed.ptr, T, NS, num_seqs);
         constexpr bool quantized = std::is_same_v<Scalar, __half>;
@@ -2650,35 +2687,7 @@ struct Qwen3CudaState {
 
             project(lw.qkv, T, normed_buf, qkv_buf);
 
-            dim3 qk_grid(T, NH + NKV);
-            fused_qkv_norm_rope_cache_kernel<<<qk_grid, 32, 0, stream>>>(
-                qkv_buf.as<Scalar>(), q_buf.as<Scalar>(),
-                lw.q_norm.as<Scalar>(), lw.k_norm.as<Scalar>(),
-                cos_cache.as<Scalar>(), sin_cache.as<Scalar>(),
-                meta.positions, meta.slots,
-                k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
-                NH, NKV, D, static_cast<int>(block_size), cfg.rms_norm_eps, media.grid);
-            check_cuda(cudaGetLastError(), "fused_qkv_norm_rope_cache_kernel");
-
-            dim3 attn_grid(T, NH);
-            if (D == 128 && block_size == 16 && T >= 32 && T / num_seqs >= 4) {
-                int tiles = (size_t(T) + size_t(num_seqs)*15) / 16;
-                attention::prefill<<<dim3(tiles, NH), 32, 0, stream>>>(
-                    q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
-                    meta.starts, meta.contexts, meta.tables, attn_out_buf.as<Scalar>(),
-                    num_seqs, NKV, max_blocks_stride);
-            } else if (D == 128) {
-                paged_attention_d128_kernel<<<attn_grid, 128, 0, stream>>>(
-                    q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
-                    meta.starts, meta.contexts, meta.tables,
-                    attn_out_buf.as<Scalar>(), num_seqs, NH, NKV, static_cast<int>(block_size), max_blocks_stride);
-            } else {
-                paged_attention_generic_kernel<<<attn_grid, 128, 0, stream>>>(
-                    q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
-                    meta.starts, meta.contexts, meta.tables,
-                    attn_out_buf.as<Scalar>(), num_seqs, NH, NKV, D, static_cast<int>(block_size), max_blocks_stride);
-            }
-            check_cuda(cudaGetLastError(), "paged_attention_kernel");
+            launch_attention<Scalar>(l, meta, T, num_seqs, max_blocks_stride, media.grid, partitions);
 
             project(lw.o, T, attn_out_buf, hidden_buf, true);
 
@@ -2714,8 +2723,18 @@ struct Qwen3CudaState {
         check_cuda(cudaGetLastError(), "sample_logits_kernel");
     }
 
-    void capture_decode_graph(int B) {
-        if (decode_graphs.find(B) != decode_graphs.end()) return;
+    // At most one warp of partitions per head across the batch. For short
+    // contexts and larger batches there is already enough parallel work.
+    int decode_partitions(int batch, int pages) const {
+        if (cfg.head_dim != 128 || block_size != 16 || batch > 8 || pages <= (batch <= 4 ? 8 : 16)) return 1;
+        return 32 / batch;
+    }
+
+    cudaGraphExec_t decode_graph(int B, int pages) {
+        int partitions = decode_partitions(B, pages);
+        int key = partitions > 1 ? B + GRAPH_MAX_BATCH : B;
+        auto it = decode_graphs.find(key);
+        if (it != decode_graphs.end()) return it->second.exec;
         const int H = static_cast<int>(cfg.hidden_size);
         const int V = static_cast<int>(cfg.vocab_size);
 
@@ -2754,9 +2773,9 @@ struct Qwen3CudaState {
         check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "BeginCapture");
         try {
             if (use_exl3) {
-                launch_general_forward<__half>(B, B, graph_max_blocks, B, {nullptr, 0, images});
+                launch_general_forward<__half>(B, B, graph_max_blocks, B, {nullptr, 0, images}, partitions);
             } else {
-                launch_decode_forward(B);
+                launch_decode_forward(B, partitions);
             }
         } catch (...) {
             cudaGraph_t discarded = nullptr;
@@ -2766,7 +2785,7 @@ struct Qwen3CudaState {
         }
         check_cuda(cudaStreamEndCapture(stream, &entry.graph), "EndCapture");
         check_cuda(cudaGraphInstantiate(&entry.exec, entry.graph, nullptr, nullptr, 0), "GraphInstantiate");
-        decode_graphs.emplace(B, std::move(entry));
+        return decode_graphs.emplace(key, std::move(entry)).first->second.exec;
     }
 
     void finalize(uint32_t n_blocks, uint32_t blk_size) {
@@ -2878,13 +2897,16 @@ struct Qwen3CudaState {
             slot.tokens.ensure(out_tokens_dev.bytes);
         }
 
-        // Zero-initialize packed metadata and pre-capture Decode CUDA Graphs for B=1..GRAPH_MAX_BATCH
-        // so live inference NEVER incurs graph-capture or cuBLASLt plan-creation stalls!
+        // Pre-capture both short and split decode graphs where applicable.
+        if (decode_partitions(1, graph_max_blocks) > 1) {
+            attn_partials.ensure(size_t(32) * cfg.num_attention_heads * sizeof(attention::Partial));
+        }
         check_cuda(cudaMemsetAsync(d_meta_packed.ptr, 0, d_meta_packed.bytes, stream), "zero meta_packed");
         check_cuda(cudaMemsetAsync(sample_hidden_buf.ptr, 0, sample_hidden_buf.bytes, stream), "zero sample_hidden");
         check_cuda(cudaStreamSynchronize(stream), "sync zero scratchpads");
         for (int b = 1; b <= GRAPH_MAX_BATCH; ++b) {
-            capture_decode_graph(b);
+            decode_graph(b, 1);
+            decode_graph(b, graph_max_blocks);
         }
         finalized = true;
     }
@@ -3036,10 +3058,10 @@ struct Qwen3CudaState {
             std::memcpy(meta.tables + s * stride, block_tables_ptr + s * max_blocks_per_seq,
                         max_blocks_per_seq * sizeof(int32_t));
         }
-        if (is_canonical_decode && !decode_graphs.count(T)) capture_decode_graph(T);
+        auto graph = is_canonical_decode ? decode_graph(T, max_blocks_per_seq) : nullptr;
         check_cuda(cudaMemcpyAsync(d_meta_packed.ptr, slot.metadata.ptr, bytes, cudaMemcpyHostToDevice, stream), "upload step");
         if (is_canonical_decode) {
-            check_cuda(cudaGraphLaunch(decode_graphs.at(T).exec, stream), "launch decode graph");
+            check_cuda(cudaGraphLaunch(graph, stream), "launch decode graph");
         } else {
             if (use_exl3) launch_general_forward<__half>(T, num_seqs, stride, NS, media);
             else launch_general_forward<__nv_bfloat16>(T, num_seqs, stride, NS, media);
