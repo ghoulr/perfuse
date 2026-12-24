@@ -94,6 +94,7 @@ int32_t perfuse_cuda_configure_exl3(uint64_t handle);
 int32_t perfuse_cuda_configure_qwen4(uint64_t handle, const PerfuseCudaQwen4Config* config,
                                      const uint8_t* model_dir_ptr, size_t model_dir_len);
 int32_t perfuse_cuda_configure_qwen4_mtp(uint64_t handle);
+int32_t perfuse_cuda_configure_qwen4_mtp_rounds(uint64_t handle);
 int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionConfig* config);
 int32_t perfuse_cuda_supports_images(uint64_t handle);
 int32_t perfuse_cuda_can_encode_image(uint64_t handle);
@@ -248,6 +249,37 @@ int32_t perfuse_cuda_qwen4_mtp_draft(
     size_t draft_slot_mapping_len,
     uint32_t* out_draft_tokens_ptr,
     size_t out_draft_tokens_len
+);
+
+/*
+ * Solo greedy Qwen4 MTP speculative rounds API (opt-in via perfuse_cuda_configure_qwen4_mtp_rounds).
+ *
+ * In rounds mode:
+ *   - Regular submit_step calls must provide explicit token_ids (prev_sample_slots empty or all -1)
+ *     with at most one ticket in flight; CUDA automatically primes MTP KV and carry state.
+ *   - submit_mtp_round drafts `drafts` (1..4) tokens from (anchor, position), verifies [anchor, d_0..d_{W-1}]
+ *     with the target model, rolls back/commits GDN, conv, PLE, QSA, and MTP state to position + A,
+ *     and returns a single ticket slot.
+ *   - collect_mtp_round waits for the round, writes the A confirmed target-verified tokens (1..drafts+1)
+ *     into `tokens` (tokens_len >= drafts + 1), and sets *count = A.
+ */
+int32_t perfuse_cuda_submit_mtp_round(
+    uint64_t handle,
+    uint64_t seq_id,
+    uint32_t anchor,
+    uint32_t position,
+    const int32_t* blocks,
+    size_t blocks_len,
+    uint32_t drafts,
+    uint32_t* slot
+);
+
+int32_t perfuse_cuda_collect_mtp_round(
+    uint64_t handle,
+    uint32_t slot,
+    uint32_t* tokens,
+    size_t tokens_len,
+    uint32_t* count
 );
 
 void perfuse_cuda_destroy(uint64_t handle);

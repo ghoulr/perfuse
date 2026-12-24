@@ -929,6 +929,7 @@ __global__ void ple_norm_gate_kernel(
 }
 
 // Dilated causal conv1d (k=4, dilation=3, state_len=9) + SiLU + add to streams.
+template <bool WriteState = true>
 __global__ void ple_dilated_conv_add_kernel(
     float* __restrict__ streams,          // [T, CH]
     const float* __restrict__ gated,      // [T, CH]
@@ -977,9 +978,11 @@ __global__ void ple_dilated_conv_add_kernel(
         streams[pos] += gated[pos] + conv_out;
     }
 
-    for (int j = 0; j < state_len; ++j) {
-        int idx = q_len - state_len + j;
-        st[j] = __float2half(read_val(idx));
+    if constexpr (WriteState) {
+        for (int j = 0; j < state_len; ++j) {
+            int idx = q_len - state_len + j;
+            st[j] = __float2half(read_val(idx));
+        }
     }
 }
 
@@ -1031,6 +1034,7 @@ __global__ void gdn_ba_gate_kernel(
     }
 }
 
+template <bool WriteState = true>
 __global__ void gdn_conv1d_silu_kernel(
     const fp16* __restrict__ qkv_in, // [T, CH]
     const fp16* __restrict__ conv_w, // [CH, ksize]
@@ -1076,14 +1080,17 @@ __global__ void gdn_conv1d_silu_kernel(
         qkv_out[static_cast<size_t>(qs + t) * CH + c] = __float2half(y);
     }
 
-    for (int j = 0; j < state_len; ++j) {
-        int idx = q_len - state_len + j;
-        st[j] = __float2half(read_val(idx));
+    if constexpr (WriteState) {
+        for (int j = 0; j < state_len; ++j) {
+            int idx = q_len - state_len + j;
+            st[j] = __float2half(read_val(idx));
+        }
     }
 }
 
 // Recurrent Gated Delta Rule scan in FP32.
 // Grid: (num_seqs, NV, 4), Block: (32, 4). Specialized for k_head_dim == 128, v_head_dim == 128.
+template <bool WriteState = true>
 __global__ void gdn_recurrent_scan_d128_kernel(
     const fp16* __restrict__ qkv,       // [T, 2*NK*128 + NV*128]
     const float* __restrict__ beta_buf, // [T, NV]
@@ -1179,9 +1186,11 @@ __global__ void gdn_recurrent_scan_d128_kernel(
         __syncthreads();
     }
 
-    #pragma unroll
-    for (int e = 0; e < 32; ++e) {
-        st_base[e * 128] = st[e];
+    if constexpr (WriteState) {
+        #pragma unroll
+        for (int e = 0; e < 32; ++e) {
+            st_base[e * 128] = st[e];
+        }
     }
 }
 
@@ -1317,6 +1326,66 @@ __global__ void qwen4_qk_norm_rope_cache_kernel(
     }
 }
 
+// KV-only K-norm + partial RoPE + paged KV cache write (used for MTP KV priming/refill).
+__global__ void qwen4_k_norm_rope_cache_kernel(
+    const fp16* __restrict__ k_raw,  // [T, NKV * D]
+    const fp16* __restrict__ v_raw,  // [T, NKV * D]
+    const fp16* __restrict__ k_norm, // [D] (+1 bias)
+    const fp16* __restrict__ cos_c,  // [max_seq, rotary_dim / 2]
+    const fp16* __restrict__ sin_c,  // [max_seq, rotary_dim / 2]
+    const uint32_t* __restrict__ positions,
+    const int32_t* __restrict__ slot_mapping,
+    fp16* __restrict__ k_cache,
+    fp16* __restrict__ v_cache,
+    int NKV, int D, int rotary_dim, int block_size, float eps
+) {
+    int t = blockIdx.x;
+    int kh = blockIdx.y;
+    int d = threadIdx.x;
+    if (d >= D) return;
+
+    int half_r = rotary_dim >> 1;
+    uint32_t pos = positions[t];
+    __shared__ float sh_x[512];
+    __shared__ float sums[16];
+    int lane = d & 31;
+    int wid = d >> 5;
+    int num_warps = (D + 31) >> 5;
+
+    size_t kv_in = (static_cast<size_t>(t) * NKV + kh) * D + d;
+    float kv = __half2float(k_raw[kv_in]);
+    float sq = warp_reduce_sum(kv * kv);
+    if (lane == 0) sums[wid] = sq;
+    __syncthreads();
+    __shared__ float inv_rms;
+    if (wid == 0) {
+        float tot = warp_reduce_sum(lane < num_warps ? sums[lane] : 0.0f);
+        if (lane == 0) inv_rms = rsqrtf(tot / static_cast<float>(D) + eps);
+    }
+    __syncthreads();
+
+    float normed = kv * inv_rms * (1.0f + __half2float(k_norm[d]));
+    sh_x[d] = normed;
+    __syncthreads();
+
+    float out_k = normed;
+    if (d < rotary_dim) {
+        int j = d < half_r ? d : (d - half_r);
+        float c = __half2float(cos_c[static_cast<size_t>(pos) * half_r + j]);
+        float s = __half2float(sin_c[static_cast<size_t>(pos) * half_r + j]);
+        float x0 = sh_x[j];
+        float x1 = sh_x[j + half_r];
+        out_k = (d < half_r) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+    }
+
+    int slot = slot_mapping[t];
+    int blk = slot / block_size;
+    int off = slot % block_size;
+    size_t dst = ((static_cast<size_t>(blk) * NKV + kh) * block_size + off) * D + d;
+    k_cache[dst] = __float2half(out_k);
+    v_cache[dst] = v_raw[kv_in];
+}
+
 __global__ void mul_sigmoid_fp16_kernel(fp16* __restrict__ o, const fp16* __restrict__ g, size_t n) {
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -1385,6 +1454,21 @@ __global__ void qsa_stage_rope_rawk_kernel(
         out_v = (d < half_r) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
     }
     q_out[(static_cast<size_t>(t) * H_idx + h) * DK + d] = __float2half(out_v);
+}
+
+// Writes unnormed/unroped raw_k from index_qk into paged raw_k_cache (for KV-only MTP priming/refill).
+__global__ void qsa_write_rawk_kernel(
+    const fp16* __restrict__ idx_qk, // [T, (H_idx + 1) * DK]
+    const int32_t* __restrict__ slot_mapping,
+    fp16* __restrict__ raw_k_cache,  // [num_blocks * block_size, DK]
+    int H_idx, int DK
+) {
+    int t = blockIdx.x;
+    int d = threadIdx.x;
+    if (d >= DK) return;
+    int slot = slot_mapping[t];
+    raw_k_cache[static_cast<size_t>(slot) * DK + d] =
+        idx_qk[(static_cast<size_t>(t) * (H_idx + 1) + H_idx) * DK + d];
 }
 
 // Updates newly completed 4-token pooled blocks in pooled_k_cache.
@@ -2713,6 +2797,20 @@ inline void CUDART_CB ple_gather_host_cb(void* userdata) {
     }
 }
 
+struct VerifyCapture {
+    int max_k = 0;
+    const uint32_t* draft_tokens = nullptr;
+    const uint16_t* ple_packed = nullptr;
+    cudaEvent_t ple_ready_event = nullptr;
+    const int32_t* seq_slots = nullptr;
+    const uint8_t* seq_resets = nullptr;
+    fp16* saved_gdn_qkv_raw = nullptr;  // [num_gdn_layers, max_k, fdim_qkv]
+    fp16* saved_gdn_qkv_conv = nullptr; // [num_gdn_layers, max_k, fdim_qkv]
+    float* saved_gdn_beta = nullptr;    // [num_gdn_layers, max_k, NV]
+    float* saved_gdn_g = nullptr;       // [num_gdn_layers, max_k, NV]
+    StepMetadata meta{};
+};
+
 struct Engine {
     PerfuseCudaModelConfig model_cfg{};
     PerfuseCudaQwen4Config cfg{};
@@ -2732,8 +2830,10 @@ struct Engine {
 
     // One-token graphs capture the PLE slot and the dense/sparse attention path.
     GraphEntry decode[2][2];
+    uint64_t graph_gen = 0;
 
     void invalidate_decode() {
+        ++graph_gen;
         for (auto& slots : decode) {
             for (auto& entry : slots) entry.destroy();
         }
@@ -2817,7 +2917,7 @@ struct Engine {
     DeviceBuf fa_k;             // [T, NKV * D] fp16
     DeviceBuf fa_v;             // [T, NKV * D] fp16
     DeviceBuf fa_gate;          // [T, NH * D] fp16
-    DeviceBuf attn_partials_d256; // [MAX_ATTN_PARTIALS] Partial256 (fixed address for CUDA Graph safety)
+    DeviceBuf attn_partials_d256; // Fixed address for CUDA Graph replay.
 
     bool uses_d256_gqa8() const {
         const auto heads = model_cfg.num_attention_heads;
@@ -3603,7 +3703,8 @@ struct Engine {
         int num_seqs,
         int max_blocks_stride,
         bool use_qsa_sparse,
-        uint32_t max_q_len
+        uint32_t max_q_len,
+        bool verify = false
     ) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
@@ -3691,7 +3792,8 @@ struct Engine {
 
         if (uses_d256_gqa8()) {
             const int num_groups = NH / 8;
-            const int partitions = attn_d256_partitions(T, num_groups);
+            // Match the token-by-token attention reduction during greedy verification.
+            const int partitions = attn_d256_partitions(verify ? 1 : T, num_groups);
             const bool split = partitions > 1;
             auto attention = use_qsa_sparse
                 ? (split ? qwen4_paged_attention_d256_gqa8_kernel<true, true> : qwen4_paged_attention_d256_gqa8_kernel<true, false>)
@@ -3826,6 +3928,66 @@ struct Engine {
         }
     }
 
+    // Populates paged KV cache and QSA indexer planes without running Q/attention/O/MoE.
+    template <typename State>
+    void run_full_attention_kv_only(
+        State& st,
+        const Qwen4Layer& ly,
+        fp16* layer_k_cache,
+        fp16* layer_v_cache,
+        fp16* layer_qsa_raw_k,
+        fp16* layer_qsa_pooled_k,
+        const float* streams,
+        const StepMetadata& meta,
+        int T,
+        int num_seqs,
+        int max_blocks_stride,
+        uint32_t max_q_len
+    ) {
+        const int H = static_cast<int>(model_cfg.hidden_size);
+        const int NKV = static_cast<int>(model_cfg.num_key_value_heads);
+        const int D = static_cast<int>(model_cfg.head_dim);
+        const int KV_DIM = NKV * D;
+        const float eps = model_cfg.rms_norm_eps;
+
+        run_hc_mix(st, ly.attn_hc, streams, T, sublayer_in.as<fp16>(), nullptr);
+
+        exl3::project(st.stream, ly.k_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
+                      fa_k.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+        exl3::project(st.stream, ly.v_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
+                      fa_v.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+
+        qwen4_k_norm_rope_cache_kernel<<<dim3(T, NKV), D, 0, st.stream>>>(
+            fa_k.as<fp16>(), fa_v.as<fp16>(),
+            ly.k_norm.as<fp16>(),
+            st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
+            meta.positions, meta.slots,
+            layer_k_cache, layer_v_cache,
+            NKV, D, static_cast<int>(cfg.rotary_dim), static_cast<int>(st.block_size), eps);
+        check_cuda(cudaGetLastError(), "qwen4_k_norm_rope_cache_kernel");
+
+        if (qsa_active) {
+            const int idx_h = static_cast<int>(cfg.indexer_n_heads);
+            const int idx_dk = static_cast<int>(cfg.indexer_head_dim);
+            const int cr = static_cast<int>(cfg.indexer_compress_ratio);
+            exl3::project(st.stream, ly.idx_qk_proj, T, H, (idx_h + 1) * idx_dk, sublayer_in.as<fp16>(),
+                          qsa_qk_buf.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+            qsa_write_rawk_kernel<<<T, idx_dk, 0, st.stream>>>(
+                qsa_qk_buf.as<fp16>(), meta.slots, layer_qsa_raw_k, idx_h, idx_dk);
+            check_cuda(cudaGetLastError(), "qsa_write_rawk_kernel");
+
+            int max_new_pools = static_cast<int>(max_q_len / cr + 1);
+            qsa_pool_update_kernel<<<dim3(max_new_pools, num_seqs), idx_dk, 0, st.stream>>>(
+                layer_qsa_raw_k, layer_qsa_pooled_k,
+                ly.idx_k_norm.as<fp16>(),
+                st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
+                meta.starts, meta.contexts, meta.tables,
+                max_blocks_stride, static_cast<int>(st.block_size), cr, idx_dk,
+                static_cast<int>(cfg.rotary_dim), eps);
+            check_cuda(cudaGetLastError(), "qsa_pool_update_kernel(kv_only)");
+        }
+    }
+
     template <typename State>
     void run_moe_sublayer(State& st, const Qwen4Layer& ly, float* streams, int T) {
         const int H = static_cast<int>(model_cfg.hidden_size);
@@ -3879,7 +4041,8 @@ struct Engine {
 
     template <typename State>
     void launch(State& st, uint32_t slot_idx, int T, int num_seqs, int max_blocks_stride, int NS,
-                bool use_qsa_sparse, uint32_t max_q_len, bool capture) {
+                bool use_qsa_sparse, uint32_t max_q_len, bool capture,
+                const VerifyCapture* verify = nullptr) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
         const int HC_H = HC * H;
@@ -3889,11 +4052,14 @@ struct Engine {
         const int V = static_cast<int>(model_cfg.vocab_size);
         const float eps = model_cfg.rms_norm_eps;
 
-        StepMetadata meta(st.d_meta_packed.ptr, T, NS, num_seqs);
+        StepMetadata meta = verify ? verify->meta : StepMetadata(st.d_meta_packed.ptr, T, NS, num_seqs);
+        const uint32_t* prev_tokens_dev = verify ? verify->draft_tokens : st.out_tokens_dev.template as<uint32_t>();
+        const int32_t* seq_slots_dev = verify ? verify->seq_slots : d_seq_slots.as<int32_t>();
+        const uint8_t* seq_resets_dev = verify ? verify->seq_resets : d_seq_resets.as<uint8_t>();
 
         // 1. Token embedding -> expand into HC FP32 streams
         expand_streams_kernel<<<T, 256, 0, st.stream>>>(
-            st.embed_tokens.template as<fp16>(), meta.tokens, st.out_tokens_dev.template as<uint32_t>(),
+            st.embed_tokens.template as<fp16>(), meta.tokens, prev_tokens_dev,
             streams_buf.as<float>(), HC, H);
         check_cuda(cudaGetLastError(), "expand_streams_kernel");
 
@@ -3901,20 +4067,26 @@ struct Engine {
         for (uint32_t l = 0; l < model_cfg.num_hidden_layers; ++l) {
             // PLE injection ahead of ple_layer_idx
             if (has_ple && static_cast<int32_t>(l) == cfg.ple_layer_idx) {
+                cudaEvent_t ready_ev = verify ? verify->ple_ready_event : ple_ready[slot_idx];
+                const uint16_t* ple_in = verify ? verify->ple_packed : d_ple_packed[slot_idx].as<uint16_t>();
                 // A replay must wait for this step's host gather, not the record at capture time.
-                check_cuda(cudaStreamWaitEvent(st.stream, ple_ready[slot_idx], capture ? cudaEventWaitExternal : 0),
+                check_cuda(cudaStreamWaitEvent(st.stream, ready_ev, capture ? cudaEventWaitExternal : 0),
                            "wait ple ready");
                 ple_dequant_kernel<<<T * ngram.num_heads, ngram.head_dim, 0, st.stream>>>(
-                    d_ple_packed[slot_idx].as<uint16_t>(), ngram.head_bias.as<fp16>(), ple_emb.as<fp16>(),
+                    ple_in, ngram.head_bias.as<fp16>(), ple_emb.as<fp16>(),
                     ngram.num_heads, ngram.head_dim, ngram.row_words, ngram.bits_k);
                 check_cuda(cudaGetLastError(), "ple_dequant_kernel");
 
-                st.run_cublas_gemm(T, HC_H, static_cast<int>(cfg.ple_embed_dim),
-                                   ple_emb.as<__nv_bfloat16>(), ple_w.key_proj.as<__nv_bfloat16>(),
-                                   ple_key.as<__nv_bfloat16>(), false);
-                st.run_cublas_gemm(T, H, static_cast<int>(cfg.ple_embed_dim),
-                                   ple_emb.as<__nv_bfloat16>(), ple_w.value_proj.as<__nv_bfloat16>(),
-                                   ple_val.as<__nv_bfloat16>(), false);
+                // Batched cuBLASLt plans can round PLE differently from a single decode.
+                const int embed = static_cast<int>(cfg.ple_embed_dim);
+                const int step = verify ? 1 : T;
+                for (int t = 0; t < T; t += step) {
+                    const fp16* src = ple_emb.as<fp16>() + size_t(t) * embed;
+                    st.run_cublas_gemm(step, HC_H, embed, src, ple_w.key_proj.as<fp16>(),
+                                       ple_key.as<fp16>() + size_t(t) * HC_H, false);
+                    st.run_cublas_gemm(step, H, embed, src, ple_w.value_proj.as<fp16>(),
+                                       ple_val.as<fp16>() + size_t(t) * H, false);
+                }
 
                 ple_norm_gate_kernel<<<dim3(T, HC), 256, 0, st.stream>>>(
                     streams_buf.as<float>(), ple_key.as<fp16>(), ple_val.as<fp16>(),
@@ -3923,11 +4095,19 @@ struct Engine {
                     HC, H, eps, 1.0f / std::sqrt(static_cast<float>(H)));
                 check_cuda(cudaGetLastError(), "ple_norm_gate_kernel");
 
-                ple_dilated_conv_add_kernel<<<dim3(num_seqs, (HC_H + 255) / 256), 256, 0, st.stream>>>(
-                    streams_buf.as<float>(), ple_gated.as<float>(), ple_normed_conv.as<fp16>(),
-                    ple_w.conv1d.as<fp16>(), ple_conv_state.as<fp16>(),
-                    meta.starts, d_seq_slots.as<int32_t>(), d_seq_resets.as<uint8_t>(),
-                    HC_H, static_cast<int>(cfg.ple_conv_kernel_size), static_cast<int>(cfg.ngram_size));
+                if (verify) {
+                    ple_dilated_conv_add_kernel<false><<<dim3(num_seqs, (HC_H + 255) / 256), 256, 0, st.stream>>>(
+                        streams_buf.as<float>(), ple_gated.as<float>(), ple_normed_conv.as<fp16>(),
+                        ple_w.conv1d.as<fp16>(), ple_conv_state.as<fp16>(),
+                        meta.starts, seq_slots_dev, seq_resets_dev,
+                        HC_H, static_cast<int>(cfg.ple_conv_kernel_size), static_cast<int>(cfg.ngram_size));
+                } else {
+                    ple_dilated_conv_add_kernel<true><<<dim3(num_seqs, (HC_H + 255) / 256), 256, 0, st.stream>>>(
+                        streams_buf.as<float>(), ple_gated.as<float>(), ple_normed_conv.as<fp16>(),
+                        ple_w.conv1d.as<fp16>(), ple_conv_state.as<fp16>(),
+                        meta.starts, seq_slots_dev, seq_resets_dev,
+                        HC_H, static_cast<int>(cfg.ple_conv_kernel_size), static_cast<int>(cfg.ngram_size));
+                }
                 check_cuda(cudaGetLastError(), "ple_dilated_conv_add_kernel");
             }
 
@@ -3941,52 +4121,80 @@ struct Engine {
                     st.v_cache[ly.full_idx].template as<fp16>(),
                     qsa_active ? qsa_raw_k_cache[ly.full_idx].as<fp16>() : nullptr,
                     qsa_active ? qsa_pooled_k_cache[ly.full_idx].as<fp16>() : nullptr,
-                    streams_buf.as<float>(), meta, T, num_seqs, max_blocks_stride, use_qsa_sparse, max_q_len);
+                    streams_buf.as<float>(), meta, T, num_seqs, max_blocks_stride, use_qsa_sparse, max_q_len, verify != nullptr);
             } else {
                 run_hc_mix(st, ly.attn_hc, streams_buf.as<float>(), T, sublayer_in.as<fp16>(), hc_post.as<float>());
 
+                fp16* qkv_raw_dst = verify
+                    ? (verify->saved_gdn_qkv_raw + static_cast<size_t>(ly.gdn_idx) * verify->max_k * fdim_qkv)
+                    : gdn_qkv_raw.as<fp16>();
+                fp16* qkv_conv_dst = verify
+                    ? (verify->saved_gdn_qkv_conv + static_cast<size_t>(ly.gdn_idx) * verify->max_k * fdim_qkv)
+                    : gdn_qkv_conv.as<fp16>();
+                float* beta_dst = verify
+                    ? (verify->saved_gdn_beta + static_cast<size_t>(ly.gdn_idx) * verify->max_k * NV)
+                    : gdn_beta.as<float>();
+                float* g_dst = verify
+                    ? (verify->saved_gdn_g + static_cast<size_t>(ly.gdn_idx) * verify->max_k * NV)
+                    : gdn_g.as<float>();
+
                 exl3::project(st.stream, ly.gdn_qkv, T, H, fdim_qkv, sublayer_in.as<fp16>(),
-                              gdn_qkv_raw.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+                              qkv_raw_dst, st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
                 exl3::project(st.stream, ly.gdn_z, T, H, v_dim, sublayer_in.as<fp16>(),
                               gdn_z.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
 
                 gdn_ba_gate_kernel<<<dim3(T, NV), 256, 0, st.stream>>>(
                     sublayer_in.as<fp16>(), ly.gdn_b.as<fp16>(), ly.gdn_a.as<fp16>(),
                     ly.gdn_dt_bias.as<fp16>(), ly.gdn_a_log.as<fp16>(),
-                    gdn_beta.as<float>(), gdn_g.as<float>(), H, NV);
+                    beta_dst, g_dst, H, NV);
                 check_cuda(cudaGetLastError(), "gdn_ba_gate_kernel");
 
                 const int gdn_ksize = static_cast<int>(cfg.linear_conv_kernel_dim);
-                if (!capture && T >= gdn_prefill::PREFILL_THRESHOLD && max_q_len >= 24 &&
-                    gdn_ksize == 4 && (fdim_qkv & 3) == 0) {
-                    check_cuda(gdn_prefill::launch_conv1d_silu(
-                        st.stream, gdn_qkv_raw.as<fp16>(), ly.gdn_conv1d.as<fp16>(),
-                        gdn_qkv_conv.as<fp16>(), gdn_conv_states[ly.gdn_idx].as<fp16>(),
-                        meta.starts, d_seq_slots.as<int32_t>(), d_seq_resets.as<uint8_t>(),
-                        T, num_seqs, fdim_qkv, gdn_ksize), "gdn_prefill::launch_conv1d_silu");
-                } else {
-                    gdn_conv1d_silu_kernel<<<dim3(num_seqs, (fdim_qkv + 255) / 256), 256, 0, st.stream>>>(
-                        gdn_qkv_raw.as<fp16>(), ly.gdn_conv1d.as<fp16>(), gdn_qkv_conv.as<fp16>(),
+                if (verify) {
+                    gdn_conv1d_silu_kernel<false><<<dim3(num_seqs, (fdim_qkv + 255) / 256), 256, 0, st.stream>>>(
+                        qkv_raw_dst, ly.gdn_conv1d.as<fp16>(), qkv_conv_dst,
                         gdn_conv_states[ly.gdn_idx].as<fp16>(),
-                        meta.starts, d_seq_slots.as<int32_t>(), d_seq_resets.as<uint8_t>(),
+                        meta.starts, seq_slots_dev, seq_resets_dev,
                         fdim_qkv, gdn_ksize);
                     check_cuda(cudaGetLastError(), "gdn_conv1d_silu_kernel");
-                }
 
-                if (!capture && max_q_len >= gdn_prefill::CHUNK_SIZE &&
-                    NK > 0 && (NV % NK) == 0) {
-                    check_cuda(gdn_prefill::launch_chunk_scan_d128(
-                        st.stream, gdn_prefill_scratch,
-                        gdn_qkv_conv.as<fp16>(), gdn_beta.as<float>(), gdn_g.as<float>(),
+                    gdn_recurrent_scan_d128_kernel<false><<<dim3(num_seqs, NV, 4), dim3(32, 4), 0, st.stream>>>(
+                        qkv_conv_dst, beta_dst, g_dst,
                         gdn_rec_states[ly.gdn_idx].as<float>(), gdn_core_out.as<float>(),
-                        meta.starts, d_seq_slots.as<int32_t>(), d_seq_resets.as<uint8_t>(),
-                        T, num_seqs, NK, NV), "gdn_prefill::launch_chunk_scan_d128");
-                } else {
-                    gdn_recurrent_scan_d128_kernel<<<dim3(num_seqs, NV, 4), dim3(32, 4), 0, st.stream>>>(
-                        gdn_qkv_conv.as<fp16>(), gdn_beta.as<float>(), gdn_g.as<float>(),
-                        gdn_rec_states[ly.gdn_idx].as<float>(), gdn_core_out.as<float>(),
-                        meta.starts, d_seq_slots.as<int32_t>(), d_seq_resets.as<uint8_t>(), NK, NV);
+                        meta.starts, seq_slots_dev, seq_resets_dev, NK, NV);
                     check_cuda(cudaGetLastError(), "gdn_recurrent_scan_d128_kernel");
+                } else {
+                    if (!capture && T >= gdn_prefill::PREFILL_THRESHOLD && max_q_len >= 24 &&
+                        gdn_ksize == 4 && (fdim_qkv & 3) == 0) {
+                        check_cuda(gdn_prefill::launch_conv1d_silu(
+                            st.stream, qkv_raw_dst, ly.gdn_conv1d.as<fp16>(),
+                            qkv_conv_dst, gdn_conv_states[ly.gdn_idx].as<fp16>(),
+                            meta.starts, seq_slots_dev, seq_resets_dev,
+                            T, num_seqs, fdim_qkv, gdn_ksize), "gdn_prefill::launch_conv1d_silu");
+                    } else {
+                        gdn_conv1d_silu_kernel<true><<<dim3(num_seqs, (fdim_qkv + 255) / 256), 256, 0, st.stream>>>(
+                            qkv_raw_dst, ly.gdn_conv1d.as<fp16>(), qkv_conv_dst,
+                            gdn_conv_states[ly.gdn_idx].as<fp16>(),
+                            meta.starts, seq_slots_dev, seq_resets_dev,
+                            fdim_qkv, gdn_ksize);
+                        check_cuda(cudaGetLastError(), "gdn_conv1d_silu_kernel");
+                    }
+
+                    if (!capture && max_q_len >= gdn_prefill::CHUNK_SIZE &&
+                        NK > 0 && (NV % NK) == 0) {
+                        check_cuda(gdn_prefill::launch_chunk_scan_d128(
+                            st.stream, gdn_prefill_scratch,
+                            qkv_conv_dst, beta_dst, g_dst,
+                            gdn_rec_states[ly.gdn_idx].as<float>(), gdn_core_out.as<float>(),
+                            meta.starts, seq_slots_dev, seq_resets_dev,
+                            T, num_seqs, NK, NV), "gdn_prefill::launch_chunk_scan_d128");
+                    } else {
+                        gdn_recurrent_scan_d128_kernel<true><<<dim3(num_seqs, NV, 4), dim3(32, 4), 0, st.stream>>>(
+                            qkv_conv_dst, beta_dst, g_dst,
+                            gdn_rec_states[ly.gdn_idx].as<float>(), gdn_core_out.as<float>(),
+                            meta.starts, seq_slots_dev, seq_resets_dev, NK, NV);
+                        check_cuda(cudaGetLastError(), "gdn_recurrent_scan_d128_kernel");
+                    }
                 }
 
                 gdn_gated_rmsnorm_kernel<<<dim3(T, NV), DV, 0, st.stream>>>(
@@ -4017,11 +4225,15 @@ struct Engine {
         if (NS <= 0) return;
 
         // 3. Final hyper-connection collapse + LM head + sampling
-        gather_streams_kernel<<<NS, 256, 0, st.stream>>>(
-            streams_buf.as<float>(), meta.indices, sample_streams.as<float>(), HC_H);
-        check_cuda(cudaGetLastError(), "gather_streams_kernel");
+        const float* final_in = streams_buf.as<float>();
+        if (!verify) {
+            gather_streams_kernel<<<NS, 256, 0, st.stream>>>(
+                streams_buf.as<float>(), meta.indices, sample_streams.as<float>(), HC_H);
+            check_cuda(cudaGetLastError(), "gather_streams_kernel");
+            final_in = sample_streams.as<float>();
+        }
 
-        run_hc_mix(st, final_mixer, sample_streams.as<float>(), NS,
+        run_hc_mix(st, final_mixer, final_in, NS,
                    st.sample_hidden_buf.template as<fp16>(), nullptr);
 
         st.project(st.lm_head, NS, st.sample_hidden_buf, st.logits_buf, false, false);

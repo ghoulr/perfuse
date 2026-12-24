@@ -247,6 +247,7 @@ struct Engine {
     PinnedBuf h_draft_tokens;
 
     bool initialized = false;
+    uint64_t buf_gen = 0;
 
     ~Engine() {
         if (h2d_done) {
@@ -304,6 +305,7 @@ struct Engine {
         carry_hidden = std::move(next);
         carry_valid.resize(static_cast<size_t>(needed), 0);
         carry_capacity = needed;
+        ++buf_gen;
     }
 
     template <typename State>
@@ -351,7 +353,7 @@ struct Engine {
     }
 
     template <typename State>
-    void ensure_scratchpads(State& st, qwen4::Engine& q4, size_t T, size_t NS, size_t num_seqs, size_t bt_elems) {
+    void ensure_scratchpads(State& st, qwen4::Engine& q4, size_t T, size_t NS, size_t num_seqs, size_t bt_elems) try {
         const size_t H = q4.model_cfg.hidden_size;
         const size_t HC = q4.cfg.hc_count;
         const size_t HC_H = HC * H;
@@ -359,24 +361,29 @@ struct Engine {
 
         q4.ensure_scratchpads(st, std::max<size_t>(T, 1), NS, num_seqs, bt_elems);
 
-        normed_hidden.ensure(T_pad * HC_H * sizeof(fp16));
-        fc_hidden_out.ensure(T_pad * HC_H * sizeof(fp16));
-        normed_emb.ensure(T_pad * H * sizeof(fp16));
-        fc_emb_out.ensure(T_pad * H * sizeof(fp16));
-        streams_buf.ensure(T_pad * HC_H * sizeof(float));
-        d_hidden_src.ensure(std::max<size_t>(T, 1) * sizeof(int32_t));
-        d_meta_packed.ensure(StepMetadata::bytes(std::max<size_t>(T, 1), NS, num_seqs, bt_elems));
+        bool moved = false;
+        moved |= normed_hidden.ensure(T_pad * HC_H * sizeof(fp16));
+        moved |= fc_hidden_out.ensure(T_pad * HC_H * sizeof(fp16));
+        moved |= normed_emb.ensure(T_pad * H * sizeof(fp16));
+        moved |= fc_emb_out.ensure(T_pad * H * sizeof(fp16));
+        moved |= streams_buf.ensure(T_pad * HC_H * sizeof(float));
+        moved |= d_hidden_src.ensure(std::max<size_t>(T, 1) * sizeof(int32_t));
+        moved |= d_meta_packed.ensure(StepMetadata::bytes(std::max<size_t>(T, 1), NS, num_seqs, bt_elems));
+        if (moved) ++buf_gen;
+    } catch (...) {
+        ++buf_gen;
+        throw;
     }
 
     template <typename State>
-    void run_layer_forward(
+    void run_layer_forward_explicit(
         State& st,
         qwen4::Engine& q4,
         const StepMetadata& meta,
         int T,
         int num_seqs,
         int max_blocks_stride,
-        uint32_t max_ctx_len,
+        bool use_qsa_sparse,
         uint32_t max_q_len,
         const uint32_t* prev_tokens_dev,
         const int32_t* hidden_src_dev,
@@ -415,6 +422,17 @@ struct Engine {
             fc_hidden_out.as<fp16>(), fc_emb_out.as<fp16>(), streams_buf.as<float>(), T, HC, H);
         check_cuda(cudaGetLastError(), "mtp_combine_streams_kernel");
 
+        // Fast KV-only path when neither hidden export nor sampling is requested (prefill priming / post-verify refill).
+        if (!out_hidden_dev && sample_count <= 0) {
+            q4.run_full_attention_kv_only(
+                st, layer,
+                k_cache.as<fp16>(), v_cache.as<fp16>(),
+                q4.qsa_active ? qsa_raw_k_cache.as<fp16>() : nullptr,
+                q4.qsa_active ? qsa_pooled_k_cache.as<fp16>() : nullptr,
+                streams_buf.as<float>(), meta, T, num_seqs, max_blocks_stride, max_q_len);
+            return;
+        }
+
         // 2. Single Qwen4 full-attention + MoE decoder layer (reusing qwen4::Engine helpers)
         q4.run_full_attention_sublayer(
             st, layer,
@@ -422,7 +440,7 @@ struct Engine {
             q4.qsa_active ? qsa_raw_k_cache.as<fp16>() : nullptr,
             q4.qsa_active ? qsa_pooled_k_cache.as<fp16>() : nullptr,
             streams_buf.as<float>(), meta, T, num_seqs, max_blocks_stride,
-            q4.qsa_active && max_ctx_len > static_cast<uint32_t>(q4.qsa_sparse_threshold), max_q_len);
+            use_qsa_sparse, max_q_len);
 
         q4.run_moe_sublayer(st, layer, streams_buf.as<float>(), T);
 
@@ -451,6 +469,30 @@ struct Engine {
         sample_logits_kernel<<<sample_count, 256, 0, st.stream>>>(
             st.logits_buf.template as<fp16>(), meta.sampling, sample_out_tokens_dev, sample_count, V);
         check_cuda(cudaGetLastError(), "sample_logits_kernel(mtp)");
+    }
+
+    template <typename State>
+    void run_layer_forward(
+        State& st,
+        qwen4::Engine& q4,
+        const StepMetadata& meta,
+        int T,
+        int num_seqs,
+        int max_blocks_stride,
+        uint32_t max_ctx_len,
+        uint32_t max_q_len,
+        const uint32_t* prev_tokens_dev,
+        const int32_t* hidden_src_dev,
+        const fp16* direct_hidden_dev,
+        fp16* out_hidden_dev,
+        int sample_count,
+        uint32_t* sample_out_tokens_dev
+    ) {
+        bool use_qsa_sparse = q4.qsa_active && max_ctx_len > static_cast<uint32_t>(q4.qsa_sparse_threshold);
+        run_layer_forward_explicit(
+            st, q4, meta, T, num_seqs, max_blocks_stride, use_qsa_sparse, max_q_len,
+            prev_tokens_dev, hidden_src_dev, direct_hidden_dev, out_hidden_dev,
+            sample_count, sample_out_tokens_dev);
     }
 
     // Syncs MTP KV cache from trunk hidden states (prefill, chunked prefill, or post-verify refill)
@@ -734,9 +776,11 @@ struct Engine {
         size_t meta_bytes = StepMetadata::bytes(B, B, B, block_tables_len);
         size_t meta_stride = (meta_bytes + 15) & ~static_cast<size_t>(15);
         ensure_scratchpads(st, q4, B, B, B, block_tables_len);
-        out_hidden[0].ensure(B * HC_H * sizeof(fp16));
-        out_hidden[1].ensure(B * HC_H * sizeof(fp16));
-        d_draft_tokens.ensure(static_cast<size_t>(num_steps) * B * sizeof(uint32_t));
+        bool draft_moved = false;
+        draft_moved |= out_hidden[0].ensure(B * HC_H * sizeof(fp16));
+        draft_moved |= out_hidden[1].ensure(B * HC_H * sizeof(fp16));
+        draft_moved |= d_draft_tokens.ensure(static_cast<size_t>(num_steps) * B * sizeof(uint32_t));
+        if (draft_moved) ++buf_gen;
         h_meta_packed.ensure(static_cast<size_t>(num_steps) * meta_stride);
         h_hidden_src.ensure(B * sizeof(int32_t));
 
