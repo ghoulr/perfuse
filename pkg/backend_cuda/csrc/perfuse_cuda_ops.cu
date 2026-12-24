@@ -3473,7 +3473,8 @@ struct Qwen3CudaState {
                 *this, *qwen4, *qwen4_mtp,
                 token_ids_ptr, T, positions_ptr, slot_mapping_ptr,
                 query_starts_ptr, query_starts_len, context_lens_ptr, context_lens_len,
-                seq_ids_ptr, num_seqs, block_tables_ptr, block_tables_len, max_blocks_per_seq, vision_seqs);
+                seq_ids_ptr, num_seqs, block_tables_ptr, block_tables_len, max_blocks_per_seq,
+                StepMetadata(d_meta_packed.ptr, T, NS, num_seqs), vision_seqs);
         }
         check_cuda(cudaEventRecord(slot.computed, stream), "record compute");
         check_cuda(cudaStreamWaitEvent(copy_stream, slot.computed, 0), "wait for samples");

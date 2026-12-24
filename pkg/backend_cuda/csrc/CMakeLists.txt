@@ -56,6 +56,7 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_moe_small.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_gdn_prefill.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_hc_prefill.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_mtp_head.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_mtp.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_mtp_rounds.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/q5_k.cuh"

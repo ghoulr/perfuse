@@ -1,5 +1,7 @@
 #pragma once
 
+#include "qwen4_mtp_head.cuh"
+
 namespace qwen4_mtp {
 
 using fp16 = __half;
@@ -391,7 +393,8 @@ struct Engine {
         const fp16* direct_hidden_dev,
         fp16* out_hidden_dev,
         int sample_count,
-        uint32_t* sample_out_tokens_dev
+        uint32_t* sample_out_tokens_dev,
+        const DraftHeadView* draft_head = nullptr
     ) {
         const int H = static_cast<int>(q4.model_cfg.hidden_size);
         const int HC = static_cast<int>(q4.cfg.hc_count);
@@ -462,6 +465,13 @@ struct Engine {
         }
         q4.run_hc_mix(st, final_mixer, mixer_in, sample_count,
                       st.sample_hidden_buf.template as<fp16>(), nullptr);
+
+        if (draft_head && draft_head->active_blocks > 0 && sample_count == 1) {
+            DraftHeadState::launch_draft_head(
+                st.stream, st.lm_head.quantized[0], st.lm_head.inputs,
+                st.sample_hidden_buf.template as<fp16>(), *draft_head, sample_out_tokens_dev);
+            return;
+        }
 
         st.project(st.lm_head, sample_count, st.sample_hidden_buf, st.logits_buf, false, false);
 
