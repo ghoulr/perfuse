@@ -107,7 +107,7 @@ __global__ void prime(State* states, Tree* trees, const uint32_t* last, StepMeta
         states[seq].prefix_start = real.contexts[seq] - (end-begin);
         auto& tree = trees[seq];
         tree.pending = 0;
-        tree.copied = false;
+        tree.period = 0;
         tree.count = 1;
         tree.selected[0] = end-1;
         tree.result[0] = last[seq];
@@ -340,6 +340,10 @@ struct Model {
         auto plan = [&](const DraftLinear& op, int rows, bool add = false) {
             if (!op.packed.ptr) model.get_or_create_plan(rows, op.outputs, op.inputs, add);
         };
+        if (shape.batch == 1) {
+            plan(fc, speculative::chain-speculative::nodes);
+            plan(qkv, speculative::chain-speculative::nodes);
+        }
         plan(fc, shape.path_rows()*shape.batch);
         plan(qkv, shape.path_rows()*shape.batch);
         plan(qkv, shape.fan*shape.batch);
@@ -366,6 +370,15 @@ struct Model {
             m.qkv_buf.template as<T>(), m.q_buf.template as<T>(), nullptr, nullptr,
             m.cos_cache.template as<T>(), m.sin_cache.template as<T>(), positions, slots,
             keys.as<T>(), values.as<T>(), heads, kv, 128, 16, m.cfg.rms_norm_eps, grid);
+    }
+
+    template<class T, class M>
+    void extend(M& m, StepMetadata chain) {
+        // Shift by one token as in prefill. The verifier has already
+        // marked rejected rows and the deferred tail with negative slots.
+        constexpr int rows = speculative::chain - speculative::nodes;
+        fc.project(m, rows, features.as<T>(), m.hidden_buf.template as<T>());
+        project_kv<T>(m, rows, chain.tokens+1, chain.positions, chain.slots);
     }
 
     template<class T, class M>

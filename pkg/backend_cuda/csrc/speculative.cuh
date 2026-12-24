@@ -5,18 +5,22 @@
 namespace speculative {
 constexpr int nodes = attention::TreePath::capacity;
 constexpr int max_batch = 32, max_rows = 64;
+// Leave one extra private page for an unaligned prefix.
+constexpr int chain = 96, chain_pages = 1 + chain/16;
+constexpr int sample_rows = std::max(max_rows, chain);
+static_assert(chain > nodes && chain % 16 == 0 && chain <= 256);
 constexpr int partials_per_head = nodes*16;
 
 struct Tree {
     // Pending verified outputs may span several trees.
-    int pending, slots[nodes];
-    bool copied;
-    uint32_t tokens[nodes];
+    int pending, slots[chain];
+    int period; // Zero unless the previous proposal was a copy.
+    uint32_t tokens[chain];
     int parent[nodes];
     // Only the newest path needs a draft state update.
     int count;
-    int selected[nodes];
-    uint32_t result[nodes];
+    int selected[chain];
+    uint32_t result[chain];
 };
 
 // Key the token history by physical slot, just like the KV cache. This
@@ -32,7 +36,8 @@ __global__ void remember(StepMetadata meta, int rows, const uint32_t* relay, uin
 // A batch verifies when any queue empties. A single sequence can also
 // choose a copy proposal instead of running the learned draft or ordinary decode.
 __global__ void route(cudaGraphConditionalHandle handle, Tree* tree, StepMetadata real,
-                      StepMetadata check, const uint32_t* relay, uint32_t* history, int batch, bool learned) {
+                      uint32_t* short_copy, uint32_t* long_copy, const uint32_t* relay,
+                      uint32_t* history, int batch, bool learned) {
     int lane = threadIdx.x;
     if (lane < batch) history[real.slots[lane]] = relay[lane];
     if (batch > 1) {
@@ -41,22 +46,23 @@ __global__ void route(cudaGraphConditionalHandle handle, Tree* tree, StepMetadat
         return;
     }
     if (tree->pending) {
-        if (!lane) cudaGraphSetConditional(handle, 2);
+        if (!lane) cudaGraphSetConditional(handle, 3);
         return;
     }
 
     // Require a stronger match to switch away from the learned draft.
     // After a successful copy, allow short matches across small edits.
-    int threshold = learned && !(tree->copied && tree->count > 1) ? 4 : 2;
+    int threshold = learned && !(tree->period && tree->count > 1) ? 4 : 2;
     int last = int(real.contexts[0])-1;
     __syncthreads();
     auto at = [&](int p) { return history[real.tables[p/16]*16 + p%16]; };
     // Prefer the newest equal-length match and allow periodic continuations.
+    constexpr int lookback = 32;
     unsigned long long best = 0;
     for (int end = lane+1; end < last; end += blockDim.x) {
         if (at(end) != relay[0]) continue;
         int size = 1;
-        while (size < 32 && size <= end && at(end-size) == at(last-size)) ++size;
+        while (size < lookback && size <= end && at(end-size) == at(last-size)) ++size;
         if (size >= threshold) best = max(best, (static_cast<unsigned long long>(size)<<32) | uint32_t(end));
     }
     __shared__ unsigned long long match;
@@ -64,14 +70,71 @@ __global__ void route(cudaGraphConditionalHandle handle, Tree* tree, StepMetadat
     __syncthreads();
     if (best) atomicMax(&match, best);
     __syncthreads();
+    // Expand only after copying a full page from the same source and
+    // matching the entire lookback. Short edits keep the cheaper tree.
+    int period = match ? last-int(uint32_t(match)) : 0;
+    bool extend = (match >> 32) == lookback && tree->count >= nodes && period == tree->period;
+    __syncthreads();
     if (!lane) {
-        tree->copied = match != 0;
-        cudaGraphSetConditional(handle, match ? 1 : 0);
+        tree->period = period;
+        cudaGraphSetConditional(handle, extend ? 2 : match ? 1 : 0);
     }
-    if (match && lane < nodes) {
-        int period = last-int(uint32_t(match));
-        check.tokens[lane] = lane ? at(last-period+1+(lane-1)%period) : relay[0];
-        tree->parent[lane] = lane-1;
+    if (match && lane < (extend ? chain : nodes)) {
+        auto* proposal = extend ? long_copy : short_copy;
+        proposal[lane] = lane ? at(last-period+1+(lane-1)%period) : relay[0];
+        if (!extend) tree->parent[lane] = lane-1;
+    }
+}
+
+// A long continuation has no branches. Reuse ordinary causal prefill
+// over a private page table, copying just the unfinished prefix page.
+__global__ void prepare_chain(StepMetadata real, StepMetadata check, int scratch, int max_pos,
+                              uint4* const* caches, int heads) {
+    int lane = threadIdx.x;
+    int past = int(real.contexts[0])-1, pages = past/16, tail = past%16;
+    if (!blockIdx.x) {
+        if (!lane) {
+            check.starts[0] = 0;
+            check.starts[1] = chain;
+            check.contexts[0] = past+chain;
+        }
+        if (lane < chain) {
+            check.positions[lane] = min(max_pos-1, int(real.positions[0])+lane);
+            check.indices[lane] = lane;
+            check.sampling[lane] = {};
+            check.slots[lane] = scratch+tail+lane;
+        }
+        for (int i = lane; i < pages; i += blockDim.x) check.tables[i] = real.tables[i];
+        if (lane < chain_pages) check.tables[pages+lane] = scratch/16+lane;
+    }
+    if (!tail) return;
+    auto* cache = caches[blockIdx.x];
+    size_t src = size_t(real.tables[pages])*heads*256, dst = size_t(scratch/16)*heads*256;
+    for (int i = lane; i < heads*tail*16; i += blockDim.x) {
+        int idx = i/(tail*16)*256 + i%(tail*16);
+        cache[dst+idx] = cache[src+idx];
+    }
+}
+
+__global__ void accept_chain(Tree* tree, StepMetadata check, const uint32_t* verified,
+                             const uint32_t* draft_length, int draft_capacity) {
+    __shared__ int stop;
+    int i = threadIdx.x;
+    if (!i) stop = chain;
+    __syncthreads();
+    if (i+1 < chain && check.tokens[i+1] != verified[i]) atomicMin(&stop, i+1);
+    __syncthreads();
+    if (!i) tree->count = tree->pending = stop;
+    if (i < stop) {
+        tree->slots[i] = check.slots[i];
+        tree->tokens[i] = tree->result[i] = verified[i];
+        tree->selected[i] = i;
+    }
+    // The regular proposer will process the last page on its next turn.
+    // Reuse the target slot map to insert only the earlier accepted rows.
+    if (draft_length) {
+        int slot = int(*draft_length)-1+i;
+        check.slots[i] = i+nodes < stop && slot < draft_capacity ? slot : -1;
     }
 }
 
@@ -138,7 +201,8 @@ __global__ void accept(Tree* trees, StepMetadata check, const uint32_t* verified
 __global__ void commit(const Tree* trees, uint4* const* caches, const int32_t* slots, int heads) {
     const auto* tree = trees+blockIdx.y;
     if (!tree->pending) return;
-    int dst = slots[blockIdx.y], source = tree->slots[0];
+    int front = gridDim.y == 1 ? tree->count-tree->pending : 0;
+    int dst = slots[blockIdx.y], source = tree->slots[front];
     auto* cache = caches[blockIdx.x];
     for (int i = threadIdx.x; i < heads*16; i += blockDim.x) {
         size_t src = (size_t(source/16)*heads + i/16)*16 + source%16;
@@ -150,8 +214,10 @@ __global__ void commit(const Tree* trees, uint4* const* caches, const int32_t* s
 __global__ void advance(Tree* trees, uint32_t* relay) {
     auto* tree = trees+blockIdx.x;
     if (!tree->pending) return;
-    relay[blockIdx.x] = tree->tokens[0];
+    int front = gridDim.x == 1 ? tree->count-tree->pending : 0;
+    relay[blockIdx.x] = tree->tokens[front];
     --tree->pending;
+    if (gridDim.x == 1) return;
     for (int i = 0; i < tree->pending; ++i) {
         tree->slots[i] = tree->slots[i+1];
         tree->tokens[i] = tree->tokens[i+1];
@@ -180,10 +246,10 @@ struct Decoder {
         uint32_t context, position;
     } owners[max_batch];
 
-    void init(size_t slots, const std::vector<DeviceBuf>& k, const std::vector<DeviceBuf>& v) {
+    void init(size_t slots, int pages, const std::vector<DeviceBuf>& k, const std::vector<DeviceBuf>& v) {
         tree.ensure(max_batch*sizeof(Tree));
         paths.ensure(max_rows*sizeof(attention::TreePath));
-        metadata.ensure(StepMetadata::bytes(max_rows, max_rows, max_batch, 0));
+        metadata.ensure(StepMetadata::bytes(sample_rows, sample_rows, max_batch, pages+chain_pages));
         history.ensure(slots*sizeof(uint32_t));
         std::vector<void*> buffers;
         for (const auto& buf : k) buffers.push_back(buf.ptr);

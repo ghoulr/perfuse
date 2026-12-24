@@ -2703,16 +2703,19 @@ struct Qwen3CudaState {
         check_cuda(cudaGetLastError(), "sample_logits_kernel");
     }
 
+    enum class Pass { Normal, Prime, Tree, Chain };
+
     // Prefill, chunked prefill, and mixed batches.
     template<class Scalar>
     void launch_general_forward(int T, int num_seqs, int max_blocks_stride, int NS,
-                                const vision::Batch& media, int partitions = 1, bool verify = false, bool prime = false) {
+                                const vision::Batch& media, int partitions = 1, Pass pass = Pass::Normal) {
         const int H = static_cast<int>(cfg.hidden_size);
         const int I = static_cast<int>(cfg.intermediate_size);
         const int V = static_cast<int>(cfg.vocab_size);
 
+        bool verify = pass == Pass::Tree || pass == Pass::Chain;
         StepMetadata meta(verify ? draft->metadata.ptr : d_meta_packed.ptr, T, NS, num_seqs);
-        if (verify) {
+        if (pass == Pass::Tree) {
             StepMetadata real(d_meta_packed.ptr, num_seqs, num_seqs, num_seqs);
             meta.contexts = real.contexts;
             meta.tables = real.tables;
@@ -2747,7 +2750,7 @@ struct Qwen3CudaState {
             project(lw.qkv, T, normed_buf, qkv_buf);
 
             launch_attention<Scalar>(l, meta, T, num_seqs, max_blocks_stride, media.grid, partitions,
-                                     verify ? draft->paths.as<attention::TreePath>() : nullptr);
+                                     pass == Pass::Tree ? draft->paths.as<attention::TreePath>() : nullptr);
 
             project(lw.o, T, attn_out_buf, hidden_buf, true);
 
@@ -2770,7 +2773,7 @@ struct Qwen3CudaState {
                 project(lw.down, T, mlp_act_buf, hidden_buf, true);
             }
             if (l < 3) media.apply(stream, hidden, H, l + 1);
-            if (eagle && (verify || prime)) {
+            if (eagle && pass != Pass::Normal) {
                 eagle->save<Scalar>(stream, hidden, T, H, l+1, cfg.num_hidden_layers);
             }
         }
@@ -2823,6 +2826,9 @@ struct Qwen3CudaState {
         if (!eagle) warm_projections(1);
         else eagle->warm(*this, shape);
         warm_projections(n);
+        constexpr int length = speculative::chain;
+        if (batch == 1) warm_projections(length);
+        StepMetadata chain(draft->metadata.ptr, length, length, 1);
 
         auto* tree = draft->tree.as<speculative::Tree>();
         auto* history = draft->history.as<uint32_t>();
@@ -2834,7 +2840,8 @@ struct Qwen3CudaState {
         cudaGraphConditionalHandle handle;
         check_cuda(cudaGraphConditionalHandleCreate(&handle, entry.graph), "create speculative condition");
         speculative::capture(stream, entry.graph, [&] {
-            speculative::route<<<1, 256, 0, stream>>>(handle, tree, real, check, relay, history, batch, bool(eagle));
+            speculative::route<<<1, 256, 0, stream>>>(handle, tree, real, check.tokens, chain.tokens,
+                                                        relay, history, batch, bool(eagle));
         });
         cudaGraphNode_t root, branch;
         size_t count = 1;
@@ -2843,7 +2850,7 @@ struct Qwen3CudaState {
         params.type = cudaGraphNodeTypeConditional;
         params.conditional.handle = handle;
         params.conditional.type = batch > 1 ? cudaGraphCondTypeIf : cudaGraphCondTypeSwitch;
-        params.conditional.size = batch > 1 ? 1 : 2;
+        params.conditional.size = batch > 1 ? 1 : 3;
 #if CUDART_VERSION >= 13000
         check_cuda(cudaGraphAddNode(&branch, entry.graph, &root, nullptr, 1, &params), "add speculative branch");
 #else
@@ -2852,19 +2859,31 @@ struct Qwen3CudaState {
         if (!eagle) {
             speculative::capture(stream, params.conditional.phGraph_out[0], [&] { launch_decode(1, partitions); });
         }
-        // Switch arm 0 runs the learned draft or ordinary decode. Arm 1
-        // verifies the copied suffix. A pending token bypasses both arms.
-        for (unsigned i = eagle ? 0 : 1; i < params.conditional.size; ++i) {
-            speculative::capture(stream, params.conditional.phGraph_out[i], [&] {
-                if (eagle) {
-                    if (use_exl3) eagle->propose<__half>(*this, tree, real, check, shape, i == 1);
-                    else eagle->propose<__nv_bfloat16>(*this, tree, real, check, shape, i == 1);
-                }
+        // Single-sequence switch arms run the learned draft (or ordinary
+        // decode), a short copy or a long copy. Queued tokens bypass all arms.
+        auto record = [&](auto scalar, unsigned arm) {
+            using T = decltype(scalar);
+            bool extend = arm == 2;
+            if (eagle) eagle->propose<T>(*this, tree, real, extend ? chain : check, shape, arm != 0);
+            if (extend) {
+                speculative::prepare_chain<<<2*cfg.num_hidden_layers, 256, 0, stream>>>(
+                    real, chain, total_kv_slots, cfg.max_seq_len, draft->caches.as<uint4*>(), cfg.num_key_value_heads);
+                int stride = graph_max_blocks+speculative::chain_pages;
+                launch_general_forward<T>(length, 1, stride, length, {nullptr, 0, images}, 1, Pass::Chain);
+                speculative::accept_chain<<<1, length, 0, stream>>>(tree, chain, relay,
+                    eagle ? eagle->batch_inputs.as<eagle::Inputs>()->lengths : nullptr, eagle ? eagle->scratch : 0);
+                if (eagle) eagle->extend<T>(*this, chain);
+            } else {
                 speculative::prepare<<<batch, 32, 0, stream>>>(tree, real, check, total_kv_slots, cfg.max_seq_len,
                     draft->paths.as<attention::TreePath>(), shape.nodes);
-                if (use_exl3) launch_general_forward<__half>(n, batch, graph_max_blocks, n, {nullptr, 0, images}, splits, true);
-                else launch_general_forward<__nv_bfloat16>(n, batch, graph_max_blocks, n, {nullptr, 0, images}, splits, true);
+                launch_general_forward<T>(n, batch, graph_max_blocks, n, {nullptr, 0, images}, splits, Pass::Tree);
                 speculative::accept<<<batch, 1, 0, stream>>>(tree, check, relay, shape.nodes);
+            }
+        };
+        for (unsigned i = eagle ? 0 : 1; i < params.conditional.size; ++i) {
+            speculative::capture(stream, params.conditional.phGraph_out[i], [&] {
+                if (use_exl3) record(__half{}, i);
+                else record(__nv_bfloat16{}, i);
             });
         }
         speculative::capture(stream, entry.graph, [&] {
@@ -2948,7 +2967,8 @@ struct Qwen3CudaState {
         if (total_slots_u64 > static_cast<uint64_t>(INT32_MAX)) {
             throw std::runtime_error("num_kv_blocks * block_size exceeds INT32_MAX");
         }
-        int private_pages = eagle ? eagle::batch_limit(use_exl3) : draft ? 1 : 0;
+        int private_pages = draft ? speculative::chain_pages : 0;
+        if (eagle) private_pages = std::max(private_pages, eagle::batch_limit(use_exl3));
         if (draft && (blk_size != 16 || total_slots_u64 > INT_MAX - speculative::nodes*private_pages)) {
             throw std::runtime_error("speculative decoding requires 16-token pages and space for private KV pages");
         }
@@ -3043,9 +3063,9 @@ struct Qwen3CudaState {
             v_cache[i].ensure(layer_kv_bytes);
         }
 
-        if (draft) draft->init(total_kv_slots, k_cache, v_cache);
+        if (draft) draft->init(total_kv_slots, graph_max_blocks, k_cache, v_cache);
         cublas_workspace.ensure(WORKSPACE_BYTES);
-        int samples = eagle && !use_exl3 ? speculative::max_rows : GRAPH_MAX_BATCH;
+        int samples = draft ? speculative::sample_rows : GRAPH_MAX_BATCH;
         ensure_scratchpads(1024, samples, GRAPH_MAX_BATCH, static_cast<size_t>(GRAPH_MAX_BATCH) * graph_max_blocks);
         if (fp8) {
             float one = 1.0f;
@@ -3264,8 +3284,9 @@ struct Qwen3CudaState {
         if (graph) {
             check_cuda(cudaGraphLaunch(graph, stream), "launch decode graph");
         } else {
-            if (use_exl3) launch_general_forward<__half>(T, num_seqs, stride, NS, media, 1, false, prime);
-            else launch_general_forward<__nv_bfloat16>(T, num_seqs, stride, NS, media, 1, false, prime);
+            auto pass = prime ? Pass::Prime : Pass::Normal;
+            if (use_exl3) launch_general_forward<__half>(T, num_seqs, stride, NS, media, 1, pass);
+            else launch_general_forward<__nv_bfloat16>(T, num_seqs, stride, NS, media, 1, pass);
         }
 
         // The next embedding reads out_tokens_dev directly. Snapshot before its sampler overwrites it.
