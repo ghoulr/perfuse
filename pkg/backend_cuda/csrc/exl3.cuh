@@ -43,7 +43,45 @@ __global__ void unpack_signs(const uint16_t* packed, fp16* scale, int width) {
 struct Matrix {
     DeviceBuf trellis, suh, svh;
     int outputs, rate2, codebook;
+    int first_end = INT_MAX, second_end = INT_MAX;
+
+    int parts() const { return 1 + (first_end < outputs) + (second_end < outputs); }
 };
+
+// Pack compatible Q/K/V or gate/up trellises horizontally. Their input
+// scales stay separate, so every original Hadamard transform is preserved.
+inline void combine(cudaStream_t stream, std::vector<Matrix>& source, int inputs, int outputs) {
+    if (source.size() < 2 || source.size() > 3) return;
+    const auto& first = source.front();
+    for (const auto& m : source) {
+        if (m.codebook != first.codebook || m.rate2 != first.rate2) return;
+    }
+    Matrix packed;
+    packed.outputs = outputs;
+    packed.rate2 = first.rate2;
+    packed.codebook = first.codebook;
+    packed.first_end = first.outputs;
+    packed.second_end = first.outputs + source[1].outputs;
+    size_t pitch = size_t(outputs)*packed.rate2;
+    packed.trellis.ensure(pitch*(inputs/16));
+    packed.suh.ensure(size_t(inputs)*source.size()*sizeof(fp16));
+    packed.svh.ensure(size_t(outputs)*sizeof(fp16));
+    size_t offset = 0;
+    for (size_t i = 0; i < source.size(); ++i) {
+        const auto& m = source[i];
+        size_t width = size_t(m.outputs)*m.rate2;
+        check_cuda(cudaMemcpy2DAsync(packed.trellis.as<uint8_t>() + offset*m.rate2, pitch,
+                                    m.trellis.ptr, width, width, inputs/16, cudaMemcpyDeviceToDevice, stream),
+                   "pack EXL3 trellises");
+        check_cuda(cudaMemcpyAsync(packed.suh.as<fp16>() + i*inputs, m.suh.ptr, m.suh.bytes,
+                                   cudaMemcpyDeviceToDevice, stream), "pack EXL3 input scales");
+        check_cuda(cudaMemcpyAsync(packed.svh.as<fp16>() + offset, m.svh.ptr, m.svh.bytes,
+                                   cudaMemcpyDeviceToDevice, stream), "pack EXL3 output scales");
+        offset += m.outputs;
+    }
+    source.clear();
+    source.push_back(std::move(packed));
+}
 
 __device__ __forceinline__ fp16 decode(uint16_t index, int book) {
     if (book == 2) {
@@ -105,6 +143,8 @@ __device__ __forceinline__ void had128(float (&v)[4], int lane) {
 __global__ void transform(const fp16* x, const fp16* scale, fp16* y, int width, int rows) {
     int col = blockIdx.x*128 + threadIdx.x*4;
     int row = blockIdx.y;
+    scale += size_t(blockIdx.z)*width;
+    y += size_t(blockIdx.z)*gridDim.y*width;
     size_t i = size_t(min(row, rows-1))*width + col;
     float v[4];
     #pragma unroll
@@ -127,12 +167,15 @@ __global__ void transform(const fp16* x, const fp16* scale, fp16* y, int width, 
 // tiles. Larger inputs also reuse each trellis fragment across two row tiles.
 template<int Rate, int Book, int MT, bool Single>
 __global__ void product(const fp16* __restrict__ x, const uint32_t* __restrict__ trellis, float* partial,
-                        int rows, int inputs, int outputs, int rate, int book) {
+                        int rows, int inputs, int outputs, int rate, int book, int first_end, int second_end) {
     constexpr int NT = 4/MT;
     const int lane = threadIdx.x%32, row = blockIdx.y*16*MT + lane/4, col = (lane%4)*2;
     const int first_col = (blockIdx.x*(blockDim.x/32) + threadIdx.x/32)*NT;
     const int cols = outputs/16;
     if (first_col >= cols) return;
+    // All projection boundaries are multiples of 128 columns.
+    int part = (first_col*16 >= first_end) + (first_col*16 >= second_end);
+    x += size_t(part)*(Single ? 1 : (rows+15)&~15)*inputs;
     const int step = Rate > 0 ? 4*Rate : 4*rate;
     const int first = (inputs/16 * blockIdx.z) / gridDim.z;
     const int last = (inputs/16 * (blockIdx.z+1)) / gridDim.z;
@@ -199,6 +242,8 @@ __global__ void finish(const float* partial, const fp16* scale, Output* dst, int
     }
 }
 
+// Bound the temporary FP32 partials even for a long prefill.
+constexpr int chunk_rows = 1024;
 constexpr size_t target_warps = 2048;
 // Each warp writes at most four 16x16 FP32 tiles per partition.
 constexpr size_t extra_partials = target_warps * 4 * 16 * 16;
@@ -215,17 +260,16 @@ void launch(cudaStream_t stream, int count, const fp16* x, const Matrix& m, floa
                               ? product<Rate, Book, 1, false> : product<Rate, Book, 2, false>;
     dim3 grid(rows <= 16 ? (m.outputs+255)/256 : m.outputs/32, (rows+31)/32, count);
     kernel<<<grid, rows <= 16 ? 128 : 32, 0, stream>>>(
-        x, m.trellis.as<uint32_t>(), partial, rows, inputs, m.outputs, m.rate2, m.codebook);
+        x, m.trellis.as<uint32_t>(), partial, rows, inputs, m.outputs, m.rate2, m.codebook, m.first_end, m.second_end);
 }
 
 template<class Output>
 void project(cudaStream_t stream, const Matrix& m, int total, int inputs, int stride, const fp16* x,
              Output* y, fp16* transformed, float* partial, bool residual) {
-    // CUDA grid.y is 16-bit. Keep full tiles except in the final chunk.
     while (total) {
-        int rows = std::min(total, 65520);
+        int rows = std::min(total, chunk_rows);
         int padded = rows == 1 ? 1 : (rows+15) & ~15;
-        transform<<<dim3(inputs/128, padded), 32, 0, stream>>>(x, m.suh.as<fp16>(), transformed, inputs, rows);
+        transform<<<dim3(inputs/128, padded, m.parts()), 32, 0, stream>>>(x, m.suh.as<fp16>(), transformed, inputs, rows);
         int count = splits(rows, inputs, m.outputs);
         if (m.rate2 == 8 && m.codebook == 1) {
             launch<8, 1>(stream, count, transformed, m, partial, rows, inputs);

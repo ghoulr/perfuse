@@ -1799,6 +1799,7 @@ struct Qwen3CudaState {
     DeviceBuf image_grid;
     bool use_exl3 = false;
     DeviceBuf exl_input, exl_partial;
+    size_t exl_inputs = 0, exl_outputs = 0;
     DeviceBuf embed_tokens;
     DeviceBuf final_norm;
     Linear lm_head;
@@ -1925,6 +1926,7 @@ struct Qwen3CudaState {
         if (use_exl3 && (group.size() != 1 || group.begin()->name != "lm_head" ||
                          raw_weights.count("lm_head.trellis"))) {
             for (const auto& part : group) result.quantized.push_back(load_exl3(part, result.inputs));
+            exl3::combine(stream, result.quantized, result.inputs, result.outputs);
             return result;
         }
         if (tied) {
@@ -2327,8 +2329,11 @@ struct Qwen3CudaState {
 
         bool moved = false;
         if (use_exl3) {
-            size_t projection = std::max(T_pad * max_act_k, NS_pad * V);
-            moved |= exl_input.ensure(std::max(T_pad * max_act_k, NS_pad * H) * sizeof(__half));
+            size_t rows = std::min<size_t>(T_pad, exl3::chunk_rows);
+            size_t samples = lm_head.quantized.empty() ? 0 : std::min<size_t>(NS_pad, exl3::chunk_rows);
+            size_t projection = std::max(rows*exl_outputs, samples*V);
+            size_t input = std::max(rows*exl_inputs, samples*H);
+            moved |= exl_input.ensure(input * sizeof(__half));
             moved |= exl_partial.ensure((projection + exl3::extra_partials) * sizeof(float));
         }
         moved |= hidden_buf.ensure(T_pad * H * (use_exl3 ? sizeof(float) : sizeof(__nv_bfloat16)));
@@ -2838,6 +2843,12 @@ struct Qwen3CudaState {
             lw.o = load_linear(Q_DIM, {{p + "self_attn.o_proj", H}});
             lw.gate_up = load_linear(H, {{p + "mlp.gate_proj", I}, {p + "mlp.up_proj", I}});
             lw.down = load_linear(I, {{p + "mlp.down_proj", H}});
+            for (auto* op : {&lw.qkv, &lw.o, &lw.gate_up, &lw.down}) {
+                for (const auto& part : op->quantized) {
+                    exl_inputs = std::max(exl_inputs, size_t(op->inputs)*part.parts());
+                    exl_outputs = std::max(exl_outputs, size_t(part.outputs));
+                }
+            }
         }
         check_cuda(cudaStreamSynchronize(stream), "finalize projection weights");
 #ifdef PERFUSE_NVJPEG
