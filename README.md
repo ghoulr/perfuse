@@ -55,6 +55,19 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 
 `--max-seq-len` 控制单条序列长度，服务端默认 4096 个 token，CLI 默认 2048 个 token。服务端的 `--num-kv-blocks` 默认给所有序列共享 512 个块，每块 16 个 token。调大上下文时需同时考虑 KV 容量和剩余显存。
 
+### 35B 长上下文
+
+CLI 和服务端默认使用 `--kv-cache-dtype fp16`。Qwen4 的 256 维注意力头可选 `--kv-cache-dtype int4`，主模型和 MTP 共用这一设置。每 32 个元素存一组缩放和最小值，单个 K 或 V 向量由 512 字节减到 160 字节。QSA 索引保持 FP16。量化可能改变生成内容，分块和混合批次也会影响浮点舍入。
+
+下面的配置给 35B 文本推理分配 262,144 个 token 的共享池。10 层 K/V 共占 1,600 MiB，另需 QSA 索引、模型权重与工作区。单个长请求可能占满池，第二条请求需等待空闲块。
+
+```sh
+build/perfuse-server --model "$MODEL" --mode solo --kv-cache-dtype int4 \
+  --max-seq-len 262144 --num-kv-blocks 16384 --max-batched-tokens 256
+```
+
+可用 `cmake --build pkg/backend_cuda/csrc/build --target check_qwen4_kv` 构建数值测试，再运行 `pkg/backend_cuda/csrc/build/test_cuda_qwen4_kv`。测试涵盖量化、MTP 回填、分页注意力和 256K 末端的 CUDA Graph 重放。
+
 ### Qwen4 工具调用
 
 `/v1/chat/completions` 支持函数工具和多轮调用。使用 `tools` 提供定义，`tool_choice` 默认 `auto`，设为 `none` 可关闭本轮调用。

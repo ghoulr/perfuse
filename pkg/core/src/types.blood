@@ -145,14 +145,47 @@ pub struct Qwen4Config {
     pub _pad2: u8 = 0u8
 }
 
+@derive(Copy, Eq, Show)
+pub enum KvCacheDType {
+    Fp16
+    Int4
+}
+
+pub fn KvCacheDType.code(d: KvCacheDType) -> u32 {
+    match d {
+        .Fp16 => 0u32
+        .Int4 => 1u32
+    }
+}
+
+pub fn KvCacheDType.parse(name: str) -> KvCacheDType fails { EngineError } {
+    match name {
+        "fp16" => .Fp16
+        "int4" => .Int4
+        _ => fail EngineError.InvalidConfig { msg: "invalid --kv-cache-dtype (use fp16 or int4): $name" }
+    }
+}
+
 pub struct ModelMeta {
     pub vision: Option<VisionConfig> = .None
     pub qwen4: Option<Qwen4Config> = .None
+    pub kv_cache_dtype: KvCacheDType = .Fp16
     pub quantization_config: str = ""
     pub model_dir: str = ""
     pub config: ModelConfig
     pub eos_token_ids: Vec<u32>
     pub bos_token_id: u32
+}
+
+pub fn ModelMeta.validate_kv_cache_dtype(m: ModelMeta) fails { EngineError } {
+    if m.kv_cache_dtype == .Int4 {
+        if m.qwen4.is_none() {
+            fail EngineError.InvalidConfig { msg: "--kv-cache-dtype int4 is only supported for Qwen4 models" }
+        }
+        if m.config.head_dim != 256u32 {
+            fail EngineError.InvalidConfig { msg: "--kv-cache-dtype int4 requires head_dim == 256 (got ${m.config.head_dim})" }
+        }
+    }
 }
 
 /// Online FP8 scales depend on the full activation batch, and Qwen4 carries
