@@ -1,0 +1,262 @@
+namespace tokenizer
+
+/// Decodes a GPT-2 ByteLevel Unicode code point back to its original byte (0..=255).
+priv fn byte_level_char_to_byte(cp: u32) -> Option<u8> {
+    if (cp >= 33u32 && cp <= 126u32)
+        || (cp >= 161u32 && cp <= 172u32)
+        || (cp >= 174u32 && cp <= 255u32)
+    {
+        .Some(cp.to_u8())
+    } else if cp >= 256u32 && cp <= 288u32 {
+        .Some((cp - 256u32).to_u8())
+    } else if cp >= 289u32 && cp <= 322u32 {
+        .Some((127u32 + (cp - 289u32)).to_u8())
+    } else if cp == 323u32 {
+        .Some(173u8)
+    } else {
+        .None
+    }
+}
+
+/// Converts a GPT-2 ByteLevel-encoded UTF-8 token string into its underlying raw byte sequence.
+pub fn decode_byte_level_token(s: str) -> Vec<u8> fails { core.EngineError } {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let pos = 0u64
+    let n = s.len()
+    while pos < n {
+        let dec = std.text.decode_char(s, pos)
+        let cp: u32 = dec.c
+        match byte_level_char_to_byte(cp) {
+            .Some(b) => out.push(b)
+            .None => fail core.EngineError.InvalidConfig {
+                msg: "unexpected non-ByteLevel codepoint in vocab token: $s"
+            }
+        }
+        pos = pos + dec.len
+    }
+    out
+}
+
+priv fn is_ascii_ws(cp: u32) -> bool {
+    cp == 32u32 || (cp >= 9u32 && cp <= 13u32)
+}
+
+priv fn is_whitespace(cp: u32) -> bool {
+    is_ascii_ws(cp)
+        || cp == 0x0085u32
+        || cp == 0x00A0u32
+        || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32)
+        || cp == 0x2028u32
+        || cp == 0x2029u32
+        || cp == 0x202Fu32
+        || cp == 0x205Fu32
+        || cp == 0x3000u32
+}
+
+priv fn is_newline(cp: u32) -> bool {
+    cp == 10u32 || cp == 13u32
+}
+
+priv fn is_number(cp: u32) -> bool {
+    (cp >= 48u32 && cp <= 57u32)
+        || (cp >= 0xFF10u32 && cp <= 0xFF19u32)
+        || cp == 0x00B2u32
+        || cp == 0x00B3u32
+        || cp == 0x00B9u32
+        || (cp >= 0x00BCu32 && cp <= 0x00BEu32)
+        || (cp >= 0x0660u32 && cp <= 0x0669u32)
+        || (cp >= 0x06F0u32 && cp <= 0x06F9u32)
+        || (cp >= 0x0966u32 && cp <= 0x096Fu32)
+        || (cp >= 0x2150u32 && cp <= 0x2189u32)
+}
+
+priv fn is_letter(cp: u32) -> bool {
+    if cp < 128u32 {
+        return (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32)
+    }
+    if cp >= 0x4E00u32 && cp <= 0x9FFFu32 {
+        return true
+    }
+    if cp >= 0x00C0u32 && cp <= 0x02AFu32 {
+        return cp != 0x00D7u32 && cp != 0x00F7u32
+    }
+    (cp >= 0x0370u32 && cp <= 0x052Fu32)
+        || (cp >= 0x0531u32 && cp <= 0x0556u32)
+        || (cp >= 0x0561u32 && cp <= 0x0587u32)
+        || (cp >= 0x05D0u32 && cp <= 0x05EAu32)
+        || (cp >= 0x0620u32 && cp <= 0x064Au32)
+        || (cp >= 0x066Eu32 && cp <= 0x06D3u32)
+        || (cp >= 0x0904u32 && cp <= 0x0939u32)
+        || (cp >= 0x1E00u32 && cp <= 0x1FFFu32)
+        || (cp >= 0x3041u32 && cp <= 0x3096u32)
+        || (cp >= 0x30A1u32 && cp <= 0x30FAu32)
+        || (cp >= 0x30FCu32 && cp <= 0x30FFu32)
+        || (cp >= 0x3105u32 && cp <= 0x312Fu32)
+        || (cp >= 0x3400u32 && cp <= 0x4DBFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0xFF21u32 && cp <= 0xFF3Au32)
+        || (cp >= 0xFF41u32 && cp <= 0xFF5Au32)
+        || (cp >= 0xFF66u32 && cp <= 0xFFDCu32)
+        || (cp >= 0x20000u32 && cp <= 0x2FA1Fu32)
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Checks Qwen2/Qwen3 English contraction prefix: (?i:'s|'t|'re|'ve|'m|'ll|'d).
+priv fn match_contraction(bytes: [u8], pos: u64) -> u64 {
+    let n = bytes.len()
+    if pos + 1u64 >= n || bytes[pos] != 39u8 {
+        return 0u64
+    }
+    let b1 = ascii_lower_byte(bytes[pos + 1u64])
+    if b1 == 115u8 || b1 == 116u8 || b1 == 109u8 || b1 == 100u8 {
+        return 2u64
+    }
+    if pos + 2u64 < n {
+        let b2 = ascii_lower_byte(bytes[pos + 2u64])
+        if (b1 == 114u8 && b2 == 101u8)
+            || (b1 == 118u8 && b2 == 101u8)
+            || (b1 == 108u8 && b2 == 108u8)
+        {
+            return 3u64
+        }
+    }
+    0u64
+}
+
+@derive(Copy)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+/// Splits UTF-8 text into byte spans matching the Qwen2/Qwen3 pre-tokenizer regex:
+/// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+pub fn pretokenize_spans(s: str) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    let bytes: [u8] = s
+    let n = s.len()
+    let pos = 0u64
+
+    while pos < n {
+        // Branch 1: English contractions
+        let clen = match_contraction(bytes, pos)
+        if clen > 0u64 {
+            spans.push(Span { start: pos, end: pos + clen })
+            pos = pos + clen
+            continue
+        }
+
+        let d0 = std.text.decode_char(s, pos)
+        let c0: u32 = d0.c
+
+        // Branch 2a: \p{L}+
+        if is_letter(c0) {
+            let cur = pos + d0.len
+            while cur < n {
+                let d = std.text.decode_char(s, cur)
+                if !is_letter(d.c) {
+                    break
+                }
+                cur = cur + d.len
+            }
+            spans.push(Span { start: pos, end: cur })
+            pos = cur
+            continue
+        }
+
+        // Branch 2b: [^\r\n\p{L}\p{N}]\p{L}+
+        if !is_newline(c0) && !is_number(c0) && pos + d0.len < n {
+            let d1 = std.text.decode_char(s, pos + d0.len)
+            if is_letter(d1.c) {
+                let cur = pos + d0.len + d1.len
+                while cur < n {
+                    let d = std.text.decode_char(s, cur)
+                    if !is_letter(d.c) {
+                        break
+                    }
+                    cur = cur + d.len
+                }
+                spans.push(Span { start: pos, end: cur })
+                pos = cur
+                continue
+            }
+        }
+
+        // Branch 3: single \p{N}
+        if is_number(c0) {
+            spans.push(Span { start: pos, end: pos + d0.len })
+            pos = pos + d0.len
+            continue
+        }
+
+        // Branch 4: ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+        let is_punct_start = !is_whitespace(c0) && !is_letter(c0) && !is_number(c0)
+        let is_space_punct = c0 == 32u32 && pos + d0.len < n && {
+            let d1 = std.text.decode_char(s, pos + d0.len)
+            let c1: u32 = d1.c
+            !is_whitespace(c1) && !is_letter(c1) && !is_number(c1)
+        }
+        if is_punct_start || is_space_punct {
+            let cur = if is_space_punct { pos + d0.len } else { pos }
+            while cur < n {
+                let d = std.text.decode_char(s, cur)
+                let c: u32 = d.c
+                if is_whitespace(c) || is_letter(c) || is_number(c) {
+                    break
+                }
+                cur = cur + d.len
+            }
+            while cur < n {
+                let b = bytes[cur]
+                if b != 10u8 && b != 13u8 {
+                    break
+                }
+                cur = cur + 1u64
+            }
+            spans.push(Span { start: pos, end: cur })
+            pos = cur
+            continue
+        }
+
+        // Branches 5, 6, 7: whitespace runs
+        let cur = pos
+        let last_nl_end = 0u64
+        let prev_ws_start = pos
+        let ws_count = 0u64
+        while cur < n {
+            let d = std.text.decode_char(s, cur)
+            let c: u32 = d.c
+            if !is_whitespace(c) {
+                break
+            }
+            prev_ws_start = cur
+            cur = cur + d.len
+            ws_count = ws_count + 1u64
+            if is_newline(c) {
+                last_nl_end = cur
+            }
+        }
+
+        if last_nl_end > pos {
+            // Branch 5: \s*[\r\n]+
+            spans.push(Span { start: pos, end: last_nl_end })
+            pos = last_nl_end
+        } else if cur < n && ws_count > 1u64 {
+            // Branch 6: \s+(?!\S)
+            spans.push(Span { start: pos, end: prev_ws_start })
+            pos = prev_ws_start
+        } else {
+            // Branch 6 (at EOF) or Branch 7: \s+
+            let end_pos = if cur > pos { cur } else { pos + d0.len }
+            spans.push(Span { start: pos, end: end_pos })
+            pos = end_pos
+        }
+    }
+
+    spans
+}

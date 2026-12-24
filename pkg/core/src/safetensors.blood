@@ -1,0 +1,202 @@
+namespace core
+
+pub struct TensorEntry {
+    pub name: str
+    pub dtype: DType
+    pub shape: Vec<i64>
+    pub data_start: u64
+    pub data_end: u64
+}
+
+pub linear struct SafetensorsFile {
+    priv map: std.ReadMap
+    priv data_offset: u64
+    pub tensors: Vec<TensorEntry>
+}
+
+pub fn SafetensorsFile.open(path: str) -> SafetensorsFile needs { std.sys.Fs } fails { EngineError } {
+    let map = try {
+        std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { .. } => fail EngineError.Io { msg: "failed to mmap safetensors: $path" }
+    }
+    errdefer close_map_quiet(move map)
+
+    if map.len() < 8u64 {
+        fail EngineError.InvalidWeights { msg: "safetensors file too short: $path" }
+    }
+    let header_len = map.read_le(0u64, 8u64)
+    if header_len > map.len() - 8u64 {
+        fail EngineError.InvalidWeights { msg: "safetensors header exceeds file length" }
+    }
+    let data_offset = 8u64 + header_len
+
+    let raw = map.view_of()
+    let header_bytes = raw[8u64..data_offset]
+    let tensors = parse_safetensors_header(header_bytes, map.len() - data_offset)?
+
+    SafetensorsFile { map: move map, data_offset, tensors }
+}
+
+pub fn SafetensorsFile.tensor_bytes(f: SafetensorsFile, entry: TensorEntry) -> [u8] from { f } {
+    let raw = f.map.view_of()
+    let lo = f.data_offset + entry.data_start
+    let hi = f.data_offset + entry.data_end
+    raw[lo..hi]
+}
+
+pub fn SafetensorsFile.close(move f: SafetensorsFile) {
+    let SafetensorsFile { map, .. } = move f
+    close_map_quiet(move map)
+}
+
+priv fn close_map_quiet(move m: std.ReadMap) {
+    try {
+        std.ReadMap.close(move m)?
+    } catch {
+        std.os.Errno { .. } => ()
+    }
+}
+
+priv fn parse_safetensors_header(header_bytes: [u8], payload_len: u64) -> Vec<TensorEntry> fails { EngineError } {
+    let entries: Vec<TensorEntry> = []
+    let cur = std.json.Cursor.new(header_bytes)
+    try {
+        while true {
+            let opt = cur.next_field()?
+            let .Some(field) = opt else { break }
+            if field.key_eq("__metadata__") {
+                continue
+            } else {
+                let name = field.key_str()?
+                let entry = parse_tensor_entry(move name, field.value, payload_len)?
+                entries.push(move entry)
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail EngineError.InvalidWeights { msg: "malformed safetensors JSON header" }
+        _ => ?
+    }
+    entries
+}
+
+priv fn parse_tensor_entry(move name: str, obj: std.json.Cursor, payload_len: u64) -> TensorEntry fails { std.json.Bad, EngineError } {
+    let dtype_str = obj.field("dtype")?.as_str()?
+    let dtype = DType.from_safetensors(dtype_str)?
+
+    let shape: Vec<i64> = []
+    let shape_cur = obj.field("shape")?
+    while true {
+        let opt = shape_cur.next_elem()?
+        let .Some(elem) = opt else { break }
+        let d = elem.as_i64()?
+        if d < 0i64 {
+            fail EngineError.InvalidWeights { msg: "negative dimension in tensor $name" }
+        }
+        shape.push(d)
+    }
+
+    let off_cur = obj.field("data_offsets")?
+    let data_start = off_cur.index(0u64)?.as_u64()?
+    let data_end = off_cur.index(1u64)?.as_u64()?
+    if data_end < data_start || data_end > payload_len {
+        fail EngineError.InvalidWeights { msg: "invalid data_offsets for tensor $name" }
+    }
+
+    TensorEntry { name, dtype, shape, data_start, data_end }
+}
+
+pub fn load_config_json(path: str, max_seq_len: u32, use_cuda: bool) -> ModelMeta needs { std.sys.Fs } fails { EngineError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail EngineError.Io { msg: "failed to read config.json: $path" }
+        std.Malformed { .. } => fail EngineError.InvalidConfig { msg: "config.json is not valid UTF-8" }
+    }
+
+    let bytes: [u8] = text
+    let cur = std.json.Cursor.new(bytes)
+    try {
+        let vocab_size = cur.field("vocab_size")?.as_u64()?.to_u32()
+        let hidden_size = cur.field("hidden_size")?.as_u64()?.to_u32()
+        let intermediate_size = cur.field("intermediate_size")?.as_u64()?.to_u32()
+        let num_hidden_layers = cur.field("num_hidden_layers")?.as_u64()?.to_u32()
+        let num_attention_heads = cur.field("num_attention_heads")?.as_u64()?.to_u32()
+        let num_key_value_heads = cur.u64_or("num_key_value_heads", num_attention_heads.to_u64())?.to_u32()
+        if vocab_size == 0u32 || hidden_size == 0u32 || num_hidden_layers == 0u32 {
+            fail EngineError.InvalidConfig { msg: "invalid zero dimension in config.json" }
+        }
+        if num_attention_heads == 0u32 || num_key_value_heads == 0u32 || num_attention_heads % num_key_value_heads != 0u32 {
+            fail EngineError.InvalidConfig { msg: "invalid attention head counts in config.json" }
+        }
+        let default_head_dim = hidden_size.to_u64() / num_attention_heads.to_u64()
+        let head_dim = cur.u64_or("head_dim", default_head_dim)?.to_u32()
+        if head_dim == 0u32 || head_dim % 2u32 != 0u32 {
+            fail EngineError.InvalidConfig { msg: "head_dim must be a positive even number" }
+        }
+        let rms_norm_eps = cur.f64_or("rms_norm_eps", 1e-6)?.to_f32()
+        let rope_theta = cur.f64_or("rope_theta", 1000000.0)?.to_f32()
+        let tie_emb = cur.bool_or("tie_word_embeddings", false)?
+        let eos_token_ids: Vec<u32> = [cur.u64_or("eos_token_id", 151645u64)?.to_u32()]
+        let bos_token_id = cur.u64_or("bos_token_id", 151643u64)?.to_u32()
+
+        let cfg = ModelConfig {
+            vocab_size,
+            hidden_size,
+            intermediate_size,
+            num_hidden_layers,
+            num_attention_heads,
+            num_key_value_heads,
+            head_dim,
+            max_seq_len,
+            rms_norm_eps,
+            rope_theta,
+            tie_word_embeddings: if tie_emb { 1u8 } else { 0u8 },
+            use_cuda: if use_cuda { 1u8 } else { 0u8 },
+            _pad: 0u16,
+        }
+        ModelMeta { config: cfg, eos_token_ids, bos_token_id }
+    } catch {
+        std.json.Bad { .. } => fail EngineError.InvalidConfig { msg: "malformed config.json: $path" }
+        _ => ?
+    }
+}
+
+/// Appends any additional `eos_token_id` entries from `generation_config.json` (int or array).
+pub fn merge_generation_config(path: str, mut meta: ModelMeta) needs { std.sys.Fs } fails { EngineError } {
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists {
+        return
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail EngineError.Io { msg: "failed to read generation_config.json: $path" }
+        std.Malformed { .. } => fail EngineError.InvalidConfig { msg: "generation_config.json is not valid UTF-8" }
+    }
+    let bytes: [u8] = text
+    let cur = std.json.Cursor.new(bytes)
+    try {
+        if cur.get_field("eos_token_id")? is .Some(eos_cur) {
+            let kind = eos_cur.kind()?
+            if kind is .Array {
+                let arr = eos_cur
+                while true {
+                    let opt = arr.next_elem()?
+                    let .Some(item) = opt else { break }
+                    let id = item.as_u64()?.to_u32()
+                    if !meta.is_eos(id) {
+                        meta.eos_token_ids.push(id)
+                    }
+                }
+            } else if kind is .Number {
+                let id = eos_cur.as_u64()?.to_u32()
+                if !meta.is_eos(id) {
+                    meta.eos_token_ids.push(id)
+                }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail EngineError.InvalidConfig { msg: "malformed generation_config.json: $path" }
+    }
+}

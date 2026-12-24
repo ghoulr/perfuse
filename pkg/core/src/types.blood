@@ -1,0 +1,86 @@
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum DType {
+    Bf16
+    F16
+    F32
+}
+
+pub fn DType.code(d: DType) -> u32 {
+    match d {
+        .Bf16 => 0u32
+        .F16 => 1u32
+        .F32 => 2u32
+    }
+}
+
+pub fn DType.from_safetensors(name: str) -> DType fails { EngineError } {
+    if name == "BF16" {
+        .Bf16
+    } else if name == "F16" {
+        .F16
+    } else if name == "F32" {
+        .F32
+    } else {
+        fail EngineError.InvalidWeights { msg: "unsupported safetensors dtype: $name" }
+    }
+}
+
+@derive(Show)
+pub enum EngineError {
+    Backend { msg: str }
+    InvalidConfig { msg: str }
+    InvalidWeights { msg: str }
+    Io { msg: str }
+}
+
+@repr(C) @derive(Copy)
+pub struct ModelConfig {
+    pub vocab_size: u32
+    pub hidden_size: u32
+    pub intermediate_size: u32
+    pub num_hidden_layers: u32
+    pub num_attention_heads: u32
+    pub num_key_value_heads: u32
+    pub head_dim: u32
+    pub max_seq_len: u32
+    pub rms_norm_eps: f32
+    pub rope_theta: f32
+    pub tie_word_embeddings: u8
+    pub use_cuda: u8
+    pub _pad: u16
+}
+
+@repr(C) @derive(Copy)
+pub struct SamplingParams {
+    pub temperature: f32 = 0.0f32
+    pub top_p: f32 = 1.0f32
+    pub top_k: u32 = 0u32
+    pub seed: u32 = 0u32
+}
+
+pub fn SamplingParams.greedy() -> SamplingParams {
+    SamplingParams { temperature: 0.0f32, top_p: 1.0f32, top_k: 0u32, seed: 0u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FinishReason {
+    Stop
+    Length
+}
+
+pub struct ModelMeta {
+    pub config: ModelConfig
+    pub eos_token_ids: Vec<u32>
+    pub bos_token_id: u32
+}
+
+pub fn ModelMeta.is_eos(m: ModelMeta, token_id: u32) -> bool {
+    for id in m.eos_token_ids {
+        if id == token_id {
+            return true
+        }
+    }
+    false
+}

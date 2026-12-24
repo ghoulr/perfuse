@@ -1,0 +1,82 @@
+namespace backend_torch
+
+extern service TorchFfi {
+    fn last_error(mut out_buf: [u8]) -> u64 = "perfuse_torch_last_error"
+    fn create(cfg: core.ModelConfig, mut out_handle: u64) -> i32 = "perfuse_torch_create"
+    fn load_weight(
+        handle: u64,
+        name: [u8],
+        dtype_code: u32,
+        shape: [i64],
+        data: [u8],
+    ) -> i32 = "perfuse_torch_load_weight"
+    fn finalize(handle: u64) -> i32 = "perfuse_torch_finalize"
+    fn reset_kv(handle: u64) -> i32 = "perfuse_torch_reset_kv"
+    fn step(
+        handle: u64,
+        token_ids: [u32],
+        pos_offset: u32,
+        sampling: core.SamplingParams,
+        mut out_next_token: u32,
+    ) -> i32 = "perfuse_torch_step"
+    fn destroy(handle: u64) = "perfuse_torch_destroy"
+}
+
+priv fn fetch_last_error() -> str needs { TorchFfi } {
+    let buf: Vec<u8> = Vec.with_capacity(512u64)
+    for _ in 0u64..512u64 {
+        buf.push(0u8)
+    }
+    let n = TorchFfi.last_error(mut buf.items.slice_mut(0u64, 512u64))
+    let clamped = std.num.min(n, 512u64)
+    try {
+        std.text.from_utf8_slice(buf.view_of()[0u64..clamped])?
+    } catch {
+        std.Malformed { .. } => "torch backend error (non-utf8 message)"
+    }
+}
+
+pub layer Live: core.ModelRunner needs { TorchFfi } {
+    fn init_model(cfg: core.ModelConfig) -> u64 fails { core.EngineError } {
+        let handle = 0u64
+        let rc = TorchFfi.create(cfg, mut handle)
+        if rc != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+        handle
+    }
+
+    fn load_weight(handle: u64, name: [u8], dtype: core.DType, shape: [i64], data: [u8]) fails { core.EngineError } {
+        let rc = TorchFfi.load_weight(handle, name, dtype.code(), shape, data)
+        if rc != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+    }
+
+    fn finalize_model(handle: u64) fails { core.EngineError } {
+        let rc = TorchFfi.finalize(handle)
+        if rc != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+    }
+
+    fn reset_kv(handle: u64) fails { core.EngineError } {
+        let rc = TorchFfi.reset_kv(handle)
+        if rc != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+    }
+
+    fn step(handle: u64, token_ids: [u32], pos_offset: u32, sampling: core.SamplingParams) -> u32 fails { core.EngineError } {
+        let next_tok = 0u32
+        let rc = TorchFfi.step(handle, token_ids, pos_offset, sampling, mut next_tok)
+        if rc != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+        next_tok
+    }
+
+    fn destroy_model(handle: u64) {
+        TorchFfi.destroy(handle)
+    }
+}

@@ -1,0 +1,103 @@
+namespace core
+
+priv layer FakeRunner: ModelRunner {
+    fn init_model(cfg: ModelConfig) -> u64 fails { EngineError } {
+        if cfg.vocab_size == 0u32 {
+            fail EngineError.InvalidConfig { msg: "empty vocab" }
+        }
+        42u64
+    }
+
+    fn load_weight(handle: u64, name: [u8], dtype: DType, shape: [i64], data: [u8]) fails { EngineError } {
+        let _ = (handle, name, dtype, shape, data)
+    }
+
+    fn finalize_model(handle: u64) fails { EngineError } {
+        let _ = handle
+    }
+
+    fn reset_kv(handle: u64) fails { EngineError } {
+        let _ = handle
+    }
+
+    fn step(handle: u64, token_ids: [u32], pos_offset: u32, sampling: SamplingParams) -> u32 fails { EngineError } {
+        let _ = (handle, sampling)
+        if pos_offset == 0u32 {
+            token_ids[token_ids.len() - 1u64] + 1u32
+        } else if pos_offset >= 5u32 {
+            999u32
+        } else {
+            token_ids[0] + 1u32
+        }
+    }
+
+    fn destroy_model(handle: u64) {
+        let _ = handle
+    }
+}
+
+test "generate stops at eos with linear cleanup" {
+    provide { FakeRunner } {
+        let cfg = ModelConfig {
+            vocab_size: 1000u32,
+            hidden_size: 64u32,
+            intermediate_size: 128u32,
+            num_hidden_layers: 1u32,
+            num_attention_heads: 2u32,
+            num_key_value_heads: 2u32,
+            head_dim: 32u32,
+            max_seq_len: 64u32,
+            rms_norm_eps: 1e-6f32,
+            rope_theta: 1000000.0f32,
+            tie_word_embeddings: 1u8,
+            use_cuda: 0u8,
+            _pad: 0u16,
+        }
+        let handle = ModelRunner.init_model(cfg)?
+        let model = LoadedModel {
+            handle,
+            meta: ModelMeta { config: cfg, eos_token_ids: [999u32, 998u32], bos_token_id: 1u32 },
+        }
+        defer LoadedModel.close(move model)
+
+        let prompt: Vec<u32> = [10u32, 20u32, 30u32]
+        let res = model.generate(prompt.view_of(), 10u32, SamplingParams.greedy())?
+        assert res.finish_reason == .Stop
+        assert res.tokens.len() == 4u64
+        assert res.tokens[0] == 31u32
+        assert res.tokens[1] == 32u32
+        assert res.tokens[2] == 33u32
+        assert res.tokens[3] == 999u32
+    }
+}
+
+test "generate stops cleanly at max_seq_len without error" {
+    provide { FakeRunner } {
+        let cfg = ModelConfig {
+            vocab_size: 1000u32,
+            hidden_size: 64u32,
+            intermediate_size: 128u32,
+            num_hidden_layers: 1u32,
+            num_attention_heads: 2u32,
+            num_key_value_heads: 2u32,
+            head_dim: 32u32,
+            max_seq_len: 3u32,
+            rms_norm_eps: 1e-6f32,
+            rope_theta: 1000000.0f32,
+            tie_word_embeddings: 1u8,
+            use_cuda: 0u8,
+            _pad: 0u16,
+        }
+        let handle = ModelRunner.init_model(cfg)?
+        let model = LoadedModel {
+            handle,
+            meta: ModelMeta { config: cfg, eos_token_ids: [999u32], bos_token_id: 1u32 },
+        }
+        defer LoadedModel.close(move model)
+
+        let prompt: Vec<u32> = [10u32, 20u32]
+        let res = model.generate(prompt.view_of(), 10u32, SamplingParams.greedy())?
+        assert res.finish_reason == .Length
+        assert res.tokens.len() == 2u64
+    }
+}

@@ -1,0 +1,115 @@
+namespace core
+
+pub service ModelRunner {
+    fn init_model(cfg: ModelConfig) -> u64 fails { EngineError }
+    fn load_weight(handle: u64, name: [u8], dtype: DType, shape: [i64], data: [u8]) fails { EngineError }
+    fn finalize_model(handle: u64) fails { EngineError }
+    fn reset_kv(handle: u64) fails { EngineError }
+    fn step(handle: u64, token_ids: [u32], pos_offset: u32, sampling: SamplingParams) -> u32 fails { EngineError }
+    fn destroy_model(handle: u64)
+}
+
+pub linear struct LoadedModel {
+    priv handle: u64
+    pub meta: ModelMeta
+}
+
+pub fn LoadedModel.from_dir(model_dir: str, max_seq_len: u32, use_cuda: bool) -> LoadedModel needs { std.sys.Fs, ModelRunner } fails { EngineError } {
+    let config_path = std.path.join(model_dir, "config.json")
+    let gen_config_path = std.path.join(model_dir, "generation_config.json")
+    let weights_path = std.path.join(model_dir, "model.safetensors")
+
+    let meta = load_config_json(config_path, max_seq_len, use_cuda)?
+    merge_generation_config(gen_config_path, mut meta)?
+    let handle = ModelRunner.init_model(meta.config)?
+    errdefer ModelRunner.destroy_model(handle)
+
+    let sf = SafetensorsFile.open(weights_path)?
+    defer SafetensorsFile.close(move sf)
+
+    for entry in sf.tensors {
+        let name_bytes: [u8] = entry.name
+        let data = sf.tensor_bytes(entry)
+        ModelRunner.load_weight(handle, name_bytes, entry.dtype, entry.shape.view_of(), data)?
+    }
+
+    ModelRunner.finalize_model(handle)?
+    LoadedModel { handle, meta }
+}
+
+pub fn LoadedModel.reset_kv(m: LoadedModel) needs { ModelRunner } fails { EngineError } {
+    ModelRunner.reset_kv(m.handle)?
+}
+
+pub fn LoadedModel.step(
+    m: LoadedModel,
+    token_ids: [u32],
+    pos_offset: u32,
+    sampling: SamplingParams,
+) -> u32 needs { ModelRunner } fails { EngineError } {
+    ModelRunner.step(m.handle, token_ids, pos_offset, sampling)?
+}
+
+/// Validates prompt fits within max_seq_len before any prefill work begins.
+pub fn LoadedModel.validate_prompt(m: LoadedModel, prompt_ids: [u32]) fails { EngineError } {
+    if prompt_ids.len() == 0u64 {
+        fail EngineError.InvalidConfig { msg: "prompt must not be empty" }
+    }
+    if prompt_ids.len() > m.meta.config.max_seq_len.to_u64() {
+        fail EngineError.InvalidConfig {
+            msg: "prompt length ${prompt_ids.len()} exceeds max_seq_len ${m.meta.config.max_seq_len}"
+        }
+    }
+}
+
+pub struct GenerateResult {
+    pub tokens: Vec<u32>
+    pub finish_reason: FinishReason
+}
+
+pub fn LoadedModel.generate(
+    m: LoadedModel,
+    prompt_ids: [u32],
+    max_new_tokens: u32,
+    sampling: SamplingParams,
+) -> GenerateResult needs { ModelRunner } fails { EngineError } {
+    m.validate_prompt(prompt_ids)?
+    if max_new_tokens == 0u32 {
+        return GenerateResult { tokens: [], finish_reason: .Length }
+    }
+
+    let max_seq = m.meta.config.max_seq_len.to_u64()
+    let avail = max_seq - prompt_ids.len() + 1u64
+    let limit = std.num.min(max_new_tokens.to_u64(), avail)
+
+    m.reset_kv()?
+
+    let generated: Vec<u32> = Vec.with_capacity(limit)
+    let next_tok = m.step(prompt_ids, 0u32, sampling)?
+    generated.push(next_tok)
+
+    if m.meta.is_eos(next_tok) {
+        return GenerateResult { tokens: generated, finish_reason: .Stop }
+    }
+
+    let pos = prompt_ids.len()
+    let one: Vec<u32> = [next_tok]
+    for _ in 1u64..limit {
+        if pos >= max_seq {
+            return GenerateResult { tokens: generated, finish_reason: .Length }
+        }
+        one[0] = next_tok
+        next_tok = m.step(one.view_of(), pos.to_u32(), sampling)?
+        generated.push(next_tok)
+        pos = pos + 1u64
+        if m.meta.is_eos(next_tok) {
+            return GenerateResult { tokens: generated, finish_reason: .Stop }
+        }
+    }
+    GenerateResult { tokens: generated, finish_reason: .Length }
+}
+
+pub fn LoadedModel.close(move m: LoadedModel) needs { ModelRunner } {
+    let LoadedModel { handle, .. } = move m
+    ModelRunner.destroy_model(handle)
+}

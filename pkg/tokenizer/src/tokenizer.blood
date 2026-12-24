@@ -1,0 +1,464 @@
+namespace tokenizer
+
+@derive(Copy)
+priv struct MergeRule {
+    rank: u32
+    merged_id: u32
+}
+
+pub struct AddedToken {
+    pub id: u32
+    pub content: str
+    pub special: bool
+}
+
+pub struct Tokenizer {
+    priv id_to_bytes: Vec<Vec<u8>>
+    priv is_special: Vec<bool>
+    priv byte_to_id: Vec<u32>
+    priv merges: Map<u64, MergeRule>
+    priv added_tokens: Vec<AddedToken>
+}
+
+priv fn pack_pair(a: u32, b: u32) -> u64 {
+    (a.to_u64() << 32u64) | b.to_u64()
+}
+
+pub fn Tokenizer.from_file(path: str) -> Tokenizer needs { std.sys.Fs } fails { core.EngineError } {
+    let map = try {
+        std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { .. } => fail core.EngineError.Io { msg: "failed to mmap tokenizer.json: $path" }
+    }
+    defer close_map_quiet(move map)
+    Tokenizer.from_json_bytes(map.view_of())?
+}
+
+priv fn close_map_quiet(move m: std.ReadMap) {
+    try {
+        std.ReadMap.close(move m)?
+    } catch {
+        std.os.Errno { .. } => ()
+    }
+}
+
+pub fn Tokenizer.from_json_bytes(raw: [u8]) -> Tokenizer fails { core.EngineError } {
+    let root = std.json.Cursor.new(raw)
+
+    let added_tokens: Vec<AddedToken> = []
+    let max_id = 0u64
+
+    // 1. Parse added_tokens
+    try {
+        if root.get_field("added_tokens")? is .Some(arr_cur) {
+            let cur = arr_cur
+            while true {
+                let opt = cur.next_elem()?
+                let .Some(item) = opt else { break }
+                let id = item.field("id")?.as_u64()?
+                let content = item.field("content")?.as_str()?
+                let special = item.bool_or("special", false)?
+                if id > max_id {
+                    max_id = id
+                }
+                added_tokens.push(AddedToken { id: id.to_u32(), content, special })
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail core.EngineError.InvalidConfig { msg: "malformed added_tokens in tokenizer.json" }
+    }
+
+    // Sort added_tokens longest-first for greedy longest matching.
+    added_tokens.sort_by { a, b => b.content.len().cmp(a.content.len()) }
+
+    // 2. Parse model.vocab
+    let bytes_to_id: Map<Vec<u8>, u32> = Map.new()
+    let vocab_entries: Vec<(u32, Vec<u8>)> = []
+    let byte_to_id: Vec<u32> = Vec.with_capacity(256u64)
+    for _ in 0u64..256u64 {
+        byte_to_id.push(0u32)
+    }
+    let byte_seen: Vec<bool> = Vec.with_capacity(256u64)
+    for _ in 0u64..256u64 {
+        byte_seen.push(false)
+    }
+
+    let model_cur = try {
+        root.field("model")?
+    } catch {
+        std.json.Bad { .. } => fail core.EngineError.InvalidConfig { msg: "missing model in tokenizer.json" }
+    }
+
+    try {
+        let vocab_cur = model_cur.field("vocab")?
+        while true {
+            let opt = vocab_cur.next_field()?
+            let .Some(field) = opt else { break }
+            let token_str = field.key_str()?
+            let id = field.value.as_u64()?
+            if id > max_id {
+                max_id = id
+            }
+            let raw_bytes = decode_byte_level_token(token_str)?
+            if raw_bytes.len() == 1u64 {
+                let b_idx = raw_bytes[0].to_u64()
+                byte_to_id[b_idx] = id.to_u32()
+                byte_seen[b_idx] = true
+            }
+            bytes_to_id.insert(raw_bytes.clone(), id.to_u32())
+            vocab_entries.push((id.to_u32(), move raw_bytes))
+        }
+    } catch {
+        std.json.Bad { .. } => fail core.EngineError.InvalidConfig { msg: "malformed model.vocab in tokenizer.json" }
+        _ => ?
+    }
+
+    for b in 0u64..256u64 {
+        if !byte_seen[b] {
+            fail core.EngineError.InvalidConfig { msg: "ByteLevel vocab missing single byte $b" }
+        }
+    }
+
+    // 3. Build direct O(1) id -> bytes and id -> is_special tables
+    let table_len = max_id + 1u64
+    let id_to_bytes: Vec<Vec<u8>> = Vec.with_capacity(table_len)
+    let is_special: Vec<bool> = Vec.with_capacity(table_len)
+    for _ in 0u64..table_len {
+        id_to_bytes.push([])
+        is_special.push(false)
+    }
+    for entry in move vocab_entries {
+        let (id, bs) = move entry
+        id_to_bytes[id.to_u64()] = move bs
+    }
+    for tok in added_tokens {
+        let idx = tok.id.to_u64()
+        id_to_bytes[idx] = std.bytes.of_str(tok.content)
+        is_special[idx] = tok.special
+    }
+
+    // 4. Parse model.merges (supports both ["a", "b"] and "a b" formats)
+    let merges: Map<u64, MergeRule> = Map.new()
+    try {
+        let merges_cur = model_cur.field("merges")?
+        let rank = 0u32
+        let scratch: Vec<u8> = []
+        while true {
+            let opt = merges_cur.next_elem()?
+            let .Some(elem) = opt else { break }
+            let kind = elem.kind()?
+            let left_str = ""
+            let right_str = ""
+            if kind is .Array {
+                left_str = elem.index(0u64)?.as_str()?
+                right_str = elem.index(1u64)?.as_str()?
+            } else {
+                let line = elem.as_str()?
+                let sp = try {
+                    line.find(" ")?
+                } catch {
+                    NotFound => fail core.EngineError.InvalidConfig { msg: "malformed merge string: $line" }
+                }
+                left_str = line[0u64..sp].clone()
+                right_str = line[sp + 1u64..line.len()].clone()
+            }
+            let left_bytes = decode_byte_level_token(left_str)?
+            let right_bytes = decode_byte_level_token(right_str)?
+
+            scratch.clear()
+            for b in left_bytes {
+                scratch.push(b)
+            }
+            for b in right_bytes {
+                scratch.push(b)
+            }
+
+            let left_id_opt = bytes_to_id.get_view(left_bytes)
+            let right_id_opt = bytes_to_id.get_view(right_bytes)
+            let merged_id_opt = bytes_to_id.get_view(scratch)
+            if left_id_opt is .Some(lid) && right_id_opt is .Some(rid) && merged_id_opt is .Some(mid) {
+                merges.insert(pack_pair(lid, rid), MergeRule { rank, merged_id: mid.to_owned() })
+            } else {
+                fail core.EngineError.InvalidConfig { msg: "invalid BPE merge rule at rank $rank" }
+            }
+            rank = rank + 1u32
+        }
+    } catch {
+        std.json.Bad { .. } => fail core.EngineError.InvalidConfig { msg: "malformed model.merges in tokenizer.json" }
+        _ => ?
+    }
+
+    Tokenizer { id_to_bytes, is_special, byte_to_id, merges, added_tokens }
+}
+
+pub fn Tokenizer.vocab_size(t: Tokenizer) -> u64 {
+    t.id_to_bytes.len()
+}
+
+priv fn match_added_at(t: Tokenizer, bytes: [u8], pos: u64) -> Option<(u32, u64)> {
+    let rem = bytes.len() - pos
+    for tok in t.added_tokens {
+        let tb: [u8] = tok.content
+        let tlen = tb.len()
+        if tlen == 0u64 || tlen > rem {
+            continue
+        }
+        if bytes[pos] != tb[0] {
+            continue
+        }
+        let matched = true
+        for k in 1u64..tlen {
+            if bytes[pos + k] != tb[k] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return .Some((tok.id, tlen))
+        }
+    }
+    .None
+}
+
+priv fn bpe_encode_piece(t: Tokenizer, piece: [u8], mut out: Vec<u32>) {
+    let n = piece.len()
+    if n == 0u64 {
+        return
+    }
+    let work: Vec<u32> = Vec.with_capacity(n)
+    for b in piece {
+        work.push(t.byte_to_id[b.to_u64()])
+    }
+
+    while work.len() >= 2u64 {
+        let best_rank = 0xFFFFFFFFu32
+        let best_idx = 0u64
+        let best_merged = 0u32
+        let found = false
+
+        let pairs = work.len() - 1u64
+        for i in 0u64..pairs {
+            let key = pack_pair(work[i], work[i + 1u64])
+            if t.merges.get_view(key) is .Some(rule) {
+                if !found || rule.rank < best_rank {
+                    best_rank = rule.rank
+                    best_idx = i
+                    best_merged = rule.merged_id
+                    found = true
+                }
+            }
+        }
+
+        if !found {
+            break
+        }
+
+        // Merge all non-overlapping occurrences of the best pair in one pass.
+        let target_l = work[best_idx]
+        let target_r = work[best_idx + 1u64]
+        let write = 0u64
+        let read = 0u64
+        let wlen = work.len()
+        while read < wlen {
+            if read + 1u64 < wlen && work[read] == target_l && work[read + 1u64] == target_r {
+                work[write] = best_merged
+                write = write + 1u64
+                read = read + 2u64
+            } else {
+                work[write] = work[read]
+                write = write + 1u64
+                read = read + 1u64
+            }
+        }
+        work.truncate(write)
+    }
+
+    for id in work {
+        out.push(id)
+    }
+}
+
+priv fn encode_plain_segment(t: Tokenizer, seg: str, mut out: Vec<u32>) {
+    if seg.is_empty() {
+        return
+    }
+    let spans = pretokenize_spans(seg)
+    let bytes: [u8] = seg
+    for sp in spans {
+        bpe_encode_piece(t, bytes[sp.start..sp.end], mut out)
+    }
+}
+
+/// Encodes text into token IDs, matching added/special tokens verbatim before pre-tokenization.
+pub fn Tokenizer.encode(t: Tokenizer, text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let seg_start = 0u64
+    let pos = 0u64
+
+    while pos < n {
+        if match_added_at(t, bytes, pos) is .Some((tok_id, tok_len)) {
+            if pos > seg_start {
+                encode_plain_segment(t, text[seg_start..pos], mut out)
+            }
+            out.push(tok_id)
+            pos = pos + tok_len
+            seg_start = pos
+        } else {
+            pos = pos + 1u64
+        }
+    }
+
+    if seg_start < n {
+        if seg_start == 0u64 {
+            encode_plain_segment(t, text, mut out)
+        } else {
+            encode_plain_segment(t, text[seg_start..n], mut out)
+        }
+    }
+    out
+}
+
+pub fn Tokenizer.decode(t: Tokenizer, ids: [u32], skip_special: bool) -> str {
+    let buf = std.bytes.Bytes.new()
+    for id in ids {
+        let idx = id.to_u64()
+        if idx < t.id_to_bytes.len() {
+            if skip_special && t.is_special[idx] {
+                continue
+            }
+            buf.push_bytes(t.id_to_bytes[idx].view_of())
+        }
+    }
+    let b = std.text.Builder.new()
+    b.push_utf8_lossy(buf.view_of())
+    b.finish()
+}
+
+/// Incremental UTF-8 stream decoder that buffers incomplete multi-byte characters across tokens.
+pub struct StreamDecoder {
+    priv pending: std.bytes.Bytes
+    priv skip_special: bool
+}
+
+pub fn StreamDecoder.new(skip_special: bool) -> StreamDecoder {
+    StreamDecoder { pending: std.bytes.Bytes.new(), skip_special }
+}
+
+priv fn utf8_expected_len(lead: u8) -> u64 {
+    if lead < 0x80u8 {
+        1u64
+    } else if lead >= 0xC2u8 && lead <= 0xDFu8 {
+        2u64
+    } else if lead >= 0xE0u8 && lead <= 0xEFu8 {
+        3u64
+    } else if lead >= 0xF0u8 && lead <= 0xF4u8 {
+        4u64
+    } else {
+        0u64
+    }
+}
+
+/// Finds how many leading bytes of `bs` are complete (valid or definitively invalid) UTF-8,
+/// stopping before an incomplete trailing multi-byte sequence so it can wait for the next token.
+priv fn complete_utf8_prefix(bs: [u8]) -> u64 {
+    let n = bs.len()
+    let i = 0u64
+    while i < n {
+        let need = utf8_expected_len(bs[i])
+        if need == 0u64 {
+            // Invalid lead byte: emit now (lossy) rather than blocking forever.
+            i = i + 1u64
+            continue
+        }
+        if i + need > n {
+            // Verify the partial continuation bytes seen so far are valid 10xxxxxx.
+            let partial_ok = true
+            for k in 1u64..(n - i) {
+                if (bs[i + k] & 0xC0u8) != 0x80u8 {
+                    partial_ok = false
+                    break
+                }
+            }
+            if partial_ok {
+                return i
+            } else {
+                i = i + 1u64
+                continue
+            }
+        }
+        // Check continuation bytes for a full sequence.
+        let ok = true
+        for k in 1u64..need {
+            if (bs[i + k] & 0xC0u8) != 0x80u8 {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            i = i + need
+        } else {
+            i = i + 1u64
+        }
+    }
+    n
+}
+
+pub fn StreamDecoder.push(mut d: StreamDecoder, t: Tokenizer, id: u32) -> str {
+    let idx = id.to_u64()
+    if idx < t.id_to_bytes.len() {
+        if !(d.skip_special && t.is_special[idx]) {
+            d.pending.push_bytes(t.id_to_bytes[idx].view_of())
+        }
+    }
+    let raw = d.pending.view_of()
+    let emit_len = complete_utf8_prefix(raw)
+    if emit_len == 0u64 {
+        return ""
+    }
+    let out = std.text.Builder.new()
+    out.push_utf8_lossy(raw[0u64..emit_len])
+
+    let rem_len = raw.len() - emit_len
+    if rem_len == 0u64 {
+        d.pending.clear()
+    } else {
+        let next = std.bytes.Bytes.with_capacity(8u64)
+        next.push_bytes(raw[emit_len..raw.len()])
+        d.pending = move next
+    }
+    out.finish()
+}
+
+pub fn StreamDecoder.flush(mut d: StreamDecoder) -> str {
+    if d.pending.is_empty() {
+        return ""
+    }
+    let out = std.text.Builder.new()
+    out.push_utf8_lossy(d.pending.view_of())
+    d.pending.clear()
+    out.finish()
+}
+
+pub struct ChatMessage {
+    pub role: str
+    pub content: str
+}
+
+/// Formats messages with the Qwen3 ChatML template.
+pub fn format_chat_qwen3(messages: [ChatMessage], enable_thinking: bool) -> str {
+    let b = std.text.Builder.new()
+    for msg in messages {
+        b.push_str("<|im_start|>")
+        b.push_str(msg.role)
+        b.push_str("\n")
+        b.push_str(msg.content)
+        b.push_str("<|im_end|>\n")
+    }
+    b.push_str("<|im_start|>assistant\n")
+    if !enable_thinking {
+        b.push_str("<think>\n\n</think>\n\n")
+    }
+    b.finish()
+}

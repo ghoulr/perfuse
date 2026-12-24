@@ -1,0 +1,14 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+*.so
+*.a
+build/
+pkg/*/csrc/build/
+.venv/
+/perfuse

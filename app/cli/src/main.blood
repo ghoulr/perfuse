@@ -1,0 +1,254 @@
+namespace cli
+
+priv enum InputMode {
+    Prompt { text: str, raw: bool, enable_thinking: bool }
+    TokenIds { ids: Vec<u32> }
+    EncodeOnly { text: str }
+}
+
+priv struct CliArgs {
+    model_dir: str
+    mode: InputMode
+    max_new_tokens: u32
+    max_seq_len: u32
+    use_cuda: bool
+}
+
+priv fn parse_token_ids(csv: str) -> Vec<u32> fails { core.EngineError } {
+    let ids: Vec<u32> = []
+    for part in csv.split(",") {
+        let trimmed = part.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let n = try {
+            std.num.parse_u64(trimmed)?
+        } catch {
+            std.Malformed { .. } => fail core.EngineError.InvalidConfig { msg: "invalid token id: $trimmed" }
+            std.Overflow { .. } => fail core.EngineError.InvalidConfig { msg: "token id overflow: $trimmed" }
+        }
+        if n > 0xFFFFFFFFu64 {
+            fail core.EngineError.InvalidConfig { msg: "token id exceeds u32: $trimmed" }
+        }
+        ids.push(n.to_u32())
+    }
+    ids
+}
+
+priv fn parse_u32_flag(val: str, flag: str) -> u32 fails { core.EngineError } {
+    let v = try {
+        std.num.parse_u64(val)?
+    } catch {
+        std.Malformed { .. } => fail core.EngineError.InvalidConfig { msg: "invalid $flag" }
+        std.Overflow { .. } => fail core.EngineError.InvalidConfig { msg: "overflow $flag" }
+    }
+    if v > 0xFFFFFFFFu64 {
+        fail core.EngineError.InvalidConfig { msg: "$flag exceeds u32" }
+    }
+    v.to_u32()
+}
+
+priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
+    let model_dir = ""
+    let prompt_text = ""
+    let has_prompt = false
+    let ids_csv = ""
+    let has_ids = false
+    let encode_text = ""
+    let has_encode = false
+    let raw = false
+    let enable_thinking = false
+    let max_new_tokens = 128u32
+    let max_seq_len = 2048u32
+    let use_cuda = true
+
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--model" && i + 1u64 < args.len() {
+            model_dir = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if arg == "--prompt" && i + 1u64 < args.len() {
+            prompt_text = args[i + 1u64].clone()
+            has_prompt = true
+            i = i + 2u64
+        } else if arg == "--ids" && i + 1u64 < args.len() {
+            ids_csv = args[i + 1u64].clone()
+            has_ids = true
+            i = i + 2u64
+        } else if arg == "--encode" && i + 1u64 < args.len() {
+            encode_text = args[i + 1u64].clone()
+            has_encode = true
+            i = i + 2u64
+        } else if arg == "--max-tokens" && i + 1u64 < args.len() {
+            max_new_tokens = parse_u32_flag(args[i + 1u64], "--max-tokens")?
+            i = i + 2u64
+        } else if arg == "--max-seq-len" && i + 1u64 < args.len() {
+            max_seq_len = parse_u32_flag(args[i + 1u64], "--max-seq-len")?
+            i = i + 2u64
+        } else if arg == "--raw" {
+            raw = true
+            i = i + 1u64
+        } else if arg == "--think" {
+            enable_thinking = true
+            i = i + 1u64
+        } else if arg == "--cpu" {
+            use_cuda = false
+            i = i + 1u64
+        } else {
+            fail core.EngineError.InvalidConfig { msg: "unknown argument: $arg" }
+        }
+    }
+
+    if model_dir.is_empty() {
+        fail core.EngineError.InvalidConfig { msg: "missing required --model <dir>" }
+    }
+
+    let mode = if has_encode {
+        InputMode.EncodeOnly { text: encode_text }
+    } else if has_prompt {
+        InputMode.Prompt { text: prompt_text, raw, enable_thinking }
+    } else if has_ids {
+        InputMode.TokenIds { ids: parse_token_ids(ids_csv)? }
+    } else {
+        fail core.EngineError.InvalidConfig { msg: "provide --prompt <text>, --ids <csv>, or --encode <text>" }
+    }
+
+    CliArgs { model_dir, mode, max_new_tokens, max_seq_len, use_cuda }
+}
+
+priv fn format_ids(ids: [u32]) -> str {
+    let out = ""
+    for i in 0u64..ids.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        std.text.push_u64(mut out, ids[i].to_u64())
+    }
+    out
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } fails { core.EngineError } {
+    if s.is_empty() {
+        return
+    }
+    try {
+        std.sys.Stdio.write_out(s)?
+    } catch {
+        std.sys.IoError { .. } => fail core.EngineError.Io { msg: "failed to write stdout" }
+    }
+}
+
+priv fn run_stream_prompt(
+    model: core.LoadedModel,
+    tok: tokenizer.Tokenizer,
+    prompt_ids: [u32],
+    max_new_tokens: u32,
+) needs { std.sys.Stdio, core.ModelRunner } fails { core.EngineError } {
+    model.validate_prompt(prompt_ids)?
+    if max_new_tokens == 0u32 {
+        return
+    }
+
+    let max_seq = model.meta.config.max_seq_len.to_u64()
+    let avail = max_seq - prompt_ids.len() + 1u64
+    let limit = std.num.min(max_new_tokens.to_u64(), avail)
+
+    let sampling = core.SamplingParams.greedy()
+    let t_start = std.perf.now_ns()
+    model.reset_kv()?
+
+    let decoder = tokenizer.StreamDecoder.new(true)
+    let next_tok = model.step(prompt_ids, 0u32, sampling)?
+    let ttft_ms = (std.perf.now_ns() - t_start) / 1000000u64
+
+    let count = 1u64
+    if !model.meta.is_eos(next_tok) {
+        write_stdout(decoder.push(tok, next_tok))?
+        let pos = prompt_ids.len()
+        let one: Vec<u32> = [next_tok]
+        for _ in 1u64..limit {
+            if pos >= max_seq {
+                break
+            }
+            one[0] = next_tok
+            next_tok = model.step(one.view_of(), pos.to_u32(), sampling)?
+            count = count + 1u64
+            pos = pos + 1u64
+            if model.meta.is_eos(next_tok) {
+                break
+            }
+            write_stdout(decoder.push(tok, next_tok))?
+        }
+    }
+    write_stdout(decoder.flush())?
+    write_stdout("\n")?
+
+    let total_ms = (std.perf.now_ns() - t_start) / 1000000u64
+    std.sys.Stdio.eprintln("perfuse: prompt=${prompt_ids.len()} tok, generated=${count} tok, ttft=${ttft_ms}ms, total=${total_ms}ms")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, backend_torch.Live } {
+        try {
+            let args = std.os.args()
+            let cfg = parse_args(args)?
+
+            match cfg.mode {
+                .EncodeOnly { text } => {
+                    let tok_path = std.path.join(cfg.model_dir, "tokenizer.json")
+                    let t0 = std.perf.now_ns()
+                    let tok = tokenizer.Tokenizer.from_file(tok_path)?
+                    let load_ms = (std.perf.now_ns() - t0) / 1000000u64
+                    let ids = tok.encode(text)
+                    std.sys.Stdio.eprintln("perfuse: tokenizer loaded in ${load_ms}ms (vocab=${tok.vocab_size()})")
+                    let line = format_ids(ids.view_of())
+                    line.push("\n")
+                    write_stdout(line)?
+                }
+                .Prompt { text, raw, enable_thinking } => {
+                    let tok_path = std.path.join(cfg.model_dir, "tokenizer.json")
+                    let t0 = std.perf.now_ns()
+                    let tok = tokenizer.Tokenizer.from_file(tok_path)?
+                    let tok_ms = (std.perf.now_ns() - t0) / 1000000u64
+
+                    let t1 = std.perf.now_ns()
+                    let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda)?
+                    defer core.LoadedModel.close(move model)
+                    let model_ms = (std.perf.now_ns() - t1) / 1000000u64
+                    std.sys.Stdio.eprintln("perfuse: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, cuda=${cfg.use_cuda})")
+
+                    let formatted = if raw {
+                        text
+                    } else {
+                        let msgs: Vec<tokenizer.ChatMessage> = [tokenizer.ChatMessage { role: "user", content: text }]
+                        tokenizer.format_chat_qwen3(msgs.view_of(), enable_thinking)
+                    }
+                    let prompt_ids = tok.encode(formatted)
+                    run_stream_prompt(model, tok, prompt_ids.view_of(), cfg.max_new_tokens)?
+                }
+                .TokenIds { ids } => {
+                    let t0 = std.perf.now_ns()
+                    let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda)?
+                    defer core.LoadedModel.close(move model)
+                    let model_ms = (std.perf.now_ns() - t0) / 1000000u64
+                    std.sys.Stdio.eprintln("perfuse: loaded model in ${model_ms}ms (cuda=${cfg.use_cuda})")
+
+                    let t1 = std.perf.now_ns()
+                    let res = model.generate(ids.view_of(), cfg.max_new_tokens, core.SamplingParams.greedy())?
+                    let gen_ms = (std.perf.now_ns() - t1) / 1000000u64
+                    std.sys.Stdio.eprintln("perfuse: generated ${res.tokens.len()} tokens in ${gen_ms}ms (finish=${res.finish_reason})")
+                    let line = format_ids(res.tokens.view_of())
+                    line.push("\n")
+                    write_stdout(line)?
+                }
+            }
+            0u8
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("perfuse error: $e")
+                1u8
+            }
+        }
+    }
+}

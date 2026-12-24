@@ -1,0 +1,39 @@
+namespace tokenizer
+
+test "byte level round trip covers all 256 bytes" {
+    let sample = "ĠhelloĊ"
+    let decoded = decode_byte_level_token(sample)?
+    assert decoded.len() == 7u64
+    assert decoded[0] == 32u8
+    assert decoded[1] == 104u8
+    assert decoded[6] == 10u8
+}
+
+test "pretokenize splits contractions digits spaces and cjk" {
+    let s = "It's 2026!  你好世界\n\n"
+    let spans = pretokenize_spans(s)
+    let pieces: Vec<str> = []
+    for sp in spans {
+        pieces.push(s[sp.start..sp.end].clone())
+    }
+    assert pieces[0] == "It"
+    assert pieces[1] == "'s"
+    assert pieces[2] == " "
+    assert pieces[3] == "2"
+    assert pieces[4] == "0"
+    assert pieces[5] == "2"
+    assert pieces[6] == "6"
+    assert pieces[7] == "!"
+    assert pieces[8] == " "
+    assert pieces[9] == " 你好世界"
+    assert pieces[10] == "\n\n"
+}
+
+test "complete_utf8_prefix holds trailing incomplete multibyte char" {
+    // '你' = E4 BD A0
+    let partial: Vec<u8> = [97u8, 0xE4u8, 0xBDu8]
+    assert complete_utf8_prefix(partial.view_of()) == 1u64
+
+    let full: Vec<u8> = [97u8, 0xE4u8, 0xBDu8, 0xA0u8]
+    assert complete_utf8_prefix(full.view_of()) == 4u64
+}

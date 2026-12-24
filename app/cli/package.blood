@@ -1,0 +1,10 @@
+Package {
+    name: "perfuse-cli"
+    version: "0.1.0"
+    entry: "cli.main"
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "tokenizer" }
+        Dep { name: "backend_torch", allow_ffi: true }
+    ]
+}
