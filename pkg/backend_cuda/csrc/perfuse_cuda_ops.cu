@@ -3398,6 +3398,7 @@ struct Qwen3CudaState {
             && (num_seqs <= static_cast<size_t>(GRAPH_MAX_BATCH))
             && (static_cast<int>(max_blocks_per_seq) <= graph_max_blocks);
 
+        uint32_t max_ctx_len = 0, max_q_len = 0;
         for (size_t s = 0; s < num_seqs; ++s) {
             uint32_t qs = query_starts_ptr[s];
             uint32_t qe = query_starts_ptr[s + 1];
@@ -3409,6 +3410,8 @@ struct Qwen3CudaState {
             if (ctx_len < q_len || ctx_len > cfg.max_seq_len) {
                 throw std::runtime_error("invalid context_len");
             }
+            if (ctx_len > max_ctx_len) max_ctx_len = ctx_len;
+            if (q_len > max_q_len) max_q_len = q_len;
             uint32_t needed_blocks = (ctx_len + block_size - 1) / block_size;
             if (needed_blocks > max_blocks_per_seq) {
                 throw std::runtime_error("block table too small for context_len");
@@ -3479,7 +3482,7 @@ struct Qwen3CudaState {
                                      T, positions_ptr, query_starts_ptr,
                                      seq_ids_len ? seq_ids_ptr : nullptr, num_seqs, stream);
             qwen4->forward(*this, next_slot, static_cast<int>(T), static_cast<int>(num_seqs),
-                           static_cast<int>(stride), static_cast<int>(NS));
+                           static_cast<int>(stride), static_cast<int>(NS), max_ctx_len, max_q_len);
         } else if (is_canonical_decode) {
             check_cuda(cudaGraphLaunch(decode_graphs.at(T).exec, stream), "launch decode graph");
         } else {
@@ -3695,8 +3698,6 @@ int32_t perfuse_cuda_load_weight(
         const bool visual = name.rfind("model.visual.", 0) == 0;
         if (visual && !perfuse_cuda_supports_images(handle)) return 0;
         if (state->qwen4 && name.rfind("mtp.", 0) == 0) return 0;
-        // Skip QSA indexer weights until Milestone 2 enables sparse long-context indexing.
-        if (state->qwen4 && name.find(".self_attn.indexer.") != std::string::npos) return 0;
         const bool exl = state->use_exl3 && !visual;
 
         uint64_t numel = 1;
