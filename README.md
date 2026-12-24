@@ -64,7 +64,7 @@ curl -fsS http://127.0.0.1:8000/v1/audio/transcriptions \
 
 ## 验证 GGUF 和 Q5_K
 
-`pkg/gguf` 通过只读映射解析 GGUF v3，支持 F32、F16 和 Q5_K。CUDA 投影直接读取压缩块。以下命令用 Cohere Transcribe 2 的 `cohere-transcribe-2-q5_k.gguf` 校验数值，可额外传入 `--ggml-lib` 指定本机的 `libggml-base.so.1` 作为对照。该程序验证权重和投影，尚未执行完整语音模型。
+`pkg/gguf` 通过只读映射解析 GGUF v3，支持 F32、F16 和 Q5_K。CUDA 投影直接读取压缩块。以下命令用 Cohere Transcribe 2 的 `cohere-transcribe-2-q5_k.gguf` 校验数值，可额外传入 `--ggml-lib` 指定本机的 `libggml-base.so.1` 作为对照。这个测试只覆盖权重和投影。原生 Cohere CUDA 后端另提供异步转写接口，支持 16 kHz 单声道 PCM16、自动语言和 clean 模式，单段时长为 10 毫秒到 35 秒。
 
 ```sh
 cmake --build pkg/backend_cuda/csrc/build --target check_q5_k

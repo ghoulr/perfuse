@@ -49,6 +49,11 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/attention.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_mtp.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/q5_k.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cohere.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cohere_mel.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cohere_encoder.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cohere_decoder.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/vision.cuh"
     COMMENT "Compiling libperfuse_cuda_ops.so (${CUDA_ARCH})"
 )

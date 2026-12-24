@@ -1,4 +1,5 @@
 #include "perfuse_cuda_ops.h"
+#include "q5_k.cuh"
 
 #include <cublasLt.h>
 #include <cuda_bf16.h>
@@ -120,6 +121,8 @@ struct PinnedBuf {
     template <typename T>
     T* as() const { return reinterpret_cast<T*>(ptr); }
 };
+
+#include "cohere.cuh"
 
 struct GemmKey {
     int m;
@@ -3439,6 +3442,57 @@ uint64_t perfuse_cuda_last_error(uint8_t* out_buf, size_t out_cap) {
     size_t n = std::min(g_last_error.size(), out_cap);
     std::memcpy(out_buf, g_last_error.data(), n);
     return n;
+}
+
+int32_t perfuse_cuda_asr_create(uint64_t* out) {
+    return cohere::call([&] {
+        if (!out) throw std::invalid_argument("missing ASR handle output");
+        *out = reinterpret_cast<uintptr_t>(new cohere::Engine());
+        return 0;
+    });
+}
+
+int32_t perfuse_cuda_asr_load(uint64_t handle, const uint8_t* name, size_t len, uint32_t type,
+                              const uint64_t* dims, size_t rank, const uint8_t* data, size_t bytes) {
+    return cohere::call([&] {
+        auto& asr = cohere::engine(handle);
+        if (asr.stream || !name || !len) throw std::invalid_argument("invalid ASR weight upload");
+        asr.weights.upload(std::string(reinterpret_cast<const char*>(name), len), type, dims, rank, data, bytes);
+        return 0;
+    });
+}
+
+int32_t perfuse_cuda_asr_finalize(uint64_t handle, const uint32_t* prompt, size_t len, uint32_t eos) {
+    return cohere::call([&] {
+        cohere::engine(handle).finalize(prompt, len, eos);
+        return 0;
+    });
+}
+
+int32_t perfuse_cuda_asr_submit(uint64_t handle, const uint8_t* audio, size_t bytes) {
+    return cohere::call([&] {
+        cohere::engine(handle).submit(audio, bytes);
+        return 0;
+    });
+}
+
+int32_t perfuse_cuda_asr_poll(uint64_t handle, uint32_t* tokens, size_t capacity, uint32_t* count) {
+    return cohere::call([&] { return cohere::engine(handle).poll(tokens, capacity, count); });
+}
+
+int32_t perfuse_cuda_asr_cancel(uint64_t handle) {
+    return cohere::call([&] {
+        auto& asr = cohere::engine(handle);
+        if (asr.busy) {
+            check_cuda(cudaStreamSynchronize(asr.stream), "drain ASR submission");
+            asr.busy = false;
+        }
+        return 0;
+    });
+}
+
+void perfuse_cuda_asr_destroy(uint64_t handle) {
+    delete reinterpret_cast<cohere::Engine*>(static_cast<uintptr_t>(handle));
 }
 
 int32_t perfuse_cuda_create(const PerfuseCudaModelConfig* cfg, uint64_t* out_handle) {

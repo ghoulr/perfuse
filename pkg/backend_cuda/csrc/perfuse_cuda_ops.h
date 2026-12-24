@@ -7,6 +7,18 @@
 extern "C" {
 #endif
 
+// Single-owner Cohere Transcribe 2.0 engine. Upload GGUF tensors, then finalize once.
+int32_t perfuse_cuda_asr_create(uint64_t* out);
+int32_t perfuse_cuda_asr_load(uint64_t handle, const uint8_t* name, size_t len, uint32_t type,
+                              const uint64_t* dims, size_t rank, const uint8_t* data, size_t bytes);
+int32_t perfuse_cuda_asr_finalize(uint64_t handle, const uint32_t* prompt, size_t len, uint32_t eos);
+// Submit mono PCM16LE at 16 kHz. Poll until 0 (done), 1 (pending), or -1 (error).
+// Capacity must hold 506 generated tokens. Cancel any abandoned or failed submission before reuse.
+int32_t perfuse_cuda_asr_submit(uint64_t handle, const uint8_t* audio, size_t bytes);
+int32_t perfuse_cuda_asr_poll(uint64_t handle, uint32_t* tokens, size_t capacity, uint32_t* count);
+int32_t perfuse_cuda_asr_cancel(uint64_t handle);
+void perfuse_cuda_asr_destroy(uint64_t handle);
+
 typedef struct PerfuseCudaModelConfig {
     uint32_t vocab_size;
     uint32_t hidden_size;

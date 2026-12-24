@@ -1,0 +1,512 @@
+namespace asr
+
+/// Expected GGUF architecture string for Cohere Transcribe 2.0.
+priv const COHERE_ARCH: str = "cohere-transcribe-v2"
+
+/// Expected GGUF file type for Q5_K Cohere Transcribe 2.0 weights.
+priv const COHERE_FILE_TYPE_Q5_K: u32 = 13u32
+
+/// Expected GGUF quantization version for Q5_K weights.
+priv const COHERE_QUANTIZATION_VERSION: u32 = 2u32
+
+/// Expected vocabulary size for Cohere Transcribe 2.0.
+priv const COHERE_VOCAB_SIZE: u32 = 16384u32
+
+/// Fixed Cohere Transcribe 2.0 encoder hyperparameters.
+priv const COHERE_ENC_LAYERS: u32 = 48u32
+priv const COHERE_ENC_DIM: u32 = 1280u32
+priv const COHERE_ENC_HEADS: u32 = 8u32
+priv const COHERE_ENC_HEAD_DIM: u32 = 160u32
+priv const COHERE_ENC_FFN_DIM: u32 = 3840u32
+priv const COHERE_ENC_CONV_KERNEL: u32 = 9u32
+priv const COHERE_ENC_SUBSAMPLING_FACTOR: u32 = 8u32
+priv const COHERE_ENC_SUBSAMPLING_CHANNELS: u32 = 256u32
+
+/// Fixed Cohere Transcribe 2.0 decoder hyperparameters.
+priv const COHERE_DEC_LAYERS: u32 = 8u32
+priv const COHERE_DEC_DIM: u32 = 1024u32
+priv const COHERE_DEC_HEADS: u32 = 8u32
+priv const COHERE_DEC_KV_HEADS: u32 = 4u32
+priv const COHERE_DEC_HEAD_DIM: u32 = 128u32
+priv const COHERE_DEC_FFN_DIM: u32 = 3072u32
+priv const COHERE_DEC_MAX_CTX: u32 = 4096u32
+pub const COHERE_DEC_MAX_LENGTH: u32 = 512u32
+
+/// Fixed Cohere Transcribe 2.0 float hyperparameters.
+priv const COHERE_RMS_NORM_EPS: f32 = 2.441406243836042e-10f32
+priv const COHERE_ROPE_THETA: f32 = 10000.0f32
+priv const COHERE_FF_RESIDUAL_SCALE: f32 = 0.5f32
+priv const COHERE_RESIDUAL_STREAM_SCALE: f32 = 64.0f32
+priv const COHERE_PREEMPHASIS: f32 = 0.97f32
+priv const COHERE_DITHER: f32 = 1e-5f32
+
+/// Fixed Cohere Transcribe 2.0 front-end audio parameters.
+priv const COHERE_SAMPLE_RATE: u32 = 16000u32
+priv const COHERE_N_MELS: u32 = 128u32
+priv const COHERE_N_FFT: u32 = 512u32
+priv const COHERE_HOP_LENGTH: u32 = 160u32
+priv const COHERE_WIN_LENGTH: u32 = 400u32
+priv const COHERE_MAX_CLIP_SECONDS: u32 = 35u32
+
+/// Supported single-segment PCM16 sample count range (10 ms .. 35 s at 16 kHz).
+priv const COHERE_MIN_AUDIO_SAMPLES: u64 = 160u64
+priv const COHERE_MAX_AUDIO_SAMPLES: u64 = 560000u64
+
+/// Fixed number of decoder prompt tokens for Cohere Transcribe 2.0.
+priv const COHERE_PROMPT_LEN: u64 = 6u64
+
+/// Default transcript mode and auto-language token resolved into `Cohere.prompt`.
+priv const COHERE_DEFAULT_MODE: str = "clean"
+priv const COHERE_AUTO_LANG_TOKEN: str = "<|unklang|>"
+priv const COHERE_TOKENIZER_MODEL: str = "gpt2"
+
+priv const TOKEN_TYPE_CONTROL: i32 = 3i32
+priv const WAV_FORMAT_PCM: u16 = 1u16
+priv const WAV_CHANNELS: u16 = 1u16
+priv const WAV_BITS_PER_SAMPLE: u16 = 16u16
+priv const WAV_BLOCK_ALIGN: u16 = 2u16
+priv const WAV_BYTE_RATE: u32 = 32000u32
+
+/// Validated Cohere Transcribe 2.0 metadata, default auto/clean prompt tokens, and vocabulary.
+pub struct Cohere {
+    pub prompt: Vec<u32>
+    pub eos: u32
+    priv tokens: Vec<str>
+    priv token_types: Vec<i32>
+}
+
+priv fn load_err(msg: str) -> Error {
+    Error.Unavailable { msg: msg.clone() }
+}
+
+priv fn meta_str(file: gguf.File, key: str) -> str fails { Error } {
+    try {
+        file.meta_str(key)?
+    } catch {
+        err => fail load_err("failed to read GGUF string metadata '$key': $err")
+    }
+}
+
+priv fn meta_u32(file: gguf.File, key: str) -> u32 fails { Error } {
+    try {
+        file.meta_u32(key)?
+    } catch {
+        err => fail load_err("failed to read GGUF u32 metadata '$key': $err")
+    }
+}
+
+priv fn meta_f32(file: gguf.File, key: str) -> f32 fails { Error } {
+    try {
+        file.meta_f32(key)?
+    } catch {
+        err => fail load_err("failed to read GGUF f32 metadata '$key': $err")
+    }
+}
+
+priv fn meta_bool(file: gguf.File, key: str) -> bool fails { Error } {
+    try {
+        file.meta_bool(key)?
+    } catch {
+        err => fail load_err("failed to read GGUF bool metadata '$key': $err")
+    }
+}
+
+priv fn meta_str_array(file: gguf.File, key: str) -> Vec<str> fails { Error } {
+    try {
+        file.meta_str_array(key)?
+    } catch {
+        err => fail load_err("failed to read GGUF string array metadata '$key': $err")
+    }
+}
+
+priv fn require_u32(file: gguf.File, key: str, expected: u32) fails { Error } {
+    let actual = meta_u32(file, key)?
+    if actual != expected {
+        fail load_err("unsupported Cohere GGUF metadata '$key': expected $expected, got $actual")
+    }
+}
+
+priv fn require_f32_exact(file: gguf.File, key: str, expected: f32) fails { Error } {
+    let actual = meta_f32(file, key)?
+    if !std.f32.is_finite(actual) || actual != expected {
+        fail load_err("unsupported Cohere GGUF metadata '$key': expected $expected, got $actual")
+    }
+}
+
+priv fn require_token_piece(tokens: [str], id: u32, expected: str, label: str) fails { Error } {
+    let actual = tokens[id.to_u64()]
+    if actual != expected {
+        fail load_err("Cohere $label token id $id maps to '$actual', expected '$expected'")
+    }
+}
+
+priv fn find_token_id(tokens: [str], piece: str) -> u32 fails { Error } {
+    for i in 0u64..tokens.len() {
+        if tokens[i] == piece {
+            return i.to_u32()
+        }
+    }
+    fail load_err("Cohere prompt token '$piece' not found in vocabulary")
+}
+
+priv fn contains_str(items: [str], needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Loads and validates Cohere Transcribe 2.0 Q5_K metadata, vocabulary, and default auto/clean prompt tokens.
+pub fn Cohere.load(file: gguf.File) -> Cohere fails { Error } {
+    let arch = meta_str(file, "general.architecture")?
+    if arch != COHERE_ARCH {
+        fail load_err("unsupported GGUF architecture '$arch', expected '$COHERE_ARCH'")
+    }
+    require_u32(file, "general.file_type", COHERE_FILE_TYPE_Q5_K)?
+    require_u32(file, "general.quantization_version", COHERE_QUANTIZATION_VERSION)?
+    require_u32(file, "cohere_transcribe_v2.vocab_size", COHERE_VOCAB_SIZE)?
+
+    // Encoder parameters
+    require_u32(file, "cohere_transcribe_v2.encoder.n_layers", COHERE_ENC_LAYERS)?
+    require_u32(file, "cohere_transcribe_v2.encoder.d_model", COHERE_ENC_DIM)?
+    require_u32(file, "cohere_transcribe_v2.encoder.n_heads", COHERE_ENC_HEADS)?
+    require_u32(file, "cohere_transcribe_v2.encoder.head_dim", COHERE_ENC_HEAD_DIM)?
+    require_u32(file, "cohere_transcribe_v2.encoder.ffn_dim", COHERE_ENC_FFN_DIM)?
+    require_u32(file, "cohere_transcribe_v2.encoder.conv_kernel", COHERE_ENC_CONV_KERNEL)?
+    require_u32(file, "cohere_transcribe_v2.encoder.subsampling_factor", COHERE_ENC_SUBSAMPLING_FACTOR)?
+    require_u32(file, "cohere_transcribe_v2.encoder.subsampling_channels", COHERE_ENC_SUBSAMPLING_CHANNELS)?
+    let qk_norm = meta_bool(file, "cohere_transcribe_v2.encoder.qk_norm")?
+    if !qk_norm {
+        fail load_err("unsupported Cohere GGUF metadata 'cohere_transcribe_v2.encoder.qk_norm': expected true")
+    }
+    require_f32_exact(file, "cohere_transcribe_v2.encoder.rms_norm_eps", COHERE_RMS_NORM_EPS)?
+    require_f32_exact(file, "cohere_transcribe_v2.encoder.rope_theta", COHERE_ROPE_THETA)?
+    require_f32_exact(file, "cohere_transcribe_v2.encoder.ff_residual_scale", COHERE_FF_RESIDUAL_SCALE)?
+
+    // Decoder parameters
+    require_u32(file, "cohere_transcribe_v2.decoder.n_layers", COHERE_DEC_LAYERS)?
+    require_u32(file, "cohere_transcribe_v2.decoder.d_model", COHERE_DEC_DIM)?
+    require_u32(file, "cohere_transcribe_v2.decoder.n_heads", COHERE_DEC_HEADS)?
+    require_u32(file, "cohere_transcribe_v2.decoder.n_kv_heads", COHERE_DEC_KV_HEADS)?
+    require_u32(file, "cohere_transcribe_v2.decoder.head_dim", COHERE_DEC_HEAD_DIM)?
+    require_u32(file, "cohere_transcribe_v2.decoder.ffn_dim", COHERE_DEC_FFN_DIM)?
+    require_u32(file, "cohere_transcribe_v2.decoder.max_ctx", COHERE_DEC_MAX_CTX)?
+    require_u32(file, "cohere_transcribe_v2.decoder.max_length", COHERE_DEC_MAX_LENGTH)?
+    require_f32_exact(file, "cohere_transcribe_v2.decoder.rms_norm_eps", COHERE_RMS_NORM_EPS)?
+    require_f32_exact(file, "cohere_transcribe_v2.decoder.rope_theta", COHERE_ROPE_THETA)?
+    require_f32_exact(file, "cohere_transcribe_v2.residual_stream_scale", COHERE_RESIDUAL_STREAM_SCALE)?
+    let start_token = meta_u32(file, "cohere_transcribe_v2.decoder.start_token_id")?
+    if start_token >= COHERE_VOCAB_SIZE {
+        fail load_err("cohere_transcribe_v2.decoder.start_token_id ($start_token) exceeds vocab size $COHERE_VOCAB_SIZE")
+    }
+
+    // Front-end audio parameters
+    require_u32(file, "cohere_transcribe_v2.audio.sample_rate", COHERE_SAMPLE_RATE)?
+    require_u32(file, "cohere_transcribe_v2.audio.n_mels", COHERE_N_MELS)?
+    require_u32(file, "cohere_transcribe_v2.audio.n_fft", COHERE_N_FFT)?
+    require_u32(file, "cohere_transcribe_v2.audio.hop_length", COHERE_HOP_LENGTH)?
+    require_u32(file, "cohere_transcribe_v2.audio.win_length", COHERE_WIN_LENGTH)?
+    require_u32(file, "cohere_transcribe_v2.audio.max_clip_s", COHERE_MAX_CLIP_SECONDS)?
+    require_f32_exact(file, "cohere_transcribe_v2.audio.preemphasis", COHERE_PREEMPHASIS)?
+    require_f32_exact(file, "cohere_transcribe_v2.audio.dither", COHERE_DITHER)?
+
+    // Vocabulary and special token IDs
+    let vocab = try {
+        file.read_vocab()?
+    } catch {
+        err => fail load_err("failed to read Cohere GGUF vocabulary: $err")
+    }
+    if vocab.model != COHERE_TOKENIZER_MODEL {
+        fail load_err("unsupported Cohere tokenizer.ggml.model '${vocab.model}', expected '$COHERE_TOKENIZER_MODEL'")
+    }
+    if vocab.tokens.len() != COHERE_VOCAB_SIZE.to_u64() {
+        fail load_err("Cohere vocabulary size mismatch: expected $COHERE_VOCAB_SIZE, got ${vocab.tokens.len()}")
+    }
+    if vocab.token_types.len() != vocab.tokens.len() {
+        fail load_err("Cohere tokenizer.ggml.token_type length (${vocab.token_types.len()}) does not match vocab size ${vocab.tokens.len()}")
+    }
+    let .Some(eos) = vocab.eos_token_id else {
+        fail load_err("missing required GGUF metadata 'tokenizer.ggml.eos_token_id'")
+    }
+    let .Some(bos) = vocab.bos_token_id else {
+        fail load_err("missing required GGUF metadata 'tokenizer.ggml.bos_token_id'")
+    }
+    let .Some(pad) = vocab.padding_token_id else {
+        fail load_err("missing required GGUF metadata 'tokenizer.ggml.padding_token_id'")
+    }
+    let .Some(unk) = vocab.unknown_token_id else {
+        fail load_err("missing required GGUF metadata 'tokenizer.ggml.unknown_token_id'")
+    }
+    require_token_piece(vocab.tokens.view_of(), eos, "<|endoftext|>", "EOS")?
+    require_token_piece(vocab.tokens.view_of(), bos, "<|startoftranscript|>", "BOS")?
+    require_token_piece(vocab.tokens.view_of(), pad, "<pad>", "PAD")?
+    require_token_piece(vocab.tokens.view_of(), unk, "<unk>", "UNK")?
+
+    // Prompt metadata and default auto/clean 6-token prompt resolution
+    let langs = meta_str_array(file, "cohere_transcribe_v2.supported_languages")?
+    if langs.is_empty() {
+        fail load_err("cohere_transcribe_v2.supported_languages must not be empty")
+    }
+    let modes = meta_str_array(file, "cohere_transcribe_v2.transcript_modes")?
+    if !contains_str(modes.view_of(), COHERE_DEFAULT_MODE) {
+        fail load_err("cohere_transcribe_v2.transcript_modes does not include '$COHERE_DEFAULT_MODE'")
+    }
+    let auto_lang = meta_str(file, "cohere_transcribe_v2.auto_language_token")?
+    if auto_lang != COHERE_AUTO_LANG_TOKEN {
+        fail load_err("unsupported cohere_transcribe_v2.auto_language_token '$auto_lang', expected '$COHERE_AUTO_LANG_TOKEN'")
+    }
+    let template = meta_str_array(file, "cohere_transcribe_v2.prompt_template")?
+    if template.len() != COHERE_PROMPT_LEN {
+        fail load_err("cohere_transcribe_v2.prompt_template length must be $COHERE_PROMPT_LEN, got ${template.len()}")
+    }
+    let expected_template: [str; 6] = [
+        "▁",
+        "<|startofcontext|>",
+        "<|startoftranscript|>",
+        "<|pnc|>",
+        "<|{transcript_mode}|>",
+        "<|{language}|>",
+    ]
+    for i in 0u64..COHERE_PROMPT_LEN {
+        if template[i] != expected_template[i] {
+            fail load_err("unsupported cohere_transcribe_v2.prompt_template[$i]: expected '${expected_template[i]}', got '${template[i]}'")
+        }
+    }
+
+    let mode_token = "<|$COHERE_DEFAULT_MODE|>"
+    let prompt: Vec<u32> = Vec.with_capacity(COHERE_PROMPT_LEN)
+    for raw_piece in template {
+        let id = if raw_piece == "<|{language}|>" {
+            find_token_id(vocab.tokens.view_of(), auto_lang)?
+        } else if raw_piece == "<|{transcript_mode}|>" {
+            find_token_id(vocab.tokens.view_of(), mode_token)?
+        } else {
+            find_token_id(vocab.tokens.view_of(), raw_piece)?
+        }
+        if id == eos {
+            fail load_err("Cohere prompt token '$raw_piece' resolved to EOS token $eos")
+        }
+        prompt.push(id)
+    }
+    if prompt[0] != start_token {
+        fail load_err("Cohere prompt[0] (${prompt[0]}) does not match decoder.start_token_id ($start_token)")
+    }
+
+    Cohere {
+        prompt,
+        eos,
+        tokens: vocab.tokens,
+        token_types: vocab.token_types,
+    }
+}
+
+priv fn is_control_piece(piece: str) -> bool {
+    if piece == "<unk>" || piece == "<pad>" {
+        return true
+    }
+    piece.len() >= 4u64 && piece.starts_with("<|") && piece.ends_with("|>")
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_byte_piece(piece: str) -> Option<u8> {
+    let b: [u8] = piece
+    if b.len() != 6u64 || b[0] != 60u8 || b[1] != 48u8 || b[2] != 120u8 || b[5] != 62u8 {
+        return .None
+    }
+    let .Some(hi) = hex_nibble(b[3]) else { return .None }
+    let .Some(lo) = hex_nibble(b[4]) else { return .None }
+    .Some((hi << 4u8) | lo)
+}
+
+/// Decodes generated Cohere output tokens (excluding prompt) into UTF-8 text.
+/// Stops at `model.eos`, drops control tokens, decodes `<0xNN>` byte fallback tokens,
+/// replaces SentencePiece `▁` (U+2581) with ASCII space, repairs invalid UTF-8 lossily,
+/// and trims leading/trailing ASCII spaces.
+pub fn Cohere.decode(model: Cohere, tokens: [u32]) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    for id in tokens {
+        if id == model.eos {
+            break
+        }
+        let idx = id.to_u64()
+        if idx >= model.tokens.len() {
+            fail Error.BadRequest {
+                msg: "token id $id out of range for vocabulary size ${model.tokens.len()}",
+            }
+        }
+        let piece = model.tokens[idx]
+        let is_ctrl_type = idx < model.token_types.len() && model.token_types[idx] == TOKEN_TYPE_CONTROL
+        if is_ctrl_type || is_control_piece(piece) {
+            continue
+        }
+        if parse_byte_piece(piece) is .Some(raw_byte) {
+            out.push_byte(raw_byte)
+            continue
+        }
+        let pb: [u8] = piece
+        let i = 0u64
+        while i < pb.len() {
+            if i + 2u64 < pb.len() && pb[i] == 0xE2u8 && pb[i + 1u64] == 0x96u8 && pb[i + 2u64] == 0x81u8 {
+                out.push_byte(32u8)
+                i += 3u64
+            } else {
+                out.push_byte(pb[i])
+                i += 1u64
+            }
+        }
+    }
+
+    let raw = out.view_of()
+    let lo = 0u64
+    let hi = raw.len()
+    while lo < hi && raw[lo] == 32u8 {
+        lo += 1u64
+    }
+    while hi > lo && raw[hi - 1u64] == 32u8 {
+        hi -= 1u64
+    }
+    if lo == hi {
+        return ""
+    }
+    std.text.from_utf8_lossy(raw[lo..hi])
+}
+
+priv fn match_fourcc(buf: [u8], off: u64, tag: [u8; 4]) -> bool {
+    buf[off] == tag[0] && buf[off + 1u64] == tag[1] && buf[off + 2u64] == tag[2] && buf[off + 3u64] == tag[3]
+}
+
+priv fn validate_wav_fmt(wav: [u8], start: u64, size: u64) fails { Error } {
+    if size < 16u64 {
+        fail Error.BadRequest { msg: "WAV fmt chunk too short: $size bytes" }
+    }
+    let audio_format = std.bytes.load_u16_le(wav, start)
+    if audio_format != WAV_FORMAT_PCM {
+        fail Error.BadRequest { msg: "unsupported WAV audio format $audio_format, expected PCM (1)" }
+    }
+    if size != 16u64 {
+        if size == 18u64 {
+            let cb_size = std.bytes.load_u16_le(wav, start + 16u64)
+            if cb_size != 0u16 {
+                fail Error.BadRequest { msg: "unsupported WAV PCM fmt extension size $cb_size" }
+            }
+        } else {
+            fail Error.BadRequest { msg: "invalid WAV PCM fmt chunk size $size" }
+        }
+    }
+    let channels = std.bytes.load_u16_le(wav, start + 2u64)
+    if channels != WAV_CHANNELS {
+        fail Error.BadRequest { msg: "unsupported WAV channel count $channels, expected mono (1)" }
+    }
+    let sample_rate = std.bytes.load_u32_le(wav, start + 4u64)
+    if sample_rate != COHERE_SAMPLE_RATE {
+        fail Error.BadRequest { msg: "unsupported WAV sample rate $sample_rate Hz, expected $COHERE_SAMPLE_RATE Hz" }
+    }
+    let byte_rate = std.bytes.load_u32_le(wav, start + 8u64)
+    if byte_rate != WAV_BYTE_RATE {
+        fail Error.BadRequest { msg: "invalid WAV byte rate $byte_rate, expected $WAV_BYTE_RATE" }
+    }
+    let block_align = std.bytes.load_u16_le(wav, start + 12u64)
+    if block_align != WAV_BLOCK_ALIGN {
+        fail Error.BadRequest { msg: "invalid WAV block align $block_align, expected $WAV_BLOCK_ALIGN" }
+    }
+    let bits_per_sample = std.bytes.load_u16_le(wav, start + 14u64)
+    if bits_per_sample != WAV_BITS_PER_SAMPLE {
+        fail Error.BadRequest { msg: "unsupported WAV bit depth $bits_per_sample, expected $WAV_BITS_PER_SAMPLE" }
+    }
+}
+
+/// Validates a RIFF WAVE PCM16LE mono 16000 Hz single-segment clip (160..560000 samples)
+/// and returns a zero-copy view of its raw PCM16LE `data` payload.
+pub fn wav_pcm16(wav: [u8]) -> [u8] from { wav } fails { Error } {
+    if wav.len() < 12u64 {
+        fail Error.BadRequest { msg: "WAV buffer shorter than 12-byte RIFF header" }
+    }
+    if !match_fourcc(wav, 0u64, b"RIFF") || !match_fourcc(wav, 8u64, b"WAVE") {
+        fail Error.BadRequest { msg: "input is not a RIFF WAVE file" }
+    }
+    let riff_size = std.bytes.load_u32_le(wav, 4u64).to_u64()
+    if riff_size < 4u64 {
+        fail Error.BadRequest { msg: "WAV RIFF size $riff_size is smaller than WAVE header" }
+    }
+    if riff_size != wav.len() - 8u64 {
+        fail Error.BadRequest { msg: "WAV RIFF size $riff_size does not match payload length ${wav.len() - 8u64}" }
+    }
+    let riff_end = 8u64 + riff_size
+
+    let has_fmt = false
+    let has_data = false
+    let data_start = 0u64
+    let data_end = 0u64
+    let pos = 12u64
+
+    while pos < riff_end {
+        if riff_end - pos < 8u64 {
+            fail Error.BadRequest { msg: "truncated WAV chunk header at offset $pos" }
+        }
+        let chunk_size = std.bytes.load_u32_le(wav, pos + 4u64).to_u64()
+        let payload_start = pos + 8u64
+        if chunk_size > riff_end - payload_start {
+            fail Error.BadRequest { msg: "WAV chunk at offset $pos extends past RIFF boundary" }
+        }
+        let payload_end = payload_start + chunk_size
+
+        if match_fourcc(wav, pos, b"fmt ") {
+            if has_fmt {
+                fail Error.BadRequest { msg: "duplicate WAV fmt chunk" }
+            }
+            validate_wav_fmt(wav, payload_start, chunk_size)?
+            has_fmt = true
+        } else if match_fourcc(wav, pos, b"data") {
+            if !has_fmt {
+                fail Error.BadRequest { msg: "WAV data chunk appears before fmt chunk" }
+            }
+            if has_data {
+                fail Error.BadRequest { msg: "duplicate WAV data chunk" }
+            }
+            data_start = payload_start
+            data_end = payload_end
+            has_data = true
+        }
+
+        if (chunk_size & 1u64) != 0u64 {
+            if payload_end >= riff_end {
+                fail Error.BadRequest { msg: "truncated WAV odd chunk pad byte at offset $payload_end" }
+            }
+            pos = payload_end + 1u64
+        } else {
+            pos = payload_end
+        }
+    }
+
+    if !has_fmt {
+        fail Error.BadRequest { msg: "WAV file is missing required fmt chunk" }
+    }
+    if !has_data {
+        fail Error.BadRequest { msg: "WAV file is missing required data chunk" }
+    }
+
+    let data_len = data_end - data_start
+    if data_len % 2u64 != 0u64 {
+        fail Error.BadRequest { msg: "WAV PCM16 data byte length $data_len is not even" }
+    }
+    let samples = data_len / 2u64
+    if samples < COHERE_MIN_AUDIO_SAMPLES || samples > COHERE_MAX_AUDIO_SAMPLES {
+        fail Error.BadRequest {
+            msg: "WAV sample count $samples is outside supported single-segment range $COHERE_MIN_AUDIO_SAMPLES..$COHERE_MAX_AUDIO_SAMPLES",
+        }
+    }
+    wav[data_start..data_end]
+}
