@@ -5,9 +5,10 @@
 namespace eagle {
 using speculative::Tree;
 
-// The root plus three levels of five proposals fit in one verification page.
-constexpr int beam = 5, depth = 3;
-static_assert(1 + beam*depth == speculative::nodes && beam <= 8 && depth+1 <= beam);
+// Expand one warp of candidates. Only the best paths go to the target.
+constexpr int beam = 8, depth = 4;
+constexpr int candidates = beam*depth;
+static_assert(candidates == 32 && beam <= 8 && depth+1 <= beam);
 
 struct Candidate {
     float score;
@@ -18,8 +19,10 @@ struct State {
     uint32_t prefix_start, length;
     uint32_t positions[beam], inputs[beam];
     int slots[beam];
+    int parents[candidates+1];
+    uint32_t tokens[candidates+1];
     attention::TreePath paths[beam];
-    float scores[speculative::nodes];
+    float scores[candidates+1];
     Candidate best[beam][beam];
 };
 
@@ -100,23 +103,23 @@ __global__ void accepted(State* state, Tree* tree, StepMetadata real, StepMetada
 }
 
 // Each branch sees the whole accepted prefix and just its own draft path.
-__global__ void children(State* state, const Tree* tree, StepMetadata real, StepMetadata check,
+__global__ void children(State* state, StepMetadata real,
                          const uint4* hidden, uint4* residual, int width, int level, int scratch, int max_pos) {
     int i = blockIdx.x;
     int node = 1+(level-1)*beam+i;
-    int source = level == 1 ? 0 : tree->parent[node] - (1+(level-2)*beam);
+    int source = level == 1 ? 0 : state->parents[node] - (1+(level-2)*beam);
     for (int j = threadIdx.x; j < width/8; j += blockDim.x) {
         residual[i*(width/8)+j] = hidden[source*(width/8)+j];
     }
     if (threadIdx.x) return;
-    state->inputs[i] = check.tokens[node];
+    state->inputs[i] = state->tokens[node];
     state->positions[i] = min(int(real.positions[0])+level-1, max_pos-1);
     state->slots[i] = scratch+node;
     auto& path = state->paths[i];
     path.length = level;
     for (int j = level-1; j >= 0; --j) {
         path.slots[j] = scratch+node;
-        node = tree->parent[node];
+        node = state->parents[node];
     }
 }
 
@@ -136,8 +139,8 @@ __global__ void rank(State* state, const T* logits, int vocab, int first) {
             key = lo;
         }
     }
-    __shared__ uint32_t winners[beam], local[8];
-    __shared__ float sums[8];
+    __shared__ uint32_t winners[beam], local[32];
+    __shared__ float sums[32];
     #pragma unroll
     for (int k = 0; k < beam; ++k) {
         uint32_t key = top[0];
@@ -146,7 +149,7 @@ __global__ void rank(State* state, const T* logits, int vocab, int first) {
         if (!(tid&31)) local[tid/32] = key;
         __syncthreads();
         if (tid < 32) {
-            key = tid < 8 ? local[tid] : 0;
+            key = local[tid];
             #pragma unroll
             for (int d = 16; d; d >>= 1) key = max(key, __shfl_xor_sync(0xffffffff, key, d));
             if (!tid) winners[k] = key;
@@ -158,23 +161,26 @@ __global__ void rank(State* state, const T* logits, int vocab, int first) {
             top[beam-1] = 0;
         }
     }
+    // Soften overconfident draft logits when comparing branches. The
+    // target sampler is independent of these proposal scores.
+    constexpr float scale = 0.7f;
     float maximum = ordered_to_float<T>(winners[0] >> 16);
     float sum = 0;
-    for (int i = tid; i < vocab; i += blockDim.x) sum += __expf(float(logits[i])-maximum);
+    for (int i = tid; i < vocab; i += blockDim.x) sum += __expf((float(logits[i])-maximum)*scale);
     sum = warp_reduce_sum(sum);
     if (!(tid&31)) sums[tid/32] = sum;
     __syncthreads();
     if (tid < 32) {
-        sum = warp_reduce_sum(tid < 8 ? sums[tid] : 0.f);
+        sum = warp_reduce_sum(sums[tid]);
         if (tid < beam) {
-            float score = ordered_to_float<T>(winners[tid] >> 16) - maximum - __logf(sum);
+            float score = (ordered_to_float<T>(winners[tid] >> 16) - maximum)*scale - __logf(sum);
+            score = isfinite(score) ? fminf(score, 0.f) : -INFINITY;
             state->best[blockIdx.x][tid] = {score + state->scores[first+blockIdx.x], int(0xffff-(winners[tid]&0xffff))};
         }
     }
 }
 
-__global__ void select(State* state, Tree* tree, StepMetadata check,
-                       const uint32_t* mapping, int first, int next, int parents) {
+__global__ void select(State* state, const uint32_t* mapping, int first, int next, int parents) {
     int used[beam] = {};
     for (int i = 0; i < beam; ++i) {
         int best = 0;
@@ -182,10 +188,30 @@ __global__ void select(State* state, Tree* tree, StepMetadata check,
             if (state->best[j][used[j]].score > state->best[best][used[best]].score) best = j;
         }
         auto candidate = state->best[best][used[best]++];
-        tree->parent[next+i] = first+best;
-        check.tokens[next+i] = mapping[candidate.id];
+        state->parents[next+i] = first+best;
+        state->tokens[next+i] = mapping[candidate.id];
         state->scores[next+i] = candidate.score;
     }
+}
+
+// Log probabilities never increase down a path. Break ties in expansion
+// order, so every retained candidate also retains all its ancestors.
+// Compact in the original order and remap parent indices with the same mask.
+__global__ void prune(const State* state, Tree* tree, uint32_t* tokens) {
+    int i = threadIdx.x;
+    float score = state->scores[i+1];
+    int rank = 0;
+    #pragma unroll
+    for (int j = 0; j < candidates; ++j) {
+        float other = __shfl_sync(0xffffffff, score, j);
+        rank += other > score || (other == score && j < i);
+    }
+    uint32_t keep = __ballot_sync(0xffffffff, rank < speculative::nodes-1);
+    if (!(keep & (1u << i))) return;
+    int node = __popc(keep & ((1u << i)-1)) + 1;
+    int parent = state->parents[i+1];
+    tree->parent[node] = __popc(keep & ((1u << parent)-1));
+    tokens[node] = state->tokens[i+1];
 }
 
 struct Model {
@@ -241,7 +267,7 @@ struct Model {
         int pages = std::min<int>(model.num_kv_blocks, model.graph_max_blocks);
         scratch = pages*16;
         state.ensure(sizeof(State));
-        keys.ensure(size_t(scratch+16)*KV*2);
+        keys.ensure((size_t(scratch)+candidates)*KV*2);
         values.ensure(keys.bytes);
         std::vector<int> host(pages);
         std::iota(host.begin(), host.end(), 0);
@@ -292,7 +318,7 @@ struct Model {
     }
 
     template<class T, class M>
-    void predict(M& m, int level, Tree* tree, StepMetadata check) {
+    void predict(M& m, int level) {
         int width = m.cfg.hidden_size, inter = m.cfg.intermediate_size;
         int heads = m.cfg.num_attention_heads, kv = m.cfg.num_key_value_heads;
         auto* s = state.as<State>();
@@ -315,8 +341,8 @@ struct Model {
         norm<<<rows, width/8, 0, m.stream>>>(hidden, final_norm.as<T>(), normed, width, m.cfg.rms_norm_eps);
         lm_head.project(m, rows, normed, logits);
         int first = level ? 1+(level-1)*beam : 0;
-        rank<<<rows, 256, 0, m.stream>>>(s, logits, vocab, first);
-        select<<<1, 1, 0, m.stream>>>(s, tree, check, mapping.as<uint32_t>(), first, 1+level*beam, rows);
+        rank<<<rows, 1024, 0, m.stream>>>(s, logits, vocab, first);
+        select<<<1, 1, 0, m.stream>>>(s, mapping.as<uint32_t>(), first, 1+level*beam, rows);
     }
 
     template<class T, class M>
@@ -327,16 +353,17 @@ struct Model {
                                                 m.mlp_act_buf.template as<uint4>(), width, scratch);
         fc.project(m, depth+1, m.mlp_act_buf.template as<T>(), m.hidden_buf.template as<T>());
         project_kv<T>(m, depth+1, s->inputs, s->positions, s->slots);
-        predict<T>(m, 0, tree, check);
+        predict<T>(m, 0);
         for (int level = 1; level < depth; ++level) {
             auto* parent = m.hidden_buf.template as<uint4>() + (level == 1 ? depth*width/8 : 0);
-            children<<<beam, 256, 0, m.stream>>>(s, tree, real, check, parent, m.normed_buf.template as<uint4>(),
+            children<<<beam, 256, 0, m.stream>>>(s, real, parent, m.normed_buf.template as<uint4>(),
                                                  width, level, scratch, m.cfg.max_seq_len);
             check_cuda(cudaMemcpyAsync(m.hidden_buf.ptr, m.normed_buf.ptr, size_t(beam)*width*sizeof(T),
                                        cudaMemcpyDeviceToDevice, m.stream), "gather EAGLE3 paths");
             project_kv<T>(m, beam, s->inputs, s->positions, s->slots);
-            predict<T>(m, level, tree, check);
+            predict<T>(m, level);
         }
+        prune<<<1, candidates, 0, m.stream>>>(s, tree, check.tokens);
         check_cuda(cudaGetLastError(), "EAGLE3 proposal");
     }
 };
