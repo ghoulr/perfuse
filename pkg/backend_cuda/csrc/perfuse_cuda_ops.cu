@@ -2675,10 +2675,11 @@ struct Qwen3CudaState {
         }
         check_cuda(cudaGetLastError(), "embedding lookup");
 
+        const int norm_threads = std::min(H/4, 1024);
         auto normalize = [&](const DeviceBuf& weight) {
             if constexpr (quantized) {
-                exl3::normalize<<<T, 256, 0, stream>>>(hidden, weight.as<Scalar>(), normed_buf.as<Scalar>(),
-                                                       H, cfg.rms_norm_eps);
+                exl3::normalize<<<T, norm_threads, 0, stream>>>(
+                    hidden, weight.as<Scalar>(), normed_buf.as<Scalar>(), H, cfg.rms_norm_eps);
             } else {
                 launch_rmsnorm(hidden, weight.as<Scalar>(), normed_buf.as<Scalar>(), T);
             }
@@ -2712,8 +2713,8 @@ struct Qwen3CudaState {
         if (NS <= 0) return;
 
         if constexpr (quantized) {
-            exl3::normalize<<<NS, 256, 0, stream>>>(hidden, final_norm.as<Scalar>(), sample_hidden_buf.as<Scalar>(),
-                                                    H, cfg.rms_norm_eps, meta.indices);
+            exl3::normalize<<<NS, norm_threads, 0, stream>>>(
+                hidden, final_norm.as<Scalar>(), sample_hidden_buf.as<Scalar>(), H, cfg.rms_norm_eps, meta.indices);
         } else {
             gather_rmsnorm_kernel<<<NS, 256, 0, stream>>>(hidden, meta.indices,
                 final_norm.as<Scalar>(), sample_hidden_buf.as<Scalar>(), NS, H, cfg.rms_norm_eps);

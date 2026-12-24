@@ -8,6 +8,9 @@
 namespace exl3 {
 using fp16 = __half;
 
+template<class T>
+struct alignas(4*sizeof(T)) Pack { T v[4]; };
+
 __global__ void embed(const fp16* table, const uint32_t* tokens, float* hidden, int width,
                       const uint32_t* previous) {
     int32_t id = static_cast<int32_t>(tokens[blockIdx.x]);
@@ -21,17 +24,31 @@ __global__ void embed(const fp16* table, const uint32_t* tokens, float* hidden, 
 __global__ void normalize(const float* hidden, const fp16* weight, fp16* output, int width, float eps,
                           const uint32_t* indices = nullptr) {
     int row = indices ? indices[blockIdx.x] : blockIdx.x;
-    const auto* x = hidden + size_t(row) * width;
-    float squares = 0;
-    for (int i = threadIdx.x; i < width; i += blockDim.x) squares += x[i]*x[i];
-    __shared__ float sums[8];
+    // Every EXL3 width is a multiple of 128. Retain the first pack
+    // across the reduction so typical widths need only one read.
+    const auto* x = reinterpret_cast<const Pack<float>*>(hidden + size_t(row)*width);
+    const auto* w = reinterpret_cast<const Pack<fp16>*>(weight);
+    auto* y = reinterpret_cast<Pack<fp16>*>(output + size_t(blockIdx.x)*width);
+    auto first = x[threadIdx.x];
+    float squares = 0.f;
+    for (int i = threadIdx.x; i < width/4; i += blockDim.x) {
+        auto a = i == threadIdx.x ? first : x[i];
+        #pragma unroll
+        for (float v : a.v) squares += v*v;
+    }
+    __shared__ float sums[32];
     squares = warp_reduce_sum(squares);
     if ((threadIdx.x & 31) == 0) sums[threadIdx.x >> 5] = squares;
     __syncthreads();
     int lane = threadIdx.x & 31;
-    float inv = rsqrtf(warp_reduce_sum(lane < 8 ? sums[lane] : 0.f) / width + eps);
-    for (int i = threadIdx.x; i < width; i += blockDim.x) {
-        output[size_t(blockIdx.x)*width+i] = __float2half(x[i] * inv * float(weight[i]));
+    float inv = rsqrtf(warp_reduce_sum(lane < (blockDim.x >> 5) ? sums[lane] : 0.f) / width + eps);
+    for (int i = threadIdx.x; i < width/4; i += blockDim.x) {
+        auto a = i == threadIdx.x ? first : x[i];
+        auto scale = w[i];
+        Pack<fp16> result;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) result.v[j] = fp16(a.v[j]*inv*float(scale.v[j]));
+        y[i] = result;
     }
 }
 
@@ -146,13 +163,17 @@ __global__ void transform(const fp16* x, const fp16* scale, fp16* y, int width, 
     scale += size_t(blockIdx.z)*width;
     y += size_t(blockIdx.z)*gridDim.y*width;
     size_t i = size_t(min(row, rows-1))*width + col;
+    auto a = *reinterpret_cast<const Pack<fp16>*>(x+i);
+    auto w = *reinterpret_cast<const Pack<fp16>*>(scale+col);
     float v[4];
     #pragma unroll
-    for (int j = 0; j < 4; ++j) v[j] = __half2float(__hmul(x[i+j], scale[col+j]));
+    for (int j = 0; j < 4; ++j) v[j] = __half2float(__hmul(a.v[j], w.v[j]));
     had128(v, threadIdx.x);
     if (rows == 1) {
+        Pack<fp16> result;
         #pragma unroll
-        for (int j = 0; j < 4; ++j) y[col+j] = __float2half(v[j]);
+        for (int j = 0; j < 4; ++j) result.v[j] = fp16(v[j]);
+        *reinterpret_cast<Pack<fp16>*>(y+col) = result;
         return;
     }
     size_t tile = size_t(row/16)*(width/16) + col/16;
@@ -229,17 +250,22 @@ __global__ void finish(const float* partial, const fp16* scale, Output* dst, int
     const int col = blockIdx.x * 128 + threadIdx.x * 4;
     const int row = blockIdx.y;
     float v[4] = {};
+    #pragma unroll 8
     for (int k = 0; k < splits; ++k) {
         auto p = *reinterpret_cast<const float4*>(partial + (size_t(k)*gridDim.y + row)*outputs + col);
         v[0] += p.x; v[1] += p.y; v[2] += p.z; v[3] += p.w;
     }
     had128(v, threadIdx.x);
+    auto w = *reinterpret_cast<const Pack<fp16>*>(scale+col);
+    auto* out = reinterpret_cast<Pack<Output>*>(dst + size_t(row)*stride + col);
+    Pack<Output> result;
+    if (residual) result = *out;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        float y = v[i] * __half2float(scale[col+i]);
-        size_t pos = size_t(row)*stride + col+i;
-        dst[pos] = Output(residual ? float(dst[pos]) + y : y);
+        float y = v[i] * __half2float(w.v[i]);
+        result.v[i] = Output(residual ? float(result.v[i]) + y : y);
     }
+    *out = result;
 }
 
 // Bound the temporary FP32 partials even for a long prefill.
