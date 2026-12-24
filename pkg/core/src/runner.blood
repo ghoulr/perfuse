@@ -107,11 +107,10 @@ pub fn LoadedModel.from_dir(
     let handle = ModelRunner.init_model(meta)?
     errdefer ModelRunner.destroy_model(handle)
 
-    if !draft_model.is_empty() {
-        if draft_model != "ngram" {
-            fail EngineError.InvalidConfig { msg: "unsupported draft model: $draft_model" }
-        }
+    if draft_model == "ngram" {
         ModelRunner.configure_draft(handle, 0u32)?
+    } else if !draft_model.is_empty() {
+        load_eagle3(handle, draft_model, meta)?
     }
     load_weights(handle, model_dir, meta.vision.is_some())?
     ModelRunner.finalize_model(handle, num_kv_blocks, block_size)?

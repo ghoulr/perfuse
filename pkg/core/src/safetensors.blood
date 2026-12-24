@@ -104,6 +104,7 @@ priv fn parse_tensor_entry(move name: str, obj: std.json.Cursor, payload_len: u6
         .F32 => 4u64
         .I32 => 4u64
         .U32 => 4u64
+        .I64 => 8u64
         _ => 1u64
     }
     let shape: Vec<i64> = []
@@ -229,6 +230,62 @@ priv fn dimension(n: u64) -> u32 fails { EngineError } {
     n.to_u32()
 }
 
+/// Both the target and its draft use the same interleaved CUDA rotary layout.
+priv fn check_mrope(config: std.json.Cursor) fails { std.json.Bad, EngineError } {
+    let .Some(rope) = config.opt_field("rope_scaling")? else { return }
+    let parts = rope.field("mrope_section")?
+    if rope.str_or("rope_type", "default")? != "default" || rope.str_or("type", "default")? != "default" ||
+        !rope.bool_or("mrope_interleaved", false)? || parts.index(0u64)?.as_u64()? != 24u64 ||
+        parts.index(1u64)?.as_u64()? != 20u64 || parts.index(2u64)?.as_u64()? != 20u64 {
+        fail EngineError.InvalidConfig { msg: "unsupported Qwen3-VL rotary layout" }
+    }
+}
+
+/// EAGLE3 shares the target embedding, rotary table, and compute buffers.
+priv fn eagle_vocab(text: str, target: ModelConfig) -> u32 fails { EngineError } {
+    let draft = std.json.Cursor.new(text)
+    try {
+        check_mrope(draft)?
+        let vocab = dimension(draft.field("draft_vocab_size")?.as_u64()?)?
+        if draft.field("model_type")?.as_str()? != "llama" ||
+            draft.field("target_model_type")?.as_str()? != "qwen3_vl" ||
+            draft.field("num_hidden_layers")?.as_u64()? != 1u64 ||
+            draft.field("hidden_act")?.as_str()? != "silu" ||
+            draft.bool_or("attention_bias", false)? || draft.bool_or("mlp_bias", false)? ||
+            draft.bool_or("norm_before_residual", false)? ||
+            draft.field("hidden_size")?.as_u64()? != target.hidden_size.to_u64() ||
+            draft.field("intermediate_size")?.as_u64()? != target.intermediate_size.to_u64() ||
+            draft.field("vocab_size")?.as_u64()? != target.vocab_size.to_u64() ||
+            draft.field("num_attention_heads")?.as_u64()? != target.num_attention_heads.to_u64() ||
+            draft.field("num_key_value_heads")?.as_u64()? != target.num_key_value_heads.to_u64() ||
+            draft.field("head_dim")?.as_u64()? != target.head_dim.to_u64() ||
+            draft.field("rope_theta")?.as_f64()?.to_f32() != target.rope_theta ||
+            draft.field("rms_norm_eps")?.as_f64()?.to_f32() != target.rms_norm_eps ||
+            vocab > target.vocab_size {
+            fail EngineError.InvalidConfig { msg: "incompatible Qwen3-VL EAGLE3 draft" }
+        }
+        vocab
+    } catch {
+        std.json.Bad { .. } => fail EngineError.InvalidConfig { msg: "invalid EAGLE3 config.json" }
+        _ => ?
+    }
+}
+
+priv fn load_eagle3(handle: u64, dir: str, target: ModelMeta) needs { std.sys.Fs, ModelRunner } fails { EngineError } {
+    if target.vision.is_none() {
+        fail EngineError.InvalidConfig { msg: "EAGLE3 requires a Qwen3-VL target" }
+    }
+    let vocab = eagle_vocab(read_json(std.path.join(dir, "config.json"))?, target.config)?
+    ModelRunner.configure_draft(handle, vocab)?
+    let file = SafetensorsFile.open(std.path.join(dir, "model.safetensors"))?
+    defer SafetensorsFile.close(move file)
+    for entry in file.tensors {
+        if entry.name == "t2d" { continue }
+        let name = "draft.${entry.name}"
+        ModelRunner.load_weight(handle, name, entry.dtype, entry.shape.view_of(), file.tensor_bytes(entry))?
+    }
+}
+
 priv fn vision_config(root: std.json.Cursor, hidden: u32, vocab: u32) -> VisionConfig fails { std.json.Bad, EngineError } {
     let vision = root.field("vision_config")?
     let stack = vision.field("deepstack_visual_indexes")?
@@ -282,6 +339,7 @@ pub fn load_config_json(path: str, max_seq_len: u32, use_cuda: bool, use_fp8: bo
             fail EngineError.InvalidConfig { msg: "invalid projection dimensions in config.json" }
         }
         let vision = if vl {
+            check_mrope(cur)?
             Option<VisionConfig>.Some(vision_config(root, hidden_size, vocab_size)?)
         } else {
             Option<VisionConfig>.None

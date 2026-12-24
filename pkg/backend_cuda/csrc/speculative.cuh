@@ -110,7 +110,7 @@ __global__ void advance(Tree* tree, StepMetadata real, StepMetadata check,
                         uint32_t* history, uint32_t* relay) {
     if (tree->cursor >= tree->count) return;
     int i = tree->cursor++;
-    history[real.slots[0]] = check.tokens[tree->selected[i]];
+    if (history) history[real.slots[0]] = check.tokens[tree->selected[i]];
     relay[0] = tree->result[i];
 }
 

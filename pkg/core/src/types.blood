@@ -13,6 +13,8 @@ pub enum DType {
     I32
     U32
     F8E5M2
+    I64
+    Bool
 }
 
 pub fn DType.code(d: DType) -> u32 {
@@ -28,6 +30,8 @@ pub fn DType.code(d: DType) -> u32 {
         .I32 => 8u32
         .U32 => 9u32
         .F8E5M2 => 10u32
+        .I64 => 11u32
+        .Bool => 12u32
     }
 }
 
@@ -44,6 +48,8 @@ pub fn DType.from_safetensors(name: str) -> DType fails { EngineError } {
         "I32" => .I32
         "U32" => .U32
         "F8_E5M2" => .F8E5M2
+        "I64" => .I64
+        "BOOL" => .Bool
         _ => fail EngineError.InvalidWeights { msg: "unsupported safetensors dtype: $name" }
     }
 }

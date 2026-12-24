@@ -838,7 +838,7 @@ __global__ void fused_rope_gqa_decode_d128_kernel(
 }
 
 // General Prefill/Mixed-Batch QK-Norm + RoPE + KV-Scatter kernel.
-template<class T>
+template<class T, bool Normalize = true>
 __global__ void fused_qkv_norm_rope_cache_kernel(
     const T* __restrict__ qkv_buf,
     T* __restrict__ q_buf,
@@ -885,8 +885,8 @@ __global__ void fused_qkv_norm_rope_cache_kernel(
         float inv_rms = rsqrtf(sum_sq / static_cast<float>(head_dim) + eps);
 
         for (int j = lane; j < half; j += 32) {
-            T a_n = __hmul(T(float(q_src[j]) * inv_rms), q_norm_w[j]);
-            T b_n = __hmul(T(float(q_src[j + half]) * inv_rms), q_norm_w[j + half]);
+            T a_n = Normalize ? __hmul(T(float(q_src[j]) * inv_rms), q_norm_w[j]) : q_src[j];
+            T b_n = Normalize ? __hmul(T(float(q_src[j + half]) * inv_rms), q_norm_w[j + half]) : q_src[j + half];
             float af = float(a_n);
             float bf = float(b_n);
             // Interleaved MRoPE [24,20,20]: leftover frequencies use time.
@@ -901,7 +901,7 @@ __global__ void fused_qkv_norm_rope_cache_kernel(
         const T* k_src = qkv_row + q_dim + kv_h * head_dim;
         const T* v_src = qkv_row + q_dim + kv_dim + kv_h * head_dim;
 
-        int slot = slot_mapping[t];
+        int slot = slot_mapping ? slot_mapping[t] : t;
         int phys_blk = slot / block_size;
         int blk_off = slot % block_size;
         size_t kv_base = ((static_cast<size_t>(phys_blk) * num_kv_heads + kv_h) * block_size + blk_off) * head_dim;
@@ -918,8 +918,8 @@ __global__ void fused_qkv_norm_rope_cache_kernel(
         float inv_rms = rsqrtf(sum_sq / static_cast<float>(head_dim) + eps);
 
         for (int j = lane; j < half; j += 32) {
-            T a_n = __hmul(T(float(k_src[j]) * inv_rms), k_norm_w[j]);
-            T b_n = __hmul(T(float(k_src[j + half]) * inv_rms), k_norm_w[j + half]);
+            T a_n = Normalize ? __hmul(T(float(k_src[j]) * inv_rms), k_norm_w[j]) : k_src[j];
+            T b_n = Normalize ? __hmul(T(float(k_src[j + half]) * inv_rms), k_norm_w[j + half]) : k_src[j + half];
             float af = float(a_n);
             float bf = float(b_n);
             // Interleaved MRoPE [24,20,20]: leftover frequencies use time.
@@ -1790,9 +1790,11 @@ struct StepMetadata {
 };
 
 #include "speculative.cuh"
+#include "eagle.cuh"
 
 struct Qwen3CudaState {
     std::unique_ptr<speculative::Decoder> draft;
+    std::unique_ptr<eagle::Model> eagle;
     PerfuseCudaModelConfig cfg;
     cudaStream_t stream = nullptr;
     cublasLtHandle_t lt_handle = nullptr;
@@ -1929,20 +1931,20 @@ struct Qwen3CudaState {
         return m;
     }
 
-    Linear load_linear(int64_t inputs, std::initializer_list<Projection> group,
-                       const __nv_bfloat16* tied = nullptr) {
-        Linear result;
-        result.inputs = static_cast<int>(inputs);
+    static Linear projection(int64_t inputs, std::initializer_list<Projection> group) {
         int64_t outputs = 0;
         for (const auto& part : group) outputs += part.outputs;
         if (outputs > INT_MAX) throw std::runtime_error("projection group too large");
+        Linear result;
+        result.inputs = static_cast<int>(inputs);
         result.outputs = static_cast<int>(outputs);
-        if (use_exl3 && (group.size() != 1 || group.begin()->name != "lm_head" ||
-                         raw_weights.count("lm_head.trellis"))) {
-            for (const auto& part : group) result.quantized.push_back(load_exl3(part, result.inputs));
-            exl3::combine(stream, result.quantized, result.inputs, result.outputs);
-            return result;
-        }
+        return result;
+    }
+
+    Linear load_dense(int64_t inputs, std::initializer_list<Projection> group,
+                      const __nv_bfloat16* tied = nullptr) {
+        Linear result = projection(inputs, group);
+        int outputs = result.outputs;
         if (tied) {
             result.dense = tied;
         } else if (group.size() == 1) {
@@ -1961,6 +1963,19 @@ struct Qwen3CudaState {
             }
         }
         if (!tied) result.dense = result.weight.as<__nv_bfloat16>();
+        return result;
+    }
+
+    Linear load_linear(int64_t inputs, std::initializer_list<Projection> group,
+                       const __nv_bfloat16* tied = nullptr) {
+        if (use_exl3 && (group.size() != 1 || group.begin()->name != "lm_head" ||
+                         raw_weights.count("lm_head.trellis"))) {
+            Linear result = projection(inputs, group);
+            for (const auto& part : group) result.quantized.push_back(load_exl3(part, result.inputs));
+            exl3::combine(stream, result.quantized, result.inputs, result.outputs);
+            return result;
+        }
+        Linear result = load_dense(inputs, group, tied);
         if (cfg.use_fp8) {
             result.fp8 = quantize_to_fp8(result.dense, result.outputs, result.inputs);
             result.weight.reset();
@@ -2047,9 +2062,9 @@ struct Qwen3CudaState {
 
     void run_cublas_gemm(
         int M, int N, int K,
-        const __nv_bfloat16* X,
-        const __nv_bfloat16* W,
-        __nv_bfloat16* Y,
+        const void* X,
+        const void* W,
+        void* Y,
         bool accumulate
     ) {
         const GemmPlan& plan = get_or_create_plan(M, N, K, accumulate);
@@ -2342,6 +2357,7 @@ struct Qwen3CudaState {
         const size_t max_act_k = std::max(H, std::max(Q_DIM, I));
 
         bool moved = false;
+        if (eagle) moved |= eagle->features.ensure(T_pad*3*H*sizeof(__nv_bfloat16));
         if (use_exl3) {
             size_t rows = std::min<size_t>(T_pad, exl3::chunk_rows);
             size_t samples = lm_head.quantized.empty() ? 0 : std::min<size_t>(NS_pad, exl3::chunk_rows);
@@ -2677,7 +2693,7 @@ struct Qwen3CudaState {
     // Prefill, chunked prefill, and mixed batches.
     template<class Scalar>
     void launch_general_forward(int T, int num_seqs, int max_blocks_stride, int NS,
-                                const vision::Batch& media, int partitions = 1, bool verify = false) {
+                                const vision::Batch& media, int partitions = 1, bool verify = false, bool prime = false) {
         const int H = static_cast<int>(cfg.hidden_size);
         const int I = static_cast<int>(cfg.intermediate_size);
         const int V = static_cast<int>(cfg.vocab_size);
@@ -2734,6 +2750,9 @@ struct Qwen3CudaState {
 
             project(lw.down, T, mlp_act_buf, hidden_buf, true);
             if (l < 3) media.apply(stream, hidden, H, l + 1);
+            if (eagle && (verify || prime)) {
+                eagle->save<Scalar>(stream, hidden, T, H, l+1, cfg.num_hidden_layers);
+            }
         }
 
         if (NS <= 0) return;
@@ -2772,12 +2791,12 @@ struct Qwen3CudaState {
     cudaGraphExec_t speculative_graph(int pages) {
 #if CUDART_VERSION >= 12080
         constexpr int n = speculative::nodes;
-        int partitions = decode_partitions(1, pages);
+        int partitions = eagle ? 1 : decode_partitions(1, pages);
         int key = partitions > 1 ? -2 : -1;
         auto it = decode_graphs.find(key);
         if (it != decode_graphs.end()) return it->second.exec;
         // Warm GEMM plans before capturing either branch.
-        decode_graph(1, pages);
+        if (!eagle) decode_graph(1, pages);
         decode_graph(n, 1);
 
         auto* tree = draft->tree.as<speculative::Tree>();
@@ -2790,7 +2809,8 @@ struct Qwen3CudaState {
         cudaGraphConditionalHandle handle;
         check_cuda(cudaGraphConditionalHandleCreate(&handle, entry.graph), "create speculative condition");
         speculative::capture(stream, entry.graph, [&] {
-            speculative::lookup<<<1, 256, 0, stream>>>(handle, tree, real, check, relay, history);
+            if (eagle) eagle::route<<<1, 1, 0, stream>>>(handle, tree);
+            else speculative::lookup<<<1, 256, 0, stream>>>(handle, tree, real, check, relay, history);
         });
         cudaGraphNode_t root, branch;
         size_t count = 1;
@@ -2798,15 +2818,21 @@ struct Qwen3CudaState {
         cudaGraphNodeParams params{};
         params.type = cudaGraphNodeTypeConditional;
         params.conditional.handle = handle;
-        params.conditional.type = cudaGraphCondTypeSwitch;
-        params.conditional.size = 2;
+        params.conditional.type = eagle ? cudaGraphCondTypeIf : cudaGraphCondTypeSwitch;
+        params.conditional.size = eagle ? 1 : 2;
 #if CUDART_VERSION >= 13000
         check_cuda(cudaGraphAddNode(&branch, entry.graph, &root, nullptr, 1, &params), "add speculative branch");
 #else
         check_cuda(cudaGraphAddNode(&branch, entry.graph, &root, 1, &params), "add speculative branch");
 #endif
-        speculative::capture(stream, params.conditional.phGraph_out[0], [&] { launch_decode(1, partitions); });
-        speculative::capture(stream, params.conditional.phGraph_out[1], [&] {
+        if (!eagle) {
+            speculative::capture(stream, params.conditional.phGraph_out[0], [&] { launch_decode(1, partitions); });
+        }
+        speculative::capture(stream, params.conditional.phGraph_out[eagle ? 0 : 1], [&] {
+            if (eagle) {
+                if (use_exl3) eagle->propose<__half>(*this, tree, real, check);
+                else eagle->propose<__nv_bfloat16>(*this, tree, real, check);
+            }
             speculative::prepare<<<1, 32, 0, stream>>>(tree, real, check, total_kv_slots, cfg.max_seq_len);
             if (use_exl3) launch_general_forward<__half>(n, 1, graph_max_blocks, n, {nullptr, 0, images}, 1, true);
             else launch_general_forward<__nv_bfloat16>(n, 1, graph_max_blocks, n, {nullptr, 0, images}, 1, true);
@@ -2946,6 +2972,7 @@ struct Qwen3CudaState {
             image_grid.ensure(size_t(cfg.max_seq_len) * sizeof(ushort2));
         }
 #endif
+        if (eagle) eagle->init(*this);
         raw_weights.clear();
 
         size_t half = cfg.head_dim / 2;
@@ -2982,7 +3009,7 @@ struct Qwen3CudaState {
             v_cache[i].ensure(layer_kv_bytes);
         }
 
-        if (draft) draft->init(total_kv_slots, k_cache, v_cache);
+        if (draft) draft->init(eagle ? 0 : total_kv_slots, k_cache, v_cache);
         cublas_workspace.ensure(WORKSPACE_BYTES);
         ensure_scratchpads(1024, GRAPH_MAX_BATCH, GRAPH_MAX_BATCH, static_cast<size_t>(GRAPH_MAX_BATCH) * graph_max_blocks);
         if (fp8) {
@@ -3102,7 +3129,7 @@ struct Qwen3CudaState {
                 throw std::runtime_error("invalid query_starts range");
             }
             uint32_t ctx_len = context_lens_ptr[s];
-            if (ctx_len < q_len || ctx_len > cfg.max_seq_len) {
+            if (ctx_len < q_len || ctx_len > cfg.max_seq_len || (eagle && ctx_len > total_kv_slots)) {
                 throw std::runtime_error("invalid context_len");
             }
             uint32_t needed_blocks = (ctx_len + block_size - 1) / block_size;
@@ -3166,29 +3193,35 @@ struct Qwen3CudaState {
                          prev_sample_slots_len && prev_sample_slots_ptr[0] == 0 &&
                          sampling_ptr[0].temperature == 0 && sample_seq_ids_ptr[0] == draft->owner &&
                          context_lens_ptr[0] == draft->context+1 && positions_ptr[0] == draft->position+1;
+        bool prime = eagle && !speculate && num_seqs == 1 && NS == 1 &&
+                     sampling_ptr[0].temperature == 0 && sample_token_indices_ptr[0] == T-1;
+        if (prime && prev_sample_slots_len) {
+            for (size_t i = 1; i < T; ++i) if (prev_sample_slots_ptr[i] >= 0) prime = false;
+        }
         auto graph = speculate ? speculative_graph(max_blocks_per_seq) :
-                     is_canonical_decode ? decode_graph(T, max_blocks_per_seq) : nullptr;
+                     is_canonical_decode && !prime ? decode_graph(T, max_blocks_per_seq) : nullptr;
         check_cuda(cudaMemcpyAsync(d_meta_packed.ptr, slot.metadata.ptr, bytes, cudaMemcpyHostToDevice, stream), "upload step");
         if (draft) {
-            if (!speculate) {
+            if (!eagle && !speculate) {
                 check_cuda(cudaMemsetAsync(draft->tree.ptr, 0, sizeof(speculative::Tree), stream), "discard speculative tree");
                 speculative::remember<<<(T+255)/256, 256, 0, stream>>>(
                     StepMetadata(d_meta_packed.ptr, T, NS, num_seqs), T, out_tokens_dev.as<uint32_t>(),
                     draft->history.as<uint32_t>());
                 check_cuda(cudaGetLastError(), "record token history");
             }
-            draft->active = num_seqs == 1 && NS == 1 && sample_token_indices_ptr[0] == T-1;
+            draft->active = eagle ? prime || speculate :
+                            num_seqs == 1 && NS == 1 && sample_token_indices_ptr[0] == T-1;
             if (draft->active) {
                 draft->owner = sample_seq_ids_ptr[0];
                 draft->position = positions_ptr[T-1];
                 draft->context = context_lens_ptr[0];
             }
         }
-        if (is_canonical_decode) {
+        if (graph) {
             check_cuda(cudaGraphLaunch(graph, stream), "launch decode graph");
         } else {
-            if (use_exl3) launch_general_forward<__half>(T, num_seqs, stride, NS, media);
-            else launch_general_forward<__nv_bfloat16>(T, num_seqs, stride, NS, media);
+            if (use_exl3) launch_general_forward<__half>(T, num_seqs, stride, NS, media, 1, false, prime);
+            else launch_general_forward<__nv_bfloat16>(T, num_seqs, stride, NS, media, 1, false, prime);
         }
 
         // The next embedding reads out_tokens_dev directly. Snapshot before its sampler overwrites it.
@@ -3203,6 +3236,11 @@ struct Qwen3CudaState {
                                        cudaMemcpyDeviceToHost, copy_stream), "download samples");
         }
         check_cuda(cudaEventRecord(slot.copied, copy_stream), "record copy");
+        if (prime) {
+            StepMetadata real(d_meta_packed.ptr, T, NS, num_seqs);
+            if (use_exl3) eagle->prefill<__half>(*this, real, T, media.grid);
+            else eagle->prefill<__nv_bfloat16>(*this, real, T, media.grid);
+        }
         slot.pending = true;
         slot.count = last_count = NS;
         uint32_t submitted = next_slot;
@@ -3294,8 +3332,17 @@ int32_t perfuse_cuda_configure_draft(uint64_t handle, uint32_t vocab_size) {
             throw std::runtime_error("configure speculation once before loading weights");
         }
         if (CUDART_VERSION < 12080 || state->cfg.use_fp8 || state->cfg.head_dim != 128 ||
-            state->cfg.max_seq_len > INT_MAX - speculative::nodes || vocab_size) {
-            throw std::runtime_error("ngram decoding requires CUDA 12.8+, 128-wide heads and BF16 or EXL3");
+            state->cfg.max_seq_len > INT_MAX - 2*speculative::nodes) {
+            throw std::runtime_error("speculation requires CUDA 12.8+, 128-wide heads and BF16 or EXL3");
+        }
+        if (vocab_size) {
+            const auto& c = state->cfg;
+            if (vocab_size > c.vocab_size || vocab_size < eagle::beam || vocab_size > 65535 ||
+                c.hidden_size % 256 || c.hidden_size > 8192 || c.intermediate_size % 8 ||
+                c.intermediate_size < 3*c.hidden_size || c.num_hidden_layers < 10) {
+                throw std::runtime_error("unsupported EAGLE3 target dimensions");
+            }
+            state->eagle = std::make_unique<eagle::Model>(vocab_size);
         }
         state->draft = std::make_unique<speculative::Decoder>();
         return 0;
@@ -3408,6 +3455,14 @@ int32_t perfuse_cuda_load_weight(
             numel *= d;
         }
 
+        if (state->eagle && name == "draft.d2t") {
+            if (dtype_code != 11 || shape_len != 1 || shape[0] != state->eagle->vocab ||
+                data_len != size_t(state->eagle->vocab)*sizeof(int64_t)) {
+                throw std::runtime_error("unexpected EAGLE3 vocabulary map shape or dtype");
+            }
+            state->eagle->load_mapping(data_ptr, state->cfg.vocab_size);
+            return 0;
+        }
         size_t elem_bytes = 0;
         if (dtype_code == 0 || dtype_code == 1) elem_bytes = 2; // BF16 or F16
         else if (dtype_code == 2) elem_bytes = 4;               // F32
