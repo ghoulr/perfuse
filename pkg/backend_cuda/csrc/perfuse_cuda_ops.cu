@@ -392,92 +392,6 @@ __global__ void rmsnorm_kernel(
     }
 }
 
-// Coalesced float4 Fused Split-K Reduction + Residual Add + RMSNorm!
-// Reduces `partial[GRID_SK, B, H]` (FP32 from Grid-Split-K o_proj / down_proj),
-// adds to `hidden[B, H]` (BF16 in/out), and writes RMSNormed output to `normed[B, H]`.
-// Grid: B blocks, Block: 128 threads (4 warps). Requires H % 8 == 0.
-template <int GRID_SK>
-__global__ void fused_splitk_add_rmsnorm_kernel(
-    const float* __restrict__ partial,   // [GRID_SK, B, H]
-    __nv_bfloat16* __restrict__ hidden,  // [B, H] (in/out)
-    const __nv_bfloat16* __restrict__ w, // [H]
-    __nv_bfloat16* __restrict__ normed,  // [B, H] (out)
-    int B, int H, float eps
-) {
-    int row = blockIdx.x;
-    if (row >= B) return;
-    int tid = threadIdx.x;
-    int vecs = H >> 3; // number of 8-element groups (each is 2 x float4 = 1 x Bf16x8)
-
-    Bf16x8* h_vec = reinterpret_cast<Bf16x8*>(hidden + static_cast<size_t>(row) * H);
-    const Bf16x8* w_vec = reinterpret_cast<const Bf16x8*>(w);
-    Bf16x8* n_vec = reinterpret_cast<Bf16x8*>(normed + static_cast<size_t>(row) * H);
-
-    float sum_sq = 0.0f;
-    for (int vi = tid; vi < vecs; vi += blockDim.x) {
-        Bf16x8 hp = h_vec[vi];
-        float2 f0 = __bfloat1622float2(hp.v[0]);
-        float2 f1 = __bfloat1622float2(hp.v[1]);
-        float2 f2 = __bfloat1622float2(hp.v[2]);
-        float2 f3 = __bfloat1622float2(hp.v[3]);
-        float s0 = f0.x, s1 = f0.y, s2 = f1.x, s3 = f1.y;
-        float s4 = f2.x, s5 = f2.y, s6 = f3.x, s7 = f3.y;
-
-        #pragma unroll
-        for (int g = 0; g < GRID_SK; ++g) {
-            const float4* p4 = reinterpret_cast<const float4*>(
-                partial + ((static_cast<size_t>(g) * B + row) * H)
-            );
-            float4 a = p4[vi * 2];
-            float4 b = p4[vi * 2 + 1];
-            s0 += a.x; s1 += a.y; s2 += a.z; s3 += a.w;
-            s4 += b.x; s5 += b.y; s6 += b.z; s7 += b.w;
-        }
-
-        Bf16x8 out_h;
-        out_h.v[0] = __floats2bfloat162_rn(s0, s1);
-        out_h.v[1] = __floats2bfloat162_rn(s2, s3);
-        out_h.v[2] = __floats2bfloat162_rn(s4, s5);
-        out_h.v[3] = __floats2bfloat162_rn(s6, s7);
-        h_vec[vi] = out_h;
-
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            float2 rf = __bfloat1622float2(out_h.v[k]);
-            sum_sq += rf.x * rf.x + rf.y * rf.y;
-        }
-    }
-
-    sum_sq = warp_reduce_sum(sum_sq);
-    __shared__ float warp_sums[4];
-    int lane = tid & 31;
-    int wid = tid >> 5;
-    if (lane == 0) warp_sums[wid] = sum_sq;
-    __syncthreads();
-
-    float total = (tid < 4) ? warp_sums[tid] : 0.0f;
-    if (wid == 0) total = warp_reduce_sum(total);
-    __shared__ float inv_rms;
-    if (tid == 0) {
-        inv_rms = rsqrtf(total / static_cast<float>(H) + eps);
-    }
-    __syncthreads();
-
-    float scale = inv_rms;
-    for (int vi = tid; vi < vecs; vi += blockDim.x) {
-        Bf16x8 xp = h_vec[vi];
-        Bf16x8 wp = w_vec[vi];
-        Bf16x8 op;
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            float2 f = __bfloat1622float2(xp.v[k]);
-            __nv_bfloat162 n2 = __floats2bfloat162_rn(f.x * scale, f.y * scale);
-            op.v[k] = __hmul2(n2, wp.v[k]);
-        }
-        n_vec[vi] = op;
-    }
-}
-
 __global__ void gather_rmsnorm_kernel(
     const __nv_bfloat16* __restrict__ hidden,
     const uint32_t* __restrict__ sample_indices,
@@ -665,227 +579,6 @@ __global__ void fused_gate_up_silu_gemv_kernel(
             float silu_g = gf / (1.0f + expf(-gf));
             Y[static_cast<size_t>(m) * I + n] = __float2bfloat16(silu_g * uf);
         }
-    }
-}
-
-// High-bandwidth SM 8.9 Tensor Core Grid-Split-K BF16 GEMM for M in 5..32.
-// Computes Y[M, N] = X[M, K] @ W[N, K]^T (writes BF16 if !WRITE_PARTIAL, else FP32 partial [GRID_SK, M, N]).
-// Requires N % 8 == 0, K % 32 == 0, M <= M_TILES * 16.
-template <int M_TILES, int WARPS, int GRID_SK, bool WRITE_PARTIAL>
-__global__ void mma_small_m_bf16_kernel(
-    const __nv_bfloat16* __restrict__ X,
-    const __nv_bfloat16* __restrict__ W,
-    void* __restrict__ OUT,
-    int M, int N, int K
-) {
-    const int warp_id = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int group = lane >> 2;
-    const int tg = lane & 3;
-    const int n_base = blockIdx.x * 8;
-    const int gsk = blockIdx.y;
-    if (n_base >= N) return;
-
-    float d0[M_TILES], d1[M_TILES], d2[M_TILES], d3[M_TILES];
-    #pragma unroll
-    for (int mt = 0; mt < M_TILES; ++mt) {
-        d0[mt] = d1[mt] = d2[mt] = d3[mt] = 0.0f;
-    }
-
-    const int k_chunks = K >> 5;
-    const int total_workers = GRID_SK * WARPS;
-    const int worker_id = gsk * WARPS + warp_id;
-    const int chunks_per_worker = (k_chunks + total_workers - 1) / total_workers;
-    const int c_start = worker_id * chunks_per_worker;
-    const int c_end = min(c_start + chunks_per_worker, k_chunks);
-
-    __shared__ uint32_t sw[WARPS][8][16];
-    const int n_row = n_base + group;
-
-    for (int c = c_start; c < c_end; ++c) {
-        int k = c << 5;
-        uint4 wv = *reinterpret_cast<const uint4*>(W + static_cast<size_t>(n_row) * K + k + tg * 8);
-        sw[warp_id][group][tg * 4 + 0] = wv.x;
-        sw[warp_id][group][tg * 4 + 1] = wv.y;
-        sw[warp_id][group][tg * 4 + 2] = wv.z;
-        sw[warp_id][group][tg * 4 + 3] = wv.w;
-        __syncwarp();
-
-        uint32_t b0 = sw[warp_id][group][tg],     b1 = sw[warp_id][group][tg + 4];
-        uint32_t b2 = sw[warp_id][group][tg + 8], b3 = sw[warp_id][group][tg + 12];
-
-        #pragma unroll
-        for (int mt = 0; mt < M_TILES; ++mt) {
-            int row0 = mt * 16 + group;
-            int row1 = row0 + 8;
-            uint32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-            if (row0 < M) {
-                const uint32_t* xp0 = reinterpret_cast<const uint32_t*>(X + static_cast<size_t>(row0) * K + k);
-                a0 = xp0[tg]; a2 = xp0[tg + 4];
-            }
-            if (row1 < M) {
-                const uint32_t* xp1 = reinterpret_cast<const uint32_t*>(X + static_cast<size_t>(row1) * K + k);
-                a1 = xp1[tg]; a3 = xp1[tg + 4];
-            }
-            mma_m16n8k16_bf16(d0[mt], d1[mt], d2[mt], d3[mt], a0, a1, a2, a3, b0, b1);
-
-            a0 = a1 = a2 = a3 = 0;
-            if (row0 < M) {
-                const uint32_t* xp0 = reinterpret_cast<const uint32_t*>(X + static_cast<size_t>(row0) * K + k + 16);
-                a0 = xp0[tg]; a2 = xp0[tg + 4];
-            }
-            if (row1 < M) {
-                const uint32_t* xp1 = reinterpret_cast<const uint32_t*>(X + static_cast<size_t>(row1) * K + k + 16);
-                a1 = xp1[tg]; a3 = xp1[tg + 4];
-            }
-            mma_m16n8k16_bf16(d0[mt], d1[mt], d2[mt], d3[mt], a0, a1, a2, a3, b2, b3);
-        }
-    }
-
-    __shared__ float smem[WARPS][M_TILES * 16][8];
-    #pragma unroll
-    for (int mt = 0; mt < M_TILES; ++mt) {
-        int r0 = mt * 16 + group;
-        int r1 = r0 + 8;
-        smem[warp_id][r0][tg * 2]     = d0[mt];
-        smem[warp_id][r0][tg * 2 + 1] = d1[mt];
-        smem[warp_id][r1][tg * 2]     = d2[mt];
-        smem[warp_id][r1][tg * 2 + 1] = d3[mt];
-    }
-    __syncthreads();
-
-    const int total_out = M * 8;
-    for (int idx = threadIdx.x; idx < total_out; idx += blockDim.x) {
-        int m = idx >> 3;
-        int col = idx & 7;
-        float sum = 0.0f;
-        #pragma unroll
-        for (int w = 0; w < WARPS; ++w) sum += smem[w][m][col];
-        if constexpr (WRITE_PARTIAL) {
-            float* pout = reinterpret_cast<float*>(OUT) + (static_cast<size_t>(gsk) * M + m) * N + (n_base + col);
-            *pout = sum;
-        } else {
-            __nv_bfloat16* bout = reinterpret_cast<__nv_bfloat16*>(OUT) + static_cast<size_t>(m) * N + (n_base + col);
-            *bout = __float2bfloat16(sum);
-        }
-    }
-}
-
-// Fused Gate+Up Tensor Core MMA + SiLU*Up for M in 5..32 (I % 8 == 0, H % 32 == 0).
-template <int M_TILES, int WARPS>
-__global__ void fused_gate_up_silu_mma_kernel(
-    const __nv_bfloat16* __restrict__ X,
-    const __nv_bfloat16* __restrict__ W_gate_up,
-    __nv_bfloat16* __restrict__ Y,
-    int M, int I, int H
-) {
-    const int warp_id = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int group = lane >> 2;
-    const int tg = lane & 3;
-    const int n_base = blockIdx.x * 8;
-    if (n_base >= I) return;
-
-    const __nv_bfloat16* W_gate = W_gate_up;
-    const __nv_bfloat16* W_up   = W_gate_up + static_cast<size_t>(I) * H;
-
-    float g0[M_TILES], g1[M_TILES], g2[M_TILES], g3[M_TILES];
-    float u0[M_TILES], u1[M_TILES], u2[M_TILES], u3[M_TILES];
-    #pragma unroll
-    for (int mt = 0; mt < M_TILES; ++mt) {
-        g0[mt] = g1[mt] = g2[mt] = g3[mt] = 0.0f;
-        u0[mt] = u1[mt] = u2[mt] = u3[mt] = 0.0f;
-    }
-
-    const int k_chunks = H >> 5;
-    const int chunks_per_warp = (k_chunks + WARPS - 1) / WARPS;
-    const int c_start = warp_id * chunks_per_warp;
-    const int c_end = min(c_start + chunks_per_warp, k_chunks);
-
-    __shared__ uint32_t sw_g[WARPS][8][16];
-    __shared__ uint32_t sw_u[WARPS][8][16];
-    const int n_row = n_base + group;
-
-    for (int c = c_start; c < c_end; ++c) {
-        int k = c << 5;
-        uint4 wgv = *reinterpret_cast<const uint4*>(W_gate + static_cast<size_t>(n_row) * H + k + tg * 8);
-        uint4 wuv = *reinterpret_cast<const uint4*>(W_up   + static_cast<size_t>(n_row) * H + k + tg * 8);
-        sw_g[warp_id][group][tg * 4 + 0] = wgv.x;
-        sw_g[warp_id][group][tg * 4 + 1] = wgv.y;
-        sw_g[warp_id][group][tg * 4 + 2] = wgv.z;
-        sw_g[warp_id][group][tg * 4 + 3] = wgv.w;
-        sw_u[warp_id][group][tg * 4 + 0] = wuv.x;
-        sw_u[warp_id][group][tg * 4 + 1] = wuv.y;
-        sw_u[warp_id][group][tg * 4 + 2] = wuv.z;
-        sw_u[warp_id][group][tg * 4 + 3] = wuv.w;
-        __syncwarp();
-
-        uint32_t bg0 = sw_g[warp_id][group][tg],     bg1 = sw_g[warp_id][group][tg + 4];
-        uint32_t bu0 = sw_u[warp_id][group][tg],     bu1 = sw_u[warp_id][group][tg + 4];
-        uint32_t bg2 = sw_g[warp_id][group][tg + 8], bg3 = sw_g[warp_id][group][tg + 12];
-        uint32_t bu2 = sw_u[warp_id][group][tg + 8], bu3 = sw_u[warp_id][group][tg + 12];
-
-        #pragma unroll
-        for (int mt = 0; mt < M_TILES; ++mt) {
-            int row0 = mt * 16 + group;
-            int row1 = row0 + 8;
-            uint32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-            if (row0 < M) {
-                const uint32_t* xp0 = reinterpret_cast<const uint32_t*>(X + static_cast<size_t>(row0) * H + k);
-                a0 = xp0[tg]; a2 = xp0[tg + 4];
-            }
-            if (row1 < M) {
-                const uint32_t* xp1 = reinterpret_cast<const uint32_t*>(X + static_cast<size_t>(row1) * H + k);
-                a1 = xp1[tg]; a3 = xp1[tg + 4];
-            }
-            mma_m16n8k16_bf16(g0[mt], g1[mt], g2[mt], g3[mt], a0, a1, a2, a3, bg0, bg1);
-            mma_m16n8k16_bf16(u0[mt], u1[mt], u2[mt], u3[mt], a0, a1, a2, a3, bu0, bu1);
-
-            a0 = a1 = a2 = a3 = 0;
-            if (row0 < M) {
-                const uint32_t* xp0 = reinterpret_cast<const uint32_t*>(X + static_cast<size_t>(row0) * H + k + 16);
-                a0 = xp0[tg]; a2 = xp0[tg + 4];
-            }
-            if (row1 < M) {
-                const uint32_t* xp1 = reinterpret_cast<const uint32_t*>(X + static_cast<size_t>(row1) * H + k + 16);
-                a1 = xp1[tg]; a3 = xp1[tg + 4];
-            }
-            mma_m16n8k16_bf16(g0[mt], g1[mt], g2[mt], g3[mt], a0, a1, a2, a3, bg2, bg3);
-            mma_m16n8k16_bf16(u0[mt], u1[mt], u2[mt], u3[mt], a0, a1, a2, a3, bu2, bu3);
-        }
-    }
-
-    __shared__ float sm_g[WARPS][M_TILES * 16][8];
-    __shared__ float sm_u[WARPS][M_TILES * 16][8];
-    #pragma unroll
-    for (int mt = 0; mt < M_TILES; ++mt) {
-        int r0 = mt * 16 + group;
-        int r1 = r0 + 8;
-        sm_g[warp_id][r0][tg * 2]     = g0[mt];
-        sm_g[warp_id][r0][tg * 2 + 1] = g1[mt];
-        sm_g[warp_id][r1][tg * 2]     = g2[mt];
-        sm_g[warp_id][r1][tg * 2 + 1] = g3[mt];
-        sm_u[warp_id][r0][tg * 2]     = u0[mt];
-        sm_u[warp_id][r0][tg * 2 + 1] = u1[mt];
-        sm_u[warp_id][r1][tg * 2]     = u2[mt];
-        sm_u[warp_id][r1][tg * 2 + 1] = u3[mt];
-    }
-    __syncthreads();
-
-    const int total_out = M * 8;
-    for (int idx = threadIdx.x; idx < total_out; idx += blockDim.x) {
-        int m = idx >> 3;
-        int col = idx & 7;
-        float gs = 0.0f, us = 0.0f;
-        #pragma unroll
-        for (int w = 0; w < WARPS; ++w) {
-            gs += sm_g[w][m][col];
-            us += sm_u[w][m][col];
-        }
-        float gf = __bfloat162float(__float2bfloat16(gs));
-        float uf = __bfloat162float(__float2bfloat16(us));
-        float silu_g = gf / (1.0f + expf(-gf));
-        Y[static_cast<size_t>(m) * I + (n_base + col)] = __float2bfloat16(silu_g * uf);
     }
 }
 
@@ -2059,8 +1752,6 @@ struct Qwen3CudaState {
     DeviceBuf cublas_workspace;
     static constexpr size_t WORKSPACE_BYTES = 32ULL * 1024ULL * 1024ULL;
     static constexpr int GRAPH_MAX_BATCH = 32;
-    static constexpr int SPLIT_K_GRID = 4;
-    static constexpr int MAX_SPLIT_K_GRID = 8;
 
     std::unordered_map<GemmKey, GemmPlan, GemmKeyHash> gemm_cache;
     std::unordered_map<int, DecodeGraphEntry> decode_graphs;
@@ -2098,7 +1789,6 @@ struct Qwen3CudaState {
     DeviceBuf attn_out_buf;
     DeviceBuf gate_up_buf;
     DeviceBuf mlp_act_buf;
-    DeviceBuf splitk_buf; // FP32 [SPLIT_K_GRID, GRAPH_MAX_BATCH, H]
     DeviceBuf act_fp8_buf; // E4M3 quantized activations for SM 8.9 cuBLASLt FP8
     DeviceBuf d_act_scale; // [1] float dynamic activation scale
     DeviceBuf d_amax_scratch; // [1024] float per-block absmax scratchpad
@@ -2260,14 +1950,7 @@ struct Qwen3CudaState {
         }
     }
 
-    // Auto-tunes cuBLASLt across top-16 heuristic algorithms ONCE per (M, N, K, accum) when
-    // sample tensors are provided (outside CUDA Graph capture).
-    const GemmPlan& get_or_create_plan(
-        int M, int N, int K, bool accumulate,
-        const __nv_bfloat16* tune_X = nullptr,
-        const __nv_bfloat16* tune_W = nullptr,
-        __nv_bfloat16* tune_Y = nullptr
-    ) {
+    const GemmPlan& get_or_create_plan(int M, int N, int K, bool accumulate) {
         GemmKey key{M, N, K, accumulate ? 1 : 0, 0};
         auto it = gemm_cache.find(key);
         if (it != gemm_cache.end()) {
@@ -2293,62 +1976,19 @@ struct Qwen3CudaState {
                 pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)
             ), "PrefWorkspace");
 
-            constexpr int MAX_HEURS = 16;
-            cublasLtMatmulHeuristicResult_t heurs[MAX_HEURS]{};
+            cublasLtMatmulHeuristicResult_t best{};
             int returned = 0;
             check_cublas(cublasLtMatmulAlgoGetHeuristic(
                 lt_handle, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
-                pref, MAX_HEURS, heurs, &returned
+                pref, 1, &best, &returned
             ), "GetHeuristic");
             cublasLtMatmulPreferenceDestroy(pref);
             pref = nullptr;
-            if (returned == 0) {
+            if (returned == 0 || best.state != CUBLAS_STATUS_SUCCESS) {
                 throw std::runtime_error("cublasLt found no heuristic algorithm for dense GEMM");
             }
 
-            plan.algo = heurs[0].algo;
-            if (returned > 1 && tune_X != nullptr && tune_W != nullptr && tune_Y != nullptr) {
-                // Only auto-tune outside stream capture.
-                cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-                if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
-                    const float alpha = 1.0f;
-                    const float beta = accumulate ? 1.0f : 0.0f;
-                    cudaEvent_t e0 = nullptr, e1 = nullptr;
-                    cudaEventCreate(&e0);
-                    cudaEventCreate(&e1);
-                    float best_ms = 1e30f;
-                    for (int i = 0; i < returned; ++i) {
-                        if (heurs[i].state != CUBLAS_STATUS_SUCCESS) continue;
-                        cublasStatus_t st = cublasLtMatmul(
-                            lt_handle, plan.op_desc, &alpha,
-                            tune_W, plan.a_desc, tune_X, plan.b_desc, &beta,
-                            tune_Y, plan.c_desc, tune_Y, plan.c_desc,
-                            &heurs[i].algo, cublas_workspace.ptr, WORKSPACE_BYTES, stream
-                        );
-                        if (st != CUBLAS_STATUS_SUCCESS) continue;
-                        cudaStreamSynchronize(stream);
-                        cudaEventRecord(e0, stream);
-                        for (int it_n = 0; it_n < 5; ++it_n) {
-                            cublasLtMatmul(
-                                lt_handle, plan.op_desc, &alpha,
-                                tune_W, plan.a_desc, tune_X, plan.b_desc, &beta,
-                                tune_Y, plan.c_desc, tune_Y, plan.c_desc,
-                                &heurs[i].algo, cublas_workspace.ptr, WORKSPACE_BYTES, stream
-                            );
-                        }
-                        cudaEventRecord(e1, stream);
-                        cudaEventSynchronize(e1);
-                        float ms = 0.0f;
-                        cudaEventElapsedTime(&ms, e0, e1);
-                        if (ms < best_ms) {
-                            best_ms = ms;
-                            plan.algo = heurs[i].algo;
-                        }
-                    }
-                    cudaEventDestroy(e0);
-                    cudaEventDestroy(e1);
-                }
-            }
+            plan.algo = best.algo;
         } catch (...) {
             if (pref) cublasLtMatmulPreferenceDestroy(pref);
             throw;
@@ -2666,7 +2306,6 @@ struct Qwen3CudaState {
         moved |= attn_out_buf.ensure(T_pad * Q_DIM * sizeof(__nv_bfloat16));
         moved |= gate_up_buf.ensure(T_pad * (2 * I) * sizeof(__nv_bfloat16));
         moved |= mlp_act_buf.ensure(T_pad * I * sizeof(__nv_bfloat16));
-        moved |= splitk_buf.ensure(static_cast<size_t>(SPLIT_K_GRID) * GRAPH_MAX_BATCH * H * sizeof(float));
         if (cfg.use_fp8 != 0) {
             moved |= act_fp8_buf.ensure(std::max<size_t>(T_pad, NS_pad) * max_act_k);
             moved |= d_act_scale.ensure(sizeof(float));
@@ -2692,10 +2331,7 @@ struct Qwen3CudaState {
         }
     }
 
-    // Ultra-optimized Pure Decode Forward (100% CUDA Graph capturable, B in 1..GRAPH_MAX_BATCH).
-    // Uses packed metadata pointers, fused QK-Norm+RoPE+KV+GQA-PagedAttention,
-    // SM89 Tensor Core Grid-Split-K GEMM + coalesced fused_splitk_add_rmsnorm,
-    // and fused Gate+Up+SiLU*Up!
+    // Pure decode uses a fixed metadata layout and a graph per batch size.
     void launch_decode_forward(int B) {
         const int H = static_cast<int>(cfg.hidden_size);
         const int I = static_cast<int>(cfg.intermediate_size);
@@ -2718,13 +2354,7 @@ struct Qwen3CudaState {
         const bool use_fused_gqa_d128 = (D == 128) && (gqa_ratio == 1 || gqa_ratio == 2 || gqa_ratio == 4);
         const bool fp8 = (cfg.use_fp8 != 0);
         const int B_pad = (B + 15) & ~15;
-        // BF16 path: B=5..16 uses custom SM89 Grid-Split-K MMA; B=17..32 uses cuBLASLt + fused MLP MMA.
-        // FP8 path: B=1..2 uses 128-bit vec16 W8A16 GEMV; B=3..32 uses SM 8.9 660-TFLOPS cuBLASLt FP8
-        // with fused RMSNorm+Quant and fused SiLU+Quant!
-        const bool use_mma_16 = (!fp8) && (B >= 5 && B <= 16)
-            && ((H & 31) == 0) && ((I & 31) == 0) && ((Q_DIM & 31) == 0) && ((QKV_DIM & 7) == 0);
-        const bool use_fused_mlp_32 = (!fp8) && (B >= 5 && B <= GRAPH_MAX_BATCH)
-            && ((H & 31) == 0) && ((I & 7) == 0);
+        // Use vectorized GEMV for small batches and cuBLASLt for larger projections.
         const bool use_gemv_decode = (!fp8) && (B >= 1 && B <= 4) && ((H & 7) == 0) && ((I & 7) == 0) && ((Q_DIM & 7) == 0);
 
         const bool use_fp8_cublas = fp8 && (B >= 3 && B <= GRAPH_MAX_BATCH)
@@ -2759,10 +2389,6 @@ struct Qwen3CudaState {
                 run_cublas_fp8_prequant(B_pad, QKV_DIM, H, lw.qkv.fp8, qkv_buf.as<__nv_bfloat16>(), false);
             } else if (fp8) {
                 run_fp8_linear(B, QKV_DIM, H, normed_buf.as<__nv_bfloat16>(), lw.qkv.fp8, qkv_buf.as<__nv_bfloat16>(), false);
-            } else if (use_mma_16) {
-                mma_small_m_bf16_kernel<1, 4, 1, false><<<dim3(QKV_DIM / 8, 1), 128, 0, stream>>>(
-                    normed_buf.as<__nv_bfloat16>(), lw.qkv.dense, qkv_buf.ptr, B, QKV_DIM, H);
-                check_cuda(cudaGetLastError(), "mma_qkv");
             } else {
                 run_gemm(B, QKV_DIM, H, normed_buf.as<__nv_bfloat16>(), lw.qkv.dense, qkv_buf.as<__nv_bfloat16>(), false);
             }
@@ -2879,16 +2505,6 @@ struct Qwen3CudaState {
                 } else {
                     launch_rmsnorm(hidden_buf.as<__nv_bfloat16>(), lw.post_attention_layernorm.as<__nv_bfloat16>(), normed_buf.as<__nv_bfloat16>(), B);
                 }
-            } else if (use_mma_16) {
-                mma_small_m_bf16_kernel<1, 4, SPLIT_K_GRID, true><<<dim3(H / 8, SPLIT_K_GRID), 128, 0, stream>>>(
-                    attn_out_buf.as<__nv_bfloat16>(), lw.o.dense, splitk_buf.ptr, B, H, Q_DIM);
-                check_cuda(cudaGetLastError(), "mma_o_proj");
-
-                fused_splitk_add_rmsnorm_kernel<SPLIT_K_GRID><<<B, 128, 0, stream>>>(
-                    splitk_buf.as<float>(), hidden_buf.as<__nv_bfloat16>(),
-                    lw.post_attention_layernorm.as<__nv_bfloat16>(), normed_buf.as<__nv_bfloat16>(),
-                    B, H, cfg.rms_norm_eps);
-                check_cuda(cudaGetLastError(), "fused_splitk_add_rmsnorm(post_attn)");
             } else {
                 run_gemm(B, H, Q_DIM, attn_out_buf.as<__nv_bfloat16>(), lw.o.dense, hidden_buf.as<__nv_bfloat16>(), true);
                 launch_rmsnorm(hidden_buf.as<__nv_bfloat16>(), lw.post_attention_layernorm.as<__nv_bfloat16>(), normed_buf.as<__nv_bfloat16>(), B);
@@ -2920,15 +2536,6 @@ struct Qwen3CudaState {
                         d_act_scale.as<float>(), active_v, padded_v);
                     check_cuda(cudaGetLastError(), "quantize_from_amax_fp8_kernel(mlp)");
                 }
-            } else if (use_fused_mlp_32) {
-                if (B <= 16) {
-                    fused_gate_up_silu_mma_kernel<1, 4><<<I / 8, 128, 0, stream>>>(
-                        normed_buf.as<__nv_bfloat16>(), lw.gate_up.dense, mlp_act_buf.as<__nv_bfloat16>(), B, I, H);
-                } else {
-                    fused_gate_up_silu_mma_kernel<2, 4><<<I / 8, 128, 0, stream>>>(
-                        normed_buf.as<__nv_bfloat16>(), lw.gate_up.dense, mlp_act_buf.as<__nv_bfloat16>(), B, I, H);
-                }
-                check_cuda(cudaGetLastError(), "fused_gate_up_silu_mma_kernel");
             } else if (use_gemv_decode) {
                 int blocks = (I + 3) >> 2;
                 switch (B) {
@@ -2968,15 +2575,6 @@ struct Qwen3CudaState {
                 } else {
                     launch_rmsnorm(hidden_buf.as<__nv_bfloat16>(), next_norm_w, next_norm_out, B);
                 }
-            } else if (use_mma_16) {
-                mma_small_m_bf16_kernel<1, 4, SPLIT_K_GRID, true><<<dim3(H / 8, SPLIT_K_GRID), 128, 0, stream>>>(
-                    mlp_act_buf.as<__nv_bfloat16>(), lw.down.dense, splitk_buf.ptr, B, H, I);
-                check_cuda(cudaGetLastError(), "mma_down_proj");
-
-                fused_splitk_add_rmsnorm_kernel<SPLIT_K_GRID><<<B, 128, 0, stream>>>(
-                    splitk_buf.as<float>(), hidden_buf.as<__nv_bfloat16>(),
-                    next_norm_w, next_norm_out, B, H, cfg.rms_norm_eps);
-                check_cuda(cudaGetLastError(), "fused_splitk_add_rmsnorm(next_in)");
             } else {
                 run_gemm(B, H, I, mlp_act_buf.as<__nv_bfloat16>(), lw.down.dense, hidden_buf.as<__nv_bfloat16>(), true);
                 launch_rmsnorm(hidden_buf.as<__nv_bfloat16>(), next_norm_w, next_norm_out, B);
@@ -3096,20 +2694,24 @@ struct Qwen3CudaState {
         check_cuda(cudaGetLastError(), "sample_logits_kernel");
     }
 
-    void capture_decode_graph(int B, bool tune_lm_head) {
+    void capture_decode_graph(int B) {
         if (decode_graphs.find(B) != decode_graphs.end()) return;
         const int H = static_cast<int>(cfg.hidden_size);
         const int V = static_cast<int>(cfg.vocab_size);
 
-        if (use_exl3) {
+        if (cfg.use_fp8 == 0) {
             if (lm_head.dense) (void)get_or_create_plan(B, V, H, false);
-        } else if (cfg.use_fp8 == 0) {
-            if (tune_lm_head) {
-                (void)get_or_create_plan(B, V, H, false, sample_hidden_buf.as<__nv_bfloat16>(), lm_head.dense, logits_buf.as<__nv_bfloat16>());
-            } else {
-                (void)get_or_create_plan(B, V, H, false);
+            if (!use_exl3 && (B > 4 || (H & 7) || (cfg.intermediate_size & 7) ||
+                              ((cfg.num_attention_heads * cfg.head_dim) & 7))) {
+                const auto& lw = layers.front();
+                auto warm = [&](const Linear& op, bool residual) {
+                    (void)get_or_create_plan(B, op.outputs, op.inputs, residual);
+                };
+                warm(lw.qkv, false);
+                warm(lw.o, true);
+                warm(lw.gate_up, false);
+                warm(lw.down, true);
             }
-            prewarm_decode_plans(B, false, tune_lm_head);
         } else if (B >= 3 && !layers.empty()) {
             const int I = static_cast<int>(cfg.intermediate_size);
             const int Q_DIM = static_cast<int>(cfg.num_attention_heads * cfg.head_dim);
@@ -3145,43 +2747,6 @@ struct Qwen3CudaState {
         check_cuda(cudaStreamEndCapture(stream, &entry.graph), "EndCapture");
         check_cuda(cudaGraphInstantiate(&entry.exec, entry.graph, nullptr, nullptr, 0), "GraphInstantiate");
         decode_graphs.emplace(B, std::move(entry));
-    }
-
-    void prewarm_decode_plans(int B, bool include_lm_head = true, bool tune_layer_gemms = false) {
-        const int H = static_cast<int>(cfg.hidden_size);
-        const int I = static_cast<int>(cfg.intermediate_size);
-        const int Q_DIM = static_cast<int>(cfg.num_attention_heads * cfg.head_dim);
-        const int KV_DIM = static_cast<int>(cfg.num_key_value_heads * cfg.head_dim);
-        const int QKV_DIM = Q_DIM + 2 * KV_DIM;
-        const int V = static_cast<int>(cfg.vocab_size);
-
-        if (include_lm_head) {
-            (void)get_or_create_plan(B, V, H, false);
-        }
-
-        const bool use_mma_16 = (B >= 5 && B <= 16)
-            && ((H & 31) == 0) && ((I & 31) == 0) && ((Q_DIM & 31) == 0) && ((QKV_DIM & 7) == 0);
-        const bool use_fused_mlp_32 = (B >= 5 && B <= GRAPH_MAX_BATCH)
-            && ((H & 31) == 0) && ((I & 7) == 0);
-        const bool use_gemv = (B >= 1 && B <= 4) && ((H & 7) == 0) && ((I & 7) == 0) && ((Q_DIM & 7) == 0);
-        if (!use_mma_16 && !use_gemv && !layers.empty()) {
-            const CudaLayerWeights& lw = layers[0];
-            if (tune_layer_gemms) {
-                (void)get_or_create_plan(B, QKV_DIM, H, false, normed_buf.as<__nv_bfloat16>(), lw.qkv.dense, qkv_buf.as<__nv_bfloat16>());
-                (void)get_or_create_plan(B, H, Q_DIM, true, attn_out_buf.as<__nv_bfloat16>(), lw.o.dense, hidden_buf.as<__nv_bfloat16>());
-                (void)get_or_create_plan(B, H, I, true, mlp_act_buf.as<__nv_bfloat16>(), lw.down.dense, hidden_buf.as<__nv_bfloat16>());
-                if (!use_fused_mlp_32) {
-                    (void)get_or_create_plan(B, 2 * I, H, false, normed_buf.as<__nv_bfloat16>(), lw.gate_up.dense, gate_up_buf.as<__nv_bfloat16>());
-                }
-            } else {
-                (void)get_or_create_plan(B, QKV_DIM, H, false);
-                (void)get_or_create_plan(B, H, Q_DIM, true);
-                (void)get_or_create_plan(B, H, I, true);
-                if (!use_fused_mlp_32) {
-                    (void)get_or_create_plan(B, 2 * I, H, false);
-                }
-            }
-        }
     }
 
     void finalize(uint32_t n_blocks, uint32_t blk_size) {
@@ -3299,8 +2864,7 @@ struct Qwen3CudaState {
         check_cuda(cudaMemsetAsync(sample_hidden_buf.ptr, 0, sample_hidden_buf.bytes, stream), "zero sample_hidden");
         check_cuda(cudaStreamSynchronize(stream), "sync zero scratchpads");
         for (int b = 1; b <= GRAPH_MAX_BATCH; ++b) {
-            bool tune_lm = (b == 1 || b == 8 || b == 16 || b == 32);
-            capture_decode_graph(b, tune_lm);
+            capture_decode_graph(b);
         }
         finalized = true;
     }
@@ -3452,7 +3016,7 @@ struct Qwen3CudaState {
             std::memcpy(meta.tables + s * stride, block_tables_ptr + s * max_blocks_per_seq,
                         max_blocks_per_seq * sizeof(int32_t));
         }
-        if (is_canonical_decode && !decode_graphs.count(T)) capture_decode_graph(T, false);
+        if (is_canonical_decode && !decode_graphs.count(T)) capture_decode_graph(T);
         check_cuda(cudaMemcpyAsync(d_meta_packed.ptr, slot.metadata.ptr, bytes, cudaMemcpyHostToDevice, stream), "upload step");
         if (is_canonical_decode) {
             check_cuda(cudaGraphLaunch(decode_graphs.at(T).exec, stream), "launch decode graph");
