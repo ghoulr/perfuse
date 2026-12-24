@@ -2413,6 +2413,7 @@ struct ExpertPtrTable {
 
 } // namespace qwen4
 #include "qwen4_moe.cuh"
+#include "qwen4_moe_small.cuh"
 namespace qwen4 {
 
 __global__ void moe_exl3_transform_kernel(
@@ -2856,6 +2857,7 @@ struct Engine {
     DeviceBuf moe_act;          // [MOE_CHUNK_M, I] fp16
     DeviceBuf moe_down_out;     // [max(MOE_CHUNK_M, grouped rows), H] float
     MoeGroupedScratch moe_grouped;
+    MoeSmallScratch moe_small;
     DeviceBuf sh_gate_buf;      // [T, sh_I] fp16
     DeviceBuf sh_up_buf;        // [T, sh_I] fp16
     DeviceBuf sh_act_buf;       // [T, sh_I] fp16
@@ -3330,6 +3332,7 @@ struct Engine {
         // Preallocate bounded bucketing metadata (~145 KiB for E=256, K=8) once to avoid
         // reallocations and decode-graph invalidation as T grows across steps.
         moved |= moe_grouped.ensure(cfg.num_experts, static_cast<size_t>(MOE_GROUPED_MAX_CHUNK_TOKENS) * K);
+        moved |= moe_small.ensure(K, H, MOE_I, st.stream);
         moved |= sh_gate_buf.ensure(T_pad * SH_I * sizeof(fp16));
         moved |= sh_up_buf.ensure(T_pad * SH_I * sizeof(fp16));
         moved |= sh_act_buf.ensure(T_pad * SH_I * sizeof(fp16));
@@ -3770,6 +3773,15 @@ struct Engine {
 
     template <typename State>
     void run_moe_routed_experts(State& st, const Qwen4Layer& ly, int T, int H, int MOE_I, int E, int K) {
+        if (launch_moe_small_routed_experts(
+                st.stream, sublayer_in.as<fp16>(), moe_topk_idx.as<int32_t>(), moe_topk_w.as<float>(),
+                ly.exp_gate_ptrs, ly.exp_up_ptrs, ly.exp_down_ptrs, moe_small,
+                moe_partial_g.as<float>(), moe_partial_g.bytes,
+                moe_x_rot_g.as<fp16>(), moe_down_out.as<float>(), sublayer_out.as<float>(),
+                T, H, MOE_I, K)) {
+            return;
+        }
+
         const int capacity = moe_grouped_chunk_tokens(T, K, MOE_I, st.exl_partial.bytes);
         int grouped_end = 0;
         if (capacity >= MOE_GROUPED_MIN_TOKENS && H % 128 == 0 && MOE_I % 128 == 0 && E <= 512) {
