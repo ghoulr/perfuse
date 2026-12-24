@@ -41,7 +41,7 @@ typedef struct PerfuseCudaModelConfig {
 
 typedef struct PerfuseCudaVisionConfig {
     uint32_t depth, hidden_size, intermediate_size, num_heads, num_position_embeddings;
-    uint32_t patch_size, merge_size, image_token_id, deepstack[3];
+    uint32_t patch_size, merge_size, image_token_id, deepstack[3], deepstack_count;
 } PerfuseCudaVisionConfig;
 
 typedef struct PerfuseCudaQwen4Config {
@@ -70,7 +70,7 @@ typedef struct PerfuseCudaQwen4Config {
     uint32_t heads_per_ngram;
     uint32_t ple_eos_token_id;
     uint8_t output_gate_sigmoid;
-    uint8_t _pad0, _pad1, _pad2;
+    uint8_t mrope_t, mrope_h, mrope_w;
 } PerfuseCudaQwen4Config;
 
 typedef struct PerfuseCudaVisionSlice {
@@ -262,7 +262,8 @@ int32_t perfuse_cuda_qwen4_mtp_draft(
  *
  * In rounds mode:
  *   - Regular submit_step calls must provide explicit token_ids (prev_sample_slots empty or all -1)
- *     with at most one ticket in flight; CUDA automatically primes MTP KV and carry state.
+ *     with at most one ticket in flight. CUDA primes MTP KV and carry state for text sequences.
+ *     Sequences containing images use regular steps and cannot submit speculative rounds.
  *   - submit_mtp_round drafts `drafts` (1..4) tokens from (anchor, position), verifies [anchor, d_0..d_{W-1}]
  *     with the target model, rolls back/commits GDN, conv, PLE, QSA, and MTP state to position + A,
  *     and returns a single ticket slot.

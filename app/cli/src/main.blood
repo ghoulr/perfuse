@@ -16,6 +16,7 @@ priv struct CliArgs {
     offload_mib: u32
     use_fp8: bool
     kv_cache_dtype: core.KvCacheDType
+    enable_vision: bool
 }
 
 priv fn parse_token_ids(csv: str) -> Vec<u32> fails { core.EngineError } {
@@ -69,6 +70,7 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
     let offload_mib = 0u32
     let use_fp8 = false
     let kv_cache_dtype = core.KvCacheDType.Fp16
+    let enable_vision = false
 
     let i = 0u64
     while i < args.len() {
@@ -129,6 +131,9 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
         } else if arg == "--kv-cache-dtype" && i + 1u64 < args.len() {
             kv_cache_dtype = core.KvCacheDType.parse(args[i + 1u64])?
             i = i + 2u64
+        } else if arg == "--vision" {
+            enable_vision = true
+            i += 1u64
         } else {
             fail core.EngineError.InvalidConfig { msg: "unknown argument: $arg" }
         }
@@ -151,7 +156,7 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
     if !image_paths.is_empty() && (!has_prompt || has_ids || has_encode || raw) {
         fail core.EngineError.InvalidConfig { msg: "--image requires a chat --prompt" }
     }
-    CliArgs { image_paths, model_dir, mode, max_new_tokens, max_seq_len, use_fp8, draft_model, kv_cache_dtype, offload_mib }
+    CliArgs { image_paths, model_dir, mode, max_new_tokens, max_seq_len, use_fp8, draft_model, kv_cache_dtype, offload_mib, enable_vision }
 }
 
 priv fn format_ids(ids: [u32]) -> str {
@@ -226,10 +231,11 @@ priv fn run_cli(cfg: CliArgs) needs { std.sys.Fs, std.sys.Stdio, core.ModelRunne
 
             let t1 = std.perf.now_ns()
             let num_blocks = ((cfg.max_seq_len.to_u64() + 15u64) / 16u64).to_u32()
-            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, num_blocks, 16u32, cfg.use_fp8, cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib)?
+            let want_vision = cfg.enable_vision || !cfg.image_paths.is_empty()
+            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, num_blocks, 16u32, cfg.use_fp8, cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, want_vision)?
             defer core.LoadedModel.close(move model)
             let model_ms = (std.perf.now_ns() - t1) / 1000000u64
-            std.sys.Stdio.eprintln("perfuse: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=cuda, fp8=${cfg.use_fp8}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model}, offload_mib=${cfg.offload_mib})")
+            std.sys.Stdio.eprintln("perfuse: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=cuda, fp8=${cfg.use_fp8}, vision=${model.supports_images()}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model}, offload_mib=${cfg.offload_mib})")
 
             let formatted = if raw {
                 text.clone()
@@ -247,9 +253,6 @@ priv fn run_cli(cfg: CliArgs) needs { std.sys.Fs, std.sys.Stdio, core.ModelRunne
             let prompt_ids = tok.encode(formatted)
             let images: Vec<core.Image> = []
             if !cfg.image_paths.is_empty() {
-                if !model.supports_images() {
-                    fail core.EngineError.InvalidConfig { msg: "image input requires a CUDA vision model with nvJPEG" }
-                }
                 if model.meta.vision is .Some(vision) {
                     for path in cfg.image_paths { images.push(core.Image.from_file(path)?) }
                     core.expand_images(mut prompt_ids, mut images, vision.image_token_id, cfg.max_seq_len)?
@@ -260,10 +263,10 @@ priv fn run_cli(cfg: CliArgs) needs { std.sys.Fs, std.sys.Stdio, core.ModelRunne
         .TokenIds { ids } => {
             let t0 = std.perf.now_ns()
             let num_blocks = ((cfg.max_seq_len.to_u64() + 15u64) / 16u64).to_u32()
-            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, num_blocks, 16u32, cfg.use_fp8, cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib)?
+            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, num_blocks, 16u32, cfg.use_fp8, cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, cfg.enable_vision)?
             defer core.LoadedModel.close(move model)
             let model_ms = (std.perf.now_ns() - t0) / 1000000u64
-            std.sys.Stdio.eprintln("perfuse: loaded model in ${model_ms}ms (backend=cuda, fp8=${cfg.use_fp8}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model}, offload_mib=${cfg.offload_mib})")
+            std.sys.Stdio.eprintln("perfuse: loaded model in ${model_ms}ms (backend=cuda, fp8=${cfg.use_fp8}, vision=${model.supports_images()}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model}, offload_mib=${cfg.offload_mib})")
 
             let t1 = std.perf.now_ns()
             let res = model.generate(ids.view_of(), cfg.max_new_tokens, core.SamplingParams.greedy())?

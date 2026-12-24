@@ -2,7 +2,7 @@
 
 Perfuse 是面向单卡本地推理的 OpenAI 兼容服务。Blood 负责请求、分词、调度和资源所有权，原生 CUDA 后端执行模型、采样和 KV 缓存操作。
 
-目前在 RTX 4090 上验证了 Qwen4-35B-A3B EXL3 的文本推理、量化 Engram 和可选 MTP 投机解码，以及 Qwen3-VL-4B BF16 和 EXL3 的文本与 JPEG 输入。35B 暂不支持视觉或跨请求前缀复用。
+目前在 RTX 4090 上验证了 Qwen4-35B-A3B EXL3、Qwen3-VL-4B BF16 和 EXL3 的文本与 JPEG 输入。35B 支持量化 Engram 和可选的 MTP 投机解码，暂不支持跨请求前缀复用。服务还可同时加载 Cohere Transcribe 2.0 Q5_K 做语音转写。
 
 ## 构建
 
@@ -73,6 +73,23 @@ build/perfuse-server --model "$MODEL" --mode solo --kv-cache-dtype int4 \
 显存不足时，CLI 和服务端可用 `--offload-mib 970` 将这份 35B EXL3 权重的输入词嵌入放到页锁定主机内存。GPU 通过 PCIe 直接读取需要的行。默认值 `0` 关闭卸载，非零值至少要能容纳完整词嵌入。
 
 更高的目标值还会卸载部分 MoE 专家的压缩权重，按完整专家向上取整。加载时先读取分片头部，按层均匀选取编号靠后的专家。模型没有提供实际访问频率，命中这些专家会占用 PCIe 带宽，尤其影响长输入。优先尝试仅卸载词嵌入。
+
+### JPEG 输入
+
+35B 服务端通过 `--vision` 加载视觉编码器。该选项要求构建时启用 nvJPEG，在 4K 上下文下实测增加约 950 MiB 常驻显存。CLI 传入 `--image` 时自动启用。4B 仍默认加载可用的视觉编码器。图片请求走普通解码，同一服务中的纯文本请求仍可使用 MTP。
+
+支持 8 位基线灰度或 RGB JPEG。服务端接受 `data:image/jpeg;base64,...` 或 `--image-dir` 目录下的单个文件名。多张图片按消息内容中的顺序传入。把 `IMAGE_DIR` 指向含有 `photo.jpg` 的目录，再分别运行服务端和客户端命令。
+
+```sh
+build/perfuse-server --model "$MODEL" --vision --image-dir "$IMAGE_DIR" --port 8000
+
+curl -fsS http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":[
+    {"type":"image_url","image_url":{"url":"photo.jpg"}},
+    {"type":"text","text":"请描述这张图片。"}
+  ]}],"temperature":0,"max_tokens":64}'
+```
 
 ### Qwen4 工具调用
 

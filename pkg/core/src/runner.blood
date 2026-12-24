@@ -123,6 +123,7 @@ pub fn LoadedModel.from_dir(
     draft_model: str = "",
     kv_cache_dtype: KvCacheDType = .Fp16,
     offload_mib: u32 = 0u32,
+    enable_vision: bool = false,
 ) -> LoadedModel needs { std.sys.Fs, ModelRunner } fails { EngineError } {
     if num_kv_blocks == 0u32 || block_size == 0u32 {
         fail EngineError.InvalidConfig { msg: "num_kv_blocks and block_size must be > 0" }
@@ -130,7 +131,7 @@ pub fn LoadedModel.from_dir(
     let config_path = std.path.join(model_dir, "config.json")
     let gen_config_path = std.path.join(model_dir, "generation_config.json")
 
-    let meta = load_config_json(config_path, max_seq_len, use_fp8)?
+    let meta = load_config_json(config_path, max_seq_len, use_fp8, enable_vision)?
     meta.model_dir = model_dir.clone()
     meta.kv_cache_dtype = kv_cache_dtype
     meta.validate_kv_cache_dtype()?
@@ -152,6 +153,9 @@ pub fn LoadedModel.from_dir(
     merge_generation_config(gen_config_path, mut meta)?
     let handle = ModelRunner.init_model(meta)?
     errdefer ModelRunner.destroy_model(handle)
+    if enable_vision && !ModelRunner.supports_images(handle) {
+        fail EngineError.InvalidConfig { msg: "--vision requires a CUDA backend built with nvJPEG" }
+    }
     meta.offload_expert_bytes = []
 
     let mtp_rounds = false

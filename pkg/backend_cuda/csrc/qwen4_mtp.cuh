@@ -279,6 +279,9 @@ struct Engine {
         std::vector<int32_t> slots;
         slots.reserve(n);
         for (size_t i = 0; i < n; ++i) {
+            if (q4.seq_has_vision(ids[i])) {
+                throw std::runtime_error("Qwen4 MTP rounds are not supported with image inputs");
+            }
             const int slot = q4.find_seq_slot(ids[i]);
             if (slot < 0) throw std::runtime_error("MTP batch has an unknown sequence");
             if (std::find(slots.begin(), slots.end(), slot) != slots.end()) {

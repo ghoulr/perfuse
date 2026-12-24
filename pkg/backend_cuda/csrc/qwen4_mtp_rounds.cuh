@@ -459,7 +459,8 @@ struct RoundsEngine {
         const uint32_t* positions_ptr,
         const uint32_t* query_starts_ptr,
         const uint32_t* context_lens_ptr,
-        const uint64_t* seq_ids_ptr, size_t num_seqs
+        const uint64_t* seq_ids_ptr, size_t num_seqs,
+        const std::vector<uint8_t>& vision_seqs
     ) const {
         if (!initialized) throw std::runtime_error("Qwen4 MTP rounds engine is not finalized");
         if (mtp.poisoned) throw std::runtime_error("Qwen4 MTP engine is poisoned after a CUDA stream failure");
@@ -479,6 +480,7 @@ struct RoundsEngine {
                     throw std::runtime_error("submit_step in MTP rounds mode has duplicate seq_id");
                 }
             }
+            if (!vision_seqs.empty() && vision_seqs[s]) continue;
             uint32_t qs = query_starts_ptr[s];
             uint32_t qe = query_starts_ptr[s + 1];
             uint32_t q_len = qe - qs;
@@ -503,7 +505,7 @@ struct RoundsEngine {
         }
     }
 
-    // Automatically primes MTP KV cache and carry_hidden for every sequence in a normal submit_step.
+    // Only text sequences participate in MTP. Hidden indices always address the full target batch.
     template <typename State>
     void auto_prime_after_step(
         State& st,
@@ -516,8 +518,10 @@ struct RoundsEngine {
         const uint32_t* context_lens_ptr, size_t context_lens_len,
         const uint64_t* seq_ids_ptr, size_t num_seqs,
         const int32_t* block_tables_ptr, size_t block_tables_len,
-        uint32_t max_blocks_per_seq
+        uint32_t max_blocks_per_seq,
+        const std::vector<uint8_t>& vision_seqs
     ) {
+        if (!vision_seqs.empty() && num_seqs == 1) return;
         std::vector<int32_t> hidden_indices(T);
         std::vector<int32_t> next_carry(num_seqs);
         for (size_t s = 0; s < num_seqs; ++s) {
@@ -529,25 +533,43 @@ struct RoundsEngine {
             }
             next_carry[s] = static_cast<int32_t>(qe - 1);
         }
-        mtp.sync_from_target(
-            st, q4,
-            token_ids_ptr, T,
-            hidden_indices.data(), T,
-            positions_ptr, T,
-            slot_mapping_ptr, T,
-            query_starts_ptr, query_starts_len,
-            context_lens_ptr, context_lens_len,
-            seq_ids_ptr, num_seqs,
-            block_tables_ptr, block_tables_len,
-            max_blocks_per_seq,
-            next_carry.data(), num_seqs
-        );
+        if (vision_seqs.empty()) {
+            mtp.sync_from_target(
+                st, q4,
+                token_ids_ptr, T,
+                hidden_indices.data(), T,
+                positions_ptr, T,
+                slot_mapping_ptr, T,
+                query_starts_ptr, query_starts_len,
+                context_lens_ptr, context_lens_len,
+                seq_ids_ptr, num_seqs,
+                block_tables_ptr, block_tables_len,
+                max_blocks_per_seq,
+                next_carry.data(), num_seqs
+            );
+        } else {
+            // Solo can pair an image sequence with a text sequence in either order.
+            for (size_t s = 0; s < num_seqs; ++s) {
+                if (vision_seqs[s]) continue;
+                uint32_t start = query_starts_ptr[s];
+                uint32_t count = query_starts_ptr[s + 1] - start;
+                uint32_t starts[] = {0, count};
+                mtp.sync_from_target(
+                    st, q4, token_ids_ptr + start, count, hidden_indices.data() + start, count,
+                    positions_ptr + start, count, slot_mapping_ptr + start, count,
+                    starts, 2, context_lens_ptr + s, 1, seq_ids_ptr + s, 1,
+                    block_tables_ptr + s * max_blocks_per_seq, max_blocks_per_seq,
+                    max_blocks_per_seq, next_carry.data() + s, 1);
+            }
+        }
         if (seq_committed_len.size() < static_cast<size_t>(q4.pool_capacity)) {
             seq_committed_len.resize(static_cast<size_t>(q4.pool_capacity), 0);
         }
         for (size_t s = 0; s < num_seqs; ++s) {
             int slot = q4.find_seq_slot(seq_ids_ptr[s]);
-            if (slot >= 0) seq_committed_len[slot] = context_lens_ptr[s];
+            if (slot >= 0 && (vision_seqs.empty() || !vision_seqs[s])) {
+                seq_committed_len[slot] = context_lens_ptr[s];
+            }
         }
     }
 
@@ -583,6 +605,9 @@ struct RoundsEngine {
         }
         if (position == 0) {
             throw std::runtime_error("submit_mtp_round requires position >= 1 (prefill first)");
+        }
+        if (q4.seq_has_vision(seq_id)) {
+            throw std::runtime_error("Qwen4 MTP rounds are not supported with image inputs");
         }
         const int seq_slot = q4.find_seq_slot(seq_id);
         if (seq_slot < 0) {

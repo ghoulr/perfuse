@@ -3048,14 +3048,23 @@ struct Qwen3CudaState {
             if (qwen4_offload) {
                 qwen4_offload->finalize_and_verify();
             }
-            qwen4->finalize(*this, n_blocks, blk_size, !qwen4_mtp);
+            bool has_vision = false;
+#ifdef PERFUSE_NVJPEG
+            has_vision = bool(encoder);
+#endif
+            qwen4->finalize(*this, n_blocks, blk_size, has_vision);
+#ifdef PERFUSE_NVJPEG
+            if (encoder) {
+                encoder->init(*this);
+            }
+#endif
             if (qwen4_mtp) {
                 qwen4_mtp->finalize(*this, *qwen4, n_blocks, blk_size);
-                raw_weights.clear();
             }
             if (qwen4_mtp_rounds) {
                 qwen4_mtp_rounds->finalize(*this, *qwen4, *qwen4_mtp);
             }
+            raw_weights.clear();
             finalized = true;
             return;
         }
@@ -3245,6 +3254,7 @@ struct Qwen3CudaState {
 #endif
         vision::Batch media{vision_ptr, vision_len, images};
         if (vision_len) {
+            if (!vision_ptr) throw std::runtime_error("null vision_ptr for non-empty vision slices");
             image_grid.ensure(token_ids_len * sizeof(ushort2));
             media.grid = image_grid.as<ushort2>();
             check_cuda(cudaMemsetAsync(media.grid, 0, token_ids_len * sizeof(ushort2), stream), "clear image offsets");
@@ -3252,9 +3262,14 @@ struct Qwen3CudaState {
                 const auto& s = vision_ptr[i];
                 auto& image = *images.at(s.id);
                 if (!s.count || size_t(s.image_offset) + s.count > size_t(image.rows)*image.cols ||
-                    size_t(s.batch_offset) + s.count > token_ids_len ||
-                    size_t(positions_ptr[s.batch_offset]) + std::max(image.rows, image.cols) > cfg.max_seq_len) {
+                    size_t(s.batch_offset) + s.count > token_ids_len) {
                     throw std::runtime_error("invalid image slice");
+                }
+                const uint32_t span = std::max(image.rows, image.cols);
+                for (uint32_t k = 0; k < s.count; ++k) {
+                    if (size_t(positions_ptr[s.batch_offset + k]) + span > cfg.max_seq_len) {
+                        throw std::runtime_error("image rotary position exceeds max_seq_len");
+                    }
                 }
                 if (image.stream != stream) {
                     check_cuda(cudaStreamWaitEvent(stream, image.ready, 0), "wait for vision features");
@@ -3267,6 +3282,7 @@ struct Qwen3CudaState {
             && (num_seqs <= static_cast<size_t>(GRAPH_MAX_BATCH))
             && (static_cast<int>(max_blocks_per_seq) <= graph_max_blocks);
 
+        std::vector<uint8_t> vision_seqs;
         uint32_t max_ctx_len = 0, max_q_len = 0;
         for (size_t s = 0; s < num_seqs; ++s) {
             uint32_t qs = query_starts_ptr[s];
@@ -3291,6 +3307,23 @@ struct Qwen3CudaState {
                     throw std::runtime_error("invalid physical block id");
                 }
             }
+#ifdef PERFUSE_NVJPEG
+            if (qwen4 && encoder) {
+                // Image rotary positions can repeat. A sequence resets at its physical origin.
+                if (ctx_len != q_len && qwen4->seq_has_vision(seq_ids_ptr[s])) {
+                    if (vision_seqs.empty()) vision_seqs.resize(num_seqs);
+                    vision_seqs[s] = 1;
+                }
+                for (uint32_t t = qs; t < qe; ++t) {
+                    uint32_t p = ctx_len - q_len + t - qs;
+                    int32_t expected = row[p / block_size] * static_cast<int32_t>(block_size) +
+                                       static_cast<int32_t>(p % block_size);
+                    if (slot_mapping_ptr[t] != expected) {
+                        throw std::runtime_error("slot_mapping does not match block_tables for QSA position cache");
+                    }
+                }
+            }
+#endif
             if (is_canonical_decode) {
                 if (qs != s || qe != s + 1 || sample_token_indices_ptr[s] != s) {
                     is_canonical_decode = false;
@@ -3308,12 +3341,23 @@ struct Qwen3CudaState {
                 throw std::runtime_error("sample_token_index out of range");
             }
         }
+        if (qwen4 && vision_len) {
+            vision_seqs.resize(num_seqs);
+            for (size_t i = 0; i < vision_len; ++i) {
+                const auto& v = vision_ptr[i];
+                auto end = std::upper_bound(query_starts_ptr + 1, query_starts_ptr + query_starts_len, v.batch_offset);
+                if (size_t(v.batch_offset) + v.count > *end) {
+                    throw std::runtime_error("vision slice crosses sequence boundary");
+                }
+                vision_seqs[end - query_starts_ptr - 1] = 1;
+            }
+        }
         if (qwen4_mtp_rounds) {
             qwen4_mtp_rounds->validate_submit_step(
                 *qwen4, *qwen4_mtp, slots[0].pending || slots[1].pending,
                 prev_sample_slots_ptr, prev_sample_slots_len,
                 token_ids_len, positions_ptr, query_starts_ptr, context_lens_ptr,
-                seq_ids_ptr, num_seqs);
+                seq_ids_ptr, num_seqs, vision_seqs);
         }
 
         const size_t T = token_ids_len, NS = sample_token_indices_len;
@@ -3396,11 +3440,12 @@ struct Qwen3CudaState {
             if (qwen4_mtp_rounds) q4_rounds_mutated = true;
             qwen4->prepare_step_host(next_slot, token_ids_ptr, prev_sample_slots_ptr, prev_sample_slots_len,
                                      prev_slot.tokens.as<uint32_t>(), prev_slot.copied,
-                                     T, positions_ptr, query_starts_ptr,
-                                     seq_ids_ptr, num_seqs, stream);
+                                     T, query_starts_ptr, context_lens_ptr,
+                                     seq_ids_ptr, num_seqs, vision_seqs, stream);
             if (qwen4_mtp) {
                 for (size_t s = 0; s < num_seqs; ++s) {
-                    if (positions_ptr[query_starts_ptr[s]] == 0) {
+                    uint32_t q_len = query_starts_ptr[s + 1] - query_starts_ptr[s];
+                    if (context_lens_ptr[s] == q_len || (!vision_seqs.empty() && vision_seqs[s])) {
                         int slot_id = qwen4->find_seq_slot(seq_ids_ptr[s]);
                         qwen4_mtp->invalidate_seq(slot_id);
                         if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot_id);
@@ -3408,7 +3453,7 @@ struct Qwen3CudaState {
                 }
             }
             qwen4->forward(*this, next_slot, static_cast<int>(T), static_cast<int>(num_seqs),
-                           static_cast<int>(stride), static_cast<int>(NS), max_ctx_len, max_q_len);
+                           static_cast<int>(stride), static_cast<int>(NS), max_ctx_len, max_q_len, media);
             if (qwen4_mtp) qwen4->mtp_target_hidden_rows = static_cast<int>(T);
         } else if (graph) {
             check_cuda(cudaGraphLaunch(graph, stream), "launch decode graph");
@@ -3428,7 +3473,7 @@ struct Qwen3CudaState {
                 *this, *qwen4, *qwen4_mtp,
                 token_ids_ptr, T, positions_ptr, slot_mapping_ptr,
                 query_starts_ptr, query_starts_len, context_lens_ptr, context_lens_len,
-                seq_ids_ptr, num_seqs, block_tables_ptr, block_tables_len, max_blocks_per_seq);
+                seq_ids_ptr, num_seqs, block_tables_ptr, block_tables_len, max_blocks_per_seq, vision_seqs);
         }
         check_cuda(cudaEventRecord(slot.computed, stream), "record compute");
         check_cuda(cudaStreamWaitEvent(copy_stream, slot.computed, 0), "wait for samples");

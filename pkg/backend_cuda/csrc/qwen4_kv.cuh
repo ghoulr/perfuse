@@ -132,6 +132,14 @@ __device__ __forceinline__ void quantize_write_group32(
     }
 }
 
+__device__ __forceinline__ uint32_t mrope_pos(uint32_t base_pos, ushort2 hw, int j,
+                                              uint8_t sec_h, uint8_t sec_w) {
+    int rem = j % 3;
+    if (rem == 1 && j < 3 * static_cast<int>(sec_h)) return base_pos + hw.x;
+    if (rem == 2 && j < 3 * static_cast<int>(sec_w)) return base_pos + hw.y;
+    return base_pos;
+}
+
 // Qwen4 QK-Norm (+1) + Partial RoPE + Group-32 INT4 Paged KV Scatter (head_dim == 256).
 // Grid: (T, NH + NKV), Block: 256 (8 warps, 1 warp per 32-dim quantization group).
 __global__ void qk_norm_rope_cache_int4_kernel(
@@ -148,7 +156,8 @@ __global__ void qk_norm_rope_cache_int4_kernel(
     const int32_t* __restrict__ slot_mapping,
     QuantTileD256* __restrict__ k_cache,
     QuantTileD256* __restrict__ v_cache,
-    int NH, int NKV, int rotary_dim, int block_size, float eps
+    int NH, int NKV, int rotary_dim, int block_size, float eps,
+    const ushort2* __restrict__ image_grid = nullptr, uint8_t mrope_h = 0, uint8_t mrope_w = 0
 ) {
     const int t = blockIdx.x;
     const int h = blockIdx.y; // 0..NH-1 -> Q/Gate, NH..NH+NKV-1 -> K/V
@@ -157,6 +166,7 @@ __global__ void qk_norm_rope_cache_int4_kernel(
     const int wid = d >> 5;
     const int half_r = rotary_dim >> 1;
     const uint32_t pos = positions[t];
+    const ushort2 hw = image_grid ? image_grid[t] : make_ushort2(0, 0);
 
     __shared__ float sh_x[HEAD_DIM];
     __shared__ float sums[8];
@@ -183,8 +193,9 @@ __global__ void qk_norm_rope_cache_int4_kernel(
         float out_v = normed;
         if (d < rotary_dim) {
             int j = d < half_r ? d : (d - half_r);
-            float c = __half2float(cos_c[static_cast<size_t>(pos) * half_r + j]);
-            float s = __half2float(sin_c[static_cast<size_t>(pos) * half_r + j]);
+            const uint32_t rpos = image_grid ? mrope_pos(pos, hw, j, mrope_h, mrope_w) : pos;
+            float c = __half2float(cos_c[static_cast<size_t>(rpos) * half_r + j]);
+            float s = __half2float(sin_c[static_cast<size_t>(rpos) * half_r + j]);
             float x0 = sh_x[j];
             float x1 = sh_x[j + half_r];
             out_v = (d < half_r) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
@@ -211,8 +222,9 @@ __global__ void qk_norm_rope_cache_int4_kernel(
         float out_k = normed;
         if (d < rotary_dim) {
             int j = d < half_r ? d : (d - half_r);
-            float c = __half2float(cos_c[static_cast<size_t>(pos) * half_r + j]);
-            float s = __half2float(sin_c[static_cast<size_t>(pos) * half_r + j]);
+            const uint32_t rpos = image_grid ? mrope_pos(pos, hw, j, mrope_h, mrope_w) : pos;
+            float c = __half2float(cos_c[static_cast<size_t>(rpos) * half_r + j]);
+            float s = __half2float(sin_c[static_cast<size_t>(rpos) * half_r + j]);
             float x0 = sh_x[j];
             float x1 = sh_x[j + half_r];
             out_k = (d < half_r) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);

@@ -220,7 +220,7 @@ float compare_fp16_to_ref(const std::vector<fp16>& got, const std::vector<float>
 // ============================================================================
 // Test 1: Quantize / Dequantize Edge Cases & QK-Norm/RoPE Write Accuracy
 // ============================================================================
-void test_quantize_write_accuracy() {
+void test_quantize_write_accuracy(bool vision) {
     // Craft diverse distributions across 7 tokens:
     // t=0: all zeros, t=1: constant non-zero, t=2: skewed positive, t=3: skewed negative,
     // t=4: normal + large outlier, t=5: tiny subnormal-scale values,
@@ -260,6 +260,16 @@ void test_quantize_write_accuracy() {
     std::vector<fp16> cos_h, sin_h;
     build_rope_tables(128, rotary_dim, 10000000.0f, cos_h, sin_h);
     std::vector<uint32_t> positions = {0, 1, 7, 15, 63, 127, 42};
+    std::vector<ushort2> grid(T, make_ushort2(0, 0));
+    DevBuf d_grid;
+    if (vision) {
+        // Three image tokens share a base position but use distinct rows and columns.
+        positions[3] = positions[4] = positions[2];
+        grid[2] = make_ushort2(0, 5);
+        grid[3] = make_ushort2(2, 0);
+        grid[4] = make_ushort2(3, 4);
+        d_grid.upload(grid);
+    }
     // Non-contiguous slots across blocks 3, 1, 0, 2, 1, 3, 2.
     std::vector<int32_t> slots = {51, 18, 0, 35, 31, 63, 40};
 
@@ -280,7 +290,7 @@ void test_quantize_write_accuracy() {
         d_cos.as<fp16>(), d_sin.as<fp16>(),
         d_pos.as<uint32_t>(), d_slots.as<int32_t>(),
         d_kc.as<QuantTileD256>(), d_vc.as<QuantTileD256>(),
-        NH, NKV, rotary_dim, block_size, eps);
+        NH, NKV, rotary_dim, block_size, eps, d_grid.as<ushort2>(), 11, 10);
     check_cuda(cudaGetLastError(), "qk_norm_rope_cache_int4_kernel");
     check_cuda(cudaDeviceSynchronize(), "sync test 1");
 
@@ -297,12 +307,12 @@ void test_quantize_write_accuracy() {
         nullptr, d_kn.as<fp16>(), d_cos.as<fp16>(), d_sin.as<fp16>(),
         d_pos.as<uint32_t>(), d_slots.as<int32_t>(),
         d_kc.as<QuantTileD256>(), d_vc.as<QuantTileD256>(),
-        0, NKV, rotary_dim, block_size, eps);
+        0, NKV, rotary_dim, block_size, eps, d_grid.as<ushort2>(), 11, 10);
     check_cuda(cudaGetLastError(), "INT4 KV-only refill");
     auto refill_k = d_kc.download<QuantTileD256>(n_tiles);
     auto refill_v = d_vc.download<QuantTileD256>(n_tiles);
 
-    auto norm_rope = [&](const fp16* x, const std::vector<fp16>& weights, uint32_t pos) {
+    auto norm_rope = [&](const fp16* x, const std::vector<fp16>& weights, int t) {
         double ss = 0.0;
         for (int d = 0; d < HEAD_DIM; ++d) {
             double v = __half2float(x[d]);
@@ -314,7 +324,11 @@ void test_quantize_write_accuracy() {
             y[d] = __half2float(x[d]) * (1.0 + __half2float(weights[d])) / rms;
         }
         const int half = rotary_dim / 2;
+        // Qwen4 interleaves time, row, column for 11, 11, 10 frequencies.
+        const uint32_t base = positions[t];
+        const uint32_t axes[] = {base, base + grid[t].x, base + grid[t].y};
         for (int j = 0; j < half; ++j) {
+            const uint32_t pos = axes[j % 3];
             const double c = __half2float(cos_h[pos * half + j]);
             const double s = __half2float(sin_h[pos * half + j]);
             const double a = y[j], b = y[j + half];
@@ -326,7 +340,7 @@ void test_quantize_write_accuracy() {
     for (int t = 0; t < T; ++t) {
         for (int h = 0; h < NH; ++h) {
             const size_t offset = (static_cast<size_t>(t) * NH + h) * HEAD_DIM;
-            auto q = norm_rope(qg.data() + offset * 2, q_norm, positions[t]);
+            auto q = norm_rope(qg.data() + offset * 2, q_norm, t);
             for (int d = 0; d < HEAD_DIM; ++d) {
                 fp16 exp_g = qg[offset * 2 + HEAD_DIM + d];
                 fp16 got_g = h_go[offset + d];
@@ -344,7 +358,7 @@ void test_quantize_write_accuracy() {
             float v_deq[HEAD_DIM], k_deq[HEAD_DIM];
             dequant_tile_cpu(h_vc[tile_idx], v_deq);
             dequant_tile_cpu(h_kc[tile_idx], k_deq);
-            auto k = norm_rope(k_raw.data() + (t * NKV + kh) * HEAD_DIM, k_norm, positions[t]);
+            auto k = norm_rope(k_raw.data() + (t * NKV + kh) * HEAD_DIM, k_norm, t);
 
             // Allow half a quantization step plus FP16 rounding of scale/min.
             for (int g = 0; g < NUM_GROUPS; ++g) {
@@ -371,7 +385,7 @@ void test_quantize_write_accuracy() {
             }
         }
     }
-    std::printf("[PASS] Test 1: INT4 quantize/dequantize write accuracy & edge cases\n");
+    std::printf("[PASS] Test 1: INT4 %s write accuracy & edge cases\n", vision ? "MRoPE" : "RoPE");
 }
 
 // ============================================================================
@@ -1027,7 +1041,8 @@ void test_c_api_validation() {
 
 int main() {
     try {
-        test_quantize_write_accuracy();
+        test_quantize_write_accuracy(false);
+        test_quantize_write_accuracy(true);
         test_attention_matrix();
         test_cancel_and_reuse();
         test_256k_pool_and_long_positions();
