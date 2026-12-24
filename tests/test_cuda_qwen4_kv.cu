@@ -10,6 +10,7 @@ Build and run from repository root:
 #include "perfuse_cuda_ops.h"
 #include "qwen4_attn.cuh"
 #include "qwen4_kv.cuh"
+#include "qwen4_ngram.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -39,6 +40,8 @@ void check_cuda(cudaError_t err, const char* what) {
         throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(err));
     }
 }
+
+#include "speculative_graph.cuh"
 
 void require(bool cond, const std::string& msg) {
     if (!cond) throw std::runtime_error("FAILED: " + msg);
@@ -826,6 +829,79 @@ void test_qsa_history() {
     std::printf("[PASS] QSA visual positions, split pools and four rejected draft tokens\n");
 }
 
+#if CUDART_VERSION >= 12080
+void test_ngram_lookup() {
+    DevBuf history, pages, anchor, pos, slot, draft;
+    history.alloc(32 * sizeof(uint32_t));
+    pages.upload(std::vector<int32_t>{1, 0});
+    pos.alloc(sizeof(uint32_t));
+    anchor.alloc(sizeof(uint32_t));
+    slot.alloc(sizeof(int32_t));
+    draft.alloc(4 * sizeof(uint32_t));
+    cudaStream_t stream;
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    check_cuda(cudaStreamCreate(&stream), "ngram stream");
+    auto branch = speculative::capture_branch(stream, graph, 2, [&](cudaGraphConditionalHandle handle) {
+        qwen4_ngram::propose_kernel<<<1, 512, 0, stream>>>(
+            handle, history.as<uint32_t>(), pages.as<int32_t>(), slot.as<int32_t>(),
+            anchor.as<uint32_t>(), pos.as<uint32_t>(), draft.as<uint32_t>(), 16, 4);
+    });
+    speculative::capture(stream, branch.arms[0], [&] {
+        check_cuda(cudaMemsetAsync(draft.ptr, 0xff, draft.bytes, stream), "MTP fallback marker");
+    });
+    check_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "ngram instantiate");
+
+    auto replay = [&](uint32_t last, uint32_t period, bool hit) {
+        std::vector<uint32_t> buf(32, 0);
+        for (uint32_t i = 0; i < last; ++i) buf[i ^ 16] = 10 + i % period;
+        history.upload(buf, stream);
+        pos.upload(std::vector<uint32_t>{last}, stream);
+        anchor.upload(std::vector<uint32_t>{10 + last % period}, stream);
+        slot.upload(std::vector<int32_t>{static_cast<int32_t>(last ^ 16)}, stream);
+        check_cuda(cudaGraphLaunch(exec, stream), "ngram replay");
+        const auto got = draft.download<uint32_t>(4, stream);
+        for (uint32_t i = 0; i < got.size(); ++i) {
+            const uint32_t expected = hit ? 10 + (last + i + 1) % period : 0xffffffffu;
+            require(got[i] == expected, "ngram suffix boundary or periodic continuation");
+        }
+    };
+    replay(23, 1, false);
+    replay(24, 1, true);
+    replay(24, 2, false);
+    replay(25, 2, true);
+    replay(31, 3, true);
+    check_cuda(cudaGraphExecDestroy(exec), "destroy ngram exec");
+    check_cuda(cudaGraphDestroy(graph), "destroy ngram graph");
+    check_cuda(cudaStreamDestroy(stream), "destroy ngram stream");
+    std::printf("[PASS] Qwen4 ngram graph replay at the suffix boundary and periods 1..3\n");
+}
+
+void test_ngram_history() {
+    DevBuf history, tokens, slots, result;
+    constexpr uint32_t unused = 0xffffffffu;
+    history.upload(std::vector<uint32_t>(32, unused));
+    // The first row belongs to another sequence. The text crosses a reversed page boundary.
+    tokens.upload(std::vector<uint32_t>{99, 12, 13});
+    slots.upload(std::vector<int32_t>{7, 30, 31, 0, 1, 2, 3});
+    qwen4_ngram::record_step_history_kernel<<<1, 32>>>(
+        tokens.as<uint32_t>() + 1, slots.as<int32_t>() + 1, 2,
+        history.as<uint32_t>());
+
+    // Two accepted drafts and a correction. The correction becomes the next anchor.
+    result.upload(std::vector<uint32_t>{3, 14, 15, 27, 28, 29});
+    qwen4_ngram::commit_kernel<<<1, 1>>>(
+        history.as<uint32_t>(), slots.as<int32_t>() + 2, result.as<uint32_t>());
+    auto expected = std::vector<uint32_t>(32, unused);
+    expected[30] = 12;
+    expected[31] = 13;
+    expected[0] = 14;
+    expected[1] = 15;
+    require(history.download<uint32_t>(32) == expected, "ngram history included a correction or rejected draft");
+    std::printf("[PASS] Qwen4 ngram history across page boundaries and partial acceptance\n");
+}
+#endif
+
 // ============================================================================
 // Test 4: 256K Pool Allocation (10 full layers + QSA) & Long-Position Kernel Test
 // (Explicitly tests pool allocation + sparse attention at pos=262143; NOT 256K generation.)
@@ -1121,6 +1197,10 @@ int main() {
         test_attention_matrix();
         test_cancel_and_reuse();
         test_qsa_history();
+#if CUDART_VERSION >= 12080
+        test_ngram_lookup();
+        test_ngram_history();
+#endif
         test_256k_pool_and_long_positions();
         test_c_api_validation();
         std::printf("ALL QWEN4 INT4 KV TESTS PASSED\n");

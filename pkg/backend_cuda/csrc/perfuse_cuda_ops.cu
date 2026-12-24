@@ -2914,28 +2914,13 @@ struct Qwen3CudaState {
         StepMetadata real(d_meta_packed.ptr, batch, batch, batch);
         StepMetadata check(draft->metadata.ptr, n, n, batch);
         GraphEntry entry;
-        check_cuda(cudaGraphCreate(&entry.graph, 0), "create speculative graph");
-        cudaGraphConditionalHandle handle;
-        check_cuda(cudaGraphConditionalHandleCreate(&handle, entry.graph), "create speculative condition");
-        speculative::capture(stream, entry.graph, [&] {
+        const unsigned arms = batch > 1 ? 1 : 3;
+        auto branch = speculative::capture_branch(stream, entry.graph, arms, [&](cudaGraphConditionalHandle handle) {
             speculative::route<<<1, 256, 0, stream>>>(handle, tree, real, check.tokens, chain.tokens,
                                                         relay, history, batch, bool(eagle));
         });
-        cudaGraphNode_t root, branch;
-        size_t count = 1;
-        check_cuda(cudaGraphGetRootNodes(entry.graph, &root, &count), "get speculative root");
-        cudaGraphNodeParams params{};
-        params.type = cudaGraphNodeTypeConditional;
-        params.conditional.handle = handle;
-        params.conditional.type = batch > 1 ? cudaGraphCondTypeIf : cudaGraphCondTypeSwitch;
-        params.conditional.size = batch > 1 ? 1 : 3;
-#if CUDART_VERSION >= 13000
-        check_cuda(cudaGraphAddNode(&branch, entry.graph, &root, nullptr, 1, &params), "add speculative branch");
-#else
-        check_cuda(cudaGraphAddNode(&branch, entry.graph, &root, 1, &params), "add speculative branch");
-#endif
         if (!eagle) {
-            speculative::capture(stream, params.conditional.phGraph_out[0], [&] { launch_decode(1, partitions); });
+            speculative::capture(stream, branch.arms[0], [&] { launch_decode(1, partitions); });
         }
         // Single-sequence switch arms run the learned draft (or ordinary
         // decode), a short copy or a long copy. Queued tokens bypass all arms.
@@ -2958,8 +2943,8 @@ struct Qwen3CudaState {
                 speculative::accept<<<batch, 1, 0, stream>>>(tree, check, relay, shape.nodes);
             }
         };
-        for (unsigned i = eagle ? 0 : 1; i < params.conditional.size; ++i) {
-            speculative::capture(stream, params.conditional.phGraph_out[i], [&] {
+        for (unsigned i = eagle ? 0 : 1; i < arms; ++i) {
+            speculative::capture(stream, branch.arms[i], [&] {
                 if (use_exl3) record(__half{}, i);
                 else record(__nv_bfloat16{}, i);
             });
@@ -2968,7 +2953,7 @@ struct Qwen3CudaState {
             speculative::commit<<<dim3(2*cfg.num_hidden_layers, batch), 128, 0, stream>>>(
                 tree, draft->caches.as<uint4*>(), real.slots, cfg.num_key_value_heads);
             speculative::advance<<<batch, 1, 0, stream>>>(tree, relay);
-        }, &branch);
+        }, &branch.node);
         check_cuda(cudaGraphInstantiate(&entry.exec, entry.graph, nullptr, nullptr, 0), "instantiate speculative graph");
         return decode_graphs.emplace(key, std::move(entry)).first->second.exec;
 #else

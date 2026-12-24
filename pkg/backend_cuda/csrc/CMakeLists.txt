@@ -42,6 +42,7 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/sampling.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/speculative.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/speculative_graph.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/draft_linear.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/eagle.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/linear.cuh"
@@ -59,6 +60,7 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_hc_prefill.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_mtp_head.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_mtp.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_ngram.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_mtp_rounds.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/q5_k.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/cohere.cuh"
@@ -88,7 +90,8 @@ add_custom_command(
         -x none ${CUDA_RUNTIME} "${OUT_SO}" "-Wl,-rpath,${CMAKE_CURRENT_BINARY_DIR}"
         -o "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_qwen4_kv"
     DEPENDS "${QWEN4_KV_TEST}" "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_kv.cuh"
-        "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_attn.cuh" "${OUT_SO}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_attn.cuh" "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_ngram.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/speculative_graph.cuh" "${OUT_SO}"
     VERBATIM
 )
 add_custom_target(check_qwen4_kv DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_qwen4_kv")

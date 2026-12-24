@@ -1,5 +1,7 @@
 #pragma once
 
+#include "speculative_graph.cuh"
+
 // One verified tree per sequence on the compute stream. The scheduler owns
 // all real KV pages and receives exactly one token per requested decode.
 namespace speculative {
@@ -224,18 +226,6 @@ __global__ void advance(Tree* trees, uint32_t* relay) {
     }
 }
 
-template<class F>
-void capture(cudaStream_t stream, cudaGraph_t graph, F record, cudaGraphNode_t* after = nullptr) {
-    check_cuda(cudaStreamBeginCaptureToGraph(stream, graph, after, nullptr, after ? 1 : 0,
-                                              cudaStreamCaptureModeThreadLocal), "begin speculative capture");
-    try {
-        record();
-    } catch (...) {
-        cudaStreamEndCapture(stream, &graph);
-        throw;
-    }
-    check_cuda(cudaStreamEndCapture(stream, &graph), "end speculative capture");
-}
 #endif
 
 struct Decoder {
