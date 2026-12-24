@@ -424,6 +424,23 @@ __global__ void gather_streams_kernel(
     }
 }
 
+__device__ __forceinline__ float hc_dot_vec8_f32_f16(float4 x0, float4 x1, uint4 w) {
+    const __half2* hw = reinterpret_cast<const __half2*>(&w);
+    float2 f0 = __half22float2(hw[0]);
+    float2 f1 = __half22float2(hw[1]);
+    float2 f2 = __half22float2(hw[2]);
+    float2 f3 = __half22float2(hw[3]);
+    float acc = fmaf(x0.x, f0.x, 0.0f);
+    acc = fmaf(x0.y, f0.y, acc);
+    acc = fmaf(x0.z, f1.x, acc);
+    acc = fmaf(x0.w, f1.y, acc);
+    acc = fmaf(x1.x, f2.x, acc);
+    acc = fmaf(x1.y, f2.y, acc);
+    acc = fmaf(x1.z, f3.x, acc);
+    acc = fmaf(x1.w, f3.y, acc);
+    return acc;
+}
+
 // Grouped RMSNorm over [T, HC, H] with zero-init (1 + w) weight.
 __global__ void gr_norm_kernel(
     const float* __restrict__ streams, // [T, HC, H]
@@ -460,6 +477,217 @@ __global__ void gr_norm_kernel(
         float y = x[d] * inv * (1.0f + __half2float(w[d]));
         normed_f32[row_off + d] = y;
         normed_f16[row_off + d] = __float2half(y);
+    }
+}
+
+// Single-pass vectorized grouped RMSNorm for (H & 3) == 0 && H <= 2048 (blockDim.x = 512).
+__global__ void gr_norm_vec4_kernel(
+    const float* __restrict__ streams, // [T, HC, H]
+    const fp16* __restrict__ norm_w,   // [HC * H]
+    float* __restrict__ normed_f32,    // [T, HC, H]
+    int HC, int H, float eps
+) {
+    const int t = blockIdx.x;
+    const int h = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int vec_h = H >> 2;
+    const size_t row_off = (static_cast<size_t>(t) * HC + h) * H;
+
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float sq = 0.0f;
+    if (tid < vec_h) {
+        v = reinterpret_cast<const float4*>(streams + row_off)[tid];
+        sq = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    sq = warp_reduce_sum(sq);
+    __shared__ float sums[16];
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    if (lane == 0) sums[wid] = sq;
+    __syncthreads();
+    __shared__ float inv_rms;
+    if (wid == 0) {
+        float tot = warp_reduce_sum(lane < 16 ? sums[lane] : 0.0f);
+        if (lane == 0) inv_rms = rsqrtf(tot / static_cast<float>(H) + eps);
+    }
+    __syncthreads();
+
+    if (tid < vec_h) {
+        const float inv = inv_rms;
+        const uint2 wv = reinterpret_cast<const uint2*>(norm_w + static_cast<size_t>(h) * H)[tid];
+        const __half2* hw = reinterpret_cast<const __half2*>(&wv);
+        float2 fw0 = __half22float2(hw[0]);
+        float2 fw1 = __half22float2(hw[1]);
+        float4 y = make_float4(
+            v.x * inv * (1.0f + fw0.x),
+            v.y * inv * (1.0f + fw0.y),
+            v.z * inv * (1.0f + fw1.x),
+            v.w * inv * (1.0f + fw1.y)
+        );
+        reinterpret_cast<float4*>(normed_f32 + row_off)[tid] = y;
+    }
+}
+
+// Fused low-rank down projection + SiLU(/HC) and optional post-injection gate in FP32.
+// Grid: (RANK + (do_inject ? HC : 0), ceil(T / MT)), Block: 128. Requires (flat_dim & 7) == 0.
+template<int MT>
+__global__ void gr_down_silu_inject_kernel(
+    const float* __restrict__ normed_f32, // [T, flat_dim]
+    const fp16* __restrict__ down_w,      // [RANK, flat_dim]
+    const fp16* __restrict__ inject_w,    // [HC, flat_dim] or nullptr
+    float* __restrict__ tmp_f32,          // [T, RANK]
+    float* __restrict__ post,             // [T, HC] or nullptr
+    int T, int RANK, int HC, int flat_dim
+) {
+    constexpr int BLOCK = 128;
+    constexpr int NUM_WARPS = BLOCK / 32;
+    const int row = blockIdx.x;
+    const int t0 = blockIdx.y * MT;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+
+    const bool is_inject = (row >= RANK);
+    const fp16* wr = is_inject
+        ? (inject_w + static_cast<size_t>(row - RANK) * flat_dim)
+        : (down_w + static_cast<size_t>(row) * flat_dim);
+    const uint4* wr4 = reinterpret_cast<const uint4*>(wr);
+    const int vec_k = flat_dim >> 3;
+
+    float acc[MT];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+
+    for (int i = tid; i < vec_k; i += BLOCK) {
+        const uint4 wv = wr4[i];
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            int t = t0 + m;
+            if (MT == 1 || t < T) {
+                const float4* xf4 = reinterpret_cast<const float4*>(normed_f32 + static_cast<size_t>(t) * flat_dim);
+                acc[m] += hc_dot_vec8_f32_f16(xf4[i * 2], xf4[i * 2 + 1], wv);
+            }
+        }
+    }
+
+    __shared__ float smem[MT][NUM_WARPS];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        float s = warp_reduce_sum(acc[m]);
+        if (lane == 0) smem[m][wid] = s;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        const float inv_hc = 1.0f / static_cast<float>(HC);
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            int t = t0 + m;
+            if (MT == 1 || t < T) {
+                float v = warp_reduce_sum(lane < NUM_WARPS ? smem[m][lane] : 0.0f);
+                if (lane == 0) {
+                    float s = v * inv_hc;
+                    if (is_inject) {
+                        post[static_cast<size_t>(t) * HC + (row - RANK)] = 2.0f / (1.0f + expf(-s));
+                    } else {
+                        tmp_f32[static_cast<size_t>(t) * RANK + row] = s / (1.0f + expf(-s));
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Fused low-rank up projection (RANK == 256) + sigmoid-gated stream collapse into FP16 output.
+// Grid: (ceil(H / (WARPS * D_PER_WARP)), ceil(T / MT)), Block: WARPS * 32.
+template<int MT, int WARPS, int D_PER_WARP>
+__global__ void gr_up_collapse_r256_kernel(
+    const float* __restrict__ tmp_f32,    // [T, 256]
+    const fp16* __restrict__ up_w,        // [HC * H, 256]
+    const float* __restrict__ normed_f32, // [T, HC, H]
+    fp16* __restrict__ out_mixed,         // [T, H]
+    int T, int HC, int H
+) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int t0 = blockIdx.y * MT;
+    const int d_base = (blockIdx.x * WARPS + wid) * D_PER_WARP;
+
+    float4 tv[MT][2];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        int t = t0 + m;
+        if (MT == 1 || t < T) {
+            const float4* tp = reinterpret_cast<const float4*>(tmp_f32 + static_cast<size_t>(t) * 256);
+            tv[m][0] = tp[lane * 2];
+            tv[m][1] = tp[lane * 2 + 1];
+        }
+    }
+
+    const uint4* up4 = reinterpret_cast<const uint4*>(up_w);
+    const float inv_hc = 1.0f / static_cast<float>(HC);
+
+    #pragma unroll
+    for (int di = 0; di < D_PER_WARP; ++di) {
+        const int d = d_base + di;
+        if (d >= H) break;
+
+        if (HC == 4) {
+            uint4 w0 = up4[(static_cast<size_t>(0 * H + d) << 5) + lane];
+            uint4 w1 = up4[(static_cast<size_t>(1 * H + d) << 5) + lane];
+            uint4 w2 = up4[(static_cast<size_t>(2 * H + d) << 5) + lane];
+            uint4 w3 = up4[(static_cast<size_t>(3 * H + d) << 5) + lane];
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                int t = t0 + m;
+                if (MT == 1 || t < T) {
+                    float l0 = warp_reduce_sum(hc_dot_vec8_f32_f16(tv[m][0], tv[m][1], w0));
+                    float l1 = warp_reduce_sum(hc_dot_vec8_f32_f16(tv[m][0], tv[m][1], w1));
+                    float l2 = warp_reduce_sum(hc_dot_vec8_f32_f16(tv[m][0], tv[m][1], w2));
+                    float l3 = warp_reduce_sum(hc_dot_vec8_f32_f16(tv[m][0], tv[m][1], w3));
+                    if (lane == 0) {
+                        size_t base = static_cast<size_t>(t) * 4 * H + d;
+                        float g0 = 1.0f / (1.0f + expf(-l0));
+                        float g1 = 1.0f / (1.0f + expf(-l1));
+                        float g2 = 1.0f / (1.0f + expf(-l2));
+                        float g3 = 1.0f / (1.0f + expf(-l3));
+                        float sum = g0 * normed_f32[base]
+                                  + g1 * normed_f32[base + H]
+                                  + g2 * normed_f32[base + 2 * H]
+                                  + g3 * normed_f32[base + 3 * H];
+                        out_mixed[static_cast<size_t>(t) * H + d] = __float2half(sum * 0.25f);
+                    }
+                }
+            }
+        } else {
+            float acc[MT];
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+            for (int h = 0; h < HC; ++h) {
+                uint4 wh = up4[(static_cast<size_t>(h * H + d) << 5) + lane];
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    int t = t0 + m;
+                    if (MT == 1 || t < T) {
+                        float lh = warp_reduce_sum(hc_dot_vec8_f32_f16(tv[m][0], tv[m][1], wh));
+                        if (lane == 0) {
+                            float gh = 1.0f / (1.0f + expf(-lh));
+                            acc[m] += gh * normed_f32[(static_cast<size_t>(t) * HC + h) * H + d];
+                        }
+                    }
+                }
+            }
+            if (lane == 0) {
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    int t = t0 + m;
+                    if (MT == 1 || t < T) {
+                        out_mixed[static_cast<size_t>(t) * H + d] = __float2half(acc[m] * inv_hc);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -538,6 +766,31 @@ __global__ void gr_apply_kernel(
     for (int h = 0; h < HC; ++h) {
         st[static_cast<size_t>(h) * H] += pt[h] * yv;
     }
+}
+
+// Vectorized gr_apply across flattened [T, HC, H / 4] when (H & 3) == 0.
+__global__ void gr_apply_vec4_kernel(
+    float* __restrict__ streams,   // [T, HC, H]
+    const float* __restrict__ y,   // [T, H]
+    const float* __restrict__ post,// [T, HC]
+    int T, int HC, int H
+) {
+    const int vec_h = H >> 2;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = static_cast<size_t>(T) * HC * vec_h;
+    if (idx >= total) return;
+    const int d4 = static_cast<int>(idx % vec_h);
+    const size_t th = idx / vec_h;
+    const int t = static_cast<int>(th / HC);
+    const float p = post[th];
+    const float4 yv = reinterpret_cast<const float4*>(y + static_cast<size_t>(t) * H)[d4];
+    float4* sp = reinterpret_cast<float4*>(streams) + idx;
+    float4 sv = *sp;
+    sv.x = fmaf(p, yv.x, sv.x);
+    sv.y = fmaf(p, yv.y, sv.y);
+    sv.z = fmaf(p, yv.z, sv.z);
+    sv.w = fmaf(p, yv.w, sv.w);
+    *sp = sv;
 }
 
 // ============================================================================
@@ -2523,11 +2776,13 @@ struct Engine {
     int mtp_target_hidden_rows = 0;
 
     // Scratchpads
+    static constexpr int HC_FAST_MAX_ROWS = 8;
     DeviceBuf streams_buf;      // [T, HC, H] fp32
     DeviceBuf sample_streams;   // [NS, HC, H] fp32
     DeviceBuf hc_normed_f32;    // [T, HC, H] fp32
     DeviceBuf hc_normed_f16;    // [T, HC * H] fp16
     DeviceBuf hc_tmp;           // [T, rank] fp16
+    DeviceBuf hc_tmp_f32;       // [HC_FAST_MAX_ROWS, rank] fp32
     DeviceBuf hc_w;             // [T, HC * H] fp16
     DeviceBuf hc_post;          // [T, HC] fp32
     DeviceBuf sublayer_in;      // [T, H] fp16
@@ -3016,6 +3271,7 @@ struct Engine {
         moved |= hc_normed_f32.ensure(std::max(T_pad, NS_pad) * HC_H * sizeof(float));
         moved |= hc_normed_f16.ensure(std::max(T_pad, NS_pad) * HC_H * sizeof(fp16));
         moved |= hc_tmp.ensure(std::max(T_pad, NS_pad) * RANK * sizeof(fp16));
+        moved |= hc_tmp_f32.ensure(static_cast<size_t>(HC_FAST_MAX_ROWS) * RANK * sizeof(float));
         moved |= hc_w.ensure(std::max(T_pad, NS_pad) * HC_H * sizeof(fp16));
         moved |= hc_post.ensure(T_pad * HC * sizeof(float));
         moved |= sublayer_in.ensure(T_pad * H * sizeof(fp16));
@@ -3177,6 +3433,48 @@ struct Engine {
         const int HC_H = HC * H;
         const int RANK = static_cast<int>(cfg.hc_lowrank);
         const float eps = model_cfg.rms_norm_eps;
+        const bool vec4_norm = (H & 3) == 0 && H <= 2048 &&
+            (reinterpret_cast<uintptr_t>(in_streams) & 15) == 0;
+        const bool fast_small_t =
+            rows >= 1 && rows <= HC_FAST_MAX_ROWS &&
+            HC > 0 && H > 0 && RANK == 256 &&
+            vec4_norm && (HC_H & 7) == 0;
+
+        if (fast_small_t) {
+            gr_norm_vec4_kernel<<<dim3(rows, HC), 512, 0, st.stream>>>(
+                in_streams, hc.hc_norm.as<fp16>(),
+                hc_normed_f32.as<float>(), HC, H, eps);
+            check_cuda(cudaGetLastError(), "gr_norm_vec4_kernel");
+
+            const bool do_inject = (out_post != nullptr) && (hc.inject.ptr != nullptr);
+            const int down_rows = RANK + (do_inject ? HC : 0);
+            const fp16* inj_w = do_inject ? hc.inject.as<fp16>() : nullptr;
+            float* post_ptr = do_inject ? out_post : nullptr;
+
+            if (rows == 1) {
+                gr_down_silu_inject_kernel<1><<<dim3(down_rows, 1), 128, 0, st.stream>>>(
+                    hc_normed_f32.as<float>(), hc.down.as<fp16>(), inj_w,
+                    hc_tmp_f32.as<float>(), post_ptr, 1, RANK, HC, HC_H);
+                check_cuda(cudaGetLastError(), "gr_down_silu_inject_kernel<1>");
+
+                gr_up_collapse_r256_kernel<1, 8, 2><<<dim3((H + 15) / 16, 1), 256, 0, st.stream>>>(
+                    hc_tmp_f32.as<float>(), hc.up.as<fp16>(), hc_normed_f32.as<float>(),
+                    out_mixed, 1, HC, H);
+                check_cuda(cudaGetLastError(), "gr_up_collapse_r256_kernel<1>");
+            } else {
+                const int t_tiles = (rows + 3) / 4;
+                gr_down_silu_inject_kernel<4><<<dim3(down_rows, t_tiles), 128, 0, st.stream>>>(
+                    hc_normed_f32.as<float>(), hc.down.as<fp16>(), inj_w,
+                    hc_tmp_f32.as<float>(), post_ptr, rows, RANK, HC, HC_H);
+                check_cuda(cudaGetLastError(), "gr_down_silu_inject_kernel<4>");
+
+                gr_up_collapse_r256_kernel<4, 4, 2><<<dim3((H + 7) / 8, t_tiles), 128, 0, st.stream>>>(
+                    hc_tmp_f32.as<float>(), hc.up.as<fp16>(), hc_normed_f32.as<float>(),
+                    out_mixed, rows, HC, H);
+                check_cuda(cudaGetLastError(), "gr_up_collapse_r256_kernel<4>");
+            }
+            return;
+        }
 
         gr_norm_kernel<<<dim3(rows, HC), 256, 0, st.stream>>>(
             in_streams, hc.hc_norm.as<fp16>(),
@@ -3207,6 +3505,20 @@ struct Engine {
                 hc_normed_f16.as<fp16>(), hc.inject.as<fp16>(), out_post, HC, HC_H);
             check_cuda(cudaGetLastError(), "gr_inject_kernel");
         }
+    }
+
+    void run_gr_apply(cudaStream_t stream, float* streams, const float* y, const float* post,
+                      int T, int HC, int H, const char* tag) {
+        if ((H & 3) == 0 &&
+            (reinterpret_cast<uintptr_t>(streams) & 15) == 0 &&
+            (reinterpret_cast<uintptr_t>(y) & 15) == 0) {
+            size_t total = static_cast<size_t>(T) * HC * (H >> 2);
+            gr_apply_vec4_kernel<<<(total + 127) / 128, 128, 0, stream>>>(streams, y, post, T, HC, H);
+        } else {
+            size_t total = static_cast<size_t>(T) * H;
+            gr_apply_kernel<<<(total + 255) / 256, 256, 0, stream>>>(streams, y, post, T, HC, H);
+        }
+        check_cuda(cudaGetLastError(), tag);
     }
 
     template <typename State>
@@ -3417,10 +3729,8 @@ struct Engine {
                       sublayer_out.as<float>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
         check_cuda(cudaGetLastError(), "qwen4 attn sublayer");
 
-        size_t th_total = static_cast<size_t>(T) * H;
-        gr_apply_kernel<<<(th_total + 255) / 256, 256, 0, st.stream>>>(
-            streams, sublayer_out.as<float>(), hc_post.as<float>(), T, HC, H);
-        check_cuda(cudaGetLastError(), "gr_apply_kernel(attn)");
+        run_gr_apply(st.stream, streams, sublayer_out.as<float>(), hc_post.as<float>(),
+                     T, HC, H, "gr_apply_kernel(attn)");
     }
 
     template <typename State>
@@ -3527,10 +3837,8 @@ struct Engine {
             sublayer_out.as<float>(), H);
         check_cuda(cudaGetLastError(), "moe_add_shared_gate_kernel");
 
-        size_t th_total = static_cast<size_t>(T) * H;
-        gr_apply_kernel<<<(th_total + 255) / 256, 256, 0, st.stream>>>(
-            streams, sublayer_out.as<float>(), hc_post.as<float>(), T, HC, H);
-        check_cuda(cudaGetLastError(), "gr_apply_kernel(mlp)");
+        run_gr_apply(st.stream, streams, sublayer_out.as<float>(), hc_post.as<float>(),
+                     T, HC, H, "gr_apply_kernel(mlp)");
     }
 
     template <typename State>
@@ -3651,10 +3959,8 @@ struct Engine {
                               sublayer_out.as<float>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
                 check_cuda(cudaGetLastError(), "qwen4 attn sublayer");
 
-                size_t th_total = static_cast<size_t>(T) * H;
-                gr_apply_kernel<<<(th_total + 255) / 256, 256, 0, st.stream>>>(
-                    streams_buf.as<float>(), sublayer_out.as<float>(), hc_post.as<float>(), T, HC, H);
-                check_cuda(cudaGetLastError(), "gr_apply_kernel(attn)");
+                run_gr_apply(st.stream, streams_buf.as<float>(), sublayer_out.as<float>(), hc_post.as<float>(),
+                             T, HC, H, "gr_apply_kernel(attn)");
             }
 
             // --- MoE MLP sublayer ---
