@@ -253,18 +253,6 @@ __device__ __forceinline__ void cp_async_16(void* dst_smem, const void* src_gmem
     }
 }
 
-__device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem) {
-    uint32_t addr = smem_addr(smem);
-    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
-}
-
-__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem) {
-    uint32_t addr = smem_addr(smem);
-    asm volatile("ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
-}
-
 // 4-warp shared-memory FlashAttention for dense unmasked head_dim=64 vision attention.
 // Overlaps cp.async K/V global loads with m16n8k16 tensor-core MMA and online softmax.
 __global__ void attention(const bf16* __restrict__ qkv, bf16* __restrict__ out, int n, int hidden) {
@@ -275,7 +263,6 @@ __global__ void attention(const bf16* __restrict__ qkv, bf16* __restrict__ out, 
     constexpr int D = 64;
     constexpr int STRIDE = 72; // 144 bytes/row: 16B aligned, bank-conflict-free for ldmatrix
     constexpr int THREADS = WARPS * 32;
-    constexpr float scale_log2 = 0.125f * 1.44269504089f;
 
     const int head = blockIdx.y;
     const int tid = threadIdx.x;
@@ -312,17 +299,14 @@ __global__ void attention(const bf16* __restrict__ qkv, bf16* __restrict__ out, 
             int gr = tile_start + r;
             cp_async_16(&smem[r][c], base_ptr + size_t(min(gr, n-1)) * q_stride + c, gr < n);
         }
-        asm volatile("cp.async.commit_group;\n" ::: "memory");
+        attention::cp_async_commit();
     };
 
-    float maxima[2] = {-INFINITY, -INFINITY};
-    float sums[2] = {0.f, 0.f};
-    float acc[8][4] = {};
+    attention::OnlineSoftmax<bf16, D> state;
 
     const int num_tiles = (n + BN - 1) / BN;
     load_tile(smem_k, K_head, 0);
-    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-    __syncthreads();
+    attention::wait_for_tile();
 
     for (int tile = 0; tile < num_tiles; ++tile) {
         const int tile_start = tile * BN;
@@ -336,53 +320,15 @@ __global__ void attention(const bf16* __restrict__ qkv, bf16* __restrict__ out, 
             for (int d = 0; d < 4; ++d) {
                 const int kc_off = d * 16 + (((lane >> 3) & 1) * 8);
                 uint32_t k0, k1, k2, k3;
-                ldmatrix_x4(k0, k1, k2, k3, &smem_k[kr_off][kc_off]);
+                attention::ldmatrix_x4(k0, k1, k2, k3, &smem_k[kr_off][kc_off]);
                 mma_m16n8k16<bf16>(scores[ks * 2],     q[d], k0, k1);
                 mma_m16n8k16<bf16>(scores[ks * 2 + 1], q[d], k2, k3);
             }
         }
 
         uint32_t p[K_SUBS][4];
-        #pragma unroll
-        for (int r = 0; r < 2; ++r) {
-            float m_new = maxima[r];
-            #pragma unroll
-            for (int ks = 0; ks < K_SUBS; ++ks) {
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    float& a = scores[ks * 2 + (j >> 1)][2 * r + (j & 1)];
-                    int pos = tile_start + ks * 16 + col + 8 * (j >> 1) + (j & 1);
-                    a = (pos < n) ? (a * scale_log2) : -INFINITY;
-                    m_new = fmaxf(m_new, a);
-                }
-            }
-            m_new = fmaxf(m_new, __shfl_xor_sync(0xffffffff, m_new, 1));
-            m_new = fmaxf(m_new, __shfl_xor_sync(0xffffffff, m_new, 2));
-            float factor = exp2f(maxima[r] - m_new);
-            maxima[r] = m_new;
-            float row_sum = 0.f;
-            #pragma unroll
-            for (int ks = 0; ks < K_SUBS; ++ks) {
-                #pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    float a = exp2f(scores[ks * 2 + h][2 * r] - m_new);
-                    float b = exp2f(scores[ks * 2 + h][2 * r + 1] - m_new);
-                    row_sum += a + b;
-                    p[ks][2 * h + r] = pair_bits(bf16(a), bf16(b));
-                }
-            }
-            row_sum += __shfl_xor_sync(0xffffffff, row_sum, 1);
-            row_sum += __shfl_xor_sync(0xffffffff, row_sum, 2);
-            sums[r] = factor * sums[r] + row_sum;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                acc[j][2 * r]     *= factor;
-                acc[j][2 * r + 1] *= factor;
-            }
-        }
-
-        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-        __syncthreads();
+        state.update(scores, p, [&](int, int key) { return tile_start + key < n; });
+        attention::wait_for_tile();
 
         if (tile + 1 < num_tiles) {
             load_tile(smem_k, K_head, (tile + 1) * BN);
@@ -395,29 +341,15 @@ __global__ void attention(const bf16* __restrict__ qkv, bf16* __restrict__ out, 
             for (int d = 0; d < 4; ++d) {
                 const int vc_off = d * 16 + ((lane >> 4) * 8);
                 uint32_t v0, v1, v2, v3;
-                ldmatrix_x4_trans(v0, v1, v2, v3, &smem_v[vr_off][vc_off]);
-                mma_m16n8k16<bf16>(acc[d * 2],     p[ks], v0, v1);
-                mma_m16n8k16<bf16>(acc[d * 2 + 1], p[ks], v2, v3);
+                attention::ldmatrix_x4_trans(v0, v1, v2, v3, &smem_v[vr_off][vc_off]);
+                mma_m16n8k16<bf16>(state.acc[d * 2],     p[ks], v0, v1);
+                mma_m16n8k16<bf16>(state.acc[d * 2 + 1], p[ks], v2, v3);
             }
         }
 
-        if (tile + 1 < num_tiles) {
-            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-            __syncthreads();
-        }
+        if (tile + 1 < num_tiles) attention::wait_for_tile();
     }
-
-    #pragma unroll
-    for (int r = 0; r < 2; ++r) {
-        int qr = q_base + row + 8 * r;
-        if (qr >= n) continue;
-        float inv = 1.f / sums[r];
-        auto* dst = reinterpret_cast<uint32_t*>(O_head + size_t(qr) * hidden + col);
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            dst[j * 4] = pair_bits(bf16(acc[j][2 * r] * inv), bf16(acc[j][2 * r + 1] * inv));
-        }
-    }
+    state.store(O_head, q_base, n, hidden);
 }
 
 struct Affine {

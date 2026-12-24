@@ -19,20 +19,89 @@ struct alignas(32) Partial {
     float values[128], maximum, sum;
 };
 
+// Each MMA lane owns two rows and two columns per 8-key fragment.
+// Keep log2 normalization and the unnormalized output in FP32 across tiles.
+template<class T, int D>
+struct OnlineSoftmax {
+    static_assert(D == 64 || D == 128);
+    float maxima[2] = {-INFINITY, -INFINITY}, sums[2] = {};
+    float acc[D/8][4] = {};
+
+    template<bool AllowEmpty = false, int Chunks, class Visible>
+    __device__ __forceinline__ void update(float scores[][4], uint32_t (&p)[Chunks][4], Visible visible) {
+        constexpr float scale = 1.44269504089f * (D == 128 ? 0.08838834764831845f : 0.125f);
+        const int col = (threadIdx.x & 3) * 2;
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            float maximum = maxima[r];
+            #pragma unroll
+            for (int n = 0; n < Chunks; ++n) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float& a = scores[2*n + j/2][2*r + j%2];
+                    int key = n*16 + col + 8*(j/2) + j%2;
+                    a = visible(r, key) ? a * scale : -INFINITY;
+                    maximum = fmaxf(maximum, a);
+                }
+            }
+            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, 1));
+            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, 2));
+            // A split with no visible keys must keep a finite zero numerator.
+            float center = AllowEmpty && maximum == -INFINITY ? 0.f : maximum;
+            float factor = exp2f(maxima[r] - center);
+            maxima[r] = maximum;
+            float sum = 0.f;
+            #pragma unroll
+            for (int n = 0; n < Chunks; ++n) {
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    float a = exp2f(scores[2*n+h][2*r] - center);
+                    float b = exp2f(scores[2*n+h][2*r+1] - center);
+                    sum += a + b;
+                    auto value = pack2<T>(a, b);
+                    p[n][2*h+r] = pair_bits(value.x, value.y);
+                }
+            }
+            sum += __shfl_xor_sync(0xffffffff, sum, 1);
+            sum += __shfl_xor_sync(0xffffffff, sum, 2);
+            sums[r] = factor * sums[r] + sum;
+            #pragma unroll
+            for (int j = 0; j < D/8; ++j) {
+                acc[j][2*r] *= factor;
+                acc[j][2*r+1] *= factor;
+            }
+        }
+    }
+
+    __device__ __forceinline__ void store(T* out, int start, int end, int stride) const {
+        int row = (threadIdx.x & 31) / 4, col = (threadIdx.x & 3) * 2;
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            int t = start + row + 8*r;
+            if (t >= end) continue;
+            float inv = 1.f / sums[r];
+            auto* dst = reinterpret_cast<uint32_t*>(out + size_t(t)*stride + col);
+            #pragma unroll
+            for (int j = 0; j < D/8; ++j) {
+                auto value = pack2<T>(acc[j][2*r]*inv, acc[j][2*r+1]*inv);
+                dst[j*4] = pair_bits(value.x, value.y);
+            }
+        }
+    }
+};
+
 // One warp owns 16 queries. Stream 16 keys per iteration, applying the
-// causal mask before the online softmax. Vision uses a dense, unmasked tile.
-template<int D, bool Verify = false, int Group = 1, class T>
+// causal mask before the online softmax.
+template<bool Verify = false, int Group = 1, class T>
 __device__ __forceinline__ void tile(const T* query, const T* keys, const T* values, T* out,
-                                     int base, int end, int past, int limit, int stride, int out_stride,
-                                     const int32_t* table = nullptr, int kv_heads = 0,
+                                     int base, int end, int past, int limit, int stride,
+                                     const int32_t* table, int kv_heads,
                                      const TreePath* paths = nullptr, Partial* partials = nullptr) {
-    constexpr int fragments = D/8;
-    constexpr float scale = 1.44269504089f * (D == 128 ? 0.08838834764831845f : 0.125f);
+    constexpr int D = 128, fragments = D/8;
     const int row = threadIdx.x / 4, col = (threadIdx.x & 3)*2;
-    const int kv_stride = table ? D : stride;
     int count = min(16, (end-base)*Group);
     query += size_t(base)*stride;
-    if constexpr (!Verify) out += size_t(base)*out_stride;
+    if constexpr (!Verify) out += size_t(base)*stride;
     uint32_t q[fragments/2][4];
     #pragma unroll
     for (int r = 0; r < 2; ++r) {
@@ -41,16 +110,15 @@ __device__ __forceinline__ void tile(const T* query, const T* keys, const T* val
         #pragma unroll
         for (int j = 0; j < fragments; ++j) q[j/2][r+2*(j%2)] = x[j*4];
     }
-    float maxima[2] = {-INFINITY, -INFINITY}, sums[2] = {};
-    float acc[fragments][4] = {};
+    OnlineSoftmax<T, D> state;
     // Verification partitions the shared prefix across warps. A final
     // private page exposes exactly the ancestors of each query.
     int pages = (unsigned(limit)+15)/16;
     int step = Verify ? int(gridDim.y) : 1;
     for (int page = Verify ? int(blockIdx.y) : 0; page < pages + int(Verify); page += step) {
         bool extra = Verify && page == pages;
-        int block = extra ? paths[0].slots[0]/16 : table ? table[page] : page;
-        size_t kv = size_t(block)*16*(table ? size_t(kv_heads)*D : stride);
+        int block = extra ? paths[0].slots[0]/16 : table[page];
+        size_t kv = size_t(block)*16*kv_heads*D;
         kv += col;
         int last = extra ? 15 : limit-1-page*16;
         // A private page can contain pending outputs, new candidates and
@@ -66,100 +134,353 @@ __device__ __forceinline__ void tile(const T* query, const T* keys, const T* val
         #pragma unroll
         for (int h = 0; h < 2; ++h) {
             int kr = safe(row+8*h);
-            const auto* k = reinterpret_cast<const uint32_t*>(keys + kv + kr*kv_stride);
+            const auto* k = reinterpret_cast<const uint32_t*>(keys + kv + kr*D);
             #pragma unroll
             for (int j = 0; j < fragments/2; ++j) mma_m16n8k16<T>(scores[h], q[j], k[8*j], k[8*j+4]);
         }
-        uint32_t p[4];
+        uint32_t p[1][4];
+        state.update(scores, p, [&](int r, int key) {
+            if constexpr (Verify) {
+                if (extra) return bool((paths[min(row+8*r, count-1)/Group].mask >> key) & 1u);
+                return page*16 + key < limit;
+            }
+            return page*16 + key < past + min(count, row+8*r+1);
+        });
+        // Transpose each 8x8 V fragment in registers for the column-major MMA operand.
+        const auto* v0 = reinterpret_cast<const uint32_t*>(values + kv + safe(row)*D);
+        const auto* v1 = reinterpret_cast<const uint32_t*>(values + kv + safe(row+8)*D);
+        #pragma unroll
+        for (int j = 0; j < fragments; ++j) mma_m16n8k16<T>(state.acc[j], p[0], transpose(v0[4*j]), transpose(v1[4*j]));
+    }
+    if constexpr (!Verify) {
+        state.store(out, 0, count, stride);
+    } else {
         #pragma unroll
         for (int r = 0; r < 2; ++r) {
-            int visible = table ? past + min(count, row+8*r+1) : limit;
-            float maximum = maxima[r];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float& a = scores[j/2][2*r+j%2];
-                int pos = page*16 + col + 8*(j/2) + j%2;
-                bool active = Verify ? pos < limit : pos < visible;
-                if (extra) active = (paths[min(row+8*r, count-1)/Group].mask >> (pos%16)) & 1u;
-                a = active ? a*scale : -INFINITY;
-                maximum = fmaxf(maximum, a);
-            }
-            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, 1));
-            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, 2));
-            float factor = exp2f(maxima[r] - maximum);
-            maxima[r] = maximum;
-            float sum = 0;
-            #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                float a = exp2f(scores[h][2*r] - maximum);
-                float b = exp2f(scores[h][2*r+1] - maximum);
-                sum += a+b;
-                p[2*h+r] = pair_bits(T(a), T(b));
-            }
-            sum += __shfl_xor_sync(0xffffffff, sum, 1);
-            sum += __shfl_xor_sync(0xffffffff, sum, 2);
-            sums[r] = factor*sums[r] + sum;
-            #pragma unroll
-            for (int j = 0; j < fragments; ++j) {
-                acc[j][2*r] *= factor;
-                acc[j][2*r+1] *= factor;
-            }
-        }
-        // Transpose each 8x8 V fragment in registers for the column-major MMA operand.
-        const auto* v0 = reinterpret_cast<const uint32_t*>(values + kv + safe(row)*kv_stride);
-        const auto* v1 = reinterpret_cast<const uint32_t*>(values + kv + safe(row+8)*kv_stride);
-        #pragma unroll
-        for (int j = 0; j < fragments; ++j) mma_m16n8k16<T>(acc[j], p, transpose(v0[4*j]), transpose(v1[4*j]));
-    }
-    #pragma unroll
-    for (int r = 0; r < 2; ++r) {
-        int t = row + r*8;
-        if (t >= count) continue;
-        if constexpr (Verify) {
+            int t = row + r*8;
+            if (t >= count) continue;
             size_t head = (size_t(t/Group)*gridDim.x+blockIdx.x)*Group + t%Group;
-            size_t index = head*gridDim.y+blockIdx.y;
-            auto& block = partials[index];
+            auto& block = partials[head*gridDim.y+blockIdx.y];
             if (!col) {
-                block.maximum = maxima[r]*0.69314718056f;
-                block.sum = sums[r];
+                block.maximum = state.maxima[r]*0.69314718056f;
+                block.sum = state.sums[r];
             }
             #pragma unroll
             for (int j = 0; j < fragments; ++j) {
-                block.values[j*8+col] = acc[j][2*r];
-                block.values[j*8+col+1] = acc[j][2*r+1];
+                block.values[j*8+col] = state.acc[j][2*r];
+                block.values[j*8+col+1] = state.acc[j][2*r+1];
             }
-            continue;
-        }
-        float inv = 1.f / sums[r];
-        auto* dst = reinterpret_cast<uint32_t*>(out + size_t(t)*out_stride + col);
-        #pragma unroll
-        for (int j = 0; j < fragments; ++j) {
-            dst[j*4] = pair_bits(T(acc[j][2*r]*inv), T(acc[j][2*r+1]*inv));
         }
     }
 }
 
-// Pad by 15 virtual positions per sequence before dividing by 16. Each
-// sequence gets enough whole tiles even when the previous one ends mid-tile.
+__device__ __forceinline__ void cp_async_cg(void* smem_ptr, const void* gmem_ptr) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(addr), "l"(gmem_ptr) : "memory");
+}
+
+__device__ __forceinline__ void cp_async_cg_z(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(addr), "l"(gmem_ptr), "r"(src_bytes) : "memory");
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+__device__ __forceinline__ void wait_for_tile() {
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    __syncthreads();
+}
+
+__device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}
+
+__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}
+
+// Load 4 paged KV blocks (64 x 128 elements) into XOR-swizzled shared memory
+// with 128 threads using coalesced 16-byte copies.
+template<bool Masked, class T>
+__device__ __forceinline__ void load_kv_tile(
+    uint4 (*smem)[16], const T* cache, const int32_t* table,
+    int iter, int limit, size_t page_stride) {
+    const int tid = threadIdx.x;
+    const int c = tid & 15;
+    const int r_sub = tid >> 4;
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        int page = iter * 4 + p;
+        bool page_ok = !Masked || page*16 < limit;
+        int blk = page_ok ? table[page] : 0;
+        const uint4* base_ptr = reinterpret_cast<const uint4*>(cache + size_t(blk) * page_stride);
+        #pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            int local_r = s * 8 + r_sub;
+            int smem_r = p * 16 + local_r;
+            int swiz_c = c ^ (smem_r & 7);
+            if constexpr (Masked) {
+                int kv_pos = page * 16 + local_r;
+                int bytes = (page_ok && kv_pos < limit) ? 16 : 0;
+                cp_async_cg_z(&smem[smem_r][swiz_c], base_ptr + local_r * 16 + c, bytes);
+            } else {
+                cp_async_cg(&smem[smem_r][swiz_c], base_ptr + local_r * 16 + c);
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void load_q_frags(uint32_t q[8][4], const uint4 (*smem)[16], int row_base, int lane) {
+    const int g = lane >> 3;
+    const int i = lane & 7;
+    const int qr = row_base + ((g & 1) << 3) + i;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int qc = (2 * j + (g >> 1)) ^ i;
+        ldmatrix_x4(q[j][0], q[j][1], q[j][2], q[j][3], &smem[qr][qc]);
+    }
+}
+
+template<class T>
+__device__ __forceinline__ void mma_qk_16(
+    float scores[2][4], const uint32_t q[8][4], const uint4 (*smem_k)[16], int n_base, int lane) {
+    const int g = lane >> 3;
+    const int i = lane & 7;
+    const int kr = n_base + ((g & 2) << 2) + i;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        uint32_t k0, k1, k2, k3;
+        int kc = (2 * j + (g & 1)) ^ i;
+        ldmatrix_x4(k0, k1, k2, k3, &smem_k[kr][kc]);
+        mma_m16n8k16<T>(scores[0], q[j], k0, k1);
+        mma_m16n8k16<T>(scores[1], q[j], k2, k3);
+    }
+}
+
+template<class T>
+__device__ __forceinline__ void mma_pv_16(
+    float acc[16][4], const uint32_t p[4], const uint4 (*smem_v)[16], int n_base, int lane) {
+    const int g = lane >> 3;
+    const int i = lane & 7;
+    const int vr = n_base + ((g & 1) << 3) + i;
+    #pragma unroll
+    for (int jp = 0; jp < 8; ++jp) {
+        uint32_t v0, v1, v2, v3;
+        int vc = (2 * jp + (g >> 1)) ^ i;
+        ldmatrix_x4_trans(v0, v1, v2, v3, &smem_v[vr][vc]);
+        mma_m16n8k16<T>(acc[2 * jp], p, v0, v1);
+        mma_m16n8k16<T>(acc[2 * jp + 1], p, v2, v3);
+    }
+}
+
+template<class T, int Group>
+__device__ __forceinline__ void merge_prefill(T* out, int stride, int rows, const OnlineSoftmax<T, 128>& state,
+                                               float scratch[4][16][128]) {
+    constexpr int splits = 4 / Group;
+    int tid = threadIdx.x, wid = tid / 32, row = tid % 32 / 4, col = tid % 4 * 2;
+    // K/V storage can now hold the unnormalized results from each warp.
+    __shared__ float s_max[4][16], s_sum[4][16];
+    __syncthreads();
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        int qr = row + r * 8;
+        if (!col) {
+            s_max[wid][qr] = state.maxima[r];
+            s_sum[wid][qr] = state.sums[r];
+        }
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            scratch[wid][qr][j * 8 + col] = state.acc[j][2 * r];
+            scratch[wid][qr][j * 8 + col + 1] = state.acc[j][2 * r + 1];
+        }
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int g = 0; g < Group; ++g) {
+        T* o_ptr = out + g * 128;
+        const int w0 = g * splits;
+        for (int r = 0; r < rows; ++r) {
+            float g_max = -INFINITY;
+            #pragma unroll
+            for (int w = 0; w < splits; ++w) g_max = fmaxf(g_max, s_max[w0 + w][r]);
+            float g_sum = 0.0f;
+            float g_val = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < splits; ++w) {
+                if (s_sum[w0 + w][r] > 0.0f) {
+                    float wt = exp2f(s_max[w0 + w][r] - g_max);
+                    g_sum += s_sum[w0 + w][r] * wt;
+                    g_val += scratch[w0 + w][r][tid] * wt;
+                }
+            }
+            o_ptr[size_t(r) * stride + tid] = T(g_val / g_sum);
+        }
+    }
+}
+
+// Pad each sequence separately so partial query tiles never span requests.
+template<int Rows>
+__device__ __forceinline__ bool query_tile(const uint32_t* starts, int seqs, unsigned index,
+                                            int& seq, int& base, int& end) {
+    auto first = [&](int s) { return (starts[s] + size_t(s)*(Rows-1)) / Rows; };
+    seq = 0;
+    while (seq + 1 < seqs && first(seq + 1) <= index) ++seq;
+    size_t offset = starts[seq] + (index - first(seq)) * Rows;
+    end = int(starts[seq+1]);
+    if (offset >= size_t(end)) return false;
+    base = int(offset);
+    return true;
+}
+
+// Share a 64-key tile across four warps. Long queries give each warp
+// 16 query rows. For short queries, split the keys instead and optionally
+// share the same tile between two adjacent GQA heads.
+template<class T, int Rows, int Group = 1>
+__global__ void paged_prefill(const T* __restrict__ query, const T* __restrict__ keys, const T* __restrict__ values,
+                            const uint32_t* __restrict__ starts, const uint32_t* __restrict__ contexts,
+                            const int32_t* __restrict__ tables, T* __restrict__ out,
+                            int seqs, int kv_heads, int stride) {
+    static_assert((Rows == 64 && Group == 1) || (Rows == 16 && (Group == 1 || Group == 2)));
+    constexpr int splits = 64 / (Rows * Group);
+    constexpr int chunks = 4 / splits;
+
+    const int head_base = blockIdx.x * Group;
+    const int heads = gridDim.x * Group;
+    // Start at the longest causal tile to limit tail latency.
+    const unsigned index = gridDim.y - 1 - blockIdx.y;
+    int s, base, end;
+    if (!query_tile<Rows>(starts, seqs, index, s, base, end)) return;
+    const int tile_tokens = min(Rows, end - base);
+    const int past = int(contexts[s]) - (end - base);
+    const int limit = past + tile_tokens;
+    const int num_iters = (unsigned(limit) + 63) / 64;
+    const int full_iters = past / 64;
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int row = lane >> 2;
+    const int q_row = splits == 1 ? wid * 16 : 0;
+    const int q_tile = wid / splits;
+    const int k_split = wid % splits;
+    const int q_stride = heads * 128;
+    const int kv_head = head_base / (heads / kv_heads);
+    const size_t page_stride = size_t(kv_heads) * 16 * 128;
+
+    const T* k_ptr = keys + size_t(kv_head) * 16 * 128;
+    const T* v_ptr = values + size_t(kv_head) * 16 * 128;
+    const int32_t* table = tables + size_t(s) * stride;
+
+    union Smem {
+        struct {
+            uint4 k[64][16];
+            uint4 v[64][16];
+        } kv;
+        float acc[4][16][128];
+    };
+    __shared__ Smem smem;
+
+    // Preload Q into the V tile before K is consumed.
+    {
+        const int c = tid & 15;
+        const int r_sub = tid >> 4;
+        #pragma unroll
+        for (int g = 0; g < Group; ++g) {
+            const T* q_ptr = query + (head_base + g) * 128;
+            #pragma unroll
+            for (int step = 0; step < Rows/8; ++step) {
+                int local_r = step * 8 + r_sub;
+                int smem_r = g * Rows + local_r;
+                int tok = base + min(local_r, tile_tokens - 1);
+                const uint4* src = reinterpret_cast<const uint4*>(q_ptr + size_t(tok) * q_stride);
+                cp_async_cg(&smem.kv.v[smem_r][c ^ (smem_r & 7)], src + c);
+            }
+        }
+        load_kv_tile<true>(smem.kv.k, k_ptr, table, 0, limit, page_stride);
+        cp_async_commit();
+        wait_for_tile();
+    }
+
+    uint32_t q[8][4];
+    load_q_frags(q, smem.kv.v, q_tile * 16, lane);
+    __syncthreads();
+
+    OnlineSoftmax<T, 128> state;
+
+    // Overlap V loads with QK and the next K loads with PV.
+    auto run_step = [&](int iter, auto masked_tag) {
+        constexpr bool Masked = decltype(masked_tag)::value;
+        load_kv_tile<Masked>(smem.kv.v, v_ptr, table, iter, limit, page_stride);
+        cp_async_commit();
+
+        const int kv_sub = k_split * (chunks * 16);
+        const int kv_start = iter * 64 + kv_sub;
+        const bool warp_active = splits == 1 || !Masked || kv_start < limit;
+        uint32_t p[chunks][4];
+        if (warp_active) {
+            float scores[2 * chunks][4] = {};
+            #pragma unroll
+            for (int n = 0; n < chunks; ++n) {
+                mma_qk_16<T>(&scores[2 * n], q, smem.kv.k, kv_sub + n * 16, lane);
+            }
+            state.template update<Masked && (splits > 1)>(scores, p, [&](int r, int key) {
+                return !Masked || kv_start + key < past + min(tile_tokens, q_row + row + 8*r + 1);
+            });
+        }
+
+        wait_for_tile();
+
+        if (iter + 1 < num_iters) {
+            if (!Masked && iter + 1 < full_iters) {
+                load_kv_tile<false>(smem.kv.k, k_ptr, table, iter + 1, limit, page_stride);
+            } else {
+                load_kv_tile<true>(smem.kv.k, k_ptr, table, iter + 1, limit, page_stride);
+            }
+            cp_async_commit();
+        }
+
+        if (warp_active) {
+            #pragma unroll
+            for (int n = 0; n < chunks; ++n) {
+                mma_pv_16<T>(state.acc, p[n], smem.kv.v, kv_sub + n * 16, lane);
+            }
+        }
+
+        if (iter + 1 < num_iters) wait_for_tile();
+    };
+
+    for (int iter = 0; iter < full_iters; ++iter) {
+        run_step(iter, std::false_type{});
+    }
+    for (int iter = full_iters; iter < num_iters; ++iter) {
+        run_step(iter, std::true_type{});
+    }
+
+    out += size_t(base)*q_stride + head_base*128;
+    if constexpr (splits == 1) state.store(out, q_row, tile_tokens, q_stride);
+    else merge_prefill<T, Group>(out, q_stride, tile_tokens, state, smem.acc);
+}
+
 template<class T>
 __global__ void prefill(const T* __restrict__ query, const T* __restrict__ keys, const T* __restrict__ values,
                         const uint32_t* __restrict__ starts, const uint32_t* __restrict__ contexts,
                         const int32_t* __restrict__ tables, T* __restrict__ out, int seqs, int kv_heads, int stride) {
     const int head = blockIdx.y, heads = gridDim.y;
-    const int index = blockIdx.x;
-    int s = 0;
-    while (s + 1 < seqs && (starts[s+1] + size_t(s+1)*15) / 16 <= index) ++s;
-    int first = int((starts[s] + size_t(s)*15) / 16);
-    size_t offset = starts[s] + size_t(index - first)*16;
-    int end = starts[s+1];
-    if (offset >= size_t(end)) return;
-    int base = int(offset);
+    int s, base, end;
+    if (!query_tile<16>(starts, seqs, blockIdx.x, s, base, end)) return;
     int past = int(contexts[s]) - (end - base);
     int limit = past + min(16, end - base);
     int kv_head = head / (heads/kv_heads);
     const int32_t* table = tables + size_t(s)*stride;
-    tile<128>(query + head*128, keys + kv_head*16*128, values + kv_head*16*128,
-              out + head*128, base, end, past, limit, heads*128, heads*128, table, kv_heads);
+    tile(query + head*128, keys + kv_head*16*128, values + kv_head*16*128,
+         out + head*128, base, end, past, limit, heads*128, table, kv_heads);
 }
 
 __device__ __forceinline__ int chunk_size(int length, int partitions) {
@@ -178,9 +499,9 @@ __global__ void verify(const T* q, const T* k, const T* v, const uint32_t* conte
     size_t offset = size_t(head/(heads/kv_heads))*16*128;
     static_assert(TreePath::capacity == 16);
     size_t base = size_t(seq)*width*heads;
-    tile<128, true, Group>(q + (base+head)*128, k + offset, v + offset, static_cast<T*>(nullptr),
-                           0, width, 0, prefix, heads*128, 0, table + size_t(seq)*stride, kv_heads,
-                           paths + seq*width, partials + base*gridDim.y);
+    tile<true, Group>(q + (base+head)*128, k + offset, v + offset, static_cast<T*>(nullptr),
+                      0, width, 0, prefix, heads*128, table + size_t(seq)*stride, kv_heads,
+                      paths + seq*width, partials + base*gridDim.y);
 }
 
 template<class T, bool Verify = false>

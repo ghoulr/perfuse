@@ -2455,8 +2455,22 @@ struct Qwen3CudaState {
             attention::merge<<<dim3(NH, T), 128, 0, stream>>>(
                 partials, meta.contexts, attn_out_buf.as<Scalar>(), partitions);
         } else if (D == 128 && block_size == 16 && T >= 32 && T / num_seqs >= 4) {
-            int tiles = (size_t(T) + size_t(num_seqs)*15) / 16;
-            attention::prefill<<<dim3(tiles, NH), 32, 0, stream>>>(
+            // A single warp is cheaper for short prompts. Large tiles use
+            // grid.y for the query dimension, which is limited to 65535.
+            int tiles = int((size_t(T) + size_t(num_seqs)*63) / 64);
+            int group = 1, threads = 128;
+            auto kernel = attention::paged_prefill<Scalar, 64>;
+            if (max_blocks_stride <= 8 || tiles > 65535) {
+                tiles = int((size_t(T) + size_t(num_seqs)*15) / 16);
+                threads = 32;
+                kernel = attention::prefill<Scalar>;
+            } else if (size_t(tiles)*NH < 128) {
+                tiles = int((size_t(T) + size_t(num_seqs)*15) / 16);
+                group = (NH/NKV)%2 == 0 && tiles*NH >= 128 ? 2 : 1;
+                kernel = group == 2 ? attention::paged_prefill<Scalar, 16, 2> : attention::paged_prefill<Scalar, 16>;
+            }
+            auto grid = threads == 32 ? dim3(tiles, NH) : dim3(NH/group, tiles);
+            kernel<<<grid, threads, 0, stream>>>(
                 q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
                 meta.starts, meta.contexts, meta.tables, attn_out_buf.as<Scalar>(),
                 num_seqs, NKV, max_blocks_stride);
