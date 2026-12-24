@@ -2498,6 +2498,7 @@ struct ExpertPtrTable {
 };
 
 } // namespace qwen4
+#include "qwen4_attn.cuh"
 #include "qwen4_moe.cuh"
 #include "qwen4_moe_small.cuh"
 namespace qwen4 {
@@ -2918,6 +2919,7 @@ struct Engine {
     DeviceBuf fa_v;             // [T, NKV * D] fp16
     DeviceBuf fa_gate;          // [T, NH * D] fp16
     DeviceBuf attn_partials_d256; // Fixed address for CUDA Graph replay.
+    bool attn_tc_prefill_ok = false;
 
     bool uses_d256_gqa8() const {
         const auto heads = model_cfg.num_attention_heads;
@@ -3329,6 +3331,10 @@ struct Engine {
         st.cublas_workspace.ensure(st.WORKSPACE_BYTES);
         if (uses_d256_gqa8()) {
             attn_partials_d256.ensure(MAX_ATTN_PARTIALS * sizeof(Partial256));
+            bool tc_ok = false;
+            check_cuda(qwen4_attn::query_tc_prefill_supported(tc_ok), "query qwen4 TC prefill support");
+            const uint64_t kv_slots = static_cast<uint64_t>(num_kv_blocks) * NKV * block_size;
+            attn_tc_prefill_ok = tc_ok && kv_slots <= static_cast<uint64_t>(INT_MAX);
         }
         ensure_scratchpads(st, 64, 1, 1, static_cast<size_t>(st.graph_max_blocks));
         for (auto& slot : st.slots) {
@@ -3689,6 +3695,8 @@ struct Engine {
         return std::max(1, std::min({target, max_s, inputs / 16}));
     }
 
+    enum class AttentionPass { Target, Draft, Verify };
+
     template <typename State>
     void run_full_attention_sublayer(
         State& st,
@@ -3704,7 +3712,7 @@ struct Engine {
         int max_blocks_stride,
         bool use_qsa_sparse,
         uint32_t max_q_len,
-        bool verify = false
+        AttentionPass pass
     ) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
@@ -3793,26 +3801,42 @@ struct Engine {
         if (uses_d256_gqa8()) {
             const int num_groups = NH / 8;
             // Match the token-by-token attention reduction during greedy verification.
-            const int partitions = attn_d256_partitions(verify ? 1 : T, num_groups);
+            const int partitions = attn_d256_partitions(pass == AttentionPass::Verify ? 1 : T, num_groups);
             const bool split = partitions > 1;
-            auto attention = use_qsa_sparse
-                ? (split ? qwen4_paged_attention_d256_gqa8_kernel<true, true> : qwen4_paged_attention_d256_gqa8_kernel<true, false>)
-                : (split ? qwen4_paged_attention_d256_gqa8_kernel<false, true> : qwen4_paged_attention_d256_gqa8_kernel<false, false>);
-            attention<<<dim3(T, num_groups, partitions), 256, 0, st.stream>>>(
-                st.q_buf.template as<fp16>(), layer_k_cache, layer_v_cache,
-                meta.starts, meta.contexts, meta.tables,
-                qsa_sel_blocks.as<int32_t>(), qsa_sel_counts.as<int32_t>(),
-                st.attn_out_buf.template as<fp16>(), attn_partials_d256.as<Partial256>(),
-                num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
-                static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk);
-            check_cuda(cudaGetLastError(), "qwen4_paged_attention_d256_gqa8_kernel");
-            if (split) {
-                auto merge = use_qsa_sparse ? qwen4_merge_d256_kernel<true> : qwen4_merge_d256_kernel<false>;
-                merge<<<dim3(NH, T), 256, 0, st.stream>>>(
-                    attn_partials_d256.as<Partial256>(), meta.starts, meta.contexts,
-                    qsa_sel_counts.as<int32_t>(), st.attn_out_buf.template as<fp16>(),
-                    num_seqs, partitions);
-                check_cuda(cudaGetLastError(), "qwen4_merge_d256_kernel");
+            // Keep short prompts on the same reduction as small prefill chunks.
+            const bool use_tc_prefill = pass == AttentionPass::Target && attn_tc_prefill_ok && !split &&
+                max_q_len >= 128 && num_seqs > 0 &&
+                static_cast<size_t>(T) + static_cast<size_t>(num_seqs) * 3 <= static_cast<size_t>(INT_MAX) * 4;
+            if (use_tc_prefill) {
+                check_cuda(qwen4_attn::launch_d256_gqa8_prefill(
+                    st.stream,
+                    st.q_buf.template as<fp16>(), layer_k_cache, layer_v_cache,
+                    meta.starts, meta.contexts, meta.tables,
+                    qsa_sel_blocks.as<int32_t>(), qsa_sel_counts.as<int32_t>(),
+                    st.attn_out_buf.template as<fp16>(),
+                    T, num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
+                    static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk, use_qsa_sparse),
+                    "qwen4_prefill_d256_gqa8");
+            } else {
+                auto attention = use_qsa_sparse
+                    ? (split ? qwen4_paged_attention_d256_gqa8_kernel<true, true> : qwen4_paged_attention_d256_gqa8_kernel<true, false>)
+                    : (split ? qwen4_paged_attention_d256_gqa8_kernel<false, true> : qwen4_paged_attention_d256_gqa8_kernel<false, false>);
+                attention<<<dim3(T, num_groups, partitions), 256, 0, st.stream>>>(
+                    st.q_buf.template as<fp16>(), layer_k_cache, layer_v_cache,
+                    meta.starts, meta.contexts, meta.tables,
+                    qsa_sel_blocks.as<int32_t>(), qsa_sel_counts.as<int32_t>(),
+                    st.attn_out_buf.template as<fp16>(), attn_partials_d256.as<Partial256>(),
+                    num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
+                    static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk);
+                check_cuda(cudaGetLastError(), "qwen4_paged_attention_d256_gqa8_kernel");
+                if (split) {
+                    auto merge = use_qsa_sparse ? qwen4_merge_d256_kernel<true> : qwen4_merge_d256_kernel<false>;
+                    merge<<<dim3(NH, T), 256, 0, st.stream>>>(
+                        attn_partials_d256.as<Partial256>(), meta.starts, meta.contexts,
+                        qsa_sel_counts.as<int32_t>(), st.attn_out_buf.template as<fp16>(),
+                        num_seqs, partitions);
+                    check_cuda(cudaGetLastError(), "qwen4_merge_d256_kernel");
+                }
             }
         } else if (use_qsa_sparse) {
             qsa_paged_attention_kernel<<<dim3(T, NH), 128, 0, st.stream>>>(
@@ -4121,7 +4145,8 @@ struct Engine {
                     st.v_cache[ly.full_idx].template as<fp16>(),
                     qsa_active ? qsa_raw_k_cache[ly.full_idx].as<fp16>() : nullptr,
                     qsa_active ? qsa_pooled_k_cache[ly.full_idx].as<fp16>() : nullptr,
-                    streams_buf.as<float>(), meta, T, num_seqs, max_blocks_stride, use_qsa_sparse, max_q_len, verify != nullptr);
+                    streams_buf.as<float>(), meta, T, num_seqs, max_blocks_stride, use_qsa_sparse, max_q_len,
+                    verify ? AttentionPass::Verify : AttentionPass::Target);
             } else {
                 run_hc_mix(st, ly.attn_hc, streams_buf.as<float>(), T, sublayer_in.as<fp16>(), hc_post.as<float>());
 

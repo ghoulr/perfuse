@@ -440,7 +440,7 @@ struct Engine {
             q4.qsa_active ? qsa_raw_k_cache.as<fp16>() : nullptr,
             q4.qsa_active ? qsa_pooled_k_cache.as<fp16>() : nullptr,
             streams_buf.as<float>(), meta, T, num_seqs, max_blocks_stride,
-            use_qsa_sparse, max_q_len);
+            use_qsa_sparse, max_q_len, qwen4::Engine::AttentionPass::Draft);
 
         q4.run_moe_sublayer(st, layer, streams_buf.as<float>(), T);
 
