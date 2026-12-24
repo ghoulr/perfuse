@@ -48,6 +48,7 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/exl3.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/attention.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_moe_small.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_mtp.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/q5_k.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/cohere.cuh"

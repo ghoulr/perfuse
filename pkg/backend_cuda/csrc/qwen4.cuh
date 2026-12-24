@@ -2158,6 +2158,10 @@ struct ExpertPtrTable {
     int uniform_book = 0;
 };
 
+} // namespace qwen4
+#include "qwen4_moe_small.cuh"
+namespace qwen4 {
+
 __global__ void moe_exl3_transform_kernel(
     const fp16* __restrict__ x,          // [T, inputs] if input_per_item==false, else [M, inputs]
     const int32_t* __restrict__ topk_idx,// [total_M]
@@ -2596,6 +2600,7 @@ struct Engine {
     DeviceBuf moe_partial_u;    // [splits * MOE_CHUNK_M * I] float
     DeviceBuf moe_act;          // [MOE_CHUNK_M, I] fp16
     DeviceBuf moe_down_out;     // [MOE_CHUNK_M, H] float
+    MoeSmallScratch moe_small;
     DeviceBuf sh_gate_buf;      // [T, sh_I] fp16
     DeviceBuf sh_up_buf;        // [T, sh_I] fp16
     DeviceBuf sh_act_buf;       // [T, sh_I] fp16
@@ -3064,6 +3069,7 @@ struct Engine {
         moved |= moe_partial_u.ensure(max_part_elems * sizeof(float));
         moved |= moe_act.ensure(chunk_m * MOE_I * sizeof(fp16));
         moved |= moe_down_out.ensure(chunk_m * H * sizeof(float));
+        moved |= moe_small.ensure(K, H, MOE_I, st.stream);
         moved |= sh_gate_buf.ensure(T_pad * SH_I * sizeof(fp16));
         moved |= sh_up_buf.ensure(T_pad * SH_I * sizeof(fp16));
         moved |= sh_act_buf.ensure(T_pad * SH_I * sizeof(fp16));
@@ -3414,17 +3420,16 @@ struct Engine {
     }
 
     template <typename State>
-    void run_moe_sublayer(State& st, const Qwen4Layer& ly, float* streams, int T) {
-        const int H = static_cast<int>(model_cfg.hidden_size);
-        const int HC = static_cast<int>(cfg.hc_count);
-        const int MOE_I = static_cast<int>(cfg.moe_intermediate_size);
-        const int SH_I = static_cast<int>(cfg.shared_expert_intermediate_size);
-        const int E = static_cast<int>(cfg.num_experts);
-        const int K = static_cast<int>(cfg.num_experts_per_tok);
-
-        run_hc_mix(st, ly.mlp_hc, streams, T, sublayer_in.as<fp16>(), hc_post.as<float>());
-
-        run_moe_router(st, sublayer_in.as<fp16>(), ly.router_gate.as<fp16>(), T, H, E, K);
+    void run_moe_routed_experts(State& st, const Qwen4Layer& ly, int T, int H, int MOE_I, int E, int K) {
+        (void)E;
+        if (launch_moe_small_routed_experts(
+                st.stream, sublayer_in.as<fp16>(), moe_topk_idx.as<int32_t>(), moe_topk_w.as<float>(),
+                ly.exp_gate_ptrs, ly.exp_up_ptrs, ly.exp_down_ptrs, moe_small,
+                moe_partial_g.as<float>(), moe_partial_g.bytes,
+                moe_x_rot_g.as<fp16>(), moe_down_out.as<float>(), sublayer_out.as<float>(),
+                T, H, MOE_I, K)) {
+            return;
+        }
 
         for (int t0 = 0; t0 < T; t0 += MOE_CHUNK_TOKENS) {
             int ct = std::min(MOE_CHUNK_TOKENS, T - t0);
@@ -3468,6 +3473,22 @@ struct Engine {
                 moe_down_out.as<float>(), moe_topk_w.as<float>(), sublayer_out.as<float>(), ct, t0, K, H);
             check_cuda(cudaGetLastError(), "moe_weighted_reduce_kernel");
         }
+    }
+
+    template <typename State>
+    void run_moe_sublayer(State& st, const Qwen4Layer& ly, float* streams, int T) {
+        const int H = static_cast<int>(model_cfg.hidden_size);
+        const int HC = static_cast<int>(cfg.hc_count);
+        const int MOE_I = static_cast<int>(cfg.moe_intermediate_size);
+        const int SH_I = static_cast<int>(cfg.shared_expert_intermediate_size);
+        const int E = static_cast<int>(cfg.num_experts);
+        const int K = static_cast<int>(cfg.num_experts_per_tok);
+
+        run_hc_mix(st, ly.mlp_hc, streams, T, sublayer_in.as<fp16>(), hc_post.as<float>());
+
+        run_moe_router(st, sublayer_in.as<fp16>(), ly.router_gate.as<fp16>(), T, H, E, K);
+
+        run_moe_routed_experts(st, ly, T, H, MOE_I, E, K);
 
         // Shared expert + sigmoid gate
         exl3::project(st.stream, ly.sh_gate_proj, T, H, SH_I, sublayer_in.as<fp16>(),
