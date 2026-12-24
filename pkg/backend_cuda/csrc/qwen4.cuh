@@ -1431,57 +1431,189 @@ __global__ void qsa_paged_attention_kernel(
 // MoE (FP32 Router + GPU-Indexed EXL3 Experts + Shared Expert) kernels
 // ============================================================================
 
-// Computes FP32 router logits [T, E], selects top-K experts, normalizes softmax over top-K.
-__global__ void moe_router_topk_kernel(
+__device__ __forceinline__ void moe_warp_reduce_argmax(float& val, int& idx) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffff, val, offset);
+        int oi = __shfl_xor_sync(0xffffffff, idx, offset);
+        if (ov > val || (ov == val && oi < idx)) {
+            val = ov;
+            idx = oi;
+        }
+    }
+}
+
+__device__ __forceinline__ float moe_dot_vec8(uint4 xv, uint4 wv) {
+    const __half2* hx = reinterpret_cast<const __half2*>(&xv);
+    const __half2* hw = reinterpret_cast<const __half2*>(&wv);
+    float acc = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 fx = __half22float2(hx[i]);
+        float2 fw = __half22float2(hw[i]);
+        acc = fmaf(fx.x, fw.x, acc);
+        acc = fmaf(fx.y, fw.y, acc);
+    }
+    return acc;
+}
+
+// Computes FP32 router logits [T, E] with 1 CTA (4 warps) per (expert, token_tile).
+// Uses 128-bit coalesced vector loads across H and reuses loaded gate_w across MT tokens.
+template<int MT>
+__global__ void moe_router_logits_kernel(
     const fp16* __restrict__ x,      // [T, H]
     const fp16* __restrict__ gate_w, // [E, H]
-    int32_t* __restrict__ topk_idx,  // [T, K]
-    float* __restrict__ topk_w,      // [T, K]
-    int H, int E, int K
+    float* __restrict__ logits,      // [T, E]
+    int T, int H, int E
 ) {
-    int t = blockIdx.x;
-    int e = threadIdx.x;
-    const fp16* xr = x + static_cast<size_t>(t) * H;
-    __shared__ float sh_logits[512];
+    constexpr int BLOCK = 128;
+    constexpr int NUM_WARPS = BLOCK / 32;
+    const int e = blockIdx.x;
+    const int t0 = blockIdx.y * MT;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
 
-    if (e < E) {
-        const fp16* wr = gate_w + static_cast<size_t>(e) * H;
-        float acc = 0.0f;
-        for (int d = 0; d < H; ++d) {
-            acc += __half2float(xr[d]) * __half2float(wr[d]);
+    const fp16* wr = gate_w + static_cast<size_t>(e) * H;
+    float acc[MT];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+
+    if ((H & 7) == 0) {
+        const int vec_h = H >> 3;
+        const uint4* wr4 = reinterpret_cast<const uint4*>(wr);
+        for (int i = tid; i < vec_h; i += BLOCK) {
+            uint4 wv = wr4[i];
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                int t = t0 + m;
+                if (t < T) {
+                    uint4 xv = reinterpret_cast<const uint4*>(x + static_cast<size_t>(t) * H)[i];
+                    acc[m] += moe_dot_vec8(xv, wv);
+                }
+            }
         }
-        sh_logits[e] = acc;
+    } else {
+        for (int d = tid; d < H; d += BLOCK) {
+            float wv = __half2float(wr[d]);
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                int t = t0 + m;
+                if (t < T) {
+                    acc[m] = fmaf(__half2float(x[static_cast<size_t>(t) * H + d]), wv, acc[m]);
+                }
+            }
+        }
+    }
+
+    __shared__ float smem[MT][NUM_WARPS];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        float s = warp_reduce_sum(acc[m]);
+        if (lane == 0) smem[m][wid] = s;
     }
     __syncthreads();
 
-    if (threadIdx.x == 0) {
-        int sel[16];
-        float vals[16];
-        float max_v = -1e30f;
+    if (wid == 0) {
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            int t = t0 + m;
+            if (t < T) {
+                float v = warp_reduce_sum((lane < NUM_WARPS) ? smem[m][lane] : 0.0f);
+                if (lane == 0) logits[static_cast<size_t>(t) * E + e] = v;
+            }
+        }
+    }
+}
+
+// Single-barrier warp-parallel Top-K selection and softmax normalization over router logits [T, E].
+// Supports E <= 512, K <= 16 with deterministic smaller-index tie-breaking.
+__global__ void moe_router_topk_softmax_kernel(
+    const float* __restrict__ logits, // [T, E]
+    int32_t* __restrict__ topk_idx,   // [T, K]
+    float* __restrict__ topk_w,       // [T, K]
+    int E, int K
+) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x; // 0..255 (8 warps)
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const float* row = logits + static_cast<size_t>(t) * E;
+
+    auto load_logit = [&](int e) -> float {
+        if (e >= E) return -INFINITY;
+        float v = row[e];
+        return isnan(v) ? -INFINITY : v;
+    };
+    int e0 = tid;
+    int e1 = tid + 256;
+    float v0 = load_logit(e0);
+    int i0 = (e0 < E) ? e0 : INT_MAX;
+    float v1 = load_logit(e1);
+    int i1 = (e1 < E) ? e1 : INT_MAX;
+
+    __shared__ float sh_val[128];
+    __shared__ int sh_idx[128];
+
+    for (int k = 0; k < K; ++k) {
+        float bv = v0;
+        int bi = i0;
+        if (v1 > bv || (v1 == bv && i1 < bi)) {
+            bv = v1;
+            bi = i1;
+        }
+        moe_warp_reduce_argmax(bv, bi);
+        if (lane == 0) {
+            sh_val[wid * K + k] = bv;
+            sh_idx[wid * K + k] = bi;
+        }
+        if (i0 == bi) { v0 = -INFINITY; i0 = INT_MAX; }
+        if (i1 == bi) { v1 = -INFINITY; i1 = INT_MAX; }
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        const int n_cand = 8 * K;
+        float cv[4];
+        int ci[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int pos = lane + j * 32;
+            cv[j] = (pos < n_cand) ? sh_val[pos] : -INFINITY;
+            ci[j] = (pos < n_cand) ? sh_idx[pos] : INT_MAX;
+        }
+
+        int my_idx = 0;
+        float my_val = -INFINITY;
+        float max_v = -INFINITY;
         for (int k = 0; k < K; ++k) {
-            int best_i = 0;
-            float best_v = -1e30f;
-            for (int i = 0; i < E; ++i) {
-                float v = sh_logits[i];
-                if (v > best_v) {
-                    best_v = v;
-                    best_i = i;
+            float bv = cv[0];
+            int bi = ci[0];
+            #pragma unroll
+            for (int j = 1; j < 4; ++j) {
+                if (cv[j] > bv || (cv[j] == bv && ci[j] < bi)) {
+                    bv = cv[j];
+                    bi = ci[j];
                 }
             }
-            sel[k] = best_i;
-            vals[k] = best_v;
-            if (best_v > max_v) max_v = best_v;
-            sh_logits[best_i] = -1e38f;
+            moe_warp_reduce_argmax(bv, bi);
+            if (k == 0) max_v = bv;
+            if (lane == k) {
+                my_idx = bi;
+                my_val = bv;
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (ci[j] == bi) { cv[j] = -INFINITY; ci[j] = INT_MAX; }
+            }
         }
-        float sum = 0.0f;
-        for (int k = 0; k < K; ++k) {
-            vals[k] = expf(vals[k] - max_v);
-            sum += vals[k];
-        }
-        float inv = 1.0f / (sum + 1e-20f);
-        for (int k = 0; k < K; ++k) {
-            topk_idx[static_cast<size_t>(t) * K + k] = sel[k];
-            topk_w[static_cast<size_t>(t) * K + k] = vals[k] * inv;
+
+        float diff = (my_val == max_v) ? 0.0f : (my_val - max_v);
+        float w = (lane < K) ? expf(diff) : 0.0f;
+        float sum = warp_reduce_sum(w);
+        if (lane < K) {
+            topk_idx[static_cast<size_t>(t) * K + lane] = my_idx;
+            topk_w[static_cast<size_t>(t) * K + lane] = w / (sum + 1e-20f);
         }
     }
 }
@@ -1901,8 +2033,9 @@ struct Engine {
 
     // MoE scratch
     static constexpr int MOE_CHUNK_TOKENS = 64;
-    DeviceBuf moe_topk_idx;     // [T, K] int32
-    DeviceBuf moe_topk_w;       // [T, K] float
+    DeviceBuf moe_router_logits; // [T, E] float
+    DeviceBuf moe_topk_idx;      // [T, K] int32
+    DeviceBuf moe_topk_w;        // [T, K] float
     DeviceBuf moe_x_rot_g;      // [MOE_CHUNK_M, H] fp16
     DeviceBuf moe_x_rot_u;      // [MOE_CHUNK_M, H] fp16
     DeviceBuf moe_partial_g;    // [splits * MOE_CHUNK_M * I] float
@@ -2032,7 +2165,9 @@ struct Engine {
                 throw std::runtime_error("Qwen4 PLE conv dimensions exceed kernel limits");
             }
         }
-        if (cfg.num_experts > 512 || cfg.num_experts_per_tok > 16) {
+        if (cfg.num_experts == 0 || cfg.num_experts > 512 ||
+            cfg.num_experts_per_tok == 0 || cfg.num_experts_per_tok > 16 ||
+            cfg.num_experts_per_tok > cfg.num_experts) {
             throw std::runtime_error("unsupported Qwen4 MoE expert counts");
         }
 
@@ -2312,6 +2447,7 @@ struct Engine {
         moved |= st.attn_out_buf.ensure(T_pad * Q_DIM * sizeof(fp16));
 
         const size_t chunk_m = static_cast<size_t>(MOE_CHUNK_TOKENS) * K;
+        moved |= moe_router_logits.ensure(T * cfg.num_experts * sizeof(float));
         moved |= moe_topk_idx.ensure(T * K * sizeof(int32_t));
         moved |= moe_topk_w.ensure(T * K * sizeof(float));
         moved |= moe_x_rot_g.ensure(chunk_m * std::max(H, MOE_I) * sizeof(fp16));
@@ -2451,6 +2587,33 @@ struct Engine {
                 hc_normed_f16.as<fp16>(), hc.inject.as<fp16>(), out_post, HC, HC_H);
             check_cuda(cudaGetLastError(), "gr_inject_kernel");
         }
+    }
+
+    template <typename State>
+    void run_moe_router(State& st, const fp16* x, const fp16* gate_w, int T, int H, int E, int K) {
+        if (T == 1) {
+            moe_router_logits_kernel<1><<<dim3(E, 1), 128, 0, st.stream>>>(
+                x, gate_w, moe_router_logits.as<float>(), T, H, E);
+            check_cuda(cudaGetLastError(), "moe_router_logits_kernel<1>");
+        } else if (T >= 8 && (H & 7) == 0 && (E & 7) == 0) {
+            const auto& plan = dense_plan(st.gemm_cache, st.lt_handle, st.WORKSPACE_BYTES, CUDA_R_16F,
+                                          {T, E, H, false, GemmKey::FloatOutput});
+            const float alpha = 1.0f;
+            const float beta = 0.0f;
+            check_cublas(cublasLtMatmul(
+                st.lt_handle, plan.op_desc, &alpha,
+                gate_w, plan.a_desc, x, plan.b_desc, &beta,
+                moe_router_logits.ptr, plan.c_desc, moe_router_logits.ptr, plan.c_desc,
+                &plan.algo, st.cublas_workspace.ptr, st.WORKSPACE_BYTES, st.stream
+            ), "moe router cublasLtMatmul");
+        } else {
+            moe_router_logits_kernel<8><<<dim3(E, (T + 7) / 8), 128, 0, st.stream>>>(
+                x, gate_w, moe_router_logits.as<float>(), T, H, E);
+            check_cuda(cudaGetLastError(), "moe_router_logits_kernel<8>");
+        }
+        moe_router_topk_softmax_kernel<<<T, 256, 0, st.stream>>>(
+            moe_router_logits.as<float>(), moe_topk_idx.as<int32_t>(), moe_topk_w.as<float>(), E, K);
+        check_cuda(cudaGetLastError(), "moe_router_topk_softmax_kernel");
     }
 
     void launch_moe_product(cudaStream_t stream, const ExpertPtrTable& tab, const fp16* x_rot,
@@ -2694,10 +2857,7 @@ struct Engine {
             // --- MoE MLP sublayer ---
             run_hc_mix(st, ly.mlp_hc, streams_buf.as<float>(), T, sublayer_in.as<fp16>(), hc_post.as<float>());
 
-            moe_router_topk_kernel<<<T, std::max(256, E), 0, st.stream>>>(
-                sublayer_in.as<fp16>(), ly.router_gate.as<fp16>(),
-                moe_topk_idx.as<int32_t>(), moe_topk_w.as<float>(), H, E, K);
-            check_cuda(cudaGetLastError(), "moe_router_topk_kernel");
+            run_moe_router(st, sublayer_in.as<fp16>(), ly.router_gate.as<fp16>(), T, H, E, K);
 
             for (int t0 = 0; t0 < T; t0 += MOE_CHUNK_TOKENS) {
                 int ct = std::min(MOE_CHUNK_TOKENS, T - t0);

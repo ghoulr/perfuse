@@ -126,7 +126,7 @@ struct GemmKey {
     int n;
     int k;
     int accum;
-    enum Kind { Dense, Fp8, Bias, GeluBias } kind;
+    enum Kind { Dense, Fp8, Bias, GeluBias, FloatOutput } kind;
 
     bool operator==(const GemmKey& o) const {
         return m == o.m && n == o.n && k == o.k && accum == o.accum && kind == o.kind;
@@ -205,7 +205,8 @@ const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspa
     }
     check_cublas(cublasLtMatrixLayoutCreate(&plan.a_desc, dtype, key.k, key.n, key.k), "LayoutA");
     check_cublas(cublasLtMatrixLayoutCreate(&plan.b_desc, dtype, key.k, key.m, key.k), "LayoutB");
-    check_cublas(cublasLtMatrixLayoutCreate(&plan.c_desc, dtype, key.n, key.m, key.n), "LayoutC");
+    const auto output_type = key.kind == GemmKey::FloatOutput ? CUDA_R_32F : dtype;
+    check_cublas(cublasLtMatrixLayoutCreate(&plan.c_desc, output_type, key.n, key.m, key.n), "LayoutC");
 
     cublasLtMatmulPreference_t pref = nullptr;
     check_cublas(cublasLtMatmulPreferenceCreate(&pref), "PrefCreate");
