@@ -3,11 +3,20 @@ namespace engine
 @derive(Copy)
 priv struct WakeCounter {
     wakes: u32 = 0u32
+    drafted: u32 = 0u32
+    accepted: u32 = 0u32
 }
 
 priv layer CountingNotifier(wc: std.sync.Shared<std.sync.Mutex<WakeCounter>>): EngineNotifier {
     fn wake() {
         std.sync.Shared.with_mutex(wc, { mut c => c.wakes += 1u32 })
+    }
+
+    fn draft_round(drafted: u32, accepted: u32) {
+        std.sync.Shared.with_mutex(wc, { mut c =>
+            c.drafted += drafted
+            c.accepted += accepted
+        })
     }
 }
 
@@ -1892,11 +1901,17 @@ test "solo mtp handles cancellation, submit/collect failures, and actor end-to-e
             std.sync.Shared.new_atomic<bool>(false), ch1.sink()))
         std.sync.Sink.close(cmd_tx)
         std.sync.Sink.release(move cmd_tx)
-        run_engine_actor(move model, move cmd_ch, EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 16u32 })
+        run_engine_actor(move model, move cmd_ch, EngineConfig {
+            mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 16u32,
+            mtp_draft_steps: 5u32, dynamic_draft: false, record_draft_stats: true,
+        })
         let (toks, fin) = collect_events(move ch1)
         assert fin == .Some(core.FinishReason.Length) && toks.len() == 8u64 && toks[0] == 12u32 && toks[7] == 19u32
-        assert std.sync.Shared.with_mutex(st_e2e, { s => !s.in_flight && s.mtp_rounds == 2u32 })
-        assert std.sync.Shared.with_mutex(wc, { c => c.wakes > 0u32 })
+        // Fixed width is clamped for the final three tokens. Target tokens do not count as accepted drafts.
+        assert std.sync.Shared.with_mutex(st_e2e, { s =>
+            !s.in_flight && s.mtp_rounds == 2u32 && s.mtp_drafts_seen[0] == 5u32 && s.mtp_drafts_seen[1] == 2u32
+        })
+        assert std.sync.Shared.with_mutex(wc, { c => c.wakes > 0u32 && c.drafted == 7u32 && c.accepted == 4u32 })
     }
 
     // 6. Full run_engine_actor rejects Parallel mode when model.mtp_rounds is enabled.

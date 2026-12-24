@@ -404,10 +404,12 @@ test "loopback HTTP serves Qwen4 non-streaming and streaming tool_calls, tool hi
                 defer std.sync.Shared.release(move tref)
                 let tcopy = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(tref, { t => t.clone() })
                 if (try srv_ch.recv()) is .Ok(wsrv) {
+                    let stats = std.sync.Shared.new_mutex(DraftStats {})
+                    defer std.sync.Shared.release_mutex(move stats)
                     let flights = flights_store_new()
                     defer flights_store_drop(move flights)
                     provide {
-                        OpenAiExchange(false, true, .None, "", "qwen4-35b-a3b", 1700000000u64, false, 4096u32, 8u64, tcopy, tx, flights),
+                        OpenAiExchange(false, true, .None, "", "qwen4-35b-a3b", 1700000000u64, false, 4096u32, 8u64, tcopy, tx, stats, flights),
                         http.Ticker.None,
                         http.SseHub.None,
                         http.WorkerLane.None,

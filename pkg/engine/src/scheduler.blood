@@ -3,6 +3,7 @@ namespace engine
 /// Decoupled wake callback so `pkg/engine` has zero dependency on `pkg/http`.
 pub service EngineNotifier {
     fn wake()
+    fn draft_round(_drafted: u32, _accepted: u32) {}
 }
 
 pub layer NoopNotifier: EngineNotifier {
@@ -60,6 +61,8 @@ pub struct EngineConfig {
     pub max_num_batched_tokens: u32 = 512u32
     /// Upper bound on speculative tokens per Solo round. Zero disables drafting.
     pub mtp_draft_steps: u32 = MAX_MTP_DRAFTS
+    pub dynamic_draft: bool = true
+    pub record_draft_stats: bool = false
 }
 
 priv linear struct SeqState {
@@ -622,7 +625,7 @@ priv fn step_once_mtp(
     let drafts = solo_mtp_drafts(running, waiting, alloc, capacity, cfg)
     if drafts > 0u32 {
         solo.primary_streak = 0u32
-        return run_mtp_round(model, mut alloc, mut running, mut batch, mut out, capacity, drafts)
+        return run_mtp_round(model, mut alloc, mut running, mut batch, mut out, capacity, drafts, mut solo)
     }
     let sent = schedule_solo(mut solo, mut waiting, mut running, mut alloc, model, capacity, false, cfg)
     build_batch(mut running, alloc.block_size, mut batch)
@@ -791,6 +794,10 @@ pub fn run_engine_actor(
             break
         }
         let woke = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out_tokens, mut pending)
+        if cfg.record_draft_stats && solo.last_drafts > 0u32 {
+            EngineNotifier.draft_round(solo.last_drafts, solo.last_accepted)
+            solo.last_drafts = 0u32
+        }
         if woke {
             EngineNotifier.wake()
         } else if pending.is_none() && !running.is_empty() {

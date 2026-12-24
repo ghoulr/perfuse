@@ -269,10 +269,12 @@ test "unconfigured ASR preserves existing health, models, and 404 on transcripti
                 defer std.sync.Shared.release(move tok_ref)
                 let tok_copy = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(tok_ref, { t => t.clone() })
                 if (try srv_ch.recv()) is .Ok(wsrv) {
+                    let stats = std.sync.Shared.new_mutex(DraftStats {})
+                    defer std.sync.Shared.release_mutex(move stats)
                     let flights = flights_store_new()
                     defer flights_store_drop(move flights)
                     provide {
-                        OpenAiExchange(false, true, .None, "", "qwen4-35b-a3b", 1700000000u64, false, 4096u32, 8u64, tok_copy, tx, flights),
+                        OpenAiExchange(false, true, .None, "", "qwen4-35b-a3b", 1700000000u64, false, 4096u32, 8u64, tok_copy, tx, stats, flights),
                         http.Ticker.None,
                         http.SseHub.None,
                         http.WorkerLane.None,
@@ -320,6 +322,8 @@ priv fn run_test_api_with_asr(
     tok_copy: tokenizer.Tokenizer,
     tx: std.sync.Sink<engine.EngineRequest>,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, ApiMockAsrCtrl } {
+    let stats = std.sync.Shared.new_mutex(DraftStats {})
+    defer std.sync.Shared.release_mutex(move stats)
     let flights = flights_store_new()
     defer flights_store_drop(move flights)
     if (try http.WorkerPool.new(asr_worker_config())) is .Ok(pool) {
@@ -328,7 +332,7 @@ priv fn run_test_api_with_asr(
             scope {
                 let t_pool = fork { pool.run() }
                 provide {
-                    OpenAiExchange(false, true, .None, "", "qwen4-35b-a3b", 1700000000u64, true, 4096u32, 8u64, tok_copy, tx, flights),
+                    OpenAiExchange(false, true, .None, "", "qwen4-35b-a3b", 1700000000u64, true, 4096u32, 8u64, tok_copy, tx, stats, flights),
                     http.Ticker.None,
                     http.WorkerLane.FromPool(pool),
                     http.PipeLane.None,

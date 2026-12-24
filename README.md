@@ -29,6 +29,8 @@ build/perfuse-cli --model "$MODEL" --prompt "法国的首都是哪里？" --max-
 build/perfuse-server --model "$MODEL" --port 8000
 ```
 
+运行 `build/perfuse-server --help` 或 `build/perfuse-cli --help` 可直接查看启动参数和默认值。服务启动时会打印实际可用的单请求上下文上限、分块、队列上限和前缀复用设置。
+
 ### 调度模式
 
 默认的 `--mode solo` 优先推进第一条请求，第二条可同时运行，后续请求依次排队。指定 `--max-num-seqs 1` 可限制为单路。若希望同时处理更多请求，使用 `--mode parallel`，默认最多 16 路连续批处理，可通过 `--max-num-seqs` 调整。两种模式都用 `--max-queue` 限制在途请求总数，默认 64，超过上限返回 HTTP 429。
@@ -42,6 +44,10 @@ build/perfuse-server --model "$MODEL" --mode solo --draft-model mtp --port 8000
 单路且无人排队时，Solo 从每轮 3 个候选 token 开始，根据近期的验收情况在 2～4 个之间调整。连续两轮各有至少 3 个候选且全部通过时，可扩展到 7 个。剩余预算还会限制候选数。CUDA 12.8 及以上版本先在最近 32K 个 token 中查找与当前末尾完全相同的 24 个 token，命中时尝试沿用其后文，否则由 MTP 层提议。两种提案都由主模型逐个核对，服务只发送已确认的结果。
 
 采样、双路或预算不足时自动走普通解码。省略 `--draft-model mtp` 即关闭投机解码，CLI 和 Parallel 模式不接受该选项。
+
+要固定每轮草稿数，在 `--draft-model mtp` 后加 `--num-draft-tokens 4`。可选 1～7，另有 1 个主模型输出，所以固定 4 个草稿时 `--max-batched-tokens` 至少为 5。加上 `--dynamic-draft` 则把指定数量作为动态上限。两种设置都会根据剩余生成长度、上下文和可用 KV 页缩短最后几轮。
+
+加上 `--record-draft-stats` 后，`GET /health` 增加 `mtp_stats`，从本次启动开始累计验证轮数 `rounds`、实际提议数 `drafted_tokens`、主模型接受数 `accepted_tokens` 和最大单轮草稿数 `max_drafts_seen`。计数涵盖 MTP 和历史匹配的候选，不含主模型额外输出的 token。验收率为接受数除以提议数。遇到结束符或客户端断开时，已完成的验证仍计入统计。
 
 ### 多轮对话
 

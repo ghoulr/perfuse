@@ -6,6 +6,8 @@ priv const SECONDARY_PREFILL_MAX: u64 = 32u64
 
 priv struct SoloState {
     primary_streak: u32 = 0u32
+    last_drafts: u32 = 0u32
+    last_accepted: u32 = 0u32
     // A single text snapshot. Its pages are evictable in BlockAllocator.
     prefix_tokens: Vec<u32> = []
     // A nonzero ID defers reuse until the pipelined prefill ticket retires.
@@ -29,8 +31,8 @@ priv fn lcm_u64(a: u64, b: u64) -> u64 {
     (a / gcd_u64(a, b)) * b
 }
 
-priv fn solo_prefix_snapshot_enabled(model: core.LoadedModel, cfg: EngineConfig) -> bool {
-    cfg.mode == .Solo && cfg.prefix_caching && model.meta.qwen4.is_some() && model.meta.config.use_fp8 == 0u8
+pub fn solo_prefix_snapshot_enabled(model: core.LoadedModel, config: EngineConfig) -> bool {
+    config.mode == .Solo && config.prefix_caching && model.meta.qwen4.is_some() && model.meta.config.use_fp8 == 0u8
 }
 
 priv fn solo_clear_snapshot(
@@ -603,14 +605,17 @@ priv fn solo_mtp_drafts(
     if rem_gen < 2u64 || capacity < pos + 2u64 || kv_tokens < pos + 2u64 {
         return 0u32
     }
+    let ceiling = std.num.min(cfg.mtp_draft_steps, MAX_MTP_DRAFTS)
     let limit = std.num.min(
-        cfg.mtp_draft_steps.to_u64(),
+        ceiling.to_u64(),
         std.num.min(rem_gen - 1u64, std.num.min(capacity - pos - 1u64, std.num.min(kv_tokens - pos - 1u64, budget - 1u64))),
     )
-    // Only capture the widest graph for sustained matches. Reuse normal
-    // widths for short tails instead of capturing graphs for five and six.
-    if s.mtp_full_rounds >= 2u32 && limit >= MAX_MTP_DRAFTS.to_u64() {
-        return MAX_MTP_DRAFTS
+    if !cfg.dynamic_draft {
+        return limit.to_u32()
+    }
+    // Reuse normal widths for short tails instead of capturing extra graphs.
+    if s.mtp_full_rounds >= 2u32 && limit == ceiling.to_u64() {
+        return ceiling
     }
     let width = if s.mtp_balance > 1i32 { 4u32 }
         else if s.mtp_balance < -1i32 { 2u32 }
@@ -628,6 +633,7 @@ priv fn run_mtp_round(
     mut out: Vec<u32>,
     capacity: u64,
     drafts: u32,
+    mut solo: SoloState,
 ) -> bool needs { core.ModelRunner } {
     let position = running[0].num_computed.to_u64()
     let target_tokens = position + drafts.to_u64() + 1u64
@@ -660,6 +666,9 @@ priv fn run_mtp_round(
             return true
         }
     }
+    // Count target verification, even if delivery stops early at EOS or disconnect.
+    solo.last_drafts = drafts
+    solo.last_accepted = count - 1u32
     let seq_opt: Option<SeqState> = try {
         Option<SeqState>.Some(running.pop_linear()?)
     } catch {

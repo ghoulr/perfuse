@@ -15,10 +15,54 @@ pub struct ServerOptions {
 priv const ASR_MAX_UPLOAD_BYTES: u64 = 2u64 * 1048576u64
 priv const ASR_EXTRA_CONNECTIONS: u64 = 16u64
 
-priv layer HttpNotifier(handle: http.ServerHandle): engine.EngineNotifier {
+@derive(Copy)
+priv struct DraftStats {
+    enabled: bool = false
+    rounds: u64 = 0u64
+    drafted: u64 = 0u64
+    accepted: u64 = 0u64
+    max_drafts: u32 = 0u32
+}
+
+priv layer HttpNotifier(
+    handle: http.ServerHandle,
+    stats: std.sync.Shared<std.sync.Mutex<DraftStats>>,
+): engine.EngineNotifier {
     fn wake() {
         handle.wake()
     }
+
+    fn draft_round(drafted: u32, accepted: u32) {
+        std.sync.Shared.with_mutex(stats, { mut s =>
+            s.rounds += 1u64
+            s.drafted += drafted.to_u64()
+            s.accepted += accepted.to_u64()
+            s.max_drafts = std.num.max(s.max_drafts, drafted)
+        })
+    }
+}
+
+priv fn health_json(asr_enabled: bool, stats: DraftStats) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("status", "ok")
+    if asr_enabled {
+        w.field_bool("ok", true)
+        w.field_bool("llm_ok", true)
+        w.field_bool("asr_ok", true)
+        w.field_str("asr_backend", "cuda")
+    }
+    if stats.enabled {
+        w.key("mtp_stats")
+        w.begin_object()
+        w.field_u64("rounds", stats.rounds)
+        w.field_u64("drafted_tokens", stats.drafted)
+        w.field_u64("accepted_tokens", stats.accepted)
+        w.field_u64("max_drafts_seen", stats.max_drafts.to_u64())
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
 }
 
 priv linear struct FlightState {
@@ -582,6 +626,7 @@ priv layer OpenAiExchange(
     max_queue: u64,
     tok: tokenizer.Tokenizer,
     cmd_tx: std.sync.Sink<engine.EngineRequest>,
+    stats: std.sync.Shared<std.sync.Mutex<DraftStats>>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
 ): http.Exchange needs { std.sys.Clock, std.sys.Fs } {
 
@@ -619,12 +664,8 @@ priv layer OpenAiExchange(
         }
         match meta.route_id {
             1u32 => {
-                let status = if asr_enabled {
-                    r#"{"status":"ok","ok":true,"llm_ok":true,"asr_ok":true,"asr_backend":"cuda"}"#
-                } else {
-                    r#"{"status":"ok"}"#
-                }
-                http.Outcome.Reply(json_reply(200u16, status))
+                let snapshot = std.sync.Shared.with_mutex(stats, { s => s })
+                http.Outcome.Reply(json_reply(200u16, health_json(asr_enabled, snapshot)))
             }
             2u32 => http.Outcome.Reply(json_reply(200u16, encode_models_json(model_id, model_created, asr_enabled)))
             3u32 => {
@@ -802,6 +843,7 @@ priv fn run_server_with_asr(
     max_queue: u64,
     tok_copy: tokenizer.Tokenizer,
     tx: std.sync.Sink<engine.EngineRequest>,
+    stats: std.sync.Shared<std.sync.Mutex<DraftStats>>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
 ) -> Option<str> needs {
     std.sys.Fs,
@@ -823,7 +865,7 @@ priv fn run_server_with_asr(
                 scope {
                     let t_pool = fork { pool.run() }
                     let run_err = provide {
-                        OpenAiExchange(vl, is_qwen4, image_token, dir, model_id, model_created, true, effective_max_seq, max_queue, tok_copy, tx, flights),
+                        OpenAiExchange(vl, is_qwen4, image_token, dir, model_id, model_created, true, effective_max_seq, max_queue, tok_copy, tx, stats, flights),
                         http.Ticker.None,
                         http.WorkerLane.FromPool(pool),
                         http.PipeLane.None,
@@ -895,11 +937,11 @@ pub fn serve_on_signals(
 
     let bound_port = srv.port()
     let host_str = if opts.host_any { "0.0.0.0" } else { "127.0.0.1" }
-    std.sys.Stdio.eprintln("perfuse-server: listening on http://${host_str}:${bound_port} (model=${opts.model_id}, max_seq_len=${model.meta.config.max_seq_len}, asr=${asr_enabled})")
-
     let kv_cap = model.num_kv_blocks.to_u64() * model.block_size.to_u64()
     let effective_max_seq = std.num.min(model.meta.config.max_seq_len.to_u64(), kv_cap).to_u32()
     let max_queue = opts.max_queue
+    let prefix = (opts.engine_cfg.prefix_caching && model.meta.can_reuse_prefix()) || engine.solo_prefix_snapshot_enabled(model, opts.engine_cfg)
+    std.sys.Stdio.eprintln("perfuse-server: listening on http://${host_str}:${bound_port} (model=${opts.model_id}, max_seq_len=${effective_max_seq}, asr=${asr_enabled}, max_batched_tokens=${opts.engine_cfg.max_num_batched_tokens}, max_queue=${max_queue}, prefix_caching=$prefix)")
     let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(max_queue)
     let cmd_tx = cmd_ch.sink()
     defer std.sync.Sink.release(move cmd_tx)
@@ -927,8 +969,12 @@ pub fn serve_on_signals(
     let tok_shared = std.sync.Shared.new(tok.clone())
     defer std.sync.Shared.release(move tok_shared)
 
+    let meter = std.sync.Shared.new_mutex(DraftStats { enabled: opts.engine_cfg.record_draft_stats })
+    defer std.sync.Shared.release_mutex(move meter)
     let http_err: Option<str> = scope {
         let t_http = fork {
+            let stats = meter.share()
+            defer std.sync.Shared.release_mutex(move stats)
             let dir_ref = image_dir.share()
             defer std.sync.Shared.release(move dir_ref)
             let dir = std.sync.Shared.with<str, str>(dir_ref, { s => s.clone() })
@@ -979,11 +1025,12 @@ pub fn serve_on_signals(
                                     max_queue,
                                     tok_copy,
                                     tx,
+                                    stats,
                                     flights,
                                 )
                             } else {
                                 provide {
-                                    OpenAiExchange(vl, is_qwen4, image_token, dir, model_id, model_created, false, effective_max_seq, max_queue, tok_copy, tx, flights),
+                                    OpenAiExchange(vl, is_qwen4, image_token, dir, model_id, model_created, false, effective_max_seq, max_queue, tok_copy, tx, stats, flights),
                                     http.Ticker.None,
                                     http.SseHub.None,
                                     http.WorkerLane.None,
@@ -1006,7 +1053,7 @@ pub fn serve_on_signals(
             out_err
         }
         // Main thread owns LoadedModel + CUDA context until HTTP reactor exits and closes cmd_tx.
-        provide { HttpNotifier(wake_handle) } {
+        provide { HttpNotifier(wake_handle, meter) } {
             engine.run_engine_actor(move model, move cmd_ch, opts.engine_cfg)
         }
         match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_http) {

@@ -1,5 +1,20 @@
 namespace cli
 
+priv const HELP: str = r#"Usage: perfuse-cli --model DIR (--prompt TEXT | --ids N,N,... | --encode TEXT) [options]
+  --backend cuda             Use the native CUDA backend (default)
+  --raw                      Skip the chat template
+  --think                    Enable thinking in the chat template
+  --image JPEG               Attach a JPEG to a chat prompt (repeatable)
+  --vision                   Load the vision encoder
+  --max-tokens N             Generation limit (default 128)
+  --max-seq-len N            Context limit (default 2048)
+  --kv-cache-dtype fp16|int4 KV format (default fp16; int4 for Qwen4)
+  --offload-mib N            Qwen4 host weight budget (default 0)
+  --fp8                      Enable online FP8 on supported dense models
+  --draft-model ngram|DIR    N-gram or EAGLE3 directory
+Use perfuse-server --mode solo --draft-model mtp for Qwen4 speculative decoding.
+"#
+
 priv enum InputMode {
     Prompt { text: str, raw: bool, enable_thinking: bool }
     TokenIds { ids: Vec<u32> }
@@ -283,6 +298,10 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         try {
             let args = std.os.args()
+            if args.len() == 1u64 && (args[0] == "--help" || args[0] == "-h") {
+                write_stdout(HELP)?
+                return 0u8
+            }
             let cfg = parse_args(args)?
             provide { backend_cuda.Live } { run_cli(cfg)? }
             0u8
