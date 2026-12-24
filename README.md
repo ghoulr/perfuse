@@ -81,4 +81,4 @@ pkg/backend_cuda/csrc/build/test_cuda_q5_k --gguf "${ASR_MODEL:?请设置 GGUF �
 
 ## 性能对照
 
-[单路 HTTP 基准](benchmarks/README.md)提供固定提示集、计时方法和 RTX 4090 实测记录。
+[单路聊天](benchmarks/README.md)和[语音转写](benchmarks/README.md#语音转写)基准提供复现命令、计时方法和 RTX 4090 实测记录。

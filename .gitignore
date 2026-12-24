@@ -11,6 +11,7 @@
 build/
 pkg/*/csrc/build/
 .venv/
+__pycache__/
 tmp/
 docs/
 /perfuse
