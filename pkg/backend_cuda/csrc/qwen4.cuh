@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include "qwen4_gdn_prefill.cuh"
+#include "qwen4_hc_prefill.cuh"
 
 namespace qwen4 {
 
@@ -2773,6 +2774,7 @@ struct Engine {
     DeviceBuf hc_tmp_f32;       // [HC_FAST_MAX_ROWS, rank] fp32
     DeviceBuf hc_w;             // [T, HC * H] fp16
     DeviceBuf hc_post;          // [T, HC] fp32
+    DeviceBuf hc_inv_rms;       // [max(T, NS), HC] fp32
     DeviceBuf sublayer_in;      // [T, H] fp16
     DeviceBuf sublayer_out;     // [T, H] fp32
 
@@ -3289,6 +3291,7 @@ struct Engine {
         moved |= hc_tmp_f32.ensure(static_cast<size_t>(HC_FAST_MAX_ROWS) * RANK * sizeof(float));
         moved |= hc_w.ensure(std::max(T_pad, NS_pad) * HC_H * sizeof(fp16));
         moved |= hc_post.ensure(T_pad * HC * sizeof(float));
+        moved |= hc_inv_rms.ensure(std::max(T_pad, NS_pad) * HC * sizeof(float));
         moved |= sublayer_in.ensure(T_pad * H * sizeof(fp16));
         moved |= sublayer_out.ensure(T_pad * H * sizeof(float));
 
@@ -3449,8 +3452,9 @@ struct Engine {
     }
 
     template <typename State>
-    void run_hc_mix(State& st, const GatedResidualWeights& hc, const float* in_streams, int rows,
-                    fp16* out_mixed, float* out_post) {
+    void run_hc_mix_impl(State& st, const GatedResidualWeights& hc, float* mut_streams,
+                         const float* in_streams, int rows, fp16* out_mixed, float* out_post,
+                         const float* prev_y) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
         const int HC_H = HC * H;
@@ -3499,6 +3503,43 @@ struct Engine {
             return;
         }
 
+        if (hc_prefill::can_use(rows, HC_FAST_MAX_ROWS, HC, H, RANK,
+                                in_streams, hc.hc_norm.as<fp16>(), hc_w.as<fp16>(),
+                                out_mixed, hc_tmp.as<fp16>())) {
+            const bool do_apply = (prev_y != nullptr);
+            const bool do_inject = (out_post != nullptr) && (hc.inject.ptr != nullptr);
+            check_cuda(hc_prefill::launch_apply_norm_inject(
+                st.stream, do_apply, do_inject,
+                mut_streams, in_streams, prev_y,
+                hc.hc_norm.as<fp16>(), do_inject ? hc.inject.as<fp16>() : nullptr,
+                hc_inv_rms.as<float>(), hc_normed_f16.as<fp16>(), out_post, rows, eps
+            ), "hc_prefill::launch_apply_norm_inject");
+
+            // down: [rows, HC_H] @ [RANK, HC_H]^T -> [rows, RANK]
+            st.run_cublas_gemm(rows, RANK, HC_H,
+                               hc_normed_f16.as<__nv_bfloat16>(), hc.down.as<__nv_bfloat16>(),
+                               hc_tmp.as<__nv_bfloat16>(), false);
+            check_cuda(hc_prefill::launch_silu_div_vec8(
+                st.stream, hc_tmp.as<fp16>(), static_cast<size_t>(rows) * RANK,
+                1.0f / static_cast<float>(HC)
+            ), "hc_prefill::launch_silu_div_vec8");
+
+            // up: [rows, RANK] @ [HC_H, RANK]^T -> [rows, HC_H]
+            st.run_cublas_gemm(rows, HC_H, RANK,
+                               hc_tmp.as<__nv_bfloat16>(), hc.up.as<__nv_bfloat16>(),
+                               hc_w.as<__nv_bfloat16>(), false);
+
+            check_cuda(hc_prefill::launch_collapse_from_streams(
+                st.stream, in_streams, hc_inv_rms.as<float>(),
+                hc.hc_norm.as<fp16>(), hc_w.as<fp16>(), out_mixed, rows
+            ), "hc_prefill::launch_collapse_from_streams");
+            return;
+        }
+
+        if (prev_y != nullptr) {
+            run_gr_apply(st.stream, mut_streams, prev_y, out_post, rows, HC, H, "gr_apply_kernel(fallback)");
+        }
+
         gr_norm_kernel<<<dim3(rows, HC), 256, 0, st.stream>>>(
             in_streams, hc.hc_norm.as<fp16>(),
             hc_normed_f32.as<float>(), hc_normed_f16.as<fp16>(), HC, H, eps);
@@ -3528,6 +3569,18 @@ struct Engine {
                 hc_normed_f16.as<fp16>(), hc.inject.as<fp16>(), out_post, HC, HC_H);
             check_cuda(cudaGetLastError(), "gr_inject_kernel");
         }
+    }
+
+    template <typename State>
+    void run_hc_mix(State& st, const GatedResidualWeights& hc, const float* in_streams, int rows,
+                    fp16* out_mixed, float* out_post) {
+        run_hc_mix_impl(st, hc, nullptr, in_streams, rows, out_mixed, out_post, nullptr);
+    }
+
+    template <typename State>
+    void run_hc_apply_and_mix(State& st, const GatedResidualWeights& hc, float* streams,
+                              const float* prev_y, int rows, fp16* out_mixed, float* post) {
+        run_hc_mix_impl(st, hc, streams, streams, rows, out_mixed, post, prev_y);
     }
 
     void run_gr_apply(cudaStream_t stream, float* streams, const float* y, const float* post,
@@ -3658,7 +3711,9 @@ struct Engine {
         uint32_t max_q_len,
         AttentionPass pass,
         const ushort2* image_grid = nullptr,
-        QsaRopePos* qsa_pos_ptr = nullptr
+        QsaRopePos* qsa_pos_ptr = nullptr,
+        bool apply_prev = false,
+        bool defer_apply = false
     ) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
@@ -3669,7 +3724,12 @@ struct Engine {
         const int KV_DIM = NKV * D;
         const float eps = model_cfg.rms_norm_eps;
 
-        run_hc_mix(st, ly.attn_hc, streams, T, sublayer_in.as<fp16>(), hc_post.as<float>());
+        if (apply_prev) {
+            run_hc_apply_and_mix(st, ly.attn_hc, streams, sublayer_out.as<float>(), T,
+                                 sublayer_in.as<fp16>(), hc_post.as<float>());
+        } else {
+            run_hc_mix(st, ly.attn_hc, streams, T, sublayer_in.as<fp16>(), hc_post.as<float>());
+        }
 
         exl3::project(st.stream, ly.q_proj, T, H, 2 * Q_DIM, sublayer_in.as<fp16>(),
                       fa_qg.as<fp16>(), st.exl_scratch, false);
@@ -3834,8 +3894,10 @@ struct Engine {
                       sublayer_out.as<float>(), st.exl_scratch, false);
         check_cuda(cudaGetLastError(), "qwen4 attn sublayer");
 
-        run_gr_apply(st.stream, streams, sublayer_out.as<float>(), hc_post.as<float>(),
-                     T, HC, H, "gr_apply_kernel(attn)");
+        if (!defer_apply) {
+            run_gr_apply(st.stream, streams, sublayer_out.as<float>(), hc_post.as<float>(),
+                         T, HC, H, "gr_apply_kernel(attn)");
+        }
     }
 
     template <typename State>
@@ -3975,7 +4037,8 @@ struct Engine {
     }
 
     template <typename State>
-    void run_moe_sublayer(State& st, const Qwen4Layer& ly, float* streams, int T) {
+    void run_moe_sublayer(State& st, const Qwen4Layer& ly, float* streams, int T,
+                          bool apply_prev = false, bool defer_apply = false) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
         const int MOE_I = static_cast<int>(cfg.moe_intermediate_size);
@@ -3983,7 +4046,12 @@ struct Engine {
         const int E = static_cast<int>(cfg.num_experts);
         const int K = static_cast<int>(cfg.num_experts_per_tok);
 
-        run_hc_mix(st, ly.mlp_hc, streams, T, sublayer_in.as<fp16>(), hc_post.as<float>());
+        if (apply_prev) {
+            run_hc_apply_and_mix(st, ly.mlp_hc, streams, sublayer_out.as<float>(), T,
+                                 sublayer_in.as<fp16>(), hc_post.as<float>());
+        } else {
+            run_hc_mix(st, ly.mlp_hc, streams, T, sublayer_in.as<fp16>(), hc_post.as<float>());
+        }
 
         run_moe_router(st, sublayer_in.as<fp16>(), ly.router_gate.as<fp16>(), T, H, E, K);
 
@@ -4004,8 +4072,10 @@ struct Engine {
             sublayer_out.as<float>(), H);
         check_cuda(cudaGetLastError(), "moe_add_shared_gate_kernel");
 
-        run_gr_apply(st.stream, streams, sublayer_out.as<float>(), hc_post.as<float>(),
-                     T, HC, H, "gr_apply_kernel(mlp)");
+        if (!defer_apply) {
+            run_gr_apply(st.stream, streams, sublayer_out.as<float>(), hc_post.as<float>(),
+                         T, HC, H, "gr_apply_kernel(mlp)");
+        }
     }
 
     template <typename State>
@@ -4054,6 +4124,12 @@ struct Engine {
         }
 
         // 2. Decoder layers
+        const bool fuse_hc_apply = !capture && hc_prefill::can_use(
+            T, HC_FAST_MAX_ROWS, HC, H, static_cast<int>(cfg.hc_lowrank),
+            streams_buf.as<float>(), nullptr, hc_w.as<fp16>(),
+            sublayer_in.as<fp16>(), hc_tmp.as<fp16>());
+        bool pending_apply = false;
+
         for (uint32_t l = 0; l < model_cfg.num_hidden_layers; ++l) {
             // PLE injection ahead of ple_layer_idx
             if (has_ple && static_cast<int32_t>(l) == cfg.ple_layer_idx) {
@@ -4113,9 +4189,16 @@ struct Engine {
                     qsa_active ? qsa_pooled_k_cache[ly.full_idx].as<fp16>() : nullptr,
                     streams_buf.as<float>(), meta, T, num_seqs, max_blocks_stride, use_qsa_sparse, max_q_len,
                     verify ? AttentionPass::Verify : AttentionPass::Target,
-                    media ? media->grid : nullptr, qsa_pos_cache.as<QsaRopePos>());
+                    media ? media->grid : nullptr, qsa_pos_cache.as<QsaRopePos>(),
+                    pending_apply, fuse_hc_apply);
+                pending_apply = fuse_hc_apply;
             } else {
-                run_hc_mix(st, ly.attn_hc, streams_buf.as<float>(), T, sublayer_in.as<fp16>(), hc_post.as<float>());
+                if (pending_apply) {
+                    run_hc_apply_and_mix(st, ly.attn_hc, streams_buf.as<float>(), sublayer_out.as<float>(),
+                                         T, sublayer_in.as<fp16>(), hc_post.as<float>());
+                } else {
+                    run_hc_mix(st, ly.attn_hc, streams_buf.as<float>(), T, sublayer_in.as<fp16>(), hc_post.as<float>());
+                }
 
                 fp16* qkv_raw_dst = verify
                     ? (verify->saved_gdn_qkv_raw + static_cast<size_t>(ly.gdn_idx) * verify->max_k * fdim_qkv)
@@ -4200,12 +4283,19 @@ struct Engine {
                               sublayer_out.as<float>(), st.exl_scratch, false);
                 check_cuda(cudaGetLastError(), "qwen4 attn sublayer");
 
-                run_gr_apply(st.stream, streams_buf.as<float>(), sublayer_out.as<float>(), hc_post.as<float>(),
-                             T, HC, H, "gr_apply_kernel(attn)");
+                if (!fuse_hc_apply) {
+                    run_gr_apply(st.stream, streams_buf.as<float>(), sublayer_out.as<float>(), hc_post.as<float>(),
+                                 T, HC, H, "gr_apply_kernel(attn)");
+                }
+                pending_apply = fuse_hc_apply;
             }
 
             // --- MoE MLP sublayer ---
-            run_moe_sublayer(st, ly, streams_buf.as<float>(), T);
+            const bool defer_mlp_apply = fuse_hc_apply &&
+                (l + 1 < model_cfg.num_hidden_layers) &&
+                !(has_ple && static_cast<int32_t>(l + 1) == cfg.ple_layer_idx);
+            run_moe_sublayer(st, ly, streams_buf.as<float>(), T, pending_apply, defer_mlp_apply);
+            pending_apply = defer_mlp_apply;
         }
 
         // Export pre-collapse stream stack in FP16 when Qwen4 MTP is enabled.
