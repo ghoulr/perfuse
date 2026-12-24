@@ -3809,19 +3809,18 @@ struct Engine {
                 launch_moe_grouped_gate_up(
                     st.stream, sublayer_in.as<fp16>(), moe_grouped,
                     ly.exp_gate_ptrs, ly.exp_up_ptrs, ly.exp_down_ptrs,
-                    x_rot_down, max_tiles, H, MOE_I, K, t0);
-
-                launch_moe_grouped_down(
+                    x_rot_down, max_tiles, H, MOE_I, K, t0, cm, E);
+                launch_moe_grouped_down_reduce(
                     st.stream, x_rot_down, moe_grouped, ly.exp_down_ptrs,
-                    moe_down_out.as<float>(), max_tiles, MOE_I, H);
+                    moe_down_out.as<float>(), moe_topk_w.as<float>(), sublayer_out.as<float>(),
+                    max_tiles, ct, t0, K, MOE_I, H);
             } else {
                 run_moe_ungrouped(st, ly, cm, m_off, H, MOE_I, K);
+                size_t red_n = static_cast<size_t>(ct) * H;
+                moe_weighted_reduce_kernel<<<(red_n + 255) / 256, 256, 0, st.stream>>>(
+                    moe_down_out.as<float>(), moe_topk_w.as<float>(), sublayer_out.as<float>(), ct, t0, K, H);
+                check_cuda(cudaGetLastError(), "moe_weighted_reduce_kernel");
             }
-
-            size_t red_n = static_cast<size_t>(ct) * H;
-            moe_weighted_reduce_kernel<<<(red_n + 255) / 256, 256, 0, st.stream>>>(
-                moe_down_out.as<float>(), moe_topk_w.as<float>(), sublayer_out.as<float>(), ct, t0, K, H);
-            check_cuda(cudaGetLastError(), "moe_weighted_reduce_kernel");
             t0 += ct;
         }
     }
