@@ -274,10 +274,13 @@ struct RoundsEngine {
     cudaEvent_t ev_copied = nullptr;
 
     // Lazily captured CUDA graphs indexed by [drafts - 1][sparse].
-    GraphEntry draft_graphs[MAX_ROUND_DRAFTS][2];
+    GraphEntry draft_graphs_exact[MAX_ROUND_DRAFTS][2];
+    GraphEntry draft_graphs_dyn[MAX_ROUND_DRAFTS][2];
     GraphEntry verify_graphs[MAX_ROUND_DRAFTS][2];
+    DraftHeadState draft_head;
     uint64_t captured_q4_gen = UINT64_MAX;
     uint64_t captured_mtp_gen = UINT64_MAX;
+    uint64_t captured_head_gen = UINT64_MAX;
 
     // Single in-flight ticket state.
     bool initialized = false;
@@ -294,6 +297,7 @@ struct RoundsEngine {
         if (slot >= 0 && static_cast<size_t>(slot) < seq_committed_len.size()) {
             seq_committed_len[slot] = 0;
         }
+        draft_head.invalidate_seq(slot);
     }
 
     ~RoundsEngine() {
@@ -305,7 +309,10 @@ struct RoundsEngine {
     }
 
     void invalidate_graphs() {
-        for (auto& row : draft_graphs) {
+        for (auto& row : draft_graphs_exact) {
+            for (auto& g : row) g.destroy();
+        }
+        for (auto& row : draft_graphs_dyn) {
             for (auto& g : row) g.destroy();
         }
         for (auto& row : verify_graphs) {
@@ -371,9 +378,11 @@ struct RoundsEngine {
         check_cuda(cudaEventCreateWithFlags(&ev_copied, cudaEventDisableTiming), "create round copied event");
 
         refresh_gdn_ptrs(q4, st.stream);
+        draft_head.finalize(st, static_cast<int>(MAX_ROUND_VERIFY), std::max(1, q4.pool_capacity));
         seq_committed_len.assign(static_cast<size_t>(std::max(1, q4.pool_capacity)), 0);
         captured_q4_gen = q4.graph_gen;
         captured_mtp_gen = mtp.buf_gen;
+        captured_head_gen = draft_head.buf_gen;
         check_cuda(cudaStreamSynchronize(st.stream), "finalize qwen4 mtp rounds");
         initialized = true;
     }
@@ -545,6 +554,19 @@ struct RoundsEngine {
         if (seq_committed_len.size() < static_cast<size_t>(q4.pool_capacity)) {
             seq_committed_len.resize(static_cast<size_t>(q4.pool_capacity), 0);
         }
+        if (T > 0 && draft_head.enabled) {
+            draft_head.ensure_capacity(q4.pool_capacity, st.stream);
+            StepMetadata mtp_dmeta(mtp.d_meta_packed.ptr, T, 0, num_seqs);
+            for (size_t s = 0; s < num_seqs; ++s) {
+                int slot = q4.find_seq_slot(seq_ids_ptr[s]);
+                if (slot >= 0) {
+                    uint32_t qs = query_starts_ptr[s];
+                    uint32_t qe = query_starts_ptr[s + 1];
+                    draft_head.record_prefill_tokens(
+                        mtp_dmeta.tokens, slot, qs, qe, positions_ptr[qs] == 0, st.stream);
+                }
+            }
+        }
         for (size_t s = 0; s < num_seqs; ++s) {
             int slot = q4.find_seq_slot(seq_ids_ptr[s]);
             if (slot >= 0) seq_committed_len[slot] = context_lens_ptr[s];
@@ -621,6 +643,7 @@ struct RoundsEngine {
         // Ensure all shared buffers exist and sync graph generation before capture/launch.
         mtp.wait_staging();
         mtp.ensure_carry_capacity(q4.pool_capacity, HC_H, st.stream);
+        draft_head.ensure_capacity(q4.pool_capacity, st.stream);
         q4.ensure_scratchpads(st, K, K, 1, static_cast<size_t>(st.graph_max_blocks));
         if (q4.mtp_target_hidden.ensure(static_cast<size_t>(K) * HC_H * sizeof(fp16))) {
             q4.invalidate_decode();
@@ -632,11 +655,13 @@ struct RoundsEngine {
         mtp_moved |= mtp.d_draft_tokens.ensure(MAX_ROUND_DRAFTS * sizeof(uint32_t));
         if (mtp_moved) ++mtp.buf_gen;
 
-        if (captured_q4_gen != q4.graph_gen || captured_mtp_gen != mtp.buf_gen) {
+        if (captured_q4_gen != q4.graph_gen || captured_mtp_gen != mtp.buf_gen ||
+            captured_head_gen != draft_head.buf_gen) {
             invalidate_graphs();
             refresh_gdn_ptrs(q4, st.stream);
             captured_q4_gen = q4.graph_gen;
             captured_mtp_gen = mtp.buf_gen;
+            captured_head_gen = draft_head.buf_gen;
         }
 
         auto slot_for = [&](uint32_t pos) -> int32_t {
@@ -694,9 +719,17 @@ struct RoundsEngine {
         const int w_idx = static_cast<int>(drafts - 1);
 
         // 1. Capture/launch MTP autoregressive drafting graph (W steps, zero host sync).
-        GraphEntry& dgraph = draft_graphs[w_idx][sparse ? 1 : 0];
+        // Round 0 for a sequence uses exact full-vocab head; subsequent rounds use dynamic block subset.
+        const bool use_dyn_head = draft_head.enabled &&
+            static_cast<size_t>(seq_slot) < draft_head.seq_ready.size() &&
+            draft_head.seq_ready[seq_slot] != 0;
+        GraphEntry& dgraph = use_dyn_head
+            ? draft_graphs_dyn[w_idx][sparse ? 1 : 0]
+            : draft_graphs_exact[w_idx][sparse ? 1 : 0];
         if (!dgraph.exec) {
             warm_cublas_plans(st, q4, static_cast<int>(drafts));
+            DraftHeadView head_view = use_dyn_head ? draft_head.make_view(d_pod->seq_slot) : DraftHeadView{};
+            const DraftHeadView* head_ptr = use_dyn_head ? &head_view : nullptr;
             dgraph = GraphEntry::capture(st.stream, [&] {
                 for (uint32_t k = 0; k < drafts; ++k) {
                     StepMetadata dm = make_draft_meta(d_pod, d_bt, k);
@@ -709,7 +742,7 @@ struct RoundsEngine {
                     uint32_t* step_out = mtp.d_draft_tokens.as<uint32_t>() + k;
                     mtp.run_layer_forward_explicit(
                         st, q4, dm, 1, 1, st.graph_max_blocks, sparse, 1,
-                        prev_toks, hsrc_dev, direct_in, next_out, 1, step_out);
+                        prev_toks, hsrc_dev, direct_in, next_out, 1, step_out, head_ptr);
                 }
             });
         }
@@ -773,6 +806,13 @@ struct RoundsEngine {
                     static_cast<int>(drafts));
                 check_cuda(cudaGetLastError(), "mtp_verify_accept_kernel");
 
+                // Update per-sequence dynamic draft vocab blocks from L2-hot target logits [0..A-1].
+                if (draft_head.enabled) {
+                    draft_head.launch_update_from_verify(
+                        st.logits_buf.template as<fp16>(), d_result.as<uint32_t>(),
+                        d_pod->seq_slot, static_cast<int>(MAX_ROUND_VERIFY), st.stream);
+                }
+
                 // Commit exact A-step GDN recurrent & conv states across all GDN layers.
                 if (q4.num_gdn_layers > 0) {
                     gdn_commit_replay_d128_kernel<<<dim3(q4.num_gdn_layers, NV, 4), dim3(32, 4), 0, st.stream>>>(
@@ -811,6 +851,9 @@ struct RoundsEngine {
             });
         }
         check_cuda(cudaGraphLaunch(vgraph.exec, st.stream), "launch mtp round verify graph");
+        if (draft_head.enabled && static_cast<size_t>(seq_slot) < draft_head.seq_ready.size()) {
+            draft_head.seq_ready[seq_slot] = 1;
+        }
 
         q4.mtp_target_hidden_rows = static_cast<int>(K);
         st.last_count = K;
