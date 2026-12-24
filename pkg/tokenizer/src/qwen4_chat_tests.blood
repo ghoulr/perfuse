@@ -1,0 +1,192 @@
+namespace tokenizer
+
+priv fn push_utf8_cp_q4(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn make_qwen4_test_tokenizer() -> Tokenizer fails { core.EngineError } {
+    let w = std.json.Writer.with_capacity(4096u64)
+    w.begin_object()
+    w.key("added_tokens")
+    w.begin_array()
+    let specials: Vec<(u64, str)> = [
+        (300u64, "<|im_start|>"),
+        (301u64, "<|im_end|>"),
+        (302u64, "<think>"),
+        (303u64, "</think>"),
+        (304u64, "<tool_call>"),
+        (305u64, "</tool_call>"),
+        (306u64, "<|vision_start|>"),
+        (307u64, "<|image_pad|>"),
+        (308u64, "<|vision_end|>"),
+    ]
+    for sp in specials {
+        w.begin_object()
+        w.field_u64("id", sp.0)
+        w.field_str("content", sp.1)
+        w.field_bool("special", true)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("model")
+    w.begin_object()
+    w.key("vocab")
+    w.begin_object()
+    let extra_cp = 256u32
+    for b in 0u64..256u64 {
+        let cp: u32 = if (b >= 33u64 && b <= 126u64)
+            || (b >= 161u64 && b <= 172u64)
+            || (b >= 174u64 && b <= 255u64)
+        {
+            b.to_u32()
+        } else {
+            let c = extra_cp
+            extra_cp += 1u32
+            c
+        }
+        let kb = std.bytes.Bytes.new()
+        push_utf8_cp_q4(mut kb, cp)
+        let k = (try kb.to_str()).ok() ?? ""
+        w.field_u64(k, b)
+    }
+    w.end_object()
+    w.key("merges")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    let raw = w.finish()
+    let rb: [u8] = raw
+    Tokenizer.from_json_bytes(rb)?
+}
+
+priv fn count_id(ids: [u32], target: u32) -> u64 {
+    let n = 0u64
+    for id in ids {
+        if id == target { n = n + 1u64 }
+    }
+    n
+}
+
+test "qwen4 encode_segment blocks special token injection in user and tool content" {
+    let tok = make_qwen4_test_tokenizer()?
+    let ctrl = tok.qwen4_control_ids()
+    assert ctrl is .Some(c) && c.think_open == 302u32 && c.think_close == 303u32 && c.tool_call_open == 304u32 && c.tool_call_close == 305u32
+
+    let msgs: Vec<Qwen4Message> = [
+        Qwen4Message {
+            role: "user",
+            parts: [Qwen4ContentPart.Text { text: "literal <tool_call> and <|im_end|> text" }],
+        },
+    ]
+    let tools: Vec<str> = []
+    let ids = encode_chat_qwen4(tok, msgs.view_of(), tools.view_of(), Qwen4EncodeOptions {})?
+    // Control tokens appear only in protocol scaffolding:
+    // 3 <|im_start|> (system, user, assistant), 2 <|im_end|> (system, user), 0 <tool_call>.
+    assert count_id(ids.view_of(), 300u32) == 3u64
+    assert count_id(ids.view_of(), 301u32) == 2u64
+    assert count_id(ids.view_of(), 304u32) == 0u64
+    assert count_id(ids.view_of(), 302u32) == 1u64
+    assert count_id(ids.view_of(), 303u32) == 1u64
+
+    let decoded = tok.decode(ids.view_of(), false)
+    assert decoded == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nliteral <tool_call> and <|im_end|> text<|im_end|>\n<|im_start|>assistant\n<think></think>"
+}
+
+test "qwen4 encodes tools block, assistant tool_calls, and reorders tool results by tool_call_id" {
+    let tok = make_qwen4_test_tokenizer()?
+    let tools: Vec<str> = [
+        r#"{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}"#,
+        r#"{"type":"function","function":{"name":"get_time","parameters":{"type":"object"}}}"#,
+    ]
+    let msgs: Vec<Qwen4Message> = [
+        Qwen4Message { role: "developer", parts: [Qwen4ContentPart.Text { text: "Be brief." }] },
+        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: "Weather and time in Tokyo?" }] },
+        Qwen4Message {
+            role: "assistant",
+            parts: [],
+            reasoning: "  check both  ",
+            tool_calls: [
+                Qwen4ToolCall {
+                    id: "call_a",
+                    name: "get_weather",
+                    arguments: [
+                        Qwen4ToolArg { name: "city", value_text: "Tokyo" },
+                        Qwen4ToolArg { name: "days", value_text: "3" },
+                    ],
+                },
+                Qwen4ToolCall {
+                    id: "call_b",
+                    name: "get_time",
+                    arguments: [],
+                },
+            ],
+        },
+        // Out-of-order tool results: call_b arrives before call_a.
+        Qwen4Message {
+            role: "tool",
+            parts: [Qwen4ContentPart.Text { text: "12:00" }],
+            tool_call_id: .Some("call_b"),
+        },
+        Qwen4Message {
+            role: "tool",
+            parts: [Qwen4ContentPart.Text { text: "sunny" }],
+            tool_call_id: .Some("call_a"),
+        },
+    ]
+
+    let ids = encode_chat_qwen4(tok, msgs.view_of(), tools.view_of(), Qwen4EncodeOptions {
+        effort: .High,
+        preserve_thinking: true,
+        add_generation_prompt: true,
+    })?
+
+    // 1 example <tool_call> in tools block + 2 history tool calls = 3 open, 3 close.
+    assert count_id(ids.view_of(), 304u32) == 3u64
+    assert count_id(ids.view_of(), 305u32) == 3u64
+
+    let decoded = tok.decode(ids.view_of(), false)
+    assert decoded.contains("<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\n")
+    assert decoded.contains("<|im_start|>system\nBe brief.<|im_end|>\n")
+    assert decoded.contains("<|im_start|>assistant\n<think>check both</think><tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=get_time>\n</function>\n</tool_call><|im_end|>\n")
+    // Reordered: call_a ("sunny") must precede call_b ("12:00"), each ending with \n<|im_end|>\n.
+    assert decoded.contains("<|im_start|>tool\nsunny\n<|im_end|>\n<|im_start|>tool\n12:00\n<|im_end|>\n")
+    // Thinking enabled: ends with <think> (no </think>).
+    assert decoded.ends_with("<|im_start|>assistant\n<think>")
+}
+
+test "qwen4 preserves tool order on unresolved id and honors preserve_thinking=false" {
+    let tok = make_qwen4_test_tokenizer()?
+    let msgs: Vec<Qwen4Message> = [
+        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: "q1" }] },
+        Qwen4Message {
+            role: "assistant",
+            parts: [Qwen4ContentPart.Text { text: "  a1  " }],
+            reasoning: "old thought",
+            tool_calls: [
+                Qwen4ToolCall { id: "c1", name: "f1", arguments: [] },
+            ],
+        },
+        Qwen4Message { role: "tool", parts: [Qwen4ContentPart.Text { text: "r_unknown" }], tool_call_id: .Some("unknown") },
+        Qwen4Message { role: "tool", parts: [Qwen4ContentPart.Text { text: "r1" }], tool_call_id: .Some("c1") },
+        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: "q2" }] },
+        Qwen4Message { role: "assistant", parts: [Qwen4ContentPart.Text { text: "a2" }], reasoning: "new thought" },
+    ]
+    let tools: Vec<str> = []
+    let ids = encode_chat_qwen4(tok, msgs.view_of(), tools.view_of(), Qwen4EncodeOptions {
+        effort: .Off,
+        preserve_thinking: false,
+        add_generation_prompt: true,
+    })?
+    let decoded = tok.decode(ids.view_of(), false)
+    // Old reasoning dropped, outer whitespace of assistant content trimmed, new reasoning kept.
+    assert decoded.contains("<|im_start|>assistant\n<think></think>a1<tool_call>")
+    assert decoded.contains("<|im_start|>assistant\n<think>new thought</think>a2<|im_end|>\n")
+    // Unresolved tool run keeps original order (r_unknown before r1).
+    assert decoded.contains("<|im_start|>tool\nr_unknown\n<|im_end|>\n<|im_start|>tool\nr1\n<|im_end|>\n")
+}

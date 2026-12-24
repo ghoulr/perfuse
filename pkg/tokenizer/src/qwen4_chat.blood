@@ -1,0 +1,372 @@
+namespace tokenizer
+
+pub const QWEN4_IM_START: str = "<|im_start|>"
+pub const QWEN4_IM_END: str = "<|im_end|>"
+pub const QWEN4_THINK_OPEN: str = "<think>"
+pub const QWEN4_THINK_CLOSE: str = "</think>"
+pub const QWEN4_TOOL_CALL_OPEN: str = "<tool_call>"
+pub const QWEN4_TOOL_CALL_CLOSE: str = "</tool_call>"
+
+@derive(Copy, Eq, Show)
+pub struct Qwen4ControlIds {
+    pub think_open: u32
+    pub think_close: u32
+    pub tool_call_open: u32
+    pub tool_call_close: u32
+}
+
+/// Resolves Qwen4 control token IDs from the tokenizer's added tokens.
+/// Returns `.None` if any required control token is missing or non-distinct.
+pub fn Tokenizer.qwen4_control_ids(t: Tokenizer) -> Option<Qwen4ControlIds> {
+    let .Some(think_open) = t.added_token_id(QWEN4_THINK_OPEN) else { return .None }
+    let .Some(think_close) = t.added_token_id(QWEN4_THINK_CLOSE) else { return .None }
+    let .Some(tool_call_open) = t.added_token_id(QWEN4_TOOL_CALL_OPEN) else { return .None }
+    let .Some(tool_call_close) = t.added_token_id(QWEN4_TOOL_CALL_CLOSE) else { return .None }
+    if think_open == think_close
+        || think_open == tool_call_open
+        || think_open == tool_call_close
+        || think_close == tool_call_open
+        || think_close == tool_call_close
+        || tool_call_open == tool_call_close
+    {
+        return .None
+    }
+    .Some(Qwen4ControlIds { think_open, think_close, tool_call_open, tool_call_close })
+}
+
+@derive(Copy, Eq, Show)
+pub enum Qwen4ThinkingEffort {
+    Off
+    Low
+    High
+    XHigh
+}
+
+pub fn Qwen4ThinkingEffort.as_str(e: Qwen4ThinkingEffort) -> str {
+    match e {
+        .Off => "off"
+        .Low => "low"
+        .High => "high"
+        .XHigh => "xhigh"
+    }
+}
+
+pub enum Qwen4ContentPart {
+    Text { text: str }
+    Image
+}
+
+pub struct Qwen4ToolArg {
+    pub name: str
+    pub value_text: str
+}
+
+pub struct Qwen4ToolCall {
+    pub id: str
+    pub name: str
+    pub arguments: Vec<Qwen4ToolArg>
+}
+
+pub struct Qwen4Message {
+    pub role: str
+    pub parts: Vec<Qwen4ContentPart>
+    pub reasoning: str = ""
+    pub tool_calls: Vec<Qwen4ToolCall> = []
+    pub tool_call_id: Option<str> = .None
+}
+
+@derive(Copy)
+pub struct Qwen4EncodeOptions {
+    pub effort: Qwen4ThinkingEffort = .Off
+    pub preserve_thinking: bool = true
+    pub add_generation_prompt: bool = true
+}
+
+priv fn qwen4_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn lstrip_str(s: str) -> str {
+    let bs: [u8] = s
+    let i = 0u64
+    let n = bs.len()
+    while i < n && qwen4_is_ws(bs[i]) {
+        i = i + 1u64
+    }
+    if i == 0u64 { s.clone() } else { s[i..n].clone() }
+}
+
+priv fn rstrip_str(s: str) -> str {
+    let bs: [u8] = s
+    let n = bs.len()
+    while n > 0u64 && qwen4_is_ws(bs[n - 1u64]) {
+        n = n - 1u64
+    }
+    if n == bs.len() { s.clone() } else { s[0u64..n].clone() }
+}
+
+priv fn normalize_role(role: str) -> str fails { core.EngineError } {
+    if role == "developer" {
+        return "system"
+    }
+    if role == "system" || role == "user" || role == "assistant" || role == "tool" {
+        return role.clone()
+    }
+    fail core.EngineError.InvalidConfig {
+        msg: "unsupported message role: '$role'; expected system, developer, user, assistant, or tool",
+    }
+}
+
+priv fn has_non_text_part(parts: [Qwen4ContentPart]) -> bool {
+    for p in parts {
+        if !(p is .Text { .. }) {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes message emission order matching `encoding_qwen4.py`:
+/// reorders each consecutive run of text-only `tool` messages to match the preceding
+/// assistant's `tool_calls[].id` order when every message in the run resolves.
+priv fn compute_message_order(messages: [Qwen4Message], roles: [str]) -> Vec<u64> {
+    let n = messages.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let id_pos: Map<str, u64> = Map.new()
+    let i = 0u64
+
+    while i < n {
+        let role = roles[i]
+        if role == "assistant" {
+            id_pos = Map.new()
+            let pos = 1u64
+            for tc in messages[i].tool_calls {
+                if !tc.id.is_empty() && !id_pos.contains(tc.id) {
+                    id_pos.insert(tc.id.clone(), pos)
+                }
+                pos = pos + 1u64
+            }
+            order.push(i)
+            i = i + 1u64
+            continue
+        }
+        if role != "tool" {
+            order.push(i)
+            i = i + 1u64
+            continue
+        }
+
+        let run: Vec<(u64, u64, u64)> = []
+        let unresolved = false
+        let off = 0u64
+        while i < n && roles[i] == "tool" {
+            if has_non_text_part(messages[i].parts.view_of()) {
+                unresolved = true
+            }
+            let matched: Option<u64> = if messages[i].tool_call_id is .Some(cid) {
+                id_pos.lookup(cid)
+            } else {
+                .None
+            }
+            match matched {
+                .Some(p) => run.push((p, off, i))
+                .None => {
+                    unresolved = true
+                    run.push((0u64, off, i))
+                }
+            }
+            off = off + 1u64
+            i = i + 1u64
+        }
+        if !unresolved {
+            run.sort_by { a, b =>
+                let c = a.0.cmp(b.0)
+                if c is .Equal { a.1.cmp(b.1) } else { c }
+            }
+        }
+        for entry in run {
+            order.push(entry.2)
+        }
+    }
+    order
+}
+
+priv fn encode_content_parts(tok: Tokenizer, parts: [Qwen4ContentPart], mut out: Vec<u32>) {
+    for p in parts {
+        match p {
+            .Text { text } => tok.encode_segment(text, false, mut out)
+            .Image => tok.encode_segment(core.image_placeholder(), true, mut out)
+        }
+    }
+}
+
+priv fn encode_assistant_content(tok: Tokenizer, parts: [Qwen4ContentPart], mut out: Vec<u32>) {
+    let texts: Vec<Option<str>> = Vec.with_capacity(parts.len())
+    for p in parts {
+        match p {
+            .Text { text } => texts.push(.Some(text.clone()))
+            .Image => texts.push(.None)
+        }
+    }
+    // Trim only outer data-text boundaries, stopping at the first image/control segment.
+    for idx in 0u64..texts.len() {
+        let cur = texts[idx].clone()
+        match cur {
+            .None => break
+            .Some(s) => {
+                if s.is_empty() { continue }
+                let trimmed = lstrip_str(s)
+                texts[idx] = .Some(trimmed.clone())
+                if !trimmed.is_empty() { break }
+            }
+        }
+    }
+    let ridx = texts.len()
+    while ridx > 0u64 {
+        ridx = ridx - 1u64
+        let cur = texts[ridx].clone()
+        match cur {
+            .None => break
+            .Some(s) => {
+                if s.is_empty() { continue }
+                let trimmed = rstrip_str(s)
+                texts[ridx] = .Some(trimmed.clone())
+                if !trimmed.is_empty() { break }
+            }
+        }
+    }
+    for item in texts {
+        match item {
+            .Some(s) => tok.encode_segment(s, false, mut out)
+            .None => tok.encode_segment(core.image_placeholder(), true, mut out)
+        }
+    }
+}
+
+priv fn encode_tools_block(tok: Tokenizer, tools_json: [str], mut out: Vec<u32>) {
+    tok.encode_segment(
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+        true,
+        mut out,
+    )
+    for schema in tools_json {
+        tok.encode_segment(schema, false, mut out)
+        tok.encode_segment("\n", true, mut out)
+    }
+    tok.encode_segment(
+        "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+        true,
+        mut out,
+    )
+    tok.encode_segment("<tool_call>\n", true, mut out)
+    tok.encode_segment(
+        "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+        false,
+        mut out,
+    )
+    tok.encode_segment("</tool_call>", true, mut out)
+}
+
+priv fn encode_tool_call(tok: Tokenizer, tc: Qwen4ToolCall, mut out: Vec<u32>) {
+    let body = std.text.Builder.new()
+    body.push_str("<function=")
+    body.push_str(tc.name)
+    body.push_str(">\n")
+    for arg in tc.arguments {
+        body.push_str("<parameter=")
+        body.push_str(arg.name)
+        body.push_str(">\n")
+        body.push_str(arg.value_text)
+        body.push_str("\n</parameter>\n")
+    }
+    body.push_str("</function>\n")
+    let body_str = body.finish()
+
+    // Keep <tool_call> / </tool_call> as control tokens and the full XML body in one
+    // plain data segment so BPE boundaries match encoding_qwen4.py exactly.
+    tok.encode_segment("<tool_call>\n", true, mut out)
+    tok.encode_segment(body_str, false, mut out)
+    tok.encode_segment("</tool_call>", true, mut out)
+}
+
+/// Encodes a Qwen4 conversation into token IDs using segmented control-token anti-injection
+/// matching `encoding_qwen4.py` and `chat_template.jinja`.
+pub fn encode_chat_qwen4(
+    tok: Tokenizer,
+    messages: [Qwen4Message],
+    tools_json: [str],
+    options: Qwen4EncodeOptions,
+) -> Vec<u32> fails { core.EngineError } {
+    let roles: Vec<str> = Vec.with_capacity(messages.len())
+    for m in messages {
+        roles.push(normalize_role(m.role)?)
+    }
+
+    let order = compute_message_order(messages, roles.view_of())
+
+    let last_user: Option<u64> = .None
+    if !options.preserve_thinking {
+        for pos in 0u64..order.len() {
+            let idx = order[pos]
+            if roles[idx] == "user" {
+                last_user = .Some(pos)
+            }
+        }
+    }
+
+    let out: Vec<u32> = []
+
+    // Leading synthetic system turn carrying reasoning effort and optional tool definitions.
+    tok.encode_segment("<|im_start|>system\n", true, mut out)
+    let effort_text = "Reasoning effort is set to ${options.effort.as_str()}."
+    tok.encode_segment(effort_text, false, mut out)
+    if !tools_json.is_empty() {
+        tok.encode_segment("\n\n", true, mut out)
+        encode_tools_block(tok, tools_json, mut out)
+    }
+    tok.encode_segment("<|im_end|>\n", true, mut out)
+
+    for pos in 0u64..order.len() {
+        let idx = order[pos]
+        let m = messages[idx]
+        let role = roles[idx]
+        if role == "system" {
+            tok.encode_segment("<|im_start|>system\n", true, mut out)
+            encode_content_parts(tok, m.parts.view_of(), mut out)
+            tok.encode_segment("<|im_end|>\n", true, mut out)
+        } else if role == "user" {
+            tok.encode_segment("<|im_start|>user\n", true, mut out)
+            encode_content_parts(tok, m.parts.view_of(), mut out)
+            tok.encode_segment("<|im_end|>\n", true, mut out)
+        } else if role == "tool" {
+            tok.encode_segment("<|im_start|>tool\n", true, mut out)
+            encode_content_parts(tok, m.parts.view_of(), mut out)
+            tok.encode_segment("\n<|im_end|>\n", true, mut out)
+        } else {
+            // assistant
+            tok.encode_segment("<|im_start|>assistant\n", true, mut out)
+            let drop_reasoning = if last_user is .Some(lu) { pos < lu } else { false }
+            let reasoning_text = if drop_reasoning { "" } else { m.reasoning.trim() }
+            tok.encode_segment("<think>", true, mut out)
+            if !reasoning_text.is_empty() {
+                tok.encode_segment(reasoning_text, false, mut out)
+            }
+            tok.encode_segment("</think>", true, mut out)
+            encode_assistant_content(tok, m.parts.view_of(), mut out)
+            for tc in m.tool_calls {
+                encode_tool_call(tok, tc, mut out)
+            }
+            tok.encode_segment("<|im_end|>", true, mut out)
+            tok.encode_segment("\n", true, mut out)
+        }
+    }
+
+    if options.add_generation_prompt {
+        tok.encode_segment("<|im_start|>assistant\n", true, mut out)
+        tok.encode_segment("<think>", true, mut out)
+        if options.effort is .Off {
+            tok.encode_segment("</think>", true, mut out)
+        }
+    }
+    out
+}
