@@ -288,3 +288,131 @@ priv fn schedule_solo(
     }
     sent
 }
+
+/// Releases any trailing speculative KV blocks beyond `num_computed` after an MTP round.
+priv fn trim_unused_blocks(mut s: SeqState, mut alloc: kv.BlockAllocator) {
+    let keep = alloc.blocks_for_tokens(s.num_computed.to_u64())
+    while s.blocks.len() > keep {
+        let opt: Option<kv.BlockLease> = try {
+            Option<kv.BlockLease>.Some(s.blocks.pop_linear()?)
+        } catch {
+            NotFound => Option<kv.BlockLease>.None
+        }
+        if move opt is .Some(blk) {
+            alloc.free(move blk)
+        }
+    }
+}
+
+/// Returns the number of MTP draft tokens (1..=4) to propose for a single greedy Solo
+/// primary decoding with an empty queue, or 0 when a normal explicit-input step is required.
+priv fn solo_mtp_drafts(
+    running: Vec<SeqState>,
+    waiting: Vec<SeqState>,
+    alloc: kv.BlockAllocator,
+    capacity: u64,
+    cfg: EngineConfig,
+) -> u32 {
+    if cfg.max_num_seqs == 0u32 || !waiting.is_empty() || running.len() != 1u64 {
+        return 0u32
+    }
+    let cfg_d = std.num.min(cfg.mtp_draft_steps.to_u64(), MAX_MTP_DRAFTS.to_u64())
+    let budget = cfg.max_num_batched_tokens.to_u64()
+    if cfg_d == 0u64 || budget < 2u64 {
+        return 0u32
+    }
+    let s = running[0]
+    if is_cancelled(s.cancel) || s.media_error.is_some() || !s.images.is_empty() || !s.leases.is_empty() ||
+        !(s.sampling.temperature <= 0.0f32) || s.sample_slot >= 0i32 ||
+        s.generated_count == 0u32 || s.max_new_tokens <= s.generated_count {
+        return 0u32
+    }
+    let pos = s.num_computed.to_u64()
+    if pos + 1u64 != s.all_tokens.len() {
+        return 0u32
+    }
+    let rem_gen = (s.max_new_tokens - s.generated_count).to_u64()
+    let kv_tokens = (s.blocks.len() + alloc.num_free()) * alloc.block_size.to_u64()
+    if rem_gen < 2u64 || capacity < pos + 2u64 || kv_tokens < pos + 2u64 {
+        return 0u32
+    }
+    let d = std.num.min(
+        cfg_d,
+        std.num.min(rem_gen - 1u64, std.num.min(capacity - pos - 1u64, std.num.min(kv_tokens - pos - 1u64, budget - 1u64))),
+    )
+    d.to_u32()
+}
+
+/// Submits and synchronously collects one bounded Solo greedy MTP verification round,
+/// delivering verified tokens one-by-one until EOS, cancellation, or length/capacity limit.
+priv fn run_mtp_round(
+    model: core.LoadedModel,
+    mut alloc: kv.BlockAllocator,
+    mut running: Vec<SeqState>,
+    mut batch: core.StepBatch,
+    mut out: Vec<u32>,
+    capacity: u64,
+    drafts: u32,
+) -> bool needs { core.ModelRunner } {
+    let position = running[0].num_computed.to_u64()
+    let target_tokens = position + drafts.to_u64() + 1u64
+    if !alloc_blocks_for_seq(mut running[0], target_tokens, mut alloc) {
+        return false
+    }
+    let anchor = running[0].all_tokens[position]
+    let seq_id = running[0].seq_id
+    batch.clear()
+    let needed = alloc.blocks_for_tokens(target_tokens)
+    for b in 0u64..needed {
+        batch.block_tables.push(running[0].blocks[b].id().to_i32())
+    }
+    let ticket: core.StepTicket = try {
+        model.submit_mtp_round(seq_id, anchor, position.to_u32(), batch.block_tables.view_of(), drafts)?
+    } catch {
+        e => {
+            fail_all_running(mut running, "$e", mut alloc, model)
+            return true
+        }
+    }
+    let cap = ticket.num_samples.to_u64()
+    out.clear()
+    for _ in 0u64..cap { out.push(0u32) }
+    let count: u32 = try {
+        model.collect_mtp_round(move ticket, mut out.items.slice_mut(0u64, cap))?
+    } catch {
+        e => {
+            fail_all_running(mut running, "$e", mut alloc, model)
+            return true
+        }
+    }
+    let seq_opt: Option<SeqState> = try {
+        Option<SeqState>.Some(running.pop_linear()?)
+    } catch {
+        NotFound => Option<SeqState>.None
+    }
+    let .Some(s) = move seq_opt else { return false }
+    let sent = false
+    let cur = Option<SeqState>.Some(move s)
+    for k in 0u64..count.to_u64() {
+        let .Some(seq) = std.mem.replace(mut cur, Option<SeqState>.None) else { break }
+        if is_cancelled(seq.cancel) {
+            seq_drop(move seq, mut alloc, model)
+            break
+        }
+        sent = true
+        let next = deliver_token(model, mut alloc, move seq, out[k], position + k + 1u64, capacity)
+        let prev = std.mem.replace(mut cur, move next)
+        if move prev is .Some(extra) {
+            seq_drop(move extra, mut alloc, model)
+        }
+    }
+    if move cur is .Some(seq) {
+        seq.num_computed = (position + count.to_u64()).to_u32()
+        trim_unused_blocks(mut seq, mut alloc)
+        if seq.images.is_empty() {
+            seq.published = alloc.publish(seq.all_tokens, seq.blocks.view_of(), seq.published, seq.num_computed.to_u64())
+        }
+        running.push_linear(move seq)
+    }
+    sent
+}

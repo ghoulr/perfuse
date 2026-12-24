@@ -131,7 +131,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         } else if arg == "--draft-model" && i + 1u64 < args.len() {
             draft_model = args[i + 1u64].clone()
             if draft_model.is_empty() {
-                fail core.EngineError.InvalidConfig { msg: "empty --draft-model" }
+                fail core.EngineError.InvalidConfig { msg: "empty --draft-model (use mtp for Qwen4 solo, ngram, or an EAGLE3 directory)" }
             }
             i += 2u64
         } else if arg == "--fp8" {
@@ -153,6 +153,9 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     }
     if mode == .Solo && max_num_seqs > engine.SOLO_SLOTS {
         fail core.EngineError.InvalidConfig { msg: "solo accepts at most 2 active sequences, use --mode parallel for more" }
+    }
+    if draft_model == "mtp" && mode != .Solo {
+        fail core.EngineError.InvalidConfig { msg: "--draft-model mtp is only supported with --mode solo on Qwen4" }
     }
     let engine_cfg = engine.EngineConfig {
         mode, max_num_seqs, prefix_caching,

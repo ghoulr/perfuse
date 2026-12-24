@@ -2,7 +2,7 @@
 
 Perfuse 是面向单卡本地推理的 OpenAI 兼容服务。Blood 负责请求、分词、调度和资源所有权，原生 CUDA 后端执行模型、采样和 KV 缓存操作。
 
-目前在 RTX 4090 上验证了 Qwen4-35B-A3B EXL3 的文本推理和量化 Engram，以及 Qwen3-VL-4B BF16 和 EXL3 的文本与 JPEG 输入。35B 的 CUDA 接口可选用内置单层 MTP 生成候选，服务端尚未启用投机解码。35B 暂不支持视觉或跨请求前缀复用。
+目前在 RTX 4090 上验证了 Qwen4-35B-A3B EXL3 的文本推理、量化 Engram 和可选 MTP 投机解码，以及 Qwen3-VL-4B BF16 和 EXL3 的文本与 JPEG 输入。35B 暂不支持视觉或跨请求前缀复用。
 
 ## 构建
 
@@ -32,6 +32,14 @@ build/perfuse-server --model "$MODEL" --port 8000
 ### 调度模式
 
 默认的 `--mode solo` 优先推进第一条请求，第二条可同时运行，后续请求依次排队。指定 `--max-num-seqs 1` 可限制为单路。若希望同时处理更多请求，使用 `--mode parallel`，默认最多 16 路连续批处理，可通过 `--max-num-seqs` 调整。两种模式都用 `--max-queue` 限制在途请求总数，默认 64，超过上限返回 HTTP 429。
+
+使用 35B 模型自带的 MTP 层时，按以下方式启动 Solo 服务，并在请求中设 `temperature: 0`。
+
+```sh
+build/perfuse-server --model "$MODEL" --mode solo --draft-model mtp --port 8000
+```
+
+单路且无人排队时，GPU 每轮最多提议 3 个 token，由主模型批量验证。服务仅发送已确认的结果，遇到停止条件会截断。采样、双路或预算不足时自动走普通解码。候选接受率因文本而异。省略 `--draft-model mtp` 即关闭，CLI 和 Parallel 模式不接受该选项。
 
 ### 请求示例
 

@@ -53,12 +53,16 @@ pub linear struct StepTicket {
     priv owner: u64
     priv slot: u32
     pub num_samples: u32
+    pub is_mtp_round: bool = false
 }
 
 pub service ModelRunner {
     fn init_model(meta: ModelMeta) -> u64 fails { EngineError }
     fn configure_draft(_handle: u64, _vocab_size: u32) fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "speculative decoding requires the CUDA backend" }
+    }
+    fn configure_qwen4_mtp_rounds(_handle: u64) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "Qwen4 MTP rounds require the CUDA backend" }
     }
     fn load_weight(handle: u64, name: [u8], dtype: DType, shape: [i64], data: [u8]) fails { EngineError }
     fn finalize_model(handle: u64, num_kv_blocks: u32, block_size: u32) fails { EngineError }
@@ -71,6 +75,23 @@ pub service ModelRunner {
     fn release_image(_handle: u64, _id: u64) {}
     fn submit_step(handle: u64, batch: StepBatch) -> u32 fails { EngineError }
     fn collect_step(handle: u64, slot: u32, mut out_tokens: [u32]) fails { EngineError }
+    fn submit_mtp_round(
+        _handle: u64,
+        _seq_id: u64,
+        _anchor: u32,
+        _position: u32,
+        _blocks: [i32],
+        _drafts: u32,
+    ) -> u32 fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "Qwen4 MTP rounds require the CUDA backend" }
+    }
+    fn collect_mtp_round(
+        _handle: u64,
+        _slot: u32,
+        mut _out_tokens: [u32],
+    ) -> u32 fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "Qwen4 MTP rounds require the CUDA backend" }
+    }
     fn release_seq(handle: u64, seq_id: u64)
     fn destroy_model(handle: u64)
 }
@@ -80,6 +101,7 @@ pub linear struct LoadedModel {
     pub meta: ModelMeta
     pub num_kv_blocks: u32
     pub block_size: u32
+    pub mtp_rounds: bool = false
 }
 
 pub fn LoadedModel.from_handle(
@@ -87,8 +109,9 @@ pub fn LoadedModel.from_handle(
     move meta: ModelMeta,
     num_kv_blocks: u32,
     block_size: u32,
+    mtp_rounds: bool = false,
 ) -> LoadedModel {
-    LoadedModel { handle, meta, num_kv_blocks, block_size }
+    LoadedModel { handle, meta, num_kv_blocks, block_size, mtp_rounds }
 }
 
 pub fn LoadedModel.from_dir(
@@ -111,14 +134,21 @@ pub fn LoadedModel.from_dir(
     let handle = ModelRunner.init_model(meta)?
     errdefer ModelRunner.destroy_model(handle)
 
-    if draft_model == "ngram" {
+    let mtp_rounds = false
+    if draft_model == "mtp" {
+        if meta.qwen4.is_none() {
+            fail EngineError.InvalidConfig { msg: "--draft-model mtp requires a Qwen4 model" }
+        }
+        ModelRunner.configure_qwen4_mtp_rounds(handle)?
+        mtp_rounds = true
+    } else if draft_model == "ngram" {
         ModelRunner.configure_draft(handle, 0u32)?
     } else if !draft_model.is_empty() {
         load_eagle3(handle, draft_model, meta)?
     }
     load_weights(handle, model_dir, meta.vision.is_some() || meta.qwen4.is_some())?
     ModelRunner.finalize_model(handle, num_kv_blocks, block_size)?
-    LoadedModel { handle, meta, num_kv_blocks, block_size }
+    LoadedModel { handle, meta, num_kv_blocks, block_size, mtp_rounds }
 }
 
 pub fn LoadedModel.supports_images(m: LoadedModel) -> bool needs { ModelRunner } {
@@ -150,9 +180,44 @@ pub fn LoadedModel.collect_step(
     move ticket: StepTicket,
     mut out_tokens: [u32],
 ) needs { ModelRunner } fails { EngineError } {
-    let StepTicket { owner, slot, .. } = move ticket
-    assert owner == m.handle
+    let StepTicket { owner, slot, is_mtp_round, .. } = move ticket
+    assert owner == m.handle && !is_mtp_round
     ModelRunner.collect_step(m.handle, slot, mut out_tokens)?
+}
+
+pub fn LoadedModel.submit_mtp_round(
+    m: LoadedModel,
+    seq_id: u64,
+    anchor: u32,
+    position: u32,
+    blocks: [i32],
+    drafts: u32,
+) -> StepTicket needs { ModelRunner } fails { EngineError } {
+    if !m.mtp_rounds {
+        fail EngineError.InvalidConfig { msg: "MTP rounds are not configured on this model" }
+    }
+    if drafts == 0u32 || drafts > 4u32 {
+        fail EngineError.InvalidConfig { msg: "MTP drafts must be in 1..4, got $drafts" }
+    }
+    if position.to_u64() + drafts.to_u64() + 1u64 > m.meta.config.max_seq_len.to_u64() {
+        fail EngineError.InvalidConfig { msg: "MTP round exceeds max_seq_len ${m.meta.config.max_seq_len}" }
+    }
+    let slot = ModelRunner.submit_mtp_round(m.handle, seq_id, anchor, position, blocks, drafts)?
+    StepTicket { owner: m.handle, slot, num_samples: drafts + 1u32, is_mtp_round: true }
+}
+
+pub fn LoadedModel.collect_mtp_round(
+    m: LoadedModel,
+    move ticket: StepTicket,
+    mut out_tokens: [u32],
+) -> u32 needs { ModelRunner } fails { EngineError } {
+    let StepTicket { owner, slot, num_samples, is_mtp_round } = move ticket
+    assert owner == m.handle && is_mtp_round && out_tokens.len() == num_samples.to_u64()
+    let count = ModelRunner.collect_mtp_round(m.handle, slot, mut out_tokens)?
+    if count == 0u32 || count > num_samples {
+        fail EngineError.Backend { msg: "invalid MTP round token count $count (expected 1..=$num_samples)" }
+    }
+    count
 }
 
 pub fn LoadedModel.release_seq(m: LoadedModel, seq_id: u64) needs { ModelRunner } {
@@ -174,6 +239,9 @@ pub fn LoadedModel.generate_stream(
     emit: u32 -> Result<(), EngineError>,
     images: Vec<Image> = [],
 ) -> FinishReason needs { ModelRunner } fails { EngineError } {
+    if m.mtp_rounds {
+        fail EngineError.InvalidConfig { msg: "--draft-model mtp is only supported in solo server mode" }
+    }
     m.validate_prompt(prompt_ids)?
     let bs = m.block_size.to_u64()
     let capacity = std.num.min(m.meta.config.max_seq_len.to_u64(), m.num_kv_blocks.to_u64() * bs)

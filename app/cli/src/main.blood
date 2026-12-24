@@ -109,6 +109,9 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
             if draft_model.is_empty() {
                 fail core.EngineError.InvalidConfig { msg: "empty --draft-model" }
             }
+            if draft_model == "mtp" {
+                fail core.EngineError.InvalidConfig { msg: "--draft-model mtp is only supported by perfuse-server in --mode solo" }
+            }
             i += 2u64
         } else if arg == "--fp8" {
             use_fp8 = true
