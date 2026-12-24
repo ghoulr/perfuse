@@ -71,6 +71,8 @@ priv const WAV_BYTE_RATE: u32 = 32000u32
 pub struct Cohere {
     pub prompt: Vec<u32>
     pub eos: u32
+    priv languages: Map<str, u32>
+    priv modes: Map<str, u32>
     priv tokens: Vec<str>
     priv token_types: Vec<i32>
 }
@@ -149,13 +151,12 @@ priv fn find_token_id(tokens: [str], piece: str) -> u32 fails { Error } {
     fail load_err("Cohere prompt token '$piece' not found in vocabulary")
 }
 
-priv fn contains_str(items: [str], needle: str) -> bool {
+priv fn prompt_ids(tokens: [str], items: [str]) -> Map<str, u32> fails { Error } {
+    let ids: Map<str, u32> = Map.new()
     for item in items {
-        if item == needle {
-            return true
-        }
+        ids.insert(item.clone(), find_token_id(tokens, "<|$item|>")?)
     }
-    false
+    ids
 }
 
 /// Loads and validates Cohere Transcribe 2.0 Q5_K metadata, vocabulary, and default auto/clean prompt tokens.
@@ -249,8 +250,10 @@ pub fn Cohere.load(file: gguf.File) -> Cohere fails { Error } {
     if langs.is_empty() {
         fail load_err("cohere_transcribe_v2.supported_languages must not be empty")
     }
-    let modes = meta_str_array(file, "cohere_transcribe_v2.transcript_modes")?
-    if !contains_str(modes.view_of(), COHERE_DEFAULT_MODE) {
+    let languages = prompt_ids(vocab.tokens.view_of(), langs.view_of())?
+    let mode_names = meta_str_array(file, "cohere_transcribe_v2.transcript_modes")?
+    let modes = prompt_ids(vocab.tokens.view_of(), mode_names.view_of())?
+    let .Some(default_mode) = modes.lookup(COHERE_DEFAULT_MODE) else {
         fail load_err("cohere_transcribe_v2.transcript_modes does not include '$COHERE_DEFAULT_MODE'")
     }
     let auto_lang = meta_str(file, "cohere_transcribe_v2.auto_language_token")?
@@ -275,13 +278,12 @@ pub fn Cohere.load(file: gguf.File) -> Cohere fails { Error } {
         }
     }
 
-    let mode_token = "<|$COHERE_DEFAULT_MODE|>"
     let prompt: Vec<u32> = Vec.with_capacity(COHERE_PROMPT_LEN)
     for raw_piece in template {
         let id = if raw_piece == "<|{language}|>" {
             find_token_id(vocab.tokens.view_of(), auto_lang)?
         } else if raw_piece == "<|{transcript_mode}|>" {
-            find_token_id(vocab.tokens.view_of(), mode_token)?
+            default_mode
         } else {
             find_token_id(vocab.tokens.view_of(), raw_piece)?
         }
@@ -297,9 +299,29 @@ pub fn Cohere.load(file: gguf.File) -> Cohere fails { Error } {
     Cohere {
         prompt,
         eos,
+        languages,
+        modes,
         tokens: vocab.tokens,
         token_types: vocab.token_types,
     }
+}
+
+/// Override the two variable fields in the validated six-token prompt.
+pub fn Cohere.prompt_for(model: Cohere, language: str, mode: str) -> Vec<u32> fails { Error } {
+    let prompt = model.prompt.clone()
+    if !mode.is_empty() && mode != COHERE_DEFAULT_MODE {
+        let .Some(id) = model.modes.lookup(mode) else {
+            fail Error.BadRequest { msg: "unsupported transcript_mode" }
+        }
+        prompt[4] = id
+    }
+    if !language.is_empty() && language != "auto" {
+        let .Some(id) = model.languages.lookup(language) else {
+            fail Error.BadRequest { msg: "unsupported transcription language" }
+        }
+        prompt[5] = id
+    }
+    prompt
 }
 
 priv fn is_control_piece(piece: str) -> bool {

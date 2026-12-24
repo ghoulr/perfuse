@@ -5,7 +5,7 @@ Package {
         Dep { name: "core" }
         Dep { name: "engine" }
         Dep { name: "tokenizer" }
-        Dep { name: "asr", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "asr" }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

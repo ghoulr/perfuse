@@ -8,6 +8,8 @@ pub struct MultipartSummary {
     pub filename: str
     pub model: str
     pub response_format: str
+    pub language: str
+    pub transcript_mode: str
 }
 
 priv fn is_ascii_ws(b: u8) -> bool {
@@ -319,6 +321,8 @@ pub fn parse_multipart(content_type: str, body: [u8]) -> MultipartSummary fails 
     let filename = ""
     let model = ""
     let response_format = ""
+    let language = ""
+    let transcript_mode = ""
     let saw_closing = false
 
     while cur < body.len() {
@@ -338,6 +342,10 @@ pub fn parse_multipart(content_type: str, body: [u8]) -> MultipartSummary fails 
             filename = part_filename
         } else if field_name == "model" {
             model = text_field(field_name, val)?
+        } else if field_name == "language" {
+            language = text_field(field_name, val)?
+        } else if field_name == "transcript_mode" {
+            transcript_mode = text_field(field_name, val)?
         } else if field_name == "response_format" {
             response_format = text_field(field_name, val)?
         }
@@ -358,5 +366,5 @@ pub fn parse_multipart(content_type: str, body: [u8]) -> MultipartSummary fails 
         fail Error.BadRequest { msg: "uploaded audio 'file' must not be empty" }
     }
 
-    MultipartSummary { has_file, file_offset, file_len, filename, model, response_format }
+    MultipartSummary { has_file, file_offset, file_len, filename, model, response_format, language, transcript_mode }
 }

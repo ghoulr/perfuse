@@ -63,8 +63,9 @@ struct Engine {
     Encoder encoder;
     Decoder decoder;
     cudaStream_t stream = nullptr;
-    DeviceBuf pcm16, pcm, features, bridge, scratch, ids;
+    DeviceBuf pcm, features, bridge, scratch, ids;
     PinnedBuf upload, download;
+    uint32_t default_prompt[prompt_len];
     int32_t eos = -1;
     int submitted = 0;
     int checked = 0;
@@ -79,24 +80,29 @@ struct Engine {
 
     q5_k::WorkspaceView workspace() const { return {scratch.ptr, scratch.bytes}; }
 
-    void finalize(const uint32_t* prompt, size_t n, uint32_t end) {
-        if (stream || !prompt || n != prompt_len || end >= dec_detail::kVocab ||
+    static void check_prompt(const uint32_t* prompt, size_t n) {
+        if (!prompt || n != prompt_len ||
             std::any_of(prompt, prompt + n, [](uint32_t id) { return id >= dec_detail::kVocab; })) {
-            throw std::invalid_argument("invalid Cohere prompt or already finalized");
+            throw std::invalid_argument("invalid Cohere prompt");
         }
+    }
+
+    void finalize(const uint32_t* prompt, size_t n, uint32_t end) {
+        if (stream || end >= dec_detail::kVocab) throw std::invalid_argument("invalid ASR finalization");
+        check_prompt(prompt, n);
         mel.load(weights);
         encoder.load(weights);
         decoder.load(weights);
-        pcm16.ensure(Mel::kMaxSamples * sizeof(int16_t));
-        upload.ensure(pcm16.bytes);
+        // Upload prompt and audio together. The decoder can overwrite PCM after conversion.
+        upload.ensure(sizeof(default_prompt) + Mel::kMaxSamples * sizeof(int16_t));
+        ids.ensure(std::max(upload.bytes, dec_detail::kMaxSeq * sizeof(int32_t)));
         pcm.ensure(Mel::kMaxSamples * sizeof(float));
         features.ensure(enc_detail::kMaxFrames * Mel::kNMels * sizeof(float));
         bridge.ensure(dec_detail::kMaxFrames * enc_detail::kBridgeDim * sizeof(float));
         scratch.ensure(q5_k::kMaxSplitK * q5_k::kMaxSplitKChunkRows * enc_detail::kFfnDim * sizeof(float));
-        ids.ensure(dec_detail::kMaxSeq * sizeof(int32_t));
         download.ensure(limit * sizeof(int32_t));
         eos = static_cast<int32_t>(end);
-        check_cuda(cudaMemcpy(ids.ptr, prompt, n * sizeof(uint32_t), cudaMemcpyHostToDevice), "upload ASR prompt");
+        std::memcpy(default_prompt, prompt, sizeof(default_prompt));
         check_cuda(cudaStreamSynchronize(nullptr), "finish ASR weight uploads");
         check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create ASR stream");
     }
@@ -114,18 +120,22 @@ struct Engine {
         submitted = stop;
     }
 
-    void submit(const uint8_t* audio, size_t bytes) {
+    void submit(const uint8_t* audio, size_t bytes, const uint32_t* prompt, size_t n) {
         if (!stream || busy) throw std::runtime_error("ASR engine is not ready");
-        if (!audio || (bytes & 1) || bytes < 2 * Mel::kHopLength || bytes > pcm16.bytes) {
+        check_prompt(prompt, n);
+        if (!audio || (bytes & 1) || bytes < 2 * Mel::kHopLength || bytes > 2 * Mel::kMaxSamples) {
             throw std::invalid_argument("invalid ASR PCM16 length");
         }
         busy = true;
         checked = 0;
         const int samples = static_cast<int>(bytes / sizeof(int16_t));
         const int frames = samples / Mel::kHopLength;
-        std::memcpy(upload.ptr, audio, bytes);
-        check_cuda(cudaMemcpyAsync(pcm16.ptr, upload.ptr, bytes, cudaMemcpyHostToDevice, stream), "upload ASR audio");
-        pcm16_to_float<<<(samples + 255) / 256, 256, 0, stream>>>(pcm16.as<int16_t>(), pcm.as<float>(), samples);
+        std::memcpy(upload.ptr, prompt, sizeof(default_prompt));
+        std::memcpy(upload.as<uint8_t>() + sizeof(default_prompt), audio, bytes);
+        check_cuda(cudaMemcpyAsync(ids.ptr, upload.ptr, sizeof(default_prompt) + bytes, cudaMemcpyHostToDevice,
+                                   stream), "upload ASR prompt and audio");
+        auto* audio_dev = reinterpret_cast<const int16_t*>(ids.as<int32_t>() + prompt_len);
+        pcm16_to_float<<<(samples + 255) / 256, 256, 0, stream>>>(audio_dev, pcm.as<float>(), samples);
         check_cuda(cudaGetLastError(), "convert PCM16");
         mel.run(stream, pcm.as<float>(), samples, features.as<float>());
         encoder.run(stream, features.as<float>(), frames, bridge.as<float>(), workspace());

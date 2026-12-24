@@ -1,7 +1,14 @@
 namespace backend_cuda
 
-extern service CudaFfi {
+shareable extern service CudaFfi {
     fn last_error(mut out_buf: [u8]) -> u64 = "perfuse_cuda_last_error"
+    fn asr_create(mut handle: u64) -> i32 = "perfuse_cuda_asr_create"
+    fn asr_load(handle: u64, name: [u8], dtype: u32, shape: [u64], bytes: [u8]) -> i32 = "perfuse_cuda_asr_load"
+    fn asr_finalize(handle: u64, prompt: [u32], eos: u32) -> i32 = "perfuse_cuda_asr_finalize"
+    fn asr_submit(handle: u64, audio: [u8], prompt: [u32]) -> i32 = "perfuse_cuda_asr_submit_prompt"
+    fn asr_poll(handle: u64, mut tokens: [u32], mut count: u32) -> i32 = "perfuse_cuda_asr_poll"
+    fn asr_cancel(handle: u64) -> i32 = "perfuse_cuda_asr_cancel"
+    fn asr_destroy(handle: u64) = "perfuse_cuda_asr_destroy"
     fn create(cfg: core.ModelConfig, mut out_handle: u64) -> i32 = "perfuse_cuda_create"
     fn configure_draft(handle: u64, vocab_size: u32) -> i32 = "perfuse_cuda_configure_draft"
     fn configure_exl3(handle: u64) -> i32 = "perfuse_cuda_configure_exl3"

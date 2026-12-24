@@ -4,6 +4,7 @@ Package {
     entry: "server.main"
     deps: [
         Dep { name: "core" }
+        Dep { name: "asr" }
         Dep { name: "engine" }
         Dep { name: "tokenizer" }
         Dep { name: "api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

@@ -49,10 +49,12 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 
 ## 同时提供语音转写
 
-已有 CrispASR 加载 Cohere Transcribe 2 时，用 `--asr-port` 指定它在本机监听的端口。Perfuse 通过独立的 HTTP 工作线程把转写交给这个进程，两者须使用不同端口。以下示例使用较小的 KV 池，给同卡的语音模型留出显存。
+`--asr-model` 指向本地 Cohere Transcribe 2.0 Q5_K 的 GGUF 文件。同一进程用原生 CUDA 执行音频特征提取、48 层编码器和 8 层解码器。启动时加载并验证两个模型，任一加载失败就退出。省略该参数时仅提供语言模型。
+
+以下配置给 24 GiB 显卡上的两个模型预留工作空间。请先将 `ASR_MODEL` 指向 `cohere-transcribe-2-q5_k.gguf`，将 `WAV_FILE` 指向本地测试语音。
 
 ```sh
-build/perfuse-server --model "$MODEL" --port 8000 --asr-port "$ASR_PORT" \
+build/perfuse-server --model "$MODEL" --port 8000 --asr-model "$ASR_MODEL" \
   --num-kv-blocks 128 --max-seq-len 2048 --max-batched-tokens 128
 
 curl -fsS http://127.0.0.1:8000/v1/audio/transcriptions \
@@ -60,11 +62,13 @@ curl -fsS http://127.0.0.1:8000/v1/audio/transcriptions \
   -F "file=@${WAV_FILE};type=audio/wav"
 ```
 
-转写请求使用 multipart 表单，每个请求体上限为 64 MiB。开启转写后，同时打开的 HTTP 连接总数上限为 `--max-queue` 加 16，默认 80。`/health` 的 `llm_ok` 和 `asr_ok` 分别表示两个服务的可用性。语音后端离线时，转写返回 502，模型列表只显示语言模型，聊天仍可用。省略 `--asr-port` 时关闭转写入口。
+- 上传单声道、16 kHz、16 位 PCM WAV。每段 10 毫秒到 35 秒，multipart 请求体最多 2 MiB。
+- 默认 `language=auto`、`transcript_mode=clean`，也可传入 GGUF 词表支持的语言代码（如 `zh`、`en`）及 `verbatim`。返回格式支持 `json` 和 `text`。当前不使用客户端的 `prompt` 做词汇偏置。
+- 每次处理一条转写，繁忙时返回 503。聊天、模型列表和健康检查可同时使用。启用语音时，最大连接数为 `--max-queue` 加 16，默认 80。`/health` 报告服务已加载的后端，`/v1/models` 列出两个模型。
 
 ## 验证 GGUF 和 Q5_K
 
-`pkg/gguf` 通过只读映射解析 GGUF v3，支持 F32、F16 和 Q5_K。CUDA 投影直接读取压缩块。以下命令用 Cohere Transcribe 2 的 `cohere-transcribe-2-q5_k.gguf` 校验数值，可额外传入 `--ggml-lib` 指定本机的 `libggml-base.so.1` 作为对照。这个测试只覆盖权重和投影。原生 Cohere CUDA 后端另提供异步转写接口，支持 16 kHz 单声道 PCM16、自动语言和 clean 模式，单段时长为 10 毫秒到 35 秒。
+`pkg/gguf` 通过只读映射解析 GGUF v3，支持 F32、F16 和 Q5_K。CUDA 投影直接读取压缩块。以下命令用 Cohere Transcribe 2 的 `cohere-transcribe-2-q5_k.gguf` 校验数值，可额外传入 `--ggml-lib` 指定本机的 `libggml-base.so.1` 作为对照。这个测试只覆盖权重和投影。完整转写可用上面的 HTTP 请求验证。
 
 ```sh
 cmake --build pkg/backend_cuda/csrc/build --target check_q5_k

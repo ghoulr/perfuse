@@ -7,7 +7,7 @@ priv struct ServerArgs {
     model_id: str
     host_any: bool
     port: u16
-    asr_port: u16
+    asr_model: str
     max_seq_len: u32
     max_queue: u64
     num_kv_blocks: u32
@@ -31,7 +31,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let model_id = ""
     let host_any = false
     let port = 8000u16
-    let asr_port = 0u16
+    let asr_model = ""
     let max_seq_len = 4096u32
     let max_queue = 64u64
     let num_kv_blocks = 512u32
@@ -70,12 +70,11 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
             }
             port = p.to_u16()
             i = i + 2u64
-        } else if arg == "--asr-port" && i + 1u64 < args.len() {
-            let p = parse_u64_flag(args[i + 1u64], "--asr-port")?
-            if p == 0u64 || p > 65535u64 {
-                fail core.EngineError.InvalidConfig { msg: "--asr-port out of range: $p" }
+        } else if arg == "--asr-model" && i + 1u64 < args.len() {
+            asr_model = args[i + 1u64].clone()
+            if asr_model.is_empty() {
+                fail core.EngineError.InvalidConfig { msg: "empty --asr-model" }
             }
-            asr_port = p.to_u16()
             i += 2u64
         } else if arg == "--max-seq-len" && i + 1u64 < args.len() {
             let v = parse_u64_flag(args[i + 1u64], "--max-seq-len")?
@@ -146,8 +145,8 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     if model_dir.is_empty() {
         fail core.EngineError.InvalidConfig { msg: "missing required --model <dir>" }
     }
-    if asr_port != 0u16 && asr_port == port {
-        fail core.EngineError.InvalidConfig { msg: "--asr-port must differ from the server port" }
+    if !asr_model.is_empty() && model_id == asr.DEFAULT_MODEL_ID {
+        fail core.EngineError.InvalidConfig { msg: "--model-id conflicts with the ASR model id" }
     }
     if max_num_seqs == 0u32 {
         max_num_seqs = if mode == .Solo { engine.SOLO_SLOTS } else { engine.PARALLEL_DEFAULT_SEQS }
@@ -159,7 +158,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         mode, max_num_seqs, prefix_caching,
         max_num_batched_tokens: max_batched_tokens,
     }
-    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_port, max_seq_len, max_queue, num_kv_blocks, engine_cfg, use_fp8, draft_model }
+    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_model, max_seq_len, max_queue, num_kv_blocks, engine_cfg, use_fp8, draft_model }
 }
 
 priv fn run_server(
@@ -174,6 +173,7 @@ priv fn run_server(
     std.sys.Stdio,
     std.tasks.Tasks,
     core.ModelRunner,
+    asr.Backend,
 } fails { core.EngineError } {
     let loaded = try {
         let tok_path = std.path.join(cfg.model_dir, "tokenizer.json")
@@ -202,7 +202,7 @@ priv fn run_server(
         host_any: cfg.host_any,
         image_dir: cfg.image_dir.clone(),
         port: cfg.port,
-        asr_port: cfg.asr_port,
+        asr_enabled: !cfg.asr_model.is_empty(),
         model_id,
         max_queue: cfg.max_queue,
         drain_ms: 5000u64,
@@ -222,7 +222,22 @@ pub fn main() -> u8 {
                 std.sys.IoError { .. } => fail core.EngineError.Io { msg: "failed to open signal watcher" }
             }
             provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-                provide { backend_cuda.Live } { run_server(cfg, move signals)? }
+                provide { backend_cuda.Live, backend_cuda.CudaFfi } {
+                    if cfg.asr_model.is_empty() {
+                        provide { asr.Disabled } { run_server(cfg, move signals)? }
+                    } else {
+                        let native = try {
+                            backend_cuda.NativeAsr.load(cfg.asr_model)?
+                        } catch {
+                            e => {
+                                std.sys.Signals.close(move signals) ?? ()
+                                fail e
+                            }
+                        }
+                        defer backend_cuda.NativeAsr.close(move native)
+                        provide { backend_cuda.CohereBackend(native.state) } { run_server(cfg, move signals)? }
+                    }
+                }
             }
             0u8
         } catch {

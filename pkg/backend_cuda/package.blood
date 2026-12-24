@@ -3,6 +3,8 @@ Package {
     version: "0.1.0"
     deps: [
         Dep { name: "core" }
+        Dep { name: "gguf" }
+        Dep { name: "asr" }
     ]
     ffi: Ffi {
         symbols: ["perfuse_cuda_*"]

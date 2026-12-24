@@ -5,16 +5,15 @@ pub struct ServerOptions {
     pub host_any: bool = false
     pub port: u16 = 8000u16
     pub model_id: str
-    pub asr_port: u16 = 0u16
-    pub asr_model_id: str = asr.DEFAULT_MODEL_ID
+    pub asr_enabled: bool = false
     pub max_queue: u64 = 64u64
     pub drain_ms: u64 = 5000u64
     pub engine_cfg: engine.EngineConfig = engine.EngineConfig { mode: .Solo, max_num_seqs: engine.SOLO_SLOTS }
 }
 
-priv const ASR_WORKER_MAX_IN_FLIGHT: u64 = 16u64
-priv const ASR_WORKER_MAX_THREADS: u64 = 4u64
-priv const ASR_MAX_CONCURRENT_TRANSCRIBES: u64 = 2u64
+// At most 35 seconds of mono PCM16 (1,120,000 bytes), plus WAV and multipart headers.
+priv const ASR_MAX_UPLOAD_BYTES: u64 = 2u64 * 1048576u64
+priv const ASR_EXTRA_CONNECTIONS: u64 = 16u64
 
 priv layer HttpNotifier(handle: http.ServerHandle): engine.EngineNotifier {
     fn wake() {
@@ -56,6 +55,7 @@ priv fn flight_cancel_and_close(move f: FlightState) {
 priv struct FlightsStore {
     items: Vec<FlightState>
     next_seq: u64
+    closed_asr: u64 = 0u64
 }
 
 priv fn flights_store_new() -> std.sync.Shared<std.sync.Mutex<FlightsStore>> {
@@ -64,7 +64,7 @@ priv fn flights_store_new() -> std.sync.Shared<std.sync.Mutex<FlightsStore>> {
 
 priv fn flights_store_drop(move s: std.sync.Shared<std.sync.Mutex<FlightsStore>>) {
     std.sync.Shared.release_mutex_with(move s, { move store =>
-        let FlightsStore { items, next_seq: _ } = move store
+        let FlightsStore { items, .. } = move store
         std.Vec.drain_with(move items, { move f => flight_cancel_and_close(move f) })
     })
 }
@@ -107,52 +107,43 @@ priv fn asr_error_reply(err: asr.Error) -> http.Response {
     match err {
         asr.Error.BadRequest { msg } => json_reply(400u16, encode_error_json(msg, "invalid_request_error", "invalid_request"))
         asr.Error.NotFound { msg } => json_reply(404u16, encode_error_json(msg, "invalid_request_error", "not_found"))
-        asr.Error.Unavailable { msg } => json_reply(502u16, encode_error_json(msg, "upstream_error", "asr_unavailable"))
-        asr.Error.Timeout { msg } => json_reply(504u16, encode_error_json(msg, "upstream_error", "asr_timeout"))
+        asr.Error.Unavailable { msg } => json_reply(503u16, encode_error_json(msg, "server_error", "asr_unavailable"))
     }
 }
 
-priv fn asr_reply_to_http(move reply: asr.TranscriptionReply) -> http.Response {
-    let asr.TranscriptionReply { status, content_type, body } = move reply
-    if body.is_empty() && (status < 200u16 || status >= 300u16) {
-        return json_reply(status, encode_error_json("ASR backend returned HTTP ${status}", "upstream_error", "asr_upstream_error"))
+priv fn transcribe(req: http.Request, cancelled: () -> bool) -> http.Response needs { asr.Backend } fails { asr.Error } {
+    if !req.query().is_empty() {
+        fail asr.Error.BadRequest { msg: "use multipart fields instead of query parameters" }
     }
-    http.Response.bytes(status, move body).with_content_type(content_type)
+    let body = req.body_bytes()
+    let fields = asr.parse_multipart(req.header("Content-Type") ?? "", body)?
+    if !fields.model.is_empty() && fields.model != asr.DEFAULT_MODEL_ID {
+        fail asr.Error.NotFound { msg: "unknown transcription model" }
+    }
+    let format = fields.response_format
+    if !format.is_empty() && format != "text" && format != "json" {
+        fail asr.Error.BadRequest { msg: "response_format must be json or text" }
+    }
+    let pcm = asr.wav_pcm16(body[fields.file_offset..fields.file_offset + fields.file_len])?
+    let text = asr.Backend.transcribe(pcm, fields.language, fields.transcript_mode, cancelled)?
+    if format == "text" { return http.Response.text(200u16, move text) }
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_str("text", text)
+    writer.end_object()
+    json_reply(200u16, writer.finish())
 }
 
-priv layer AsrWorkerHandler(
-    shared_model_id: std.sync.Shared<str>,
-    model_created: u64,
-    transcribe_gate: http.OffloadGate,
-): http.WorkerHandler needs { asr.Backend } {
+priv fn asr_cancelled(meta: http.RequestMeta, flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>) -> bool {
+    meta.cancelled || std.tasks.scope_cancelled() ||
+        std.sync.Shared.with_mutex(flights, { st => st.closed_asr == meta.request_id })
+}
+
+priv layer AsrWorkerHandler(flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>): http.WorkerHandler needs { asr.Backend } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        match meta.route_id {
-            1u32 => {
-                let health = asr.Backend.health()
-                http.Outcome.Reply(json_reply(200u16, encode_health_json(health.ok, health.backend)))
-            }
-            2u32 => {
-                let extra = asr.Backend.models()
-                let mid = std.sync.Shared.with<str, str>(shared_model_id, { s => s.clone() })
-                http.Outcome.Reply(json_reply(200u16, encode_models_list_json(mid, model_created, extra.view_of())))
-            }
-            8u32 => {
-                let permit = match (try transcribe_gate.try_acquire()) {
-                    .Ok(p) => move p
-                    .Err(_) => {
-                        let resp = json_reply(503u16, encode_error_json("ASR transcription queue is busy", "server_error", "asr_busy"))
-                        return http.Outcome.Reply(resp.with_header("Retry-After", "1"))
-                    }
-                }
-                defer permit.release()
-                let ct = req.header("Content-Type") ?? ""
-                let query = (try std.text.from_utf8_slice(req.query())).ok() ?? ""
-                match (try asr.Backend.transcribe(ct, query, req.body_bytes())) {
-                    .Ok(reply) => http.Outcome.Reply(asr_reply_to_http(move reply))
-                    .Err(err) => http.Outcome.Reply(asr_error_reply(err))
-                }
-            }
-            _ => http.Outcome.Reply(error_reply(Error.NotFound { msg: "endpoint not found" }))
+        match (try transcribe(req, { => asr_cancelled(meta, flights) })) {
+            .Ok(reply) => http.Outcome.Reply(move reply)
+            .Err(err) => http.Outcome.Reply(asr_error_reply(err))
         }
     }
 }
@@ -485,22 +476,19 @@ priv layer OpenAiExchange(
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         if asr_enabled {
-            b.add_with_plan(http.Method.Get, "/health", 1u32, http.BodyPlan.Worker {})?
-            b.add_with_plan(http.Method.Get, "/v1/models", 2u32, http.BodyPlan.Worker {})?
             b.add(
                 http.Method.Post,
                 "/v1/audio/transcriptions",
                 8u32,
                 http.RoutePolicy {
-                    body_plan: http.BodyPlan.Worker { max_bytes: Option<u64>.Some(asr.DEFAULT_MAX_UPLOAD_BYTES) },
-                    max_body: Option<u64>.Some(asr.DEFAULT_MAX_UPLOAD_BYTES),
+                    body_plan: http.BodyPlan.Worker { max_bytes: Option<u64>.Some(ASR_MAX_UPLOAD_BYTES) },
+                    max_body: Option<u64>.Some(ASR_MAX_UPLOAD_BYTES),
                 },
             )?
             b.add(http.Method.Options, "/v1/audio/transcriptions", 9u32)?
-        } else {
-            b.add(http.Method.Get, "/health", 1u32)?
-            b.add(http.Method.Get, "/v1/models", 2u32)?
         }
+        b.add(http.Method.Get, "/health", 1u32)?
+        b.add(http.Method.Get, "/v1/models", 2u32)?
         b.add(http.Method.Post, "/v1/chat/completions", 3u32)?
         b.add(http.Method.Post, "/v1/completions", 4u32)?
         b.add(http.Method.Options, "/v1/chat/completions", 5u32)?
@@ -519,8 +507,15 @@ priv layer OpenAiExchange(
             return http.Outcome.Reply(move res)
         }
         match meta.route_id {
-            1u32 => http.Outcome.Reply(json_reply(200u16, r#"{"status":"ok"}"#))
-            2u32 => http.Outcome.Reply(json_reply(200u16, encode_models_json(model_id, model_created)))
+            1u32 => {
+                let status = if asr_enabled {
+                    r#"{"status":"ok","ok":true,"llm_ok":true,"asr_ok":true,"asr_backend":"cuda"}"#
+                } else {
+                    r#"{"status":"ok"}"#
+                }
+                http.Outcome.Reply(json_reply(200u16, status))
+            }
+            2u32 => http.Outcome.Reply(json_reply(200u16, encode_models_json(model_id, model_created, asr_enabled)))
             3u32 => {
                 let parsed: Result<ChatRequest, Error> = try {
                     Result<ChatRequest, Error>.Ok(parse_chat_request(req.body_bytes())?)
@@ -622,8 +617,22 @@ priv layer OpenAiExchange(
         step
     }
 
-    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
-        remove_flight(flights, meta.request_id)
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        if meta.route_id == 8u32 {
+            // The single worker may start after disconnect. Rejected requests never own the slot.
+            if !(reason is http.StreamCloseReason.Overflow) {
+                std.sync.Shared.with_mutex(flights, { mut st => st.closed_asr = meta.request_id })
+            }
+        } else if meta.route_id == 3u32 || meta.route_id == 4u32 {
+            remove_flight(flights, meta.request_id)
+        }
+    }
+}
+
+priv fn asr_worker_config() -> http.WorkerConfig {
+    http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: 1u64, retry_after_secs: .Some(1u64) },
+        workers: 1u64,
     }
 }
 
@@ -635,10 +644,7 @@ priv fn run_server_with_asr(
     image_token: Option<u32>,
     dir: str,
     model_id: str,
-    mid_ref: std.sync.Shared<str>,
     model_created: u64,
-    asr_port: u16,
-    asr_mid: str,
     effective_max_seq: u32,
     max_queue: u64,
     tok_copy: tokenizer.Tokenizer,
@@ -651,43 +657,16 @@ priv fn run_server_with_asr(
     std.sys.Clock,
     std.sys.Signals,
     std.tasks.Tasks,
+    asr.Backend,
 } {
-    let asr_cfg = asr.Config {
-        port: asr_port,
-        model_id: asr_mid.clone(),
-    }
-    let n_workers = std.num.min(ASR_WORKER_MAX_THREADS, http.WorkerPool.max_workers())
-    match (try http.WorkerPool.new(http.WorkerConfig {
-        offload: http.OffloadOptions {
-            max_in_flight: ASR_WORKER_MAX_IN_FLIGHT,
-            retry_after_secs: Option<u64>.Some(1u64),
-        },
-        workers: n_workers,
-    })) {
+    match (try http.WorkerPool.new(asr_worker_config())) {
         .Err(_) => {
             http.BoundServer.close(move worker_srv)
             Option<str>.Some("failed to initialize ASR worker pool")
         }
         .Ok(pool) => {
             defer pool.release()
-            let shared_asr_cfg = std.sync.Shared.new(asr_cfg)
-            defer std.sync.Shared.release(move shared_asr_cfg)
-            // Reserve at least one worker thread for /health and /v1/models probes when n_workers >= 2.
-            let max_transcribes = if n_workers > 1u64 {
-                std.num.min(ASR_MAX_CONCURRENT_TRANSCRIBES, n_workers - 1u64)
-            } else {
-                1u64
-            }
-            let transcribe_gate = http.OffloadGate.new(http.OffloadOptions {
-                max_in_flight: max_transcribes,
-                retry_after_secs: Option<u64>.Some(1u64),
-            })
-            defer transcribe_gate.release()
-            provide {
-                http.SseHub.None,
-                asr.CrispAsrLoopback(shared_asr_cfg),
-                AsrWorkerHandler(mid_ref, model_created, transcribe_gate),
-            } {
+            provide { http.SseHub.None, AsrWorkerHandler(flights) } {
                 scope {
                     let t_pool = fork { pool.run() }
                     let run_err = provide {
@@ -705,8 +684,7 @@ priv fn run_server_with_asr(
                         }
                     }
                     pool.close()
-                    // Cancel the pool worker scope so in-flight ASR loopback waits exit promptly
-                    // after reactor drain instead of blocking until transcribe_timeout_ms.
+                    // A cancelled transcription drains the active CUDA stream before reuse.
                     std.tasks.Task.cancel(move t_pool)
                     run_err
                 }
@@ -732,7 +710,9 @@ pub fn serve_on_signals(
     std.sys.Stdio,
     std.tasks.Tasks,
     core.ModelRunner,
+    asr.Backend,
 } fails { core.EngineError } {
+    let asr_enabled = opts.asr_enabled
     let vl = model.meta.vision.is_some()
     let is_qwen4 = model.meta.qwen4.is_some()
     let image_token = if model.supports_images() && model.meta.vision is .Some(v) {
@@ -747,7 +727,7 @@ pub fn serve_on_signals(
             addr,
             port: opts.port,
             // Multipart bodies are buffered before worker admission. Bound the uploading connections too.
-            max_conns: if opts.asr_port > 0u16 { std.u64.saturating_add(opts.max_queue, ASR_WORKER_MAX_IN_FLIGHT) } else { 0u64 },
+            max_conns: if asr_enabled { std.u64.saturating_add(opts.max_queue, ASR_EXTRA_CONNECTIONS) } else { 0u64 },
             config: http.Config { max_body: if image_token.is_some() { 24u64 * 1048576u64 } else { 1048576u64 } },
             drain_ms: opts.drain_ms,
         })?
@@ -762,13 +742,7 @@ pub fn serve_on_signals(
 
     let bound_port = srv.port()
     let host_str = if opts.host_any { "0.0.0.0" } else { "127.0.0.1" }
-    let asr_port = opts.asr_port
-    let asr_model_id = if opts.asr_model_id.is_empty() { asr.DEFAULT_MODEL_ID } else { opts.asr_model_id.clone() }
-    if asr_port > 0u16 {
-        std.sys.Stdio.eprintln("perfuse-server: listening on http://${host_str}:${bound_port} (model=${opts.model_id}, max_seq_len=${model.meta.config.max_seq_len}, asr=crispasr@127.0.0.1:${asr_port}, asr_model=${asr_model_id})")
-    } else {
-        std.sys.Stdio.eprintln("perfuse-server: listening on http://${host_str}:${bound_port} (model=${opts.model_id}, max_seq_len=${model.meta.config.max_seq_len})")
-    }
+    std.sys.Stdio.eprintln("perfuse-server: listening on http://${host_str}:${bound_port} (model=${opts.model_id}, max_seq_len=${model.meta.config.max_seq_len}, asr=${asr_enabled})")
 
     let kv_cap = model.num_kv_blocks.to_u64() * model.block_size.to_u64()
     let effective_max_seq = std.num.min(model.meta.config.max_seq_len.to_u64(), kv_cap).to_u32()
@@ -797,8 +771,6 @@ pub fn serve_on_signals(
 
     let model_id_shared = std.sync.Shared.new(opts.model_id.clone())
     defer std.sync.Shared.release(move model_id_shared)
-    let asr_model_shared = std.sync.Shared.new(asr_model_id)
-    defer std.sync.Shared.release(move asr_model_shared)
     let tok_shared = std.sync.Shared.new(tok.clone())
     defer std.sync.Shared.release(move tok_shared)
 
@@ -811,13 +783,10 @@ pub fn serve_on_signals(
             defer std.sync.Sink.release(move tx)
             let mid_ref = model_id_shared.share()
             defer std.sync.Shared.release(move mid_ref)
-            let asr_mid_ref = asr_model_shared.share()
-            defer std.sync.Shared.release(move asr_mid_ref)
             let tok_ref = tok_shared.share()
             defer std.sync.Shared.release(move tok_ref)
 
             let model_id = std.sync.Shared.with<str, str>(mid_ref, { s => s.clone() })
-            let asr_mid = std.sync.Shared.with<str, str>(asr_mid_ref, { s => s.clone() })
             let tok_copy = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(tok_ref, { t => t.clone() })
 
             let srv_res: Option<http.BoundServer> = try {
@@ -843,7 +812,7 @@ pub fn serve_on_signals(
                             let flights = flights_store_new()
                             defer flights_store_drop(move flights)
 
-                            if asr_port > 0u16 {
+                            if asr_enabled {
                                 run_server_with_asr(
                                     move worker_srv,
                                     worker_sig,
@@ -852,10 +821,7 @@ pub fn serve_on_signals(
                                     image_token,
                                     dir,
                                     model_id,
-                                    mid_ref,
                                     model_created,
-                                    asr_port,
-                                    asr_mid,
                                     effective_max_seq,
                                     max_queue,
                                     tok_copy,

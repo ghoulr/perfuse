@@ -53,6 +53,8 @@ priv struct CohereMetaOverrides {
     preemphasis: f32 = COHERE_PREEMPHASIS
     dither: f32 = COHERE_DITHER
     include_clean_mode: bool = true
+    include_en_token: bool = true
+    include_verbatim_token: bool = true
     auto_lang_token: str = COHERE_AUTO_LANG_TOKEN
     short_prompt_template: bool = false
     swapped_prompt_template: bool = false
@@ -191,6 +193,12 @@ priv fn make_cohere_gguf(ov: CohereMetaOverrides) -> Vec<u8> {
             "<|startofcontext|>"
         } else if i == 21u64 {
             "<|unklang|>"
+        } else if i == 22u64 {
+            "<|zh|>"
+        } else if i == 23u64 && ov.include_verbatim_token {
+            "<|verbatim|>"
+        } else if i == 24u64 && ov.include_en_token {
+            "<|en|>"
         } else if i == 222u64 {
             "<|clean|>"
         } else if i == 254u64 {
@@ -266,6 +274,14 @@ test "Cohere.load validates metadata constants and resolves default auto/clean p
     assert model.prompt[4] == 222u32
     assert model.prompt[5] == 21u32
     assert model.eos == 3u32
+    let forced = model.prompt_for("zh", "verbatim")?
+    assert forced[4] == 23u32 && forced[5] == 22u32
+    let english = model.prompt_for("en", "clean")?
+    assert english[4] == 222u32 && english[5] == 24u32
+    let default_prompt = model.prompt_for("auto", "")?
+    assert default_prompt[4] == 222u32 && default_prompt[5] == 21u32
+    assert (try model.prompt_for("xx", "clean")) is .Err(Error.BadRequest { .. })
+    assert (try model.prompt_for("en", "invalid")) is .Err(Error.BadRequest { .. })
 }
 
 test "Cohere.load rejects invalid architecture, quantization, params, prompt, and vocab with Unavailable" {
@@ -283,6 +299,8 @@ test "Cohere.load rejects invalid architecture, quantization, params, prompt, an
     expect_load_unavailable(CohereMetaOverrides { preemphasis: 0.5f32 })
     expect_load_unavailable(CohereMetaOverrides { dither: 0.5f32 })
     expect_load_unavailable(CohereMetaOverrides { include_clean_mode: false })
+    expect_load_unavailable(CohereMetaOverrides { include_en_token: false })
+    expect_load_unavailable(CohereMetaOverrides { include_verbatim_token: false })
     expect_load_unavailable(CohereMetaOverrides { auto_lang_token: "<|clean|>" })
     expect_load_unavailable(CohereMetaOverrides { short_prompt_template: true })
     expect_load_unavailable(CohereMetaOverrides { swapped_prompt_template: true })

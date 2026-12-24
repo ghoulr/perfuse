@@ -3471,7 +3471,16 @@ int32_t perfuse_cuda_asr_finalize(uint64_t handle, const uint32_t* prompt, size_
 
 int32_t perfuse_cuda_asr_submit(uint64_t handle, const uint8_t* audio, size_t bytes) {
     return cohere::call([&] {
-        cohere::engine(handle).submit(audio, bytes);
+        auto& asr = cohere::engine(handle);
+        asr.submit(audio, bytes, asr.default_prompt, cohere::Engine::prompt_len);
+        return 0;
+    });
+}
+
+int32_t perfuse_cuda_asr_submit_prompt(uint64_t handle, const uint8_t* audio, size_t bytes,
+                                       const uint32_t* prompt, size_t len) {
+    return cohere::call([&] {
+        cohere::engine(handle).submit(audio, bytes, prompt, len);
         return 0;
     });
 }

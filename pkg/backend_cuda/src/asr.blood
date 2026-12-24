@@ -1,0 +1,97 @@
+namespace backend_cuda
+
+pub struct SpeechState {
+    handle: u64
+    model: asr.Cohere
+}
+
+pub linear struct NativeAsr {
+    pub state: std.sync.Shared<std.sync.Mutex<SpeechState>>
+}
+
+priv fn upload_speech_weights(handle: u64, file: gguf.File) needs { CudaFfi } fails { core.EngineError } {
+    for tensor in file.tensors() {
+        let name = tensor.name
+        if !name.starts_with("fe.") && !name.starts_with("enc.") && !name.starts_with("dec.") {
+            continue
+        }
+        let data = try {
+            file.tensor_bytes(tensor)?
+        } catch {
+            e => fail core.EngineError.InvalidConfig { msg: "invalid Cohere tensor $name: $e" }
+        }
+        if CudaFfi.asr_load(handle, name, tensor.dtype.ggml_id(), tensor.dims.view_of(), data) != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+    }
+}
+
+pub fn NativeAsr.load(path: str) -> NativeAsr needs { std.sys.Fs, CudaFfi } fails { core.EngineError } {
+    let file = try {
+        gguf.File.open(path)?
+    } catch {
+        e => fail core.EngineError.InvalidConfig { msg: "failed to read ASR GGUF: $e" }
+    }
+    defer gguf.File.close(move file)
+    let model = try {
+        asr.Cohere.load(file)?
+    } catch {
+        e => fail core.EngineError.InvalidConfig { msg: "invalid Cohere model: $e" }
+    }
+    let handle = 0u64
+    if CudaFfi.asr_create(mut handle) != 0i32 {
+        fail core.EngineError.Backend { msg: fetch_last_error() }
+    }
+    errdefer CudaFfi.asr_destroy(handle)
+    upload_speech_weights(handle, file)?
+    if CudaFfi.asr_finalize(handle, model.prompt.view_of(), model.eos) != 0i32 {
+        fail core.EngineError.Backend { msg: fetch_last_error() }
+    }
+    NativeAsr { state: std.sync.Shared.new_mutex(SpeechState { handle, model }) }
+}
+
+pub fn NativeAsr.close(move native: NativeAsr) needs { CudaFfi } {
+    let NativeAsr { state } = move native
+    let handle = std.sync.Shared.with_mutex(state, { mut speech =>
+        std.mem.replace(mut speech.handle, 0u64)
+    })
+    std.sync.Shared.release_mutex(move state)
+    CudaFfi.asr_destroy(handle)
+}
+
+priv fn speech_failure(handle: u64, msg: str) -> asr.Error needs { CudaFfi } {
+    if CudaFfi.asr_cancel(handle) != 0i32 {
+        return asr.Error.Unavailable { msg: "$msg, drain failed: ${fetch_last_error()}" }
+    }
+    asr.Error.Unavailable { msg: msg.clone() }
+}
+
+priv fn transcribe_pcm(speech: SpeechState, pcm: [u8], language: str, mode: str, cancelled: () -> bool) -> str needs { CudaFfi, std.sys.Clock } fails { asr.Error } {
+    let prompt = speech.model.prompt_for(language, mode)?
+    let h = speech.handle
+    let tokens: [u32; 512] = [0u32; 512]
+    let count = 0u32
+    if cancelled() { fail asr.Error.Unavailable { msg: "ASR request cancelled" } }
+    if CudaFfi.asr_submit(h, pcm, prompt.view_of()) != 0i32 {
+        fail speech_failure(h, fetch_last_error())
+    }
+    loop {
+        if cancelled() {
+            fail speech_failure(h, "ASR request cancelled")
+        }
+        let status = CudaFfi.asr_poll(h, mut tokens, mut count)
+        if status < 0i32 { fail speech_failure(h, fetch_last_error()) }
+        if status == 0i32 { break }
+        std.sys.Clock.sleep(std.time.nanos(500000u64))
+    }
+    speech.model.decode(tokens[0u64..count.to_u64()])?
+}
+
+pub layer CohereBackend(native: std.sync.Shared<std.sync.Mutex<SpeechState>>): asr.Backend needs { CudaFfi, std.sys.Clock } {
+    fn transcribe(pcm: [u8], language: str, mode: str, cancelled: () -> bool) -> str fails { asr.Error } {
+        let res: Result<str, asr.Error> = std.sync.Shared.with_mutex(native, { state =>
+            try transcribe_pcm(state, pcm, language, mode, cancelled)
+        })
+        res?
+    }
+}

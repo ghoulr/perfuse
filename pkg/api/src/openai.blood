@@ -218,52 +218,28 @@ pub fn encode_error_json(message: str, err_type: str, code: str) -> str {
     w.finish()
 }
 
-pub fn encode_health_json(asr_ok: bool, asr_backend: str) -> str {
-    let w = std.json.Writer.with_capacity(128u64)
-    w.begin_object()
-    w.field_str("status", "ok")
-    w.field_bool("ok", true)
-    w.field_bool("llm_ok", true)
-    w.field_bool("asr_ok", asr_ok)
-    w.field_str("asr_backend", asr_backend)
-    w.end_object()
-    w.finish()
-}
-
-pub fn encode_models_list_json(model_id: str, created: u64, asr_models: [asr.ModelInfo]) -> str {
+pub fn encode_models_json(model_id: str, created: u64, asr_enabled: bool = false) -> str {
     let w = std.json.Writer.with_capacity(256u64)
     w.begin_object()
     w.field_str("object", "list")
     w.key("data")
     w.begin_array()
-    w.begin_object()
-    w.field_str("id", model_id)
-    w.field_str("object", "model")
-    w.field_u64("created", created)
-    w.field_str("owned_by", "perfuse")
-    w.end_object()
-    let seen: Set<str> = Set.new()
-    let _ = seen.insert(model_id.clone())
-    for m in asr_models {
-        if m.id.is_empty() || seen.contains(m.id) {
-            continue
-        }
-        let _ = seen.insert(m.id.clone())
-        w.begin_object()
-        w.field_str("id", m.id)
-        w.field_str("object", "model")
-        w.field_u64("created", created)
-        w.field_str("owned_by", if m.owned_by.is_empty() { "crispasr" } else { m.owned_by })
-        w.end_object()
+    append_model(mut w, model_id, created)
+    if asr_enabled {
+        append_model(mut w, asr.DEFAULT_MODEL_ID, created)
     }
     w.end_array()
     w.end_object()
     w.finish()
 }
 
-pub fn encode_models_json(model_id: str, created: u64) -> str {
-    let empty: Vec<asr.ModelInfo> = []
-    encode_models_list_json(model_id, created, empty.view_of())
+priv fn append_model(mut w: std.json.Writer, id: str, created: u64) {
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("object", "model")
+    w.field_u64("created", created)
+    w.field_str("owned_by", "perfuse")
+    w.end_object()
 }
 
 pub fn encode_chat_response_json(

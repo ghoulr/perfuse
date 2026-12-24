@@ -15,6 +15,9 @@ int32_t perfuse_cuda_asr_finalize(uint64_t handle, const uint32_t* prompt, size_
 // Submit mono PCM16LE at 16 kHz. Poll until 0 (done), 1 (pending), or -1 (error).
 // Capacity must hold 506 generated tokens. Cancel any abandoned or failed submission before reuse.
 int32_t perfuse_cuda_asr_submit(uint64_t handle, const uint8_t* audio, size_t bytes);
+// Override the default prompt for one clip, without changing the next submission.
+int32_t perfuse_cuda_asr_submit_prompt(uint64_t handle, const uint8_t* audio, size_t bytes,
+                                       const uint32_t* prompt, size_t len);
 int32_t perfuse_cuda_asr_poll(uint64_t handle, uint32_t* tokens, size_t capacity, uint32_t* count);
 int32_t perfuse_cuda_asr_cancel(uint64_t handle);
 void perfuse_cuda_asr_destroy(uint64_t handle);
