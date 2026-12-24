@@ -398,6 +398,7 @@ priv fn build_batch(mut running: Vec<SeqState>, bs: u32, mut batch: core.StepBat
         let q_end = batch.token_ids.len().to_u32()
         batch.query_starts.push(q_end)
         batch.context_lens.push(end.to_u32())
+        batch.seq_ids.push(s.seq_id)
         for b in 0u64..max_blocks {
             batch.block_tables.push(if b < s.blocks.len() { s.blocks[b].id().to_i32() } else { -1i32 })
         }

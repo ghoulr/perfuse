@@ -8,6 +8,7 @@ pub struct StepBatch {
     pub slot_mapping: Vec<i32>
     pub query_starts: Vec<u32>
     pub context_lens: Vec<u32>
+    pub seq_ids: Vec<u64> = []
     pub block_tables: Vec<i32>
     pub max_blocks_per_seq: u32
     pub sample_token_indices: Vec<u32>
@@ -23,6 +24,7 @@ pub fn StepBatch.new() -> StepBatch {
         slot_mapping: [],
         query_starts: [],
         context_lens: [],
+        seq_ids: [],
         block_tables: [],
         max_blocks_per_seq: 0u32,
         sample_token_indices: [],
@@ -39,6 +41,7 @@ pub fn StepBatch.clear(mut b: StepBatch) {
     b.slot_mapping.clear()
     b.query_starts.clear()
     b.context_lens.clear()
+    b.seq_ids.clear()
     b.block_tables.clear()
     b.max_blocks_per_seq = 0u32
     b.sample_token_indices.clear()
@@ -104,6 +107,7 @@ pub fn LoadedModel.from_dir(
     let gen_config_path = std.path.join(model_dir, "generation_config.json")
 
     let meta = load_config_json(config_path, max_seq_len, use_cuda, use_fp8)?
+    meta.model_dir = model_dir.clone()
     merge_generation_config(gen_config_path, mut meta)?
     let handle = ModelRunner.init_model(meta)?
     errdefer ModelRunner.destroy_model(handle)
@@ -113,7 +117,7 @@ pub fn LoadedModel.from_dir(
     } else if !draft_model.is_empty() {
         load_eagle3(handle, draft_model, meta)?
     }
-    load_weights(handle, model_dir, meta.vision.is_some())?
+    load_weights(handle, model_dir, meta.vision.is_some() || meta.qwen4.is_some())?
     ModelRunner.finalize_model(handle, num_kv_blocks, block_size)?
     LoadedModel { handle, meta, num_kv_blocks, block_size }
 }
@@ -205,6 +209,7 @@ pub fn LoadedModel.generate_stream(
         batch.query_starts.push(0u32)
         batch.query_starts.push(batch.token_ids.len().to_u32())
         batch.context_lens.push(end.to_u32())
+        batch.seq_ids.push(1u64)
         batch.max_blocks_per_seq = ((end + bs - 1u64) / bs).to_u32()
         for b in 0u32..batch.max_blocks_per_seq {
             batch.block_tables.push(b.to_i32())

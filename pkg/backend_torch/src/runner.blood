@@ -51,6 +51,9 @@ priv fn fetch_last_error() -> str needs { TorchFfi } {
 
 pub layer Live: core.ModelRunner needs { TorchFfi } {
     fn init_model(meta: core.ModelMeta) -> u64 fails { core.EngineError } {
+        if meta.qwen4.is_some() {
+            fail core.EngineError.InvalidConfig { msg: "Qwen4 MoE requires --backend cuda" }
+        }
         if !meta.quantization_config.is_empty() {
             fail core.EngineError.InvalidConfig { msg: "unsupported quantized checkpoint" }
         }

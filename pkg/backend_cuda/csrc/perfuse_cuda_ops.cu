@@ -1832,6 +1832,7 @@ struct StepMetadata {
 
 #include "speculative.cuh"
 #include "eagle.cuh"
+#include "qwen4.cuh"
 
 struct Qwen3CudaState {
     std::unique_ptr<speculative::Decoder> draft;
@@ -1870,6 +1871,7 @@ struct Qwen3CudaState {
     std::unordered_map<uint64_t, std::unique_ptr<vision::Features>> images;
     DeviceBuf image_grid;
     bool use_exl3 = false;
+    std::unique_ptr<qwen4::Engine> qwen4;
     DeviceBuf exl_input, exl_partial;
     size_t exl_inputs = 0, exl_outputs = 0;
     DeviceBuf embed_tokens;
@@ -1920,6 +1922,7 @@ struct Qwen3CudaState {
             cudaStreamSynchronize(copy_stream);
             cudaStreamDestroy(copy_stream);
         }
+        qwen4.reset();
         decode_graphs.clear();
         gemm_cache.clear();
         if (lt_handle) cublasLtDestroy(lt_handle);
@@ -3004,6 +3007,12 @@ struct Qwen3CudaState {
         total_kv_slots = static_cast<int64_t>(total_slots_u64);
         graph_max_blocks = static_cast<int>((cfg.max_seq_len + blk_size - 1) / blk_size);
 
+        if (qwen4) {
+            qwen4->finalize(*this, n_blocks, blk_size);
+            finalized = true;
+            return;
+        }
+
         const int64_t V = cfg.vocab_size;
         const int64_t H = cfg.hidden_size;
         const int64_t I = cfg.intermediate_size;
@@ -3132,6 +3141,7 @@ struct Qwen3CudaState {
         const int32_t* slot_mapping_ptr, size_t slot_mapping_len,
         const uint32_t* query_starts_ptr, size_t query_starts_len,
         const uint32_t* context_lens_ptr, size_t context_lens_len,
+        const uint64_t* seq_ids_ptr, size_t seq_ids_len,
         const int32_t* block_tables_ptr, size_t block_tables_len,
         uint32_t max_blocks_per_seq,
         const uint32_t* sample_token_indices_ptr, size_t sample_token_indices_len,
@@ -3154,6 +3164,9 @@ struct Qwen3CudaState {
             throw std::runtime_error("invalid query_starts or context_lens");
         }
         const size_t num_seqs = context_lens_len;
+        if ((seq_ids_len && !seq_ids_ptr) || ((seq_ids_len || qwen4) && seq_ids_len != num_seqs)) {
+            throw std::runtime_error("seq_ids length mismatch");
+        }
         if (query_starts_ptr[0] != 0 || query_starts_ptr[num_seqs] != token_ids_len) {
             throw std::runtime_error("query_starts must begin at 0 and end at token_ids_len");
         }
@@ -3202,11 +3215,12 @@ struct Qwen3CudaState {
                 }
             }
         }
-        bool is_canonical_decode = !vision_len && (token_ids_len == num_seqs)
+        bool is_canonical_decode = !qwen4 && !vision_len && (token_ids_len == num_seqs)
             && (sample_token_indices_len == num_seqs)
             && (num_seqs <= static_cast<size_t>(GRAPH_MAX_BATCH))
             && (static_cast<int>(max_blocks_per_seq) <= graph_max_blocks);
 
+        uint32_t max_ctx_len = 0, max_q_len = 0;
         for (size_t s = 0; s < num_seqs; ++s) {
             uint32_t qs = query_starts_ptr[s];
             uint32_t qe = query_starts_ptr[s + 1];
@@ -3215,9 +3229,11 @@ struct Qwen3CudaState {
                 throw std::runtime_error("invalid query_starts range");
             }
             uint32_t ctx_len = context_lens_ptr[s];
-            if (ctx_len < q_len || ctx_len > cfg.max_seq_len || (eagle && ctx_len > total_kv_slots)) {
+            if (ctx_len < q_len || ctx_len > cfg.max_seq_len || ctx_len > total_kv_slots) {
                 throw std::runtime_error("invalid context_len");
             }
+            if (ctx_len > max_ctx_len) max_ctx_len = ctx_len;
+            if (q_len > max_q_len) max_q_len = q_len;
             uint32_t needed_blocks = (ctx_len + block_size - 1) / block_size;
             if (needed_blocks > max_blocks_per_seq) {
                 throw std::runtime_error("block table too small for context_len");
@@ -3250,7 +3266,11 @@ struct Qwen3CudaState {
         const size_t stride = is_canonical_decode ? static_cast<size_t>(graph_max_blocks) : max_blocks_per_seq;
         const size_t blocks = (num_seqs - 1) * stride + max_blocks_per_seq;
         const size_t bytes = StepMetadata::bytes(T, NS, num_seqs, blocks);
-        ensure_scratchpads(T, NS, num_seqs, blocks);
+        if (qwen4) {
+            qwen4->ensure_scratchpads(*this, T, NS, num_seqs, blocks);
+        } else {
+            ensure_scratchpads(T, NS, num_seqs, blocks);
+        }
         slot.metadata.ensure(bytes);
         slot.snapshot.ensure(NS * sizeof(uint32_t));
         slot.tokens.ensure(NS * sizeof(uint32_t));
@@ -3311,7 +3331,15 @@ struct Qwen3CudaState {
                 draft->owners[i] = {sample_seq_ids_ptr[i], context_lens_ptr[i], positions_ptr[sample_token_indices_ptr[i]]};
             }
         }
-        if (graph) {
+        if (qwen4) {
+            StepSlot& prev_slot = slots[next_slot ^ 1];
+            qwen4->prepare_step_host(next_slot, token_ids_ptr, prev_sample_slots_ptr, prev_sample_slots_len,
+                                     prev_slot.tokens.as<uint32_t>(), prev_slot.copied,
+                                     T, positions_ptr, query_starts_ptr,
+                                     seq_ids_ptr, num_seqs, stream);
+            qwen4->forward(*this, next_slot, static_cast<int>(T), static_cast<int>(num_seqs),
+                           static_cast<int>(stride), static_cast<int>(NS), max_ctx_len, max_q_len);
+        } else if (graph) {
             check_cuda(cudaGraphLaunch(graph, stream), "launch decode graph");
         } else {
             auto pass = prime ? Pass::Prime : Pass::Normal;
@@ -3426,7 +3454,7 @@ int32_t perfuse_cuda_configure_draft(uint64_t handle, uint32_t vocab_size) {
         if (!state || state->finalized || state->draft || !state->raw_weights.empty()) {
             throw std::runtime_error("configure speculation once before loading weights");
         }
-        if (CUDART_VERSION < 12080 || state->cfg.use_fp8 || state->cfg.head_dim != 128 ||
+        if (state->qwen4 || CUDART_VERSION < 12080 || state->cfg.use_fp8 || state->cfg.head_dim != 128 ||
             state->cfg.max_seq_len > INT_MAX - (speculative::max_batch+1)*eagle::candidates) {
             throw std::runtime_error("speculation requires CUDA 12.8+, 128-wide heads and BF16 or EXL3");
         }
@@ -3455,6 +3483,31 @@ int32_t perfuse_cuda_configure_exl3(uint64_t handle) {
     }
     state->use_exl3 = true;
     return 0;
+}
+
+int32_t perfuse_cuda_configure_qwen4(uint64_t handle, const PerfuseCudaQwen4Config* config,
+                                     const uint8_t* model_dir_ptr, size_t model_dir_len) {
+    clear_error();
+    if (!handle || !config) { set_error("invalid Qwen4 configuration"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
+        if (state->draft || state->finalized || !state->raw_weights.empty()) {
+            throw std::runtime_error("Qwen4 requires an empty model without a draft");
+        }
+        if (state->cfg.use_fp8) {
+            throw std::runtime_error("--fp8 is not supported with Qwen4 EXL3");
+        }
+        auto eng = std::make_unique<qwen4::Engine>();
+        eng->cfg = *config;
+        if (model_dir_ptr && model_dir_len > 0) {
+            eng->model_dir.assign(reinterpret_cast<const char*>(model_dir_ptr), model_dir_len);
+        }
+        state->qwen4 = std::move(eng);
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
 }
 
 int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionConfig* config) {
@@ -3550,6 +3603,7 @@ int32_t perfuse_cuda_load_weight(
         std::string name(reinterpret_cast<const char*>(name_ptr), name_len);
         const bool visual = name.rfind("model.visual.", 0) == 0;
         if (visual && !perfuse_cuda_supports_images(handle)) return 0;
+        if (state->qwen4 && name.rfind("mtp.", 0) == 0) return 0;
         const bool exl = state->use_exl3 && !visual;
 
         uint64_t numel = 1;
@@ -3648,6 +3702,7 @@ int32_t perfuse_cuda_submit_step(
     const int32_t* slot_mapping_ptr, size_t slot_mapping_len,
     const uint32_t* query_starts_ptr, size_t query_starts_len,
     const uint32_t* context_lens_ptr, size_t context_lens_len,
+    const uint64_t* seq_ids_ptr, size_t seq_ids_len,
     const int32_t* block_tables_ptr, size_t block_tables_len,
     uint32_t max_blocks_per_seq,
     const uint32_t* sample_token_indices_ptr, size_t sample_token_indices_len,
@@ -3668,6 +3723,7 @@ int32_t perfuse_cuda_submit_step(
             slot_mapping_ptr, slot_mapping_len,
             query_starts_ptr, query_starts_len,
             context_lens_ptr, context_lens_len,
+            seq_ids_ptr, seq_ids_len,
             block_tables_ptr, block_tables_len,
             max_blocks_per_seq,
             sample_token_indices_ptr, sample_token_indices_len,
@@ -3681,6 +3737,7 @@ int32_t perfuse_cuda_submit_step(
         if (state->draft) state->draft->active = 0;
         cudaStreamSynchronize(state->stream);
         cudaStreamSynchronize(state->copy_stream);
+        if (state->qwen4 && state->qwen4->ple_stream) cudaStreamSynchronize(state->qwen4->ple_stream);
         set_error(e.what());
         return -1;
     }
@@ -3705,6 +3762,7 @@ int32_t perfuse_cuda_execute_step(
     const int32_t* slot_mapping_ptr, size_t slot_mapping_len,
     const uint32_t* query_starts_ptr, size_t query_starts_len,
     const uint32_t* context_lens_ptr, size_t context_lens_len,
+    const uint64_t* seq_ids_ptr, size_t seq_ids_len,
     const int32_t* block_tables_ptr, size_t block_tables_len,
     uint32_t max_blocks_per_seq,
     const uint32_t* sample_token_indices_ptr, size_t sample_token_indices_len,
@@ -3715,7 +3773,7 @@ int32_t perfuse_cuda_execute_step(
     uint32_t slot;
     int32_t rc = perfuse_cuda_submit_step(handle, token_ids_ptr, token_ids_len, nullptr, 0,
         positions_ptr, positions_len, slot_mapping_ptr, slot_mapping_len, query_starts_ptr, query_starts_len,
-        context_lens_ptr, context_lens_len, block_tables_ptr, block_tables_len, max_blocks_per_seq,
+        context_lens_ptr, context_lens_len, seq_ids_ptr, seq_ids_len, block_tables_ptr, block_tables_len, max_blocks_per_seq,
         sample_token_indices_ptr, sample_token_indices_len, sample_seq_ids_ptr, sample_seq_ids_len,
         sampling_ptr, sampling_len, nullptr, 0, &slot);
     return rc ? rc : perfuse_cuda_collect_step(handle, slot, out_tokens_ptr, out_tokens_len);
@@ -3730,6 +3788,7 @@ void perfuse_cuda_release_seq(uint64_t handle, uint64_t seq_id) {
         }
     }
     state->sample_steps.erase(seq_id);
+    if (state->qwen4) state->qwen4->release_seq(seq_id);
 }
 
 void perfuse_cuda_destroy(uint64_t handle) {

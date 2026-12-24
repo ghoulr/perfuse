@@ -29,6 +29,35 @@ typedef struct PerfuseCudaVisionConfig {
     uint32_t patch_size, merge_size, image_token_id, deepstack[3];
 } PerfuseCudaVisionConfig;
 
+typedef struct PerfuseCudaQwen4Config {
+    uint64_t layer_is_full_mask;
+    uint32_t hc_count;
+    uint32_t hc_lowrank;
+    uint32_t linear_conv_kernel_dim;
+    uint32_t linear_num_key_heads;
+    uint32_t linear_num_value_heads;
+    uint32_t linear_key_head_dim;
+    uint32_t linear_value_head_dim;
+    uint32_t num_experts;
+    uint32_t num_experts_per_tok;
+    uint32_t moe_intermediate_size;
+    uint32_t shared_expert_intermediate_size;
+    uint32_t rotary_dim;
+    uint32_t indexer_n_heads;
+    uint32_t indexer_kv_heads;
+    uint32_t indexer_head_dim;
+    uint32_t indexer_budget;
+    uint32_t indexer_compress_ratio;
+    int32_t ple_layer_idx;
+    uint32_t ple_embed_dim;
+    uint32_t ple_conv_kernel_size;
+    uint32_t ngram_size;
+    uint32_t heads_per_ngram;
+    uint32_t ple_eos_token_id;
+    uint8_t output_gate_sigmoid;
+    uint8_t _pad0, _pad1, _pad2;
+} PerfuseCudaQwen4Config;
+
 typedef struct PerfuseCudaVisionSlice {
     uint64_t id;
     uint32_t batch_offset, image_offset, count, _pad;
@@ -47,6 +76,8 @@ int32_t perfuse_cuda_create(const PerfuseCudaModelConfig* cfg, uint64_t* out_han
 
 int32_t perfuse_cuda_configure_draft(uint64_t handle, uint32_t vocab_size);
 int32_t perfuse_cuda_configure_exl3(uint64_t handle);
+int32_t perfuse_cuda_configure_qwen4(uint64_t handle, const PerfuseCudaQwen4Config* config,
+                                     const uint8_t* model_dir_ptr, size_t model_dir_len);
 int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionConfig* config);
 int32_t perfuse_cuda_supports_images(uint64_t handle);
 int32_t perfuse_cuda_can_encode_image(uint64_t handle);
@@ -82,6 +113,8 @@ int32_t perfuse_cuda_submit_step(
     size_t query_starts_len,
     const uint32_t* context_lens_ptr,
     size_t context_lens_len,
+    const uint64_t* seq_ids_ptr,
+    size_t seq_ids_len,
     const int32_t* block_tables_ptr,
     size_t block_tables_len,
     uint32_t max_blocks_per_seq,
@@ -115,6 +148,8 @@ int32_t perfuse_cuda_execute_step(
     size_t query_starts_len,
     const uint32_t* context_lens_ptr,
     size_t context_lens_len,
+    const uint64_t* seq_ids_ptr,
+    size_t seq_ids_len,
     const int32_t* block_tables_ptr,
     size_t block_tables_len,
     uint32_t max_blocks_per_seq,

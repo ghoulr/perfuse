@@ -5,6 +5,7 @@ extern service CudaFfi {
     fn create(cfg: core.ModelConfig, mut out_handle: u64) -> i32 = "perfuse_cuda_create"
     fn configure_draft(handle: u64, vocab_size: u32) -> i32 = "perfuse_cuda_configure_draft"
     fn configure_exl3(handle: u64) -> i32 = "perfuse_cuda_configure_exl3"
+    fn configure_qwen4(handle: u64, config: core.Qwen4Config, model_dir: [u8]) -> i32 = "perfuse_cuda_configure_qwen4"
     fn configure_vision(handle: u64, config: core.VisionConfig) -> i32 = "perfuse_cuda_configure_vision"
     fn supports_images(handle: u64) -> i32 = "perfuse_cuda_supports_images"
     fn can_encode_image(handle: u64) -> i32 = "perfuse_cuda_can_encode_image"
@@ -27,6 +28,7 @@ extern service CudaFfi {
         slot_mapping: [i32],
         query_starts: [u32],
         context_lens: [u32],
+        seq_ids: [u64],
         block_tables: [i32],
         max_blocks_per_seq: u32,
         sample_token_indices: [u32],
@@ -86,6 +88,11 @@ pub layer Live: core.ModelRunner needs { CudaFfi } {
         errdefer CudaFfi.destroy(handle)
         if !meta.quantization_config.is_empty() && CudaFfi.configure_exl3(handle) != 0i32 {
             fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
+        }
+        if meta.qwen4 is .Some(q4) {
+            if CudaFfi.configure_qwen4(handle, q4, meta.model_dir) != 0i32 {
+                fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
+            }
         }
         if meta.vision is .Some(config) {
             if CudaFfi.configure_vision(handle, config) != 0i32 {
@@ -149,6 +156,7 @@ pub layer Live: core.ModelRunner needs { CudaFfi } {
             batch.slot_mapping.view_of(),
             batch.query_starts.view_of(),
             batch.context_lens.view_of(),
+            batch.seq_ids.view_of(),
             batch.block_tables.view_of(),
             batch.max_blocks_per_seq,
             batch.sample_token_indices.view_of(),
