@@ -46,3 +46,12 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 `--max-seq-len` 控制单条序列长度，服务端默认 4096 个 token，CLI 默认 2048 个 token。服务端的 `--num-kv-blocks` 默认给所有序列共享 512 个块，每块 16 个 token。调大上下文时需同时考虑 KV 容量和剩余显存。
+
+## 验证 GGUF 和 Q5_K
+
+`pkg/gguf` 通过只读映射解析 GGUF v3，支持 F32、F16 和 Q5_K。CUDA 投影直接读取压缩块。以下命令用 Cohere Transcribe 2 的 `cohere-transcribe-2-q5_k.gguf` 校验数值，可额外传入 `--ggml-lib` 指定本机的 `libggml-base.so.1` 作为对照。该程序验证权重和投影，尚未执行完整语音模型。
+
+```sh
+cmake --build pkg/backend_cuda/csrc/build --target check_q5_k
+pkg/backend_cuda/csrc/build/test_cuda_q5_k --gguf "${ASR_MODEL:?请设置 GGUF 文件路径}"
+```

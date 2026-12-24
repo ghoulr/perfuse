@@ -26,18 +26,16 @@ else()
 endif()
 
 set(OUT_SO "${CMAKE_CURRENT_BINARY_DIR}/libperfuse_cuda_ops.so")
+set(CUDA_FLAGS -std=c++17 -O3 "--cuda-gpu-arch=${CUDA_ARCH}" "--cuda-path=${CUDA_ROOT}"
+    "-I${CMAKE_CURRENT_SOURCE_DIR}" "-I${CUDA_ROOT}/include")
+set(CUDA_RUNTIME "${PERFUSE_CUDART_LIB}" "-Wl,-rpath,${CUDA_ROOT}/lib:${CUDA_ROOT}/lib64")
 
 add_custom_command(
     OUTPUT "${OUT_SO}"
-    COMMAND "${CLANGXX_BIN}" -std=c++17 -O3 -fPIC -shared
-        "--cuda-gpu-arch=${CUDA_ARCH}"
-        "--cuda-path=${CUDA_ROOT}"
-        "-I${CMAKE_CURRENT_SOURCE_DIR}"
-        "-I${CUDA_ROOT}/include"
+    COMMAND "${CLANGXX_BIN}" ${CUDA_FLAGS} -fPIC -shared
         ${VISION_FLAGS}
         -x cuda "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.cu"
-        -x none "${PERFUSE_CUDART_LIB}" "${PERFUSE_CUBLASLT_LIB}"
-        ${VISION_LIBS} "-Wl,-rpath,${CUDA_ROOT}/lib:${CUDA_ROOT}/lib64"
+        -x none ${CUDA_RUNTIME} "${PERFUSE_CUBLASLT_LIB}" ${VISION_LIBS}
         -o "${OUT_SO}"
     DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.cu"
@@ -55,3 +53,13 @@ add_custom_command(
 )
 
 add_custom_target(perfuse_cuda_ops ALL DEPENDS "${OUT_SO}")
+
+set(Q5_TEST "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test_cuda_q5_k.cu")
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_q5_k"
+    COMMAND "${CLANGXX_BIN}" ${CUDA_FLAGS} -Wall -Wextra -x cuda "${Q5_TEST}"
+        -x none ${CUDA_RUNTIME} -ldl -o "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_q5_k"
+    DEPENDS "${Q5_TEST}" "${CMAKE_CURRENT_SOURCE_DIR}/q5_k.cuh"
+    VERBATIM
+)
+add_custom_target(check_q5_k DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_q5_k")
