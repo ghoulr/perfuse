@@ -1,11 +1,13 @@
 #pragma once
 
+#include "draft_linear.cuh"
+
 namespace eagle {
 using speculative::Tree;
 
 // The root plus three levels of five proposals fit in one verification page.
 constexpr int beam = 5, depth = 3;
-static_assert(1 + beam*depth == speculative::nodes);
+static_assert(1 + beam*depth == speculative::nodes && beam <= 8 && depth+1 <= beam);
 
 struct Candidate {
     float score;
@@ -190,7 +192,7 @@ struct Model {
     int vocab, scratch = 0;
     DeviceBuf state, features, mapping, keys, values, tables;
     DeviceBuf input_norm, hidden_norm, post_norm, final_norm;
-    Linear fc, qkv, out, gate_up, down, lm_head;
+    DraftLinear fc, qkv, out, gate_up, down, lm_head;
 
     explicit Model(int size) : vocab(size) {}
 
@@ -228,14 +230,14 @@ struct Model {
         hidden_norm = norm_weight("midlayer.hidden_norm");
         post_norm = norm_weight("midlayer.post_attention_layernorm");
         final_norm = norm_weight("norm");
-        fc = model.load_dense(3*H, {{"draft.fc", H}});
-        qkv = model.load_dense(2*H, {{"draft.midlayer.self_attn.q_proj", Q},
+        fc.load(model, model.load_dense(3*H, {{"draft.fc", H}}), true);
+        qkv.load(model, model.load_dense(2*H, {{"draft.midlayer.self_attn.q_proj", Q},
                                     {"draft.midlayer.self_attn.k_proj", KV},
-                                    {"draft.midlayer.self_attn.v_proj", KV}});
-        out = model.load_dense(Q, {{"draft.midlayer.self_attn.o_proj", H}});
-        gate_up = model.load_dense(H, {{"draft.midlayer.mlp.gate_proj", I}, {"draft.midlayer.mlp.up_proj", I}});
-        down = model.load_dense(I, {{"draft.midlayer.mlp.down_proj", H}});
-        lm_head = model.load_dense(H, {{"draft.lm_head", vocab}});
+                                    {"draft.midlayer.self_attn.v_proj", KV}}), true);
+        out.load(model, model.load_dense(Q, {{"draft.midlayer.self_attn.o_proj", H}}));
+        gate_up.load(model, model.load_dense(H, {{"draft.midlayer.mlp.gate_proj", I}, {"draft.midlayer.mlp.up_proj", I}}));
+        down.load(model, model.load_dense(I, {{"draft.midlayer.mlp.down_proj", H}}));
+        lm_head.load(model, model.load_dense(H, {{"draft.lm_head", vocab}}));
         int pages = std::min<int>(model.num_kv_blocks, model.graph_max_blocks);
         scratch = pages*16;
         state.ensure(sizeof(State));
@@ -245,8 +247,8 @@ struct Model {
         std::iota(host.begin(), host.end(), 0);
         tables.ensure(pages*sizeof(int));
         check_cuda(cudaMemcpy(tables.ptr, host.data(), tables.bytes, cudaMemcpyHostToDevice), "upload draft block table");
-        auto warm = [&](const Linear& op, int rows, bool add = false) {
-            model.get_or_create_plan(rows, op.outputs, op.inputs, add);
+        auto warm = [&](const DraftLinear& op, int rows, bool add = false) {
+            if (!op.packed.ptr) model.get_or_create_plan(rows, op.outputs, op.inputs, add);
         };
         warm(fc, depth+1);
         warm(qkv, depth+1);
@@ -259,11 +261,6 @@ struct Model {
         }
     }
 
-    template<class M>
-    static void linear(M& model, const Linear& op, int rows, const void* x, void* y, bool add = false) {
-        model.run_cublas_gemm(rows, op.outputs, op.inputs, x, op.dense, y, add);
-    }
-
     // Reuse target scratch while the draft is running. Only the auxiliary
     // hidden states and draft K/V survive the next target forward.
     template<class T, class M>
@@ -274,7 +271,7 @@ struct Model {
         norm<<<dim3(rows, 2), width/8, 0, m.stream>>>(
             m.hidden_buf.template as<T>(), hidden_norm.as<T>(), m.gate_up_buf.template as<T>(), width,
             m.cfg.rms_norm_eps, m.embed_tokens.template as<T>(), inputs, input_norm.as<T>());
-        linear(m, qkv, rows, m.gate_up_buf.ptr, m.qkv_buf.ptr);
+        qkv.project(m, rows, m.gate_up_buf.template as<T>(), m.qkv_buf.template as<T>());
         fused_qkv_norm_rope_cache_kernel<T, false><<<dim3(rows, heads+kv), 32, 0, m.stream>>>(
             m.qkv_buf.template as<T>(), m.q_buf.template as<T>(), nullptr, nullptr,
             m.cos_cache.template as<T>(), m.sin_cache.template as<T>(), positions, slots,
@@ -288,7 +285,7 @@ struct Model {
         // Position i consumes target features at i and the embedding of i+1.
         // Defer the last row until the decode graph sees the sampled token.
         if (rows > 1) {
-            linear(m, fc, rows-1, features.ptr, m.hidden_buf.ptr);
+            fc.project(m, rows-1, features.as<T>(), m.hidden_buf.template as<T>());
             project_kv<T>(m, rows-1, real.tokens+1, real.positions, nullptr, grid);
         }
         check_cuda(cudaGetLastError(), "prime EAGLE3 cache");
@@ -309,14 +306,14 @@ struct Model {
         paged_attention_d128_kernel<T, false, true><<<dim3(rows, heads), 128, 0, m.stream>>>(
             q, keys.as<T>(), values.as<T>(), nullptr, &s->length, tables.as<int>(), attn,
             1, heads, kv, 16, m.graph_max_blocks, nullptr, s->paths);
-        linear(m, out, rows, attn, hidden, true);
+        out.project(m, rows, attn, hidden, true);
         norm<<<rows, width/8, 0, m.stream>>>(hidden, post_norm.as<T>(), normed, width, m.cfg.rms_norm_eps);
-        linear(m, gate_up, rows, normed, m.gate_up_buf.ptr);
+        gate_up.project(m, rows, normed, m.gate_up_buf.template as<T>());
         fused_gate_up_silu_kernel<<<dim3(rows, (inter/8+255)/256), 256, 0, m.stream>>>(
             m.gate_up_buf.template as<T>(), act, rows, inter);
-        linear(m, down, rows, act, hidden, true);
+        down.project(m, rows, act, hidden, true);
         norm<<<rows, width/8, 0, m.stream>>>(hidden, final_norm.as<T>(), normed, width, m.cfg.rms_norm_eps);
-        linear(m, lm_head, rows, normed, logits);
+        lm_head.project(m, rows, normed, logits);
         int first = level ? 1+(level-1)*beam : 0;
         rank<<<rows, 256, 0, m.stream>>>(s, logits, vocab, first);
         select<<<1, 1, 0, m.stream>>>(s, tree, check, mapping.as<uint32_t>(), first, 1+level*beam, rows);
@@ -328,7 +325,7 @@ struct Model {
         int width = m.cfg.hidden_size;
         accepted<<<depth+1, 256, 0, m.stream>>>(s, tree, real, check, features.as<uint4>(),
                                                 m.mlp_act_buf.template as<uint4>(), width, scratch);
-        linear(m, fc, depth+1, m.mlp_act_buf.ptr, m.hidden_buf.ptr);
+        fc.project(m, depth+1, m.mlp_act_buf.template as<T>(), m.hidden_buf.template as<T>());
         project_kv<T>(m, depth+1, s->inputs, s->positions, s->slots);
         predict<T>(m, 0, tree, check);
         for (int level = 1; level < depth; ++level) {
