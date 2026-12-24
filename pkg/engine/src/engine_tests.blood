@@ -1,0 +1,199 @@
+namespace engine
+
+priv layer MockBatchRunner: core.ModelRunner {
+    fn init_model(_cfg: core.ModelConfig) -> u64 fails { core.EngineError } { 1u64 }
+    fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
+    fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
+    fn execute_step(_h: u64, batch: core.StepBatch, mut out_tokens: [u32]) fails { core.EngineError } {
+        for i in 0u64..batch.sample_token_indices.len() {
+            let tok_idx = batch.sample_token_indices[i].to_u64()
+            let prev_tok = batch.token_ids[tok_idx]
+            let pos = batch.positions[tok_idx]
+            if pos >= 6u32 {
+                out_tokens[i] = 999u32
+            } else {
+                out_tokens[i] = prev_tok + 1u32
+            }
+        }
+    }
+    fn release_seq(_h: u64, _seq_id: u64) {}
+    fn destroy_model(_h: u64) {}
+}
+
+priv fn test_model(num_blocks: u32, block_size: u32, max_seq_len: u32) -> core.LoadedModel needs { core.ModelRunner } fails { core.EngineError } {
+    let cfg = core.ModelConfig {
+        vocab_size: 1000u32,
+        hidden_size: 64u32,
+        intermediate_size: 128u32,
+        num_hidden_layers: 1u32,
+        num_attention_heads: 2u32,
+        num_key_value_heads: 2u32,
+        head_dim: 32u32,
+        max_seq_len,
+        rms_norm_eps: 1e-6f32,
+        rope_theta: 1000000.0f32,
+        tie_word_embeddings: 1u8,
+        use_cuda: 0u8,
+        _pad: 0u16,
+    }
+    let handle = core.ModelRunner.init_model(cfg)?
+    core.LoadedModel.from_handle(
+        handle,
+        core.ModelMeta { config: cfg, eos_token_ids: [999u32], bos_token_id: 1u32 },
+        num_blocks,
+        block_size,
+    )
+}
+
+priv fn collect_events(move ch: std.sync.Channel<TokenEvent>) -> (Vec<u32>, Option<core.FinishReason>) {
+    let toks: Vec<u32> = []
+    let fin: Option<core.FinishReason> = .None
+    while true {
+        match ch.try_recv() {
+            .Ok(.Token { id }) => toks.push(id)
+            .Ok(.Done { reason, completion_tokens: _ }) => {
+                fin = .Some(reason)
+                break
+            }
+            .Ok(.Failed { msg: _ }) => break
+            .Err(_) => break
+        }
+    }
+    std.sync.Channel.release(move ch)
+    (toks, fin)
+}
+
+test "continuous batching with chunked prefill, preemption, and mid-batch cancel recovers 100% kv blocks" {
+    provide { MockBatchRunner, NoopNotifier } {
+        // Tiny KV pool (3 blocks x 2 tokens = 6 tokens) + tiny token budget (3) forces BOTH
+        // chunked prefill AND preemption/recompute across 3 concurrent requests!
+        let model = test_model(3u32, 2u32, 16u32)?
+        defer core.LoadedModel.close(move model)
+
+        let alloc = kv.BlockAllocator.new(model.num_kv_blocks, model.block_size)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out_tokens: Vec<u32> = []
+        let cfg = EngineConfig { max_num_seqs: 4u32, max_num_batched_tokens: 3u32 }
+
+        let ch1 = std.sync.Channel.new<TokenEvent>(32u64)
+        let c1 = std.sync.Shared.new_atomic<bool>(false)
+        let c1_s = c1.share()
+        defer std.sync.Shared.release_atomic(move c1)
+        waiting.push_linear(SeqState {
+            seq_id: 1u64, all_tokens: [10u32, 11u32, 12u32, 13u32], num_computed: 0u32,
+            step_tokens: 0u32, needs_sample: false, generated_count: 0u32, max_new_tokens: 2u32,
+            sampling: core.SamplingParams.greedy(), blocks: Vec.new_linear<kv.BlockLease>(),
+            cancel: move c1_s, tx: ch1.sink(),
+        })
+
+        let ch2 = std.sync.Channel.new<TokenEvent>(32u64)
+        let c2 = std.sync.Shared.new_atomic<bool>(false)
+        let c2_s = c2.share()
+        defer std.sync.Shared.release_atomic(move c2)
+        waiting.push_linear(SeqState {
+            seq_id: 2u64, all_tokens: [20u32, 21u32], num_computed: 0u32,
+            step_tokens: 0u32, needs_sample: false, generated_count: 0u32, max_new_tokens: 4u32,
+            sampling: core.SamplingParams.greedy(), blocks: Vec.new_linear<kv.BlockLease>(),
+            cancel: move c2_s, tx: ch2.sink(),
+        })
+
+        let ch3 = std.sync.Channel.new<TokenEvent>(32u64)
+        let c3 = std.sync.Shared.new_atomic<bool>(false)
+        let c3_s = c3.share()
+        defer std.sync.Shared.release_atomic(move c3)
+        waiting.push_linear(SeqState {
+            seq_id: 3u64, all_tokens: [30u32, 31u32], num_computed: 0u32,
+            step_tokens: 0u32, needs_sample: false, generated_count: 0u32, max_new_tokens: 3u32,
+            sampling: core.SamplingParams.greedy(), blocks: Vec.new_linear<kv.BlockLease>(),
+            cancel: move c3_s, tx: ch3.sink(),
+        })
+
+        let steps = 0u32
+        while (!waiting.is_empty() || !running.is_empty()) && steps < 40u32 {
+            // Cancel request 2 mid-flight after 2 steps.
+            if steps == 2u32 {
+                std.sync.Shared.with<std.sync.Atomic<bool>, ()>(c2, { a => a.store(true, std.sync.Ordering.Release) })
+            }
+            let _ = step_once(model, mut alloc, cfg, mut waiting, mut running, mut batch, mut out_tokens)
+            steps = steps + 1u32
+        }
+
+        assert waiting.is_empty()
+        assert running.is_empty()
+        // Zero KV block leaks!
+        assert alloc.num_free() == 3u64
+
+        let (t1, f1) = collect_events(move ch1)
+        let (_t2, _f2) = collect_events(move ch2)
+        let (t3, f3) = collect_events(move ch3)
+
+        assert t1.len() == 2u64 && t1[0] == 14u32 && t1[1] == 15u32
+        assert f1 == .Some(core.FinishReason.Length)
+        assert t3.len() == 3u64 && t3[0] == 32u32 && t3[1] == 33u32 && t3[2] == 34u32
+        assert f3 == .Some(core.FinishReason.Length)
+
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+}
+
+test "real preemption recomputes without duplicate tokens and preserves fifo" {
+    provide { MockBatchRunner, NoopNotifier } {
+        // 2 blocks x 2 tokens = 4 tokens total.
+        // Step 1: seq1 (prompt len 2 -> 1 blk) + seq2 (prompt len 2 -> 1 blk) both run and emit 1 token each.
+        // Step 2: seq1 expands to pos 2 (needs 2nd blk) -> MUST preempt seq2 (no cancel!), freeing seq2's block.
+        // After seq1 finishes, seq2 recomputes from pos 0 and finishes its remaining tokens cleanly.
+        let model = test_model(2u32, 2u32, 16u32)?
+        defer core.LoadedModel.close(move model)
+
+        let alloc = kv.BlockAllocator.new(model.num_kv_blocks, model.block_size)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out_tokens: Vec<u32> = []
+        let cfg = EngineConfig { max_num_seqs: 4u32, max_num_batched_tokens: 8u32 }
+
+        let ch1 = std.sync.Channel.new<TokenEvent>(32u64)
+        let c1 = std.sync.Shared.new_atomic<bool>(false)
+        let c1_s = c1.share()
+        defer std.sync.Shared.release_atomic(move c1)
+        waiting.push_linear(SeqState {
+            seq_id: 1u64, all_tokens: [10u32, 11u32], num_computed: 0u32,
+            step_tokens: 0u32, needs_sample: false, generated_count: 0u32, max_new_tokens: 3u32,
+            sampling: core.SamplingParams.greedy(), blocks: Vec.new_linear<kv.BlockLease>(),
+            cancel: move c1_s, tx: ch1.sink(),
+        })
+
+        let ch2 = std.sync.Channel.new<TokenEvent>(32u64)
+        let c2 = std.sync.Shared.new_atomic<bool>(false)
+        let c2_s = c2.share()
+        defer std.sync.Shared.release_atomic(move c2)
+        waiting.push_linear(SeqState {
+            seq_id: 2u64, all_tokens: [20u32, 21u32], num_computed: 0u32,
+            step_tokens: 0u32, needs_sample: false, generated_count: 0u32, max_new_tokens: 2u32,
+            sampling: core.SamplingParams.greedy(), blocks: Vec.new_linear<kv.BlockLease>(),
+            cancel: move c2_s, tx: ch2.sink(),
+        })
+
+        let steps = 0u32
+        while (!waiting.is_empty() || !running.is_empty()) && steps < 20u32 {
+            let _ = step_once(model, mut alloc, cfg, mut waiting, mut running, mut batch, mut out_tokens)
+            steps = steps + 1u32
+        }
+
+        assert waiting.is_empty() && running.is_empty()
+        assert alloc.num_free() == 2u64
+
+        let (t1, f1) = collect_events(move ch1)
+        let (t2, f2) = collect_events(move ch2)
+        assert f1 == .Some(core.FinishReason.Length)
+        assert f2 == .Some(core.FinishReason.Length)
+        assert t1.len() == 3u64 && t1[0] == 12u32 && t1[1] == 13u32 && t1[2] == 14u32
+        assert t2.len() == 2u64 && t2[0] == 22u32 && t2[1] == 23u32
+
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+}

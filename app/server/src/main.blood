@@ -7,6 +7,9 @@ priv struct ServerArgs {
     port: u16
     max_seq_len: u32
     max_queue: u64
+    num_kv_blocks: u32
+    max_num_seqs: u32
+    max_batched_tokens: u32
     use_cuda: bool
 }
 
@@ -26,6 +29,9 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let port = 8000u16
     let max_seq_len = 4096u32
     let max_queue = 64u64
+    let num_kv_blocks = 512u32
+    let max_num_seqs = 32u32
+    let max_batched_tokens = 512u32
     let use_cuda = true
 
     let i = 0u64
@@ -64,6 +70,27 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         } else if arg == "--max-queue" && i + 1u64 < args.len() {
             max_queue = parse_u64_flag(args[i + 1u64], "--max-queue")?
             i = i + 2u64
+        } else if arg == "--num-kv-blocks" && i + 1u64 < args.len() {
+            let v = parse_u64_flag(args[i + 1u64], "--num-kv-blocks")?
+            if v == 0u64 || v > 0xFFFFFFFFu64 {
+                fail core.EngineError.InvalidConfig { msg: "invalid --num-kv-blocks: $v" }
+            }
+            num_kv_blocks = v.to_u32()
+            i = i + 2u64
+        } else if arg == "--max-num-seqs" && i + 1u64 < args.len() {
+            let v = parse_u64_flag(args[i + 1u64], "--max-num-seqs")?
+            if v == 0u64 || v > 0xFFFFFFFFu64 {
+                fail core.EngineError.InvalidConfig { msg: "invalid --max-num-seqs: $v" }
+            }
+            max_num_seqs = v.to_u32()
+            i = i + 2u64
+        } else if arg == "--max-batched-tokens" && i + 1u64 < args.len() {
+            let v = parse_u64_flag(args[i + 1u64], "--max-batched-tokens")?
+            if v == 0u64 || v > 0xFFFFFFFFu64 {
+                fail core.EngineError.InvalidConfig { msg: "invalid --max-batched-tokens: $v" }
+            }
+            max_batched_tokens = v.to_u32()
+            i = i + 2u64
         } else if arg == "--cpu" {
             use_cuda = false
             i = i + 1u64
@@ -75,7 +102,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     if model_dir.is_empty() {
         fail core.EngineError.InvalidConfig { msg: "missing required --model <dir>" }
     }
-    ServerArgs { model_dir, model_id, host_any, port, max_seq_len, max_queue, use_cuda }
+    ServerArgs { model_dir, model_id, host_any, port, max_seq_len, max_queue, num_kv_blocks, max_num_seqs, max_batched_tokens, use_cuda }
 }
 
 pub fn main() -> u8 {
@@ -97,10 +124,10 @@ pub fn main() -> u8 {
                     let tok_ms = (std.perf.now_ns() - t0) / 1000000u64
 
                     let t1 = std.perf.now_ns()
-                    let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda)?
+                    let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda, cfg.num_kv_blocks, 16u32)?
                     let model_ms = (std.perf.now_ns() - t1) / 1000000u64
 
-                    std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, cuda=${cfg.use_cuda})")
+                    std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, cuda=${cfg.use_cuda}, kv_blocks=${cfg.num_kv_blocks}x16)")
                     (move model, tok)
                 } catch {
                     e => {
@@ -115,6 +142,10 @@ pub fn main() -> u8 {
                     model_id: cfg.model_id,
                     max_queue: cfg.max_queue,
                     drain_ms: 5000u64,
+                    engine_cfg: engine.EngineConfig {
+                        max_num_seqs: cfg.max_num_seqs,
+                        max_num_batched_tokens: cfg.max_batched_tokens,
+                    },
                 })?
             }
             0u8

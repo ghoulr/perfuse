@@ -1,0 +1,524 @@
+namespace engine
+
+/// Decoupled wake callback so `pkg/engine` has zero dependency on `pkg/http`.
+pub service EngineNotifier {
+    fn wake()
+}
+
+pub layer NoopNotifier: EngineNotifier {
+    fn wake() {}
+}
+
+pub enum TokenEvent {
+    Token { id: u32 }
+    Done { reason: core.FinishReason, completion_tokens: u64 }
+    Failed { msg: str }
+}
+
+pub linear struct EngineRequest {
+    pub prompt_ids: Vec<u32>
+    pub max_new_tokens: u32
+    pub sampling: core.SamplingParams
+    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
+    pub tx: std.sync.Sink<TokenEvent>
+}
+
+pub fn EngineRequest.new(
+    move prompt_ids: Vec<u32>,
+    max_new_tokens: u32,
+    sampling: core.SamplingParams,
+    move cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    move tx: std.sync.Sink<TokenEvent>,
+) -> EngineRequest {
+    EngineRequest { prompt_ids, max_new_tokens, sampling, cancel: move cancel, tx: move tx }
+}
+
+pub fn EngineRequest.drop_unused(move req: EngineRequest) {
+    let EngineRequest { prompt_ids: _, max_new_tokens: _, sampling: _, cancel, tx } = move req
+    std.sync.Shared.release_atomic(move cancel)
+    std.sync.Sink.release(move tx)
+}
+
+@derive(Copy)
+pub struct EngineConfig {
+    pub max_num_seqs: u32 = 32u32
+    pub max_num_batched_tokens: u32 = 512u32
+}
+
+priv linear struct SeqState {
+    seq_id: u64
+    all_tokens: Vec<u32>
+    num_computed: u32
+    step_tokens: u32
+    needs_sample: bool
+    generated_count: u32
+    max_new_tokens: u32
+    sampling: core.SamplingParams
+    blocks: Vec<kv.BlockLease>
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>
+    tx: std.sync.Sink<TokenEvent>
+}
+
+priv fn is_cancelled(cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(cancel, { a => a.load(std.sync.Ordering.Acquire) })
+}
+
+priv fn try_send_event(tx: std.sync.Sink<TokenEvent>, move ev: TokenEvent) -> bool {
+    match tx.try_send(move ev) {
+        .Ok(()) => true
+        .Err(_) => false
+    }
+}
+
+priv fn seq_drop(move s: SeqState, mut alloc: kv.BlockAllocator, model: core.LoadedModel) needs { core.ModelRunner } {
+    let SeqState {
+        seq_id, all_tokens: _, num_computed: _, step_tokens: _, needs_sample: _,
+        generated_count: _, max_new_tokens: _, sampling: _, blocks, cancel, tx,
+    } = move s
+    alloc.free_all(move blocks)
+    model.release_seq(seq_id)
+    std.sync.Shared.release_atomic(move cancel)
+    std.sync.Sink.release(move tx)
+}
+
+priv fn seq_fail_and_drop(
+    move s: SeqState,
+    msg: str,
+    mut alloc: kv.BlockAllocator,
+    model: core.LoadedModel,
+) needs { core.ModelRunner } {
+    let _ = try_send_event(s.tx, TokenEvent.Failed { msg: msg.clone() })
+    seq_drop(move s, mut alloc, model)
+}
+
+priv fn seq_done_and_drop(
+    move s: SeqState,
+    reason: core.FinishReason,
+    mut alloc: kv.BlockAllocator,
+    model: core.LoadedModel,
+) needs { core.ModelRunner } {
+    let emitted = s.generated_count.to_u64()
+    let _ = try_send_event(s.tx, TokenEvent.Done { reason, completion_tokens: emitted })
+    seq_drop(move s, mut alloc, model)
+}
+
+priv fn drain_new_requests(
+    cmd_rx: std.sync.Channel<EngineRequest>,
+    mut waiting: Vec<SeqState>,
+    mut next_seq_id: u64,
+    block_wait: bool,
+) -> bool {
+    if block_wait {
+        let req_opt: Option<EngineRequest> = try {
+            Option<EngineRequest>.Some(cmd_rx.recv()?)
+        } catch {
+            std.sync.ChannelClosed { .. } => Option<EngineRequest>.None
+        }
+        match move req_opt {
+            .None => return false
+            .Some(req) => {
+                let EngineRequest { prompt_ids, max_new_tokens, sampling, cancel, tx } = move req
+                let sid = next_seq_id
+                next_seq_id = next_seq_id + 1u64
+                waiting.push_linear(SeqState {
+                    seq_id: sid,
+                    all_tokens: prompt_ids,
+                    num_computed: 0u32,
+                    step_tokens: 0u32,
+                    needs_sample: false,
+                    generated_count: 0u32,
+                    max_new_tokens,
+                    sampling,
+                    blocks: Vec.new_linear<kv.BlockLease>(),
+                    cancel: move cancel,
+                    tx: move tx,
+                })
+            }
+        }
+    }
+
+    // Drain any additional queued requests without blocking.
+    while true {
+        match cmd_rx.try_recv() {
+            .Ok(req) => {
+                let EngineRequest { prompt_ids, max_new_tokens, sampling, cancel, tx } = move req
+                let sid = next_seq_id
+                next_seq_id = next_seq_id + 1u64
+                waiting.push_linear(SeqState {
+                    seq_id: sid,
+                    all_tokens: prompt_ids,
+                    num_computed: 0u32,
+                    step_tokens: 0u32,
+                    needs_sample: false,
+                    generated_count: 0u32,
+                    max_new_tokens,
+                    sampling,
+                    blocks: Vec.new_linear<kv.BlockLease>(),
+                    cancel: move cancel,
+                    tx: move tx,
+                })
+            }
+            .Err(.Empty) => break
+            .Err(.Closed) => {
+                if waiting.is_empty() {
+                    return false
+                }
+                break
+            }
+        }
+    }
+    true
+}
+
+priv fn filter_cancelled(
+    mut queue: Vec<SeqState>,
+    mut alloc: kv.BlockAllocator,
+    model: core.LoadedModel,
+) needs { core.ModelRunner } {
+    let old = std.mem.replace(mut queue, Vec.new_linear<SeqState>())
+    let kept = Vec.new_linear<SeqState>()
+    std.Vec.drain_with(move old, { move s =>
+        if is_cancelled(s.cancel) {
+            seq_drop(move s, mut alloc, model)
+        } else {
+            kept.push_linear(move s)
+        }
+    })
+    let empty = std.mem.replace(mut queue, move kept)
+    std.Vec.drain_with(move empty, { move s => seq_drop(move s, mut alloc, model) })
+}
+
+priv fn prepend_waiting(mut waiting: Vec<SeqState>, move preempted: Vec<SeqState>, mut alloc: kv.BlockAllocator, model: core.LoadedModel) needs { core.ModelRunner } {
+    if preempted.is_empty() {
+        std.Vec.drain_with(move preempted, { move s => seq_drop(move s, mut alloc, model) })
+        return
+    }
+    let old = std.mem.replace(mut waiting, Vec.new_linear<SeqState>())
+    let merged = Vec.new_linear<SeqState>()
+    // Victims were pushed newest-first (tail pop), so pop in reverse to preserve original FIFO order.
+    while !preempted.is_empty() {
+        let opt: Option<SeqState> = try {
+            Option<SeqState>.Some(preempted.pop_linear()?)
+        } catch {
+            NotFound => Option<SeqState>.None
+        }
+        if move opt is .Some(s) {
+            merged.push_linear(move s)
+        }
+    }
+    std.Vec.drain_with(move preempted, { move s => seq_drop(move s, mut alloc, model) })
+    std.Vec.drain_with(move old, { move s => merged.push_linear(move s) })
+    let empty = std.mem.replace(mut waiting, move merged)
+    std.Vec.drain_with(move empty, { move s => seq_drop(move s, mut alloc, model) })
+}
+
+priv fn alloc_blocks_for_seq(
+    mut s: SeqState,
+    target_tokens: u64,
+    mut alloc: kv.BlockAllocator,
+) -> bool {
+    let want = alloc.blocks_for_tokens(target_tokens)
+    let have = s.blocks.len()
+    if want <= have {
+        return true
+    }
+    let need = want - have
+    match alloc.alloc_n(need) {
+        .Some(extra) => {
+            std.Vec.drain_with(move extra, { move blk => s.blocks.push_linear(move blk) })
+            true
+        }
+        .None => false
+    }
+}
+
+/// Runs one scheduler + backend execution step over `waiting` and `running`.
+/// Returns `true` if at least one event was emitted (caller should wake listeners).
+pub fn step_once(
+    model: core.LoadedModel,
+    mut alloc: kv.BlockAllocator,
+    cfg: EngineConfig,
+    mut waiting: Vec<SeqState>,
+    mut running: Vec<SeqState>,
+    mut batch: core.StepBatch,
+    mut out_tokens: Vec<u32>,
+) -> bool needs { core.ModelRunner } {
+    let any_sent = false
+    let max_seq = model.meta.config.max_seq_len.to_u64()
+    let max_kv_cap = alloc.total_blocks.to_u64() * alloc.block_size.to_u64()
+    let effective_max_seq = std.num.min(max_seq, max_kv_cap)
+
+    filter_cancelled(mut running, mut alloc, model)
+    filter_cancelled(mut waiting, mut alloc, model)
+
+    let token_budget = cfg.max_num_batched_tokens.to_u64()
+    let scheduled = Vec.new_linear<SeqState>()
+    let preempted = Vec.new_linear<SeqState>()
+
+    // 1. Schedule existing running sequences (oldest first). If physical KV blocks run out,
+    //    preempt the newest running sequence from the tail to free blocks for older sequences.
+    let kept_run = Vec.new_linear<SeqState>()
+    let idx = 0u64
+    while idx < running.len() {
+        if token_budget == 0u64 {
+            break
+        }
+        let pending = running[idx].all_tokens.len() - running[idx].num_computed.to_u64()
+        if pending == 0u64 {
+            idx = idx + 1u64
+            continue
+        }
+        let take = std.num.min(pending, token_budget)
+        let target = running[idx].num_computed.to_u64() + take
+
+        let ok = alloc_blocks_for_seq(mut running[idx], target, mut alloc)
+        while !ok && running.len() > idx + 1u64 {
+            // Preempt the newest running sequence from the tail.
+            let victim_opt: Option<SeqState> = try {
+                Option<SeqState>.Some(running.pop_linear()?)
+            } catch {
+                NotFound => Option<SeqState>.None
+            }
+            if move victim_opt is .Some(victim) {
+                let v_blocks = std.mem.replace(mut victim.blocks, Vec.new_linear<kv.BlockLease>())
+                alloc.free_all(move v_blocks)
+                victim.num_computed = 0u32
+                victim.step_tokens = 0u32
+                victim.needs_sample = false
+                preempted.push_linear(move victim)
+                ok = alloc_blocks_for_seq(mut running[idx], target, mut alloc)
+            } else {
+                break
+            }
+        }
+
+        if ok {
+            running[idx].step_tokens = take.to_u32()
+            running[idx].needs_sample = (target == running[idx].all_tokens.len())
+            token_budget = token_budget - take
+            idx = idx + 1u64
+        } else {
+            // Even with all newer sequences preempted, this sequence cannot fit alongside earlier scheduled ones.
+            // Preempt this sequence itself so earlier sequences can finish and free blocks.
+            let victim_opt: Option<SeqState> = try {
+                Option<SeqState>.Some(running.pop_linear()?)
+            } catch {
+                NotFound => Option<SeqState>.None
+            }
+            if move victim_opt is .Some(victim) {
+                let v_blocks = std.mem.replace(mut victim.blocks, Vec.new_linear<kv.BlockLease>())
+                alloc.free_all(move v_blocks)
+                victim.num_computed = 0u32
+                victim.step_tokens = 0u32
+                victim.needs_sample = false
+                preempted.push_linear(move victim)
+            }
+            break
+        }
+    }
+
+    // Split `running[0..idx]` into `scheduled`, keeping any unscheduled tail in `kept_run`.
+    let old_run = std.mem.replace(mut running, Vec.new_linear<SeqState>())
+    let r_pos = 0u64
+    std.Vec.drain_with(move old_run, { move s =>
+        let cur = r_pos
+        r_pos = r_pos + 1u64
+        if cur < idx {
+            if s.step_tokens == 0u32 {
+                seq_done_and_drop(move s, .Length, mut alloc, model)
+                any_sent = true
+            } else {
+                scheduled.push_linear(move s)
+            }
+        } else {
+            kept_run.push_linear(move s)
+        }
+    })
+    let empty = std.mem.replace(mut running, move kept_run)
+    std.Vec.drain_with(move empty, { move s => seq_drop(move s, mut alloc, model) })
+
+    prepend_waiting(mut waiting, move preempted, mut alloc, model)
+
+    // 2. Admit waiting sequences (Chunked Prefill) up to max_num_seqs & remaining token budget.
+    let old_wait = std.mem.replace(mut waiting, Vec.new_linear<SeqState>())
+    let remain_wait = Vec.new_linear<SeqState>()
+    let admit_blocked = false
+    std.Vec.drain_with(move old_wait, { move s =>
+        if admit_blocked {
+            remain_wait.push_linear(move s)
+            return
+        }
+        let prompt_len = s.all_tokens.len()
+        if prompt_len == 0u64 || prompt_len > effective_max_seq {
+            seq_fail_and_drop(move s, "prompt length $prompt_len exceeds capacity $effective_max_seq", mut alloc, model)
+            any_sent = true
+            return
+        }
+        if s.max_new_tokens == 0u32 {
+            seq_done_and_drop(move s, .Length, mut alloc, model)
+            any_sent = true
+            return
+        }
+        let active_count = scheduled.len() + running.len()
+        if active_count >= cfg.max_num_seqs.to_u64() || token_budget == 0u64 {
+            admit_blocked = true
+            remain_wait.push_linear(move s)
+            return
+        }
+        let take = std.num.min(prompt_len, token_budget)
+        if alloc_blocks_for_seq(mut s, take, mut alloc) {
+            s.step_tokens = take.to_u32()
+            s.needs_sample = (take == prompt_len)
+            token_budget = token_budget - take
+            scheduled.push_linear(move s)
+        } else {
+            admit_blocked = true
+            remain_wait.push_linear(move s)
+        }
+    })
+    let empty_w = std.mem.replace(mut waiting, move remain_wait)
+    std.Vec.drain_with(move empty_w, { move s => seq_drop(move s, mut alloc, model) })
+
+    if scheduled.is_empty() {
+        std.Vec.drain_with(move scheduled, { move s => seq_drop(move s, mut alloc, model) })
+        return any_sent
+    }
+
+    // 3. Build flat StepBatch metadata for a single coarse-grained backend execute_step call.
+    batch.clear()
+    let max_blocks = 0u64
+    for i in 0u64..scheduled.len() {
+        if scheduled[i].blocks.len() > max_blocks {
+            max_blocks = scheduled[i].blocks.len()
+        }
+    }
+    batch.max_blocks_per_seq = max_blocks.to_u32()
+    batch.query_starts.push(0u32)
+
+    let bs = alloc.block_size
+    for i in 0u64..scheduled.len() {
+        let start = scheduled[i].num_computed.to_u64()
+        let count = scheduled[i].step_tokens.to_u64()
+        for k in 0u64..count {
+            let pos = start + k
+            batch.token_ids.push(scheduled[i].all_tokens[pos])
+            batch.positions.push(pos.to_u32())
+            batch.slot_mapping.push(kv.slot_for_pos(scheduled[i].blocks.view_of(), bs, pos.to_u32()))
+        }
+        let q_end = batch.token_ids.len().to_u32()
+        batch.query_starts.push(q_end)
+        batch.context_lens.push((start + count).to_u32())
+
+        let n_blk = scheduled[i].blocks.len()
+        for b in 0u64..max_blocks {
+            if b < n_blk {
+                batch.block_tables.push(scheduled[i].blocks[b].id().to_i32())
+            } else {
+                batch.block_tables.push(-1i32)
+            }
+        }
+
+        if scheduled[i].needs_sample {
+            batch.sample_token_indices.push(q_end - 1u32)
+            batch.sample_seq_ids.push(scheduled[i].seq_id)
+            batch.sampling.push(scheduled[i].sampling)
+        }
+    }
+
+    let num_samples = batch.sample_token_indices.len()
+    out_tokens.clear()
+    for _ in 0u64..num_samples {
+        out_tokens.push(0u32)
+    }
+
+    // 4. Execute single coarse-grained GPU step for the whole batch.
+    let step_err: Option<str> = try {
+        model.execute_step(batch, mut out_tokens.items.slice_mut(0u64, num_samples))?
+        Option<str>.None
+    } catch {
+        e => Option<str>.Some("$e")
+    }
+
+    if step_err is .Some(err_msg) {
+        std.Vec.drain_with(move scheduled, { move s =>
+            seq_fail_and_drop(move s, err_msg.clone(), mut alloc, model)
+        })
+        return true
+    }
+
+    // 5. Commit step outputs, emit tokens, retire finished sequences, keep active ones in `running`.
+    let sample_idx = 0u64
+    let next_run = Vec.new_linear<SeqState>()
+    std.Vec.drain_with(move scheduled, { move s =>
+        s.num_computed = s.num_computed + s.step_tokens
+        if !s.needs_sample {
+            // Still mid-chunked-prefill; continue next step.
+            next_run.push_linear(move s)
+            return
+        }
+        let next_tok = out_tokens[sample_idx]
+        sample_idx = sample_idx + 1u64
+        s.generated_count = s.generated_count + 1u32
+        s.all_tokens.push(next_tok)
+
+        if model.meta.is_eos(next_tok) {
+            seq_done_and_drop(move s, .Stop, mut alloc, model)
+            any_sent = true
+            return
+        }
+
+        if !try_send_event(s.tx, TokenEvent.Token { id: next_tok }) {
+            // Consumer closed or backpressured beyond buffer: evict cleanly without blocking peers.
+            seq_drop(move s, mut alloc, model)
+            return
+        }
+        any_sent = true
+
+        if s.generated_count >= s.max_new_tokens || s.num_computed.to_u64() >= effective_max_seq {
+            seq_done_and_drop(move s, .Length, mut alloc, model)
+            return
+        }
+        next_run.push_linear(move s)
+    })
+
+    // Append any unscheduled `running` tail behind `next_run`.
+    let old_tail = std.mem.replace(mut running, Vec.new_linear<SeqState>())
+    std.Vec.drain_with(move old_tail, { move s => next_run.push_linear(move s) })
+    let empty_r = std.mem.replace(mut running, move next_run)
+    std.Vec.drain_with(move empty_r, { move s => seq_drop(move s, mut alloc, model) })
+
+    any_sent
+}
+
+/// Dedicated single-owner Engine Actor running continuous batching + Paged KV until `cmd_rx` closes.
+pub fn run_engine_actor(
+    move model: core.LoadedModel,
+    move cmd_rx: std.sync.Channel<EngineRequest>,
+    cfg: EngineConfig,
+) needs { core.ModelRunner, EngineNotifier } {
+    let alloc = kv.BlockAllocator.new(model.num_kv_blocks, model.block_size)
+    let waiting = Vec.new_linear<SeqState>()
+    let running = Vec.new_linear<SeqState>()
+    let batch = core.StepBatch.new()
+    let out_tokens: Vec<u32> = []
+    let next_seq_id = 1u64
+
+    defer core.LoadedModel.close(move model)
+    defer std.sync.Channel.close_drain(move cmd_rx, { move req => EngineRequest.drop_unused(move req) })
+
+    while true {
+        let need_block = waiting.is_empty() && running.is_empty()
+        let keep_going = drain_new_requests(cmd_rx, mut waiting, mut next_seq_id, need_block)
+        if !keep_going && waiting.is_empty() && running.is_empty() {
+            break
+        }
+        let woke = step_once(model, mut alloc, cfg, mut waiting, mut running, mut batch, mut out_tokens)
+        if woke {
+            EngineNotifier.wake()
+        }
+    }
+
+    // Drain any remaining linear sequences cleanly on shutdown.
+    std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+    std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+}

@@ -1,0 +1,89 @@
+namespace kv
+
+/// Linear physical KV block lease. Must be explicitly returned to `BlockAllocator.free`
+/// so no sequence finish, cancellation, or preemption path can leak KV memory.
+pub linear struct BlockLease {
+    priv block_id: u32
+}
+
+pub fn BlockLease.id(b: BlockLease) -> u32 {
+    b.block_id
+}
+
+pub struct BlockAllocator {
+    priv free_list: Vec<u32>
+    pub total_blocks: u32
+    pub block_size: u32
+}
+
+pub fn BlockAllocator.new(total_blocks: u32, block_size: u32) -> BlockAllocator {
+    let free_list: Vec<u32> = Vec.with_capacity(total_blocks.to_u64())
+    // Push in reverse so pop() yields ascending block IDs 0, 1, 2, ...
+    let i = total_blocks
+    while i > 0u32 {
+        i = i - 1u32
+        free_list.push(i)
+    }
+    BlockAllocator { free_list, total_blocks, block_size }
+}
+
+pub fn BlockAllocator.num_free(a: BlockAllocator) -> u64 {
+    a.free_list.len()
+}
+
+pub fn BlockAllocator.blocks_for_tokens(a: BlockAllocator, num_tokens: u64) -> u64 {
+    if num_tokens == 0u64 {
+        return 0u64
+    }
+    let bs = a.block_size.to_u64()
+    (num_tokens + bs - 1u64) / bs
+}
+
+pub fn BlockAllocator.alloc(mut a: BlockAllocator) -> Option<BlockLease> {
+    try {
+        let id = a.free_list.pop()?
+        Option<BlockLease>.Some(BlockLease { block_id: id })
+    } catch {
+        NotFound => Option<BlockLease>.None
+    }
+}
+
+/// Allocates `count` blocks atomically; returns `.None` without consuming blocks if insufficient.
+pub fn BlockAllocator.alloc_n(mut a: BlockAllocator, count: u64) -> Option<Vec<BlockLease>> {
+    if a.free_list.len() < count {
+        return Option<Vec<BlockLease>>.None
+    }
+    let out = Vec.new_linear<BlockLease>()
+    for _ in 0u64..count {
+        match a.alloc() {
+            .Some(lease) => out.push_linear(move lease)
+            .None => {
+                a.free_all(move out)
+                return Option<Vec<BlockLease>>.None
+            }
+        }
+    }
+    Option<Vec<BlockLease>>.Some(move out)
+}
+
+pub fn BlockAllocator.free(mut a: BlockAllocator, move lease: BlockLease) {
+    let BlockLease { block_id } = move lease
+    a.free_list.push(block_id)
+}
+
+pub fn BlockAllocator.free_all(mut a: BlockAllocator, move leases: Vec<BlockLease>) {
+    std.Vec.drain_with(move leases, { move lease =>
+        let BlockLease { block_id } = move lease
+        a.free_list.push(block_id)
+    })
+}
+
+/// Computes the physical KV slot index `block_id * block_size + offset_in_block` for `pos`.
+pub fn slot_for_pos(blocks: [BlockLease], block_size: u32, pos: u32) -> i32 {
+    let bs = block_size.to_u64()
+    let p = pos.to_u64()
+    let blk_idx = p / bs
+    let blk_off = p % bs
+    let phys_id = blocks[blk_idx].id().to_u64()
+    (phys_id * bs + blk_off).to_i32()
+}

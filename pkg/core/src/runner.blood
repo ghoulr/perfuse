@@ -1,20 +1,81 @@
 namespace core
 
+pub struct StepBatch {
+    pub token_ids: Vec<u32>
+    pub positions: Vec<u32>
+    pub slot_mapping: Vec<i32>
+    pub query_starts: Vec<u32>
+    pub context_lens: Vec<u32>
+    pub block_tables: Vec<i32>
+    pub max_blocks_per_seq: u32
+    pub sample_token_indices: Vec<u32>
+    pub sample_seq_ids: Vec<u64>
+    pub sampling: Vec<SamplingParams>
+}
+
+pub fn StepBatch.new() -> StepBatch {
+    StepBatch {
+        token_ids: [],
+        positions: [],
+        slot_mapping: [],
+        query_starts: [],
+        context_lens: [],
+        block_tables: [],
+        max_blocks_per_seq: 0u32,
+        sample_token_indices: [],
+        sample_seq_ids: [],
+        sampling: [],
+    }
+}
+
+pub fn StepBatch.clear(mut b: StepBatch) {
+    b.token_ids.clear()
+    b.positions.clear()
+    b.slot_mapping.clear()
+    b.query_starts.clear()
+    b.context_lens.clear()
+    b.block_tables.clear()
+    b.max_blocks_per_seq = 0u32
+    b.sample_token_indices.clear()
+    b.sample_seq_ids.clear()
+    b.sampling.clear()
+}
+
 pub service ModelRunner {
     fn init_model(cfg: ModelConfig) -> u64 fails { EngineError }
     fn load_weight(handle: u64, name: [u8], dtype: DType, shape: [i64], data: [u8]) fails { EngineError }
-    fn finalize_model(handle: u64) fails { EngineError }
-    fn reset_kv(handle: u64) fails { EngineError }
-    fn step(handle: u64, token_ids: [u32], pos_offset: u32, sampling: SamplingParams) -> u32 fails { EngineError }
+    fn finalize_model(handle: u64, num_kv_blocks: u32, block_size: u32) fails { EngineError }
+    fn execute_step(handle: u64, batch: StepBatch, mut out_tokens: [u32]) fails { EngineError }
+    fn release_seq(handle: u64, seq_id: u64)
     fn destroy_model(handle: u64)
 }
 
 pub linear struct LoadedModel {
     priv handle: u64
     pub meta: ModelMeta
+    pub num_kv_blocks: u32
+    pub block_size: u32
 }
 
-pub fn LoadedModel.from_dir(model_dir: str, max_seq_len: u32, use_cuda: bool) -> LoadedModel needs { std.sys.Fs, ModelRunner } fails { EngineError } {
+pub fn LoadedModel.from_handle(
+    handle: u64,
+    move meta: ModelMeta,
+    num_kv_blocks: u32,
+    block_size: u32,
+) -> LoadedModel {
+    LoadedModel { handle, meta, num_kv_blocks, block_size }
+}
+
+pub fn LoadedModel.from_dir(
+    model_dir: str,
+    max_seq_len: u32,
+    use_cuda: bool,
+    num_kv_blocks: u32 = 256u32,
+    block_size: u32 = 16u32,
+) -> LoadedModel needs { std.sys.Fs, ModelRunner } fails { EngineError } {
+    if num_kv_blocks == 0u32 || block_size == 0u32 {
+        fail EngineError.InvalidConfig { msg: "num_kv_blocks and block_size must be > 0" }
+    }
     let config_path = std.path.join(model_dir, "config.json")
     let gen_config_path = std.path.join(model_dir, "generation_config.json")
     let weights_path = std.path.join(model_dir, "model.safetensors")
@@ -33,21 +94,8 @@ pub fn LoadedModel.from_dir(model_dir: str, max_seq_len: u32, use_cuda: bool) ->
         ModelRunner.load_weight(handle, name_bytes, entry.dtype, entry.shape.view_of(), data)?
     }
 
-    ModelRunner.finalize_model(handle)?
-    LoadedModel { handle, meta }
-}
-
-pub fn LoadedModel.reset_kv(m: LoadedModel) needs { ModelRunner } fails { EngineError } {
-    ModelRunner.reset_kv(m.handle)?
-}
-
-pub fn LoadedModel.step(
-    m: LoadedModel,
-    token_ids: [u32],
-    pos_offset: u32,
-    sampling: SamplingParams,
-) -> u32 needs { ModelRunner } fails { EngineError } {
-    ModelRunner.step(m.handle, token_ids, pos_offset, sampling)?
+    ModelRunner.finalize_model(handle, num_kv_blocks, block_size)?
+    LoadedModel { handle, meta, num_kv_blocks, block_size }
 }
 
 /// Validates prompt fits within max_seq_len before any prefill work begins.
@@ -62,11 +110,24 @@ pub fn LoadedModel.validate_prompt(m: LoadedModel, prompt_ids: [u32]) fails { En
     }
 }
 
+pub fn LoadedModel.execute_step(
+    m: LoadedModel,
+    batch: StepBatch,
+    mut out_tokens: [u32],
+) needs { ModelRunner } fails { EngineError } {
+    ModelRunner.execute_step(m.handle, batch, mut out_tokens)?
+}
+
+pub fn LoadedModel.release_seq(m: LoadedModel, seq_id: u64) needs { ModelRunner } {
+    ModelRunner.release_seq(m.handle, seq_id)
+}
+
 pub struct GenerateResult {
     pub tokens: Vec<u32>
     pub finish_reason: FinishReason
 }
 
+/// Convenience single-sequence runner built directly on top of `execute_step` + contiguous blocks.
 pub fn LoadedModel.generate(
     m: LoadedModel,
     prompt_ids: [u32],
@@ -78,34 +139,82 @@ pub fn LoadedModel.generate(
         return GenerateResult { tokens: [], finish_reason: .Length }
     }
 
-    let max_seq = m.meta.config.max_seq_len.to_u64()
-    let avail = max_seq - prompt_ids.len() + 1u64
+    let bs = m.block_size.to_u64()
+    let max_kv_tokens = m.num_kv_blocks.to_u64() * bs
+    let effective_max_seq = std.num.min(m.meta.config.max_seq_len.to_u64(), max_kv_tokens)
+    if prompt_ids.len() > effective_max_seq {
+        fail EngineError.InvalidConfig {
+            msg: "prompt length ${prompt_ids.len()} exceeds KV cache capacity $effective_max_seq"
+        }
+    }
+
+    let avail = effective_max_seq - prompt_ids.len() + 1u64
     let limit = std.num.min(max_new_tokens.to_u64(), avail)
+    let seq_id = 1u64
+    defer m.release_seq(seq_id)
 
-    m.reset_kv()?
-
+    let batch = StepBatch.new()
+    let out_buf: Vec<u32> = [0u32]
     let generated: Vec<u32> = Vec.with_capacity(limit)
-    let next_tok = m.step(prompt_ids, 0u32, sampling)?
-    generated.push(next_tok)
 
+    // Prefill step
+    let p_len = prompt_ids.len()
+    let p_blocks = (p_len + bs - 1u64) / bs
+    for i in 0u64..p_len {
+        batch.token_ids.push(prompt_ids[i])
+        batch.positions.push(i.to_u32())
+        batch.slot_mapping.push(i.to_i32())
+    }
+    batch.query_starts.push(0u32)
+    batch.query_starts.push(p_len.to_u32())
+    batch.context_lens.push(p_len.to_u32())
+    batch.max_blocks_per_seq = p_blocks.to_u32()
+    for b in 0u64..p_blocks {
+        batch.block_tables.push(b.to_i32())
+    }
+    batch.sample_token_indices.push((p_len - 1u64).to_u32())
+    batch.sample_seq_ids.push(seq_id)
+    batch.sampling.push(sampling)
+
+    m.execute_step(batch, mut out_buf.items.slice_mut(0u64, 1u64))?
+    let next_tok = out_buf[0]
+    generated.push(next_tok)
     if m.meta.is_eos(next_tok) {
         return GenerateResult { tokens: generated, finish_reason: .Stop }
     }
 
-    let pos = prompt_ids.len()
-    let one: Vec<u32> = [next_tok]
+    // Decode loop
+    let pos = p_len
     for _ in 1u64..limit {
-        if pos >= max_seq {
+        if pos >= effective_max_seq {
             return GenerateResult { tokens: generated, finish_reason: .Length }
         }
-        one[0] = next_tok
-        next_tok = m.step(one.view_of(), pos.to_u32(), sampling)?
+        batch.clear()
+        let ctx_len = pos + 1u64
+        let n_blocks = (ctx_len + bs - 1u64) / bs
+        batch.token_ids.push(next_tok)
+        batch.positions.push(pos.to_u32())
+        batch.slot_mapping.push(pos.to_i32())
+        batch.query_starts.push(0u32)
+        batch.query_starts.push(1u32)
+        batch.context_lens.push(ctx_len.to_u32())
+        batch.max_blocks_per_seq = n_blocks.to_u32()
+        for b in 0u64..n_blocks {
+            batch.block_tables.push(b.to_i32())
+        }
+        batch.sample_token_indices.push(0u32)
+        batch.sample_seq_ids.push(seq_id)
+        batch.sampling.push(sampling)
+
+        m.execute_step(batch, mut out_buf.items.slice_mut(0u64, 1u64))?
+        next_tok = out_buf[0]
         generated.push(next_tok)
         pos = pos + 1u64
         if m.meta.is_eos(next_tok) {
             return GenerateResult { tokens: generated, finish_reason: .Stop }
         }
     }
+
     GenerateResult { tokens: generated, finish_reason: .Length }
 }
 

@@ -6,6 +6,13 @@ pub struct ServerOptions {
     pub model_id: str = "qwen3-0.6b"
     pub max_queue: u64 = 64u64
     pub drain_ms: u64 = 5000u64
+    pub engine_cfg: engine.EngineConfig = engine.EngineConfig {}
+}
+
+priv layer HttpNotifier(handle: http.ServerHandle): engine.EngineNotifier {
+    fn wake() {
+        handle.wake()
+    }
 }
 
 priv linear struct FlightState {
@@ -24,7 +31,7 @@ priv linear struct FlightState {
     hold_buf: str
     full_text: str
     cancel: std.sync.Shared<std.sync.Atomic<bool>>
-    rx: std.sync.Channel<TokenEvent>
+    rx: std.sync.Channel<engine.TokenEvent>
 }
 
 priv fn flight_cancel_and_close(move f: FlightState) {
@@ -247,7 +254,8 @@ priv fn submit_generation(
     is_chat: bool,
     move stop: Vec<str>,
     max_seq_len: u32,
-    cmd_tx: std.sync.Sink<EngineRequest>,
+    max_queue: u64,
+    cmd_tx: std.sync.Sink<engine.EngineRequest>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
 ) -> http.Outcome needs { std.sys.Clock } {
     if prompt_ids.is_empty() {
@@ -255,8 +263,12 @@ priv fn submit_generation(
     }
     if prompt_ids.len() > max_seq_len.to_u64() {
         return http.Outcome.Reply(error_reply(ApiError.BadRequest {
-            msg: "prompt has ${prompt_ids.len()} tokens, exceeding max_seq_len $max_seq_len",
+            msg: "prompt has ${prompt_ids.len()} tokens, exceeding effective capacity $max_seq_len",
         }))
+    }
+    let in_flight = std.sync.Shared.with_mutex(flights, { st => st.items.len() })
+    if in_flight >= max_queue {
+        return http.Outcome.Reply(error_reply(ApiError.TooManyRequests { msg: "inference queue is full" }))
     }
 
     let max_stop_len = 0u64
@@ -266,30 +278,30 @@ priv fn submit_generation(
         }
     }
 
-    let ev_ch = std.sync.Channel.new<TokenEvent>(256u64)
+    let ev_ch = std.sync.Channel.new<engine.TokenEvent>(256u64)
     let ev_tx = ev_ch.sink()
     let cancel_a = std.sync.Shared.new_atomic<bool>(false)
     let cancel_b = cancel_a.share()
     let prompt_tokens = prompt_ids.len()
 
-    let eng_req = EngineRequest {
-        prompt_ids,
+    let eng_req = engine.EngineRequest.new(
+        move prompt_ids,
         max_new_tokens,
         sampling,
-        cancel: move cancel_b,
-        tx: move ev_tx,
-    }
+        move cancel_b,
+        move ev_tx,
+    )
 
     match cmd_tx.try_send(move eng_req) {
         .Ok(()) => ()
         .Err(.Full { item }) => {
-            EngineRequest.drop_unused(move item)
+            engine.EngineRequest.drop_unused(move item)
             std.sync.Shared.release_atomic(move cancel_a)
             std.sync.Channel.release(move ev_ch)
             return http.Outcome.Reply(error_reply(ApiError.TooManyRequests { msg: "inference queue is full" }))
         }
         .Err(.Closed { item }) => {
-            EngineRequest.drop_unused(move item)
+            engine.EngineRequest.drop_unused(move item)
             std.sync.Shared.release_atomic(move cancel_a)
             std.sync.Channel.release(move ev_ch)
             return http.Outcome.Reply(error_reply(ApiError.Internal { msg: "inference engine stopped" }))
@@ -353,8 +365,9 @@ priv layer OpenAiExchange(
     model_id: str,
     model_created: u64,
     max_seq_len: u32,
+    max_queue: u64,
     tok: tokenizer.Tokenizer,
-    cmd_tx: std.sync.Sink<EngineRequest>,
+    cmd_tx: std.sync.Sink<engine.EngineRequest>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
 ): http.Exchange needs { std.sys.Clock } {
 
@@ -407,6 +420,7 @@ priv layer OpenAiExchange(
                             true,
                             move chat_req.stop,
                             max_seq_len,
+                            max_queue,
                             cmd_tx,
                             flights,
                         )
@@ -438,6 +452,7 @@ priv layer OpenAiExchange(
                             false,
                             move cmpl_req.stop,
                             max_seq_len,
+                            max_queue,
                             cmd_tx,
                             flights,
                         )
@@ -510,11 +525,14 @@ pub fn serve_on_signals(
     let host_str = if opts.host_any { "0.0.0.0" } else { "127.0.0.1" }
     std.sys.Stdio.eprintln("perfuse-server: listening on http://${host_str}:${bound_port} (model=${opts.model_id}, max_seq_len=${model.meta.config.max_seq_len})")
 
-    let max_seq_len = model.meta.config.max_seq_len
-    let cmd_ch = std.sync.Channel.new<EngineRequest>(opts.max_queue)
+    let kv_cap = model.num_kv_blocks.to_u64() * model.block_size.to_u64()
+    let effective_max_seq = std.num.min(model.meta.config.max_seq_len.to_u64(), kv_cap).to_u32()
+    let max_queue = opts.max_queue
+    let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(max_queue)
     let cmd_tx = cmd_ch.sink()
     defer std.sync.Sink.release(move cmd_tx)
     let wake_handle = handle.share()
+    defer http.ServerHandle.release(move wake_handle)
 
     let srv_ch = std.sync.Channel.new<http.BoundServer>(1u64)
     match srv_ch.try_send(move srv) {
@@ -573,7 +591,7 @@ pub fn serve_on_signals(
                             defer flights_store_drop(move flights)
 
                             provide {
-                                OpenAiExchange(model_id, model_created, max_seq_len, tok_copy, tx, flights),
+                                OpenAiExchange(model_id, model_created, effective_max_seq, max_queue, tok_copy, tx, flights),
                                 http.Ticker.None,
                                 http.SseHub.None,
                                 http.WorkerLane.None,
@@ -595,7 +613,9 @@ pub fn serve_on_signals(
             out_err
         }
         // Main thread owns LoadedModel + CUDA context until HTTP reactor exits and closes cmd_tx.
-        run_engine_actor(move model, move cmd_ch, move wake_handle)
+        provide { HttpNotifier(wake_handle) } {
+            engine.run_engine_actor(move model, move cmd_ch, opts.engine_cfg)
+        }
         match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_http) {
             .Ok(v) => v
             .Err { .. } => Option<str>.Some("http task cancelled")

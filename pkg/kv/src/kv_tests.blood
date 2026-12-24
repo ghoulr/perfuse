@@ -1,0 +1,33 @@
+namespace kv
+
+test "allocator allocates atomically and recovers all blocks" {
+    let alloc = BlockAllocator.new(4u32, 16u32)
+    assert alloc.num_free() == 4u64
+    assert alloc.blocks_for_tokens(0u64) == 0u64
+    assert alloc.blocks_for_tokens(1u64) == 1u64
+    assert alloc.blocks_for_tokens(16u64) == 1u64
+    assert alloc.blocks_for_tokens(17u64) == 2u64
+
+    let first = alloc.alloc_n(3u64)
+    let .Some(b1) = move first else { assert false; return }
+    assert alloc.num_free() == 1u64
+    assert b1[0].id() == 0u32
+    assert b1[1].id() == 1u32
+    assert b1[2].id() == 2u32
+
+    // Atomic failure: requesting 2 when only 1 is free leaves 1 free.
+    let too_many = alloc.alloc_n(2u64)
+    match move too_many {
+        .None => assert alloc.num_free() == 1u64
+        .Some(extra) => {
+            alloc.free_all(move extra)
+            assert false
+        }
+    }
+
+    assert slot_for_pos(b1.view_of(), 16u32, 0u32) == 0i32
+    assert slot_for_pos(b1.view_of(), 16u32, 17u32) == 17i32
+
+    alloc.free_all(move b1)
+    assert alloc.num_free() == 4u64
+}

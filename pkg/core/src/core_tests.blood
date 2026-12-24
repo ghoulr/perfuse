@@ -8,32 +8,25 @@ priv layer FakeRunner: ModelRunner {
         42u64
     }
 
-    fn load_weight(handle: u64, name: [u8], dtype: DType, shape: [i64], data: [u8]) fails { EngineError } {
-        let _ = (handle, name, dtype, shape, data)
-    }
+    fn load_weight(_h: u64, _name: [u8], _dtype: DType, _shape: [i64], _data: [u8]) fails { EngineError } {}
 
-    fn finalize_model(handle: u64) fails { EngineError } {
-        let _ = handle
-    }
+    fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { EngineError } {}
 
-    fn reset_kv(handle: u64) fails { EngineError } {
-        let _ = handle
-    }
-
-    fn step(handle: u64, token_ids: [u32], pos_offset: u32, sampling: SamplingParams) -> u32 fails { EngineError } {
-        let _ = (handle, sampling)
-        if pos_offset == 0u32 {
-            token_ids[token_ids.len() - 1u64] + 1u32
-        } else if pos_offset >= 5u32 {
-            999u32
-        } else {
-            token_ids[0] + 1u32
+    fn execute_step(_h: u64, batch: StepBatch, mut out_tokens: [u32]) fails { EngineError } {
+        for i in 0u64..batch.sample_token_indices.len() {
+            let tok_idx = batch.sample_token_indices[i].to_u64()
+            let pos = batch.positions[tok_idx]
+            if pos >= 5u32 {
+                out_tokens[i] = 999u32
+            } else {
+                out_tokens[i] = batch.token_ids[tok_idx] + 1u32
+            }
         }
     }
 
-    fn destroy_model(handle: u64) {
-        let _ = handle
-    }
+    fn release_seq(_h: u64, _seq_id: u64) {}
+
+    fn destroy_model(_h: u64) {}
 }
 
 test "generate stops at eos with linear cleanup" {
@@ -57,6 +50,8 @@ test "generate stops at eos with linear cleanup" {
         let model = LoadedModel {
             handle,
             meta: ModelMeta { config: cfg, eos_token_ids: [999u32, 998u32], bos_token_id: 1u32 },
+            num_kv_blocks: 8u32,
+            block_size: 16u32,
         }
         defer LoadedModel.close(move model)
 
@@ -92,6 +87,8 @@ test "generate stops cleanly at max_seq_len without error" {
         let model = LoadedModel {
             handle,
             meta: ModelMeta { config: cfg, eos_token_ids: [999u32], bos_token_id: 1u32 },
+            num_kv_blocks: 4u32,
+            block_size: 16u32,
         }
         defer LoadedModel.close(move model)
 

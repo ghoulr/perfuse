@@ -150,29 +150,72 @@ priv fn run_stream_prompt(
         return
     }
 
-    let max_seq = model.meta.config.max_seq_len.to_u64()
+    let bs = model.block_size.to_u64()
+    let max_kv_tokens = model.num_kv_blocks.to_u64() * bs
+    let max_seq = std.num.min(model.meta.config.max_seq_len.to_u64(), max_kv_tokens)
+    if prompt_ids.len() > max_seq {
+        fail core.EngineError.InvalidConfig { msg: "prompt length ${prompt_ids.len()} exceeds KV capacity $max_seq" }
+    }
     let avail = max_seq - prompt_ids.len() + 1u64
     let limit = std.num.min(max_new_tokens.to_u64(), avail)
 
     let sampling = core.SamplingParams.greedy()
     let t_start = std.perf.now_ns()
-    model.reset_kv()?
+    let seq_id = 1u64
+    defer model.release_seq(seq_id)
+
+    let batch = core.StepBatch.new()
+    let out_buf: Vec<u32> = [0u32]
+    let p_len = prompt_ids.len()
+    let p_blocks = (p_len + bs - 1u64) / bs
+    for i in 0u64..p_len {
+        batch.token_ids.push(prompt_ids[i])
+        batch.positions.push(i.to_u32())
+        batch.slot_mapping.push(i.to_i32())
+    }
+    batch.query_starts.push(0u32)
+    batch.query_starts.push(p_len.to_u32())
+    batch.context_lens.push(p_len.to_u32())
+    batch.max_blocks_per_seq = p_blocks.to_u32()
+    for b in 0u64..p_blocks {
+        batch.block_tables.push(b.to_i32())
+    }
+    batch.sample_token_indices.push((p_len - 1u64).to_u32())
+    batch.sample_seq_ids.push(seq_id)
+    batch.sampling.push(sampling)
 
     let decoder = tokenizer.StreamDecoder.new(true)
-    let next_tok = model.step(prompt_ids, 0u32, sampling)?
+    model.execute_step(batch, mut out_buf.items.slice_mut(0u64, 1u64))?
+    let next_tok = out_buf[0]
     let ttft_ms = (std.perf.now_ns() - t_start) / 1000000u64
 
     let count = 1u64
     if !model.meta.is_eos(next_tok) {
         write_stdout(decoder.push(tok, next_tok))?
-        let pos = prompt_ids.len()
-        let one: Vec<u32> = [next_tok]
+        let pos = p_len
         for _ in 1u64..limit {
             if pos >= max_seq {
                 break
             }
-            one[0] = next_tok
-            next_tok = model.step(one.view_of(), pos.to_u32(), sampling)?
+            batch.clear()
+            let ctx_len = pos + 1u64
+            let n_blocks = (ctx_len + bs - 1u64) / bs
+            batch.token_ids.push(next_tok)
+            batch.positions.push(pos.to_u32())
+            batch.slot_mapping.push(pos.to_i32())
+            batch.query_starts.push(0u32)
+            batch.query_starts.push(1u32)
+            batch.context_lens.push(ctx_len.to_u32())
+            batch.max_blocks_per_seq = n_blocks.to_u32()
+            for b in 0u64..n_blocks {
+                batch.block_tables.push(b.to_i32())
+            }
+            batch.sample_token_indices.push(0u32)
+            batch.sample_seq_ids.push(seq_id)
+            batch.sampling.push(sampling)
+
+            model.execute_step(batch, mut out_buf.items.slice_mut(0u64, 1u64))?
+            next_tok = out_buf[0]
             count = count + 1u64
             pos = pos + 1u64
             if model.meta.is_eos(next_tok) {
@@ -213,7 +256,8 @@ pub fn main() -> u8 {
                     let tok_ms = (std.perf.now_ns() - t0) / 1000000u64
 
                     let t1 = std.perf.now_ns()
-                    let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda)?
+                    let num_blocks = ((cfg.max_seq_len.to_u64() + 15u64) / 16u64).to_u32()
+                    let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda, num_blocks, 16u32)?
                     defer core.LoadedModel.close(move model)
                     let model_ms = (std.perf.now_ns() - t1) / 1000000u64
                     std.sys.Stdio.eprintln("perfuse: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, cuda=${cfg.use_cuda})")
@@ -229,7 +273,8 @@ pub fn main() -> u8 {
                 }
                 .TokenIds { ids } => {
                     let t0 = std.perf.now_ns()
-                    let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda)?
+                    let num_blocks = ((cfg.max_seq_len.to_u64() + 15u64) / 16u64).to_u32()
+                    let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda, num_blocks, 16u32)?
                     defer core.LoadedModel.close(move model)
                     let model_ms = (std.perf.now_ns() - t0) / 1000000u64
                     std.sys.Stdio.eprintln("perfuse: loaded model in ${model_ms}ms (cuda=${cfg.use_cuda})")

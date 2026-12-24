@@ -4,6 +4,7 @@ Package {
     entry: "server.main"
     deps: [
         Dep { name: "core" }
+        Dep { name: "engine" }
         Dep { name: "tokenizer" }
         Dep { name: "api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "backend_torch", allow_ffi: true }
