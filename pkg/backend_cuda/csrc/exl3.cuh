@@ -597,6 +597,8 @@ void dispatch_small_rows(cudaStream_t stream, const Matrix& m, int rows, int inp
     }
 }
 
+#include "exl3_prefill.cuh"
+
 template<class Output>
 void project(cudaStream_t stream, const Matrix& m, int total, int inputs, int stride, const fp16* x,
              Output* y, fp16* transformed, float* partial, bool residual, const Matrix* gate = nullptr) {
@@ -608,6 +610,12 @@ void project(cudaStream_t stream, const Matrix& m, int total, int inputs, int st
         } else {
             dispatch_small_rows<false>(stream, m, total, inputs, stride, x, y, partial, residual);
         }
+        return;
+    }
+    if (!gate && m.parts() == 1 && m.codebook == 2 && m.rate2 == 10 &&
+        total > 32 && inputs > 0 && m.outputs > 0 &&
+        (inputs & 127) == 0 && (m.outputs & 127) == 0) {
+        prefill::project_prefill_10_2(stream, m, total, inputs, stride, x, y, transformed, partial, residual);
         return;
     }
     const Matrix& first = gate ? *gate : m;
