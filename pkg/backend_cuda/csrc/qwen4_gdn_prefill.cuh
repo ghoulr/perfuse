@@ -954,6 +954,55 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
 // 3. Scratchpad & Host Launch Helpers
 // ============================================================================
 
+struct ScratchView {
+    ChunkMeta* chunk_meta = nullptr;       // [max_chunks]
+    int32_t* seq_chunk_starts = nullptr;   // [num_seqs + 1]
+    fp16* q_norm = nullptr;                // [T, NK, 128]
+    fp16* k_norm = nullptr;                // [T, NK, 128]
+    float* g_cum_win = nullptr;            // [win_chunks, NV, 64]
+    fp16* l_win = nullptr;                 // [win_chunks, NV, 64, 64]
+    fp16* w_win = nullptr;                 // [win_chunks, NV, 64, 128]
+    fp16* u_win = nullptr;                 // [win_chunks, NV, 64, 128]
+
+    static constexpr size_t align256(size_t n) {
+        return (n + 255) & ~static_cast<size_t>(255);
+    }
+
+    static ScratchView bind(void* base, size_t T, size_t num_seqs, size_t NK, size_t NV,
+                            size_t* out_bytes = nullptr) {
+        ScratchView v;
+        if (T < static_cast<size_t>(PREFILL_THRESHOLD)) {
+            if (out_bytes) *out_bytes = 0;
+            return v;
+        }
+        const size_t max_chunks = max_chunk_count(T, num_seqs);
+        const size_t win_chunks = std::min<size_t>(max_chunks, static_cast<size_t>(CHUNK_WINDOW));
+        uint8_t* p = static_cast<uint8_t*>(base);
+        size_t off = 0;
+        auto take = [&](size_t bytes) -> void* {
+            const size_t pos = align256(off);
+            off = pos + bytes;
+            return p ? (p + pos) : nullptr;
+        };
+        v.chunk_meta = static_cast<ChunkMeta*>(take(max_chunks * sizeof(ChunkMeta)));
+        v.seq_chunk_starts = static_cast<int32_t*>(take((std::max<size_t>(num_seqs, 1) + 1) * sizeof(int32_t)));
+        v.q_norm = static_cast<fp16*>(take(T * NK * HEAD_DIM * sizeof(fp16)));
+        v.k_norm = static_cast<fp16*>(take(T * NK * HEAD_DIM * sizeof(fp16)));
+        v.g_cum_win = static_cast<float*>(take(win_chunks * NV * CHUNK_SIZE * sizeof(float)));
+        v.l_win = static_cast<fp16*>(take(win_chunks * NV * CHUNK_SIZE * CHUNK_SIZE * sizeof(fp16)));
+        v.w_win = static_cast<fp16*>(take(win_chunks * NV * CHUNK_SIZE * HEAD_DIM * sizeof(fp16)));
+        v.u_win = static_cast<fp16*>(take(win_chunks * NV * CHUNK_SIZE * HEAD_DIM * sizeof(fp16)));
+        if (out_bytes) *out_bytes = align256(off);
+        return v;
+    }
+
+    static size_t scratch_bytes(size_t T, size_t num_seqs, size_t NK, size_t NV) {
+        size_t bytes = 0;
+        (void)bind(nullptr, T, num_seqs, NK, NV, &bytes);
+        return bytes;
+    }
+};
+
 template<typename BufT>
 struct Scratch {
     BufT chunk_meta;       // [max_chunks] ChunkMeta
@@ -979,6 +1028,19 @@ struct Scratch {
         moved |= w_win.ensure(win_chunks * NV * CHUNK_SIZE * HEAD_DIM * sizeof(fp16));
         moved |= u_win.ensure(win_chunks * NV * CHUNK_SIZE * HEAD_DIM * sizeof(fp16));
         return moved;
+    }
+
+    ScratchView view() const {
+        ScratchView v;
+        v.chunk_meta = chunk_meta.template as<ChunkMeta>();
+        v.seq_chunk_starts = seq_chunk_starts.template as<int32_t>();
+        v.q_norm = q_norm.template as<fp16>();
+        v.k_norm = k_norm.template as<fp16>();
+        v.g_cum_win = g_cum_win.template as<float>();
+        v.l_win = l_win.template as<fp16>();
+        v.w_win = w_win.template as<fp16>();
+        v.u_win = u_win.template as<fp16>();
+        return v;
     }
 };
 
@@ -1007,10 +1069,9 @@ inline cudaError_t launch_conv1d_silu(
     return cudaGetLastError();
 }
 
-template<typename BufT>
 inline cudaError_t launch_chunk_scan_d128(
     cudaStream_t stream,
-    Scratch<BufT>& scratch,
+    const ScratchView& scratch,
     const fp16* qkv,
     const float* beta_buf,
     const float* g_buf,
@@ -1025,16 +1086,16 @@ inline cudaError_t launch_chunk_scan_d128(
 
     gdn_build_chunks_kernel<<<1, 1, 0, stream>>>(
         query_starts,
-        scratch.chunk_meta.template as<ChunkMeta>(),
-        scratch.seq_chunk_starts.template as<int32_t>(),
+        scratch.chunk_meta,
+        scratch.seq_chunk_starts,
         num_seqs, max_chunks);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return err;
 
     gdn_qk_norm_d128_fp16_kernel<<<dim3(T, NK), 64, 0, stream>>>(
         qkv,
-        scratch.q_norm.template as<fp16>(),
-        scratch.k_norm.template as<fp16>(),
+        scratch.q_norm,
+        scratch.k_norm,
         NK, NV);
     err = cudaGetLastError();
     if (err != cudaSuccess) return err;
@@ -1045,33 +1106,52 @@ inline cudaError_t launch_chunk_scan_d128(
 
         gdn_chunk_prep_d128_fp16_kernel<<<dim3(win, NV), 128, 0, stream>>>(
             qkv,
-            scratch.q_norm.template as<fp16>(),
-            scratch.k_norm.template as<fp16>(),
+            scratch.q_norm,
+            scratch.k_norm,
             beta_buf, g_buf,
-            scratch.chunk_meta.template as<ChunkMeta>(),
-            scratch.g_cum_win.template as<float>(),
-            scratch.l_win.template as<fp16>(),
-            scratch.w_win.template as<fp16>(),
-            scratch.u_win.template as<fp16>(),
+            scratch.chunk_meta,
+            scratch.g_cum_win,
+            scratch.l_win,
+            scratch.w_win,
+            scratch.u_win,
             c_begin, NK, NV);
         err = cudaGetLastError();
         if (err != cudaSuccess) return err;
 
         gdn_chunk_state_scan_fused_d128_v32_w8_kernel<<<dim3(num_seqs, NV, 4), 256, 0, stream>>>(
-            scratch.q_norm.template as<fp16>(),
-            scratch.k_norm.template as<fp16>(),
-            scratch.g_cum_win.template as<float>(),
-            scratch.l_win.template as<fp16>(),
-            scratch.w_win.template as<fp16>(),
-            scratch.u_win.template as<fp16>(),
+            scratch.q_norm,
+            scratch.k_norm,
+            scratch.g_cum_win,
+            scratch.l_win,
+            scratch.w_win,
+            scratch.u_win,
             state_pool, core_out,
-            scratch.chunk_meta.template as<ChunkMeta>(),
-            scratch.seq_chunk_starts.template as<int32_t>(),
+            scratch.chunk_meta,
+            scratch.seq_chunk_starts,
             seq_slots, seq_resets, c_begin, c_end, NK, NV);
         err = cudaGetLastError();
         if (err != cudaSuccess) return err;
     }
     return cudaSuccess;
+}
+
+template<typename BufT>
+inline cudaError_t launch_chunk_scan_d128(
+    cudaStream_t stream,
+    Scratch<BufT>& scratch,
+    const fp16* qkv,
+    const float* beta_buf,
+    const float* g_buf,
+    float* state_pool,
+    float* core_out,
+    const uint32_t* query_starts,
+    const int32_t* seq_slots,
+    const uint8_t* seq_resets,
+    int T, int num_seqs, int NK, int NV
+) {
+    return launch_chunk_scan_d128(
+        stream, scratch.view(), qkv, beta_buf, g_buf, state_pool, core_out,
+        query_starts, seq_slots, seq_resets, T, num_seqs, NK, NV);
 }
 
 } // namespace gdn_prefill
