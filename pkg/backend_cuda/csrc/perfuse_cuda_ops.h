@@ -93,6 +93,8 @@ int32_t perfuse_cuda_configure_draft(uint64_t handle, uint32_t vocab_size);
 int32_t perfuse_cuda_configure_exl3(uint64_t handle);
 int32_t perfuse_cuda_configure_qwen4(uint64_t handle, const PerfuseCudaQwen4Config* config,
                                      const uint8_t* model_dir_ptr, size_t model_dir_len);
+int32_t perfuse_cuda_configure_qwen4_offload(uint64_t handle, uint32_t offload_mib,
+                                             const uint64_t* expert_bytes_ptr, size_t expert_bytes_len);
 int32_t perfuse_cuda_configure_qwen4_mtp(uint64_t handle);
 int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionConfig* config);
 int32_t perfuse_cuda_supports_images(uint64_t handle);

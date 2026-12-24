@@ -203,6 +203,125 @@ priv fn load_shard(
     }
 }
 
+priv fn parse_canonical_u32_str(s: str) -> Option<u32> {
+    if s.is_empty() || (s.len() > 1u64 && s.starts_with("0")) {
+        return .None
+    }
+    try {
+        let v = std.num.parse_u64(s)?
+        if v > 0xFFFFFFFFu64 { Option<u32>.None } else { Option<u32>.Some(v.to_u32()) }
+    } catch {
+        _ => Option<u32>.None
+    }
+}
+
+priv fn parse_qwen4_expert_trellis(name: str, num_layers: u32, num_experts: u32) -> Option<(u32, u32, u8)> {
+    let prefix = "model.layers."
+    let mid = ".mlp.experts."
+    if !name.starts_with(prefix) { return .None }
+    let rest = name[prefix.len()..name.len()]
+    try {
+        let mid_idx = rest.find(mid)?
+        let .Some(layer) = parse_canonical_u32_str(rest[0u64..mid_idx]) else { return .None }
+        if layer >= num_layers { return .None }
+        let after_mid = rest[(mid_idx + mid.len())..rest.len()]
+        let dot_idx = after_mid.find(".")?
+        let .Some(expert) = parse_canonical_u32_str(after_mid[0u64..dot_idx]) else { return .None }
+        if expert >= num_experts { return .None }
+        let tail = after_mid[(dot_idx + 1u64)..after_mid.len()]
+        if tail == "gate_proj.trellis" {
+            .Some((layer, expert, 1u8))
+        } else if tail == "up_proj.trellis" {
+            .Some((layer, expert, 2u8))
+        } else if tail == "down_proj.trellis" {
+            .Some((layer, expert, 4u8))
+        } else {
+            .None
+        }
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn scan_shard_expert_trellis_bytes(
+    dir: str,
+    shard: str,
+    num_layers: u32,
+    num_experts: u32,
+    mut sizes: Vec<u64>,
+    mut seen: Vec<u8>,
+) needs { std.sys.Fs } fails { EngineError } {
+    let file = SafetensorsFile.open(std.path.join(dir, shard))?
+    defer SafetensorsFile.close(move file)
+    let prefix = "model.language_model."
+    for entry in file.tensors {
+        let name = if entry.name.starts_with(prefix) {
+            "model.${entry.name[prefix.len()..entry.name.len()]}"
+        } else {
+            entry.name.clone()
+        }
+        if parse_qwen4_expert_trellis(name, num_layers, num_experts) is .Some((layer, expert, bit)) {
+            let idx = layer.to_u64() * num_experts.to_u64() + expert.to_u64()
+            if (seen[idx] & bit) != 0u8 {
+                fail EngineError.InvalidWeights { msg: "duplicate expert trellis tensor: $name" }
+            }
+            seen[idx] = seen[idx] | bit
+            let nbytes = entry.data_end - entry.data_start
+            if nbytes > std.u64.MAX - sizes[idx] {
+                fail EngineError.InvalidWeights { msg: "expert trellis size overflow for $name" }
+            }
+            sizes[idx] = sizes[idx] + nbytes
+        }
+    }
+}
+
+/// Scans safetensors headers only (no weight payload reads) to collect exact
+/// combined trellis bytes per main-model (layer, expert) for Qwen4 offload planning.
+priv fn scan_qwen4_expert_trellis_bytes(
+    dir: str,
+    num_layers: u32,
+    num_experts: u32,
+) -> Vec<u64> needs { std.sys.Fs } fails { EngineError } {
+    if num_layers == 0u32 || num_layers > 64u32 || num_experts == 0u32 || num_experts > 512u32 {
+        fail EngineError.InvalidConfig { msg: "unsupported Qwen4 layer or expert count for --offload-mib" }
+    }
+    let total = num_layers.to_u64() * num_experts.to_u64()
+    let sizes: Vec<u64> = Vec.with_capacity(total)
+    let seen: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0u64..total {
+        sizes.push(0u64)
+        seen.push(0u8)
+    }
+    let path = std.path.join(dir, "model.safetensors.index.json")
+    if !file_exists(path)? {
+        scan_shard_expert_trellis_bytes(dir, "model.safetensors", num_layers, num_experts, mut sizes, mut seen)?
+    } else {
+        let names = weight_map(read_json(path)?)?
+        let shards: Set<str> = Set.new()
+        for file in names.values_view() {
+            let _ = shards.insert(file.clone())
+        }
+        for file in shards.items_view() {
+            scan_shard_expert_trellis_bytes(dir, file, num_layers, num_experts, mut sizes, mut seen)?
+        }
+    }
+    for i in 0u64..total {
+        if seen[i] != 7u8 {
+            fail EngineError.InvalidWeights { msg: "incomplete Qwen4 expert trellis tensors in checkpoint" }
+        }
+    }
+    sizes
+}
+
+priv fn is_exl3_quantization(raw: str) -> bool fails { EngineError } {
+    if raw.is_empty() { return false }
+    try {
+        std.json.Cursor.new(raw).field("quant_method")?.as_str()? == "exl3"
+    } catch {
+        std.json.Bad { .. } => fail EngineError.InvalidConfig { msg: "invalid quantization_config" }
+    }
+}
+
 priv fn load_weights(handle: u64, dir: str, vl: bool) needs { std.sys.Fs, ModelRunner } fails { EngineError } {
     let path = std.path.join(dir, "model.safetensors.index.json")
     let names: Map<str, str> = Map.new()

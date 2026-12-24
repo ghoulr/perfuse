@@ -13,6 +13,7 @@ shareable extern service CudaFfi {
     fn configure_draft(handle: u64, vocab_size: u32) -> i32 = "perfuse_cuda_configure_draft"
     fn configure_exl3(handle: u64) -> i32 = "perfuse_cuda_configure_exl3"
     fn configure_qwen4(handle: u64, config: core.Qwen4Config, model_dir: [u8]) -> i32 = "perfuse_cuda_configure_qwen4"
+    fn configure_qwen4_offload(handle: u64, offload_mib: u32, expert_bytes: [u64]) -> i32 = "perfuse_cuda_configure_qwen4_offload"
     fn configure_vision(handle: u64, config: core.VisionConfig) -> i32 = "perfuse_cuda_configure_vision"
     fn supports_images(handle: u64) -> i32 = "perfuse_cuda_supports_images"
     fn can_encode_image(handle: u64) -> i32 = "perfuse_cuda_can_encode_image"
@@ -98,6 +99,11 @@ pub layer Live: core.ModelRunner needs { CudaFfi } {
         }
         if meta.qwen4 is .Some(q4) {
             if CudaFfi.configure_qwen4(handle, q4, meta.model_dir) != 0i32 {
+                fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
+            }
+        }
+        if meta.offload_mib > 0u32 {
+            if CudaFfi.configure_qwen4_offload(handle, meta.offload_mib, meta.offload_expert_bytes.view_of()) != 0i32 {
                 fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
             }
         }

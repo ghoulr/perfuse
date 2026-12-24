@@ -11,6 +11,7 @@ priv struct ServerArgs {
     max_seq_len: u32
     max_queue: u64
     num_kv_blocks: u32
+    offload_mib: u32
     engine_cfg: engine.EngineConfig
     use_fp8: bool
 }
@@ -35,6 +36,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let max_seq_len = 4096u32
     let max_queue = 64u64
     let num_kv_blocks = 512u32
+    let offload_mib = 0u32
     let mode = engine.ScheduleMode.Solo
     let max_num_seqs = 0u32
     let prefix_caching = true
@@ -134,6 +136,16 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
                 fail core.EngineError.InvalidConfig { msg: "empty --draft-model" }
             }
             i += 2u64
+        } else if arg == "--offload-mib" {
+            if i + 1u64 >= args.len() {
+                fail core.EngineError.InvalidConfig { msg: "missing value for --offload-mib" }
+            }
+            let v = parse_u64_flag(args[i + 1u64], "--offload-mib")?
+            if v > 0xFFFFFFFFu64 {
+                fail core.EngineError.InvalidConfig { msg: "invalid --offload-mib: $v" }
+            }
+            offload_mib = v.to_u32()
+            i += 2u64
         } else if arg == "--fp8" {
             use_fp8 = true
             i = i + 1u64
@@ -158,7 +170,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         mode, max_num_seqs, prefix_caching,
         max_num_batched_tokens: max_batched_tokens,
     }
-    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_model, max_seq_len, max_queue, num_kv_blocks, engine_cfg, use_fp8, draft_model }
+    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_model, max_seq_len, max_queue, num_kv_blocks, offload_mib, engine_cfg, use_fp8, draft_model }
 }
 
 priv fn run_server(
@@ -182,10 +194,10 @@ priv fn run_server(
         let tok_ms = (std.perf.now_ns() - t0) / 1000000u64
 
         let t1 = std.perf.now_ns()
-        let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.num_kv_blocks, 16u32, cfg.use_fp8, cfg.draft_model)?
+        let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.num_kv_blocks, 16u32, cfg.use_fp8, cfg.draft_model, cfg.offload_mib)?
         let model_ms = (std.perf.now_ns() - t1) / 1000000u64
 
-        std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=cuda, mode=${cfg.engine_cfg.mode}, max_num_seqs=${cfg.engine_cfg.max_num_seqs}, fp8=${cfg.use_fp8}, draft=${cfg.draft_model}, kv_blocks=${cfg.num_kv_blocks}x16)")
+        std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=cuda, mode=${cfg.engine_cfg.mode}, max_num_seqs=${cfg.engine_cfg.max_num_seqs}, fp8=${cfg.use_fp8}, draft=${cfg.draft_model}, offload_mib=${cfg.offload_mib}, kv_blocks=${cfg.num_kv_blocks}x16)")
         (move model, tok)
     } catch {
         e => {
