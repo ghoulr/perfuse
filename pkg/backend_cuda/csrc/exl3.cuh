@@ -715,6 +715,506 @@ void fused_splitk_product(const fp16* __restrict__ x, const fp16* __restrict__ s
     }
 }
 
+__device__ __forceinline__ void stcg_f2(float* addr, float2 v) {
+    asm volatile("st.global.cg.v2.f32 [%0], {%1, %2};"
+                 :: "l"(addr), "f"(v.x), "f"(v.y) : "memory");
+}
+
+__device__ __forceinline__ float4 ldcg_l2_f4(const float* addr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float4 v;
+    asm volatile("ld.global.cg.L2::256B.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(addr));
+    return v;
+#else
+    return __ldcg(reinterpret_cast<const float4*>(addr));
+#endif
+}
+
+__device__ __forceinline__ float2 ldcg_l2_f2(const float* addr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float2 v;
+    asm volatile("ld.global.cg.L2::256B.v2.f32 {%0, %1}, [%2];"
+                 : "=f"(v.x), "=f"(v.y) : "l"(addr));
+    return v;
+#else
+    return __ldcg(reinterpret_cast<const float2*>(addr));
+#endif
+}
+
+__device__ __forceinline__ float4 ldnc_l2_f4(const float* addr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float4 v;
+    asm volatile("ld.global.nc.L2::256B.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(addr));
+    return v;
+#else
+    return __ldg(reinterpret_cast<const float4*>(addr));
+#endif
+}
+
+__device__ __forceinline__ RawWords3 load_raw3_r10_l2(const uint32_t* __restrict__ tile, int lane) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int base = (5 * lane) >> 2;
+    uint32_t u0, u1, u2;
+    asm("ld.global.nc.L2::256B.u32 %0, [%1];" : "=r"(u0) : "l"(tile + (base ? base - 1 : 39)));
+    asm("ld.global.nc.L2::256B.u32 %0, [%1];" : "=r"(u1) : "l"(tile + base));
+    asm("ld.global.nc.L2::256B.u32 %0, [%1];" : "=r"(u2) : "l"(tile + base + 1));
+    return {u0, u1, u2};
+#else
+    return load_raw3<10>(tile, lane);
+#endif
+}
+
+template<bool Coherent, int FixedSp>
+__device__ __forceinline__ void reduce_ordered_r10_f4(const float* __restrict__ base_p,
+                                                      size_t split_stride, int sp_arg,
+                                                      float (&v)[4]) {
+    auto load4 = [&](int s) __attribute__((always_inline)) -> float4 {
+        const float* p = base_p + size_t(s) * split_stride;
+        if constexpr (Coherent) return ldcg_l2_f4(p);
+        else return ldnc_l2_f4(p);
+    };
+    if constexpr (FixedSp > 0) {
+        constexpr int G = FixedSp / 8;
+        #pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const int s = g * 8;
+            float4 p0 = load4(s + 0), p1 = load4(s + 1), p2 = load4(s + 2), p3 = load4(s + 3);
+            float4 p4 = load4(s + 4), p5 = load4(s + 5), p6 = load4(s + 6), p7 = load4(s + 7);
+            v[0] += p0.x; v[1] += p0.y; v[2] += p0.z; v[3] += p0.w;
+            v[0] += p1.x; v[1] += p1.y; v[2] += p1.z; v[3] += p1.w;
+            v[0] += p2.x; v[1] += p2.y; v[2] += p2.z; v[3] += p2.w;
+            v[0] += p3.x; v[1] += p3.y; v[2] += p3.z; v[3] += p3.w;
+            v[0] += p4.x; v[1] += p4.y; v[2] += p4.z; v[3] += p4.w;
+            v[0] += p5.x; v[1] += p5.y; v[2] += p5.z; v[3] += p5.w;
+            v[0] += p6.x; v[1] += p6.y; v[2] += p6.z; v[3] += p6.w;
+            v[0] += p7.x; v[1] += p7.y; v[2] += p7.z; v[3] += p7.w;
+        }
+        constexpr int REM = FixedSp % 8;
+        if constexpr (REM > 0) {
+            float4 ps[REM];
+            #pragma unroll
+            for (int i = 0; i < REM; ++i) ps[i] = load4(G * 8 + i);
+            #pragma unroll
+            for (int i = 0; i < REM; ++i) {
+                v[0] += ps[i].x; v[1] += ps[i].y; v[2] += ps[i].z; v[3] += ps[i].w;
+            }
+        }
+    } else {
+        int s = 0;
+        for (; s + 8 <= sp_arg; s += 8) {
+            float4 p0 = load4(s + 0), p1 = load4(s + 1), p2 = load4(s + 2), p3 = load4(s + 3);
+            float4 p4 = load4(s + 4), p5 = load4(s + 5), p6 = load4(s + 6), p7 = load4(s + 7);
+            v[0] += p0.x; v[1] += p0.y; v[2] += p0.z; v[3] += p0.w;
+            v[0] += p1.x; v[1] += p1.y; v[2] += p1.z; v[3] += p1.w;
+            v[0] += p2.x; v[1] += p2.y; v[2] += p2.z; v[3] += p2.w;
+            v[0] += p3.x; v[1] += p3.y; v[2] += p3.z; v[3] += p3.w;
+            v[0] += p4.x; v[1] += p4.y; v[2] += p4.z; v[3] += p4.w;
+            v[0] += p5.x; v[1] += p5.y; v[2] += p5.z; v[3] += p5.w;
+            v[0] += p6.x; v[1] += p6.y; v[2] += p6.z; v[3] += p6.w;
+            v[0] += p7.x; v[1] += p7.y; v[2] += p7.z; v[3] += p7.w;
+        }
+        for (; s + 4 <= sp_arg; s += 4) {
+            float4 p0 = load4(s + 0), p1 = load4(s + 1), p2 = load4(s + 2), p3 = load4(s + 3);
+            v[0] += p0.x; v[1] += p0.y; v[2] += p0.z; v[3] += p0.w;
+            v[0] += p1.x; v[1] += p1.y; v[2] += p1.z; v[3] += p1.w;
+            v[0] += p2.x; v[1] += p2.y; v[2] += p2.z; v[3] += p2.w;
+            v[0] += p3.x; v[1] += p3.y; v[2] += p3.z; v[3] += p3.w;
+        }
+        for (; s < sp_arg; ++s) {
+            float4 p = load4(s);
+            v[0] += p.x; v[1] += p.y; v[2] += p.z; v[3] += p.w;
+        }
+    }
+}
+
+template<class Output>
+__device__ __forceinline__ void had_scale_store_r10(float (&v)[4], Pack<fp16> w, Output* __restrict__ dst,
+                                                    int r, int stride, int out_col, int lane, bool residual) {
+    had128(v, lane);
+    auto* out = reinterpret_cast<Pack<Output>*>(dst + size_t(r) * stride + out_col);
+    Pack<Output> result;
+    if (residual) result = *out;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float val = __fmul_rn(v[i], float(w.v[i]));
+        result.v[i] = Output(residual ? float(result.v[i]) + val : val);
+    }
+    *out = result;
+}
+
+template<bool Single, int WN, int WK, int NT, bool RowMajorSplit>
+__device__ __forceinline__ void r10_sk1_compute_store(
+    const fp16* __restrict__ x, const fp16* __restrict__ suh,
+    const uint32_t* __restrict__ trellis, float* __restrict__ partial,
+    int rows, int inputs, int outputs, int sp, int k128,
+    int warp_id, int lane, int g128) {
+    constexpr int MAX_R = Single ? 1 : 8;
+    constexpr int J_PER_W = 8 / WK;
+    constexpr int step = 40;
+    constexpr int WARPS = WN * WK;
+
+    const int wn = (WN == 1) ? 0 : (warp_id % WN);
+    const int wk = (WK == 1) ? 0 : (warp_id / WN);
+    const int col = (lane & 3) * 2;
+    const int first_col = (int(blockIdx.x) * WN + wn) * NT;
+    const int cols = outputs >> 4;
+    const int active_rows = Single ? 1 : rows;
+    const int r_idx = Single ? 0 : min(lane >> 2, rows - 1);
+
+    alignas(16) __shared__ fp16 s_x[MAX_R][128];
+
+    const size_t base_tile = size_t(k128 * 8 + wk * J_PER_W) * cols + first_col;
+    RawWords3 pre[NT];
+    #pragma unroll
+    for (int n = 0; n < NT; ++n) pre[n] = load_raw3_r10_l2(trellis + (base_tile + n) * step, lane);
+    for (int r = warp_id; r < active_rows; r += WARPS) {
+        transform_to_smem(x + size_t(r) * inputs + k128 * 128, suh + k128 * 128, s_x[r], lane);
+    }
+    __syncthreads();
+
+    const fp16* sx = s_x[r_idx];
+    float sum[NT][2][4] = {};
+    #pragma unroll
+    for (int jj = 0; jj < J_PER_W; ++jj) {
+        const int j = wk * J_PER_W + jj;
+        const auto* p = reinterpret_cast<const uint32_t*>(sx + j * 16 + col);
+        uint32_t a[4] = {p[0], p[0], p[4], p[4]};
+        RawWords3 cur[NT];
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) cur[n] = pre[n];
+        if (jj + 1 < J_PER_W) {
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                pre[n] = load_raw3_r10_l2(trellis + (base_tile + size_t(jj + 1) * cols + n) * step, lane);
+            }
+        }
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            uint32_t b[4];
+            decode_raw3<10>(cur[n], lane, b);
+            mma_m16n8k16<fp16>(sum[n][0], a, b[0], b[1]);
+            mma_m16n8k16<fp16>(sum[n][1], a, b[2], b[3]);
+        }
+    }
+
+    auto write_pair = [&](int t, int n, float2 v0, float2 v1) __attribute__((always_inline)) {
+        const int local = ((first_col + n) * 16 + col) & 127;
+        const size_t offset = RowMajorSplit
+            ? (((size_t(g128) * active_rows + t) * sp + k128) * 128 + local)
+            : (((size_t(g128) * sp + k128) * active_rows + t) * 128 + local);
+        stcg_f2(partial + offset, v0);
+        stcg_f2(partial + offset + 8, v1);
+    };
+
+    const int r_out = lane >> 2;
+    if constexpr (WK == 1) {
+        if (Single ? (lane < 4) : (r_out < rows)) {
+            const int t = Single ? 0 : r_out;
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                write_pair(t, n, make_float2(0.f + sum[n][0][0], 0.f + sum[n][0][1]),
+                           make_float2(0.f + sum[n][1][0], 0.f + sum[n][1][1]));
+            }
+        }
+    } else {
+        alignas(16) __shared__ float s_out[WK][MAX_R][WN * NT * 16];
+        if (Single ? (lane < 4) : (r_out < rows)) {
+            float* dst_p = s_out[wk][Single ? 0 : r_out] + wn * NT * 16 + col;
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                *reinterpret_cast<float2*>(dst_p + n * 16) = make_float2(sum[n][0][0], sum[n][0][1]);
+                *reinterpret_cast<float2*>(dst_p + n * 16 + 8) = make_float2(sum[n][1][0], sum[n][1][1]);
+            }
+        }
+        __syncthreads();
+        if (wk == 0 && (Single ? (lane < 4) : (r_out < rows))) {
+            const int t = Single ? 0 : r_out;
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                float2 acc0 = make_float2(0.f, 0.f);
+                float2 acc1 = make_float2(0.f, 0.f);
+                #pragma unroll
+                for (int w = 0; w < WK; ++w) {
+                    const float* sp_p = s_out[w][t] + wn * NT * 16 + n * 16 + col;
+                    float2 v0 = *reinterpret_cast<const float2*>(sp_p);
+                    float2 v1 = *reinterpret_cast<const float2*>(sp_p + 8);
+                    acc0.x += v0.x; acc0.y += v0.y;
+                    acc1.x += v1.x; acc1.y += v1.y;
+                }
+                write_pair(t, n, acc0, acc1);
+            }
+        }
+    }
+}
+
+// Stage 1 for 5-bit mul1 (Rate 10, Book 2) multi-row deep split-K (sp == k128, sp >= 16):
+// writes ordered per-split partials directly without atomic counters or last-CTA tail stalls.
+template<int WN, int WK, int NT, int MinBlks>
+__global__ __launch_bounds__(WN * WK * 32, MinBlks)
+void r10_part_sk1(const fp16* __restrict__ x, const fp16* __restrict__ suh,
+                  const uint32_t* __restrict__ trellis, float* __restrict__ partial,
+                  int rows, int inputs, int outputs) {
+    constexpr int BX_PER_128 = 128 / (WN * NT * 16);
+    const int g128 = int(blockIdx.x) / BX_PER_128;
+    r10_sk1_compute_store<false, WN, WK, NT, true>(
+        x, suh, trellis, partial, rows, inputs, outputs,
+        int(gridDim.z), int(blockIdx.z), threadIdx.x >> 5, threadIdx.x & 31, g128);
+}
+
+// Stage 2 for 5-bit mul1 multi-row deep split-K: 1 warp per (128-col group, row),
+// zero shared memory, exact ascending split-K order, Hadamard + output scale + store.
+template<int FixedSp, class Output>
+__global__ __launch_bounds__(32, 16)
+void r10_finish_ordered(const float* __restrict__ partial, const fp16* __restrict__ svh,
+                        Output* __restrict__ dst, int rows, int stride, int sp_arg, bool residual) {
+    const int sp = FixedSp > 0 ? FixedSp : sp_arg;
+    const int g128 = int(blockIdx.x);
+    const int r = int(blockIdx.y);
+    const int lane = threadIdx.x;
+    const float* base_p = partial + (size_t(g128) * rows + r) * sp * 128 + lane * 4;
+    float v[4] = {};
+    reduce_ordered_r10_f4<false, FixedSp>(base_p, 128, sp, v);
+    const int out_col = g128 * 128 + lane * 4;
+    const auto w = *reinterpret_cast<const Pack<fp16>*>(svh + out_col);
+    had_scale_store_r10(v, w, dst, r, stride, out_col, lane, residual);
+}
+
+// Fused single-kernel 5-bit mul1 path when sp * 2 == k128 and !small_proj (e.g. 2048 -> 8192):
+// transforms both k128 slices up front so all 16 k-tiles pipeline without mid-loop barriers.
+template<bool Single, int WN, int NT, class Output>
+__global__ __launch_bounds__(WN * 32, 4)
+void r10_fused_dblk128(const fp16* __restrict__ x, const fp16* __restrict__ suh,
+                       const uint32_t* __restrict__ trellis, const fp16* __restrict__ svh,
+                       float* __restrict__ partial, Output* __restrict__ dst,
+                       int rows, int inputs, int outputs, int stride, bool residual,
+                       SplitkCounter* __restrict__ counters) {
+    constexpr int MAX_R = Single ? 1 : 8;
+    constexpr int step = 40;
+    constexpr int WARPS = WN;
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int col = (lane & 3) * 2;
+    const int first_col = (int(blockIdx.x) * WN + warp_id) * NT;
+    const int cols = outputs >> 4;
+    const int sp = int(gridDim.z);
+    const int active_rows = Single ? 1 : rows;
+    const int r_idx = Single ? 0 : min(lane >> 2, rows - 1);
+
+    alignas(16) __shared__ union {
+        fp16 x[2][MAX_R][128];
+        float red[MAX_R][128];
+    } smem;
+
+    const int k_first = int(blockIdx.z) * 2;
+    const size_t base0 = size_t(k_first * 8) * cols + first_col;
+    RawWords3 pre[NT];
+    #pragma unroll
+    for (int n = 0; n < NT; ++n) pre[n] = load_raw3_r10_l2(trellis + (base0 + n) * step, lane);
+
+    const int total_slices = 2 * active_rows;
+    for (int t = warp_id; t < total_slices; t += WARPS) {
+        const int dk = Single ? t : (t / active_rows);
+        const int r = Single ? 0 : (t % active_rows);
+        transform_to_smem(x + size_t(r) * inputs + (k_first + dk) * 128,
+                          suh + (k_first + dk) * 128, smem.x[dk][r], lane);
+    }
+    __syncthreads();
+
+    float sum[NT][2][4] = {};
+    #pragma unroll
+    for (int dk = 0; dk < 2; ++dk) {
+        const fp16* sx = smem.x[dk][r_idx];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int kt = dk * 8 + j;
+            const auto* p = reinterpret_cast<const uint32_t*>(sx + j * 16 + col);
+            uint32_t a[4] = {p[0], p[0], p[4], p[4]};
+            RawWords3 cur[NT];
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) cur[n] = pre[n];
+            if (kt + 1 < 16) {
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    pre[n] = load_raw3_r10_l2(trellis + (base0 + size_t(kt + 1) * cols + n) * step, lane);
+                }
+            }
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                uint32_t b[4];
+                decode_raw3<10>(cur[n], lane, b);
+                mma_m16n8k16<fp16>(sum[n][0], a, b[0], b[1]);
+                mma_m16n8k16<fp16>(sum[n][1], a, b[2], b[3]);
+            }
+        }
+    }
+
+    const int r_out = lane >> 2;
+    const int g128 = int(blockIdx.x);
+    if (Single ? (lane < 4) : (r_out < rows)) {
+        const int t = Single ? 0 : r_out;
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            const int local = (warp_id * NT + n) * 16 + col;
+            const size_t offset = ((size_t(g128) * sp + blockIdx.z) * active_rows + t) * 128 + local;
+            stcg_f2(partial + offset, make_float2(0.f + sum[n][0][0], 0.f + sum[n][0][1]));
+            stcg_f2(partial + offset + 8, make_float2(0.f + sum[n][1][0], 0.f + sum[n][1][1]));
+        }
+    }
+
+    __syncthreads();
+    __shared__ int is_last;
+    if (threadIdx.x == 0) {
+        uint32_t* cnt = &counters[g128].value;
+        uint32_t prev = atomic_inc_acq_rel(cnt);
+        if (prev + 1u == uint32_t(sp)) {
+            store_release_u32(cnt, 0u);
+            is_last = 1;
+        } else {
+            is_last = 0;
+        }
+    }
+    __syncthreads();
+    if (!is_last) return;
+
+    const size_t split_stride = size_t(active_rows) * 128;
+    const int out_col = g128 * 128 + lane * 4;
+    const auto w = *reinterpret_cast<const Pack<fp16>*>(svh + out_col);
+
+    if constexpr (!Single && WARPS == 8) {
+        if (active_rows * 2 <= WARPS) {
+            const int r = warp_id >> 1;
+            const int half_id = warp_id & 1;
+            if (r < active_rows) {
+                const int col_off = half_id * 64 + lane * 2;
+                const float* base_p = partial + (size_t(g128) * sp * active_rows + r) * 128 + col_off;
+                float v0 = 0.f, v1 = 0.f;
+                int s = 0;
+                for (; s + 8 <= sp; s += 8) {
+                    float2 p0 = ldcg_l2_f2(base_p + size_t(s + 0) * split_stride);
+                    float2 p1 = ldcg_l2_f2(base_p + size_t(s + 1) * split_stride);
+                    float2 p2 = ldcg_l2_f2(base_p + size_t(s + 2) * split_stride);
+                    float2 p3 = ldcg_l2_f2(base_p + size_t(s + 3) * split_stride);
+                    float2 p4 = ldcg_l2_f2(base_p + size_t(s + 4) * split_stride);
+                    float2 p5 = ldcg_l2_f2(base_p + size_t(s + 5) * split_stride);
+                    float2 p6 = ldcg_l2_f2(base_p + size_t(s + 6) * split_stride);
+                    float2 p7 = ldcg_l2_f2(base_p + size_t(s + 7) * split_stride);
+                    v0 += p0.x; v1 += p0.y; v0 += p1.x; v1 += p1.y;
+                    v0 += p2.x; v1 += p2.y; v0 += p3.x; v1 += p3.y;
+                    v0 += p4.x; v1 += p4.y; v0 += p5.x; v1 += p5.y;
+                    v0 += p6.x; v1 += p6.y; v0 += p7.x; v1 += p7.y;
+                }
+                for (; s < sp; ++s) {
+                    float2 p = ldcg_l2_f2(base_p + size_t(s) * split_stride);
+                    v0 += p.x; v1 += p.y;
+                }
+                *reinterpret_cast<float2*>(smem.red[r] + col_off) = make_float2(v0, v1);
+            }
+            __syncthreads();
+            if (warp_id < active_rows) {
+                float4 p = *reinterpret_cast<const float4*>(smem.red[warp_id] + lane * 4);
+                float v[4] = {p.x, p.y, p.z, p.w};
+                had_scale_store_r10(v, w, dst, warp_id, stride, out_col, lane, residual);
+            }
+            return;
+        }
+    }
+
+    for (int r = warp_id; r < active_rows; r += WARPS) {
+        const float* base_p = partial + (size_t(g128) * sp * active_rows + r) * 128 + lane * 4;
+        float v[4] = {};
+        reduce_ordered_r10_f4<true, 0>(base_p, split_stride, sp, v);
+        had_scale_store_r10(v, w, dst, r, stride, out_col, lane, residual);
+    }
+}
+
+// Fused single-kernel 5-bit mul1 path when sp == k128 (Single=true or shallow split-K):
+// drops outer k128 loop, skips s_out when WK == 1, uses compact per-group partials and FixedSp unroll.
+template<bool Single, int WN, int WK, int NT, int FixedSp, class Output>
+__global__ __launch_bounds__(WN * WK * 32, 4)
+void r10_fused_sk1(const fp16* __restrict__ x, const fp16* __restrict__ suh,
+                   const uint32_t* __restrict__ trellis, const fp16* __restrict__ svh,
+                   float* __restrict__ partial, Output* __restrict__ dst,
+                   int rows, int inputs, int outputs, int stride, bool residual,
+                   SplitkCounter* __restrict__ counters) {
+    constexpr int BX_PER_128 = 128 / (WN * NT * 16);
+    constexpr int WARPS = WN * WK;
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int sp = FixedSp > 0 ? FixedSp : int(gridDim.z);
+    const int g128 = int(blockIdx.x) / BX_PER_128;
+    const int active_rows = Single ? 1 : rows;
+
+    r10_sk1_compute_store<Single, WN, WK, NT, false>(
+        x, suh, trellis, partial, rows, inputs, outputs,
+        sp, int(blockIdx.z), warp_id, lane, g128);
+
+    __syncthreads();
+    __shared__ int is_last;
+    if (threadIdx.x == 0) {
+        const uint32_t total_ctas = uint32_t(BX_PER_128) * sp;
+        uint32_t* cnt = &counters[g128].value;
+        uint32_t prev = atomic_inc_acq_rel(cnt);
+        if (prev + 1u == total_ctas) {
+            store_release_u32(cnt, 0u);
+            is_last = 1;
+        } else {
+            is_last = 0;
+        }
+    }
+    __syncthreads();
+    if (!is_last) return;
+
+    const size_t split_stride = size_t(active_rows) * 128;
+    const int out_col = g128 * 128 + lane * 4;
+    const auto w = *reinterpret_cast<const Pack<fp16>*>(svh + out_col);
+    for (int r = warp_id; r < active_rows; r += WARPS) {
+        const float* base_p = partial + (size_t(g128) * sp * active_rows + r) * 128 + lane * 4;
+        float v[4] = {};
+        reduce_ordered_r10_f4<true, FixedSp>(base_p, split_stride, sp, v);
+        had_scale_store_r10(v, w, dst, r, stride, out_col, lane, residual);
+    }
+}
+
+template<bool Single, int WN, int WK, int NT, class Output>
+inline void launch_r10_fused_sk1(cudaStream_t stream, int grid_x, int sp, const fp16* x,
+                                 const Matrix& m, float* partial, Output* y, int rows,
+                                 int inputs, int stride, bool residual, SplitkCounter* counters) {
+    const int threads = WN * WK * 32;
+    auto go = [&](auto fixed_sp_tag) {
+        constexpr int F = decltype(fixed_sp_tag)::value;
+        r10_fused_sk1<Single, WN, WK, NT, F, Output><<<dim3(grid_x, 1, sp), threads, 0, stream>>>(
+            x, m.suh.as<fp16>(), m.trellis.as<uint32_t>(), m.svh.as<fp16>(), partial, y,
+            rows, inputs, m.outputs, stride, residual, counters);
+    };
+    if (sp == 4) {
+        go(std::integral_constant<int, 4>{});
+    } else if constexpr (Single) {
+        if (sp == 16) go(std::integral_constant<int, 16>{});
+        else if (sp == 32) go(std::integral_constant<int, 32>{});
+        else go(std::integral_constant<int, 0>{});
+    } else {
+        go(std::integral_constant<int, 0>{});
+    }
+}
+
+template<class Output>
+inline void launch_r10_finish(cudaStream_t stream, int n128, int rows, int sp,
+                              const float* partial, const fp16* svh, Output* y,
+                              int stride, bool residual) {
+    auto go = [&](auto fixed_sp_tag) {
+        constexpr int F = decltype(fixed_sp_tag)::value;
+        r10_finish_ordered<F, Output><<<dim3(n128, rows), 32, 0, stream>>>(
+            partial, svh, y, rows, stride, sp, residual);
+    };
+    if (sp == 16) go(std::integral_constant<int, 16>{});
+    else if (sp == 32) go(std::integral_constant<int, 32>{});
+    else go(std::integral_constant<int, 0>{});
+}
+
 template<int Rate, int Book, bool Single, class Output>
 void launch_small_rows(cudaStream_t stream, const Matrix& m, int rows, int inputs, int stride,
                        const fp16* x, Output* y, const Workspace& scratch, bool residual) {
@@ -739,6 +1239,45 @@ void launch_small_rows(cudaStream_t stream, const Matrix& m, int rows, int input
     int sp = (target_blocks + grid_x - 1) / grid_x;
     if (small_proj && grid_x < 32) sp = std::max(sp, k128);
     sp = std::min(sp, max_sp);
+
+    if constexpr (Rate == 10 && Book == 2) {
+        if (sp == k128) {
+            if constexpr (!Single) {
+                if (sp >= 16) {
+                    if (small_proj) {
+                        r10_part_sk1<2, 4, 1, 4><<<dim3(grid_x, 1, sp), 256, 0, stream>>>(
+                            x, m.suh.as<fp16>(), m.trellis.as<uint32_t>(), partial, rows, inputs, m.outputs);
+                    } else {
+                        r10_part_sk1<4, 1, 2, 6><<<dim3(grid_x, 1, sp), 128, 0, stream>>>(
+                            x, m.suh.as<fp16>(), m.trellis.as<uint32_t>(), partial, rows, inputs, m.outputs);
+                    }
+                    launch_r10_finish(stream, n128, rows, sp, partial, m.svh.as<fp16>(), y, stride, residual);
+                    return;
+                }
+            }
+            if (small_proj) {
+                launch_r10_fused_sk1<Single, 2, 4, 1>(
+                    stream, grid_x, sp, x, m, partial, y, rows, inputs, stride, residual, counters);
+            } else {
+                launch_r10_fused_sk1<Single, 4, 1, 2>(
+                    stream, grid_x, sp, x, m, partial, y, rows, inputs, stride, residual, counters);
+            }
+            return;
+        }
+        if (!small_proj && sp * 2 == k128) {
+            if constexpr (Single) {
+                r10_fused_dblk128<true, 4, 2, Output><<<dim3(grid_x, 1, sp), 128, 0, stream>>>(
+                    x, m.suh.as<fp16>(), m.trellis.as<uint32_t>(), m.svh.as<fp16>(), partial, y,
+                    rows, inputs, m.outputs, stride, residual, counters);
+            } else {
+                r10_fused_dblk128<false, 8, 1, Output><<<dim3(grid_x, 1, sp), 256, 0, stream>>>(
+                    x, m.suh.as<fp16>(), m.trellis.as<uint32_t>(), m.svh.as<fp16>(), partial, y,
+                    rows, inputs, m.outputs, stride, residual, counters);
+            }
+            return;
+        }
+    }
+
     if (small_proj) {
         fused_splitk_product<Rate, Book, Single, 2, 4, 1, Output><<<dim3(grid_x, 1, sp), 256, 0, stream>>>(
             x, m.suh.as<fp16>(), m.trellis.as<uint32_t>(), m.svh.as<fp16>(), partial, y,
