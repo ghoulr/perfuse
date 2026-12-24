@@ -710,6 +710,17 @@ private:
 
     bool loaded_ = false;
     DeviceBuf scratch_;
+
+    static q5_k::ProjectionOptions projection(q5_k::WorkspaceView workspace,
+                                              const float* bias = nullptr, bool residual = false) {
+        q5_k::ProjectionOptions opts{};
+        opts.workspace = workspace;
+        opts.compute_mode = q5_k::ComputeMode::kTensorCore;
+        opts.bias = bias;
+        opts.add_residual = residual;
+        return opts;
+    }
+
     void run_ffn(
         cudaStream_t stream,
         int t_len,
@@ -730,14 +741,10 @@ private:
         enc_rms_norm_kernel<<<t_len, 256, 0, stream>>>(x, norm_w, norm_x, t_len);
         check_cuda(cudaGetLastError(), "cohere::Encoder ffn rms_norm");
 
-        q5_k::ProjectionOptions gate_opts{};
-        gate_opts.bias = gate_b;
-        gate_opts.workspace = workspace;
+        const auto gate_opts = projection(workspace, gate_b);
         check_cuda(q5_k::project(stream, gate_w, t_len, norm_x, gate_buf, gate_opts), "cohere::Encoder ffn gate");
 
-        q5_k::ProjectionOptions up_opts{};
-        up_opts.bias = up_b;
-        up_opts.workspace = workspace;
+        const auto up_opts = projection(workspace, up_b);
         check_cuda(q5_k::project(stream, up_w, t_len, norm_x, up_buf, up_opts), "cohere::Encoder ffn up");
 
         const size_t ffn_elems = static_cast<size_t>(t_len) * kFfnDim;
@@ -746,9 +753,7 @@ private:
         check_cuda(cudaGetLastError(), "cohere::Encoder ffn swiglu");
 
         // norm_x is no longer needed; reuse it for down projection output before 0.5x residual add.
-        q5_k::ProjectionOptions down_opts{};
-        down_opts.bias = down_b;
-        down_opts.workspace = workspace;
+        const auto down_opts = projection(workspace, down_b);
         check_cuda(q5_k::project(stream, down_w, t_len, gate_buf, norm_x, down_opts), "cohere::Encoder ffn down");
 
         const size_t model_elems = static_cast<size_t>(t_len) * kDModel;
@@ -810,9 +815,7 @@ public:
                 buf_a, pre_conv6_w_, pre_conv6_b_, rows3, buf_b);
             check_cuda(cudaGetLastError(), "cohere::Encoder pre_conv6");
 
-            q5_k::ProjectionOptions pre_opts{};
-            pre_opts.bias = pre_out_b_;
-            pre_opts.workspace = workspace;
+            const auto pre_opts = projection(workspace, pre_out_b_);
             check_cuda(q5_k::project(stream, pre_out_w_, t3, buf_b, buf_a, pre_opts), "cohere::Encoder pre_out");
         }
 
@@ -852,8 +855,7 @@ public:
                 float* v_buf = buf_b + x_elems * 2u;
                 float* att_buf = buf_b + x_elems * 3u;
 
-                q5_k::ProjectionOptions qkv_opts{};
-                qkv_opts.workspace = workspace;
+                const auto qkv_opts = projection(workspace);
                 check_cuda(q5_k::project(stream, L.attn_q, t3, norm_x, q_buf, qkv_opts), "cohere::Encoder attn q");
                 check_cuda(q5_k::project(stream, L.attn_k, t3, norm_x, k_buf, qkv_opts), "cohere::Encoder attn k");
                 check_cuda(q5_k::project(stream, L.attn_v, t3, norm_x, v_buf, qkv_opts), "cohere::Encoder attn v");
@@ -867,10 +869,7 @@ public:
                 enc_flash_attn_kernel<<<attn_grid, 128, 0, stream>>>(q_buf, k_buf, v_buf, att_buf, t3);
                 check_cuda(cudaGetLastError(), "cohere::Encoder flash_attn");
 
-                q5_k::ProjectionOptions out_opts{};
-                out_opts.bias = L.attn_out_b;
-                out_opts.add_residual = true;
-                out_opts.workspace = workspace;
+                const auto out_opts = projection(workspace, L.attn_out_b, true);
                 check_cuda(q5_k::project(stream, L.attn_out, t3, att_buf, x, out_opts), "cohere::Encoder attn out");
             }
 
@@ -883,9 +882,7 @@ public:
                 float* glu_buf = buf_b + x_elems * 2u;
                 float* dw_buf = buf_b + x_elems * 3u;
 
-                q5_k::ProjectionOptions pw1_opts{};
-                pw1_opts.bias = L.conv_pw1_b;
-                pw1_opts.workspace = workspace;
+                const auto pw1_opts = projection(workspace, L.conv_pw1_b);
                 check_cuda(q5_k::project(stream, L.conv_pw1, t3, norm_x, pw1_buf, pw1_opts), "cohere::Encoder conv pw1");
 
                 const dim3 conv_grid(enc_ceil_div(kDModel, 128), t3);
@@ -904,10 +901,7 @@ public:
                     t3);
                 check_cuda(cudaGetLastError(), "cohere::Encoder conv dw_bn_silu");
 
-                q5_k::ProjectionOptions pw2_opts{};
-                pw2_opts.bias = L.conv_pw2_b;
-                pw2_opts.add_residual = true;
-                pw2_opts.workspace = workspace;
+                const auto pw2_opts = projection(workspace, L.conv_pw2_b, true);
                 check_cuda(q5_k::project(stream, L.conv_pw2, t3, dw_buf, x, pw2_opts), "cohere::Encoder conv pw2");
             }
 
@@ -933,9 +927,7 @@ public:
         enc_rms_norm_kernel<<<t3, 256, 0, stream>>>(x, out_norm_w_, norm_x, t3);
         check_cuda(cudaGetLastError(), "cohere::Encoder out_norm");
 
-
-        q5_k::ProjectionOptions bridge_opts{};
-        bridge_opts.workspace = workspace;
+        const auto bridge_opts = projection(workspace);
         check_cuda(q5_k::project(stream, bridge_w_, t3, norm_x, bridge, bridge_opts), "cohere::Encoder bridge");
     }
 };

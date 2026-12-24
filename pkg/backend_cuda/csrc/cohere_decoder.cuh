@@ -816,6 +816,7 @@ struct Decoder {
 
         q5_k::ProjectionOptions opts{};
         opts.workspace = workspace;
+        opts.compute_mode = q5_k::ComputeMode::kTensorCore;
 
         constexpr size_t kCrossLayerStride =
             static_cast<size_t>(dec_detail::kMaxFrames) * dec_detail::kModelDim;

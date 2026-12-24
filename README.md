@@ -63,6 +63,7 @@ curl -fsS http://127.0.0.1:8000/v1/audio/transcriptions \
 ```
 
 - 上传单声道、16 kHz、16 位 PCM WAV。每段 10 毫秒到 35 秒，multipart 请求体最多 2 MiB。
+- 在针对 SM 8.0 及以上架构的构建中，编码器和交叉注意力的 KV 预计算对超过 8 行的 Q5_K 投影使用 Tensor Core。激活和解量化后的权重按 BF16 输入，使用 FP32 累加。较短的投影及逐 token 解码仍用 FP32。不同计算精度可能影响少数临界词的选择。
 - 默认 `language=auto`、`transcript_mode=clean`，也可传入 GGUF 词表支持的语言代码（如 `zh`、`en`）及 `verbatim`。返回格式支持 `json` 和 `text`。当前不使用客户端的 `prompt` 做词汇偏置。
 - 每次处理一条转写，繁忙时返回 503。聊天、模型列表和健康检查可同时使用。启用语音时，最大连接数为 `--max-queue` 加 16，默认 80。`/health` 报告服务已加载的后端，`/v1/models` 列出两个模型。
 - 用 CUDA Toolkit 12.4 及以上构建时，音频和提示词一次上传，CUDA Graph 在设备端循环解码，结束后仅写回有效 token 及其数量。客户端断开时，已提交的编码会执行完，解码可在 token 边界停止。更早的工具包每 8 个 token 检查一次结束条件。
