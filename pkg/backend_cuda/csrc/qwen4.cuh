@@ -5,6 +5,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "qwen4_gdn_prefill.cuh"
+
 namespace qwen4 {
 
 using fp16 = __half;
@@ -2544,6 +2546,7 @@ struct Engine {
     DeviceBuf gdn_g;            // [T, NV] fp32
     DeviceBuf gdn_core_out;     // [T, v_dim] fp32
     DeviceBuf gdn_normed_out;   // [T, v_dim] fp16
+    gdn_prefill::Scratch<DeviceBuf> gdn_prefill_scratch;
 
     // Full attention scratch
     static constexpr int MAX_ATTN_PARTITIONS = 64;
@@ -3034,6 +3037,8 @@ struct Engine {
         moved |= gdn_g.ensure(T_pad * cfg.linear_num_value_heads * sizeof(float));
         moved |= gdn_core_out.ensure(T_pad * v_dim * sizeof(float));
         moved |= gdn_normed_out.ensure(T_pad * v_dim * sizeof(fp16));
+        moved |= gdn_prefill_scratch.ensure(
+            T, num_seqs, cfg.linear_num_key_heads, cfg.linear_num_value_heads);
 
         moved |= fa_qg.ensure(T_pad * 2 * Q_DIM * sizeof(fp16));
         moved |= fa_k.ensure(T_pad * KV_DIM * sizeof(fp16));
@@ -3586,18 +3591,38 @@ struct Engine {
                     gdn_beta.as<float>(), gdn_g.as<float>(), H, NV);
                 check_cuda(cudaGetLastError(), "gdn_ba_gate_kernel");
 
-                gdn_conv1d_silu_kernel<<<dim3(num_seqs, (fdim_qkv + 255) / 256), 256, 0, st.stream>>>(
-                    gdn_qkv_raw.as<fp16>(), ly.gdn_conv1d.as<fp16>(), gdn_qkv_conv.as<fp16>(),
-                    gdn_conv_states[ly.gdn_idx].as<fp16>(),
-                    meta.starts, d_seq_slots.as<int32_t>(), d_seq_resets.as<uint8_t>(),
-                    fdim_qkv, static_cast<int>(cfg.linear_conv_kernel_dim));
-                check_cuda(cudaGetLastError(), "gdn_conv1d_silu_kernel");
+                const int gdn_ksize = static_cast<int>(cfg.linear_conv_kernel_dim);
+                if (!capture && T >= gdn_prefill::PREFILL_THRESHOLD && max_q_len >= 24 &&
+                    gdn_ksize == 4 && (fdim_qkv & 3) == 0) {
+                    check_cuda(gdn_prefill::launch_conv1d_silu(
+                        st.stream, gdn_qkv_raw.as<fp16>(), ly.gdn_conv1d.as<fp16>(),
+                        gdn_qkv_conv.as<fp16>(), gdn_conv_states[ly.gdn_idx].as<fp16>(),
+                        meta.starts, d_seq_slots.as<int32_t>(), d_seq_resets.as<uint8_t>(),
+                        T, num_seqs, fdim_qkv, gdn_ksize), "gdn_prefill::launch_conv1d_silu");
+                } else {
+                    gdn_conv1d_silu_kernel<<<dim3(num_seqs, (fdim_qkv + 255) / 256), 256, 0, st.stream>>>(
+                        gdn_qkv_raw.as<fp16>(), ly.gdn_conv1d.as<fp16>(), gdn_qkv_conv.as<fp16>(),
+                        gdn_conv_states[ly.gdn_idx].as<fp16>(),
+                        meta.starts, d_seq_slots.as<int32_t>(), d_seq_resets.as<uint8_t>(),
+                        fdim_qkv, gdn_ksize);
+                    check_cuda(cudaGetLastError(), "gdn_conv1d_silu_kernel");
+                }
 
-                gdn_recurrent_scan_d128_kernel<<<dim3(num_seqs, NV, 4), dim3(32, 4), 0, st.stream>>>(
-                    gdn_qkv_conv.as<fp16>(), gdn_beta.as<float>(), gdn_g.as<float>(),
-                    gdn_rec_states[ly.gdn_idx].as<float>(), gdn_core_out.as<float>(),
-                    meta.starts, d_seq_slots.as<int32_t>(), d_seq_resets.as<uint8_t>(), NK, NV);
-                check_cuda(cudaGetLastError(), "gdn_recurrent_scan_d128_kernel");
+                if (!capture && T >= gdn_prefill::PREFILL_THRESHOLD && max_q_len >= 64 &&
+                    NK > 0 && (NV % NK) == 0) {
+                    check_cuda(gdn_prefill::launch_chunk_scan_d128(
+                        st.stream, gdn_prefill_scratch,
+                        gdn_qkv_conv.as<fp16>(), gdn_beta.as<float>(), gdn_g.as<float>(),
+                        gdn_rec_states[ly.gdn_idx].as<float>(), gdn_core_out.as<float>(),
+                        meta.starts, d_seq_slots.as<int32_t>(), d_seq_resets.as<uint8_t>(),
+                        T, num_seqs, NK, NV), "gdn_prefill::launch_chunk_scan_d128");
+                } else {
+                    gdn_recurrent_scan_d128_kernel<<<dim3(num_seqs, NV, 4), dim3(32, 4), 0, st.stream>>>(
+                        gdn_qkv_conv.as<fp16>(), gdn_beta.as<float>(), gdn_g.as<float>(),
+                        gdn_rec_states[ly.gdn_idx].as<float>(), gdn_core_out.as<float>(),
+                        meta.starts, d_seq_slots.as<int32_t>(), d_seq_resets.as<uint8_t>(), NK, NV);
+                    check_cuda(cudaGetLastError(), "gdn_recurrent_scan_d128_kernel");
+                }
 
                 gdn_gated_rmsnorm_kernel<<<dim3(T, NV), DV, 0, st.stream>>>(
                     gdn_core_out.as<float>(), gdn_z.as<fp16>(), ly.gdn_norm.as<fp16>(),
