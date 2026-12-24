@@ -1,0 +1,362 @@
+namespace asr
+
+/// Validated metadata extracted from an OpenAI `/v1/audio/transcriptions` multipart upload.
+pub struct MultipartSummary {
+    pub has_file: bool
+    pub file_offset: u64
+    pub file_len: u64
+    pub filename: str
+    pub model: str
+    pub response_format: str
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn trim_bytes(data: [u8], start: u64, end: u64) -> (u64, u64) {
+    let lo = start
+    let hi = end
+    while lo < hi && is_ascii_ws(data[lo]) {
+        lo += 1u64
+    }
+    while hi > lo && is_ascii_ws(data[hi - 1u64]) {
+        hi -= 1u64
+    }
+    (lo, hi)
+}
+
+priv fn bytes_eq_ignore_ascii_case(a: [u8], b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let bb: [u8] = b
+    for i in 0u64..a.len() {
+        let ca = if a[i] >= 65u8 && a[i] <= 90u8 { a[i] + 32u8 } else { a[i] }
+        let cb = if bb[i] >= 65u8 && bb[i] <= 90u8 { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_subslice(haystack: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    let nlen = needle.len()
+    let hlen = haystack.len()
+    if nlen == 0u64 || from > hlen || nlen > hlen - from {
+        return .None
+    }
+    let first = needle[0u64]
+    let limit = hlen - nlen
+    let i = from
+    while i <= limit {
+        if haystack[i] == first {
+            let matched = true
+            let j = 1u64
+            while j < nlen {
+                if haystack[i + j] != needle[j] {
+                    matched = false
+                    break
+                }
+                j += 1u64
+            }
+            if matched {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Extracts a named parameter (e.g. `boundary`, `name`, `filename`) from a semicolon-delimited
+/// HTTP header value such as `Content-Type` or `Content-Disposition`.
+priv fn parse_header_param(header_val: [u8], param_name: str) -> Option<str> {
+    let n = header_val.len()
+    let i = 0u64
+    // Skip the leading value before the first ';'.
+    while i < n && header_val[i] != 59u8 {
+        i += 1u64
+    }
+    while i < n {
+        if header_val[i] == 59u8 {
+            i += 1u64
+        }
+        while i < n && is_ascii_ws(header_val[i]) {
+            i += 1u64
+        }
+        let kstart = i
+        while i < n && header_val[i] != 61u8 && header_val[i] != 59u8 {
+            i += 1u64
+        }
+        let (_, kend) = trim_bytes(header_val, kstart, i)
+        if i >= n || header_val[i] != 61u8 {
+            continue
+        }
+        i += 1u64
+        while i < n && is_ascii_ws(header_val[i]) {
+            i += 1u64
+        }
+        let matched_key = bytes_eq_ignore_ascii_case(header_val[kstart..kend], param_name)
+        if i < n && header_val[i] == 34u8 {
+            // Quoted string value
+            i += 1u64
+            let out = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                let b = header_val[i]
+                if b == 92u8 && i + 1u64 < n {
+                    if matched_key {
+                        out.push_byte(header_val[i + 1u64])
+                    }
+                    i += 2u64
+                } else if b == 34u8 {
+                    closed = true
+                    i += 1u64
+                    break
+                } else {
+                    if matched_key {
+                        out.push_byte(b)
+                    }
+                    i += 1u64
+                }
+            }
+            if matched_key {
+                if !closed {
+                    return .None
+                }
+                return (try out.to_str()).ok()
+            }
+            while i < n && header_val[i] != 59u8 {
+                i += 1u64
+            }
+        } else {
+            let vstart = i
+            while i < n && header_val[i] != 59u8 {
+                i += 1u64
+            }
+            let (t0, t1) = trim_bytes(header_val, vstart, i)
+            if matched_key {
+                return (try std.text.from_utf8_slice(header_val[t0..t1])).ok()
+            }
+        }
+    }
+    .None
+}
+
+/// Validates a `Content-Type` header for `multipart/form-data` and returns its boundary token.
+pub fn extract_boundary(content_type: str) -> str fails { Error } {
+    let raw: [u8] = content_type
+    let n = raw.len()
+    let semi = 0u64
+    while semi < n && raw[semi] != 59u8 {
+        semi += 1u64
+    }
+    let (m0, m1) = trim_bytes(raw, 0u64, semi)
+    if !bytes_eq_ignore_ascii_case(raw[m0..m1], "multipart/form-data") {
+        fail Error.BadRequest { msg: "Content-Type must be multipart/form-data" }
+    }
+    let .Some(boundary) = parse_header_param(raw, "boundary") else {
+        fail Error.BadRequest { msg: "multipart/form-data Content-Type is missing a boundary parameter" }
+    }
+    if boundary.is_empty() || boundary.len() > 70u64 {
+        fail Error.BadRequest { msg: "multipart boundary must be between 1 and 70 bytes" }
+    }
+    let bb: [u8] = boundary
+    for i in 0u64..bb.len() {
+        let c = bb[i]
+        if c < 32u8 || c >= 127u8 {
+            fail Error.BadRequest { msg: "multipart boundary contains invalid control or non-ASCII byte" }
+        }
+    }
+    boundary
+}
+
+priv fn find_header_end(part: [u8]) -> Option<(u64, u64)> {
+    // Returns (headers_end, body_start), supporting both CRLFCRLF and LFLF.
+    let crlf = find_subslice(part, 0u64, b"\r\n\r\n")
+    let lf = find_subslice(part, 0u64, b"\n\n")
+    match (crlf, lf) {
+        (.Some(a), .Some(b)) => if a <= b { .Some((a, a + 4u64)) } else { .Some((b, b + 2u64)) }
+        (.Some(a), .None) => .Some((a, a + 4u64))
+        (.None, .Some(b)) => .Some((b, b + 2u64))
+        (.None, .None) => .None
+    }
+}
+
+priv fn extract_part_disposition(headers: [u8]) -> (str, str) {
+    let n = headers.len()
+    let at = 0u64
+    while at < n {
+        let end = at
+        while end < n && headers[end] != 10u8 {
+            end += 1u64
+        }
+        let line_end = if end > at && headers[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        let colon = at
+        while colon < line_end && headers[colon] != 58u8 {
+            colon += 1u64
+        }
+        if colon < line_end {
+            let (k0, k1) = trim_bytes(headers, at, colon)
+            if bytes_eq_ignore_ascii_case(headers[k0..k1], "content-disposition") {
+                let (v0, v1) = trim_bytes(headers, colon + 1u64, line_end)
+                let val = headers[v0..v1]
+                let field_name = parse_header_param(val, "name") ?? ""
+                let filename = parse_header_param(val, "filename") ?? ""
+                return (field_name, filename)
+            }
+        }
+        at = if end < n { end + 1u64 } else { n }
+    }
+    ("", "")
+}
+
+/// Checks whether `body[pos..]` begins with `--<boundary>` followed by optional horizontal whitespace
+/// and a line ending (returning `.Some((false, next_pos))`) or `--` closing marker (`.Some((true, next_pos))`).
+priv fn match_boundary_line(body: [u8], pos: u64, dash_boundary: [u8]) -> Option<(bool, u64)> {
+    let dlen = dash_boundary.len()
+    let blen = body.len()
+    if pos > blen || dlen > blen - pos {
+        return .None
+    }
+    for i in 0u64..dlen {
+        if body[pos + i] != dash_boundary[i] {
+            return .None
+        }
+    }
+    let cur = pos + dlen
+    if cur + 1u64 < blen && body[cur] == 45u8 && body[cur + 1u64] == 45u8 {
+        let after = cur + 2u64
+        while after < blen && is_ascii_ws(body[after]) {
+            after += 1u64
+        }
+        if after == blen || body[after] == 10u8 || (after + 1u64 < blen && body[after] == 13u8 && body[after + 1u64] == 10u8) {
+            return .Some((true, after))
+        }
+        return .None
+    }
+    while cur < blen && is_ascii_ws(body[cur]) {
+        cur += 1u64
+    }
+    if cur + 1u64 < blen && body[cur] == 13u8 && body[cur + 1u64] == 10u8 {
+        return .Some((false, cur + 2u64))
+    }
+    if cur < blen && body[cur] == 10u8 {
+        return .Some((false, cur + 1u64))
+    }
+    .None
+}
+
+/// Finds the start of the first boundary delimiter line (`--<boundary>` at offset 0 or after `\n`).
+priv fn find_first_boundary(body: [u8], dash_boundary: [u8]) -> Option<(bool, u64)> {
+    if match_boundary_line(body, 0u64, dash_boundary) is .Some(hit) {
+        return .Some(hit)
+    }
+    let search = 0u64
+    let blen = body.len()
+    while search < blen {
+        let .Some(found) = find_subslice(body, search, dash_boundary) else { break }
+        if found > 0u64 && body[found - 1u64] == 10u8 {
+            if match_boundary_line(body, found, dash_boundary) is .Some(hit) {
+                return .Some(hit)
+            }
+        }
+        search = found + 1u64
+    }
+    .None
+}
+
+/// Finds the next boundary delimiter after `part_start`.
+/// Returns `(part_end, is_closing, next_part_start)`.
+priv fn find_next_boundary(body: [u8], part_start: u64, dash_boundary: [u8]) -> Option<(u64, bool, u64)> {
+    let search = part_start
+    let blen = body.len()
+    while search < blen {
+        let .Some(found) = find_subslice(body, search, dash_boundary) else { break }
+        if found > part_start && body[found - 1u64] == 10u8 {
+            if match_boundary_line(body, found, dash_boundary) is .Some((is_closing, next_start)) {
+                let part_end = if found >= part_start + 2u64 && body[found - 2u64] == 13u8 {
+                    found - 2u64
+                } else {
+                    found - 1u64
+                }
+                return .Some((part_end, is_closing, next_start))
+            }
+        }
+        search = found + 1u64
+    }
+    .None
+}
+
+priv fn text_field(name: str, value: [u8]) -> str fails { Error } {
+    match (try std.text.from_utf8_slice(value)) {
+        .Ok(text) => text.trim()
+        .Err(_) => fail Error.BadRequest { msg: "multipart field '$name' must be valid UTF-8" }
+    }
+}
+
+/// Parses and validates a `multipart/form-data` upload body without copying audio bytes.
+pub fn parse_multipart(content_type: str, body: [u8]) -> MultipartSummary fails { Error } {
+    let boundary = extract_boundary(content_type)?
+    if body.is_empty() {
+        fail Error.BadRequest { msg: "multipart/form-data request body is empty" }
+    }
+    let dash_str = "--${boundary}"
+    let dash_bytes: [u8] = dash_str
+
+    let .Some((first_closing, cur)) = find_first_boundary(body, dash_bytes) else {
+        fail Error.BadRequest { msg: "malformed multipart/form-data body: missing opening boundary" }
+    }
+    if first_closing {
+        fail Error.BadRequest { msg: "missing required multipart field 'file'" }
+    }
+
+    let has_file = false
+    let file_offset = 0u64
+    let file_len = 0u64
+    let filename = ""
+    let model = ""
+    let response_format = ""
+    let saw_closing = false
+
+    while cur < body.len() {
+        let .Some((part_end, is_closing, next_start)) = find_next_boundary(body, cur, dash_bytes) else {
+            fail Error.BadRequest { msg: "malformed multipart/form-data body: missing closing boundary" }
+        }
+        let part = body[cur..part_end]
+        let .Some((hdr_end, val_start)) = find_header_end(part) else {
+            fail Error.BadRequest { msg: "malformed multipart/form-data part: missing header separator" }
+        }
+        let (field_name, part_filename) = extract_part_disposition(part[0u64..hdr_end])
+        let val = part[val_start..part.len()]
+        if field_name == "file" {
+            has_file = true
+            file_offset = cur + val_start
+            file_len = val.len()
+            filename = part_filename
+        } else if field_name == "model" {
+            model = text_field(field_name, val)?
+        } else if field_name == "response_format" {
+            response_format = text_field(field_name, val)?
+        }
+        if is_closing {
+            saw_closing = true
+            break
+        }
+        cur = next_start
+    }
+
+    if !saw_closing {
+        fail Error.BadRequest { msg: "malformed multipart/form-data body: missing closing boundary" }
+    }
+    if !has_file {
+        fail Error.BadRequest { msg: "missing required multipart field 'file'" }
+    }
+    if file_len == 0u64 {
+        fail Error.BadRequest { msg: "uploaded audio 'file' must not be empty" }
+    }
+
+    MultipartSummary { has_file, file_offset, file_len, filename, model, response_format }
+}

@@ -1,0 +1,462 @@
+namespace asr
+
+priv fn make_multipart(boundary: str, model: str, filename: str, audio: [u8], extra_field: Option<(str, str)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if !model.is_empty() {
+        out.push_str("--${boundary}\r\n")
+        out.push_str("Content-Disposition: form-data; name=\"model\"\r\n\r\n")
+        out.push_str(model)
+        out.push_str("\r\n")
+    }
+    if extra_field is .Some((k, v)) {
+        out.push_str("--${boundary}\r\n")
+        out.push_str("Content-Disposition: form-data; name=\"${k}\"\r\n\r\n")
+        out.push_str(v)
+        out.push_str("\r\n")
+    }
+    if !filename.is_empty() || !audio.is_empty() {
+        out.push_str("--${boundary}\r\n")
+        out.push_str("Content-Disposition: form-data; name=\"file\"; filename=\"${filename}\"\r\n")
+        out.push_str("Content-Type: audio/wav\r\n\r\n")
+        out.push_bytes(audio)
+        out.push_str("\r\n")
+    }
+    out.push_str("--${boundary}--\r\n")
+    out.into_vec()
+}
+
+test "extract_boundary parses unquoted, quoted, and multi-param headers and rejects invalid ones" {
+    assert extract_boundary("multipart/form-data; boundary=----abc123")? == "----abc123"
+    assert extract_boundary("MULTIPART/FORM-DATA; charset=utf-8; BOUNDARY=\"quoted-boundary\"")? == "quoted-boundary"
+    assert (try extract_boundary("application/json")).is_err()
+    assert (try extract_boundary("multipart/form-data")).is_err()
+    assert (try extract_boundary("multipart/form-data; boundary=")).is_err()
+    assert (try extract_boundary("multipart/form-data; boundary=\"unterminated")).is_err()
+}
+
+test "parse_multipart extracts binary audio span, filename, model, and response_format" {
+    let binary_wav: Vec<u8> = [0x52u8, 0x49u8, 0x46u8, 0x46u8, 0x00u8, 0xFFu8, 0x0Du8, 0x0Au8, 0x2Du8, 0x2Du8]
+    let body = make_multipart("----perfuse-test", "cohere-transcribe-2.0", "sample;1.wav", binary_wav.view_of(), .Some(("response_format", "verbose_json")))
+    let summary = parse_multipart("multipart/form-data; boundary=----perfuse-test", body.view_of())?
+    assert summary.has_file
+    assert summary.file_len == binary_wav.len()
+    assert summary.filename == "sample;1.wav"
+    assert summary.model == "cohere-transcribe-2.0"
+    assert summary.response_format == "verbose_json"
+    let extracted = body.view_of()[summary.file_offset..summary.file_offset + summary.file_len]
+    for i in 0u64..binary_wav.len() {
+        assert extracted[i] == binary_wav[i]
+    }
+}
+
+test "parse_multipart handles LF-only delimiters and rejects missing file, empty file, or truncated body" {
+    let lf_body = "--b1\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\n\nRIFF\n--b1--\n"
+    let lf_bytes: [u8] = lf_body
+    let s = parse_multipart("multipart/form-data; boundary=b1", lf_bytes)?
+    assert s.has_file && s.file_len == 4u64 && s.model == ""
+
+    // Missing file field
+    let no_file = make_multipart("b2", "cohere-transcribe-2.0", "", b"", .None)
+    assert (try parse_multipart("multipart/form-data; boundary=b2", no_file.view_of())).is_err()
+
+    // Empty file field
+    let empty_file = make_multipart("b3", "cohere-transcribe-2.0", "empty.wav", b"", .None)
+    assert (try parse_multipart("multipart/form-data; boundary=b3", empty_file.view_of())).is_err()
+
+    let invalid = std.bytes.Bytes.new()
+    invalid.push_str("--b5\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n")
+    invalid.push_byte(255u8)
+    invalid.push_str("\r\n--b5\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nRIFF\r\n--b5--\r\n")
+    assert (try parse_multipart("multipart/form-data; boundary=b5", invalid.view_of())) is .Err(Error.BadRequest { .. })
+
+    // Missing closing boundary
+    let truncated = "--b4\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nRIFF\r\n"
+    let tr_bytes: [u8] = truncated
+    assert (try parse_multipart("multipart/form-data; boundary=b4", tr_bytes)).is_err()
+}
+
+priv shareable service MockAsrCtrl {
+    fn set_healthy(ok: bool);
+    fn is_healthy() -> bool;
+    fn set_reply_mode(mode: u64);
+    fn reply_mode() -> u64;
+    fn wait_delay();
+    fn release_delay();
+}
+
+priv layer MockAsrCtrlMem: MockAsrCtrl {
+    let healthy: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1u64)
+    let r_mode: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let gate: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let flag: std.sync.WaitFlag = std.sync.WaitFlag.new()
+
+    fn set_healthy(ok: bool) { healthy.store(if ok { 1u64 } else { 0u64 }, std.sync.Ordering.Release) }
+    fn is_healthy() -> bool { healthy.load(std.sync.Ordering.Acquire) == 1u64 }
+    fn set_reply_mode(mode: u64) {
+        gate.store(0u64, std.sync.Ordering.Release)
+        r_mode.store(mode, std.sync.Ordering.Release)
+    }
+    fn reply_mode() -> u64 { r_mode.load(std.sync.Ordering.Acquire) }
+    fn wait_delay() {
+        while gate.load(std.sync.Ordering.Acquire) == 0u64 {
+            let _ = flag.wait_timeout(20_000_000u64)
+        }
+    }
+    fn release_delay() {
+        gate.store(1u64, std.sync.Ordering.Release)
+        flag.notify_all()
+    }
+}
+
+priv layer MockCrispAsrExchange: http.Exchange needs { MockAsrCtrl } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/health", 1u32)?
+        b.add(http.Method.Post, "/v1/audio/transcriptions", 3u32)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        match meta.route_id {
+            1u32 => {
+                if MockAsrCtrl.is_healthy() {
+                    http.Outcome.Reply(http.Response.text(200u16, r#"{"status":"ok"}"#).with_content_type("application/json"))
+                } else {
+                    http.Outcome.Reply(http.Response.text(503u16, r#"{"status":"loading"}"#).with_content_type("application/json"))
+                }
+            }
+            3u32 => {
+                let mode = MockAsrCtrl.reply_mode()
+                if mode == 0u64 {
+                    let ct = req.header("Content-Type") ?? ""
+                    let s = match (try parse_multipart(ct, req.body_bytes())) {
+                        .Ok(info) => info
+                        .Err(_) => return http.Outcome.Reply(http.Response.status(400u16))
+                    }
+                    let q = (try std.text.from_utf8_slice(req.query())).ok() ?? ""
+                    let ok = "{\"text\":\"bytes=${s.file_len};file=${s.filename};q=${q}\"}"
+                    http.Outcome.Reply(http.Response.text(200u16, ok).with_content_type("application/json"))
+                } else if mode == 1u64 {
+                    http.Outcome.Reply(http.Response.text(200u16, "plain transcript\n").with_content_type("text/plain; charset=utf-8"))
+                } else if mode == 2u64 {
+                    http.Outcome.Reply(http.Response.text(422u16, r#"{"error":{"message":"invalid wav header"}}"#).with_content_type("application/json"))
+                } else if mode == 3u64 {
+                    http.Outcome.Reply(http.Response.text(500u16, "decoder crashed").with_content_type("text/plain"))
+                } else {
+                    MockAsrCtrl.wait_delay()
+                    http.Outcome.Reply(http.Response.text(200u16, r#"{"text":"late"}"#).with_content_type("application/json"))
+                }
+            }
+            _ => http.Outcome.Reply(http.Response.status(404u16))
+        }
+    }
+}
+
+test "CrispAsrLoopback handles health, configured model list, multipart transcription, non-2xx, unavailable, and timeout" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, MockAsrCtrlMem } {
+        // Bind live mock server first so dead_port cannot be reused by it.
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 500u64 })?
+        defer handle.release()
+        let port = srv.port()
+        let h_cli = handle.share()
+        defer h_cli.release()
+
+        let srv_ch = std.sync.Channel.new<http.BoundServer>(1u64)
+        match srv_ch.try_send(move srv) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => http.BoundServer.close(move item)
+            .Err(.Closed { item }) => http.BoundServer.close(move item)
+        }
+        defer std.sync.Channel.close_drain(move srv_ch, { move s => http.BoundServer.close(move s) })
+
+        let (dead_srv, dead_h) = http.BoundServer.bind(http.ServerConfig {})?
+        let dead_port = dead_srv.port()
+        http.BoundServer.close(move dead_srv)
+        dead_h.release()
+
+        let client_ok = scope {
+            let t_srv = fork {
+                if (try srv_ch.recv()) is .Ok(wsrv) {
+                    provide {
+                        MockCrispAsrExchange,
+                        http.Ticker.None,
+                        http.SseHub.None,
+                        http.WorkerLane.None,
+                        http.PipeLane.None,
+                    } {
+                        try {
+                            wsrv.run()?
+                        } catch {
+                            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("HTTP test server I/O failure"); assert false }
+                            conflict => { std.sys.Stdio.eprintln("Test route conflict: $conflict"); assert false }
+                        }
+                    }
+                }
+            }
+
+            let ok = try {
+                let cfg = std.sync.Shared.new(Config {
+                    port,
+                    model_id: "cohere-transcribe-2.0",
+                    connect_timeout_ms: 1_000u64,
+                    probe_timeout_ms: 1_000u64,
+                    transcribe_timeout_ms: 250u64,
+                })
+                defer std.sync.Shared.release(move cfg)
+
+                provide { CrispAsrLoopback(cfg) } {
+                    // 1. Health check and models list stay consistent with configured logical model ID.
+                    let h1 = Backend.health()
+                    assert h1.ok && h1.backend == "crispasr"
+                    let m0 = Backend.models()
+                    assert m0.len() == 1u64 && m0[0].id == "cohere-transcribe-2.0" && m0[0].owned_by == "crispasr"
+
+                    MockAsrCtrl.set_healthy(false)
+                    let h2 = Backend.health()
+                    assert !h2.ok && h2.backend == "crispasr"
+                    assert Backend.models().is_empty()
+                    MockAsrCtrl.set_healthy(true)
+
+                    // 2. Successful JSON transcription with query string and binary payload.
+                    MockAsrCtrl.set_reply_mode(0u64)
+                    let wav = [0x52u8, 0x49u8, 0x46u8, 0x46u8, 0x00u8, 0x01u8]
+                    let body = make_multipart("----b1", "cohere-transcribe-2.0", "clip.wav", wav, .None)
+                    let r_ok = Backend.transcribe("multipart/form-data; boundary=----b1", "lang=auto", body.view_of())?
+                    assert r_ok.status == 200u16
+                    assert r_ok.content_type.contains("application/json")
+                    let r_ok_txt = std.text.from_utf8_slice(r_ok.body.view_of())?
+                    assert r_ok_txt == "{\"text\":\"bytes=6;file=clip.wav;q=lang=auto\"}"
+
+                    // 3. Plain-text response format passthrough.
+                    MockAsrCtrl.set_reply_mode(1u64)
+                    let r_txt = Backend.transcribe("multipart/form-data; boundary=----b1", "", body.view_of())?
+                    assert r_txt.status == 200u16
+                    assert r_txt.content_type.contains("text/plain")
+                    assert std.text.from_utf8_slice(r_txt.body.view_of())? == "plain transcript\n"
+
+                    // 4. Upstream non-2xx propagation (422 JSON & 500 text).
+                    MockAsrCtrl.set_reply_mode(2u64)
+                    let r_422 = Backend.transcribe("multipart/form-data; boundary=----b1", "", body.view_of())?
+                    assert r_422.status == 422u16
+                    assert std.text.from_utf8_slice(r_422.body.view_of())?.contains("invalid wav header")
+
+                    MockAsrCtrl.set_reply_mode(3u64)
+                    let r_500 = Backend.transcribe("multipart/form-data; boundary=----b1", "", body.view_of())?
+                    assert r_500.status == 500u16
+                    assert std.text.from_utf8_slice(r_500.body.view_of())? == "decoder crashed"
+
+                    // 5. Model mismatch -> NotFound before hitting upstream.
+                    let wrong_model = make_multipart("----b1", "other-model", "clip.wav", wav, .None)
+                    let res_nf = try Backend.transcribe("multipart/form-data; boundary=----b1", "", wrong_model.view_of())
+                    assert res_nf is .Err(Error.NotFound { .. })
+
+                    // 6. Timeout -> Error.Timeout.
+                    MockAsrCtrl.set_reply_mode(4u64)
+                    let res_to = try Backend.transcribe("multipart/form-data; boundary=----b1", "", body.view_of())
+                    MockAsrCtrl.release_delay()
+                    assert res_to is .Err(Error.Timeout { .. })
+                }
+
+                // 7. Unreachable port -> health false, models empty, transcribe Unavailable.
+                let dead_cfg = std.sync.Shared.new(Config {
+                    port: dead_port,
+                    model_id: "cohere-transcribe-2.0",
+                    connect_timeout_ms: 500u64,
+                    probe_timeout_ms: 500u64,
+                    transcribe_timeout_ms: 500u64,
+                })
+                defer std.sync.Shared.release(move dead_cfg)
+                provide { CrispAsrLoopback(dead_cfg) } {
+                    assert !Backend.health().ok
+                    assert Backend.models().is_empty()
+                    let wav2 = [0x52u8, 0x49u8, 0x46u8, 0x46u8]
+                    let body2 = make_multipart("----b1", "cohere-transcribe-2.0", "clip.wav", wav2, .None)
+                    let res_down = try Backend.transcribe("multipart/form-data; boundary=----b1", "", body2.view_of())
+                    assert res_down is .Err(Error.Unavailable { .. })
+                }
+                true
+            } catch {
+                _ => { std.sys.Stdio.eprintln("Unexpected HTTP test failure"); false }
+            }
+
+            MockAsrCtrl.release_delay()
+            h_cli.shutdown()
+            std.tasks.Task.join_ok<()>(move t_srv)
+            ok
+        }
+        assert client_ok
+    }
+}
+
+priv fn accept_with_stop(
+    mut poll: std.sys.Poller,
+    listener: std.os.Fd,
+    stop: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll } {
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    while std.sync.Shared.with<std.sync.Atomic<u64>, u64>(stop, { a => a.load(std.sync.Ordering.Acquire) }) == 0u64 {
+        match (try std.sys.Net.accept(listener)) {
+            .Ok(fd) => return .Some(move fd)
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {
+                let _ = try std.sys.Poll.wait(mut poll, mut evs, Option<u64>.Some(20_000_000u64))
+            }
+            .Err(_) => return .None
+        }
+    }
+    .None
+}
+
+priv fn serve_raw_once(
+    mut poll: std.sys.Poller,
+    listener: std.os.Fd,
+    stop: std.sync.Shared<std.sync.Atomic<u64>>,
+    read_first: bool,
+    chunks: [str],
+) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(conn) = accept_with_stop(mut poll, listener, stop) else { return }
+    defer std.sys.Net.close_quiet(move conn)
+    if read_first {
+        let req_buf = std.bytes.Bytes.new()
+        let _ = try std.sys.Net.recv_upto(conn, mut req_buf, 16_384u64)
+    }
+    for c in chunks {
+        let cb: [u8] = c
+        let _ = try std.sys.Net.send(conn, cb)
+    }
+}
+
+priv fn serve_interim_then_drain_upload(
+    mut poll: std.sys.Poller,
+    listener: std.os.Fd,
+    stop: std.sync.Shared<std.sync.Atomic<u64>>,
+    expected_bytes: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(conn) = accept_with_stop(mut poll, listener, stop) else { return }
+    defer std.sys.Net.close_quiet(move conn)
+    // Emit 100 Continue + 103 Early Hints immediately before draining the large upload.
+    let interim: [u8] = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </m>; rel=preload\r\n\r\n"
+    let _ = try std.sys.Net.send(conn, interim)
+    let total = 0u64
+    let buf = std.bytes.Bytes.with_capacity(32_768u64)
+    while total < expected_bytes {
+        buf.clear()
+        match (try std.sys.Net.recv_upto(conn, mut buf, 32_768u64)) {
+            .Ok(0u64) => break
+            .Ok(n) => total += n
+            .Err(_) => break
+        }
+    }
+    let body = "{\"text\":\"drained=${total}\"}"
+    let reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    let rb: [u8] = reply
+    let _ = try std.sys.Net.send(conn, rb)
+}
+
+test "loopback_request handles 100/103 interim heads, rejects 101, decodes split chunked, rejects truncated, and captures early 413" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+        let port = match (try std.sys.Net.local_port(listener)) {
+            .Ok(p) => p
+            .Err(e) => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            }
+        }
+        if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(e) {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        }
+
+        let fd_ch = std.sync.Channel.new<std.os.Fd>(1u64)
+        match fd_ch.try_send(move listener) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => std.sys.Net.close_quiet(move item)
+            .Err(.Closed { item }) => std.sys.Net.close_quiet(move item)
+        }
+        defer std.sync.Channel.close_drain(move fd_ch, { move f => std.sys.Net.close_quiet(move f) })
+
+        let stop = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move stop)
+        let large_wav: Vec<u8> = Vec.with_capacity(2097152u64)
+        for _ in 0u64..2097152u64 { large_wav.push(0u8) }
+        let large_body = make_multipart("----raw413", "cohere-transcribe-2.0", "big.wav", large_wav.view_of(), .None)
+        let large_body_len = large_body.len()
+
+        let ok = scope {
+            let t_srv = fork {
+                let stop_ref = stop.share()
+                defer std.sync.Shared.release_atomic(move stop_ref)
+                if (try fd_ch.recv()) is .Ok(lfd) {
+                    defer std.sys.Net.close_quiet(move lfd)
+                    if (try std.sys.Poll.open()) is .Ok(lpoll) {
+                        defer { std.sys.Poll.close(mut lpoll) ?? () }
+                        let _ = try std.sys.Poll.register_fd(mut lpoll, lfd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))
+                        // 1. 100 Continue + 103 Early Hints + 200 chunked split across sends.
+                        serve_raw_once(mut lpoll, lfd, stop_ref, true, [
+                            "HTTP/1.1 100 Continue\r\n\r\n",
+                            "HTTP/1.1 103 Early Hints\r\nLink: </x>; rel=preload\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"text\"\r\n",
+                            "8\r\n:\"ok\"}\r\n\r\n0\r\n\r\n",
+                        ])
+                        // 2. 101 Switching Protocols -> must fail Unavailable (502).
+                        serve_raw_once(mut lpoll, lfd, stop_ref, true, [
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                        ])
+                        // 3. Truncated sized response -> must fail Unavailable (502).
+                        serve_raw_once(mut lpoll, lfd, stop_ref, true, [
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n{\"text\":\"cut",
+                        ])
+                        // 4. Early 413 sent immediately without reading large upload body.
+                        serve_raw_once(mut lpoll, lfd, stop_ref, false, [
+                            "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"error\":\"upload too big!\"}",
+                        ])
+                        // 5. Interim 100/103 sent mid-upload while still expecting the full 2 MiB body.
+                        serve_interim_then_drain_upload(mut lpoll, lfd, stop_ref, large_body_len)
+                    }
+                }
+            }
+
+            let res = try {
+                let cfg = std.sync.Shared.new(Config {
+                    port,
+                    model_id: "cohere-transcribe-2.0",
+                    connect_timeout_ms: 1_000u64,
+                    probe_timeout_ms: 1_000u64,
+                    transcribe_timeout_ms: 3_000u64,
+                })
+                defer std.sync.Shared.release(move cfg)
+                let small_body = make_multipart("----raw1", "cohere-transcribe-2.0", "a.wav", b"RIFF", .None)
+                provide { CrispAsrLoopback(cfg) } {
+                    // 1. Interim 100 + 103 + split chunked 200.
+                    let r1 = Backend.transcribe("multipart/form-data; boundary=----raw1", "", small_body.view_of())?
+                    assert r1.status == 200u16
+                    assert std.text.from_utf8_slice(r1.body.view_of())? == "{\"text\":\"ok\"}\r\n"
+
+                    // 2. 101 rejected as Unavailable.
+                    let r2 = try Backend.transcribe("multipart/form-data; boundary=----raw1", "", small_body.view_of())
+                    assert r2 is .Err(Error.Unavailable { .. })
+
+                    // 3. Truncated body rejected as Unavailable.
+                    let r3 = try Backend.transcribe("multipart/form-data; boundary=----raw1", "", small_body.view_of())
+                    assert r3 is .Err(Error.Unavailable { .. })
+
+                    // 4. Early 413 during large upload (2 MiB) surfaces 413 rather than 502/504.
+                    let r4 = Backend.transcribe("multipart/form-data; boundary=----raw413", "", large_body.view_of())?
+                    assert r4.status == 413u16
+                    assert std.text.from_utf8_slice(r4.body.view_of())?.contains("upload too big!")
+
+                    // 5. Interim 100/103 during large upload does not prematurely stop sending.
+                    let r5 = Backend.transcribe("multipart/form-data; boundary=----raw413", "", large_body.view_of())?
+                    assert r5.status == 200u16
+                    assert std.text.from_utf8_slice(r5.body.view_of())?.contains("drained=")
+                }
+                true
+            } catch {
+                _ => { std.sys.Stdio.eprintln("Unexpected HTTP test failure"); false }
+            }
+            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(stop, { a => a.store(1u64, std.sync.Ordering.Release) })
+            std.tasks.Task.join_ok<()>(move t_srv)
+            res
+        }
+        assert ok
+    }
+}
