@@ -1,0 +1,202 @@
+namespace gguf
+
+pub const MAX_TENSOR_DIMS: u64 = 4u64
+pub const Q5_K_BLOCK_ELEMS: u64 = 256u64
+pub const Q5_K_BLOCK_BYTES: u64 = 176u64
+
+@derive(Eq, Show)
+pub enum QuantError {
+    UnsupportedType { id: u32 }
+    InvalidShape { msg: str }
+    Overflow { msg: str }
+    InvalidBufferLength { expected: u64, actual: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum QuantType {
+    F32
+    F16
+    Q5K
+}
+
+@derive(Copy, Eq, Show)
+pub struct BlockLayout {
+    pub block_elems: u64
+    pub block_bytes: u64
+}
+
+pub fn QuantType.from_ggml_id(id: u32) -> QuantType fails { QuantError } {
+    match id {
+        0u32 => .F32
+        1u32 => .F16
+        13u32 => .Q5K
+        _ => fail QuantError.UnsupportedType { id }
+    }
+}
+
+pub fn QuantType.ggml_id(t: QuantType) -> u32 {
+    match t {
+        .F32 => 0u32
+        .F16 => 1u32
+        .Q5K => 13u32
+    }
+}
+
+pub fn QuantType.layout(t: QuantType) -> BlockLayout {
+    match t {
+        .F32 => BlockLayout { block_elems: 1u64, block_bytes: 4u64 }
+        .F16 => BlockLayout { block_elems: 1u64, block_bytes: 2u64 }
+        .Q5K => BlockLayout { block_elems: Q5_K_BLOCK_ELEMS, block_bytes: Q5_K_BLOCK_BYTES }
+    }
+}
+
+pub fn QuantType.is_quantized(t: QuantType) -> bool {
+    t.layout().block_elems > 1u64
+}
+
+priv fn quant_checked_mul(a: u64, b: u64, ctx: str) -> u64 fails { QuantError } {
+    if b != 0u64 && a > std.u64.MAX / b {
+        fail QuantError.Overflow { msg: ctx.clone() }
+    }
+    a * b
+}
+
+/// Validates tensor dimensions and returns total element count without overflow.
+pub fn tensor_num_elements(dims: [u64]) -> u64 fails { QuantError } {
+    if dims.len() == 0u64 || dims.len() > MAX_TENSOR_DIMS {
+        fail QuantError.InvalidShape { msg: "tensor rank must be between 1 and 4, got ${dims.len()}" }
+    }
+    let total = 1u64
+    for d in dims {
+        if d == 0u64 {
+            fail QuantError.InvalidShape { msg: "tensor dimension must be positive" }
+        }
+        total = quant_checked_mul(total, d, "tensor element count overflow")?
+    }
+    total
+}
+
+/// Computes exact storage byte length for `(dtype, dims)` with strict block-alignment and overflow checks.
+pub fn tensor_byte_size(dtype: QuantType, dims: [u64]) -> u64 fails { QuantError } {
+    let _ = tensor_num_elements(dims)?
+    let layout = dtype.layout()
+    let ne0 = dims[0]
+    if ne0 % layout.block_elems != 0u64 {
+        fail QuantError.InvalidShape {
+            msg: "innermost dimension $ne0 is not divisible by block size ${layout.block_elems} for $dtype"
+        }
+    }
+    let blocks = ne0 / layout.block_elems
+    for i in 1u64..dims.len() {
+        blocks = quant_checked_mul(blocks, dims[i], "tensor block count overflow")?
+    }
+    quant_checked_mul(blocks, layout.block_bytes, "tensor byte size overflow")?
+}
+
+/// Decodes one 6-bit scale and one 6-bit min from the 12-byte packed K-quant scale block.
+priv fn q5_k_scale_min(sub: u64, scales: [u8]) -> (u8, u8) {
+    if sub < 4u64 {
+        let sc = scales[sub] & 63u8
+        let mn = scales[sub + 4u64] & 63u8
+        (sc, mn)
+    } else {
+        let sc = (scales[sub + 4u64] & 15u8) | ((scales[sub - 4u64] >> 6u8) << 4u8)
+        let mn = (scales[sub + 4u64] >> 4u8) | ((scales[sub] >> 6u8) << 4u8)
+        (sc, mn)
+    }
+}
+
+/// Dequantizes a single GGML Q5_K super-block (176 bytes -> 256 f32 elements).
+/// Layout: f16 d (2B), f16 dmin (2B), scales[12] (12B), qh[32] (32B), qs[128] (128B).
+pub fn dequantize_q5_k_block(block: [u8], mut out: [f32]) fails { QuantError } {
+    if block.len() != Q5_K_BLOCK_BYTES {
+        fail QuantError.InvalidBufferLength { expected: Q5_K_BLOCK_BYTES, actual: block.len() }
+    }
+    if out.len() != Q5_K_BLOCK_ELEMS {
+        fail QuantError.InvalidBufferLength { expected: Q5_K_BLOCK_ELEMS, actual: out.len() }
+    }
+
+    let d = std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(block, 0u64)))
+    let dmin = std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(block, 2u64)))
+    let scales = block[4u64..16u64]
+    let qh = block[16u64..48u64]
+    let qs = block[48u64..176u64]
+
+    let u1: u8 = 1u8
+    let u2: u8 = 2u8
+    for chunk in 0u64..4u64 {
+        let sub = chunk * 2u64
+        let (sc1, m1) = q5_k_scale_min(sub, scales)
+        let (sc2, m2) = q5_k_scale_min(sub + 1u64, scales)
+        let d1 = d * sc1.to_f32()
+        let min1 = dmin * m1.to_f32()
+        let d2 = d * sc2.to_f32()
+        let min2 = dmin * m2.to_f32()
+
+        let ql_off = chunk * 32u64
+        let out_off = chunk * 64u64
+        for l in 0u64..32u64 {
+            let qlow = qs[ql_off + l]
+            let qhigh = qh[l]
+            let hi1 = if (qhigh & u1) != 0u8 { 16u8 } else { 0u8 }
+            let hi2 = if (qhigh & u2) != 0u8 { 16u8 } else { 0u8 }
+            out[out_off + l] = d1 * ((qlow & 15u8) + hi1).to_f32() - min1
+            out[out_off + 32u64 + l] = d2 * ((qlow >> 4u8) + hi2).to_f32() - min2
+        }
+        if chunk < 3u64 {
+            u1 = u1 << 2u8
+            u2 = u2 << 2u8
+        }
+    }
+}
+
+/// Decodes raw tensor bytes into caller-supplied f32 buffer for F32, F16, or Q5_K.
+pub fn dequantize_into(dtype: QuantType, src: [u8], dims: [u64], mut out: [f32]) fails { QuantError } {
+    let expected_bytes = tensor_byte_size(dtype, dims)?
+    if src.len() != expected_bytes {
+        fail QuantError.InvalidBufferLength { expected: expected_bytes, actual: src.len() }
+    }
+    let n_elems = tensor_num_elements(dims)?
+    if out.len() != n_elems {
+        fail QuantError.InvalidBufferLength { expected: n_elems, actual: out.len() }
+    }
+
+    match dtype {
+        .F32 => {
+            for i in 0u64..n_elems {
+                out[i] = std.f32.from_bits(std.bytes.load_u32_le(src, i * 4u64))
+            }
+        }
+        .F16 => {
+            for i in 0u64..n_elems {
+                out[i] = std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(src, i * 2u64)))
+            }
+        }
+        .Q5K => {
+            let n_blocks = n_elems / Q5_K_BLOCK_ELEMS
+            for b in 0u64..n_blocks {
+                let src_lo = b * Q5_K_BLOCK_BYTES
+                let dst_lo = b * Q5_K_BLOCK_ELEMS
+                dequantize_q5_k_block(
+                    src[src_lo..src_lo + Q5_K_BLOCK_BYTES],
+                    mut out[dst_lo..dst_lo + Q5_K_BLOCK_ELEMS],
+                )?
+            }
+        }
+    }
+}
+
+/// Convenience wrapper returning an owned f32 vector for a decoded tensor.
+pub fn dequantize_to_f32(dtype: QuantType, src: [u8], dims: [u64]) -> Vec<f32> fails { QuantError } {
+    let expected_bytes = tensor_byte_size(dtype, dims)?
+    if src.len() != expected_bytes {
+        fail QuantError.InvalidBufferLength { expected: expected_bytes, actual: src.len() }
+    }
+    let n_elems = tensor_num_elements(dims)?
+    let out: Vec<f32> = Vec.with_capacity(n_elems)
+    for _ in 0u64..n_elems {
+        out.push(0.0f32)
+    }
+    dequantize_into(dtype, src, dims, mut out.view_of_mut())?
+    out
+}
