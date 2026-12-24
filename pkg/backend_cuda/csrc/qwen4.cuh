@@ -2797,6 +2797,32 @@ struct SeqRecurrentSlot {
     bool has_vision = false;
 };
 
+// Fully aligned prefixes keep paged KV and QSA in place. The snapshot stores
+// the recurrent state that cannot be recovered from those pages.
+struct PrefixSnapshot {
+    DeviceBuf state;
+    std::vector<int64_t> ple_hist;
+    uint32_t prefix_len = 0;
+
+    bool reserve(size_t bytes) {
+        if (state.bytes >= bytes) return true;
+        constexpr size_t headroom = 256ULL * 1024 * 1024;
+        size_t free_mem, total_mem;
+        check_cuda(cudaMemGetInfo(&free_mem, &total_mem), "query VRAM for prefix snapshot");
+        if (free_mem < bytes + headroom) return false;
+        DeviceBuf next;
+        const auto rc = cudaMalloc(&next.ptr, bytes);
+        if (rc == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        check_cuda(rc, "allocate prefix snapshot");
+        next.bytes = bytes;
+        state = std::move(next);
+        return true;
+    }
+};
+
 struct PleWorkItem {
     const NgramTable* ngram = nullptr;
     std::vector<std::vector<int64_t>>* ple_hists = nullptr;
@@ -2893,6 +2919,22 @@ struct Engine {
     std::vector<DeviceBuf> gdn_conv_states; // [num_gdn_layers] each [cap, fdim_qkv, k-1] fp16
     std::vector<DeviceBuf> gdn_rec_states;  // [num_gdn_layers] each [cap, NV, DK, DV] fp32
     DeviceBuf ple_conv_state;               // [cap, HC * H, ple_conv_state_len] fp16
+    PrefixSnapshot prefix_snapshot;
+
+    size_t gdn_conv_slot_bytes() const {
+        return static_cast<size_t>(fdim_qkv) * (cfg.linear_conv_kernel_dim - 1) * sizeof(fp16);
+    }
+
+    size_t gdn_rec_slot_bytes() const {
+        return static_cast<size_t>(cfg.linear_num_value_heads) *
+            cfg.linear_key_head_dim * cfg.linear_value_head_dim * sizeof(float);
+    }
+
+    size_t ple_conv_slot_bytes() const {
+        return has_ple
+            ? static_cast<size_t>(cfg.hc_count) * model_cfg.hidden_size * ple_conv_state_len * sizeof(fp16)
+            : 0;
+    }
 
     // Dedicated async stream for PLE host gather + H2D upload overlapping layer 0.
     cudaStream_t ple_stream = nullptr;
@@ -3270,9 +3312,8 @@ struct Engine {
         invalidate_decode();
         if (ple_stream) check_cuda(cudaStreamSynchronize(ple_stream), "sync ple before pool grow");
         int new_cap = std::max(needed, std::max(1, pool_capacity * 2));
-        const size_t conv_slot_bytes = static_cast<size_t>(fdim_qkv) * (cfg.linear_conv_kernel_dim - 1) * sizeof(fp16);
-        const size_t rec_slot_bytes = static_cast<size_t>(cfg.linear_num_value_heads) *
-            cfg.linear_key_head_dim * cfg.linear_value_head_dim * sizeof(float);
+        const size_t conv_slot_bytes = gdn_conv_slot_bytes();
+        const size_t rec_slot_bytes = gdn_rec_slot_bytes();
 
         for (int g = 0; g < num_gdn_layers; ++g) {
             DeviceBuf nc, nr;
@@ -3294,8 +3335,7 @@ struct Engine {
             gdn_rec_states[g] = std::move(nr);
         }
         if (has_ple) {
-            const size_t ple_slot_bytes = static_cast<size_t>(cfg.hc_count) * model_cfg.hidden_size *
-                ple_conv_state_len * sizeof(fp16);
+            const size_t ple_slot_bytes = ple_conv_slot_bytes();
             DeviceBuf np;
             np.ensure(static_cast<size_t>(new_cap) * ple_slot_bytes);
             if (pool_capacity > 0) {

@@ -77,6 +77,9 @@ struct Batch {
 #ifdef PERFUSE_NVJPEG
 
 inline void check_jpeg(nvjpegStatus_t rc, const char* op) {
+    if (rc == NVJPEG_STATUS_ALLOCATOR_FAILURE) {
+        throw std::runtime_error(std::string(op) + ": nvJPEG out of memory");
+    }
     if (rc != NVJPEG_STATUS_SUCCESS) {
         throw std::runtime_error(std::string(op) + ": nvJPEG status " + std::to_string(rc));
     }

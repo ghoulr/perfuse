@@ -72,6 +72,8 @@ priv linear struct SeqState {
     num_computed: u32
     published: u64 = 0u64
     step_tokens: u32
+    ever_submitted: bool = false
+    solo_pure_prefill: bool = true
     sample_slot: i32 = -1i32
     next_slot: i32 = -1i32
     generated_count: u32
@@ -385,7 +387,10 @@ priv fn admit_waiting(
             seq_done_and_drop(move s, .Length, mut alloc, model)
             sent = true
         } else {
-            let start = if s.images.is_empty() {
+            // Solo can supply a verified set of complete stateful prefix pages.
+            let start = if !s.blocks.is_empty() {
+                s.blocks.len() * alloc.block_size.to_u64()
+            } else if s.images.is_empty() {
                 alloc.reuse(s.all_tokens, mut s.blocks)
             } else { 0u64 }
             s.num_computed = start.to_u32()
@@ -620,6 +625,8 @@ priv fn step_once_mtp(
     }
     let sent = schedule_solo(mut solo, mut waiting, mut running, mut alloc, model, capacity, false, cfg)
     build_batch(mut running, alloc.block_size, mut batch)
+    solo_mark_batch_purity(mut running, batch, cfg.max_num_batched_tokens.to_u64())
+    let (capture_seq, capture_len) = solo_capture_candidate(model, cfg, alloc, running, batch, false)
     let submit_error: Option<str> = .None
     if !batch.token_ids.is_empty() {
         let ticket: Option<core.StepTicket> = try {
@@ -638,12 +645,20 @@ priv fn step_once_mtp(
                 e => Option<str>.Some("$e")
             }
             if err is .Some(msg) {
+                if !solo.prefix_tokens.is_empty() { solo_clear_snapshot(mut solo, mut alloc, model) }
                 fail_all_running(mut running, msg, mut alloc, model)
                 return true
             }
         }
     }
-    retire_sync(model, mut alloc, mut running, out.view_of(), capacity, submit_error) || sent
+    let retired = retire_sync(model, mut alloc, mut running, out.view_of(), capacity, submit_error)
+    if submit_error.is_none() && capture_len > 0u64 {
+        if solo_save_snapshot_now(mut solo, mut alloc, model, running, capture_seq, capture_len, false) is .Some(msg) {
+            fail_all_running(mut running, msg, mut alloc, model)
+            return true
+        }
+    }
+    retired || sent
 }
 
 /// Submit t+1 before collecting t. GPU stream order protects KV reuse after
@@ -675,6 +690,16 @@ priv fn step_once(
         .Solo => schedule_solo(mut solo, mut waiting, mut running, mut alloc, model, capacity, pending.is_some(), cfg)
     }
     build_batch(mut running, alloc.block_size, mut batch)
+    if cfg.mode == .Solo {
+        solo_mark_batch_purity(mut running, batch, cfg.max_num_batched_tokens.to_u64())
+    }
+    let (capture_seq, capture_len) = if cfg.mode == .Solo {
+        let cur_seq = if running.is_empty() { 0u64 } else { running[0].seq_id }
+        let other_in_flight = pending.is_some() && solo.pending_seq_id != cur_seq
+        solo_capture_candidate(model, cfg, alloc, running, batch, other_in_flight)
+    } else {
+        (0u64, 0u64)
+    }
 
     let submit_error: Option<str> = .None
     let current = if batch.token_ids.is_empty() {
@@ -689,14 +714,21 @@ priv fn step_once(
             }
         }
     }
+    let next_pending_seq = if current.is_some() && batch.seq_ids.len() == 1u64 {
+        batch.seq_ids[0]
+    } else {
+        0u64
+    }
     let err: Option<str> = .None
     let prev = std.mem.replace(mut pending, move current)
+    solo.pending_seq_id = next_pending_seq
     try {
         collect(model, move prev, mut out)?
     } catch {
         e => {
             err = .Some("$e")
             let discard = std.mem.replace(mut pending, Option<core.StepTicket>.None)
+            solo.pending_seq_id = 0u64
             try {
                 collect(model, move discard, mut out)?
             } catch {
@@ -705,10 +737,29 @@ priv fn step_once(
         }
     }
     if err is .Some(msg) {
+        if !solo.prefix_tokens.is_empty() { solo_clear_snapshot(mut solo, mut alloc, model) }
         fail_all_running(mut running, msg, mut alloc, model)
         return true
     }
-    retire(model, mut alloc, mut running, out.view_of(), capacity, submit_error) || sent
+    let retired = retire(model, mut alloc, mut running, out.view_of(), capacity, submit_error)
+    if cfg.mode == .Solo {
+        solo_settle_staged_snapshot(mut solo, mut alloc, model, running, submit_error.is_none())
+        if submit_error.is_none() && capture_len > 0u64 && pending.is_some() {
+            if solo_save_snapshot_now(mut solo, mut alloc, model, running, capture_seq, capture_len, true) is .Some(msg) {
+                let save_err = msg.clone()
+                let discard = std.mem.replace(mut pending, Option<core.StepTicket>.None)
+                solo.pending_seq_id = 0u64
+                try {
+                    collect(model, move discard, mut out)?
+                } catch {
+                    drain_error => save_err = "$msg, draining step failed: $drain_error"
+                }
+                fail_all_running(mut running, save_err, mut alloc, model)
+                return true
+            }
+        }
+    }
+    retired || sent
 }
 
 /// Dedicated single-owner Engine Actor running continuous batching + Paged KV until `cmd_rx` closes.

@@ -2,7 +2,7 @@
 
 Perfuse 是面向单卡本地推理的 OpenAI 兼容服务。Blood 负责请求、分词、调度和资源所有权，原生 CUDA 后端执行模型、采样和 KV 缓存操作。
 
-目前在 RTX 4090 上验证了 Qwen4-35B-A3B EXL3、Qwen3-VL-4B BF16 和 EXL3 的文本与 JPEG 输入。35B 支持量化 Engram 和可选的 MTP 投机解码，暂不支持跨请求前缀复用。服务还可同时加载 Cohere Transcribe 2.0 Q5_K 做语音转写。
+目前在 RTX 4090 上验证了 Qwen4-35B-A3B EXL3、Qwen3-VL-4B BF16 和 EXL3 的文本与 JPEG 输入。35B 支持量化 Engram、可选的 MTP 投机解码，以及 Solo 模式下的单份可复用纯文本前缀快照（可用 `--no-prefix-caching` 关闭）。服务还可同时加载 Cohere Transcribe 2.0 Q5_K 做语音转写。
 
 ## 构建
 
@@ -42,6 +42,12 @@ build/perfuse-server --model "$MODEL" --mode solo --draft-model mtp --port 8000
 单路且无人排队时，Solo 从每轮 3 个候选 token 开始，根据近期的验收情况在 2～4 个之间调整。剩余预算还会限制候选数。CUDA 12.8 及以上版本先在最近 32K 个 token 中查找与当前末尾完全相同的 24 个 token，命中时尝试沿用其后文，否则由 MTP 层提议。两种提案都由主模型逐个核对，服务只发送已确认的结果。
 
 采样、双路或预算不足时自动走普通解码。省略 `--draft-model mtp` 即关闭投机解码，CLI 和 Parallel 模式不接受该选项。
+
+### 多轮对话
+
+35B Solo 默认保留一份纯文本预填快照。客户端照常发送完整历史。引擎对比开头的 token，在 KV 页、预填分块和 QSA 池都对齐的最后一个完整边界恢复循环状态，至少重算末尾一个 token。修改快照覆盖的内容、物理页被回收或显存不足时会重新预填。带图请求和 Parallel 模式跳过这份快照。
+
+快照可跨请求命中，适合单用户本地服务。要测冷启动后的完整预填时间，或避免不同请求共享前缀，请使用 `--no-prefix-caching`。
 
 ### 请求示例
 

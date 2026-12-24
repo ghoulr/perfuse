@@ -67,6 +67,18 @@ shareable extern service CudaFfi {
         mut out_tokens: [u32],
         mut out_count: u32,
     ) -> i32 = "perfuse_cuda_collect_mtp_round"
+    fn save_prefix_snapshot(
+        handle: u64,
+        seq_id: u64,
+        prefix_len: u32,
+        tail_tokens: [u32],
+    ) -> i32 = "perfuse_cuda_qwen4_save_prefix_snapshot"
+    fn restore_prefix_snapshot(
+        handle: u64,
+        seq_id: u64,
+        prefix_len: u32,
+    ) -> i32 = "perfuse_cuda_qwen4_restore_prefix_snapshot"
+    fn clear_prefix_snapshot(handle: u64) = "perfuse_cuda_qwen4_clear_prefix_snapshot"
     fn release_seq(handle: u64, seq_id: u64) = "perfuse_cuda_release_seq"
     fn destroy(handle: u64) = "perfuse_cuda_destroy"
 }
@@ -250,6 +262,34 @@ pub layer Live: core.ModelRunner needs { CudaFfi } {
 
     fn release_seq(handle: u64, seq_id: u64) {
         CudaFfi.release_seq(handle, seq_id)
+    }
+
+    fn save_prefix_snapshot(
+        handle: u64,
+        seq_id: u64,
+        prefix_len: u32,
+        tail_tokens: [u32],
+    ) -> bool fails { core.EngineError } {
+        let rc = CudaFfi.save_prefix_snapshot(handle, seq_id, prefix_len, tail_tokens)
+        if rc < 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+        rc != 0i32
+    }
+
+    fn restore_prefix_snapshot(
+        handle: u64,
+        seq_id: u64,
+        prefix_len: u32,
+    ) fails { core.EngineError } {
+        let rc = CudaFfi.restore_prefix_snapshot(handle, seq_id, prefix_len)
+        if rc != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+    }
+
+    fn clear_prefix_snapshot(handle: u64) {
+        CudaFfi.clear_prefix_snapshot(handle)
     }
 
     fn destroy_model(handle: u64) {

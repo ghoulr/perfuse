@@ -10,7 +10,7 @@
 
 ```sh
 build/perfuse-server --model "$MODEL" --mode solo --port 8000 \
-  --max-seq-len 32768 --num-kv-blocks 2048
+  --max-seq-len 32768 --num-kv-blocks 2048 --no-prefix-caching
 ```
 
 在另一终端运行客户端。切换引擎时保持提示、采样、请求数和计时方式一致。

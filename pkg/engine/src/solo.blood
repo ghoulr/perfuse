@@ -4,9 +4,236 @@ namespace engine
 priv const PRIMARY_QUANTA: u32 = 4u32
 priv const SECONDARY_PREFILL_MAX: u64 = 32u64
 
-@derive(Copy)
 priv struct SoloState {
     primary_streak: u32 = 0u32
+    // A single text snapshot. Its pages are evictable in BlockAllocator.
+    prefix_tokens: Vec<u32> = []
+    // A nonzero ID defers reuse until the pipelined prefill ticket retires.
+    staged_seq_id: u64 = 0u64
+    pending_seq_id: u64 = 0u64
+}
+
+priv fn gcd_u64(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0u64 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    x
+}
+
+priv fn lcm_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    (a / gcd_u64(a, b)) * b
+}
+
+priv fn solo_prefix_snapshot_enabled(model: core.LoadedModel, cfg: EngineConfig) -> bool {
+    cfg.mode == .Solo && cfg.prefix_caching && model.meta.qwen4.is_some() && model.meta.config.use_fp8 == 0u8
+}
+
+priv fn solo_clear_snapshot(
+    mut solo: SoloState,
+    mut alloc: kv.BlockAllocator,
+    model: core.LoadedModel,
+) needs { core.ModelRunner } {
+    // A failed first save can own GPU memory before any token prefix is published.
+    solo.prefix_tokens.clear()
+    solo.staged_seq_id = 0u64
+    alloc.clear_weak_pins()
+    model.clear_prefix_snapshot()
+}
+
+priv fn solo_snapshot_matches(solo: SoloState, s: SeqState, capacity: u64) -> bool {
+    if solo.staged_seq_id != 0u64 || s.ever_submitted || s.generated_count > 0u32 ||
+        !s.images.is_empty() || is_cancelled(s.cancel) || s.max_new_tokens == 0u32 {
+        return false
+    }
+    let prefix_len = solo.prefix_tokens.len()
+    let n = s.all_tokens.len()
+    if prefix_len == 0u64 || n <= prefix_len || n > capacity {
+        return false
+    }
+    for i in 0u64..prefix_len {
+        if s.all_tokens[i] != solo.prefix_tokens[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Tracks whether a sequence has ever been submitted and whether its prefill has
+/// remained exclusively single-sequence full-chunk text execution.
+priv fn solo_mark_batch_purity(
+    mut running: Vec<SeqState>,
+    batch: core.StepBatch,
+    budget: u64,
+) {
+    let multi = batch.seq_ids.len() > 1u64
+    for s in mut running {
+        if s.step_tokens == 0u32 { continue }
+        s.ever_submitted = true
+        if multi || !s.images.is_empty() || !s.leases.is_empty() {
+            s.solo_pure_prefill = false
+        } else {
+            let end = s.num_computed.to_u64() + s.step_tokens.to_u64()
+            if end < s.all_tokens.len() && s.step_tokens.to_u64() != budget {
+                s.solo_pure_prefill = false
+            }
+        }
+    }
+}
+
+/// Checks if the current Solo batch reaches the last aligned full-chunk boundary
+/// (multiple of budget, KV block_size, and QSA compress_ratio) with at least one
+/// prompt token left for fresh logits and purely single-sequence text prefill history.
+priv fn solo_capture_candidate(
+    model: core.LoadedModel,
+    cfg: EngineConfig,
+    alloc: kv.BlockAllocator,
+    running: Vec<SeqState>,
+    batch: core.StepBatch,
+    other_in_flight: bool,
+) -> (u64, u64) {
+    if other_in_flight || !solo_prefix_snapshot_enabled(model, cfg) || running.len() != 1u64 {
+        return (0u64, 0u64)
+    }
+    if batch.seq_ids.len() != 1u64 || batch.seq_ids[0] != running[0].seq_id {
+        return (0u64, 0u64)
+    }
+    let .Some(q4) = model.meta.qwen4 else { return (0u64, 0u64) }
+    let s = running[0]
+    if !s.solo_pure_prefill || !s.images.is_empty() || !s.leases.is_empty() ||
+        is_cancelled(s.cancel) || s.media_error.is_some() {
+        return (0u64, 0u64)
+    }
+    if s.generated_count > 0u32 || s.sample_slot >= 0i32 || s.next_slot >= 0i32 {
+        return (0u64, 0u64)
+    }
+    let b = cfg.max_num_batched_tokens.to_u64()
+    let step = s.step_tokens.to_u64()
+    let end = s.num_computed.to_u64() + step
+    let total = s.all_tokens.len()
+    let bs = alloc.block_size.to_u64()
+    let cr = if q4.indexer_compress_ratio == 0u32 { 1u64 } else { q4.indexer_compress_ratio.to_u64() }
+    if b == 0u64 || bs == 0u64 || step != b || total <= 1u64 {
+        return (0u64, 0u64)
+    }
+    let step_align = lcm_u64(b, lcm_u64(bs, cr))
+    if step_align == 0u64 {
+        return (0u64, 0u64)
+    }
+    let target = ((total - 1u64) / step_align) * step_align
+    if target == 0u64 || end != target || s.blocks.len() < end / bs {
+        return (0u64, 0u64)
+    }
+    (s.seq_id, end)
+}
+
+priv fn solo_save_snapshot_now(
+    mut solo: SoloState,
+    mut alloc: kv.BlockAllocator,
+    model: core.LoadedModel,
+    running: Vec<SeqState>,
+    capture_seq: u64,
+    capture_len: u64,
+    staged: bool,
+) -> Option<str> needs { core.ModelRunner } {
+    if capture_len == 0u64 || running.len() != 1u64 { return Option<str>.None }
+    let .Some(q4) = model.meta.qwen4 else { return Option<str>.None }
+    let s = running[0]
+    if s.seq_id != capture_seq || !s.solo_pure_prefill || !s.images.is_empty() || !s.leases.is_empty() ||
+        is_cancelled(s.cancel) || s.media_error.is_some() || s.num_computed.to_u64() != capture_len {
+        return Option<str>.None
+    }
+    let num_blocks = capture_len / alloc.block_size.to_u64()
+    if s.blocks.len() < num_blocks { return Option<str>.None }
+    let tail_len = if q4.ngram_size > 1u32 { (q4.ngram_size - 1u32).to_u64() } else { 0u64 }
+    let tail_start = if capture_len > tail_len { capture_len - tail_len } else { 0u64 }
+    let tail = s.all_tokens.slice(tail_start, capture_len)
+    let saved = try {
+        Result<bool, core.EngineError>.Ok(model.save_prefix_snapshot(capture_seq, capture_len.to_u32(), tail.view_of())?)
+    } catch {
+        e => Result<bool, core.EngineError>.Err(e)
+    }
+    match saved {
+        .Ok(true) => {
+            alloc.snapshot_pins(s.blocks.view_of(), num_blocks)
+            solo.prefix_tokens = s.all_tokens.slice(0u64, capture_len)
+            solo.staged_seq_id = if staged { capture_seq } else { 0u64 }
+            Option<str>.None
+        }
+        .Ok(false) => Option<str>.None
+        .Err(e) => {
+            solo_clear_snapshot(mut solo, mut alloc, model)
+            Option<str>.Some("$e")
+        }
+    }
+}
+
+priv fn solo_settle_staged_snapshot(
+    mut solo: SoloState,
+    mut alloc: kv.BlockAllocator,
+    model: core.LoadedModel,
+    running: Vec<SeqState>,
+    step_ok: bool,
+) needs { core.ModelRunner } {
+    if solo.staged_seq_id == 0u64 { return }
+    let alive = step_ok && for i in 0u64..running.len() {
+        if running[i].seq_id == solo.staged_seq_id && !is_cancelled(running[i].cancel) &&
+            running[i].media_error.is_none() {
+            break true
+        }
+    } else { false }
+    solo.staged_seq_id = 0u64
+    if !alive { solo_clear_snapshot(mut solo, mut alloc, model) }
+}
+
+priv fn is_media_oom(err: Option<str>) -> bool {
+    let .Some(msg) = err else { return false }
+    msg.contains("out of memory")
+}
+
+/// If media encoding hit CUDA OOM while an optional text prefix snapshot holds GPU memory,
+/// release the snapshot buffers once and retry encoding before surfacing the error.
+priv fn solo_retry_admitted_media(
+    mut solo: SoloState,
+    mut s: SeqState,
+    model: core.LoadedModel,
+    mut budget: u64,
+    token_cap: u64,
+    mut alloc: kv.BlockAllocator,
+) needs { core.ModelRunner } {
+    if !is_media_oom(s.media_error) || s.media_pending || solo.prefix_tokens.is_empty() {
+        return
+    }
+    solo_clear_snapshot(mut solo, mut alloc, model)
+    s.media_error = .None
+    let start = s.num_computed.to_u64()
+    let cap_tokens = s.blocks.len() * alloc.block_size.to_u64()
+    let max_fit = if cap_tokens > start { cap_tokens - start } else { 0u64 }
+    let want = std.num.min(s.all_tokens.len() - start, std.num.min(max_fit, std.num.min(budget, token_cap)))
+    if want > 0u64 && media_ready(mut s, model, start + want) {
+        s.step_tokens = want.to_u32()
+        budget -= want
+    }
+}
+
+priv fn solo_media_ready(
+    mut solo: SoloState,
+    mut s: SeqState,
+    model: core.LoadedModel,
+    end: u64,
+    mut alloc: kv.BlockAllocator,
+) -> bool needs { core.ModelRunner } {
+    if media_ready(mut s, model, end) { return true }
+    if is_media_oom(s.media_error) && !s.media_pending && !solo.prefix_tokens.is_empty() {
+        solo_clear_snapshot(mut solo, mut alloc, model)
+        s.media_error = .None
+        return media_ready(mut s, model, end)
+    }
+    false
 }
 
 priv fn solo_secondary_prefill_cap(cfg: EngineConfig) -> u64 {
@@ -66,6 +293,7 @@ priv fn solo_preempt_secondary(
 /// Admits at most one valid request from the front of `waiting`, preserving strict FIFO order.
 /// Returns `(sent_immediate_event, admitted_into_running)`.
 priv fn solo_admit_one(
+    mut solo: SoloState,
     mut waiting: Vec<SeqState>,
     mut running: Vec<SeqState>,
     mut alloc: kv.BlockAllocator,
@@ -80,13 +308,19 @@ priv fn solo_admit_one(
     let left = allowance
     let sent = admit_waiting(mut waiting, mut running, mut alloc, model, mut left, capacity, before + 1u64, .Some(headroom))
     budget -= allowance - left
-    (sent, running.len() > before)
+    let admitted = running.len() > before
+    if admitted {
+        let last = running.len() - 1u64
+        solo_retry_admitted_media(mut solo, mut running[last], model, mut budget, token_cap, mut alloc)
+    }
+    (sent, admitted)
 }
 
 /// Schedules primary (`running[0]`). Returns `(need_drain, preempted_secondary)`.
 /// When KV blocks are exhausted, drains an in-flight ticket first or preempts secondary so
 /// primary always makes forward progress within capacity.
 priv fn solo_schedule_primary(
+    mut solo: SoloState,
     mut running: Vec<SeqState>,
     mut waiting: Vec<SeqState>,
     mut alloc: kv.BlockAllocator,
@@ -116,7 +350,7 @@ priv fn solo_schedule_primary(
     }
     if take == 0u64 { return (false, false) }
     if alloc_blocks_for_seq(mut running[0], start + take, mut alloc) {
-        if media_ready(mut running[0], model, start + take) {
+        if solo_media_ready(mut solo, mut running[0], model, start + take, mut alloc) {
             running[0].step_tokens = take.to_u32()
             budget -= take
         }
@@ -128,7 +362,7 @@ priv fn solo_schedule_primary(
     }
     if solo_preempt_secondary(mut running, mut waiting, mut alloc, model, mut sent) {
         if alloc_blocks_for_seq(mut running[0], start + take, mut alloc) {
-            if media_ready(mut running[0], model, start + take) {
+            if solo_media_ready(mut solo, mut running[0], model, start + take, mut alloc) {
                 running[0].step_tokens = take.to_u32()
                 budget -= take
             }
@@ -141,6 +375,7 @@ priv fn solo_schedule_primary(
 /// Schedules secondary (`running[1]`) with a bounded prefill slice, respecting primary KV
 /// headroom on block expansion and without preempting primary.
 priv fn solo_schedule_secondary(
+    mut solo: SoloState,
     mut running: Vec<SeqState>,
     mut alloc: kv.BlockAllocator,
     model: core.LoadedModel,
@@ -162,7 +397,7 @@ priv fn solo_schedule_secondary(
     let take = fit_tokens(running[1], start, want, alloc, headroom)
     if take == 0u64 { return false }
     if alloc_blocks_for_seq(mut running[1], start + take, mut alloc) {
-        if media_ready(mut running[1], model, start + take) {
+        if solo_media_ready(mut solo, mut running[1], model, start + take, mut alloc) {
             running[1].step_tokens = take.to_u32()
             budget -= take
             return true
@@ -198,17 +433,44 @@ priv fn schedule_solo(
 
     // Empty active set: admit primary immediately with full budget.
     if running.is_empty() {
-        let (s, admitted) = solo_admit_one(mut waiting, mut running, mut alloc, model, mut budget, capacity, budget, 0u64)
+        let restore = false
+        if solo_prefix_snapshot_enabled(model, cfg) && !waiting.is_empty() &&
+            solo_snapshot_matches(solo, waiting[0], capacity) {
+            // Restore needs an idle stream and unmodified, full KV pages.
+            if in_flight { return sent }
+            if move alloc.try_acquire_pins() is .Some(blocks) {
+                let old = std.mem.replace(mut waiting[0].blocks, move blocks)
+                alloc.free_all(move old)
+                restore = true
+            } else {
+                solo_clear_snapshot(mut solo, mut alloc, model)
+            }
+        }
+        let (s, admitted) = solo_admit_one(mut solo, mut waiting, mut running, mut alloc, model, mut budget, capacity, budget, 0u64)
         sent = sent || s
         if !admitted {
             solo.primary_streak = 0u32
             return sent
         }
+        if restore {
+            try {
+                model.restore_prefix_snapshot(running[0].seq_id, running[0].num_computed)?
+            } catch {
+                e => {
+                    solo_clear_snapshot(mut solo, mut alloc, model)
+                    fail_all_running(mut running, "$e", mut alloc, model)
+                    return true
+                }
+            }
+        }
         // Only co-admit secondary on the first step if primary is currently blocked (e.g. media).
         if max_active >= 2u64 && running[0].step_tokens == 0u32 && !waiting.is_empty() && budget > 0u64 {
             let headroom = solo_primary_headroom(running[0], alloc, capacity)
-            let (s2, _) = solo_admit_one(mut waiting, mut running, mut alloc, model, mut budget, capacity, sec_cap, headroom)
+            let (s2, admitted2) = solo_admit_one(mut solo, mut waiting, mut running, mut alloc, model, mut budget, capacity, sec_cap, headroom)
             sent = sent || s2
+            if admitted2 && running.len() == 2u64 {
+                running[1].solo_pure_prefill = false
+            }
         }
         solo.primary_streak = if running[0].step_tokens > 0u32 && max_active >= 2u64 && !waiting.is_empty() {
             1u32
@@ -232,14 +494,17 @@ priv fn schedule_solo(
     let fair_turn = solo.primary_streak >= PRIMARY_QUANTA
     if budget == 1u64 && fair_turn && max_active >= 2u64 {
         if running.len() == 2u64 {
-            if solo_schedule_secondary(mut running, mut alloc, model, mut budget, capacity, cfg) {
+            if solo_schedule_secondary(mut solo, mut running, mut alloc, model, mut budget, capacity, cfg) {
                 solo.primary_streak = 0u32
                 return sent
             }
         } else if !waiting.is_empty() {
             let headroom = solo_primary_headroom(running[0], alloc, capacity)
-            let (s, admitted) = solo_admit_one(mut waiting, mut running, mut alloc, model, mut budget, capacity, 1u64, headroom)
+            let (s, admitted) = solo_admit_one(mut solo, mut waiting, mut running, mut alloc, model, mut budget, capacity, 1u64, headroom)
             sent = sent || s
+            if admitted && running.len() == 2u64 {
+                running[1].solo_pure_prefill = false
+            }
             if admitted && running.len() == 2u64 && running[1].step_tokens > 0u32 {
                 solo.primary_streak = 0u32
                 return sent
@@ -259,7 +524,7 @@ priv fn schedule_solo(
         0u64
     }
     let (need_drain, preempted) = solo_schedule_primary(
-        mut running, mut waiting, mut alloc, model, mut budget, reserve, capacity, in_flight, mut sent
+        mut solo, mut running, mut waiting, mut alloc, model, mut budget, reserve, capacity, in_flight, mut sent
     )
     if need_drain {
         return sent
@@ -267,14 +532,17 @@ priv fn schedule_solo(
 
     let secondary_ran = false
     if running.len() == 2u64 {
-        secondary_ran = solo_schedule_secondary(mut running, mut alloc, model, mut budget, capacity, cfg)
+        secondary_ran = solo_schedule_secondary(mut solo, mut running, mut alloc, model, mut budget, capacity, cfg)
     } else if !preempted && running.len() == 1u64 && max_active >= 2u64 && !waiting.is_empty() && budget > 0u64 {
         let safe_boundary = decoding(running[0]) || running[0].step_tokens == 0u32 || fair_turn
         if safe_boundary {
             let headroom = solo_primary_headroom(running[0], alloc, capacity)
             let cap = if is_cancelled(running[0].cancel) { budget } else { sec_cap }
-            let (s, admitted) = solo_admit_one(mut waiting, mut running, mut alloc, model, mut budget, capacity, cap, headroom)
+            let (s, admitted) = solo_admit_one(mut solo, mut waiting, mut running, mut alloc, model, mut budget, capacity, cap, headroom)
             sent = sent || s
+            if admitted && running.len() == 2u64 {
+                running[1].solo_pure_prefill = false
+            }
             secondary_ran = admitted && running.len() == 2u64 && running[1].step_tokens > 0u32
         }
     }

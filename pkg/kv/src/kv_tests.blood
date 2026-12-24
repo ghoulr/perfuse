@@ -83,3 +83,54 @@ test "recycling a prefix cannot match stale descendants or different token block
     a.free_all(move held)
     assert a.num_free() == 2u64
 }
+
+test "weak snapshot pins stay evictable, reacquire cleanly, and invalidate on recycle" {
+    let a = BlockAllocator.new(4u32, 16u32, false)
+    let .Some(b1) = a.alloc_n(2u64) else { assert false; return }
+    let first = b1[0].id()
+    let second = b1[1].id()
+    a.snapshot_pins(b1.view_of(), 2u64)
+    // Snapshot blocks remain in use until freed; freeing puts them into idle without blocking num_free.
+    a.free_all(move b1)
+    assert a.num_free() == 4u64
+
+    // A short allocation prefers free_list and leaves weak-cached snapshot blocks intact.
+    let .Some(short) = a.alloc_n(2u64) else { assert false; return }
+    assert short[0].id() != first && short[0].id() != second
+    assert short[1].id() != first && short[1].id() != second
+    a.free_all(move short)
+    assert a.num_free() == 4u64
+
+    // First reacquire succeeds with identical physical block IDs and stays reusable after release.
+    let .Some(hit1) = a.try_acquire_pins() else { assert false; return }
+    assert hit1.len() == 2u64 && hit1[0].id() == first && hit1[1].id() == second
+    assert a.num_free() == 2u64
+    // While held (refs == 1), a second acquire must fail atomically.
+    match a.try_acquire_pins() {
+        .None => {}
+        .Some(dup) => { a.free_all(move dup); assert false }
+    }
+    a.free_all(move hit1)
+    assert a.num_free() == 4u64
+
+    // Second reacquire also succeeds before any eviction.
+    let .Some(hit2) = a.try_acquire_pins() else { assert false; return }
+    a.free_all(move hit2)
+    assert a.num_free() == 4u64
+
+    // Under pressure, allocating 3 blocks evicts one weak-cached block and bumps its version.
+    let .Some(pressure) = a.alloc_n(3u64) else { assert false; return }
+    assert a.num_free() == 1u64
+    a.free_all(move pressure)
+    assert a.num_free() == 4u64
+    match a.try_acquire_pins() {
+        .None => {}
+        .Some(stale) => { a.free_all(move stale); assert false }
+    }
+
+    a.clear_weak_pins()
+    assert a.num_free() == 4u64
+    let .Some(all) = a.alloc_n(4u64) else { assert false; return }
+    a.free_all(move all)
+    assert a.num_free() == 4u64
+}
