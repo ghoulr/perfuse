@@ -203,6 +203,84 @@ priv fn load_shard(
     }
 }
 
+priv fn shard_names(names: Map<str, str>) -> Set<str> {
+    let shards: Set<str> = Set.new()
+    for file in names.values_view() {
+        let _ = shards.insert(file.clone())
+    }
+    shards
+}
+
+priv fn scan_expert_shard(
+    dir: str,
+    shard: str,
+    mut tensors: Map<str, u64>,
+) needs { std.sys.Fs } fails { EngineError } {
+    let file = SafetensorsFile.open(std.path.join(dir, shard))?
+    defer SafetensorsFile.close(move file)
+    let prefix = "model.language_model."
+    for entry in file.tensors {
+        if !entry.name.ends_with(".trellis") || !entry.name.contains(".mlp.experts.") { continue }
+        let name = if entry.name.starts_with(prefix) {
+            "model.${entry.name[prefix.len()..entry.name.len()]}"
+        } else {
+            entry.name.clone()
+        }
+        if tensors.contains(name) {
+            fail EngineError.InvalidWeights { msg: "duplicate expert trellis tensor: $name" }
+        }
+        tensors.insert(name, entry.data_end - entry.data_start)
+    }
+}
+
+/// Read only shard headers. Each main-model expert may have a different bitrate.
+priv fn scan_qwen4_expert_trellis_bytes(
+    dir: str,
+    num_layers: u32,
+    num_experts: u32,
+) -> Vec<u64> needs { std.sys.Fs } fails { EngineError } {
+    if num_layers == 0u32 || num_layers > 64u32 || num_experts == 0u32 || num_experts > 512u32 {
+        fail EngineError.InvalidConfig { msg: "unsupported Qwen4 layer or expert count for --offload-mib" }
+    }
+    let tensors: Map<str, u64> = Map.new()
+    let path = std.path.join(dir, "model.safetensors.index.json")
+    if !file_exists(path)? {
+        scan_expert_shard(dir, "model.safetensors", mut tensors)?
+    } else {
+        let names = weight_map(read_json(path)?)?
+        for file in shard_names(names).items_view() {
+            scan_expert_shard(dir, file, mut tensors)?
+        }
+    }
+    let sizes: Vec<u64> = Vec.with_capacity(num_layers.to_u64() * num_experts.to_u64())
+    for layer in 0u64..num_layers.to_u64() {
+        for expert in 0u64..num_experts.to_u64() {
+            let total = 0u64
+            for proj in ["gate", "up", "down"] {
+                let name = "model.layers.$layer.mlp.experts.$expert.${proj}_proj.trellis"
+                let .Some(n) = tensors.lookup(name) else {
+                    fail EngineError.InvalidWeights { msg: "missing expert trellis tensor: $name" }
+                }
+                if n > std.u64.MAX - total {
+                    fail EngineError.InvalidWeights { msg: "expert trellis size overflow for $name" }
+                }
+                total += n
+            }
+            sizes.push(total)
+        }
+    }
+    sizes
+}
+
+priv fn is_exl3_quantization(raw: str) -> bool fails { EngineError } {
+    if raw.is_empty() { return false }
+    try {
+        std.json.Cursor.new(raw).field("quant_method")?.as_str()? == "exl3"
+    } catch {
+        std.json.Bad { .. } => fail EngineError.InvalidConfig { msg: "invalid quantization_config" }
+    }
+}
+
 priv fn load_weights(handle: u64, dir: str, vl: bool) needs { std.sys.Fs, ModelRunner } fails { EngineError } {
     let path = std.path.join(dir, "model.safetensors.index.json")
     let names: Map<str, str> = Map.new()
@@ -211,11 +289,7 @@ priv fn load_weights(handle: u64, dir: str, vl: bool) needs { std.sys.Fs, ModelR
         return
     }
     names = weight_map(read_json(path)?)?
-    let shards: Set<str> = Set.new()
-    for file in names.values_view() {
-        let _ = shards.insert(file.clone())
-    }
-    for file in shards.items_view() {
+    for file in shard_names(names).items_view() {
         load_shard(handle, dir, file, true, mut names, vl)?
     }
     if !names.is_empty() {

@@ -68,6 +68,12 @@ build/perfuse-server --model "$MODEL" --mode solo --kv-cache-dtype int4 \
 
 可用 `cmake --build pkg/backend_cuda/csrc/build --target check_qwen4_kv` 构建数值测试，再运行 `pkg/backend_cuda/csrc/build/test_cuda_qwen4_kv`。测试涵盖量化、MTP 回填、分页注意力和 256K 末端的 CUDA Graph 重放。
 
+### 35B 权重卸载
+
+显存不足时，CLI 和服务端可用 `--offload-mib 970` 将这份 35B EXL3 权重的输入词嵌入放到页锁定主机内存。GPU 通过 PCIe 直接读取需要的行。默认值 `0` 关闭卸载，非零值至少要能容纳完整词嵌入。
+
+更高的目标值还会卸载部分 MoE 专家的压缩权重，按完整专家向上取整。加载时先读取分片头部，按层均匀选取编号靠后的专家。模型没有提供实际访问频率，命中这些专家会占用 PCIe 带宽，尤其影响长输入。优先尝试仅卸载词嵌入。
+
 ### Qwen4 工具调用
 
 `/v1/chat/completions` 支持函数工具和多轮调用。使用 `tools` 提供定义，`tool_choice` 默认 `auto`，设为 `none` 可关闭本轮调用。

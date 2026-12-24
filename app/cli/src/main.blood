@@ -13,6 +13,7 @@ priv struct CliArgs {
     mode: InputMode
     max_new_tokens: u32
     max_seq_len: u32
+    offload_mib: u32
     use_fp8: bool
     kv_cache_dtype: core.KvCacheDType
 }
@@ -65,6 +66,7 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
     let enable_thinking = false
     let max_new_tokens = 128u32
     let max_seq_len = 2048u32
+    let offload_mib = 0u32
     let use_fp8 = false
     let kv_cache_dtype = core.KvCacheDType.Fp16
 
@@ -115,6 +117,12 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
                 fail core.EngineError.InvalidConfig { msg: "--draft-model mtp is only supported by perfuse-server in --mode solo" }
             }
             i += 2u64
+        } else if arg == "--offload-mib" {
+            if i + 1u64 >= args.len() {
+                fail core.EngineError.InvalidConfig { msg: "missing value for --offload-mib" }
+            }
+            offload_mib = parse_u32_flag(args[i + 1u64], "--offload-mib")?
+            i += 2u64
         } else if arg == "--fp8" {
             use_fp8 = true
             i = i + 1u64
@@ -143,7 +151,7 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
     if !image_paths.is_empty() && (!has_prompt || has_ids || has_encode || raw) {
         fail core.EngineError.InvalidConfig { msg: "--image requires a chat --prompt" }
     }
-    CliArgs { image_paths, model_dir, mode, max_new_tokens, max_seq_len, use_fp8, draft_model, kv_cache_dtype }
+    CliArgs { image_paths, model_dir, mode, max_new_tokens, max_seq_len, use_fp8, draft_model, kv_cache_dtype, offload_mib }
 }
 
 priv fn format_ids(ids: [u32]) -> str {
@@ -218,10 +226,10 @@ priv fn run_cli(cfg: CliArgs) needs { std.sys.Fs, std.sys.Stdio, core.ModelRunne
 
             let t1 = std.perf.now_ns()
             let num_blocks = ((cfg.max_seq_len.to_u64() + 15u64) / 16u64).to_u32()
-            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, num_blocks, 16u32, cfg.use_fp8, cfg.draft_model, cfg.kv_cache_dtype)?
+            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, num_blocks, 16u32, cfg.use_fp8, cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib)?
             defer core.LoadedModel.close(move model)
             let model_ms = (std.perf.now_ns() - t1) / 1000000u64
-            std.sys.Stdio.eprintln("perfuse: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=cuda, fp8=${cfg.use_fp8}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model})")
+            std.sys.Stdio.eprintln("perfuse: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=cuda, fp8=${cfg.use_fp8}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model}, offload_mib=${cfg.offload_mib})")
 
             let formatted = if raw {
                 text.clone()
@@ -252,10 +260,10 @@ priv fn run_cli(cfg: CliArgs) needs { std.sys.Fs, std.sys.Stdio, core.ModelRunne
         .TokenIds { ids } => {
             let t0 = std.perf.now_ns()
             let num_blocks = ((cfg.max_seq_len.to_u64() + 15u64) / 16u64).to_u32()
-            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, num_blocks, 16u32, cfg.use_fp8, cfg.draft_model, cfg.kv_cache_dtype)?
+            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, num_blocks, 16u32, cfg.use_fp8, cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib)?
             defer core.LoadedModel.close(move model)
             let model_ms = (std.perf.now_ns() - t0) / 1000000u64
-            std.sys.Stdio.eprintln("perfuse: loaded model in ${model_ms}ms (backend=cuda, fp8=${cfg.use_fp8}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model})")
+            std.sys.Stdio.eprintln("perfuse: loaded model in ${model_ms}ms (backend=cuda, fp8=${cfg.use_fp8}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model}, offload_mib=${cfg.offload_mib})")
 
             let t1 = std.perf.now_ns()
             let res = model.generate(ids.view_of(), cfg.max_new_tokens, core.SamplingParams.greedy())?

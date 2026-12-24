@@ -122,6 +122,7 @@ pub fn LoadedModel.from_dir(
     use_fp8: bool = false,
     draft_model: str = "",
     kv_cache_dtype: KvCacheDType = .Fp16,
+    offload_mib: u32 = 0u32,
 ) -> LoadedModel needs { std.sys.Fs, ModelRunner } fails { EngineError } {
     if num_kv_blocks == 0u32 || block_size == 0u32 {
         fail EngineError.InvalidConfig { msg: "num_kv_blocks and block_size must be > 0" }
@@ -133,9 +134,25 @@ pub fn LoadedModel.from_dir(
     meta.model_dir = model_dir.clone()
     meta.kv_cache_dtype = kv_cache_dtype
     meta.validate_kv_cache_dtype()?
+    if offload_mib > 0u32 {
+        let .Some(q4) = meta.qwen4 else {
+            fail EngineError.InvalidConfig { msg: "--offload-mib is only supported for Qwen4 EXL3 models" }
+        }
+        if !is_exl3_quantization(meta.quantization_config)? {
+            fail EngineError.InvalidConfig { msg: "--offload-mib is only supported for Qwen4 EXL3 models" }
+        }
+        meta.offload_mib = offload_mib
+        let embed_bytes = meta.config.vocab_size.to_u64() * meta.config.hidden_size.to_u64() * 2u64
+        if offload_mib.to_u64() * 1048576u64 > embed_bytes {
+            meta.offload_expert_bytes = scan_qwen4_expert_trellis_bytes(
+                model_dir, meta.config.num_hidden_layers, q4.num_experts
+            )?
+        }
+    }
     merge_generation_config(gen_config_path, mut meta)?
     let handle = ModelRunner.init_model(meta)?
     errdefer ModelRunner.destroy_model(handle)
+    meta.offload_expert_bytes = []
 
     let mtp_rounds = false
     if draft_model == "mtp" {

@@ -49,41 +49,55 @@ void check_cublas(cublasStatus_t st, const char* what) {
 struct DeviceBuf {
     void* ptr = nullptr;
     size_t bytes = 0;
+    bool owned = true;
 
     DeviceBuf() = default;
     ~DeviceBuf() { reset(); }
     DeviceBuf(const DeviceBuf&) = delete;
     DeviceBuf& operator=(const DeviceBuf&) = delete;
-    DeviceBuf(DeviceBuf&& o) noexcept : ptr(o.ptr), bytes(o.bytes) {
+    DeviceBuf(DeviceBuf&& o) noexcept : ptr(o.ptr), bytes(o.bytes), owned(o.owned) {
         o.ptr = nullptr;
         o.bytes = 0;
+        o.owned = true;
     }
     DeviceBuf& operator=(DeviceBuf&& o) noexcept {
         if (this != &o) {
             reset();
             ptr = o.ptr;
             bytes = o.bytes;
+            owned = o.owned;
             o.ptr = nullptr;
             o.bytes = 0;
+            o.owned = true;
         }
         return *this;
     }
 
+    static DeviceBuf view(void* dev_ptr, size_t nbytes) {
+        DeviceBuf b;
+        b.ptr = dev_ptr;
+        b.bytes = nbytes;
+        b.owned = false;
+        return b;
+    }
+
     void reset() {
         if (ptr != nullptr) {
-            cudaFree(ptr);
+            if (owned) cudaFree(ptr);
             ptr = nullptr;
             bytes = 0;
+            owned = true;
         }
     }
 
     // Returns true if underlying pointer was reallocated (invalidating captured CUDA graphs).
     bool ensure(size_t need_bytes) {
-        if (need_bytes <= bytes) return false;
+        if (owned && need_bytes <= bytes) return false;
         reset();
         if (need_bytes > 0) {
             check_cuda(cudaMalloc(&ptr, need_bytes), "cudaMalloc");
             bytes = need_bytes;
+            owned = true;
         }
         return true;
     }
@@ -1855,6 +1869,7 @@ struct StepMetadata {
 #include "speculative.cuh"
 #include "eagle.cuh"
 #include "qwen4_kv.cuh"
+#include "qwen4_offload.cuh"
 #include "qwen4.cuh"
 #include "qwen4_mtp.cuh"
 #include "qwen4_mtp_rounds.cuh"
@@ -1896,6 +1911,7 @@ struct Qwen3CudaState {
     std::unordered_map<uint64_t, std::unique_ptr<vision::Features>> images;
     DeviceBuf image_grid;
     bool use_exl3 = false;
+    std::unique_ptr<qwen4::OffloadPool> qwen4_offload;
     std::unique_ptr<qwen4::Engine> qwen4;
     std::unique_ptr<qwen4_mtp::Engine> qwen4_mtp;
     std::unique_ptr<qwen4_mtp::RoundsEngine> qwen4_mtp_rounds;
@@ -1953,8 +1969,11 @@ struct Qwen3CudaState {
         qwen4_mtp_rounds.reset();
         qwen4_mtp.reset();
         qwen4.reset();
+        embed_tokens.reset();
+        raw_weights.clear();
         decode_graphs.clear();
         gemm_cache.clear();
+        qwen4_offload.reset();
         if (lt_handle) cublasLtDestroy(lt_handle);
         if (stream) cudaStreamDestroy(stream);
     }
@@ -3026,6 +3045,9 @@ struct Qwen3CudaState {
         graph_max_blocks = static_cast<int>((cfg.max_seq_len + blk_size - 1) / blk_size);
 
         if (qwen4) {
+            if (qwen4_offload) {
+                qwen4_offload->finalize_and_verify();
+            }
             qwen4->finalize(*this, n_blocks, blk_size, !qwen4_mtp);
             if (qwen4_mtp) {
                 qwen4_mtp->finalize(*this, *qwen4, n_blocks, blk_size);
@@ -3647,6 +3669,32 @@ int32_t perfuse_cuda_configure_qwen4(uint64_t handle, const PerfuseCudaQwen4Conf
     }
 }
 
+int32_t perfuse_cuda_configure_qwen4_offload(uint64_t handle, uint32_t offload_mib,
+                                             const uint64_t* expert_bytes_ptr, size_t expert_bytes_len) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
+        if (state->finalized || !state->raw_weights.empty()) {
+            throw std::runtime_error("Qwen4 offload must be configured before loading weights");
+        }
+        if (offload_mib == 0) return 0;
+        if (!state->qwen4 || !state->use_exl3) {
+            throw std::runtime_error("--offload-mib is only supported for Qwen4 EXL3 models");
+        }
+        if (state->qwen4_offload) {
+            throw std::runtime_error("Qwen4 offload is already configured");
+        }
+        auto pool = std::make_unique<qwen4::OffloadPool>();
+        pool->init(state->cfg, state->qwen4->cfg, offload_mib, expert_bytes_ptr, expert_bytes_len);
+        state->qwen4_offload = std::move(pool);
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
 int32_t perfuse_cuda_configure_qwen4_mtp(uint64_t handle) {
     clear_error();
     if (!handle) { set_error("invalid model handle"); return -1; }
@@ -3806,6 +3854,9 @@ int32_t perfuse_cuda_load_weight(
     if (data_len > 0 && !data_ptr) { set_error("null data_ptr"); return -1; }
     try {
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        if (state->finalized) {
+            throw std::runtime_error("cannot load weights after finalize");
+        }
         std::string name(reinterpret_cast<const char*>(name_ptr), name_len);
         const bool visual = name.rfind("model.visual.", 0) == 0;
         if (visual && !perfuse_cuda_supports_images(handle)) return 0;
@@ -3848,12 +3899,18 @@ int32_t perfuse_cuda_load_weight(
         if (expected_bytes != data_len) {
             throw std::runtime_error("weight byte length mismatch for: " + name);
         }
+        if (state->raw_weights.count(name)) {
+            throw std::runtime_error("duplicate weight: " + name);
+        }
 
         LoadedWeight lw;
         if (dtype_code == 8) {
             if (shape_len) throw std::runtime_error("expected scalar codebook marker: " + name);
             lw.dtype = 8;
             std::memcpy(&lw.marker, data_ptr, sizeof(lw.marker));
+        } else if (state->qwen4_offload &&
+                   state->qwen4_offload->try_load_weight(name, dtype_code, shape, data_ptr, data_len, lw)) {
+            // Loaded directly into mapped pinned host memory; no VRAM allocation needed.
         } else {
             size_t bytes = size_t(numel) * 2;
             lw.buf.ensure(bytes);
