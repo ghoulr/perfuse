@@ -157,13 +157,8 @@ __device__ __forceinline__ void had128(float (&v)[4], int lane) {
 
 // Store a transformed activation tile in MMA operand order. Each lane then
 // loads all four FP16 pairs in one vector transaction. Pad only the last tile.
-__global__ void transform(const fp16* x, const fp16* scale, fp16* y, int width, int rows) {
-    int col = blockIdx.x*128 + threadIdx.x*4;
-    int row = blockIdx.y;
-    scale += size_t(blockIdx.z)*width;
-    y += size_t(blockIdx.z)*gridDim.y*width;
-    size_t i = size_t(min(row, rows-1))*width + col;
-    auto a = *reinterpret_cast<const Pack<fp16>*>(x+i);
+__device__ __forceinline__ void write_tile(Pack<fp16> a, const fp16* scale, fp16* y,
+                                           int width, int rows, int col, int row) {
     auto w = *reinterpret_cast<const Pack<fp16>*>(scale+col);
     float v[4];
     #pragma unroll
@@ -184,12 +179,21 @@ __global__ void transform(const fp16* x, const fp16* scale, fp16* y, int width, 
     dst[4] = pair_bits(fp16(v[2]), fp16(v[3]));
 }
 
-// For up to 16 rows each warp reuses one activation tile over four output
+__global__ void transform(const fp16* x, const fp16* scale, fp16* y, int width, int rows) {
+    int col = blockIdx.x*128 + threadIdx.x*4;
+    int row = blockIdx.y;
+    scale += size_t(blockIdx.z)*width;
+    y += size_t(blockIdx.z)*gridDim.y*width;
+    size_t i = size_t(min(row, rows-1))*width + col;
+    auto a = *reinterpret_cast<const Pack<fp16>*>(x+i);
+    write_tile(a, scale, y, width, rows, col, row);
+}
+
+// For up to 16 rows each warp reuses one activation tile over up to four output
 // tiles. Larger inputs also reuse each trellis fragment across two row tiles.
-template<int Rate, int Book, int MT, bool Single>
+template<int Rate, int Book, int MT, bool Single, int NT = 4/MT>
 __global__ void product(const fp16* __restrict__ x, const uint32_t* __restrict__ trellis, float* partial,
                         int rows, int inputs, int outputs, int rate, int book, int first_end, int second_end) {
-    constexpr int NT = 4/MT;
     const int lane = threadIdx.x%32, row = blockIdx.y*16*MT + lane/4, col = (lane%4)*2;
     const int first_col = (blockIdx.x*(blockDim.x/32) + threadIdx.x/32)*NT;
     const int cols = outputs/16;
@@ -244,27 +248,49 @@ __global__ void product(const fp16* __restrict__ x, const uint32_t* __restrict__
     }
 }
 
+__device__ __forceinline__ void read_tile(const float* partial, const fp16* scale, int outputs, int splits,
+                                          int col, int row, int rows, float (&v)[4]) {
+    #pragma unroll 8
+    for (int k = 0; k < splits; ++k) {
+        auto p = *reinterpret_cast<const float4*>(partial + (size_t(k)*rows + row)*outputs + col);
+        v[0] += p.x; v[1] += p.y; v[2] += p.z; v[3] += p.w;
+    }
+    had128(v, threadIdx.x);
+    auto w = *reinterpret_cast<const Pack<fp16>*>(scale+col);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= float(w.v[j]);
+}
+
+// The merged gate and up projection already has both halves in registers.
+// Preserve the individual FP16 roundings of the unfused path.
+__global__ void activate(const float* partial, const fp16* scale, const fp16* down, fp16* dst,
+                         int rows, int width, int splits) {
+    int col = blockIdx.x*128 + threadIdx.x*4;
+    int row = min(int(blockIdx.y), rows-1);
+    float gate[4] = {}, up[4] = {};
+    read_tile(partial, scale, 2*width, splits, col, row, rows, gate);
+    read_tile(partial, scale, 2*width, splits, col+width, row, rows, up);
+    Pack<fp16> act;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float x = float(fp16(gate[i]));
+        act.v[i] = fp16((x / (1.f + expf(-x))) * float(fp16(up[i])));
+    }
+    write_tile(act, down, dst, width, rows, col, blockIdx.y);
+}
+
 template<class Output>
 __global__ void finish(const float* partial, const fp16* scale, Output* dst, int outputs,
                        int stride, int splits, bool residual) {
     const int col = blockIdx.x * 128 + threadIdx.x * 4;
     const int row = blockIdx.y;
     float v[4] = {};
-    #pragma unroll 8
-    for (int k = 0; k < splits; ++k) {
-        auto p = *reinterpret_cast<const float4*>(partial + (size_t(k)*gridDim.y + row)*outputs + col);
-        v[0] += p.x; v[1] += p.y; v[2] += p.z; v[3] += p.w;
-    }
-    had128(v, threadIdx.x);
-    auto w = *reinterpret_cast<const Pack<fp16>*>(scale+col);
+    read_tile(partial, scale, outputs, splits, col, row, gridDim.y, v);
     auto* out = reinterpret_cast<Pack<Output>*>(dst + size_t(row)*stride + col);
     Pack<Output> result;
     if (residual) result = *out;
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        float y = v[i] * __half2float(w.v[i]);
-        result.v[i] = Output(residual ? float(result.v[i]) + y : y);
-    }
+    for (int i = 0; i < 4; ++i) result.v[i] = Output(residual ? float(result.v[i]) + v[i] : v[i]);
     *out = result;
 }
 
@@ -274,43 +300,67 @@ constexpr size_t target_warps = 2048;
 // Each warp writes at most four 16x16 FP32 tiles per partition.
 constexpr size_t extra_partials = target_warps * 4 * 16 * 16;
 
+// Near a full row tile, smaller projections benefit from more warps
+// with just one output tile each. Their partials still fit the same bound.
+inline bool narrow(int rows, int outputs) {
+    return rows > 8 && rows <= 16 && outputs/16 <= target_warps;
+}
+
 inline int splits(int rows, int inputs, int outputs) {
-    size_t tiles = rows <= 16 ? outputs/64 : size_t((rows+31)/32)*(outputs/32);
-    int target = int((target_warps + tiles - 1)/tiles);
+    bool small = narrow(rows, outputs);
+    size_t tiles = small ? outputs/16 : rows <= 16 ? outputs/64 : size_t((rows+31)/32)*(outputs/32);
+    size_t warps = small ? 2*target_warps : target_warps;
+    int target = int((warps + tiles - 1)/tiles);
     return std::min({target, 32, inputs/16});
 }
 
 template<int Rate, int Book>
 void launch(cudaStream_t stream, int count, const fp16* x, const Matrix& m, float* partial, int rows, int inputs) {
-    auto kernel = rows == 1 ? product<Rate, Book, 1, true> : rows <= 16
-                              ? product<Rate, Book, 1, false> : product<Rate, Book, 2, false>;
-    dim3 grid(rows <= 16 ? (m.outputs+255)/256 : m.outputs/32, (rows+31)/32, count);
+    bool small = narrow(rows, m.outputs);
+    auto kernel = small ? product<Rate, Book, 1, false, 1> :
+                  rows == 1 ? product<Rate, Book, 1, true> :
+                  rows <= 16 ? product<Rate, Book, 1, false> : product<Rate, Book, 2, false>;
+    int cols = small ? 64 : rows <= 16 ? 256 : 32;
+    dim3 grid((m.outputs-1)/cols + 1, (rows+31)/32, count);
     kernel<<<grid, rows <= 16 ? 128 : 32, 0, stream>>>(
         x, m.trellis.as<uint32_t>(), partial, rows, inputs, m.outputs, m.rate2, m.codebook, m.first_end, m.second_end);
 }
 
+inline int multiply(cudaStream_t stream, const Matrix& m, int rows, int inputs, fp16* transformed, float* partial) {
+    int count = splits(rows, inputs, m.outputs);
+    if (m.rate2 == 8 && m.codebook == 1) {
+        launch<8, 1>(stream, count, transformed, m, partial, rows, inputs);
+    } else if (m.rate2 == 8 && m.codebook == 2) {
+        launch<8, 2>(stream, count, transformed, m, partial, rows, inputs);
+    } else if (m.rate2 == 12 && m.codebook == 1) {
+        launch<12, 1>(stream, count, transformed, m, partial, rows, inputs);
+    } else {
+        launch<0, -1>(stream, count, transformed, m, partial, rows, inputs);
+    }
+    return count;
+}
+
 template<class Output>
 void project(cudaStream_t stream, const Matrix& m, int total, int inputs, int stride, const fp16* x,
-             Output* y, fp16* transformed, float* partial, bool residual) {
+             Output* y, fp16* transformed, float* partial, bool residual, const Matrix* gate = nullptr) {
+    const Matrix& first = gate ? *gate : m;
+    int width = gate ? m.outputs : inputs;
     while (total) {
         int rows = std::min(total, chunk_rows);
         int padded = rows == 1 ? 1 : (rows+15) & ~15;
-        transform<<<dim3(inputs/128, padded, m.parts()), 32, 0, stream>>>(x, m.suh.as<fp16>(), transformed, inputs, rows);
-        int count = splits(rows, inputs, m.outputs);
-        if (m.rate2 == 8 && m.codebook == 1) {
-            launch<8, 1>(stream, count, transformed, m, partial, rows, inputs);
-        } else if (m.rate2 == 8 && m.codebook == 2) {
-            launch<8, 2>(stream, count, transformed, m, partial, rows, inputs);
-        } else if (m.rate2 == 12 && m.codebook == 1) {
-            launch<12, 1>(stream, count, transformed, m, partial, rows, inputs);
-        } else {
-            launch<0, -1>(stream, count, transformed, m, partial, rows, inputs);
+        transform<<<dim3(width/128, padded, first.parts()), 32, 0, stream>>>(
+            x, first.suh.as<fp16>(), transformed, width, rows);
+        if (gate) {
+            int splits = multiply(stream, *gate, rows, width, transformed, partial);
+            activate<<<dim3(inputs/128, padded), 32, 0, stream>>>(
+                partial, gate->svh.as<fp16>(), m.suh.as<fp16>(), transformed, rows, inputs, splits);
         }
+        int count = multiply(stream, m, rows, inputs, transformed, partial);
         finish<<<dim3(m.outputs/128, rows), 32, 0, stream>>>(partial, m.svh.as<fp16>(), y, m.outputs,
                                                             stride, count, residual);
         total -= rows;
         if (!total) break;
-        x += size_t(rows) * inputs;
+        x += size_t(rows) * width;
         y += size_t(rows) * stride;
     }
 }

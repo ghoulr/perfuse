@@ -2747,15 +2747,22 @@ struct Qwen3CudaState {
 
             normalize(lw.post_attention_layernorm);
 
-            project(lw.gate_up, T, normed_buf, gate_up_buf);
+            if (quantized && lw.gate_up.quantized.size() == 1) {
+                exl3::project(stream, lw.down.quantized.front(), T, I, H, normed_buf.as<__half>(),
+                              hidden_buf.as<float>(), exl_input.as<__half>(), exl_partial.as<float>(),
+                              true, &lw.gate_up.quantized.front());
+                check_cuda(cudaGetLastError(), "EXL3 MLP");
+            } else {
+                project(lw.gate_up, T, normed_buf, gate_up_buf);
 
-            int silu_work = ((I & 7) == 0) ? (I >> 3) : I;
-            dim3 silu_grid(T, (silu_work + 255) / 256);
-            fused_gate_up_silu_kernel<<<silu_grid, 256, 0, stream>>>(
-                gate_up_buf.as<Scalar>(), mlp_act_buf.as<Scalar>(), T, I);
-            check_cuda(cudaGetLastError(), "fused_gate_up_silu_kernel");
+                int silu_work = ((I & 7) == 0) ? (I >> 3) : I;
+                dim3 silu_grid(T, (silu_work + 255) / 256);
+                fused_gate_up_silu_kernel<<<silu_grid, 256, 0, stream>>>(
+                    gate_up_buf.as<Scalar>(), mlp_act_buf.as<Scalar>(), T, I);
+                check_cuda(cudaGetLastError(), "fused_gate_up_silu_kernel");
 
-            project(lw.down, T, mlp_act_buf, hidden_buf, true);
+                project(lw.down, T, mlp_act_buf, hidden_buf, true);
+            }
             if (l < 3) media.apply(stream, hidden, H, l + 1);
             if (eagle && (verify || prime)) {
                 eagle->save<Scalar>(stream, hidden, T, H, l+1, cfg.num_hidden_layers);
