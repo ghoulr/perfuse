@@ -1,0 +1,617 @@
+namespace gguf
+
+priv fn push_gguf_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+priv fn push_header(mut b: std.bytes.Bytes, version: u32, n_tensors: u64, n_kv: u64) {
+    b.push_str("GGUF")
+    b.push_u32_le(version)
+    b.push_u64_le(n_tensors)
+    b.push_u64_le(n_kv)
+}
+
+priv fn pad_to_align(mut b: std.bytes.Bytes, alignment: u64) {
+    let rem = b.len() % alignment
+    if rem != 0u64 {
+        for _ in 0u64..(alignment - rem) {
+            b.push_byte(0u8)
+        }
+    }
+}
+
+priv fn push_tensor_info(mut b: std.bytes.Bytes, name: str, dims: [u64], dtype_id: u32, offset: u64) {
+    push_gguf_str(mut b, name)
+    b.push_u32_le(dims.len().to_u32())
+    for d in dims {
+        b.push_u64_le(d)
+    }
+    b.push_u32_le(dtype_id)
+    b.push_u64_le(offset)
+}
+
+priv fn make_q5_k_test_block() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    // d = 0.5 (f16 bits 0x3800), dmin = 0.25 (f16 bits 0x3400)
+    b.push_u16_le(0x3800u16)
+    b.push_u16_le(0x3400u16)
+    // 12-byte packed scales/mins covering all 8 sub-blocks (j < 4 and j >= 4):
+    // j=0..3: sc = [1, 2, 3, 4], m = [5, 6, 7, 8]
+    // j=4..7: sc = [17 (lo=1, hi=1), 34 (lo=2, hi=2), 51 (lo=3, hi=3), 20 (lo=4, hi=1)]
+    //         m  = [18 (lo=2, hi=1), 35 (lo=3, hi=2), 52 (lo=4, hi=3), 21 (lo=5, hi=1)]
+    let sc_hi: [u8; 4] = [1u8, 2u8, 3u8, 1u8]
+    let mn_hi: [u8; 4] = [1u8, 2u8, 3u8, 1u8]
+    b.push_byte(1u8 | (sc_hi[0] << 6u8))
+    b.push_byte(2u8 | (sc_hi[1] << 6u8))
+    b.push_byte(3u8 | (sc_hi[2] << 6u8))
+    b.push_byte(4u8 | (sc_hi[3] << 6u8))
+    b.push_byte(5u8 | (mn_hi[0] << 6u8))
+    b.push_byte(6u8 | (mn_hi[1] << 6u8))
+    b.push_byte(7u8 | (mn_hi[2] << 6u8))
+    b.push_byte(8u8 | (mn_hi[3] << 6u8))
+    b.push_byte(1u8 | (2u8 << 4u8))
+    b.push_byte(2u8 | (3u8 << 4u8))
+    b.push_byte(3u8 | (4u8 << 4u8))
+    b.push_byte(4u8 | (5u8 << 4u8))
+
+    // qh[32]: set bit pattern cycling across lanes to exercise all 8 high-bit masks (1,2,4,8,16,32,64,128).
+    for l in 0u64..32u64 {
+        b.push_byte(((l * 37u64 + 0xA5u64) & 255u64).to_u8())
+    }
+    // qs[128]: low/high nibbles vary per chunk and lane.
+    for i in 0u64..128u64 {
+        b.push_byte(((i * 13u64 + 7u64) & 255u64).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "quantization layouts, byte sizes, and shape/overflow validation" {
+    assert QuantType.from_ggml_id(0u32)? == .F32
+    assert QuantType.from_ggml_id(1u32)? == .F16
+    assert QuantType.from_ggml_id(13u32)? == .Q5K
+    assert QuantType.F32.ggml_id() == 0u32
+    assert QuantType.F16.ggml_id() == 1u32
+    assert QuantType.Q5K.ggml_id() == 13u32
+    assert !QuantType.F32.is_quantized()
+    assert !QuantType.F16.is_quantized()
+    assert QuantType.Q5K.is_quantized()
+
+    assert QuantType.Q5K.layout() == BlockLayout { block_elems: 256u64, block_bytes: 176u64 }
+    assert tensor_byte_size(.F32, [257u64, 128u64])? == 131584u64
+    assert tensor_byte_size(.F16, [1280u64, 14965u64])? == 38310400u64
+    assert tensor_byte_size(.Q5K, [4096u64, 1280u64])? == 3604480u64
+    assert tensor_byte_size(.Q5K, [256u64, 3u64, 2u64, 1u64])? == 1056u64
+
+    // Reject unsupported GGML types.
+    assert (try QuantType.from_ggml_id(2u32)) == .Err(QuantError.UnsupportedType { id: 2u32 })
+    assert (try QuantType.from_ggml_id(99u32)) == .Err(QuantError.UnsupportedType { id: 99u32 })
+
+    // Reject invalid ranks, zero dimensions, and non-block-aligned Q5_K inner dim.
+    let empty_dims: Vec<u64> = []
+    assert (try tensor_byte_size(.F32, empty_dims.view_of())).is_err()
+    assert (try tensor_byte_size(.F32, [1u64, 1u64, 1u64, 1u64, 1u64])).is_err()
+    assert (try tensor_byte_size(.F32, [0u64, 4u64])).is_err()
+    assert (try tensor_byte_size(.Q5K, [128u64, 4u64])).is_err()
+    assert (try tensor_byte_size(.Q5K, [257u64])).is_err()
+
+    // Reject u64 overflow in element count and byte size.
+    assert (try tensor_num_elements([1u64 << 40u64, 1u64 << 30u64])).is_err()
+    assert (try tensor_byte_size(.F32, [std.u64.MAX / 2u64, 1u64])).is_err()
+    assert (try tensor_byte_size(.Q5K, [std.u64.MAX - 255u64, 2u64])).is_err()
+}
+
+test "Q5_K, F16, and F32 reference dequantization matches exact formulas" {
+    let blk = make_q5_k_test_block()
+    assert blk.len() == 176u64
+    let out = dequantize_to_f32(.Q5K, blk.view_of(), [256u64])?
+    assert out.len() == 256u64
+
+    let exp_sc: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 17u8, 34u8, 51u8, 20u8]
+    let exp_mn: [u8; 8] = [5u8, 6u8, 7u8, 8u8, 18u8, 35u8, 52u8, 21u8]
+    let d = 0.5f32
+    let dmin = 0.25f32
+    let u1: u8 = 1u8
+    let u2: u8 = 2u8
+    for chunk in 0u64..4u64 {
+        let d1 = d * exp_sc[chunk * 2u64].to_f32()
+        let m1 = dmin * exp_mn[chunk * 2u64].to_f32()
+        let d2 = d * exp_sc[chunk * 2u64 + 1u64].to_f32()
+        let m2 = dmin * exp_mn[chunk * 2u64 + 1u64].to_f32()
+        for l in 0u64..32u64 {
+            let ql = blk[48u64 + chunk * 32u64 + l]
+            let qh = blk[16u64 + l]
+            let q1 = (ql & 15u8) + (if (qh & u1) != 0u8 { 16u8 } else { 0u8 })
+            let q2 = (ql >> 4u8) + (if (qh & u2) != 0u8 { 16u8 } else { 0u8 })
+            let v1 = d1 * q1.to_f32() - m1
+            let v2 = d2 * q2.to_f32() - m2
+            assert out[chunk * 64u64 + l] == v1
+            assert out[chunk * 64u64 + 32u64 + l] == v2
+        }
+        if chunk < 3u64 {
+            u1 = u1 << 2u8
+            u2 = u2 << 2u8
+        }
+    }
+
+    // F16 decoding: +1.0 (0x3C00), -2.5 (0xC100), smallest subnormal (0x0001), -0.0 (0x8000).
+    let f16_bytes = std.bytes.Bytes.new()
+    f16_bytes.push_u16_le(0x3C00u16)
+    f16_bytes.push_u16_le(0xC100u16)
+    f16_bytes.push_u16_le(0x0001u16)
+    f16_bytes.push_u16_le(0x8000u16)
+    let f16_out = dequantize_to_f32(.F16, f16_bytes.view_of(), [4u64])?
+    assert f16_out[0] == 1.0f32
+    assert f16_out[1] == -2.5f32
+    assert std.f32.to_bits(f16_out[2]) == 0x33800000u32
+    assert std.f32.to_bits(f16_out[3]) == 0x80000000u32
+
+    // F32 decoding and wrong-length buffer rejection.
+    let f32_bytes = std.bytes.Bytes.new()
+    f32_bytes.push_u32_le(std.f32.to_bits(3.25f32))
+    f32_bytes.push_u32_le(std.f32.to_bits(-7.5f32))
+    let f32_out = dequantize_to_f32(.F32, f32_bytes.view_of(), [2u64])?
+    assert f32_out[0] == 3.25f32 && f32_out[1] == -7.5f32
+    assert (try dequantize_to_f32(.F32, f32_bytes.view_of(), [3u64])).is_err()
+}
+
+test "GGUF v3 parses all 13 metadata types, nested arrays, vocab, and F32/F16/Q5_K tensors" {
+    let b = std.bytes.Bytes.new()
+    // 20 metadata KVs, 3 tensors (F32, F16, Q5_K), custom alignment 64.
+    push_header(mut b, 3u32, 3u64, 20u64)
+
+    push_gguf_str(mut b, "general.alignment")
+    b.push_u32_le(4u32)
+    b.push_u32_le(64u32)
+
+    push_gguf_str(mut b, "k.u8")
+    b.push_u32_le(0u32)
+    b.push_byte(200u8)
+
+    push_gguf_str(mut b, "k.i8")
+    b.push_u32_le(1u32)
+    b.push_byte((-12i8).to_u8())
+
+    push_gguf_str(mut b, "k.u16")
+    b.push_u32_le(2u32)
+    b.push_u16_le(65000u16)
+
+    push_gguf_str(mut b, "k.i16")
+    b.push_u32_le(3u32)
+    b.push_u16_le((-1234i16).to_u16())
+
+    push_gguf_str(mut b, "k.u32")
+    b.push_u32_le(4u32)
+    b.push_u32_le(123456789u32)
+
+    push_gguf_str(mut b, "k.i32")
+    b.push_u32_le(5u32)
+    b.push_u32_le((-42i32).to_u32())
+
+    push_gguf_str(mut b, "k.f32")
+    b.push_u32_le(6u32)
+    b.push_u32_le(std.f32.to_bits(0.5f32))
+
+    push_gguf_str(mut b, "k.bool")
+    b.push_u32_le(7u32)
+    b.push_byte(1u8)
+
+    push_gguf_str(mut b, "k.str")
+    b.push_u32_le(8u32)
+    push_gguf_str(mut b, "cohere-transcribe-v2")
+
+    push_gguf_str(mut b, "k.u64")
+    b.push_u32_le(10u32)
+    b.push_u64_le(9000000000000u64)
+
+    push_gguf_str(mut b, "k.i64")
+    b.push_u32_le(11u32)
+    b.push_u64_le((-9000000000i64).to_u64())
+
+    push_gguf_str(mut b, "k.f64")
+    b.push_u32_le(12u32)
+    b.push_u64_le(std.f64.to_bits(1.25))
+
+    // Nested array [[1, 2], [3]]
+    push_gguf_str(mut b, "k.nested")
+    b.push_u32_le(9u32)
+    b.push_u32_le(9u32)
+    b.push_u64_le(2u64)
+    b.push_u32_le(5u32)
+    b.push_u64_le(2u64)
+    b.push_u32_le(1u32)
+    b.push_u32_le(2u32)
+    b.push_u32_le(5u32)
+    b.push_u64_le(1u64)
+    b.push_u32_le(3u32)
+
+    // Tokenizer vocab keys
+    push_gguf_str(mut b, "tokenizer.ggml.model")
+    b.push_u32_le(8u32)
+    push_gguf_str(mut b, "gpt2")
+
+    push_gguf_str(mut b, "tokenizer.ggml.tokens")
+    b.push_u32_le(9u32)
+    b.push_u32_le(8u32)
+    b.push_u64_le(3u64)
+    push_gguf_str(mut b, "<unk>")
+    push_gguf_str(mut b, "hello")
+    push_gguf_str(mut b, "<|endoftext|>")
+
+    push_gguf_str(mut b, "tokenizer.ggml.token_type")
+    b.push_u32_le(9u32)
+    b.push_u32_le(5u32)
+    b.push_u64_le(3u64)
+    b.push_u32_le(3u32)
+    b.push_u32_le(1u32)
+    b.push_u32_le(3u32)
+
+    push_gguf_str(mut b, "tokenizer.ggml.merges")
+    b.push_u32_le(9u32)
+    b.push_u32_le(8u32)
+    b.push_u64_le(1u64)
+    push_gguf_str(mut b, "h e")
+
+    push_gguf_str(mut b, "tokenizer.ggml.eos_token_id")
+    b.push_u32_le(4u32)
+    b.push_u32_le(2u32)
+
+    push_gguf_str(mut b, "tokenizer.ggml.unknown_token_id")
+    b.push_u32_le(4u32)
+    b.push_u32_le(0u32)
+
+    // Tensors declared out of offset order (valid in GGUF):
+    // t_q5k: [256] -> 176B at offset 128
+    // t_f32: [4] -> 16B at offset 0
+    // t_f16: [2, 2] -> 8B at offset 64
+    push_tensor_info(mut b, "t_q5k", [256u64], 13u32, 128u64)
+    push_tensor_info(mut b, "t_f32", [4u64], 0u32, 0u64)
+    push_tensor_info(mut b, "t_f16", [2u64, 2u64], 1u32, 64u64)
+
+    pad_to_align(mut b, 64u64)
+    let data_start = b.len()
+
+    // offset 0: F32 [1.0, 2.0, 3.0, 4.0] + 48B pad
+    b.push_u32_le(std.f32.to_bits(1.0f32))
+    b.push_u32_le(std.f32.to_bits(2.0f32))
+    b.push_u32_le(std.f32.to_bits(3.0f32))
+    b.push_u32_le(std.f32.to_bits(4.0f32))
+    pad_to_align(mut b, 64u64)
+
+    // offset 64: F16 [1.0, -2.0, 0.5, 0.0] + 56B pad
+    b.push_u16_le(0x3C00u16)
+    b.push_u16_le(0xC000u16)
+    b.push_u16_le(0x3800u16)
+    b.push_u16_le(0x0000u16)
+    pad_to_align(mut b, 64u64)
+
+    // offset 128: Q5_K block (176B)
+    let q5k_blk = make_q5_k_test_block()
+    b.push_bytes(q5k_blk.view_of())
+
+    let file = File.from_bytes(std.bytes.Bytes.into_vec(move b))?
+    defer File.close(move file)
+
+    assert file.version() == 3u32
+    assert file.alignment() == 64u64
+    assert file.data_offset() == data_start
+    assert file.metadata_count() == 20u64
+    assert file.tensor_count() == 3u64
+
+    assert file.meta_u8("k.u8")? == 200u8
+    assert file.meta_i8("k.i8")? == -12i8
+    assert file.meta_u16("k.u16")? == 65000u16
+    assert file.meta_i16("k.i16")? == -1234i16
+    assert file.meta_u32("k.u32")? == 123456789u32
+    assert file.meta_i32("k.i32")? == -42i32
+    assert file.meta_f32("k.f32")? == 0.5f32
+    assert file.meta_bool("k.bool")?
+    assert file.meta_str("k.str")? == "cohere-transcribe-v2"
+    assert file.meta_u64("k.u64")? == 9000000000000u64
+    assert file.meta_i64("k.i64")? == -9000000000i64
+    assert file.meta_f64("k.f64")? == 1.25
+
+    // Type mismatch and missing key errors.
+    assert (try file.meta_u32("k.str")).is_err()
+    assert (try file.meta_u32("does.not.exist")) == .Err(Error.MissingMetadata { key: "does.not.exist" })
+
+    // Nested array via generic meta_value.
+    let nested = file.meta_value("k.nested")?
+    assert nested is .Array { elem_type: .Array, .. }
+
+    // Vocab reading.
+    let vocab = file.read_vocab()?
+    assert vocab.model == "gpt2"
+    assert vocab.tokens.len() == 3u64 && vocab.tokens[1] == "hello"
+    assert vocab.token_types.len() == 3u64 && vocab.token_types[1] == 1i32
+    assert vocab.merges.len() == 1u64 && vocab.merges[0] == "h e"
+    assert vocab.eos_token_id == .Some(2u32)
+    assert vocab.unknown_token_id == .Some(0u32)
+    assert vocab.bos_token_id == .None
+
+    // Tensor metadata, zero-copy bytes, and read_tensor_into.
+    let tf32 = file.tensor("t_f32")?
+    assert tf32.dtype == .F32 && tf32.offset == 0u64 && tf32.file_offset == data_start && tf32.byte_size == 16u64
+    let f32_vals = dequantize_to_f32(tf32.dtype, file.tensor_bytes(tf32)?, tf32.dims.view_of())?
+    assert f32_vals[0] == 1.0f32 && f32_vals[3] == 4.0f32
+
+    let tf16 = file.tensor("t_f16")?
+    assert tf16.dtype == .F16 && tf16.file_offset == data_start + 64u64 && tf16.byte_size == 8u64
+    let f16_vals = dequantize_to_f32(tf16.dtype, file.tensor_bytes_by_name("t_f16")?, tf16.dims.view_of())?
+    assert f16_vals[0] == 1.0f32 && f16_vals[1] == -2.0f32 && f16_vals[2] == 0.5f32 && f16_vals[3] == 0.0f32
+
+    let tq5 = file.tensor("t_q5k")?
+    assert tq5.dtype == .Q5K && tq5.file_offset == data_start + 128u64 && tq5.byte_size == 176u64
+    let dst = std.Vec.zeroed_u8(176u64)
+    file.read_tensor_into("t_q5k", mut dst.view_of_mut())?
+    assert std.bytes.eq(dst.view_of(), q5k_blk.view_of())
+
+    let wrong_dst = std.Vec.zeroed_u8(16u64)
+    assert (try file.read_tensor_into("t_q5k", mut wrong_dst.view_of_mut())).is_err()
+}
+
+priv fn expect_bytes_err(move bytes: Vec<u8>) -> Error {
+    match try File.from_bytes(move bytes) {
+        .Ok(f) => {
+            File.close(move f)
+            assert false
+            Error.InvalidMagic
+        }
+        .Err(e) => e
+    }
+}
+
+priv fn expect_open_err(path: str) -> Error needs { std.sys.Fs } {
+    match try File.open(path) {
+        .Ok(f) => {
+            File.close(move f)
+            assert false
+            Error.InvalidMagic
+        }
+        .Err(e) => e
+    }
+}
+
+test "GGUF v3 opens real file via mmap and rejects malformed inputs" {
+    // 1. Bad magic and wrong version.
+    let bad_magic = std.bytes.Bytes.new()
+    bad_magic.push_str("NOPE")
+    bad_magic.push_u32_le(3u32)
+    bad_magic.push_u64_le(0u64)
+    bad_magic.push_u64_le(0u64)
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move bad_magic)) is .InvalidMagic
+
+    let bad_ver = std.bytes.Bytes.new()
+    push_header(mut bad_ver, 2u32, 0u64, 0u64)
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move bad_ver)) is .UnsupportedVersion { version: 2u32 }
+
+    // 2. Truncated header, count exceeding file length, and DoS huge declared counts.
+    assert expect_bytes_err([71u8, 71u8, 85u8, 70u8]) is .Truncated { .. }
+    let short_cnt = std.bytes.Bytes.new()
+    push_header(mut short_cnt, 3u32, 10u64, 0u64)
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move short_cnt)) is .Truncated { .. }
+    let dos = std.bytes.Bytes.new()
+    push_header(mut dos, 3u32, 1000000000u64, 0u64)
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move dos)) is .OutOfBounds { .. }
+
+    // 3. Empty, non-ASCII, overlong, and duplicate KV keys.
+    let empty_key = std.bytes.Bytes.new()
+    push_header(mut empty_key, 3u32, 0u64, 1u64)
+    push_gguf_str(mut empty_key, "")
+    empty_key.push_u32_le(4u32)
+    empty_key.push_u32_le(1u32)
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move empty_key)) is .InvalidKey { .. }
+
+    let non_ascii_key = std.bytes.Bytes.new()
+    push_header(mut non_ascii_key, 3u32, 0u64, 1u64)
+    push_gguf_str(mut non_ascii_key, "k.é")
+    non_ascii_key.push_u32_le(4u32)
+    non_ascii_key.push_u32_le(1u32)
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move non_ascii_key)) is .InvalidKey { .. }
+
+    let long_key = std.bytes.Bytes.new()
+    push_header(mut long_key, 3u32, 0u64, 1u64)
+    long_key.push_u64_le(MAX_KEY_LEN + 1u64)
+    for _ in 0u64..16u64 { long_key.push_byte(97u8) }
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move long_key)) is .InvalidKey { .. }
+
+    let dup_kv = std.bytes.Bytes.new()
+    push_header(mut dup_kv, 3u32, 0u64, 2u64)
+    push_gguf_str(mut dup_kv, "dup")
+    dup_kv.push_u32_le(4u32)
+    dup_kv.push_u32_le(1u32)
+    push_gguf_str(mut dup_kv, "dup")
+    dup_kv.push_u32_le(4u32)
+    dup_kv.push_u32_le(2u32)
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move dup_kv)) is .DuplicateKey { .. }
+
+    // 4. Invalid bool value (scalar and inside bool array).
+    let bad_bool = std.bytes.Bytes.new()
+    push_header(mut bad_bool, 3u32, 0u64, 1u64)
+    push_gguf_str(mut bad_bool, "flag")
+    bad_bool.push_u32_le(7u32)
+    bad_bool.push_byte(2u8)
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move bad_bool)) is .InvalidBool { value: 2u8 }
+
+    let bad_bool_arr = std.bytes.Bytes.new()
+    push_header(mut bad_bool_arr, 3u32, 0u64, 1u64)
+    push_gguf_str(mut bad_bool_arr, "flags")
+    bad_bool_arr.push_u32_le(9u32)
+    bad_bool_arr.push_u32_le(7u32)
+    bad_bool_arr.push_u64_le(2u64)
+    bad_bool_arr.push_byte(1u8)
+    bad_bool_arr.push_byte(5u8)
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move bad_bool_arr)) is .InvalidBool { value: 5u8 }
+
+    // 5. Invalid UTF-8 in metadata string.
+    let bad_utf8 = std.bytes.Bytes.new()
+    push_header(mut bad_utf8, 3u32, 0u64, 1u64)
+    push_gguf_str(mut bad_utf8, "bad")
+    bad_utf8.push_u32_le(8u32)
+    bad_utf8.push_u64_le(2u64)
+    bad_utf8.push_byte(0xFFu8)
+    bad_utf8.push_byte(0xFEu8)
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move bad_utf8)) is .InvalidUtf8 { .. }
+
+    // 6. Invalid alignment (non-power-of-two, zero, < 8, and wrong metadata type) plus valid 8.
+    let bad_align = std.bytes.Bytes.new()
+    push_header(mut bad_align, 3u32, 0u64, 1u64)
+    push_gguf_str(mut bad_align, "general.alignment")
+    bad_align.push_u32_le(4u32)
+    bad_align.push_u32_le(24u32)
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move bad_align)) is .InvalidAlignment { value: 24u64 }
+
+    let zero_align = std.bytes.Bytes.new()
+    push_header(mut zero_align, 3u32, 0u64, 1u64)
+    push_gguf_str(mut zero_align, "general.alignment")
+    zero_align.push_u32_le(4u32)
+    zero_align.push_u32_le(0u32)
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move zero_align)) is .InvalidAlignment { value: 0u64 }
+
+    let small_align = std.bytes.Bytes.new()
+    push_header(mut small_align, 3u32, 0u64, 1u64)
+    push_gguf_str(mut small_align, "general.alignment")
+    small_align.push_u32_le(4u32)
+    small_align.push_u32_le(4u32)
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move small_align)) is .InvalidAlignment { value: 4u64 }
+
+    let align8 = std.bytes.Bytes.new()
+    push_header(mut align8, 3u32, 0u64, 1u64)
+    push_gguf_str(mut align8, "general.alignment")
+    align8.push_u32_le(4u32)
+    align8.push_u32_le(8u32)
+    let a8_file = File.from_bytes(std.bytes.Bytes.into_vec(move align8))?
+    assert a8_file.alignment() == 8u64
+    File.close(move a8_file)
+
+    let wrong_align_type = std.bytes.Bytes.new()
+    push_header(mut wrong_align_type, 3u32, 0u64, 1u64)
+    push_gguf_str(mut wrong_align_type, "general.alignment")
+    wrong_align_type.push_u32_le(8u32)
+    push_gguf_str(mut wrong_align_type, "32")
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move wrong_align_type)) is .MetadataTypeMismatch { .. }
+
+    // 7. Excessive array nesting depth.
+    let deep = std.bytes.Bytes.new()
+    push_header(mut deep, 3u32, 0u64, 1u64)
+    push_gguf_str(mut deep, "deep")
+    deep.push_u32_le(9u32)
+    for _ in 0u64..9u64 {
+        deep.push_u32_le(9u32)
+        deep.push_u64_le(1u64)
+    }
+    deep.push_u32_le(4u32)
+    deep.push_u64_le(0u64)
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move deep)) is .ArrayNestingTooDeep { .. }
+
+    // 8. Empty, overlong, and duplicate tensor name; unsupported dtype; bad Q5_K shape.
+    let empty_t = std.bytes.Bytes.new()
+    push_header(mut empty_t, 3u32, 1u64, 0u64)
+    push_tensor_info(mut empty_t, "", [4u64], 0u32, 0u64)
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move empty_t)) is .InvalidTensorName { .. }
+
+    let long_t = std.bytes.Bytes.new()
+    push_header(mut long_t, 3u32, 1u64, 0u64)
+    long_t.push_u64_le(MAX_TENSOR_NAME_LEN + 1u64)
+    for _ in 0u64..32u64 { long_t.push_byte(119u8) }
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move long_t)) is .InvalidTensorName { .. }
+
+    let dup_t = std.bytes.Bytes.new()
+    push_header(mut dup_t, 3u32, 2u64, 0u64)
+    push_tensor_info(mut dup_t, "w", [4u64], 0u32, 0u64)
+    push_tensor_info(mut dup_t, "w", [4u64], 0u32, 32u64)
+    pad_to_align(mut dup_t, 32u64)
+    for _ in 0u64..64u64 { dup_t.push_byte(0u8) }
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move dup_t)) is .DuplicateTensor { .. }
+
+    let bad_qtype = std.bytes.Bytes.new()
+    push_header(mut bad_qtype, 3u32, 1u64, 0u64)
+    push_tensor_info(mut bad_qtype, "w", [256u64], 8u32, 0u64)
+    pad_to_align(mut bad_qtype, 32u64)
+    for _ in 0u64..512u64 { bad_qtype.push_byte(0u8) }
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move bad_qtype)) is .Quant { err: .UnsupportedType { id: 8u32 } }
+
+    let bad_q5k_dim = std.bytes.Bytes.new()
+    push_header(mut bad_q5k_dim, 3u32, 1u64, 0u64)
+    push_tensor_info(mut bad_q5k_dim, "w", [300u64], 13u32, 0u64)
+    pad_to_align(mut bad_q5k_dim, 32u64)
+    for _ in 0u64..512u64 { bad_q5k_dim.push_byte(0u8) }
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move bad_q5k_dim)) is .Quant { err: .InvalidShape { .. } }
+
+    // 9. Unaligned tensor offset.
+    let unaligned = std.bytes.Bytes.new()
+    push_header(mut unaligned, 3u32, 1u64, 0u64)
+    push_tensor_info(mut unaligned, "w", [4u64], 0u32, 16u64)
+    pad_to_align(mut unaligned, 32u64)
+    for _ in 0u64..64u64 { unaligned.push_byte(0u8) }
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move unaligned)) is .UnalignedTensorOffset { .. }
+
+    // 10. Overlapping tensors.
+    let overlap = std.bytes.Bytes.new()
+    push_header(mut overlap, 3u32, 2u64, 0u64)
+    push_tensor_info(mut overlap, "a", [16u64], 0u32, 0u64)  // 64 bytes: [0..64)
+    push_tensor_info(mut overlap, "b", [4u64], 0u32, 32u64)  // 16 bytes: [32..48) overlaps a
+    pad_to_align(mut overlap, 32u64)
+    for _ in 0u64..96u64 { overlap.push_byte(0u8) }
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move overlap)) is .OverlappingTensors { .. }
+
+    // 11. Truncated tensor payload (1 byte short).
+    let short_payload = std.bytes.Bytes.new()
+    push_header(mut short_payload, 3u32, 1u64, 0u64)
+    push_tensor_info(mut short_payload, "w", [4u64], 0u32, 0u64)
+    pad_to_align(mut short_payload, 32u64)
+    for _ in 0u64..15u64 { short_payload.push_byte(0u8) }
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move short_payload)) is .OutOfBounds { .. }
+
+    // 12. Tensor offset + byte_size u64 overflow.
+    let off_ovf = std.bytes.Bytes.new()
+    push_header(mut off_ovf, 3u32, 1u64, 0u64)
+    push_tensor_info(mut off_ovf, "w", [16u64], 0u32, std.u64.MAX - 31u64)
+    pad_to_align(mut off_ovf, 32u64)
+    for _ in 0u64..64u64 { off_ovf.push_byte(0u8) }
+    assert expect_bytes_err(std.bytes.Bytes.into_vec(move off_ovf)) is .Overflow { .. }
+
+    // 13. Out-of-bounds special token ID in read_vocab.
+    let bad_vocab = std.bytes.Bytes.new()
+    push_header(mut bad_vocab, 3u32, 0u64, 3u64)
+    push_gguf_str(mut bad_vocab, "tokenizer.ggml.model")
+    bad_vocab.push_u32_le(8u32)
+    push_gguf_str(mut bad_vocab, "gpt2")
+    push_gguf_str(mut bad_vocab, "tokenizer.ggml.tokens")
+    bad_vocab.push_u32_le(9u32)
+    bad_vocab.push_u32_le(8u32)
+    bad_vocab.push_u64_le(2u64)
+    push_gguf_str(mut bad_vocab, "a")
+    push_gguf_str(mut bad_vocab, "b")
+    push_gguf_str(mut bad_vocab, "tokenizer.ggml.eos_token_id")
+    bad_vocab.push_u32_le(4u32)
+    bad_vocab.push_u32_le(2u32)
+    let bv = File.from_bytes(std.bytes.Bytes.into_vec(move bad_vocab))?
+    defer File.close(move bv)
+    assert (try bv.read_vocab()) is .Err(.OutOfBounds { .. })
+
+    // 14. Disk mmap open via TempDir.
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("mini.gguf")?
+        let disk = std.bytes.Bytes.new()
+        push_header(mut disk, 3u32, 1u64, 1u64)
+        push_gguf_str(mut disk, "general.name")
+        disk.push_u32_le(8u32)
+        push_gguf_str(mut disk, "mini")
+        push_tensor_info(mut disk, "bias", [2u64], 0u32, 0u64)
+        pad_to_align(mut disk, 32u64)
+        disk.push_u32_le(std.f32.to_bits(1.5f32))
+        disk.push_u32_le(std.f32.to_bits(-2.25f32))
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move disk))?
+
+        let opened = File.open(path)?
+        defer File.close(move opened)
+        assert opened.meta_str("general.name")? == "mini"
+        let vals = dequantize_to_f32(.F32, opened.tensor_bytes_by_name("bias")?, [2u64])?
+        assert vals[0] == 1.5f32 && vals[1] == -2.25f32
+
+        assert expect_open_err(dir.join("missing.gguf")?) is .Io { .. }
+    }
+}

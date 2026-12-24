@@ -1,0 +1,1010 @@
+namespace gguf
+
+pub const GGUF_VERSION: u32 = 3u32
+pub const DEFAULT_ALIGNMENT: u64 = 32u64
+pub const MIN_ALIGNMENT: u64 = 8u64
+pub const MAX_KEY_LEN: u64 = 65535u64
+pub const MAX_TENSOR_NAME_LEN: u64 = 64u64
+pub const MAX_ARRAY_DEPTH: u64 = 8u64
+pub const MAX_METADATA_KV: u64 = 1048576u64
+pub const MAX_TENSORS: u64 = 1048576u64
+
+// Minimum serialized sizes used as OOM/truncation guards before allocation.
+priv const HEADER_SIZE: u64 = 24u64
+priv const MIN_KV_BYTES: u64 = 13u64
+priv const MIN_TENSOR_INFO_BYTES: u64 = 32u64
+priv const MAX_PREALLOC: u64 = 4096u64
+
+@derive(Eq, Show)
+pub enum Error {
+    Io { msg: str }
+    InvalidMagic
+    UnsupportedVersion { version: u32 }
+    Truncated { msg: str }
+    InvalidUtf8 { msg: str }
+    InvalidBool { value: u8 }
+    InvalidValueType { id: u32 }
+    InvalidAlignment { value: u64 }
+    InvalidKey { msg: str }
+    DuplicateKey { key: str }
+    ArrayNestingTooDeep { depth: u64 }
+    InvalidTensorName { msg: str }
+    DuplicateTensor { name: str }
+    Quant { err: QuantError }
+    UnalignedTensorOffset { name: str, offset: u64, alignment: u64 }
+    OverlappingTensors { first: str, second: str }
+    OutOfBounds { msg: str }
+    Overflow { msg: str }
+    MissingMetadata { key: str }
+    MetadataTypeMismatch { key: str, expected: str, actual: str }
+    MissingTensor { name: str }
+    InvalidBufferLength { expected: u64, actual: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ValueType {
+    UInt8
+    Int8
+    UInt16
+    Int16
+    UInt32
+    Int32
+    Float32
+    Bool
+    String
+    Array
+    UInt64
+    Int64
+    Float64
+}
+
+pub fn ValueType.from_u32(id: u32) -> ValueType fails { Error } {
+    match id {
+        0u32 => .UInt8
+        1u32 => .Int8
+        2u32 => .UInt16
+        3u32 => .Int16
+        4u32 => .UInt32
+        5u32 => .Int32
+        6u32 => .Float32
+        7u32 => .Bool
+        8u32 => .String
+        9u32 => .Array
+        10u32 => .UInt64
+        11u32 => .Int64
+        12u32 => .Float64
+        _ => fail Error.InvalidValueType { id }
+    }
+}
+
+pub fn ValueType.code(t: ValueType) -> u32 {
+    match t {
+        .UInt8 => 0u32
+        .Int8 => 1u32
+        .UInt16 => 2u32
+        .Int16 => 3u32
+        .UInt32 => 4u32
+        .Int32 => 5u32
+        .Float32 => 6u32
+        .Bool => 7u32
+        .String => 8u32
+        .Array => 9u32
+        .UInt64 => 10u32
+        .Int64 => 11u32
+        .Float64 => 12u32
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ArrayInfo {
+    pub elem_type: ValueType
+    pub len: u64
+}
+
+pub struct MetadataEntry {
+    pub key: str
+    pub value_type: ValueType
+    pub data_start: u64
+    pub data_end: u64
+}
+
+@derive(Eq, Show)
+pub enum MetadataValue {
+    UInt8(u8)
+    Int8(i8)
+    UInt16(u16)
+    Int16(i16)
+    UInt32(u32)
+    Int32(i32)
+    Float32(f32)
+    Bool(bool)
+    String(str)
+    UInt64(u64)
+    Int64(i64)
+    Float64(f64)
+    Array { elem_type: ValueType, items: Vec<MetadataValue> }
+}
+
+pub struct TokenizerVocab {
+    pub model: str
+    pub tokens: Vec<str>
+    pub token_types: Vec<i32>
+    pub merges: Vec<str>
+    pub bos_token_id: Option<u32>
+    pub eos_token_id: Option<u32>
+    pub padding_token_id: Option<u32>
+    pub unknown_token_id: Option<u32>
+}
+
+pub struct TensorInfo {
+    pub name: str
+    pub dims: Vec<u64>
+    pub dtype: QuantType
+    pub offset: u64
+    pub file_offset: u64
+    pub byte_size: u64
+    pub num_elements: u64
+}
+
+pub linear struct File {
+    priv map: std.ReadMap
+    priv version: u32
+    priv alignment: u64
+    priv data_offset: u64
+    priv metadata: Vec<MetadataEntry>
+    priv meta_order: Vec<u64>
+    priv tensors: Vec<TensorInfo>
+    priv tensor_order: Vec<u64>
+}
+
+priv struct ParsedIndex {
+    version: u32
+    alignment: u64
+    data_offset: u64
+    metadata: Vec<MetadataEntry>
+    meta_order: Vec<u64>
+    tensors: Vec<TensorInfo>
+    tensor_order: Vec<u64>
+}
+
+@derive(Copy)
+priv struct TensorSpan {
+    offset: u64
+    end: u64
+    index: u64
+}
+
+priv fn checked_add(a: u64, b: u64, ctx: str) -> u64 fails { Error } {
+    if b > std.u64.MAX - a {
+        fail Error.Overflow { msg: ctx.clone() }
+    }
+    a + b
+}
+
+priv fn checked_mul(a: u64, b: u64, ctx: str) -> u64 fails { Error } {
+    if b != 0u64 && a > std.u64.MAX / b {
+        fail Error.Overflow { msg: ctx.clone() }
+    }
+    a * b
+}
+
+priv fn align_up(value: u64, alignment: u64) -> u64 fails { Error } {
+    let rem = value % alignment
+    if rem == 0u64 {
+        value
+    } else {
+        checked_add(value, alignment - rem, "alignment padding overflow")?
+    }
+}
+
+priv fn close_map(move m: std.ReadMap) {
+    let closed = try std.ReadMap.close(move m)
+    assert closed.is_ok()
+}
+
+priv fn read_u8(mut r: std.bytes.Reader, ctx: str) -> u8 fails { Error } {
+    let .Some(v) = r.u8() else { fail Error.Truncated { msg: ctx.clone() } }
+    v
+}
+
+priv fn read_u32(mut r: std.bytes.Reader, ctx: str) -> u32 fails { Error } {
+    let .Some(v) = r.u32_le() else { fail Error.Truncated { msg: ctx.clone() } }
+    v
+}
+
+priv fn read_u64(mut r: std.bytes.Reader, ctx: str) -> u64 fails { Error } {
+    let .Some(v) = r.u64_le() else { fail Error.Truncated { msg: ctx.clone() } }
+    v
+}
+
+priv fn read_bool_byte(mut r: std.bytes.Reader, ctx: str) -> bool fails { Error } {
+    let b = read_u8(mut r, ctx)?
+    if b == 0u8 {
+        false
+    } else if b == 1u8 {
+        true
+    } else {
+        fail Error.InvalidBool { value: b }
+    }
+}
+
+priv fn skip_exact(mut r: std.bytes.Reader, n: u64, ctx: str) fails { Error } {
+    if r.skip(n).is_none() {
+        fail Error.Truncated { msg: ctx.clone() }
+    }
+}
+
+priv fn read_utf8_string(mut r: std.bytes.Reader, ctx: str) -> str fails { Error } {
+    let len = read_u64(mut r, ctx)?
+    let .Some(slice) = r.take(len) else {
+        fail Error.Truncated { msg: ctx.clone() }
+    }
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidUtf8 { msg: ctx.clone() }
+    }
+}
+
+priv fn read_metadata_key(mut r: std.bytes.Reader) -> str fails { Error } {
+    let len = read_u64(mut r, "metadata key")?
+    if len == 0u64 || len > MAX_KEY_LEN {
+        fail Error.InvalidKey { msg: "metadata key length $len must be 1..=$MAX_KEY_LEN" }
+    }
+    let .Some(slice) = r.take(len) else {
+        fail Error.Truncated { msg: "metadata key" }
+    }
+    if !std.bytes.is_ascii(slice) {
+        fail Error.InvalidKey { msg: "metadata key must be ASCII" }
+    }
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidUtf8 { msg: "metadata key" }
+    }
+}
+
+priv fn read_tensor_name(mut r: std.bytes.Reader) -> str fails { Error } {
+    let len = read_u64(mut r, "tensor name")?
+    if len == 0u64 || len > MAX_TENSOR_NAME_LEN {
+        fail Error.InvalidTensorName { msg: "tensor name length $len must be 1..=$MAX_TENSOR_NAME_LEN" }
+    }
+    let .Some(slice) = r.take(len) else {
+        fail Error.Truncated { msg: "tensor name" }
+    }
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidUtf8 { msg: "tensor name" }
+    }
+}
+
+priv fn validate_utf8_string(mut r: std.bytes.Reader, ctx: str) fails { Error } {
+    let len = read_u64(mut r, ctx)?
+    let .Some(slice) = r.take(len) else {
+        fail Error.Truncated { msg: ctx.clone() }
+    }
+    try {
+        std.bytes.validate_utf8(slice)?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidUtf8 { msg: ctx.clone() }
+    }
+}
+
+priv fn fixed_scalar_size(vt: ValueType) -> u64 {
+    match vt {
+        .UInt8 | .Int8 => 1u64
+        .UInt16 | .Int16 => 2u64
+        .UInt32 | .Int32 | .Float32 => 4u64
+        .UInt64 | .Int64 | .Float64 => 8u64
+        _ => 0u64
+    }
+}
+
+priv fn validate_array(mut r: std.bytes.Reader, depth: u64) fails { Error } {
+    if depth >= MAX_ARRAY_DEPTH {
+        fail Error.ArrayNestingTooDeep { depth }
+    }
+    let elem_type = ValueType.from_u32(read_u32(mut r, "truncated array element type")?)?
+    let count = read_u64(mut r, "truncated array length")?
+
+    let fixed = fixed_scalar_size(elem_type)
+    if fixed > 0u64 {
+        let total = checked_mul(count, fixed, "metadata array byte length overflow")?
+        skip_exact(mut r, total, "truncated metadata scalar array")?
+        return
+    }
+
+    match elem_type {
+        .Bool => {
+            if count > r.remaining() {
+                fail Error.Truncated { msg: "truncated metadata bool array" }
+            }
+            for _ in 0u64..count {
+                let _ = read_bool_byte(mut r, "truncated metadata bool array element")?
+            }
+        }
+        .String => {
+            if count > r.remaining() / 8u64 {
+                fail Error.Truncated { msg: "truncated metadata string array" }
+            }
+            for _ in 0u64..count {
+                validate_utf8_string(mut r, "invalid metadata string array element")?
+            }
+        }
+        .Array => {
+            if count > r.remaining() / 12u64 {
+                fail Error.Truncated { msg: "truncated nested metadata array" }
+            }
+            for _ in 0u64..count {
+                validate_array(mut r, depth + 1u64)?
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn validate_value(mut r: std.bytes.Reader, vt: ValueType) fails { Error } {
+    let fixed = fixed_scalar_size(vt)
+    if fixed > 0u64 {
+        skip_exact(mut r, fixed, "truncated metadata scalar value")?
+        return
+    }
+    match vt {
+        .Bool => {
+            let _ = read_bool_byte(mut r, "truncated metadata bool value")?
+        }
+        .String => {
+            validate_utf8_string(mut r, "invalid metadata string value")?
+        }
+        .Array => {
+            validate_array(mut r, 0u64)?
+        }
+        _ => {}
+    }
+}
+
+priv fn map_quant_dims(dtype_id: u32, dims: [u64]) -> (QuantType, u64, u64) fails { Error } {
+    try {
+        let dtype = QuantType.from_ggml_id(dtype_id)?
+        let n_elems = tensor_num_elements(dims)?
+        let byte_size = tensor_byte_size(dtype, dims)?
+        (dtype, n_elems, byte_size)
+    } catch {
+        err => fail Error.Quant { err }
+    }
+}
+
+priv fn parse_index(raw: [u8]) -> ParsedIndex fails { Error } {
+    if raw.len() < HEADER_SIZE {
+        fail Error.Truncated { msg: "GGUF header shorter than 24 bytes" }
+    }
+    if raw[0] != 71u8 || raw[1] != 71u8 || raw[2] != 85u8 || raw[3] != 70u8 {
+        fail Error.InvalidMagic
+    }
+
+    let r = std.bytes.Reader.new(raw)
+    skip_exact(mut r, 4u64, "GGUF magic")?
+    let version = read_u32(mut r, "GGUF version")?
+    if version != GGUF_VERSION {
+        fail Error.UnsupportedVersion { version }
+    }
+    let tensor_count = read_u64(mut r, "GGUF tensor count")?
+    let kv_count = read_u64(mut r, "GGUF metadata count")?
+
+    let rem = r.remaining()
+    if kv_count > MAX_METADATA_KV {
+        fail Error.OutOfBounds { msg: "metadata count $kv_count exceeds limit $MAX_METADATA_KV" }
+    }
+    if tensor_count > MAX_TENSORS {
+        fail Error.OutOfBounds { msg: "tensor count $tensor_count exceeds limit $MAX_TENSORS" }
+    }
+    if kv_count > rem / MIN_KV_BYTES || tensor_count > rem / MIN_TENSOR_INFO_BYTES {
+        fail Error.Truncated { msg: "declared header counts exceed file length" }
+    }
+    let min_kv_total = checked_mul(kv_count, MIN_KV_BYTES, "metadata count overflow")?
+    let min_tensor_total = checked_mul(tensor_count, MIN_TENSOR_INFO_BYTES, "tensor count overflow")?
+    if checked_add(min_kv_total, min_tensor_total, "header minimum size overflow")? > rem {
+        fail Error.Truncated { msg: "declared metadata and tensor counts exceed file length" }
+    }
+
+    let kv_cap = if kv_count < MAX_PREALLOC { kv_count } else { MAX_PREALLOC }
+    let metadata: Vec<MetadataEntry> = Vec.with_capacity(kv_cap)
+    let alignment = DEFAULT_ALIGNMENT
+
+    for _ in 0u64..kv_count {
+        let key = read_metadata_key(mut r)?
+        let val_type = ValueType.from_u32(read_u32(mut r, "metadata value type")?)?
+        let data_start = r.pos()
+        validate_value(mut r, val_type)?
+        let data_end = r.pos()
+
+        if key == "general.alignment" {
+            if val_type != .UInt32 {
+                fail Error.MetadataTypeMismatch {
+                    key: "general.alignment",
+                    expected: "UInt32",
+                    actual: "$val_type",
+                }
+            }
+            let align_val = std.bytes.load_u32_le(raw, data_start).to_u64()
+            if align_val < MIN_ALIGNMENT || (align_val & (align_val - 1u64)) != 0u64 {
+                fail Error.InvalidAlignment { value: align_val }
+            }
+            alignment = align_val
+        }
+
+        metadata.push(MetadataEntry { key, value_type: val_type, data_start, data_end })
+    }
+
+    // Build sorted metadata index (worst-case O(N log N), no string cloning, immune to hash flooding).
+    let meta_order: Vec<u64> = Vec.with_capacity(metadata.len())
+    for i in 0u64..metadata.len() { meta_order.push(i) }
+    meta_order.sort_by { a, b => metadata[a].key.cmp(metadata[b].key) }
+    for i in 1u64..meta_order.len() {
+        if metadata[meta_order[i - 1u64]].key == metadata[meta_order[i]].key {
+            fail Error.DuplicateKey { key: metadata[meta_order[i]].key.clone() }
+        }
+    }
+
+    let tensor_cap = if tensor_count < MAX_PREALLOC { tensor_count } else { MAX_PREALLOC }
+    let tensors: Vec<TensorInfo> = Vec.with_capacity(tensor_cap)
+
+    for _ in 0u64..tensor_count {
+        let name = read_tensor_name(mut r)?
+        let n_dims = read_u32(mut r, "tensor rank")?
+        if n_dims == 0u32 || n_dims.to_u64() > MAX_TENSOR_DIMS {
+            fail Error.Quant {
+                err: QuantError.InvalidShape { msg: "tensor $name rank must be 1..=4, got $n_dims" }
+            }
+        }
+        let dims: Vec<u64> = Vec.with_capacity(n_dims.to_u64())
+        for _ in 0u64..n_dims.to_u64() {
+            dims.push(read_u64(mut r, "tensor dimension")?)
+        }
+        let dtype_id = read_u32(mut r, "tensor dtype")?
+        let (dtype, num_elements, byte_size) = map_quant_dims(dtype_id, dims.view_of())?
+        let offset = read_u64(mut r, "tensor offset")?
+        if offset % alignment != 0u64 {
+            fail Error.UnalignedTensorOffset { name, offset, alignment }
+        }
+
+        tensors.push(TensorInfo {
+            name,
+            dims,
+            dtype,
+            offset,
+            file_offset: 0u64,
+            byte_size,
+            num_elements,
+        })
+    }
+
+    // Build sorted tensor name index and reject duplicates.
+    let tensor_order: Vec<u64> = Vec.with_capacity(tensors.len())
+    for i in 0u64..tensors.len() { tensor_order.push(i) }
+    tensor_order.sort_by { a, b => tensors[a].name.cmp(tensors[b].name) }
+    for i in 1u64..tensor_order.len() {
+        if tensors[tensor_order[i - 1u64]].name == tensors[tensor_order[i]].name {
+            fail Error.DuplicateTensor { name: tensors[tensor_order[i]].name.clone() }
+        }
+    }
+
+    let header_end = r.pos()
+    let aligned_end = align_up(header_end, alignment)?
+    let data_offset = if tensors.is_empty() {
+        if aligned_end <= raw.len() { aligned_end } else { header_end }
+    } else {
+        if aligned_end > raw.len() {
+            fail Error.Truncated { msg: "file truncated before aligned tensor data offset $aligned_end" }
+        }
+        aligned_end
+    }
+
+    if !tensors.is_empty() {
+        let payload_len = raw.len() - data_offset
+        let spans: Vec<TensorSpan> = Vec.with_capacity(tensors.len())
+        for i in 0u64..tensors.len() {
+            let end = checked_add(tensors[i].offset, tensors[i].byte_size, "tensor range overflow")?
+            if end > payload_len {
+                fail Error.OutOfBounds {
+                    msg: "tensor ${tensors[i].name} range [${tensors[i].offset}..$end) exceeds payload length $payload_len"
+                }
+            }
+            tensors[i].file_offset = checked_add(data_offset, tensors[i].offset, "tensor file offset overflow")?
+            spans.push(TensorSpan { offset: tensors[i].offset, end, index: i })
+        }
+
+        spans.sort_by { a, b =>
+            if a.offset == b.offset { a.end.cmp(b.end) } else { a.offset.cmp(b.offset) }
+        }
+        for i in 1u64..spans.len() {
+            if spans[i].offset < spans[i - 1u64].end {
+                fail Error.OverlappingTensors {
+                    first: tensors[spans[i - 1u64].index].name.clone(),
+                    second: tensors[spans[i].index].name.clone(),
+                }
+            }
+        }
+    }
+
+    ParsedIndex {
+        version,
+        alignment,
+        data_offset,
+        metadata,
+        meta_order,
+        tensors,
+        tensor_order,
+    }
+}
+
+priv fn open_map(move map: std.ReadMap) -> File fails { Error } {
+    errdefer close_map(move map)
+    let idx = parse_index(map.view_of())?
+    File {
+        map: move map,
+        version: idx.version,
+        alignment: idx.alignment,
+        data_offset: idx.data_offset,
+        metadata: idx.metadata,
+        meta_order: idx.meta_order,
+        tensors: idx.tensors,
+        tensor_order: idx.tensor_order,
+    }
+}
+
+/// Opens a GGUF v3 file read-only via mmap without copying weight payloads.
+pub fn File.open(path: str) -> File needs { std.sys.Fs } fails { Error } {
+    let map = try {
+        std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Io { msg: "failed to mmap GGUF file: $path" }
+    }
+    open_map(move map)?
+}
+
+/// Parses a GGUF v3 image from owned bytes without copying.
+pub fn File.from_bytes(move bytes: Vec<u8>) -> File fails { Error } {
+    let map = std.ReadMap.from_bytes(std.bytes.Bytes.from_vec(move bytes))
+    open_map(move map)?
+}
+
+pub fn File.close(move f: File) {
+    let File { map, .. } = move f
+    close_map(move map)
+}
+
+pub fn File.version(f: File) -> u32 { f.version }
+pub fn File.alignment(f: File) -> u64 { f.alignment }
+pub fn File.data_offset(f: File) -> u64 { f.data_offset }
+pub fn File.file_len(f: File) -> u64 { f.map.len() }
+pub fn File.metadata_count(f: File) -> u64 { f.metadata.len() }
+pub fn File.tensor_count(f: File) -> u64 { f.tensors.len() }
+pub fn File.metadata_entries(f: File) -> [MetadataEntry] from { f } { f.metadata.view_of() }
+pub fn File.tensors(f: File) -> [TensorInfo] from { f } { f.tensors.view_of() }
+
+priv fn find_meta_idx(f: File, key: str) -> Option<u64> {
+    let lo = 0u64
+    let hi = f.meta_order.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let idx = f.meta_order[mid]
+        match f.metadata[idx].key.cmp(key) {
+            .Less => lo = mid + 1u64
+            .Greater => hi = mid
+            .Equal => return .Some(idx)
+        }
+    }
+    .None
+}
+
+priv fn find_tensor_idx(f: File, name: str) -> Option<u64> {
+    let lo = 0u64
+    let hi = f.tensor_order.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let idx = f.tensor_order[mid]
+        match f.tensors[idx].name.cmp(name) {
+            .Less => lo = mid + 1u64
+            .Greater => hi = mid
+            .Equal => return .Some(idx)
+        }
+    }
+    .None
+}
+
+pub fn File.has_meta(f: File, key: str) -> bool {
+    find_meta_idx(f, key).is_some()
+}
+
+pub fn File.find_meta(f: File, key: str) -> Option<view MetadataEntry> from { f } {
+    let .Some(idx) = find_meta_idx(f, key) else { return .None }
+    .Some(f.metadata[idx])
+}
+
+priv fn require_meta(f: File, key: str, expected: ValueType) -> view MetadataEntry from { f } fails { Error } {
+    let .Some(idx) = find_meta_idx(f, key) else {
+        fail Error.MissingMetadata { key: key.clone() }
+    }
+    let entry = f.metadata[idx]
+    if entry.value_type != expected {
+        fail Error.MetadataTypeMismatch {
+            key: key.clone(),
+            expected: "$expected",
+            actual: "${entry.value_type}",
+        }
+    }
+    entry
+}
+
+pub fn File.meta_u8(f: File, key: str) -> u8 fails { Error } {
+    let e = require_meta(f, key, .UInt8)?
+    f.map.view_of()[e.data_start]
+}
+
+pub fn File.meta_i8(f: File, key: str) -> i8 fails { Error } {
+    let e = require_meta(f, key, .Int8)?
+    f.map.view_of()[e.data_start].to_i8()
+}
+
+pub fn File.meta_u16(f: File, key: str) -> u16 fails { Error } {
+    let e = require_meta(f, key, .UInt16)?
+    std.bytes.load_u16_le(f.map.view_of(), e.data_start)
+}
+
+pub fn File.meta_i16(f: File, key: str) -> i16 fails { Error } {
+    let e = require_meta(f, key, .Int16)?
+    std.bytes.load_i16_le(f.map.view_of(), e.data_start)
+}
+
+pub fn File.meta_u32(f: File, key: str) -> u32 fails { Error } {
+    let e = require_meta(f, key, .UInt32)?
+    std.bytes.load_u32_le(f.map.view_of(), e.data_start)
+}
+
+pub fn File.meta_i32(f: File, key: str) -> i32 fails { Error } {
+    let e = require_meta(f, key, .Int32)?
+    std.bytes.load_i32_le(f.map.view_of(), e.data_start)
+}
+
+pub fn File.meta_u64(f: File, key: str) -> u64 fails { Error } {
+    let e = require_meta(f, key, .UInt64)?
+    std.bytes.load_u64_le(f.map.view_of(), e.data_start)
+}
+
+pub fn File.meta_i64(f: File, key: str) -> i64 fails { Error } {
+    let e = require_meta(f, key, .Int64)?
+    std.bytes.load_i64_le(f.map.view_of(), e.data_start)
+}
+
+pub fn File.meta_f32(f: File, key: str) -> f32 fails { Error } {
+    let e = require_meta(f, key, .Float32)?
+    std.f32.from_bits(std.bytes.load_u32_le(f.map.view_of(), e.data_start))
+}
+
+pub fn File.meta_f64(f: File, key: str) -> f64 fails { Error } {
+    let e = require_meta(f, key, .Float64)?
+    std.f64.from_bits(std.bytes.load_u64_le(f.map.view_of(), e.data_start))
+}
+
+pub fn File.meta_bool(f: File, key: str) -> bool fails { Error } {
+    let e = require_meta(f, key, .Bool)?
+    f.map.view_of()[e.data_start] != 0u8
+}
+
+/// Borrows the validated UTF-8 bytes of a string metadata value directly from the mmap.
+pub fn File.meta_str_bytes(f: File, key: str) -> [u8] from { f } fails { Error } {
+    let e = require_meta(f, key, .String)?
+    let raw = f.map.view_of()
+    let len = std.bytes.load_u64_le(raw, e.data_start)
+    let lo = e.data_start + 8u64
+    raw[lo..lo + len]
+}
+
+pub fn File.meta_str(f: File, key: str) -> str fails { Error } {
+    let bytes = f.meta_str_bytes(key)?
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidUtf8 { msg: "metadata string $key" }
+    }
+}
+
+pub fn File.meta_array_info(f: File, key: str) -> ArrayInfo fails { Error } {
+    let e = require_meta(f, key, .Array)?
+    let raw = f.map.view_of()
+    let elem_type = ValueType.from_u32(std.bytes.load_u32_le(raw, e.data_start))?
+    let len = std.bytes.load_u64_le(raw, e.data_start + 4u64)
+    ArrayInfo { elem_type, len }
+}
+
+priv fn require_typed_array(f: File, key: str, expected_elem: ValueType) -> (u64, u64, u64) fails { Error } {
+    let e = require_meta(f, key, .Array)?
+    let raw = f.map.view_of()
+    let elem_type = ValueType.from_u32(std.bytes.load_u32_le(raw, e.data_start))?
+    if elem_type != expected_elem {
+        fail Error.MetadataTypeMismatch {
+            key: key.clone(),
+            expected: "Array<$expected_elem>",
+            actual: "Array<$elem_type>",
+        }
+    }
+    let len = std.bytes.load_u64_le(raw, e.data_start + 4u64)
+    (e.data_start + 12u64, e.data_end, len)
+}
+
+pub fn File.meta_str_array(f: File, key: str) -> Vec<str> fails { Error } {
+    let (start, end, len) = require_typed_array(f, key, .String)?
+    let raw = f.map.view_of()
+    let r = std.bytes.Reader.new(raw[start..end])
+    let out: Vec<str> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        out.push(read_utf8_string(mut r, "metadata string array element")?)
+    }
+    out
+}
+
+pub fn File.meta_u8_array(f: File, key: str) -> Vec<u8> fails { Error } {
+    let (start, _end, len) = require_typed_array(f, key, .UInt8)?
+    let raw = f.map.view_of()
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len { out.push(raw[start + i]) }
+    out
+}
+
+pub fn File.meta_i8_array(f: File, key: str) -> Vec<i8> fails { Error } {
+    let (start, _end, len) = require_typed_array(f, key, .Int8)?
+    let raw = f.map.view_of()
+    let out: Vec<i8> = Vec.with_capacity(len)
+    for i in 0u64..len { out.push(raw[start + i].to_i8()) }
+    out
+}
+
+pub fn File.meta_u16_array(f: File, key: str) -> Vec<u16> fails { Error } {
+    let (start, _end, len) = require_typed_array(f, key, .UInt16)?
+    let raw = f.map.view_of()
+    let out: Vec<u16> = Vec.with_capacity(len)
+    for i in 0u64..len { out.push(std.bytes.load_u16_le(raw, start + i * 2u64)) }
+    out
+}
+
+pub fn File.meta_i16_array(f: File, key: str) -> Vec<i16> fails { Error } {
+    let (start, _end, len) = require_typed_array(f, key, .Int16)?
+    let raw = f.map.view_of()
+    let out: Vec<i16> = Vec.with_capacity(len)
+    for i in 0u64..len { out.push(std.bytes.load_i16_le(raw, start + i * 2u64)) }
+    out
+}
+
+pub fn File.meta_u32_array(f: File, key: str) -> Vec<u32> fails { Error } {
+    let (start, _end, len) = require_typed_array(f, key, .UInt32)?
+    let raw = f.map.view_of()
+    let out: Vec<u32> = Vec.with_capacity(len)
+    for i in 0u64..len { out.push(std.bytes.load_u32_le(raw, start + i * 4u64)) }
+    out
+}
+
+pub fn File.meta_i32_array(f: File, key: str) -> Vec<i32> fails { Error } {
+    let (start, _end, len) = require_typed_array(f, key, .Int32)?
+    let raw = f.map.view_of()
+    let out: Vec<i32> = Vec.with_capacity(len)
+    for i in 0u64..len { out.push(std.bytes.load_i32_le(raw, start + i * 4u64)) }
+    out
+}
+
+pub fn File.meta_u64_array(f: File, key: str) -> Vec<u64> fails { Error } {
+    let (start, _end, len) = require_typed_array(f, key, .UInt64)?
+    let raw = f.map.view_of()
+    let out: Vec<u64> = Vec.with_capacity(len)
+    for i in 0u64..len { out.push(std.bytes.load_u64_le(raw, start + i * 8u64)) }
+    out
+}
+
+pub fn File.meta_i64_array(f: File, key: str) -> Vec<i64> fails { Error } {
+    let (start, _end, len) = require_typed_array(f, key, .Int64)?
+    let raw = f.map.view_of()
+    let out: Vec<i64> = Vec.with_capacity(len)
+    for i in 0u64..len { out.push(std.bytes.load_i64_le(raw, start + i * 8u64)) }
+    out
+}
+
+pub fn File.meta_f32_array(f: File, key: str) -> Vec<f32> fails { Error } {
+    let (start, _end, len) = require_typed_array(f, key, .Float32)?
+    let raw = f.map.view_of()
+    let out: Vec<f32> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        out.push(std.f32.from_bits(std.bytes.load_u32_le(raw, start + i * 4u64)))
+    }
+    out
+}
+
+pub fn File.meta_f64_array(f: File, key: str) -> Vec<f64> fails { Error } {
+    let (start, _end, len) = require_typed_array(f, key, .Float64)?
+    let raw = f.map.view_of()
+    let out: Vec<f64> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        out.push(std.f64.from_bits(std.bytes.load_u64_le(raw, start + i * 8u64)))
+    }
+    out
+}
+
+pub fn File.meta_bool_array(f: File, key: str) -> Vec<bool> fails { Error } {
+    let (start, _end, len) = require_typed_array(f, key, .Bool)?
+    let raw = f.map.view_of()
+    let out: Vec<bool> = Vec.with_capacity(len)
+    for i in 0u64..len { out.push(raw[start + i] != 0u8) }
+    out
+}
+
+priv fn decode_value(mut r: std.bytes.Reader, vt: ValueType, depth: u64) -> MetadataValue fails { Error } {
+    match vt {
+        .UInt8 => .UInt8(read_u8(mut r, "u8 value")?)
+        .Int8 => {
+            let .Some(v) = r.i8() else { fail Error.Truncated { msg: "i8 value" } }
+            .Int8(v)
+        }
+        .UInt16 => {
+            let .Some(v) = r.u16_le() else { fail Error.Truncated { msg: "u16 value" } }
+            .UInt16(v)
+        }
+        .Int16 => {
+            let .Some(v) = r.i16_le() else { fail Error.Truncated { msg: "i16 value" } }
+            .Int16(v)
+        }
+        .UInt32 => .UInt32(read_u32(mut r, "u32 value")?)
+        .Int32 => {
+            let .Some(v) = r.i32_le() else { fail Error.Truncated { msg: "i32 value" } }
+            .Int32(v)
+        }
+        .Float32 => .Float32(std.f32.from_bits(read_u32(mut r, "f32 value")?))
+        .Bool => .Bool(read_bool_byte(mut r, "bool value")?)
+        .String => .String(read_utf8_string(mut r, "string value")?)
+        .UInt64 => .UInt64(read_u64(mut r, "u64 value")?)
+        .Int64 => {
+            let .Some(v) = r.i64_le() else { fail Error.Truncated { msg: "i64 value" } }
+            .Int64(v)
+        }
+        .Float64 => .Float64(std.f64.from_bits(read_u64(mut r, "f64 value")?))
+        .Array => {
+            if depth >= MAX_ARRAY_DEPTH {
+                fail Error.ArrayNestingTooDeep { depth }
+            }
+            let elem_type = ValueType.from_u32(read_u32(mut r, "array elem type")?)?
+            let len = read_u64(mut r, "array len")?
+            let items: Vec<MetadataValue> = Vec.with_capacity(len)
+            for _ in 0u64..len {
+                items.push(decode_value(mut r, elem_type, depth + 1u64)?)
+            }
+            .Array { elem_type, items }
+        }
+    }
+}
+
+/// Decodes any metadata value dynamically (including nested arrays).
+pub fn File.meta_value(f: File, key: str) -> MetadataValue fails { Error } {
+    let .Some(idx) = find_meta_idx(f, key) else {
+        fail Error.MissingMetadata { key: key.clone() }
+    }
+    let e = f.metadata[idx]
+    let r = std.bytes.Reader.new(f.map.view_of()[e.data_start..e.data_end])
+    decode_value(mut r, e.value_type, 0u64)?
+}
+
+priv fn optional_token_id(f: File, key: str, vocab_len: u64) -> Option<u32> fails { Error } {
+    if !f.has_meta(key) {
+        return .None
+    }
+    let id = f.meta_u32(key)?
+    if id.to_u64() >= vocab_len {
+        fail Error.OutOfBounds { msg: "$key ($id) exceeds vocabulary size $vocab_len" }
+    }
+    .Some(id)
+}
+
+/// Reads standard `tokenizer.ggml.*` vocabulary metadata and validates token ID bounds.
+pub fn File.read_vocab(f: File) -> TokenizerVocab fails { Error } {
+    let model = f.meta_str("tokenizer.ggml.model")?
+    let tokens = f.meta_str_array("tokenizer.ggml.tokens")?
+    let vocab_len = tokens.len()
+    let token_types = if f.has_meta("tokenizer.ggml.token_type") {
+        let tt = f.meta_i32_array("tokenizer.ggml.token_type")?
+        if tt.len() != vocab_len {
+            fail Error.OutOfBounds {
+                msg: "tokenizer.ggml.token_type length ${tt.len()} != tokens length $vocab_len"
+            }
+        }
+        tt
+    } else {
+        []
+    }
+    let merges = if f.has_meta("tokenizer.ggml.merges") {
+        f.meta_str_array("tokenizer.ggml.merges")?
+    } else {
+        []
+    }
+    let bos_token_id = optional_token_id(f, "tokenizer.ggml.bos_token_id", vocab_len)?
+    let eos_token_id = optional_token_id(f, "tokenizer.ggml.eos_token_id", vocab_len)?
+    let padding_token_id = optional_token_id(f, "tokenizer.ggml.padding_token_id", vocab_len)?
+    let unknown_token_id = optional_token_id(f, "tokenizer.ggml.unknown_token_id", vocab_len)?
+    TokenizerVocab {
+        model,
+        tokens,
+        token_types,
+        merges,
+        bos_token_id,
+        eos_token_id,
+        padding_token_id,
+        unknown_token_id,
+    }
+}
+
+pub fn File.has_tensor(f: File, name: str) -> bool {
+    find_tensor_idx(f, name).is_some()
+}
+
+pub fn File.find_tensor(f: File, name: str) -> Option<view TensorInfo> from { f } {
+    let .Some(idx) = find_tensor_idx(f, name) else { return .None }
+    .Some(f.tensors[idx])
+}
+
+pub fn File.tensor(f: File, name: str) -> view TensorInfo from { f } fails { Error } {
+    let .Some(idx) = find_tensor_idx(f, name) else {
+        fail Error.MissingTensor { name: name.clone() }
+    }
+    f.tensors[idx]
+}
+
+pub fn File.tensor_at(f: File, index: u64) -> view TensorInfo from { f } fails { Error } {
+    if index >= f.tensors.len() {
+        fail Error.OutOfBounds { msg: "tensor index $index out of range ${f.tensors.len()}" }
+    }
+    f.tensors[index]
+}
+
+priv fn tensor_byte_range(f: File, info: TensorInfo) -> (u64, u64) fails { Error } {
+    if info.offset % f.alignment != 0u64 {
+        fail Error.UnalignedTensorOffset {
+            name: info.name.clone(),
+            offset: info.offset,
+            alignment: f.alignment,
+        }
+    }
+    let lo = checked_add(f.data_offset, info.offset, "tensor start offset overflow")?
+    if info.file_offset != lo {
+        fail Error.OutOfBounds {
+            msg: "tensor ${info.name} file_offset ${info.file_offset} does not match expected $lo"
+        }
+    }
+    let hi = checked_add(lo, info.byte_size, "tensor end offset overflow")?
+    if hi > f.map.len() {
+        fail Error.OutOfBounds {
+            msg: "tensor ${info.name} range [$lo..$hi) exceeds file length ${f.map.len()}"
+        }
+    }
+    (lo, hi)
+}
+
+/// Borrows the exact tensor payload bytes directly from the read-only mmap (zero copy).
+pub fn File.tensor_bytes(f: File, info: TensorInfo) -> [u8] from { f } fails { Error } {
+    let (lo, hi) = tensor_byte_range(f, info)?
+    f.map.view_of()[lo..hi]
+}
+
+/// Looks up a tensor by name and borrows its raw bytes directly from the mmap (zero copy).
+pub fn File.tensor_bytes_by_name(f: File, name: str) -> [u8] from { f } fails { Error } {
+    let info = f.tensor(name)?
+    f.tensor_bytes(info)?
+}
+
+/// Copies a named tensor's raw bytes on demand into caller-owned destination memory.
+pub fn File.read_tensor_into(f: File, name: str, mut dst: [u8]) fails { Error } {
+    let info = f.tensor(name)?
+    let (lo, _hi) = tensor_byte_range(f, info)?
+    if dst.len() != info.byte_size {
+        fail Error.InvalidBufferLength { expected: info.byte_size, actual: dst.len() }
+    }
+    if !f.map.read_into(lo, mut dst) {
+        fail Error.OutOfBounds { msg: "failed to read tensor ${info.name} at offset $lo" }
+    }
+}
