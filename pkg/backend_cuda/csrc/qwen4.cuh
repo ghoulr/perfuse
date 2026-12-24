@@ -1034,6 +1034,228 @@ __global__ void gdn_ba_gate_kernel(
     }
 }
 
+// Split-projection small-batch gate kernel (Grid: (2*NV, T), Block: 256).
+// Doubles CTA count for T <= 8 while keeping exact reduction order identical to gdn_ba_gate_kernel
+// across T = 1..8 (including single-token decode and MTP verification).
+__global__ void gdn_ba_gate_split_kernel(
+    const fp16* __restrict__ x,       // [T, H]
+    const fp16* __restrict__ w_b,     // [NV, H]
+    const fp16* __restrict__ w_a,     // [NV, H]
+    const fp16* __restrict__ dt_bias, // [NV]
+    const fp16* __restrict__ a_log,   // [NV]
+    float* __restrict__ out_beta,     // [T, NV]
+    float* __restrict__ out_g,        // [T, NV]
+    int H, int NV
+) {
+    const int row = blockIdx.x;
+    const bool is_a = (row >= NV);
+    const int hv = is_a ? (row - NV) : row;
+    const int t = blockIdx.y;
+    const fp16* xr = x + static_cast<size_t>(t) * H;
+    const fp16* wr = (is_a ? w_a : w_b) + static_cast<size_t>(hv) * H;
+
+    float acc = 0.0f;
+    for (int d = threadIdx.x; d < H; d += 256) {
+        acc += __half2float(xr[d]) * __half2float(wr[d]);
+    }
+    acc = warp_reduce_sum(acc);
+    __shared__ float sm[8];
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    if (lane == 0) sm[wid] = acc;
+    __syncthreads();
+    if (wid == 0) {
+        const float v = warp_reduce_sum(lane < 8 ? sm[lane] : 0.0f);
+        if (lane == 0) {
+            if (is_a) {
+                const float x_sp = v + __half2float(dt_bias[hv]);
+                const float sp = x_sp > 20.0f ? x_sp : log1pf(expf(x_sp));
+                out_g[static_cast<size_t>(t) * NV + hv] = -sp * expf(__half2float(a_log[hv]));
+            } else {
+                out_beta[static_cast<size_t>(t) * NV + hv] = 1.0f / (1.0f + expf(-v));
+            }
+        }
+    }
+}
+
+// Fused SM 8.0+ Tensor Core (m16n8k16 FP16->FP32) dual-projection gate kernel for T >= 32.
+// Computes both in_proj_b and in_proj_a in one pass over x, splitting K across 8 warps
+// with no cross-warp barriers inside the K loop. Requires (H & 15) == 0 and 4-byte aligned inputs.
+template <int MT_TILES>
+__global__ void gdn_ba_gate_mma_kernel(
+    const fp16* __restrict__ x,       // [T, H]
+    const fp16* __restrict__ w_b,     // [NV, H]
+    const fp16* __restrict__ w_a,     // [NV, H]
+    const fp16* __restrict__ dt_bias, // [NV]
+    const fp16* __restrict__ a_log,   // [NV]
+    float* __restrict__ out_beta,     // [T, NV]
+    float* __restrict__ out_g,        // [T, NV]
+    int T, int H, int NV
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int BM = MT_TILES * 16;
+    constexpr int NH_TILE = 8;
+    constexpr int KW = 8;
+    const int t0 = blockIdx.x * BM;
+    const int h0 = blockIdx.y * NH_TILE;
+    const int tid = threadIdx.x;
+    const int kw = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int gtid = lane & 3;
+
+    float acc_b[MT_TILES][4];
+    float acc_a[MT_TILES][4];
+    #pragma unroll
+    for (int mt = 0; mt < MT_TILES; ++mt) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            acc_b[mt][j] = 0.0f;
+            acc_a[mt][j] = 0.0f;
+        }
+    }
+
+    const fp16* xr[MT_TILES * 2];
+    bool vr[MT_TILES * 2];
+    #pragma unroll
+    for (int r = 0; r < MT_TILES * 2; ++r) {
+        const int row = t0 + r * 8 + gid;
+        vr[r] = (row < T);
+        xr[r] = vr[r] ? (x + static_cast<size_t>(row) * H) : nullptr;
+    }
+
+    const int hv_lane = h0 + gid;
+    const bool valid_h = (hv_lane < NV);
+    const fp16* br = valid_h ? (w_b + static_cast<size_t>(hv_lane) * H) : nullptr;
+    const fp16* ar = valid_h ? (w_a + static_cast<size_t>(hv_lane) * H) : nullptr;
+
+    for (int k0 = kw * 16; k0 < H; k0 += KW * 16) {
+        const int off0 = k0 + gtid * 2;
+        const int off1 = off0 + 8;
+
+        uint32_t ax[MT_TILES][4];
+        #pragma unroll
+        for (int mt = 0; mt < MT_TILES; ++mt) {
+            ax[mt][0] = vr[mt * 2]     ? *reinterpret_cast<const uint32_t*>(xr[mt * 2] + off0)     : 0u;
+            ax[mt][2] = vr[mt * 2]     ? *reinterpret_cast<const uint32_t*>(xr[mt * 2] + off1)     : 0u;
+            ax[mt][1] = vr[mt * 2 + 1] ? *reinterpret_cast<const uint32_t*>(xr[mt * 2 + 1] + off0) : 0u;
+            ax[mt][3] = vr[mt * 2 + 1] ? *reinterpret_cast<const uint32_t*>(xr[mt * 2 + 1] + off1) : 0u;
+        }
+
+        const uint32_t bb0 = valid_h ? *reinterpret_cast<const uint32_t*>(br + off0) : 0u;
+        const uint32_t bb1 = valid_h ? *reinterpret_cast<const uint32_t*>(br + off1) : 0u;
+        #pragma unroll
+        for (int mt = 0; mt < MT_TILES; ++mt) {
+            gdn_prefill::mma_m16n8k16_f16(
+                acc_b[mt][0], acc_b[mt][1], acc_b[mt][2], acc_b[mt][3],
+                ax[mt][0], ax[mt][1], ax[mt][2], ax[mt][3], bb0, bb1);
+        }
+
+        const uint32_t ba0 = valid_h ? *reinterpret_cast<const uint32_t*>(ar + off0) : 0u;
+        const uint32_t ba1 = valid_h ? *reinterpret_cast<const uint32_t*>(ar + off1) : 0u;
+        #pragma unroll
+        for (int mt = 0; mt < MT_TILES; ++mt) {
+            gdn_prefill::mma_m16n8k16_f16(
+                acc_a[mt][0], acc_a[mt][1], acc_a[mt][2], acc_a[mt][3],
+                ax[mt][0], ax[mt][1], ax[mt][2], ax[mt][3], ba0, ba1);
+        }
+    }
+
+    __shared__ float sh_b[KW][BM][NH_TILE];
+    __shared__ float sh_a[KW][BM][NH_TILE];
+    #pragma unroll
+    for (int mt = 0; mt < MT_TILES; ++mt) {
+        const int r0 = mt * 16 + gid;
+        const int c0 = gtid * 2;
+        sh_b[kw][r0][c0]         = acc_b[mt][0];
+        sh_b[kw][r0][c0 + 1]     = acc_b[mt][1];
+        sh_b[kw][r0 + 8][c0]     = acc_b[mt][2];
+        sh_b[kw][r0 + 8][c0 + 1] = acc_b[mt][3];
+        sh_a[kw][r0][c0]         = acc_a[mt][0];
+        sh_a[kw][r0][c0 + 1]     = acc_a[mt][1];
+        sh_a[kw][r0 + 8][c0]     = acc_a[mt][2];
+        sh_a[kw][r0 + 8][c0 + 1] = acc_a[mt][3];
+    }
+    __syncthreads();
+
+    constexpr int TOTAL = BM * NH_TILE;
+    for (int idx = tid; idx < TOTAL; idx += KW * 32) {
+        const int m = idx >> 3;
+        const int n = idx & 7;
+        const int t = t0 + m;
+        const int hv = h0 + n;
+        if (t < T && hv < NV) {
+            float sb = 0.0f;
+            float sa = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < KW; ++w) {
+                sb += sh_b[w][m][n];
+                sa += sh_a[w][m][n];
+            }
+            const float beta = 1.0f / (1.0f + expf(-sb));
+            const float x_sp = sa + __half2float(dt_bias[hv]);
+            const float sp = x_sp > 20.0f ? x_sp : log1pf(expf(x_sp));
+            out_beta[static_cast<size_t>(t) * NV + hv] = beta;
+            out_g[static_cast<size_t>(t) * NV + hv] = -sp * expf(__half2float(a_log[hv]));
+        }
+    }
+#else
+    (void)x; (void)w_b; (void)w_a; (void)dt_bias; (void)a_log;
+    (void)out_beta; (void)out_g; (void)T; (void)H; (void)NV;
+    __trap();
+#endif
+}
+
+inline bool gdn_ba_gate_mma_supported() {
+    static const bool supported = []() {
+        cudaFuncAttributes attr{};
+        check_cuda(cudaFuncGetAttributes(&attr, gdn_ba_gate_mma_kernel<1>),
+                   "gdn_ba_gate_mma_kernel attributes");
+        return (attr.ptxVersion >= 80) || (attr.ptxVersion == 0 && attr.binaryVersion >= 80);
+    }();
+    return supported;
+}
+
+inline void launch_gdn_ba_gate(
+    cudaStream_t stream,
+    const fp16* x,
+    const fp16* w_b,
+    const fp16* w_a,
+    const fp16* dt_bias,
+    const fp16* a_log,
+    float* out_beta,
+    float* out_g,
+    int T, int H, int NV
+) {
+    if (T <= 0 || NV <= 0) return;
+    if (T <= 8) {
+        gdn_ba_gate_split_kernel<<<dim3(2 * NV, T), 256, 0, stream>>>(
+            x, w_b, w_a, dt_bias, a_log, out_beta, out_g, H, NV);
+        check_cuda(cudaGetLastError(), "gdn_ba_gate_split_kernel");
+        return;
+    }
+    const bool aligned4 =
+        ((reinterpret_cast<uintptr_t>(x) & 3) == 0) &&
+        ((reinterpret_cast<uintptr_t>(w_b) & 3) == 0) &&
+        ((reinterpret_cast<uintptr_t>(w_a) & 3) == 0);
+    if (T >= 32 && (H & 15) == 0 && aligned4 && gdn_ba_gate_mma_supported()) {
+        const int n_blocks = (NV + 7) / 8;
+        if (T >= 512) {
+            gdn_ba_gate_mma_kernel<2><<<dim3((T + 31) / 32, n_blocks), 256, 0, stream>>>(
+                x, w_b, w_a, dt_bias, a_log, out_beta, out_g, T, H, NV);
+            check_cuda(cudaGetLastError(), "gdn_ba_gate_mma_kernel<2>");
+        } else {
+            gdn_ba_gate_mma_kernel<1><<<dim3((T + 15) / 16, n_blocks), 256, 0, stream>>>(
+                x, w_b, w_a, dt_bias, a_log, out_beta, out_g, T, H, NV);
+            check_cuda(cudaGetLastError(), "gdn_ba_gate_mma_kernel<1>");
+        }
+        return;
+    }
+    gdn_ba_gate_kernel<<<dim3(T, NV), 256, 0, stream>>>(
+        x, w_b, w_a, dt_bias, a_log, out_beta, out_g, H, NV);
+    check_cuda(cudaGetLastError(), "gdn_ba_gate_kernel");
+}
+
 template <bool WriteState = true>
 __global__ void gdn_conv1d_silu_kernel(
     const fp16* __restrict__ qkv_in, // [T, CH]
@@ -1225,6 +1447,48 @@ __global__ void gdn_gated_rmsnorm_kernel(
     float zv = __half2float(z_buf[idx]);
     float g = use_sigmoid ? (1.0f / (1.0f + expf(-zv))) : (zv / (1.0f + expf(-zv)));
     out[idx] = __float2half(h * g);
+}
+
+// Warp-per-head GatedRMSNorm specialized for DV == 128; bit-exact with gdn_gated_rmsnorm_kernel.
+__global__ void gdn_gated_rmsnorm_warp_d128_kernel(
+    const float* __restrict__ core_out, // [T, NV, 128]
+    const fp16* __restrict__ z_buf,     // [T, NV, 128]
+    const fp16* __restrict__ norm_w,    // [128]
+    fp16* __restrict__ out,             // [T, NV * 128]
+    size_t total_heads, float eps, bool use_sigmoid
+) {
+    const size_t warp_idx = static_cast<size_t>(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    if (warp_idx >= total_heads) return;
+    const int lane = threadIdx.x & 31;
+    const size_t base = warp_idx * 128;
+
+    const float x0 = core_out[base + lane];
+    const float x1 = core_out[base + lane + 32];
+    const float x2 = core_out[base + lane + 64];
+    const float x3 = core_out[base + lane + 96];
+
+    const float s0 = warp_reduce_sum(x0 * x0);
+    const float s1 = warp_reduce_sum(x1 * x1);
+    const float s2 = warp_reduce_sum(x2 * x2);
+    const float s3 = warp_reduce_sum(x3 * x3);
+
+    float inv_rms = 0.0f;
+    if (lane == 0) {
+        // Match 4-warp xor-shuffle reduction order: (s0 + s2) + (s1 + s3).
+        const float tot = (s0 + s2) + (s1 + s3);
+        inv_rms = rsqrtf(__fadd_rn(__fmul_rn(tot, 1.0f / 128.0f), eps));
+    }
+    inv_rms = __shfl_sync(0xffffffff, inv_rms, 0);
+
+    const float xs[4] = {x0, x1, x2, x3};
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int d = lane + k * 32;
+        const float h = xs[k] * inv_rms * __half2float(norm_w[d]);
+        const float zv = __half2float(z_buf[base + d]);
+        const float g = use_sigmoid ? (1.0f / (1.0f + expf(-zv))) : (zv / (1.0f + expf(-zv)));
+        out[base + d] = __float2half(h * g);
+    }
 }
 
 // ============================================================================
@@ -4143,11 +4407,10 @@ struct Engine {
                 exl3::project(st.stream, ly.gdn_z, T, H, v_dim, sublayer_in.as<fp16>(),
                               gdn_z.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
 
-                gdn_ba_gate_kernel<<<dim3(T, NV), 256, 0, st.stream>>>(
-                    sublayer_in.as<fp16>(), ly.gdn_b.as<fp16>(), ly.gdn_a.as<fp16>(),
+                launch_gdn_ba_gate(
+                    st.stream, sublayer_in.as<fp16>(), ly.gdn_b.as<fp16>(), ly.gdn_a.as<fp16>(),
                     ly.gdn_dt_bias.as<fp16>(), ly.gdn_a_log.as<fp16>(),
-                    beta_dst, g_dst, H, NV);
-                check_cuda(cudaGetLastError(), "gdn_ba_gate_kernel");
+                    beta_dst, g_dst, T, H, NV);
 
                 const int gdn_ksize = static_cast<int>(cfg.linear_conv_kernel_dim);
                 if (verify) {
@@ -4197,10 +4460,19 @@ struct Engine {
                     }
                 }
 
-                gdn_gated_rmsnorm_kernel<<<dim3(T, NV), DV, 0, st.stream>>>(
-                    gdn_core_out.as<float>(), gdn_z.as<fp16>(), ly.gdn_norm.as<fp16>(),
-                    gdn_normed_out.as<fp16>(), NV, DV, eps, cfg.output_gate_sigmoid != 0);
-                check_cuda(cudaGetLastError(), "gdn_gated_rmsnorm_kernel");
+                if (T >= 32 && DV == 128) {
+                    const size_t total_heads = static_cast<size_t>(T) * static_cast<size_t>(NV);
+                    const unsigned int blocks = static_cast<unsigned int>((total_heads + 3) / 4);
+                    gdn_gated_rmsnorm_warp_d128_kernel<<<blocks, 128, 0, st.stream>>>(
+                        gdn_core_out.as<float>(), gdn_z.as<fp16>(), ly.gdn_norm.as<fp16>(),
+                        gdn_normed_out.as<fp16>(), total_heads, eps, cfg.output_gate_sigmoid != 0);
+                    check_cuda(cudaGetLastError(), "gdn_gated_rmsnorm_warp_d128_kernel");
+                } else {
+                    gdn_gated_rmsnorm_kernel<<<dim3(T, NV), DV, 0, st.stream>>>(
+                        gdn_core_out.as<float>(), gdn_z.as<fp16>(), ly.gdn_norm.as<fp16>(),
+                        gdn_normed_out.as<fp16>(), NV, DV, eps, cfg.output_gate_sigmoid != 0);
+                    check_cuda(cudaGetLastError(), "gdn_gated_rmsnorm_kernel");
+                }
 
                 exl3::project(st.stream, ly.gdn_out, T, v_dim, H, gdn_normed_out.as<fp16>(),
                               sublayer_out.as<float>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
