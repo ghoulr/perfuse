@@ -4,6 +4,8 @@ namespace qwen4_mtp {
 
 static constexpr uint32_t MAX_ROUND_DRAFTS = 4;
 static constexpr uint32_t MAX_ROUND_VERIFY = MAX_ROUND_DRAFTS + 1;
+static_assert(MAX_ROUND_DRAFTS <= static_cast<uint32_t>(qwen4::Engine::QSA_MAX_ROLLBACK),
+              "QSA trunk history must cover MAX_ROUND_DRAFTS rollback depth");
 
 // ============================================================================
 // Solo Speculative Round Verification & State-Commit Kernels
@@ -474,11 +476,6 @@ struct RoundsEngine {
             }
         }
         for (size_t s = 0; s < num_seqs; ++s) {
-            for (size_t j = 0; j < s; ++j) {
-                if (seq_ids_ptr[s] == seq_ids_ptr[j]) {
-                    throw std::runtime_error("submit_step in MTP rounds mode has duplicate seq_id");
-                }
-            }
             uint32_t qs = query_starts_ptr[s];
             uint32_t qe = query_starts_ptr[s + 1];
             uint32_t q_len = qe - qs;
@@ -708,7 +705,7 @@ struct RoundsEngine {
                     fp16* next_out = (k + 1 < drafts) ? mtp.out_hidden[k & 1].as<fp16>() : nullptr;
                     uint32_t* step_out = mtp.d_draft_tokens.as<uint32_t>() + k;
                     mtp.run_layer_forward_explicit(
-                        st, q4, dm, 1, 1, st.graph_max_blocks, sparse, 1,
+                        st, q4, dm, d_pod->seq_slot, 1, 1, st.graph_max_blocks, sparse, 1,
                         prev_toks, hsrc_dev, direct_in, next_out, 1, step_out);
                 }
             });
@@ -799,7 +796,7 @@ struct RoundsEngine {
                 // KV-only MTP refill for positions [L+1 .. L+W] using target hidden states [0 .. W-1].
                 // Causal slots beyond L+A are logically discarded and overwritten on subsequent steps.
                 mtp.run_layer_forward_explicit(
-                    st, q4, rm, static_cast<int>(drafts), 1, st.graph_max_blocks, false, drafts,
+                    st, q4, rm, d_pod->seq_slot, static_cast<int>(drafts), 1, st.graph_max_blocks, false, drafts,
                     mtp.d_draft_tokens.as<uint32_t>(), nullptr, q4.mtp_target_hidden.as<fp16>(),
                     nullptr, 0, nullptr);
 

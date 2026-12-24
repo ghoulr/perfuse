@@ -3192,6 +3192,15 @@ struct Qwen3CudaState {
         if ((seq_ids_len && !seq_ids_ptr) || ((seq_ids_len || qwen4) && seq_ids_len != num_seqs)) {
             throw std::runtime_error("seq_ids length mismatch");
         }
+        if (qwen4) {
+            for (size_t s = 0; s < num_seqs; ++s) {
+                for (size_t j = 0; j < s; ++j) {
+                    if (seq_ids_ptr[s] == seq_ids_ptr[j]) {
+                        throw std::runtime_error("Qwen4 submit_step has duplicate seq_id");
+                    }
+                }
+            }
+        }
         if (query_starts_ptr[0] != 0 || query_starts_ptr[num_seqs] != token_ids_len) {
             throw std::runtime_error("query_starts must begin at 0 and end at token_ids_len");
         }
