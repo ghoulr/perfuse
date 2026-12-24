@@ -3493,7 +3493,11 @@ int32_t perfuse_cuda_asr_cancel(uint64_t handle) {
     return cohere::call([&] {
         auto& asr = cohere::engine(handle);
         if (asr.busy) {
+#if CUDART_VERSION >= 12040
+            asr.decoder.cancel(asr.stream);
+#else
             check_cuda(cudaStreamSynchronize(asr.stream), "drain ASR submission");
+#endif
             asr.busy = false;
         }
         return 0;
