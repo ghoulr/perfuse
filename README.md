@@ -2,7 +2,7 @@
 
 Perfuse 是面向单卡本地推理的 OpenAI 兼容服务。Blood 负责请求、分词、调度和资源所有权，原生 CUDA 后端执行模型、采样和 KV 缓存操作。
 
-目前在 RTX 4090 上验证了 Qwen4-35B-A3B EXL3、Qwen3-VL-4B BF16 和 EXL3 的文本与 JPEG 输入。35B 支持量化 Engram 和可选的 MTP 投机解码，暂不支持跨请求前缀复用。服务还可同时加载 Cohere Transcribe 2.0 Q5_K 做语音转写。
+目前在 RTX 4090 上验证了 Qwen4-35B-A3B EXL3、Qwen3-VL-4B BF16 和 EXL3 的文本与 JPEG 输入。35B 支持量化 Engram、可选的 MTP 投机解码，以及 Solo 模式下的单份可复用纯文本前缀快照（可用 `--no-prefix-caching` 关闭）。服务还可同时加载 Cohere Transcribe 2.0 Q5_K 做语音转写。
 
 ## 构建
 

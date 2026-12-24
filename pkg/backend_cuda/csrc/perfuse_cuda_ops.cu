@@ -3516,6 +3516,204 @@ struct Qwen3CudaState {
         if (slot.count != count || (count && !tokens)) throw std::runtime_error("collect_step output length mismatch");
         if (count) std::memcpy(tokens, slot.tokens.ptr, count * sizeof(uint32_t));
     }
+
+    bool qwen4_save_prefix_snapshot(
+        uint64_t seq_id,
+        uint32_t prefix_len,
+        const uint32_t* tail_tokens_ptr,
+        size_t tail_tokens_len
+    ) {
+        if (!finalized || !qwen4) {
+            throw std::runtime_error("Qwen4 model is not finalized");
+        }
+        if (qwen4_mtp_rounds && qwen4_mtp_rounds->pending) {
+            throw std::runtime_error("cannot save prefix snapshot while an MTP round is pending");
+        }
+        if (qwen4_mtp && qwen4_mtp->poisoned) {
+            throw std::runtime_error("Qwen4 MTP engine is poisoned after a CUDA stream failure");
+        }
+        if (prefix_len == 0 || prefix_len > cfg.max_seq_len || static_cast<int64_t>(prefix_len) > total_kv_slots) {
+            throw std::runtime_error("prefix_len out of range for prefix snapshot");
+        }
+        if (prefix_len % block_size != 0) {
+            throw std::runtime_error("prefix_len must be aligned to KV block_size");
+        }
+        if (qwen4->cfg.indexer_compress_ratio == 0 || (prefix_len % qwen4->cfg.indexer_compress_ratio) != 0) {
+            throw std::runtime_error("prefix_len must be aligned to QSA compress ratio");
+        }
+        if (qwen4->seq_has_vision(seq_id)) {
+            throw std::runtime_error("prefix snapshot is not supported for vision sequences");
+        }
+        const int slot = qwen4->find_seq_slot(seq_id);
+        if (slot < 0) {
+            throw std::runtime_error("save_prefix_snapshot unknown sequence id");
+        }
+        const bool with_mtp = (qwen4_mtp && qwen4_mtp->initialized);
+        if (with_mtp) {
+            if (static_cast<size_t>(slot) >= qwen4_mtp->carry_valid.size() || !qwen4_mtp->carry_valid[slot]) {
+                throw std::runtime_error("save_prefix_snapshot sequence lacks initialized MTP carry_hidden");
+            }
+        }
+        if (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized) {
+            if (static_cast<size_t>(slot) >= qwen4_mtp_rounds->seq_committed_len.size() ||
+                qwen4_mtp_rounds->seq_committed_len[slot] != prefix_len) {
+                throw std::runtime_error("save_prefix_snapshot prefix_len does not match MTP committed length");
+            }
+        }
+        size_t ple_ctx = 0;
+        if (qwen4->has_ple) {
+            ple_ctx = static_cast<size_t>(qwen4->cfg.ngram_size - 1);
+            if (ple_ctx > 0 && (!tail_tokens_ptr || tail_tokens_len < ple_ctx)) {
+                throw std::runtime_error("save_prefix_snapshot requires at least ngram_size - 1 tail tokens");
+            }
+            for (size_t i = 0; i < tail_tokens_len; ++i) {
+                if (tail_tokens_ptr[i] >= cfg.vocab_size) {
+                    throw std::runtime_error("save_prefix_snapshot tail token id out of range");
+                }
+            }
+        }
+
+        const size_t ngdn = static_cast<size_t>(qwen4->num_gdn_layers);
+        const size_t rec_bytes = qwen4->gdn_rec_slot_bytes();
+        const size_t conv_bytes = qwen4->gdn_conv_slot_bytes();
+        const size_t ple_bytes = qwen4->ple_conv_slot_bytes();
+        const size_t carry_bytes = with_mtp
+            ? static_cast<size_t>(qwen4->cfg.hc_count) * cfg.hidden_size * sizeof(__half)
+            : 0;
+
+        auto& snap = qwen4->prefix_snapshot;
+        if (!snap.ensure_allocated(ngdn * rec_bytes, ngdn * conv_bytes, ple_bytes, carry_bytes)) {
+            return false;
+        }
+
+        snap.clear_valid();
+        try {
+            for (size_t g = 0; g < ngdn; ++g) {
+                check_cuda(cudaMemcpyAsync(
+                    snap.gdn_rec.as<uint8_t>() + g * rec_bytes,
+                    qwen4->gdn_rec_states[g].as<uint8_t>() + static_cast<size_t>(slot) * rec_bytes,
+                    rec_bytes, cudaMemcpyDeviceToDevice, stream), "save prefix snapshot gdn_rec");
+                check_cuda(cudaMemcpyAsync(
+                    snap.gdn_conv.as<uint8_t>() + g * conv_bytes,
+                    qwen4->gdn_conv_states[g].as<uint8_t>() + static_cast<size_t>(slot) * conv_bytes,
+                    conv_bytes, cudaMemcpyDeviceToDevice, stream), "save prefix snapshot gdn_conv");
+            }
+            if (qwen4->has_ple) {
+                check_cuda(cudaMemcpyAsync(
+                    snap.ple_conv.ptr,
+                    qwen4->ple_conv_state.as<uint8_t>() + static_cast<size_t>(slot) * ple_bytes,
+                    ple_bytes, cudaMemcpyDeviceToDevice, stream), "save prefix snapshot ple_conv");
+                snap.ple_hist.assign(ple_ctx, static_cast<int64_t>(qwen4->cfg.ple_eos_token_id));
+                if (ple_ctx > 0) {
+                    const size_t base = tail_tokens_len - ple_ctx;
+                    for (size_t i = 0; i < ple_ctx; ++i) {
+                        snap.ple_hist[i] = static_cast<int64_t>(tail_tokens_ptr[base + i]);
+                    }
+                }
+            }
+            if (with_mtp) {
+                check_cuda(cudaMemcpyAsync(
+                    snap.mtp_carry.ptr,
+                    qwen4_mtp->carry_hidden.as<uint8_t>() + static_cast<size_t>(slot) * carry_bytes,
+                    carry_bytes, cudaMemcpyDeviceToDevice, stream), "save prefix snapshot mtp_carry");
+            }
+        } catch (...) {
+            if (stream) (void)cudaStreamSynchronize(stream);
+            snap.release_buffers();
+            throw;
+        }
+        snap.prefix_len = prefix_len;
+        snap.has_mtp = with_mtp;
+        snap.valid = true;
+        return true;
+    }
+
+    void qwen4_restore_prefix_snapshot(uint64_t seq_id, uint32_t prefix_len) {
+        if (!finalized || !qwen4) {
+            throw std::runtime_error("Qwen4 model is not finalized");
+        }
+        if (slots[0].pending || slots[1].pending || (qwen4_mtp_rounds && qwen4_mtp_rounds->pending)) {
+            throw std::runtime_error("cannot restore prefix snapshot while a step or MTP round is pending");
+        }
+        if (qwen4_mtp && qwen4_mtp->poisoned) {
+            throw std::runtime_error("Qwen4 MTP engine is poisoned after a CUDA stream failure");
+        }
+        const auto& snap = qwen4->prefix_snapshot;
+        if (!snap.valid || snap.prefix_len != prefix_len) {
+            throw std::runtime_error("no matching Qwen4 prefix snapshot available");
+        }
+        const bool with_mtp = (qwen4_mtp && qwen4_mtp->initialized);
+        if (with_mtp && !snap.has_mtp) {
+            throw std::runtime_error("saved prefix snapshot lacks MTP carry state");
+        }
+        if (qwen4->find_seq_slot(seq_id) >= 0) {
+            throw std::runtime_error("cannot restore prefix snapshot into an active sequence");
+        }
+        if (qwen4->ple_stream) {
+            check_cuda(cudaStreamSynchronize(qwen4->ple_stream), "sync ple before restore prefix snapshot");
+        }
+
+        qwen4::SeqRecurrentSlot& rec = qwen4->get_or_alloc_seq(seq_id, stream);
+        rec.has_vision = false;
+        const int slot = rec.slot_idx;
+
+        const size_t ngdn = static_cast<size_t>(qwen4->num_gdn_layers);
+        const size_t rec_bytes = qwen4->gdn_rec_slot_bytes();
+        const size_t conv_bytes = qwen4->gdn_conv_slot_bytes();
+        const size_t ple_bytes = qwen4->ple_conv_slot_bytes();
+        const int HC_H = static_cast<int>(qwen4->cfg.hc_count * cfg.hidden_size);
+        const size_t carry_bytes = static_cast<size_t>(HC_H) * sizeof(__half);
+
+        try {
+            for (size_t g = 0; g < ngdn; ++g) {
+                check_cuda(cudaMemcpyAsync(
+                    qwen4->gdn_rec_states[g].as<uint8_t>() + static_cast<size_t>(slot) * rec_bytes,
+                    snap.gdn_rec.as<uint8_t>() + g * rec_bytes,
+                    rec_bytes, cudaMemcpyDeviceToDevice, stream), "restore prefix snapshot gdn_rec");
+                check_cuda(cudaMemcpyAsync(
+                    qwen4->gdn_conv_states[g].as<uint8_t>() + static_cast<size_t>(slot) * conv_bytes,
+                    snap.gdn_conv.as<uint8_t>() + g * conv_bytes,
+                    conv_bytes, cudaMemcpyDeviceToDevice, stream), "restore prefix snapshot gdn_conv");
+            }
+            if (qwen4->has_ple) {
+                check_cuda(cudaMemcpyAsync(
+                    qwen4->ple_conv_state.as<uint8_t>() + static_cast<size_t>(slot) * ple_bytes,
+                    snap.ple_conv.ptr,
+                    ple_bytes, cudaMemcpyDeviceToDevice, stream), "restore prefix snapshot ple_conv");
+                qwen4->ple_hist_pool[slot] = snap.ple_hist;
+            }
+            if (with_mtp) {
+                qwen4_mtp->ensure_carry_capacity(qwen4->pool_capacity, HC_H, stream);
+                check_cuda(cudaMemcpyAsync(
+                    qwen4_mtp->carry_hidden.as<uint8_t>() + static_cast<size_t>(slot) * carry_bytes,
+                    snap.mtp_carry.ptr,
+                    carry_bytes, cudaMemcpyDeviceToDevice, stream), "restore prefix snapshot mtp_carry");
+                qwen4_mtp->carry_valid[slot] = 1;
+            }
+            if (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized) {
+                if (qwen4_mtp_rounds->seq_committed_len.size() < static_cast<size_t>(qwen4->pool_capacity)) {
+                    qwen4_mtp_rounds->seq_committed_len.resize(static_cast<size_t>(qwen4->pool_capacity), 0);
+                }
+                qwen4_mtp_rounds->seq_committed_len[slot] = prefix_len;
+            }
+        } catch (...) {
+            if (stream) cudaStreamSynchronize(stream);
+            if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot);
+            if (qwen4_mtp) qwen4_mtp->invalidate_seq(slot);
+            qwen4->release_seq(seq_id);
+            throw;
+        }
+    }
+
+    void qwen4_clear_prefix_snapshot() {
+        if (!qwen4) return;
+        auto& snap = qwen4->prefix_snapshot;
+        snap.clear_valid();
+        if (snap.allocated) {
+            if (stream) (void)cudaStreamSynchronize(stream);
+            snap.release_buffers();
+        }
+    }
 };
 
 bool validate_config(const PerfuseCudaModelConfig* cfg) {
@@ -3861,6 +4059,9 @@ int32_t perfuse_cuda_encode_image(uint64_t handle, const uint8_t* data, size_t l
         state->images.emplace(*out_id, std::move(image));
         return 0;
     } catch (const std::exception& e) {
+        if (cudaPeekAtLastError() == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+        }
         set_error(e.what());
         return -1;
     }
@@ -4277,6 +4478,47 @@ int32_t perfuse_cuda_collect_mtp_round(
         set_error(e.what());
         return -1;
     }
+}
+
+int32_t perfuse_cuda_qwen4_save_prefix_snapshot(
+    uint64_t handle,
+    uint64_t seq_id,
+    uint32_t prefix_len,
+    const uint32_t* tail_tokens_ptr,
+    size_t tail_tokens_len
+) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        return state->qwen4_save_prefix_snapshot(seq_id, prefix_len, tail_tokens_ptr, tail_tokens_len) ? 1 : 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_qwen4_restore_prefix_snapshot(
+    uint64_t handle,
+    uint64_t seq_id,
+    uint32_t prefix_len
+) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        state->qwen4_restore_prefix_snapshot(seq_id, prefix_len);
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+void perfuse_cuda_qwen4_clear_prefix_snapshot(uint64_t handle) {
+    if (!handle) return;
+    auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+    state->qwen4_clear_prefix_snapshot();
 }
 
 void perfuse_cuda_destroy(uint64_t handle) {

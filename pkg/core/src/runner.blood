@@ -92,6 +92,18 @@ pub service ModelRunner {
     ) -> u32 fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "Qwen4 MTP rounds require the CUDA backend" }
     }
+    fn save_prefix_snapshot(
+        _handle: u64,
+        _seq_id: u64,
+        _prefix_len: u32,
+        _tail_tokens: [u32],
+    ) -> bool fails { EngineError } {
+        false
+    }
+    fn restore_prefix_snapshot(_handle: u64, _seq_id: u64, _prefix_len: u32) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "prefix snapshots require the CUDA backend" }
+    }
+    fn clear_prefix_snapshot(_handle: u64) {}
     fn release_seq(handle: u64, seq_id: u64)
     fn destroy_model(handle: u64)
 }
@@ -246,6 +258,27 @@ pub fn LoadedModel.collect_mtp_round(
 
 pub fn LoadedModel.release_seq(m: LoadedModel, seq_id: u64) needs { ModelRunner } {
     ModelRunner.release_seq(m.handle, seq_id)
+}
+
+pub fn LoadedModel.save_prefix_snapshot(
+    m: LoadedModel,
+    seq_id: u64,
+    prefix_len: u32,
+    tail_tokens: [u32],
+) -> bool needs { ModelRunner } fails { EngineError } {
+    ModelRunner.save_prefix_snapshot(m.handle, seq_id, prefix_len, tail_tokens)?
+}
+
+pub fn LoadedModel.restore_prefix_snapshot(
+    m: LoadedModel,
+    seq_id: u64,
+    prefix_len: u32,
+) needs { ModelRunner } fails { EngineError } {
+    ModelRunner.restore_prefix_snapshot(m.handle, seq_id, prefix_len)?
+}
+
+pub fn LoadedModel.clear_prefix_snapshot(m: LoadedModel) needs { ModelRunner } {
+    ModelRunner.clear_prefix_snapshot(m.handle)
 }
 
 pub struct GenerateResult {

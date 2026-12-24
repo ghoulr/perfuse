@@ -2005,3 +2005,600 @@ test "solo mtp cancellation arriving during collect_mtp_round delivers zero extr
         std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
     }
 }
+
+priv struct PrefixMockState {
+    block_size: u32 = 4u32
+    kv_slots: Vec<u32> = []
+    seq_state: Map<u64, u64> = Map.new()
+    seq_len: Map<u64, u32> = Map.new()
+    snap_valid: bool = false
+    snap_len: u32 = 0u32
+    snap_state: u64 = 0u64
+    snap_tail: Vec<u32> = []
+    slots: Vec<Vec<u32>> = [[], []]
+    busy: Vec<bool> = [false, false]
+    last_out: Vec<u32> = []
+    next_slot: u64 = 0u64
+    mtp_pending: bool = false
+    mtp_out: Vec<u32> = []
+    skip_save: bool = false
+    fail_save: bool = false
+    fail_restore: bool = false
+    fail_encode_once: bool = false
+    force_eos_seq: u64 = 0u64
+    saves: u32 = 0u32
+    restores: u32 = 0u32
+    clears: u32 = 0u32
+    mtp_rounds: u32 = 0u32
+    released_seqs: u32 = 0u32
+}
+
+priv fn prefix_mix(state: u64, tok: u32, pos: u32) -> u64 {
+    (state * 131u64 + tok.to_u64() * 17u64 + pos.to_u64() * 31u64 + 7u64) % 900u64
+}
+
+priv fn prefix_token_from_state(state: u64) -> u32 {
+    (state % 800u64 + 10u64).to_u32()
+}
+
+priv layer PrefixSnapshotMockRunner(st: std.sync.Shared<std.sync.Mutex<PrefixMockState>>): core.ModelRunner {
+    fn init_model(_meta: core.ModelMeta) -> u64 fails { core.EngineError } { 1u64 }
+    fn configure_qwen4_mtp_rounds(_h: u64) fails { core.EngineError } {}
+    fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
+    fn finalize_model(_h: u64, num_blocks: u32, block_size: u32) fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.block_size = block_size
+            s.kv_slots.clear()
+            for _ in 0u64..(num_blocks.to_u64() * block_size.to_u64()) {
+                s.kv_slots.push(0u32)
+            }
+        })
+    }
+    fn supports_images(_h: u64) -> bool { true }
+    fn can_encode_image(_h: u64) -> bool fails { core.EngineError } { true }
+    fn encode_image(_h: u64, _img: core.Image) -> u64 fails { core.EngineError } {
+        let should_fail = std.sync.Shared.with_mutex(st, { mut s =>
+            if s.fail_encode_once {
+                s.fail_encode_once = false
+                true
+            } else {
+                false
+            }
+        })
+        if should_fail {
+            fail core.EngineError.Backend { msg: "CUDA out of memory allocating vision features" }
+        }
+        77u64
+    }
+    fn image_ready(_h: u64, _id: u64) -> bool fails { core.EngineError } { true }
+    fn release_image(_h: u64, _id: u64) {}
+
+    fn submit_step(_h: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            assert !s.mtp_pending
+            let slot = s.next_slot
+            assert !s.busy[slot]
+            s.next_slot = 1u64 - slot
+            s.busy[slot] = true
+            let bs = s.block_size.to_u64()
+            let num_seqs = batch.context_lens.len()
+            for si in 0u64..num_seqs {
+                let sid = batch.seq_ids[si]
+                let qs = batch.query_starts[si].to_u64()
+                let qe = batch.query_starts[si + 1u64].to_u64()
+                let q_len = qe - qs
+                let ctx_len = batch.context_lens[si]
+                let start_pos = ctx_len.to_u64() - q_len
+                let cur_state = if ctx_len.to_u64() == q_len {
+                    0u64
+                } else {
+                    let prev_len = s.seq_len.lookup(sid) ?? 999999u32
+                    assert prev_len.to_u64() == start_pos
+                    s.seq_state.lookup(sid) ?? 0u64
+                }
+                let bt_base = si * batch.max_blocks_per_seq.to_u64()
+                if start_pos > 0u64 {
+                    let p0_blk = batch.block_tables[bt_base].to_u64()
+                    assert s.kv_slots[p0_blk * bs] != 0u32
+                }
+                for ti in qs..qe {
+                    let prev = batch.prev_sample_slots[ti]
+                    let tok = if prev >= 0i32 { s.last_out[prev.to_u64()] } else { batch.token_ids[ti] }
+                    let pos = batch.positions[ti]
+                    let kv_slot = batch.slot_mapping[ti].to_u64()
+                    while s.kv_slots.len() <= kv_slot { s.kv_slots.push(0u32) }
+                    s.kv_slots[kv_slot] = tok + 1u32
+                    cur_state = prefix_mix(cur_state, tok, pos)
+                }
+                s.seq_state.insert(sid, cur_state)
+                s.seq_len.insert(sid, ctx_len)
+            }
+            let out: Vec<u32> = []
+            for k in 0u64..batch.sample_seq_ids.len() {
+                let sid = batch.sample_seq_ids[k]
+                if s.force_eos_seq != 0u64 && sid == s.force_eos_seq {
+                    out.push(999u32)
+                } else {
+                    let st_val = s.seq_state.lookup(sid) ?? 0u64
+                    out.push(prefix_token_from_state(st_val))
+                }
+            }
+            s.last_out = out.clone()
+            s.slots[slot] = out
+            slot.to_u32()
+        })
+    }
+
+    fn collect_step(_h: u64, slot: u32, mut out_tokens: [u32]) fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let idx = slot.to_u64()
+            assert s.busy[idx]
+            s.busy[idx] = false
+            assert s.slots[idx].len() == out_tokens.len()
+            for i in 0u64..out_tokens.len() {
+                out_tokens[i] = s.slots[idx][i]
+            }
+        })
+    }
+
+    fn submit_mtp_round(_h: u64, seq_id: u64, anchor: u32, position: u32, blocks: [i32], drafts: u32) -> u32 fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            assert !s.busy[0] && !s.busy[1] && !s.mtp_pending
+            let prev_len = s.seq_len.lookup(seq_id) ?? 0u32
+            assert prev_len == position
+            let cur_state = s.seq_state.lookup(seq_id) ?? 0u64
+            let bs = s.block_size.to_u64()
+            assert s.kv_slots[blocks[0].to_u64() * bs] != 0u32
+            let accept = std.num.min(2u32, drafts + 1u32)
+            let out: Vec<u32> = []
+            let tok = anchor
+            for k in 0u32..accept {
+                let p = position + k
+                let kv_slot = blocks[(p.to_u64() / bs)].to_u64() * bs + (p.to_u64() % bs)
+                while s.kv_slots.len() <= kv_slot { s.kv_slots.push(0u32) }
+                s.kv_slots[kv_slot] = tok + 1u32
+                cur_state = prefix_mix(cur_state, tok, p)
+                let next_tok = prefix_token_from_state(cur_state)
+                out.push(next_tok)
+                tok = next_tok
+            }
+            s.seq_state.insert(seq_id, cur_state)
+            s.seq_len.insert(seq_id, position + accept)
+            s.mtp_out = out
+            s.mtp_pending = true
+            s.mtp_rounds += 1u32
+            0u32
+        })
+    }
+
+    fn collect_mtp_round(_h: u64, _slot: u32, mut out_tokens: [u32]) -> u32 fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            assert s.mtp_pending
+            s.mtp_pending = false
+            let n = s.mtp_out.len()
+            for i in 0u64..n { out_tokens[i] = s.mtp_out[i] }
+            n.to_u32()
+        })
+    }
+
+    fn save_prefix_snapshot(_h: u64, seq_id: u64, prefix_len: u32, tail_tokens: [u32]) -> bool fails { core.EngineError } {
+        let should_fail = std.sync.Shared.with_mutex(st, { s => s.fail_save })
+        if should_fail {
+            fail core.EngineError.Backend { msg: "simulated CUDA save fault" }
+        }
+        std.sync.Shared.with_mutex(st, { mut s =>
+            assert !s.mtp_pending
+            if s.skip_save { return false }
+            let cur_len = s.seq_len.lookup(seq_id) ?? 0u32
+            assert cur_len == prefix_len
+            s.snap_state = s.seq_state.lookup(seq_id) ?? 0u64
+            s.snap_len = prefix_len
+            s.snap_valid = true
+            s.snap_tail.clear()
+            for t in tail_tokens { s.snap_tail.push(t) }
+            s.saves += 1u32
+            true
+        })
+    }
+
+    fn restore_prefix_snapshot(_h: u64, seq_id: u64, prefix_len: u32) fails { core.EngineError } {
+        let should_fail = std.sync.Shared.with_mutex(st, { s => s.fail_restore })
+        if should_fail {
+            fail core.EngineError.Backend { msg: "simulated CUDA restore fault" }
+        }
+        std.sync.Shared.with_mutex(st, { mut s =>
+            // Must never restore while any step or MTP round is still in flight.
+            assert !s.busy[0] && !s.busy[1] && !s.mtp_pending
+            assert s.snap_valid && s.snap_len == prefix_len
+            assert s.seq_len.lookup(seq_id).is_none()
+            s.seq_state.insert(seq_id, s.snap_state)
+            s.seq_len.insert(seq_id, prefix_len)
+            s.restores += 1u32
+        })
+    }
+
+    fn clear_prefix_snapshot(_h: u64) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.snap_valid = false
+            s.snap_len = 0u32
+            s.clears += 1u32
+        })
+    }
+
+    fn release_seq(_h: u64, seq_id: u64) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let _ = s.seq_state.remove(seq_id)
+            let _ = s.seq_len.remove(seq_id)
+            s.released_seqs += 1u32
+        })
+    }
+    fn destroy_model(_h: u64) {}
+}
+
+priv fn test_qwen4_model(
+    num_blocks: u32,
+    block_size: u32,
+    max_seq_len: u32,
+    mtp_rounds: bool,
+) -> core.LoadedModel needs { core.ModelRunner } fails { core.EngineError } {
+    let m = test_mtp_model(num_blocks, block_size, max_seq_len)?
+    m.mtp_rounds = mtp_rounds
+    m
+}
+
+priv fn run_seq_to_done(
+    model: core.LoadedModel,
+    mut alloc: kv.BlockAllocator,
+    cfg: EngineConfig,
+    mut solo: SoloState,
+    mut waiting: Vec<SeqState>,
+    mut running: Vec<SeqState>,
+    mut batch: core.StepBatch,
+    mut out: Vec<u32>,
+    mut pending: Option<core.StepTicket>,
+    seq_id: u64,
+    prompt: Vec<u32>,
+    max_new: u32,
+) -> Vec<u32> needs { core.ModelRunner } {
+    let ch = std.sync.Channel.new<TokenEvent>(64u64)
+    waiting.push_linear(make_seq(seq_id, prompt.clone(), max_new, core.SamplingParams.greedy(),
+        std.sync.Shared.new_atomic<bool>(false), ch.sink()))
+    let steps = 0u32
+    while (!waiting.is_empty() || !running.is_empty() || pending.is_some()) && steps < 64u32 {
+        let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        steps += 1u32
+    }
+    assert waiting.is_empty() && running.is_empty() && pending.is_none()
+    let (toks, fin) = collect_events(move ch)
+    assert fin == .Some(core.FinishReason.Length) && toks.len() == max_new.to_u64()
+    toks
+}
+
+test "solo qwen4 prefix snapshot hits, advances across turns, misses on tail edit, and matches no-prefix-caching" {
+    let base_prompts: Vec<Vec<u32>> = [
+        make_prompt(10u32, 18u32), // Turn 1: last full chunk = 16 (budget 8, bs 4)
+        make_prompt(10u32, 20u32), // Turn 2: same 16 prefix + 4 new -> hits 16, no new full chunk
+        make_prompt(10u32, 26u32), // Turn 3: same 16 prefix + 10 new -> hits 16, advances snapshot to 24
+        make_prompt(10u32, 28u32), // Turn 4: hits 24, only prefills 4 tokens
+    ]
+    let edited = make_prompt(10u32, 26u32)
+    edited[23] = 777u32 // Change last token of 24-token snapshot -> must miss!
+
+    let base_outs: Vec<Vec<u32>> = []
+    let st_base = std.sync.Shared.new_mutex(PrefixMockState {})
+    defer std.sync.Shared.release_mutex(move st_base)
+    provide { PrefixSnapshotMockRunner(st_base), NoopNotifier } {
+        let model = test_qwen4_model(32u32, 4u32, 64u32, false)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(32u32, 4u32, false)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let solo = SoloState {}
+        let cfg = EngineConfig { mode: .Solo, prefix_caching: false, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
+        for i in 0u64..base_prompts.len() {
+            base_outs.push(run_seq_to_done(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending, i + 1u64, base_prompts[i].clone(), 4u32))
+        }
+        base_outs.push(run_seq_to_done(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending, 99u64, edited.clone(), 4u32))
+        assert alloc.num_free() == 32u64
+        assert std.sync.Shared.with_mutex(st_base, { s => s.saves == 0u32 && s.restores == 0u32 })
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+
+    for mtp in [false, true] {
+        let st = std.sync.Shared.new_mutex(PrefixMockState {})
+        defer std.sync.Shared.release_mutex(move st)
+        provide { PrefixSnapshotMockRunner(st), NoopNotifier } {
+            let model = test_qwen4_model(32u32, 4u32, 64u32, mtp)?
+            defer core.LoadedModel.close(move model)
+            let alloc = kv.BlockAllocator.new(32u32, 4u32, false)
+            let waiting = Vec.new_linear<SeqState>()
+            let running = Vec.new_linear<SeqState>()
+            let batch = core.StepBatch.new()
+            let out: Vec<u32> = []
+            let pending: Option<core.StepTicket> = .None
+            let solo = SoloState {}
+            let cfg = EngineConfig { mode: .Solo, prefix_caching: true, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
+
+            // Short prompt (<= budget, no remaining token after chunk) does not save snapshot.
+            let _ = run_seq_to_done(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending, 100u64, make_prompt(1u32, 8u32), 2u32)
+            assert std.sync.Shared.with_mutex(st, { s => s.saves == 0u32 && s.restores == 0u32 })
+
+            // Turn 1..4 match baseline tokens bit-for-bit.
+            for i in 0u64..base_prompts.len() {
+                let got = run_seq_to_done(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending, i + 1u64, base_prompts[i].clone(), 4u32)
+                assert got == base_outs[i]
+            }
+            // Turn 1 saved at 16; Turn 2 hit 16; Turn 3 hit 16 & saved at 24; Turn 4 hit 24.
+            assert std.sync.Shared.with_mutex(st, { s => s.saves == 2u32 && s.restores == 3u32 && s.snap_len == 24u32 })
+            if mtp {
+                assert std.sync.Shared.with_mutex(st, { s => s.mtp_rounds >= 4u32 })
+            }
+
+            // Tail edit at index 23 must miss the 24-token snapshot, recompute from 0, and match baseline.
+            let got_edit = run_seq_to_done(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending, 99u64, edited.clone(), 4u32)
+            assert got_edit == base_outs[4]
+            assert std.sync.Shared.with_mutex(st, { s => s.restores == 3u32 && s.saves == 3u32 })
+
+            // Tight VRAM skip (`skip_save = true`) preserves existing snapshot and does not fail request.
+            std.sync.Shared.with_mutex(st, { mut s => s.skip_save = true })
+            let _ = run_seq_to_done(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending, 101u64, make_prompt(500u32, 18u32), 2u32)
+            assert std.sync.Shared.with_mutex(st, { s => s.saves == 3u32 && s.snap_valid && s.snap_len == 24u32 })
+
+            assert alloc.num_free() == 32u64
+            assert (try collect(model, move pending, mut out)).is_ok()
+            std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+            std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+        }
+    }
+}
+
+test "solo qwen4 prefix snapshot misses after page eviction and skips vision, dual-seq, cancel, and parallel" {
+    // 1. Page eviction invalidates snapshot without blocking allocations.
+    let st_ev = std.sync.Shared.new_mutex(PrefixMockState {})
+    defer std.sync.Shared.release_mutex(move st_ev)
+    provide { PrefixSnapshotMockRunner(st_ev), NoopNotifier } {
+        // 5 KV blocks total (20 tokens): p1 snapshots 4 blocks (16 tokens), leaving 1 block in free_list.
+        let model = test_qwen4_model(5u32, 4u32, 20u32, false)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(5u32, 4u32, false)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let solo = SoloState {}
+        let cfg = EngineConfig { mode: .Solo, prefix_caching: true, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
+
+        let p1 = make_prompt(10u32, 18u32)
+        let t1 = run_seq_to_done(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending, 1u64, p1.clone(), 2u32)
+        assert std.sync.Shared.with_mutex(st_ev, { s => s.saves == 1u32 && s.restores == 0u32 })
+
+        // Short 8-token request does not overwrite snapshot, but needs 2+ blocks -> evicts a weak-cached block.
+        let _ = run_seq_to_done(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending, 2u64, make_prompt(200u32, 8u32), 2u32)
+        let t1_again = run_seq_to_done(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending, 3u64, p1.clone(), 2u32)
+        assert t1_again == t1
+        assert std.sync.Shared.with_mutex(st_ev, { s => s.restores == 0u32 && s.clears == 1u32 && s.saves == 2u32 })
+        assert alloc.num_free() == 5u64
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+
+    // 2. Vision, dual-seq concurrency, staged cancel, cancelled t+1 drain, and Parallel.
+    let st2 = std.sync.Shared.new_mutex(PrefixMockState {})
+    defer std.sync.Shared.release_mutex(move st2)
+    provide { PrefixSnapshotMockRunner(st2), NoopNotifier } {
+        let model = test_qwen4_model(32u32, 4u32, 64u32, false)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(32u32, 4u32, false)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let solo = SoloState {}
+        let cfg = EngineConfig { mode: .Solo, prefix_caching: true, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
+
+        let base_p = make_prompt(30u32, 18u32)
+        let ref_toks = run_seq_to_done(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending, 1u64, base_p.clone(), 3u32)
+        assert std.sync.Shared.with_mutex(st2, { s => s.saves == 1u32 && s.restores == 0u32 })
+
+        // Vision request with identical leading tokens must NOT reuse or overwrite text snapshot.
+        let ch_v = std.sync.Channel.new<TokenEvent>(16u64)
+        let img = core.Image { bytes: [1u8, 2u8], rows: 1u32, cols: 1u32, start: 17u32 }
+        waiting.push_linear(make_seq(2u64, base_p.clone(), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_v.sink(), [img]))
+        while !waiting.is_empty() || !running.is_empty() || pending.is_some() {
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        }
+        let (_tv, fv) = collect_events(move ch_v)
+        assert fv == .Some(core.FinishReason.Length)
+        assert std.sync.Shared.with_mutex(st2, { s => s.saves == 1u32 && s.restores == 0u32 })
+
+        // Cancel a new prompt right after staging its snapshot -> staged snapshot must be discarded.
+        let ch_c = std.sync.Channel.new<TokenEvent>(16u64)
+        let c_flag = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move c_flag)
+        waiting.push_linear(make_seq(3u64, make_prompt(90u32, 18u32), 3u32, core.SamplingParams.greedy(), c_flag.share(), ch_c.sink()))
+        let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        assert solo.staged_snapshot.is_some()
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(c_flag, { a => a.store(true, std.sync.Ordering.Release) })
+        while !waiting.is_empty() || !running.is_empty() || pending.is_some() {
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        }
+        std.sync.Channel.release(move ch_c)
+        assert solo.staged_snapshot.is_none() && solo.snapshot.is_none()
+        assert alloc.num_free() == 32u64
+
+        // Dual-sequence concurrency: primary long prefill (42 tokens -> 6 chunks) admits waiting
+        // secondary at PRIMARY_QUANTA, so final full chunk runs with 2 active sequences and skips save.
+        let ch_d1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_d2 = std.sync.Channel.new<TokenEvent>(16u64)
+        let saves_pre_dual = std.sync.Shared.with_mutex(st2, { s => s.saves })
+        waiting.push_linear(make_seq(40u64, make_prompt(400u32, 42u32), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_d1.sink()))
+        waiting.push_linear(make_seq(41u64, [50u32, 51u32], 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_d2.sink()))
+        let saw_dual = false
+        while !waiting.is_empty() || !running.is_empty() || pending.is_some() {
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+            if running.len() == 2u64 { saw_dual = true }
+        }
+        let (_td1, fd1) = collect_events(move ch_d1)
+        let (_td2, fd2) = collect_events(move ch_d2)
+        assert saw_dual && fd1 == .Some(core.FinishReason.Length) && fd2 == .Some(core.FinishReason.Length)
+        assert std.sync.Shared.with_mutex(st2, { s => s.saves == saves_pre_dual })
+
+        // Rebuild snapshot on base_p, then let seq 5 hit early EOS during overlap so running becomes
+        // empty while its speculative t+1 ticket is still in flight; seq 6 must drain t+1 before restoring.
+        let _ = run_seq_to_done(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending, 4u64, base_p.clone(), 2u32)
+        std.sync.Shared.with_mutex(st2, { mut s => s.force_eos_seq = 5u64 })
+        let ch_d = std.sync.Channel.new<TokenEvent>(16u64)
+        waiting.push_linear(make_seq(5u64, base_p.clone(), 6u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_d.sink()))
+        // Step 0: restores snapshot (restores == 1), submits tail prefill (t0).
+        let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        // Step 1: submits lookahead decode (t1), collects t0 -> EOS drops seq 5 leaving running empty + pending t1!
+        let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        assert running.is_empty() && pending.is_some()
+        std.sync.Shared.with_mutex(st2, { mut s => s.force_eos_seq = 0u64 })
+        let ch_after = std.sync.Channel.new<TokenEvent>(16u64)
+        waiting.push_linear(make_seq(6u64, base_p.clone(), 3u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_after.sink()))
+        // Next step must drain pending t1 without calling restore while busy; following step restores safely.
+        let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        assert running.is_empty() && pending.is_none() && waiting.len() == 1u64
+        while !waiting.is_empty() || !running.is_empty() || pending.is_some() {
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        }
+        let (_td, fd) = collect_events(move ch_d)
+        assert fd == .Some(core.FinishReason.Stop)
+        let (toks_after, fin_after) = collect_events(move ch_after)
+        assert fin_after == .Some(core.FinishReason.Length) && toks_after == ref_toks
+        assert std.sync.Shared.with_mutex(st2, { s => s.restores == 2u32 })
+
+        // Parallel mode on Qwen4 must never save or restore snapshots.
+        let par_cfg = EngineConfig { mode: .Parallel, prefix_caching: true, max_num_seqs: 4u32, max_num_batched_tokens: 8u32 }
+        let saves_before = std.sync.Shared.with_mutex(st2, { s => s.saves })
+        let restores_before = std.sync.Shared.with_mutex(st2, { s => s.restores })
+        let par_toks = run_seq_to_done(model, mut alloc, par_cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending, 7u64, base_p.clone(), 3u32)
+        assert par_toks == ref_toks
+        assert std.sync.Shared.with_mutex(st2, { s => s.saves == saves_before && s.restores == restores_before })
+        assert alloc.num_free() == 32u64
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+}
+
+test "solo qwen4 prefix snapshot rejects promoted secondary, honors lcm alignment, reclaims for media, and propagates faults" {
+    // 1. Secondary promoted to primary after dual-stream chunking must NOT capture snapshot.
+    let st1 = std.sync.Shared.new_mutex(PrefixMockState {})
+    defer std.sync.Shared.release_mutex(move st1)
+    provide { PrefixSnapshotMockRunner(st1), NoopNotifier } {
+        let model = test_qwen4_model(32u32, 4u32, 64u32, false)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(32u32, 4u32, false)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let solo = SoloState {}
+        let cfg = EngineConfig { mode: .Solo, prefix_caching: true, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
+
+        let ch_a = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_b = std.sync.Channel.new<TokenEvent>(16u64)
+        // A generates 4 tokens while B (18 tokens, LCM target=16) enters as secondary and runs
+        // 4 x 2-token slices to pos 8. Once A finishes, B promotes to primary and executes a full
+        // 8-token chunk landing squarely on pos 16 (exact target!). Only `solo_pure_prefill` blocks saving.
+        waiting.push_linear(make_seq(1u64, [10u32, 11u32], 4u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_a.sink()))
+        waiting.push_linear(make_seq(2u64, make_prompt(50u32, 18u32), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_b.sink()))
+        let saw_promoted_full_target = false
+        while !waiting.is_empty() || !running.is_empty() || pending.is_some() {
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+            if batch.seq_ids.len() == 1u64 && batch.seq_ids[0] == 2u64 &&
+                batch.token_ids.len() == 8u64 && batch.context_lens[0] == 16u32 {
+                saw_promoted_full_target = true
+            }
+        }
+        let (_ta, fa) = collect_events(move ch_a)
+        let (_tb, fb) = collect_events(move ch_b)
+        assert saw_promoted_full_target && fa == .Some(core.FinishReason.Length) && fb == .Some(core.FinishReason.Length)
+        assert std.sync.Shared.with_mutex(st1, { s => s.saves == 0u32 && s.restores == 0u32 })
+        assert alloc.num_free() == 32u64
+
+        // 2. Preempted secondary re-admitted later with matching prefix must NOT call restore or drop snapshot.
+        let base_p = make_prompt(100u32, 18u32)
+        let _ = run_seq_to_done(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending, 10u64, base_p.clone(), 2u32)
+        assert std.sync.Shared.with_mutex(st1, { s => s.saves == 1u32 && s.snap_valid })
+        let ch_pre = std.sync.Channel.new<TokenEvent>(16u64)
+        let pre_seq = make_seq(11u64, base_p.clone(), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_pre.sink())
+        // Simulate a previously submitted secondary that was preempted and re-queued.
+        pre_seq.ever_submitted = true
+        waiting.push_linear(move pre_seq)
+        while !waiting.is_empty() || !running.is_empty() || pending.is_some() {
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        }
+        let (_tp, fp) = collect_events(move ch_pre)
+        assert fp == .Some(core.FinishReason.Length)
+        assert std.sync.Shared.with_mutex(st1, { s => s.restores == 0u32 && s.snap_valid })
+
+        // 3. Unaligned budget (6) with bs=4, cr=4 -> lcm(6, 4)=12; prompt len 26 captures at 24!
+        let cfg_lcm = EngineConfig { mode: .Solo, prefix_caching: true, max_num_seqs: 2u32, max_num_batched_tokens: 6u32 }
+        let p_lcm = make_prompt(200u32, 26u32)
+        let out_lcm1 = run_seq_to_done(model, mut alloc, cfg_lcm, mut solo, mut waiting, mut running, mut batch, mut out, mut pending, 20u64, p_lcm.clone(), 3u32)
+        assert std.sync.Shared.with_mutex(st1, { s => s.snap_valid && s.snap_len == 24u32 })
+        let out_lcm2 = run_seq_to_done(model, mut alloc, cfg_lcm, mut solo, mut waiting, mut running, mut batch, mut out, mut pending, 21u64, p_lcm.clone(), 3u32)
+        assert out_lcm2 == out_lcm1
+        assert std.sync.Shared.with_mutex(st1, { s => s.restores == 1u32 })
+
+        // 4. Media encode failure reclaims snapshot buffers once and retries cleanly.
+        std.sync.Shared.with_mutex(st1, { mut s => s.fail_encode_once = true })
+        let ch_img = std.sync.Channel.new<TokenEvent>(16u64)
+        let img = core.Image { bytes: [1u8, 2u8], rows: 1u32, cols: 1u32, start: 2u32 }
+        waiting.push_linear(make_seq(22u64, make_prompt(300u32, 6u32), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_img.sink(), [img]))
+        while !waiting.is_empty() || !running.is_empty() || pending.is_some() {
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        }
+        let (_ti, fi) = collect_events(move ch_img)
+        assert fi == .Some(core.FinishReason.Length)
+        assert solo.snapshot.is_none() && std.sync.Shared.with_mutex(st1, { s => !s.snap_valid && s.clears >= 1u32 })
+
+        // 5. Real backend fault on save/restore propagates as Failed with zero KV/ticket leaks.
+        let _ = run_seq_to_done(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending, 30u64, base_p.clone(), 2u32)
+        std.sync.Shared.with_mutex(st1, { mut s => s.fail_restore = true })
+        let ch_fr = std.sync.Channel.new<TokenEvent>(16u64)
+        waiting.push_linear(make_seq(31u64, base_p.clone(), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_fr.sink()))
+        let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        assert ch_fr.try_recv() is .Ok(.Failed { .. })
+        std.sync.Channel.release(move ch_fr)
+        assert running.is_empty() && waiting.is_empty() && pending.is_none() && alloc.num_free() == 32u64
+        std.sync.Shared.with_mutex(st1, { mut s => s.fail_restore = false; s.fail_save = true })
+        let ch_fs = std.sync.Channel.new<TokenEvent>(16u64)
+        waiting.push_linear(make_seq(32u64, base_p.clone(), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_fs.sink()))
+        while !waiting.is_empty() || !running.is_empty() || pending.is_some() {
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        }
+        assert ch_fs.try_recv() is .Ok(.Failed { .. })
+        std.sync.Channel.release(move ch_fs)
+        assert running.is_empty() && waiting.is_empty() && pending.is_none() && alloc.num_free() == 32u64
+        assert std.sync.Shared.with_mutex(st1, { s => !s.busy[0] && !s.busy[1] && !s.snap_valid })
+
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+}

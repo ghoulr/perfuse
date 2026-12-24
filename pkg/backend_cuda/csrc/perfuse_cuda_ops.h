@@ -289,6 +289,34 @@ int32_t perfuse_cuda_collect_mtp_round(
     uint32_t* count
 );
 
+/*
+ * Single reusable Qwen4 text prefix snapshot API (for Solo single-stream text reuse).
+ *
+ * - save_prefix_snapshot copies the active text sequence's non-paged recurrent state
+ *   (GDN rec/conv, PLE conv/history, and MTP carry/committed_len when enabled) into
+ *   a lazily allocated GPU snapshot slot on the compute stream.
+ *   Returns 1 if saved, 0 if skipped due to tight VRAM headroom (without disturbing any
+ *   existing snapshot), or -1 on validation/CUDA error.
+ * - restore_prefix_snapshot allocates a recurrent slot for a new `seq_id` and restores
+ *   the saved state via D2D copy on the compute stream. Requires no in-flight step or round.
+ * - clear_prefix_snapshot invalidates the saved snapshot and releases its GPU buffers.
+ */
+int32_t perfuse_cuda_qwen4_save_prefix_snapshot(
+    uint64_t handle,
+    uint64_t seq_id,
+    uint32_t prefix_len,
+    const uint32_t* tail_tokens_ptr,
+    size_t tail_tokens_len
+);
+
+int32_t perfuse_cuda_qwen4_restore_prefix_snapshot(
+    uint64_t handle,
+    uint64_t seq_id,
+    uint32_t prefix_len
+);
+
+void perfuse_cuda_qwen4_clear_prefix_snapshot(uint64_t handle);
+
 void perfuse_cuda_destroy(uint64_t handle);
 
 #ifdef __cplusplus

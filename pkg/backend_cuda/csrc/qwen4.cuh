@@ -2636,6 +2636,90 @@ struct SeqRecurrentSlot {
     bool has_vision = false;
 };
 
+// Single lazily allocated GPU snapshot of non-paged Qwen4 per-sequence recurrent state
+// (GDN recurrent + conv, PLE conv + host n-gram tail, and optional MTP carry hidden).
+struct PrefixSnapshot {
+    static constexpr size_t VRAM_HEADROOM_BYTES = 256ULL * 1024ULL * 1024ULL;
+
+    bool allocated = false;
+    bool valid = false;
+    bool has_mtp = false;
+    uint32_t prefix_len = 0;
+
+    DeviceBuf gdn_rec;   // [num_gdn_layers, NV, DK, DV] fp32
+    DeviceBuf gdn_conv;  // [num_gdn_layers, fdim_qkv, k-1] fp16
+    DeviceBuf ple_conv;  // [HC * H, ple_conv_state_len] fp16
+    DeviceBuf mtp_carry; // [HC * H] fp16
+    std::vector<int64_t> ple_hist;
+
+    void clear_valid() {
+        valid = false;
+        has_mtp = false;
+        prefix_len = 0;
+    }
+
+    void release_buffers() {
+        clear_valid();
+        allocated = false;
+        gdn_rec.reset();
+        gdn_conv.reset();
+        ple_conv.reset();
+        mtp_carry.reset();
+        ple_hist.clear();
+    }
+
+    static bool try_alloc_buf(DeviceBuf& buf, size_t nbytes) {
+        if (nbytes == 0) return true;
+        if (buf.owned && buf.bytes >= nbytes) return true;
+        buf.reset();
+        void* p = nullptr;
+        cudaError_t rc = cudaMalloc(&p, nbytes);
+        if (rc == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        check_cuda(rc, "allocate prefix snapshot");
+        buf.ptr = p;
+        buf.bytes = nbytes;
+        buf.owned = true;
+        return true;
+    }
+
+    bool ensure_allocated(size_t rec_total, size_t conv_total, size_t ple_bytes, size_t carry_bytes) {
+        const bool need_carry = (carry_bytes > 0) && (!mtp_carry.owned || mtp_carry.bytes < carry_bytes);
+        if (allocated && !need_carry) return true;
+
+        size_t need = 0;
+        if (!allocated) {
+            need = rec_total + conv_total + ple_bytes + carry_bytes;
+        } else if (need_carry) {
+            need = carry_bytes;
+        }
+        size_t free_mem = 0, total_mem = 0;
+        check_cuda(cudaMemGetInfo(&free_mem, &total_mem), "query VRAM for prefix snapshot");
+        if (free_mem < need + VRAM_HEADROOM_BYTES) {
+            return false;
+        }
+        if (!allocated) {
+            try {
+                if (!try_alloc_buf(gdn_rec, rec_total) ||
+                    !try_alloc_buf(gdn_conv, conv_total) ||
+                    !try_alloc_buf(ple_conv, ple_bytes) ||
+                    !try_alloc_buf(mtp_carry, carry_bytes)) {
+                    release_buffers();
+                    return false;
+                }
+            } catch (...) {
+                release_buffers();
+                throw;
+            }
+            allocated = true;
+            return true;
+        }
+        return try_alloc_buf(mtp_carry, carry_bytes);
+    }
+};
+
 struct PleWorkItem {
     const NgramTable* ngram = nullptr;
     std::vector<std::vector<int64_t>>* ple_hists = nullptr;
@@ -2732,6 +2816,22 @@ struct Engine {
     std::vector<DeviceBuf> gdn_conv_states; // [num_gdn_layers] each [cap, fdim_qkv, k-1] fp16
     std::vector<DeviceBuf> gdn_rec_states;  // [num_gdn_layers] each [cap, NV, DK, DV] fp32
     DeviceBuf ple_conv_state;               // [cap, HC * H, ple_conv_state_len] fp16
+    PrefixSnapshot prefix_snapshot;
+
+    size_t gdn_conv_slot_bytes() const {
+        return static_cast<size_t>(fdim_qkv) * (cfg.linear_conv_kernel_dim - 1) * sizeof(fp16);
+    }
+
+    size_t gdn_rec_slot_bytes() const {
+        return static_cast<size_t>(cfg.linear_num_value_heads) *
+            cfg.linear_key_head_dim * cfg.linear_value_head_dim * sizeof(float);
+    }
+
+    size_t ple_conv_slot_bytes() const {
+        return has_ple
+            ? static_cast<size_t>(cfg.hc_count) * model_cfg.hidden_size * ple_conv_state_len * sizeof(fp16)
+            : 0;
+    }
 
     // Dedicated async stream for PLE host gather + H2D upload overlapping layer 0.
     cudaStream_t ple_stream = nullptr;

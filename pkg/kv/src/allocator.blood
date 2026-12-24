@@ -10,6 +10,14 @@ pub fn BlockLease.id(b: BlockLease) -> u32 {
     b.block_id
 }
 
+/// Weak reference to a physical KV block and its allocation version.
+/// Recycled blocks receive a new version, invalidating stale pins immediately.
+@derive(Copy)
+pub struct BlockPin {
+    pub block_id: u32
+    pub version: u64
+}
+
 // Equality checks the full token block. A recycled physical ID receives a new
 // version, so a stale descendant can never match an unrelated prefix.
 @derive(Eq, Hash)
@@ -22,12 +30,14 @@ priv struct Block {
     refs: u32 = 0u32
     version: u64 = 0u64
     key: Option<PrefixKey> = .None
+    weak_cached: bool = false
 }
 
 pub struct BlockAllocator {
     priv blocks: Vec<Block>
     priv cached: Map<PrefixKey, u32>
     priv idle: std.OrderedMap<u32, bool>
+    priv weak_blocks: Vec<u32> = []
     priv version: u64 = 0u64
     pub prefix_caching: bool
     priv free_list: Vec<u32>
@@ -146,12 +156,79 @@ pub fn BlockAllocator.free(mut a: BlockAllocator, move lease: BlockLease) {
     let i = block_id.to_u64()
     a.blocks[i].refs -= 1u32
     if a.blocks[i].refs == 0u32 {
-        if a.blocks[i].key.is_some() {
+        if a.blocks[i].key.is_some() || a.blocks[i].weak_cached {
             a.idle.insert(block_id, true)
         } else {
             a.free_list.push(block_id)
         }
     }
+}
+
+/// Clears weak-cache hints for the single snapshot and returns unreferenced blocks to `free_list`.
+pub fn BlockAllocator.clear_weak_pins(mut a: BlockAllocator) {
+    for id in a.weak_blocks {
+        let idx = id.to_u64()
+        if a.blocks[idx].weak_cached {
+            a.blocks[idx].weak_cached = false
+            if a.blocks[idx].refs == 0u32 && a.blocks[idx].key.is_none() {
+                if a.idle.remove(id).is_some() {
+                    a.free_list.push(id)
+                }
+            }
+        }
+    }
+    a.weak_blocks.clear()
+}
+
+/// Records weak version pins for `leases[0..count]` without retaining extra references.
+/// Blocks remain evictable from `idle` whenever `free_list` is exhausted.
+pub fn BlockAllocator.snapshot_pins(
+    mut a: BlockAllocator,
+    leases: [BlockLease],
+    count: u64,
+) -> Vec<BlockPin> {
+    a.clear_weak_pins()
+    let pins: Vec<BlockPin> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let id = leases[i].block_id
+        let idx = id.to_u64()
+        a.blocks[idx].weak_cached = true
+        a.weak_blocks.push(id)
+        pins.push(BlockPin { block_id: id, version: a.blocks[idx].version })
+    }
+    pins
+}
+
+/// Atomically re-acquires linear leases for `pins` iff every physical block is still idle
+/// and retains its recorded allocation version. Returns `.None` without mutating state on miss.
+pub fn BlockAllocator.try_acquire_pins(
+    mut a: BlockAllocator,
+    pins: [BlockPin],
+) -> Option<Vec<BlockLease>> {
+    if pins.is_empty() {
+        return Option<Vec<BlockLease>>.None
+    }
+    for p in pins {
+        let idx = p.block_id.to_u64()
+        if idx >= a.blocks.len() {
+            return Option<Vec<BlockLease>>.None
+        }
+        let blk = a.blocks[idx]
+        if blk.version != p.version || blk.refs != 0u32 || !blk.weak_cached || !(a.idle.get(p.block_id) ?? false) {
+            return Option<Vec<BlockLease>>.None
+        }
+    }
+    let out = Vec.new_linear<BlockLease>()
+    for p in pins {
+        let idx = p.block_id.to_u64()
+        if a.blocks[idx].refs != 0u32 || a.idle.remove(p.block_id).is_none() {
+            a.free_all(move out)
+            return Option<Vec<BlockLease>>.None
+        }
+        a.blocks[idx].refs = 1u32
+        out.push_linear(BlockLease { block_id: p.block_id })
+    }
+    Option<Vec<BlockLease>>.Some(move out)
 }
 
 pub fn BlockAllocator.free_all(mut a: BlockAllocator, move leases: Vec<BlockLease>) {
