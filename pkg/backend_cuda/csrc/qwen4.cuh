@@ -3374,8 +3374,7 @@ struct Engine {
         const size_t mtp_elems = capture_mtp_hidden ? std::min((T * HC + 15) & ~size_t(15), size_t(exl3::chunk_rows)) * H : 0;
         const size_t projection = std::max({rows * max_out_n, samples * V, mtp_elems});
         bool moved = false;
-        moved |= st.exl_input.ensure(std::max({rows * max_in_k, samples * H, mtp_elems}) * sizeof(fp16));
-        moved |= st.exl_partial.ensure((projection + exl3::extra_partials) * sizeof(float));
+        moved |= st.exl_scratch.ensure(st.stream, std::max({rows * max_in_k, samples * H, mtp_elems}), projection);
 
         moved |= streams_buf.ensure(T_pad * HC_H * sizeof(float));
         moved |= sample_streams.ensure(NS_pad * HC_H * sizeof(float));
@@ -3440,7 +3439,7 @@ struct Engine {
         moved |= moe_partial_u.ensure(max_part_elems * sizeof(float));
         moved |= moe_act.ensure(chunk_m * MOE_I * sizeof(fp16));
         // Restore expert results in router order so atomic scheduling cannot perturb greedy decoding.
-        const size_t grouped_t = moe_grouped_chunk_tokens(T, K, MOE_I, st.exl_partial.bytes);
+        const size_t grouped_t = moe_grouped_chunk_tokens(T, K, MOE_I, st.exl_scratch.partial.bytes);
         moved |= moe_down_out.ensure(std::max(chunk_m, grouped_t * K) * H * sizeof(float));
         // Preallocate bounded bucketing metadata (~145 KiB for E=256, K=8) once to avoid
         // reallocations and decode-graph invalidation as T grows across steps.
@@ -3726,11 +3725,11 @@ struct Engine {
         run_hc_mix(st, ly.attn_hc, streams, T, sublayer_in.as<fp16>(), hc_post.as<float>());
 
         exl3::project(st.stream, ly.q_proj, T, H, 2 * Q_DIM, sublayer_in.as<fp16>(),
-                      fa_qg.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+                      fa_qg.as<fp16>(), st.exl_scratch, false);
         exl3::project(st.stream, ly.k_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
-                      fa_k.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+                      fa_k.as<fp16>(), st.exl_scratch, false);
         exl3::project(st.stream, ly.v_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
-                      fa_v.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+                      fa_v.as<fp16>(), st.exl_scratch, false);
 
         qwen4_qk_norm_rope_cache_kernel<<<dim3(T, NH + NKV), D, 0, st.stream>>>(
             fa_qg.as<fp16>(), fa_k.as<fp16>(), fa_v.as<fp16>(),
@@ -3747,7 +3746,7 @@ struct Engine {
             const int idx_dk = static_cast<int>(cfg.indexer_head_dim);
             const int cr = static_cast<int>(cfg.indexer_compress_ratio);
             exl3::project(st.stream, ly.idx_qk_proj, T, H, (idx_h + 1) * idx_dk, sublayer_in.as<fp16>(),
-                          qsa_qk_buf.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+                          qsa_qk_buf.as<fp16>(), st.exl_scratch, false);
             qsa_stage_rope_rawk_kernel<<<dim3(T, idx_h + 1), idx_dk, 0, st.stream>>>(
                 qsa_qk_buf.as<fp16>(), ly.idx_q_norm.as<fp16>(),
                 st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
@@ -3862,7 +3861,7 @@ struct Engine {
         check_cuda(cudaGetLastError(), "mul_sigmoid_fp16_kernel");
 
         exl3::project(st.stream, ly.o_proj, T, Q_DIM, H, st.attn_out_buf.template as<fp16>(),
-                      sublayer_out.as<float>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+                      sublayer_out.as<float>(), st.exl_scratch, false);
         check_cuda(cudaGetLastError(), "qwen4 attn sublayer");
 
         run_gr_apply(st.stream, streams, sublayer_out.as<float>(), hc_post.as<float>(),
@@ -3915,7 +3914,7 @@ struct Engine {
             return;
         }
 
-        const int capacity = moe_grouped_chunk_tokens(T, K, MOE_I, st.exl_partial.bytes);
+        const int capacity = moe_grouped_chunk_tokens(T, K, MOE_I, st.exl_scratch.partial.bytes);
         int grouped_end = 0;
         if (capacity >= MOE_GROUPED_MIN_TOKENS && H % 128 == 0 && MOE_I % 128 == 0 && E <= 512) {
             // Preserve the split-K reduction order of a short final chunk.
@@ -3929,7 +3928,7 @@ struct Engine {
             const int cm = ct * K;
             const int m_off = t0 * K;
             if (grouped) {
-                fp16* x_rot_down = st.exl_partial.template as<fp16>();
+                fp16* x_rot_down = st.exl_scratch.partial.template as<fp16>();
                 const int max_tiles = moe_grouped_max_tiles(cm, E);
                 launch_moe_buckets(st.stream, moe_grouped, moe_topk_idx.as<int32_t>(), cm, m_off, E);
                 launch_moe_grouped_gate_up(
@@ -3977,9 +3976,9 @@ struct Engine {
         run_hc_mix(st, ly.attn_hc, streams, T, sublayer_in.as<fp16>(), nullptr);
 
         exl3::project(st.stream, ly.k_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
-                      fa_k.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+                      fa_k.as<fp16>(), st.exl_scratch, false);
         exl3::project(st.stream, ly.v_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
-                      fa_v.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+                      fa_v.as<fp16>(), st.exl_scratch, false);
 
         qwen4_k_norm_rope_cache_kernel<<<dim3(T, NKV), D, 0, st.stream>>>(
             fa_k.as<fp16>(), fa_v.as<fp16>(),
@@ -3995,7 +3994,7 @@ struct Engine {
             const int idx_dk = static_cast<int>(cfg.indexer_head_dim);
             const int cr = static_cast<int>(cfg.indexer_compress_ratio);
             exl3::project(st.stream, ly.idx_qk_proj, T, H, (idx_h + 1) * idx_dk, sublayer_in.as<fp16>(),
-                          qsa_qk_buf.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+                          qsa_qk_buf.as<fp16>(), st.exl_scratch, false);
             qsa_write_rawk_kernel<<<T, idx_dk, 0, st.stream>>>(
                 qsa_qk_buf.as<fp16>(), meta.slots, layer_qsa_raw_k, idx_h, idx_dk);
             check_cuda(cudaGetLastError(), "qsa_write_rawk_kernel");
@@ -4029,14 +4028,14 @@ struct Engine {
 
         // Shared expert + sigmoid gate
         exl3::project(st.stream, ly.sh_gate_proj, T, H, SH_I, sublayer_in.as<fp16>(),
-                      sh_gate_buf.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+                      sh_gate_buf.as<fp16>(), st.exl_scratch, false);
         exl3::project(st.stream, ly.sh_up_proj, T, H, SH_I, sublayer_in.as<fp16>(),
-                      sh_up_buf.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+                      sh_up_buf.as<fp16>(), st.exl_scratch, false);
         size_t sh_n = static_cast<size_t>(T) * SH_I;
         silu_mul_2buf_fp16_kernel<<<(sh_n + 255) / 256, 256, 0, st.stream>>>(
             sh_gate_buf.as<fp16>(), sh_up_buf.as<fp16>(), sh_act_buf.as<fp16>(), sh_n);
         exl3::project(st.stream, ly.sh_down_proj, T, SH_I, H, sh_act_buf.as<fp16>(),
-                      sh_out_buf.as<float>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+                      sh_out_buf.as<float>(), st.exl_scratch, false);
         moe_add_shared_gate_kernel<<<T, 256, 0, st.stream>>>(
             sublayer_in.as<fp16>(), ly.shared_gate.as<fp16>(), sh_out_buf.as<float>(),
             sublayer_out.as<float>(), H);
@@ -4164,9 +4163,9 @@ struct Engine {
                     : gdn_g.as<float>();
 
                 exl3::project(st.stream, ly.gdn_qkv, T, H, fdim_qkv, sublayer_in.as<fp16>(),
-                              qkv_raw_dst, st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+                              qkv_raw_dst, st.exl_scratch, false);
                 exl3::project(st.stream, ly.gdn_z, T, H, v_dim, sublayer_in.as<fp16>(),
-                              gdn_z.as<fp16>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+                              gdn_z.as<fp16>(), st.exl_scratch, false);
 
                 gdn_ba_gate_kernel<<<dim3(T, NV), 256, 0, st.stream>>>(
                     sublayer_in.as<fp16>(), ly.gdn_b.as<fp16>(), ly.gdn_a.as<fp16>(),
@@ -4228,7 +4227,7 @@ struct Engine {
                 check_cuda(cudaGetLastError(), "gdn_gated_rmsnorm_kernel");
 
                 exl3::project(st.stream, ly.gdn_out, T, v_dim, H, gdn_normed_out.as<fp16>(),
-                              sublayer_out.as<float>(), st.exl_input.template as<fp16>(), st.exl_partial.template as<float>(), false);
+                              sublayer_out.as<float>(), st.exl_scratch, false);
                 check_cuda(cudaGetLastError(), "qwen4 attn sublayer");
 
                 run_gr_apply(st.stream, streams_buf.as<float>(), sublayer_out.as<float>(), hc_post.as<float>(),

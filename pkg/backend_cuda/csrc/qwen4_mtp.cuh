@@ -405,8 +405,7 @@ struct Engine {
         check_cuda(cudaGetLastError(), "mtp_norm_hidden_kernel");
 
         exl3::project(st.stream, fc_hidden, T * HC, H, H, normed_hidden.as<fp16>(),
-                      fc_hidden_out.as<fp16>(), st.exl_input.template as<fp16>(),
-                      st.exl_partial.template as<float>(), false);
+                      fc_hidden_out.as<fp16>(), st.exl_scratch, false);
 
         mtp_embed_norm_kernel<<<T, 256, 0, st.stream>>>(
             st.embed_tokens.template as<fp16>(), meta.tokens, prev_tokens_dev,
@@ -414,8 +413,7 @@ struct Engine {
         check_cuda(cudaGetLastError(), "mtp_embed_norm_kernel");
 
         exl3::project(st.stream, fc_embedding, T, H, H, normed_emb.as<fp16>(),
-                      fc_emb_out.as<fp16>(), st.exl_input.template as<fp16>(),
-                      st.exl_partial.template as<float>(), false);
+                      fc_emb_out.as<fp16>(), st.exl_scratch, false);
 
         size_t total_stream_elems = static_cast<size_t>(T) * HC_H;
         mtp_combine_streams_kernel<<<(total_stream_elems + 255) / 256, 256, 0, st.stream>>>(

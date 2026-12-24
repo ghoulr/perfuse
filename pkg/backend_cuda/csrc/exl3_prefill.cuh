@@ -431,7 +431,7 @@ inline void project_prefill_10_2(cudaStream_t stream, const Matrix& m, int total
             prefill_10_2_kernel<true, Output><<<dim3(n128, my, sp), 128, 0, stream>>>(
                 xbuf, m.trellis.as<uint32_t>(), m.svh.as<fp16>(),
                 y, partial, rows, inputs, m.outputs, stride, residual);
-            finish<Output, false><<<dim3(n128, rows), 32, 0, stream>>>(
+            finish<<<dim3(n128, rows), 32, 0, stream>>>(
                 partial, m.svh.as<fp16>(), y, m.outputs, stride, sp, residual);
         }
 

@@ -1898,7 +1898,7 @@ struct Qwen3CudaState {
     std::unique_ptr<qwen4::Engine> qwen4;
     std::unique_ptr<qwen4_mtp::Engine> qwen4_mtp;
     std::unique_ptr<qwen4_mtp::RoundsEngine> qwen4_mtp_rounds;
-    DeviceBuf exl_input, exl_partial;
+    exl3::Workspace exl_scratch;
     size_t exl_inputs = 0, exl_outputs = 0;
     DeviceBuf embed_tokens;
     DeviceBuf final_norm;
@@ -2079,7 +2079,7 @@ struct Qwen3CudaState {
             for (const auto& part : op.quantized) {
                 auto run = [&](auto* dst) {
                     exl3::project(stream, part, rows, op.inputs, op.outputs, input.as<__half>(),
-                                  dst + offset, exl_input.as<__half>(), exl_partial.as<float>(), residual);
+                                  dst + offset, exl_scratch, residual);
                 };
                 if (residual) run(output.as<float>());
                 else run(output.as<__half>());
@@ -2410,8 +2410,7 @@ struct Qwen3CudaState {
             size_t samples = lm_head.quantized.empty() ? 0 : std::min<size_t>(NS_pad, exl3::chunk_rows);
             size_t projection = std::max(rows*exl_outputs, samples*V);
             size_t input = std::max(rows*exl_inputs, samples*H);
-            moved |= exl_input.ensure(input * sizeof(__half));
-            moved |= exl_partial.ensure((projection + exl3::extra_partials) * sizeof(float));
+            moved |= exl_scratch.ensure(stream, input, projection);
         }
         moved |= hidden_buf.ensure(T_pad * H * (use_exl3 ? sizeof(float) : sizeof(__nv_bfloat16)));
         moved |= normed_buf.ensure(T_pad * H * sizeof(__nv_bfloat16));
@@ -2817,7 +2816,7 @@ struct Qwen3CudaState {
 
             if (quantized && lw.gate_up.quantized.size() == 1) {
                 exl3::project(stream, lw.down.quantized.front(), T, I, H, normed_buf.as<__half>(),
-                              hidden_buf.as<float>(), exl_input.as<__half>(), exl_partial.as<float>(),
+                              hidden_buf.as<float>(), exl_scratch,
                               true, &lw.gate_up.quantized.front());
                 check_cuda(cudaGetLastError(), "EXL3 MLP");
             } else {
