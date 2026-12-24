@@ -1629,6 +1629,10 @@ struct ExpertPtrTable {
     int uniform_book = 0;
 };
 
+} // namespace qwen4
+#include "qwen4_moe.cuh"
+namespace qwen4 {
+
 __global__ void moe_exl3_transform_kernel(
     const fp16* __restrict__ x,          // [T, inputs] if input_per_item==false, else [M, inputs]
     const int32_t* __restrict__ topk_idx,// [total_M]
@@ -2042,6 +2046,7 @@ struct Engine {
     DeviceBuf moe_partial_u;    // [splits * MOE_CHUNK_M * I] float
     DeviceBuf moe_act;          // [MOE_CHUNK_M, I] fp16
     DeviceBuf moe_down_out;     // [MOE_CHUNK_M, H] float
+    MoeGroupedScratch moe_grouped;
     DeviceBuf sh_gate_buf;      // [T, sh_I] fp16
     DeviceBuf sh_up_buf;        // [T, sh_I] fp16
     DeviceBuf sh_act_buf;       // [T, sh_I] fp16
@@ -2458,6 +2463,9 @@ struct Engine {
         moved |= moe_partial_u.ensure(max_part_elems * sizeof(float));
         moved |= moe_act.ensure(chunk_m * MOE_I * sizeof(fp16));
         moved |= moe_down_out.ensure(chunk_m * H * sizeof(float));
+        // Preallocate bounded bucketing metadata (~145 KiB for E=256, K=8) once to avoid
+        // reallocations and decode-graph invalidation as T grows across steps.
+        moved |= moe_grouped.ensure(cfg.num_experts, static_cast<size_t>(MOE_GROUPED_MAX_CHUNK_TOKENS) * K);
         moved |= sh_gate_buf.ensure(T_pad * SH_I * sizeof(fp16));
         moved |= sh_up_buf.ensure(T_pad * SH_I * sizeof(fp16));
         moved |= sh_act_buf.ensure(T_pad * SH_I * sizeof(fp16));
@@ -2645,6 +2653,97 @@ struct Engine {
         int target = static_cast<int>((2048 + tiles - 1) / tiles);
         int max_s = (chunk_m <= 32) ? 32 : 1;
         return std::max(1, std::min({target, max_s, inputs / 16}));
+    }
+
+    template <typename State>
+    void run_moe_routed_experts(State& st, const Qwen4Layer& ly, int T, int H, int MOE_I, int E, int K) {
+        const int grouped_chunk_t = moe_grouped_chunk_tokens(
+            static_cast<size_t>(T), static_cast<size_t>(K), static_cast<size_t>(MOE_I), st.exl_partial.bytes);
+        if (T >= MOE_GROUPED_MIN_TOKENS && grouped_chunk_t >= MOE_GROUPED_MIN_TOKENS &&
+            (H % 128) == 0 && (MOE_I % 128) == 0 && E <= 512) {
+            check_cuda(cudaMemsetAsync(sublayer_out.ptr, 0, static_cast<size_t>(T) * H * sizeof(float), st.stream),
+                       "zero moe sublayer_out");
+            fp16* x_rot_down = st.exl_partial.template as<fp16>();
+            for (int t0 = 0; t0 < T; t0 += grouped_chunk_t) {
+                int ct = std::min(grouped_chunk_t, T - t0);
+                int cm = ct * K;
+                int m_off = t0 * K;
+                int max_tiles = moe_grouped_max_tiles(cm, E);
+
+                check_cuda(cudaMemsetAsync(moe_grouped.exp_counts.ptr, 0,
+                                           static_cast<size_t>(E) * sizeof(int32_t), st.stream),
+                           "zero moe exp_counts");
+                int count_blocks = std::min((cm + 255) / 256, 64);
+                moe_bucket_count_kernel<<<count_blocks, 256, 0, st.stream>>>(
+                    moe_topk_idx.as<int32_t>(), moe_grouped.exp_counts.as<int32_t>(), cm, m_off, E);
+                check_cuda(cudaGetLastError(), "moe_bucket_count_kernel");
+
+                moe_bucket_scan_kernel<<<1, 512, 0, st.stream>>>(
+                    moe_grouped.exp_counts.as<int32_t>(), moe_grouped.exp_cursor.as<int32_t>(),
+                    moe_grouped.tile_expert.as<int32_t>(), moe_grouped.tile_start.as<int32_t>(),
+                    moe_grouped.tile_count.as<int32_t>(), moe_grouped.num_tiles.as<int32_t>(), E);
+                check_cuda(cudaGetLastError(), "moe_bucket_scan_kernel");
+
+                moe_bucket_scatter_kernel<<<(cm + 255) / 256, 256, 0, st.stream>>>(
+                    moe_topk_idx.as<int32_t>(), moe_grouped.exp_cursor.as<int32_t>(),
+                    moe_grouped.sorted_m.as<int32_t>(), cm, m_off);
+                check_cuda(cudaGetLastError(), "moe_bucket_scatter_kernel");
+
+                launch_moe_grouped_gate_up(
+                    st.stream, sublayer_in.as<fp16>(), moe_grouped,
+                    ly.exp_gate_ptrs, ly.exp_up_ptrs, ly.exp_down_ptrs,
+                    x_rot_down, max_tiles, H, MOE_I, K, t0);
+
+                launch_moe_grouped_down(
+                    st.stream, x_rot_down, moe_grouped, moe_topk_w.as<float>(),
+                    ly.exp_down_ptrs, sublayer_out.as<float>(),
+                    max_tiles, MOE_I, H, K, t0);
+            }
+            return;
+        }
+
+        for (int t0 = 0; t0 < T; t0 += MOE_CHUNK_TOKENS) {
+            int ct = std::min(MOE_CHUNK_TOKENS, T - t0);
+            int cm = ct * K;
+            int m_off = t0 * K;
+
+            moe_exl3_transform_kernel<<<dim3(H / 128, cm), 32, 0, st.stream>>>(
+                sublayer_in.as<fp16>(), moe_topk_idx.as<int32_t>(),
+                ly.exp_gate_ptrs.suh.as<const fp16*>(), moe_x_rot_g.as<fp16>(), H, K, m_off, false);
+            moe_exl3_transform_kernel<<<dim3(H / 128, cm), 32, 0, st.stream>>>(
+                sublayer_in.as<fp16>(), moe_topk_idx.as<int32_t>(),
+                ly.exp_up_ptrs.suh.as<const fp16*>(), moe_x_rot_u.as<fp16>(), H, K, m_off, false);
+
+            int sp_gu = moe_splits(cm, H, MOE_I);
+            launch_moe_product(st.stream, ly.exp_gate_ptrs, moe_x_rot_g.as<fp16>(),
+                               moe_topk_idx.as<int32_t>(), moe_partial_g.as<float>(), cm, H, MOE_I, sp_gu, m_off);
+            launch_moe_product(st.stream, ly.exp_up_ptrs, moe_x_rot_u.as<fp16>(),
+                               moe_topk_idx.as<int32_t>(), moe_partial_u.as<float>(), cm, H, MOE_I, sp_gu, m_off);
+
+            moe_exl3_finish_silu_mul_kernel<<<dim3(MOE_I / 128, cm), 32, 0, st.stream>>>(
+                moe_partial_g.as<float>(), moe_partial_u.as<float>(), moe_topk_idx.as<int32_t>(),
+                ly.exp_gate_ptrs.svh.as<const fp16*>(), ly.exp_up_ptrs.svh.as<const fp16*>(),
+                moe_act.as<fp16>(), cm, MOE_I, sp_gu, m_off);
+            check_cuda(cudaGetLastError(), "moe_exl3_finish_silu_mul_kernel");
+
+            moe_exl3_transform_kernel<<<dim3(MOE_I / 128, cm), 32, 0, st.stream>>>(
+                moe_act.as<fp16>(), moe_topk_idx.as<int32_t>(),
+                ly.exp_down_ptrs.suh.as<const fp16*>(), moe_x_rot_g.as<fp16>(), MOE_I, K, m_off, true);
+
+            int sp_d = moe_splits(cm, MOE_I, H);
+            launch_moe_product(st.stream, ly.exp_down_ptrs, moe_x_rot_g.as<fp16>(),
+                               moe_topk_idx.as<int32_t>(), moe_partial_g.as<float>(), cm, MOE_I, H, sp_d, m_off);
+
+            moe_exl3_finish_f32_kernel<<<dim3(H / 128, cm), 32, 0, st.stream>>>(
+                moe_partial_g.as<float>(), moe_topk_idx.as<int32_t>(),
+                ly.exp_down_ptrs.svh.as<const fp16*>(), moe_down_out.as<float>(), cm, H, sp_d, m_off);
+            check_cuda(cudaGetLastError(), "moe_exl3_finish_f32_kernel");
+
+            size_t red_n = static_cast<size_t>(ct) * H;
+            moe_weighted_reduce_kernel<<<(red_n + 255) / 256, 256, 0, st.stream>>>(
+                moe_down_out.as<float>(), moe_topk_w.as<float>(), sublayer_out.as<float>(), ct, t0, K, H);
+            check_cuda(cudaGetLastError(), "moe_weighted_reduce_kernel");
+        }
     }
 
     template <typename State>
@@ -2858,49 +2957,7 @@ struct Engine {
             run_hc_mix(st, ly.mlp_hc, streams_buf.as<float>(), T, sublayer_in.as<fp16>(), hc_post.as<float>());
 
             run_moe_router(st, sublayer_in.as<fp16>(), ly.router_gate.as<fp16>(), T, H, E, K);
-
-            for (int t0 = 0; t0 < T; t0 += MOE_CHUNK_TOKENS) {
-                int ct = std::min(MOE_CHUNK_TOKENS, T - t0);
-                int cm = ct * K;
-                int m_off = t0 * K;
-
-                moe_exl3_transform_kernel<<<dim3(H / 128, cm), 32, 0, st.stream>>>(
-                    sublayer_in.as<fp16>(), moe_topk_idx.as<int32_t>(),
-                    ly.exp_gate_ptrs.suh.as<const fp16*>(), moe_x_rot_g.as<fp16>(), H, K, m_off, false);
-                moe_exl3_transform_kernel<<<dim3(H / 128, cm), 32, 0, st.stream>>>(
-                    sublayer_in.as<fp16>(), moe_topk_idx.as<int32_t>(),
-                    ly.exp_up_ptrs.suh.as<const fp16*>(), moe_x_rot_u.as<fp16>(), H, K, m_off, false);
-
-                int sp_gu = moe_splits(cm, H, MOE_I);
-                launch_moe_product(st.stream, ly.exp_gate_ptrs, moe_x_rot_g.as<fp16>(),
-                                   moe_topk_idx.as<int32_t>(), moe_partial_g.as<float>(), cm, H, MOE_I, sp_gu, m_off);
-                launch_moe_product(st.stream, ly.exp_up_ptrs, moe_x_rot_u.as<fp16>(),
-                                   moe_topk_idx.as<int32_t>(), moe_partial_u.as<float>(), cm, H, MOE_I, sp_gu, m_off);
-
-                moe_exl3_finish_silu_mul_kernel<<<dim3(MOE_I / 128, cm), 32, 0, st.stream>>>(
-                    moe_partial_g.as<float>(), moe_partial_u.as<float>(), moe_topk_idx.as<int32_t>(),
-                    ly.exp_gate_ptrs.svh.as<const fp16*>(), ly.exp_up_ptrs.svh.as<const fp16*>(),
-                    moe_act.as<fp16>(), cm, MOE_I, sp_gu, m_off);
-                check_cuda(cudaGetLastError(), "moe_exl3_finish_silu_mul_kernel");
-
-                moe_exl3_transform_kernel<<<dim3(MOE_I / 128, cm), 32, 0, st.stream>>>(
-                    moe_act.as<fp16>(), moe_topk_idx.as<int32_t>(),
-                    ly.exp_down_ptrs.suh.as<const fp16*>(), moe_x_rot_g.as<fp16>(), MOE_I, K, m_off, true);
-
-                int sp_d = moe_splits(cm, MOE_I, H);
-                launch_moe_product(st.stream, ly.exp_down_ptrs, moe_x_rot_g.as<fp16>(),
-                                   moe_topk_idx.as<int32_t>(), moe_partial_g.as<float>(), cm, MOE_I, H, sp_d, m_off);
-
-                moe_exl3_finish_f32_kernel<<<dim3(H / 128, cm), 32, 0, st.stream>>>(
-                    moe_partial_g.as<float>(), moe_topk_idx.as<int32_t>(),
-                    ly.exp_down_ptrs.svh.as<const fp16*>(), moe_down_out.as<float>(), cm, H, sp_d, m_off);
-                check_cuda(cudaGetLastError(), "moe_exl3_finish_f32_kernel");
-
-                size_t red_n = static_cast<size_t>(ct) * H;
-                moe_weighted_reduce_kernel<<<(red_n + 255) / 256, 256, 0, st.stream>>>(
-                    moe_down_out.as<float>(), moe_topk_w.as<float>(), sublayer_out.as<float>(), ct, t0, K, H);
-                check_cuda(cudaGetLastError(), "moe_weighted_reduce_kernel");
-            }
+            run_moe_routed_experts(st, ly, T, H, MOE_I, E, K);
 
             // Shared expert + sigmoid gate
             exl3::project(st.stream, ly.sh_gate_proj, T, H, SH_I, sublayer_in.as<fp16>(),
