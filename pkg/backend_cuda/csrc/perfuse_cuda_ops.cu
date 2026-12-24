@@ -1779,6 +1779,23 @@ struct GraphEntry {
         return *this;
     }
 
+    template<class Launch>
+    static GraphEntry capture(cudaStream_t stream, Launch launch) {
+        GraphEntry entry;
+        check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "BeginCapture");
+        try {
+            launch();
+        } catch (...) {
+            cudaGraph_t discarded = nullptr;
+            cudaStreamEndCapture(stream, &discarded);
+            if (discarded) cudaGraphDestroy(discarded);
+            throw;
+        }
+        check_cuda(cudaStreamEndCapture(stream, &entry.graph), "EndCapture");
+        check_cuda(cudaGraphInstantiate(&entry.exec, entry.graph, nullptr, nullptr, 0), "GraphInstantiate");
+        return entry;
+    }
+
     void destroy() {
         if (exec) { cudaGraphExecDestroy(exec); exec = nullptr; }
         if (graph) { cudaGraphDestroy(graph); graph = nullptr; }
@@ -2971,18 +2988,7 @@ struct Qwen3CudaState {
         if (it != decode_graphs.end()) return it->second.exec;
         warm_projections(B);
 
-        GraphEntry entry;
-        check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "BeginCapture");
-        try {
-            launch_decode(B, partitions);
-        } catch (...) {
-            cudaGraph_t discarded = nullptr;
-            cudaStreamEndCapture(stream, &discarded);
-            if (discarded) cudaGraphDestroy(discarded);
-            throw;
-        }
-        check_cuda(cudaStreamEndCapture(stream, &entry.graph), "EndCapture");
-        check_cuda(cudaGraphInstantiate(&entry.exec, entry.graph, nullptr, nullptr, 0), "GraphInstantiate");
+        auto entry = GraphEntry::capture(stream, [&] { launch_decode(B, partitions); });
         return decode_graphs.emplace(key, std::move(entry)).first->second.exec;
     }
 
@@ -3737,7 +3743,12 @@ int32_t perfuse_cuda_submit_step(
         if (state->draft) state->draft->active = 0;
         cudaStreamSynchronize(state->stream);
         cudaStreamSynchronize(state->copy_stream);
-        if (state->qwen4 && state->qwen4->ple_stream) cudaStreamSynchronize(state->qwen4->ple_stream);
+        // Scratch growth can fail after replacing some of the captured pointers.
+        state->decode_graphs.clear();
+        if (state->qwen4) {
+            if (state->qwen4->ple_stream) cudaStreamSynchronize(state->qwen4->ple_stream);
+            state->qwen4->invalidate_decode();
+        }
         set_error(e.what());
         return -1;
     }

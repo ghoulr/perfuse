@@ -332,6 +332,10 @@ inline int multiply(cudaStream_t stream, const Matrix& m, int rows, int inputs, 
         launch<8, 1>(stream, count, transformed, m, partial, rows, inputs);
     } else if (m.rate2 == 8 && m.codebook == 2) {
         launch<8, 2>(stream, count, transformed, m, partial, rows, inputs);
+    } else if (m.rate2 == 10 && m.codebook == 2) {
+        launch<10, 2>(stream, count, transformed, m, partial, rows, inputs);
+    } else if (m.rate2 == 12 && m.codebook == 2) {
+        launch<12, 2>(stream, count, transformed, m, partial, rows, inputs);
     } else if (m.rate2 == 12 && m.codebook == 1) {
         launch<12, 1>(stream, count, transformed, m, partial, rows, inputs);
     } else {

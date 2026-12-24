@@ -1809,6 +1809,15 @@ struct Engine {
     PleWeights ple_w;
     NgramTable ngram;
 
+    // One-token graphs capture the PLE slot and the dense/sparse attention path.
+    GraphEntry decode[2][2];
+
+    void invalidate_decode() {
+        for (auto& slots : decode) {
+            for (auto& entry : slots) entry.destroy();
+        }
+    }
+
     // Recurrent state pool (dynamically grows by sequence slots as needed).
     int pool_capacity = 0;
     std::vector<int> free_slots;
@@ -1937,6 +1946,7 @@ struct Engine {
 
     void grow_recurrent_pool(int needed, cudaStream_t stream) {
         if (needed <= pool_capacity) return;
+        invalidate_decode();
         if (ple_stream) check_cuda(cudaStreamSynchronize(ple_stream), "sync ple before pool grow");
         int new_cap = std::max(needed, std::max(1, pool_capacity * 2));
         const size_t conv_slot_bytes = static_cast<size_t>(fdim_qkv) * (cfg.linear_conv_kernel_dim - 1) * sizeof(fp16);
@@ -2251,73 +2261,74 @@ struct Engine {
         const size_t rows = std::min<size_t>(T_pad, exl3::chunk_rows);
         const size_t samples = std::min<size_t>(NS_pad, exl3::chunk_rows);
         const size_t projection = std::max(rows * max_out_n, samples * V);
-        st.exl_input.ensure(std::max(rows * max_in_k, samples * H) * sizeof(fp16));
-        st.exl_partial.ensure((projection + exl3::extra_partials) * sizeof(float));
+        bool moved = false;
+        moved |= st.exl_input.ensure(std::max(rows * max_in_k, samples * H) * sizeof(fp16));
+        moved |= st.exl_partial.ensure((projection + exl3::extra_partials) * sizeof(float));
 
-        streams_buf.ensure(T_pad * HC_H * sizeof(float));
-        sample_streams.ensure(NS_pad * HC_H * sizeof(float));
-        hc_normed_f32.ensure(std::max(T_pad, NS_pad) * HC_H * sizeof(float));
-        hc_normed_f16.ensure(std::max(T_pad, NS_pad) * HC_H * sizeof(fp16));
-        hc_tmp.ensure(std::max(T_pad, NS_pad) * RANK * sizeof(fp16));
-        hc_w.ensure(std::max(T_pad, NS_pad) * HC_H * sizeof(fp16));
-        hc_post.ensure(T_pad * HC * sizeof(float));
-        sublayer_in.ensure(T_pad * H * sizeof(fp16));
-        sublayer_out.ensure(T_pad * H * sizeof(float));
+        moved |= streams_buf.ensure(T_pad * HC_H * sizeof(float));
+        moved |= sample_streams.ensure(NS_pad * HC_H * sizeof(float));
+        moved |= hc_normed_f32.ensure(std::max(T_pad, NS_pad) * HC_H * sizeof(float));
+        moved |= hc_normed_f16.ensure(std::max(T_pad, NS_pad) * HC_H * sizeof(fp16));
+        moved |= hc_tmp.ensure(std::max(T_pad, NS_pad) * RANK * sizeof(fp16));
+        moved |= hc_w.ensure(std::max(T_pad, NS_pad) * HC_H * sizeof(fp16));
+        moved |= hc_post.ensure(T_pad * HC * sizeof(float));
+        moved |= sublayer_in.ensure(T_pad * H * sizeof(fp16));
+        moved |= sublayer_out.ensure(T_pad * H * sizeof(float));
 
         if (has_ple) {
             size_t ple_bytes = T * ngram.num_heads * ngram.row_words * sizeof(uint16_t);
-            d_ple_packed[0].ensure(ple_bytes);
-            d_ple_packed[1].ensure(ple_bytes);
-            ple_emb.ensure(T_pad * cfg.ple_embed_dim * sizeof(fp16));
-            ple_key.ensure(T_pad * HC_H * sizeof(fp16));
-            ple_val.ensure(T_pad * H * sizeof(fp16));
-            ple_gated.ensure(T_pad * HC_H * sizeof(float));
-            ple_normed_conv.ensure(T_pad * HC_H * sizeof(fp16));
+            moved |= d_ple_packed[0].ensure(ple_bytes);
+            moved |= d_ple_packed[1].ensure(ple_bytes);
+            moved |= ple_emb.ensure(T_pad * cfg.ple_embed_dim * sizeof(fp16));
+            moved |= ple_key.ensure(T_pad * HC_H * sizeof(fp16));
+            moved |= ple_val.ensure(T_pad * H * sizeof(fp16));
+            moved |= ple_gated.ensure(T_pad * HC_H * sizeof(float));
+            moved |= ple_normed_conv.ensure(T_pad * HC_H * sizeof(fp16));
         }
 
-        gdn_qkv_raw.ensure(T_pad * fdim_qkv * sizeof(fp16));
-        gdn_qkv_conv.ensure(T_pad * fdim_qkv * sizeof(fp16));
-        gdn_z.ensure(T_pad * v_dim * sizeof(fp16));
-        gdn_beta.ensure(T_pad * cfg.linear_num_value_heads * sizeof(float));
-        gdn_g.ensure(T_pad * cfg.linear_num_value_heads * sizeof(float));
-        gdn_core_out.ensure(T_pad * v_dim * sizeof(float));
-        gdn_normed_out.ensure(T_pad * v_dim * sizeof(fp16));
+        moved |= gdn_qkv_raw.ensure(T_pad * fdim_qkv * sizeof(fp16));
+        moved |= gdn_qkv_conv.ensure(T_pad * fdim_qkv * sizeof(fp16));
+        moved |= gdn_z.ensure(T_pad * v_dim * sizeof(fp16));
+        moved |= gdn_beta.ensure(T_pad * cfg.linear_num_value_heads * sizeof(float));
+        moved |= gdn_g.ensure(T_pad * cfg.linear_num_value_heads * sizeof(float));
+        moved |= gdn_core_out.ensure(T_pad * v_dim * sizeof(float));
+        moved |= gdn_normed_out.ensure(T_pad * v_dim * sizeof(fp16));
 
-        fa_qg.ensure(T_pad * 2 * Q_DIM * sizeof(fp16));
-        fa_k.ensure(T_pad * KV_DIM * sizeof(fp16));
-        fa_v.ensure(T_pad * KV_DIM * sizeof(fp16));
-        fa_gate.ensure(T_pad * Q_DIM * sizeof(fp16));
+        moved |= fa_qg.ensure(T_pad * 2 * Q_DIM * sizeof(fp16));
+        moved |= fa_k.ensure(T_pad * KV_DIM * sizeof(fp16));
+        moved |= fa_v.ensure(T_pad * KV_DIM * sizeof(fp16));
+        moved |= fa_gate.ensure(T_pad * Q_DIM * sizeof(fp16));
         if (qsa_active) {
             const size_t idx_h = cfg.indexer_n_heads;
             const size_t idx_dk = cfg.indexer_head_dim;
             const size_t max_pools = std::max<size_t>(1, qsa_effective_cap / cfg.indexer_compress_ratio);
-            qsa_qk_buf.ensure(T_pad * (idx_h + 1) * idx_dk * sizeof(fp16));
-            qsa_q_buf.ensure(T_pad * idx_h * idx_dk * sizeof(fp16));
-            qsa_score_scratch.ensure(static_cast<size_t>(QSA_CHUNK_TOKENS) * max_pools * sizeof(uint32_t));
-            qsa_sel_blocks.ensure(T * static_cast<size_t>(qsa_block_topk) * sizeof(int32_t));
-            qsa_sel_counts.ensure(T * sizeof(int32_t));
+            moved |= qsa_qk_buf.ensure(T_pad * (idx_h + 1) * idx_dk * sizeof(fp16));
+            moved |= qsa_q_buf.ensure(T_pad * idx_h * idx_dk * sizeof(fp16));
+            moved |= qsa_score_scratch.ensure(static_cast<size_t>(QSA_CHUNK_TOKENS) * max_pools * sizeof(uint32_t));
+            moved |= qsa_sel_blocks.ensure(T * static_cast<size_t>(qsa_block_topk) * sizeof(int32_t));
+            moved |= qsa_sel_counts.ensure(T * sizeof(int32_t));
         }
-        st.q_buf.ensure(T_pad * Q_DIM * sizeof(fp16));
-        st.attn_out_buf.ensure(T_pad * Q_DIM * sizeof(fp16));
+        moved |= st.q_buf.ensure(T_pad * Q_DIM * sizeof(fp16));
+        moved |= st.attn_out_buf.ensure(T_pad * Q_DIM * sizeof(fp16));
 
         const size_t chunk_m = static_cast<size_t>(MOE_CHUNK_TOKENS) * K;
-        moe_topk_idx.ensure(T * K * sizeof(int32_t));
-        moe_topk_w.ensure(T * K * sizeof(float));
-        moe_x_rot_g.ensure(chunk_m * std::max(H, MOE_I) * sizeof(fp16));
-        moe_x_rot_u.ensure(chunk_m * H * sizeof(fp16));
+        moved |= moe_topk_idx.ensure(T * K * sizeof(int32_t));
+        moved |= moe_topk_w.ensure(T * K * sizeof(float));
+        moved |= moe_x_rot_g.ensure(chunk_m * std::max(H, MOE_I) * sizeof(fp16));
+        moved |= moe_x_rot_u.ensure(chunk_m * H * sizeof(fp16));
         // For splits: chunk_m * max(MOE_I, H) with up to 32 splits for small chunk_m.
         size_t max_part_elems = std::max(chunk_m * std::max(H, MOE_I), static_cast<size_t>(32) * 32 * std::max(H, MOE_I));
-        moe_partial_g.ensure(max_part_elems * sizeof(float));
-        moe_partial_u.ensure(max_part_elems * sizeof(float));
-        moe_act.ensure(chunk_m * MOE_I * sizeof(fp16));
-        moe_down_out.ensure(chunk_m * H * sizeof(float));
-        sh_gate_buf.ensure(T_pad * SH_I * sizeof(fp16));
-        sh_up_buf.ensure(T_pad * SH_I * sizeof(fp16));
-        sh_act_buf.ensure(T_pad * SH_I * sizeof(fp16));
-        sh_out_buf.ensure(T_pad * H * sizeof(float));
+        moved |= moe_partial_g.ensure(max_part_elems * sizeof(float));
+        moved |= moe_partial_u.ensure(max_part_elems * sizeof(float));
+        moved |= moe_act.ensure(chunk_m * MOE_I * sizeof(fp16));
+        moved |= moe_down_out.ensure(chunk_m * H * sizeof(float));
+        moved |= sh_gate_buf.ensure(T_pad * SH_I * sizeof(fp16));
+        moved |= sh_up_buf.ensure(T_pad * SH_I * sizeof(fp16));
+        moved |= sh_act_buf.ensure(T_pad * SH_I * sizeof(fp16));
+        moved |= sh_out_buf.ensure(T_pad * H * sizeof(float));
 
-        st.sample_hidden_buf.ensure(NS_pad * H * sizeof(fp16));
-        st.logits_buf.ensure(NS_pad * V * sizeof(fp16));
+        moved |= st.sample_hidden_buf.ensure(NS_pad * H * sizeof(fp16));
+        moved |= st.logits_buf.ensure(NS_pad * V * sizeof(fp16));
         if (NS * sizeof(uint32_t) > st.out_tokens_dev.bytes) {
             DeviceBuf larger;
             larger.ensure(NS * sizeof(uint32_t));
@@ -2326,10 +2337,12 @@ struct Engine {
                                            cudaMemcpyDeviceToDevice, st.stream), "grow qwen4 token relay");
             }
             st.out_tokens_dev = std::move(larger);
+            moved = true;
         }
-        d_seq_slots.ensure(num_seqs * sizeof(int32_t));
-        d_seq_resets.ensure(num_seqs * sizeof(uint8_t));
-        st.d_meta_packed.ensure(StepMetadata::bytes(T, NS, num_seqs, bt_elems));
+        moved |= d_seq_slots.ensure(num_seqs * sizeof(int32_t));
+        moved |= d_seq_resets.ensure(num_seqs * sizeof(uint8_t));
+        moved |= st.d_meta_packed.ensure(StepMetadata::bytes(T, NS, num_seqs, bt_elems));
+        if (moved) invalidate_decode();
     }
 
     // Prepares per-sequence recurrent slot mappings and schedules async PLE host gather + H2D upload.
@@ -2474,6 +2487,23 @@ struct Engine {
     template <typename State>
     void forward(State& st, uint32_t slot_idx, int T, int num_seqs, int max_blocks_stride, int NS,
                  uint32_t max_ctx_len, uint32_t max_q_len) {
+        const bool sparse = qsa_active && max_ctx_len > static_cast<uint32_t>(qsa_sparse_threshold);
+        if (T != 1 || NS != 1) {
+            launch(st, slot_idx, T, num_seqs, max_blocks_stride, NS, sparse, max_q_len, false);
+            return;
+        }
+        auto& entry = decode[sparse][has_ple ? slot_idx : 0];
+        if (!entry.exec) {
+            entry = GraphEntry::capture(st.stream, [&] {
+                launch(st, slot_idx, 1, 1, st.graph_max_blocks, 1, sparse, 1, true);
+            });
+        }
+        check_cuda(cudaGraphLaunch(entry.exec, st.stream), "launch Qwen4 decode graph");
+    }
+
+    template <typename State>
+    void launch(State& st, uint32_t slot_idx, int T, int num_seqs, int max_blocks_stride, int NS,
+                bool use_qsa_sparse, uint32_t max_q_len, bool capture) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
         const int HC_H = HC * H;
@@ -2504,7 +2534,9 @@ struct Engine {
         for (uint32_t l = 0; l < model_cfg.num_hidden_layers; ++l) {
             // PLE injection ahead of ple_layer_idx
             if (has_ple && static_cast<int32_t>(l) == cfg.ple_layer_idx) {
-                check_cuda(cudaStreamWaitEvent(st.stream, ple_ready[slot_idx], 0), "wait ple ready");
+                // A replay must wait for this step's host gather, not the record at capture time.
+                check_cuda(cudaStreamWaitEvent(st.stream, ple_ready[slot_idx], capture ? cudaEventWaitExternal : 0),
+                           "wait ple ready");
                 ple_dequant_kernel<<<T * ngram.num_heads, ngram.head_dim, 0, st.stream>>>(
                     d_ple_packed[slot_idx].as<uint16_t>(), ngram.head_bias.as<fp16>(), ple_emb.as<fp16>(),
                     ngram.num_heads, ngram.head_dim, ngram.row_words, ngram.bits_k);
@@ -2555,9 +2587,7 @@ struct Engine {
                     NH, NKV, D, static_cast<int>(cfg.rotary_dim), static_cast<int>(st.block_size), eps);
                 check_cuda(cudaGetLastError(), "qwen4_qk_norm_rope_cache_kernel");
 
-                const bool run_qsa_planes = qsa_active;
-                const bool use_qsa_sparse = run_qsa_planes && (max_ctx_len > static_cast<uint32_t>(qsa_sparse_threshold));
-                if (run_qsa_planes) {
+                if (qsa_active) {
                     const int idx_h = static_cast<int>(cfg.indexer_n_heads);
                     const int idx_dk = static_cast<int>(cfg.indexer_head_dim);
                     const int cr = static_cast<int>(cfg.indexer_compress_ratio);
