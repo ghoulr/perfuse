@@ -6,6 +6,7 @@ extern service CudaFfi {
     fn configure_draft(handle: u64, vocab_size: u32) -> i32 = "perfuse_cuda_configure_draft"
     fn configure_exl3(handle: u64) -> i32 = "perfuse_cuda_configure_exl3"
     fn configure_qwen4(handle: u64, config: core.Qwen4Config, model_dir: [u8]) -> i32 = "perfuse_cuda_configure_qwen4"
+    fn configure_qwen4_mtp_rounds(handle: u64) -> i32 = "perfuse_cuda_configure_qwen4_mtp_rounds"
     fn configure_vision(handle: u64, config: core.VisionConfig) -> i32 = "perfuse_cuda_configure_vision"
     fn supports_images(handle: u64) -> i32 = "perfuse_cuda_supports_images"
     fn can_encode_image(handle: u64) -> i32 = "perfuse_cuda_can_encode_image"
@@ -42,6 +43,21 @@ extern service CudaFfi {
         slot: u32,
         mut out_tokens: [u32],
     ) -> i32 = "perfuse_cuda_collect_step"
+    fn submit_mtp_round(
+        handle: u64,
+        seq_id: u64,
+        anchor: u32,
+        position: u32,
+        blocks: [i32],
+        drafts: u32,
+        mut out_slot: u32,
+    ) -> i32 = "perfuse_cuda_submit_mtp_round"
+    fn collect_mtp_round(
+        handle: u64,
+        slot: u32,
+        mut out_tokens: [u32],
+        mut out_count: u32,
+    ) -> i32 = "perfuse_cuda_collect_mtp_round"
     fn release_seq(handle: u64, seq_id: u64) = "perfuse_cuda_release_seq"
     fn destroy(handle: u64) = "perfuse_cuda_destroy"
 }
@@ -104,6 +120,12 @@ pub layer Live: core.ModelRunner needs { CudaFfi } {
 
     fn configure_draft(handle: u64, vocab_size: u32) fails { core.EngineError } {
         if CudaFfi.configure_draft(handle, vocab_size) != 0i32 {
+            fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
+        }
+    }
+
+    fn configure_qwen4_mtp_rounds(handle: u64) fails { core.EngineError } {
+        if CudaFfi.configure_qwen4_mtp_rounds(handle) != 0i32 {
             fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
         }
     }
@@ -176,6 +198,35 @@ pub layer Live: core.ModelRunner needs { CudaFfi } {
         if rc != 0i32 {
             fail core.EngineError.Backend { msg: fetch_last_error() }
         }
+    }
+
+    fn submit_mtp_round(
+        handle: u64,
+        seq_id: u64,
+        anchor: u32,
+        position: u32,
+        blocks: [i32],
+        drafts: u32,
+    ) -> u32 fails { core.EngineError } {
+        let slot = 0u32
+        let rc = CudaFfi.submit_mtp_round(handle, seq_id, anchor, position, blocks, drafts, mut slot)
+        if rc != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+        slot
+    }
+
+    fn collect_mtp_round(
+        handle: u64,
+        slot: u32,
+        mut out_tokens: [u32],
+    ) -> u32 fails { core.EngineError } {
+        let count = 0u32
+        let rc = CudaFfi.collect_mtp_round(handle, slot, mut out_tokens, mut count)
+        if rc != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+        count
     }
 
     fn release_seq(handle: u64, seq_id: u64) {

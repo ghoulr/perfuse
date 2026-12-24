@@ -43,6 +43,8 @@ pub fn EngineRequest.drop_unused(move req: EngineRequest) {
 
 pub const SOLO_SLOTS: u32 = 2u32
 pub const PARALLEL_DEFAULT_SEQS: u32 = 16u32
+pub const DEFAULT_MTP_DRAFTS: u32 = 3u32
+pub const MAX_MTP_DRAFTS: u32 = 4u32
 
 @derive(Copy, Eq, Show)
 pub enum ScheduleMode {
@@ -56,6 +58,7 @@ pub struct EngineConfig {
     pub prefix_caching: bool = true
     pub max_num_seqs: u32 = PARALLEL_DEFAULT_SEQS
     pub max_num_batched_tokens: u32 = 512u32
+    pub mtp_draft_steps: u32 = DEFAULT_MTP_DRAFTS
 }
 
 priv linear struct SeqState {
@@ -455,6 +458,44 @@ priv fn collect(
     }
 }
 
+/// Delivers one sampled/verified token. Returns `.None` if the sequence finished or dropped.
+priv fn deliver_token(
+    model: core.LoadedModel,
+    mut alloc: kv.BlockAllocator,
+    move s: SeqState,
+    id: u32,
+    computed: u64,
+    capacity: u64,
+) -> Option<SeqState> needs { core.ModelRunner } {
+    s.generated_count += 1u32
+    if model.meta.is_eos(id) {
+        seq_done_and_drop(move s, .Stop, mut alloc, model)
+        return Option<SeqState>.None
+    }
+    if !try_send_event(s.tx, TokenEvent.Token { id }) {
+        seq_drop(move s, mut alloc, model)
+        return Option<SeqState>.None
+    }
+    if s.generated_count >= s.max_new_tokens || computed >= capacity {
+        seq_done_and_drop(move s, .Length, mut alloc, model)
+        return Option<SeqState>.None
+    }
+    s.all_tokens.push(id)
+    Option<SeqState>.Some(move s)
+}
+
+priv fn fail_all_running(
+    mut running: Vec<SeqState>,
+    msg: str,
+    mut alloc: kv.BlockAllocator,
+    model: core.LoadedModel,
+) needs { core.ModelRunner } {
+    let failed = std.mem.replace(mut running, Vec.new_linear<SeqState>())
+    std.Vec.drain_with(move failed, { move s =>
+        seq_fail_and_drop(move s, msg.clone(), mut alloc, model)
+    })
+}
+
 priv fn retire(
     model: core.LoadedModel,
     mut alloc: kv.BlockAllocator,
@@ -481,21 +522,12 @@ priv fn retire(
         }
         if s.sample_slot >= 0i32 {
             let id = out[s.sample_slot.to_u64()]
-            s.generated_count += 1u32
+            let computed = s.num_computed.to_u64()
             sent = true
-            if model.meta.is_eos(id) {
-                seq_done_and_drop(move s, .Stop, mut alloc, model)
+            let .Some(kept) = deliver_token(model, mut alloc, move s, id, computed, capacity) else {
                 return
             }
-            if !try_send_event(s.tx, TokenEvent.Token { id }) {
-                seq_drop(move s, mut alloc, model)
-                return
-            }
-            if s.generated_count >= s.max_new_tokens || s.num_computed.to_u64() >= capacity {
-                seq_done_and_drop(move s, .Length, mut alloc, model)
-                return
-            }
-            s.all_tokens.push(id)
+            s = move kept
         }
         if submit_error is .Some(msg) {
             if s.step_tokens > 0u32 {
@@ -511,6 +543,105 @@ priv fn retire(
         running.push_linear(move s)
     })
     sent
+}
+
+/// Retires a synchronous explicit-input step (used in MTP rounds mode where every step is
+/// collected immediately before the next submission and `sample_slot` always stays -1).
+priv fn retire_sync(
+    model: core.LoadedModel,
+    mut alloc: kv.BlockAllocator,
+    mut running: Vec<SeqState>,
+    out: [u32],
+    capacity: u64,
+    submit_error: Option<str>,
+) -> bool needs { core.ModelRunner } {
+    let sent = false
+    let old = std.mem.replace(mut running, Vec.new_linear<SeqState>())
+    std.Vec.drain_with(move old, { move s =>
+        if is_cancelled(s.cancel) {
+            seq_drop(move s, mut alloc, model)
+            return
+        }
+        if s.media_error is .Some(msg) {
+            let reason = msg.clone()
+            seq_fail_and_drop(move s, reason, mut alloc, model)
+            sent = true
+            return
+        }
+        if submit_error is .Some(msg) {
+            if s.step_tokens > 0u32 {
+                seq_fail_and_drop(move s, msg.clone(), mut alloc, model)
+                sent = true
+                return
+            }
+        }
+        s.num_computed += s.step_tokens
+        s.step_tokens = 0u32
+        let slot = s.next_slot
+        s.next_slot = -1i32
+        if s.images.is_empty() {
+            s.published = alloc.publish(s.all_tokens, s.blocks.view_of(), s.published, s.num_computed.to_u64())
+        }
+        if slot >= 0i32 {
+            let computed = s.num_computed.to_u64()
+            sent = true
+            let .Some(kept) = deliver_token(model, mut alloc, move s, out[slot.to_u64()], computed, capacity) else {
+                return
+            }
+            running.push_linear(move kept)
+        } else {
+            running.push_linear(move s)
+        }
+    })
+    sent
+}
+
+/// Synchronous step driver for Qwen4 Solo MTP rounds mode: never overlaps two tickets,
+/// uses explicit token inputs on normal steps, and runs a bounded Solo greedy MTP round
+/// whenever only a single eligible decoding primary is active with an empty queue.
+priv fn step_once_mtp(
+    model: core.LoadedModel,
+    mut alloc: kv.BlockAllocator,
+    cfg: EngineConfig,
+    mut solo: SoloState,
+    mut waiting: Vec<SeqState>,
+    mut running: Vec<SeqState>,
+    mut batch: core.StepBatch,
+    mut out: Vec<u32>,
+    capacity: u64,
+) -> bool needs { core.ModelRunner } {
+    assert cfg.mode == .Solo
+    let drafts = solo_mtp_drafts(running, waiting, alloc, capacity, cfg)
+    if drafts > 0u32 {
+        solo.primary_streak = 0u32
+        return run_mtp_round(model, mut alloc, mut running, mut batch, mut out, capacity, drafts)
+    }
+    let sent = schedule_solo(mut solo, mut waiting, mut running, mut alloc, model, capacity, false, cfg)
+    build_batch(mut running, alloc.block_size, mut batch)
+    let submit_error: Option<str> = .None
+    if !batch.token_ids.is_empty() {
+        let ticket: Option<core.StepTicket> = try {
+            Option<core.StepTicket>.Some(model.submit_step(batch)?)
+        } catch {
+            e => {
+                submit_error = .Some("$e")
+                Option<core.StepTicket>.None
+            }
+        }
+        if move ticket is .Some(t) {
+            let err: Option<str> = try {
+                collect(model, Option<core.StepTicket>.Some(move t), mut out)?
+                Option<str>.None
+            } catch {
+                e => Option<str>.Some("$e")
+            }
+            if err is .Some(msg) {
+                fail_all_running(mut running, msg, mut alloc, model)
+                return true
+            }
+        }
+    }
+    retire_sync(model, mut alloc, mut running, out.view_of(), capacity, submit_error) || sent
 }
 
 /// Submit t+1 before collecting t. GPU stream order protects KV reuse after
@@ -529,6 +660,10 @@ priv fn step_once(
     let capacity = std.num.min(model.meta.config.max_seq_len.to_u64(),
         alloc.total_blocks.to_u64() * alloc.block_size.to_u64())
     filter_cancelled(mut waiting, mut alloc, model)
+    if model.mtp_rounds {
+        assert pending.is_none()
+        return step_once_mtp(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, capacity)
+    }
     let sent = match cfg.mode {
         .Parallel => {
             let budget = cfg.max_num_batched_tokens.to_u64()
@@ -568,10 +703,7 @@ priv fn step_once(
         }
     }
     if err is .Some(msg) {
-        let failed = std.mem.replace(mut running, Vec.new_linear<SeqState>())
-        std.Vec.drain_with(move failed, { move s =>
-            seq_fail_and_drop(move s, msg.clone(), mut alloc, model)
-        })
+        fail_all_running(mut running, msg, mut alloc, model)
         return true
     }
     retire(model, mut alloc, mut running, out.view_of(), capacity, submit_error) || sent
@@ -585,7 +717,7 @@ pub fn run_engine_actor(
 ) needs { core.ModelRunner, EngineNotifier } {
     defer core.LoadedModel.close(move model)
     defer std.sync.Channel.close_drain(move cmd_rx, { move req => EngineRequest.drop_unused(move req) })
-    if cfg.max_num_seqs == 0u32 || cfg.max_num_batched_tokens == 0u32 {
+    if cfg.max_num_seqs == 0u32 || cfg.max_num_batched_tokens == 0u32 || (model.mtp_rounds && cfg.mode != .Solo) {
         return
     }
 
