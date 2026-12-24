@@ -1,9 +1,10 @@
 #pragma once
 
 // Fused small-batch EXL3 routed-expert kernels for Qwen4 MoE (T=1 and T=2..5).
-// Eliminates separate input/intermediate Hadamard passes and partial-reduction
-// kernels via inline Hadamard transforms, paired gate/up execution, packed HFMA2
-// mul1 decoding, and on-device multi-row expert grouping for T=2..5.
+// Preserves the exact bit-for-bit split-K and weighted reduction order across
+// T=1..5 while accelerating trellis streaming with 128-bit coalesced loads /
+// cp.async, inline warp-level expert grouping, and high-occupancy 128-thread
+// batch tiles.
 
 namespace qwen4 {
 
@@ -13,33 +14,22 @@ constexpr int MOE_SMALL_MAX_M = MOE_SMALL_MAX_T * MOE_SMALL_MAX_K;
 constexpr int MOE_SMALL_MAX_I = 512;
 
 struct MoeSmallScratch {
-    DeviceBuf group_expert;  // [MOE_SMALL_MAX_M] int32
-    DeviceBuf group_count;   // [MOE_SMALL_MAX_M] int32
-    DeviceBuf group_items;   // [MOE_SMALL_MAX_M * MOE_SMALL_MAX_T] int32
-    DeviceBuf num_groups;    // [1] int32
-    DeviceBuf gu_counters;   // [MOE_SMALL_MAX_M * (MOE_I / 128)] int32 (always zeroed between launches)
-    DeviceBuf down_counters; // [H / 128] int32 (always zeroed between launches)
+    DeviceBuf gu_counters;   // [K * (MOE_I / 128)] int32 (self-reset to 0 by last CTA)
+    DeviceBuf down_counters; // [H / 128] int32 (self-reset to 0 by last CTA)
 
     bool ensure(size_t K, size_t H, size_t MOE_I, cudaStream_t stream) {
         if (K == 0 || H < 128 || MOE_I < 128) return false;
-        const size_t max_m = static_cast<size_t>(MOE_SMALL_MAX_T) * std::min<size_t>(K, MOE_SMALL_MAX_K);
-        const size_t gu_cnt_bytes = max_m * (MOE_I / 128) * sizeof(int32_t);
+        const size_t k_clamped = std::min<size_t>(K, MOE_SMALL_MAX_K);
+        const size_t gu_cnt_bytes = k_clamped * (MOE_I / 128) * sizeof(int32_t);
         const size_t down_cnt_bytes = (H / 128) * sizeof(int32_t);
 
         bool moved = false;
-        moved |= group_expert.ensure(max_m * sizeof(int32_t));
-        moved |= group_count.ensure(max_m * sizeof(int32_t));
-        moved |= group_items.ensure(max_m * MOE_SMALL_MAX_T * sizeof(int32_t));
-        moved |= num_groups.ensure(sizeof(int32_t));
-
-        bool gu_moved = gu_counters.ensure(gu_cnt_bytes);
-        if (gu_moved) {
+        if (gu_counters.ensure(gu_cnt_bytes)) {
             check_cuda(cudaMemsetAsync(gu_counters.ptr, 0, gu_counters.bytes, stream),
                        "zero moe small gu_counters");
             moved = true;
         }
-        bool down_moved = down_counters.ensure(down_cnt_bytes);
-        if (down_moved) {
+        if (down_counters.ensure(down_cnt_bytes)) {
             check_cuda(cudaMemsetAsync(down_counters.ptr, 0, down_counters.bytes, stream),
                        "zero moe small down_counters");
             moved = true;
@@ -54,6 +44,28 @@ __device__ __forceinline__ float4 moe_small_ldcg_f4(const float* p) {
                  : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
                  : "l"(p));
     return r;
+}
+
+__device__ __forceinline__ uint4 moe_small_ldcs_u4(const uint4* p) {
+    uint4 r;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                 : "l"(p));
+    return r;
+}
+
+__device__ __forceinline__ void moe_small_cp_async_cg_16(void* smem_ptr, const void* gmem_ptr) {
+    uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(gmem_ptr));
+}
+
+__device__ __forceinline__ void moe_small_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::);
+}
+
+template<int N>
+__device__ __forceinline__ void moe_small_cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
 }
 
 __device__ __forceinline__ int32_t moe_small_atomic_inc_acq_rel(int32_t* p) {
@@ -108,12 +120,113 @@ __device__ __forceinline__ void moe_small_xform128(
     *reinterpret_cast<exl3::Pack<fp16>*>(dst + lane * 4) = res;
 }
 
+// Inline on-device expert grouping for M <= MOE_SMALL_MAX_M (80).
+// Uses a zero-barrier warp ballot path for M <= 32 (covering T=2..4, K=8) and
+// a shared-memory fallback for 33 <= M <= 80. Splits any expert occurring more
+// than MOE_SMALL_MAX_T times into chunks of at most MOE_SMALL_MAX_T.
+struct MoeSmallGroupSmem {
+    int32_t exp[MOE_SMALL_MAX_M];
+    int32_t occ[MOE_SMALL_MAX_M];
+    int32_t head[MOE_SMALL_MAX_M];
+    int32_t meta[4]; // [0]=e, [1]=cnt, [2]=total_groups
+    uint64_t pk;
+};
+
+__device__ __forceinline__ int moe_small_unpack_item(uint64_t pk, int idx) {
+    return static_cast<int>((pk >> (idx * 7)) & 127u);
+}
+
+__device__ __forceinline__ bool moe_small_inline_group(
+    const int32_t* __restrict__ topk_idx,
+    int M, int g, int tid, int lane,
+    MoeSmallGroupSmem& gs,
+    int& out_e, int& out_cnt, uint64_t& out_items_pk, int& out_total_groups
+) {
+    if (M <= 32) {
+        const int32_t my_e = (lane < M) ? topk_idx[lane] : -1;
+        uint32_t mask = __match_any_sync(0xffffffffu, my_e);
+        if (lane >= M) mask = 0u;
+        const uint32_t lower = (lane == 0) ? 0u : ((1u << lane) - 1u);
+        const int occ = __popc(mask & lower);
+        const int is_head = (lane < M) && ((occ % MOE_SMALL_MAX_T) == 0);
+        const uint32_t head_mask = __ballot_sync(0xffffffffu, is_head);
+        out_total_groups = __popc(head_mask);
+        if (g >= out_total_groups) return false;
+
+        const int my_g = is_head ? __popc(head_mask & lower) : -1;
+        const uint32_t target = __ballot_sync(0xffffffffu, my_g == g);
+        const int head_lane = __ffs(target) - 1;
+        out_e = __shfl_sync(0xffffffffu, my_e, head_lane);
+        uint32_t gmask = __shfl_sync(0xffffffffu, mask, head_lane) & (~0u << head_lane);
+        int cnt = 0;
+        uint64_t packed = 0ull;
+        #pragma unroll
+        for (int i = 0; i < MOE_SMALL_MAX_T; ++i) {
+            if (!gmask) break;
+            int bit = __ffs(gmask) - 1;
+            packed |= (static_cast<uint64_t>(bit) << (i * 7));
+            ++cnt;
+            gmask &= (gmask - 1u);
+        }
+        out_cnt = cnt;
+        out_items_pk = packed;
+        return true;
+    }
+
+    if (tid < M) gs.exp[tid] = topk_idx[tid];
+    __syncthreads();
+    if (tid < M) {
+        const int e = gs.exp[tid];
+        int occ = 0;
+        for (int j = 0; j < tid; ++j) {
+            if (gs.exp[j] == e) ++occ;
+        }
+        gs.occ[tid] = occ;
+        gs.head[tid] = ((occ % MOE_SMALL_MAX_T) == 0) ? 1 : 0;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int total = 0;
+        int head_idx = -1;
+        for (int j = 0; j < M; ++j) {
+            if (gs.head[j]) {
+                if (total == g) head_idx = j;
+                ++total;
+            }
+        }
+        gs.meta[2] = total;
+        if (head_idx >= 0) {
+            const int e = gs.exp[head_idx];
+            const int base_occ = gs.occ[head_idx];
+            int cnt = 0;
+            uint64_t pk = 0ull;
+            for (int j = head_idx; j < M && cnt < MOE_SMALL_MAX_T; ++j) {
+                if (gs.exp[j] == e && gs.occ[j] >= base_occ && gs.occ[j] < base_occ + MOE_SMALL_MAX_T) {
+                    pk |= (static_cast<uint64_t>(j) << (cnt * 7));
+                    ++cnt;
+                }
+            }
+            gs.meta[0] = e;
+            gs.meta[1] = cnt;
+            gs.pk = pk;
+        }
+    }
+    __syncthreads();
+    out_total_groups = gs.meta[2];
+    if (g >= out_total_groups) return false;
+    out_e = gs.meta[0];
+    out_cnt = gs.meta[1];
+    out_items_pk = gs.pk;
+    return true;
+}
+
 // ============================================================================
 // T = 1 Fused Two-Kernel Routed Expert Path
 // ============================================================================
 
-// Kernel 1 (T=1): Inline input Hadamard + paired Gate/Up split-K + last-CTA
-// ordered partial reduction + Hadamard + svh + SiLU*mul + Down input Hadamard.
+// Kernel 1 (T=1): Overlapped trellis prefetch + inline input Hadamard + paired
+// Gate/Up split-K + last-CTA ordered partial reduction + Hadamard + svh +
+// SiLU*mul + Down input Hadamard.
 // grid = (MOE_I / 128, K, sp_gu), block = 256 (4 Gate warps + 4 Up warps, NT=2).
 __global__ __launch_bounds__(256, 4)
 void moe_small_t1_gate_up_kernel(
@@ -133,7 +246,7 @@ void moe_small_t1_gate_up_kernel(
 ) {
     constexpr int WN = 4;
     constexpr int NT = 2;
-    constexpr int step = 32; // rate2 == 8 -> 32 uint32 words per 16x16 tile
+    constexpr int step = 32;
 
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -156,10 +269,16 @@ void moe_small_t1_gate_up_kernel(
     const int k_first = (num_k128 * static_cast<int>(blockIdx.z)) / sp;
     const int k_last = (num_k128 * static_cast<int>(blockIdx.z + 1)) / sp;
 
-    alignas(16) __shared__ fp16 s_x[2][2][128]; // [slot][g/u][128]
+    alignas(16) __shared__ fp16 s_x[2][2][128];
     float sum[NT][2][4] = {};
 
     if (k_last - k_first == 2) {
+        const int k0 = k_first * 8;
+        const size_t k_stride = static_cast<size_t>(cols) * step;
+        const uint32_t* t_ptr = trellis + (static_cast<size_t>(k0) * cols + first_col) * step + lane;
+        uint32_t w0 = __ldcs(t_ptr);
+        uint32_t w1 = __ldcs(t_ptr + step);
+
         if (warp_id < 4) {
             const int slot = warp_id & 1;
             const int p_up = warp_id >> 1;
@@ -168,70 +287,59 @@ void moe_small_t1_gate_up_kernel(
         }
         __syncthreads();
 
-        const int k0 = k_first * 8;
-        uint32_t words[NT];
-        #pragma unroll
-        for (int n = 0; n < NT; ++n) {
-            words[n] = __ldcs(trellis + (static_cast<size_t>(k0) * cols + first_col + n) * step + lane);
-        }
         #pragma unroll 1
         for (int s = 0; s < 16; ++s) {
-            uint32_t nxt[NT];
+            uint32_t n0, n1;
             if (s + 1 < 16) {
-                #pragma unroll
-                for (int n = 0; n < NT; ++n) {
-                    nxt[n] = __ldcs(trellis + (static_cast<size_t>(k0 + s + 1) * cols + first_col + n) * step + lane);
-                }
+                n0 = __ldcs(t_ptr + static_cast<size_t>(s + 1) * k_stride);
+                n1 = __ldcs(t_ptr + static_cast<size_t>(s + 1) * k_stride + step);
             }
             const auto* p = reinterpret_cast<const uint32_t*>(s_x[s >> 3][is_up] + (s & 7) * 16 + col);
             uint32_t a[4] = {p[0], p[0], p[4], p[4]};
-            #pragma unroll
-            for (int n = 0; n < NT; ++n) {
-                uint32_t b[4];
-                moe_small_decode_r8_mul1(words[n], lane, b);
-                mma_m16n8k16<fp16>(sum[n][0], a, b[0], b[1]);
-                mma_m16n8k16<fp16>(sum[n][1], a, b[2], b[3]);
-            }
+            uint32_t b[4];
+            moe_small_decode_r8_mul1(w0, lane, b);
+            mma_m16n8k16<fp16>(sum[0][0], a, b[0], b[1]);
+            mma_m16n8k16<fp16>(sum[0][1], a, b[2], b[3]);
+            moe_small_decode_r8_mul1(w1, lane, b);
+            mma_m16n8k16<fp16>(sum[1][0], a, b[0], b[1]);
+            mma_m16n8k16<fp16>(sum[1][1], a, b[2], b[3]);
             if (s + 1 < 16) {
-                #pragma unroll
-                for (int n = 0; n < NT; ++n) words[n] = nxt[n];
+                w0 = n0;
+                w1 = n1;
             }
         }
     } else {
+        const size_t k_stride = static_cast<size_t>(cols) * step;
         #pragma unroll 1
         for (int k128 = k_first; k128 < k_last; ++k128) {
             const int slot = (k128 - k_first) & 1;
+            const int k0 = k128 * 8;
+            const uint32_t* t_ptr = trellis + (static_cast<size_t>(k0) * cols + first_col) * step + lane;
+            uint32_t w0 = __ldcs(t_ptr);
+            uint32_t w1 = __ldcs(t_ptr + step);
             if (warp_id == 0) moe_small_xform128(x + k128 * 128, suhg + k128 * 128, s_x[slot][0], lane);
             else if (warp_id == 1) moe_small_xform128(x + k128 * 128, suhu + k128 * 128, s_x[slot][1], lane);
             __syncthreads();
 
-            const int k0 = k128 * 8;
-            uint32_t words[NT];
-            #pragma unroll
-            for (int n = 0; n < NT; ++n) {
-                words[n] = __ldcs(trellis + (static_cast<size_t>(k0) * cols + first_col + n) * step + lane);
-            }
             #pragma unroll 1
             for (int j = 0; j < 8; ++j) {
-                uint32_t nxt[NT];
+                uint32_t n0, n1;
                 if (j + 1 < 8) {
-                    #pragma unroll
-                    for (int n = 0; n < NT; ++n) {
-                        nxt[n] = __ldcs(trellis + (static_cast<size_t>(k0 + j + 1) * cols + first_col + n) * step + lane);
-                    }
+                    n0 = __ldcs(t_ptr + static_cast<size_t>(j + 1) * k_stride);
+                    n1 = __ldcs(t_ptr + static_cast<size_t>(j + 1) * k_stride + step);
                 }
                 const auto* p = reinterpret_cast<const uint32_t*>(s_x[slot][is_up] + j * 16 + col);
                 uint32_t a[4] = {p[0], p[0], p[4], p[4]};
-                #pragma unroll
-                for (int n = 0; n < NT; ++n) {
-                    uint32_t b[4];
-                    moe_small_decode_r8_mul1(words[n], lane, b);
-                    mma_m16n8k16<fp16>(sum[n][0], a, b[0], b[1]);
-                    mma_m16n8k16<fp16>(sum[n][1], a, b[2], b[3]);
-                }
+                uint32_t b[4];
+                moe_small_decode_r8_mul1(w0, lane, b);
+                mma_m16n8k16<fp16>(sum[0][0], a, b[0], b[1]);
+                mma_m16n8k16<fp16>(sum[0][1], a, b[2], b[3]);
+                moe_small_decode_r8_mul1(w1, lane, b);
+                mma_m16n8k16<fp16>(sum[1][0], a, b[0], b[1]);
+                mma_m16n8k16<fp16>(sum[1][1], a, b[2], b[3]);
                 if (j + 1 < 8) {
-                    #pragma unroll
-                    for (int n = 0; n < NT; ++n) words[n] = nxt[n];
+                    w0 = n0;
+                    w1 = n1;
                 }
             }
         }
@@ -249,46 +357,48 @@ void moe_small_t1_gate_up_kernel(
     }
     __syncthreads();
 
-    __shared__ int s_is_last;
-    if (threadIdx.x == 0) {
-        s_is_last = (moe_small_atomic_inc_acq_rel(&counters[grp_idx]) + 1 == sp);
-    }
-    __syncthreads();
-
-    if (s_is_last && warp_id == 0) {
-        if (lane == 0) counters[grp_idx] = 0;
-        float vg[4] = {}, vu[4] = {};
-        for (int s = 0; s < sp; ++s) {
-            float4 pg = moe_small_ldcg_f4(grp_base + static_cast<size_t>(s) * 256 + lane * 4);
-            float4 pu = moe_small_ldcg_f4(grp_base + static_cast<size_t>(s) * 256 + 128 + lane * 4);
-            vg[0] += pg.x; vg[1] += pg.y; vg[2] += pg.z; vg[3] += pg.w;
-            vu[0] += pu.x; vu[1] += pu.y; vu[2] += pu.z; vu[3] += pu.w;
+    if (warp_id == 0) {
+        int is_last = 0;
+        if (lane == 0) {
+            is_last = (moe_small_atomic_inc_acq_rel(&counters[grp_idx]) + 1 == sp);
+            if (is_last) counters[grp_idx] = 0;
         }
-        exl3::had128(vg, lane);
-        exl3::had128(vu, lane);
-        const int out_col = g128 * 128 + lane * 4;
-        auto sg = *reinterpret_cast<const exl3::Pack<fp16>*>(svh_g[e] + out_col);
-        auto su = *reinterpret_cast<const exl3::Pack<fp16>*>(svh_u[e] + out_col);
-        auto sd = *reinterpret_cast<const exl3::Pack<fp16>*>(suh_d[e] + out_col);
-        float vd[4];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float g = vg[i] * __half2float(sg.v[i]);
-            float u = vu[i] * __half2float(su.v[i]);
-            fp16 a = __float2half((g / (1.0f + expf(-g))) * u);
-            vd[i] = __half2float(__hmul(a, sd.v[i]));
+        is_last = __shfl_sync(0xffffffffu, is_last, 0);
+        __syncwarp();
+        if (is_last) {
+            float vg[4] = {}, vu[4] = {};
+            for (int s = 0; s < sp; ++s) {
+                float4 pg = moe_small_ldcg_f4(grp_base + static_cast<size_t>(s) * 256 + lane * 4);
+                float4 pu = moe_small_ldcg_f4(grp_base + static_cast<size_t>(s) * 256 + 128 + lane * 4);
+                vg[0] += pg.x; vg[1] += pg.y; vg[2] += pg.z; vg[3] += pg.w;
+                vu[0] += pu.x; vu[1] += pu.y; vu[2] += pu.z; vu[3] += pu.w;
+            }
+            exl3::had128(vg, lane);
+            exl3::had128(vu, lane);
+            const int out_col = g128 * 128 + lane * 4;
+            auto sg = *reinterpret_cast<const exl3::Pack<fp16>*>(svh_g[e] + out_col);
+            auto su = *reinterpret_cast<const exl3::Pack<fp16>*>(svh_u[e] + out_col);
+            auto sd = *reinterpret_cast<const exl3::Pack<fp16>*>(suh_d[e] + out_col);
+            float vd[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float g = vg[i] * __half2float(sg.v[i]);
+                float u = vu[i] * __half2float(su.v[i]);
+                fp16 a = __float2half((g / (1.0f + expf(-g))) * u);
+                vd[i] = __half2float(__hmul(a, sd.v[i]));
+            }
+            exl3::had128(vd, lane);
+            exl3::Pack<fp16> res;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) res.v[i] = __float2half(vd[i]);
+            *reinterpret_cast<exl3::Pack<fp16>*>(x_rot_d + static_cast<size_t>(k_slot) * outputs + out_col) = res;
         }
-        exl3::had128(vd, lane);
-        exl3::Pack<fp16> res;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) res.v[i] = __float2half(vd[i]);
-        *reinterpret_cast<exl3::Pack<fp16>*>(x_rot_d + static_cast<size_t>(k_slot) * outputs + out_col) = res;
     }
 }
 
-// Kernel 2 (T=1): Fused Down projection (no global partial buffer) + output
-// Hadamard + svh + last-CTA exact deterministic k=0..K-1 weighted reduction.
-// Uses WK=2 to match the baseline 2-split K reduction order bit-for-bit at T=1.
+// Kernel 2 (T=1): Fused Down projection with 128-bit 4-K-tile cp.async
+// double-buffered trellis streaming + output Hadamard + svh + last-CTA exact
+// deterministic k=0..K-1 weighted reduction.
 // grid = (H / 128, K), block = 512 (WN=8, WK=2, NT=1).
 __global__ __launch_bounds__(512, 2)
 void moe_small_t1_down_kernel(
@@ -304,77 +414,92 @@ void moe_small_t1_down_kernel(
 ) {
     constexpr int WN = 8;
     constexpr int WK = 2;
-    constexpr int NT = 1;
     constexpr int step = 32;
 
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int wn = warp_id % WN;
-    const int wk = warp_id / WN;
+    const int wn = warp_id & 7;
+    const int wk = warp_id >> 3;
     const int col = (lane & 3) * 2;
     const int g128 = blockIdx.x;
     const int k_slot = blockIdx.y;
-    const int first_col = g128 * 8 + wn * NT;
+    const int first_col = g128 * 8 + wn;
     const int cols = outputs >> 4;
     const int e = topk_idx[k_slot];
     const uint32_t* trellis = tr_d[e];
 
+    // inputs is a positive multiple of 128, so k_tiles is a multiple of 8 and
+    // each half (WK=2) has n_iters = k_tiles / 2, always a multiple of 4.
     const int k_tiles = inputs >> 4;
     const int k_first = (k_tiles * wk) / WK;
     const int k_last = (k_tiles * (wk + 1)) / WK;
+    const int n_iters = k_last - k_first;
+    const int chunks = n_iters >> 2;
+
+    const size_t k_stride_u4 = static_cast<size_t>(cols) * (step / 4);
+    const uint4* base_u4 = reinterpret_cast<const uint4*>(
+        trellis + (static_cast<size_t>(k_first) * cols + first_col) * step);
+    const int dk_ld = lane >> 3;
+    const int q4_ld = lane & 7;
 
     alignas(16) __shared__ fp16 s_x[MOE_SMALL_MAX_I];
+    alignas(16) __shared__ uint32_t s_w[2][16][4][32];
+    float sum[2][4] = {};
+
+    if (chunks > 0) {
+        moe_small_cp_async_cg_16(
+            &s_w[0][warp_id][dk_ld][q4_ld * 4],
+            base_u4 + static_cast<size_t>(dk_ld) * k_stride_u4 + q4_ld);
+        moe_small_cp_async_commit();
+    }
+
     const fp16* xr = x_rot_d + static_cast<size_t>(k_slot) * inputs;
     for (int i = threadIdx.x * 4; i < inputs; i += blockDim.x * 4) {
         *reinterpret_cast<exl3::Pack<fp16>*>(s_x + i) = *reinterpret_cast<const exl3::Pack<fp16>*>(xr + i);
     }
     __syncthreads();
 
-    float sum[NT][2][4] = {};
-    if (k_first < k_last) {
-        uint32_t words[NT];
-        #pragma unroll
-        for (int n = 0; n < NT; ++n) {
-            words[n] = __ldcs(trellis + (static_cast<size_t>(k_first) * cols + first_col + n) * step + lane);
-        }
+    if (chunks > 0) {
         #pragma unroll 1
-        for (int k = k_first; k < k_last; ++k) {
-            uint32_t nxt[NT];
-            if (k + 1 < k_last) {
-                #pragma unroll
-                for (int n = 0; n < NT; ++n) {
-                    nxt[n] = __ldcs(trellis + (static_cast<size_t>(k + 1) * cols + first_col + n) * step + lane);
-                }
+        for (int c = 0; c < chunks; ++c) {
+            const int cur = c & 1;
+            const int nxt = cur ^ 1;
+            if (c + 1 < chunks) {
+                moe_small_cp_async_cg_16(
+                    &s_w[nxt][warp_id][dk_ld][q4_ld * 4],
+                    base_u4 + static_cast<size_t>((c + 1) * 4 + dk_ld) * k_stride_u4 + q4_ld);
+                moe_small_cp_async_commit();
+                moe_small_cp_async_wait<1>();
+            } else {
+                moe_small_cp_async_wait<0>();
             }
-            const auto* p = reinterpret_cast<const uint32_t*>(s_x + k * 16 + col);
-            uint32_t a[4] = {p[0], p[0], p[4], p[4]};
+            __syncwarp();
             #pragma unroll
-            for (int n = 0; n < NT; ++n) {
+            for (int d = 0; d < 4; ++d) {
+                const uint32_t w = s_w[cur][warp_id][d][lane];
+                const auto* p = reinterpret_cast<const uint32_t*>(s_x + (k_first + c * 4 + d) * 16 + col);
+                uint32_t a[4] = {p[0], p[0], p[4], p[4]};
                 uint32_t b[4];
-                moe_small_decode_r8_mul1(words[n], lane, b);
-                mma_m16n8k16<fp16>(sum[n][0], a, b[0], b[1]);
-                mma_m16n8k16<fp16>(sum[n][1], a, b[2], b[3]);
+                moe_small_decode_r8_mul1(w, lane, b);
+                mma_m16n8k16<fp16>(sum[0], a, b[0], b[1]);
+                mma_m16n8k16<fp16>(sum[1], a, b[2], b[3]);
             }
-            if (k + 1 < k_last) {
-                #pragma unroll
-                for (int n = 0; n < NT; ++n) words[n] = nxt[n];
-            }
+            // Ensure all lanes finish reading s_w[cur] before the next iteration
+            // issues cp.async into this slot.
+            __syncwarp();
         }
     }
 
     alignas(16) __shared__ float s_out[WK][128];
     if (lane < 4) {
-        float* dp = s_out[wk] + wn * NT * 16 + col;
-        #pragma unroll
-        for (int n = 0; n < NT; ++n) {
-            *reinterpret_cast<float2*>(dp + n * 16) = make_float2(sum[n][0][0], sum[n][0][1]);
-            *reinterpret_cast<float2*>(dp + n * 16 + 8) = make_float2(sum[n][1][0], sum[n][1][1]);
-        }
+        float* dp = s_out[wk] + wn * 16 + col;
+        *reinterpret_cast<float2*>(dp) = make_float2(sum[0][0], sum[0][1]);
+        *reinterpret_cast<float2*>(dp + 8) = make_float2(sum[1][0], sum[1][1]);
     }
     __syncthreads();
 
-    const int out_col = g128 * 128 + lane * 4;
     if (warp_id == 0) {
+        const int out_col = g128 * 128 + lane * 4;
         float v[4] = {};
         #pragma unroll
         for (int w = 0; w < WK; ++w) {
@@ -389,330 +514,348 @@ void moe_small_t1_down_kernel(
             v[2] * __half2float(sc.v[2]),
             v[3] * __half2float(sc.v[3])
         );
-    }
-    __syncthreads();
-
-    __shared__ int s_is_last;
-    if (threadIdx.x == 0) {
-        s_is_last = (moe_small_atomic_inc_acq_rel(&counters[g128]) + 1 == K);
-    }
-    __syncthreads();
-
-    if (s_is_last && warp_id == 0) {
-        if (lane == 0) counters[g128] = 0;
-        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        for (int ks = 0; ks < K; ++ks) {
-            float w = topk_w[ks];
-            float4 v = moe_small_ldcg_f4(down_out + static_cast<size_t>(ks) * outputs + out_col);
-            acc.x += w * v.x;
-            acc.y += w * v.y;
-            acc.z += w * v.z;
-            acc.w += w * v.w;
+        __syncwarp();
+        int is_last = 0;
+        if (lane == 0) {
+            is_last = (moe_small_atomic_inc_acq_rel(&counters[g128]) + 1 == K);
+            if (is_last) counters[g128] = 0;
         }
-        *reinterpret_cast<float4*>(out + out_col) = acc;
-    }
-}
-
-// ============================================================================
-// T = 2..5 Grouped Multi-Row Fused Routed Expert Path
-// ============================================================================
-
-// Single-CTA on-device grouping of M = T * K <= MOE_SMALL_MAX_M routed items
-// by expert ID. Splits any expert occurring more than MOE_SMALL_MAX_T times
-// into chunks of at most MOE_SMALL_MAX_T so group_items never overflows.
-__global__ void moe_small_group_kernel(
-    const int32_t* __restrict__ topk_idx,
-    int32_t* __restrict__ group_expert,
-    int32_t* __restrict__ group_count,
-    int32_t* __restrict__ group_items,
-    int32_t* __restrict__ num_groups,
-    int M
-) {
-    __shared__ int32_t s_exp[MOE_SMALL_MAX_M];
-    __shared__ int32_t s_occ[MOE_SMALL_MAX_M];
-    __shared__ int32_t s_head[MOE_SMALL_MAX_M];
-    const int tid = threadIdx.x;
-
-    if (tid < M) {
-        s_exp[tid] = topk_idx[tid];
-    }
-    __syncthreads();
-
-    int occ = 0;
-    int is_head = 0;
-    if (tid < M) {
-        const int e = s_exp[tid];
-        for (int j = 0; j < tid; ++j) {
-            if (s_exp[j] == e) ++occ;
-        }
-        is_head = ((occ % MOE_SMALL_MAX_T) == 0) ? 1 : 0;
-        s_occ[tid] = occ;
-        s_head[tid] = is_head;
-    }
-    __syncthreads();
-
-    if (tid < M && is_head) {
-        int g = 0;
-        for (int j = 0; j < tid; ++j) g += s_head[j];
-        const int e = s_exp[tid];
-        int cnt = 0;
-        for (int j = tid; j < M && cnt < MOE_SMALL_MAX_T; ++j) {
-            if (s_exp[j] == e && s_occ[j] >= occ && s_occ[j] < occ + MOE_SMALL_MAX_T) {
-                group_items[g * MOE_SMALL_MAX_T + cnt] = j;
-                ++cnt;
+        is_last = __shfl_sync(0xffffffffu, is_last, 0);
+        __syncwarp();
+        if (is_last) {
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int ks = 0; ks < K; ++ks) {
+                float w = topk_w[ks];
+                float4 val = moe_small_ldcg_f4(down_out + static_cast<size_t>(ks) * outputs + out_col);
+                acc.x += w * val.x;
+                acc.y += w * val.y;
+                acc.z += w * val.z;
+                acc.w += w * val.w;
             }
+            *reinterpret_cast<float4*>(out + out_col) = acc;
         }
-        group_expert[g] = e;
-        group_count[g] = cnt;
-    }
-    if (tid == 0) {
-        int total = 0;
-        for (int j = 0; j < M; ++j) total += s_head[j];
-        *num_groups = total;
     }
 }
 
-// Kernel 2 (T=2..5): Grouped multi-row paired Gate+Up split-K with inline
-// Hadamard and last-CTA fused SiLU*mul + Down input Hadamard epilogue.
-// grid = (MOE_I / 128, M, sp_gu), block = 256 (4 Gate warps + 4 Up warps, NT=2).
-__global__ __launch_bounds__(256, 3)
+// ============================================================================
+// T = 2..5 Grouped Multi-Row Fused Routed Expert Path (3-Kernel Pipeline)
+// ============================================================================
+
+// Kernel 1 (T=2..5): Inline grouped multi-row paired Gate+Up split-K with
+// 128-bit streaming trellis loads (NT=4, 128 threads, 8 blocks/SM = 1024 CTAs
+// per wave) and zero inter-CTA atomics.
+// grid = (MOE_I / 128, M, sp_gu), block = 128 (2 Gate warps + 2 Up warps, NT=4).
+template<bool FAST_2K>
+__global__ __launch_bounds__(128, 8)
 void moe_small_batch_gate_up_kernel(
     const fp16* __restrict__ x,
-    const int32_t* __restrict__ group_expert,
-    const int32_t* __restrict__ group_count,
-    const int32_t* __restrict__ group_items,
-    const int32_t* __restrict__ num_groups,
+    const int32_t* __restrict__ topk_idx,
     const uint32_t* const* __restrict__ tr_g,
     const fp16* const* __restrict__ suh_g,
-    const fp16* const* __restrict__ svh_g,
     const uint32_t* const* __restrict__ tr_u,
     const fp16* const* __restrict__ suh_u,
-    const fp16* const* __restrict__ svh_u,
-    const fp16* const* __restrict__ suh_d,
     float* __restrict__ partial,
-    fp16* __restrict__ x_rot_d,
-    int32_t* __restrict__ counters,
-    int K, int inputs, int outputs
+    int M, int K, int inputs, int outputs
 ) {
-    const int g = blockIdx.y;
-    if (g >= *num_groups) return;
-
-    constexpr int WN = 4;
-    constexpr int TOTAL_W = 2 * WN;
-    constexpr int NT = 2;
+    constexpr int WN = 2;
+    constexpr int TOTAL_W = 4;
+    constexpr int NT = 4;
     constexpr int step = 32;
 
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
+    const int g128 = blockIdx.x;
+    const int g = blockIdx.y;
+    const int sp_id = blockIdx.z;
+    const int sp = gridDim.z;
+
+    alignas(16) __shared__ union {
+        MoeSmallGroupSmem grp;
+        struct {
+            fp16 x[2][2][MOE_SMALL_MAX_T][128]; // 5 KiB
+            uint32_t w[4][128];                 // 2 KiB
+        } lp;
+    } smem;
+    __shared__ uint64_t s_items_pk;
+
+    int e = 0, cnt = 0, total_groups = 0;
+    {
+        uint64_t items_pk = 0ull;
+        if (!moe_small_inline_group(topk_idx, M, g, threadIdx.x, lane, smem.grp, e, cnt, items_pk, total_groups)) {
+            return;
+        }
+        if (threadIdx.x == 0) s_items_pk = items_pk;
+    }
+    __syncthreads();
+
     const int is_up = warp_id >= WN;
     const int wn = is_up ? (warp_id - WN) : warp_id;
     const int col = (lane & 3) * 2;
-    const int g128 = blockIdx.x;
     const int first_col = g128 * 8 + wn * NT;
     const int cols = outputs >> 4;
     const int n128 = outputs >> 7;
-    const int sp = gridDim.z;
-
-    const int e = group_expert[g];
-    const int cnt = group_count[g];
-    const int32_t* items = group_items + g * MOE_SMALL_MAX_T;
 
     const uint32_t* trellis = is_up ? tr_u[e] : tr_g[e];
     const fp16* suhg = suh_g[e];
     const fp16* suhu = suh_u[e];
 
     const int num_k128 = inputs >> 7;
-    const int k_first = (num_k128 * static_cast<int>(blockIdx.z)) / sp;
-    const int k_last = (num_k128 * static_cast<int>(blockIdx.z + 1)) / sp;
+    const int k_first = (num_k128 * sp_id) / sp;
+    const int k_last = (num_k128 * (sp_id + 1)) / sp;
 
-    alignas(16) __shared__ fp16 s_x[2][MOE_SMALL_MAX_T][128]; // [g/u][r][128]
     const int r_idx = min(lane >> 2, cnt - 1);
-
     float sum[NT][2][4] = {};
-    #pragma unroll 1
-    for (int k128 = k_first; k128 < k_last; ++k128) {
-        if (k128 > k_first) __syncthreads();
-        for (int idx = warp_id; idx < 2 * cnt; idx += TOTAL_W) {
-            const int p_up = idx >= cnt;
-            const int r = p_up ? (idx - cnt) : idx;
-            const int t = items[r] / K;
-            moe_small_xform128(x + static_cast<size_t>(t) * inputs + k128 * 128,
-                               (p_up ? suhu : suhg) + k128 * 128,
-                               s_x[p_up][r], lane);
+    const size_t k_stride_u4 = static_cast<size_t>(cols) * (step / 4);
+
+    if constexpr (FAST_2K) {
+        const int k0 = k_first * 8;
+        const uint4* base_u4 = reinterpret_cast<const uint4*>(
+            trellis + (static_cast<size_t>(k0) * cols + first_col) * step) + lane;
+
+        uint4 v = moe_small_ldcs_u4(base_u4);
+
+        const uint64_t pk = s_items_pk;
+        const int total_xf = 4 * cnt;
+        for (int idx = warp_id; idx < total_xf; idx += TOTAL_W) {
+            const int slot = idx & 1;
+            const int tmp = idx >> 1;
+            const int p_up = tmp >= cnt;
+            const int r = p_up ? (tmp - cnt) : tmp;
+            const int t = moe_small_unpack_item(pk, r) / K;
+            const int k128 = k_first + slot;
+            moe_small_xform128(
+                x + static_cast<size_t>(t) * inputs + k128 * 128,
+                (p_up ? suhu : suhg) + k128 * 128,
+                smem.lp.x[slot][p_up][r], lane);
         }
+        reinterpret_cast<uint4*>(smem.lp.w[warp_id])[lane] = v;
         __syncthreads();
 
-        const fp16* sx = s_x[is_up][r_idx];
-        const int k0 = k128 * 8;
-        uint32_t words[NT];
-        #pragma unroll
-        for (int n = 0; n < NT; ++n) {
-            words[n] = __ldcs(trellis + (static_cast<size_t>(k0) * cols + first_col + n) * step + lane);
-        }
         #pragma unroll 1
-        for (int j = 0; j < 8; ++j) {
-            uint32_t nxt[NT];
-            if (j + 1 < 8) {
-                #pragma unroll
-                for (int n = 0; n < NT; ++n) {
-                    nxt[n] = __ldcs(trellis + (static_cast<size_t>(k0 + j + 1) * cols + first_col + n) * step + lane);
-                }
-            }
-            const auto* p = reinterpret_cast<const uint32_t*>(sx + j * 16 + col);
+        for (int s = 0; s < 16; ++s) {
+            uint4 v_nxt;
+            if (s + 1 < 16) v_nxt = moe_small_ldcs_u4(base_u4 + static_cast<size_t>(s + 1) * k_stride_u4);
+            const auto* p = reinterpret_cast<const uint32_t*>(smem.lp.x[s >> 3][is_up][r_idx] + (s & 7) * 16 + col);
             uint32_t a[4] = {p[0], p[0], p[4], p[4]};
             #pragma unroll
             for (int n = 0; n < NT; ++n) {
                 uint32_t b[4];
-                moe_small_decode_r8_mul1(words[n], lane, b);
+                moe_small_decode_r8_mul1(smem.lp.w[warp_id][n * 32 + lane], lane, b);
                 mma_m16n8k16<fp16>(sum[n][0], a, b[0], b[1]);
                 mma_m16n8k16<fp16>(sum[n][1], a, b[2], b[3]);
             }
-            if (j + 1 < 8) {
+            if (s + 1 < 16) {
+                __syncwarp();
+                reinterpret_cast<uint4*>(smem.lp.w[warp_id])[lane] = v_nxt;
+                __syncwarp();
+            }
+        }
+    } else {
+        #pragma unroll 1
+        for (int k128 = k_first; k128 < k_last; ++k128) {
+            if (k128 > k_first) __syncthreads();
+            const int k0 = k128 * 8;
+            const uint4* base_u4 = reinterpret_cast<const uint4*>(
+                trellis + (static_cast<size_t>(k0) * cols + first_col) * step) + lane;
+            uint4 v = moe_small_ldcs_u4(base_u4);
+
+            const uint64_t pk = s_items_pk;
+            for (int idx = warp_id; idx < 2 * cnt; idx += TOTAL_W) {
+                const int p_up = idx >= cnt;
+                const int r = p_up ? (idx - cnt) : idx;
+                const int t = moe_small_unpack_item(pk, r) / K;
+                moe_small_xform128(
+                    x + static_cast<size_t>(t) * inputs + k128 * 128,
+                    (p_up ? suhu : suhg) + k128 * 128,
+                    smem.lp.x[0][p_up][r], lane);
+            }
+            reinterpret_cast<uint4*>(smem.lp.w[warp_id])[lane] = v;
+            __syncthreads();
+
+            const fp16* sx = smem.lp.x[0][is_up][r_idx];
+            #pragma unroll 1
+            for (int j = 0; j < 8; ++j) {
+                uint4 v_nxt;
+                if (j + 1 < 8) v_nxt = moe_small_ldcs_u4(base_u4 + static_cast<size_t>(j + 1) * k_stride_u4);
+                const auto* p = reinterpret_cast<const uint32_t*>(sx + j * 16 + col);
+                uint32_t a[4] = {p[0], p[0], p[4], p[4]};
                 #pragma unroll
-                for (int n = 0; n < NT; ++n) words[n] = nxt[n];
+                for (int n = 0; n < NT; ++n) {
+                    uint32_t b[4];
+                    moe_small_decode_r8_mul1(smem.lp.w[warp_id][n * 32 + lane], lane, b);
+                    mma_m16n8k16<fp16>(sum[n][0], a, b[0], b[1]);
+                    mma_m16n8k16<fp16>(sum[n][1], a, b[2], b[3]);
+                }
+                if (j + 1 < 8) {
+                    __syncwarp();
+                    reinterpret_cast<uint4*>(smem.lp.w[warp_id])[lane] = v_nxt;
+                    __syncwarp();
+                }
             }
         }
     }
 
     const int r_out = lane >> 2;
     if (r_out < cnt) {
-        const int m = items[r_out];
+        const int m = moe_small_unpack_item(s_items_pk, r_out);
         float* m_base = partial + (static_cast<size_t>(m) * n128 + g128) * sp * 256;
-        float* dst = m_base + (static_cast<size_t>(blockIdx.z) * 2 + is_up) * 128 + wn * NT * 16 + col;
+        float* dst = m_base + (static_cast<size_t>(sp_id) * 2 + is_up) * 128 + wn * NT * 16 + col;
         #pragma unroll
         for (int n = 0; n < NT; ++n) {
             *reinterpret_cast<float2*>(dst + n * 16) = make_float2(sum[n][0][0], sum[n][0][1]);
             *reinterpret_cast<float2*>(dst + n * 16 + 8) = make_float2(sum[n][1][0], sum[n][1][1]);
         }
     }
-    __syncthreads();
-
-    const int grp_idx = g * n128 + g128;
-    __shared__ int s_is_last;
-    if (threadIdx.x == 0) {
-        s_is_last = (moe_small_atomic_inc_acq_rel(&counters[grp_idx]) + 1 == sp);
-    }
-    __syncthreads();
-
-    if (s_is_last) {
-        if (threadIdx.x == 0) counters[grp_idx] = 0;
-        if (warp_id < cnt) {
-            const int m = items[warp_id];
-            const float* m_base = partial + (static_cast<size_t>(m) * n128 + g128) * sp * 256;
-            float vg[4] = {}, vu[4] = {};
-            for (int s = 0; s < sp; ++s) {
-                float4 pg = moe_small_ldcg_f4(m_base + static_cast<size_t>(s) * 256 + lane * 4);
-                float4 pu = moe_small_ldcg_f4(m_base + static_cast<size_t>(s) * 256 + 128 + lane * 4);
-                vg[0] += pg.x; vg[1] += pg.y; vg[2] += pg.z; vg[3] += pg.w;
-                vu[0] += pu.x; vu[1] += pu.y; vu[2] += pu.z; vu[3] += pu.w;
-            }
-            exl3::had128(vg, lane);
-            exl3::had128(vu, lane);
-            const int out_col = g128 * 128 + lane * 4;
-            auto sg = *reinterpret_cast<const exl3::Pack<fp16>*>(svh_g[e] + out_col);
-            auto su = *reinterpret_cast<const exl3::Pack<fp16>*>(svh_u[e] + out_col);
-            auto sd = *reinterpret_cast<const exl3::Pack<fp16>*>(suh_d[e] + out_col);
-            float vd[4];
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                float gv = vg[i] * __half2float(sg.v[i]);
-                float uv = vu[i] * __half2float(su.v[i]);
-                fp16 a = __float2half((gv / (1.0f + expf(-gv))) * uv);
-                vd[i] = __half2float(__hmul(a, sd.v[i]));
-            }
-            exl3::had128(vd, lane);
-            exl3::Pack<fp16> res;
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) res.v[i] = __float2half(vd[i]);
-            *reinterpret_cast<exl3::Pack<fp16>*>(x_rot_d + static_cast<size_t>(m) * outputs + out_col) = res;
-        }
-    }
 }
 
-// Kernel 3 (T=2..5): Grouped multi-row fused Down projection (no global partial).
-// grid = (H / 128, M), block = 256 (WN=4, WK=2, NT=2).
-__global__ __launch_bounds__(256, 4)
+// Kernel 2 (T=2..5): Counter-free ordered split-K reduction + output Hadamard +
+// svh + SiLU*mul + Down input Hadamard.
+// grid = (MOE_I / 128, M), block = 32.
+__global__ void moe_small_batch_gu_epilogue_kernel(
+    const float* __restrict__ partial,
+    const int32_t* __restrict__ topk_idx,
+    const fp16* const* __restrict__ svh_g,
+    const fp16* const* __restrict__ svh_u,
+    const fp16* const* __restrict__ suh_d,
+    fp16* __restrict__ x_rot_d,
+    int outputs, int sp
+) {
+    const int g128 = blockIdx.x;
+    const int m = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int n128 = outputs >> 7;
+    const int e = topk_idx[m];
+    const float* m_base = partial + (static_cast<size_t>(m) * n128 + g128) * sp * 256;
+
+    float vg[4] = {}, vu[4] = {};
+    for (int s = 0; s < sp; ++s) {
+        float4 pg = *reinterpret_cast<const float4*>(m_base + static_cast<size_t>(s) * 256 + lane * 4);
+        float4 pu = *reinterpret_cast<const float4*>(m_base + static_cast<size_t>(s) * 256 + 128 + lane * 4);
+        vg[0] += pg.x; vg[1] += pg.y; vg[2] += pg.z; vg[3] += pg.w;
+        vu[0] += pu.x; vu[1] += pu.y; vu[2] += pu.z; vu[3] += pu.w;
+    }
+    exl3::had128(vg, lane);
+    exl3::had128(vu, lane);
+
+    const int out_col = g128 * 128 + lane * 4;
+    auto sg = *reinterpret_cast<const exl3::Pack<fp16>*>(svh_g[e] + out_col);
+    auto su = *reinterpret_cast<const exl3::Pack<fp16>*>(svh_u[e] + out_col);
+    auto sd = *reinterpret_cast<const exl3::Pack<fp16>*>(suh_d[e] + out_col);
+    float vd[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float gv = vg[i] * __half2float(sg.v[i]);
+        float uv = vu[i] * __half2float(su.v[i]);
+        fp16 a = __float2half((gv / (1.0f + expf(-gv))) * uv);
+        vd[i] = __half2float(__hmul(a, sd.v[i]));
+    }
+    exl3::had128(vd, lane);
+    exl3::Pack<fp16> res;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) res.v[i] = __float2half(vd[i]);
+    *reinterpret_cast<exl3::Pack<fp16>*>(x_rot_d + static_cast<size_t>(m) * outputs + out_col) = res;
+}
+
+// Kernel 3 (T=2..5): Inline grouped multi-row fused Down projection with
+// 128-bit streaming trellis loads (NT=4, 128 threads, 8 blocks/SM) and
+// last-CTA exact deterministic k=0..K-1 weighted reduction.
+// grid = (H / 128, M), block = 128 (WN=2, WK=2, NT=4).
+__global__ __launch_bounds__(128, 8)
 void moe_small_batch_down_kernel(
     const fp16* __restrict__ x_rot_d,
-    const int32_t* __restrict__ group_expert,
-    const int32_t* __restrict__ group_count,
-    const int32_t* __restrict__ group_items,
-    const int32_t* __restrict__ num_groups,
+    const int32_t* __restrict__ topk_idx,
+    const float* __restrict__ topk_w,
     const uint32_t* const* __restrict__ tr_d,
     const fp16* const* __restrict__ svh_d,
     float* __restrict__ down_out,
-    int inputs, int outputs
+    float* __restrict__ out,
+    int32_t* __restrict__ counters,
+    int T, int K, int inputs, int outputs
 ) {
-    const int g = blockIdx.y;
-    if (g >= *num_groups) return;
-
-    constexpr int WN = 4;
+    constexpr int WN = 2;
     constexpr int WK = 2;
-    constexpr int NT = 2;
+    constexpr int NT = 4;
     constexpr int step = 32;
 
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int wn = warp_id % WN;
-    const int wk = warp_id / WN;
+    const int g = blockIdx.y;
+    const int M = T * K;
+
+    alignas(16) __shared__ union {
+        MoeSmallGroupSmem grp;
+        struct {
+            fp16 x[MOE_SMALL_MAX_T][MOE_SMALL_MAX_I]; // 5 KiB
+            uint32_t w[4][128];                       // 2 KiB
+        } lp;
+        float out[WK][MOE_SMALL_MAX_T][128];          // 5 KiB
+    } smem;
+    __shared__ uint64_t s_items_pk;
+
+    int e = 0, cnt = 0, total_groups = 0;
+    {
+        uint64_t items_pk = 0ull;
+        if (!moe_small_inline_group(topk_idx, M, g, threadIdx.x, lane, smem.grp, e, cnt, items_pk, total_groups)) {
+            return;
+        }
+        if (threadIdx.x == 0) s_items_pk = items_pk;
+    }
+    __syncthreads();
+
+    const int wn = warp_id & 1;
+    const int wk = warp_id >> 1;
     const int col = (lane & 3) * 2;
     const int g128 = blockIdx.x;
     const int first_col = g128 * 8 + wn * NT;
     const int cols = outputs >> 4;
-
-    const int e = group_expert[g];
-    const int cnt = group_count[g];
-    const int32_t* items = group_items + g * MOE_SMALL_MAX_T;
     const uint32_t* trellis = tr_d[e];
 
     const int k_tiles = inputs >> 4;
     const int k_first = (k_tiles * wk) / WK;
     const int k_last = (k_tiles * (wk + 1)) / WK;
+    const int n_iters = k_last - k_first;
 
-    alignas(16) __shared__ union {
-        fp16 x[MOE_SMALL_MAX_T][MOE_SMALL_MAX_I];
-        float out[WK][MOE_SMALL_MAX_T][128];
-    } smem;
+    const size_t k_stride_u4 = static_cast<size_t>(cols) * (step / 4);
+    const uint4* base_u4 = reinterpret_cast<const uint4*>(
+        trellis + (static_cast<size_t>(k_first) * cols + first_col) * step) + lane;
 
-    for (int r = 0; r < cnt; ++r) {
-        const fp16* src = x_rot_d + static_cast<size_t>(items[r]) * inputs;
-        for (int i = threadIdx.x * 4; i < inputs; i += blockDim.x * 4) {
-            *reinterpret_cast<exl3::Pack<fp16>*>(smem.x[r] + i) = *reinterpret_cast<const exl3::Pack<fp16>*>(src + i);
+    uint4 v;
+    if (n_iters > 0) v = moe_small_ldcs_u4(base_u4);
+
+    {
+        const uint64_t pk = s_items_pk;
+        for (int r = 0; r < cnt; ++r) {
+            const fp16* src = x_rot_d + static_cast<size_t>(moe_small_unpack_item(pk, r)) * inputs;
+            for (int i = threadIdx.x * 4; i < inputs; i += blockDim.x * 4) {
+                *reinterpret_cast<exl3::Pack<fp16>*>(smem.lp.x[r] + i) = *reinterpret_cast<const exl3::Pack<fp16>*>(src + i);
+            }
         }
     }
+    if (n_iters > 0) reinterpret_cast<uint4*>(smem.lp.w[warp_id])[lane] = v;
     __syncthreads();
 
     const int r_idx = min(lane >> 2, cnt - 1);
-    const fp16* sx = smem.x[r_idx];
-
+    const fp16* sx = smem.lp.x[r_idx];
     float sum[NT][2][4] = {};
-    if (k_first < k_last) {
-        uint32_t words[NT];
-        #pragma unroll
-        for (int n = 0; n < NT; ++n) {
-            words[n] = __ldcs(trellis + (static_cast<size_t>(k_first) * cols + first_col + n) * step + lane);
-        }
+
+    if (n_iters > 0) {
         #pragma unroll 1
-        for (int k = k_first; k < k_last; ++k) {
-            uint32_t nxt[NT];
-            if (k + 1 < k_last) {
-                #pragma unroll
-                for (int n = 0; n < NT; ++n) {
-                    nxt[n] = __ldcs(trellis + (static_cast<size_t>(k + 1) * cols + first_col + n) * step + lane);
-                }
-            }
-            const auto* p = reinterpret_cast<const uint32_t*>(sx + k * 16 + col);
+        for (int i = 0; i < n_iters; ++i) {
+            uint4 v_nxt;
+            if (i + 1 < n_iters) v_nxt = moe_small_ldcs_u4(base_u4 + static_cast<size_t>(i + 1) * k_stride_u4);
+            const auto* p = reinterpret_cast<const uint32_t*>(sx + (k_first + i) * 16 + col);
             uint32_t a[4] = {p[0], p[0], p[4], p[4]};
             #pragma unroll
             for (int n = 0; n < NT; ++n) {
                 uint32_t b[4];
-                moe_small_decode_r8_mul1(words[n], lane, b);
+                moe_small_decode_r8_mul1(smem.lp.w[warp_id][n * 32 + lane], lane, b);
                 mma_m16n8k16<fp16>(sum[n][0], a, b[0], b[1]);
                 mma_m16n8k16<fp16>(sum[n][1], a, b[2], b[3]);
             }
-            if (k + 1 < k_last) {
-                #pragma unroll
-                for (int n = 0; n < NT; ++n) words[n] = nxt[n];
+            if (i + 1 < n_iters) {
+                __syncwarp();
+                reinterpret_cast<uint4*>(smem.lp.w[warp_id])[lane] = v_nxt;
+                __syncwarp();
             }
         }
     }
@@ -730,45 +873,47 @@ void moe_small_batch_down_kernel(
     __syncthreads();
 
     const int out_col = g128 * 128 + lane * 4;
-    if (warp_id < cnt) {
+    const uint64_t pk_out = s_items_pk;
+    for (int r = warp_id; r < cnt; r += 4) {
         const auto sc = *reinterpret_cast<const exl3::Pack<fp16>*>(svh_d[e] + out_col);
-        float v[4] = {};
+        float v4[4] = {};
         #pragma unroll
         for (int w = 0; w < WK; ++w) {
-            float4 p = *reinterpret_cast<const float4*>(smem.out[w][warp_id] + lane * 4);
-            v[0] += p.x; v[1] += p.y; v[2] += p.z; v[3] += p.w;
+            float4 p = *reinterpret_cast<const float4*>(smem.out[w][r] + lane * 4);
+            v4[0] += p.x; v4[1] += p.y; v4[2] += p.z; v4[3] += p.w;
         }
-        exl3::had128(v, lane);
-        *reinterpret_cast<float4*>(down_out + static_cast<size_t>(items[warp_id]) * outputs + out_col) = make_float4(
-            v[0] * __half2float(sc.v[0]),
-            v[1] * __half2float(sc.v[1]),
-            v[2] * __half2float(sc.v[2]),
-            v[3] * __half2float(sc.v[3])
+        exl3::had128(v4, lane);
+        *reinterpret_cast<float4*>(down_out + static_cast<size_t>(moe_small_unpack_item(pk_out, r)) * outputs + out_col) = make_float4(
+            v4[0] * __half2float(sc.v[0]),
+            v4[1] * __half2float(sc.v[1]),
+            v4[2] * __half2float(sc.v[2]),
+            v4[3] * __half2float(sc.v[3])
         );
     }
-}
+    __syncthreads();
 
-// Kernel 4 (T=2..5): Vectorized exact deterministic k=0..K-1 weighted reduction.
-__global__ void moe_small_weighted_reduce_kernel(
-    const float* __restrict__ down_out,
-    const float* __restrict__ topk_w,
-    float* __restrict__ out,
-    int K, int H
-) {
-    const int col = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
-    const int t = blockIdx.y;
-    if (col >= H) return;
-    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    const float* wt = topk_w + static_cast<size_t>(t) * K;
-    for (int k = 0; k < K; ++k) {
-        float w = wt[k];
-        float4 v = *reinterpret_cast<const float4*>(down_out + (static_cast<size_t>(t) * K + k) * H + col);
-        acc.x += w * v.x;
-        acc.y += w * v.y;
-        acc.z += w * v.z;
-        acc.w += w * v.w;
+    __shared__ int s_is_last;
+    if (threadIdx.x == 0) {
+        s_is_last = (moe_small_atomic_inc_acq_rel(&counters[g128]) + 1 == total_groups);
+        if (s_is_last) counters[g128] = 0;
     }
-    *reinterpret_cast<float4*>(out + static_cast<size_t>(t) * H + col) = acc;
+    __syncthreads();
+
+    if (s_is_last) {
+        for (int t = warp_id; t < T; t += 4) {
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const float* wt = topk_w + static_cast<size_t>(t) * K;
+            for (int k = 0; k < K; ++k) {
+                float w = wt[k];
+                float4 val = moe_small_ldcg_f4(down_out + (static_cast<size_t>(t) * K + k) * outputs + out_col);
+                acc.x += w * val.x;
+                acc.y += w * val.y;
+                acc.z += w * val.z;
+                acc.w += w * val.w;
+            }
+            *reinterpret_cast<float4*>(out + static_cast<size_t>(t) * outputs + out_col) = acc;
+        }
+    }
 }
 
 inline bool launch_moe_small_routed_experts(
@@ -804,8 +949,10 @@ inline bool launch_moe_small_routed_experts(
     const int n128_i = MOE_I >> 7;
     const int n128_h = H >> 7;
 
-    if (scratch.gu_counters.bytes < static_cast<size_t>(M) * n128_i * sizeof(int32_t) ||
-        scratch.down_counters.bytes < static_cast<size_t>(n128_h) * sizeof(int32_t)) {
+    if (scratch.down_counters.bytes < static_cast<size_t>(n128_h) * sizeof(int32_t)) {
+        return false;
+    }
+    if (T == 1 && scratch.gu_counters.bytes < static_cast<size_t>(K) * n128_i * sizeof(int32_t)) {
         return false;
     }
 
@@ -838,43 +985,33 @@ inline bool launch_moe_small_routed_experts(
         return true;
     }
 
-    const int grp_threads = ((M + 31) / 32) * 32;
-    moe_small_group_kernel<<<1, grp_threads, 0, stream>>>(
-        topk_idx,
-        scratch.group_expert.as<int32_t>(),
-        scratch.group_count.as<int32_t>(),
-        scratch.group_items.as<int32_t>(),
-        scratch.num_groups.as<int32_t>(),
-        M);
-    check_cuda(cudaGetLastError(), "moe_small_group_kernel");
-
-    moe_small_batch_gate_up_kernel<<<dim3(n128_i, M, sp_gu), 256, 0, stream>>>(
-        x,
-        scratch.group_expert.as<int32_t>(),
-        scratch.group_count.as<int32_t>(),
-        scratch.group_items.as<int32_t>(),
-        scratch.num_groups.as<int32_t>(),
-        gate_ptrs.trellis.as<const uint32_t*>(), gate_ptrs.suh.as<const fp16*>(), gate_ptrs.svh.as<const fp16*>(),
-        up_ptrs.trellis.as<const uint32_t*>(), up_ptrs.suh.as<const fp16*>(), up_ptrs.svh.as<const fp16*>(),
-        down_ptrs.suh.as<const fp16*>(),
-        partial_buf, x_rot_d, scratch.gu_counters.as<int32_t>(),
-        K, H, MOE_I);
+    if (num_k128 == 2 * sp_gu) {
+        moe_small_batch_gate_up_kernel<true><<<dim3(n128_i, M, sp_gu), 128, 0, stream>>>(
+            x, topk_idx,
+            gate_ptrs.trellis.as<const uint32_t*>(), gate_ptrs.suh.as<const fp16*>(),
+            up_ptrs.trellis.as<const uint32_t*>(), up_ptrs.suh.as<const fp16*>(),
+            partial_buf, M, K, H, MOE_I);
+    } else {
+        moe_small_batch_gate_up_kernel<false><<<dim3(n128_i, M, sp_gu), 128, 0, stream>>>(
+            x, topk_idx,
+            gate_ptrs.trellis.as<const uint32_t*>(), gate_ptrs.suh.as<const fp16*>(),
+            up_ptrs.trellis.as<const uint32_t*>(), up_ptrs.suh.as<const fp16*>(),
+            partial_buf, M, K, H, MOE_I);
+    }
     check_cuda(cudaGetLastError(), "moe_small_batch_gate_up_kernel");
 
-    moe_small_batch_down_kernel<<<dim3(n128_h, M), 256, 0, stream>>>(
-        x_rot_d,
-        scratch.group_expert.as<int32_t>(),
-        scratch.group_count.as<int32_t>(),
-        scratch.group_items.as<int32_t>(),
-        scratch.num_groups.as<int32_t>(),
-        down_ptrs.trellis.as<const uint32_t*>(), down_ptrs.svh.as<const fp16*>(),
-        down_out,
-        MOE_I, H);
-    check_cuda(cudaGetLastError(), "moe_small_batch_down_kernel");
+    moe_small_batch_gu_epilogue_kernel<<<dim3(n128_i, M), 32, 0, stream>>>(
+        partial_buf, topk_idx,
+        gate_ptrs.svh.as<const fp16*>(), up_ptrs.svh.as<const fp16*>(),
+        down_ptrs.suh.as<const fp16*>(), x_rot_d, MOE_I, sp_gu);
+    check_cuda(cudaGetLastError(), "moe_small_batch_gu_epilogue_kernel");
 
-    moe_small_weighted_reduce_kernel<<<dim3((H / 4 + 31) / 32, T), 32, 0, stream>>>(
-        down_out, topk_w, out, K, H);
-    check_cuda(cudaGetLastError(), "moe_small_weighted_reduce_kernel");
+    moe_small_batch_down_kernel<<<dim3(n128_h, M), 128, 0, stream>>>(
+        x_rot_d, topk_idx, topk_w,
+        down_ptrs.trellis.as<const uint32_t*>(), down_ptrs.svh.as<const fp16*>(),
+        down_out, out, scratch.down_counters.as<int32_t>(),
+        T, K, MOE_I, H);
+    check_cuda(cudaGetLastError(), "moe_small_batch_down_kernel");
     return true;
 }
 
