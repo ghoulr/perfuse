@@ -462,6 +462,9 @@ int32_t perfuse_torch_create(const PerfuseModelConfig* cfg, uint64_t* out_handle
         if (cfg == nullptr || out_handle == nullptr) {
             throw std::runtime_error("null argument to perfuse_torch_create");
         }
+        if (cfg->use_fp8 != 0) {
+            throw std::runtime_error("--fp8 is only supported by --backend cuda");
+        }
         auto state = std::make_unique<Qwen3PagedModelState>();
         state->cfg = *cfg;
         if (cfg->use_cuda) {

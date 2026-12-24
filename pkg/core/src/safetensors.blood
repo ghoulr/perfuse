@@ -106,7 +106,7 @@ priv fn parse_tensor_entry(move name: str, obj: std.json.Cursor, payload_len: u6
     TensorEntry { name, dtype, shape, data_start, data_end }
 }
 
-pub fn load_config_json(path: str, max_seq_len: u32, use_cuda: bool) -> ModelMeta needs { std.sys.Fs } fails { EngineError } {
+pub fn load_config_json(path: str, max_seq_len: u32, use_cuda: bool, use_fp8: bool = false) -> ModelMeta needs { std.sys.Fs } fails { EngineError } {
     let text = try {
         std.sys.Fs.read_text(path)?
     } catch {
@@ -153,7 +153,8 @@ pub fn load_config_json(path: str, max_seq_len: u32, use_cuda: bool) -> ModelMet
             rope_theta,
             tie_word_embeddings: if tie_emb { 1u8 } else { 0u8 },
             use_cuda: if use_cuda { 1u8 } else { 0u8 },
-            _pad: 0u16,
+            use_fp8: if use_fp8 { 1u8 } else { 0u8 },
+            _pad: 0u8,
         }
         ModelMeta { config: cfg, eos_token_ids, bos_token_id }
     } catch {

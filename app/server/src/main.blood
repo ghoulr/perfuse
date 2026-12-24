@@ -17,6 +17,7 @@ priv struct ServerArgs {
     max_num_seqs: u32
     max_batched_tokens: u32
     use_cuda: bool
+    use_fp8: bool
     backend: BackendKind
 }
 
@@ -40,6 +41,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let max_num_seqs = 32u32
     let max_batched_tokens = 512u32
     let use_cuda = true
+    let use_fp8 = false
     let backend_opt: Option<BackendKind> = .None
 
     let i = 0u64
@@ -112,6 +114,9 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         } else if arg == "--cpu" {
             use_cuda = false
             i = i + 1u64
+        } else if arg == "--fp8" {
+            use_fp8 = true
+            i = i + 1u64
         } else {
             fail core.EngineError.InvalidConfig { msg: "unknown argument: $arg" }
         }
@@ -129,7 +134,10 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         }
         .None => if use_cuda { BackendKind.Cuda } else { BackendKind.Torch }
     }
-    ServerArgs { model_dir, model_id, host_any, port, max_seq_len, max_queue, num_kv_blocks, max_num_seqs, max_batched_tokens, use_cuda, backend }
+    if use_fp8 && (!use_cuda || backend != .Cuda) {
+        fail core.EngineError.InvalidConfig { msg: "--fp8 requires --backend cuda on GPU" }
+    }
+    ServerArgs { model_dir, model_id, host_any, port, max_seq_len, max_queue, num_kv_blocks, max_num_seqs, max_batched_tokens, use_cuda, use_fp8, backend }
 }
 
 priv fn run_server(
@@ -152,11 +160,11 @@ priv fn run_server(
         let tok_ms = (std.perf.now_ns() - t0) / 1000000u64
 
         let t1 = std.perf.now_ns()
-        let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda, cfg.num_kv_blocks, 16u32)?
+        let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda, cfg.num_kv_blocks, 16u32, cfg.use_fp8)?
         let model_ms = (std.perf.now_ns() - t1) / 1000000u64
         let bname = if cfg.backend == .Cuda { "cuda" } else { "torch" }
 
-        std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=$bname, cuda=${cfg.use_cuda}, kv_blocks=${cfg.num_kv_blocks}x16)")
+        std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=$bname, cuda=${cfg.use_cuda}, fp8=${cfg.use_fp8}, kv_blocks=${cfg.num_kv_blocks}x16)")
         (move model, tok)
     } catch {
         e => {

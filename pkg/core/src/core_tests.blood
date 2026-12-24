@@ -44,7 +44,8 @@ test "generate stops at eos with linear cleanup" {
             rope_theta: 1000000.0f32,
             tie_word_embeddings: 1u8,
             use_cuda: 0u8,
-            _pad: 0u16,
+            use_fp8: 0u8,
+            _pad: 0u8,
         }
         let handle = ModelRunner.init_model(cfg)?
         let model = LoadedModel {
@@ -81,7 +82,8 @@ test "generate stops cleanly at max_seq_len without error" {
             rope_theta: 1000000.0f32,
             tie_word_embeddings: 1u8,
             use_cuda: 0u8,
-            _pad: 0u16,
+            use_fp8: 0u8,
+            _pad: 0u8,
         }
         let handle = ModelRunner.init_model(cfg)?
         let model = LoadedModel {

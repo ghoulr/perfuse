@@ -20,7 +20,8 @@ typedef struct PerfuseCudaModelConfig {
     float rope_theta;
     uint8_t tie_word_embeddings;
     uint8_t use_cuda;
-    uint16_t _pad;
+    uint8_t use_fp8;
+    uint8_t _pad;
 } PerfuseCudaModelConfig;
 
 typedef struct PerfuseCudaSamplingParams {

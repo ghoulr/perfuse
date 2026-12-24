@@ -72,6 +72,7 @@ pub fn LoadedModel.from_dir(
     use_cuda: bool,
     num_kv_blocks: u32 = 256u32,
     block_size: u32 = 16u32,
+    use_fp8: bool = false,
 ) -> LoadedModel needs { std.sys.Fs, ModelRunner } fails { EngineError } {
     if num_kv_blocks == 0u32 || block_size == 0u32 {
         fail EngineError.InvalidConfig { msg: "num_kv_blocks and block_size must be > 0" }
@@ -80,7 +81,7 @@ pub fn LoadedModel.from_dir(
     let gen_config_path = std.path.join(model_dir, "generation_config.json")
     let weights_path = std.path.join(model_dir, "model.safetensors")
 
-    let meta = load_config_json(config_path, max_seq_len, use_cuda)?
+    let meta = load_config_json(config_path, max_seq_len, use_cuda, use_fp8)?
     merge_generation_config(gen_config_path, mut meta)?
     let handle = ModelRunner.init_model(meta.config)?
     errdefer ModelRunner.destroy_model(handle)

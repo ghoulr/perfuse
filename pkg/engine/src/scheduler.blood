@@ -175,6 +175,19 @@ priv fn filter_cancelled(
     mut alloc: kv.BlockAllocator,
     model: core.LoadedModel,
 ) needs { core.ModelRunner } {
+    if queue.is_empty() {
+        return
+    }
+    let any_cancelled = false
+    for i in 0u64..queue.len() {
+        if is_cancelled(queue[i].cancel) {
+            any_cancelled = true
+            break
+        }
+    }
+    if !any_cancelled {
+        return
+    }
     let old = std.mem.replace(mut queue, Vec.new_linear<SeqState>())
     let kept = Vec.new_linear<SeqState>()
     std.Vec.drain_with(move old, { move s =>
@@ -340,44 +353,46 @@ pub fn step_once(
     prepend_waiting(mut waiting, move preempted, mut alloc, model)
 
     // 2. Admit waiting sequences (Chunked Prefill) up to max_num_seqs & remaining token budget.
-    let old_wait = std.mem.replace(mut waiting, Vec.new_linear<SeqState>())
-    let remain_wait = Vec.new_linear<SeqState>()
-    let admit_blocked = false
-    std.Vec.drain_with(move old_wait, { move s =>
-        if admit_blocked {
-            remain_wait.push_linear(move s)
-            return
-        }
-        let prompt_len = s.all_tokens.len()
-        if prompt_len == 0u64 || prompt_len > effective_max_seq {
-            seq_fail_and_drop(move s, "prompt length $prompt_len exceeds capacity $effective_max_seq", mut alloc, model)
-            any_sent = true
-            return
-        }
-        if s.max_new_tokens == 0u32 {
-            seq_done_and_drop(move s, .Length, mut alloc, model)
-            any_sent = true
-            return
-        }
-        let active_count = scheduled.len() + running.len()
-        if active_count >= cfg.max_num_seqs.to_u64() || token_budget == 0u64 {
-            admit_blocked = true
-            remain_wait.push_linear(move s)
-            return
-        }
-        let take = std.num.min(prompt_len, token_budget)
-        if alloc_blocks_for_seq(mut s, take, mut alloc) {
-            s.step_tokens = take.to_u32()
-            s.needs_sample = (take == prompt_len)
-            token_budget = token_budget - take
-            scheduled.push_linear(move s)
-        } else {
-            admit_blocked = true
-            remain_wait.push_linear(move s)
-        }
-    })
-    let empty_w = std.mem.replace(mut waiting, move remain_wait)
-    std.Vec.drain_with(move empty_w, { move s => seq_drop(move s, mut alloc, model) })
+    if !waiting.is_empty() {
+        let old_wait = std.mem.replace(mut waiting, Vec.new_linear<SeqState>())
+        let remain_wait = Vec.new_linear<SeqState>()
+        let admit_blocked = false
+        std.Vec.drain_with(move old_wait, { move s =>
+            if admit_blocked {
+                remain_wait.push_linear(move s)
+                return
+            }
+            let prompt_len = s.all_tokens.len()
+            if prompt_len == 0u64 || prompt_len > effective_max_seq {
+                seq_fail_and_drop(move s, "prompt length $prompt_len exceeds capacity $effective_max_seq", mut alloc, model)
+                any_sent = true
+                return
+            }
+            if s.max_new_tokens == 0u32 {
+                seq_done_and_drop(move s, .Length, mut alloc, model)
+                any_sent = true
+                return
+            }
+            let active_count = scheduled.len() + running.len()
+            if active_count >= cfg.max_num_seqs.to_u64() || token_budget == 0u64 {
+                admit_blocked = true
+                remain_wait.push_linear(move s)
+                return
+            }
+            let take = std.num.min(prompt_len, token_budget)
+            if alloc_blocks_for_seq(mut s, take, mut alloc) {
+                s.step_tokens = take.to_u32()
+                s.needs_sample = (take == prompt_len)
+                token_budget = token_budget - take
+                scheduled.push_linear(move s)
+            } else {
+                admit_blocked = true
+                remain_wait.push_linear(move s)
+            }
+        })
+        let empty_w = std.mem.replace(mut waiting, move remain_wait)
+        std.Vec.drain_with(move empty_w, { move s => seq_drop(move s, mut alloc, model) })
+    }
 
     if scheduled.is_empty() {
         std.Vec.drain_with(move scheduled, { move s => seq_drop(move s, mut alloc, model) })

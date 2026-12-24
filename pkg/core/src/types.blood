@@ -49,7 +49,8 @@ pub struct ModelConfig {
     pub rope_theta: f32
     pub tie_word_embeddings: u8
     pub use_cuda: u8
-    pub _pad: u16
+    pub use_fp8: u8 = 0u8
+    pub _pad: u8 = 0u8
 }
 
 @repr(C) @derive(Copy)

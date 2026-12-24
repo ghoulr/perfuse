@@ -18,6 +18,7 @@ priv struct CliArgs {
     max_new_tokens: u32
     max_seq_len: u32
     use_cuda: bool
+    use_fp8: bool
     backend: BackendKind
 }
 
@@ -68,6 +69,7 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
     let max_new_tokens = 128u32
     let max_seq_len = 2048u32
     let use_cuda = true
+    let use_fp8 = false
     let backend_opt: Option<BackendKind> = .None
 
     let i = 0u64
@@ -113,6 +115,9 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
         } else if arg == "--cpu" {
             use_cuda = false
             i = i + 1u64
+        } else if arg == "--fp8" {
+            use_fp8 = true
+            i = i + 1u64
         } else {
             fail core.EngineError.InvalidConfig { msg: "unknown argument: $arg" }
         }
@@ -141,7 +146,10 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
         }
         .None => if use_cuda { BackendKind.Cuda } else { BackendKind.Torch }
     }
-    CliArgs { model_dir, mode, max_new_tokens, max_seq_len, use_cuda, backend }
+    if use_fp8 && (!use_cuda || backend != .Cuda) {
+        fail core.EngineError.InvalidConfig { msg: "--fp8 requires --backend cuda on GPU" }
+    }
+    CliArgs { model_dir, mode, max_new_tokens, max_seq_len, use_cuda, use_fp8, backend }
 }
 
 priv fn format_ids(ids: [u32]) -> str {
@@ -279,11 +287,11 @@ priv fn run_cli(cfg: CliArgs) needs { std.sys.Fs, std.sys.Stdio, core.ModelRunne
 
             let t1 = std.perf.now_ns()
             let num_blocks = ((cfg.max_seq_len.to_u64() + 15u64) / 16u64).to_u32()
-            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda, num_blocks, 16u32)?
+            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda, num_blocks, 16u32, cfg.use_fp8)?
             defer core.LoadedModel.close(move model)
             let model_ms = (std.perf.now_ns() - t1) / 1000000u64
             let bname = if cfg.backend == .Cuda { "cuda" } else { "torch" }
-            std.sys.Stdio.eprintln("perfuse: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=$bname, cuda=${cfg.use_cuda})")
+            std.sys.Stdio.eprintln("perfuse: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=$bname, cuda=${cfg.use_cuda}, fp8=${cfg.use_fp8})")
 
             let formatted = if raw {
                 text.clone()
@@ -297,11 +305,11 @@ priv fn run_cli(cfg: CliArgs) needs { std.sys.Fs, std.sys.Stdio, core.ModelRunne
         .TokenIds { ids } => {
             let t0 = std.perf.now_ns()
             let num_blocks = ((cfg.max_seq_len.to_u64() + 15u64) / 16u64).to_u32()
-            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda, num_blocks, 16u32)?
+            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda, num_blocks, 16u32, cfg.use_fp8)?
             defer core.LoadedModel.close(move model)
             let model_ms = (std.perf.now_ns() - t0) / 1000000u64
             let bname = if cfg.backend == .Cuda { "cuda" } else { "torch" }
-            std.sys.Stdio.eprintln("perfuse: loaded model in ${model_ms}ms (backend=$bname, cuda=${cfg.use_cuda})")
+            std.sys.Stdio.eprintln("perfuse: loaded model in ${model_ms}ms (backend=$bname, cuda=${cfg.use_cuda}, fp8=${cfg.use_fp8})")
 
             let t1 = std.perf.now_ns()
             let res = model.generate(ids.view_of(), cfg.max_new_tokens, core.SamplingParams.greedy())?

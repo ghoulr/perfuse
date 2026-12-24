@@ -11,4 +11,5 @@
 build/
 pkg/*/csrc/build/
 .venv/
+tmp/
 /perfuse

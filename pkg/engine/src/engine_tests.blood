@@ -34,7 +34,8 @@ priv fn test_model(num_blocks: u32, block_size: u32, max_seq_len: u32) -> core.L
         rope_theta: 1000000.0f32,
         tie_word_embeddings: 1u8,
         use_cuda: 0u8,
-        _pad: 0u16,
+        use_fp8: 0u8,
+        _pad: 0u8,
     }
     let handle = core.ModelRunner.init_model(cfg)?
     core.LoadedModel.from_handle(
