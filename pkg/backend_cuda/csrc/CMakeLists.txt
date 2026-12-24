@@ -64,7 +64,7 @@ set(Q5_TEST "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test_cuda_q5_k.cu")
 add_custom_command(
     OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_q5_k"
     COMMAND "${CLANGXX_BIN}" ${CUDA_FLAGS} -Wall -Wextra -x cuda "${Q5_TEST}"
-        -x none ${CUDA_RUNTIME} -ldl -o "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_q5_k"
+        -x none ${CUDA_RUNTIME} -o "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_q5_k"
     DEPENDS "${Q5_TEST}" "${CMAKE_CURRENT_SOURCE_DIR}/q5_k.cuh"
     VERBATIM
 )

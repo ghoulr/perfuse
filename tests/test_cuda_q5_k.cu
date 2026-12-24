@@ -3,12 +3,10 @@ Standalone verification and benchmark harness for pkg/backend_cuda/csrc/q5_k.cuh
 
 Build and run from the repository root after configuring CMake:
   cmake --build pkg/backend_cuda/csrc/build --target check_q5_k
-  pkg/backend_cuda/csrc/build/test_cuda_q5_k [--gguf <model.gguf>] [--ggml-lib <libggml-base.so.1>] [--bench]
+  pkg/backend_cuda/csrc/build/test_cuda_q5_k [--gguf <model.gguf>] [--bench]
 */
 
 #include "q5_k.cuh"
-
-#include <dlfcn.h>
 
 #include <algorithm>
 #include <climits>
@@ -26,8 +24,6 @@ Build and run from the repository root after configuring CMake:
 #include <vector>
 
 namespace {
-
-using GgmlDequantQ5KFn = void (*)(const void* x, float* y, int64_t k);
 
 void check_cuda(cudaError_t err, const char* what) {
     if (err != cudaSuccess) {
@@ -75,7 +71,7 @@ uint16_t float_to_fp16_bits(float v) {
     return bits;
 }
 
-void cpu_dequantize_row_q5_k_fallback(const void* src, float* dst, int64_t k) {
+void reference_row(const void* src, float* dst, int64_t k) {
     const auto* blocks = reinterpret_cast<const q5_k::Block*>(src);
     const int64_t nb = k / q5_k::kBlockElements;
     for (int64_t b = 0; b < nb; ++b) {
@@ -359,9 +355,7 @@ void test_api_validation(cudaStream_t stream) {
     std::printf("[PASS] API validation and fast-fail checks\n");
 }
 
-void test_synthetic_suite(cudaStream_t stream, GgmlDequantQ5KFn ggml_dequant) {
-    GgmlDequantQ5KFn ref_deq = ggml_dequant ? ggml_dequant : cpu_dequantize_row_q5_k_fallback;
-
+void test_synthetic_suite(cudaStream_t stream) {
     // 1. Exact block-level dequantization check (including zero/saturated blocks).
     {
         const int inputs = 1024;
@@ -373,8 +367,8 @@ void test_synthetic_suite(cudaStream_t stream, GgmlDequantQ5KFn ggml_dequant) {
 
         std::vector<float> ref(static_cast<size_t>(outputs) * inputs);
         for (int n = 0; n < outputs; ++n) {
-            ref_deq(blocks.data() + static_cast<size_t>(n) * (inputs / 256),
-                    ref.data() + static_cast<size_t>(n) * inputs, inputs);
+            reference_row(blocks.data() + static_cast<size_t>(n) * (inputs / 256),
+                          ref.data() + static_cast<size_t>(n) * inputs, inputs);
         }
 
         float* d_out = nullptr;
@@ -417,8 +411,8 @@ void test_synthetic_suite(cudaStream_t stream, GgmlDequantQ5KFn ggml_dequant) {
                         "dequantize_rows overwrote stride padding");
             }
         }
-        std::printf("[PASS] Synthetic dequantize_rows exact match + slice/stride (max_abs=%.3e, oracle=%s)\n",
-                    st.max_abs, ggml_dequant ? "libggml-base" : "cpu-fallback");
+        std::printf("[PASS] Synthetic dequantize_rows exact match + slice/stride (max_abs=%.3e)\n",
+                    st.max_abs);
     }
 
     // 2. Multi-row & non-multiple output boundary sweep (with/without workspace,
@@ -434,8 +428,8 @@ void test_synthetic_suite(cudaStream_t stream, GgmlDequantQ5KFn ggml_dequant) {
             auto blocks = make_synthetic_blocks(inputs, outputs, static_cast<uint32_t>(inputs * 31 + outputs));
             std::vector<float> w_ref(static_cast<size_t>(outputs) * inputs);
             for (int n = 0; n < outputs; ++n) {
-                ref_deq(blocks.data() + static_cast<size_t>(n) * (inputs / 256),
-                        w_ref.data() + static_cast<size_t>(n) * inputs, inputs);
+                reference_row(blocks.data() + static_cast<size_t>(n) * (inputs / 256),
+                              w_ref.data() + static_cast<size_t>(n) * inputs, inputs);
             }
             q5_k::Matrix mat;
             check_cuda(mat.upload(stream, blocks.data(), blocks.size() * sizeof(q5_k::Block), inputs, outputs),
@@ -470,8 +464,8 @@ void test_synthetic_suite(cudaStream_t stream, GgmlDequantQ5KFn ggml_dequant) {
             auto blocks = make_synthetic_blocks(inputs, outputs, 2026);
             std::vector<float> w_ref(static_cast<size_t>(outputs) * inputs);
             for (int n = 0; n < outputs; ++n) {
-                ref_deq(blocks.data() + static_cast<size_t>(n) * (inputs / 256),
-                        w_ref.data() + static_cast<size_t>(n) * inputs, inputs);
+                reference_row(blocks.data() + static_cast<size_t>(n) * (inputs / 256),
+                              w_ref.data() + static_cast<size_t>(n) * inputs, inputs);
             }
             q5_k::Matrix mat;
             check_cuda(mat.upload(stream, blocks.data(), blocks.size() * sizeof(q5_k::Block), inputs, outputs),
@@ -525,8 +519,8 @@ void test_synthetic_suite(cudaStream_t stream, GgmlDequantQ5KFn ggml_dequant) {
         auto blocks = make_synthetic_blocks(inputs, outputs, 777);
         std::vector<float> w_ref(static_cast<size_t>(outputs) * inputs);
         for (int n = 0; n < outputs; ++n) {
-            ref_deq(blocks.data() + static_cast<size_t>(n) * (inputs / 256),
-                    w_ref.data() + static_cast<size_t>(n) * inputs, inputs);
+            reference_row(blocks.data() + static_cast<size_t>(n) * (inputs / 256),
+                          w_ref.data() + static_cast<size_t>(n) * inputs, inputs);
         }
         q5_k::Matrix mat;
         check_cuda(mat.upload(stream, blocks.data(), blocks.size() * sizeof(q5_k::Block), inputs, outputs),
@@ -649,9 +643,7 @@ GgufFile parse_gguf(const std::string& path) {
 void test_real_gguf(
     cudaStream_t stream,
     const std::string& gguf_path,
-    GgmlDequantQ5KFn ggml_dequant,
     bool run_bench) {
-    GgmlDequantQ5KFn ref_deq = ggml_dequant ? ggml_dequant : cpu_dequantize_row_q5_k_fallback;
     GgufFile gguf = parse_gguf(gguf_path);
     std::ifstream f(gguf_path, std::ios::binary);
     require(static_cast<bool>(f), "reopen GGUF failed");
@@ -702,7 +694,7 @@ void test_real_gguf(
             f.seekg(static_cast<std::streamoff>(gguf.data_offset + t->offset + static_cast<uint64_t>(r) * rbytes));
             f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(rbytes));
             require(static_cast<bool>(f), "read Q5_K row failed");
-            ref_deq(raw.data(), ref.data(), inputs);
+            reference_row(raw.data(), ref.data(), inputs);
 
             check_cuda(row_mat.upload(stream, raw.data(), rbytes, inputs, 1), "upload sample row");
             check_cuda(q5_k::dequantize_rows<float>(stream, row_mat, 0, 1, d_row), "dequantize sample row");
@@ -721,9 +713,8 @@ void test_real_gguf(
     }
     cudaFree(d_row);
     require(worst_deq_diff == 0.0, "real GGUF dequantize_rows max_abs != 0");
-    std::printf("[PASS] Real GGUF block dequantization across all %zu tensors (%zu rows): max_abs=%.3e (oracle=%s)\n",
-                q5k_tensors.size(), checked_rows, worst_deq_diff,
-                ggml_dequant ? "libggml-base" : "cpu-fallback");
+    std::printf("[PASS] Real GGUF block dequantization across all %zu tensors (%zu rows): max_abs=%.3e\n",
+                q5k_tensors.size(), checked_rows, worst_deq_diff);
 
     // 2. Verify full matrix projection across EVERY unique Cohere Q5_K shape.
     size_t max_ws_seen = 0;
@@ -742,8 +733,8 @@ void test_real_gguf(
         std::vector<float> w_ref(static_cast<size_t>(outputs) * inputs);
         const size_t rbytes = q5_k::row_bytes(inputs);
         for (int n = 0; n < outputs; ++n) {
-            ref_deq(raw.data() + static_cast<size_t>(n) * rbytes,
-                    w_ref.data() + static_cast<size_t>(n) * inputs, inputs);
+            reference_row(raw.data() + static_cast<size_t>(n) * rbytes,
+                          w_ref.data() + static_cast<size_t>(n) * inputs, inputs);
         }
 
         // Choose representative decode & prefill row counts; cap huge N=16384 CPU ref cost cleanly.
@@ -846,36 +837,17 @@ void test_real_gguf(
 
 int main(int argc, char** argv) {
     std::string gguf_path;
-    std::string ggml_lib_path;
     bool run_bench = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--gguf" && i + 1 < argc && *argv[i + 1]) {
             gguf_path = argv[++i];
-        } else if (arg == "--ggml-lib" && i + 1 < argc && *argv[i + 1]) {
-            ggml_lib_path = argv[++i];
         } else if (arg == "--bench") {
             run_bench = true;
         } else {
-            std::fprintf(stderr, "Usage: %s [--gguf <path>] [--ggml-lib <path>] [--bench]\n", argv[0]);
+            std::fprintf(stderr, "Usage: %s [--gguf <path>] [--bench]\n", argv[0]);
             return 2;
-        }
-    }
-
-    void* ggml_handle = nullptr;
-    GgmlDequantQ5KFn ggml_dequant = nullptr;
-    if (!ggml_lib_path.empty()) {
-        ggml_handle = dlopen(ggml_lib_path.c_str(), RTLD_NOW);
-        if (!ggml_handle) {
-            std::fprintf(stderr, "dlopen failed for %s: %s\n", ggml_lib_path.c_str(), dlerror());
-            return 1;
-        }
-        ggml_dequant = reinterpret_cast<GgmlDequantQ5KFn>(dlsym(ggml_handle, "dequantize_row_q5_K"));
-        if (!ggml_dequant) {
-            std::fprintf(stderr, "dlsym(dequantize_row_q5_K) failed: %s\n", dlerror());
-            dlclose(ggml_handle);
-            return 1;
         }
     }
 
@@ -884,18 +856,16 @@ int main(int argc, char** argv) {
         check_cuda(cudaStreamCreate(&stream), "cudaStreamCreate");
 
         test_api_validation(stream);
-        test_synthetic_suite(stream, ggml_dequant);
+        test_synthetic_suite(stream);
         if (!gguf_path.empty()) {
-            test_real_gguf(stream, gguf_path, ggml_dequant, run_bench);
+            test_real_gguf(stream, gguf_path, run_bench);
         }
 
         check_cuda(cudaStreamDestroy(stream), "cudaStreamDestroy");
-        if (ggml_handle) dlclose(ggml_handle);
         std::printf("[PASS] All Q5_K CUDA tests passed.\n");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[FAIL] %s\n", e.what());
-        if (ggml_handle) dlclose(ggml_handle);
         return 1;
     }
 }

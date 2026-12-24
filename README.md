@@ -71,7 +71,7 @@ curl -fsS http://127.0.0.1:8000/v1/audio/transcriptions \
 
 ## 验证 GGUF 和 Q5_K
 
-`pkg/gguf` 通过只读映射解析 GGUF v3，支持 F32、F16 和 Q5_K。CUDA 投影直接读取压缩块。以下命令用 Cohere Transcribe 2 的 `cohere-transcribe-2-q5_k.gguf` 校验数值，可额外传入 `--ggml-lib` 指定本机的 `libggml-base.so.1` 作为对照。这个测试只覆盖权重和投影。完整转写可用上面的 HTTP 请求验证。
+`pkg/gguf` 通过只读映射解析 GGUF v3，支持 F32、F16 和 Q5_K。CUDA 投影直接读取压缩块。以下命令将合成数据和 Cohere Transcribe 2 的实际权重与独立的 CPU 参考实现对照。这个测试只覆盖权重和投影。完整转写可用上面的 HTTP 请求验证。
 
 ```sh
 cmake --build pkg/backend_cuda/csrc/build --target check_q5_k
