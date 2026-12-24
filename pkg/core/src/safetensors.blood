@@ -104,6 +104,7 @@ priv fn parse_tensor_entry(move name: str, obj: std.json.Cursor, payload_len: u6
         .F32 => 4u64
         .I32 => 4u64
         .U32 => 4u64
+        .I64 => 8u64
         _ => 1u64
     }
     let shape: Vec<i64> = []
@@ -255,19 +256,151 @@ priv fn vision_config(root: std.json.Cursor, hidden: u32, vocab: u32) -> VisionC
     }
 }
 
+priv fn qwen4_config(cur: std.json.Cursor, hidden: u32, head_dim: u32, num_layers: u32, eos_id: u32) -> Qwen4Config fails { std.json.Bad, EngineError } {
+    if num_layers > 64u32 {
+        fail EngineError.InvalidConfig { msg: "Qwen4 supports at most 64 hidden layers" }
+    }
+    let hc_count = dimension(cur.u64_or("hc_count", 4u64)?)?
+    let hc_lowrank = dimension(cur.u64_or("hc_lowrank", 256u64)?)?
+    let full_interval = dimension(cur.u64_or("full_attention_interval", 4u64)?)?
+    let layer_is_full_mask = 0u64
+    if cur.opt_field("layer_types")? is .Some(lt_cur) {
+        let lt_arr = lt_cur
+        let idx = 0u32
+        while lt_arr.next_elem()? is .Some(elem) {
+            if idx >= num_layers {
+                fail EngineError.InvalidConfig { msg: "layer_types length exceeds num_hidden_layers" }
+            }
+            let lt = elem.as_str()?
+            if lt == "full_attention" || lt == "indexed_attention" {
+                layer_is_full_mask = layer_is_full_mask | (1u64 << idx.to_u64())
+            } else if lt != "linear_attention" {
+                fail EngineError.InvalidConfig { msg: "unsupported Qwen4 layer type: $lt" }
+            }
+            idx += 1u32
+        }
+        if idx != num_layers {
+            fail EngineError.InvalidConfig { msg: "layer_types length mismatch" }
+        }
+    } else {
+        for idx in 0u32..num_layers {
+            if (idx + 1u32) % full_interval == 0u32 {
+                layer_is_full_mask = layer_is_full_mask | (1u64 << idx.to_u64())
+            }
+        }
+    }
+    let linear_conv_kernel_dim = dimension(cur.u64_or("linear_conv_kernel_dim", 4u64)?)?
+    let linear_num_key_heads = dimension(cur.u64_or("linear_num_key_heads", 16u64)?)?
+    let linear_num_value_heads = dimension(cur.u64_or("linear_num_value_heads", 32u64)?)?
+    let linear_key_head_dim = dimension(cur.u64_or("linear_key_head_dim", 128u64)?)?
+    let linear_value_head_dim = dimension(cur.u64_or("linear_value_head_dim", 128u64)?)?
+    if linear_num_value_heads % linear_num_key_heads != 0u32 {
+        fail EngineError.InvalidConfig { msg: "invalid Qwen4 linear attention head ratio" }
+    }
+    let num_experts = dimension(cur.field("num_experts")?.as_u64()?)?
+    let num_experts_per_tok = dimension(cur.field("num_experts_per_tok")?.as_u64()?)?
+    let moe_intermediate_size = dimension(cur.field("moe_intermediate_size")?.as_u64()?)?
+    let shared_expert_intermediate_size = dimension(cur.u64_or("shared_expert_intermediate_size", moe_intermediate_size.to_u64())?)?
+    if num_experts_per_tok > num_experts {
+        fail EngineError.InvalidConfig { msg: "num_experts_per_tok exceeds num_experts" }
+    }
+
+    let partial = if cur.opt_field("rope_parameters")? is .Some(rp) {
+        rp.f64_or("partial_rotary_factor", cur.f64_or("partial_rotary_factor", 1.0)?)?
+    } else {
+        cur.f64_or("partial_rotary_factor", 1.0)?
+    }
+    if partial <= 0.0 || partial > 1.0 {
+        fail EngineError.InvalidConfig { msg: "invalid partial_rotary_factor" }
+    }
+    let rotary_dim = (head_dim.to_f64() * partial + 0.5).to_u32()
+    if rotary_dim == 0u32 || rotary_dim > head_dim || rotary_dim % 2u32 != 0u32 {
+        fail EngineError.InvalidConfig { msg: "invalid rotary_dim: $rotary_dim" }
+    }
+
+    let indexer_n_heads = dimension(cur.u64_or("indexer_n_heads", 4u64)?)?
+    let indexer_kv_heads = dimension(cur.u64_or("indexer_kv_heads", 1u64)?)?
+    let indexer_head_dim = dimension(cur.u64_or("indexer_head_dim", 128u64)?)?
+    let indexer_budget = dimension(cur.u64_or("indexer_budget", 2048u64)?)?
+    let indexer_compress_ratio = dimension(cur.u64_or("indexer_compress_ratio", 4u64)?)?
+
+    let ple_layer_idx = -1i32
+    if cur.opt_field("ple_layer_ids")? is .Some(ple_cur) {
+        let ple_arr = ple_cur
+        let count = 0u32
+        while ple_arr.next_elem()? is .Some(elem) {
+            let id_1based = elem.as_u64()?
+            if count > 0u32 || id_1based == 0u64 || id_1based > num_layers.to_u64() {
+                fail EngineError.InvalidConfig { msg: "unsupported ple_layer_ids in Qwen4 config" }
+            }
+            ple_layer_idx = (id_1based - 1u64).to_i32()
+            count += 1u32
+        }
+    }
+    let ple_embed_dim = dimension(cur.u64_or("ple_embed_dim", hidden.to_u64())?)?
+    let ple_conv_kernel_size = dimension(cur.u64_or("ple_conv_kernel_size", 4u64)?)?
+    let ngram_size = dimension(cur.u64_or("ngram_size", 3u64)?)?
+    let heads_per_ngram = dimension(cur.u64_or("heads_per_ngram", 8u64)?)?
+    if ngram_size < 2u32 || ple_embed_dim % ((ngram_size - 1u32) * heads_per_ngram) != 0u32 {
+        fail EngineError.InvalidConfig { msg: "invalid PLE n-gram dimensions" }
+    }
+
+    let gate_type = cur.str_or("output_gate_type", "silu")?
+    let output_gate_sigmoid = if gate_type == "sigmoid" {
+        1u8
+    } else if gate_type == "silu" {
+        0u8
+    } else {
+        fail EngineError.InvalidConfig { msg: "unsupported output_gate_type: $gate_type" }
+    }
+
+    Qwen4Config {
+        layer_is_full_mask,
+        hc_count,
+        hc_lowrank,
+        linear_conv_kernel_dim,
+        linear_num_key_heads,
+        linear_num_value_heads,
+        linear_key_head_dim,
+        linear_value_head_dim,
+        num_experts,
+        num_experts_per_tok,
+        moe_intermediate_size,
+        shared_expert_intermediate_size,
+        rotary_dim,
+        indexer_n_heads,
+        indexer_kv_heads,
+        indexer_head_dim,
+        indexer_budget,
+        indexer_compress_ratio,
+        ple_layer_idx,
+        ple_embed_dim,
+        ple_conv_kernel_size,
+        ngram_size,
+        heads_per_ngram,
+        ple_eos_token_id: eos_id,
+        output_gate_sigmoid,
+    }
+}
+
 pub fn load_config_json(path: str, max_seq_len: u32, use_cuda: bool, use_fp8: bool = false) -> ModelMeta needs { std.sys.Fs } fails { EngineError } {
     let text = read_json(path)?
     let root = std.json.Cursor.new(text)
     try {
         let kind = root.str_or("model_type", "qwen3")?
         let vl = kind == "qwen3_vl"
-        if !vl && kind != "qwen3" {
+        let is_qwen4 = kind == "qwen4_moe"
+        if !vl && !is_qwen4 && kind != "qwen3" {
             fail EngineError.InvalidConfig { msg: "unsupported model_type: $kind" }
         }
-        let cur = if vl { root.field("text_config")? } else { root }
+        let cur = if vl || is_qwen4 { root.field("text_config")? } else { root }
         let vocab_size = dimension(cur.field("vocab_size")?.as_u64()?)?
         let hidden_size = dimension(cur.field("hidden_size")?.as_u64()?)?
-        let intermediate_size = dimension(cur.field("intermediate_size")?.as_u64()?)?
+        let intermediate_size = if is_qwen4 {
+            dimension(cur.field("moe_intermediate_size")?.as_u64()?)?
+        } else {
+            dimension(cur.field("intermediate_size")?.as_u64()?)?
+        }
         let num_hidden_layers = dimension(cur.field("num_hidden_layers")?.as_u64()?)?
         let num_attention_heads = dimension(cur.field("num_attention_heads")?.as_u64()?)?
         let num_key_value_heads = dimension(cur.u64_or("num_key_value_heads", num_attention_heads.to_u64())?)?
@@ -290,10 +423,21 @@ pub fn load_config_json(path: str, max_seq_len: u32, use_cuda: bool, use_fp8: bo
             std.text.from_utf8_slice(q.raw()?)?
         } else { "" }
         let rms_norm_eps = cur.f64_or("rms_norm_eps", 1e-6)?.to_f32()
-        let rope_theta = cur.f64_or("rope_theta", 1000000.0)?.to_f32()
+        let default_theta = if is_qwen4 { 10000000.0 } else { 1000000.0 }
+        let rope_theta = if cur.opt_field("rope_parameters")? is .Some(rp) {
+            rp.f64_or("rope_theta", cur.f64_or("rope_theta", default_theta)?)?.to_f32()
+        } else {
+            cur.f64_or("rope_theta", default_theta)?.to_f32()
+        }
         let tie_emb = cur.bool_or("tie_word_embeddings", false)?
-        let eos_token_ids: Vec<u32> = [cur.u64_or("eos_token_id", 151645u64)?.to_u32()]
+        let eos_id = cur.u64_or("eos_token_id", 151645u64)?.to_u32()
+        let eos_token_ids: Vec<u32> = [eos_id]
         let bos_token_id = cur.u64_or("bos_token_id", 151643u64)?.to_u32()
+        let qwen4 = if is_qwen4 {
+            Option<Qwen4Config>.Some(qwen4_config(cur, hidden_size, head_dim, num_hidden_layers, eos_id)?)
+        } else {
+            Option<Qwen4Config>.None
+        }
 
         let cfg = ModelConfig {
             vocab_size,
@@ -311,7 +455,7 @@ pub fn load_config_json(path: str, max_seq_len: u32, use_cuda: bool, use_fp8: bo
             use_fp8: if use_fp8 { 1u8 } else { 0u8 },
             _pad: 0u8,
         }
-        ModelMeta { config: cfg, vision, quantization_config, eos_token_ids, bos_token_id }
+        ModelMeta { config: cfg, vision, qwen4, quantization_config, eos_token_ids, bos_token_id }
     } catch {
         std.Malformed { .. } => fail EngineError.InvalidConfig { msg: "invalid quantization_config" }
         std.json.Bad { .. } => fail EngineError.InvalidConfig { msg: "malformed config.json: $path" }

@@ -410,6 +410,7 @@ priv fn remove_flight(flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>, fi
 
 priv layer OpenAiExchange(
     vl: bool,
+    is_qwen4: bool,
     image_token: Option<u32>,
     image_dir: str,
     model_id: str,
@@ -458,7 +459,11 @@ priv layer OpenAiExchange(
                                 msg: "model '${chat_req.model}' not found; loaded model is '$model_id'",
                             }))
                         }
-                        let formatted = tokenizer.format_chat_qwen3(chat_req.messages.view_of(), chat_req.enable_thinking, vl)
+                        let formatted = if is_qwen4 {
+                            tokenizer.format_chat_qwen4(chat_req.messages.view_of(), chat_req.enable_thinking)
+                        } else {
+                            tokenizer.format_chat_qwen3(chat_req.messages.view_of(), chat_req.enable_thinking, vl)
+                        }
                         let prompt_ids = tok.encode(formatted)
                         let images: Vec<core.Image> = if chat_req.image_urls.is_empty() { [] } else {
                             try {
@@ -565,6 +570,7 @@ pub fn serve_on_signals(
     core.ModelRunner,
 } fails { core.EngineError } {
     let vl = model.meta.vision.is_some()
+    let is_qwen4 = model.meta.qwen4.is_some()
     let image_token = if model.supports_images() && model.meta.vision is .Some(v) {
         Option<u32>.Some(v.image_token_id)
     } else { Option<u32>.None }
@@ -661,7 +667,7 @@ pub fn serve_on_signals(
                             defer flights_store_drop(move flights)
 
                             provide {
-                                OpenAiExchange(vl, image_token, dir, model_id, model_created, effective_max_seq, max_queue, tok_copy, tx, flights),
+                                OpenAiExchange(vl, is_qwen4, image_token, dir, model_id, model_created, effective_max_seq, max_queue, tok_copy, tx, flights),
                                 http.Ticker.None,
                                 http.SseHub.None,
                                 http.WorkerLane.None,

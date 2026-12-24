@@ -459,3 +459,24 @@ pub fn format_chat_qwen3(messages: [ChatMessage], enable_thinking: bool, vl: boo
     }
     b.finish()
 }
+
+/// Formats messages with the Qwen4 ChatML template.
+pub fn format_chat_qwen4(messages: [ChatMessage], enable_thinking: bool) -> str {
+    let b = std.text.Builder.new()
+    let effort = if enable_thinking { "high" } else { "off" }
+    b.push_str("<|im_start|>system\nReasoning effort is set to ")
+    b.push_str(effort)
+    b.push_str(".<|im_end|>\n")
+    for msg in messages {
+        b.push_str("<|im_start|>")
+        b.push_str(msg.role)
+        b.push_str("\n")
+        b.push_str(msg.content)
+        b.push_str("<|im_end|>\n")
+    }
+    b.push_str("<|im_start|>assistant\n<think>")
+    if !enable_thinking {
+        b.push_str("</think>")
+    }
+    b.finish()
+}

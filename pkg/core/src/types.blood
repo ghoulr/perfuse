@@ -13,6 +13,7 @@ pub enum DType {
     I32
     U32
     F8E5M2
+    I64
 }
 
 pub fn DType.code(d: DType) -> u32 {
@@ -28,6 +29,7 @@ pub fn DType.code(d: DType) -> u32 {
         .I32 => 8u32
         .U32 => 9u32
         .F8E5M2 => 10u32
+        .I64 => 11u32
     }
 }
 
@@ -44,6 +46,7 @@ pub fn DType.from_safetensors(name: str) -> DType fails { EngineError } {
         "I32" => .I32
         "U32" => .U32
         "F8_E5M2" => .F8E5M2
+        "I64" => .I64
         _ => fail EngineError.InvalidWeights { msg: "unsupported safetensors dtype: $name" }
     }
 }
@@ -107,18 +110,52 @@ pub struct VisionConfig {
     pub deepstack2: u32
 }
 
+@repr(C) @derive(Copy)
+pub struct Qwen4Config {
+    pub layer_is_full_mask: u64
+    pub hc_count: u32
+    pub hc_lowrank: u32
+    pub linear_conv_kernel_dim: u32
+    pub linear_num_key_heads: u32
+    pub linear_num_value_heads: u32
+    pub linear_key_head_dim: u32
+    pub linear_value_head_dim: u32
+    pub num_experts: u32
+    pub num_experts_per_tok: u32
+    pub moe_intermediate_size: u32
+    pub shared_expert_intermediate_size: u32
+    pub rotary_dim: u32
+    pub indexer_n_heads: u32
+    pub indexer_kv_heads: u32
+    pub indexer_head_dim: u32
+    pub indexer_budget: u32
+    pub indexer_compress_ratio: u32
+    pub ple_layer_idx: i32
+    pub ple_embed_dim: u32
+    pub ple_conv_kernel_size: u32
+    pub ngram_size: u32
+    pub heads_per_ngram: u32
+    pub ple_eos_token_id: u32
+    pub output_gate_sigmoid: u8
+    pub _pad0: u8 = 0u8
+    pub _pad1: u8 = 0u8
+    pub _pad2: u8 = 0u8
+}
+
 pub struct ModelMeta {
     pub vision: Option<VisionConfig> = .None
+    pub qwen4: Option<Qwen4Config> = .None
     pub quantization_config: str = ""
+    pub model_dir: str = ""
     pub config: ModelConfig
     pub eos_token_ids: Vec<u32>
     pub bos_token_id: u32
 }
 
-/// Online FP8 scales depend on the full activation batch. Its KV entries are
-/// not determined solely by the token prefix and must stay private.
+/// Online FP8 scales depend on the full activation batch, and Qwen4 carries
+/// per-sequence recurrent GDN/PLE state. Neither can safely share KV prefixes.
 pub fn ModelMeta.can_reuse_prefix(m: ModelMeta) -> bool {
-    m.config.use_fp8 == 0u8
+    m.config.use_fp8 == 0u8 && m.qwen4.is_none()
 }
 
 pub fn ModelMeta.is_eos(m: ModelMeta, token_id: u32) -> bool {

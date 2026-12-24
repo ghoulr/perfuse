@@ -245,7 +245,11 @@ priv fn run_cli(cfg: CliArgs) needs { std.sys.Fs, std.sys.Stdio, core.ModelRunne
                 for _ in cfg.image_paths { content.push(core.image_placeholder()) }
                 content.push(text)
                 let msgs: Vec<tokenizer.ChatMessage> = [tokenizer.ChatMessage { role: "user", content }]
-                tokenizer.format_chat_qwen3(msgs.view_of(), enable_thinking, model.meta.vision.is_some())
+                if model.meta.qwen4.is_some() {
+                    tokenizer.format_chat_qwen4(msgs.view_of(), enable_thinking)
+                } else {
+                    tokenizer.format_chat_qwen3(msgs.view_of(), enable_thinking, model.meta.vision.is_some())
+                }
             }
             let prompt_ids = tok.encode(formatted)
             let images: Vec<core.Image> = []
