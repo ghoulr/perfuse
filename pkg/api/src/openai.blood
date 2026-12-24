@@ -3,6 +3,7 @@ namespace api
 pub struct ChatRequest {
     pub model: str
     pub messages: Vec<tokenizer.ChatMessage>
+    pub image_urls: Vec<str>
     pub max_tokens: u32
     pub sampling: core.SamplingParams
     pub stream: bool
@@ -21,14 +22,14 @@ pub struct CompletionRequest {
     pub stop: Vec<str>
 }
 
-pub enum ApiError {
+pub enum Error {
     BadRequest { msg: str }
     NotFound { msg: str }
     TooManyRequests { msg: str }
     Internal { msg: str }
 }
 
-priv fn parse_stop_field(cur: std.json.Cursor) -> Vec<str> fails { std.json.Bad, ApiError } {
+priv fn parse_stop_field(cur: std.json.Cursor) -> Vec<str> fails { std.json.Bad, Error } {
     let stops: Vec<str> = []
     if cur.get_field("stop")? is .Some(sc) {
         let kind = sc.kind()?
@@ -50,29 +51,29 @@ priv fn parse_stop_field(cur: std.json.Cursor) -> Vec<str> fails { std.json.Bad,
                 }
             }
             if stops.len() > 4u64 {
-                fail ApiError.BadRequest { msg: "'stop' accepts at most 4 sequences" }
+                fail Error.BadRequest { msg: "'stop' accepts at most 4 sequences" }
             }
         } else {
-            fail ApiError.BadRequest { msg: "'stop' must be a string or array of strings" }
+            fail Error.BadRequest { msg: "'stop' must be a string or array of strings" }
         }
     }
     stops
 }
 
-priv fn parse_sampling(cur: std.json.Cursor) -> core.SamplingParams fails { std.json.Bad, ApiError } {
+priv fn parse_sampling(cur: std.json.Cursor) -> core.SamplingParams fails { std.json.Bad, Error } {
     let temp = cur.f64_or("temperature", 1.0)?
     let top_p = cur.f64_or("top_p", 1.0)?
     let top_k = cur.u64_or("top_k", 0u64)?
     let seed = cur.u64_or("seed", 0u64)?
 
     if temp < 0.0 || temp > 2.0 {
-        fail ApiError.BadRequest { msg: "'temperature' must be between 0 and 2" }
+        fail Error.BadRequest { msg: "'temperature' must be between 0 and 2" }
     }
     if top_p <= 0.0 || top_p > 1.0 {
-        fail ApiError.BadRequest { msg: "'top_p' must be in (0, 1]" }
+        fail Error.BadRequest { msg: "'top_p' must be in (0, 1]" }
     }
     if top_k > 0xFFFFFFFFu64 || seed > 0xFFFFFFFFu64 {
-        fail ApiError.BadRequest { msg: "'top_k' or 'seed' exceeds u32" }
+        fail Error.BadRequest { msg: "'top_k' or 'seed' exceeds u32" }
     }
     core.SamplingParams {
         temperature: temp.to_f32(),
@@ -82,7 +83,7 @@ priv fn parse_sampling(cur: std.json.Cursor) -> core.SamplingParams fails { std.
     }
 }
 
-priv fn parse_max_tokens(cur: std.json.Cursor, fallback: u32) -> u32 fails { std.json.Bad, ApiError } {
+priv fn parse_max_tokens(cur: std.json.Cursor, fallback: u32) -> u32 fails { std.json.Bad, Error } {
     let raw = if cur.get_field("max_completion_tokens")? is .Some(c) && !(c.kind()? is .Null) {
         c.as_u64()?
     } else if cur.get_field("max_tokens")? is .Some(c) && !(c.kind()? is .Null) {
@@ -91,7 +92,7 @@ priv fn parse_max_tokens(cur: std.json.Cursor, fallback: u32) -> u32 fails { std
         fallback.to_u64()
     }
     if raw > 0xFFFFFFFFu64 {
-        fail ApiError.BadRequest { msg: "'max_tokens' exceeds u32" }
+        fail Error.BadRequest { msg: "'max_tokens' exceeds u32" }
     }
     raw.to_u32()
 }
@@ -105,33 +106,52 @@ priv fn parse_include_usage(cur: std.json.Cursor) -> bool fails { std.json.Bad }
     false
 }
 
-priv fn ensure_single_json_doc(body: [u8]) fails { std.json.Bad, ApiError } {
+priv fn ensure_single_json_doc(body: [u8]) fails { std.json.Bad, Error } {
     let check = std.json.Cursor.new(body)
     check.skip_value()?
     if !check.at_end() {
-        fail ApiError.BadRequest { msg: "trailing garbage after JSON object" }
+        fail Error.BadRequest { msg: "trailing garbage after JSON object" }
     }
 }
 
-pub fn parse_chat_request(body: [u8]) -> ChatRequest fails { ApiError } {
+priv fn chat_content(item: std.json.Cursor, mut urls: Vec<str>) -> str fails { std.json.Bad, Error } {
+    let .Some(content) = item.opt_field("content")? else { return "" }
+    if content.kind()? is .Str { return content.as_str()? }
+    let text = ""
+    while true {
+        let .Some(part) = content.next_elem()? else { break }
+        match part.field("type")?.as_str()? {
+            "text" => text.push(part.field("text")?.as_str()?)
+            "image_url" => {
+                urls.push(part.field("image_url")?.field("url")?.as_str()?)
+                text.push(core.image_placeholder())
+            }
+            _ => fail Error.BadRequest { msg: "expected a text or image_url content part" }
+        }
+    }
+    text
+}
+
+pub fn parse_chat_request(body: [u8]) -> ChatRequest fails { Error } {
     let cur = std.json.Cursor.new(body)
     try {
         ensure_single_json_doc(body)?
         let model = cur.field("model")?.as_str()?
         if model.is_empty() {
-            fail ApiError.BadRequest { msg: "'model' must not be empty" }
+            fail Error.BadRequest { msg: "'model' must not be empty" }
         }
         let msgs_cur = cur.field("messages")?
         let messages: Vec<tokenizer.ChatMessage> = []
+        let image_urls: Vec<str> = []
         while true {
             let opt = msgs_cur.next_elem()?
             let .Some(item) = opt else { break }
             let role = item.field("role")?.as_str()?
-            let content = item.str_or("content", "")?
+            let content = chat_content(item, mut image_urls)?
             messages.push(tokenizer.ChatMessage { role, content })
         }
         if messages.is_empty() {
-            fail ApiError.BadRequest { msg: "'messages' must be a non-empty array" }
+            fail Error.BadRequest { msg: "'messages' must be a non-empty array" }
         }
         let max_tokens = parse_max_tokens(cur, 512u32)?
         let sampling = parse_sampling(cur)?
@@ -146,24 +166,24 @@ pub fn parse_chat_request(body: [u8]) -> ChatRequest fails { ApiError } {
                 }
             }
         }
-        ChatRequest { model, messages, max_tokens, sampling, stream, include_usage, stop, enable_thinking }
+        ChatRequest { model, messages, image_urls, max_tokens, sampling, stream, include_usage, stop, enable_thinking }
     } catch {
-        std.json.Bad { .. } => fail ApiError.BadRequest { msg: "invalid JSON in chat completion request" }
+        std.json.Bad { .. } => fail Error.BadRequest { msg: "invalid JSON in chat completion request" }
         _ => ?
     }
 }
 
-pub fn parse_completion_request(body: [u8]) -> CompletionRequest fails { ApiError } {
+pub fn parse_completion_request(body: [u8]) -> CompletionRequest fails { Error } {
     let cur = std.json.Cursor.new(body)
     try {
         ensure_single_json_doc(body)?
         let model = cur.field("model")?.as_str()?
         if model.is_empty() {
-            fail ApiError.BadRequest { msg: "'model' must not be empty" }
+            fail Error.BadRequest { msg: "'model' must not be empty" }
         }
         let prompt = cur.field("prompt")?.as_str()?
         if prompt.is_empty() {
-            fail ApiError.BadRequest { msg: "'prompt' must be a non-empty string" }
+            fail Error.BadRequest { msg: "'prompt' must be a non-empty string" }
         }
         let max_tokens = parse_max_tokens(cur, 256u32)?
         let sampling = parse_sampling(cur)?
@@ -172,7 +192,7 @@ pub fn parse_completion_request(body: [u8]) -> CompletionRequest fails { ApiErro
         let stop = parse_stop_field(cur)?
         CompletionRequest { model, prompt, max_tokens, sampling, stream, include_usage, stop }
     } catch {
-        std.json.Bad { .. } => fail ApiError.BadRequest { msg: "invalid JSON in completion request" }
+        std.json.Bad { .. } => fail Error.BadRequest { msg: "invalid JSON in completion request" }
         _ => ?
     }
 }

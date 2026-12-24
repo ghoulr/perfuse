@@ -1,0 +1,188 @@
+namespace core
+
+/// Dimensions count merged 32x32 image tokens, not the 16x16 encoder patches.
+pub struct Image {
+    pub bytes: Vec<u8>
+    pub rows: u32
+    pub cols: u32
+    pub start: u32 = 0u32
+}
+
+pub fn image_placeholder() -> str {
+    "<|vision_start|><|image_pad|><|vision_end|>"
+}
+
+priv fn be16(data: [u8], i: u64) -> u32 {
+    data[i].to_u32() * 256u32 + data[i + 1u64].to_u32()
+}
+
+/// Only inspect the frame header on the host. The decoder verifies it again
+/// before allocating its pixel buffer from its own dimensions.
+priv fn jpeg_size(data: [u8]) -> (u32, u32) fails { EngineError } {
+    let n = data.len()
+    if n < 4u64 || be16(data, 0u64) != 0xffd8u32 || be16(data, n - 2u64) != 0xffd9u32 {
+        fail EngineError.InvalidConfig { msg: "expected a complete JPEG image" }
+    }
+    let frame: Option<(u32, u32)> = .None
+    let i = 2u64
+    while i + 4u64 <= n && data[i] == 0xffu8 {
+        i += 1u64
+        if data[i] == 0xffu8 { continue }
+        let marker = data[i]
+        i += 1u64
+        let size = be16(data, i).to_u64()
+        if size < 2u64 || i + size > n { break }
+        if marker == 0xdau8 {
+            if size >= 8u64 && i + size < n - 2u64 && size == 6u64 + 2u64 * data[i + 2u64].to_u64() {
+                if frame is .Some(dimensions) { return dimensions }
+            }
+            break
+        }
+        if marker == 0xc0u8 {
+            if frame.is_some() || size < 11u64 || data[i + 2u64] != 8u8 { break }
+            let components = data[i + 7u64]
+            if (components != 1u8 && components != 3u8) || size != 8u64 + 3u64 * components.to_u64() { break }
+            frame = .Some((be16(data, i + 3u64), be16(data, i + 5u64)))
+        }
+        i += size
+    }
+    fail EngineError.InvalidConfig { msg: "expected an 8-bit baseline grayscale or RGB JPEG" }
+}
+
+priv fn image_grid(height: u32, width: u32) -> (u32, u32) fails { EngineError } {
+    let pixels = height.to_u64() * width.to_u64()
+    if pixels == 0u64 || pixels > 67108864u64 ||
+        std.num.max(height, width) > 200u32 * std.num.min(height, width) {
+        fail EngineError.InvalidConfig { msg: "invalid image dimensions or aspect ratio" }
+    }
+    let h = height.to_f64() / 32.0
+    let w = width.to_f64() / 32.0
+    let rows = h.round_ties_even().to_u32()
+    let cols = w.round_ties_even().to_u32()
+    if rows * cols < 64u32 {
+        let scale = (64.0 / (h * w)).sqrt()
+        return ((h * scale).ceil().to_u32(), (w * scale).ceil().to_u32())
+    }
+    if rows * cols > 16384u32 {
+        let scale = (h * w / 16384.0).sqrt()
+        return ((h / scale).floor().to_u32(), (w / scale).floor().to_u32())
+    }
+    (rows, cols)
+}
+
+pub fn Image.from_bytes(move bytes: Vec<u8>) -> Image fails { EngineError } {
+    let (h, w) = jpeg_size(bytes.view_of())?
+    let (rows, cols) = image_grid(h, w)?
+    Image { bytes, rows, cols }
+}
+
+pub fn Image.from_file(path: str) -> Image needs { std.sys.Fs } fails { EngineError } {
+    try {
+        let info = std.sys.Fs.stat(path)?
+        if info.kind != .File || info.len > 16777216u64 {
+            fail EngineError.InvalidConfig { msg: "expected a regular image file up to 16 MiB" }
+        }
+        Image.from_bytes(std.sys.Fs.read(path)?)?
+    } catch {
+        std.sys.IoError { .. } => fail EngineError.Io { msg: "cannot read image" }
+        _ => ?
+    }
+}
+
+/// Reserve the full prompt budget before a request enters the scheduler.
+pub fn expand_images(mut ids: Vec<u32>, mut images: Vec<Image>, token: u32, capacity: u32) fails { EngineError } {
+    let expanded: Vec<u32> = []
+    let index = 0u64
+    for id in ids {
+        if id == token {
+            if index >= images.len() {
+                fail EngineError.InvalidConfig { msg: "unexpected image placeholder" }
+            }
+            let count = images[index].rows * images[index].cols
+            if expanded.len() + count.to_u64() > capacity.to_u64() {
+                fail EngineError.InvalidConfig { msg: "image tokens exceed context capacity" }
+            }
+            images[index].start = expanded.len().to_u32()
+            for _ in 0u32..count { expanded.push(id) }
+            index += 1u64
+        } else {
+            expanded.push(id)
+        }
+    }
+    if index != images.len() || expanded.len() > capacity.to_u64() {
+        fail EngineError.InvalidConfig { msg: "missing image placeholder or oversized prompt" }
+    }
+    ids = expanded
+}
+
+pub linear struct VisionLease {
+    priv owner: u64
+    priv id: u64
+    priv start: u32
+    priv rows: u32
+    priv cols: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct VisionSlice {
+    pub id: u64
+    pub batch_offset: u32
+    pub image_offset: u32
+    pub count: u32
+    pub _pad: u32 = 0u32
+}
+
+pub fn LoadedModel.encode_image(m: LoadedModel, image: Image) -> VisionLease needs { ModelRunner } fails { EngineError } {
+    let id = ModelRunner.encode_image(m.handle, image)?
+    VisionLease { owner: m.handle, id, start: image.start, rows: image.rows, cols: image.cols }
+}
+
+pub fn LoadedModel.image_ready(m: LoadedModel, lease: VisionLease) -> bool needs { ModelRunner } fails { EngineError } {
+    assert lease.owner == m.handle
+    ModelRunner.image_ready(m.handle, lease.id)?
+}
+
+pub fn LoadedModel.encode_images(m: LoadedModel, images: [Image]) -> Vec<VisionLease> needs { ModelRunner } fails { EngineError } {
+    let leases = Vec.new_linear<VisionLease>()
+    errdefer m.release_images(move leases)
+    for image in images {
+        leases.push_linear(m.encode_image(image)?)
+    }
+    move leases
+}
+
+pub fn LoadedModel.release_images(m: LoadedModel, move leases: Vec<VisionLease>) needs { ModelRunner } {
+    std.Vec.drain_with(move leases, { move lease =>
+        let VisionLease { owner, id, .. } = move lease
+        assert owner == m.handle
+        ModelRunner.release_image(owner, id)
+    })
+}
+
+/// Physical KV addresses use the uncompressed sequence length. Rotary positions
+/// advance by the larger grid axis after each image, including during decode.
+pub fn StepBatch.attach_images(mut batch: StepBatch, leases: [VisionLease], start: u32, end: u32) {
+    if leases.is_empty() { return }
+    let base = batch.positions.len() - (end - start).to_u64()
+    let delta = 0u32
+    let cursor = start
+    for image in leases {
+        if image.start >= end { break }
+        let finish = image.start + image.rows * image.cols
+        if finish > start {
+            let first = std.num.max(start, image.start)
+            let last = std.num.min(end, finish)
+            for pos in cursor..first { batch.positions[base + (pos - start).to_u64()] = pos - delta }
+            for pos in first..last { batch.positions[base + (pos - start).to_u64()] = image.start - delta }
+            batch.vision.push(VisionSlice {
+                id: image.id,
+                batch_offset: base.to_u32() + first - start,
+                image_offset: first - image.start,
+                count: last - first,
+            })
+            cursor = last
+        }
+        delta += image.rows * image.cols - std.num.max(image.rows, image.cols)
+    }
+    for pos in cursor..end { batch.positions[base + (pos - start).to_u64()] = pos - delta }
+}

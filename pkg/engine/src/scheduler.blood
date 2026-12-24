@@ -17,6 +17,7 @@ pub enum TokenEvent {
 
 pub linear struct EngineRequest {
     pub prompt_ids: Vec<u32>
+    pub images: Vec<core.Image> = []
     pub max_new_tokens: u32
     pub sampling: core.SamplingParams
     pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
@@ -29,12 +30,13 @@ pub fn EngineRequest.new(
     sampling: core.SamplingParams,
     move cancel: std.sync.Shared<std.sync.Atomic<bool>>,
     move tx: std.sync.Sink<TokenEvent>,
+    move images: Vec<core.Image> = [],
 ) -> EngineRequest {
-    EngineRequest { prompt_ids, max_new_tokens, sampling, cancel: move cancel, tx: move tx }
+    EngineRequest { prompt_ids, images, max_new_tokens, sampling, cancel: move cancel, tx: move tx }
 }
 
 pub fn EngineRequest.drop_unused(move req: EngineRequest) {
-    let EngineRequest { prompt_ids: _, max_new_tokens: _, sampling: _, cancel, tx } = move req
+    let EngineRequest { cancel, tx, .. } = move req
     std.sync.Shared.release_atomic(move cancel)
     std.sync.Sink.release(move tx)
 }
@@ -49,6 +51,10 @@ pub struct EngineConfig {
 priv linear struct SeqState {
     seq_id: u64
     all_tokens: Vec<u32>
+    images: Vec<core.Image> = []
+    leases: Vec<core.VisionLease> = Vec.new_linear<core.VisionLease>()
+    media_pending: bool = false
+    media_error: Option<str> = .None
     num_computed: u32
     published: u64 = 0u64
     step_tokens: u32
@@ -75,9 +81,10 @@ priv fn try_send_event(tx: std.sync.Sink<TokenEvent>, move ev: TokenEvent) -> bo
 
 priv fn seq_drop(move s: SeqState, mut alloc: kv.BlockAllocator, model: core.LoadedModel) needs { core.ModelRunner } {
     let SeqState {
-        seq_id, blocks, cancel, tx, ..
+        seq_id, blocks, leases, cancel, tx, ..
     } = move s
     alloc.free_all(move blocks)
+    model.release_images(move leases)
     model.release_seq(seq_id)
     std.sync.Shared.release_atomic(move cancel)
     std.sync.Sink.release(move tx)
@@ -105,10 +112,11 @@ priv fn seq_done_and_drop(
 }
 
 priv fn enqueue(move request: EngineRequest, mut waiting: Vec<SeqState>, mut seq_id: u64) {
-    let EngineRequest { prompt_ids, max_new_tokens, sampling, cancel, tx } = move request
+    let EngineRequest { prompt_ids, images, max_new_tokens, sampling, cancel, tx } = move request
     waiting.push_linear(SeqState {
         seq_id,
         all_tokens: prompt_ids,
+        images,
         num_computed: 0u32,
         step_tokens: 0u32,
         generated_count: 0u32,
@@ -216,6 +224,31 @@ priv fn alloc_blocks_for_seq(
     }
 }
 
+/// Only prepare images touched by this chunk. A pending encoder consumes no
+/// text budget, so unrelated sequences can keep decoding on the compute stream.
+priv fn media_ready(mut s: SeqState, model: core.LoadedModel, end: u64) -> bool needs { core.ModelRunner } {
+    if s.images.is_empty() { return true }
+    try {
+        while true {
+            let i = s.leases.len()
+            if s.media_pending {
+                if !model.image_ready(s.leases[i - 1u64])? { return false }
+                s.media_pending = false
+            }
+            if i >= s.images.len() || s.images[i].start.to_u64() >= end { return true }
+            s.leases.push_linear(model.encode_image(s.images[i])?)
+            s.images[i].bytes = []
+            s.media_pending = true
+        }
+        false
+    } catch {
+        e => {
+            s.media_error = .Some("$e")
+            false
+        }
+    }
+}
+
 /// The new step may read one token still on the device. Never preempt a
 /// sequence until its previous sample is available for recomputation.
 priv fn schedule_running(
@@ -240,8 +273,10 @@ priv fn schedule_running(
         let pending = if relay { 1u64 } else { running[i].all_tokens.len() - start }
         let take = std.num.min(pending, budget)
         if alloc_blocks_for_seq(mut running[i], start + take, mut alloc) {
-            running[i].step_tokens = take.to_u32()
-            budget -= take
+            if media_ready(mut running[i], model, start + take) {
+                running[i].step_tokens = take.to_u32()
+                budget -= take
+            }
             i += 1u64
         } else if in_flight {
             // Drain this ticket, then retry with preemption enabled.
@@ -284,13 +319,17 @@ priv fn admit_waiting(
             seq_done_and_drop(move s, .Length, mut alloc, model)
             sent = true
         } else {
-            let start = alloc.reuse(s.all_tokens, mut s.blocks)
+            let start = if s.images.is_empty() {
+                alloc.reuse(s.all_tokens, mut s.blocks)
+            } else { 0u64 }
             s.num_computed = start.to_u32()
             s.published = s.blocks.len()
             let take = std.num.min(n - start, budget)
             if alloc_blocks_for_seq(mut s, start + take, mut alloc) {
-                s.step_tokens = take.to_u32()
-                budget -= take
+                if media_ready(mut s, model, start + take) {
+                    s.step_tokens = take.to_u32()
+                    budget -= take
+                }
                 running.push_linear(move s)
             } else {
                 reset_kv(mut s, mut alloc)
@@ -321,6 +360,7 @@ priv fn build_batch(mut running: Vec<SeqState>, bs: u32, mut batch: core.StepBat
             batch.positions.push(pos.to_u32())
             batch.slot_mapping.push(kv.slot_for_pos(s.blocks.view_of(), bs, pos.to_u32()))
         }
+        batch.attach_images(s.leases.view_of(), start.to_u32(), end.to_u32())
         let q_end = batch.token_ids.len().to_u32()
         batch.query_starts.push(q_end)
         batch.context_lens.push(end.to_u32())
@@ -364,7 +404,15 @@ priv fn retire(
             seq_drop(move s, mut alloc, model)
             return
         }
-        s.published = alloc.publish(s.all_tokens, s.blocks.view_of(), s.published, s.num_computed.to_u64())
+        if s.media_error is .Some(msg) {
+            let reason = msg.clone()
+            seq_fail_and_drop(move s, reason, mut alloc, model)
+            sent = true
+            return
+        }
+        if s.images.is_empty() {
+            s.published = alloc.publish(s.all_tokens, s.blocks.view_of(), s.published, s.num_computed.to_u64())
+        }
         if s.sample_slot >= 0i32 {
             let id = out[s.sample_slot.to_u64()]
             s.generated_count += 1u32
@@ -483,6 +531,11 @@ pub fn run_engine_actor(
         let woke = step_once(model, mut alloc, cfg, mut waiting, mut running, mut batch, mut out_tokens, mut pending)
         if woke {
             EngineNotifier.wake()
+        } else if pending.is_none() && !running.is_empty() {
+            // No text work is in flight while waiting for media. Wake early on new requests.
+            if cmd_rx.recv_timeout(100000u64) is .Ok(req) {
+                enqueue(move req, mut waiting, mut next_seq_id)
+            }
         }
     }
 

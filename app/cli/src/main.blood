@@ -13,6 +13,7 @@ priv enum BackendKind {
 }
 
 priv struct CliArgs {
+    image_paths: Vec<str>
     model_dir: str
     mode: InputMode
     max_new_tokens: u32
@@ -58,6 +59,7 @@ priv fn parse_u32_flag(val: str, flag: str) -> u32 fails { core.EngineError } {
 
 priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
     let model_dir = ""
+    let image_paths: Vec<str> = []
     let prompt_text = ""
     let has_prompt = false
     let ids_csv = ""
@@ -78,6 +80,9 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
         if arg == "--model" && i + 1u64 < args.len() {
             model_dir = args[i + 1u64].clone()
             i = i + 2u64
+        } else if arg == "--image" && i + 1u64 < args.len() {
+            image_paths.push(args[i + 1u64].clone())
+            i += 2u64
         } else if arg == "--prompt" && i + 1u64 < args.len() {
             prompt_text = args[i + 1u64].clone()
             has_prompt = true
@@ -149,7 +154,10 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
     if use_fp8 && (!use_cuda || backend != .Cuda) {
         fail core.EngineError.InvalidConfig { msg: "--fp8 requires --backend cuda on GPU" }
     }
-    CliArgs { model_dir, mode, max_new_tokens, max_seq_len, use_cuda, use_fp8, backend }
+    if !image_paths.is_empty() && (!has_prompt || has_ids || has_encode || raw) {
+        fail core.EngineError.InvalidConfig { msg: "--image requires a chat --prompt" }
+    }
+    CliArgs { image_paths, model_dir, mode, max_new_tokens, max_seq_len, use_cuda, use_fp8, backend }
 }
 
 priv fn format_ids(ids: [u32]) -> str {
@@ -178,6 +186,7 @@ priv fn run_stream_prompt(
     model: core.LoadedModel,
     tok: tokenizer.Tokenizer,
     prompt_ids: [u32],
+    images: Vec<core.Image>,
     max_new_tokens: u32,
 ) needs { std.sys.Stdio, core.ModelRunner } fails { core.EngineError } {
     let decoder = tokenizer.StreamDecoder.new(true)
@@ -194,7 +203,7 @@ priv fn run_stream_prompt(
         } else {
             Result<(), core.EngineError>.Ok(())
         }
-    })?
+    }, images)?
     write_stdout(decoder.flush())?
     write_stdout("\n")?
 
@@ -232,11 +241,24 @@ priv fn run_cli(cfg: CliArgs) needs { std.sys.Fs, std.sys.Stdio, core.ModelRunne
             let formatted = if raw {
                 text.clone()
             } else {
-                let msgs: Vec<tokenizer.ChatMessage> = [tokenizer.ChatMessage { role: "user", content: text.clone() }]
+                let content = ""
+                for _ in cfg.image_paths { content.push(core.image_placeholder()) }
+                content.push(text)
+                let msgs: Vec<tokenizer.ChatMessage> = [tokenizer.ChatMessage { role: "user", content }]
                 tokenizer.format_chat_qwen3(msgs.view_of(), enable_thinking, model.meta.vision.is_some())
             }
             let prompt_ids = tok.encode(formatted)
-            run_stream_prompt(model, tok, prompt_ids.view_of(), cfg.max_new_tokens)?
+            let images: Vec<core.Image> = []
+            if !cfg.image_paths.is_empty() {
+                if !model.supports_images() {
+                    fail core.EngineError.InvalidConfig { msg: "image input requires a CUDA vision model with nvJPEG" }
+                }
+                if model.meta.vision is .Some(vision) {
+                    for path in cfg.image_paths { images.push(core.Image.from_file(path)?) }
+                    core.expand_images(mut prompt_ids, mut images, vision.image_token_id, cfg.max_seq_len)?
+                }
+            }
+            run_stream_prompt(model, tok, prompt_ids.view_of(), images, cfg.max_new_tokens)?
         }
         .TokenIds { ids } => {
             let t0 = std.perf.now_ns()

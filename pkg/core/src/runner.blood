@@ -1,6 +1,7 @@
 namespace core
 
 pub struct StepBatch {
+    pub vision: Vec<VisionSlice> = []
     pub token_ids: Vec<u32>
     pub prev_sample_slots: Vec<i32>
     pub positions: Vec<u32>
@@ -31,6 +32,7 @@ pub fn StepBatch.new() -> StepBatch {
 }
 
 pub fn StepBatch.clear(mut b: StepBatch) {
+    b.vision.clear()
     b.token_ids.clear()
     b.prev_sample_slots.clear()
     b.positions.clear()
@@ -54,6 +56,12 @@ pub service ModelRunner {
     fn init_model(meta: ModelMeta) -> u64 fails { EngineError }
     fn load_weight(handle: u64, name: [u8], dtype: DType, shape: [i64], data: [u8]) fails { EngineError }
     fn finalize_model(handle: u64, num_kv_blocks: u32, block_size: u32) fails { EngineError }
+    fn supports_images(_handle: u64) -> bool { false }
+    fn encode_image(_handle: u64, _image: Image) -> u64 fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "this backend does not support image input" }
+    }
+    fn image_ready(_handle: u64, _id: u64) -> bool fails { EngineError } { true }
+    fn release_image(_handle: u64, _id: u64) {}
     fn submit_step(handle: u64, batch: StepBatch) -> u32 fails { EngineError }
     fn collect_step(handle: u64, slot: u32, mut out_tokens: [u32]) fails { EngineError }
     fn release_seq(handle: u64, seq_id: u64)
@@ -98,6 +106,10 @@ pub fn LoadedModel.from_dir(
     load_weights(handle, model_dir, meta.vision.is_some())?
     ModelRunner.finalize_model(handle, num_kv_blocks, block_size)?
     LoadedModel { handle, meta, num_kv_blocks, block_size }
+}
+
+pub fn LoadedModel.supports_images(m: LoadedModel) -> bool needs { ModelRunner } {
+    m.meta.vision.is_some() && ModelRunner.supports_images(m.handle)
 }
 
 /// Validates prompt fits within max_seq_len before any prefill work begins.
@@ -147,6 +159,7 @@ pub fn LoadedModel.generate_stream(
     max_new_tokens: u32,
     sampling: SamplingParams,
     emit: u32 -> Result<(), EngineError>,
+    images: Vec<Image> = [],
 ) -> FinishReason needs { ModelRunner } fails { EngineError } {
     m.validate_prompt(prompt_ids)?
     let bs = m.block_size.to_u64()
@@ -155,6 +168,8 @@ pub fn LoadedModel.generate_stream(
         fail EngineError.InvalidConfig { msg: "prompt length exceeds KV capacity $capacity" }
     }
     let limit = std.num.min(max_new_tokens.to_u64(), capacity - prompt_ids.len() + 1u64)
+    let leases = m.encode_images(images.view_of())?
+    defer m.release_images(move leases)
     let batch = StepBatch.new()
     let out: Vec<u32> = [0u32]
     let pending: Option<StepTicket> = .None
@@ -176,6 +191,7 @@ pub fn LoadedModel.generate_stream(
             batch.positions.push((end - 1u64).to_u32())
             batch.slot_mapping.push((end - 1u64).to_i32())
         }
+        batch.attach_images(leases.view_of(), (end - batch.token_ids.len()).to_u32(), end.to_u32())
         batch.query_starts.push(0u32)
         batch.query_starts.push(batch.token_ids.len().to_u32())
         batch.context_lens.push(end.to_u32())

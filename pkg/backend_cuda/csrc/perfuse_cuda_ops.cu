@@ -5,6 +5,10 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#ifdef PERFUSE_NVJPEG
+#include <nvjpeg.h>
+#include <cublas_v2.h>
+#endif
 
 #include <algorithm>
 #include <climits>
@@ -1132,7 +1136,8 @@ __global__ void fused_qkv_norm_rope_cache_kernel(
     int num_kv_heads,
     int head_dim,
     int block_size,
-    float eps
+    float eps,
+    const ushort2* image_grid = nullptr
 ) {
     int t = blockIdx.x;
     int h = blockIdx.y;
@@ -1142,6 +1147,7 @@ __global__ void fused_qkv_norm_rope_cache_kernel(
     int kv_dim = num_kv_heads * head_dim;
     int qkv_stride = q_dim + 2 * kv_dim;
     uint32_t pos = positions[t];
+    ushort2 hw = image_grid ? image_grid[t] : make_ushort2(0, 0);
 
     const __nv_bfloat16* qkv_row = qkv_buf + static_cast<size_t>(t) * qkv_stride;
     const __nv_bfloat16* cos_row = cos_cache + static_cast<size_t>(pos) * half;
@@ -1165,8 +1171,10 @@ __global__ void fused_qkv_norm_rope_cache_kernel(
             __nv_bfloat16 b_n = __hmul(__float2bfloat16(__bfloat162float(q_src[j + half]) * inv_rms), q_norm_w[j + half]);
             float af = __bfloat162float(a_n);
             float bf = __bfloat162float(b_n);
-            float cf = __bfloat162float(cos_row[j]);
-            float sf = __bfloat162float(sin_row[j]);
+            // Interleaved MRoPE [24,20,20]: leftover frequencies use time.
+            int offset = j >= 60 ? 0 : (j % 3 == 1 ? hw.x : (j % 3 == 2 ? hw.y : 0));
+            float cf = __bfloat162float(cos_row[offset * half + j]);
+            float sf = __bfloat162float(sin_row[offset * half + j]);
             q_dst[j] = __float2bfloat16(af * cf - bf * sf);
             q_dst[j + half] = __float2bfloat16(bf * cf + af * sf);
         }
@@ -1196,8 +1204,10 @@ __global__ void fused_qkv_norm_rope_cache_kernel(
             __nv_bfloat16 b_n = __hmul(__float2bfloat16(__bfloat162float(k_src[j + half]) * inv_rms), k_norm_w[j + half]);
             float af = __bfloat162float(a_n);
             float bf = __bfloat162float(b_n);
-            float cf = __bfloat162float(cos_row[j]);
-            float sf = __bfloat162float(sin_row[j]);
+            // Interleaved MRoPE [24,20,20]: leftover frequencies use time.
+            int offset = j >= 60 ? 0 : (j % 3 == 1 ? hw.x : (j % 3 == 2 ? hw.y : 0));
+            float cf = __bfloat162float(cos_row[offset * half + j]);
+            float sf = __bfloat162float(sin_row[offset * half + j]);
             k_dst[j] = __float2bfloat16(af * cf - bf * sf);
             k_dst[j + half] = __float2bfloat16(bf * cf + af * sf);
 
@@ -1952,6 +1962,7 @@ __global__ void fp8_w8a16_generic_gemm_kernel(
 }
 
 #include "linear.cuh"
+#include "vision.cuh"
 
 struct DecodeGraphEntry {
     cudaGraph_t graph = nullptr;
@@ -2040,6 +2051,12 @@ struct Qwen3CudaState {
 
     std::unordered_map<std::string, LoadedWeight> raw_weights;
 
+#ifdef PERFUSE_NVJPEG
+    std::unique_ptr<vision::Encoder> encoder;
+#endif
+    uint64_t next_image = 1;
+    std::unordered_map<uint64_t, std::unique_ptr<vision::Features>> images;
+    DeviceBuf image_grid;
     DeviceBuf embed_tokens;
     DeviceBuf final_norm;
     Linear lm_head;
@@ -2083,6 +2100,7 @@ struct Qwen3CudaState {
     bool finalized = false;
 
     ~Qwen3CudaState() {
+        images.clear();
         if (stream) cudaStreamSynchronize(stream);
         if (copy_stream) {
             cudaStreamSynchronize(copy_stream);
@@ -2884,7 +2902,8 @@ struct Qwen3CudaState {
     }
 
     // Prefill, chunked prefill, and mixed batches.
-    void launch_general_forward(int T, int num_seqs, int max_blocks_stride, int NS) {
+    void launch_general_forward(int T, int num_seqs, int max_blocks_stride, int NS,
+                                const vision::Batch& media) {
         const int H = static_cast<int>(cfg.hidden_size);
         const int I = static_cast<int>(cfg.intermediate_size);
         const int NH = static_cast<int>(cfg.num_attention_heads);
@@ -2899,6 +2918,7 @@ struct Qwen3CudaState {
             nullptr, 0, out_tokens_dev.as<uint32_t>());
         check_cuda(cudaGetLastError(), "embedding_lookup_kernel");
 
+        media.apply(stream, hidden_buf.as<__nv_bfloat16>(), H, 0);
         for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
             const CudaLayerWeights& lw = layers[l];
 
@@ -2913,7 +2933,7 @@ struct Qwen3CudaState {
                 cos_cache.as<__nv_bfloat16>(), sin_cache.as<__nv_bfloat16>(),
                 meta.positions, meta.slots,
                 k_cache[l].as<__nv_bfloat16>(), v_cache[l].as<__nv_bfloat16>(),
-                NH, NKV, D, static_cast<int>(block_size), cfg.rms_norm_eps);
+                NH, NKV, D, static_cast<int>(block_size), cfg.rms_norm_eps, media.grid);
             check_cuda(cudaGetLastError(), "fused_qkv_norm_rope_cache_kernel");
 
             dim3 attn_grid(T, NH);
@@ -2943,6 +2963,7 @@ struct Qwen3CudaState {
             check_cuda(cudaGetLastError(), "fused_gate_up_silu_kernel");
 
             project(lw.down, T, mlp_act_buf, hidden_buf, true);
+            if (l < 3) media.apply(stream, hidden_buf.as<__nv_bfloat16>(), H, l + 1);
         }
 
         if (NS <= 0) return;
@@ -3087,6 +3108,12 @@ struct Qwen3CudaState {
             lw.down = load_linear(I, {{p + "mlp.down_proj", H}});
         }
         check_cuda(cudaStreamSynchronize(stream), "finalize projection weights");
+#ifdef PERFUSE_NVJPEG
+        if (encoder) {
+            encoder->init(*this);
+            image_grid.ensure(size_t(cfg.max_seq_len) * sizeof(ushort2));
+        }
+#endif
         raw_weights.clear();
 
         size_t half = cfg.head_dim / 2;
@@ -3158,7 +3185,8 @@ struct Qwen3CudaState {
         uint32_t max_blocks_per_seq,
         const uint32_t* sample_token_indices_ptr, size_t sample_token_indices_len,
         const uint64_t* sample_seq_ids_ptr, size_t sample_seq_ids_len,
-        const PerfuseCudaSamplingParams* sampling_ptr, size_t sampling_len
+        const PerfuseCudaSamplingParams* sampling_ptr, size_t sampling_len,
+        const PerfuseCudaVisionSlice* vision_ptr, size_t vision_len
     ) {
         if (!finalized) throw std::runtime_error("model is not finalized");
         StepSlot& slot = slots[next_slot];
@@ -3201,7 +3229,26 @@ struct Qwen3CudaState {
                 throw std::runtime_error("kv slot out of range: " + std::to_string(slot_mapping_ptr[i]));
             }
         }
-        bool is_canonical_decode = (token_ids_len == num_seqs)
+        vision::Batch media{vision_ptr, vision_len, images};
+        if (vision_len) {
+            image_grid.ensure(token_ids_len * sizeof(ushort2));
+            media.grid = image_grid.as<ushort2>();
+            check_cuda(cudaMemsetAsync(media.grid, 0, token_ids_len * sizeof(ushort2), stream), "clear image offsets");
+            for (size_t i = 0; i < vision_len; ++i) {
+                const auto& s = vision_ptr[i];
+                auto& image = *images.at(s.id);
+                if (!s.count || size_t(s.image_offset) + s.count > size_t(image.rows)*image.cols ||
+                    size_t(s.batch_offset) + s.count > token_ids_len ||
+                    size_t(positions_ptr[s.batch_offset]) + std::max(image.rows, image.cols) > cfg.max_seq_len) {
+                    throw std::runtime_error("invalid image slice");
+                }
+                if (image.stream != stream) {
+                    check_cuda(cudaStreamWaitEvent(stream, image.ready, 0), "wait for vision features");
+                    image.stream = stream;
+                }
+            }
+        }
+        bool is_canonical_decode = !vision_len && (token_ids_len == num_seqs)
             && (sample_token_indices_len == num_seqs)
             && (num_seqs <= static_cast<size_t>(GRAPH_MAX_BATCH))
             && (static_cast<int>(max_blocks_per_seq) <= graph_max_blocks);
@@ -3228,10 +3275,10 @@ struct Qwen3CudaState {
                 }
             }
             if (is_canonical_decode) {
-                if (qs != s || qe != s + 1 || sample_token_indices_ptr[s] != s || positions_ptr[s] + 1 != ctx_len) {
+                if (qs != s || qe != s + 1 || sample_token_indices_ptr[s] != s) {
                     is_canonical_decode = false;
                 } else {
-                    uint32_t p = positions_ptr[s];
+                    uint32_t p = ctx_len - 1;
                     int32_t expected_slot = row[p / block_size] * static_cast<int32_t>(block_size) + static_cast<int32_t>(p % block_size);
                     if (slot_mapping_ptr[s] != expected_slot) {
                         is_canonical_decode = false;
@@ -3279,7 +3326,7 @@ struct Qwen3CudaState {
         if (is_canonical_decode) {
             check_cuda(cudaGraphLaunch(decode_graphs.at(T).exec, stream), "launch decode graph");
         } else {
-            launch_general_forward(T, num_seqs, stride, NS);
+            launch_general_forward(T, num_seqs, stride, NS, media);
         }
 
         // The next embedding reads out_tokens_dev directly. Snapshot before its sampler overwrites it.
@@ -3377,6 +3424,64 @@ int32_t perfuse_cuda_create(const PerfuseCudaModelConfig* cfg, uint64_t* out_han
     }
 }
 
+int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionConfig* config) {
+    if (!handle || !config) { set_error("invalid vision configuration"); return -1; }
+#ifdef PERFUSE_NVJPEG
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
+        state->encoder = std::make_unique<vision::Encoder>();
+        state->encoder->cfg = *config;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+#endif
+    return 0;
+}
+
+int32_t perfuse_cuda_supports_images(uint64_t handle) {
+#ifdef PERFUSE_NVJPEG
+    return handle && reinterpret_cast<Qwen3CudaState*>(handle)->encoder;
+#else
+    return 0;
+#endif
+}
+
+int32_t perfuse_cuda_encode_image(uint64_t handle, const uint8_t* data, size_t len,
+                                  uint32_t rows, uint32_t cols, uint64_t* out_id) {
+    clear_error();
+#ifdef PERFUSE_NVJPEG
+    auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
+    try {
+        if (!state || !state->finalized || !state->encoder || !out_id) throw std::runtime_error("no vision encoder");
+        auto image = state->encoder->encode(data, len, rows, cols);
+        *out_id = state->next_image++;
+        state->images.emplace(*out_id, std::move(image));
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+#else
+    set_error("CUDA backend built without nvJPEG");
+    return -1;
+#endif
+}
+
+int32_t perfuse_cuda_image_ready(uint64_t handle, uint64_t id) {
+    auto& images = reinterpret_cast<Qwen3CudaState*>(handle)->images;
+    auto it = images.find(id);
+    if (it == images.end()) { set_error("unknown image lease"); return -1; }
+    auto rc = cudaEventQuery(it->second->ready);
+    if (rc == cudaErrorNotReady) return 0;
+    if (rc != cudaSuccess) { set_error(cudaGetErrorString(rc)); return -1; }
+    return 1;
+}
+
+void perfuse_cuda_release_image(uint64_t handle, uint64_t id) {
+    if (handle) reinterpret_cast<Qwen3CudaState*>(handle)->images.erase(id);
+}
+
 int32_t perfuse_cuda_load_weight(
     uint64_t handle,
     const uint8_t* name_ptr, size_t name_len,
@@ -3392,7 +3497,7 @@ int32_t perfuse_cuda_load_weight(
     try {
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         std::string name(reinterpret_cast<const char*>(name_ptr), name_len);
-        if (name.rfind("model.visual.", 0) == 0) return 0;
+        if (name.rfind("model.visual.", 0) == 0 && !perfuse_cuda_supports_images(handle)) return 0;
 
         uint64_t numel = 1;
         std::vector<int64_t> shape(shape_len);
@@ -3478,6 +3583,7 @@ int32_t perfuse_cuda_submit_step(
     const uint32_t* sample_token_indices_ptr, size_t sample_token_indices_len,
     const uint64_t* sample_seq_ids_ptr, size_t sample_seq_ids_len,
     const PerfuseCudaSamplingParams* sampling_ptr, size_t sampling_len,
+    const PerfuseCudaVisionSlice* vision_ptr, size_t vision_len,
     uint32_t* out_slot
 ) {
     clear_error();
@@ -3496,7 +3602,7 @@ int32_t perfuse_cuda_submit_step(
             max_blocks_per_seq,
             sample_token_indices_ptr, sample_token_indices_len,
             sample_seq_ids_ptr, sample_seq_ids_len,
-            sampling_ptr, sampling_len
+            sampling_ptr, sampling_len, vision_ptr, vision_len
         );
         return 0;
     } catch (const std::exception& e) {
@@ -3540,7 +3646,7 @@ int32_t perfuse_cuda_execute_step(
         positions_ptr, positions_len, slot_mapping_ptr, slot_mapping_len, query_starts_ptr, query_starts_len,
         context_lens_ptr, context_lens_len, block_tables_ptr, block_tables_len, max_blocks_per_seq,
         sample_token_indices_ptr, sample_token_indices_len, sample_seq_ids_ptr, sample_seq_ids_len,
-        sampling_ptr, sampling_len, &slot);
+        sampling_ptr, sampling_len, nullptr, 0, &slot);
     return rc ? rc : perfuse_cuda_collect_step(handle, slot, out_tokens_ptr, out_tokens_len);
 }
 

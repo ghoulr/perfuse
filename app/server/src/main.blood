@@ -7,6 +7,7 @@ priv enum BackendKind {
 }
 
 priv struct ServerArgs {
+    image_dir: str
     model_dir: str
     model_id: str
     host_any: bool
@@ -33,6 +34,7 @@ priv fn parse_u64_flag(val: str, flag: str) -> u64 fails { core.EngineError } {
 
 priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let model_dir = ""
+    let image_dir = ""
     let model_id = "qwen3-0.6b"
     let host_any = false
     let port = 8000u16
@@ -52,6 +54,9 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         if arg == "--model" && i + 1u64 < args.len() {
             model_dir = args[i + 1u64].clone()
             i = i + 2u64
+        } else if arg == "--image-dir" && i + 1u64 < args.len() {
+            image_dir = args[i + 1u64].clone()
+            i += 2u64
         } else if arg == "--model-id" && i + 1u64 < args.len() {
             model_id = args[i + 1u64].clone()
             i = i + 2u64
@@ -142,7 +147,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     if use_fp8 && (!use_cuda || backend != .Cuda) {
         fail core.EngineError.InvalidConfig { msg: "--fp8 requires --backend cuda on GPU" }
     }
-    ServerArgs { model_dir, model_id, prefix_caching, host_any, port, max_seq_len, max_queue, num_kv_blocks, max_num_seqs, max_batched_tokens, use_cuda, use_fp8, backend }
+    ServerArgs { model_dir, image_dir, model_id, prefix_caching, host_any, port, max_seq_len, max_queue, num_kv_blocks, max_num_seqs, max_batched_tokens, use_cuda, use_fp8, backend }
 }
 
 priv fn run_server(
@@ -180,6 +185,7 @@ priv fn run_server(
     let (model, tok) = move loaded
     api.serve_on_signals(move model, tok, move signals, api.ServerOptions {
         host_any: cfg.host_any,
+        image_dir: cfg.image_dir.clone(),
         port: cfg.port,
         model_id: cfg.model_id.clone(),
         max_queue: cfg.max_queue,

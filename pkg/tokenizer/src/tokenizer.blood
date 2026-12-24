@@ -30,16 +30,13 @@ pub fn Tokenizer.from_file(path: str) -> Tokenizer needs { std.sys.Fs } fails { 
     } catch {
         std.sys.IoError { .. } => fail core.EngineError.Io { msg: "failed to mmap tokenizer.json: $path" }
     }
-    defer close_map_quiet(move map)
+    defer close_map(move map)
     Tokenizer.from_json_bytes(map.view_of())?
 }
 
-priv fn close_map_quiet(move m: std.ReadMap) {
-    try {
-        std.ReadMap.close(move m)?
-    } catch {
-        std.os.Errno { .. } => ()
-    }
+priv fn close_map(move m: std.ReadMap) {
+    let closed = try std.ReadMap.close(move m)
+    assert closed.is_ok()
 }
 
 pub fn Tokenizer.from_json_bytes(raw: [u8]) -> Tokenizer fails { core.EngineError } {

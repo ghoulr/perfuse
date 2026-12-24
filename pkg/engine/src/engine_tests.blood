@@ -7,12 +7,23 @@ priv struct MockState {
     overlapped: bool = false
     relayed: u32 = 0u32
     fail_collect: bool = false
+    active_images: u32 = 0u32
 }
 
 priv layer MockBatchRunner(st: std.sync.Shared<std.sync.Mutex<MockState>>): core.ModelRunner {
     fn init_model(_meta: core.ModelMeta) -> u64 fails { core.EngineError } { 1u64 }
     fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
     fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
+    fn encode_image(_h: u64, image: core.Image) -> u64 fails { core.EngineError } {
+        if image.bytes.is_empty() { fail core.EngineError.Backend { msg: "invalid test image" } }
+        std.sync.Shared.with_mutex(st, { mut s => s.active_images += 1u32 })
+        9u64
+    }
+    fn image_ready(_h: u64, _id: u64) -> bool fails { core.EngineError } { false }
+    fn release_image(_h: u64, id: u64) {
+        assert id == 9u64
+        std.sync.Shared.with_mutex(st, { mut s => s.active_images -= 1u32 })
+    }
     fn submit_step(_h: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
         if batch.token_ids.contains(1000u32) { fail core.EngineError.Backend { msg: "token out of range" } }
         std.sync.Shared.with_mutex(st, { mut s =>
@@ -315,5 +326,55 @@ test "rejected lookahead does not erase a completed sibling" {
         assert (try collect(model, move pending, mut out)).is_ok()
         std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
         std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+}
+
+test "pending media does not block a text sibling and cancellation returns its lease" {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st) } {
+        let model = test_model(4u32, 2u32, 8u32)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(4u32, 2u32)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let seq = 1u64
+        let vl = std.sync.Channel.new<TokenEvent>(8u64)
+        let text = std.sync.Channel.new<TokenEvent>(8u64)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let images: Vec<core.Image> = [core.Image { bytes: [1u8], rows: 1u32, cols: 2u32 }]
+        enqueue(EngineRequest.new([3u32, 3u32], 1u32, core.SamplingParams.greedy(), cancel.share(),
+            vl.sink(), move images), mut waiting, mut seq)
+        enqueue(EngineRequest.new([30u32], 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), text.sink()), mut waiting, mut seq)
+        let cfg = EngineConfig { max_num_batched_tokens: 2u32 }
+        for _ in 0u64..2u64 {
+            let _ = step_once(model, mut alloc, cfg, mut waiting, mut running, mut batch, mut out, mut pending)
+        }
+        let (tokens, reason) = collect_events(move text)
+        assert reason == .Some(core.FinishReason.Length) && tokens[0] == 31u32
+        assert std.sync.Shared.with_mutex(st, { s => s.active_images == 1u32 })
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel, { a => a.store(true, std.sync.Ordering.Release) })
+        let _ = step_once(model, mut alloc, cfg, mut waiting, mut running, mut batch, mut out, mut pending)
+        std.sync.Channel.release(move vl)
+        assert pending.is_none() && running.is_empty() && alloc.num_free() == 4u64
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+
+        let broken: Vec<core.Image> = [
+            core.Image { bytes: [1u8], rows: 1u32, cols: 1u32 },
+            core.Image { bytes: [], rows: 1u32, cols: 1u32 },
+        ]
+        let result = try model.encode_images(broken.view_of())
+        if move result is .Ok(unexpected) {
+            model.release_images(move unexpected)
+            assert false
+        }
+        assert std.sync.Shared.with_mutex(st, { s => s.active_images == 0u32 })
     }
 }

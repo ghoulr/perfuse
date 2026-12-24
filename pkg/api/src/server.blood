@@ -1,6 +1,7 @@
 namespace api
 
 pub struct ServerOptions {
+    pub image_dir: str = ""
     pub host_any: bool = false
     pub port: u16 = 8000u16
     pub model_id: str = "qwen3-0.6b"
@@ -87,7 +88,7 @@ priv fn json_reply(status: u16, move body: str) -> http.Response {
     http.Response.text(status, move body).with_content_type("application/json")
 }
 
-priv fn error_reply(err: ApiError) -> http.Response {
+priv fn error_reply(err: Error) -> http.Response {
     match err {
         .BadRequest { msg } => json_reply(400u16, encode_error_json(msg, "invalid_request_error", "invalid_request"))
         .NotFound { msg } => json_reply(404u16, encode_error_json(msg, "invalid_request_error", "not_found"))
@@ -223,11 +224,13 @@ priv fn pull_flight(
                         return http.PullStep.Done
                     }
                     .Failed { msg } => {
+                        let error = encode_error_json(msg, "server_error", "engine_error")
                         if f.stream {
-                            push_sse_data(mut out, encode_error_json(msg, "server_error", "engine_error"))
-                            return http.PullStep.Done
+                            push_sse_data(mut out, error)
+                        } else {
+                            out.push_str(error)
                         }
-                        return http.PullStep.Abort
+                        return http.PullStep.Done
                     }
                 }
             }
@@ -244,9 +247,52 @@ priv fn pull_flight(
     http.PullStep.Wait
 }
 
+priv fn read_image(url: str, dir: str) -> core.Image needs { std.sys.Fs } fails { core.EngineError } {
+    let prefix = "data:image/jpeg;base64,"
+    if url.starts_with(prefix) {
+        let bytes = try {
+            std.enc.base64_decode_vec(url[prefix.len()..url.len()], .Standard)?
+        } catch {
+            std.Malformed { .. } => fail core.EngineError.InvalidConfig { msg: "invalid base64 image" }
+        }
+        return core.Image.from_bytes(move bytes)?
+    }
+    let name = if url.starts_with("file://") { url[7u64..url.len()].clone() } else { url.clone() }
+    if dir.is_empty() || name.is_empty() || name.starts_with(".") ||
+        name.contains("/") || name.contains("\\") || name.contains(":") || name.contains("\0") {
+        fail core.EngineError.InvalidConfig { msg: "expected a JPEG data URI or a filename under --image-dir" }
+    }
+    core.Image.from_file(std.path.join(dir, name))?
+}
+
+priv fn prepare_images(
+    urls: [str],
+    dir: str,
+    token: Option<u32>,
+    mut ids: Vec<u32>,
+    capacity: u32,
+) -> Vec<core.Image> needs { std.sys.Fs } fails { core.EngineError } {
+    let .Some(id) = token else {
+        fail core.EngineError.InvalidConfig { msg: "image input requires a vision model and a CUDA backend with nvJPEG" }
+    }
+    let images: Vec<core.Image> = []
+    let size = 0u64
+    for url in urls {
+        let image = read_image(url, dir)?
+        size += image.bytes.len()
+        if size > 16777216u64 {
+            fail core.EngineError.InvalidConfig { msg: "combined image size exceeds 16 MiB" }
+        }
+        images.push(image)
+    }
+    core.expand_images(mut ids, mut images, id, capacity)?
+    images
+}
+
 priv fn submit_generation(
     meta: http.RequestMeta,
     move prompt_ids: Vec<u32>,
+    move images: Vec<core.Image>,
     max_new_tokens: u32,
     sampling: core.SamplingParams,
     stream: bool,
@@ -259,16 +305,16 @@ priv fn submit_generation(
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
 ) -> http.Outcome needs { std.sys.Clock } {
     if prompt_ids.is_empty() {
-        return http.Outcome.Reply(error_reply(ApiError.BadRequest { msg: "encoded prompt is empty" }))
+        return http.Outcome.Reply(error_reply(Error.BadRequest { msg: "encoded prompt is empty" }))
     }
     if prompt_ids.len() > max_seq_len.to_u64() {
-        return http.Outcome.Reply(error_reply(ApiError.BadRequest {
+        return http.Outcome.Reply(error_reply(Error.BadRequest {
             msg: "prompt has ${prompt_ids.len()} tokens, exceeding effective capacity $max_seq_len",
         }))
     }
     let in_flight = std.sync.Shared.with_mutex(flights, { st => st.items.len() })
     if in_flight >= max_queue {
-        return http.Outcome.Reply(error_reply(ApiError.TooManyRequests { msg: "inference queue is full" }))
+        return http.Outcome.Reply(error_reply(Error.TooManyRequests { msg: "inference queue is full" }))
     }
 
     let max_stop_len = 0u64
@@ -290,6 +336,7 @@ priv fn submit_generation(
         sampling,
         move cancel_b,
         move ev_tx,
+        move images,
     )
 
     match cmd_tx.try_send(move eng_req) {
@@ -298,13 +345,13 @@ priv fn submit_generation(
             engine.EngineRequest.drop_unused(move item)
             std.sync.Shared.release_atomic(move cancel_a)
             std.sync.Channel.release(move ev_ch)
-            return http.Outcome.Reply(error_reply(ApiError.TooManyRequests { msg: "inference queue is full" }))
+            return http.Outcome.Reply(error_reply(Error.TooManyRequests { msg: "inference queue is full" }))
         }
         .Err(.Closed { item }) => {
             engine.EngineRequest.drop_unused(move item)
             std.sync.Shared.release_atomic(move cancel_a)
             std.sync.Channel.release(move ev_ch)
-            return http.Outcome.Reply(error_reply(ApiError.Internal { msg: "inference engine stopped" }))
+            return http.Outcome.Reply(error_reply(Error.Internal { msg: "inference engine stopped" }))
         }
     }
 
@@ -363,6 +410,8 @@ priv fn remove_flight(flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>, fi
 
 priv layer OpenAiExchange(
     vl: bool,
+    image_token: Option<u32>,
+    image_dir: str,
     model_id: str,
     model_created: u64,
     max_seq_len: u32,
@@ -370,7 +419,7 @@ priv layer OpenAiExchange(
     tok: tokenizer.Tokenizer,
     cmd_tx: std.sync.Sink<engine.EngineRequest>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
-): http.Exchange needs { std.sys.Clock } {
+): http.Exchange needs { std.sys.Clock, std.sys.Fs } {
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/health", 1u32)?
@@ -396,24 +445,32 @@ priv layer OpenAiExchange(
             1u32 => http.Outcome.Reply(json_reply(200u16, r#"{"status":"ok"}"#))
             2u32 => http.Outcome.Reply(json_reply(200u16, encode_models_json(model_id, model_created)))
             3u32 => {
-                let parsed: Result<ChatRequest, ApiError> = try {
-                    Result<ChatRequest, ApiError>.Ok(parse_chat_request(req.body_bytes())?)
+                let parsed: Result<ChatRequest, Error> = try {
+                    Result<ChatRequest, Error>.Ok(parse_chat_request(req.body_bytes())?)
                 } catch {
-                    e => Result<ChatRequest, ApiError>.Err(e)
+                    e => Result<ChatRequest, Error>.Err(e)
                 }
                 match parsed {
                     .Err(err) => http.Outcome.Reply(error_reply(err))
                     .Ok(chat_req) => {
                         if chat_req.model != model_id {
-                            return http.Outcome.Reply(error_reply(ApiError.NotFound {
+                            return http.Outcome.Reply(error_reply(Error.NotFound {
                                 msg: "model '${chat_req.model}' not found; loaded model is '$model_id'",
                             }))
                         }
                         let formatted = tokenizer.format_chat_qwen3(chat_req.messages.view_of(), chat_req.enable_thinking, vl)
                         let prompt_ids = tok.encode(formatted)
+                        let images: Vec<core.Image> = if chat_req.image_urls.is_empty() { [] } else {
+                            try {
+                                prepare_images(chat_req.image_urls.view_of(), image_dir, image_token, mut prompt_ids, max_seq_len)?
+                            } catch {
+                                e => return http.Outcome.Reply(error_reply(Error.BadRequest { msg: "$e" }))
+                            }
+                        }
                         submit_generation(
                             meta,
                             move prompt_ids,
+                            move images,
                             chat_req.max_tokens,
                             chat_req.sampling,
                             chat_req.stream,
@@ -429,16 +486,16 @@ priv layer OpenAiExchange(
                 }
             }
             4u32 => {
-                let parsed: Result<CompletionRequest, ApiError> = try {
-                    Result<CompletionRequest, ApiError>.Ok(parse_completion_request(req.body_bytes())?)
+                let parsed: Result<CompletionRequest, Error> = try {
+                    Result<CompletionRequest, Error>.Ok(parse_completion_request(req.body_bytes())?)
                 } catch {
-                    e => Result<CompletionRequest, ApiError>.Err(e)
+                    e => Result<CompletionRequest, Error>.Err(e)
                 }
                 match parsed {
                     .Err(err) => http.Outcome.Reply(error_reply(err))
                     .Ok(cmpl_req) => {
                         if cmpl_req.model != model_id {
-                            return http.Outcome.Reply(error_reply(ApiError.NotFound {
+                            return http.Outcome.Reply(error_reply(Error.NotFound {
                                 msg: "model '${cmpl_req.model}' not found; loaded model is '$model_id'",
                             }))
                         }
@@ -446,6 +503,7 @@ priv layer OpenAiExchange(
                         submit_generation(
                             meta,
                             move prompt_ids,
+                            [],
                             cmpl_req.max_tokens,
                             cmpl_req.sampling,
                             cmpl_req.stream,
@@ -461,7 +519,7 @@ priv layer OpenAiExchange(
                 }
             }
             5u32 | 6u32 | 7u32 => http.Outcome.Reply(http.Response.status(204u16))
-            _ => http.Outcome.Reply(error_reply(ApiError.NotFound { msg: "endpoint not found" }))
+            _ => http.Outcome.Reply(error_reply(Error.NotFound { msg: "endpoint not found" }))
         }
     }
 
@@ -497,6 +555,7 @@ pub fn serve_on_signals(
     move signals: std.sys.SignalWatcher,
     opts: ServerOptions,
 ) needs {
+    std.sys.Fs,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
@@ -506,12 +565,18 @@ pub fn serve_on_signals(
     core.ModelRunner,
 } fails { core.EngineError } {
     let vl = model.meta.vision.is_some()
+    let image_token = if model.supports_images() && model.meta.vision is .Some(v) {
+        Option<u32>.Some(v.image_token_id)
+    } else { Option<u32>.None }
+    let image_dir = std.sync.Shared.new(opts.image_dir.clone())
+    defer std.sync.Shared.release(move image_dir)
     let model_created = now_unix_secs()
     let addr = if opts.host_any { http.ANY_ADDR } else { http.LOOPBACK }
     let (srv, handle) = try {
         http.BoundServer.bind(http.ServerConfig {
             addr,
             port: opts.port,
+            config: http.Config { max_body: if image_token.is_some() { 24u64 * 1048576u64 } else { 1048576u64 } },
             drain_ms: opts.drain_ms,
         })?
     } catch {
@@ -559,6 +624,9 @@ pub fn serve_on_signals(
 
     let http_err: Option<str> = scope {
         let t_http = fork {
+            let dir_ref = image_dir.share()
+            defer std.sync.Shared.release(move dir_ref)
+            let dir = std.sync.Shared.with<str, str>(dir_ref, { s => s.clone() })
             let tx = cmd_tx.share()
             defer std.sync.Sink.release(move tx)
             let mid_ref = model_id_shared.share()
@@ -593,7 +661,7 @@ pub fn serve_on_signals(
                             defer flights_store_drop(move flights)
 
                             provide {
-                                OpenAiExchange(vl, model_id, model_created, effective_max_seq, max_queue, tok_copy, tx, flights),
+                                OpenAiExchange(vl, image_token, dir, model_id, model_created, effective_max_seq, max_queue, tok_copy, tx, flights),
                                 http.Ticker.None,
                                 http.SseHub.None,
                                 http.WorkerLane.None,
@@ -604,7 +672,7 @@ pub fn serve_on_signals(
                                     Option<str>.None
                                 } catch {
                                     std.sys.IoError { .. } => Option<str>.Some("http server I/O error")
-                                    _ => Option<str>.Some("route conflict")
+                                    conflict => Option<str>.Some("route conflict: $conflict")
                                 }
                             }
                         }

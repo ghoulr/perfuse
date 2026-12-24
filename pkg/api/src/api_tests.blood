@@ -16,12 +16,10 @@ test "parse_chat_request handles defaults and stop variants" {
 
 test "parse_chat_request rejects trailing garbage and >4 stops" {
     let trailing: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}xyz"#
-    let rejected_tail = try { let _ = parse_chat_request(trailing)?; false } catch { _ => true }
-    assert rejected_tail
+    assert (try parse_chat_request(trailing)).is_err()
 
     let too_many_stops: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stop":["a","b","c","d","e"]}"#
-    let rejected_stops = try { let _ = parse_chat_request(too_many_stops)?; false } catch { _ => true }
-    assert rejected_stops
+    assert (try parse_chat_request(too_many_stops)).is_err()
 }
 
 test "encode_chat_response_json and sse chunk produce valid JSON" {
@@ -36,4 +34,14 @@ test "encode_chat_response_json and sse chunk produce valid JSON" {
     let c2 = std.json.Cursor.new(cb)
     assert c2.field("object")?.as_str()? == "chat.completion.chunk"
     assert c2.field("choices")?.index(0u64)?.field("delta")?.field("content")?.as_str()? == "hi"
+}
+
+test "chat content preserves mixed text and images in order and rejects unknown parts" {
+    let raw: [u8] = r#"{"model":"vl","messages":[{"role":"user","content":[{"type":"text","text":"A"},{"type":"image_url","image_url":{"url":"first.jpg"}},{"type":"text","text":"B"},{"type":"image_url","image_url":{"url":"second.jpg"}}]}]}"#
+    let req = parse_chat_request(raw)?
+    assert req.image_urls.len() == 2u64
+    assert req.image_urls[0] == "first.jpg" && req.image_urls[1] == "second.jpg"
+    assert req.messages[0].content == "A<|vision_start|><|image_pad|><|vision_end|>B<|vision_start|><|image_pad|><|vision_end|>"
+    let bad: [u8] = r#"{"model":"vl","messages":[{"role":"user","content":[{"type":"video_url"}]}]}"#
+    assert (try parse_chat_request(bad)).is_err()
 }

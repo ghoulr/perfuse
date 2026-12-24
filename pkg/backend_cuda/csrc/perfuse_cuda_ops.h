@@ -24,6 +24,16 @@ typedef struct PerfuseCudaModelConfig {
     uint8_t _pad;
 } PerfuseCudaModelConfig;
 
+typedef struct PerfuseCudaVisionConfig {
+    uint32_t depth, hidden_size, intermediate_size, num_heads, num_position_embeddings;
+    uint32_t patch_size, merge_size, image_token_id, deepstack[3];
+} PerfuseCudaVisionConfig;
+
+typedef struct PerfuseCudaVisionSlice {
+    uint64_t id;
+    uint32_t batch_offset, image_offset, count, _pad;
+} PerfuseCudaVisionSlice;
+
 typedef struct PerfuseCudaSamplingParams {
     float temperature;
     float top_p;
@@ -34,6 +44,13 @@ typedef struct PerfuseCudaSamplingParams {
 uint64_t perfuse_cuda_last_error(uint8_t* out_buf, size_t out_cap);
 
 int32_t perfuse_cuda_create(const PerfuseCudaModelConfig* cfg, uint64_t* out_handle);
+
+int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionConfig* config);
+int32_t perfuse_cuda_supports_images(uint64_t handle);
+int32_t perfuse_cuda_encode_image(uint64_t handle, const uint8_t* data, size_t len,
+                                  uint32_t rows, uint32_t cols, uint64_t* out_id);
+int32_t perfuse_cuda_image_ready(uint64_t handle, uint64_t id);
+void perfuse_cuda_release_image(uint64_t handle, uint64_t id);
 
 int32_t perfuse_cuda_load_weight(
     uint64_t handle,
@@ -71,6 +88,8 @@ int32_t perfuse_cuda_submit_step(
     size_t sample_seq_ids_len,
     const PerfuseCudaSamplingParams* sampling_ptr,
     size_t sampling_len,
+    const PerfuseCudaVisionSlice* vision_ptr,
+    size_t vision_len,
     uint32_t* out_slot
 );
 
