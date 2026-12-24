@@ -20,7 +20,7 @@ pub fn SafetensorsFile.open(path: str) -> SafetensorsFile needs { std.sys.Fs } f
     } catch {
         std.sys.IoError { .. } => fail EngineError.Io { msg: "failed to mmap safetensors: $path" }
     }
-    errdefer close_map_quiet(move map)
+    errdefer close_map(move map)
 
     if map.len() < 8u64 {
         fail EngineError.InvalidWeights { msg: "safetensors file too short: $path" }
@@ -47,19 +47,17 @@ pub fn SafetensorsFile.tensor_bytes(f: SafetensorsFile, entry: TensorEntry) -> [
 
 pub fn SafetensorsFile.close(move f: SafetensorsFile) {
     let SafetensorsFile { map, .. } = move f
-    close_map_quiet(move map)
+    close_map(move map)
 }
 
-priv fn close_map_quiet(move m: std.ReadMap) {
-    try {
-        std.ReadMap.close(move m)?
-    } catch {
-        std.os.Errno { .. } => ()
-    }
+priv fn close_map(move m: std.ReadMap) {
+    let closed = try std.ReadMap.close(move m)
+    assert closed.is_ok()
 }
 
 priv fn parse_safetensors_header(header_bytes: [u8], payload_len: u64) -> Vec<TensorEntry> fails { EngineError } {
     let entries: Vec<TensorEntry> = []
+    let names: Set<str> = Set.new()
     let cur = std.json.Cursor.new(header_bytes)
     try {
         while true {
@@ -69,6 +67,9 @@ priv fn parse_safetensors_header(header_bytes: [u8], payload_len: u64) -> Vec<Te
                 continue
             } else {
                 let name = field.key_str()?
+                if !names.insert(name.clone()) {
+                    fail EngineError.InvalidWeights { msg: "duplicate tensor: $name" }
+                }
                 let entry = parse_tensor_entry(move name, field.value, payload_len)?
                 entries.push(move entry)
             }
@@ -77,6 +78,17 @@ priv fn parse_safetensors_header(header_bytes: [u8], payload_len: u64) -> Vec<Te
         std.json.Bad { .. } => fail EngineError.InvalidWeights { msg: "malformed safetensors JSON header" }
         _ => ?
     }
+    entries.sort_by { a, b =>
+        if a.data_start == b.data_start { a.data_end.cmp(b.data_end) } else { a.data_start.cmp(b.data_start) }
+    }
+    let offset = 0u64
+    for entry in entries {
+        if entry.data_start != offset {
+            fail EngineError.InvalidWeights { msg: "overlapping or missing tensor data before ${entry.name}" }
+        }
+        offset = entry.data_end
+    }
+    if offset != payload_len { fail EngineError.InvalidWeights { msg: "unclaimed safetensors payload" } }
     entries
 }
 
@@ -84,6 +96,16 @@ priv fn parse_tensor_entry(move name: str, obj: std.json.Cursor, payload_len: u6
     let dtype_str = obj.field("dtype")?.as_str()?
     let dtype = DType.from_safetensors(dtype_str)?
 
+    let size = match dtype {
+        .Bf16 => 2u64
+        .F16 => 2u64
+        .I16 => 2u64
+        .U16 => 2u64
+        .F32 => 4u64
+        .I32 => 4u64
+        .U32 => 4u64
+        _ => 1u64
+    }
     let shape: Vec<i64> = []
     let shape_cur = obj.field("shape")?
     while true {
@@ -93,47 +115,180 @@ priv fn parse_tensor_entry(move name: str, obj: std.json.Cursor, payload_len: u6
         if d < 0i64 {
             fail EngineError.InvalidWeights { msg: "negative dimension in tensor $name" }
         }
+        if d != 0i64 && size > std.u64.MAX / d.to_u64() {
+            fail EngineError.InvalidWeights { msg: "size overflow in tensor $name" }
+        }
+        size *= d.to_u64()
         shape.push(d)
     }
 
     let off_cur = obj.field("data_offsets")?
     let data_start = off_cur.index(0u64)?.as_u64()?
     let data_end = off_cur.index(1u64)?.as_u64()?
-    if data_end < data_start || data_end > payload_len {
+    if data_end < data_start || data_end > payload_len || data_end - data_start != size {
         fail EngineError.InvalidWeights { msg: "invalid data_offsets for tensor $name" }
     }
 
     TensorEntry { name, dtype, shape, data_start, data_end }
 }
 
-pub fn load_config_json(path: str, max_seq_len: u32, use_cuda: bool, use_fp8: bool = false) -> ModelMeta needs { std.sys.Fs } fails { EngineError } {
-    let text = try {
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } fails { EngineError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail EngineError.Io { msg: "failed to check $path: $e" }
+    }
+}
+
+priv fn read_json(path: str) -> str needs { std.sys.Fs } fails { EngineError } {
+    try {
         std.sys.Fs.read_text(path)?
     } catch {
-        std.sys.IoError { .. } => fail EngineError.Io { msg: "failed to read config.json: $path" }
-        std.Malformed { .. } => fail EngineError.InvalidConfig { msg: "config.json is not valid UTF-8" }
+        std.sys.IoError { .. } => fail EngineError.Io { msg: "failed to read $path" }
+        std.Malformed { .. } => fail EngineError.InvalidConfig { msg: "invalid UTF-8 in $path" }
     }
+}
 
-    let bytes: [u8] = text
-    let cur = std.json.Cursor.new(bytes)
+priv fn weight_map(index: str) -> Map<str, str> fails { EngineError } {
+    let names: Map<str, str> = Map.new()
     try {
-        let vocab_size = cur.field("vocab_size")?.as_u64()?.to_u32()
-        let hidden_size = cur.field("hidden_size")?.as_u64()?.to_u32()
-        let intermediate_size = cur.field("intermediate_size")?.as_u64()?.to_u32()
-        let num_hidden_layers = cur.field("num_hidden_layers")?.as_u64()?.to_u32()
-        let num_attention_heads = cur.field("num_attention_heads")?.as_u64()?.to_u32()
-        let num_key_value_heads = cur.u64_or("num_key_value_heads", num_attention_heads.to_u64())?.to_u32()
-        if vocab_size == 0u32 || hidden_size == 0u32 || num_hidden_layers == 0u32 {
-            fail EngineError.InvalidConfig { msg: "invalid zero dimension in config.json" }
+        let fields = std.json.Cursor.new(index).field("weight_map")?
+        while fields.next_field()? is .Some(field) {
+            let file = field.value.as_str()?
+            let name = field.key_str()?
+            if !file.ends_with(".safetensors") || file.contains("/") || file.contains("\\") || file.contains("\0") {
+                fail EngineError.InvalidWeights { msg: "invalid shard file: $file" }
+            }
+            if names.contains(name) {
+                fail EngineError.InvalidWeights { msg: "duplicate indexed tensor: $name" }
+            }
+            names.insert(name, file)
         }
-        if num_attention_heads == 0u32 || num_key_value_heads == 0u32 || num_attention_heads % num_key_value_heads != 0u32 {
+    } catch {
+        std.json.Bad { .. } => fail EngineError.InvalidWeights { msg: "invalid safetensors index" }
+        _ => ?
+    }
+    if names.is_empty() { fail EngineError.InvalidWeights { msg: "empty safetensors index" } }
+    names
+}
+
+/// Map only one shard at a time. The backend must own its copy before load_weight returns.
+priv fn load_shard(
+    handle: u64,
+    dir: str,
+    shard: str,
+    indexed: bool,
+    mut names: Map<str, str>,
+    vl: bool,
+) needs { std.sys.Fs, ModelRunner } fails { EngineError } {
+    let file = SafetensorsFile.open(std.path.join(dir, shard))?
+    defer SafetensorsFile.close(move file)
+    for entry in file.tensors {
+        if indexed {
+            let .Some(expected) = names.remove(entry.name) else {
+                fail EngineError.InvalidWeights { msg: "unindexed tensor ${entry.name} in $shard" }
+            }
+            if expected != shard {
+                fail EngineError.InvalidWeights { msg: "wrong shard for ${entry.name}: $shard" }
+            }
+        }
+        let prefix = "model.language_model."
+        if vl && entry.name.starts_with(prefix) {
+            let name = "model.${entry.name[prefix.len()..entry.name.len()]}"
+            ModelRunner.load_weight(handle, name, entry.dtype, entry.shape.view_of(), file.tensor_bytes(entry))?
+        } else {
+            ModelRunner.load_weight(handle, entry.name, entry.dtype, entry.shape.view_of(), file.tensor_bytes(entry))?
+        }
+    }
+}
+
+priv fn load_weights(handle: u64, dir: str, vl: bool) needs { std.sys.Fs, ModelRunner } fails { EngineError } {
+    let path = std.path.join(dir, "model.safetensors.index.json")
+    let names: Map<str, str> = Map.new()
+    if !file_exists(path)? {
+        load_shard(handle, dir, "model.safetensors", false, mut names, vl)?
+        return
+    }
+    names = weight_map(read_json(path)?)?
+    let shards: Set<str> = Set.new()
+    for file in names.values_view() {
+        let _ = shards.insert(file.clone())
+    }
+    for file in shards.items_view() {
+        load_shard(handle, dir, file, true, mut names, vl)?
+    }
+    if !names.is_empty() {
+        fail EngineError.InvalidWeights { msg: "missing indexed tensor: ${names.keys_view()[0]}" }
+    }
+}
+
+priv fn dimension(n: u64) -> u32 fails { EngineError } {
+    if n == 0u64 || n > 2147483647u64 {
+        fail EngineError.InvalidConfig { msg: "invalid model dimension: $n" }
+    }
+    n.to_u32()
+}
+
+priv fn vision_config(root: std.json.Cursor, hidden: u32, vocab: u32) -> VisionConfig fails { std.json.Bad, EngineError } {
+    let vision = root.field("vision_config")?
+    let stack = vision.field("deepstack_visual_indexes")?
+    let depth = dimension(vision.field("depth")?.as_u64()?)?
+    let size = dimension(vision.field("hidden_size")?.as_u64()?)?
+    let heads = dimension(vision.field("num_heads")?.as_u64()?)?
+    let id = root.field("image_token_id")?.as_u64()?
+    let a = stack.index(0u64)?.as_u64()?
+    let b = stack.index(1u64)?.as_u64()?
+    let c = stack.index(2u64)?.as_u64()?
+    if id >= vocab.to_u64() || size % heads != 0u32 || a >= b || b >= c || c >= depth.to_u64() ||
+        vision.field("out_hidden_size")?.as_u64()? != hidden.to_u64() ||
+        vision.field("in_channels")?.as_u64()? != 3u64 ||
+        vision.field("temporal_patch_size")?.as_u64()? != 2u64 {
+        fail EngineError.InvalidConfig { msg: "invalid Qwen3-VL vision configuration" }
+    }
+    VisionConfig {
+        depth, hidden_size: size, num_heads: heads,
+        intermediate_size: dimension(vision.field("intermediate_size")?.as_u64()?)?,
+        num_position_embeddings: dimension(vision.field("num_position_embeddings")?.as_u64()?)?,
+        patch_size: dimension(vision.field("patch_size")?.as_u64()?)?,
+        merge_size: dimension(vision.field("spatial_merge_size")?.as_u64()?)?,
+        image_token_id: id.to_u32(), deepstack0: a.to_u32(), deepstack1: b.to_u32(), deepstack2: c.to_u32(),
+    }
+}
+
+pub fn load_config_json(path: str, max_seq_len: u32, use_cuda: bool, use_fp8: bool = false) -> ModelMeta needs { std.sys.Fs } fails { EngineError } {
+    let text = read_json(path)?
+    let root = std.json.Cursor.new(text)
+    try {
+        let kind = root.str_or("model_type", "qwen3")?
+        let vl = kind == "qwen3_vl"
+        if !vl && kind != "qwen3" {
+            fail EngineError.InvalidConfig { msg: "unsupported model_type: $kind" }
+        }
+        let cur = if vl { root.field("text_config")? } else { root }
+        let vocab_size = dimension(cur.field("vocab_size")?.as_u64()?)?
+        let hidden_size = dimension(cur.field("hidden_size")?.as_u64()?)?
+        let intermediate_size = dimension(cur.field("intermediate_size")?.as_u64()?)?
+        let num_hidden_layers = dimension(cur.field("num_hidden_layers")?.as_u64()?)?
+        let num_attention_heads = dimension(cur.field("num_attention_heads")?.as_u64()?)?
+        let num_key_value_heads = dimension(cur.u64_or("num_key_value_heads", num_attention_heads.to_u64())?)?
+        if num_attention_heads % num_key_value_heads != 0u32 {
             fail EngineError.InvalidConfig { msg: "invalid attention head counts in config.json" }
         }
         let default_head_dim = hidden_size.to_u64() / num_attention_heads.to_u64()
-        let head_dim = cur.u64_or("head_dim", default_head_dim)?.to_u32()
-        if head_dim == 0u32 || head_dim % 2u32 != 0u32 {
-            fail EngineError.InvalidConfig { msg: "head_dim must be a positive even number" }
+        let head_dim = dimension(cur.u64_or("head_dim", default_head_dim)?)?
+        if head_dim % 2u32 != 0u32 || head_dim > 512u32 ||
+            (num_attention_heads.to_u64() + 2u64 * num_key_value_heads.to_u64()) * head_dim.to_u64() > 2147483647u64 ||
+            intermediate_size > 1073741823u32 {
+            fail EngineError.InvalidConfig { msg: "invalid projection dimensions in config.json" }
         }
+        let vision = if vl {
+            Option<VisionConfig>.Some(vision_config(root, hidden_size, vocab_size)?)
+        } else {
+            Option<VisionConfig>.None
+        }
+        let quantization_config = if root.opt_field("quantization_config")? is .Some(q) {
+            std.text.from_utf8_slice(q.raw()?)?
+        } else { "" }
         let rms_norm_eps = cur.f64_or("rms_norm_eps", 1e-6)?.to_f32()
         let rope_theta = cur.f64_or("rope_theta", 1000000.0)?.to_f32()
         let tie_emb = cur.bool_or("tie_word_embeddings", false)?
@@ -156,8 +311,9 @@ pub fn load_config_json(path: str, max_seq_len: u32, use_cuda: bool, use_fp8: bo
             use_fp8: if use_fp8 { 1u8 } else { 0u8 },
             _pad: 0u8,
         }
-        ModelMeta { config: cfg, eos_token_ids, bos_token_id }
+        ModelMeta { config: cfg, vision, quantization_config, eos_token_ids, bos_token_id }
     } catch {
+        std.Malformed { .. } => fail EngineError.InvalidConfig { msg: "invalid quantization_config" }
         std.json.Bad { .. } => fail EngineError.InvalidConfig { msg: "malformed config.json: $path" }
         _ => ?
     }
@@ -165,16 +321,11 @@ pub fn load_config_json(path: str, max_seq_len: u32, use_cuda: bool, use_fp8: bo
 
 /// Appends any additional `eos_token_id` entries from `generation_config.json` (int or array).
 pub fn merge_generation_config(path: str, mut meta: ModelMeta) needs { std.sys.Fs } fails { EngineError } {
-    let exists = std.sys.Fs.exists(path) ?? false
+    let exists = file_exists(path)?
     if !exists {
         return
     }
-    let text = try {
-        std.sys.Fs.read_text(path)?
-    } catch {
-        std.sys.IoError { .. } => fail EngineError.Io { msg: "failed to read generation_config.json: $path" }
-        std.Malformed { .. } => fail EngineError.InvalidConfig { msg: "generation_config.json is not valid UTF-8" }
-    }
+    let text = read_json(path)?
     let bytes: [u8] = text
     let cur = std.json.Cursor.new(bytes)
     try {

@@ -50,9 +50,12 @@ priv fn fetch_last_error() -> str needs { TorchFfi } {
 }
 
 pub layer Live: core.ModelRunner needs { TorchFfi } {
-    fn init_model(cfg: core.ModelConfig) -> u64 fails { core.EngineError } {
+    fn init_model(meta: core.ModelMeta) -> u64 fails { core.EngineError } {
+        if !meta.quantization_config.is_empty() {
+            fail core.EngineError.InvalidConfig { msg: "unsupported quantized checkpoint" }
+        }
         let handle = 0u64
-        let rc = TorchFfi.create(cfg, mut handle)
+        let rc = TorchFfi.create(meta.config, mut handle)
         if rc != 0i32 {
             fail core.EngineError.Backend { msg: fetch_last_error() }
         }

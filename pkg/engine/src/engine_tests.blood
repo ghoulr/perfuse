@@ -10,7 +10,7 @@ priv struct MockState {
 }
 
 priv layer MockBatchRunner(st: std.sync.Shared<std.sync.Mutex<MockState>>): core.ModelRunner {
-    fn init_model(_cfg: core.ModelConfig) -> u64 fails { core.EngineError } { 1u64 }
+    fn init_model(_meta: core.ModelMeta) -> u64 fails { core.EngineError } { 1u64 }
     fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
     fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
     fn submit_step(_h: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
@@ -70,10 +70,10 @@ priv fn test_model(num_blocks: u32, block_size: u32, max_seq_len: u32) -> core.L
         use_fp8: 0u8,
         _pad: 0u8,
     }
-    let handle = core.ModelRunner.init_model(cfg)?
+    let meta = core.ModelMeta { config: cfg, eos_token_ids: [999u32], bos_token_id: 1u32 }
+    let handle = core.ModelRunner.init_model(meta)?
     core.LoadedModel.from_handle(
-        handle,
-        core.ModelMeta { config: cfg, eos_token_ids: [999u32], bos_token_id: 1u32 },
+        handle, meta,
         num_blocks,
         block_size,
     )

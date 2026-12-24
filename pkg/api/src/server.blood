@@ -362,6 +362,7 @@ priv fn remove_flight(flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>, fi
 }
 
 priv layer OpenAiExchange(
+    vl: bool,
     model_id: str,
     model_created: u64,
     max_seq_len: u32,
@@ -408,7 +409,7 @@ priv layer OpenAiExchange(
                                 msg: "model '${chat_req.model}' not found; loaded model is '$model_id'",
                             }))
                         }
-                        let formatted = tokenizer.format_chat_qwen3(chat_req.messages.view_of(), chat_req.enable_thinking)
+                        let formatted = tokenizer.format_chat_qwen3(chat_req.messages.view_of(), chat_req.enable_thinking, vl)
                         let prompt_ids = tok.encode(formatted)
                         submit_generation(
                             meta,
@@ -504,6 +505,7 @@ pub fn serve_on_signals(
     std.tasks.Tasks,
     core.ModelRunner,
 } fails { core.EngineError } {
+    let vl = model.meta.vision.is_some()
     let model_created = now_unix_secs()
     let addr = if opts.host_any { http.ANY_ADDR } else { http.LOOPBACK }
     let (srv, handle) = try {
@@ -591,7 +593,7 @@ pub fn serve_on_signals(
                             defer flights_store_drop(move flights)
 
                             provide {
-                                OpenAiExchange(model_id, model_created, effective_max_seq, max_queue, tok_copy, tx, flights),
+                                OpenAiExchange(vl, model_id, model_created, effective_max_seq, max_queue, tok_copy, tx, flights),
                                 http.Ticker.None,
                                 http.SseHub.None,
                                 http.WorkerLane.None,

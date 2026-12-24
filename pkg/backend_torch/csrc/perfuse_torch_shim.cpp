@@ -603,6 +603,8 @@ int32_t perfuse_torch_load_weight(
             throw std::runtime_error("null pointer in perfuse_torch_load_weight");
         }
         std::string name(reinterpret_cast<const char*>(name_ptr), name_len);
+        // The reference backend runs the text tower only.
+        if (name.rfind("model.visual.", 0) == 0) return 0;
         torch::ScalarType src_dtype = decode_dtype(dtype_code);
         std::vector<int64_t> sizes(shape_ptr, shape_ptr + shape_len);
 
@@ -639,7 +641,9 @@ int32_t perfuse_torch_load_weight(
             /*non_blocking=*/false,
             /*copy=*/true
         );
-        state->raw_weights.emplace(std::move(name), std::move(dev_tensor));
+        if (!state->raw_weights.emplace(name, std::move(dev_tensor)).second) {
+            throw std::runtime_error("duplicate weight: " + name);
+        }
         return 0;
     } catch (const std::exception& e) {
         set_error(e.what());

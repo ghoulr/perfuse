@@ -41,6 +41,7 @@ pub fn EngineRequest.drop_unused(move req: EngineRequest) {
 
 @derive(Copy)
 pub struct EngineConfig {
+    pub prefix_caching: bool = true
     pub max_num_seqs: u32 = 32u32
     pub max_num_batched_tokens: u32 = 512u32
 }
@@ -49,6 +50,7 @@ priv linear struct SeqState {
     seq_id: u64
     all_tokens: Vec<u32>
     num_computed: u32
+    published: u64 = 0u64
     step_tokens: u32
     sample_slot: i32 = -1i32
     next_slot: i32 = -1i32
@@ -187,6 +189,13 @@ priv fn prepend_waiting(mut waiting: Vec<SeqState>, move preempted: Vec<SeqState
     std.Vec.drain_with(move old, { move s => waiting.push_linear(move s) })
 }
 
+priv fn reset_kv(mut s: SeqState, mut alloc: kv.BlockAllocator) {
+    let blocks = std.mem.replace(mut s.blocks, Vec.new_linear<kv.BlockLease>())
+    alloc.free_all(move blocks)
+    s.num_computed = 0u32
+    s.published = 0u64
+}
+
 priv fn alloc_blocks_for_seq(
     mut s: SeqState,
     target_tokens: u64,
@@ -244,9 +253,7 @@ priv fn schedule_running(
                 NotFound => Option<SeqState>.None
             }
             if move victim_opt is .Some(victim) {
-                let blocks = std.mem.replace(mut victim.blocks, Vec.new_linear<kv.BlockLease>())
-                alloc.free_all(move blocks)
-                victim.num_computed = 0u32
+                reset_kv(mut victim, mut alloc)
                 victims.push_linear(move victim)
             }
         }
@@ -277,12 +284,16 @@ priv fn admit_waiting(
             seq_done_and_drop(move s, .Length, mut alloc, model)
             sent = true
         } else {
-            let take = std.num.min(n, budget)
-            if alloc_blocks_for_seq(mut s, take, mut alloc) {
+            let start = alloc.reuse(s.all_tokens, mut s.blocks)
+            s.num_computed = start.to_u32()
+            s.published = s.blocks.len()
+            let take = std.num.min(n - start, budget)
+            if alloc_blocks_for_seq(mut s, start + take, mut alloc) {
                 s.step_tokens = take.to_u32()
                 budget -= take
                 running.push_linear(move s)
             } else {
+                reset_kv(mut s, mut alloc)
                 waiting.push_linear(move s)
             }
         }
@@ -353,6 +364,7 @@ priv fn retire(
             seq_drop(move s, mut alloc, model)
             return
         }
+        s.published = alloc.publish(s.all_tokens, s.blocks.view_of(), s.published, s.num_computed.to_u64())
         if s.sample_slot >= 0i32 {
             let id = out[s.sample_slot.to_u64()]
             s.generated_count += 1u32
@@ -451,7 +463,7 @@ pub fn run_engine_actor(
     move cmd_rx: std.sync.Channel<EngineRequest>,
     cfg: EngineConfig,
 ) needs { core.ModelRunner, EngineNotifier } {
-    let alloc = kv.BlockAllocator.new(model.num_kv_blocks, model.block_size)
+    let alloc = kv.BlockAllocator.new(model.num_kv_blocks, model.block_size, cfg.prefix_caching && model.meta.can_reuse_prefix())
     let waiting = Vec.new_linear<SeqState>()
     let running = Vec.new_linear<SeqState>()
     let batch = core.StepBatch.new()

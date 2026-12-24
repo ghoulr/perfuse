@@ -7,8 +7,8 @@ priv struct FakeState {
 }
 
 priv layer FakeRunner(st: std.sync.Shared<std.sync.Mutex<FakeState>>): ModelRunner {
-    fn init_model(cfg: ModelConfig) -> u64 fails { EngineError } {
-        if cfg.vocab_size == 0u32 {
+    fn init_model(meta: ModelMeta) -> u64 fails { EngineError } {
+        if meta.config.vocab_size == 0u32 {
             fail EngineError.InvalidConfig { msg: "empty vocab" }
         }
         42u64
@@ -72,10 +72,10 @@ test "generate stops at eos with linear cleanup" {
             use_fp8: 0u8,
             _pad: 0u8,
         }
-        let handle = ModelRunner.init_model(cfg)?
+        let meta = ModelMeta { config: cfg, eos_token_ids: [999u32, 998u32], bos_token_id: 1u32 }
+        let handle = ModelRunner.init_model(meta)?
         let model = LoadedModel {
-            handle,
-            meta: ModelMeta { config: cfg, eos_token_ids: [999u32, 998u32], bos_token_id: 1u32 },
+            handle, meta,
             num_kv_blocks: 8u32,
             block_size: 16u32,
         }
@@ -112,10 +112,10 @@ test "generate stops cleanly at max_seq_len without error" {
             use_fp8: 0u8,
             _pad: 0u8,
         }
-        let handle = ModelRunner.init_model(cfg)?
+        let meta = ModelMeta { config: cfg, eos_token_ids: [999u32], bos_token_id: 1u32 }
+        let handle = ModelRunner.init_model(meta)?
         let model = LoadedModel {
-            handle,
-            meta: ModelMeta { config: cfg, eos_token_ids: [999u32], bos_token_id: 1u32 },
+            handle, meta,
             num_kv_blocks: 4u32,
             block_size: 16u32,
         }
@@ -125,5 +125,44 @@ test "generate stops cleanly at max_seq_len without error" {
         let res = model.generate(prompt.view_of(), 10u32, SamplingParams.greedy())?
         assert res.finish_reason == .Length
         assert res.tokens.len() == 2u64
+    }
+}
+
+test "safetensors rejects ambiguous names and unsafe shard references" {
+    let duplicates = r#"{"weight_map":{"a":"0.safetensors","a":"1.safetensors"}}"#
+    let outside = r#"{"weight_map":{"a":"../0.safetensors"}}"#
+    assert (try weight_map(duplicates)).is_err()
+    assert (try weight_map(outside)).is_err()
+    let data = r#"{"a":{"dtype":"I16","shape":[2],"data_offsets":[0,4]},"a":{"dtype":"I32","shape":[],"data_offsets":[4,8]}}"#
+    assert (try parse_safetensors_header(data, 8u64)).is_err()
+    let overlap = r#"{"k":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]},"v":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#
+    assert (try parse_safetensors_header(overlap, 8u64)).is_err()
+}
+
+priv fn write_shard(path: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let header = "{\"${name}\":{\"dtype\":\"I16\",\"shape\":[2],\"data_offsets\":[0,4]}}"
+    let data = std.bytes.Bytes.new()
+    data.push_u64_le(header.len())
+    data.push_str(header)
+    data.push_u32_le(123u32)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move data))?
+}
+
+test "each indexed tensor must live in exactly the declared shard" {
+    let st = std.sync.Shared.new_mutex(FakeState { slot0: [], slot1: [], next_slot: 0u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { std.sys.Host, FakeRunner(st) } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let index = dir.join("model.safetensors.index.json")?
+        std.sys.write_text(index, r#"{"weight_map":{"a":"a.safetensors","b":"b.safetensors"}}"#)?
+        write_shard(dir.join("a.safetensors")?, "a")?
+        write_shard(dir.join("b.safetensors")?, "b")?
+        load_weights(42u64, dir.path(), false)?
+        write_shard(dir.join("b.safetensors")?, "c")?
+        assert (try load_weights(42u64, dir.path(), false)).is_err()
+        write_shard(dir.join("b.safetensors")?, "b")?
+        std.sys.write_text(index, r#"{"weight_map":{"a":"a.safetensors","b":"b.safetensors","c":"b.safetensors"}}"#)?
+        assert (try load_weights(42u64, dir.path(), false)).is_err()
     }
 }

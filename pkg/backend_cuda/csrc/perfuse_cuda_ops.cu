@@ -1951,26 +1951,7 @@ __global__ void fp8_w8a16_generic_gemm_kernel(
     }
 }
 
-struct CudaLayerWeights {
-    DeviceBuf input_layernorm;
-    DeviceBuf qkv_proj;   // BF16 fused [Q_DIM + 2*KV_DIM, H] (empty in FP8 mode)
-    DeviceBuf o_proj;     // BF16 [H, Q_DIM]
-    DeviceBuf q_norm;     // [D]
-    DeviceBuf k_norm;     // [D]
-    DeviceBuf post_attention_layernorm;
-    DeviceBuf gate_up_proj; // BF16 fused [2*I, H]
-    DeviceBuf down_proj;    // BF16 [H, I]
-
-    Fp8Matrix qkv_fp8;
-    Fp8Matrix o_fp8;
-    Fp8Matrix gate_up_fp8;
-    Fp8Matrix down_fp8;
-};
-
-struct LoadedWeight {
-    DeviceBuf buf;
-    std::vector<int64_t> shape;
-};
+#include "linear.cuh"
 
 struct DecodeGraphEntry {
     cudaGraph_t graph = nullptr;
@@ -2061,9 +2042,7 @@ struct Qwen3CudaState {
 
     DeviceBuf embed_tokens;
     DeviceBuf final_norm;
-    DeviceBuf lm_head_owned;
-    const __nv_bfloat16* lm_head_ptr = nullptr;
-    Fp8Matrix lm_head_fp8;
+    Linear lm_head;
     std::vector<CudaLayerWeights> layers;
 
     DeviceBuf cos_cache;
@@ -2129,21 +2108,49 @@ struct Qwen3CudaState {
         return buf;
     }
 
-    DeviceBuf concat_weights_2(const DeviceBuf& a, const DeviceBuf& b) {
-        DeviceBuf out;
-        out.ensure(a.bytes + b.bytes);
-        check_cuda(cudaMemcpyAsync(out.ptr, a.ptr, a.bytes, cudaMemcpyDeviceToDevice, stream), "d2d concat a");
-        check_cuda(cudaMemcpyAsync(static_cast<uint8_t*>(out.ptr) + a.bytes, b.ptr, b.bytes, cudaMemcpyDeviceToDevice, stream), "d2d concat b");
-        return out;
+    Linear load_linear(int64_t inputs, std::initializer_list<Projection> group,
+                       const __nv_bfloat16* tied = nullptr) {
+        Linear result;
+        result.inputs = static_cast<int>(inputs);
+        int64_t outputs = 0;
+        for (const auto& part : group) outputs += part.outputs;
+        if (outputs > INT_MAX) throw std::runtime_error("projection group too large");
+        result.outputs = static_cast<int>(outputs);
+        if (tied) {
+            result.dense = tied;
+        } else if (group.size() == 1) {
+            result.weight = take_weight(group.begin()->name + ".weight", {outputs, inputs});
+        } else {
+            std::vector<DeviceBuf> sources;
+            for (const auto& part : group) {
+                sources.push_back(take_weight(part.name + ".weight", {part.outputs, inputs}));
+            }
+            result.weight.ensure(static_cast<size_t>(outputs) * inputs * sizeof(__nv_bfloat16));
+            auto* dst = result.weight.as<uint8_t>();
+            for (const auto& src : sources) {
+                check_cuda(cudaMemcpyAsync(dst, src.ptr, src.bytes, cudaMemcpyDeviceToDevice, stream),
+                           "pack projections");
+                dst += src.bytes;
+            }
+        }
+        if (!tied) result.dense = result.weight.as<__nv_bfloat16>();
+        if (cfg.use_fp8) {
+            result.fp8 = quantize_to_fp8(result.dense, result.outputs, result.inputs);
+            result.weight.reset();
+            result.dense = nullptr;
+        }
+        return result;
     }
 
-    DeviceBuf concat_weights_3(const DeviceBuf& a, const DeviceBuf& b, const DeviceBuf& c) {
-        DeviceBuf out;
-        out.ensure(a.bytes + b.bytes + c.bytes);
-        check_cuda(cudaMemcpyAsync(out.ptr, a.ptr, a.bytes, cudaMemcpyDeviceToDevice, stream), "d2d concat a");
-        check_cuda(cudaMemcpyAsync(static_cast<uint8_t*>(out.ptr) + a.bytes, b.ptr, b.bytes, cudaMemcpyDeviceToDevice, stream), "d2d concat b");
-        check_cuda(cudaMemcpyAsync(static_cast<uint8_t*>(out.ptr) + a.bytes + b.bytes, c.ptr, c.bytes, cudaMemcpyDeviceToDevice, stream), "d2d concat c");
-        return out;
+    void project(const Linear& op, int rows, const DeviceBuf& input, DeviceBuf& output,
+                 bool residual = false, bool allow_gemv = true) {
+        auto* x = input.as<__nv_bfloat16>();
+        auto* y = output.as<__nv_bfloat16>();
+        if (op.dense) {
+            run_gemm(rows, op.outputs, op.inputs, x, op.dense, y, residual, allow_gemv);
+        } else {
+            run_fp8_linear(rows, op.outputs, op.inputs, x, op.fp8, y, residual);
+        }
     }
 
     // Auto-tunes cuBLASLt across top-16 heuristic algorithms ONCE per (M, N, K, accum) when
@@ -2635,15 +2642,15 @@ struct Qwen3CudaState {
 
             // 1. Fused QKV Projection
             if (use_fp8_fused_norm) {
-                run_cublas_fp8_prequant(B_pad, QKV_DIM, H, lw.qkv_fp8, qkv_buf.as<__nv_bfloat16>(), false);
+                run_cublas_fp8_prequant(B_pad, QKV_DIM, H, lw.qkv.fp8, qkv_buf.as<__nv_bfloat16>(), false);
             } else if (fp8) {
-                run_fp8_linear(B, QKV_DIM, H, normed_buf.as<__nv_bfloat16>(), lw.qkv_fp8, qkv_buf.as<__nv_bfloat16>(), false);
+                run_fp8_linear(B, QKV_DIM, H, normed_buf.as<__nv_bfloat16>(), lw.qkv.fp8, qkv_buf.as<__nv_bfloat16>(), false);
             } else if (use_mma_16) {
                 mma_small_m_bf16_kernel<1, 4, 1, false><<<dim3(QKV_DIM / 8, 1), 128, 0, stream>>>(
-                    normed_buf.as<__nv_bfloat16>(), lw.qkv_proj.as<__nv_bfloat16>(), qkv_buf.ptr, B, QKV_DIM, H);
+                    normed_buf.as<__nv_bfloat16>(), lw.qkv.dense, qkv_buf.ptr, B, QKV_DIM, H);
                 check_cuda(cudaGetLastError(), "mma_qkv");
             } else {
-                run_gemm(B, QKV_DIM, H, normed_buf.as<__nv_bfloat16>(), lw.qkv_proj.as<__nv_bfloat16>(), qkv_buf.as<__nv_bfloat16>(), false);
+                run_gemm(B, QKV_DIM, H, normed_buf.as<__nv_bfloat16>(), lw.qkv.dense, qkv_buf.as<__nv_bfloat16>(), false);
             }
 
             // 2. Fused QK-Norm + RoPE + KV-Scatter + GQA PagedAttention
@@ -2746,9 +2753,9 @@ struct Qwen3CudaState {
                         attn_out_buf.as<__nv_bfloat16>(), attn_amax_ptr, act_fp8_buf.as<uint8_t>(),
                         d_act_scale.as<float>(), active_v, padded_v);
                     check_cuda(cudaGetLastError(), "quantize_from_amax_fp8_kernel(attn)");
-                    run_cublas_fp8_prequant(B_pad, H, Q_DIM, lw.o_fp8, hidden_buf.as<__nv_bfloat16>(), true);
+                    run_cublas_fp8_prequant(B_pad, H, Q_DIM, lw.o.fp8, hidden_buf.as<__nv_bfloat16>(), true);
                 } else {
-                    run_fp8_linear(B, H, Q_DIM, attn_out_buf.as<__nv_bfloat16>(), lw.o_fp8, hidden_buf.as<__nv_bfloat16>(), true);
+                    run_fp8_linear(B, H, Q_DIM, attn_out_buf.as<__nv_bfloat16>(), lw.o.fp8, hidden_buf.as<__nv_bfloat16>(), true);
                 }
                 if (use_fp8_fused_norm) {
                     rmsnorm_quant_fp8_h1024_kernel<<<1, B * 32, 0, stream>>>(
@@ -2760,7 +2767,7 @@ struct Qwen3CudaState {
                 }
             } else if (use_mma_16) {
                 mma_small_m_bf16_kernel<1, 4, SPLIT_K_GRID, true><<<dim3(H / 8, SPLIT_K_GRID), 128, 0, stream>>>(
-                    attn_out_buf.as<__nv_bfloat16>(), lw.o_proj.as<__nv_bfloat16>(), splitk_buf.ptr, B, H, Q_DIM);
+                    attn_out_buf.as<__nv_bfloat16>(), lw.o.dense, splitk_buf.ptr, B, H, Q_DIM);
                 check_cuda(cudaGetLastError(), "mma_o_proj");
 
                 fused_splitk_add_rmsnorm_kernel<SPLIT_K_GRID><<<B, 128, 0, stream>>>(
@@ -2769,21 +2776,21 @@ struct Qwen3CudaState {
                     B, H, cfg.rms_norm_eps);
                 check_cuda(cudaGetLastError(), "fused_splitk_add_rmsnorm(post_attn)");
             } else {
-                run_gemm(B, H, Q_DIM, attn_out_buf.as<__nv_bfloat16>(), lw.o_proj.as<__nv_bfloat16>(), hidden_buf.as<__nv_bfloat16>(), true);
+                run_gemm(B, H, Q_DIM, attn_out_buf.as<__nv_bfloat16>(), lw.o.dense, hidden_buf.as<__nv_bfloat16>(), true);
                 launch_rmsnorm(hidden_buf.as<__nv_bfloat16>(), lw.post_attention_layernorm.as<__nv_bfloat16>(), normed_buf.as<__nv_bfloat16>(), B);
             }
 
             // 4. Gate+Up GEMM + SiLU*Up
             if (use_fp8_gemv_mlp) {
                 int blocks = (I + 3) >> 2;
-                if (B == 1) fused_gate_up_silu_fp8_vec16_kernel<1><<<blocks, 128, 0, stream>>>(normed_buf.as<__nv_bfloat16>(), lw.gate_up_fp8.data.as<uint8_t>(), lw.gate_up_fp8.scale.as<float>(), mlp_act_buf.as<__nv_bfloat16>(), I, H);
-                else        fused_gate_up_silu_fp8_vec16_kernel<2><<<blocks, 128, 0, stream>>>(normed_buf.as<__nv_bfloat16>(), lw.gate_up_fp8.data.as<uint8_t>(), lw.gate_up_fp8.scale.as<float>(), mlp_act_buf.as<__nv_bfloat16>(), I, H);
+                if (B == 1) fused_gate_up_silu_fp8_vec16_kernel<1><<<blocks, 128, 0, stream>>>(normed_buf.as<__nv_bfloat16>(), lw.gate_up.fp8.data.as<uint8_t>(), lw.gate_up.fp8.scale.as<float>(), mlp_act_buf.as<__nv_bfloat16>(), I, H);
+                else        fused_gate_up_silu_fp8_vec16_kernel<2><<<blocks, 128, 0, stream>>>(normed_buf.as<__nv_bfloat16>(), lw.gate_up.fp8.data.as<uint8_t>(), lw.gate_up.fp8.scale.as<float>(), mlp_act_buf.as<__nv_bfloat16>(), I, H);
                 check_cuda(cudaGetLastError(), "fused_gate_up_silu_fp8_vec16_kernel");
             } else if (fp8) {
                 if (use_fp8_fused_norm) {
-                    run_cublas_fp8_prequant(B_pad, 2 * I, H, lw.gate_up_fp8, gate_up_buf.as<__nv_bfloat16>(), false);
+                    run_cublas_fp8_prequant(B_pad, 2 * I, H, lw.gate_up.fp8, gate_up_buf.as<__nv_bfloat16>(), false);
                 } else {
-                    run_fp8_linear(B, 2 * I, H, normed_buf.as<__nv_bfloat16>(), lw.gate_up_fp8, gate_up_buf.as<__nv_bfloat16>(), false);
+                    run_fp8_linear(B, 2 * I, H, normed_buf.as<__nv_bfloat16>(), lw.gate_up.fp8, gate_up_buf.as<__nv_bfloat16>(), false);
                 }
                 uint32_t* silu_amax_ptr = use_fp8_fast_amax ? (amax_base + cfg.num_hidden_layers + l) : nullptr;
                 int silu_work = ((I & 7) == 0) ? (I >> 3) : I;
@@ -2802,23 +2809,23 @@ struct Qwen3CudaState {
             } else if (use_fused_mlp_32) {
                 if (B <= 16) {
                     fused_gate_up_silu_mma_kernel<1, 4><<<I / 8, 128, 0, stream>>>(
-                        normed_buf.as<__nv_bfloat16>(), lw.gate_up_proj.as<__nv_bfloat16>(), mlp_act_buf.as<__nv_bfloat16>(), B, I, H);
+                        normed_buf.as<__nv_bfloat16>(), lw.gate_up.dense, mlp_act_buf.as<__nv_bfloat16>(), B, I, H);
                 } else {
                     fused_gate_up_silu_mma_kernel<2, 4><<<I / 8, 128, 0, stream>>>(
-                        normed_buf.as<__nv_bfloat16>(), lw.gate_up_proj.as<__nv_bfloat16>(), mlp_act_buf.as<__nv_bfloat16>(), B, I, H);
+                        normed_buf.as<__nv_bfloat16>(), lw.gate_up.dense, mlp_act_buf.as<__nv_bfloat16>(), B, I, H);
                 }
                 check_cuda(cudaGetLastError(), "fused_gate_up_silu_mma_kernel");
             } else if (use_gemv_decode) {
                 int blocks = (I + 3) >> 2;
                 switch (B) {
-                    case 1: fused_gate_up_silu_gemv_kernel<1><<<blocks, 128, 0, stream>>>(normed_buf.as<__nv_bfloat16>(), lw.gate_up_proj.as<__nv_bfloat16>(), mlp_act_buf.as<__nv_bfloat16>(), I, H); break;
-                    case 2: fused_gate_up_silu_gemv_kernel<2><<<blocks, 128, 0, stream>>>(normed_buf.as<__nv_bfloat16>(), lw.gate_up_proj.as<__nv_bfloat16>(), mlp_act_buf.as<__nv_bfloat16>(), I, H); break;
-                    case 3: fused_gate_up_silu_gemv_kernel<3><<<blocks, 128, 0, stream>>>(normed_buf.as<__nv_bfloat16>(), lw.gate_up_proj.as<__nv_bfloat16>(), mlp_act_buf.as<__nv_bfloat16>(), I, H); break;
-                    case 4: fused_gate_up_silu_gemv_kernel<4><<<blocks, 128, 0, stream>>>(normed_buf.as<__nv_bfloat16>(), lw.gate_up_proj.as<__nv_bfloat16>(), mlp_act_buf.as<__nv_bfloat16>(), I, H); break;
+                    case 1: fused_gate_up_silu_gemv_kernel<1><<<blocks, 128, 0, stream>>>(normed_buf.as<__nv_bfloat16>(), lw.gate_up.dense, mlp_act_buf.as<__nv_bfloat16>(), I, H); break;
+                    case 2: fused_gate_up_silu_gemv_kernel<2><<<blocks, 128, 0, stream>>>(normed_buf.as<__nv_bfloat16>(), lw.gate_up.dense, mlp_act_buf.as<__nv_bfloat16>(), I, H); break;
+                    case 3: fused_gate_up_silu_gemv_kernel<3><<<blocks, 128, 0, stream>>>(normed_buf.as<__nv_bfloat16>(), lw.gate_up.dense, mlp_act_buf.as<__nv_bfloat16>(), I, H); break;
+                    case 4: fused_gate_up_silu_gemv_kernel<4><<<blocks, 128, 0, stream>>>(normed_buf.as<__nv_bfloat16>(), lw.gate_up.dense, mlp_act_buf.as<__nv_bfloat16>(), I, H); break;
                 }
                 check_cuda(cudaGetLastError(), "fused_gate_up_silu_gemv_kernel");
             } else {
-                run_gemm(B, 2 * I, H, normed_buf.as<__nv_bfloat16>(), lw.gate_up_proj.as<__nv_bfloat16>(), gate_up_buf.as<__nv_bfloat16>(), false);
+                run_gemm(B, 2 * I, H, normed_buf.as<__nv_bfloat16>(), lw.gate_up.dense, gate_up_buf.as<__nv_bfloat16>(), false);
                 int silu_work = ((I & 7) == 0) ? (I >> 3) : I;
                 dim3 silu_grid(B, (silu_work + 255) / 256);
                 fused_gate_up_silu_kernel<<<silu_grid, 256, 0, stream>>>(gate_up_buf.as<__nv_bfloat16>(), mlp_act_buf.as<__nv_bfloat16>(), B, I);
@@ -2835,9 +2842,9 @@ struct Qwen3CudaState {
 
             if (fp8) {
                 if (use_fp8_fast_amax) {
-                    run_cublas_fp8_prequant(B_pad, H, I, lw.down_fp8, hidden_buf.as<__nv_bfloat16>(), true);
+                    run_cublas_fp8_prequant(B_pad, H, I, lw.down.fp8, hidden_buf.as<__nv_bfloat16>(), true);
                 } else {
-                    run_fp8_linear(B, H, I, mlp_act_buf.as<__nv_bfloat16>(), lw.down_fp8, hidden_buf.as<__nv_bfloat16>(), true);
+                    run_fp8_linear(B, H, I, mlp_act_buf.as<__nv_bfloat16>(), lw.down.fp8, hidden_buf.as<__nv_bfloat16>(), true);
                 }
                 if (use_fp8_fused_norm) {
                     rmsnorm_quant_fp8_h1024_kernel<<<1, B * 32, 0, stream>>>(
@@ -2849,7 +2856,7 @@ struct Qwen3CudaState {
                 }
             } else if (use_mma_16) {
                 mma_small_m_bf16_kernel<1, 4, SPLIT_K_GRID, true><<<dim3(H / 8, SPLIT_K_GRID), 128, 0, stream>>>(
-                    mlp_act_buf.as<__nv_bfloat16>(), lw.down_proj.as<__nv_bfloat16>(), splitk_buf.ptr, B, H, I);
+                    mlp_act_buf.as<__nv_bfloat16>(), lw.down.dense, splitk_buf.ptr, B, H, I);
                 check_cuda(cudaGetLastError(), "mma_down_proj");
 
                 fused_splitk_add_rmsnorm_kernel<SPLIT_K_GRID><<<B, 128, 0, stream>>>(
@@ -2857,18 +2864,18 @@ struct Qwen3CudaState {
                     next_norm_w, next_norm_out, B, H, cfg.rms_norm_eps);
                 check_cuda(cudaGetLastError(), "fused_splitk_add_rmsnorm(next_in)");
             } else {
-                run_gemm(B, H, I, mlp_act_buf.as<__nv_bfloat16>(), lw.down_proj.as<__nv_bfloat16>(), hidden_buf.as<__nv_bfloat16>(), true);
+                run_gemm(B, H, I, mlp_act_buf.as<__nv_bfloat16>(), lw.down.dense, hidden_buf.as<__nv_bfloat16>(), true);
                 launch_rmsnorm(hidden_buf.as<__nv_bfloat16>(), next_norm_w, next_norm_out, B);
             }
         }
 
         // 6. LM head and sampling
         if (use_fp8_fused_norm) {
-            run_cublas_fp8_prequant(B_pad, V, H, lm_head_fp8, logits_buf.as<__nv_bfloat16>(), false);
+            run_cublas_fp8_prequant(B_pad, V, H, lm_head.fp8, logits_buf.as<__nv_bfloat16>(), false);
         } else if (fp8) {
-            run_fp8_linear(B, V, H, sample_hidden_buf.as<__nv_bfloat16>(), lm_head_fp8, logits_buf.as<__nv_bfloat16>(), false);
+            run_fp8_linear(B, V, H, sample_hidden_buf.as<__nv_bfloat16>(), lm_head.fp8, logits_buf.as<__nv_bfloat16>(), false);
         } else {
-            run_cublas_gemm(B, V, H, sample_hidden_buf.as<__nv_bfloat16>(), lm_head_ptr, logits_buf.as<__nv_bfloat16>(), false);
+            run_cublas_gemm(B, V, H, sample_hidden_buf.as<__nv_bfloat16>(), lm_head.dense, logits_buf.as<__nv_bfloat16>(), false);
         }
 
         sample_logits_bf16_kernel<<<B, 256, 0, stream>>>(
@@ -2883,12 +2890,8 @@ struct Qwen3CudaState {
         const int NH = static_cast<int>(cfg.num_attention_heads);
         const int NKV = static_cast<int>(cfg.num_key_value_heads);
         const int D = static_cast<int>(cfg.head_dim);
-        const int Q_DIM = NH * D;
-        const int KV_DIM = NKV * D;
-        const int QKV_DIM = Q_DIM + 2 * KV_DIM;
         const int V = static_cast<int>(cfg.vocab_size);
 
-        const bool fp8 = (cfg.use_fp8 != 0);
 
         StepMetadata meta(d_meta_packed.ptr, T, NS, num_seqs);
         embedding_lookup_kernel<<<T, 256, 0, stream>>>(
@@ -2901,8 +2904,7 @@ struct Qwen3CudaState {
 
             launch_rmsnorm(hidden_buf.as<__nv_bfloat16>(), lw.input_layernorm.as<__nv_bfloat16>(), normed_buf.as<__nv_bfloat16>(), T);
 
-            if (fp8) run_fp8_linear(T, QKV_DIM, H, normed_buf.as<__nv_bfloat16>(), lw.qkv_fp8, qkv_buf.as<__nv_bfloat16>(), false);
-            else     run_gemm(T, QKV_DIM, H, normed_buf.as<__nv_bfloat16>(), lw.qkv_proj.as<__nv_bfloat16>(), qkv_buf.as<__nv_bfloat16>(), false);
+            project(lw.qkv, T, normed_buf, qkv_buf);
 
             dim3 qk_grid(T, NH + NKV);
             fused_qkv_norm_rope_cache_kernel<<<qk_grid, 32, 0, stream>>>(
@@ -2928,13 +2930,11 @@ struct Qwen3CudaState {
             }
             check_cuda(cudaGetLastError(), "paged_attention_kernel");
 
-            if (fp8) run_fp8_linear(T, H, Q_DIM, attn_out_buf.as<__nv_bfloat16>(), lw.o_fp8, hidden_buf.as<__nv_bfloat16>(), true);
-            else     run_gemm(T, H, Q_DIM, attn_out_buf.as<__nv_bfloat16>(), lw.o_proj.as<__nv_bfloat16>(), hidden_buf.as<__nv_bfloat16>(), true);
+            project(lw.o, T, attn_out_buf, hidden_buf, true);
 
             launch_rmsnorm(hidden_buf.as<__nv_bfloat16>(), lw.post_attention_layernorm.as<__nv_bfloat16>(), normed_buf.as<__nv_bfloat16>(), T);
 
-            if (fp8) run_fp8_linear(T, 2 * I, H, normed_buf.as<__nv_bfloat16>(), lw.gate_up_fp8, gate_up_buf.as<__nv_bfloat16>(), false);
-            else     run_gemm(T, 2 * I, H, normed_buf.as<__nv_bfloat16>(), lw.gate_up_proj.as<__nv_bfloat16>(), gate_up_buf.as<__nv_bfloat16>(), false);
+            project(lw.gate_up, T, normed_buf, gate_up_buf);
 
             int silu_work = ((I & 7) == 0) ? (I >> 3) : I;
             dim3 silu_grid(T, (silu_work + 255) / 256);
@@ -2942,8 +2942,7 @@ struct Qwen3CudaState {
                 gate_up_buf.as<__nv_bfloat16>(), mlp_act_buf.as<__nv_bfloat16>(), T, I);
             check_cuda(cudaGetLastError(), "fused_gate_up_silu_kernel");
 
-            if (fp8) run_fp8_linear(T, H, I, mlp_act_buf.as<__nv_bfloat16>(), lw.down_fp8, hidden_buf.as<__nv_bfloat16>(), true);
-            else     run_gemm(T, H, I, mlp_act_buf.as<__nv_bfloat16>(), lw.down_proj.as<__nv_bfloat16>(), hidden_buf.as<__nv_bfloat16>(), true);
+            project(lw.down, T, mlp_act_buf, hidden_buf, true);
         }
 
         if (NS <= 0) return;
@@ -2954,8 +2953,7 @@ struct Qwen3CudaState {
             NS, H, cfg.rms_norm_eps);
         check_cuda(cudaGetLastError(), "gather_rmsnorm_kernel");
 
-        if (fp8) run_fp8_linear(NS, V, H, sample_hidden_buf.as<__nv_bfloat16>(), lm_head_fp8, logits_buf.as<__nv_bfloat16>(), false);
-        else     run_cublas_gemm(NS, V, H, sample_hidden_buf.as<__nv_bfloat16>(), lm_head_ptr, logits_buf.as<__nv_bfloat16>(), false);
+        project(lm_head, NS, sample_hidden_buf, logits_buf, false, false);
 
         sample_logits_bf16_kernel<<<NS, 256, 0, stream>>>(
             logits_buf.as<__nv_bfloat16>(), meta.sampling, out_tokens_dev.as<uint32_t>(), NS, V);
@@ -2969,7 +2967,7 @@ struct Qwen3CudaState {
 
         if (cfg.use_fp8 == 0) {
             if (tune_lm_head) {
-                (void)get_or_create_plan(B, V, H, false, sample_hidden_buf.as<__nv_bfloat16>(), lm_head_ptr, logits_buf.as<__nv_bfloat16>());
+                (void)get_or_create_plan(B, V, H, false, sample_hidden_buf.as<__nv_bfloat16>(), lm_head.dense, logits_buf.as<__nv_bfloat16>());
             } else {
                 (void)get_or_create_plan(B, V, H, false);
             }
@@ -2984,11 +2982,11 @@ struct Qwen3CudaState {
                 const CudaLayerWeights& lw = layers[0];
                 const uint8_t* tx = act_fp8_buf.as<uint8_t>();
                 // All B in 3..16 share M_pad=16; B in 17..32 share M_pad=32 -> auto-tunes ONLY twice total!
-                (void)get_or_create_fp8_plan(B_pad, QKV_DIM, H, false, tx, &lw.qkv_fp8, qkv_buf.as<__nv_bfloat16>());
-                (void)get_or_create_fp8_plan(B_pad, H, Q_DIM, true, tx, &lw.o_fp8, hidden_buf.as<__nv_bfloat16>());
-                (void)get_or_create_fp8_plan(B_pad, 2 * I, H, false, tx, &lw.gate_up_fp8, gate_up_buf.as<__nv_bfloat16>());
-                (void)get_or_create_fp8_plan(B_pad, H, I, true, tx, &lw.down_fp8, hidden_buf.as<__nv_bfloat16>());
-                (void)get_or_create_fp8_plan(B_pad, V, H, false, tx, &lm_head_fp8, logits_buf.as<__nv_bfloat16>());
+                (void)get_or_create_fp8_plan(B_pad, QKV_DIM, H, false, tx, &lw.qkv.fp8, qkv_buf.as<__nv_bfloat16>());
+                (void)get_or_create_fp8_plan(B_pad, H, Q_DIM, true, tx, &lw.o.fp8, hidden_buf.as<__nv_bfloat16>());
+                (void)get_or_create_fp8_plan(B_pad, 2 * I, H, false, tx, &lw.gate_up.fp8, gate_up_buf.as<__nv_bfloat16>());
+                (void)get_or_create_fp8_plan(B_pad, H, I, true, tx, &lw.down.fp8, hidden_buf.as<__nv_bfloat16>());
+                (void)get_or_create_fp8_plan(B_pad, V, H, false, tx, &lm_head.fp8, logits_buf.as<__nv_bfloat16>());
             }
         }
 
@@ -3027,11 +3025,11 @@ struct Qwen3CudaState {
         if (!use_mma_16 && !use_gemv && !layers.empty()) {
             const CudaLayerWeights& lw = layers[0];
             if (tune_layer_gemms) {
-                (void)get_or_create_plan(B, QKV_DIM, H, false, normed_buf.as<__nv_bfloat16>(), lw.qkv_proj.as<__nv_bfloat16>(), qkv_buf.as<__nv_bfloat16>());
-                (void)get_or_create_plan(B, H, Q_DIM, true, attn_out_buf.as<__nv_bfloat16>(), lw.o_proj.as<__nv_bfloat16>(), hidden_buf.as<__nv_bfloat16>());
-                (void)get_or_create_plan(B, H, I, true, mlp_act_buf.as<__nv_bfloat16>(), lw.down_proj.as<__nv_bfloat16>(), hidden_buf.as<__nv_bfloat16>());
+                (void)get_or_create_plan(B, QKV_DIM, H, false, normed_buf.as<__nv_bfloat16>(), lw.qkv.dense, qkv_buf.as<__nv_bfloat16>());
+                (void)get_or_create_plan(B, H, Q_DIM, true, attn_out_buf.as<__nv_bfloat16>(), lw.o.dense, hidden_buf.as<__nv_bfloat16>());
+                (void)get_or_create_plan(B, H, I, true, mlp_act_buf.as<__nv_bfloat16>(), lw.down.dense, hidden_buf.as<__nv_bfloat16>());
                 if (!use_fused_mlp_32) {
-                    (void)get_or_create_plan(B, 2 * I, H, false, normed_buf.as<__nv_bfloat16>(), lw.gate_up_proj.as<__nv_bfloat16>(), gate_up_buf.as<__nv_bfloat16>());
+                    (void)get_or_create_plan(B, 2 * I, H, false, normed_buf.as<__nv_bfloat16>(), lw.gate_up.dense, gate_up_buf.as<__nv_bfloat16>());
                 }
             } else {
                 (void)get_or_create_plan(B, QKV_DIM, H, false);
@@ -3070,58 +3068,25 @@ struct Qwen3CudaState {
         embed_tokens = take_weight("model.embed_tokens.weight", {V, H});
         final_norm = take_weight("model.norm.weight", {H});
 
-        auto lm_it = raw_weights.find("lm_head.weight");
-        if (lm_it != raw_weights.end()) {
-            lm_head_owned = take_weight("lm_head.weight", {V, H});
-            lm_head_ptr = lm_head_owned.as<__nv_bfloat16>();
-        } else if (cfg.tie_word_embeddings) {
-            lm_head_ptr = embed_tokens.as<__nv_bfloat16>();
-        } else {
-            throw std::runtime_error("missing lm_head.weight and tie_word_embeddings is false");
-        }
-
-        const bool fp8 = (cfg.use_fp8 != 0);
-        if (fp8) {
-            lm_head_fp8 = quantize_to_fp8(lm_head_ptr, static_cast<int>(V), static_cast<int>(H));
-            check_cuda(cudaStreamSynchronize(stream), "sync fp8 lm_head quant");
-            lm_head_owned.reset();
-            lm_head_ptr = nullptr;
-        }
-
+        const bool tied = cfg.tie_word_embeddings && !raw_weights.count("lm_head.weight");
+        const bool fp8 = cfg.use_fp8 != 0;
+        lm_head = load_linear(H, {{"lm_head", V}}, tied ? embed_tokens.as<__nv_bfloat16>() : nullptr);
         layers.resize(cfg.num_hidden_layers);
         for (uint32_t i = 0; i < cfg.num_hidden_layers; ++i) {
             std::string p = "model.layers." + std::to_string(i) + ".";
             CudaLayerWeights& lw = layers[i];
             lw.input_layernorm = take_weight(p + "input_layernorm.weight", {H});
-            DeviceBuf q_w = take_weight(p + "self_attn.q_proj.weight", {Q_DIM, H});
-            DeviceBuf k_w = take_weight(p + "self_attn.k_proj.weight", {KV_DIM, H});
-            DeviceBuf v_w = take_weight(p + "self_attn.v_proj.weight", {KV_DIM, H});
-            DeviceBuf qkv_bf16 = concat_weights_3(q_w, k_w, v_w);
-
-            DeviceBuf o_bf16 = take_weight(p + "self_attn.o_proj.weight", {H, Q_DIM});
+            lw.post_attention_layernorm = take_weight(p + "post_attention_layernorm.weight", {H});
             lw.q_norm = take_weight(p + "self_attn.q_norm.weight", {D});
             lw.k_norm = take_weight(p + "self_attn.k_norm.weight", {D});
-            lw.post_attention_layernorm = take_weight(p + "post_attention_layernorm.weight", {H});
-
-            DeviceBuf gate_w = take_weight(p + "mlp.gate_proj.weight", {I, H});
-            DeviceBuf up_w = take_weight(p + "mlp.up_proj.weight", {I, H});
-            DeviceBuf gu_bf16 = concat_weights_2(gate_w, up_w);
-
-            DeviceBuf down_bf16 = take_weight(p + "mlp.down_proj.weight", {H, I});
-
-            if (fp8) {
-                lw.qkv_fp8 = quantize_to_fp8(qkv_bf16.as<__nv_bfloat16>(), static_cast<int>(Q_DIM + 2 * KV_DIM), static_cast<int>(H));
-                lw.o_fp8 = quantize_to_fp8(o_bf16.as<__nv_bfloat16>(), static_cast<int>(H), static_cast<int>(Q_DIM));
-                lw.gate_up_fp8 = quantize_to_fp8(gu_bf16.as<__nv_bfloat16>(), static_cast<int>(2 * I), static_cast<int>(H));
-                lw.down_fp8 = quantize_to_fp8(down_bf16.as<__nv_bfloat16>(), static_cast<int>(H), static_cast<int>(I));
-            } else {
-                lw.qkv_proj = std::move(qkv_bf16);
-                lw.o_proj = std::move(o_bf16);
-                lw.gate_up_proj = std::move(gu_bf16);
-                lw.down_proj = std::move(down_bf16);
-            }
-            check_cuda(cudaStreamSynchronize(stream), "sync layer weights");
+            lw.qkv = load_linear(H, {{p + "self_attn.q_proj", Q_DIM},
+                                     {p + "self_attn.k_proj", KV_DIM},
+                                     {p + "self_attn.v_proj", KV_DIM}});
+            lw.o = load_linear(Q_DIM, {{p + "self_attn.o_proj", H}});
+            lw.gate_up = load_linear(H, {{p + "mlp.gate_proj", I}, {p + "mlp.up_proj", I}});
+            lw.down = load_linear(I, {{p + "mlp.down_proj", H}});
         }
+        check_cuda(cudaStreamSynchronize(stream), "finalize projection weights");
         raw_weights.clear();
 
         size_t half = cfg.head_dim / 2;
@@ -3427,6 +3392,7 @@ int32_t perfuse_cuda_load_weight(
     try {
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         std::string name(reinterpret_cast<const char*>(name_ptr), name_len);
+        if (name.rfind("model.visual.", 0) == 0) return 0;
 
         uint64_t numel = 1;
         std::vector<int64_t> shape(shape_len);
@@ -3476,7 +3442,9 @@ int32_t perfuse_cuda_load_weight(
         LoadedWeight lw;
         lw.buf = std::move(buf);
         lw.shape = std::move(shape);
-        state->raw_weights[std::move(name)] = std::move(lw);
+        if (!state->raw_weights.emplace(name, std::move(lw)).second) {
+            throw std::runtime_error("duplicate weight: " + name);
+        }
         return 0;
     } catch (const std::exception& e) {
         set_error(e.what());

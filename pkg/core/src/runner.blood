@@ -51,7 +51,7 @@ pub linear struct StepTicket {
 }
 
 pub service ModelRunner {
-    fn init_model(cfg: ModelConfig) -> u64 fails { EngineError }
+    fn init_model(meta: ModelMeta) -> u64 fails { EngineError }
     fn load_weight(handle: u64, name: [u8], dtype: DType, shape: [i64], data: [u8]) fails { EngineError }
     fn finalize_model(handle: u64, num_kv_blocks: u32, block_size: u32) fails { EngineError }
     fn submit_step(handle: u64, batch: StepBatch) -> u32 fails { EngineError }
@@ -89,22 +89,13 @@ pub fn LoadedModel.from_dir(
     }
     let config_path = std.path.join(model_dir, "config.json")
     let gen_config_path = std.path.join(model_dir, "generation_config.json")
-    let weights_path = std.path.join(model_dir, "model.safetensors")
 
     let meta = load_config_json(config_path, max_seq_len, use_cuda, use_fp8)?
     merge_generation_config(gen_config_path, mut meta)?
-    let handle = ModelRunner.init_model(meta.config)?
+    let handle = ModelRunner.init_model(meta)?
     errdefer ModelRunner.destroy_model(handle)
 
-    let sf = SafetensorsFile.open(weights_path)?
-    defer SafetensorsFile.close(move sf)
-
-    for entry in sf.tensors {
-        let name_bytes: [u8] = entry.name
-        let data = sf.tensor_bytes(entry)
-        ModelRunner.load_weight(handle, name_bytes, entry.dtype, entry.shape.view_of(), data)?
-    }
-
+    load_weights(handle, model_dir, meta.vision.is_some())?
     ModelRunner.finalize_model(handle, num_kv_blocks, block_size)?
     LoadedModel { handle, meta, num_kv_blocks, block_size }
 }

@@ -31,3 +31,55 @@ test "allocator allocates atomically and recovers all blocks" {
     alloc.free_all(move b1)
     assert alloc.num_free() == 4u64
 }
+
+test "shared prefix pins completed blocks, leaves a final token, and evicts children first" {
+    let a = BlockAllocator.new(3u32, 2u32)
+    let prompt: Vec<u32> = [10u32, 11u32, 12u32, 13u32, 14u32]
+    let .Some(writing) = a.alloc_n(3u64) else { assert false; return }
+    assert a.publish(prompt, writing.view_of(), 0u64, 3u64) == 1u64
+    let reader = Vec.new_linear<BlockLease>()
+    assert a.reuse(prompt, mut reader) == 2u64
+    assert a.publish(prompt, writing.view_of(), 1u64, 5u64) == 2u64
+    let other = Vec.new_linear<BlockLease>()
+    assert a.reuse(prompt, mut other) == 4u64
+    assert reader[0].id() == other[0].id() && other[1].id() == writing[1].id()
+    a.free_all(move writing)
+    assert a.num_free() == 1u64
+    a.free_all(move other)
+    assert a.num_free() == 2u64
+    let .Some(pressure) = a.alloc_n(2u64) else { a.free_all(move reader); assert false; return }
+    assert pressure[0].id() != reader[0].id() && pressure[1].id() != reader[0].id()
+    a.free_all(move pressure)
+    a.free_all(move reader)
+    let tail = Vec.new_linear<BlockLease>()
+    assert a.reuse(prompt, mut tail) == 2u64
+    a.free_all(move tail)
+    let exact = Vec.new_linear<BlockLease>()
+    assert a.reuse(prompt.slice(0u64, 2u64), mut exact) == 0u64
+    a.free_all(move exact)
+    assert a.num_free() == 3u64
+}
+
+test "recycling a prefix cannot match stale descendants or different token blocks" {
+    let a = BlockAllocator.new(2u32, 2u32)
+    let original: Vec<u32> = [1u32, 2u32, 3u32, 4u32, 5u32]
+    let .Some(leases) = a.alloc_n(2u64) else { assert false; return }
+    let _ = a.publish(original, leases.view_of(), 0u64, 4u64)
+    let parent_id = leases[0].id()
+    let held = Vec.new_linear<BlockLease>()
+    std.Vec.drain_with(move leases, { move lease =>
+        if lease.id() == parent_id { a.free(move lease) } else { held.push_linear(move lease) }
+    })
+    let .Some(recycled) = a.alloc_n(1u64) else { a.free_all(move held); assert false; return }
+    let different: Vec<u32> = [9u32, 8u32, 3u32, 4u32, 5u32]
+    let _ = a.publish(different, recycled.view_of(), 0u64, 2u64)
+    let result = Vec.new_linear<BlockLease>()
+    assert a.reuse(different, mut result) == 2u64
+    a.free_all(move result)
+    let miss = Vec.new_linear<BlockLease>()
+    assert a.reuse(original, mut miss) == 0u64
+    a.free_all(move miss)
+    a.free_all(move recycled)
+    a.free_all(move held)
+    assert a.num_free() == 2u64
+}

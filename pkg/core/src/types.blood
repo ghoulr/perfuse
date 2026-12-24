@@ -5,6 +5,14 @@ pub enum DType {
     Bf16
     F16
     F32
+    F8E4M3
+    I8
+    U8
+    I16
+    U16
+    I32
+    U32
+    F8E5M2
 }
 
 pub fn DType.code(d: DType) -> u32 {
@@ -12,18 +20,31 @@ pub fn DType.code(d: DType) -> u32 {
         .Bf16 => 0u32
         .F16 => 1u32
         .F32 => 2u32
+        .F8E4M3 => 3u32
+        .I8 => 4u32
+        .U8 => 5u32
+        .I16 => 6u32
+        .U16 => 7u32
+        .I32 => 8u32
+        .U32 => 9u32
+        .F8E5M2 => 10u32
     }
 }
 
 pub fn DType.from_safetensors(name: str) -> DType fails { EngineError } {
-    if name == "BF16" {
-        .Bf16
-    } else if name == "F16" {
-        .F16
-    } else if name == "F32" {
-        .F32
-    } else {
-        fail EngineError.InvalidWeights { msg: "unsupported safetensors dtype: $name" }
+    match name {
+        "BF16" => .Bf16
+        "F16" => .F16
+        "F32" => .F32
+        "F8_E4M3" => .F8E4M3
+        "I8" => .I8
+        "U8" => .U8
+        "I16" => .I16
+        "U16" => .U16
+        "I32" => .I32
+        "U32" => .U32
+        "F8_E5M2" => .F8E5M2
+        _ => fail EngineError.InvalidWeights { msg: "unsupported safetensors dtype: $name" }
     }
 }
 
@@ -71,10 +92,33 @@ pub enum FinishReason {
     Length
 }
 
+@repr(C) @derive(Copy)
+pub struct VisionConfig {
+    pub depth: u32
+    pub hidden_size: u32
+    pub intermediate_size: u32
+    pub num_heads: u32
+    pub num_position_embeddings: u32
+    pub patch_size: u32
+    pub merge_size: u32
+    pub image_token_id: u32
+    pub deepstack0: u32
+    pub deepstack1: u32
+    pub deepstack2: u32
+}
+
 pub struct ModelMeta {
+    pub vision: Option<VisionConfig> = .None
+    pub quantization_config: str = ""
     pub config: ModelConfig
     pub eos_token_ids: Vec<u32>
     pub bos_token_id: u32
+}
+
+/// Online FP8 scales depend on the full activation batch. Its KV entries are
+/// not determined solely by the token prefix and must stay private.
+pub fn ModelMeta.can_reuse_prefix(m: ModelMeta) -> bool {
+    m.config.use_fp8 == 0u8
 }
 
 pub fn ModelMeta.is_eos(m: ModelMeta, token_id: u32) -> bool {

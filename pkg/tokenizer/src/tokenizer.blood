@@ -447,7 +447,7 @@ pub struct ChatMessage {
 }
 
 /// Formats messages with the Qwen3 ChatML template.
-pub fn format_chat_qwen3(messages: [ChatMessage], enable_thinking: bool) -> str {
+pub fn format_chat_qwen3(messages: [ChatMessage], enable_thinking: bool, vl: bool = false) -> str {
     let b = std.text.Builder.new()
     for msg in messages {
         b.push_str("<|im_start|>")
@@ -457,7 +457,7 @@ pub fn format_chat_qwen3(messages: [ChatMessage], enable_thinking: bool) -> str 
         b.push_str("<|im_end|>\n")
     }
     b.push_str("<|im_start|>assistant\n")
-    if !enable_thinking {
+    if !vl && !enable_thinking {
         b.push_str("<think>\n\n</think>\n\n")
     }
     b.finish()

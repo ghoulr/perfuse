@@ -233,7 +233,7 @@ priv fn run_cli(cfg: CliArgs) needs { std.sys.Fs, std.sys.Stdio, core.ModelRunne
                 text.clone()
             } else {
                 let msgs: Vec<tokenizer.ChatMessage> = [tokenizer.ChatMessage { role: "user", content: text.clone() }]
-                tokenizer.format_chat_qwen3(msgs.view_of(), enable_thinking)
+                tokenizer.format_chat_qwen3(msgs.view_of(), enable_thinking, model.meta.vision.is_some())
             }
             let prompt_ids = tok.encode(formatted)
             run_stream_prompt(model, tok, prompt_ids.view_of(), cfg.max_new_tokens)?

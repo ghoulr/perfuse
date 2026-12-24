@@ -15,6 +15,7 @@ priv struct ServerArgs {
     max_queue: u64
     num_kv_blocks: u32
     max_num_seqs: u32
+    prefix_caching: bool
     max_batched_tokens: u32
     use_cuda: bool
     use_fp8: bool
@@ -39,6 +40,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let max_queue = 64u64
     let num_kv_blocks = 512u32
     let max_num_seqs = 32u32
+    let prefix_caching = true
     let max_batched_tokens = 512u32
     let use_cuda = true
     let use_fp8 = false
@@ -114,6 +116,9 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         } else if arg == "--cpu" {
             use_cuda = false
             i = i + 1u64
+        } else if arg == "--no-prefix-caching" {
+            prefix_caching = false
+            i += 1u64
         } else if arg == "--fp8" {
             use_fp8 = true
             i = i + 1u64
@@ -137,7 +142,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     if use_fp8 && (!use_cuda || backend != .Cuda) {
         fail core.EngineError.InvalidConfig { msg: "--fp8 requires --backend cuda on GPU" }
     }
-    ServerArgs { model_dir, model_id, host_any, port, max_seq_len, max_queue, num_kv_blocks, max_num_seqs, max_batched_tokens, use_cuda, use_fp8, backend }
+    ServerArgs { model_dir, model_id, prefix_caching, host_any, port, max_seq_len, max_queue, num_kv_blocks, max_num_seqs, max_batched_tokens, use_cuda, use_fp8, backend }
 }
 
 priv fn run_server(
@@ -181,6 +186,7 @@ priv fn run_server(
         drain_ms: 5000u64,
         engine_cfg: engine.EngineConfig {
             max_num_seqs: cfg.max_num_seqs,
+            prefix_caching: cfg.prefix_caching,
             max_num_batched_tokens: cfg.max_batched_tokens,
         },
     })?
