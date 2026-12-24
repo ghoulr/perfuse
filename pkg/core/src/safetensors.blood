@@ -286,21 +286,48 @@ priv fn load_eagle3(handle: u64, dir: str, target: ModelMeta) needs { std.sys.Fs
     }
 }
 
-priv fn vision_config(root: std.json.Cursor, hidden: u32, vocab: u32) -> VisionConfig fails { std.json.Bad, EngineError } {
+priv fn vision_config(
+    root: std.json.Cursor,
+    hidden: u32,
+    vocab: u32,
+    require_deepstack: bool,
+) -> VisionConfig fails { std.json.Bad, EngineError } {
     let vision = root.field("vision_config")?
-    let stack = vision.field("deepstack_visual_indexes")?
     let depth = dimension(vision.field("depth")?.as_u64()?)?
     let size = dimension(vision.field("hidden_size")?.as_u64()?)?
     let heads = dimension(vision.field("num_heads")?.as_u64()?)?
     let id = root.field("image_token_id")?.as_u64()?
-    let a = stack.index(0u64)?.as_u64()?
-    let b = stack.index(1u64)?.as_u64()?
-    let c = stack.index(2u64)?.as_u64()?
-    if id >= vocab.to_u64() || size % heads != 0u32 || a >= b || b >= c || c >= depth.to_u64() ||
+    let d0 = 0u32
+    let d1 = 0u32
+    let d2 = 0u32
+    let deepstack_count = 0u32
+    if vision.opt_field("deepstack_visual_indexes")? is .Some(stack) {
+        let arr = stack
+        while arr.next_elem()? is .Some(elem) {
+            let v = elem.as_u64()?
+            if deepstack_count >= 3u32 || v >= depth.to_u64() {
+                fail EngineError.InvalidConfig { msg: "invalid deepstack_visual_indexes in vision_config" }
+            }
+            if deepstack_count == 0u32 { d0 = v.to_u32() }
+            else if deepstack_count == 1u32 { d1 = v.to_u32() }
+            else { d2 = v.to_u32() }
+            deepstack_count += 1u32
+        }
+    }
+    if require_deepstack && deepstack_count != 3u32 {
+        fail EngineError.InvalidConfig { msg: "Qwen3-VL requires 3 deepstack_visual_indexes" }
+    }
+    if deepstack_count != 0u32 && deepstack_count != 3u32 {
+        fail EngineError.InvalidConfig { msg: "unsupported deepstack_visual_indexes count: $deepstack_count" }
+    }
+    if deepstack_count == 3u32 && (d0 >= d1 || d1 >= d2 || d2 >= depth) {
+        fail EngineError.InvalidConfig { msg: "invalid deepstack_visual_indexes ordering" }
+    }
+    if id >= vocab.to_u64() || size % heads != 0u32 ||
         vision.field("out_hidden_size")?.as_u64()? != hidden.to_u64() ||
         vision.field("in_channels")?.as_u64()? != 3u64 ||
         vision.field("temporal_patch_size")?.as_u64()? != 2u64 {
-        fail EngineError.InvalidConfig { msg: "invalid Qwen3-VL vision configuration" }
+        fail EngineError.InvalidConfig { msg: "invalid vision configuration" }
     }
     VisionConfig {
         depth, hidden_size: size, num_heads: heads,
@@ -308,8 +335,28 @@ priv fn vision_config(root: std.json.Cursor, hidden: u32, vocab: u32) -> VisionC
         num_position_embeddings: dimension(vision.field("num_position_embeddings")?.as_u64()?)?,
         patch_size: dimension(vision.field("patch_size")?.as_u64()?)?,
         merge_size: dimension(vision.field("spatial_merge_size")?.as_u64()?)?,
-        image_token_id: id.to_u32(), deepstack0: a.to_u32(), deepstack1: b.to_u32(), deepstack2: c.to_u32(),
+        image_token_id: id.to_u32(), deepstack0: d0, deepstack1: d1, deepstack2: d2,
+        deepstack_count,
     }
+}
+
+priv fn check_qwen4_mrope(cur: std.json.Cursor, rotary_dim: u32) -> (u8, u8, u8) fails { std.json.Bad, EngineError } {
+    let .Some(rope) = cur.opt_field("rope_parameters")? else {
+        fail EngineError.InvalidConfig { msg: "Qwen4 vision requires rope_parameters with interleaved MRoPE" }
+    }
+    let parts = rope.field("mrope_section")?
+    let s0 = parts.index(0u64)?.as_u64()?
+    let s1 = parts.index(1u64)?.as_u64()?
+    let s2 = parts.index(2u64)?.as_u64()?
+    let half_r = (rotary_dim / 2u32).to_u64()
+    if rope.str_or("rope_type", "default")? != "default" ||
+        rope.str_or("type", "default")? != "default" ||
+        !rope.bool_or("mrope_interleaved", false)? ||
+        s0 > 255u64 || s1 > 255u64 || s2 > 255u64 ||
+        s0 + s1 + s2 != half_r || 3u64 * s1 > half_r + 1u64 || 3u64 * s2 > half_r {
+        fail EngineError.InvalidConfig { msg: "unsupported Qwen4 interleaved MRoPE layout" }
+    }
+    (s0.to_u8(), s1.to_u8(), s2.to_u8())
 }
 
 priv fn qwen4_config(cur: std.json.Cursor, hidden: u32, head_dim: u32, num_layers: u32, eos_id: u32) -> Qwen4Config fails { std.json.Bad, EngineError } {
@@ -439,7 +486,12 @@ priv fn qwen4_config(cur: std.json.Cursor, hidden: u32, head_dim: u32, num_layer
     }
 }
 
-priv fn load_config_json(path: str, max_seq_len: u32, use_fp8: bool = false) -> ModelMeta needs { std.sys.Fs } fails { EngineError } {
+priv fn load_config_json(
+    path: str,
+    max_seq_len: u32,
+    use_fp8: bool = false,
+    enable_vision: bool = false,
+) -> ModelMeta needs { std.sys.Fs } fails { EngineError } {
     let text = read_json(path)?
     let root = std.json.Cursor.new(text)
     try {
@@ -448,6 +500,9 @@ priv fn load_config_json(path: str, max_seq_len: u32, use_fp8: bool = false) -> 
         let is_qwen4 = kind == "qwen4_moe"
         if !vl && !is_qwen4 && kind != "qwen3" {
             fail EngineError.InvalidConfig { msg: "unsupported model_type: $kind" }
+        }
+        if enable_vision && !vl && !is_qwen4 {
+            fail EngineError.InvalidConfig { msg: "--vision is not supported by model_type: $kind" }
         }
         let cur = if vl || is_qwen4 { root.field("text_config")? } else { root }
         let vocab_size = dimension(cur.field("vocab_size")?.as_u64()?)?
@@ -470,12 +525,6 @@ priv fn load_config_json(path: str, max_seq_len: u32, use_fp8: bool = false) -> 
             intermediate_size > 1073741823u32 {
             fail EngineError.InvalidConfig { msg: "invalid projection dimensions in config.json" }
         }
-        let vision = if vl {
-            check_mrope(cur)?
-            Option<VisionConfig>.Some(vision_config(root, hidden_size, vocab_size)?)
-        } else {
-            Option<VisionConfig>.None
-        }
         let quantization_config = if root.opt_field("quantization_config")? is .Some(q) {
             std.text.from_utf8_slice(q.raw()?)?
         } else { "" }
@@ -494,6 +543,29 @@ priv fn load_config_json(path: str, max_seq_len: u32, use_fp8: bool = false) -> 
             Option<Qwen4Config>.Some(qwen4_config(cur, hidden_size, head_dim, num_hidden_layers, eos_id)?)
         } else {
             Option<Qwen4Config>.None
+        }
+        let vision = if vl {
+            check_mrope(cur)?
+            Option<VisionConfig>.Some(vision_config(root, hidden_size, vocab_size, true)?)
+        } else if is_qwen4 && enable_vision {
+            if root.bool_or("language_model_only", false)? {
+                fail EngineError.InvalidConfig { msg: "checkpoint is language_model_only and has no vision encoder" }
+            }
+            let .Some(q4) = qwen4 else {
+                fail EngineError.InvalidConfig { msg: "missing Qwen4 text configuration" }
+            }
+            let (mt, mh, mw) = check_qwen4_mrope(cur, q4.rotary_dim)?
+            let vcfg = vision_config(root, hidden_size, vocab_size, false)?
+            if vcfg.deepstack_count != 0u32 {
+                fail EngineError.InvalidConfig { msg: "Qwen4 vision does not support deepstack layers" }
+            }
+            q4.mrope_t = mt
+            q4.mrope_h = mh
+            q4.mrope_w = mw
+            qwen4 = .Some(q4)
+            Option<VisionConfig>.Some(vcfg)
+        } else {
+            Option<VisionConfig>.None
         }
 
         let cfg = ModelConfig {

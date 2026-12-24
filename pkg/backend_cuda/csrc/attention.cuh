@@ -23,13 +23,15 @@ struct alignas(32) Partial {
 // Keep log2 normalization and the unnormalized output in FP32 across tiles.
 template<class T, int D>
 struct OnlineSoftmax {
-    static_assert(D == 64 || D == 128);
+    static_assert(D == 64 || D == 72 || D == 128);
+    static constexpr int DP = (D + 15) & ~15;
     float maxima[2] = {-INFINITY, -INFINITY}, sums[2] = {};
-    float acc[D/8][4] = {};
+    float acc[DP/8][4] = {};
 
     template<bool AllowEmpty = false, int Chunks, class Visible>
     __device__ __forceinline__ void update(float scores[][4], uint32_t (&p)[Chunks][4], Visible visible) {
-        constexpr float scale = 1.44269504089f * (D == 128 ? 0.08838834764831845f : 0.125f);
+        constexpr float scale = 1.44269504089f *
+            (D == 128 ? 0.08838834764831845f : (D == 72 ? 0.11785113019775793f : 0.125f));
         const int col = (threadIdx.x & 3) * 2;
         #pragma unroll
         for (int r = 0; r < 2; ++r) {

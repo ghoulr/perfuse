@@ -26,7 +26,7 @@ typedef struct PerfuseCudaModelConfig {
 
 typedef struct PerfuseCudaVisionConfig {
     uint32_t depth, hidden_size, intermediate_size, num_heads, num_position_embeddings;
-    uint32_t patch_size, merge_size, image_token_id, deepstack[3];
+    uint32_t patch_size, merge_size, image_token_id, deepstack[3], deepstack_count;
 } PerfuseCudaVisionConfig;
 
 typedef struct PerfuseCudaQwen4Config {
@@ -55,7 +55,7 @@ typedef struct PerfuseCudaQwen4Config {
     uint32_t heads_per_ngram;
     uint32_t ple_eos_token_id;
     uint8_t output_gate_sigmoid;
-    uint8_t _pad0, _pad1, _pad2;
+    uint8_t mrope_t, mrope_h, mrope_w;
 } PerfuseCudaQwen4Config;
 
 typedef struct PerfuseCudaVisionSlice {

@@ -13,6 +13,7 @@ priv struct ServerArgs {
     num_kv_blocks: u32
     engine_cfg: engine.EngineConfig
     use_fp8: bool
+    enable_vision: bool
 }
 
 priv fn parse_u64_flag(val: str, flag: str) -> u64 fails { core.EngineError } {
@@ -40,6 +41,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let prefix_caching = true
     let max_batched_tokens = 512u32
     let use_fp8 = false
+    let enable_vision = false
 
     let i = 0u64
     while i < args.len() {
@@ -138,6 +140,9 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         } else if arg == "--fp8" {
             use_fp8 = true
             i = i + 1u64
+        } else if arg == "--vision" {
+            enable_vision = true
+            i += 1u64
         } else {
             fail core.EngineError.InvalidConfig { msg: "unknown argument: $arg" }
         }
@@ -159,7 +164,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         mode, max_num_seqs, prefix_caching,
         max_num_batched_tokens: max_batched_tokens,
     }
-    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_port, max_seq_len, max_queue, num_kv_blocks, engine_cfg, use_fp8, draft_model }
+    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_port, max_seq_len, max_queue, num_kv_blocks, engine_cfg, use_fp8, draft_model, enable_vision }
 }
 
 priv fn run_server(
@@ -182,10 +187,14 @@ priv fn run_server(
         let tok_ms = (std.perf.now_ns() - t0) / 1000000u64
 
         let t1 = std.perf.now_ns()
-        let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.num_kv_blocks, 16u32, cfg.use_fp8, cfg.draft_model)?
+        let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.num_kv_blocks, 16u32, cfg.use_fp8, cfg.draft_model, cfg.enable_vision)?
+        if cfg.enable_vision && !model.supports_images() {
+            core.LoadedModel.close(move model)
+            fail core.EngineError.InvalidConfig { msg: "--vision requires a CUDA backend built with nvJPEG" }
+        }
         let model_ms = (std.perf.now_ns() - t1) / 1000000u64
 
-        std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=cuda, mode=${cfg.engine_cfg.mode}, max_num_seqs=${cfg.engine_cfg.max_num_seqs}, fp8=${cfg.use_fp8}, draft=${cfg.draft_model}, kv_blocks=${cfg.num_kv_blocks}x16)")
+        std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=cuda, mode=${cfg.engine_cfg.mode}, max_num_seqs=${cfg.engine_cfg.max_num_seqs}, fp8=${cfg.use_fp8}, vision=${model.supports_images()}, draft=${cfg.draft_model}, kv_blocks=${cfg.num_kv_blocks}x16)")
         (move model, tok)
     } catch {
         e => {

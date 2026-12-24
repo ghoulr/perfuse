@@ -31,6 +31,20 @@ __global__ void inject(T* hidden, const bf16* plane, int width, int cols,
     }
 }
 
+__global__ void inject_streams(float* streams, const bf16* plane, int hc, int width,
+                               int cols, int first, ushort2* grid) {
+    int token = first + blockIdx.x;
+    if (grid && threadIdx.x == 0) grid[blockIdx.x] = make_ushort2(token / cols, token % cols);
+    float* dst = streams + static_cast<size_t>(blockIdx.x) * hc * width;
+    const bf16* src = plane + static_cast<size_t>(token) * width;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        float v = __bfloat162float(src[i]);
+        for (int h = 0; h < hc; ++h) {
+            dst[static_cast<size_t>(h) * width + i] = v;
+        }
+    }
+}
+
 struct Batch {
     const PerfuseCudaVisionSlice* slices = nullptr;
     size_t count = 0;
@@ -46,6 +60,16 @@ struct Batch {
             inject<<<s.count, 256, 0, stream>>>(
                 hidden + static_cast<size_t>(s.batch_offset) * width, plane, width, f.cols,
                 s.image_offset, layer == 0 ? grid + s.batch_offset : nullptr);
+        }
+    }
+
+    void apply_streams(cudaStream_t stream, float* streams, int hc, int width) const {
+        for (size_t i = 0; i < count; ++i) {
+            const auto& s = slices[i];
+            const auto& f = *images.at(s.id);
+            inject_streams<<<s.count, 256, 0, stream>>>(
+                streams + static_cast<size_t>(s.batch_offset) * hc * width,
+                f.data, hc, width, f.cols, s.image_offset, grid + s.batch_offset);
         }
     }
 };
@@ -218,25 +242,45 @@ __global__ void gelu_exact_inplace(bf16* data, size_t n) {
     dv[idx] = v;
 }
 
+template<int D>
 __global__ void axial_rope(bf16* __restrict__ qkv, int cols, int hidden) {
-    __shared__ float sh_s[32], sh_c[32];
-    if (threadIdx.x < 32) {
+    constexpr int HALF = D / 2;
+    constexpr int QUARTER = D / 4;
+    __shared__ float sh_s[HALF], sh_c[HALF];
+    if (threadIdx.x < HALF) {
         int2 pos = patch_xy(blockIdx.x, cols);
         int j = threadIdx.x;
-        float angle = (j < 16 ? pos.y : pos.x) * exp2f(-0.8304820237f * (j & 15));
+        int f = j < QUARTER ? j : (j - QUARTER);
+        // -log2(10000) / QUARTER
+        float angle = (j < QUARTER ? pos.y : pos.x) * exp2f((-13.287712379549449f / float(QUARTER)) * float(f));
         sincosf(angle, &sh_s[j], &sh_c[j]);
     }
     __syncthreads();
-    auto* row2 = reinterpret_cast<__nv_bfloat162*>(qkv + size_t(blockIdx.x) * 3 * hidden);
-    const int pairs = hidden >> 1;
-    for (int i = threadIdx.x; i < pairs; i += blockDim.x) {
-        int j = (i & 15) << 1;
-        int k = (i >> 4) * 32 + (i & 15);
-        float2 a = __bfloat1622float2(row2[k]);
-        float2 b = __bfloat1622float2(row2[k + 16]);
-        float s0 = sh_s[j], c0 = sh_c[j], s1 = sh_s[j + 1], c1 = sh_c[j + 1];
-        row2[k]      = __floats2bfloat162_rn(a.x * c0 - b.x * s0, a.y * c1 - b.y * s1);
-        row2[k + 16] = __floats2bfloat162_rn(a.x * s0 + b.x * c0, a.y * s1 + b.y * c1);
+    if constexpr (D == 64) {
+        auto* row2 = reinterpret_cast<__nv_bfloat162*>(qkv + size_t(blockIdx.x) * 3 * hidden);
+        const int pairs = hidden >> 1;
+        for (int i = threadIdx.x; i < pairs; i += blockDim.x) {
+            int j = (i & 15) << 1;
+            int k = (i >> 4) * 32 + (i & 15);
+            float2 a = __bfloat1622float2(row2[k]);
+            float2 b = __bfloat1622float2(row2[k + 16]);
+            float s0 = sh_s[j], c0 = sh_c[j], s1 = sh_s[j + 1], c1 = sh_c[j + 1];
+            row2[k]      = __floats2bfloat162_rn(a.x * c0 - b.x * s0, a.y * c1 - b.y * s1);
+            row2[k + 16] = __floats2bfloat162_rn(a.x * s0 + b.x * c0, a.y * s1 + b.y * c1);
+        }
+    } else {
+        bf16* row = qkv + size_t(blockIdx.x) * 3 * hidden;
+        // Total rotary pairs across Q and K equals 2 * num_heads * HALF == hidden.
+        for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+            int head = i / HALF;
+            int j = i % HALF;
+            int k = head * D + j;
+            float a = __bfloat162float(row[k]);
+            float b = __bfloat162float(row[k + HALF]);
+            float s = sh_s[j], c = sh_c[j];
+            row[k]        = __float2bfloat16(a * c - b * s);
+            row[k + HALF] = __float2bfloat16(a * s + b * c);
+        }
     }
 }
 
@@ -253,15 +297,19 @@ __device__ __forceinline__ void cp_async_16(void* dst_smem, const void* src_gmem
     }
 }
 
-// 4-warp shared-memory FlashAttention for dense unmasked head_dim=64 vision attention.
+// 4-warp shared-memory FlashAttention for dense unmasked vision attention (head_dim=64 or 72).
 // Overlaps cp.async K/V global loads with m16n8k16 tensor-core MMA and online softmax.
+template<int D>
 __global__ void attention(const bf16* __restrict__ qkv, bf16* __restrict__ out, int n, int hidden) {
+    static_assert(D == 64 || D == 72);
     constexpr int WARPS = 4;
     constexpr int BM = WARPS * 16;
     constexpr int BN = 32;
     constexpr int K_SUBS = BN / 16;
-    constexpr int D = 64;
-    constexpr int STRIDE = 72; // 144 bytes/row: 16B aligned, bank-conflict-free for ldmatrix
+    constexpr int DP = (D + 15) & ~15;
+    constexpr int D_SUBS = DP / 16;
+    constexpr int VECS = DP / 8;
+    constexpr int STRIDE = DP + 8; // 16B aligned, bank-conflict-free for ldmatrix
     constexpr int THREADS = WARPS * 32;
 
     const int head = blockIdx.y;
@@ -281,23 +329,26 @@ __global__ void attention(const bf16* __restrict__ qkv, bf16* __restrict__ out, 
 
     const int row = lane >> 2;
     const int col = (lane & 3) * 2;
-    uint32_t q[4][4];
+    uint32_t q[D_SUBS][4];
     #pragma unroll
     for (int r = 0; r < 2; ++r) {
         int qr = min(n - 1, q_base + row + 8 * r);
         const auto* xp = reinterpret_cast<const uint32_t*>(Q_head + size_t(qr) * q_stride + col);
         #pragma unroll
-        for (int j = 0; j < 8; ++j) q[j >> 1][r + 2 * (j & 1)] = xp[j * 4];
+        for (int j = 0; j < VECS; ++j) {
+            q[j >> 1][r + 2 * (j & 1)] = (j < D / 8) ? xp[j * 4] : 0u;
+        }
     }
 
     auto load_tile = [&](bf16 (*smem)[STRIDE], const bf16* base_ptr, int tile_start) {
-        constexpr int TOTAL_VEC = BN * 8;
+        constexpr int TOTAL_VEC = BN * VECS;
         #pragma unroll
         for (int idx = tid; idx < TOTAL_VEC; idx += THREADS) {
-            int r = idx >> 3;
-            int c = (idx & 7) << 3;
+            int r = idx / VECS;
+            int c = (idx % VECS) * 8;
             int gr = tile_start + r;
-            cp_async_16(&smem[r][c], base_ptr + size_t(min(gr, n-1)) * q_stride + c, gr < n);
+            bool valid = (gr < n) && (c < D);
+            cp_async_16(&smem[r][c], base_ptr + size_t(min(gr, n - 1)) * q_stride + min(c, D - 8), valid);
         }
         attention::cp_async_commit();
     };
@@ -317,7 +368,7 @@ __global__ void attention(const bf16* __restrict__ qkv, bf16* __restrict__ out, 
         for (int ks = 0; ks < K_SUBS; ++ks) {
             const int kr_off = ks * 16 + ((lane >> 4) * 8) + (lane & 7);
             #pragma unroll
-            for (int d = 0; d < 4; ++d) {
+            for (int d = 0; d < D_SUBS; ++d) {
                 const int kc_off = d * 16 + (((lane >> 3) & 1) * 8);
                 uint32_t k0, k1, k2, k3;
                 attention::ldmatrix_x4(k0, k1, k2, k3, &smem_k[kr_off][kc_off]);
@@ -338,7 +389,7 @@ __global__ void attention(const bf16* __restrict__ qkv, bf16* __restrict__ out, 
         for (int ks = 0; ks < K_SUBS; ++ks) {
             const int vr_off = ks * 16 + (lane & 15);
             #pragma unroll
-            for (int d = 0; d < 4; ++d) {
+            for (int d = 0; d < D_SUBS; ++d) {
                 const int vc_off = d * 16 + ((lane >> 4) * 8);
                 uint32_t v0, v1, v2, v3;
                 attention::ldmatrix_x4_trans(v0, v1, v2, v3, &smem_v[vr_off][vc_off]);
@@ -392,7 +443,7 @@ struct DecodeSlot {
 struct Encoder {
     static constexpr size_t workspace = 8UL << 20;
     PerfuseCudaVisionConfig cfg{};
-    int hidden, intermediate, output, side;
+    int hidden, intermediate, output, side, head_dim = 64, planes = 4;
     cudaStream_t stream = nullptr;
     cublasLtHandle_t lt = nullptr;
     DeviceBuf lt_workspace;
@@ -431,10 +482,19 @@ struct Encoder {
         intermediate = cfg.intermediate_size;
         output = model.cfg.hidden_size;
         side = int(std::sqrt(cfg.num_position_embeddings));
-        if (cfg.patch_size != 16 || cfg.merge_size != 2 || cfg.num_heads * 64ULL != cfg.hidden_size ||
-            side * side != cfg.num_position_embeddings || model.cfg.head_dim != 128 ||
-            model.cfg.num_hidden_layers < 3 || !cfg.depth || cfg.deepstack[2] >= cfg.depth) {
-            throw std::runtime_error("unsupported Qwen3-VL encoder dimensions");
+        head_dim = cfg.num_heads ? int(cfg.hidden_size / cfg.num_heads) : 0;
+        planes = 1 + int(cfg.deepstack_count);
+        const uint32_t expected_deepstack = model.qwen4 ? 0u : 3u;
+        if (cfg.patch_size != 16 || cfg.merge_size != 2 || !cfg.num_heads ||
+            uint64_t(cfg.num_heads) * head_dim != cfg.hidden_size ||
+            (head_dim != 64 && head_dim != 72) ||
+            side * side != cfg.num_position_embeddings || !cfg.depth ||
+            cfg.deepstack_count != expected_deepstack ||
+            (cfg.deepstack_count == 3 &&
+             (model.cfg.num_hidden_layers < 3 || cfg.deepstack[0] >= cfg.deepstack[1] ||
+              cfg.deepstack[1] >= cfg.deepstack[2] || cfg.deepstack[2] >= cfg.depth)) ||
+            (!model.qwen4 && model.cfg.head_dim != 128)) {
+            throw std::runtime_error("unsupported vision encoder dimensions");
         }
         check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create media stream");
         check_cublas(cublasLtCreate(&lt), "create vision cuBLASLt");
@@ -470,7 +530,7 @@ struct Encoder {
                               load(key + "mlp.linear_fc1", intermediate, hidden),
                               load(key + "mlp.linear_fc2", hidden, intermediate)});
         }
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < planes; ++i) {
             auto key = root + (i ? "deepstack_merger_list." + std::to_string(i - 1) + "." : "merger.");
             mergers[i] = {load(key + "norm", i ? 4*hidden : hidden),
                           load(key + "linear_fc1", 4*hidden, 4*hidden), load(key + "linear_fc2", output, 4*hidden)};
@@ -566,18 +626,23 @@ struct Encoder {
         const int n = rows * cols * 4;
         linear(patch, n, a, x);
         add_position<<<n, 256, 0, stream>>>(x, positions.as<bf16>(), side, hidden, rows, cols);
-        int level = 0;
+        uint32_t level = 0;
         for (uint32_t i = 0; i < cfg.depth; ++i) {
             const auto& b = blocks[i];
             norm(b.norm1, n, x, y);
             linear(b.qkv, n, y, a);
-            axial_rope<<<n, 256, 0, stream>>>(a, cols, hidden);
-            attention<<<dim3((n + 63)/64, cfg.num_heads), 128, 0, stream>>>(a, y, n, hidden);
+            if (head_dim == 72) {
+                axial_rope<72><<<n, 256, 0, stream>>>(a, cols, hidden);
+                attention<72><<<dim3((n + 63)/64, cfg.num_heads), 128, 0, stream>>>(a, y, n, hidden);
+            } else {
+                axial_rope<64><<<n, 256, 0, stream>>>(a, cols, hidden);
+                attention<64><<<dim3((n + 63)/64, cfg.num_heads), 128, 0, stream>>>(a, y, n, hidden);
+            }
             linear(b.proj, n, y, x, Activation::None, true);
             norm(b.norm2, n, x, y);
             linear(b.up, n, y, a, Activation::GeluTanh);
             linear(b.down, n, a, x, Activation::None, true);
-            if (level < 3 && i == cfg.deepstack[level]) {
+            if (level < cfg.deepstack_count && i == cfg.deepstack[level]) {
                 merge(++level, n, x, y, a, dst);
             }
         }
@@ -612,7 +677,7 @@ struct Encoder {
         auto features = std::make_unique<Features>(rows, cols, stream);
         int n = rows*cols*4;
         size_t work = size_t(n)*std::max({1536, intermediate, 3*hidden});
-        size_t outputs = size_t(n)*output;
+        size_t outputs = size_t(rows) * cols * output * planes;
         size_t width = size_t(n)*hidden;
         check_cuda(cudaMallocAsync(&features->data, outputs*sizeof(bf16), stream), "allocate vision features");
         check_cuda(cudaEventCreateWithFlags(&features->ready, cudaEventDisableTiming), "create vision event");

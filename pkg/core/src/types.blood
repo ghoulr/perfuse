@@ -111,6 +111,7 @@ pub struct VisionConfig {
     pub deepstack0: u32
     pub deepstack1: u32
     pub deepstack2: u32
+    pub deepstack_count: u32 = 3u32
 }
 
 @repr(C) @derive(Copy)
@@ -140,9 +141,9 @@ pub struct Qwen4Config {
     pub heads_per_ngram: u32
     pub ple_eos_token_id: u32
     pub output_gate_sigmoid: u8
-    pub _pad0: u8 = 0u8
-    pub _pad1: u8 = 0u8
-    pub _pad2: u8 = 0u8
+    pub mrope_t: u8 = 0u8
+    pub mrope_h: u8 = 0u8
+    pub mrope_w: u8 = 0u8
 }
 
 pub struct ModelMeta {

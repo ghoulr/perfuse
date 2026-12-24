@@ -3018,11 +3018,21 @@ struct Qwen3CudaState {
         graph_max_blocks = static_cast<int>((cfg.max_seq_len + blk_size - 1) / blk_size);
 
         if (qwen4) {
-            qwen4->finalize(*this, n_blocks, blk_size, !qwen4_mtp);
+            bool has_vision = false;
+#ifdef PERFUSE_NVJPEG
+            has_vision = bool(encoder);
+#endif
+            qwen4->finalize(*this, n_blocks, blk_size, false, has_vision);
+#ifdef PERFUSE_NVJPEG
+            if (encoder) {
+                encoder->init(*this);
+                image_grid.ensure(size_t(cfg.max_seq_len) * sizeof(ushort2));
+            }
+#endif
             if (qwen4_mtp) {
                 qwen4_mtp->finalize(*this, *qwen4, n_blocks, blk_size);
-                raw_weights.clear();
             }
+            raw_weights.clear();
             finalized = true;
             return;
         }
@@ -3212,6 +3222,7 @@ struct Qwen3CudaState {
 #endif
         vision::Batch media{vision_ptr, vision_len, images};
         if (vision_len) {
+            if (!vision_ptr) throw std::runtime_error("null vision_ptr for non-empty vision slices");
             image_grid.ensure(token_ids_len * sizeof(ushort2));
             media.grid = image_grid.as<ushort2>();
             check_cuda(cudaMemsetAsync(media.grid, 0, token_ids_len * sizeof(ushort2), stream), "clear image offsets");
@@ -3219,9 +3230,14 @@ struct Qwen3CudaState {
                 const auto& s = vision_ptr[i];
                 auto& image = *images.at(s.id);
                 if (!s.count || size_t(s.image_offset) + s.count > size_t(image.rows)*image.cols ||
-                    size_t(s.batch_offset) + s.count > token_ids_len ||
-                    size_t(positions_ptr[s.batch_offset]) + std::max(image.rows, image.cols) > cfg.max_seq_len) {
+                    size_t(s.batch_offset) + s.count > token_ids_len) {
                     throw std::runtime_error("invalid image slice");
+                }
+                const uint32_t span = std::max(image.rows, image.cols);
+                for (uint32_t k = 0; k < s.count; ++k) {
+                    if (size_t(positions_ptr[s.batch_offset + k]) + span > cfg.max_seq_len) {
+                        throw std::runtime_error("image rotary position exceeds max_seq_len");
+                    }
                 }
                 if (image.stream != stream) {
                     check_cuda(cudaStreamWaitEvent(stream, image.ready, 0), "wait for vision features");
@@ -3353,17 +3369,19 @@ struct Qwen3CudaState {
             StepSlot& prev_slot = slots[next_slot ^ 1];
             qwen4->prepare_step_host(next_slot, token_ids_ptr, prev_sample_slots_ptr, prev_sample_slots_len,
                                      prev_slot.tokens.as<uint32_t>(), prev_slot.copied,
-                                     T, positions_ptr, query_starts_ptr,
-                                     seq_ids_ptr, num_seqs, stream);
+                                     T, slot_mapping_ptr, query_starts_ptr, context_lens_ptr,
+                                     block_tables_ptr, max_blocks_per_seq, block_size,
+                                     seq_ids_ptr, num_seqs, vision_ptr, vision_len, stream);
             if (qwen4_mtp) {
                 for (size_t s = 0; s < num_seqs; ++s) {
-                    if (positions_ptr[query_starts_ptr[s]] == 0) {
+                    uint32_t q_len = query_starts_ptr[s + 1] - query_starts_ptr[s];
+                    if (context_lens_ptr[s] == q_len || qwen4->seq_has_vision(seq_ids_ptr[s])) {
                         qwen4_mtp->invalidate_seq(qwen4->find_seq_slot(seq_ids_ptr[s]));
                     }
                 }
             }
             qwen4->forward(*this, next_slot, static_cast<int>(T), static_cast<int>(num_seqs),
-                           static_cast<int>(stride), static_cast<int>(NS), max_ctx_len, max_q_len);
+                           static_cast<int>(stride), static_cast<int>(NS), max_ctx_len, max_q_len, media);
             if (qwen4_mtp) qwen4->mtp_target_hidden_rows = static_cast<int>(T);
         } else if (graph) {
             check_cuda(cudaGraphLaunch(graph, stream), "launch decode graph");
@@ -3862,6 +3880,13 @@ int32_t perfuse_cuda_qwen4_mtp_sync(
         if (!state->finalized || !state->qwen4 || !state->qwen4_mtp) {
             throw std::runtime_error("Qwen4 MTP is not enabled and finalized");
         }
+        if (seq_ids_ptr) {
+            for (size_t i = 0; i < seq_ids_len; ++i) {
+                if (state->qwen4->seq_has_vision(seq_ids_ptr[i])) {
+                    throw std::runtime_error("Qwen4 MTP rounds are not supported with image inputs");
+                }
+            }
+        }
         state->qwen4_mtp->sync_from_target(
             *state, *state->qwen4,
             token_ids_ptr, token_ids_len,
@@ -3900,6 +3925,13 @@ int32_t perfuse_cuda_qwen4_mtp_draft(
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         if (!state->finalized || !state->qwen4 || !state->qwen4_mtp) {
             throw std::runtime_error("Qwen4 MTP is not enabled and finalized");
+        }
+        if (seq_ids_ptr) {
+            for (size_t i = 0; i < seq_ids_len; ++i) {
+                if (state->qwen4->seq_has_vision(seq_ids_ptr[i])) {
+                    throw std::runtime_error("Qwen4 MTP rounds are not supported with image inputs");
+                }
+            }
         }
         state->qwen4_mtp->draft_steps(
             *state, *state->qwen4, num_steps,

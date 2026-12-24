@@ -98,6 +98,7 @@ pub fn LoadedModel.from_dir(
     block_size: u32 = 16u32,
     use_fp8: bool = false,
     draft_model: str = "",
+    enable_vision: bool = false,
 ) -> LoadedModel needs { std.sys.Fs, ModelRunner } fails { EngineError } {
     if num_kv_blocks == 0u32 || block_size == 0u32 {
         fail EngineError.InvalidConfig { msg: "num_kv_blocks and block_size must be > 0" }
@@ -105,7 +106,7 @@ pub fn LoadedModel.from_dir(
     let config_path = std.path.join(model_dir, "config.json")
     let gen_config_path = std.path.join(model_dir, "generation_config.json")
 
-    let meta = load_config_json(config_path, max_seq_len, use_fp8)?
+    let meta = load_config_json(config_path, max_seq_len, use_fp8, enable_vision)?
     meta.model_dir = model_dir.clone()
     merge_generation_config(gen_config_path, mut meta)?
     let handle = ModelRunner.init_model(meta)?

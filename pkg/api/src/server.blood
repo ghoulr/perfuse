@@ -333,7 +333,7 @@ priv fn prepare_images(
     capacity: u32,
 ) -> Vec<core.Image> needs { std.sys.Fs } fails { core.EngineError } {
     let .Some(id) = token else {
-        fail core.EngineError.InvalidConfig { msg: "image input requires a vision model and a CUDA backend with nvJPEG" }
+        fail core.EngineError.InvalidConfig { msg: "image input requires a vision model (pass --vision for Qwen4) and a CUDA backend with nvJPEG" }
     }
     let images: Vec<core.Image> = []
     let size = 0u64
