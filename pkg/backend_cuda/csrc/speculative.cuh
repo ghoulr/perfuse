@@ -1,14 +1,18 @@
 #pragma once
 
-// One verified tree lives on the compute stream. The scheduler still owns
+// One verified tree per sequence on the compute stream. The scheduler owns
 // all real KV pages and receives exactly one token per requested decode.
 namespace speculative {
 constexpr int nodes = attention::TreePath::capacity;
+constexpr int max_batch = 32, max_rows = 64;
 
 struct Tree {
-    attention::TreePath paths[nodes];
+    // Pending verified outputs may span several trees.
+    int pending, slots[nodes];
+    uint32_t tokens[nodes];
     int parent[nodes];
-    int cursor, count;
+    // Only the newest path needs a draft state update.
+    int count;
     int selected[nodes];
     uint32_t result[nodes];
 };
@@ -28,7 +32,7 @@ __global__ void remember(StepMetadata meta, int rows, const uint32_t* relay, uin
 __global__ void lookup(cudaGraphConditionalHandle route, Tree* tree, StepMetadata real,
                        StepMetadata check, const uint32_t* relay, uint32_t* history) {
     int lane = threadIdx.x;
-    if (tree->cursor < tree->count) {
+    if (tree->pending) {
         if (!lane) cudaGraphSetConditional(route, 2);
         return;
     }
@@ -52,7 +56,7 @@ __global__ void lookup(cudaGraphConditionalHandle route, Tree* tree, StepMetadat
     if (best) atomicMax(&match, best);
     __syncthreads();
     if (!lane) {
-        tree->cursor = tree->count = 0;
+        tree->count = 0;
         cudaGraphSetConditional(route, match ? 1 : 0);
     }
     if (match && lane < nodes) {
@@ -62,61 +66,89 @@ __global__ void lookup(cudaGraphConditionalHandle route, Tree* tree, StepMetadat
     }
 }
 
-// Position and attention visibility follow the branch, not the layout of
-// its siblings. All tentative K/V writes land in one private scratch page.
-__global__ void prepare(Tree* tree, StepMetadata real, StepMetadata check, int scratch, int max_pos) {
-    int i = threadIdx.x;
-    if (i >= nodes) return;
-    auto& path = tree->paths[i];
-    int count = 0;
+// Keep a private page per sequence. Its occupied slots hold the pending
+// verified prefix. Other slots are available for the next verification.
+__global__ void prepare(Tree* trees, StepMetadata real, StepMetadata check, int scratch, int max_pos,
+                        attention::TreePath* paths, int width) {
+    int seq = blockIdx.x, i = threadIdx.x;
+    if (i >= width) return;
+    auto* tree = trees+seq;
+    int row = seq*width+i;
+    auto& path = paths[row];
+    int base = scratch+seq*nodes;
+    int queued = tree->pending;
+    uint32_t free = (1u << nodes)-1;
+    for (int j = 0; j < queued; ++j) {
+        int slot = tree->slots[j];
+        path.slots[j] = slot;
+        free &= ~(1u << (slot-base));
+    }
+    __shared__ int slots[nodes];
+    int slot = base+i;
+    if (queued) {
+        for (int j = 0; j < i; ++j) free &= free-1;
+        slot = base+__ffs(free)-1;
+    }
+    slots[i] = slot;
+    __syncwarp((1u << width)-1);
+    int count = queued;
     for (int j = i; j >= 0; j = tree->parent[j]) ++count;
     path.length = count;
-    check.positions[i] = real.positions[0] + min(count - 1, max_pos - 1 - int(real.positions[0]));
-    check.slots[i] = scratch+i;
-    check.indices[i] = i;
-    check.sampling[i] = {};
+    check.positions[row] = real.positions[seq] + min(count - 1, max_pos - 1 - int(real.positions[seq]));
+    check.slots[row] = slot;
+    check.indices[row] = row;
+    check.sampling[row] = {};
     uint32_t mask = 0;
     for (int j = i; j >= 0; j = tree->parent[j]) {
         mask |= 1u << j;
-        path.slots[--count] = scratch+j;
+        path.slots[--count] = slots[j];
     }
     path.mask = mask;
 }
 
-// Follow the target argmax. The first disagreement is itself a valid next
-// token, and the K/V for its input (the last accepted node) is retained.
-__global__ void accept(Tree* tree, const uint32_t* proposed, const uint32_t* verified) {
-    int count = 0;
-    int row = 0;
-    while (row < nodes) {
+// Append a verified path behind any pending tokens. Leave enough slots for
+// the next tree after the current token is delivered to the scheduler.
+__global__ void accept(Tree* trees, StepMetadata check, const uint32_t* verified, int width) {
+    int seq = blockIdx.x, base = seq*width;
+    auto* tree = trees+seq;
+    int limit = gridDim.x == 1 ? nodes : nodes-width+1;
+    int count = 0, i = 0;
+    while (i < width && tree->pending < limit) {
+        int row = base+i;
         tree->selected[count] = row;
         tree->result[count++] = verified[row];
-        int child = row+1;
-        while (child < nodes && (tree->parent[child] != row || proposed[child] != verified[row])) ++child;
-        row = child;
+        tree->slots[tree->pending] = check.slots[row];
+        tree->tokens[tree->pending++] = verified[row];
+        int child = i+1;
+        while (child < width && (tree->parent[child] != i || check.tokens[base+child] != verified[row])) ++child;
+        i = child;
     }
-    tree->cursor = 0;
     tree->count = count;
 }
 
-__global__ void commit(const Tree* tree, uint4* const* caches, const int32_t* slots,
-                       int heads, int scratch) {
-    if (tree->cursor >= tree->count) return;
-    int dst = slots[0], row = tree->selected[tree->cursor];
+__global__ void commit(const Tree* trees, uint4* const* caches, const int32_t* slots, int heads) {
+    const auto* tree = trees+blockIdx.y;
+    if (!tree->pending) return;
+    int dst = slots[blockIdx.y], source = tree->slots[0];
     auto* cache = caches[blockIdx.x];
     for (int i = threadIdx.x; i < heads*16; i += blockDim.x) {
-        size_t src = (size_t(scratch/16)*heads + i/16)*16 + row;
+        size_t src = (size_t(source/16)*heads + i/16)*16 + source%16;
         size_t pos = (size_t(dst/16)*heads + i/16)*16 + dst%16;
         cache[pos*16+i%16] = cache[src*16+i%16];
     }
 }
 
-__global__ void advance(Tree* tree, StepMetadata real, StepMetadata check,
+__global__ void advance(Tree* trees, StepMetadata real, StepMetadata check,
                         uint32_t* history, uint32_t* relay) {
-    if (tree->cursor >= tree->count) return;
-    int i = tree->cursor++;
-    if (history) history[real.slots[0]] = check.tokens[tree->selected[i]];
-    relay[0] = tree->result[i];
+    auto* tree = trees+blockIdx.x;
+    if (!tree->pending) return;
+    if (history) history[real.slots[0]] = check.tokens[tree->selected[tree->count-tree->pending]];
+    relay[blockIdx.x] = tree->tokens[0];
+    --tree->pending;
+    for (int i = 0; i < tree->pending; ++i) {
+        tree->slots[i] = tree->slots[i+1];
+        tree->tokens[i] = tree->tokens[i+1];
+    }
 }
 
 template<class F>
@@ -134,14 +166,17 @@ void capture(cudaStream_t stream, cudaGraph_t graph, F record, cudaGraphNode_t* 
 #endif
 
 struct Decoder {
-    DeviceBuf tree, metadata, history, caches;
-    bool active = false;
-    uint64_t owner = 0;
-    uint32_t context = 0, position = 0;
+    DeviceBuf tree, metadata, history, caches, paths;
+    int active = 0;
+    struct Owner {
+        uint64_t id;
+        uint32_t context, position;
+    } owners[max_batch];
 
     void init(size_t slots, const std::vector<DeviceBuf>& k, const std::vector<DeviceBuf>& v) {
-        tree.ensure(sizeof(Tree));
-        metadata.ensure(StepMetadata::bytes(nodes, nodes, 1, 0));
+        tree.ensure(max_batch*sizeof(Tree));
+        paths.ensure(max_rows*sizeof(attention::TreePath));
+        metadata.ensure(StepMetadata::bytes(max_rows, max_rows, max_batch, 0));
         history.ensure(slots*sizeof(uint32_t));
         std::vector<void*> buffers;
         for (const auto& buf : k) buffers.push_back(buf.ptr);

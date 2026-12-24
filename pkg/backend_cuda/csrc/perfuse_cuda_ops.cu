@@ -902,6 +902,7 @@ __global__ void fused_qkv_norm_rope_cache_kernel(
         const T* v_src = qkv_row + q_dim + kv_dim + kv_h * head_dim;
 
         int slot = slot_mapping ? slot_mapping[t] : t;
+        if (!Normalize && slot < 0) return; // Padding in a batched draft.
         int phys_blk = slot / block_size;
         int blk_off = slot % block_size;
         size_t kv_base = ((static_cast<size_t>(phys_blk) * num_kv_heads + kv_h) * block_size + blk_off) * head_dim;
@@ -962,7 +963,8 @@ __global__ void paged_attention_d128_kernel(
 
     int s = 0, attend_len;
     if constexpr (Verify) {
-        attend_len = int(context_lens[0])-1 + paths[t].length;
+        s = t / (gridDim.x/num_seqs);
+        attend_len = int(context_lens[s])-1 + paths[t].length;
     } else if constexpr (Split) {
         s = t;
         attend_len = context_lens[t];
@@ -1003,8 +1005,8 @@ __global__ void paged_attention_d128_kernel(
 
     for (int kv_pos = start + sw; kv_pos < attend_len; kv_pos += 8) {
         int phys_blk, blk_off;
-        if (Verify && kv_pos >= int(context_lens[0])-1) {
-            int slot = paths[t].slots[kv_pos - (int(context_lens[0])-1)];
+        if (Verify && kv_pos >= int(context_lens[s])-1) {
+            int slot = paths[t].slots[kv_pos - (int(context_lens[s])-1)];
             phys_blk = slot / 16;
             blk_off = slot % 16;
         } else {
@@ -2426,7 +2428,7 @@ struct Qwen3CudaState {
             paged_attention_d128_kernel<Scalar, false, true><<<attn_grid, 128, 0, stream>>>(
                 q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
                 meta.starts, meta.contexts, meta.tables, attn_out_buf.as<Scalar>(),
-                1, NH, NKV, 16, max_blocks_stride, nullptr, paths);
+                num_seqs, NH, NKV, 16, max_blocks_stride, nullptr, paths);
         } else if (partitions > 1) {
             auto* partials = attn_partials.as<attention::Partial>();
             paged_attention_d128_kernel<Scalar, true><<<dim3(T, NH, partitions), 128, 0, stream>>>(
@@ -2707,7 +2709,7 @@ struct Qwen3CudaState {
 
         StepMetadata meta(verify ? draft->metadata.ptr : d_meta_packed.ptr, T, NS, num_seqs);
         if (verify) {
-            StepMetadata real(d_meta_packed.ptr, 1, 1, 1);
+            StepMetadata real(d_meta_packed.ptr, num_seqs, num_seqs, num_seqs);
             meta.contexts = real.contexts;
             meta.tables = real.tables;
         }
@@ -2741,7 +2743,7 @@ struct Qwen3CudaState {
             project(lw.qkv, T, normed_buf, qkv_buf);
 
             launch_attention<Scalar>(l, meta, T, num_seqs, max_blocks_stride, media.grid, partitions,
-                                     verify ? draft->tree.as<speculative::Tree>()->paths : nullptr);
+                                     verify ? draft->paths.as<attention::TreePath>() : nullptr);
 
             project(lw.o, T, attn_out_buf, hidden_buf, true);
 
@@ -2802,29 +2804,31 @@ struct Qwen3CudaState {
         }
     }
 
-    cudaGraphExec_t speculative_graph(int pages) {
+    cudaGraphExec_t speculative_graph(int pages, int batch = 1) {
 #if CUDART_VERSION >= 12080
-        constexpr int n = speculative::nodes;
+        auto shape = eagle::shape_for(batch, use_exl3);
+        int n = batch*shape.nodes;
         int partitions = decode_partitions(1, pages);
-        int splits = partitions == 1 ? 1 : pages <= 48 ? 8 : 16;
-        int key = -splits;
+        int splits = batch > 1 || partitions == 1 ? 1 : pages <= 48 ? 8 : 16;
+        int key = -(batch*32 + splits);
         auto it = decode_graphs.find(key);
         if (it != decode_graphs.end()) return it->second.exec;
         // Warm GEMM plans before capturing either branch.
-        if (!eagle) decode_graph(1, pages);
-        decode_graph(n, 1);
+        if (!eagle) warm_projections(1);
+        else eagle->warm(*this, shape);
+        warm_projections(n);
 
         auto* tree = draft->tree.as<speculative::Tree>();
         auto* history = draft->history.as<uint32_t>();
         auto* relay = out_tokens_dev.as<uint32_t>();
-        StepMetadata real(d_meta_packed.ptr, 1, 1, 1);
-        StepMetadata check(draft->metadata.ptr, n, n, 1);
+        StepMetadata real(d_meta_packed.ptr, batch, batch, batch);
+        StepMetadata check(draft->metadata.ptr, n, n, batch);
         DecodeGraphEntry entry;
         check_cuda(cudaGraphCreate(&entry.graph, 0), "create speculative graph");
         cudaGraphConditionalHandle handle;
         check_cuda(cudaGraphConditionalHandleCreate(&handle, entry.graph), "create speculative condition");
         speculative::capture(stream, entry.graph, [&] {
-            if (eagle) eagle::route<<<1, 1, 0, stream>>>(handle, tree);
+            if (eagle) eagle::route<<<1, 1, 0, stream>>>(handle, tree, batch);
             else speculative::lookup<<<1, 256, 0, stream>>>(handle, tree, real, check, relay, history);
         });
         cudaGraphNode_t root, branch;
@@ -2845,18 +2849,19 @@ struct Qwen3CudaState {
         }
         speculative::capture(stream, params.conditional.phGraph_out[eagle ? 0 : 1], [&] {
             if (eagle) {
-                if (use_exl3) eagle->propose<__half>(*this, tree, real, check);
-                else eagle->propose<__nv_bfloat16>(*this, tree, real, check);
+                if (use_exl3) eagle->propose<__half>(*this, tree, real, check, shape);
+                else eagle->propose<__nv_bfloat16>(*this, tree, real, check, shape);
             }
-            speculative::prepare<<<1, 32, 0, stream>>>(tree, real, check, total_kv_slots, cfg.max_seq_len);
-            if (use_exl3) launch_general_forward<__half>(n, 1, graph_max_blocks, n, {nullptr, 0, images}, splits, true);
-            else launch_general_forward<__nv_bfloat16>(n, 1, graph_max_blocks, n, {nullptr, 0, images}, splits, true);
-            speculative::accept<<<1, 1, 0, stream>>>(tree, check.tokens, relay);
+            speculative::prepare<<<batch, 32, 0, stream>>>(tree, real, check, total_kv_slots, cfg.max_seq_len,
+                draft->paths.as<attention::TreePath>(), shape.nodes);
+            if (use_exl3) launch_general_forward<__half>(n, batch, graph_max_blocks, n, {nullptr, 0, images}, splits, true);
+            else launch_general_forward<__nv_bfloat16>(n, batch, graph_max_blocks, n, {nullptr, 0, images}, splits, true);
+            speculative::accept<<<batch, 1, 0, stream>>>(tree, check, relay, shape.nodes);
         });
         speculative::capture(stream, entry.graph, [&] {
-            speculative::commit<<<2*cfg.num_hidden_layers, 128, 0, stream>>>(
-                tree, draft->caches.as<uint4*>(), real.slots, cfg.num_key_value_heads, total_kv_slots);
-            speculative::advance<<<1, 1, 0, stream>>>(tree, real, check, history, relay);
+            speculative::commit<<<dim3(2*cfg.num_hidden_layers, batch), 128, 0, stream>>>(
+                tree, draft->caches.as<uint4*>(), real.slots, cfg.num_key_value_heads);
+            speculative::advance<<<batch, 1, 0, stream>>>(tree, real, check, history, relay);
         }, &branch);
         check_cuda(cudaGraphInstantiate(&entry.exec, entry.graph, nullptr, nullptr, 0), "instantiate speculative graph");
         return decode_graphs.emplace(key, std::move(entry)).first->second.exec;
@@ -2865,11 +2870,7 @@ struct Qwen3CudaState {
 #endif
     }
 
-    cudaGraphExec_t decode_graph(int B, int pages) {
-        int partitions = decode_partitions(B, pages);
-        int key = partitions > 1 ? B + GRAPH_MAX_BATCH : B;
-        auto it = decode_graphs.find(key);
-        if (it != decode_graphs.end()) return it->second.exec;
+    void warm_projections(int B) {
         const int H = static_cast<int>(cfg.hidden_size);
         const int V = static_cast<int>(cfg.vocab_size);
 
@@ -2903,6 +2904,14 @@ struct Qwen3CudaState {
                 (void)get_or_create_fp8_plan(B_pad, V, H, false, tx, &lm_head.fp8, logits_buf.as<__nv_bfloat16>());
             }
         }
+    }
+
+    cudaGraphExec_t decode_graph(int B, int pages) {
+        int partitions = decode_partitions(B, pages);
+        int key = partitions > 1 ? B + GRAPH_MAX_BATCH : B;
+        auto it = decode_graphs.find(key);
+        if (it != decode_graphs.end()) return it->second.exec;
+        warm_projections(B);
 
         DecodeGraphEntry entry;
         check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "BeginCapture");
@@ -2930,8 +2939,9 @@ struct Qwen3CudaState {
         if (total_slots_u64 > static_cast<uint64_t>(INT32_MAX)) {
             throw std::runtime_error("num_kv_blocks * block_size exceeds INT32_MAX");
         }
-        if (draft && (blk_size != 16 || total_slots_u64 > INT_MAX - speculative::nodes)) {
-            throw std::runtime_error("speculative decoding requires 16-token pages and space for a scratch page");
+        int private_pages = eagle ? eagle::batch_limit(use_exl3) : draft ? 1 : 0;
+        if (draft && (blk_size != 16 || total_slots_u64 > INT_MAX - speculative::nodes*private_pages)) {
+            throw std::runtime_error("speculative decoding requires 16-token pages and space for private KV pages");
         }
         num_kv_blocks = n_blocks;
         block_size = blk_size;
@@ -3012,7 +3022,7 @@ struct Qwen3CudaState {
         check_cuda(cudaMemcpy(cos_cache.ptr, host_cos.data(), rope_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "upload cos");
         check_cuda(cudaMemcpy(sin_cache.ptr, host_sin.data(), rope_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "upload sin");
 
-        size_t layer_kv_bytes = (size_t(num_kv_blocks) + (draft ? 1 : 0))
+        size_t layer_kv_bytes = (size_t(num_kv_blocks) + private_pages)
             * static_cast<size_t>(cfg.num_key_value_heads)
             * static_cast<size_t>(block_size)
             * static_cast<size_t>(cfg.head_dim)
@@ -3026,7 +3036,8 @@ struct Qwen3CudaState {
 
         if (draft) draft->init(eagle ? 0 : total_kv_slots, k_cache, v_cache);
         cublas_workspace.ensure(WORKSPACE_BYTES);
-        ensure_scratchpads(1024, GRAPH_MAX_BATCH, GRAPH_MAX_BATCH, static_cast<size_t>(GRAPH_MAX_BATCH) * graph_max_blocks);
+        int samples = eagle && !use_exl3 ? speculative::max_rows : GRAPH_MAX_BATCH;
+        ensure_scratchpads(1024, samples, GRAPH_MAX_BATCH, static_cast<size_t>(GRAPH_MAX_BATCH) * graph_max_blocks);
         if (fp8) {
             float one = 1.0f;
             check_cuda(cudaMemcpy(d_act_scale.ptr, &one, sizeof(float), cudaMemcpyHostToDevice), "init act_scale");
@@ -3205,16 +3216,27 @@ struct Qwen3CudaState {
             std::memcpy(meta.tables + s * stride, block_tables_ptr + s * max_blocks_per_seq,
                         max_blocks_per_seq * sizeof(int32_t));
         }
-        bool speculate = draft && draft->active && is_canonical_decode && T == 1 &&
-                         prev_sample_slots_len && prev_sample_slots_ptr[0] == 0 &&
-                         sampling_ptr[0].temperature == 0 && sample_seq_ids_ptr[0] == draft->owner &&
-                         context_lens_ptr[0] == draft->context+1 && positions_ptr[0] == draft->position+1;
-        bool prime = eagle && !speculate && num_seqs == 1 && NS == 1 &&
-                     sampling_ptr[0].temperature == 0 && sample_token_indices_ptr[0] == T-1;
-        if (prime && prev_sample_slots_len) {
+        // Multi-sequence verification rereads the prefix for each candidate.
+        // Prefer ordinary paged decode when those reads outweigh speculation.
+        size_t limit = eagle ? eagle::batch_limit(use_exl3) : 1;
+        bool eligible = draft && num_seqs == NS && NS <= limit &&
+                        (NS == 1 || max_blocks_per_seq <= (NS <= 8 ? 32u : 16u));
+        bool speculate = eligible && draft->active == int(NS) && is_canonical_decode && prev_sample_slots_len;
+        for (size_t i = 0; eligible && i < NS; ++i) {
+            eligible = sampling_ptr[i].temperature == 0 && sample_token_indices_ptr[i] == query_starts_ptr[i+1]-1;
+            if (speculate) {
+                const auto& prev = draft->owners[i];
+                speculate = prev_sample_slots_ptr[i] == int(i) && sample_seq_ids_ptr[i] == prev.id &&
+                            context_lens_ptr[i] == prev.context+1 && positions_ptr[i] == prev.position+1;
+            }
+        }
+        speculate &= eligible;
+        bool prime = eagle && eligible && !speculate;
+        if (prime && T > NS && prev_sample_slots_len) {
+            // Prompt KV projection reads the shifted, explicit token IDs.
             for (size_t i = 1; i < T; ++i) if (prev_sample_slots_ptr[i] >= 0) prime = false;
         }
-        auto graph = speculate ? speculative_graph(max_blocks_per_seq) :
+        auto graph = speculate ? speculative_graph(max_blocks_per_seq, NS) :
                      is_canonical_decode && !prime ? decode_graph(T, max_blocks_per_seq) : nullptr;
         check_cuda(cudaMemcpyAsync(d_meta_packed.ptr, slot.metadata.ptr, bytes, cudaMemcpyHostToDevice, stream), "upload step");
         if (draft) {
@@ -3225,12 +3247,10 @@ struct Qwen3CudaState {
                     draft->history.as<uint32_t>());
                 check_cuda(cudaGetLastError(), "record token history");
             }
-            draft->active = eagle ? prime || speculate :
-                            num_seqs == 1 && NS == 1 && sample_token_indices_ptr[0] == T-1;
-            if (draft->active) {
-                draft->owner = sample_seq_ids_ptr[0];
-                draft->position = positions_ptr[T-1];
-                draft->context = context_lens_ptr[0];
+            bool track = eagle ? prime || speculate : eligible;
+            draft->active = track ? NS : 0;
+            for (int i = 0; i < draft->active; ++i) {
+                draft->owners[i] = {sample_seq_ids_ptr[i], context_lens_ptr[i], positions_ptr[sample_token_indices_ptr[i]]};
             }
         }
         if (graph) {
@@ -3254,8 +3274,8 @@ struct Qwen3CudaState {
         check_cuda(cudaEventRecord(slot.copied, copy_stream), "record copy");
         if (prime) {
             StepMetadata real(d_meta_packed.ptr, T, NS, num_seqs);
-            if (use_exl3) eagle->prefill<__half>(*this, real, T, media.grid);
-            else eagle->prefill<__nv_bfloat16>(*this, real, T, media.grid);
+            if (use_exl3) eagle->prefill<__half>(*this, real, T, media.grid, NS);
+            else eagle->prefill<__nv_bfloat16>(*this, real, T, media.grid, NS);
         }
         slot.pending = true;
         slot.count = last_count = NS;
@@ -3348,7 +3368,7 @@ int32_t perfuse_cuda_configure_draft(uint64_t handle, uint32_t vocab_size) {
             throw std::runtime_error("configure speculation once before loading weights");
         }
         if (CUDART_VERSION < 12080 || state->cfg.use_fp8 || state->cfg.head_dim != 128 ||
-            state->cfg.max_seq_len > INT_MAX - 2*speculative::nodes) {
+            state->cfg.max_seq_len > INT_MAX - (speculative::max_batch+1)*eagle::candidates) {
             throw std::runtime_error("speculation requires CUDA 12.8+, 128-wide heads and BF16 or EXL3");
         }
         if (vocab_size) {
@@ -3583,7 +3603,7 @@ int32_t perfuse_cuda_submit_step(
     } catch (const std::exception& e) {
         // A partially queued copy must finish before this pinned slot can be reused.
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-        if (state->draft) state->draft->active = false;
+        if (state->draft) state->draft->active = 0;
         cudaStreamSynchronize(state->stream);
         cudaStreamSynchronize(state->copy_stream);
         set_error(e.what());
@@ -3629,7 +3649,11 @@ int32_t perfuse_cuda_execute_step(
 void perfuse_cuda_release_seq(uint64_t handle, uint64_t seq_id) {
     if (handle == 0) return;
     auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-    if (state->draft && state->draft->owner == seq_id) state->draft->active = false;
+    if (state->draft) {
+        for (int i = 0; i < state->draft->active; ++i) {
+            if (state->draft->owners[i].id == seq_id) state->draft->active = 0;
+        }
+    }
     state->sample_steps.erase(seq_id);
 }
 

@@ -69,6 +69,9 @@ __device__ __forceinline__ uint32_t nibbles(uint32_t code) {
 // eight draft rows in B. Scale each 128-weight dot product in FP32.
 template<class T, int Warps>
 __global__ void mul4(const T* x, const uint32_t* packed, const float2* scales, T* y, int rows, int groups, bool add) {
+    x += size_t(blockIdx.y)*8*groups*128;
+    y += size_t(blockIdx.y)*8*gridDim.x*16;
+    rows -= blockIdx.y*8;
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32, i = lane / 4;
     int col = blockIdx.x * 16 + i;
     float acc[4] = {};
@@ -138,14 +141,14 @@ struct DraftLinear {
     }
 
     template<class T, class M>
-    void project(M& model, int rows, const T* x, T* y, bool add = false) const {
-        if (rows > 8 || !packed.ptr) {
+    void project(M& model, int rows, const T* x, T* y, bool add = false, bool prefill = false) const {
+        if ((prefill && rows > 8) || !packed.ptr) {
             model.run_cublas_gemm(rows, outputs, inputs, x, dense.ptr, y, add);
             return;
         }
         auto kernel = outputs < 8192 ? mul4<T, 16> : mul4<T, 4>;
         int threads = outputs < 8192 ? 512 : 128;
-        kernel<<<outputs / 16, threads, 0, model.stream>>>(
+        kernel<<<dim3(outputs / 16, (rows+7)/8), threads, 0, model.stream>>>(
             x, packed.as<uint32_t>(), scales.as<float2>(), y, rows, inputs / 128, add);
     }
 };
