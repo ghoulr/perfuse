@@ -2,16 +2,27 @@
 
 namespace qwen4 {
 
-// Map the input embedding (one row per token) and, optionally, whole EXL3
-// experts in pinned memory. No weight borrows outlive the Blood shard mapping.
-// Without activation statistics, distribute trailing experts across layers.
+// Map the input embedding (one row per token), optionally whole vision blocks'
+// large BF16 weights in pinned host memory for on-demand media-stream staging,
+// and then whole EXL3 experts in mapped pinned host memory. No weight borrows
+// outlive the Blood shard mapping.
 struct OffloadPool {
     static constexpr size_t ALIGN = 256;
-    static constexpr size_t MAX_EXPERT_SLAB_BYTES = 256ULL * 1024ULL * 1024ULL;
+    static constexpr size_t MAX_SLAB_BYTES = 256ULL * 1024ULL * 1024ULL;
     static constexpr uint64_t MIB = 1024ULL * 1024ULL;
+
+    struct VisionWeightSpec {
+        int64_t out = 0;
+        int64_t in = 0;
+    };
+    struct HostWeight {
+        const void* ptr = nullptr;
+        size_t bytes = 0;
+    };
 
     uint64_t embed_bytes = 0;
     uint64_t remaining_bytes = 0;
+    uint64_t remaining_vision_bytes = 0;
     uint32_t vocab_size = 0;
     uint32_t hidden_size = 0;
     uint32_t moe_intermediate = 0;
@@ -19,10 +30,22 @@ struct OffloadPool {
 
     // A planned projection is erased once loaded. The value identifies down projections.
     std::unordered_map<std::string, bool> pending;
+    std::unordered_map<std::string, VisionWeightSpec> pending_vision;
+    std::unordered_map<std::string, HostWeight> loaded_vision;
     PinnedBuf embedding;
     std::vector<std::unique_ptr<PinnedBuf>> slabs;
     uint8_t* slab_device = nullptr;
     size_t used = 0;
+
+    static uint64_t checked_mul_u64(uint64_t a, uint64_t b, const char* msg) {
+        if (a != 0 && b > UINT64_MAX / a) throw std::runtime_error(msg);
+        return a * b;
+    }
+
+    static uint64_t checked_add_u64(uint64_t a, uint64_t b, const char* msg) {
+        if (b > UINT64_MAX - a) throw std::runtime_error(msg);
+        return a + b;
+    }
 
     static uint32_t reverse6(uint32_t x) {
         uint32_t r = 0;
@@ -32,7 +55,8 @@ struct OffloadPool {
 
     // The table stores the combined gate, up and down trellis bytes per expert.
     void init(const PerfuseCudaModelConfig& mcfg, const PerfuseCudaQwen4Config& qcfg,
-              uint32_t offload_mib, const uint64_t* expert_bytes_ptr, size_t expert_bytes_len) {
+              uint32_t offload_mib, const uint64_t* expert_bytes_ptr, size_t expert_bytes_len,
+              const PerfuseCudaVisionConfig* vcfg = nullptr) {
         if (offload_mib == 0) {
             throw std::runtime_error("offload_mib must be > 0 when initializing OffloadPool");
         }
@@ -89,10 +113,34 @@ struct OffloadPool {
             }
             total_expert_bytes += eb;
         }
-        if (total_expert_bytes > UINT64_MAX - embed_bytes) {
-            throw std::runtime_error("offloadable weight byte sum overflow");
+        uint64_t vision_block_bytes = 0;
+        uint64_t vision_staging_bytes = 0;
+        uint64_t max_vision_net = 0;
+        if (vcfg != nullptr) {
+            if (vcfg->depth == 0 || vcfg->hidden_size == 0 || vcfg->intermediate_size == 0) {
+                throw std::runtime_error("invalid vision dimensions for --offload-mib");
+            }
+            const uint64_t vh = vcfg->hidden_size;
+            const uint64_t vi = vcfg->intermediate_size;
+            const uint64_t vh_sq = checked_mul_u64(vh, vh, "vision offload byte size overflow");
+            const uint64_t qkv_bytes = checked_mul_u64(vh_sq, 6, "vision offload byte size overflow");
+            const uint64_t proj_bytes = checked_mul_u64(vh_sq, 2, "vision offload byte size overflow");
+            const uint64_t fc_bytes = checked_mul_u64(
+                checked_mul_u64(vi, vh, "vision offload byte size overflow"), 2,
+                "vision offload byte size overflow");
+            vision_block_bytes = checked_add_u64(
+                checked_add_u64(qkv_bytes, proj_bytes, "vision offload byte size overflow"),
+                checked_mul_u64(fc_bytes, 2, "vision offload byte size overflow"),
+                "vision offload byte size overflow");
+            vision_staging_bytes = std::max(qkv_bytes, fc_bytes);
+            const uint64_t total_vision_gross =
+                checked_mul_u64(vcfg->depth, vision_block_bytes, "vision offload byte size overflow");
+            max_vision_net = total_vision_gross - vision_staging_bytes;
         }
-        uint64_t total_offloadable = embed_bytes + total_expert_bytes;
+
+        const uint64_t total_offloadable = checked_add_u64(
+            checked_add_u64(embed_bytes, max_vision_net, "offloadable weight byte sum overflow"),
+            total_expert_bytes, "offloadable weight byte sum overflow");
         if (budget_bytes > total_offloadable) {
             throw std::runtime_error(
                 "offload budget (" + std::to_string(offload_mib) +
@@ -100,9 +148,32 @@ struct OffloadPool {
                 std::to_string(total_offloadable / MIB) + " MiB)");
         }
 
+        uint64_t target = budget_bytes - embed_bytes;
+
+        // Prioritize whole vision transformer blocks' large BF16 projections before experts
+        // so text prefill and decode avoid PCIe traffic when vision is enabled.
+        if (vcfg != nullptr && target > 0) {
+            const uint64_t need_gross =
+                checked_add_u64(target, vision_staging_bytes, "vision offload byte size overflow");
+            uint64_t blocks = (need_gross - 1) / vision_block_bytes + 1;
+            if (blocks > vcfg->depth) blocks = vcfg->depth;
+            const uint32_t first_block = vcfg->depth - static_cast<uint32_t>(blocks);
+            const int64_t vh = static_cast<int64_t>(vcfg->hidden_size);
+            const int64_t vi = static_cast<int64_t>(vcfg->intermediate_size);
+            for (uint32_t i = first_block; i < vcfg->depth; ++i) {
+                auto prefix = "model.visual.blocks." + std::to_string(i) + ".";
+                pending_vision.emplace(prefix + "attn.qkv.weight", VisionWeightSpec{3 * vh, vh});
+                pending_vision.emplace(prefix + "attn.proj.weight", VisionWeightSpec{vh, vh});
+                pending_vision.emplace(prefix + "mlp.linear_fc1.weight", VisionWeightSpec{vi, vh});
+                pending_vision.emplace(prefix + "mlp.linear_fc2.weight", VisionWeightSpec{vh, vi});
+                remaining_vision_bytes += vision_block_bytes;
+            }
+            const uint64_t vision_net = blocks * vision_block_bytes - vision_staging_bytes;
+            target = (target > vision_net) ? (target - vision_net) : 0;
+        }
+
         // Visit the last expert of every layer, then the next-to-last, etc.
         // Bit-reversed order spreads the final partial round across depth.
-        const uint64_t target = budget_bytes - embed_bytes;
         for (uint32_t e = num_experts; e > 0 && remaining_bytes < target; --e) {
             for (uint32_t i = 0; i < 64 && remaining_bytes < target; ++i) {
                 uint32_t l = reverse6(i);
@@ -124,26 +195,30 @@ struct OffloadPool {
         return static_cast<uint8_t*>(device);
     }
 
-    DeviceBuf load_projection(const uint8_t* data, size_t nbytes) {
-        if (nbytes > remaining_bytes || nbytes > SIZE_MAX - (ALIGN - 1)) {
-            throw std::runtime_error("offloaded expert trellis exceeded planned budget");
+    // Share stable, bounded slabs across projections regardless of shard order.
+    // Vision stages the host pointer. Experts read the mapped device pointer directly.
+    struct Allocation { uint8_t* host; uint8_t* device; };
+
+    Allocation allocate(size_t nbytes, uint64_t& remaining) {
+        if (nbytes > remaining || nbytes > SIZE_MAX - (ALIGN - 1)) {
+            throw std::runtime_error("offloaded Qwen4 weight exceeded planned budget");
         }
-        size_t aligned = (nbytes + ALIGN - 1) & ~(ALIGN - 1);
+        const size_t aligned = (nbytes + ALIGN - 1) & ~(ALIGN - 1);
         if (slabs.empty() || slabs.back()->bytes - used < aligned) {
-            const size_t capacity = std::max(aligned, std::min<size_t>(remaining_bytes, MAX_EXPERT_SLAB_BYTES));
+            const auto pending_bytes = remaining_bytes + remaining_vision_bytes;
+            const size_t capacity = std::max(aligned, std::min<size_t>(pending_bytes, MAX_SLAB_BYTES));
             auto slab = std::make_unique<PinnedBuf>();
             slab_device = map(*slab, capacity);
             slabs.push_back(std::move(slab));
             used = 0;
         }
-        auto view = DeviceBuf::view(slab_device + used, nbytes);
-        std::memcpy(slabs.back()->as<uint8_t>() + used, data, nbytes);
+        Allocation view{slabs.back()->as<uint8_t>() + used, slab_device + used};
         used += aligned;
-        remaining_bytes -= nbytes;
+        remaining -= nbytes;
         return view;
     }
 
-    // Attempts to load a Qwen4 weight directly into mapped pinned host memory.
+    // Attempts to load a Qwen4 weight directly into pinned host memory.
     // Returns true if handled; false means the caller should load normally to GPU VRAM.
     // Never retains data_ptr beyond this call (safe when Blood unmaps the shard).
     bool try_load_weight(
@@ -182,6 +257,34 @@ struct OffloadPool {
             return true;
         }
 
+        auto vit = pending_vision.find(name);
+        if (vit != pending_vision.end()) {
+            const auto spec = vit->second;
+            if (shape.size() != 2 || shape[0] != spec.out || shape[1] != spec.in ||
+                (dtype_code != 0 && dtype_code != 1 && dtype_code != 2)) {
+                throw std::runtime_error("unexpected shape or dtype for offloaded vision weight: " + name);
+            }
+            const size_t numel = static_cast<size_t>(spec.out) * static_cast<size_t>(spec.in);
+            const size_t bytes = numel * sizeof(__nv_bfloat16);
+            uint8_t* hptr = allocate(bytes, remaining_vision_bytes).host;
+            if (dtype_code == 0) {
+                std::memcpy(hptr, data_ptr, bytes);
+            } else if (dtype_code == 1) {
+                const auto* src = reinterpret_cast<const __half*>(data_ptr);
+                auto* dst = reinterpret_cast<__nv_bfloat16*>(hptr);
+                for (size_t i = 0; i < numel; ++i) dst[i] = __nv_bfloat16(float(src[i]));
+            } else {
+                const auto* src = reinterpret_cast<const float*>(data_ptr);
+                auto* dst = reinterpret_cast<__nv_bfloat16*>(hptr);
+                for (size_t i = 0; i < numel; ++i) dst[i] = __nv_bfloat16(src[i]);
+            }
+            loaded_vision.emplace(name, HostWeight{hptr, bytes});
+            pending_vision.erase(vit);
+            out_lw.dtype = 0;
+            out_lw.buf.reset();
+            return true;
+        }
+
         auto it = pending.find(name);
         if (it == pending.end()) return false;
         const bool down = it->second;
@@ -192,8 +295,24 @@ struct OffloadPool {
             throw std::runtime_error("unexpected shape or dtype for offloaded expert trellis: " + name);
         }
         out_lw.dtype = 6;
-        out_lw.buf = load_projection(data_ptr, data_len);
+        const auto alloc = allocate(data_len, remaining_bytes);
+        std::memcpy(alloc.host, data_ptr, data_len);
+        out_lw.buf = DeviceBuf::view(alloc.device, data_len);
         pending.erase(it);
+        return true;
+    }
+
+    bool take_vision_weight(const std::string& name, int64_t out, int64_t in,
+                            const void*& host_ptr, size_t& bytes) {
+        auto it = loaded_vision.find(name);
+        if (it == loaded_vision.end()) return false;
+        const size_t expected = static_cast<size_t>(out) * static_cast<size_t>(in) * sizeof(__nv_bfloat16);
+        if (it->second.bytes != expected) {
+            throw std::runtime_error("unexpected byte size for offloaded vision weight: " + name);
+        }
+        host_ptr = it->second.ptr;
+        bytes = it->second.bytes;
+        loaded_vision.erase(it);
         return true;
     }
 
@@ -202,8 +321,15 @@ struct OffloadPool {
         if (!embed_loaded) {
             throw std::runtime_error("missing required weight for offload: model.embed_tokens.weight");
         }
-        if (!pending.empty() || remaining_bytes != 0) {
+        if (!pending.empty() || remaining_bytes != 0 ||
+            !pending_vision.empty() || remaining_vision_bytes != 0) {
             throw std::runtime_error("loaded Qwen4 offloaded weights did not match pre-scanned offload plan");
+        }
+    }
+
+    void verify_vision_consumed() const {
+        if (!loaded_vision.empty()) {
+            throw std::runtime_error("unconsumed offloaded vision weights after encoder init");
         }
     }
 };

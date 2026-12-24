@@ -11,7 +11,7 @@ priv const HELP: str = r#"Usage: perfuse-server --model DIR [options]
   --num-kv-blocks N          Shared pool of 16-token pages (default 512)
   --max-batched-tokens N     Scheduler token budget per step (default 512)
   --kv-cache-dtype fp16|int4 KV format (default fp16; int4 for Qwen4)
-  --offload-mib N            Qwen4 host weight budget (default 0)
+  --offload-mib N            Qwen4 target VRAM savings in MiB (default 0)
   --no-prefix-caching        Disable cross-request prefix reuse
   --vision                   Enable Qwen4 image input
   --image-dir DIR            Allow JPEG filenames from DIR

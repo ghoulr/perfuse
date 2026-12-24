@@ -1960,6 +1960,10 @@ struct Qwen3CudaState {
 
     ~Qwen3CudaState() {
         images.clear();
+#ifdef PERFUSE_NVJPEG
+        // Drain and destroy the media stream before freeing pinned host vision weights.
+        encoder.reset();
+#endif
         if (stream) cudaStreamSynchronize(stream);
         if (copy_stream) {
             cudaStreamSynchronize(copy_stream);
@@ -1992,6 +1996,15 @@ struct Qwen3CudaState {
         DeviceBuf buf = std::move(it->second.buf);
         raw_weights.erase(it);
         return buf;
+    }
+
+    bool take_offloaded_vision_weight(const std::string& key, int64_t out, int64_t in,
+                                      const void*& host_ptr, size_t& bytes) {
+        if (!qwen4_offload || !qwen4_offload->take_vision_weight(key, out, in, host_ptr, bytes)) {
+            return false;
+        }
+        (void)take_weight(key, {out, in});
+        return true;
     }
 
     DeviceBuf take_scale(const std::string& key, int size) {
@@ -3043,6 +3056,9 @@ struct Qwen3CudaState {
                 encoder->init(*this);
             }
 #endif
+            if (qwen4_offload) {
+                qwen4_offload->verify_vision_consumed();
+            }
             if (qwen4_mtp) {
                 qwen4_mtp->finalize(*this, *qwen4, n_blocks, blk_size);
             }
@@ -3890,7 +3906,11 @@ int32_t perfuse_cuda_configure_qwen4_offload(uint64_t handle, uint32_t offload_m
             throw std::runtime_error("Qwen4 offload is already configured");
         }
         auto pool = std::make_unique<qwen4::OffloadPool>();
-        pool->init(state->cfg, state->qwen4->cfg, offload_mib, expert_bytes_ptr, expert_bytes_len);
+        const PerfuseCudaVisionConfig* vision_cfg = nullptr;
+#ifdef PERFUSE_NVJPEG
+        if (state->encoder) vision_cfg = &state->encoder->cfg;
+#endif
+        pool->init(state->cfg, state->qwen4->cfg, offload_mib, expert_bytes_ptr, expert_bytes_len, vision_cfg);
         state->qwen4_offload = std::move(pool);
         return 0;
     } catch (const std::exception& e) {
@@ -3974,6 +3994,8 @@ int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionCo
     try {
         auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
         if (state->finalized || !state->raw_weights.empty()) throw std::runtime_error("vision must be configured before weights");
+        if (state->qwen4_offload) throw std::runtime_error("vision must be configured before Qwen4 offload");
+        if (state->encoder) throw std::runtime_error("vision is already configured");
         state->encoder = std::make_unique<vision::Encoder>();
         state->encoder->cfg = *config;
     } catch (const std::exception& e) {
