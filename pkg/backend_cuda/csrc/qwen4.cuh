@@ -2500,6 +2500,7 @@ struct ExpertPtrTable {
 } // namespace qwen4
 #include "qwen4_moe.cuh"
 #include "qwen4_moe_small.cuh"
+#include "qwen4_hc_small.cuh"
 namespace qwen4 {
 
 __global__ void moe_exl3_transform_kernel(
@@ -3551,12 +3552,30 @@ struct Engine {
             vec4_norm && (HC_H & 7) == 0;
 
         if (fast_small_t) {
+            const bool do_inject = (out_post != nullptr) && (hc.inject.ptr != nullptr);
+            const bool aligned_weights =
+                (reinterpret_cast<uintptr_t>(hc.hc_norm.ptr) & 15) == 0 &&
+                (reinterpret_cast<uintptr_t>(hc.down.ptr) & 15) == 0 &&
+                (reinterpret_cast<uintptr_t>(hc.up.ptr) & 15) == 0 &&
+                (!do_inject || (reinterpret_cast<uintptr_t>(hc.inject.ptr) & 15) == 0);
+            if (HC == 4 && H == 2048 && aligned_weights &&
+                in_streams != hc_normed_f32.as<float>()) {
+                launch_hc_small_h2048_hc4_r256(
+                    st.stream, in_streams,
+                    hc.hc_norm.as<fp16>(), hc.down.as<fp16>(),
+                    do_inject ? hc.inject.as<fp16>() : nullptr,
+                    hc.up.as<fp16>(),
+                    hc_normed_f32.as<float>(), hc_tmp_f32.as<float>(),
+                    out_mixed, do_inject ? out_post : nullptr,
+                    rows, eps);
+                return;
+            }
+
             gr_norm_vec4_kernel<<<dim3(rows, HC), 512, 0, st.stream>>>(
                 in_streams, hc.hc_norm.as<fp16>(),
                 hc_normed_f32.as<float>(), HC, H, eps);
             check_cuda(cudaGetLastError(), "gr_norm_vec4_kernel");
 
-            const bool do_inject = (out_post != nullptr) && (hc.inject.ptr != nullptr);
             const int down_rows = RANK + (do_inject ? HC : 0);
             const fp16* inj_w = do_inject ? hc.inject.as<fp16>() : nullptr;
             float* post_ptr = do_inject ? out_post : nullptr;
