@@ -100,45 +100,81 @@ __device__ __forceinline__ void had128(float (&v)[4], int lane) {
     for (float& x : v) x *= 0.08838834764831845f;
 }
 
-__global__ void transform(const fp16* x, const fp16* scale, fp16* y, int width) {
-    int col = blockIdx.x * 128 + threadIdx.x * 4;
-    size_t i = size_t(blockIdx.y) * width + col;
+// Store a transformed activation tile in MMA operand order. Each lane then
+// loads all four FP16 pairs in one vector transaction. Pad only the last tile.
+__global__ void transform(const fp16* x, const fp16* scale, fp16* y, int width, int rows) {
+    int col = blockIdx.x*128 + threadIdx.x*4;
+    int row = blockIdx.y;
+    size_t i = size_t(min(row, rows-1))*width + col;
     float v[4];
     #pragma unroll
     for (int j = 0; j < 4; ++j) v[j] = __half2float(__hmul(x[i+j], scale[col+j]));
     had128(v, threadIdx.x);
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) y[i+j] = __float2half(v[j]);
+    if (rows == 1) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) y[col+j] = __float2half(v[j]);
+        return;
+    }
+    size_t tile = size_t(row/16)*(width/16) + col/16;
+    int lane = (row%8)*4 + (col%8)/2;
+    int pair = (row%16)/8 + (col%16)/8*2;
+    auto* dst = reinterpret_cast<uint32_t*>(y) + (tile*32 + lane)*4 + pair;
+    dst[0] = pair_bits(fp16(v[0]), fp16(v[1]));
+    dst[4] = pair_bits(fp16(v[2]), fp16(v[3]));
 }
 
-template<int Rate, int Book, bool Single>
-__global__ void product(const fp16* x, const uint32_t* trellis, float* partial,
+// For up to 16 rows each warp reuses one activation tile over four output
+// tiles. Larger inputs also reuse each trellis fragment across two row tiles.
+template<int Rate, int Book, int MT, bool Single>
+__global__ void product(const fp16* __restrict__ x, const uint32_t* __restrict__ trellis, float* partial,
                         int rows, int inputs, int outputs, int rate, int book) {
-    const int lane = threadIdx.x, row = blockIdx.y * 16 + lane / 4, col = (lane & 3)*2;
-    const int cols = outputs / 16;
-    const int r0 = Single ? 0 : min(row, rows-1);
-    const int r1 = Single ? 0 : min(row+8, rows-1);
+    constexpr int NT = 4/MT;
+    const int lane = threadIdx.x%32, row = blockIdx.y*16*MT + lane/4, col = (lane%4)*2;
+    const int first_col = (blockIdx.x*(blockDim.x/32) + threadIdx.x/32)*NT;
+    const int cols = outputs/16;
+    if (first_col >= cols) return;
     const int step = Rate > 0 ? 4*Rate : 4*rate;
-    const int first = (inputs / 16 * blockIdx.z) / gridDim.z;
-    const int last = (inputs / 16 * (blockIdx.z + 1)) / gridDim.z;
-    float sum[2][4] = {};
+    const int first = (inputs/16 * blockIdx.z) / gridDim.z;
+    const int last = (inputs/16 * (blockIdx.z+1)) / gridDim.z;
+    float sum[MT][NT][2][4] = {};
     for (int k = first; k < last; ++k) {
-        const auto* tile = trellis + (size_t(k)*cols + blockIdx.x) * step;
-        uint32_t b[4];
-        fragment<Rate, Book>(tile, lane, rate, book, b);
-        const auto* a0 = reinterpret_cast<const uint32_t*>(x + size_t(r0)*inputs + k*16 + col);
-        const auto* a1 = reinterpret_cast<const uint32_t*>(x + size_t(r1)*inputs + k*16 + col);
-        uint32_t a[4] = {a0[0], a1[0], a0[4], a1[4]};
-        mma_m16n8k16<fp16>(sum[0], a, b[0], b[1]);
-        mma_m16n8k16<fp16>(sum[1], a, b[2], b[3]);
+        uint32_t a[MT][4];
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if constexpr (Single) {
+                const auto* p = reinterpret_cast<const uint32_t*>(x + k*16 + col);
+                a[m][0] = a[m][1] = p[0];
+                a[m][2] = a[m][3] = p[4];
+            } else {
+                int group = min(int(blockIdx.y*MT + m), (rows-1)/16);
+                size_t tile = size_t(group)*(inputs/16) + k;
+                auto p = reinterpret_cast<const uint4*>(x)[tile*32 + lane];
+                a[m][0] = p.x; a[m][1] = p.y; a[m][2] = p.z; a[m][3] = p.w;
+            }
+        }
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            uint32_t b[4];
+            const auto* tile = trellis + (size_t(k)*cols + first_col + n)*step;
+            fragment<Rate, Book>(tile, lane, rate, book, b);
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                mma_m16n8k16<fp16>(sum[m][n][0], a[m], b[0], b[1]);
+                mma_m16n8k16<fp16>(sum[m][n][1], a[m], b[2], b[3]);
+            }
+        }
     }
     #pragma unroll
-    for (int r = 0; r < (Single ? 1 : 2); ++r) {
-        if (row + r*8 < rows) {
-            size_t offset = (size_t(blockIdx.z)*rows + row + r*8)*outputs + blockIdx.x*16 + col;
+    for (int m = 0; m < MT; ++m) {
+        #pragma unroll
+        for (int r = 0; r < (Single ? 1 : 2); ++r) {
+            int t = row + m*16 + r*8;
+            if (t >= rows) continue;
+            size_t offset = (size_t(blockIdx.z)*rows + t)*outputs + first_col*16 + col;
             #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                *reinterpret_cast<float2*>(partial + offset + j*8) = make_float2(sum[j][r*2], sum[j][r*2+1]);
+            for (int j = 0; j < 2*NT; ++j) {
+                auto& v = sum[m][j/2][j%2];
+                *reinterpret_cast<float2*>(partial + offset + j*8) = make_float2(v[r*2], v[r*2+1]);
             }
         }
     }
@@ -163,16 +199,23 @@ __global__ void finish(const float* partial, const fp16* scale, Output* dst, int
     }
 }
 
+constexpr size_t target_warps = 2048;
+// Each warp writes at most four 16x16 FP32 tiles per partition.
+constexpr size_t extra_partials = target_warps * 4 * 16 * 16;
+
 inline int splits(int rows, int inputs, int outputs) {
-    size_t tiles = size_t((rows + 15)/16) * (outputs/16);
-    int target = int((2048 + tiles - 1) / tiles);
+    size_t tiles = rows <= 16 ? outputs/64 : size_t((rows+31)/32)*(outputs/32);
+    int target = int((target_warps + tiles - 1)/tiles);
     return std::min({target, 32, inputs/16});
 }
 
 template<int Rate, int Book>
-void launch(cudaStream_t stream, dim3 grid, const fp16* x, const Matrix& m, float* partial, int rows, int inputs) {
-    auto kernel = rows == 1 ? product<Rate, Book, true> : product<Rate, Book, false>;
-    kernel<<<grid, 32, 0, stream>>>(x, m.trellis.as<uint32_t>(), partial, rows, inputs, m.outputs, m.rate2, m.codebook);
+void launch(cudaStream_t stream, int count, const fp16* x, const Matrix& m, float* partial, int rows, int inputs) {
+    auto kernel = rows == 1 ? product<Rate, Book, 1, true> : rows <= 16
+                              ? product<Rate, Book, 1, false> : product<Rate, Book, 2, false>;
+    dim3 grid(rows <= 16 ? (m.outputs+255)/256 : m.outputs/32, (rows+31)/32, count);
+    kernel<<<grid, rows <= 16 ? 128 : 32, 0, stream>>>(
+        x, m.trellis.as<uint32_t>(), partial, rows, inputs, m.outputs, m.rate2, m.codebook);
 }
 
 template<class Output>
@@ -181,17 +224,17 @@ void project(cudaStream_t stream, const Matrix& m, int total, int inputs, int st
     // CUDA grid.y is 16-bit. Keep full tiles except in the final chunk.
     while (total) {
         int rows = std::min(total, 65520);
-        transform<<<dim3(inputs / 128, rows), 32, 0, stream>>>(x, m.suh.as<fp16>(), transformed, inputs);
+        int padded = rows == 1 ? 1 : (rows+15) & ~15;
+        transform<<<dim3(inputs/128, padded), 32, 0, stream>>>(x, m.suh.as<fp16>(), transformed, inputs, rows);
         int count = splits(rows, inputs, m.outputs);
-        dim3 grid(m.outputs/16, (rows+15)/16, count);
         if (m.rate2 == 8 && m.codebook == 1) {
-            launch<8, 1>(stream, grid, transformed, m, partial, rows, inputs);
+            launch<8, 1>(stream, count, transformed, m, partial, rows, inputs);
         } else if (m.rate2 == 8 && m.codebook == 2) {
-            launch<8, 2>(stream, grid, transformed, m, partial, rows, inputs);
+            launch<8, 2>(stream, count, transformed, m, partial, rows, inputs);
         } else if (m.rate2 == 12 && m.codebook == 1) {
-            launch<12, 1>(stream, grid, transformed, m, partial, rows, inputs);
+            launch<12, 1>(stream, count, transformed, m, partial, rows, inputs);
         } else {
-            launch<0, -1>(stream, grid, transformed, m, partial, rows, inputs);
+            launch<0, -1>(stream, count, transformed, m, partial, rows, inputs);
         }
         finish<<<dim3(m.outputs/128, rows), 32, 0, stream>>>(partial, m.svh.as<fp16>(), y, m.outputs,
                                                             stride, count, residual);

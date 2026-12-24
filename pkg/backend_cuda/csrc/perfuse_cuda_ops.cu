@@ -2327,10 +2327,9 @@ struct Qwen3CudaState {
 
         bool moved = false;
         if (use_exl3) {
-            // ceil(2048 / tiles) split-K writes at most one extra wave of 16x16 tiles.
             size_t projection = std::max(T_pad * max_act_k, NS_pad * V);
             moved |= exl_input.ensure(std::max(T_pad * max_act_k, NS_pad * H) * sizeof(__half));
-            moved |= exl_partial.ensure((projection + 2048 * 256) * sizeof(float));
+            moved |= exl_partial.ensure((projection + exl3::extra_partials) * sizeof(float));
         }
         moved |= hidden_buf.ensure(T_pad * H * (use_exl3 ? sizeof(float) : sizeof(__nv_bfloat16)));
         moved |= normed_buf.ensure(T_pad * H * sizeof(__nv_bfloat16));
