@@ -1,0 +1,1207 @@
+namespace engine
+
+@derive(Copy)
+priv struct WakeCounter {
+    wakes: u32 = 0u32
+}
+
+priv layer CountingNotifier(wc: std.sync.Shared<std.sync.Mutex<WakeCounter>>): EngineNotifier {
+    fn wake() {
+        std.sync.Shared.with_mutex(wc, { mut c => c.wakes += 1u32 })
+    }
+}
+
+priv fn make_seq(
+    seq_id: u64,
+    move prompt: Vec<u32>,
+    max_new_tokens: u32,
+    sampling: core.SamplingParams,
+    move cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    move tx: std.sync.Sink<TokenEvent>,
+    move images: Vec<core.Image> = [],
+) -> SeqState {
+    SeqState {
+        seq_id,
+        all_tokens: prompt,
+        images,
+        num_computed: 0u32,
+        step_tokens: 0u32,
+        generated_count: 0u32,
+        max_new_tokens,
+        sampling,
+        blocks: Vec.new_linear<kv.BlockLease>(),
+        cancel: move cancel,
+        tx: move tx,
+    }
+}
+
+priv fn make_prompt(base: u32, len: u32) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for i in 0u32..len {
+        ids.push(base + i)
+    }
+    ids
+}
+
+test "solo enforces max 2 active, fifo 3rd queue/cancel, and clean 1->2->1 return" {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
+        let model = test_model(16u32, 2u32, 32u32)?
+        defer core.LoadedModel.close(move model)
+
+        let alloc = kv.BlockAllocator.new(model.num_kv_blocks, model.block_size)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let solo = SoloState {}
+        // Even with max_num_seqs=16, Solo must never allow 3 concurrent active sequences.
+        let cfg = EngineConfig { mode: .Solo, max_num_seqs: 16u32, max_num_batched_tokens: 8u32 }
+
+        let ch1 = std.sync.Channel.new<TokenEvent>(32u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(32u64)
+        let ch3 = std.sync.Channel.new<TokenEvent>(32u64)
+        let ch4 = std.sync.Channel.new<TokenEvent>(32u64)
+        let c3 = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move c3)
+
+        // Start with a single primary (0 -> 1).
+        waiting.push_linear(make_seq(1u64, [10u32, 11u32], 5u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()))
+        let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        assert running.len() == 1u64 && batch.context_lens.len() == 1u64 && batch.token_ids.len() == 2u64
+
+        // Enqueue 2nd, 3rd, and 4th requests while primary is decoding (1 -> 2, 3rd & 4th queued FIFO).
+        waiting.push_linear(make_seq(2u64, [20u32, 21u32], 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()))
+        waiting.push_linear(make_seq(3u64, [30u32, 31u32], 2u32, core.SamplingParams.greedy(),
+            c3.share(), ch3.sink()))
+        waiting.push_linear(make_seq(4u64, [40u32, 41u32], 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch4.sink()))
+
+        let max_active_seen = 0u64
+        let saw_two = false
+        let returned_to_one = false
+        let seq4_admitted_step = 0u32
+        let steps = 0u32
+        while (!waiting.is_empty() || !running.is_empty() || pending.is_some()) && steps < 40u32 {
+            // Cancel the queued 3rd request before it can ever enter running.
+            if steps == 1u32 {
+                assert waiting.len() == 2u64 && waiting[0].seq_id == 3u64 && waiting[1].seq_id == 4u64
+                std.sync.Shared.with<std.sync.Atomic<bool>, ()>(c3, { a => a.store(true, std.sync.Ordering.Release) })
+            }
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+            assert running.len() <= 2u64
+            assert batch.context_lens.len() <= 2u64
+            if running.len() > max_active_seen { max_active_seen = running.len() }
+            if running.len() == 2u64 { saw_two = true }
+            if saw_two && running.len() == 1u64 && waiting.is_empty() { returned_to_one = true }
+            for i in 0u64..running.len() {
+                assert running[i].seq_id != 3u64
+                if running[i].seq_id == 4u64 && seq4_admitted_step == 0u32 {
+                    seq4_admitted_step = steps + 1u32
+                }
+            }
+            // Cancelled 3rd request is dropped immediately without occupying an active slot.
+            if steps == 1u32 {
+                assert waiting.len() == 1u64 && waiting[0].seq_id == 4u64
+            }
+            steps += 1u32
+        }
+
+        assert max_active_seen == 2u64 && saw_two && returned_to_one && seq4_admitted_step > 0u32
+        assert pending.is_none() && waiting.is_empty() && running.is_empty()
+        assert alloc.num_free() == 16u64
+        assert std.sync.Shared.with_mutex(st, { s => !s.busy[0] && !s.busy[1] && s.overlapped && s.relayed > 0u32 })
+
+        let (t1, f1) = collect_events(move ch1)
+        let (t2, f2) = collect_events(move ch2)
+        let (t3, f3) = collect_events(move ch3)
+        let (t4, f4) = collect_events(move ch4)
+        assert f1 == .Some(core.FinishReason.Length) && t1.len() == 5u64
+        assert t1[0] == 12u32 && t1[1] == 13u32 && t1[2] == 14u32 && t1[3] == 15u32 && t1[4] == 16u32
+        assert f2 == .Some(core.FinishReason.Length) && t2.len() == 2u64 && t2[0] == 22u32 && t2[1] == 23u32
+        assert t3.is_empty() && f3.is_none()
+        assert f4 == .Some(core.FinishReason.Length) && t4.len() == 2u64 && t4[0] == 42u32 && t4[1] == 43u32
+
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+}
+
+priv struct LongPrefillMetrics {
+    primary_ttft_step_tokens: u64
+    max_step_tokens_while_primary_active: u64
+    primary_decode_skips: u32
+    secondary_post_primary_max_chunk: u64
+    primary_tokens: Vec<u32>
+    secondary_tokens: Vec<u32>
+}
+
+priv fn run_long_secondary_prefill_case(mode: ScheduleMode) -> LongPrefillMetrics fails { core.EngineError } {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
+        let model = test_model(64u32, 2u32, 128u32)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(model.num_kv_blocks, model.block_size)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let solo = SoloState {}
+        let cfg = EngineConfig { mode, max_num_seqs: 4u32, max_num_batched_tokens: 16u32 }
+
+        let ch1 = std.sync.Channel.new<TokenEvent>(32u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(32u64)
+        // Primary has short 4-token prompt; secondary arrives with a long 28-token prompt.
+        waiting.push_linear(make_seq(1u64, [10u32, 11u32, 12u32, 13u32], 3u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()))
+        waiting.push_linear(make_seq(2u64, make_prompt(100u32, 28u32), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()))
+
+        let primary_ttft_step_tokens = 0u64
+        let max_while_primary = 0u64
+        let primary_decode_skips = 0u32
+        let secondary_post_primary_max_chunk = 0u64
+        let steps = 0u32
+        while (!waiting.is_empty() || !running.is_empty() || pending.is_some()) && steps < 40u32 {
+            let primary_present_before = !running.is_empty() && running[0].seq_id == 1u64
+            let primary_could_decode = primary_present_before && decoding(running[0]) && can_advance(running[0], 128u64)
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+            if steps == 0u32 {
+                primary_ttft_step_tokens = batch.token_ids.len()
+            }
+            if primary_present_before {
+                if batch.token_ids.len() > max_while_primary {
+                    max_while_primary = batch.token_ids.len()
+                }
+                if primary_could_decode && !batch.sample_seq_ids.contains(1u64) {
+                    primary_decode_skips += 1u32
+                }
+            } else if steps > 0u32 && !batch.token_ids.is_empty() {
+                if batch.token_ids.len() > secondary_post_primary_max_chunk {
+                    secondary_post_primary_max_chunk = batch.token_ids.len()
+                }
+            }
+            steps += 1u32
+        }
+
+        assert pending.is_none() && waiting.is_empty() && running.is_empty()
+        assert alloc.num_free() == 64u64
+        let (t1, f1) = collect_events(move ch1)
+        let (t2, f2) = collect_events(move ch2)
+        assert f1 == .Some(core.FinishReason.Length)
+        // Secondary prompt is 28 tokens (pos >= 6 -> EOS 999 on first sample in MockBatchRunner).
+        assert f2 == .Some(core.FinishReason.Stop)
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+        LongPrefillMetrics {
+            primary_ttft_step_tokens,
+            max_step_tokens_while_primary_active: max_while_primary,
+            primary_decode_skips,
+            secondary_post_primary_max_chunk,
+            primary_tokens: t1,
+            secondary_tokens: t2,
+        }
+    }
+}
+
+test "solo protects primary TTFT and decode from long secondary prefill, contrasting Parallel" {
+    let solo_m = run_long_secondary_prefill_case(.Solo)?
+    let par_m = run_long_secondary_prefill_case(.Parallel)?
+
+    // Solo runs primary's 4-token prompt completely alone on step 0; Parallel packs 16 tokens immediately.
+    assert solo_m.primary_ttft_step_tokens == 4u64
+    assert par_m.primary_ttft_step_tokens == 16u64
+
+    // While primary decodes, Solo caps secondary prefill to 16/4 = 4 tokens (1 + 4 = 5 total);
+    // Parallel packs the entire 16-token budget (1 + 15 = 16).
+    assert solo_m.primary_decode_skips == 0u32
+    assert solo_m.max_step_tokens_while_primary_active == 5u64
+    assert par_m.max_step_tokens_while_primary_active == 16u64
+
+    // Once primary finishes, Solo promotes secondary to primary and gives it full 16-token chunks.
+    assert solo_m.secondary_post_primary_max_chunk == 16u64
+
+    // Exact same tokens produced under both modes.
+    assert solo_m.primary_tokens.len() == 3u64 && solo_m.primary_tokens == par_m.primary_tokens
+    assert solo_m.secondary_tokens == par_m.secondary_tokens
+}
+
+priv fn run_single_token_budget_case(mode: ScheduleMode) -> (u32, Vec<u32>, Vec<u32>) fails { core.EngineError } {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
+        let model = test_model(16u32, 2u32, 32u32)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(model.num_kv_blocks, model.block_size)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let solo = SoloState {}
+        let cfg = EngineConfig { mode, max_num_seqs: 2u32, max_num_batched_tokens: 1u32 }
+
+        let ch1 = std.sync.Channel.new<TokenEvent>(32u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(32u64)
+        waiting.push_linear(make_seq(1u64, [10u32], 6u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()))
+        waiting.push_linear(make_seq(2u64, [20u32], 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()))
+
+        let sec_first_step = 0u32
+        let steps = 0u32
+        while (!waiting.is_empty() || !running.is_empty() || pending.is_some()) && steps < 30u32 {
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+            if sec_first_step == 0u32 && batch.sample_seq_ids.contains(2u64) {
+                sec_first_step = steps + 1u32
+            }
+            steps += 1u32
+        }
+        assert pending.is_none() && waiting.is_empty() && running.is_empty()
+        assert alloc.num_free() == 16u64
+        let (t1, f1) = collect_events(move ch1)
+        let (t2, f2) = collect_events(move ch2)
+        assert f1 == .Some(core.FinishReason.Length) && f2 == .Some(core.FinishReason.Length)
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+        (sec_first_step, t1, t2)
+    }
+}
+
+test "solo guarantees bounded fair progress under 1-token budget where Parallel starves secondary" {
+    let (solo_first, st1, st2) = run_single_token_budget_case(.Solo)?
+    let (par_first, pt1, pt2) = run_single_token_budget_case(.Parallel)?
+    // Under Solo, secondary gets its first turn at step <= PRIMARY_QUANTA + 1 (step 5) while primary still runs.
+    // Under Parallel, secondary is completely starved until after primary's 6th step (step 7).
+    assert solo_first <= PRIMARY_QUANTA + 1u32
+    assert par_first > 6u32
+    assert st1 == pt1 && st2 == pt2
+}
+
+test "solo admits waiting secondary during long primary prefill and respects max_num_seqs=1" {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
+        let model = test_model(64u32, 2u32, 128u32)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(model.num_kv_blocks, model.block_size)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let solo = SoloState {}
+        let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
+
+        // Primary has a 48-token prompt (6+ chunks at budget 8); secondary has a short 2-token prompt.
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        waiting.push_linear(make_seq(1u64, make_prompt(10u32, 48u32), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()))
+        waiting.push_linear(make_seq(2u64, [20u32, 21u32], 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()))
+
+        let sec_admitted_step = 0u32
+        let steps = 0u32
+        while (!waiting.is_empty() || !running.is_empty() || pending.is_some()) && steps < 30u32 {
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+            assert running.len() <= 2u64
+            if sec_admitted_step == 0u32 && running.len() == 2u64 && running[1].seq_id == 2u64 {
+                sec_admitted_step = steps + 1u32
+            }
+            steps += 1u32
+        }
+        // First 4 chunks run primary purely solo; by chunk 5 (fairness quanta), secondary is admitted.
+        assert sec_admitted_step == PRIMARY_QUANTA + 1u32
+        assert alloc.num_free() == 64u64
+        let (_t1, f1) = collect_events(move ch1)
+        let (t2, f2) = collect_events(move ch2)
+        assert f1 == .Some(core.FinishReason.Stop)
+        assert f2 == .Some(core.FinishReason.Length) && t2.len() == 2u64 && t2[0] == 22u32 && t2[1] == 23u32
+
+        // Explicitly setting max_num_seqs=1 restricts Solo to strictly 1 active request at a time.
+        let cfg1 = EngineConfig { mode: .Solo, max_num_seqs: 1u32, max_num_batched_tokens: 8u32 }
+        let ch3 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch4 = std.sync.Channel.new<TokenEvent>(16u64)
+        waiting.push_linear(make_seq(3u64, [30u32], 3u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch3.sink()))
+        waiting.push_linear(make_seq(4u64, [40u32], 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch4.sink()))
+        let s1 = 0u32
+        while (!waiting.is_empty() || !running.is_empty() || pending.is_some()) && s1 < 20u32 {
+            let _ = step_once(model, mut alloc, cfg1, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+            assert running.len() <= 1u64
+            s1 += 1u32
+        }
+        assert alloc.num_free() == 64u64
+        let (t3, f3) = collect_events(move ch3)
+        let (t4, f4) = collect_events(move ch4)
+        assert f3 == .Some(core.FinishReason.Length) && t3.len() == 3u64
+        assert f4 == .Some(core.FinishReason.Length) && t4.len() == 2u64
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+}
+
+test "solo promotes secondary and refills 3rd request promptly on primary early EOS and cancel" {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
+        let model = test_model(16u32, 2u32, 32u32)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(model.num_kv_blocks, model.block_size)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let solo = SoloState {}
+        let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
+
+        // Part A: Primary hits early EOS (pos >= 6 -> 999 after 1 token from 6-token prompt).
+        let ch1 = std.sync.Channel.new<TokenEvent>(32u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(32u64)
+        let ch3 = std.sync.Channel.new<TokenEvent>(32u64)
+        let c2 = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move c2)
+        let c3 = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move c3)
+
+        // Primary: 6-token prompt -> pos 5 emits 16, pos 6 hits EOS 999 despite max_new_tokens=10!
+        waiting.push_linear(make_seq(1u64, [10u32, 11u32, 12u32, 13u32, 14u32, 15u32], 10u32,
+            core.SamplingParams.greedy(), std.sync.Shared.new_atomic<bool>(false), ch1.sink()))
+        waiting.push_linear(make_seq(2u64, [20u32, 21u32], 4u32, core.SamplingParams.greedy(),
+            c2.share(), ch2.sink()))
+        waiting.push_linear(make_seq(3u64, [30u32, 31u32], 4u32, core.SamplingParams.greedy(),
+            c3.share(), ch3.sink()))
+
+        let seq2_promoted = false
+        let seq3_refilled = false
+        let steps = 0u32
+        while (!waiting.is_empty() || !running.is_empty() || pending.is_some()) && steps < 30u32 {
+            // Once seq2 is promoted to primary and seq3 is secondary, cancel seq3 to test 2 -> 1 return.
+            if seq2_promoted && seq3_refilled && running.len() == 2u64 && running[1].seq_id == 3u64 {
+                std.sync.Shared.with<std.sync.Atomic<bool>, ()>(c3, { a => a.store(true, std.sync.Ordering.Release) })
+            }
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+            assert running.len() <= 2u64
+            if !running.is_empty() && running[0].seq_id == 2u64 { seq2_promoted = true }
+            if running.len() == 2u64 && running[0].seq_id == 2u64 && running[1].seq_id == 3u64 { seq3_refilled = true }
+            steps += 1u32
+        }
+
+        assert seq2_promoted && seq3_refilled
+        assert pending.is_none() && waiting.is_empty() && running.is_empty() && alloc.num_free() == 16u64
+        let (t1, f1) = collect_events(move ch1)
+        let (t2, f2) = collect_events(move ch2)
+        let (_t3, _f3) = collect_events(move ch3)
+        assert f1 == .Some(core.FinishReason.Stop) && t1.len() == 1u64 && t1[0] == 16u32
+        assert f2 == .Some(core.FinishReason.Length) && t2.len() == 4u64 && t2[0] == 22u32 && t2[3] == 25u32
+
+        // Part B: Cancel primary mid-flight while secondary is active and a 3rd request is queued.
+        let ch4 = std.sync.Channel.new<TokenEvent>(32u64)
+        let ch5 = std.sync.Channel.new<TokenEvent>(32u64)
+        let ch6 = std.sync.Channel.new<TokenEvent>(32u64)
+        let c4 = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move c4)
+        waiting.push_linear(make_seq(4u64, [40u32], 5u32, core.SamplingParams.greedy(), c4.share(), ch4.sink()))
+        waiting.push_linear(make_seq(5u64, [50u32], 3u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch5.sink()))
+        waiting.push_linear(make_seq(6u64, [60u32], 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch6.sink()))
+
+        let b_steps = 0u32
+        while (!waiting.is_empty() || !running.is_empty() || pending.is_some()) && b_steps < 30u32 {
+            if b_steps == 2u32 {
+                // Both seq4 (primary) and seq5 (secondary) are active; cancel primary mid-flight!
+                assert running.len() == 2u64 && running[0].seq_id == 4u64 && running[1].seq_id == 5u64
+                std.sync.Shared.with<std.sync.Atomic<bool>, ()>(c4, { a => a.store(true, std.sync.Ordering.Release) })
+            }
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+            assert running.len() <= 2u64
+            b_steps += 1u32
+        }
+
+        assert pending.is_none() && waiting.is_empty() && running.is_empty() && alloc.num_free() == 16u64
+        let (_t4, _f4) = collect_events(move ch4)
+        let (t5, f5) = collect_events(move ch5)
+        let (t6, f6) = collect_events(move ch6)
+        assert f5 == .Some(core.FinishReason.Length) && t5.len() == 3u64 && t5[0] == 51u32 && t5[2] == 53u32
+        assert f6 == .Some(core.FinishReason.Length) && t6.len() == 2u64 && t6[0] == 61u32 && t6[1] == 62u32
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+}
+
+test "solo preserves mixed sampling params across co-scheduled primary and secondary" {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
+        let model = test_model(8u32, 2u32, 16u32)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(model.num_kv_blocks, model.block_size)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let solo = SoloState {}
+        let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
+
+        let greedy = core.SamplingParams.greedy()
+        let sampled = core.SamplingParams { temperature: 0.7f32, top_p: 0.9f32, top_k: 40u32, seed: 42u32 }
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        waiting.push_linear(make_seq(1u64, [10u32, 11u32], 3u32, greedy,
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()))
+        waiting.push_linear(make_seq(2u64, [20u32, 21u32], 2u32, sampled,
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()))
+
+        let saw_mixed_batch = false
+        let steps = 0u32
+        while (!waiting.is_empty() || !running.is_empty() || pending.is_some()) && steps < 20u32 {
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+            if batch.sample_seq_ids.len() == 2u64 {
+                assert batch.sample_seq_ids[0] == 1u64 && batch.sample_seq_ids[1] == 2u64
+                assert batch.sampling[0].temperature == 0.0f32
+                assert batch.sampling[1].temperature == 0.7f32 && batch.sampling[1].top_k == 40u32 && batch.sampling[1].seed == 42u32
+                saw_mixed_batch = true
+            }
+            steps += 1u32
+        }
+
+        assert saw_mixed_batch && alloc.num_free() == 8u64
+        let (t1, f1) = collect_events(move ch1)
+        let (t2, f2) = collect_events(move ch2)
+        assert f1 == .Some(core.FinishReason.Length) && t1.len() == 3u64
+        assert f2 == .Some(core.FinishReason.Length) && t2.len() == 2u64
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+}
+
+test "solo kv shortage preempts only secondary, preserves fifo ahead of 3rd, and avoids duplicate tokens" {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
+        // 3 blocks x 2 tokens = 6 tokens total.
+        // seq1 (prompt 1 -> 1 blk, max_new=5 -> grows to 3 blks) admits seq2 (prompt 2 -> 1 blk) while 1 headroom blk remains.
+        // When seq1 needs its 3rd block, it MUST preempt seq2 (never seq1!), put seq2 ahead of seq3 in FIFO,
+        // finish cleanly, then seq2 recomputes with zero duplicate tokens ahead of seq3.
+        let model = test_model(3u32, 2u32, 16u32)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(model.num_kv_blocks, model.block_size)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let solo = SoloState {}
+        let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
+
+        let ch1 = std.sync.Channel.new<TokenEvent>(32u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(32u64)
+        let ch3 = std.sync.Channel.new<TokenEvent>(32u64)
+        waiting.push_linear(make_seq(1u64, [10u32], 5u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()))
+        waiting.push_linear(make_seq(2u64, [20u32, 21u32], 3u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()))
+        waiting.push_linear(make_seq(3u64, [30u32, 31u32], 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch3.sink()))
+
+        let saw_seq2_running = false
+        let saw_seq2_preempted_ahead_of_seq3 = false
+        let seq1_ever_in_waiting = false
+        let steps = 0u32
+        while (!waiting.is_empty() || !running.is_empty() || pending.is_some()) && steps < 40u32 {
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+            assert running.len() <= 2u64
+            if running.len() == 2u64 && running[1].seq_id == 2u64 {
+                saw_seq2_running = true
+            }
+            if saw_seq2_running && waiting.len() == 2u64 && waiting[0].seq_id == 2u64 && waiting[1].seq_id == 3u64 {
+                saw_seq2_preempted_ahead_of_seq3 = true
+            }
+            for i in 0u64..waiting.len() {
+                if waiting[i].seq_id == 1u64 { seq1_ever_in_waiting = true }
+            }
+            steps += 1u32
+        }
+
+        assert saw_seq2_running && saw_seq2_preempted_ahead_of_seq3 && !seq1_ever_in_waiting
+        assert pending.is_none() && waiting.is_empty() && running.is_empty()
+        assert alloc.num_free() == 3u64
+        assert std.sync.Shared.with_mutex(st, { s => !s.busy[0] && !s.busy[1] && s.overlapped && s.relayed > 0u32 })
+
+        let (t1, f1) = collect_events(move ch1)
+        let (t2, f2) = collect_events(move ch2)
+        let (t3, f3) = collect_events(move ch3)
+        assert f1 == .Some(core.FinishReason.Length) && t1.len() == 5u64 && t1[0] == 11u32 && t1[4] == 15u32
+        assert f2 == .Some(core.FinishReason.Length) && t2.len() == 3u64 && t2[0] == 22u32 && t2[1] == 23u32 && t2[2] == 24u32
+        assert f3 == .Some(core.FinishReason.Length) && t3.len() == 2u64 && t3[0] == 32u32 && t3[1] == 33u32
+
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+}
+
+test "solo kv headroom protects primary on both admission and secondary expansion" {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
+        // Part A (admission headroom): 2 blocks x 4 tokens = 8 tokens total.
+        // seq1 uses 1 block (pos 0, 3 free slots left in block 0) and will need block 2 (max_new=5).
+        // With only 1 free block left (primary headroom), seq2 must stay queued so seq1 never stalls.
+        let model = test_model(2u32, 4u32, 16u32)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(model.num_kv_blocks, model.block_size)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let solo = SoloState {}
+        let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
+
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        waiting.push_linear(make_seq(1u64, [10u32], 5u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()))
+        waiting.push_linear(make_seq(2u64, [20u32, 21u32], 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()))
+
+        let seq1_skips = 0u32
+        let steps = 0u32
+        while (!waiting.is_empty() || !running.is_empty() || pending.is_some()) && steps < 25u32 {
+            let seq1_dec = !running.is_empty() && running[0].seq_id == 1u64 && decoding(running[0]) && can_advance(running[0], 8u64)
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+            if seq1_dec {
+                assert batch.sample_seq_ids.contains(1u64)
+                if !batch.sample_seq_ids.contains(1u64) { seq1_skips += 1u32 }
+            }
+            if !running.is_empty() && running[0].seq_id == 1u64 {
+                // seq2 must not steal block 2 while seq1 still needs it.
+                assert running.len() == 1u64
+            }
+            steps += 1u32
+        }
+        assert seq1_skips == 0u32 && alloc.num_free() == 2u64
+        let (t1, f1) = collect_events(move ch1)
+        let (t2, f2) = collect_events(move ch2)
+        assert f1 == .Some(core.FinishReason.Length) && t1.len() == 5u64 && t1[0] == 11u32 && t1[4] == 15u32
+        assert f2 == .Some(core.FinishReason.Length) && t2.len() == 2u64 && t2[0] == 22u32 && t2[1] == 23u32
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+
+        // Part B (expansion headroom): 3 blocks x 4 tokens = 12 tokens, budget 16.
+        // seq1 (prompt 1, max_new=5 -> 2 blocks) admits seq2 (prompt 9 -> 3 blocks) into block 2 while
+        // block 3 stays reserved for seq1. seq2 fills block 2 (4 tokens) and pauses without stealing
+        // block 3, so seq1 finishes with zero stalls and zero preemptions, and seq2 keeps its KV!
+        let model_b = test_model(3u32, 4u32, 16u32)?
+        defer core.LoadedModel.close(move model_b)
+        let alloc_b = kv.BlockAllocator.new(model_b.num_kv_blocks, model_b.block_size)
+        let waiting_b = Vec.new_linear<SeqState>()
+        let running_b = Vec.new_linear<SeqState>()
+        let pending_b: Option<core.StepTicket> = .None
+        let solo_b = SoloState {}
+        let cfg_b = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 16u32 }
+
+        let ch3 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch4 = std.sync.Channel.new<TokenEvent>(16u64)
+        waiting_b.push_linear(make_seq(1u64, [10u32], 5u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch3.sink()))
+        waiting_b.push_linear(make_seq(2u64, make_prompt(100u32, 9u32), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch4.sink()))
+
+        let saw_co_run = false
+        let saw_seq2_preempted = false
+        let sb = 0u32
+        while (!waiting_b.is_empty() || !running_b.is_empty() || pending_b.is_some()) && sb < 25u32 {
+            let p_dec = !running_b.is_empty() && running_b[0].seq_id == 1u64 && decoding(running_b[0]) && can_advance(running_b[0], 12u64)
+            let _ = step_once(model_b, mut alloc_b, cfg_b, mut solo_b, mut waiting_b, mut running_b, mut batch, mut out, mut pending_b)
+            if p_dec { assert batch.sample_seq_ids.contains(1u64) }
+            if running_b.len() == 2u64 && running_b[1].seq_id == 2u64 {
+                saw_co_run = true
+                // Secondary must never expand past 1 block while primary still needs headroom.
+                assert running_b[1].blocks.len() == 1u64
+            }
+            if saw_co_run && !waiting_b.is_empty() { saw_seq2_preempted = true }
+            sb += 1u32
+        }
+        assert saw_co_run && !saw_seq2_preempted && alloc_b.num_free() == 3u64
+        let (t3, f3) = collect_events(move ch3)
+        let (t4, f4) = collect_events(move ch4)
+        assert f3 == .Some(core.FinishReason.Length) && t3.len() == 5u64 && t3[0] == 11u32 && t3[4] == 15u32
+        assert f4 == .Some(core.FinishReason.Stop) && t4.is_empty()
+        assert (try collect(model_b, move pending_b, mut out)).is_ok()
+        std.Vec.drain_with(move running_b, { move s => seq_drop(move s, mut alloc_b, model_b) })
+        std.Vec.drain_with(move waiting_b, { move s => seq_drop(move s, mut alloc_b, model_b) })
+    }
+}
+
+test "solo prefix caching with preemption reuses cached blocks and recovers 100% kv" {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
+        // 4 blocks x 2 tokens = 8 tokens total, prefix caching explicitly enabled.
+        let model = test_model(4u32, 2u32, 16u32)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(model.num_kv_blocks, model.block_size, true)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let solo = SoloState {}
+        let cfg = EngineConfig { mode: .Solo, prefix_caching: true, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
+
+        // Warm shared prefix block [100, 101] with request 1.
+        let ch0 = std.sync.Channel.new<TokenEvent>(8u64)
+        waiting.push_linear(make_seq(1u64, [100u32, 101u32, 102u32], 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch0.sink()))
+        for _ in 0u32..6u32 {
+            if waiting.is_empty() && running.is_empty() && pending.is_none() { break }
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        }
+        let (t0, f0) = collect_events(move ch0)
+        assert f0 == .Some(core.FinishReason.Length) && t0.len() == 1u64 && t0[0] == 103u32
+        assert alloc.num_free() == 4u64
+
+        // Primary (seq 2: prompt [10], max_new=7 -> hits EOS at pos 6, growing to 4 blocks) +
+        // Secondary (seq 3: shares cached prefix [100, 101], plus [20, 21], max_new=2).
+        // Secondary reuses [100, 101] on admission (only computing pos 2..4), emits token 1 (22),
+        // gets preempted when primary grows to 3..4 blocks, then re-admits and emits token 2 (23)
+        // with zero duplicate tokens and 100% KV recovery.
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        waiting.push_linear(make_seq(2u64, [10u32], 7u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()))
+        waiting.push_linear(make_seq(3u64, [100u32, 101u32, 20u32, 21u32], 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()))
+
+        let saw_prefix_reuse = false
+        let saw_preempted = false
+        let steps = 0u32
+        while (!waiting.is_empty() || !running.is_empty() || pending.is_some()) && steps < 40u32 {
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+            if !saw_prefix_reuse && running.len() == 2u64 && running[1].seq_id == 3u64 {
+                // On admission, seq 3 skips pos 0..2 via prefix cache and computes pos 2..4 directly.
+                assert batch.context_lens.len() == 2u64 && batch.context_lens[1] == 4u32
+                let q1_start = batch.query_starts[1].to_u64()
+                assert batch.positions[q1_start] == 2u32
+                saw_prefix_reuse = true
+            }
+            if saw_prefix_reuse && !waiting.is_empty() && waiting[0].seq_id == 3u64 {
+                saw_preempted = true
+            }
+            steps += 1u32
+        }
+
+        assert saw_prefix_reuse && saw_preempted
+        assert pending.is_none() && waiting.is_empty() && running.is_empty() && alloc.num_free() == 4u64
+        let (t1, f1) = collect_events(move ch1)
+        let (t2, f2) = collect_events(move ch2)
+        assert f1 == .Some(core.FinishReason.Stop) && t1.len() == 6u64 && t1[0] == 11u32 && t1[5] == 16u32
+        assert f2 == .Some(core.FinishReason.Length) && t2.len() == 2u64 && t2[0] == 22u32 && t2[1] == 23u32
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+}
+
+test "solo media pending, backpressure, error, and cancel never block text sibling or leak leases" {
+    // Part A: Primary is VLM (backpressure then pending then ready); secondary text advances while primary encodes.
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false], media_full: true })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
+        let model = test_model(16u32, 1u32, 16u32)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(16u32, 1u32)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let solo = SoloState {}
+        let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 4u32 }
+
+        let ch_vl = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_txt = std.sync.Channel.new<TokenEvent>(16u64)
+        let imgs: Vec<core.Image> = [core.Image { bytes: [1u8], rows: 1u32, cols: 4u32 }]
+        waiting.push_linear(make_seq(1u64, [3u32, 3u32, 3u32, 3u32], 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_vl.sink(), move imgs))
+        waiting.push_linear(make_seq(2u64, [30u32], 3u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_txt.sink()))
+
+        let txt_progressed_while_vl_blocked = false
+        for tick in 0u32..16u32 {
+            if tick == 1u32 { std.sync.Shared.with_mutex(st, { mut s => s.media_full = false }) }
+            if tick == 3u32 { std.sync.Shared.with_mutex(st, { mut s => s.media_ready = true }) }
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+            assert running.len() <= 2u64
+            if tick < 3u32 && batch.sample_seq_ids.contains(2u64) {
+                txt_progressed_while_vl_blocked = true
+            }
+        }
+        assert txt_progressed_while_vl_blocked
+        assert pending.is_none() && waiting.is_empty() && running.is_empty() && alloc.num_free() == 16u64
+        assert std.sync.Shared.with_mutex(st, { s => s.active_images == 0u32 })
+        let (tvl, fvl) = collect_events(move ch_vl)
+        let (ttxt, ftxt) = collect_events(move ch_txt)
+        assert fvl == .Some(core.FinishReason.Length) && tvl.len() == 1u64 && tvl[0] == 4u32
+        assert ftxt == .Some(core.FinishReason.Length) && ttxt.len() == 3u64 && ttxt[0] == 31u32 && ttxt[2] == 33u32
+
+        // Part B: Primary is text; secondary is VLM that gets cancelled while media_pending, followed by broken VLM.
+        std.sync.Shared.with_mutex(st, { mut s => s.media_ready = false })
+        let ch_p = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_v2 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_bad = std.sync.Channel.new<TokenEvent>(16u64)
+        let c_v2 = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move c_v2)
+
+        waiting.push_linear(make_seq(10u64, [40u32], 5u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_p.sink()))
+        let imgs2: Vec<core.Image> = [core.Image { bytes: [1u8], rows: 1u32, cols: 2u32 }]
+        waiting.push_linear(make_seq(11u64, [3u32, 3u32], 1u32, core.SamplingParams.greedy(),
+            c_v2.share(), ch_v2.sink(), move imgs2))
+        let bad_imgs: Vec<core.Image> = [core.Image { bytes: [], rows: 1u32, cols: 2u32 }]
+        waiting.push_linear(make_seq(12u64, [3u32, 3u32], 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_bad.sink(), move bad_imgs))
+
+        let p_steps = 0u32
+        while (!waiting.is_empty() || !running.is_empty() || pending.is_some()) && p_steps < 20u32 {
+            if p_steps == 2u32 {
+                // Secondary VLM has active image lease; cancel it!
+                assert std.sync.Shared.with_mutex(st, { s => s.active_images == 1u32 })
+                std.sync.Shared.with<std.sync.Atomic<bool>, ()>(c_v2, { a => a.store(true, std.sync.Ordering.Release) })
+            }
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+            assert running.len() <= 2u64
+            p_steps += 1u32
+        }
+
+        assert pending.is_none() && waiting.is_empty() && running.is_empty() && alloc.num_free() == 16u64
+        assert std.sync.Shared.with_mutex(st, { s => s.active_images == 0u32 })
+        let (tp, fp) = collect_events(move ch_p)
+        assert fp == .Some(core.FinishReason.Length) && tp.len() == 5u64 && tp[0] == 41u32 && tp[4] == 45u32
+        assert ch_bad.try_recv() is .Ok(.Failed { .. })
+        std.sync.Channel.release(move ch_v2)
+        std.sync.Channel.release(move ch_bad)
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+}
+
+test "solo secondary media becoming ready during long primary prefill or 1-token budget regains fairness" {
+    // Part A: Long primary prefill (120 tokens, budget 8); secondary VLM ready at tick 6.
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false], media_ready: false })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
+        let model = test_model(128u32, 2u32, 256u32)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(model.num_kv_blocks, model.block_size)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let solo = SoloState {}
+        let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
+
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        waiting.push_linear(make_seq(1u64, make_prompt(10u32, 120u32), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()))
+        let imgs: Vec<core.Image> = [core.Image { bytes: [1u8], rows: 1u32, cols: 2u32 }]
+        waiting.push_linear(make_seq(2u64, [3u32, 3u32], 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink(), move imgs))
+
+        let sec_ran_during_primary_prefill = false
+        let tick = 0u32
+        while (!waiting.is_empty() || !running.is_empty() || pending.is_some()) && tick < 35u32 {
+            if tick == 6u32 {
+                std.sync.Shared.with_mutex(st, { mut s => s.media_ready = true })
+            }
+            let primary_still_prefilling = !running.is_empty() && running[0].seq_id == 1u64 && !decoding(running[0])
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+            if primary_still_prefilling && batch.sample_seq_ids.contains(2u64) {
+                sec_ran_during_primary_prefill = true
+            }
+            tick += 1u32
+        }
+
+        assert sec_ran_during_primary_prefill
+        assert pending.is_none() && waiting.is_empty() && running.is_empty() && alloc.num_free() == 128u64
+        assert std.sync.Shared.with_mutex(st, { s => s.active_images == 0u32 })
+        let (_t1, f1) = collect_events(move ch1)
+        let (t2, f2) = collect_events(move ch2)
+        assert f1 == .Some(core.FinishReason.Stop)
+        assert f2 == .Some(core.FinishReason.Length) && t2.len() == 2u64 && t2[0] == 4u32 && t2[1] == 5u32
+
+        // Part B: 1-token budget with long primary prefill; secondary VLM enters media_pending at tick 4
+        // and becomes ready at tick 6. Secondary must still run before primary completes.
+        std.sync.Shared.with_mutex(st, { mut s => s.media_ready = false })
+        let cfg1 = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 1u32 }
+        let ch3 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch4 = std.sync.Channel.new<TokenEvent>(16u64)
+        waiting.push_linear(make_seq(3u64, make_prompt(20u32, 16u32), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch3.sink()))
+        let imgs2: Vec<core.Image> = [core.Image { bytes: [1u8], rows: 1u32, cols: 1u32 }]
+        waiting.push_linear(make_seq(4u64, [3u32], 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch4.sink(), move imgs2))
+
+        let sec_ran_under_budget1 = false
+        let t = 0u32
+        while (!waiting.is_empty() || !running.is_empty() || pending.is_some()) && t < 35u32 {
+            if t == 6u32 {
+                std.sync.Shared.with_mutex(st, { mut s => s.media_ready = true })
+            }
+            let primary_still_active = !running.is_empty() && running[0].seq_id == 3u64 && !decoding(running[0])
+            let _ = step_once(model, mut alloc, cfg1, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+            if primary_still_active && batch.sample_seq_ids.contains(4u64) {
+                sec_ran_under_budget1 = true
+            }
+            t += 1u32
+        }
+        assert sec_ran_under_budget1
+        assert pending.is_none() && waiting.is_empty() && running.is_empty() && alloc.num_free() == 128u64
+        assert std.sync.Shared.with_mutex(st, { s => s.active_images == 0u32 })
+        let (_t3, f3) = collect_events(move ch3)
+        let (t4, f4) = collect_events(move ch4)
+        assert f3 == .Some(core.FinishReason.Stop)
+        assert f4 == .Some(core.FinishReason.Length) && t4.len() == 1u64 && t4[0] == 4u32
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+}
+
+priv fn send_req(tx: std.sync.Sink<EngineRequest>, move req: EngineRequest) {
+    match tx.try_send(move req) {
+        .Ok(()) => ()
+        .Err(.Full { item }) => {
+            EngineRequest.drop_unused(move item)
+            assert false
+        }
+        .Err(.Closed { item }) => {
+            EngineRequest.drop_unused(move item)
+            assert false
+        }
+    }
+}
+
+test "solo error draining and run_engine_actor end-to-end recover all resources" {
+    // Part A: Failed collect drains dependent ticket cleanly in Solo mode.
+    let st_err = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false], fail_collect: true })
+    defer std.sync.Shared.release_mutex(move st_err)
+    provide { MockBatchRunner(st_err), NoopNotifier } {
+        let model = test_model(4u32, 2u32, 8u32)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(4u32, 2u32)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let solo = SoloState {}
+        let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 4u32 }
+        let ch = std.sync.Channel.new<TokenEvent>(8u64)
+        waiting.push_linear(make_seq(1u64, [1u32, 2u32], 4u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch.sink()))
+        for _ in 0u64..2u64 {
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        }
+        assert ch.try_recv() is .Ok(.Failed { .. })
+        std.sync.Channel.release(move ch)
+        assert pending.is_none() && running.is_empty() && waiting.is_empty() && alloc.num_free() == 4u64
+        assert std.sync.Shared.with_mutex(st_err, { s => s.overlapped && !s.busy[0] && !s.busy[1] })
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+
+    // Part B: Full run_engine_actor end-to-end in Solo mode with 3 requests + invalid prompt + zero max_new.
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    let wc = std.sync.Shared.new_mutex(WakeCounter {})
+    defer std.sync.Shared.release_mutex(move wc)
+    provide { MockBatchRunner(st), CountingNotifier(wc) } {
+        let model = test_model(16u32, 2u32, 16u32)?
+        let cmd_ch = std.sync.Channel.new<EngineRequest>(8u64)
+        let cmd_tx = cmd_ch.sink()
+
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch3 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_empty = std.sync.Channel.new<TokenEvent>(4u64)
+        let ch_zero = std.sync.Channel.new<TokenEvent>(4u64)
+
+        send_req(cmd_tx, EngineRequest.new([10u32, 11u32], 3u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()))
+        send_req(cmd_tx, EngineRequest.new([20u32, 21u32], 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()))
+        send_req(cmd_tx, EngineRequest.new([], 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_empty.sink()))
+        send_req(cmd_tx, EngineRequest.new([50u32], 0u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_zero.sink()))
+        send_req(cmd_tx, EngineRequest.new([30u32, 31u32], 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch3.sink()))
+        std.sync.Sink.close(cmd_tx)
+        std.sync.Sink.release(move cmd_tx)
+
+        let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
+        run_engine_actor(move model, move cmd_ch, cfg)
+
+        let (t1, f1) = collect_events(move ch1)
+        let (t2, f2) = collect_events(move ch2)
+        let (t3, f3) = collect_events(move ch3)
+        assert f1 == .Some(core.FinishReason.Length) && t1.len() == 3u64 && t1[0] == 12u32 && t1[2] == 14u32
+        assert f2 == .Some(core.FinishReason.Length) && t2.len() == 2u64 && t2[0] == 22u32 && t2[1] == 23u32
+        assert f3 == .Some(core.FinishReason.Length) && t3.len() == 2u64 && t3[0] == 32u32 && t3[1] == 33u32
+        assert ch_empty.try_recv() is .Ok(.Failed { .. })
+        assert ch_zero.try_recv() is .Ok(.Done { reason: .Length, completion_tokens: 0u64 })
+        std.sync.Channel.release(move ch_empty)
+        std.sync.Channel.release(move ch_zero)
+        assert std.sync.Shared.with_mutex(st, { s => !s.busy[0] && !s.busy[1] && s.overlapped && s.relayed > 0u32 })
+        assert std.sync.Shared.with_mutex(wc, { c => c.wakes > 0u32 })
+    }
+
+    // Part C: Zero-budget configs return cleanly without busy-looping and still release model & queued requests.
+    let st_z = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st_z)
+    provide { MockBatchRunner(st_z), NoopNotifier } {
+        let model_z = test_model(4u32, 2u32, 8u32)?
+        let cmd_ch_z = std.sync.Channel.new<EngineRequest>(4u64)
+        let cmd_tx_z = cmd_ch_z.sink()
+        let ch_z = std.sync.Channel.new<TokenEvent>(4u64)
+        send_req(cmd_tx_z, EngineRequest.new([1u32], 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_z.sink()))
+        std.sync.Sink.close(cmd_tx_z)
+        std.sync.Sink.release(move cmd_tx_z)
+        run_engine_actor(move model_z, move cmd_ch_z, EngineConfig { mode: .Solo, max_num_seqs: 0u32, max_num_batched_tokens: 4u32 })
+        assert ch_z.try_recv() is .Err(.Closed)
+        std.sync.Channel.release(move ch_z)
+    }
+}
+
+priv struct FlakyMediaState {
+    active_images: u32 = 0u32
+    ready_calls: u32 = 0u32
+    fail_on_call: u32 = 2u32
+    slots: Vec<Vec<u32>>
+    busy: Vec<bool>
+    next: u32 = 0u32
+}
+
+priv layer FlakyMediaRunner(st: std.sync.Shared<std.sync.Mutex<FlakyMediaState>>): core.ModelRunner {
+    fn init_model(_meta: core.ModelMeta) -> u64 fails { core.EngineError } { 1u64 }
+    fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
+    fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
+    fn can_encode_image(_h: u64) -> bool fails { core.EngineError } { true }
+    fn encode_image(_h: u64, _image: core.Image) -> u64 fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s => s.active_images += 1u32 })
+        9u64
+    }
+    fn image_ready(_h: u64, _id: u64) -> bool fails { core.EngineError } {
+        let should_fail = std.sync.Shared.with_mutex(st, { mut s =>
+            s.ready_calls += 1u32
+            s.ready_calls == s.fail_on_call
+        })
+        if should_fail { fail core.EngineError.Backend { msg: "image poll failed" } }
+        std.sync.Shared.with_mutex(st, { s => s.ready_calls > s.fail_on_call })
+    }
+    fn release_image(_h: u64, id: u64) {
+        assert id == 9u64
+        std.sync.Shared.with_mutex(st, { mut s => s.active_images -= 1u32 })
+    }
+    fn submit_step(_h: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let slot = s.next
+            let prev = 1u32 - slot
+            assert !s.busy[slot.to_u64()]
+            let out: Vec<u32> = []
+            for idx in batch.sample_token_indices {
+                let i = idx.to_u64()
+                let relay = if batch.prev_sample_slots.is_empty() { -1i32 } else { batch.prev_sample_slots[i] }
+                let token = if relay >= 0i32 { s.slots[prev.to_u64()][relay.to_u64()] } else { batch.token_ids[i] }
+                out.push(token + 1u32)
+            }
+            s.slots[slot.to_u64()] = out
+            s.busy[slot.to_u64()] = true
+            s.next = prev
+            slot
+        })
+    }
+    fn collect_step(_h: u64, slot: u32, mut out_tokens: [u32]) fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let i = slot.to_u64()
+            assert s.busy[i] && out_tokens.len() == s.slots[i].len()
+            s.busy[i] = false
+            for k in 0u64..out_tokens.len() { out_tokens[k] = s.slots[i][k] }
+        })
+    }
+    fn release_seq(_h: u64, _seq_id: u64) {}
+    fn destroy_model(_h: u64) {}
+}
+
+test "solo failed media poll terminates secondary without scheduling it into GPU batch" {
+    // Call 1 (admission): returns false (media_pending).
+    // Call 2 (solo_poll_media on next step): fails with Backend error -> sets media_error.
+    // Call 3 (if erroneously retried in solo_schedule_secondary): WOULD return true!
+    // Verify call 3 never happens, secondary never enters batch, fails cleanly, and primary finishes.
+    let st = std.sync.Shared.new_mutex(FlakyMediaState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { FlakyMediaRunner(st), NoopNotifier } {
+        let model = test_model(16u32, 2u32, 32u32)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(16u32, 2u32)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let solo = SoloState {}
+        let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
+
+        let ch_p = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_v = std.sync.Channel.new<TokenEvent>(16u64)
+        waiting.push_linear(make_seq(1u64, [10u32], 4u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_p.sink()))
+        let imgs: Vec<core.Image> = [core.Image { bytes: [1u8], rows: 1u32, cols: 2u32 }]
+        waiting.push_linear(make_seq(2u64, [3u32, 3u32], 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_v.sink(), move imgs))
+
+        let steps = 0u32
+        while (!waiting.is_empty() || !running.is_empty() || pending.is_some()) && steps < 20u32 {
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+            // Failed VLM secondary must NEVER enter the GPU batch.
+            assert !batch.sample_seq_ids.contains(2u64)
+            assert batch.context_lens.len() <= 1u64
+            steps += 1u32
+        }
+
+        assert pending.is_none() && waiting.is_empty() && running.is_empty() && alloc.num_free() == 16u64
+        assert std.sync.Shared.with_mutex(st, { s => s.active_images == 0u32 && s.ready_calls == 2u32 })
+        let (tp, fp) = collect_events(move ch_p)
+        assert fp == .Some(core.FinishReason.Length) && tp.len() == 4u64 && tp[0] == 11u32 && tp[3] == 14u32
+        assert ch_v.try_recv() is .Ok(.Failed { .. })
+        std.sync.Channel.release(move ch_v)
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+
+    // Part B: Simultaneous media poll failure and KV shortage when !in_flight.
+    // Primary needs its 3rd block (0 free -> drains to !in_flight); on the preemption step,
+    // secondary's image_ready poll fails. Secondary must be failed & dropped immediately,
+    // NEVER re-queued into waiting or re-admitted.
+    let st2 = std.sync.Shared.new_mutex(FlakyMediaState { fail_on_call: 999u32, slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st2)
+    provide { FlakyMediaRunner(st2), NoopNotifier } {
+        let model2 = test_model(3u32, 2u32, 16u32)?
+        defer core.LoadedModel.close(move model2)
+        let alloc2 = kv.BlockAllocator.new(3u32, 2u32)
+        let waiting2 = Vec.new_linear<SeqState>()
+        let running2 = Vec.new_linear<SeqState>()
+        let batch2 = core.StepBatch.new()
+        let out2: Vec<u32> = []
+        let pending2: Option<core.StepTicket> = .None
+        let solo2 = SoloState {}
+        let cfg2 = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
+
+        let ch_p2 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_v2 = std.sync.Channel.new<TokenEvent>(16u64)
+        waiting2.push_linear(make_seq(1u64, [10u32], 5u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_p2.sink()))
+        let imgs2: Vec<core.Image> = [core.Image { bytes: [1u8], rows: 1u32, cols: 2u32 }]
+        waiting2.push_linear(make_seq(2u64, [3u32, 3u32], 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_v2.sink(), move imgs2))
+
+        let saw_drained_preempt_step = false
+        let failed_at_call = 0u32
+        let steps2 = 0u32
+        while (!waiting2.is_empty() || !running2.is_empty() || pending2.is_some()) && steps2 < 25u32 {
+            let was_drained = pending2.is_none() && running2.len() == 2u64 && alloc2.num_free() == 0u64
+            if was_drained {
+                failed_at_call = std.sync.Shared.with_mutex(st2, { mut s =>
+                    s.fail_on_call = s.ready_calls + 1u32
+                    s.fail_on_call
+                })
+            }
+            let _ = step_once(model2, mut alloc2, cfg2, mut solo2, mut waiting2, mut running2, mut batch2, mut out2, mut pending2)
+            if was_drained {
+                saw_drained_preempt_step = true
+                // Failed secondary must be dropped immediately, NOT pushed back into waiting!
+                assert waiting2.is_empty()
+                assert running2.len() == 1u64 && running2[0].seq_id == 1u64
+            }
+            assert !batch2.sample_seq_ids.contains(2u64)
+            assert batch2.context_lens.len() <= 1u64
+            steps2 += 1u32
+        }
+
+        assert saw_drained_preempt_step && failed_at_call > 0u32
+        assert pending2.is_none() && waiting2.is_empty() && running2.is_empty() && alloc2.num_free() == 3u64
+        assert std.sync.Shared.with_mutex(st2, { s => s.active_images == 0u32 && s.ready_calls == failed_at_call })
+        let (tp2, fp2) = collect_events(move ch_p2)
+        assert fp2 == .Some(core.FinishReason.Length) && tp2.len() == 5u64 && tp2[0] == 11u32 && tp2[4] == 15u32
+        assert ch_v2.try_recv() is .Ok(.Failed { .. })
+        std.sync.Channel.release(move ch_v2)
+        assert (try collect(model2, move pending2, mut out2)).is_ok()
+        std.Vec.drain_with(move running2, { move s => seq_drop(move s, mut alloc2, model2) })
+        std.Vec.drain_with(move waiting2, { move s => seq_drop(move s, mut alloc2, model2) })
+    }
+}
+
+priv fn check_blocked_waiter(blocks: u32, budget: u32) fails { core.EngineError } {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
+        let n = blocks * 16u32
+        let model = test_model(blocks, 16u32, n)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(blocks, 16u32)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let solo = SoloState {}
+        let cfg = EngineConfig { mode: .Solo, max_num_batched_tokens: budget }
+        let ch = std.sync.Channel.new<TokenEvent>(8u64)
+        for id in 1u64..3u64 {
+            waiting.push_linear(make_seq(id, make_prompt(10u32, n), 1u32, core.SamplingParams.greedy(),
+                std.sync.Shared.new_atomic<bool>(false), ch.sink()))
+        }
+        for _ in 0u32..(n / budget) {
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+            assert batch.token_ids.len() == budget.to_u64()
+        }
+        assert batch.sample_seq_ids.contains(1u64) && waiting.len() == 1u64
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+        std.sync.Channel.release(move ch)
+        assert alloc.num_free() == blocks.to_u64()
+    }
+}
+
+test "solo keeps full primary prefill budget when the waiter cannot obtain any KV" {
+    check_blocked_waiter(1u32, 2u32)?
+    check_blocked_waiter(6u32, 16u32)?
+}

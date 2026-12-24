@@ -7,7 +7,7 @@ pub struct ServerOptions {
     pub model_id: str
     pub max_queue: u64 = 64u64
     pub drain_ms: u64 = 5000u64
-    pub engine_cfg: engine.EngineConfig = engine.EngineConfig {}
+    pub engine_cfg: engine.EngineConfig = engine.EngineConfig { mode: .Solo, max_num_seqs: engine.SOLO_SLOTS }
 }
 
 priv layer HttpNotifier(handle: http.ServerHandle): engine.EngineNotifier {

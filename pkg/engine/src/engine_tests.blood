@@ -163,6 +163,7 @@ test "continuous batching with chunked prefill, preemption, and mid-batch cancel
             cancel: move c3_s, tx: ch3.sink(),
         })
 
+        let solo = SoloState {}
         let pending: Option<core.StepTicket> = .None
         let steps = 0u32
         while (!waiting.is_empty() || !running.is_empty() || pending.is_some()) && steps < 40u32 {
@@ -170,7 +171,7 @@ test "continuous batching with chunked prefill, preemption, and mid-batch cancel
             if steps == 2u32 {
                 std.sync.Shared.with<std.sync.Atomic<bool>, ()>(c2, { a => a.store(true, std.sync.Ordering.Release) })
             }
-            let _ = step_once(model, mut alloc, cfg, mut waiting, mut running, mut batch, mut out_tokens, mut pending)
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out_tokens, mut pending)
             steps = steps + 1u32
         }
 
@@ -238,10 +239,11 @@ test "real preemption recomputes without duplicate tokens and preserves fifo" {
             cancel: move c2_s, tx: ch2.sink(),
         })
 
+        let solo = SoloState {}
         let pending: Option<core.StepTicket> = .None
         let steps = 0u32
         while (!waiting.is_empty() || !running.is_empty() || pending.is_some()) && steps < 20u32 {
-            let _ = step_once(model, mut alloc, cfg, mut waiting, mut running, mut batch, mut out_tokens, mut pending)
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out_tokens, mut pending)
             steps = steps + 1u32
         }
 
@@ -276,6 +278,7 @@ test "failed collect drains the dependent ticket and releases the sequence befor
         let running = Vec.new_linear<SeqState>()
         let batch = core.StepBatch.new()
         let out: Vec<u32> = []
+        let solo = SoloState {}
         let pending: Option<core.StepTicket> = .None
         let next_id = 1u64
         let ch = std.sync.Channel.new<TokenEvent>(8u64)
@@ -283,7 +286,7 @@ test "failed collect drains the dependent ticket and releases the sequence befor
             std.sync.Shared.new_atomic<bool>(false), ch.sink())
         enqueue(move req, mut waiting, mut next_id)
         for _ in 0u64..2u64 {
-            let _ = step_once(model, mut alloc, EngineConfig {}, mut waiting, mut running, mut batch, mut out, mut pending)
+            let _ = step_once(model, mut alloc, EngineConfig {}, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
         }
         assert ch.try_recv() is .Ok(.Failed { .. })
         std.sync.Channel.release(move ch)
@@ -311,6 +314,7 @@ test "rejected lookahead does not erase a completed sibling" {
         let running = Vec.new_linear<SeqState>()
         let batch = core.StepBatch.new()
         let out: Vec<u32> = []
+        let solo = SoloState {}
         let pending: Option<core.StepTicket> = .None
         let next_id = 1u64
         let good = std.sync.Channel.new<TokenEvent>(8u64)
@@ -321,7 +325,7 @@ test "rejected lookahead does not erase a completed sibling" {
             std.sync.Shared.new_atomic<bool>(false), bad.sink()), mut waiting, mut next_id)
         for _ in 0u64..2u64 {
             let cfg = EngineConfig { max_num_batched_tokens: 1u32 }
-            let _ = step_once(model, mut alloc, cfg, mut waiting, mut running, mut batch, mut out, mut pending)
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
         }
         assert bad.try_recv() is .Ok(.Failed { .. })
         std.sync.Channel.release(move bad)
@@ -346,6 +350,7 @@ test "pending media does not block a text sibling and cancellation returns its l
         let running = Vec.new_linear<SeqState>()
         let batch = core.StepBatch.new()
         let out: Vec<u32> = []
+        let solo = SoloState {}
         let pending: Option<core.StepTicket> = .None
         let seq = 1u64
         let vl = std.sync.Channel.new<TokenEvent>(8u64)
@@ -359,13 +364,13 @@ test "pending media does not block a text sibling and cancellation returns its l
             std.sync.Shared.new_atomic<bool>(false), text.sink()), mut waiting, mut seq)
         let cfg = EngineConfig { max_num_batched_tokens: 2u32 }
         for _ in 0u64..2u64 {
-            let _ = step_once(model, mut alloc, cfg, mut waiting, mut running, mut batch, mut out, mut pending)
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
         }
         let (tokens, reason) = collect_events(move text)
         assert reason == .Some(core.FinishReason.Length) && tokens[0] == 31u32
         assert std.sync.Shared.with_mutex(st, { s => s.active_images == 1u32 })
         std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel, { a => a.store(true, std.sync.Ordering.Release) })
-        let _ = step_once(model, mut alloc, cfg, mut waiting, mut running, mut batch, mut out, mut pending)
+        let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
         std.sync.Channel.release(move vl)
         assert pending.is_none() && running.is_empty() && alloc.num_free() == 4u64
         assert (try collect(model, move pending, mut out)).is_ok()
@@ -398,6 +403,7 @@ priv fn check_media_progress(budget: u32, arrival: u32) fails { core.EngineError
         let running = Vec.new_linear<SeqState>()
         let batch = core.StepBatch.new()
         let out: Vec<u32> = []
+        let solo = SoloState {}
         let pending: Option<core.StepTicket> = .None
         let seq = 1u64
         let vl = std.sync.Channel.new<TokenEvent>(8u64)
@@ -427,7 +433,7 @@ priv fn check_media_progress(budget: u32, arrival: u32) fails { core.EngineError
             }
             if tick == 1u32 { std.sync.Shared.with_mutex(st, { mut s => s.media_full = false }) }
             if tick == 2u32 { std.sync.Shared.with_mutex(st, { mut s => s.media_ready = true }) }
-            let _ = step_once(model, mut alloc, cfg, mut waiting, mut running, mut batch, mut out, mut pending)
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
             assert batch.token_ids.len() <= budget.to_u64()
             if tick == 0u32 { assert std.sync.Shared.with_mutex(st, { s => s.active_images == 0u32 }) }
             if tick == 1u32 { assert std.sync.Shared.with_mutex(st, { s => s.active_images == requests }) }

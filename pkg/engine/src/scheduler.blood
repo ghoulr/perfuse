@@ -41,10 +41,20 @@ pub fn EngineRequest.drop_unused(move req: EngineRequest) {
     std.sync.Sink.release(move tx)
 }
 
+pub const SOLO_SLOTS: u32 = 2u32
+pub const PARALLEL_DEFAULT_SEQS: u32 = 16u32
+
+@derive(Copy, Eq, Show)
+pub enum ScheduleMode {
+    Solo
+    Parallel
+}
+
 @derive(Copy)
 pub struct EngineConfig {
+    pub mode: ScheduleMode = .Parallel
     pub prefix_caching: bool = true
-    pub max_num_seqs: u32 = 32u32
+    pub max_num_seqs: u32 = PARALLEL_DEFAULT_SEQS
     pub max_num_batched_tokens: u32 = 512u32
 }
 
@@ -256,7 +266,7 @@ priv fn decoding(s: SeqState) -> bool {
 
 priv fn can_advance(s: SeqState, capacity: u64) -> bool {
     s.num_computed.to_u64() < capacity && (s.sample_slot < 0i32 || s.generated_count + 1u32 < s.max_new_tokens) &&
-        !is_cancelled(s.cancel)
+        !is_cancelled(s.cancel) && s.media_error.is_none()
 }
 
 /// Share one prefill allowance across the batch. Reserve one token per
@@ -330,6 +340,22 @@ priv fn schedule_running(
     prepend_waiting(mut waiting, move victims, mut alloc, model)
 }
 
+/// Clamps `take` to the tokens that fit within currently held blocks plus any free KV blocks
+/// above `headroom`. Tokens inside already-allocated blocks always remain usable.
+priv fn fit_tokens(
+    s: SeqState,
+    start: u64,
+    take: u64,
+    alloc: kv.BlockAllocator,
+    headroom: u64,
+) -> u64 {
+    let free = alloc.num_free()
+    let avail_blocks = if free > headroom { free - headroom } else { 0u64 }
+    let cap_tokens = (s.blocks.len() + avail_blocks) * alloc.block_size.to_u64()
+    if cap_tokens <= start { return 0u64 }
+    std.num.min(take, cap_tokens - start)
+}
+
 priv fn admit_waiting(
     mut waiting: Vec<SeqState>,
     mut running: Vec<SeqState>,
@@ -338,6 +364,7 @@ priv fn admit_waiting(
     mut budget: u64,
     capacity: u64,
     max_seqs: u64,
+    headroom: Option<u64> = .None,
 ) -> bool needs { core.ModelRunner } {
     if waiting.is_empty() || budget == 0u64 || running.len() >= max_seqs { return false }
     let sent = false
@@ -358,8 +385,12 @@ priv fn admit_waiting(
             } else { 0u64 }
             s.num_computed = start.to_u32()
             s.published = s.blocks.len()
-            let take = std.num.min(n - start, budget)
-            if alloc_blocks_for_seq(mut s, start + take, mut alloc) {
+            let want = std.num.min(n - start, budget)
+            let take = match headroom {
+                .Some(reserve) => fit_tokens(s, start, want, alloc, reserve)
+                .None => want
+            }
+            if take > 0u64 && alloc_blocks_for_seq(mut s, start + take, mut alloc) {
                 if media_ready(mut s, model, start + take) {
                     s.step_tokens = take.to_u32()
                     budget -= take
@@ -488,6 +519,7 @@ priv fn step_once(
     model: core.LoadedModel,
     mut alloc: kv.BlockAllocator,
     cfg: EngineConfig,
+    mut solo: SoloState,
     mut waiting: Vec<SeqState>,
     mut running: Vec<SeqState>,
     mut batch: core.StepBatch,
@@ -497,9 +529,14 @@ priv fn step_once(
     let capacity = std.num.min(model.meta.config.max_seq_len.to_u64(),
         alloc.total_blocks.to_u64() * alloc.block_size.to_u64())
     filter_cancelled(mut waiting, mut alloc, model)
-    let budget = cfg.max_num_batched_tokens.to_u64()
-    schedule_running(mut running, mut waiting, mut alloc, model, mut budget, capacity, pending.is_some(), cfg)
-    let sent = admit_waiting(mut waiting, mut running, mut alloc, model, mut budget, capacity, cfg.max_num_seqs.to_u64())
+    let sent = match cfg.mode {
+        .Parallel => {
+            let budget = cfg.max_num_batched_tokens.to_u64()
+            schedule_running(mut running, mut waiting, mut alloc, model, mut budget, capacity, pending.is_some(), cfg)
+            admit_waiting(mut waiting, mut running, mut alloc, model, mut budget, capacity, cfg.max_num_seqs.to_u64())
+        }
+        .Solo => schedule_solo(mut solo, mut waiting, mut running, mut alloc, model, capacity, pending.is_some(), cfg)
+    }
     build_batch(mut running, alloc.block_size, mut batch)
 
     let submit_error: Option<str> = .None
@@ -546,6 +583,12 @@ pub fn run_engine_actor(
     move cmd_rx: std.sync.Channel<EngineRequest>,
     cfg: EngineConfig,
 ) needs { core.ModelRunner, EngineNotifier } {
+    defer core.LoadedModel.close(move model)
+    defer std.sync.Channel.close_drain(move cmd_rx, { move req => EngineRequest.drop_unused(move req) })
+    if cfg.max_num_seqs == 0u32 || cfg.max_num_batched_tokens == 0u32 {
+        return
+    }
+
     let alloc = kv.BlockAllocator.new(model.num_kv_blocks, model.block_size, cfg.prefix_caching && model.meta.can_reuse_prefix())
     let waiting = Vec.new_linear<SeqState>()
     let running = Vec.new_linear<SeqState>()
@@ -553,9 +596,7 @@ pub fn run_engine_actor(
     let out_tokens: Vec<u32> = []
     let next_seq_id = 1u64
     let pending: Option<core.StepTicket> = .None
-
-    defer core.LoadedModel.close(move model)
-    defer std.sync.Channel.close_drain(move cmd_rx, { move req => EngineRequest.drop_unused(move req) })
+    let solo = SoloState {}
 
     while true {
         let need_block = waiting.is_empty() && running.is_empty() && pending.is_none()
@@ -563,7 +604,7 @@ pub fn run_engine_actor(
         if !keep_going && need_block {
             break
         }
-        let woke = step_once(model, mut alloc, cfg, mut waiting, mut running, mut batch, mut out_tokens, mut pending)
+        let woke = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out_tokens, mut pending)
         if woke {
             EngineNotifier.wake()
         } else if pending.is_none() && !running.is_empty() {

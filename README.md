@@ -29,6 +29,12 @@ build/perfuse-cli --model "$MODEL" --prompt "法国的首都是哪里？" --max-
 build/perfuse-server --model "$MODEL" --port 8000
 ```
 
+### 调度模式
+
+默认的 `--mode solo` 优先推进第一条请求，第二条可同时运行，后续请求依次排队。指定 `--max-num-seqs 1` 可限制为单路。若希望同时处理更多请求，使用 `--mode parallel`，默认最多 16 路连续批处理，可通过 `--max-num-seqs` 调整。两种模式都用 `--max-queue` 限制在途请求总数，默认 64，超过上限返回 HTTP 429。
+
+### 请求示例
+
 服务默认只监听本机。用 `--model-id` 覆盖自动选择的模型名。以下示例使用 35B 的默认名称。
 
 ```sh
