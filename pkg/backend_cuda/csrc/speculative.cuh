@@ -75,7 +75,12 @@ __global__ void prepare(Tree* tree, StepMetadata real, StepMetadata check, int s
     check.slots[i] = scratch+i;
     check.indices[i] = i;
     check.sampling[i] = {};
-    for (int j = i; j >= 0; j = tree->parent[j]) path.slots[--count] = scratch+j;
+    uint32_t mask = 0;
+    for (int j = i; j >= 0; j = tree->parent[j]) {
+        mask |= 1u << j;
+        path.slots[--count] = scratch+j;
+    }
+    path.mask = mask;
 }
 
 // Follow the target argmax. The first disagreement is itself a valid next

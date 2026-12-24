@@ -2415,7 +2415,14 @@ struct Qwen3CudaState {
         check_cuda(cudaGetLastError(), "fused_qkv_norm_rope_cache_kernel");
 
         dim3 attn_grid(T, NH);
-        if (paths) {
+        if (paths && partitions > 1) {
+            auto* partials = attn_partials.as<attention::Partial>();
+            attention::verify<<<dim3(NH, partitions), 32, 0, stream>>>(
+                q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
+                meta.contexts, meta.tables, partials, NKV, paths);
+            attention::merge<Scalar, true><<<dim3(NH, T), 128, 0, stream>>>(
+                partials, meta.contexts, attn_out_buf.as<Scalar>(), partitions);
+        } else if (paths) {
             paged_attention_d128_kernel<Scalar, false, true><<<attn_grid, 128, 0, stream>>>(
                 q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
                 meta.starts, meta.contexts, meta.tables, attn_out_buf.as<Scalar>(),
@@ -2791,8 +2798,9 @@ struct Qwen3CudaState {
     cudaGraphExec_t speculative_graph(int pages) {
 #if CUDART_VERSION >= 12080
         constexpr int n = speculative::nodes;
-        int partitions = eagle ? 1 : decode_partitions(1, pages);
-        int key = partitions > 1 ? -2 : -1;
+        int partitions = decode_partitions(1, pages);
+        int splits = partitions == 1 ? 1 : pages <= 48 ? 8 : 16;
+        int key = -splits;
         auto it = decode_graphs.find(key);
         if (it != decode_graphs.end()) return it->second.exec;
         // Warm GEMM plans before capturing either branch.
@@ -2834,8 +2842,8 @@ struct Qwen3CudaState {
                 else eagle->propose<__nv_bfloat16>(*this, tree, real, check);
             }
             speculative::prepare<<<1, 32, 0, stream>>>(tree, real, check, total_kv_slots, cfg.max_seq_len);
-            if (use_exl3) launch_general_forward<__half>(n, 1, graph_max_blocks, n, {nullptr, 0, images}, 1, true);
-            else launch_general_forward<__nv_bfloat16>(n, 1, graph_max_blocks, n, {nullptr, 0, images}, 1, true);
+            if (use_exl3) launch_general_forward<__half>(n, 1, graph_max_blocks, n, {nullptr, 0, images}, splits, true);
+            else launch_general_forward<__nv_bfloat16>(n, 1, graph_max_blocks, n, {nullptr, 0, images}, splits, true);
             speculative::accept<<<1, 1, 0, stream>>>(tree, check.tokens, relay);
         });
         speculative::capture(stream, entry.graph, [&] {
@@ -3026,7 +3034,7 @@ struct Qwen3CudaState {
 
         // Pre-capture both short and split decode graphs where applicable.
         if (decode_partitions(1, graph_max_blocks) > 1) {
-            attn_partials.ensure(size_t(32) * cfg.num_attention_heads * sizeof(attention::Partial));
+            attn_partials.ensure(size_t(draft ? speculative::nodes*16 : 32) * cfg.num_attention_heads * sizeof(attention::Partial));
         }
         check_cuda(cudaMemsetAsync(d_meta_packed.ptr, 0, d_meta_packed.bytes, stream), "zero meta_packed");
         check_cuda(cudaMemsetAsync(sample_hidden_buf.ptr, 0, sample_hidden_buf.bytes, stream), "zero sample_hidden");
@@ -3037,6 +3045,7 @@ struct Qwen3CudaState {
         }
         if (draft) {
             speculative_graph(1);
+            if (graph_max_blocks > 48) speculative_graph(48);
             speculative_graph(graph_max_blocks);
         }
         finalized = true;
