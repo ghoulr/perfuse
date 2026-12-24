@@ -56,7 +56,9 @@ __global__ void pcm16_to_float(const int16_t* src, float* dst, int n) {
 // attention caches and logits remain on the device, including between decode batches.
 struct Engine {
     static constexpr int prompt_len = 6;
+#if CUDART_VERSION < 12040
     static constexpr int batch = 8;
+#endif
     static constexpr int limit = dec_detail::kMaxSeq - prompt_len;
     Weights weights;
     Mel mel;
@@ -66,8 +68,10 @@ struct Engine {
     DeviceBuf pcm16, pcm, features, bridge, scratch, ids;
     PinnedBuf upload, download;
     int32_t eos = -1;
+#if CUDART_VERSION < 12040
     int submitted = 0;
     int checked = 0;
+#endif
     bool busy = false;
 
     ~Engine() {
@@ -98,9 +102,20 @@ struct Engine {
         eos = static_cast<int32_t>(end);
         check_cuda(cudaMemcpy(ids.ptr, prompt, n * sizeof(uint32_t), cudaMemcpyHostToDevice), "upload ASR prompt");
         check_cuda(cudaStreamSynchronize(nullptr), "finish ASR weight uploads");
-        check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create ASR stream");
+        cudaStream_t created = nullptr;
+        check_cuda(cudaStreamCreateWithFlags(&created, cudaStreamNonBlocking), "create ASR stream");
+        try {
+#if CUDART_VERSION >= 12040
+            decoder.ensure_graph(created, ids.as<int32_t>(), prompt_len);
+#endif
+        } catch (...) {
+            cudaStreamDestroy(created);
+            throw;
+        }
+        stream = created;
     }
 
+#if CUDART_VERSION < 12040
     void decode_batch() {
         int32_t* seq = ids.as<int32_t>();
         const int stop = std::min(checked + batch, limit);
@@ -113,6 +128,7 @@ struct Engine {
                    "download ASR tokens");
         submitted = stop;
     }
+#endif
 
     void submit(const uint8_t* audio, size_t bytes) {
         if (!stream || busy) throw std::runtime_error("ASR engine is not ready");
@@ -120,7 +136,9 @@ struct Engine {
             throw std::invalid_argument("invalid ASR PCM16 length");
         }
         busy = true;
+#if CUDART_VERSION < 12040
         checked = 0;
+#endif
         const int samples = static_cast<int>(bytes / sizeof(int16_t));
         const int frames = samples / Mel::kHopLength;
         std::memcpy(upload.ptr, audio, bytes);
@@ -130,10 +148,17 @@ struct Engine {
         mel.run(stream, pcm.as<float>(), samples, features.as<float>());
         encoder.run(stream, features.as<float>(), frames, bridge.as<float>(), workspace());
         decoder.prepare(stream, bridge.as<float>(), (frames + 7) / 8, workspace());
+#if CUDART_VERSION >= 12040
+        decoder.decode(stream, ids.as<int32_t>(), prompt_len, limit, eos);
+        check_cuda(cudaMemcpyAsync(download.ptr, ids.as<int32_t>() + prompt_len,
+                                   limit * sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
+                   "download ASR tokens");
+#else
         for (int pos = 0; pos < prompt_len - 1; ++pos) {
             decoder.step(stream, ids.as<int32_t>() + pos, pos, nullptr, workspace());
         }
         decode_batch();
+#endif
     }
 
     int poll(uint32_t* out, size_t capacity, uint32_t* count) {
@@ -142,6 +167,12 @@ struct Engine {
         if (status == cudaErrorNotReady) return 1;
         check_cuda(status, "run ASR");
         const auto* tokens = download.as<int32_t>();
+#if CUDART_VERSION >= 12040
+        int n = 0;
+        while (n < limit && tokens[n] != eos) ++n;
+        std::memcpy(out, tokens, n * sizeof(uint32_t));
+        *count = static_cast<uint32_t>(n);
+#else
         while (checked < submitted && tokens[checked] != eos) ++checked;
         if (checked == submitted && checked < limit) {
             decode_batch();
@@ -149,6 +180,7 @@ struct Engine {
         }
         std::memcpy(out, tokens, checked * sizeof(uint32_t));
         *count = static_cast<uint32_t>(checked);
+#endif
         busy = false;
         return 0;
     }
