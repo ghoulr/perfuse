@@ -45,10 +45,6 @@ struct Matrix {
     int outputs, rate2, codebook;
 };
 
-__device__ __forceinline__ uint32_t pack(fp16 a, fp16 b) {
-    return __half_as_ushort(a) | (uint32_t(__half_as_ushort(b)) << 16);
-}
-
 __device__ __forceinline__ fp16 decode(uint16_t index, int book) {
     if (book == 2) {
         // mul1 maps the unsigned byte sum into a centered half-precision value.
@@ -74,7 +70,7 @@ __device__ __forceinline__ void fragment(const uint32_t* tile, int lane, int rat
         uint64_t pair = (uint64_t(prev) << 32) | word;
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            b[i] = pack(decode(pair >> (28 - i*8), book), decode(pair >> (24 - i*8), book));
+            b[i] = pair_bits(decode(pair >> (28 - i*8), book), decode(pair >> (24 - i*8), book));
         }
     } else {
         #pragma unroll
@@ -83,7 +79,7 @@ __device__ __forceinline__ void fragment(const uint32_t* tile, int lane, int rat
             int hi = (end - 1) >> 5;
             int lo = hi ? hi - 1 : 4*rate - 1;
             uint32_t pair = __funnelshift_r(tile[hi], tile[lo], (-end) & 31);
-            b[i] = pack(decode(pair >> ((rate + 1)/2), book), decode(pair, book));
+            b[i] = pair_bits(decode(pair >> ((rate + 1)/2), book), decode(pair, book));
         }
     }
 }
@@ -115,15 +111,6 @@ __global__ void transform(const fp16* x, const fp16* scale, fp16* y, int width) 
     for (int j = 0; j < 4; ++j) y[i+j] = __float2half(v[j]);
 }
 
-__device__ __forceinline__ void mma(float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-                                    uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-
 template<int Rate, int Book, bool Single>
 __global__ void product(const fp16* x, const uint32_t* trellis, float* partial,
                         int rows, int inputs, int outputs, int rate, int book) {
@@ -141,8 +128,9 @@ __global__ void product(const fp16* x, const uint32_t* trellis, float* partial,
         fragment<Rate, Book>(tile, lane, rate, book, b);
         const auto* a0 = reinterpret_cast<const uint32_t*>(x + size_t(r0)*inputs + k*16 + col);
         const auto* a1 = reinterpret_cast<const uint32_t*>(x + size_t(r1)*inputs + k*16 + col);
-        mma(sum[0], a0[0], a1[0], a0[4], a1[4], b[0], b[1]);
-        mma(sum[1], a0[0], a1[0], a0[4], a1[4], b[2], b[3]);
+        uint32_t a[4] = {a0[0], a1[0], a0[4], a1[4]};
+        mma_m16n8k16<fp16>(sum[0], a, b[0], b[1]);
+        mma_m16n8k16<fp16>(sum[1], a, b[2], b[3]);
     }
     #pragma unroll
     for (int r = 0; r < (Single ? 1 : 2); ++r) {

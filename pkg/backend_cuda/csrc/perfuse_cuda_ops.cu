@@ -207,17 +207,30 @@ __device__ __forceinline__ float half_warp_reduce_sum(float v, unsigned mask) {
     return v;
 }
 
-__device__ __forceinline__ void mma_m16n8k16_bf16(
-    float& d0, float& d1, float& d2, float& d3,
-    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-    uint32_t b0, uint32_t b1
-) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
-    );
+template<class T>
+__device__ __forceinline__ uint32_t pair_bits(T a, T b) {
+    if constexpr (std::is_same_v<T, __half>) {
+        return __half_as_ushort(a) | (uint32_t(__half_as_ushort(b)) << 16);
+    } else {
+        return __bfloat16_as_ushort(a) | (uint32_t(__bfloat16_as_ushort(b)) << 16);
+    }
+}
+
+template<class T>
+__device__ __forceinline__ void mma_m16n8k16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+    if constexpr (std::is_same_v<T, __half>) {
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    } else {
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    }
 }
 
 struct alignas(16) Bf16x8 {
@@ -1671,6 +1684,7 @@ __global__ void fp8_w8a16_generic_gemm_kernel(
 
 #include "exl3.cuh"
 #include "linear.cuh"
+#include "attention.cuh"
 #include "vision.cuh"
 
 struct DecodeGraphEntry {
@@ -2647,7 +2661,13 @@ struct Qwen3CudaState {
             check_cuda(cudaGetLastError(), "fused_qkv_norm_rope_cache_kernel");
 
             dim3 attn_grid(T, NH);
-            if (D == 128) {
+            if (D == 128 && block_size == 16 && T >= 32 && T / num_seqs >= 4) {
+                int tiles = (size_t(T) + size_t(num_seqs)*15) / 16;
+                attention::prefill<<<dim3(tiles, NH), 32, 0, stream>>>(
+                    q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
+                    meta.starts, meta.contexts, meta.tables, attn_out_buf.as<Scalar>(),
+                    num_seqs, NKV, max_blocks_stride);
+            } else if (D == 128) {
                 paged_attention_d128_kernel<<<attn_grid, 128, 0, stream>>>(
                     q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
                     meta.starts, meta.contexts, meta.tables,

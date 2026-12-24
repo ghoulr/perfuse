@@ -178,98 +178,10 @@ __global__ void axial_rope(bf16* qkv, int cols, int hidden) {
     }
 }
 
-__device__ __forceinline__ uint32_t pair_bits(bf16 a, bf16 b) {
-    return __bfloat16_as_ushort(a) | (uint32_t(__bfloat16_as_ushort(b)) << 16);
-}
-
-// One warp owns 16 queries of a 64-dimensional head. The online softmax
-// consumes a 16-key tile at a time, with no quadratic buffer or host tile loop.
 __global__ void attention(const bf16* qkv, bf16* out, int n, int hidden) {
-    const int row = threadIdx.x / 4;
-    const int col = (threadIdx.x % 4) * 2;
-    const int base = blockIdx.x * 16;
-    const int stride = 3 * hidden;
-    qkv += blockIdx.y * 64;
-    out += blockIdx.y * 64;
-    uint32_t q[4][4];
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            int t = min(n - 1, base + row + (r % 2) * 8);
-            q[k][r] = *reinterpret_cast<const uint32_t*>(qkv + t*stride + k*16 + col + (r/2)*8);
-        }
-    }
-    float maxima[2] = {-INFINITY, -INFINITY}, sums[2] = {};
-    float acc[8][4] = {};
-    for (int tile = 0; tile < n; tile += 16) {
-        float z[2][4] = {};
-        #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            int t = min(n - 1, tile + row + h*8);
-            const bf16* key = qkv + t*stride + hidden + col;
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const uint32_t* b = reinterpret_cast<const uint32_t*>(key + k*16);
-                mma_m16n8k16_bf16(z[h][0], z[h][1], z[h][2], z[h][3],
-                                  q[k][0], q[k][1], q[k][2], q[k][3], b[0], b[4]);
-            }
-        }
-        uint32_t p[4];
-        #pragma unroll
-        for (int r = 0; r < 2; ++r) {
-            float maximum = maxima[r];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float& a = z[j/2][r*2 + j%2];
-                a = tile + col + (j/2)*8 + j%2 < n ? a * 0.125f : -INFINITY;
-                maximum = fmaxf(maximum, a);
-            }
-            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, 1));
-            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, 2));
-            float factor = __expf(maxima[r] - maximum);
-            maxima[r] = maximum;
-            float sum = 0;
-            #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                float a = __expf(z[h][r*2] - maximum);
-                float b = __expf(z[h][r*2+1] - maximum);
-                sum += a+b;
-                p[2*h+r] = pair_bits(__float2bfloat16(a), __float2bfloat16(b));
-            }
-            sum += __shfl_xor_sync(0xffffffff, sum, 1);
-            sum += __shfl_xor_sync(0xffffffff, sum, 2);
-            sums[r] = factor * sums[r] + sum;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                acc[k][r*2] *= factor;
-                acc[k][r*2+1] *= factor;
-            }
-        }
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const bf16* v = qkv + hidden*2 + 8*k + row;
-            uint32_t b[2];
-            #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                int t = tile + col + 8*h;
-                b[h] = t + 1 < n ? pair_bits(v[t*stride], v[(t+1)*stride]) : 0;
-            }
-            mma_m16n8k16_bf16(acc[k][0], acc[k][1], acc[k][2], acc[k][3],
-                              p[0], p[1], p[2], p[3], b[0], b[1]);
-        }
-    }
-    #pragma unroll
-    for (int r = 0; r < 2; ++r) {
-        int t = base + row + r*8;
-        if (t >= n) continue;
-        float inv = 1.f / sums[r];
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            auto* dst = reinterpret_cast<__nv_bfloat162*>(out + t*hidden + 8*k + col);
-            *dst = __floats2bfloat162_rn(acc[k][r*2] * inv, acc[k][r*2+1] * inv);
-        }
-    }
+    qkv += blockIdx.y*64;
+    attention::tile<64>(qkv, qkv+hidden, qkv+hidden*2, out+blockIdx.y*64,
+                        blockIdx.x*16, n, n, n, hidden*3, hidden);
 }
 
 struct Affine {
