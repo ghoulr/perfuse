@@ -1,0 +1,461 @@
+namespace asr
+
+priv const POLL_SLICE_NS: u64 = 100_000_000u64
+priv const RECV_CHUNK_BYTES: u64 = 16_384u64
+priv const MAX_INTERIM_HEADS: u8 = 8u8
+
+priv struct LoopbackReply {
+    status: u16
+    content_type: str
+    body: Vec<u8>
+}
+
+priv fn remaining_ns(deadline_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { 0u64 } else { deadline_ns - now }
+}
+
+priv fn wait_fd(
+    mut poll: std.sys.Poller,
+    fd: std.os.Fd,
+    interest: std.sys.Interest,
+    deadline_ns: u64,
+    port: u16,
+) needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    try {
+        std.sys.Poll.modify_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1u64 }, interest)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Unavailable { msg: "ASR backend 127.0.0.1:${port} poll failed" }
+    }
+    while true {
+        if std.tasks.scope_cancelled() {
+            fail Error.Unavailable { msg: "ASR request cancelled" }
+        }
+        let rem = remaining_ns(deadline_ns)
+        if rem == 0u64 {
+            fail Error.Timeout { msg: "ASR backend 127.0.0.1:${port} timed out" }
+        }
+        let slice = std.num.min(rem, POLL_SLICE_NS)
+        let n = try {
+            std.sys.Poll.wait(mut poll, mut events, Option<u64>.Some(slice))?
+        } catch {
+            std.sys.IoError { .. } => fail Error.Unavailable { msg: "ASR backend 127.0.0.1:${port} poll wait failed" }
+        }
+        if n > 0u64 {
+            return
+        }
+    }
+}
+
+priv fn find_crlfcrlf(buf: [u8], from: u64) -> Option<u64> {
+    let n = buf.len()
+    if n < 4u64 || from > n - 4u64 {
+        return .None
+    }
+    let i = from
+    let limit = n - 4u64
+    while i <= limit {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parses and consumes any complete interim `1xx` heads from `rx` (rejecting `101`),
+/// returning `.Some(head)` once a final `>= 200` response head is present.
+priv fn try_parse_final_head(
+    mut rx: std.bytes.Bytes,
+    mut scan_from: u64,
+    mut interim_count: u8,
+    port: u16,
+) -> Option<http.ReplyHeadSpan> fails { Error } {
+    while true {
+        let .Some(head_end) = find_crlfcrlf(rx.view_of(), scan_from) else {
+            if rx.len() > http.MAX_REPLY_HEAD + 2u64 {
+                fail Error.Unavailable { msg: "ASR backend 127.0.0.1:${port} sent oversized response headers" }
+            }
+            scan_from = if rx.len() >= 3u64 { rx.len() - 3u64 } else { 0u64 }
+            return .None
+        }
+        let sp = try {
+            http.parse_reply_head_span(rx.view_of()[0u64..head_end], false)?
+        } catch {
+            http.BadReply { .. } => fail Error.Unavailable { msg: "ASR backend 127.0.0.1:${port} returned a malformed HTTP response" }
+        }
+        if sp.status == 101u16 {
+            fail Error.Unavailable { msg: "ASR backend 127.0.0.1:${port} returned unexpected 101 Switching Protocols" }
+        }
+        if sp.status >= 100u16 && sp.status < 200u16 {
+            if interim_count >= MAX_INTERIM_HEADS {
+                fail Error.Unavailable { msg: "ASR backend 127.0.0.1:${port} sent too many interim responses" }
+            }
+            interim_count += 1u8
+            rx.consume(sp.body_start)
+            scan_from = 0u64
+            continue
+        }
+        return .Some(sp)
+    }
+    .None
+}
+
+/// Dials `127.0.0.1:<port>` using non-blocking `connect_start` + poll so shutdown cancellation
+/// interrupts even stalled connects within `POLL_SLICE_NS`.
+priv fn connect_cancellable(
+    mut poll: std.sys.Poller,
+    port: u16,
+    connect_deadline_ns: u64,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if std.tasks.scope_cancelled() {
+        fail Error.Unavailable { msg: "ASR request cancelled" }
+    }
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    let started = try {
+        std.sys.Net.connect_start(addr)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Unavailable { msg: "ASR backend 127.0.0.1:${port} unavailable" }
+    }
+    let rw_interest = std.sys.Interest.of(std.sys.InterestFlag.Writable).with(std.sys.InterestFlag.Readable)
+    match move started {
+        std.os.TcpConnectStart.Connected { fd } => {
+            let reg_ok = try {
+                std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1u64 }, rw_interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !reg_ok {
+                std.sys.Net.close_quiet(move fd)
+                fail Error.Unavailable { msg: "ASR backend 127.0.0.1:${port} poller register failed" }
+            }
+            move fd
+        }
+        std.os.TcpConnectStart.InProgress { fd } => {
+            let err_opt: Option<Error> = try {
+                try {
+                    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Writable))?
+                } catch {
+                    std.sys.IoError { .. } => fail Error.Unavailable { msg: "ASR backend 127.0.0.1:${port} poller register failed" }
+                }
+                wait_fd(mut poll, fd, std.sys.Interest.of(std.sys.InterestFlag.Writable), connect_deadline_ns, port)?
+                try {
+                    std.sys.Net.connect_finish(fd)?
+                } catch {
+                    std.sys.IoError { kind, .. } => match kind {
+                        std.sys.IoKind.TimedOut => fail Error.Timeout { msg: "ASR backend 127.0.0.1:${port} connect timed out" }
+                        _ => fail Error.Unavailable { msg: "ASR backend 127.0.0.1:${port} unavailable" }
+                    }
+                }
+                Option<Error>.None
+            } catch {
+                e => Option<Error>.Some(e)
+            }
+            if err_opt is .Some(err) {
+                std.sys.Net.close_quiet(move fd)
+                fail err
+            }
+            move fd
+        }
+    }
+}
+
+/// Sends `data` to `fd`, watching for readable events so an early final upstream error (such as 413)
+/// stops the upload while interim `100`/`103` responses are consumed without aborting the upload.
+priv fn send_all_or_early_reply(
+    mut poll: std.sys.Poller,
+    fd: std.os.Fd,
+    data: std.bytes.Bytes,
+    mut rx: std.bytes.Bytes,
+    mut scan_from: u64,
+    mut interim_count: u8,
+    deadline_ns: u64,
+    port: u16,
+) -> Option<http.ReplyHeadSpan> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let rw_interest = std.sys.Interest.of(std.sys.InterestFlag.Writable).with(std.sys.InterestFlag.Readable)
+    let off = 0u64
+    while off < data.len() {
+        if std.tasks.scope_cancelled() {
+            fail Error.Unavailable { msg: "ASR request cancelled" }
+        }
+        if remaining_ns(deadline_ns) == 0u64 {
+            fail Error.Timeout { msg: "ASR backend 127.0.0.1:${port} timed out while sending request" }
+        }
+        let sent: Option<u64> = try {
+            Option<u64>.Some(std.sys.Net.send_from(fd, data, off)?)
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                std.sys.IoKind.WouldBlock => Option<u64>.None
+                std.sys.IoKind.TimedOut => fail Error.Timeout { msg: "ASR backend 127.0.0.1:${port} timed out while sending request" }
+                // Peer may have written an early error response (e.g. 413) before closing;
+                // fall through to the response reader so any buffered reply is preserved.
+                _ => return .None
+            }
+        }
+        match sent {
+            .Some(0u64) => return .None
+            .Some(n) => off += n
+            .None => {
+                wait_fd(mut poll, fd, rw_interest, deadline_ns, port)?
+                let early: Option<u64> = try {
+                    Option<u64>.Some(std.sys.Net.recv_upto(fd, mut rx, RECV_CHUNK_BYTES)?)
+                } catch {
+                    std.sys.IoError { kind, .. } => match kind {
+                        std.sys.IoKind.WouldBlock => Option<u64>.None
+                        _ => return .None
+                    }
+                }
+                match early {
+                    .Some(0u64) => return .None
+                    .Some(_) => {
+                        // Consume interim 100/103 heads and keep uploading; stop only on a final >=200 head.
+                        if try_parse_final_head(mut rx, mut scan_from, mut interim_count, port)? is .Some(sp) {
+                            return .Some(sp)
+                        }
+                    }
+                    .None => ()
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn infer_content_type(header_ct: Option<str>, body: [u8]) -> str {
+    if header_ct is .Some(ct) && !ct.is_empty() {
+        return ct.clone()
+    }
+    let i = 0u64
+    while i < body.len() && (body[i] == 32u8 || body[i] == 9u8 || body[i] == 10u8 || body[i] == 13u8) {
+        i += 1u64
+    }
+    if i < body.len() && (body[i] == 123u8 || body[i] == 91u8) {
+        "application/json"
+    } else {
+        "text/plain; charset=utf-8"
+    }
+}
+
+priv fn loopback_request(
+    port: u16,
+    method: http.Method,
+    target: str,
+    headers: str,
+    body: [u8],
+    connect_ms: u64,
+    total_ms: u64,
+    max_response_bytes: u64,
+) -> LoopbackReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if port == 0u16 {
+        fail Error.Unavailable { msg: "ASR backend is not configured" }
+    }
+    let eff_total_ms = if total_ms == 0u64 { 30_000u64 } else { total_ms }
+    let eff_conn_ms = if connect_ms == 0u64 { eff_total_ms } else { std.num.min(connect_ms, eff_total_ms) }
+    let eff_max_resp = if max_response_bytes == 0u64 { DEFAULT_MAX_RESPONSE_BYTES } else { max_response_bytes }
+
+    let url = try {
+        http.parse_url("http://127.0.0.1:${port}${target}")?
+    } catch {
+        http.BadUrl { .. } => fail Error.BadRequest { msg: "invalid ASR request target" }
+    }
+    let req_head = try {
+        http.format_request_head(method, url, "*/*", headers, body.len(), false)?
+    } catch {
+        http.BadUrl { .. } => fail Error.BadRequest { msg: "invalid ASR request headers" }
+    }
+
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(eff_total_ms, 1_000_000u64))
+    let conn_deadline_ns = std.num.min(
+        deadline_ns,
+        std.u64.saturating_add(start_ns, std.u64.saturating_mul(eff_conn_ms, 1_000_000u64)),
+    )
+
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Unavailable { msg: "ASR backend 127.0.0.1:${port} poller open failed" }
+    }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+
+    let fd = connect_cancellable(mut poll, port, conn_deadline_ns)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let rx = std.bytes.Bytes.new()
+    let scan_from = 0u64
+    let interim_count = 0u8
+    let tx = std.bytes.Bytes.with_capacity(req_head.len() + body.len())
+    tx.push_str(req_head)
+    if !body.is_empty() {
+        tx.push_bytes(body)
+    }
+    let head_opt = send_all_or_early_reply(mut poll, fd, tx, mut rx, mut scan_from, mut interim_count, deadline_ns, port)?
+
+    let chunked = http.ChunkedDecoder.new()
+    let chunked_fed = 0u64
+    let chunked_out = std.bytes.Bytes.new()
+    let eof = false
+
+    while !eof {
+        if head_opt is .None {
+            head_opt = try_parse_final_head(mut rx, mut scan_from, mut interim_count, port)?
+        }
+
+        // Check whether framed response is complete or exceeds eff_max_resp.
+        if head_opt is .Some(sp) {
+            match sp.framing {
+                http.BodyFraming.Empty => break
+                http.BodyFraming.Sized { len } => {
+                    if len > eff_max_resp {
+                        fail Error.Unavailable { msg: "ASR backend 127.0.0.1:${port} response exceeded size limit" }
+                    }
+                    if rx.len() >= sp.body_start && rx.len() - sp.body_start >= len {
+                        break
+                    }
+                }
+                http.BodyFraming.Chunked => {
+                    let start = sp.body_start + chunked_fed
+                    if rx.len() > start {
+                        let used = try {
+                            chunked.feed_bounded(rx.view_of()[start..rx.len()], mut chunked_out, eff_max_resp)?
+                        } catch {
+                            http.BadReply { .. } => fail Error.Unavailable { msg: "ASR backend 127.0.0.1:${port} sent invalid chunked body" }
+                            http.BodyTooLarge { .. } => fail Error.Unavailable { msg: "ASR backend 127.0.0.1:${port} response exceeded size limit" }
+                        }
+                        chunked_fed += used
+                    }
+                    if chunked.is_done() {
+                        break
+                    }
+                    if rx.len() > sp.body_start && rx.len() - sp.body_start > eff_max_resp + http.MAX_REPLY_HEAD {
+                        fail Error.Unavailable { msg: "ASR backend 127.0.0.1:${port} response exceeded size limit" }
+                    }
+                }
+                http.BodyFraming.UntilClose => {
+                    if rx.len() > sp.body_start && rx.len() - sp.body_start > eff_max_resp {
+                        fail Error.Unavailable { msg: "ASR backend 127.0.0.1:${port} response exceeded size limit" }
+                    }
+                }
+            }
+        }
+
+        if std.tasks.scope_cancelled() {
+            fail Error.Unavailable { msg: "ASR request cancelled" }
+        }
+        if remaining_ns(deadline_ns) == 0u64 {
+            fail Error.Timeout { msg: "ASR backend 127.0.0.1:${port} timed out waiting for response" }
+        }
+        let recvd: Option<u64> = try {
+            Option<u64>.Some(std.sys.Net.recv_upto(fd, mut rx, RECV_CHUNK_BYTES)?)
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                std.sys.IoKind.WouldBlock => Option<u64>.None
+                std.sys.IoKind.TimedOut => fail Error.Timeout { msg: "ASR backend 127.0.0.1:${port} timed out waiting for response" }
+                _ => fail Error.Unavailable { msg: "ASR backend 127.0.0.1:${port} connection reset" }
+            }
+        }
+        match recvd {
+            .Some(0u64) => eof = true
+            .Some(_) => ()
+            .None => wait_fd(mut poll, fd, std.sys.Interest.of(std.sys.InterestFlag.Readable), deadline_ns, port)?
+        }
+    }
+
+    let reply = try {
+        http.parse_reply_bounded(rx.view_of(), false, eff_max_resp)?
+    } catch {
+        http.BadReply { .. } => fail Error.Unavailable { msg: "ASR backend 127.0.0.1:${port} returned an incomplete HTTP response" }
+        http.BodyTooLarge { .. } => fail Error.Unavailable { msg: "ASR backend 127.0.0.1:${port} response exceeded size limit" }
+    }
+    let ct_opt: Option<str> = (try http.reply_header(reply, "content-type")).ok()
+    let ct = infer_content_type(ct_opt, reply.body.view_of())
+    let http.Reply { status, body: resp_body, .. } = move reply
+    LoopbackReply { status, content_type: ct, body: move resp_body }
+}
+
+priv fn probe_get(cfg: Config, path: str) -> Option<LoopbackReply>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll }
+{
+    let probe_ms = if cfg.probe_timeout_ms == 0u64 { 3_000u64 } else { cfg.probe_timeout_ms }
+    let conn_ms = if cfg.connect_timeout_ms == 0u64 { probe_ms } else { std.num.min(cfg.connect_timeout_ms, probe_ms) }
+    (try loopback_request(cfg.port, http.Method.Get, path, "", b"", conn_ms, probe_ms, 1048576u64)).ok()
+}
+
+priv fn config_snapshot(s: std.sync.Shared<Config>) -> Config {
+    std.sync.Shared.with<Config, Config>(s, { c => Config {
+        port: c.port,
+        model_id: c.effective_model_id(),
+        connect_timeout_ms: c.connect_timeout_ms,
+        probe_timeout_ms: c.probe_timeout_ms,
+        transcribe_timeout_ms: c.transcribe_timeout_ms,
+        max_response_bytes: c.max_response_bytes,
+    } })
+}
+
+/// Phase-1 ASR backend talking to a standalone CrispASR process over loopback HTTP (`127.0.0.1:<port>`).
+/// Takes `std.sync.Shared<Config>` so the layer is `Shareable` across `http.WorkerPool` worker threads.
+pub layer CrispAsrLoopback(shared_cfg: std.sync.Shared<Config>): Backend needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    fn backend_name() -> str {
+        "crispasr"
+    }
+
+    fn health() -> Health {
+        let snap = config_snapshot(shared_cfg)
+        let ok = match probe_get(snap, "/health") {
+            .Some(resp) => resp.status == 200u16
+            .None => false
+        }
+        Health { ok, backend: "crispasr" }
+    }
+
+    fn models() -> Vec<ModelInfo> {
+        let snap = config_snapshot(shared_cfg)
+        let health_ok = match probe_get(snap, "/health") {
+            .Some(resp) => resp.status == 200u16
+            .None => false
+        }
+        // Phase-1 CrispASR serves a single configured logical model ID; normalize unconditionally
+        // from `/health` so advertised IDs match `transcribe` validation and never expose host paths.
+        if health_ok {
+            return [ModelInfo { id: snap.effective_model_id(), owned_by: "crispasr" }]
+        }
+        []
+    }
+
+    fn transcribe(content_type: str, query: str, body: [u8]) -> TranscriptionReply fails { Error } {
+        let snap = config_snapshot(shared_cfg)
+        if snap.port == 0u16 {
+            fail Error.Unavailable { msg: "ASR backend is not configured" }
+        }
+        let summary = parse_multipart(content_type, body)?
+        let expected_model = snap.effective_model_id()
+        if !summary.model.is_empty() && summary.model != expected_model {
+            fail Error.NotFound {
+                msg: "model '${summary.model}' not found; loaded ASR model is '${expected_model}'",
+            }
+        }
+        let target = if query.is_empty() {
+            "/v1/audio/transcriptions"
+        } else {
+            "/v1/audio/transcriptions?${query}"
+        }
+        let hdrs = "Content-Type: ${content_type}\r\n"
+        let reply = loopback_request(
+            snap.port,
+            http.Method.Post,
+            target,
+            hdrs,
+            body,
+            snap.connect_timeout_ms,
+            snap.transcribe_timeout_ms,
+            snap.max_response_bytes,
+        )?
+        TranscriptionReply {
+            status: reply.status,
+            content_type: reply.content_type,
+            body: move reply.body,
+        }
+    }
+}

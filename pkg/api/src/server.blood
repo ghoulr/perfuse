@@ -5,10 +5,16 @@ pub struct ServerOptions {
     pub host_any: bool = false
     pub port: u16 = 8000u16
     pub model_id: str = "qwen3-0.6b"
+    pub asr_port: u16 = 0u16
+    pub asr_model_id: str = asr.DEFAULT_MODEL_ID
     pub max_queue: u64 = 64u64
     pub drain_ms: u64 = 5000u64
     pub engine_cfg: engine.EngineConfig = engine.EngineConfig {}
 }
+
+priv const ASR_WORKER_MAX_IN_FLIGHT: u64 = 16u64
+priv const ASR_WORKER_MAX_THREADS: u64 = 4u64
+priv const ASR_MAX_CONCURRENT_TRANSCRIBES: u64 = 2u64
 
 priv layer HttpNotifier(handle: http.ServerHandle): engine.EngineNotifier {
     fn wake() {
@@ -94,6 +100,72 @@ priv fn error_reply(err: Error) -> http.Response {
         .NotFound { msg } => json_reply(404u16, encode_error_json(msg, "invalid_request_error", "not_found"))
         .TooManyRequests { msg } => json_reply(429u16, encode_error_json(msg, "rate_limit_error", "queue_full"))
         .Internal { msg } => json_reply(500u16, encode_error_json(msg, "server_error", "internal_error"))
+        .BadGateway { msg } => json_reply(502u16, encode_error_json(msg, "upstream_error", "asr_unavailable"))
+        .GatewayTimeout { msg } => json_reply(504u16, encode_error_json(msg, "upstream_error", "asr_timeout"))
+    }
+}
+
+priv fn asr_error_reply(err: asr.Error) -> http.Response {
+    match err {
+        asr.Error.BadRequest { msg } => json_reply(400u16, encode_error_json(msg, "invalid_request_error", "invalid_request"))
+        asr.Error.NotFound { msg } => json_reply(404u16, encode_error_json(msg, "invalid_request_error", "not_found"))
+        asr.Error.Unavailable { msg } => json_reply(502u16, encode_error_json(msg, "upstream_error", "asr_unavailable"))
+        asr.Error.Timeout { msg } => json_reply(504u16, encode_error_json(msg, "upstream_error", "asr_timeout"))
+    }
+}
+
+priv fn asr_reply_to_http(move reply: asr.TranscriptionReply) -> http.Response {
+    let asr.TranscriptionReply { status, content_type, body } = move reply
+    if body.is_empty() && (status < 200u16 || status >= 300u16) {
+        return json_reply(status, encode_error_json("ASR backend returned HTTP ${status}", "upstream_error", "asr_upstream_error"))
+    }
+    http.Response.bytes(status, move body).with_content_type(content_type)
+}
+
+priv layer AsrWorkerHandler(
+    shared_model_id: std.sync.Shared<str>,
+    model_created: u64,
+    transcribe_gate: http.OffloadGate,
+): http.WorkerHandler needs { asr.Backend } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        match meta.route_id {
+            1u32 => {
+                let health = asr.Backend.health()
+                http.Outcome.Reply(json_reply(200u16, encode_health_json(health.ok, health.backend)))
+            }
+            2u32 => {
+                let extra = asr.Backend.models()
+                let mid = std.sync.Shared.with<str, str>(shared_model_id, { s => s.clone() })
+                http.Outcome.Reply(json_reply(200u16, encode_models_list_json(mid, model_created, extra.view_of())))
+            }
+            8u32 => {
+                let permit_res: Result<http.OffloadPermit, http.Overloaded> = try {
+                    Result<http.OffloadPermit, http.Overloaded>.Ok(transcribe_gate.try_acquire()?)
+                } catch {
+                    ov => Result<http.OffloadPermit, http.Overloaded>.Err(ov)
+                }
+                let permit = match move permit_res {
+                    .Ok(p) => move p
+                    .Err(_) => {
+                        let resp = json_reply(503u16, encode_error_json("ASR transcription queue is busy", "server_error", "asr_busy"))
+                        return http.Outcome.Reply(resp.with_header("Retry-After", "1"))
+                    }
+                }
+                defer permit.release()
+                let ct = req.header("Content-Type") ?? ""
+                let query = (try std.text.from_utf8_slice(req.query())).ok() ?? ""
+                let res: Result<asr.TranscriptionReply, asr.Error> = try {
+                    Result<asr.TranscriptionReply, asr.Error>.Ok(asr.Backend.transcribe(ct, query, req.body_bytes())?)
+                } catch {
+                    e => Result<asr.TranscriptionReply, asr.Error>.Err(e)
+                }
+                match move res {
+                    .Ok(reply) => http.Outcome.Reply(asr_reply_to_http(move reply))
+                    .Err(err) => http.Outcome.Reply(asr_error_reply(err))
+                }
+            }
+            _ => http.Outcome.Reply(error_reply(Error.NotFound { msg: "endpoint not found" }))
+        }
     }
 }
 
@@ -414,6 +486,7 @@ priv layer OpenAiExchange(
     image_dir: str,
     model_id: str,
     model_created: u64,
+    asr_enabled: bool,
     max_seq_len: u32,
     max_queue: u64,
     tok: tokenizer.Tokenizer,
@@ -422,8 +495,23 @@ priv layer OpenAiExchange(
 ): http.Exchange needs { std.sys.Clock, std.sys.Fs } {
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(http.Method.Get, "/health", 1u32)?
-        b.add(http.Method.Get, "/v1/models", 2u32)?
+        if asr_enabled {
+            b.add_with_plan(http.Method.Get, "/health", 1u32, http.BodyPlan.Worker {})?
+            b.add_with_plan(http.Method.Get, "/v1/models", 2u32, http.BodyPlan.Worker {})?
+            b.add(
+                http.Method.Post,
+                "/v1/audio/transcriptions",
+                8u32,
+                http.RoutePolicy {
+                    body_plan: http.BodyPlan.Worker { max_bytes: Option<u64>.Some(asr.DEFAULT_MAX_UPLOAD_BYTES) },
+                    max_body: Option<u64>.Some(asr.DEFAULT_MAX_UPLOAD_BYTES),
+                },
+            )?
+            b.add(http.Method.Options, "/v1/audio/transcriptions", 9u32)?
+        } else {
+            b.add(http.Method.Get, "/health", 1u32)?
+            b.add(http.Method.Get, "/v1/models", 2u32)?
+        }
         b.add(http.Method.Post, "/v1/chat/completions", 3u32)?
         b.add(http.Method.Post, "/v1/completions", 4u32)?
         b.add(http.Method.Options, "/v1/chat/completions", 5u32)?
@@ -518,7 +606,7 @@ priv layer OpenAiExchange(
                     }
                 }
             }
-            5u32 | 6u32 | 7u32 => http.Outcome.Reply(http.Response.status(204u16))
+            5u32 | 6u32 | 7u32 | 9u32 => http.Outcome.Reply(http.Response.status(204u16))
             _ => http.Outcome.Reply(error_reply(Error.NotFound { msg: "endpoint not found" }))
         }
     }
@@ -543,6 +631,98 @@ priv layer OpenAiExchange(
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
         remove_flight(flights, meta.request_id)
+    }
+}
+
+priv fn run_server_with_asr(
+    move worker_srv: http.BoundServer,
+    worker_sig: std.sys.SignalWatcher,
+    vl: bool,
+    image_token: Option<u32>,
+    dir: str,
+    model_id: str,
+    mid_ref: std.sync.Shared<str>,
+    model_created: u64,
+    asr_port: u16,
+    asr_mid: str,
+    effective_max_seq: u32,
+    max_queue: u64,
+    tok_copy: tokenizer.Tokenizer,
+    tx: std.sync.Sink<engine.EngineRequest>,
+    flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
+) -> Option<str> needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.tasks.Tasks,
+} {
+    let asr_cfg = asr.Config {
+        port: asr_port,
+        model_id: asr_mid.clone(),
+    }
+    let n_workers = std.num.min(ASR_WORKER_MAX_THREADS, http.WorkerPool.max_workers())
+    let pool_res: Result<http.WorkerPool, http.WorkerLimitExceeded> = try {
+        Result<http.WorkerPool, http.WorkerLimitExceeded>.Ok(http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions {
+                max_in_flight: ASR_WORKER_MAX_IN_FLIGHT,
+                retry_after_secs: Option<u64>.Some(1u64),
+            },
+            workers: n_workers,
+        })?)
+    } catch {
+        e => Result<http.WorkerPool, http.WorkerLimitExceeded>.Err(e)
+    }
+    match move pool_res {
+        .Err(_) => {
+            http.BoundServer.close(move worker_srv)
+            Option<str>.Some("failed to initialize ASR worker pool")
+        }
+        .Ok(pool) => {
+            defer pool.release()
+            let shared_asr_cfg = std.sync.Shared.new(asr_cfg)
+            defer std.sync.Shared.release(move shared_asr_cfg)
+            // Reserve at least one worker thread for /health and /v1/models probes when n_workers >= 2.
+            let max_transcribes = if n_workers > 1u64 {
+                std.num.min(ASR_MAX_CONCURRENT_TRANSCRIBES, n_workers - 1u64)
+            } else {
+                1u64
+            }
+            let transcribe_gate = http.OffloadGate.new(http.OffloadOptions {
+                max_in_flight: max_transcribes,
+                retry_after_secs: Option<u64>.Some(1u64),
+            })
+            defer transcribe_gate.release()
+            provide {
+                http.SseHub.None,
+                asr.CrispAsrLoopback(shared_asr_cfg),
+                AsrWorkerHandler(mid_ref, model_created, transcribe_gate),
+            } {
+                scope {
+                    let t_pool = fork { pool.run() }
+                    let run_err = provide {
+                        OpenAiExchange(vl, image_token, dir, model_id, model_created, true, effective_max_seq, max_queue, tok_copy, tx, flights),
+                        http.Ticker.None,
+                        http.WorkerLane.FromPool(pool),
+                        http.PipeLane.None,
+                    } {
+                        try {
+                            worker_srv.run_on_signals(worker_sig)?
+                            Option<str>.None
+                        } catch {
+                            std.sys.IoError { .. } => Option<str>.Some("http server I/O error")
+                            conflict => Option<str>.Some("route conflict: $conflict")
+                        }
+                    }
+                    pool.close()
+                    // Cancel the pool worker scope so in-flight ASR loopback waits exit promptly
+                    // after reactor drain instead of blocking until transcribe_timeout_ms.
+                    std.tasks.Task.cancel(move t_pool)
+                    run_err
+                }
+            }
+        }
     }
 }
 
@@ -590,7 +770,13 @@ pub fn serve_on_signals(
 
     let bound_port = srv.port()
     let host_str = if opts.host_any { "0.0.0.0" } else { "127.0.0.1" }
-    std.sys.Stdio.eprintln("perfuse-server: listening on http://${host_str}:${bound_port} (model=${opts.model_id}, max_seq_len=${model.meta.config.max_seq_len})")
+    let asr_port = opts.asr_port
+    let asr_model_id = if opts.asr_model_id.is_empty() { asr.DEFAULT_MODEL_ID } else { opts.asr_model_id.clone() }
+    if asr_port > 0u16 {
+        std.sys.Stdio.eprintln("perfuse-server: listening on http://${host_str}:${bound_port} (model=${opts.model_id}, max_seq_len=${model.meta.config.max_seq_len}, asr=crispasr@127.0.0.1:${asr_port}, asr_model=${asr_model_id})")
+    } else {
+        std.sys.Stdio.eprintln("perfuse-server: listening on http://${host_str}:${bound_port} (model=${opts.model_id}, max_seq_len=${model.meta.config.max_seq_len})")
+    }
 
     let kv_cap = model.num_kv_blocks.to_u64() * model.block_size.to_u64()
     let effective_max_seq = std.num.min(model.meta.config.max_seq_len.to_u64(), kv_cap).to_u32()
@@ -619,6 +805,8 @@ pub fn serve_on_signals(
 
     let model_id_shared = std.sync.Shared.new(opts.model_id.clone())
     defer std.sync.Shared.release(move model_id_shared)
+    let asr_model_shared = std.sync.Shared.new(asr_model_id)
+    defer std.sync.Shared.release(move asr_model_shared)
     let tok_shared = std.sync.Shared.new(tok.clone())
     defer std.sync.Shared.release(move tok_shared)
 
@@ -631,10 +819,13 @@ pub fn serve_on_signals(
             defer std.sync.Sink.release(move tx)
             let mid_ref = model_id_shared.share()
             defer std.sync.Shared.release(move mid_ref)
+            let asr_mid_ref = asr_model_shared.share()
+            defer std.sync.Shared.release(move asr_mid_ref)
             let tok_ref = tok_shared.share()
             defer std.sync.Shared.release(move tok_ref)
 
             let model_id = std.sync.Shared.with<str, str>(mid_ref, { s => s.clone() })
+            let asr_mid = std.sync.Shared.with<str, str>(asr_mid_ref, { s => s.clone() })
             let tok_copy = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(tok_ref, { t => t.clone() })
 
             let srv_res: Option<http.BoundServer> = try {
@@ -660,19 +851,39 @@ pub fn serve_on_signals(
                             let flights = flights_store_new()
                             defer flights_store_drop(move flights)
 
-                            provide {
-                                OpenAiExchange(vl, image_token, dir, model_id, model_created, effective_max_seq, max_queue, tok_copy, tx, flights),
-                                http.Ticker.None,
-                                http.SseHub.None,
-                                http.WorkerLane.None,
-                                http.PipeLane.None,
-                            } {
-                                try {
-                                    worker_srv.run_on_signals(worker_sig)?
-                                    Option<str>.None
-                                } catch {
-                                    std.sys.IoError { .. } => Option<str>.Some("http server I/O error")
-                                    conflict => Option<str>.Some("route conflict: $conflict")
+                            if asr_port > 0u16 {
+                                run_server_with_asr(
+                                    move worker_srv,
+                                    worker_sig,
+                                    vl,
+                                    image_token,
+                                    dir,
+                                    model_id,
+                                    mid_ref,
+                                    model_created,
+                                    asr_port,
+                                    asr_mid,
+                                    effective_max_seq,
+                                    max_queue,
+                                    tok_copy,
+                                    tx,
+                                    flights,
+                                )
+                            } else {
+                                provide {
+                                    OpenAiExchange(vl, image_token, dir, model_id, model_created, false, effective_max_seq, max_queue, tok_copy, tx, flights),
+                                    http.Ticker.None,
+                                    http.SseHub.None,
+                                    http.WorkerLane.None,
+                                    http.PipeLane.None,
+                                } {
+                                    try {
+                                        worker_srv.run_on_signals(worker_sig)?
+                                        Option<str>.None
+                                    } catch {
+                                        std.sys.IoError { .. } => Option<str>.Some("http server I/O error")
+                                        conflict => Option<str>.Some("route conflict: $conflict")
+                                    }
                                 }
                             }
                         }

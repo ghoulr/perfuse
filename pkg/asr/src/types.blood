@@ -1,0 +1,61 @@
+namespace asr
+
+/// Default maximum multipart upload size accepted for `/v1/audio/transcriptions` (64 MiB).
+pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 64u64 * 1048576u64
+
+/// Default ASR model ID advertised when normalizing CrispASR `/v1/models`.
+pub const DEFAULT_MODEL_ID: str = "cohere-transcribe-2.0"
+
+/// Default maximum response size read from the ASR backend (8 MiB).
+pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 8388608u64
+
+/// Runtime configuration for a loopback ASR backend.
+pub struct Config {
+    pub port: u16 = 0u16
+    pub model_id: str = DEFAULT_MODEL_ID
+    pub connect_timeout_ms: u64 = 5_000u64
+    pub probe_timeout_ms: u64 = 3_000u64
+    pub transcribe_timeout_ms: u64 = 120_000u64
+    pub max_response_bytes: u64 = DEFAULT_MAX_RESPONSE_BYTES
+}
+
+/// Returns `cfg.model_id`, falling back to `DEFAULT_MODEL_ID` when empty.
+pub fn Config.effective_model_id(cfg: Config) -> str {
+    if cfg.model_id.is_empty() { DEFAULT_MODEL_ID } else { cfg.model_id.clone() }
+}
+
+/// Readiness report returned by an `asr.Backend`.
+pub struct Health {
+    pub ok: bool
+    pub backend: str
+}
+
+/// Model descriptor returned by an `asr.Backend` for merging into `/v1/models`.
+pub struct ModelInfo {
+    pub id: str
+    pub owned_by: str
+}
+
+/// Raw HTTP-compatible transcription reply produced by an `asr.Backend`.
+/// Non-2xx upstream replies are carried here verbatim so the API layer preserves status and payload.
+pub struct TranscriptionReply {
+    pub status: u16
+    pub content_type: str
+    pub body: Vec<u8>
+}
+
+/// Errors produced before receiving an HTTP response from the ASR backend.
+pub enum Error {
+    BadRequest { msg: str }
+    NotFound { msg: str }
+    Unavailable { msg: str }
+    Timeout { msg: str }
+}
+
+/// Shareable ASR backend contract executed off the main HTTP/SSE reactor thread.
+pub shareable service Backend {
+    fn backend_name() -> str;
+    fn health() -> Health;
+    fn models() -> Vec<ModelInfo>;
+    fn transcribe(content_type: str, query: str, body: [u8]) -> TranscriptionReply fails { Error };
+}
