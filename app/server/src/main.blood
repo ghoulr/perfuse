@@ -1,5 +1,11 @@
 namespace server
 
+@derive(Copy, Eq)
+priv enum BackendKind {
+    Torch
+    Cuda
+}
+
 priv struct ServerArgs {
     model_dir: str
     model_id: str
@@ -11,6 +17,7 @@ priv struct ServerArgs {
     max_num_seqs: u32
     max_batched_tokens: u32
     use_cuda: bool
+    backend: BackendKind
 }
 
 priv fn parse_u64_flag(val: str, flag: str) -> u64 fails { core.EngineError } {
@@ -33,6 +40,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let max_num_seqs = 32u32
     let max_batched_tokens = 512u32
     let use_cuda = true
+    let backend_opt: Option<BackendKind> = .None
 
     let i = 0u64
     while i < args.len() {
@@ -91,6 +99,16 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
             }
             max_batched_tokens = v.to_u32()
             i = i + 2u64
+        } else if arg == "--backend" && i + 1u64 < args.len() {
+            let b = args[i + 1u64]
+            if b == "cuda" {
+                backend_opt = .Some(BackendKind.Cuda)
+            } else if b == "torch" {
+                backend_opt = .Some(BackendKind.Torch)
+            } else {
+                fail core.EngineError.InvalidConfig { msg: "unknown --backend (use cuda or torch): $b" }
+            }
+            i = i + 2u64
         } else if arg == "--cpu" {
             use_cuda = false
             i = i + 1u64
@@ -102,7 +120,62 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     if model_dir.is_empty() {
         fail core.EngineError.InvalidConfig { msg: "missing required --model <dir>" }
     }
-    ServerArgs { model_dir, model_id, host_any, port, max_seq_len, max_queue, num_kv_blocks, max_num_seqs, max_batched_tokens, use_cuda }
+    let backend = match backend_opt {
+        .Some(b) => {
+            if !use_cuda && b == .Cuda {
+                fail core.EngineError.InvalidConfig { msg: "--cpu cannot be combined with --backend cuda" }
+            }
+            b
+        }
+        .None => if use_cuda { BackendKind.Cuda } else { BackendKind.Torch }
+    }
+    ServerArgs { model_dir, model_id, host_any, port, max_seq_len, max_queue, num_kv_blocks, max_num_seqs, max_batched_tokens, use_cuda, backend }
+}
+
+priv fn run_server(
+    cfg: ServerArgs,
+    move signals: std.sys.SignalWatcher,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    core.ModelRunner,
+} fails { core.EngineError } {
+    let loaded = try {
+        let tok_path = std.path.join(cfg.model_dir, "tokenizer.json")
+        let t0 = std.perf.now_ns()
+        let tok = tokenizer.Tokenizer.from_file(tok_path)?
+        let tok_ms = (std.perf.now_ns() - t0) / 1000000u64
+
+        let t1 = std.perf.now_ns()
+        let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda, cfg.num_kv_blocks, 16u32)?
+        let model_ms = (std.perf.now_ns() - t1) / 1000000u64
+        let bname = if cfg.backend == .Cuda { "cuda" } else { "torch" }
+
+        std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=$bname, cuda=${cfg.use_cuda}, kv_blocks=${cfg.num_kv_blocks}x16)")
+        (move model, tok)
+    } catch {
+        e => {
+            std.sys.Signals.close(move signals) ?? ()
+            fail e
+        }
+    }
+    let (model, tok) = move loaded
+    api.serve_on_signals(move model, tok, move signals, api.ServerOptions {
+        host_any: cfg.host_any,
+        port: cfg.port,
+        model_id: cfg.model_id.clone(),
+        max_queue: cfg.max_queue,
+        drain_ms: 5000u64,
+        engine_cfg: engine.EngineConfig {
+            max_num_seqs: cfg.max_num_seqs,
+            max_num_batched_tokens: cfg.max_batched_tokens,
+        },
+    })?
 }
 
 pub fn main() -> u8 {
@@ -110,43 +183,18 @@ pub fn main() -> u8 {
         try {
             let cfg = parse_args(std.os.args())?
 
-            // Mask SIGINT/SIGTERM on the main thread before PoolTasks or LibTorch spawn worker threads.
+            // Mask SIGINT/SIGTERM on the main thread before PoolTasks or GPU runtimes spawn worker threads.
             let signals = try {
                 std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
             } catch {
                 std.sys.IoError { .. } => fail core.EngineError.Io { msg: "failed to open signal watcher" }
             }
-            provide { std.tasks.Tasks = std.tasks.PoolTasks, backend_torch.Live } {
-                let loaded = try {
-                    let tok_path = std.path.join(cfg.model_dir, "tokenizer.json")
-                    let t0 = std.perf.now_ns()
-                    let tok = tokenizer.Tokenizer.from_file(tok_path)?
-                    let tok_ms = (std.perf.now_ns() - t0) / 1000000u64
-
-                    let t1 = std.perf.now_ns()
-                    let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda, cfg.num_kv_blocks, 16u32)?
-                    let model_ms = (std.perf.now_ns() - t1) / 1000000u64
-
-                    std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, cuda=${cfg.use_cuda}, kv_blocks=${cfg.num_kv_blocks}x16)")
-                    (move model, tok)
-                } catch {
-                    e => {
-                        std.sys.Signals.close(move signals) ?? ()
-                        fail e
-                    }
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                if cfg.backend == .Cuda {
+                    provide { backend_cuda.Live } { run_server(cfg, move signals)? }
+                } else {
+                    provide { backend_torch.Live } { run_server(cfg, move signals)? }
                 }
-                let (model, tok) = move loaded
-                api.serve_on_signals(move model, tok, move signals, api.ServerOptions {
-                    host_any: cfg.host_any,
-                    port: cfg.port,
-                    model_id: cfg.model_id,
-                    max_queue: cfg.max_queue,
-                    drain_ms: 5000u64,
-                    engine_cfg: engine.EngineConfig {
-                        max_num_seqs: cfg.max_num_seqs,
-                        max_num_batched_tokens: cfg.max_batched_tokens,
-                    },
-                })?
             }
             0u8
         } catch {

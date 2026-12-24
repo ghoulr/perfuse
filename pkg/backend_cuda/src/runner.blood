@@ -1,0 +1,97 @@
+namespace backend_cuda
+
+extern service CudaFfi {
+    fn last_error(mut out_buf: [u8]) -> u64 = "perfuse_cuda_last_error"
+    fn create(cfg: core.ModelConfig, mut out_handle: u64) -> i32 = "perfuse_cuda_create"
+    fn load_weight(
+        handle: u64,
+        name: [u8],
+        dtype_code: u32,
+        shape: [i64],
+        data: [u8],
+    ) -> i32 = "perfuse_cuda_load_weight"
+    fn finalize(handle: u64, num_kv_blocks: u32, block_size: u32) -> i32 = "perfuse_cuda_finalize"
+    fn execute_step(
+        handle: u64,
+        token_ids: [u32],
+        positions: [u32],
+        slot_mapping: [i32],
+        query_starts: [u32],
+        context_lens: [u32],
+        block_tables: [i32],
+        max_blocks_per_seq: u32,
+        sample_token_indices: [u32],
+        sample_seq_ids: [u64],
+        sampling: [core.SamplingParams],
+        mut out_tokens: [u32],
+    ) -> i32 = "perfuse_cuda_execute_step"
+    fn release_seq(handle: u64, seq_id: u64) = "perfuse_cuda_release_seq"
+    fn destroy(handle: u64) = "perfuse_cuda_destroy"
+}
+
+priv fn fetch_last_error() -> str needs { CudaFfi } {
+    let buf: Vec<u8> = Vec.with_capacity(512u64)
+    for _ in 0u64..512u64 {
+        buf.push(0u8)
+    }
+    let n = CudaFfi.last_error(mut buf.items.slice_mut(0u64, 512u64))
+    let clamped = std.num.min(n, 512u64)
+    try {
+        std.text.from_utf8_slice(buf.view_of()[0u64..clamped])?
+    } catch {
+        std.Malformed { .. } => "cuda backend error (non-utf8 message)"
+    }
+}
+
+pub layer Live: core.ModelRunner needs { CudaFfi } {
+    fn init_model(cfg: core.ModelConfig) -> u64 fails { core.EngineError } {
+        let handle = 0u64
+        let rc = CudaFfi.create(cfg, mut handle)
+        if rc != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+        handle
+    }
+
+    fn load_weight(handle: u64, name: [u8], dtype: core.DType, shape: [i64], data: [u8]) fails { core.EngineError } {
+        let rc = CudaFfi.load_weight(handle, name, dtype.code(), shape, data)
+        if rc != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+    }
+
+    fn finalize_model(handle: u64, num_kv_blocks: u32, block_size: u32) fails { core.EngineError } {
+        let rc = CudaFfi.finalize(handle, num_kv_blocks, block_size)
+        if rc != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+    }
+
+    fn execute_step(handle: u64, batch: core.StepBatch, mut out_tokens: [u32]) fails { core.EngineError } {
+        let rc = CudaFfi.execute_step(
+            handle,
+            batch.token_ids.view_of(),
+            batch.positions.view_of(),
+            batch.slot_mapping.view_of(),
+            batch.query_starts.view_of(),
+            batch.context_lens.view_of(),
+            batch.block_tables.view_of(),
+            batch.max_blocks_per_seq,
+            batch.sample_token_indices.view_of(),
+            batch.sample_seq_ids.view_of(),
+            batch.sampling.view_of(),
+            mut out_tokens,
+        )
+        if rc != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+    }
+
+    fn release_seq(handle: u64, seq_id: u64) {
+        CudaFfi.release_seq(handle, seq_id)
+    }
+
+    fn destroy_model(handle: u64) {
+        CudaFfi.destroy(handle)
+    }
+}

@@ -6,12 +6,19 @@ priv enum InputMode {
     EncodeOnly { text: str }
 }
 
+@derive(Copy, Eq)
+priv enum BackendKind {
+    Torch
+    Cuda
+}
+
 priv struct CliArgs {
     model_dir: str
     mode: InputMode
     max_new_tokens: u32
     max_seq_len: u32
     use_cuda: bool
+    backend: BackendKind
 }
 
 priv fn parse_token_ids(csv: str) -> Vec<u32> fails { core.EngineError } {
@@ -61,6 +68,7 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
     let max_new_tokens = 128u32
     let max_seq_len = 2048u32
     let use_cuda = true
+    let backend_opt: Option<BackendKind> = .None
 
     let i = 0u64
     while i < args.len() {
@@ -92,6 +100,16 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
         } else if arg == "--think" {
             enable_thinking = true
             i = i + 1u64
+        } else if arg == "--backend" && i + 1u64 < args.len() {
+            let b = args[i + 1u64]
+            if b == "cuda" {
+                backend_opt = .Some(BackendKind.Cuda)
+            } else if b == "torch" {
+                backend_opt = .Some(BackendKind.Torch)
+            } else {
+                fail core.EngineError.InvalidConfig { msg: "unknown --backend (use cuda or torch): $b" }
+            }
+            i = i + 2u64
         } else if arg == "--cpu" {
             use_cuda = false
             i = i + 1u64
@@ -114,7 +132,16 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
         fail core.EngineError.InvalidConfig { msg: "provide --prompt <text>, --ids <csv>, or --encode <text>" }
     }
 
-    CliArgs { model_dir, mode, max_new_tokens, max_seq_len, use_cuda }
+    let backend = match backend_opt {
+        .Some(b) => {
+            if !use_cuda && b == .Cuda {
+                fail core.EngineError.InvalidConfig { msg: "--cpu cannot be combined with --backend cuda" }
+            }
+            b
+        }
+        .None => if use_cuda { BackendKind.Cuda } else { BackendKind.Torch }
+    }
+    CliArgs { model_dir, mode, max_new_tokens, max_seq_len, use_cuda, backend }
 }
 
 priv fn format_ids(ids: [u32]) -> str {
@@ -231,62 +258,71 @@ priv fn run_stream_prompt(
     std.sys.Stdio.eprintln("perfuse: prompt=${prompt_ids.len()} tok, generated=${count} tok, ttft=${ttft_ms}ms, total=${total_ms}ms")
 }
 
+priv fn run_cli(cfg: CliArgs) needs { std.sys.Fs, std.sys.Stdio, core.ModelRunner } fails { core.EngineError } {
+    match cfg.mode {
+        .EncodeOnly { text } => {
+            let tok_path = std.path.join(cfg.model_dir, "tokenizer.json")
+            let t0 = std.perf.now_ns()
+            let tok = tokenizer.Tokenizer.from_file(tok_path)?
+            let load_ms = (std.perf.now_ns() - t0) / 1000000u64
+            let ids = tok.encode(text)
+            std.sys.Stdio.eprintln("perfuse: tokenizer loaded in ${load_ms}ms (vocab=${tok.vocab_size()})")
+            let line = format_ids(ids.view_of())
+            line.push("\n")
+            write_stdout(line)?
+        }
+        .Prompt { text, raw, enable_thinking } => {
+            let tok_path = std.path.join(cfg.model_dir, "tokenizer.json")
+            let t0 = std.perf.now_ns()
+            let tok = tokenizer.Tokenizer.from_file(tok_path)?
+            let tok_ms = (std.perf.now_ns() - t0) / 1000000u64
+
+            let t1 = std.perf.now_ns()
+            let num_blocks = ((cfg.max_seq_len.to_u64() + 15u64) / 16u64).to_u32()
+            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda, num_blocks, 16u32)?
+            defer core.LoadedModel.close(move model)
+            let model_ms = (std.perf.now_ns() - t1) / 1000000u64
+            let bname = if cfg.backend == .Cuda { "cuda" } else { "torch" }
+            std.sys.Stdio.eprintln("perfuse: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=$bname, cuda=${cfg.use_cuda})")
+
+            let formatted = if raw {
+                text.clone()
+            } else {
+                let msgs: Vec<tokenizer.ChatMessage> = [tokenizer.ChatMessage { role: "user", content: text.clone() }]
+                tokenizer.format_chat_qwen3(msgs.view_of(), enable_thinking)
+            }
+            let prompt_ids = tok.encode(formatted)
+            run_stream_prompt(model, tok, prompt_ids.view_of(), cfg.max_new_tokens)?
+        }
+        .TokenIds { ids } => {
+            let t0 = std.perf.now_ns()
+            let num_blocks = ((cfg.max_seq_len.to_u64() + 15u64) / 16u64).to_u32()
+            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda, num_blocks, 16u32)?
+            defer core.LoadedModel.close(move model)
+            let model_ms = (std.perf.now_ns() - t0) / 1000000u64
+            let bname = if cfg.backend == .Cuda { "cuda" } else { "torch" }
+            std.sys.Stdio.eprintln("perfuse: loaded model in ${model_ms}ms (backend=$bname, cuda=${cfg.use_cuda})")
+
+            let t1 = std.perf.now_ns()
+            let res = model.generate(ids.view_of(), cfg.max_new_tokens, core.SamplingParams.greedy())?
+            let gen_ms = (std.perf.now_ns() - t1) / 1000000u64
+            std.sys.Stdio.eprintln("perfuse: generated ${res.tokens.len()} tokens in ${gen_ms}ms (finish=${res.finish_reason})")
+            let line = format_ids(res.tokens.view_of())
+            line.push("\n")
+            write_stdout(line)?
+        }
+    }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, backend_torch.Live } {
+    provide { std.sys.Host } {
         try {
             let args = std.os.args()
             let cfg = parse_args(args)?
-
-            match cfg.mode {
-                .EncodeOnly { text } => {
-                    let tok_path = std.path.join(cfg.model_dir, "tokenizer.json")
-                    let t0 = std.perf.now_ns()
-                    let tok = tokenizer.Tokenizer.from_file(tok_path)?
-                    let load_ms = (std.perf.now_ns() - t0) / 1000000u64
-                    let ids = tok.encode(text)
-                    std.sys.Stdio.eprintln("perfuse: tokenizer loaded in ${load_ms}ms (vocab=${tok.vocab_size()})")
-                    let line = format_ids(ids.view_of())
-                    line.push("\n")
-                    write_stdout(line)?
-                }
-                .Prompt { text, raw, enable_thinking } => {
-                    let tok_path = std.path.join(cfg.model_dir, "tokenizer.json")
-                    let t0 = std.perf.now_ns()
-                    let tok = tokenizer.Tokenizer.from_file(tok_path)?
-                    let tok_ms = (std.perf.now_ns() - t0) / 1000000u64
-
-                    let t1 = std.perf.now_ns()
-                    let num_blocks = ((cfg.max_seq_len.to_u64() + 15u64) / 16u64).to_u32()
-                    let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda, num_blocks, 16u32)?
-                    defer core.LoadedModel.close(move model)
-                    let model_ms = (std.perf.now_ns() - t1) / 1000000u64
-                    std.sys.Stdio.eprintln("perfuse: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, cuda=${cfg.use_cuda})")
-
-                    let formatted = if raw {
-                        text
-                    } else {
-                        let msgs: Vec<tokenizer.ChatMessage> = [tokenizer.ChatMessage { role: "user", content: text }]
-                        tokenizer.format_chat_qwen3(msgs.view_of(), enable_thinking)
-                    }
-                    let prompt_ids = tok.encode(formatted)
-                    run_stream_prompt(model, tok, prompt_ids.view_of(), cfg.max_new_tokens)?
-                }
-                .TokenIds { ids } => {
-                    let t0 = std.perf.now_ns()
-                    let num_blocks = ((cfg.max_seq_len.to_u64() + 15u64) / 16u64).to_u32()
-                    let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda, num_blocks, 16u32)?
-                    defer core.LoadedModel.close(move model)
-                    let model_ms = (std.perf.now_ns() - t0) / 1000000u64
-                    std.sys.Stdio.eprintln("perfuse: loaded model in ${model_ms}ms (cuda=${cfg.use_cuda})")
-
-                    let t1 = std.perf.now_ns()
-                    let res = model.generate(ids.view_of(), cfg.max_new_tokens, core.SamplingParams.greedy())?
-                    let gen_ms = (std.perf.now_ns() - t1) / 1000000u64
-                    std.sys.Stdio.eprintln("perfuse: generated ${res.tokens.len()} tokens in ${gen_ms}ms (finish=${res.finish_reason})")
-                    let line = format_ids(res.tokens.view_of())
-                    line.push("\n")
-                    write_stdout(line)?
-                }
+            if cfg.backend == .Cuda {
+                provide { backend_cuda.Live } { run_cli(cfg)? }
+            } else {
+                provide { backend_torch.Live } { run_cli(cfg)? }
             }
             0u8
         } catch {

@@ -8,5 +8,6 @@ Package {
         Dep { name: "tokenizer" }
         Dep { name: "api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "backend_torch", allow_ffi: true }
+        Dep { name: "backend_cuda", allow_ffi: true }
     ]
 }
