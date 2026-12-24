@@ -226,7 +226,8 @@ __global__ void embedding_lookup_kernel(
     int total_tokens,
     int hidden_size,
     uint32_t* __restrict__ amax_slots = nullptr,
-    int num_amax_slots = 0
+    int num_amax_slots = 0,
+    const uint32_t* __restrict__ prev_sampled_tokens = nullptr
 ) {
     int t = blockIdx.x;
     if (t >= total_tokens) return;
@@ -235,7 +236,9 @@ __global__ void embedding_lookup_kernel(
             amax_slots[s] = 0u;
         }
     }
-    uint32_t tid = token_ids[t];
+    // A negative ID selects a result from the preceding step on this stream.
+    int32_t id = static_cast<int32_t>(token_ids[t]);
+    uint32_t tid = id < 0 ? prev_sampled_tokens[~id] : token_ids[t];
     const __nv_bfloat16* src = embed_table + static_cast<size_t>(tid) * hidden_size;
     __nv_bfloat16* dst = out + static_cast<size_t>(t) * hidden_size;
 
@@ -1487,62 +1490,7 @@ __global__ void fused_gate_up_silu_kernel(
     }
 }
 
-// Vectorized GPU argmax over BF16 logits [num_samples, vocab_size].
-__global__ void argmax_bf16_kernel(
-    const __nv_bfloat16* __restrict__ logits,
-    uint32_t* __restrict__ out_ids,
-    int num_samples,
-    int vocab_size
-) {
-    int s = blockIdx.x;
-    if (s >= num_samples) return;
-    const __nv_bfloat16* row = logits + static_cast<size_t>(s) * vocab_size;
-
-    float best_val = -INFINITY;
-    uint32_t best_idx = 0;
-
-    if ((vocab_size & 7) == 0) {
-        int vecs = vocab_size >> 3;
-        const Bf16x8* rv = reinterpret_cast<const Bf16x8*>(row);
-        for (int i = threadIdx.x; i < vecs; i += blockDim.x) {
-            Bf16x8 pack = rv[i];
-            uint32_t base = static_cast<uint32_t>(i << 3);
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                float2 f = __bfloat1622float2(pack.v[k]);
-                uint32_t idx0 = base + static_cast<uint32_t>(2 * k);
-                if (f.x > best_val) { best_val = f.x; best_idx = idx0; }
-                if (f.y > best_val) { best_val = f.y; best_idx = idx0 + 1u; }
-            }
-        }
-    } else {
-        for (int i = threadIdx.x; i < vocab_size; i += blockDim.x) {
-            float v = __bfloat162float(row[i]);
-            if (v > best_val) { best_val = v; best_idx = static_cast<uint32_t>(i); }
-        }
-    }
-
-    __shared__ float s_vals[256];
-    __shared__ uint32_t s_idxs[256];
-    s_vals[threadIdx.x] = best_val;
-    s_idxs[threadIdx.x] = best_idx;
-    __syncthreads();
-
-    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            float ov = s_vals[threadIdx.x + stride];
-            uint32_t oi = s_idxs[threadIdx.x + stride];
-            if (ov > s_vals[threadIdx.x] || (ov == s_vals[threadIdx.x] && oi < s_idxs[threadIdx.x])) {
-                s_vals[threadIdx.x] = ov;
-                s_idxs[threadIdx.x] = oi;
-            }
-        }
-        __syncthreads();
-    }
-    if (threadIdx.x == 0) {
-        out_ids[s] = s_idxs[0];
-    }
-}
+#include "sampling.cuh"
 
 struct Fp8Matrix {
     DeviceBuf data;  // [N, K] uint8_t (__nv_fp8_e4m3)
@@ -2053,6 +2001,49 @@ struct DecodeGraphEntry {
     }
 };
 
+// Both streams share the same compute buffers. A slot owns all host data until collect.
+struct StepSlot {
+    PinnedBuf metadata;
+    PinnedBuf tokens;
+    DeviceBuf snapshot;
+    cudaEvent_t computed = nullptr;
+    cudaEvent_t copied = nullptr;
+    size_t count = 0;
+    bool pending = false;
+
+    void init() {
+        check_cuda(cudaEventCreateWithFlags(&computed, cudaEventDisableTiming), "create computed event");
+        check_cuda(cudaEventCreateWithFlags(&copied, cudaEventDisableTiming), "create copied event");
+    }
+    ~StepSlot() {
+        if (computed) cudaEventDestroy(computed);
+        if (copied) cudaEventDestroy(copied);
+    }
+};
+
+// Identical layout in pinned and device memory. Graphs use a fixed block-table stride.
+struct StepMetadata {
+    GpuSamplingParams* sampling;
+    uint32_t* tokens;
+    uint32_t* positions;
+    int32_t* slots;
+    uint32_t* contexts;
+    uint32_t* starts;
+    uint32_t* indices;
+    int32_t* tables;
+
+    StepMetadata(void* buffer, size_t t, size_t ns, size_t seqs)
+        : sampling(static_cast<GpuSamplingParams*>(buffer)),
+          tokens(reinterpret_cast<uint32_t*>(sampling + ns)), positions(tokens + t),
+          slots(reinterpret_cast<int32_t*>(positions + t)),
+          contexts(reinterpret_cast<uint32_t*>(slots + t)), starts(contexts + seqs),
+          indices(starts + seqs + 1), tables(reinterpret_cast<int32_t*>(indices + ns)) {}
+
+    static size_t bytes(size_t t, size_t ns, size_t seqs, size_t blocks) {
+        return ns * sizeof(GpuSamplingParams) + (3 * t + 2 * seqs + 1 + ns + blocks) * sizeof(uint32_t);
+    }
+};
+
 struct Qwen3CudaState {
     PerfuseCudaModelConfig cfg;
     cudaStream_t stream = nullptr;
@@ -2102,40 +2093,22 @@ struct Qwen3CudaState {
     DeviceBuf logits_buf;
     DeviceBuf out_tokens_dev;
 
-    // Single contiguous packed metadata buffer for 1-DMA decode graph replay!
-    // Layout (uint32/int32 units, for max GRAPH_MAX_BATCH):
-    //   [0..B): token_ids
-    //   [B..2B): positions
-    //   [2B..3B): slot_mapping
-    //   [3B..4B): context_lens
-    //   [4B..4B + B*graph_max_blocks): block_tables
     DeviceBuf d_meta_packed;
-    PinnedBuf h_meta_packed;
-    // Immutable [0, 1, ..., GRAPH_MAX_BATCH] for canonical decode fallback attention (never overwritten by prefill).
-    DeviceBuf d_decode_query_starts;
-
-    // Separate metadata buffers for general (prefill / mixed) path + fallback decode attention.
-    DeviceBuf d_token_ids;
-    DeviceBuf d_positions;
-    DeviceBuf d_slot_mapping;
-    DeviceBuf d_query_starts;
-    DeviceBuf d_context_lens;
-    DeviceBuf d_block_tables;
-    DeviceBuf d_sample_indices;
-
-    PinnedBuf h_token_ids;
-    PinnedBuf h_positions;
-    PinnedBuf h_slot_mapping;
-    PinnedBuf h_query_starts;
-    PinnedBuf h_context_lens;
-    PinnedBuf h_block_tables;
-    PinnedBuf h_sample_indices;
-    PinnedBuf h_out_tokens;
-
-    std::unordered_map<uint64_t, std::mt19937_64> seq_rngs;
+    StepSlot slots[2];
+    cudaStream_t copy_stream = nullptr;
+    uint32_t next_slot = 0;
+    size_t last_count = 0;
+    std::unordered_map<uint64_t, uint64_t> sample_steps;
+    uint64_t unseeded_step = 0;
+    uint64_t random_seed = (static_cast<uint64_t>(std::random_device{}()) << 32) | std::random_device{}();
     bool finalized = false;
 
     ~Qwen3CudaState() {
+        if (stream) cudaStreamSynchronize(stream);
+        if (copy_stream) {
+            cudaStreamSynchronize(copy_stream);
+            cudaStreamDestroy(copy_stream);
+        }
         decode_graphs.clear();
         gemm_cache.clear();
         if (lt_handle) cublasLtDestroy(lt_handle);
@@ -2581,28 +2554,17 @@ struct Qwen3CudaState {
         }
         moved |= sample_hidden_buf.ensure(NS_pad * H * sizeof(__nv_bfloat16));
         moved |= logits_buf.ensure(NS_pad * V * sizeof(__nv_bfloat16));
-        moved |= out_tokens_dev.ensure(std::max<size_t>(NS, 1) * sizeof(uint32_t));
-
-        size_t packed_ints = static_cast<size_t>(GRAPH_MAX_BATCH) * (4 + static_cast<size_t>(graph_max_blocks));
-        moved |= d_meta_packed.ensure(packed_ints * sizeof(uint32_t));
-        h_meta_packed.ensure(packed_ints * sizeof(uint32_t));
-
-        moved |= d_token_ids.ensure(T * sizeof(uint32_t));
-        moved |= d_positions.ensure(T * sizeof(uint32_t));
-        moved |= d_slot_mapping.ensure(T * sizeof(int32_t));
-        moved |= d_query_starts.ensure((num_seqs + 1) * sizeof(uint32_t));
-        moved |= d_context_lens.ensure(num_seqs * sizeof(uint32_t));
-        moved |= d_block_tables.ensure(std::max<size_t>(bt_elems, 1) * sizeof(int32_t));
-        moved |= d_sample_indices.ensure(std::max<size_t>(NS, 1) * sizeof(uint32_t));
-
-        h_token_ids.ensure(T * sizeof(uint32_t));
-        h_positions.ensure(T * sizeof(uint32_t));
-        h_slot_mapping.ensure(T * sizeof(int32_t));
-        h_query_starts.ensure((num_seqs + 1) * sizeof(uint32_t));
-        h_context_lens.ensure(num_seqs * sizeof(uint32_t));
-        h_block_tables.ensure(std::max<size_t>(bt_elems, 1) * sizeof(int32_t));
-        h_sample_indices.ensure(std::max<size_t>(NS, 1) * sizeof(uint32_t));
-        h_out_tokens.ensure(std::max<size_t>(NS, 1) * sizeof(uint32_t));
+        if (NS * sizeof(uint32_t) > out_tokens_dev.bytes) {
+            DeviceBuf larger;
+            larger.ensure(NS * sizeof(uint32_t));
+            if (last_count) {
+                check_cuda(cudaMemcpyAsync(larger.ptr, out_tokens_dev.ptr, last_count * sizeof(uint32_t),
+                                           cudaMemcpyDeviceToDevice, stream), "grow token relay");
+            }
+            out_tokens_dev = std::move(larger);
+            moved = true;
+        }
+        moved |= d_meta_packed.ensure(StepMetadata::bytes(T, NS, num_seqs, bt_elems));
 
         if (moved && !decode_graphs.empty()) {
             decode_graphs.clear();
@@ -2613,7 +2575,7 @@ struct Qwen3CudaState {
     // Uses packed metadata pointers, fused QK-Norm+RoPE+KV+GQA-PagedAttention,
     // SM89 Tensor Core Grid-Split-K GEMM + coalesced fused_splitk_add_rmsnorm,
     // and fused Gate+Up+SiLU*Up!
-    void launch_decode_forward(int B, bool do_gpu_argmax) {
+    void launch_decode_forward(int B) {
         const int H = static_cast<int>(cfg.hidden_size);
         const int I = static_cast<int>(cfg.intermediate_size);
         const int NH = static_cast<int>(cfg.num_attention_heads);
@@ -2625,12 +2587,12 @@ struct Qwen3CudaState {
         const int V = static_cast<int>(cfg.vocab_size);
         const int gqa_ratio = NH / NKV;
 
-        uint32_t* meta_base = d_meta_packed.as<uint32_t>();
-        const uint32_t* p_token_ids    = meta_base;
-        const uint32_t* p_positions    = meta_base + B;
-        const int32_t*  p_slot_mapping = reinterpret_cast<const int32_t*>(meta_base + 2 * B);
-        const uint32_t* p_context_lens = meta_base + 3 * B;
-        const int32_t*  p_block_tables = reinterpret_cast<const int32_t*>(meta_base + 4 * B);
+        StepMetadata meta(d_meta_packed.ptr, B, B, B);
+        const uint32_t* p_token_ids = meta.tokens;
+        const uint32_t* p_positions = meta.positions;
+        const int32_t* p_slot_mapping = meta.slots;
+        const uint32_t* p_context_lens = meta.contexts;
+        const int32_t* p_block_tables = meta.tables;
 
         const bool use_fused_gqa_d128 = (D == 128) && (gqa_ratio == 1 || gqa_ratio == 2 || gqa_ratio == 4);
         const bool fp8 = (cfg.use_fp8 != 0);
@@ -2653,7 +2615,8 @@ struct Qwen3CudaState {
         int num_amax_slots = use_fp8_fast_amax ? static_cast<int>(cfg.num_hidden_layers * 2) : 0;
 
         embedding_lookup_kernel<<<B, 256, 0, stream>>>(
-            embed_tokens.as<__nv_bfloat16>(), p_token_ids, hidden_buf.as<__nv_bfloat16>(), B, H, amax_base, num_amax_slots
+            embed_tokens.as<__nv_bfloat16>(), p_token_ids, hidden_buf.as<__nv_bfloat16>(), B, H, amax_base, num_amax_slots,
+            out_tokens_dev.as<uint32_t>()
         );
         check_cuda(cudaGetLastError(), "embedding_lookup_kernel");
 
@@ -2763,12 +2726,12 @@ struct Qwen3CudaState {
                 if (D == 128) {
                     paged_attention_d128_kernel<<<attn_grid, 128, 0, stream>>>(
                         q_buf.as<__nv_bfloat16>(), k_cache[l].as<__nv_bfloat16>(), v_cache[l].as<__nv_bfloat16>(),
-                        d_decode_query_starts.as<uint32_t>(), p_context_lens, p_block_tables,
+                        meta.starts, p_context_lens, p_block_tables,
                         attn_out_buf.as<__nv_bfloat16>(), B, NH, NKV, static_cast<int>(block_size), graph_max_blocks);
                 } else {
                     paged_attention_generic_kernel<<<attn_grid, 128, 0, stream>>>(
                         q_buf.as<__nv_bfloat16>(), k_cache[l].as<__nv_bfloat16>(), v_cache[l].as<__nv_bfloat16>(),
-                        d_decode_query_starts.as<uint32_t>(), p_context_lens, p_block_tables,
+                        meta.starts, p_context_lens, p_block_tables,
                         attn_out_buf.as<__nv_bfloat16>(), B, NH, NKV, D, static_cast<int>(block_size), graph_max_blocks);
                 }
                 check_cuda(cudaGetLastError(), "paged_attention_kernel");
@@ -2899,7 +2862,7 @@ struct Qwen3CudaState {
             }
         }
 
-        // 6. LM Head + Argmax
+        // 6. LM head and sampling
         if (use_fp8_fused_norm) {
             run_cublas_fp8_prequant(B_pad, V, H, lm_head_fp8, logits_buf.as<__nv_bfloat16>(), false);
         } else if (fp8) {
@@ -2908,15 +2871,13 @@ struct Qwen3CudaState {
             run_cublas_gemm(B, V, H, sample_hidden_buf.as<__nv_bfloat16>(), lm_head_ptr, logits_buf.as<__nv_bfloat16>(), false);
         }
 
-        if (do_gpu_argmax) {
-            argmax_bf16_kernel<<<B, 256, 0, stream>>>(
-                logits_buf.as<__nv_bfloat16>(), out_tokens_dev.as<uint32_t>(), B, V);
-            check_cuda(cudaGetLastError(), "argmax_bf16_kernel");
-        }
+        sample_logits_bf16_kernel<<<B, 256, 0, stream>>>(
+            logits_buf.as<__nv_bfloat16>(), meta.sampling, out_tokens_dev.as<uint32_t>(), B, V);
+        check_cuda(cudaGetLastError(), "sample_logits_bf16_kernel");
     }
 
-    // General Forward for Prefill, Chunked Prefill, Mixed Batches, or Non-Greedy Sampling.
-    void launch_general_forward(int T, int num_seqs, int max_blocks_stride, int NS, bool do_gpu_argmax) {
+    // Prefill, chunked prefill, and mixed batches.
+    void launch_general_forward(int T, int num_seqs, int max_blocks_stride, int NS) {
         const int H = static_cast<int>(cfg.hidden_size);
         const int I = static_cast<int>(cfg.intermediate_size);
         const int NH = static_cast<int>(cfg.num_attention_heads);
@@ -2929,8 +2890,10 @@ struct Qwen3CudaState {
 
         const bool fp8 = (cfg.use_fp8 != 0);
 
+        StepMetadata meta(d_meta_packed.ptr, T, NS, num_seqs);
         embedding_lookup_kernel<<<T, 256, 0, stream>>>(
-            embed_tokens.as<__nv_bfloat16>(), d_token_ids.as<uint32_t>(), hidden_buf.as<__nv_bfloat16>(), T, H);
+            embed_tokens.as<__nv_bfloat16>(), meta.tokens, hidden_buf.as<__nv_bfloat16>(), T, H,
+            nullptr, 0, out_tokens_dev.as<uint32_t>());
         check_cuda(cudaGetLastError(), "embedding_lookup_kernel");
 
         for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
@@ -2946,7 +2909,7 @@ struct Qwen3CudaState {
                 qkv_buf.as<__nv_bfloat16>(), q_buf.as<__nv_bfloat16>(),
                 lw.q_norm.as<__nv_bfloat16>(), lw.k_norm.as<__nv_bfloat16>(),
                 cos_cache.as<__nv_bfloat16>(), sin_cache.as<__nv_bfloat16>(),
-                d_positions.as<uint32_t>(), d_slot_mapping.as<int32_t>(),
+                meta.positions, meta.slots,
                 k_cache[l].as<__nv_bfloat16>(), v_cache[l].as<__nv_bfloat16>(),
                 NH, NKV, D, static_cast<int>(block_size), cfg.rms_norm_eps);
             check_cuda(cudaGetLastError(), "fused_qkv_norm_rope_cache_kernel");
@@ -2955,12 +2918,12 @@ struct Qwen3CudaState {
             if (D == 128) {
                 paged_attention_d128_kernel<<<attn_grid, 128, 0, stream>>>(
                     q_buf.as<__nv_bfloat16>(), k_cache[l].as<__nv_bfloat16>(), v_cache[l].as<__nv_bfloat16>(),
-                    d_query_starts.as<uint32_t>(), d_context_lens.as<uint32_t>(), d_block_tables.as<int32_t>(),
+                    meta.starts, meta.contexts, meta.tables,
                     attn_out_buf.as<__nv_bfloat16>(), num_seqs, NH, NKV, static_cast<int>(block_size), max_blocks_stride);
             } else {
                 paged_attention_generic_kernel<<<attn_grid, 128, 0, stream>>>(
                     q_buf.as<__nv_bfloat16>(), k_cache[l].as<__nv_bfloat16>(), v_cache[l].as<__nv_bfloat16>(),
-                    d_query_starts.as<uint32_t>(), d_context_lens.as<uint32_t>(), d_block_tables.as<int32_t>(),
+                    meta.starts, meta.contexts, meta.tables,
                     attn_out_buf.as<__nv_bfloat16>(), num_seqs, NH, NKV, D, static_cast<int>(block_size), max_blocks_stride);
             }
             check_cuda(cudaGetLastError(), "paged_attention_kernel");
@@ -2986,7 +2949,7 @@ struct Qwen3CudaState {
         if (NS <= 0) return;
 
         gather_rmsnorm_kernel<<<NS, 256, 0, stream>>>(
-            hidden_buf.as<__nv_bfloat16>(), d_sample_indices.as<uint32_t>(),
+            hidden_buf.as<__nv_bfloat16>(), meta.indices,
             final_norm.as<__nv_bfloat16>(), sample_hidden_buf.as<__nv_bfloat16>(),
             NS, H, cfg.rms_norm_eps);
         check_cuda(cudaGetLastError(), "gather_rmsnorm_kernel");
@@ -2994,11 +2957,9 @@ struct Qwen3CudaState {
         if (fp8) run_fp8_linear(NS, V, H, sample_hidden_buf.as<__nv_bfloat16>(), lm_head_fp8, logits_buf.as<__nv_bfloat16>(), false);
         else     run_cublas_gemm(NS, V, H, sample_hidden_buf.as<__nv_bfloat16>(), lm_head_ptr, logits_buf.as<__nv_bfloat16>(), false);
 
-        if (do_gpu_argmax) {
-            argmax_bf16_kernel<<<NS, 256, 0, stream>>>(
-                logits_buf.as<__nv_bfloat16>(), out_tokens_dev.as<uint32_t>(), NS, V);
-            check_cuda(cudaGetLastError(), "argmax_bf16_kernel");
-        }
+        sample_logits_bf16_kernel<<<NS, 256, 0, stream>>>(
+            logits_buf.as<__nv_bfloat16>(), meta.sampling, out_tokens_dev.as<uint32_t>(), NS, V);
+        check_cuda(cudaGetLastError(), "sample_logits_bf16_kernel");
     }
 
     void capture_decode_graph(int B, bool tune_lm_head) {
@@ -3034,7 +2995,7 @@ struct Qwen3CudaState {
         DecodeGraphEntry entry;
         check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "BeginCapture");
         try {
-            launch_decode_forward(B, true);
+            launch_decode_forward(B);
         } catch (...) {
             cudaGraph_t discarded = nullptr;
             cudaStreamEndCapture(stream, &discarded);
@@ -3202,11 +3163,12 @@ struct Qwen3CudaState {
             check_cuda(cudaMemcpy(d_act_scale.ptr, &one, sizeof(float), cudaMemcpyHostToDevice), "init act_scale");
             check_cuda(cudaMemsetAsync(act_fp8_buf.ptr, 0, act_fp8_buf.bytes, stream), "zero act_fp8");
         }
-        // Initialize immutable [0, 1, ..., GRAPH_MAX_BATCH] query_starts for decode fallback attention.
-        std::vector<uint32_t> host_dec_qs(GRAPH_MAX_BATCH + 1);
-        std::iota(host_dec_qs.begin(), host_dec_qs.end(), 0u);
-        d_decode_query_starts.ensure(host_dec_qs.size() * sizeof(uint32_t));
-        check_cuda(cudaMemcpy(d_decode_query_starts.ptr, host_dec_qs.data(), host_dec_qs.size() * sizeof(uint32_t), cudaMemcpyHostToDevice), "upload decode_qs");
+        for (auto& slot : slots) {
+            slot.init();
+            slot.metadata.ensure(d_meta_packed.bytes);
+            slot.snapshot.ensure(out_tokens_dev.bytes);
+            slot.tokens.ensure(out_tokens_dev.bytes);
+        }
 
         // Zero-initialize packed metadata and pre-capture Decode CUDA Graphs for B=1..GRAPH_MAX_BATCH
         // so live inference NEVER incurs graph-capture or cuBLASLt plan-creation stalls!
@@ -3220,83 +3182,9 @@ struct Qwen3CudaState {
         finalized = true;
     }
 
-    uint32_t sample_non_greedy_host(const __nv_bfloat16* host_logits, uint64_t seq_id, const PerfuseCudaSamplingParams& sp) {
-        size_t V = cfg.vocab_size;
-        std::vector<float> logits(V);
-        float max_logit = -INFINITY;
-        for (size_t i = 0; i < V; ++i) {
-            float v = __bfloat162float(host_logits[i]);
-            logits[i] = v;
-            if (v > max_logit) max_logit = v;
-        }
-
-        std::vector<uint32_t> idxs;
-        if (sp.top_k > 0 && sp.top_k < V) {
-            std::vector<float> copy_logits = logits;
-            size_t kth = sp.top_k - 1;
-            std::nth_element(copy_logits.begin(), copy_logits.begin() + kth, copy_logits.end(), std::greater<float>());
-            float threshold = copy_logits[kth];
-            idxs.reserve(sp.top_k + 8);
-            for (size_t i = 0; i < V; ++i) {
-                if (logits[i] >= threshold) {
-                    idxs.push_back(static_cast<uint32_t>(i));
-                }
-            }
-        } else {
-            idxs.resize(V);
-            std::iota(idxs.begin(), idxs.end(), 0u);
-        }
-
-        if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
-            std::sort(idxs.begin(), idxs.end(),
-                [&](uint32_t a, uint32_t b) { return logits[a] > logits[b]; });
-        }
-
-        double temp = static_cast<double>(sp.temperature);
-        double sum = 0.0;
-        std::vector<double> w(idxs.size());
-        for (size_t i = 0; i < idxs.size(); ++i) {
-            double diff = static_cast<double>(logits[idxs[i]] - max_logit) / temp;
-            double e = std::exp(diff);
-            w[i] = e;
-            sum += e;
-        }
-
-        if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
-            double cum = 0.0;
-            size_t cut = idxs.size();
-            for (size_t i = 0; i < idxs.size(); ++i) {
-                double p = w[i] / sum;
-                if (i > 0 && cum >= static_cast<double>(sp.top_p)) {
-                    cut = i;
-                    break;
-                }
-                cum += p;
-            }
-            idxs.resize(cut);
-            w.resize(cut);
-        }
-
-        std::mt19937_64* gen = nullptr;
-        std::mt19937_64 local_gen;
-        if (sp.seed != 0) {
-            auto it = seq_rngs.find(seq_id);
-            if (it == seq_rngs.end()) {
-                it = seq_rngs.emplace(seq_id, std::mt19937_64(sp.seed)).first;
-            }
-            gen = &it->second;
-        } else {
-            std::random_device rd;
-            local_gen.seed(rd());
-            gen = &local_gen;
-        }
-
-        std::discrete_distribution<size_t> dist(w.begin(), w.end());
-        return idxs[dist(*gen)];
-    }
-
-    void execute_step(
+    uint32_t submit_step(
         const uint32_t* token_ids_ptr, size_t token_ids_len,
+        const int32_t* prev_sample_slots_ptr, size_t prev_sample_slots_len,
         const uint32_t* positions_ptr, size_t positions_len,
         const int32_t* slot_mapping_ptr, size_t slot_mapping_len,
         const uint32_t* query_starts_ptr, size_t query_starts_len,
@@ -3305,11 +3193,16 @@ struct Qwen3CudaState {
         uint32_t max_blocks_per_seq,
         const uint32_t* sample_token_indices_ptr, size_t sample_token_indices_len,
         const uint64_t* sample_seq_ids_ptr, size_t sample_seq_ids_len,
-        const PerfuseCudaSamplingParams* sampling_ptr, size_t sampling_len,
-        uint32_t* out_tokens_ptr, size_t out_tokens_len
+        const PerfuseCudaSamplingParams* sampling_ptr, size_t sampling_len
     ) {
         if (!finalized) throw std::runtime_error("model is not finalized");
-        if (token_ids_len == 0) throw std::runtime_error("token_ids_len must be > 0");
+        StepSlot& slot = slots[next_slot];
+        if (slot.pending) throw std::runtime_error("step slot still pending");
+        if (!token_ids_len || token_ids_len > INT_MAX || sample_token_indices_len > INT_MAX ||
+            max_blocks_per_seq > INT_MAX) throw std::runtime_error("invalid batch dimensions");
+        if (prev_sample_slots_len && prev_sample_slots_len != token_ids_len) {
+            throw std::runtime_error("prev_sample_slots length mismatch");
+        }
         if (positions_len != token_ids_len || slot_mapping_len != token_ids_len) {
             throw std::runtime_error("positions/slot_mapping length mismatch");
         }
@@ -3324,13 +3217,16 @@ struct Qwen3CudaState {
             throw std::runtime_error("block_tables length mismatch");
         }
         if (sample_seq_ids_len != sample_token_indices_len ||
-            sampling_len != sample_token_indices_len ||
-            out_tokens_len != sample_token_indices_len) {
+            sampling_len != sample_token_indices_len) {
             throw std::runtime_error("sampling arrays length mismatch");
         }
 
         for (size_t i = 0; i < token_ids_len; ++i) {
-            if (token_ids_ptr[i] >= cfg.vocab_size) {
+            int32_t prev = prev_sample_slots_len ? prev_sample_slots_ptr[i] : -1;
+            if (prev < -1 || (prev >= 0 && static_cast<size_t>(prev) >= last_count)) {
+                throw std::runtime_error("prev_sample_slot out of range");
+            }
+            if (prev < 0 && token_ids_ptr[i] >= cfg.vocab_size) {
                 throw std::runtime_error("token id out of range: " + std::to_string(token_ids_ptr[i]));
             }
             if (positions_ptr[i] >= cfg.max_seq_len) {
@@ -3384,121 +3280,75 @@ struct Qwen3CudaState {
             }
         }
 
-        bool all_greedy = true;
-        for (size_t i = 0; i < sample_token_indices_len; ++i) {
-            if (sampling_ptr[i].temperature > 0.0f) {
-                all_greedy = false;
-                break;
-            }
+        const size_t T = token_ids_len, NS = sample_token_indices_len;
+        const size_t stride = is_canonical_decode ? static_cast<size_t>(graph_max_blocks) : max_blocks_per_seq;
+        const size_t blocks = (num_seqs - 1) * stride + max_blocks_per_seq;
+        const size_t bytes = StepMetadata::bytes(T, NS, num_seqs, blocks);
+        ensure_scratchpads(T, NS, num_seqs, blocks);
+        slot.metadata.ensure(bytes);
+        slot.snapshot.ensure(NS * sizeof(uint32_t));
+        slot.tokens.ensure(NS * sizeof(uint32_t));
+        StepMetadata meta(slot.metadata.ptr, T, NS, num_seqs);
+        for (size_t i = 0; i < NS; ++i) {
+            const auto& p = sampling_ptr[i];
+            uint64_t id = sample_seq_ids_ptr[i];
+            uint64_t step = 0;
+            if (p.temperature > 0) step = p.seed ? sample_steps[id]++ : unseeded_step++;
+            meta.sampling[i] = {p.seed ? p.seed : random_seed, step, p.temperature, p.top_p, p.top_k, 0};
         }
-
-        // Fast Path: Zero-launch-overhead CUDA Graph Replay with Single Packed H2D DMA!
-        if (is_canonical_decode && all_greedy) {
-            const int B = static_cast<int>(num_seqs);
-            const size_t bt_stride = static_cast<size_t>(graph_max_blocks);
-            ensure_scratchpads(static_cast<size_t>(B), static_cast<size_t>(B), static_cast<size_t>(B), static_cast<size_t>(B) * bt_stride);
-
-            // Pack all decode metadata into ONE contiguous pinned host buffer -> ONE cudaMemcpyAsync!
-            uint32_t* hp = h_meta_packed.as<uint32_t>();
-            std::memcpy(hp, token_ids_ptr, static_cast<size_t>(B) * sizeof(uint32_t));
-            std::memcpy(hp + B, positions_ptr, static_cast<size_t>(B) * sizeof(uint32_t));
-            std::memcpy(hp + 2 * B, slot_mapping_ptr, static_cast<size_t>(B) * sizeof(int32_t));
-            std::memcpy(hp + 3 * B, context_lens_ptr, static_cast<size_t>(B) * sizeof(uint32_t));
-
-            int32_t* h_bt = reinterpret_cast<int32_t*>(hp + 4 * B);
-            for (int s = 0; s < B; ++s) {
-                if (max_blocks_per_seq > 0) {
-                    std::memcpy(
-                        h_bt + static_cast<size_t>(s) * bt_stride,
-                        block_tables_ptr + static_cast<size_t>(s) * static_cast<size_t>(max_blocks_per_seq),
-                        static_cast<size_t>(max_blocks_per_seq) * sizeof(int32_t)
-                    );
-                }
-            }
-
-            // Copy up through the last active block entry of the last sequence!
-            size_t copy_ints = static_cast<size_t>(4 * B) + (B > 0 ? static_cast<size_t>(B - 1) * bt_stride + max_blocks_per_seq : 0);
-            check_cuda(cudaMemcpyAsync(d_meta_packed.ptr, h_meta_packed.ptr, copy_ints * sizeof(uint32_t), cudaMemcpyHostToDevice, stream), "h2d meta_packed");
-
-            auto it = decode_graphs.find(B);
-            if (it == decode_graphs.end()) {
-                capture_decode_graph(B, false);
-                it = decode_graphs.find(B);
-            }
-
-            check_cuda(cudaGraphLaunch(it->second.exec, stream), "cudaGraphLaunch");
-            check_cuda(cudaMemcpyAsync(h_out_tokens.ptr, out_tokens_dev.ptr, static_cast<size_t>(B) * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream), "d2h out");
-            check_cuda(cudaStreamSynchronize(stream), "sync decode graph");
-            std::memcpy(out_tokens_ptr, h_out_tokens.ptr, static_cast<size_t>(B) * sizeof(uint32_t));
-            return;
+        for (size_t i = 0; i < T; ++i) {
+            int32_t prev = prev_sample_slots_len ? prev_sample_slots_ptr[i] : -1;
+            meta.tokens[i] = prev < 0 ? token_ids_ptr[i] : static_cast<uint32_t>(~prev);
         }
-
-        // General path: Prefill, Chunked Prefill, Mixed Batches, or Non-Greedy Sampling.
-        const size_t T = token_ids_len;
-        const size_t NS = sample_token_indices_len;
-        ensure_scratchpads(T, NS, num_seqs, block_tables_len);
-
-        std::memcpy(h_token_ids.ptr, token_ids_ptr, T * sizeof(uint32_t));
-        std::memcpy(h_positions.ptr, positions_ptr, T * sizeof(uint32_t));
-        std::memcpy(h_slot_mapping.ptr, slot_mapping_ptr, T * sizeof(int32_t));
-        std::memcpy(h_query_starts.ptr, query_starts_ptr, (num_seqs + 1) * sizeof(uint32_t));
-        std::memcpy(h_context_lens.ptr, context_lens_ptr, num_seqs * sizeof(uint32_t));
-        if (block_tables_len > 0) {
-            std::memcpy(h_block_tables.ptr, block_tables_ptr, block_tables_len * sizeof(int32_t));
+        std::memcpy(meta.positions, positions_ptr, T * sizeof(uint32_t));
+        std::memcpy(meta.slots, slot_mapping_ptr, T * sizeof(int32_t));
+        std::memcpy(meta.contexts, context_lens_ptr, num_seqs * sizeof(uint32_t));
+        std::memcpy(meta.starts, query_starts_ptr, (num_seqs + 1) * sizeof(uint32_t));
+        if (NS) std::memcpy(meta.indices, sample_token_indices_ptr, NS * sizeof(uint32_t));
+        for (size_t s = 0; s < num_seqs; ++s) {
+            std::memcpy(meta.tables + s * stride, block_tables_ptr + s * max_blocks_per_seq,
+                        max_blocks_per_seq * sizeof(int32_t));
         }
-        if (NS > 0) {
-            std::memcpy(h_sample_indices.ptr, sample_token_indices_ptr, NS * sizeof(uint32_t));
-        }
-
-        check_cuda(cudaMemcpyAsync(d_token_ids.ptr, h_token_ids.ptr, T * sizeof(uint32_t), cudaMemcpyHostToDevice, stream), "h2d tids");
-        check_cuda(cudaMemcpyAsync(d_positions.ptr, h_positions.ptr, T * sizeof(uint32_t), cudaMemcpyHostToDevice, stream), "h2d pos");
-        check_cuda(cudaMemcpyAsync(d_slot_mapping.ptr, h_slot_mapping.ptr, T * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "h2d slot");
-        check_cuda(cudaMemcpyAsync(d_query_starts.ptr, h_query_starts.ptr, (num_seqs + 1) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream), "h2d qs");
-        check_cuda(cudaMemcpyAsync(d_context_lens.ptr, h_context_lens.ptr, num_seqs * sizeof(uint32_t), cudaMemcpyHostToDevice, stream), "h2d ctx");
-        if (block_tables_len > 0) {
-            check_cuda(cudaMemcpyAsync(d_block_tables.ptr, h_block_tables.ptr, block_tables_len * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "h2d bt");
-        }
-        if (NS > 0) {
-            check_cuda(cudaMemcpyAsync(d_sample_indices.ptr, h_sample_indices.ptr, NS * sizeof(uint32_t), cudaMemcpyHostToDevice, stream), "h2d sidx");
-        }
-
-        launch_general_forward(static_cast<int>(T), static_cast<int>(num_seqs), static_cast<int>(max_blocks_per_seq), static_cast<int>(NS), all_greedy);
-
-        if (NS == 0) {
-            check_cuda(cudaStreamSynchronize(stream), "sync step(no sample)");
-            return;
-        }
-
-        if (all_greedy) {
-            check_cuda(cudaMemcpyAsync(h_out_tokens.ptr, out_tokens_dev.ptr, NS * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream), "d2h out");
-            check_cuda(cudaStreamSynchronize(stream), "sync greedy");
-            std::memcpy(out_tokens_ptr, h_out_tokens.ptr, NS * sizeof(uint32_t));
+        if (is_canonical_decode && !decode_graphs.count(T)) capture_decode_graph(T, false);
+        check_cuda(cudaMemcpyAsync(d_meta_packed.ptr, slot.metadata.ptr, bytes, cudaMemcpyHostToDevice, stream), "upload step");
+        if (is_canonical_decode) {
+            check_cuda(cudaGraphLaunch(decode_graphs.at(T).exec, stream), "launch decode graph");
         } else {
-            const size_t V = cfg.vocab_size;
-            std::vector<__nv_bfloat16> host_logits(NS * V);
-            check_cuda(cudaMemcpyAsync(host_logits.data(), logits_buf.ptr, NS * V * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream), "d2h logits");
-            check_cuda(cudaStreamSynchronize(stream), "sync non-greedy");
-            for (size_t s = 0; s < NS; ++s) {
-                if (sampling_ptr[s].temperature <= 0.0f) {
-                    const __nv_bfloat16* row = host_logits.data() + s * V;
-                    float best = -INFINITY;
-                    uint32_t best_id = 0;
-                    for (size_t i = 0; i < V; ++i) {
-                        float v = __bfloat162float(row[i]);
-                        if (v > best) { best = v; best_id = static_cast<uint32_t>(i); }
-                    }
-                    out_tokens_ptr[s] = best_id;
-                } else {
-                    out_tokens_ptr[s] = sample_non_greedy_host(host_logits.data() + s * V, sample_seq_ids_ptr[s], sampling_ptr[s]);
-                }
-            }
+            launch_general_forward(T, num_seqs, stride, NS);
         }
+
+        // The next embedding reads out_tokens_dev directly. Snapshot before its sampler overwrites it.
+        if (NS) {
+            check_cuda(cudaMemcpyAsync(slot.snapshot.ptr, out_tokens_dev.ptr, NS * sizeof(uint32_t),
+                                       cudaMemcpyDeviceToDevice, stream), "snapshot samples");
+        }
+        check_cuda(cudaEventRecord(slot.computed, stream), "record compute");
+        check_cuda(cudaStreamWaitEvent(copy_stream, slot.computed, 0), "wait for samples");
+        if (NS) {
+            check_cuda(cudaMemcpyAsync(slot.tokens.ptr, slot.snapshot.ptr, NS * sizeof(uint32_t),
+                                       cudaMemcpyDeviceToHost, copy_stream), "download samples");
+        }
+        check_cuda(cudaEventRecord(slot.copied, copy_stream), "record copy");
+        slot.pending = true;
+        slot.count = last_count = NS;
+        uint32_t submitted = next_slot;
+        next_slot ^= 1;
+        return submitted;
+    }
+
+    void collect_step(uint32_t index, uint32_t* tokens, size_t count) {
+        if (index >= 2 || !slots[index].pending) throw std::runtime_error("invalid or idle step slot");
+        StepSlot& slot = slots[index];
+        slot.pending = false;
+        check_cuda(cudaEventSynchronize(slot.copied), "collect step");
+        if (slot.count != count || (count && !tokens)) throw std::runtime_error("collect_step output length mismatch");
+        if (count) std::memcpy(tokens, slot.tokens.ptr, count * sizeof(uint32_t));
     }
 };
 
 bool validate_config(const PerfuseCudaModelConfig* cfg) {
     if (!cfg) { set_error("null model config"); return false; }
-    if (cfg->vocab_size == 0 || cfg->hidden_size == 0 || cfg->intermediate_size == 0 ||
+    if (cfg->vocab_size == 0 || cfg->vocab_size > INT_MAX || cfg->hidden_size == 0 || cfg->intermediate_size == 0 ||
         cfg->num_hidden_layers == 0 || cfg->num_attention_heads == 0 ||
         cfg->num_key_value_heads == 0 || cfg->head_dim == 0 || cfg->max_seq_len == 0) {
         set_error("model config dimensions must be > 0");
@@ -3552,6 +3402,7 @@ int32_t perfuse_cuda_create(const PerfuseCudaModelConfig* cfg, uint64_t* out_han
         auto state = std::make_unique<Qwen3CudaState>();
         state->cfg = *cfg;
         check_cuda(cudaStreamCreateWithFlags(&state->stream, cudaStreamNonBlocking), "cudaStreamCreateWithFlags");
+        check_cuda(cudaStreamCreateWithFlags(&state->copy_stream, cudaStreamNonBlocking), "create copy stream");
         check_cublas(cublasLtCreate(&state->lt_handle), "cublasLtCreate");
         *out_handle = reinterpret_cast<uint64_t>(state.release());
         return 0;
@@ -3646,6 +3497,62 @@ int32_t perfuse_cuda_finalize(uint64_t handle, uint32_t num_kv_blocks, uint32_t 
     }
 }
 
+int32_t perfuse_cuda_submit_step(
+    uint64_t handle,
+    const uint32_t* token_ids_ptr, size_t token_ids_len,
+    const int32_t* prev_sample_slots_ptr, size_t prev_sample_slots_len,
+    const uint32_t* positions_ptr, size_t positions_len,
+    const int32_t* slot_mapping_ptr, size_t slot_mapping_len,
+    const uint32_t* query_starts_ptr, size_t query_starts_len,
+    const uint32_t* context_lens_ptr, size_t context_lens_len,
+    const int32_t* block_tables_ptr, size_t block_tables_len,
+    uint32_t max_blocks_per_seq,
+    const uint32_t* sample_token_indices_ptr, size_t sample_token_indices_len,
+    const uint64_t* sample_seq_ids_ptr, size_t sample_seq_ids_len,
+    const PerfuseCudaSamplingParams* sampling_ptr, size_t sampling_len,
+    uint32_t* out_slot
+) {
+    clear_error();
+    if (handle == 0) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        if (!out_slot) throw std::runtime_error("null out_slot");
+        *out_slot = state->submit_step(
+            token_ids_ptr, token_ids_len,
+            prev_sample_slots_ptr, prev_sample_slots_len,
+            positions_ptr, positions_len,
+            slot_mapping_ptr, slot_mapping_len,
+            query_starts_ptr, query_starts_len,
+            context_lens_ptr, context_lens_len,
+            block_tables_ptr, block_tables_len,
+            max_blocks_per_seq,
+            sample_token_indices_ptr, sample_token_indices_len,
+            sample_seq_ids_ptr, sample_seq_ids_len,
+            sampling_ptr, sampling_len
+        );
+        return 0;
+    } catch (const std::exception& e) {
+        // A partially queued copy must finish before this pinned slot can be reused.
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        cudaStreamSynchronize(state->stream);
+        cudaStreamSynchronize(state->copy_stream);
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_collect_step(uint64_t handle, uint32_t slot, uint32_t* tokens, size_t count) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle))->collect_step(slot, tokens, count);
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
 int32_t perfuse_cuda_execute_step(
     uint64_t handle,
     const uint32_t* token_ids_ptr, size_t token_ids_len,
@@ -3660,34 +3567,19 @@ int32_t perfuse_cuda_execute_step(
     const PerfuseCudaSamplingParams* sampling_ptr, size_t sampling_len,
     uint32_t* out_tokens_ptr, size_t out_tokens_len
 ) {
-    clear_error();
-    if (handle == 0) { set_error("invalid model handle"); return -1; }
-    try {
-        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-        state->execute_step(
-            token_ids_ptr, token_ids_len,
-            positions_ptr, positions_len,
-            slot_mapping_ptr, slot_mapping_len,
-            query_starts_ptr, query_starts_len,
-            context_lens_ptr, context_lens_len,
-            block_tables_ptr, block_tables_len,
-            max_blocks_per_seq,
-            sample_token_indices_ptr, sample_token_indices_len,
-            sample_seq_ids_ptr, sample_seq_ids_len,
-            sampling_ptr, sampling_len,
-            out_tokens_ptr, out_tokens_len
-        );
-        return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    }
+    uint32_t slot;
+    int32_t rc = perfuse_cuda_submit_step(handle, token_ids_ptr, token_ids_len, nullptr, 0,
+        positions_ptr, positions_len, slot_mapping_ptr, slot_mapping_len, query_starts_ptr, query_starts_len,
+        context_lens_ptr, context_lens_len, block_tables_ptr, block_tables_len, max_blocks_per_seq,
+        sample_token_indices_ptr, sample_token_indices_len, sample_seq_ids_ptr, sample_seq_ids_len,
+        sampling_ptr, sampling_len, &slot);
+    return rc ? rc : perfuse_cuda_collect_step(handle, slot, out_tokens_ptr, out_tokens_len);
 }
 
 void perfuse_cuda_release_seq(uint64_t handle, uint64_t seq_id) {
     if (handle == 0) return;
     auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-    state->seq_rngs.erase(seq_id);
+    state->sample_steps.erase(seq_id);
 }
 
 void perfuse_cuda_destroy(uint64_t handle) {

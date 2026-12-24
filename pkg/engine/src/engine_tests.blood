@@ -1,20 +1,53 @@
 namespace engine
 
-priv layer MockBatchRunner: core.ModelRunner {
+priv struct MockState {
+    slots: Vec<Vec<u32>>
+    busy: Vec<bool>
+    next: u32 = 0u32
+    overlapped: bool = false
+    relayed: u32 = 0u32
+    fail_collect: bool = false
+}
+
+priv layer MockBatchRunner(st: std.sync.Shared<std.sync.Mutex<MockState>>): core.ModelRunner {
     fn init_model(_cfg: core.ModelConfig) -> u64 fails { core.EngineError } { 1u64 }
     fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
     fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
-    fn execute_step(_h: u64, batch: core.StepBatch, mut out_tokens: [u32]) fails { core.EngineError } {
-        for i in 0u64..batch.sample_token_indices.len() {
-            let tok_idx = batch.sample_token_indices[i].to_u64()
-            let prev_tok = batch.token_ids[tok_idx]
-            let pos = batch.positions[tok_idx]
-            if pos >= 6u32 {
-                out_tokens[i] = 999u32
-            } else {
-                out_tokens[i] = prev_tok + 1u32
+    fn submit_step(_h: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
+        if batch.token_ids.contains(1000u32) { fail core.EngineError.Backend { msg: "token out of range" } }
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let slot = s.next
+            let prev = 1u32 - slot
+            assert !s.busy[slot.to_u64()]
+            if s.busy[prev.to_u64()] { s.overlapped = true }
+            let out: Vec<u32> = []
+            for idx in batch.sample_token_indices {
+                let i = idx.to_u64()
+                let relay = if batch.prev_sample_slots.is_empty() { -1i32 } else { batch.prev_sample_slots[i] }
+                let token = if relay >= 0i32 {
+                    assert s.busy[prev.to_u64()]
+                    s.relayed += 1u32
+                    s.slots[prev.to_u64()][relay.to_u64()]
+                } else {
+                    batch.token_ids[i]
+                }
+                out.push(if batch.positions[i] >= 6u32 { 999u32 } else { token + 1u32 })
             }
-        }
+            s.slots[slot.to_u64()] = out
+            s.busy[slot.to_u64()] = true
+            s.next = prev
+            slot
+        })
+    }
+    fn collect_step(_h: u64, slot: u32, mut out_tokens: [u32]) fails { core.EngineError } {
+        let failed = std.sync.Shared.with_mutex(st, { mut s =>
+            let i = slot.to_u64()
+            assert s.busy[i] && out_tokens.len() == s.slots[i].len()
+            s.busy[i] = false
+            for k in 0u64..out_tokens.len() { out_tokens[k] = s.slots[i][k] }
+            std.mem.replace(mut s.fail_collect, false)
+        })
+        if failed { fail core.EngineError.Backend { msg: "collection failed" } }
     }
     fn release_seq(_h: u64, _seq_id: u64) {}
     fn destroy_model(_h: u64) {}
@@ -65,7 +98,9 @@ priv fn collect_events(move ch: std.sync.Channel<TokenEvent>) -> (Vec<u32>, Opti
 }
 
 test "continuous batching with chunked prefill, preemption, and mid-batch cancel recovers 100% kv blocks" {
-    provide { MockBatchRunner, NoopNotifier } {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
         // Tiny KV pool (3 blocks x 2 tokens = 6 tokens) + tiny token budget (3) forces BOTH
         // chunked prefill AND preemption/recompute across 3 concurrent requests!
         let model = test_model(3u32, 2u32, 16u32)?
@@ -84,7 +119,7 @@ test "continuous batching with chunked prefill, preemption, and mid-batch cancel
         defer std.sync.Shared.release_atomic(move c1)
         waiting.push_linear(SeqState {
             seq_id: 1u64, all_tokens: [10u32, 11u32, 12u32, 13u32], num_computed: 0u32,
-            step_tokens: 0u32, needs_sample: false, generated_count: 0u32, max_new_tokens: 2u32,
+            step_tokens: 0u32, generated_count: 0u32, max_new_tokens: 2u32,
             sampling: core.SamplingParams.greedy(), blocks: Vec.new_linear<kv.BlockLease>(),
             cancel: move c1_s, tx: ch1.sink(),
         })
@@ -95,7 +130,7 @@ test "continuous batching with chunked prefill, preemption, and mid-batch cancel
         defer std.sync.Shared.release_atomic(move c2)
         waiting.push_linear(SeqState {
             seq_id: 2u64, all_tokens: [20u32, 21u32], num_computed: 0u32,
-            step_tokens: 0u32, needs_sample: false, generated_count: 0u32, max_new_tokens: 4u32,
+            step_tokens: 0u32, generated_count: 0u32, max_new_tokens: 4u32,
             sampling: core.SamplingParams.greedy(), blocks: Vec.new_linear<kv.BlockLease>(),
             cancel: move c2_s, tx: ch2.sink(),
         })
@@ -106,21 +141,27 @@ test "continuous batching with chunked prefill, preemption, and mid-batch cancel
         defer std.sync.Shared.release_atomic(move c3)
         waiting.push_linear(SeqState {
             seq_id: 3u64, all_tokens: [30u32, 31u32], num_computed: 0u32,
-            step_tokens: 0u32, needs_sample: false, generated_count: 0u32, max_new_tokens: 3u32,
+            step_tokens: 0u32, generated_count: 0u32, max_new_tokens: 3u32,
             sampling: core.SamplingParams.greedy(), blocks: Vec.new_linear<kv.BlockLease>(),
             cancel: move c3_s, tx: ch3.sink(),
         })
 
+        let pending: Option<core.StepTicket> = .None
         let steps = 0u32
-        while (!waiting.is_empty() || !running.is_empty()) && steps < 40u32 {
+        while (!waiting.is_empty() || !running.is_empty() || pending.is_some()) && steps < 40u32 {
             // Cancel request 2 mid-flight after 2 steps.
             if steps == 2u32 {
                 std.sync.Shared.with<std.sync.Atomic<bool>, ()>(c2, { a => a.store(true, std.sync.Ordering.Release) })
             }
-            let _ = step_once(model, mut alloc, cfg, mut waiting, mut running, mut batch, mut out_tokens)
+            let _ = step_once(model, mut alloc, cfg, mut waiting, mut running, mut batch, mut out_tokens, mut pending)
             steps = steps + 1u32
         }
 
+        assert pending.is_none()
+        assert (try collect(model, move pending, mut out_tokens)).is_ok()
+        assert std.sync.Shared.with_mutex(st, { s =>
+            !s.busy[0] && !s.busy[1] && s.overlapped && s.relayed > 0u32
+        })
         assert waiting.is_empty()
         assert running.is_empty()
         // Zero KV block leaks!
@@ -141,7 +182,9 @@ test "continuous batching with chunked prefill, preemption, and mid-batch cancel
 }
 
 test "real preemption recomputes without duplicate tokens and preserves fifo" {
-    provide { MockBatchRunner, NoopNotifier } {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
         // 2 blocks x 2 tokens = 4 tokens total.
         // Step 1: seq1 (prompt len 2 -> 1 blk) + seq2 (prompt len 2 -> 1 blk) both run and emit 1 token each.
         // Step 2: seq1 expands to pos 2 (needs 2nd blk) -> MUST preempt seq2 (no cancel!), freeing seq2's block.
@@ -162,7 +205,7 @@ test "real preemption recomputes without duplicate tokens and preserves fifo" {
         defer std.sync.Shared.release_atomic(move c1)
         waiting.push_linear(SeqState {
             seq_id: 1u64, all_tokens: [10u32, 11u32], num_computed: 0u32,
-            step_tokens: 0u32, needs_sample: false, generated_count: 0u32, max_new_tokens: 3u32,
+            step_tokens: 0u32, generated_count: 0u32, max_new_tokens: 3u32,
             sampling: core.SamplingParams.greedy(), blocks: Vec.new_linear<kv.BlockLease>(),
             cancel: move c1_s, tx: ch1.sink(),
         })
@@ -173,17 +216,23 @@ test "real preemption recomputes without duplicate tokens and preserves fifo" {
         defer std.sync.Shared.release_atomic(move c2)
         waiting.push_linear(SeqState {
             seq_id: 2u64, all_tokens: [20u32, 21u32], num_computed: 0u32,
-            step_tokens: 0u32, needs_sample: false, generated_count: 0u32, max_new_tokens: 2u32,
+            step_tokens: 0u32, generated_count: 0u32, max_new_tokens: 2u32,
             sampling: core.SamplingParams.greedy(), blocks: Vec.new_linear<kv.BlockLease>(),
             cancel: move c2_s, tx: ch2.sink(),
         })
 
+        let pending: Option<core.StepTicket> = .None
         let steps = 0u32
-        while (!waiting.is_empty() || !running.is_empty()) && steps < 20u32 {
-            let _ = step_once(model, mut alloc, cfg, mut waiting, mut running, mut batch, mut out_tokens)
+        while (!waiting.is_empty() || !running.is_empty() || pending.is_some()) && steps < 20u32 {
+            let _ = step_once(model, mut alloc, cfg, mut waiting, mut running, mut batch, mut out_tokens, mut pending)
             steps = steps + 1u32
         }
 
+        assert pending.is_none()
+        assert (try collect(model, move pending, mut out_tokens)).is_ok()
+        assert std.sync.Shared.with_mutex(st, { s =>
+            !s.busy[0] && !s.busy[1] && s.overlapped && s.relayed > 0u32
+        })
         assert waiting.is_empty() && running.is_empty()
         assert alloc.num_free() == 2u64
 
@@ -194,6 +243,76 @@ test "real preemption recomputes without duplicate tokens and preserves fifo" {
         assert t1.len() == 3u64 && t1[0] == 12u32 && t1[1] == 13u32 && t1[2] == 14u32
         assert t2.len() == 2u64 && t2[0] == 22u32 && t2[1] == 23u32
 
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+}
+
+test "failed collect drains the dependent ticket and releases the sequence before reuse" {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false], fail_collect: true })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st) } {
+        let model = test_model(4u32, 2u32, 8u32)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(model.num_kv_blocks, model.block_size)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let next_id = 1u64
+        let ch = std.sync.Channel.new<TokenEvent>(8u64)
+        let req = EngineRequest.new([1u32, 2u32], 5u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch.sink())
+        enqueue(move req, mut waiting, mut next_id)
+        for _ in 0u64..2u64 {
+            let _ = step_once(model, mut alloc, EngineConfig {}, mut waiting, mut running, mut batch, mut out, mut pending)
+        }
+        assert ch.try_recv() is .Ok(.Failed { .. })
+        std.sync.Channel.release(move ch)
+        assert pending.is_none() && running.is_empty() && waiting.is_empty()
+        assert std.sync.Shared.with_mutex(st, { s => s.overlapped && !s.busy[0] && !s.busy[1] })
+        assert alloc.num_free() == 4u64
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+        let ids: Vec<u32> = [13u32]
+        let result = model.generate(ids.view_of(), 8u32, core.SamplingParams.greedy())?
+        assert result.finish_reason == .Stop && result.tokens.len() == 7u64
+        assert std.sync.Shared.with_mutex(st, { s => !s.busy[0] && !s.busy[1] })
+    }
+}
+
+test "rejected lookahead does not erase a completed sibling" {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st) } {
+        let model = test_model(2u32, 2u32, 4u32)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(2u32, 2u32)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let next_id = 1u64
+        let good = std.sync.Channel.new<TokenEvent>(8u64)
+        let bad = std.sync.Channel.new<TokenEvent>(8u64)
+        enqueue(EngineRequest.new([32u32], 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), good.sink()), mut waiting, mut next_id)
+        enqueue(EngineRequest.new([1000u32], 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), bad.sink()), mut waiting, mut next_id)
+        for _ in 0u64..2u64 {
+            let cfg = EngineConfig { max_num_batched_tokens: 1u32 }
+            let _ = step_once(model, mut alloc, cfg, mut waiting, mut running, mut batch, mut out, mut pending)
+        }
+        assert bad.try_recv() is .Ok(.Failed { .. })
+        std.sync.Channel.release(move bad)
+        let (toks, reason) = collect_events(move good)
+        assert reason == .Some(core.FinishReason.Length) && toks.len() == 1u64 && toks[0] == 33u32
+        assert pending.is_none() && running.is_empty() && waiting.is_empty()
+        assert alloc.num_free() == 2u64
+        assert (try collect(model, move pending, mut out)).is_ok()
         std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
         std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
     }

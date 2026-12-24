@@ -2,6 +2,8 @@
 
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 #include <torch/torch.h>
+#include <c10/core/Event.h>
+#include <c10/core/StreamGuard.h>
 
 #include <algorithm>
 #include <cmath>
@@ -74,6 +76,20 @@ struct Qwen3PagedModelState {
 
     // Per-sequence RNG generators for reproducible seeded sampling across steps.
     std::unordered_map<uint64_t, torch::Generator> seq_rngs;
+
+    // Double-buffered async-contract slots + last sampled token relay buffer.
+    static constexpr uint32_t NUM_SLOTS = 2;
+    struct PendingSlot {
+        bool in_flight = false;
+        torch::Tensor out_tokens;
+        torch::Tensor samples;
+        c10::Event computed{c10::DeviceType::CUDA};
+        c10::Event copied{c10::DeviceType::CUDA};
+    };
+    PendingSlot slots[NUM_SLOTS];
+    uint32_t next_slot = 0;
+    torch::Tensor last_sampled_tokens;
+    std::optional<c10::Stream> copy_stream;
 
     bool finalized = false;
 
@@ -173,9 +189,9 @@ struct Qwen3PagedModelState {
         finalized = true;
     }
 
-    uint32_t sample_one(const torch::Tensor& logits, uint64_t seq_id, const PerfuseSamplingParams& sp) {
+    torch::Tensor sample_one(const torch::Tensor& logits, uint64_t seq_id, const PerfuseSamplingParams& sp) {
         if (sp.temperature <= 0.0f) {
-            return static_cast<uint32_t>(logits.argmax(-1).item<int64_t>());
+            return logits.argmax(-1);
         }
         c10::optional<at::Generator> gen = c10::nullopt;
         if (sp.seed != 0) {
@@ -189,7 +205,8 @@ struct Qwen3PagedModelState {
             }
             gen = it->second;
         }
-        auto scaled = logits.to(torch::kFloat32) / static_cast<double>(sp.temperature);
+        auto values = logits.to(torch::kFloat32);
+        auto scaled = (values - values.max()) / static_cast<double>(sp.temperature);
         if (sp.top_k > 0 && sp.top_k < cfg.vocab_size) {
             auto topk = torch::topk(scaled, static_cast<int64_t>(sp.top_k));
             auto threshold = std::get<0>(topk)[-1];
@@ -206,13 +223,21 @@ struct Qwen3PagedModelState {
             sorted_probs.masked_fill_(remove_mask, 0.0);
             sorted_probs = sorted_probs / sorted_probs.sum();
             auto picked = torch::multinomial(sorted_probs, 1, /*replacement=*/false, gen);
-            return static_cast<uint32_t>(sorted_indices.index({picked}).item<int64_t>());
+            return sorted_indices.index_select(0, picked).squeeze(0);
         }
-        return static_cast<uint32_t>(torch::multinomial(probs, 1, /*replacement=*/false, gen).item<int64_t>());
+        return torch::multinomial(probs, 1, /*replacement=*/false, gen).squeeze(0);
     }
 
-    void execute_step(
+    torch::Tensor indices(const std::vector<int64_t>& ids) const {
+        auto host = torch::empty({static_cast<int64_t>(ids.size())},
+                                 torch::TensorOptions().dtype(torch::kInt64).pinned_memory(device.is_cuda()));
+        std::memcpy(host.data_ptr(), ids.data(), ids.size() * sizeof(int64_t));
+        return host.to(device, /*non_blocking=*/true);
+    }
+
+    torch::Tensor forward(
         const uint32_t* token_ids_ptr, size_t token_ids_len,
+        const int32_t* prev_sample_slots_ptr, size_t prev_sample_slots_len,
         const uint32_t* positions_ptr, size_t positions_len,
         const int32_t* slot_mapping_ptr, size_t slot_mapping_len,
         const uint32_t* query_starts_ptr, size_t query_starts_len,
@@ -221,14 +246,16 @@ struct Qwen3PagedModelState {
         uint32_t max_blocks_per_seq,
         const uint32_t* sample_token_indices_ptr, size_t sample_token_indices_len,
         const uint64_t* sample_seq_ids_ptr, size_t sample_seq_ids_len,
-        const PerfuseSamplingParams* sampling_ptr, size_t sampling_len,
-        uint32_t* out_tokens_ptr, size_t out_tokens_len
+        const PerfuseSamplingParams* sampling_ptr, size_t sampling_len
     ) {
         if (!finalized) {
             throw std::runtime_error("model is not finalized");
         }
         if (token_ids_len == 0) {
             throw std::runtime_error("token_ids_len must be > 0");
+        }
+        if (prev_sample_slots_len != 0 && prev_sample_slots_len != token_ids_len) {
+            throw std::runtime_error("prev_sample_slots length mismatch with token_ids");
         }
         if (positions_len != token_ids_len || slot_mapping_len != token_ids_len) {
             throw std::runtime_error("positions/slot_mapping length mismatch with token_ids");
@@ -244,8 +271,7 @@ struct Qwen3PagedModelState {
             throw std::runtime_error("block_tables length mismatch");
         }
         if (sample_seq_ids_len != sample_token_indices_len ||
-            sampling_len != sample_token_indices_len ||
-            out_tokens_len != sample_token_indices_len) {
+            sampling_len != sample_token_indices_len) {
             throw std::runtime_error("sampling arrays length mismatch");
         }
 
@@ -253,11 +279,24 @@ struct Qwen3PagedModelState {
 
         const int64_t total_tokens = static_cast<int64_t>(token_ids_len);
         std::vector<int64_t> ids_i64(token_ids_len);
+        std::vector<int64_t> relay_src, relay_dst;
         std::vector<int64_t> pos_i64(token_ids_len);
         std::vector<int64_t> slots_i64(token_ids_len);
         for (size_t i = 0; i < token_ids_len; ++i) {
-            if (token_ids_ptr[i] >= cfg.vocab_size) {
-                throw std::runtime_error("token id out of range: " + std::to_string(token_ids_ptr[i]));
+            uint32_t tid = token_ids_ptr[i];
+            if (prev_sample_slots_len > 0 && prev_sample_slots_ptr[i] >= 0) {
+                size_t pslot = static_cast<size_t>(prev_sample_slots_ptr[i]);
+                if (!last_sampled_tokens.defined() || pslot >= static_cast<size_t>(last_sampled_tokens.numel())) {
+                    throw std::runtime_error("prev_sample_slot out of range: " + std::to_string(prev_sample_slots_ptr[i]));
+                }
+                relay_src.push_back(static_cast<int64_t>(pslot));
+                relay_dst.push_back(static_cast<int64_t>(i));
+                tid = 0;
+            } else if (prev_sample_slots_len > 0 && prev_sample_slots_ptr[i] < -1) {
+                throw std::runtime_error("invalid prev_sample_slot: " + std::to_string(prev_sample_slots_ptr[i]));
+            }
+            if (tid >= cfg.vocab_size) {
+                throw std::runtime_error("token id out of range: " + std::to_string(tid));
             }
             if (positions_ptr[i] >= cfg.max_seq_len) {
                 throw std::runtime_error("position out of range: " + std::to_string(positions_ptr[i]));
@@ -265,15 +304,17 @@ struct Qwen3PagedModelState {
             if (slot_mapping_ptr[i] < 0 || static_cast<int64_t>(slot_mapping_ptr[i]) >= total_kv_slots) {
                 throw std::runtime_error("kv slot out of range: " + std::to_string(slot_mapping_ptr[i]));
             }
-            ids_i64[i] = static_cast<int64_t>(token_ids_ptr[i]);
+            ids_i64[i] = static_cast<int64_t>(tid);
             pos_i64[i] = static_cast<int64_t>(positions_ptr[i]);
             slots_i64[i] = static_cast<int64_t>(slot_mapping_ptr[i]);
         }
 
-        auto i64_opts = torch::TensorOptions().dtype(torch::kInt64);
-        auto input_ids = torch::tensor(ids_i64, i64_opts).to(device);
-        auto pos_idx = torch::tensor(pos_i64, i64_opts).to(device);
-        auto slot_idx = torch::tensor(slots_i64, i64_opts).to(device);
+        auto input_ids = indices(ids_i64);
+        if (!relay_src.empty()) {
+            input_ids.index_copy_(0, indices(relay_dst), last_sampled_tokens.index_select(0, indices(relay_src)));
+        }
+        auto pos_idx = indices(pos_i64);
+        auto slot_idx = indices(slots_i64);
 
         // Pre-validate per-sequence metadata and build block index tensors on device once per step.
         std::vector<torch::Tensor> seq_block_tensors(num_seqs);
@@ -303,7 +344,7 @@ struct Qwen3PagedModelState {
                 }
                 blks[static_cast<size_t>(b)] = static_cast<int64_t>(row[b]);
             }
-            seq_block_tensors[s] = torch::tensor(blks, i64_opts).to(device);
+            seq_block_tensors[s] = indices(blks);
 
             if (q_len > 1) {
                 int64_t start_pos = ctx_len - q_len;
@@ -397,7 +438,7 @@ struct Qwen3PagedModelState {
         }
 
         if (sample_token_indices_len == 0) {
-            return;
+            return torch::empty({0}, torch::TensorOptions().dtype(torch::kInt64).device(device));
         }
 
         // Final norm + lm_head ONLY on tokens requested for sampling (skips mid-chunked-prefill!).
@@ -408,7 +449,7 @@ struct Qwen3PagedModelState {
             }
             sample_idx_i64[i] = static_cast<int64_t>(sample_token_indices_ptr[i]);
         }
-        auto sample_idx = torch::tensor(sample_idx_i64, i64_opts).to(device);
+        auto sample_idx = indices(sample_idx_i64);
         auto sampled_hidden = rms_norm(hidden.index_select(0, sample_idx), final_norm);
         auto logits_all = torch::linear(sampled_hidden, lm_head); // [num_samples, vocab_size]
 
@@ -420,16 +461,78 @@ struct Qwen3PagedModelState {
                 break;
             }
         }
-        if (all_greedy) {
-            auto picked = logits_all.argmax(-1).to(torch::kCPU);
-            auto acc = picked.accessor<int64_t, 1>();
-            for (size_t i = 0; i < sample_token_indices_len; ++i) {
-                out_tokens_ptr[i] = static_cast<uint32_t>(acc[static_cast<int64_t>(i)]);
-            }
+        if (all_greedy) return logits_all.argmax(-1);
+        std::vector<torch::Tensor> sampled;
+        for (size_t i = 0; i < sample_token_indices_len; ++i) {
+            sampled.push_back(sample_one(logits_all[static_cast<int64_t>(i)], sample_seq_ids_ptr[i], sampling_ptr[i]));
+        }
+        return torch::stack(sampled);
+    }
+
+    uint32_t submit_step(
+        const uint32_t* token_ids_ptr, size_t token_ids_len,
+        const int32_t* prev_sample_slots_ptr, size_t prev_sample_slots_len,
+        const uint32_t* positions_ptr, size_t positions_len,
+        const int32_t* slot_mapping_ptr, size_t slot_mapping_len,
+        const uint32_t* query_starts_ptr, size_t query_starts_len,
+        const uint32_t* context_lens_ptr, size_t context_lens_len,
+        const int32_t* block_tables_ptr, size_t block_tables_len,
+        uint32_t max_blocks_per_seq,
+        const uint32_t* sample_token_indices_ptr, size_t sample_token_indices_len,
+        const uint64_t* sample_seq_ids_ptr, size_t sample_seq_ids_len,
+        const PerfuseSamplingParams* sampling_ptr, size_t sampling_len
+    ) {
+        uint32_t slot = next_slot;
+        if (slots[slot].in_flight) {
+            throw std::runtime_error("async step slot already in flight (collect pending ticket first)");
+        }
+        PendingSlot& pending = slots[slot];
+        auto samples = forward(
+            token_ids_ptr, token_ids_len,
+            prev_sample_slots_ptr, prev_sample_slots_len,
+            positions_ptr, positions_len,
+            slot_mapping_ptr, slot_mapping_len,
+            query_starts_ptr, query_starts_len,
+            context_lens_ptr, context_lens_len,
+            block_tables_ptr, block_tables_len,
+            max_blocks_per_seq,
+            sample_token_indices_ptr, sample_token_indices_len,
+            sample_seq_ids_ptr, sample_seq_ids_len,
+            sampling_ptr, sampling_len
+        );
+        pending.samples = samples.to(torch::kInt32);
+        if (device.is_cuda()) {
+            c10::impl::VirtualGuardImpl guard(device.type());
+            if (!copy_stream) copy_stream = guard.getStreamFromGlobalPool(device);
+            pending.computed.record(guard.getStream(device));
+            c10::StreamGuard copy_guard(*copy_stream);
+            pending.computed.block(*copy_stream);
+            pending.out_tokens = torch::empty_like(pending.samples,
+                torch::TensorOptions().device(torch::kCPU).pinned_memory(true));
+            pending.samples.record_stream(*copy_stream);
+            pending.out_tokens.copy_(pending.samples, /*non_blocking=*/true);
+            pending.copied.record(*copy_stream);
         } else {
-            for (size_t i = 0; i < sample_token_indices_len; ++i) {
-                out_tokens_ptr[i] = sample_one(logits_all[static_cast<int64_t>(i)], sample_seq_ids_ptr[i], sampling_ptr[i]);
-            }
+            pending.out_tokens = pending.samples;
+        }
+        last_sampled_tokens = std::move(samples);
+        pending.in_flight = true;
+        next_slot = (slot + 1) % NUM_SLOTS;
+        return slot;
+    }
+
+    void collect_step(uint32_t slot, uint32_t* out_tokens_ptr, size_t out_tokens_len) {
+        if (slot >= NUM_SLOTS || !slots[slot].in_flight) {
+            throw std::runtime_error("invalid or idle step slot in collect_step");
+        }
+        PendingSlot& pending = slots[slot];
+        pending.in_flight = false;
+        if (device.is_cuda()) pending.copied.synchronize();
+        if (out_tokens_len != static_cast<size_t>(pending.out_tokens.numel()) || (out_tokens_len && !out_tokens_ptr)) {
+            throw std::runtime_error("collect_step out_tokens_len mismatch");
+        }
+        if (out_tokens_len) {
+            std::memcpy(out_tokens_ptr, pending.out_tokens.data_ptr(), out_tokens_len * sizeof(uint32_t));
         }
     }
 };
@@ -561,6 +664,66 @@ int32_t perfuse_torch_finalize(uint64_t handle, uint32_t num_kv_blocks, uint32_t
     }
 }
 
+int32_t perfuse_torch_submit_step(
+    uint64_t handle,
+    const uint32_t* token_ids_ptr, size_t token_ids_len,
+    const int32_t* prev_sample_slots_ptr, size_t prev_sample_slots_len,
+    const uint32_t* positions_ptr, size_t positions_len,
+    const int32_t* slot_mapping_ptr, size_t slot_mapping_len,
+    const uint32_t* query_starts_ptr, size_t query_starts_len,
+    const uint32_t* context_lens_ptr, size_t context_lens_len,
+    const int32_t* block_tables_ptr, size_t block_tables_len,
+    uint32_t max_blocks_per_seq,
+    const uint32_t* sample_token_indices_ptr, size_t sample_token_indices_len,
+    const uint64_t* sample_seq_ids_ptr, size_t sample_seq_ids_len,
+    const PerfuseSamplingParams* sampling_ptr, size_t sampling_len,
+    uint32_t* out_slot
+) {
+    clear_error();
+    try {
+        if (!out_slot) throw std::runtime_error("null out_slot");
+        *out_slot = as_state(handle)->submit_step(
+            token_ids_ptr, token_ids_len,
+            prev_sample_slots_ptr, prev_sample_slots_len,
+            positions_ptr, positions_len,
+            slot_mapping_ptr, slot_mapping_len,
+            query_starts_ptr, query_starts_len,
+            context_lens_ptr, context_lens_len,
+            block_tables_ptr, block_tables_len,
+            max_blocks_per_seq,
+            sample_token_indices_ptr, sample_token_indices_len,
+            sample_seq_ids_ptr, sample_seq_ids_len,
+            sampling_ptr, sampling_len
+        );
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    } catch (...) {
+        set_error("unknown C++ exception in perfuse_torch_submit_step");
+        return -1;
+    }
+}
+
+int32_t perfuse_torch_collect_step(
+    uint64_t handle,
+    uint32_t slot,
+    uint32_t* out_tokens_ptr,
+    size_t out_tokens_len
+) {
+    clear_error();
+    try {
+        as_state(handle)->collect_step(slot, out_tokens_ptr, out_tokens_len);
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    } catch (...) {
+        set_error("unknown C++ exception in perfuse_torch_collect_step");
+        return -1;
+    }
+}
+
 int32_t perfuse_torch_execute_step(
     uint64_t handle,
     const uint32_t* token_ids_ptr, size_t token_ids_len,
@@ -575,29 +738,13 @@ int32_t perfuse_torch_execute_step(
     const PerfuseSamplingParams* sampling_ptr, size_t sampling_len,
     uint32_t* out_tokens_ptr, size_t out_tokens_len
 ) {
-    clear_error();
-    try {
-        as_state(handle)->execute_step(
-            token_ids_ptr, token_ids_len,
-            positions_ptr, positions_len,
-            slot_mapping_ptr, slot_mapping_len,
-            query_starts_ptr, query_starts_len,
-            context_lens_ptr, context_lens_len,
-            block_tables_ptr, block_tables_len,
-            max_blocks_per_seq,
-            sample_token_indices_ptr, sample_token_indices_len,
-            sample_seq_ids_ptr, sample_seq_ids_len,
-            sampling_ptr, sampling_len,
-            out_tokens_ptr, out_tokens_len
-        );
-        return 0;
-    } catch (const std::exception& e) {
-        set_error(e.what());
-        return -1;
-    } catch (...) {
-        set_error("unknown C++ exception in perfuse_torch_execute_step");
-        return -1;
-    }
+    uint32_t slot;
+    int32_t rc = perfuse_torch_submit_step(handle, token_ids_ptr, token_ids_len, nullptr, 0,
+        positions_ptr, positions_len, slot_mapping_ptr, slot_mapping_len, query_starts_ptr, query_starts_len,
+        context_lens_ptr, context_lens_len, block_tables_ptr, block_tables_len, max_blocks_per_seq,
+        sample_token_indices_ptr, sample_token_indices_len, sample_seq_ids_ptr, sample_seq_ids_len,
+        sampling_ptr, sampling_len, &slot);
+    return rc ? rc : perfuse_torch_collect_step(handle, slot, out_tokens_ptr, out_tokens_len);
 }
 
 void perfuse_torch_release_seq(uint64_t handle, uint64_t seq_id) {

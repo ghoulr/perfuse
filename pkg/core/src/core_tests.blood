@@ -1,6 +1,12 @@
 namespace core
 
-priv layer FakeRunner: ModelRunner {
+priv struct FakeState {
+    slot0: Vec<u32>
+    slot1: Vec<u32>
+    next_slot: u32
+}
+
+priv layer FakeRunner(st: std.sync.Shared<std.sync.Mutex<FakeState>>): ModelRunner {
     fn init_model(cfg: ModelConfig) -> u64 fails { EngineError } {
         if cfg.vocab_size == 0u32 {
             fail EngineError.InvalidConfig { msg: "empty vocab" }
@@ -12,16 +18,33 @@ priv layer FakeRunner: ModelRunner {
 
     fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { EngineError } {}
 
-    fn execute_step(_h: u64, batch: StepBatch, mut out_tokens: [u32]) fails { EngineError } {
-        for i in 0u64..batch.sample_token_indices.len() {
-            let tok_idx = batch.sample_token_indices[i].to_u64()
-            let pos = batch.positions[tok_idx]
-            if pos >= 5u32 {
-                out_tokens[i] = 999u32
-            } else {
-                out_tokens[i] = batch.token_ids[tok_idx] + 1u32
+    fn submit_step(_h: u64, batch: StepBatch) -> u32 fails { EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let slot = s.next_slot
+            let out: Vec<u32> = []
+            for idx in batch.sample_token_indices {
+                let k = idx.to_u64()
+                let prev = if batch.prev_sample_slots.is_empty() { -1i32 } else { batch.prev_sample_slots[k] }
+                let id = if prev < 0i32 {
+                    batch.token_ids[k]
+                } else if slot == 0u32 {
+                    s.slot1[prev.to_u64()]
+                } else {
+                    s.slot0[prev.to_u64()]
+                }
+                out.push(if batch.positions[k] >= 5u32 { 999u32 } else { id + 1u32 })
             }
-        }
+            if slot == 0u32 { s.slot0 = out } else { s.slot1 = out }
+            s.next_slot = 1u32 - slot
+            slot
+        })
+    }
+
+    fn collect_step(_h: u64, slot: u32, mut out_tokens: [u32]) fails { EngineError } {
+        std.sync.Shared.with_mutex(st, { s =>
+            let src = if slot == 0u32 { s.slot0 } else { s.slot1 }
+            for i in 0u64..src.len() { out_tokens[i] = src[i] }
+        })
     }
 
     fn release_seq(_h: u64, _seq_id: u64) {}
@@ -30,7 +53,9 @@ priv layer FakeRunner: ModelRunner {
 }
 
 test "generate stops at eos with linear cleanup" {
-    provide { FakeRunner } {
+    let st = std.sync.Shared.new_mutex(FakeState { slot0: [], slot1: [], next_slot: 0u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { FakeRunner(st) } {
         let cfg = ModelConfig {
             vocab_size: 1000u32,
             hidden_size: 64u32,
@@ -68,7 +93,9 @@ test "generate stops at eos with linear cleanup" {
 }
 
 test "generate stops cleanly at max_seq_len without error" {
-    provide { FakeRunner } {
+    let st = std.sync.Shared.new_mutex(FakeState { slot0: [], slot1: [], next_slot: 0u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { FakeRunner(st) } {
         let cfg = ModelConfig {
             vocab_size: 1000u32,
             hidden_size: 64u32,

@@ -29,6 +29,7 @@ add_custom_command(
     DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/sampling.cuh"
     COMMENT "Compiling libperfuse_cuda_ops.so (${CUDA_ARCH})"
 )
 
