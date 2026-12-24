@@ -44,7 +44,7 @@ pub fn EngineRequest.drop_unused(move req: EngineRequest) {
 pub const SOLO_SLOTS: u32 = 2u32
 pub const PARALLEL_DEFAULT_SEQS: u32 = 16u32
 pub const DEFAULT_MTP_DRAFTS: u32 = 3u32
-pub const MAX_MTP_DRAFTS: u32 = 4u32
+pub const MAX_MTP_DRAFTS: u32 = core.MAX_MTP_DRAFTS
 
 @derive(Copy, Eq, Show)
 pub enum ScheduleMode {
@@ -78,6 +78,7 @@ priv linear struct SeqState {
     next_slot: i32 = -1i32
     generated_count: u32
     mtp_balance: i32 = 0i32
+    mtp_full_rounds: u32 = 0u32
     max_new_tokens: u32
     sampling: core.SamplingParams
     blocks: Vec<kv.BlockLease>

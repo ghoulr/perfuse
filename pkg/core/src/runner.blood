@@ -221,6 +221,8 @@ pub fn LoadedModel.collect_step(
     ModelRunner.collect_step(m.handle, slot, mut out_tokens)?
 }
 
+pub const MAX_MTP_DRAFTS: u32 = 7u32
+
 pub fn LoadedModel.submit_mtp_round(
     m: LoadedModel,
     seq_id: u64,
@@ -232,8 +234,8 @@ pub fn LoadedModel.submit_mtp_round(
     if !m.mtp_rounds {
         fail EngineError.InvalidConfig { msg: "MTP rounds are not configured on this model" }
     }
-    if drafts == 0u32 || drafts > 4u32 {
-        fail EngineError.InvalidConfig { msg: "MTP drafts must be in 1..4, got $drafts" }
+    if drafts == 0u32 || drafts > MAX_MTP_DRAFTS {
+        fail EngineError.InvalidConfig { msg: "MTP drafts must be in 1..$MAX_MTP_DRAFTS, got $drafts" }
     }
     if position.to_u64() + drafts.to_u64() + 1u64 > m.meta.config.max_seq_len.to_u64() {
         fail EngineError.InvalidConfig { msg: "MTP round exceeds max_seq_len ${m.meta.config.max_seq_len}" }

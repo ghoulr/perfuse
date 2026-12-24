@@ -1,17 +1,18 @@
 #pragma once
 
-// Fused small-batch EXL3 routed-expert kernels for Qwen4 MoE (T=1 and T=2..5).
+// Fused small-batch EXL3 routed-expert kernels for Qwen4 MoE (T=1 and T=2..8).
 // Preserves the exact bit-for-bit split-K and weighted reduction order across
-// T=1..5 while accelerating trellis streaming with 128-bit coalesced loads /
+// T=1..8 while accelerating trellis streaming with 128-bit coalesced loads /
 // cp.async, inline warp-level expert grouping, and high-occupancy 128-thread
 // batch tiles.
 
 namespace qwen4 {
 
-constexpr int MOE_SMALL_MAX_T = 5;
+constexpr int MOE_SMALL_MAX_T = 8;
 constexpr int MOE_SMALL_MAX_K = 16;
 constexpr int MOE_SMALL_MAX_M = MOE_SMALL_MAX_T * MOE_SMALL_MAX_K;
 constexpr int MOE_SMALL_MAX_I = 512;
+static_assert(MOE_SMALL_MAX_T <= 8 && MOE_SMALL_MAX_M <= 128, "One MMA tile with 7-bit item indices");
 
 struct MoeSmallScratch {
     DeviceBuf gu_counters;   // [K * (MOE_I / 128)] int32 (self-reset to 0 by last CTA)
@@ -120,9 +121,9 @@ __device__ __forceinline__ void moe_small_xform128(
     *reinterpret_cast<exl3::Pack<fp16>*>(dst + lane * 4) = res;
 }
 
-// Inline on-device expert grouping for M <= MOE_SMALL_MAX_M (80).
+// Inline on-device expert grouping for M <= MOE_SMALL_MAX_M (128).
 // Uses a zero-barrier warp ballot path for M <= 32 (covering T=2..4, K=8) and
-// a shared-memory fallback for 33 <= M <= 80. Splits any expert occurring more
+// a shared-memory fallback for 33 <= M <= 128. Splits any expert occurring more
 // than MOE_SMALL_MAX_T times into chunks of at most MOE_SMALL_MAX_T.
 struct MoeSmallGroupSmem {
     int32_t exp[MOE_SMALL_MAX_M];
@@ -538,10 +539,10 @@ void moe_small_t1_down_kernel(
 }
 
 // ============================================================================
-// T = 2..5 Grouped Multi-Row Fused Routed Expert Path (3-Kernel Pipeline)
+// T = 2..8 Grouped Multi-Row Fused Routed Expert Path (3-Kernel Pipeline)
 // ============================================================================
 
-// Kernel 1 (T=2..5): Inline grouped multi-row paired Gate+Up split-K with
+// Kernel 1 (T=2..8): Inline grouped multi-row paired Gate+Up split-K with
 // 128-bit streaming trellis loads (NT=4, 128 threads, 8 blocks/SM = 1024 CTAs
 // per wave) and zero inter-CTA atomics.
 // grid = (MOE_I / 128, M, sp_gu), block = 128 (2 Gate warps + 2 Up warps, NT=4).
@@ -572,7 +573,7 @@ void moe_small_batch_gate_up_kernel(
     alignas(16) __shared__ union {
         MoeSmallGroupSmem grp;
         struct {
-            fp16 x[2][2][MOE_SMALL_MAX_T][128]; // 5 KiB
+            fp16 x[2][2][MOE_SMALL_MAX_T][128]; // 8 KiB
             uint32_t w[4][128];                 // 2 KiB
         } lp;
     } smem;
@@ -708,7 +709,7 @@ void moe_small_batch_gate_up_kernel(
     }
 }
 
-// Kernel 2 (T=2..5): Counter-free ordered split-K reduction + output Hadamard +
+// Kernel 2 (T=2..8): Counter-free ordered split-K reduction + output Hadamard +
 // svh + SiLU*mul + Down input Hadamard.
 // grid = (MOE_I / 128, M), block = 32.
 __global__ void moe_small_batch_gu_epilogue_kernel(
@@ -756,7 +757,7 @@ __global__ void moe_small_batch_gu_epilogue_kernel(
     *reinterpret_cast<exl3::Pack<fp16>*>(x_rot_d + static_cast<size_t>(m) * outputs + out_col) = res;
 }
 
-// Kernel 3 (T=2..5): Inline grouped multi-row fused Down projection with
+// Kernel 3 (T=2..8): Inline grouped multi-row fused Down projection with
 // 128-bit streaming trellis loads (NT=4, 128 threads, 8 blocks/SM) and
 // last-CTA exact deterministic k=0..K-1 weighted reduction.
 // grid = (H / 128, M), block = 128 (WN=2, WK=2, NT=4).
@@ -785,10 +786,10 @@ void moe_small_batch_down_kernel(
     alignas(16) __shared__ union {
         MoeSmallGroupSmem grp;
         struct {
-            fp16 x[MOE_SMALL_MAX_T][MOE_SMALL_MAX_I]; // 5 KiB
+            fp16 x[MOE_SMALL_MAX_T][MOE_SMALL_MAX_I]; // 8 KiB
             uint32_t w[4][128];                       // 2 KiB
         } lp;
-        float out[WK][MOE_SMALL_MAX_T][128];          // 5 KiB
+        float out[WK][MOE_SMALL_MAX_T][128];          // 8 KiB
     } smem;
     __shared__ uint64_t s_items_pk;
 

@@ -4,8 +4,10 @@
 
 namespace qwen4_mtp {
 
-static constexpr uint32_t MAX_ROUND_DRAFTS = 4;
+static constexpr uint32_t MAX_ROUND_DRAFTS = 7;
 static constexpr uint32_t MAX_ROUND_VERIFY = MAX_ROUND_DRAFTS + 1;
+static_assert(MAX_ROUND_VERIFY <= qwen4::MOE_SMALL_MAX_T && MAX_ROUND_VERIFY <= qwen4::Engine::HC_FAST_MAX_ROWS,
+              "Verification must use small-row projections with the single-token reduction order");
 static_assert(MAX_ROUND_DRAFTS <= static_cast<uint32_t>(qwen4::Engine::QSA_MAX_ROLLBACK),
               "QSA trunk history must cover MAX_ROUND_DRAFTS rollback depth");
 
@@ -253,7 +255,7 @@ struct RoundsEngine {
     PinnedBuf h_result;    // [MAX_ROUND_VERIFY + 1] uint32
     DeviceBuf d_carry_src; // [1] int32: A - 1
 
-    // Per-GDN-layer saved verification inputs (~5 MiB total for 30 layers, K <= 5).
+    // Per-GDN-layer saved verification inputs (K <= MAX_ROUND_VERIFY).
     DeviceBuf saved_gdn_qkv_raw;  // [num_gdn_layers, MAX_ROUND_VERIFY, fdim_qkv] fp16
     DeviceBuf saved_gdn_qkv_conv; // [num_gdn_layers, MAX_ROUND_VERIFY, fdim_qkv] fp16
     DeviceBuf saved_gdn_beta;     // [num_gdn_layers, MAX_ROUND_VERIFY, NV] fp32
@@ -629,7 +631,7 @@ struct RoundsEngine {
             throw std::runtime_error("MTP rounds mode allows at most one in-flight ticket");
         }
         if (drafts == 0 || drafts > MAX_ROUND_DRAFTS) {
-            throw std::runtime_error("submit_mtp_round drafts must be in 1..4");
+            throw std::runtime_error("submit_mtp_round drafts must be in 1..7");
         }
         if (anchor >= q4.model_cfg.vocab_size) {
             throw std::runtime_error("submit_mtp_round anchor token id out of range");

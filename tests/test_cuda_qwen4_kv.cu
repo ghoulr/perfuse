@@ -772,7 +772,7 @@ void test_cancel_and_reuse() {
 // The first visual position of a pool may arrive before the remaining keys.
 // A rejected draft may also complete that pool speculatively and wrap the history.
 void test_qsa_history() {
-    constexpr int T = 32, DK = 128, CR = 4, BLOCK = 16, HIST = 8;
+    constexpr int T = 32, DK = 128, CR = 4, BLOCK = 16, HIST = 16;
     constexpr int WIDTH = 2 * DK;  // One query head and one key.
     using qwen4_kv::QsaRopePos;
     DevBuf qk, pool, hist, coords, positions, grid, slots, starts, lengths, pages, seq, norm, cos, sin;
@@ -816,7 +816,7 @@ void test_qsa_history() {
     check_cuda(cudaMemset(pool.ptr, 0, pool.bytes), "clear pooled keys");
     check_cuda(cudaMemset(coords.ptr, 0, coords.bytes), "clear pool positions");
     step(0, 14);
-    step(14, 5, true);  // Only position 14 is committed.
+    step(14, 8, true);  // Only position 14 is committed.
     step(15, 2);
     step(17, T - 17);
     auto actual = pool.download<fp16>(T / CR * DK);
@@ -826,7 +826,7 @@ void test_qsa_history() {
         const auto& r = saved[physical[t] / CR];
         require(r.pos == p[t] && r.row == hw[t].x && r.col == hw[t].y, "QSA visual pool start");
     }
-    std::printf("[PASS] QSA visual positions, split pools and four rejected draft tokens\n");
+    std::printf("[PASS] QSA visual positions, split pools and seven rejected draft tokens\n");
 }
 
 #if CUDART_VERSION >= 12080
@@ -837,7 +837,8 @@ void test_ngram_lookup() {
     pos.alloc(sizeof(uint32_t));
     anchor.alloc(sizeof(uint32_t));
     slot.alloc(sizeof(int32_t));
-    draft.alloc(4 * sizeof(uint32_t));
+    constexpr int drafts = 7;
+    draft.alloc(drafts * sizeof(uint32_t));
     cudaStream_t stream;
     cudaGraph_t graph;
     cudaGraphExec_t exec;
@@ -845,7 +846,7 @@ void test_ngram_lookup() {
     auto branch = speculative::capture_branch(stream, graph, 2, [&](cudaGraphConditionalHandle handle) {
         qwen4_ngram::propose_kernel<<<1, 512, 0, stream>>>(
             handle, history.as<uint32_t>(), pages.as<int32_t>(), slot.as<int32_t>(),
-            anchor.as<uint32_t>(), pos.as<uint32_t>(), draft.as<uint32_t>(), 16, 4);
+            anchor.as<uint32_t>(), pos.as<uint32_t>(), draft.as<uint32_t>(), 16, drafts);
     });
     speculative::capture(stream, branch.arms[0], [&] {
         check_cuda(cudaMemsetAsync(draft.ptr, 0xff, draft.bytes, stream), "MTP fallback marker");
@@ -860,7 +861,7 @@ void test_ngram_lookup() {
         anchor.upload(std::vector<uint32_t>{10 + last % period}, stream);
         slot.upload(std::vector<int32_t>{static_cast<int32_t>(last ^ 16)}, stream);
         check_cuda(cudaGraphLaunch(exec, stream), "ngram replay");
-        const auto got = draft.download<uint32_t>(4, stream);
+        const auto got = draft.download<uint32_t>(drafts, stream);
         for (uint32_t i = 0; i < got.size(); ++i) {
             const uint32_t expected = hit ? 10 + (last + i + 1) % period : 0xffffffffu;
             require(got[i] == expected, "ngram suffix boundary or periodic continuation");

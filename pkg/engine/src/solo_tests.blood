@@ -1319,7 +1319,7 @@ priv layer MtpMockRunner(st: std.sync.Shared<std.sync.Mutex<MtpMockState>>): cor
     ) -> u32 fails { core.EngineError } {
         let fail_now = std.sync.Shared.with_mutex(st, { mut s =>
             assert !s.in_flight
-            assert drafts >= 1u32 && drafts <= 4u32
+            assert drafts >= 1u32 && drafts <= MAX_MTP_DRAFTS
             let bs = s.block_size.to_u64()
             let need_blks = (position.to_u64() + drafts.to_u64() + 1u64 + bs - 1u64) / bs
             assert blocks.len() == need_blks
@@ -1424,9 +1424,9 @@ priv fn test_mtp_model(num_blocks: u32, block_size: u32, max_seq_len: u32) -> co
 }
 
 test "solo mtp runs variable-accept rounds, mid-round EOS, and max_seq_len truncation" {
-    // Accept an entire four-draft round, then shorten the window after repeated misses.
+    // Expand on full matches, then reject seven drafts and shrink after repeated misses.
     let st = std.sync.Shared.new_mutex(MtpMockState {
-        block_size: 4u32, eos_pos: 999u32, accept_pattern: [4u32, 5u32, 1u32, 1u32, 1u32, 3u32, 1u32],
+        block_size: 4u32, eos_pos: 999u32, accept_pattern: [4u32, 5u32, 8u32, 1u32, 1u32, 1u32, 3u32, 1u32],
     })
     defer std.sync.Shared.release_mutex(move st)
     provide { MtpMockRunner(st), NoopNotifier } {
@@ -1442,7 +1442,7 @@ test "solo mtp runs variable-accept rounds, mid-round EOS, and max_seq_len trunc
         let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 16u32 }
 
         let ch = std.sync.Channel.new<TokenEvent>(32u64)
-        waiting.push_linear(make_seq(1u64, [10u32, 11u32], 18u32, core.SamplingParams.greedy(),
+        waiting.push_linear(make_seq(1u64, [10u32, 11u32], 26u32, core.SamplingParams.greedy(),
             std.sync.Shared.new_atomic<bool>(false), ch.sink()))
 
         let steps = 0u32
@@ -1451,17 +1451,18 @@ test "solo mtp runs variable-accept rounds, mid-round EOS, and max_seq_len trunc
             assert pending.is_none()
             steps += 1u32
         }
-        // One prefill token, sixteen verified tokens, then a single ordinary step.
-        assert steps == 9u32
+        // One prefill token, twenty-four verified tokens, then a single ordinary step.
+        assert steps == 10u32
         assert alloc.num_free() == 16u64
         assert std.sync.Shared.with_mutex(st, { s =>
-            !s.in_flight && s.normal_steps == 2u32 && s.mtp_rounds == 7u32 &&
+            !s.in_flight && s.normal_steps == 2u32 && s.mtp_rounds == 8u32 &&
                 s.mtp_drafts_seen[0] == 3u32 && s.mtp_drafts_seen[1] == 4u32 &&
-                s.mtp_drafts_seen[5] == 2u32 && s.mtp_drafts_seen[6] == 1u32
+                s.mtp_drafts_seen[2] == 7u32 && s.mtp_drafts_seen[3] == 7u32 &&
+                s.mtp_drafts_seen[4] == 3u32 && s.mtp_drafts_seen[5] == 2u32 && s.mtp_drafts_seen[7] == 1u32
         })
         let (toks, fin) = collect_events(move ch)
-        assert fin == .Some(core.FinishReason.Length) && toks.len() == 18u64
-        for i in 0u64..18u64 {
+        assert fin == .Some(core.FinishReason.Length) && toks.len() == 26u64
+        for i in 0u64..26u64 {
             assert toks[i] == 12u32 + i.to_u32()
         }
 

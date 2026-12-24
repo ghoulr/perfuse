@@ -264,7 +264,7 @@ int32_t perfuse_cuda_qwen4_mtp_draft(
  *   - Regular submit_step calls must provide explicit token_ids (prev_sample_slots empty or all -1)
  *     with at most one ticket in flight. CUDA primes MTP KV and carry state for text sequences.
  *     Sequences containing images use regular steps and cannot submit speculative rounds.
- *   - submit_mtp_round drafts `drafts` (1..4) tokens from (anchor, position), verifies [anchor, d_0..d_{W-1}]
+ *   - submit_mtp_round drafts `drafts` (1..7) tokens from (anchor, position), verifies [anchor, d_0..d_{W-1}]
  *     with the target model, rolls back/commits GDN, conv, PLE, QSA, and MTP state to position + A,
  *     and returns a single ticket slot.
  *   - collect_mtp_round waits for the round, writes the A confirmed target-verified tokens (1..drafts+1)

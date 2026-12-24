@@ -572,7 +572,7 @@ priv fn trim_unused_blocks(mut s: SeqState, mut alloc: kv.BlockAllocator) {
     }
 }
 
-/// Returns the number of MTP draft tokens (1..=4) to propose for a single greedy Solo
+/// Returns the number of MTP draft tokens to propose for a single greedy Solo
 /// primary decoding with an empty queue, or 0 when a normal explicit-input step is required.
 priv fn solo_mtp_drafts(
     running: Vec<SeqState>,
@@ -603,14 +603,19 @@ priv fn solo_mtp_drafts(
     if rem_gen < 2u64 || capacity < pos + 2u64 || kv_tokens < pos + 2u64 {
         return 0u32
     }
-    let width = if s.mtp_balance > 1i32 { MAX_MTP_DRAFTS }
-        else if s.mtp_balance < -1i32 { 2u32 }
-        else { DEFAULT_MTP_DRAFTS }
-    let d = std.num.min(
-        std.num.min(width, cfg.mtp_draft_steps).to_u64(),
+    let limit = std.num.min(
+        cfg.mtp_draft_steps.to_u64(),
         std.num.min(rem_gen - 1u64, std.num.min(capacity - pos - 1u64, std.num.min(kv_tokens - pos - 1u64, budget - 1u64))),
     )
-    d.to_u32()
+    // Only capture the widest graph for sustained matches. Reuse normal
+    // widths for short tails instead of capturing graphs for five and six.
+    if s.mtp_full_rounds >= 2u32 && limit >= MAX_MTP_DRAFTS.to_u64() {
+        return MAX_MTP_DRAFTS
+    }
+    let width = if s.mtp_balance > 1i32 { 4u32 }
+        else if s.mtp_balance < -1i32 { 2u32 }
+        else { DEFAULT_MTP_DRAFTS }
+    std.num.min(width.to_u64(), limit).to_u32()
 }
 
 /// Submits and synchronously collects one bounded Solo greedy MTP verification round,
@@ -681,6 +686,7 @@ priv fn run_mtp_round(
         // so the window can shrink again after a long run of successful copies.
         let accepted = (count - 1u32).to_i32()
         let rejected = drafts.to_i32() - accepted
+        seq.mtp_full_rounds = if rejected == 0i32 && drafts >= DEFAULT_MTP_DRAFTS { seq.mtp_full_rounds + 1u32 } else { 0u32 }
         seq.mtp_balance = std.num.max(-8i32, std.num.min(8i32, seq.mtp_balance + accepted - rejected))
         seq.num_computed = (position + count.to_u64()).to_u32()
         trim_unused_blocks(mut seq, mut alloc)

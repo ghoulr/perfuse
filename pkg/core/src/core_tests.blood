@@ -362,7 +362,7 @@ test "from_dir configures Qwen4 MTP rounds before weight load, rejects non-Qwen4
                 "bos_token_id": 1
             }
         }"#)?
-        let model = LoadedModel.from_dir(dir.path(), 8u32, 4u32, 4u32, false, "mtp")?
+        let model = LoadedModel.from_dir(dir.path(), 16u32, 4u32, 4u32, false, "mtp")?
         defer LoadedModel.close(move model)
         assert model.mtp_rounds
         assert std.sync.Shared.with_mutex(st, { s =>
@@ -378,21 +378,21 @@ test "from_dir configures Qwen4 MTP rounds before weight load, rejects non-Qwen4
         assert (try model.generate(p.view_of(), 4u32, SamplingParams.greedy())).is_err()
 
         // Bounds checks on drafts and max_seq_len.
-        let blks: Vec<i32> = [0i32, 1i32]
+        let blks: Vec<i32> = [0i32, 1i32, 2i32, 3i32]
         let bad0 = try model.submit_mtp_round(1u64, 10u32, 1u32, blks.view_of(), 0u32)
         if move bad0 is .Ok(t) {
             let tmp: Vec<u32> = [0u32]
             let _ = try model.collect_mtp_round(move t, mut tmp.items.slice_mut(0u64, 1u64))
             assert false
         }
-        let bad5 = try model.submit_mtp_round(1u64, 10u32, 1u32, blks.view_of(), 5u32)
-        if move bad5 is .Ok(t) {
-            let tmp: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
-            let _ = try model.collect_mtp_round(move t, mut tmp.items.slice_mut(0u64, 6u64))
+        let bad8 = try model.submit_mtp_round(1u64, 10u32, 1u32, blks.view_of(), 8u32)
+        if move bad8 is .Ok(t) {
+            let tmp: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+            let _ = try model.collect_mtp_round(move t, mut tmp.items.slice_mut(0u64, 9u64))
             assert false
         }
-        // position(6) + drafts(2) + 1 = 9 > max_seq_len(8)
-        let bad_len = try model.submit_mtp_round(1u64, 10u32, 6u32, blks.view_of(), 2u32)
+        // position(14) + drafts(2) + 1 = 17 > max_seq_len(16)
+        let bad_len = try model.submit_mtp_round(1u64, 10u32, 14u32, blks.view_of(), 2u32)
         if move bad_len is .Ok(t) {
             let tmp: Vec<u32> = [0u32, 0u32, 0u32]
             let _ = try model.collect_mtp_round(move t, mut tmp.items.slice_mut(0u64, 3u64))

@@ -3006,7 +3006,7 @@ struct Engine {
     }
 
     // QSA indexer side planes (persistent paged KV state).
-    static constexpr int QSA_MAX_ROLLBACK = 4;
+    static constexpr int QSA_MAX_ROLLBACK = 7;
     static int next_pow2_int(int n) {
         int p = 1;
         while (p < n) p <<= 1;
@@ -4028,12 +4028,12 @@ struct Engine {
 
     template <typename State>
     void run_moe_router(State& st, const fp16* x, const fp16* gate_w,
-                        const MoeView& mv, int T, int H, int E, int K) {
+                        const MoeView& mv, int T, int H, int E, int K, bool verify) {
         if (T == 1) {
             moe_router_logits_kernel<1><<<dim3(E, 1), 128, 0, st.stream>>>(
                 x, gate_w, mv.router_logits, T, H, E);
             check_cuda(cudaGetLastError(), "moe_router_logits_kernel<1>");
-        } else if (T >= 8 && (H & 7) == 0 && (E & 7) == 0) {
+        } else if (!verify && T >= 8 && (H & 7) == 0 && (E & 7) == 0) {
             const auto& plan = dense_plan(st.gemm_cache, st.lt_handle, st.WORKSPACE_BYTES, CUDA_R_16F,
                                           {T, E, H, false, GemmKey::FloatOutput});
             const float alpha = 1.0f;
@@ -4045,6 +4045,7 @@ struct Engine {
                 &plan.algo, st.cublas_workspace.ptr, st.WORKSPACE_BYTES, st.stream
             ), "moe router cublasLtMatmul");
         } else {
+            // Keep the T=1 reduction order through the widest MTP verification.
             moe_router_logits_kernel<8><<<dim3(E, (T + 7) / 8), 128, 0, st.stream>>>(
                 x, gate_w, mv.router_logits, T, H, E);
             check_cuda(cudaGetLastError(), "moe_router_logits_kernel<8>");
@@ -4395,8 +4396,9 @@ struct Engine {
 
     template <typename State>
     void run_moe_routed_experts(State& st, const Qwen4Layer& ly, const MoeView& mv,
-                                int T, int H, int MOE_I, int E, int K) {
-        if (launch_moe_small_routed_experts(
+                                int T, int H, int MOE_I, int E, int K, bool verify) {
+        // Keep ordinary prefill and continuous batches on their original split-K path.
+        if ((verify || T <= 5) && launch_moe_small_routed_experts(
                 st.stream, sublayer_in.as<fp16>(), mv.topk_idx, mv.topk_w,
                 ly.exp_gate_ptrs, ly.exp_up_ptrs, ly.exp_down_ptrs, moe_small,
                 mv.partial_g, mv.partial_g_bytes,
@@ -4489,7 +4491,7 @@ struct Engine {
 
     template <typename State>
     void run_moe_sublayer(State& st, const Qwen4Layer& ly, float* streams, int T,
-                          bool apply_prev = false, bool defer_apply = false) {
+                          bool apply_prev = false, bool defer_apply = false, bool verify = false) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
         const int MOE_I = static_cast<int>(cfg.moe_intermediate_size);
@@ -4506,9 +4508,9 @@ struct Engine {
 
         const MoeView mv = moe_view(static_cast<size_t>(T), st.exl_scratch.partial.bytes, stage_scratch.ptr);
 
-        run_moe_router(st, sublayer_in.as<fp16>(), ly.router_gate.as<fp16>(), mv, T, H, E, K);
+        run_moe_router(st, sublayer_in.as<fp16>(), ly.router_gate.as<fp16>(), mv, T, H, E, K, verify);
 
-        run_moe_routed_experts(st, ly, mv, T, H, MOE_I, E, K);
+        run_moe_routed_experts(st, ly, mv, T, H, MOE_I, E, K, verify);
 
         // Shared expert + sigmoid gate (reuses stage_scratch after routed experts finish)
         exl3::project(st.stream, ly.sh_gate_proj, T, H, SH_I, sublayer_in.as<fp16>(),
@@ -4773,7 +4775,7 @@ struct Engine {
             const bool defer_mlp_apply = fuse_hc_apply &&
                 (l + 1 < model_cfg.num_hidden_layers) &&
                 !(has_ple && static_cast<int32_t>(l + 1) == cfg.ple_layer_idx);
-            run_moe_sublayer(st, ly, streams_buf.as<float>(), T, pending_apply, defer_mlp_apply);
+            run_moe_sublayer(st, ly, streams_buf.as<float>(), T, pending_apply, defer_mlp_apply, verify != nullptr);
             pending_apply = defer_mlp_apply;
         }
 
