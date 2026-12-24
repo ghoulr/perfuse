@@ -36,6 +36,11 @@ priv linear struct FlightState {
     decoder: tokenizer.StreamDecoder
     hold_buf: str
     full_text: str
+    full_reasoning: str
+    tools: Vec<ToolSchema>
+    tool_calls: Vec<ParsedToolCall>
+    emitted_tool_calls: u64
+    tool_parser: Option<Qwen4ToolStreamParser>
     cancel: std.sync.Shared<std.sync.Atomic<bool>>
     rx: std.sync.Channel<engine.TokenEvent>
 }
@@ -44,7 +49,8 @@ priv fn flight_cancel_and_close(move f: FlightState) {
     let FlightState {
         id: _, req_id: _, created: _, stream: _, include_usage: _, is_chat: _, prompt_tokens: _,
         completion_tokens: _, sent_role: _, stop: _, max_stop_len: _,
-        decoder: _, hold_buf: _, full_text: _, cancel, rx,
+        decoder: _, hold_buf: _, full_text: _, full_reasoning: _, tools: _,
+        tool_calls: _, emitted_tool_calls: _, tool_parser: _, cancel, rx,
     } = move f
     std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel, { a => a.store(true, std.sync.Ordering.Release) })
     std.sync.Shared.release_atomic(move cancel)
@@ -171,14 +177,50 @@ priv fn emit_delta(mut f: FlightState, model_id: str, delta: str, mut out: std.b
     }
 }
 
-priv fn emit_final(mut f: FlightState, model_id: str, reason: core.FinishReason, mut out: std.bytes.Bytes) {
+priv fn emit_reasoning_delta(mut f: FlightState, model_id: str, delta: str, mut out: std.bytes.Bytes) {
+    if delta.is_empty() {
+        return
+    }
+    if f.stream {
+        let include_role = !f.sent_role
+        f.sent_role = true
+        push_sse_data(mut out, encode_chat_reasoning_chunk_json(f.req_id, f.created, model_id, include_role, delta))
+    } else {
+        f.full_reasoning.push(delta)
+    }
+}
+
+priv fn emit_tool_call_delta(mut f: FlightState, model_id: str, move tc: ParsedToolCall, mut out: std.bytes.Bytes) {
+    f.emitted_tool_calls = f.emitted_tool_calls + 1u64
+    if f.stream {
+        let include_role = !f.sent_role
+        f.sent_role = true
+        push_sse_data(mut out, encode_chat_tool_chunk_json(f.req_id, f.created, model_id, include_role, tc))
+    } else {
+        f.tool_calls.push(move tc)
+    }
+}
+
+priv fn emit_final(
+    mut f: FlightState,
+    model_id: str,
+    reason: core.FinishReason,
+    stopped_by_seq: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let has_calls = f.emitted_tool_calls > 0u64 || !f.tool_calls.is_empty()
+    let reason_str = if !stopped_by_seq && (reason is .Stop) && has_calls {
+        "tool_calls"
+    } else {
+        finish_reason_str(reason)
+    }
     if f.stream {
         if f.is_chat {
             if !f.sent_role {
                 f.sent_role = true
                 push_sse_data(mut out, encode_chat_chunk_json(f.req_id, f.created, model_id, true, .Some(""), .None))
             }
-            push_sse_data(mut out, encode_chat_chunk_json(f.req_id, f.created, model_id, false, .None, .Some(reason)))
+            push_sse_data(mut out, encode_chat_finish_chunk_json(f.req_id, f.created, model_id, reason_str))
         } else {
             push_sse_data(mut out, encode_completion_chunk_json(f.req_id, f.created, model_id, "", .Some(reason)))
         }
@@ -188,7 +230,17 @@ priv fn emit_final(mut f: FlightState, model_id: str, reason: core.FinishReason,
         out.push_str("data: [DONE]\n\n")
     } else {
         let body = if f.is_chat {
-            encode_chat_response_json(f.req_id, f.created, model_id, f.full_text, reason, f.prompt_tokens, f.completion_tokens)
+            encode_chat_response_full_json(
+                f.req_id,
+                f.created,
+                model_id,
+                f.full_text,
+                f.full_reasoning,
+                f.tool_calls.view_of(),
+                reason_str,
+                f.prompt_tokens,
+                f.completion_tokens,
+            )
         } else {
             encode_completion_response_json(f.req_id, f.created, model_id, f.full_text, reason, f.prompt_tokens, f.completion_tokens)
         }
@@ -229,17 +281,55 @@ priv fn feed_text_with_stops(mut f: FlightState, model_id: str, text: str, mut o
     false
 }
 
+priv fn flush_hold_buf(mut f: FlightState, model_id: str, mut out: std.bytes.Bytes) {
+    if !f.hold_buf.is_empty() {
+        let rest = std.mem.replace(mut f.hold_buf, "")
+        emit_delta(mut f, model_id, rest, mut out)
+    }
+}
+
+priv fn apply_tool_delta(
+    mut f: FlightState,
+    model_id: str,
+    move delta: Qwen4StreamDelta,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    if !delta.reasoning.is_empty() {
+        emit_reasoning_delta(mut f, model_id, delta.reasoning, mut out)
+    }
+    if !delta.content.is_empty() {
+        if feed_text_with_stops(mut f, model_id, delta.content, mut out) {
+            return true
+        }
+    }
+    if !delta.tool_calls.is_empty() {
+        flush_hold_buf(mut f, model_id, mut out)
+        for tc in move delta.tool_calls {
+            emit_tool_call_delta(mut f, model_id, move tc, mut out)
+        }
+    }
+    false
+}
+
 priv fn flush_remaining_text(mut f: FlightState, model_id: str, mut out: std.bytes.Bytes) -> bool {
+    let parser_opt = std.mem.replace(mut f.tool_parser, .None)
+    if parser_opt is .Some(parser) {
+        let p = parser
+        let tail = p.finish()
+        f.tool_parser = .Some(p)
+        if apply_tool_delta(mut f, model_id, move tail, mut out) {
+            return true
+        }
+        flush_hold_buf(mut f, model_id, mut out)
+        return false
+    }
     let tail = f.decoder.flush()
     if !tail.is_empty() {
         if feed_text_with_stops(mut f, model_id, tail, mut out) {
             return true
         }
     }
-    if !f.hold_buf.is_empty() {
-        let rest = std.mem.replace(mut f.hold_buf, "")
-        emit_delta(mut f, model_id, rest, mut out)
-    }
+    flush_hold_buf(mut f, model_id, mut out)
     false
 }
 
@@ -260,10 +350,19 @@ priv fn pull_flight(
                 match ev {
                     .Token { id } => {
                         f.completion_tokens = f.completion_tokens + 1u64
-                        let piece = f.decoder.push(tok, id)
-                        if feed_text_with_stops(mut f, model_id, piece, mut out) {
+                        let parser_opt = std.mem.replace(mut f.tool_parser, .None)
+                        let stopped = if parser_opt is .Some(parser) {
+                            let p = parser
+                            let delta = p.push_token(tok, id, f.tools.view_of())
+                            f.tool_parser = .Some(p)
+                            apply_tool_delta(mut f, model_id, move delta, mut out)
+                        } else {
+                            let piece = f.decoder.push(tok, id)
+                            feed_text_with_stops(mut f, model_id, piece, mut out)
+                        }
+                        if stopped {
                             std.sync.Shared.with<std.sync.Atomic<bool>, ()>(f.cancel, { a => a.store(true, std.sync.Ordering.Release) })
-                            emit_final(mut f, model_id, .Stop, mut out)
+                            emit_final(mut f, model_id, .Stop, true, mut out)
                             return http.PullStep.Done
                         }
                     }
@@ -271,7 +370,7 @@ priv fn pull_flight(
                         f.completion_tokens = completion_tokens
                         let stopped = flush_remaining_text(mut f, model_id, mut out)
                         let final_reason = if stopped { core.FinishReason.Stop } else { reason }
-                        emit_final(mut f, model_id, final_reason, mut out)
+                        emit_final(mut f, model_id, final_reason, stopped, mut out)
                         return http.PullStep.Done
                     }
                     .Failed { msg } => {
@@ -350,6 +449,9 @@ priv fn submit_generation(
     include_usage: bool,
     is_chat: bool,
     move stop: Vec<str>,
+    move tools: Vec<ToolSchema>,
+    tool_ctrl: Option<tokenizer.Qwen4ControlIds>,
+    expect_thinking: bool,
     max_seq_len: u32,
     max_queue: u64,
     cmd_tx: std.sync.Sink<engine.EngineRequest>,
@@ -412,6 +514,10 @@ priv fn submit_generation(
         let s = st.next_seq
         st.next_seq = s + 1u64
         let req_id = if is_chat { "chatcmpl-perfuse-$s" } else { "cmpl-perfuse-$s" }
+        let tool_parser: Option<Qwen4ToolStreamParser> = match tool_ctrl {
+            .Some(ctrl) => .Some(Qwen4ToolStreamParser.new(ctrl, expect_thinking, s))
+            .None => .None
+        }
         let fs = FlightState {
             id: fid,
             req_id,
@@ -427,6 +533,11 @@ priv fn submit_generation(
             decoder: tokenizer.StreamDecoder.new(true),
             hold_buf: "",
             full_text: "",
+            full_reasoning: "",
+            tools,
+            tool_calls: [],
+            emitted_tool_calls: 0u64,
+            tool_parser,
             cancel: move cancel_a,
             rx: move ev_ch,
         }
@@ -530,12 +641,47 @@ priv layer OpenAiExchange(
                                 msg: "model '${chat_req.model}' not found; loaded model is '$model_id'",
                             }))
                         }
-                        let formatted = if is_qwen4 {
-                            tokenizer.format_chat_qwen4(chat_req.messages.view_of(), chat_req.enable_thinking)
-                        } else {
-                            tokenizer.format_chat_qwen3(chat_req.messages.view_of(), chat_req.enable_thinking, vl)
+                        if !is_qwen4 && (!chat_req.tools.is_empty() || chat_req.has_tool_history) {
+                            return http.Outcome.Reply(error_reply(Error.BadRequest {
+                                msg: "tool calls are only supported on Qwen4 models",
+                            }))
                         }
-                        let prompt_ids = tok.encode(formatted)
+                        let active_tools = is_qwen4 && !chat_req.tools.is_empty() && (chat_req.tool_choice is .Auto)
+                        let tool_ctrl: Option<tokenizer.Qwen4ControlIds> = if active_tools {
+                            match tok.qwen4_control_ids() {
+                                .Some(c) => .Some(c)
+                                .None => return http.Outcome.Reply(error_reply(Error.Internal {
+                                    msg: "tokenizer is missing required Qwen4 tool-call control tokens",
+                                }))
+                            }
+                        } else {
+                            .None
+                        }
+                        let prompt_ids: Vec<u32> = if is_qwen4 {
+                            let tools_json: Vec<str> = []
+                            if active_tools {
+                                for t in chat_req.tools {
+                                    tools_json.push(t.schema_json.clone())
+                                }
+                            }
+                            try {
+                                tokenizer.encode_chat_qwen4(
+                                    tok,
+                                    chat_req.qwen4_messages.view_of(),
+                                    tools_json.view_of(),
+                                    tokenizer.Qwen4EncodeOptions {
+                                        effort: chat_req.reasoning_effort,
+                                        preserve_thinking: chat_req.preserve_thinking,
+                                        add_generation_prompt: true,
+                                    },
+                                )?
+                            } catch {
+                                e => return http.Outcome.Reply(error_reply(Error.BadRequest { msg: "$e" }))
+                            }
+                        } else {
+                            let formatted = tokenizer.format_chat_qwen3(chat_req.messages.view_of(), chat_req.enable_thinking, vl)
+                            tok.encode(formatted)
+                        }
                         let images: Vec<core.Image> = if chat_req.image_urls.is_empty() { [] } else {
                             try {
                                 prepare_images(chat_req.image_urls.view_of(), image_dir, image_token, mut prompt_ids, max_seq_len)?
@@ -543,6 +689,7 @@ priv layer OpenAiExchange(
                                 e => return http.Outcome.Reply(error_reply(Error.BadRequest { msg: "$e" }))
                             }
                         }
+                        let flight_tools: Vec<ToolSchema> = if active_tools { move chat_req.tools } else { [] }
                         submit_generation(
                             meta,
                             move prompt_ids,
@@ -553,6 +700,9 @@ priv layer OpenAiExchange(
                             chat_req.include_usage,
                             true,
                             move chat_req.stop,
+                            move flight_tools,
+                            tool_ctrl,
+                            chat_req.enable_thinking,
                             max_seq_len,
                             max_queue,
                             cmd_tx,
@@ -586,6 +736,9 @@ priv layer OpenAiExchange(
                             cmpl_req.include_usage,
                             false,
                             move cmpl_req.stop,
+                            [],
+                            .None,
+                            false,
                             max_seq_len,
                             max_queue,
                             cmd_tx,

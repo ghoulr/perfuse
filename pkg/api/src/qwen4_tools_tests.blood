@@ -1,0 +1,492 @@
+namespace api
+
+priv fn make_qwen4_api_test_tokenizer() -> tokenizer.Tokenizer fails { core.EngineError } {
+    let w = std.json.Writer.with_capacity(4096u64)
+    w.begin_object()
+    w.key("added_tokens")
+    w.begin_array()
+    let specials: Vec<(u64, str)> = [
+        (300u64, "<|im_start|>"),
+        (301u64, "<|im_end|>"),
+        (302u64, "<think>"),
+        (303u64, "</think>"),
+        (304u64, "<tool_call>"),
+        (305u64, "</tool_call>"),
+        (306u64, "<|vision_start|>"),
+        (307u64, "<|image_pad|>"),
+        (308u64, "<|vision_end|>"),
+    ]
+    for sp in specials {
+        w.begin_object()
+        w.field_u64("id", sp.0)
+        w.field_str("content", sp.1)
+        w.field_bool("special", true)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("model")
+    w.begin_object()
+    w.key("vocab")
+    w.begin_object()
+    let extra_cp = 256u32
+    for b in 0u64..256u64 {
+        let cp: u32 = if (b >= 33u64 && b <= 126u64)
+            || (b >= 161u64 && b <= 172u64)
+            || (b >= 174u64 && b <= 255u64)
+        {
+            b.to_u32()
+        } else {
+            let c = extra_cp
+            extra_cp += 1u32
+            c
+        }
+        let kb = std.bytes.Bytes.new()
+        push_utf8_cp(mut kb, cp)
+        let k = (try kb.to_str()).ok() ?? ""
+        w.field_u64(k, b)
+    }
+    w.end_object()
+    w.key("merges")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    let raw = w.finish()
+    let rb: [u8] = raw
+    tokenizer.Tokenizer.from_json_bytes(rb)?
+}
+
+priv fn make_sample_tools() -> Vec<ToolSchema> fails { Error } {
+    let raw: [u8] = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "description": "Write content to a file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "content": {"type": "string"},
+                            "lines": {"type": "integer"},
+                            "overwrite": {"type": "boolean"},
+                            "tags": {"type": "array", "items": {"type": "string"}},
+                            "meta": {"type": "object"}
+                        },
+                        "required": ["path", "content"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_time",
+                    "description": "Return current time",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }
+        ]
+    }"#
+    let req = parse_chat_request(raw)?
+    req.tools
+}
+
+test "parse_chat_request parses tools, tool history, null content, and rejects unsupported options" {
+    let raw: [u8] = r#"{
+        "model": "qwen4-35b-a3b",
+        "tools": [
+            {"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}
+        ],
+        "tool_choice": "auto",
+        "parallel_tool_calls": true,
+        "messages": [
+            {"role": "developer", "content": "You are Pi."},
+            {"role": "user", "content": "Read foo.txt"},
+            {
+                "role": "assistant",
+                "content": null,
+                "reasoning_content": "need to inspect foo.txt",
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"foo.txt\"}"}}
+                ]
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "hello world"}
+        ]
+    }"#
+    let req = parse_chat_request(raw)?
+    assert req.tools.len() == 1u64
+    assert req.tools[0].name == "read"
+    assert req.tool_choice == .Auto
+    assert req.has_tool_history
+    assert req.qwen4_messages.len() == 4u64
+    assert req.qwen4_messages[2].tool_calls.len() == 1u64
+    assert req.qwen4_messages[2].tool_calls[0].id == "call_1"
+    assert req.qwen4_messages[2].tool_calls[0].name == "read"
+    assert req.qwen4_messages[2].tool_calls[0].arguments.len() == 1u64
+    assert req.qwen4_messages[2].tool_calls[0].arguments[0].name == "path"
+    assert req.qwen4_messages[2].tool_calls[0].arguments[0].value_text == "foo.txt"
+    assert req.qwen4_messages[3].tool_call_id == .Some("call_1")
+
+    // Unsupported options must fail cleanly with BadRequest.
+    let bad_required: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tool_choice":"required"}"#
+    assert (try parse_chat_request(bad_required)).is_err()
+
+    let bad_forced: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tool_choice":{"type":"function","function":{"name":"read"}}}"#
+    assert (try parse_chat_request(bad_forced)).is_err()
+
+    let bad_parallel: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"parallel_tool_calls":false}"#
+    assert (try parse_chat_request(bad_parallel)).is_err()
+
+    let bad_legacy: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"functions":[]}"#
+    assert (try parse_chat_request(bad_legacy)).is_err()
+
+    let bad_rf: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}}"#
+    assert (try parse_chat_request(bad_rf)).is_err()
+
+    let bad_thinking: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"enable_thinking":true,"reasoning_effort":"off"}"#
+    assert (try parse_chat_request(bad_thinking)).is_err()
+
+    let bad_args: [u8] = r#"{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read","arguments":"{not-json"}}]}]}"#
+    assert (try parse_chat_request(bad_args)).is_err()
+
+    let bad_role: [u8] = r#"{"model":"m","messages":[{"role":"function","content":"x"}]}"#
+    assert (try parse_chat_request(bad_role)).is_err()
+
+    // function.strict=true is unsupported and must be rejected; strict=false is accepted.
+    let bad_strict: [u8] = r#"{"model":"m","tools":[{"type":"function","function":{"name":"read","strict":true}}],"messages":[{"role":"user","content":"hi"}]}"#
+    assert (try parse_chat_request(bad_strict)).is_err()
+    let ok_strict_false: [u8] = r#"{"model":"m","tools":[{"type":"function","function":{"name":"read","strict":false}}],"messages":[{"role":"user","content":"hi"}]}"#
+    let req_sf = parse_chat_request(ok_strict_false)?
+    assert req_sf.tools.len() == 1u64
+    // Prompt tool schema and non-string history arguments use Python json.dumps separators (", ", ": ").
+    assert req_sf.tools[0].schema_json == r#"{"type": "function", "function": {"name": "read", "strict": false}}"#
+
+    let py_sep_args: [u8] = r#"{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{\"nums\":[1,2],\"obj\":{\"a\":1,\"b\":2}}"}}]}]}"#
+    let req_py = parse_chat_request(py_sep_args)?
+    assert req_py.qwen4_messages[0].tool_calls[0].arguments[0].value_text == "[1, 2]"
+    assert req_py.qwen4_messages[0].tool_calls[0].arguments[1].value_text == r#"{"a": 1, "b": 2}"#
+}
+
+test "parse_qwen4_tool_call_body handles schema types, empty/multiline values, no-arg calls, and rejects malformed markup" {
+    let tools = make_sample_tools()?
+
+    // String schema keeps "123" and "true" as strings; integer/boolean/array/object decode to JSON types.
+    let body = "\n<function=write_file>\n<parameter=path>\n123\n</parameter>\n<parameter=content>\nline 1\n\"true\"\nline 3\n</parameter>\n<parameter=lines>\n42\n</parameter>\n<parameter=overwrite>\ntrue\n</parameter>\n<parameter=tags>\n[\"a\",\"b\"]\n</parameter>\n<parameter=meta>\n{\"k\":1}\n</parameter>\n</function>\n"
+    let parsed = parse_qwen4_tool_call_body(body, tools.view_of())
+    assert parsed is .Some((name, args_json)) && name == "write_file"
+    let .Some((_, aj)) = parsed else { assert false; return }
+    let ab: [u8] = aj
+    let cur = std.json.Cursor.new(ab)
+    assert cur.field("path")?.as_str()? == "123"
+    assert cur.field("content")?.as_str()? == "line 1\n\"true\"\nline 3"
+    assert cur.field("lines")?.as_i64()? == 42i64
+    assert cur.field("overwrite")?.as_bool()?
+    assert cur.field("tags")?.index(1u64)?.as_str()? == "b"
+    assert cur.field("meta")?.field("k")?.as_i64()? == 1i64
+
+    // Empty string parameter value.
+    let empty_val = "\n<function=write_file>\n<parameter=path>\na.txt\n</parameter>\n<parameter=content>\n\n</parameter>\n</function>\n"
+    let ep = parse_qwen4_tool_call_body(empty_val, tools.view_of())
+    let .Some((ename, ejson)) = ep else { assert false; return }
+    assert ename == "write_file"
+    let eb: [u8] = ejson
+    let ec = std.json.Cursor.new(eb)
+    assert ec.field("content")?.as_str()? == ""
+
+    // Blank line between parameters must still parse as separate parameters.
+    let blank_sep = "\n<function=write_file>\n<parameter=path>\na.txt\n</parameter>\n\n<parameter=content>\nhello\n</parameter>\n</function>\n"
+    let bp = parse_qwen4_tool_call_body(blank_sep, tools.view_of())
+    let .Some((bname, bjson)) = bp else { assert false; return }
+    assert bname == "write_file"
+    let bb: [u8] = bjson
+    let bc = std.json.Cursor.new(bb)
+    assert bc.field("path")?.as_str()? == "a.txt"
+    assert bc.field("content")?.as_str()? == "hello"
+
+    // No-argument function call + CRLF line endings.
+    let no_arg = "\r\n<function=get_time>\r\n</function>\r\n"
+    let np = parse_qwen4_tool_call_body(no_arg, tools.view_of())
+    let .Some((nname, njson)) = np else { assert false; return }
+    assert nname == "get_time" && njson == "{}"
+
+    // Malformed bodies (including missing required outer newlines) must return .None.
+    assert parse_qwen4_tool_call_body("just plain text", tools.view_of()).is_none()
+    assert parse_qwen4_tool_call_body("<function=get_time>\n</function>\n", tools.view_of()).is_none()
+    assert parse_qwen4_tool_call_body("\n<function=get_time>\n</function>", tools.view_of()).is_none()
+    assert parse_qwen4_tool_call_body("<function=get_time>\n</function>", tools.view_of()).is_none()
+    assert parse_qwen4_tool_call_body("\n<function=get_time>\n</function>\nextra", tools.view_of()).is_none()
+    assert parse_qwen4_tool_call_body("\n<function=>\n</function>\n", tools.view_of()).is_none()
+    assert parse_qwen4_tool_call_body("\n<function=read>\n<parameter=path>\nunclosed\n</function>\n", tools.view_of()).is_none()
+}
+
+test "Qwen4ToolStreamParser distinguishes control tokens from literal text and handles thinking, multi-call, utf8, and truncation" {
+    let tok = make_qwen4_api_test_tokenizer()?
+    let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+    let tools = make_sample_tools()?
+
+    // 1. Plain answer containing literal "<tool_call>\n<function=get_time>\n</function>\n</tool_call>"
+    //    encoded as ordinary BPE bytes (NOT control token IDs 304/305) MUST NOT be parsed as a tool call.
+    let literal_ids: Vec<u32> = []
+    tok.encode_segment("Use <tool_call>\n<function=get_time>\n</function>\n</tool_call> format.", false, mut literal_ids)
+    let p1 = Qwen4ToolStreamParser.new(ctrl, false, 1u64)
+    let text1 = ""
+    let calls1 = 0u64
+    for id in literal_ids {
+        let d = p1.push_token(tok, id, tools.view_of())
+        text1.push(d.content)
+        calls1 = calls1 + d.tool_calls.len()
+    }
+    let tail1 = p1.finish()
+    text1.push(tail1.content)
+    assert calls1 == 0u64
+    assert text1 == "Use <tool_call>\n<function=get_time>\n</function>\n</tool_call> format."
+
+    // 2. Thinking + prefix + two tool calls separated by newline + multibyte UTF-8 across tokens.
+    let stream_ids: Vec<u32> = []
+    tok.encode_segment("思考中 <tool_call> 不触发", false, mut stream_ids)
+    stream_ids.push(ctrl.think_close)
+    tok.encode_segment("好的", false, mut stream_ids)
+    stream_ids.push(ctrl.tool_call_open)
+    tok.encode_segment("\n<function=write_file>\n<parameter=path>\n你好.txt\n</parameter>\n<parameter=content>\n世界\n</parameter>\n</function>\n", false, mut stream_ids)
+    stream_ids.push(ctrl.tool_call_close)
+    tok.encode_segment("\n", false, mut stream_ids)
+    stream_ids.push(ctrl.tool_call_open)
+    tok.encode_segment("\n<function=get_time>\n</function>\n", false, mut stream_ids)
+    stream_ids.push(ctrl.tool_call_close)
+
+    let p2 = Qwen4ToolStreamParser.new(ctrl, true, 7u64)
+    let r2 = ""
+    let c2 = ""
+    let tcs2: Vec<ParsedToolCall> = []
+    for id in stream_ids {
+        let d = p2.push_token(tok, id, tools.view_of())
+        r2.push(d.reasoning)
+        c2.push(d.content)
+        for tc in move d.tool_calls {
+            tcs2.push(move tc)
+        }
+    }
+    let tail2 = p2.finish()
+    r2.push(tail2.reasoning)
+    c2.push(tail2.content)
+    assert r2 == "思考中 <tool_call> 不触发"
+    assert c2 == "好的"
+    assert tcs2.len() == 2u64
+    assert tcs2[0].index == 0u64 && tcs2[0].id == "call_7_0" && tcs2[0].name == "write_file"
+    let t0b: [u8] = tcs2[0].arguments_json
+    let t0c = std.json.Cursor.new(t0b)
+    assert t0c.field("path")?.as_str()? == "你好.txt"
+    assert t0c.field("content")?.as_str()? == "世界"
+    assert tcs2[1].index == 1u64 && tcs2[1].id == "call_7_1" && tcs2[1].name == "get_time" && tcs2[1].arguments_json == "{}"
+
+    // 3. Trailing non-whitespace text after a tool call is ignored (matching Qwen4 parsers)
+    //    so it neither pollutes content nor triggers stop sequences.
+    let trailing_ids: Vec<u32> = []
+    tok.encode_segment("before", false, mut trailing_ids)
+    trailing_ids.push(ctrl.tool_call_open)
+    tok.encode_segment("\n<function=get_time>\n</function>\n", false, mut trailing_ids)
+    trailing_ids.push(ctrl.tool_call_close)
+    tok.encode_segment("STOP trailing noise", false, mut trailing_ids)
+    let p_trail = Qwen4ToolStreamParser.new(ctrl, false, 8u64)
+    let c_trail = ""
+    let n_trail = 0u64
+    for id in trailing_ids {
+        let d = p_trail.push_token(tok, id, tools.view_of())
+        c_trail.push(d.content)
+        n_trail = n_trail + d.tool_calls.len()
+    }
+    let tail_trail = p_trail.finish()
+    c_trail.push(tail_trail.content)
+    assert c_trail == "before" && n_trail == 1u64
+
+    // 4. Truncated stream inside <tool_call> (no </tool_call>) emits no broken tool call.
+    let trunc_ids: Vec<u32> = [ctrl.tool_call_open]
+    tok.encode_segment("\n<function=get_time>\n", false, mut trunc_ids)
+    let p3 = Qwen4ToolStreamParser.new(ctrl, false, 9u64)
+    let calls3 = 0u64
+    for id in trunc_ids {
+        let d = p3.push_token(tok, id, tools.view_of())
+        calls3 = calls3 + d.tool_calls.len()
+    }
+    let tail3 = p3.finish()
+    assert calls3 == 0u64 && tail3.tool_calls.is_empty() && tail3.content.is_empty()
+}
+
+priv fn post_chat_raw(port: u16, body: [u8]) -> Vec<u8>
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let req = std.bytes.Bytes.with_capacity(256u64 + body.len())
+    req.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    req.push_bytes(body)
+    test_http_raw(port, req.view_of())?
+}
+
+test "loopback HTTP serves Qwen4 non-streaming and streaming tool_calls, tool history round-trip, and plain chat" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let tok = make_qwen4_api_test_tokenizer()?
+        let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+        let tok_shared = std.sync.Shared.new(tok.clone())
+        defer std.sync.Shared.release(move tok_shared)
+
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 500u64 })?
+        defer handle.release()
+        let port = srv.port()
+        let h_cli = handle.share()
+        defer h_cli.release()
+        let wake = handle.share()
+        defer wake.release()
+
+        let srv_ch = std.sync.Channel.new<http.BoundServer>(1u64)
+        match srv_ch.try_send(move srv) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => http.BoundServer.close(move item)
+            .Err(.Closed { item }) => http.BoundServer.close(move item)
+        }
+        defer std.sync.Channel.close_drain(move srv_ch, { move s => http.BoundServer.close(move s) })
+
+        let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(8u64)
+        let cmd_tx = cmd_ch.sink()
+        defer std.sync.Sink.release(move cmd_tx)
+        let cmd_close_tx = cmd_ch.sink()
+        defer std.sync.Sink.release(move cmd_close_tx)
+        defer std.sync.Channel.close_drain(move cmd_ch, { move r => engine.EngineRequest.drop_unused(move r) })
+
+        // Fake engine inspects prompt tokens to reply deterministically:
+        // - If prompt has <|im_start|>tool -> reply final text answer.
+        // - Else if prompt has # Tools -> emit a real Qwen4 <tool_call>...</tool_call>.
+        // - Else -> emit plain chat answer containing literal "<tool_call>".
+        let ok = scope {
+            let t_engine = fork {
+                let w = wake.share()
+                defer w.release()
+                let tref = tok_shared.share()
+                defer std.sync.Shared.release(move tref)
+                let tcopy = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(tref, { t => t.clone() })
+                while true {
+                    let req = match (try cmd_ch.recv()) {
+                        .Ok(r) => move r
+                        .Err(_) => break
+                    }
+                    let decoded_prompt = tcopy.decode(req.prompt_ids.view_of(), false)
+                    let out_ids: Vec<u32> = []
+                    if decoded_prompt.contains("<|im_start|>tool\n") {
+                        assert decoded_prompt.contains("<|im_start|>tool\n22C sunny\n<|im_end|>\n")
+                        tcopy.encode_segment("It is 22C and sunny in Tokyo.", false, mut out_ids)
+                    } else if decoded_prompt.contains("# Tools\n") {
+                        out_ids.push(ctrl.tool_call_open)
+                        tcopy.encode_segment("\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n", false, mut out_ids)
+                        out_ids.push(ctrl.tool_call_close)
+                    } else {
+                        tcopy.encode_segment("Plain reply with <tool_call> text.", false, mut out_ids)
+                    }
+                    let count = out_ids.len()
+                    for id in out_ids {
+                        let _ = req.tx.try_send(engine.TokenEvent.Token { id })
+                        w.wake()
+                    }
+                    let _ = req.tx.try_send(engine.TokenEvent.Done {
+                        reason: core.FinishReason.Stop,
+                        completion_tokens: count,
+                    })
+                    w.wake()
+                    engine.EngineRequest.drop_unused(move req)
+                }
+            }
+
+            let t_srv = fork {
+                let tx = cmd_tx.share()
+                defer std.sync.Sink.release(move tx)
+                let tref = tok_shared.share()
+                defer std.sync.Shared.release(move tref)
+                let tcopy = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(tref, { t => t.clone() })
+                if (try srv_ch.recv()) is .Ok(wsrv) {
+                    let flights = flights_store_new()
+                    defer flights_store_drop(move flights)
+                    provide {
+                        OpenAiExchange(false, true, .None, "", "qwen4-35b-a3b", 1700000000u64, false, 4096u32, 8u64, tcopy, tx, flights),
+                        http.Ticker.None,
+                        http.SseHub.None,
+                        http.WorkerLane.None,
+                        http.PipeLane.None,
+                    } {
+                        try {
+                            wsrv.run()?
+                        } catch {
+                            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("HTTP test server I/O failure"); assert false }
+                            conflict => { std.sys.Stdio.eprintln("Test route conflict: $conflict"); assert false }
+                        }
+                    }
+                }
+            }
+
+            let res = try {
+                // 1. Non-streaming tool call.
+                let body1: [u8] = r#"{"model":"qwen4-35b-a3b","tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],"messages":[{"role":"user","content":"Weather in Tokyo?"}]}"#
+                let r1 = test_post(port, "/v1/chat/completions", "application/json", body1)?
+                assert r1.status == 200u16
+                let c1 = std.json.Cursor.new(r1.body.view_of())
+                let ch1 = c1.field("choices")?.index(0u64)?
+                assert ch1.field("finish_reason")?.as_str()? == "tool_calls"
+                let m1 = ch1.field("message")?
+                assert m1.field("content")?.kind()? is .Null
+                let tc1 = m1.field("tool_calls")?.index(0u64)?
+                let tc1_id = tc1.field("id")?.as_str()?
+                assert !tc1_id.is_empty()
+                assert tc1.field("type")?.as_str()? == "function"
+                assert tc1.field("function")?.field("name")?.as_str()? == "get_weather"
+                let tc1_args = tc1.field("function")?.field("arguments")?.as_str()?
+                assert tc1_args == r#"{"city":"Tokyo"}"#
+
+                // 2. Streaming SSE tool call with include_usage.
+                let body2: [u8] = r#"{"model":"qwen4-35b-a3b","stream":true,"stream_options":{"include_usage":true},"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],"messages":[{"role":"user","content":"Weather in Tokyo?"}]}"#
+                let raw2 = post_chat_raw(port, body2)?
+                let s2 = std.text.from_utf8_slice(raw2.view_of())?
+                assert s2.contains("\"tool_calls\":[{\"index\":0,")
+                assert s2.contains("\"name\":\"get_weather\"")
+                assert s2.contains("\"finish_reason\":\"tool_calls\"")
+                assert s2.contains("\"usage\":{")
+                assert s2.contains("data: [DONE]")
+
+                // 3. Follow-up turn appending tool result with matching tool_call_id -> final plain answer.
+                let body3_str = "{\"model\":\"qwen4-35b-a3b\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}}],\"messages\":[{\"role\":\"user\",\"content\":\"Weather in Tokyo?\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"${tc1_id}\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Tokyo\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"${tc1_id}\",\"content\":\"22C sunny\"}]}"
+                let body3: [u8] = body3_str
+                let r3 = test_post(port, "/v1/chat/completions", "application/json", body3)?
+                assert r3.status == 200u16
+                let c3 = std.json.Cursor.new(r3.body.view_of())
+                let ch3 = c3.field("choices")?.index(0u64)?
+                assert ch3.field("finish_reason")?.as_str()? == "stop"
+                assert ch3.field("message")?.field("content")?.as_str()? == "It is 22C and sunny in Tokyo."
+                assert ch3.field("message")?.get_field("tool_calls")?.is_none()
+
+                // 4. Plain chat without tools (thinking off): preserves standard behavior.
+                let body4: [u8] = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Explain tags"}]}"#
+                let r4 = test_post(port, "/v1/chat/completions", "application/json", body4)?
+                assert r4.status == 200u16
+                let c4 = std.json.Cursor.new(r4.body.view_of())
+                let ch4 = c4.field("choices")?.index(0u64)?
+                assert ch4.field("finish_reason")?.as_str()? == "stop"
+                assert ch4.field("message")?.field("content")?.as_str()? == "Plain reply with <tool_call> text."
+                assert ch4.field("message")?.get_field("tool_calls")?.is_none()
+
+                // 5. Unsupported tool_choice returns 400 JSON error.
+                let body5: [u8] = r#"{"model":"qwen4-35b-a3b","tool_choice":"required","messages":[{"role":"user","content":"hi"}]}"#
+                let r5 = test_post(port, "/v1/chat/completions", "application/json", body5)?
+                assert r5.status == 400u16
+                true
+            } catch {
+                _ => { std.sys.Stdio.eprintln("Unexpected Qwen4 tool HTTP test failure"); false }
+            }
+
+            h_cli.shutdown()
+            std.sync.Sink.close(cmd_close_tx)
+            std.tasks.Task.join_ok<()>(move t_srv)
+            std.tasks.Task.join_ok<()>(move t_engine)
+            res
+        }
+        assert ok
+    }
+}

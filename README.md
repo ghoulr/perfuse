@@ -47,6 +47,29 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 
 `--max-seq-len` 控制单条序列长度，服务端默认 4096 个 token，CLI 默认 2048 个 token。服务端的 `--num-kv-blocks` 默认给所有序列共享 512 个块，每块 16 个 token。调大上下文时需同时考虑 KV 容量和剩余显存。
 
+### Qwen4 工具调用
+
+`/v1/chat/completions` 支持函数工具和多轮调用。使用 `tools` 提供定义，`tool_choice` 默认 `auto`，设为 `none` 可关闭本轮调用。
+
+```sh
+curl -fsS http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model":"qwen4-35b-a3b","temperature":0,"max_tokens":128,
+    "messages":[{"role":"user","content":"Check the weather in Tokyo in celsius."}],
+    "tools":[{"type":"function","function":{
+      "name":"get_weather","description":"Get current weather for a city.",
+      "parameters":{"type":"object","properties":{
+        "city":{"type":"string"},"unit":{"type":"string","enum":["celsius","fahrenheit"]}
+      },"required":["city"]}
+    }}]
+  }'
+```
+
+调用时，非流式响应在 `message.tool_calls` 中给出函数名、调用 ID 和 JSON 字符串参数，流式响应在 `delta.tool_calls` 中给出对应内容。客户端应等到 `finish_reason` 为 `tool_calls` 后再核对参数并执行工具，以免执行被截断的请求。随后将完整的 assistant 消息和带相同 `tool_call_id` 的 `role: "tool"` 结果追加到历史。服务端不会执行工具。
+
+默认关闭思考。可用 `reasoning_effort` 选择 `off`、`low`、`high` 或 `xhigh`。暂不支持强制调用、指定函数、`parallel_tool_calls: false`、`strict: true` 和非文本响应格式，传入这些选项会返回 HTTP 400。
+
 ## 同时提供语音转写
 
 `--asr-model` 指向本地 Cohere Transcribe 2.0 Q5_K 的 GGUF 文件。同一进程用原生 CUDA 执行音频特征提取、48 层编码器和 8 层解码器。启动时加载并验证两个模型，任一加载失败就退出。省略该参数时仅提供语言模型。

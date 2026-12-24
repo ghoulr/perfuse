@@ -286,9 +286,26 @@ priv fn encode_plain_segment(t: Tokenizer, seg: str, mut out: Vec<u32>) {
     }
 }
 
-/// Encodes text into token IDs, matching added/special tokens verbatim before pre-tokenization.
-pub fn Tokenizer.encode(t: Tokenizer, text: str) -> Vec<u32> {
-    let out: Vec<u32> = []
+/// Looks up an added/special token ID by its exact content string.
+pub fn Tokenizer.added_token_id(t: Tokenizer, content: str) -> Option<u32> {
+    for tok in t.added_tokens {
+        if tok.content == content {
+            return .Some(tok.id)
+        }
+    }
+    .None
+}
+
+/// Encodes one text segment into `out`.
+/// When `allow_special` is false, added/special token strings are encoded as plain BPE bytes.
+pub fn Tokenizer.encode_segment(t: Tokenizer, text: str, allow_special: bool, mut out: Vec<u32>) {
+    if text.is_empty() {
+        return
+    }
+    if !allow_special {
+        encode_plain_segment(t, text, mut out)
+        return
+    }
     let bytes: [u8] = text
     let n = bytes.len()
     let seg_start = 0u64
@@ -314,6 +331,12 @@ pub fn Tokenizer.encode(t: Tokenizer, text: str) -> Vec<u32> {
             encode_plain_segment(t, text[seg_start..n], mut out)
         }
     }
+}
+
+/// Encodes text into token IDs, matching added/special tokens verbatim before pre-tokenization.
+pub fn Tokenizer.encode(t: Tokenizer, text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    t.encode_segment(text, true, mut out)
     out
 }
 
