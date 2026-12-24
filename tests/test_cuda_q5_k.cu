@@ -206,7 +206,9 @@ ErrorStats run_projection_check(
     bool use_bias,
     bool add_residual,
     bool use_workspace,
-    uint32_t seed) {
+    uint32_t seed,
+    q5_k::ComputeMode compute_mode = q5_k::ComputeMode::kExactF32,
+    size_t custom_workspace_bytes = 0) {
     const int inputs = mat.inputs;
     const int outputs = mat.outputs;
     const int x_stride = inputs + x_stride_pad;
@@ -283,8 +285,11 @@ ErrorStats run_projection_check(
     opts.add_residual = add_residual;
     opts.x_stride = x_stride_pad > 0 ? x_stride : 0;
     opts.y_stride = y_stride_pad > 0 ? y_stride : 0;
+    opts.compute_mode = compute_mode;
     if (use_workspace) {
-        const size_t ws_bytes = q5_k::recommended_workspace_bytes(rows, inputs, outputs);
+        const size_t ws_bytes = custom_workspace_bytes > 0
+            ? custom_workspace_bytes
+            : q5_k::recommended_workspace_bytes(rows, inputs, outputs);
         check_cuda(ws.ensure(ws_bytes), "ensure workspace");
         opts.workspace = ws.view();
     }
@@ -350,6 +355,11 @@ void test_api_validation(cudaStream_t stream) {
     bad_ws.workspace.bytes = 1024;
     require(q5_k::project<float>(stream, mat, 16, d_buf, d_buf, bad_ws) == cudaErrorInvalidValue,
             "reject misaligned workspace");
+
+    q5_k::ProjectionOptions bad_mode;
+    bad_mode.compute_mode = static_cast<q5_k::ComputeMode>(99);
+    require(q5_k::project<float>(stream, mat, 16, d_buf, d_buf, bad_mode) == cudaErrorInvalidValue,
+            "reject invalid compute_mode");
 
     require(q5_k::dequantize_rows<float>(stream, mat, 0, 2, d_buf) == cudaErrorInvalidValue,
             "reject out-of-range dequantize_rows");
@@ -543,6 +553,150 @@ void test_synthetic_suite(cudaStream_t stream, GgmlDequantQ5KFn ggml_dequant) {
             require(s_bf16_f32.rel_l2 < 1e-5 && s_bf16_f32.cosine > 0.9999999, "BF16->FP32 tolerance");
         }
         std::printf("[PASS] Dtype coverage (FP16, BF16, FP16->FP32, BF16->FP32)\n");
+    }
+
+    // 4. Opt-in Tensor Core fast mode (BF16 MMA + FP32 accumulation) boundary,
+    //    stride alignment (Vec4X true/false), split-K, and dtype coverage.
+    {
+        const int tc_rows[] = {1, 8, 9, 13, 16, 17, 31, 32, 33, 63, 64, 65, 75, 138, 193, 257};
+        const std::pair<int, int> tc_shapes[] = {
+            {256, 1}, {256, 17}, {512, 65}, {1024, 129}, {1280, 257}, {2048, 255}
+        };
+        double worst_rel = 0.0;
+        double min_cos = 1.0;
+        for (auto [inputs, outputs] : tc_shapes) {
+            auto blocks = make_synthetic_blocks(inputs, outputs, static_cast<uint32_t>(inputs * 53 + outputs));
+            std::vector<float> w_ref(static_cast<size_t>(outputs) * inputs);
+            for (int n = 0; n < outputs; ++n) {
+                ref_deq(blocks.data() + static_cast<size_t>(n) * (inputs / 256),
+                        w_ref.data() + static_cast<size_t>(n) * inputs, inputs);
+            }
+            q5_k::Matrix mat;
+            check_cuda(mat.upload(stream, blocks.data(), blocks.size() * sizeof(q5_k::Block), inputs, outputs),
+                       "upload tc boundary");
+
+            for (int rows : tc_rows) {
+                if (outputs >= 255 && rows > 138 && rows != 193) continue;
+                const size_t full_ws = static_cast<size_t>(q5_k::kMaxSplitK) * rows * outputs * sizeof(float);
+                for (size_t ws_cap : {size_t{0}, full_ws}) {
+                    const bool bias = (rows % 2 == 1);
+                    const bool res = (rows % 3 == 0);
+                    // Exercise both 16B-aligned (x_pad=16) and unaligned (x_pad=5) paths.
+                    const int x_pad = (rows % 4 == 0) ? 16 : ((rows % 5 == 0) ? 5 : 0);
+                    const int y_pad = (rows % 7 == 0) ? 13 : 0;
+                    ErrorStats st = run_projection_check<float, float>(
+                        stream, mat, w_ref, rows, x_pad, y_pad, bias, res, ws_cap > 0,
+                        static_cast<uint32_t>(rows * 1009 + outputs * 29 + (ws_cap > 0 ? 7 : 0)),
+                        q5_k::ComputeMode::kTensorCore, ws_cap);
+                    if (rows <= q5_k::kSmallBatchMaxRows) {
+                        require(st.rel_l2 < 1e-5 && st.cosine > 0.9999999,
+                                "TC small-batch GEMV path must preserve exact FP32 precision");
+                    } else {
+                        require(st.rel_l2 < 5e-3 && st.cosine > 0.9999,
+                                "TC boundary check exceeded tolerance");
+                        worst_rel = std::max(worst_rel, st.rel_l2);
+                        min_cos = std::min(min_cos, st.cosine);
+                    }
+                }
+            }
+        }
+        // Check TC workspace clamping boundaries (exact 2 splits, 2 splits - 1 byte,
+        // non-integer split capacity) and misaligned base pointer (d_x + 1 with 4-multiple stride).
+        {
+            const int inputs = 1280; // nb = 5
+            const int outputs = 193;
+            const int rows = 38;
+            auto blocks = make_synthetic_blocks(inputs, outputs, 909);
+            std::vector<float> w_ref(static_cast<size_t>(outputs) * inputs);
+            for (int n = 0; n < outputs; ++n) {
+                ref_deq(blocks.data() + static_cast<size_t>(n) * (inputs / 256),
+                        w_ref.data() + static_cast<size_t>(n) * inputs, inputs);
+            }
+            q5_k::Matrix mat;
+            check_cuda(mat.upload(stream, blocks.data(), blocks.size() * sizeof(q5_k::Block), inputs, outputs),
+                       "upload tc ws/align");
+
+            const size_t one_split = static_cast<size_t>(rows) * outputs * sizeof(float);
+            for (size_t ws_cap : {one_split * 2 - 1, one_split * 2, one_split * 2 + one_split / 2, one_split * 4}) {
+                ErrorStats st = run_projection_check<float, float>(
+                    stream, mat, w_ref, rows, 0, 0, true, false, true,
+                    static_cast<uint32_t>(3000 + ws_cap % 997),
+                    q5_k::ComputeMode::kTensorCore, ws_cap);
+                require(st.rel_l2 < 5e-3 && st.cosine > 0.9999, "TC partial workspace clamping failed");
+            }
+
+            // Misaligned base pointer (d_x + 1, 4-byte aligned but not 16-byte aligned) with 4-multiple stride.
+            std::mt19937 rng(9191);
+            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+            std::vector<float> h_x(static_cast<size_t>(rows) * inputs + 4, 0.0f);
+            for (int r = 0; r < rows; ++r) {
+                for (int k = 0; k < inputs; ++k) {
+                    h_x[1 + static_cast<size_t>(r) * inputs + k] = dist(rng);
+                }
+            }
+            std::vector<float> h_ref(static_cast<size_t>(rows) * outputs, 0.0f);
+            for (int r = 0; r < rows; ++r) {
+                for (int n = 0; n < outputs; ++n) {
+                    double acc = 0.0;
+                    for (int k = 0; k < inputs; ++k) {
+                        acc += static_cast<double>(h_x[1 + static_cast<size_t>(r) * inputs + k]) *
+                               static_cast<double>(w_ref[static_cast<size_t>(n) * inputs + k]);
+                    }
+                    h_ref[static_cast<size_t>(r) * outputs + n] = static_cast<float>(acc);
+                }
+            }
+            float* d_x_raw = nullptr;
+            float* d_y = nullptr;
+            check_cuda(cudaMalloc(&d_x_raw, h_x.size() * sizeof(float)), "misalign d_x");
+            check_cuda(cudaMalloc(&d_y, h_ref.size() * sizeof(float)), "misalign d_y");
+            check_cuda(cudaMemcpyAsync(d_x_raw, h_x.data(), h_x.size() * sizeof(float),
+                                       cudaMemcpyHostToDevice, stream), "misalign copy x");
+            q5_k::Workspace ws;
+            check_cuda(ws.ensure(one_split * 3), "misalign ws");
+            q5_k::ProjectionOptions opts;
+            opts.workspace = ws.view();
+            opts.compute_mode = q5_k::ComputeMode::kTensorCore;
+            check_cuda(q5_k::project<float>(stream, mat, rows, d_x_raw + 1, d_y, opts), "misalign TC project");
+            std::vector<float> h_got(h_ref.size());
+            check_cuda(cudaMemcpyAsync(h_got.data(), d_y, h_got.size() * sizeof(float),
+                                       cudaMemcpyDeviceToHost, stream), "misalign copy y");
+            check_cuda(cudaStreamSynchronize(stream), "misalign sync");
+            cudaFree(d_y);
+            cudaFree(d_x_raw);
+            ErrorStats st_ma = compare_vectors(h_got, h_ref);
+            require(st_ma.rel_l2 < 5e-3 && st_ma.cosine > 0.9999,
+                    "TC misaligned base pointer (d_x + 1) failed");
+        }
+        // Check non-FP32 I/O under kTensorCore.
+        {
+            const int inputs = 1280, outputs = 193;
+            auto blocks = make_synthetic_blocks(inputs, outputs, 888);
+            std::vector<float> w_ref(static_cast<size_t>(outputs) * inputs);
+            for (int n = 0; n < outputs; ++n) {
+                ref_deq(blocks.data() + static_cast<size_t>(n) * (inputs / 256),
+                        w_ref.data() + static_cast<size_t>(n) * inputs, inputs);
+            }
+            q5_k::Matrix mat;
+            check_cuda(mat.upload(stream, blocks.data(), blocks.size() * sizeof(q5_k::Block), inputs, outputs),
+                       "upload tc dtype");
+            for (int rows : {13, 75, 195}) {
+                const size_t ws_cap = static_cast<size_t>(q5_k::kMaxSplitK) * rows * outputs * sizeof(float);
+                auto s16 = run_projection_check<__half, __half>(
+                    stream, mat, w_ref, rows, 0, 0, true, true, true, 71 + rows,
+                    q5_k::ComputeMode::kTensorCore, ws_cap);
+                auto sbf = run_projection_check<__nv_bfloat16, __nv_bfloat16>(
+                    stream, mat, w_ref, rows, 8, 5, true, false, true, 82 + rows,
+                    q5_k::ComputeMode::kTensorCore, ws_cap);
+                auto sf32 = run_projection_check<__half, float>(
+                    stream, mat, w_ref, rows, 5, 3, false, true, false, 93 + rows,
+                    q5_k::ComputeMode::kTensorCore, 0);
+                require(s16.rel_l2 < 5e-3 && s16.cosine > 0.9999, "TC FP16->FP16 tolerance");
+                require(sbf.rel_l2 < 8e-3 && sbf.cosine > 0.9999, "TC BF16->BF16 tolerance");
+                require(sf32.rel_l2 < 5e-3 && sf32.cosine > 0.9999, "TC FP16->FP32 tolerance");
+            }
+        }
+        std::printf("[PASS] TensorCore fast mode boundary/stride/split-K/dtype sweep (worst rel_l2=%.3e, min_cos=%.7f)\n",
+                    worst_rel, min_cos);
     }
 }
 
@@ -788,6 +942,32 @@ void test_real_gguf(
         std::printf("[PASS] Real shape (%4d, %5d) %-28s FP32 max_abs=%.3e rel_l2=%.3e cos=%.9f\n",
                     inputs, outputs, t->name.c_str(), worst_abs, worst_rel, min_cos);
 
+        // Verify opt-in Tensor Core fast mode across all 11 real Cohere shapes
+        // (with bounded 7.5 MiB Cohere workspace and zero workspace).
+        {
+            constexpr size_t kCohereWsBytes =
+                static_cast<size_t>(q5_k::kMaxSplitK) * q5_k::kMaxSplitKChunkRows * 3840u * sizeof(float);
+            std::vector<int> tc_row_tests = (outputs >= 16384)
+                ? std::vector<int>{9, 17, 65}
+                : std::vector<int>{9, 13, 38, 75, 138, 200};
+            double tc_worst_rel = 0.0;
+            double tc_min_cos = 1.0;
+            for (int rows : tc_row_tests) {
+                for (size_t ws_cap : {size_t{0}, kCohereWsBytes}) {
+                    ErrorStats st_tc = run_projection_check<float, float>(
+                        stream, mat, w_ref, rows, 0, 0, true, false, ws_cap > 0,
+                        static_cast<uint32_t>(inputs * 3 + outputs + rows + (ws_cap > 0 ? 1 : 0)),
+                        q5_k::ComputeMode::kTensorCore, ws_cap);
+                    require(st_tc.rel_l2 < 5e-3 && st_tc.cosine > 0.9999,
+                            "real GGUF TensorCore projection failed on " + t->name);
+                    tc_worst_rel = std::max(tc_worst_rel, st_tc.rel_l2);
+                    tc_min_cos = std::min(tc_min_cos, st_tc.cosine);
+                }
+            }
+            std::printf("[PASS] Real shape (%4d, %5d) %-28s TC   rel_l2=%.3e cos=%.7f\n",
+                        inputs, outputs, t->name.c_str(), tc_worst_rel, tc_min_cos);
+        }
+
         if (run_bench &&
             ((inputs == 1280 && outputs == 3840) ||
              (inputs == 3840 && outputs == 1280) ||
@@ -830,6 +1010,35 @@ void test_real_gguf(
                 std::printf("  [BENCH] (%4d,%5d) M=%3d ws=%6.1f KiB  %7.3f ms  %6.1f GB/s  %6.2f TFLOPS\n",
                             inputs, outputs, rows, static_cast<double>(ws_bytes) / 1024.0,
                             avg_ms, bw_gbs, gflops / 1000.0);
+
+                if (rows > q5_k::kSmallBatchMaxRows) {
+                    constexpr size_t kCohereWsBytes =
+                        static_cast<size_t>(q5_k::kMaxSplitK) * q5_k::kMaxSplitKChunkRows * 3840u * sizeof(float);
+                    q5_k::Workspace tc_ws;
+                    check_cuda(tc_ws.ensure(kCohereWsBytes), "bench tc_ws");
+                    q5_k::ProjectionOptions tc_opts;
+                    tc_opts.workspace = tc_ws.view();
+                    tc_opts.compute_mode = q5_k::ComputeMode::kTensorCore;
+                    for (int w = 0; w < 5; ++w) {
+                        check_cuda(q5_k::project<float>(stream, mat, rows, d_x, d_y, tc_opts), "tc warmup");
+                    }
+                    check_cuda(cudaEventRecord(ev0, stream), "tc rec0");
+                    for (int it = 0; it < iters; ++it) {
+                        check_cuda(q5_k::project<float>(stream, mat, rows, d_x, d_y, tc_opts), "tc bench");
+                    }
+                    check_cuda(cudaEventRecord(ev1, stream), "tc rec1");
+                    check_cuda(cudaEventSynchronize(ev1), "tc sync ev1");
+                    float tc_ms = 0.0f;
+                    check_cuda(cudaEventElapsedTime(&tc_ms, ev0, ev1), "tc elapsed");
+                    const double tc_avg = static_cast<double>(tc_ms) / iters;
+                    const double tc_gflops = (2.0 * rows * inputs * outputs) / (tc_avg * 1e6);
+                    const double tc_bw = (static_cast<double>(nbytes) +
+                                          (static_cast<double>(rows) * (inputs + outputs) * sizeof(float))) /
+                                         (tc_avg * 1e6);
+                    std::printf("  [TC   ] (%4d,%5d) M=%3d ws=%6.1f KiB  %7.3f ms  %6.1f GB/s  %6.2f TFLOPS\n",
+                                inputs, outputs, rows, static_cast<double>(kCohereWsBytes) / 1024.0,
+                                tc_avg, tc_bw, tc_gflops / 1000.0);
+                }
                 cudaEventDestroy(ev1);
                 cudaEventDestroy(ev0);
                 cudaFree(d_y);

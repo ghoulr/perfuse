@@ -733,11 +733,13 @@ private:
         q5_k::ProjectionOptions gate_opts{};
         gate_opts.bias = gate_b;
         gate_opts.workspace = workspace;
+        gate_opts.compute_mode = q5_k::ComputeMode::kTensorCore;
         check_cuda(q5_k::project(stream, gate_w, t_len, norm_x, gate_buf, gate_opts), "cohere::Encoder ffn gate");
 
         q5_k::ProjectionOptions up_opts{};
         up_opts.bias = up_b;
         up_opts.workspace = workspace;
+        up_opts.compute_mode = q5_k::ComputeMode::kTensorCore;
         check_cuda(q5_k::project(stream, up_w, t_len, norm_x, up_buf, up_opts), "cohere::Encoder ffn up");
 
         const size_t ffn_elems = static_cast<size_t>(t_len) * kFfnDim;
@@ -749,6 +751,7 @@ private:
         q5_k::ProjectionOptions down_opts{};
         down_opts.bias = down_b;
         down_opts.workspace = workspace;
+        down_opts.compute_mode = q5_k::ComputeMode::kTensorCore;
         check_cuda(q5_k::project(stream, down_w, t_len, gate_buf, norm_x, down_opts), "cohere::Encoder ffn down");
 
         const size_t model_elems = static_cast<size_t>(t_len) * kDModel;
@@ -813,6 +816,7 @@ public:
             q5_k::ProjectionOptions pre_opts{};
             pre_opts.bias = pre_out_b_;
             pre_opts.workspace = workspace;
+            pre_opts.compute_mode = q5_k::ComputeMode::kTensorCore;
             check_cuda(q5_k::project(stream, pre_out_w_, t3, buf_b, buf_a, pre_opts), "cohere::Encoder pre_out");
         }
 
@@ -854,6 +858,7 @@ public:
 
                 q5_k::ProjectionOptions qkv_opts{};
                 qkv_opts.workspace = workspace;
+                qkv_opts.compute_mode = q5_k::ComputeMode::kTensorCore;
                 check_cuda(q5_k::project(stream, L.attn_q, t3, norm_x, q_buf, qkv_opts), "cohere::Encoder attn q");
                 check_cuda(q5_k::project(stream, L.attn_k, t3, norm_x, k_buf, qkv_opts), "cohere::Encoder attn k");
                 check_cuda(q5_k::project(stream, L.attn_v, t3, norm_x, v_buf, qkv_opts), "cohere::Encoder attn v");
@@ -871,6 +876,7 @@ public:
                 out_opts.bias = L.attn_out_b;
                 out_opts.add_residual = true;
                 out_opts.workspace = workspace;
+                out_opts.compute_mode = q5_k::ComputeMode::kTensorCore;
                 check_cuda(q5_k::project(stream, L.attn_out, t3, att_buf, x, out_opts), "cohere::Encoder attn out");
             }
 
@@ -886,6 +892,7 @@ public:
                 q5_k::ProjectionOptions pw1_opts{};
                 pw1_opts.bias = L.conv_pw1_b;
                 pw1_opts.workspace = workspace;
+                pw1_opts.compute_mode = q5_k::ComputeMode::kTensorCore;
                 check_cuda(q5_k::project(stream, L.conv_pw1, t3, norm_x, pw1_buf, pw1_opts), "cohere::Encoder conv pw1");
 
                 const dim3 conv_grid(enc_ceil_div(kDModel, 128), t3);
@@ -908,6 +915,7 @@ public:
                 pw2_opts.bias = L.conv_pw2_b;
                 pw2_opts.add_residual = true;
                 pw2_opts.workspace = workspace;
+                pw2_opts.compute_mode = q5_k::ComputeMode::kTensorCore;
                 check_cuda(q5_k::project(stream, L.conv_pw2, t3, dw_buf, x, pw2_opts), "cohere::Encoder conv pw2");
             }
 
@@ -936,6 +944,7 @@ public:
 
         q5_k::ProjectionOptions bridge_opts{};
         bridge_opts.workspace = workspace;
+        bridge_opts.compute_mode = q5_k::ComputeMode::kTensorCore;
         check_cuda(q5_k::project(stream, bridge_w_, t3, norm_x, bridge, bridge_opts), "cohere::Encoder bridge");
     }
 };
