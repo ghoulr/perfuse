@@ -10,6 +10,7 @@ constexpr int partials_per_head = nodes*16;
 struct Tree {
     // Pending verified outputs may span several trees.
     int pending, slots[nodes];
+    bool copied;
     uint32_t tokens[nodes];
     int parent[nodes];
     // Only the newest path needs a draft state update.
@@ -28,28 +29,35 @@ __global__ void remember(StepMetadata meta, int rows, const uint32_t* relay, uin
 }
 
 #if CUDART_VERSION >= 12080
-// Route to ordinary decode (0), verification (1), or consume a pending
-// prediction (2). No branch decision or draft token crosses the PCIe bus.
-__global__ void lookup(cudaGraphConditionalHandle route, Tree* tree, StepMetadata real,
-                       StepMetadata check, const uint32_t* relay, uint32_t* history) {
+// A batch verifies when any queue empties. A single sequence can also
+// choose a copy proposal instead of running the learned draft or ordinary decode.
+__global__ void route(cudaGraphConditionalHandle handle, Tree* tree, StepMetadata real,
+                      StepMetadata check, const uint32_t* relay, uint32_t* history, int batch, bool learned) {
     int lane = threadIdx.x;
+    if (lane < batch) history[real.slots[lane]] = relay[lane];
+    if (batch > 1) {
+        int verify = __syncthreads_or(lane < batch && !tree[lane].pending);
+        if (!lane) cudaGraphSetConditional(handle, verify);
+        return;
+    }
     if (tree->pending) {
-        if (!lane) cudaGraphSetConditional(route, 2);
+        if (!lane) cudaGraphSetConditional(handle, 2);
         return;
     }
 
+    // Require a stronger match to switch away from the learned draft.
+    // After a successful copy, allow short matches across small edits.
+    int threshold = learned && !(tree->copied && tree->count > 1) ? 4 : 2;
     int last = int(real.contexts[0])-1;
-    if (!lane) history[real.slots[0]] = relay[0];
     __syncthreads();
     auto at = [&](int p) { return history[real.tables[p/16]*16 + p%16]; };
-    // Find a matching suffix of at least two tokens. Prefer the newest
-    // equal-length match and allow the continuation to repeat periodically.
+    // Prefer the newest equal-length match and allow periodic continuations.
     unsigned long long best = 0;
     for (int end = lane+1; end < last; end += blockDim.x) {
         if (at(end) != relay[0]) continue;
         int size = 1;
-        while (size < 8 && size <= end && at(end-size) == at(last-size)) ++size;
-        if (size >= 2) best = max(best, (static_cast<unsigned long long>(size)<<32) | uint32_t(end));
+        while (size < 32 && size <= end && at(end-size) == at(last-size)) ++size;
+        if (size >= threshold) best = max(best, (static_cast<unsigned long long>(size)<<32) | uint32_t(end));
     }
     __shared__ unsigned long long match;
     if (!lane) match = 0;
@@ -57,8 +65,8 @@ __global__ void lookup(cudaGraphConditionalHandle route, Tree* tree, StepMetadat
     if (best) atomicMax(&match, best);
     __syncthreads();
     if (!lane) {
-        tree->count = 0;
-        cudaGraphSetConditional(route, match ? 1 : 0);
+        tree->copied = match != 0;
+        cudaGraphSetConditional(handle, match ? 1 : 0);
     }
     if (match && lane < nodes) {
         int period = last-int(uint32_t(match));
@@ -139,11 +147,9 @@ __global__ void commit(const Tree* trees, uint4* const* caches, const int32_t* s
     }
 }
 
-__global__ void advance(Tree* trees, StepMetadata real, StepMetadata check,
-                        uint32_t* history, uint32_t* relay) {
+__global__ void advance(Tree* trees, uint32_t* relay) {
     auto* tree = trees+blockIdx.x;
     if (!tree->pending) return;
-    if (history) history[real.slots[0]] = check.tokens[tree->selected[tree->count-tree->pending]];
     relay[blockIdx.x] = tree->tokens[0];
     --tree->pending;
     for (int i = 0; i < tree->pending; ++i) {

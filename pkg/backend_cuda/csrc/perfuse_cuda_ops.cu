@@ -2834,8 +2834,7 @@ struct Qwen3CudaState {
         cudaGraphConditionalHandle handle;
         check_cuda(cudaGraphConditionalHandleCreate(&handle, entry.graph), "create speculative condition");
         speculative::capture(stream, entry.graph, [&] {
-            if (eagle) eagle::route<<<1, 1, 0, stream>>>(handle, tree, batch);
-            else speculative::lookup<<<1, 256, 0, stream>>>(handle, tree, real, check, relay, history);
+            speculative::route<<<1, 256, 0, stream>>>(handle, tree, real, check, relay, history, batch, bool(eagle));
         });
         cudaGraphNode_t root, branch;
         size_t count = 1;
@@ -2843,8 +2842,8 @@ struct Qwen3CudaState {
         cudaGraphNodeParams params{};
         params.type = cudaGraphNodeTypeConditional;
         params.conditional.handle = handle;
-        params.conditional.type = eagle ? cudaGraphCondTypeIf : cudaGraphCondTypeSwitch;
-        params.conditional.size = eagle ? 1 : 2;
+        params.conditional.type = batch > 1 ? cudaGraphCondTypeIf : cudaGraphCondTypeSwitch;
+        params.conditional.size = batch > 1 ? 1 : 2;
 #if CUDART_VERSION >= 13000
         check_cuda(cudaGraphAddNode(&branch, entry.graph, &root, nullptr, 1, &params), "add speculative branch");
 #else
@@ -2853,21 +2852,25 @@ struct Qwen3CudaState {
         if (!eagle) {
             speculative::capture(stream, params.conditional.phGraph_out[0], [&] { launch_decode(1, partitions); });
         }
-        speculative::capture(stream, params.conditional.phGraph_out[eagle ? 0 : 1], [&] {
-            if (eagle) {
-                if (use_exl3) eagle->propose<__half>(*this, tree, real, check, shape);
-                else eagle->propose<__nv_bfloat16>(*this, tree, real, check, shape);
-            }
-            speculative::prepare<<<batch, 32, 0, stream>>>(tree, real, check, total_kv_slots, cfg.max_seq_len,
-                draft->paths.as<attention::TreePath>(), shape.nodes);
-            if (use_exl3) launch_general_forward<__half>(n, batch, graph_max_blocks, n, {nullptr, 0, images}, splits, true);
-            else launch_general_forward<__nv_bfloat16>(n, batch, graph_max_blocks, n, {nullptr, 0, images}, splits, true);
-            speculative::accept<<<batch, 1, 0, stream>>>(tree, check, relay, shape.nodes);
-        });
+        // Switch arm 0 runs the learned draft or ordinary decode. Arm 1
+        // verifies the copied suffix. A pending token bypasses both arms.
+        for (unsigned i = eagle ? 0 : 1; i < params.conditional.size; ++i) {
+            speculative::capture(stream, params.conditional.phGraph_out[i], [&] {
+                if (eagle) {
+                    if (use_exl3) eagle->propose<__half>(*this, tree, real, check, shape, i == 1);
+                    else eagle->propose<__nv_bfloat16>(*this, tree, real, check, shape, i == 1);
+                }
+                speculative::prepare<<<batch, 32, 0, stream>>>(tree, real, check, total_kv_slots, cfg.max_seq_len,
+                    draft->paths.as<attention::TreePath>(), shape.nodes);
+                if (use_exl3) launch_general_forward<__half>(n, batch, graph_max_blocks, n, {nullptr, 0, images}, splits, true);
+                else launch_general_forward<__nv_bfloat16>(n, batch, graph_max_blocks, n, {nullptr, 0, images}, splits, true);
+                speculative::accept<<<batch, 1, 0, stream>>>(tree, check, relay, shape.nodes);
+            });
+        }
         speculative::capture(stream, entry.graph, [&] {
             speculative::commit<<<dim3(2*cfg.num_hidden_layers, batch), 128, 0, stream>>>(
                 tree, draft->caches.as<uint4*>(), real.slots, cfg.num_key_value_heads);
-            speculative::advance<<<batch, 1, 0, stream>>>(tree, real, check, history, relay);
+            speculative::advance<<<batch, 1, 0, stream>>>(tree, relay);
         }, &branch);
         check_cuda(cudaGraphInstantiate(&entry.exec, entry.graph, nullptr, nullptr, 0), "instantiate speculative graph");
         return decode_graphs.emplace(key, std::move(entry)).first->second.exec;
@@ -3040,7 +3043,7 @@ struct Qwen3CudaState {
             v_cache[i].ensure(layer_kv_bytes);
         }
 
-        if (draft) draft->init(eagle ? 0 : total_kv_slots, k_cache, v_cache);
+        if (draft) draft->init(total_kv_slots, k_cache, v_cache);
         cublas_workspace.ensure(WORKSPACE_BYTES);
         int samples = eagle && !use_exl3 ? speculative::max_rows : GRAPH_MAX_BATCH;
         ensure_scratchpads(1024, samples, GRAPH_MAX_BATCH, static_cast<size_t>(GRAPH_MAX_BATCH) * graph_max_blocks);
@@ -3243,8 +3246,10 @@ struct Qwen3CudaState {
                      is_canonical_decode && !prime ? decode_graph(T, max_blocks_per_seq) : nullptr;
         check_cuda(cudaMemcpyAsync(d_meta_packed.ptr, slot.metadata.ptr, bytes, cudaMemcpyHostToDevice, stream), "upload step");
         if (draft) {
-            if (!eagle && !speculate) {
-                check_cuda(cudaMemsetAsync(draft->tree.ptr, 0, sizeof(speculative::Tree), stream), "discard speculative tree");
+            if (!speculate) {
+                if (!eagle) {
+                    check_cuda(cudaMemsetAsync(draft->tree.ptr, 0, sizeof(speculative::Tree), stream), "discard speculative tree");
+                }
                 speculative::remember<<<(T+255)/256, 256, 0, stream>>>(
                     StepMetadata(d_meta_packed.ptr, T, NS, num_seqs), T, out_tokens_dev.as<uint32_t>(),
                     draft->history.as<uint32_t>());

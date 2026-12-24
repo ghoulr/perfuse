@@ -15,6 +15,8 @@ constexpr int batch_limit(bool quantized) { return quantized ? 8 : speculative::
 
 struct Shape {
     int batch, nodes, fan, levels;
+    // A single sequence can accept an entire page from a matching suffix.
+    __host__ __device__ constexpr int path_rows() const { return batch == 1 ? nodes : levels+1; }
 };
 
 // The target benefits from wider trees while projection time is dominated
@@ -33,7 +35,7 @@ static_assert([] {
             auto s = shape_for(b, quantized);
             if (s.nodes > speculative::nodes || s.fan > beam || s.levels > depth ||
                 s.nodes > 1+s.fan*s.levels || b*s.nodes > speculative::max_rows ||
-                b*(s.levels+1) > speculative::max_rows || b*s.fan > speculative::max_rows) return false;
+                b*s.path_rows() > speculative::max_rows || b*s.fan > speculative::max_rows) return false;
         }
     }
     return true;
@@ -105,6 +107,7 @@ __global__ void prime(State* states, Tree* trees, const uint32_t* last, StepMeta
         states[seq].prefix_start = real.contexts[seq] - (end-begin);
         auto& tree = trees[seq];
         tree.pending = 0;
+        tree.copied = false;
         tree.count = 1;
         tree.selected[0] = end-1;
         tree.result[0] = last[seq];
@@ -118,14 +121,6 @@ __global__ void prime(State* states, Tree* trees, const uint32_t* last, StepMeta
     }
 }
 
-#if CUDART_VERSION >= 12080
-__global__ void route(cudaGraphConditionalHandle handle, const Tree* trees, int batch) {
-    bool verify = false;
-    for (int i = 0; i < batch; ++i) verify |= trees[i].pending == 0;
-    cudaGraphSetConditional(handle, verify);
-}
-#endif
-
 // Present the last accepted row of each sequence contiguously for prediction.
 // Batched drafts keep a short rolling cache. The target always sees every page.
 __global__ void accepted(State* states, Tree* trees, Inputs* inputs, StepMetadata real, StepMetadata check,
@@ -133,19 +128,19 @@ __global__ void accepted(State* states, Tree* trees, Inputs* inputs, StepMetadat
     int row = blockIdx.x, seq = row%shape.batch, step = row/shape.batch;
     auto* tree = trees+seq;
     // Left pad shorter accepted paths so the last row is always real.
-    int i = step + tree->count - (shape.levels+1);
+    int i = step + tree->count - shape.path_rows();
     int src = tree->selected[max(0, i)];
     int n = 3*width/8;
     for (int j = threadIdx.x; j < n; j += blockDim.x) packed[row*n+j] = features[size_t(src)*n+j];
     if (threadIdx.x) return;
     int length = int(real.contexts[seq]-1-states[seq].prefix_start) + tree->pending;
-    int offset = step-shape.levels-1;
+    int offset = step-shape.path_rows();
     inputs->tokens[row] = tree->result[max(0, i)];
     inputs->positions[row] = min(max_pos-1, max(0, int(real.positions[seq])+tree->pending+offset));
     int slot = length+offset;
     if (shape.batch > 1) slot = seq*window + slot%window;
     inputs->slots[row] = i < 0 ? -1 : slot;
-    if (step == shape.levels) {
+    if (step == shape.path_rows()-1) {
         inputs->lengths[seq] = 1 + (shape.batch == 1 ? length : min(length, window));
         inputs->paths[seq].length = 0;
         states[seq].scores[0] = 0;
@@ -345,8 +340,8 @@ struct Model {
         auto plan = [&](const DraftLinear& op, int rows, bool add = false) {
             if (!op.packed.ptr) model.get_or_create_plan(rows, op.outputs, op.inputs, add);
         };
-        plan(fc, (shape.levels+1)*shape.batch);
-        plan(qkv, (shape.levels+1)*shape.batch);
+        plan(fc, shape.path_rows()*shape.batch);
+        plan(qkv, shape.path_rows()*shape.batch);
         plan(qkv, shape.fan*shape.batch);
         for (int rows : {shape.batch, shape.fan*shape.batch}) {
             plan(out, rows, true);
@@ -394,7 +389,7 @@ struct Model {
         auto* inputs = batch_inputs.as<Inputs>();
         int parents = level ? shape.fan : 1;
         int rows = parents*shape.batch;
-        int offset = level ? 0 : shape.levels*shape.batch;
+        int offset = level ? 0 : (shape.path_rows()-1)*shape.batch;
         auto* q = m.q_buf.template as<T>() + offset*heads*128;
         auto* hidden = m.hidden_buf.template as<T>() + offset*width;
         auto* normed = m.normed_buf.template as<T>();
@@ -419,19 +414,21 @@ struct Model {
     }
 
     template<class T, class M>
-    void propose(M& m, Tree* tree, StepMetadata real, StepMetadata check, Shape shape) {
+    void propose(M& m, Tree* tree, StepMetadata real, StepMetadata check, Shape shape, bool copy) {
         auto* s = state.as<State>();
         auto* in = batch_inputs.as<Inputs>();
         int width = m.cfg.hidden_size;
-        int rows = (shape.levels+1)*shape.batch;
+        int rows = shape.path_rows()*shape.batch;
         accepted<<<rows, 256, 0, m.stream>>>(s, tree, in, real, check, features.as<uint4>(),
                                              m.mlp_act_buf.template as<uint4>(), width, m.cfg.max_seq_len, shape);
         fc.project(m, rows, m.mlp_act_buf.template as<T>(), m.hidden_buf.template as<T>());
         project_kv<T>(m, rows, in->tokens, in->positions, in->slots);
+        // Update the learned cache even when the next proposal is a copy.
+        if (copy) return;
         predict<T>(m, 0, shape);
         rows = shape.fan*shape.batch;
         for (int level = 1; level < shape.levels; ++level) {
-            int offset = level == 1 ? shape.levels*shape.batch : 0;
+            int offset = level == 1 ? (shape.path_rows()-1)*shape.batch : 0;
             auto* parent = m.hidden_buf.template as<uint4>() + offset*width/8;
             children<<<rows, 256, 0, m.stream>>>(s, tree, in, real, parent, m.normed_buf.template as<uint4>(),
                                                  width, level, scratch, m.cfg.max_seq_len, shape);
