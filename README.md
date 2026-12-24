@@ -70,3 +70,7 @@ curl -fsS http://127.0.0.1:8000/v1/audio/transcriptions \
 cmake --build pkg/backend_cuda/csrc/build --target check_q5_k
 pkg/backend_cuda/csrc/build/test_cuda_q5_k --gguf "${ASR_MODEL:?请设置 GGUF 文件路径}"
 ```
+
+## 性能对照
+
+[单路 HTTP 基准](benchmarks/README.md)提供固定提示集、计时方法和 RTX 4090 实测记录。

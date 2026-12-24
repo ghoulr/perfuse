@@ -1,0 +1,61 @@
+{
+  "name": "solo-35b-v1",
+  "description": "Deterministic single-stream HTTP SSE benchmark suite for 35B models (short chat, code generation, and >2051-token long input).",
+  "defaults": {
+    "temperature": 0.0,
+    "top_p": 1.0,
+    "seed": 42
+  },
+  "cases": [
+    {
+      "id": "short_chat",
+      "category": "short_chat",
+      "max_tokens": 128,
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a concise technical assistant. Answer directly without preamble."
+        },
+        {
+          "role": "user",
+          "content": "Explain in five short bullet points why paged KV caching reduces memory fragmentation during autoregressive LLM decoding."
+        }
+      ]
+    },
+    {
+      "id": "code_gen",
+      "category": "code",
+      "max_tokens": 256,
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a systems programmer. Output clean, self-contained code with brief comments and no extra prose."
+        },
+        {
+          "role": "user",
+          "content": "Write a complete Python implementation of a fixed-capacity LRU cache using a doubly linked list and a hash map with O(1) get, put, and delete operations, plus a small self-test asserting eviction order and updates."
+        }
+      ]
+    },
+    {
+      "id": "long_input",
+      "category": "long_input",
+      "max_tokens": 192,
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a site reliability engineer. Read the telemetry table carefully and answer concisely in plain text."
+        },
+        {
+          "role": "user",
+          "template": {
+            "prefix": "Below is a deterministic telemetry snapshot from 64 inference worker shards collected during a controlled load test. Each entry lists shard id, region, batch limit, prefill chunk size, p50 latency, p95 latency, queue wait, KV cache utilization, and incident note.\n\n",
+            "repeat_count": 64,
+            "entry": "Shard {idx:02d} | region={region} | max_batch={batch} | chunk={chunk} | p50_ms={p50} | p95_ms={p95} | queue_ms={queue} | kv_util_pct={kv_util} | retries={retries} | note=Worker pool {pool} processed {reqs} streaming requests with deterministic greedy decoding; scheduler observed {stalls} prefill boundary pauses and {evictions} prefix cache evictions under steady load.\n",
+            "suffix": "\nTask:\n1. Identify the 3 shard IDs with the highest p95_ms values and list their exact p95_ms and kv_util_pct.\n2. Identify the 2 shard IDs with the highest queue_ms values.\n3. Give 3 concise operational recommendations based strictly on the reported numbers."
+          }
+        }
+      ]
+    }
+  ]
+}
