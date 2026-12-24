@@ -3,6 +3,7 @@ namespace backend_cuda
 extern service CudaFfi {
     fn last_error(mut out_buf: [u8]) -> u64 = "perfuse_cuda_last_error"
     fn create(cfg: core.ModelConfig, mut out_handle: u64) -> i32 = "perfuse_cuda_create"
+    fn configure_draft(handle: u64, vocab_size: u32) -> i32 = "perfuse_cuda_configure_draft"
     fn configure_exl3(handle: u64) -> i32 = "perfuse_cuda_configure_exl3"
     fn configure_vision(handle: u64, config: core.VisionConfig) -> i32 = "perfuse_cuda_configure_vision"
     fn supports_images(handle: u64) -> i32 = "perfuse_cuda_supports_images"
@@ -91,6 +92,12 @@ pub layer Live: core.ModelRunner needs { CudaFfi } {
             }
         }
         handle
+    }
+
+    fn configure_draft(handle: u64, vocab_size: u32) fails { core.EngineError } {
+        if CudaFfi.configure_draft(handle, vocab_size) != 0i32 {
+            fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
+        }
     }
 
     fn supports_images(handle: u64) -> bool { CudaFfi.supports_images(handle) != 0i32 }

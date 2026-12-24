@@ -1,6 +1,11 @@
 #pragma once
 
 namespace attention {
+struct TreePath {
+    static constexpr int capacity = 16;
+    int length, slots[capacity];
+};
+
 __device__ __forceinline__ uint32_t transpose(uint32_t v) {
     uint32_t r;
     asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(r) : "r"(v));

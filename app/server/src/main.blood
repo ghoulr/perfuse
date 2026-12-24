@@ -9,6 +9,7 @@ priv enum BackendKind {
 priv struct ServerArgs {
     image_dir: str
     model_dir: str
+    draft_model: str
     model_id: str
     host_any: bool
     port: u16
@@ -34,6 +35,7 @@ priv fn parse_u64_flag(val: str, flag: str) -> u64 fails { core.EngineError } {
 
 priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let model_dir = ""
+    let draft_model = ""
     let image_dir = ""
     let model_id = "qwen3-0.6b"
     let host_any = false
@@ -124,6 +126,12 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         } else if arg == "--no-prefix-caching" {
             prefix_caching = false
             i += 1u64
+        } else if arg == "--draft-model" && i + 1u64 < args.len() {
+            draft_model = args[i + 1u64].clone()
+            if draft_model.is_empty() {
+                fail core.EngineError.InvalidConfig { msg: "empty --draft-model" }
+            }
+            i += 2u64
         } else if arg == "--fp8" {
             use_fp8 = true
             i = i + 1u64
@@ -147,7 +155,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     if use_fp8 && (!use_cuda || backend != .Cuda) {
         fail core.EngineError.InvalidConfig { msg: "--fp8 requires --backend cuda on GPU" }
     }
-    ServerArgs { model_dir, image_dir, model_id, prefix_caching, host_any, port, max_seq_len, max_queue, num_kv_blocks, max_num_seqs, max_batched_tokens, use_cuda, use_fp8, backend }
+    ServerArgs { model_dir, image_dir, model_id, prefix_caching, host_any, port, max_seq_len, max_queue, num_kv_blocks, max_num_seqs, max_batched_tokens, use_cuda, use_fp8, draft_model, backend }
 }
 
 priv fn run_server(
@@ -170,11 +178,11 @@ priv fn run_server(
         let tok_ms = (std.perf.now_ns() - t0) / 1000000u64
 
         let t1 = std.perf.now_ns()
-        let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda, cfg.num_kv_blocks, 16u32, cfg.use_fp8)?
+        let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda, cfg.num_kv_blocks, 16u32, cfg.use_fp8, cfg.draft_model)?
         let model_ms = (std.perf.now_ns() - t1) / 1000000u64
         let bname = if cfg.backend == .Cuda { "cuda" } else { "torch" }
 
-        std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=$bname, cuda=${cfg.use_cuda}, fp8=${cfg.use_fp8}, kv_blocks=${cfg.num_kv_blocks}x16)")
+        std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=$bname, cuda=${cfg.use_cuda}, fp8=${cfg.use_fp8}, draft=${cfg.draft_model}, kv_blocks=${cfg.num_kv_blocks}x16)")
         (move model, tok)
     } catch {
         e => {

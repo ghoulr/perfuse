@@ -44,6 +44,7 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/sampling.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/speculative.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/linear.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/exl3.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/attention.cuh"

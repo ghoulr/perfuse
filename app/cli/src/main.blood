@@ -15,6 +15,7 @@ priv enum BackendKind {
 priv struct CliArgs {
     image_paths: Vec<str>
     model_dir: str
+    draft_model: str
     mode: InputMode
     max_new_tokens: u32
     max_seq_len: u32
@@ -59,6 +60,7 @@ priv fn parse_u32_flag(val: str, flag: str) -> u32 fails { core.EngineError } {
 
 priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
     let model_dir = ""
+    let draft_model = ""
     let image_paths: Vec<str> = []
     let prompt_text = ""
     let has_prompt = false
@@ -120,6 +122,12 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
         } else if arg == "--cpu" {
             use_cuda = false
             i = i + 1u64
+        } else if arg == "--draft-model" && i + 1u64 < args.len() {
+            draft_model = args[i + 1u64].clone()
+            if draft_model.is_empty() {
+                fail core.EngineError.InvalidConfig { msg: "empty --draft-model" }
+            }
+            i += 2u64
         } else if arg == "--fp8" {
             use_fp8 = true
             i = i + 1u64
@@ -157,7 +165,7 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
     if !image_paths.is_empty() && (!has_prompt || has_ids || has_encode || raw) {
         fail core.EngineError.InvalidConfig { msg: "--image requires a chat --prompt" }
     }
-    CliArgs { image_paths, model_dir, mode, max_new_tokens, max_seq_len, use_cuda, use_fp8, backend }
+    CliArgs { image_paths, model_dir, mode, max_new_tokens, max_seq_len, use_cuda, use_fp8, draft_model, backend }
 }
 
 priv fn format_ids(ids: [u32]) -> str {
@@ -232,11 +240,11 @@ priv fn run_cli(cfg: CliArgs) needs { std.sys.Fs, std.sys.Stdio, core.ModelRunne
 
             let t1 = std.perf.now_ns()
             let num_blocks = ((cfg.max_seq_len.to_u64() + 15u64) / 16u64).to_u32()
-            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda, num_blocks, 16u32, cfg.use_fp8)?
+            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda, num_blocks, 16u32, cfg.use_fp8, cfg.draft_model)?
             defer core.LoadedModel.close(move model)
             let model_ms = (std.perf.now_ns() - t1) / 1000000u64
             let bname = if cfg.backend == .Cuda { "cuda" } else { "torch" }
-            std.sys.Stdio.eprintln("perfuse: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=$bname, cuda=${cfg.use_cuda}, fp8=${cfg.use_fp8})")
+            std.sys.Stdio.eprintln("perfuse: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=$bname, cuda=${cfg.use_cuda}, fp8=${cfg.use_fp8}, draft=${cfg.draft_model})")
 
             let formatted = if raw {
                 text.clone()
@@ -263,11 +271,11 @@ priv fn run_cli(cfg: CliArgs) needs { std.sys.Fs, std.sys.Stdio, core.ModelRunne
         .TokenIds { ids } => {
             let t0 = std.perf.now_ns()
             let num_blocks = ((cfg.max_seq_len.to_u64() + 15u64) / 16u64).to_u32()
-            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda, num_blocks, 16u32, cfg.use_fp8)?
+            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.use_cuda, num_blocks, 16u32, cfg.use_fp8, cfg.draft_model)?
             defer core.LoadedModel.close(move model)
             let model_ms = (std.perf.now_ns() - t0) / 1000000u64
             let bname = if cfg.backend == .Cuda { "cuda" } else { "torch" }
-            std.sys.Stdio.eprintln("perfuse: loaded model in ${model_ms}ms (backend=$bname, cuda=${cfg.use_cuda}, fp8=${cfg.use_fp8})")
+            std.sys.Stdio.eprintln("perfuse: loaded model in ${model_ms}ms (backend=$bname, cuda=${cfg.use_cuda}, fp8=${cfg.use_fp8}, draft=${cfg.draft_model})")
 
             let t1 = std.perf.now_ns()
             let res = model.generate(ids.view_of(), cfg.max_new_tokens, core.SamplingParams.greedy())?

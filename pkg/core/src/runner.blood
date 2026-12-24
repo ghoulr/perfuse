@@ -54,6 +54,9 @@ pub linear struct StepTicket {
 
 pub service ModelRunner {
     fn init_model(meta: ModelMeta) -> u64 fails { EngineError }
+    fn configure_draft(_handle: u64, _vocab_size: u32) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "speculative decoding requires the CUDA backend" }
+    }
     fn load_weight(handle: u64, name: [u8], dtype: DType, shape: [i64], data: [u8]) fails { EngineError }
     fn finalize_model(handle: u64, num_kv_blocks: u32, block_size: u32) fails { EngineError }
     fn supports_images(_handle: u64) -> bool { false }
@@ -91,6 +94,7 @@ pub fn LoadedModel.from_dir(
     num_kv_blocks: u32 = 256u32,
     block_size: u32 = 16u32,
     use_fp8: bool = false,
+    draft_model: str = "",
 ) -> LoadedModel needs { std.sys.Fs, ModelRunner } fails { EngineError } {
     if num_kv_blocks == 0u32 || block_size == 0u32 {
         fail EngineError.InvalidConfig { msg: "num_kv_blocks and block_size must be > 0" }
@@ -103,6 +107,12 @@ pub fn LoadedModel.from_dir(
     let handle = ModelRunner.init_model(meta)?
     errdefer ModelRunner.destroy_model(handle)
 
+    if !draft_model.is_empty() {
+        if draft_model != "ngram" {
+            fail EngineError.InvalidConfig { msg: "unsupported draft model: $draft_model" }
+        }
+        ModelRunner.configure_draft(handle, 0u32)?
+    }
     load_weights(handle, model_dir, meta.vision.is_some())?
     ModelRunner.finalize_model(handle, num_kv_blocks, block_size)?
     LoadedModel { handle, meta, num_kv_blocks, block_size }
