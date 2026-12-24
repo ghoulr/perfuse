@@ -170,8 +170,9 @@ __global__ void mtp_copy_carry_kernel(
 //
 // Draft KV Rollback Contract (for target batch verification):
 //   - MTP has a single full_attention layer with no GDN/PLE recurrent state.
-//   - Its KV cache (and optional QSA indexer planes) mirrors the target's paged
-//     layout (num_kv_blocks * block_size) using the same block_tables and slots.
+//   - Its KV cache (and optional QSA pooled-K plane) mirrors the target's paged
+//     layout (num_kv_blocks * block_size) using the same block_tables and slots,
+//     while QSA raw-K tails are kept in a per-sequence position-indexed ring buffer.
 //   - After target verification of [anchor, d_0, ..., d_{W-1}] accepts A tokens
 //     (1 <= A <= W + 1) for sequence s whose target batch starts at row
 //     base = target_query_starts[s]:
@@ -199,10 +200,13 @@ struct Engine {
     qwen4::GatedResidualWeights final_mixer; // mtp.hyper_connection_mixer (use_combine = false)
 
     // Single-layer draft KV cache + optional QSA indexer side planes.
+    static constexpr int MAX_DRAFT_STEPS = 32;
     DeviceBuf k_cache;
     DeviceBuf v_cache;
-    DeviceBuf qsa_raw_k_cache;
+    DeviceBuf qsa_raw_k_hist;      // [carry_capacity, qsa_hist_len, qsa_idx_dk] fp16
     DeviceBuf qsa_pooled_k_cache;
+    int qsa_hist_len = 0;
+    int qsa_idx_dk = 0;
 
     // Per-sequence carry hidden states indexed by qwen4::Engine::seq_map slot_idx.
     int carry_capacity = 0;
@@ -307,7 +311,21 @@ struct Engine {
         check_cuda(cudaMemsetAsync(next.as<uint8_t>() + static_cast<size_t>(carry_capacity) * slot_bytes,
                                    0, static_cast<size_t>(needed - carry_capacity) * slot_bytes, stream),
                    "zero mtp carry_hidden");
+        DeviceBuf next_qsa;
+        if (qsa_hist_len > 0) {
+            size_t hist_slot_bytes = static_cast<size_t>(qsa_hist_len) * qsa_idx_dk * sizeof(fp16);
+            next_qsa.ensure(static_cast<size_t>(needed) * hist_slot_bytes);
+            if (carry_capacity > 0) {
+                check_cuda(cudaMemcpyAsync(next_qsa.ptr, qsa_raw_k_hist.ptr,
+                                           static_cast<size_t>(carry_capacity) * hist_slot_bytes,
+                                           cudaMemcpyDeviceToDevice, stream), "grow mtp qsa_raw_k_hist");
+            }
+            check_cuda(cudaMemsetAsync(next_qsa.as<uint8_t>() + static_cast<size_t>(carry_capacity) * hist_slot_bytes,
+                                       0, static_cast<size_t>(needed - carry_capacity) * hist_slot_bytes, stream),
+                       "zero mtp qsa_raw_k_hist");
+        }
         carry_hidden = std::move(next);
+        if (qsa_hist_len > 0) qsa_raw_k_hist = std::move(next_qsa);
         carry_valid.resize(static_cast<size_t>(needed), 0);
         carry_capacity = needed;
         ++buf_gen;
@@ -339,10 +357,10 @@ struct Engine {
         k_cache.ensure(kv_bytes);
         v_cache.ensure(kv_bytes);
         if (q4.qsa_active) {
-            size_t raw_bytes = static_cast<size_t>(num_kv_blocks) * block_size * q4.cfg.indexer_head_dim * sizeof(fp16);
+            qsa_hist_len = qwen4::Engine::next_pow2_int(MAX_DRAFT_STEPS + static_cast<int>(q4.cfg.indexer_compress_ratio));
+            qsa_idx_dk = static_cast<int>(q4.cfg.indexer_head_dim);
             size_t pool_bytes = static_cast<size_t>(num_kv_blocks) *
                 (block_size / q4.cfg.indexer_compress_ratio) * q4.cfg.indexer_head_dim * sizeof(fp16);
-            qsa_raw_k_cache.ensure(raw_bytes);
             qsa_pooled_k_cache.ensure(pool_bytes);
         }
 
@@ -383,6 +401,7 @@ struct Engine {
         State& st,
         qwen4::Engine& q4,
         const StepMetadata& meta,
+        const int32_t* seq_slots_dev,
         int T,
         int num_seqs,
         int max_blocks_stride,
@@ -429,9 +448,10 @@ struct Engine {
             q4.run_full_attention_kv_only(
                 st, layer,
                 k_cache.ptr, v_cache.ptr,
-                q4.qsa_active ? qsa_raw_k_cache.as<fp16>() : nullptr,
+                q4.qsa_active ? qsa_raw_k_hist.as<fp16>() : nullptr,
+                qsa_hist_len,
                 q4.qsa_active ? qsa_pooled_k_cache.as<fp16>() : nullptr,
-                streams_buf.as<float>(), meta, T, num_seqs, max_blocks_stride, max_q_len);
+                streams_buf.as<float>(), meta, seq_slots_dev, T, num_seqs, max_blocks_stride, max_q_len);
             return;
         }
 
@@ -439,9 +459,10 @@ struct Engine {
         q4.run_full_attention_sublayer(
             st, layer,
             k_cache.ptr, v_cache.ptr,
-            q4.qsa_active ? qsa_raw_k_cache.as<fp16>() : nullptr,
+            q4.qsa_active ? qsa_raw_k_hist.as<fp16>() : nullptr,
+            qsa_hist_len,
             q4.qsa_active ? qsa_pooled_k_cache.as<fp16>() : nullptr,
-            streams_buf.as<float>(), meta, T, num_seqs, max_blocks_stride,
+            streams_buf.as<float>(), meta, seq_slots_dev, T, num_seqs, max_blocks_stride,
             use_qsa_sparse, max_q_len, qwen4::Engine::AttentionPass::Draft);
 
         q4.run_moe_sublayer(st, layer, streams_buf.as<float>(), T);
@@ -485,6 +506,7 @@ struct Engine {
         State& st,
         qwen4::Engine& q4,
         const StepMetadata& meta,
+        const int32_t* seq_slots_dev,
         int T,
         int num_seqs,
         int max_blocks_stride,
@@ -499,7 +521,7 @@ struct Engine {
     ) {
         bool use_qsa_sparse = q4.qsa_active && max_ctx_len > static_cast<uint32_t>(q4.qsa_sparse_threshold);
         run_layer_forward_explicit(
-            st, q4, meta, T, num_seqs, max_blocks_stride, use_qsa_sparse, max_q_len,
+            st, q4, meta, seq_slots_dev, T, num_seqs, max_blocks_stride, use_qsa_sparse, max_q_len,
             prev_tokens_dev, hidden_src_dev, direct_hidden_dev, out_hidden_dev,
             sample_count, sample_out_tokens_dev);
     }
@@ -630,6 +652,20 @@ struct Engine {
         StagingGuard staging_guard{*this, st.stream};
         bool staged_h2d = false;
 
+        bool any_carry = false;
+        for (size_t s = 0; s < num_seqs; ++s) {
+            if (next_carry_indices_ptr[s] >= 0) { any_carry = true; break; }
+        }
+        if ((T > 0 && q4.qsa_active) || any_carry) {
+            h_carry_dst.ensure(num_seqs * sizeof(int32_t));
+            if (d_carry_dst.ensure(num_seqs * sizeof(int32_t))) ++buf_gen;
+            std::memcpy(h_carry_dst.ptr, seq_slots.data(), num_seqs * sizeof(int32_t));
+            staging_guard.arm();
+            check_cuda(cudaMemcpyAsync(d_carry_dst.ptr, h_carry_dst.ptr, num_seqs * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, st.stream), "upload mtp seq slots");
+            staged_h2d = true;
+        }
+
         if (T > 0) {
             size_t meta_bytes = StepMetadata::bytes(T, 0, num_seqs, block_tables_len);
             ensure_scratchpads(st, q4, T, 0, num_seqs, block_tables_len);
@@ -652,28 +688,20 @@ struct Engine {
             staged_h2d = true;
 
             StepMetadata dmeta(d_meta_packed.ptr, T, 0, num_seqs);
-            run_layer_forward(st, q4, dmeta, static_cast<int>(T), static_cast<int>(num_seqs),
+            run_layer_forward(st, q4, dmeta, q4.qsa_active ? d_carry_dst.as<int32_t>() : nullptr,
+                              static_cast<int>(T), static_cast<int>(num_seqs),
                               static_cast<int>(max_blocks_per_seq), max_ctx_len, max_q_len,
                               nullptr, d_hidden_src.as<int32_t>(), nullptr, nullptr, 0, nullptr);
         }
 
         // Update carry_hidden AFTER any T > 0 sync has consumed the previous carry_hidden.
-        bool any_carry = false;
-        for (size_t s = 0; s < num_seqs; ++s) {
-            if (next_carry_indices_ptr[s] >= 0) { any_carry = true; break; }
-        }
         if (any_carry) {
             h_carry_src.ensure(num_seqs * sizeof(int32_t));
-            h_carry_dst.ensure(num_seqs * sizeof(int32_t));
-            d_carry_src.ensure(num_seqs * sizeof(int32_t));
-            d_carry_dst.ensure(num_seqs * sizeof(int32_t));
+            if (d_carry_src.ensure(num_seqs * sizeof(int32_t))) ++buf_gen;
             std::memcpy(h_carry_src.ptr, next_carry_indices_ptr, num_seqs * sizeof(int32_t));
-            std::memcpy(h_carry_dst.ptr, seq_slots.data(), num_seqs * sizeof(int32_t));
             staging_guard.arm();
             check_cuda(cudaMemcpyAsync(d_carry_src.ptr, h_carry_src.ptr, num_seqs * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, st.stream), "upload mtp carry src");
-            check_cuda(cudaMemcpyAsync(d_carry_dst.ptr, h_carry_dst.ptr, num_seqs * sizeof(int32_t),
-                                       cudaMemcpyHostToDevice, st.stream), "upload mtp carry dst");
             staged_h2d = true;
             mtp_copy_carry_kernel<<<static_cast<uint32_t>(num_seqs), 256, 0, st.stream>>>(
                 q4.mtp_target_hidden.as<fp16>(), d_carry_src.as<int32_t>(), d_carry_dst.as<int32_t>(),
@@ -713,7 +741,7 @@ struct Engine {
     ) {
         if (!initialized) throw std::runtime_error("Qwen4 MTP engine is not finalized");
         if (poisoned) throw std::runtime_error("Qwen4 MTP engine is poisoned after a CUDA stream failure");
-        if (num_steps == 0 || num_steps > 32) {
+        if (num_steps == 0 || num_steps > static_cast<uint32_t>(MAX_DRAFT_STEPS)) {
             throw std::runtime_error("mtp_draft num_steps must be in 1..32");
         }
         if (seq_ids_len == 0 || seq_ids_len > INT_MAX || max_blocks_per_seq > INT_MAX) {
@@ -797,10 +825,19 @@ struct Engine {
         for (size_t s = 0; s < B; ++s) {
             h_src[s] = -(seq_slots[s] + 2);
         }
+        if (q4.qsa_active) {
+            h_carry_dst.ensure(B * sizeof(int32_t));
+            if (d_carry_dst.ensure(B * sizeof(int32_t))) ++buf_gen;
+            std::memcpy(h_carry_dst.ptr, seq_slots.data(), B * sizeof(int32_t));
+        }
         StagingGuard staging_guard{*this, st.stream};
         staging_guard.arm();
         check_cuda(cudaMemcpyAsync(d_hidden_src.ptr, h_src, B * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, st.stream), "upload mtp draft hidden_src");
+        if (q4.qsa_active) {
+            check_cuda(cudaMemcpyAsync(d_carry_dst.ptr, h_carry_dst.ptr, B * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, st.stream), "upload mtp draft seq slots");
+        }
 
         for (uint32_t k = 0; k < num_steps; ++k) {
             uint8_t* stage = h_meta_packed.as<uint8_t>() + static_cast<size_t>(k) * meta_stride;
@@ -848,7 +885,8 @@ struct Engine {
             uint32_t* step_tokens_out = d_draft_tokens.as<uint32_t>() + static_cast<size_t>(k) * B;
 
             StepMetadata dmeta(d_meta_packed.ptr, B, B, B);
-            run_layer_forward(st, q4, dmeta, static_cast<int>(B), static_cast<int>(B),
+            run_layer_forward(st, q4, dmeta, q4.qsa_active ? d_carry_dst.as<int32_t>() : nullptr,
+                              static_cast<int>(B), static_cast<int>(B),
                               static_cast<int>(max_blocks_per_seq), max_ctx_len, 1,
                               prev_toks, hsrc_dev, direct_in, next_out,
                               static_cast<int>(B), step_tokens_out);

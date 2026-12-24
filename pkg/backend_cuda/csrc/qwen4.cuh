@@ -11,6 +11,7 @@
 namespace qwen4 {
 
 using fp16 = __half;
+using qwen4_kv::QsaRopePos;
 
 // ============================================================================
 // Host-side on-demand reader for quantized ngram_embedding.safetensors
@@ -1232,12 +1233,6 @@ __global__ void gdn_gated_rmsnorm_kernel(
 // Full Attention (Interleaved Q/Gate, +1 QK-Norm, Partial MRoPE, Output Gate)
 // ============================================================================
 
-struct alignas(8) QsaRopePos {
-    uint32_t pos;
-    uint16_t row;
-    uint16_t col;
-};
-
 __global__ void qwen4_qk_norm_rope_cache_kernel(
     const fp16* __restrict__ qg_buf, // [T, NH * 2 * D]
     const fp16* __restrict__ k_raw,  // [T, NKV * D]
@@ -1348,37 +1343,24 @@ __global__ void mul_sigmoid_fp16_kernel(fp16* __restrict__ o, const fp16* __rest
 // QSA Sparse Indexer kernels (for contexts > 4 * block_topk + 3 = 2051)
 // ============================================================================
 
-// Splits index_qk [T, (H_idx + 1) * DK] into normed+roped Q [T, H_idx, DK] and
-// unnormed/unroped raw_k written into paged raw_k_cache [num_blocks, block_size, DK].
-__global__ void qsa_stage_rope_rawk_kernel(
+// Stages normed+roped Q [T, H_idx, DK] from index_qk [T, (H_idx + 1) * DK].
+__global__ void qsa_stage_rope_q_kernel(
     const fp16* __restrict__ idx_qk, // [T, (H_idx + 1) * DK]
     const fp16* __restrict__ q_norm, // [DK] (+1 bias)
     const fp16* __restrict__ cos_c,  // [max_seq, rotary_dim / 2]
     const fp16* __restrict__ sin_c,  // [max_seq, rotary_dim / 2]
     const uint32_t* __restrict__ positions,
-    const int32_t* __restrict__ slot_mapping,
     fp16* __restrict__ q_out,        // [T, H_idx, DK]
-    fp16* __restrict__ raw_k_cache,  // [num_blocks, block_size, DK]
-    QsaRopePos* __restrict__ qsa_pos_cache, // optional [num_blocks * block_size]
     int H_idx, int DK, int rotary_dim, float eps,
     const ushort2* __restrict__ image_grid, uint8_t mrope_h, uint8_t mrope_w
 ) {
     int t = blockIdx.x;
-    int h = blockIdx.y; // 0..H_idx-1 -> Q, H_idx -> raw_k
+    int h = blockIdx.y; // 0..H_idx-1 -> Q
     int d = threadIdx.x;
     if (d >= DK) return;
 
     const fp16* row = idx_qk + static_cast<size_t>(t) * (H_idx + 1) * DK;
     ushort2 hw = image_grid ? image_grid[t] : make_ushort2(0, 0);
-    if (h == H_idx) {
-        int slot = slot_mapping[t];
-        raw_k_cache[static_cast<size_t>(slot) * DK + d] = row[static_cast<size_t>(H_idx) * DK + d];
-        if (d == 0 && qsa_pos_cache) {
-            qsa_pos_cache[slot] = QsaRopePos{positions[t], hw.x, hw.y};
-        }
-        return;
-    }
-
     float qv = __half2float(row[static_cast<size_t>(h) * DK + d]);
     float sq = warp_reduce_sum(qv * qv);
     __shared__ float sums[8];
@@ -1412,105 +1394,6 @@ __global__ void qsa_stage_rope_rawk_kernel(
         out_v = (d < half_r) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
     }
     q_out[(static_cast<size_t>(t) * H_idx + h) * DK + d] = __float2half(out_v);
-}
-
-// Writes unnormed/unroped raw_k from index_qk into paged raw_k_cache (for KV-only MTP priming/refill).
-__global__ void qsa_write_rawk_kernel(
-    const fp16* __restrict__ idx_qk, // [T, (H_idx + 1) * DK]
-    const int32_t* __restrict__ slot_mapping,
-    fp16* __restrict__ raw_k_cache,  // [num_blocks * block_size, DK]
-    int H_idx, int DK
-) {
-    int t = blockIdx.x;
-    int d = threadIdx.x;
-    if (d >= DK) return;
-    int slot = slot_mapping[t];
-    raw_k_cache[static_cast<size_t>(slot) * DK + d] =
-        idx_qk[(static_cast<size_t>(t) * (H_idx + 1) + H_idx) * DK + d];
-}
-
-// Updates newly completed 4-token pooled blocks in pooled_k_cache.
-// Grid: (max_new_pools_per_seq, num_seqs), Block: DK (128).
-__global__ void qsa_pool_update_kernel(
-    const fp16* __restrict__ raw_k_cache,   // [num_blocks * block_size, DK]
-    fp16* __restrict__ pooled_k_cache,      // [num_blocks * (block_size / cr), DK]
-    const QsaRopePos* __restrict__ qsa_pos_cache, // optional [num_blocks * block_size]
-    const fp16* __restrict__ k_norm,        // [DK] (+1 bias)
-    const fp16* __restrict__ cos_c,
-    const fp16* __restrict__ sin_c,
-    const uint32_t* __restrict__ query_starts,
-    const uint32_t* __restrict__ context_lens,
-    const int32_t* __restrict__ block_tables,
-    int max_blocks_per_seq, int block_size, int cr, int DK, int rotary_dim, float eps,
-    uint8_t mrope_h, uint8_t mrope_w
-) {
-    int p_off = blockIdx.x;
-    int s = blockIdx.y;
-    int d = threadIdx.x;
-    if (d >= DK) return;
-
-    int q_len = static_cast<int>(query_starts[s + 1] - query_starts[s]);
-    int pos_end = static_cast<int>(context_lens[s]);
-    int pos_start = pos_end - q_len;
-    int b0 = pos_start / cr;
-    int b1 = pos_end / cr; // exclusive upper bound of completed pools
-    int b = b0 + p_off;
-    if (b >= b1) return;
-
-    const int32_t* bt = block_tables + static_cast<size_t>(s) * max_blocks_per_seq;
-    float mean_v = 0.0f;
-    for (int i = 0; i < cr; ++i) {
-        int pos = b * cr + i;
-        int phys_blk = bt[pos / block_size];
-        int slot = phys_blk * block_size + (pos % block_size);
-        mean_v += __half2float(raw_k_cache[static_cast<size_t>(slot) * DK + d]);
-    }
-    // Match reference: fp32 mean -> fp16 -> RMSNorm(+1) -> partial RoPE at block start position.
-    float kv = __half2float(__float2half(mean_v / static_cast<float>(cr)));
-    float sq = warp_reduce_sum(kv * kv);
-    __shared__ float sums[8];
-    __shared__ float sh_x[256];
-    int lane = d & 31;
-    int wid = d >> 5;
-    int num_warps = (DK + 31) >> 5;
-    if (lane == 0) sums[wid] = sq;
-    __syncthreads();
-    __shared__ float inv_rms;
-    if (wid == 0) {
-        float tot = warp_reduce_sum(lane < num_warps ? sums[lane] : 0.0f);
-        if (lane == 0) inv_rms = rsqrtf(tot / static_cast<float>(DK) + eps);
-    }
-    __syncthreads();
-
-    float normed = kv * inv_rms * (1.0f + __half2float(k_norm[d]));
-    sh_x[d] = normed;
-    __syncthreads();
-
-    int start_pos = b * cr;
-    int phys_blk = bt[start_pos / block_size];
-    int start_slot = phys_blk * block_size + (start_pos % block_size);
-
-    float out_k = normed;
-    int half_r = rotary_dim >> 1;
-    if (d < rotary_dim) {
-        int j = d < half_r ? d : (d - half_r);
-        uint32_t rpos;
-        if (qsa_pos_cache) {
-            QsaRopePos rp = qsa_pos_cache[start_slot];
-            rpos = qwen4_kv::mrope_pos(rp.pos, make_ushort2(rp.row, rp.col), j, mrope_h, mrope_w);
-        } else {
-            rpos = static_cast<uint32_t>(start_pos);
-        }
-        float c = __half2float(cos_c[static_cast<size_t>(rpos) * half_r + j]);
-        float sn = __half2float(sin_c[static_cast<size_t>(rpos) * half_r + j]);
-        float x0 = sh_x[j];
-        float x1 = sh_x[j + half_r];
-        out_k = (d < half_r) ? (x0 * c - x1 * sn) : (x1 * c + x0 * sn);
-    }
-
-    int pools_per_blk = block_size / cr;
-    int pool_slot = phys_blk * pools_per_blk + (b % pools_per_blk);
-    pooled_k_cache[static_cast<size_t>(pool_slot) * DK + d] = __float2half(out_k);
 }
 
 // Scores all visible complete pools and selects exact top-block_topk pools (score desc, index asc)
@@ -2822,15 +2705,22 @@ struct Engine {
     }
 
     // QSA indexer side planes & selection scratch
+    static constexpr int QSA_MAX_ROLLBACK = 4;
+    static int next_pow2_int(int n) {
+        int p = 1;
+        while (p < n) p <<= 1;
+        return p;
+    }
     bool has_qsa = false;
     bool qsa_active = false;
     int qsa_block_topk = 0;
     int qsa_sparse_threshold = 0;
     uint32_t qsa_effective_cap = 0;
+    int qsa_hist_len = 0;
     static constexpr int QSA_CHUNK_TOKENS = 64;
-    std::vector<DeviceBuf> qsa_raw_k_cache;    // [num_full_layers] each [num_kv_blocks * block_size, idx_dk] fp16
+    std::vector<DeviceBuf> qsa_raw_k_hist;     // [num_full_layers] each [pool_capacity, qsa_hist_len, idx_dk] fp16
     std::vector<DeviceBuf> qsa_pooled_k_cache; // [num_full_layers] each [num_kv_blocks * (block_size/cr), idx_dk] fp16
-    DeviceBuf qsa_pos_cache;                   // [num_kv_blocks * block_size] QsaRopePos (only when vision enabled)
+    DeviceBuf qsa_pos_cache;                   // [num_kv_blocks * (block_size / cr)] QsaRopePos (only when vision enabled)
     DeviceBuf qsa_qk_buf;                      // [T, (H_idx + 1) * idx_dk] fp16
     DeviceBuf qsa_q_buf;                       // [T, H_idx, idx_dk] fp16
     DeviceBuf qsa_score_scratch;               // [QSA_CHUNK_TOKENS, max_pools] uint32
@@ -2927,6 +2817,21 @@ struct Engine {
                                        0, static_cast<size_t>(new_cap - pool_capacity) * ple_slot_bytes, stream), "zero ple conv");
             ple_conv_state = std::move(np);
             ple_hist_pool.resize(new_cap, std::vector<int64_t>(cfg.ngram_size - 1, static_cast<int64_t>(cfg.ple_eos_token_id)));
+        }
+        if (qsa_active) {
+            const size_t qsa_slot_bytes = static_cast<size_t>(qsa_hist_len) * cfg.indexer_head_dim * sizeof(fp16);
+            for (int i = 0; i < num_full_layers; ++i) {
+                DeviceBuf nq;
+                nq.ensure(static_cast<size_t>(new_cap) * qsa_slot_bytes);
+                if (pool_capacity > 0) {
+                    check_cuda(cudaMemcpyAsync(nq.ptr, qsa_raw_k_hist[i].ptr,
+                                               static_cast<size_t>(pool_capacity) * qsa_slot_bytes,
+                                               cudaMemcpyDeviceToDevice, stream), "grow qsa raw_k hist");
+                }
+                check_cuda(cudaMemsetAsync(nq.as<uint8_t>() + static_cast<size_t>(pool_capacity) * qsa_slot_bytes,
+                                           0, static_cast<size_t>(new_cap - pool_capacity) * qsa_slot_bytes, stream), "zero qsa raw_k hist");
+                qsa_raw_k_hist[i] = std::move(nq);
+            }
         }
         for (int i = new_cap - 1; i >= pool_capacity; --i) {
             free_slots.push_back(i);
@@ -3209,16 +3114,15 @@ struct Engine {
                     throw std::runtime_error("incomplete QSA indexer weights across full_attention layers");
                 }
             }
-            size_t raw_bytes = static_cast<size_t>(num_kv_blocks) * block_size * cfg.indexer_head_dim * sizeof(fp16);
+            qsa_hist_len = next_pow2_int(QSA_MAX_ROLLBACK + static_cast<int>(cfg.indexer_compress_ratio));
             size_t pool_bytes = static_cast<size_t>(num_kv_blocks) * (block_size / cfg.indexer_compress_ratio) * cfg.indexer_head_dim * sizeof(fp16);
-            qsa_raw_k_cache.resize(num_full_layers);
+            qsa_raw_k_hist.resize(num_full_layers);
             qsa_pooled_k_cache.resize(num_full_layers);
             for (int i = 0; i < num_full_layers; ++i) {
-                qsa_raw_k_cache[i].ensure(raw_bytes);
                 qsa_pooled_k_cache[i].ensure(pool_bytes);
             }
             if (enable_vision) {
-                qsa_pos_cache.ensure(static_cast<size_t>(num_kv_blocks) * block_size * sizeof(QsaRopePos));
+                qsa_pos_cache.ensure(static_cast<size_t>(num_kv_blocks) * (block_size / cfg.indexer_compress_ratio) * sizeof(QsaRopePos));
                 check_cuda(cudaMemsetAsync(qsa_pos_cache.ptr, 0, qsa_pos_cache.bytes, st.stream),
                            "zero qsa_pos_cache");
             }
@@ -3695,15 +3599,46 @@ struct Engine {
     enum class AttentionPass { Target, Draft, Verify };
 
     template <typename State>
+    void run_qsa_pool_and_history(
+        State& st,
+        const Qwen4Layer& ly,
+        fp16* layer_qsa_raw_k_hist,
+        int layer_qsa_hist_len,
+        fp16* layer_qsa_pooled_k,
+        const StepMetadata& meta,
+        const int32_t* seq_slots_dev,
+        int num_seqs,
+        int max_blocks_stride,
+        uint32_t max_q_len,
+        const QsaRopePos* qsa_pos_ptr = nullptr
+    ) {
+        const int idx_h = static_cast<int>(cfg.indexer_n_heads);
+        const int idx_dk = static_cast<int>(cfg.indexer_head_dim);
+        const int cr = static_cast<int>(cfg.indexer_compress_ratio);
+        const float eps = model_cfg.rms_norm_eps;
+        const int max_new_pools = static_cast<int>(max_q_len / cr + 1);
+        qwen4_kv::qsa_pool_update_kernel<<<dim3(max_new_pools, num_seqs), idx_dk, 0, st.stream>>>(
+            qsa_qk_buf.as<fp16>(), layer_qsa_raw_k_hist, layer_qsa_pooled_k, qsa_pos_ptr,
+            ly.idx_k_norm.as<fp16>(),
+            st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
+            meta.starts, meta.contexts, meta.tables, seq_slots_dev,
+            max_blocks_stride, static_cast<int>(st.block_size), cr, idx_h, idx_dk,
+            static_cast<int>(cfg.rotary_dim), layer_qsa_hist_len, eps, cfg.mrope_h, cfg.mrope_w);
+        check_cuda(cudaGetLastError(), "qsa_pool_update_kernel");
+    }
+
+    template <typename State>
     void run_full_attention_sublayer(
         State& st,
         const Qwen4Layer& ly,
         void* layer_k_cache,
         void* layer_v_cache,
-        fp16* layer_qsa_raw_k,
+        fp16* layer_qsa_raw_k_hist,
+        int layer_qsa_hist_len,
         fp16* layer_qsa_pooled_k,
         float* streams,
         const StepMetadata& meta,
+        const int32_t* seq_slots_dev,
         int T,
         int num_seqs,
         int max_blocks_stride,
@@ -3711,7 +3646,7 @@ struct Engine {
         uint32_t max_q_len,
         AttentionPass pass,
         const ushort2* image_grid = nullptr,
-        QsaRopePos* qsa_pos_ptr = nullptr,
+        const QsaRopePos* qsa_pos_ptr = nullptr,
         bool apply_prev = false,
         bool defer_apply = false
     ) {
@@ -3746,26 +3681,18 @@ struct Engine {
             const int cr = static_cast<int>(cfg.indexer_compress_ratio);
             exl3::project(st.stream, ly.idx_qk_proj, T, H, (idx_h + 1) * idx_dk, sublayer_in.as<fp16>(),
                           qsa_qk_buf.as<fp16>(), st.exl_scratch, false);
-            qsa_stage_rope_rawk_kernel<<<dim3(T, idx_h + 1), idx_dk, 0, st.stream>>>(
-                qsa_qk_buf.as<fp16>(), ly.idx_q_norm.as<fp16>(),
-                st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
-                meta.positions, meta.slots,
-                qsa_q_buf.as<fp16>(), layer_qsa_raw_k, qsa_pos_ptr,
-                idx_h, idx_dk, static_cast<int>(cfg.rotary_dim), eps,
-                image_grid, cfg.mrope_h, cfg.mrope_w);
-            check_cuda(cudaGetLastError(), "qsa_stage_rope_rawk_kernel");
-
-            int max_new_pools = static_cast<int>(max_q_len / cr + 1);
-            qsa_pool_update_kernel<<<dim3(max_new_pools, num_seqs), idx_dk, 0, st.stream>>>(
-                layer_qsa_raw_k, layer_qsa_pooled_k, qsa_pos_ptr,
-                ly.idx_k_norm.as<fp16>(),
-                st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
-                meta.starts, meta.contexts, meta.tables,
-                max_blocks_stride, static_cast<int>(st.block_size), cr, idx_dk,
-                static_cast<int>(cfg.rotary_dim), eps, cfg.mrope_h, cfg.mrope_w);
-            check_cuda(cudaGetLastError(), "qsa_pool_update_kernel");
+            run_qsa_pool_and_history(
+                st, ly, layer_qsa_raw_k_hist, layer_qsa_hist_len, layer_qsa_pooled_k,
+                meta, seq_slots_dev, num_seqs, max_blocks_stride, max_q_len, qsa_pos_ptr);
 
             if (use_qsa_sparse) {
+                qsa_stage_rope_q_kernel<<<dim3(T, idx_h), idx_dk, 0, st.stream>>>(
+                    qsa_qk_buf.as<fp16>(), ly.idx_q_norm.as<fp16>(),
+                    st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
+                    meta.positions, qsa_q_buf.as<fp16>(),
+                    idx_h, idx_dk, static_cast<int>(cfg.rotary_dim), eps, image_grid, cfg.mrope_h, cfg.mrope_w);
+                check_cuda(cudaGetLastError(), "qsa_stage_rope_q_kernel");
+
                 const int max_pools = static_cast<int>(std::max<size_t>(1, qsa_effective_cap / cr));
                 for (int t0 = 0; t0 < T; t0 += QSA_CHUNK_TOKENS) {
                     int ct = std::min(QSA_CHUNK_TOKENS, T - t0);
@@ -3989,10 +3916,12 @@ struct Engine {
         const Qwen4Layer& ly,
         void* layer_k_cache,
         void* layer_v_cache,
-        fp16* layer_qsa_raw_k,
+        fp16* layer_qsa_raw_k_hist,
+        int layer_qsa_hist_len,
         fp16* layer_qsa_pooled_k,
         const float* streams,
         const StepMetadata& meta,
+        const int32_t* seq_slots_dev,
         int T,
         int num_seqs,
         int max_blocks_stride,
@@ -4016,22 +3945,11 @@ struct Engine {
         if (qsa_active) {
             const int idx_h = static_cast<int>(cfg.indexer_n_heads);
             const int idx_dk = static_cast<int>(cfg.indexer_head_dim);
-            const int cr = static_cast<int>(cfg.indexer_compress_ratio);
             exl3::project(st.stream, ly.idx_qk_proj, T, H, (idx_h + 1) * idx_dk, sublayer_in.as<fp16>(),
                           qsa_qk_buf.as<fp16>(), st.exl_scratch, false);
-            qsa_write_rawk_kernel<<<T, idx_dk, 0, st.stream>>>(
-                qsa_qk_buf.as<fp16>(), meta.slots, layer_qsa_raw_k, idx_h, idx_dk);
-            check_cuda(cudaGetLastError(), "qsa_write_rawk_kernel");
-
-            int max_new_pools = static_cast<int>(max_q_len / cr + 1);
-            qsa_pool_update_kernel<<<dim3(max_new_pools, num_seqs), idx_dk, 0, st.stream>>>(
-                layer_qsa_raw_k, layer_qsa_pooled_k, nullptr,
-                ly.idx_k_norm.as<fp16>(),
-                st.cos_cache.template as<fp16>(), st.sin_cache.template as<fp16>(),
-                meta.starts, meta.contexts, meta.tables,
-                max_blocks_stride, static_cast<int>(st.block_size), cr, idx_dk,
-                static_cast<int>(cfg.rotary_dim), eps, 0, 0);
-            check_cuda(cudaGetLastError(), "qsa_pool_update_kernel(kv_only)");
+            run_qsa_pool_and_history(
+                st, ly, layer_qsa_raw_k_hist, layer_qsa_hist_len, layer_qsa_pooled_k,
+                meta, seq_slots_dev, num_seqs, max_blocks_stride, max_q_len);
         }
     }
 
@@ -4122,6 +4040,13 @@ struct Engine {
             check_cuda(cudaGetLastError(), "vision inject_streams");
         }
 
+        if (qsa_pos_cache.ptr) {
+            qwen4_kv::qsa_record_positions_kernel<<<(T + 255) / 256, 256, 0, st.stream>>>(
+                qsa_pos_cache.as<QsaRopePos>(), meta.slots, meta.positions,
+                media ? media->grid : nullptr, T, static_cast<int>(cfg.indexer_compress_ratio));
+            check_cuda(cudaGetLastError(), "qsa_record_positions_kernel");
+        }
+
         // 2. Decoder layers
         const bool fuse_hc_apply = !capture && hc_prefill::can_use(
             T, HC_FAST_MAX_ROWS, HC, H, static_cast<int>(cfg.hc_lowrank),
@@ -4184,9 +4109,10 @@ struct Engine {
                     st, ly,
                     st.k_cache[ly.full_idx].ptr,
                     st.v_cache[ly.full_idx].ptr,
-                    qsa_active ? qsa_raw_k_cache[ly.full_idx].as<fp16>() : nullptr,
+                    qsa_active ? qsa_raw_k_hist[ly.full_idx].as<fp16>() : nullptr,
+                    qsa_hist_len,
                     qsa_active ? qsa_pooled_k_cache[ly.full_idx].as<fp16>() : nullptr,
-                    streams_buf.as<float>(), meta, T, num_seqs, max_blocks_stride, use_qsa_sparse, max_q_len,
+                    streams_buf.as<float>(), meta, seq_slots_dev, T, num_seqs, max_blocks_stride, use_qsa_sparse, max_q_len,
                     verify ? AttentionPass::Verify : AttentionPass::Target,
                     media ? media->grid : nullptr, qsa_pos_cache.as<QsaRopePos>(),
                     pending_apply, fuse_hc_apply);

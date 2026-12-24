@@ -749,6 +749,66 @@ void test_cancel_and_reuse() {
     std::printf("[PASS] Test 3: Cancel and physical page reuse (max_err=%.5f, rel_rms=%.6f)\n", max_err, rel);
 }
 
+// The first visual position of a pool may arrive before the remaining keys.
+// A rejected draft may also complete that pool speculatively and wrap the history.
+void test_qsa_history() {
+    constexpr int T = 32, DK = 128, CR = 4, BLOCK = 16, HIST = 8;
+    constexpr int WIDTH = 2 * DK;  // One query head and one key.
+    using qwen4_kv::QsaRopePos;
+    DevBuf qk, pool, hist, coords, positions, grid, slots, starts, lengths, pages, seq, norm, cos, sin;
+    std::vector<fp16> x(T * WIDTH), co, si;
+    std::vector<uint32_t> p(T);
+    std::vector<ushort2> hw(T);
+    std::vector<int32_t> physical(T);
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> dist(-1, 1);
+    for (auto& v : x) v = __float2half(dist(rng));
+    for (int t = 0; t < T; ++t) {
+        p[t] = t / 8;
+        hw[t] = make_ushort2(t / 4, t % 8);
+        physical[t] = t ^ BLOCK;
+    }
+    build_rope_tables(T, 64, 10000.0f, co, si);
+    cos.upload(co); sin.upload(si); positions.upload(p); grid.upload(hw); slots.upload(physical);
+    norm.upload(std::vector<fp16>(DK, __float2half(0.0f)));
+    pages.upload(std::vector<int32_t>{1, 0});
+    seq.upload(std::vector<int32_t>{1});
+    hist.alloc(2 * HIST * DK * sizeof(fp16));
+    pool.alloc(T / CR * DK * sizeof(fp16));
+    coords.alloc(T / CR * sizeof(QsaRopePos));
+    auto step = [&](int pos, int count, bool reject_tail = false) {
+        std::vector<fp16> rows(x.begin() + pos * WIDTH, x.begin() + (pos + count) * WIDTH);
+        if (reject_tail) std::fill(rows.begin() + WIDTH, rows.end(), __float2half(1.0f));
+        qk.upload(rows);
+        starts.upload(std::vector<uint32_t>{0, static_cast<uint32_t>(count)});
+        lengths.upload(std::vector<uint32_t>{static_cast<uint32_t>(pos + count)});
+        qwen4_kv::qsa_record_positions_kernel<<<1, 32>>>(
+            coords.as<QsaRopePos>(), slots.as<int32_t>() + pos, positions.as<uint32_t>() + pos,
+            grid.as<ushort2>() + pos, count, CR);
+        qwen4_kv::qsa_pool_update_kernel<<<dim3(count / CR + 1, 1), DK>>>(
+            qk.as<fp16>(), hist.as<fp16>(), pool.as<fp16>(), coords.as<QsaRopePos>(), norm.as<fp16>(),
+            cos.as<fp16>(), sin.as<fp16>(), starts.as<uint32_t>(), lengths.as<uint32_t>(),
+            pages.as<int32_t>(), seq.as<int32_t>(), 2, BLOCK, CR, 1, DK, 64, HIST, 1e-6f, 11, 10);
+        check_cuda(cudaDeviceSynchronize(), "QSA history step");
+    };
+    step(0, T);
+    auto expected = pool.download<fp16>(T / CR * DK);
+    check_cuda(cudaMemset(pool.ptr, 0, pool.bytes), "clear pooled keys");
+    check_cuda(cudaMemset(coords.ptr, 0, coords.bytes), "clear pool positions");
+    step(0, 14);
+    step(14, 5, true);  // Only position 14 is committed.
+    step(15, 2);
+    step(17, T - 17);
+    auto actual = pool.download<fp16>(T / CR * DK);
+    require(std::memcmp(expected.data(), actual.data(), pool.bytes) == 0, "QSA pooled keys after rollback");
+    auto saved = coords.download<QsaRopePos>(T / CR);
+    for (int t = 0; t < T; t += CR) {
+        const auto& r = saved[physical[t] / CR];
+        require(r.pos == p[t] && r.row == hw[t].x && r.col == hw[t].y, "QSA visual pool start");
+    }
+    std::printf("[PASS] QSA visual positions, split pools and four rejected draft tokens\n");
+}
+
 // ============================================================================
 // Test 4: 256K Pool Allocation (10 full layers + QSA) & Long-Position Kernel Test
 // (Explicitly tests pool allocation + sparse attention at pos=262143; NOT 256K generation.)
@@ -768,21 +828,19 @@ void test_256k_pool_and_long_positions() {
     size_t free_before = 0, total_vram = 0;
     check_cuda(cudaMemGetInfo(&free_before, &total_vram), "cudaMemGetInfo before 256K");
 
-    // Allocate all 10 full_attention layers (K + V in INT4) + 10 QSA FP16 indexer planes.
+    // Only pooled QSA keys scale with the page count. Raw history is per sequence.
     std::vector<DevBuf> k_layers(NUM_FULL_LAYERS), v_layers(NUM_FULL_LAYERS);
-    std::vector<DevBuf> qsa_raw(NUM_FULL_LAYERS), qsa_pool(NUM_FULL_LAYERS);
-    size_t qsa_raw_bytes = static_cast<size_t>(NUM_BLOCKS) * BLOCK_SIZE * 128 * sizeof(fp16);
+    std::vector<DevBuf> qsa_pool(NUM_FULL_LAYERS);
     size_t qsa_pool_bytes = static_cast<size_t>(NUM_BLOCKS) * (BLOCK_SIZE / CR) * 128 * sizeof(fp16);
     for (uint32_t l = 0; l < NUM_FULL_LAYERS; ++l) {
         k_layers[l].alloc(int4_layer_bytes);
         v_layers[l].alloc(int4_layer_bytes);
-        qsa_raw[l].alloc(qsa_raw_bytes);
         qsa_pool[l].alloc(qsa_pool_bytes);
     }
     size_t free_after = 0;
     check_cuda(cudaMemGetInfo(&free_after, &total_vram), "cudaMemGetInfo after 256K");
     double kv_gib = static_cast<double>(NUM_FULL_LAYERS * 2ULL * int4_layer_bytes) / (1024.0 * 1024.0 * 1024.0);
-    double qsa_gib = static_cast<double>(NUM_FULL_LAYERS * (qsa_raw_bytes + qsa_pool_bytes)) / (1024.0 * 1024.0 * 1024.0);
+    double qsa_gib = static_cast<double>(NUM_FULL_LAYERS * qsa_pool_bytes) / (1024.0 * 1024.0 * 1024.0);
     double delta_gib = static_cast<double>(free_before - free_after) / (1024.0 * 1024.0 * 1024.0);
 
     // Build a reversed/permuted 16,384-block table spanning the entire 256K pool.
@@ -1045,6 +1103,7 @@ int main() {
         test_quantize_write_accuracy(true);
         test_attention_matrix();
         test_cancel_and_reuse();
+        test_qsa_history();
         test_256k_pool_and_long_positions();
         test_c_api_validation();
         std::printf("ALL QWEN4 INT4 KV TESTS PASSED\n");

@@ -140,6 +140,130 @@ __device__ __forceinline__ uint32_t mrope_pos(uint32_t base_pos, ushort2 hw, int
     return base_pos;
 }
 
+struct alignas(8) QsaRopePos {
+    uint32_t pos;
+    uint16_t row;
+    uint16_t col;
+};
+
+// A pool can span two prefill chunks. Save the starting coordinate once for all layers.
+__global__ void qsa_record_positions_kernel(
+    QsaRopePos* __restrict__ out, const int32_t* __restrict__ slots,
+    const uint32_t* __restrict__ positions, const ushort2* __restrict__ image_grid, int T, int cr
+) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= T || slots[t] % cr != 0) return;
+    const ushort2 hw = image_grid ? image_grid[t] : make_ushort2(0, 0);
+    out[slots[t] / cr] = QsaRopePos{positions[t], hw.x, hw.y};
+}
+
+// Updates newly completed pooled blocks in pooled_k_cache by reading pre-step tail raw_k
+// from the per-sequence position-indexed ring history and current-step raw_k directly from idx_qk.
+// Only block p_off == 0 can read pre-step history (b0 * cr < pos_start); blocks p_off > 0 have
+// b * cr >= (b0 + 1) * cr > pos_start and read exclusively from idx_qk. Therefore p_off == 0
+// safely updates raw_k_hist after finishing its own pooling read without cross-block hazards.
+// Grid: (max_new_pools_per_seq, num_seqs), Block: DK (128).
+__global__ void qsa_pool_update_kernel(
+    const fp16* __restrict__ idx_qk,        // [T, (H_idx + 1) * DK]
+    fp16* __restrict__ raw_k_hist,          // [pool_cap, hist_len, DK]
+    fp16* __restrict__ pooled_k_cache,      // [num_blocks * (block_size / cr), DK]
+    const QsaRopePos* __restrict__ qsa_pos_cache, // optional [num_blocks * (block_size / cr)]
+    const fp16* __restrict__ k_norm,        // [DK] (+1 bias)
+    const fp16* __restrict__ cos_c,
+    const fp16* __restrict__ sin_c,
+    const uint32_t* __restrict__ query_starts,
+    const uint32_t* __restrict__ context_lens,
+    const int32_t* __restrict__ block_tables,
+    const int32_t* __restrict__ seq_slots,
+    int max_blocks_per_seq, int block_size, int cr, int H_idx, int DK, int rotary_dim,
+    int hist_len, float eps, uint8_t mrope_h, uint8_t mrope_w
+) {
+    int p_off = blockIdx.x;
+    int s = blockIdx.y;
+    int d = threadIdx.x;
+    if (d >= DK) return;
+
+    const int q_start = static_cast<int>(query_starts[s]);
+    const int q_len = static_cast<int>(query_starts[s + 1]) - q_start;
+    const int pos_end = static_cast<int>(context_lens[s]);
+    const int pos_start = pos_end - q_len;
+    const int seq_slot = seq_slots[s];
+    const int hist_mask = hist_len - 1;
+    fp16* seq_hist = raw_k_hist + static_cast<size_t>(seq_slot) * hist_len * DK;
+
+    const int b0 = pos_start / cr;
+    const int b1 = pos_end / cr; // exclusive upper bound of completed pools
+    const int b = b0 + p_off;
+    if (b < b1) {
+        float mean_v = 0.0f;
+        for (int i = 0; i < cr; ++i) {
+            int pos = b * cr + i;
+            fp16 rk;
+            if (p_off == 0 && pos < pos_start) {
+                rk = seq_hist[static_cast<size_t>(pos & hist_mask) * DK + d];
+            } else {
+                int t = q_start + (pos - pos_start);
+                rk = idx_qk[(static_cast<size_t>(t) * (H_idx + 1) + H_idx) * DK + d];
+            }
+            mean_v += __half2float(rk);
+        }
+        // Match reference: fp32 mean -> fp16 -> RMSNorm(+1) -> partial RoPE at block start position.
+        float kv = __half2float(__float2half(mean_v / static_cast<float>(cr)));
+        float sq = warp_sum(kv * kv);
+        __shared__ float sums[8];
+        __shared__ float sh_x[256];
+        int lane = d & 31;
+        int wid = d >> 5;
+        int num_warps = (DK + 31) >> 5;
+        if (lane == 0) sums[wid] = sq;
+        __syncthreads();
+        __shared__ float inv_rms;
+        if (wid == 0) {
+            float tot = warp_sum(lane < num_warps ? sums[lane] : 0.0f);
+            if (lane == 0) inv_rms = rsqrtf(tot / static_cast<float>(DK) + eps);
+        }
+        __syncthreads();
+
+        float normed = kv * inv_rms * (1.0f + __half2float(k_norm[d]));
+        sh_x[d] = normed;
+        __syncthreads();
+
+        const int32_t* bt = block_tables + static_cast<size_t>(s) * max_blocks_per_seq;
+        int pools_per_blk = block_size / cr;
+        int start_pos = b * cr;
+        int phys_blk = bt[start_pos / block_size];
+        int pool_slot = phys_blk * pools_per_blk + (b % pools_per_blk);
+        float out_k = normed;
+        int half_r = rotary_dim >> 1;
+        if (d < rotary_dim) {
+            int j = d < half_r ? d : (d - half_r);
+            uint32_t rpos = static_cast<uint32_t>(start_pos);
+            if (qsa_pos_cache) {
+                const QsaRopePos rp = qsa_pos_cache[pool_slot];
+                rpos = mrope_pos(rp.pos, make_ushort2(rp.row, rp.col), j, mrope_h, mrope_w);
+            }
+            float c = __half2float(cos_c[static_cast<size_t>(rpos) * half_r + j]);
+            float sn = __half2float(sin_c[static_cast<size_t>(rpos) * half_r + j]);
+            float x0 = sh_x[j];
+            float x1 = sh_x[j + half_r];
+            out_k = (d < half_r) ? (x0 * c - x1 * sn) : (x1 * c + x0 * sn);
+        }
+
+        pooled_k_cache[static_cast<size_t>(pool_slot) * DK + d] = __float2half(out_k);
+    }
+
+    if (p_off == 0) {
+        const int keep = (q_len < hist_len) ? q_len : hist_len;
+        for (int k = 0; k < keep; ++k) {
+            int j = q_len - keep + k;
+            int pos = pos_start + j;
+            int t = q_start + j;
+            seq_hist[static_cast<size_t>(pos & hist_mask) * DK + d] =
+                idx_qk[(static_cast<size_t>(t) * (H_idx + 1) + H_idx) * DK + d];
+        }
+    }
+}
+
 // Qwen4 QK-Norm (+1) + Partial RoPE + Group-32 INT4 Paged KV Scatter (head_dim == 256).
 // Grid: (T, NH + NKV), Block: 256 (8 warps, 1 warp per 32-dim quantization group).
 __global__ void qk_norm_rope_cache_int4_kernel(
