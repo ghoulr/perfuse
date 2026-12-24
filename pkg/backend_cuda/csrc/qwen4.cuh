@@ -1317,6 +1317,526 @@ __global__ void qsa_select_blocks_kernel(
     }
 }
 
+// Parallel coalesced QSA pool scoring for DK=128, H_idx=4.
+// Grid: (score_splits, chunk_T), Block: 256 (16 half-warps, 1 half-warp per pool).
+// Graph-safe: reads sequence context_lens on device and partitions pools across gridDim.x.
+__global__ void qsa_score_pools_d128_h4_kernel(
+    const fp16* __restrict__ idx_q,          // [T, 4, 128]
+    const fp16* __restrict__ pooled_k_cache, // [num_blocks * pools_per_blk, 128]
+    const uint32_t* __restrict__ query_starts,
+    const uint32_t* __restrict__ context_lens,
+    const int32_t* __restrict__ block_tables,
+    uint32_t* __restrict__ score_scratch,    // [chunk_T, max_pools]
+    int t_offset, int num_seqs, int max_blocks_per_seq, int max_pools,
+    int block_size, int cr, int block_topk
+) {
+    int split = blockIdx.x;
+    int lt = blockIdx.y;
+    int t = t_offset + lt;
+    int tid = threadIdx.x;
+
+    int s = 0;
+    while (s + 1 < num_seqs && static_cast<int>(query_starts[s + 1]) <= t) ++s;
+    int q_end = static_cast<int>(query_starts[s + 1]);
+    int ctx_len = static_cast<int>(context_lens[s]);
+    int attend_len = ctx_len - (q_end - 1 - t);
+    int nb_q = attend_len / cr;
+    if (nb_q <= block_topk) return;
+
+    int pools_per_split = (nb_q + static_cast<int>(gridDim.x) - 1) / static_cast<int>(gridDim.x);
+    int b_start = split * pools_per_split;
+    int b_end = min(b_start + pools_per_split, nb_q);
+    if (b_start >= b_end) return;
+
+    int sw = tid >> 4;
+    int slane = tid & 15;
+    unsigned half_mask = (sw & 1) ? 0xffff0000u : 0x0000ffffu;
+
+    const fp16* q_row = idx_q + static_cast<size_t>(t) * 4 * 128;
+    float q0[8], q1[8], q2[8], q3[8];
+    auto load_q = [&](int h, float dst[8]) {
+        Pack8<fp16> qp = reinterpret_cast<const Pack8<fp16>*>(q_row + h * 128)[slane];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 f = unpack2(qp.v[k]);
+            dst[2 * k] = f.x;
+            dst[2 * k + 1] = f.y;
+        }
+    };
+    load_q(0, q0);
+    load_q(1, q1);
+    load_q(2, q2);
+    load_q(3, q3);
+
+    const int32_t* bt = block_tables + static_cast<size_t>(s) * max_blocks_per_seq;
+    const int pools_per_blk = block_size / cr;
+    constexpr float scale = 0.08838834764831845f; // rsqrtf(128.0f)
+    uint32_t* scores = score_scratch + static_cast<size_t>(lt) * max_pools;
+
+    for (int b = b_start + sw; b < b_end; b += 16) {
+        int phys_blk = (block_size == 16 && cr == 4)
+            ? bt[b >> 2]
+            : bt[(b * cr) / block_size];
+        int pool_off = (block_size == 16 && cr == 4)
+            ? (b & 3)
+            : (b % pools_per_blk);
+        int pool_slot = phys_blk * pools_per_blk + pool_off;
+        Pack8<fp16> kp = reinterpret_cast<const Pack8<fp16>*>(
+            pooled_k_cache + static_cast<size_t>(pool_slot) * 128)[slane];
+
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 kf = unpack2(kp.v[k]);
+            d0 += q0[2 * k] * kf.x + q0[2 * k + 1] * kf.y;
+            d1 += q1[2 * k] * kf.x + q1[2 * k + 1] * kf.y;
+            d2 += q2[2 * k] * kf.x + q2[2 * k + 1] * kf.y;
+            d3 += q3[2 * k] * kf.x + q3[2 * k + 1] * kf.y;
+        }
+        d0 = half_warp_reduce_sum(d0, half_mask);
+        d1 = half_warp_reduce_sum(d1, half_mask);
+        d2 = half_warp_reduce_sum(d2, half_mask);
+        d3 = half_warp_reduce_sum(d3, half_mask);
+
+        if (slane == 0) {
+            float total = fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f);
+            float sc = total * scale;
+            scores[b] = (sc <= 0.0f) ? 0u : __float_as_uint(sc);
+        }
+    }
+}
+
+// Exact top-block_topk selection over precomputed score_scratch with parallel ordered compaction.
+// Grid: chunk_T, Block: 256.
+__global__ void qsa_select_topk_kernel(
+    const uint32_t* __restrict__ query_starts,
+    const uint32_t* __restrict__ context_lens,
+    const uint32_t* __restrict__ score_scratch, // [chunk_T, max_pools]
+    int32_t* __restrict__ sel_blocks,           // [T, block_topk]
+    int32_t* __restrict__ sel_counts,           // [T] (-1 = dense fallback)
+    int t_offset, int num_seqs, int max_pools, int cr, int block_topk
+) {
+    int lt = blockIdx.x;
+    int t = t_offset + lt;
+    int tid = threadIdx.x;
+
+    int s = 0;
+    while (s + 1 < num_seqs && static_cast<int>(query_starts[s + 1]) <= t) ++s;
+    int q_end = static_cast<int>(query_starts[s + 1]);
+    int ctx_len = static_cast<int>(context_lens[s]);
+    int attend_len = ctx_len - (q_end - 1 - t);
+    int nb_q = attend_len / cr;
+
+    if (nb_q <= block_topk) {
+        if (tid == 0) sel_counts[t] = -1;
+        return;
+    }
+
+    const uint32_t* scores = score_scratch + static_cast<size_t>(lt) * max_pools;
+
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t prefix;
+    __shared__ int remaining;
+    __shared__ int warp_cnts[8];
+    __shared__ int warp_offs[8];
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    if (tid == 0) {
+        prefix = 0u;
+        remaining = block_topk;
+    }
+    __syncthreads();
+
+    for (int pass = 0; pass < 4; ++pass) {
+        int shift = 24 - pass * 8;
+        uint32_t mask = (pass == 0) ? 0u : (~0u << (shift + 8));
+        uint32_t cur_prefix = prefix;
+        int rem = remaining;
+        hist[tid] = 0u;
+        __syncthreads();
+
+        for (int b_base = 0; b_base < nb_q; b_base += 256) {
+            int b = b_base + tid;
+            bool match = false;
+            uint32_t key = 0x100u;
+            if (b < nb_q) {
+                uint32_t v = scores[b];
+                if ((v & mask) == cur_prefix) {
+                    match = true;
+                    key = (v >> shift) & 0xFFu;
+                }
+            }
+            uint32_t peer = __match_any_sync(0xffffffff, key);
+            if (match && lane == (__ffs(peer) - 1)) {
+                atomicAdd(&hist[key], static_cast<uint32_t>(__popc(peer)));
+            }
+        }
+        __syncthreads();
+
+        // Parallel 256-thread descending prefix scan over hist[255..0].
+        int my_cnt = static_cast<int>(hist[255 - tid]);
+        int w_incl = my_cnt;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            int up = __shfl_up_sync(0xffffffff, w_incl, off);
+            if (lane >= off) w_incl += up;
+        }
+        if (lane == 31) warp_cnts[wid] = w_incl;
+        __syncthreads();
+        if (wid == 0) {
+            int c = (lane < 8) ? warp_cnts[lane] : 0;
+            int pref = c;
+            #pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                int up = __shfl_up_sync(0xffffffff, pref, off);
+                if (lane >= off) pref += up;
+            }
+            if (lane < 8) warp_offs[lane] = pref - c;
+        }
+        __syncthreads();
+        int incl = w_incl + warp_offs[wid];
+        int excl = incl - my_cnt;
+        if (excl < rem && incl >= rem) {
+            prefix = cur_prefix | (static_cast<uint32_t>(255 - tid) << shift);
+            remaining = rem - excl;
+        }
+        __syncthreads();
+    }
+
+    uint32_t thresh = prefix;
+    int32_t* dst = sel_blocks + static_cast<size_t>(t) * block_topk;
+    __shared__ int total_written;
+
+    if (tid == 0) total_written = 0;
+    __syncthreads();
+
+    auto collect_pass = [&](auto pred) {
+        for (int b_base = 0; b_base < nb_q; b_base += 256) {
+            int b = b_base + tid;
+            bool take = (b < nb_q) && pred(scores[b]);
+            uint32_t ballot = __ballot_sync(0xffffffff, take);
+            int w_cnt = __popc(ballot);
+            int l_off = __popc(ballot & ((1u << lane) - 1u));
+            if (lane == 0) warp_cnts[wid] = w_cnt;
+            __syncthreads();
+            if (wid == 0) {
+                int c = (lane < 8) ? warp_cnts[lane] : 0;
+                int pref = c;
+                #pragma unroll
+                for (int off = 1; off < 8; off <<= 1) {
+                    int up = __shfl_up_sync(0xffffffff, pref, off);
+                    if (lane >= off) pref += up;
+                }
+                if (lane < 8) warp_offs[lane] = pref - c;
+            }
+            __syncthreads();
+            int base_w = total_written;
+            if (take) {
+                int pos = base_w + warp_offs[wid] + l_off;
+                if (pos < block_topk) dst[pos] = b;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                total_written = min(block_topk, base_w + warp_offs[7] + warp_cnts[7]);
+            }
+            __syncthreads();
+            if (total_written >= block_topk) break;
+        }
+    };
+
+    collect_pass([&](uint32_t v) { return v > thresh; });
+    if (total_written < block_topk) {
+        collect_pass([&](uint32_t v) { return v == thresh; });
+    }
+    if (tid == 0) sel_counts[t] = total_written;
+}
+
+struct alignas(32) Partial256 {
+    float values[256];
+    float maximum;
+    float sum;
+};
+
+__device__ __forceinline__ int qwen4_dense_chunk_size(int attend_len, int partitions) {
+    int raw = (attend_len + partitions - 1) / partitions;
+    return max(8, (raw + 7) & ~7);
+}
+
+__device__ __forceinline__ int qwen4_sparse_block_chunk(int n_sel, int partitions) {
+    return max(2, (n_sel + partitions - 1) / partitions);
+}
+
+// Vectorized GQA-8 Split-K paged attention for head_dim=256 (supports both dense and QSA sparse).
+// Each block has 8 warps (256 threads) serving 8 query heads sharing one KV head.
+// The 8 warps cooperatively stage 8-token KV tiles into double-buffered shared memory via cp.async,
+// giving 8x KV reuse and zero cross-warp reduction overhead.
+// Grid: (T, num_heads / 8, partitions), Block: 256.
+// Graph-safe: reads sequence context_lens and sel_counts on device.
+template<bool Sparse, bool Split>
+__global__ void qwen4_paged_attention_d256_gqa8_kernel(
+    const fp16* __restrict__ q_buf,
+    const fp16* __restrict__ k_cache,
+    const fp16* __restrict__ v_cache,
+    const uint32_t* __restrict__ query_starts,
+    const uint32_t* __restrict__ context_lens,
+    const int32_t* __restrict__ block_tables,
+    const int32_t* __restrict__ sel_blocks,
+    const int32_t* __restrict__ sel_counts,
+    fp16* __restrict__ attn_out,
+    Partial256* __restrict__ partials,
+    int num_seqs, int num_heads, int num_kv_heads,
+    int block_size, int max_blocks_per_seq, int cr, int block_topk
+) {
+    int t = blockIdx.x;
+    int grp = blockIdx.y;
+    int part = Split ? static_cast<int>(blockIdx.z) : 0;
+    int partitions = Split ? static_cast<int>(gridDim.z) : 1;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+
+    int s = 0;
+    while (s + 1 < num_seqs && static_cast<int>(query_starts[s + 1]) <= t) ++s;
+    int q_end = static_cast<int>(query_starts[s + 1]);
+    int ctx_len = static_cast<int>(context_lens[s]);
+    int attend_len = ctx_len - (q_end - 1 - t);
+
+    int head = grp * 8 + wid;
+    int gqa_ratio = num_heads / num_kv_heads;
+    int kv_head = (grp * 8) / gqa_ratio;
+
+    bool use_sparse = false;
+    int start = 0;
+    int b_start = 0;
+    int tok_count = 0;
+    int tail_start = 0;
+    int total_part_toks = 0;
+
+    if (attend_len <= 0) {
+        if (part > 0) return;
+    } else if constexpr (Sparse) {
+        int n_sel = sel_counts[t];
+        if (n_sel < 0) {
+            int chunk = qwen4_dense_chunk_size(attend_len, partitions);
+            int active_parts = (attend_len + chunk - 1) / chunk;
+            if (part >= active_parts) return;
+            start = part * chunk;
+            total_part_toks = min(chunk, attend_len - start);
+        } else {
+            use_sparse = true;
+            int blk_chunk = qwen4_sparse_block_chunk(n_sel, partitions);
+            int active_parts = max(1, (n_sel + blk_chunk - 1) / blk_chunk);
+            if (part >= active_parts) return;
+            b_start = part * blk_chunk;
+            int b_end = min(b_start + blk_chunk, n_sel);
+            tok_count = (b_end > b_start) ? ((b_end - b_start) * cr) : 0;
+            tail_start = (attend_len / cr) * cr;
+            int tail_len = (part == active_parts - 1) ? (attend_len - tail_start) : 0;
+            total_part_toks = tok_count + tail_len;
+        }
+    } else {
+        int chunk = qwen4_dense_chunk_size(attend_len, partitions);
+        int active_parts = (attend_len + chunk - 1) / chunk;
+        if (part >= active_parts) return;
+        start = part * chunk;
+        total_part_toks = min(chunk, attend_len - start);
+    }
+
+    constexpr float scale = 0.0625f; // exact 1 / sqrt(256)
+    const Pack8<fp16>* q_vec = reinterpret_cast<const Pack8<fp16>*>(
+        q_buf + (static_cast<size_t>(t) * num_heads + head) * 256);
+    Pack8<fp16> q_pack = q_vec[lane];
+    float q_reg[8];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float2 f = unpack2(q_pack.v[k]);
+        q_reg[2 * k] = f.x * scale;
+        q_reg[2 * k + 1] = f.y * scale;
+    }
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    const int32_t* seq_blocks = block_tables + static_cast<size_t>(s) * max_blocks_per_seq;
+    const int32_t* sb = use_sparse ? (sel_blocks + static_cast<size_t>(t) * block_topk) : nullptr;
+
+    __shared__ Pack8<fp16> smem_k[2][8][32];
+    __shared__ Pack8<fp16> smem_v[2][8][32];
+
+    auto load_tile = [&](int tile_idx, int buf) {
+        int local_i = tile_idx * 8 + wid;
+        if (local_i < total_part_toks) {
+            int kv_pos;
+            if (use_sparse) {
+                if (local_i < tok_count) {
+                    int b = (cr == 4) ? (b_start + (local_i >> 2)) : (b_start + local_i / cr);
+                    int off = (cr == 4) ? (local_i & 3) : (local_i % cr);
+                    kv_pos = sb[b] * cr + off;
+                } else {
+                    kv_pos = tail_start + (local_i - tok_count);
+                }
+            } else {
+                kv_pos = start + local_i;
+            }
+            int phys_blk = (block_size == 16) ? seq_blocks[kv_pos >> 4] : seq_blocks[kv_pos / block_size];
+            int blk_off = (block_size == 16) ? (kv_pos & 15) : (kv_pos % block_size);
+            size_t kv_base = ((static_cast<size_t>(phys_blk) * num_kv_heads + kv_head) * block_size + blk_off) * 256;
+            attention::cp_async_cg(&smem_k[buf][wid][lane], k_cache + kv_base + lane * 8);
+            attention::cp_async_cg(&smem_v[buf][wid][lane], v_cache + kv_base + lane * 8);
+        }
+        attention::cp_async_commit();
+    };
+
+    const int num_tiles = (total_part_toks + 7) >> 3;
+    if (num_tiles > 0) {
+        load_tile(0, 0);
+    }
+
+    for (int tile = 0; tile < num_tiles; ++tile) {
+        int cur = tile & 1;
+        if (tile + 1 < num_tiles) {
+            load_tile(tile + 1, cur ^ 1);
+            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        }
+        __syncthreads();
+
+        int valid = min(8, total_part_toks - tile * 8);
+        auto attend_smem = [&](int i) {
+            Pack8<fp16> k_pack = smem_k[cur][i][lane];
+            float dot = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 kf = unpack2(k_pack.v[k]);
+                dot += q_reg[2 * k] * kf.x + q_reg[2 * k + 1] * kf.y;
+            }
+            float score = warp_reduce_sum(dot);
+            float m_new = fmaxf(m_max, score);
+            float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
+            float p = expf(score - m_new);
+            l_sum = l_sum * alpha + p;
+            m_max = m_new;
+
+            Pack8<fp16> v_pack = smem_v[cur][i][lane];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 vf = unpack2(v_pack.v[k]);
+                acc[2 * k] = acc[2 * k] * alpha + p * vf.x;
+                acc[2 * k + 1] = acc[2 * k + 1] * alpha + p * vf.y;
+            }
+        };
+        if (valid == 8) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) attend_smem(i);
+        } else {
+            for (int i = 0; i < valid; ++i) attend_smem(i);
+        }
+        if (tile + 2 < num_tiles) {
+            __syncthreads();
+        }
+    }
+
+    if constexpr (Split) {
+        Partial256& dst = partials[(static_cast<size_t>(t) * num_heads + head) * partitions + part];
+        float4* dst4 = reinterpret_cast<float4*>(dst.values + lane * 8);
+        dst4[0] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+        dst4[1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
+        if (lane == 0) {
+            dst.maximum = m_max;
+            dst.sum = l_sum;
+        }
+        return;
+    }
+
+    fp16* out_ptr = attn_out + (static_cast<size_t>(t) * num_heads + head) * 256;
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    Pack8<fp16> out_pack;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        out_pack.v[k] = pack2<fp16>(acc[2 * k] * inv_l, acc[2 * k + 1] * inv_l);
+    }
+    reinterpret_cast<Pack8<fp16>*>(out_ptr)[lane] = out_pack;
+}
+
+// Merges up to 64 Split-K Partial256 blocks per (token, head) in FP32.
+// Grid: (num_heads, T), Block: 256.
+template<bool Sparse>
+__global__ void qwen4_merge_d256_kernel(
+    const Partial256* __restrict__ partials,
+    const uint32_t* __restrict__ query_starts,
+    const uint32_t* __restrict__ context_lens,
+    const int32_t* __restrict__ sel_counts,
+    fp16* __restrict__ attn_out,
+    int num_seqs, int partitions
+) {
+    int head = blockIdx.x;
+    int t = blockIdx.y;
+    int tid = threadIdx.x;
+
+    int s = 0;
+    while (s + 1 < num_seqs && static_cast<int>(query_starts[s + 1]) <= t) ++s;
+    int q_end = static_cast<int>(query_starts[s + 1]);
+    int attend_len = static_cast<int>(context_lens[s]) - (q_end - 1 - t);
+
+    int count = 0;
+    if (attend_len > 0) {
+        if constexpr (Sparse) {
+            int n_sel = sel_counts[t];
+            if (n_sel < 0) {
+                int chunk = qwen4_dense_chunk_size(attend_len, partitions);
+                count = (attend_len + chunk - 1) / chunk;
+            } else {
+                int blk_chunk = qwen4_sparse_block_chunk(n_sel, partitions);
+                count = max(1, (n_sel + blk_chunk - 1) / blk_chunk);
+            }
+        } else {
+            int chunk = qwen4_dense_chunk_size(attend_len, partitions);
+            count = (attend_len + chunk - 1) / chunk;
+        }
+    }
+
+    size_t row_idx = static_cast<size_t>(t) * gridDim.x + head;
+    if (count <= 0) {
+        attn_out[row_idx * 256 + tid] = __float2half(0.0f);
+        return;
+    }
+
+    const Partial256* blocks = partials + row_idx * partitions;
+    __shared__ float weights[64];
+    __shared__ float denominator;
+
+    if (tid < 32) {
+        float m0 = (tid < count) ? blocks[tid].maximum : -INFINITY;
+        float m1 = (tid + 32 < count) ? blocks[tid + 32].maximum : -INFINITY;
+        float s0 = (tid < count) ? blocks[tid].sum : 0.0f;
+        float s1 = (tid + 32 < count) ? blocks[tid + 32].sum : 0.0f;
+
+        float maximum = fmaxf(m0, m1);
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, d));
+        }
+
+        float w0 = (tid < count && s0 > 0.0f) ? expf(m0 - maximum) : 0.0f;
+        float w1 = (tid + 32 < count && s1 > 0.0f) ? expf(m1 - maximum) : 0.0f;
+        weights[tid] = w0;
+        weights[tid + 32] = w1;
+        float sum = warp_reduce_sum(w0 * s0 + w1 * s1);
+        if (tid == 0) denominator = sum;
+    }
+    __syncthreads();
+
+    float value = 0.0f;
+    #pragma unroll 4
+    for (int i = 0; i < count; ++i) {
+        value += weights[i] * blocks[i].values[tid];
+    }
+    float inv_denom = (denominator > 0.0f) ? (1.0f / denominator) : 0.0f;
+    attn_out[row_idx * 256 + tid] = __float2half(value * inv_denom);
+}
+
 // Sparse/dense unified paged GQA attention over QSA selected blocks + tail block.
 __global__ void qsa_paged_attention_kernel(
     const fp16* __restrict__ q_buf,
@@ -1870,10 +2390,23 @@ struct Engine {
     DeviceBuf gdn_normed_out;   // [T, v_dim] fp16
 
     // Full attention scratch
+    static constexpr int MAX_ATTN_PARTITIONS = 64;
+    // Upper bound on T * NH * partitions when partitions > 1:
+    // base_blocks = T * (NH / 8) <= 63 => base_blocks * ceil(128 / base_blocks) <= 190 => <= 1520 partials.
+    static constexpr size_t MAX_ATTN_PARTIALS = 190 * 8;
     DeviceBuf fa_qg;            // [T, NH * 2 * D] fp16
     DeviceBuf fa_k;             // [T, NKV * D] fp16
     DeviceBuf fa_v;             // [T, NKV * D] fp16
     DeviceBuf fa_gate;          // [T, NH * D] fp16
+    DeviceBuf attn_partials_d256; // [MAX_ATTN_PARTIALS] Partial256 (fixed address for CUDA Graph safety)
+
+    static int attn_d256_partitions(int T, int num_groups) {
+        if (T <= 0 || num_groups <= 0) return 1;
+        int base_blocks = T * num_groups;
+        if (base_blocks >= 64) return 1;
+        int p = (128 + base_blocks - 1) / base_blocks;
+        return std::max(1, std::min(p, MAX_ATTN_PARTITIONS));
+    }
 
     // QSA indexer side planes & selection scratch
     bool has_qsa = false;
@@ -2287,6 +2820,12 @@ struct Engine {
         fa_k.ensure(T_pad * KV_DIM * sizeof(fp16));
         fa_v.ensure(T_pad * KV_DIM * sizeof(fp16));
         fa_gate.ensure(T_pad * Q_DIM * sizeof(fp16));
+        if (D == 256 && NKV > 0 && (NH % NKV) == 0 && ((NH / NKV) % 8) == 0) {
+            int num_groups = static_cast<int>(NH / 8);
+            int p = attn_d256_partitions(static_cast<int>(T), num_groups);
+            size_t req_partials = (p > 1) ? (T * NH * static_cast<size_t>(p)) : 0;
+            attn_partials_d256.ensure(std::max(MAX_ATTN_PARTIALS, req_partials) * sizeof(Partial256));
+        }
         if (qsa_active) {
             const size_t idx_h = cfg.indexer_n_heads;
             const size_t idx_dk = cfg.indexer_head_dim;
@@ -2585,18 +3124,91 @@ struct Engine {
                         const int max_pools = static_cast<int>(std::max<size_t>(1, qsa_effective_cap / cr));
                         for (int t0 = 0; t0 < T; t0 += QSA_CHUNK_TOKENS) {
                             int ct = std::min(QSA_CHUNK_TOKENS, T - t0);
-                            qsa_select_blocks_kernel<<<ct, 256, 0, st.stream>>>(
-                                qsa_q_buf.as<fp16>(), qsa_pooled_k_cache[ly.full_idx].as<fp16>(),
-                                meta.starts, meta.contexts, meta.tables,
-                                qsa_score_scratch.as<uint32_t>(), qsa_sel_blocks.as<int32_t>(),
-                                qsa_sel_counts.as<int32_t>(), t0, num_seqs, max_blocks_stride,
-                                max_pools, static_cast<int>(st.block_size), cr, idx_h, idx_dk, qsa_block_topk);
-                            check_cuda(cudaGetLastError(), "qsa_select_blocks_kernel");
+                            if (idx_dk == 128 && idx_h == 4) {
+                                int score_splits = (ct == 1) ? 32 : std::max(1, (128 + ct - 1) / ct);
+                                qsa_score_pools_d128_h4_kernel<<<dim3(score_splits, ct), 256, 0, st.stream>>>(
+                                    qsa_q_buf.as<fp16>(), qsa_pooled_k_cache[ly.full_idx].as<fp16>(),
+                                    meta.starts, meta.contexts, meta.tables,
+                                    qsa_score_scratch.as<uint32_t>(), t0, num_seqs, max_blocks_stride,
+                                    max_pools, static_cast<int>(st.block_size), cr, qsa_block_topk);
+                                check_cuda(cudaGetLastError(), "qsa_score_pools_d128_h4_kernel");
+
+                                qsa_select_topk_kernel<<<ct, 256, 0, st.stream>>>(
+                                    meta.starts, meta.contexts,
+                                    qsa_score_scratch.as<uint32_t>(), qsa_sel_blocks.as<int32_t>(),
+                                    qsa_sel_counts.as<int32_t>(), t0, num_seqs,
+                                    max_pools, cr, qsa_block_topk);
+                                check_cuda(cudaGetLastError(), "qsa_select_topk_kernel");
+                            } else {
+                                qsa_select_blocks_kernel<<<ct, 256, 0, st.stream>>>(
+                                    qsa_q_buf.as<fp16>(), qsa_pooled_k_cache[ly.full_idx].as<fp16>(),
+                                    meta.starts, meta.contexts, meta.tables,
+                                    qsa_score_scratch.as<uint32_t>(), qsa_sel_blocks.as<int32_t>(),
+                                    qsa_sel_counts.as<int32_t>(), t0, num_seqs, max_blocks_stride,
+                                    max_pools, static_cast<int>(st.block_size), cr, idx_h, idx_dk, qsa_block_topk);
+                                check_cuda(cudaGetLastError(), "qsa_select_blocks_kernel");
+                            }
                         }
                     }
                 }
 
-                if (use_qsa_sparse) {
+                const bool use_d256_gqa8 = (D == 256) && (NKV > 0) && ((NH % NKV) == 0) && (((NH / NKV) % 8) == 0);
+                if (use_d256_gqa8) {
+                    const int num_groups = NH / 8;
+                    const int partitions = attn_d256_partitions(T, num_groups);
+                    const int cr = static_cast<int>(cfg.indexer_compress_ratio);
+                    if (use_qsa_sparse) {
+                        if (partitions > 1) {
+                            qwen4_paged_attention_d256_gqa8_kernel<true, true><<<dim3(T, num_groups, partitions), 256, 0, st.stream>>>(
+                                st.q_buf.template as<fp16>(), st.k_cache[ly.full_idx].template as<fp16>(), st.v_cache[ly.full_idx].template as<fp16>(),
+                                meta.starts, meta.contexts, meta.tables,
+                                qsa_sel_blocks.as<int32_t>(), qsa_sel_counts.as<int32_t>(),
+                                st.attn_out_buf.template as<fp16>(), attn_partials_d256.as<Partial256>(),
+                                num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
+                                cr, qsa_block_topk);
+                            check_cuda(cudaGetLastError(), "qwen4_paged_attention_d256_gqa8_kernel(sparse,split)");
+                            qwen4_merge_d256_kernel<true><<<dim3(NH, T), 256, 0, st.stream>>>(
+                                attn_partials_d256.as<Partial256>(), meta.starts, meta.contexts,
+                                qsa_sel_counts.as<int32_t>(), st.attn_out_buf.template as<fp16>(),
+                                num_seqs, partitions);
+                            check_cuda(cudaGetLastError(), "qwen4_merge_d256_kernel(sparse)");
+                        } else {
+                            qwen4_paged_attention_d256_gqa8_kernel<true, false><<<dim3(T, num_groups, 1), 256, 0, st.stream>>>(
+                                st.q_buf.template as<fp16>(), st.k_cache[ly.full_idx].template as<fp16>(), st.v_cache[ly.full_idx].template as<fp16>(),
+                                meta.starts, meta.contexts, meta.tables,
+                                qsa_sel_blocks.as<int32_t>(), qsa_sel_counts.as<int32_t>(),
+                                st.attn_out_buf.template as<fp16>(), nullptr,
+                                num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
+                                cr, qsa_block_topk);
+                            check_cuda(cudaGetLastError(), "qwen4_paged_attention_d256_gqa8_kernel(sparse)");
+                        }
+                    } else {
+                        if (partitions > 1) {
+                            qwen4_paged_attention_d256_gqa8_kernel<false, true><<<dim3(T, num_groups, partitions), 256, 0, st.stream>>>(
+                                st.q_buf.template as<fp16>(), st.k_cache[ly.full_idx].template as<fp16>(), st.v_cache[ly.full_idx].template as<fp16>(),
+                                meta.starts, meta.contexts, meta.tables,
+                                nullptr, nullptr,
+                                st.attn_out_buf.template as<fp16>(), attn_partials_d256.as<Partial256>(),
+                                num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
+                                cr, qsa_block_topk);
+                            check_cuda(cudaGetLastError(), "qwen4_paged_attention_d256_gqa8_kernel(dense,split)");
+                            qwen4_merge_d256_kernel<false><<<dim3(NH, T), 256, 0, st.stream>>>(
+                                attn_partials_d256.as<Partial256>(), meta.starts, meta.contexts,
+                                nullptr, st.attn_out_buf.template as<fp16>(),
+                                num_seqs, partitions);
+                            check_cuda(cudaGetLastError(), "qwen4_merge_d256_kernel(dense)");
+                        } else {
+                            qwen4_paged_attention_d256_gqa8_kernel<false, false><<<dim3(T, num_groups, 1), 256, 0, st.stream>>>(
+                                st.q_buf.template as<fp16>(), st.k_cache[ly.full_idx].template as<fp16>(), st.v_cache[ly.full_idx].template as<fp16>(),
+                                meta.starts, meta.contexts, meta.tables,
+                                nullptr, nullptr,
+                                st.attn_out_buf.template as<fp16>(), nullptr,
+                                num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
+                                cr, qsa_block_topk);
+                            check_cuda(cudaGetLastError(), "qwen4_paged_attention_d256_gqa8_kernel(dense)");
+                        }
+                    }
+                } else if (use_qsa_sparse) {
                     qsa_paged_attention_kernel<<<dim3(T, NH), 128, 0, st.stream>>>(
                         st.q_buf.template as<fp16>(), st.k_cache[ly.full_idx].template as<fp16>(), st.v_cache[ly.full_idx].template as<fp16>(),
                         meta.starts, meta.contexts, meta.tables,
