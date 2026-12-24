@@ -5,6 +5,7 @@
 namespace speculative {
 constexpr int nodes = attention::TreePath::capacity;
 constexpr int max_batch = 32, max_rows = 64;
+constexpr int partials_per_head = nodes*16;
 
 struct Tree {
     // Pending verified outputs may span several trees.
@@ -83,6 +84,7 @@ __global__ void prepare(Tree* trees, StepMetadata real, StepMetadata check, int 
         path.slots[j] = slot;
         free &= ~(1u << (slot-base));
     }
+    uint32_t mask = ((1u << nodes)-1) ^ free;
     __shared__ int slots[nodes];
     int slot = base+i;
     if (queued) {
@@ -98,9 +100,8 @@ __global__ void prepare(Tree* trees, StepMetadata real, StepMetadata check, int 
     check.slots[row] = slot;
     check.indices[row] = row;
     check.sampling[row] = {};
-    uint32_t mask = 0;
     for (int j = i; j >= 0; j = tree->parent[j]) {
-        mask |= 1u << j;
+        mask |= 1u << (slots[j]-base);
         path.slots[--count] = slots[j];
     }
     path.mask = mask;

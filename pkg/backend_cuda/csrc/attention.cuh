@@ -4,7 +4,7 @@ namespace attention {
 struct TreePath {
     static constexpr int capacity = 16;
     int length, slots[capacity];
-    uint32_t mask;
+    uint32_t mask; // Physical slots visible to this query in its private page.
 };
 
 __device__ __forceinline__ uint32_t transpose(uint32_t v) {
@@ -21,7 +21,7 @@ struct alignas(32) Partial {
 
 // One warp owns 16 queries. Stream 16 keys per iteration, applying the
 // causal mask before the online softmax. Vision uses a dense, unmasked tile.
-template<int D, bool Verify = false, class T>
+template<int D, bool Verify = false, int Group = 1, class T>
 __device__ __forceinline__ void tile(const T* query, const T* keys, const T* values, T* out,
                                      int base, int end, int past, int limit, int stride, int out_stride,
                                      const int32_t* table = nullptr, int kv_heads = 0,
@@ -30,14 +30,14 @@ __device__ __forceinline__ void tile(const T* query, const T* keys, const T* val
     constexpr float scale = 1.44269504089f * (D == 128 ? 0.08838834764831845f : 0.125f);
     const int row = threadIdx.x / 4, col = (threadIdx.x & 3)*2;
     const int kv_stride = table ? D : stride;
-    int count = min(16, end-base);
+    int count = min(16, (end-base)*Group);
     query += size_t(base)*stride;
     if constexpr (!Verify) out += size_t(base)*out_stride;
     uint32_t q[fragments/2][4];
     #pragma unroll
     for (int r = 0; r < 2; ++r) {
         int t = min(count-1, row + 8*r);
-        const auto* x = reinterpret_cast<const uint32_t*>(query + size_t(t)*stride + col);
+        const auto* x = reinterpret_cast<const uint32_t*>(query + size_t(t/Group)*stride + (t%Group)*D + col);
         #pragma unroll
         for (int j = 0; j < fragments; ++j) q[j/2][r+2*(j%2)] = x[j*4];
     }
@@ -52,12 +52,20 @@ __device__ __forceinline__ void tile(const T* query, const T* keys, const T* val
         int block = extra ? paths[0].slots[0]/16 : table ? table[page] : page;
         size_t kv = size_t(block)*16*(table ? size_t(kv_heads)*D : stride);
         kv += col;
-        // Never load uninitialized cache entries, even for masked positions.
         int last = extra ? 15 : limit-1-page*16;
+        // A private page can contain pending outputs, new candidates and
+        // holes. Clamp loads from the holes even though their logits are masked.
+        uint32_t live = 0xffffu;
+        if (extra && count/Group < 16) {
+            live = __reduce_or_sync(0xffffffff, paths[min(int(threadIdx.x), count/Group-1)].mask);
+        }
+        auto safe = [&](int pos) {
+            return extra && !(live & (1u << pos)) ? __ffs(live)-1 : min(pos, last);
+        };
         float scores[2][4] = {};
         #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            int kr = min(row+8*h, last);
+            int kr = safe(row+8*h);
             const auto* k = reinterpret_cast<const uint32_t*>(keys + kv + kr*kv_stride);
             #pragma unroll
             for (int j = 0; j < fragments/2; ++j) mma_m16n8k16<T>(scores[h], q[j], k[8*j], k[8*j+4]);
@@ -72,7 +80,7 @@ __device__ __forceinline__ void tile(const T* query, const T* keys, const T* val
                 float& a = scores[j/2][2*r+j%2];
                 int pos = page*16 + col + 8*(j/2) + j%2;
                 bool active = Verify ? pos < limit : pos < visible;
-                if (extra) active = (paths[row+8*r].mask >> (pos%16)) & 1u;
+                if (extra) active = (paths[min(row+8*r, count-1)/Group].mask >> (pos%16)) & 1u;
                 a = active ? a*scale : -INFINITY;
                 maximum = fmaxf(maximum, a);
             }
@@ -98,8 +106,8 @@ __device__ __forceinline__ void tile(const T* query, const T* keys, const T* val
             }
         }
         // Transpose each 8x8 V fragment in registers for the column-major MMA operand.
-        const auto* v0 = reinterpret_cast<const uint32_t*>(values + kv + min(row, last)*kv_stride);
-        const auto* v1 = reinterpret_cast<const uint32_t*>(values + kv + min(row+8, last)*kv_stride);
+        const auto* v0 = reinterpret_cast<const uint32_t*>(values + kv + safe(row)*kv_stride);
+        const auto* v1 = reinterpret_cast<const uint32_t*>(values + kv + safe(row+8)*kv_stride);
         #pragma unroll
         for (int j = 0; j < fragments; ++j) mma_m16n8k16<T>(acc[j], p, transpose(v0[4*j]), transpose(v1[4*j]));
     }
@@ -108,7 +116,8 @@ __device__ __forceinline__ void tile(const T* query, const T* keys, const T* val
         int t = row + r*8;
         if (t >= count) continue;
         if constexpr (Verify) {
-            size_t index = (size_t(t)*gridDim.x+blockIdx.x)*gridDim.y+blockIdx.y;
+            size_t head = (size_t(t/Group)*gridDim.x+blockIdx.x)*Group + t%Group;
+            size_t index = head*gridDim.y+blockIdx.y;
             auto& block = partials[index];
             if (!col) {
                 block.maximum = maxima[r]*0.69314718056f;
@@ -157,22 +166,27 @@ __device__ __forceinline__ int chunk_size(int length, int partitions) {
     return max(32, ((length-1)/partitions + 16) & ~15);
 }
 
-template<class T>
+// Pack neighboring query heads sharing a K/V head into the same
+// 16-row tile when a single sequence has fewer than 16 candidates.
+template<int Group, class T>
 __global__ void verify(const T* q, const T* k, const T* v, const uint32_t* contexts, const int32_t* table,
-                       Partial* partials, int kv_heads, const TreePath* paths) {
-    int prefix = int(contexts[0])-1;
+                       Partial* partials, int kv_heads, const TreePath* paths, int width, int stride) {
+    int seq = blockIdx.z;
+    int prefix = int(contexts[seq])-1;
     if (blockIdx.y > (prefix+15)/16) return;
-    int head = blockIdx.x, heads = gridDim.x;
+    int head = blockIdx.x*Group, heads = gridDim.x*Group;
     size_t offset = size_t(head/(heads/kv_heads))*16*128;
     static_assert(TreePath::capacity == 16);
-    tile<128, true>(q + head*128, k + offset, v + offset, static_cast<T*>(nullptr),
-                    0, 16, 0, prefix, heads*128, 0, table, kv_heads, paths, partials);
+    size_t base = size_t(seq)*width*heads;
+    tile<128, true, Group>(q + (base+head)*128, k + offset, v + offset, static_cast<T*>(nullptr),
+                           0, width, 0, prefix, heads*128, 0, table + size_t(seq)*stride, kv_heads,
+                           paths + seq*width, partials + base*gridDim.y);
 }
 
 template<class T, bool Verify = false>
-__global__ void merge(const Partial* partials, const uint32_t* contexts, T* out, int partitions) {
+__global__ void merge(const Partial* partials, const uint32_t* contexts, T* out, int partitions, int width = 1) {
     int tid = threadIdx.x;
-    int length = contexts[Verify ? 0 : blockIdx.y];
+    int length = contexts[Verify ? blockIdx.y/width : blockIdx.y];
     int count = Verify ? min(partitions, (length+14)/16+1) : (length-1)/chunk_size(length, partitions) + 1;
     size_t head = size_t(blockIdx.y)*gridDim.x + blockIdx.x;
     const Partial* blocks = partials + head*partitions;

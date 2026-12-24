@@ -2419,11 +2419,15 @@ struct Qwen3CudaState {
         dim3 attn_grid(T, NH);
         if (paths && partitions > 1) {
             auto* partials = attn_partials.as<attention::Partial>();
-            attention::verify<<<dim3(NH, partitions), 32, 0, stream>>>(
+            int width = T / num_seqs, ratio = NH / NKV;
+            int group = width <= 4 && ratio%4 == 0 ? 4 : width <= 8 && ratio%2 == 0 ? 2 : 1;
+            auto kernel = group == 4 ? attention::verify<4, Scalar> :
+                          group == 2 ? attention::verify<2, Scalar> : attention::verify<1, Scalar>;
+            kernel<<<dim3(NH/group, partitions, num_seqs), 32, 0, stream>>>(
                 q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
-                meta.contexts, meta.tables, partials, NKV, paths);
+                meta.contexts, meta.tables, partials, NKV, paths, width, max_blocks_stride);
             attention::merge<Scalar, true><<<dim3(NH, T), 128, 0, stream>>>(
-                partials, meta.contexts, attn_out_buf.as<Scalar>(), partitions);
+                partials, meta.contexts, attn_out_buf.as<Scalar>(), partitions, width);
         } else if (paths) {
             paged_attention_d128_kernel<Scalar, false, true><<<attn_grid, 128, 0, stream>>>(
                 q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
@@ -2809,7 +2813,9 @@ struct Qwen3CudaState {
         auto shape = eagle::shape_for(batch, use_exl3);
         int n = batch*shape.nodes;
         int partitions = decode_partitions(1, pages);
-        int splits = batch > 1 || partitions == 1 ? 1 : pages <= 48 ? 8 : 16;
+        int splits = partitions == 1 ? 1 : pages <= 48 ? 8 : 16;
+        // Share a fixed partials buffer across all verifier batch sizes.
+        splits = std::min(splits, speculative::partials_per_head/n);
         int key = -(batch*32 + splits);
         auto it = decode_graphs.find(key);
         if (it != decode_graphs.end()) return it->second.exec;
@@ -3052,7 +3058,7 @@ struct Qwen3CudaState {
 
         // Pre-capture both short and split decode graphs where applicable.
         if (decode_partitions(1, graph_max_blocks) > 1) {
-            attn_partials.ensure(size_t(draft ? speculative::nodes*16 : 32) * cfg.num_attention_heads * sizeof(attention::Partial));
+            attn_partials.ensure(size_t(draft ? speculative::partials_per_head : 32) * cfg.num_attention_heads * sizeof(attention::Partial));
         }
         check_cuda(cudaMemsetAsync(d_meta_packed.ptr, 0, d_meta_packed.bytes, stream), "zero meta_packed");
         check_cuda(cudaMemsetAsync(sample_hidden_buf.ptr, 0, sample_hidden_buf.bytes, stream), "zero sample_hidden");
@@ -3216,11 +3222,8 @@ struct Qwen3CudaState {
             std::memcpy(meta.tables + s * stride, block_tables_ptr + s * max_blocks_per_seq,
                         max_blocks_per_seq * sizeof(int32_t));
         }
-        // Multi-sequence verification rereads the prefix for each candidate.
-        // Prefer ordinary paged decode when those reads outweigh speculation.
         size_t limit = eagle ? eagle::batch_limit(use_exl3) : 1;
-        bool eligible = draft && num_seqs == NS && NS <= limit &&
-                        (NS == 1 || max_blocks_per_seq <= (NS <= 8 ? 32u : 16u));
+        bool eligible = draft && num_seqs == NS && NS <= limit;
         bool speculate = eligible && draft->active == int(NS) && is_canonical_decode && prev_sample_slots_len;
         for (size_t i = 0; eligible && i < NS; ++i) {
             eligible = sampling_ptr[i].temperature == 0 && sample_token_indices_ptr[i] == query_starts_ptr[i+1]-1;
