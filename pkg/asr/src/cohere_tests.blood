@@ -1,0 +1,536 @@
+namespace asr
+
+priv fn push_gguf_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+priv fn push_kv_str(mut b: std.bytes.Bytes, key: str, val: str) {
+    push_gguf_str(mut b, key)
+    b.push_u32_le(8u32)
+    push_gguf_str(mut b, val)
+}
+
+priv fn push_kv_u32(mut b: std.bytes.Bytes, key: str, val: u32) {
+    push_gguf_str(mut b, key)
+    b.push_u32_le(4u32)
+    b.push_u32_le(val)
+}
+
+priv fn push_kv_f32(mut b: std.bytes.Bytes, key: str, val: f32) {
+    push_gguf_str(mut b, key)
+    b.push_u32_le(6u32)
+    b.push_u32_le(std.f32.to_bits(val))
+}
+
+priv fn push_kv_bool(mut b: std.bytes.Bytes, key: str, val: bool) {
+    push_gguf_str(mut b, key)
+    b.push_u32_le(7u32)
+    b.push_byte(if val { 1u8 } else { 0u8 })
+}
+
+priv fn push_kv_str_array(mut b: std.bytes.Bytes, key: str, items: [str]) {
+    push_gguf_str(mut b, key)
+    b.push_u32_le(9u32)
+    b.push_u32_le(8u32)
+    b.push_u64_le(items.len())
+    for item in items {
+        push_gguf_str(mut b, item)
+    }
+}
+
+priv struct CohereMetaOverrides {
+    arch: str = COHERE_ARCH
+    file_type: u32 = COHERE_FILE_TYPE_Q5_K
+    quant_ver: u32 = COHERE_QUANTIZATION_VERSION
+    vocab_size: u32 = COHERE_VOCAB_SIZE
+    enc_layers: u32 = COHERE_ENC_LAYERS
+    qk_norm: bool = true
+    enc_eps: f32 = COHERE_RMS_NORM_EPS
+    dec_kv_heads: u32 = COHERE_DEC_KV_HEADS
+    start_token: u32 = 13764u32
+    sample_rate: u32 = COHERE_SAMPLE_RATE
+    preemphasis: f32 = COHERE_PREEMPHASIS
+    dither: f32 = COHERE_DITHER
+    include_clean_mode: bool = true
+    auto_lang_token: str = COHERE_AUTO_LANG_TOKEN
+    short_prompt_template: bool = false
+    swapped_prompt_template: bool = false
+    bad_prompt_piece: bool = false
+    prompt_to_eos: bool = false
+    tokenizer_model: str = COHERE_TOKENIZER_MODEL
+    eos_id: u32 = 3u32
+    include_token_types: bool = true
+    include_eos: bool = true
+    actual_tokens: u64 = 16384u64
+}
+
+priv fn hex_upper_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 55u8 + v }
+}
+
+priv fn format_byte_token(byte_val: u64) -> str {
+    let hi = ((byte_val >> 4u64) & 15u64).to_u8()
+    let lo = (byte_val & 15u64).to_u8()
+    let b = std.bytes.Bytes.with_capacity(6u64)
+    b.push_str("<0x")
+    b.push_byte(hex_upper_digit(hi))
+    b.push_byte(hex_upper_digit(lo))
+    b.push_byte(62u8)
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn make_cohere_gguf(ov: CohereMetaOverrides) -> Vec<u8> {
+    let kv_count = 45u64
+        + (if ov.include_token_types { 1u64 } else { 0u64 })
+        + (if ov.include_eos { 1u64 } else { 0u64 })
+
+    let b = std.bytes.Bytes.with_capacity(400000u64)
+    b.push_str("GGUF")
+    b.push_u32_le(3u32)
+    b.push_u64_le(0u64)
+    b.push_u64_le(kv_count)
+
+    push_kv_str(mut b, "general.architecture", ov.arch)
+    push_kv_u32(mut b, "general.file_type", ov.file_type)
+    push_kv_u32(mut b, "general.quantization_version", ov.quant_ver)
+    push_kv_u32(mut b, "cohere_transcribe_v2.vocab_size", ov.vocab_size)
+
+    push_kv_u32(mut b, "cohere_transcribe_v2.encoder.n_layers", ov.enc_layers)
+    push_kv_u32(mut b, "cohere_transcribe_v2.encoder.d_model", COHERE_ENC_DIM)
+    push_kv_u32(mut b, "cohere_transcribe_v2.encoder.n_heads", COHERE_ENC_HEADS)
+    push_kv_u32(mut b, "cohere_transcribe_v2.encoder.head_dim", COHERE_ENC_HEAD_DIM)
+    push_kv_u32(mut b, "cohere_transcribe_v2.encoder.ffn_dim", COHERE_ENC_FFN_DIM)
+    push_kv_u32(mut b, "cohere_transcribe_v2.encoder.conv_kernel", COHERE_ENC_CONV_KERNEL)
+    push_kv_u32(mut b, "cohere_transcribe_v2.encoder.subsampling_factor", COHERE_ENC_SUBSAMPLING_FACTOR)
+    push_kv_u32(mut b, "cohere_transcribe_v2.encoder.subsampling_channels", COHERE_ENC_SUBSAMPLING_CHANNELS)
+    push_kv_bool(mut b, "cohere_transcribe_v2.encoder.qk_norm", ov.qk_norm)
+    push_kv_f32(mut b, "cohere_transcribe_v2.encoder.rms_norm_eps", ov.enc_eps)
+    push_kv_f32(mut b, "cohere_transcribe_v2.encoder.rope_theta", COHERE_ROPE_THETA)
+    push_kv_f32(mut b, "cohere_transcribe_v2.encoder.ff_residual_scale", COHERE_FF_RESIDUAL_SCALE)
+
+    push_kv_u32(mut b, "cohere_transcribe_v2.decoder.n_layers", COHERE_DEC_LAYERS)
+    push_kv_u32(mut b, "cohere_transcribe_v2.decoder.d_model", COHERE_DEC_DIM)
+    push_kv_u32(mut b, "cohere_transcribe_v2.decoder.n_heads", COHERE_DEC_HEADS)
+    push_kv_u32(mut b, "cohere_transcribe_v2.decoder.n_kv_heads", ov.dec_kv_heads)
+    push_kv_u32(mut b, "cohere_transcribe_v2.decoder.head_dim", COHERE_DEC_HEAD_DIM)
+    push_kv_u32(mut b, "cohere_transcribe_v2.decoder.ffn_dim", COHERE_DEC_FFN_DIM)
+    push_kv_u32(mut b, "cohere_transcribe_v2.decoder.max_ctx", COHERE_DEC_MAX_CTX)
+    push_kv_u32(mut b, "cohere_transcribe_v2.decoder.max_length", COHERE_DEC_MAX_LENGTH)
+    push_kv_f32(mut b, "cohere_transcribe_v2.decoder.rms_norm_eps", 2.441406243836042e-10f32)
+    push_kv_f32(mut b, "cohere_transcribe_v2.decoder.rope_theta", COHERE_ROPE_THETA)
+    push_kv_f32(mut b, "cohere_transcribe_v2.residual_stream_scale", COHERE_RESIDUAL_STREAM_SCALE)
+    push_kv_u32(mut b, "cohere_transcribe_v2.decoder.start_token_id", ov.start_token)
+
+    push_kv_u32(mut b, "cohere_transcribe_v2.audio.sample_rate", ov.sample_rate)
+    push_kv_u32(mut b, "cohere_transcribe_v2.audio.n_mels", COHERE_N_MELS)
+    push_kv_u32(mut b, "cohere_transcribe_v2.audio.n_fft", COHERE_N_FFT)
+    push_kv_u32(mut b, "cohere_transcribe_v2.audio.hop_length", COHERE_HOP_LENGTH)
+    push_kv_u32(mut b, "cohere_transcribe_v2.audio.win_length", COHERE_WIN_LENGTH)
+    push_kv_u32(mut b, "cohere_transcribe_v2.audio.max_clip_s", COHERE_MAX_CLIP_SECONDS)
+    push_kv_f32(mut b, "cohere_transcribe_v2.audio.preemphasis", ov.preemphasis)
+    push_kv_f32(mut b, "cohere_transcribe_v2.audio.dither", ov.dither)
+
+    push_kv_str_array(mut b, "cohere_transcribe_v2.supported_languages", ["en", "zh"])
+    if ov.include_clean_mode {
+        push_kv_str_array(mut b, "cohere_transcribe_v2.transcript_modes", ["verbatim", "clean"])
+    } else {
+        push_kv_str_array(mut b, "cohere_transcribe_v2.transcript_modes", ["verbatim"])
+    }
+    push_kv_str(mut b, "cohere_transcribe_v2.auto_language_token", ov.auto_lang_token)
+
+    if ov.short_prompt_template {
+        push_kv_str_array(mut b, "cohere_transcribe_v2.prompt_template", [
+            "▁", "<|startofcontext|>", "<|startoftranscript|>", "<|pnc|>", "<|{language}|>",
+        ])
+    } else if ov.swapped_prompt_template {
+        push_kv_str_array(mut b, "cohere_transcribe_v2.prompt_template", [
+            "▁", "<|startofcontext|>", "<|startoftranscript|>", "<|pnc|>", "<|pnc|>", "<|{language}|>",
+        ])
+    } else if ov.bad_prompt_piece {
+        push_kv_str_array(mut b, "cohere_transcribe_v2.prompt_template", [
+            "▁", "<|startofcontext|>", "<|startoftranscript|>", "<|missing|>", "<|{transcript_mode}|>", "<|{language}|>",
+        ])
+    } else if ov.prompt_to_eos {
+        push_kv_str_array(mut b, "cohere_transcribe_v2.prompt_template", [
+            "▁", "<|startofcontext|>", "<|endoftext|>", "<|pnc|>", "<|{transcript_mode}|>", "<|{language}|>",
+        ])
+    } else {
+        push_kv_str_array(mut b, "cohere_transcribe_v2.prompt_template", [
+            "▁", "<|startofcontext|>", "<|startoftranscript|>", "<|pnc|>", "<|{transcript_mode}|>", "<|{language}|>",
+        ])
+    }
+
+    push_kv_str(mut b, "tokenizer.ggml.model", ov.tokenizer_model)
+    push_kv_u32(mut b, "tokenizer.ggml.bos_token_id", 4u32)
+    if ov.include_eos {
+        push_kv_u32(mut b, "tokenizer.ggml.eos_token_id", ov.eos_id)
+    }
+    push_kv_u32(mut b, "tokenizer.ggml.padding_token_id", 2u32)
+    push_kv_u32(mut b, "tokenizer.ggml.unknown_token_id", 0u32)
+
+    // tokenizer.ggml.tokens
+    push_gguf_str(mut b, "tokenizer.ggml.tokens")
+    b.push_u32_le(9u32)
+    b.push_u32_le(8u32)
+    b.push_u64_le(ov.actual_tokens)
+    for i in 0u64..ov.actual_tokens {
+        let tok = if i == 0u64 {
+            "<unk>"
+        } else if i == 1u64 {
+            "<|nospeech|>"
+        } else if i == 2u64 {
+            "<pad>"
+        } else if i == 3u64 {
+            "<|endoftext|>"
+        } else if i == 4u64 {
+            "<|startoftranscript|>"
+        } else if i == 5u64 {
+            "<|pnc|>"
+        } else if i == 7u64 {
+            "<|startofcontext|>"
+        } else if i == 21u64 {
+            "<|unklang|>"
+        } else if i == 222u64 {
+            "<|clean|>"
+        } else if i == 254u64 {
+            "CTRL_CUSTOM"
+        } else if i >= 255u64 && i <= 510u64 {
+            format_byte_token(i - 255u64)
+        } else if i == 600u64 {
+            "▁Hello"
+        } else if i == 601u64 {
+            ","
+        } else if i == 602u64 {
+            "▁world"
+        } else if i == 603u64 {
+            "!"
+        } else if i == 604u64 {
+            "▁foo▁bar"
+        } else if i == 605u64 {
+            "<0x6a>"
+        } else if i == 606u64 {
+            "<0xZZ>"
+        } else if i == 13764u64 {
+            "▁"
+        } else {
+            "t$i"
+        }
+        push_gguf_str(mut b, tok)
+    }
+
+    if ov.include_token_types {
+        push_gguf_str(mut b, "tokenizer.ggml.token_type")
+        b.push_u32_le(9u32)
+        b.push_u32_le(5u32)
+        b.push_u64_le(ov.actual_tokens)
+        for i in 0u64..ov.actual_tokens {
+            let tt = if i < 255u64 {
+                3i32
+            } else if i <= 510u64 {
+                6i32
+            } else {
+                1i32
+            }
+            b.push_u32_le(tt.to_u32())
+        }
+    }
+
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn expect_load_unavailable(ov: CohereMetaOverrides) {
+    let raw = make_cohere_gguf(ov)
+    let file = match try gguf.File.from_bytes(move raw) {
+        .Ok(f) => f
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    defer gguf.File.close(move file)
+    assert (try Cohere.load(file)) is .Err(Error.Unavailable { .. })
+}
+
+test "Cohere.load validates metadata constants and resolves default auto/clean prompt" {
+    let raw = make_cohere_gguf(CohereMetaOverrides {})
+    let file = gguf.File.from_bytes(move raw)?
+    defer gguf.File.close(move file)
+
+    let model = Cohere.load(file)?
+    assert model.prompt.len() == 6u64
+    assert model.prompt[0] == 13764u32
+    assert model.prompt[1] == 7u32
+    assert model.prompt[2] == 4u32
+    assert model.prompt[3] == 5u32
+    assert model.prompt[4] == 222u32
+    assert model.prompt[5] == 21u32
+    assert model.eos == 3u32
+    assert model.bos == 4u32
+    assert model.pad == 2u32
+    assert model.unk == 0u32
+    assert model.start_token == 13764u32
+    assert model.max_length == 512u32
+    assert model.vocab_size == 16384u32
+    assert model.tokens.len() == 16384u64
+    assert model.token_types.len() == 16384u64
+    assert model.enc_rope_theta == 10000.0f32
+    assert model.dec_rope_theta == 10000.0f32
+    assert model.ff_residual_scale == 0.5f32
+    assert model.residual_stream_scale == 64.0f32
+}
+
+test "Cohere.load rejects invalid architecture, quantization, params, prompt, and vocab with Unavailable" {
+    expect_load_unavailable(CohereMetaOverrides { arch: "whisper" })
+    expect_load_unavailable(CohereMetaOverrides { file_type: 1u32 })
+    expect_load_unavailable(CohereMetaOverrides { quant_ver: 1u32 })
+    expect_load_unavailable(CohereMetaOverrides { enc_layers: 24u32 })
+    expect_load_unavailable(CohereMetaOverrides { qk_norm: false })
+    expect_load_unavailable(CohereMetaOverrides { enc_eps: 0.0f32 })
+    expect_load_unavailable(CohereMetaOverrides { enc_eps: 0.5f32 })
+    expect_load_unavailable(CohereMetaOverrides { enc_eps: std.f32.NAN })
+    expect_load_unavailable(CohereMetaOverrides { dec_kv_heads: 8u32 })
+    expect_load_unavailable(CohereMetaOverrides { start_token: 600u32 })
+    expect_load_unavailable(CohereMetaOverrides { sample_rate: 8000u32 })
+    expect_load_unavailable(CohereMetaOverrides { preemphasis: 0.5f32 })
+    expect_load_unavailable(CohereMetaOverrides { dither: 0.5f32 })
+    expect_load_unavailable(CohereMetaOverrides { include_clean_mode: false })
+    expect_load_unavailable(CohereMetaOverrides { auto_lang_token: "<|clean|>" })
+    expect_load_unavailable(CohereMetaOverrides { short_prompt_template: true })
+    expect_load_unavailable(CohereMetaOverrides { swapped_prompt_template: true })
+    expect_load_unavailable(CohereMetaOverrides { bad_prompt_piece: true })
+    expect_load_unavailable(CohereMetaOverrides { prompt_to_eos: true })
+    expect_load_unavailable(CohereMetaOverrides { tokenizer_model: "llama" })
+    expect_load_unavailable(CohereMetaOverrides { eos_id: 600u32 })
+    expect_load_unavailable(CohereMetaOverrides { include_token_types: false })
+    expect_load_unavailable(CohereMetaOverrides { include_eos: false })
+    expect_load_unavailable(CohereMetaOverrides { actual_tokens: 16383u64 })
+}
+
+test "Cohere.decode handles SentencePiece spaces, control tokens, byte fallback, invalid UTF-8, EOS, and bounds" {
+    let raw = make_cohere_gguf(CohereMetaOverrides {})
+    let file = gguf.File.from_bytes(move raw)?
+    defer gguf.File.close(move file)
+    let model = Cohere.load(file)?
+
+    // Standard SentencePiece words + punctuation + internal ▁ + leading/trailing spaces trimmed.
+    assert model.decode([600u32, 601u32, 602u32, 603u32])? == "Hello, world!"
+    assert model.decode([604u32])? == "foo bar"
+    assert model.decode([13764u32, 13764u32])? == ""
+
+    // Empty and EOS-only inputs.
+    let empty_ids: Vec<u32> = []
+    assert model.decode(empty_ids.view_of())? == ""
+    assert model.decode([3u32])? == ""
+
+    // Stops at EOS and ignores everything after EOS (including out-of-range trailing IDs).
+    assert model.decode([600u32, 602u32, 3u32, 603u32, 999999u32])? == "Hello world"
+
+    // Drops control tokens (<unk>, <|nospeech|>, <pad>, custom token_type=3).
+    assert model.decode([0u32, 1u32, 2u32, 254u32, 600u32, 5u32, 602u32])? == "Hello world"
+
+    // Byte fallback: ASCII, multi-byte UTF-8 ("中" = 0xE4 0xB8 0xAD), lowercase hex, literal ▁ bytes, non-hex literal.
+    // Byte token id = 255 + byte_value.
+    assert model.decode([255u32 + 0x20u32, 255u32 + 0x41u32, 605u32, 255u32 + 0x20u32])? == "Aj"
+    assert model.decode([255u32 + 0xE4u32, 255u32 + 0xB8u32, 255u32 + 0xADu32])? == "中"
+    assert model.decode([255u32 + 0xE2u32, 255u32 + 0x96u32, 255u32 + 0x81u32])? == "▁"
+    assert model.decode([606u32])? == "<0xZZ>"
+
+    // Malformed UTF-8 via byte fallback is replaced lossily with U+FFFD rather than failing.
+    let repaired = model.decode([255u32 + 0xFFu32])?
+    assert repaired == "\u{FFFD}"
+
+    // Out-of-bounds token before EOS fails with BadRequest.
+    assert (try model.decode([600u32, 16384u32])) is .Err(Error.BadRequest { .. })
+}
+
+priv fn push_wav_chunk(mut b: std.bytes.Bytes, tag: [u8; 4], payload: [u8], pad_odd: bool) {
+    b.push_bytes(tag)
+    b.push_u32_le(payload.len().to_u32())
+    b.push_bytes(payload)
+    if pad_odd && (payload.len() & 1u64) != 0u64 {
+        b.push_byte(0u8)
+    }
+}
+
+priv fn make_fmt_payload(
+    audio_format: u16,
+    channels: u16,
+    sample_rate: u32,
+    byte_rate: u32,
+    block_align: u16,
+    bits_per_sample: u16,
+    extra_cb: Option<u16>,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(18u64)
+    b.push_u16_le(audio_format)
+    b.push_u16_le(channels)
+    b.push_u32_le(sample_rate)
+    b.push_u32_le(byte_rate)
+    b.push_u16_le(block_align)
+    b.push_u16_le(bits_per_sample)
+    if extra_cb is .Some(cb) {
+        b.push_u16_le(cb)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn wrap_riff_wave(chunks_bytes: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12u64 + chunks_bytes.len())
+    b.push_bytes(b"RIFF")
+    b.push_u32_le((4u64 + chunks_bytes.len()).to_u32())
+    b.push_bytes(b"WAVE")
+    b.push_bytes(chunks_bytes)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_pcm_bytes(n_samples: u64) -> Vec<u8> {
+    let out = std.Vec.zeroed_u8(n_samples * 2u64)
+    if n_samples > 0u64 {
+        out[0] = 0x34u8
+        out[1] = 0x12u8
+        out[n_samples * 2u64 - 2u64] = 0x78u8
+        out[n_samples * 2u64 - 1u64] = 0x56u8
+    }
+    out
+}
+
+test "wav_pcm16 accepts valid single-segment bounds, extra chunks, odd chunk padding, and 18-byte PCM fmt" {
+    // 1. Exact minimum boundary (160 samples) with odd-sized JUNK before fmt, LIST between fmt & data,
+    //    empty chunk and odd-sized trailing INFO after data.
+    let fmt = make_fmt_payload(1u16, 1u16, 16000u32, 32000u32, 2u16, 16u16, .None)
+    let pcm_min = make_pcm_bytes(160u64)
+    let chunks = std.bytes.Bytes.new()
+    push_wav_chunk(mut chunks, b"JUNK", b"abcde", true)
+    push_wav_chunk(mut chunks, b"fmt ", fmt.view_of(), true)
+    push_wav_chunk(mut chunks, b"LIST", b"INFOISFT", true)
+    push_wav_chunk(mut chunks, b"data", pcm_min.view_of(), true)
+    push_wav_chunk(mut chunks, b"PAD0", b"", true)
+    push_wav_chunk(mut chunks, b"TAIL", b"123", true)
+    let wav_min = wrap_riff_wave(chunks.view_of())
+    let view_min = wav_pcm16(wav_min.view_of())?
+    assert view_min.len() == 320u64
+    assert view_min[0] == 0x34u8 && view_min[1] == 0x12u8
+    assert view_min[318] == 0x78u8 && view_min[319] == 0x56u8
+
+    // 2. Exact maximum boundary (560000 samples) with 18-byte PCM fmt (cbSize = 0).
+    let fmt18 = make_fmt_payload(1u16, 1u16, 16000u32, 32000u32, 2u16, 16u16, .Some(0u16))
+    let pcm_max = make_pcm_bytes(560000u64)
+    let chunks_max = std.bytes.Bytes.with_capacity(1120040u64)
+    push_wav_chunk(mut chunks_max, b"fmt ", fmt18.view_of(), true)
+    push_wav_chunk(mut chunks_max, b"data", pcm_max.view_of(), true)
+    let wav_max = wrap_riff_wave(chunks_max.view_of())
+    let view_max = wav_pcm16(wav_max.view_of())?
+    assert view_max.len() == 1120000u64
+    assert view_max[0] == 0x34u8 && view_max[1119999] == 0x56u8
+}
+
+test "wav_pcm16 strictly rejects malformed headers, formats, chunk boundaries, and sample limits" {
+    let good_fmt = make_fmt_payload(1u16, 1u16, 16000u32, 32000u32, 2u16, 16u16, .None)
+    let good_pcm = make_pcm_bytes(160u64)
+
+    // Short / wrong magic / wrong form
+    assert (try wav_pcm16(b"")) is .Err(Error.BadRequest { .. })
+    assert (try wav_pcm16(b"RIFF1234WAV")) is .Err(Error.BadRequest { .. })
+    assert (try wav_pcm16(b"RIFX\x04\x00\x00\x00WAVE")) is .Err(Error.BadRequest { .. })
+    assert (try wav_pcm16(b"RIFF\x04\x00\x00\x00AVI ")) is .Err(Error.BadRequest { .. })
+
+    // RIFF size too small or exceeding buffer length
+    assert (try wav_pcm16(b"RIFF\x03\x00\x00\x00WAVE")) is .Err(Error.BadRequest { .. })
+    assert (try wav_pcm16(b"RIFF\xFF\xFF\xFF\xFFWAVE")) is .Err(Error.BadRequest { .. })
+
+    // Missing fmt or missing data or data before fmt
+    let only_fmt = std.bytes.Bytes.new()
+    push_wav_chunk(mut only_fmt, b"fmt ", good_fmt.view_of(), true)
+    assert (try wav_pcm16(wrap_riff_wave(only_fmt.view_of()).view_of())) is .Err(Error.BadRequest { .. })
+
+    let only_data = std.bytes.Bytes.new()
+    push_wav_chunk(mut only_data, b"data", good_pcm.view_of(), true)
+    assert (try wav_pcm16(wrap_riff_wave(only_data.view_of()).view_of())) is .Err(Error.BadRequest { .. })
+
+    let reversed = std.bytes.Bytes.new()
+    push_wav_chunk(mut reversed, b"data", good_pcm.view_of(), true)
+    push_wav_chunk(mut reversed, b"fmt ", good_fmt.view_of(), true)
+    assert (try wav_pcm16(wrap_riff_wave(reversed.view_of()).view_of())) is .Err(Error.BadRequest { .. })
+
+    // Duplicate fmt / duplicate data
+    let dup_fmt = std.bytes.Bytes.new()
+    push_wav_chunk(mut dup_fmt, b"fmt ", good_fmt.view_of(), true)
+    push_wav_chunk(mut dup_fmt, b"fmt ", good_fmt.view_of(), true)
+    push_wav_chunk(mut dup_fmt, b"data", good_pcm.view_of(), true)
+    assert (try wav_pcm16(wrap_riff_wave(dup_fmt.view_of()).view_of())) is .Err(Error.BadRequest { .. })
+
+    let dup_data = std.bytes.Bytes.new()
+    push_wav_chunk(mut dup_data, b"fmt ", good_fmt.view_of(), true)
+    push_wav_chunk(mut dup_data, b"data", good_pcm.view_of(), true)
+    push_wav_chunk(mut dup_data, b"data", good_pcm.view_of(), true)
+    assert (try wav_pcm16(wrap_riff_wave(dup_data.view_of()).view_of())) is .Err(Error.BadRequest { .. })
+
+    // Truncated chunk header and chunk size overflowing RIFF boundary
+    let trunc_hdr = std.bytes.Bytes.new()
+    push_wav_chunk(mut trunc_hdr, b"fmt ", good_fmt.view_of(), true)
+    push_wav_chunk(mut trunc_hdr, b"data", good_pcm.view_of(), true)
+    trunc_hdr.push_bytes(b"JUNK")
+    assert (try wav_pcm16(wrap_riff_wave(trunc_hdr.view_of()).view_of())) is .Err(Error.BadRequest { .. })
+
+    let bad_chunk_len = std.bytes.Bytes.new()
+    push_wav_chunk(mut bad_chunk_len, b"fmt ", good_fmt.view_of(), true)
+    bad_chunk_len.push_bytes(b"data")
+    bad_chunk_len.push_u32_le(0xFFFFFFFFu32)
+    bad_chunk_len.push_bytes(good_pcm.view_of())
+    assert (try wav_pcm16(wrap_riff_wave(bad_chunk_len.view_of()).view_of())) is .Err(Error.BadRequest { .. })
+
+    // Invalid fmt fields: non-PCM, stereo, wrong sample rate, wrong byte rate, wrong block align, wrong bits, non-zero cbSize
+    let bad_fmts: Vec<Vec<u8>> = [
+        make_fmt_payload(3u16, 1u16, 16000u32, 32000u32, 2u16, 16u16, .None),
+        make_fmt_payload(1u16, 2u16, 16000u32, 64000u32, 4u16, 16u16, .None),
+        make_fmt_payload(1u16, 1u16, 44100u32, 88200u32, 2u16, 16u16, .None),
+        make_fmt_payload(1u16, 1u16, 16000u32, 16000u32, 2u16, 16u16, .None),
+        make_fmt_payload(1u16, 1u16, 16000u32, 32000u32, 4u16, 16u16, .None),
+        make_fmt_payload(1u16, 1u16, 16000u32, 32000u32, 2u16, 8u16, .None),
+        make_fmt_payload(1u16, 1u16, 16000u32, 32000u32, 2u16, 16u16, .Some(2u16)),
+    ]
+    for bf in bad_fmts {
+        let ch = std.bytes.Bytes.new()
+        push_wav_chunk(mut ch, b"fmt ", bf.view_of(), true)
+        push_wav_chunk(mut ch, b"data", good_pcm.view_of(), true)
+        assert (try wav_pcm16(wrap_riff_wave(ch.view_of()).view_of())) is .Err(Error.BadRequest { .. })
+    }
+
+    // Odd-sized trailing chunk missing required RIFF pad byte
+    let unpadded_tail = std.bytes.Bytes.new()
+    push_wav_chunk(mut unpadded_tail, b"fmt ", good_fmt.view_of(), true)
+    push_wav_chunk(mut unpadded_tail, b"data", good_pcm.view_of(), true)
+    push_wav_chunk(mut unpadded_tail, b"TAIL", b"123", false)
+    assert (try wav_pcm16(wrap_riff_wave(unpadded_tail.view_of()).view_of())) is .Err(Error.BadRequest { .. })
+
+    // Concatenated WAV / trailing bytes after RIFF container
+    let single_ch = std.bytes.Bytes.new()
+    push_wav_chunk(mut single_ch, b"fmt ", good_fmt.view_of(), true)
+    push_wav_chunk(mut single_ch, b"data", good_pcm.view_of(), true)
+    let single_wav = wrap_riff_wave(single_ch.view_of())
+    let concat = std.bytes.Bytes.with_capacity(single_wav.len() * 2u64)
+    concat.push_bytes(single_wav.view_of())
+    concat.push_bytes(single_wav.view_of())
+    assert (try wav_pcm16(concat.view_of())) is .Err(Error.BadRequest { .. })
+
+    // Odd data byte length (321 bytes)
+    let odd_pcm = std.Vec.zeroed_u8(321u64)
+    let odd_ch = std.bytes.Bytes.new()
+    push_wav_chunk(mut odd_ch, b"fmt ", good_fmt.view_of(), true)
+    push_wav_chunk(mut odd_ch, b"data", odd_pcm.view_of(), true)
+    assert (try wav_pcm16(wrap_riff_wave(odd_ch.view_of()).view_of())) is .Err(Error.BadRequest { .. })
+
+    // Sample counts outside 160..560000 (159 and 560001)
+    let short_pcm = make_pcm_bytes(159u64)
+    let short_ch = std.bytes.Bytes.new()
+    push_wav_chunk(mut short_ch, b"fmt ", good_fmt.view_of(), true)
+    push_wav_chunk(mut short_ch, b"data", short_pcm.view_of(), true)
+    assert (try wav_pcm16(wrap_riff_wave(short_ch.view_of()).view_of())) is .Err(Error.BadRequest { .. })
+
+    let long_pcm = make_pcm_bytes(560001u64)
+    let long_ch = std.bytes.Bytes.with_capacity(1120040u64)
+    push_wav_chunk(mut long_ch, b"fmt ", good_fmt.view_of(), true)
+    push_wav_chunk(mut long_ch, b"data", long_pcm.view_of(), true)
+    assert (try wav_pcm16(wrap_riff_wave(long_ch.view_of()).view_of())) is .Err(Error.BadRequest { .. })
+}
