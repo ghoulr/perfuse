@@ -408,7 +408,9 @@ __global__ void attention(const bf16* __restrict__ qkv, bf16* __restrict__ out, 
 
 struct Affine {
     DeviceBuf weight, bias;
-    int in, out;
+    int in = 0, out = 0;
+    const void* host_weight = nullptr;
+    size_t weight_bytes = 0;
 };
 struct Block { Affine norm1, qkv, proj, norm2, up, down; };
 struct Merger { Affine norm, up, down; };
@@ -450,6 +452,7 @@ struct Encoder {
     cudaStream_t stream = nullptr;
     cublasLtHandle_t lt = nullptr;
     DeviceBuf lt_workspace;
+    DeviceBuf staging;
     nvjpegHandle_t jpeg = nullptr;
     Affine patch;
     DeviceBuf positions;
@@ -514,11 +517,20 @@ struct Encoder {
             slot->init(jpeg, decoder);
         }
 
+        size_t max_staged_bytes = 0;
         const std::string root = "model.visual.";
-        auto load = [&](const std::string& key, int out, int in = 0) {
-            DeviceBuf weight = in ? model.take_weight(key + ".weight", {out, in})
-                                  : model.take_weight(key + ".weight", {out});
-            return Affine{std::move(weight), model.take_weight(key + ".bias", {out}), in, out};
+        auto load = [&](const std::string& key, int out, int in = 0, bool allow_offload = false) {
+            const void* host_ptr = nullptr;
+            size_t host_bytes = 0;
+            DeviceBuf weight;
+            if (allow_offload && in &&
+                model.take_offloaded_vision_weight(key + ".weight", out, in, host_ptr, host_bytes)) {
+                max_staged_bytes = std::max(max_staged_bytes, host_bytes);
+            } else {
+                weight = in ? model.take_weight(key + ".weight", {out, in})
+                            : model.take_weight(key + ".weight", {out});
+            }
+            return Affine{std::move(weight), model.take_weight(key + ".bias", {out}), in, out, host_ptr, host_bytes};
         };
         patch = {model.take_weight(root + "patch_embed.proj.weight", {hidden, 3, 2, 16, 16}),
                  model.take_weight(root + "patch_embed.proj.bias", {hidden}), 1536, hidden};
@@ -528,15 +540,20 @@ struct Encoder {
         positions = model.take_weight(root + "pos_embed.weight", {side * side, hidden});
         for (uint32_t i = 0; i < cfg.depth; ++i) {
             const auto key = root + "blocks." + std::to_string(i) + ".";
-            blocks.push_back({load(key + "norm1", hidden), load(key + "attn.qkv", 3*hidden, hidden),
-                              load(key + "attn.proj", hidden, hidden), load(key + "norm2", hidden),
-                              load(key + "mlp.linear_fc1", intermediate, hidden),
-                              load(key + "mlp.linear_fc2", hidden, intermediate)});
+            blocks.push_back({load(key + "norm1", hidden),
+                              load(key + "attn.qkv", 3*hidden, hidden, true),
+                              load(key + "attn.proj", hidden, hidden, true),
+                              load(key + "norm2", hidden),
+                              load(key + "mlp.linear_fc1", intermediate, hidden, true),
+                              load(key + "mlp.linear_fc2", hidden, intermediate, true)});
         }
         for (int i = 0; i < planes; ++i) {
             auto key = root + (i ? "deepstack_merger_list." + std::to_string(i - 1) + "." : "merger.");
             mergers[i] = {load(key + "norm", i ? 4*hidden : hidden),
                           load(key + "linear_fc1", 4*hidden, 4*hidden), load(key + "linear_fc2", output, 4*hidden)};
+        }
+        if (max_staged_bytes > 0) {
+            staging.ensure(max_staged_bytes);
         }
     }
 
@@ -601,6 +618,13 @@ struct Encoder {
 
     void linear(const Affine& op, int n, const bf16* in, bf16* out,
                 Activation activation = Activation::None, bool residual = false) {
+        const void* weight_ptr = op.weight.ptr;
+        if (op.host_weight) {
+            check_cuda(cudaMemcpyAsync(staging.ptr, op.host_weight, op.weight_bytes,
+                                       cudaMemcpyHostToDevice, stream),
+                       "stage vision weight");
+            weight_ptr = staging.ptr;
+        }
         auto kind = activation == Activation::GeluTanh ? GemmKey::GeluBias : GemmKey::Bias;
         const auto& plan = dense_plan(plans, lt, workspace, CUDA_R_16BF,
                                       {n, op.out, op.in, residual, kind}, op.bias.ptr);
@@ -608,7 +632,7 @@ struct Encoder {
                                                        &op.bias.ptr, sizeof(op.bias.ptr)), "set vision bias");
         const float alpha = 1.f, beta = residual ? 1.f : 0.f;
         check_cublas(cublasLtMatmul(lt, plan.op_desc, &alpha,
-            op.weight.ptr, plan.a_desc, in, plan.b_desc, &beta,
+            weight_ptr, plan.a_desc, in, plan.b_desc, &beta,
             out, plan.c_desc, out, plan.c_desc, &plan.algo,
             lt_workspace.ptr, workspace, stream), "vision projection");
         if (activation == Activation::Gelu) {

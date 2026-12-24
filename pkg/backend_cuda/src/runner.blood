@@ -136,13 +136,13 @@ pub layer Live: core.ModelRunner needs { CudaFfi } {
                 fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
             }
         }
-        if meta.offload_mib > 0u32 {
-            if CudaFfi.configure_qwen4_offload(handle, meta.offload_mib, meta.offload_expert_bytes.view_of()) != 0i32 {
+        if meta.vision is .Some(config) {
+            if CudaFfi.configure_vision(handle, config) != 0i32 {
                 fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
             }
         }
-        if meta.vision is .Some(config) {
-            if CudaFfi.configure_vision(handle, config) != 0i32 {
+        if meta.offload_mib > 0u32 {
+            if CudaFfi.configure_qwen4_offload(handle, meta.offload_mib, meta.offload_expert_bytes.view_of()) != 0i32 {
                 fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
             }
         }
