@@ -45,6 +45,7 @@ uint64_t perfuse_cuda_last_error(uint8_t* out_buf, size_t out_cap);
 
 int32_t perfuse_cuda_create(const PerfuseCudaModelConfig* cfg, uint64_t* out_handle);
 
+int32_t perfuse_cuda_configure_exl3(uint64_t handle);
 int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionConfig* config);
 int32_t perfuse_cuda_supports_images(uint64_t handle);
 int32_t perfuse_cuda_encode_image(uint64_t handle, const uint8_t* data, size_t len,

@@ -19,14 +19,15 @@ struct Features {
     }
 };
 
-__global__ void inject(bf16* hidden, const bf16* plane, int width, int cols,
+template<class T>
+__global__ void inject(T* hidden, const bf16* plane, int width, int cols,
                        int first, ushort2* grid) {
     int token = first + blockIdx.x;
     if (grid && threadIdx.x == 0) grid[blockIdx.x] = make_ushort2(token / cols, token % cols);
     for (int i = threadIdx.x; i < width; i += blockDim.x) {
-        bf16& dst = hidden[blockIdx.x * width + i];
+        T& dst = hidden[blockIdx.x * width + i];
         bf16 src = plane[token * width + i];
-        dst = grid ? src : __hadd(dst, src);
+        dst = grid ? T(float(src)) : T(float(dst) + float(src));
     }
 }
 
@@ -36,7 +37,8 @@ struct Batch {
     const std::unordered_map<uint64_t, std::unique_ptr<Features>>& images;
     ushort2* grid = nullptr;
 
-    void apply(cudaStream_t stream, bf16* hidden, int width, int layer) const {
+    template<class T>
+    void apply(cudaStream_t stream, T* hidden, int width, int layer) const {
         for (size_t i = 0; i < count; ++i) {
             const auto& s = slices[i];
             const auto& f = *images.at(s.id);

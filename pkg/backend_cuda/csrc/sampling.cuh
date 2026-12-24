@@ -40,26 +40,34 @@ __device__ __forceinline__ double philox_uniform_f64(uint64_t seed, uint64_t ste
     return static_cast<double>(u53) * (1.0 / 9007199254740992.0);
 }
 
-__device__ __forceinline__ uint16_t bf16_to_ordered(__nv_bfloat16 x) {
-    uint16_t raw = __bfloat16_as_ushort(x);
-    if ((raw & 0x7FFFu) > 0x7F80u) {
-        raw = 0xFF80u; // map NaN to -inf
+template<class T>
+__device__ __forceinline__ uint16_t to_ordered(T x) {
+    constexpr bool half = std::is_same_v<T, __half>;
+    constexpr uint16_t inf = half ? 0x7c00u : 0x7f80u;
+    uint16_t raw;
+    if constexpr (half) raw = __half_as_ushort(x);
+    else raw = __bfloat16_as_ushort(x);
+    if ((raw & 0x7FFFu) > inf) {
+        raw = 0x8000u | inf; // map NaN to -inf
     } else if (raw == 0x8000u) {
         raw = 0x0000u; // normalize -0.0 to +0.0
     }
     return (raw & 0x8000u) ? static_cast<uint16_t>(~raw) : static_cast<uint16_t>(raw | 0x8000u);
 }
 
+template<class T>
 __device__ __forceinline__ float ordered_to_float(uint16_t ord) {
     uint16_t raw = (ord & 0x8000u) ? static_cast<uint16_t>(ord & 0x7FFFu) : static_cast<uint16_t>(~ord);
-    return __bfloat162float(__ushort_as_bfloat16(raw));
+    if constexpr (std::is_same_v<T, __half>) return __half2float(__ushort_as_half(raw));
+    else return __bfloat162float(__ushort_as_bfloat16(raw));
 }
 
-// Sample BF16 logits in place. Only token IDs leave the device.
+// Sample BF16 or FP16 logits in place. Only token IDs leave the device.
 // - temperature <= 0: fast vectorized argmax (tie-break: lowest token id).
-// - temperature > 0: exact 2-pass 256-bin BF16 radix Top-K (inclusive ties) & Top-P + Philox RNG.
-__global__ void sample_logits_bf16_kernel(
-    const __nv_bfloat16* __restrict__ logits,
+// - temperature > 0: exact 2-pass 256-bin 16-bit radix Top-K (inclusive ties) & Top-P + Philox RNG.
+template<class T>
+__global__ void sample_logits_kernel(
+    const T* __restrict__ logits,
     const GpuSamplingParams* __restrict__ params,
     uint32_t* __restrict__ out_ids,
     int num_samples,
@@ -67,7 +75,7 @@ __global__ void sample_logits_bf16_kernel(
 ) {
     int s = blockIdx.x;
     if (s >= num_samples) return;
-    const __nv_bfloat16* row = logits + static_cast<size_t>(s) * vocab_size;
+    const T* row = logits + static_cast<size_t>(s) * vocab_size;
     const GpuSamplingParams sp = params[s];
 
     __shared__ float s_vals[256];
@@ -79,13 +87,13 @@ __global__ void sample_logits_bf16_kernel(
 
         if ((vocab_size & 7) == 0) {
             int vecs = vocab_size >> 3;
-            const Bf16x8* rv = reinterpret_cast<const Bf16x8*>(row);
+            const Pack8<T>* rv = reinterpret_cast<const Pack8<T>*>(row);
             for (int i = threadIdx.x; i < vecs; i += blockDim.x) {
-                Bf16x8 pack = rv[i];
+                Pack8<T> pack = rv[i];
                 uint32_t base = static_cast<uint32_t>(i << 3);
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    float2 f = __bfloat1622float2(pack.v[k]);
+                    float2 f = unpack2(pack.v[k]);
                     uint32_t idx0 = base + static_cast<uint32_t>(2 * k);
                     if (f.x > best_val) { best_val = f.x; best_idx = idx0; }
                     if (f.y > best_val) { best_val = f.y; best_idx = idx0 + 1u; }
@@ -93,7 +101,7 @@ __global__ void sample_logits_bf16_kernel(
             }
         } else {
             for (int i = threadIdx.x; i < vocab_size; i += blockDim.x) {
-                float v = __bfloat162float(row[i]);
+                float v = float(row[i]);
                 if (v > best_val) { best_val = v; best_idx = static_cast<uint32_t>(i); }
             }
         }
@@ -137,12 +145,12 @@ __global__ void sample_logits_bf16_kernel(
         return;
     }
 
-    // 2. Exact Top-K threshold via 2-pass 256-bin BF16 radix histogram (keeps all ties >= threshold).
+    // 2. Exact Top-K threshold via 2-pass 256-bin 16-bit radix histogram (keeps all ties >= threshold).
     if (sp.top_k > 0u && sp.top_k < static_cast<uint32_t>(vocab_size)) {
         s_hist[threadIdx.x] = 0u;
         __syncthreads();
         for (int i = threadIdx.x; i < vocab_size; i += blockDim.x) {
-            uint16_t ord = bf16_to_ordered(row[i]);
+            uint16_t ord = to_ordered(row[i]);
             atomicAdd(&s_hist[ord >> 8], 1u);
         }
         __syncthreads();
@@ -166,7 +174,7 @@ __global__ void sample_logits_bf16_kernel(
         s_hist[threadIdx.x] = 0u;
         __syncthreads();
         for (int i = threadIdx.x; i < vocab_size; i += blockDim.x) {
-            uint16_t ord = bf16_to_ordered(row[i]);
+            uint16_t ord = to_ordered(row[i]);
             if ((ord >> 8) == target_hi) {
                 atomicAdd(&s_hist[ord & 0xFFu], 1u);
             }
@@ -195,9 +203,9 @@ __global__ void sample_logits_bf16_kernel(
         s_dsum[threadIdx.x] = 0.0;
         __syncthreads();
         for (int i = threadIdx.x; i < vocab_size; i += blockDim.x) {
-            uint16_t ord = bf16_to_ordered(row[i]);
+            uint16_t ord = to_ordered(row[i]);
             if (ord >= k_thresh_ord) {
-                double w = exp((static_cast<double>(ordered_to_float(ord)) - max_logit) / temp);
+                double w = exp((static_cast<double>(ordered_to_float<T>(ord)) - max_logit) / temp);
                 if (w > 0.0) {
                     atomicAdd(&s_dsum[ord >> 8], w);
                 }
@@ -226,7 +234,7 @@ __global__ void sample_logits_bf16_kernel(
         s_hist[threadIdx.x] = 0u;
         __syncthreads();
         for (int i = threadIdx.x; i < vocab_size; i += blockDim.x) {
-            uint16_t ord = bf16_to_ordered(row[i]);
+            uint16_t ord = to_ordered(row[i]);
             if (ord >= k_thresh_ord && (ord >> 8) == p_hi) {
                 atomicAdd(&s_hist[ord & 0xFFu], 1u);
             }
@@ -241,7 +249,7 @@ __global__ void sample_logits_bf16_kernel(
                 uint32_t cnt = s_hist[lo];
                 if (cnt == 0u) continue;
                 uint16_t ord = static_cast<uint16_t>((p_hi << 8) | lo);
-                double w = exp((static_cast<double>(ordered_to_float(ord)) - max_logit) / temp);
+                double w = exp((static_cast<double>(ordered_to_float<T>(ord)) - max_logit) / temp);
                 if (w > 0.0 && cum + cnt * w >= cutoff) {
                     p_thresh = ord;
                     keep_eq = min(cnt, max(1u, static_cast<uint32_t>(ceil((cutoff - cum) / w))));
@@ -269,7 +277,7 @@ __global__ void sample_logits_bf16_kernel(
     if (keep_eq != 0xFFFFFFFFu) {
         uint32_t eq_cnt = 0u;
         for (int i = c_start; i < c_end; ++i) {
-            if (bf16_to_ordered(row[i]) == p_thresh_ord) ++eq_cnt;
+            if (to_ordered(row[i]) == p_thresh_ord) ++eq_cnt;
         }
         s_hist[threadIdx.x] = eq_cnt;
         __syncthreads();
@@ -288,7 +296,7 @@ __global__ void sample_logits_bf16_kernel(
     double chunk_mass = 0.0;
     uint32_t eq_seen = eq_offset;
     for (int i = c_start; i < c_end; ++i) {
-        uint16_t ord = bf16_to_ordered(row[i]);
+        uint16_t ord = to_ordered(row[i]);
         bool keep = false;
         if (ord > p_thresh_ord) {
             keep = true;
@@ -297,7 +305,7 @@ __global__ void sample_logits_bf16_kernel(
             ++eq_seen;
         }
         if (keep) {
-            chunk_mass += exp((static_cast<double>(ordered_to_float(ord)) - max_logit) / temp);
+            chunk_mass += exp((static_cast<double>(ordered_to_float<T>(ord)) - max_logit) / temp);
         }
     }
     s_dsum[threadIdx.x] = chunk_mass;
@@ -336,7 +344,7 @@ __global__ void sample_logits_bf16_kernel(
         uint32_t eq_idx = eq_offset;
         uint32_t picked = fallback_id;
         for (int i = c_start; i < c_end; ++i) {
-            uint16_t ord = bf16_to_ordered(row[i]);
+            uint16_t ord = to_ordered(row[i]);
             bool keep = false;
             if (ord > p_thresh_ord) {
                 keep = true;
@@ -346,7 +354,7 @@ __global__ void sample_logits_bf16_kernel(
             }
             if (keep) {
                 picked = static_cast<uint32_t>(i);
-                acc += exp((static_cast<double>(ordered_to_float(ord)) - max_logit) / temp);
+                acc += exp((static_cast<double>(ordered_to_float<T>(ord)) - max_logit) / temp);
                 if (acc > rem) break;
             }
         }

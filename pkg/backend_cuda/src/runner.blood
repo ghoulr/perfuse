@@ -3,6 +3,7 @@ namespace backend_cuda
 extern service CudaFfi {
     fn last_error(mut out_buf: [u8]) -> u64 = "perfuse_cuda_last_error"
     fn create(cfg: core.ModelConfig, mut out_handle: u64) -> i32 = "perfuse_cuda_create"
+    fn configure_exl3(handle: u64) -> i32 = "perfuse_cuda_configure_exl3"
     fn configure_vision(handle: u64, config: core.VisionConfig) -> i32 = "perfuse_cuda_configure_vision"
     fn supports_images(handle: u64) -> i32 = "perfuse_cuda_supports_images"
     fn encode_image(handle: u64, data: [u8], rows: u32, cols: u32, mut out_id: u64) -> i32 = "perfuse_cuda_encode_image"
@@ -55,17 +56,35 @@ priv fn fetch_last_error() -> str needs { CudaFfi } {
     }
 }
 
+priv fn check_quantization(raw: str, fp8: u8) fails { core.EngineError } {
+    if raw.is_empty() { return }
+    if fp8 != 0u8 {
+        fail core.EngineError.InvalidConfig { msg: "--fp8 cannot be combined with prequantized weights" }
+    }
+    try {
+        let q = std.json.Cursor.new(raw)
+        let method = q.field("quant_method")?.as_str()?
+        if method != "exl3" {
+            fail core.EngineError.InvalidConfig { msg: "unsupported quantization method: $method" }
+        }
+    } catch {
+        std.json.Bad { .. } => fail core.EngineError.InvalidConfig { msg: "invalid quantization_config" }
+        _ => ?
+    }
+}
+
 pub layer Live: core.ModelRunner needs { CudaFfi } {
     fn init_model(meta: core.ModelMeta) -> u64 fails { core.EngineError } {
-        if !meta.quantization_config.is_empty() {
-            fail core.EngineError.InvalidConfig { msg: "unsupported quantized checkpoint" }
-        }
+        check_quantization(meta.quantization_config, meta.config.use_fp8)?
         let handle = 0u64
         let rc = CudaFfi.create(meta.config, mut handle)
         if rc != 0i32 {
             fail core.EngineError.Backend { msg: fetch_last_error() }
         }
         errdefer CudaFfi.destroy(handle)
+        if !meta.quantization_config.is_empty() && CudaFfi.configure_exl3(handle) != 0i32 {
+            fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
+        }
         if meta.vision is .Some(config) {
             if CudaFfi.configure_vision(handle, config) != 0i32 {
                 fail core.EngineError.InvalidConfig { msg: fetch_last_error() }

@@ -3,6 +3,8 @@
 struct LoadedWeight {
     DeviceBuf buf;
     std::vector<int64_t> shape;
+    uint32_t dtype = 0;
+    uint32_t marker = 0;
 };
 
 struct Projection {
@@ -18,6 +20,7 @@ struct Linear {
     DeviceBuf weight;
     const __nv_bfloat16* dense = nullptr;
     Fp8Matrix fp8;
+    std::vector<exl3::Matrix> quantized;
 };
 
 struct CudaLayerWeights {

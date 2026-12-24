@@ -23,6 +23,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -222,6 +223,16 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
 struct alignas(16) Bf16x8 {
     __nv_bfloat162 v[4];
 };
+
+struct alignas(16) F16x8 { __half2 v[4]; };
+template<class T> using Pack8 = std::conditional_t<std::is_same_v<T, __half>, F16x8, Bf16x8>;
+__device__ inline float2 unpack2(__nv_bfloat162 v) { return __bfloat1622float2(v); }
+__device__ inline float2 unpack2(__half2 v) { return __half22float2(v); }
+template<class T>
+__device__ inline auto pack2(float a, float b) {
+    if constexpr (std::is_same_v<T, __half>) return __floats2half2_rn(a, b);
+    else return __floats2bfloat162_rn(a, b);
+}
 
 __global__ void embedding_lookup_kernel(
     const __nv_bfloat16* __restrict__ embed_table,
@@ -1121,17 +1132,18 @@ __global__ void fused_rope_gqa_decode_d128_kernel(
 }
 
 // General Prefill/Mixed-Batch QK-Norm + RoPE + KV-Scatter kernel.
+template<class T>
 __global__ void fused_qkv_norm_rope_cache_kernel(
-    const __nv_bfloat16* __restrict__ qkv_buf,
-    __nv_bfloat16* __restrict__ q_buf,
-    const __nv_bfloat16* __restrict__ q_norm_w,
-    const __nv_bfloat16* __restrict__ k_norm_w,
-    const __nv_bfloat16* __restrict__ cos_cache,
-    const __nv_bfloat16* __restrict__ sin_cache,
+    const T* __restrict__ qkv_buf,
+    T* __restrict__ q_buf,
+    const T* __restrict__ q_norm_w,
+    const T* __restrict__ k_norm_w,
+    const T* __restrict__ cos_cache,
+    const T* __restrict__ sin_cache,
     const uint32_t* __restrict__ positions,
     const int32_t* __restrict__ slot_mapping,
-    __nv_bfloat16* __restrict__ k_cache,
-    __nv_bfloat16* __restrict__ v_cache,
+    T* __restrict__ k_cache,
+    T* __restrict__ v_cache,
     int num_heads,
     int num_kv_heads,
     int head_dim,
@@ -1149,67 +1161,67 @@ __global__ void fused_qkv_norm_rope_cache_kernel(
     uint32_t pos = positions[t];
     ushort2 hw = image_grid ? image_grid[t] : make_ushort2(0, 0);
 
-    const __nv_bfloat16* qkv_row = qkv_buf + static_cast<size_t>(t) * qkv_stride;
-    const __nv_bfloat16* cos_row = cos_cache + static_cast<size_t>(pos) * half;
-    const __nv_bfloat16* sin_row = sin_cache + static_cast<size_t>(pos) * half;
+    const T* qkv_row = qkv_buf + static_cast<size_t>(t) * qkv_stride;
+    const T* cos_row = cos_cache + static_cast<size_t>(pos) * half;
+    const T* sin_row = sin_cache + static_cast<size_t>(pos) * half;
 
     if (h < num_heads) {
-        const __nv_bfloat16* q_src = qkv_row + h * head_dim;
-        __nv_bfloat16* q_dst = q_buf + (static_cast<size_t>(t) * num_heads + h) * head_dim;
+        const T* q_src = qkv_row + h * head_dim;
+        T* q_dst = q_buf + (static_cast<size_t>(t) * num_heads + h) * head_dim;
 
         float sum_sq = 0.0f;
         for (int j = lane; j < half; j += 32) {
-            float a = __bfloat162float(q_src[j]);
-            float b = __bfloat162float(q_src[j + half]);
+            float a = float(q_src[j]);
+            float b = float(q_src[j + half]);
             sum_sq += a * a + b * b;
         }
         sum_sq = warp_reduce_sum(sum_sq);
         float inv_rms = rsqrtf(sum_sq / static_cast<float>(head_dim) + eps);
 
         for (int j = lane; j < half; j += 32) {
-            __nv_bfloat16 a_n = __hmul(__float2bfloat16(__bfloat162float(q_src[j]) * inv_rms), q_norm_w[j]);
-            __nv_bfloat16 b_n = __hmul(__float2bfloat16(__bfloat162float(q_src[j + half]) * inv_rms), q_norm_w[j + half]);
-            float af = __bfloat162float(a_n);
-            float bf = __bfloat162float(b_n);
+            T a_n = __hmul(T(float(q_src[j]) * inv_rms), q_norm_w[j]);
+            T b_n = __hmul(T(float(q_src[j + half]) * inv_rms), q_norm_w[j + half]);
+            float af = float(a_n);
+            float bf = float(b_n);
             // Interleaved MRoPE [24,20,20]: leftover frequencies use time.
             int offset = j >= 60 ? 0 : (j % 3 == 1 ? hw.x : (j % 3 == 2 ? hw.y : 0));
-            float cf = __bfloat162float(cos_row[offset * half + j]);
-            float sf = __bfloat162float(sin_row[offset * half + j]);
-            q_dst[j] = __float2bfloat16(af * cf - bf * sf);
-            q_dst[j + half] = __float2bfloat16(bf * cf + af * sf);
+            float cf = float(cos_row[offset * half + j]);
+            float sf = float(sin_row[offset * half + j]);
+            q_dst[j] = T(af * cf - bf * sf);
+            q_dst[j + half] = T(bf * cf + af * sf);
         }
     } else {
         int kv_h = h - num_heads;
-        const __nv_bfloat16* k_src = qkv_row + q_dim + kv_h * head_dim;
-        const __nv_bfloat16* v_src = qkv_row + q_dim + kv_dim + kv_h * head_dim;
+        const T* k_src = qkv_row + q_dim + kv_h * head_dim;
+        const T* v_src = qkv_row + q_dim + kv_dim + kv_h * head_dim;
 
         int slot = slot_mapping[t];
         int phys_blk = slot / block_size;
         int blk_off = slot % block_size;
         size_t kv_base = ((static_cast<size_t>(phys_blk) * num_kv_heads + kv_h) * block_size + blk_off) * head_dim;
-        __nv_bfloat16* k_dst = k_cache + kv_base;
-        __nv_bfloat16* v_dst = v_cache + kv_base;
+        T* k_dst = k_cache + kv_base;
+        T* v_dst = v_cache + kv_base;
 
         float sum_sq = 0.0f;
         for (int j = lane; j < half; j += 32) {
-            float a = __bfloat162float(k_src[j]);
-            float b = __bfloat162float(k_src[j + half]);
+            float a = float(k_src[j]);
+            float b = float(k_src[j + half]);
             sum_sq += a * a + b * b;
         }
         sum_sq = warp_reduce_sum(sum_sq);
         float inv_rms = rsqrtf(sum_sq / static_cast<float>(head_dim) + eps);
 
         for (int j = lane; j < half; j += 32) {
-            __nv_bfloat16 a_n = __hmul(__float2bfloat16(__bfloat162float(k_src[j]) * inv_rms), k_norm_w[j]);
-            __nv_bfloat16 b_n = __hmul(__float2bfloat16(__bfloat162float(k_src[j + half]) * inv_rms), k_norm_w[j + half]);
-            float af = __bfloat162float(a_n);
-            float bf = __bfloat162float(b_n);
+            T a_n = __hmul(T(float(k_src[j]) * inv_rms), k_norm_w[j]);
+            T b_n = __hmul(T(float(k_src[j + half]) * inv_rms), k_norm_w[j + half]);
+            float af = float(a_n);
+            float bf = float(b_n);
             // Interleaved MRoPE [24,20,20]: leftover frequencies use time.
             int offset = j >= 60 ? 0 : (j % 3 == 1 ? hw.x : (j % 3 == 2 ? hw.y : 0));
-            float cf = __bfloat162float(cos_row[offset * half + j]);
-            float sf = __bfloat162float(sin_row[offset * half + j]);
-            k_dst[j] = __float2bfloat16(af * cf - bf * sf);
-            k_dst[j + half] = __float2bfloat16(bf * cf + af * sf);
+            float cf = float(cos_row[offset * half + j]);
+            float sf = float(sin_row[offset * half + j]);
+            k_dst[j] = T(af * cf - bf * sf);
+            k_dst[j + half] = T(bf * cf + af * sf);
 
             v_dst[j] = v_src[j];
             v_dst[j + half] = v_src[j + half];
@@ -1218,14 +1230,15 @@ __global__ void fused_qkv_norm_rope_cache_kernel(
 }
 
 // Prefill / Mixed-Batch Specialized PagedAttention for head_dim == 128.
+template<class T>
 __global__ void paged_attention_d128_kernel(
-    const __nv_bfloat16* __restrict__ q_buf,
-    const __nv_bfloat16* __restrict__ k_cache,
-    const __nv_bfloat16* __restrict__ v_cache,
+    const T* __restrict__ q_buf,
+    const T* __restrict__ k_cache,
+    const T* __restrict__ v_cache,
     const uint32_t* __restrict__ query_starts,
     const uint32_t* __restrict__ context_lens,
     const int32_t* __restrict__ block_tables,
-    __nv_bfloat16* __restrict__ attn_out,
+    T* __restrict__ attn_out,
     int num_seqs,
     int num_heads,
     int num_kv_heads,
@@ -1250,12 +1263,12 @@ __global__ void paged_attention_d128_kernel(
     int kv_head = head / gqa_ratio;
     constexpr float scale = 0.08838834764831845f;
 
-    const Bf16x8* q_vec = reinterpret_cast<const Bf16x8*>(q_buf + (static_cast<size_t>(t) * num_heads + head) * 128);
-    Bf16x8 q_pack = q_vec[slane];
+    const Pack8<T>* q_vec = reinterpret_cast<const Pack8<T>*>(q_buf + (static_cast<size_t>(t) * num_heads + head) * 128);
+    Pack8<T> q_pack = q_vec[slane];
     float q_reg[8];
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        float2 f = __bfloat1622float2(q_pack.v[k]);
+        float2 f = unpack2(q_pack.v[k]);
         q_reg[2 * k] = f.x * scale;
         q_reg[2 * k + 1] = f.y * scale;
     }
@@ -1272,15 +1285,15 @@ __global__ void paged_attention_d128_kernel(
         int blk_off = kv_pos % block_size;
         size_t kv_base = ((static_cast<size_t>(phys_blk) * num_kv_heads + kv_head) * block_size + blk_off) * 128;
 
-        const Bf16x8* k_vec = reinterpret_cast<const Bf16x8*>(k_cache + kv_base);
-        const Bf16x8* v_vec = reinterpret_cast<const Bf16x8*>(v_cache + kv_base);
-        Bf16x8 k_pack = k_vec[slane];
-        Bf16x8 v_pack = v_vec[slane];
+        const Pack8<T>* k_vec = reinterpret_cast<const Pack8<T>*>(k_cache + kv_base);
+        const Pack8<T>* v_vec = reinterpret_cast<const Pack8<T>*>(v_cache + kv_base);
+        Pack8<T> k_pack = k_vec[slane];
+        Pack8<T> v_pack = v_vec[slane];
 
         float dot = 0.0f;
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            float2 kf = __bfloat1622float2(k_pack.v[k]);
+            float2 kf = unpack2(k_pack.v[k]);
             dot += q_reg[2 * k] * kf.x + q_reg[2 * k + 1] * kf.y;
         }
         float score = half_warp_reduce_sum(dot, half_mask);
@@ -1293,7 +1306,7 @@ __global__ void paged_attention_d128_kernel(
 
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            float2 vf = __bfloat1622float2(v_pack.v[k]);
+            float2 vf = unpack2(v_pack.v[k]);
             acc[2 * k] = acc[2 * k] * alpha + p * vf.x;
             acc[2 * k + 1] = acc[2 * k + 1] * alpha + p * vf.y;
         }
@@ -1328,19 +1341,20 @@ __global__ void paged_attention_d128_kernel(
             g_val += s_acc[i][tid] * w;
         }
     }
-    __nv_bfloat16* out_ptr = attn_out + (static_cast<size_t>(t) * num_heads + head) * 128;
-    out_ptr[tid] = __float2bfloat16((g_l > 0.0f) ? (g_val / g_l) : 0.0f);
+    T* out_ptr = attn_out + (static_cast<size_t>(t) * num_heads + head) * 128;
+    out_ptr[tid] = T((g_l > 0.0f) ? (g_val / g_l) : 0.0f);
 }
 
 // Generic fallback PagedAttention for any head_dim != 128 (head_dim <= 512).
+template<class T>
 __global__ void paged_attention_generic_kernel(
-    const __nv_bfloat16* __restrict__ q_buf,
-    const __nv_bfloat16* __restrict__ k_cache,
-    const __nv_bfloat16* __restrict__ v_cache,
+    const T* __restrict__ q_buf,
+    const T* __restrict__ k_cache,
+    const T* __restrict__ v_cache,
     const uint32_t* __restrict__ query_starts,
     const uint32_t* __restrict__ context_lens,
     const int32_t* __restrict__ block_tables,
-    __nv_bfloat16* __restrict__ attn_out,
+    T* __restrict__ attn_out,
     int num_seqs,
     int num_heads,
     int num_kv_heads,
@@ -1364,13 +1378,13 @@ __global__ void paged_attention_generic_kernel(
     int kv_head = head / gqa_ratio;
     float scale = rsqrtf(static_cast<float>(head_dim));
 
-    const __nv_bfloat16* q_ptr = q_buf + (static_cast<size_t>(t) * num_heads + head) * head_dim;
+    const T* q_ptr = q_buf + (static_cast<size_t>(t) * num_heads + head) * head_dim;
 
     float q_reg[4];
     float acc[4];
     int elems = 0;
     for (int d = tid; d < head_dim; d += blockDim.x) {
-        q_reg[elems] = __bfloat162float(q_ptr[d]) * scale;
+        q_reg[elems] = float(q_ptr[d]) * scale;
         acc[elems] = 0.0f;
         ++elems;
     }
@@ -1389,13 +1403,13 @@ __global__ void paged_attention_generic_kernel(
         int phys_blk = seq_blocks[kv_pos / block_size];
         int blk_off = kv_pos % block_size;
         size_t kv_base = ((static_cast<size_t>(phys_blk) * num_kv_heads + kv_head) * block_size + blk_off) * head_dim;
-        const __nv_bfloat16* k_ptr = k_cache + kv_base;
-        const __nv_bfloat16* v_ptr = v_cache + kv_base;
+        const T* k_ptr = k_cache + kv_base;
+        const T* v_ptr = v_cache + kv_base;
 
         float dot = 0.0f;
         int idx = 0;
         for (int d = tid; d < head_dim; d += blockDim.x) {
-            dot += q_reg[idx++] * __bfloat162float(k_ptr[d]);
+            dot += q_reg[idx++] * float(k_ptr[d]);
         }
         dot = warp_reduce_sum(dot);
         if (lane == 0) warp_sums[wid] = dot;
@@ -1417,25 +1431,26 @@ __global__ void paged_attention_generic_kernel(
 
         idx = 0;
         for (int d = tid; d < head_dim; d += blockDim.x) {
-            acc[idx] = acc[idx] * alpha + p * __bfloat162float(v_ptr[d]);
+            acc[idx] = acc[idx] * alpha + p * float(v_ptr[d]);
             ++idx;
         }
     }
 
-    __nv_bfloat16* out_ptr = attn_out + (static_cast<size_t>(t) * num_heads + head) * head_dim;
+    T* out_ptr = attn_out + (static_cast<size_t>(t) * num_heads + head) * head_dim;
     float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
     int idx = 0;
     for (int d = tid; d < head_dim; d += blockDim.x) {
-        out_ptr[d] = __float2bfloat16(acc[idx++] * inv_l);
+        out_ptr[d] = T(acc[idx++] * inv_l);
     }
 }
 
 // Vectorized Fused SiLU * Up reading directly from fused gate_up_buf [T, 2*I] -> out [T, I].
 // Grid: (total_tokens, (work + 255) / 256) so total_tokens uses grid.x (up to 2^31 - 1).
 // When `amax_out != nullptr`, also records per-tensor absmax via 1 atomicMax/block (zero extra launch!).
+template<class T>
 __global__ void fused_gate_up_silu_kernel(
-    const __nv_bfloat16* __restrict__ gate_up,
-    __nv_bfloat16* __restrict__ out,
+    const T* __restrict__ gate_up,
+    T* __restrict__ out,
     int total_tokens,
     int inter_size,
     uint32_t* __restrict__ amax_out = nullptr
@@ -1443,30 +1458,30 @@ __global__ void fused_gate_up_silu_kernel(
     int t = blockIdx.x;
     if (t >= total_tokens) return;
 
-    const __nv_bfloat16* row_in = gate_up + static_cast<size_t>(t) * (2 * inter_size);
-    __nv_bfloat16* row_out = out + static_cast<size_t>(t) * inter_size;
+    const T* row_in = gate_up + static_cast<size_t>(t) * (2 * inter_size);
+    T* row_out = out + static_cast<size_t>(t) * inter_size;
 
     float lamax = 0.0f;
     if ((inter_size & 7) == 0) {
         int vecs = inter_size >> 3;
         int i = blockIdx.y * blockDim.x + threadIdx.x;
         if (i < vecs) {
-            const Bf16x8* g_vec = reinterpret_cast<const Bf16x8*>(row_in);
-            const Bf16x8* u_vec = reinterpret_cast<const Bf16x8*>(row_in + inter_size);
-            Bf16x8* o_vec = reinterpret_cast<Bf16x8*>(row_out);
+            const Pack8<T>* g_vec = reinterpret_cast<const Pack8<T>*>(row_in);
+            const Pack8<T>* u_vec = reinterpret_cast<const Pack8<T>*>(row_in + inter_size);
+            Pack8<T>* o_vec = reinterpret_cast<Pack8<T>*>(row_out);
 
-            Bf16x8 gp = g_vec[i];
-            Bf16x8 up = u_vec[i];
-            Bf16x8 op;
+            Pack8<T> gp = g_vec[i];
+            Pack8<T> up = u_vec[i];
+            Pack8<T> op;
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                float2 gf = __bfloat1622float2(gp.v[k]);
-                float2 uf = __bfloat1622float2(up.v[k]);
+                float2 gf = unpack2(gp.v[k]);
+                float2 uf = unpack2(up.v[k]);
                 float rx = (gf.x / (1.0f + expf(-gf.x))) * uf.x;
                 float ry = (gf.y / (1.0f + expf(-gf.y))) * uf.y;
-                op.v[k] = __floats2bfloat162_rn(rx, ry);
+                op.v[k] = pack2<T>(rx, ry);
                 if (amax_out != nullptr) {
-                    float2 rf = __bfloat1622float2(op.v[k]);
+                    float2 rf = unpack2(op.v[k]);
                     lamax = fmaxf(lamax, fmaxf(fabsf(rf.x), fabsf(rf.y)));
                 }
             }
@@ -1475,12 +1490,12 @@ __global__ void fused_gate_up_silu_kernel(
     } else {
         int d = blockIdx.y * blockDim.x + threadIdx.x;
         if (d < inter_size) {
-            float g = __bfloat162float(row_in[d]);
-            float u = __bfloat162float(row_in[inter_size + d]);
-            __nv_bfloat16 o = __float2bfloat16((g / (1.0f + expf(-g))) * u);
+            float g = float(row_in[d]);
+            float u = float(row_in[inter_size + d]);
+            T o = T((g / (1.0f + expf(-g))) * u);
             row_out[d] = o;
             if (amax_out != nullptr) {
-                lamax = fmaxf(lamax, fabsf(__bfloat162float(o)));
+                lamax = fmaxf(lamax, fabsf(float(o)));
             }
         }
     }
@@ -1961,6 +1976,7 @@ __global__ void fp8_w8a16_generic_gemm_kernel(
     }
 }
 
+#include "exl3.cuh"
 #include "linear.cuh"
 #include "vision.cuh"
 
@@ -2057,6 +2073,8 @@ struct Qwen3CudaState {
     uint64_t next_image = 1;
     std::unordered_map<uint64_t, std::unique_ptr<vision::Features>> images;
     DeviceBuf image_grid;
+    bool use_exl3 = false;
+    DeviceBuf exl_input, exl_partial;
     DeviceBuf embed_tokens;
     DeviceBuf final_norm;
     Linear lm_head;
@@ -2112,7 +2130,8 @@ struct Qwen3CudaState {
         if (stream) cudaStreamDestroy(stream);
     }
 
-    DeviceBuf take_weight(const std::string& key, std::initializer_list<int64_t> expected_shape) {
+    DeviceBuf take_weight(const std::string& key, std::initializer_list<int64_t> expected_shape,
+                          uint32_t expected_dtype = 0) {
         auto it = raw_weights.find(key);
         if (it == raw_weights.end()) {
             throw std::runtime_error("missing required weight: " + key);
@@ -2121,9 +2140,55 @@ struct Qwen3CudaState {
         if (it->second.shape != want) {
             throw std::runtime_error("unexpected shape for weight: " + key);
         }
+        if (it->second.dtype != expected_dtype) throw std::runtime_error("unexpected dtype for weight: " + key);
         DeviceBuf buf = std::move(it->second.buf);
         raw_weights.erase(it);
         return buf;
+    }
+
+    DeviceBuf take_scale(const std::string& key, int size) {
+        // Newer checkpoints store half scales, including the per-output scale.
+        // Older ones only store the signs, packed least-significant bit first.
+        if (raw_weights.count(key + "h")) return take_weight(key + "h", {size});
+        auto signs = take_weight(key, {size / 16}, 6);
+        DeviceBuf result;
+        result.ensure(size * sizeof(__half));
+        exl3::unpack_signs<<<(size+255)/256, 256, 0, stream>>>(signs.as<uint16_t>(), result.as<__half>(), size);
+        check_cuda(cudaGetLastError(), "unpack EXL3 signs");
+        return result;
+    }
+
+    exl3::Matrix load_exl3(const Projection& part, int inputs) {
+        const auto& name = part.name;
+        auto it = raw_weights.find(name + ".trellis");
+        if (it == raw_weights.end() || it->second.shape.size() != 3 ||
+            (inputs % 128) || (part.outputs % 128)) {
+            throw std::runtime_error("invalid or missing EXL3 projection: " + name);
+        }
+        int64_t words = it->second.shape[2];
+        int book = 0;
+        for (int code : {1, 2}) {
+            const char* suffix = code == 1 ? ".mcg" : ".mul1";
+            auto tag = raw_weights.find(name + suffix);
+            if (tag == raw_weights.end()) continue;
+            if (book || tag->second.dtype != 8 || !tag->second.shape.empty() ||
+                tag->second.marker != (code == 1 ? 0xcbac1fedu : 0x83dcd12du)) {
+                throw std::runtime_error("invalid EXL3 codebook marker: " + name + suffix);
+            }
+            book = code;
+            raw_weights.erase(tag);
+        }
+        if (words < 16 || words > 128 || words % 8 || (words % 16 && (book != 2 || words > 56))) {
+            throw std::runtime_error("unsupported EXL3 bitrate: " + name);
+        }
+        exl3::Matrix m;
+        m.outputs = int(part.outputs);
+        m.rate2 = int(words / 8);
+        m.codebook = book;
+        m.trellis = take_weight(name + ".trellis", {inputs/16, part.outputs/16, words}, 6);
+        m.suh = take_scale(name + ".su", inputs);
+        m.svh = take_scale(name + ".sv", m.outputs);
+        return m;
     }
 
     Linear load_linear(int64_t inputs, std::initializer_list<Projection> group,
@@ -2134,6 +2199,11 @@ struct Qwen3CudaState {
         for (const auto& part : group) outputs += part.outputs;
         if (outputs > INT_MAX) throw std::runtime_error("projection group too large");
         result.outputs = static_cast<int>(outputs);
+        if (use_exl3 && (group.size() != 1 || group.begin()->name != "lm_head" ||
+                         raw_weights.count("lm_head.trellis"))) {
+            for (const auto& part : group) result.quantized.push_back(load_exl3(part, result.inputs));
+            return result;
+        }
         if (tied) {
             result.dense = tied;
         } else if (group.size() == 1) {
@@ -2162,8 +2232,27 @@ struct Qwen3CudaState {
 
     void project(const Linear& op, int rows, const DeviceBuf& input, DeviceBuf& output,
                  bool residual = false, bool allow_gemv = true) {
+        if (!op.quantized.empty()) {
+            int offset = 0;
+            for (const auto& part : op.quantized) {
+                auto run = [&](auto* dst) {
+                    exl3::project(stream, part, rows, op.inputs, op.outputs, input.as<__half>(),
+                                  dst + offset, exl_input.as<__half>(), exl_partial.as<float>(), residual);
+                };
+                if (residual) run(output.as<float>());
+                else run(output.as<__half>());
+                offset += part.outputs;
+            }
+            check_cuda(cudaGetLastError(), "EXL3 projection");
+            return;
+        }
         auto* x = input.as<__nv_bfloat16>();
         auto* y = output.as<__nv_bfloat16>();
+        if (use_exl3) {
+            // Optional unquantized/tied FP16 output head.
+            run_cublas_gemm(rows, op.outputs, op.inputs, x, op.dense, y, false);
+            return;
+        }
         if (op.dense) {
             run_gemm(rows, op.outputs, op.inputs, x, op.dense, y, residual, allow_gemv);
         } else {
@@ -2193,9 +2282,10 @@ struct Qwen3CudaState {
             check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)), "SetTransA");
             check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b)), "SetTransB");
 
-            check_cublas(cublasLtMatrixLayoutCreate(&plan.a_desc, CUDA_R_16BF, K, N, K), "LayoutA");
-            check_cublas(cublasLtMatrixLayoutCreate(&plan.b_desc, CUDA_R_16BF, K, M, K), "LayoutB");
-            check_cublas(cublasLtMatrixLayoutCreate(&plan.c_desc, CUDA_R_16BF, N, M, N), "LayoutC");
+            auto dtype = use_exl3 ? CUDA_R_16F : CUDA_R_16BF;
+            check_cublas(cublasLtMatrixLayoutCreate(&plan.a_desc, dtype, K, N, K), "LayoutA");
+            check_cublas(cublasLtMatrixLayoutCreate(&plan.b_desc, dtype, K, M, K), "LayoutB");
+            check_cublas(cublasLtMatrixLayoutCreate(&plan.c_desc, dtype, N, M, N), "LayoutC");
 
             size_t ws = WORKSPACE_BYTES;
             check_cublas(cublasLtMatmulPreferenceCreate(&pref), "PrefCreate");
@@ -2213,7 +2303,7 @@ struct Qwen3CudaState {
             cublasLtMatmulPreferenceDestroy(pref);
             pref = nullptr;
             if (returned == 0) {
-                throw std::runtime_error("cublasLt found no heuristic algorithm for BF16 GEMM");
+                throw std::runtime_error("cublasLt found no heuristic algorithm for dense GEMM");
             }
 
             plan.algo = heurs[0].algo;
@@ -2563,7 +2653,13 @@ struct Qwen3CudaState {
         const size_t max_act_k = std::max(H, std::max(Q_DIM, I));
 
         bool moved = false;
-        moved |= hidden_buf.ensure(T_pad * H * sizeof(__nv_bfloat16));
+        if (use_exl3) {
+            // ceil(2048 / tiles) split-K writes at most one extra wave of 16x16 tiles.
+            size_t projection = std::max(T_pad * max_act_k, NS_pad * V);
+            moved |= exl_input.ensure(std::max(T_pad * max_act_k, NS_pad * H) * sizeof(__half));
+            moved |= exl_partial.ensure((projection + 2048 * 256) * sizeof(float));
+        }
+        moved |= hidden_buf.ensure(T_pad * H * (use_exl3 ? sizeof(float) : sizeof(__nv_bfloat16)));
         moved |= normed_buf.ensure(T_pad * H * sizeof(__nv_bfloat16));
         moved |= qkv_buf.ensure(T_pad * QKV_DIM * sizeof(__nv_bfloat16));
         moved |= q_buf.ensure(T_pad * Q_DIM * sizeof(__nv_bfloat16));
@@ -2896,12 +2992,13 @@ struct Qwen3CudaState {
             run_cublas_gemm(B, V, H, sample_hidden_buf.as<__nv_bfloat16>(), lm_head.dense, logits_buf.as<__nv_bfloat16>(), false);
         }
 
-        sample_logits_bf16_kernel<<<B, 256, 0, stream>>>(
+        sample_logits_kernel<<<B, 256, 0, stream>>>(
             logits_buf.as<__nv_bfloat16>(), meta.sampling, out_tokens_dev.as<uint32_t>(), B, V);
-        check_cuda(cudaGetLastError(), "sample_logits_bf16_kernel");
+        check_cuda(cudaGetLastError(), "sample_logits_kernel");
     }
 
     // Prefill, chunked prefill, and mixed batches.
+    template<class Scalar>
     void launch_general_forward(int T, int num_seqs, int max_blocks_stride, int NS,
                                 const vision::Batch& media) {
         const int H = static_cast<int>(cfg.hidden_size);
@@ -2913,72 +3010,90 @@ struct Qwen3CudaState {
 
 
         StepMetadata meta(d_meta_packed.ptr, T, NS, num_seqs);
-        embedding_lookup_kernel<<<T, 256, 0, stream>>>(
-            embed_tokens.as<__nv_bfloat16>(), meta.tokens, hidden_buf.as<__nv_bfloat16>(), T, H,
-            nullptr, 0, out_tokens_dev.as<uint32_t>());
-        check_cuda(cudaGetLastError(), "embedding_lookup_kernel");
+        constexpr bool quantized = std::is_same_v<Scalar, __half>;
+        using Residual = std::conditional_t<quantized, float, Scalar>;
+        auto* hidden = hidden_buf.as<Residual>();
+        if constexpr (quantized) {
+            exl3::embed<<<T, 256, 0, stream>>>(embed_tokens.as<Scalar>(), meta.tokens, hidden, H,
+                                               out_tokens_dev.as<uint32_t>());
+        } else {
+            embedding_lookup_kernel<<<T, 256, 0, stream>>>(embed_tokens.as<Scalar>(), meta.tokens, hidden,
+                T, H, nullptr, 0, out_tokens_dev.as<uint32_t>());
+        }
+        check_cuda(cudaGetLastError(), "embedding lookup");
 
-        media.apply(stream, hidden_buf.as<__nv_bfloat16>(), H, 0);
+        auto normalize = [&](const DeviceBuf& weight) {
+            if constexpr (quantized) {
+                exl3::normalize<<<T, 256, 0, stream>>>(hidden, weight.as<Scalar>(), normed_buf.as<Scalar>(),
+                                                       H, cfg.rms_norm_eps);
+            } else {
+                launch_rmsnorm(hidden, weight.as<Scalar>(), normed_buf.as<Scalar>(), T);
+            }
+        };
+        media.apply(stream, hidden, H, 0);
         for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
             const CudaLayerWeights& lw = layers[l];
 
-            launch_rmsnorm(hidden_buf.as<__nv_bfloat16>(), lw.input_layernorm.as<__nv_bfloat16>(), normed_buf.as<__nv_bfloat16>(), T);
+            normalize(lw.input_layernorm);
 
             project(lw.qkv, T, normed_buf, qkv_buf);
 
             dim3 qk_grid(T, NH + NKV);
             fused_qkv_norm_rope_cache_kernel<<<qk_grid, 32, 0, stream>>>(
-                qkv_buf.as<__nv_bfloat16>(), q_buf.as<__nv_bfloat16>(),
-                lw.q_norm.as<__nv_bfloat16>(), lw.k_norm.as<__nv_bfloat16>(),
-                cos_cache.as<__nv_bfloat16>(), sin_cache.as<__nv_bfloat16>(),
+                qkv_buf.as<Scalar>(), q_buf.as<Scalar>(),
+                lw.q_norm.as<Scalar>(), lw.k_norm.as<Scalar>(),
+                cos_cache.as<Scalar>(), sin_cache.as<Scalar>(),
                 meta.positions, meta.slots,
-                k_cache[l].as<__nv_bfloat16>(), v_cache[l].as<__nv_bfloat16>(),
+                k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
                 NH, NKV, D, static_cast<int>(block_size), cfg.rms_norm_eps, media.grid);
             check_cuda(cudaGetLastError(), "fused_qkv_norm_rope_cache_kernel");
 
             dim3 attn_grid(T, NH);
             if (D == 128) {
                 paged_attention_d128_kernel<<<attn_grid, 128, 0, stream>>>(
-                    q_buf.as<__nv_bfloat16>(), k_cache[l].as<__nv_bfloat16>(), v_cache[l].as<__nv_bfloat16>(),
+                    q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
                     meta.starts, meta.contexts, meta.tables,
-                    attn_out_buf.as<__nv_bfloat16>(), num_seqs, NH, NKV, static_cast<int>(block_size), max_blocks_stride);
+                    attn_out_buf.as<Scalar>(), num_seqs, NH, NKV, static_cast<int>(block_size), max_blocks_stride);
             } else {
                 paged_attention_generic_kernel<<<attn_grid, 128, 0, stream>>>(
-                    q_buf.as<__nv_bfloat16>(), k_cache[l].as<__nv_bfloat16>(), v_cache[l].as<__nv_bfloat16>(),
+                    q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
                     meta.starts, meta.contexts, meta.tables,
-                    attn_out_buf.as<__nv_bfloat16>(), num_seqs, NH, NKV, D, static_cast<int>(block_size), max_blocks_stride);
+                    attn_out_buf.as<Scalar>(), num_seqs, NH, NKV, D, static_cast<int>(block_size), max_blocks_stride);
             }
             check_cuda(cudaGetLastError(), "paged_attention_kernel");
 
             project(lw.o, T, attn_out_buf, hidden_buf, true);
 
-            launch_rmsnorm(hidden_buf.as<__nv_bfloat16>(), lw.post_attention_layernorm.as<__nv_bfloat16>(), normed_buf.as<__nv_bfloat16>(), T);
+            normalize(lw.post_attention_layernorm);
 
             project(lw.gate_up, T, normed_buf, gate_up_buf);
 
             int silu_work = ((I & 7) == 0) ? (I >> 3) : I;
             dim3 silu_grid(T, (silu_work + 255) / 256);
             fused_gate_up_silu_kernel<<<silu_grid, 256, 0, stream>>>(
-                gate_up_buf.as<__nv_bfloat16>(), mlp_act_buf.as<__nv_bfloat16>(), T, I);
+                gate_up_buf.as<Scalar>(), mlp_act_buf.as<Scalar>(), T, I);
             check_cuda(cudaGetLastError(), "fused_gate_up_silu_kernel");
 
             project(lw.down, T, mlp_act_buf, hidden_buf, true);
-            if (l < 3) media.apply(stream, hidden_buf.as<__nv_bfloat16>(), H, l + 1);
+            if (l < 3) media.apply(stream, hidden, H, l + 1);
         }
 
         if (NS <= 0) return;
 
-        gather_rmsnorm_kernel<<<NS, 256, 0, stream>>>(
-            hidden_buf.as<__nv_bfloat16>(), meta.indices,
-            final_norm.as<__nv_bfloat16>(), sample_hidden_buf.as<__nv_bfloat16>(),
-            NS, H, cfg.rms_norm_eps);
-        check_cuda(cudaGetLastError(), "gather_rmsnorm_kernel");
+        if constexpr (quantized) {
+            exl3::normalize<<<NS, 256, 0, stream>>>(hidden, final_norm.as<Scalar>(), sample_hidden_buf.as<Scalar>(),
+                                                    H, cfg.rms_norm_eps, meta.indices);
+        } else {
+            gather_rmsnorm_kernel<<<NS, 256, 0, stream>>>(hidden, meta.indices,
+                final_norm.as<Scalar>(), sample_hidden_buf.as<Scalar>(), NS, H, cfg.rms_norm_eps);
+        }
+        check_cuda(cudaGetLastError(), "gather final norm");
 
         project(lm_head, NS, sample_hidden_buf, logits_buf, false, false);
 
-        sample_logits_bf16_kernel<<<NS, 256, 0, stream>>>(
-            logits_buf.as<__nv_bfloat16>(), meta.sampling, out_tokens_dev.as<uint32_t>(), NS, V);
-        check_cuda(cudaGetLastError(), "sample_logits_bf16_kernel");
+        sample_logits_kernel<<<NS, 256, 0, stream>>>(
+            logits_buf.as<Scalar>(), meta.sampling, out_tokens_dev.as<uint32_t>(), NS, V);
+        check_cuda(cudaGetLastError(), "sample_logits_kernel");
     }
 
     void capture_decode_graph(int B, bool tune_lm_head) {
@@ -2986,7 +3101,9 @@ struct Qwen3CudaState {
         const int H = static_cast<int>(cfg.hidden_size);
         const int V = static_cast<int>(cfg.vocab_size);
 
-        if (cfg.use_fp8 == 0) {
+        if (use_exl3) {
+            if (lm_head.dense) (void)get_or_create_plan(B, V, H, false);
+        } else if (cfg.use_fp8 == 0) {
             if (tune_lm_head) {
                 (void)get_or_create_plan(B, V, H, false, sample_hidden_buf.as<__nv_bfloat16>(), lm_head.dense, logits_buf.as<__nv_bfloat16>());
             } else {
@@ -3014,7 +3131,11 @@ struct Qwen3CudaState {
         DecodeGraphEntry entry;
         check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "BeginCapture");
         try {
-            launch_decode_forward(B);
+            if (use_exl3) {
+                launch_general_forward<__half>(B, B, graph_max_blocks, B, {nullptr, 0, images});
+            } else {
+                launch_decode_forward(B);
+            }
         } catch (...) {
             cudaGraph_t discarded = nullptr;
             cudaStreamEndCapture(stream, &discarded);
@@ -3089,7 +3210,15 @@ struct Qwen3CudaState {
         embed_tokens = take_weight("model.embed_tokens.weight", {V, H});
         final_norm = take_weight("model.norm.weight", {H});
 
-        const bool tied = cfg.tie_word_embeddings && !raw_weights.count("lm_head.weight");
+        const bool packed_head = raw_weights.count("lm_head.trellis");
+        if (use_exl3 && !packed_head) {
+            for (const auto& entry : raw_weights) {
+                if (entry.first.rfind("lm_head.", 0) == 0 && entry.first != "lm_head.weight") {
+                    throw std::runtime_error("incomplete EXL3 output head: missing lm_head.trellis");
+                }
+            }
+        }
+        const bool tied = cfg.tie_word_embeddings && !raw_weights.count("lm_head.weight") && !packed_head;
         const bool fp8 = cfg.use_fp8 != 0;
         lm_head = load_linear(H, {{"lm_head", V}}, tied ? embed_tokens.as<__nv_bfloat16>() : nullptr);
         layers.resize(cfg.num_hidden_layers);
@@ -3122,13 +3251,15 @@ struct Qwen3CudaState {
         for (size_t j = 0; j < half; ++j) {
             inv_freq[j] = 1.0 / std::pow(static_cast<double>(cfg.rope_theta), static_cast<double>(2 * j) / static_cast<double>(cfg.head_dim));
         }
-        std::vector<__nv_bfloat16> host_cos(rope_elems);
-        std::vector<__nv_bfloat16> host_sin(rope_elems);
+        std::vector<uint16_t> host_cos(rope_elems), host_sin(rope_elems);
+        auto encode = [&](float x) {
+            return use_exl3 ? __half_as_ushort(__float2half(x)) : __bfloat16_as_ushort(__float2bfloat16(x));
+        };
         for (uint32_t pos = 0; pos < cfg.max_seq_len; ++pos) {
             for (size_t j = 0; j < half; ++j) {
                 float angle = static_cast<float>(static_cast<double>(pos) * inv_freq[j]);
-                host_cos[static_cast<size_t>(pos) * half + j] = __float2bfloat16(std::cos(angle));
-                host_sin[static_cast<size_t>(pos) * half + j] = __float2bfloat16(std::sin(angle));
+                host_cos[static_cast<size_t>(pos) * half + j] = encode(std::cos(angle));
+                host_sin[static_cast<size_t>(pos) * half + j] = encode(std::sin(angle));
             }
         }
         cos_cache.ensure(rope_elems * sizeof(__nv_bfloat16));
@@ -3326,7 +3457,8 @@ struct Qwen3CudaState {
         if (is_canonical_decode) {
             check_cuda(cudaGraphLaunch(decode_graphs.at(T).exec, stream), "launch decode graph");
         } else {
-            launch_general_forward(T, num_seqs, stride, NS, media);
+            if (use_exl3) launch_general_forward<__half>(T, num_seqs, stride, NS, media);
+            else launch_general_forward<__nv_bfloat16>(T, num_seqs, stride, NS, media);
         }
 
         // The next embedding reads out_tokens_dev directly. Snapshot before its sampler overwrites it.
@@ -3424,11 +3556,22 @@ int32_t perfuse_cuda_create(const PerfuseCudaModelConfig* cfg, uint64_t* out_han
     }
 }
 
+int32_t perfuse_cuda_configure_exl3(uint64_t handle) {
+    auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
+    if (!state || state->cfg.use_fp8 || state->finalized || !state->raw_weights.empty()) {
+        set_error("EXL3 requires an empty model without --fp8");
+        return -1;
+    }
+    state->use_exl3 = true;
+    return 0;
+}
+
 int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionConfig* config) {
     if (!handle || !config) { set_error("invalid vision configuration"); return -1; }
 #ifdef PERFUSE_NVJPEG
     try {
         auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
+        if (state->finalized || !state->raw_weights.empty()) throw std::runtime_error("vision must be configured before weights");
         state->encoder = std::make_unique<vision::Encoder>();
         state->encoder->cfg = *config;
     } catch (const std::exception& e) {
@@ -3469,6 +3612,7 @@ int32_t perfuse_cuda_encode_image(uint64_t handle, const uint8_t* data, size_t l
 }
 
 int32_t perfuse_cuda_image_ready(uint64_t handle, uint64_t id) {
+    if (!handle) { set_error("invalid model handle"); return -1; }
     auto& images = reinterpret_cast<Qwen3CudaState*>(handle)->images;
     auto it = images.find(id);
     if (it == images.end()) { set_error("unknown image lease"); return -1; }
@@ -3497,7 +3641,9 @@ int32_t perfuse_cuda_load_weight(
     try {
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
         std::string name(reinterpret_cast<const char*>(name_ptr), name_len);
-        if (name.rfind("model.visual.", 0) == 0 && !perfuse_cuda_supports_images(handle)) return 0;
+        const bool visual = name.rfind("model.visual.", 0) == 0;
+        if (visual && !perfuse_cuda_supports_images(handle)) return 0;
+        const bool exl = state->use_exl3 && !visual;
 
         uint64_t numel = 1;
         std::vector<int64_t> shape(shape_len);
@@ -3516,6 +3662,8 @@ int32_t perfuse_cuda_load_weight(
         size_t elem_bytes = 0;
         if (dtype_code == 0 || dtype_code == 1) elem_bytes = 2; // BF16 or F16
         else if (dtype_code == 2) elem_bytes = 4;               // F32
+        else if (exl && dtype_code == 6) elem_bytes = 2;        // packed I16
+        else if (exl && dtype_code == 8) elem_bytes = 4;        // codebook tag
         else throw std::runtime_error("unsupported weight dtype_code: " + std::to_string(dtype_code));
 
         if (numel > (UINT64_MAX / elem_bytes)) {
@@ -3526,26 +3674,33 @@ int32_t perfuse_cuda_load_weight(
             throw std::runtime_error("weight byte length mismatch for: " + name);
         }
 
-        DeviceBuf buf;
-        size_t dst_bytes = static_cast<size_t>(numel) * sizeof(__nv_bfloat16);
-        buf.ensure(dst_bytes);
-
-        if (dtype_code == 0) {
-            check_cuda(cudaMemcpy(buf.ptr, data_ptr, dst_bytes, cudaMemcpyHostToDevice), "upload bf16 weight");
-        } else if (dtype_code == 2) {
-            const float* src = reinterpret_cast<const float*>(data_ptr);
-            std::vector<__nv_bfloat16> tmp(numel);
-            for (uint64_t i = 0; i < numel; ++i) tmp[i] = __float2bfloat16(src[i]);
-            check_cuda(cudaMemcpy(buf.ptr, tmp.data(), dst_bytes, cudaMemcpyHostToDevice), "upload f32->bf16 weight");
-        } else {
-            const __half* src = reinterpret_cast<const __half*>(data_ptr);
-            std::vector<__nv_bfloat16> tmp(numel);
-            for (uint64_t i = 0; i < numel; ++i) tmp[i] = __float2bfloat16(__half2float(src[i]));
-            check_cuda(cudaMemcpy(buf.ptr, tmp.data(), dst_bytes, cudaMemcpyHostToDevice), "upload f16->bf16 weight");
-        }
-
         LoadedWeight lw;
-        lw.buf = std::move(buf);
+        if (dtype_code == 8) {
+            if (shape_len) throw std::runtime_error("expected scalar codebook marker: " + name);
+            lw.dtype = 8;
+            std::memcpy(&lw.marker, data_ptr, sizeof(lw.marker));
+        } else {
+            size_t bytes = size_t(numel) * 2;
+            lw.buf.ensure(bytes);
+            const uint32_t native_dtype = exl ? 1 : 0;
+            if (dtype_code == 6 || dtype_code == native_dtype) {
+                lw.dtype = dtype_code == 6 ? 6 : 0;
+                check_cuda(cudaMemcpy(lw.buf.ptr, data_ptr, bytes, cudaMemcpyHostToDevice), "upload weight");
+            } else {
+                auto convert = [&](auto* src, auto dst) {
+                    std::vector<decltype(dst)> tmp(numel);
+                    for (size_t i = 0; i < numel; ++i) tmp[i] = decltype(dst)(float(src[i]));
+                    check_cuda(cudaMemcpy(lw.buf.ptr, tmp.data(), bytes, cudaMemcpyHostToDevice), "upload converted weight");
+                };
+                if (exl) {
+                    if (dtype_code == 2) convert(reinterpret_cast<const float*>(data_ptr), __half{});
+                    else convert(reinterpret_cast<const __nv_bfloat16*>(data_ptr), __half{});
+                } else {
+                    if (dtype_code == 2) convert(reinterpret_cast<const float*>(data_ptr), __nv_bfloat16{});
+                    else convert(reinterpret_cast<const __half*>(data_ptr), __nv_bfloat16{});
+                }
+            }
+        }
         lw.shape = std::move(shape);
         if (!state->raw_weights.emplace(name, std::move(lw)).second) {
             throw std::runtime_error("duplicate weight: " + name);
