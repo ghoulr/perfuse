@@ -250,6 +250,32 @@ priv fn media_ready(mut s: SeqState, model: core.LoadedModel, end: u64) -> bool 
     }
 }
 
+priv fn decoding(s: SeqState) -> bool {
+    s.sample_slot >= 0i32 || (s.generated_count > 0u32 && s.num_computed.to_u64() + 1u64 == s.all_tokens.len())
+}
+
+priv fn can_advance(s: SeqState, capacity: u64) -> bool {
+    s.num_computed.to_u64() < capacity && (s.sample_slot < 0i32 || s.generated_count + 1u32 < s.max_new_tokens) &&
+        !is_cancelled(s.cancel)
+}
+
+/// Share one prefill allowance across the batch. Reserve one token per
+/// decoder and room for a short text prompt at the front of the queue.
+priv fn prefill_budget(running: Vec<SeqState>, waiting: Vec<SeqState>, capacity: u64, cfg: EngineConfig) -> u64 {
+    let available = cfg.max_num_batched_tokens.to_u64()
+    for i in 0u64..running.len() {
+        // The oldest prefill must advance even if a younger decoder keeps
+        // losing its last KV block and has to recompute.
+        if available <= 1u64 { return available }
+        if decoding(running[i]) && can_advance(running[i], capacity) { available -= 1u64 }
+    }
+    if running.len() < cfg.max_num_seqs.to_u64() && !waiting.is_empty() && waiting[0].images.is_empty() {
+        let prompt = waiting[0].all_tokens.len()
+        if prompt <= available / 2u64 { available -= prompt }
+    }
+    available
+}
+
 /// The new step may read one token still on the device. Never preempt a
 /// sequence until its previous sample is available for recomputation.
 priv fn schedule_running(
@@ -260,22 +286,29 @@ priv fn schedule_running(
     mut budget: u64,
     capacity: u64,
     in_flight: bool,
+    cfg: EngineConfig,
 ) needs { core.ModelRunner } {
     let victims = Vec.new_linear<SeqState>()
+    let prefill = prefill_budget(running, waiting, capacity, cfg)
     let i = 0u64
     while i < running.len() && budget > 0u64 {
         let start = running[i].num_computed.to_u64()
-        let relay = running[i].sample_slot >= 0i32
-        if is_cancelled(running[i].cancel) || start >= capacity ||
-            (relay && running[i].generated_count + 1u32 >= running[i].max_new_tokens) {
+        if !can_advance(running[i], capacity) {
             i += 1u64
             continue
         }
-        let pending = if relay { 1u64 } else { running[i].all_tokens.len() - start }
-        let take = std.num.min(pending, budget)
+        let decode = decoding(running[i])
+        let take = if decode { 1u64 } else {
+            std.num.min(running[i].all_tokens.len() - start, std.num.min(budget, prefill))
+        }
+        if take == 0u64 {
+            i += 1u64
+            continue
+        }
         if alloc_blocks_for_seq(mut running[i], start + take, mut alloc) {
             if media_ready(mut running[i], model, start + take) {
                 running[i].step_tokens = take.to_u32()
+                if !decode { prefill -= take }
                 budget -= take
             }
             i += 1u64
@@ -464,7 +497,7 @@ priv fn step_once(
         alloc.total_blocks.to_u64() * alloc.block_size.to_u64())
     filter_cancelled(mut waiting, mut alloc, model)
     let budget = cfg.max_num_batched_tokens.to_u64()
-    schedule_running(mut running, mut waiting, mut alloc, model, mut budget, capacity, pending.is_some())
+    schedule_running(mut running, mut waiting, mut alloc, model, mut budget, capacity, pending.is_some(), cfg)
     let sent = admit_waiting(mut waiting, mut running, mut alloc, model, mut budget, capacity, cfg.max_num_seqs.to_u64())
     build_batch(mut running, alloc.block_size, mut batch)
 

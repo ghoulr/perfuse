@@ -8,18 +8,25 @@ priv struct MockState {
     relayed: u32 = 0u32
     fail_collect: bool = false
     active_images: u32 = 0u32
+    media_full: bool = false
+    media_ready: bool = false
 }
 
 priv layer MockBatchRunner(st: std.sync.Shared<std.sync.Mutex<MockState>>): core.ModelRunner {
     fn init_model(_meta: core.ModelMeta) -> u64 fails { core.EngineError } { 1u64 }
     fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
     fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
+    fn can_encode_image(_h: u64) -> bool fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { s => !s.media_full })
+    }
     fn encode_image(_h: u64, image: core.Image) -> u64 fails { core.EngineError } {
         if image.bytes.is_empty() { fail core.EngineError.Backend { msg: "invalid test image" } }
         std.sync.Shared.with_mutex(st, { mut s => s.active_images += 1u32 })
         9u64
     }
-    fn image_ready(_h: u64, _id: u64) -> bool fails { core.EngineError } { false }
+    fn image_ready(_h: u64, _id: u64) -> bool fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { s => s.media_ready })
+    }
     fn release_image(_h: u64, id: u64) {
         assert id == 9u64
         std.sync.Shared.with_mutex(st, { mut s => s.active_images -= 1u32 })
@@ -377,4 +384,80 @@ test "pending media does not block a text sibling and cancellation returns its l
         }
         assert std.sync.Shared.with_mutex(st, { s => s.active_images == 0u32 })
     }
+}
+
+priv fn check_media_progress(budget: u32, arrival: u32) fails { core.EngineError } {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false], media_full: true })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st) } {
+        let tiny = budget == 1u32
+        let blocks = if tiny { 2u32 } else { 20u32 }
+        let model = test_model(blocks, 1u32, blocks)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(blocks, 1u32)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let seq = 1u64
+        let vl = std.sync.Channel.new<TokenEvent>(8u64)
+        let text = std.sync.Channel.new<TokenEvent>(8u64)
+        let width = if tiny { 2u32 } else { 6u32 }
+        let requests = if tiny { 1u32 } else { 2u32 }
+        for _ in 0u32..requests {
+            let images: Vec<core.Image> = [core.Image { bytes: [1u8], rows: 1u32, cols: width }]
+            let ids: Vec<u32> = []
+            for _ in 0u32..width { ids.push(3u32) }
+            enqueue(EngineRequest.new(move ids, 1u32, core.SamplingParams.greedy(),
+                std.sync.Shared.new_atomic<bool>(false), vl.sink(), move images), mut waiting, mut seq)
+        }
+        let cfg = EngineConfig { max_num_batched_tokens: budget }
+        let last = std.sync.Channel.new<TokenEvent>(2u64)
+        defer std.sync.Channel.release(move last)
+        for tick in 0u32..16u32 {
+            if tick + 1u32 == arrival {
+                // Its only sample is in flight when the next prompt arrives.
+                enqueue(EngineRequest.new([7u32], 1u32, core.SamplingParams.greedy(),
+                    std.sync.Shared.new_atomic<bool>(false), last.sink()), mut waiting, mut seq)
+            }
+            if tick == arrival {
+                let prompt: Vec<u32> = if arrival > 0u32 { [29u32, 30u32] } else { [30u32] }
+                enqueue(EngineRequest.new(move prompt, 5u32, core.SamplingParams.greedy(),
+                    std.sync.Shared.new_atomic<bool>(false), text.sink()), mut waiting, mut seq)
+            }
+            if tick == 1u32 { std.sync.Shared.with_mutex(st, { mut s => s.media_full = false }) }
+            if tick == 2u32 { std.sync.Shared.with_mutex(st, { mut s => s.media_ready = true }) }
+            let _ = step_once(model, mut alloc, cfg, mut waiting, mut running, mut batch, mut out, mut pending)
+            assert batch.token_ids.len() <= budget.to_u64()
+            if tick == 0u32 { assert std.sync.Shared.with_mutex(st, { s => s.active_images == 0u32 }) }
+            if tick == 1u32 { assert std.sync.Shared.with_mutex(st, { s => s.active_images == requests }) }
+            if !tiny && tick > arrival && tick <= arrival + 5u32 {
+                match text.try_recv() {
+                    .Ok(.Token { id }) => assert id == 30u32 + tick - arrival
+                    _ => assert false
+                }
+            }
+        }
+        let (rest, finish) = collect_events(move text)
+        assert finish == .Some(core.FinishReason.Length)
+        if tiny { assert rest.len() == 2u64 && rest[0] == 31u32 && rest[1] == 32u32 }
+        for _ in 0u32..requests {
+            assert vl.try_recv() is .Ok(.Token { id: 4u32 })
+            assert vl.try_recv() is .Ok(.Done { reason: .Length, .. })
+        }
+        std.sync.Channel.release(move vl)
+        assert std.sync.Shared.with_mutex(st, { s => s.active_images == 0u32 && (tiny || s.relayed == 4u32) })
+        assert pending.is_none() && waiting.is_empty() && running.is_empty() && alloc.num_free() == blocks.to_u64()
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+}
+
+test "media backpressure and chunked prefill preserve each text decode" {
+    check_media_progress(2u32, 0u32)?
+    check_media_progress(4u32, 3u32)?
+    // With only two slots, the younger decoder must yield and recompute.
+    check_media_progress(1u32, 0u32)?
 }
