@@ -2847,7 +2847,7 @@ struct Engine {
     DeviceBuf moe_partial_g;    // [splits * MOE_CHUNK_M * I] float
     DeviceBuf moe_partial_u;    // [splits * MOE_CHUNK_M * I] float
     DeviceBuf moe_act;          // [MOE_CHUNK_M, I] fp16
-    DeviceBuf moe_down_out;     // [max(MOE_CHUNK_M, grouped rows), H] float
+    DeviceBuf moe_down_out;     // Full-width small chunks or one grouped output slice.
     MoeGroupedScratch moe_grouped;
     MoeSmallScratch moe_small;
     DeviceBuf sh_gate_buf;      // [T, sh_I] fp16
@@ -3348,7 +3348,7 @@ struct Engine {
         moved |= moe_act.ensure(chunk_m * MOE_I * sizeof(fp16));
         // Restore expert results in router order so atomic scheduling cannot perturb greedy decoding.
         const size_t grouped_t = moe_grouped_chunk_tokens(T, K, MOE_I, st.exl_scratch.partial.bytes);
-        moved |= moe_down_out.ensure(std::max(chunk_m, grouped_t * K) * H * sizeof(float));
+        moved |= moe_down_out.ensure(std::max(chunk_m * H * sizeof(float), moe_grouped_down_bytes(grouped_t * K, H)));
         // Preallocate bounded bucketing metadata (~145 KiB for E=256, K=8) once to avoid
         // reallocations and decode-graph invalidation as T grows across steps.
         moved |= moe_grouped.ensure(cfg.num_experts, static_cast<size_t>(MOE_GROUPED_MAX_CHUNK_TOKENS) * K);
@@ -3966,19 +3966,18 @@ struct Engine {
                 launch_moe_grouped_gate_up(
                     st.stream, sublayer_in.as<fp16>(), moe_grouped,
                     ly.exp_gate_ptrs, ly.exp_up_ptrs, ly.exp_down_ptrs,
-                    x_rot_down, max_tiles, H, MOE_I, K, t0);
-
-                launch_moe_grouped_down(
+                    x_rot_down, max_tiles, H, MOE_I, K, t0, cm, E);
+                launch_moe_grouped_down_reduce(
                     st.stream, x_rot_down, moe_grouped, ly.exp_down_ptrs,
-                    moe_down_out.as<float>(), max_tiles, MOE_I, H);
+                    moe_down_out.as<float>(), moe_topk_w.as<float>(), sublayer_out.as<float>(),
+                    max_tiles, ct, t0, K, MOE_I, H);
             } else {
                 run_moe_ungrouped(st, ly, cm, m_off, H, MOE_I, K);
+                size_t red_n = static_cast<size_t>(ct) * H;
+                moe_weighted_reduce_kernel<<<(red_n + 255) / 256, 256, 0, st.stream>>>(
+                    moe_down_out.as<float>(), moe_topk_w.as<float>(), sublayer_out.as<float>(), ct, t0, K, H);
+                check_cuda(cudaGetLastError(), "moe_weighted_reduce_kernel");
             }
-
-            size_t red_n = static_cast<size_t>(ct) * H;
-            moe_weighted_reduce_kernel<<<(red_n + 255) / 256, 256, 0, st.stream>>>(
-                moe_down_out.as<float>(), moe_topk_w.as<float>(), sublayer_out.as<float>(), ct, t0, K, H);
-            check_cuda(cudaGetLastError(), "moe_weighted_reduce_kernel");
             t0 += ct;
         }
     }
