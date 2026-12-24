@@ -3143,7 +3143,9 @@ struct Engine {
         if (uses_d256_gqa8()) {
             attn_partials_d256.ensure(MAX_ATTN_PARTIALS * sizeof(Partial256));
             bool tc_ok = false;
-            check_cuda(qwen4_attn::query_tc_prefill_supported(tc_ok), "query qwen4 TC prefill support");
+            const auto query = use_int4_kv ? qwen4_attn::query_tc_prefill_supported<true>
+                                           : qwen4_attn::query_tc_prefill_supported<false>;
+            check_cuda(query(tc_ok), "query qwen4 TC prefill support");
             const uint64_t kv_slots = static_cast<uint64_t>(num_kv_blocks) * NKV * block_size;
             attn_tc_prefill_ok = tc_ok && kv_slots <= static_cast<uint64_t>(INT_MAX);
         }
@@ -3734,10 +3736,22 @@ struct Engine {
             const int partitions = attn_d256_partitions(pass == AttentionPass::Verify ? 1 : T, num_groups);
             const bool split = partitions > 1;
             // Keep short prompts on the same reduction as small prefill chunks.
-            const bool use_tc_prefill = !use_int4_kv && pass == AttentionPass::Target && attn_tc_prefill_ok && !split &&
+            const bool use_tc_prefill = pass == AttentionPass::Target && attn_tc_prefill_ok && !split &&
                 max_q_len >= 128 && num_seqs > 0 &&
                 static_cast<size_t>(T) + static_cast<size_t>(num_seqs) * 3 <= static_cast<size_t>(INT_MAX) * 4;
-            if (use_int4_kv) {
+            if (use_tc_prefill) {
+                const auto launch = use_int4_kv ? qwen4_attn::launch_d256_gqa8_prefill<true>
+                                                : qwen4_attn::launch_d256_gqa8_prefill<false>;
+                check_cuda(launch(
+                    st.stream,
+                    st.q_buf.template as<fp16>(), layer_k_cache, layer_v_cache,
+                    meta.starts, meta.contexts, meta.tables,
+                    qsa_sel_blocks.as<int32_t>(), qsa_sel_counts.as<int32_t>(),
+                    st.attn_out_buf.template as<fp16>(),
+                    T, num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
+                    static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk, use_qsa_sparse),
+                    "qwen4_prefill_d256_gqa8");
+            } else if (use_int4_kv) {
                 auto attention = use_qsa_sparse
                     ? (split ? qwen4_kv::paged_attention_d256_gqa8_int4_kernel<true, true>
                              : qwen4_kv::paged_attention_d256_gqa8_int4_kernel<true, false>)
@@ -3751,16 +3765,6 @@ struct Engine {
                     num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
                     static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk);
                 check_cuda(cudaGetLastError(), "qwen4_kv::paged_attention_d256_gqa8_int4_kernel");
-            } else if (use_tc_prefill) {
-                check_cuda(qwen4_attn::launch_d256_gqa8_prefill(
-                    st.stream,
-                    st.q_buf.template as<fp16>(), k_fp16, v_fp16,
-                    meta.starts, meta.contexts, meta.tables,
-                    qsa_sel_blocks.as<int32_t>(), qsa_sel_counts.as<int32_t>(),
-                    st.attn_out_buf.template as<fp16>(),
-                    T, num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
-                    static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk, use_qsa_sparse),
-                    "qwen4_prefill_d256_gqa8");
             } else {
                 auto attention = use_qsa_sparse
                     ? (split ? qwen4_paged_attention_d256_gqa8_kernel<true, true> : qwen4_paged_attention_d256_gqa8_kernel<true, false>)

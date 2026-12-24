@@ -8,6 +8,7 @@ Build and run from repository root:
 */
 
 #include "perfuse_cuda_ops.h"
+#include "qwen4_attn.cuh"
 #include "qwen4_kv.cuh"
 
 #include <cuda_fp16.h>
@@ -404,7 +405,8 @@ void run_attention_case(
     int partitions,
     bool use_generic,
     bool test_graph_replay,
-    uint32_t seed
+    uint32_t seed,
+    bool use_tc = false
 ) {
     const int num_seqs = static_cast<int>(context_lens.size());
     const int T = static_cast<int>(query_starts.back());
@@ -483,11 +485,18 @@ void run_attention_case(
         d_partials.alloc(static_cast<size_t>(T) * NH * partitions * sizeof(Partial256));
     }
 
+    check_cuda(cudaStreamSynchronize(nullptr), "finish attention fixture uploads");
     cudaStream_t stream = nullptr;
     check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream");
 
     auto launch = [&]() {
-        if (use_generic) {
+        if (use_tc) {
+            check_cuda(qwen4_attn::launch_d256_gqa8_prefill<true>(
+                stream, d_q.as<fp16>(), d_kc.ptr, d_vc.ptr,
+                d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
+                d_sb.as<int32_t>(), d_sc.as<int32_t>(), d_out.as<fp16>(),
+                T, num_seqs, NH, NKV, block_size, max_blocks_per_seq, cr, block_topk, sparse), name);
+        } else if (use_generic) {
             auto kern = sparse
                 ? qwen4_kv::paged_attention_d256_generic_int4_kernel<true>
                 : qwen4_kv::paged_attention_d256_generic_int4_kernel<false>;
@@ -643,6 +652,14 @@ void test_attention_matrix() {
                            16, 2, 16, {0, 1}, {2403}, bt, num_blocks, num_blocks, true, 64, false, true, 107);
         run_attention_case("Test 2h: QSA sparse mixed prefill crossing 2051..2060 non-split",
                            16, 2, 16, {0, 16}, {2060}, bt, num_blocks, num_blocks, true, 1, false, false, 108);
+        bool tc = false;
+        check_cuda(qwen4_attn::query_tc_prefill_supported<true>(tc), "query INT4 prefill support");
+        if (tc) {
+            run_attention_case("INT4 TC dense prefill with a decoding sequence",
+                               8, 1, 16, {0, 131, 132}, {154, 58}, bt, 80, num_blocks, false, 1, false, false, 111, true);
+            run_attention_case("INT4 TC sparse union crossing 2051 with a partial tile",
+                               8, 1, 16, {0, 131}, {2119}, bt, num_blocks, num_blocks, true, 1, false, true, 112, true);
+        }
     }
     // 4. Generic D256 kernel (GQA=2, not multiple of 8) dense & sparse
     {

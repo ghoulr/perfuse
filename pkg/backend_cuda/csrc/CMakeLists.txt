@@ -86,7 +86,8 @@ add_custom_command(
     COMMAND "${CLANGXX_BIN}" ${CUDA_FLAGS} -Wall -Wextra -x cuda "${QWEN4_KV_TEST}"
         -x none ${CUDA_RUNTIME} "${OUT_SO}" "-Wl,-rpath,${CMAKE_CURRENT_BINARY_DIR}"
         -o "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_qwen4_kv"
-    DEPENDS "${QWEN4_KV_TEST}" "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_kv.cuh" "${OUT_SO}"
+    DEPENDS "${QWEN4_KV_TEST}" "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_kv.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_attn.cuh" "${OUT_SO}"
     VERBATIM
 )
 add_custom_target(check_qwen4_kv DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_qwen4_kv")
