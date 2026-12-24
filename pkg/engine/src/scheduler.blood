@@ -58,7 +58,8 @@ pub struct EngineConfig {
     pub prefix_caching: bool = true
     pub max_num_seqs: u32 = PARALLEL_DEFAULT_SEQS
     pub max_num_batched_tokens: u32 = 512u32
-    pub mtp_draft_steps: u32 = DEFAULT_MTP_DRAFTS
+    /// Upper bound on speculative tokens per Solo round. Zero disables drafting.
+    pub mtp_draft_steps: u32 = MAX_MTP_DRAFTS
 }
 
 priv linear struct SeqState {
@@ -74,6 +75,7 @@ priv linear struct SeqState {
     sample_slot: i32 = -1i32
     next_slot: i32 = -1i32
     generated_count: u32
+    mtp_balance: i32 = 0i32
     max_new_tokens: u32
     sampling: core.SamplingParams
     blocks: Vec<kv.BlockLease>

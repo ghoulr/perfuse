@@ -39,7 +39,9 @@ build/perfuse-server --model "$MODEL" --port 8000
 build/perfuse-server --model "$MODEL" --mode solo --draft-model mtp --port 8000
 ```
 
-单路且无人排队时，GPU 每轮最多提议 3 个 token，由主模型批量验证。服务仅发送已确认的结果，遇到停止条件会截断。采样、双路或预算不足时自动走普通解码。候选接受率因文本而异。省略 `--draft-model mtp` 即关闭，CLI 和 Parallel 模式不接受该选项。
+单路且无人排队时，Solo 从每轮 3 个候选 token 开始，根据近期的验收情况在 2～4 个之间调整。剩余预算还会限制候选数。CUDA 12.8 及以上版本先在最近 32K 个 token 中查找与当前末尾完全相同的 24 个 token，命中时尝试沿用其后文，否则由 MTP 层提议。两种提案都由主模型逐个核对，服务只发送已确认的结果。
+
+采样、双路或预算不足时自动走普通解码。省略 `--draft-model mtp` 即关闭投机解码，CLI 和 Parallel 模式不接受该选项。
 
 ### 请求示例
 
