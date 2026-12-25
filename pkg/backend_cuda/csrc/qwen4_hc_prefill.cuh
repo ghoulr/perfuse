@@ -17,10 +17,15 @@ static constexpr int H = 2048;
 static constexpr int HC_H = HC * H;
 static constexpr int FUSED_UP_RANK = 256;
 static constexpr int FUSED_UP_MIN_ROWS = 512;
-// Bias up to 1024 tokens (32 MiB of FP32 streams) toward L2::evict_last so
-// streams stay preferred in L2 across down/up and between sublayers without
-// crowding normed_f16 (32 MiB at T=2048) out of the 72 MiB L2.
+// Bias up to 1024 tokens (32 MiB of FP32 streams) toward L2::evict_last in
+// apply+norm while streaming unpinned rows with L2::evict_first so normed_f16
+// (32 MiB at T=2048) stays hot for down GEMM inside the 72 MiB L2.
 static constexpr int L2_PIN_ROWS = 1024;
+static constexpr int FUSED_UP_BM = 128;
+static constexpr int FUSED_UP_BN = 64;
+static constexpr int FUSED_UP_STAGES = 2;
+static constexpr size_t FUSED_UP_SMEM_BYTES =
+    static_cast<size_t>(FUSED_UP_STAGES) * 2 * (FUSED_UP_BM + FUSED_UP_BN) * 32 * sizeof(fp16);
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
     #pragma unroll
@@ -97,6 +102,10 @@ __device__ __forceinline__ void st_l2hint_u4(uint4* p, uint4 v, uint64_t hint) {
     asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1, %2, %3, %4}, %5;"
                  :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(hint) : "memory");
 }
+
+__device__ __forceinline__ void prefetch_l1(const void* p) {
+    asm volatile("prefetch.global.L1 [%0];" :: "l"(p));
+}
 #else
 __device__ __forceinline__ uint64_t l2_policy_evict_first() { return 0; }
 __device__ __forceinline__ uint64_t l2_policy_evict_normal() { return 0; }
@@ -109,6 +118,7 @@ __device__ __forceinline__ float2 ld_l2hint_f2(const float2* p, uint64_t) { retu
 __device__ __forceinline__ uint2 ld_cs_u2(const uint2* p) { return *p; }
 __device__ __forceinline__ void st_l2hint_u2(uint2* p, uint2 v, uint64_t) { *p = v; }
 __device__ __forceinline__ void st_l2hint_u4(uint4* p, uint4 v, uint64_t) { *p = v; }
+__device__ __forceinline__ void prefetch_l1(const void*) {}
 #endif
 
 inline bool is_aligned16(const void* p) {
@@ -132,7 +142,8 @@ inline bool can_use(
 // Fused residual apply (optional) + grouped RMSNorm + post-injection gate (optional)
 // for HC=4, H=2048. Preserves the exact 256-thread summation order and rounding of
 // gr_apply_vec4_kernel + gr_norm_kernel + gr_inject_kernel while reducing barriers
-// across all 4 streams (3 total vs 9) and biasing up to L2_PIN_ROWS of streams toward L2.
+// across all 4 streams (3 total vs 9), indexing rows in reverse to favor MRU prev_y
+// reuse and help keep pinned streams and normed_f16 warm in L2 for down GEMM and fused up.
 template<bool APPLY, bool INJECT>
 __global__ __launch_bounds__(256, 4)
 void gr_apply_norm_inject_hc4_h2048_kernel(
@@ -144,13 +155,14 @@ void gr_apply_norm_inject_hc4_h2048_kernel(
     float* __restrict__ inv_rms_out,       // [T, 4]
     fp16* __restrict__ normed_f16,         // [T, 8192]
     float* __restrict__ post,              // [T, 4] (read when APPLY, write when INJECT)
+    int rows,
     float eps
 ) {
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int wid = tid >> 5;
-    const int t = blockIdx.x;
-    const uint64_t s_hint = (t < L2_PIN_ROWS) ? l2_policy_evict_last() : l2_policy_evict_normal();
+    const int t = rows - 1 - static_cast<int>(blockIdx.x);
+    const uint64_t s_hint = (t < L2_PIN_ROWS) ? l2_policy_evict_last() : l2_policy_evict_first();
 
     float v[HC][8];
     __shared__ float smem[HC][8];
@@ -163,19 +175,28 @@ void gr_apply_norm_inject_hc4_h2048_kernel(
         for (int k = 0; k < 8; ++k) {
             yv[k] = ld_cs_f32(yp + k * 256 + tid);
         }
+        float pa[HC];
         const float* pp = post + static_cast<size_t>(t) * HC;
         #pragma unroll
+        for (int h_in = 0; h_in < HC; ++h_in) pa[h_in] = pp[h_in];
+        #pragma unroll
         for (int h_in = 0; h_in < HC; ++h_in) {
-            const float p = pp[h_in];
+            const float* sp = mut_streams + (static_cast<size_t>(t) * HC + h_in) * H;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) v[h_in][k] = ld_l2hint_f32(sp + k * 256 + tid, s_hint);
+        }
+        #pragma unroll
+        for (int h_in = 0; h_in < HC; ++h_in) {
+            const float p = pa[h_in];
             float* sp = mut_streams + (static_cast<size_t>(t) * HC + h_in) * H;
             float sq = 0.0f;
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
                 const int d = k * 256 + tid;
-                const float x = fmaf(p, yv[k], ld_l2hint_f32(sp + d, s_hint));
-                st_l2hint_f32(sp + d, x, s_hint);
+                const float x = fmaf(p, yv[k], v[h_in][k]);
                 v[h_in][k] = x;
                 sq = __fmaf_rn(x, x, sq);
+                st_l2hint_f32(sp + d, x, s_hint);
             }
             sq = warp_reduce_sum(sq);
             if (lane == 0) smem[h_in][wid] = sq;
@@ -367,18 +388,19 @@ inline cudaError_t launch_apply_norm_inject(
     int rows,
     float eps
 ) {
+    if (rows <= 0) return cudaSuccess;
     if (do_apply && do_inject) {
         gr_apply_norm_inject_hc4_h2048_kernel<true, true><<<rows, 256, 0, stream>>>(
-            mut_streams, nullptr, prev_y, norm_w, inject_w, inv_rms_out, normed_f16, post, eps);
+            mut_streams, nullptr, prev_y, norm_w, inject_w, inv_rms_out, normed_f16, post, rows, eps);
     } else if (do_apply && !do_inject) {
         gr_apply_norm_inject_hc4_h2048_kernel<true, false><<<rows, 256, 0, stream>>>(
-            mut_streams, nullptr, prev_y, norm_w, nullptr, inv_rms_out, normed_f16, post, eps);
+            mut_streams, nullptr, prev_y, norm_w, nullptr, inv_rms_out, normed_f16, post, rows, eps);
     } else if (!do_apply && do_inject) {
         gr_apply_norm_inject_hc4_h2048_kernel<false, true><<<rows, 256, 0, stream>>>(
-            nullptr, in_streams, nullptr, norm_w, inject_w, inv_rms_out, normed_f16, post, eps);
+            nullptr, in_streams, nullptr, norm_w, inject_w, inv_rms_out, normed_f16, post, rows, eps);
     } else {
         gr_apply_norm_inject_hc4_h2048_kernel<false, false><<<rows, 256, 0, stream>>>(
-            nullptr, in_streams, nullptr, norm_w, nullptr, inv_rms_out, normed_f16, nullptr, eps);
+            nullptr, in_streams, nullptr, norm_w, nullptr, inv_rms_out, normed_f16, nullptr, rows, eps);
     }
     return cudaGetLastError();
 }
@@ -424,13 +446,13 @@ void gr_fused_up_collapse_hc4_h2048_r256_kernel(
     int rows
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int BM = 128;
-    constexpr int BN = 64;
+    constexpr int BM = FUSED_UP_BM;
+    constexpr int BN = FUSED_UP_BN;
     constexpr int RANK = FUSED_UP_RANK;
-    constexpr int KSTEP = 32;
-    constexpr int STAGES = 3;
-    constexpr int A_STAGE_ELEMS = BM * KSTEP;
-    constexpr int B_STAGE_ELEMS = BN * KSTEP;
+    constexpr int KSTEP = 64;
+    constexpr int STAGES = FUSED_UP_STAGES;
+    constexpr int A_HALF_ELEMS = BM * 32;
+    constexpr int B_HALF_ELEMS = BN * 32;
 
     const int t0 = static_cast<int>(blockIdx.x) * BM;
     const int d0 = static_cast<int>(blockIdx.y) * BN;
@@ -438,15 +460,16 @@ void gr_fused_up_collapse_hc4_h2048_r256_kernel(
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
-    const int wm = wid >> 1; // 0..3 -> 32 rows per warp
-    const int wn = wid & 1;  // 0..1 -> 32 cols per warp
+    const int wm = wid >> 1;
+    const int wn = wid & 1;
 
-    __shared__ alignas(16) fp16 s_a[STAGES * A_STAGE_ELEMS]; // 24 KiB (reused as 16 KiB output staging)
-    __shared__ alignas(16) fp16 s_b[STAGES * B_STAGE_ELEMS]; // 12 KiB (total 36 KiB)
+    extern __shared__ uint4 dyn_smem_u4[];
+    fp16* s_a = reinterpret_cast<fp16*>(dyn_smem_u4);
+    fp16* s_b = s_a + STAGES * 2 * A_HALF_ELEMS;
 
     const int group = lane >> 2;
     const int tg = lane & 3;
-    const uint64_t p_last = l2_policy_evict_last();
+    const uint64_t p_pin = (rows <= L2_PIN_ROWS) ? l2_policy_evict_last() : l2_policy_evict_normal();
     const uint64_t p_first = l2_policy_evict_first();
 
     float acc[2][4][4] = {};
@@ -467,66 +490,71 @@ void gr_fused_up_collapse_hc4_h2048_r256_kernel(
     const fp16* b_base = up_w + static_cast<size_t>(d0 + b_r) * RANK + b_c8 * 8;
 
     auto issue_step = [&](int step, int stg) {
-        const int sh = step >> 3;
-        const int sk = (step & 7) * KSTEP;
-        fp16* da = s_a + stg * A_STAGE_ELEMS;
-        fp16* db = s_b + stg * B_STAGE_ELEMS;
-        cp_async_cg_16(da + a_swz0, a_ptr0 + sk);
-        cp_async_cg_16(da + a_swz1, a_ptr1 + sk);
-        cp_async_cg_16(db + b_swz, b_base + static_cast<size_t>(sh) * H * RANK + sk);
+        const int sh = step >> 2;
+        const int sk = (step & 3) * KSTEP;
+        fp16* da0 = s_a + (stg * 2 + 0) * A_HALF_ELEMS;
+        fp16* da1 = s_a + (stg * 2 + 1) * A_HALF_ELEMS;
+        fp16* db0 = s_b + (stg * 2 + 0) * B_HALF_ELEMS;
+        fp16* db1 = s_b + (stg * 2 + 1) * B_HALF_ELEMS;
+        cp_async_cg_16(da0 + a_swz0, a_ptr0 + sk);
+        cp_async_cg_16(da0 + a_swz1, a_ptr1 + sk);
+        cp_async_cg_16(da1 + a_swz0, a_ptr0 + sk + 32);
+        cp_async_cg_16(da1 + a_swz1, a_ptr1 + sk + 32);
+        const size_t bo = static_cast<size_t>(sh) * H * RANK + sk;
+        cp_async_cg_16(db0 + b_swz, b_base + bo);
+        cp_async_cg_16(db1 + b_swz, b_base + bo + 32);
         cp_async_commit();
     };
 
     issue_step(0, 0);
-    issue_step(1, 1);
-
     int ring_rd = 0;
-    int ring_wr = 2;
+    int ring_wr = 1;
 
     #pragma unroll
     for (int h = 0; h < HC; ++h) {
         float w[2][4][4] = {};
 
         #pragma unroll
-        for (int ks = 0; ks < 8; ++ks) {
-            const int step = h * 8 + ks;
-            if (step + 1 < 32) {
-                cp_async_wait<1>();
-            } else {
-                cp_async_wait<0>();
-            }
+        for (int ks = 0; ks < 4; ++ks) {
+            const int step = h * 4 + ks;
+            cp_async_wait<0>();
             __syncthreads();
+            if (step + 1 < 16) issue_step(step + 1, ring_wr);
 
-            if (step + 2 < 32) {
-                issue_step(step + 2, ring_wr);
-            }
-
-            const fp16* ca = s_a + ring_rd * A_STAGE_ELEMS;
-            const fp16* cb = s_b + ring_rd * B_STAGE_ELEMS;
-
-            #pragma unroll
-            for (int kk = 0; kk < 2; ++kk) {
-                const int a_ck = kk * 2 + (lane >> 4);
-                const int a_r_m0 = wm * 32 + (lane & 15);
-                const int a_r_m1 = a_r_m0 + 16;
-                uint32_t a00, a01, a02, a03;
-                uint32_t a10, a11, a12, a13;
-                ldmatrix_x4(a00, a01, a02, a03, ca + swz32(a_r_m0, a_ck));
-                ldmatrix_x4(a10, a11, a12, a13, ca + swz32(a_r_m1, a_ck));
-
-                #pragma unroll
-                for (int ni = 0; ni < 4; ++ni) {
-                    const int b_ld_r = wn * 32 + ni * 8 + (lane & 7);
-                    const int b_ck = kk * 2 + ((lane >> 3) & 1);
-                    uint32_t b0, b1;
-                    ldmatrix_x2(b0, b1, cb + swz32(b_ld_r, b_ck));
-                    mma_m16n8k16_f16(w[0][ni][0], w[0][ni][1], w[0][ni][2], w[0][ni][3], a00, a01, a02, a03, b0, b1);
-                    mma_m16n8k16_f16(w[1][ni][0], w[1][ni][1], w[1][ni][2], w[1][ni][3], a10, a11, a12, a13, b0, b1);
+            if (tg == 0) {
+                const int r = t0 + wm * 32 + (ks >> 1) * 16 + (ks & 1) * 8 + group;
+                if (r < rows) {
+                    prefetch_l1(streams + (static_cast<size_t>(r) * HC + h) * H + d0 + wn * 32);
                 }
             }
 
-            ring_rd = (ring_rd == 2) ? 0 : (ring_rd + 1);
-            ring_wr = (ring_wr == 2) ? 0 : (ring_wr + 1);
+            #pragma unroll
+            for (int kh = 0; kh < 2; ++kh) {
+                const fp16* ca = s_a + (ring_rd * 2 + kh) * A_HALF_ELEMS;
+                const fp16* cb = s_b + (ring_rd * 2 + kh) * B_HALF_ELEMS;
+
+                #pragma unroll
+                for (int kk = 0; kk < 2; ++kk) {
+                    const int a_ck = kk * 2 + (lane >> 4);
+                    const int a_r_m0 = wm * 32 + (lane & 15);
+                    const int a_r_m1 = a_r_m0 + 16;
+                    uint32_t a00, a01, a02, a03, a10, a11, a12, a13;
+                    ldmatrix_x4(a00, a01, a02, a03, ca + swz32(a_r_m0, a_ck));
+                    ldmatrix_x4(a10, a11, a12, a13, ca + swz32(a_r_m1, a_ck));
+
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        const int b_ld_r = wn * 32 + ni * 8 + (lane & 7);
+                        const int b_ck = kk * 2 + ((lane >> 3) & 1);
+                        uint32_t b0, b1;
+                        ldmatrix_x2(b0, b1, cb + swz32(b_ld_r, b_ck));
+                        mma_m16n8k16_f16(w[0][ni][0], w[0][ni][1], w[0][ni][2], w[0][ni][3], a00, a01, a02, a03, b0, b1);
+                        mma_m16n8k16_f16(w[1][ni][0], w[1][ni][1], w[1][ni][2], w[1][ni][3], a10, a11, a12, a13, b0, b1);
+                    }
+                }
+            }
+            ring_rd ^= 1;
+            ring_wr ^= 1;
         }
 
         const fp16* nw_h = norm_w + static_cast<size_t>(h) * H;
@@ -544,7 +572,7 @@ void gr_fused_up_collapse_hc4_h2048_r256_kernel(
                 const int r = t0 + wm * 32 + mi * 16 + half_r * 8 + group;
                 if (r < rows) {
                     const float inv = inv_rms[static_cast<size_t>(r) * HC + h];
-                    const uint64_t sh = (r < L2_PIN_ROWS) ? p_last : p_first;
+                    const uint64_t sh = (r < L2_PIN_ROWS) ? p_pin : p_first;
                     const size_t sb = (static_cast<size_t>(r) * HC + h) * H;
                     float2 xv[4];
                     #pragma unroll
@@ -552,13 +580,17 @@ void gr_fused_up_collapse_hc4_h2048_r256_kernel(
                         const int col = d0 + wn * 32 + ni * 8 + tg * 2;
                         xv[ni] = ld_l2hint_f2(reinterpret_cast<const float2*>(streams + sb + col), sh);
                     }
+                    const int slot = half_r * 2;
+                    float g0[4], g1[4];
                     #pragma unroll
                     for (int ni = 0; ni < 4; ++ni) {
-                        const int slot = half_r * 2;
-                        const float g0 = 1.0f / (1.0f + expf(-__half2float(__float2half(w[mi][ni][slot]))));
-                        const float g1 = 1.0f / (1.0f + expf(-__half2float(__float2half(w[mi][ni][slot + 1]))));
-                        acc[mi][ni][slot] = __fmaf_rn(g0, xv[ni].x * inv * (1.0f + nf[ni].x), acc[mi][ni][slot]);
-                        acc[mi][ni][slot + 1] = __fmaf_rn(g1, xv[ni].y * inv * (1.0f + nf[ni].y), acc[mi][ni][slot + 1]);
+                        g0[ni] = 1.0f / (1.0f + expf(-__half2float(__float2half(w[mi][ni][slot]))));
+                        g1[ni] = 1.0f / (1.0f + expf(-__half2float(__float2half(w[mi][ni][slot + 1]))));
+                    }
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        acc[mi][ni][slot] = __fmaf_rn(g0[ni], xv[ni].x * inv * (1.0f + nf[ni].x), acc[mi][ni][slot]);
+                        acc[mi][ni][slot + 1] = __fmaf_rn(g1[ni], xv[ni].y * inv * (1.0f + nf[ni].y), acc[mi][ni][slot + 1]);
                     }
                 }
             }
@@ -566,7 +598,7 @@ void gr_fused_up_collapse_hc4_h2048_r256_kernel(
     }
 
     __syncthreads();
-    // Reuse flat s_a (24 KiB >= 16 KiB) for coalesced 16-byte stores to mixed.
+    // Reuse flat s_a (32 KiB >= 16 KiB) for coalesced 16-byte stores to mixed.
     #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
         const int lr0 = wm * 32 + mi * 16 + group;
@@ -584,6 +616,7 @@ void gr_fused_up_collapse_hc4_h2048_r256_kernel(
     }
     __syncthreads();
 
+    const uint64_t p_last = l2_policy_evict_last();
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int idx = tid + i * 256;
@@ -606,7 +639,11 @@ inline cudaError_t configure_fused_up_collapse(bool& supported) {
     if (err != cudaSuccess) return err;
     supported = (attr.ptxVersion ? attr.ptxVersion : attr.binaryVersion) >= 80;
     if (!supported) return cudaSuccess;
-    // Allow two 36 KiB blocks on each SM.
+    const auto err_dyn = cudaFuncSetAttribute(gr_fused_up_collapse_hc4_h2048_r256_kernel,
+                                              cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                              static_cast<int>(FUSED_UP_SMEM_BYTES));
+    if (err_dyn != cudaSuccess) return err_dyn;
+    // Allow two 48 KiB blocks on each SM.
     return cudaFuncSetAttribute(gr_fused_up_collapse_hc4_h2048_r256_kernel,
                                 cudaFuncAttributePreferredSharedMemoryCarveout,
                                 cudaSharedmemCarveoutMaxShared);
@@ -623,9 +660,11 @@ inline cudaError_t launch_fused_up_collapse(
     int rows
 ) {
     if (rows <= 0) return cudaSuccess;
-    const unsigned int m_tiles = (static_cast<unsigned int>(rows) + 127u) / 128u;
-    const dim3 grid(m_tiles, static_cast<unsigned int>(H / 64));
-    gr_fused_up_collapse_hc4_h2048_r256_kernel<<<grid, 256, 0, stream>>>(
+    const unsigned int m_tiles =
+        (static_cast<unsigned int>(rows) + static_cast<unsigned int>(FUSED_UP_BM - 1)) /
+        static_cast<unsigned int>(FUSED_UP_BM);
+    const dim3 grid(m_tiles, static_cast<unsigned int>(H / FUSED_UP_BN));
+    gr_fused_up_collapse_hc4_h2048_r256_kernel<<<grid, 256, FUSED_UP_SMEM_BYTES, stream>>>(
         tmp_act, up_w, streams, inv_rms, norm_w, mixed, rows);
     return cudaGetLastError();
 }
