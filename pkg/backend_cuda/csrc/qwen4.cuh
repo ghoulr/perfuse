@@ -4281,6 +4281,14 @@ struct Engine {
     }
 
     template <typename State>
+    void project_kv(State& st, const Qwen4Layer& ly, const FaView& fa, int rows, int h) {
+        const auto* x = sublayer_in.as<fp16>();
+        if (exl3::project_pair(st.stream, ly.k_proj, ly.v_proj, rows, h, x, st.exl_scratch, fa.k, fa.v)) return;
+        exl3::project(st.stream, ly.k_proj, rows, h, ly.k_proj.outputs, x, fa.k, st.exl_scratch, false);
+        exl3::project(st.stream, ly.v_proj, rows, h, ly.v_proj.outputs, x, fa.v, st.exl_scratch, false);
+    }
+
+    template <typename State>
     void run_full_attention_sublayer(
         State& st,
         const Qwen4Layer& ly,
@@ -4309,7 +4317,6 @@ struct Engine {
         const int NKV = static_cast<int>(model_cfg.num_key_value_heads);
         const int D = static_cast<int>(model_cfg.head_dim);
         const int Q_DIM = NH * D;
-        const int KV_DIM = NKV * D;
         const float eps = model_cfg.rms_norm_eps;
 
         if (apply_prev) {
@@ -4323,10 +4330,7 @@ struct Engine {
 
         exl3::project(st.stream, ly.q_proj, T, H, 2 * Q_DIM, sublayer_in.as<fp16>(),
                       fa.qg, st.exl_scratch, false);
-        exl3::project(st.stream, ly.k_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
-                      fa.k, st.exl_scratch, false);
-        exl3::project(st.stream, ly.v_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
-                      fa.v, st.exl_scratch, false);
+        project_kv(st, ly, fa, T, H);
 
         write_attention_cache(st, ly, meta, fa, layer_k_cache, layer_v_cache, T, NH, image_grid);
 
@@ -4589,19 +4593,11 @@ struct Engine {
         uint32_t max_q_len
     ) {
         const int H = static_cast<int>(model_cfg.hidden_size);
-        const int NKV = static_cast<int>(model_cfg.num_key_value_heads);
-        const int D = static_cast<int>(model_cfg.head_dim);
-        const int KV_DIM = NKV * D;
-        const float eps = model_cfg.rms_norm_eps;
-
         run_hc_mix(st, experts.attn_hc, streams, T, sublayer_in.as<fp16>(), nullptr);
 
         const FaView fa = fa_view(static_cast<size_t>(T), stage_scratch.ptr);
 
-        exl3::project(st.stream, experts.k_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
-                      fa.k, st.exl_scratch, false);
-        exl3::project(st.stream, experts.v_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
-                      fa.v, st.exl_scratch, false);
+        project_kv(st, experts, fa, T, H);
 
         write_attention_cache(st, experts, meta, fa, layer_k_cache, layer_v_cache, T, 0);
 
@@ -4644,13 +4640,14 @@ struct Engine {
         run_moe_routed_experts(st, prefetched ? ly.staged : ly.direct, mv, T, H, MOE_I, E, K, verify);
 
         // Shared expert + sigmoid gate (reuses stage_scratch after routed experts finish)
-        exl3::project(st.stream, ly.sh_gate_proj, T, H, SH_I, sublayer_in.as<fp16>(),
-                      mv.sh_gate, st.exl_scratch, false);
-        exl3::project(st.stream, ly.sh_up_proj, T, H, SH_I, sublayer_in.as<fp16>(),
-                      mv.sh_up, st.exl_scratch, false);
-        size_t sh_n = static_cast<size_t>(T) * SH_I;
-        silu_mul_2buf_fp16_kernel<<<(sh_n + 255) / 256, 256, 0, st.stream>>>(
-            mv.sh_gate, mv.sh_up, mv.sh_act, sh_n);
+        const auto* x = sublayer_in.as<fp16>();
+        if (!exl3::project_pair(st.stream, ly.sh_gate_proj, ly.sh_up_proj, T, H, x, st.exl_scratch, mv.sh_act)) {
+            exl3::project(st.stream, ly.sh_gate_proj, T, H, SH_I, x, mv.sh_gate, st.exl_scratch, false);
+            exl3::project(st.stream, ly.sh_up_proj, T, H, SH_I, x, mv.sh_up, st.exl_scratch, false);
+            size_t sh_n = static_cast<size_t>(T) * SH_I;
+            silu_mul_2buf_fp16_kernel<<<(sh_n + 255) / 256, 256, 0, st.stream>>>(
+                mv.sh_gate, mv.sh_up, mv.sh_act, sh_n);
+        }
         exl3::project(st.stream, ly.sh_down_proj, T, SH_I, H, mv.sh_act,
                       mv.sh_out, st.exl_scratch, false);
         if (H == 2048 &&

@@ -617,12 +617,28 @@ void finish_splitk(const float* __restrict__ partial, const fp16* __restrict__ s
     finish_column_group(v, w, dst + size_t(r) * stride + out_col, lane, residual);
 }
 
+// A second grid plane can project the same rows with independent scales.
+struct SplitProduct {
+    const fp16* suh;
+    const uint32_t* trellis;
+    float* partial;
+
+    SplitProduct(const Matrix& m, float* p) : suh(m.suh.as<fp16>()), trellis(m.trellis.as<uint32_t>()), partial(p) {}
+
+    __device__ SplitProduct select() const { return *this; }
+};
+
+struct SplitPair {
+    SplitProduct a, b;
+
+    __device__ SplitProduct select() const { return blockIdx.y ? b : a; }
+};
+
 // Match the generic product's split boundaries (16, 64 or 128 inputs).
 // Eight warps share the input Hadamard and emit a contiguous 128-column group.
-template<int Tiles, bool Single>
-__global__ void project_mul1_4bit(const fp16* __restrict__ x, const fp16* __restrict__ suh,
-                                  const uint32_t* __restrict__ trellis, float* __restrict__ partial,
-                                  int rows, int inputs) {
+template<int Tiles, bool Single, class Product = SplitProduct>
+__global__ void project_mul1_4bit(const fp16* __restrict__ x, Product product, int rows, int inputs) {
+    const auto w = product.select();
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int first = blockIdx.z * Tiles;
@@ -632,11 +648,11 @@ __global__ void project_mul1_4bit(const fp16* __restrict__ x, const fp16* __rest
     #pragma unroll
     for (int j = 0; j < Tiles; ++j) {
         size_t tile = (size_t(first + j) * gridDim.x + blockIdx.x) * 8 + warp;
-        words[j] = __ldg(trellis + tile * 32 + lane);
+        words[j] = __ldg(w.trellis + tile * 32 + lane);
     }
     alignas(16) __shared__ fp16 sx[Single ? 1 : 8][128];
     if (warp < active) {
-        transform_to_smem(x + size_t(warp) * inputs + k128, suh + k128, sx[warp], lane);
+        transform_to_smem(x + size_t(warp) * inputs + k128, w.suh + k128, sx[warp], lane);
     }
     __syncthreads();
 
@@ -654,7 +670,7 @@ __global__ void project_mul1_4bit(const fp16* __restrict__ x, const fp16* __rest
     }
     if (row < active) {
         const size_t group = size_t(blockIdx.x) * active + row;
-        float* out = partial + (group * gridDim.z + blockIdx.z) * 128 + warp * 16 + col;
+        float* out = w.partial + (group * gridDim.z + blockIdx.z) * 128 + warp * 16 + col;
         *reinterpret_cast<float2*>(out) = make_float2(lo[0], lo[1]);
         *reinterpret_cast<float2*>(out + 8) = make_float2(hi[0], hi[1]);
     }
@@ -664,13 +680,15 @@ __global__ void project_mul1_4bit(const fp16* __restrict__ x, const fp16* __rest
 // KBlocks counts 128-element input groups per split (0 for dynamic bounds).
 // Unless PartialOnly, the last CTA per output group also runs the reduction.
 template<int Rate, bool Single, int WN, int WK, int NT, class Output,
-         int KBlocks, int FixedSplits, bool PartialOnly>
+         int KBlocks, int FixedSplits, bool PartialOnly, class Product = SplitProduct>
 __global__ __launch_bounds__(WN * WK * 32, (PartialOnly && WK == 1) ? 6 : 4)
-void fused_splitk_product(const fp16* __restrict__ x, const fp16* __restrict__ suh,
-                          const uint32_t* __restrict__ trellis, const fp16* __restrict__ svh,
-                          float* __restrict__ partial, Output* __restrict__ dst,
-                          int rows, int inputs, int outputs, int stride, bool residual,
-                          SplitkCounter* __restrict__ counters) {
+void fused_splitk_product(const fp16* __restrict__ x, Product product, const fp16* __restrict__ svh,
+                          Output* __restrict__ dst, int rows, int inputs, int outputs, int stride,
+                          bool residual, SplitkCounter* __restrict__ counters) {
+    const auto weights = product.select();
+    const fp16* __restrict__ suh = weights.suh;
+    const uint32_t* __restrict__ trellis = weights.trellis;
+    float* __restrict__ partial = weights.partial;
     constexpr int MAX_R = Single ? 1 : 8;
     constexpr int J_PER_W = 8 / WK;
     constexpr int step = 4 * Rate;
@@ -916,8 +934,7 @@ void launch_small_rows(cudaStream_t stream, const Matrix& m, int rows, int input
         constexpr bool PartialOnly = !Single && Splits >= 16;
         auto launch = [&](auto kernel, int threads) {
             kernel<<<dim3(grid_x, 1, sp), threads, 0, stream>>>(
-                x, m.suh.as<fp16>(), m.trellis.as<uint32_t>(), m.svh.as<fp16>(), partial, y,
-                rows, inputs, m.outputs, stride, residual, counters);
+                x, {m, partial}, m.svh.as<fp16>(), y, rows, inputs, m.outputs, stride, residual, counters);
         };
         if constexpr (KBlocks == 2) {
             constexpr int WN = Single ? 4 : 8;
@@ -955,6 +972,58 @@ void dispatch_small_rows(cudaStream_t stream, const Matrix& m, int rows, int inp
     }
 }
 
+// Pair 2048 x 512 projections without repacking their weights. Preserve the
+// independent split order and round both operands to FP16 before SiLU.
+template<int Splits>
+__global__ void finish_pair(const float* partial, const fp16* svh0, const fp16* svh1,
+                            fp16* dst0, fp16* dst1) {
+    const int lane = threadIdx.x;
+    const int col = blockIdx.x * 128 + lane * 4;
+    const int out = blockIdx.y * 512 + col;
+    const int group = (blockIdx.x * gridDim.y + blockIdx.y) * Splits * 128 + lane * 4;
+    auto project_one = [&](int index, const fp16* scale) {
+        float v[4] = {};
+        reduce_ordered_f4<Splits, false>(partial + index * gridDim.y * 512 * Splits + group, Splits, v);
+        Pack<fp16> result;
+        finish_column_group(v, *reinterpret_cast<const Pack<fp16>*>(scale + col), result.v, lane, false);
+        return result;
+    };
+    if (!dst1) {
+        auto gate = project_one(0, svh0);
+        auto up = project_one(1, svh1);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float g = float(gate.v[i]);
+            gate.v[i] = fp16((g / (1.0f + expf(-g))) * float(up.v[i]));
+        }
+        *reinterpret_cast<Pack<fp16>*>(dst0 + out) = gate;
+    } else {
+        auto value = project_one(blockIdx.z, blockIdx.z ? svh1 : svh0);
+        *reinterpret_cast<Pack<fp16>*>((blockIdx.z ? dst1 : dst0) + out) = value;
+    }
+}
+
+// Pass only one destination for the shared expert's gated activation.
+inline bool project_pair(cudaStream_t stream, const Matrix& a, const Matrix& b, int rows, int inputs,
+                         const fp16* x, const Workspace& scratch, fp16* dst0, fp16* dst1 = nullptr) {
+    if (rows < 1 || rows > 8 || inputs != 2048 || a.outputs != 512 || b.outputs != 512 ||
+        a.parts() != 1 || b.parts() != 1 || a.codebook != 2 || b.codebook != 2 ||
+        a.rate2 != b.rate2 || (a.rate2 != 10 && a.rate2 != 8)) return false;
+    static_assert(extra_partials >= 8 * 512 * 2 * 32);
+    const int sp = a.rate2 == 10 ? 16 : 32;
+    float* p = scratch.partial.as<float>();
+    SplitPair pair{{a, p}, {b, p + rows * 512 * sp}};
+    if (a.rate2 == 10) {
+        fused_splitk_product<10, false, 2, 4, 1, fp16, 1, 16, true>
+            <<<dim3(16, 2, sp), 256, 0, stream>>>(x, pair, nullptr, nullptr, rows, inputs, 512, 512, false, nullptr);
+    } else {
+        project_mul1_4bit<4, false><<<dim3(4, 2, sp), 256, 0, stream>>>(x, pair, rows, inputs);
+    }
+    auto reduce = sp == 16 ? finish_pair<16> : finish_pair<32>;
+    reduce<<<dim3(4, rows, dst1 ? 2 : 1), 32, 0, stream>>>(p, a.svh.as<fp16>(), b.svh.as<fp16>(), dst0, dst1);
+    return true;
+}
+
 #include "exl3_prefill.cuh"
 
 template<class Output>
@@ -969,8 +1038,7 @@ void project(cudaStream_t stream, const Matrix& m, int total, int inputs, int st
         if (sp == 16 || sp == 32) {
             auto launch = [&](auto kernel) {
                 const int groups = m.outputs >> 7;
-                kernel<<<dim3(groups, 1, sp), 256, 0, stream>>>(
-                    x, m.suh.as<fp16>(), m.trellis.as<uint32_t>(), partial, total, inputs);
+                kernel<<<dim3(groups, 1, sp), 256, 0, stream>>>(x, {m, partial}, total, inputs);
                 auto reduce = sp == 16 ? finish_splitk<16, Output> : finish_splitk<32, Output>;
                 reduce<<<dim3(groups, total), 32, 0, stream>>>(partial, m.svh.as<fp16>(), y, stride, residual);
             };
