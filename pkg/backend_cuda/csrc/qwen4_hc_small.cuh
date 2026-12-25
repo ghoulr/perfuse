@@ -1,19 +1,8 @@
 #pragma once
 
-// Bitwise-exact specialized small-batch HyperConnection (GatedResidual) kernels
-// for Qwen4 (HC == 4, H == 2048, RANK == 256, T in 1..8).
-//
-// Every kernel preserves the exact FP32 accumulation and reduction order of
-// gr_norm_vec4_kernel, gr_down_silu_inject_kernel, and gr_up_collapse_r256_kernel:
-// - 0-bit difference vs the original small-row kernels for all T in 1..8
-// - 0-bit difference between single-row (T == 1) and multi-row (T in 2..8)
-// - T == 1 fuses grouped RMSNorm with down+SiLU+folded-inject (2 kernels total,
-//   256 blocks x 256 threads = 2 blocks/SM, eliminating gr_norm launch & inject tail).
-// - T in 2..8 use 4-row-parallel 512-thread exact-order down+folded-inject
-//   kernels (grid.x = 64, 1 barrier, 80-160 B smem) sharing normed_f32 in L1
-//   across 4 concurrent 128-thread row groups (MT=1 for T=2..4, MT=2 for T=5..8).
-// - Up+collapse uses 8-lane (T == 1) and 16-lane (T in 2..8) sub-warp reductions
-//   matching the 32-lane XOR-butterfly reduction tree bitwise.
+// Small-batch Qwen4 HyperConnection (HC=4, H=2048, rank=256, 1..8 rows).
+// Preserve the FP32 accumulation and reduction order across draft widths so
+// single-token decoding and batched verification agree bit for bit.
 
 namespace qwen4 {
 
@@ -227,154 +216,216 @@ __global__ void gr_norm_down_t1_h2048_hc4_kernel(
     }
 }
 
-// Each 128-thread group reduces one row in the original K order. Larger
-// batches reuse the same weights for two tokens, including an odd tail.
-template<int MT>
-__global__ __launch_bounds__(512, 2) void gr_down_rp4_h2048_hc4_kernel(
-    const float* __restrict__ normed_f32, // [T, 8192]
-    const fp16* __restrict__ down_w,      // [256, 8192]
-    const fp16* __restrict__ inject_w,    // [4, 8192] or nullptr
-    float* __restrict__ tmp_f32,          // [T, 256]
-    float* __restrict__ post,             // [T, 4] or nullptr
-    int T
+__device__ __forceinline__ void hc_down_r8_epilogue(
+    float a0, float a1, float ai,
+    int row_blk, int t, bool blk_inj,
+    float* __restrict__ tmp_f32,
+    float* __restrict__ post
 ) {
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int grp = tid >> 7;         // 0..3 (row within block)
-    const int g_wid = (tid >> 5) & 3; // 0..3 (warp within group)
-    const int ltid = tid & 127;       // 0..127
-    const int row_blk = blockIdx.x;   // 0..63
-    const int t0 = blockIdx.y * MT;
-    const int blk_row0 = row_blk * 4;
-    const int row = blk_row0 + grp;
-    const bool blk_inj = (row_blk < 4) && (post != nullptr) && (inject_w != nullptr);
-    const bool do_inj = blk_inj && (grp == 0);
-    const bool has1 = MT == 2 && (t0 + 1) < T;
-
-    const uint4* wp = reinterpret_cast<const uint4*>(
-        down_w + static_cast<size_t>(row) * 8192);
-    const uint4* injp = do_inj
-        ? reinterpret_cast<const uint4*>(inject_w + static_cast<size_t>(row_blk) * 8192)
-        : nullptr;
-    const float4* xf0 = reinterpret_cast<const float4*>(
-        normed_f32 + static_cast<size_t>(t0) * 8192);
-
-    float acc[MT] = {};
-    float inj[MT] = {};
-    #pragma unroll 4
-    for (int st = 0; st < 8; ++st) {
-        const int i = st * 128 + ltid;
-        uint4 w = hc_ld_cs_u4(wp + i);
-        uint4 iw;
-        if (do_inj) iw = hc_ld_cs_u4(injp + i);
-        #pragma unroll
-        for (int m = 0; m < MT; ++m) {
-            if (m == 1 && !has1) continue;
-            const float4* x = xf0 + m * 2048 + i * 2;
-            acc[m] += hc_dot_vec8_u4(x[0], x[1], w);
-            if (do_inj) inj[m] += hc_dot_vec8_u4(x[0], x[1], iw);
-        }
+    __shared__ float s_warp[9][4];
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    const int grp = wid >> 2;
+    const int g_wid = wid & 3;
+    float s0 = warp_reduce_sum(a0);
+    float s1 = warp_reduce_sum(a1);
+    if (lane == 0) {
+        s_warp[grp * 2][g_wid] = s0;
+        s_warp[grp * 2 + 1][g_wid] = s1;
     }
-
-    __shared__ float s_warp[5][MT][4];
-    #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        if (m == 1 && !has1) continue;
-        float s = warp_reduce_sum(acc[m]);
-        if (lane == 0) s_warp[grp][m][g_wid] = s;
-        if (do_inj) {
-            float si = warp_reduce_sum(inj[m]);
-            if (lane == 0) s_warp[4][m][g_wid] = si;
-        }
+    if (blk_inj && grp == 0) {
+        float si = warp_reduce_sum(ai);
+        if (lane == 0) s_warp[8][g_wid] = si;
     }
     __syncthreads();
 
-    const int wid = tid >> 5;
-    const int n_m = has1 ? 2 : 1;
-    const int total_out = (blk_inj ? 5 : 4) * n_m;
-    if (wid < total_out) {
-        int m = has1 ? (wid & 1) : 0;
-        int r = has1 ? (wid >> 1) : wid;
-        float v = warp_reduce_sum(lane < 4 ? s_warp[r][m][lane] : 0.0f);
+    if (wid < (blk_inj ? 9 : 8)) {
+        float v = warp_reduce_sum(lane < 4 ? s_warp[wid][lane] : 0.0f);
         if (lane == 0) {
             float sc = v * 0.25f;
-            if (r == 4) {
-                post[static_cast<size_t>(t0 + m) * 4 + row_blk] = 2.0f / (1.0f + expf(-sc));
+            if (wid == 8) {
+                post[static_cast<size_t>(t) * 4 + row_blk] = 2.0f / (1.0f + expf(-sc));
             } else {
-                tmp_f32[static_cast<size_t>(t0 + m) * 256 + blk_row0 + r] = sc / (1.0f + expf(-sc));
+                tmp_f32[static_cast<size_t>(t) * 256 + row_blk * 8 + wid] = sc / (1.0f + expf(-sc));
             }
         }
     }
 }
 
-// T == 1 quarter-warp (8 lanes/row) up projection (RANK == 256) + sigmoid collapse for HC == 4.
-// Grid: (ceil(H / 16), 1), Block: 128.
-// Reduction order (w0 + w2) + (w1 + w3) followed by shfl_xor(4, 2, 1) matches 32-lane warp_reduce_sum bitwise.
-__global__ void gr_up_collapse_qw8_r256_hc4_kernel(
-    const float* __restrict__ tmp_f32,    // [1, 256]
-    const fp16* __restrict__ up_w,        // [4 * H, 256]
-    const float* __restrict__ normed_f32, // [1, 4, H]
-    fp16* __restrict__ out_mixed,         // [1, H]
-    int H
+// Fused grouped RMSNorm + 8-row-parallel down projection + SiLU + folded inject
+// for T in 2..7 (4 groups x 128 threads x 2 rows/group = 8 rows/block, 32 row blocks).
+// Bank-conflict-free padded s_normed[2][1028] keeps normed_f32[t] in shared memory
+// across all 8 rows while blocks 4..7 write one normalized stream each to global memory.
+// FAST_1WAVE=true  (T in 2..4): swizzled grid(T, 32) <= 128 SMs, 2-step prefetch, 3 barriers.
+// FAST_1WAVE=false (T in 5..7): grid(32, T), 64-reg 2 blocks/SM, 1-step prefetch, 4 barriers.
+template<bool FAST_1WAVE>
+__global__ __launch_bounds__(512, FAST_1WAVE ? 1 : 2) void gr_norm_down_r8_h2048_hc4_kernel(
+    const float* __restrict__ streams,    // [T, 4, 2048]
+    const fp16* __restrict__ norm_w,      // [4, 2048]
+    const fp16* __restrict__ down_w,      // [256, 8192]
+    const fp16* __restrict__ inject_w,    // [4, 8192] or nullptr
+    float* __restrict__ normed_f32,       // [T, 4, 2048]
+    float* __restrict__ tmp_f32,          // [T, 256]
+    float* __restrict__ post,             // [T, 4] or nullptr
+    float eps
 ) {
     const int tid = threadIdx.x;
     const int lane = tid & 31;
-    const int wid = tid >> 5;
-    const int qid = lane >> 3;
-    const int qlane = lane & 7;
-    const unsigned mask = 0xffu << (qid * 8);
-    const int d = (blockIdx.x * 4 + wid) * 4 + qid;
-    if (d >= H) return;
+    const int grp = tid >> 7;         // 0..3 (stream during norm, 2-row group during down)
+    const int g_wid = (tid >> 5) & 3; // 0..3
+    const int ltid = tid & 127;       // 0..127
+    const int row_blk = FAST_1WAVE ? blockIdx.y : blockIdx.x; // 0..31
+    const int t = FAST_1WAVE ? blockIdx.x : blockIdx.y;       // 0..T-1
+    const int grp_row0 = row_blk * 8 + grp * 2;
+    const bool blk_inj = (row_blk < 4) && (post != nullptr) && (inject_w != nullptr);
+    const bool do_inj = blk_inj && (grp == 0);
 
-    const float4* tp = reinterpret_cast<const float4*>(tmp_f32);
-    float4 t0a = tp[qlane * 2];
-    float4 t0b = tp[qlane * 2 + 1];
-    float4 t1a = tp[(qlane + 8) * 2];
-    float4 t1b = tp[(qlane + 8) * 2 + 1];
-    float4 t2a = tp[(qlane + 16) * 2];
-    float4 t2b = tp[(qlane + 16) * 2 + 1];
-    float4 t3a = tp[(qlane + 24) * 2];
-    float4 t3b = tp[(qlane + 24) * 2 + 1];
+    // 4-float4 padding shifts s_normed[1] by 16 banks so interleaved float4 stores
+    // and contiguous vec8 loads are both bank-conflict-free.
+    __shared__ float4 s_normed[2][1028];
+    __shared__ float s_wsum[4][16];
+    __shared__ float s_inv[4];
 
-    auto qreduce = [&](float v) {
-        v += __shfl_xor_sync(mask, v, 4);
-        v += __shfl_xor_sync(mask, v, 2);
-        v += __shfl_xor_sync(mask, v, 1);
-        return v;
-    };
+    const uint4* wp0 = reinterpret_cast<const uint4*>(
+        down_w + static_cast<size_t>(grp_row0) * 8192);
+    const uint4* wp1 = reinterpret_cast<const uint4*>(
+        down_w + static_cast<size_t>(grp_row0 + 1) * 8192);
+    const uint4* injp = do_inj
+        ? reinterpret_cast<const uint4*>(inject_w + static_cast<size_t>(row_blk) * 8192)
+        : nullptr;
 
-    const uint4* up4 = reinterpret_cast<const uint4*>(up_w);
-    float my_l[4];
+    uint4 w0a = hc_ld_cs_u4(wp0 + ltid);
+    uint4 w0b = hc_ld_cs_u4(wp1 + ltid);
+    uint4 iw0 = do_inj ? hc_ld_cs_u4(injp + ltid) : make_uint4(0, 0, 0, 0);
+    uint4 w1a = make_uint4(0, 0, 0, 0);
+    uint4 w1b = make_uint4(0, 0, 0, 0);
+    uint4 iw1 = make_uint4(0, 0, 0, 0);
+    if constexpr (FAST_1WAVE) {
+        w1a = hc_ld_cs_u4(wp0 + 128 + ltid);
+        w1b = hc_ld_cs_u4(wp1 + 128 + ltid);
+        if (do_inj) iw1 = hc_ld_cs_u4(injp + 128 + ltid);
+    }
+
+    // Exact 16-warp RMSNorm reduction matching gr_norm_vec4_kernel bitwise.
+    const size_t t_off = static_cast<size_t>(t) * 8192;
+    const size_t h_off = static_cast<size_t>(grp) * 2048;
+    const float4* sp = reinterpret_cast<const float4*>(streams + t_off + h_off);
+    float4 vv[4];
     #pragma unroll
-    for (int h = 0; h < 4; ++h) {
-        size_t ro = static_cast<size_t>(h * H + d) << 5;
-        uint4 w0 = hc_ld_cs_u4(up4 + ro + qlane);
-        uint4 w1 = hc_ld_cs_u4(up4 + ro + qlane + 8);
-        uint4 w2 = hc_ld_cs_u4(up4 + ro + qlane + 16);
-        uint4 w3 = hc_ld_cs_u4(up4 + ro + qlane + 24);
-        float p = (hc_dot_vec8_u4(t0a, t0b, w0) + hc_dot_vec8_u4(t2a, t2b, w2))
-                + (hc_dot_vec8_u4(t1a, t1b, w1) + hc_dot_vec8_u4(t3a, t3b, w3));
-        my_l[h] = qreduce(p);
+    for (int k = 0; k < 4; ++k) {
+        int w = k * 4 + g_wid;
+        vv[k] = sp[w * 32 + lane];
+        float sq = warp_reduce_sum(
+            vv[k].x * vv[k].x + vv[k].y * vv[k].y + vv[k].z * vv[k].z + vv[k].w * vv[k].w);
+        if (lane == 0) s_wsum[grp][w] = sq;
+    }
+    __syncthreads();
+
+    float inv;
+    if constexpr (FAST_1WAVE) {
+        float tot = warp_reduce_sum(lane < 16 ? s_wsum[grp][lane] : 0.0f);
+        inv = rsqrtf(__fadd_rn(__fmul_rn(tot, 1.0f / 2048.0f), eps));
+    } else {
+        if (g_wid == 0) {
+            float tot = warp_reduce_sum(lane < 16 ? s_wsum[grp][lane] : 0.0f);
+            if (lane == 0) s_inv[grp] = rsqrtf(__fadd_rn(__fmul_rn(tot, 1.0f / 2048.0f), eps));
+        }
+        __syncthreads();
+        inv = s_inv[grp];
     }
 
-    if (qlane == 0) {
-        float g0 = 1.0f / (1.0f + expf(-my_l[0]));
-        float g1 = 1.0f / (1.0f + expf(-my_l[1]));
-        float g2 = 1.0f / (1.0f + expf(-my_l[2]));
-        float g3 = 1.0f / (1.0f + expf(-my_l[3]));
-        float sum = g0 * normed_f32[d]
-                  + g1 * normed_f32[d + H]
-                  + g2 * normed_f32[d + 2 * H]
-                  + g3 * normed_f32[d + 3 * H];
-        out_mixed[d] = __float2half(sum * 0.25f);
+    const uint2* nw2 = reinterpret_cast<const uint2*>(norm_w + h_off);
+    // Spread global normed_f32 stores across row_blk 4..7 (one stream per block, off the inject blocks).
+    float4* dst_g = (row_blk == (4 + grp))
+        ? reinterpret_cast<float4*>(normed_f32 + t_off + h_off)
+        : nullptr;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int idx4 = (k * 4 + g_wid) * 32 + lane;
+        uint2 wv = nw2[idx4];
+        const __half2* hw = reinterpret_cast<const __half2*>(&wv);
+        float2 fw0 = __half22float2(hw[0]);
+        float2 fw1 = __half22float2(hw[1]);
+        float4 y = make_float4(
+            vv[k].x * inv * (1.0f + fw0.x),
+            vv[k].y * inv * (1.0f + fw0.y),
+            vv[k].z * inv * (1.0f + fw1.x),
+            vv[k].w * inv * (1.0f + fw1.y));
+        if (dst_g) dst_g[idx4] = y;
+        s_normed[idx4 & 1][grp * 256 + (idx4 >> 1)] = y;
     }
+    __syncthreads();
+
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    float ai = 0.0f;
+    #pragma unroll 4
+    for (int st = 0; st < 8; ++st) {
+        const int i = st * 128 + ltid;
+        float4 y0 = s_normed[0][i];
+        float4 y1 = s_normed[1][i];
+        uint4 wa = (st == 0) ? w0a : ((FAST_1WAVE && st == 1) ? w1a : hc_ld_cs_u4(wp0 + i));
+        uint4 wb = (st == 0) ? w0b : ((FAST_1WAVE && st == 1) ? w1b : hc_ld_cs_u4(wp1 + i));
+        a0 += hc_dot_vec8_u4(y0, y1, wa);
+        a1 += hc_dot_vec8_u4(y0, y1, wb);
+        if (do_inj) {
+            uint4 iw = (st == 0) ? iw0 : ((FAST_1WAVE && st == 1) ? iw1 : hc_ld_cs_u4(injp + i));
+            ai += hc_dot_vec8_u4(y0, y1, iw);
+        }
+    }
+
+    hc_down_r8_epilogue(a0, a1, ai, row_blk, t, blk_inj, tmp_f32, post);
 }
 
-// T in 2..8 half-warp (16 lanes/row) up projection (RANK == 256) + sigmoid collapse for HC == 4.
-// Grid: (ceil(H / 8), ceil(T / MT)), Block: 128.
+// 8-row-parallel 512-thread exact-order down+folded-inject for T == 8 (grid = (32, 8) = 2 blocks/SM).
+// Shares each normed_f32 float4 pair across 2 rows in registers and 4 groups in L1.
+__global__ __launch_bounds__(512, 2) void gr_down_rp8_h2048_hc4_kernel(
+    const float* __restrict__ normed_f32, // [T, 8192]
+    const fp16* __restrict__ down_w,      // [256, 8192]
+    const fp16* __restrict__ inject_w,    // [4, 8192] or nullptr
+    float* __restrict__ tmp_f32,          // [T, 256]
+    float* __restrict__ post              // [T, 4] or nullptr
+) {
+    const int tid = threadIdx.x;
+    const int grp = tid >> 7;         // 0..3
+    const int ltid = tid & 127;       // 0..127
+    const int row_blk = blockIdx.x;   // 0..31
+    const int t = blockIdx.y;         // 0..T-1
+    const int grp_row0 = row_blk * 8 + grp * 2;
+    const bool blk_inj = (row_blk < 4) && (post != nullptr) && (inject_w != nullptr);
+    const bool do_inj = blk_inj && (grp == 0);
+
+    const uint4* wp0 = reinterpret_cast<const uint4*>(
+        down_w + static_cast<size_t>(grp_row0) * 8192);
+    const uint4* wp1 = reinterpret_cast<const uint4*>(
+        down_w + static_cast<size_t>(grp_row0 + 1) * 8192);
+    const uint4* injp = do_inj
+        ? reinterpret_cast<const uint4*>(inject_w + static_cast<size_t>(row_blk) * 8192)
+        : nullptr;
+    const float4* xf = reinterpret_cast<const float4*>(
+        normed_f32 + static_cast<size_t>(t) * 8192);
+
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    float ai = 0.0f;
+    #pragma unroll 4
+    for (int st = 0; st < 8; ++st) {
+        const int i = st * 128 + ltid;
+        float4 x0 = xf[i * 2];
+        float4 x1 = xf[i * 2 + 1];
+        a0 += hc_dot_vec8_u4(x0, x1, hc_ld_cs_u4(wp0 + i));
+        a1 += hc_dot_vec8_u4(x0, x1, hc_ld_cs_u4(wp1 + i));
+        if (do_inj) ai += hc_dot_vec8_u4(x0, x1, hc_ld_cs_u4(injp + i));
+    }
+
+    hc_down_r8_epilogue(a0, a1, ai, row_blk, t, blk_inj, tmp_f32, post);
+}
+
+// T in 1..8 swizzled half-warp (16 lanes/row) up projection (RANK == 256) + sigmoid collapse for HC == 4.
+// Grid: (ceil(T / MT), ceil(H / 8)), Block: 128 (8 blocks/SM).
 // Reduction order (wa + wb) followed by shfl_xor(8, 4, 2, 1) matches 32-lane warp_reduce_sum bitwise.
 template<int MT>
-__global__ void gr_up_collapse_hw16_r256_hc4_kernel(
+__global__ __launch_bounds__(128, 8) void gr_up_collapse_hw16_r256_hc4_kernel(
     const float* __restrict__ tmp_f32,    // [T, 256]
     const fp16* __restrict__ up_w,        // [4 * H, 256]
     const float* __restrict__ normed_f32, // [T, 4, H]
@@ -387,8 +438,8 @@ __global__ void gr_up_collapse_hw16_r256_hc4_kernel(
     const int half_id = lane >> 4;
     const int hlane = lane & 15;
     const unsigned mask = half_id ? 0xffff0000u : 0x0000ffffu;
-    const int t0 = blockIdx.y * MT;
-    const int d = (blockIdx.x * 4 + wid) * 2 + half_id;
+    const int t0 = blockIdx.x * MT;
+    const int d = (blockIdx.y * 4 + wid) * 2 + half_id;
     if (d >= H) return;
 
     float4 tv0[MT][2], tv1[MT][2];
@@ -476,37 +527,33 @@ inline void launch_hc_small_h2048_hc4_r256(
         gr_norm_down_t1_h2048_hc4_kernel<<<256, 256, 0, stream>>>(
             in_streams, norm_w, down_w, inj_w, normed_f32, tmp_f32, post_ptr, eps);
         check_cuda(cudaGetLastError(), "gr_norm_down_t1_h2048_hc4_kernel");
+    } else if (rows <= 4) {
+        gr_norm_down_r8_h2048_hc4_kernel<true><<<dim3(rows, 32), 512, 0, stream>>>(
+            in_streams, norm_w, down_w, inj_w, normed_f32, tmp_f32, post_ptr, eps);
+        check_cuda(cudaGetLastError(), "gr_norm_down_r8_h2048_hc4_kernel<true>");
+    } else if (rows <= 7) {
+        gr_norm_down_r8_h2048_hc4_kernel<false><<<dim3(32, rows), 512, 0, stream>>>(
+            in_streams, norm_w, down_w, inj_w, normed_f32, tmp_f32, post_ptr, eps);
+        check_cuda(cudaGetLastError(), "gr_norm_down_r8_h2048_hc4_kernel<false>");
+    } else {
+        gr_norm_vec4_kernel<<<dim3(rows, HC), 512, 0, stream>>>(
+            in_streams, norm_w, normed_f32, HC, H, eps);
+        check_cuda(cudaGetLastError(), "gr_norm_vec4_kernel");
 
-        gr_up_collapse_qw8_r256_hc4_kernel<<<(H + 15) / 16, 128, 0, stream>>>(
-            tmp_f32, up_w, normed_f32, out_mixed, H);
-        check_cuda(cudaGetLastError(), "gr_up_collapse_qw8_r256_hc4_kernel");
-        return;
+        gr_down_rp8_h2048_hc4_kernel<<<dim3(32, rows), 512, 0, stream>>>(
+            normed_f32, down_w, inj_w, tmp_f32, post_ptr);
+        check_cuda(cudaGetLastError(), "gr_down_rp8_h2048_hc4_kernel");
     }
-
-    gr_norm_vec4_kernel<<<dim3(rows, HC), 512, 0, stream>>>(
-        in_streams, norm_w, normed_f32, HC, H, eps);
-    check_cuda(cudaGetLastError(), "gr_norm_vec4_kernel");
 
     if (rows <= 4) {
-        gr_down_rp4_h2048_hc4_kernel<1><<<dim3(64, rows), 512, 0, stream>>>(
-            normed_f32, down_w, inj_w, tmp_f32, post_ptr, rows);
+        gr_up_collapse_hw16_r256_hc4_kernel<1><<<dim3(rows, (H + 7) / 8), 128, 0, stream>>>(
+            tmp_f32, up_w, normed_f32, out_mixed, rows, H);
+        check_cuda(cudaGetLastError(), "gr_up_collapse_hw16_r256_hc4_kernel<1>");
     } else {
-        const int t_tiles = (rows + 1) / 2;
-        gr_down_rp4_h2048_hc4_kernel<2><<<dim3(64, t_tiles), 512, 0, stream>>>(
-            normed_f32, down_w, inj_w, tmp_f32, post_ptr, rows);
-    }
-    check_cuda(cudaGetLastError(), "gr_down_rp4_h2048_hc4_kernel");
-
-    if (rows <= 6) {
         const int u_tiles = (rows + 1) / 2;
-        gr_up_collapse_hw16_r256_hc4_kernel<2><<<dim3((H + 7) / 8, u_tiles), 128, 0, stream>>>(
+        gr_up_collapse_hw16_r256_hc4_kernel<2><<<dim3(u_tiles, (H + 7) / 8), 128, 0, stream>>>(
             tmp_f32, up_w, normed_f32, out_mixed, rows, H);
         check_cuda(cudaGetLastError(), "gr_up_collapse_hw16_r256_hc4_kernel<2>");
-    } else {
-        const int u_tiles = (rows + 3) / 4;
-        gr_up_collapse_hw16_r256_hc4_kernel<4><<<dim3((H + 7) / 8, u_tiles), 128, 0, stream>>>(
-            tmp_f32, up_w, normed_f32, out_mixed, rows, H);
-        check_cuda(cudaGetLastError(), "gr_up_collapse_hw16_r256_hc4_kernel<4>");
     }
 }
 
