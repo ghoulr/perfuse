@@ -8,6 +8,22 @@ pub struct Image {
     pub start: u32 = 0u32
 }
 
+/// Limit the encoder grid before expanding prompt placeholders or allocating device memory.
+@derive(Copy)
+pub struct ImageLimit {
+    priv tokens: u32 = 16384u32
+}
+
+pub fn ImageLimit.model_default() -> ImageLimit { ImageLimit {} }
+
+pub fn ImageLimit.from_pixels(pixels: u64) -> ImageLimit fails { EngineError } {
+    if pixels == 0u64 { return ImageLimit {} }
+    if pixels < 65536u64 || pixels > 16777216u64 {
+        fail EngineError.InvalidConfig { msg: "--image-max-pixels must be 0 or in 65536..16777216" }
+    }
+    ImageLimit { tokens: (pixels / 1024u64).to_u32() }
+}
+
 pub fn image_placeholder() -> str {
     "<|vision_start|><|image_pad|><|vision_end|>"
 }
@@ -49,7 +65,7 @@ priv fn jpeg_size(data: [u8]) -> (u32, u32) fails { EngineError } {
     fail EngineError.InvalidConfig { msg: "expected an 8-bit baseline grayscale or RGB JPEG" }
 }
 
-priv fn image_grid(height: u32, width: u32) -> (u32, u32) fails { EngineError } {
+priv fn image_grid(height: u32, width: u32, limit: ImageLimit = ImageLimit {}) -> (u32, u32) fails { EngineError } {
     let pixels = height.to_u64() * width.to_u64()
     if pixels == 0u64 || pixels > 67108864u64 ||
         std.num.max(height, width) > 200u32 * std.num.min(height, width) {
@@ -61,28 +77,31 @@ priv fn image_grid(height: u32, width: u32) -> (u32, u32) fails { EngineError } 
     let cols = w.round_ties_even().to_u32()
     if rows * cols < 64u32 {
         let scale = (64.0 / (h * w)).sqrt()
-        return ((h * scale).ceil().to_u32(), (w * scale).ceil().to_u32())
+        rows = (h * scale).ceil().to_u32()
+        cols = (w * scale).ceil().to_u32()
     }
-    if rows * cols > 16384u32 {
-        let scale = (h * w / 16384.0).sqrt()
-        return ((h / scale).floor().to_u32(), (w / scale).floor().to_u32())
+    if rows * cols > limit.tokens {
+        let scale = (h * w / limit.tokens.to_f64()).sqrt()
+        // Very narrow images still need at least one token on each axis.
+        rows = std.num.max(1u32, std.num.min(limit.tokens, (h / scale).floor().to_u32()))
+        cols = std.num.max(1u32, std.num.min(limit.tokens / rows, (w / scale).floor().to_u32()))
     }
     (rows, cols)
 }
 
-pub fn Image.from_bytes(move bytes: Vec<u8>) -> Image fails { EngineError } {
+pub fn Image.from_bytes(move bytes: Vec<u8>, limit: ImageLimit = ImageLimit {}) -> Image fails { EngineError } {
     let (h, w) = jpeg_size(bytes.view_of())?
-    let (rows, cols) = image_grid(h, w)?
+    let (rows, cols) = image_grid(h, w, limit)?
     Image { bytes, rows, cols }
 }
 
-pub fn Image.from_file(path: str) -> Image needs { std.sys.Fs } fails { EngineError } {
+pub fn Image.from_file(path: str, limit: ImageLimit = ImageLimit {}) -> Image needs { std.sys.Fs } fails { EngineError } {
     try {
         let info = std.sys.Fs.stat(path)?
         if info.kind != .File || info.len > 16777216u64 {
             fail EngineError.InvalidConfig { msg: "expected a regular image file up to 16 MiB" }
         }
-        Image.from_bytes(std.sys.Fs.read(path)?)?
+        Image.from_bytes(std.sys.Fs.read(path)?, limit)?
     } catch {
         std.sys.IoError { .. } => fail EngineError.Io { msg: "cannot read image" }
         _ => ?

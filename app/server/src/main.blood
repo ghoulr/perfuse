@@ -11,6 +11,7 @@ priv const HELP: str = r#"Usage: perfuse-server --model DIR [options]
   --num-kv-blocks N          Shared pool of 16-token pages (default 512)
   --max-batched-tokens N     Scheduler token budget per step (default 512)
   --kv-cache-dtype fp16|int4 KV format (default fp16; int4 for Qwen4)
+  --image-max-pixels N       Per-image encoder pixel cap (default 0 uses the model limit)
   --offload-mib N            Qwen4 target VRAM savings in MiB (default 0)
   --no-prefix-caching        Disable cross-request prefix reuse
   --vision                   Enable Qwen4 image input
@@ -40,6 +41,7 @@ priv struct ServerArgs {
     max_queue: u64
     num_kv_blocks: u32
     offload_mib: u32
+    image_limit: core.ImageLimit
     engine_cfg: engine.EngineConfig
     mtp_config: core.MtpConfig
     use_fp8: bool
@@ -73,6 +75,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let max_queue = 64u64
     let num_kv_blocks = 512u32
     let offload_mib = 0u32
+    let image_limit = core.ImageLimit.model_default()
     let mode = engine.ScheduleMode.Solo
     let max_num_seqs = 0u32
     let prefix_caching = true
@@ -213,6 +216,12 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
                 mtp_config.vocab_blocks = .Some(n.to_u32())
             }
             i += 2u64
+        } else if arg == "--image-max-pixels" {
+            if i + 1u64 >= args.len() {
+                fail core.EngineError.InvalidConfig { msg: "missing value for --image-max-pixels" }
+            }
+            image_limit = core.ImageLimit.from_pixels(parse_u64_flag(args[i + 1u64], arg)?)?
+            i += 2u64
         } else if arg == "--offload-mib" {
             if i + 1u64 >= args.len() {
                 fail core.EngineError.InvalidConfig { msg: "missing value for --offload-mib" }
@@ -272,7 +281,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         dynamic_draft: dynamic_draft || draft_tokens == 0u32,
         record_draft_stats,
     }
-    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_model, max_seq_len, max_queue, num_kv_blocks, engine_cfg, mtp_config, use_fp8, draft_model, kv_cache_dtype, offload_mib, enable_vision }
+    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_model, max_seq_len, max_queue, num_kv_blocks, engine_cfg, mtp_config, use_fp8, draft_model, kv_cache_dtype, offload_mib, image_limit, enable_vision }
 }
 
 priv fn run_server(
@@ -320,6 +329,7 @@ priv fn run_server(
     api.serve_on_signals(move model, tok, move signals, api.ServerOptions {
         host_any: cfg.host_any,
         image_dir: cfg.image_dir.clone(),
+        image_limit: cfg.image_limit,
         port: cfg.port,
         asr_enabled: !cfg.asr_model.is_empty(),
         model_id,

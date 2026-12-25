@@ -2,6 +2,7 @@ namespace api
 
 pub struct ServerOptions {
     pub image_dir: str = ""
+    pub image_limit: core.ImageLimit = core.ImageLimit.model_default()
     pub host_any: bool = false
     pub port: u16 = 8000u16
     pub model_id: str
@@ -441,7 +442,13 @@ priv fn pull_flight(
     http.PullStep.Wait
 }
 
-priv fn read_image(url: str, dir: str) -> core.Image needs { std.sys.Fs } fails { core.EngineError } {
+@derive(Copy)
+priv struct ImageInput {
+    token: u32
+    limit: core.ImageLimit
+}
+
+priv fn read_image(url: str, dir: str, limit: core.ImageLimit) -> core.Image needs { std.sys.Fs } fails { core.EngineError } {
     let prefix = "data:image/jpeg;base64,"
     if url.starts_with(prefix) {
         let bytes = try {
@@ -449,37 +456,37 @@ priv fn read_image(url: str, dir: str) -> core.Image needs { std.sys.Fs } fails 
         } catch {
             std.Malformed { .. } => fail core.EngineError.InvalidConfig { msg: "invalid base64 image" }
         }
-        return core.Image.from_bytes(move bytes)?
+        return core.Image.from_bytes(move bytes, limit)?
     }
     let name = if url.starts_with("file://") { url[7u64..url.len()].clone() } else { url.clone() }
     if dir.is_empty() || name.is_empty() || name.starts_with(".") ||
         name.contains("/") || name.contains("\\") || name.contains(":") || name.contains("\0") {
         fail core.EngineError.InvalidConfig { msg: "expected a JPEG data URI or a filename under --image-dir" }
     }
-    core.Image.from_file(std.path.join(dir, name))?
+    core.Image.from_file(std.path.join(dir, name), limit)?
 }
 
 priv fn prepare_images(
     urls: [str],
     dir: str,
-    token: Option<u32>,
+    input: Option<ImageInput>,
     mut ids: Vec<u32>,
     capacity: u32,
 ) -> Vec<core.Image> needs { std.sys.Fs } fails { core.EngineError } {
-    let .Some(id) = token else {
+    let .Some(spec) = input else {
         fail core.EngineError.InvalidConfig { msg: "image input requires a vision model (pass --vision for Qwen4) and a CUDA backend with nvJPEG" }
     }
     let images: Vec<core.Image> = []
     let size = 0u64
     for url in urls {
-        let image = read_image(url, dir)?
+        let image = read_image(url, dir, spec.limit)?
         size += image.bytes.len()
         if size > 16777216u64 {
             fail core.EngineError.InvalidConfig { msg: "combined image size exceeds 16 MiB" }
         }
         images.push(image)
     }
-    core.expand_images(mut ids, mut images, id, capacity)?
+    core.expand_images(mut ids, mut images, spec.token, capacity)?
     images
 }
 
@@ -617,7 +624,7 @@ priv fn remove_flight(flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>, fi
 priv layer OpenAiExchange(
     vl: bool,
     is_qwen4: bool,
-    image_token: Option<u32>,
+    image_input: Option<ImageInput>,
     image_dir: str,
     model_id: str,
     model_created: u64,
@@ -725,7 +732,7 @@ priv layer OpenAiExchange(
                         }
                         let images: Vec<core.Image> = if chat_req.image_urls.is_empty() { [] } else {
                             try {
-                                prepare_images(chat_req.image_urls.view_of(), image_dir, image_token, mut prompt_ids, max_seq_len)?
+                                prepare_images(chat_req.image_urls.view_of(), image_dir, image_input, mut prompt_ids, max_seq_len)?
                             } catch {
                                 e => return http.Outcome.Reply(error_reply(Error.BadRequest { msg: "$e" }))
                             }
@@ -835,7 +842,7 @@ priv fn run_server_with_asr(
     worker_sig: std.sys.SignalWatcher,
     vl: bool,
     is_qwen4: bool,
-    image_token: Option<u32>,
+    image_input: Option<ImageInput>,
     dir: str,
     model_id: str,
     model_created: u64,
@@ -865,7 +872,7 @@ priv fn run_server_with_asr(
                 scope {
                     let t_pool = fork { pool.run() }
                     let run_err = provide {
-                        OpenAiExchange(vl, is_qwen4, image_token, dir, model_id, model_created, true, effective_max_seq, max_queue, tok_copy, tx, stats, flights),
+                        OpenAiExchange(vl, is_qwen4, image_input, dir, model_id, model_created, true, effective_max_seq, max_queue, tok_copy, tx, stats, flights),
                         http.Ticker.None,
                         http.WorkerLane.FromPool(pool),
                         http.PipeLane.None,
@@ -910,9 +917,9 @@ pub fn serve_on_signals(
     let asr_enabled = opts.asr_enabled
     let vl = model.meta.vision.is_some()
     let is_qwen4 = model.meta.qwen4.is_some()
-    let image_token = if model.supports_images() && model.meta.vision is .Some(v) {
-        Option<u32>.Some(v.image_token_id)
-    } else { Option<u32>.None }
+    let image_input = if model.supports_images() && model.meta.vision is .Some(v) {
+        Option<ImageInput>.Some(ImageInput { token: v.image_token_id, limit: opts.image_limit })
+    } else { Option<ImageInput>.None }
     let image_dir = std.sync.Shared.new(opts.image_dir.clone())
     defer std.sync.Shared.release(move image_dir)
     let model_created = now_unix_secs()
@@ -923,7 +930,7 @@ pub fn serve_on_signals(
             port: opts.port,
             // Multipart bodies are buffered before worker admission. Bound the uploading connections too.
             max_conns: if asr_enabled { std.u64.saturating_add(opts.max_queue, ASR_EXTRA_CONNECTIONS) } else { 0u64 },
-            config: http.Config { max_body: if image_token.is_some() { 24u64 * 1048576u64 } else { 1048576u64 } },
+            config: http.Config { max_body: if image_input.is_some() { 24u64 * 1048576u64 } else { 1048576u64 } },
             drain_ms: opts.drain_ms,
         })?
     } catch {
@@ -1017,7 +1024,7 @@ pub fn serve_on_signals(
                                     worker_sig,
                                     vl,
                                     is_qwen4,
-                                    image_token,
+                                    image_input,
                                     dir,
                                     model_id,
                                     model_created,
@@ -1030,7 +1037,7 @@ pub fn serve_on_signals(
                                 )
                             } else {
                                 provide {
-                                    OpenAiExchange(vl, is_qwen4, image_token, dir, model_id, model_created, false, effective_max_seq, max_queue, tok_copy, tx, stats, flights),
+                                    OpenAiExchange(vl, is_qwen4, image_input, dir, model_id, model_created, false, effective_max_seq, max_queue, tok_copy, tx, stats, flights),
                                     http.Ticker.None,
                                     http.SseHub.None,
                                     http.WorkerLane.None,
