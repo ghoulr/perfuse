@@ -772,6 +772,34 @@ __global__ void gr_apply_kernel(
     }
 }
 
+__device__ __forceinline__ float4 add_scaled(float4 v, float scale, float4 y) {
+    return make_float4(fmaf(scale, y.x, v.x), fmaf(scale, y.y, v.y),
+                       fmaf(scale, y.z, v.z), fmaf(scale, y.w, v.w));
+}
+
+// Complete a 32-way split-K output projection directly in the four residual streams.
+__global__ void finish_attention_apply(
+    const float* __restrict__ partial, const fp16* __restrict__ scale, float* __restrict__ streams,
+    const float* __restrict__ post
+) {
+    const int t = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int col = blockIdx.x * 128 + lane * 4;
+    auto* dst = reinterpret_cast<float4*>(streams) + t * 2048 + col / 4;
+    float4 prev[4];
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) prev[h] = dst[h * 512];
+    const auto w = *reinterpret_cast<const exl3::Pack<fp16>*>(scale + col);
+    const float* part = partial + (blockIdx.x * gridDim.y + t) * 32 * 128 + lane * 4;
+    float v[4] = {};
+    exl3::reduce_ordered_f4<32, false>(part, 32, v);
+    exl3::Pack<float> y;
+    exl3::finish_column_group(v, w, y.v, lane, false);
+    const auto result = make_float4(y.v[0], y.v[1], y.v[2], y.v[3]);
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) dst[h * 512] = add_scaled(prev[h], post[t * 4 + h], result);
+}
+
 // Vectorized gr_apply across flattened [T, HC, H / 4] when (H & 3) == 0.
 __global__ void gr_apply_vec4_kernel(
     float* __restrict__ streams,   // [T, HC, H]
@@ -789,12 +817,7 @@ __global__ void gr_apply_vec4_kernel(
     const float p = post[th];
     const float4 yv = reinterpret_cast<const float4*>(y + static_cast<size_t>(t) * H)[d4];
     float4* sp = reinterpret_cast<float4*>(streams) + idx;
-    float4 sv = *sp;
-    sv.x = fmaf(p, yv.x, sv.x);
-    sv.y = fmaf(p, yv.y, sv.y);
-    sv.z = fmaf(p, yv.z, sv.z);
-    sv.w = fmaf(p, yv.w, sv.w);
-    *sp = sv;
+    *sp = add_scaled(*sp, p, yv);
 }
 
 // ============================================================================
@@ -2720,13 +2743,14 @@ __global__ void silu_mul_2buf_fp16_kernel(
 // out[t, d] += sigmoid(dot(x[t], gate_w)) * sh_out[t, d]
 // FAST_H2048 specializes aligned H == 2048 (blockDim == 256) with single-barrier
 // reduction and overlapped float4 output update while preserving exact FP order.
-template<bool FAST_H2048 = false>
+// For short batches one block per stream and half-row also applies the residual.
+template<bool FAST_H2048, bool Apply = false>
 __global__ void moe_add_shared_gate_kernel(
     const fp16* __restrict__ x,      // [T, H]
     const fp16* __restrict__ gate_w, // [H]
     const float* __restrict__ sh_out,// [T, H]
     float* __restrict__ out,         // [T, H]
-    int H
+    int H, float* __restrict__ streams, const float* __restrict__ post
 ) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -2747,8 +2771,17 @@ __global__ void moe_add_shared_gate_kernel(
         }
         const float4* sh4 = reinterpret_cast<const float4*>(sh_out + base);
         float4* out4 = reinterpret_cast<float4*>(out + base);
-        float4 sv0 = sh4[tid], sv1 = sh4[tid + 256];
-        float4 ov0 = out4[tid], ov1 = out4[tid + 256];
+        const int off = tid + (blockIdx.y & 1) * 256;
+        const float4 sv = sh4[off], ov = out4[off];
+        const size_t h = size_t(t) * 4 + (blockIdx.y >> 1);
+        const size_t idx = h * 512 + off;
+        float4 v, sv1, ov1;
+        if constexpr (Apply) {
+            v = reinterpret_cast<const float4*>(streams)[idx];
+        } else {
+            sv1 = sh4[tid + 256];
+            ov1 = out4[tid + 256];
+        }
 
         float dot = 0.0f;
         #pragma unroll
@@ -2766,10 +2799,13 @@ __global__ void moe_add_shared_gate_kernel(
         float tot = ((s0 + s4) + (s2 + s6)) + ((s1 + s5) + (s3 + s7));
         float g = 1.0f / (1.0f + expf(-tot));
 
-        ov0.x += g * sv0.x; ov0.y += g * sv0.y; ov0.z += g * sv0.z; ov0.w += g * sv0.w;
-        ov1.x += g * sv1.x; ov1.y += g * sv1.y; ov1.z += g * sv1.z; ov1.w += g * sv1.w;
-        out4[tid] = ov0;
-        out4[tid + 256] = ov1;
+        const float4 y = add_scaled(ov, g, sv);
+        if constexpr (Apply) {
+            reinterpret_cast<float4*>(streams)[idx] = add_scaled(v, post[h], y);
+        } else {
+            out4[tid] = y;
+            out4[tid + 256] = add_scaled(ov1, g, sv1);
+        }
         return;
     }
 
@@ -4302,6 +4338,34 @@ struct Engine {
     }
 
     template <typename State>
+    void project_attention_output(State& st, const exl3::Matrix& m, const fp16* x, float* streams,
+                                  int T, int inputs, bool defer_apply) {
+        const int H = static_cast<int>(model_cfg.hidden_size);
+        const int HC = static_cast<int>(cfg.hc_count);
+        // Both 4096 -> 2048 formats split into 32 consecutive 128-element products.
+        if (!defer_apply && T <= HC_FAST_MAX_ROWS && HC == 4 && inputs == 4096 && H == 2048 &&
+            m.codebook == 2 && m.parts() == 1 && (m.rate2 == 10 || m.rate2 == 8)) {
+            static_assert(exl3::extra_partials >= HC_FAST_MAX_ROWS * 2048 * 32);
+            float* p = st.exl_scratch.partial.template as<float>();
+            dim3 grid(16, 1, 32);
+            if (m.rate2 == 10) {
+                exl3::fused_splitk_product<10, false, 4, 1, 2, float, 1, 32, true>
+                    <<<grid, 128, 0, st.stream>>>(x, {m, p}, nullptr, nullptr, T, inputs, H, H, false, nullptr);
+            } else {
+                exl3::project_mul1_4bit<8, false><<<grid, 256, 0, st.stream>>>(x, {m, p}, T, inputs);
+            }
+            finish_attention_apply<<<dim3(16, T), 32, 0, st.stream>>>(p, m.svh.as<fp16>(), streams, hc_post.as<float>());
+        } else {
+            exl3::project(st.stream, m, T, inputs, H, x, sublayer_out.as<float>(), st.exl_scratch, false);
+            if (!defer_apply) {
+                run_gr_apply(st.stream, streams, sublayer_out.as<float>(), hc_post.as<float>(),
+                             T, HC, H, "gr_apply_kernel(attn)");
+            }
+        }
+        check_cuda(cudaGetLastError(), "qwen4 attention output");
+    }
+
+    template <typename State>
     void run_full_attention_sublayer(
         State& st,
         const Qwen4Layer& ly,
@@ -4325,7 +4389,6 @@ struct Engine {
         bool defer_apply = false
     ) {
         const int H = static_cast<int>(model_cfg.hidden_size);
-        const int HC = static_cast<int>(cfg.hc_count);
         const int NH = static_cast<int>(model_cfg.num_attention_heads);
         const int NKV = static_cast<int>(model_cfg.num_key_value_heads);
         const int D = static_cast<int>(model_cfg.head_dim);
@@ -4492,14 +4555,7 @@ struct Engine {
             fa.attn_out, fa.gate, qn);
         check_cuda(cudaGetLastError(), "mul_sigmoid_fp16_kernel");
 
-        exl3::project(st.stream, ly.o_proj, T, Q_DIM, H, fa.attn_out,
-                      sublayer_out.as<float>(), st.exl_scratch, false);
-        check_cuda(cudaGetLastError(), "qwen4 attn sublayer");
-
-        if (!defer_apply) {
-            run_gr_apply(st.stream, streams, sublayer_out.as<float>(), hc_post.as<float>(),
-                         T, HC, H, "gr_apply_kernel(attn)");
-        }
+        project_attention_output(st, ly.o_proj, fa.attn_out, streams, T, Q_DIM, defer_apply);
     }
 
     template <typename State>
@@ -4663,19 +4719,16 @@ struct Engine {
         }
         exl3::project(st.stream, ly.sh_down_proj, T, SH_I, H, mv.sh_act,
                       mv.sh_out, st.exl_scratch, false);
-        if (H == 2048 &&
-            ((reinterpret_cast<uintptr_t>(mv.sh_out) | reinterpret_cast<uintptr_t>(sublayer_out.as<float>())) & 15) == 0) {
-            moe_add_shared_gate_kernel<true><<<T, 256, 0, st.stream>>>(
-                sublayer_in.as<fp16>(), ly.shared_gate.as<fp16>(), mv.sh_out,
-                sublayer_out.as<float>(), H);
-        } else {
-            moe_add_shared_gate_kernel<false><<<T, 256, 0, st.stream>>>(
-                sublayer_in.as<fp16>(), ly.shared_gate.as<fp16>(), mv.sh_out,
-                sublayer_out.as<float>(), H);
-        }
+        const bool fast = H == 2048 &&
+            ((reinterpret_cast<uintptr_t>(mv.sh_out) | reinterpret_cast<uintptr_t>(sublayer_out.as<float>())) & 15) == 0;
+        const bool apply = fast && !defer_apply && HC == 4 && T <= HC_FAST_MAX_ROWS;
+        auto kernel = apply ? moe_add_shared_gate_kernel<true, true>
+                            : fast ? moe_add_shared_gate_kernel<true> : moe_add_shared_gate_kernel<false>;
+        kernel<<<dim3(T, apply ? 8 : 1), 256, 0, st.stream>>>(
+            x, ly.shared_gate.as<fp16>(), mv.sh_out, sublayer_out.as<float>(), H, streams, hc_post.as<float>());
         check_cuda(cudaGetLastError(), "moe_add_shared_gate_kernel");
 
-        if (!defer_apply) {
+        if (!defer_apply && !apply) {
             run_gr_apply(st.stream, streams, sublayer_out.as<float>(), hc_post.as<float>(),
                          T, HC, H, "gr_apply_kernel(mlp)");
         }
@@ -4903,14 +4956,8 @@ struct Engine {
                     check_cuda(cudaGetLastError(), "gdn_gated_rmsnorm_kernel");
                 }
 
-                exl3::project(st.stream, ly.gdn_out, T, v_dim, H, gdn.normed_out,
-                              sublayer_out.as<float>(), st.exl_scratch, false);
-                check_cuda(cudaGetLastError(), "qwen4 attn sublayer");
-
-                if (!fuse_hc_apply) {
-                    run_gr_apply(st.stream, streams_buf.as<float>(), sublayer_out.as<float>(), hc_post.as<float>(),
-                                 T, HC, H, "gr_apply_kernel(attn)");
-                }
+                project_attention_output(st, ly.gdn_out, gdn.normed_out, streams_buf.as<float>(),
+                                         T, v_dim, fuse_hc_apply);
                 pending_apply = fuse_hc_apply;
             }
 
