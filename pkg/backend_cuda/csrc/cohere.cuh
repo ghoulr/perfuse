@@ -125,8 +125,13 @@ struct Engine {
         eos = static_cast<int32_t>(end);
         std::memcpy(default_prompt, prompt, sizeof(default_prompt));
         check_cuda(cudaStreamSynchronize(nullptr), "finish ASR weight uploads");
+        // Favor ASR compute when competing with long LLM prefill and vision work.
+        int greatest_priority = 0;
+        check_cuda(cudaDeviceGetStreamPriorityRange(nullptr, &greatest_priority),
+                   "query ASR stream priority range");
         cudaStream_t created = nullptr;
-        check_cuda(cudaStreamCreateWithFlags(&created, cudaStreamNonBlocking), "create ASR stream");
+        check_cuda(cudaStreamCreateWithPriority(&created, cudaStreamNonBlocking, greatest_priority),
+                   "create ASR stream");
         try {
 #if CUDART_VERSION >= 12040
             decoder.ensure_graph(created, ids.as<int32_t>(), prompt_len);
