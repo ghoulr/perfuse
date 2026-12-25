@@ -926,6 +926,50 @@ test "streaming tool_calls stays invariant across distinct BPE token boundaries 
     let tail_bad = p_bad.finish(tools.view_of())
     completed_bad += tail_bad.completed_tool_calls
     assert completed_bad == 0u64 && p_bad.has_incomplete_tool_call()
+
+    // Non-whitespace garbage between </function> and </tool_call> marks the call malformed & incomplete.
+    let garbage_ids: Vec<u32> = [ctrl_a.tool_call_open]
+    tok_a.encode_segment("\n<function=write_file>\n<parameter=path>\na.txt\n</parameter>\n</function>\nTRAILING_GARBAGE", false, mut garbage_ids)
+    garbage_ids.push(ctrl_a.tool_call_close)
+    let p_garbage = Qwen4ToolStreamParser.new(ctrl_a, false, 12u64, true)
+    let completed_garbage = 0u64
+    for id in garbage_ids {
+        let d = p_garbage.push_token(tok_a, id, tools.view_of())
+        completed_garbage += d.completed_tool_calls
+    }
+    let tail_garbage = p_garbage.finish(tools.view_of())
+    completed_garbage += tail_garbage.completed_tool_calls
+    assert completed_garbage == 0u64 && p_garbage.has_incomplete_tool_call()
+
+    // Missing outer </tool_call> after </function> before a new <tool_call> opens MUST flag incomplete.
+    let missing_close_ids: Vec<u32> = [ctrl_a.tool_call_open]
+    tok_a.encode_segment("\n<function=write_file>\n<parameter=path>\na.txt\n</parameter>\n</function>\n", false, mut missing_close_ids)
+    missing_close_ids.push(ctrl_a.tool_call_open)
+    tok_a.encode_segment("\n<function=write_file>\n<parameter=path>\nb.txt\n</parameter>\n</function>\n", false, mut missing_close_ids)
+    missing_close_ids.push(ctrl_a.tool_call_close)
+    let p_missing = Qwen4ToolStreamParser.new(ctrl_a, false, 13u64, true)
+    let completed_missing = 0u64
+    for id in missing_close_ids {
+        let d = p_missing.push_token(tok_a, id, tools.view_of())
+        completed_missing += d.completed_tool_calls
+    }
+    let tail_missing = p_missing.finish(tools.view_of())
+    completed_missing += tail_missing.completed_tool_calls
+    assert completed_missing == 1u64 && p_missing.has_incomplete_tool_call()
+
+    // Pure ASCII whitespace between </function> and </tool_call> remains valid and complete.
+    let ws_ids: Vec<u32> = [ctrl_a.tool_call_open]
+    tok_a.encode_segment("\n<function=write_file>\n<parameter=path>\nc.txt\n</parameter>\n</function>\n  \t\r\n", false, mut ws_ids)
+    ws_ids.push(ctrl_a.tool_call_close)
+    let p_ws = Qwen4ToolStreamParser.new(ctrl_a, false, 14u64, true)
+    let completed_ws = 0u64
+    for id in ws_ids {
+        let d = p_ws.push_token(tok_a, id, tools.view_of())
+        completed_ws += d.completed_tool_calls
+    }
+    let tail_ws = p_ws.finish(tools.view_of())
+    completed_ws += tail_ws.completed_tool_calls
+    assert completed_ws == 1u64 && !p_ws.has_incomplete_tool_call()
 }
 
 test "HTTP stop sequence halts thinking with cached_tokens and max_tokens=0 non-streaming completes without stalling" {

@@ -514,6 +514,41 @@ priv fn prefill_budget(running: Vec<SeqState>, waiting: Vec<SeqState>, capacity:
     available
 }
 
+priv fn restore_skipped(mut running: Vec<SeqState>, move skipped: Vec<SeqState>) {
+    while !skipped.is_empty() {
+        let back_opt: Option<SeqState> = try {
+            Option<SeqState>.Some(skipped.pop_linear()?)
+        } catch {
+            NotFound => Option<SeqState>.None
+        }
+        if move back_opt is .Some(s) {
+            running.push_linear(move s)
+        }
+    }
+    std.Vec.drain_with(move skipped, { move s => running.push_linear(move s) })
+}
+
+/// Pops the newest preemptible (non-finished) sequence from `running`, leaving any
+/// already-finished `pending_finish` sequences in place so they are never re-queued.
+priv fn pop_preemptible_victim(mut running: Vec<SeqState>) -> Option<SeqState> {
+    let skipped = Vec.new_linear<SeqState>()
+    while !running.is_empty() {
+        let top_opt: Option<SeqState> = try {
+            Option<SeqState>.Some(running.pop_linear()?)
+        } catch {
+            NotFound => Option<SeqState>.None
+        }
+        let .Some(s) = move top_opt else { break }
+        if !s.pending_finish && !s.resources_released {
+            restore_skipped(mut running, move skipped)
+            return Option<SeqState>.Some(move s)
+        }
+        skipped.push_linear(move s)
+    }
+    restore_skipped(mut running, move skipped)
+    Option<SeqState>.None
+}
+
 /// The new step may read one token still on the device. Never preempt a
 /// sequence until its previous sample is available for recomputation.
 priv fn schedule_running(
@@ -554,14 +589,11 @@ priv fn schedule_running(
             // Drain this ticket, then retry with preemption enabled.
             budget = 0u64
         } else {
-            let victim_opt: Option<SeqState> = try {
-                Option<SeqState>.Some(running.pop_linear()?)
-            } catch {
-                NotFound => Option<SeqState>.None
-            }
-            if move victim_opt is .Some(victim) {
+            if pop_preemptible_victim(mut running) is .Some(victim) {
                 reset_kv(mut victim, mut alloc)
                 victims.push_linear(move victim)
+            } else {
+                budget = 0u64
             }
         }
     }
@@ -614,10 +646,6 @@ priv fn admit_waiting(
             } else if s.images.is_empty() {
                 alloc.reuse(s.all_tokens, mut s.blocks)
             } else { 0u64 }
-            if !s.admitted_recorded {
-                s.admitted_recorded = true
-                s.cached_tokens = std.num.min(start, n)
-            }
             s.num_computed = start.to_u32()
             s.published = start / alloc.block_size.to_u64()
             let want = std.num.min(n - start, budget)
@@ -626,6 +654,10 @@ priv fn admit_waiting(
                 .None => want
             }
             if take > 0u64 && alloc_blocks_for_seq(mut s, start + take, mut alloc) {
+                if !s.admitted_recorded {
+                    s.admitted_recorded = true
+                    s.cached_tokens = std.num.min(start, n)
+                }
                 if media_ready(mut s, model, start + take) {
                     s.step_tokens = take.to_u32()
                     budget -= take

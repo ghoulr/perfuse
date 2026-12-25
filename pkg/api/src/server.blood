@@ -927,8 +927,10 @@ priv fn submit_generation(
     match cmd_tx.try_send(move eng_req) {
         .Ok(()) => ()
         .Err(.Full { item }) => {
-            engine.EngineRequest.drop_unused(move item)
+            // Roll back FlightState BEFORE dropping item (which closes ev_ch) so the reactor
+            // cannot observe ChannelClosed and return 500 before we answer 429.
             let (still_there, reclaimed) = rollback_flight(flights, fid)
+            engine.EngineRequest.drop_unused(move item)
             if !still_there {
                 cancel_opt_job(move reclaimed)
                 cancel_opt_job(move deferred_job)
@@ -938,8 +940,8 @@ priv fn submit_generation(
             return (finish_with_opt_job(move reply_job, http.Outcome.Reply(error_reply(Error.TooManyRequests { msg: "inference queue is full" }))), false)
         }
         .Err(.Closed { item }) => {
-            engine.EngineRequest.drop_unused(move item)
             let (still_there, reclaimed) = rollback_flight(flights, fid)
+            engine.EngineRequest.drop_unused(move item)
             if !still_there {
                 cancel_opt_job(move reclaimed)
                 cancel_opt_job(move deferred_job)

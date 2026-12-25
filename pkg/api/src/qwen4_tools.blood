@@ -1366,7 +1366,21 @@ priv fn advance_tool_call_parser(
                 p.tc_buf = p.tc_buf[pos + PARAM_CLOSE_MARKER.len()..p.tc_buf.len()].clone()
                 p.tc_phase = .ExpectParamOrEnd
             }
-            .DoneFunction | .Malformed => {
+            .DoneFunction => {
+                // Only whitespace is allowed between `</function>` and `</tool_call>`.
+                let ws = skip_leading_ascii_ws(p.tc_buf)
+                if ws > 0u64 {
+                    p.tc_buf = p.tc_buf[ws..p.tc_buf.len()].clone()
+                }
+                if !p.tc_buf.is_empty() {
+                    p.tc_phase = .Malformed
+                    if p.emitted_header {
+                        p.incomplete_tool_call = true
+                    }
+                }
+                break
+            }
+            .Malformed => {
                 break
             }
         }
@@ -1423,9 +1437,9 @@ pub fn Qwen4ToolStreamParser.push_token(
                 reset_tool_call_state(mut p)
                 p.state = if p.next_tool_index > 0u64 { .AfterToolCall } else { .InContent }
             } else if id == p.ctrl.tool_call_open {
-                // Recover from an unclosed <tool_call> by starting the new call cleanly,
-                // marking the abandoned header as incomplete so finish_reason stays honest.
-                if p.emitted_header && !((p.tc_phase is .DoneFunction) && p.closed_json) {
+                // Missing closing </tool_call> before a new <tool_call> starts:
+                // mark any previously emitted header incomplete even if </function> closed.
+                if p.emitted_header {
                     p.incomplete_tool_call = true
                 }
                 reset_tool_call_state(mut p)

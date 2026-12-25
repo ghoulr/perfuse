@@ -298,7 +298,7 @@ priv fn solo_preempt_secondary(
     model: core.LoadedModel,
     mut sent: bool,
 ) -> bool needs { core.ModelRunner } {
-    if running.len() <= 1u64 { return false }
+    if running.len() <= 1u64 || running[1].pending_finish || running[1].resources_released { return false }
     let victim_opt: Option<SeqState> = try {
         Option<SeqState>.Some(running.pop_linear()?)
     } catch {

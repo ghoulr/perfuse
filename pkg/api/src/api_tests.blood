@@ -878,3 +878,113 @@ test "large LLM request preprocessing runs on CPU worker pool without blocking S
         assert ok
     }
 }
+
+test "cmd_tx Full rolls back flight before dropping ev_ch so non-streaming returns 429 instead of 500" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let tok = make_test_tokenizer()?
+        let tok_shared = std.sync.Shared.new(tok.clone())
+        defer std.sync.Shared.release(move tok_shared)
+
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig {
+            config: http.Config { max_body: CONTROL_ROUTE_MAX_BODY },
+            drain_ms: 500u64,
+        })?
+        defer handle.release()
+        let port = srv.port()
+        let h_cli = handle.share()
+        defer h_cli.release()
+
+        let srv_ch = std.sync.Channel.new<http.BoundServer>(1u64)
+        match srv_ch.try_send(move srv) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => http.BoundServer.close(move item)
+            .Err(.Closed { item }) => http.BoundServer.close(move item)
+        }
+        defer std.sync.Channel.close_drain(move srv_ch, { move s => http.BoundServer.close(move s) })
+
+        // Pre-fill a 1-slot command channel (with no engine draining it) while max_queue=8 so
+        // submit_generation registers FlightState and then hits cmd_tx.try_send -> .Err(.Full).
+        let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(1u64)
+        let dummy_ev = std.sync.Channel.new<engine.TokenEvent>(1u64)
+        defer std.sync.Channel.release(move dummy_ev)
+        let dummy_req = engine.EngineRequest.new(
+            [1u32], 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), dummy_ev.sink(),
+        )
+        match cmd_ch.try_send(move dummy_req) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => { engine.EngineRequest.drop_unused(move item); assert false }
+            .Err(.Closed { item }) => { engine.EngineRequest.drop_unused(move item); assert false }
+        }
+        let cmd_tx = cmd_ch.sink()
+        defer std.sync.Sink.release(move cmd_tx)
+        defer std.sync.Channel.close_drain(move cmd_ch, { move r => engine.EngineRequest.drop_unused(move r) })
+
+        let flights_probe = flights_store_new()
+        let flights_srv = flights_probe.share()
+        defer flights_store_drop(move flights_probe)
+
+        let ok = scope {
+            let t_srv = fork {
+                let tx = cmd_tx.share()
+                defer std.sync.Sink.release(move tx)
+                let tref = tok_shared.share()
+                defer std.sync.Shared.release(move tref)
+                let fref = flights_srv.share()
+                defer flights_store_drop(move fref)
+                if (try srv_ch.recv()) is .Ok(wsrv) {
+                    let stats = std.sync.Shared.new_mutex(DraftStats {})
+                    defer std.sync.Shared.release_mutex(move stats)
+                    let health = engine_health_new()
+                    defer std.sync.Shared.release_mutex(move health)
+                    let token_cache = tokenizer.TokenCache.new()
+                    defer token_cache.release()
+                    let err = provide { asr.Disabled } {
+                        run_reactor_with_workers(
+                            move wsrv,
+                            move Option<std.sys.SignalWatcher>.None,
+                            false,
+                            false,
+                            .None,
+                            "",
+                            "qwen3",
+                            1700000000u64,
+                            false,
+                            4096u32,
+                            8u64,
+                            tref,
+                            token_cache,
+                            tx,
+                            stats,
+                            health,
+                            fref,
+                            GenerationDefaults {},
+                        )
+                    }
+                    assert err.is_none()
+                }
+            }
+
+            let res = try {
+                let body: [u8] = r#"{"model":"qwen3","messages":[{"role":"user","content":"hi"}]}"#
+                for _ in 0u32..4u32 {
+                    let r = test_post(port, "/v1/chat/completions", "application/json", body)?
+                    assert r.status == 429u16
+                    let cur = std.json.Cursor.new(r.body.view_of())
+                    assert cur.field("error")?.field("code")?.as_str()? == "queue_full"
+                }
+                true
+            } catch {
+                _ => false
+            }
+
+            h_cli.shutdown()
+            std.tasks.Task.join_ok<()>(move t_srv)
+            res
+        }
+        flights_store_drop(move flights_srv)
+        assert ok
+        let leaked = std.sync.Shared.with_mutex(flights_probe, { fs => fs.items.len() + fs.pending_preproc.len() })
+        assert leaked == 0u64
+    }
+}
