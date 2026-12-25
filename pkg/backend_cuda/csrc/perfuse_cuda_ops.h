@@ -96,8 +96,12 @@ int32_t perfuse_cuda_configure_draft(uint64_t handle, uint32_t vocab_size);
 int32_t perfuse_cuda_configure_exl3(uint64_t handle);
 int32_t perfuse_cuda_configure_qwen4(uint64_t handle, const PerfuseCudaQwen4Config* config,
                                      const uint8_t* model_dir_ptr, size_t model_dir_len);
-int32_t perfuse_cuda_configure_qwen4_offload(uint64_t handle, uint32_t offload_mib,
-                                             const uint64_t* expert_bytes_ptr, size_t expert_bytes_len);
+/* Pass empty slices first. Returns 1 (state unchanged) when per-expert
+ * trellis sizes and cold-to-hot order are needed, 0 on success, -1 on error. */
+int32_t perfuse_cuda_configure_qwen4_offload_ordered(
+    uint64_t handle, uint32_t offload_mib,
+    const uint64_t* expert_bytes_ptr, size_t expert_bytes_len,
+    const uint32_t* expert_order_ptr, size_t expert_order_len);
 int32_t perfuse_cuda_configure_qwen4_mtp(uint64_t handle);
 int32_t perfuse_cuda_configure_qwen4_mtp_rounds(uint64_t handle);
 /* UINT32_MAX selects automatic n-gram size or draft vocab blocks. Zero disables

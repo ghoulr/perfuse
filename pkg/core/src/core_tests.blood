@@ -470,7 +470,7 @@ test "kv cache dtype rejects non-Qwen4, unsupported head_dim, and unknown names"
     assert (try q4_d128.validate_kv_cache_dtype()).is_err()
 }
 
-test "offload_mib rejects non-Qwen4 or non-EXL3 checkpoints and scans expert trellis sizes" {
+test "offload_mib rejects non-Qwen4 or non-EXL3 checkpoints" {
     let st = std.sync.Shared.new_mutex(FakeState { slot0: [], slot1: [], next_slot: 0u32 })
     defer std.sync.Shared.release_mutex(move st)
     provide { std.sys.Host, FakeRunner(st) } {
@@ -517,15 +517,97 @@ test "offload_mib rejects non-Qwen4 or non-EXL3 checkpoints and scans expert tre
             .Err(EngineError.InvalidConfig { msg }) => assert msg.contains("Qwen4 EXL3")
             .Err(_) => assert false
         }
-        // Mixed-bitrate expert trellis header scan returns exact per-expert totals and ignores MTP.
-        let hdr = r#"{"model.language_model.layers.0.mlp.experts.0.gate_proj.trellis":{"dtype":"I16","shape":[2],"data_offsets":[0,4]},"model.language_model.layers.0.mlp.experts.0.up_proj.trellis":{"dtype":"I16","shape":[2],"data_offsets":[4,8]},"model.language_model.layers.0.mlp.experts.0.down_proj.trellis":{"dtype":"I16","shape":[2],"data_offsets":[8,12]},"model.language_model.layers.0.mlp.experts.1.gate_proj.trellis":{"dtype":"I16","shape":[4],"data_offsets":[12,20]},"model.language_model.layers.0.mlp.experts.1.up_proj.trellis":{"dtype":"I16","shape":[4],"data_offsets":[20,28]},"model.language_model.layers.0.mlp.experts.1.down_proj.trellis":{"dtype":"I16","shape":[4],"data_offsets":[28,36]},"mtp.layers.0.mlp.experts.0.gate_proj.trellis":{"dtype":"I16","shape":[2],"data_offsets":[36,40]}}"#
-        let data = std.bytes.Bytes.new()
-        data.push_u64_le(hdr.len())
-        data.push_str(hdr)
-        for _ in 0u64..10u64 { data.push_u32_le(0u32) }
-        std.sys.Fs.write(dir.join("model.safetensors")?, std.bytes.Bytes.into_vec(move data))?
-        let sizes = scan_qwen4_expert_trellis_bytes(dir.path(), 1u32, 2u32)?
-        assert sizes.len() == 2u64 && sizes[0] == 12u64 && sizes[1] == 24u64
+    }
+}
+
+priv fn write_raw_safetensors(path: str, hdr_str: str, payload: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(hdr_str.len())
+    b.push_str(hdr_str)
+    b.push_bytes(payload)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+test "offload plan keeps mixed trellis sizes and ranks main experts across shards" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let index: Vec<str> = []
+        // Write each layer's experts to the other layer's router shard.
+        for layer in 0u64..2u64 {
+            let file = "$layer.safetensors"
+            let gate = "model.language_model.layers.$layer.mlp.gate.weight"
+            let payload = std.bytes.Bytes.new()
+            let fields: Vec<str> = []
+            let dtype = if layer == 0u64 { "F16" } else { "BF16" }
+            let first = if layer == 0u64 { -2.0f32 } else { -0.25f32 }
+            for v in [first, 0.5f32, -0.75f32, -0.25f32, 0.25f32, -0.75f32] {
+                let bits = if dtype == "F16" { std.f16.to_bits(v.to_f16()) }
+                    else { (std.f32.to_bits(v) >> 16u32).to_u16() }
+                payload.push_u16_le(bits)
+            }
+            index.push("\"$gate\":\"$file\"")
+            fields.push("\"$gate\":{\"dtype\":\"$dtype\",\"shape\":[3,2],\"data_offsets\":[0,12]}")
+            if layer == 0u64 {
+                let extra = "model.layers.2.mlp.gate.weight"
+                index.push("\"$extra\":\"$file\"")
+                fields.push("\"$extra\":{\"dtype\":\"I16\",\"shape\":[1],\"data_offsets\":[12,14]}")
+                payload.push_u16_le(0u16)
+            }
+            for e in 0u64..3u64 {
+                for proj in ["gate", "up", "down"] {
+                    let key = "model.layers.${1u64 - layer}.mlp.experts.$e.${proj}_proj.trellis"
+                    let start = payload.len()
+                    let count = e + 1u64
+                    for _ in 0u64..count { payload.push_u16_le(0u16) }
+                    index.push("\"$key\":\"$file\"")
+                    fields.push("\"$key\":{\"dtype\":\"I16\",\"shape\":[$count],\"data_offsets\":[$start,${payload.len()}]}")
+                }
+            }
+            let joined = std.text.join(fields, ",")
+            let header = "{$joined}"
+            write_raw_safetensors(dir.join(file)?, header, payload.view_of())?
+        }
+        let weights = std.text.join(index, ",")
+        std.sys.write_text(dir.join("model.safetensors.index.json")?, "{\"weight_map\":{$weights}}")?
+        let plan = scan_qwen4_offload_plan(dir.path(), 2u32, 3u32, 2u32)?
+        assert plan.expert_bytes.len() == 6u64 && plan.expert_order.len() == 6u64
+        assert plan.expert_bytes[0] == 6u64 && plan.expert_bytes[1] == 12u64 && plan.expert_bytes[2] == 18u64
+        // The last two experts tie. Higher IDs go first, as in the previous policy.
+        assert plan.expert_order[0] == 2u32 && plan.expert_order[1] == 1u32 && plan.expert_order[2] == 0u32
+        assert plan.expert_order[3] == 0u32 && plan.expert_order[4] == 2u32 && plan.expert_order[5] == 1u32
+    }
+}
+
+priv fn expect_router_error(dir: str, expected: str) needs { std.sys.Fs } {
+    match try scan_qwen4_offload_plan(dir, 1u32, 1u32, 1u32) {
+        .Err(EngineError.InvalidWeights { msg }) => assert msg.contains(expected)
+        _ => assert false
+    }
+}
+
+test "router scan rejects duplicate, missing, malformed and non-finite weights" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("model.safetensors")?
+        let gate = "model.layers.0.mlp.gate.weight"
+        write_shard(path, "other")?
+        expect_router_error(dir.path(), "missing router gate")
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_u32_le(0x7F800000u32)
+        for dtype in ["F16", "BF16", "F32", "I16"] {
+            let n = if dtype == "F32" { 4u64 } else { 2u64 }
+            let hdr = "{\"${gate}\":{\"dtype\":\"$dtype\",\"shape\":[1,1],\"data_offsets\":[0,$n]}}"
+            write_raw_safetensors(path, hdr, bytes.view_of()[4u64 - n..4u64])?
+            expect_router_error(dir.path(), if dtype == "I16" { "unsupported dtype" } else { "non-finite router gate" })
+        }
+        write_shard(path, gate)?
+        expect_router_error(dir.path(), "unexpected shape")
+        let dup = r#"{"model.layers.0.mlp.gate.weight":{"dtype":"F16","shape":[1,1],"data_offsets":[0,2]},
+            "model.language_model.layers.0.mlp.gate.weight":{"dtype":"F16","shape":[1,1],"data_offsets":[2,4]}}"#
+        write_raw_safetensors(path, dup, bytes.view_of())?
+        expect_router_error(dir.path(), "duplicate router gate")
     }
 }
 

@@ -211,50 +211,109 @@ priv fn shard_names(names: Map<str, str>) -> Set<str> {
     shards
 }
 
-priv fn scan_expert_shard(
-    dir: str,
-    shard: str,
-    mut tensors: Map<str, u64>,
-) needs { std.sys.Fs } fails { EngineError } {
-    let file = SafetensorsFile.open(std.path.join(dir, shard))?
-    defer SafetensorsFile.close(move file)
+pub struct Qwen4OffloadPlan {
+    pub expert_bytes: Vec<u64>
+    pub expert_order: Vec<u32>
+}
+
+priv struct ExpertScore {
+    expert: u32
+    l1: f64
+}
+
+priv fn normalize_qwen4_name(raw: str) -> str {
     let prefix = "model.language_model."
-    for entry in file.tensors {
-        if !entry.name.ends_with(".trellis") || !entry.name.contains(".mlp.experts.") { continue }
-        let name = if entry.name.starts_with(prefix) {
-            "model.${entry.name[prefix.len()..entry.name.len()]}"
-        } else {
-            entry.name.clone()
-        }
-        if tensors.contains(name) {
-            fail EngineError.InvalidWeights { msg: "duplicate expert trellis tensor: $name" }
-        }
-        tensors.insert(name, entry.data_end - entry.data_start)
+    if raw.starts_with(prefix) {
+        "model.${raw[prefix.len()..raw.len()]}"
+    } else {
+        raw.clone()
     }
 }
 
-/// Read only shard headers. Each main-model expert may have a different bitrate.
-priv fn scan_qwen4_expert_trellis_bytes(
-    dir: str,
-    num_layers: u32,
-    num_experts: u32,
-) -> Vec<u64> needs { std.sys.Fs } fails { EngineError } {
-    if num_layers == 0u32 || num_layers > 64u32 || num_experts == 0u32 || num_experts > 512u32 {
-        fail EngineError.InvalidConfig { msg: "unsupported Qwen4 layer or expert count for --offload-mib" }
+// A low router row L1 norm is a proxy for infrequent selection, not a usage count.
+priv fn rank_router_experts(
+    entry: TensorEntry, bytes: [u8], num_experts: u32, hidden_size: u32,
+) -> Vec<u32> fails { EngineError } {
+    if entry.shape.len() != 2u64 || entry.shape[0] != num_experts.to_i64() ||
+        entry.shape[1] != hidden_size.to_i64() {
+        fail EngineError.InvalidWeights { msg: "unexpected shape for router gate tensor: ${entry.name}" }
+    }
+    let scores: Vec<ExpertScore> = Vec.with_capacity(num_experts.to_u64())
+    let width = hidden_size.to_u64()
+    for e in 0u64..num_experts.to_u64() {
+        let sum = 0.0
+        for i in e * width..(e + 1u64) * width {
+            let v = match entry.dtype {
+                .F16 => std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(bytes, i * 2u64)))
+                .Bf16 => std.f32.from_bits(std.bytes.load_u16_le(bytes, i * 2u64).to_u32() << 16u32)
+                .F32 => std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4u64))
+                _ => fail EngineError.InvalidWeights { msg: "unsupported dtype for router gate tensor: ${entry.name}" }
+            }
+            sum += (if v < 0.0f32 { -v } else { v }).to_f64()
+        }
+        if !std.f64.is_finite(sum) {
+            fail EngineError.InvalidWeights { msg: "non-finite router gate weight in ${entry.name}" }
+        }
+        scores.push(ExpertScore { expert: e.to_u32(), l1: sum })
+    }
+    scores.sort_by { a, b =>
+        if a.l1 < b.l1 { std.Ordering.Less }
+        else if a.l1 > b.l1 { std.Ordering.Greater }
+        else { b.expert.cmp(a.expert) }
+    }
+    let order: Vec<u32> = Vec.with_capacity(scores.len())
+    for score in scores { order.push(score.expert) }
+    order
+}
+
+/// Read only the shard headers and router rows. Each expert can have a different bitrate.
+pub fn scan_qwen4_offload_plan(
+    dir: str, num_layers: u32, num_experts: u32, hidden_size: u32,
+) -> Qwen4OffloadPlan needs { std.sys.Fs } fails { EngineError } {
+    if num_layers == 0u32 || num_layers > 64u32 || num_experts == 0u32 || num_experts > 512u32 || hidden_size == 0u32 {
+        fail EngineError.InvalidConfig { msg: "unsupported Qwen4 dimensions for --offload-mib" }
+    }
+    let path = std.path.join(dir, "model.safetensors.index.json")
+    let shards = if file_exists(path)? { shard_names(weight_map(read_json(path)?)?) } else {
+        let single: Set<str> = Set.new()
+        let _ = single.insert("model.safetensors")
+        single
     }
     let tensors: Map<str, u64> = Map.new()
-    let path = std.path.join(dir, "model.safetensors.index.json")
-    if !file_exists(path)? {
-        scan_expert_shard(dir, "model.safetensors", mut tensors)?
-    } else {
-        let names = weight_map(read_json(path)?)?
-        for file in shard_names(names).items_view() {
-            scan_expert_shard(dir, file, mut tensors)?
+    let gates: Map<str, Vec<u32>> = Map.new()
+    for layer in 0u64..num_layers.to_u64() {
+        gates.insert("model.layers.$layer.mlp.gate.weight", [])
+    }
+    for shard in shards.items_view() {
+        let file = SafetensorsFile.open(std.path.join(dir, shard))?
+        defer SafetensorsFile.close(move file)
+        for entry in file.tensors {
+            if entry.name.ends_with(".trellis") && entry.name.contains(".mlp.experts.") {
+                let name = normalize_qwen4_name(entry.name)
+                if tensors.contains(name) {
+                    fail EngineError.InvalidWeights { msg: "duplicate expert trellis tensor: $name" }
+                }
+                tensors.insert(name, entry.data_end - entry.data_start)
+            } else if entry.name.ends_with(".mlp.gate.weight") {
+                let name = normalize_qwen4_name(entry.name)
+                let .Some(previous) = gates.get_view(name) else { continue }
+                if !previous.is_empty() {
+                    fail EngineError.InvalidWeights { msg: "duplicate router gate tensor: $name" }
+                }
+                gates.insert(name, rank_router_experts(entry, file.tensor_bytes(entry), num_experts, hidden_size)?)
+            }
         }
     }
-    let sizes: Vec<u64> = Vec.with_capacity(num_layers.to_u64() * num_experts.to_u64())
+    let total_experts = num_layers.to_u64() * num_experts.to_u64()
+    let orders: Vec<u32> = Vec.with_capacity(total_experts)
+    let sizes: Vec<u64> = Vec.with_capacity(total_experts)
     for layer in 0u64..num_layers.to_u64() {
+        let order = gates.remove("model.layers.$layer.mlp.gate.weight") ?? []
+        if order.is_empty() {
+            fail EngineError.InvalidWeights { msg: "missing router gate tensor for layer $layer" }
+        }
         for expert in 0u64..num_experts.to_u64() {
+            orders.push(order[expert])
             let total = 0u64
             for proj in ["gate", "up", "down"] {
                 let name = "model.layers.$layer.mlp.experts.$expert.${proj}_proj.trellis"
@@ -269,7 +328,7 @@ priv fn scan_qwen4_expert_trellis_bytes(
             sizes.push(total)
         }
     }
-    sizes
+    Qwen4OffloadPlan { expert_bytes: sizes, expert_order: orders }
 }
 
 priv fn is_exl3_quantization(raw: str) -> bool fails { EngineError } {

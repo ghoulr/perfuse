@@ -53,9 +53,12 @@ struct OffloadPool {
         return r;
     }
 
-    // The table stores the combined gate, up and down trellis bytes per expert.
-    void init(const PerfuseCudaModelConfig& mcfg, const PerfuseCudaQwen4Config& qcfg,
+    // The byte table stores the combined gate, up and down trellis bytes per expert.
+    // When experts are offloaded, expert_order_ptr supplies each layer's permutation
+    // of 0..num_experts-1 ordered from coldest to hottest.
+    bool init(const PerfuseCudaModelConfig& mcfg, const PerfuseCudaQwen4Config& qcfg,
               uint32_t offload_mib, const uint64_t* expert_bytes_ptr, size_t expert_bytes_len,
+              const uint32_t* expert_order_ptr = nullptr, size_t expert_order_len = 0,
               const PerfuseCudaVisionConfig* vcfg = nullptr) {
         if (offload_mib == 0) {
             throw std::runtime_error("offload_mib must be > 0 when initializing OffloadPool");
@@ -96,24 +99,8 @@ struct OffloadPool {
                 std::to_string(min_mib) + " MiB)");
         }
 
-        if (budget_bytes == embed_bytes) return;
+        if (budget_bytes == embed_bytes) return true;
 
-        size_t total_experts = static_cast<size_t>(num_layers) * static_cast<size_t>(num_experts);
-        if (!expert_bytes_ptr || expert_bytes_len != total_experts) {
-            throw std::runtime_error("missing or mismatched Qwen4 expert trellis byte table for --offload-mib");
-        }
-
-        uint64_t total_expert_bytes = 0;
-        for (size_t i = 0; i < total_experts; ++i) {
-            uint64_t eb = expert_bytes_ptr[i];
-            if (eb == 0) {
-                throw std::runtime_error("missing main-model expert trellis weights for --offload-mib");
-            }
-            if (eb > UINT64_MAX - total_expert_bytes) {
-                throw std::runtime_error("expert trellis byte sum overflow");
-            }
-            total_expert_bytes += eb;
-        }
         uint64_t vision_block_bytes = 0;
         uint64_t vision_staging_bytes = 0;
         uint64_t max_vision_net = 0;
@@ -139,15 +126,9 @@ struct OffloadPool {
             max_vision_net = total_vision_gross - vision_staging_bytes;
         }
 
-        const uint64_t total_offloadable = checked_add_u64(
-            checked_add_u64(embed_bytes, max_vision_net, "offloadable weight byte sum overflow"),
-            total_expert_bytes, "offloadable weight byte sum overflow");
-        if (budget_bytes > total_offloadable) {
-            throw std::runtime_error(
-                "offload budget (" + std::to_string(offload_mib) +
-                " MiB) exceeds offloadable Qwen4 weights (" +
-                std::to_string(total_offloadable / MIB) + " MiB)");
-        }
+        // Let the loader skip the shard scan entirely for embedding / vision-only budgets.
+        const bool need_experts = budget_bytes - embed_bytes > max_vision_net;
+        if (need_experts && !expert_bytes_len && !expert_order_len) return false;
 
         uint64_t target = budget_bytes - embed_bytes;
 
@@ -176,15 +157,60 @@ struct OffloadPool {
             target = (target > vision_net) ? (target - vision_net) : 0;
         }
 
-        // Visit the last expert of every layer, then the next-to-last, etc.
+        if (!target) return true;
+
+        const size_t total_experts = static_cast<size_t>(num_layers) * static_cast<size_t>(num_experts);
+        if (!expert_bytes_ptr || expert_bytes_len != total_experts) {
+            throw std::runtime_error("missing or mismatched Qwen4 expert trellis byte table for --offload-mib");
+        }
+
+        uint64_t total_expert_bytes = 0;
+        for (size_t i = 0; i < total_experts; ++i) {
+            uint64_t eb = expert_bytes_ptr[i];
+            if (eb == 0) {
+                throw std::runtime_error("missing main-model expert trellis weights for --offload-mib");
+            }
+            if (eb > UINT64_MAX - total_expert_bytes) {
+                throw std::runtime_error("expert trellis byte sum overflow");
+            }
+            total_expert_bytes += eb;
+        }
+        const uint64_t total_offloadable = checked_add_u64(
+            checked_add_u64(embed_bytes, max_vision_net, "offloadable weight byte sum overflow"),
+            total_expert_bytes, "offloadable weight byte sum overflow");
+        if (budget_bytes > total_offloadable) {
+            throw std::runtime_error(
+                "offload budget (" + std::to_string(offload_mib) +
+                " MiB) exceeds offloadable Qwen4 weights (" +
+                std::to_string(total_offloadable / MIB) + " MiB)");
+        }
+
+        if (!expert_order_ptr || expert_order_len != total_experts) {
+            throw std::runtime_error("missing or mismatched Qwen4 expert offload order for --offload-mib");
+        }
+        std::vector<uint8_t> seen(num_experts);
+        for (uint32_t l = 0; l < num_layers; ++l) {
+            std::fill(seen.begin(), seen.end(), 0);
+            const uint32_t* layer_order = expert_order_ptr + static_cast<size_t>(l) * num_experts;
+            for (uint32_t rank = 0; rank < num_experts; ++rank) {
+                const uint32_t e = layer_order[rank];
+                if (e >= num_experts || seen[e]) {
+                    throw std::runtime_error("invalid Qwen4 expert offload order permutation");
+                }
+                seen[e] = 1;
+            }
+        }
+
+        // Visit the coldest expert of every layer, then the next coldest, etc.
         // Bit-reversed order spreads the final partial round across depth.
-        for (uint32_t e = num_experts; e > 0 && remaining_bytes < target; --e) {
+        for (uint32_t rank = 0; rank < num_experts && remaining_bytes < target; ++rank) {
             for (uint32_t i = 0; i < 64 && remaining_bytes < target; ++i) {
                 uint32_t l = reverse6(i);
                 if (l >= num_layers) continue;
-                remaining_bytes += expert_bytes_ptr[static_cast<size_t>(l) * num_experts + e - 1];
+                const uint32_t e = expert_order_ptr[static_cast<size_t>(l) * num_experts + rank];
+                remaining_bytes += expert_bytes_ptr[static_cast<size_t>(l) * num_experts + e];
                 auto prefix = "model.layers." + std::to_string(l) + ".mlp.experts." +
-                              std::to_string(e - 1) + ".";
+                              std::to_string(e) + ".";
                 pending.emplace(prefix + "gate_proj.trellis", false);
                 pending.emplace(prefix + "up_proj.trellis", false);
                 pending.emplace(prefix + "down_proj.trellis", true);
@@ -192,6 +218,7 @@ struct OffloadPool {
             }
         }
         placement.expert_bytes = remaining_bytes;
+        return true;
     }
 
     static uint8_t* map(PinnedBuf& buf, size_t capacity) {
