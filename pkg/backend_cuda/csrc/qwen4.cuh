@@ -7,6 +7,7 @@
 
 #include "qwen4_gdn_prefill.cuh"
 #include "qwen4_hc_prefill.cuh"
+#include "qwen4_int8_prefill.cuh"
 
 namespace qwen4 {
 
@@ -3831,6 +3832,14 @@ struct Engine {
             load_moe_weights(st, p, ly, stage);
         }
         check_cuda(cudaStreamSynchronize(st.stream), "finalize qwen4 weights");
+        if (model_cfg.int8_prefill && std::none_of(layers.begin(), layers.end(), [&](const auto& ly) {
+                return ly.is_full
+                    ? int8_prefill::supported(ly.q_proj, H) || int8_prefill::supported(ly.o_proj, NH * D)
+                    : int8_prefill::supported(ly.gdn_qkv, H) || int8_prefill::supported(ly.gdn_z, H) ||
+                      int8_prefill::supported(ly.gdn_out, v_dim);
+            })) {
+            throw std::runtime_error("--int8-prefill requires compatible 5-bit mul1 attention projections");
+        }
 
         // Partial RoPE cos/sin cache (rotary_dim / 2 frequencies).
         size_t half_r = cfg.rotary_dim / 2;
@@ -4449,7 +4458,7 @@ struct Engine {
 
     template <typename State>
     void project_attention_output(State& st, const exl3::Matrix& m, const fp16* x, float* streams,
-                                  int T, int inputs, bool defer_apply) {
+                                  int T, int inputs, bool defer_apply, bool int8) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
         // Both 4096 -> 2048 formats split into 32 consecutive 128-element products.
@@ -4466,7 +4475,7 @@ struct Engine {
             }
             finish_attention_apply<<<dim3(16, T), 32, 0, st.stream>>>(p, m.svh.as<fp16>(), streams, hc_post.as<float>());
         } else {
-            exl3::project(st.stream, m, T, inputs, H, x, sublayer_out.as<float>(), st.exl_scratch, false);
+            int8_prefill::project(st, m, T, inputs, x, sublayer_out.as<float>(), int8);
             if (!defer_apply) {
                 run_gr_apply(st.stream, streams, sublayer_out.as<float>(), hc_post.as<float>(),
                              T, HC, H, "gr_apply_kernel(attn)");
@@ -4496,7 +4505,8 @@ struct Engine {
         const ushort2* image_grid = nullptr,
         const QsaRopePos* qsa_pos_ptr = nullptr,
         bool apply_prev = false,
-        bool defer_apply = false
+        bool defer_apply = false,
+        bool int8 = false
     ) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int NH = static_cast<int>(model_cfg.num_attention_heads);
@@ -4514,8 +4524,7 @@ struct Engine {
 
         const FaView fa = fa_view(static_cast<size_t>(T), stage_scratch.ptr);
 
-        exl3::project(st.stream, ly.q_proj, T, H, 2 * Q_DIM, sublayer_in.as<fp16>(),
-                      fa.qg, st.exl_scratch, false);
+        int8_prefill::project(st, ly.q_proj, T, H, sublayer_in.as<fp16>(), fa.qg, int8);
         project_kv(st, ly, fa, T, H);
 
         write_attention_cache(st, ly, meta, fa, layer_k_cache, layer_v_cache, T, NH, image_grid);
@@ -4665,7 +4674,7 @@ struct Engine {
             fa.attn_out, fa.gate, qn);
         check_cuda(cudaGetLastError(), "mul_sigmoid_fp16_kernel");
 
-        project_attention_output(st, ly.o_proj, fa.attn_out, streams, T, Q_DIM, defer_apply);
+        project_attention_output(st, ly.o_proj, fa.attn_out, streams, T, Q_DIM, defer_apply, int8);
     }
 
     template <typename State>
@@ -4897,6 +4906,7 @@ struct Engine {
         }
 
         // 2. Decoder layers
+        const bool int8 = model_cfg.int8_prefill && T >= 256 && num_seqs == 1 && !verify && !media;
         const HcView hcv_check = hc_view(static_cast<size_t>(T), stage_scratch.ptr);
         const bool fuse_hc_apply = !capture && hc_prefill::can_use(
             T, HC_FAST_MAX_ROWS, HC, H, static_cast<int>(cfg.hc_lowrank),
@@ -4965,7 +4975,7 @@ struct Engine {
                     streams_buf.as<float>(), meta, seq_slots_dev, T, num_seqs, max_blocks_stride, use_qsa_sparse, max_q_len,
                     verify ? AttentionPass::Verify : AttentionPass::Target,
                     media ? media->grid : nullptr, qsa_pos_cache.as<QsaRopePos>(),
-                    pending_apply, fuse_hc_apply);
+                    pending_apply, fuse_hc_apply, int8);
                 pending_apply = fuse_hc_apply;
             } else {
                 if (pending_apply) {
@@ -4990,8 +5000,7 @@ struct Engine {
                     ? (verify->saved_gdn_g + static_cast<size_t>(ly.gdn_idx) * verify->max_k * NV)
                     : gdn.g;
 
-                exl3::project(st.stream, ly.gdn_qkv, T, H, fdim_qkv, sublayer_in.as<fp16>(),
-                              qkv_raw_dst, st.exl_scratch, false);
+                int8_prefill::project(st, ly.gdn_qkv, T, H, sublayer_in.as<fp16>(), qkv_raw_dst, int8);
 
                 const int gdn_ksize = static_cast<int>(cfg.linear_conv_kernel_dim);
                 const bool use_prefill_conv = !verify && !capture && T >= gdn_prefill::PREFILL_THRESHOLD &&
@@ -5031,8 +5040,7 @@ struct Engine {
                 }
 
                 // Project z after scan finishes so z/normed_out reuse qkv_conv/prefill storage.
-                exl3::project(st.stream, ly.gdn_z, T, H, v_dim, sublayer_in.as<fp16>(),
-                              gdn.z, st.exl_scratch, false);
+                int8_prefill::project(st, ly.gdn_z, T, H, sublayer_in.as<fp16>(), gdn.z, int8);
 
                 if (T >= 32 && DV == 128) {
                     const size_t total_heads = static_cast<size_t>(T) * static_cast<size_t>(NV);
@@ -5049,7 +5057,7 @@ struct Engine {
                 }
 
                 project_attention_output(st, ly.gdn_out, gdn.normed_out, streams_buf.as<float>(),
-                                         T, v_dim, fuse_hc_apply);
+                                         T, v_dim, fuse_hc_apply, int8);
                 pending_apply = fuse_hc_apply;
             }
 

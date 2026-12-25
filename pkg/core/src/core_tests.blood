@@ -470,7 +470,18 @@ test "kv cache dtype rejects non-Qwen4, unsupported head_dim, and unknown names"
     assert (try q4_d128.validate_kv_cache_dtype()).is_err()
 }
 
-test "offload_mib rejects non-Qwen4 or non-EXL3 checkpoints" {
+priv fn assert_qwen4_features_rejected(dir: str) needs { std.sys.Fs, ModelRunner } {
+    for prefill in [PrefillPrecision.Native, PrefillPrecision.Int8] {
+        let mib = if prefill == .Native { 1024u32 } else { 0u32 }
+        match try LoadedModel.from_dir(dir, 64u32, 4u32, 16u32, false, "", .Fp16, mib, false, MtpConfig {}, 0u32, prefill) {
+            .Ok(m) => { LoadedModel.close(move m); assert false }
+            .Err(EngineError.InvalidConfig { msg }) => assert msg.contains("Qwen4 EXL3")
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "offload and INT8 prefill reject non-Qwen4 or non-EXL3 checkpoints" {
     let st = std.sync.Shared.new_mutex(FakeState { slot0: [], slot1: [], next_slot: 0u32 })
     defer std.sync.Shared.release_mutex(move st)
     provide { std.sys.Host, FakeRunner(st) } {
@@ -490,11 +501,7 @@ test "offload_mib rejects non-Qwen4 or non-EXL3 checkpoints" {
             "quantization_config": { "quant_method": "exl3" }
         }"#)?
         write_shard(dir.join("model.safetensors")?, "a")?
-        match try LoadedModel.from_dir(dir.path(), 64u32, 4u32, 16u32, false, "", .Fp16, 1024u32) {
-            .Ok(m) => { LoadedModel.close(move m); assert false }
-            .Err(EngineError.InvalidConfig { msg }) => assert msg.contains("Qwen4 EXL3")
-            .Err(_) => assert false
-        }
+        assert_qwen4_features_rejected(dir.path())
         // Qwen4 model with non-EXL3 quantization_config must be rejected.
         std.sys.write_text(cfg_path, r#"{
             "model_type": "qwen4_moe",
@@ -512,11 +519,7 @@ test "offload_mib rejects non-Qwen4 or non-EXL3 checkpoints" {
             },
             "quantization_config": { "quant_method": "awq" }
         }"#)?
-        match try LoadedModel.from_dir(dir.path(), 64u32, 4u32, 16u32, false, "", .Fp16, 1024u32) {
-            .Ok(m) => { LoadedModel.close(move m); assert false }
-            .Err(EngineError.InvalidConfig { msg }) => assert msg.contains("Qwen4 EXL3")
-            .Err(_) => assert false
-        }
+        assert_qwen4_features_rejected(dir.path())
     }
 }
 

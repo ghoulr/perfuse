@@ -16,6 +16,7 @@ priv const HELP: str = r#"Usage: perfuse-cli --model DIR (--prompt TEXT | --ids 
   --image-max-pixels N       Per-image encoder pixel cap (default 0 uses the model limit)
   --offload-mib N            Qwen4 target VRAM savings in MiB (default 0)
   --fp8                      Enable online FP8 on supported dense models
+  --int8-prefill             Use approximate INT8 for large Qwen4 EXL3 attention projections
   --draft-model ngram|DIR    N-gram or EAGLE3 directory
 Use perfuse-server --mode solo --draft-model mtp for Qwen4 speculative decoding.
 "#
@@ -37,6 +38,7 @@ priv struct CliArgs {
     offload_mib: u32
     image_limit: core.ImageLimit
     use_fp8: bool
+    prefill: core.PrefillPrecision
     kv_cache_dtype: core.KvCacheDType
     enable_vision: bool
 }
@@ -80,6 +82,7 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
     let offload_mib = 0u32
     let image_limit = core.ImageLimit.model_default()
     let use_fp8 = false
+    let prefill = core.PrefillPrecision.Native
     let kv_cache_dtype = core.KvCacheDType.Fp16
     let enable_vision = false
 
@@ -145,6 +148,9 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
             }
             offload_mib = core.parse_u32_flag(args[i + 1u64], "--offload-mib")?
             i += 2u64
+        } else if arg == "--int8-prefill" {
+            prefill = .Int8
+            i += 1u64
         } else if arg == "--fp8" {
             use_fp8 = true
             i = i + 1u64
@@ -176,7 +182,7 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
     if !image_paths.is_empty() && (!has_prompt || has_ids || has_encode || raw) {
         fail core.EngineError.InvalidConfig { msg: "--image requires a chat --prompt" }
     }
-    CliArgs { image_paths, model_dir, mode, max_new_tokens, sampling, max_seq_len, use_fp8, draft_model, kv_cache_dtype, offload_mib, image_limit, enable_vision }
+    CliArgs { image_paths, model_dir, mode, max_new_tokens, sampling, max_seq_len, use_fp8, prefill, draft_model, kv_cache_dtype, offload_mib, image_limit, enable_vision }
 }
 
 priv fn format_ids(ids: [u32]) -> str {
@@ -231,6 +237,13 @@ priv fn run_stream_prompt(
     std.sys.Stdio.eprintln("perfuse: prompt=${prompt_ids.len()} tok, generated=${count} tok, ttft=${ttft_ms}ms, total=${total_ms}ms")
 }
 
+priv fn CliArgs.load_model(cfg: CliArgs, num_blocks: u32, vision: bool) -> core.LoadedModel needs { std.sys.Fs, core.ModelRunner } fails { core.EngineError } {
+    core.LoadedModel.from_dir(
+        cfg.model_dir, cfg.max_seq_len, num_blocks, core.KV_BLOCK_SIZE, cfg.use_fp8,
+        cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, vision, core.MtpConfig {}, 0u32, cfg.prefill,
+    )?
+}
+
 priv fn run_cli(cfg: CliArgs) needs { std.sys.Fs, std.sys.Stdio, core.ModelRunner } fails { core.EngineError } {
     let num_blocks = core.context_blocks(cfg.max_seq_len)?
     match cfg.mode {
@@ -253,10 +266,10 @@ priv fn run_cli(cfg: CliArgs) needs { std.sys.Fs, std.sys.Stdio, core.ModelRunne
 
             let t1 = std.perf.now_ns()
             let want_vision = cfg.enable_vision || !cfg.image_paths.is_empty()
-            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, num_blocks, core.KV_BLOCK_SIZE, cfg.use_fp8, cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, want_vision)?
+            let model = cfg.load_model(num_blocks, want_vision)?
             defer core.LoadedModel.close(move model)
             let model_ms = (std.perf.now_ns() - t1) / 1000000u64
-            std.sys.Stdio.eprintln("perfuse: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=cuda, fp8=${cfg.use_fp8}, vision=${model.supports_images()}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model}, offload_mib=${cfg.offload_mib})")
+            std.sys.Stdio.eprintln("perfuse: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=cuda, fp8=${cfg.use_fp8}, prefill=${cfg.prefill}, vision=${model.supports_images()}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model}, offload_mib=${cfg.offload_mib})")
 
             let formatted = if raw {
                 text.clone()
@@ -283,10 +296,10 @@ priv fn run_cli(cfg: CliArgs) needs { std.sys.Fs, std.sys.Stdio, core.ModelRunne
         }
         .TokenIds { ids } => {
             let t0 = std.perf.now_ns()
-            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, num_blocks, core.KV_BLOCK_SIZE, cfg.use_fp8, cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, cfg.enable_vision)?
+            let model = cfg.load_model(num_blocks, cfg.enable_vision)?
             defer core.LoadedModel.close(move model)
             let model_ms = (std.perf.now_ns() - t0) / 1000000u64
-            std.sys.Stdio.eprintln("perfuse: loaded model in ${model_ms}ms (backend=cuda, fp8=${cfg.use_fp8}, vision=${model.supports_images()}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model}, offload_mib=${cfg.offload_mib})")
+            std.sys.Stdio.eprintln("perfuse: loaded model in ${model_ms}ms (backend=cuda, fp8=${cfg.use_fp8}, prefill=${cfg.prefill}, vision=${model.supports_images()}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model}, offload_mib=${cfg.offload_mib})")
 
             let t1 = std.perf.now_ns()
             let res = model.generate(ids.view_of(), cfg.max_new_tokens, cfg.sampling)?

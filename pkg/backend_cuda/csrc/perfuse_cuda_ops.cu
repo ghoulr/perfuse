@@ -143,7 +143,7 @@ struct GemmKey {
     int n;
     int k;
     int accum;
-    enum Kind { Dense, Fp8, Bias, GeluBias, FloatOutput } kind;
+    enum Kind { Dense, Fp8, Bias, GeluBias, FloatOutput, Int8 } kind;
 
     bool operator==(const GemmKey& o) const {
         return m == o.m && n == o.n && k == o.k && accum == o.accum && kind == o.kind;
@@ -210,7 +210,9 @@ const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspa
     auto it = cache.find(key);
     if (it != cache.end()) return it->second;
     GemmPlan plan;
-    check_cublas(cublasLtMatmulDescCreate(&plan.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F), "MatmulDescCreate");
+    const bool int8 = key.kind == GemmKey::Int8;
+    check_cublas(cublasLtMatmulDescCreate(&plan.op_desc, int8 ? CUBLAS_COMPUTE_32I : CUBLAS_COMPUTE_32F,
+                                           int8 ? CUDA_R_32I : CUDA_R_32F), "MatmulDescCreate");
     auto set = [&](auto attr, auto value) {
         check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, attr, &value, sizeof(value)), "set projection attribute");
     };
@@ -222,7 +224,7 @@ const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspa
     }
     check_cublas(cublasLtMatrixLayoutCreate(&plan.a_desc, dtype, key.k, key.n, key.k), "LayoutA");
     check_cublas(cublasLtMatrixLayoutCreate(&plan.b_desc, dtype, key.k, key.m, key.k), "LayoutB");
-    const auto output_type = key.kind == GemmKey::FloatOutput ? CUDA_R_32F : dtype;
+    const auto output_type = int8 ? CUDA_R_32I : key.kind == GemmKey::FloatOutput ? CUDA_R_32F : dtype;
     check_cublas(cublasLtMatrixLayoutCreate(&plan.c_desc, output_type, key.n, key.m, key.n), "LayoutC");
 
     cublasLtMatmulPreference_t pref = nullptr;
@@ -3022,6 +3024,9 @@ struct Qwen3CudaState {
     }
 
     void finalize(uint32_t n_blocks, uint32_t blk_size) {
+        if (cfg.int8_prefill && (!qwen4 || !use_exl3)) {
+            throw std::runtime_error("--int8-prefill requires a Qwen4 EXL3 model");
+        }
         if (n_blocks == 0 || blk_size == 0) {
             throw std::runtime_error("num_kv_blocks and block_size must be > 0");
         }

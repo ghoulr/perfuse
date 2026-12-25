@@ -75,7 +75,7 @@ pub struct ModelConfig {
     pub rms_norm_eps: f32
     pub rope_theta: f32
     pub tie_word_embeddings: u8
-    pub _reserved: u8 = 0u8
+    pub int8_prefill: u8 = 0u8
     pub use_fp8: u8 = 0u8
     pub _pad: u8 = 0u8
 }
@@ -144,6 +144,12 @@ pub struct Qwen4Config {
     pub mrope_t: u8 = 0u8
     pub mrope_h: u8 = 0u8
     pub mrope_w: u8 = 0u8
+}
+
+@derive(Copy, Eq, Show)
+pub enum PrefillPrecision {
+    Native
+    Int8
 }
 
 @derive(Copy, Eq, Show)

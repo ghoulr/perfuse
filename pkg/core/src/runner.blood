@@ -157,6 +157,7 @@ pub fn LoadedModel.from_dir(
     enable_vision: bool = false,
     mtp_config: MtpConfig = MtpConfig {},
     max_batched_tokens: u32 = 0u32,
+    prefill: PrefillPrecision = .Native,
 ) -> LoadedModel needs { std.sys.Fs, ModelRunner } fails { EngineError } {
     if num_kv_blocks == 0u32 || block_size == 0u32 {
         fail EngineError.InvalidConfig { msg: "num_kv_blocks and block_size must be > 0" }
@@ -168,10 +169,15 @@ pub fn LoadedModel.from_dir(
     meta.model_dir = model_dir.clone()
     meta.kv_cache_dtype = kv_cache_dtype
     meta.validate_kv_cache_dtype()?
-    if offload_mib > 0u32 {
+    let int8_prefill = prefill == .Int8
+    if offload_mib > 0u32 || int8_prefill {
         if meta.qwen4.is_none() || !is_exl3_quantization(meta.quantization_config)? {
-            fail EngineError.InvalidConfig { msg: "--offload-mib is only supported for Qwen4 EXL3 models" }
+            let flag = if int8_prefill { "--int8-prefill" } else { "--offload-mib" }
+            fail EngineError.InvalidConfig { msg: "$flag is only supported for Qwen4 EXL3 models" }
         }
+    }
+    if int8_prefill { meta.config.int8_prefill = 1u8 }
+    if offload_mib > 0u32 {
         meta.offload_mib = offload_mib
         let limit = if max_batched_tokens == 0u32 { max_seq_len } else { max_batched_tokens }
         meta.max_batched_tokens = std.num.min(limit.to_u64(), num_kv_blocks.to_u64() * block_size.to_u64()).to_u32()

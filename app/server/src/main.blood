@@ -18,6 +18,7 @@ priv const HELP: str = r#"Usage: perfuse-server --model DIR [options]
   --image-dir DIR            Allow JPEG filenames from DIR
   --asr-model FILE           Serve Cohere Transcribe 2 Q5_K GGUF in the same process
   --fp8                      Enable online FP8 on supported dense models
+  --int8-prefill             Use approximate INT8 for large Qwen4 EXL3 attention projections
   --draft-model mtp|ngram|DIR  Qwen4 MTP, n-gram or EAGLE3 directory
 
 Default request parameters (overridden per field by client requests)
@@ -53,6 +54,7 @@ priv struct ServerArgs {
     mtp_config: core.MtpConfig
     defaults: api.GenerationDefaults
     use_fp8: bool
+    prefill: core.PrefillPrecision
     kv_cache_dtype: core.KvCacheDType
     enable_vision: bool
 }
@@ -90,6 +92,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let prefix_caching = true
     let max_batched_tokens = 512u32
     let use_fp8 = false
+    let prefill = core.PrefillPrecision.Native
     let kv_cache_dtype = core.KvCacheDType.Fp16
     let enable_vision = false
 
@@ -241,6 +244,9 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
             }
             offload_mib = v.to_u32()
             i += 2u64
+        } else if arg == "--int8-prefill" {
+            prefill = .Int8
+            i += 1u64
         } else if arg == "--fp8" {
             use_fp8 = true
             i = i + 1u64
@@ -300,7 +306,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         dynamic_draft: dynamic_draft || draft_tokens == 0u32,
         record_draft_stats,
     }
-    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_model, max_seq_len, max_queue, num_kv_blocks, engine_cfg, mtp_config, defaults, use_fp8, draft_model, kv_cache_dtype, offload_mib, image_limit, enable_vision }
+    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_model, max_seq_len, max_queue, num_kv_blocks, engine_cfg, mtp_config, defaults, use_fp8, prefill, draft_model, kv_cache_dtype, offload_mib, image_limit, enable_vision }
 }
 
 priv fn run_server(
@@ -328,11 +334,11 @@ priv fn run_server(
             cfg.max_seq_len.to_u64() * cfg.engine_cfg.max_num_seqs.to_u64()).to_u32()
         let model = core.LoadedModel.from_dir(
             cfg.model_dir, cfg.max_seq_len, cfg.num_kv_blocks, core.KV_BLOCK_SIZE, cfg.use_fp8,
-            cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, cfg.enable_vision, cfg.mtp_config, batch_limit,
+            cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, cfg.enable_vision, cfg.mtp_config, batch_limit, cfg.prefill,
         )?
         let model_ms = (std.perf.now_ns() - t1) / 1000000u64
 
-        std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=cuda, mode=${cfg.engine_cfg.mode}, max_num_seqs=${cfg.engine_cfg.max_num_seqs}, fp8=${cfg.use_fp8}, vision=${model.supports_images()}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model}, offload_mib=${cfg.offload_mib}, kv_blocks=${cfg.num_kv_blocks}x${core.KV_BLOCK_SIZE})")
+        std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=cuda, mode=${cfg.engine_cfg.mode}, max_num_seqs=${cfg.engine_cfg.max_num_seqs}, fp8=${cfg.use_fp8}, prefill=${cfg.prefill}, vision=${model.supports_images()}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model}, offload_mib=${cfg.offload_mib}, kv_blocks=${cfg.num_kv_blocks}x${core.KV_BLOCK_SIZE})")
         if model.mtp_rounds {
             let suffix = if cfg.mtp_config.ngram_size is .Some(n) { "$n" } else { "auto" }
             let blocks = if cfg.mtp_config.vocab_blocks is .Some(n) { "$n" } else { "auto" }
