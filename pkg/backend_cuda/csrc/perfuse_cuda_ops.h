@@ -351,6 +351,94 @@ int32_t perfuse_cuda_qwen4_restore_prefix_snapshot(
 
 void perfuse_cuda_qwen4_clear_prefix_snapshot(uint64_t handle);
 
+/*
+ * Unified L1 (GPU) + L2 (Host Pinned) State Cache & Strata GPU-Assisted KV I/O API.
+ *
+ * - state_pool_configure sets the Host Pinned L2 KV token budget (lazy slab allocation)
+ *   and checkpoint slot limits on GPU L1 and Host Pinned L2.
+ * - checkpoint_save / restore manage multiple independent Exact-End recurrent checkpoints
+ *   (any prefix_len, with or without vision/MTP, supporting PLE Bounded Replay via tail_tokens).
+ * - checkpoint_offload_async / load_async perform async non-blocking D2H write-back and
+ *   checksum-verified H2D reload on a dedicated low-priority IO stream.
+ * - kv_offload_async / kv_load_async gather/scatter paged GPU KV + QSA + MTP planes into
+ *   page-first Host Pinned slabs via SM-capped CUDA kernels with per-page 64-bit integrity checks.
+ */
+typedef struct PerfuseCudaStatePoolInfo {
+    uint64_t kv_page_bytes_gpu;
+    uint64_t kv_page_bytes_host;
+    uint64_t checkpoint_bytes;
+    uint32_t host_kv_capacity_pages;
+    uint32_t host_kv_allocated_pages;
+    uint32_t gpu_checkpoints_used;
+    uint32_t host_checkpoints_used;
+} PerfuseCudaStatePoolInfo;
+
+#define PERFUSE_CUDA_CKPT_PENDING    0
+#define PERFUSE_CUDA_CKPT_READY_GPU  1
+#define PERFUSE_CUDA_CKPT_READY_HOST 2
+#define PERFUSE_CUDA_CKPT_FAILED     3
+
+int32_t perfuse_cuda_state_pool_configure(
+    uint64_t handle,
+    uint64_t host_kv_tokens,
+    uint32_t max_gpu_checkpoints,
+    uint32_t max_host_checkpoints
+);
+
+int32_t perfuse_cuda_state_pool_info(
+    uint64_t handle,
+    PerfuseCudaStatePoolInfo* out_info
+);
+
+int32_t perfuse_cuda_checkpoint_save(
+    uint64_t handle,
+    uint64_t seq_id,
+    uint32_t prefix_len,
+    const uint32_t* tail_tokens_ptr,
+    size_t tail_tokens_len,
+    uint64_t* out_ckpt_id
+);
+
+int32_t perfuse_cuda_checkpoint_restore(
+    uint64_t handle,
+    uint64_t ckpt_id,
+    uint64_t seq_id,
+    uint32_t prefix_len,
+    const uint32_t* tail_tokens_ptr,
+    size_t tail_tokens_len
+);
+
+/* Returns 1 if offloaded/queued, 0 if skipped due to Host L2 unavailability, -1 on error. */
+int32_t perfuse_cuda_checkpoint_offload_async(uint64_t handle, uint64_t ckpt_id);
+int32_t perfuse_cuda_checkpoint_load_async(uint64_t handle, uint64_t ckpt_id);
+int32_t perfuse_cuda_checkpoint_poll(uint64_t handle, uint64_t ckpt_id);
+int32_t perfuse_cuda_checkpoint_sync(uint64_t handle, uint64_t ckpt_id);
+void perfuse_cuda_checkpoint_free(uint64_t handle, uint64_t ckpt_id);
+
+int32_t perfuse_cuda_kv_offload_async(
+    uint64_t handle,
+    const uint32_t* gpu_blocks_ptr,
+    size_t gpu_blocks_len,
+    const uint32_t* host_slots_ptr,
+    size_t host_slots_len,
+    uint64_t* out_op_id
+);
+
+int32_t perfuse_cuda_kv_load_async(
+    uint64_t handle,
+    const uint32_t* host_slots_ptr,
+    size_t host_slots_len,
+    const uint32_t* gpu_blocks_ptr,
+    size_t gpu_blocks_len,
+    uint64_t* out_op_id
+);
+
+/* Returns 0 = pending, 1 = done ok, 2 = done failed/corrupt, -1 = error. */
+int32_t perfuse_cuda_kv_transfer_poll(uint64_t handle, uint64_t op_id);
+/* Returns 1 = verified ok, 0 = failed/corrupt, -1 = error. Consumes op_id. */
+int32_t perfuse_cuda_kv_transfer_sync(uint64_t handle, uint64_t op_id);
+void perfuse_cuda_kv_host_free(uint64_t handle, const uint32_t* host_slots_ptr, size_t host_slots_len);
+
 void perfuse_cuda_destroy(uint64_t handle);
 
 #ifdef __cplusplus

@@ -1930,6 +1930,7 @@ struct StepMetadata {
 #include "qwen4.cuh"
 #include "qwen4_mtp.cuh"
 #include "qwen4_mtp_rounds.cuh"
+#include "state_cache.cuh"
 
 struct Qwen3CudaState {
     std::unique_ptr<speculative::Decoder> draft;
@@ -1988,6 +1989,8 @@ struct Qwen3CudaState {
     int graph_max_blocks = 0;
     std::vector<DeviceBuf> k_cache;
     std::vector<DeviceBuf> v_cache;
+    state_io::StrataKvPool kv_pool;
+    state_io::CheckpointPool ckpt_pool;
 
     // Persistent activation & metadata scratchpads.
     DeviceBuf hidden_buf;
@@ -2027,6 +2030,8 @@ struct Qwen3CudaState {
             cudaStreamDestroy(copy_stream);
         }
         if (qwen4 && qwen4->ple_stream) cudaStreamSynchronize(qwen4->ple_stream);
+        ckpt_pool.destroy();
+        kv_pool.destroy();
         qwen4_mtp_rounds.reset();
         qwen4_mtp.reset();
         qwen4.reset();
@@ -3125,6 +3130,7 @@ struct Qwen3CudaState {
             if (qwen4_mtp_rounds) {
                 qwen4_mtp_rounds->finalize(*this, *qwen4, *qwen4_mtp);
             }
+            init_state_pools();
             raw_weights.clear();
             finalized = true;
             return;
@@ -3248,6 +3254,7 @@ struct Qwen3CudaState {
             if (graph_max_blocks > 48) speculative_graph(48);
             speculative_graph(graph_max_blocks);
         }
+        init_state_pools();
         finalized = true;
     }
 
@@ -3750,6 +3757,322 @@ struct Qwen3CudaState {
 
     void qwen4_clear_prefix_snapshot() {
         if (qwen4) qwen4->prefix_snapshot = {};
+    }
+
+    // ========================================================================
+    // Unified L1/L2 State Cache & Strata KV Transfer (Milestone J3)
+    // ========================================================================
+
+    void init_state_pools() {
+        std::vector<std::pair<void*, uint32_t>> planes;
+        if (qwen4) {
+            const uint32_t kv_page = static_cast<uint32_t>(
+                qwen4->kv_layer_bytes(1u, block_size));
+            for (int i = 0; i < qwen4->num_full_layers; ++i) {
+                planes.emplace_back(k_cache[i].ptr, kv_page);
+            }
+            for (int i = 0; i < qwen4->num_full_layers; ++i) {
+                planes.emplace_back(v_cache[i].ptr, kv_page);
+            }
+            if (qwen4->qsa_active) {
+                const uint32_t pools_per_blk = block_size / qwen4->cfg.indexer_compress_ratio;
+                const uint32_t qsa_page = pools_per_blk * qwen4->cfg.indexer_head_dim * static_cast<uint32_t>(sizeof(__half));
+                for (int i = 0; i < qwen4->num_full_layers; ++i) {
+                    planes.emplace_back(qwen4->qsa_pooled_k_cache[i].ptr, qsa_page);
+                }
+                if (qwen4->qsa_pos_cache.ptr) {
+                    const uint32_t pos_page = pools_per_blk * static_cast<uint32_t>(sizeof(qwen4_kv::QsaRopePos));
+                    planes.emplace_back(qwen4->qsa_pos_cache.ptr, pos_page);
+                }
+            }
+            if (qwen4_mtp && qwen4_mtp->initialized) {
+                planes.emplace_back(qwen4_mtp->k_cache.ptr, kv_page);
+                planes.emplace_back(qwen4_mtp->v_cache.ptr, kv_page);
+                if (qwen4->qsa_active && qwen4_mtp->qsa_pooled_k_cache.ptr) {
+                    const uint32_t pools_per_blk = block_size / qwen4->cfg.indexer_compress_ratio;
+                    const uint32_t qsa_page = pools_per_blk * qwen4->cfg.indexer_head_dim * static_cast<uint32_t>(sizeof(__half));
+                    planes.emplace_back(qwen4_mtp->qsa_pooled_k_cache.ptr, qsa_page);
+                }
+            }
+        } else {
+            const uint32_t kv_page = cfg.num_key_value_heads * block_size * cfg.head_dim * static_cast<uint32_t>(sizeof(__nv_bfloat16));
+            for (uint32_t i = 0; i < cfg.num_hidden_layers; ++i) {
+                planes.emplace_back(k_cache[i].ptr, kv_page);
+            }
+            for (uint32_t i = 0; i < cfg.num_hidden_layers; ++i) {
+                planes.emplace_back(v_cache[i].ptr, kv_page);
+            }
+        }
+        kv_pool.init_geometry(planes, num_kv_blocks, block_size);
+
+        state_io::CheckpointLayout lay{};
+        if (qwen4) {
+            lay.num_gdn_layers = qwen4->num_gdn_layers;
+            lay.gdn_rec_bytes = qwen4->gdn_rec_slot_bytes();
+            lay.gdn_conv_bytes = qwen4->gdn_conv_slot_bytes();
+            lay.ple_conv_bytes = qwen4->ple_conv_slot_bytes();
+            lay.num_full_layers = qwen4->num_full_layers;
+            if (qwen4->qsa_active) {
+                lay.qsa_raw_k_bytes = static_cast<size_t>(qwen4->qsa_hist_len) * qwen4->cfg.indexer_head_dim * sizeof(__half);
+            }
+            if (qwen4_mtp && qwen4_mtp->initialized) {
+                const size_t flat_dim = static_cast<size_t>(qwen4->cfg.hc_count) * cfg.hidden_size;
+                lay.mtp_carry_bytes = flat_dim * sizeof(__half);
+                if (qwen4->qsa_active && qwen4_mtp->qsa_hist_len > 0) {
+                    lay.mtp_qsa_raw_k_bytes = static_cast<size_t>(qwen4_mtp->qsa_hist_len) * qwen4_mtp->qsa_idx_dk * sizeof(__half);
+                }
+            }
+            if (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized && qwen4_mtp_rounds->draft_head.enabled) {
+                const auto& head = qwen4_mtp_rounds->draft_head;
+                lay.draft_mask_bytes = static_cast<size_t>(head.mask_words) * sizeof(uint32_t);
+                lay.draft_scores_bytes = static_cast<size_t>(head.n128) * sizeof(float);
+                lay.draft_active_bytes = static_cast<size_t>(head.active_blocks) * sizeof(uint16_t);
+            }
+            lay.finalize();
+        }
+        ckpt_pool.init(lay, kv_pool.io_stream);
+    }
+
+    void state_pool_configure(uint64_t host_kv_tokens, uint32_t max_gpu_ckpts, uint32_t max_host_ckpts) {
+        if (!finalized) throw std::runtime_error("model must be finalized before configuring state pool");
+        kv_pool.configure_host_tokens(host_kv_tokens);
+        ckpt_pool.configure_limits(max_gpu_ckpts, max_host_ckpts);
+    }
+
+    PerfuseCudaStatePoolInfo state_pool_info() const {
+        if (!finalized) throw std::runtime_error("model must be finalized before querying state pool info");
+        PerfuseCudaStatePoolInfo info{};
+        info.kv_page_bytes_gpu = kv_pool.gpu_page_bytes;
+        info.kv_page_bytes_host = kv_pool.host_page_stride;
+        info.checkpoint_bytes = ckpt_pool.layout.total_bytes;
+        info.host_kv_capacity_pages = kv_pool.capacity_pages;
+        info.host_kv_allocated_pages = kv_pool.allocated_pages;
+        info.gpu_checkpoints_used = ckpt_pool.gpu_used;
+        info.host_checkpoints_used = ckpt_pool.host_used;
+        return info;
+    }
+
+    void transfer_checkpoint_payload(int slot, void* ckpt_gpu_buf, bool restore) {
+        const auto& lay = ckpt_pool.layout;
+        const bool with_mtp = (qwen4_mtp && qwen4_mtp->initialized);
+        const int flat_dim = static_cast<int>(qwen4->cfg.hc_count * cfg.hidden_size);
+        auto* head = (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized && qwen4_mtp_rounds->draft_head.enabled)
+            ? &qwen4_mtp_rounds->draft_head : nullptr;
+
+        if (with_mtp) qwen4_mtp->ensure_carry_capacity(qwen4->pool_capacity, flat_dim, stream);
+        if (head) head->ensure_capacity(qwen4->pool_capacity, stream);
+
+        auto* cursor = static_cast<uint8_t*>(ckpt_gpu_buf);
+        auto copy_seg = [&](DeviceBuf& pool, size_t size) {
+            if (size == 0) return;
+            auto* live = pool.as<uint8_t>() + static_cast<size_t>(slot) * size;
+            check_cuda(cudaMemcpyAsync(restore ? live : cursor, restore ? cursor : live,
+                                       size, cudaMemcpyDeviceToDevice, stream),
+                       restore ? "restore checkpoint state" : "save checkpoint state");
+            cursor += state_io::CheckpointLayout::align16(size);
+        };
+
+        for (int g = 0; g < lay.num_gdn_layers; ++g) {
+            copy_seg(qwen4->gdn_rec_states[g], lay.gdn_rec_bytes);
+            copy_seg(qwen4->gdn_conv_states[g], lay.gdn_conv_bytes);
+        }
+        copy_seg(qwen4->ple_conv_state, lay.ple_conv_bytes);
+        if (lay.qsa_raw_k_bytes) {
+            for (int f = 0; f < lay.num_full_layers; ++f) {
+                copy_seg(qwen4->qsa_raw_k_hist[f], lay.qsa_raw_k_bytes);
+            }
+        }
+        if (lay.mtp_carry_bytes && with_mtp) {
+            copy_seg(qwen4_mtp->carry_hidden, lay.mtp_carry_bytes);
+        }
+        if (lay.mtp_qsa_raw_k_bytes && with_mtp) {
+            copy_seg(qwen4_mtp->qsa_raw_k_hist, lay.mtp_qsa_raw_k_bytes);
+        }
+        if (lay.draft_mask_bytes && head) {
+            copy_seg(head->seq_prompt_mask, lay.draft_mask_bytes);
+            copy_seg(head->seq_scores, lay.draft_scores_bytes);
+            copy_seg(head->seq_active_blocks, lay.draft_active_bytes);
+        }
+    }
+
+    uint64_t checkpoint_save(
+        uint64_t seq_id,
+        uint32_t prefix_len,
+        const uint32_t* tail_tokens_ptr,
+        size_t tail_tokens_len
+    ) {
+        if (!finalized || !qwen4) {
+            throw std::runtime_error("checkpoint_save requires a finalized Qwen4 model");
+        }
+        if (qwen4_mtp_rounds && qwen4_mtp_rounds->pending) {
+            throw std::runtime_error("cannot save checkpoint while an MTP round is pending");
+        }
+        if (qwen4_mtp && qwen4_mtp->poisoned) {
+            throw std::runtime_error("Qwen4 MTP engine is poisoned after a CUDA stream failure");
+        }
+        if (prefix_len == 0 || prefix_len > cfg.max_seq_len || static_cast<int64_t>(prefix_len) > total_kv_slots) {
+            throw std::runtime_error("prefix_len out of range for checkpoint_save");
+        }
+        const int slot = qwen4->find_seq_slot(seq_id);
+        if (slot < 0) {
+            throw std::runtime_error("checkpoint_save unknown sequence id");
+        }
+
+        // Prepare PLE tail history (either from explicit tail_tokens or active slot history).
+        std::vector<int64_t> ple_hist;
+        if (qwen4->has_ple) {
+            const size_t ple_ctx = static_cast<size_t>(qwen4->cfg.ngram_size - 1);
+            if (ple_ctx > 0) {
+                if (tail_tokens_ptr && tail_tokens_len > 0) {
+                    if (tail_tokens_len < ple_ctx) {
+                        throw std::runtime_error("checkpoint_save tail_tokens shorter than ngram_size - 1");
+                    }
+                    for (size_t i = tail_tokens_len - ple_ctx; i < tail_tokens_len; ++i) {
+                        if (tail_tokens_ptr[i] >= cfg.vocab_size) {
+                            throw std::runtime_error("checkpoint_save tail token id out of range");
+                        }
+                    }
+                    ple_hist.assign(tail_tokens_ptr + tail_tokens_len - ple_ctx,
+                                    tail_tokens_ptr + tail_tokens_len);
+                } else {
+                    if (qwen4->ple_stream) {
+                        check_cuda(cudaStreamSynchronize(qwen4->ple_stream), "sync ple for checkpoint_save");
+                    }
+                    ple_hist = qwen4->ple_hist_pool[slot];
+                }
+            }
+        }
+
+        state_io::CheckpointEntry entry;
+        entry.id = ckpt_pool.next_id++;
+        entry.prefix_len = prefix_len;
+        entry.layout_hash = ckpt_pool.layout.layout_hash;
+        entry.generation = ckpt_pool.next_generation++;
+        entry.has_vision = qwen4->seq_has_vision(seq_id);
+        entry.ple_hist = std::move(ple_hist);
+        if (qwen4_mtp && qwen4_mtp->initialized &&
+            static_cast<size_t>(slot) < qwen4_mtp->carry_valid.size()) {
+            entry.carry_valid = (qwen4_mtp->carry_valid[slot] != 0);
+        }
+        if (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized) {
+            if (qwen4_mtp_rounds->draft_head.enabled &&
+                static_cast<size_t>(slot) < qwen4_mtp_rounds->draft_head.seq_ready.size()) {
+                entry.draft_head_ready = (qwen4_mtp_rounds->draft_head.seq_ready[slot] != 0);
+            }
+            if (static_cast<size_t>(slot) < qwen4_mtp_rounds->progress.size()) {
+                const auto& pr = qwen4_mtp_rounds->progress[slot];
+                entry.mtp_progress_len = pr.length;
+                entry.mtp_progress_anchor = pr.anchor;
+                entry.mtp_progress_period = pr.period;
+            }
+        }
+
+        entry.ensure_sync_objects();
+        entry.gpu_buf = ckpt_pool.acquire_gpu_buffer();
+        try {
+            transfer_checkpoint_payload(slot, entry.gpu_buf, false);
+            state_io::CheckpointPool::enqueue_checksum(
+                entry.gpu_buf, ckpt_pool.layout.total_bytes,
+                entry.d_checksum, entry.h_checksum, stream);
+            check_cuda(cudaEventRecord(entry.save_done, stream), "record checkpoint save_done");
+        } catch (...) {
+            ckpt_pool.release_gpu_buffer(entry.gpu_buf);
+            throw;
+        }
+        const uint64_t id = entry.id;
+        ckpt_pool.entries.emplace(id, std::move(entry));
+        return id;
+    }
+
+    void checkpoint_restore(
+        uint64_t ckpt_id,
+        uint64_t seq_id,
+        uint32_t prefix_len,
+        const uint32_t* tail_tokens_ptr,
+        size_t tail_tokens_len
+    ) {
+        if (!finalized || !qwen4) {
+            throw std::runtime_error("checkpoint_restore requires a finalized Qwen4 model");
+        }
+        if (slots[0].pending || slots[1].pending || (qwen4_mtp_rounds && qwen4_mtp_rounds->pending)) {
+            throw std::runtime_error("cannot restore checkpoint while a step or MTP round is pending");
+        }
+        if (qwen4_mtp && qwen4_mtp->poisoned) {
+            throw std::runtime_error("Qwen4 MTP engine is poisoned after a CUDA stream failure");
+        }
+        auto it = ckpt_pool.entries.find(ckpt_id);
+        if (it == ckpt_pool.entries.end()) {
+            throw std::runtime_error("checkpoint_restore unknown checkpoint id");
+        }
+        state_io::CheckpointEntry& entry = it->second;
+        if (entry.state != state_io::CheckpointEntry::State::OnGpu || !entry.gpu_buf) {
+            throw std::runtime_error("checkpoint_restore requires checkpoint to be resident on GPU L1");
+        }
+        if (entry.prefix_len != prefix_len || entry.layout_hash != ckpt_pool.layout.layout_hash) {
+            throw std::runtime_error("checkpoint_restore prefix_len or layout mismatch");
+        }
+        if (qwen4->find_seq_slot(seq_id) >= 0) {
+            throw std::runtime_error("cannot restore checkpoint into an active sequence");
+        }
+
+        // Validate Bounded Replay tail_tokens if provided.
+        std::vector<int64_t> replay_ple_hist;
+        if (qwen4->has_ple) {
+            const size_t ple_ctx = static_cast<size_t>(qwen4->cfg.ngram_size - 1);
+            if (ple_ctx > 0) {
+                if (tail_tokens_ptr && tail_tokens_len > 0) {
+                    if (tail_tokens_len < ple_ctx) {
+                        throw std::runtime_error("checkpoint_restore tail_tokens shorter than ngram_size - 1");
+                    }
+                    for (size_t i = tail_tokens_len - ple_ctx; i < tail_tokens_len; ++i) {
+                        if (tail_tokens_ptr[i] >= cfg.vocab_size) {
+                            throw std::runtime_error("checkpoint_restore tail token id out of range");
+                        }
+                    }
+                    replay_ple_hist.assign(tail_tokens_ptr + tail_tokens_len - ple_ctx,
+                                           tail_tokens_ptr + tail_tokens_len);
+                } else {
+                    replay_ple_hist = entry.ple_hist;
+                }
+            }
+        }
+
+        if (qwen4->ple_stream) {
+            check_cuda(cudaStreamSynchronize(qwen4->ple_stream), "sync ple before checkpoint_restore");
+        }
+
+        qwen4::SeqRecurrentSlot& rec = qwen4->get_or_alloc_seq(seq_id, stream);
+        rec.has_vision = entry.has_vision;
+        const int slot = rec.slot_idx;
+
+        try {
+            transfer_checkpoint_payload(slot, entry.gpu_buf, true);
+            if (qwen4->has_ple) qwen4->ple_hist_pool[slot] = std::move(replay_ple_hist);
+            if (qwen4_mtp && qwen4_mtp->initialized) {
+                qwen4_mtp->carry_valid[slot] = entry.carry_valid ? 1 : 0;
+            }
+            if (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized) {
+                if (qwen4_mtp_rounds->draft_head.enabled) {
+                    if (static_cast<size_t>(slot) < qwen4_mtp_rounds->draft_head.seq_ready.size()) {
+                        qwen4_mtp_rounds->draft_head.seq_ready[slot] = entry.draft_head_ready ? 1 : 0;
+                    }
+                }
+                if (qwen4_mtp_rounds->progress.size() < static_cast<size_t>(qwen4->pool_capacity)) {
+                    qwen4_mtp_rounds->progress.resize(static_cast<size_t>(qwen4->pool_capacity));
+                }
+                qwen4_mtp_rounds->progress[slot] = {
+                    entry.mtp_progress_len ? entry.mtp_progress_len : prefix_len,
+                    entry.mtp_progress_anchor,
+                    entry.mtp_progress_period
+                };
+            }
+        } catch (...) {
+            if (stream) cudaStreamSynchronize(stream);
+            if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot);
+            if (qwen4_mtp) qwen4_mtp->invalidate_seq(slot);
+            qwen4->release_seq(seq_id);
+            throw;
+        }
     }
 };
 
@@ -4632,6 +4955,213 @@ void perfuse_cuda_qwen4_clear_prefix_snapshot(uint64_t handle) {
     if (!handle) return;
     auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
     state->qwen4_clear_prefix_snapshot();
+}
+
+int32_t perfuse_cuda_state_pool_configure(
+    uint64_t handle,
+    uint64_t host_kv_tokens,
+    uint32_t max_gpu_checkpoints,
+    uint32_t max_host_checkpoints
+) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        state->state_pool_configure(host_kv_tokens, max_gpu_checkpoints, max_host_checkpoints);
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_state_pool_info(
+    uint64_t handle,
+    PerfuseCudaStatePoolInfo* out_info
+) {
+    clear_error();
+    if (!handle || !out_info) { set_error("invalid model handle or out_info"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        *out_info = state->state_pool_info();
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_checkpoint_save(
+    uint64_t handle,
+    uint64_t seq_id,
+    uint32_t prefix_len,
+    const uint32_t* tail_tokens_ptr,
+    size_t tail_tokens_len,
+    uint64_t* out_ckpt_id
+) {
+    clear_error();
+    if (!handle || !out_ckpt_id) { set_error("invalid model handle or out_ckpt_id"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        *out_ckpt_id = state->checkpoint_save(seq_id, prefix_len, tail_tokens_ptr, tail_tokens_len);
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_checkpoint_restore(
+    uint64_t handle,
+    uint64_t ckpt_id,
+    uint64_t seq_id,
+    uint32_t prefix_len,
+    const uint32_t* tail_tokens_ptr,
+    size_t tail_tokens_len
+) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        state->checkpoint_restore(ckpt_id, seq_id, prefix_len, tail_tokens_ptr, tail_tokens_len);
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_checkpoint_offload_async(uint64_t handle, uint64_t ckpt_id) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        return state->ckpt_pool.offload_async(ckpt_id) ? 1 : 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_checkpoint_load_async(uint64_t handle, uint64_t ckpt_id) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        state->ckpt_pool.load_async(ckpt_id);
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_checkpoint_poll(uint64_t handle, uint64_t ckpt_id) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        return state->ckpt_pool.poll_checkpoint(ckpt_id);
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_checkpoint_sync(uint64_t handle, uint64_t ckpt_id) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        return state->ckpt_pool.sync_checkpoint(ckpt_id);
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+void perfuse_cuda_checkpoint_free(uint64_t handle, uint64_t ckpt_id) {
+    if (!handle) return;
+    auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+    state->ckpt_pool.free_checkpoint(ckpt_id);
+}
+
+int32_t perfuse_cuda_kv_offload_async(
+    uint64_t handle,
+    const uint32_t* gpu_blocks_ptr,
+    size_t gpu_blocks_len,
+    const uint32_t* host_slots_ptr,
+    size_t host_slots_len,
+    uint64_t* out_op_id
+) {
+    clear_error();
+    if (!handle || !out_op_id) { set_error("invalid model handle or out_op_id"); return -1; }
+    if (!gpu_blocks_ptr || !host_slots_ptr || gpu_blocks_len != host_slots_len) {
+        set_error("kv_offload_async gpu_blocks/host_slots length mismatch");
+        return -1;
+    }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        *out_op_id = state->kv_pool.offload_async(state->stream, gpu_blocks_ptr, host_slots_ptr, gpu_blocks_len);
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_kv_load_async(
+    uint64_t handle,
+    const uint32_t* host_slots_ptr,
+    size_t host_slots_len,
+    const uint32_t* gpu_blocks_ptr,
+    size_t gpu_blocks_len,
+    uint64_t* out_op_id
+) {
+    clear_error();
+    if (!handle || !out_op_id) { set_error("invalid model handle or out_op_id"); return -1; }
+    if (!gpu_blocks_ptr || !host_slots_ptr || gpu_blocks_len != host_slots_len) {
+        set_error("kv_load_async host_slots/gpu_blocks length mismatch");
+        return -1;
+    }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        *out_op_id = state->kv_pool.load_async(state->stream, host_slots_ptr, gpu_blocks_ptr, host_slots_len);
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_kv_transfer_poll(uint64_t handle, uint64_t op_id) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        return state->kv_pool.poll_transfer(op_id);
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_kv_transfer_sync(uint64_t handle, uint64_t op_id) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        return state->kv_pool.sync_transfer(op_id) ? 1 : 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+void perfuse_cuda_kv_host_free(uint64_t handle, const uint32_t* host_slots_ptr, size_t host_slots_len) {
+    if (!handle || !host_slots_ptr || host_slots_len == 0) return;
+    auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+    state->kv_pool.free_host_slots(host_slots_ptr, host_slots_len);
 }
 
 void perfuse_cuda_destroy(uint64_t handle) {

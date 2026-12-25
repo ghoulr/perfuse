@@ -134,3 +134,385 @@ test "weak snapshot pins stay evictable, reacquire cleanly, and invalidate on re
     a.free_all(move all)
     assert a.num_free() == 4u64
 }
+
+priv fn text_units(ids: [u32]) -> Vec<CacheUnit> {
+    encode_cache_units(ids, [], 0xFFFFFFFFu32)
+}
+
+test "parse_host_cache_tokens parses zero, integers, K/M suffixes, and rejects invalid values" {
+    assert parse_host_cache_tokens("0")? == 0u64
+    assert parse_host_cache_tokens("65536")? == 65536u64
+    assert parse_host_cache_tokens("256K")? == 262144u64
+    assert parse_host_cache_tokens("16k")? == 16384u64
+    assert parse_host_cache_tokens("4M")? == 4194304u64
+    assert parse_host_cache_tokens("2m")? == 2097152u64
+    assert parse_host_cache_tokens("  1M  ")? == 1048576u64
+
+    assert host_cache_pages_for_tokens(0u64, 16u32) == 0u32
+    assert host_cache_pages_for_tokens(1u64, 16u32) == 1u32
+    assert host_cache_pages_for_tokens(4194304u64, 16u32) == 262144u32
+
+    assert (try parse_host_cache_tokens("")).is_err()
+    assert (try parse_host_cache_tokens("M")).is_err()
+    assert (try parse_host_cache_tokens("-4M")).is_err()
+    assert (try parse_host_cache_tokens("4G")).is_err()
+    assert (try parse_host_cache_tokens("12x3")).is_err()
+    assert (try parse_host_cache_tokens("99999999999999999999M")).is_err()
+}
+
+test "multimodal Token-is-Token prevents same-grid image_pad collisions and plans prefix skip" {
+    let img_a_bytes: Vec<u8> = [0xFFu8, 0xD8u8, 0x01u8, 0x02u8, 0x03u8]
+    let img_b_bytes: Vec<u8> = [0xFFu8, 0xD8u8, 0x09u8, 0x08u8, 0x07u8]
+    let fp_a = ContentFingerprint.of_bytes(img_a_bytes.view_of())
+    let fp_b = ContentFingerprint.of_bytes(img_b_bytes.view_of())
+    assert fp_a != fp_b
+
+    // Identical expanded token IDs (including <|image_pad|> = 999) and identical 2x2 grid.
+    let img_tok = 999u32
+    let raw_tokens: Vec<u32> = [1u32, 999u32, 999u32, 999u32, 999u32, 2u32, 3u32, 4u32]
+    let span_a: Vec<MediaSpan> = [MediaSpan { start: 1u32, rows: 2u32, cols: 2u32, fingerprint: fp_a }]
+    let span_b: Vec<MediaSpan> = [MediaSpan { start: 1u32, rows: 2u32, cols: 2u32, fingerprint: fp_b }]
+    let span_a_res: Vec<MediaSpan> = [MediaSpan { start: 1u32, rows: 1u32, cols: 4u32, fingerprint: fp_a }]
+
+    let units_a = encode_cache_units(raw_tokens.view_of(), span_a.view_of(), img_tok)
+    let units_b = encode_cache_units(raw_tokens.view_of(), span_b.view_of(), img_tok)
+    let units_a_res = encode_cache_units(raw_tokens.view_of(), span_a_res.view_of(), img_tok)
+
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 8u32,
+        total_host_slots: 0u32,
+        block_size: 4u32,
+    })
+    let fx = EvictedResources {}
+    let lease0 = cache.match_prefix(units_a.view_of(), true)
+    assert lease0.matched_tokens == 0u64
+    let .Some(blks_a) = cache.alloc_gpu_blocks(2u64, mut fx) else {
+        cache.release_lease(move lease0)
+        assert false
+        return
+    }
+    let (_, _) = cache.commit_exact_end(move lease0, units_a.view_of(), blks_a.view_of(), .Some(101u64))
+
+    // Different image with identical grid must NOT match any cached block.
+    let lease_b = cache.match_prefix(units_b.view_of(), true)
+    assert lease_b.matched_tokens == 0u64
+    cache.release_lease(move lease_b)
+
+    // Same image bytes with different encoder grid (1x4 vs 2x2) must NOT collide either.
+    let lease_res = cache.match_prefix(units_a_res.view_of(), true)
+    assert lease_res.matched_tokens == 0u64
+    cache.release_lease(move lease_res)
+
+    // Multi-turn follow-up with image A + new image B: image A hits prefix skip, image B hits cache or encodes.
+    let turn2_tokens: Vec<u32> = [
+        1u32, 999u32, 999u32, 999u32, 999u32, 2u32, 3u32, 4u32,
+        999u32, 999u32, 999u32, 999u32, 5u32,
+    ]
+    let turn2_media: Vec<MediaSpan> = [
+        MediaSpan { start: 1u32, rows: 2u32, cols: 2u32, fingerprint: fp_a },
+        MediaSpan { start: 8u32, rows: 2u32, cols: 2u32, fingerprint: fp_b },
+    ]
+    let turn2_units = encode_cache_units(turn2_tokens.view_of(), turn2_media.view_of(), img_tok)
+    let lease_t2 = cache.match_prefix(turn2_units.view_of(), true)
+    assert lease_t2.matched_tokens == 8u64
+    assert lease_t2.checkpoint_id == .Some(101u64)
+
+    let img_cache = ImageFeatureCache.new()
+    let (img_b_lease0, dup) = img_cache.insert(turn2_media[1].cache_key(), 77u64, 1024u64)
+    assert dup.is_none()
+    img_cache.release(move img_b_lease0)
+
+    let actions = plan_multimodal_images(turn2_media.view_of(), lease_t2.matched_tokens, mut img_cache)
+    assert actions.len() == 2u64
+    let skipped = 0u32
+    let reused = 0u32
+    std.Vec.drain_with(move actions, { move act =>
+        match move act {
+            .SkipPrefix { span_index } => {
+                assert span_index == 0u64
+                skipped += 1u32
+            }
+            .ReuseCached { span_index, lease } => {
+                assert span_index == 1u64
+                assert lease.image_id == 77u64
+                reused += 1u32
+                img_cache.release(move lease)
+            }
+            .EncodeNew { .. } => { assert false }
+        }
+    })
+    assert skipped == 1u32 && reused == 1u32
+    cache.release_lease(move lease_t2)
+}
+
+test "exact-end partial leaf supports zero-copy claim, CoW branching, and ancestor checkpoint recovery" {
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 16u32,
+        total_host_slots: 0u32,
+        block_size: 4u32,
+    })
+    let fx = EvictedResources {}
+
+    // Turn 1 ends at non-block-aligned length 6 (4 full + 2 partial).
+    let t1 = text_units([10u32, 11u32, 12u32, 13u32, 14u32, 15u32])
+    let l1 = cache.match_prefix(t1.view_of(), true)
+    let .Some(b1) = cache.alloc_gpu_blocks(2u64, mut fx) else {
+        cache.release_lease(move l1)
+        assert false
+        return
+    }
+    let (n_t1, _) = cache.commit_exact_end(move l1, t1.view_of(), b1.view_of(), .Some(10u64))
+    assert n_t1 != 0u64
+
+    // Turn 2 continues from exact-end 6 -> 10 with exclusive claim (zero-copy in-place leaf extension).
+    let t2 = text_units([10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32, 17u32, 18u32, 19u32])
+    let l2 = cache.match_prefix(t2.view_of(), true)
+    assert l2.matched_tokens == 6u64
+    assert l2.checkpoint_id == .Some(10u64)
+    assert !l2.cow_tail
+    // Only 1 new GPU block is needed for tokens [8..10]; tokens [6..8] extend block 1 in place.
+    let .Some(b2) = cache.alloc_gpu_blocks(1u64, mut fx) else {
+        cache.release_lease(move l2)
+        assert false
+        return
+    }
+    let (_, commit_fx) = cache.commit_exact_end(move l2, t2.view_of(), b2.view_of(), .Some(20u64))
+    // Old partial-leaf checkpoint 10 was superseded/invalidated on in-place extension.
+    assert commit_fx.dropped_checkpoints.len() == 1u64 && commit_fx.dropped_checkpoints[0] == 10u64
+
+    // Now fork from length 10 (partial leaf [8..10]) with two concurrent readers -> CoW on second!
+    let t3a = text_units([10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32, 17u32, 18u32, 19u32, 20u32, 21u32])
+    let t3b = text_units([10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32, 17u32, 18u32, 19u32, 99u32, 98u32])
+    let holder = cache.match_prefix(t3a.view_of(), true)
+    assert holder.matched_tokens == 10u64 && !holder.cow_tail
+    let forker = cache.match_prefix(t3b.view_of(), true)
+    assert forker.matched_tokens == 10u64 && forker.cow_tail
+
+    let .Some(b_cow) = cache.alloc_gpu_blocks(1u64, mut fx) else {
+        cache.release_lease(move holder)
+        cache.release_lease(move forker)
+        assert false
+        return
+    }
+    let (_, _) = cache.commit_exact_end(move forker, t3b.view_of(), b_cow.view_of(), .Some(30u64))
+    cache.release_lease(move holder)
+
+    // Both the original 10-token checkpoint (20) and the CoW branch (30) remain intact!
+    let check_a = cache.match_prefix(t3a.view_of(), true)
+    assert check_a.matched_tokens == 10u64 && check_a.checkpoint_id == .Some(20u64)
+    cache.release_lease(move check_a)
+
+    let check_b = cache.match_prefix(t3b.view_of(), true)
+    assert check_b.matched_tokens == 12u64 && check_b.checkpoint_id == .Some(30u64)
+    cache.release_lease(move check_b)
+}
+
+test "Leaf-First eviction never cuts parents and SLRU protects repeated system prefixes" {
+    // 6 GPU blocks total, block_size = 2, no Host L2 -> strict Leaf-First drop.
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 6u32,
+        total_host_slots: 0u32,
+        block_size: 2u32,
+        protected_ratio_pct: 60u32,
+    })
+    let fx = EvictedResources {}
+
+    // Insert shared system prefix [1, 2, 3, 4] (2 blocks) and hit it twice -> Protected!
+    let sys = text_units([1u32, 2u32, 3u32, 4u32])
+    let l0 = cache.match_prefix(sys.view_of(), false)
+    let .Some(b_sys) = cache.alloc_gpu_blocks(2u64, mut fx) else {
+        cache.release_lease(move l0); assert false; return
+    }
+    let (_, _) = cache.commit_exact_end(move l0, sys.view_of(), b_sys.view_of(), .None)
+
+    // Hit system prefix twice to promote its nodes into SLRU Protected segment.
+    let h1 = cache.match_prefix(sys.view_of(), false)
+    assert h1.matched_tokens == 4u64
+    cache.release_lease(move h1)
+    let h2 = cache.match_prefix(sys.view_of(), false)
+    assert h2.matched_tokens == 4u64
+    cache.release_lease(move h2)
+
+    // Flood with one-shot documents [100..107] (4 blocks), filling GPU to 6/6.
+    let doc1 = text_units([100u32, 101u32, 102u32, 103u32, 104u32, 105u32, 106u32, 107u32])
+    let ld1 = cache.match_prefix(doc1.view_of(), false)
+    let .Some(bd1) = cache.alloc_gpu_blocks(4u64, mut fx) else {
+        cache.release_lease(move ld1); assert false; return
+    }
+    let (_, _) = cache.commit_exact_end(move ld1, doc1.view_of(), bd1.view_of(), .None)
+    assert cache.free_gpu_count() == 0u64
+
+    // Another one-shot doc [200..205] needs 3 blocks -> must evict doc1's Probationary leaves
+    // from leaf-to-root, leaving the Protected system prefix [1,2,3,4] completely intact!
+    let doc2 = text_units([200u32, 201u32, 202u32, 203u32, 204u32, 205u32])
+    let ld2 = cache.match_prefix(doc2.view_of(), false)
+    let .Some(bd2) = cache.alloc_gpu_blocks(3u64, mut fx) else {
+        cache.release_lease(move ld2); assert false; return
+    }
+    let (_, _) = cache.commit_exact_end(move ld2, doc2.view_of(), bd2.view_of(), .None)
+
+    let verify_sys = cache.match_prefix(sys.view_of(), false)
+    assert verify_sys.matched_tokens == 4u64
+    cache.release_lease(move verify_sys)
+}
+
+test "Superseded-State Deprioritization evicts intermediate checkpoints before anchors, branches, and leaves" {
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 16u32,
+        total_host_slots: 0u32,
+        block_size: 2u32,
+        anchor_interval_tokens: 4u64, // token_end == 4 is a sparse anchor
+    })
+    let fx = EvictedResources {}
+
+    // Step 1: commit [1,2,3,4] (token_end=4 -> anchor, ckpt=1)
+    let p1 = text_units([1u32, 2u32, 3u32, 4u32])
+    let l1 = cache.match_prefix(p1.view_of(), true)
+    let .Some(b1) = cache.alloc_gpu_blocks(2u64, mut fx) else { cache.release_lease(move l1); assert false; return }
+    let (n_anchor, _) = cache.commit_exact_end(move l1, p1.view_of(), b1.view_of(), .Some(1u64))
+
+    // Step 2: advance to [1..6] (token_end=6 -> intermediate, ckpt=2)
+    let p2 = text_units([1u32, 2u32, 3u32, 4u32, 5u32, 6u32])
+    let l2 = cache.match_prefix(p2.view_of(), true)
+    let .Some(b2) = cache.alloc_gpu_blocks(1u64, mut fx) else { cache.release_lease(move l2); assert false; return }
+    let (n_mid, _) = cache.commit_exact_end(move l2, p2.view_of(), b2.view_of(), .Some(2u64))
+
+    // Step 3: advance to [1..8] (token_end=8 -> leaf, ckpt=3). This supersedes n_mid (ckpt=2)!
+    let p3 = text_units([1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32])
+    let l3 = cache.match_prefix(p3.view_of(), true)
+    let .Some(b3) = cache.alloc_gpu_blocks(1u64, mut fx) else { cache.release_lease(move l3); assert false; return }
+    let (n_leaf, _) = cache.commit_exact_end(move l3, p3.view_of(), b3.view_of(), .Some(3u64))
+
+    // Victim 1 MUST be superseded intermediate ckpt=2 (n_mid).
+    let .Some(v1) = cache.select_checkpoint_victim(.Gpu) else { assert false; return }
+    assert v1.node_id == n_mid && v1.ckpt_id == 2u64 && v1.superseded
+    let _ = cache.drop_node_checkpoint(v1.node_id)
+
+    // Victim 2 MUST be sparse anchor ckpt=1 (n_anchor), NOT active leaf ckpt=3 (n_leaf).
+    let .Some(v2) = cache.select_checkpoint_victim(.Gpu) else { assert false; return }
+    assert v2.node_id == n_anchor && v2.ckpt_id == 1u64 && v2.is_anchor
+    let _ = cache.drop_node_checkpoint(v2.node_id)
+
+    // Victim 3 is finally the leaf ckpt=3.
+    let .Some(v3) = cache.select_checkpoint_victim(.Gpu) else { assert false; return }
+    assert v3.node_id == n_leaf && v3.ckpt_id == 3u64
+}
+
+test "GPU L1 to Host L2 demotion preserves Radix topology, reloads cleanly, and invalidates corrupt subtrees" {
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 2u32,
+        total_host_slots: 4u32,
+        block_size: 2u32,
+    })
+    let fx = EvictedResources {}
+
+    // Insert session A [1, 2, 3, 4] (2 GPU blocks) with checkpoint 10.
+    let sess_a = text_units([1u32, 2u32, 3u32, 4u32])
+    let la = cache.match_prefix(sess_a.view_of(), true)
+    let .Some(ba) = cache.alloc_gpu_blocks(2u64, mut fx) else { cache.release_lease(move la); assert false; return }
+    let (node_a_leaf, _) = cache.commit_exact_end(move la, sess_a.view_of(), ba.view_of(), .Some(10u64))
+    assert cache.free_gpu_count() == 0u64
+
+    // Session B [9, 8, 7, 6] allocates 2 GPU blocks -> demotes A's 2 nodes to Host L2 in Leaf-First order!
+    let evict_fx = EvictedResources {}
+    let .Some(bb) = cache.alloc_gpu_blocks(2u64, mut evict_fx) else { assert false; return }
+    assert evict_fx.kv_offloads.len() == 2u64
+    // Topology preserved: A's leaf node is still in the Radix Tree, now with Residency.Host!
+    assert cache.node_residency(node_a_leaf) == .Some(Residency.Host)
+
+    let sess_b = text_units([9u32, 8u32, 7u32, 6u32])
+    let lb = cache.match_prefix(sess_b.view_of(), true)
+    let (_, _) = cache.commit_exact_end(move lb, sess_b.view_of(), bb.view_of(), .Some(20u64))
+
+    // Switching back to Session A matches full 4-token prefix and reports 2 Host KV loads needed!
+    let reload_a = cache.match_prefix(sess_a.view_of(), true)
+    assert reload_a.matched_tokens == 4u64
+    assert reload_a.gpu_blocks.is_empty()
+    assert reload_a.host_kv_nodes.len() == 2u64
+    assert reload_a.checkpoint_id == .Some(10u64)
+
+    // Promote A's two Host KV pages back to GPU L1 (evicting B's pages to Host L2).
+    let promo_fx = EvictedResources {}
+    let .Some(reloaded_gpu) = cache.alloc_gpu_blocks(2u64, mut promo_fx) else {
+        cache.release_lease(move reload_a); assert false; return
+    }
+    assert promo_fx.kv_offloads.len() == 2u64
+    assert cache.promote_kv_to_gpu(reload_a.host_kv_nodes[0].0, reloaded_gpu[0])
+    assert cache.promote_kv_to_gpu(reload_a.host_kv_nodes[1].0, reloaded_gpu[1])
+    assert cache.node_residency(node_a_leaf) == .Some(Residency.Gpu)
+    cache.release_lease(move reload_a)
+
+    // Now test DeepInfer corruption handling: invalidate B's Host root subtree cleanly.
+    let check_b = cache.match_prefix(sess_b.view_of(), true)
+    assert check_b.host_kv_nodes.len() == 2u64
+    let b_root = check_b.host_kv_nodes[0].0
+    cache.release_lease(move check_b)
+
+    let corrupt_fx = EvictedResources {}
+    cache.invalidate_host_subtree(b_root, mut corrupt_fx)
+    assert corrupt_fx.freed_host_slots.len() == 2u64
+    assert corrupt_fx.dropped_checkpoints.len() == 1u64 && corrupt_fx.dropped_checkpoints[0] == 20u64
+
+    // Session B is now gone, while Session A on GPU L1 is completely unaffected.
+    let miss_b = cache.match_prefix(sess_b.view_of(), true)
+    assert miss_b.matched_tokens == 0u64
+    cache.release_lease(move miss_b)
+
+    let hit_a = cache.match_prefix(sess_a.view_of(), true)
+    assert hit_a.matched_tokens == 4u64 && hit_a.gpu_blocks.len() == 2u64
+    cache.release_lease(move hit_a)
+}
+
+test "VramBudgetLedger deterministically plans checkpoint offload and image eviction without OOM retry" {
+    // 1000 MiB total, 700 MiB base, 100 MiB KV -> 200 MiB dynamic budget.
+    // Checkpoint = 64 MiB (max 2 on GPU), Vision cache max = 128 MiB.
+    let mib = 1048576u64
+    let ledger = VramBudgetLedger.new(
+        1000u64 * mib,
+        700u64 * mib,
+        100u64 * mib,
+        64u64 * mib,
+        2u32,
+        128u64 * mib,
+    )
+    assert ledger.dynamic_budget_bytes() == 200u64 * mib
+
+    let radix = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 8u32,
+        total_host_slots: 8u32,
+        block_size: 2u32,
+        anchor_interval_tokens: 0u64,
+    })
+    let images = ImageFeatureCache.new()
+    let fx = EvictedResources {}
+
+    // Reserve 2 checkpoints on GPU (128 MiB used, 72 MiB free).
+    assert ledger.reserve_checkpoint()
+    assert ledger.reserve_checkpoint()
+    let p1 = text_units([1u32, 2u32])
+    let l1 = radix.match_prefix(p1.view_of(), true)
+    let .Some(b1) = radix.alloc_gpu_blocks(1u64, mut fx) else { radix.release_lease(move l1); assert false; return }
+    let (n1, _) = radix.commit_exact_end(move l1, p1.view_of(), b1.view_of(), .Some(1u64))
+
+    let p2 = text_units([1u32, 2u32, 3u32, 4u32])
+    let l2 = radix.match_prefix(p2.view_of(), true)
+    let .Some(b2) = radix.alloc_gpu_blocks(1u64, mut fx) else { radix.release_lease(move l2); assert false; return }
+    let (_, _) = radix.commit_exact_end(move l2, p2.view_of(), b2.view_of(), .Some(2u64))
+
+    // Need a 3rd checkpoint -> ledger deterministically demotes superseded n1 (ckpt=1) to Host L2!
+    let plan_ck = plan_vram_for_checkpoint(mut ledger, mut radix, mut images, true)
+    assert plan_ck.satisfied
+    assert plan_ck.offload_checkpoints.len() == 1u64
+    assert plan_ck.offload_checkpoints[0].node_id == n1
+    assert plan_ck.offload_checkpoints[0].ckpt_id == 1u64
+    assert radix.gpu_checkpoint_count() == 1u32
+    assert radix.host_checkpoint_count() == 1u32
+
+    // Reserve a 96 MiB image -> exceeds remaining 72 MiB dynamic free -> proactively demotes
+    // remaining GPU checkpoint (ckpt=2) to Host L2 so image fits deterministically!
+    let plan_img = plan_vram_for_vision(mut ledger, mut radix, mut images, 96u64 * mib, true)
+    assert plan_img.satisfied
+    assert plan_img.offload_checkpoints.len() == 1u64
+    assert plan_img.offload_checkpoints[0].ckpt_id == 2u64
+    assert ledger.vision_cache_bytes_used == 96u64 * mib
+}
