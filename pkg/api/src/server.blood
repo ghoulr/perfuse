@@ -10,6 +10,7 @@ pub struct ServerOptions {
     pub max_queue: u64 = 64u64
     pub drain_ms: u64 = 5000u64
     pub engine_cfg: engine.EngineConfig = engine.EngineConfig { mode: .Solo, max_num_seqs: engine.SOLO_SLOTS }
+    pub defaults: GenerationDefaults = GenerationDefaults {}
 }
 
 // At most 35 seconds of mono PCM16 (1,120,000 bytes), plus WAV and multipart headers.
@@ -635,6 +636,7 @@ priv layer OpenAiExchange(
     cmd_tx: std.sync.Sink<engine.EngineRequest>,
     stats: std.sync.Shared<std.sync.Mutex<DraftStats>>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
+    defaults: GenerationDefaults,
 ): http.Exchange needs { std.sys.Clock, std.sys.Fs } {
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -677,7 +679,7 @@ priv layer OpenAiExchange(
             2u32 => http.Outcome.Reply(json_reply(200u16, encode_models_json(model_id, model_created, asr_enabled)))
             3u32 => {
                 let parsed: Result<ChatRequest, Error> = try {
-                    Result<ChatRequest, Error>.Ok(parse_chat_request(req.body_bytes())?)
+                    Result<ChatRequest, Error>.Ok(parse_chat_request_with_defaults(req.body_bytes(), defaults)?)
                 } catch {
                     e => Result<ChatRequest, Error>.Err(e)
                 }
@@ -761,7 +763,7 @@ priv layer OpenAiExchange(
             }
             4u32 => {
                 let parsed: Result<CompletionRequest, Error> = try {
-                    Result<CompletionRequest, Error>.Ok(parse_completion_request(req.body_bytes())?)
+                    Result<CompletionRequest, Error>.Ok(parse_completion_request_with_defaults(req.body_bytes(), defaults)?)
                 } catch {
                     e => Result<CompletionRequest, Error>.Err(e)
                 }
@@ -852,6 +854,7 @@ priv fn run_server_with_asr(
     tx: std.sync.Sink<engine.EngineRequest>,
     stats: std.sync.Shared<std.sync.Mutex<DraftStats>>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
+    defaults: GenerationDefaults,
 ) -> Option<str> needs {
     std.sys.Fs,
     std.sys.Net,
@@ -872,7 +875,7 @@ priv fn run_server_with_asr(
                 scope {
                     let t_pool = fork { pool.run() }
                     let run_err = provide {
-                        OpenAiExchange(vl, is_qwen4, image_input, dir, model_id, model_created, true, effective_max_seq, max_queue, tok_copy, tx, stats, flights),
+                        OpenAiExchange(vl, is_qwen4, image_input, dir, model_id, model_created, true, effective_max_seq, max_queue, tok_copy, tx, stats, flights, defaults),
                         http.Ticker.None,
                         http.WorkerLane.FromPool(pool),
                         http.PipeLane.None,
@@ -914,6 +917,7 @@ pub fn serve_on_signals(
     core.ModelRunner,
     asr.Backend,
 } fails { core.EngineError } {
+    let defaults = opts.defaults
     let asr_enabled = opts.asr_enabled
     let vl = model.meta.vision.is_some()
     let is_qwen4 = model.meta.qwen4.is_some()
@@ -948,7 +952,9 @@ pub fn serve_on_signals(
     let effective_max_seq = std.num.min(model.meta.config.max_seq_len.to_u64(), kv_cap).to_u32()
     let max_queue = opts.max_queue
     let prefix = (opts.engine_cfg.prefix_caching && model.meta.can_reuse_prefix()) || engine.solo_prefix_snapshot_enabled(model, opts.engine_cfg)
-    std.sys.Stdio.eprintln("perfuse-server: listening on http://${host_str}:${bound_port} (model=${opts.model_id}, max_seq_len=${effective_max_seq}, asr=${asr_enabled}, max_batched_tokens=${opts.engine_cfg.max_num_batched_tokens}, max_queue=${max_queue}, prefix_caching=$prefix)")
+    let default_sampling = defaults.sampling()
+    let max_tok_str = if defaults.max_tokens() is .Some(n) { "$n" } else { "${DEFAULT_CHAT_MAX_TOKENS}/${DEFAULT_COMPLETION_MAX_TOKENS}" }
+    std.sys.Stdio.eprintln("perfuse-server: listening on http://${host_str}:${bound_port} (model=${opts.model_id}, max_seq_len=${effective_max_seq}, asr=${asr_enabled}, max_batched_tokens=${opts.engine_cfg.max_num_batched_tokens}, max_queue=${max_queue}, prefix_caching=$prefix, temperature=${default_sampling.temperature}, top_p=${default_sampling.top_p}, top_k=${default_sampling.top_k}, seed=${default_sampling.seed}, max_tokens=$max_tok_str)")
     let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(max_queue)
     let cmd_tx = cmd_ch.sink()
     defer std.sync.Sink.release(move cmd_tx)
@@ -1034,10 +1040,11 @@ pub fn serve_on_signals(
                                     tx,
                                     stats,
                                     flights,
+                                    defaults,
                                 )
                             } else {
                                 provide {
-                                    OpenAiExchange(vl, is_qwen4, image_input, dir, model_id, model_created, false, effective_max_seq, max_queue, tok_copy, tx, stats, flights),
+                                    OpenAiExchange(vl, is_qwen4, image_input, dir, model_id, model_created, false, effective_max_seq, max_queue, tok_copy, tx, stats, flights, defaults),
                                     http.Ticker.None,
                                     http.SseHub.None,
                                     http.WorkerLane.None,

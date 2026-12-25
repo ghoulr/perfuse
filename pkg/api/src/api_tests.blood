@@ -274,7 +274,7 @@ test "unconfigured ASR preserves existing health, models, and 404 on transcripti
                     let flights = flights_store_new()
                     defer flights_store_drop(move flights)
                     provide {
-                        OpenAiExchange(false, true, .None, "", "qwen4-35b-a3b", 1700000000u64, false, 4096u32, 8u64, tok_copy, tx, stats, flights),
+                        OpenAiExchange(false, true, .None, "", "qwen4-35b-a3b", 1700000000u64, false, 4096u32, 8u64, tok_copy, tx, stats, flights, GenerationDefaults {}),
                         http.Ticker.None,
                         http.SseHub.None,
                         http.WorkerLane.None,
@@ -332,7 +332,7 @@ priv fn run_test_api_with_asr(
             scope {
                 let t_pool = fork { pool.run() }
                 provide {
-                    OpenAiExchange(false, true, .None, "", "qwen4-35b-a3b", 1700000000u64, true, 4096u32, 8u64, tok_copy, tx, stats, flights),
+                    OpenAiExchange(false, true, .None, "", "qwen4-35b-a3b", 1700000000u64, true, 4096u32, 8u64, tok_copy, tx, stats, flights, GenerationDefaults {}),
                     http.Ticker.None,
                     http.WorkerLane.FromPool(pool),
                     http.PipeLane.None,
@@ -543,6 +543,455 @@ test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps
             std.tasks.Task.join_ok<()>(move t_engine)
             std.sync.Shared.release_atomic(move engine_hits_ref)
             std.sync.Shared.release_atomic(move engine_hits)
+            res
+        }
+        assert ok
+    }
+}
+
+test "generation defaults preserve legacy defaults and apply per-field overrides on both endpoints" {
+    // 1. No server flags configured: keep exact legacy defaults (chat 512, completion 256).
+    let legacy = GenerationDefaults {}
+    let chat_min: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#
+    let chat_nulls: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":null,"top_p":null,"top_k":null,"seed":null,"max_tokens":null,"max_completion_tokens":null}"#
+    let cmpl_min: [u8] = r#"{"model":"m","prompt":"hi"}"#
+    let cmpl_nulls: [u8] = r#"{"model":"m","prompt":"hi","temperature":null,"top_p":null,"top_k":null,"seed":null,"max_tokens":null,"max_completion_tokens":null}"#
+
+    for body in [chat_min, chat_nulls] {
+        let req = parse_chat_request_with_defaults(body, legacy)?
+        assert req.sampling.temperature == 1.0f32
+        assert req.sampling.top_p == 1.0f32
+        assert req.sampling.top_k == 0u32
+        assert req.sampling.seed == 0u32
+        assert req.max_tokens == 512u32
+    }
+    for body in [cmpl_min, cmpl_nulls] {
+        let req = parse_completion_request_with_defaults(body, legacy)?
+        assert req.sampling.temperature == 1.0f32
+        assert req.sampling.top_p == 1.0f32
+        assert req.sampling.top_k == 0u32
+        assert req.sampling.seed == 0u32
+        assert req.max_tokens == 256u32
+    }
+
+    // 2. Server startup defaults apply to both endpoints for omitted or null fields.
+    let cfg = GenerationDefaults {}
+    cfg.set_flag("--temperature", "0.25")?
+    cfg.set_flag("--top-p", "0.85")?
+    cfg.set_flag("--top-k", "40")?
+    cfg.set_flag("--seed", "123")?
+    cfg.set_flag("--max-tokens", "1024")?
+
+    for body in [chat_min, chat_nulls] {
+        let req = parse_chat_request_with_defaults(body, cfg)?
+        assert req.sampling.temperature == 0.25f32
+        assert req.sampling.top_p == 0.85f32
+        assert req.sampling.top_k == 40u32
+        assert req.sampling.seed == 123u32
+        assert req.max_tokens == 1024u32
+    }
+    for body in [cmpl_min, cmpl_nulls] {
+        let req = parse_completion_request_with_defaults(body, cfg)?
+        assert req.sampling.temperature == 0.25f32
+        assert req.sampling.top_p == 0.85f32
+        assert req.sampling.top_k == 40u32
+        assert req.sampling.seed == 123u32
+        assert req.max_tokens == 1024u32
+    }
+
+    // 3. Explicit client fields override per-field; max_completion_tokens beats max_tokens.
+    let chat_ovr: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":0,"max_completion_tokens":32,"max_tokens":64}"#
+    let r_chat_ovr = parse_chat_request_with_defaults(chat_ovr, cfg)?
+    assert r_chat_ovr.sampling.temperature == 0.0f32
+    assert r_chat_ovr.sampling.top_p == 0.85f32
+    assert r_chat_ovr.sampling.top_k == 40u32
+    assert r_chat_ovr.sampling.seed == 123u32
+    assert r_chat_ovr.max_tokens == 32u32
+
+    let chat_null_mct: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"top_k":7,"max_completion_tokens":null,"max_tokens":77}"#
+    let r_chat_mct = parse_chat_request_with_defaults(chat_null_mct, cfg)?
+    assert r_chat_mct.sampling.temperature == 0.25f32
+    assert r_chat_mct.sampling.top_k == 7u32
+    assert r_chat_mct.max_tokens == 77u32
+
+    let cmpl_ovr: [u8] = r#"{"model":"m","prompt":"hi","top_p":0.5,"seed":9,"max_completion_tokens":16,"max_tokens":99}"#
+    let r_cmpl_ovr = parse_completion_request_with_defaults(cmpl_ovr, cfg)?
+    assert r_cmpl_ovr.sampling.temperature == 0.25f32
+    assert r_cmpl_ovr.sampling.top_p == 0.5f32
+    assert r_cmpl_ovr.sampling.top_k == 40u32
+    assert r_cmpl_ovr.sampling.seed == 9u32
+    assert r_cmpl_ovr.max_tokens == 16u32
+
+    // 4. --max-tokens 0 is respected rather than falling back to 512/256; -0.0 normalizes to +0.0.
+    let zero_cfg = GenerationDefaults {}
+    zero_cfg.set_flag("--temperature", "-0.0")?
+    zero_cfg.set_flag("--max-tokens", "0")?
+    assert zero_cfg.sampling().temperature.to_bits() == 0u32
+    assert parse_chat_request_with_defaults(chat_min, zero_cfg)?.max_tokens == 0u32
+    assert parse_completion_request_with_defaults(cmpl_min, zero_cfg)?.max_tokens == 0u32
+}
+
+test "generation defaults and JSON requests reject invalid, overflow, non-finite, and underflowing values" {
+    let ok_cfg = GenerationDefaults {}
+    assert GenerationDefaults.is_flag("--temperature")
+    assert GenerationDefaults.is_flag("--top-p")
+    assert GenerationDefaults.is_flag("--top-k")
+    assert GenerationDefaults.is_flag("--seed")
+    assert GenerationDefaults.is_flag("--max-tokens")
+    assert !GenerationDefaults.is_flag("--max-seq-len")
+
+    // Valid boundaries
+    ok_cfg.set_flag("--temperature", "0")?
+    ok_cfg.set_flag("--temperature", "0e-400")?
+    ok_cfg.set_flag("--temperature", "1e-45")?
+    assert ok_cfg.sampling().temperature > 0.0f32
+    ok_cfg.set_flag("--temperature", "2")?
+    assert ok_cfg.sampling().temperature == 2.0f32
+    ok_cfg.set_flag("--top-p", "1e-45")?
+    assert ok_cfg.sampling().top_p > 0.0f32
+    ok_cfg.set_flag("--top-p", "1.0")?
+    ok_cfg.set_flag("--top-k", "4294967295")?
+    ok_cfg.set_flag("--seed", "4294967295")?
+    ok_cfg.set_flag("--max-tokens", "4294967295")?
+
+    let bad_flags: Vec<(str, str)> = [
+        ("--unknown", "1"),
+        ("--temperature", ""),
+        ("--temperature", "abc"),
+        ("--temperature", " 0.5"),
+        ("--temperature", "-0.1"),
+        ("--temperature", "2.0001"),
+        ("--temperature", "nan"),
+        ("--temperature", "NaN"),
+        ("--temperature", "inf"),
+        ("--temperature", "-inf"),
+        ("--temperature", "infinity"),
+        ("--temperature", "1e500"),
+        ("--temperature", "-1e500"),
+        ("--temperature", "1e-50"),
+        ("--temperature", "1e-400"),
+        ("--temperature", "-1e-400"),
+        ("--top-p", ""),
+        ("--top-p", "abc"),
+        ("--top-p", "0"),
+        ("--top-p", "0.0"),
+        ("--top-p", "-0.0"),
+        ("--top-p", "-0.5"),
+        ("--top-p", "1.0001"),
+        ("--top-p", "nan"),
+        ("--top-p", "inf"),
+        ("--top-p", "1e500"),
+        ("--top-p", "1e-50"),
+        ("--top-p", "1e-400"),
+        ("--top-k", ""),
+        ("--top-k", "abc"),
+        ("--top-k", "-1"),
+        ("--top-k", "-0"),
+        ("--top-k", "1.5"),
+        ("--top-k", "4294967296"),
+        ("--top-k", "18446744073709551616"),
+        ("--seed", ""),
+        ("--seed", "abc"),
+        ("--seed", "-1"),
+        ("--seed", "1.5"),
+        ("--seed", "4294967296"),
+        ("--seed", "18446744073709551616"),
+        ("--max-tokens", ""),
+        ("--max-tokens", "abc"),
+        ("--max-tokens", "-1"),
+        ("--max-tokens", "-0"),
+        ("--max-tokens", "1.5"),
+        ("--max-tokens", "4294967296"),
+        ("--max-tokens", "18446744073709551616"),
+    ]
+    for (flag, val) in bad_flags {
+        let d = GenerationDefaults {}
+        assert (try d.set_flag(flag, val)).is_err()
+    }
+
+    // Shared validation on JSON payloads (including underflowing positive sampling values).
+    let bad_json_bodies: Vec<str> = [
+        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":1e-50}"#,
+        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":1e-400}"#,
+        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":-1e-400}"#,
+        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":1e500}"#,
+        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":"0.5"}"#,
+        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"top_p":0}"#,
+        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"top_p":1e-50}"#,
+        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"top_p":1e-400}"#,
+        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"top_k":4294967296}"#,
+        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"seed":4294967296}"#,
+        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":4294967296}"#,
+        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":4294967296}"#,
+    ]
+    for raw in bad_json_bodies {
+        let bytes: [u8] = raw
+        assert (try parse_chat_request(bytes)).is_err()
+    }
+    let bad_cmpl: [u8] = r#"{"model":"m","prompt":"hi","temperature":1e-50}"#
+    assert (try parse_completion_request(bad_cmpl)).is_err()
+    let bad_cmpl_p: [u8] = r#"{"model":"m","prompt":"hi","top_p":1e-50}"#
+    assert (try parse_completion_request(bad_cmpl_p)).is_err()
+    let bad_mct: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":4294967296}"#
+    match (try parse_chat_request(bad_mct)) {
+        .Err(.BadRequest { msg }) => assert msg.contains("max_completion_tokens")
+        _ => assert false
+    }
+}
+
+priv struct DefaultsMtpMockState {
+    step_samplings: Vec<core.SamplingParams>
+    mtp_rounds: u32 = 0u32
+    last_drafts: u32 = 0u32
+}
+
+priv layer DefaultsMtpMockRunner(
+    state: std.sync.Shared<std.sync.Mutex<DefaultsMtpMockState>>,
+): core.ModelRunner {
+    fn init_model(_meta: core.ModelMeta) -> u64 fails { core.EngineError } { 1u64 }
+    fn load_weight(_handle: u64, _name: [u8], _dtype: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
+    fn finalize_model(_handle: u64, _num_kv_blocks: u32, _block_size: u32) fails { core.EngineError } {}
+
+    fn submit_step(_handle: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            for i in 0u64..batch.sampling.len() {
+                s.step_samplings.push(batch.sampling[i])
+            }
+        })
+        1u32
+    }
+
+    fn collect_step(_handle: u64, _slot: u32, mut out_tokens: [u32]) fails { core.EngineError } {
+        for i in 0u64..out_tokens.len() {
+            out_tokens[i] = 65u32
+        }
+    }
+
+    fn submit_mtp_round(
+        _handle: u64,
+        _seq_id: u64,
+        _anchor: u32,
+        _position: u32,
+        _blocks: [i32],
+        drafts: u32,
+    ) -> u32 fails { core.EngineError } {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.mtp_rounds += 1u32
+            s.last_drafts = drafts
+        })
+        2u32
+    }
+
+    fn collect_mtp_round(_handle: u64, _slot: u32, mut out_tokens: [u32]) -> u32 fails { core.EngineError } {
+        let count = std.sync.Shared.with_mutex(state, { s =>
+            let want = s.last_drafts.to_u64() + 1u64
+            std.num.min(want, out_tokens.len())
+        })
+        for i in 0u64..count {
+            out_tokens[i] = 66u32
+        }
+        count.to_u32()
+    }
+
+    fn release_seq(_handle: u64, _seq_id: u64) {}
+    fn destroy_model(_handle: u64) {}
+}
+
+priv fn make_mtp_mock_model() -> core.LoadedModel {
+    let meta = core.ModelMeta {
+        config: core.ModelConfig {
+            vocab_size: 256u32,
+            hidden_size: 64u32,
+            intermediate_size: 128u32,
+            num_hidden_layers: 1u32,
+            num_attention_heads: 2u32,
+            num_key_value_heads: 2u32,
+            head_dim: 32u32,
+            max_seq_len: 128u32,
+            rms_norm_eps: 1e-6f32,
+            rope_theta: 10000.0f32,
+            tie_word_embeddings: 0u8,
+        },
+        eos_token_ids: [255u32],
+        bos_token_id: 0u32,
+    }
+    core.LoadedModel.from_handle(1u64, move meta, 32u32, 4u32, true)
+}
+
+test "HTTP server applies generation defaults across both endpoints and enables Solo MTP when default temperature is 0" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let tok = make_test_tokenizer()?
+        let tok_shared = std.sync.Shared.new(tok)
+        defer std.sync.Shared.release(move tok_shared)
+
+        let defaults = GenerationDefaults {}
+        defaults.set_flag("--temperature", "0")?
+        defaults.set_flag("--top-p", "0.85")?
+        defaults.set_flag("--top-k", "40")?
+        defaults.set_flag("--seed", "77")?
+        defaults.set_flag("--max-tokens", "4")?
+
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 500u64 })?
+        defer handle.release()
+        let port = srv.port()
+        let h_cli = handle.share()
+        defer h_cli.release()
+        let h_wake = handle.share()
+        defer h_wake.release()
+
+        let srv_ch = std.sync.Channel.new<http.BoundServer>(1u64)
+        match srv_ch.try_send(move srv) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => http.BoundServer.close(move item)
+            .Err(.Closed { item }) => http.BoundServer.close(move item)
+        }
+        defer std.sync.Channel.close_drain(move srv_ch, { move s => http.BoundServer.close(move s) })
+
+        let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(8u64)
+        let cmd_tx = cmd_ch.sink()
+        defer std.sync.Sink.release(move cmd_tx)
+        let cmd_close_tx = cmd_ch.sink()
+        defer std.sync.Sink.release(move cmd_close_tx)
+
+        let stats = std.sync.Shared.new_mutex(DraftStats { enabled: true })
+        defer std.sync.Shared.release_mutex(move stats)
+        let mock_state = std.sync.Shared.new_mutex(DefaultsMtpMockState { step_samplings: [] })
+        defer std.sync.Shared.release_mutex(move mock_state)
+
+        let engine_cfg = engine.EngineConfig {
+            mode: .Solo,
+            max_num_seqs: 2u32,
+            prefix_caching: false,
+            max_num_batched_tokens: 16u32,
+            mtp_draft_steps: 3u32,
+            dynamic_draft: true,
+            record_draft_stats: true,
+        }
+
+        let ok = scope {
+            let t_http = fork {
+                let tx = cmd_tx.share()
+                defer std.sync.Sink.release(move tx)
+                let st_http = stats.share()
+                defer std.sync.Shared.release_mutex(move st_http)
+                let tok_ref = tok_shared.share()
+                defer std.sync.Shared.release(move tok_ref)
+                let tok_copy = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(tok_ref, { t => t.clone() })
+                if (try srv_ch.recv()) is .Ok(wsrv) {
+                    let flights = flights_store_new()
+                    defer flights_store_drop(move flights)
+                    provide {
+                        OpenAiExchange(false, false, .None, "", "test-model", 1700000000u64, false, 128u32, 8u64, tok_copy, tx, st_http, flights, defaults),
+                        http.Ticker.None,
+                        http.SseHub.None,
+                        http.WorkerLane.None,
+                        http.PipeLane.None,
+                    } {
+                        try {
+                            wsrv.run()?
+                        } catch {
+                            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("HTTP test server I/O failure"); assert false }
+                            conflict => { std.sys.Stdio.eprintln("Test route conflict: $conflict"); assert false }
+                        }
+                    }
+                }
+            }
+
+            let t_client = fork {
+                let cli_h = h_cli.share()
+                defer cli_h.release()
+                let close_tx = cmd_close_tx.share()
+                defer std.sync.Sink.release(move close_tx)
+                let ms = mock_state.share()
+                defer std.sync.Shared.release_mutex(move ms)
+                let res = try {
+                    // 1. Chat omitting temperature uses default 0 -> triggers Solo MTP + default max_tokens=4.
+                    let r1 = test_post(port, "/v1/chat/completions", "application/json",
+                        b"{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")?
+                    assert r1.status == 200u16
+                    let c1 = std.json.Cursor.new(r1.body.view_of())
+                    assert c1.field("usage")?.field("completion_tokens")?.as_u64()? == 4u64
+                    assert c1.field("choices")?.index(0u64)?.field("finish_reason")?.as_str()? == "length"
+
+                    let rounds_after_r1 = std.sync.Shared.with_mutex(ms, { s =>
+                        assert !s.step_samplings.is_empty()
+                        let sp = s.step_samplings[0]
+                        assert sp.temperature == 0.0f32 && sp.top_p == 0.85f32 && sp.top_k == 40u32 && sp.seed == 77u32
+                        s.mtp_rounds
+                    })
+                    assert rounds_after_r1 > 0u32
+
+                    let rh1 = test_get(port, "/health")?
+                    assert rh1.status == 200u16
+                    assert std.json.Cursor.new(rh1.body.view_of()).field("mtp_stats")?.field("rounds")?.as_u64()? > 0u64
+
+                    // 2. Chat overriding temperature > 0 stays on normal sampling (no new MTP rounds), max_completion_tokens wins.
+                    std.sync.Shared.with_mutex(ms, { mut s => s.step_samplings.clear() })
+                    let r2 = test_post(port, "/v1/chat/completions", "application/json",
+                        b"{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":0.6,\"max_completion_tokens\":3,\"max_tokens\":10}")?
+                    assert r2.status == 200u16
+                    let c2 = std.json.Cursor.new(r2.body.view_of())
+                    assert c2.field("usage")?.field("completion_tokens")?.as_u64()? == 3u64
+                    let rounds_after_r2 = std.sync.Shared.with_mutex(ms, { s =>
+                        assert s.step_samplings.len() == 3u64
+                        for sp in s.step_samplings {
+                            assert sp.temperature == 0.6f32 && sp.top_p == 0.85f32 && sp.top_k == 40u32 && sp.seed == 77u32
+                        }
+                        s.mtp_rounds
+                    })
+                    assert rounds_after_r2 == rounds_after_r1
+
+                    // 3. Completion omitting temperature uses default 0 -> triggers Solo MTP, per-field seed override works.
+                    std.sync.Shared.with_mutex(ms, { mut s => s.step_samplings.clear() })
+                    let r3 = test_post(port, "/v1/completions", "application/json",
+                        b"{\"model\":\"test-model\",\"prompt\":\"hi\",\"seed\":9}")?
+                    assert r3.status == 200u16
+                    let c3 = std.json.Cursor.new(r3.body.view_of())
+                    assert c3.field("usage")?.field("completion_tokens")?.as_u64()? == 4u64
+                    let rounds_after_r3 = std.sync.Shared.with_mutex(ms, { s =>
+                        assert !s.step_samplings.is_empty()
+                        let sp = s.step_samplings[0]
+                        assert sp.temperature == 0.0f32 && sp.top_p == 0.85f32 && sp.top_k == 40u32 && sp.seed == 9u32
+                        s.mtp_rounds
+                    })
+                    assert rounds_after_r3 > rounds_after_r2
+
+                    // 4. Completion overriding temperature > 0 stays on normal sampling + max_tokens override works.
+                    // Use max_tokens=3 so budget (>1 after prefill) would allow MTP if greedy were mistakenly kept.
+                    std.sync.Shared.with_mutex(ms, { mut s => s.step_samplings.clear() })
+                    let r4 = test_post(port, "/v1/completions", "application/json",
+                        b"{\"model\":\"test-model\",\"prompt\":\"hi\",\"temperature\":0.5,\"max_tokens\":3}")?
+                    assert r4.status == 200u16
+                    let c4 = std.json.Cursor.new(r4.body.view_of())
+                    assert c4.field("usage")?.field("completion_tokens")?.as_u64()? == 3u64
+                    let rounds_after_r4 = std.sync.Shared.with_mutex(ms, { s =>
+                        assert s.step_samplings.len() == 3u64
+                        for sp in s.step_samplings {
+                            assert sp.temperature == 0.5f32 && sp.top_p == 0.85f32 && sp.top_k == 40u32 && sp.seed == 77u32
+                        }
+                        s.mtp_rounds
+                    })
+                    assert rounds_after_r4 == rounds_after_r3
+
+                    // 5. Positive temperature underflowing to 0 is rejected with 400 (never silently enables MTP).
+                    let r5 = test_post(port, "/v1/chat/completions", "application/json",
+                        b"{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":1e-50}")?
+                    assert r5.status == 400u16
+                    true
+                } catch {
+                    _ => { std.sys.Stdio.eprintln("Unexpected HTTP defaults/MTP test failure"); false }
+                }
+                cli_h.shutdown()
+                std.sync.Sink.close(close_tx)
+                res
+            }
+
+            let model = make_mtp_mock_model()
+            provide { DefaultsMtpMockRunner(mock_state), HttpNotifier(h_wake, stats) } {
+                engine.run_engine_actor(move model, move cmd_ch, engine_cfg)
+            }
+            let res = std.tasks.Task.join_ok<bool>(move t_client)
+            std.tasks.Task.join_ok<()>(move t_http)
             res
         }
         assert ok

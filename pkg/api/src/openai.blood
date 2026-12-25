@@ -28,6 +28,29 @@ pub struct CompletionRequest {
     pub stop: Vec<str>
 }
 
+pub const DEFAULT_CHAT_MAX_TOKENS: u32 = 512u32
+pub const DEFAULT_COMPLETION_MAX_TOKENS: u32 = 256u32
+
+@derive(Copy)
+pub struct GenerationDefaults {
+    priv sampling: core.SamplingParams = core.SamplingParams { temperature: 1.0f32, top_p: 1.0f32, top_k: 0u32, seed: 0u32 }
+    priv max_tokens: Option<u32> = .None
+}
+
+pub fn GenerationDefaults.standard() -> GenerationDefaults { GenerationDefaults {} }
+
+pub fn GenerationDefaults.is_flag(flag: str) -> bool {
+    flag == "--temperature" || flag == "--top-p" || flag == "--top-k" || flag == "--seed" || flag == "--max-tokens"
+}
+
+pub fn GenerationDefaults.sampling(defaults: GenerationDefaults) -> core.SamplingParams {
+    defaults.sampling
+}
+
+pub fn GenerationDefaults.max_tokens(defaults: GenerationDefaults) -> Option<u32> {
+    defaults.max_tokens
+}
+
 pub enum Error {
     BadRequest { msg: str }
     NotFound { msg: str }
@@ -66,41 +89,157 @@ priv fn parse_stop_field(cur: std.json.Cursor) -> Vec<str> fails { std.json.Bad,
     stops
 }
 
-priv fn parse_sampling(cur: std.json.Cursor) -> core.SamplingParams fails { std.json.Bad, Error } {
-    let temp = cur.f64_or("temperature", 1.0)?
-    let top_p = cur.f64_or("top_p", 1.0)?
-    let top_k = cur.u64_or("top_k", 0u64)?
-    let seed = cur.u64_or("seed", 0u64)?
+priv fn has_nonzero_mantissa_digit(raw: [u8]) -> bool {
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == 'e' || b == 'E' {
+            break
+        }
+        if b >= '1' && b <= '9' {
+            return true
+        }
+    }
+    false
+}
 
-    if temp < 0.0 || temp > 2.0 {
+priv fn validate_temperature(temp: f64, raw: [u8]) -> f32 fails { Error } {
+    if !std.f64.is_finite(temp) || temp < 0.0 || temp > 2.0 {
         fail Error.BadRequest { msg: "'temperature' must be between 0 and 2" }
     }
-    if top_p <= 0.0 || top_p > 1.0 {
+    let t32 = temp.to_f32()
+    if t32 == 0.0f32 {
+        if raw.len() > 0u64 && raw[0] == '-' && has_nonzero_mantissa_digit(raw) {
+            fail Error.BadRequest { msg: "'temperature' must be between 0 and 2" }
+        }
+        if temp > 0.0 || has_nonzero_mantissa_digit(raw) {
+            fail Error.BadRequest { msg: "'temperature' is too small and underflows to 0" }
+        }
+        return 0.0f32
+    }
+    t32
+}
+
+priv fn validate_top_p(top_p: f64) -> f32 fails { Error } {
+    if !std.f64.is_finite(top_p) || top_p <= 0.0 || top_p > 1.0 {
         fail Error.BadRequest { msg: "'top_p' must be in (0, 1]" }
     }
-    if top_k > 0xFFFFFFFFu64 || seed > 0xFFFFFFFFu64 {
-        fail Error.BadRequest { msg: "'top_k' or 'seed' exceeds u32" }
+    let p32 = top_p.to_f32()
+    if !(p32 > 0.0f32) || p32 > 1.0f32 {
+        fail Error.BadRequest { msg: "'top_p' is too small and underflows to 0" }
     }
-    core.SamplingParams {
-        temperature: temp.to_f32(),
-        top_p: top_p.to_f32(),
-        top_k: top_k.to_u32(),
-        seed: seed.to_u32(),
+    p32
+}
+
+priv fn validate_u32_field(raw: u64, field: str) -> u32 fails { Error } {
+    if raw > 0xFFFFFFFFu64 {
+        fail Error.BadRequest { msg: "'$field' exceeds u32" }
+    }
+    raw.to_u32()
+}
+
+priv fn config_err(flag: str, err: Error) -> core.EngineError {
+    let msg = match err {
+        .BadRequest { msg } => msg
+        .NotFound { msg } => msg
+        .TooManyRequests { msg } => msg
+        .Internal { msg } => msg
+    }
+    core.EngineError.InvalidConfig { msg: "invalid $flag: $msg" }
+}
+
+priv fn parse_f64_flag(value: str, flag: str) -> f64 fails { core.EngineError } {
+    try {
+        std.num.parse_f64(value)?
+    } catch {
+        std.Malformed { .. } => fail core.EngineError.InvalidConfig { msg: "invalid $flag: $value" }
     }
 }
 
+priv fn parse_u64_flag(value: str, flag: str) -> u64 fails { core.EngineError } {
+    try {
+        std.num.parse_u64(value)?
+    } catch {
+        std.Malformed { .. } => fail core.EngineError.InvalidConfig { msg: "invalid $flag: $value" }
+        std.Overflow { .. } => fail core.EngineError.InvalidConfig { msg: "overflow $flag: $value" }
+    }
+}
+
+pub fn GenerationDefaults.set_flag(mut defaults: GenerationDefaults, flag: str, value: str) fails { core.EngineError } {
+    match flag {
+        "--temperature" => {
+            let v = parse_f64_flag(value, flag)?
+            let raw: [u8] = value
+            defaults.sampling.temperature = try {
+                validate_temperature(v, raw)?
+            } catch {
+                e => fail config_err(flag, e)
+            }
+        }
+        "--top-p" => {
+            let v = parse_f64_flag(value, flag)?
+            defaults.sampling.top_p = try {
+                validate_top_p(v)?
+            } catch {
+                e => fail config_err(flag, e)
+            }
+        }
+        "--top-k" => {
+            let v = parse_u64_flag(value, flag)?
+            defaults.sampling.top_k = try {
+                validate_u32_field(v, "top_k")?
+            } catch {
+                e => fail config_err(flag, e)
+            }
+        }
+        "--seed" => {
+            let v = parse_u64_flag(value, flag)?
+            defaults.sampling.seed = try {
+                validate_u32_field(v, "seed")?
+            } catch {
+                e => fail config_err(flag, e)
+            }
+        }
+        "--max-tokens" => {
+            let v = parse_u64_flag(value, flag)?
+            let limit = try {
+                validate_u32_field(v, "max_tokens")?
+            } catch {
+                e => fail config_err(flag, e)
+            }
+            defaults.max_tokens = .Some(limit)
+        }
+        _ => fail core.EngineError.InvalidConfig { msg: "unknown generation default flag: $flag" }
+    }
+}
+
+priv fn parse_sampling(cur: std.json.Cursor, defaults: core.SamplingParams) -> core.SamplingParams fails { std.json.Bad, Error } {
+    let temperature = match cur.opt_field("temperature")? {
+        .Some(c) => validate_temperature(c.as_f64()?, c.raw()?)?
+        .None => defaults.temperature
+    }
+    let top_p = match cur.opt_field("top_p")? {
+        .Some(c) => validate_top_p(c.as_f64()?)?
+        .None => defaults.top_p
+    }
+    let top_k = match cur.opt_u64("top_k")? {
+        .Some(v) => validate_u32_field(v, "top_k")?
+        .None => defaults.top_k
+    }
+    let seed = match cur.opt_u64("seed")? {
+        .Some(v) => validate_u32_field(v, "seed")?
+        .None => defaults.seed
+    }
+    core.SamplingParams { temperature, top_p, top_k, seed }
+}
+
 priv fn parse_max_tokens(cur: std.json.Cursor, fallback: u32) -> u32 fails { std.json.Bad, Error } {
-    let raw = if cur.get_field("max_completion_tokens")? is .Some(c) && !(c.kind()? is .Null) {
-        c.as_u64()?
-    } else if cur.get_field("max_tokens")? is .Some(c) && !(c.kind()? is .Null) {
-        c.as_u64()?
-    } else {
-        fallback.to_u64()
+    if cur.opt_field("max_completion_tokens")? is .Some(c) {
+        return validate_u32_field(c.as_u64()?, "max_completion_tokens")?
     }
-    if raw > 0xFFFFFFFFu64 {
-        fail Error.BadRequest { msg: "'max_tokens' exceeds u32" }
+    if cur.opt_field("max_tokens")? is .Some(c) {
+        return validate_u32_field(c.as_u64()?, "max_tokens")?
     }
-    raw.to_u32()
+    fallback
 }
 
 priv fn parse_include_usage(cur: std.json.Cursor) -> bool fails { std.json.Bad } {
@@ -121,6 +260,10 @@ priv fn ensure_single_json_doc(body: [u8]) fails { std.json.Bad, Error } {
 }
 
 pub fn parse_chat_request(body: [u8]) -> ChatRequest fails { Error } {
+    parse_chat_request_with_defaults(body, GenerationDefaults {})?
+}
+
+priv fn parse_chat_request_with_defaults(body: [u8], defaults: GenerationDefaults) -> ChatRequest fails { Error } {
     let cur = std.json.Cursor.new(body)
     try {
         ensure_single_json_doc(body)?
@@ -131,8 +274,8 @@ pub fn parse_chat_request(body: [u8]) -> ChatRequest fails { Error } {
         let parsed_msgs = parse_chat_messages(cur.field("messages")?)?
         let tools = parse_tools_field(cur)?
         let tool_choice = parse_tool_choice_and_options(cur)?
-        let max_tokens = parse_max_tokens(cur, 512u32)?
-        let sampling = parse_sampling(cur)?
+        let max_tokens = parse_max_tokens(cur, defaults.max_tokens ?? DEFAULT_CHAT_MAX_TOKENS)?
+        let sampling = parse_sampling(cur, defaults.sampling)?
         let stream = cur.bool_or("stream", false)?
         let include_usage = parse_include_usage(cur)?
         let stop = parse_stop_field(cur)?
@@ -161,6 +304,10 @@ pub fn parse_chat_request(body: [u8]) -> ChatRequest fails { Error } {
 }
 
 pub fn parse_completion_request(body: [u8]) -> CompletionRequest fails { Error } {
+    parse_completion_request_with_defaults(body, GenerationDefaults {})?
+}
+
+priv fn parse_completion_request_with_defaults(body: [u8], defaults: GenerationDefaults) -> CompletionRequest fails { Error } {
     let cur = std.json.Cursor.new(body)
     try {
         ensure_single_json_doc(body)?
@@ -172,8 +319,8 @@ pub fn parse_completion_request(body: [u8]) -> CompletionRequest fails { Error }
         if prompt.is_empty() {
             fail Error.BadRequest { msg: "'prompt' must be a non-empty string" }
         }
-        let max_tokens = parse_max_tokens(cur, 256u32)?
-        let sampling = parse_sampling(cur)?
+        let max_tokens = parse_max_tokens(cur, defaults.max_tokens ?? DEFAULT_COMPLETION_MAX_TOKENS)?
+        let sampling = parse_sampling(cur, defaults.sampling)?
         let stream = cur.bool_or("stream", false)?
         let include_usage = parse_include_usage(cur)?
         let stop = parse_stop_field(cur)?

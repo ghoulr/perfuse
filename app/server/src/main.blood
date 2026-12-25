@@ -20,6 +20,13 @@ priv const HELP: str = r#"Usage: perfuse-server --model DIR [options]
   --fp8                      Enable online FP8 on supported dense models
   --draft-model mtp|ngram|DIR  Qwen4 MTP, n-gram or EAGLE3 directory
 
+Default request parameters (overridden per field by client requests)
+  --temperature F            Sampling temperature in 0..2 (default 1.0)
+  --top-p F                  Nucleus sampling mass in (0, 1] (default 1.0)
+  --top-k N                  Top-k sampling limit, 0 disables (default 0)
+  --seed N                   RNG seed, 0 uses a random seed (default 0)
+  --max-tokens N             Generation limit (default 512 chat, 256 completion)
+
 Qwen4 Solo with --draft-model mtp and greedy sampling
   --num-draft-tokens N       Fix the draft count (1-7); omit for adaptive width
   --dynamic-draft            Use N as an adaptive ceiling instead
@@ -44,6 +51,7 @@ priv struct ServerArgs {
     image_limit: core.ImageLimit
     engine_cfg: engine.EngineConfig
     mtp_config: core.MtpConfig
+    defaults: api.GenerationDefaults
     use_fp8: bool
     kv_cache_dtype: core.KvCacheDType
     enable_vision: bool
@@ -76,6 +84,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let num_kv_blocks = 0u32
     let offload_mib = 0u32
     let image_limit = core.ImageLimit.model_default()
+    let defaults = api.GenerationDefaults.standard()
     let mode = engine.ScheduleMode.Solo
     let max_num_seqs = 0u32
     let prefix_caching = true
@@ -238,6 +247,12 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         } else if arg == "--kv-cache-dtype" && i + 1u64 < args.len() {
             kv_cache_dtype = core.KvCacheDType.parse(args[i + 1u64])?
             i = i + 2u64
+        } else if api.GenerationDefaults.is_flag(arg) {
+            if i + 1u64 >= args.len() {
+                fail core.EngineError.InvalidConfig { msg: "missing value for $arg" }
+            }
+            defaults.set_flag(arg, args[i + 1u64])?
+            i += 2u64
         } else if arg == "--vision" {
             enable_vision = true
             i += 1u64
@@ -285,7 +300,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         dynamic_draft: dynamic_draft || draft_tokens == 0u32,
         record_draft_stats,
     }
-    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_model, max_seq_len, max_queue, num_kv_blocks, engine_cfg, mtp_config, use_fp8, draft_model, kv_cache_dtype, offload_mib, image_limit, enable_vision }
+    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_model, max_seq_len, max_queue, num_kv_blocks, engine_cfg, mtp_config, defaults, use_fp8, draft_model, kv_cache_dtype, offload_mib, image_limit, enable_vision }
 }
 
 priv fn run_server(
@@ -340,6 +355,7 @@ priv fn run_server(
         max_queue: cfg.max_queue,
         drain_ms: 5000u64,
         engine_cfg: cfg.engine_cfg,
+        defaults: cfg.defaults,
     })?
 }
 

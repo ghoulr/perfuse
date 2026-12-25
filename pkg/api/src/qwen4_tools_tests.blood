@@ -409,7 +409,7 @@ test "loopback HTTP serves Qwen4 non-streaming and streaming tool_calls, tool hi
                     let flights = flights_store_new()
                     defer flights_store_drop(move flights)
                     provide {
-                        OpenAiExchange(false, true, .None, "", "qwen4-35b-a3b", 1700000000u64, false, 4096u32, 8u64, tcopy, tx, stats, flights),
+                        OpenAiExchange(false, true, .None, "", "qwen4-35b-a3b", 1700000000u64, false, 4096u32, 8u64, tcopy, tx, stats, flights, GenerationDefaults {}),
                         http.Ticker.None,
                         http.SseHub.None,
                         http.WorkerLane.None,
