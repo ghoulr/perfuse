@@ -8,7 +8,7 @@ priv const HELP: str = r#"Usage: perfuse-server --model DIR [options]
   --max-num-seqs N           Active requests (Solo 1-2, default 2; Parallel default 16)
   --max-queue N              In-flight request limit (default 64)
   --max-seq-len N            Per-request context limit (default 4096)
-  --num-kv-blocks N          Shared pool of 16-token pages (default 512)
+  --num-kv-blocks N          Shared 16-token pages (default: one full context, at least 512)
   --max-batched-tokens N     Scheduler token budget per step (default 512)
   --kv-cache-dtype fp16|int4 KV format (default fp16; int4 for Qwen4)
   --image-max-pixels N       Per-image encoder pixel cap (default 0 uses the model limit)
@@ -73,7 +73,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let asr_model = ""
     let max_seq_len = 4096u32
     let max_queue = 64u64
-    let num_kv_blocks = 512u32
+    let num_kv_blocks = 0u32
     let offload_mib = 0u32
     let image_limit = core.ImageLimit.model_default()
     let mode = engine.ScheduleMode.Solo
@@ -134,7 +134,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
             i = i + 2u64
         } else if arg == "--num-kv-blocks" && i + 1u64 < args.len() {
             let v = parse_u64_flag(args[i + 1u64], "--num-kv-blocks")?
-            if v == 0u64 || v > 0xFFFFFFFFu64 {
+            if v == 0u64 || v > core.MAX_KV_BLOCKS.to_u64() {
                 fail core.EngineError.InvalidConfig { msg: "invalid --num-kv-blocks: $v" }
             }
             num_kv_blocks = v.to_u32()
@@ -252,6 +252,10 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     if !asr_model.is_empty() && model_id == asr.DEFAULT_MODEL_ID {
         fail core.EngineError.InvalidConfig { msg: "--model-id conflicts with the ASR model id" }
     }
+    let context_blocks = core.context_blocks(max_seq_len)?
+    if num_kv_blocks == 0u32 {
+        num_kv_blocks = std.num.max(512u32, context_blocks)
+    }
     if max_num_seqs == 0u32 {
         max_num_seqs = if mode == .Solo { engine.SOLO_SLOTS } else { engine.PARALLEL_DEFAULT_SEQS }
     }
@@ -305,10 +309,10 @@ priv fn run_server(
         let tok_ms = (std.perf.now_ns() - t0) / 1000000u64
 
         let t1 = std.perf.now_ns()
-        let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.num_kv_blocks, 16u32, cfg.use_fp8, cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, cfg.enable_vision, cfg.mtp_config)?
+        let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.num_kv_blocks, core.KV_BLOCK_SIZE, cfg.use_fp8, cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, cfg.enable_vision, cfg.mtp_config)?
         let model_ms = (std.perf.now_ns() - t1) / 1000000u64
 
-        std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=cuda, mode=${cfg.engine_cfg.mode}, max_num_seqs=${cfg.engine_cfg.max_num_seqs}, fp8=${cfg.use_fp8}, vision=${model.supports_images()}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model}, offload_mib=${cfg.offload_mib}, kv_blocks=${cfg.num_kv_blocks}x16)")
+        std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=cuda, mode=${cfg.engine_cfg.mode}, max_num_seqs=${cfg.engine_cfg.max_num_seqs}, fp8=${cfg.use_fp8}, vision=${model.supports_images()}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model}, offload_mib=${cfg.offload_mib}, kv_blocks=${cfg.num_kv_blocks}x${core.KV_BLOCK_SIZE})")
         if model.mtp_rounds {
             let suffix = if cfg.mtp_config.ngram_size is .Some(n) { "$n" } else { "auto" }
             let blocks = if cfg.mtp_config.vocab_blocks is .Some(n) { "$n" } else { "auto" }

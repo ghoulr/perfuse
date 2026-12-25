@@ -235,6 +235,7 @@ priv fn run_stream_prompt(
 }
 
 priv fn run_cli(cfg: CliArgs) needs { std.sys.Fs, std.sys.Stdio, core.ModelRunner } fails { core.EngineError } {
+    let num_blocks = core.context_blocks(cfg.max_seq_len)?
     match cfg.mode {
         .EncodeOnly { text } => {
             let tok_path = std.path.join(cfg.model_dir, "tokenizer.json")
@@ -254,9 +255,8 @@ priv fn run_cli(cfg: CliArgs) needs { std.sys.Fs, std.sys.Stdio, core.ModelRunne
             let tok_ms = (std.perf.now_ns() - t0) / 1000000u64
 
             let t1 = std.perf.now_ns()
-            let num_blocks = ((cfg.max_seq_len.to_u64() + 15u64) / 16u64).to_u32()
             let want_vision = cfg.enable_vision || !cfg.image_paths.is_empty()
-            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, num_blocks, 16u32, cfg.use_fp8, cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, want_vision)?
+            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, num_blocks, core.KV_BLOCK_SIZE, cfg.use_fp8, cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, want_vision)?
             defer core.LoadedModel.close(move model)
             let model_ms = (std.perf.now_ns() - t1) / 1000000u64
             std.sys.Stdio.eprintln("perfuse: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=cuda, fp8=${cfg.use_fp8}, vision=${model.supports_images()}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model}, offload_mib=${cfg.offload_mib})")
@@ -286,8 +286,7 @@ priv fn run_cli(cfg: CliArgs) needs { std.sys.Fs, std.sys.Stdio, core.ModelRunne
         }
         .TokenIds { ids } => {
             let t0 = std.perf.now_ns()
-            let num_blocks = ((cfg.max_seq_len.to_u64() + 15u64) / 16u64).to_u32()
-            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, num_blocks, 16u32, cfg.use_fp8, cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, cfg.enable_vision)?
+            let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, num_blocks, core.KV_BLOCK_SIZE, cfg.use_fp8, cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, cfg.enable_vision)?
             defer core.LoadedModel.close(move model)
             let model_ms = (std.perf.now_ns() - t0) / 1000000u64
             std.sys.Stdio.eprintln("perfuse: loaded model in ${model_ms}ms (backend=cuda, fp8=${cfg.use_fp8}, vision=${model.supports_images()}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model}, offload_mib=${cfg.offload_mib})")

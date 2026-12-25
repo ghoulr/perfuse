@@ -77,7 +77,9 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"法国的首都是哪里？"}],"temperature":0,"max_tokens":32,"stream":true,"chat_template_kwargs":{"enable_thinking":false}}'
 ```
 
-`--max-seq-len` 控制单条序列长度，服务端默认 4096 个 token，CLI 默认 2048 个 token。服务端的 `--num-kv-blocks` 默认给所有序列共享 512 个块，每块 16 个 token。调大上下文时需同时考虑 KV 容量和剩余显存。
+`--max-seq-len` 控制单条序列的上下文上限，服务端默认 4096 个 token，CLI 默认 2048 个 token。服务端默认给共享 KV 池分配至少 512 个块，每块 16 个 token。上下文超过 8192 时，池会自动扩大到能容纳一条完整序列，向上取整到整块。设置 32K 上下文会分配 2048 块，256K 会分配 16,384 块。请为增加的 KV 池预留显存。
+
+可以显式设置 `--num-kv-blocks` 调整共享池。若小于一条完整序列所需的块数，实际单请求上限为块数乘 16。若要多条长请求同时推进，可以增大共享池。启动日志会显示块数和实际的单请求上限。
 
 ### 35B 长上下文
 
@@ -87,7 +89,7 @@ CLI 和服务端默认使用 `--kv-cache-dtype fp16`。Qwen4 的 256 维注意�
 
 ```sh
 build/perfuse-server --model "$MODEL" --mode solo --kv-cache-dtype int4 \
-  --max-seq-len 262144 --num-kv-blocks 16384 --max-batched-tokens 256
+  --max-seq-len 262144 --max-batched-tokens 256
 ```
 
 可用 `cmake --build pkg/backend_cuda/csrc/build --target check_qwen4_kv` 构建数值测试，再运行 `pkg/backend_cuda/csrc/build/test_cuda_qwen4_kv`。测试涵盖量化、MTP 回填、分页注意力和 256K 末端的 CUDA Graph 重放。

@@ -1,5 +1,16 @@
 namespace core
 
+pub const KV_BLOCK_SIZE: u32 = 16u32
+// Slot mappings use signed 32-bit indices.
+pub const MAX_KV_BLOCKS: u32 = 0x7FFFFFFFu32 / KV_BLOCK_SIZE
+
+pub fn context_blocks(max_seq_len: u32) -> u32 fails { EngineError } {
+    if max_seq_len == 0u32 || max_seq_len > MAX_KV_BLOCKS * KV_BLOCK_SIZE {
+        fail EngineError.InvalidConfig { msg: "invalid --max-seq-len: $max_seq_len" }
+    }
+    (max_seq_len - 1u32) / KV_BLOCK_SIZE + 1u32
+}
+
 pub struct StepBatch {
     pub vision: Vec<VisionSlice> = []
     pub token_ids: Vec<u32>
@@ -138,7 +149,7 @@ pub fn LoadedModel.from_dir(
     model_dir: str,
     max_seq_len: u32,
     num_kv_blocks: u32 = 256u32,
-    block_size: u32 = 16u32,
+    block_size: u32 = KV_BLOCK_SIZE,
     use_fp8: bool = false,
     draft_model: str = "",
     kv_cache_dtype: KvCacheDType = .Fp16,
