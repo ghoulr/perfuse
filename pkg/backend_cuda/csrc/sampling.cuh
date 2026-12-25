@@ -544,9 +544,12 @@ __device__ __forceinline__ void sample_from_dist_dsum(
                 ++eq_idx;
             }
             if (keep && static_cast<uint32_t>(i) != exclude_id) {
-                picked = static_cast<uint32_t>(i);
-                acc += static_cast<double>(__expf((ordered_to_float<T>(ord) - static_cast<float>(dist.max_logit)) * (1.0f / static_cast<float>(temp))));
-                if (acc > rem) break;
+                double w = static_cast<double>(__expf((ordered_to_float<T>(ord) - static_cast<float>(dist.max_logit)) * (1.0f / static_cast<float>(temp))));
+                if (w > 0.0) {
+                    picked = static_cast<uint32_t>(i);
+                    acc += w;
+                    if (acc > rem) break;
+                }
             }
         }
         *out_id = picked;

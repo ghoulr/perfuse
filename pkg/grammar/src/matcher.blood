@@ -1,0 +1,695 @@
+namespace grammar
+
+priv const MAX_STACK_DEPTH: u16 = 64u16
+priv const MAX_CACHE_ENTRIES: u64 = 24u64
+priv const MAX_DFS_DEPTH: u64 = 64u64
+priv const MAX_EPS_VISITED: u64 = 4096u64
+
+@derive(Copy, Eq)
+priv struct StackFrame {
+    ret_node: u32
+    parent: u32
+    depth: u16
+}
+
+@derive(Copy, Eq)
+pub struct PdaThread {
+    pub node: u32
+    pub stack: u32
+}
+
+pub struct Checkpoint {
+    priv in_thinking: bool
+    priv finished: bool
+    priv can_accept: bool
+    priv threads: Vec<PdaThread>
+}
+
+priv struct CacheEntry {
+    can_accept: bool
+    threads: Vec<PdaThread>
+    mask: Vec<u32>
+}
+
+/// Deterministic byte-level PDA grammar matcher with vocab trie bitmask generation
+/// and O(1) checkpoint/rollback for speculative decoding compatibility.
+pub linear struct Matcher {
+    priv vocab: std.sync.Shared<VocabIndex>
+    priv grammar: CompiledGrammar
+    priv stack_arena: Vec<StackFrame>
+    priv frame_intern: Map<u64, u32>
+    priv in_thinking: bool
+    priv finished: bool
+    priv can_accept: bool
+    priv threads: Vec<PdaThread>
+    priv cache: Vec<CacheEntry>
+    priv cache_next: u64
+    priv dfs_bufs: Vec<Vec<PdaThread>>
+    priv dfs_raw: Vec<PdaThread>
+    priv dfs_work: Vec<PdaThread>
+}
+
+priv fn pack_frame_key(parent: u32, ret_node: u32) -> u64 {
+    (parent.to_u64() << 32u64) | ret_node.to_u64()
+}
+
+priv fn push_frame(
+    mut arena: Vec<StackFrame>,
+    mut intern: Map<u64, u32>,
+    parent: u32,
+    ret_node: u32,
+) -> Option<u32> {
+    let pdepth = arena[parent.to_u64()].depth
+    if pdepth >= MAX_STACK_DEPTH {
+        return .None
+    }
+    let key = pack_frame_key(parent, ret_node)
+    if intern.get_view(key) is .Some(existing) {
+        return .Some(existing.to_owned())
+    }
+    let id = arena.len().to_u32()
+    arena.push(StackFrame { ret_node, parent, depth: pdepth + 1u16 })
+    intern.insert(key, id)
+    .Some(id)
+}
+
+priv fn thread_less(a: PdaThread, b: PdaThread) -> bool {
+    if a.node != b.node { a.node < b.node } else { a.stack < b.stack }
+}
+
+priv fn sort_and_dedup_threads(mut v: Vec<PdaThread>) {
+    let n = v.len()
+    if n <= 1u64 { return }
+    // Insertion sort is fastest for typical active thread counts (1..16).
+    for i in 1u64..n {
+        let key = v[i]
+        let j = i
+        while j > 0u64 && thread_less(key, v[j - 1u64]) {
+            v[j] = v[j - 1u64]
+            j -= 1u64
+        }
+        v[j] = key
+    }
+    let w = 1u64
+    for i in 1u64..n {
+        if v[i] != v[w - 1u64] {
+            v[w] = v[i]
+            w += 1u64
+        }
+    }
+    v.truncate(w)
+}
+
+priv fn contains_thread(v: [PdaThread], t: PdaThread) -> bool {
+    for x in v {
+        if x == t { return true }
+    }
+    false
+}
+
+priv fn node_has_consuming_edge(g: CompiledGrammar, node: u32) -> bool {
+    let nd = g.nodes[node.to_u64()]
+    if !(nd.fast_kind is .None) { return true }
+    let start = nd.edge_off.to_u64()
+    let end = start + nd.edge_len.to_u64()
+    for i in start..end {
+        match g.edges[i] {
+            .Byte { .. } | .ByteClass { .. } | .Token { .. } => return true
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Computes epsilon/call/return closure of `seeds` into `out_consuming`.
+/// Returns true if an accepting state with empty call stack is reachable.
+priv fn eps_close_into(
+    g: CompiledGrammar,
+    mut arena: Vec<StackFrame>,
+    mut intern: Map<u64, u32>,
+    seeds: [PdaThread],
+    mut work: Vec<PdaThread>,
+    mut out_consuming: Vec<PdaThread>,
+) -> bool {
+    work.clear()
+    out_consuming.clear()
+    let visited: Vec<PdaThread> = []
+    let visited_set: Set<u64> = Set.new()
+    let use_set = false
+
+    for s in seeds {
+        let key = pack_frame_key(s.node, s.stack)
+        if !contains_thread(visited.view_of(), s) {
+            visited.push(s)
+            work.push(s)
+            if visited.len() > 24u64 && !use_set {
+                use_set = true
+                for x in visited { visited_set.insert(pack_frame_key(x.node, x.stack)) }
+            } else if use_set {
+                visited_set.insert(key)
+            }
+        }
+    }
+
+    let can_accept = false
+    let wi = 0u64
+    while wi < work.len() && visited.len() < MAX_EPS_VISITED {
+        let cur = work[wi]
+        wi += 1u64
+        let nd = g.nodes[cur.node.to_u64()]
+
+        if node_has_consuming_edge(g, cur.node) {
+            out_consuming.push(cur)
+        }
+        if nd.is_accept {
+            if cur.stack == 0u32 {
+                can_accept = true
+            } else {
+                let frame = arena[cur.stack.to_u64()]
+                let nxt = PdaThread { node: frame.ret_node, stack: frame.parent }
+                let key = pack_frame_key(nxt.node, nxt.stack)
+                let seen = if use_set { visited_set.contains(key) } else { contains_thread(visited.view_of(), nxt) }
+                if !seen {
+                    visited.push(nxt)
+                    work.push(nxt)
+                    if use_set {
+                        visited_set.insert(key)
+                    } else if visited.len() > 24u64 {
+                        use_set = true
+                        for x in visited { visited_set.insert(pack_frame_key(x.node, x.stack)) }
+                    }
+                }
+            }
+        }
+
+        let start = nd.edge_off.to_u64()
+        let end = start + nd.edge_len.to_u64()
+        for ei in start..end {
+            match g.edges[ei] {
+                .Eps { next } => {
+                    let nxt = PdaThread { node: next, stack: cur.stack }
+                    let key = pack_frame_key(nxt.node, nxt.stack)
+                    let seen = if use_set { visited_set.contains(key) } else { contains_thread(visited.view_of(), nxt) }
+                    if !seen {
+                        visited.push(nxt)
+                        work.push(nxt)
+                        if use_set {
+                            visited_set.insert(key)
+                        } else if visited.len() > 24u64 {
+                            use_set = true
+                            for x in visited { visited_set.insert(pack_frame_key(x.node, x.stack)) }
+                        }
+                    }
+                }
+                .Call { rule_id, ret_node } => {
+                    if push_frame(mut arena, mut intern, cur.stack, ret_node) is .Some(new_stack) {
+                        let target = g.rules[rule_id.to_u64()].start
+                        let nxt = PdaThread { node: target, stack: new_stack }
+                        let key = pack_frame_key(nxt.node, nxt.stack)
+                        let seen = if use_set { visited_set.contains(key) } else { contains_thread(visited.view_of(), nxt) }
+                        if !seen {
+                            visited.push(nxt)
+                            work.push(nxt)
+                            if use_set {
+                                visited_set.insert(key)
+                            } else if visited.len() > 24u64 {
+                                use_set = true
+                                for x in visited { visited_set.insert(pack_frame_key(x.node, x.stack)) }
+                            }
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    sort_and_dedup_threads(mut out_consuming)
+    can_accept
+}
+
+priv fn allowed_bytes_for_threads(g: CompiledGrammar, threads: [PdaThread]) -> ByteSet {
+    let allowed = ByteSet.empty()
+    for t in threads {
+        let nd = g.nodes[t.node.to_u64()]
+        let start = nd.edge_off.to_u64()
+        let end = start + nd.edge_len.to_u64()
+        for ei in start..end {
+            match g.edges[ei] {
+                .Byte { byte_val, .. } => allowed.set(byte_val)
+                .ByteClass { class_idx, .. } => allowed.union_with(g.byte_classes[class_idx.to_u64()])
+                _ => ()
+            }
+        }
+    }
+    allowed
+}
+
+/// Steps all threads in `src` by byte `b`, storing raw target threads in `raw_buf`
+/// and epsilon-closed consuming threads in `dst`. Returns true if any transition fired.
+priv fn step_byte_into(
+    g: CompiledGrammar,
+    mut arena: Vec<StackFrame>,
+    mut intern: Map<u64, u32>,
+    src: [PdaThread],
+    b: u8,
+    mut raw_buf: Vec<PdaThread>,
+    mut work_buf: Vec<PdaThread>,
+    mut dst: Vec<PdaThread>,
+) -> (bool, bool) {
+    raw_buf.clear()
+    for t in src {
+        let nd = g.nodes[t.node.to_u64()]
+        let start = nd.edge_off.to_u64()
+        let end = start + nd.edge_len.to_u64()
+        for ei in start..end {
+            match g.edges[ei] {
+                .Byte { byte_val, next } => {
+                    if byte_val == b {
+                        raw_buf.push(PdaThread { node: next, stack: t.stack })
+                    }
+                }
+                .ByteClass { class_idx, next } => {
+                    if g.byte_classes[class_idx.to_u64()].contains(b) {
+                        raw_buf.push(PdaThread { node: next, stack: t.stack })
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    if raw_buf.is_empty() {
+        dst.clear()
+        return (false, false)
+    }
+    let can_acc = eps_close_into(g, mut arena, mut intern, raw_buf.view_of(), mut work_buf, mut dst)
+    (true, can_acc)
+}
+
+priv fn mark_trie_node_tokens(trie: ByteTrie, node: u32, mut out: [u32]) {
+    let tid = trie.node_tok[node.to_u64()]
+    while tid >= 0i32 {
+        let u = tid.to_u32()
+        let w = (u >> 5u32).to_u64()
+        if w < out.len() {
+            out[w] = out[w] | (1u32 << (u & 31u32))
+        }
+        tid = trie.next_same[u.to_u64()]
+    }
+}
+
+priv fn dfs_trie_sub(
+    g: CompiledGrammar,
+    trie: ByteTrie,
+    mut arena: Vec<StackFrame>,
+    mut intern: Map<u64, u32>,
+    mut dfs_bufs: Vec<Vec<PdaThread>>,
+    mut dfs_raw: Vec<PdaThread>,
+    mut dfs_work: Vec<PdaThread>,
+    node: u32,
+    depth: u64,
+    mut out: [u32],
+) {
+    let allowed = allowed_bytes_for_threads(g, dfs_bufs[depth].view_of())
+    if allowed.is_empty() { return }
+    let e_start = trie.edge_off[node.to_u64()].to_u64()
+    let e_end = trie.edge_off[node.to_u64() + 1u64].to_u64()
+    let can_recurse = depth + 1u64 < MAX_DFS_DEPTH
+
+    for ei in e_start..e_end {
+        let b = trie.edge_byte[ei]
+        if !allowed.contains(b) { continue }
+        let child = trie.edge_child[ei]
+        mark_trie_node_tokens(trie, child, mut out)
+
+        if can_recurse && trie.edge_off[child.to_u64()] < trie.edge_off[child.to_u64() + 1u64] {
+            let next_buf = std.mem.replace(mut dfs_bufs[depth + 1u64], [])
+            let (matched, _) = step_byte_into(
+                g, mut arena, mut intern,
+                dfs_bufs[depth].view_of(), b,
+                mut dfs_raw, mut dfs_work, mut next_buf,
+            )
+            let has_next = matched && !next_buf.is_empty()
+            dfs_bufs[depth + 1u64] = move next_buf
+            if has_next {
+                dfs_trie_sub(
+                    g, trie, mut arena, mut intern,
+                    mut dfs_bufs, mut dfs_raw, mut dfs_work,
+                    child, depth + 1u64, mut out,
+                )
+            }
+        }
+    }
+}
+
+priv fn dfs_trie_root(
+    g: CompiledGrammar,
+    trie: ByteTrie,
+    mut arena: Vec<StackFrame>,
+    mut intern: Map<u64, u32>,
+    start_threads: [PdaThread],
+    mut dfs_bufs: Vec<Vec<PdaThread>>,
+    mut dfs_raw: Vec<PdaThread>,
+    mut dfs_work: Vec<PdaThread>,
+    mut out: [u32],
+) {
+    let allowed = allowed_bytes_for_threads(g, start_threads)
+    if allowed.is_empty() { return }
+
+    // Iterate only the set bits of the 256-bit allowed byte set using root_child[256] direct lookup.
+    for wi in 0u64..4u64 {
+        let word = allowed.word(wi)
+        if word == 0u64 { continue }
+        let base_b = wi * 64u64
+        for bit in 0u64..64u64 {
+            if ((word >> bit) & 1u64) == 0u64 { continue }
+            let b_idx = base_b + bit
+            let child_i = trie.root_child[b_idx]
+            if child_i < 0i32 { continue }
+            let child = child_i.to_u32()
+            mark_trie_node_tokens(trie, child, mut out)
+
+            if trie.edge_off[child.to_u64()] < trie.edge_off[child.to_u64() + 1u64] {
+                let next_buf = std.mem.replace(mut dfs_bufs[1u64], [])
+                let (matched, _) = step_byte_into(
+                    g, mut arena, mut intern,
+                    start_threads, b_idx.to_u8(),
+                    mut dfs_raw, mut dfs_work, mut next_buf,
+                )
+                let has_next = matched && !next_buf.is_empty()
+                dfs_bufs[1u64] = move next_buf
+                if has_next {
+                    dfs_trie_sub(
+                        g, trie, mut arena, mut intern,
+                        mut dfs_bufs, mut dfs_raw, mut dfs_work,
+                        child, 1u64, mut out,
+                    )
+                }
+            }
+        }
+    }
+}
+
+priv fn threads_equal(a: [PdaThread], b: [PdaThread]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn Matcher.new(move vocab: std.sync.Shared<VocabIndex>, move grammar: CompiledGrammar) -> Matcher {
+    let arena: Vec<StackFrame> = [StackFrame { ret_node: 0u32, parent: 0u32, depth: 0u16 }]
+    let intern: Map<u64, u32> = Map.new()
+    let dfs_bufs: Vec<Vec<PdaThread>> = Vec.with_capacity(MAX_DFS_DEPTH)
+    for _ in 0u64..MAX_DFS_DEPTH { dfs_bufs.push([]) }
+    let dfs_work: Vec<PdaThread> = []
+    let threads: Vec<PdaThread> = []
+
+    let in_thinking = grammar.allow_thinking
+    let can_accept = false
+    if !in_thinking {
+        let root_start = grammar.rules[grammar.root_rule.to_u64()].start
+        let seeds: Vec<PdaThread> = [PdaThread { node: root_start, stack: 0u32 }]
+        can_accept = eps_close_into(grammar, mut arena, mut intern, seeds.view_of(), mut dfs_work, mut threads)
+    }
+
+    Matcher {
+        vocab: move vocab,
+        grammar,
+        stack_arena: arena,
+        frame_intern: intern,
+        in_thinking,
+        finished: false,
+        can_accept,
+        threads,
+        cache: [],
+        cache_next: 0u64,
+        dfs_bufs,
+        dfs_raw: [],
+        dfs_work,
+    }
+}
+
+pub fn Matcher.vocab_size(m: Matcher) -> u32 {
+    std.sync.Shared.with<VocabIndex, u32>(m.vocab, { v => v.vocab_size })
+}
+
+pub fn Matcher.mask_words(m: Matcher) -> u32 {
+    std.sync.Shared.with<VocabIndex, u32>(m.vocab, { v => v.mask_words })
+}
+
+pub fn Matcher.in_thinking(m: Matcher) -> bool {
+    m.in_thinking
+}
+
+pub fn Matcher.can_stop(m: Matcher) -> bool {
+    !m.in_thinking && m.can_accept
+}
+
+pub fn Matcher.is_finished(m: Matcher) -> bool {
+    m.finished || (!m.in_thinking && m.can_accept && m.threads.is_empty())
+}
+
+pub fn Matcher.checkpoint(m: Matcher) -> Checkpoint {
+    Checkpoint {
+        in_thinking: m.in_thinking,
+        finished: m.finished,
+        can_accept: m.can_accept,
+        threads: m.threads.clone(),
+    }
+}
+
+pub fn Matcher.rollback(mut m: Matcher, cp: Checkpoint) {
+    m.in_thinking = cp.in_thinking
+    m.finished = cp.finished
+    m.can_accept = cp.can_accept
+    m.threads = cp.threads.clone()
+}
+
+pub fn Matcher.fill_mask(mut m: Matcher, mut out: [u32]) {
+    let words = m.mask_words().to_u64()
+    let fill_n = std.num.min(out.len(), words)
+    for i in 0u64..fill_n { out[i] = 0u32 }
+
+    if m.finished {
+        std.sync.Shared.with<VocabIndex, ()>(m.vocab, { v =>
+            for e in v.eos_ids {
+                let w = (e >> 5u32).to_u64()
+                if w < fill_n { out[w] = out[w] | (1u32 << (e & 31u32)) }
+            }
+        })
+        return
+    }
+
+    if m.in_thinking {
+        let tc = m.grammar.think_close_id
+        std.sync.Shared.with<VocabIndex, ()>(m.vocab, { v =>
+            for i in 0u64..fill_n {
+                out[i] = v.non_special_mask[i]
+            }
+            let w = (tc >> 5u32).to_u64()
+            if w < fill_n { out[w] = out[w] | (1u32 << (tc & 31u32)) }
+        })
+        return
+    }
+
+    // Check hot-state mask cache.
+    for i in 0u64..m.cache.len() {
+        if m.cache[i].can_accept == m.can_accept && threads_equal(m.cache[i].threads.view_of(), m.threads.view_of()) {
+            for w in 0u64..fill_n {
+                out[w] = m.cache[i].mask[w]
+            }
+            return
+        }
+    }
+
+    // Mark EOS tokens if grammar is currently in an accepting state.
+    if m.can_accept {
+        std.sync.Shared.with<VocabIndex, ()>(m.vocab, { v =>
+            for e in v.eos_ids {
+                let w = (e >> 5u32).to_u64()
+                if w < fill_n { out[w] = out[w] | (1u32 << (e & 31u32)) }
+            }
+        })
+    }
+
+    // Mark explicit control-token transitions (e.g. <tool_call>, </tool_call>).
+    let fast_json = false
+    let fast_xml = false
+    for t in m.threads {
+        let nd = m.grammar.nodes[t.node.to_u64()]
+        if nd.fast_kind is .JsonStrBody { fast_json = true }
+        else if nd.fast_kind is .XmlParamStrBody { fast_xml = true }
+        let start = nd.edge_off.to_u64()
+        let end = start + nd.edge_len.to_u64()
+        for ei in start..end {
+            if m.grammar.edges[ei] is .Token { token_id, .. } {
+                let w = (token_id >> 5u32).to_u64()
+                if w < fill_n { out[w] = out[w] | (1u32 << (token_id & 31u32)) }
+            }
+        }
+    }
+
+    // Mark valid non-special byte tokens via fast safe-mask + complement trie OR main trie.
+    if !m.threads.is_empty() {
+        let vref = m.vocab.share()
+        defer std.sync.Shared.release(move vref)
+        std.sync.Shared.with<VocabIndex, ()>(vref, { v =>
+            if fast_json {
+                for w in 0u64..fill_n {
+                    out[w] = out[w] | v.json_str_safe_mask[w]
+                }
+                dfs_trie_root(
+                    m.grammar, v.json_str_boundary_trie,
+                    mut m.stack_arena, mut m.frame_intern,
+                    m.threads.view_of(),
+                    mut m.dfs_bufs, mut m.dfs_raw, mut m.dfs_work,
+                    mut out,
+                )
+            } else if fast_xml {
+                for w in 0u64..fill_n {
+                    out[w] = out[w] | v.xml_param_safe_mask[w]
+                }
+                dfs_trie_root(
+                    m.grammar, v.xml_param_boundary_trie,
+                    mut m.stack_arena, mut m.frame_intern,
+                    m.threads.view_of(),
+                    mut m.dfs_bufs, mut m.dfs_raw, mut m.dfs_work,
+                    mut out,
+                )
+            } else {
+                dfs_trie_root(
+                    m.grammar, v.main_trie,
+                    mut m.stack_arena, mut m.frame_intern,
+                    m.threads.view_of(),
+                    mut m.dfs_bufs, mut m.dfs_raw, mut m.dfs_work,
+                    mut out,
+                )
+            }
+        })
+    }
+
+    // Cache computed bitmask in bounded ring buffer.
+    let saved: Vec<u32> = Vec.with_capacity(words)
+    for w in 0u64..fill_n { saved.push(out[w]) }
+    while saved.len() < words { saved.push(0u32) }
+    let entry = CacheEntry {
+        can_accept: m.can_accept,
+        threads: m.threads.clone(),
+        mask: move saved,
+    }
+    if m.cache.len() < MAX_CACHE_ENTRIES {
+        m.cache.push(move entry)
+    } else {
+        m.cache[m.cache_next] = move entry
+        m.cache_next = (m.cache_next + 1u64) % MAX_CACHE_ENTRIES
+    }
+}
+
+pub fn Matcher.advance(mut m: Matcher, token_id: u32) fails { GrammarError } {
+    if m.finished {
+        fail GrammarError.TokenRejected { token_id }
+    }
+
+    let is_eos = std.sync.Shared.with<VocabIndex, bool>(m.vocab, { v =>
+        for e in v.eos_ids {
+            if e == token_id { return true }
+        }
+        false
+    })
+
+    if m.in_thinking {
+        if token_id == m.grammar.think_close_id {
+            m.in_thinking = false
+            let root_start = m.grammar.rules[m.grammar.root_rule.to_u64()].start
+            let seeds: Vec<PdaThread> = [PdaThread { node: root_start, stack: 0u32 }]
+            m.can_accept = eps_close_into(
+                m.grammar, mut m.stack_arena, mut m.frame_intern,
+                seeds.view_of(), mut m.dfs_work, mut m.threads,
+            )
+            return
+        }
+        let is_spec = std.sync.Shared.with<VocabIndex, bool>(m.vocab, { v =>
+            token_id.to_u64() >= v.tok_count.to_u64() || v.is_special[token_id.to_u64()]
+        })
+        if is_eos || is_spec {
+            fail GrammarError.TokenRejected { token_id }
+        }
+        return
+    }
+
+    if is_eos {
+        if m.can_accept {
+            m.finished = true
+            return
+        }
+        fail GrammarError.TokenRejected { token_id }
+    }
+
+    let is_spec = std.sync.Shared.with<VocabIndex, bool>(m.vocab, { v =>
+        token_id.to_u64() >= v.tok_count.to_u64() || v.is_special[token_id.to_u64()]
+    })
+
+    if is_spec {
+        m.dfs_raw.clear()
+        for t in m.threads {
+            let nd = m.grammar.nodes[t.node.to_u64()]
+            let start = nd.edge_off.to_u64()
+            let end = start + nd.edge_len.to_u64()
+            for ei in start..end {
+                if m.grammar.edges[ei] is .Token { token_id: expected, next } {
+                    if expected == token_id {
+                        m.dfs_raw.push(PdaThread { node: next, stack: t.stack })
+                    }
+                }
+            }
+        }
+        if m.dfs_raw.is_empty() {
+            fail GrammarError.TokenRejected { token_id }
+        }
+        m.can_accept = eps_close_into(
+            m.grammar, mut m.stack_arena, mut m.frame_intern,
+            m.dfs_raw.view_of(), mut m.dfs_work, mut m.threads,
+        )
+        return
+    }
+
+    // Normal byte token: step through each raw byte in order.
+    let raw_bytes: Vec<u8> = std.sync.Shared.with<VocabIndex, Vec<u8>>(m.vocab, { v =>
+        let bs = v.token_bytes(token_id)
+        let out: Vec<u8> = Vec.with_capacity(bs.len())
+        for b in bs { out.push(b) }
+        out
+    })
+    if raw_bytes.is_empty() {
+        fail GrammarError.TokenRejected { token_id }
+    }
+
+    let orig_threads = m.threads.clone()
+    let cur = std.mem.replace(mut m.threads, [])
+    let next: Vec<PdaThread> = []
+    let last_can_acc = m.can_accept
+    for b in raw_bytes {
+        let (matched, can_acc) = step_byte_into(
+            m.grammar, mut m.stack_arena, mut m.frame_intern,
+            cur.view_of(), b,
+            mut m.dfs_raw, mut m.dfs_work, mut next,
+        )
+        if !matched {
+            // Keep matcher state completely unchanged on rejection.
+            m.threads = move orig_threads
+            fail GrammarError.TokenRejected { token_id }
+        }
+        last_can_acc = can_acc
+        let tmp = std.mem.replace(mut cur, move next)
+        next = move tmp
+    }
+    m.threads = move cur
+    m.can_accept = last_can_acc
+}
+
+pub fn Matcher.close(move m: Matcher) {
+    let Matcher { vocab, .. } = move m
+    std.sync.Shared.release(move vocab)
+}

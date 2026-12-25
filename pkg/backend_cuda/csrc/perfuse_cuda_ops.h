@@ -173,6 +173,41 @@ int32_t perfuse_cuda_submit_step(
     uint32_t* out_slot
 );
 
+int32_t perfuse_cuda_submit_step_masked(
+    uint64_t handle,
+    const uint32_t* token_ids_ptr,
+    size_t token_ids_len,
+    const int32_t* prev_sample_slots_ptr,
+    size_t prev_sample_slots_len,
+    const uint32_t* positions_ptr,
+    size_t positions_len,
+    const int32_t* slot_mapping_ptr,
+    size_t slot_mapping_len,
+    const uint32_t* query_starts_ptr,
+    size_t query_starts_len,
+    const uint32_t* context_lens_ptr,
+    size_t context_lens_len,
+    const uint64_t* seq_ids_ptr,
+    size_t seq_ids_len,
+    const int32_t* block_tables_ptr,
+    size_t block_tables_len,
+    uint32_t max_blocks_per_seq,
+    const uint32_t* sample_token_indices_ptr,
+    size_t sample_token_indices_len,
+    const uint64_t* sample_seq_ids_ptr,
+    size_t sample_seq_ids_len,
+    const PerfuseCudaSamplingParams* sampling_ptr,
+    size_t sampling_len,
+    const PerfuseCudaVisionSlice* vision_ptr,
+    size_t vision_len,
+    const uint32_t* vocab_masks_ptr,
+    size_t vocab_masks_len,
+    uint32_t vocab_mask_words,
+    const int32_t* mask_seq_offsets_ptr,
+    size_t mask_seq_offsets_len,
+    uint32_t* out_slot
+);
+
 int32_t perfuse_cuda_collect_step(
     uint64_t handle,
     uint32_t slot,

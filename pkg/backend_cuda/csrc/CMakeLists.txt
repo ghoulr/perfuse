@@ -40,6 +40,7 @@ add_custom_command(
     DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/logit_mask.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/sampling.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/speculative.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/speculative_graph.cuh"
@@ -115,3 +116,15 @@ add_custom_command(
     VERBATIM
 )
 add_custom_target(check_speculative DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_speculative")
+
+set(LOGIT_MASK_TEST "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test_cuda_logit_mask.cu")
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_logit_mask"
+    COMMAND "${CLANGXX_BIN}" ${CUDA_FLAGS} -Wall -Wextra -x cuda "${LOGIT_MASK_TEST}"
+        -x none ${CUDA_RUNTIME} "${OUT_SO}" "-Wl,-rpath,${CMAKE_CURRENT_BINARY_DIR}"
+        -o "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_logit_mask"
+    DEPENDS "${LOGIT_MASK_TEST}" "${CMAKE_CURRENT_SOURCE_DIR}/logit_mask.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/sampling.cuh" "${OUT_SO}"
+    VERBATIM
+)
+add_custom_target(check_logit_mask DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_logit_mask")

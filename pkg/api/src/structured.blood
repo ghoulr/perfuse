@@ -1,0 +1,372 @@
+namespace api
+
+@derive(Eq, Show)
+pub enum ResponseFormat {
+    Text
+    JsonObject
+    JsonSchema { name: str, schema_json: str, strict: bool }
+}
+
+@derive(Eq, Show)
+pub enum StructuredConstraintSpec {
+    None
+    JsonObject
+    JsonSchema { name: str, schema_json: str }
+    ToolRequired
+    ToolFunction { name: str }
+}
+
+pub struct ParsedStructuredOptions {
+    pub tool_choice: ToolChoice
+    pub response_format: ResponseFormat
+    pub constraint: StructuredConstraintSpec
+}
+
+/// Parses OpenAI/vLLM `response_format` and `tool_choice` fields and validates their combination.
+pub fn parse_structured_options(
+    cur: std.json.Cursor,
+    tools: [ToolSchema],
+) -> ParsedStructuredOptions fails { std.json.Bad, Error } {
+    if cur.get_field("functions")? is .Some(fc) && !(fc.kind()? is .Null) {
+        fail Error.BadRequest { msg: "deprecated 'functions' is not supported; use 'tools'" }
+    }
+    if cur.get_field("function_call")? is .Some(fc) && !(fc.kind()? is .Null) {
+        fail Error.BadRequest { msg: "deprecated 'function_call' is not supported; use 'tools' and 'tool_choice'" }
+    }
+    if cur.get_field("parallel_tool_calls")? is .Some(pc) {
+        let pk = pc.kind()?
+        if !(pk is .Null) {
+            if !(pk is .Bool) {
+                fail Error.BadRequest { msg: "'parallel_tool_calls' must be a boolean" }
+            }
+            if !pc.as_bool()? {
+                fail Error.BadRequest { msg: "unsupported 'parallel_tool_calls': false is not supported" }
+            }
+        }
+    }
+
+    let response_format = parse_response_format(cur)?
+    let tool_choice = parse_tool_choice_value(cur)?
+
+    // Validate tool_choice against declared tools.
+    match tool_choice {
+        .Required => {
+            if tools.is_empty() {
+                fail Error.BadRequest { msg: "'tool_choice': 'required' requires non-empty 'tools'" }
+            }
+        }
+        .Function { name } => {
+            if tools.is_empty() {
+                fail Error.BadRequest { msg: "'tool_choice' forced function '$name' requires non-empty 'tools'" }
+            }
+            let found = false
+            for t in tools {
+                if t.name == name {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                fail Error.BadRequest { msg: "'tool_choice' references unknown function '$name'" }
+            }
+        }
+        _ => ()
+    }
+
+    let has_forced_tool = (tool_choice is .Required) || (tool_choice is .Function { .. })
+    let has_structured_rf = !(response_format is .Text)
+    if has_forced_tool && has_structured_rf {
+        fail Error.BadRequest {
+            msg: "cannot combine forced 'tool_choice' with structured 'response_format'",
+        }
+    }
+
+    let constraint = match tool_choice {
+        .Required => StructuredConstraintSpec.ToolRequired
+        .Function { name } => StructuredConstraintSpec.ToolFunction { name: name.clone() }
+        _ => {
+            match response_format {
+                .Text => StructuredConstraintSpec.None
+                .JsonObject => StructuredConstraintSpec.JsonObject
+                .JsonSchema { name, schema_json, .. } => StructuredConstraintSpec.JsonSchema {
+                    name: name.clone(),
+                    schema_json: schema_json.clone(),
+                }
+            }
+        }
+    }
+
+    ParsedStructuredOptions { tool_choice, response_format, constraint }
+}
+
+priv fn parse_response_format(cur: std.json.Cursor) -> ResponseFormat fails { std.json.Bad, Error } {
+    let .Some(rf) = cur.get_field("response_format")? else { return .Text }
+    let rk = rf.kind()?
+    if rk is .Null { return .Text }
+    if !(rk is .Object) {
+        fail Error.BadRequest { msg: "'response_format' must be an object" }
+    }
+    let .Some(rt) = rf.get_field("type")? else {
+        fail Error.BadRequest { msg: "'response_format' missing 'type'" }
+    }
+    if !(rt.kind()? is .Str) {
+        fail Error.BadRequest { msg: "'response_format.type' must be a string" }
+    }
+    let rtype = rt.as_str()?
+    if rtype == "text" {
+        return .Text
+    }
+    if rtype == "json_object" {
+        return .JsonObject
+    }
+    if rtype == "json_schema" {
+        let .Some(js_cur) = rf.get_field("json_schema")? else {
+            fail Error.BadRequest { msg: "'response_format' with type 'json_schema' requires 'json_schema' object" }
+        }
+        if !(js_cur.kind()? is .Object) {
+            fail Error.BadRequest { msg: "'response_format.json_schema' must be an object" }
+        }
+        let .Some(name_cur) = js_cur.get_field("name")? else {
+            fail Error.BadRequest { msg: "'response_format.json_schema' missing 'name'" }
+        }
+        if !(name_cur.kind()? is .Str) {
+            fail Error.BadRequest { msg: "'response_format.json_schema.name' must be a string" }
+        }
+        let name = name_cur.as_str()?
+        if name.is_empty() {
+            fail Error.BadRequest { msg: "'response_format.json_schema.name' must not be empty" }
+        }
+        let .Some(schema_cur) = js_cur.get_field("schema")? else {
+            fail Error.BadRequest { msg: "'response_format.json_schema' missing 'schema'" }
+        }
+        let sk = schema_cur.kind()?
+        if !(sk is .Object) && !(sk is .Bool) {
+            fail Error.BadRequest { msg: "'response_format.json_schema.schema' must be an object or boolean" }
+        }
+        let strict = false
+        if js_cur.get_field("strict")? is .Some(sc) && !(sc.kind()? is .Null) {
+            if !(sc.kind()? is .Bool) {
+                fail Error.BadRequest { msg: "'response_format.json_schema.strict' must be a boolean" }
+            }
+            strict = sc.as_bool()?
+        }
+        let raw_bytes = schema_cur.raw()?
+        let schema_json = try {
+            std.text.from_utf8_slice(raw_bytes)?
+        } catch {
+            std.Malformed { .. } => fail Error.BadRequest { msg: "invalid UTF-8 in 'response_format.json_schema.schema'" }
+        }
+        return ResponseFormat.JsonSchema { name, schema_json, strict }
+    }
+    fail Error.BadRequest {
+        msg: "unsupported 'response_format.type': '$rtype'; expected 'text', 'json_object', or 'json_schema'",
+    }
+}
+
+priv fn parse_tool_choice_value(cur: std.json.Cursor) -> ToolChoice fails { std.json.Bad, Error } {
+    let .Some(tc) = cur.get_field("tool_choice")? else { return .Auto }
+    let tk = tc.kind()?
+    if tk is .Null { return .Auto }
+    if tk is .Str {
+        let choice = tc.as_str()?
+        if choice == "auto" { return .Auto }
+        if choice == "none" { return .None }
+        if choice == "required" { return .Required }
+        fail Error.BadRequest {
+            msg: "invalid 'tool_choice' value '$choice'; expected 'auto', 'none', 'required', or function object",
+        }
+    }
+    if tk is .Object {
+        let .Some(type_cur) = tc.get_field("type")? else {
+            fail Error.BadRequest { msg: "'tool_choice' object missing 'type'" }
+        }
+        if !(type_cur.kind()? is .Str) || type_cur.as_str()? != "function" {
+            fail Error.BadRequest { msg: "unsupported 'tool_choice.type'; expected 'function'" }
+        }
+        let .Some(fn_cur) = tc.get_field("function")? else {
+            fail Error.BadRequest { msg: "'tool_choice' object missing 'function'" }
+        }
+        if !(fn_cur.kind()? is .Object) {
+            fail Error.BadRequest { msg: "'tool_choice.function' must be an object" }
+        }
+        let .Some(name_cur) = fn_cur.get_field("name")? else {
+            fail Error.BadRequest { msg: "'tool_choice.function' missing 'name'" }
+        }
+        if !(name_cur.kind()? is .Str) {
+            fail Error.BadRequest { msg: "'tool_choice.function.name' must be a string" }
+        }
+        let name = name_cur.as_str()?
+        if name.is_empty() {
+            fail Error.BadRequest { msg: "'tool_choice.function.name' must not be empty" }
+        }
+        return ToolChoice.Function { name }
+    }
+    fail Error.BadRequest { msg: "invalid 'tool_choice'; expected 'auto', 'none', 'required', or function object" }
+}
+
+/// Extracts `grammar.ToolDef` entries from parsed `ToolSchema` items using their preserved JSON.
+pub fn extract_tool_defs(tools: [ToolSchema]) -> Vec<grammar.ToolDef> fails { Error } {
+    let defs: Vec<grammar.ToolDef> = Vec.with_capacity(tools.len())
+    for t in tools {
+        let raw: [u8] = t.schema_json
+        let params_json = try {
+            let root = std.json.Cursor.new(raw)
+            let fn_cur = root.field("function")?
+            if fn_cur.get_field("parameters")? is .Some(pc) && !(pc.kind()? is .Null) {
+                let pb = pc.raw()?
+                try {
+                    std.text.from_utf8_slice(pb)?
+                } catch {
+                    std.Malformed { .. } => fail Error.BadRequest { msg: "invalid UTF-8 in tool '${t.name}' parameters" }
+                }
+            } else {
+                ""
+            }
+        } catch {
+            std.json.Bad { .. } => fail Error.BadRequest { msg: "malformed tool schema JSON for '${t.name}'" }
+            _ => ?
+        }
+        defs.push(grammar.ToolDef { name: t.name.clone(), parameters_json: params_json })
+    }
+    defs
+}
+
+priv fn map_grammar_error(err: grammar.GrammarError) -> Error {
+    match err {
+        .InvalidSchema { msg } => Error.BadRequest { msg: msg.clone() }
+        .UnsupportedSchema { msg } => Error.BadRequest { msg: msg.clone() }
+        .InvalidGrammar { msg } => Error.BadRequest { msg: msg.clone() }
+        .TokenRejected { token_id } => Error.Internal { msg: "grammar rejected token $token_id" }
+    }
+}
+
+/// Compiles a `StructuredConstraintSpec` into a `grammar.Matcher` ready for the Engine scheduler.
+pub fn compile_structured_matcher(
+    spec: StructuredConstraintSpec,
+    tools: [ToolSchema],
+    move vocab: std.sync.Shared<grammar.VocabIndex>,
+    is_qwen4: bool,
+    enable_thinking: bool,
+    ctrl: Option<tokenizer.Qwen4ControlIds>,
+) -> Option<grammar.Matcher> fails { Error } {
+    if spec is .None {
+        std.sync.Shared.release(move vocab)
+        return .None
+    }
+
+    let allow_thinking = enable_thinking && ctrl.is_some()
+    let think_close_id = match ctrl {
+        .Some(c) => c.think_close
+        .None => 0u32
+    }
+
+    let compiled_res: Result<grammar.CompiledGrammar, Error> = match spec {
+        .None => {
+            std.sync.Shared.release(move vocab)
+            return .None
+        }
+        .JsonObject => {
+            Result<grammar.CompiledGrammar, Error>.Ok(
+                grammar.compile_json_object(allow_thinking, think_close_id)
+            )
+        }
+        .JsonSchema { schema_json, .. } => {
+            try {
+                Result<grammar.CompiledGrammar, Error>.Ok(
+                    grammar.compile_json_schema(schema_json, allow_thinking, think_close_id)?
+                )
+            } catch {
+                e => Result<grammar.CompiledGrammar, Error>.Err(map_grammar_error(e))
+            }
+        }
+        .ToolRequired => {
+            if !is_qwen4 {
+                Result<grammar.CompiledGrammar, Error>.Err(Error.BadRequest {
+                    msg: "forced tool calls are only supported on Qwen4 models",
+                })
+            } else if ctrl is .Some(c) {
+                try {
+                    let defs = extract_tool_defs(tools)?
+                    let g = try {
+                        grammar.compile_qwen4_tool_call(defs.view_of(), .None, c, enable_thinking)?
+                    } catch {
+                        ge => fail map_grammar_error(ge)
+                    }
+                    Result<grammar.CompiledGrammar, Error>.Ok(move g)
+                } catch {
+                    e => Result<grammar.CompiledGrammar, Error>.Err(e)
+                }
+            } else {
+                Result<grammar.CompiledGrammar, Error>.Err(Error.Internal {
+                    msg: "tokenizer is missing required Qwen4 tool-call control tokens",
+                })
+            }
+        }
+        .ToolFunction { name } => {
+            if !is_qwen4 {
+                Result<grammar.CompiledGrammar, Error>.Err(Error.BadRequest {
+                    msg: "forced tool calls are only supported on Qwen4 models",
+                })
+            } else if ctrl is .Some(c) {
+                try {
+                    let defs = extract_tool_defs(tools)?
+                    let g = try {
+                        grammar.compile_qwen4_tool_call(defs.view_of(), .Some(name.clone()), c, enable_thinking)?
+                    } catch {
+                        ge => fail map_grammar_error(ge)
+                    }
+                    Result<grammar.CompiledGrammar, Error>.Ok(move g)
+                } catch {
+                    e => Result<grammar.CompiledGrammar, Error>.Err(e)
+                }
+            } else {
+                Result<grammar.CompiledGrammar, Error>.Err(Error.Internal {
+                    msg: "tokenizer is missing required Qwen4 tool-call control tokens",
+                })
+            }
+        }
+    }
+
+    match move compiled_res {
+        .Ok(compiled) => Option<grammar.Matcher>.Some(grammar.Matcher.new(move vocab, move compiled))
+        .Err(err) => {
+            std.sync.Shared.release(move vocab)
+            fail err
+        }
+    }
+}
+
+/// Lazily initialized shared VocabIndex cache so unconstrained servers pay zero startup/memory cost.
+pub linear struct VocabCache {
+    vocab_size: u32
+    eos_ids: Vec<u32>
+    index: Option<std.sync.Shared<grammar.VocabIndex>>
+}
+
+pub fn VocabCache.new(vocab_size: u32 = 0u32, eos_ids: [u32] = []) -> VocabCache {
+    let eos: Vec<u32> = []
+    for e in eos_ids { eos.push(e) }
+    VocabCache { vocab_size, eos_ids: eos, index: .None }
+}
+
+pub fn VocabCache.close(move st: VocabCache) {
+    let VocabCache { index, .. } = move st
+    if move index is .Some(v) {
+        std.sync.Shared.release(move v)
+    }
+}
+
+pub fn VocabCache.get_or_init(
+    mut st: VocabCache,
+    tok: tokenizer.Tokenizer,
+) -> std.sync.Shared<grammar.VocabIndex> {
+    if st.index is .Some(v) {
+        return v.share()
+    }
+    let built = grammar.VocabIndex.from_tokenizer(tok, st.vocab_size, st.eos_ids.view_of())
+    let shared = std.sync.Shared.new(move built)
+    let out = shared.share()
+    let prev = std.mem.replace(mut st.index, Option<std.sync.Shared<grammar.VocabIndex>>.Some(move shared))
+    if move prev is .Some(old) { std.sync.Shared.release(move old) }
+    out
+}

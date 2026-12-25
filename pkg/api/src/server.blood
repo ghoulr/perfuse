@@ -157,24 +157,31 @@ priv fn flight_cancel_and_close(move f: FlightState) {
     std.sync.Channel.release(move rx)
 }
 
-priv struct FlightsStore {
+priv linear struct FlightsStore {
     items: Vec<FlightState>
     pending_preproc: Set<u64>
     next_seq: u64
     closed_asr: u64 = 0u64
+    vocab_cache: VocabCache
 }
 
 priv fn flights_store_new() -> std.sync.Shared<std.sync.Mutex<FlightsStore>> {
+    flights_store_new_with(0u32, [])
+}
+
+priv fn flights_store_new_with(vocab_size: u32, eos_ids: [u32]) -> std.sync.Shared<std.sync.Mutex<FlightsStore>> {
     std.sync.Shared.new_mutex(FlightsStore {
         items: Vec.new_linear<FlightState>(),
         pending_preproc: Set.new<u64>(),
         next_seq: 1u64,
+        vocab_cache: VocabCache.new(vocab_size, eos_ids),
     })
 }
 
 priv fn flights_store_drop(move s: std.sync.Shared<std.sync.Mutex<FlightsStore>>) {
     std.sync.Shared.release_mutex_with(move s, { move store =>
-        let FlightsStore { items, .. } = move store
+        let FlightsStore { items, vocab_cache, .. } = move store
+        VocabCache.close(move vocab_cache)
         std.Vec.drain_with(move items, { move f => flight_cancel_and_close(move f) })
     })
 }
@@ -790,6 +797,7 @@ priv fn submit_generation(
     tool_ctrl: Option<tokenizer.Qwen4ControlIds>,
     parse_tools: bool,
     expect_thinking: bool,
+    move matcher: Option<grammar.Matcher>,
     max_seq_len: u32,
     max_queue: u64,
     cmd_tx: std.sync.Sink<engine.EngineRequest>,
@@ -797,12 +805,14 @@ priv fn submit_generation(
     move deferred_job: Option<http.OffloadJob<http.Outcome>>,
 ) -> (Option<http.Outcome>, bool) needs { std.sys.Clock } {
     if prompt_ids.is_empty() {
+        if move matcher is .Some(m) { grammar.Matcher.close(move m) }
         if deferred_job.is_some() {
             std.sync.Shared.with_mutex(flights, { mut st => let _ = st.pending_preproc.remove(meta.request_id) })
         }
         return (finish_with_opt_job(move deferred_job, http.Outcome.Reply(error_reply(Error.BadRequest { msg: "encoded prompt is empty" }))), false)
     }
     if prompt_ids.len() > max_seq_len.to_u64() {
+        if move matcher is .Some(m) { grammar.Matcher.close(move m) }
         if deferred_job.is_some() {
             std.sync.Shared.with_mutex(flights, { mut st => let _ = st.pending_preproc.remove(meta.request_id) })
         }
@@ -831,6 +841,7 @@ priv fn submit_generation(
         move cancel_b,
         move ev_tx,
         move images,
+        move matcher,
     )
 
     let created = now_unix_secs()
@@ -1006,7 +1017,7 @@ priv fn process_chat_request(
             msg: "tool calls are only supported on Qwen4 models",
         }))), false)
     }
-    let active_tools = cfg.is_qwen4 && !chat_req.tools.is_empty() && (chat_req.tool_choice is .Auto)
+    let active_tools = cfg.is_qwen4 && !chat_req.tools.is_empty() && chat_req.tool_choice.enables_tools()
     // Decouple thinking separation from tools: enable Qwen4 control-token parser whenever
     // thinking is enabled OR tools are active on Qwen4.
     let use_qwen4_parser = cfg.is_qwen4 && (active_tools || chat_req.enable_thinking)
@@ -1020,6 +1031,30 @@ priv fn process_chat_request(
                 return (finish_with_opt_job(move deferred_job, http.Outcome.Reply(error_reply(Error.Internal {
                     msg: "tokenizer is missing required Qwen4 control tokens",
                 }))), false)
+            }
+        }
+    } else {
+        .None
+    }
+    let matcher: Option<grammar.Matcher> = if !(chat_req.constraint is .None) {
+        let vocab = std.sync.Shared.with_mutex(flights, { mut st =>
+            st.vocab_cache.get_or_init(tok)
+        })
+        try {
+            compile_structured_matcher(
+                chat_req.constraint,
+                chat_req.tools.view_of(),
+                move vocab,
+                cfg.is_qwen4,
+                chat_req.enable_thinking,
+                tool_ctrl,
+            )?
+        } catch {
+            err => {
+                if deferred_job.is_some() {
+                    std.sync.Shared.with_mutex(flights, { mut st => let _ = st.pending_preproc.remove(meta.request_id) })
+                }
+                return (finish_with_opt_job(move deferred_job, http.Outcome.Reply(error_reply(err))), false)
             }
         }
     } else {
@@ -1046,6 +1081,7 @@ priv fn process_chat_request(
             )?
         } catch {
             e => {
+                if move matcher is .Some(m) { grammar.Matcher.close(move m) }
                 if deferred_job.is_some() {
                     std.sync.Shared.with_mutex(flights, { mut st => let _ = st.pending_preproc.remove(meta.request_id) })
                 }
@@ -1061,6 +1097,7 @@ priv fn process_chat_request(
             prepare_images(chat_req.image_urls.view_of(), cfg.image_dir, cfg.image_input, mut prompt_ids, cfg.max_seq_len)?
         } catch {
             e => {
+                if move matcher is .Some(m) { grammar.Matcher.close(move m) }
                 if deferred_job.is_some() {
                     std.sync.Shared.with_mutex(flights, { mut st => let _ = st.pending_preproc.remove(meta.request_id) })
                 }
@@ -1083,6 +1120,7 @@ priv fn process_chat_request(
         tool_ctrl,
         active_tools,
         chat_req.enable_thinking,
+        move matcher,
         cfg.max_seq_len,
         cfg.max_queue,
         cmd_tx,
@@ -1138,6 +1176,7 @@ priv fn process_completion_request(
         .None,
         false,
         false,
+        .None,
         cfg.max_seq_len,
         cfg.max_queue,
         cmd_tx,
@@ -2072,6 +2111,9 @@ pub fn serve_on_signals(
     defer std.sync.Shared.release(move tok_shared)
     let token_cache = tokenizer.TokenCache.new()
     defer token_cache.release()
+    let model_vocab_size = model.meta.config.vocab_size
+    let model_eos_shared = std.sync.Shared.new(model.meta.eos_token_ids.clone())
+    defer std.sync.Shared.release(move model_eos_shared)
 
     let meter = std.sync.Shared.new_mutex(DraftStats { enabled: opts.engine_cfg.record_draft_stats })
     defer std.sync.Shared.release_mutex(move meter)
@@ -2095,6 +2137,9 @@ pub fn serve_on_signals(
             defer std.sync.Shared.release(move tok_ref)
             let tc_ref = token_cache.share()
             defer tc_ref.release()
+            let eos_ref = model_eos_shared.share()
+            defer std.sync.Shared.release(move eos_ref)
+            let model_eos = std.sync.Shared.with<Vec<u32>, Vec<u32>>(eos_ref, { v => v.clone() })
 
             let model_id = std.sync.Shared.with<str, str>(mid_ref, { s => s.clone() })
 
@@ -2117,7 +2162,7 @@ pub fn serve_on_signals(
                             Option<str>.Some("failed to hand off signal watcher")
                         }
                         .Some(worker_sig) => {
-                            let flights = flights_store_new()
+                            let flights = flights_store_new_with(model_vocab_size, model_eos.view_of())
                             defer flights_store_drop(move flights)
 
                             run_reactor_with_workers(

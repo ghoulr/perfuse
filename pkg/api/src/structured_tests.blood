@@ -1,0 +1,284 @@
+namespace api
+
+test "parse_structured_options handles response_format and forced tool_choice and rejects invalid combinations" {
+    // 1. json_object
+    let raw_obj: [u8] = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {"type": "json_object"}
+    }"#
+    let req_obj = parse_chat_request(raw_obj)?
+    assert req_obj.constraint == StructuredConstraintSpec.JsonObject
+
+    // 2. json_schema
+    let raw_schema: [u8] = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "person",
+                "strict": true,
+                "schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"], "additionalProperties": false}
+            }
+        }
+    }"#
+    let req_schema = parse_chat_request(raw_schema)?
+    assert req_schema.constraint is .JsonSchema { name: "person", .. }
+
+    // 3. tool_choice: "required" with tools
+    let raw_req_tool: [u8] = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "weather?"}],
+        "tools": [
+            {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}
+        ],
+        "tool_choice": "required"
+    }"#
+    let req_tool = parse_chat_request(raw_req_tool)?
+    assert req_tool.tool_choice == ToolChoice.Required
+    assert req_tool.constraint == StructuredConstraintSpec.ToolRequired
+
+    // 4. tool_choice: specific function object
+    let raw_fn_tool: [u8] = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "weather?"}],
+        "tools": [
+            {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}},
+            {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {}}}}
+        ],
+        "tool_choice": {"type": "function", "function": {"name": "get_weather"}}
+    }"#
+    let req_fn = parse_chat_request(raw_fn_tool)?
+    assert req_fn.tool_choice == ToolChoice.Function { name: "get_weather" }
+    assert req_fn.constraint == StructuredConstraintSpec.ToolFunction { name: "get_weather" }
+
+    // 5. Rejections: unknown forced function, forced tool + json_object conflict, missing json_schema.schema
+    let bad_unknown: [u8] = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "get_time"}}],
+        "tool_choice": {"type": "function", "function": {"name": "missing_fn"}}
+    }"#
+    assert (try parse_chat_request(bad_unknown)).is_err()
+
+    let bad_conflict: [u8] = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "get_time"}}],
+        "tool_choice": "required",
+        "response_format": {"type": "json_object"}
+    }"#
+    assert (try parse_chat_request(bad_conflict)).is_err()
+
+    let bad_no_schema: [u8] = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {"type": "json_schema", "json_schema": {"name": "x"}}
+    }"#
+    assert (try parse_chat_request(bad_no_schema)).is_err()
+}
+
+test "compile_structured_matcher compiles json_schema and forced tool calls and fast-fails unsupported schemas" {
+    let tok = make_qwen4_api_test_tokenizer()?
+    let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+    let vocab = std.sync.Shared.new(grammar.VocabIndex.from_tokenizer(tok, 320u32, [301u32]))
+    defer std.sync.Shared.release(move vocab)
+
+    let tools = make_sample_tools()?
+    let m_opt = compile_structured_matcher(
+        StructuredConstraintSpec.ToolFunction { name: "write_file" },
+        tools.view_of(),
+        vocab.share(),
+        true,
+        false,
+        .Some(ctrl),
+    )?
+    let .Some(m) = move m_opt else { assert false; return }
+    defer grammar.Matcher.close(move m)
+    let words = m.mask_words().to_u64()
+    let mask: Vec<u32> = Vec.with_capacity(words)
+    for _ in 0u64..words { mask.push(0u32) }
+    m.fill_mask(mut mask.items.slice_mut(0u64, words))
+    let w = (ctrl.tool_call_open >> 5u32).to_u64()
+    assert ((mask[w] >> (ctrl.tool_call_open & 31u32)) & 1u32) != 0u32
+
+    // Unsupported lookahead regex in json_schema must map cleanly to api.Error.BadRequest
+    let bad_spec = StructuredConstraintSpec.JsonSchema {
+        name: "bad",
+        schema_json: r#"{"type": "string", "pattern": "^(?=foo)bar$"}"#,
+    }
+    let bad_res = try {
+        let mo = compile_structured_matcher(bad_spec, [], vocab.share(), true, false, .Some(ctrl))?
+        if move mo is .Some(bm) { grammar.Matcher.close(move bm) }
+        true
+    } catch {
+        Error.BadRequest { .. } => false
+        _ => true
+    }
+    assert !bad_res
+}
+
+test "regression: grammar forced tool output round-trips accurately through parse_qwen4_tool_call_body for const, nullable, union, and $defs/$ref params" {
+    let tok = make_qwen4_api_test_tokenizer()?
+    let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(grammar.VocabIndex.from_tokenizer(tok, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+
+    let raw_req: [u8] = r##"{
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "submit"}],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "submit_record",
+                    "parameters": {
+                        "$defs": {
+                            "Meta": {
+                                "type": "object",
+                                "properties": {"tag": {"type": "string"}},
+                                "required": ["tag"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "type": "object",
+                        "properties": {
+                            "ver": {"const": "123"},
+                            "count": {"type": ["integer", "null"]},
+                            "note": {"type": ["string", "null"]},
+                            "flex": {"type": ["string", "integer"]},
+                            "meta": {"$ref": "#/$defs/Meta"}
+                        },
+                        "required": ["ver", "count", "note", "flex", "meta"],
+                        "additionalProperties": false
+                    }
+                }
+            }
+        ],
+        "tool_choice": {"type": "function", "function": {"name": "submit_record"}}
+    }"##
+    let req = parse_chat_request(raw_req)?
+    let m_opt = compile_structured_matcher(req.constraint, req.tools.view_of(), vocab.share(), true, false, .Some(ctrl))?
+    let .Some(m) = move m_opt else { assert false; return }
+    defer grammar.Matcher.close(move m)
+
+    let xml_body = "\n<function=submit_record>\n<parameter=ver>\n123\n</parameter>\n<parameter=count>\nnull\n</parameter>\n<parameter=note>\nnull\n</parameter>\n<parameter=flex>\n7\n</parameter>\n<parameter=meta>\n{\"tag\":\"ok\"}\n</parameter>\n</function>\n"
+    let seq: Vec<u32> = [ctrl.tool_call_open]
+    let xb: [u8] = xml_body
+    for b in xb { seq.push(b.to_u32()) }
+    seq.push(ctrl.tool_call_close)
+
+    let words = m.mask_words().to_u64()
+    let mask: Vec<u32> = Vec.with_capacity(words)
+    for _ in 0u64..words { mask.push(0u32) }
+    for tid in seq {
+        m.fill_mask(mut mask.items.slice_mut(0u64, words))
+        let w = (tid >> 5u32).to_u64()
+        assert ((mask[w] >> (tid & 31u32)) & 1u32) != 0u32
+        m.advance(tid)?
+    }
+    assert m.can_stop()
+
+    let .Some((fn_name, args_json)) = parse_qwen4_tool_call_body(xml_body, req.tools.view_of()) else {
+        assert false
+        return
+    }
+    assert fn_name == "submit_record"
+    // ver="123" MUST remain a JSON string, count=null & note=null MUST be JSON null, flex=7 integer, meta object!
+    let ab: [u8] = args_json
+    let cur = std.json.Cursor.new(ab)
+    assert cur.field("ver")?.kind()? is .Str
+    assert cur.field("ver")?.as_str()? == "123"
+    assert cur.field("count")?.kind()? is .Null
+    assert cur.field("note")?.kind()? is .Null
+    assert cur.field("flex")?.as_u64()? == 7u64
+    assert cur.field("meta")?.field("tag")?.as_str()? == "ok"
+}
+
+test "regression round 2: anyOf const-string+null and root-ref function.parameters round-trip cleanly without double-quoting" {
+    let tok = make_qwen4_api_test_tokenizer()?
+    let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(grammar.VocabIndex.from_tokenizer(tok, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+
+    let raw_req: [u8] = r##"{
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "go"}],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "tag_item",
+                    "parameters": {
+                        "$defs": {
+                            "Args": {
+                                "type": "object",
+                                "properties": {
+                                    "code": {"anyOf": [{"const": "123"}, {"type": "null"}]},
+                                    "opt": {"anyOf": [{"const": "123"}, {"type": "null"}]}
+                                },
+                                "required": ["code", "opt"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "$ref": "#/$defs/Args"
+                    }
+                }
+            }
+        ],
+        "tool_choice": {"type": "function", "function": {"name": "tag_item"}}
+    }"##
+    let req = parse_chat_request(raw_req)?
+    let m_opt = compile_structured_matcher(req.constraint, req.tools.view_of(), vocab.share(), true, false, .Some(ctrl))?
+    let .Some(m) = move m_opt else { assert false; return }
+    defer grammar.Matcher.close(move m)
+
+    // Grammar MUST accept raw `123` (NOT JSON-quoted `"123"`) and raw `null`!
+    let xml_body = "\n<function=tag_item>\n<parameter=code>\n123\n</parameter>\n<parameter=opt>\nnull\n</parameter>\n</function>\n"
+    let seq: Vec<u32> = [ctrl.tool_call_open]
+    let xb: [u8] = xml_body
+    for b in xb { seq.push(b.to_u32()) }
+    seq.push(ctrl.tool_call_close)
+
+    let words = m.mask_words().to_u64()
+    let mask: Vec<u32> = Vec.with_capacity(words)
+    for _ in 0u64..words { mask.push(0u32) }
+    for tid in seq {
+        m.fill_mask(mut mask.items.slice_mut(0u64, words))
+        let w = (tid >> 5u32).to_u64()
+        assert ((mask[w] >> (tid & 31u32)) & 1u32) != 0u32
+        m.advance(tid)?
+    }
+    assert m.can_stop()
+
+    // Quoted `"123"` must be REJECTED by grammar so it can never become double-quoted `"\"123\""`!
+    let m2_opt = compile_structured_matcher(req.constraint, req.tools.view_of(), vocab.share(), true, false, .Some(ctrl))?
+    let .Some(m2) = move m2_opt else { assert false; return }
+    defer grammar.Matcher.close(move m2)
+    let quoted_bad = "\n<function=tag_item>\n<parameter=code>\n\"123\"\n</parameter>\n"
+    m2.advance(ctrl.tool_call_open)?
+    let qb: [u8] = quoted_bad
+    let accepted_quoted = true
+    for b in qb {
+        if !(try { m2.advance(b.to_u32())?; true } catch { _ => false }) {
+            accepted_quoted = false
+            break
+        }
+    }
+    assert !accepted_quoted
+
+    // API parser round-trip: code="123" (JSON string, NOT double-quoted!) and opt=null (JSON null!)
+    let .Some((fn_name, args_json)) = parse_qwen4_tool_call_body(xml_body, req.tools.view_of()) else {
+        assert false
+        return
+    }
+    assert fn_name == "tag_item"
+    let ab: [u8] = args_json
+    let cur = std.json.Cursor.new(ab)
+    assert cur.field("code")?.kind()? is .Str
+    assert cur.field("code")?.as_str()? == "123"
+    assert cur.field("opt")?.kind()? is .Null
+}
