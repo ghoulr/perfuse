@@ -1086,23 +1086,15 @@ __global__ void gdn_ba_gate_kernel(
     }
 }
 
-// Split-projection small-batch gate kernel (Grid: (2*NV, T), Block: 256).
-// Doubles CTA count for T <= 8 while keeping exact reduction order identical to gdn_ba_gate_kernel
-// across T = 1..8 (including single-token decode and MTP verification).
-__global__ void gdn_ba_gate_split_kernel(
-    const fp16* __restrict__ x,       // [T, H]
-    const fp16* __restrict__ w_b,     // [NV, H]
-    const fp16* __restrict__ w_a,     // [NV, H]
-    const fp16* __restrict__ dt_bias, // [NV]
-    const fp16* __restrict__ a_log,   // [NV]
-    float* __restrict__ out_beta,     // [T, NV]
-    float* __restrict__ out_g,        // [T, NV]
-    int H, int NV
+// Single-CTA split gate dot product (Block: 256).
+// Keeps exact FP32 reduction order identical to gdn_ba_gate_kernel across T = 1..8.
+__device__ __forceinline__ void gdn_ba_gate_split_cta(
+    const fp16* __restrict__ x, const fp16* __restrict__ w_b, const fp16* __restrict__ w_a,
+    const fp16* __restrict__ dt_bias, const fp16* __restrict__ a_log,
+    float* __restrict__ out_beta, float* __restrict__ out_g, int H, int NV, int row, int t
 ) {
-    const int row = blockIdx.x;
     const bool is_a = (row >= NV);
     const int hv = is_a ? (row - NV) : row;
-    const int t = blockIdx.y;
     const fp16* xr = x + static_cast<size_t>(t) * H;
     const fp16* wr = (is_a ? w_a : w_b) + static_cast<size_t>(hv) * H;
 
@@ -1128,6 +1120,15 @@ __global__ void gdn_ba_gate_split_kernel(
             }
         }
     }
+}
+
+__global__ void gdn_ba_gate_split_kernel(
+    const fp16* __restrict__ x, const fp16* __restrict__ w_b, const fp16* __restrict__ w_a,
+    const fp16* __restrict__ dt_bias, const fp16* __restrict__ a_log,
+    float* __restrict__ out_beta, float* __restrict__ out_g, int H, int NV
+) {
+    gdn_ba_gate_split_cta(x, w_b, w_a, dt_bias, a_log, out_beta, out_g, H, NV,
+                          static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y));
 }
 
 // Fused SM 8.0+ Tensor Core (m16n8k16 FP16->FP32) dual-projection gate for long prompts.
@@ -1309,37 +1310,72 @@ inline void launch_gdn_ba_gate(
     check_cuda(cudaGetLastError(), "gdn_ba_gate_kernel");
 }
 
+// Register-only ksize=4 causal depthwise conv1d + SiLU for one (seq, channel).
+// Preserves exact FP32 FMA order while avoiding dynamic local memory arrays.
+template <bool WriteState>
+__device__ __forceinline__ void gdn_conv1d_silu_k4_channel(
+    const fp16* __restrict__ qkv_in, const fp16* __restrict__ conv_w,
+    fp16* __restrict__ qkv_out, fp16* __restrict__ conv_state,
+    const uint32_t* __restrict__ query_starts, const int32_t* __restrict__ seq_slots,
+    const uint8_t* __restrict__ seq_resets, int s, int c, int CH
+) {
+    if (c >= CH) return;
+    const int qs = static_cast<int>(query_starts[s]);
+    const int q_len = static_cast<int>(query_starts[s + 1]) - qs;
+    const int slot = seq_slots[s];
+    const bool reset = seq_resets[s] != 0;
+
+    fp16* st = conv_state + (static_cast<size_t>(slot) * CH + c) * 3;
+    float s0 = reset ? 0.0f : __half2float(st[0]);
+    float s1 = reset ? 0.0f : __half2float(st[1]);
+    float s2 = reset ? 0.0f : __half2float(st[2]);
+    const fp16* cw = conv_w + static_cast<size_t>(c) * 4;
+    const float w0 = __half2float(cw[0]), w1 = __half2float(cw[1]);
+    const float w2 = __half2float(cw[2]), w3 = __half2float(cw[3]);
+
+    for (int t = 0; t < q_len; ++t) {
+        const size_t pos = static_cast<size_t>(qs + t) * CH + c;
+        const float x = __half2float(qkv_in[pos]);
+        float acc = fmaf(w0, s0, 0.0f);
+        acc = fmaf(w1, s1, acc);
+        acc = fmaf(w2, s2, acc);
+        acc = fmaf(w3, x, acc);
+        qkv_out[pos] = __float2half(acc / (1.0f + expf(-acc)));
+        s0 = s1; s1 = s2; s2 = x;
+    }
+    if constexpr (WriteState) {
+        st[0] = __float2half(s0);
+        st[1] = __float2half(s1);
+        st[2] = __float2half(s2);
+    }
+}
+
 template <bool WriteState = true>
 __global__ void gdn_conv1d_silu_kernel(
-    const fp16* __restrict__ qkv_in, // [T, CH]
-    const fp16* __restrict__ conv_w, // [CH, ksize]
-    fp16* __restrict__ qkv_out,      // [T, CH]
-    fp16* __restrict__ conv_state,   // [num_slots, CH, state_len]
-    const uint32_t* __restrict__ query_starts,
-    const int32_t* __restrict__ seq_slots,
-    const uint8_t* __restrict__ seq_resets,
-    int CH, int ksize
+    const fp16* __restrict__ qkv_in, const fp16* __restrict__ conv_w,
+    fp16* __restrict__ qkv_out, fp16* __restrict__ conv_state,
+    const uint32_t* __restrict__ query_starts, const int32_t* __restrict__ seq_slots,
+    const uint8_t* __restrict__ seq_resets, int CH, int ksize
 ) {
-    int s = blockIdx.x;
-    int c = blockIdx.y * blockDim.x + threadIdx.x;
+    const int s = static_cast<int>(blockIdx.x);
+    const int c = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (ksize == 4) {
+        gdn_conv1d_silu_k4_channel<WriteState>(
+            qkv_in, conv_w, qkv_out, conv_state, query_starts, seq_slots, seq_resets, s, c, CH);
+        return;
+    }
     if (c >= CH) return;
 
     int qs = static_cast<int>(query_starts[s]);
-    int qe = static_cast<int>(query_starts[s + 1]);
-    int q_len = qe - qs;
+    int q_len = static_cast<int>(query_starts[s + 1]) - qs;
     int slot = seq_slots[s];
     bool reset = seq_resets[s] != 0;
-    int state_len = ksize - 1; // 3
+    int state_len = ksize - 1;
 
     fp16* st = conv_state + (static_cast<size_t>(slot) * CH + c) * state_len;
-    float old_st[8];
-    for (int j = 0; j < state_len; ++j) {
-        old_st[j] = reset ? 0.0f : __half2float(st[j]);
-    }
-    float w[8];
-    for (int k = 0; k < ksize; ++k) {
-        w[k] = __half2float(conv_w[static_cast<size_t>(c) * ksize + k]);
-    }
+    float old_st[8], w[8];
+    for (int j = 0; j < state_len; ++j) old_st[j] = reset ? 0.0f : __half2float(st[j]);
+    for (int k = 0; k < ksize; ++k) w[k] = __half2float(conv_w[static_cast<size_t>(c) * ksize + k]);
 
     auto read_val = [&](int idx) -> float {
         if (idx < 0) return old_st[state_len + idx];
@@ -1348,18 +1384,78 @@ __global__ void gdn_conv1d_silu_kernel(
 
     for (int t = 0; t < q_len; ++t) {
         float acc = 0.0f;
-        for (int k = 0; k < ksize; ++k) {
-            acc += w[k] * read_val(t - (ksize - 1 - k));
+        for (int k = 0; k < ksize; ++k) acc += w[k] * read_val(t - (ksize - 1 - k));
+        qkv_out[static_cast<size_t>(qs + t) * CH + c] = __float2half(acc / (1.0f + expf(-acc)));
+    }
+    if constexpr (WriteState) {
+        for (int j = 0; j < state_len; ++j) st[j] = __float2half(read_val(q_len - state_len + j));
+    }
+}
+
+// Single-grid small-batch (T <= 8, ksize == 4) kernel running conv1d+SiLU CTAs
+// and split b/a gate CTAs concurrently without local memory stack frames.
+template <bool WriteState>
+__global__ void gdn_ba_gate_conv1d_k4_kernel(
+    const fp16* __restrict__ x, const fp16* __restrict__ w_b, const fp16* __restrict__ w_a,
+    const fp16* __restrict__ dt_bias, const fp16* __restrict__ a_log,
+    float* __restrict__ out_beta, float* __restrict__ out_g,
+    const fp16* __restrict__ qkv_in, const fp16* __restrict__ conv_w,
+    fp16* __restrict__ qkv_out, fp16* __restrict__ conv_state,
+    const uint32_t* __restrict__ query_starts, const int32_t* __restrict__ seq_slots,
+    const uint8_t* __restrict__ seq_resets,
+    int H, int NV, int CH, int conv_c_blocks, int conv_blocks
+) {
+    const int bid = static_cast<int>(blockIdx.x);
+    if (bid < conv_blocks) {
+        const int s = bid / conv_c_blocks;
+        const int cb = bid - s * conv_c_blocks;
+        gdn_conv1d_silu_k4_channel<WriteState>(
+            qkv_in, conv_w, qkv_out, conv_state, query_starts, seq_slots, seq_resets,
+            s, cb * 256 + static_cast<int>(threadIdx.x), CH);
+    } else {
+        const int gid = bid - conv_blocks;
+        const int two_nv = 2 * NV;
+        const int t = gid / two_nv;
+        gdn_ba_gate_split_cta(x, w_b, w_a, dt_bias, a_log, out_beta, out_g, H, NV, gid - t * two_nv, t);
+    }
+}
+
+inline void launch_gdn_ba_gate_conv1d(
+    cudaStream_t stream,
+    const fp16* x, const fp16* w_b, const fp16* w_a, const fp16* dt_bias, const fp16* a_log,
+    float* out_beta, float* out_g,
+    const fp16* qkv_in, const fp16* conv_w, fp16* qkv_out, fp16* conv_state,
+    const uint32_t* query_starts, const int32_t* seq_slots, const uint8_t* seq_resets,
+    int T, int num_seqs, int H, int NV, int CH, int ksize, bool write_state, bool use_prefill_conv
+) {
+    if (T <= 0) return;
+    if (T <= 8 && ksize == 4) {
+        const int conv_c_blocks = (CH > 0) ? ((CH + 255) / 256) : 0;
+        const int conv_blocks = (num_seqs > 0) ? (num_seqs * conv_c_blocks) : 0;
+        const int total_blocks = conv_blocks + ((NV > 0) ? (2 * NV * T) : 0);
+        if (total_blocks > 0) {
+            auto kernel = write_state ? gdn_ba_gate_conv1d_k4_kernel<true> : gdn_ba_gate_conv1d_k4_kernel<false>;
+            kernel<<<total_blocks, 256, 0, stream>>>(
+                x, w_b, w_a, dt_bias, a_log, out_beta, out_g,
+                qkv_in, conv_w, qkv_out, conv_state, query_starts, seq_slots, seq_resets,
+                H, NV, CH, conv_c_blocks, conv_blocks);
+            check_cuda(cudaGetLastError(), "gdn_ba_gate_conv1d_k4_kernel");
         }
-        float y = acc / (1.0f + expf(-acc));
-        qkv_out[static_cast<size_t>(qs + t) * CH + c] = __float2half(y);
+        return;
     }
 
-    if constexpr (WriteState) {
-        for (int j = 0; j < state_len; ++j) {
-            int idx = q_len - state_len + j;
-            st[j] = __float2half(read_val(idx));
-        }
+    launch_gdn_ba_gate(stream, x, w_b, w_a, dt_bias, a_log, out_beta, out_g, T, H, NV);
+    if (write_state && use_prefill_conv) {
+        check_cuda(gdn_prefill::launch_conv1d_silu(
+            stream, qkv_in, conv_w, qkv_out, conv_state, query_starts, seq_slots, seq_resets,
+            T, num_seqs, CH, ksize), "gdn_prefill::launch_conv1d_silu");
+        return;
+    }
+    if (num_seqs > 0 && CH > 0) {
+        auto kernel = write_state ? gdn_conv1d_silu_kernel<true> : gdn_conv1d_silu_kernel<false>;
+        kernel<<<dim3(num_seqs, (CH + 255) / 256), 256, 0, stream>>>(
+            qkv_in, conv_w, qkv_out, conv_state, query_starts, seq_slots, seq_resets, CH, ksize);
+        check_cuda(cudaGetLastError(), "gdn_conv1d_silu_kernel");
     }
 }
 
@@ -4830,42 +4926,24 @@ struct Engine {
                 exl3::project(st.stream, ly.gdn_qkv, T, H, fdim_qkv, sublayer_in.as<fp16>(),
                               qkv_raw_dst, st.exl_scratch, false);
 
-                launch_gdn_ba_gate(
-                    st.stream, sublayer_in.as<fp16>(), ly.gdn_b.as<fp16>(), ly.gdn_a.as<fp16>(),
-                    ly.gdn_dt_bias.as<fp16>(), ly.gdn_a_log.as<fp16>(),
-                    beta_dst, g_dst, T, H, NV);
-
                 const int gdn_ksize = static_cast<int>(cfg.linear_conv_kernel_dim);
-                if (verify) {
-                    gdn_conv1d_silu_kernel<false><<<dim3(num_seqs, (fdim_qkv + 255) / 256), 256, 0, st.stream>>>(
-                        qkv_raw_dst, ly.gdn_conv1d.as<fp16>(), qkv_conv_dst,
-                        gdn_conv_states[ly.gdn_idx].as<fp16>(),
-                        meta.starts, seq_slots_dev, seq_resets_dev,
-                        fdim_qkv, gdn_ksize);
-                    check_cuda(cudaGetLastError(), "gdn_conv1d_silu_kernel");
+                const bool use_prefill_conv = !verify && !capture && T >= gdn_prefill::PREFILL_THRESHOLD &&
+                    max_q_len >= 24 && gdn_ksize == 4 && (fdim_qkv & 3) == 0;
+                launch_gdn_ba_gate_conv1d(
+                    st.stream, sublayer_in.as<fp16>(), ly.gdn_b.as<fp16>(), ly.gdn_a.as<fp16>(),
+                    ly.gdn_dt_bias.as<fp16>(), ly.gdn_a_log.as<fp16>(), beta_dst, g_dst,
+                    qkv_raw_dst, ly.gdn_conv1d.as<fp16>(), qkv_conv_dst,
+                    gdn_conv_states[ly.gdn_idx].as<fp16>(),
+                    meta.starts, seq_slots_dev, seq_resets_dev,
+                    T, num_seqs, H, NV, fdim_qkv, gdn_ksize, !verify, use_prefill_conv);
 
+                if (verify) {
                     gdn_recurrent_scan_d128_kernel<false><<<dim3(num_seqs, NV, 4), dim3(32, 4), 0, st.stream>>>(
                         qkv_conv_dst, beta_dst, g_dst,
                         gdn_rec_states[ly.gdn_idx].as<float>(), gdn.core_out,
                         meta.starts, seq_slots_dev, seq_resets_dev, NK, NV);
                     check_cuda(cudaGetLastError(), "gdn_recurrent_scan_d128_kernel");
                 } else {
-                    if (!capture && T >= gdn_prefill::PREFILL_THRESHOLD && max_q_len >= 24 &&
-                        gdn_ksize == 4 && (fdim_qkv & 3) == 0) {
-                        check_cuda(gdn_prefill::launch_conv1d_silu(
-                            st.stream, qkv_raw_dst, ly.gdn_conv1d.as<fp16>(),
-                            qkv_conv_dst, gdn_conv_states[ly.gdn_idx].as<fp16>(),
-                            meta.starts, seq_slots_dev, seq_resets_dev,
-                            T, num_seqs, fdim_qkv, gdn_ksize), "gdn_prefill::launch_conv1d_silu");
-                    } else {
-                        gdn_conv1d_silu_kernel<true><<<dim3(num_seqs, (fdim_qkv + 255) / 256), 256, 0, st.stream>>>(
-                            qkv_raw_dst, ly.gdn_conv1d.as<fp16>(), qkv_conv_dst,
-                            gdn_conv_states[ly.gdn_idx].as<fp16>(),
-                            meta.starts, seq_slots_dev, seq_resets_dev,
-                            fdim_qkv, gdn_ksize);
-                        check_cuda(cudaGetLastError(), "gdn_conv1d_silu_kernel");
-                    }
-
                     // Image features amplify rounding in the FP16 chunk factors.
                     // Use the FP32 recurrence while a batch contains image rows.
                     if (!capture && !media && max_q_len >= gdn_prefill::CHUNK_SIZE &&
