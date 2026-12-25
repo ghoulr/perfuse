@@ -1480,7 +1480,7 @@ inline void launch_gdn_ba_gate_conv1d(
     int T, int num_seqs, int H, int NV, int CH, int ksize, bool write_state, bool use_prefill_conv
 ) {
     if (T <= 0) return;
-    if (T <= 8 && ksize == 4 && num_seqs > 0 && CH > 0 && NV > 0) {
+    if ((T <= 8 || !write_state) && ksize == 4 && num_seqs > 0 && CH > 0 && NV > 0) {
         const int conv_c_blocks = (CH + 255) / 256;
         const int conv_blocks = num_seqs * conv_c_blocks;
         auto kernel = write_state ? gdn_ba_gate_conv1d_k4_kernel<true> : gdn_ba_gate_conv1d_k4_kernel<false>;
@@ -2890,6 +2890,7 @@ struct ExpertPtrTable {
 #include "qwen4_moe.cuh"
 #include "qwen4_moe_int8.cuh"
 #include "qwen4_moe_small.cuh"
+#include "qwen4_moe_wide.cuh"
 #include "qwen4_hc_small.cuh"
 namespace qwen4 {
 
@@ -3378,16 +3379,17 @@ struct Engine {
 
     // Scratchpads
     static constexpr int HC_FAST_MAX_ROWS = 8;
+    static constexpr int SUFFIX_ROWS = MOE_WIDE_ROWS;
     // Persistent across layers / sublayer boundaries within a forward step.
     DeviceBuf streams_buf;      // [T, HC, H] fp32 (reused by MTP after target export)
     DeviceBuf sample_streams;   // [NS, HC, H] fp32
-    DeviceBuf hc_tmp_f32;       // [HC_FAST_MAX_ROWS, rank] fp32
+    DeviceBuf hc_tmp_f32;       // [SUFFIX_ROWS, rank] fp32
     DeviceBuf hc_post;          // [T, HC] fp32
     DeviceBuf hc_inv_rms;       // [max(T, NS), HC] fp32
     DeviceBuf sublayer_in;      // [T, H] fp16
     DeviceBuf sublayer_out;     // [T, H] fp32
     // Reserved small PLE conv buffer kept live across layers during MTP verify capture.
-    DeviceBuf ple_normed_conv;  // [<= HC_FAST_MAX_ROWS, HC * H] fp16 (verify-only)
+    DeviceBuf ple_normed_conv;  // [<= SUFFIX_ROWS, HC * H] fp16 (verify-only)
 
     // Single-stream shared temporary scratchpad reused across mutually exclusive stages:
     // HC mix, PLE, GDN, Full Attention + QSA, MoE + Shared Expert, and MTP input projections.
@@ -3398,7 +3400,7 @@ struct Engine {
     // Upper bound on T * NH * partitions when partitions > 1:
     // base_blocks = T * (NH / 8) <= 63 => base_blocks * ceil(128 / base_blocks) <= 190 => <= 1520 partials.
     static constexpr size_t MAX_ATTN_PARTIALS = 190 * 8;
-    DeviceBuf attn_partials_d256; // Fixed address for CUDA Graph replay.
+    static_assert(MAX_ATTN_PARTIALS * sizeof(Partial256) <= exl3::extra_partials * sizeof(float));
     bool attn_tc_prefill_ok = false;
     bool hc_fused_up_ok = false;
 
@@ -3417,7 +3419,7 @@ struct Engine {
     }
 
     // QSA indexer side planes (persistent paged KV state).
-    static constexpr int QSA_MAX_ROLLBACK = 7;
+    static constexpr int QSA_MAX_ROLLBACK = SUFFIX_ROWS - 1;
     static int next_pow2_int(int n) {
         int p = 1;
         while (p < n) p <<= 1;
@@ -3436,6 +3438,7 @@ struct Engine {
 
     // MoE bounded metadata scratchpads.
     static constexpr int MOE_CHUNK_TOKENS = 64;
+    static_assert(SUFFIX_ROWS == exl3::wide_verify::ROWS && SUFFIX_ROWS <= MOE_CHUNK_TOKENS);
     MoeGroupedScratch moe_grouped;
     MoeSmallScratch moe_small;
     bool moe_int8_supported = false;
@@ -3474,7 +3477,7 @@ struct Engine {
     HcView hc_view(size_t rows, void* base) const {
         const size_t HC_H = static_cast<size_t>(cfg.hc_count) * model_cfg.hidden_size;
         const size_t RANK = cfg.hc_lowrank;
-        const bool need_f32 = (rows <= static_cast<size_t>(HC_FAST_MAX_ROWS)) || !hc_prefill_geom_ok();
+        const bool need_f32 = (rows <= static_cast<size_t>(SUFFIX_ROWS)) || !hc_prefill_geom_ok();
         ScratchArena a{static_cast<uint8_t*>(base), 0};
         HcView v;
         v.work = a.alloc<fp16>(rows * HC_H);
@@ -3518,9 +3521,12 @@ struct Engine {
         const int HC_H = static_cast<int>(cfg.hc_count) * H;
         const fp16* key = ple_w.key_proj.as<fp16>();
         const fp16* val = ple_w.value_proj.as<fp16>();
-        if ((verify || rows == 1) && rows <= 8 && embed == 2048 && H == 2048 && HC_H == 8192) {
+        if ((verify || rows == 1) && embed == 2048 && H == 2048 && HC_H == 8192) {
             auto kernel = rows <= 4 ? ple_project_2048_kernel<4> : ple_project_2048_kernel<8>;
-            kernel<<<(HC_H + H) / 16, 256, 0, st.stream>>>(ple.emb, key, val, ple.key, ple.val, rows);
+            for (int i = 0; i < rows; i += 8) {
+                kernel<<<(HC_H + H) / 16, 256, 0, st.stream>>>(
+                    ple.emb + i * embed, key, val, ple.key + i * HC_H, ple.val + i * H, std::min(rows - i, 8));
+            }
             check_cuda(cudaGetLastError(), "ple_project_2048_kernel");
             return;
         }
@@ -3634,6 +3640,7 @@ struct Engine {
         float* partial_g = nullptr;       // [max_part_elems]
         size_t partial_g_bytes = 0;
         float* partial_u = nullptr;       // [max_part_elems]
+        MoeWideScratch* wide = nullptr;  // Replaces partial_u during suffix verification.
         fp16* act = nullptr;              // [chunk_m, MOE_I]
         float* down_out_ungrouped = nullptr; // [chunk_m, H]
         // Shared expert branch (runs after routed experts finish)
@@ -3673,6 +3680,8 @@ struct Engine {
         v.x_rot_u = a_ungrp.alloc<fp16>(chunk_m * H);
         v.partial_g = a_ungrp.alloc<float>(max_part_elems);
         v.partial_g_bytes = max_part_elems * sizeof(float);
+        ScratchArena a_wide = a_ungrp;
+        v.wide = a_wide.alloc<MoeWideScratch>(1);
         v.partial_u = a_ungrp.alloc<float>(max_part_elems);
         v.act = a_ungrp.alloc<fp16>(chunk_m * MOE_I);
         v.down_out_ungrouped = a_ungrp.alloc<float>(chunk_m * H);
@@ -3683,7 +3692,7 @@ struct Engine {
         v.sh_act = a_sh.alloc<fp16>(T_pad * SH_I);
         v.sh_out = a_sh.alloc<float>(T_pad * H);
 
-        v.bytes = std::max({a_router.bytes(), a_grp.bytes(), a_ungrp.bytes(), a_sh.bytes()});
+        v.bytes = std::max({a_router.bytes(), a_grp.bytes(), a_ungrp.bytes(), a_wide.bytes(), a_sh.bytes()});
         return v;
     }
 
@@ -4142,7 +4151,6 @@ struct Engine {
         }
         st.cublas_workspace.ensure(st.WORKSPACE_BYTES);
         if (uses_d256_gqa8()) {
-            attn_partials_d256.ensure(MAX_ATTN_PARTIALS * sizeof(Partial256));
             bool tc_ok = false;
             const auto query = use_int4_kv ? qwen4_attn::query_tc_prefill_supported<true>
                                            : qwen4_attn::query_tc_prefill_supported<false>;
@@ -4161,7 +4169,8 @@ struct Engine {
     }
 
     template <typename State>
-    void ensure_scratchpads(State& st, size_t T, size_t NS, size_t num_seqs, size_t bt_elems) try {
+    void ensure_scratchpads(State& st, size_t T, size_t NS, size_t num_seqs, size_t bt_elems,
+                            VerifyCapture* verify = nullptr) try {
         const size_t H = model_cfg.hidden_size;
         const size_t HC = cfg.hc_count;
         const size_t HC_H = HC * H;
@@ -4192,7 +4201,7 @@ struct Engine {
 
         moved |= streams_buf.ensure(T_pad * HC_H * sizeof(float));
         moved |= sample_streams.ensure(NS_pad * HC_H * sizeof(float));
-        moved |= hc_tmp_f32.ensure(static_cast<size_t>(HC_FAST_MAX_ROWS) * RANK * sizeof(float));
+        moved |= hc_tmp_f32.ensure(static_cast<size_t>(SUFFIX_ROWS) * RANK * sizeof(float));
         moved |= hc_post.ensure(T_pad * HC * sizeof(float));
         moved |= hc_inv_rms.ensure(std::max(T_pad, NS_pad) * HC * sizeof(float));
         moved |= sublayer_in.ensure(T_pad * H * sizeof(fp16));
@@ -4204,7 +4213,7 @@ struct Engine {
             moved |= d_ple_packed[1].ensure(ple_bytes);
             if (capture_mtp_hidden) {
                 // Keep a small dedicated buffer live across layers for MTP verify PLE commit.
-                moved |= ple_normed_conv.ensure(static_cast<size_t>(HC_FAST_MAX_ROWS) * HC_H * sizeof(fp16));
+                moved |= ple_normed_conv.ensure(static_cast<size_t>(SUFFIX_ROWS) * HC_H * sizeof(fp16));
             }
         }
 
@@ -4212,7 +4221,7 @@ struct Engine {
         const size_t hc_rows = std::max(T_pad, NS_pad);
         size_t stage_need = std::max(
             hc_view(hc_rows, nullptr).bytes,
-            hc_view(static_cast<size_t>(HC_FAST_MAX_ROWS), nullptr).bytes);
+            hc_view(static_cast<size_t>(SUFFIX_ROWS), nullptr).bytes);
         if (has_ple) {
             stage_need = std::max(stage_need, ple_view(T, nullptr).bytes);
         }
@@ -4226,7 +4235,23 @@ struct Engine {
         if (capture_mtp_hidden) {
             stage_need = std::max(stage_need, mtp_input_view(T, nullptr).bytes);
         }
-        moved |= stage_scratch.ensure(stage_need);
+        // GDN replay inputs survive the entire verification pass. Put them
+        // above the live stage views, sharing the allocation with long prefill.
+        if (verify && num_gdn_layers > 0) {
+            const size_t rows = size_t(num_gdn_layers) * verify->max_k;
+            auto reserve = [&](uint8_t* base) {
+                ScratchArena saved{base, stage_need};
+                verify->saved_gdn_qkv_raw = saved.alloc<fp16>(rows * fdim_qkv);
+                verify->saved_gdn_qkv_conv = saved.alloc<fp16>(rows * fdim_qkv);
+                verify->saved_gdn_beta = saved.alloc<float>(rows * cfg.linear_num_value_heads);
+                verify->saved_gdn_g = saved.alloc<float>(rows * cfg.linear_num_value_heads);
+                return saved.bytes();
+            };
+            moved |= stage_scratch.ensure(reserve(nullptr));
+            reserve(stage_scratch.as<uint8_t>());
+        } else {
+            moved |= stage_scratch.ensure(stage_need);
+        }
 
         // Preallocate bounded bucketing metadata (~145 KiB for E=256, K=8) once to avoid
         // reallocations and decode-graph invalidation as T grows across steps.
@@ -4329,7 +4354,7 @@ struct Engine {
     template <typename State>
     void run_hc_mix_impl(State& st, const GatedResidualWeights& hc, float* mut_streams,
                          const float* in_streams, int rows, fp16* out_mixed, float* out_post,
-                         const float* prev_y, hc_prefill::ResidualLayout layout = {}) {
+                         const float* prev_y, hc_prefill::ResidualLayout layout = {}, bool verify = false) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
         const int HC_H = HC * H;
@@ -4338,7 +4363,7 @@ struct Engine {
         const bool vec4_norm = (H & 3) == 0 && H <= 2048 &&
             (reinterpret_cast<uintptr_t>(in_streams) & 15) == 0;
         const bool fast_small_t =
-            rows >= 1 && rows <= HC_FAST_MAX_ROWS &&
+            rows >= 1 && (rows <= HC_FAST_MAX_ROWS || verify) &&
             HC > 0 && H > 0 && RANK == 256 &&
             vec4_norm && (HC_H & 7) == 0;
 
@@ -4482,8 +4507,8 @@ struct Engine {
 
     template <typename State>
     void run_hc_mix(State& st, const GatedResidualWeights& hc, const float* in_streams, int rows,
-                    fp16* out_mixed, float* out_post) {
-        run_hc_mix_impl(st, hc, nullptr, in_streams, rows, out_mixed, out_post, nullptr);
+                    fp16* out_mixed, float* out_post, bool verify = false) {
+        run_hc_mix_impl(st, hc, nullptr, in_streams, rows, out_mixed, out_post, nullptr, {}, verify);
     }
 
     template <typename State>
@@ -4660,17 +4685,29 @@ struct Engine {
         check_cuda(cudaGetLastError(), "qsa_pool_update_kernel");
     }
 
+    // Wide greedy verification uses the decode reduction order, even though
+    // its row count would normally select a prefill kernel.
+    template <typename State, class Out>
+    static void project_rows(State& st, const exl3::Matrix& m, int rows, int inputs,
+                             const fp16* x, Out* y, bool int8, bool verify) {
+        if (verify && rows > HC_FAST_MAX_ROWS) {
+            exl3::project_wide_exact(st.stream, m, rows, inputs, x, y, st.exl_scratch);
+        } else {
+            int8_prefill::project(st, m, rows, inputs, x, y, int8);
+        }
+    }
+
     template <typename State>
-    void project_kv(State& st, const Qwen4Layer& ly, const FaView& fa, int rows, int h) {
+    void project_kv(State& st, const Qwen4Layer& ly, const FaView& fa, int rows, int h, bool verify = false) {
         const auto* x = sublayer_in.as<fp16>();
-        if (exl3::project_pair(st.stream, ly.k_proj, ly.v_proj, rows, h, x, st.exl_scratch, fa.k, fa.v)) return;
-        exl3::project(st.stream, ly.k_proj, rows, h, ly.k_proj.outputs, x, fa.k, st.exl_scratch, false);
-        exl3::project(st.stream, ly.v_proj, rows, h, ly.v_proj.outputs, x, fa.v, st.exl_scratch, false);
+        if (exl3::project_pair(st.stream, ly.k_proj, ly.v_proj, rows, h, x, st.exl_scratch, fa.k, fa.v, verify)) return;
+        project_rows(st, ly.k_proj, rows, h, x, fa.k, false, verify);
+        project_rows(st, ly.v_proj, rows, h, x, fa.v, false, verify);
     }
 
     template <typename State>
     void project_attention_output(State& st, const exl3::Matrix& m, const fp16* x, float* streams,
-                                  int T, int inputs, bool defer_apply, bool int8) {
+                                  int T, int inputs, bool defer_apply, bool int8, bool verify) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
         // Both 4096 -> 2048 formats split into 32 consecutive 128-element products.
@@ -4687,7 +4724,7 @@ struct Engine {
             }
             finish_attention_apply<<<dim3(16, T), 32, 0, st.stream>>>(p, m.svh.as<fp16>(), streams, hc_post.as<float>());
         } else {
-            int8_prefill::project(st, m, T, inputs, x, sublayer_out.as<float>(), int8);
+            project_rows(st, m, T, inputs, x, sublayer_out.as<float>(), int8, verify);
             if (!defer_apply) {
                 run_gr_apply(st.stream, streams, sublayer_out.as<float>(), hc_post.as<float>(),
                              T, HC, H, "gr_apply_kernel(attn)");
@@ -4728,17 +4765,18 @@ struct Engine {
         const int Q_DIM = NH * D;
         const float eps = model_cfg.rms_norm_eps;
 
+        const bool verify = pass == AttentionPass::Verify;
         if (apply_prev) {
             run_hc_apply_and_mix(st, ly.attn_hc, streams, sublayer_out.as<float>(), T,
                                  sublayer_in.as<fp16>(), hc_post.as<float>(), {compact, compact});
         } else {
-            run_hc_mix(st, ly.attn_hc, streams, T, sublayer_in.as<fp16>(), hc_post.as<float>());
+            run_hc_mix(st, ly.attn_hc, streams, T, sublayer_in.as<fp16>(), hc_post.as<float>(), verify);
         }
 
         const FaView fa = fa_view(static_cast<size_t>(T), stage_scratch.ptr);
 
-        int8_prefill::project(st, ly.q_proj, T, H, sublayer_in.as<fp16>(), fa.qg, int8);
-        project_kv(st, ly, fa, T, H);
+        project_rows(st, ly.q_proj, T, H, sublayer_in.as<fp16>(), fa.qg, int8, verify);
+        project_kv(st, ly, fa, T, H, verify);
 
         write_attention_cache(st, ly, meta, fa, layer_k_cache, layer_v_cache, T, NH, image_grid);
 
@@ -4746,8 +4784,7 @@ struct Engine {
             const int idx_h = static_cast<int>(cfg.indexer_n_heads);
             const int idx_dk = static_cast<int>(cfg.indexer_head_dim);
             const int cr = static_cast<int>(cfg.indexer_compress_ratio);
-            exl3::project(st.stream, ly.idx_qk_proj, T, H, (idx_h + 1) * idx_dk, sublayer_in.as<fp16>(),
-                          fa.qsa_qk, st.exl_scratch, false);
+            project_rows(st, ly.idx_qk_proj, T, H, sublayer_in.as<fp16>(), fa.qsa_qk, false, verify);
             run_qsa_pool_and_history(
                 st, fa, ly, layer_qsa_raw_k_hist, layer_qsa_hist_len, layer_qsa_pooled_k,
                 meta, seq_slots_dev, num_seqs, max_blocks_stride, max_q_len, qsa_pos_ptr);
@@ -4815,6 +4852,8 @@ struct Engine {
             // Match the token-by-token attention reduction during greedy verification.
             const int partitions = attn_d256_partitions(pass == AttentionPass::Verify ? 1 : T, num_groups);
             const bool split = partitions > 1;
+            // Projection and attention partials never overlap on the compute stream.
+            auto* partials = st.exl_scratch.partial.template as<Partial256>();
             // Keep short prompts on the same reduction as small prefill chunks.
             const bool use_tc_prefill = pass == AttentionPass::Target && attn_tc_prefill_ok && !split &&
                 max_q_len >= 128 && num_seqs > 0 &&
@@ -4841,7 +4880,7 @@ struct Engine {
                     fa.q_buf, k_int4, v_int4,
                     meta.starts, meta.contexts, meta.tables,
                     fa.qsa_sel_blocks, fa.qsa_sel_counts,
-                    fa.attn_out, attn_partials_d256.as<Partial256>(),
+                    fa.attn_out, partials,
                     num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
                     static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk);
                 check_cuda(cudaGetLastError(), "qwen4_kv::paged_attention_d256_gqa8_int4_kernel");
@@ -4853,7 +4892,7 @@ struct Engine {
                     fa.q_buf, k_fp16, v_fp16,
                     meta.starts, meta.contexts, meta.tables,
                     fa.qsa_sel_blocks, fa.qsa_sel_counts,
-                    fa.attn_out, attn_partials_d256.as<Partial256>(),
+                    fa.attn_out, partials,
                     num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
                     static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk);
                 check_cuda(cudaGetLastError(), "qwen4_paged_attention_d256_gqa8_kernel");
@@ -4861,7 +4900,7 @@ struct Engine {
             if (split) {
                 auto merge = use_qsa_sparse ? qwen4_kv::merge_d256_kernel<true> : qwen4_kv::merge_d256_kernel<false>;
                 merge<<<dim3(NH, T), 256, 0, st.stream>>>(
-                    attn_partials_d256.as<Partial256>(), meta.starts, meta.contexts,
+                    partials, meta.starts, meta.contexts,
                     fa.qsa_sel_counts, fa.attn_out,
                     num_seqs, partitions);
                 check_cuda(cudaGetLastError(), "qwen4_kv::merge_d256_kernel");
@@ -4901,7 +4940,7 @@ struct Engine {
             fa.attn_out, fa.gate, qn);
         check_cuda(cudaGetLastError(), "mul_sigmoid_fp16_kernel");
 
-        project_attention_output(st, ly.o_proj, fa.attn_out, streams, T, Q_DIM, defer_apply, int8);
+        project_attention_output(st, ly.o_proj, fa.attn_out, streams, T, Q_DIM, defer_apply, int8, verify);
     }
 
     template <typename State>
@@ -4943,6 +4982,17 @@ struct Engine {
     template <typename State>
     void run_moe_routed_experts(State& st, const RoutedExperts& experts, const MoeView& mv,
                                 int T, int H, int MOE_I, int E, int K, bool verify, bool int8) {
+        if (verify && T > MOE_SMALL_MAX_T) {
+            if (!launch_moe_wide_routed_experts(
+                    st.stream, sublayer_in.as<fp16>(), mv.topk_idx, mv.topk_w,
+                    experts.gate, experts.up, experts.down, mv.wide,
+                    mv.partial_g, mv.partial_g_bytes,
+                    mv.x_rot_g, mv.down_out_ungrouped, sublayer_out.as<float>(),
+                    T, H, MOE_I, E, K)) {
+                throw std::runtime_error("unsupported wide expert shape");
+            }
+            return;
+        }
         // Keep ordinary prefill and continuous batches on their original split-K path.
         if ((verify || T <= 5) && launch_moe_small_routed_experts(
                 st.stream, sublayer_in.as<fp16>(), mv.topk_idx, mv.topk_w,
@@ -5051,7 +5101,7 @@ struct Engine {
             run_hc_apply_and_mix(st, ly.mlp_hc, streams, sublayer_out.as<float>(), T,
                                  sublayer_in.as<fp16>(), hc_post.as<float>(), layout);
         } else {
-            run_hc_mix(st, ly.mlp_hc, streams, T, sublayer_in.as<fp16>(), hc_post.as<float>());
+            run_hc_mix(st, ly.mlp_hc, streams, T, sublayer_in.as<fp16>(), hc_post.as<float>(), verify);
         }
 
         const MoeView mv = moe_view(static_cast<size_t>(T), st.exl_scratch.partial.bytes, stage_scratch.ptr);
@@ -5066,18 +5116,17 @@ struct Engine {
 
         // Shared expert + sigmoid gate (reuses stage_scratch after routed experts finish)
         const auto* x = sublayer_in.as<fp16>();
-        if (!exl3::project_pair(st.stream, ly.sh_gate_proj, ly.sh_up_proj, T, H, x, st.exl_scratch, mv.sh_act)) {
-            int8_prefill::project(st, ly.sh_gate_proj, T, H, x, mv.sh_gate, int8);
-            int8_prefill::project(st, ly.sh_up_proj, T, H, x, mv.sh_up, int8);
+        if (!exl3::project_pair(st.stream, ly.sh_gate_proj, ly.sh_up_proj, T, H, x, st.exl_scratch, mv.sh_act, nullptr, verify)) {
+            project_rows(st, ly.sh_gate_proj, T, H, x, mv.sh_gate, int8, verify);
+            project_rows(st, ly.sh_up_proj, T, H, x, mv.sh_up, int8, verify);
             size_t sh_n = static_cast<size_t>(T) * SH_I;
             silu_mul_2buf_fp16_kernel<<<(sh_n + 255) / 256, 256, 0, st.stream>>>(
                 mv.sh_gate, mv.sh_up, mv.sh_act, sh_n);
         }
-        exl3::project(st.stream, ly.sh_down_proj, T, SH_I, H, mv.sh_act,
-                      mv.sh_out, st.exl_scratch, false);
+        project_rows(st, ly.sh_down_proj, T, SH_I, mv.sh_act, mv.sh_out, false, verify);
         const bool fast = H == 2048 &&
             ((reinterpret_cast<uintptr_t>(mv.sh_out) | reinterpret_cast<uintptr_t>(sublayer_out.as<float>())) & 15) == 0;
-        const bool apply = fast && !defer_apply && HC == 4 && T <= HC_FAST_MAX_ROWS;
+        const bool apply = fast && !defer_apply && HC == 4 && (T <= HC_FAST_MAX_ROWS || verify);
         auto kernel = apply ? moe_add_shared_gate_kernel<true, true>
                             : fast ? moe_add_shared_gate_kernel<true> : moe_add_shared_gate_kernel<false>;
         kernel<<<dim3(T, apply ? 8 : 1), 256, 0, st.stream>>>(
@@ -5220,7 +5269,7 @@ struct Engine {
                     run_hc_apply_and_mix(st, ly.attn_hc, streams_buf.as<float>(), sublayer_out.as<float>(),
                                          T, sublayer_in.as<fp16>(), hc_post.as<float>(), {compact, compact});
                 } else {
-                    run_hc_mix(st, ly.attn_hc, streams_buf.as<float>(), T, sublayer_in.as<fp16>(), hc_post.as<float>());
+                    run_hc_mix(st, ly.attn_hc, streams_buf.as<float>(), T, sublayer_in.as<fp16>(), hc_post.as<float>(), verify != nullptr);
                 }
 
                 const GdnView gdn = gdn_view(static_cast<size_t>(T), static_cast<size_t>(num_seqs), stage_scratch.ptr);
@@ -5238,7 +5287,7 @@ struct Engine {
                     ? (verify->saved_gdn_g + static_cast<size_t>(ly.gdn_idx) * verify->max_k * NV)
                     : gdn.g;
 
-                int8_prefill::project(st, ly.gdn_qkv, T, H, sublayer_in.as<fp16>(), qkv_raw_dst, int8);
+                project_rows(st, ly.gdn_qkv, T, H, sublayer_in.as<fp16>(), qkv_raw_dst, int8, verify != nullptr);
 
                 const int gdn_ksize = static_cast<int>(cfg.linear_conv_kernel_dim);
                 const bool use_prefill_conv = !verify && !capture && T >= gdn_prefill::PREFILL_THRESHOLD &&
@@ -5278,7 +5327,7 @@ struct Engine {
                 }
 
                 // Project z after scan finishes so z/normed_out reuse qkv_conv/prefill storage.
-                int8_prefill::project(st, ly.gdn_z, T, H, sublayer_in.as<fp16>(), gdn.z, int8);
+                project_rows(st, ly.gdn_z, T, H, sublayer_in.as<fp16>(), gdn.z, int8, verify != nullptr);
 
                 if (T >= 32 && DV == 128) {
                     const size_t total_heads = static_cast<size_t>(T) * static_cast<size_t>(NV);
@@ -5295,7 +5344,7 @@ struct Engine {
                 }
 
                 project_attention_output(st, ly.gdn_out, gdn.normed_out, streams_buf.as<float>(),
-                                         T, v_dim, fuse_hc_apply, int8);
+                                         T, v_dim, fuse_hc_apply, int8, verify != nullptr);
             }
 
             // --- MoE MLP sublayer ---
@@ -5330,9 +5379,14 @@ struct Engine {
         }
 
         run_hc_mix(st, final_mixer, final_in, NS,
-                   st.sample_hidden_buf.template as<fp16>(), nullptr);
+                   st.sample_hidden_buf.template as<fp16>(), nullptr, verify != nullptr);
 
-        st.project(st.lm_head, NS, st.sample_hidden_buf, st.logits_buf, false, false);
+        if (verify && NS > HC_FAST_MAX_ROWS) {
+            project_rows(st, st.lm_head.quantized[0], NS, H, st.sample_hidden_buf.template as<fp16>(),
+                         st.logits_buf.template as<fp16>(), false, true);
+        } else {
+            st.project(st.lm_head, NS, st.sample_hidden_buf, st.logits_buf, false, false);
+        }
 
         // MTP rounds select exact greedy tokens and retain block maxima for drafting.
         if (verify) return;

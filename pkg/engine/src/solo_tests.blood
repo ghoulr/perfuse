@@ -1245,6 +1245,7 @@ priv struct MtpMockState {
     normal_steps: u32 = 0u32
     mtp_rounds: u32 = 0u32
     mtp_drafts_seen: Vec<u32> = []
+    suffix_ready: bool = false
     released_seqs: u32 = 0u32
     fail_submit_step: bool = false
     fail_collect_step: bool = false
@@ -1344,7 +1345,7 @@ priv layer MtpMockRunner(st: std.sync.Shared<std.sync.Mutex<MtpMockState>>): cor
     ) -> u32 fails { core.EngineError } {
         let fail_now = std.sync.Shared.with_mutex(st, { mut s =>
             assert !s.in_flight
-            assert drafts >= 1u32 && drafts <= MAX_MTP_DRAFTS
+            assert (drafts >= 1u32 && drafts <= MAX_MTP_DRAFTS) || (s.suffix_ready && drafts == core.SUFFIX_DRAFTS)
             let bs = s.block_size.to_u64()
             let need_blks = (position.to_u64() + drafts.to_u64() + 1u64 + bs - 1u64) / bs
             assert blocks.len() == need_blks
@@ -1377,16 +1378,16 @@ priv layer MtpMockRunner(st: std.sync.Shared<std.sync.Mutex<MtpMockState>>): cor
         0u32
     }
 
-    fn collect_mtp_round(_h: u64, slot: u32, mut out_tokens: [u32]) -> u32 fails { core.EngineError } {
-        let (count, fail_now) = std.sync.Shared.with_mutex(st, { mut s =>
+    fn collect_mtp_round(_h: u64, slot: u32, mut out_tokens: [u32]) -> core.MtpResult fails { core.EngineError } {
+        let (result, fail_now) = std.sync.Shared.with_mutex(st, { mut s =>
             assert slot == 0u32 && s.in_flight && s.in_flight_mtp
             assert out_tokens.len() == (s.pending_drafts + 1u32).to_u64()
             s.in_flight = false
             for k in 0u64..s.pending_count.to_u64() { out_tokens[k] = s.pending_out[k] }
-            (s.pending_count, std.mem.replace(mut s.fail_collect_mtp, false))
+            (core.MtpResult { count: s.pending_count, suffix_ready: s.suffix_ready }, std.mem.replace(mut s.fail_collect_mtp, false))
         })
         if fail_now { fail core.EngineError.Backend { msg: "injected collect_mtp_round failure" } }
-        count
+        result
     }
 
     fn release_seq(_h: u64, seq_id: u64) {
@@ -1587,6 +1588,55 @@ test "solo mtp runs variable-accept rounds, mid-round EOS, and max_seq_len trunc
         assert fin == .Some(core.FinishReason.Length) && toks.len() == 5u64
         assert toks[0] == 22u32 && toks[4] == 26u32
         assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+}
+
+test "solo wide suffix trims rejected pages and expires when a second request runs" {
+    let st = std.sync.Shared.new_mutex(MtpMockState {
+        block_size: 4u32, suffix_ready: true, accept_pattern: [4u32, 2u32, 32u32],
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MtpMockRunner(st), NoopNotifier } {
+        let model = test_mtp_model(32u32, 4u32, 128u32)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(32u32, 4u32, false)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
+        let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 32u32 }
+        let ch = std.sync.Channel.new<TokenEvent>(80u64)
+        waiting.push_linear(make_seq(1u64, [10u32, 11u32], 64u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch.sink()))
+        for _ in 0u32..3u32 {
+            let _ = step_once_mtp(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, 128u64)
+        }
+        // A short first round found a match. Only two of the next 32 rows committed.
+        assert solo.last_drafts == 31u32 && solo.last_accepted == 1u32
+        assert running[0].num_computed == 8u32 && alloc.num_free() == 30u64
+        cfg.max_num_batched_tokens = 31u32
+        assert solo_mtp_drafts(running, waiting, alloc, 128u64, cfg) <= MAX_MTP_DRAFTS
+        cfg.max_num_batched_tokens = 32u32
+        assert solo_mtp_drafts(running, waiting, alloc, 39u64, cfg) <= MAX_MTP_DRAFTS
+        assert solo_mtp_drafts(running, waiting, alloc, 40u64, cfg) == 31u32
+        let second = std.sync.Channel.new<TokenEvent>(4u64)
+        waiting.push_linear(make_seq(2u64, [25u32], 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), second.sink()))
+        let _ = step_once_mtp(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, 128u64)
+        let (other, _) = collect_events(move second)
+        assert other.len() == 1u64 && other[0] == 26u32
+        assert !running[0].suffix_ready
+        while !running.is_empty() {
+            let _ = step_once_mtp(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, 128u64)
+        }
+        let (toks, fin) = collect_events(move ch)
+        assert fin == .Some(core.FinishReason.Length) && toks.len() == 64u64
+        for i in 0u64..64u64 { assert toks[i] == 12u32 + i.to_u32() }
+        assert alloc.num_free() == 32u64
         std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
         std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
     }
@@ -2020,14 +2070,14 @@ priv layer CancelDuringCollectRunner(
         })
         0u32
     }
-    fn collect_mtp_round(_h: u64, _slot: u32, mut out_tokens: [u32]) -> u32 fails { core.EngineError } {
+    fn collect_mtp_round(_h: u64, _slot: u32, mut out_tokens: [u32]) -> core.MtpResult fails { core.EngineError } {
         // Flip cancellation flag while the MTP round is completing on GPU.
         std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel_flag, { a => a.store(true, std.sync.Ordering.Release) })
         std.sync.Shared.with_mutex(st, { mut s =>
             assert s.in_flight && s.in_flight_mtp
             s.in_flight = false
             for k in 0u64..s.pending_count.to_u64() { out_tokens[k] = s.pending_out[k] }
-            s.pending_count
+            core.MtpResult { count: s.pending_count }
         })
     }
     fn release_seq(_h: u64, _seq_id: u64) {
@@ -2240,13 +2290,13 @@ priv layer PrefixSnapshotMockRunner(st: std.sync.Shared<std.sync.Mutex<PrefixMoc
         })
     }
 
-    fn collect_mtp_round(_h: u64, _slot: u32, mut out_tokens: [u32]) -> u32 fails { core.EngineError } {
+    fn collect_mtp_round(_h: u64, _slot: u32, mut out_tokens: [u32]) -> core.MtpResult fails { core.EngineError } {
         std.sync.Shared.with_mutex(st, { mut s =>
             assert s.mtp_pending
             s.mtp_pending = false
             let n = s.mtp_out.len()
             for i in 0u64..n { out_tokens[i] = s.mtp_out[i] }
-            n.to_u32()
+            core.MtpResult { count: n.to_u32() }
         })
     }
 

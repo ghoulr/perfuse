@@ -827,8 +827,9 @@ void test_qsa_selection() {
 
 // The first visual position of a pool may arrive before the remaining keys.
 // A rejected draft may also complete that pool speculatively and wrap the history.
+template<int T, int HIST, int VERIFY>
 void test_qsa_history() {
-    constexpr int T = 32, DK = 128, CR = 4, BLOCK = 16, HIST = 16;
+    constexpr int DK = 128, CR = 4, BLOCK = 16, PAGES = T / BLOCK;
     constexpr int WIDTH = 2 * DK;  // One query head and one key.
     using qwen4_kv::QsaRopePos;
     DevBuf qk, pool, hist, coords, positions, grid, slots, starts, lengths, pages, seq, norm, cos, sin;
@@ -847,7 +848,9 @@ void test_qsa_history() {
     build_rope_tables(T, 64, 10000.0f, co, si);
     cos.upload(co); sin.upload(si); positions.upload(p); grid.upload(hw); slots.upload(physical);
     norm.upload(std::vector<fp16>(DK, __float2half(0.0f)));
-    pages.upload(std::vector<int32_t>{1, 0});
+    std::vector<int32_t> blocks(PAGES);
+    for (int i = 0; i < PAGES; ++i) blocks[i] = i ^ 1;
+    pages.upload(blocks);
     seq.upload(std::vector<int32_t>{1});
     hist.alloc(2 * HIST * DK * sizeof(fp16));
     pool.alloc(T / CR * DK * sizeof(fp16));
@@ -858,23 +861,23 @@ void test_qsa_history() {
         qk.upload(rows);
         starts.upload(std::vector<uint32_t>{0, static_cast<uint32_t>(count)});
         lengths.upload(std::vector<uint32_t>{static_cast<uint32_t>(pos + count)});
-        qwen4_kv::qsa_record_positions_kernel<<<1, 32>>>(
+        qwen4_kv::qsa_record_positions_kernel<<<(count + 31) / 32, 32>>>(
             coords.as<QsaRopePos>(), slots.as<int32_t>() + pos, positions.as<uint32_t>() + pos,
             grid.as<ushort2>() + pos, count, CR);
         qwen4_kv::qsa_pool_update_kernel<<<dim3(count / CR + 1, 1), DK>>>(
             qk.as<fp16>(), hist.as<fp16>(), pool.as<fp16>(), coords.as<QsaRopePos>(), norm.as<fp16>(),
             cos.as<fp16>(), sin.as<fp16>(), starts.as<uint32_t>(), lengths.as<uint32_t>(),
-            pages.as<int32_t>(), seq.as<int32_t>(), 2, BLOCK, CR, 1, DK, 64, HIST, 1e-6f, 11, 10);
+            pages.as<int32_t>(), seq.as<int32_t>(), PAGES, BLOCK, CR, 1, DK, 64, HIST, 1e-6f, 11, 10);
         check_cuda(cudaDeviceSynchronize(), "QSA history step");
     };
     step(0, T);
     auto expected = pool.download<fp16>(T / CR * DK);
     check_cuda(cudaMemset(pool.ptr, 0, pool.bytes), "clear pooled keys");
     check_cuda(cudaMemset(coords.ptr, 0, coords.bytes), "clear pool positions");
-    step(0, 14);
-    step(14, 8, true);  // Only position 14 is committed.
-    step(15, 2);
-    step(17, T - 17);
+    step(0, HIST - 2);
+    step(HIST - 2, VERIFY, true);  // Only the anchor is committed.
+    step(HIST - 1, 2);
+    step(HIST + 1, T - HIST - 1);
     auto actual = pool.download<fp16>(T / CR * DK);
     require(std::memcmp(expected.data(), actual.data(), pool.bytes) == 0, "QSA pooled keys after rollback");
     auto saved = coords.download<QsaRopePos>(T / CR);
@@ -882,7 +885,7 @@ void test_qsa_history() {
         const auto& r = saved[physical[t] / CR];
         require(r.pos == p[t] && r.row == hw[t].x && r.col == hw[t].y, "QSA visual pool start");
     }
-    std::printf("[PASS] QSA visual positions, split pools and seven rejected draft tokens\n");
+    std::printf("[PASS] QSA visual positions, split pools and %d rejected draft tokens\n", VERIFY - 1);
 }
 
 #if CUDART_VERSION >= 12080
@@ -902,7 +905,7 @@ void test_ngram_lookup(int suffix_len, int window) {
     auto branch = speculative::capture_branch(stream, graph, 2, [&](cudaGraphConditionalHandle handle) {
         qwen4_ngram::propose_kernel<<<1, 512, 0, stream>>>(
             handle, history.as<uint32_t>(), pages.as<int32_t>(), slot.as<int32_t>(),
-            anchor.as<uint32_t>(), pos.as<uint32_t>(), draft.as<uint32_t>(), 16, drafts, suffix_len, window);
+            anchor.as<uint32_t>(), pos.as<uint32_t>(), draft.as<uint32_t>(), 16, drafts, suffix_len, window, nullptr);
     });
     speculative::capture(stream, branch.arms[0], [&] {
         check_cuda(cudaMemsetAsync(draft.ptr, 0xff, draft.bytes, stream), "MTP fallback marker");
@@ -947,8 +950,8 @@ void test_ngram_history() {
 
     // Two accepted drafts and a correction. The correction becomes the next anchor.
     result.upload(std::vector<uint32_t>{3, 14, 15, 27, 28, 29});
-    qwen4_ngram::commit_kernel<<<1, 1>>>(
-        history.as<uint32_t>(), slots.as<int32_t>() + 2, result.as<uint32_t>());
+    qwen4_ngram::commit_kernel<<<1, 32>>>(
+        history.as<uint32_t>(), slots.as<int32_t>() + 2, result.as<uint32_t>(), nullptr, nullptr, 16, 0, 0, 5);
     auto expected = std::vector<uint32_t>(32, unused);
     expected[30] = 12;
     expected[31] = 13;
@@ -956,6 +959,39 @@ void test_ngram_history() {
     expected[1] = 15;
     require(history.download<uint32_t>(32) == expected, "ngram history included a correction or rejected draft");
     std::printf("[PASS] Qwen4 ngram history across page boundaries and partial acceptance\n");
+}
+
+void test_suffix_lookahead() {
+    // The bonus at position 32 has no page yet. Check the overlap and a
+    // correction against the committed prefix, ignoring unaccepted tokens.
+    DevBuf history, pages, pos, slots, result, draft;
+    pages.upload(std::vector<int32_t>{1, 0});
+    pos.upload(std::vector<uint32_t>{24});
+    slots.upload(std::vector<int32_t>{8, 9, 10, 11, 12, 13, 14, 15});
+    std::vector<uint32_t> text(48, 999);
+    for (int i = 0; i <= 24; ++i) text[i ^ 16] = 10 + i % 3;
+    history.upload(text);
+    result.upload(std::vector<uint32_t>{8, 11, 12, 10, 11, 12, 10, 11, 12, 0});
+    auto lookahead = [&] {
+        qwen4_ngram::commit_kernel<<<1, 512>>>(
+            history.as<uint32_t>(), slots.as<int32_t>(), result.as<uint32_t>(),
+            pages.as<int32_t>(), pos.as<uint32_t>(), 16, 24, 32768, 8);
+        return result.download<uint32_t>(10).back();
+    };
+    require(lookahead() == 3, "suffix crossing unallocated bonus page");
+    draft.alloc(31 * sizeof(uint32_t));
+    DevBuf next_slot, next_pos;
+    next_slot.upload(std::vector<int32_t>{32});
+    next_pos.upload(std::vector<uint32_t>{32});
+    qwen4_ngram::propose_kernel<<<1, 32>>>(
+        {}, history.as<uint32_t>(), pages.as<int32_t>(), next_slot.as<int32_t>(),
+        result.as<uint32_t>() + 8, next_pos.as<uint32_t>(), draft.as<uint32_t>(),
+        16, 31, 24, 32768, result.as<uint32_t>() + 9);
+    const auto got = draft.download<uint32_t>(31);
+    for (uint32_t i = 0; i < got.size(); ++i) require(got[i] == 10 + i % 3, "wide overlapping suffix");
+    result.upload(std::vector<uint32_t>{2, 11, 777, 10, 11, 12, 10, 11, 12, 3});
+    require(lookahead() == 0, "stale suffix after correction");
+    std::printf("[PASS] Qwen4 suffix lookahead at page end, overlap and correction\n");
 }
 #endif
 
@@ -1641,12 +1677,14 @@ int main() {
         test_attention_matrix();
         test_cancel_and_reuse();
         test_qsa_selection();
-        test_qsa_history();
+        test_qsa_history<32, 16, 8>();
+        test_qsa_history<96, 64, 32>();
 #if CUDART_VERSION >= 12080
         test_ngram_lookup(24, 32768);
         test_ngram_lookup(1, 1);
         test_ngram_lookup(128, 2);
         test_ngram_history();
+        test_suffix_lookahead();
 #endif
         test_256k_pool_and_long_positions();
         test_tc_prefill_suite<true>();

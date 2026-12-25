@@ -29,7 +29,7 @@ Default request parameters (overridden per field by client requests)
   --max-tokens N             Generation limit (default 512 chat, 256 completion)
 
 Qwen4 Solo with --draft-model mtp and greedy sampling
-  --num-draft-tokens N       Fix the draft count (1-7); omit for adaptive width
+  --num-draft-tokens N       Fix the draft count (1-7); omit for adaptive MTP and up to 31 history tokens
   --dynamic-draft            Use N as an adaptive ceiling instead
   --record-draft-stats       Report verification counters in /health
   --ngram-size N             Match 1-128 suffix tokens, 0 disables (default 24 on CUDA 12.8+)
@@ -299,6 +299,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     if !dynamic_draft && draft_tokens >= max_batched_tokens {
         fail core.EngineError.InvalidConfig { msg: "fixed drafts require --max-batched-tokens greater than --num-draft-tokens" }
     }
+    mtp_config.wide_suffix = draft_model == "mtp" && draft_tokens == 0u32 && max_batched_tokens > core.SUFFIX_DRAFTS
     let engine_cfg = engine.EngineConfig {
         mode, max_num_seqs, prefix_caching,
         max_num_batched_tokens: max_batched_tokens,
@@ -342,7 +343,8 @@ priv fn run_server(
         if model.mtp_rounds {
             let suffix = if cfg.mtp_config.ngram_size is .Some(n) { "$n" } else { "auto" }
             let blocks = if cfg.mtp_config.vocab_blocks is .Some(n) { "$n" } else { "auto" }
-            std.sys.Stdio.eprintln("perfuse-server: num_draft_tokens=${cfg.engine_cfg.mtp_draft_steps}, dynamic_draft=${cfg.engine_cfg.dynamic_draft}, record_draft_stats=${cfg.engine_cfg.record_draft_stats}, ngram_size=$suffix, ngram_window=${cfg.mtp_config.ngram_window}, mtp_vocab_blocks=$blocks")
+            let wide = if cfg.mtp_config.wide_suffix { "auto" } else { "off" }
+            std.sys.Stdio.eprintln("perfuse-server: num_draft_tokens=${cfg.engine_cfg.mtp_draft_steps}, dynamic_draft=${cfg.engine_cfg.dynamic_draft}, wide_suffix=$wide, record_draft_stats=${cfg.engine_cfg.record_draft_stats}, ngram_size=$suffix, ngram_window=${cfg.mtp_config.ngram_window}, mtp_vocab_blocks=$blocks")
         }
         (move model, tok)
     } catch {

@@ -109,6 +109,9 @@ int32_t perfuse_cuda_configure_qwen4_mtp_rounds(uint64_t handle);
 #define PERFUSE_CUDA_MTP_MAX_SUFFIX 128u
 int32_t perfuse_cuda_configure_qwen4_mtp_options(uint64_t handle, uint32_t ngram_size,
                                                uint32_t ngram_window, uint32_t vocab_blocks);
+int32_t perfuse_cuda_configure_qwen4_mtp_policy(uint64_t handle, uint32_t ngram_size,
+                                              uint32_t ngram_window, uint32_t vocab_blocks,
+                                              uint32_t wide_suffix);
 int32_t perfuse_cuda_configure_kv_cache_dtype(uint64_t handle, uint32_t kv_cache_dtype);
 int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionConfig* config);
 int32_t perfuse_cuda_supports_images(uint64_t handle);
@@ -286,6 +289,9 @@ int32_t perfuse_cuda_qwen4_mtp_draft(
  *     and returns a single ticket slot.
  *   - collect_mtp_round waits for the round, writes the A confirmed target-verified tokens (1..drafts+1)
  *     into `tokens` (tokens_len >= drafts + 1), and sets *count = A.
+ *   - With wide suffixes enabled, collect_mtp_round_info also sets *suffix_ready. When nonzero,
+ *     the next round for this sequence may submit 31 drafts at the new position using the
+ *     final returned token as its anchor. An ordinary step invalidates that match.
  */
 int32_t perfuse_cuda_submit_mtp_round(
     uint64_t handle,
@@ -304,6 +310,15 @@ int32_t perfuse_cuda_collect_mtp_round(
     uint32_t* tokens,
     size_t tokens_len,
     uint32_t* count
+);
+
+int32_t perfuse_cuda_collect_mtp_round_info(
+    uint64_t handle,
+    uint32_t slot,
+    uint32_t* tokens,
+    size_t tokens_len,
+    uint32_t* count,
+    uint32_t* suffix_ready
 );
 
 /*

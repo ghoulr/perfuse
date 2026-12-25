@@ -78,6 +78,8 @@ build/perfuse-server --model "$MODEL" --mode solo --draft-model mtp --port 8000
 
 单路且无人排队时，Solo 从每轮 3 个候选 token 开始，根据每轮接受的候选数做指数平滑，在 2～4 个之间调整。平滑后的估计达到 2.5 个，或连续两轮各有至少 3 个候选且全部通过时，可扩展到 7 个。剩余预算还会限制候选数。CUDA 12.8 及以上版本先在最近 32K 个 token 中查找与当前末尾完全相同的 24 个 token，命中时尝试沿用其后文，否则由 MTP 层提议。两种提案都由主模型逐个核对，服务只发送已确认的结果。
 
+在 3.0 bpw 零卸载配置下，省略 `--num-draft-tokens` 时，GPU 会在每轮结束后检查下一轮能否继续复用历史。若找到匹配，下一轮可以一次验证 **31 个历史候选**，另有 1 个主模型输出。要求 CUDA 12.8+、支持相应张量核心内核的 GPU、`--ngram-size` 至少为 24，且批次、生成长度、上下文和 KV 都能容纳 32 个 token。启动日志中 `wide_suffix=auto` 表示由后端按这些条件选择。指定 `--num-draft-tokens` 即可关闭此扩展，即使同时指定 `--dynamic-draft` 也会遵守给出的上限。
+
 采样、双路或预算不足时自动走普通解码。省略 `--draft-model mtp` 即关闭投机解码，CLI 和 Parallel 模式不接受该选项。
 
 要固定每轮草稿数，在 `--draft-model mtp` 后加 `--num-draft-tokens 4`。可选 1～7，另有 1 个主模型输出，所以固定 4 个草稿时 `--max-batched-tokens` 至少为 5。加上 `--dynamic-draft` 则把指定数量作为动态上限。两种设置都会根据剩余生成长度、上下文和可用 KV 页缩短最后几轮。

@@ -73,6 +73,14 @@ pub struct MtpConfig {
     pub ngram_size: Option<u32> = .None
     pub ngram_window: u32 = 32768u32
     pub vocab_blocks: Option<u32> = .None
+    pub wide_suffix: bool = false
+}
+
+@derive(Copy)
+pub struct MtpResult {
+    pub count: u32
+    /// A history match for the next round at the last confirmed token.
+    pub suffix_ready: bool = false
 }
 
 pub service ModelRunner {
@@ -108,7 +116,7 @@ pub service ModelRunner {
         _handle: u64,
         _slot: u32,
         mut _out_tokens: [u32],
-    ) -> u32 fails { EngineError } {
+    ) -> MtpResult fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "Qwen4 MTP rounds require the CUDA backend" }
     }
     fn save_prefix_snapshot(
@@ -241,6 +249,7 @@ pub fn LoadedModel.collect_step(
 }
 
 pub const MAX_MTP_DRAFTS: u32 = 7u32
+pub const SUFFIX_DRAFTS: u32 = 31u32
 
 pub fn LoadedModel.submit_mtp_round(
     m: LoadedModel,
@@ -253,8 +262,8 @@ pub fn LoadedModel.submit_mtp_round(
     if !m.mtp_rounds {
         fail EngineError.InvalidConfig { msg: "MTP rounds are not configured on this model" }
     }
-    if drafts == 0u32 || drafts > MAX_MTP_DRAFTS {
-        fail EngineError.InvalidConfig { msg: "MTP drafts must be in 1..$MAX_MTP_DRAFTS, got $drafts" }
+    if drafts == 0u32 || (drafts > MAX_MTP_DRAFTS && drafts != SUFFIX_DRAFTS) {
+        fail EngineError.InvalidConfig { msg: "invalid MTP round width $drafts" }
     }
     if position.to_u64() + drafts.to_u64() + 1u64 > m.meta.config.max_seq_len.to_u64() {
         fail EngineError.InvalidConfig { msg: "MTP round exceeds max_seq_len ${m.meta.config.max_seq_len}" }
@@ -267,14 +276,15 @@ pub fn LoadedModel.collect_mtp_round(
     m: LoadedModel,
     move ticket: StepTicket,
     mut out_tokens: [u32],
-) -> u32 needs { ModelRunner } fails { EngineError } {
+) -> MtpResult needs { ModelRunner } fails { EngineError } {
     let StepTicket { owner, slot, num_samples, is_mtp_round } = move ticket
     assert owner == m.handle && is_mtp_round && out_tokens.len() == num_samples.to_u64()
-    let count = ModelRunner.collect_mtp_round(m.handle, slot, mut out_tokens)?
+    let result = ModelRunner.collect_mtp_round(m.handle, slot, mut out_tokens)?
+    let count = result.count
     if count == 0u32 || count > num_samples {
         fail EngineError.Backend { msg: "invalid MTP round token count $count (expected 1..=$num_samples)" }
     }
-    count
+    result
 }
 
 pub fn LoadedModel.release_seq(m: LoadedModel, seq_id: u64) needs { ModelRunner } {

@@ -637,10 +637,11 @@ priv fn solo_mtp_drafts(
         return 0u32
     }
     let ceiling = std.num.min(cfg.mtp_draft_steps, MAX_MTP_DRAFTS)
-    let limit = std.num.min(
-        ceiling.to_u64(),
-        std.num.min(rem_gen - 1u64, std.num.min(capacity - pos - 1u64, std.num.min(kv_tokens - pos - 1u64, budget - 1u64))),
-    )
+    let available = std.num.min(rem_gen, std.num.min(capacity - pos, std.num.min(kv_tokens - pos, budget)))
+    if cfg.dynamic_draft && s.suffix_ready && ceiling == MAX_MTP_DRAFTS && available > core.SUFFIX_DRAFTS.to_u64() {
+        return core.SUFFIX_DRAFTS
+    }
+    let limit = std.num.min(ceiling.to_u64(), available - 1u64)
     if !cfg.dynamic_draft {
         return limit.to_u32()
     }
@@ -709,7 +710,7 @@ priv fn run_mtp_round(
     let cap = ticket.num_samples.to_u64()
     out.clear()
     for _ in 0u64..cap { out.push(0u32) }
-    let count: u32 = try {
+    let result: core.MtpResult = try {
         model.collect_mtp_round(move ticket, mut out.items.slice_mut(0u64, cap))?
     } catch {
         e => {
@@ -717,6 +718,7 @@ priv fn run_mtp_round(
             return true
         }
     }
+    let count = result.count
     // Count target verification, even if delivery stops early at EOS or disconnect.
     solo.last_drafts = drafts
     solo.last_accepted = count - 1u32
@@ -749,7 +751,8 @@ priv fn run_mtp_round(
         // Track the recent number of accepted proposals, excluding the target token.
         let accepted = solo.last_accepted
         seq.mtp_full_rounds = if accepted == drafts && drafts >= DEFAULT_MTP_DRAFTS { seq.mtp_full_rounds + 1u32 } else { 0u32 }
-        seq.mtp_recent = seq.mtp_recent - (seq.mtp_recent + 4u32) / 8u32 + accepted
+        seq.mtp_recent = seq.mtp_recent - (seq.mtp_recent + 4u32) / 8u32 + std.num.min(accepted, MAX_MTP_DRAFTS)
+        seq.suffix_ready = result.suffix_ready
         seq.num_computed = (position + count.to_u64()).to_u32()
         trim_unused_blocks(mut seq, mut alloc)
         if seq.images.is_empty() {

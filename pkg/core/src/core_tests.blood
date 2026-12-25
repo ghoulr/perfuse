@@ -310,9 +310,9 @@ priv layer MtpCoreRunner(st: std.sync.Shared<std.sync.Mutex<MtpCoreState>>): Mod
     fn submit_step(_h: u64, _batch: StepBatch) -> u32 fails { EngineError } { 0u32 }
     fn collect_step(_h: u64, _slot: u32, mut _out_tokens: [u32]) fails { EngineError } {}
     fn submit_mtp_round(_h: u64, _seq_id: u64, _anchor: u32, _pos: u32, _blocks: [i32], _drafts: u32) -> u32 fails { EngineError } { 0u32 }
-    fn collect_mtp_round(_h: u64, _slot: u32, mut out_tokens: [u32]) -> u32 fails { EngineError } {
+    fn collect_mtp_round(_h: u64, _slot: u32, mut out_tokens: [u32]) -> MtpResult fails { EngineError } {
         for i in 0u64..out_tokens.len() { out_tokens[i] = 100u32 + i.to_u32() }
-        std.sync.Shared.with_mutex(st, { s => s.return_count })
+        MtpResult { count: std.sync.Shared.with_mutex(st, { s => s.return_count }) }
     }
     fn release_seq(_h: u64, _seq_id: u64) {}
     fn destroy_model(_h: u64) {}
@@ -416,7 +416,7 @@ test "from_dir configures Qwen4 MTP rounds before weight load, rejects non-Qwen4
         // Collect rejects invalid counts (0 or > drafts + 1) and accepts valid counts.
         let out3: Vec<u32> = [0u32, 0u32, 0u32]
         let t_ok = model.submit_mtp_round(1u64, 10u32, 4u32, blks.view_of(), 2u32)?
-        assert model.collect_mtp_round(move t_ok, mut out3.items.slice_mut(0u64, 3u64))? == 2u32
+        assert model.collect_mtp_round(move t_ok, mut out3.items.slice_mut(0u64, 3u64))?.count == 2u32
 
         std.sync.Shared.with_mutex(st, { mut s => s.return_count = 0u32 })
         let t_zero = model.submit_mtp_round(1u64, 10u32, 4u32, blks.view_of(), 2u32)?

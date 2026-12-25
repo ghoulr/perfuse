@@ -3640,8 +3640,8 @@ struct Qwen3CudaState {
             if (head.enabled && (slot >= head.capacity || head.seq_ready[slot])) {
                 throw std::runtime_error("prefix snapshot requires a pure MTP prefill");
             }
-            if (static_cast<size_t>(slot) >= qwen4_mtp_rounds->seq_committed_len.size() ||
-                qwen4_mtp_rounds->seq_committed_len[slot] != prefix_len) {
+            if (static_cast<size_t>(slot) >= qwen4_mtp_rounds->progress.size() ||
+                qwen4_mtp_rounds->progress[slot].length != prefix_len) {
                 throw std::runtime_error("save_prefix_snapshot prefix_len does not match MTP committed length");
             }
         }
@@ -3698,10 +3698,10 @@ struct Qwen3CudaState {
             if (qwen4->has_ple) qwen4->ple_hist_pool[slot] = snap.ple_hist;
             if (with_mtp) qwen4_mtp->carry_valid[slot] = 1;
             if (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized) {
-                if (qwen4_mtp_rounds->seq_committed_len.size() < static_cast<size_t>(qwen4->pool_capacity)) {
-                    qwen4_mtp_rounds->seq_committed_len.resize(static_cast<size_t>(qwen4->pool_capacity), 0);
+                if (qwen4_mtp_rounds->progress.size() < static_cast<size_t>(qwen4->pool_capacity)) {
+                    qwen4_mtp_rounds->progress.resize(static_cast<size_t>(qwen4->pool_capacity));
                 }
-                qwen4_mtp_rounds->seq_committed_len[slot] = prefix_len;
+                qwen4_mtp_rounds->progress[slot] = {prefix_len};
             }
         } catch (...) {
             if (stream) cudaStreamSynchronize(stream);
@@ -3972,6 +3972,12 @@ int32_t perfuse_cuda_configure_qwen4_mtp_rounds(uint64_t handle) {
 
 int32_t perfuse_cuda_configure_qwen4_mtp_options(uint64_t handle, uint32_t ngram_size,
                                                uint32_t ngram_window, uint32_t vocab_blocks) {
+    return perfuse_cuda_configure_qwen4_mtp_policy(handle, ngram_size, ngram_window, vocab_blocks, 0);
+}
+
+int32_t perfuse_cuda_configure_qwen4_mtp_policy(uint64_t handle, uint32_t ngram_size,
+                                              uint32_t ngram_window, uint32_t vocab_blocks,
+                                              uint32_t wide_suffix) {
     clear_error();
     if (!handle) { set_error("invalid model handle"); return -1; }
     try {
@@ -4004,6 +4010,7 @@ int32_t perfuse_cuda_configure_qwen4_mtp_options(uint64_t handle, uint32_t ngram
 #if CUDART_VERSION >= 12080
         rounds.ngram_size = ngram_size == UINT32_MAX ? 24 : static_cast<int>(ngram_size);
         rounds.ngram_window = static_cast<int>(ngram_window);
+        rounds.wide_suffix = wide_suffix != 0;
 #endif
         rounds.require_subset_head = vocab_blocks != UINT32_MAX && vocab_blocks != 0;
         rounds.draft_head.active_blocks = vocab_blocks == UINT32_MAX
@@ -4524,6 +4531,17 @@ int32_t perfuse_cuda_collect_mtp_round(
     size_t tokens_len,
     uint32_t* count
 ) {
+    return perfuse_cuda_collect_mtp_round_info(handle, slot, tokens, tokens_len, count, nullptr);
+}
+
+int32_t perfuse_cuda_collect_mtp_round_info(
+    uint64_t handle,
+    uint32_t slot,
+    uint32_t* tokens,
+    size_t tokens_len,
+    uint32_t* count,
+    uint32_t* suffix_ready
+) {
     clear_error();
     if (!handle) { set_error("invalid model handle"); return -1; }
     try {
@@ -4531,7 +4549,7 @@ int32_t perfuse_cuda_collect_mtp_round(
         if (!state->finalized || !state->qwen4 || !state->qwen4_mtp || !state->qwen4_mtp_rounds) {
             throw std::runtime_error("Qwen4 MTP rounds mode is not enabled and finalized");
         }
-        state->qwen4_mtp_rounds->collect_round(*state->qwen4, *state->qwen4_mtp, slot, tokens, tokens_len, count);
+        state->qwen4_mtp_rounds->collect_round(*state->qwen4, *state->qwen4_mtp, slot, tokens, tokens_len, count, suffix_ready);
         return 0;
     } catch (const std::exception& e) {
         set_error(e.what());

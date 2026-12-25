@@ -503,6 +503,57 @@ __global__ __launch_bounds__(128, 8) void gr_up_collapse_hw16_r256_hc4_kernel(
     }
 }
 
+// Four input rows share four weight vectors. The warp and CTA reductions
+// match gr_down_rp8_h2048_hc4_kernel, including the four injection scores.
+__global__ __launch_bounds__(128, 5)
+void gr_down_verify_h2048_hc4_kernel(
+    const float* __restrict__ x, const fp16* __restrict__ w, const fp16* __restrict__ inj,
+    float* __restrict__ tmp, float* __restrict__ post
+) {
+    const int t0 = blockIdx.x * 4;
+    const int n0 = blockIdx.y * 4;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const bool apply = n0 == 256;
+    const auto* weight = reinterpret_cast<const uint4*>(apply ? inj : w + n0 * 8192);
+    float sums[4][4] = {};
+    #pragma unroll 1
+    for (int i = tid; i < 1024; i += 128) {
+        uint4 v[4];
+        #pragma unroll
+        for (int n = 0; n < 4; ++n) v[n] = hc_ld_cs_u4(weight + n * 1024 + i);
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const auto* row = reinterpret_cast<const float4*>(x + (t + t0) * 8192 + i * 8);
+            #pragma unroll
+            for (int n = 0; n < 4; ++n) sums[t][n] += hc_dot_vec8_u4(row[0], row[1], v[n]);
+        }
+    }
+    __shared__ float ws[16][4];
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        #pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            float v = warp_reduce_sum(sums[t][n]);
+            if (lane == 0) ws[t * 4 + n][tid >> 5] = v;
+        }
+    }
+    __syncthreads();
+    if (tid < 64) {
+        const int o = tid / 4;
+        float a = ws[o][lane & 3];
+        a += __shfl_xor_sync(0xffffffffu, a, 2);
+        a += __shfl_xor_sync(0xffffffffu, a, 1);
+        if ((lane & 3) == 0) {
+            const float b = a * 0.25f;
+            const int t = t0 + o / 4;
+            const int col = o % 4;
+            if (apply) post[t * 4 + col] = 2.f / (1.f + expf(-b));
+            else tmp[t * 256 + n0 + col] = b / (1.f + expf(-b));
+        }
+    }
+}
+
 inline void launch_hc_small_h2048_hc4_r256(
     cudaStream_t stream,
     const float* in_streams,
@@ -540,9 +591,14 @@ inline void launch_hc_small_h2048_hc4_r256(
             in_streams, norm_w, normed_f32, HC, H, eps);
         check_cuda(cudaGetLastError(), "gr_norm_vec4_kernel");
 
-        gr_down_rp8_h2048_hc4_kernel<<<dim3(32, rows), 512, 0, stream>>>(
-            normed_f32, down_w, inj_w, tmp_f32, post_ptr);
-        check_cuda(cudaGetLastError(), "gr_down_rp8_h2048_hc4_kernel");
+        if (rows > 8 && rows % 4 == 0) {
+            gr_down_verify_h2048_hc4_kernel<<<dim3(rows / 4, do_inject ? 65 : 64), 128, 0, stream>>>(
+                normed_f32, down_w, inj_w, tmp_f32, post_ptr);
+        } else {
+            gr_down_rp8_h2048_hc4_kernel<<<dim3(32, rows), 512, 0, stream>>>(
+                normed_f32, down_w, inj_w, tmp_f32, post_ptr);
+        }
+        check_cuda(cudaGetLastError(), "gr_down_h2048_hc4");
     }
 
     if (rows <= 4) {

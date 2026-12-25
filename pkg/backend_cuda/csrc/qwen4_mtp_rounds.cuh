@@ -5,11 +5,11 @@
 namespace qwen4_mtp {
 
 static constexpr uint32_t MAX_ROUND_DRAFTS = 7;
-static constexpr uint32_t MAX_ROUND_VERIFY = MAX_ROUND_DRAFTS + 1;
-static_assert(MAX_ROUND_VERIFY <= qwen4::MOE_SMALL_MAX_T && MAX_ROUND_VERIFY <= qwen4::Engine::HC_FAST_MAX_ROWS,
-              "Verification must use small-row projections with the single-token reduction order");
-static_assert(MAX_ROUND_DRAFTS <= static_cast<uint32_t>(qwen4::Engine::QSA_MAX_ROLLBACK),
-              "QSA trunk history must cover MAX_ROUND_DRAFTS rollback depth");
+static constexpr uint32_t MAX_ROUND_VERIFY = qwen4::Engine::SUFFIX_ROWS;
+static_assert(MAX_ROUND_DRAFTS + 1 <= qwen4::MOE_SMALL_MAX_T &&
+              MAX_ROUND_DRAFTS + 1 <= qwen4::Engine::HC_FAST_MAX_ROWS);
+static_assert(MAX_ROUND_VERIFY <= Engine::MAX_DRAFT_STEPS,
+              "The MTP history must cover suffix rollback");
 
 // ============================================================================
 // Solo Speculative Round Verification & State-Commit Kernels
@@ -136,9 +136,9 @@ struct alignas(16) RoundMetaPod {
     uint32_t verify_starts[2];
     uint32_t verify_indices[MAX_ROUND_VERIFY];
 
-    uint32_t refill_tokens[MAX_ROUND_DRAFTS];
-    uint32_t refill_positions[MAX_ROUND_DRAFTS];
-    int32_t refill_slots[MAX_ROUND_DRAFTS];
+    uint32_t refill_tokens[MAX_ROUND_VERIFY - 1];
+    uint32_t refill_positions[MAX_ROUND_VERIFY - 1];
+    int32_t refill_slots[MAX_ROUND_VERIFY - 1];
     uint32_t refill_contexts[1];
     uint32_t refill_starts[2];
 
@@ -146,6 +146,7 @@ struct alignas(16) RoundMetaPod {
     int32_t seq_slot[1];
     uint8_t seq_reset[1];
     uint8_t _pad[3];
+    uint32_t period;
 };
 
 struct RoundPleWorkItem {
@@ -186,28 +187,29 @@ inline void CUDART_CB ple_round_gather_cb(void* userdata) {
 
 struct RoundsEngine {
     bool require_subset_head = false;
+    bool wide_suffix = false;
     // Fixed device buffers for CUDA Graph stability (allocated once at finalize).
     PinnedBuf h_meta;
     DeviceBuf d_meta;
     PinnedBuf h_block_table;
     DeviceBuf d_block_table;
 
-    DeviceBuf d_result;    // [MAX_ROUND_VERIFY + 1] uint32: [A, tok_0..tok_W]
-    PinnedBuf h_result;    // [MAX_ROUND_VERIFY + 1] uint32
+    DeviceBuf d_result;    // [MAX_ROUND_VERIFY + 2] uint32: [A, tok_0..tok_W, optional next period]
+    PinnedBuf h_result;    // [MAX_ROUND_VERIFY + 2] uint32
     DeviceBuf d_carry_src; // [1] int32: A - 1
 
-    // Per-GDN-layer saved verification inputs (K <= MAX_ROUND_VERIFY).
-    DeviceBuf saved_gdn_qkv_raw;  // [num_gdn_layers, MAX_ROUND_VERIFY, fdim_qkv] fp16
-    DeviceBuf saved_gdn_qkv_conv; // [num_gdn_layers, MAX_ROUND_VERIFY, fdim_qkv] fp16
-    DeviceBuf saved_gdn_beta;     // [num_gdn_layers, MAX_ROUND_VERIFY, NV] fp32
-    DeviceBuf saved_gdn_g;        // [num_gdn_layers, MAX_ROUND_VERIFY, NV] fp32
     PinnedBuf h_gdn_rec_ptrs;     // [num_gdn_layers] float* (staged on compute stream)
     PinnedBuf h_gdn_conv_ptrs;    // [num_gdn_layers] fp16*
     DeviceBuf d_gdn_rec_ptrs;     // [num_gdn_layers] float*
     DeviceBuf d_gdn_conv_ptrs;    // [num_gdn_layers] fp16*
 
-    // Per-sequence committed context lengths indexed by qwen4::Engine::seq_map slot_idx.
-    std::vector<uint32_t> seq_committed_len;
+    // A suffix hint is valid only at this committed position and anchor.
+    struct Progress {
+        uint32_t length = 0;
+        uint32_t anchor = 0;
+        uint32_t period = 0;
+    };
+    std::vector<Progress> progress;
 
 #if CUDART_VERSION >= 12080
     // Token history uses the same physical slots as KV.
@@ -217,7 +219,7 @@ struct RoundsEngine {
 #endif
 
     // Dedicated PLE staging for speculative rounds (isolated from submit_step double buffers).
-    PinnedBuf h_drafts;     // [MAX_ROUND_DRAFTS] uint32
+    PinnedBuf h_drafts;     // [MAX_ROUND_VERIFY - 1] uint32
     PinnedBuf h_ple_packed; // [MAX_ROUND_VERIFY, num_heads, row_words] uint16
     DeviceBuf d_ple_packed; // [MAX_ROUND_VERIFY, num_heads, row_words] uint16
     RoundPleWorkItem ple_work;
@@ -227,9 +229,9 @@ struct RoundsEngine {
     cudaEvent_t ev_computed = nullptr;
     cudaEvent_t ev_copied = nullptr;
 
-    // Lazily captured CUDA graphs indexed by [drafts - 1][sparse].
-    GraphEntry draft_graphs[MAX_ROUND_DRAFTS][2];
-    GraphEntry verify_graphs[MAX_ROUND_DRAFTS][2];
+    // Lazily captured CUDA graphs indexed by [drafts - 1][sparse], with one extra suffix entry.
+    GraphEntry draft_graphs[MAX_ROUND_DRAFTS + 1][2];
+    GraphEntry verify_graphs[MAX_ROUND_DRAFTS + 1][2];
     DraftHeadState draft_head;
     uint64_t captured_q4_gen = UINT64_MAX;
     uint64_t captured_mtp_gen = UINT64_MAX;
@@ -247,8 +249,8 @@ struct RoundsEngine {
     uint32_t pending_position = 0;
 
     void invalidate_seq(int slot) {
-        if (slot >= 0 && static_cast<size_t>(slot) < seq_committed_len.size()) {
-            seq_committed_len[slot] = 0;
+        if (slot >= 0 && static_cast<size_t>(slot) < progress.size()) {
+            progress[slot] = {};
         }
         draft_head.invalidate_seq(slot);
     }
@@ -275,22 +277,34 @@ struct RoundsEngine {
         const size_t H = q4.model_cfg.hidden_size;
         const size_t HC = q4.cfg.hc_count;
         const size_t HC_H = HC * H;
-        const size_t NV = q4.cfg.linear_num_value_heads;
         const size_t ngdn = static_cast<size_t>(q4.num_gdn_layers);
+
+#if CUDART_VERSION >= 12080
+        wide_suffix = wide_suffix && ngram_size >= 24 && q4.attn_tc_prefill_ok &&
+            q4.model_cfg.max_seq_len >= MAX_ROUND_VERIFY && st.total_kv_slots >= MAX_ROUND_VERIFY &&
+            H == 2048 && HC == 4 && q4.cfg.hc_lowrank == 256 &&
+            q4.cfg.num_experts_per_tok == 8 && q4.cfg.moe_intermediate_size == 512 &&
+            q4.cfg.num_experts == 256 && !st.qwen4_offload && st.lm_head.quantized.size() == 1;
+        if (wide_suffix) {
+            for (const auto& ly : q4.layers) {
+                if (!qwen4::wide_experts_supported(ly.direct.gate, ly.direct.up, ly.direct.down)) {
+                    wide_suffix = false;
+                    break;
+                }
+            }
+        }
+#endif
+        const uint32_t rows = wide_suffix ? MAX_ROUND_VERIFY : MAX_ROUND_DRAFTS + 1;
 
         h_meta.ensure(sizeof(RoundMetaPod));
         d_meta.ensure(sizeof(RoundMetaPod));
         h_block_table.ensure(static_cast<size_t>(st.graph_max_blocks) * sizeof(int32_t));
         d_block_table.ensure(static_cast<size_t>(st.graph_max_blocks) * sizeof(int32_t));
-        d_result.ensure((MAX_ROUND_VERIFY + 1) * sizeof(uint32_t));
-        h_result.ensure((MAX_ROUND_VERIFY + 1) * sizeof(uint32_t));
+        d_result.ensure((rows + 2) * sizeof(uint32_t));
+        h_result.ensure((rows + 2) * sizeof(uint32_t));
         d_carry_src.ensure(sizeof(int32_t));
 
         if (ngdn > 0) {
-            saved_gdn_qkv_raw.ensure(ngdn * MAX_ROUND_VERIFY * q4.fdim_qkv * sizeof(fp16));
-            saved_gdn_qkv_conv.ensure(ngdn * MAX_ROUND_VERIFY * q4.fdim_qkv * sizeof(fp16));
-            saved_gdn_beta.ensure(ngdn * MAX_ROUND_VERIFY * NV * sizeof(float));
-            saved_gdn_g.ensure(ngdn * MAX_ROUND_VERIFY * NV * sizeof(float));
             h_gdn_rec_ptrs.ensure(ngdn * sizeof(float*));
             h_gdn_conv_ptrs.ensure(ngdn * sizeof(fp16*));
             d_gdn_rec_ptrs.ensure(ngdn * sizeof(float*));
@@ -298,8 +312,8 @@ struct RoundsEngine {
         }
 
         if (q4.has_ple) {
-            h_drafts.ensure(MAX_ROUND_DRAFTS * sizeof(uint32_t));
-            size_t ple_bytes = MAX_ROUND_VERIFY * q4.ngram.num_heads * q4.ngram.row_words * sizeof(uint16_t);
+            h_drafts.ensure((rows - 1) * sizeof(uint32_t));
+            size_t ple_bytes = rows * q4.ngram.num_heads * q4.ngram.row_words * sizeof(uint16_t);
             h_ple_packed.ensure(ple_bytes);
             d_ple_packed.ensure(ple_bytes);
         }
@@ -307,19 +321,23 @@ struct RoundsEngine {
         if (q4.uses_d256_gqa8()) {
             const int heads = static_cast<int>(q4.model_cfg.num_attention_heads);
             const size_t parts = q4.attn_d256_partitions(1, heads / 8);
-            q4.attn_partials_d256.ensure(MAX_ROUND_VERIFY * parts * heads * sizeof(qwen4::Partial256));
+            if (st.exl_scratch.partial.ensure(rows * parts * heads * sizeof(qwen4::Partial256))) {
+                q4.invalidate_decode();
+            }
         }
 
         // Pre-allocate scratchpads so round capture pointers are stable from the first round.
-        q4.ensure_scratchpads(st, 64, MAX_ROUND_VERIFY, 1, static_cast<size_t>(st.graph_max_blocks));
-        if (q4.mtp_target_hidden.ensure(MAX_ROUND_VERIFY * HC_H * sizeof(fp16))) {
+        qwen4::VerifyCapture reserve;
+        reserve.max_k = rows;
+        q4.ensure_scratchpads(st, 64, rows, 1, static_cast<size_t>(st.graph_max_blocks), &reserve);
+        if (q4.mtp_target_hidden.ensure(rows * HC_H * sizeof(fp16))) {
             q4.invalidate_decode();
         }
-        mtp.ensure_scratchpads(st, q4, MAX_ROUND_VERIFY, MAX_ROUND_VERIFY, 1, static_cast<size_t>(st.graph_max_blocks));
+        mtp.ensure_scratchpads(st, q4, rows, rows, 1, static_cast<size_t>(st.graph_max_blocks));
         bool mtp_moved = false;
         mtp_moved |= mtp.out_hidden[0].ensure(HC_H * sizeof(fp16));
         mtp_moved |= mtp.out_hidden[1].ensure(HC_H * sizeof(fp16));
-        mtp_moved |= mtp.d_draft_tokens.ensure(MAX_ROUND_DRAFTS * sizeof(uint32_t));
+        mtp_moved |= mtp.d_draft_tokens.ensure((rows - 1) * sizeof(uint32_t));
         if (mtp_moved) ++mtp.buf_gen;
 
         check_cuda(cudaEventCreateWithFlags(&ev_draft_done, cudaEventDisableTiming), "create round draft event");
@@ -328,11 +346,11 @@ struct RoundsEngine {
         check_cuda(cudaEventCreateWithFlags(&ev_copied, cudaEventDisableTiming), "create round copied event");
 
         refresh_gdn_ptrs(q4, st.stream);
-        draft_head.finalize(st, static_cast<int>(MAX_ROUND_VERIFY), std::max(1, q4.pool_capacity));
+        draft_head.finalize(st, static_cast<int>(rows), std::max(1, q4.pool_capacity));
         if (require_subset_head && !draft_head.enabled) {
             throw std::runtime_error("--mtp-vocab-blocks requires a compatible 6-bit mul1 output head");
         }
-        seq_committed_len.assign(static_cast<size_t>(std::max(1, q4.pool_capacity)), 0);
+        progress.resize(static_cast<size_t>(std::max(1, q4.pool_capacity)));
 #if CUDART_VERSION >= 12080
         if (ngram_size > 0) {
             const size_t hist_bytes = static_cast<size_t>(st.total_kv_slots) * sizeof(uint32_t);
@@ -462,7 +480,7 @@ struct RoundsEngine {
                 if (slot < 0 || static_cast<size_t>(slot) >= mtp.carry_valid.size() || !mtp.carry_valid[slot]) {
                     throw std::runtime_error("submit_step in MTP rounds mode received unprimed sequence at position > 0");
                 }
-                if (static_cast<size_t>(slot) >= seq_committed_len.size() || seq_committed_len[slot] != start_pos) {
+                if (static_cast<size_t>(slot) >= progress.size() || progress[slot].length != start_pos) {
                     throw std::runtime_error("submit_step in MTP rounds mode position does not match committed length");
                 }
             }
@@ -541,13 +559,13 @@ struct RoundsEngine {
                     max_blocks_per_seq, next_carry.data() + s, 1);
             }
         }
-        if (seq_committed_len.size() < static_cast<size_t>(q4.pool_capacity)) {
-            seq_committed_len.resize(static_cast<size_t>(q4.pool_capacity), 0);
+        if (progress.size() < static_cast<size_t>(q4.pool_capacity)) {
+            progress.resize(static_cast<size_t>(q4.pool_capacity));
         }
         for (size_t s = 0; s < num_seqs; ++s) {
             int slot = q4.find_seq_slot(seq_ids_ptr[s]);
             if (slot >= 0 && (vision_seqs.empty() || !vision_seqs[s])) {
-                seq_committed_len[slot] = context_lens_ptr[s];
+                progress[slot] = {context_lens_ptr[s]};
             }
         }
     }
@@ -576,8 +594,9 @@ struct RoundsEngine {
         if (pending || any_step_pending) {
             throw std::runtime_error("MTP rounds mode allows at most one in-flight ticket");
         }
-        if (drafts == 0 || drafts > MAX_ROUND_DRAFTS) {
-            throw std::runtime_error("submit_mtp_round drafts must be in 1..7");
+        const bool wide = wide_suffix && drafts == MAX_ROUND_VERIFY - 1;
+        if (drafts == 0 || (drafts > MAX_ROUND_DRAFTS && !wide)) {
+            throw std::runtime_error("submit_mtp_round invalid draft width");
         }
         if (anchor >= q4.model_cfg.vocab_size) {
             throw std::runtime_error("submit_mtp_round anchor token id out of range");
@@ -595,8 +614,11 @@ struct RoundsEngine {
         if (static_cast<size_t>(seq_slot) >= mtp.carry_valid.size() || !mtp.carry_valid[seq_slot]) {
             throw std::runtime_error("submit_mtp_round sequence lacks initialized MTP carry_hidden");
         }
-        if (static_cast<size_t>(seq_slot) >= seq_committed_len.size() || seq_committed_len[seq_slot] != position) {
+        if (static_cast<size_t>(seq_slot) >= progress.size() || progress[seq_slot].length != position) {
             throw std::runtime_error("submit_mtp_round position does not match sequence committed length");
+        }
+        if (wide && (!progress[seq_slot].period || progress[seq_slot].anchor != anchor)) {
+            throw std::runtime_error("wide suffix requires a matching anchor and history");
         }
         const uint32_t K = drafts + 1;
         const uint64_t end_ctx = static_cast<uint64_t>(position) + K;
@@ -626,7 +648,9 @@ struct RoundsEngine {
         mtp.wait_staging();
         mtp.ensure_carry_capacity(q4.pool_capacity, HC_H, st.stream);
         draft_head.ensure_capacity(q4.pool_capacity, st.stream);
-        q4.ensure_scratchpads(st, K, K, 1, static_cast<size_t>(st.graph_max_blocks));
+        qwen4::VerifyCapture vc;
+        vc.max_k = static_cast<int>(K);
+        q4.ensure_scratchpads(st, K, K, 1, static_cast<size_t>(st.graph_max_blocks), &vc);
         if (q4.mtp_target_hidden.ensure(static_cast<size_t>(K) * HC_H * sizeof(fp16))) {
             q4.invalidate_decode();
         }
@@ -634,7 +658,7 @@ struct RoundsEngine {
         bool mtp_moved = false;
         mtp_moved |= mtp.out_hidden[0].ensure(static_cast<size_t>(HC_H) * sizeof(fp16));
         mtp_moved |= mtp.out_hidden[1].ensure(static_cast<size_t>(HC_H) * sizeof(fp16));
-        mtp_moved |= mtp.d_draft_tokens.ensure(MAX_ROUND_DRAFTS * sizeof(uint32_t));
+        mtp_moved |= mtp.d_draft_tokens.ensure(drafts * sizeof(uint32_t));
         if (mtp_moved) ++mtp.buf_gen;
 
         if (captured_q4_gen != q4.graph_gen || captured_mtp_gen != mtp.buf_gen ||
@@ -654,7 +678,9 @@ struct RoundsEngine {
         // Populate pinned round metadata and block table.
         auto* pod = h_meta.as<RoundMetaPod>();
         std::memset(pod, 0, sizeof(RoundMetaPod));
-        for (uint32_t k = 0; k < drafts; ++k) {
+        pod->period = progress[seq_slot].period;
+        const uint32_t draft_steps = wide ? 1 : drafts;
+        for (uint32_t k = 0; k < draft_steps; ++k) {
             pod->draft_sampling[k] = {0ULL, 0ULL, 0.0f, 1.0f, 0U, 0U};
             pod->draft_tokens[k] = (k == 0) ? anchor : static_cast<uint32_t>(~static_cast<int32_t>(0));
             pod->draft_positions[k] = position + k;
@@ -697,7 +723,7 @@ struct RoundsEngine {
 
         auto* d_pod = d_meta.as<RoundMetaPod>();
         int32_t* d_bt = d_block_table.as<int32_t>();
-        const int w_idx = static_cast<int>(drafts - 1);
+        const int w_idx = wide ? MAX_ROUND_DRAFTS : drafts - 1;
 
         // 1. Try history lookup before running the autoregressive MTP draft graph.
         if (draft_head.enabled && !draft_head.seq_ready[seq_slot]) {
@@ -724,24 +750,30 @@ struct RoundsEngine {
                 }
             };
 #if CUDART_VERSION >= 12080
-            if (ngram_size > 0) {
+            auto propose = [&](cudaGraphConditionalHandle handle) {
+                qwen4_ngram::propose_kernel<<<1, wide ? 32 : 512, 0, st.stream>>>(
+                    handle, d_history.as<uint32_t>(), d_bt, d_pod->verify_slots, d_pod->verify_tokens,
+                    d_pod->verify_positions, mtp.d_draft_tokens.as<uint32_t>(),
+                    static_cast<int>(st.block_size), static_cast<int>(drafts), ngram_size, ngram_window,
+                    wide ? &d_pod->period : nullptr);
+                check_cuda(cudaGetLastError(), "qwen4_ngram::propose_kernel");
+            };
+            auto record_anchor = [&] {
+                StepMetadata dm0 = make_draft_meta(d_pod, d_bt, 0);
+                mtp.run_layer_forward_explicit(
+                    st, q4, dm0, d_pod->seq_slot, 1, 1, st.graph_max_blocks, false, 1,
+                    nullptr, d_pod->draft_hidden_src, nullptr, nullptr, 0, nullptr);
+            };
+            if (wide) {
+                dgraph = GraphEntry::capture(st.stream, [&] {
+                    propose({});
+                    record_anchor();
+                });
+            } else if (ngram_size > 0) {
                 GraphEntry entry;
-                auto branch = speculative::capture_branch(st.stream, entry.graph, 2, [&](cudaGraphConditionalHandle handle) {
-                    qwen4_ngram::propose_kernel<<<1, 512, 0, st.stream>>>(
-                        handle, d_history.as<uint32_t>(), d_bt, d_pod->verify_slots, d_pod->verify_tokens,
-                        d_pod->verify_positions, mtp.d_draft_tokens.as<uint32_t>(),
-                        static_cast<int>(st.block_size), static_cast<int>(drafts), ngram_size, ngram_window);
-                    check_cuda(cudaGetLastError(), "qwen4_ngram::propose_kernel");
-                });
-                // Arm 0: n-gram miss -> standard autoregressive MTP drafting.
+                auto branch = speculative::capture_branch(st.stream, entry.graph, 2, propose);
                 speculative::capture(st.stream, branch.arms[0], record_mtp_draft);
-                // Arm 1: n-gram hit -> proposals already populated; populate MTP anchor KV only.
-                speculative::capture(st.stream, branch.arms[1], [&] {
-                    StepMetadata dm0 = make_draft_meta(d_pod, d_bt, 0);
-                    mtp.run_layer_forward_explicit(
-                        st, q4, dm0, d_pod->seq_slot, 1, 1, st.graph_max_blocks, false, 1,
-                        nullptr, d_pod->draft_hidden_src, nullptr, nullptr, 0, nullptr);
-                });
+                speculative::capture(st.stream, branch.arms[1], record_anchor);
                 check_cuda(cudaGraphInstantiate(&entry.exec, entry.graph, nullptr, nullptr, 0),
                            "instantiate mtp round draft graph");
                 dgraph = std::move(entry);
@@ -781,17 +813,11 @@ struct RoundsEngine {
         GraphEntry& vgraph = verify_graphs[w_idx][sparse ? 1 : 0];
         if (!vgraph.exec) {
             warm_cublas_plans(st, q4, static_cast<int>(drafts));
-            qwen4::VerifyCapture vc;
-            vc.max_k = static_cast<int>(MAX_ROUND_VERIFY);
             vc.draft_tokens = mtp.d_draft_tokens.as<uint32_t>();
             vc.ple_packed = q4.has_ple ? d_ple_packed.as<uint16_t>() : nullptr;
             vc.ple_ready_event = ev_ple_ready;
             vc.seq_slots = d_pod->seq_slot;
             vc.seq_resets = d_pod->seq_reset;
-            vc.saved_gdn_qkv_raw = saved_gdn_qkv_raw.as<fp16>();
-            vc.saved_gdn_qkv_conv = saved_gdn_qkv_conv.as<fp16>();
-            vc.saved_gdn_beta = saved_gdn_beta.as<float>();
-            vc.saved_gdn_g = saved_gdn_g.as<float>();
             vc.meta = make_verify_meta(d_pod, d_bt);
 
             StepMetadata rm = make_refill_meta(d_pod, d_bt);
@@ -817,8 +843,10 @@ struct RoundsEngine {
                 draft_head.select_blocks(d_result.as<uint32_t>(), d_pod->seq_slot, K, st.stream);
 #if CUDART_VERSION >= 12080
                 if (ngram_size > 0) {
-                    qwen4_ngram::commit_kernel<<<1, 1, 0, st.stream>>>(
-                        d_history.as<uint32_t>(), d_pod->verify_slots, d_result.as<uint32_t>());
+                    qwen4_ngram::commit_kernel<<<1, wide_suffix ? 512 : 32, 0, st.stream>>>(
+                        d_history.as<uint32_t>(), d_pod->verify_slots, d_result.as<uint32_t>(),
+                        d_bt, d_pod->verify_positions, static_cast<int>(st.block_size),
+                        wide_suffix ? ngram_size : 0, ngram_window, K);
                     check_cuda(cudaGetLastError(), "qwen4_ngram::commit_kernel");
                 }
 #endif
@@ -826,15 +854,15 @@ struct RoundsEngine {
                 // Commit exact A-step GDN recurrent & conv states across all GDN layers.
                 if (q4.num_gdn_layers > 0) {
                     gdn_commit_replay_d128_kernel<<<dim3(4, NV, q4.num_gdn_layers), dim3(32, 4), 0, st.stream>>>(
-                        saved_gdn_qkv_conv.as<fp16>(), saved_gdn_beta.as<float>(), saved_gdn_g.as<float>(),
+                        vc.saved_gdn_qkv_conv, vc.saved_gdn_beta, vc.saved_gdn_g,
                         d_gdn_rec_ptrs.as<float* const>(), d_pod->seq_slot, d_result.as<uint32_t>(),
-                        static_cast<int>(MAX_ROUND_VERIFY), NK, NV);
+                        vc.max_k, NK, NV);
                     check_cuda(cudaGetLastError(), "gdn_commit_replay_d128_kernel");
 
                     gdn_conv_commit_kernel<<<dim3(q4.num_gdn_layers, (q4.fdim_qkv + 255) / 256), 256, 0, st.stream>>>(
-                        saved_gdn_qkv_raw.as<fp16>(), d_gdn_conv_ptrs.as<fp16* const>(),
+                        vc.saved_gdn_qkv_raw, d_gdn_conv_ptrs.as<fp16* const>(),
                         d_pod->seq_slot, d_result.as<uint32_t>(),
-                        static_cast<int>(MAX_ROUND_VERIFY), q4.fdim_qkv, gdn_conv_state_len);
+                        vc.max_k, q4.fdim_qkv, gdn_conv_state_len);
                     check_cuda(cudaGetLastError(), "gdn_conv_commit_kernel");
                 }
 
@@ -871,7 +899,7 @@ struct RoundsEngine {
         check_cuda(cudaEventRecord(ev_computed, st.stream), "record round computed");
         check_cuda(cudaStreamWaitEvent(st.copy_stream, ev_computed, 0), "copy_stream wait round");
         check_cuda(cudaMemcpyAsync(h_result.ptr, d_result.ptr,
-                                   static_cast<size_t>(K + 1) * sizeof(uint32_t),
+                                   static_cast<size_t>(K + 1 + wide_suffix) * sizeof(uint32_t),
                                    cudaMemcpyDeviceToHost, st.copy_stream), "download round result");
         check_cuda(cudaEventRecord(ev_copied, st.copy_stream), "record round copied");
 
@@ -892,7 +920,8 @@ struct RoundsEngine {
         uint32_t slot,
         uint32_t* tokens,
         size_t tokens_len,
-        uint32_t* count
+        uint32_t* count,
+        uint32_t* suffix_ready
     ) {
         if (!pending || slot != active_slot_id) {
             throw std::runtime_error("invalid or idle MTP round slot");
@@ -927,6 +956,7 @@ struct RoundsEngine {
             throw std::runtime_error("MTP round returned invalid accept count");
         }
         const uint32_t* out_toks = res + 1;
+        uint32_t period = 0;
 
         // Commit host n-gram history in-place (no heap allocation) and update committed length.
         if (q4.find_seq_slot(seq_id) == seq_slot) {
@@ -942,8 +972,9 @@ struct RoundsEngine {
                     }
                 }
             }
-            if (static_cast<size_t>(seq_slot) < seq_committed_len.size()) {
-                seq_committed_len[seq_slot] = start_pos + A;
+            if (static_cast<size_t>(seq_slot) < progress.size()) {
+                if (wide_suffix) period = res[max_out + 1];
+                progress[seq_slot] = {start_pos + A, out_toks[A - 1], period};
             }
         }
 
@@ -952,6 +983,7 @@ struct RoundsEngine {
         }
         std::memcpy(tokens, out_toks, static_cast<size_t>(A) * sizeof(uint32_t));
         *count = A;
+        if (suffix_ready) *suffix_ready = period != 0;
     }
 };
 

@@ -59,7 +59,7 @@ pub struct EngineConfig {
     pub prefix_caching: bool = true
     pub max_num_seqs: u32 = PARALLEL_DEFAULT_SEQS
     pub max_num_batched_tokens: u32 = 512u32
-    /// Upper bound on speculative tokens per Solo round. Zero disables drafting.
+    /// Solo MTP draft limit. Zero disables drafting. A confirmed suffix may use a separate wider round.
     pub mtp_draft_steps: u32 = MAX_MTP_DRAFTS
     pub dynamic_draft: bool = true
     pub record_draft_stats: bool = false
@@ -83,6 +83,7 @@ priv linear struct SeqState {
     // Accepted drafts per round, in eighths of a token. Start at 1.5 drafts.
     mtp_recent: u32 = 12u32
     mtp_full_rounds: u32 = 0u32
+    suffix_ready: bool = false
     max_new_tokens: u32
     sampling: core.SamplingParams
     blocks: Vec<kv.BlockLease>
@@ -239,6 +240,7 @@ priv fn reset_kv(mut s: SeqState, mut alloc: kv.BlockAllocator) {
     let blocks = std.mem.replace(mut s.blocks, Vec.new_linear<kv.BlockLease>())
     alloc.free_all(move blocks)
     s.num_computed = 0u32
+    s.suffix_ready = false
     s.published = 0u64
 }
 
@@ -448,6 +450,7 @@ priv fn build_batch(mut running: Vec<SeqState>, bs: u32, mut batch: core.StepBat
     batch.query_starts.push(0u32)
     for s in mut running {
         if s.step_tokens == 0u32 { continue }
+        s.suffix_ready = false
         let start = s.num_computed.to_u64()
         let end = start + s.step_tokens.to_u64()
         for pos in start..end {

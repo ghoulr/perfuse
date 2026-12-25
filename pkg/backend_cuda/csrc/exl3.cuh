@@ -1019,22 +1019,28 @@ __global__ void finish_pair(const float* partial, const fp16* svh0, const fp16* 
 
 // Pass only one destination for the shared expert's gated activation.
 inline bool project_pair(cudaStream_t stream, const Matrix& a, const Matrix& b, int rows, int inputs,
-                         const fp16* x, const Workspace& scratch, fp16* dst0, fp16* dst1 = nullptr) {
-    if (rows < 1 || rows > 8 || inputs != 2048 || a.outputs != 512 || b.outputs != 512 ||
+                         const fp16* x, const Workspace& scratch, fp16* dst0, fp16* dst1 = nullptr,
+                         bool verify = false) {
+    if (rows < 1 || (rows > 8 && !verify) || inputs != 2048 || a.outputs != 512 || b.outputs != 512 ||
         a.parts() != 1 || b.parts() != 1 || a.codebook != 2 || b.codebook != 2 ||
         a.rate2 != b.rate2 || (a.rate2 != 10 && a.rate2 != 8)) return false;
     static_assert(extra_partials >= 8 * 512 * 2 * 32);
     const int sp = a.rate2 == 10 ? 16 : 32;
     float* p = scratch.partial.as<float>();
-    SplitPair pair{{a, p}, {b, p + rows * 512 * sp}};
-    if (a.rate2 == 10) {
-        fused_splitk_product<10, false, 2, 4, 1, fp16, 1, 16, true>
-            <<<dim3(16, 2, sp), 256, 0, stream>>>(x, pair, nullptr, nullptr, rows, inputs, 512, 512, false, nullptr);
-    } else {
-        project_mul1_4bit<4, false><<<dim3(4, 2, sp), 256, 0, stream>>>(x, pair, rows, inputs);
-    }
     auto reduce = sp == 16 ? finish_pair<16> : finish_pair<32>;
-    reduce<<<dim3(4, rows, dst1 ? 2 : 1), 32, 0, stream>>>(p, a.svh.as<fp16>(), b.svh.as<fp16>(), dst0, dst1);
+    for (int i = 0; i < rows; i += 8) {
+        const int n = std::min(rows - i, 8);
+        SplitPair pair{{a, p}, {b, p + n * 512 * sp}};
+        const auto* src = x + i * inputs;
+        if (a.rate2 == 10) {
+            fused_splitk_product<10, false, 2, 4, 1, fp16, 1, 16, true>
+                <<<dim3(16, 2, sp), 256, 0, stream>>>(src, pair, nullptr, nullptr, n, inputs, 512, 512, false, nullptr);
+        } else {
+            project_mul1_4bit<4, false><<<dim3(4, 2, sp), 256, 0, stream>>>(src, pair, n, inputs);
+        }
+        reduce<<<dim3(4, n, dst1 ? 2 : 1), 32, 0, stream>>>(
+            p, a.svh.as<fp16>(), b.svh.as<fp16>(), dst0 + i * 512, dst1 ? dst1 + i * 512 : nullptr);
+    }
     return true;
 }
 
@@ -1094,4 +1100,6 @@ void project(cudaStream_t stream, const Matrix& m, int total, int inputs, int st
         y += size_t(rows) * stride;
     }
 }
+#include "exl3_wide_verify.cuh"
+
 } // namespace exl3
