@@ -7,9 +7,12 @@
 // Uses a coalesced row-major input Hadamard transform followed by a 4-warp BM=64, BN=128,
 // BK=64 2-stage cp.async GEMM that asynchronously stages both XOR-swizzled activations and
 // compressed trellis tiles into shared memory, decodes with the branchless 3-word mul1
-// window, and fuses the Hadamard + svh epilogue (or uses a 4-warp coalesced split-K
-// reduction when split_k > 1). Matches baseline chunking and split-K reduction boundaries
-// so outputs are bit-identical to the generic FP32 path.
+// window, and fuses the Hadamard + svh epilogue. For eligible small split counts
+// (WK in {2, 4, 8}), an 8-warp in-CTA split-K kernel keeps all splits in shared memory
+// and fuses the ordered reduction + Hadamard + svh epilogue without global partial I/O;
+// larger split counts fall back to the 4-warp coalesced split-K reduction. Matches
+// baseline chunking and split-K reduction boundaries so outputs are bit-identical to the
+// generic FP32 path.
 
 namespace prefill {
 
@@ -70,6 +73,41 @@ __device__ __forceinline__ int swizzle_a64(int row, int col8) {
     return (col8 ^ (row & 7)) * 8;
 }
 
+template<int BarId, int Count>
+__device__ __forceinline__ void bar_sync_group() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("barrier.sync %0, %1;\n" :: "n"(BarId), "n"(Count) : "memory");
+#else
+    __trap();
+#endif
+}
+
+// Shared Hadamard + svh scale + optional residual store (bit-identical to exl3::finish).
+template<class Output>
+__device__ __forceinline__ void finish_row_had128(float (&v)[4], Pack<fp16> scale,
+                                                  Output* row_dst, int stride,
+                                                  int lane, bool residual) {
+    had128(v, lane);
+    // Match finish() by rounding the scale product before adding the residual.
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = __fmul_rn(v[i], __half2float(scale.v[i]));
+    if ((stride & 3) == 0) {
+        auto* out = reinterpret_cast<Pack<Output>*>(row_dst);
+        Pack<Output> result;
+        if (residual) result = *out;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            result.v[i] = Output(residual ? float(result.v[i]) + v[i] : v[i]);
+        }
+        *out = result;
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            row_dst[i] = Output(residual ? float(row_dst[i]) + v[i] : v[i]);
+        }
+    }
+}
+
 // Coalesced row-major input Hadamard transform (4 warps/CTA = 4 rows/CTA).
 __global__ void transform_rowmajor_kernel(const fp16* __restrict__ x,
                                           const fp16* __restrict__ suh,
@@ -122,27 +160,8 @@ __global__ void finish_prefill_kernel(const float* __restrict__ partial,
         const float4 p = *reinterpret_cast<const float4*>(base + size_t(k) * split_stride);
         v[0] += p.x; v[1] += p.y; v[2] += p.z; v[3] += p.w;
     }
-    had128(v, lane);
     const auto w = *reinterpret_cast<const Pack<fp16>*>(scale + col);
-    // Match finish() by rounding the scale product before adding the residual.
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) v[i] = __fmul_rn(v[i], __half2float(w.v[i]));
-    Output* row_dst = dst + size_t(row) * stride + col;
-    if ((stride & 3) == 0) {
-        auto* out = reinterpret_cast<Pack<Output>*>(row_dst);
-        Pack<Output> result;
-        if (residual) result = *out;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            result.v[i] = Output(residual ? float(result.v[i]) + v[i] : v[i]);
-        }
-        *out = result;
-    } else {
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            row_dst[i] = Output(residual ? float(row_dst[i]) + v[i] : v[i]);
-        }
-    }
+    finish_row_had128(v, w, dst + size_t(row) * stride + col, stride, lane, residual);
 }
 
 // 4-warp BM=64, BN=128, BK=64 2-stage cp.async FP32-accum EXL3 5-bit mul1 GEMM.
@@ -415,26 +434,7 @@ void prefill_10_2_kernel(
                 if (global_r < rows) {
                     const float4 p = *reinterpret_cast<const float4*>(&smem.c[r][lane * 4]);
                     float v[4] = {p.x, p.y, p.z, p.w};
-                    had128(v, lane);
-                    Output* row_dst = dst + size_t(global_r) * stride + out_col;
-                    // Match finish() by rounding the scale product before adding the residual.
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i) v[i] = __fmul_rn(v[i], __half2float(sv.v[i]));
-                    if ((stride & 3) == 0) {
-                        auto* out = reinterpret_cast<Pack<Output>*>(row_dst);
-                        Pack<Output> result;
-                        if (residual) result = *out;
-                        #pragma unroll
-                        for (int i = 0; i < 4; ++i) {
-                            result.v[i] = Output(residual ? float(result.v[i]) + v[i] : v[i]);
-                        }
-                        *out = result;
-                    } else {
-                        #pragma unroll
-                        for (int i = 0; i < 4; ++i) {
-                            row_dst[i] = Output(residual ? float(row_dst[i]) + v[i] : v[i]);
-                        }
-                    }
+                    finish_row_had128(v, sv, dst + size_t(global_r) * stride + out_col, stride, lane, residual);
                 }
             }
             if (mb == 0) __syncthreads();
@@ -442,17 +442,202 @@ void prefill_10_2_kernel(
     }
 }
 
+// For narrow GEMMs, keep the K splits in one 8-warp CTA. Each group stages
+// its own input and trellis tiles, then shares the MMA partials in split order.
+template<int WK, class Output>
+__global__ __launch_bounds__(256, WK == 2 ? 3 : 2)
+void prefill_incta_splitk_kernel(
+    const fp16* __restrict__ x_rot,
+    const uint32_t* __restrict__ trellis,
+    const fp16* __restrict__ svh,
+    Output* __restrict__ dst,
+    int rows, int inputs, int outputs, int stride, bool residual
+) {
+    static_assert(WK == 2 || WK == 4 || WK == 8);
+    constexpr int WN = 8 / WK;
+    constexpr int NT = WK;
+    constexpr int MT = (WK == 8) ? 1 : 2;
+    constexpr int BM = MT * 16;
+    constexpr int BK_TILES = (WK == 8) ? 1 : 2;
+    constexpr int BK = BK_TILES * 16;
+    constexpr int C_STRIDE = 136;
+    constexpr int EPI_ROWS = BM / 2;
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int wk = wid / WN;
+    const int wn = wid % WN;
+
+    const int block_n128 = blockIdx.x;
+    const int block_m = blockIdx.y * BM;
+    if (block_m >= rows) return;
+
+    const int cols = outputs >> 4;
+    const int n_block_tile0 = block_n128 * 8;
+    // Inputs are a multiple of 128. All splits contain a whole number of BK tiles.
+    const int k16_per_split = (inputs >> 4) / WK;
+    const int k16_first = k16_per_split * wk;
+    const int n_steps = k16_per_split / BK_TILES;
+
+    const int idx1 = (5 * lane) >> 2;
+    const int idx0 = idx1 ? idx1 - 1 : 39;
+    const int idx2 = idx1 + 1;
+
+    alignas(16) __shared__ union {
+        struct {
+            fp16 a[2][WK][BM][BK];
+            uint32_t tr[2][WK][BK_TILES][8 * 40];
+        } pipe;
+        float c[WK][EPI_ROWS][C_STRIDE];
+    } smem;
+
+    float sum[MT][NT][2][4] = {};
+
+    const int grp_tid = wn * 32 + lane;
+    constexpr int grp_threads = WN * 32;
+    const uint32_t* tr_block = trellis + size_t(n_block_tile0) * 40;
+    const size_t k_stride_u32 = size_t(cols) * 40;
+
+    auto swiz = [](int r, int c8) { return (c8 ^ (r & (BK / 8 - 1))) * 8; };
+    auto sync_wk = [&]() __attribute__((always_inline)) {
+        if constexpr (WN == 1) {
+            __syncwarp();
+        } else if constexpr (WK == 2) {
+            if (wk == 0) bar_sync_group<1, 128>();
+            else         bar_sync_group<2, 128>();
+        } else {
+            if (wk == 0)      bar_sync_group<1, 64>();
+            else if (wk == 1) bar_sync_group<2, 64>();
+            else if (wk == 2) bar_sync_group<3, 64>();
+            else              bar_sync_group<4, 64>();
+        }
+    };
+
+    auto issue_load_grp = [&](int stage, int kt_base) {
+        constexpr int c8_per_row = BK / 8;
+        constexpr int total_a_chunks = BM * c8_per_row;
+        #pragma unroll
+        for (int idx = grp_tid; idx < total_a_chunks; idx += grp_threads) {
+            const int r = idx / c8_per_row;
+            const int c8 = idx & (c8_per_row - 1);
+            const int gr = block_m + r;
+            const bool valid = (gr < rows);
+            cp_async_cg_16(&smem.pipe.a[stage][wk][r][swiz(r, c8)],
+                           x_rot + size_t(valid ? gr : 0) * inputs + kt_base * 16 + c8 * 8, valid);
+        }
+        constexpr int total_tr_chunks = BK_TILES * 80;
+        const uint32_t* t0 = tr_block + size_t(kt_base) * k_stride_u32;
+        #pragma unroll
+        for (int idx = grp_tid; idx < total_tr_chunks; idx += grp_threads) {
+            const int ks = idx / 80;
+            const int u32 = (idx % 80) * 4;
+            cp_async_ca_16(&smem.pipe.tr[stage][wk][ks][u32], t0 + size_t(ks) * k_stride_u32 + u32);
+        }
+        cp_async_commit();
+    };
+
+    issue_load_grp(0, k16_first);
+    cp_async_wait<0>();
+    sync_wk();
+
+    #pragma unroll 1
+    for (int step = 0; step < n_steps; ++step) {
+        const int cur = step & 1;
+        const int nxt = cur ^ 1;
+        const bool has_next = (step + 1 < n_steps);
+        if (has_next) issue_load_grp(nxt, k16_first + (step + 1) * BK_TILES);
+
+        #pragma unroll
+        for (int ks = 0; ks < BK_TILES; ++ks) {
+            uint32_t a[MT][4];
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                const int a_row = m * 16 + (lane & 15);
+                const int a_c8 = ks * 2 + (lane >> 4);
+                ldmatrix_x4(a[m][0], a[m][1], a[m][2], a[m][3],
+                            &smem.pipe.a[cur][wk][a_row][swiz(a_row, a_c8)]);
+            }
+            const uint32_t* st_base = &smem.pipe.tr[cur][wk][ks][wn * NT * 40];
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                const uint32_t* st = st_base + n * 40;
+                uint32_t b[4];
+                decode_raw3<10>({ st[idx0], st[idx1], st[idx2] }, lane, b);
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    mma_m16n8k16<fp16>(sum[m][n][0], a[m], b[0], b[1]);
+                    mma_m16n8k16<fp16>(sum[m][n][1], a[m], b[2], b[3]);
+                }
+            }
+        }
+        if (has_next) {
+            cp_async_wait<0>();
+            sync_wk();
+        }
+    }
+
+    __syncthreads();
+    const int group = lane >> 2;
+    const int col2 = (lane & 3) * 2;
+    const int out_col = block_n128 * 128 + lane * 4;
+    const auto sv = *reinterpret_cast<const Pack<fp16>*>(svh + out_col);
+
+    // Reuse the staging area for half the rows at a time. An MMA fragment
+    // stores two rows eight apart, with two adjacent columns per lane.
+    #pragma unroll
+    for (int phase = 0; phase < 2; ++phase) {
+        const int m = MT == 1 ? 0 : phase;
+        #pragma unroll
+        for (int h = 0; h < EPI_ROWS / 8; ++h) {
+            const int pair = (MT == 1 ? phase : h) * 2;
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                const int cb = (wn * NT + n) * 16 + col2;
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    auto* dst_pair = &smem.c[wk][group + h * 8][cb + j * 8];
+                    const float* z = sum[m][n][j];
+                    *reinterpret_cast<float2*>(dst_pair) = make_float2(z[pair], z[pair + 1]);
+                }
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int r = wid; r < EPI_ROWS; r += 8) {
+            const int global_r = block_m + phase * EPI_ROWS + r;
+            if (global_r < rows) {
+                float v[4] = {};
+                #pragma unroll
+                for (int s = 0; s < WK; ++s) {
+                    const float4 p = *reinterpret_cast<const float4*>(&smem.c[s][r][lane * 4]);
+                    v[0] += p.x; v[1] += p.y; v[2] += p.z; v[3] += p.w;
+                }
+                finish_row_had128(v, sv, dst + size_t(global_r) * stride + out_col, stride, lane, residual);
+            }
+        }
+        if (phase == 0) __syncthreads();
+    }
+}
+
+inline bool use_incta_splitk(int sp, int inputs, int outputs) {
+    if (sp == 2) return inputs <= 1024;
+    if (sp == 4 || sp == 8) return inputs <= 2048 && outputs <= 1024;
+    return false;
+}
+
 template<class Output>
 inline void project_prefill_10_2(cudaStream_t stream, const Matrix& m, int total, int inputs, int stride,
                                  const fp16* x, Output* y, fp16* transformed, float* partial, bool residual) {
     const int n128 = m.outputs >> 7;
     const int full_sp = splits(chunk_rows, inputs, m.outputs);
+    const bool full_no_partial = (full_sp == 1) || use_incta_splitk(full_sp, inputs, m.outputs);
 
-    // When full chunk_rows chunks run without split-K (full_sp == 1), `partial` is unused and
-    // is guaranteed to hold at least (chunk_rows * m.outputs + extra_partials) FP32 elements.
-    // Reuse it to batch multiple full chunks in one launch for better L2 weight reuse and occupancy.
+    // When full chunk_rows chunks do not need the global FP32 `partial` buffer (either
+    // full_sp == 1 or in-CTA split-K), reuse `partial` to batch multiple full chunks in one
+    // launch for better L2 weight reuse, occupancy, and fewer transform launches.
     int batch_cap = chunk_rows;
-    if (full_sp == 1 && total >= 2 * chunk_rows) {
+    if (full_no_partial && total >= 2 * chunk_rows) {
         constexpr size_t max_batch_rows = 255ULL * size_t(chunk_rows); // Keeps transform grid.y <= 65535.
         const size_t avail_fp16 = 2ULL * (size_t(chunk_rows) * size_t(m.outputs) + extra_partials);
         const size_t max_rows = (avail_fp16 / size_t(inputs)) / size_t(chunk_rows) * size_t(chunk_rows);
@@ -469,7 +654,7 @@ inline void project_prefill_10_2(cudaStream_t stream, const Matrix& m, int total
             const int full_chunks = (total / chunk_rows) * chunk_rows;
             rows = std::min(full_chunks, batch_cap);
             xbuf = reinterpret_cast<fp16*>(partial);
-            sp = 1;
+            sp = full_sp;
         } else {
             rows = std::min(total, chunk_rows);
             xbuf = transformed;
@@ -479,12 +664,21 @@ inline void project_prefill_10_2(cudaStream_t stream, const Matrix& m, int total
         transform_rowmajor_kernel<<<dim3(inputs >> 7, (rows + 3) >> 2), 128, 0, stream>>>(
             x, m.suh.as<fp16>(), xbuf, inputs, rows);
 
-        const int my = (rows + 63) >> 6;
         if (sp == 1) {
+            const int my = (rows + 63) >> 6;
             prefill_10_2_kernel<false, Output><<<dim3(n128, my), 128, 0, stream>>>(
                 xbuf, m.trellis.as<uint32_t>(), m.svh.as<fp16>(),
                 y, nullptr, rows, inputs, m.outputs, stride, residual);
+        } else if (use_incta_splitk(sp, inputs, m.outputs)) {
+            const int bm = sp == 8 ? 16 : 32;
+            auto kernel = sp == 2 ? prefill_incta_splitk_kernel<2, Output> :
+                          sp == 4 ? prefill_incta_splitk_kernel<4, Output> :
+                                    prefill_incta_splitk_kernel<8, Output>;
+            kernel<<<dim3(n128, (rows + bm - 1) / bm), 256, 0, stream>>>(
+                xbuf, m.trellis.as<uint32_t>(), m.svh.as<fp16>(),
+                y, rows, inputs, m.outputs, stride, residual);
         } else {
+            const int my = (rows + 63) >> 6;
             prefill_10_2_kernel<true, Output><<<dim3(n128, my, sp), 128, 0, stream>>>(
                 xbuf, m.trellis.as<uint32_t>(), m.svh.as<fp16>(),
                 y, partial, rows, inputs, m.outputs, stride, residual);
