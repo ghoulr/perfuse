@@ -304,6 +304,7 @@ struct RoundsEngine {
     bool pending_general = false;
     uint32_t next_slot_id = 0;
     uint32_t active_slot_id = 0;
+    uint64_t unseeded_draft_step = 0;
 
     // Single-seq fast-path pending state.
     uint64_t pending_seq_id = 0;
@@ -805,8 +806,14 @@ struct RoundsEngine {
                 rng_step_base = st.unseeded_step;
                 st.unseeded_step += K;
             }
-            uint64_t draft_step = progress[seq_slot].draft_rng_step;
-            progress[seq_slot].draft_rng_step += drafts;
+            uint64_t draft_step = 0;
+            if (sampling.seed != 0) {
+                draft_step = progress[seq_slot].draft_rng_step;
+                progress[seq_slot].draft_rng_step += drafts;
+            } else {
+                draft_step = unseeded_draft_step;
+                unseeded_draft_step += drafts;
+            }
             v_base = {seed, rng_step_base, sampling.temperature, sampling.top_p, sampling.top_k, 0U};
             d_base = {seed ^ qwen4_spec::DRAFT_SEED_SALT, draft_step,
                       sampling.temperature, sampling.top_p, sampling.top_k, 0U};
@@ -980,7 +987,8 @@ struct RoundsEngine {
                     qwen4_ngram::commit_kernel<<<1, wide_suffix ? 512 : 32, 0, st.stream>>>(
                         d_history.as<uint32_t>(), d_pod->verify_slots, d_result.as<uint32_t>(),
                         d_bt, &d_pod->kv_position, static_cast<int>(st.block_size),
-                        wide_suffix ? ngram_size : 0, ngram_window, K);
+                        wide_suffix ? ngram_size : 0, ngram_window, K,
+                        wide_suffix ? static_cast<int>(MAX_ROUND_VERIFY - 1) : 0);
                     check_cuda(cudaGetLastError(), "qwen4_ngram::commit_kernel");
                 }
 #endif
@@ -1023,7 +1031,8 @@ struct RoundsEngine {
         }
 
         q4.mtp_target_hidden_rows = static_cast<int>(K);
-        st.last_count = K;
+        if (q4.export_layer_mask != 0) q4.exported_layer_hidden_rows = static_cast<int>(K);
+        st.last_count = 0;
 
         check_cuda(cudaEventRecord(ev_computed, st.stream), "record round computed");
         check_cuda(cudaStreamWaitEvent(st.copy_stream, ev_computed, 0), "copy_stream wait round");
@@ -1062,6 +1071,11 @@ struct RoundsEngine {
         bool& mutated_gpu,
         int& mutated_seq_slot
     ) {
+        if (q4.seq_has_vision(seq_id)) {
+            throw std::runtime_error(
+                "legacy submit_mtp_round is not supported with image inputs; "
+                "use submit_speculative_round with explicit kv_position and rope_position");
+        }
         PerfuseCudaSamplingParams greedy{0.0f, 1.0f, 0u, 0u};
         return submit_single_fast_round(
             st, q4, mtp, any_step_pending, seq_id, anchor, position, position,
@@ -1104,7 +1118,7 @@ struct RoundsEngine {
         // Fast-path routing: B == 1 AUTO round hits the pure CUDA Graph path (greedy & stochastic).
         if (num_seqs == 1 && seqs_ptr[0].proposer_kind == PERFUSE_CUDA_SPEC_PROPOSER_AUTO) {
             const auto& s0 = seqs_ptr[0];
-            if (static_cast<size_t>(s0.block_offset) + s0.block_count > block_tables_len) {
+            if (!block_tables_ptr || static_cast<size_t>(s0.block_offset) + s0.block_count > block_tables_len) {
                 throw std::runtime_error("submit_speculative_round block_table range out of bounds");
             }
             const bool wide = wide_suffix && s0.drafts == MAX_ROUND_VERIFY - 1;
@@ -1228,6 +1242,9 @@ struct RoundsEngine {
             if (K > max_q_len) max_q_len = K;
         }
 
+        // Pre-allocate pending metadata before mutating GPU state so an allocation failure cannot wedge pending.
+        std::vector<PendingSeqMeta> next_pending(B);
+
         // Validation complete; GPU mutation begins.
         mutated_gpu = true;
         mutated_seq_slots.clear();
@@ -1252,12 +1269,14 @@ struct RoundsEngine {
                     : st.random_seed;
                 if (info.raw_sampling.seed != 0) {
                     info.rng_step_base = st.sample_steps[info.seq_id];
+                    info.draft_rng_step_base = progress[info.seq_slot].draft_rng_step;
+                    progress[info.seq_slot].draft_rng_step += info.drafts;
                 } else {
                     info.rng_step_base = st.unseeded_step;
                     st.unseeded_step += (info.drafts + 1);
+                    info.draft_rng_step_base = unseeded_draft_step;
+                    unseeded_draft_step += info.drafts;
                 }
-                info.draft_rng_step_base = progress[info.seq_slot].draft_rng_step;
-                progress[info.seq_slot].draft_rng_step += info.drafts;
             }
         }
 
@@ -1669,7 +1688,8 @@ struct RoundsEngine {
         check_cuda(cudaGetLastError(), "mtp_copy_carry_kernel(batch_round)");
 
         q4.mtp_target_hidden_rows = static_cast<int>(total_rows);
-        st.last_count = total_rows;
+        if (q4.export_layer_mask != 0) q4.exported_layer_hidden_rows = static_cast<int>(total_rows);
+        st.last_count = 0;
 
         // --- Stage 5: Async D2H Result Download ---
         check_cuda(cudaEventRecord(ev_computed, st.stream), "record batch round computed");
@@ -1687,20 +1707,20 @@ struct RoundsEngine {
         }
         check_cuda(cudaEventRecord(ev_copied, st.copy_stream), "record batch round copied");
 
-        active_slot_id = next_slot_id;
-        next_slot_id ^= 1U;
-        pending = true;
-        pending_general = true;
-        pending_total_rows = total_rows;
-        pending_batch.resize(B);
         for (size_t s = 0; s < B; ++s) {
-            pending_batch[s] = {
+            next_pending[s] = {
                 infos[s].seq_id, infos[s].seq_slot, infos[s].anchor,
                 infos[s].kv_position, infos[s].drafts, infos[s].query_start,
                 infos[s].stochastic && infos[s].raw_sampling.seed != 0,
                 infos[s].rng_step_base
             };
         }
+        pending_batch = std::move(next_pending);
+        active_slot_id = next_slot_id;
+        next_slot_id ^= 1U;
+        pending_total_rows = total_rows;
+        pending_general = true;
+        pending = true;
         return active_slot_id;
     }
 
@@ -1721,18 +1741,28 @@ struct RoundsEngine {
             throw std::runtime_error("invalid or idle speculative round slot");
         }
         if (!pending_general) {
-            if (!out_counts || out_counts_len < 1) {
-                throw std::runtime_error("collect_speculative_round out_counts too small");
+            if (!out_tokens || !out_counts || out_tokens_len < pending_drafts + 1 || out_counts_len < 1) {
+                throw std::runtime_error("collect_speculative_round output buffer null or too small");
+            }
+            if (out_suffix_ready_len > 0 && !out_suffix_ready) {
+                throw std::runtime_error("collect_speculative_round out_suffix_ready is null");
             }
             uint32_t sr = 0;
             collect_single_round(st, q4, mtp, slot, out_tokens, out_tokens_len, &out_counts[0], &sr);
-            if (out_suffix_ready && out_suffix_ready_len >= 1) out_suffix_ready[0] = sr;
+            if (out_suffix_ready_len > 0) out_suffix_ready[0] = sr;
             return;
         }
 
-        const auto metas = std::move(pending_batch);
-        const size_t B = metas.size();
+        const size_t B = pending_batch.size();
         const uint32_t total_rows = pending_total_rows;
+        if (!out_tokens || !out_counts || out_tokens_len < total_rows || out_counts_len < B) {
+            throw std::runtime_error("collect_speculative_round output buffer null or too small");
+        }
+        if (out_suffix_ready_len > 0 && (!out_suffix_ready || out_suffix_ready_len < B)) {
+            throw std::runtime_error("collect_speculative_round out_suffix_ready null or too small");
+        }
+
+        const auto metas = std::move(pending_batch);
         pending = false;
         pending_general = false;
 
@@ -1793,15 +1823,19 @@ struct RoundsEngine {
             }
         }
 
-        if (!out_tokens || !out_counts || out_tokens_len < total_rows || out_counts_len < B) {
-            throw std::runtime_error("collect_speculative_round output buffer null or too small");
+        for (size_t s = 0; s < B; ++s) {
+            const auto& m = metas[s];
+            const uint32_t A = h_cnts[s];
+            const uint32_t width = m.drafts + 1;
+            std::memcpy(out_tokens + m.query_start, h_toks + m.query_start,
+                        static_cast<size_t>(A) * sizeof(uint32_t));
+            if (A < width) {
+                std::memset(out_tokens + m.query_start + A, 0,
+                            static_cast<size_t>(width - A) * sizeof(uint32_t));
+            }
+            out_counts[s] = A;
         }
-        if (out_suffix_ready && out_suffix_ready_len < B) {
-            throw std::runtime_error("collect_speculative_round out_suffix_ready too small");
-        }
-        std::memcpy(out_tokens, h_toks, static_cast<size_t>(total_rows) * sizeof(uint32_t));
-        std::memcpy(out_counts, h_cnts, B * sizeof(uint32_t));
-        if (out_suffix_ready) {
+        if (out_suffix_ready_len > 0) {
             for (size_t s = 0; s < B; ++s) {
                 out_suffix_ready[s] = (h_pers && h_pers[s] != 0) ? 1u : 0u;
             }
@@ -1824,6 +1858,9 @@ struct RoundsEngine {
         }
         const uint32_t W = pending_drafts;
         const uint32_t max_out = W + 1;
+        if (!tokens || !count || tokens_len < max_out) {
+            throw std::runtime_error("collect_mtp_round output buffer null or smaller than drafts + 1");
+        }
         const uint64_t seq_id = pending_seq_id;
         const int seq_slot = pending_seq_slot;
         const uint32_t anchor = pending_anchor;
@@ -1831,7 +1868,7 @@ struct RoundsEngine {
         const bool seeded_stochastic = pending_seeded_stochastic;
         const uint64_t rng_step_base = pending_rng_step_base;
 
-        // Release ticket slot before waiting so any validation/CUDA error cannot wedge the engine.
+        // Release ticket slot before waiting so any CUDA error cannot wedge the engine.
         pending = false;
         if (cudaEventSynchronize(ev_copied) != cudaSuccess) {
             mtp.invalidate_seq(seq_slot);
@@ -1880,10 +1917,10 @@ struct RoundsEngine {
             }
         }
 
-        if (!tokens || !count || tokens_len < max_out) {
-            throw std::runtime_error("collect_mtp_round output buffer null or smaller than drafts + 1");
-        }
         std::memcpy(tokens, out_toks, static_cast<size_t>(A) * sizeof(uint32_t));
+        if (A < max_out) {
+            std::memset(tokens + A, 0, static_cast<size_t>(max_out - A) * sizeof(uint32_t));
+        }
         *count = A;
         if (suffix_ready) *suffix_ready = period != 0;
     }

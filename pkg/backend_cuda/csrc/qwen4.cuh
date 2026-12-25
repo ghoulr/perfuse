@@ -5196,6 +5196,7 @@ struct Engine {
             });
         }
         check_cuda(cudaGraphLaunch(entry.exec, st.stream), "launch Qwen4 decode graph");
+        if (export_layer_mask != 0) exported_layer_hidden_rows = 1;
     }
 
     template <typename State>

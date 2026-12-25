@@ -4360,6 +4360,7 @@ int32_t perfuse_cuda_submit_step(
                 }
                 state->qwen4->invalidate_decode();
                 state->qwen4->mtp_target_hidden_rows = 0;
+                state->qwen4->exported_layer_hidden_rows = 0;
             }
             if (!sync_ok && state->qwen4_mtp) {
                 state->qwen4_mtp->poisoned = true;
@@ -4547,6 +4548,7 @@ int32_t perfuse_cuda_submit_mtp_round(
                 }
                 state->qwen4->invalidate_decode();
                 state->qwen4->mtp_target_hidden_rows = 0;
+                state->qwen4->exported_layer_hidden_rows = 0;
             }
             if (state->qwen4_mtp) {
                 if (mutated_seq_slot >= 0) state->qwen4_mtp->invalidate_seq(mutated_seq_slot);
@@ -4693,6 +4695,7 @@ int32_t perfuse_cuda_submit_speculative_round(
                 }
                 state->qwen4->invalidate_decode();
                 state->qwen4->mtp_target_hidden_rows = 0;
+                state->qwen4->exported_layer_hidden_rows = 0;
             }
             if (state->qwen4_mtp) {
                 for (int sl : mutated_seq_slots) state->qwen4_mtp->invalidate_seq(sl);

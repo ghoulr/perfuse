@@ -161,7 +161,7 @@ __global__ void propose_batch_kernel(
 __global__ void commit_kernel(
     uint32_t* __restrict__ history, const int32_t* __restrict__ slots, uint32_t* __restrict__ result,
     const int32_t* __restrict__ block_table, const uint32_t* __restrict__ kv_positions,
-    int block_size, int suffix_len, int window, int rows
+    int block_size, int suffix_len, int window, int rows, int next_drafts = 0
 ) {
     const uint32_t count = result[0];
     const uint32_t i = threadIdx.x + 1;
@@ -169,8 +169,9 @@ __global__ void commit_kernel(
     if (!suffix_len) return;
     __syncthreads();
     const History h{history, block_table, block_size};
+    const int check_drafts = next_drafts > 0 ? next_drafts : (rows > 1 ? rows - 1 : 0);
     const auto period = h.match(int64_t(kv_positions[0]) + count, result[count], suffix_len, window,
-                                rows > 1 ? rows - 1 : 0);
+                                check_drafts);
     if (threadIdx.x == 0) result[rows + 1] = period;
 }
 

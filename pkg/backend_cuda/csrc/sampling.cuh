@@ -132,6 +132,20 @@ __device__ __forceinline__ void row_argmax_256(
     }
 }
 
+__device__ __forceinline__ bool is_greedy_temperature(float temperature) {
+    if (!(temperature > 0.0f) || temperature <= 1e-7f) return true;
+    return !isfinite(1.0f / temperature);
+}
+
+// Deterministic 40-bit unsigned fixed-point quantization of exp((x - max) / T) in [0, 1].
+// 2^40 == 1099511627776.0f is an exact power-of-two FP32 constant (zero mantissa rounding),
+// and max sum across vocab <= 2^20 * 2^40 = 2^60 < 2^64 (overflow-free uint64_t atomicAdd).
+__device__ __forceinline__ uint64_t quantize_weight_u40(float w) {
+    if (!(w > 0.0f)) return 0ULL;
+    if (w >= 1.0f) return (1ULL << 40);
+    return static_cast<uint64_t>(__float2ull_rn(w * 1099511627776.0f));
+}
+
 // Computes exact Top-K (inclusive ties) & Top-P filtered distribution parameters and
 // per-thread contiguous chunk probability masses (unnormalized exp weights) in s_dsum[0..255].
 template<class T>
@@ -224,11 +238,12 @@ __device__ __forceinline__ FilteredDistState prepare_filtered_dist(
     const uint32_t k_thresh_ord = s_meta[0];
     const uint32_t eff_k_thresh = max(k_thresh_ord, static_cast<uint32_t>(min_nz_ord));
 
-    // 3. Exact probability mass & Top-P cutoff (if 0 < top_p < 1).
-    // Uses hardware FP32 expf + native FP32 shared atomicAdd (avoids 1:64 FP64 ALU & 64-bit CAS on SM 8.9).
+    // 3. Exact deterministic probability mass & Top-P cutoff (if 0 < top_p < 1).
+    // Uses exact associative 64-bit fixed-point shared atomicAdd so coarse bin sums and
+    // fine bucket sums match identically and are 100% deterministic across thread schedules.
     if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
-        float* s_fsum = reinterpret_cast<float*>(s_dsum);
-        s_fsum[threadIdx.x] = 0.0f;
+        unsigned long long* s_qsum = reinterpret_cast<unsigned long long*>(s_dsum);
+        s_qsum[threadIdx.x] = 0ULL;
         __syncthreads();
         if ((vocab_size & 7) == 0) {
             const int vecs = vocab_size >> 3;
@@ -241,7 +256,8 @@ __device__ __forceinline__ FilteredDistState prepare_filtered_dist(
                     uint16_t ord = to_ordered(elems[k]);
                     if (ord >= eff_k_thresh) {
                         float w = __expf((ordered_to_float<T>(ord) - max_f) * inv_temp);
-                        if (w > 0.0f) atomicAdd(&s_fsum[ord >> 8], w);
+                        uint64_t q = quantize_weight_u40(w);
+                        if (q > 0ULL) atomicAdd(&s_qsum[ord >> 8], static_cast<unsigned long long>(q));
                     }
                 }
             }
@@ -250,28 +266,47 @@ __device__ __forceinline__ FilteredDistState prepare_filtered_dist(
                 uint16_t ord = to_ordered(row[i]);
                 if (ord >= eff_k_thresh) {
                     float w = __expf((ordered_to_float<T>(ord) - max_f) * inv_temp);
-                    if (w > 0.0f) atomicAdd(&s_fsum[ord >> 8], w);
+                    uint64_t q = quantize_weight_u40(w);
+                    if (q > 0ULL) atomicAdd(&s_qsum[ord >> 8], static_cast<unsigned long long>(q));
                 }
             }
         }
         __syncthreads();
         if (threadIdx.x == 0) {
-            double total_p = 0.0;
-            for (int hi = 0; hi < 256; ++hi) total_p += static_cast<double>(s_fsum[hi]);
-            double cutoff = static_cast<double>(sp.top_p) * total_p;
-            double cum = 0.0;
+            uint64_t total_q = 0ULL;
+            for (int hi = 0; hi < 256; ++hi) total_q += static_cast<uint64_t>(s_qsum[hi]);
+            uint64_t cutoff_q = 1ULL;
+            if (total_q > 0ULL) {
+                double cutoff_d = static_cast<double>(sp.top_p) * static_cast<double>(total_q);
+                cutoff_q = static_cast<uint64_t>(ceil(cutoff_d));
+                if (cutoff_q == 0ULL) cutoff_q = 1ULL;
+                if (cutoff_q > total_q) cutoff_q = total_q;
+            }
+            uint64_t cum_q = 0ULL;
             uint32_t phi = 0u;
+            uint32_t last_nz_hi = 0u;
+            uint64_t cum_before_last_nz = 0ULL;
+            bool found_hi = false;
             for (int hi = 255; hi >= 0; --hi) {
-                double bin_w = static_cast<double>(s_fsum[hi]);
-                if (cum + bin_w >= cutoff) {
+                uint64_t bin_q = static_cast<uint64_t>(s_qsum[hi]);
+                if (bin_q == 0ULL) continue;
+                last_nz_hi = static_cast<uint32_t>(hi);
+                cum_before_last_nz = cum_q;
+                if (cum_q + bin_q >= cutoff_q) {
                     phi = static_cast<uint32_t>(hi);
+                    found_hi = true;
                     break;
                 }
-                cum += bin_w;
+                cum_q += bin_q;
             }
+            if (!found_hi) {
+                phi = last_nz_hi;
+                cum_q = cum_before_last_nz;
+            }
+            uint64_t* s_qmeta = reinterpret_cast<uint64_t*>(s_dmeta);
             s_meta[1] = phi;
-            s_dmeta[1] = cum;    // mass strictly above phi
-            s_dmeta[2] = cutoff; // target cutoff mass
+            s_qmeta[1] = cum_q;    // exact fixed-point mass strictly above phi
+            s_qmeta[2] = cutoff_q; // exact fixed-point target cutoff mass
         }
         __syncthreads();
         uint32_t p_hi = s_meta[1];
@@ -286,7 +321,7 @@ __device__ __forceinline__ FilteredDistState prepare_filtered_dist(
                 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
                     uint16_t ord = to_ordered(elems[k]);
-                    if (ord >= k_thresh_ord && (ord >> 8) == p_hi) {
+                    if (ord >= eff_k_thresh && (ord >> 8) == p_hi) {
                         atomicAdd(&s_hist[ord & 0xFFu], 1u);
                     }
                 }
@@ -294,28 +329,45 @@ __device__ __forceinline__ FilteredDistState prepare_filtered_dist(
         } else {
             for (int i = threadIdx.x; i < vocab_size; i += blockDim.x) {
                 uint16_t ord = to_ordered(row[i]);
-                if (ord >= k_thresh_ord && (ord >> 8) == p_hi) {
+                if (ord >= eff_k_thresh && (ord >> 8) == p_hi) {
                     atomicAdd(&s_hist[ord & 0xFFu], 1u);
                 }
             }
         }
         __syncthreads();
         if (threadIdx.x == 0) {
-            double cum = s_dmeta[1];
-            double cutoff = s_dmeta[2];
-            uint32_t p_thresh = k_thresh_ord;
+            const uint64_t* s_qmeta = reinterpret_cast<const uint64_t*>(s_dmeta);
+            uint64_t cum_q = s_qmeta[1];
+            const uint64_t cutoff_q = s_qmeta[2];
+            uint32_t p_thresh = eff_k_thresh;
             uint32_t keep_eq = 0xFFFFFFFFu;
+            uint32_t last_nz_ord = eff_k_thresh;
+            uint32_t last_nz_cnt = 0u;
+            bool found = false;
             for (int lo = 255; lo >= 0; --lo) {
                 uint32_t cnt = s_hist[lo];
                 if (cnt == 0u) continue;
                 uint16_t ord = static_cast<uint16_t>((p_hi << 8) | lo);
-                double w = static_cast<double>(__expf((ordered_to_float<T>(ord) - max_f) * inv_temp));
-                if (w > 0.0 && cum + cnt * w >= cutoff) {
-                    p_thresh = ord;
-                    keep_eq = min(cnt, max(1u, static_cast<uint32_t>(ceil((cutoff - cum) / w))));
-                    break;
+                float wf = __expf((ordered_to_float<T>(ord) - max_f) * inv_temp);
+                uint64_t q = quantize_weight_u40(wf);
+                last_nz_ord = ord;
+                last_nz_cnt = cnt;
+                if (q > 0ULL) {
+                    uint64_t bin_q = static_cast<uint64_t>(cnt) * q;
+                    if (cum_q + bin_q >= cutoff_q) {
+                        uint64_t need_q = (cutoff_q > cum_q) ? (cutoff_q - cum_q) : 1ULL;
+                        uint64_t keep = (need_q + q - 1ULL) / q;
+                        p_thresh = ord;
+                        keep_eq = min(cnt, max(1u, static_cast<uint32_t>(keep)));
+                        found = true;
+                        break;
+                    }
+                    cum_q += bin_q;
                 }
-                cum += cnt * w;
+            }
+            if (!found && last_nz_cnt > 0u) {
+                p_thresh = last_nz_ord;
+                keep_eq = last_nz_cnt;
             }
             s_meta[3] = p_thresh;
             s_meta[4] = keep_eq;
@@ -521,7 +573,7 @@ __global__ void sample_logits_kernel(
     __shared__ uint32_t s_idxs[256];
 
     row_argmax_256<T>(row, vocab_size, s_vals, s_idxs);
-    if (sp.temperature <= 0.0f) {
+    if (is_greedy_temperature(sp.temperature)) {
         if (threadIdx.x == 0) out_ids[s] = s_idxs[0];
         return;
     }
@@ -533,7 +585,7 @@ __global__ void sample_logits_kernel(
 
     FilteredDistState dist = prepare_filtered_dist<T>(
         row, sp, vocab_size, s_vals, s_idxs, s_hist, s_dsum, s_meta, s_dmeta, true);
-    if (!dist.finite || dist.total_mass <= 0.0) {
+    if (!dist.finite || !(dist.total_mass > 0.0) || !isfinite(dist.total_mass)) {
         if (threadIdx.x == 0) out_ids[s] = dist.fallback_id;
         return;
     }
@@ -587,7 +639,7 @@ __global__ void speculative_verify_row_kernel(
     __shared__ uint32_t s_idxs[256];
 
     row_argmax_256<T>(t_row, vocab_size, s_vals, s_idxs);
-    if (sp.temperature <= 0.0f) {
+    if (is_greedy_temperature(sp.temperature)) {
         if (threadIdx.x == 0) {
             uint32_t tok = s_idxs[0];
             out_row_tokens[r] = tok;
@@ -605,7 +657,7 @@ __global__ void speculative_verify_row_kernel(
     FilteredDistState dist_p = prepare_filtered_dist<T>(
         t_row, sp, vocab_size, s_vals, s_idxs, s_hist, s_dsum, s_meta, s_dmeta, true);
 
-    if (!dist_p.finite || dist_p.total_mass <= 0.0) {
+    if (!dist_p.finite || !(dist_p.total_mass > 0.0) || !isfinite(dist_p.total_mass)) {
         if (threadIdx.x == 0) {
             uint32_t tok = dist_p.fallback_id;
             out_row_tokens[r] = tok;
@@ -629,8 +681,11 @@ __global__ void speculative_verify_row_kernel(
     const double w_p_d = eval_filtered_token_weight<T>(t_row, d, vocab_size, dist_p, temp_p, s_dmeta);
     const double p_d = w_p_d / dist_p.total_mass;
 
+    const GpuSamplingParams sp_q_raw = (draft_params && desc.draft_logit_slot >= 0)
+        ? draft_params[desc.draft_logit_slot] : sp;
     const bool is_onehot = (!draft_logits) || (desc.draft_logit_slot < 0) ||
-        (seq_onehot_flags && seq_onehot_flags[desc.seq_idx] != 0u);
+        (seq_onehot_flags && seq_onehot_flags[desc.seq_idx] != 0u) ||
+        is_greedy_temperature(sp_q_raw.temperature);
 
     if (is_onehot) {
         // One-hot draft distribution q(x) = 1[x == d]: accept with probability p(d).
@@ -660,7 +715,7 @@ __global__ void speculative_verify_row_kernel(
         }
         __syncthreads();
         const double total_res = s_dmeta[3];
-        if (total_res <= 0.0) {
+        if (!(total_res > 0.0) || !isfinite(total_res)) {
             // Degenerate rounding guard: p(d) == 1.0, fall back to target dist.
             s_dsum[threadIdx.x] = dist_p.chunk_mass;
             __syncthreads();
@@ -677,13 +732,13 @@ __global__ void speculative_verify_row_kernel(
 
     // Stochastic draft distribution q(x) from draft_logits[draft_logit_slot].
     const T* q_row = draft_logits + static_cast<size_t>(desc.draft_logit_slot) * vocab_size;
-    const GpuSamplingParams sp_q = draft_params ? draft_params[desc.draft_logit_slot] : sp;
-    const double temp_q = static_cast<double>(sp_q.temperature > 0.0f ? sp_q.temperature : sp.temperature);
+    const GpuSamplingParams sp_q = sp_q_raw;
+    const double temp_q = static_cast<double>(sp_q.temperature);
     FilteredDistState dist_q = prepare_filtered_dist<T>(
         q_row, sp_q, vocab_size, s_vals, s_idxs, s_hist, s_dsum, s_meta, s_dmeta, false);
 
     double q_d = 0.0;
-    const bool q_valid = dist_q.finite && dist_q.total_mass > 0.0;
+    const bool q_valid = dist_q.finite && (dist_q.total_mass > 0.0) && isfinite(dist_q.total_mass);
     if (q_valid) {
         double w_q_d = eval_filtered_token_weight<T>(q_row, d, vocab_size, dist_q, temp_q, s_dmeta);
         q_d = w_q_d / dist_q.total_mass;
@@ -763,7 +818,7 @@ __global__ void speculative_verify_row_kernel(
     }
     __syncthreads();
     const double total_res = s_dmeta[3];
-    if (total_res <= 0.0) {
+    if (!(total_res > 0.0) || !isfinite(total_res)) {
         s_dsum[threadIdx.x] = dist_p.chunk_mass;
         __syncthreads();
         sample_from_dist_dsum<T>(
@@ -850,6 +905,10 @@ __global__ void speculative_accept_batch_kernel(
         if (single_result_buf && s == 0) single_result_buf[1u + W] = bonus;
     }
     const uint32_t A = accepted + 1u;
+    for (uint32_t k = A; k <= W; ++k) {
+        if (out_tokens) out_tokens[qs + k] = 0u;
+        if (single_result_buf && s == 0) single_result_buf[1u + k] = 0u;
+    }
     if (out_counts) out_counts[s] = A;
     if (single_result_buf && s == 0) single_result_buf[0] = A;
     if (carry_src_out) carry_src_out[s] = static_cast<int32_t>(qs + A - 1u);
