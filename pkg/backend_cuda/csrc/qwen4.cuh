@@ -1198,7 +1198,7 @@ __global__ void gdn_ba_gate_mma_kernel(
         const uint32_t bb1 = valid_h ? *reinterpret_cast<const uint32_t*>(br + off1) : 0u;
         #pragma unroll
         for (int mt = 0; mt < MT_TILES; ++mt) {
-            gdn_prefill::mma_m16n8k16_f16(
+            mma_m16n8k16_f16(
                 acc_b[mt][0], acc_b[mt][1], acc_b[mt][2], acc_b[mt][3],
                 ax[mt][0], ax[mt][1], ax[mt][2], ax[mt][3], bb0, bb1);
         }
@@ -1207,7 +1207,7 @@ __global__ void gdn_ba_gate_mma_kernel(
         const uint32_t ba1 = valid_h ? *reinterpret_cast<const uint32_t*>(ar + off1) : 0u;
         #pragma unroll
         for (int mt = 0; mt < MT_TILES; ++mt) {
-            gdn_prefill::mma_m16n8k16_f16(
+            mma_m16n8k16_f16(
                 acc_a[mt][0], acc_a[mt][1], acc_a[mt][2], acc_a[mt][3],
                 ax[mt][0], ax[mt][1], ax[mt][2], ax[mt][3], ba0, ba1);
         }
@@ -3046,6 +3046,7 @@ struct Engine {
     static constexpr size_t MAX_ATTN_PARTIALS = 190 * 8;
     DeviceBuf attn_partials_d256; // Fixed address for CUDA Graph replay.
     bool attn_tc_prefill_ok = false;
+    bool hc_fused_up_ok = false;
 
     bool uses_d256_gqa8() const {
         const auto heads = model_cfg.num_attention_heads;
@@ -3763,6 +3764,10 @@ struct Engine {
         gdn_rec_states.resize(num_gdn_layers);
         grow_recurrent_pool(1, st.stream);
 
+        if (hc_prefill_geom_ok() && RANK == hc_prefill::FUSED_UP_RANK) {
+            check_cuda(hc_prefill::configure_fused_up_collapse(hc_fused_up_ok),
+                       "configure fused HC up projection");
+        }
         st.cublas_workspace.ensure(st.WORKSPACE_BYTES);
         if (uses_d256_gqa8()) {
             attn_partials_d256.ensure(MAX_ATTN_PARTIALS * sizeof(Partial256));
@@ -4042,15 +4047,23 @@ struct Engine {
                 1.0f / static_cast<float>(HC)
             ), "hc_prefill::launch_silu_div_vec8");
 
-            // up: [rows, RANK] @ [HC_H, RANK]^T -> [rows, HC_H] (reuses hcv.work)
-            st.run_cublas_gemm(rows, HC_H, RANK,
-                               reinterpret_cast<const __nv_bfloat16*>(hcv.tmp), hc.up.as<__nv_bfloat16>(),
-                               reinterpret_cast<__nv_bfloat16*>(hcv.work), false);
+            if (hc_fused_up_ok && rows >= hc_prefill::FUSED_UP_MIN_ROWS &&
+                hc.hc_norm.ptr && hc.up.ptr && hc_prefill::is_aligned16(hc.up.ptr)) {
+                check_cuda(hc_prefill::launch_fused_up_collapse(
+                    st.stream, hcv.tmp, hc.up.as<fp16>(), in_streams,
+                    hc_inv_rms.as<float>(), hc.hc_norm.as<fp16>(), out_mixed, rows
+                ), "hc_prefill::launch_fused_up_collapse");
+            } else {
+                // up: [rows, RANK] @ [HC_H, RANK]^T -> [rows, HC_H] (reuses hcv.work)
+                st.run_cublas_gemm(rows, HC_H, RANK,
+                                   reinterpret_cast<const __nv_bfloat16*>(hcv.tmp), hc.up.as<__nv_bfloat16>(),
+                                   reinterpret_cast<__nv_bfloat16*>(hcv.work), false);
 
-            check_cuda(hc_prefill::launch_collapse_from_streams(
-                st.stream, in_streams, hc_inv_rms.as<float>(),
-                hc.hc_norm.as<fp16>(), hcv.work, out_mixed, rows
-            ), "hc_prefill::launch_collapse_from_streams");
+                check_cuda(hc_prefill::launch_collapse_from_streams(
+                    st.stream, in_streams, hc_inv_rms.as<float>(),
+                    hc.hc_norm.as<fp16>(), hcv.work, out_mixed, rows
+                ), "hc_prefill::launch_collapse_from_streams");
+            }
             return;
         }
 
