@@ -1275,17 +1275,16 @@ inline void launch_moe_grouped_down_slice(
     check_cuda(cudaGetLastError(), "moe_grouped_down_kernel");
 }
 
-// Runs grouped Down projection + router-order weighted reduction, slicing H when
-// down_out would exceed 32 MiB so the intermediate buffer stays L2-resident.
-inline void launch_moe_grouped_down_reduce(
+// Runs an H-sliced Down projection followed by router-order weighted reduction,
+// slicing H when down_out would exceed 32 MiB so the intermediate stays L2-resident.
+template<class LaunchSlice>
+inline void launch_moe_grouped_down_reduce_loop(
     cudaStream_t stream,
-    const fp16* x_rot_down,
-    const MoeGroupedScratch& sc,
-    const ExpertPtrTable& down_tab,
     float* down_out,
     const float* topk_w,
     float* sublayer_out,
-    int max_tiles, int ct, int t_offset, int K, int I, int H
+    int ct, int t_offset, int K, int H,
+    LaunchSlice&& launch_slice
 ) {
     const size_t full_bytes = static_cast<size_t>(ct) * K * H * sizeof(float);
     int step_h = full_bytes > MOE_GROUPED_DOWN_LIMIT ? MOE_GROUPED_DOWN_SLICE : H;
@@ -1298,14 +1297,31 @@ inline void launch_moe_grouped_down_reduce(
     }
     for (int h0 = 0; h0 < H; h0 += step_h) {
         const int hs = std::min(step_h, H - h0);
-        launch_moe_grouped_down_slice(
-            stream, x_rot_down, sc, down_tab, down_out,
-            max_tiles, I, H, h0 / 128, hs);
+        launch_slice(h0, hs);
         const size_t red_n = static_cast<size_t>(ct) * (hs >> 2);
         moe_grouped_weighted_reduce_kernel<<<(red_n + 255) / 256, 256, 0, stream>>>(
             down_out, topk_w, sublayer_out, ct, t_offset, K, H, h0, hs);
         check_cuda(cudaGetLastError(), "moe_grouped_weighted_reduce_kernel");
     }
+}
+
+inline void launch_moe_grouped_down_reduce(
+    cudaStream_t stream,
+    const fp16* x_rot_down,
+    const MoeGroupedScratch& sc,
+    const ExpertPtrTable& down_tab,
+    float* down_out,
+    const float* topk_w,
+    float* sublayer_out,
+    int max_tiles, int ct, int t_offset, int K, int I, int H
+) {
+    launch_moe_grouped_down_reduce_loop(
+        stream, down_out, topk_w, sublayer_out, ct, t_offset, K, H,
+        [&](int h0, int hs) {
+            launch_moe_grouped_down_slice(
+                stream, x_rot_down, sc, down_tab, down_out,
+                max_tiles, I, H, h0 / 128, hs);
+        });
 }
 
 } // namespace qwen4

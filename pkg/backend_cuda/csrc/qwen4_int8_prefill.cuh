@@ -102,7 +102,7 @@ __global__ void finish(const int* __restrict__ sums, const float* __restrict__ s
 
 inline bool supported(const exl3::Matrix& w, int inputs) {
     return w.rate2 == 10 && w.codebook == 2 && w.parts() == 1 &&
-        ((inputs == 2048 && (w.outputs == 8192 || w.outputs == 4096)) ||
+        ((inputs == 2048 && (w.outputs == 8192 || w.outputs == 4096 || w.outputs == 512)) ||
          (inputs == 4096 && w.outputs == 2048));
 }
 
