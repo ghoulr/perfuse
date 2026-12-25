@@ -162,21 +162,23 @@ __device__ __forceinline__ float reduce(float x) {
     return warp_reduce_sum(x);
 }
 
-// Single-pass register-resident LayerNorm for widths divisible by 8*blockDim.x.
-template<int ITEMS>
-__global__ void layer_norm_vec8(const bf16* __restrict__ x, const bf16* __restrict__ weight,
-                                const bf16* __restrict__ bias, bf16* __restrict__ y, int width) {
-    const auto* xv = reinterpret_cast<const Bf16x8*>(x + size_t(blockIdx.x) * width);
-    const auto* wv = reinterpret_cast<const Bf16x8*>(weight);
-    const auto* bv = reinterpret_cast<const Bf16x8*>(bias);
-    auto* yv = reinterpret_cast<Bf16x8*>(y + size_t(blockIdx.x) * width);
-    float vals[ITEMS][8];
+// Single-pass register-resident LayerNorm for widths divisible by 2*VEC_PAIRS*blockDim.x.
+template<int VEC_PAIRS, int ITEMS>
+__global__ void layer_norm_vec(const bf16* __restrict__ x, const bf16* __restrict__ weight,
+                               const bf16* __restrict__ bias, bf16* __restrict__ y, int width) {
+    struct alignas(VEC_PAIRS * 4) Vec { __nv_bfloat162 v[VEC_PAIRS]; };
+    constexpr int ELEMS = VEC_PAIRS * 2;
+    const auto* xv = reinterpret_cast<const Vec*>(x + size_t(blockIdx.x) * width);
+    const auto* wv = reinterpret_cast<const Vec*>(weight);
+    const auto* bv = reinterpret_cast<const Vec*>(bias);
+    auto* yv = reinterpret_cast<Vec*>(y + size_t(blockIdx.x) * width);
+    float vals[ITEMS][ELEMS];
     float sum = 0.f;
     #pragma unroll
     for (int it = 0; it < ITEMS; ++it) {
-        Bf16x8 v = xv[it * blockDim.x + threadIdx.x];
+        Vec v = xv[it * blockDim.x + threadIdx.x];
         #pragma unroll
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < VEC_PAIRS; ++k) {
             float2 f = __bfloat1622float2(v.v[k]);
             vals[it][k * 2]     = f.x;
             vals[it][k * 2 + 1] = f.y;
@@ -188,7 +190,7 @@ __global__ void layer_norm_vec8(const bf16* __restrict__ x, const bf16* __restri
     #pragma unroll
     for (int it = 0; it < ITEMS; ++it) {
         #pragma unroll
-        for (int k = 0; k < 8; ++k) {
+        for (int k = 0; k < ELEMS; ++k) {
             float d = vals[it][k] - mean;
             vals[it][k] = d;
             var += d * d;
@@ -198,9 +200,9 @@ __global__ void layer_norm_vec8(const bf16* __restrict__ x, const bf16* __restri
     #pragma unroll
     for (int it = 0; it < ITEMS; ++it) {
         int idx = it * blockDim.x + threadIdx.x;
-        Bf16x8 w = wv[idx], b = bv[idx], out;
+        Vec w = wv[idx], b = bv[idx], out;
         #pragma unroll
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < VEC_PAIRS; ++k) {
             float2 wf = __bfloat1622float2(w.v[k]);
             float2 bf = __bfloat1622float2(b.v[k]);
             float o0 = vals[it][k * 2]     * inv * wf.x + bf.x;
@@ -259,31 +261,18 @@ __global__ void axial_rope(bf16* __restrict__ qkv, int cols, int hidden) {
         sincosf(angle, &sh_s[j], &sh_c[j]);
     }
     __syncthreads();
-    if constexpr (D == 64) {
-        auto* row2 = reinterpret_cast<__nv_bfloat162*>(qkv + size_t(blockIdx.x) * 3 * hidden);
-        const int pairs = hidden >> 1;
-        for (int i = threadIdx.x; i < pairs; i += blockDim.x) {
-            int j = (i & 15) << 1;
-            int k = (i >> 4) * 32 + (i & 15);
-            float2 a = __bfloat1622float2(row2[k]);
-            float2 b = __bfloat1622float2(row2[k + 16]);
-            float s0 = sh_s[j], c0 = sh_c[j], s1 = sh_s[j + 1], c1 = sh_c[j + 1];
-            row2[k]      = __floats2bfloat162_rn(a.x * c0 - b.x * s0, a.y * c1 - b.y * s1);
-            row2[k + 16] = __floats2bfloat162_rn(a.x * s0 + b.x * c0, a.y * s1 + b.y * c1);
-        }
-    } else {
-        bf16* row = qkv + size_t(blockIdx.x) * 3 * hidden;
-        // Total rotary pairs across Q and K equals 2 * num_heads * HALF == hidden.
-        for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
-            int head = i / HALF;
-            int j = i % HALF;
-            int k = head * D + j;
-            float a = __bfloat162float(row[k]);
-            float b = __bfloat162float(row[k + HALF]);
-            float s = sh_s[j], c = sh_c[j];
-            row[k]        = __float2bfloat16(a * c - b * s);
-            row[k + HALF] = __float2bfloat16(a * s + b * c);
-        }
+    auto* row2 = reinterpret_cast<__nv_bfloat162*>(qkv + size_t(blockIdx.x) * 3 * hidden);
+    const int pairs = hidden >> 1;
+    for (int i = threadIdx.x; i < pairs; i += blockDim.x) {
+        int head = i / QUARTER;
+        int p = i - head * QUARTER;
+        int j = p << 1;
+        int k = head * HALF + p;
+        float2 a = __bfloat1622float2(row2[k]);
+        float2 b = __bfloat1622float2(row2[k + QUARTER]);
+        float s0 = sh_s[j], c0 = sh_c[j], s1 = sh_s[j + 1], c1 = sh_c[j + 1];
+        row2[k]           = __floats2bfloat162_rn(a.x * c0 - b.x * s0, a.y * c1 - b.y * s1);
+        row2[k + QUARTER] = __floats2bfloat162_rn(a.x * s0 + b.x * c0, a.y * s1 + b.y * c1);
     }
 }
 
@@ -300,6 +289,18 @@ __device__ __forceinline__ void cp_async_16(void* dst_smem, const void* src_gmem
     }
 }
 
+__device__ __forceinline__ void ldmatrix_x2(uint32_t& r0, uint32_t& r1, const void* ptr) {
+    uint32_t addr = smem_addr(ptr);
+    asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0, %1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1) : "r"(addr));
+}
+
+__device__ __forceinline__ void ldmatrix_x2_trans(uint32_t& r0, uint32_t& r1, const void* ptr) {
+    uint32_t addr = smem_addr(ptr);
+    asm volatile("ldmatrix.sync.aligned.x2.trans.m8n8.shared.b16 {%0, %1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1) : "r"(addr));
+}
+
 // 4-warp shared-memory FlashAttention for dense unmasked vision attention (head_dim=64 or 72).
 // Overlaps cp.async K/V global loads with m16n8k16 tensor-core MMA and online softmax.
 template<int D>
@@ -311,8 +312,9 @@ __global__ void attention(const bf16* __restrict__ qkv, bf16* __restrict__ out, 
     constexpr int K_SUBS = BN / 16;
     constexpr int DP = (D + 15) & ~15;
     constexpr int D_SUBS = DP / 16;
-    constexpr int VECS = DP / 8;
-    constexpr int STRIDE = DP + 8; // 16B aligned, bank-conflict-free for ldmatrix
+    constexpr int D_FULL = D / 16;
+    constexpr int VECS = D / 8;
+    constexpr int STRIDE = 72; // 144B (36 banks): 16B aligned and bank-conflict-free for D=64 and D=72
     constexpr int THREADS = WARPS * 32;
 
     const int head = blockIdx.y;
@@ -338,20 +340,28 @@ __global__ void attention(const bf16* __restrict__ qkv, bf16* __restrict__ out, 
         int qr = min(n - 1, q_base + row + 8 * r);
         const auto* xp = reinterpret_cast<const uint32_t*>(Q_head + size_t(qr) * q_stride + col);
         #pragma unroll
-        for (int j = 0; j < VECS; ++j) {
-            q[j >> 1][r + 2 * (j & 1)] = (j < D / 8) ? xp[j * 4] : 0u;
+        for (int j = 0; j < DP / 8; ++j) {
+            q[j >> 1][r + 2 * (j & 1)] = (j < VECS) ? xp[j * 4] : 0u;
         }
     }
 
-    auto load_tile = [&](bf16 (*smem)[STRIDE], const bf16* base_ptr, int tile_start) {
+    auto load_tile = [&](bf16 (*smem)[STRIDE], const bf16* base_ptr, int tile_start, bool masked) {
         constexpr int TOTAL_VEC = BN * VECS;
-        #pragma unroll
-        for (int idx = tid; idx < TOTAL_VEC; idx += THREADS) {
-            int r = idx / VECS;
-            int c = (idx % VECS) * 8;
-            int gr = tile_start + r;
-            bool valid = (gr < n) && (c < D);
-            cp_async_16(&smem[r][c], base_ptr + size_t(min(gr, n - 1)) * q_stride + min(c, D - 8), valid);
+        if (!masked) {
+            #pragma unroll
+            for (int idx = tid; idx < TOTAL_VEC; idx += THREADS) {
+                int r = idx / VECS;
+                int c = (idx % VECS) * 8;
+                cp_async_16(&smem[r][c], base_ptr + size_t(tile_start + r) * q_stride + c, true);
+            }
+        } else {
+            #pragma unroll
+            for (int idx = tid; idx < TOTAL_VEC; idx += THREADS) {
+                int r = idx / VECS;
+                int c = (idx % VECS) * 8;
+                int gr = tile_start + r;
+                cp_async_16(&smem[r][c], base_ptr + size_t(min(gr, n - 1)) * q_stride + c, gr < n);
+            }
         }
         attention::cp_async_commit();
     };
@@ -359,49 +369,66 @@ __global__ void attention(const bf16* __restrict__ qkv, bf16* __restrict__ out, 
     attention::OnlineSoftmax<bf16, D> state;
 
     const int num_tiles = (n + BN - 1) / BN;
-    load_tile(smem_k, K_head, 0);
+    const bool has_tail = (n % BN) != 0;
+    load_tile(smem_k, K_head, 0, num_tiles == 1 && has_tail);
     attention::wait_for_tile();
 
     for (int tile = 0; tile < num_tiles; ++tile) {
         const int tile_start = tile * BN;
-        load_tile(smem_v, V_head, tile_start);
+        const bool last_tile = (tile + 1 == num_tiles);
+        load_tile(smem_v, V_head, tile_start, last_tile && has_tail);
 
         float scores[K_SUBS * 2][4] = {};
         #pragma unroll
         for (int ks = 0; ks < K_SUBS; ++ks) {
             const int kr_off = ks * 16 + ((lane >> 4) * 8) + (lane & 7);
             #pragma unroll
-            for (int d = 0; d < D_SUBS; ++d) {
+            for (int d = 0; d < D_FULL; ++d) {
                 const int kc_off = d * 16 + (((lane >> 3) & 1) * 8);
                 uint32_t k0, k1, k2, k3;
                 attention::ldmatrix_x4(k0, k1, k2, k3, &smem_k[kr_off][kc_off]);
                 mma_m16n8k16<bf16>(scores[ks * 2],     q[d], k0, k1);
                 mma_m16n8k16<bf16>(scores[ks * 2 + 1], q[d], k2, k3);
             }
+            if constexpr (D % 16 != 0) {
+                uint32_t k0, k2;
+                ldmatrix_x2(k0, k2, &smem_k[ks * 16 + (lane & 15)][D_FULL * 16]);
+                mma_m16n8k16<bf16>(scores[ks * 2],     q[D_FULL], k0, 0u);
+                mma_m16n8k16<bf16>(scores[ks * 2 + 1], q[D_FULL], k2, 0u);
+            }
         }
 
         uint32_t p[K_SUBS][4];
-        state.update(scores, p, [&](int, int key) { return tile_start + key < n; });
+        if (!last_tile) {
+            state.update(scores, p, [](int, int) { return true; });
+        } else {
+            state.update(scores, p, [&](int, int key) { return tile_start + key < n; });
+        }
         attention::wait_for_tile();
 
-        if (tile + 1 < num_tiles) {
-            load_tile(smem_k, K_head, (tile + 1) * BN);
+        if (!last_tile) {
+            load_tile(smem_k, K_head, (tile + 1) * BN, (tile + 2 == num_tiles) && has_tail);
         }
 
         #pragma unroll
         for (int ks = 0; ks < K_SUBS; ++ks) {
             const int vr_off = ks * 16 + (lane & 15);
             #pragma unroll
-            for (int d = 0; d < D_SUBS; ++d) {
+            for (int d = 0; d < D_FULL; ++d) {
                 const int vc_off = d * 16 + ((lane >> 4) * 8);
                 uint32_t v0, v1, v2, v3;
                 attention::ldmatrix_x4_trans(v0, v1, v2, v3, &smem_v[vr_off][vc_off]);
                 mma_m16n8k16<bf16>(state.acc[d * 2],     p[ks], v0, v1);
                 mma_m16n8k16<bf16>(state.acc[d * 2 + 1], p[ks], v2, v3);
             }
+            if constexpr (D % 16 != 0) {
+                uint32_t v0, v1;
+                ldmatrix_x2_trans(v0, v1, &smem_v[vr_off][D_FULL * 16]);
+                mma_m16n8k16<bf16>(state.acc[D_FULL * 2], p[ks], v0, v1);
+            }
         }
 
-        if (tile + 1 < num_tiles) attention::wait_for_tile();
+        if (!last_tile) attention::wait_for_tile();
     }
     state.store(O_head, q_base, n, hidden);
 }
@@ -467,6 +494,7 @@ struct Encoder {
     GemmCache plans;
     std::unique_ptr<Scratch> storage;
     int high_water = 0;
+    size_t attn_headroom_smem = 0;
     std::unordered_map<uint64_t, GraphEntry> graphs;
 
     ~Encoder() {
@@ -555,6 +583,76 @@ struct Encoder {
         if (max_staged_bytes > 0) {
             staging.ensure(max_staged_bytes);
         }
+        // Materialize lazily loaded vision kernels at load time; first-launch
+        // function loading in the shared CUDA library otherwise serializes
+        // higher-priority ASR and text streams behind a cold image.
+        auto prepare = [](const void* fn) {
+            cudaFuncAttributes attrs{};
+            check_cuda(cudaFuncGetAttributes(&attrs, fn), "prepare vision kernel");
+            return attrs;
+        };
+        prepare(reinterpret_cast<const void*>(patchify));
+        prepare(reinterpret_cast<const void*>(add_position));
+        prepare(reinterpret_cast<const void*>(layer_norm));
+        if (hidden == 1024) {
+            prepare(reinterpret_cast<const void*>(layer_norm_vec<4, 1>));
+            if (planes > 1) prepare(reinterpret_cast<const void*>(layer_norm_vec<4, 2>));
+        } else if (hidden == 1152) {
+            prepare(reinterpret_cast<const void*>(layer_norm_vec<2, 3>));
+        } else if (hidden == 4096) {
+            prepare(reinterpret_cast<const void*>(layer_norm_vec<4, 2>));
+        }
+        prepare(reinterpret_cast<const void*>(gelu_exact_inplace));
+        const void* attn_fn = nullptr;
+        if (head_dim == 72) {
+            prepare(reinterpret_cast<const void*>(axial_rope<72>));
+            attn_fn = reinterpret_cast<const void*>(attention<72>);
+        } else {
+            prepare(reinterpret_cast<const void*>(axial_rope<64>));
+            attn_fn = reinterpret_cast<const void*>(attention<64>);
+        }
+        const auto attn_attrs = prepare(attn_fn);
+        if (model.qwen4) {
+            prepare(reinterpret_cast<const void*>(inject_streams));
+        } else if (model.use_exl3) {
+            prepare(reinterpret_cast<const void*>(inject<float>));
+        } else {
+            prepare(reinterpret_cast<const void*>(inject<bf16>));
+        }
+        // Best-effort SM occupancy headroom during large vision attention so
+        // higher-priority ASR and text kernels are more likely to co-schedule
+        // instead of waiting for full-occupancy attention waves to retire.
+        attn_headroom_smem = compute_attn_headroom(attn_fn, attn_attrs.sharedSizeBytes);
+        // Prime cuBLASLt's BF16 execution path with the tiny m=4 plan created
+        // above to avoid first-use initialization overhead during a cold image.
+        {
+            DeviceBuf warm_in, warm_out;
+            warm_in.ensure(size_t(4) * patch.in * sizeof(bf16));
+            warm_out.ensure(size_t(4) * patch.out * sizeof(bf16));
+            check_cuda(cudaMemsetAsync(warm_in.ptr, 0, warm_in.bytes, stream), "zero vision warmup");
+            linear(patch, 4, warm_in.as<bf16>(), warm_out.as<bf16>());
+            check_cuda(cudaStreamSynchronize(stream), "warmup vision cuBLASLt");
+        }
+    }
+
+    static size_t compute_attn_headroom(const void* fn, size_t static_smem) {
+        int dev = 0, smem_per_sm = 0, max_smem_block = 0;
+        check_cuda(cudaGetDevice(&dev), "query CUDA device");
+        check_cuda(cudaDeviceGetAttribute(&smem_per_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev),
+                   "query SM shared memory");
+        check_cuda(cudaDeviceGetAttribute(&max_smem_block, cudaDevAttrMaxSharedMemoryPerBlock, dev),
+                   "query block shared memory");
+        int base_blocks = 0;
+        check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&base_blocks, fn, 128, 0),
+                   "query vision attention occupancy");
+        if (base_blocks < 4) return 0;
+        const size_t target_total = ((size_t(smem_per_sm) / size_t(base_blocks)) + 1024u) & ~size_t(255u);
+        if (target_total <= static_smem || target_total > size_t(max_smem_block)) return 0;
+        const size_t dyn = target_total - static_smem;
+        int capped = 0;
+        check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&capped, fn, 128, dyn),
+                   "query capped vision attention occupancy");
+        return (capped >= 2 && capped < base_blocks) ? dyn : 0;
     }
 
     // The oldest decoder is always first to become reusable on this stream.
@@ -608,9 +706,11 @@ struct Encoder {
 
     void norm(const Affine& op, int n, const bf16* in, bf16* out) {
         if (op.out == 1024) {
-            layer_norm_vec8<1><<<n, 128, 0, stream>>>(in, op.weight.as<bf16>(), op.bias.as<bf16>(), out, 1024);
+            layer_norm_vec<4, 1><<<n, 128, 0, stream>>>(in, op.weight.as<bf16>(), op.bias.as<bf16>(), out, 1024);
+        } else if (op.out == 1152) {
+            layer_norm_vec<2, 3><<<n, 96, 0, stream>>>(in, op.weight.as<bf16>(), op.bias.as<bf16>(), out, 1152);
         } else if (op.out == 4096) {
-            layer_norm_vec8<2><<<n, 256, 0, stream>>>(in, op.weight.as<bf16>(), op.bias.as<bf16>(), out, 4096);
+            layer_norm_vec<4, 2><<<n, 256, 0, stream>>>(in, op.weight.as<bf16>(), op.bias.as<bf16>(), out, 4096);
         } else {
             layer_norm<<<n, 256, 0, stream>>>(in, op.weight.as<bf16>(), op.bias.as<bf16>(), out, op.out);
         }
@@ -658,12 +758,13 @@ struct Encoder {
             const auto& b = blocks[i];
             norm(b.norm1, n, x, y);
             linear(b.qkv, n, y, a);
+            const size_t attn_smem = n > 4096 ? attn_headroom_smem : 0;
             if (head_dim == 72) {
                 axial_rope<72><<<n, 256, 0, stream>>>(a, cols, hidden);
-                attention<72><<<dim3((n + 63)/64, cfg.num_heads), 128, 0, stream>>>(a, y, n, hidden);
+                attention<72><<<dim3((n + 63)/64, cfg.num_heads), 128, attn_smem, stream>>>(a, y, n, hidden);
             } else {
                 axial_rope<64><<<n, 256, 0, stream>>>(a, cols, hidden);
-                attention<64><<<dim3((n + 63)/64, cfg.num_heads), 128, 0, stream>>>(a, y, n, hidden);
+                attention<64><<<dim3((n + 63)/64, cfg.num_heads), 128, attn_smem, stream>>>(a, y, n, hidden);
             }
             linear(b.proj, n, y, x, Activation::None, true);
             norm(b.norm2, n, x, y);
