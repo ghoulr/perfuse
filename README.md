@@ -22,7 +22,7 @@ export LD_LIBRARY_PATH="$PWD/pkg/backend_cuda/csrc/build${LD_LIBRARY_PATH:+:$LD_
 
 ## 运行
 
-将 `MODEL` 设为完整的本地模型快照目录，包括独立的 Engram 数据。单路性能测试使用 `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-3.0bpw`，保留全部主干专家在 GPU 上。使用 `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB` 时可按显存预算卸载。两者均使用量化 Engram，主模型专家的量化精度不同。以下两条命令依次运行。
+将 `MODEL` 设为完整的本地模型快照目录，包括独立的 Engram 数据。当前以 `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-3.0bpw`（零卸载，`--offload-mib 0`）作为主力开发与验收配置，全部主干专家驻留 GPU，量化 Engram 按设计独立映射。以下两条命令依次运行。
 
 ```sh
 build/perfuse-cli --model "$MODEL" --prompt "法国的首都是哪里？" --max-tokens 32
@@ -53,18 +53,6 @@ build/perfuse-server --model "$MODEL" --mode solo --port 8000 \
 转换使用已有的 GPU 暂存区。加载时为符合条件的专家额外保存输入缩放向量的均方根，模型权重、解码、MTP 验收及 KV 格式不变。
 
 把上面的 `--max-seq-len` 改为 `262144` 即可尝试 256K 共享池。[双模型同驻实测](benchmarks/README.md#双模型同驻)在 RTX 4090 上模拟已有占用 2,305 MiB，零卸载完成了长文取回、4K 原图读取和重叠转写，整卡采样峰值约 **24,006 MiB**。驱动也会预留显存，余量很小。建议先看加载日志中的 `free_mib`，再用实际长文和大图核对峰值。显存紧张时先缩短上下文或设置 `--image-max-pixels 2097152`。
-
-**24GB 版只验证原 `qwen4.service` 的使用场景**。将 `MODEL` 换成 24GB 版快照，使用下列配置。示例沿用原模型 ID 和端口，验证时只用临时端口。已有服务占用端口时请另选端口。
-
-```sh
-build/perfuse-server --model "$MODEL" --model-id qwen4-35b-a3b \
-  --host 127.0.0.1 --port 38082 --mode solo --max-num-seqs 2 \
-  --asr-model "$ASR_MODEL" --vision --image-max-pixels 0 \
-  --max-seq-len 262144 --kv-cache-dtype int4 --max-batched-tokens 2048 \
-  --draft-model mtp --temperature 0 --record-draft-stats --offload-mib 4352
-```
-
-这里按净节省的 MiB 设置卸载量。输入词嵌入、部分视觉投影和部分专家使用页锁定主机内存，计算留在 GPU。动态 MTP 按近期验收结果调节，最多 7 个候选。旧服务的 8 个候选、0.4 置信阈值、`moe_cpu_split=128`、21.5 GiB 自动布局和 64 项图像缓存没有逐项等价的开关。
 
 ### 调度模式
 
@@ -148,17 +136,9 @@ build/perfuse-server --model "$MODEL" --mode solo --kv-cache-dtype int4 \
 
 可用 `cmake --build pkg/backend_cuda/csrc/build --target check_qwen4_kv` 构建数值测试，再运行 `pkg/backend_cuda/csrc/build/test_cuda_qwen4_kv`。测试涵盖量化、MTP 回填、分页注意力和 256K 末端的 CUDA Graph 重放。
 
-### 35B 权重卸载
+### 35B 权重卸载（实验性，后续单列专项优化）
 
-`--offload-mib` 给出希望节省的权重显存（MiB），默认 `0`。CLI 和服务端按以下顺序卸载，实际节省量取决于完整层和专家的大小。计算始终在 GPU 上执行。量化 Engram 使用独立的主机文件映射，和这个开关无关。
-
-1. `--offload-mib 970` 把 35B 的整个输入词嵌入放到页锁定主机内存。GPU 通过 PCIe 直接读取需要的行。非零目标必须至少容纳这张表。
-2. 启用视觉且目标更高时，先将末尾若干个视觉层的大投影权重放在主机。仅在编码图片时，通过媒体流分次上传到复用的暂存区。以这份模型为例，目标 `1728` 会卸载 27 层，计入约 9.5 MiB 暂存区后共节省约 1,745 MiB。代价是每张图多传约 784 MiB。
-3. 未启用视觉或上述两步仍不够时，按完整 MoE 专家卸载压缩权重。此时 Blood 才扫描分片头部和主干路由权重。每层优先卸载路由权重行的绝对值之和（L1 范数）较小的专家，各层轮流分配。这个值只能估计专家的访问频率。分配在加载时确定，命中已卸载专家时仍有 PCIe 开销。
-
-对于 24GB 版 256K、卸载 4,352 MiB 的配置，长预填会将一层的主机专家权重连续上传到 GPU，在当前层计算时预取下一层。只有当最大批量可达 1,024 个 token、卸载量足够覆盖各层且能满足净节省目标时，才分配双缓冲区。短批次、逐 token 解码和草稿验证直接按需读取页锁定权重。将 `--max-batched-tokens` 设为 512 可避免专家暂存开销，长文首次预填会更慢。
-
-CLI 和服务端在模型加载完成后将 CUDA 报告的整卡可用显存 `free_mib` 和总显存 `total_mib` 写到标准错误。驱动预留会使这里的总量小于 `nvidia-smi` 显示的物理容量。启用卸载时，日志还会列出输入词嵌入、视觉层和专家的卸载量。看 `experts` 就能确认有多少个主模型专家放在主机上。`staging_mib` 包含视觉暂存区、专家双缓冲区和附加的专家指针表。`saved_mib` 按实际卸载的权重字节数扣除上述暂存开销后计算，各项分别向下取整到 MiB。加载后的剩余显存还要留给预填、CUDA Graph、图片处理和其他应用，运行时可能继续下降。
+当前主力验收固定使用 3.0 bpw 零卸载（`--offload-mib 0`）。`--offload-mib` 仍保留作为实验性显存节省选项，按输入词嵌入 → 视觉层 → MoE 专家顺序卸载至页锁定主机内存，计算留在 GPU。量化 Engram 使用独立的主机文件映射，与该开关无关。CLI 和服务端在模型加载完成后会将 CUDA 报告的可用/总显存（`free_mib` / `total_mib`）写到标准错误。
 
 ### JPEG 输入
 
