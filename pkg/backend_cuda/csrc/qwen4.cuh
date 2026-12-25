@@ -2362,9 +2362,32 @@ __device__ __forceinline__ float moe_dot_vec8(uint4 xv, uint4 wv) {
     return acc;
 }
 
+__device__ __forceinline__ uint64_t moe_topk_key(float v, int idx) {
+    // Map NaN -> -INF and -0.0f -> +0.0f so unsigned 64-bit comparison matches
+    // (val > bv || (val == bv && idx < bi)) bitwise for all IEEE-754 floats.
+    float c = isnan(v) ? -INFINITY : (v + 0.0f);
+    uint32_t u = __float_as_uint(c);
+    uint32_t ordered = (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+    uint32_t inv_idx = 0xffffffffu - static_cast<uint32_t>(idx);
+    return (static_cast<uint64_t>(ordered) << 32) | inv_idx;
+}
+
+__device__ __forceinline__ uint64_t moe_bitonic_cas(uint64_t val, int stride, bool keep_max) {
+    uint64_t other = __shfl_xor_sync(0xffffffff, val, stride);
+    return keep_max ? max(val, other) : min(val, other);
+}
+
+__device__ __forceinline__ uint64_t moe_bitonic_sort8_desc(uint64_t k, int lane) {
+    k = moe_bitonic_cas(k, 4, (lane & 4) == 0);
+    k = moe_bitonic_cas(k, 2, (lane & 2) == 0);
+    k = moe_bitonic_cas(k, 1, (lane & 1) == 0);
+    return k;
+}
+
 // Computes FP32 router logits [T, E] with 1 CTA (4 warps) per (expert, token_tile).
 // Uses 128-bit coalesced vector loads across H and reuses loaded gate_w across MT tokens.
-template<int MT>
+// EXACT_H2048 specializes exact T == MT and H == 2048 (blockIdx.y == 0) with identical FP order.
+template<int MT, bool EXACT_H2048 = false>
 __global__ void moe_router_logits_kernel(
     const fp16* __restrict__ x,      // [T, H]
     const fp16* __restrict__ gate_w, // [E, H]
@@ -2374,12 +2397,47 @@ __global__ void moe_router_logits_kernel(
     constexpr int BLOCK = 128;
     constexpr int NUM_WARPS = BLOCK / 32;
     const int e = blockIdx.x;
-    const int t0 = blockIdx.y * MT;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int wid = tid >> 5;
 
     const fp16* wr = gate_w + static_cast<size_t>(e) * H;
+    __shared__ float smem[MT][NUM_WARPS];
+
+    if constexpr (EXACT_H2048) {
+        const uint4* wr4 = reinterpret_cast<const uint4*>(wr);
+        const uint4 w0 = __ldcs(wr4 + tid);
+        const uint4 w1 = __ldcs(wr4 + tid + BLOCK);
+        float acc[MT];
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const uint4* xr4 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * 2048);
+            acc[m] = 0.0f;
+            acc[m] += moe_dot_vec8(xr4[tid], w0);
+        }
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const uint4* xr4 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * 2048);
+            acc[m] += moe_dot_vec8(xr4[tid + BLOCK], w1);
+        }
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            float s = warp_reduce_sum(acc[m]);
+            if (lane == 0) smem[m][wid] = s;
+        }
+        __syncthreads();
+        if (wid == 0 && lane < MT) {
+            // Matches warp_reduce_sum((lane < 4) ? smem[m][lane] : 0.0f) bitwise.
+            float s0 = smem[lane][0] + 0.0f;
+            float s1 = smem[lane][1] + 0.0f;
+            float s2 = smem[lane][2] + 0.0f;
+            float s3 = smem[lane][3] + 0.0f;
+            logits[static_cast<size_t>(lane) * E + e] = (s0 + s2) + (s1 + s3);
+        }
+        return;
+    }
+
+    const int t0 = blockIdx.y * MT;
     float acc[MT];
     #pragma unroll
     for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
@@ -2411,7 +2469,6 @@ __global__ void moe_router_logits_kernel(
         }
     }
 
-    __shared__ float smem[MT][NUM_WARPS];
     #pragma unroll
     for (int m = 0; m < MT; ++m) {
         float s = warp_reduce_sum(acc[m]);
@@ -2433,6 +2490,8 @@ __global__ void moe_router_logits_kernel(
 
 // Single-barrier warp-parallel Top-K selection and softmax normalization over router logits [T, E].
 // Supports E <= 512, K <= 16 with deterministic smaller-index tie-breaking.
+// FAST_E256_K8 uses a branchless 64-bit bitonic Top-8 merge when E <= 256 and K <= 8.
+template<bool FAST_E256_K8 = false>
 __global__ void moe_router_topk_softmax_kernel(
     const float* __restrict__ logits, // [T, E]
     int32_t* __restrict__ topk_idx,   // [T, K]
@@ -2444,6 +2503,55 @@ __global__ void moe_router_topk_softmax_kernel(
     const int lane = tid & 31;
     const int wid = tid >> 5;
     const float* row = logits + static_cast<size_t>(t) * E;
+
+    if constexpr (FAST_E256_K8) {
+        float v = (tid < E) ? row[tid] : -INFINITY;
+        int idx = (tid < E) ? tid : INT_MAX;
+        uint64_t k = moe_topk_key(v, idx);
+
+        // Full 32-lane warp bitonic sort descending (lane 0..7 holds warp top-8).
+        #pragma unroll
+        for (int size = 2; size <= 32; size <<= 1) {
+            bool asc = (size < 32) && ((lane & size) != 0);
+            #pragma unroll
+            for (int stride = size >> 1; stride >= 1; stride >>= 1) {
+                bool lo = ((lane & stride) == 0);
+                k = moe_bitonic_cas(k, stride, lo != asc);
+            }
+        }
+
+        __shared__ uint64_t sh_key[64];
+        if (lane < 8) sh_key[wid * 8 + lane] = k;
+        __syncthreads();
+
+        if (wid == 0) {
+            // Merge 8 sorted descending runs of 8 -> 4 -> 2 -> 1 bitonic top-8.
+            const int g = lane >> 3;
+            const int i = lane & 7;
+            uint64_t a = sh_key[g * 8 + i];
+            uint64_t b = sh_key[(g + 4) * 8 + (7 - i)];
+            k = moe_bitonic_sort8_desc(max(a, b), lane);
+            k = moe_bitonic_sort8_desc(max(k, __shfl_xor_sync(0xffffffff, k, 15)), lane);
+            k = moe_bitonic_sort8_desc(max(k, __shfl_xor_sync(0xffffffff, k, 23)), lane);
+
+            uint32_t ordered = static_cast<uint32_t>(k >> 32);
+            uint32_t u = (ordered & 0x80000000u) ? (ordered ^ 0x80000000u) : ~ordered;
+            float my_val = __uint_as_float(u);
+            int my_idx = static_cast<int>(0xffffffffu - static_cast<uint32_t>(k));
+            float max_v = __shfl_sync(0xffffffff, my_val, 0);
+            float diff = (my_val == max_v) ? 0.0f : (my_val - max_v);
+            float w = (lane < K) ? expf(diff) : 0.0f;
+            float sum = w;
+            sum += __shfl_xor_sync(0xffffffff, sum, 4);
+            sum += __shfl_xor_sync(0xffffffff, sum, 2);
+            sum += __shfl_xor_sync(0xffffffff, sum, 1);
+            if (lane < K) {
+                topk_idx[static_cast<size_t>(t) * K + lane] = my_idx;
+                topk_w[static_cast<size_t>(t) * K + lane] = w / (sum + 1e-20f);
+            }
+        }
+        return;
+    }
 
     auto load_logit = [&](int e) -> float {
         if (e >= E) return -INFINITY;
@@ -2694,6 +2802,9 @@ __global__ void silu_mul_2buf_fp16_kernel(
 }
 
 // out[t, d] += sigmoid(dot(x[t], gate_w)) * sh_out[t, d]
+// FAST_H2048 specializes aligned H == 2048 (blockDim == 256) with single-barrier
+// reduction and overlapped float4 output update while preserving exact FP order.
+template<bool FAST_H2048 = false>
 __global__ void moe_add_shared_gate_kernel(
     const fp16* __restrict__ x,      // [T, H]
     const fp16* __restrict__ gate_w, // [H]
@@ -2701,16 +2812,57 @@ __global__ void moe_add_shared_gate_kernel(
     float* __restrict__ out,         // [T, H]
     int H
 ) {
-    int t = blockIdx.x;
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
     const fp16* xr = x + static_cast<size_t>(t) * H;
+    const size_t base = static_cast<size_t>(t) * H;
+
+    if constexpr (FAST_H2048) {
+        fp16 wv[8], xv[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            wv[k] = __ldg(gate_w + tid + k * 256);
+        }
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            xv[k] = xr[tid + k * 256];
+        }
+        const float4* sh4 = reinterpret_cast<const float4*>(sh_out + base);
+        float4* out4 = reinterpret_cast<float4*>(out + base);
+        float4 sv0 = sh4[tid], sv1 = sh4[tid + 256];
+        float4 ov0 = out4[tid], ov1 = out4[tid + 256];
+
+        float dot = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            dot += __half2float(xv[k]) * __half2float(wv[k]);
+        }
+        dot = warp_reduce_sum(dot);
+        __shared__ float sums[8];
+        if (lane == 0) sums[wid] = dot;
+        __syncthreads();
+
+        // Matches warp_reduce_sum(lane < 8 ? sums[lane] : 0.0f) bitwise without a 2nd barrier.
+        float s0 = sums[0] + 0.0f, s1 = sums[1] + 0.0f, s2 = sums[2] + 0.0f, s3 = sums[3] + 0.0f;
+        float s4 = sums[4] + 0.0f, s5 = sums[5] + 0.0f, s6 = sums[6] + 0.0f, s7 = sums[7] + 0.0f;
+        float tot = ((s0 + s4) + (s2 + s6)) + ((s1 + s5) + (s3 + s7));
+        float g = 1.0f / (1.0f + expf(-tot));
+
+        ov0.x += g * sv0.x; ov0.y += g * sv0.y; ov0.z += g * sv0.z; ov0.w += g * sv0.w;
+        ov1.x += g * sv1.x; ov1.y += g * sv1.y; ov1.z += g * sv1.z; ov1.w += g * sv1.w;
+        out4[tid] = ov0;
+        out4[tid + 256] = ov1;
+        return;
+    }
+
     float dot = 0.0f;
-    for (int d = threadIdx.x; d < H; d += blockDim.x) {
+    for (int d = tid; d < H; d += blockDim.x) {
         dot += __half2float(xr[d]) * __half2float(gate_w[d]);
     }
     dot = warp_reduce_sum(dot);
     __shared__ float sums[8];
-    int lane = threadIdx.x & 31;
-    int wid = threadIdx.x >> 5;
     if (lane == 0) sums[wid] = dot;
     __syncthreads();
     __shared__ float gate;
@@ -2720,8 +2872,7 @@ __global__ void moe_add_shared_gate_kernel(
     }
     __syncthreads();
     float g = gate;
-    size_t base = static_cast<size_t>(t) * H;
-    for (int d = threadIdx.x; d < H; d += blockDim.x) {
+    for (int d = tid; d < H; d += blockDim.x) {
         out[base + d] += g * sh_out[base + d];
     }
 }
@@ -4029,11 +4180,9 @@ struct Engine {
     template <typename State>
     void run_moe_router(State& st, const fp16* x, const fp16* gate_w,
                         const MoeView& mv, int T, int H, int E, int K, bool verify) {
-        if (T == 1) {
-            moe_router_logits_kernel<1><<<dim3(E, 1), 128, 0, st.stream>>>(
-                x, gate_w, mv.router_logits, T, H, E);
-            check_cuda(cudaGetLastError(), "moe_router_logits_kernel<1>");
-        } else if (!verify && T >= 8 && (H & 7) == 0 && (E & 7) == 0) {
+        const bool exact_h2048 = (H == 2048) &&
+            ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(gate_w)) & 15) == 0;
+        if (!verify && T >= 8 && (H & 7) == 0 && (E & 7) == 0) {
             const auto& plan = dense_plan(st.gemm_cache, st.lt_handle, st.WORKSPACE_BYTES, CUDA_R_16F,
                                           {T, E, H, false, GemmKey::FloatOutput});
             const float alpha = 1.0f;
@@ -4044,14 +4193,41 @@ struct Engine {
                 mv.router_logits, plan.c_desc, mv.router_logits, plan.c_desc,
                 &plan.algo, st.cublas_workspace.ptr, st.WORKSPACE_BYTES, st.stream
             ), "moe router cublasLtMatmul");
+        } else if (exact_h2048 && T >= 1 && T <= 8) {
+            // Keep the T=1 reduction order through the widest MTP verification.
+            auto launch_exact = [&](auto tag) {
+                constexpr int MT = decltype(tag)::value;
+                moe_router_logits_kernel<MT, true><<<dim3(E, 1), 128, 0, st.stream>>>(
+                    x, gate_w, mv.router_logits, T, H, E);
+            };
+            switch (T) {
+                case 1: launch_exact(std::integral_constant<int, 1>{}); break;
+                case 2: launch_exact(std::integral_constant<int, 2>{}); break;
+                case 3: launch_exact(std::integral_constant<int, 3>{}); break;
+                case 4: launch_exact(std::integral_constant<int, 4>{}); break;
+                case 5: launch_exact(std::integral_constant<int, 5>{}); break;
+                case 6: launch_exact(std::integral_constant<int, 6>{}); break;
+                case 7: launch_exact(std::integral_constant<int, 7>{}); break;
+                case 8: launch_exact(std::integral_constant<int, 8>{}); break;
+            }
+            check_cuda(cudaGetLastError(), "moe_router_logits_kernel<exact>");
+        } else if (T == 1) {
+            moe_router_logits_kernel<1><<<dim3(E, 1), 128, 0, st.stream>>>(
+                x, gate_w, mv.router_logits, T, H, E);
+            check_cuda(cudaGetLastError(), "moe_router_logits_kernel<1>");
         } else {
             // Keep the T=1 reduction order through the widest MTP verification.
             moe_router_logits_kernel<8><<<dim3(E, (T + 7) / 8), 128, 0, st.stream>>>(
                 x, gate_w, mv.router_logits, T, H, E);
             check_cuda(cudaGetLastError(), "moe_router_logits_kernel<8>");
         }
-        moe_router_topk_softmax_kernel<<<T, 256, 0, st.stream>>>(
-            mv.router_logits, mv.topk_idx, mv.topk_w, E, K);
+        if (E <= 256 && K <= 8) {
+            moe_router_topk_softmax_kernel<true><<<T, 256, 0, st.stream>>>(
+                mv.router_logits, mv.topk_idx, mv.topk_w, E, K);
+        } else {
+            moe_router_topk_softmax_kernel<false><<<T, 256, 0, st.stream>>>(
+                mv.router_logits, mv.topk_idx, mv.topk_w, E, K);
+        }
         check_cuda(cudaGetLastError(), "moe_router_topk_softmax_kernel");
     }
 
@@ -4522,9 +4698,16 @@ struct Engine {
             mv.sh_gate, mv.sh_up, mv.sh_act, sh_n);
         exl3::project(st.stream, ly.sh_down_proj, T, SH_I, H, mv.sh_act,
                       mv.sh_out, st.exl_scratch, false);
-        moe_add_shared_gate_kernel<<<T, 256, 0, st.stream>>>(
-            sublayer_in.as<fp16>(), ly.shared_gate.as<fp16>(), mv.sh_out,
-            sublayer_out.as<float>(), H);
+        if (H == 2048 &&
+            ((reinterpret_cast<uintptr_t>(mv.sh_out) | reinterpret_cast<uintptr_t>(sublayer_out.as<float>())) & 15) == 0) {
+            moe_add_shared_gate_kernel<true><<<T, 256, 0, st.stream>>>(
+                sublayer_in.as<fp16>(), ly.shared_gate.as<fp16>(), mv.sh_out,
+                sublayer_out.as<float>(), H);
+        } else {
+            moe_add_shared_gate_kernel<false><<<T, 256, 0, st.stream>>>(
+                sublayer_in.as<fp16>(), ly.shared_gate.as<fp16>(), mv.sh_out,
+                sublayer_out.as<float>(), H);
+        }
         check_cuda(cudaGetLastError(), "moe_add_shared_gate_kernel");
 
         if (!defer_apply) {
