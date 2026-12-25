@@ -999,6 +999,8 @@ __global__ void ple_norm_gate_kernel(
 }
 
 // Dilated causal conv1d (k=4, dilation=3, state_len=9) + SiLU + add to streams.
+constexpr int PLE_MAX_HISTORY = 16; // Covers the longest supported convolution history.
+
 template <bool WriteState = true>
 __global__ void ple_dilated_conv_add_kernel(
     float* __restrict__ streams,           // [T, CH]
@@ -1022,14 +1024,22 @@ __global__ void ple_dilated_conv_add_kernel(
     int qs = static_cast<int>(query_starts[s]);
     int qe = static_cast<int>(query_starts[s + 1]);
     int q_len = qe - qs;
+    // Only the first tile reads the previous state. It can commit the next
+    // state while later tiles read all their taps from normed_conv.
+    const int span = max(PLE_MAX_HISTORY, (q_len - 1) / static_cast<int>(gridDim.z) + 1);
+    const int begin = blockIdx.z * span;
+    if (begin >= q_len) return;
+    const int end = min(q_len, begin + span);
     int slot = seq_slots[s];
     bool reset = seq_resets[s] != 0;
     int state_len = (ksize - 1) * dilation; // 9
 
     fp16* st = conv_state + (static_cast<size_t>(slot) * CH + c) * state_len;
-    float old_st[16]; // supports state_len <= 16
-    for (int j = 0; j < state_len; ++j) {
-        old_st[j] = reset ? 0.0f : __half2float(st[j]);
+    float old_st[PLE_MAX_HISTORY];
+    if (begin == 0) {
+        for (int j = 0; j < state_len; ++j) {
+            old_st[j] = reset ? 0.0f : __half2float(st[j]);
+        }
     }
     float w[8];
     for (int k = 0; k < ksize; ++k) {
@@ -1041,7 +1051,7 @@ __global__ void ple_dilated_conv_add_kernel(
         return __half2float(normed_conv[static_cast<size_t>(qs + idx) * CH + c]);
     };
 
-    for (int t = 0; t < q_len; ++t) {
+    for (int t = begin; t < end; ++t) {
         float acc = 0.0f;
         for (int k = 0; k < ksize; ++k) {
             int idx = t - (ksize - 1 - k) * dilation;
@@ -1054,7 +1064,7 @@ __global__ void ple_dilated_conv_add_kernel(
         streams[pos] = __fadd_rn(streams[pos], __fadd_rn(g_elem, conv_out));
     }
 
-    if constexpr (WriteState) {
+    if (WriteState && begin == 0) {
         for (int j = 0; j < state_len; ++j) {
             int idx = q_len - state_len + j;
             st[j] = __float2half(read_val(idx));
@@ -3927,7 +3937,7 @@ struct Engine {
         }
         if (cfg.ple_layer_idx >= 0) {
             if (cfg.ple_conv_kernel_size == 0 || cfg.ple_conv_kernel_size > 8 ||
-                (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size > 16) {
+                (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size > PLE_MAX_HISTORY) {
                 throw std::runtime_error("Qwen4 PLE conv dimensions exceed kernel limits");
             }
         }
@@ -5147,7 +5157,8 @@ struct Engine {
                         meta.starts, seq_slots_dev, seq_resets_dev,
                         HC, H, static_cast<int>(cfg.ple_conv_kernel_size), static_cast<int>(cfg.ngram_size));
                 } else {
-                    ple_dilated_conv_add_kernel<true><<<dim3(num_seqs, (HC_H + 255) / 256), 256, 0, st.stream>>>(
+                    const unsigned tiles = std::min(128u, (max_q_len + PLE_MAX_HISTORY - 1) / PLE_MAX_HISTORY);
+                    ple_dilated_conv_add_kernel<true><<<dim3(num_seqs, (HC_H + 255) / 256, tiles), 256, 0, st.stream>>>(
                         streams_buf.as<float>(), ple.gate_scalar, ple.val, ple_conv_dst,
                         ple_w.conv1d.as<fp16>(), ple_conv_state.as<fp16>(),
                         meta.starts, seq_slots_dev, seq_resets_dev,
