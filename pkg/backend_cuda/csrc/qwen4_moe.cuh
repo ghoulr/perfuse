@@ -621,6 +621,48 @@ __device__ __forceinline__ void moe_grouped_decode_r8_mul1(uint32_t word, int la
                                         word >> 16);
 }
 
+// Bit-identical 3-bit mul1 (rate2 == 6, codebook == 2) fragment decode.
+// Each 16x16 tile is 24 uint32 words; every lane holds its own w_hi = tile[hi_idx]
+// (hardware coalesces the 8 duplicate lane addresses within the same 96B tile)
+// and needs only one warp shuffle to fetch w_lo = tile[(hi_idx + 23) % 24].
+__device__ __forceinline__ int moe_grouped_tr_lane_r6(int lane) {
+    const int r = lane & 3;
+    return 3 * (lane >> 2) + (r < 2 ? r : 2);
+}
+
+__device__ __forceinline__ void moe_grouped_decode_r6_mul1(uint32_t w_hi, int lane, uint32_t (&b)[4]) {
+    const int src_lo = (lane - 1 - ((lane & 3) == 3)) & 31;
+    const uint32_t w_lo = __shfl_sync(0xffffffffu, w_hi, src_lo);
+    const int s3 = ((lane + 1) & 3) * 8;
+    const uint32_t lo32 = __funnelshift_r(w_hi, w_lo, s3);
+    const uint32_t hi32 = w_lo >> s3;
+    const uint32_t p0 = __funnelshift_r(lo32, hi32, 18);
+    b[0] = moe_grouped_decode_mul1_pair((p0 >> 3) & 0xFFFFu, p0 & 0xFFFFu);
+    b[1] = moe_grouped_decode_mul1_pair((lo32 >> 15) & 0xFFFFu, (lo32 >> 12) & 0xFFFFu);
+    b[2] = moe_grouped_decode_mul1_pair((lo32 >> 9) & 0xFFFFu, (lo32 >> 6) & 0xFFFFu);
+    b[3] = moe_grouped_decode_mul1_pair((lo32 >> 3) & 0xFFFFu, lo32 & 0xFFFFu);
+}
+
+template<int Rate>
+__device__ __forceinline__ int moe_grouped_tr_lane(int lane) {
+    if constexpr (Rate == 8) {
+        return lane;
+    } else {
+        static_assert(Rate == 6, "moe_grouped_tr_lane supports Rate 8 or 6");
+        return moe_grouped_tr_lane_r6(lane);
+    }
+}
+
+template<int Rate>
+__device__ __forceinline__ void moe_grouped_decode_mul1(uint32_t word, int lane, uint32_t (&b)[4]) {
+    if constexpr (Rate == 8) {
+        moe_grouped_decode_r8_mul1(word, lane, b);
+    } else {
+        static_assert(Rate == 6, "moe_grouped_decode_mul1 supports Rate 8 or 6");
+        moe_grouped_decode_r6_mul1(word, lane, b);
+    }
+}
+
 // Bit-identical interleaved pair had128 hiding warp-shuffle latency across gate and up.
 __device__ __forceinline__ void moe_grouped_had128_pair(float (&vg)[4], float (&vu)[4], int lane) {
     {
@@ -649,10 +691,10 @@ __device__ __forceinline__ void moe_grouped_had128_pair(float (&vg)[4], float (&
     }
 }
 
-// Specialized 8-warp (4 Gate + 4 Up) fused Gate+Up EXL3 <8, 2> kernel.
+// Specialized 8-warp (4 Gate + 4 Up) fused Gate+Up EXL3 mul1 kernel (Rate 8 or 6).
 // NB_CTA=2 computes 256 output columns per CTA (halving redundant x loads and input Hadamards),
 // uses in-place ring-buffer trellis prefetching, ldmatrix.x4, and hoisted m1 specialization.
-template<int NB_CTA, bool UseCS, bool DblBuf, int MinBlocks>
+template<int NB_CTA, bool UseCS, bool DblBuf, int MinBlocks, int Rate = 8>
 __launch_bounds__(256, MinBlocks)
 __global__ void moe_grouped_gate_up_r8_mul1_kernel(
     const fp16* __restrict__ x,                   // [T, H]
@@ -718,7 +760,7 @@ __global__ void moe_grouped_gate_up_r8_mul1_kernel(
     const fp16* suh_g = suhs_g[e];
     const fp16* suh_u = suhs_u[e];
     const uint32_t* tr = is_up ? trs_u[e] : trs_g[e];
-    constexpr int step = 32; // 4 * 8
+    constexpr int step = 4 * Rate;
     const int cols = I >> 4;
     const int n_block_base = blockIdx.x * NB_CTA;
     const int n_tile_base = n_block_base * 8 + w_local * NT;
@@ -737,7 +779,7 @@ __global__ void moe_grouped_gate_up_r8_mul1_kernel(
         constexpr bool HAS_M1 = decltype(has_m1_tag)::value;
         constexpr int ACTIVE_ROWS = HAS_M1 ? 32 : 16;
         const int k_blocks = H >> 7;
-        const uint32_t* tile_ptr = tr + static_cast<size_t>(n_tile_base) * step + lane;
+        const uint32_t* tile_ptr = tr + static_cast<size_t>(n_tile_base) * step + moe_grouped_tr_lane<Rate>(lane);
 
         auto xform_stage = [&] __attribute__((always_inline)) (int stage, int kb) {
             const int k_base = kb * 128;
@@ -802,7 +844,7 @@ __global__ void moe_grouped_gate_up_r8_mul1_kernel(
                 #pragma unroll
                 for (int n = 0; n < NT; ++n) {
                     uint32_t b[4];
-                    moe_grouped_decode_r8_mul1(w[n], lane, b);
+                    moe_grouped_decode_mul1<Rate>(w[n], lane, b);
                     if (has_next) w[n] = load_w(tile_ptr + n * step);
                     mma_m16n8k16<fp16>(sum[0][n][0], f0, b[0], b[1]);
                     mma_m16n8k16<fp16>(sum[0][n][1], f0, b[2], b[3]);
@@ -895,8 +937,9 @@ __global__ void moe_grouped_gate_up_r8_mul1_kernel(
     }
 }
 
-// Specialized grouped Down EXL3 <8, 2> kernel with double-buffered smem, ldmatrix.x4,
+// Specialized grouped Down EXL3 mul1 kernel (Rate 8 or 6) with double-buffered smem, ldmatrix.x4,
 // streaming trellis loads (keeping down_out resident in L2), ring-buffer prefetch, and H-slicing.
+template<int Rate = 8>
 __launch_bounds__(128, 6)
 __global__ void moe_grouped_down_r8_mul1_kernel(
     const fp16* __restrict__ x_rot_down,          // [cm, I]
@@ -934,7 +977,7 @@ __global__ void moe_grouped_down_r8_mul1_kernel(
     } smem;
 
     const uint32_t* tr_d = trs_d[e];
-    constexpr int step = 32; // 4 * 8
+    constexpr int step = 4 * Rate;
     const int cols = H >> 4;
     const int n_tile_base = n_block * 8 + wid * 2;
     const size_t k_stride = static_cast<size_t>(cols) * step;
@@ -971,7 +1014,7 @@ __global__ void moe_grouped_down_r8_mul1_kernel(
         load_a_stage(0, 0);
         __syncthreads();
 
-        const uint32_t* tile_ptr = tr_d + static_cast<size_t>(n_tile_base) * step + lane;
+        const uint32_t* tile_ptr = tr_d + static_cast<size_t>(n_tile_base) * step + moe_grouped_tr_lane<Rate>(lane);
         uint32_t w0 = moe_grouped_ld_cs_u32(tile_ptr);
         uint32_t w1 = moe_grouped_ld_cs_u32(tile_ptr + step);
 
@@ -991,7 +1034,7 @@ __global__ void moe_grouped_down_r8_mul1_kernel(
                 }
 
                 uint32_t b0[4], b1[4];
-                moe_grouped_decode_r8_mul1(w0, lane, b0);
+                moe_grouped_decode_mul1<Rate>(w0, lane, b0);
                 if (has_next) w0 = moe_grouped_ld_cs_u32(tile_ptr);
                 mma_m16n8k16<fp16>(sum[0][0][0], f0, b0[0], b0[1]);
                 mma_m16n8k16<fp16>(sum[0][0][1], f0, b0[2], b0[3]);
@@ -1000,7 +1043,7 @@ __global__ void moe_grouped_down_r8_mul1_kernel(
                     mma_m16n8k16<fp16>(sum[1][0][1], f1, b0[2], b0[3]);
                 }
 
-                moe_grouped_decode_r8_mul1(w1, lane, b1);
+                moe_grouped_decode_mul1<Rate>(w1, lane, b1);
                 if (has_next) w1 = moe_grouped_ld_cs_u32(tile_ptr + step);
                 mma_m16n8k16<fp16>(sum[0][1][0], f0, b1[0], b1[1]);
                 mma_m16n8k16<fp16>(sum[0][1][1], f0, b1[2], b1[3]);
@@ -1151,6 +1194,40 @@ inline void launch_moe_grouped_gate_up(
         return;
     }
 
+    if (gate_tab.uniform && up_tab.uniform &&
+        gate_tab.uniform_rate2 == 6 && gate_tab.uniform_book == 2 &&
+        up_tab.uniform_rate2 == 6 && up_tab.uniform_book == 2) {
+        auto call_r6 = [&](auto kernel, int nb_cta) {
+            dim3 grid(I / (128 * nb_cta), max_tiles);
+            kernel<<<grid, 256, 0, stream>>>(
+                x, sc.sorted_m.as<int32_t>(), sc.tile_expert.as<int32_t>(),
+                sc.tile_start.as<int32_t>(), sc.tile_count.as<int32_t>(), sc.num_tiles.as<int32_t>(),
+                gate_tab.trellis.as<const uint32_t*>(), gate_tab.suh.as<const fp16*>(),
+                gate_tab.svh.as<const fp16*>(),
+                up_tab.trellis.as<const uint32_t*>(), up_tab.suh.as<const fp16*>(),
+                up_tab.svh.as<const fp16*>(),
+                down_tab.suh.as<const fp16*>(), x_rot_down, H, I, K, t_offset);
+        };
+        const bool can_bn256 = (I % 256 == 0);
+        if (can_bn256 && cm > E * 16) {
+            static const bool carveout_set = []() {
+                check_cuda(
+                    cudaFuncSetAttribute(
+                        moe_grouped_gate_up_r8_mul1_kernel<2, false, true, 2, 6>,
+                        cudaFuncAttributePreferredSharedMemoryCarveout,
+                        cudaSharedmemCarveoutMaxShared),
+                    "set moe_grouped_gate_up_r6_mul1 smem carveout");
+                return true;
+            }();
+            (void)carveout_set;
+            call_r6(moe_grouped_gate_up_r8_mul1_kernel<2, false, true, 2, 6>, 2);
+        } else {
+            call_r6(moe_grouped_gate_up_r8_mul1_kernel<1, true, false, 3, 6>, 1);
+        }
+        check_cuda(cudaGetLastError(), "moe_grouped_gate_up_r6_mul1_kernel");
+        return;
+    }
+
     dim3 grid(I / 128, max_tiles);
     auto call = [&](auto kernel) {
         kernel<<<grid, 128, 0, stream>>>(
@@ -1188,13 +1265,23 @@ inline void launch_moe_grouped_down_slice(
 ) {
     dim3 grid(H_slice / 128, max_tiles);
     if (down_tab.uniform && down_tab.uniform_rate2 == 8 && down_tab.uniform_book == 2) {
-        moe_grouped_down_r8_mul1_kernel<<<grid, 128, 0, stream>>>(
+        moe_grouped_down_r8_mul1_kernel<8><<<grid, 128, 0, stream>>>(
             x_rot_down, sc.sorted_m.as<int32_t>(),
             sc.tile_expert.as<int32_t>(), sc.tile_start.as<int32_t>(),
             sc.tile_count.as<int32_t>(), sc.num_tiles.as<int32_t>(),
             down_tab.trellis.as<const uint32_t*>(), down_tab.svh.as<const fp16*>(),
             down_out, I, H, n_block_offset, H_slice);
         check_cuda(cudaGetLastError(), "moe_grouped_down_r8_mul1_kernel");
+        return;
+    }
+    if (down_tab.uniform && down_tab.uniform_rate2 == 6 && down_tab.uniform_book == 2) {
+        moe_grouped_down_r8_mul1_kernel<6><<<grid, 128, 0, stream>>>(
+            x_rot_down, sc.sorted_m.as<int32_t>(),
+            sc.tile_expert.as<int32_t>(), sc.tile_start.as<int32_t>(),
+            sc.tile_count.as<int32_t>(), sc.num_tiles.as<int32_t>(),
+            down_tab.trellis.as<const uint32_t*>(), down_tab.svh.as<const fp16*>(),
+            down_out, I, H, n_block_offset, H_slice);
+        check_cuda(cudaGetLastError(), "moe_grouped_down_r6_mul1_kernel");
         return;
     }
     auto call = [&](auto kernel) {
