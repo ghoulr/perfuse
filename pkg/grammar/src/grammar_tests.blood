@@ -668,3 +668,88 @@ test "regression: Qwen4 tool parameters share root $defs and enforce string patt
     ]
     assert (try compile_qwen4_tool_call(bad_tools.view_of(), .Some("bad_fn"), ctrl, false)).is_err()
 }
+
+test "regression round 2: untyped oneOf, exact int const/enum, unknown regex escapes, large trie enum, nullable const, and root $ref tools" {
+    let tok = make_test_tokenizer()?
+    let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(tok, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+
+    // 1. oneOf branch without explicit `type` (e.g. {"pattern":"^a$"}) may match non-strings -> must NOT be assumed disjoint with integer!
+    assert (try compile_json_schema(r#"{"oneOf":[{"pattern":"^a$"},{"type":"integer"}]}"#)).is_err()
+
+    // 2. Exact arbitrary-precision numeric comparison (no lossy f64!): 2^53 != 2^53 + 1, while 100.0 == 1e2
+    assert (try compile_json_schema(r#"{"const":9007199254740992,"enum":[9007199254740993]}"#)).is_err()
+    assert (try compile_json_schema(r#"{"oneOf":[{"const":9007199254740992},{"const":9007199254740993}]}"#)).is_ok()
+    assert (try compile_json_schema(r#"{"const":100.0,"enum":[1e2]}"#)).is_ok()
+
+    // 6. Unknown regex escapes (\u, \x, \p, \P inside or outside [...]) must fast-fail!
+    assert (try compile_json_schema(r#"{"type":"string","pattern":"^\\u4E2D$"}"#)).is_err()
+    assert (try compile_json_schema(r#"{"type":"string","pattern":"^\\x41$"}"#)).is_err()
+    assert (try compile_json_schema(r#"{"type":"string","pattern":"^\\p{L}+$"}"#)).is_err()
+    assert (try compile_json_schema(r#"{"type":"string","pattern":"^[\\x41]$"}"#)).is_err()
+    assert (try compile_json_schema(r#"{"type":"string","pattern":"^[\\u4E2D]$"}"#)).is_err()
+
+    // 7. Large enum (600 strings) trie-merges cleanly and never hits MAX_EPS_VISITED deadlock!
+    let ew = std.json.Writer.with_capacity(8192u64)
+    ew.begin_object()
+    ew.key("enum")
+    ew.begin_array()
+    for i in 0u64..600u64 { ew.str("item_$i") }
+    ew.end_array()
+    ew.end_object()
+    let big_enum_schema = ew.finish()
+    let g_big = compile_json_schema(big_enum_schema)?
+    let m_big = Matcher.new(vocab.share(), move g_big)
+    defer Matcher.close(move m_big)
+    assert verify_sequence(mut m_big, bytes_to_single_byte_tokens("\"item_599\"").view_of(), eos, true)
+
+    // 4. Nullable string with const="ok" must allow ONLY "ok" and REJECT "null"!
+    let t_const: Vec<ToolDef> = [
+        ToolDef {
+            name: "ping",
+            parameters_json: r#"{"type":"object","properties":{"v":{"type":["string","null"],"const":"ok"}},"required":["v"],"additionalProperties":false}"#,
+        },
+    ]
+    let g_ok = compile_qwen4_tool_call(t_const.view_of(), .Some("ping"), ctrl, false)?
+    let m_ok = Matcher.new(vocab.share(), move g_ok)
+    defer Matcher.close(move m_ok)
+    let seq_ok: Vec<u32> = [ctrl.tool_call_open]
+    for tid in bytes_to_single_byte_tokens("\n<function=ping>\n<parameter=v>\nok\n</parameter>\n</function>\n") { seq_ok.push(tid) }
+    seq_ok.push(ctrl.tool_call_close)
+    assert verify_sequence(mut m_ok, seq_ok.view_of(), eos, true)
+
+    let g_null = compile_qwen4_tool_call(t_const.view_of(), .Some("ping"), ctrl, false)?
+    let m_null = Matcher.new(vocab.share(), move g_null)
+    defer Matcher.close(move m_null)
+    let seq_null: Vec<u32> = [ctrl.tool_call_open]
+    for tid in bytes_to_single_byte_tokens("\n<function=ping>\n<parameter=v>\nnull\n</parameter>\n</function>\n") { seq_null.push(tid) }
+    seq_null.push(ctrl.tool_call_close)
+    assert !verify_sequence(mut m_null, seq_null.view_of(), eos, true)
+
+    // 5. Root-level $ref on function.parameters!
+    let t_root_ref: Vec<ToolDef> = [
+        ToolDef {
+            name: "run_op",
+            parameters_json: r##"{
+                "$defs": {
+                    "Args": {
+                        "type": "object",
+                        "properties": {"x": {"type": "integer"}},
+                        "required": ["x"],
+                        "additionalProperties": false
+                    }
+                },
+                "$ref": "#/$defs/Args"
+            }"##,
+        },
+    ]
+    let g_rr = compile_qwen4_tool_call(t_root_ref.view_of(), .Some("run_op"), ctrl, false)?
+    let m_rr = Matcher.new(vocab.share(), move g_rr)
+    defer Matcher.close(move m_rr)
+    let seq_rr: Vec<u32> = [ctrl.tool_call_open]
+    for tid in bytes_to_single_byte_tokens("\n<function=run_op>\n<parameter=x>\n42\n</parameter>\n</function>\n") { seq_rr.push(tid) }
+    seq_rr.push(ctrl.tool_call_close)
+    assert verify_sequence(mut m_rr, seq_rr.view_of(), eos, true)
+}

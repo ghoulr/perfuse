@@ -525,7 +525,30 @@ pub fn parse_tools_field(cur: std.json.Cursor) -> Vec<ToolSchema> fails { std.js
                 }
                 let pdefs: Map<str, Vec<u8>> = Map.new()
                 collect_param_defs(params_cur, mut pdefs)?
-                if params_cur.get_field("properties")? is .Some(props_cur) {
+                // Follow optional root-level $ref on function.parameters (e.g. {"$defs":{"Args":{...}},"$ref":"#/$defs/Args"}).
+                let resolved_root_bytes: Vec<u8> = []
+                let has_resolved_root = false
+                let cur_raw = params_cur.raw()?
+                for byte_val in cur_raw { resolved_root_bytes.push(byte_val) }
+                for _ in 0u64..16u64 {
+                    let rc_try = std.json.Cursor.new(resolved_root_bytes.view_of())
+                    if rc_try.kind()? is .Object {
+                        if rc_try.get_field("$$ref")? is .Some(rf) && (rf.kind()? is .Str) {
+                            if pdefs.lookup(rf.as_str()?) is .Some(next_b) {
+                                resolved_root_bytes = move next_b
+                                has_resolved_root = true
+                                continue
+                            }
+                        }
+                    }
+                    break
+                }
+                let root_params_cur = if has_resolved_root {
+                    std.json.Cursor.new(resolved_root_bytes.view_of())
+                } else {
+                    params_cur
+                }
+                if (root_params_cur.kind()? is .Object) && root_params_cur.get_field("properties")? is .Some(props_cur) {
                     let prk = props_cur.kind()?
                     if !(prk is .Null) {
                         if !(prk is .Object) {

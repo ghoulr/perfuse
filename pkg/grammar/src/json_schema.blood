@@ -439,6 +439,24 @@ priv fn regex_parse_uint(mut p: RegexParser) -> Option<u64> {
     if p.pos == start { .None } else { .Some(val) }
 }
 
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn parse_bracket_escape_byte(esc: u8) -> u8 fails { GrammarError } {
+    if esc == 110u8 { return 10u8 } // \n
+    if esc == 114u8 { return 13u8 } // \r
+    if esc == 116u8 { return 9u8 }  // \t
+    if esc == 98u8 { return 8u8 }   // \b
+    if esc == 102u8 { return 12u8 } // \f
+    if is_ascii_alnum(esc) {
+        fail GrammarError.UnsupportedSchema {
+            msg: "unsupported regex escape in 'pattern' (byte $esc)",
+        }
+    }
+    esc
+}
+
 priv fn regex_parse_bracket(mut p: RegexParser, mut b: GrammarBuilder, from: u32) -> u32 fails { GrammarError } {
     p.pos += 1u64 // skip '['
     let neg = false
@@ -481,15 +499,8 @@ priv fn regex_parse_bracket(mut p: RegexParser, mut b: GrammarBuilder, from: u32
                 set.union_with(cs)
                 if u8f { include_utf8 = true }
                 is_class = true
-            } else if esc == 110u8 { item_byte = 10u8 }
-            else if esc == 114u8 { item_byte = 13u8 }
-            else if esc == 116u8 { item_byte = 9u8 }
-            else if esc == 98u8 { item_byte = 8u8 }
-            else if esc == 102u8 { item_byte = 12u8 }
-            else if esc >= 49u8 && esc <= 57u8 {
-                fail GrammarError.UnsupportedSchema { msg: "unsupported regex backreference in 'pattern'" }
             } else {
-                item_byte = esc
+                item_byte = parse_bracket_escape_byte(esc)?
             }
         } else {
             item_byte = ch
@@ -509,13 +520,14 @@ priv fn regex_parse_bracket(mut p: RegexParser, mut b: GrammarBuilder, from: u32
                     if p.pos >= p.src.len() {
                         fail GrammarError.InvalidSchema { msg: "unterminated escape in regex range" }
                     }
-                    hi = p.src[p.pos]
+                    let esc_hi = p.src[p.pos]
                     p.pos += 1u64
-                    if hi >= 0x80u8 {
+                    if esc_hi >= 0x80u8 {
                         fail GrammarError.UnsupportedSchema {
                             msg: "non-ASCII escape in regex '[...]' range is not supported",
                         }
                     }
+                    hi = parse_bracket_escape_byte(esc_hi)?
                 }
                 if item_byte > hi {
                     fail GrammarError.InvalidSchema { msg: "invalid reversed range in regex character class" }
@@ -597,7 +609,13 @@ priv fn regex_compile_atom_rule(mut p: RegexParser, mut b: GrammarBuilder, depth
             else if esc == 114u8 { 13u8 }
             else if esc == 116u8 { 9u8 }
             else if esc == 102u8 { 12u8 }
-            else { esc }
+            else if is_ascii_alnum(esc) {
+                fail GrammarError.UnsupportedSchema {
+                    msg: "unsupported regex escape in 'pattern' (byte $esc)",
+                }
+            } else {
+                esc
+            }
         let end = regex_emit_byte(mut b, rs, lit, p.json_mode)?
         b.add_eps(end, re)
         return (rule_id, 1u64)
@@ -1077,6 +1095,75 @@ priv fn parse_type_field_mask(tc: std.json.Cursor) -> u8 fails { std.json.Bad, G
     fail GrammarError.InvalidSchema { msg: "'type' must be a string or array of strings" }
 }
 
+priv struct CanonicalDecimal {
+    neg: bool
+    digits: Vec<u8>
+    exp10: i64
+}
+
+/// Exact arbitrary-precision canonicalizer for JSON numbers (no lossy f64 conversion).
+priv fn canonicalize_json_number(raw: [u8]) -> Option<CanonicalDecimal> {
+    let n = raw.len()
+    if n == 0u64 { return .None }
+    let i = 0u64
+    let neg = false
+    if raw[i] == 45u8 { neg = true; i += 1u64 }
+    let digits: Vec<u8> = []
+    while i < n && raw[i] >= 48u8 && raw[i] <= 57u8 {
+        digits.push(raw[i])
+        i += 1u64
+    }
+    let exp10 = 0i64
+    if i < n && raw[i] == 46u8 {
+        i += 1u64
+        while i < n && raw[i] >= 48u8 && raw[i] <= 57u8 {
+            digits.push(raw[i])
+            exp10 -= 1i64
+            i += 1u64
+        }
+    }
+    if i < n && (raw[i] == 101u8 || raw[i] == 69u8) {
+        i += 1u64
+        let eneg = false
+        if i < n && (raw[i] == 43u8 || raw[i] == 45u8) {
+            eneg = raw[i] == 45u8
+            i += 1u64
+        }
+        let eval = 0i64
+        while i < n && raw[i] >= 48u8 && raw[i] <= 57u8 {
+            if eval > 1000000000i64 { return .None }
+            eval = eval * 10i64 + (raw[i] - 48u8).to_i64()
+            i += 1u64
+        }
+        if eneg { exp10 -= eval } else { exp10 += eval }
+    }
+    // Strip leading zeros
+    let lo = 0u64
+    while lo < digits.len() && digits[lo] == 48u8 { lo += 1u64 }
+    // Strip trailing zeros (incrementing exp10)
+    let hi = digits.len()
+    while hi > lo && digits[hi - 1u64] == 48u8 {
+        hi -= 1u64
+        exp10 += 1i64
+    }
+    if lo == hi {
+        return .Some(CanonicalDecimal { neg: false, digits: [], exp10: 0i64 })
+    }
+    let trimmed: Vec<u8> = Vec.with_capacity(hi - lo)
+    for k in lo..hi { trimmed.push(digits[k]) }
+    .Some(CanonicalDecimal { neg, digits: trimmed, exp10 })
+}
+
+priv fn canonical_decimal_eq(a: CanonicalDecimal, b: CanonicalDecimal) -> bool {
+    if a.neg != b.neg || a.exp10 != b.exp10 || a.digits.len() != b.digits.len() {
+        return false
+    }
+    for i in 0u64..a.digits.len() {
+        if a.digits[i] != b.digits[i] { return false }
+    }
+    true
+}
+
 priv fn json_literal_type_bit(cur: std.json.Cursor) -> u8 fails { std.json.Bad } {
     match cur.kind()? {
         .Null => TYPE_NULL
@@ -1088,34 +1175,17 @@ priv fn json_literal_type_bit(cur: std.json.Cursor) -> u8 fails { std.json.Bad }
             let raw_bytes = cur.raw()?
             if is_integer_json_bytes(raw_bytes) {
                 TYPE_INT
+            } else if canonicalize_json_number(raw_bytes) is .Some(d) {
+                if d.digits.is_empty() || d.exp10 >= 0i64 { TYPE_INT } else { TYPE_FLOAT }
             } else {
-                // Check integral float like 1.0 (in JSON Schema, 1.0 matches type: integer).
-                let s = try {
-                    std.text.from_utf8_slice(raw_bytes)?
-                } catch {
-                    std.Malformed { .. } => ""
-                }
-                let fopt: Option<f64> = try {
-                    Option<f64>.Some(std.num.parse_f64(s)?)
-                } catch {
-                    std.Malformed { .. } => .None
-                }
-                if fopt is .Some(fv) {
-                    if fv >= -9007199254740992.0 && fv <= 9007199254740992.0 && fv.to_i64().to_f64() == fv {
-                        TYPE_INT
-                    } else {
-                        TYPE_FLOAT
-                    }
-                } else {
-                    TYPE_FLOAT
-                }
+                TYPE_FLOAT
             }
         }
     }
 }
 
 priv fn json_literals_equal(a: std.json.Cursor, b: std.json.Cursor, depth: u64) -> bool fails { std.json.Bad } {
-    if depth > 16u64 { return true }
+    if depth > 16u64 { return false }
     let ka = a.kind()?
     let kb = b.kind()?
     match ka {
@@ -1124,12 +1194,16 @@ priv fn json_literals_equal(a: std.json.Cursor, b: std.json.Cursor, depth: u64) 
         .Str => if kb is .Str { a.as_str()? == b.as_str()? } else { false }
         .Number => {
             if !(kb is .Number) { return false }
-            let sa = (try std.text.from_utf8_slice(a.raw()?)).ok() ?? ""
-            let sb = (try std.text.from_utf8_slice(b.raw()?)).ok() ?? ""
-            if sa == sb { return true }
-            let fa = (try std.num.parse_f64(sa)).ok()
-            let fb = (try std.num.parse_f64(sb)).ok()
-            if fa is .Some(x) && fb is .Some(y) { x == y } else { false }
+            let ra = a.raw()?
+            let rb = b.raw()?
+            if canonicalize_json_number(ra) is .Some(da) && canonicalize_json_number(rb) is .Some(db) {
+                return canonical_decimal_eq(da, db)
+            }
+            if ra.len() != rb.len() { return false }
+            for i in 0u64..ra.len() {
+                if ra[i] != rb[i] { return false }
+            }
+            true
         }
         .Array => {
             if !(kb is .Array) { return false }
@@ -1228,21 +1302,6 @@ priv fn infer_schema_type_mask(c: SchemaCompiler, raw: [u8], depth: u64) -> u8 f
             mask = mask & um
         }
     }
-    if cur.get_field("properties")? is .Some(_) || cur.get_field("required")? is .Some(_) || cur.get_field("additionalProperties")? is .Some(_) {
-        if cur.get_field("type")?.is_none() {
-            mask = mask & TYPE_OBJECT
-        }
-    }
-    if cur.get_field("items")? is .Some(_) || cur.get_field("minItems")? is .Some(_) || cur.get_field("maxItems")? is .Some(_) {
-        if cur.get_field("type")?.is_none() {
-            mask = mask & TYPE_ARRAY
-        }
-    }
-    if cur.get_field("pattern")? is .Some(_) || cur.get_field("minLength")? is .Some(_) || cur.get_field("maxLength")? is .Some(_) {
-        if cur.get_field("type")?.is_none() {
-            mask = mask & TYPE_STRING
-        }
-    }
     mask
 }
 
@@ -1309,7 +1368,7 @@ priv fn object_disallows_extra(cur: std.json.Cursor) -> bool fails { std.json.Ba
 }
 
 /// Proves whether two schemas are mathematically mutually exclusive (empty intersection).
-priv fn schemas_are_disjoint(c: SchemaCompiler, raw_a: [u8], raw_b: [u8], depth: u64) -> bool fails { std.json.Bad, GrammarError } {
+pub fn schemas_are_disjoint(c: SchemaCompiler, raw_a: [u8], raw_b: [u8], depth: u64) -> bool fails { std.json.Bad, GrammarError } {
     if depth > 8u64 { return false }
     let ra = follow_ref_raw(c, raw_a, 0u64)?
     let rb = follow_ref_raw(c, raw_b, 0u64)?
@@ -2078,15 +2137,79 @@ pub fn compile_schema_cursor(
             if !(ec.kind()? is .Array) {
                 fail GrammarError.InvalidSchema { msg: "'enum' must be a non-empty array" }
             }
+            // Merge primitive enum literals into a deterministic prefix Trie so large enums
+            // keep active PDA thread count at 1 and never hit MAX_EPS_VISITED at runtime.
+            let prim_trie: Vec<KeyTrieNode> = [KeyTrieNode { edges: [], is_terminal: false }]
+            let prim_count = 0u64
+            let compound_count = 0u64
             let arr = ec
             while true {
                 let opt = arr.next_elem()?
                 let .Some(el) = opt else { break }
                 let tbit = json_literal_type_bit(el)?
                 if (active_types & tbit) != 0u8 {
-                    let end = emit_json_literal_cursor(mut b, c.prims, el, rs, 0u64)?
-                    b.add_eps(end, re)
+                    let ek = el.kind()?
+                    if (ek is .Array) || (ek is .Object) {
+                        compound_count += 1u64
+                        if compound_count > 128u64 {
+                            fail GrammarError.UnsupportedSchema {
+                                msg: "compound 'enum' with more than 128 object/array entries is not supported",
+                            }
+                        }
+                        let end = emit_json_literal_cursor(mut b, c.prims, el, rs, 0u64)?
+                        b.add_eps(end, re)
+                        check_budget(b, 0u64)?
+                    } else {
+                        let lit_bytes: Vec<u8> = match ek {
+                            .Null => std.bytes.of_str("null")
+                            .Bool => std.bytes.of_str(if el.as_bool()? { "true" } else { "false" })
+                            .Number => {
+                                let r = el.raw()?
+                                let v: Vec<u8> = Vec.with_capacity(r.len())
+                                for byte_val in r { v.push(byte_val) }
+                                v
+                            }
+                            .Str => json_encoded_string_bytes(el.as_str()?)
+                            _ => []
+                        }
+                        let u = 0u64
+                        for byte_val in lit_bytes {
+                            let nxt_opt: Option<u64> = .None
+                            for pair in prim_trie[u].edges {
+                                if pair.0 == byte_val { nxt_opt = .Some(pair.1); break }
+                            }
+                            match nxt_opt {
+                                .Some(nxt) => u = nxt
+                                .None => {
+                                    let nid = prim_trie.len()
+                                    if b.node_count() + nid > MAX_GRAMMAR_NODES {
+                                        fail GrammarError.UnsupportedSchema {
+                                            msg: "'enum' size exceeds safe grammar node limit ($MAX_GRAMMAR_NODES)",
+                                        }
+                                    }
+                                    prim_trie.push(KeyTrieNode { edges: [], is_terminal: false })
+                                    prim_trie[u].edges.push((byte_val, nid))
+                                    u = nid
+                                }
+                            }
+                        }
+                        prim_trie[u].is_terminal = true
+                        prim_count += 1u64
+                    }
                     count += 1u64
+                }
+            }
+            if prim_count > 0u64 {
+                let gnodes: Vec<u32> = Vec.with_capacity(prim_trie.len())
+                gnodes.push(rs)
+                for _ in 1u64..prim_trie.len() { gnodes.push(b.add_node(false)) }
+                for u in 0u64..prim_trie.len() {
+                    if prim_trie[u].is_terminal {
+                        b.add_eps(gnodes[u], re)
+                    }
+                    for pair in prim_trie[u].edges {
+                        b.add_byte(gnodes[u], pair.0, gnodes[pair.1])
+                    }
                 }
             }
         }

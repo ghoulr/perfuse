@@ -196,3 +196,89 @@ test "regression: grammar forced tool output round-trips accurately through pars
     assert cur.field("flex")?.as_u64()? == 7u64
     assert cur.field("meta")?.field("tag")?.as_str()? == "ok"
 }
+
+test "regression round 2: anyOf const-string+null and root-ref function.parameters round-trip cleanly without double-quoting" {
+    let tok = make_qwen4_api_test_tokenizer()?
+    let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(grammar.VocabIndex.from_tokenizer(tok, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+
+    let raw_req: [u8] = r##"{
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "go"}],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "tag_item",
+                    "parameters": {
+                        "$defs": {
+                            "Args": {
+                                "type": "object",
+                                "properties": {
+                                    "code": {"anyOf": [{"const": "123"}, {"type": "null"}]},
+                                    "opt": {"anyOf": [{"const": "123"}, {"type": "null"}]}
+                                },
+                                "required": ["code", "opt"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "$ref": "#/$defs/Args"
+                    }
+                }
+            }
+        ],
+        "tool_choice": {"type": "function", "function": {"name": "tag_item"}}
+    }"##
+    let req = parse_chat_request(raw_req)?
+    let m_opt = compile_structured_matcher(req.constraint, req.tools.view_of(), vocab.share(), true, false, .Some(ctrl))?
+    let .Some(m) = move m_opt else { assert false; return }
+    defer grammar.Matcher.close(move m)
+
+    // Grammar MUST accept raw `123` (NOT JSON-quoted `"123"`) and raw `null`!
+    let xml_body = "\n<function=tag_item>\n<parameter=code>\n123\n</parameter>\n<parameter=opt>\nnull\n</parameter>\n</function>\n"
+    let seq: Vec<u32> = [ctrl.tool_call_open]
+    let xb: [u8] = xml_body
+    for b in xb { seq.push(b.to_u32()) }
+    seq.push(ctrl.tool_call_close)
+
+    let words = m.mask_words().to_u64()
+    let mask: Vec<u32> = Vec.with_capacity(words)
+    for _ in 0u64..words { mask.push(0u32) }
+    for tid in seq {
+        m.fill_mask(mut mask.items.slice_mut(0u64, words))
+        let w = (tid >> 5u32).to_u64()
+        assert ((mask[w] >> (tid & 31u32)) & 1u32) != 0u32
+        m.advance(tid)?
+    }
+    assert m.can_stop()
+
+    // Quoted `"123"` must be REJECTED by grammar so it can never become double-quoted `"\"123\""`!
+    let m2_opt = compile_structured_matcher(req.constraint, req.tools.view_of(), vocab.share(), true, false, .Some(ctrl))?
+    let .Some(m2) = move m2_opt else { assert false; return }
+    defer grammar.Matcher.close(move m2)
+    let quoted_bad = "\n<function=tag_item>\n<parameter=code>\n\"123\"\n</parameter>\n"
+    m2.advance(ctrl.tool_call_open)?
+    let qb: [u8] = quoted_bad
+    let accepted_quoted = true
+    for b in qb {
+        if !(try { m2.advance(b.to_u32())?; true } catch { _ => false }) {
+            accepted_quoted = false
+            break
+        }
+    }
+    assert !accepted_quoted
+
+    // API parser round-trip: code="123" (JSON string, NOT double-quoted!) and opt=null (JSON null!)
+    let .Some((fn_name, args_json)) = parse_qwen4_tool_call_body(xml_body, req.tools.view_of()) else {
+        assert false
+        return
+    }
+    assert fn_name == "tag_item"
+    let ab: [u8] = args_json
+    let cur = std.json.Cursor.new(ab)
+    assert cur.field("code")?.kind()? is .Str
+    assert cur.field("code")?.as_str()? == "123"
+    assert cur.field("opt")?.kind()? is .Null
+}
