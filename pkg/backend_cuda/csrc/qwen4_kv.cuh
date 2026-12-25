@@ -264,34 +264,13 @@ __global__ void qsa_pool_update_kernel(
     }
 }
 
-// Exact top-block_topk selection over precomputed score_scratch with parallel ordered compaction.
-// Grid: chunk_T, Block: 256.
-__global__ void qsa_select_topk_kernel(
-    const uint32_t* __restrict__ query_starts,
-    const uint32_t* __restrict__ context_lens,
-    const uint32_t* __restrict__ score_scratch, // [chunk_T, max_pools]
-    int32_t* __restrict__ sel_blocks,           // [T, block_topk]
-    int32_t* __restrict__ sel_counts,           // [T] (-1 = dense fallback)
-    int t_offset, int num_seqs, int max_pools, int cr, int block_topk
+// One 256-thread block. Emit scores above the cutoff first, then ties.
+// Within each group keep ascending IDs. The caller provides 0 < k < count.
+template<class Key, class Index>
+__device__ __forceinline__ void select_topk(
+    const Key* scores, int nb_q, Index* dst, int block_topk
 ) {
-    int lt = blockIdx.x;
-    int t = t_offset + lt;
-    int tid = threadIdx.x;
-
-    int s = 0;
-    while (s + 1 < num_seqs && static_cast<int>(query_starts[s + 1]) <= t) ++s;
-    int q_end = static_cast<int>(query_starts[s + 1]);
-    int ctx_len = static_cast<int>(context_lens[s]);
-    int attend_len = ctx_len - (q_end - 1 - t);
-    int nb_q = attend_len / cr;
-
-    if (nb_q <= block_topk) {
-        if (tid == 0) sel_counts[t] = -1;
-        return;
-    }
-
-    const uint32_t* scores = score_scratch + static_cast<size_t>(lt) * max_pools;
-
+    const int tid = threadIdx.x;
     __shared__ uint32_t hist[256];
     __shared__ uint32_t prefix;
     __shared__ int remaining;
@@ -306,8 +285,8 @@ __global__ void qsa_select_topk_kernel(
     __syncthreads();
 
     constexpr int batch = 8;
-    for (int pass = 0; pass < 4; ++pass) {
-        int shift = 24 - pass * 8;
+    for (int pass = 0; pass < int(sizeof(Key)); ++pass) {
+        int shift = (int(sizeof(Key)) - 1 - pass) * 8;
         uint32_t mask = (pass == 0) ? 0u : (~0u << (shift + 8));
         uint32_t cur_prefix = prefix;
         int rem = remaining;
@@ -368,7 +347,6 @@ __global__ void qsa_select_topk_kernel(
     }
 
     uint32_t thresh = prefix;
-    int32_t* dst = sel_blocks + static_cast<size_t>(t) * block_topk;
     // Each warp owns a contiguous slice. Order first by score class, then pool ID.
     const uint32_t n = nb_q;
     const uint32_t tiles = (n + 31u) / 32;
@@ -418,6 +396,36 @@ __global__ void qsa_select_topk_kernel(
         }
     }
     scan(true);
+}
+
+// Exact top-block_topk selection over precomputed score_scratch with parallel ordered compaction.
+// Grid: chunk_T, Block: 256.
+__global__ void qsa_select_topk_kernel(
+    const uint32_t* __restrict__ query_starts,
+    const uint32_t* __restrict__ context_lens,
+    const uint32_t* __restrict__ score_scratch, // [chunk_T, max_pools]
+    int32_t* __restrict__ sel_blocks,           // [T, block_topk]
+    int32_t* __restrict__ sel_counts,           // [T] (-1 = dense fallback)
+    int t_offset, int num_seqs, int max_pools, int cr, int block_topk
+) {
+    int lt = blockIdx.x;
+    int t = t_offset + lt;
+    int tid = threadIdx.x;
+
+    int s = 0;
+    while (s + 1 < num_seqs && static_cast<int>(query_starts[s + 1]) <= t) ++s;
+    int q_end = static_cast<int>(query_starts[s + 1]);
+    int ctx_len = static_cast<int>(context_lens[s]);
+    int attend_len = ctx_len - (q_end - 1 - t);
+    int nb_q = attend_len / cr;
+
+    if (nb_q <= block_topk) {
+        if (tid == 0) sel_counts[t] = -1;
+        return;
+    }
+
+    const uint32_t* scores = score_scratch + static_cast<size_t>(lt) * max_pools;
+    select_topk(scores, nb_q, sel_blocks + static_cast<size_t>(t) * block_topk, block_topk);
     if (tid == 0) sel_counts[t] = block_topk;
 }
 

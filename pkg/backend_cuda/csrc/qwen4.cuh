@@ -4930,6 +4930,8 @@ struct Engine {
 
         st.project(st.lm_head, NS, st.sample_hidden_buf, st.logits_buf, false, false);
 
+        // MTP rounds select exact greedy tokens and retain block maxima for drafting.
+        if (verify) return;
         sample_logits_kernel<<<NS, 256, 0, st.stream>>>(
             st.logits_buf.template as<fp16>(), meta.sampling, st.out_tokens_dev.template as<uint32_t>(), NS, V);
         check_cuda(cudaGetLastError(), "sample_logits_kernel(qwen4)");

@@ -869,6 +869,9 @@ struct RoundsEngine {
                 q4.launch(st, 0, static_cast<int>(K), 1, st.graph_max_blocks, static_cast<int>(K),
                           sparse, K, true, &vc);
 
+                draft_head.launch_verify(st.logits_buf.template as<fp16>(), vc.meta.sampling,
+                                         st.out_tokens_dev.template as<uint32_t>(), K, st.stream);
+
                 // GPU greedy acceptance & confirmed token extraction.
                 mtp_verify_accept_kernel<<<1, 1, 0, st.stream>>>(
                     st.out_tokens_dev.template as<uint32_t>(),
@@ -878,12 +881,7 @@ struct RoundsEngine {
                     static_cast<int>(drafts));
                 check_cuda(cudaGetLastError(), "mtp_verify_accept_kernel");
 
-                // Update per-sequence dynamic draft vocab blocks from L2-hot target logits [0..A-1].
-                if (draft_head.enabled) {
-                    draft_head.launch_update_from_verify(
-                        st.logits_buf.template as<fp16>(), d_result.as<uint32_t>(),
-                        d_pod->seq_slot, static_cast<int>(MAX_ROUND_VERIFY), st.stream);
-                }
+                draft_head.launch_update_from_verify(d_result.as<uint32_t>(), d_pod->seq_slot, K, st.stream);
 #if CUDART_VERSION >= 12080
                 if (ngram_size > 0) {
                     qwen4_ngram::commit_kernel<<<1, 1, 0, st.stream>>>(

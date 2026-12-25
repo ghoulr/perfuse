@@ -159,38 +159,34 @@ __global__ void mtp_head_reduce_argmax_kernel(
     uint32_t* __restrict__ out_token,
     int n
 ) {
-    float best_v = -INFINITY;
-    uint32_t best_i = 0u;
-    bool has_any = false;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        float v = vals[i];
-        uint32_t idx = idxs[i];
-        if (!has_any || v > best_v || (v == best_v && idx < best_i)) {
-            best_v = v;
-            best_i = idx;
-            has_any = true;
+    const int tid = threadIdx.x;
+    const int row = blockIdx.x * n;
+    float best = -INFINITY;
+    uint32_t token = UINT32_MAX;
+    for (int i = tid; i < n; i += 256) {
+        const float v = vals[row + i];
+        const uint32_t id = idxs[row + i];
+        if (v > best || (v == best && id < token)) {
+            best = v;
+            token = id;
         }
     }
-    __shared__ float sv[256];
-    __shared__ uint32_t si[256];
-    __shared__ uint8_t sh[256];
-    sv[threadIdx.x] = best_v;
-    si[threadIdx.x] = best_i;
-    sh[threadIdx.x] = has_any ? 1u : 0u;
+
+    __shared__ float maxima[8];
+    __shared__ uint32_t tokens[8];
+    const float m = warp_reduce_max(best);
+    const uint32_t idx = __reduce_min_sync(0xffffffffu, best == m ? token : UINT32_MAX);
+    if ((tid & 31) == 0) {
+        maxima[tid >> 5] = m;
+        tokens[tid >> 5] = idx;
+    }
     __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
-        if (threadIdx.x < s && sh[threadIdx.x + s]) {
-            float ov = sv[threadIdx.x + s];
-            uint32_t oi = si[threadIdx.x + s];
-            if (!sh[threadIdx.x] || ov > sv[threadIdx.x] || (ov == sv[threadIdx.x] && oi < si[threadIdx.x])) {
-                sv[threadIdx.x] = ov;
-                si[threadIdx.x] = oi;
-                sh[threadIdx.x] = 1u;
-            }
-        }
-        __syncthreads();
+    if (tid < 32) {
+        const float v = tid < 8 ? maxima[tid] : -INFINITY;
+        const float maximum = warp_reduce_max(v);
+        const uint32_t winner = __reduce_min_sync(0xffffffffu, tid < 8 && v == maximum ? tokens[tid] : UINT32_MAX);
+        if (tid == 0) out_token[blockIdx.x] = winner;
     }
-    if (threadIdx.x == 0) out_token[0] = si[0];
 }
 
 // Marks 128-token blocks seen in prompt/prefill tokens for one sequence slot (bitmask).
@@ -209,45 +205,33 @@ __global__ void mtp_head_mark_tokens_kernel(
     }
 }
 
-// Extracts per-128-token-block max logit for each accepted verify row r in [0, A).
-// Grid: (n128, 1, 1), Block: 32 (one warp per 128-token block, 4 FP16 per lane).
+// One warp per 128-token block. Ordered FP16 keys rank NaN as -inf and
+// canonicalize signed zero. The inverted offset breaks ties by lowest ID.
 __global__ void mtp_head_extract_block_max_kernel(
-    const fp16* __restrict__ logits,         // [K, V]
-    const uint32_t* __restrict__ result_buf, // result_buf[0] = A
-    float* __restrict__ row_blk_max,         // [max_k, n128]
-    int vocab_size,
-    int n128,
-    int max_k
+    const fp16* __restrict__ logits,
+    float* __restrict__ values,
+    uint32_t* __restrict__ indices,
+    int n128
 ) {
-    int b = blockIdx.x;
-    int lane = threadIdx.x;
-    int A = static_cast<int>(result_buf[0]);
-    if (A > max_k) A = max_k;
-    int base = b * 128 + lane * 4;
-    for (int r = 0; r < A; ++r) {
-        const auto pack = *reinterpret_cast<const exl3::Pack<fp16>*>(
-            logits + static_cast<size_t>(r) * vocab_size + base);
-        float m = -INFINITY;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float v = __half2float(pack.v[i]);
-            if (v > m) m = v;
-        }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            float o = __shfl_down_sync(0xffffffff, m, off);
-            if (o > m) m = o;
-        }
-        if (lane == 0) {
-            row_blk_max[static_cast<size_t>(r) * n128 + b] = m;
-        }
+    const int b = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (b >= n128) return;
+    const int lane = threadIdx.x & 31;
+    const int i = blockIdx.y * n128 + b;
+    const auto pack = reinterpret_cast<const exl3::Pack<fp16>*>(logits)[i * 32 + lane];
+    uint32_t best = 0;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t key = to_ordered(pack.v[j]);
+        best = max(best, (key << 7) | (127u - (lane * 4 + j)));
+    }
+    best = __reduce_max_sync(0xffffffffu, best);
+    if (lane == 0) {
+        values[i] = ordered_to_float<fp16>(best >> 7);
+        indices[i] = b * 128 + (127u - (best & 127u));
     }
 }
 
-// Updates per-sequence block relevance EMA from accepted verify rows [0..A-1]
-// and selects exact top-M blocks into seq_active_blocks[seq_slot][0..M-1] via
-// a 2-pass 256-bin radix histogram in shared memory.
-// Grid: 1, Block: 256.
+// Only confirmed rows contribute to the next draft vocabulary.
 __global__ void mtp_head_update_select_blocks_kernel(
     const float* __restrict__ row_blk_max,        // [max_k, n128]
     const uint32_t* __restrict__ result_buf,      // result_buf[0] = A
@@ -270,39 +254,12 @@ __global__ void mtp_head_update_select_blocks_kernel(
     const uint32_t* pmask = prompt_mask_pool + static_cast<size_t>(seq_slot) * mask_words;
     uint16_t* out_blocks = active_blocks_pool + static_cast<size_t>(seq_slot) * active_blocks;
 
-    __shared__ float s_row_max[8];
-    __shared__ float s_red[256];
     __shared__ uint16_t s_ord[HEAD_MAX_BLOCKS];
-    __shared__ uint32_t s_hist[256];
-    __shared__ uint32_t s_eq[256];
-    __shared__ uint32_t s_meta[5]; // 0: thresh, 1: target_hi, 2: need_hi, 3: keep_eq, 4: gt_total
-
-    // 1. Global row_max[r] across all n128 blocks for accepted steps r in [0, A).
-    for (int r = 0; r < A; ++r) {
-        const float* rb = row_blk_max + static_cast<size_t>(r) * n128;
-        float rm = -INFINITY;
-        for (int b = tid; b < n128; b += blockDim.x) {
-            float v = rb[b];
-            if (v > rm) rm = v;
-        }
-        s_red[tid] = rm;
-        __syncthreads();
-        for (int s = 128; s > 0; s >>= 1) {
-            if (tid < s) {
-                float o = s_red[tid + s];
-                if (o > s_red[tid]) s_red[tid] = o;
-            }
-            __syncthreads();
-        }
-        if (tid == 0) s_row_max[r] = s_red[0];
-        __syncthreads();
-    }
-
-    // 2. Update per-block normalized probability EMA and map selection key to uint16.
     for (int b = tid; b < n128; b += blockDim.x) {
         float sc = seq_scores[b];
         for (int r = 0; r < A; ++r) {
-            float rm = s_row_max[r];
+            // Each confirmed token identifies the block holding the row maximum.
+            float rm = row_blk_max[r * n128 + (result_buf[1 + r] >> 7)];
             float bm = row_blk_max[static_cast<size_t>(r) * n128 + b];
             float margin = (isfinite(rm) && isfinite(bm)) ? (bm - rm) : -60.0f;
             if (margin < -60.0f) margin = -60.0f;
@@ -316,97 +273,7 @@ __global__ void mtp_head_update_select_blocks_kernel(
     }
     __syncthreads();
 
-    // 3. Exact 2-pass 256-bin radix selection for top `active_blocks` out of `n128`.
-    s_hist[tid] = 0u;
-    __syncthreads();
-    for (int b = tid; b < n128; b += blockDim.x) {
-        atomicAdd(&s_hist[s_ord[b] >> 8], 1u);
-    }
-    __syncthreads();
-    if (tid == 0) {
-        uint32_t cum = 0u, thi = 0u, need = static_cast<uint32_t>(active_blocks);
-        for (int hi = 255; hi >= 0; --hi) {
-            if (cum + s_hist[hi] >= static_cast<uint32_t>(active_blocks)) {
-                thi = static_cast<uint32_t>(hi);
-                need = static_cast<uint32_t>(active_blocks) - cum;
-                break;
-            }
-            cum += s_hist[hi];
-        }
-        s_meta[1] = thi;
-        s_meta[2] = need;
-    }
-    __syncthreads();
-
-    const uint32_t target_hi = s_meta[1];
-    s_hist[tid] = 0u;
-    __syncthreads();
-    for (int b = tid; b < n128; b += blockDim.x) {
-        if ((s_ord[b] >> 8) == target_hi) {
-            atomicAdd(&s_hist[s_ord[b] & 0xFFu], 1u);
-        }
-    }
-    __syncthreads();
-    if (tid == 0) {
-        uint32_t cum = 0u, tlo = 0u;
-        const uint32_t need = s_meta[2];
-        for (int lo = 255; lo >= 0; --lo) {
-            if (cum + s_hist[lo] >= need) {
-                tlo = static_cast<uint32_t>(lo);
-                break;
-            }
-            cum += s_hist[lo];
-        }
-        const uint32_t gt_in_hi = cum;
-        const uint32_t gt_above = static_cast<uint32_t>(active_blocks) - need;
-        s_meta[0] = (target_hi << 8) | tlo;
-        s_meta[3] = need - gt_in_hi;
-        s_meta[4] = gt_above + gt_in_hi;
-    }
-    __syncthreads();
-
-    // 4. Compact winning block indices in ascending block ID order for memory locality.
-    const uint32_t thresh = s_meta[0];
-    const uint32_t keep_eq = s_meta[3];
-    const uint32_t gt_total = s_meta[4];
-    const int chunk = (n128 + blockDim.x - 1) / blockDim.x;
-    const int b0 = tid * chunk;
-    const int b1 = min(b0 + chunk, n128);
-
-    uint32_t my_gt = 0u, my_eq = 0u;
-    for (int b = b0; b < b1; ++b) {
-        uint32_t o = s_ord[b];
-        if (o > thresh) ++my_gt;
-        else if (o == thresh) ++my_eq;
-    }
-    s_hist[tid] = my_gt;
-    s_eq[tid] = my_eq;
-    __syncthreads();
-    if (tid == 0) {
-        uint32_t acc_gt = 0u, acc_eq = 0u;
-        for (int t = 0; t < 256; ++t) {
-            uint32_t g = s_hist[t], e = s_eq[t];
-            s_hist[t] = acc_gt;
-            s_eq[t] = acc_eq;
-            acc_gt += g;
-            acc_eq += e;
-        }
-    }
-    __syncthreads();
-
-    uint32_t pos_gt = s_hist[tid];
-    uint32_t pos_eq = s_eq[tid];
-    for (int b = b0; b < b1; ++b) {
-        uint32_t o = s_ord[b];
-        if (o > thresh) {
-            out_blocks[pos_gt++] = static_cast<uint16_t>(b);
-        } else if (o == thresh) {
-            if (pos_eq < keep_eq) {
-                out_blocks[gt_total + pos_eq] = static_cast<uint16_t>(b);
-            }
-            ++pos_eq;
-        }
-    }
+    qwen4_kv::select_topk(s_ord, n128, out_blocks, active_blocks);
 }
 
 struct DraftHeadState {
@@ -422,9 +289,9 @@ struct DraftHeadState {
     DeviceBuf seq_scores;        // [cap, n128] float
     DeviceBuf seq_prompt_mask;   // [cap, mask_words] uint32 bitmask
     DeviceBuf seq_active_blocks; // [cap, active_blocks] uint16
-    DeviceBuf row_blk_max;       // [MAX_ROUND_VERIFY, n128] float
-    DeviceBuf blk_max_val;       // [active_blocks] float
-    DeviceBuf blk_max_idx;       // [active_blocks] uint32
+    // Draft and target projections use the same storage on the compute stream.
+    DeviceBuf blk_max_val;       // [MAX_ROUND_VERIFY, n128] float
+    DeviceBuf blk_max_idx;       // [MAX_ROUND_VERIFY, n128] uint32
 
     std::vector<uint8_t> seq_ready; // 1 once at least one verify round populated seq_active_blocks
 
@@ -445,9 +312,9 @@ struct DraftHeadState {
             && active_blocks > 0 && active_blocks < n128;
         if (!enabled) return;
 
-        row_blk_max.ensure(static_cast<size_t>(max_verify_k) * n128 * sizeof(float));
-        blk_max_val.ensure(static_cast<size_t>(active_blocks) * sizeof(float));
-        blk_max_idx.ensure(static_cast<size_t>(active_blocks) * sizeof(uint32_t));
+        const size_t blocks = static_cast<size_t>(max_verify_k) * n128;
+        blk_max_val.ensure(blocks * sizeof(float));
+        blk_max_idx.ensure(blocks * sizeof(uint32_t));
         // Pre-allocate 16 slots (~134 KiB) so 1->2 Solo transitions never reallocate or sync.
         ensure_capacity(std::max(16, init_cap), st.stream);
     }
@@ -539,21 +406,32 @@ struct DraftHeadState {
         }
     }
 
+    void launch_verify(
+        const fp16* logits, const GpuSamplingParams* params, uint32_t* tokens,
+        int rows, cudaStream_t stream
+    ) const {
+        if (!enabled) {
+            sample_logits_kernel<<<rows, 256, 0, stream>>>(logits, params, tokens, rows, vocab_size);
+            check_cuda(cudaGetLastError(), "sample_logits_kernel(verify)");
+            return;
+        }
+        mtp_head_extract_block_max_kernel<<<dim3((n128 + 7) / 8, rows), 256, 0, stream>>>(
+            logits, blk_max_val.as<float>(), blk_max_idx.as<uint32_t>(), n128);
+        check_cuda(cudaGetLastError(), "mtp_head_extract_block_max_kernel");
+        mtp_head_reduce_argmax_kernel<<<rows, 256, 0, stream>>>(
+            blk_max_val.as<float>(), blk_max_idx.as<uint32_t>(), tokens, n128);
+        check_cuda(cudaGetLastError(), "mtp_head_reduce_argmax_kernel(verify)");
+    }
+
     void launch_update_from_verify(
-        const fp16* logits_dev,
         const uint32_t* result_buf_dev,
         const int32_t* seq_slot_dev,
         int max_k,
         cudaStream_t stream
     ) const {
         if (!enabled) return;
-        mtp_head_extract_block_max_kernel<<<n128, 32, 0, stream>>>(
-            logits_dev, result_buf_dev, row_blk_max.as<float>(),
-            vocab_size, n128, max_k);
-        check_cuda(cudaGetLastError(), "mtp_head_extract_block_max_kernel");
-
         mtp_head_update_select_blocks_kernel<<<1, 256, 0, stream>>>(
-            row_blk_max.as<float>(), result_buf_dev, seq_slot_dev,
+            blk_max_val.as<float>(), result_buf_dev, seq_slot_dev,
             seq_scores.as<float>(), seq_prompt_mask.as<uint32_t>(),
             seq_active_blocks.as<uint16_t>(),
             n128, mask_words, max_k, active_blocks);
