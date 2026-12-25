@@ -62,6 +62,81 @@ __global__ void publish_tokens(const dec_detail::LoopState* state, const int32_t
 }
 #endif
 
+template <class Kernel>
+inline void preload_kernel(Kernel fn, const char* what) {
+    cudaFuncAttributes attrs{};
+    check_cuda(cudaFuncGetAttributes(&attrs, fn), what);
+}
+
+// Eagerly resolve all ASR CUDA kernels at startup so CUDA lazy module loading
+// never serializes the first transcription behind concurrent LLM or vision work.
+inline void preload_kernels() {
+    preload_kernel(pcm16_to_float, "prepare ASR pcm16 kernel");
+    preload_kernel(mel_detail::stft_log_mel_kernel, "prepare ASR stft kernel");
+    preload_kernel(mel_detail::normalize_mel_kernel, "prepare ASR mel norm kernel");
+
+    preload_kernel(enc_detail::enc_pre_conv02_kernel, "prepare ASR enc pre_conv02 kernel");
+    preload_kernel(enc_detail::enc_pw_conv1x1_silu_kernel<false>, "prepare ASR enc pre_conv3 kernel");
+    preload_kernel(enc_detail::enc_pre_conv5_kernel, "prepare ASR enc pre_conv5 kernel");
+    preload_kernel(enc_detail::enc_pw_conv1x1_silu_kernel<true>, "prepare ASR enc pre_conv6 kernel");
+    preload_kernel(enc_detail::enc_rms_norm_kernel, "prepare ASR enc rms_norm kernel");
+    preload_kernel(enc_detail::enc_swiglu_kernel, "prepare ASR enc swiglu kernel");
+    preload_kernel(enc_detail::enc_scaled_add_kernel, "prepare ASR enc scaled_add kernel");
+    preload_kernel(enc_detail::enc_qk_norm_rope_kernel, "prepare ASR enc qk_norm_rope kernel");
+    preload_kernel(enc_detail::enc_flash_attn_kernel, "prepare ASR enc flash_attn kernel");
+    preload_kernel(enc_detail::enc_glu_kernel, "prepare ASR enc glu kernel");
+    preload_kernel(enc_detail::enc_dw_conv1d_bn_silu_kernel, "prepare ASR enc dw_conv kernel");
+
+    preload_kernel(dec_detail::dec_head_rmsnorm_kernel, "prepare ASR dec head_rmsnorm kernel");
+    preload_kernel(dec_detail::dec_rmsnorm_kernel, "prepare ASR dec rmsnorm kernel");
+    preload_kernel(dec_detail::dec_swiglu_kernel, "prepare ASR dec swiglu kernel");
+    preload_kernel(dec_detail::dec_argmax_stage1_kernel, "prepare ASR dec argmax1 kernel");
+#if CUDART_VERSION >= 12040
+    preload_kernel(publish_tokens, "prepare ASR result kernel");
+    preload_kernel(dec_detail::dec_init_state_kernel, "prepare ASR dec init_state kernel");
+    preload_kernel(dec_detail::dec_embed_q5k_state_kernel, "prepare ASR dec embed_state kernel");
+    preload_kernel(dec_detail::dec_qk_norm_rope_scatter_kernel, "prepare ASR dec qk_scatter kernel");
+    preload_kernel(dec_detail::dec_self_attention_state_kernel, "prepare ASR dec self_attn kernel");
+    preload_kernel(dec_detail::dec_cross_attention_state_kernel, "prepare ASR dec cross_attn kernel");
+    preload_kernel(dec_detail::dec_prompt_advance_kernel, "prepare ASR dec prompt_advance kernel");
+    preload_kernel(dec_detail::dec_argmax_stage2_loop_kernel, "prepare ASR dec argmax2_loop kernel");
+#else
+    preload_kernel(dec_detail::dec_embed_q5k_kernel, "prepare ASR dec embed kernel");
+    preload_kernel(dec_detail::dec_qk_norm_rope_kernel, "prepare ASR dec qk_rope kernel");
+    preload_kernel(dec_detail::dec_attention_kernel, "prepare ASR dec attn kernel");
+    preload_kernel(dec_detail::dec_argmax_stage2_kernel, "prepare ASR dec argmax2 kernel");
+#endif
+
+    // Preload Q5_K kernels reachable across all valid clip lengths (10 ms .. 35 s).
+    preload_kernel(q5_k::detail::q5k_gemv_kernel<float, float, 1, 1>, "prepare ASR q5k gemv1x1");
+    preload_kernel(q5_k::detail::q5k_gemv_kernel<float, float, 1, 2>, "prepare ASR q5k gemv1x2");
+    preload_kernel(q5_k::detail::q5k_gemv_kernel<float, float, 2, 1>, "prepare ASR q5k gemv2x1");
+    preload_kernel(q5_k::detail::q5k_gemv_kernel<float, float, 2, 2>, "prepare ASR q5k gemv2x2");
+    preload_kernel(q5_k::detail::q5k_gemv_kernel<float, float, 4, 1>, "prepare ASR q5k gemv4x1");
+    preload_kernel(q5_k::detail::q5k_gemv_kernel<float, float, 4, 2>, "prepare ASR q5k gemv4x2");
+    preload_kernel(q5_k::detail::q5k_gemv_kernel<float, float, 8, 1>, "prepare ASR q5k gemv8x1");
+    preload_kernel(q5_k::detail::q5k_gemv_kernel<float, float, 8, 2>, "prepare ASR q5k gemv8x2");
+    preload_kernel(q5_k::detail::q5k_reduce_split_k_kernel<float>, "prepare ASR q5k split_k reduce");
+
+    bool use_tc = false;
+    check_cuda(q5_k::detail::query_tc_kernel_supported<float, float>(use_tc), "query ASR q5k tensor core");
+    if (use_tc) {
+        preload_kernel(q5_k::detail::q5k_gemm_tc_kernel<float, float, 32, 64, 2, 4, false, true>,
+                       "prepare ASR q5k tc32");
+        preload_kernel(q5_k::detail::q5k_gemm_tc_kernel<float, float, 32, 64, 2, 4, true, true>,
+                       "prepare ASR q5k tc32_sk");
+        preload_kernel(q5_k::detail::q5k_gemm_tc_kernel<float, float, 128, 64, 4, 2, false, true>,
+                       "prepare ASR q5k tc128");
+        preload_kernel(q5_k::detail::q5k_gemm_tc_kernel<float, float, 128, 64, 4, 2, true, true>,
+                       "prepare ASR q5k tc128_sk");
+    } else {
+        preload_kernel(q5_k::detail::q5k_gemm_kernel<float, float, 32, false>, "prepare ASR q5k gemm32");
+        preload_kernel(q5_k::detail::q5k_gemm_kernel<float, float, 32, true>, "prepare ASR q5k gemm32_sk");
+        preload_kernel(q5_k::detail::q5k_gemm_kernel<float, float, 64, false>, "prepare ASR q5k gemm64");
+        preload_kernel(q5_k::detail::q5k_gemm_kernel<float, float, 64, true>, "prepare ASR q5k gemm64_sk");
+    }
+}
+
 // The ASR worker owns one stream and one clip at a time. All intermediate features,
 // attention caches and logits remain on the device through the entire decode loop.
 struct Engine {
@@ -119,9 +194,8 @@ struct Engine {
         download.ensure((limit + 1) * sizeof(int32_t));
 #if CUDART_VERSION >= 12040
         check_cuda(cudaHostGetDevicePointer(&mapped_result, download.ptr, 0), "map ASR result");
-        cudaFuncAttributes attrs{};
-        check_cuda(cudaFuncGetAttributes(&attrs, publish_tokens), "prepare ASR result kernel");
 #endif
+        preload_kernels();
         eos = static_cast<int32_t>(end);
         std::memcpy(default_prompt, prompt, sizeof(default_prompt));
         check_cuda(cudaStreamSynchronize(nullptr), "finish ASR weight uploads");
