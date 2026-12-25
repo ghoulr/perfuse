@@ -143,7 +143,7 @@ struct GemmKey {
     int n;
     int k;
     int accum;
-    enum Kind { Dense, Fp8, Bias, GeluBias, FloatOutput, Int8 } kind;
+    enum Kind { Dense, Fp8, Bias, GeluBias, FloatOutput, Int8, Int8SplitK } kind;
 
     bool operator==(const GemmKey& o) const {
         return m == o.m && n == o.n && k == o.k && accum == o.accum && kind == o.kind;
@@ -210,7 +210,8 @@ const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspa
     auto it = cache.find(key);
     if (it != cache.end()) return it->second;
     GemmPlan plan;
-    const bool int8 = key.kind == GemmKey::Int8;
+    const bool split_k = key.kind == GemmKey::Int8SplitK;
+    const bool int8 = split_k || key.kind == GemmKey::Int8;
     check_cublas(cublasLtMatmulDescCreate(&plan.op_desc, int8 ? CUBLAS_COMPUTE_32I : CUBLAS_COMPUTE_32F,
                                            int8 ? CUDA_R_32I : CUDA_R_32F), "MatmulDescCreate");
     auto set = [&](auto attr, auto value) {
@@ -222,10 +223,28 @@ const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspa
         set(CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, dtype);
         set(CUBLASLT_MATMUL_DESC_BIAS_POINTER, bias);
     }
-    check_cublas(cublasLtMatrixLayoutCreate(&plan.a_desc, dtype, key.k, key.n, key.k), "LayoutA");
-    check_cublas(cublasLtMatrixLayoutCreate(&plan.b_desc, dtype, key.k, key.m, key.k), "LayoutB");
+    if (split_k && (key.k & 31)) {
+        throw std::runtime_error("INT8 split-K requires 16-byte aligned halves");
+    }
+    const int k_part = split_k ? key.k / 2 : key.k;
+    check_cublas(cublasLtMatrixLayoutCreate(&plan.a_desc, dtype, k_part, key.n, key.k), "LayoutA");
+    check_cublas(cublasLtMatrixLayoutCreate(&plan.b_desc, dtype, k_part, key.m, key.k), "LayoutB");
     const auto output_type = int8 ? CUDA_R_32I : key.kind == GemmKey::FloatOutput ? CUDA_R_32F : dtype;
     check_cublas(cublasLtMatrixLayoutCreate(&plan.c_desc, output_type, key.n, key.m, key.n), "LayoutC");
+    if (split_k) {
+        // Each input half keeps its original leading dimension. Outputs are disjoint.
+        const int batch = 2;
+        const int64_t out_stride = int64_t(key.m) * key.n;
+        auto set_batch = [&](cublasLtMatrixLayout_t desc, int64_t stride) {
+            check_cublas(cublasLtMatrixLayoutSetAttribute(
+                desc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)), "LayoutBatchCount");
+            check_cublas(cublasLtMatrixLayoutSetAttribute(
+                desc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)), "LayoutBatchStride");
+        };
+        set_batch(plan.a_desc, k_part);
+        set_batch(plan.b_desc, k_part);
+        set_batch(plan.c_desc, out_stride);
+    }
 
     cublasLtMatmulPreference_t pref = nullptr;
     check_cublas(cublasLtMatmulPreferenceCreate(&pref), "PrefCreate");
