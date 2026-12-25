@@ -1,5 +1,17 @@
 namespace backend_cuda
 
+@repr(C) @derive(Copy)
+priv struct MemoryInfo {
+    free_bytes: u64 = 0u64
+    total_bytes: u64 = 0u64
+    embed_bytes: u64 = 0u64
+    vision_bytes: u64 = 0u64
+    staging_bytes: u64 = 0u64
+    expert_bytes: u64 = 0u64
+    vision_layers: u64 = 0u64
+    experts: u64 = 0u64
+}
+
 shareable extern service CudaFfi {
     fn last_error(mut out_buf: [u8]) -> u64 = "perfuse_cuda_last_error"
     fn asr_create(mut handle: u64) -> i32 = "perfuse_cuda_asr_create"
@@ -30,6 +42,7 @@ shareable extern service CudaFfi {
         data: [u8],
     ) -> i32 = "perfuse_cuda_load_weight"
     fn finalize(handle: u64, num_kv_blocks: u32, block_size: u32) -> i32 = "perfuse_cuda_finalize"
+    fn memory_info(handle: u64, mut info: MemoryInfo) -> i32 = "perfuse_cuda_memory_info"
     fn submit_step(
         handle: u64,
         token_ids: [u32],
@@ -114,7 +127,20 @@ priv fn check_quantization(raw: str, fp8: u8) fails { core.EngineError } {
     }
 }
 
-pub layer Live: core.ModelRunner needs { CudaFfi } {
+priv fn report_memory(handle: u64) needs { CudaFfi, std.sys.Stdio } fails { core.EngineError } {
+    let info = MemoryInfo {}
+    if CudaFfi.memory_info(handle, mut info) != 0i32 {
+        fail core.EngineError.Backend { msg: fetch_last_error() }
+    }
+    let mib = 1048576u64
+    std.sys.Stdio.eprintln("perfuse: GPU after loading: free_mib=${info.free_bytes / mib}, total_mib=${info.total_bytes / mib}")
+    if info.embed_bytes > 0u64 {
+        let saved = info.embed_bytes + info.vision_bytes + info.expert_bytes - info.staging_bytes
+        std.sys.Stdio.eprintln("perfuse: offload: embedding_mib=${info.embed_bytes / mib}, vision_layers=${info.vision_layers}, vision_mib=${info.vision_bytes / mib}, staging_mib=${info.staging_bytes / mib}, experts=${info.experts}, expert_mib=${info.expert_bytes / mib}, saved_mib=${saved / mib}")
+    }
+}
+
+pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio } {
     fn init_model(meta: core.ModelMeta) -> u64 fails { core.EngineError } {
         check_quantization(meta.quantization_config, meta.config.use_fp8)?
         let handle = 0u64
@@ -199,6 +225,7 @@ pub layer Live: core.ModelRunner needs { CudaFfi } {
         if rc != 0i32 {
             fail core.EngineError.Backend { msg: fetch_last_error() }
         }
+        report_memory(handle)?
     }
 
     fn submit_step(handle: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {

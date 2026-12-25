@@ -4214,6 +4214,25 @@ int32_t perfuse_cuda_finalize(uint64_t handle, uint32_t num_kv_blocks, uint32_t 
     }
 }
 
+int32_t perfuse_cuda_memory_info(uint64_t handle, PerfuseCudaMemoryInfo* out) {
+    clear_error();
+    auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+    if (!state || !state->finalized || !out) {
+        set_error("memory info requires a finalized model and an output buffer");
+        return -1;
+    }
+    size_t free_bytes, total_bytes;
+    const auto status = cudaMemGetInfo(&free_bytes, &total_bytes);
+    if (status != cudaSuccess) {
+        set_error(cudaGetErrorString(status));
+        return -1;
+    }
+    *out = state->qwen4_offload ? state->qwen4_offload->placement : PerfuseCudaMemoryInfo{};
+    out->free_bytes = free_bytes;
+    out->total_bytes = total_bytes;
+    return 0;
+}
+
 int32_t perfuse_cuda_submit_step(
     uint64_t handle,
     const uint32_t* token_ids_ptr, size_t token_ids_len,

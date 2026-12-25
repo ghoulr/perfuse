@@ -127,6 +127,14 @@ int32_t perfuse_cuda_load_weight(
 
 int32_t perfuse_cuda_finalize(uint64_t handle, uint32_t num_kv_blocks, uint32_t block_size);
 
+// Device-wide memory and finalized weight placement, in bytes.
+typedef struct PerfuseCudaMemoryInfo {
+    uint64_t free_bytes, total_bytes;
+    uint64_t embed_bytes, vision_bytes, staging_bytes, expert_bytes;
+    uint64_t vision_layers, experts;
+} PerfuseCudaMemoryInfo;
+int32_t perfuse_cuda_memory_info(uint64_t handle, PerfuseCudaMemoryInfo* out);
+
 int32_t perfuse_cuda_submit_step(
     uint64_t handle,
     const uint32_t* token_ids_ptr,

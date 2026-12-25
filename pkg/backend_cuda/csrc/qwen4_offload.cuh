@@ -20,7 +20,7 @@ struct OffloadPool {
         size_t bytes = 0;
     };
 
-    uint64_t embed_bytes = 0;
+    PerfuseCudaMemoryInfo placement{};
     uint64_t remaining_bytes = 0;
     uint64_t remaining_vision_bytes = 0;
     uint32_t vocab_size = 0;
@@ -85,7 +85,8 @@ struct OffloadPool {
         if (emb_elems > UINT64_MAX / sizeof(__half)) {
             throw std::runtime_error("embed_tokens byte size overflow");
         }
-        embed_bytes = emb_elems * sizeof(__half);
+        const uint64_t embed_bytes = emb_elems * sizeof(__half);
+        placement.embed_bytes = embed_bytes;
 
         if (budget_bytes < embed_bytes) {
             uint64_t min_mib = (embed_bytes + MIB - 1) / MIB;
@@ -168,7 +169,10 @@ struct OffloadPool {
                 pending_vision.emplace(prefix + "mlp.linear_fc2.weight", VisionWeightSpec{vh, vi});
                 remaining_vision_bytes += vision_block_bytes;
             }
-            const uint64_t vision_net = blocks * vision_block_bytes - vision_staging_bytes;
+            placement.vision_layers = blocks;
+            placement.vision_bytes = remaining_vision_bytes;
+            placement.staging_bytes = vision_staging_bytes;
+            const uint64_t vision_net = remaining_vision_bytes - vision_staging_bytes;
             target = (target > vision_net) ? (target - vision_net) : 0;
         }
 
@@ -184,8 +188,10 @@ struct OffloadPool {
                 pending.emplace(prefix + "gate_proj.trellis", false);
                 pending.emplace(prefix + "up_proj.trellis", false);
                 pending.emplace(prefix + "down_proj.trellis", true);
+                ++placement.experts;
             }
         }
+        placement.expert_bytes = remaining_bytes;
     }
 
     static uint8_t* map(PinnedBuf& buf, size_t capacity) {
@@ -237,7 +243,7 @@ struct OffloadPool {
                 throw std::runtime_error("unexpected shape or dtype for offloaded weight: model.embed_tokens.weight");
             }
             size_t numel = static_cast<size_t>(vocab_size) * static_cast<size_t>(hidden_size);
-            size_t bytes = static_cast<size_t>(embed_bytes);
+            size_t bytes = static_cast<size_t>(placement.embed_bytes);
             auto* dptr = map(embedding, bytes);
             void* hptr = embedding.ptr;
             if (dtype_code == 1) {
