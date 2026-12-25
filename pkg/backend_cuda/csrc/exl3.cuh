@@ -581,6 +581,11 @@ __device__ __forceinline__ void reduce_ordered_f4(const float* __restrict__ base
     }
 }
 
+__device__ __forceinline__ RawWords3 load_smem_raw3_r10(const uint32_t* smem_tile, int lane) {
+    const int base = (5 * lane) >> 2;
+    return {smem_tile[base ? base - 1 : 39], smem_tile[base], smem_tile[base + 1]};
+}
+
 template<class Output>
 __device__ __forceinline__ void finish_column_group(float (&v)[4], Pack<fp16> w, Output* dst,
                                                     int lane, bool residual) {
@@ -629,6 +634,9 @@ void fused_splitk_product(const fp16* __restrict__ x, const fp16* __restrict__ s
     constexpr int COLS_PER_BLK = WN * NT * 16;
     constexpr int BX_PER_128 = 128 / COLS_PER_BLK;
     constexpr int WARPS = WN * WK;
+    constexpr bool UseCpAsync = (Rate == 10 && KBlocks == 2 && !Single && WN == 8 && WK == 1 && NT == 1);
+    constexpr int CpStages = 6;
+    constexpr int SX_STRIDE = (!Single && WK > 1) ? 136 : 128;
 
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -638,7 +646,8 @@ void fused_splitk_product(const fp16* __restrict__ x, const fp16* __restrict__ s
     const int first_col = (blockIdx.x * WN + wn) * NT;
     const int cols = outputs >> 4;
 
-    alignas(16) __shared__ fp16 s_x[KBlocks == 1 ? 1 : 2][MAX_R][128];
+    alignas(16) __shared__ fp16 s_x[KBlocks == 1 ? 1 : 2][MAX_R][SX_STRIDE];
+    alignas(16) __shared__ uint32_t s_tiles[UseCpAsync ? CpStages : 1][UseCpAsync ? 320 : 1];
 
     const int num_k128 = inputs >> 7;
     const int k_first = KBlocks ? KBlocks * int(blockIdx.z) : (num_k128 * int(blockIdx.z)) / int(gridDim.z);
@@ -671,7 +680,56 @@ void fused_splitk_product(const fp16* __restrict__ x, const fp16* __restrict__ s
         }
     };
 
-    if constexpr (KBlocks == 2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr bool UseCpAsyncExec = UseCpAsync;
+#else
+    constexpr bool UseCpAsyncExec = false;
+#endif
+
+    if constexpr (UseCpAsyncExec) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        // Stream 16 K-tiles (1280 B each) through a 6-stage ring buffer via coalesced 16 B cp.async.
+        // Pre-loop issues CpStages-1 (5) groups, so each steady-state step waits on CpStages-2 (4)
+        // remaining groups before __syncthreads() makes the previous slot safe to overwrite.
+        static_assert(CpStages == 6);
+        const size_t blk_col_off = size_t(blockIdx.x) * 8 * step;
+        const size_t row_words = size_t(cols) * step;
+        auto issue_stage = [&](int j, int buf) __attribute__((always_inline)) {
+            if (threadIdx.x < 80) {
+                uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&s_tiles[buf][threadIdx.x * 4]));
+                const uint32_t* gmem = trellis + size_t(k_first * 8 + j) * row_words + blk_col_off + threadIdx.x * 4;
+                asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n"
+                             :: "r"(smem_addr), "l"(gmem) : "memory");
+            }
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+        };
+        #pragma unroll
+        for (int p = 0; p < CpStages - 1; ++p) issue_stage(p, p);
+        for (int r = warp_id; r < 2 * active_rows; r += WARPS) {
+            int k128 = k_first + (r & 1);
+            transform_to_smem(x + size_t(r >> 1) * inputs + k128 * 128, suh + k128 * 128,
+                              s_x[r & 1][r >> 1], lane);
+        }
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int rem = 15 - j;
+            if (rem >= 4) asm volatile("cp.async.wait_group 4;\n" ::: "memory");
+            else if (rem == 3) asm volatile("cp.async.wait_group 3;\n" ::: "memory");
+            else if (rem == 2) asm volatile("cp.async.wait_group 2;\n" ::: "memory");
+            else if (rem == 1) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            else asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            __syncthreads();
+            if (j + CpStages - 1 < 16) issue_stage(j + CpStages - 1, (j + CpStages - 1) % CpStages);
+            const fp16* sx = s_x[j >> 3][r_idx];
+            const auto* p = reinterpret_cast<const uint32_t*>(sx + (j & 7) * 16 + col);
+            uint32_t a[4] = {p[0], p[0], p[4], p[4]};
+            uint32_t b[4];
+            decode_raw3<10>(load_smem_raw3_r10(&s_tiles[j % CpStages][warp_id * 40], lane), lane, b);
+            mma_m16n8k16<fp16>(sum[0][0], a, b[0], b[1]);
+            mma_m16n8k16<fp16>(sum[0][1], a, b[2], b[3]);
+        }
+#endif
+    } else if constexpr (KBlocks == 2) {
         // Transform both input groups before the barrier, then stream all 16 tiles.
         static_assert(WK == 1);
         RawWords3 pre[NT];
@@ -686,15 +744,37 @@ void fused_splitk_product(const fp16* __restrict__ x, const fp16* __restrict__ s
         for (int j = 0; j < 16; ++j) {
             mma_step(s_x[j / 8][r_idx], j % 8, j < 15, k_first * 8 + j + 1, pre);
         }
+    } else if constexpr (Rate == 10 && KBlocks == 1 && WK == 1 && PartialOnly) {
+        // Two-ahead weight prefetch overlaps DRAM latency across all 8 K-tiles.
+        RawWords3 pre0[NT], pre1[NT];
+        preload_k(k_first * 8, pre0);
+        preload_k(k_first * 8 + 1, pre1);
+        for (int r = warp_id; r < active_rows; r += WARPS) {
+            transform_to_smem(x + size_t(r) * inputs + k_first * 128,
+                              suh + k_first * 128, s_x[0][r], lane);
+        }
+        __syncthreads();
+        const fp16* sx = s_x[0][r_idx];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            mma_step(sx, j, j + 2 < 8, k_first * 8 + j + 2, (j & 1) ? pre1 : pre0);
+        }
     } else {
         #pragma unroll 1
         for (int k128 = k_first; k128 < k_last; ++k128) {
-            const int slot = (k128 - k_first) & 1;
+            const int slot = KBlocks == 1 ? 0 : ((k128 - k_first) & 1);
             RawWords3 pre[NT];
             preload_k(k128 * 8 + wk * J_PER_W, pre);
-            for (int r = warp_id; r < active_rows; r += WARPS) {
-                transform_to_smem(x + size_t(r) * inputs + k128 * 128,
-                                  suh + k128 * 128, s_x[slot][r], lane);
+            if constexpr (WARPS >= MAX_R) {
+                if (warp_id < active_rows) {
+                    transform_to_smem(x + size_t(warp_id) * inputs + k128 * 128,
+                                      suh + k128 * 128, s_x[slot][warp_id], lane);
+                }
+            } else {
+                for (int r = warp_id; r < active_rows; r += WARPS) {
+                    transform_to_smem(x + size_t(r) * inputs + k128 * 128,
+                                      suh + k128 * 128, s_x[slot][r], lane);
+                }
             }
             __syncthreads();
             const fp16* sx = s_x[slot][r_idx];
@@ -707,12 +787,14 @@ void fused_splitk_product(const fp16* __restrict__ x, const fp16* __restrict__ s
     }
 
     // With one warp along K the MMA accumulators are already the partials.
+    // For WK > 1, warp wk == 0 keeps its own sum in registers and reads only wk = 1..WK-1.
     const int r_out = lane >> 2;
     const bool active = r_out < active_rows;
-    alignas(16) __shared__ float s_out[WK][MAX_R][WN * NT * 16];
+    constexpr int SOUT_STRIDE = Single ? (WN * NT * 16) : (WN * NT * 16 + 8);
+    alignas(16) __shared__ float s_out[WK > 1 ? (WK - 1) : 1][MAX_R][SOUT_STRIDE];
     if constexpr (WK > 1) {
-        if (active) {
-            float* dst_p = s_out[wk][r_out] + wn * NT * 16 + col;
+        if (wk > 0 && active) {
+            float* dst_p = s_out[wk - 1][r_out] + wn * NT * 16 + col;
             #pragma unroll
             for (int n = 0; n < NT; ++n) {
                 *reinterpret_cast<float2*>(dst_p + n * 16) = make_float2(sum[n][0][0], sum[n][0][1]);
@@ -726,15 +808,17 @@ void fused_splitk_product(const fp16* __restrict__ x, const fp16* __restrict__ s
         #pragma unroll
         for (int n = 0; n < NT; ++n) {
             float2 acc0 = {}, acc1 = {};
-            #pragma unroll
-            for (int w = 0; w < WK; ++w) {
-                const float* sp = s_out[w][r_out] + wn * NT * 16 + n * 16 + col;
-                float2 v0 = WK == 1 ? make_float2(sum[n][0][0], sum[n][0][1])
-                                    : *reinterpret_cast<const float2*>(sp);
-                float2 v1 = WK == 1 ? make_float2(sum[n][1][0], sum[n][1][1])
-                                    : *reinterpret_cast<const float2*>(sp + 8);
-                acc0.x += v0.x; acc0.y += v0.y;
-                acc1.x += v1.x; acc1.y += v1.y;
+            acc0.x += sum[n][0][0]; acc0.y += sum[n][0][1];
+            acc1.x += sum[n][1][0]; acc1.y += sum[n][1][1];
+            if constexpr (WK > 1) {
+                #pragma unroll
+                for (int w = 0; w < WK - 1; ++w) {
+                    const float* sp = s_out[w][r_out] + wn * NT * 16 + n * 16 + col;
+                    float2 v0 = *reinterpret_cast<const float2*>(sp);
+                    float2 v1 = *reinterpret_cast<const float2*>(sp + 8);
+                    acc0.x += v0.x; acc0.y += v0.y;
+                    acc1.x += v1.x; acc1.y += v1.y;
+                }
             }
             const int out_c = (first_col + n) * 16 + col;
             const int g128 = out_c >> 7;
@@ -767,11 +851,20 @@ void fused_splitk_product(const fp16* __restrict__ x, const fp16* __restrict__ s
         const int sp = int(gridDim.z);
         const int out_col = g128 * 128 + lane * 4;
         const auto w = *reinterpret_cast<const Pack<fp16>*>(svh + out_col);
-        for (int r = warp_id; r < active_rows; r += WARPS) {
-            const float* base_p = partial + (size_t(g128) * active_rows + r) * sp * 128 + lane * 4;
-            float v[4] = {};
-            reduce_ordered_f4<FixedSplits>(base_p, sp, v);
-            finish_column_group(v, w, dst + size_t(r) * stride + out_col, lane, residual);
+        if constexpr (WARPS >= MAX_R) {
+            if (warp_id < active_rows) {
+                const float* base_p = partial + (size_t(g128) * active_rows + warp_id) * sp * 128 + lane * 4;
+                float v[4] = {};
+                reduce_ordered_f4<FixedSplits>(base_p, sp, v);
+                finish_column_group(v, w, dst + size_t(warp_id) * stride + out_col, lane, residual);
+            }
+        } else {
+            for (int r = warp_id; r < active_rows; r += WARPS) {
+                const float* base_p = partial + (size_t(g128) * active_rows + r) * sp * 128 + lane * 4;
+                float v[4] = {};
+                reduce_ordered_f4<FixedSplits>(base_p, sp, v);
+                finish_column_group(v, w, dst + size_t(r) * stride + out_col, lane, residual);
+            }
         }
     }
 }
