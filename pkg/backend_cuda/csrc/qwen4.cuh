@@ -1868,13 +1868,22 @@ __global__ void qsa_score_pools_d128_h4_kernel(
             d2 += q2[2 * k] * kf.x + q2[2 * k + 1] * kf.y;
             d3 += q3[2 * k] * kf.x + q3[2 * k + 1] * kf.y;
         }
-        d0 = half_warp_reduce_sum(d0, half_mask);
-        d1 = half_warp_reduce_sum(d1, half_mask);
-        d2 = half_warp_reduce_sum(d2, half_mask);
-        d3 = half_warp_reduce_sum(d3, half_mask);
-
+        // Distribute the four reductions across the half-warp. After the
+        // first two butterfly steps, lanes 0, 8, 4 and 12 own heads 0..3.
+        auto fold = [&](float a, float b, int offset) {
+            const bool high = (slane & offset) != 0;
+            const float peer = __shfl_xor_sync(half_mask, high ? a : b, offset);
+            return (high ? b : a) + peer;
+        };
+        float h = fold(fold(d0, d1, 8), fold(d2, d3, 8), 4);
+        h += __shfl_xor_sync(half_mask, h, 2);
+        h += __shfl_xor_sync(half_mask, h, 1);
+        h = fmaxf(h, 0.0f);
+        const float h1 = __shfl_xor_sync(half_mask, h, 8);
+        const float h2 = __shfl_xor_sync(half_mask, h, 4);
+        const float h3 = __shfl_xor_sync(half_mask, h, 12);
         if (slane == 0) {
-            float total = fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f);
+            float total = h + h1 + h2 + h3;
             float sc = total * scale;
             scores[b] = (sc <= 0.0f) ? 0u : __float_as_uint(sc);
         }
