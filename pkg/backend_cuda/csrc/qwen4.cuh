@@ -3377,6 +3377,28 @@ struct Engine {
     DeviceBuf mtp_target_hidden; // [T, HC * H] fp16
     int mtp_target_hidden_rows = 0;
 
+    // Optional multi-layer pre-collapse stream export (e.g. for DFlash2 parallel block drafters).
+    // Bit i of export_layer_mask exports post-layer-i streams_buf into exported_layer_hidden
+    // laid out as [export_layers.size(), T, HC * H] fp16. Zero overhead when mask == 0.
+    uint64_t export_layer_mask = 0;
+    std::vector<uint32_t> export_layers;
+    DeviceBuf exported_layer_hidden; // [export_layers.size(), T, HC * H] fp16
+    int exported_layer_hidden_rows = 0;
+
+    void configure_layer_hidden_export(uint64_t mask) {
+        if (model_cfg.num_hidden_layers < 64 && (mask >> model_cfg.num_hidden_layers) != 0) {
+            throw std::runtime_error("export layer mask references layer >= num_hidden_layers");
+        }
+        export_layer_mask = mask;
+        export_layers.clear();
+        for (uint32_t l = 0; l < model_cfg.num_hidden_layers; ++l) {
+            if ((mask >> l) & 1ULL) export_layers.push_back(l);
+        }
+        exported_layer_hidden_rows = 0;
+        if (export_layers.empty()) exported_layer_hidden.reset();
+        invalidate_decode();
+    }
+
     // Scratchpads
     static constexpr int HC_FAST_MAX_ROWS = 8;
     static constexpr int SUFFIX_ROWS = MOE_WIDE_ROWS;
@@ -3474,10 +3496,10 @@ struct Engine {
         size_t bytes = 0;
     };
 
-    HcView hc_view(size_t rows, void* base) const {
+    HcView hc_view(size_t rows, void* base, bool verify = false) const {
         const size_t HC_H = static_cast<size_t>(cfg.hc_count) * model_cfg.hidden_size;
         const size_t RANK = cfg.hc_lowrank;
-        const bool need_f32 = (rows <= static_cast<size_t>(SUFFIX_ROWS)) || !hc_prefill_geom_ok();
+        const bool need_f32 = (rows <= static_cast<size_t>(SUFFIX_ROWS)) || verify || !hc_prefill_geom_ok();
         ScratchArena a{static_cast<uint8_t*>(base), 0};
         HcView v;
         v.work = a.alloc<fp16>(rows * HC_H);
@@ -4205,27 +4227,38 @@ struct Engine {
 
         moved |= streams_buf.ensure(T_pad * HC_H * sizeof(float));
         moved |= sample_streams.ensure(NS_pad * HC_H * sizeof(float));
-        moved |= hc_tmp_f32.ensure(static_cast<size_t>(SUFFIX_ROWS) * RANK * sizeof(float));
+        const size_t hc_tmp_rows = verify ? std::max<size_t>(SUFFIX_ROWS, T) : static_cast<size_t>(SUFFIX_ROWS);
+        moved |= hc_tmp_f32.ensure(hc_tmp_rows * RANK * sizeof(float));
         moved |= hc_post.ensure(T_pad * HC * sizeof(float));
         moved |= hc_inv_rms.ensure(std::max(T_pad, NS_pad) * HC * sizeof(float));
         moved |= sublayer_in.ensure(T_pad * H * sizeof(fp16));
         moved |= sublayer_out.ensure(T_pad * H * sizeof(float));
 
+        if (export_layer_mask != 0 && !export_layers.empty()) {
+            moved |= exported_layer_hidden.ensure(export_layers.size() * T * HC_H * sizeof(fp16));
+        }
+
         if (has_ple) {
             size_t ple_bytes = T * ngram.num_heads * ngram.row_words * sizeof(uint16_t);
             moved |= d_ple_packed[0].ensure(ple_bytes);
             moved |= d_ple_packed[1].ensure(ple_bytes);
-            if (capture_mtp_hidden) {
-                // Keep a small dedicated buffer live across layers for MTP verify PLE commit.
-                moved |= ple_normed_conv.ensure(static_cast<size_t>(SUFFIX_ROWS) * HC_H * sizeof(fp16));
+            if (capture_mtp_hidden || verify) {
+                // Keep a dedicated buffer live across layers for speculative verify PLE commit.
+                const size_t ple_verify_rows = verify ? std::max<size_t>(SUFFIX_ROWS, T) : static_cast<size_t>(SUFFIX_ROWS);
+                moved |= ple_normed_conv.ensure(ple_verify_rows * HC_H * sizeof(fp16));
             }
+        }
+
+        if (verify && uses_d256_gqa8()) {
+            const size_t parts = static_cast<size_t>(attn_d256_partitions(1, static_cast<int>(NH / 8)));
+            moved |= st.exl_scratch.partial.ensure(T * parts * NH * sizeof(Partial256));
         }
 
         // Compute watermark across mutually exclusive single-stream stages.
         const size_t hc_rows = std::max(T_pad, NS_pad);
         size_t stage_need = std::max(
-            hc_view(hc_rows, nullptr).bytes,
-            hc_view(static_cast<size_t>(SUFFIX_ROWS), nullptr).bytes);
+            hc_view(hc_rows, nullptr, verify != nullptr).bytes,
+            hc_view(static_cast<size_t>(SUFFIX_ROWS), nullptr, verify != nullptr).bytes);
         if (has_ple) {
             stage_need = std::max(stage_need, ple_view(T, nullptr).bytes);
         }
@@ -4371,7 +4404,7 @@ struct Engine {
             HC > 0 && H > 0 && RANK == 256 &&
             vec4_norm && (HC_H & 7) == 0;
 
-        const HcView hcv = hc_view(static_cast<size_t>(rows), stage_scratch.ptr);
+        const HcView hcv = hc_view(static_cast<size_t>(rows), stage_scratch.ptr, verify);
 
         if (fast_small_t) {
             const bool do_inject = (out_post != nullptr) && (hc.inject.ptr != nullptr);
@@ -4988,15 +5021,12 @@ struct Engine {
     template <typename State>
     bool run_moe_routed_experts(State& st, const RoutedExperts& experts, const MoeView& mv,
                                 int T, int H, int MOE_I, int E, int K, bool verify, bool int8) {
-        if (verify && T > MOE_SMALL_MAX_T) {
-            if (!launch_moe_wide_routed_experts(
-                    st.stream, sublayer_in.as<fp16>(), mv.topk_idx, mv.topk_w,
-                    experts.gate, experts.up, experts.down, mv.wide,
-                    mv.partial_g, mv.partial_g_bytes,
-                    mv.x_rot_g, mv.down_out_ungrouped, sublayer_out.as<float>(),
-                    T, H, MOE_I, E, K)) {
-                throw std::runtime_error("unsupported wide expert shape");
-            }
+        if (verify && T == MOE_WIDE_ROWS && launch_moe_wide_routed_experts(
+                st.stream, sublayer_in.as<fp16>(), mv.topk_idx, mv.topk_w,
+                experts.gate, experts.up, experts.down, mv.wide,
+                mv.partial_g, mv.partial_g_bytes,
+                mv.x_rot_g, mv.down_out_ungrouped, sublayer_out.as<float>(),
+                T, H, MOE_I, E, K)) {
             return true;
         }
         // Keep ordinary prefill and continuous batches on their original split-K path.
@@ -5070,7 +5100,9 @@ struct Engine {
         int T,
         int num_seqs,
         int max_blocks_stride,
-        uint32_t max_q_len
+        uint32_t max_q_len,
+        const ushort2* image_grid = nullptr,
+        const QsaRopePos* qsa_pos_ptr = nullptr
     ) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         run_hc_mix(st, experts.attn_hc, streams, T, sublayer_in.as<fp16>(), nullptr);
@@ -5079,7 +5111,7 @@ struct Engine {
 
         project_kv(st, experts, fa, T, H);
 
-        write_attention_cache(st, experts, meta, fa, layer_k_cache, layer_v_cache, T, 0);
+        write_attention_cache(st, experts, meta, fa, layer_k_cache, layer_v_cache, T, 0, image_grid);
 
         if (qsa_active) {
             const int idx_h = static_cast<int>(cfg.indexer_n_heads);
@@ -5088,7 +5120,7 @@ struct Engine {
                           fa.qsa_qk, st.exl_scratch, false);
             run_qsa_pool_and_history(
                 st, fa, experts, layer_qsa_raw_k_hist, layer_qsa_hist_len, layer_qsa_pooled_k,
-                meta, seq_slots_dev, num_seqs, max_blocks_stride, max_q_len);
+                meta, seq_slots_dev, num_seqs, max_blocks_stride, max_q_len, qsa_pos_ptr);
         }
     }
 
@@ -5208,8 +5240,10 @@ struct Engine {
             T, HC_FAST_MAX_ROWS, HC, H, static_cast<int>(cfg.hc_lowrank),
             streams_buf.as<float>(), nullptr, hcv_check.work,
             sublayer_in.as<fp16>(), hcv_check.tmp);
-        const bool compact = int8 && fuse_hc_apply && hc_fused_up_ok && T >= hc_prefill::FUSED_UP_MIN_ROWS;
+        const bool compact = int8 && fuse_hc_apply && hc_fused_up_ok && T >= hc_prefill::FUSED_UP_MIN_ROWS &&
+            export_layer_mask == 0;
         bool pending_apply = false;
+        size_t export_slot = 0;
         const auto* offload = !capture && !verify && T >= OffloadPool::PREFETCH_ROWS &&
             st.qwen4_offload && !st.qwen4_offload->layers.empty() ? st.qwen4_offload.get() : nullptr;
         if (offload) offload->prefetch(0, st.stream, st.copy_stream);
@@ -5369,15 +5403,27 @@ struct Engine {
             }
 
             // --- MoE MLP sublayer ---
-            const bool defer_mlp_apply = fuse_hc_apply &&
+            const bool export_this_layer = (export_layer_mask != 0) && (((export_layer_mask >> l) & 1ULL) != 0);
+            const bool defer_mlp_apply = fuse_hc_apply && !export_this_layer &&
                 (l + 1 < model_cfg.num_hidden_layers) &&
                 !(has_ple && static_cast<int32_t>(l + 1) == cfg.ple_layer_idx);
             // Only the deferred residual between layers may stay compact. PLE,
-            // the final mixer and MTP export always consume FP32 streams.
+            // the final mixer and MTP/layer export always consume FP32 streams.
             run_moe_sublayer(st, ly, streams_buf.as<float>(), T, fuse_hc_apply, defer_mlp_apply,
                              verify != nullptr, offload ? offload->ready[l % 2] : nullptr,
                              {compact && pending_apply, compact && defer_mlp_apply}, int8);
             pending_apply = defer_mlp_apply;
+            if (export_this_layer) {
+                size_t n = static_cast<size_t>(T) * HC_H;
+                fp16* dst = exported_layer_hidden.as<fp16>() + export_slot * n;
+                streams_f32_to_f16_kernel<<<(n + 255) / 256, 256, 0, st.stream>>>(
+                    streams_buf.as<float>(), dst, n);
+                check_cuda(cudaGetLastError(), "streams_f32_to_f16_kernel(export)");
+                ++export_slot;
+            }
+        }
+        if (export_layer_mask != 0) {
+            exported_layer_hidden_rows = T;
         }
 
         // Export pre-collapse stream stack in FP16 when Qwen4 MTP is enabled.
@@ -5402,7 +5448,7 @@ struct Engine {
         run_hc_mix(st, final_mixer, final_in, NS,
                    st.sample_hidden_buf.template as<fp16>(), nullptr, verify != nullptr);
 
-        if (verify && NS > HC_FAST_MAX_ROWS) {
+        if (verify && NS > HC_FAST_MAX_ROWS && st.lm_head.quantized.size() == 1) {
             project_rows(st, st.lm_head.quantized[0], NS, H, st.sample_hidden_buf.template as<fp16>(),
                          st.logits_buf.template as<fp16>(), false, true);
         } else {

@@ -71,7 +71,27 @@ __device__ __forceinline__ void mtp_norm_transform(
     }
 }
 
-// One pair of independent blocks per token. The embedding can use GPU token relay.
+// Gathers raw FP16 token embeddings into a contiguous [T, H] buffer so vision slices can
+// overwrite image placeholder rows before MTP input normalization.
+__global__ void mtp_gather_embed_kernel(
+    const fp16* __restrict__ embed_table,
+    const uint32_t* __restrict__ tokens,
+    const uint32_t* __restrict__ prev_tokens,
+    fp16* __restrict__ out,
+    int H
+) {
+    const int t = blockIdx.x;
+    int32_t id = static_cast<int32_t>(tokens[t]);
+    uint32_t token = (id < 0 && prev_tokens) ? prev_tokens[~id] : static_cast<uint32_t>(id);
+    const fp16* src = embed_table + static_cast<size_t>(token) * H;
+    fp16* dst = out + static_cast<size_t>(t) * H;
+    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
+// One pair of independent blocks per token. The embedding can use GPU token relay
+// or a pre-materialized [T, H] embedding buffer (for vision prefill priming).
 // Hidden rows: -1 for zero, nonnegative for a target row, <= -2 for a carry slot.
 __global__ void mtp_norm_inputs_kernel(
     const fp16* __restrict__ target,
@@ -79,6 +99,7 @@ __global__ void mtp_norm_inputs_kernel(
     const fp16* __restrict__ direct,
     const int32_t* __restrict__ hidden_src,
     const fp16* __restrict__ embed_table,
+    const fp16* __restrict__ direct_emb,
     const uint32_t* __restrict__ tokens,
     const uint32_t* __restrict__ prev_tokens,
     const fp16* __restrict__ hidden_w,
@@ -93,9 +114,13 @@ __global__ void mtp_norm_inputs_kernel(
     const bool emb = blockIdx.x & 1;
     const fp16* src = nullptr;
     if (emb) {
-        int32_t id = static_cast<int32_t>(tokens[t]);
-        uint32_t token = id < 0 ? prev_tokens[~id] : static_cast<uint32_t>(id);
-        src = embed_table + static_cast<size_t>(token) * H;
+        if (direct_emb) {
+            src = direct_emb + static_cast<size_t>(t) * H;
+        } else {
+            int32_t id = static_cast<int32_t>(tokens[t]);
+            uint32_t token = id < 0 ? prev_tokens[~id] : static_cast<uint32_t>(id);
+            src = embed_table + static_cast<size_t>(token) * H;
+        }
     } else if (!hidden_src) {
         src = direct + static_cast<size_t>(t) * flat_dim;
     } else {
@@ -308,6 +333,11 @@ struct Engine {
     PinnedBuf h_carry_src;
     PinnedBuf h_carry_dst;
     PinnedBuf h_draft_tokens;
+    // Double-buffered pinned staging for overlapped non-speculative submit_step priming.
+    PinnedBuf h_step_meta_packed[2];
+    PinnedBuf h_step_hidden_src[2];
+    PinnedBuf h_step_carry_src[2];
+    PinnedBuf h_step_carry_dst[2];
 
     bool initialized = false;
     uint64_t buf_gen = 0;
@@ -342,9 +372,6 @@ struct Engine {
         std::vector<int32_t> slots;
         slots.reserve(n);
         for (size_t i = 0; i < n; ++i) {
-            if (q4.seq_has_vision(ids[i])) {
-                throw std::runtime_error("Qwen4 MTP rounds are not supported with image inputs");
-            }
             const int slot = q4.find_seq_slot(ids[i]);
             if (slot < 0) throw std::runtime_error("MTP batch has an unknown sequence");
             if (std::find(slots.begin(), slots.end(), slot) != slots.end()) {
@@ -460,7 +487,10 @@ struct Engine {
         fp16* out_hidden_dev,
         int sample_count,
         uint32_t* sample_out_tokens_dev,
-        const DraftHeadView* draft_head = nullptr
+        const DraftHeadView* draft_head = nullptr,
+        const fp16* direct_emb_dev = nullptr,
+        const ushort2* image_grid = nullptr,
+        fp16* save_logits_dst = nullptr
     ) {
         const int H = static_cast<int>(q4.model_cfg.hidden_size);
         const int HC = static_cast<int>(q4.cfg.hc_count);
@@ -479,7 +509,8 @@ struct Engine {
         fp16* normed_emb = normed_hidden + total_stream_elems;
         mtp_norm_inputs_kernel<<<2u * T, 256, 0, st.stream>>>(
             q4.mtp_target_hidden.as<fp16>(), carry_hidden.as<fp16>(), direct_hidden_dev,
-            hidden_src_dev, st.embed_tokens.template as<fp16>(), meta.tokens, prev_tokens_dev,
+            hidden_src_dev, st.embed_tokens.template as<fp16>(), direct_emb_dev,
+            meta.tokens, prev_tokens_dev,
             pre_fc_norm_hidden.as<fp16>(), pre_fc_norm_embedding.as<fp16>(),
             fused_4bit ? fc_hidden.suh.as<fp16>() : nullptr,
             fused_4bit ? fc_embedding.suh.as<fp16>() : nullptr,
@@ -499,6 +530,8 @@ struct Engine {
             check_cuda(cudaGetLastError(), "mtp_combine_streams_kernel");
         }
 
+        const auto* qsa_pos_ptr = q4.qsa_pos_cache.template as<qwen4_kv::QsaRopePos>();
+
         // Fast KV-only path when neither hidden export nor sampling is requested (prefill priming / post-verify refill).
         if (!out_hidden_dev && sample_count <= 0) {
             q4.run_full_attention_kv_only(
@@ -507,7 +540,8 @@ struct Engine {
                 q4.qsa_active ? qsa_raw_k_hist.as<fp16>() : nullptr,
                 qsa_hist_len,
                 q4.qsa_active ? qsa_pooled_k_cache.as<fp16>() : nullptr,
-                streams, meta, seq_slots_dev, T, num_seqs, max_blocks_stride, max_q_len);
+                streams, meta, seq_slots_dev, T, num_seqs, max_blocks_stride, max_q_len,
+                image_grid, qsa_pos_ptr);
             return;
         }
 
@@ -519,7 +553,8 @@ struct Engine {
             qsa_hist_len,
             q4.qsa_active ? qsa_pooled_k_cache.as<fp16>() : nullptr,
             streams, meta, seq_slots_dev, T, num_seqs, max_blocks_stride,
-            use_qsa_sparse, max_q_len, qwen4::Engine::AttentionPass::Draft);
+            use_qsa_sparse, max_q_len, qwen4::Engine::AttentionPass::Draft,
+            image_grid, qsa_pos_ptr);
 
         q4.run_moe_sublayer(st, layer, streams, T);
 
@@ -543,10 +578,19 @@ struct Engine {
         q4.run_hc_mix(st, final_mixer, mixer_in, sample_count,
                       st.sample_hidden_buf.template as<fp16>(), nullptr);
 
-        if (draft_head && draft_head->active_blocks > 0 && sample_count == 1) {
+        if (!save_logits_dst && draft_head && draft_head->active_blocks > 0 && sample_count == 1) {
             DraftHeadState::launch_draft_head(
                 st.stream, st.lm_head.quantized[0], st.lm_head.inputs,
                 st.sample_hidden_buf.template as<fp16>(), *draft_head, sample_out_tokens_dev);
+            return;
+        }
+
+        if (save_logits_dst) {
+            DeviceBuf logits_view = DeviceBuf::view(save_logits_dst, static_cast<size_t>(sample_count) * V * sizeof(fp16));
+            st.project(st.lm_head, sample_count, st.sample_hidden_buf, logits_view, false, false);
+            sample_logits_kernel<<<sample_count, 256, 0, st.stream>>>(
+                save_logits_dst, meta.sampling, sample_out_tokens_dev, sample_count, V);
+            check_cuda(cudaGetLastError(), "sample_logits_kernel(mtp,save_logits)");
             return;
         }
 
@@ -772,6 +816,127 @@ struct Engine {
         if (staged_h2d) {
             record_staging(st.stream);
             staging_guard.finish_recorded();
+        }
+    }
+
+    // Overlapped non-speculative step priming: uses double-buffered pinned staging indexed by
+    // `slot_idx` (0 or 1) so consecutive submit_step calls never stall on host staging events.
+    // Supports GPU token relay (`prev_sample_slots` + `prev_tokens_dev`) and vision slices (`media`).
+    template <typename State>
+    void sync_from_target_step(
+        State& st,
+        qwen4::Engine& q4,
+        uint32_t slot_idx,
+        const uint32_t* token_ids_ptr, size_t T,
+        const int32_t* prev_sample_slots_ptr, size_t prev_sample_slots_len,
+        const uint32_t* prev_tokens_dev,
+        const int32_t* hidden_indices_ptr,
+        const uint32_t* positions_ptr,
+        const int32_t* slot_mapping_ptr,
+        const uint32_t* query_starts_ptr,
+        const uint32_t* context_lens_ptr,
+        const uint64_t* seq_ids_ptr, size_t num_seqs,
+        const int32_t* block_tables_ptr, size_t block_tables_len,
+        uint32_t max_blocks_per_seq,
+        const int32_t* next_carry_indices_ptr,
+        const vision::Batch* media
+    ) {
+        if (!initialized) throw std::runtime_error("Qwen4 MTP engine is not finalized");
+        if (poisoned) throw std::runtime_error("Qwen4 MTP engine is poisoned after a CUDA stream failure");
+        const int H = static_cast<int>(q4.model_cfg.hidden_size);
+        const int HC_H = static_cast<int>(q4.cfg.hc_count * q4.model_cfg.hidden_size);
+        const auto seq_slots = sequence_slots(q4, seq_ids_ptr, num_seqs);
+
+        uint32_t max_ctx_len = 0, max_q_len = 0;
+        std::vector<int32_t> hidden_src_host(T);
+        for (size_t s = 0; s < num_seqs; ++s) {
+            uint32_t qs = query_starts_ptr[s];
+            uint32_t qe = query_starts_ptr[s + 1];
+            uint32_t q_len = qe - qs;
+            if (context_lens_ptr[s] > max_ctx_len) max_ctx_len = context_lens_ptr[s];
+            if (q_len > max_q_len) max_q_len = q_len;
+            int slot = seq_slots[s];
+            for (uint32_t i = qs; i < qe; ++i) {
+                int32_t hi = hidden_indices_ptr[i];
+                if (hi == -2) {
+                    hidden_src_host[i] = -1;
+                } else if (hi == -1) {
+                    if (static_cast<size_t>(slot) >= carry_valid.size() || !carry_valid[slot]) {
+                        throw std::runtime_error("mtp_sync_step requested carry_hidden for uninitialized sequence");
+                    }
+                    hidden_src_host[i] = -(slot + 2);
+                } else {
+                    hidden_src_host[i] = hi;
+                }
+            }
+        }
+
+        ensure_carry_capacity(q4.pool_capacity, HC_H, st.stream);
+        const uint32_t buf_slot = slot_idx & 1u;
+
+        // Upload seq_slots and next_carry_indices using double-buffered pinned staging (no wait_staging).
+        h_step_carry_dst[buf_slot].ensure(num_seqs * sizeof(int32_t));
+        h_step_carry_src[buf_slot].ensure(num_seqs * sizeof(int32_t));
+        if (d_carry_dst.ensure(num_seqs * sizeof(int32_t))) ++buf_gen;
+        if (d_carry_src.ensure(num_seqs * sizeof(int32_t))) ++buf_gen;
+        std::memcpy(h_step_carry_dst[buf_slot].ptr, seq_slots.data(), num_seqs * sizeof(int32_t));
+        std::memcpy(h_step_carry_src[buf_slot].ptr, next_carry_indices_ptr, num_seqs * sizeof(int32_t));
+        check_cuda(cudaMemcpyAsync(d_carry_dst.ptr, h_step_carry_dst[buf_slot].ptr, num_seqs * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, st.stream), "upload mtp step seq slots");
+        check_cuda(cudaMemcpyAsync(d_carry_src.ptr, h_step_carry_src[buf_slot].ptr, num_seqs * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, st.stream), "upload mtp step carry src");
+
+        if (T > 0) {
+            size_t meta_bytes = StepMetadata::bytes(T, 0, num_seqs, block_tables_len);
+            ensure_scratchpads(st, q4, T, 0, num_seqs, block_tables_len);
+            h_step_meta_packed[buf_slot].ensure(meta_bytes);
+            h_step_hidden_src[buf_slot].ensure(T * sizeof(int32_t));
+            std::memcpy(h_step_hidden_src[buf_slot].ptr, hidden_src_host.data(), T * sizeof(int32_t));
+            StepMetadata hmeta(h_step_meta_packed[buf_slot].ptr, T, 0, num_seqs);
+            for (size_t i = 0; i < T; ++i) {
+                int32_t prev = prev_sample_slots_len ? prev_sample_slots_ptr[i] : -1;
+                hmeta.tokens[i] = prev < 0 ? token_ids_ptr[i] : static_cast<uint32_t>(~prev);
+            }
+            std::memcpy(hmeta.positions, positions_ptr, T * sizeof(uint32_t));
+            std::memcpy(hmeta.slots, slot_mapping_ptr, T * sizeof(int32_t));
+            std::memcpy(hmeta.contexts, context_lens_ptr, num_seqs * sizeof(uint32_t));
+            std::memcpy(hmeta.starts, query_starts_ptr, (num_seqs + 1) * sizeof(uint32_t));
+            std::memcpy(hmeta.tables, block_tables_ptr, block_tables_len * sizeof(int32_t));
+
+            check_cuda(cudaMemcpyAsync(d_meta_packed.ptr, h_step_meta_packed[buf_slot].ptr, meta_bytes,
+                                       cudaMemcpyHostToDevice, st.stream), "upload mtp step metadata");
+            check_cuda(cudaMemcpyAsync(d_hidden_src.ptr, h_step_hidden_src[buf_slot].ptr, T * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, st.stream), "upload mtp step hidden_src");
+
+            StepMetadata dmeta(d_meta_packed.ptr, T, 0, num_seqs);
+            const fp16* direct_emb = nullptr;
+            const ushort2* img_grid = nullptr;
+            if (media && media->count > 0) {
+                fp16* emb_buf = q4.sublayer_in.as<fp16>();
+                mtp_gather_embed_kernel<<<static_cast<uint32_t>(T), 256, 0, st.stream>>>(
+                    st.embed_tokens.template as<fp16>(), dmeta.tokens, prev_tokens_dev, emb_buf, H);
+                check_cuda(cudaGetLastError(), "mtp_gather_embed_kernel");
+                media->apply(st.stream, emb_buf, H, 0);
+                direct_emb = emb_buf;
+                img_grid = media->grid;
+            }
+            bool use_qsa_sparse = q4.qsa_active && max_ctx_len > static_cast<uint32_t>(q4.qsa_sparse_threshold);
+            run_layer_forward_explicit(
+                st, q4, dmeta, q4.qsa_active ? d_carry_dst.as<int32_t>() : nullptr,
+                static_cast<int>(T), static_cast<int>(num_seqs),
+                static_cast<int>(max_blocks_per_seq), use_qsa_sparse, max_q_len,
+                prev_tokens_dev, d_hidden_src.as<int32_t>(), nullptr, nullptr, 0, nullptr,
+                nullptr, direct_emb, img_grid, nullptr);
+        }
+
+        mtp_copy_carry_kernel<<<static_cast<uint32_t>(num_seqs), 256, 0, st.stream>>>(
+            q4.mtp_target_hidden.as<fp16>(), d_carry_src.as<int32_t>(), d_carry_dst.as<int32_t>(),
+            carry_hidden.as<fp16>(), HC_H);
+        check_cuda(cudaGetLastError(), "mtp_copy_carry_kernel(step)");
+        for (size_t s = 0; s < num_seqs; ++s) {
+            if (next_carry_indices_ptr[s] >= 0) {
+                carry_valid[seq_slots[s]] = 1;
+            }
         }
     }
 

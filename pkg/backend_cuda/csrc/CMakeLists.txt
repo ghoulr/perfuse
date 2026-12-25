@@ -66,6 +66,7 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_mtp_head.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_mtp.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_ngram.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/speculative_proposer.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_mtp_rounds.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/q5_k.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/cohere.cuh"
@@ -100,3 +101,17 @@ add_custom_command(
     VERBATIM
 )
 add_custom_target(check_qwen4_kv DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_qwen4_kv")
+
+set(SPECULATIVE_TEST "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test_cuda_speculative.cu")
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_speculative"
+    COMMAND "${CLANGXX_BIN}" ${CUDA_FLAGS} -Wall -Wextra -x cuda "${SPECULATIVE_TEST}"
+        -x none ${CUDA_RUNTIME} "${OUT_SO}" "-Wl,-rpath,${CMAKE_CURRENT_BINARY_DIR}"
+        -o "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_speculative"
+    DEPENDS "${SPECULATIVE_TEST}" "${CMAKE_CURRENT_SOURCE_DIR}/sampling.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_ngram.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/speculative_proposer.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.h" "${OUT_SO}"
+    VERBATIM
+)
+add_custom_target(check_speculative DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_speculative")

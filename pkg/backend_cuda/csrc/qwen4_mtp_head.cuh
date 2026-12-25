@@ -195,11 +195,16 @@ __global__ void mtp_head_mark_tokens_kernel(
     uint32_t q_start,
     uint32_t q_end,
     uint32_t* __restrict__ prompt_mask,
-    int n128
+    int n128,
+    const uint32_t* __restrict__ prev_tokens = nullptr,
+    const uint8_t* __restrict__ skip_mask = nullptr
 ) {
     uint32_t i = q_start + blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= q_end) return;
-    int b = static_cast<int>(tokens[i] >> 7);
+    if (skip_mask && skip_mask[i]) return;
+    int32_t id = static_cast<int32_t>(tokens[i]);
+    uint32_t tok = (id < 0 && prev_tokens) ? prev_tokens[~id] : static_cast<uint32_t>(id);
+    int b = static_cast<int>(tok >> 7);
     if (b >= 0 && b < n128) {
         atomicOr(&prompt_mask[b >> 5], 1u << (b & 31));
     }
@@ -388,7 +393,9 @@ struct DraftHeadState {
         uint32_t q_start,
         uint32_t q_end,
         bool is_pos_zero,
-        cudaStream_t stream
+        cudaStream_t stream,
+        const uint32_t* prev_tokens_dev = nullptr,
+        const uint8_t* skip_mask_dev = nullptr
     ) {
         if (!enabled || seq_slot < 0 || seq_slot >= capacity) return;
         if (is_pos_zero) {
@@ -399,7 +406,7 @@ struct DraftHeadState {
             mtp_head_mark_tokens_kernel<<<(len + 255) / 256, 256, 0, stream>>>(
                 d_tokens, q_start, q_end,
                 seq_prompt_mask.as<uint32_t>() + static_cast<size_t>(seq_slot) * mask_words,
-                n128);
+                n128, prev_tokens_dev, skip_mask_dev);
             check_cuda(cudaGetLastError(), "mtp_head_mark_tokens_kernel");
         }
     }

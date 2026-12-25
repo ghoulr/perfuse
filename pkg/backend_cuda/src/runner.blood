@@ -87,6 +87,24 @@ shareable extern service CudaFfi {
         mut out_count: u32,
         mut suffix_ready: u32,
     ) -> i32 = "perfuse_cuda_collect_mtp_round_info"
+    fn submit_speculative_round(
+        handle: u64,
+        seqs: [core.SpecSeq],
+        block_tables: [i32],
+        external_draft_tokens: [u32],
+        mut out_slot: u32,
+    ) -> i32 = "perfuse_cuda_submit_speculative_round"
+    fn collect_speculative_round(
+        handle: u64,
+        slot: u32,
+        mut out_tokens: [u32],
+        mut out_counts: [u32],
+        mut out_suffix_ready: [u32],
+    ) -> i32 = "perfuse_cuda_collect_speculative_round"
+    fn configure_hidden_export(
+        handle: u64,
+        layer_mask: u64,
+    ) -> i32 = "perfuse_cuda_configure_qwen4_hidden_export"
     fn save_prefix_snapshot(
         handle: u64,
         seq_id: u64,
@@ -313,6 +331,45 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
             fail core.EngineError.Backend { msg: fetch_last_error() }
         }
         core.MtpResult { count, suffix_ready: ready != 0u32 }
+    }
+
+    fn submit_speculative_round(
+        handle: u64,
+        batch: core.SpecRoundBatch,
+    ) -> u32 fails { core.EngineError } {
+        let slot = 0u32
+        let rc = CudaFfi.submit_speculative_round(
+            handle,
+            batch.seqs.view_of(),
+            batch.block_tables.view_of(),
+            batch.external_draft_tokens.view_of(),
+            mut slot,
+        )
+        if rc != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+        slot
+    }
+
+    fn collect_speculative_round(
+        handle: u64,
+        slot: u32,
+        mut out_tokens: [u32],
+        mut out_counts: [u32],
+        mut out_suffix_ready: [u32],
+    ) fails { core.EngineError } {
+        let rc = CudaFfi.collect_speculative_round(
+            handle, slot, mut out_tokens, mut out_counts, mut out_suffix_ready,
+        )
+        if rc != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+    }
+
+    fn configure_hidden_export(handle: u64, layer_mask: u64) fails { core.EngineError } {
+        if CudaFfi.configure_hidden_export(handle, layer_mask) != 0i32 {
+            fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
+        }
     }
 
     fn release_seq(handle: u64, seq_id: u64) {

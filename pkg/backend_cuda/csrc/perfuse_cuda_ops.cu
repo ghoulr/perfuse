@@ -3424,9 +3424,8 @@ struct Qwen3CudaState {
         }
         if (qwen4_mtp_rounds) {
             qwen4_mtp_rounds->validate_submit_step(
-                *qwen4, *qwen4_mtp, slots[0].pending || slots[1].pending,
-                prev_sample_slots_ptr, prev_sample_slots_len,
-                token_ids_len, positions_ptr, query_starts_ptr, context_lens_ptr,
+                *qwen4, *qwen4_mtp,
+                positions_ptr, query_starts_ptr, context_lens_ptr,
                 seq_ids_ptr, num_seqs, vision_seqs);
         }
 
@@ -3515,7 +3514,7 @@ struct Qwen3CudaState {
             if (qwen4_mtp) {
                 for (size_t s = 0; s < num_seqs; ++s) {
                     uint32_t q_len = query_starts_ptr[s + 1] - query_starts_ptr[s];
-                    if (context_lens_ptr[s] == q_len || (!vision_seqs.empty() && vision_seqs[s])) {
+                    if (context_lens_ptr[s] == q_len) {
                         int slot_id = qwen4->find_seq_slot(seq_ids_ptr[s]);
                         qwen4_mtp->invalidate_seq(slot_id);
                         if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot_id);
@@ -3539,12 +3538,15 @@ struct Qwen3CudaState {
                                        cudaMemcpyDeviceToDevice, stream), "snapshot samples");
         }
         if (qwen4_mtp_rounds) {
+            const uint32_t* step_prev_tokens = slots[next_slot ^ 1].snapshot.as<uint32_t>();
             qwen4_mtp_rounds->auto_prime_after_step(
-                *this, *qwen4, *qwen4_mtp,
-                token_ids_ptr, T, positions_ptr, slot_mapping_ptr,
-                query_starts_ptr, query_starts_len, context_lens_ptr, context_lens_len,
+                *this, *qwen4, *qwen4_mtp, next_slot,
+                token_ids_ptr, T, prev_sample_slots_ptr, prev_sample_slots_len, step_prev_tokens,
+                positions_ptr, slot_mapping_ptr,
+                query_starts_ptr, context_lens_ptr,
                 seq_ids_ptr, num_seqs, block_tables_ptr, block_tables_len, max_blocks_per_seq,
-                StepMetadata(d_meta_packed.ptr, T, NS, num_seqs), vision_seqs);
+                StepMetadata(d_meta_packed.ptr, T, NS, num_seqs),
+                vision_ptr, vision_len, media.count ? &media : nullptr);
         }
         check_cuda(cudaEventRecord(slot.computed, stream), "record compute");
         check_cuda(cudaStreamWaitEvent(copy_stream, slot.computed, 0), "wait for samples");
@@ -4585,7 +4587,148 @@ int32_t perfuse_cuda_collect_mtp_round_info(
         if (!state->finalized || !state->qwen4 || !state->qwen4_mtp || !state->qwen4_mtp_rounds) {
             throw std::runtime_error("Qwen4 MTP rounds mode is not enabled and finalized");
         }
-        state->qwen4_mtp_rounds->collect_round(*state->qwen4, *state->qwen4_mtp, slot, tokens, tokens_len, count, suffix_ready);
+        state->qwen4_mtp_rounds->collect_round(*state, *state->qwen4, *state->qwen4_mtp, slot, tokens, tokens_len, count, suffix_ready);
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_configure_qwen4_hidden_export(uint64_t handle, uint64_t layer_mask) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        if (!state->qwen4) {
+            throw std::runtime_error("hidden export requires a Qwen4 model");
+        }
+        if (state->slots[0].pending || state->slots[1].pending ||
+            (state->qwen4_mtp_rounds && state->qwen4_mtp_rounds->pending)) {
+            throw std::runtime_error("cannot reconfigure hidden export while a step or round is pending");
+        }
+        state->qwen4->configure_layer_hidden_export(layer_mask);
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_qwen4_copy_exported_hidden(
+    uint64_t handle,
+    uint32_t layer_idx,
+    uint16_t* dst,
+    size_t dst_elems,
+    uint32_t* out_rows
+) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        if (!state->finalized || !state->qwen4) {
+            throw std::runtime_error("Qwen4 model is not finalized");
+        }
+        auto& q4 = *state->qwen4;
+        auto it = std::find(q4.export_layers.begin(), q4.export_layers.end(), layer_idx);
+        if (it == q4.export_layers.end()) {
+            throw std::runtime_error("requested layer_idx is not enabled in export_layer_mask");
+        }
+        const size_t slot = static_cast<size_t>(it - q4.export_layers.begin());
+        const size_t rows = static_cast<size_t>(q4.exported_layer_hidden_rows);
+        const size_t row_elems = static_cast<size_t>(q4.cfg.hc_count) * q4.model_cfg.hidden_size;
+        const size_t need = rows * row_elems;
+        if (out_rows) *out_rows = static_cast<uint32_t>(rows);
+        if (need == 0) return 0;
+        if (!dst || dst_elems < need) {
+            throw std::runtime_error("copy_exported_hidden dst buffer null or too small");
+        }
+        check_cuda(cudaStreamSynchronize(state->stream), "sync stream before copy exported hidden");
+        const __half* src = q4.exported_layer_hidden.as<__half>() + slot * need;
+        check_cuda(cudaMemcpy(dst, src, need * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+                   "copy exported hidden D2H");
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_submit_speculative_round(
+    uint64_t handle,
+    const PerfuseCudaSpecSeq* seqs,
+    size_t num_seqs,
+    const int32_t* block_tables,
+    size_t block_tables_len,
+    const uint32_t* external_draft_tokens,
+    size_t external_draft_tokens_len,
+    uint32_t* out_slot
+) {
+    static_assert(sizeof(PerfuseCudaSpecSeq) == 56, "PerfuseCudaSpecSeq ABI layout must be 56 bytes");
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+    bool mutated_gpu = false;
+    std::vector<int> mutated_seq_slots;
+    try {
+        if (!out_slot) throw std::runtime_error("null out_slot");
+        if (!state->finalized || !state->qwen4 || !state->qwen4_mtp || !state->qwen4_mtp_rounds) {
+            throw std::runtime_error("Qwen4 speculative rounds mode is not enabled and finalized");
+        }
+        *out_slot = state->qwen4_mtp_rounds->submit_speculative_round(
+            *state, *state->qwen4, *state->qwen4_mtp,
+            state->slots[0].pending || state->slots[1].pending,
+            seqs, num_seqs, block_tables, block_tables_len,
+            external_draft_tokens, external_draft_tokens_len,
+            mutated_gpu, mutated_seq_slots);
+        return 0;
+    } catch (const std::exception& e) {
+        if (mutated_gpu) {
+            bool sync_ok = true;
+            if (state->stream && cudaStreamSynchronize(state->stream) != cudaSuccess) sync_ok = false;
+            if (state->copy_stream && cudaStreamSynchronize(state->copy_stream) != cudaSuccess) sync_ok = false;
+            if (state->qwen4) {
+                if (state->qwen4->ple_stream && cudaStreamSynchronize(state->qwen4->ple_stream) != cudaSuccess) {
+                    sync_ok = false;
+                }
+                state->qwen4->invalidate_decode();
+                state->qwen4->mtp_target_hidden_rows = 0;
+            }
+            if (state->qwen4_mtp) {
+                for (int sl : mutated_seq_slots) state->qwen4_mtp->invalidate_seq(sl);
+                if (!sync_ok) state->qwen4_mtp->poisoned = true;
+            }
+            if (state->qwen4_mtp_rounds) {
+                for (int sl : mutated_seq_slots) state->qwen4_mtp_rounds->invalidate_seq(sl);
+                state->qwen4_mtp_rounds->invalidate_graphs();
+            }
+        }
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_collect_speculative_round(
+    uint64_t handle,
+    uint32_t slot,
+    uint32_t* out_tokens,
+    size_t out_tokens_len,
+    uint32_t* out_counts,
+    size_t out_counts_len,
+    uint32_t* out_suffix_ready,
+    size_t out_suffix_ready_len
+) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        if (!state->finalized || !state->qwen4 || !state->qwen4_mtp || !state->qwen4_mtp_rounds) {
+            throw std::runtime_error("Qwen4 speculative rounds mode is not enabled and finalized");
+        }
+        state->qwen4_mtp_rounds->collect_speculative_round(
+            *state, *state->qwen4, *state->qwen4_mtp, slot,
+            out_tokens, out_tokens_len, out_counts, out_counts_len,
+            out_suffix_ready, out_suffix_ready_len);
         return 0;
     } catch (const std::exception& e) {
         set_error(e.what());
