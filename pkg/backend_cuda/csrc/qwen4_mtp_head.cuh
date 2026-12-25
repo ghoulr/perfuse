@@ -231,10 +231,10 @@ __global__ void mtp_head_extract_block_max_kernel(
     }
 }
 
-// Only confirmed rows contribute to the next draft vocabulary.
+// Start with prompt blocks, then update scores only from verified rows.
 __global__ void mtp_head_update_select_blocks_kernel(
     const float* __restrict__ row_blk_max,        // [max_k, n128]
-    const uint32_t* __restrict__ result_buf,      // result_buf[0] = A
+    const uint32_t* __restrict__ result_buf,      // Null before the first verification, otherwise [A, tokens...]
     const int32_t* __restrict__ seq_slot_ptr,
     float* __restrict__ seq_scores_pool,           // [cap, n128]
     const uint32_t* __restrict__ prompt_mask_pool, // [cap, mask_words]
@@ -246,9 +246,7 @@ __global__ void mtp_head_update_select_blocks_kernel(
 ) {
     const int tid = threadIdx.x;
     const int seq_slot = seq_slot_ptr[0];
-    int A = static_cast<int>(result_buf[0]);
-    if (A <= 0) return;
-    if (A > max_k) A = max_k;
+    const int A = result_buf ? min(static_cast<int>(result_buf[0]), max_k) : 0;
 
     float* seq_scores = seq_scores_pool + static_cast<size_t>(seq_slot) * n128;
     const uint32_t* pmask = prompt_mask_pool + static_cast<size_t>(seq_slot) * mask_words;
@@ -423,7 +421,7 @@ struct DraftHeadState {
         check_cuda(cudaGetLastError(), "mtp_head_reduce_argmax_kernel(verify)");
     }
 
-    void launch_update_from_verify(
+    void select_blocks(
         const uint32_t* result_buf_dev,
         const int32_t* seq_slot_dev,
         int max_k,

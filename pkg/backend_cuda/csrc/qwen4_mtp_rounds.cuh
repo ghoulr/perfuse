@@ -288,8 +288,7 @@ struct RoundsEngine {
     cudaEvent_t ev_copied = nullptr;
 
     // Lazily captured CUDA graphs indexed by [drafts - 1][sparse].
-    GraphEntry draft_graphs_exact[MAX_ROUND_DRAFTS][2];
-    GraphEntry draft_graphs_dyn[MAX_ROUND_DRAFTS][2];
+    GraphEntry draft_graphs[MAX_ROUND_DRAFTS][2];
     GraphEntry verify_graphs[MAX_ROUND_DRAFTS][2];
     DraftHeadState draft_head;
     uint64_t captured_q4_gen = UINT64_MAX;
@@ -323,10 +322,7 @@ struct RoundsEngine {
     }
 
     void invalidate_graphs() {
-        for (auto& row : draft_graphs_exact) {
-            for (auto& g : row) g.destroy();
-        }
-        for (auto& row : draft_graphs_dyn) {
+        for (auto& row : draft_graphs) {
             for (auto& g : row) g.destroy();
         }
         for (auto& row : verify_graphs) {
@@ -764,17 +760,14 @@ struct RoundsEngine {
         const int w_idx = static_cast<int>(drafts - 1);
 
         // 1. Try history lookup before running the autoregressive MTP draft graph.
-        // Round 0 for a sequence uses exact full-vocab head; subsequent rounds use dynamic block subset.
-        const bool use_dyn_head = draft_head.enabled &&
-            static_cast<size_t>(seq_slot) < draft_head.seq_ready.size() &&
-            draft_head.seq_ready[seq_slot] != 0;
-        GraphEntry& dgraph = use_dyn_head
-            ? draft_graphs_dyn[w_idx][sparse ? 1 : 0]
-            : draft_graphs_exact[w_idx][sparse ? 1 : 0];
+        if (draft_head.enabled && !draft_head.seq_ready[seq_slot]) {
+            // Seed from the prompt so every round can replay the same draft graph.
+            draft_head.select_blocks(nullptr, d_pod->seq_slot, 0, st.stream);
+        }
+        GraphEntry& dgraph = draft_graphs[w_idx][sparse ? 1 : 0];
         if (!dgraph.exec) {
             warm_cublas_plans(st, q4, static_cast<int>(drafts));
-            DraftHeadView head_view = use_dyn_head ? draft_head.make_view(d_pod->seq_slot) : DraftHeadView{};
-            const DraftHeadView* head_ptr = use_dyn_head ? &head_view : nullptr;
+            DraftHeadView head_view = draft_head.make_view(d_pod->seq_slot);
             auto record_mtp_draft = [&] {
                 for (uint32_t k = 0; k < drafts; ++k) {
                     StepMetadata dm = make_draft_meta(d_pod, d_bt, k);
@@ -787,7 +780,7 @@ struct RoundsEngine {
                     uint32_t* step_out = mtp.d_draft_tokens.as<uint32_t>() + k;
                     mtp.run_layer_forward_explicit(
                         st, q4, dm, d_pod->seq_slot, 1, 1, st.graph_max_blocks, sparse, 1,
-                        prev_toks, hsrc_dev, direct_in, next_out, 1, step_out, head_ptr);
+                        prev_toks, hsrc_dev, direct_in, next_out, 1, step_out, &head_view);
                 }
             };
 #if CUDART_VERSION >= 12080
@@ -881,7 +874,7 @@ struct RoundsEngine {
                     static_cast<int>(drafts));
                 check_cuda(cudaGetLastError(), "mtp_verify_accept_kernel");
 
-                draft_head.launch_update_from_verify(d_result.as<uint32_t>(), d_pod->seq_slot, K, st.stream);
+                draft_head.select_blocks(d_result.as<uint32_t>(), d_pod->seq_slot, K, st.stream);
 #if CUDART_VERSION >= 12080
                 if (ngram_size > 0) {
                     qwen4_ngram::commit_kernel<<<1, 1, 0, st.stream>>>(
