@@ -554,49 +554,70 @@ __device__ __forceinline__ void store_release_u32(uint32_t* addr, uint32_t val) 
                  :: "l"(addr), "r"(val) : "memory");
 }
 
-// Pipelined ordered FP32 reduction across splits 0..sp-1 with L2-coherent loads.
-__device__ __forceinline__ void reduce_ordered_f4(const float* __restrict__ base_p, int sp, float (&v)[4]) {
+// Split producers may be other CTAs in this kernel, so use coherent L2 reads.
+// Load a group of partials before accumulating in ascending order.
+template<int Splits, bool Coherent = true>
+__device__ __forceinline__ void reduce_ordered_f4(const float* __restrict__ base, int count,
+                                                  float (&v)[4]) {
+    constexpr int Group = Splits ? Splits : 8;
     int s = 0;
-    for (; s + 8 <= sp; s += 8) {
-        float4 p0 = __ldcg(reinterpret_cast<const float4*>(base_p + size_t(s + 0) * 128));
-        float4 p1 = __ldcg(reinterpret_cast<const float4*>(base_p + size_t(s + 1) * 128));
-        float4 p2 = __ldcg(reinterpret_cast<const float4*>(base_p + size_t(s + 2) * 128));
-        float4 p3 = __ldcg(reinterpret_cast<const float4*>(base_p + size_t(s + 3) * 128));
-        float4 p4 = __ldcg(reinterpret_cast<const float4*>(base_p + size_t(s + 4) * 128));
-        float4 p5 = __ldcg(reinterpret_cast<const float4*>(base_p + size_t(s + 5) * 128));
-        float4 p6 = __ldcg(reinterpret_cast<const float4*>(base_p + size_t(s + 6) * 128));
-        float4 p7 = __ldcg(reinterpret_cast<const float4*>(base_p + size_t(s + 7) * 128));
-        v[0] += p0.x; v[1] += p0.y; v[2] += p0.z; v[3] += p0.w;
-        v[0] += p1.x; v[1] += p1.y; v[2] += p1.z; v[3] += p1.w;
-        v[0] += p2.x; v[1] += p2.y; v[2] += p2.z; v[3] += p2.w;
-        v[0] += p3.x; v[1] += p3.y; v[2] += p3.z; v[3] += p3.w;
-        v[0] += p4.x; v[1] += p4.y; v[2] += p4.z; v[3] += p4.w;
-        v[0] += p5.x; v[1] += p5.y; v[2] += p5.z; v[3] += p5.w;
-        v[0] += p6.x; v[1] += p6.y; v[2] += p6.z; v[3] += p6.w;
-        v[0] += p7.x; v[1] += p7.y; v[2] += p7.z; v[3] += p7.w;
+    const int end = Splits ? Splits : count;
+    for (; s + Group <= end; s += Group) {
+        float4 values[Group];
+        #pragma unroll
+        for (int j = 0; j < Group; ++j) {
+            const float4* p = reinterpret_cast<const float4*>(base + (s + j) * 128);
+            values[j] = Coherent ? __ldcg(p) : __ldg(p);
+        }
+        #pragma unroll
+        for (int j = 0; j < Group; ++j) {
+            v[0] += values[j].x; v[1] += values[j].y;
+            v[2] += values[j].z; v[3] += values[j].w;
+        }
     }
-    for (; s + 4 <= sp; s += 4) {
-        float4 p0 = __ldcg(reinterpret_cast<const float4*>(base_p + size_t(s + 0) * 128));
-        float4 p1 = __ldcg(reinterpret_cast<const float4*>(base_p + size_t(s + 1) * 128));
-        float4 p2 = __ldcg(reinterpret_cast<const float4*>(base_p + size_t(s + 2) * 128));
-        float4 p3 = __ldcg(reinterpret_cast<const float4*>(base_p + size_t(s + 3) * 128));
-        v[0] += p0.x; v[1] += p0.y; v[2] += p0.z; v[3] += p0.w;
-        v[0] += p1.x; v[1] += p1.y; v[2] += p1.z; v[3] += p1.w;
-        v[0] += p2.x; v[1] += p2.y; v[2] += p2.z; v[3] += p2.w;
-        v[0] += p3.x; v[1] += p3.y; v[2] += p3.z; v[3] += p3.w;
-    }
-    for (; s < sp; ++s) {
-        float4 p = __ldcg(reinterpret_cast<const float4*>(base_p + size_t(s) * 128));
+    for (; s < end; ++s) {
+        float4 p = __ldcg(reinterpret_cast<const float4*>(base + s * 128));
         v[0] += p.x; v[1] += p.y; v[2] += p.z; v[3] += p.w;
     }
 }
 
-// Fused inline-transform + intra-k128 split-K product + last-CTA ordered reduction
-// for small row counts (1..8) on single-part 5/6-bit mul1 matrices.
-// The last CTA finishing each 128-column group runs the
-// ordered FP32 reduction, Hadamard transform, and output store in-place.
-template<int Rate, int Book, bool Single, int WN, int WK, int NT, class Output>
-__global__ __launch_bounds__(WN * WK * 32, 4)
+template<class Output>
+__device__ __forceinline__ void finish_column_group(float (&v)[4], Pack<fp16> w, Output* dst,
+                                                    int lane, bool residual) {
+    had128(v, lane);
+    auto* out = reinterpret_cast<Pack<Output>*>(dst);
+    Pack<Output> result;
+    if (residual) result = *out;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float val = __fmul_rn(v[i], float(w.v[i]));
+        result.v[i] = Output(residual ? float(result.v[i]) + val : val);
+    }
+    *out = result;
+}
+
+// One warp per row and output group. An independent kernel avoids serializing
+// the final reduction behind the last CTA on deep multi-row splits.
+template<int Splits, class Output>
+__global__ __launch_bounds__(32, 16)
+void finish_splitk(const float* __restrict__ partial, const fp16* __restrict__ svh,
+                   Output* __restrict__ dst, int stride, bool residual) {
+    const int lane = threadIdx.x;
+    const int r = blockIdx.y;
+    const int out_col = blockIdx.x * 128 + lane * 4;
+    const auto w = *reinterpret_cast<const Pack<fp16>*>(svh + out_col);
+    const float* p = partial + (size_t(blockIdx.x) * gridDim.y + r) * Splits * 128 + lane * 4;
+    float v[4] = {};
+    reduce_ordered_f4<Splits, false>(p, Splits, v);
+    finish_column_group(v, w, dst + size_t(r) * stride + out_col, lane, residual);
+}
+
+// Transform and project 1..8 rows of a single-part 5/6-bit mul1 matrix.
+// KBlocks counts 128-element input groups per split (0 for dynamic bounds).
+// Unless PartialOnly, the last CTA per output group also runs the reduction.
+template<int Rate, bool Single, int WN, int WK, int NT, class Output,
+         int KBlocks, int FixedSplits, bool PartialOnly>
+__global__ __launch_bounds__(WN * WK * 32, (PartialOnly && WK == 1) ? 6 : 4)
 void fused_splitk_product(const fp16* __restrict__ x, const fp16* __restrict__ suh,
                           const uint32_t* __restrict__ trellis, const fp16* __restrict__ svh,
                           float* __restrict__ partial, Output* __restrict__ dst,
@@ -616,13 +637,12 @@ void fused_splitk_product(const fp16* __restrict__ x, const fp16* __restrict__ s
     const int col = (lane & 3) * 2;
     const int first_col = (blockIdx.x * WN + wn) * NT;
     const int cols = outputs >> 4;
-    const int n128 = outputs >> 7;
 
-    alignas(16) __shared__ fp16 s_x[2][MAX_R][128];
+    alignas(16) __shared__ fp16 s_x[KBlocks == 1 ? 1 : 2][MAX_R][128];
 
     const int num_k128 = inputs >> 7;
-    const int k_first = (num_k128 * int(blockIdx.z)) / int(gridDim.z);
-    const int k_last = (num_k128 * int(blockIdx.z + 1)) / int(gridDim.z);
+    const int k_first = KBlocks ? KBlocks * int(blockIdx.z) : (num_k128 * int(blockIdx.z)) / int(gridDim.z);
+    const int k_last = KBlocks ? k_first + KBlocks : (num_k128 * int(blockIdx.z + 1)) / int(gridDim.z);
     const int r_idx = Single ? 0 : min(lane >> 2, rows - 1);
     const int active_rows = Single ? 1 : rows;
 
@@ -651,59 +671,82 @@ void fused_splitk_product(const fp16* __restrict__ x, const fp16* __restrict__ s
         }
     };
 
-    #pragma unroll 1
-    for (int k128 = k_first; k128 < k_last; ++k128) {
-        const int slot = (k128 - k_first) & 1;
+    if constexpr (KBlocks == 2) {
+        // Transform both input groups before the barrier, then stream all 16 tiles.
+        static_assert(WK == 1);
         RawWords3 pre[NT];
-        preload_k(k128 * 8 + wk * J_PER_W, pre);
-        for (int r = warp_id; r < active_rows; r += WARPS) {
-            transform_to_smem(x + size_t(r) * inputs + k128 * 128,
-                              suh + k128 * 128, s_x[slot][r], lane);
+        preload_k(k_first * 8, pre);
+        for (int r = warp_id; r < 2 * active_rows; r += WARPS) {
+            int k128 = k_first + (r & 1);
+            transform_to_smem(x + size_t(r >> 1) * inputs + k128 * 128, suh + k128 * 128,
+                              s_x[r & 1][r >> 1], lane);
         }
         __syncthreads();
-        const fp16* sx = s_x[slot][r_idx];
         #pragma unroll
-        for (int jj = 0; jj < J_PER_W; ++jj) {
-            const int j = wk * J_PER_W + jj;
-            mma_step(sx, j, jj + 1 < J_PER_W, k128 * 8 + j + 1, pre);
+        for (int j = 0; j < 16; ++j) {
+            mma_step(s_x[j / 8][r_idx], j % 8, j < 15, k_first * 8 + j + 1, pre);
+        }
+    } else {
+        #pragma unroll 1
+        for (int k128 = k_first; k128 < k_last; ++k128) {
+            const int slot = (k128 - k_first) & 1;
+            RawWords3 pre[NT];
+            preload_k(k128 * 8 + wk * J_PER_W, pre);
+            for (int r = warp_id; r < active_rows; r += WARPS) {
+                transform_to_smem(x + size_t(r) * inputs + k128 * 128,
+                                  suh + k128 * 128, s_x[slot][r], lane);
+            }
+            __syncthreads();
+            const fp16* sx = s_x[slot][r_idx];
+            #pragma unroll
+            for (int jj = 0; jj < J_PER_W; ++jj) {
+                const int j = wk * J_PER_W + jj;
+                mma_step(sx, j, jj + 1 < J_PER_W, k128 * 8 + j + 1, pre);
+            }
         }
     }
 
-
+    // With one warp along K the MMA accumulators are already the partials.
     const int r_out = lane >> 2;
+    const bool active = r_out < active_rows;
     alignas(16) __shared__ float s_out[WK][MAX_R][WN * NT * 16];
-    if (Single ? (lane < 4) : (r_out < rows)) {
-        float* dst_p = s_out[wk][Single ? 0 : r_out] + wn * NT * 16 + col;
-        #pragma unroll
-        for (int n = 0; n < NT; ++n) {
-            *reinterpret_cast<float2*>(dst_p + n * 16) = make_float2(sum[n][0][0], sum[n][0][1]);
-            *reinterpret_cast<float2*>(dst_p + n * 16 + 8) = make_float2(sum[n][1][0], sum[n][1][1]);
+    if constexpr (WK > 1) {
+        if (active) {
+            float* dst_p = s_out[wk][r_out] + wn * NT * 16 + col;
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                *reinterpret_cast<float2*>(dst_p + n * 16) = make_float2(sum[n][0][0], sum[n][0][1]);
+                *reinterpret_cast<float2*>(dst_p + n * 16 + 8) = make_float2(sum[n][1][0], sum[n][1][1]);
+            }
         }
+        __syncthreads();
     }
-    __syncthreads();
 
-    if (wk == 0 && (Single ? (lane < 4) : (r_out < rows))) {
-        const int t = Single ? 0 : r_out;
+    if (wk == 0 && active) {
         #pragma unroll
         for (int n = 0; n < NT; ++n) {
-            float2 acc0 = make_float2(0.f, 0.f);
-            float2 acc1 = make_float2(0.f, 0.f);
+            float2 acc0 = {}, acc1 = {};
             #pragma unroll
             for (int w = 0; w < WK; ++w) {
-                const float* sp = s_out[w][t] + wn * NT * 16 + n * 16 + col;
-                float2 v0 = *reinterpret_cast<const float2*>(sp);
-                float2 v1 = *reinterpret_cast<const float2*>(sp + 8);
+                const float* sp = s_out[w][r_out] + wn * NT * 16 + n * 16 + col;
+                float2 v0 = WK == 1 ? make_float2(sum[n][0][0], sum[n][0][1])
+                                    : *reinterpret_cast<const float2*>(sp);
+                float2 v1 = WK == 1 ? make_float2(sum[n][1][0], sum[n][1][1])
+                                    : *reinterpret_cast<const float2*>(sp + 8);
                 acc0.x += v0.x; acc0.y += v0.y;
                 acc1.x += v1.x; acc1.y += v1.y;
             }
             const int out_c = (first_col + n) * 16 + col;
             const int g128 = out_c >> 7;
             const int local = out_c & 127;
-            const size_t offset = ((size_t(t) * n128 + g128) * gridDim.z + blockIdx.z) * 128 + local;
-            *reinterpret_cast<float2*>(partial + offset) = acc0;
-            *reinterpret_cast<float2*>(partial + offset + 8) = acc1;
+            // Keep the rows of one output group adjacent in L2.
+            const size_t group = size_t(g128) * active_rows + r_out;
+            const size_t offset = (group * gridDim.z + blockIdx.z) * 128 + local;
+            __stcg(reinterpret_cast<float2*>(partial + offset), acc0);
+            __stcg(reinterpret_cast<float2*>(partial + offset + 8), acc1);
         }
     }
+    if constexpr (PartialOnly) return;
 
     __syncthreads();
     __shared__ int is_last;
@@ -725,19 +768,10 @@ void fused_splitk_product(const fp16* __restrict__ x, const fp16* __restrict__ s
         const int out_col = g128 * 128 + lane * 4;
         const auto w = *reinterpret_cast<const Pack<fp16>*>(svh + out_col);
         for (int r = warp_id; r < active_rows; r += WARPS) {
-            const float* base_p = partial + (size_t(r) * n128 + g128) * sp * 128 + lane * 4;
+            const float* base_p = partial + (size_t(g128) * active_rows + r) * sp * 128 + lane * 4;
             float v[4] = {};
-            reduce_ordered_f4(base_p, sp, v);
-            had128(v, lane);
-            auto* out = reinterpret_cast<Pack<Output>*>(dst + size_t(r) * stride + out_col);
-            Pack<Output> result;
-            if (residual) result = *out;
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                float val = __fmul_rn(v[i], float(w.v[i]));
-                result.v[i] = Output(residual ? float(result.v[i]) + val : val);
-            }
-            *out = result;
+            reduce_ordered_f4<FixedSplits>(base_p, sp, v);
+            finish_column_group(v, w, dst + size_t(r) * stride + out_col, lane, residual);
         }
     }
 }
@@ -766,15 +800,40 @@ void launch_small_rows(cudaStream_t stream, const Matrix& m, int rows, int input
     int sp = (target_blocks + grid_x - 1) / grid_x;
     if (small_proj && grid_x < 32) sp = std::max(sp, k128);
     sp = std::min(sp, max_sp);
-    if (small_proj) {
-        fused_splitk_product<Rate, Book, Single, 2, 4, 1, Output><<<dim3(grid_x, 1, sp), 256, 0, stream>>>(
-            x, m.suh.as<fp16>(), m.trellis.as<uint32_t>(), m.svh.as<fp16>(), partial, y,
-            rows, inputs, m.outputs, stride, residual, counters);
-    } else {
-        fused_splitk_product<Rate, Book, Single, 4, 1, 2, Output><<<dim3(grid_x, 1, sp), 128, 0, stream>>>(
-            x, m.suh.as<fp16>(), m.trellis.as<uint32_t>(), m.svh.as<fp16>(), partial, y,
-            rows, inputs, m.outputs, stride, residual, counters);
+
+    auto run = [&](auto blocks_tag, auto splits_tag) {
+        constexpr int KBlocks = decltype(blocks_tag)::value;
+        constexpr int Splits = decltype(splits_tag)::value;
+        constexpr bool PartialOnly = !Single && Splits >= 16;
+        auto launch = [&](auto kernel, int threads) {
+            kernel<<<dim3(grid_x, 1, sp), threads, 0, stream>>>(
+                x, m.suh.as<fp16>(), m.trellis.as<uint32_t>(), m.svh.as<fp16>(), partial, y,
+                rows, inputs, m.outputs, stride, residual, counters);
+        };
+        if constexpr (KBlocks == 2) {
+            constexpr int WN = Single ? 4 : 8;
+            launch(fused_splitk_product<Rate, Single, WN, 1, 8 / WN, Output, KBlocks, Splits, PartialOnly>, WN * 32);
+        } else if (small_proj) {
+            launch(fused_splitk_product<Rate, Single, 2, 4, 1, Output, KBlocks, Splits, PartialOnly>, 256);
+        } else {
+            launch(fused_splitk_product<Rate, Single, 4, 1, 2, Output, KBlocks, Splits, PartialOnly>, 128);
+        }
+        if constexpr (PartialOnly) {
+            finish_splitk<Splits><<<dim3(n128, rows), 32, 0, stream>>>(partial, m.svh.as<fp16>(), y, stride, residual);
+        }
+    };
+    using One = std::integral_constant<int, 1>;
+    if constexpr (Rate == 10 && Book == 2) {
+        if (sp == k128) {
+            if (sp == 16) return run(One{}, std::integral_constant<int, 16>{});
+            if (sp == 32) return run(One{}, std::integral_constant<int, 32>{});
+            if (sp == 4) return run(One{}, std::integral_constant<int, 4>{});
+        }
+        if (!small_proj && sp == 8 && k128 == 16) {
+            return run(std::integral_constant<int, 2>{}, std::integral_constant<int, 8>{});
+        }
     }
+    run(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
 }
 
 template<bool Single, class Output>
