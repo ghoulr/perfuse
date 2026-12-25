@@ -104,19 +104,29 @@ priv fn flight_cancel_and_close(move f: FlightState) {
     std.sync.Channel.release(move rx)
 }
 
-priv struct FlightsStore {
+priv linear struct FlightsStore {
     items: Vec<FlightState>
     next_seq: u64
     closed_asr: u64 = 0u64
+    vocab_cache: VocabCache
 }
 
 priv fn flights_store_new() -> std.sync.Shared<std.sync.Mutex<FlightsStore>> {
-    std.sync.Shared.new_mutex(FlightsStore { items: Vec.new_linear<FlightState>(), next_seq: 1u64 })
+    flights_store_new_with(0u32, [])
+}
+
+priv fn flights_store_new_with(vocab_size: u32, eos_ids: [u32]) -> std.sync.Shared<std.sync.Mutex<FlightsStore>> {
+    std.sync.Shared.new_mutex(FlightsStore {
+        items: Vec.new_linear<FlightState>(),
+        next_seq: 1u64,
+        vocab_cache: VocabCache.new(vocab_size, eos_ids),
+    })
 }
 
 priv fn flights_store_drop(move s: std.sync.Shared<std.sync.Mutex<FlightsStore>>) {
     std.sync.Shared.release_mutex_with(move s, { move store =>
-        let FlightsStore { items, .. } = move store
+        let FlightsStore { items, vocab_cache, .. } = move store
+        VocabCache.close(move vocab_cache)
         std.Vec.drain_with(move items, { move f => flight_cancel_and_close(move f) })
     })
 }
@@ -504,21 +514,25 @@ priv fn submit_generation(
     move tools: Vec<ToolSchema>,
     tool_ctrl: Option<tokenizer.Qwen4ControlIds>,
     expect_thinking: bool,
+    move matcher: Option<grammar.Matcher>,
     max_seq_len: u32,
     max_queue: u64,
     cmd_tx: std.sync.Sink<engine.EngineRequest>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
 ) -> http.Outcome needs { std.sys.Clock } {
     if prompt_ids.is_empty() {
+        if move matcher is .Some(m) { grammar.Matcher.close(move m) }
         return http.Outcome.Reply(error_reply(Error.BadRequest { msg: "encoded prompt is empty" }))
     }
     if prompt_ids.len() > max_seq_len.to_u64() {
+        if move matcher is .Some(m) { grammar.Matcher.close(move m) }
         return http.Outcome.Reply(error_reply(Error.BadRequest {
             msg: "prompt has ${prompt_ids.len()} tokens, exceeding effective capacity $max_seq_len",
         }))
     }
     let in_flight = std.sync.Shared.with_mutex(flights, { st => st.items.len() })
     if in_flight >= max_queue {
+        if move matcher is .Some(m) { grammar.Matcher.close(move m) }
         return http.Outcome.Reply(error_reply(Error.TooManyRequests { msg: "inference queue is full" }))
     }
 
@@ -542,6 +556,7 @@ priv fn submit_generation(
         move cancel_b,
         move ev_tx,
         move images,
+        move matcher,
     )
 
     match cmd_tx.try_send(move eng_req) {
@@ -696,13 +711,33 @@ priv layer OpenAiExchange(
                                 msg: "tool calls are only supported on Qwen4 models",
                             }))
                         }
-                        let active_tools = is_qwen4 && !chat_req.tools.is_empty() && (chat_req.tool_choice is .Auto)
-                        let tool_ctrl: Option<tokenizer.Qwen4ControlIds> = if active_tools {
+                        let active_tools = is_qwen4 && !chat_req.tools.is_empty() && chat_req.tool_choice.enables_tools()
+                        let needs_ctrl = active_tools || (is_qwen4 && chat_req.enable_thinking && !(chat_req.constraint is .None))
+                        let tool_ctrl: Option<tokenizer.Qwen4ControlIds> = if needs_ctrl {
                             match tok.qwen4_control_ids() {
                                 .Some(c) => .Some(c)
                                 .None => return http.Outcome.Reply(error_reply(Error.Internal {
                                     msg: "tokenizer is missing required Qwen4 tool-call control tokens",
                                 }))
+                            }
+                        } else {
+                            .None
+                        }
+                        let matcher: Option<grammar.Matcher> = if !(chat_req.constraint is .None) {
+                            let vocab = std.sync.Shared.with_mutex(flights, { mut st =>
+                                st.vocab_cache.get_or_init(tok)
+                            })
+                            try {
+                                compile_structured_matcher(
+                                    chat_req.constraint,
+                                    chat_req.tools.view_of(),
+                                    move vocab,
+                                    is_qwen4,
+                                    chat_req.enable_thinking,
+                                    tool_ctrl,
+                                )?
+                            } catch {
+                                err => return http.Outcome.Reply(error_reply(err))
                             }
                         } else {
                             .None
@@ -726,7 +761,10 @@ priv layer OpenAiExchange(
                                     },
                                 )?
                             } catch {
-                                e => return http.Outcome.Reply(error_reply(Error.BadRequest { msg: "$e" }))
+                                e => {
+                                    if move matcher is .Some(m) { grammar.Matcher.close(move m) }
+                                    return http.Outcome.Reply(error_reply(Error.BadRequest { msg: "$e" }))
+                                }
                             }
                         } else {
                             let formatted = tokenizer.format_chat_qwen3(chat_req.messages.view_of(), chat_req.enable_thinking, vl)
@@ -736,7 +774,10 @@ priv layer OpenAiExchange(
                             try {
                                 prepare_images(chat_req.image_urls.view_of(), image_dir, image_input, mut prompt_ids, max_seq_len)?
                             } catch {
-                                e => return http.Outcome.Reply(error_reply(Error.BadRequest { msg: "$e" }))
+                                e => {
+                                    if move matcher is .Some(m) { grammar.Matcher.close(move m) }
+                                    return http.Outcome.Reply(error_reply(Error.BadRequest { msg: "$e" }))
+                                }
                             }
                         }
                         let flight_tools: Vec<ToolSchema> = if active_tools { move chat_req.tools } else { [] }
@@ -753,6 +794,7 @@ priv layer OpenAiExchange(
                             move flight_tools,
                             tool_ctrl,
                             chat_req.enable_thinking,
+                            move matcher,
                             max_seq_len,
                             max_queue,
                             cmd_tx,
@@ -789,6 +831,7 @@ priv layer OpenAiExchange(
                             [],
                             .None,
                             false,
+                            .None,
                             max_seq_len,
                             max_queue,
                             cmd_tx,
@@ -981,6 +1024,9 @@ pub fn serve_on_signals(
     defer std.sync.Shared.release(move model_id_shared)
     let tok_shared = std.sync.Shared.new(tok.clone())
     defer std.sync.Shared.release(move tok_shared)
+    let model_vocab_size = model.meta.config.vocab_size
+    let model_eos_shared = std.sync.Shared.new(model.meta.eos_token_ids.clone())
+    defer std.sync.Shared.release(move model_eos_shared)
 
     let meter = std.sync.Shared.new_mutex(DraftStats { enabled: opts.engine_cfg.record_draft_stats })
     defer std.sync.Shared.release_mutex(move meter)
@@ -997,6 +1043,9 @@ pub fn serve_on_signals(
             defer std.sync.Shared.release(move mid_ref)
             let tok_ref = tok_shared.share()
             defer std.sync.Shared.release(move tok_ref)
+            let eos_ref = model_eos_shared.share()
+            defer std.sync.Shared.release(move eos_ref)
+            let model_eos = std.sync.Shared.with<Vec<u32>, Vec<u32>>(eos_ref, { v => v.clone() })
 
             let model_id = std.sync.Shared.with<str, str>(mid_ref, { s => s.clone() })
             let tok_copy = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(tok_ref, { t => t.clone() })
@@ -1021,7 +1070,7 @@ pub fn serve_on_signals(
                         }
                         .Some(worker_sig) => {
                             defer { std.sys.Signals.close(move worker_sig) ?? () }
-                            let flights = flights_store_new()
+                            let flights = flights_store_new_with(model_vocab_size, model_eos.view_of())
                             defer flights_store_drop(move flights)
 
                             if asr_enabled {

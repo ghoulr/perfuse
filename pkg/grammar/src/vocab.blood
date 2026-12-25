@@ -1,0 +1,517 @@
+namespace grammar
+
+/// Compact CSR byte trie for fast prefix-pruned token matching.
+pub struct ByteTrie {
+    /// Direct lookup from root for first byte (256 entries, -1 if absent).
+    pub root_child: Vec<i32>
+    pub edge_off: Vec<u32>
+    pub edge_byte: Vec<u8>
+    pub edge_child: Vec<u32>
+    /// First token ID ending at this node, or -1 if none.
+    pub node_tok: Vec<i32>
+    /// Linked list of additional token IDs sharing identical raw bytes (-1 terminates).
+    pub next_same: Vec<i32>
+}
+
+pub struct VocabIndex {
+    pub vocab_size: u32
+    pub tok_count: u32
+    pub mask_words: u32
+    pub eos_ids: Vec<u32>
+    pub is_special: Vec<bool>
+    /// Flat contiguous raw byte storage for every token ID in 0..tok_count.
+    pub byte_pool: Vec<u8>
+    pub tok_off: Vec<u32>
+    pub tok_len: Vec<u16>
+    /// All non-special tokens with valid or partial UTF-8 bytes.
+    pub main_trie: ByteTrie
+    /// Precomputed safe bitmask for JSON string body (complete valid UTF-8, bytes >= 0x20, != '"' and != '\\').
+    pub json_str_safe_mask: Vec<u32>
+    /// Complement trie of non-special tokens NOT in json_str_safe_mask.
+    pub json_str_boundary_trie: ByteTrie
+    /// Precomputed safe bitmask for Qwen4 XML string parameter body (complete valid UTF-8, no '\n' and no '<').
+    pub xml_param_safe_mask: Vec<u32>
+    /// Complement trie of non-special tokens NOT in xml_param_safe_mask.
+    pub xml_param_boundary_trie: ByteTrie
+    /// Precomputed bitmask of all non-special tokens (used during <think>...</think> phase).
+    pub non_special_mask: Vec<u32>
+}
+
+pub fn VocabIndex.token_bytes(v: VocabIndex, id: u32) -> [u8] {
+    let idx = id.to_u64()
+    if idx >= v.tok_count.to_u64() {
+        return v.byte_pool.view_of()[0u64..0u64]
+    }
+    let off = v.tok_off[idx].to_u64()
+    let len = v.tok_len[idx].to_u64()
+    v.byte_pool.view_of()[off..off + len]
+}
+
+priv fn mask_set_bit(mut mask: [u32], id: u32) {
+    let w = (id >> 5u32).to_u64()
+    if w < mask.len() {
+        mask[w] = mask[w] | (1u32 << (id & 31u32))
+    }
+}
+
+priv fn bytes_contain_fffd(bs: [u8]) -> bool {
+    let n = bs.len()
+    if n < 3u64 { return false }
+    let i = 0u64
+    while i + 2u64 < n {
+        if bs[i] == 0xEFu8 && bs[i + 1u64] == 0xBFu8 && bs[i + 2u64] == 0xBDu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_single_fffd(s: str) -> bool {
+    let bs: [u8] = s
+    bs.len() == 3u64 && bs[0] == 0xEFu8 && bs[1] == 0xBFu8 && bs[2] == 0xBDu8
+}
+
+priv fn is_complete_valid_utf8(bs: [u8]) -> bool {
+    let n = bs.len()
+    let i = 0u64
+    while i < n {
+        let b0 = bs[i]
+        if b0 < 0x80u8 {
+            i += 1u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 2u64 > n { return false }
+            if (bs[i + 1u64] & 0xC0u8) != 0x80u8 { return false }
+            i += 2u64
+        } else if b0 == 0xE0u8 {
+            if i + 3u64 > n { return false }
+            let b1 = bs[i + 1u64]
+            if b1 < 0xA0u8 || b1 > 0xBFu8 || (bs[i + 2u64] & 0xC0u8) != 0x80u8 { return false }
+            i += 3u64
+        } else if (b0 >= 0xE1u8 && b0 <= 0xECu8) || (b0 >= 0xEEu8 && b0 <= 0xEFu8) {
+            if i + 3u64 > n { return false }
+            if (bs[i + 1u64] & 0xC0u8) != 0x80u8 || (bs[i + 2u64] & 0xC0u8) != 0x80u8 { return false }
+            i += 3u64
+        } else if b0 == 0xEDu8 {
+            if i + 3u64 > n { return false }
+            let b1 = bs[i + 1u64]
+            if b1 < 0x80u8 || b1 > 0x9Fu8 || (bs[i + 2u64] & 0xC0u8) != 0x80u8 { return false }
+            i += 3u64
+        } else if b0 == 0xF0u8 {
+            if i + 4u64 > n { return false }
+            let b1 = bs[i + 1u64]
+            if b1 < 0x90u8 || b1 > 0xBFu8 || (bs[i + 2u64] & 0xC0u8) != 0x80u8 || (bs[i + 3u64] & 0xC0u8) != 0x80u8 { return false }
+            i += 4u64
+        } else if b0 >= 0xF1u8 && b0 <= 0xF3u8 {
+            if i + 4u64 > n { return false }
+            if (bs[i + 1u64] & 0xC0u8) != 0x80u8 || (bs[i + 2u64] & 0xC0u8) != 0x80u8 || (bs[i + 3u64] & 0xC0u8) != 0x80u8 { return false }
+            i += 4u64
+        } else if b0 == 0xF4u8 {
+            if i + 4u64 > n { return false }
+            let b1 = bs[i + 1u64]
+            if b1 < 0x80u8 || b1 > 0x8Fu8 || (bs[i + 2u64] & 0xC0u8) != 0x80u8 || (bs[i + 3u64] & 0xC0u8) != 0x80u8 { return false }
+            i += 4u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_json_str_safe_bytes(bs: [u8]) -> bool {
+    if bs.is_empty() || !is_complete_valid_utf8(bs) { return false }
+    for b in bs {
+        if b < 0x20u8 || b == 34u8 || b == 92u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_xml_param_safe_bytes(bs: [u8]) -> bool {
+    if bs.is_empty() || !is_complete_valid_utf8(bs) { return false }
+    for b in bs {
+        if b == 10u8 || b == 60u8 || b == 0x7Fu8 {
+            return false
+        }
+        if b < 0x20u8 && b != 9u8 && b != 13u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Recovers exact raw bytes for tokens whose standalone lossy decode contains U+FFFD,
+/// using only Tokenizer's public `decode` and `encode_segment` methods.
+priv fn recover_partial_utf8_tokens(
+    tok: tokenizer.Tokenizer,
+    fffd_ids: [u32],
+    mut raw_table: Vec<Vec<u8>>,
+    mut is_invalid: Vec<bool>,
+) {
+    if fffd_ids.is_empty() { return }
+
+    // 1. Collect tokens that decode to a single U+FFFD (candidate single bytes & 2-3 byte prefixes).
+    let single_fffd: Vec<u32> = []
+    let pair_ids: Vec<u32> = [0u32, 0u32]
+    let one_id: Vec<u32> = [0u32]
+    for tid in fffd_ids {
+        one_id[0] = tid
+        if is_single_fffd(tok.decode(one_id.view_of(), false)) {
+            single_fffd.push(tid)
+        }
+    }
+
+    // Find one 2-byte lead token (0xC2..0xDF) by pairing candidates.
+    let lead2_opt: Option<u32> = .None
+    for a in single_fffd {
+        if lead2_opt.is_some() { break }
+        pair_ids[0] = a
+        for b in single_fffd {
+            pair_ids[1] = b
+            let s = tok.decode(pair_ids.view_of(), false)
+            let sb: [u8] = s
+            if sb.len() == 2u64 && !bytes_contain_fffd(sb) {
+                lead2_opt = .Some(a)
+                break
+            }
+        }
+    }
+    let .Some(lead2) = lead2_opt else { return }
+
+    // Recover all 64 continuation byte tokens (0x80..0xBF).
+    let cont_tok: Vec<i32> = Vec.with_capacity(64u64)
+    for _ in 0u64..64u64 { cont_tok.push(-1i32) }
+    pair_ids[0] = lead2
+    for b in single_fffd {
+        pair_ids[1] = b
+        let s = tok.decode(pair_ids.view_of(), false)
+        let sb: [u8] = s
+        if sb.len() == 2u64 && !bytes_contain_fffd(sb) {
+            let cb = sb[1]
+            if cb >= 0x80u8 && cb <= 0xBFu8 {
+                cont_tok[(cb - 0x80u8).to_u64()] = b.to_i32()
+            }
+        }
+    }
+    let c80_i = cont_tok[0u64]
+    let c90_i = cont_tok[0x10u64]
+    let ca0_i = cont_tok[0x20u64]
+    if c80_i < 0i32 || c90_i < 0i32 || ca0_i < 0i32 { return }
+    let c80 = c80_i.to_u32()
+    let c90 = c90_i.to_u32()
+    let ca0 = ca0_i.to_u32()
+
+    // Find one 3-byte lead (0xE1..0xEC/0xEE..0xEF, accepts 0x80 0x80) and one 4-byte lead (0xF1..0xF3).
+    let lead3_opt: Option<u32> = .None
+    let lead4_opt: Option<u32> = .None
+    let tri_ids: Vec<u32> = [0u32, c80, c80]
+    let quad_ids: Vec<u32> = [0u32, c80, c80, c80]
+    for a in single_fffd {
+        if lead3_opt.is_none() {
+            tri_ids[0] = a
+            let s3 = tok.decode(tri_ids.view_of(), false)
+            let b3: [u8] = s3
+            if b3.len() == 3u64 && !bytes_contain_fffd(b3) {
+                lead3_opt = .Some(a)
+            }
+        }
+        if lead4_opt.is_none() {
+            quad_ids[0] = a
+            let s4 = tok.decode(quad_ids.view_of(), false)
+            let b4: [u8] = s4
+            if b4.len() == 4u64 && !bytes_contain_fffd(b4) {
+                lead4_opt = .Some(a)
+            }
+        }
+        if lead3_opt.is_some() && lead4_opt.is_some() { break }
+    }
+
+    let prefixes: Vec<(Vec<u32>, u64)> = [([], 0u64), ([lead2], 1u64)]
+    if lead3_opt is .Some(l3) { prefixes.push(([l3], 1u64)) }
+    if lead4_opt is .Some(l4) { prefixes.push(([l4], 1u64)) }
+
+    let suffixes: Vec<(Vec<u32>, u64)> = [
+        ([], 0u64),
+        ([c80], 1u64),
+        ([c90], 1u64),
+        ([ca0], 1u64),
+        ([c80, c80], 2u64),
+        ([c90, c80], 2u64),
+        ([ca0, c80], 2u64),
+        ([c80, c80, c80], 3u64),
+        ([c90, c80, c80], 3u64),
+    ]
+
+    let probe: Vec<u32> = []
+    let enc_check: Vec<u32> = []
+    for tid in fffd_ids {
+        let recovered = false
+        for pi in 0u64..prefixes.len() {
+            if recovered { break }
+            let plen = prefixes[pi].1
+            for si in 0u64..suffixes.len() {
+                let slen = suffixes[si].1
+                probe.clear()
+                for x in prefixes[pi].0 { probe.push(x) }
+                probe.push(tid)
+                for x in suffixes[si].0 { probe.push(x) }
+                let out_s = tok.decode(probe.view_of(), false)
+                let out_b: [u8] = out_s
+                if !bytes_contain_fffd(out_b) && out_b.len() >= plen + slen {
+                    let exact: Vec<u8> = Vec.with_capacity(out_b.len() - plen - slen)
+                    for k in plen..(out_b.len() - slen) {
+                        exact.push(out_b[k])
+                    }
+                    raw_table[tid.to_u64()] = move exact
+                    recovered = true
+                    break
+                }
+            }
+        }
+        if !recovered {
+            // Distinguish literal UTF-8 U+FFFD tokens from strictly-invalid UTF-8 bytes (0xC0, 0xC1, 0xF5..0xFF).
+            one_id[0] = tid
+            let s = tok.decode(one_id.view_of(), false)
+            enc_check.clear()
+            tok.encode_segment(s, false, mut enc_check)
+            let is_literal = enc_check.len() == 1u64 && enc_check[0] == tid
+            if is_literal {
+                raw_table[tid.to_u64()] = std.bytes.of_str(s)
+            } else {
+                is_invalid[tid.to_u64()] = true
+            }
+        }
+    }
+}
+
+priv fn cmp_token_bytes(
+    a: u32,
+    b: u32,
+    pool: [u8],
+    tok_off: [u32],
+    tok_len: [u16],
+) -> std.Ordering {
+    let oa = tok_off[a.to_u64()].to_u64()
+    let la = tok_len[a.to_u64()].to_u64()
+    let ob = tok_off[b.to_u64()].to_u64()
+    let lb = tok_len[b.to_u64()].to_u64()
+    let n = std.num.min(la, lb)
+    for i in 0u64..n {
+        let ba = pool[oa + i]
+        let bb = pool[ob + i]
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if la < lb { return .Less }
+    if la > lb { return .Greater }
+    a.cmp(b)
+}
+
+@derive(Copy)
+priv struct TrieBuildTask {
+    node_id: u32
+    lo: u64
+    hi: u64
+    depth: u64
+}
+
+/// Builds a compact CSR ByteTrie over `ids` in O(N log N) without per-node hash maps.
+priv fn build_byte_trie(
+    mut ids: Vec<u32>,
+    pool: [u8],
+    tok_off: [u32],
+    tok_len: [u16],
+    tok_count: u64,
+) -> ByteTrie {
+    let root_child: Vec<i32> = Vec.with_capacity(256u64)
+    for _ in 0u64..256u64 { root_child.push(-1i32) }
+    let next_same: Vec<i32> = Vec.with_capacity(tok_count)
+    for _ in 0u64..tok_count { next_same.push(-1i32) }
+
+    if ids.is_empty() {
+        return ByteTrie {
+            root_child,
+            edge_off: [0u32, 0u32],
+            edge_byte: [],
+            edge_child: [],
+            node_tok: [-1i32],
+            next_same,
+        }
+    }
+
+    ids.sort_by { a, b => cmp_token_bytes(a, b, pool, tok_off, tok_len) }
+
+    // Breadth-first construction over sorted intervals guarantees contiguous CSR edges per node!
+    let edge_off: Vec<u32> = []
+    let edge_byte: Vec<u8> = []
+    let edge_child: Vec<u32> = []
+    let node_tok: Vec<i32> = [-1i32]
+
+    let queue: Vec<TrieBuildTask> = [TrieBuildTask { node_id: 0u32, lo: 0u64, hi: ids.len(), depth: 0u64 }]
+    let qhead = 0u64
+
+    while qhead < queue.len() {
+        let task = queue[qhead]
+        qhead += 1u64
+        edge_off.push(edge_byte.len().to_u32())
+
+        let i = task.lo
+        // Any tokens whose length equals `task.depth` end right at `task.node_id`.
+        let last_tok = -1i32
+        while i < task.hi && tok_len[ids[i].to_u64()].to_u64() == task.depth {
+            let tid = ids[i]
+            if last_tok < 0i32 {
+                node_tok[task.node_id.to_u64()] = tid.to_i32()
+            } else {
+                next_same[last_tok.to_u64()] = tid.to_i32()
+            }
+            last_tok = tid.to_i32()
+            i += 1u64
+        }
+
+        // Partition remaining tokens in [i, task.hi) by byte at `task.depth`.
+        while i < task.hi {
+            let first_tid = ids[i]
+            let b = pool[tok_off[first_tid.to_u64()].to_u64() + task.depth]
+            let j = i + 1u64
+            while j < task.hi {
+                let tid = ids[j]
+                if pool[tok_off[tid.to_u64()].to_u64() + task.depth] != b {
+                    break
+                }
+                j += 1u64
+            }
+            let child_id = node_tok.len().to_u32()
+            node_tok.push(-1i32)
+            edge_byte.push(b)
+            edge_child.push(child_id)
+            if task.node_id == 0u32 {
+                root_child[b.to_u64()] = child_id.to_i32()
+            }
+            queue.push(TrieBuildTask { node_id: child_id, lo: i, hi: j, depth: task.depth + 1u64 })
+            i = j
+        }
+    }
+    edge_off.push(edge_byte.len().to_u32())
+
+    ByteTrie { root_child, edge_off, edge_byte, edge_child, node_tok, next_same }
+}
+
+/// Builds a reusable VocabIndex from a Tokenizer and model vocab size / EOS IDs.
+pub fn VocabIndex.from_tokenizer(
+    tok: tokenizer.Tokenizer,
+    model_vocab_size: u32,
+    eos_ids: [u32],
+) -> VocabIndex {
+    let tok_count_u64 = tok.vocab_size()
+    let vocab_size_u64 = std.num.max(model_vocab_size.to_u64(), tok_count_u64)
+    let vocab_size = vocab_size_u64.to_u32()
+    let tok_count = tok_count_u64.to_u32()
+    let mask_words = ((vocab_size_u64 + 31u64) / 32u64).to_u32()
+
+    let is_special: Vec<bool> = Vec.with_capacity(tok_count_u64)
+    let is_invalid: Vec<bool> = Vec.with_capacity(tok_count_u64)
+    let raw_table: Vec<Vec<u8>> = Vec.with_capacity(tok_count_u64)
+    let fffd_ids: Vec<u32> = []
+    let one_id: Vec<u32> = [0u32]
+
+    for id in 0u64..tok_count_u64 {
+        one_id[0] = id.to_u32()
+        let s_all = tok.decode(one_id.view_of(), false)
+        let s_nospec = tok.decode(one_id.view_of(), true)
+        let spec = !s_all.is_empty() && s_nospec.is_empty()
+        is_special.push(spec)
+        is_invalid.push(false)
+        if spec {
+            raw_table.push(std.bytes.of_str(s_all))
+        } else {
+            let bs: [u8] = s_all
+            if bytes_contain_fffd(bs) {
+                fffd_ids.push(id.to_u32())
+                raw_table.push([])
+            } else {
+                raw_table.push(std.bytes.of_str(s_all))
+            }
+        }
+    }
+
+    recover_partial_utf8_tokens(tok, fffd_ids.view_of(), mut raw_table, mut is_invalid)
+
+    // Flatten raw_table into contiguous pool and partition token categories.
+    let total_bytes = 0u64
+    for i in 0u64..tok_count_u64 {
+        total_bytes += raw_table[i].len()
+    }
+    let byte_pool: Vec<u8> = Vec.with_capacity(total_bytes)
+    let tok_off: Vec<u32> = Vec.with_capacity(tok_count_u64)
+    let tok_len: Vec<u16> = Vec.with_capacity(tok_count_u64)
+
+    let json_str_safe_mask: Vec<u32> = Vec.with_capacity(mask_words.to_u64())
+    let xml_param_safe_mask: Vec<u32> = Vec.with_capacity(mask_words.to_u64())
+    let non_special_mask: Vec<u32> = Vec.with_capacity(mask_words.to_u64())
+    for _ in 0u64..mask_words.to_u64() {
+        json_str_safe_mask.push(0u32)
+        xml_param_safe_mask.push(0u32)
+        non_special_mask.push(0u32)
+    }
+
+    let eos_copy: Vec<u32> = []
+    for e in eos_ids { eos_copy.push(e) }
+
+    let main_ids: Vec<u32> = []
+    let json_boundary_ids: Vec<u32> = []
+    let xml_boundary_ids: Vec<u32> = []
+
+    for i in 0u64..tok_count_u64 {
+        let tid = i.to_u32()
+        let off = byte_pool.len().to_u32()
+        let raw = raw_table[i].view_of()
+        let rlen = raw.len()
+        for b in raw { byte_pool.push(b) }
+        tok_off.push(off)
+        tok_len.push(rlen.to_u16())
+
+        let is_eos_tok = false
+        for e in eos_copy {
+            if e == tid { is_eos_tok = true; break }
+        }
+        if !is_special[i] && !is_eos_tok && rlen > 0u64 {
+            mask_set_bit(mut non_special_mask.items.slice_mut(0u64, mask_words.to_u64()), tid)
+            if !is_invalid[i] {
+                main_ids.push(tid)
+                if is_json_str_safe_bytes(raw) {
+                    mask_set_bit(mut json_str_safe_mask.items.slice_mut(0u64, mask_words.to_u64()), tid)
+                } else {
+                    json_boundary_ids.push(tid)
+                }
+                if is_xml_param_safe_bytes(raw) {
+                    mask_set_bit(mut xml_param_safe_mask.items.slice_mut(0u64, mask_words.to_u64()), tid)
+                } else {
+                    xml_boundary_ids.push(tid)
+                }
+            }
+        }
+    }
+
+    let main_trie = build_byte_trie(mut main_ids, byte_pool.view_of(), tok_off.view_of(), tok_len.view_of(), tok_count_u64)
+    let json_str_boundary_trie = build_byte_trie(mut json_boundary_ids, byte_pool.view_of(), tok_off.view_of(), tok_len.view_of(), tok_count_u64)
+    let xml_param_boundary_trie = build_byte_trie(mut xml_boundary_ids, byte_pool.view_of(), tok_off.view_of(), tok_len.view_of(), tok_count_u64)
+
+    VocabIndex {
+        vocab_size,
+        tok_count,
+        mask_words,
+        eos_ids: eos_copy,
+        is_special,
+        byte_pool,
+        tok_off,
+        tok_len,
+        main_trie,
+        json_str_safe_mask,
+        json_str_boundary_trie,
+        xml_param_safe_mask,
+        xml_param_boundary_trie,
+        non_special_mask,
+    }
+}

@@ -1,0 +1,358 @@
+namespace grammar
+
+pub struct ToolDef {
+    pub name: str
+    /// JSON Schema string for `function.parameters` (empty means empty object `{}`).
+    pub parameters_json: str
+}
+
+/// Builds a 13-state KMP automaton matching valid UTF-8 raw parameter text that
+/// never contains the closing delimiter "\n</parameter>".
+/// States 0 and 1 are tagged with FastRuleKind.XmlParamStrBody for O(1) safe-mask fill.
+priv fn build_xml_param_string_rule(mut b: GrammarBuilder, prims: JsonPrimitives) -> u32 {
+    let (rule_id, rs, re) = b.new_rule()
+    // Forbidden substring: "\n</parameter>" (13 bytes)
+    let pat: Vec<u8> = [
+        10u8,  // '\n'
+        60u8,  // '<'
+        47u8,  // '/'
+        112u8, // 'p'
+        97u8,  // 'a'
+        114u8, // 'r'
+        97u8,  // 'a'
+        109u8, // 'm'
+        101u8, // 'e'
+        116u8, // 't'
+        101u8, // 'e'
+        114u8, // 'r'
+        62u8,  // '>'
+    ]
+    let states: Vec<u32> = Vec.with_capacity(13u64)
+    for k in 0u64..13u64 {
+        let fk = if k == 0u64 || k == 1u64 { FastRuleKind.XmlParamStrBody } else { FastRuleKind.None }
+        states.push(b.add_node(false, fk))
+    }
+    b.add_eps(rs, states[0])
+
+    let base_ascii = ByteSet.range(0x20u8, 0x7Eu8)
+    base_ascii.set(9u8)  // '\t'
+    base_ascii.set(13u8) // '\r'
+    base_ascii.set(10u8) // '\n'
+
+    for k in 0u64..13u64 {
+        let st = states[k]
+        b.add_eps(st, re)
+
+        let expected = pat[k]
+        // 1. Advance along pattern if k < 12 (k == 12 forbids '>'!).
+        if k < 12u64 {
+            b.add_byte(st, expected, states[k + 1u64])
+        }
+        // 2. If byte is '\n' (and k > 0, since k == 0 already handled '\n' -> states[1]):
+        if k > 0u64 {
+            b.add_byte(st, 10u8, states[1])
+        }
+        // 3. All other allowed ASCII bytes reset KMP state to 0.
+        let other = base_ascii
+        other.clear(expected)
+        other.clear(10u8)
+        b.add_byte_class(st, other, states[0])
+        // 4. Valid multi-byte UTF-8 resets KMP state to 0.
+        b.add_call(st, prims.utf8_multibyte, states[0])
+    }
+    rule_id
+}
+
+/// Builds a rule for an XML `<parameter=KEY>` identifier (non-empty safe ASCII/UTF-8 without '\n', '>', '<').
+priv fn build_xml_param_key_rule(mut b: GrammarBuilder) -> u32 {
+    let (rule_id, rs, re) = b.new_rule()
+    let key_chars = ByteSet.range(48u8, 57u8) // 0-9
+    key_chars.union_with(ByteSet.range(65u8, 90u8)) // A-Z
+    key_chars.union_with(ByteSet.range(97u8, 122u8)) // a-z
+    key_chars.set(95u8) // '_'
+    key_chars.set(45u8) // '-'
+    key_chars.set(46u8) // '.'
+    let more = b.add_node(false)
+    b.add_byte_class(rs, key_chars, more)
+    b.add_byte_class(more, key_chars, more)
+    b.add_eps(more, re)
+    rule_id
+}
+
+/// Returns true if a parameter schema expects a raw unquoted string in Qwen4 XML format.
+priv fn is_qwen4_string_param(cur: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if !(cur.kind()? is .Object) { return false }
+    if cur.get_field("type")? is .Some(tc) {
+        let tk = tc.kind()?
+        if tk is .Str {
+            return tc.as_str()? == "string"
+        }
+        if tk is .Array {
+            let arr = tc
+            let has_str = false
+            let has_other_non_null = false
+            while true {
+                let opt = arr.next_elem()?
+                let .Some(el) = opt else { break }
+                if el.kind()? is .Str {
+                    let s = el.as_str()?
+                    if s == "string" { has_str = true }
+                    else if s != "null" { has_other_non_null = true }
+                }
+            }
+            return has_str && !has_other_non_null
+        }
+    }
+    if cur.get_field("const")? is .Some(cc) {
+        return cc.kind()? is .Str
+    }
+    if cur.get_field("enum")? is .Some(ec) && ec.kind()? is .Array {
+        let arr = ec
+        let any_str = false
+        while true {
+            let opt = arr.next_elem()?
+            let .Some(el) = opt else { break }
+            if el.kind()? is .Str { any_str = true }
+            else { return false }
+        }
+        return any_str
+    }
+    false
+}
+
+/// Compiles one Qwen4 XML parameter value rule from its JSON Schema.
+/// String parameters use raw unquoted text (matching `write_typed_param_value` in qwen4_tools.blood);
+/// non-string parameters use exact JSON Schema rules.
+priv fn compile_qwen4_param_value_rule(
+    mut b: GrammarBuilder,
+    prims: JsonPrimitives,
+    xml_str_rule: u32,
+    param_cur: std.json.Cursor,
+    param_raw: [u8],
+) -> u32 fails { std.json.Bad, GrammarError } {
+    if is_qwen4_string_param(param_cur)? {
+        if param_cur.get_field("const")? is .Some(cc) && cc.kind()? is .Str {
+            let val = cc.as_str()?
+            if val.contains("\n</parameter>") {
+                fail GrammarError.InvalidSchema { msg: "string parameter const value contains '\\n</parameter>'" }
+            }
+            let (rid, rs, re) = b.new_rule()
+            let end = b.add_literal_str(rs, val)
+            b.add_eps(end, re)
+            return rid
+        }
+        if param_cur.get_field("enum")? is .Some(ec) && ec.kind()? is .Array {
+            let (rid, rs, re) = b.new_rule()
+            let arr = ec
+            let count = 0u64
+            while true {
+                let opt = arr.next_elem()?
+                let .Some(el) = opt else { break }
+                if el.kind()? is .Str {
+                    let val = el.as_str()?
+                    if val.contains("\n</parameter>") {
+                        fail GrammarError.InvalidSchema { msg: "string parameter enum value contains '\\n</parameter>'" }
+                    }
+                    let end = b.add_literal_str(rs, val)
+                    b.add_eps(end, re)
+                    count += 1u64
+                }
+            }
+            if count == 0u64 {
+                fail GrammarError.InvalidSchema { msg: "parameter 'enum' must not be empty" }
+            }
+            return rid
+        }
+        return xml_str_rule
+    }
+    compile_json_schema_rule_into(mut b, prims, param_raw)?
+}
+
+priv fn emit_xml_param_block(
+    mut b: GrammarBuilder,
+    from: u32,
+    param_name: str,
+    val_rule: u32,
+) -> u32 {
+    let hdr = b.add_literal_str(from, "<parameter=${param_name}>\n")
+    let after_val = b.add_node(false)
+    b.add_call(hdr, val_rule, after_val)
+    b.add_literal_str(after_val, "\n</parameter>\n")
+}
+
+priv fn compile_single_qwen4_tool_rule(
+    mut b: GrammarBuilder,
+    prims: JsonPrimitives,
+    xml_str_rule: u32,
+    xml_key_rule: u32,
+    tool: ToolDef,
+    ctrl: tokenizer.Qwen4ControlIds,
+) -> u32 fails { GrammarError } {
+    if tool.name.is_empty() || tool.name.contains("\n") || tool.name.contains(">") {
+        fail GrammarError.InvalidSchema { msg: "invalid tool function name '${tool.name}'" }
+    }
+
+    let (rule_id, rs, re) = b.new_rule()
+    // Control token <tool_call>
+    let after_open_tok = b.add_node(false)
+    b.add_token(rs, ctrl.tool_call_open, after_open_tok)
+    let cur = b.add_literal_str(after_open_tok, "\n<function=${tool.name}>\n")
+
+    if !tool.parameters_json.is_empty() {
+        let pbytes: [u8] = tool.parameters_json
+        try {
+            let pcur = std.json.Cursor.new(pbytes)
+            let pk = pcur.kind()?
+            if !(pk is .Null) {
+                if !(pk is .Object) {
+                    fail GrammarError.InvalidSchema { msg: "tool '${tool.name}' parameters must be a JSON object" }
+                }
+                let req_set: Set<str> = Set.new()
+                let req_list: Vec<str> = []
+                if pcur.get_field("required")? is .Some(rc) && !(rc.kind()? is .Null) {
+                    if !(rc.kind()? is .Array) {
+                        fail GrammarError.InvalidSchema { msg: "tool '${tool.name}' required must be an array" }
+                    }
+                    let arr = rc
+                    while true {
+                        let opt = arr.next_elem()?
+                        let .Some(el) = opt else { break }
+                        let rname = el.as_str()?
+                        if !req_set.contains(rname) {
+                            req_set.insert(rname.clone())
+                            req_list.push(rname)
+                        }
+                    }
+                }
+
+                let allow_extra = true
+                if pcur.get_field("additionalProperties")? is .Some(ac) && ac.kind()? is .Bool {
+                    allow_extra = ac.as_bool()?
+                }
+
+                let seen_props: Set<str> = Set.new()
+                if pcur.get_field("properties")? is .Some(props_c) && !(props_c.kind()? is .Null) {
+                    if !(props_c.kind()? is .Object) {
+                        fail GrammarError.InvalidSchema { msg: "tool '${tool.name}' properties must be an object" }
+                    }
+                    let pobj = props_c
+                    while true {
+                        let opt = pobj.next_field()?
+                        let .Some(f) = opt else { break }
+                        let pname = f.key_str()?
+                        if pname.is_empty() || pname.contains("\n") || pname.contains(">") {
+                            fail GrammarError.InvalidSchema { msg: "invalid parameter name '$pname' in tool '${tool.name}'" }
+                        }
+                        let raw_val = f.value.raw()?
+                        let val_rule = compile_qwen4_param_value_rule(mut b, prims, xml_str_rule, f.value, raw_val)?
+                        let is_req = req_set.contains(pname)
+                        seen_props.insert(pname.clone())
+                        let after_param = emit_xml_param_block(mut b, cur, pname, val_rule)
+                        if is_req {
+                            cur = after_param
+                        } else {
+                            let merge = b.add_node(false)
+                            b.add_eps(cur, merge)
+                            b.add_eps(after_param, merge)
+                            cur = merge
+                        }
+                    }
+                }
+
+                for rname in req_list {
+                    if !seen_props.contains(rname) {
+                        if !allow_extra {
+                            fail GrammarError.InvalidSchema {
+                                msg: "required parameter '$rname' missing from properties of tool '${tool.name}'",
+                            }
+                        }
+                        cur = emit_xml_param_block(mut b, cur, rname, xml_str_rule)
+                    }
+                }
+
+                if allow_extra && seen_props.is_empty() && req_list.is_empty() {
+                    // Tool with open/unspecified parameters: allow 0 or more arbitrary <parameter=k>\n...\n</parameter>\n
+                    let loop_st = b.add_node(false)
+                    b.add_eps(cur, loop_st)
+                    let p_open = b.add_literal_str(loop_st, "<parameter=")
+                    let after_k = b.add_node(false)
+                    b.add_call(p_open, xml_key_rule, after_k)
+                    let after_gt = b.add_literal_str(after_k, ">\n")
+                    let after_v = b.add_node(false)
+                    b.add_call(after_gt, xml_str_rule, after_v)
+                    let after_cl = b.add_literal_str(after_v, "\n</parameter>\n")
+                    b.add_eps(after_cl, loop_st)
+                    cur = loop_st
+                }
+            }
+        } catch {
+            std.json.Bad { .. } => fail GrammarError.InvalidSchema { msg: "malformed parameters JSON for tool '${tool.name}'" }
+            _ => ?
+        }
+    }
+
+    let after_fn_close = b.add_literal_str(cur, "</function>\n")
+    b.add_token(after_fn_close, ctrl.tool_call_close, re)
+    rule_id
+}
+
+/// Compiles a Qwen4 forced tool-call grammar.
+/// - `forced_name == .None` (`tool_choice: "required"`): enforces at least one tool call
+///   matching any declared tool (with optional additional parallel tool calls).
+/// - `forced_name == .Some(name)`: enforces calling that specific function with its parameter schema.
+/// - `allow_thinking == true`: permits arbitrary thinking tokens before `</think>`, then enters
+///   the constrained tool call immediately.
+pub fn compile_qwen4_tool_call(
+    tools: [ToolDef],
+    forced_name: Option<str>,
+    ctrl: tokenizer.Qwen4ControlIds,
+    allow_thinking: bool = false,
+) -> CompiledGrammar fails { GrammarError } {
+    if tools.is_empty() {
+        fail GrammarError.InvalidSchema { msg: "forced tool calling requires at least one tool definition" }
+    }
+
+    let b = GrammarBuilder.new()
+    let prims = build_json_primitives(mut b)
+    let xml_str_rule = build_xml_param_string_rule(mut b, prims)
+    let xml_key_rule = build_xml_param_key_rule(mut b)
+
+    let (root, rs, re) = b.new_rule()
+
+    match forced_name {
+        .Some(target_name) => {
+            let found_rule: Option<u32> = .None
+            for t in tools {
+                if t.name == target_name {
+                    found_rule = .Some(compile_single_qwen4_tool_rule(mut b, prims, xml_str_rule, xml_key_rule, t, ctrl)?)
+                    break
+                }
+            }
+            let .Some(call_rule) = found_rule else {
+                fail GrammarError.InvalidSchema { msg: "forced tool '$target_name' is not defined in 'tools'" }
+            }
+            let after_call = b.add_node(false)
+            b.add_call(rs, call_rule, after_call)
+            b.add_eps(after_call, re)
+            b.add_byte(after_call, 10u8, re)
+        }
+        .None => {
+            let (any_call, ac_s, ac_e) = b.new_rule()
+            for t in tools {
+                let tr = compile_single_qwen4_tool_rule(mut b, prims, xml_str_rule, xml_key_rule, t, ctrl)?
+                b.add_call(ac_s, tr, ac_e)
+            }
+            // Enforce >= 1 tool call, allow optional additional parallel tool calls separated by optional '\n'.
+            let after_first = b.add_node(false)
+            let after_nl = b.add_node(false)
+            b.add_call(rs, any_call, after_first)
+            b.add_eps(after_first, re)
+            b.add_byte(after_first, 10u8, after_nl)
+            b.add_eps(after_nl, re)
+            b.add_call(after_first, any_call, after_first)
+            b.add_call(after_nl, any_call, after_first)
+        }
+    }
+
+    b.finalize(root, allow_thinking, ctrl.think_close)
+}

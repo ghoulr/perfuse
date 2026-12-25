@@ -4,5 +4,6 @@ Package {
     deps: [
         Dep { name: "core" }
         Dep { name: "kv" }
+        Dep { name: "grammar" }
     ]
 }

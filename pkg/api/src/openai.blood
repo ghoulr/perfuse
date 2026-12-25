@@ -7,6 +7,7 @@ pub struct ChatRequest {
     pub image_urls: Vec<str>
     pub tools: Vec<ToolSchema>
     pub tool_choice: ToolChoice
+    pub constraint: StructuredConstraintSpec = .None
     pub has_tool_history: bool
     pub max_tokens: u32
     pub sampling: core.SamplingParams
@@ -150,7 +151,7 @@ pub fn parse_chat_request(body: [u8], defaults: GenerationDefaults = GenerationD
         }
         let parsed_msgs = parse_chat_messages(cur.field("messages")?)?
         let tools = parse_tools_field(cur)?
-        let tool_choice = parse_tool_choice_and_options(cur)?
+        let structured = parse_structured_options(cur, tools.view_of())?
         let max_tokens = parse_max_tokens(cur, defaults.max_tokens ?? DEFAULT_CHAT_MAX_TOKENS)?
         let sampling = parse_sampling(cur, defaults.sampling)?
         let stream = cur.bool_or("stream", false)?
@@ -163,7 +164,8 @@ pub fn parse_chat_request(body: [u8], defaults: GenerationDefaults = GenerationD
             qwen4_messages: parsed_msgs.qwen4_messages,
             image_urls: parsed_msgs.image_urls,
             tools,
-            tool_choice,
+            tool_choice: structured.tool_choice,
+            constraint: structured.constraint,
             has_tool_history: parsed_msgs.has_tool_history,
             max_tokens,
             sampling,

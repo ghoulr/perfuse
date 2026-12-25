@@ -25,6 +25,9 @@ pub struct StepBatch {
     pub sample_token_indices: Vec<u32>
     pub sample_seq_ids: Vec<u64>
     pub sampling: Vec<SamplingParams>
+    pub vocab_masks: Vec<u32> = []
+    pub vocab_mask_words: u32 = 0u32
+    pub mask_seq_offsets: Vec<i32> = []
 }
 
 pub fn StepBatch.new() -> StepBatch {
@@ -58,6 +61,9 @@ pub fn StepBatch.clear(mut b: StepBatch) {
     b.sample_token_indices.clear()
     b.sample_seq_ids.clear()
     b.sampling.clear()
+    b.vocab_masks.clear()
+    b.vocab_mask_words = 0u32
+    b.mask_seq_offsets.clear()
 }
 
 pub linear struct StepTicket {

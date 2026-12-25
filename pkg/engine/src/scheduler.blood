@@ -21,6 +21,7 @@ pub linear struct EngineRequest {
     pub images: Vec<core.Image> = []
     pub max_new_tokens: u32
     pub sampling: core.SamplingParams
+    pub grammar: Option<grammar.Matcher> = .None
     pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
     pub tx: std.sync.Sink<TokenEvent>
 }
@@ -32,12 +33,14 @@ pub fn EngineRequest.new(
     move cancel: std.sync.Shared<std.sync.Atomic<bool>>,
     move tx: std.sync.Sink<TokenEvent>,
     move images: Vec<core.Image> = [],
+    move grammar: Option<grammar.Matcher> = .None,
 ) -> EngineRequest {
-    EngineRequest { prompt_ids, images, max_new_tokens, sampling, cancel: move cancel, tx: move tx }
+    EngineRequest { prompt_ids, images, max_new_tokens, sampling, grammar: move grammar, cancel: move cancel, tx: move tx }
 }
 
 pub fn EngineRequest.drop_unused(move req: EngineRequest) {
-    let EngineRequest { cancel, tx, .. } = move req
+    let EngineRequest { grammar: g, cancel, tx, .. } = move req
+    if move g is .Some(m) { grammar.Matcher.close(move m) }
     std.sync.Shared.release_atomic(move cancel)
     std.sync.Sink.release(move tx)
 }
@@ -86,6 +89,7 @@ priv linear struct SeqState {
     suffix_ready: bool = false
     max_new_tokens: u32
     sampling: core.SamplingParams
+    grammar: Option<grammar.Matcher> = .None
     blocks: Vec<kv.BlockLease>
     cancel: std.sync.Shared<std.sync.Atomic<bool>>
     tx: std.sync.Sink<TokenEvent>
@@ -109,7 +113,8 @@ priv linear struct SeqPrefix {
 }
 
 priv fn seq_detach(move s: SeqState, model: core.LoadedModel) -> SeqPrefix needs { core.ModelRunner } {
-    let SeqState { seq_id, all_tokens, blocks, leases, cancel, tx, .. } = move s
+    let SeqState { seq_id, all_tokens, blocks, leases, grammar: g, cancel, tx, .. } = move s
+    if move g is .Some(m) { grammar.Matcher.close(move m) }
     model.release_images(move leases)
     std.sync.Shared.release_atomic(move cancel)
     std.sync.Sink.release(move tx)
@@ -151,7 +156,7 @@ priv fn seq_done_and_drop(
 }
 
 priv fn enqueue(move request: EngineRequest, mut waiting: Vec<SeqState>, mut seq_id: u64) {
-    let EngineRequest { prompt_ids, images, max_new_tokens, sampling, cancel, tx } = move request
+    let EngineRequest { prompt_ids, images, max_new_tokens, sampling, grammar, cancel, tx } = move request
     waiting.push_linear(SeqState {
         seq_id,
         all_tokens: prompt_ids,
@@ -161,6 +166,7 @@ priv fn enqueue(move request: EngineRequest, mut waiting: Vec<SeqState>, mut seq
         generated_count: 0u32,
         max_new_tokens,
         sampling,
+        grammar: move grammar,
         blocks: Vec.new_linear<kv.BlockLease>(),
         cancel: move cancel,
         tx: move tx,
@@ -295,6 +301,7 @@ priv fn decoding(s: SeqState) -> bool {
 }
 
 priv fn can_advance(s: SeqState, capacity: u64) -> bool {
+    if s.grammar.is_some() && s.sample_slot >= 0i32 { return false }
     s.num_computed.to_u64() < capacity && (s.sample_slot < 0i32 || s.generated_count + 1u32 < s.max_new_tokens) &&
         !is_cancelled(s.cancel) && s.media_error.is_none()
 }
@@ -438,14 +445,33 @@ priv fn admit_waiting(
     sent
 }
 
-priv fn build_batch(mut running: Vec<SeqState>, bs: u32, mut batch: core.StepBatch) {
+priv fn build_batch(mut running: Vec<SeqState>, bs: u32, mut batch: core.StepBatch, vocab_size: u32 = 0u32) {
     batch.clear()
     let max_blocks = 0u64
+    let any_masked = false
     for i in 0u64..running.len() {
         if running[i].step_tokens > 0u32 {
             max_blocks = std.num.max(max_blocks, running[i].blocks.len())
+            let end = running[i].num_computed.to_u64() + running[i].step_tokens.to_u64()
+            if end >= running[i].all_tokens.len() && running[i].grammar.is_some() {
+                any_masked = true
+            }
         }
     }
+    let mask_words = if any_masked && vocab_size > 0u32 {
+        (vocab_size + 31u32) / 32u32
+    } else {
+        0u32
+    }
+    if any_masked && mask_words == 0u32 {
+        for i in 0u64..running.len() {
+            if running[i].grammar is .Some(m) {
+                mask_words = m.mask_words()
+                break
+            }
+        }
+    }
+    batch.vocab_mask_words = mask_words
     batch.max_blocks_per_seq = max_blocks.to_u32()
     batch.query_starts.push(0u32)
     for s in mut running {
@@ -472,6 +498,19 @@ priv fn build_batch(mut running: Vec<SeqState>, bs: u32, mut batch: core.StepBat
             batch.sample_token_indices.push(q_end - 1u32)
             batch.sample_seq_ids.push(s.seq_id)
             batch.sampling.push(s.sampling)
+            if mask_words > 0u32 {
+                let gopt = std.mem.replace(mut s.grammar, Option<grammar.Matcher>.None)
+                if move gopt is .Some(m) {
+                    let off = batch.vocab_masks.len()
+                    batch.mask_seq_offsets.push(off.to_i32())
+                    for _ in 0u64..mask_words.to_u64() { batch.vocab_masks.push(0u32) }
+                    m.fill_mask(mut batch.vocab_masks.items.slice_mut(off, off + mask_words.to_u64()))
+                    let prev_g = std.mem.replace(mut s.grammar, Option<grammar.Matcher>.Some(move m))
+                    if move prev_g is .Some(extra) { grammar.Matcher.close(move extra) }
+                } else {
+                    batch.mask_seq_offsets.push(-1i32)
+                }
+            }
         }
     }
 }
@@ -510,6 +549,21 @@ priv fn deliver_token(
     if s.generated_count >= s.max_new_tokens || computed >= capacity {
         seq_done_and_drop(move s, .Length, mut alloc, model)
         return Option<SeqState>.None
+    }
+    let gopt = std.mem.replace(mut s.grammar, Option<grammar.Matcher>.None)
+    if move gopt is .Some(m) {
+        let adv_err: Option<str> = try {
+            m.advance(id)?
+            Option<str>.None
+        } catch {
+            e => Option<str>.Some("grammar rejected sampled token $id: $e")
+        }
+        let prev_g = std.mem.replace(mut s.grammar, Option<grammar.Matcher>.Some(move m))
+        if move prev_g is .Some(extra) { grammar.Matcher.close(move extra) }
+        if adv_err is .Some(msg) {
+            seq_fail_and_drop(move s, msg, mut alloc, model)
+            return Option<SeqState>.None
+        }
     }
     s.all_tokens.push(id)
     Option<SeqState>.Some(move s)
@@ -642,14 +696,18 @@ priv fn step_once_mtp(
     capacity: u64,
 ) -> bool needs { core.ModelRunner } {
     assert cfg.mode == .Solo
-    let drafts = solo_mtp_drafts(running, waiting, alloc, capacity, cfg)
+    let drafts = if !running.is_empty() && running[0].grammar.is_some() {
+        0u32
+    } else {
+        solo_mtp_drafts(running, waiting, alloc, capacity, cfg)
+    }
     if drafts > 0u32 {
         solo.primary_streak = 0u32
         return run_mtp_round(model, mut alloc, mut running, mut batch, mut out, capacity, drafts, mut solo,
             solo_prefix_snapshot_enabled(model, cfg))
     }
     let sent = schedule_solo(mut solo, mut waiting, mut running, mut alloc, model, capacity, false, cfg)
-    build_batch(mut running, alloc.block_size, mut batch)
+    build_batch(mut running, alloc.block_size, mut batch, model.meta.config.vocab_size)
     solo_mark_batch_purity(mut running, batch, cfg.max_num_batched_tokens.to_u64())
     let (capture_seq, capture_len) = solo_capture_candidate(model, cfg, alloc, running, batch, false)
     let submit_error: Option<str> = .None
@@ -714,7 +772,7 @@ priv fn step_once(
         }
         .Solo => schedule_solo(mut solo, mut waiting, mut running, mut alloc, model, capacity, pending.is_some(), cfg)
     }
-    build_batch(mut running, alloc.block_size, mut batch)
+    build_batch(mut running, alloc.block_size, mut batch, model.meta.config.vocab_size)
     if cfg.mode == .Solo {
         solo_mark_batch_purity(mut running, batch, cfg.max_num_batched_tokens.to_u64())
     }

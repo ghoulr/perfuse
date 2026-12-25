@@ -1,0 +1,120 @@
+namespace api
+
+test "parse_structured_options handles response_format and forced tool_choice and rejects invalid combinations" {
+    // 1. json_object
+    let raw_obj: [u8] = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {"type": "json_object"}
+    }"#
+    let req_obj = parse_chat_request(raw_obj)?
+    assert req_obj.constraint == StructuredConstraintSpec.JsonObject
+
+    // 2. json_schema
+    let raw_schema: [u8] = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "person",
+                "strict": true,
+                "schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"], "additionalProperties": false}
+            }
+        }
+    }"#
+    let req_schema = parse_chat_request(raw_schema)?
+    assert req_schema.constraint is .JsonSchema { name: "person", .. }
+
+    // 3. tool_choice: "required" with tools
+    let raw_req_tool: [u8] = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "weather?"}],
+        "tools": [
+            {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}
+        ],
+        "tool_choice": "required"
+    }"#
+    let req_tool = parse_chat_request(raw_req_tool)?
+    assert req_tool.tool_choice == ToolChoice.Required
+    assert req_tool.constraint == StructuredConstraintSpec.ToolRequired
+
+    // 4. tool_choice: specific function object
+    let raw_fn_tool: [u8] = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "weather?"}],
+        "tools": [
+            {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}},
+            {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {}}}}
+        ],
+        "tool_choice": {"type": "function", "function": {"name": "get_weather"}}
+    }"#
+    let req_fn = parse_chat_request(raw_fn_tool)?
+    assert req_fn.tool_choice == ToolChoice.Function { name: "get_weather" }
+    assert req_fn.constraint == StructuredConstraintSpec.ToolFunction { name: "get_weather" }
+
+    // 5. Rejections: unknown forced function, forced tool + json_object conflict, missing json_schema.schema
+    let bad_unknown: [u8] = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "get_time"}}],
+        "tool_choice": {"type": "function", "function": {"name": "missing_fn"}}
+    }"#
+    assert (try parse_chat_request(bad_unknown)).is_err()
+
+    let bad_conflict: [u8] = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "get_time"}}],
+        "tool_choice": "required",
+        "response_format": {"type": "json_object"}
+    }"#
+    assert (try parse_chat_request(bad_conflict)).is_err()
+
+    let bad_no_schema: [u8] = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {"type": "json_schema", "json_schema": {"name": "x"}}
+    }"#
+    assert (try parse_chat_request(bad_no_schema)).is_err()
+}
+
+test "compile_structured_matcher compiles json_schema and forced tool calls and fast-fails unsupported schemas" {
+    let tok = make_qwen4_api_test_tokenizer()?
+    let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+    let vocab = std.sync.Shared.new(grammar.VocabIndex.from_tokenizer(tok, 320u32, [301u32]))
+    defer std.sync.Shared.release(move vocab)
+
+    let tools = make_sample_tools()?
+    let m_opt = compile_structured_matcher(
+        StructuredConstraintSpec.ToolFunction { name: "write_file" },
+        tools.view_of(),
+        vocab.share(),
+        true,
+        false,
+        .Some(ctrl),
+    )?
+    let .Some(m) = move m_opt else { assert false; return }
+    defer grammar.Matcher.close(move m)
+    let words = m.mask_words().to_u64()
+    let mask: Vec<u32> = Vec.with_capacity(words)
+    for _ in 0u64..words { mask.push(0u32) }
+    m.fill_mask(mut mask.items.slice_mut(0u64, words))
+    let w = (ctrl.tool_call_open >> 5u32).to_u64()
+    assert ((mask[w] >> (ctrl.tool_call_open & 31u32)) & 1u32) != 0u32
+
+    // Unsupported lookahead regex in json_schema must map cleanly to api.Error.BadRequest
+    let bad_spec = StructuredConstraintSpec.JsonSchema {
+        name: "bad",
+        schema_json: r#"{"type": "string", "pattern": "^(?=foo)bar$"}"#,
+    }
+    let bad_res = try {
+        let mo = compile_structured_matcher(bad_spec, [], vocab.share(), true, false, .Some(ctrl))?
+        if move mo is .Some(bm) { grammar.Matcher.close(move bm) }
+        true
+    } catch {
+        Error.BadRequest { .. } => false
+        _ => true
+    }
+    assert !bad_res
+}

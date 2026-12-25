@@ -1878,11 +1878,14 @@ struct GraphEntry {
 };
 
 #include "vision.cuh"
+#include "logit_mask.cuh"
 
 // Both streams share the same compute buffers. A slot owns all host data until collect.
 struct StepSlot {
     PinnedBuf metadata;
     PinnedBuf tokens;
+    PinnedBuf logit_masks;
+    PinnedBuf mask_offsets;
     DeviceBuf snapshot;
     cudaEvent_t computed = nullptr;
     cudaEvent_t copied = nullptr;
@@ -2006,6 +2009,8 @@ struct Qwen3CudaState {
     DeviceBuf out_tokens_dev;
 
     DeviceBuf d_meta_packed;
+    DeviceBuf d_logit_masks;
+    DeviceBuf d_mask_offsets;
     StepSlot slots[2];
     cudaStream_t copy_stream = nullptr;
     uint32_t next_slot = 0;
@@ -3264,7 +3269,10 @@ struct Qwen3CudaState {
         const uint32_t* sample_token_indices_ptr, size_t sample_token_indices_len,
         const uint64_t* sample_seq_ids_ptr, size_t sample_seq_ids_len,
         const PerfuseCudaSamplingParams* sampling_ptr, size_t sampling_len,
-        const PerfuseCudaVisionSlice* vision_ptr, size_t vision_len
+        const PerfuseCudaVisionSlice* vision_ptr, size_t vision_len,
+        const uint32_t* vocab_masks_ptr = nullptr, size_t vocab_masks_len = 0,
+        uint32_t vocab_mask_words = 0,
+        const int32_t* mask_seq_offsets_ptr = nullptr, size_t mask_seq_offsets_len = 0
     ) {
         if (!finalized) throw std::runtime_error("model is not finalized");
         StepSlot& slot = slots[next_slot];
@@ -3302,6 +3310,31 @@ struct Qwen3CudaState {
         if (sample_seq_ids_len != sample_token_indices_len ||
             sampling_len != sample_token_indices_len) {
             throw std::runtime_error("sampling arrays length mismatch");
+        }
+        const bool has_logit_mask = vocab_masks_len > 0 || mask_seq_offsets_len > 0 || vocab_mask_words > 0;
+        if (has_logit_mask) {
+            const uint32_t required_words = (cfg.vocab_size + 31u) / 32u;
+            if (sample_token_indices_len == 0) {
+                throw std::runtime_error("logit masks provided for a step with zero samples");
+            }
+            if (!vocab_masks_ptr || !mask_seq_offsets_ptr) {
+                throw std::runtime_error("null logit mask pointer");
+            }
+            if (vocab_mask_words < required_words) {
+                throw std::runtime_error("vocab_mask_words smaller than ceil(vocab_size / 32)");
+            }
+            if (mask_seq_offsets_len != sample_token_indices_len) {
+                throw std::runtime_error("mask_seq_offsets length mismatch");
+            }
+            for (size_t s = 0; s < mask_seq_offsets_len; ++s) {
+                const int32_t off = mask_seq_offsets_ptr[s];
+                if (off < -1) {
+                    throw std::runtime_error("mask_seq_offsets entry < -1");
+                }
+                if (off >= 0 && static_cast<size_t>(off) + static_cast<size_t>(vocab_mask_words) > vocab_masks_len) {
+                    throw std::runtime_error("mask_seq_offsets out of bounds for vocab_masks");
+                }
+            }
         }
 
         for (size_t i = 0; i < token_ids_len; ++i) {
@@ -3468,7 +3501,7 @@ struct Qwen3CudaState {
                         max_blocks_per_seq * sizeof(int32_t));
         }
         size_t limit = eagle ? eagle::batch_limit(use_exl3) : 1;
-        bool eligible = draft && num_seqs == NS && NS <= limit;
+        bool eligible = !has_logit_mask && draft && num_seqs == NS && NS <= limit;
         bool speculate = eligible && draft->active == int(NS) && is_canonical_decode && prev_sample_slots_len;
         for (size_t i = 0; eligible && i < NS; ++i) {
             eligible = sampling_ptr[i].temperature == 0 && sample_token_indices_ptr[i] == query_starts_ptr[i+1]-1;
@@ -3487,6 +3520,20 @@ struct Qwen3CudaState {
         auto graph = speculate ? speculative_graph(max_blocks_per_seq, NS) :
                      is_canonical_decode && !prime ? decode_graph(T, max_blocks_per_seq) : nullptr;
         check_cuda(cudaMemcpyAsync(d_meta_packed.ptr, slot.metadata.ptr, bytes, cudaMemcpyHostToDevice, stream), "upload step");
+        if (has_logit_mask) {
+            const size_t mask_bytes = vocab_masks_len * sizeof(uint32_t);
+            const size_t off_bytes = mask_seq_offsets_len * sizeof(int32_t);
+            slot.logit_masks.ensure(mask_bytes);
+            slot.mask_offsets.ensure(off_bytes);
+            d_logit_masks.ensure(mask_bytes);
+            d_mask_offsets.ensure(off_bytes);
+            std::memcpy(slot.logit_masks.ptr, vocab_masks_ptr, mask_bytes);
+            std::memcpy(slot.mask_offsets.ptr, mask_seq_offsets_ptr, off_bytes);
+            check_cuda(cudaMemcpyAsync(d_logit_masks.ptr, slot.logit_masks.ptr, mask_bytes, cudaMemcpyHostToDevice, stream),
+                       "upload logit masks");
+            check_cuda(cudaMemcpyAsync(d_mask_offsets.ptr, slot.mask_offsets.ptr, off_bytes, cudaMemcpyHostToDevice, stream),
+                       "upload mask offsets");
+        }
         if (draft) {
             if (!speculate) {
                 if (!eagle) {
@@ -3531,6 +3578,30 @@ struct Qwen3CudaState {
             auto pass = prime ? Pass::Prime : Pass::Normal;
             if (use_exl3) launch_general_forward<__half>(T, num_seqs, stride, NS, media, 1, pass);
             else launch_general_forward<__nv_bfloat16>(T, num_seqs, stride, NS, media, 1, pass);
+        }
+
+        if (has_logit_mask) {
+            StepMetadata real_meta(d_meta_packed.ptr, T, NS, num_seqs);
+            const int V = static_cast<int>(cfg.vocab_size);
+            if (qwen4 || use_exl3) {
+                perfuse_logit_mask::apply_logit_mask_kernel<__half><<<static_cast<int>(NS), 256, 0, stream>>>(
+                    logits_buf.as<__half>(), d_logit_masks.as<uint32_t>(),
+                    d_mask_offsets.as<int32_t>(), static_cast<int>(NS), V);
+                check_cuda(cudaGetLastError(), "apply_logit_mask_kernel(fp16)");
+                sample_logits_kernel<__half><<<static_cast<int>(NS), 256, 0, stream>>>(
+                    logits_buf.as<__half>(), real_meta.sampling, out_tokens_dev.as<uint32_t>(),
+                    static_cast<int>(NS), V);
+                check_cuda(cudaGetLastError(), "sample_logits_kernel(masked fp16)");
+            } else {
+                perfuse_logit_mask::apply_logit_mask_kernel<__nv_bfloat16><<<static_cast<int>(NS), 256, 0, stream>>>(
+                    logits_buf.as<__nv_bfloat16>(), d_logit_masks.as<uint32_t>(),
+                    d_mask_offsets.as<int32_t>(), static_cast<int>(NS), V);
+                check_cuda(cudaGetLastError(), "apply_logit_mask_kernel(bf16)");
+                sample_logits_kernel<__nv_bfloat16><<<static_cast<int>(NS), 256, 0, stream>>>(
+                    logits_buf.as<__nv_bfloat16>(), real_meta.sampling, out_tokens_dev.as<uint32_t>(),
+                    static_cast<int>(NS), V);
+                check_cuda(cudaGetLastError(), "sample_logits_kernel(masked bf16)");
+            }
         }
 
         // The next embedding reads out_tokens_dev directly. Snapshot before its sampler overwrites it.
@@ -4305,7 +4376,7 @@ int32_t perfuse_cuda_memory_info(uint64_t handle, PerfuseCudaMemoryInfo* out) {
     return 0;
 }
 
-int32_t perfuse_cuda_submit_step(
+int32_t perfuse_cuda_submit_step_masked(
     uint64_t handle,
     const uint32_t* token_ids_ptr, size_t token_ids_len,
     const int32_t* prev_sample_slots_ptr, size_t prev_sample_slots_len,
@@ -4320,6 +4391,9 @@ int32_t perfuse_cuda_submit_step(
     const uint64_t* sample_seq_ids_ptr, size_t sample_seq_ids_len,
     const PerfuseCudaSamplingParams* sampling_ptr, size_t sampling_len,
     const PerfuseCudaVisionSlice* vision_ptr, size_t vision_len,
+    const uint32_t* vocab_masks_ptr, size_t vocab_masks_len,
+    uint32_t vocab_mask_words,
+    const int32_t* mask_seq_offsets_ptr, size_t mask_seq_offsets_len,
     uint32_t* out_slot
 ) {
     clear_error();
@@ -4340,7 +4414,9 @@ int32_t perfuse_cuda_submit_step(
             max_blocks_per_seq,
             sample_token_indices_ptr, sample_token_indices_len,
             sample_seq_ids_ptr, sample_seq_ids_len,
-            sampling_ptr, sampling_len, vision_ptr, vision_len
+            sampling_ptr, sampling_len, vision_ptr, vision_len,
+            vocab_masks_ptr, vocab_masks_len, vocab_mask_words,
+            mask_seq_offsets_ptr, mask_seq_offsets_len
         );
         return 0;
     } catch (const std::exception& e) {
@@ -4366,6 +4442,40 @@ int32_t perfuse_cuda_submit_step(
         set_error(e.what());
         return -1;
     }
+}
+
+int32_t perfuse_cuda_submit_step(
+    uint64_t handle,
+    const uint32_t* token_ids_ptr, size_t token_ids_len,
+    const int32_t* prev_sample_slots_ptr, size_t prev_sample_slots_len,
+    const uint32_t* positions_ptr, size_t positions_len,
+    const int32_t* slot_mapping_ptr, size_t slot_mapping_len,
+    const uint32_t* query_starts_ptr, size_t query_starts_len,
+    const uint32_t* context_lens_ptr, size_t context_lens_len,
+    const uint64_t* seq_ids_ptr, size_t seq_ids_len,
+    const int32_t* block_tables_ptr, size_t block_tables_len,
+    uint32_t max_blocks_per_seq,
+    const uint32_t* sample_token_indices_ptr, size_t sample_token_indices_len,
+    const uint64_t* sample_seq_ids_ptr, size_t sample_seq_ids_len,
+    const PerfuseCudaSamplingParams* sampling_ptr, size_t sampling_len,
+    const PerfuseCudaVisionSlice* vision_ptr, size_t vision_len,
+    uint32_t* out_slot
+) {
+    return perfuse_cuda_submit_step_masked(
+        handle, token_ids_ptr, token_ids_len,
+        prev_sample_slots_ptr, prev_sample_slots_len,
+        positions_ptr, positions_len,
+        slot_mapping_ptr, slot_mapping_len,
+        query_starts_ptr, query_starts_len,
+        context_lens_ptr, context_lens_len,
+        seq_ids_ptr, seq_ids_len,
+        block_tables_ptr, block_tables_len,
+        max_blocks_per_seq,
+        sample_token_indices_ptr, sample_token_indices_len,
+        sample_seq_ids_ptr, sample_seq_ids_len,
+        sampling_ptr, sampling_len,
+        vision_ptr, vision_len,
+        nullptr, 0, 0, nullptr, 0, out_slot);
 }
 
 int32_t perfuse_cuda_collect_step(uint64_t handle, uint32_t slot, uint32_t* tokens, size_t count) {

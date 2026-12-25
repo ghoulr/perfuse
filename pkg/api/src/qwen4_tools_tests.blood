@@ -143,7 +143,7 @@ test "parse_chat_request parses tools, tool history, null content, and rejects u
     let bad_legacy: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"functions":[]}"#
     assert (try parse_chat_request(bad_legacy)).is_err()
 
-    let bad_rf: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}}"#
+    let bad_rf: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"xml"}}"#
     assert (try parse_chat_request(bad_rf)).is_err()
 
     let bad_thinking: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"enable_thinking":true,"reasoning_effort":"off"}"#

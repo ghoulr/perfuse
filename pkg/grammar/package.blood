@@ -1,0 +1,8 @@
+Package {
+    name: "grammar"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "tokenizer" }
+    ]
+}

@@ -1,9 +1,15 @@
 namespace api
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum ToolChoice {
     Auto
     None
+    Required
+    Function { name: str }
+}
+
+pub fn ToolChoice.enables_tools(c: ToolChoice) -> bool {
+    !(c is .None)
 }
 
 @derive(Copy, Eq, Show)
@@ -474,55 +480,8 @@ pub fn parse_tools_field(cur: std.json.Cursor) -> Vec<ToolSchema> fails { std.js
     out
 }
 
-pub fn parse_tool_choice_and_options(cur: std.json.Cursor) -> ToolChoice fails { std.json.Bad, Error } {
-    if cur.get_field("functions")? is .Some(fc) && !(fc.kind()? is .Null) {
-        fail Error.BadRequest { msg: "deprecated 'functions' is not supported; use 'tools'" }
-    }
-    if cur.get_field("function_call")? is .Some(fc) && !(fc.kind()? is .Null) {
-        fail Error.BadRequest { msg: "deprecated 'function_call' is not supported; use 'tools' and 'tool_choice'" }
-    }
-    if cur.get_field("parallel_tool_calls")? is .Some(pc) {
-        let pk = pc.kind()?
-        if !(pk is .Null) {
-            if !(pk is .Bool) {
-                fail Error.BadRequest { msg: "'parallel_tool_calls' must be a boolean" }
-            }
-            if !pc.as_bool()? {
-                fail Error.BadRequest { msg: "unsupported 'parallel_tool_calls': false is not supported" }
-            }
-        }
-    }
-    if cur.get_field("response_format")? is .Some(rf) {
-        let rk = rf.kind()?
-        if !(rk is .Null) {
-            if !(rk is .Object) {
-                fail Error.BadRequest { msg: "'response_format' must be an object" }
-            }
-            let .Some(rt) = rf.get_field("type")? else {
-                fail Error.BadRequest { msg: "'response_format' missing 'type'" }
-            }
-            if !(rt.kind()? is .Str) || rt.as_str()? != "text" {
-                fail Error.BadRequest { msg: "unsupported 'response_format': only 'text' is supported" }
-            }
-        }
-    }
-
-    let .Some(tc) = cur.get_field("tool_choice")? else { return .Auto }
-    let tk = tc.kind()?
-    if tk is .Null { return .Auto }
-    if tk is .Str {
-        let choice = tc.as_str()?
-        if choice == "auto" { return .Auto }
-        if choice == "none" { return .None }
-        if choice == "required" {
-            fail Error.BadRequest { msg: "unsupported 'tool_choice': 'required' is not supported; use 'auto' or 'none'" }
-        }
-        fail Error.BadRequest { msg: "invalid 'tool_choice' value '$choice'; expected 'auto' or 'none'" }
-    }
-    if tk is .Object {
-        fail Error.BadRequest { msg: "unsupported 'tool_choice': forced function selection is not supported; use 'auto' or 'none'" }
-    }
-    fail Error.BadRequest { msg: "invalid 'tool_choice'; expected 'auto' or 'none'" }
+pub fn parse_tool_choice_and_options(cur: std.json.Cursor, tools: [ToolSchema] = []) -> ToolChoice fails { std.json.Bad, Error } {
+    parse_structured_options(cur, tools)?.tool_choice
 }
 
 priv fn parse_args_object_cursor(obj: std.json.Cursor) -> Vec<tokenizer.Qwen4ToolArg> fails { std.json.Bad, Error } {

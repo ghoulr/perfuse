@@ -353,9 +353,12 @@ __global__ void sample_logits_kernel(
                 ++eq_idx;
             }
             if (keep) {
-                picked = static_cast<uint32_t>(i);
-                acc += exp((static_cast<double>(ordered_to_float<T>(ord)) - max_logit) / temp);
-                if (acc > rem) break;
+                double w = exp((static_cast<double>(ordered_to_float<T>(ord)) - max_logit) / temp);
+                if (w > 0.0) {
+                    picked = static_cast<uint32_t>(i);
+                    acc += w;
+                    if (acc > rem) break;
+                }
             }
         }
         out_ids[s] = picked;
