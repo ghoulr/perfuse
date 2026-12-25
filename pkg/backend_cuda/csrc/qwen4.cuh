@@ -3756,6 +3756,9 @@ struct Engine {
             }
         }
 
+        if (num_gdn_layers > 0) {
+            check_cuda(gdn_prefill::configure_chunk_scan_d128(), "configure GDN chunk scan shared memory");
+        }
         gdn_conv_states.resize(num_gdn_layers);
         gdn_rec_states.resize(num_gdn_layers);
         grow_recurrent_pool(1, st.stream);
