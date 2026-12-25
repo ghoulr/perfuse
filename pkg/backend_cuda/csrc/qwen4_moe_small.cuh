@@ -2,7 +2,8 @@
 
 #include <type_traits>
 
-// Fused small-batch EXL3 routed-expert kernels for Qwen4 MoE (T=1 and T=2..8).
+// Fused small-batch EXL3 routed-expert kernels for Qwen4 MoE (T=1 and T=2..8),
+// supporting uniform 4-bit (Rate2=8) and 3-bit (Rate2=6) mul1 (Book=2) weights.
 // Preserves the exact bit-for-bit split-K and weighted reduction order across
 // T=1..8 while accelerating trellis streaming with 128-bit coalesced loads /
 // cp.async, inline warp-level expert grouping, and high-occupancy 128-thread
@@ -109,6 +110,55 @@ __device__ __forceinline__ void moe_small_decode_r8_mul1(uint32_t word, int lane
     b[1] = moe_small_decode_mul1_pair(__funnelshift_r(word, prev, 20), __funnelshift_r(word, prev, 16));
     b[2] = moe_small_decode_mul1_pair(__funnelshift_r(word, prev, 12), word >> 8);
     b[3] = moe_small_decode_mul1_pair(word >> 4, word);
+}
+
+// Bit-identical 3-bit mul1 (Rate2=6, Book=2) decode from the two adjacent
+// cyclic tile words covering lane's 24-bit window plus 16-bit lookback.
+__device__ __forceinline__ void moe_small_decode_r6_mul1_words(
+    uint32_t w_lo, uint32_t w_hi, int lane, uint32_t (&b)[4]
+) {
+    const int rem = ((lane + 1) & 3) * 8;
+    const uint32_t s0 = __funnelshift_r(w_hi, w_lo, rem);
+    const uint32_t s1 = w_lo >> rem;
+    const uint32_t p0 = __funnelshift_r(s0, s1, 18);
+    b[0] = moe_small_decode_mul1_pair(p0 >> 3, p0);
+    b[1] = moe_small_decode_mul1_pair(s0 >> 15, s0 >> 12);
+    b[2] = moe_small_decode_mul1_pair(s0 >> 9, s0 >> 6);
+    b[3] = moe_small_decode_mul1_pair(s0 >> 3, s0);
+}
+
+__device__ __forceinline__ void moe_small_decode_r6_mul1_shfl(uint32_t word, int lane, uint32_t (&b)[4]) {
+    const int hi_idx = (3 * lane + 2) >> 2;
+    const int lo_idx = hi_idx ? (hi_idx - 1) : 23;
+    const uint32_t w_hi = __shfl_sync(0xffffffffu, word, hi_idx);
+    const uint32_t w_lo = __shfl_sync(0xffffffffu, word, lo_idx);
+    moe_small_decode_r6_mul1_words(w_lo, w_hi, lane, b);
+}
+
+__device__ __forceinline__ void moe_small_decode_r6_mul1_smem(const uint32_t* tile, int lane, uint32_t (&b)[4]) {
+    const int hi_idx = (3 * lane + 2) >> 2;
+    const int lo_idx = hi_idx ? (hi_idx - 1) : 23;
+    moe_small_decode_r6_mul1_words(tile[lo_idx], tile[hi_idx], lane, b);
+}
+
+template<int Rate2>
+__device__ __forceinline__ void moe_small_decode_shfl(uint32_t word, int lane, uint32_t (&b)[4]) {
+    if constexpr (Rate2 == 8) {
+        moe_small_decode_r8_mul1(word, lane, b);
+    } else {
+        static_assert(Rate2 == 6, "unsupported EXL3 Rate2 for moe_small");
+        moe_small_decode_r6_mul1_shfl(word, lane, b);
+    }
+}
+
+template<int Rate2>
+__device__ __forceinline__ void moe_small_decode_smem(const uint32_t* tile, int lane, uint32_t (&b)[4]) {
+    if constexpr (Rate2 == 8) {
+        moe_small_decode_r8_mul1(tile[lane], lane, b);
+    } else {
+        static_assert(Rate2 == 6, "unsupported EXL3 Rate2 for moe_small");
+        moe_small_decode_r6_mul1_smem(tile, lane, b);
+    }
 }
 
 __device__ __forceinline__ void moe_small_xform128(
@@ -261,6 +311,7 @@ __device__ __forceinline__ bool moe_small_inline_group(
 // Gate/Up split-K + last-CTA ordered partial reduction + Hadamard + svh +
 // SiLU*mul + Down input Hadamard.
 // grid = (MOE_I / 128, K, sp_gu), block = 256 (4 Gate warps + 4 Up warps, NT=2).
+template<int Rate2>
 __global__ __launch_bounds__(256, 4)
 void moe_small_t1_gate_up_kernel(
     const fp16* __restrict__ x,
@@ -279,7 +330,7 @@ void moe_small_t1_gate_up_kernel(
 ) {
     constexpr int WN = 4;
     constexpr int NT = 2;
-    constexpr int step = 32;
+    constexpr int step = 4 * Rate2;
 
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -309,8 +360,8 @@ void moe_small_t1_gate_up_kernel(
         const int k0 = k_first * 8;
         const size_t k_stride = static_cast<size_t>(cols) * step;
         const uint32_t* t_ptr = trellis + (static_cast<size_t>(k0) * cols + first_col) * step + lane;
-        uint32_t w0 = __ldcs(t_ptr);
-        uint32_t w1 = __ldcs(t_ptr + step);
+        uint32_t w0 = (Rate2 == 8 || lane < step) ? __ldcs(t_ptr) : 0u;
+        uint32_t w1 = (Rate2 == 8 || lane < step) ? __ldcs(t_ptr + step) : 0u;
 
         if (warp_id < 4) {
             const int slot = warp_id & 1;
@@ -322,18 +373,18 @@ void moe_small_t1_gate_up_kernel(
 
         #pragma unroll 1
         for (int s = 0; s < 16; ++s) {
-            uint32_t n0, n1;
-            if (s + 1 < 16) {
+            uint32_t n0 = 0u, n1 = 0u;
+            if (s + 1 < 16 && (Rate2 == 8 || lane < step)) {
                 n0 = __ldcs(t_ptr + static_cast<size_t>(s + 1) * k_stride);
                 n1 = __ldcs(t_ptr + static_cast<size_t>(s + 1) * k_stride + step);
             }
             const auto* p = reinterpret_cast<const uint32_t*>(s_x[s >> 3][is_up] + (s & 7) * 16 + col);
             uint32_t a[4] = {p[0], p[0], p[4], p[4]};
             uint32_t b[4];
-            moe_small_decode_r8_mul1(w0, lane, b);
+            moe_small_decode_shfl<Rate2>(w0, lane, b);
             mma_m16n8k16<fp16>(sum[0][0], a, b[0], b[1]);
             mma_m16n8k16<fp16>(sum[0][1], a, b[2], b[3]);
-            moe_small_decode_r8_mul1(w1, lane, b);
+            moe_small_decode_shfl<Rate2>(w1, lane, b);
             mma_m16n8k16<fp16>(sum[1][0], a, b[0], b[1]);
             mma_m16n8k16<fp16>(sum[1][1], a, b[2], b[3]);
             if (s + 1 < 16) {
@@ -348,26 +399,26 @@ void moe_small_t1_gate_up_kernel(
             const int slot = (k128 - k_first) & 1;
             const int k0 = k128 * 8;
             const uint32_t* t_ptr = trellis + (static_cast<size_t>(k0) * cols + first_col) * step + lane;
-            uint32_t w0 = __ldcs(t_ptr);
-            uint32_t w1 = __ldcs(t_ptr + step);
+            uint32_t w0 = (Rate2 == 8 || lane < step) ? __ldcs(t_ptr) : 0u;
+            uint32_t w1 = (Rate2 == 8 || lane < step) ? __ldcs(t_ptr + step) : 0u;
             if (warp_id == 0) moe_small_xform128(x + k128 * 128, suhg + k128 * 128, s_x[slot][0], lane);
             else if (warp_id == 1) moe_small_xform128(x + k128 * 128, suhu + k128 * 128, s_x[slot][1], lane);
             __syncthreads();
 
             #pragma unroll 1
             for (int j = 0; j < 8; ++j) {
-                uint32_t n0, n1;
-                if (j + 1 < 8) {
+                uint32_t n0 = 0u, n1 = 0u;
+                if (j + 1 < 8 && (Rate2 == 8 || lane < step)) {
                     n0 = __ldcs(t_ptr + static_cast<size_t>(j + 1) * k_stride);
                     n1 = __ldcs(t_ptr + static_cast<size_t>(j + 1) * k_stride + step);
                 }
                 const auto* p = reinterpret_cast<const uint32_t*>(s_x[slot][is_up] + j * 16 + col);
                 uint32_t a[4] = {p[0], p[0], p[4], p[4]};
                 uint32_t b[4];
-                moe_small_decode_r8_mul1(w0, lane, b);
+                moe_small_decode_shfl<Rate2>(w0, lane, b);
                 mma_m16n8k16<fp16>(sum[0][0], a, b[0], b[1]);
                 mma_m16n8k16<fp16>(sum[0][1], a, b[2], b[3]);
-                moe_small_decode_r8_mul1(w1, lane, b);
+                moe_small_decode_shfl<Rate2>(w1, lane, b);
                 mma_m16n8k16<fp16>(sum[1][0], a, b[0], b[1]);
                 mma_m16n8k16<fp16>(sum[1][1], a, b[2], b[3]);
                 if (j + 1 < 8) {
@@ -433,6 +484,7 @@ void moe_small_t1_gate_up_kernel(
 // double-buffered trellis streaming + output Hadamard + svh + last-CTA exact
 // deterministic k=0..K-1 weighted reduction.
 // grid = (H / 128, K), block = 512 (WN=8, WK=2, NT=1).
+template<int Rate2>
 __global__ __launch_bounds__(512, 2)
 void moe_small_t1_down_kernel(
     const fp16* __restrict__ x_rot_d,
@@ -447,7 +499,9 @@ void moe_small_t1_down_kernel(
 ) {
     constexpr int WN = 8;
     constexpr int WK = 2;
-    constexpr int step = 32;
+    constexpr int step = 4 * Rate2;
+    constexpr int step_u4 = step / 4;
+    constexpr int chunk_u4 = 4 * step_u4;
 
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -469,20 +523,23 @@ void moe_small_t1_down_kernel(
     const int n_iters = k_last - k_first;
     const int chunks = n_iters >> 2;
 
-    const size_t k_stride_u4 = static_cast<size_t>(cols) * (step / 4);
+    const size_t k_stride_u4 = static_cast<size_t>(cols) * step_u4;
     const uint4* base_u4 = reinterpret_cast<const uint4*>(
         trellis + (static_cast<size_t>(k_first) * cols + first_col) * step);
-    const int dk_ld = lane >> 3;
-    const int q4_ld = lane & 7;
+    const int dk_ld = (Rate2 == 8) ? (lane >> 3) : (lane / step_u4);
+    const int q4_ld = (Rate2 == 8) ? (lane & 7) : (lane - dk_ld * step_u4);
+    const bool ld_active = (Rate2 == 8) || (lane < chunk_u4);
 
     alignas(16) __shared__ fp16 s_x[MOE_SMALL_MAX_I];
-    alignas(16) __shared__ uint32_t s_w[2][16][4][32];
+    alignas(16) __shared__ uint32_t s_w[2][16][4][step];
     float sum[2][4] = {};
 
     if (chunks > 0) {
-        moe_small_cp_async_cg_16(
-            &s_w[0][warp_id][dk_ld][q4_ld * 4],
-            base_u4 + static_cast<size_t>(dk_ld) * k_stride_u4 + q4_ld);
+        if (ld_active) {
+            moe_small_cp_async_cg_16(
+                &s_w[0][warp_id][dk_ld][q4_ld * 4],
+                base_u4 + static_cast<size_t>(dk_ld) * k_stride_u4 + q4_ld);
+        }
         moe_small_cp_async_commit();
     }
 
@@ -498,9 +555,11 @@ void moe_small_t1_down_kernel(
             const int cur = c & 1;
             const int nxt = cur ^ 1;
             if (c + 1 < chunks) {
-                moe_small_cp_async_cg_16(
-                    &s_w[nxt][warp_id][dk_ld][q4_ld * 4],
-                    base_u4 + static_cast<size_t>((c + 1) * 4 + dk_ld) * k_stride_u4 + q4_ld);
+                if (ld_active) {
+                    moe_small_cp_async_cg_16(
+                        &s_w[nxt][warp_id][dk_ld][q4_ld * 4],
+                        base_u4 + static_cast<size_t>((c + 1) * 4 + dk_ld) * k_stride_u4 + q4_ld);
+                }
                 moe_small_cp_async_commit();
                 moe_small_cp_async_wait<1>();
             } else {
@@ -509,11 +568,10 @@ void moe_small_t1_down_kernel(
             __syncwarp();
             #pragma unroll
             for (int d = 0; d < 4; ++d) {
-                const uint32_t w = s_w[cur][warp_id][d][lane];
                 const auto* p = reinterpret_cast<const uint32_t*>(s_x + (k_first + c * 4 + d) * 16 + col);
                 uint32_t a[4] = {p[0], p[0], p[4], p[4]};
                 uint32_t b[4];
-                moe_small_decode_r8_mul1(w, lane, b);
+                moe_small_decode_smem<Rate2>(s_w[cur][warp_id][d], lane, b);
                 mma_m16n8k16<fp16>(sum[0], a, b[0], b[1]);
                 mma_m16n8k16<fp16>(sum[1], a, b[2], b[3]);
             }
@@ -578,7 +636,7 @@ void moe_small_t1_down_kernel(
 // 128-bit streaming trellis loads (NT=4, 128 threads, 8 blocks/SM = 1024 CTAs
 // per wave) and zero inter-CTA atomics.
 // grid = (MOE_I / 128, M, sp_gu), block = 128 (2 Gate warps + 2 Up warps, NT=4).
-template<bool FAST_2K, int GROUP_MODE>
+template<int Rate2, bool FAST_2K, int GROUP_MODE>
 __global__ __launch_bounds__(128, 8)
 void moe_small_batch_gate_up_kernel(
     const fp16* __restrict__ x,
@@ -593,7 +651,8 @@ void moe_small_batch_gate_up_kernel(
     constexpr int WN = 2;
     constexpr int TOTAL_W = 4;
     constexpr int NT = 4;
-    constexpr int step = 32;
+    constexpr int step = 4 * Rate2;
+    constexpr int w_u4 = NT * (step / 4);
 
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -606,7 +665,7 @@ void moe_small_batch_gate_up_kernel(
         MoeSmallGroupSmem grp;
         struct {
             fp16 x[2][2][MOE_SMALL_MAX_T][128]; // 8 KiB
-            uint32_t w[4][128];                 // 2 KiB
+            uint32_t w[4][NT * step];           // <= 2 KiB
         } lp;
     } smem;
     __shared__ uint64_t s_items_pk;
@@ -647,7 +706,8 @@ void moe_small_batch_gate_up_kernel(
         const uint4* base_u4 = reinterpret_cast<const uint4*>(
             trellis + (static_cast<size_t>(k0) * cols + first_col) * step) + lane;
 
-        uint4 v = moe_small_ldcs_u4(base_u4);
+        uint4 v;
+        if (Rate2 == 8 || lane < w_u4) v = moe_small_ldcs_u4(base_u4);
 
         const uint64_t pk = (GROUP_MODE == 2) ? s_items_pk : items_pk;
         const int total_xf = 4 * cnt;
@@ -663,25 +723,25 @@ void moe_small_batch_gate_up_kernel(
                 (p_up ? suhu : suhg) + k128 * 128,
                 smem.lp.x[slot][p_up][r], lane);
         }
-        reinterpret_cast<uint4*>(smem.lp.w[warp_id])[lane] = v;
+        if (Rate2 == 8 || lane < w_u4) reinterpret_cast<uint4*>(smem.lp.w[warp_id])[lane] = v;
         __syncthreads();
 
         #pragma unroll 1
         for (int s = 0; s < 16; ++s) {
             uint4 v_nxt;
-            if (s + 1 < 16) v_nxt = moe_small_ldcs_u4(base_u4 + static_cast<size_t>(s + 1) * k_stride_u4);
+            if (s + 1 < 16 && (Rate2 == 8 || lane < w_u4)) v_nxt = moe_small_ldcs_u4(base_u4 + static_cast<size_t>(s + 1) * k_stride_u4);
             const auto* p = reinterpret_cast<const uint32_t*>(smem.lp.x[s >> 3][is_up][r_idx] + (s & 7) * 16 + col);
             uint32_t a[4] = {p[0], p[0], p[4], p[4]};
             #pragma unroll
             for (int n = 0; n < NT; ++n) {
                 uint32_t b[4];
-                moe_small_decode_r8_mul1(smem.lp.w[warp_id][n * 32 + lane], lane, b);
+                moe_small_decode_smem<Rate2>(&smem.lp.w[warp_id][n * step], lane, b);
                 mma_m16n8k16<fp16>(sum[n][0], a, b[0], b[1]);
                 mma_m16n8k16<fp16>(sum[n][1], a, b[2], b[3]);
             }
             if (s + 1 < 16) {
                 __syncwarp();
-                reinterpret_cast<uint4*>(smem.lp.w[warp_id])[lane] = v_nxt;
+                if (Rate2 == 8 || lane < w_u4) reinterpret_cast<uint4*>(smem.lp.w[warp_id])[lane] = v_nxt;
                 __syncwarp();
             }
         }
@@ -692,7 +752,8 @@ void moe_small_batch_gate_up_kernel(
             const int k0 = k128 * 8;
             const uint4* base_u4 = reinterpret_cast<const uint4*>(
                 trellis + (static_cast<size_t>(k0) * cols + first_col) * step) + lane;
-            uint4 v = moe_small_ldcs_u4(base_u4);
+            uint4 v;
+            if (Rate2 == 8 || lane < w_u4) v = moe_small_ldcs_u4(base_u4);
 
             const uint64_t pk = (GROUP_MODE == 2) ? s_items_pk : items_pk;
             for (int idx = warp_id; idx < 2 * cnt; idx += TOTAL_W) {
@@ -704,26 +765,26 @@ void moe_small_batch_gate_up_kernel(
                     (p_up ? suhu : suhg) + k128 * 128,
                     smem.lp.x[0][p_up][r], lane);
             }
-            reinterpret_cast<uint4*>(smem.lp.w[warp_id])[lane] = v;
+            if (Rate2 == 8 || lane < w_u4) reinterpret_cast<uint4*>(smem.lp.w[warp_id])[lane] = v;
             __syncthreads();
 
             const fp16* sx = smem.lp.x[0][is_up][r_idx];
             #pragma unroll 1
             for (int j = 0; j < 8; ++j) {
                 uint4 v_nxt;
-                if (j + 1 < 8) v_nxt = moe_small_ldcs_u4(base_u4 + static_cast<size_t>(j + 1) * k_stride_u4);
+                if (j + 1 < 8 && (Rate2 == 8 || lane < w_u4)) v_nxt = moe_small_ldcs_u4(base_u4 + static_cast<size_t>(j + 1) * k_stride_u4);
                 const auto* p = reinterpret_cast<const uint32_t*>(sx + j * 16 + col);
                 uint32_t a[4] = {p[0], p[0], p[4], p[4]};
                 #pragma unroll
                 for (int n = 0; n < NT; ++n) {
                     uint32_t b[4];
-                    moe_small_decode_r8_mul1(smem.lp.w[warp_id][n * 32 + lane], lane, b);
+                    moe_small_decode_smem<Rate2>(&smem.lp.w[warp_id][n * step], lane, b);
                     mma_m16n8k16<fp16>(sum[n][0], a, b[0], b[1]);
                     mma_m16n8k16<fp16>(sum[n][1], a, b[2], b[3]);
                 }
                 if (j + 1 < 8) {
                     __syncwarp();
-                    reinterpret_cast<uint4*>(smem.lp.w[warp_id])[lane] = v_nxt;
+                    if (Rate2 == 8 || lane < w_u4) reinterpret_cast<uint4*>(smem.lp.w[warp_id])[lane] = v_nxt;
                     __syncwarp();
                 }
             }
@@ -799,7 +860,7 @@ __global__ void moe_small_batch_gu_epilogue_kernel(
 // 128-bit streaming trellis loads (NT=4, 128 threads, 8 blocks/SM) and
 // last-CTA exact deterministic k=0..K-1 weighted reduction.
 // grid = (H / 128, M), block = 128 (WN=2, WK=2, NT=4).
-template<int GROUP_MODE>
+template<int Rate2, int GROUP_MODE>
 __global__ __launch_bounds__(128, 8)
 void moe_small_batch_down_kernel(
     const fp16* __restrict__ x_rot_d,
@@ -815,7 +876,8 @@ void moe_small_batch_down_kernel(
     constexpr int WN = 2;
     constexpr int WK = 2;
     constexpr int NT = 4;
-    constexpr int step = 32;
+    constexpr int step = 4 * Rate2;
+    constexpr int w_u4 = NT * (step / 4);
 
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -826,7 +888,7 @@ void moe_small_batch_down_kernel(
         MoeSmallGroupSmem grp;
         struct {
             fp16 x[MOE_SMALL_MAX_T][MOE_SMALL_MAX_I]; // 8 KiB
-            uint32_t w[4][128];                       // 2 KiB
+            uint32_t w[4][NT * step];                 // <= 2 KiB
         } lp;
         float out[WK][MOE_SMALL_MAX_T][128];          // 8 KiB
     } smem;
@@ -862,7 +924,7 @@ void moe_small_batch_down_kernel(
         trellis + (static_cast<size_t>(k_first) * cols + first_col) * step) + lane;
 
     uint4 v;
-    if (n_iters > 0) v = moe_small_ldcs_u4(base_u4);
+    if (n_iters > 0 && (Rate2 == 8 || lane < w_u4)) v = moe_small_ldcs_u4(base_u4);
 
     {
         const uint64_t pk = (GROUP_MODE == 2) ? s_items_pk : items_pk;
@@ -873,7 +935,7 @@ void moe_small_batch_down_kernel(
             }
         }
     }
-    if (n_iters > 0) reinterpret_cast<uint4*>(smem.lp.w[warp_id])[lane] = v;
+    if (n_iters > 0 && (Rate2 == 8 || lane < w_u4)) reinterpret_cast<uint4*>(smem.lp.w[warp_id])[lane] = v;
     __syncthreads();
 
     const int r_idx = min(lane >> 2, cnt - 1);
@@ -884,19 +946,19 @@ void moe_small_batch_down_kernel(
         #pragma unroll 1
         for (int i = 0; i < n_iters; ++i) {
             uint4 v_nxt;
-            if (i + 1 < n_iters) v_nxt = moe_small_ldcs_u4(base_u4 + static_cast<size_t>(i + 1) * k_stride_u4);
+            if (i + 1 < n_iters && (Rate2 == 8 || lane < w_u4)) v_nxt = moe_small_ldcs_u4(base_u4 + static_cast<size_t>(i + 1) * k_stride_u4);
             const auto* p = reinterpret_cast<const uint32_t*>(sx + (k_first + i) * 16 + col);
             uint32_t a[4] = {p[0], p[0], p[4], p[4]};
             #pragma unroll
             for (int n = 0; n < NT; ++n) {
                 uint32_t b[4];
-                moe_small_decode_r8_mul1(smem.lp.w[warp_id][n * 32 + lane], lane, b);
+                moe_small_decode_smem<Rate2>(&smem.lp.w[warp_id][n * step], lane, b);
                 mma_m16n8k16<fp16>(sum[n][0], a, b[0], b[1]);
                 mma_m16n8k16<fp16>(sum[n][1], a, b[2], b[3]);
             }
             if (i + 1 < n_iters) {
                 __syncwarp();
-                reinterpret_cast<uint4*>(smem.lp.w[warp_id])[lane] = v_nxt;
+                if (Rate2 == 8 || lane < w_u4) reinterpret_cast<uint4*>(smem.lp.w[warp_id])[lane] = v_nxt;
                 __syncwarp();
             }
         }
@@ -959,6 +1021,83 @@ void moe_small_batch_down_kernel(
     }
 }
 
+template<int Rate2>
+inline void launch_moe_small_routed_experts_rate(
+    cudaStream_t stream,
+    const fp16* x,
+    const int32_t* topk_idx,
+    const float* topk_w,
+    const ExpertPtrTable& gate_ptrs,
+    const ExpertPtrTable& up_ptrs,
+    const ExpertPtrTable& down_ptrs,
+    MoeSmallScratch& scratch,
+    float* partial_buf,
+    fp16* x_rot_d,
+    float* down_out,
+    float* out,
+    int T, int H, int MOE_I, int K, int M, int sp_gu
+) {
+    const int num_k128 = H >> 7;
+    const int n128_i = MOE_I >> 7;
+    const int n128_h = H >> 7;
+
+    if (T == 1) {
+        moe_small_t1_gate_up_kernel<Rate2><<<dim3(n128_i, K, sp_gu), 256, 0, stream>>>(
+            x, topk_idx,
+            gate_ptrs.trellis.as<const uint32_t*>(), gate_ptrs.suh.as<const fp16*>(), gate_ptrs.svh.as<const fp16*>(),
+            up_ptrs.trellis.as<const uint32_t*>(), up_ptrs.suh.as<const fp16*>(), up_ptrs.svh.as<const fp16*>(),
+            down_ptrs.suh.as<const fp16*>(),
+            partial_buf, x_rot_d, scratch.gu_counters.as<int32_t>(),
+            H, MOE_I);
+        check_cuda(cudaGetLastError(), "moe_small_t1_gate_up_kernel");
+
+        moe_small_t1_down_kernel<Rate2><<<dim3(n128_h, K), 512, 0, stream>>>(
+            x_rot_d, topk_idx, topk_w,
+            down_ptrs.trellis.as<const uint32_t*>(), down_ptrs.svh.as<const fp16*>(),
+            down_out, out, scratch.down_counters.as<int32_t>(),
+            K, MOE_I, H);
+        check_cuda(cudaGetLastError(), "moe_small_t1_down_kernel");
+        return;
+    }
+
+    auto launch_batch = [&](auto group) {
+        constexpr int mode = decltype(group)::value;
+        auto gate_up = [&](auto fast) {
+            moe_small_batch_gate_up_kernel<Rate2, decltype(fast)::value, mode><<<dim3(n128_i, M, sp_gu), 128, 0, stream>>>(
+                x, topk_idx,
+                gate_ptrs.trellis.as<const uint32_t*>(), gate_ptrs.suh.as<const fp16*>(),
+                up_ptrs.trellis.as<const uint32_t*>(), up_ptrs.suh.as<const fp16*>(),
+                partial_buf, M, K, H, MOE_I);
+        };
+        if (num_k128 == 2 * sp_gu) gate_up(std::true_type{});
+        else gate_up(std::false_type{});
+        check_cuda(cudaGetLastError(), "moe_small_batch_gate_up_kernel");
+
+        if (sp_gu == 8) {
+            moe_small_batch_gu_epilogue_kernel<8><<<dim3(n128_i, M), 32, 0, stream>>>(
+                partial_buf, topk_idx,
+                gate_ptrs.svh.as<const fp16*>(), up_ptrs.svh.as<const fp16*>(),
+                down_ptrs.suh.as<const fp16*>(), x_rot_d, MOE_I, 8);
+        } else {
+            moe_small_batch_gu_epilogue_kernel<0><<<dim3(n128_i, M), 32, 0, stream>>>(
+                partial_buf, topk_idx,
+                gate_ptrs.svh.as<const fp16*>(), up_ptrs.svh.as<const fp16*>(),
+                down_ptrs.suh.as<const fp16*>(), x_rot_d, MOE_I, sp_gu);
+        }
+        check_cuda(cudaGetLastError(), "moe_small_batch_gu_epilogue_kernel");
+
+        moe_small_batch_down_kernel<Rate2, mode><<<dim3(n128_h, M), 128, 0, stream>>>(
+            x_rot_d, topk_idx, topk_w,
+            down_ptrs.trellis.as<const uint32_t*>(), down_ptrs.svh.as<const fp16*>(),
+            down_out, out, scratch.down_counters.as<int32_t>(),
+            T, K, MOE_I, H);
+        check_cuda(cudaGetLastError(), "moe_small_batch_down_kernel");
+    };
+    if (M <= 32) launch_batch(std::integral_constant<int, 0>{});
+    else if (M <= 64) launch_batch(std::integral_constant<int, 1>{});
+    else launch_batch(std::integral_constant<int, 2>{});
+}
+
 inline bool launch_moe_small_routed_experts(
     cudaStream_t stream,
     const fp16* x,
@@ -981,9 +1120,12 @@ inline bool launch_moe_small_routed_experts(
         return false;
     }
     if (!gate_ptrs.uniform || !up_ptrs.uniform || !down_ptrs.uniform ||
-        gate_ptrs.uniform_rate2 != 8 || gate_ptrs.uniform_book != 2 ||
-        up_ptrs.uniform_rate2 != 8 || up_ptrs.uniform_book != 2 ||
-        down_ptrs.uniform_rate2 != 8 || down_ptrs.uniform_book != 2) {
+        gate_ptrs.uniform_book != 2 || up_ptrs.uniform_book != 2 || down_ptrs.uniform_book != 2) {
+        return false;
+    }
+    const int rate2 = gate_ptrs.uniform_rate2;
+    if ((rate2 != 8 && rate2 != 6) ||
+        up_ptrs.uniform_rate2 != rate2 || down_ptrs.uniform_rate2 != rate2) {
         return false;
     }
 
@@ -1009,61 +1151,15 @@ inline bool launch_moe_small_routed_experts(
         sp_gu >>= 1;
     }
 
-    if (T == 1) {
-        moe_small_t1_gate_up_kernel<<<dim3(n128_i, K, sp_gu), 256, 0, stream>>>(
-            x, topk_idx,
-            gate_ptrs.trellis.as<const uint32_t*>(), gate_ptrs.suh.as<const fp16*>(), gate_ptrs.svh.as<const fp16*>(),
-            up_ptrs.trellis.as<const uint32_t*>(), up_ptrs.suh.as<const fp16*>(), up_ptrs.svh.as<const fp16*>(),
-            down_ptrs.suh.as<const fp16*>(),
-            partial_buf, x_rot_d, scratch.gu_counters.as<int32_t>(),
-            H, MOE_I);
-        check_cuda(cudaGetLastError(), "moe_small_t1_gate_up_kernel");
-
-        moe_small_t1_down_kernel<<<dim3(n128_h, K), 512, 0, stream>>>(
-            x_rot_d, topk_idx, topk_w,
-            down_ptrs.trellis.as<const uint32_t*>(), down_ptrs.svh.as<const fp16*>(),
-            down_out, out, scratch.down_counters.as<int32_t>(),
-            K, MOE_I, H);
-        check_cuda(cudaGetLastError(), "moe_small_t1_down_kernel");
-        return true;
+    if (rate2 == 8) {
+        launch_moe_small_routed_experts_rate<8>(
+            stream, x, topk_idx, topk_w, gate_ptrs, up_ptrs, down_ptrs,
+            scratch, partial_buf, x_rot_d, down_out, out, T, H, MOE_I, K, M, sp_gu);
+    } else {
+        launch_moe_small_routed_experts_rate<6>(
+            stream, x, topk_idx, topk_w, gate_ptrs, up_ptrs, down_ptrs,
+            scratch, partial_buf, x_rot_d, down_out, out, T, H, MOE_I, K, M, sp_gu);
     }
-
-    auto launch_batch = [&](auto group) {
-        constexpr int mode = decltype(group)::value;
-        auto gate_up = [&](auto fast) {
-            moe_small_batch_gate_up_kernel<decltype(fast)::value, mode><<<dim3(n128_i, M, sp_gu), 128, 0, stream>>>(
-                x, topk_idx,
-                gate_ptrs.trellis.as<const uint32_t*>(), gate_ptrs.suh.as<const fp16*>(),
-                up_ptrs.trellis.as<const uint32_t*>(), up_ptrs.suh.as<const fp16*>(),
-                partial_buf, M, K, H, MOE_I);
-        };
-        if (num_k128 == 2 * sp_gu) gate_up(std::true_type{});
-        else gate_up(std::false_type{});
-        check_cuda(cudaGetLastError(), "moe_small_batch_gate_up_kernel");
-
-        if (sp_gu == 8) {
-            moe_small_batch_gu_epilogue_kernel<8><<<dim3(n128_i, M), 32, 0, stream>>>(
-                partial_buf, topk_idx,
-                gate_ptrs.svh.as<const fp16*>(), up_ptrs.svh.as<const fp16*>(),
-                down_ptrs.suh.as<const fp16*>(), x_rot_d, MOE_I, 8);
-        } else {
-            moe_small_batch_gu_epilogue_kernel<0><<<dim3(n128_i, M), 32, 0, stream>>>(
-                partial_buf, topk_idx,
-                gate_ptrs.svh.as<const fp16*>(), up_ptrs.svh.as<const fp16*>(),
-                down_ptrs.suh.as<const fp16*>(), x_rot_d, MOE_I, sp_gu);
-        }
-        check_cuda(cudaGetLastError(), "moe_small_batch_gu_epilogue_kernel");
-
-        moe_small_batch_down_kernel<mode><<<dim3(n128_h, M), 128, 0, stream>>>(
-            x_rot_d, topk_idx, topk_w,
-            down_ptrs.trellis.as<const uint32_t*>(), down_ptrs.svh.as<const fp16*>(),
-            down_out, out, scratch.down_counters.as<int32_t>(),
-            T, K, MOE_I, H);
-        check_cuda(cudaGetLastError(), "moe_small_batch_down_kernel");
-    };
-    if (M <= 32) launch_batch(std::integral_constant<int, 0>{});
-    else if (M <= 64) launch_batch(std::integral_constant<int, 1>{});
-    else launch_batch(std::integral_constant<int, 2>{});
     return true;
 }
 
