@@ -167,6 +167,78 @@ __device__ __forceinline__ void mma_vp_half128(
     }
 }
 
+// Prefetch the next shared tile while MMA consumes the current one. Fully
+// visible tiles interleave all four chunks. Partial tiles skip invisible chunks.
+template <bool Transpose>
+__device__ __forceinline__ void mma_sparse_bk64(
+    float (*acc)[4], const uint4 (*smem)[16], const uint32_t (*b)[2],
+    int offset, int lane, uint32_t mask
+) {
+    const int group = lane >> 3;
+    const int index = lane & 7;
+    const int row = ((Transpose ? (group >> 1) : (group & 1)) << 3) + index;
+    const int col = Transpose ? (group & 1) : (group >> 1);
+    auto load = [&](uint32_t* a, int n, int j) {
+        const auto* src = &smem[row + n * 16][(2 * j + col) ^ index];
+        if constexpr (Transpose) ldmatrix_x4_trans(a[0], a[1], a[2], a[3], src);
+        else ldmatrix_x4(a[0], a[1], a[2], a[3], src);
+    };
+    auto multiply = [&](const uint32_t* a, int n, int j) {
+        const int dst = Transpose ? offset + j : n;
+        const int src = Transpose ? n : offset + j;
+        mma_m16n8k16_f16(acc[dst], a, b[src][0], b[src][1]);
+    };
+    if (mask == 0xffffu) {
+        uint32_t a[2][4];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            load(a[0], 0, j);
+            #pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                if (n < 3) load(a[(n + 1) & 1], n + 1, j);
+                multiply(a[n & 1], n, j);
+            }
+        }
+    } else if (mask) {
+        #pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            if (((mask >> (n * 4)) & 0xfu) == 0) continue;
+            if constexpr (Transpose) mma_vp_half128(acc, smem, n * 16, b[n], offset, lane);
+            else mma_kq_half128(acc[n], smem, n * 16, b, offset, lane);
+        }
+    }
+}
+
+// Gather 16 pools per iteration. Each thread reads the same token offset
+// across eight FP16 rows or two compressed rows, with a checked tail.
+template <int Rows>
+__device__ __forceinline__ void sparse_union_slots(
+    int32_t (&slots)[Rows], const uint32_t* pools, const int32_t* blocks,
+    int iter, int total, int window, int row, int block_size, int stride
+) {
+    static_assert(Rows == 2 || Rows == 8);
+    const int start = iter * 16 + (row >> 2);
+    const bool full = (iter + 1) * 16 <= total;
+    if (full && block_size == 16) {
+        #pragma unroll
+        for (int s = 0; s < Rows; ++s) {
+            const int pool = window + static_cast<int>(pools[start + s * (16 / Rows)] >> 4);
+            slots[s] = blocks[pool >> 2] * stride + ((pool & 3) << 2) + (row & 3);
+        }
+    } else {
+        #pragma unroll
+        for (int s = 0; s < Rows; ++s) {
+            const int idx = start + s * (16 / Rows);
+            slots[s] = -1;
+            if (idx >= total) continue;
+            const int pos = (window + static_cast<int>(pools[idx] >> 4)) * 4 + (row & 3);
+            const int page = block_size == 16 ? pos >> 4 : pos / block_size;
+            const int off = block_size == 16 ? pos & 15 : pos % block_size;
+            slots[s] = blocks[page] * stride + off;
+        }
+    }
+}
+
 // Online softmax state for transposed m16n8k16:
 // Each lane (g = lane >> 2, t = lane & 3) tracks heads h0 = 2*t and h1 = 2*t + 1.
 struct OnlineSoftmaxD256Trans {
@@ -239,12 +311,16 @@ struct OnlineSoftmaxD256Trans {
         sums[1] += sum1;
     }
 
-    // A pool bit covers four keys. Skip softmax work for empty 16-key chunks.
+    // Each bit covers four keys. A full tile can skip all visibility checks.
     template <int Chunks>
     __device__ __forceinline__ void update_masked(
         float scores[Chunks][4], uint32_t p_b[Chunks][2], int lane, uint32_t pools
     ) {
-        update<Chunks>(scores, p_b, lane, [=](int k) { return (pools >> (k / 4)) & 1u; }, pools);
+        if (pools == (~0u >> (32 - Chunks * 4))) {
+            update<Chunks>(scores, p_b, lane, [](int) { return true; });
+        } else if (pools) {
+            update<Chunks>(scores, p_b, lane, [=](int k) { return (pools >> (k / 4)) & 1u; }, pools);
+        }
     }
 
     // Transposes O^T[256, 8] through a warp-private 4 KiB FP16 buffer and writes coalesced 16B stores.
@@ -895,8 +971,16 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
     constexpr int WIN_WORDS = 8192; // 32 KiB: 65536 pools x 4 bits (single window up to 256K)
     constexpr int WIN_POOLS = WIN_WORDS * 8;
 
-    const uint32_t tile_idx = blockIdx.x;
-    const int grp = blockIdx.y;
+    // Process longer tiles first. Interleave both KV heads for L2 reuse up to
+    // ~64 MiB (FP16) or ~80 MiB (INT4), then visit one KV head at a time.
+    constexpr uint32_t max_interleaved = Int4KV ? 131072 : 32768;
+    uint32_t tile_idx = gridDim.x - 1 - blockIdx.x;
+    int grp = blockIdx.y;
+    if (num_seqs == 1 && gridDim.y == 2 && context_lens[0] <= max_interleaved) {
+        const uint32_t block = blockIdx.y * gridDim.x + blockIdx.x;
+        grp = block & 1;
+        tile_idx = gridDim.x - 1 - (block >> 1);
+    }
 
     int seq, base, end;
     if (!query_tile_tokens<4>(query_starts, num_seqs, tile_idx, seq, base, end)) return;
@@ -1048,27 +1132,9 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
                 static_cast<size_t>(kv_head) * block_size;
             const auto* v_head = static_cast<const qwen4_kv::QuantTileD256*>(v_cache_raw) +
                 static_cast<size_t>(kv_head) * block_size;
-            const int r0 = tid >> 2;
-
-            auto compute_union_slots_q4 = [&](int iter, int32_t slots[2]) {
-                const int p_base = iter * POOLS_PER_ITER;
-                #pragma unroll
-                for (int s = 0; s < 2; ++s) {
-                    int lk = s * 32 + r0;
-                    int p_idx = p_base + (lk >> 2);
-                    if (p_idx < u_total) {
-                        int kv_pos = (w_base + static_cast<int>(smem.union_list[p_idx] >> 4)) * 4 + (lk & 3);
-                        int phys_blk = (block_size == 16) ? seq_blocks[kv_pos >> 4] : seq_blocks[kv_pos / block_size];
-                        int blk_off = (block_size == 16) ? (kv_pos & 15) : (kv_pos % block_size);
-                        slots[s] = phys_blk * block_stride_slots + blk_off;
-                    } else {
-                        slots[s] = -1;
-                    }
-                }
-            };
-
             int32_t row_slots[2];
-            compute_union_slots_q4(0, row_slots);
+            sparse_union_slots(row_slots, smem.union_list, seq_blocks, 0, u_total, w_base,
+                               tid >> 2, block_size, block_stride_slots);
             auto pref0 = prefetch_int4_half128<BK>(k_head, row_slots, 0, tid);
             dequant_store_int4_half128<BK>(smem.work.kv[0], pref0, tid);
             __syncthreads();
@@ -1078,47 +1144,28 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
 
                 auto pref = prefetch_int4_half128<BK>(k_head, row_slots, 1, tid);
                 float scores[CHUNKS][4] = {};
-                if (vm) {
-                    #pragma unroll
-                    for (int n = 0; n < CHUNKS; ++n) {
-                        if ((vm >> (n * 4)) & 0xFu) mma_kq_half128(scores[n], smem.work.kv[0], n * 16, q, 0, lane);
-                    }
-                }
+                mma_sparse_bk64<false>(scores, smem.work.kv[0], q, 0, lane, vm);
                 dequant_store_int4_half128<BK>(smem.work.kv[1], pref, tid);
                 __syncthreads();
 
                 pref = prefetch_int4_half128<BK>(v_head, row_slots, 0, tid);
                 uint32_t p_b[CHUNKS][2];
-                if (vm) {
-                    #pragma unroll
-                    for (int n = 0; n < CHUNKS; ++n) {
-                        if ((vm >> (n * 4)) & 0xFu) mma_kq_half128(scores[n], smem.work.kv[1], n * 16, q, 8, lane);
-                    }
-                    state.template update_masked<CHUNKS>(scores, p_b, lane, vm);
-                }
+                mma_sparse_bk64<false>(scores, smem.work.kv[1], q, 8, lane, vm);
+                state.template update_masked<CHUNKS>(scores, p_b, lane, vm);
                 dequant_store_int4_half128<BK>(smem.work.kv[0], pref, tid);
                 __syncthreads();
 
                 pref = prefetch_int4_half128<BK>(v_head, row_slots, 1, tid);
-                if (vm) {
-                    #pragma unroll
-                    for (int n = 0; n < CHUNKS; ++n) {
-                        if ((vm >> (n * 4)) & 0xFu) mma_vp_half128(state.acc, smem.work.kv[0], n * 16, p_b[n], 0, lane);
-                    }
-                }
+                mma_sparse_bk64<true>(state.acc, smem.work.kv[0], p_b, 0, lane, vm);
                 dequant_store_int4_half128<BK>(smem.work.kv[1], pref, tid);
                 __syncthreads();
 
                 if (iter + 1 < num_iters) {
-                    compute_union_slots_q4(iter + 1, row_slots);
+                    sparse_union_slots(row_slots, smem.union_list, seq_blocks, iter + 1, u_total, w_base,
+                                       tid >> 2, block_size, block_stride_slots);
                     pref = prefetch_int4_half128<BK>(k_head, row_slots, 0, tid);
                 }
-                if (vm) {
-                    #pragma unroll
-                    for (int n = 0; n < CHUNKS; ++n) {
-                        if ((vm >> (n * 4)) & 0xFu) mma_vp_half128(state.acc, smem.work.kv[1], n * 16, p_b[n], 8, lane);
-                    }
-                }
+                mma_sparse_bk64<true>(state.acc, smem.work.kv[1], p_b, 8, lane, vm);
                 if (iter + 1 < num_iters) {
                     dequant_store_int4_half128<BK>(smem.work.kv[0], pref, tid);
                     __syncthreads();
@@ -1130,26 +1177,9 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
             const __half* v_head = static_cast<const __half*>(v_cache_raw) +
                 static_cast<size_t>(kv_head) * block_size * 256;
             const int r_sub = tid >> 4;
-
-            auto compute_union_slots = [&](int iter, int32_t slots[8]) {
-                const int p_base = iter * POOLS_PER_ITER;
-                #pragma unroll
-                for (int s = 0; s < 8; ++s) {
-                    int local_k = s * 8 + r_sub;
-                    int p_idx = p_base + (local_k >> 2);
-                    if (p_idx < u_total) {
-                        int kv_pos = (w_base + static_cast<int>(smem.union_list[p_idx] >> 4)) * 4 + (local_k & 3);
-                        int phys_blk = (block_size == 16) ? seq_blocks[kv_pos >> 4] : seq_blocks[kv_pos / block_size];
-                        int blk_off = (block_size == 16) ? (kv_pos & 15) : (kv_pos % block_size);
-                        slots[s] = phys_blk * block_stride_slots + blk_off;
-                    } else {
-                        slots[s] = -1;
-                    }
-                }
-            };
-
             int32_t row_slots[8];
-            compute_union_slots(0, row_slots);
+            sparse_union_slots(row_slots, smem.union_list, seq_blocks, 0, u_total, w_base,
+                               r_sub, block_size, block_stride_slots);
             load_kv_half128<BK>(smem.work.kv[0], k_head, row_slots, 0, tid);
             cp_async_commit();
 
@@ -1162,12 +1192,7 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
                 __syncthreads();
 
                 float scores[CHUNKS][4] = {};
-                if (vm) {
-                    #pragma unroll
-                    for (int n = 0; n < CHUNKS; ++n) {
-                        if ((vm >> (n * 4)) & 0xFu) mma_kq_half128(scores[n], smem.work.kv[0], n * 16, q, 0, lane);
-                    }
-                }
+                mma_sparse_bk64<false>(scores, smem.work.kv[0], q, 0, lane, vm);
 
                 cp_async_wait<0>();
                 __syncthreads();
@@ -1176,13 +1201,8 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
                 cp_async_commit();
 
                 uint32_t p_b[CHUNKS][2];
-                if (vm) {
-                    #pragma unroll
-                    for (int n = 0; n < CHUNKS; ++n) {
-                        if ((vm >> (n * 4)) & 0xFu) mma_kq_half128(scores[n], smem.work.kv[1], n * 16, q, 8, lane);
-                    }
-                    state.template update_masked<CHUNKS>(scores, p_b, lane, vm);
-                }
+                mma_sparse_bk64<false>(scores, smem.work.kv[1], q, 8, lane, vm);
+                state.template update_masked<CHUNKS>(scores, p_b, lane, vm);
 
                 cp_async_wait<0>();
                 __syncthreads();
@@ -1190,28 +1210,19 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
                 load_kv_half128<BK>(smem.work.kv[1], v_head, row_slots, 128, tid);
                 cp_async_commit();
 
-                if (vm) {
-                    #pragma unroll
-                    for (int n = 0; n < CHUNKS; ++n) {
-                        if ((vm >> (n * 4)) & 0xFu) mma_vp_half128(state.acc, smem.work.kv[0], n * 16, p_b[n], 0, lane);
-                    }
-                }
+                mma_sparse_bk64<true>(state.acc, smem.work.kv[0], p_b, 0, lane, vm);
 
                 cp_async_wait<0>();
                 __syncthreads();
 
                 if (iter + 1 < num_iters) {
-                    compute_union_slots(iter + 1, row_slots);
+                    sparse_union_slots(row_slots, smem.union_list, seq_blocks, iter + 1, u_total, w_base,
+                                       r_sub, block_size, block_stride_slots);
                     load_kv_half128<BK>(smem.work.kv[0], k_head, row_slots, 0, tid);
                     cp_async_commit();
                 }
 
-                if (vm) {
-                    #pragma unroll
-                    for (int n = 0; n < CHUNKS; ++n) {
-                        if ((vm >> (n * 4)) & 0xFu) mma_vp_half128(state.acc, smem.work.kv[1], n * 16, p_b[n], 8, lane);
-                    }
-                }
+                mma_sparse_bk64<true>(state.acc, smem.work.kv[1], p_b, 8, lane, vm);
 
                 if (iter + 1 < num_iters) __syncthreads();
             }
