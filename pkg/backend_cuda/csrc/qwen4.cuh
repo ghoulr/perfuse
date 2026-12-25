@@ -839,6 +839,45 @@ __global__ void ple_dequant_kernel(
     out_emb[static_cast<size_t>(row_idx) * head_dim + i] = __float2half(val);
 }
 
+// Read each weight row once for the whole verification round. A half-warp
+// accumulates 16 interleaved FP32 sums in the same order for every row count.
+template<int Rows>
+__global__ void ple_project_2048_kernel(
+    const fp16* __restrict__ emb, const fp16* __restrict__ key_w, const fp16* __restrict__ val_w,
+    fp16* __restrict__ key, fp16* __restrict__ val, int rows
+) {
+    constexpr int H = 2048;
+    constexpr int K = 4 * H;
+    alignas(16) __shared__ fp16 x[Rows][H];
+    const int tid = threadIdx.x;
+    #pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        auto* dst = reinterpret_cast<F16x8*>(x[r]);
+        dst[tid] = r < rows ? reinterpret_cast<const F16x8*>(emb + r * H)[tid] : F16x8{};
+    }
+    __syncthreads();
+
+    const int col = blockIdx.x * 16 + (tid >> 4);
+    const int lane = tid & 15;
+    const fp16* w = col < K ? key_w + col * H : val_w + (col - K) * H;
+    float sums[Rows] = {};
+    #pragma unroll 8
+    for (int j = 0; j < H / 16; ++j) {
+        const int i = 16 * j + lane;
+        const float v = __half2float(w[i]);
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) sums[r] += v * __half2float(x[r][i]);
+    }
+    #pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        float v = half_warp_reduce_sum(sums[r], 0xffffffffu);
+        if (lane == 0 && r < rows) {
+            if (col < K) key[r * K + col] = __float2half(v);
+            else val[r * H + col - K] = __float2half(v);
+        }
+    }
+}
+
 // Fused norm_key + norm_query + signed-sqrt gate * value + norm_conv.
 // key_raw and normed_conv_out may alias because every thread finishes reading
 // key_raw before the barriers preceding normed_conv_out stores.
@@ -3116,6 +3155,28 @@ struct Engine {
         return v;
     }
 
+    template <typename State>
+    void run_ple_projections(State& st, const PleView& ple, int rows, bool verify) {
+        const int embed = static_cast<int>(cfg.ple_embed_dim);
+        const int H = static_cast<int>(model_cfg.hidden_size);
+        const int HC_H = static_cast<int>(cfg.hc_count) * H;
+        const fp16* key = ple_w.key_proj.as<fp16>();
+        const fp16* val = ple_w.value_proj.as<fp16>();
+        if ((verify || rows == 1) && rows <= 8 && embed == 2048 && H == 2048 && HC_H == 8192) {
+            auto kernel = rows <= 4 ? ple_project_2048_kernel<4> : ple_project_2048_kernel<8>;
+            kernel<<<(HC_H + H) / 16, 256, 0, st.stream>>>(ple.emb, key, val, ple.key, ple.val, rows);
+            check_cuda(cudaGetLastError(), "ple_project_2048_kernel");
+            return;
+        }
+        // Batched cuBLASLt plans can round PLE differently from a single decode.
+        const int step = verify ? 1 : rows;
+        for (int t = 0; t < rows; t += step) {
+            const fp16* src = ple.emb + size_t(t) * embed;
+            st.run_cublas_gemm(step, HC_H, embed, src, key, ple.key + size_t(t) * HC_H, false);
+            st.run_cublas_gemm(step, H, embed, src, val, ple.val + size_t(t) * H, false);
+        }
+    }
+
     struct GdnView {
         fp16* qkv_raw = nullptr;     // [T_pad, fdim_qkv] (dead after conv1d_silu)
         float* core_out = nullptr;   // [T_pad, v_dim] (reuses qkv_raw after conv1d_silu)
@@ -4682,16 +4743,7 @@ struct Engine {
                     ngram.num_heads, ngram.head_dim, ngram.row_words, ngram.bits_k);
                 check_cuda(cudaGetLastError(), "ple_dequant_kernel");
 
-                // Batched cuBLASLt plans can round PLE differently from a single decode.
-                const int embed = static_cast<int>(cfg.ple_embed_dim);
-                const int step = verify ? 1 : T;
-                for (int t = 0; t < T; t += step) {
-                    const fp16* src = ple.emb + size_t(t) * embed;
-                    st.run_cublas_gemm(step, HC_H, embed, src, ple_w.key_proj.as<fp16>(),
-                                       ple.key + size_t(t) * HC_H, false);
-                    st.run_cublas_gemm(step, H, embed, src, ple_w.value_proj.as<fp16>(),
-                                       ple.val + size_t(t) * H, false);
-                }
+                run_ple_projections(st, ple, T, verify != nullptr);
 
                 ple_norm_gate_kernel<<<dim3(T, HC), 256, 0, st.stream>>>(
                     streams_buf.as<float>(), ple.key, ple.val,
