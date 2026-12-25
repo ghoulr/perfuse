@@ -27,6 +27,7 @@ shareable extern service CudaFfi {
     fn configure_qwen4(handle: u64, config: core.Qwen4Config, model_dir: [u8]) -> i32 = "perfuse_cuda_configure_qwen4"
     fn configure_qwen4_mtp_policy(handle: u64, ngram_size: u32, ngram_window: u32, vocab_blocks: u32, wide_suffix: u32) -> i32 = "perfuse_cuda_configure_qwen4_mtp_policy"
     fn configure_kv_cache_dtype(handle: u64, kv_cache_dtype: u32) -> i32 = "perfuse_cuda_configure_kv_cache_dtype"
+    fn configure_eos_tokens(handle: u64, eos_ids: [u32]) -> i32 = "perfuse_cuda_configure_eos_tokens"
     fn configure_qwen4_offload(
         handle: u64,
         offload_mib: u32,
@@ -190,6 +191,7 @@ shareable extern service CudaFfi {
     fn kv_transfer_poll(handle: u64, op_id: u64) -> i32 = "perfuse_cuda_kv_transfer_poll"
     fn kv_transfer_sync(handle: u64, op_id: u64) -> i32 = "perfuse_cuda_kv_transfer_sync"
     fn kv_host_free(handle: u64, host_slots: [u32], expected_gens: [u64]) = "perfuse_cuda_kv_host_free"
+    fn preempt_seq(handle: u64, seq_id: u64) = "perfuse_cuda_preempt_seq"
     fn release_seq(handle: u64, seq_id: u64) = "perfuse_cuda_release_seq"
     fn destroy(handle: u64) = "perfuse_cuda_destroy"
 }
@@ -266,6 +268,11 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
         }
         if meta.kv_cache_dtype != .Fp16 {
             if CudaFfi.configure_kv_cache_dtype(handle, meta.kv_cache_dtype.code()) != 0i32 {
+                fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
+            }
+        }
+        if !meta.eos_token_ids.is_empty() {
+            if CudaFfi.configure_eos_tokens(handle, meta.eos_token_ids.view_of()) != 0i32 {
                 fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
             }
         }
@@ -356,6 +363,8 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
     fn is_healthy(handle: u64) -> bool {
         CudaFfi.is_healthy(handle) != 0i32
     }
+
+    fn supports_state_pool(_handle: u64) -> bool { true }
 
     fn submit_step(handle: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
         let slot = 0u32
@@ -479,6 +488,10 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
         if CudaFfi.configure_hidden_export(handle, layer_mask) != 0i32 {
             fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
         }
+    }
+
+    fn preempt_seq(handle: u64, seq_id: u64) {
+        CudaFfi.preempt_seq(handle, seq_id)
     }
 
     fn release_seq(handle: u64, seq_id: u64) {

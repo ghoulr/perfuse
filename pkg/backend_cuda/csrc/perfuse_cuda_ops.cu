@@ -2025,7 +2025,19 @@ struct Qwen3CudaState {
     std::unordered_map<uint64_t, uint64_t> sample_steps;
     uint64_t unseeded_step = 0;
     uint64_t random_seed = (static_cast<uint64_t>(std::random_device{}()) << 32) | std::random_device{}();
+    StopTokenSet stop_eos{};
+    bool stop_eos_configured = false;
     bool finalized = false;
+
+    StopTokenSet effective_stop_eos(const qwen4::Engine& q4) const {
+        if (stop_eos_configured) return stop_eos;
+        StopTokenSet s{};
+        if (q4.has_ple) {
+            s.ids[0] = q4.cfg.ple_eos_token_id;
+            s.count = 1u;
+        }
+        return s;
+    }
 
     ~Qwen3CudaState() {
         images.clear();
@@ -4546,6 +4558,39 @@ int32_t perfuse_cuda_configure_kv_cache_dtype(uint64_t handle, uint32_t kv_cache
     }
 }
 
+int32_t perfuse_cuda_configure_eos_tokens(uint64_t handle, const uint32_t* eos_ids_ptr, size_t eos_ids_len) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
+        if (eos_ids_len > 0 && !eos_ids_ptr) {
+            throw std::runtime_error("eos_ids_ptr is null with non-zero length");
+        }
+        StopTokenSet s{};
+        for (size_t i = 0; i < eos_ids_len; ++i) {
+            uint32_t tok = eos_ids_ptr[i];
+            if (!s.contains(tok)) {
+                if (s.count >= StopTokenSet::MAX_EOS) {
+                    throw std::runtime_error("too many EOS tokens (max " + std::to_string(StopTokenSet::MAX_EOS) + ")");
+                }
+                s.ids[s.count++] = tok;
+            }
+        }
+        state->stop_eos = s;
+        state->stop_eos_configured = true;
+        if (state->qwen4_mtp_rounds) {
+            if (state->qwen4_mtp_rounds->pending && state->stream) {
+                cudaStreamSynchronize(state->stream);
+            }
+            state->qwen4_mtp_rounds->invalidate_graphs();
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
 int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionConfig* config) {
     if (!handle || !config) { set_error("invalid vision configuration"); return -1; }
 #ifdef PERFUSE_NVJPEG
@@ -4911,7 +4956,7 @@ int32_t perfuse_cuda_execute_step(
     return rc ? rc : perfuse_cuda_collect_step(handle, slot, out_tokens_ptr, out_tokens_len);
 }
 
-void perfuse_cuda_release_seq(uint64_t handle, uint64_t seq_id) {
+static void release_seq_impl(uint64_t handle, uint64_t seq_id, bool preserve_rng) {
     if (handle == 0) return;
     auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
     if (state->draft) {
@@ -4919,13 +4964,18 @@ void perfuse_cuda_release_seq(uint64_t handle, uint64_t seq_id) {
             if (state->draft->owners[i].id == seq_id) state->draft->active = 0;
         }
     }
-    state->sample_steps.erase(seq_id);
+    if (!preserve_rng) {
+        state->sample_steps.erase(seq_id);
+    }
     if (state->qwen4) {
         if (state->qwen4_mtp_rounds && state->qwen4_mtp_rounds->pending && state->stream) {
             cudaStreamSynchronize(state->stream);
         }
         if (state->qwen4_mtp_rounds) {
             state->qwen4_mtp_rounds->invalidate_seq(state->qwen4->find_seq_slot(seq_id));
+            if (!preserve_rng) {
+                state->qwen4_mtp_rounds->erase_seq_rng(seq_id);
+            }
         }
         if (state->qwen4_mtp) state->qwen4_mtp->invalidate_seq(state->qwen4->find_seq_slot(seq_id));
         state->qwen4_committed_len.erase(seq_id);
@@ -4937,6 +4987,14 @@ void perfuse_cuda_release_seq(uint64_t handle, uint64_t seq_id) {
             state->pending_spec_round_seqs.end());
         state->qwen4->release_seq(seq_id);
     }
+}
+
+void perfuse_cuda_release_seq(uint64_t handle, uint64_t seq_id) {
+    release_seq_impl(handle, seq_id, false);
+}
+
+void perfuse_cuda_preempt_seq(uint64_t handle, uint64_t seq_id) {
+    release_seq_impl(handle, seq_id, true);
 }
 
 int32_t perfuse_cuda_qwen4_mtp_sync(

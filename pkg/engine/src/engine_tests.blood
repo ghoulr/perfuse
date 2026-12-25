@@ -263,9 +263,9 @@ priv linear struct TestDriver {
     next_id: u64 = 1u64
 }
 
-priv fn TestDriver.new(model: core.LoadedModel, cfg: EngineConfig) -> TestDriver needs { core.ModelRunner } {
+priv fn TestDriver.new(model: core.LoadedModel, cfg: EngineConfig) -> TestDriver needs { core.ModelRunner } fails { core.EngineError } {
     TestDriver {
-        cache: cache_init(model, cfg),
+        cache: cache_init(model, cfg)?,
         waiting: Vec.new_linear<SeqState>(),
         running: Vec.new_linear<SeqState>(),
         batch: core.StepBatch.new(),
@@ -310,7 +310,8 @@ test "continuous batching with chunked prefill, preemption, and mid-batch cancel
         let model = test_model(3u32, 2u32, 16u32)?
         defer core.LoadedModel.close(move model)
         let cfg = EngineConfig { prefix_caching: false, max_concurrent: 4u32, max_num_batched_tokens: 3u32 }
-        let d = TestDriver.new(model, cfg)
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
 
         let ch1 = std.sync.Channel.new<TokenEvent>(32u64)
         let c1 = std.sync.Shared.new_atomic<bool>(false)
@@ -348,7 +349,6 @@ test "continuous batching with chunked prefill, preemption, and mid-batch cancel
         let (t3, f3) = collect_events(move ch3)
         assert t1.len() == 2u64 && t1[0] == 14u32 && t1[1] == 15u32 && f1 == .Some(core.FinishReason.Length)
         assert t3.len() == 3u64 && t3[0] == 32u32 && t3[1] == 33u32 && t3[2] == 34u32 && f3 == .Some(core.FinishReason.Length)
-        TestDriver.close(move d, model)
     }
 }
 
@@ -359,7 +359,8 @@ test "real preemption recomputes without duplicate tokens and preserves fifo" {
         let model = test_model(2u32, 2u32, 16u32)?
         defer core.LoadedModel.close(move model)
         let cfg = EngineConfig { prefix_caching: false, max_concurrent: 4u32, max_num_batched_tokens: 8u32 }
-        let d = TestDriver.new(model, cfg)
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
 
         let ch1 = std.sync.Channel.new<TokenEvent>(32u64)
         enqueue(EngineRequest.new([10u32, 11u32], 3u32, core.SamplingParams.greedy(),
@@ -380,7 +381,6 @@ test "real preemption recomputes without duplicate tokens and preserves fifo" {
         let (t2, f2) = collect_events(move ch2)
         assert f1 == .Some(core.FinishReason.Length) && t1 == [12u32, 13u32, 14u32]
         assert f2 == .Some(core.FinishReason.Length) && t2 == [22u32, 23u32]
-        TestDriver.close(move d, model)
     }
 }
 
@@ -391,7 +391,8 @@ test "failed collect drains the dependent ticket and releases the sequence befor
         let model = test_model(4u32, 2u32, 8u32)?
         defer core.LoadedModel.close(move model)
         let cfg = EngineConfig { prefix_caching: false, max_concurrent: 1u32 }
-        let d = TestDriver.new(model, cfg)
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
         let ch = std.sync.Channel.new<TokenEvent>(8u64)
         enqueue(EngineRequest.new([1u32, 2u32], 5u32, core.SamplingParams.greedy(),
             std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
@@ -402,7 +403,6 @@ test "failed collect drains the dependent ticket and releases the sequence befor
         std.sync.Channel.release(move ch)
         assert d.idle() && cache_num_free(d.cache) == 4u64
         assert std.sync.Shared.with_mutex(st, { s => s.overlapped && !s.busy[0] && !s.busy[1] })
-        TestDriver.close(move d, model)
     }
 }
 
@@ -413,7 +413,8 @@ test "rejected lookahead does not erase a completed sibling" {
         let model = test_model(2u32, 2u32, 4u32)?
         defer core.LoadedModel.close(move model)
         let cfg = EngineConfig { prefix_caching: false, max_concurrent: 4u32, max_num_batched_tokens: 1u32 }
-        let d = TestDriver.new(model, cfg)
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
         let good = std.sync.Channel.new<TokenEvent>(8u64)
         let bad = std.sync.Channel.new<TokenEvent>(8u64)
         enqueue(EngineRequest.new([32u32], 1u32, core.SamplingParams.greedy(),
@@ -428,7 +429,6 @@ test "rejected lookahead does not erase a completed sibling" {
         let (toks, reason) = collect_events(move good)
         assert reason == .Some(core.FinishReason.Length) && toks == [33u32]
         assert d.idle() && cache_num_free(d.cache) == 2u64
-        TestDriver.close(move d, model)
     }
 }
 
@@ -439,7 +439,8 @@ test "pending media does not block a text sibling and cancellation returns its l
         let model = test_model(4u32, 2u32, 8u32)?
         defer core.LoadedModel.close(move model)
         let cfg = EngineConfig { prefix_caching: false, max_concurrent: 4u32, max_num_batched_tokens: 2u32 }
-        let d = TestDriver.new(model, cfg)
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
         let vl = std.sync.Channel.new<TokenEvent>(8u64)
         let text = std.sync.Channel.new<TokenEvent>(8u64)
         let cancel = std.sync.Shared.new_atomic<bool>(false)
@@ -460,7 +461,6 @@ test "pending media does not block a text sibling and cancellation returns its l
         std.sync.Channel.release(move vl)
         assert d.idle() && cache_num_free(d.cache) == 4u64
         assert std.sync.Shared.with_mutex(st, { s => s.active_images == 0u32 })
-        TestDriver.close(move d, model)
     }
 }
 
@@ -473,7 +473,8 @@ priv fn check_media_progress(budget: u32, arrival: u32) fails { core.EngineError
         let model = test_model(blocks, 1u32, blocks)?
         defer core.LoadedModel.close(move model)
         let cfg = EngineConfig { prefix_caching: false, max_concurrent: 4u32, max_num_batched_tokens: budget }
-        let d = TestDriver.new(model, cfg)
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
         let vl = std.sync.Channel.new<TokenEvent>(8u64)
         let text = std.sync.Channel.new<TokenEvent>(8u64)
         let width = if tiny { 2u32 } else { 6u32 }
@@ -520,7 +521,6 @@ priv fn check_media_progress(budget: u32, arrival: u32) fails { core.EngineError
         std.sync.Channel.release(move vl)
         assert std.sync.Shared.with_mutex(st, { s => s.active_images == 0u32 && (tiny || s.relayed == 4u32) })
         assert d.idle() && cache_num_free(d.cache) == blocks.to_u64()
-        TestDriver.close(move d, model)
     }
 }
 
@@ -537,7 +537,8 @@ test "ev_ch Full pauses sequence without dropping while Closed drops immediately
         let model = test_model(16u32, 2u32, 32u32)?
         defer core.LoadedModel.close(move model)
         let cfg = EngineConfig { prefix_caching: false, max_concurrent: 4u32, max_num_batched_tokens: 16u32 }
-        let d = TestDriver.new(model, cfg)
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
 
         let ch1 = std.sync.Channel.new<TokenEvent>(2u64)
         let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
@@ -584,7 +585,6 @@ test "ev_ch Full pauses sequence without dropping while Closed drops immediately
         std.sync.Channel.release(move ch1)
         assert f1 == .Some(core.FinishReason.Length) && t1 == [11u32, 12u32, 13u32, 14u32, 15u32]
         assert d.idle() && cache_num_free(d.cache) == 16u64
-        TestDriver.close(move d, model)
     }
 }
 
@@ -597,7 +597,8 @@ test "TokenEvent.Done reports cached_tokens on prefix cache hit and records on s
         let model = test_model(3u32, 2u32, 16u32)?
         defer core.LoadedModel.close(move model)
         let cfg = EngineConfig { prefix_caching: true, max_concurrent: 4u32, max_num_batched_tokens: 16u32 }
-        let d = TestDriver.new(model, cfg)
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
 
         let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
         let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
@@ -616,7 +617,6 @@ test "TokenEvent.Done reports cached_tokens on prefix cache hit and records on s
         let (_t2, _f2, c2) = collect_events_with_cache(move ch2)
         assert c1 == 0u64 && c2 == 4u64
         assert cache_num_free(d.cache) == 3u64
-        TestDriver.close(move d, model)
     }
 }
 
@@ -627,7 +627,8 @@ test "Failed event queues behind backpressured pending_events and releases KV im
         let model = test_model(8u32, 2u32, 16u32)?
         defer core.LoadedModel.close(move model)
         let cfg = EngineConfig { prefix_caching: false, max_concurrent: 4u32, max_num_batched_tokens: 16u32 }
-        let d = TestDriver.new(model, cfg)
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
 
         let ch = std.sync.Channel.new<TokenEvent>(1u64)
         enqueue(EngineRequest.new([10u32], 6u32, core.SamplingParams.greedy(),
@@ -656,7 +657,6 @@ test "Failed event queues behind backpressured pending_events and releases KV im
         }
         std.sync.Channel.release(move ch)
         assert got_tokens == [11u32] && got_failed && d.idle() && cache_num_free(d.cache) == 8u64
-        TestDriver.close(move d, model)
     }
 }
 
@@ -667,7 +667,8 @@ test "preemption skips pending_finish sequence at tail of running without re-que
         let model = test_model(4u32, 2u32, 16u32)?
         defer core.LoadedModel.close(move model)
         let cfg = EngineConfig { prefix_caching: false, max_concurrent: 4u32, max_num_batched_tokens: 16u32 }
-        let d = TestDriver.new(model, cfg)
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
 
         let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
         let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
@@ -728,7 +729,6 @@ test "preemption skips pending_finish sequence at tail of running without re-que
         assert f3 == .Some(core.FinishReason.Length) && t3.len() == 2u64
         assert f4 == .Some(core.FinishReason.Length) && t4 == [41u32]
         assert d.idle() && cache_num_free(d.cache) == 4u64
-        TestDriver.close(move d, model)
     }
 }
 
@@ -909,7 +909,8 @@ test "scheduler runs mixed constrained and unconstrained sequences with zero KV 
         defer core.LoadedModel.close(move model)
 
         let cfg = EngineConfig { prefix_caching: false, max_concurrent: 4u32, max_num_batched_tokens: 16u32 }
-        let d = TestDriver.new(model, cfg)
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
 
         let ch_g = std.sync.Channel.new<TokenEvent>(16u64)
         let matcher = grammar.Matcher.new(vocab.share(), grammar.compile_json_object())
@@ -932,7 +933,6 @@ test "scheduler runs mixed constrained and unconstrained sequences with zero KV 
         assert tg == [123u32, 125u32] && fg == .Some(core.FinishReason.Stop)
         assert tu.len() == 5u64 && fu == .Some(core.FinishReason.Length)
         assert std.sync.Shared.with_mutex(st, { s => s.saw_masked_step && s.saw_unconstrained_offset && s.saw_unmasked_step })
-        TestDriver.close(move d, model)
     }
 }
 
@@ -989,7 +989,8 @@ test "scheduler validates sampled token against grammar before emitting and fail
         defer core.LoadedModel.close(move model)
 
         let cfg = EngineConfig { prefix_caching: false, max_concurrent: 4u32, max_num_batched_tokens: 16u32 }
-        let d = TestDriver.new(model, cfg)
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
 
         let ch1 = std.sync.Channel.new<TokenEvent>(8u64)
         let m1 = grammar.Matcher.new(vocab.share(), grammar.compile_json_object())
@@ -1016,7 +1017,6 @@ test "scheduler validates sampled token against grammar before emitting and fail
         assert cache_num_free(d.cache) == 8u64 && std.sync.Shared.with_mutex(st, { s => s.submits == 0u32 })
         assert ch2.try_recv() is .Ok(.Failed { .. })
         std.sync.Channel.release(move ch2)
-        TestDriver.close(move d, model)
     }
 }
 
@@ -1202,7 +1202,8 @@ test "general speculation: adaptive width, 31-token wide suffix trim, budget=1/2
             max_num_batched_tokens: 32u32,
             record_draft_stats: true,
         }
-        let d = TestDriver.new(model, cfg)
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
 
         // 1. Adaptive MTP width: 3 -> 4 -> 7 -> 7 -> 4 -> 4 -> 4 -> 1 (tail clamp)
         let ch = std.sync.Channel.new<TokenEvent>(64u64)
@@ -1255,7 +1256,6 @@ test "general speculation: adaptive width, 31-token wide suffix trim, budget=1/2
         assert std.sync.Shared.with_mutex(st, { s => s.spec_rounds > 0u32 && !s.drafts_seen.contains(2u32) })
         let (_tb2, fb2) = collect_events(move ch_b2)
         assert fb2 == .Some(core.FinishReason.Length) && cache_num_free(d.cache) == 32u64
-        TestDriver.close(move d, model)
     }
 }
 
@@ -1266,7 +1266,8 @@ test "general speculation: B > 1 batch verify, T > 0 stochastic, post-vision MRo
         let model = test_qwen4_model(32u32, 4u32, 128u32, true, true)?
         defer core.LoadedModel.close(move model)
         let cfg = EngineConfig { prefix_caching: false, max_concurrent: 2u32, max_num_batched_tokens: 16u32 }
-        let d = TestDriver.new(model, cfg)
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
 
         // 1. B == 2 continuous batching with mixed T==0 and T>0 lossless speculative verification!
         let ch1 = std.sync.Channel.new<TokenEvent>(32u64)
@@ -1307,7 +1308,6 @@ test "general speculation: B > 1 batch verify, T > 0 stochastic, post-vision MRo
         assert fp == .Some(core.FinishReason.Length)
         assert std.sync.Shared.with_mutex(st, { s => s.overlapped_steps })
         assert cache_num_free(d.cache) == 32u64
-        TestDriver.close(move d, model)
     }
 }
 
@@ -1321,7 +1321,8 @@ test "speculative round EOS under ev_ch Full backpressure stops at EOS and never
         let model = test_qwen4_model(8u32, 2u32, 16u32, true)?
         defer core.LoadedModel.close(move model)
         let cfg = EngineConfig { prefix_caching: false, max_concurrent: 1u32, max_num_batched_tokens: 8u32 }
-        let d = TestDriver.new(model, cfg)
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
 
         let ch = std.sync.Channel.new<TokenEvent>(1u64)
         enqueue(EngineRequest.new([10u32], 10u32, core.SamplingParams.greedy(),
@@ -1358,7 +1359,6 @@ test "speculative round EOS under ev_ch Full backpressure stops at EOS and never
         }
         std.sync.Channel.release(move ch)
         assert saw_done && !saw_after_done && toks == [20u32, 21u32] && d.idle() && cache_num_free(d.cache) == 8u64
-        TestDriver.close(move d, model)
     }
 }
 
@@ -1428,7 +1428,8 @@ test "speculative cancellation during collect delivers zero extra tokens and fre
         let model = test_qwen4_model(8u32, 2u32, 32u32, true)?
         defer core.LoadedModel.close(move model)
         let cfg = EngineConfig { prefix_caching: false, max_concurrent: 1u32, max_num_batched_tokens: 8u32 }
-        let d = TestDriver.new(model, cfg)
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
         let ch = std.sync.Channel.new<TokenEvent>(16u64)
         enqueue(EngineRequest.new([10u32], 8u32, core.SamplingParams.greedy(), cancel.share(), ch.sink()), mut d.waiting, mut d.next_id)
 
@@ -1438,7 +1439,6 @@ test "speculative cancellation during collect delivers zero extra tokens and fre
         assert d.idle() && cache_num_free(d.cache) == 8u64
         let (toks, fin) = collect_events(move ch)
         assert toks == [11u32] && fin.is_none()
-        TestDriver.close(move d, model)
     }
 }
 
@@ -1472,8 +1472,17 @@ priv struct StatePoolMock {
     encode_image_calls: u32 = 0u32
     active_image_ids: Set<u64> = Set.new()
     corrupt_next_kv_load: bool = false
+    fail_state_pool_config: bool = false
+    fail_all_kv_offloads: bool = false
+    fail_next_encode_image: bool = false
+    async_kv_polls_pending: u32 = 0u32
+    preempt_calls: u32 = 0u32
+    seq_rng_step: Map<u64, u32> = Map.new()
     load_op_ids: Set<u64> = Set.new()
     last_batch_positions: Vec<u32> = []
+    last_block_table: Vec<i32> = []
+    last_cow_src: u32 = 0u32
+    last_cow_dst: u32 = 0u32
 }
 
 priv fn state_mix(st: u64, tok: u32, pos: u32) -> u64 {
@@ -1484,9 +1493,16 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
     fn init_model(_meta: core.ModelMeta) -> u64 fails { core.EngineError } { 1u64 }
     fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
     fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
+    fn supports_state_pool(_h: u64) -> bool { true }
     fn supports_images(_h: u64) -> bool { true }
     fn can_encode_image(_h: u64) -> bool fails { core.EngineError } { true }
     fn encode_image(_h: u64, _image: core.Image) -> u64 fails { core.EngineError } {
+        let should_fail = std.sync.Shared.with_mutex(st, { mut s =>
+            std.mem.replace(mut s.fail_next_encode_image, false)
+        })
+        if should_fail {
+            fail core.EngineError.Backend { msg: "simulated image encode failure" }
+        }
         std.sync.Shared.with_mutex(st, { mut s =>
             s.encode_image_calls += 1u32
             let id = s.next_img_id
@@ -1501,6 +1517,10 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
     }
 
     fn configure_state_pool(_h: u64, cfg: core.StatePoolConfig) fails { core.EngineError } {
+        let should_fail = std.sync.Shared.with_mutex(st, { s => s.fail_state_pool_config })
+        if should_fail {
+            fail core.EngineError.Backend { msg: "simulated state pool init failure" }
+        }
         std.sync.Shared.with_mutex(st, { mut s =>
             s.host_kv_capacity = kv.host_cache_pages_for_tokens(cfg.host_kv_tokens, s.block_size)
         })
@@ -1587,7 +1607,13 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
 
     fn copy_kv_blocks(_h: u64, src_blocks: [u32], dst_blocks: [u32]) fails { core.EngineError } {
         assert src_blocks.len() == dst_blocks.len()
-        std.sync.Shared.with_mutex(st, { mut s => s.kv_copies += src_blocks.len().to_u32() })
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.kv_copies += src_blocks.len().to_u32()
+            if !src_blocks.is_empty() {
+                s.last_cow_src = src_blocks[src_blocks.len() - 1u64]
+                s.last_cow_dst = dst_blocks[dst_blocks.len() - 1u64]
+            }
+        })
     }
 
     fn offload_kv_pages_async(_h: u64, gpu_blocks: [u32], host_slots: [u32], mut out_gens: [u64]) -> u64 fails { core.EngineError } {
@@ -1618,13 +1644,22 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
         })
     }
 
-    fn poll_kv_transfer(_h: u64, _op_id: u64) -> i32 fails { core.EngineError } { 1i32 }
+    fn poll_kv_transfer(_h: u64, _op_id: u64) -> i32 fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            if s.async_kv_polls_pending > 0u32 {
+                s.async_kv_polls_pending -= 1u32
+                0i32
+            } else {
+                1i32
+            }
+        })
+    }
     fn sync_kv_transfer(_h: u64, op_id: u64) -> bool fails { core.EngineError } {
         std.sync.Shared.with_mutex(st, { mut s =>
             if s.load_op_ids.remove(op_id) {
                 !std.mem.replace(mut s.corrupt_next_kv_load, false)
             } else {
-                true
+                !s.fail_all_kv_offloads
             }
         })
     }
@@ -1641,6 +1676,7 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
             let prev = 1u32 - slot
             assert !s.busy[slot.to_u64()]
             s.last_batch_positions = batch.positions.clone()
+            s.last_block_table = batch.block_tables.clone()
             for si in 0u64..batch.seq_ids.len() {
                 let sid = batch.seq_ids[si]
                 let qs = batch.query_starts[si].to_u64()
@@ -1660,9 +1696,18 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
                 s.seq_len.insert(sid, ctx_len)
             }
             let out: Vec<u32> = []
-            for sid in batch.sample_seq_ids {
+            for idx in 0u64..batch.sample_seq_ids.len() {
+                let sid = batch.sample_seq_ids[idx]
+                let sp = batch.sampling[idx]
                 let cur = s.seq_state.lookup(sid) ?? 0u64
-                out.push((cur % 800u64 + 10u64).to_u32())
+                let rng_mix = if sp.temperature > 0.0f32 && sp.seed != 0u32 {
+                    let step = s.seq_rng_step.lookup(sid) ?? 0u32
+                    s.seq_rng_step.insert(sid, step + 1u32)
+                    (sp.seed.to_u64() * 37u64 + step.to_u64() * 97u64) % 500u64
+                } else {
+                    0u64
+                }
+                out.push(((cur + rng_mix) % 800u64 + 10u64).to_u32())
             }
             s.slots[slot.to_u64()] = out
             s.busy[slot.to_u64()] = true
@@ -1680,10 +1725,19 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
         })
     }
 
+    fn preempt_seq(_h: u64, seq_id: u64) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.preempt_calls += 1u32
+            let _ = s.seq_state.remove(seq_id)
+            let _ = s.seq_len.remove(seq_id)
+        })
+    }
+
     fn release_seq(_h: u64, seq_id: u64) {
         std.sync.Shared.with_mutex(st, { mut s =>
             let _ = s.seq_state.remove(seq_id)
             let _ = s.seq_len.remove(seq_id)
+            let _ = s.seq_rng_step.remove(seq_id)
         })
     }
     fn destroy_model(_h: u64) {}
@@ -1704,7 +1758,8 @@ test "unified radix cache: A->B->A L1/L2 offload & reload, checksum fallback, an
             host_cache_tokens: 64u64,
             max_num_batched_tokens: 16u32,
         }
-        let d = TestDriver.new(model, cfg)
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
 
         // Session A turn 1: 10 prompt tokens + 1 generated token (committed len = 10 -> Exact-End at 10)
         let p_a1 = make_prompt(10u32, 10u32)
@@ -1739,7 +1794,7 @@ test "unified radix cache: A->B->A L1/L2 offload & reload, checksum fallback, an
 
         // Verify output matches cold (no-prefix-caching) reference bit-for-bit!
         let cold_cfg = EngineConfig { prefix_caching: false, max_concurrent: 1u32, max_num_batched_tokens: 16u32 }
-        let d_cold = TestDriver.new(model, cold_cfg)
+        let d_cold = TestDriver.new(model, cold_cfg)?
         let ch_ref = std.sync.Channel.new<TokenEvent>(16u64)
         enqueue(EngineRequest.new(p_a2.clone(), 1u32, core.SamplingParams.greedy(),
             std.sync.Shared.new_atomic<bool>(false), ch_ref.sink()), mut d_cold.waiting, mut d_cold.next_id)
@@ -1765,10 +1820,9 @@ test "unified radix cache: A->B->A L1/L2 offload & reload, checksum fallback, an
         let (_ta3, fa3, ca3) = collect_events_with_cache(move ch_a3)
         assert fa3 == .Some(core.FinishReason.Length) && ca3 == 0u64
 
-        TestDriver.close(move d, model)
-        // Zero leaked checkpoints after engine close!
-        assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
+        // TestDriver.close runs via defer above after scope exit; close explicitly before checking zero leaks.
     }
+    assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
 }
 
 test "multimodal prefix skip preserves MRoPE delta and reuses shared image feature cache" {
@@ -1778,7 +1832,8 @@ test "multimodal prefix skip preserves MRoPE delta and reuses shared image featu
         let model = test_qwen4_model(16u32, 4u32, 64u32, false, true)?
         defer core.LoadedModel.close(move model)
         let cfg = EngineConfig { prefix_caching: true, max_concurrent: 1u32, host_cache_tokens: 0u64, max_num_batched_tokens: 32u32 }
-        let d = TestDriver.new(model, cfg)
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
 
         // Turn 1: [5, <img 2x3 = 6 tokens at start=1..7>, 6] (len 8, mrope_delta = 6 - 3 = 3)
         let img1 = core.Image { bytes: [10u8, 20u8, 30u8], rows: 2u32, cols: 3u32, start: 1u32 }
@@ -1818,9 +1873,351 @@ test "multimodal prefix skip preserves MRoPE delta and reuses shared image featu
         let (_t3, f3, c3) = collect_events_with_cache(move ch3)
         assert f3 == .Some(core.FinishReason.Length) && c3 == 0u64
         assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == 1u32 })
+    }
+    // All cached vision features & checkpoints cleanly freed on close!
+    assert std.sync.Shared.with_mutex(st, { s => s.active_image_ids.is_empty() && s.gpu_ckpts.is_empty() })
+}
 
-        TestDriver.close(move d, model)
-        // All cached vision features & checkpoints cleanly freed on close!
-        assert std.sync.Shared.with_mutex(st, { s => s.active_image_ids.is_empty() && s.gpu_ckpts.is_empty() })
+// ============================================================================
+// Astra Review Regression Tests (Fixes #1-#9)
+// ============================================================================
+
+test "regression #1: multimodal request preempted after prefix skip cold-readmits without integer_overflow" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        // 5 GPU blocks (20 tokens), 0 host slots so eviction is immediate.
+        let model = test_qwen4_model(5u32, 4u32, 32u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 2u32,
+            host_cache_tokens: 0u64,
+            max_num_batched_tokens: 32u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Turn 1: seed multimodal prefix [5, <img 2x3 = 6 toks at 1..7>, 6] (len 8 = 2 blocks, mrope_delta = 3).
+        let img = core.Image { bytes: [7u8, 8u8, 9u8], rows: 2u32, cols: 3u32, start: 1u32 }
+        let p1: Vec<u32> = [5u32, 3u32, 3u32, 3u32, 3u32, 3u32, 3u32, 6u32]
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p1.clone(), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink(), [img.clone()]), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (t1, f1, _) = collect_events_with_cache(move ch1)
+        assert f1 == .Some(core.FinishReason.Length)
+
+        // Now run two concurrent requests:
+        // Req A (older, text-only, 10 tokens = 3 blocks, max_new_tokens=5 -> needs 4 blocks total!)
+        // Req B (newer, extends multimodal p1 + [t1[0], 99], len 10 = 3 blocks, hits cached p1 with skipped_mrope_delta=3!)
+        // Together A(3) + B(3) = 6 > 5 GPU blocks, so B gets admitted/preempted, then A finishes and evicts p1!
+        let ch_a = std.sync.Channel.new<TokenEvent>(32u64)
+        let ch_b = std.sync.Channel.new<TokenEvent>(32u64)
+        // Enqueue Req B first so B admits with prefix skip (2 blocks reused + 1 new = 3 blocks, skipped_mrope_delta=3),
+        // then Req A (8 tokens = 2 blocks, max_new_tokens = 6 -> needs 4 blocks, forcing preemption of newer seq!).
+        // To ensure B is the victim (pop_preemptible_victim pops the newest), enqueue A first (8 tokens = 2 blocks, max_new=6)
+        // and B second (10 tokens, hits p1 -> 3 blocks). Total = 5 blocks on step 1, then A grows to 3rd block -> preempts B!
+        enqueue(EngineRequest.new(make_prompt(50u32, 8u32), 6u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_a.sink()), mut d.waiting, mut d.next_id)
+        let p2 = p1.clone()
+        p2.push(t1[0])
+        p2.push(99u32)
+        enqueue(EngineRequest.new(p2.clone(), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_b.sink(), [img]), mut d.waiting, mut d.next_id)
+
+        // Drive until both complete; must NOT crash with integer_overflow even if B is preempted and re-admitted cold!
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (_ta, fa, _) = collect_events_with_cache(move ch_a)
+        let (tb, fb, _) = collect_events_with_cache(move ch_b)
+        assert fa == .Some(core.FinishReason.Length)
+        assert fb == .Some(core.FinishReason.Length)
+        assert tb.len() == 2u64
+        assert std.sync.Shared.with_mutex(st, { s => s.preempt_calls >= 1u32 })
+
+        // Verify B's output matches cold single-request reference bit-for-bit!
+        let cold_cfg = EngineConfig { prefix_caching: false, max_concurrent: 1u32, max_num_batched_tokens: 32u32 }
+        let d_cold = TestDriver.new(model, cold_cfg)?
+        let ch_ref = std.sync.Channel.new<TokenEvent>(32u64)
+        enqueue(EngineRequest.new(p2, 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_ref.sink(), [core.Image { bytes: [7u8, 8u8, 9u8], rows: 2u32, cols: 3u32, start: 1u32 }]),
+            mut d_cold.waiting, mut d_cold.next_id)
+        while !d_cold.idle() { let _ = d_cold.step(model, cold_cfg) }
+        let (t_ref, _) = collect_events(move ch_ref)
+        assert tb == t_ref
+        TestDriver.close(move d_cold, model)
+    }
+}
+
+test "regression #2: mixed [Host parent, GPU child] prefix reload preserves exact logical block order and CoW tail" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(6u32, 4u32, 32u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 2u32,
+            host_cache_tokens: 64u64,
+            max_num_batched_tokens: 32u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Manually construct [Host parent (page 0: [1,2,3,4]), GPU child (page 1: [5,6])] with checkpoint on child.
+        let p4 = kv.encode_cache_units([1u32, 2u32, 3u32, 4u32], [], 0xFFFFFFFFu32)
+        let fx = kv.EvictedResources {}
+        let l0 = d.cache.radix.match_prefix(p4.view_of(), false)
+        let .Some(b0) = d.cache.radix.alloc_gpu_blocks(1u64, mut fx) else { d.cache.radix.release_lease(move l0); assert false; return }
+        let (node_p, _) = d.cache.radix.commit_exact_end(move l0, p4.view_of(), b0.view_of(), .None)
+        let ops = d.cache.radix.plan_gpu_offloads(1u64, mut fx)
+        assert ops.len() == 1u64 && ops[0].node_id == node_p
+        let gens: Vec<u64> = [0u64]
+        let t_off = model.offload_kv_pages_async([ops[0].gpu_block], [ops[0].host_slot], mut gens.items.slice_mut(0u64, 1u64))?
+        assert model.sync_kv_transfer(move t_off)?
+        assert d.cache.radix.complete_kv_offload(node_p, true, gens[0]).is_some()
+
+        // Commit partial GPU child [5,6] under Host parent node_p (keeping node_p on Host!).
+        let p6 = kv.encode_cache_units([1u32, 2u32, 3u32, 4u32, 5u32, 6u32], [], 0xFFFFFFFFu32)
+        // Seed a fake checkpoint id in mock state and save BEFORE matching l1 so `?` has no live lease.
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.gpu_ckpts.insert(55u64, 123u64)
+            s.seq_len.insert(0u64, 6u32)
+        })
+        let ck_lease = model.save_checkpoint(0u64, 6u32, [])?
+        let ck_id = ck_lease.id
+        let _ = d.cache.ledger.reserve_checkpoint()
+        d.cache.checkpoints.push_linear(move ck_lease)
+        let l1 = d.cache.radix.match_prefix(p6.view_of(), false)
+        let .Some(b1) = d.cache.radix.alloc_gpu_blocks(1u64, mut fx) else { d.cache.radix.release_lease(move l1); assert false; return }
+        let child_gpu_blk = b1[0]
+        let (node_c, _) = d.cache.radix.commit_exact_end(move l1, p6.view_of(), b1.view_of(), .Some(ck_id))
+        assert d.cache.radix.node_residency(node_p) == .Some(kv.Residency.Host)
+        assert d.cache.radix.node_residency(node_c) == .Some(kv.Residency.Gpu)
+
+        // Start an in-flight KV offload on node_c (without completing it yet) so `can_claim_exclusive == false`
+        // -> admitting [1..6, 7] hits [Host node_p (page 0), GPU node_c (page 1)] with `cow_tail == true`!
+        let off_c = d.cache.radix.plan_gpu_offloads(1u64, mut fx)
+        assert off_c.len() == 1u64 && off_c[0].node_id == node_c
+
+        let ch = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new([1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32], 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (_toks, fin, cached) = collect_events_with_cache(move ch)
+        assert fin == .Some(core.FinishReason.Length) && cached == 6u64
+
+        // Verify CoW copied the TRUE logical tail (`child_gpu_blk`, page 1), NOT the reloaded Host parent (page 0),
+        // and block_table has [reloaded_parent_blk, cow_tail_blk] with page 0 != child_gpu_blk!
+        let (cow_src, cow_dst, bt) = std.sync.Shared.with_mutex(st, { s =>
+            (s.last_cow_src, s.last_cow_dst, s.last_block_table.clone())
+        })
+        assert cow_src == child_gpu_blk
+        assert bt.len() == 2u64
+        assert bt[0] != child_gpu_blk.to_i32()
+        assert bt[1] == cow_dst.to_i32()
+
+        let _ = d.cache.radix.complete_kv_offload(node_c, false, 0u64)
+    }
+}
+
+test "regression #3: failed KV async offload falls back to leaf eviction without infinite loop" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32, fail_all_kv_offloads: true })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        // 3 GPU blocks (12 tokens) + 64 host tokens, with sync_kv_transfer always returning false for offloads.
+        let model = test_qwen4_model(3u32, 4u32, 32u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 1u32,
+            host_cache_tokens: 64u64,
+            max_num_batched_tokens: 16u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Request 1 fills all 3 GPU blocks.
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(make_prompt(10u32, 10u32), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (_, f1) = collect_events(move ch1)
+        assert f1 == .Some(core.FinishReason.Length)
+
+        // Request 2 needs 3 GPU blocks -> offload ticket returns ok=false -> MUST drop leaves and terminate cleanly!
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(make_prompt(200u32, 10u32), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()), mut d.waiting, mut d.next_id)
+        let steps = 0u32
+        while !d.idle() && steps < 32u32 {
+            let _ = d.step(model, cfg)
+            steps += 1u32
+        }
+        assert d.idle()
+        let (_, f2) = collect_events(move ch2)
+        assert f2 == .Some(core.FinishReason.Length)
+    }
+}
+
+test "regression #4: hybrid state pool init failure and oversized host-cache-tokens fast-fail" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32, fail_state_pool_config: true })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(8u32, 16u32, 64u32, false)?
+        defer core.LoadedModel.close(move model)
+
+        // 1. State pool configure failure on hybrid model MUST fast-fail (never swallow or degrade to KV-only).
+        let cfg_fail = EngineConfig { prefix_caching: true, host_cache_tokens: 4096u64 }
+        let res1 = try {
+            let _ = configure_model_state_pool(model, cfg_fail)?
+            true
+        } catch {
+            _ => false
+        }
+        assert !res1
+
+        // 2. Oversized --host-cache-tokens=65536M MUST fast-fail before calling backend.
+        std.sync.Shared.with_mutex(st, { mut s => s.fail_state_pool_config = false })
+        let cfg_huge = EngineConfig { prefix_caching: true, host_cache_tokens: 65536u64 * 1048576u64 }
+        let res2 = try {
+            let _ = configure_model_state_pool(model, cfg_huge)?
+            true
+        } catch {
+            core.EngineError.InvalidConfig { .. } => false
+            _ => true
+        }
+        assert !res2
+    }
+}
+
+test "regression #5: preemption preserves seeded RNG continuity via preempt_seq" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        // 4 GPU blocks (16 tokens): two concurrent sequences of 6 prompt tokens each, generating 5 tokens.
+        // Growing past 8 tokens triggers preemption of the newer seeded sequence!
+        let model = test_qwen4_model(4u32, 4u32, 32u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: false,
+            max_concurrent: 2u32,
+            host_cache_tokens: 0u64,
+            max_num_batched_tokens: 32u32,
+        }
+        let seeded = core.SamplingParams { temperature: 0.7f32, top_p: 0.9f32, top_k: 0u32, seed: 12345u32 }
+        let p_a = make_prompt(10u32, 6u32)
+        let p_b = make_prompt(80u32, 6u32)
+
+        // Single-request uninterrupted baseline for p_b with seed=12345.
+        let d_ref = TestDriver.new(model, cfg)?
+        let ch_ref = std.sync.Channel.new<TokenEvent>(32u64)
+        enqueue(EngineRequest.new(p_b.clone(), 5u32, seeded,
+            std.sync.Shared.new_atomic<bool>(false), ch_ref.sink()), mut d_ref.waiting, mut d_ref.next_id)
+        while !d_ref.idle() { let _ = d_ref.step(model, cfg) }
+        let (ref_toks, ref_fin) = collect_events(move ch_ref)
+        assert ref_fin == .Some(core.FinishReason.Length) && ref_toks.len() == 5u64
+        TestDriver.close(move d_ref, model)
+
+        // Concurrent run where p_b is preempted mid-generation and re-admitted.
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let ch_a = std.sync.Channel.new<TokenEvent>(32u64)
+        let ch_b = std.sync.Channel.new<TokenEvent>(32u64)
+        enqueue(EngineRequest.new(p_a, 5u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_a.sink()), mut d.waiting, mut d.next_id)
+        enqueue(EngineRequest.new(p_b, 5u32, seeded,
+            std.sync.Shared.new_atomic<bool>(false), ch_b.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (_, fa) = collect_events(move ch_a)
+        let (got_b, fb) = collect_events(move ch_b)
+        assert fa == .Some(core.FinishReason.Length) && fb == .Some(core.FinishReason.Length)
+        assert std.sync.Shared.with_mutex(st, { s => s.preempt_calls >= 1u32 })
+        assert got_b == ref_toks
+    }
+}
+
+test "regression #7: background low-watermark KV offload stays non-blocking across ticks" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32, async_kv_polls_pending: 2u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        // 4 GPU blocks -> low_water = max(2, 4/4) = 2. Fill 3 blocks so free_gpu == 1 < 2 -> triggers background offload!
+        let model = test_qwen4_model(4u32, 4u32, 32u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 1u32,
+            host_cache_tokens: 64u64,
+            max_num_batched_tokens: 16u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(make_prompt(10u32, 10u32), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (_, f1) = collect_events(move ch1)
+        assert f1 == .Some(core.FinishReason.Length)
+
+        // Next idle tick triggers low-watermark background offload without blocking!
+        let _ = d.step(model, cfg)
+        assert !d.cache.inflight_kv_offloads.is_empty()
+        // Poll twice while pending (remains non-blocking), then completes on 3rd tick.
+        let _ = d.step(model, cfg)
+        assert !d.cache.inflight_kv_offloads.is_empty()
+        let _ = d.step(model, cfg)
+        let _ = d.step(model, cfg)
+        assert d.cache.inflight_kv_offloads.is_empty()
+        assert d.cache.radix.free_gpu_count() >= 2u64
+    }
+}
+
+test "regression #8: vision cache over-budget uses temporary lease and encode failure rolls back ledger" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(16u32, 4u32, 64u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 1u32,
+            host_cache_tokens: 0u64,
+            max_num_batched_tokens: 32u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        // Tighten vision cache budget to 1024 bytes so a 2x3 image (est_bytes = 6 * hidden * 2 = 6 * 64 * 2 = 768 bytes)
+        // fits once, while a 4x4 image (16 * 128 = 2048 bytes > 1024) exceeds budget!
+        d.cache.ledger.max_vision_cache_bytes = 1024u64
+        d.cache.vision_bytes_per_token = 128u64
+
+        // 1. Over-budget 4x4 image (2048 bytes > 1024): must succeed via temporary VisionLease without polluting cache/ledger!
+        let big_img = core.Image { bytes: [1u8, 2u8], rows: 4u32, cols: 4u32, start: 1u32 }
+        let p_big: Vec<u32> = [5u32]
+        for _ in 0u32..16u32 { p_big.push(3u32) }
+        p_big.push(6u32)
+        let ch_big = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p_big, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_big.sink(), [big_img]), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (_, f_big) = collect_events(move ch_big)
+        assert f_big == .Some(core.FinishReason.Length)
+        assert d.cache.img_cache.len() == 0u64
+        assert d.cache.ledger.vision_cache_bytes_used == 0u64
+        assert std.sync.Shared.with_mutex(st, { s => s.active_image_ids.is_empty() })
+
+        // 2. In-budget 2x3 image (768 bytes) whose encode_image fails -> reserved bytes MUST roll back to 0!
+        std.sync.Shared.with_mutex(st, { mut s => s.fail_next_encode_image = true })
+        let small_img = core.Image { bytes: [3u8, 4u8], rows: 2u32, cols: 3u32, start: 1u32 }
+        let p_small: Vec<u32> = [5u32, 3u32, 3u32, 3u32, 3u32, 3u32, 3u32, 6u32]
+        let ch_fail = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p_small, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_fail.sink(), [small_img]), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let _ = collect_events(move ch_fail)
+        assert d.cache.img_cache.len() == 0u64
+        assert d.cache.ledger.vision_cache_bytes_used == 0u64
+
     }
 }

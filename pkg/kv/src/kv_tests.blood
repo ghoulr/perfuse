@@ -875,3 +875,78 @@ test "stale checkpoint offload completion callback with old ckpt_id is ignored a
     let .Some(ck_after) = radix.node_checkpoint(nid) else { assert false; return }
     assert ck_after.ckpt_id == 11u64 && ck_after.residency == .Gpu && !ck_after.offload_pending
 }
+
+test "host_cache_tokens_valid rejects oversized 65536M and PrefixLease preserves mixed Host/GPU page order" {
+    // 65536M tokens at block_size=16 exceeds uint32 page limit (0x100000000 pages > 0xFFFFFFFF).
+    assert host_cache_tokens_valid(0u64, 16u32)
+    assert host_cache_tokens_valid(4194304u64, 16u32)
+    assert !host_cache_tokens_valid(65536u64 * 1048576u64, 16u32)
+
+    // Construct mixed [Host parent (page 0), GPU child (page 1)] in RadixStateCache.
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 6u32,
+        total_host_slots: 6u32,
+        block_size: 4u32,
+    })
+    let fx = EvictedResources {}
+
+    // Commit [1..4] (page 0) and offload page 0 to Host L2.
+    let p4 = text_units([1u32, 2u32, 3u32, 4u32])
+    let l0 = cache.match_prefix(p4.view_of(), false)
+    let .Some(b0) = cache.alloc_gpu_blocks(1u64, mut fx) else { cache.release_lease(move l0); assert false; return }
+    let (node_p, _) = cache.commit_exact_end(move l0, p4.view_of(), b0.view_of(), .None)
+    let ops = cache.plan_gpu_offloads(1u64, mut fx)
+    assert ops.len() == 1u64 && ops[0].node_id == node_p
+    assert cache.complete_kv_offload(node_p, true, 77u64).is_some()
+    assert cache.node_residency(node_p) == .Some(Residency.Host)
+
+    // Now match p4 (Host) and commit child [5, 6] (page 1, GPU) under Host parent node_p WITHOUT promoting node_p!
+    let p6 = text_units([1u32, 2u32, 3u32, 4u32, 5u32, 6u32])
+    let l1 = cache.match_prefix(p6.view_of(), false)
+    assert l1.matched_tokens == 4u64 && l1.host_kv_nodes.len() == 1u64
+    let .Some(b1) = cache.alloc_gpu_blocks(1u64, mut fx) else { cache.release_lease(move l1); assert false; return }
+    let child_blk = b1[0]
+    let (node_c, _) = cache.commit_exact_end(move l1, p6.view_of(), b1.view_of(), .Some(42u64))
+    assert cache.node_residency(node_p) == .Some(Residency.Host)
+    assert cache.node_residency(node_c) == .Some(Residency.Gpu)
+
+    // Match p6 -> page_gpu_blocks MUST be [.None, .Some(child_blk)] and host_kv_page_indices MUST be [0]!
+    let m = cache.match_prefix(p6.view_of(), true)
+    assert m.matched_tokens == 6u64
+    assert m.page_gpu_blocks.len() == 2u64
+    assert m.page_gpu_blocks[0].is_none()
+    assert m.page_gpu_blocks[1] == .Some(child_blk)
+    assert m.host_kv_nodes.len() == 1u64 && m.host_kv_nodes[0].0 == node_p
+    assert m.host_kv_page_indices.len() == 1u64 && m.host_kv_page_indices[0] == 0u64
+    cache.release_lease(move m)
+}
+
+test "available_gpu_blocks_at_least fast path and recursive chain accuracy" {
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 4u32,
+        total_host_slots: 0u32,
+        block_size: 2u32,
+    })
+    let fx = EvictedResources {}
+
+    // Initially 4 free -> fast path satisfies <= 4 immediately.
+    assert cache.available_gpu_blocks_at_least(1u64) == 4u64
+    assert cache.available_gpu_blocks_at_least(4u64) == 4u64
+
+    // Commit a 3-block chain (6 tokens): 1 free, 1 evictable leaf, 3 reclaimable total -> 4 available.
+    let p6 = text_units([10u32, 11u32, 12u32, 13u32, 14u32, 15u32])
+    let l0 = cache.match_prefix(p6.view_of(), false)
+    let .Some(blks) = cache.alloc_gpu_blocks(3u64, mut fx) else { cache.release_lease(move l0); assert false; return }
+    let (_, _) = cache.commit_exact_end(move l0, p6.view_of(), blks.view_of(), .None)
+    assert cache.free_gpu_count() == 1u64
+    assert cache.evictable_gpu_leaves() == 1u64
+    assert cache.available_gpu_blocks_at_least(1u64) >= 1u64
+    assert cache.available_gpu_blocks_at_least(2u64) >= 2u64
+    assert cache.available_gpu_blocks_at_least(4u64) == 4u64
+
+    // Pin the chain -> 0 evictable leaves, fast path returns exactly 1 free.
+    let pin = cache.match_prefix(p6.view_of(), false)
+    assert cache.evictable_gpu_leaves() == 0u64
+    assert cache.available_gpu_blocks_at_least(3u64) == 1u64
+    cache.release_lease(move pin)
+}

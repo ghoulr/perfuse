@@ -1665,6 +1665,196 @@ void test_end_to_end_speculative() {
     } else {
         std::printf("[SKIP] Test 3f: nvJPEG not enabled in build\n");
     }
+
+    // --- 3g: Dual EOS Truncation (non-PLE primary EOS stops speculative commit exactly) ---
+    {
+        // Configure state pool so checkpoint_save verifies exact qwen4_committed_len on GPU.
+        require_api(perfuse_cuda_state_pool_configure(model.handle, 0, 4, 0), "3g state_pool_configure");
+
+        // refs[0] has [tok0, tok1, tok2, tok3, ...]. Pick primary EOS = tok2 (distinct from ple_eos_token_id=0)
+        // and secondary EOS = 251. Supplying exact external drafts [tok1, tok2, tok3, tok4] must accept
+        // tok1 and truncate at tok2 -> A == 2 and qwen4_committed_len == P + 2 (NOT P + 5).
+        const uint32_t primary_eos = refs[0][2];
+        const uint32_t secondary_eos = (primary_eos == 251u) ? 252u : 251u;
+        const uint32_t dual_eos[2] = {primary_eos, secondary_eos};
+        require_api(perfuse_cuda_configure_eos_tokens(model.handle, dual_eos, 2), "3g configure_eos_tokens");
+
+        auto bt = make_bt(0);
+        const size_t P = prompts[0].size();
+        auto prefill_seq = [&](uint64_t sid) -> uint32_t {
+            std::vector<uint32_t> pos(P);
+            std::vector<int32_t> slots(P);
+            for (size_t i = 0; i < P; ++i) {
+                pos[i] = static_cast<uint32_t>(i);
+                slots[i] = bt[i / model.block_size] * static_cast<int32_t>(model.block_size) +
+                           static_cast<int32_t>(i % model.block_size);
+            }
+            uint32_t qs[2] = {0u, static_cast<uint32_t>(P)};
+            uint32_t ctx[1] = {static_cast<uint32_t>(P)};
+            uint32_t si[1] = {static_cast<uint32_t>(P - 1)};
+            PerfuseCudaSamplingParams greedy{0.0f, 1.0f, 0u, 0u};
+            uint32_t ticket = 0, tok0 = 0;
+            require_api(perfuse_cuda_submit_step(
+                model.handle, prompts[0].data(), P, nullptr, 0, pos.data(), P, slots.data(), P,
+                qs, 2, ctx, 1, &sid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+                si, 1, &sid, 1, &greedy, 1, nullptr, 0, &ticket), "3g prefill");
+            require_api(perfuse_cuda_collect_step(model.handle, ticket, &tok0, 1), "3g collect prefill");
+            return tok0;
+        };
+
+        // Case 1: Block/batch path (speculative_accept_batch_kernel) with drafts [tok1, tok2(EOS), tok3, tok4].
+        {
+            const uint64_t sid = 810;
+            uint32_t tok0 = prefill_seq(sid);
+            require(tok0 == refs[0][0], "3g case1 tok0 mismatch");
+            std::vector<uint32_t> ext_drafts = {refs[0][1], refs[0][2], refs[0][3], refs[0][4]};
+            PerfuseCudaSpecSeq ss{};
+            ss.seq_id = sid;
+            ss.anchor = tok0;
+            ss.kv_position = static_cast<uint32_t>(P);
+            ss.rope_position = static_cast<uint32_t>(P);
+            ss.drafts = 4;
+            ss.proposer_kind = PERFUSE_CUDA_SPEC_PROPOSER_BLOCK;
+            ss.block_offset = 0;
+            ss.block_count = static_cast<uint32_t>(bt.size());
+            ss.proposal_offset = 0;
+            ss.sampling = {0.0f, 1.0f, 0u, 0u};
+            uint32_t rslot = 0, cnt = 0, sfx = 0;
+            std::vector<uint32_t> out(5, 0u);
+            require_api(perfuse_cuda_submit_speculative_round(
+                model.handle, &ss, 1, bt.data(), bt.size(), ext_drafts.data(), ext_drafts.size(), &rslot),
+                "3g case1 submit");
+            require_api(perfuse_cuda_collect_speculative_round(
+                model.handle, rslot, out.data(), out.size(), &cnt, 1, &sfx, 1), "3g case1 collect");
+            const uint32_t expected_a = (refs[0][1] == primary_eos) ? 1u : 2u;
+            require(cnt == expected_a, "3g case1 did not truncate at primary EOS");
+            require(out[cnt - 1] == primary_eos, "3g case1 last accepted token must be primary EOS");
+            // Exact committed length check: save_checkpoint at P + cnt succeeds, P + cnt + 1 fails.
+            uint64_t ckpt_id = 0;
+            std::vector<uint32_t> tail = {refs[0][0], refs[0][1]};
+            require(perfuse_cuda_checkpoint_save(
+                model.handle, sid, static_cast<uint32_t>(P + cnt + 1), tail.data(), tail.size(), &ckpt_id) != 0,
+                "3g case1 post-EOS length must not be committed");
+            require_api(perfuse_cuda_checkpoint_save(
+                model.handle, sid, static_cast<uint32_t>(P + cnt), tail.data(), tail.size(), &ckpt_id),
+                "3g case1 exact committed length save_checkpoint");
+            perfuse_cuda_checkpoint_free(model.handle, ckpt_id);
+            perfuse_cuda_release_seq(model.handle, sid);
+        }
+
+        // Case 2: B == 1 greedy CUDA Graph fast path (mtp_verify_accept_kernel) with EOS = tok1 at k = 0.
+        {
+            const uint32_t eos0[2] = {refs[0][1], secondary_eos};
+            require_api(perfuse_cuda_configure_eos_tokens(model.handle, eos0, 2), "3g case2 configure_eos_tokens");
+            const uint64_t sid = 811;
+            uint32_t tok0 = prefill_seq(sid);
+            PerfuseCudaSpecSeq ss{};
+            ss.seq_id = sid;
+            ss.anchor = tok0;
+            ss.kv_position = static_cast<uint32_t>(P);
+            ss.rope_position = static_cast<uint32_t>(P);
+            ss.drafts = 4;
+            ss.proposer_kind = PERFUSE_CUDA_SPEC_PROPOSER_AUTO;
+            ss.block_offset = 0;
+            ss.block_count = static_cast<uint32_t>(bt.size());
+            ss.sampling = {0.0f, 1.0f, 0u, 0u};
+            uint32_t rslot = 0, cnt = 0, sfx = 0;
+            std::vector<uint32_t> out(5, 0u);
+            require_api(perfuse_cuda_submit_speculative_round(
+                model.handle, &ss, 1, bt.data(), bt.size(), nullptr, 0, &rslot), "3g case2 submit");
+            require_api(perfuse_cuda_collect_speculative_round(
+                model.handle, rslot, out.data(), out.size(), &cnt, 1, &sfx, 1), "3g case2 collect");
+            require(cnt == 1u && out[0] == refs[0][1], "3g case2 fast path did not stop at k=0 primary EOS");
+            uint64_t ckpt_id = 0;
+            std::vector<uint32_t> tail = {prompts[0].back(), tok0};
+            require_api(perfuse_cuda_checkpoint_save(
+                model.handle, sid, static_cast<uint32_t>(P + 1), tail.data(), tail.size(), &ckpt_id),
+                "3g case2 exact committed length P+1");
+            perfuse_cuda_checkpoint_free(model.handle, ckpt_id);
+            perfuse_cuda_release_seq(model.handle, sid);
+        }
+
+        // Clear EOS configuration so subsequent tests are unaffected.
+        require_api(perfuse_cuda_configure_eos_tokens(model.handle, nullptr, 0), "3g clear eos");
+        std::printf("[PASS] Test 3g: Dual EOS truncation exact across fast-path & batch kernels + committed_len\n");
+    }
+
+    // --- 3h: Preemption preserves seeded RNG (sample_steps & draft_rng_steps) ---
+    {
+        auto bt = make_bt(0);
+        const PerfuseCudaSamplingParams seeded{0.8f, 0.9f, 40u, 777u};
+        const size_t P = prompts[0].size();
+        constexpr int TOTAL_GEN = 10;
+        constexpr int PREEMPT_AT = 4;
+
+        auto run_seeded_step = [&](uint64_t sid, const std::vector<uint32_t>& toks, uint32_t start_pos) -> uint32_t {
+            const size_t T = toks.size();
+            std::vector<uint32_t> pos(T);
+            std::vector<int32_t> slots(T);
+            for (size_t i = 0; i < T; ++i) {
+                uint32_t p = start_pos + static_cast<uint32_t>(i);
+                pos[i] = p;
+                slots[i] = bt[p / model.block_size] * static_cast<int32_t>(model.block_size) +
+                           static_cast<int32_t>(p % model.block_size);
+            }
+            uint32_t qs[2] = {0u, static_cast<uint32_t>(T)};
+            uint32_t ctx[1] = {start_pos + static_cast<uint32_t>(T)};
+            uint32_t si[1] = {static_cast<uint32_t>(T - 1)};
+            uint32_t ticket = 0, out_tok = 0;
+            require_api(perfuse_cuda_submit_step(
+                model.handle, toks.data(), T, nullptr, 0, pos.data(), T, slots.data(), T,
+                qs, 2, ctx, 1, &sid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+                si, 1, &sid, 1, &seeded, 1, nullptr, 0, &ticket), "3h submit_step");
+            require_api(perfuse_cuda_collect_step(model.handle, ticket, &out_tok, 1), "3h collect_step");
+            return out_tok;
+        };
+
+        // Uninterrupted baseline.
+        std::vector<uint32_t> base;
+        {
+            const uint64_t sid = 820;
+            uint32_t tok = run_seeded_step(sid, prompts[0], 0u);
+            base.push_back(tok);
+            for (int i = 1; i < TOTAL_GEN; ++i) {
+                tok = run_seeded_step(sid, {tok}, static_cast<uint32_t>(P + i - 1));
+                base.push_back(tok);
+            }
+            perfuse_cuda_release_seq(model.handle, sid);
+        }
+
+        // Preempted mid-generation via perfuse_cuda_preempt_seq, then re-prefilled and resumed.
+        std::vector<uint32_t> resumed;
+        {
+            const uint64_t sid = 821;
+            uint32_t tok = run_seeded_step(sid, prompts[0], 0u);
+            resumed.push_back(tok);
+            for (int i = 1; i < PREEMPT_AT; ++i) {
+                tok = run_seeded_step(sid, {tok}, static_cast<uint32_t>(P + i - 1));
+                resumed.push_back(tok);
+            }
+            // Preempt: drops compute state while preserving sample_steps[sid] == PREEMPT_AT.
+            perfuse_cuda_preempt_seq(model.handle, sid);
+            std::vector<uint32_t> replay = prompts[0];
+            replay.insert(replay.end(), resumed.begin(), resumed.end());
+            tok = run_seeded_step(sid, replay, 0u);
+            resumed.push_back(tok);
+            for (int i = PREEMPT_AT + 1; i < TOTAL_GEN; ++i) {
+                tok = run_seeded_step(sid, {tok}, static_cast<uint32_t>(P + i - 1));
+                resumed.push_back(tok);
+            }
+            perfuse_cuda_release_seq(model.handle, sid);
+        }
+        require(resumed == base, "3h preempted seeded sequence diverged from uninterrupted baseline!");
+
+        // Verify terminal release_seq DOES reset RNG counter (reusing same seq_id reproduces base[0]).
+        {
+            const uint64_t sid = 821;
+            uint32_t tok0 = run_seeded_step(sid, prompts[0], 0u);
+            perfuse_cuda_release_seq(model.handle, sid);
+            require(tok0 == base[0], "3h terminal release_seq failed to reset sample_steps");
+        }
+        std::printf("[PASS] Test 3h: perfuse_cuda_preempt_seq preserves seeded RNG across preemption (10 tokens exact)\n");
+    }
 }
 
 } // namespace

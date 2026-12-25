@@ -10,6 +10,19 @@ struct alignas(8) GpuSamplingParams {
 };
 static_assert(sizeof(GpuSamplingParams) == 32, "GpuSamplingParams must be 32 bytes");
 
+struct StopTokenSet {
+    static constexpr uint32_t MAX_EOS = 8u;
+    uint32_t ids[MAX_EOS] = {};
+    uint32_t count = 0u;
+
+    __host__ __device__ __forceinline__ bool contains(uint32_t tok) const {
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (ids[i] == tok) return true;
+        }
+        return false;
+    }
+};
+
 struct UniformPairF64 {
     double u0;
     double u1;
@@ -885,7 +898,7 @@ __global__ void speculative_accept_batch_kernel(
     uint32_t* __restrict__ out_counts,          // [B]
     int32_t* __restrict__ carry_src_out,        // [B]
     uint32_t* __restrict__ single_result_buf = nullptr, // optional B==1 [A, tok_0..tok_W] layout
-    uint32_t stop_eos_token = 0xFFFFFFFFu
+    StopTokenSet stop_eos = {}
 ) {
     const int s = blockIdx.x;
     const uint32_t qs = query_starts[s];
@@ -897,7 +910,7 @@ __global__ void speculative_accept_batch_kernel(
         uint32_t tok = row_tokens[qs + k];
         if (out_tokens) out_tokens[qs + k] = tok;
         if (single_result_buf && s == 0) single_result_buf[1u + k] = tok;
-        if (tok == stop_eos_token) {
+        if (stop_eos.contains(tok)) {
             break;
         }
         if (row_accepted[qs + k] != 0u) {

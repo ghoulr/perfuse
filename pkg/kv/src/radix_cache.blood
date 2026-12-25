@@ -133,6 +133,17 @@ pub fn parse_host_cache_tokens(raw: str) -> u64 fails { std.Malformed } {
     base * mult
 }
 
+/// Returns true iff `tokens` fits within the uint32 host KV page index limit for `block_size`.
+pub fn host_cache_tokens_valid(tokens: u64, block_size: u32) -> bool {
+    if tokens == 0u64 { return true }
+    if block_size == 0u32 { return false }
+    let bs = block_size.to_u64()
+    let q = tokens / bs
+    let r = tokens % bs
+    let pages = if r == 0u64 { q } else { q + 1u64 }
+    pages <= 0xFFFFFFFFu64
+}
+
 /// Converts a host token cache budget into page slots (overflow-safe ceil division).
 pub fn host_cache_pages_for_tokens(tokens: u64, block_size: u32) -> u32 {
     if tokens == 0u64 || block_size == 0u32 {
@@ -195,7 +206,11 @@ priv struct RadixNode {
 pub linear struct PrefixLease {
     priv nodes: Vec<u64>
     pub gpu_blocks: Vec<u32>
+    /// Exact logical page order (`0..num_pages-1`): `.Some(gpu_blk)` for GPU-resident pages,
+    /// `.None` for Host-resident pages whose logical indices are listed in `host_kv_page_indices`.
+    pub page_gpu_blocks: Vec<Option<u32>>
     pub host_kv_nodes: Vec<(u64, u32, u64)>
+    pub host_kv_page_indices: Vec<u64>
     pub matched_tokens: u64
     pub leaf_node: u64
     pub exact_end_hit: bool
@@ -326,6 +341,20 @@ pub fn RadixStateCache.pending_kv_offload_count(c: RadixStateCache) -> u64 {
 
 pub fn RadixStateCache.evictable_gpu_leaves(c: RadixStateCache) -> u64 {
     c.gpu_prob_leaves.len() + c.gpu_prot_leaves.len()
+}
+
+/// Fast-path GPU block availability check for speculative width planning.
+/// Returns at least `need` in O(1) whenever free blocks (or free + evictable GPU frontier leaves)
+/// already satisfy `need`, or when no evictable GPU leaves exist. Only traverses the Radix Tree
+/// when multi-level GPU chains may need recursive eviction to reach `need`.
+pub fn RadixStateCache.available_gpu_blocks_at_least(c: RadixStateCache, need: u64) -> u64 {
+    let free = c.free_gpu_blocks.len()
+    if free >= need { return free }
+    let leaves = c.evictable_gpu_leaves()
+    if leaves == 0u64 { return free }
+    let quick = free + leaves
+    if quick >= need { return quick }
+    c.available_gpu_blocks()
 }
 
 /// Returns total GPU blocks immediately free OR reclaimable via recursive Leaf-First eviction
@@ -909,7 +938,9 @@ pub fn RadixStateCache.match_prefix(
         return PrefixLease {
             nodes: [],
             gpu_blocks: [],
+            page_gpu_blocks: [],
             host_kv_nodes: [],
+            host_kv_page_indices: [],
             matched_tokens: 0u64,
             leaf_node: 0u64,
             exact_end_hit: false,
@@ -1006,7 +1037,9 @@ pub fn RadixStateCache.match_prefix(
         return PrefixLease {
             nodes: [],
             gpu_blocks: [],
+            page_gpu_blocks: [],
             host_kv_nodes: [],
+            host_kv_page_indices: [],
             matched_tokens: 0u64,
             leaf_node: 0u64,
             exact_end_hit: false,
@@ -1026,7 +1059,9 @@ pub fn RadixStateCache.match_prefix(
     }
 
     let gpu_blocks: Vec<u32> = []
+    let page_gpu_blocks: Vec<Option<u32>> = Vec.with_capacity(matched_nodes.len())
     let host_kv_nodes: Vec<(u64, u32, u64)> = []
+    let host_kv_page_indices: Vec<u64> = []
     let leaf_node = 0u64
     let matched_tokens = 0u64
     let cow_tail = false
@@ -1054,10 +1089,13 @@ pub fn RadixStateCache.match_prefix(
         if node.kv_residency == .Gpu {
             if node.gpu_block is .Some(b) {
                 gpu_blocks.push(b)
+                page_gpu_blocks.push(.Some(b))
             }
         } else {
             if node.host_slot is .Some(hs) {
                 host_kv_nodes.push((nid, hs, node.host_gen))
+                host_kv_page_indices.push(page_gpu_blocks.len())
+                page_gpu_blocks.push(.None)
             }
         }
         matched_tokens = node.token_end
@@ -1086,7 +1124,9 @@ pub fn RadixStateCache.match_prefix(
     PrefixLease {
         nodes: matched_nodes,
         gpu_blocks,
+        page_gpu_blocks,
         host_kv_nodes,
+        host_kv_page_indices,
         matched_tokens,
         leaf_node,
         exact_end_hit,

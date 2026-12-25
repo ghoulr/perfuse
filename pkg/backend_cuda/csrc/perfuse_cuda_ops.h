@@ -113,6 +113,7 @@ int32_t perfuse_cuda_configure_qwen4_mtp_policy(uint64_t handle, uint32_t ngram_
                                               uint32_t ngram_window, uint32_t vocab_blocks,
                                               uint32_t wide_suffix);
 int32_t perfuse_cuda_configure_kv_cache_dtype(uint64_t handle, uint32_t kv_cache_dtype);
+int32_t perfuse_cuda_configure_eos_tokens(uint64_t handle, const uint32_t* eos_ids_ptr, size_t eos_ids_len);
 int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionConfig* config);
 int32_t perfuse_cuda_supports_images(uint64_t handle);
 int32_t perfuse_cuda_can_encode_image(uint64_t handle);
@@ -557,6 +558,7 @@ void perfuse_cuda_kv_host_free(
     size_t expected_gens_len
 );
 
+void perfuse_cuda_preempt_seq(uint64_t handle, uint64_t seq_id);
 void perfuse_cuda_destroy(uint64_t handle);
 
 #ifdef __cplusplus

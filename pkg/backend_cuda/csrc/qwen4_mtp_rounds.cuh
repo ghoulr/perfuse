@@ -23,13 +23,13 @@ __global__ void mtp_verify_accept_kernel(
     uint32_t* __restrict__ result_buf,          // [W + 2]: [A, tok_0, ..., tok_W]
     int32_t* __restrict__ carry_src_out,        // [1]: A - 1
     int W,
-    uint32_t stop_eos_token = 0xFFFFFFFFu
+    StopTokenSet stop_eos = {}
 ) {
     int accepted_drafts = 0;
     for (int i = 0; i < W; ++i) {
         uint32_t t = target_tokens[i];
         result_buf[1 + i] = t;
-        if (t == stop_eos_token) {
+        if (stop_eos.contains(t)) {
             break;
         }
         if (t == draft_tokens[i]) {
@@ -265,14 +265,15 @@ struct RoundsEngine {
     DeviceBuf d_gdn_rec_ptrs;     // [num_gdn_layers] float*
     DeviceBuf d_gdn_conv_ptrs;    // [num_gdn_layers] fp16*
 
-    // Per-sequence committed KV length, suffix hint, and deterministic draft RNG step counter.
+    // Per-sequence committed KV length and suffix hint (indexed by active seq_slot).
     struct Progress {
         uint32_t length = 0;
         uint32_t anchor = 0;
         uint32_t period = 0;
-        uint64_t draft_rng_step = 0;
     };
     std::vector<Progress> progress;
+    // Keyed by seq_id (not seq_slot) so preemption can release compute state while preserving seeded draft RNG.
+    std::unordered_map<uint64_t, uint64_t> draft_rng_steps;
 
 #if CUDART_VERSION >= 12080
     // Token history uses the same physical slots as KV.
@@ -338,6 +339,10 @@ struct RoundsEngine {
             progress[slot] = {};
         }
         draft_head.invalidate_seq(slot);
+    }
+
+    void erase_seq_rng(uint64_t seq_id) {
+        draft_rng_steps.erase(seq_id);
     }
 
     ~RoundsEngine() {
@@ -663,10 +668,7 @@ struct RoundsEngine {
         for (size_t s = 0; s < num_seqs; ++s) {
             int slot = q4.find_seq_slot(seq_ids_ptr[s]);
             if (slot >= 0) {
-                const uint32_t q_len = query_starts_ptr[s + 1] - query_starts_ptr[s];
-                const bool reset = (context_lens_ptr[s] == q_len);
-                uint64_t draft_rng = reset ? 0ULL : progress[slot].draft_rng_step;
-                progress[slot] = {context_lens_ptr[s], 0, 0, draft_rng};
+                progress[slot] = {context_lens_ptr[s], 0, 0};
             }
         }
     }
@@ -812,8 +814,8 @@ struct RoundsEngine {
             }
             uint64_t draft_step = 0;
             if (sampling.seed != 0) {
-                draft_step = progress[seq_slot].draft_rng_step;
-                progress[seq_slot].draft_rng_step += drafts;
+                draft_step = draft_rng_steps[seq_id];
+                draft_rng_steps[seq_id] = draft_step + drafts;
             } else {
                 draft_step = unseeded_draft_step;
                 unseeded_draft_step += drafts;
@@ -964,7 +966,7 @@ struct RoundsEngine {
                         static_cast<int>(K), V);
                     check_cuda(cudaGetLastError(), "speculative_verify_row_kernel(single)");
 
-                    const uint32_t stop_eos = q4.has_ple ? q4.cfg.ple_eos_token_id : 0xFFFFFFFFu;
+                    const StopTokenSet stop_eos = st.effective_stop_eos(q4);
                     speculative_accept_batch_kernel<<<1, 1, 0, st.stream>>>(
                         d_single_row_tokens.as<uint32_t>(),
                         d_single_row_accepted.as<uint8_t>(),
@@ -978,7 +980,7 @@ struct RoundsEngine {
                     draft_head.launch_verify(st.logits_buf.template as<fp16>(), vc.meta.sampling,
                                              st.out_tokens_dev.template as<uint32_t>(), K, st.stream);
 
-                    const uint32_t stop_eos = q4.has_ple ? q4.cfg.ple_eos_token_id : 0xFFFFFFFFu;
+                    const StopTokenSet stop_eos = st.effective_stop_eos(q4);
                     mtp_verify_accept_kernel<<<1, 1, 0, st.stream>>>(
                         st.out_tokens_dev.template as<uint32_t>(),
                         mtp.d_draft_tokens.as<uint32_t>(),
@@ -1277,8 +1279,8 @@ struct RoundsEngine {
                     : st.random_seed;
                 if (info.raw_sampling.seed != 0) {
                     info.rng_step_base = st.sample_steps[info.seq_id];
-                    info.draft_rng_step_base = progress[info.seq_slot].draft_rng_step;
-                    progress[info.seq_slot].draft_rng_step += info.drafts;
+                    info.draft_rng_step_base = draft_rng_steps[info.seq_id];
+                    draft_rng_steps[info.seq_id] = info.draft_rng_step_base + info.drafts;
                 } else {
                     info.rng_step_base = st.unseeded_step;
                     st.unseeded_step += (info.drafts + 1);
@@ -1630,7 +1632,7 @@ struct RoundsEngine {
             static_cast<int>(total_rows), V);
         check_cuda(cudaGetLastError(), "speculative_verify_row_kernel(batch)");
 
-        const uint32_t stop_eos = q4.has_ple ? q4.cfg.ple_eos_token_id : 0xFFFFFFFFu;
+        const StopTokenSet stop_eos = st.effective_stop_eos(q4);
         speculative_accept_batch_kernel<<<static_cast<uint32_t>(B), 1, 0, st.stream>>>(
             ws.d_row_tokens.as<uint32_t>(),
             ws.d_row_accepted.as<uint8_t>(),
@@ -1824,8 +1826,7 @@ struct RoundsEngine {
                     }
                 }
                 if (static_cast<size_t>(m.seq_slot) < progress.size()) {
-                    uint64_t dr = progress[m.seq_slot].draft_rng_step;
-                    progress[m.seq_slot] = {m.kv_position + A, seq_toks[A - 1], period, dr};
+                    progress[m.seq_slot] = {m.kv_position + A, seq_toks[A - 1], period};
                 }
                 if (m.seeded_stochastic) {
                     st.sample_steps[m.seq_id] = m.rng_step_base + A;
@@ -1919,8 +1920,7 @@ struct RoundsEngine {
             }
             if (static_cast<size_t>(seq_slot) < progress.size()) {
                 if (wide_suffix) period = res[max_out + 1];
-                uint64_t dr = progress[seq_slot].draft_rng_step;
-                progress[seq_slot] = {start_pos + A, out_toks[A - 1], period, dr};
+                progress[seq_slot] = {start_pos + A, out_toks[A - 1], period};
             }
             if (seeded_stochastic) {
                 st.sample_steps[seq_id] = rng_step_base + A;
