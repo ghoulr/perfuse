@@ -54,15 +54,6 @@ __device__ __forceinline__ uint64_t block_reduce_sum_u64(uint64_t val) {
 
 // ============================================================================
 // Strata GPU-Assisted KV Page Transfer & CoW Block Copy Kernels
-//
-// GPU layout (compute-optimal): layer-first paged planes:
-//   plane[p].gpu_base + gpu_block_id * plane[p].page_bytes
-// Host Pinned L2 layout (I/O-optimal): page-first contiguous slabs:
-//   host_page_ptr + plane[p].host_offset (16-byte aligned)
-//
-// Planes with 16-byte aligned base AND 16-byte multiple page_bytes use coalesced
-// 128-bit (uint4) transactions; unaligned planes fall back to an alignment-safe
-// byte path with identical gather/scatter checksums regardless of block parity.
 // ============================================================================
 
 struct KvPlaneDesc {
@@ -76,7 +67,7 @@ struct KvPlaneDesc {
 struct PageTransferPair {
     uint32_t gpu_block;
     uint32_t host_slot;
-    uint8_t* host_dev_ptr; // cudaHostGetDevicePointer address of this host slot (16B aligned)
+    uint8_t* host_dev_ptr;
     uint64_t expected_hash;
 };
 
@@ -126,7 +117,6 @@ __global__ void strata_kv_transfer_kernel(
                     local_hash += hash_u4(data, plane_tag | static_cast<uint64_t>(v));
                 }
             } else {
-                // Alignment-safe fallback for non-16B-aligned planes (e.g., block_size=12).
                 for (uint32_t b = static_cast<uint32_t>(tid); b < nbytes; b += static_cast<uint32_t>(stride)) {
                     uint8_t byte_val;
                     if constexpr (ToHost) {
@@ -154,7 +144,6 @@ __global__ void strata_kv_transfer_kernel(
     }
 }
 
-// GPU-to-GPU all-plane block copy kernel for Exact-End CoW physical page cloning.
 __global__ void strata_kv_copy_blocks_kernel(
     const KvPlaneDesc* __restrict__ planes,
     int num_planes,
@@ -191,7 +180,6 @@ __global__ void strata_kv_copy_blocks_kernel(
     }
 }
 
-// Fast GPU buffer checksum kernel (~0.06 ms for 61.6 MiB on RTX 4090 HBM).
 __global__ void buffer_checksum_kernel(
     const uint8_t* __restrict__ ptr,
     size_t nbytes,
@@ -274,7 +262,6 @@ struct HostKvSlab {
         }
     }
 
-    // Non-throwing lazy allocation for DeepInfer write-back reliability.
     bool try_alloc(size_t nbytes) {
         reset();
         if (nbytes == 0) return true;
@@ -402,10 +389,58 @@ struct TransferStaging {
     }
 };
 
+// Ring-buffered descriptor slot for back-to-back async CoW `copy_blocks` calls (#1).
+struct CopyRingSlot {
+    BlockCopyPair* h_pairs = nullptr;
+    BlockCopyPair* d_pairs = nullptr;
+    cudaEvent_t h2d_done = nullptr;
+    size_t capacity = 0;
+    bool in_flight = false;
+
+    CopyRingSlot() = default;
+    ~CopyRingSlot() { destroy(); }
+    CopyRingSlot(const CopyRingSlot&) = delete;
+    CopyRingSlot& operator=(const CopyRingSlot&) = delete;
+
+    void destroy() {
+        if (in_flight && h2d_done) (void)cudaEventSynchronize(h2d_done);
+        in_flight = false;
+        if (h2d_done) { cudaEventDestroy(h2d_done); h2d_done = nullptr; }
+        if (h_pairs) { cudaFreeHost(h_pairs); h_pairs = nullptr; }
+        if (d_pairs) { cudaFree(d_pairs); d_pairs = nullptr; }
+        capacity = 0;
+    }
+
+    void ensure(size_t need) {
+        if (in_flight && h2d_done) {
+            if (cudaEventSynchronize(h2d_done) != cudaSuccess) {
+                throw std::runtime_error("failed to wait for prior copy_kv_blocks H2D");
+            }
+            in_flight = false;
+        }
+        if (!h2d_done && cudaEventCreateWithFlags(&h2d_done, cudaEventDisableTiming) != cudaSuccess) {
+            throw std::runtime_error("failed to create copy_kv_blocks event");
+        }
+        if (need <= capacity) return;
+        if (h_pairs) { cudaFreeHost(h_pairs); h_pairs = nullptr; }
+        if (d_pairs) { cudaFree(d_pairs); d_pairs = nullptr; }
+        capacity = 0;
+        const size_t cap = std::max<size_t>(need, 32);
+        if (cudaMallocHost(&h_pairs, cap * sizeof(BlockCopyPair)) != cudaSuccess ||
+            cudaMalloc(&d_pairs, cap * sizeof(BlockCopyPair)) != cudaSuccess) {
+            if (h_pairs) { cudaFreeHost(h_pairs); h_pairs = nullptr; }
+            if (d_pairs) { cudaFree(d_pairs); d_pairs = nullptr; }
+            throw std::runtime_error("failed to allocate copy_kv_blocks ring slot");
+        }
+        capacity = cap;
+    }
+};
+
 struct PendingKvTransfer {
     uint64_t op_id = 0;
     bool to_host = false;
     bool failed_early = false;
+    bool event_error = false;
     bool finalized = false;
     bool ok = false;
     bool has_staging = false;
@@ -418,6 +453,7 @@ struct PendingKvTransfer {
 class StrataKvPool {
 public:
     static constexpr uint32_t DEFAULT_MAX_SM_BLOCKS = 32u;
+    static constexpr size_t COPY_RING_SLOTS = 8;
 
     std::vector<KvPlaneDesc> planes;
     KvPlaneDesc* d_planes = nullptr;
@@ -441,10 +477,9 @@ public:
     std::unordered_map<uint64_t, PendingKvTransfer> pending_ops;
     std::vector<TransferStaging> free_stagings;
 
-    // Reusable staging buffer for GPU-to-GPU CoW block copies on compute_stream.
-    BlockCopyPair* h_copy_pairs = nullptr;
-    BlockCopyPair* d_copy_pairs = nullptr;
-    size_t copy_pairs_cap = 0;
+    // Multi-slot ring for back-to-back async CoW block copies without overwriting in-flight pinned buffers.
+    CopyRingSlot copy_ring[COPY_RING_SLOTS];
+    size_t copy_ring_cursor = 0;
 
     StrataKvPool() = default;
     ~StrataKvPool() { destroy(); }
@@ -457,10 +492,9 @@ public:
         free_stagings.clear();
         slabs.clear();
         slot_meta.clear();
+        for (size_t i = 0; i < COPY_RING_SLOTS; ++i) copy_ring[i].destroy();
+        copy_ring_cursor = 0;
         if (d_planes) { cudaFree(d_planes); d_planes = nullptr; }
-        if (h_copy_pairs) { cudaFreeHost(h_copy_pairs); h_copy_pairs = nullptr; }
-        if (d_copy_pairs) { cudaFree(d_copy_pairs); d_copy_pairs = nullptr; }
-        copy_pairs_cap = 0;
         if (compute_dep) { cudaEventDestroy(compute_dep); compute_dep = nullptr; }
         if (io_stream) { cudaStreamDestroy(io_stream); io_stream = nullptr; }
         allocated_pages = 0;
@@ -527,7 +561,7 @@ public:
         }
     }
 
-    // Configures Host Pinned L2 pool in token units (overflow-safe & strong exception safety).
+    // Configures Host Pinned L2 pool in token units (64-bit slab math + strong exception safety via swap).
     void configure_host_tokens(uint64_t host_kv_tokens) {
         if (host_kv_tokens == 0 || block_size == 0 || host_page_stride == 0) {
             if (io_stream) cudaStreamSynchronize(io_stream);
@@ -539,7 +573,6 @@ public:
             slot_meta.clear();
             return;
         }
-        // Validate BEFORE mutating any existing slabs or pending ops (strong exception safety).
         const uint64_t bs = static_cast<uint64_t>(block_size);
         const uint64_t pages64 = (host_kv_tokens / bs) + ((host_kv_tokens % bs) != 0 ? 1ULL : 0ULL);
         if (pages64 > 0xFFFFFFFFULL) {
@@ -550,16 +583,21 @@ public:
         const size_t raw_sp = std::max<size_t>(1, target_slab_bytes / host_page_stride);
         const size_t sp = std::max<size_t>(64, std::min<size_t>(512, raw_sp));
         const uint32_t new_slab_pages = static_cast<uint32_t>(std::min<size_t>(sp, new_cap));
-        const uint32_t num_slabs = (new_cap + new_slab_pages - 1u) / new_slab_pages;
+        // Compute num_slabs in 64-bit to prevent 32-bit wrap near UINT32_MAX (#9).
+        const uint64_t num_slabs64 = (pages64 + static_cast<uint64_t>(new_slab_pages) - 1ULL)
+                                   / static_cast<uint64_t>(new_slab_pages);
+
+        // Allocate new containers BEFORE touching existing state (strong exception safety).
+        std::vector<HostKvSlab> new_slabs(static_cast<size_t>(num_slabs64));
+        std::vector<HostSlotMeta> new_meta(static_cast<size_t>(new_cap));
 
         if (io_stream) cudaStreamSynchronize(io_stream);
         pending_ops.clear();
-        slabs.clear();
+        slabs.swap(new_slabs);
+        slot_meta.swap(new_meta);
         allocated_pages = 0;
         capacity_pages = new_cap;
         slab_pages = new_slab_pages;
-        slabs.resize(num_slabs);
-        slot_meta.assign(capacity_pages, HostSlotMeta{});
     }
 
     uint8_t* ensure_host_slot_ptr(uint32_t host_slot) {
@@ -594,20 +632,23 @@ public:
         return (host_slot < slot_meta.size()) && slot_meta[host_slot].valid;
     }
 
-    // Invalidates host slots and bumps their generation immediately so any in-flight older
-    // offload/load targeting these slots can never resurrect or read stale data.
-    void free_host_slots(const uint32_t* host_slots, size_t count) {
+    // Generation-checked host slot invalidation (#4). When `expected_gens != nullptr`,
+    // stale frees with mismatched generations are ignored so reused slots are never clobbered.
+    void free_host_slots(const uint32_t* host_slots, const uint64_t* expected_gens, size_t count) {
         for (size_t i = 0; i < count; ++i) {
-            if (host_slots[i] < slot_meta.size()) {
-                slot_meta[host_slots[i]].valid = false;
-                slot_meta[host_slots[i]].generation = next_generation++;
-                slot_meta[host_slots[i]].layout_hash = 0;
-                slot_meta[host_slots[i]].page_hash = 0;
+            const uint32_t hs = host_slots[i];
+            if (hs >= slot_meta.size()) continue;
+            if (expected_gens != nullptr && slot_meta[hs].generation != expected_gens[i]) {
+                continue;
             }
+            slot_meta[hs].valid = false;
+            slot_meta[hs].generation = next_generation++;
+            slot_meta[hs].layout_hash = 0;
+            slot_meta[hs].page_hash = 0;
         }
     }
 
-    // GPU-to-GPU all-plane block copy for Exact-End CoW physical page cloning.
+    // Ring-buffered async GPU-to-GPU all-plane CoW block copy (#1).
     void copy_blocks(
         cudaStream_t compute_stream,
         const uint32_t* src_blocks,
@@ -621,42 +662,39 @@ public:
                 throw std::runtime_error("copy_kv_blocks block index out of range");
             }
         }
-        if (count > copy_pairs_cap) {
-            if (compute_stream) cudaStreamSynchronize(compute_stream);
-            if (h_copy_pairs) { cudaFreeHost(h_copy_pairs); h_copy_pairs = nullptr; }
-            if (d_copy_pairs) { cudaFree(d_copy_pairs); d_copy_pairs = nullptr; }
-            copy_pairs_cap = 0;
-            const size_t cap = std::max<size_t>(count, 32);
-            if (cudaMallocHost(&h_copy_pairs, cap * sizeof(BlockCopyPair)) != cudaSuccess ||
-                cudaMalloc(&d_copy_pairs, cap * sizeof(BlockCopyPair)) != cudaSuccess) {
-                if (h_copy_pairs) { cudaFreeHost(h_copy_pairs); h_copy_pairs = nullptr; }
-                if (d_copy_pairs) { cudaFree(d_copy_pairs); d_copy_pairs = nullptr; }
-                throw std::runtime_error("failed to allocate staging for copy_kv_blocks");
-            }
-            copy_pairs_cap = cap;
-        }
+        CopyRingSlot& slot = copy_ring[copy_ring_cursor];
+        copy_ring_cursor = (copy_ring_cursor + 1) % COPY_RING_SLOTS;
+        slot.ensure(count);
+
         for (size_t i = 0; i < count; ++i) {
-            h_copy_pairs[i] = BlockCopyPair{src_blocks[i], dst_blocks[i]};
+            slot.h_pairs[i] = BlockCopyPair{src_blocks[i], dst_blocks[i]};
         }
         const size_t bytes = count * sizeof(BlockCopyPair);
-        if (cudaMemcpyAsync(d_copy_pairs, h_copy_pairs, bytes, cudaMemcpyHostToDevice, compute_stream) != cudaSuccess) {
+        if (cudaMemcpyAsync(slot.d_pairs, slot.h_pairs, bytes, cudaMemcpyHostToDevice, compute_stream) != cudaSuccess) {
             throw std::runtime_error("failed to upload copy_kv_blocks descriptors");
         }
+        if (cudaEventRecord(slot.h2d_done, compute_stream) != cudaSuccess) {
+            (void)cudaStreamSynchronize(compute_stream);
+            throw std::runtime_error("failed to record copy_kv_blocks H2D event");
+        }
+        slot.in_flight = true;
+
         const uint32_t grid = static_cast<uint32_t>(std::min<size_t>(max_sm_blocks, count));
         strata_kv_copy_blocks_kernel<<<grid, 256, 0, compute_stream>>>(
-            d_planes, static_cast<int>(planes.size()), d_copy_pairs, static_cast<int>(count));
+            d_planes, static_cast<int>(planes.size()), slot.d_pairs, static_cast<int>(count));
         if (cudaGetLastError() != cudaSuccess) {
             throw std::runtime_error("strata_kv_copy_blocks_kernel launch failed");
         }
     }
 
-    // Async non-blocking L1 -> L2 Write-Back (DeepInfer: slab alloc failure marks op failed_early
-    // without throwing or disturbing compute_stream).
+    // Async non-blocking L1 -> L2 Write-Back. Writes each slot's newly stamped generation
+    // into `out_generations` (when non-null) so callers pass exact generations to load/free.
     uint64_t offload_async(
         cudaStream_t compute_stream,
         const uint32_t* gpu_blocks,
         const uint32_t* host_slots,
-        size_t count
+        size_t count,
+        uint64_t* out_generations = nullptr
     ) {
         if (count == 0) throw std::runtime_error("offload_kv_pages_async requires count > 0");
         if (planes.empty() || capacity_pages == 0) {
@@ -691,7 +729,6 @@ public:
         for (size_t i = 0; i < count; ++i) {
             uint8_t* host_dev = ensure_host_slot_ptr(host_slots[i]);
             if (!host_dev) {
-                // Nothing has been enqueued on io_stream yet; safe to recycle staging.
                 free_stagings.push_back(std::move(op.staging));
                 op.has_staging = false;
                 op.failed_early = true;
@@ -703,7 +740,7 @@ public:
             }
             const uint64_t gen = next_generation++;
             op.expected_generations[i] = gen;
-            // Stamp new generation immediately and invalidate prior data until D2H completes.
+            if (out_generations) out_generations[i] = gen;
             slot_meta[host_slots[i]] = HostSlotMeta{false, gen, 0ULL, 0ULL};
             op.staging.h_pairs[i] = PageTransferPair{gpu_blocks[i], host_slots[i], host_dev, 0ULL};
         }
@@ -711,12 +748,15 @@ public:
         const size_t pair_bytes = count * sizeof(PageTransferPair);
         const size_t hash_bytes = count * sizeof(uint64_t);
         bool enqueued = false;
+        bool launch_ok = true;
         if (compute_stream) {
-            cudaEventRecord(compute_dep, compute_stream);
-            cudaStreamWaitEvent(io_stream, compute_dep, 0);
+            launch_ok = (cudaEventRecord(compute_dep, compute_stream) == cudaSuccess)
+                     && (cudaStreamWaitEvent(io_stream, compute_dep, 0) == cudaSuccess);
         }
-        bool launch_ok = (cudaMemcpyAsync(op.staging.d_pairs, op.staging.h_pairs, pair_bytes,
-                                          cudaMemcpyHostToDevice, io_stream) == cudaSuccess);
+        if (launch_ok) {
+            launch_ok = (cudaMemcpyAsync(op.staging.d_pairs, op.staging.h_pairs, pair_bytes,
+                                         cudaMemcpyHostToDevice, io_stream) == cudaSuccess);
+        }
         if (launch_ok) {
             enqueued = true;
             const uint32_t grid = static_cast<uint32_t>(std::min<size_t>(max_sm_blocks, count));
@@ -744,16 +784,17 @@ public:
         return id;
     }
 
-    // Async L2 -> L1 Load with strict generation + layout_hash + 64-bit checksum verification.
-    // Waits for prior compute_stream work on destination GPU blocks before writing, and does
-    // NOT expose unverified pages to compute_stream before host sync_transfer verification.
+    // Async L2 -> L1 Load with caller-supplied `expected_gens` (never reads current slot generation
+    // blindly), layout_hash, and 64-bit checksum verification (#4, #8).
     uint64_t load_async(
         cudaStream_t compute_stream,
         const uint32_t* host_slots,
+        const uint64_t* expected_gens,
         const uint32_t* gpu_blocks,
         size_t count
     ) {
         if (count == 0) throw std::runtime_error("load_kv_pages_async requires count > 0");
+        if (!expected_gens) throw std::runtime_error("load_kv_pages_async requires expected_gens");
         if (planes.empty() || capacity_pages == 0) {
             throw std::runtime_error("Strata Host L2 KV pool is not configured");
         }
@@ -768,11 +809,12 @@ public:
         op.to_host = false;
         op.count = count;
         op.host_slots.assign(host_slots, host_slots + count);
-        op.expected_generations.resize(count);
+        op.expected_generations.assign(expected_gens, expected_gens + count);
 
         for (size_t i = 0; i < count; ++i) {
             const HostSlotMeta& m = slot_meta[host_slots[i]];
-            if (!m.valid || m.layout_hash != layout_hash || !host_slot_cpu_ptr(host_slots[i])) {
+            if (!m.valid || m.generation != expected_gens[i] ||
+                m.layout_hash != layout_hash || !host_slot_cpu_ptr(host_slots[i])) {
                 op.failed_early = true;
                 op.finalized = true;
                 op.ok = false;
@@ -780,7 +822,6 @@ public:
                 pending_ops.emplace(id, std::move(op));
                 return id;
             }
-            op.expected_generations[i] = m.generation;
         }
 
         TransferStaging st = acquire_staging();
@@ -804,10 +845,12 @@ public:
         const size_t hash_bytes = count * sizeof(uint64_t);
         bool enqueued = false;
 
-        // Wait for any prior compute_stream reads from the destination GPU blocks before overwriting.
         if (compute_stream) {
-            cudaEventRecord(compute_dep, compute_stream);
-            cudaStreamWaitEvent(io_stream, compute_dep, 0);
+            if (cudaEventRecord(compute_dep, compute_stream) != cudaSuccess ||
+                cudaStreamWaitEvent(io_stream, compute_dep, 0) != cudaSuccess) {
+                retire_staging_after_error(op.staging, false);
+                throw std::runtime_error("failed to order KV load after compute_stream");
+            }
         }
 
         if (cudaMemsetAsync(op.staging.d_mismatch, 0, sizeof(uint32_t), io_stream) != cudaSuccess) {
@@ -845,11 +888,14 @@ public:
         auto it = pending_ops.find(op_id);
         if (it == pending_ops.end()) throw std::runtime_error("unknown KV transfer op_id");
         PendingKvTransfer& op = it->second;
+        if (op.event_error) return 2;
         if (op.finalized) return op.ok ? 1 : 2;
         cudaError_t rc = cudaEventQuery(op.staging.done_event);
         if (rc == cudaErrorNotReady) return 0;
         if (rc != cudaSuccess) {
-            op.finalized = true;
+            (void)cudaGetLastError();
+            // Mark event_error WITHOUT marking finalized so sync_transfer still synchronizes io_stream (#8)!
+            op.event_error = true;
             op.ok = false;
             return 2;
         }
@@ -857,14 +903,15 @@ public:
         return op.ok ? 1 : 2;
     }
 
-    // Waits for transfer completion, verifies generation & integrity, commits metadata,
-    // and removes op_id. Destination GPU pages are safe for compute_stream only once this
-    // returns true.
     bool sync_transfer(uint64_t op_id) {
         auto it = pending_ops.find(op_id);
         if (it == pending_ops.end()) throw std::runtime_error("unknown KV transfer op_id");
         PendingKvTransfer op = std::move(it->second);
         pending_ops.erase(it);
+        if (op.event_error) {
+            if (op.has_staging) retire_staging_after_error(op.staging, true);
+            return false;
+        }
         if (!op.finalized && op.has_staging) {
             cudaError_t rc = cudaEventSynchronize(op.staging.done_event);
             if (rc != cudaSuccess) {
@@ -896,7 +943,6 @@ private:
             free_stagings.push_back(std::move(st));
             return;
         }
-        // Never recycle an in-flight staging buffer without synchronizing io_stream first.
         if (io_stream && cudaStreamSynchronize(io_stream) == cudaSuccess) {
             free_stagings.push_back(std::move(st));
         } else {
@@ -923,7 +969,6 @@ private:
                         op.staging.h_hashes[i]
                     };
                 } else {
-                    // Slot was freed or overwritten by a newer offload while in flight: never resurrect!
                     all_current = false;
                 }
             }

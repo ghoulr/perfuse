@@ -432,6 +432,8 @@ int32_t perfuse_cuda_kv_offload_async(
     size_t gpu_blocks_len,
     const uint32_t* host_slots_ptr,
     size_t host_slots_len,
+    uint64_t* out_gens_ptr,
+    size_t out_gens_len,
     uint64_t* out_op_id
 );
 
@@ -439,6 +441,8 @@ int32_t perfuse_cuda_kv_load_async(
     uint64_t handle,
     const uint32_t* host_slots_ptr,
     size_t host_slots_len,
+    const uint64_t* expected_gens_ptr,
+    size_t expected_gens_len,
     const uint32_t* gpu_blocks_ptr,
     size_t gpu_blocks_len,
     uint64_t* out_op_id
@@ -448,7 +452,13 @@ int32_t perfuse_cuda_kv_load_async(
 int32_t perfuse_cuda_kv_transfer_poll(uint64_t handle, uint64_t op_id);
 /* Returns 1 = verified ok, 0 = failed/corrupt, -1 = error. Consumes op_id. */
 int32_t perfuse_cuda_kv_transfer_sync(uint64_t handle, uint64_t op_id);
-void perfuse_cuda_kv_host_free(uint64_t handle, const uint32_t* host_slots_ptr, size_t host_slots_len);
+void perfuse_cuda_kv_host_free(
+    uint64_t handle,
+    const uint32_t* host_slots_ptr,
+    size_t host_slots_len,
+    const uint64_t* expected_gens_ptr,
+    size_t expected_gens_len
+);
 
 void perfuse_cuda_destroy(uint64_t handle);
 

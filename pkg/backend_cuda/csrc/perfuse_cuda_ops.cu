@@ -1993,6 +1993,7 @@ struct Qwen3CudaState {
     state_io::CheckpointPool ckpt_pool;
     std::unordered_map<uint64_t, uint32_t> qwen4_committed_len;
     uint64_t last_mtp_round_seq_id = 0;
+    bool has_pending_mtp_round_seq = false;
 
     // Persistent activation & metadata scratchpads.
     DeviceBuf hidden_buf;
@@ -4786,7 +4787,9 @@ void perfuse_cuda_release_seq(uint64_t handle, uint64_t seq_id) {
         }
         if (state->qwen4_mtp) state->qwen4_mtp->invalidate_seq(state->qwen4->find_seq_slot(seq_id));
         state->qwen4_committed_len.erase(seq_id);
-        if (state->last_mtp_round_seq_id == seq_id) state->last_mtp_round_seq_id = 0;
+        if (state->has_pending_mtp_round_seq && state->last_mtp_round_seq_id == seq_id) {
+            state->has_pending_mtp_round_seq = false;
+        }
         state->qwen4->release_seq(seq_id);
     }
 }
@@ -4900,6 +4903,7 @@ int32_t perfuse_cuda_submit_mtp_round(
             seq_id, anchor, position, blocks, blocks_len, drafts,
             mutated_gpu, mutated_seq_slot);
         state->last_mtp_round_seq_id = seq_id;
+        state->has_pending_mtp_round_seq = true;
         return 0;
     } catch (const std::exception& e) {
         if (mutated_gpu) {
@@ -4953,13 +4957,13 @@ int32_t perfuse_cuda_collect_mtp_round_info(
             throw std::runtime_error("Qwen4 MTP rounds mode is not enabled and finalized");
         }
         state->qwen4_mtp_rounds->collect_round(*state->qwen4, *state->qwen4_mtp, slot, tokens, tokens_len, count, suffix_ready);
-        if (state->last_mtp_round_seq_id != 0) {
+        if (state->has_pending_mtp_round_seq) {
             const int seq_slot = state->qwen4->find_seq_slot(state->last_mtp_round_seq_id);
             if (seq_slot >= 0 && static_cast<size_t>(seq_slot) < state->qwen4_mtp_rounds->progress.size()) {
                 state->qwen4_committed_len[state->last_mtp_round_seq_id] =
                     state->qwen4_mtp_rounds->progress[seq_slot].length;
             }
-            state->last_mtp_round_seq_id = 0;
+            state->has_pending_mtp_round_seq = false;
         }
         return 0;
     } catch (const std::exception& e) {
@@ -5178,6 +5182,8 @@ int32_t perfuse_cuda_kv_offload_async(
     size_t gpu_blocks_len,
     const uint32_t* host_slots_ptr,
     size_t host_slots_len,
+    uint64_t* out_gens_ptr,
+    size_t out_gens_len,
     uint64_t* out_op_id
 ) {
     clear_error();
@@ -5186,9 +5192,15 @@ int32_t perfuse_cuda_kv_offload_async(
         set_error("kv_offload_async gpu_blocks/host_slots length mismatch");
         return -1;
     }
+    if (out_gens_len != 0 && (!out_gens_ptr || out_gens_len != host_slots_len)) {
+        set_error("kv_offload_async out_gens length mismatch");
+        return -1;
+    }
     try {
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-        *out_op_id = state->kv_pool.offload_async(state->stream, gpu_blocks_ptr, host_slots_ptr, gpu_blocks_len);
+        *out_op_id = state->kv_pool.offload_async(
+            state->stream, gpu_blocks_ptr, host_slots_ptr, gpu_blocks_len,
+            out_gens_len ? out_gens_ptr : nullptr);
         return 0;
     } catch (const std::exception& e) {
         set_error(e.what());
@@ -5200,19 +5212,23 @@ int32_t perfuse_cuda_kv_load_async(
     uint64_t handle,
     const uint32_t* host_slots_ptr,
     size_t host_slots_len,
+    const uint64_t* expected_gens_ptr,
+    size_t expected_gens_len,
     const uint32_t* gpu_blocks_ptr,
     size_t gpu_blocks_len,
     uint64_t* out_op_id
 ) {
     clear_error();
     if (!handle || !out_op_id) { set_error("invalid model handle or out_op_id"); return -1; }
-    if (!gpu_blocks_ptr || !host_slots_ptr || gpu_blocks_len != host_slots_len) {
-        set_error("kv_load_async host_slots/gpu_blocks length mismatch");
+    if (!gpu_blocks_ptr || !host_slots_ptr || !expected_gens_ptr ||
+        gpu_blocks_len != host_slots_len || expected_gens_len != host_slots_len) {
+        set_error("kv_load_async host_slots/expected_gens/gpu_blocks length mismatch");
         return -1;
     }
     try {
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-        *out_op_id = state->kv_pool.load_async(state->stream, host_slots_ptr, gpu_blocks_ptr, host_slots_len);
+        *out_op_id = state->kv_pool.load_async(
+            state->stream, host_slots_ptr, expected_gens_ptr, gpu_blocks_ptr, host_slots_len);
         return 0;
     } catch (const std::exception& e) {
         set_error(e.what());
@@ -5244,10 +5260,17 @@ int32_t perfuse_cuda_kv_transfer_sync(uint64_t handle, uint64_t op_id) {
     }
 }
 
-void perfuse_cuda_kv_host_free(uint64_t handle, const uint32_t* host_slots_ptr, size_t host_slots_len) {
+void perfuse_cuda_kv_host_free(
+    uint64_t handle,
+    const uint32_t* host_slots_ptr,
+    size_t host_slots_len,
+    const uint64_t* expected_gens_ptr,
+    size_t expected_gens_len
+) {
     if (!handle || !host_slots_ptr || host_slots_len == 0) return;
     auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-    state->kv_pool.free_host_slots(host_slots_ptr, host_slots_len);
+    const uint64_t* gens = (expected_gens_ptr && expected_gens_len == host_slots_len) ? expected_gens_ptr : nullptr;
+    state->kv_pool.free_host_slots(host_slots_ptr, gens, host_slots_len);
 }
 
 void perfuse_cuda_destroy(uint64_t handle) {

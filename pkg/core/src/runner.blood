@@ -221,12 +221,14 @@ pub service ModelRunner {
         _handle: u64,
         _gpu_blocks: [u32],
         _host_slots: [u32],
+        mut _out_gens: [u64],
     ) -> u64 fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "Strata KV transfer requires the CUDA backend" }
     }
     fn load_kv_pages_async(
         _handle: u64,
         _host_slots: [u32],
+        _expected_gens: [u64],
         _gpu_blocks: [u32],
     ) -> u64 fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "Strata KV transfer requires the CUDA backend" }
@@ -237,7 +239,7 @@ pub service ModelRunner {
     fn sync_kv_transfer(_handle: u64, _op_id: u64) -> bool fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "Strata KV transfer requires the CUDA backend" }
     }
-    fn free_host_kv_slots(_handle: u64, _host_slots: [u32]) {}
+    fn free_host_kv_slots(_handle: u64, _host_slots: [u32], _expected_gens: [u64]) {}
     fn release_seq(handle: u64, seq_id: u64)
     fn destroy_model(handle: u64)
 }
@@ -504,17 +506,19 @@ pub fn LoadedModel.offload_kv_pages_async(
     m: LoadedModel,
     gpu_blocks: [u32],
     host_slots: [u32],
+    mut out_gens: [u64],
 ) -> KvTransferTicket needs { ModelRunner } fails { EngineError } {
-    let op_id = ModelRunner.offload_kv_pages_async(m.handle, gpu_blocks, host_slots)?
+    let op_id = ModelRunner.offload_kv_pages_async(m.handle, gpu_blocks, host_slots, mut out_gens)?
     KvTransferTicket { owner: m.handle, op_id }
 }
 
 pub fn LoadedModel.load_kv_pages_async(
     m: LoadedModel,
     host_slots: [u32],
+    expected_gens: [u64],
     gpu_blocks: [u32],
 ) -> KvTransferTicket needs { ModelRunner } fails { EngineError } {
-    let op_id = ModelRunner.load_kv_pages_async(m.handle, host_slots, gpu_blocks)?
+    let op_id = ModelRunner.load_kv_pages_async(m.handle, host_slots, expected_gens, gpu_blocks)?
     KvTransferTicket { owner: m.handle, op_id }
 }
 
@@ -535,8 +539,12 @@ pub fn LoadedModel.sync_kv_transfer(
     ModelRunner.sync_kv_transfer(m.handle, op_id)?
 }
 
-pub fn LoadedModel.free_host_kv_slots(m: LoadedModel, host_slots: [u32]) needs { ModelRunner } {
-    ModelRunner.free_host_kv_slots(m.handle, host_slots)
+pub fn LoadedModel.free_host_kv_slots(
+    m: LoadedModel,
+    host_slots: [u32],
+    expected_gens: [u64],
+) needs { ModelRunner } {
+    ModelRunner.free_host_kv_slots(m.handle, host_slots, expected_gens)
 }
 
 pub struct GenerateResult {

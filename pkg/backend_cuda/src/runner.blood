@@ -138,17 +138,19 @@ shareable extern service CudaFfi {
         handle: u64,
         gpu_blocks: [u32],
         host_slots: [u32],
+        mut out_gens: [u64],
         mut out_op_id: u64,
     ) -> i32 = "perfuse_cuda_kv_offload_async"
     fn kv_load_async(
         handle: u64,
         host_slots: [u32],
+        expected_gens: [u64],
         gpu_blocks: [u32],
         mut out_op_id: u64,
     ) -> i32 = "perfuse_cuda_kv_load_async"
     fn kv_transfer_poll(handle: u64, op_id: u64) -> i32 = "perfuse_cuda_kv_transfer_poll"
     fn kv_transfer_sync(handle: u64, op_id: u64) -> i32 = "perfuse_cuda_kv_transfer_sync"
-    fn kv_host_free(handle: u64, host_slots: [u32]) = "perfuse_cuda_kv_host_free"
+    fn kv_host_free(handle: u64, host_slots: [u32], expected_gens: [u64]) = "perfuse_cuda_kv_host_free"
     fn release_seq(handle: u64, seq_id: u64) = "perfuse_cuda_release_seq"
     fn destroy(handle: u64) = "perfuse_cuda_destroy"
 }
@@ -500,9 +502,10 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
         handle: u64,
         gpu_blocks: [u32],
         host_slots: [u32],
+        mut out_gens: [u64],
     ) -> u64 fails { core.EngineError } {
         let op_id = 0u64
-        if CudaFfi.kv_offload_async(handle, gpu_blocks, host_slots, mut op_id) != 0i32 {
+        if CudaFfi.kv_offload_async(handle, gpu_blocks, host_slots, mut out_gens, mut op_id) != 0i32 {
             fail core.EngineError.Backend { msg: fetch_last_error() }
         }
         op_id
@@ -511,10 +514,11 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
     fn load_kv_pages_async(
         handle: u64,
         host_slots: [u32],
+        expected_gens: [u64],
         gpu_blocks: [u32],
     ) -> u64 fails { core.EngineError } {
         let op_id = 0u64
-        if CudaFfi.kv_load_async(handle, host_slots, gpu_blocks, mut op_id) != 0i32 {
+        if CudaFfi.kv_load_async(handle, host_slots, expected_gens, gpu_blocks, mut op_id) != 0i32 {
             fail core.EngineError.Backend { msg: fetch_last_error() }
         }
         op_id
@@ -536,8 +540,8 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
         rc != 0i32
     }
 
-    fn free_host_kv_slots(handle: u64, host_slots: [u32]) {
-        CudaFfi.kv_host_free(handle, host_slots)
+    fn free_host_kv_slots(handle: u64, host_slots: [u32], expected_gens: [u64]) {
+        CudaFfi.kv_host_free(handle, host_slots, expected_gens)
     }
 
     fn destroy_model(handle: u64) {

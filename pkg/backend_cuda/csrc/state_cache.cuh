@@ -508,6 +508,14 @@ private:
     }
 
     void fail_entry(CheckpointEntry& e) {
+        // Always synchronize streams that may still be accessing gpu_buf or host_buf before release (#8).
+        if (io_stream && (e.state == CheckpointEntry::State::Offloading ||
+                          e.state == CheckpointEntry::State::Loading)) {
+            (void)cudaStreamSynchronize(io_stream);
+        }
+        if (e.save_done && !e.checksum_valid) {
+            (void)cudaEventSynchronize(e.save_done);
+        }
         if (e.has_last_use && e.last_use_done) {
             (void)cudaEventSynchronize(e.last_use_done);
             e.has_last_use = false;
