@@ -612,6 +612,49 @@ void finish_splitk(const float* __restrict__ partial, const fp16* __restrict__ s
     finish_column_group(v, w, dst + size_t(r) * stride + out_col, lane, residual);
 }
 
+// Match the generic product's split boundaries (16, 64 or 128 inputs).
+// Eight warps share the input Hadamard and emit a contiguous 128-column group.
+template<int Tiles, bool Single>
+__global__ void project_mul1_4bit(const fp16* __restrict__ x, const fp16* __restrict__ suh,
+                                  const uint32_t* __restrict__ trellis, float* __restrict__ partial,
+                                  int rows, int inputs) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int first = blockIdx.z * Tiles;
+    const int k128 = (first >> 3) * 128;
+    const int active = Single ? 1 : rows;
+    uint32_t words[Tiles];
+    #pragma unroll
+    for (int j = 0; j < Tiles; ++j) {
+        size_t tile = (size_t(first + j) * gridDim.x + blockIdx.x) * 8 + warp;
+        words[j] = __ldg(trellis + tile * 32 + lane);
+    }
+    alignas(16) __shared__ fp16 sx[Single ? 1 : 8][128];
+    if (warp < active) {
+        transform_to_smem(x + size_t(warp) * inputs + k128, suh + k128, sx[warp], lane);
+    }
+    __syncthreads();
+
+    const int row = lane >> 2;
+    const int col = (lane & 3) * 2;
+    const fp16* data = sx[min(row, active - 1)] + (first & 7) * 16 + col;
+    float lo[4] = {}, hi[4] = {};
+    #pragma unroll
+    for (int j = 0; j < Tiles; ++j) {
+        const auto* p = reinterpret_cast<const uint32_t*>(data + j * 16);
+        uint32_t a[4] = {p[0], p[0], p[4], p[4]}, b[4];
+        decode_mul1_4bit(words[j], lane, b);
+        mma_m16n8k16<fp16>(lo, a, b[0], b[1]);
+        mma_m16n8k16<fp16>(hi, a, b[2], b[3]);
+    }
+    if (row < active) {
+        const size_t group = size_t(blockIdx.x) * active + row;
+        float* out = partial + (group * gridDim.z + blockIdx.z) * 128 + warp * 16 + col;
+        *reinterpret_cast<float2*>(out) = make_float2(lo[0], lo[1]);
+        *reinterpret_cast<float2*>(out + 8) = make_float2(hi[0], hi[1]);
+    }
+}
+
 // Transform and project 1..8 rows of a single-part 5/6-bit mul1 matrix.
 // KBlocks counts 128-element input groups per split (0 for dynamic bounds).
 // Unless PartialOnly, the last CTA per output group also runs the reduction.
@@ -853,9 +896,24 @@ void project(cudaStream_t stream, const Matrix& m, int total, int inputs, int st
              Output* y, const Workspace& scratch, bool residual, const Matrix* gate = nullptr) {
     fp16* transformed = scratch.input.as<fp16>();
     float* partial = scratch.partial.as<float>();
-    if (!gate && m.parts() == 1 && m.codebook == 2 && (m.rate2 == 10 || m.rate2 == 12) &&
-        total > 0 && total <= 8 && inputs > 0 && m.outputs > 0 &&
-        (inputs & 127) == 0 && (m.outputs & 127) == 0) {
+    const bool mul1 = !gate && m.parts() == 1 && m.codebook == 2 &&
+        inputs > 0 && m.outputs > 0 && (inputs & 127) == 0 && (m.outputs & 127) == 0;
+    if (mul1 && total > 0 && total <= 8 && m.rate2 == 8) {
+        const int sp = splits(total, inputs, m.outputs);
+        if (sp == 16 || sp == 32) {
+            auto launch = [&](auto kernel) {
+                const int groups = m.outputs >> 7;
+                kernel<<<dim3(groups, 1, sp), 256, 0, stream>>>(
+                    x, m.suh.as<fp16>(), m.trellis.as<uint32_t>(), partial, total, inputs);
+                auto reduce = sp == 16 ? finish_splitk<16, Output> : finish_splitk<32, Output>;
+                reduce<<<dim3(groups, total), 32, 0, stream>>>(partial, m.svh.as<fp16>(), y, stride, residual);
+            };
+            if (inputs == 128 * sp) return launch(total == 1 ? project_mul1_4bit<8, true> : project_mul1_4bit<8, false>);
+            if (inputs == 64 * sp) return launch(total == 1 ? project_mul1_4bit<4, true> : project_mul1_4bit<4, false>);
+            if (inputs == 16 * sp) return launch(total == 1 ? project_mul1_4bit<1, true> : project_mul1_4bit<1, false>);
+        }
+    }
+    if (mul1 && total > 0 && total <= 8 && (m.rate2 == 10 || m.rate2 == 12)) {
         if (total == 1) {
             dispatch_small_rows<true>(stream, m, 1, inputs, stride, x, y, scratch, residual);
         } else {
@@ -863,9 +921,7 @@ void project(cudaStream_t stream, const Matrix& m, int total, int inputs, int st
         }
         return;
     }
-    if (!gate && m.parts() == 1 && m.codebook == 2 && m.rate2 == 10 &&
-        total > 32 && inputs > 0 && m.outputs > 0 &&
-        (inputs & 127) == 0 && (m.outputs & 127) == 0) {
+    if (mul1 && total > 32 && m.rate2 == 10) {
         prefill::project_prefill_10_2(stream, m, total, inputs, stride, x, y, transformed, partial, residual);
         return;
     }
