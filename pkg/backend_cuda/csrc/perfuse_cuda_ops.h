@@ -323,6 +323,67 @@ int32_t perfuse_cuda_collect_mtp_round_info(
 );
 
 /*
+ * Multi-layer target hidden state export hook (e.g. for DFlash2 parallel block drafters).
+ * Bit i of layer_mask exports post-layer-i pre-collapse stream states [T, HC * H] fp16.
+ * When layer_mask == 0 (default), incurs zero extra VRAM and zero extra kernel launches.
+ */
+int32_t perfuse_cuda_configure_qwen4_hidden_export(uint64_t handle, uint64_t layer_mask);
+int32_t perfuse_cuda_qwen4_copy_exported_hidden(
+    uint64_t handle,
+    uint32_t layer_idx,
+    uint16_t* dst,
+    size_t dst_elems,
+    uint32_t* out_rows
+);
+
+/*
+ * General speculative decoding round API (B >= 1 sequences, greedy T <= 0 and GPU-resident
+ * lossless rejection sampling T > 0, post-vision pure-text decode via explicit rope_position,
+ * and caller-supplied parallel block proposals for DFlash2).
+ *
+ * When num_seqs == 1 and proposer_kind == PERFUSE_CUDA_SPEC_PROPOSER_AUTO, automatically uses
+ * the pure CUDA Graph fast path.
+ */
+#define PERFUSE_CUDA_SPEC_PROPOSER_AUTO  0u
+#define PERFUSE_CUDA_SPEC_PROPOSER_MTP   1u
+#define PERFUSE_CUDA_SPEC_PROPOSER_BLOCK 2u
+
+typedef struct PerfuseCudaSpecSeq {
+    uint64_t seq_id;
+    uint32_t anchor;
+    uint32_t kv_position;
+    uint32_t rope_position;
+    uint32_t drafts;
+    uint32_t proposer_kind;
+    uint32_t block_offset;
+    uint32_t block_count;
+    uint32_t proposal_offset;
+    PerfuseCudaSamplingParams sampling;
+} PerfuseCudaSpecSeq;
+
+int32_t perfuse_cuda_submit_speculative_round(
+    uint64_t handle,
+    const PerfuseCudaSpecSeq* seqs,
+    size_t num_seqs,
+    const int32_t* block_tables,
+    size_t block_tables_len,
+    const uint32_t* external_draft_tokens,
+    size_t external_draft_tokens_len,
+    uint32_t* out_slot
+);
+
+int32_t perfuse_cuda_collect_speculative_round(
+    uint64_t handle,
+    uint32_t slot,
+    uint32_t* out_tokens,
+    size_t out_tokens_len,
+    uint32_t* out_counts,
+    size_t out_counts_len,
+    uint32_t* out_suffix_ready,
+    size_t out_suffix_ready_len
+);
+
+/*
  * Single reusable Qwen4 text prefix snapshot API (for Solo single-stream text reuse).
  *
  * - save_prefix_snapshot copies the active text sequence's non-paged recurrent state

@@ -65,6 +65,59 @@ pub linear struct StepTicket {
     priv slot: u32
     pub num_samples: u32
     pub is_mtp_round: bool = false
+    pub is_spec_round: bool = false
+    pub num_seqs: u32 = 1u32
+}
+
+pub const MAX_SPEC_DRAFTS: u32 = 32u32
+
+@derive(Copy, Eq, Show)
+pub enum SpecProposerKind {
+    Auto
+    Mtp
+    Block
+}
+
+pub fn SpecProposerKind.code(k: SpecProposerKind) -> u32 {
+    match k {
+        .Auto => 0u32
+        .Mtp => 1u32
+        .Block => 2u32
+    }
+}
+
+@repr(C) @derive(Copy)
+pub struct SpecSeq {
+    pub seq_id: u64
+    pub anchor: u32
+    pub kv_position: u32
+    pub rope_position: u32
+    pub drafts: u32
+    pub proposer_kind: u32 = 0u32
+    pub block_offset: u32 = 0u32
+    pub block_count: u32 = 0u32
+    pub proposal_offset: u32 = 0u32
+    pub sampling: SamplingParams = SamplingParams {}
+}
+
+pub struct SpecRoundBatch {
+    pub seqs: Vec<SpecSeq> = []
+    pub block_tables: Vec<i32> = []
+    pub external_draft_tokens: Vec<u32> = []
+}
+
+pub fn SpecRoundBatch.new() -> SpecRoundBatch {
+    SpecRoundBatch {
+        seqs: [],
+        block_tables: [],
+        external_draft_tokens: [],
+    }
+}
+
+pub fn SpecRoundBatch.clear(mut b: SpecRoundBatch) {
+    b.seqs.clear()
+    b.block_tables.clear()
+    b.external_draft_tokens.clear()
 }
 
 /// None lets the backend pick a supported default. Zero disables the optimization.
@@ -119,6 +172,24 @@ pub service ModelRunner {
         mut _out_tokens: [u32],
     ) -> MtpResult fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "Qwen4 MTP rounds require the CUDA backend" }
+    }
+    fn submit_speculative_round(
+        _handle: u64,
+        _batch: SpecRoundBatch,
+    ) -> u32 fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "general speculative rounds require the CUDA backend" }
+    }
+    fn collect_speculative_round(
+        _handle: u64,
+        _slot: u32,
+        mut _out_tokens: [u32],
+        mut _out_counts: [u32],
+        mut _out_suffix_ready: [u32],
+    ) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "general speculative rounds require the CUDA backend" }
+    }
+    fn configure_hidden_export(_handle: u64, _layer_mask: u64) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "hidden export requires the CUDA backend" }
     }
     fn save_prefix_snapshot(
         _handle: u64,
@@ -248,8 +319,8 @@ pub fn LoadedModel.collect_step(
     move ticket: StepTicket,
     mut out_tokens: [u32],
 ) needs { ModelRunner } fails { EngineError } {
-    let StepTicket { owner, slot, is_mtp_round, .. } = move ticket
-    assert owner == m.handle && !is_mtp_round
+    let StepTicket { owner, slot, is_mtp_round, is_spec_round, .. } = move ticket
+    assert owner == m.handle && !is_mtp_round && !is_spec_round
     ModelRunner.collect_step(m.handle, slot, mut out_tokens)?
 }
 
@@ -282,14 +353,68 @@ pub fn LoadedModel.collect_mtp_round(
     move ticket: StepTicket,
     mut out_tokens: [u32],
 ) -> MtpResult needs { ModelRunner } fails { EngineError } {
-    let StepTicket { owner, slot, num_samples, is_mtp_round } = move ticket
-    assert owner == m.handle && is_mtp_round && out_tokens.len() == num_samples.to_u64()
+    let StepTicket { owner, slot, num_samples, is_mtp_round, is_spec_round, .. } = move ticket
+    assert owner == m.handle && is_mtp_round && !is_spec_round && out_tokens.len() == num_samples.to_u64()
     let result = ModelRunner.collect_mtp_round(m.handle, slot, mut out_tokens)?
     let count = result.count
     if count == 0u32 || count > num_samples {
         fail EngineError.Backend { msg: "invalid MTP round token count $count (expected 1..=$num_samples)" }
     }
     result
+}
+
+pub fn LoadedModel.submit_speculative_round(
+    m: LoadedModel,
+    batch: SpecRoundBatch,
+) -> StepTicket needs { ModelRunner } fails { EngineError } {
+    if !m.mtp_rounds {
+        fail EngineError.InvalidConfig { msg: "speculative rounds are not configured on this model" }
+    }
+    if batch.seqs.is_empty() {
+        fail EngineError.InvalidConfig { msg: "speculative round batch must not be empty" }
+    }
+    let total_rows = 0u64
+    for s in batch.seqs {
+        if s.drafts == 0u32 || s.drafts > MAX_SPEC_DRAFTS {
+            fail EngineError.InvalidConfig { msg: "invalid speculative draft width ${s.drafts}" }
+        }
+        if s.kv_position.to_u64() + s.drafts.to_u64() + 1u64 > m.meta.config.max_seq_len.to_u64() {
+            fail EngineError.InvalidConfig { msg: "speculative round exceeds max_seq_len ${m.meta.config.max_seq_len}" }
+        }
+        if s.rope_position.to_u64() + s.drafts.to_u64() >= m.meta.config.max_seq_len.to_u64() {
+            fail EngineError.InvalidConfig { msg: "speculative round rotary position exceeds max_seq_len ${m.meta.config.max_seq_len}" }
+        }
+        total_rows += s.drafts.to_u64() + 1u64
+    }
+    let slot = ModelRunner.submit_speculative_round(m.handle, batch)?
+    StepTicket {
+        owner: m.handle,
+        slot,
+        num_samples: total_rows.to_u32(),
+        is_spec_round: true,
+        num_seqs: batch.seqs.len().to_u32(),
+    }
+}
+
+pub fn LoadedModel.collect_speculative_round(
+    m: LoadedModel,
+    move ticket: StepTicket,
+    mut out_tokens: [u32],
+    mut out_counts: [u32],
+    mut out_suffix_ready: [u32],
+) needs { ModelRunner } fails { EngineError } {
+    let StepTicket { owner, slot, num_samples, is_spec_round, num_seqs, .. } = move ticket
+    assert owner == m.handle && is_spec_round
+    assert out_tokens.len() >= num_samples.to_u64() && out_counts.len() == num_seqs.to_u64()
+    assert out_suffix_ready.is_empty() || out_suffix_ready.len() == num_seqs.to_u64()
+    ModelRunner.collect_speculative_round(m.handle, slot, mut out_tokens, mut out_counts, mut out_suffix_ready)?
+}
+
+pub fn LoadedModel.configure_hidden_export(
+    m: LoadedModel,
+    layer_mask: u64,
+) needs { ModelRunner } fails { EngineError } {
+    ModelRunner.configure_hidden_export(m.handle, layer_mask)?
 }
 
 pub fn LoadedModel.release_seq(m: LoadedModel, seq_id: u64) needs { ModelRunner } {
