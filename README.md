@@ -22,7 +22,7 @@ export LD_LIBRARY_PATH="$PWD/pkg/backend_cuda/csrc/build${LD_LIBRARY_PATH:+:$LD_
 
 ## 运行
 
-将 `MODEL` 设为完整的本地模型快照目录，包括独立的 Engram 数据。35B 使用 `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB`，显存紧张时可改用 `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-3.0bpw`。两者均使用量化 Engram，主模型专家的量化精度不同。以下两条命令依次运行。
+将 `MODEL` 设为完整的本地模型快照目录，包括独立的 Engram 数据。单路性能测试使用 `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-3.0bpw`，保留全部主干专家在 GPU 上。使用 `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB` 时可按显存预算卸载。两者均使用量化 Engram，主模型专家的量化精度不同。以下两条命令依次运行。
 
 ```sh
 build/perfuse-cli --model "$MODEL" --prompt "法国的首都是哪里？" --max-tokens 32
@@ -33,25 +33,20 @@ build/perfuse-server --model "$MODEL" --port 8000
 
 ### 24 GiB 单卡同时运行 35B 和语音
 
-日常聊天可从 24GB 版的 32K 配置开始。将 `MODEL` 和 `ASR_MODEL` 分别设为 EXL3 快照目录和 Cohere Q5_K 的 GGUF 文件。加载 JPEG 编码器需要启用 nvJPEG。
+将 `MODEL` 和 `ASR_MODEL` 分别设为 3.0 bpw 快照目录和 Cohere Q5_K 的 GGUF 文件。加载 JPEG 编码器需要启用 nvJPEG。下面的 32K 配置启用 Solo、动态 MTP 和原图输入，允许两条请求同时推进。
 
 ```sh
 build/perfuse-server --model "$MODEL" --mode solo --port 8000 \
   --asr-model "$ASR_MODEL" --vision --draft-model mtp --temperature 0 \
   --kv-cache-dtype int4 --max-seq-len 32768 --max-batched-tokens 2048 \
-  --offload-mib 1728 --record-draft-stats
+  --offload-mib 0 --record-draft-stats
 ```
 
-下表列出与这条命令配套的四组启动参数。均保留原始 3840×2160 JPEG 网格。长对话优先考虑 3.0 bpw 版，替换 `MODEL` 时要同时切换对应的卸载量。3.0 bpw 版的主干专家精度更低，选用前可参考[回答质量抽样](benchmarks/README.md#35b-两份权重的抽样检查)。
+**3.0 bpw 零卸载**时，输入词嵌入、视觉投影和 MoE 专家都在 GPU 上。量化 Engram 仍独立映射到主机内存。参见[单模型性能对照](benchmarks/README.md#30-bpw-零卸载与-seppia-084)和[回答质量抽样](benchmarks/README.md#35b-两份权重的抽样检查)。
 
-| 权重 | `--max-seq-len` | `--offload-mib` | GPU 之外的权重（不含 Engram） |
-| --- | ---: | ---: | --- |
-| 24GB 版 | 32768 | 1728 | 输入词嵌入、27 层视觉投影 |
-| 3.0 bpw | 32768 | 0 | 无 |
-| 3.0 bpw | 262144 | 970 | 输入词嵌入 |
-| 24GB 版 | 262144 | 4352 | 输入词嵌入、视觉投影和部分 MoE 专家 |
+**24GB 版兼容配置**保留两路、256K 共享池、INT4 KV、2,048 分块、原图和动态 MTP。将 `MODEL` 换成 24GB 版，改用 `--max-seq-len 262144 --offload-mib 4352`。这会将输入词嵌入、视觉投影和部分专家放在页锁定主机内存中。卸载量按净节省的 MiB 指定。动态草稿最多 7 个，按近期验收结果调整。
 
-实测使用一张 RTX 4090，在启动服务前将桌面等已有占用补至约 2,305 MiB。这个方法只模拟显存占用。各组实测见[双模型同驻](benchmarks/README.md#双模型同驻)。桌面渲染负载、并发图片数量和实际峰值会影响余量。启动时检查 `free_mib`，再用自己的长输入和大图核对峰值。若显存吃紧，可先限制图片分辨率或缩短上下文，再考虑移走更多专家。卸载需要相应的页锁定主机内存。
+[双模型同驻实测](benchmarks/README.md#双模型同驻)在一张 RTX 4090 上将桌面等已有占用补至约 2,305 MiB，只模拟显存占用。启动时检查 `free_mib`，再用自己的长输入和大图核对峰值。显存吃紧时，可限制图片分辨率或缩短上下文。
 
 ### 调度模式
 
