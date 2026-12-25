@@ -107,8 +107,9 @@ __device__ int2 patch_xy(int patch, int cols) {
     return make_int2((patch / 4 % cols) * 2 + patch % 2, (patch / 4 / cols) * 2 + patch / 2 % 2);
 }
 
-__global__ void patchify(const uint8_t* rgb, int width, int height, int rows, int cols, bf16* out) {
-    int patch = blockIdx.x;
+__global__ void patchify(const uint8_t* rgb, int width, int height, int rows, int cols,
+                         bf16* out, int patch_offset = 0) {
+    int patch = patch_offset + blockIdx.x;
     int2 p = patch_xy(patch, cols);
     float sx = width / (cols * 32.f), sy = height / (rows * 32.f);
     float x = (p.x * 16 + threadIdx.x % 16 + 0.5f) * sx - 0.5f;
@@ -126,7 +127,7 @@ __global__ void patchify(const uint8_t* rgb, int width, int height, int rows, in
     }
     for (int c = 0; c < 3; ++c) {
         float pixel = fminf(255.f, fmaxf(0.f, nearbyintf(sum[c] / weights)));
-        int k = (patch * 3 + c) * 512 + threadIdx.x;
+        int k = (blockIdx.x * 3 + c) * 512 + threadIdx.x;
         out[k] = out[k + 256] = __float2bfloat16(pixel * (2.f / 255.f) - 1.f);
     }
 }
@@ -248,12 +249,13 @@ __global__ void gelu_exact_inplace(bf16* data, size_t n) {
 }
 
 template<int D>
-__global__ void axial_rope(bf16* __restrict__ qkv, int cols, int hidden) {
+__global__ void axial_rope(bf16* __restrict__ data, int cols,
+                           int row_stride, int width_elems, int patch_offset) {
     constexpr int HALF = D / 2;
     constexpr int QUARTER = D / 4;
     __shared__ float sh_s[HALF], sh_c[HALF];
     if (threadIdx.x < HALF) {
-        int2 pos = patch_xy(blockIdx.x, cols);
+        int2 pos = patch_xy(patch_offset + blockIdx.x, cols);
         int j = threadIdx.x;
         int f = j < QUARTER ? j : (j - QUARTER);
         // -log2(10000) / QUARTER
@@ -261,8 +263,8 @@ __global__ void axial_rope(bf16* __restrict__ qkv, int cols, int hidden) {
         sincosf(angle, &sh_s[j], &sh_c[j]);
     }
     __syncthreads();
-    auto* row2 = reinterpret_cast<__nv_bfloat162*>(qkv + size_t(blockIdx.x) * 3 * hidden);
-    const int pairs = hidden >> 1;
+    auto* row2 = reinterpret_cast<__nv_bfloat162*>(data + size_t(blockIdx.x) * row_stride);
+    const int pairs = width_elems >> 2;
     for (int i = threadIdx.x; i < pairs; i += blockDim.x) {
         int head = i / QUARTER;
         int p = i - head * QUARTER;
@@ -303,8 +305,12 @@ __device__ __forceinline__ void ldmatrix_x2_trans(uint32_t& r0, uint32_t& r1, co
 
 // 4-warp shared-memory FlashAttention for dense unmasked vision attention (head_dim=64 or 72).
 // Overlaps cp.async K/V global loads with m16n8k16 tensor-core MMA and online softmax.
+// Supports in-place output (out == q_ptr when q_stride == out_stride) because all warps load Q
+// into registers before the first __syncthreads() and each block owns disjoint output rows.
 template<int D>
-__global__ void attention(const bf16* __restrict__ qkv, bf16* __restrict__ out, int n, int hidden) {
+__global__ void attention(const bf16* q_ptr, const bf16* __restrict__ k_ptr,
+                          const bf16* __restrict__ v_ptr, bf16* out,
+                          int q_rows, int kv_rows, int q_stride, int kv_stride, int out_stride) {
     static_assert(D == 64 || D == 72);
     constexpr int WARPS = 4;
     constexpr int BM = WARPS * 16;
@@ -322,11 +328,10 @@ __global__ void attention(const bf16* __restrict__ qkv, bf16* __restrict__ out, 
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int q_base = blockIdx.x * BM + warp * 16;
-    const int q_stride = hidden * 3;
 
-    const bf16* Q_head = qkv + head * D;
-    const bf16* K_head = qkv + hidden + head * D;
-    const bf16* V_head = qkv + hidden * 2 + head * D;
+    const bf16* Q_head = q_ptr + head * D;
+    const bf16* K_head = k_ptr + head * D;
+    const bf16* V_head = v_ptr + head * D;
     bf16* O_head = out + head * D;
 
     __shared__ __align__(16) bf16 smem_k[BN][STRIDE];
@@ -337,7 +342,7 @@ __global__ void attention(const bf16* __restrict__ qkv, bf16* __restrict__ out, 
     uint32_t q[D_SUBS][4];
     #pragma unroll
     for (int r = 0; r < 2; ++r) {
-        int qr = min(n - 1, q_base + row + 8 * r);
+        int qr = min(q_rows - 1, q_base + row + 8 * r);
         const auto* xp = reinterpret_cast<const uint32_t*>(Q_head + size_t(qr) * q_stride + col);
         #pragma unroll
         for (int j = 0; j < DP / 8; ++j) {
@@ -352,7 +357,7 @@ __global__ void attention(const bf16* __restrict__ qkv, bf16* __restrict__ out, 
             for (int idx = tid; idx < TOTAL_VEC; idx += THREADS) {
                 int r = idx / VECS;
                 int c = (idx % VECS) * 8;
-                cp_async_16(&smem[r][c], base_ptr + size_t(tile_start + r) * q_stride + c, true);
+                cp_async_16(&smem[r][c], base_ptr + size_t(tile_start + r) * kv_stride + c, true);
             }
         } else {
             #pragma unroll
@@ -360,7 +365,7 @@ __global__ void attention(const bf16* __restrict__ qkv, bf16* __restrict__ out, 
                 int r = idx / VECS;
                 int c = (idx % VECS) * 8;
                 int gr = tile_start + r;
-                cp_async_16(&smem[r][c], base_ptr + size_t(min(gr, n - 1)) * q_stride + c, gr < n);
+                cp_async_16(&smem[r][c], base_ptr + size_t(min(gr, kv_rows - 1)) * kv_stride + c, gr < kv_rows);
             }
         }
         attention::cp_async_commit();
@@ -368,8 +373,8 @@ __global__ void attention(const bf16* __restrict__ qkv, bf16* __restrict__ out, 
 
     attention::OnlineSoftmax<bf16, D> state;
 
-    const int num_tiles = (n + BN - 1) / BN;
-    const bool has_tail = (n % BN) != 0;
+    const int num_tiles = (kv_rows + BN - 1) / BN;
+    const bool has_tail = (kv_rows % BN) != 0;
     load_tile(smem_k, K_head, 0, num_tiles == 1 && has_tail);
     attention::wait_for_tile();
 
@@ -402,7 +407,7 @@ __global__ void attention(const bf16* __restrict__ qkv, bf16* __restrict__ out, 
         if (!last_tile) {
             state.update(scores, p, [](int, int) { return true; });
         } else {
-            state.update(scores, p, [&](int, int key) { return tile_start + key < n; });
+            state.update(scores, p, [&](int, int key) { return tile_start + key < kv_rows; });
         }
         attention::wait_for_tile();
 
@@ -430,7 +435,7 @@ __global__ void attention(const bf16* __restrict__ qkv, bf16* __restrict__ out, 
 
         if (!last_tile) attention::wait_for_tile();
     }
-    state.store(O_head, q_base, n, hidden);
+    state.store(O_head, q_base, q_rows, out_stride);
 }
 
 struct Affine {
@@ -486,21 +491,45 @@ struct Encoder {
     std::vector<Block> blocks;
     Merger mergers[4];
 
+    struct StridedGemmKey {
+        int m, n, k, lda, has_bias;
+        bool operator==(const StridedGemmKey& o) const {
+            return m == o.m && n == o.n && k == o.k && lda == o.lda && has_bias == o.has_bias;
+        }
+    };
+    struct StridedGemmKeyHash {
+        size_t operator()(const StridedGemmKey& key) const {
+            size_t h = size_t(key.m);
+            h = h * 1315423911ULL ^ size_t(key.n);
+            h = h * 1315423911ULL ^ size_t(key.k);
+            h = h * 1315423911ULL ^ size_t(key.lda);
+            h = h * 1315423911ULL ^ size_t(key.has_bias);
+            return h;
+        }
+    };
+
     nvjpegJpegDecoder_t decoder = nullptr;
     nvjpegDecodeParams_t params = nullptr;
     std::unique_ptr<DecodeSlot> slots[2];
-    int next_slot = 0;
+    int last_slot = 1;
     cudaError_t record_error = cudaSuccess;
     GemmCache plans;
+    std::unordered_map<StridedGemmKey, GemmPlan, StridedGemmKeyHash> strided_plans;
     std::unique_ptr<Scratch> storage;
     int high_water = 0;
     size_t attn_headroom_smem = 0;
     std::unordered_map<uint64_t, GraphEntry> graphs;
 
+    static constexpr int large_tile_rows = 4096;
+    static constexpr int attn_q_tile_rows = 16384;
+    static constexpr int attn_head_group = 4;
+    static constexpr size_t align128(size_t n) { return (n + 127u) & ~size_t(127u); }
+
     ~Encoder() {
         storage.reset();
         if (stream) cudaStreamSynchronize(stream);
         graphs.clear();
+        strided_plans.clear();
         plans.clear();
         for (auto& slot : slots) slot.reset();
         if (params) nvjpegDecodeParamsDestroy(params);
@@ -632,53 +661,86 @@ struct Encoder {
         return (capped >= 2 && capped < base_blocks) ? dyn : 0;
     }
 
-    // The oldest decoder is always first to become reusable on this stream.
-    bool available() const {
-        check_cuda(record_error, "record JPEG event");
-        auto rc = cudaEventQuery(slots[next_slot]->done);
+    bool slot_ready(int idx) const {
+        auto rc = cudaEventQuery(slots[idx]->done);
         if (rc == cudaErrorNotReady) return false;
         check_cuda(rc, "query JPEG event");
         return true;
     }
 
-    DecodeSlot& acquire_decoder() {
-        auto& slot = slots[next_slot];
+    // Prefer reusing slot 0 when idle so sequential large images do not grow both
+    // nvJPEG device buffers, while still allowing two pipelined decodes.
+    bool available() const {
+        check_cuda(record_error, "record JPEG event");
+        return slot_ready(0) || slot_ready(1);
+    }
+
+    int acquire_decoder() {
+        check_cuda(record_error, "record JPEG event");
+        int idx = 0;
+        bool ready = true;
+        if (slot_ready(0)) {
+            idx = 0;
+        } else if (slot_ready(1)) {
+            idx = 1;
+        } else {
+            idx = last_slot ^ 1;
+            ready = false;
+        }
+        auto& slot = slots[idx];
         // The actor checks availability before submitting. Direct multi-image
         // callers may need to wait for just the oldest JPEG to finish.
-        if (!available()) check_cuda(cudaEventSynchronize(slot->done), "wait for JPEG decoder");
+        if (!ready) check_cuda(cudaEventSynchronize(slot->done), "wait for JPEG decoder");
         if (slot->failed) {
             auto replacement = std::make_unique<DecodeSlot>();
             replacement->init(jpeg, decoder);
             slot = std::move(replacement);
         }
-        return *slot;
+        return idx;
     }
 
-    void decode(const uint8_t* bytes, size_t length, int rows, int cols, bf16* dst) {
-        auto& slot = acquire_decoder();
+    uint8_t* decode_rgb(const uint8_t* bytes, size_t length, void* scratch, size_t scratch_bytes,
+                        std::unique_ptr<Scratch>& fallback, unsigned& width, unsigned& height) {
+        int idx = acquire_decoder();
+        auto& slot = *slots[idx];
         // Save the compressed bytes in the slot. The caller releases its
         // buffer on return, before the GPU has necessarily read the stream.
         check_jpeg(nvjpegJpegStreamParse(jpeg, bytes, length, 0, 1, slot.input), "parse JPEG");
-        unsigned width, height, channels;
+        unsigned channels;
         check_jpeg(nvjpegJpegStreamGetFrameDimensions(slot.input, &width, &height), "read JPEG size");
         check_jpeg(nvjpegJpegStreamGetComponentsNum(slot.input, &channels), "read JPEG channels");
         if ((channels != 1 && channels != 3) || !width || !height || uint64_t(width)*height > 67108864) {
             throw std::runtime_error("invalid JPEG dimensions");
         }
-        Scratch pixels(stream, size_t(width)*height*3);
+        size_t rgb_bytes = size_t(width) * height * 3;
+        uint8_t* rgb = nullptr;
+        if (scratch && rgb_bytes <= scratch_bytes) {
+            rgb = static_cast<uint8_t*>(scratch);
+        } else {
+            fallback = std::make_unique<Scratch>(stream, rgb_bytes);
+            rgb = fallback->as<uint8_t>();
+        }
         auto& image = slot.image;
         image = {};
-        image.channel[0] = pixels.as<uint8_t>();
-        image.pitch[0] = width*3;
+        image.channel[0] = rgb;
+        image.pitch[0] = width * 3;
         auto rc = nvjpegDecodeJpeg(jpeg, decoder, slot.state, slot.input, &image, params, stream);
         slot.failed = rc != NVJPEG_STATUS_SUCCESS;
         // If the event cannot be recorded, its old value is unsafe. Retain
         // both slots until teardown drains the stream in that case.
         record_error = cudaEventRecord(slot.done, stream);
         check_cuda(record_error, "record JPEG event");
-        next_slot ^= 1;
+        last_slot = idx;
         check_jpeg(rc, "decode JPEG");
-        patchify<<<rows*cols*4, 256, 0, stream>>>(image.channel[0], width, height, rows, cols, dst);
+        return rgb;
+    }
+
+    void decode(const uint8_t* bytes, size_t length, int rows, int cols, bf16* dst,
+                void* scratch = nullptr, size_t scratch_bytes = 0) {
+        std::unique_ptr<Scratch> fallback;
+        unsigned width = 0, height = 0;
+        uint8_t* rgb = decode_rgb(bytes, length, scratch, scratch_bytes, fallback, width, height);
+        patchify<<<rows*cols*4, 256, 0, stream>>>(rgb, width, height, rows, cols, dst, 0);
     }
 
     void norm(const Affine& op, int n, const bf16* in, bf16* out) {
@@ -693,29 +755,111 @@ struct Encoder {
         }
     }
 
-    void linear(const Affine& op, int n, const bf16* in, bf16* out,
-                Activation activation = Activation::None, bool residual = false) {
-        const void* weight_ptr = op.weight.ptr;
-        if (op.host_weight) {
-            check_cuda(cudaMemcpyAsync(staging.ptr, op.host_weight, op.weight_bytes,
-                                       cudaMemcpyHostToDevice, stream),
-                       "stage vision weight");
-            weight_ptr = staging.ptr;
-        }
+    const void* stage_weight(const Affine& op, void* dst) {
+        if (!op.host_weight) return op.weight.ptr;
+        check_cuda(cudaMemcpyAsync(dst, op.host_weight, op.weight_bytes,
+                                   cudaMemcpyHostToDevice, stream),
+                   "stage vision weight");
+        return dst;
+    }
+
+    void linear_raw(const void* weight_ptr, const void* bias_ptr, int out_dim, int in_dim,
+                    int n, const bf16* in, bf16* out,
+                    Activation activation = Activation::None, bool residual = false) {
         auto kind = activation == Activation::GeluTanh ? GemmKey::GeluBias : GemmKey::Bias;
         const auto& plan = dense_plan(plans, lt, workspace, CUDA_R_16BF,
-                                      {n, op.out, op.in, residual, kind}, op.bias.ptr);
+                                      {n, out_dim, in_dim, residual, kind}, bias_ptr);
         check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
-                                                       &op.bias.ptr, sizeof(op.bias.ptr)), "set vision bias");
+                                                       &bias_ptr, sizeof(bias_ptr)), "set vision bias");
         const float alpha = 1.f, beta = residual ? 1.f : 0.f;
         check_cublas(cublasLtMatmul(lt, plan.op_desc, &alpha,
             weight_ptr, plan.a_desc, in, plan.b_desc, &beta,
             out, plan.c_desc, out, plan.c_desc, &plan.algo,
             lt_workspace.ptr, workspace, stream), "vision projection");
         if (activation == Activation::Gelu) {
-            size_t total = size_t(n) * op.out;
+            size_t total = size_t(n) * out_dim;
             size_t work_items = total / 8;
             gelu_exact_inplace<<<int((work_items + 255) / 256), 256, 0, stream>>>(out, total);
+        }
+    }
+
+    void linear(const Affine& op, int n, const bf16* in, bf16* out,
+                Activation activation = Activation::None, bool residual = false) {
+        const void* weight_ptr = stage_weight(op, staging.ptr);
+        linear_raw(weight_ptr, op.bias.ptr, op.out, op.in, n, in, out, activation, residual);
+    }
+
+    void run_rope(bf16* data, int n, int cols, int row_stride, int width_elems, int patch_offset) {
+        if (head_dim == 72) {
+            axial_rope<72><<<n, 256, 0, stream>>>(data, cols, row_stride, width_elems, patch_offset);
+        } else {
+            axial_rope<64><<<n, 256, 0, stream>>>(data, cols, row_stride, width_elems, patch_offset);
+        }
+    }
+
+    const GemmPlan& strided_proj_plan(const StridedGemmKey& key, const void* bias_ptr) {
+        auto it = strided_plans.find(key);
+        if (it != strided_plans.end()) return it->second;
+        GemmPlan plan;
+        check_cublas(cublasLtMatmulDescCreate(&plan.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F), "MatmulDescCreate");
+        auto set = [&](auto attr, auto value) {
+            check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, attr, &value, sizeof(value)),
+                         "set strided vision projection attribute");
+        };
+        set(CUBLASLT_MATMUL_DESC_TRANSA, CUBLAS_OP_T);
+        if (key.has_bias) {
+            set(CUBLASLT_MATMUL_DESC_EPILOGUE, CUBLASLT_EPILOGUE_BIAS);
+            set(CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, CUDA_R_16BF);
+            set(CUBLASLT_MATMUL_DESC_BIAS_POINTER, bias_ptr);
+        }
+        check_cublas(cublasLtMatrixLayoutCreate(&plan.a_desc, CUDA_R_16BF, key.k, key.n, key.lda), "LayoutA");
+        check_cublas(cublasLtMatrixLayoutCreate(&plan.b_desc, CUDA_R_16BF, key.k, key.m, key.k), "LayoutB");
+        check_cublas(cublasLtMatrixLayoutCreate(&plan.c_desc, CUDA_R_16BF, key.n, key.m, key.n), "LayoutC");
+
+        cublasLtMatmulPreference_t pref = nullptr;
+        check_cublas(cublasLtMatmulPreferenceCreate(&pref), "PrefCreate");
+        std::unique_ptr<std::remove_pointer_t<cublasLtMatmulPreference_t>, decltype(&cublasLtMatmulPreferenceDestroy)>
+            guard(pref, cublasLtMatmulPreferenceDestroy);
+        check_cublas(cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace, sizeof(workspace)), "PrefWorkspace");
+        const uint32_t align_a = 16;
+        check_cublas(cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, &align_a, sizeof(align_a)), "PrefAlignA");
+        cublasLtMatmulHeuristicResult_t best{};
+        int returned = 0;
+        check_cublas(cublasLtMatmulAlgoGetHeuristic(
+            lt, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+            pref, 1, &best, &returned), "GetHeuristic");
+        if (!returned || best.state != CUBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error("cublasLt found no heuristic algorithm for strided vision projection");
+        }
+        plan.algo = best.algo;
+        return strided_plans.emplace(key, std::move(plan)).first->second;
+    }
+
+    void linear_proj_slice(const bf16* weight_ptr, const void* bias_ptr, int out_dim, int in_dim,
+                           int lda, int n, const bf16* in, bf16* out, bool add_bias) {
+        const auto& plan = strided_proj_plan({n, out_dim, in_dim, lda, add_bias ? 1 : 0}, bias_ptr);
+        if (add_bias) {
+            check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                                                        &bias_ptr, sizeof(bias_ptr)), "set vision bias");
+        }
+        const float alpha = 1.f, beta = 1.f;
+        check_cublas(cublasLtMatmul(lt, plan.op_desc, &alpha,
+            weight_ptr, plan.a_desc, in, plan.b_desc, &beta,
+            out, plan.c_desc, out, plan.c_desc, &plan.algo,
+            lt_workspace.ptr, workspace, stream), "strided vision projection");
+    }
+
+    void run_attention(const bf16* q, const bf16* k, const bf16* v, bf16* out,
+                       int q_rows, int kv_rows, int q_stride, int kv_stride,
+                       int num_heads, int out_stride) {
+        const size_t attn_smem = kv_rows > 4096 ? attn_headroom_smem : 0;
+        const dim3 grid((q_rows + 63) / 64, num_heads);
+        if (head_dim == 72) {
+            attention<72><<<grid, 128, attn_smem, stream>>>(q, k, v, out, q_rows, kv_rows, q_stride, kv_stride, out_stride);
+        } else {
+            attention<64><<<grid, 128, attn_smem, stream>>>(q, k, v, out, q_rows, kv_rows, q_stride, kv_stride, out_stride);
         }
     }
 
@@ -724,6 +868,20 @@ struct Encoder {
         norm(m.norm, level ? n/4 : n, x, temp);
         linear(m.up, n/4, temp, work, Activation::Gelu);
         linear(m.down, n/4, work, dst + size_t(level) * (n/4) * output);
+    }
+
+    void merge_chunked(int level, int n, const bf16* x, bf16* work_buf, bf16* dst, int tile) {
+        const auto& m = mergers[level];
+        bf16* temp_tile = work_buf;
+        bf16* up_tile = temp_tile + align128(size_t(tile) * hidden);
+        bf16* plane = dst + size_t(level) * (n / 4) * output;
+        for (int off = 0; off < n; off += tile) {
+            int c = std::min(tile, n - off);
+            int cm = c / 4;
+            norm(m.norm, level ? cm : c, x + size_t(off) * hidden, temp_tile);
+            linear(m.up, cm, temp_tile, up_tile, Activation::Gelu);
+            linear(m.down, cm, up_tile, plane + size_t(off / 4) * output);
+        }
     }
 
     void run_transformer(int rows, int cols, bf16* x, bf16* y, bf16* a, bf16* dst) {
@@ -735,14 +893,8 @@ struct Encoder {
             const auto& b = blocks[i];
             norm(b.norm1, n, x, y);
             linear(b.qkv, n, y, a);
-            const size_t attn_smem = n > 4096 ? attn_headroom_smem : 0;
-            if (head_dim == 72) {
-                axial_rope<72><<<n, 256, 0, stream>>>(a, cols, hidden);
-                attention<72><<<dim3((n + 63)/64, cfg.num_heads), 128, attn_smem, stream>>>(a, y, n, hidden);
-            } else {
-                axial_rope<64><<<n, 256, 0, stream>>>(a, cols, hidden);
-                attention<64><<<dim3((n + 63)/64, cfg.num_heads), 128, attn_smem, stream>>>(a, y, n, hidden);
-            }
+            run_rope(a, n, cols, 3 * hidden, 2 * hidden, 0);
+            run_attention(a, a + hidden, a + 2 * hidden, y, n, n, 3 * hidden, 3 * hidden, cfg.num_heads, hidden);
             linear(b.proj, n, y, x, Activation::None, true);
             norm(b.norm2, n, x, y);
             linear(b.up, n, y, a, Activation::GeluTanh);
@@ -752,6 +904,76 @@ struct Encoder {
             }
         }
         merge(0, n, x, y, a, dst);
+    }
+
+    void run_transformer_chunked(int rows, int cols, bf16* x, bf16* work_buf, bf16* dst,
+                                 int q_tile, int mlp_tile) {
+        const int n = rows * cols * 4;
+        const int max_g_heads = std::min(int(cfg.num_heads), attn_head_group);
+        const int max_dg = max_g_heads * head_dim;
+        bf16* y = work_buf;
+        bf16* k_g = y + align128(size_t(n) * hidden);
+        bf16* v_g = k_g + align128(size_t(n) * max_dg);
+        bf16* q_g = v_g + align128(size_t(n) * max_dg);
+        bf16* proj_stage = q_g + align128(size_t(q_tile) * max_dg);
+        uint32_t level = 0;
+        for (uint32_t i = 0; i < cfg.depth; ++i) {
+            const auto& b = blocks[i];
+            norm(b.norm1, n, x, y);
+            // Stage QKV and proj once per layer, then run attention in head groups so
+            // K/V scratch fits in L2 and Q/K/V memory scales with group width.
+            const bf16* qkv_w = static_cast<const bf16*>(stage_weight(b.qkv, staging.ptr));
+            const bf16* proj_w = static_cast<const bf16*>(stage_weight(b.proj, proj_stage));
+            const bf16* w_q = qkv_w;
+            const bf16* w_k = w_q + size_t(hidden) * hidden;
+            const bf16* w_v = w_k + size_t(hidden) * hidden;
+            const bf16* b_q = b.qkv.bias.as<bf16>();
+            const bf16* b_k = b_q + hidden;
+            const bf16* b_v = b_k + hidden;
+            for (int h0 = 0; h0 < int(cfg.num_heads); h0 += attn_head_group) {
+                const int g_heads = std::min(attn_head_group, int(cfg.num_heads) - h0);
+                const int col_off = h0 * head_dim;
+                const int dg = g_heads * head_dim;
+                for (int off = 0; off < n; off += mlp_tile) {
+                    int c = std::min(mlp_tile, n - off);
+                    const bf16* y_off = y + size_t(off) * hidden;
+                    bf16* k_off = k_g + size_t(off) * dg;
+                    bf16* v_off = v_g + size_t(off) * dg;
+                    linear_raw(w_k + size_t(col_off) * hidden, b_k + col_off, dg, hidden, c, y_off, k_off);
+                    linear_raw(w_v + size_t(col_off) * hidden, b_v + col_off, dg, hidden, c, y_off, v_off);
+                    run_rope(k_off, c, cols, dg, dg, off);
+                }
+                for (int off = 0; off < n; off += q_tile) {
+                    int c = std::min(q_tile, n - off);
+                    linear_raw(w_q + size_t(col_off) * hidden, b_q + col_off, dg, hidden, c,
+                               y + size_t(off) * hidden, q_g);
+                    run_rope(q_g, c, cols, dg, dg, off);
+                    run_attention(q_g, k_g, v_g, q_g, c, n, dg, dg, g_heads, dg);
+                    linear_proj_slice(proj_w + col_off, b.proj.bias.ptr, hidden, dg, hidden, c,
+                                      q_g, x + size_t(off) * hidden, h0 == 0);
+                }
+            }
+            // Attention scratch is dead during the row-independent MLP; reuse work_buf
+            // for down weight staging and chunked MLP activations.
+            const void* up_w = stage_weight(b.up, staging.ptr);
+            const size_t down_stage_elems = b.down.host_weight ? align128(size_t(intermediate) * hidden) : 0;
+            const void* down_w = stage_weight(b.down, work_buf);
+            bf16* mlp_y = work_buf + down_stage_elems;
+            bf16* mlp_up = mlp_y + align128(size_t(mlp_tile) * hidden);
+            for (int off = 0; off < n; off += mlp_tile) {
+                int c = std::min(mlp_tile, n - off);
+                norm(b.norm2, c, x + size_t(off) * hidden, mlp_y);
+                linear_raw(up_w, b.up.bias.ptr, intermediate, hidden, c, mlp_y, mlp_up, Activation::GeluTanh);
+                linear_raw(down_w, b.down.bias.ptr, hidden, intermediate, c, mlp_up,
+                           x + size_t(off) * hidden, Activation::None, true);
+            }
+            if (level < cfg.deepstack_count && i == cfg.deepstack[level]) {
+                merge_chunked(++level, n, x, work_buf, dst, mlp_tile);
+            }
+        }
+        if (dst) {
+            merge_chunked(0, n, x, work_buf, dst, mlp_tile);
+        }
     }
 
     void launch_graph(int rows, int cols, bf16* x, bf16* y, bf16* work, bf16* dst) {
@@ -781,35 +1003,84 @@ struct Encoder {
         }
         auto features = std::make_unique<Features>(rows, cols, stream);
         int n = rows*cols*4;
-        size_t work = size_t(n)*std::max({1536, intermediate, 3*hidden});
         size_t outputs = size_t(rows) * cols * output * planes;
         size_t width = size_t(n)*hidden;
-        check_cuda(cudaMallocAsync(&features->data, outputs*sizeof(bf16), stream), "allocate vision features");
         check_cuda(cudaEventCreateWithFlags(&features->ready, cudaEventDisableTiming), "create vision event");
 
         // Captured pointers stay valid across submissions. Replacement and
         // release are ordered after earlier launches on the media stream.
         bool capture = n <= 8192;
-        std::unique_ptr<Scratch> transient;
-        size_t capacity = 2*width + work;
-        if (capture && n > high_water) {
-            graphs.clear();
-            storage = std::make_unique<Scratch>(stream, (capacity+outputs)*sizeof(bf16));
-            high_water = n;
-        }
-        if (!capture) transient = std::make_unique<Scratch>(stream, capacity*sizeof(bf16));
-        auto* x = (capture ? storage : transient)->as<bf16>();
-        auto* y = x + width;
-        auto* activation = y + width;
-        auto* dst = capture ? x + capacity : features->data;
-        decode(bytes, length, rows, cols, activation);
-        if (plans.size() >= 256) plans.clear();
         if (capture) {
+            check_cuda(cudaMallocAsync(&features->data, outputs*sizeof(bf16), stream), "allocate vision features");
+            size_t work = size_t(n)*std::max({1536, intermediate, 3*hidden});
+            size_t capacity = 2*width + work;
+            if (n > high_water) {
+                graphs.clear();
+                storage = std::make_unique<Scratch>(stream, (capacity+outputs)*sizeof(bf16));
+                high_water = n;
+            }
+            auto* x = storage->as<bf16>();
+            auto* y = x + width;
+            auto* activation = y + width;
+            auto* dst = x + capacity;
+            decode(bytes, length, rows, cols, activation, x, 2 * width * sizeof(bf16));
+            if (plans.size() >= 256) plans.clear();
             launch_graph(rows, cols, x, y, activation, dst);
             check_cuda(cudaMemcpyAsync(features->data, dst, outputs*sizeof(bf16), cudaMemcpyDeviceToDevice, stream),
                        "publish vision features");
         } else {
-            run_transformer(rows, cols, x, y, activation, dst);
+            // Release cached capture storage before allocating large-image scratch so
+            // earlier captured images do not pin an extra pool chunk during peak usage.
+            if (storage) {
+                graphs.clear();
+                storage.reset();
+                high_water = 0;
+            }
+            const int mlp_tile = std::min(n, large_tile_rows);
+            const int q_tile = std::min(n, attn_q_tile_rows);
+            const int max_g_heads = std::min(int(cfg.num_heads), attn_head_group);
+            const int max_dg = max_g_heads * head_dim;
+            const size_t patch_elems = align128(size_t(mlp_tile) * 1536);
+            const size_t attn_elems = align128(size_t(n) * hidden)
+                                    + 2 * align128(size_t(n) * max_dg)
+                                    + align128(size_t(q_tile) * max_dg)
+                                    + (staging.bytes ? align128(size_t(hidden) * hidden) : 0);
+            const size_t mlp_elems =
+                (staging.bytes ? align128(size_t(intermediate) * hidden) : 0) +
+                align128(size_t(mlp_tile) * hidden) + align128(size_t(mlp_tile) * intermediate);
+            const size_t merge_elems = 2 * align128(size_t(mlp_tile) * hidden);
+            const size_t work_elems = std::max({patch_elems, attn_elems, mlp_elems, merge_elems});
+            if (planes > 1) {
+                check_cuda(cudaMallocAsync(&features->data, outputs*sizeof(bf16), stream), "allocate vision features");
+            }
+            Scratch x_buf(stream, width * sizeof(bf16));
+            auto work_buf = std::make_unique<Scratch>(stream, work_elems * sizeof(bf16));
+            auto* x = x_buf.as<bf16>();
+            auto* w = work_buf->as<bf16>();
+            if (plans.size() >= 256) plans.clear();
+            if (strided_plans.size() >= 64) strided_plans.clear();
+            {
+                std::unique_ptr<Scratch> fallback;
+                unsigned img_w = 0, img_h = 0;
+                void* pixel_scratch = w + patch_elems;
+                size_t pixel_scratch_bytes = (work_elems - patch_elems) * sizeof(bf16);
+                uint8_t* rgb = decode_rgb(bytes, length, pixel_scratch, pixel_scratch_bytes, fallback, img_w, img_h);
+                for (int off = 0; off < n; off += mlp_tile) {
+                    int c = std::min(mlp_tile, n - off);
+                    patchify<<<c, 256, 0, stream>>>(rgb, img_w, img_h, rows, cols, w, off);
+                    linear(patch, c, w, x + size_t(off) * hidden);
+                }
+            }
+            add_position<<<n, 256, 0, stream>>>(x, positions.as<bf16>(), side, hidden, rows, cols);
+            run_transformer_chunked(rows, cols, x, w, planes > 1 ? features->data : nullptr, q_tile, mlp_tile);
+            if (planes == 1) {
+                // Free the attention scratch before allocating features->data so
+                // the stream-ordered pool reuses it for the final merged output.
+                work_buf.reset();
+                check_cuda(cudaMallocAsync(&features->data, outputs*sizeof(bf16), stream), "allocate vision features");
+                Scratch merge_buf(stream, merge_elems * sizeof(bf16));
+                merge_chunked(0, n, x, merge_buf.as<bf16>(), features->data, mlp_tile);
+            }
         }
         check_cuda(cudaGetLastError(), "encode vision features");
         check_cuda(cudaEventRecord(features->ready, stream), "record vision event");
