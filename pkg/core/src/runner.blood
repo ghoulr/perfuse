@@ -209,6 +209,14 @@ pub service ModelRunner {
         fail EngineError.InvalidConfig { msg: "multi-checkpoint state cache requires the CUDA backend" }
     }
     fn free_checkpoint(_handle: u64, _ckpt_id: u64) {}
+    fn trim_checkpoint_gpu_pool(_handle: u64, _keep_free: u32) -> u64 { 0u64 }
+    fn copy_kv_blocks(
+        _handle: u64,
+        _src_blocks: [u32],
+        _dst_blocks: [u32],
+    ) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "KV CoW block copy requires the CUDA backend" }
+    }
     fn offload_kv_pages_async(
         _handle: u64,
         _gpu_blocks: [u32],
@@ -478,6 +486,18 @@ pub fn LoadedModel.free_checkpoint(m: LoadedModel, move lease: CheckpointLease) 
     let CheckpointLease { owner, id, .. } = move lease
     assert owner == m.handle
     ModelRunner.free_checkpoint(m.handle, id)
+}
+
+pub fn LoadedModel.trim_checkpoint_gpu_pool(m: LoadedModel, keep_free: u32 = 0u32) -> u64 needs { ModelRunner } {
+    ModelRunner.trim_checkpoint_gpu_pool(m.handle, keep_free)
+}
+
+pub fn LoadedModel.copy_kv_blocks(
+    m: LoadedModel,
+    src_blocks: [u32],
+    dst_blocks: [u32],
+) needs { ModelRunner } fails { EngineError } {
+    ModelRunner.copy_kv_blocks(m.handle, src_blocks, dst_blocks)?
 }
 
 pub fn LoadedModel.offload_kv_pages_async(

@@ -53,29 +53,36 @@ __device__ __forceinline__ uint64_t block_reduce_sum_u64(uint64_t val) {
 }
 
 // ============================================================================
-// Strata GPU-Assisted KV Page Transfer Descriptors & Kernels
+// Strata GPU-Assisted KV Page Transfer & CoW Block Copy Kernels
 //
 // GPU layout (compute-optimal): layer-first paged planes:
 //   plane[p].gpu_base + gpu_block_id * plane[p].page_bytes
 // Host Pinned L2 layout (I/O-optimal): page-first contiguous slabs:
-//   host_page_ptr + plane[p].host_offset
+//   host_page_ptr + plane[p].host_offset (16-byte aligned)
 //
-// A single SM-capped kernel launch gathers/scatters all planes across PCIe
-// using coalesced 128-bit (uint4) transactions while computing an in-register
-// zero-extra-read 64-bit integrity checksum per page.
+// Planes with 16-byte aligned base AND 16-byte multiple page_bytes use coalesced
+// 128-bit (uint4) transactions; unaligned planes fall back to an alignment-safe
+// byte path with identical gather/scatter checksums regardless of block parity.
 // ============================================================================
 
 struct KvPlaneDesc {
     uint8_t* gpu_base;
     uint32_t page_bytes;
     uint32_t host_offset;
+    uint32_t aligned16;
+    uint32_t _pad;
 };
 
 struct PageTransferPair {
     uint32_t gpu_block;
     uint32_t host_slot;
-    uint8_t* host_dev_ptr; // cudaHostGetDevicePointer address of this host slot
+    uint8_t* host_dev_ptr; // cudaHostGetDevicePointer address of this host slot (16B aligned)
     uint64_t expected_hash;
+};
+
+struct BlockCopyPair {
+    uint32_t src_block;
+    uint32_t dst_block;
 };
 
 template <bool ToHost>
@@ -101,36 +108,36 @@ __global__ void strata_kv_transfer_kernel(
             uint8_t* const gpu_ptr = desc.gpu_base + gpu_blk * static_cast<uint64_t>(desc.page_bytes);
             uint8_t* const host_ptr = host_page + desc.host_offset;
             const uint32_t nbytes = desc.page_bytes;
-            const uint32_t nvec = nbytes >> 4;
             const uint64_t plane_tag = static_cast<uint64_t>(pl) << 32;
 
-            uint4* const gpu_v = reinterpret_cast<uint4*>(gpu_ptr);
-            uint4* const host_v = reinterpret_cast<uint4*>(host_ptr);
-
-            for (uint32_t v = static_cast<uint32_t>(tid); v < nvec; v += static_cast<uint32_t>(stride)) {
-                uint4 data;
-                if constexpr (ToHost) {
-                    data = gpu_v[v];
-                    host_v[v] = data;
-                } else {
-                    data = host_v[v];
-                    gpu_v[v] = data;
+            if (desc.aligned16 != 0u) {
+                const uint32_t nvec = nbytes >> 4;
+                uint4* const gpu_v = reinterpret_cast<uint4*>(gpu_ptr);
+                uint4* const host_v = reinterpret_cast<uint4*>(host_ptr);
+                for (uint32_t v = static_cast<uint32_t>(tid); v < nvec; v += static_cast<uint32_t>(stride)) {
+                    uint4 data;
+                    if constexpr (ToHost) {
+                        data = gpu_v[v];
+                        host_v[v] = data;
+                    } else {
+                        data = host_v[v];
+                        gpu_v[v] = data;
+                    }
+                    local_hash += hash_u4(data, plane_tag | static_cast<uint64_t>(v));
                 }
-                local_hash += hash_u4(data, plane_tag | static_cast<uint64_t>(v));
-            }
-
-            // Scalar tail for non-16B-aligned planes (not hit by Qwen4 FP16/INT4/QSA).
-            const uint32_t tail_start = nvec << 4;
-            for (uint32_t b = tail_start + static_cast<uint32_t>(tid); b < nbytes; b += static_cast<uint32_t>(stride)) {
-                uint8_t byte_val;
-                if constexpr (ToHost) {
-                    byte_val = gpu_ptr[b];
-                    host_ptr[b] = byte_val;
-                } else {
-                    byte_val = host_ptr[b];
-                    gpu_ptr[b] = byte_val;
+            } else {
+                // Alignment-safe fallback for non-16B-aligned planes (e.g., block_size=12).
+                for (uint32_t b = static_cast<uint32_t>(tid); b < nbytes; b += static_cast<uint32_t>(stride)) {
+                    uint8_t byte_val;
+                    if constexpr (ToHost) {
+                        byte_val = gpu_ptr[b];
+                        host_ptr[b] = byte_val;
+                    } else {
+                        byte_val = host_ptr[b];
+                        gpu_ptr[b] = byte_val;
+                    }
+                    local_hash += splitmix64(static_cast<uint64_t>(byte_val) ^ (plane_tag | static_cast<uint64_t>(b) | (1ULL << 63)));
                 }
-                local_hash += splitmix64(static_cast<uint64_t>(byte_val) ^ (plane_tag | static_cast<uint64_t>(b) | (1ULL << 63)));
             }
         }
 
@@ -147,6 +154,43 @@ __global__ void strata_kv_transfer_kernel(
     }
 }
 
+// GPU-to-GPU all-plane block copy kernel for Exact-End CoW physical page cloning.
+__global__ void strata_kv_copy_blocks_kernel(
+    const KvPlaneDesc* __restrict__ planes,
+    int num_planes,
+    const BlockCopyPair* __restrict__ pairs,
+    int num_pairs
+) {
+    const int tid = threadIdx.x;
+    const int stride = blockDim.x;
+
+    for (int idx = blockIdx.x; idx < num_pairs; idx += gridDim.x) {
+        const uint64_t src_blk = pairs[idx].src_block;
+        const uint64_t dst_blk = pairs[idx].dst_block;
+        if (src_blk == dst_blk) continue;
+
+        for (int pl = 0; pl < num_planes; ++pl) {
+            const KvPlaneDesc desc = planes[pl];
+            const uint32_t nbytes = desc.page_bytes;
+            const uint8_t* const src_ptr = desc.gpu_base + src_blk * static_cast<uint64_t>(nbytes);
+            uint8_t* const dst_ptr = desc.gpu_base + dst_blk * static_cast<uint64_t>(nbytes);
+
+            if (desc.aligned16 != 0u) {
+                const uint32_t nvec = nbytes >> 4;
+                const uint4* const sv = reinterpret_cast<const uint4*>(src_ptr);
+                uint4* const dv = reinterpret_cast<uint4*>(dst_ptr);
+                for (uint32_t v = static_cast<uint32_t>(tid); v < nvec; v += static_cast<uint32_t>(stride)) {
+                    dv[v] = sv[v];
+                }
+            } else {
+                for (uint32_t b = static_cast<uint32_t>(tid); b < nbytes; b += static_cast<uint32_t>(stride)) {
+                    dst_ptr[b] = src_ptr[b];
+                }
+            }
+        }
+    }
+}
+
 // Fast GPU buffer checksum kernel (~0.06 ms for 61.6 MiB on RTX 4090 HBM).
 __global__ void buffer_checksum_kernel(
     const uint8_t* __restrict__ ptr,
@@ -155,16 +199,22 @@ __global__ void buffer_checksum_kernel(
 ) {
     const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-    const size_t nvec = nbytes >> 4;
-    const uint4* vecs = reinterpret_cast<const uint4*>(ptr);
-
     uint64_t acc = 0ULL;
-    for (size_t i = tid; i < nvec; i += stride) {
-        acc += hash_u4(vecs[i], static_cast<uint64_t>(i));
-    }
-    const size_t tail = nvec << 4;
-    for (size_t b = tail + tid; b < nbytes; b += stride) {
-        acc += splitmix64(static_cast<uint64_t>(ptr[b]) ^ (static_cast<uint64_t>(b) | (1ULL << 63)));
+
+    if ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u) {
+        const size_t nvec = nbytes >> 4;
+        const uint4* vecs = reinterpret_cast<const uint4*>(ptr);
+        for (size_t i = tid; i < nvec; i += stride) {
+            acc += hash_u4(vecs[i], static_cast<uint64_t>(i));
+        }
+        const size_t tail = nvec << 4;
+        for (size_t b = tail + tid; b < nbytes; b += stride) {
+            acc += splitmix64(static_cast<uint64_t>(ptr[b]) ^ (static_cast<uint64_t>(b) | (1ULL << 63)));
+        }
+    } else {
+        for (size_t b = tid; b < nbytes; b += stride) {
+            acc += splitmix64(static_cast<uint64_t>(ptr[b]) ^ (static_cast<uint64_t>(b) | (1ULL << 63)));
+        }
     }
     const uint64_t block_sum = block_reduce_sum_u64(acc);
     if (threadIdx.x == 0) {
@@ -361,7 +411,7 @@ struct PendingKvTransfer {
     bool has_staging = false;
     TransferStaging staging;
     std::vector<uint32_t> host_slots;
-    std::vector<uint64_t> generations;
+    std::vector<uint64_t> expected_generations;
     size_t count = 0;
 };
 
@@ -391,6 +441,11 @@ public:
     std::unordered_map<uint64_t, PendingKvTransfer> pending_ops;
     std::vector<TransferStaging> free_stagings;
 
+    // Reusable staging buffer for GPU-to-GPU CoW block copies on compute_stream.
+    BlockCopyPair* h_copy_pairs = nullptr;
+    BlockCopyPair* d_copy_pairs = nullptr;
+    size_t copy_pairs_cap = 0;
+
     StrataKvPool() = default;
     ~StrataKvPool() { destroy(); }
     StrataKvPool(const StrataKvPool&) = delete;
@@ -403,6 +458,9 @@ public:
         slabs.clear();
         slot_meta.clear();
         if (d_planes) { cudaFree(d_planes); d_planes = nullptr; }
+        if (h_copy_pairs) { cudaFreeHost(h_copy_pairs); h_copy_pairs = nullptr; }
+        if (d_copy_pairs) { cudaFree(d_copy_pairs); d_copy_pairs = nullptr; }
+        copy_pairs_cap = 0;
         if (compute_dep) { cudaEventDestroy(compute_dep); compute_dep = nullptr; }
         if (io_stream) { cudaStreamDestroy(io_stream); io_stream = nullptr; }
         allocated_pages = 0;
@@ -434,6 +492,10 @@ public:
             d.gpu_base = static_cast<uint8_t*>(sp.first);
             d.page_bytes = sp.second;
             d.host_offset = static_cast<uint32_t>(offset);
+            const bool base_aligned = (reinterpret_cast<uintptr_t>(d.gpu_base) & 15u) == 0u;
+            const bool stride_aligned = (d.page_bytes & 15u) == 0u;
+            d.aligned16 = (base_aligned && stride_aligned) ? 1u : 0u;
+            d._pad = 0u;
             planes.push_back(d);
             raw_sum += sp.second;
             offset += (static_cast<size_t>(sp.second) + 15u) & ~static_cast<size_t>(15u);
@@ -465,34 +527,41 @@ public:
         }
     }
 
-    // Configures the Host Pinned L2 pool in token units (lazy slab allocation).
+    // Configures Host Pinned L2 pool in token units (overflow-safe & strong exception safety).
     void configure_host_tokens(uint64_t host_kv_tokens) {
-        if (io_stream) cudaStreamSynchronize(io_stream);
-        pending_ops.clear();
-        slabs.clear();
-        allocated_pages = 0;
-
         if (host_kv_tokens == 0 || block_size == 0 || host_page_stride == 0) {
+            if (io_stream) cudaStreamSynchronize(io_stream);
+            pending_ops.clear();
+            slabs.clear();
+            allocated_pages = 0;
             capacity_pages = 0;
             slab_pages = 0;
             slot_meta.clear();
             return;
         }
-        const uint64_t pages64 = (host_kv_tokens + block_size - 1ULL) / block_size;
+        // Validate BEFORE mutating any existing slabs or pending ops (strong exception safety).
+        const uint64_t bs = static_cast<uint64_t>(block_size);
+        const uint64_t pages64 = (host_kv_tokens / bs) + ((host_kv_tokens % bs) != 0 ? 1ULL : 0ULL);
         if (pages64 > 0xFFFFFFFFULL) {
             throw std::runtime_error("host_kv_tokens exceeds uint32 page limit");
         }
-        capacity_pages = static_cast<uint32_t>(pages64);
-        // Target ~64 MiB per lazy-allocated slab, clamped to [64, 512] pages.
+        const uint32_t new_cap = static_cast<uint32_t>(pages64);
         const size_t target_slab_bytes = 64ULL * 1024 * 1024;
-        size_t sp = std::max<size_t>(64, std::min<size_t>(512, target_slab_bytes / host_page_stride));
-        slab_pages = static_cast<uint32_t>(std::min<size_t>(sp, capacity_pages));
-        const uint32_t num_slabs = (capacity_pages + slab_pages - 1u) / slab_pages;
+        const size_t raw_sp = std::max<size_t>(1, target_slab_bytes / host_page_stride);
+        const size_t sp = std::max<size_t>(64, std::min<size_t>(512, raw_sp));
+        const uint32_t new_slab_pages = static_cast<uint32_t>(std::min<size_t>(sp, new_cap));
+        const uint32_t num_slabs = (new_cap + new_slab_pages - 1u) / new_slab_pages;
+
+        if (io_stream) cudaStreamSynchronize(io_stream);
+        pending_ops.clear();
+        slabs.clear();
+        allocated_pages = 0;
+        capacity_pages = new_cap;
+        slab_pages = new_slab_pages;
         slabs.resize(num_slabs);
         slot_meta.assign(capacity_pages, HostSlotMeta{});
     }
 
-    // Returns device-accessible mapped host pointer for `host_slot`, lazily allocating its slab.
     uint8_t* ensure_host_slot_ptr(uint32_t host_slot) {
         if (host_slot >= capacity_pages || slab_pages == 0) return nullptr;
         const uint32_t sidx = host_slot / slab_pages;
@@ -509,7 +578,6 @@ public:
         return slab.dev_ptr + static_cast<size_t>(in_slab) * host_page_stride;
     }
 
-    // Host-CPU pointer for testing/inspection (returns nullptr if slab not allocated).
     uint8_t* host_slot_cpu_ptr(uint32_t host_slot) const {
         if (host_slot >= capacity_pages || slab_pages == 0) return nullptr;
         const uint32_t sidx = host_slot / slab_pages;
@@ -518,11 +586,67 @@ public:
         return static_cast<uint8_t*>(slabs[sidx].host_ptr) + static_cast<size_t>(in_slab) * host_page_stride;
     }
 
+    uint64_t slot_generation(uint32_t host_slot) const {
+        return (host_slot < slot_meta.size()) ? slot_meta[host_slot].generation : 0ULL;
+    }
+
+    bool slot_valid(uint32_t host_slot) const {
+        return (host_slot < slot_meta.size()) && slot_meta[host_slot].valid;
+    }
+
+    // Invalidates host slots and bumps their generation immediately so any in-flight older
+    // offload/load targeting these slots can never resurrect or read stale data.
     void free_host_slots(const uint32_t* host_slots, size_t count) {
         for (size_t i = 0; i < count; ++i) {
             if (host_slots[i] < slot_meta.size()) {
-                slot_meta[host_slots[i]] = HostSlotMeta{};
+                slot_meta[host_slots[i]].valid = false;
+                slot_meta[host_slots[i]].generation = next_generation++;
+                slot_meta[host_slots[i]].layout_hash = 0;
+                slot_meta[host_slots[i]].page_hash = 0;
             }
+        }
+    }
+
+    // GPU-to-GPU all-plane block copy for Exact-End CoW physical page cloning.
+    void copy_blocks(
+        cudaStream_t compute_stream,
+        const uint32_t* src_blocks,
+        const uint32_t* dst_blocks,
+        size_t count
+    ) {
+        if (count == 0) return;
+        if (planes.empty()) throw std::runtime_error("Strata KV geometry is not initialized");
+        for (size_t i = 0; i < count; ++i) {
+            if (src_blocks[i] >= num_gpu_blocks || dst_blocks[i] >= num_gpu_blocks) {
+                throw std::runtime_error("copy_kv_blocks block index out of range");
+            }
+        }
+        if (count > copy_pairs_cap) {
+            if (compute_stream) cudaStreamSynchronize(compute_stream);
+            if (h_copy_pairs) { cudaFreeHost(h_copy_pairs); h_copy_pairs = nullptr; }
+            if (d_copy_pairs) { cudaFree(d_copy_pairs); d_copy_pairs = nullptr; }
+            copy_pairs_cap = 0;
+            const size_t cap = std::max<size_t>(count, 32);
+            if (cudaMallocHost(&h_copy_pairs, cap * sizeof(BlockCopyPair)) != cudaSuccess ||
+                cudaMalloc(&d_copy_pairs, cap * sizeof(BlockCopyPair)) != cudaSuccess) {
+                if (h_copy_pairs) { cudaFreeHost(h_copy_pairs); h_copy_pairs = nullptr; }
+                if (d_copy_pairs) { cudaFree(d_copy_pairs); d_copy_pairs = nullptr; }
+                throw std::runtime_error("failed to allocate staging for copy_kv_blocks");
+            }
+            copy_pairs_cap = cap;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            h_copy_pairs[i] = BlockCopyPair{src_blocks[i], dst_blocks[i]};
+        }
+        const size_t bytes = count * sizeof(BlockCopyPair);
+        if (cudaMemcpyAsync(d_copy_pairs, h_copy_pairs, bytes, cudaMemcpyHostToDevice, compute_stream) != cudaSuccess) {
+            throw std::runtime_error("failed to upload copy_kv_blocks descriptors");
+        }
+        const uint32_t grid = static_cast<uint32_t>(std::min<size_t>(max_sm_blocks, count));
+        strata_kv_copy_blocks_kernel<<<grid, 256, 0, compute_stream>>>(
+            d_planes, static_cast<int>(planes.size()), d_copy_pairs, static_cast<int>(count));
+        if (cudaGetLastError() != cudaSuccess) {
+            throw std::runtime_error("strata_kv_copy_blocks_kernel launch failed");
         }
     }
 
@@ -538,12 +662,18 @@ public:
         if (planes.empty() || capacity_pages == 0) {
             throw std::runtime_error("Strata Host L2 KV pool is not configured");
         }
+        for (size_t i = 0; i < count; ++i) {
+            if (gpu_blocks[i] >= num_gpu_blocks || host_slots[i] >= capacity_pages) {
+                throw std::runtime_error("offload_kv_pages_async block/slot index out of range");
+            }
+        }
+
         PendingKvTransfer op;
         op.op_id = next_op_id++;
         op.to_host = true;
         op.count = count;
         op.host_slots.assign(host_slots, host_slots + count);
-        op.generations.resize(count);
+        op.expected_generations.resize(count);
 
         TransferStaging st = acquire_staging();
         if (!st.try_ensure(count)) {
@@ -559,12 +689,9 @@ public:
         op.has_staging = true;
 
         for (size_t i = 0; i < count; ++i) {
-            if (gpu_blocks[i] >= num_gpu_blocks || host_slots[i] >= capacity_pages) {
-                free_stagings.push_back(std::move(op.staging));
-                throw std::runtime_error("offload_kv_pages_async block/slot index out of range");
-            }
             uint8_t* host_dev = ensure_host_slot_ptr(host_slots[i]);
             if (!host_dev) {
+                // Nothing has been enqueued on io_stream yet; safe to recycle staging.
                 free_stagings.push_back(std::move(op.staging));
                 op.has_staging = false;
                 op.failed_early = true;
@@ -575,40 +702,38 @@ public:
                 return id;
             }
             const uint64_t gen = next_generation++;
-            op.generations[i] = gen;
-            // Invalidate prior metadata until async write-back finishes cleanly.
-            slot_meta[host_slots[i]] = HostSlotMeta{};
+            op.expected_generations[i] = gen;
+            // Stamp new generation immediately and invalidate prior data until D2H completes.
+            slot_meta[host_slots[i]] = HostSlotMeta{false, gen, 0ULL, 0ULL};
             op.staging.h_pairs[i] = PageTransferPair{gpu_blocks[i], host_slots[i], host_dev, 0ULL};
         }
 
         const size_t pair_bytes = count * sizeof(PageTransferPair);
         const size_t hash_bytes = count * sizeof(uint64_t);
+        bool enqueued = false;
         if (compute_stream) {
             cudaEventRecord(compute_dep, compute_stream);
             cudaStreamWaitEvent(io_stream, compute_dep, 0);
         }
-        if (cudaMemcpyAsync(op.staging.d_pairs, op.staging.h_pairs, pair_bytes, cudaMemcpyHostToDevice, io_stream) != cudaSuccess) {
-            (void)cudaGetLastError();
-            free_stagings.push_back(std::move(op.staging));
-            op.has_staging = false;
-            op.failed_early = true;
-            op.finalized = true;
-            op.ok = false;
-            const uint64_t id = op.op_id;
-            pending_ops.emplace(id, std::move(op));
-            return id;
+        bool launch_ok = (cudaMemcpyAsync(op.staging.d_pairs, op.staging.h_pairs, pair_bytes,
+                                          cudaMemcpyHostToDevice, io_stream) == cudaSuccess);
+        if (launch_ok) {
+            enqueued = true;
+            const uint32_t grid = static_cast<uint32_t>(std::min<size_t>(max_sm_blocks, count));
+            strata_kv_transfer_kernel<true><<<grid, 256, 0, io_stream>>>(
+                d_planes, static_cast<int>(planes.size()),
+                op.staging.d_pairs, static_cast<int>(count),
+                op.staging.d_hashes, nullptr
+            );
+            launch_ok = (cudaGetLastError() == cudaSuccess)
+                && (cudaMemcpyAsync(op.staging.h_hashes, op.staging.d_hashes, hash_bytes,
+                                    cudaMemcpyDeviceToHost, io_stream) == cudaSuccess)
+                && (cudaEventRecord(op.staging.done_event, io_stream) == cudaSuccess);
         }
-
-        const uint32_t grid = static_cast<uint32_t>(std::min<size_t>(max_sm_blocks, count));
-        strata_kv_transfer_kernel<true><<<grid, 256, 0, io_stream>>>(
-            d_planes, static_cast<int>(planes.size()),
-            op.staging.d_pairs, static_cast<int>(count),
-            op.staging.d_hashes, nullptr
-        );
-        if (cudaGetLastError() != cudaSuccess ||
-            cudaMemcpyAsync(op.staging.h_hashes, op.staging.d_hashes, hash_bytes, cudaMemcpyDeviceToHost, io_stream) != cudaSuccess ||
-            cudaEventRecord(op.staging.done_event, io_stream) != cudaSuccess) {
+        if (!launch_ok) {
             (void)cudaGetLastError();
+            retire_staging_after_error(op.staging, enqueued);
+            op.has_staging = false;
             op.failed_early = true;
             op.finalized = true;
             op.ok = false;
@@ -619,7 +744,9 @@ public:
         return id;
     }
 
-    // Async L2 -> L1 Load with strict layout_hash + generation + 64-bit checksum verification.
+    // Async L2 -> L1 Load with strict generation + layout_hash + 64-bit checksum verification.
+    // Waits for prior compute_stream work on destination GPU blocks before writing, and does
+    // NOT expose unverified pages to compute_stream before host sync_transfer verification.
     uint64_t load_async(
         cudaStream_t compute_stream,
         const uint32_t* host_slots,
@@ -630,17 +757,20 @@ public:
         if (planes.empty() || capacity_pages == 0) {
             throw std::runtime_error("Strata Host L2 KV pool is not configured");
         }
+        for (size_t i = 0; i < count; ++i) {
+            if (gpu_blocks[i] >= num_gpu_blocks || host_slots[i] >= capacity_pages) {
+                throw std::runtime_error("load_kv_pages_async block/slot index out of range");
+            }
+        }
+
         PendingKvTransfer op;
         op.op_id = next_op_id++;
         op.to_host = false;
         op.count = count;
         op.host_slots.assign(host_slots, host_slots + count);
+        op.expected_generations.resize(count);
 
-        // Pre-validate metadata (layout version & validity) before touching GPU KV.
         for (size_t i = 0; i < count; ++i) {
-            if (gpu_blocks[i] >= num_gpu_blocks || host_slots[i] >= capacity_pages) {
-                throw std::runtime_error("load_kv_pages_async block/slot index out of range");
-            }
             const HostSlotMeta& m = slot_meta[host_slots[i]];
             if (!m.valid || m.layout_hash != layout_hash || !host_slot_cpu_ptr(host_slots[i])) {
                 op.failed_early = true;
@@ -650,6 +780,7 @@ public:
                 pending_ops.emplace(id, std::move(op));
                 return id;
             }
+            op.expected_generations[i] = m.generation;
         }
 
         TransferStaging st = acquire_staging();
@@ -671,9 +802,22 @@ public:
 
         const size_t pair_bytes = count * sizeof(PageTransferPair);
         const size_t hash_bytes = count * sizeof(uint64_t);
-        if (cudaMemsetAsync(op.staging.d_mismatch, 0, sizeof(uint32_t), io_stream) != cudaSuccess ||
-            cudaMemcpyAsync(op.staging.d_pairs, op.staging.h_pairs, pair_bytes, cudaMemcpyHostToDevice, io_stream) != cudaSuccess) {
-            free_stagings.push_back(std::move(op.staging));
+        bool enqueued = false;
+
+        // Wait for any prior compute_stream reads from the destination GPU blocks before overwriting.
+        if (compute_stream) {
+            cudaEventRecord(compute_dep, compute_stream);
+            cudaStreamWaitEvent(io_stream, compute_dep, 0);
+        }
+
+        if (cudaMemsetAsync(op.staging.d_mismatch, 0, sizeof(uint32_t), io_stream) != cudaSuccess) {
+            retire_staging_after_error(op.staging, enqueued);
+            throw std::runtime_error("failed to zero KV load mismatch flag");
+        }
+        enqueued = true;
+
+        if (cudaMemcpyAsync(op.staging.d_pairs, op.staging.h_pairs, pair_bytes, cudaMemcpyHostToDevice, io_stream) != cudaSuccess) {
+            retire_staging_after_error(op.staging, enqueued);
             throw std::runtime_error("failed to upload KV load descriptors");
         }
 
@@ -687,13 +831,8 @@ public:
             cudaMemcpyAsync(op.staging.h_hashes, op.staging.d_hashes, hash_bytes, cudaMemcpyDeviceToHost, io_stream) != cudaSuccess ||
             cudaMemcpyAsync(op.staging.h_mismatch, op.staging.d_mismatch, sizeof(uint32_t), cudaMemcpyDeviceToHost, io_stream) != cudaSuccess ||
             cudaEventRecord(op.staging.done_event, io_stream) != cudaSuccess) {
-            free_stagings.push_back(std::move(op.staging));
+            retire_staging_after_error(op.staging, enqueued);
             throw std::runtime_error("failed to enqueue Strata KV load kernel");
-        }
-
-        // Order subsequent compute_stream kernels after the load finishes.
-        if (compute_stream) {
-            cudaStreamWaitEvent(compute_stream, op.staging.done_event, 0);
         }
 
         const uint64_t id = op.op_id;
@@ -718,8 +857,9 @@ public:
         return op.ok ? 1 : 2;
     }
 
-    // Waits for transfer completion, verifies integrity, commits metadata, and removes op_id.
-    // Returns true if transfer & verification succeeded, false otherwise.
+    // Waits for transfer completion, verifies generation & integrity, commits metadata,
+    // and removes op_id. Destination GPU pages are safe for compute_stream only once this
+    // returns true.
     bool sync_transfer(uint64_t op_id) {
         auto it = pending_ops.find(op_id);
         if (it == pending_ops.end()) throw std::runtime_error("unknown KV transfer op_id");
@@ -729,7 +869,7 @@ public:
             cudaError_t rc = cudaEventSynchronize(op.staging.done_event);
             if (rc != cudaSuccess) {
                 (void)cudaGetLastError();
-                free_stagings.push_back(std::move(op.staging));
+                retire_staging_after_error(op.staging, true);
                 return false;
             }
             finalize_op(op);
@@ -751,6 +891,20 @@ private:
         return TransferStaging{};
     }
 
+    void retire_staging_after_error(TransferStaging& st, bool enqueued_on_stream) {
+        if (!enqueued_on_stream) {
+            free_stagings.push_back(std::move(st));
+            return;
+        }
+        // Never recycle an in-flight staging buffer without synchronizing io_stream first.
+        if (io_stream && cudaStreamSynchronize(io_stream) == cudaSuccess) {
+            free_stagings.push_back(std::move(st));
+        } else {
+            (void)cudaGetLastError();
+            st.destroy();
+        }
+    }
+
     void finalize_op(PendingKvTransfer& op) {
         op.finalized = true;
         if (op.failed_early || !op.has_staging) {
@@ -758,24 +912,28 @@ private:
             return;
         }
         if (op.to_host) {
+            bool all_current = true;
             for (size_t i = 0; i < op.count; ++i) {
                 const uint32_t hs = op.host_slots[i];
-                if (hs < slot_meta.size()) {
+                if (hs < slot_meta.size() && slot_meta[hs].generation == op.expected_generations[i]) {
                     slot_meta[hs] = HostSlotMeta{
                         true,
-                        op.generations[i],
+                        op.expected_generations[i],
                         layout_hash,
                         op.staging.h_hashes[i]
                     };
+                } else {
+                    // Slot was freed or overwritten by a newer offload while in flight: never resurrect!
+                    all_current = false;
                 }
             }
-            op.ok = true;
+            op.ok = all_current;
         } else {
-            // Verify device mismatch flag AND double-check every page hash on host.
             bool valid = (*op.staging.h_mismatch == 0u);
             for (size_t i = 0; valid && i < op.count; ++i) {
                 const uint32_t hs = op.host_slots[i];
                 if (hs >= slot_meta.size() || !slot_meta[hs].valid ||
+                    slot_meta[hs].generation != op.expected_generations[i] ||
                     slot_meta[hs].layout_hash != layout_hash ||
                     op.staging.h_hashes[i] != slot_meta[hs].page_hash) {
                     valid = false;

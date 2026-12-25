@@ -414,6 +414,17 @@ int32_t perfuse_cuda_checkpoint_load_async(uint64_t handle, uint64_t ckpt_id);
 int32_t perfuse_cuda_checkpoint_poll(uint64_t handle, uint64_t ckpt_id);
 int32_t perfuse_cuda_checkpoint_sync(uint64_t handle, uint64_t ckpt_id);
 void perfuse_cuda_checkpoint_free(uint64_t handle, uint64_t ckpt_id);
+/* Frees pooled GPU checkpoint buffers back to CUDA driver, keeping at most `keep_free`.
+ * Returns bytes actually returned to CUDA. */
+uint64_t perfuse_cuda_checkpoint_trim_gpu_pool(uint64_t handle, uint32_t keep_free);
+
+int32_t perfuse_cuda_kv_copy_blocks(
+    uint64_t handle,
+    const uint32_t* src_blocks_ptr,
+    size_t src_blocks_len,
+    const uint32_t* dst_blocks_ptr,
+    size_t dst_blocks_len
+);
 
 int32_t perfuse_cuda_kv_offload_async(
     uint64_t handle,

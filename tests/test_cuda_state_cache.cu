@@ -286,10 +286,117 @@ void test_checkpoint_pool_roundtrip() {
     pool.free_checkpoint(id1);
     pool.free_checkpoint(id2);
     require(pool.gpu_used == 0u && pool.host_used == 0u, "all checkpoint slots released cleanly");
+    // Verify trim_gpu_pool truly returns pooled GPU VRAM back to CUDA driver (#10).
+    require(!pool.free_gpu_buffers.empty(), "pooled GPU buffers exist before trim");
+    const size_t trimmed = pool.trim_gpu_pool(0);
+    require(trimmed > 0 && pool.free_gpu_buffers.empty(), "trim_gpu_pool must free pooled buffers");
     check_cuda(cudaStreamDestroy(stream), "destroy test stream");
 
-    std::printf("[PASS] Multi-checkpoint L1<->L2 pool (%.2f MiB, H2D+verify=%.2f ms, %.2f GB/s, corruption rejected)\n",
-                static_cast<double>(ckpt_bytes) / (1024.0 * 1024.0), ms, gbps);
+    std::printf("[PASS] Multi-checkpoint L1<->L2 pool (%.2f MiB, H2D+verify=%.2f ms, %.2f GB/s, corruption rejected, trim=%zu MiB)\n",
+                static_cast<double>(ckpt_bytes) / (1024.0 * 1024.0), ms, gbps, trimmed / (1024 * 1024));
+}
+
+// ============================================================================
+// Test 4: Astra Regressions — Unaligned block_size=12, CoW copy_blocks,
+//         Host slot generation guard, and UINT64_MAX strong exception safety
+// ============================================================================
+
+void test_unaligned_cow_generation_and_overflow() {
+    // Non-16B-aligned planes: block_size=12, page_bytes = 12*4 = 48 (16B), and 12*3 = 36 (NOT 16B aligned!),
+    // plus 12*5 = 60 (NOT 16B aligned!). Odd block offsets are unaligned for uint4*.
+    const uint32_t block_size = 12;
+    const uint32_t num_blocks = 32;
+    const std::vector<uint32_t> page_sizes = {48u, 36u, 60u, 100u};
+
+    std::vector<DevMem> buffers;
+    std::vector<std::pair<void*, uint32_t>> plane_specs;
+    std::vector<std::vector<uint8_t>> host_planes(page_sizes.size());
+    std::mt19937_64 rng(0xC0FFEEULL);
+
+    for (size_t pl = 0; pl < page_sizes.size(); ++pl) {
+        const uint32_t pb = page_sizes[pl];
+        DevMem m;
+        m.alloc(static_cast<size_t>(num_blocks) * pb);
+        host_planes[pl].resize(static_cast<size_t>(num_blocks) * pb, 0);
+        for (size_t i = 0; i < static_cast<size_t>(16) * pb; ++i) {
+            host_planes[pl][i] = static_cast<uint8_t>(rng() & 0xFFu);
+        }
+        check_cuda(cudaMemcpy(m.ptr, host_planes[pl].data(), host_planes[pl].size(), cudaMemcpyHostToDevice),
+                   "upload unaligned plane");
+        plane_specs.emplace_back(m.ptr, pb);
+        buffers.push_back(std::move(m));
+    }
+
+    state_io::StrataKvPool pool;
+    pool.init_geometry(plane_specs, num_blocks, block_size);
+    // Verify aligned16 flags: 48 is 16B aligned; 36, 60, 100 are NOT 16B aligned.
+    require(pool.planes[0].aligned16 == 1u, "48B plane should be 16B aligned");
+    require(pool.planes[1].aligned16 == 0u && pool.planes[2].aligned16 == 0u && pool.planes[3].aligned16 == 0u,
+            "36B/60B/100B planes must take alignment-safe fallback path");
+
+    pool.configure_host_tokens(1024ULL);
+    const uint32_t saved_cap = pool.capacity_pages;
+    require(saved_cap == (1024u + 11u) / 12u, "block_size=12 page count");
+
+    // #8: UINT64_MAX must throw cleanly WITHOUT destroying existing valid pool state!
+    bool threw = false;
+    try {
+        pool.configure_host_tokens(UINT64_MAX);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    require(threw, "UINT64_MAX host_kv_tokens must throw");
+    require(pool.capacity_pages == saved_cap, "strong exception safety must preserve existing capacity");
+
+    // #15: Gather from odd GPU blocks [1, 3, 5, 7] and scatter to even GPU blocks [16, 18, 20, 22].
+    std::vector<uint32_t> src_odd = {1, 3, 5, 7};
+    std::vector<uint32_t> hslots = {0, 1, 2, 3};
+    std::vector<uint32_t> dst_even = {16, 18, 20, 22};
+
+    uint64_t op_off = pool.offload_async(nullptr, src_odd.data(), hslots.data(), src_odd.size());
+    require(pool.sync_transfer(op_off), "unaligned offload must succeed");
+    uint64_t op_ld = pool.load_async(nullptr, hslots.data(), dst_even.data(), dst_even.size());
+    require(pool.sync_transfer(op_ld), "unaligned odd->even load must pass checksum");
+
+    for (size_t pl = 0; pl < page_sizes.size(); ++pl) {
+        const uint32_t pb = page_sizes[pl];
+        std::vector<uint8_t> got(static_cast<size_t>(num_blocks) * pb);
+        check_cuda(cudaMemcpy(got.data(), plane_specs[pl].first, got.size(), cudaMemcpyDeviceToHost), "read unaligned");
+        for (size_t i = 0; i < src_odd.size(); ++i) {
+            require(std::memcmp(host_planes[pl].data() + static_cast<size_t>(src_odd[i]) * pb,
+                                got.data() + static_cast<size_t>(dst_even[i]) * pb, pb) == 0,
+                    "unaligned odd->even roundtrip bit mismatch");
+        }
+    }
+
+    // #9: CoW GPU-to-GPU copy_blocks across aligned and unaligned planes (even -> odd).
+    std::vector<uint32_t> cow_src = {16, 18, 20, 22};
+    std::vector<uint32_t> cow_dst = {25, 27, 29, 31};
+    pool.copy_blocks(nullptr, cow_src.data(), cow_dst.data(), cow_src.size());
+    check_cuda(cudaDeviceSynchronize(), "sync cow copy_blocks");
+    for (size_t pl = 0; pl < page_sizes.size(); ++pl) {
+        const uint32_t pb = page_sizes[pl];
+        std::vector<uint8_t> got(static_cast<size_t>(num_blocks) * pb);
+        check_cuda(cudaMemcpy(got.data(), plane_specs[pl].first, got.size(), cudaMemcpyDeviceToHost), "read cow");
+        for (size_t i = 0; i < cow_src.size(); ++i) {
+            require(std::memcmp(host_planes[pl].data() + static_cast<size_t>(src_odd[i]) * pb,
+                                got.data() + static_cast<size_t>(cow_dst[i]) * pb, pb) == 0,
+                    "CoW copy_blocks bit mismatch");
+        }
+    }
+
+    // #4: Host slot generation guard — freeing a slot while an offload is in flight must NEVER
+    // allow the stale offload to resurrect the freed slot!
+    uint32_t g_blk = 1u;
+    uint32_t h_slot = 5u;
+    uint64_t stale_op = pool.offload_async(nullptr, &g_blk, &h_slot, 1);
+    const uint64_t gen_before_free = pool.slot_generation(h_slot);
+    pool.free_host_slots(&h_slot, 1);
+    require(pool.slot_generation(h_slot) > gen_before_free, "free_host_slots must bump generation");
+    require(!pool.sync_transfer(stale_op), "stale offload invalidated by free_host_slots must return false");
+    require(!pool.slot_valid(h_slot), "freed host slot must NOT be resurrected by stale offload");
+
+    std::printf("[PASS] Unaligned block_size=12 roundtrip, CoW copy_blocks, generation guard, and UINT64_MAX safety\n");
 }
 
 // ============================================================================
@@ -656,6 +763,14 @@ void test_real_qwen4_3bpw(const std::string& model_dir) {
     // Cold reference run for A: prefill 103 tokens + 16 decode steps.
     uint32_t first_a_ref = run_prefill(handle, 1, prompt_a, bt_a_cold, 0, 128, block_size);
     // Save Exact-End checkpoint right at 103 tokens (non-16 & non-4 aligned!).
+    // #11: Verify wrong prefix_len and wrong tail_tokens are strictly rejected!
+    uint64_t bad_ckpt = 0;
+    require(perfuse_cuda_checkpoint_save(handle, 1, 102, nullptr, 0, &bad_ckpt) != 0,
+            "checkpoint_save must reject mismatched prefix_len");
+    uint32_t wrong_tail[2] = {prompt_a[101] + 1u, prompt_a[102]};
+    require(perfuse_cuda_checkpoint_save(handle, 1, 103, wrong_tail, 2, &bad_ckpt) != 0,
+            "checkpoint_save must reject mismatched PLE tail_tokens");
+
     uint64_t ckpt_a = 0;
     require_api(perfuse_cuda_checkpoint_save(handle, 1, 103, nullptr, 0, &ckpt_a), "save ckpt_a");
 
@@ -690,9 +805,15 @@ void test_real_qwen4_3bpw(const std::string& model_dir) {
     require_api(perfuse_cuda_checkpoint_load_async(handle, ckpt_a), "load ckpt A");
     require(perfuse_cuda_checkpoint_sync(handle, ckpt_a) == PERFUSE_CUDA_CKPT_READY_GPU, "sync ckpt A on GPU");
 
-    // PLE Bounded Replay: pass trailing 2 tokens of prompt A.
+    // PLE Bounded Replay: wrong tail_tokens MUST be rejected (#11), exact tail_tokens succeeds.
+    require(perfuse_cuda_checkpoint_restore(handle, ckpt_a, 3, 103, wrong_tail, 2) != 0,
+            "checkpoint_restore must reject mismatched PLE tail_tokens");
     uint32_t tail_a[2] = {prompt_a[101], prompt_a[102]};
     require_api(perfuse_cuda_checkpoint_restore(handle, ckpt_a, 3, 103, tail_a, 2), "restore ckpt A");
+
+    // #6: Immediately offload ckpt_a after async restore (verifies last_use_done ordering!).
+    require(perfuse_cuda_checkpoint_offload_async(handle, ckpt_a) == 1, "re-offload ckpt A after restore");
+    require(perfuse_cuda_checkpoint_sync(handle, ckpt_a) == PERFUSE_CUDA_CKPT_READY_HOST, "sync re-offload ckpt A");
 
     std::vector<int32_t> bt_a_remapped(16);
     for (int i = 0; i < 16; ++i) bt_a_remapped[i] = 100 + i;
@@ -700,6 +821,7 @@ void test_real_qwen4_3bpw(const std::string& model_dir) {
     perfuse_cuda_release_seq(handle, 3);
     perfuse_cuda_checkpoint_free(handle, ckpt_a);
     perfuse_cuda_kv_host_free(handle, a_host_slots.data(), a_host_slots.size());
+    require(perfuse_cuda_checkpoint_trim_gpu_pool(handle, 0) > 0, "trim_gpu_pool frees pooled 3.0bpw GPU ckpt");
 
     for (size_t i = 0; i < ref_a.size(); ++i) {
         if (got_a[i] != ref_a[i]) {
@@ -708,6 +830,96 @@ void test_real_qwen4_3bpw(const std::string& model_dir) {
         }
     }
     std::printf("[PASS] 3.0 bpw A->B->A Exact-End (103 tokens, non-aligned, remapped GPU blocks): 16/16 tokens exact match!\n");
+
+    // ------------------------------------------------------------------------
+    // 4a-bis. 3.0 bpw Restored MTP Speculative Rounds + d_history Verification (#5 & #9)
+    // ------------------------------------------------------------------------
+    // Construct a 192-token prompt with a repeated 32-token pattern so both MTP draft and
+    // ngram suffix history (`d_history`) are actively exercised!
+    std::vector<uint32_t> prompt_mtp(192);
+    for (uint32_t i = 0; i < 192; ++i) {
+        prompt_mtp[i] = static_cast<uint32_t>(2000 + (i % 32) * 17);
+    }
+    std::vector<int32_t> bt_mtp_ref(32);
+    std::iota(bt_mtp_ref.begin(), bt_mtp_ref.end(), 0); // blocks 0..31
+
+    uint32_t first_mtp = run_prefill(handle, 30, prompt_mtp, bt_mtp_ref, 0, 192, block_size);
+    uint64_t ckpt_mtp = 0;
+    require_api(perfuse_cuda_checkpoint_save(handle, 30, 192, nullptr, 0, &ckpt_mtp), "save ckpt_mtp");
+
+    // Offload all 12 KV pages (including MTP KV + d_history plane!) + Checkpoint to Host L2.
+    std::vector<uint32_t> mtp_gpu_src(12);
+    std::vector<uint32_t> mtp_hslots(12);
+    std::iota(mtp_gpu_src.begin(), mtp_gpu_src.end(), 0u);
+    std::iota(mtp_hslots.begin(), mtp_hslots.end(), 40u);
+    uint64_t op_mtp_off = 0;
+    require_api(perfuse_cuda_kv_offload_async(handle, mtp_gpu_src.data(), 12, mtp_hslots.data(), 12, &op_mtp_off),
+                "offload mtp kv+history");
+    require(perfuse_cuda_kv_transfer_sync(handle, op_mtp_off) == 1, "sync offload mtp kv+history");
+    require(perfuse_cuda_checkpoint_offload_async(handle, ckpt_mtp) == 1, "offload ckpt_mtp");
+    require(perfuse_cuda_checkpoint_sync(handle, ckpt_mtp) == PERFUSE_CUDA_CKPT_READY_HOST, "sync ckpt_mtp host");
+
+    auto run_4_mtp_rounds = [&](uint64_t sid, uint32_t anchor, const std::vector<int32_t>& bt,
+                                std::vector<uint32_t>& out_counts) -> std::vector<uint32_t> {
+        std::vector<uint32_t> emitted;
+        uint32_t pos = 192;
+        uint32_t cur_anchor = anchor;
+        for (int r = 0; r < 4; ++r) {
+            uint32_t rslot = 0;
+            require_api(perfuse_cuda_submit_mtp_round(handle, sid, cur_anchor, pos, bt.data(), bt.size(), 4u, &rslot),
+                        "submit_mtp_round");
+            uint32_t toks[8] = {};
+            uint32_t cnt = 0;
+            uint32_t sready = 0;
+            require_api(perfuse_cuda_collect_mtp_round_info(handle, rslot, toks, 5, &cnt, &sready),
+                        "collect_mtp_round_info");
+            require(cnt >= 1 && cnt <= 5, "valid MTP accepted count");
+            out_counts.push_back(cnt);
+            for (uint32_t k = 0; k < cnt; ++k) emitted.push_back(toks[k]);
+            pos += cnt;
+            cur_anchor = toks[cnt - 1];
+        }
+        return emitted;
+    };
+
+    std::vector<uint32_t> ref_mtp_counts;
+    std::vector<uint32_t> ref_mtp_toks = run_4_mtp_rounds(30, first_mtp, bt_mtp_ref, ref_mtp_counts);
+    perfuse_cuda_release_seq(handle, 30);
+
+    // Clobber blocks 0..15 with unrelated prompt B so original KV & d_history are overwritten!
+    (void)run_prefill(handle, 31, prompt_b, bt_a_cold, 0, 128, block_size);
+    perfuse_cuda_release_seq(handle, 31);
+
+    // Reload KV + d_history into remapped blocks [200..211], then also exercise CoW kv_copy_blocks
+    // cloning block 211 -> block 250!
+    std::vector<uint32_t> mtp_gpu_dst(12);
+    for (uint32_t i = 0; i < 12; ++i) mtp_gpu_dst[i] = 200u + i;
+    uint64_t op_mtp_ld = 0;
+    require_api(perfuse_cuda_kv_load_async(handle, mtp_hslots.data(), 12, mtp_gpu_dst.data(), 12, &op_mtp_ld),
+                "load mtp kv+history");
+    require(perfuse_cuda_kv_transfer_sync(handle, op_mtp_ld) == 1, "sync load mtp kv+history");
+
+    uint32_t cow_s = 211u, cow_d = 250u;
+    require_api(perfuse_cuda_kv_copy_blocks(handle, &cow_s, 1, &cow_d, 1), "cow copy_blocks 211->250");
+
+    require_api(perfuse_cuda_checkpoint_load_async(handle, ckpt_mtp), "load ckpt_mtp");
+    require(perfuse_cuda_checkpoint_sync(handle, ckpt_mtp) == PERFUSE_CUDA_CKPT_READY_GPU, "sync ckpt_mtp gpu");
+    require_api(perfuse_cuda_checkpoint_restore(handle, ckpt_mtp, 32, 192, nullptr, 0), "restore ckpt_mtp");
+
+    std::vector<int32_t> bt_mtp_restored(32);
+    for (int i = 0; i < 32; ++i) bt_mtp_restored[i] = 200 + i;
+    bt_mtp_restored[11] = 250; // Use the CoW-cloned block 250 instead of 211!
+
+    std::vector<uint32_t> got_mtp_counts;
+    std::vector<uint32_t> got_mtp_toks = run_4_mtp_rounds(32, first_mtp, bt_mtp_restored, got_mtp_counts);
+    perfuse_cuda_release_seq(handle, 32);
+    perfuse_cuda_checkpoint_free(handle, ckpt_mtp);
+    perfuse_cuda_kv_host_free(handle, mtp_hslots.data(), 12);
+
+    require(got_mtp_counts == ref_mtp_counts && got_mtp_toks == ref_mtp_toks,
+            "restored MTP rounds (with d_history + CoW block) must match cold MTP rounds exactly");
+    std::printf("[PASS] 3.0 bpw restored MTP rounds + d_history + CoW copy_blocks: 4 rounds (%zu tokens) exact match!\n",
+                got_mtp_toks.size());
 
     // ------------------------------------------------------------------------
     // 4b. 31K (31,272 tokens = 1,955 INT4 KV pages) + 61.6 MiB Checkpoint PCIe Bench & Exactness
@@ -846,6 +1058,7 @@ int main(int argc, char** argv) {
         run_strata_kv_roundtrip(true, false, true);
         run_strata_kv_roundtrip(true, true, true);
         test_checkpoint_pool_roundtrip();
+        test_unaligned_cow_generation_and_overflow();
 
         // Real 3.0 bpw RTX 4090 verification (when --model is supplied)
         if (!model_dir.empty()) {

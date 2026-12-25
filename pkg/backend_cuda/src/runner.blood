@@ -128,6 +128,12 @@ shareable extern service CudaFfi {
     fn checkpoint_poll(handle: u64, ckpt_id: u64) -> i32 = "perfuse_cuda_checkpoint_poll"
     fn checkpoint_sync(handle: u64, ckpt_id: u64) -> i32 = "perfuse_cuda_checkpoint_sync"
     fn checkpoint_free(handle: u64, ckpt_id: u64) = "perfuse_cuda_checkpoint_free"
+    fn checkpoint_trim_gpu_pool(handle: u64, keep_free: u32) -> u64 = "perfuse_cuda_checkpoint_trim_gpu_pool"
+    fn kv_copy_blocks(
+        handle: u64,
+        src_blocks: [u32],
+        dst_blocks: [u32],
+    ) -> i32 = "perfuse_cuda_kv_copy_blocks"
     fn kv_offload_async(
         handle: u64,
         gpu_blocks: [u32],
@@ -474,6 +480,20 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
 
     fn free_checkpoint(handle: u64, ckpt_id: u64) {
         CudaFfi.checkpoint_free(handle, ckpt_id)
+    }
+
+    fn trim_checkpoint_gpu_pool(handle: u64, keep_free: u32) -> u64 {
+        CudaFfi.checkpoint_trim_gpu_pool(handle, keep_free)
+    }
+
+    fn copy_kv_blocks(
+        handle: u64,
+        src_blocks: [u32],
+        dst_blocks: [u32],
+    ) fails { core.EngineError } {
+        if CudaFfi.kv_copy_blocks(handle, src_blocks, dst_blocks) != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
     }
 
     fn offload_kv_pages_async(
