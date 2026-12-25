@@ -2218,6 +2218,180 @@ test "regression #8: vision cache over-budget uses temporary lease and encode fa
         let _ = collect_events(move ch_fail)
         assert d.cache.img_cache.len() == 0u64
         assert d.cache.ledger.vision_cache_bytes_used == 0u64
+    }
+}
 
+test "regression bg-1: background offload does not livelock partial-tail CoW admission (4x16 blocks, 42 -> 62 tokens)" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32, async_kv_polls_pending: 1u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        // 4 GPU blocks (block_size=16 -> 64 tokens capacity), Host L2 enabled.
+        // Req A: 42 tokens (3 blocks, partial tail of 10 tokens -> 1 free GPU block < low_water=2).
+        // Req B: same 42-token prefix extended to 62 tokens (4 blocks total).
+        let model = test_qwen4_model(4u32, 16u32, 64u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 1u32,
+            host_cache_tokens: 256u64,
+            max_num_batched_tokens: 64u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let p42 = make_prompt(100u32, 42u32)
+        let ch_a = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p42.clone(), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_a.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (_, fa, ca) = collect_events_with_cache(move ch_a)
+        assert fa == .Some(core.FinishReason.Length) && ca == 0u64
+
+        // Now enqueue Req B (same 42-token prefix + 20 new tokens = 62 tokens) while A's background
+        // offload may still be pending. Must finish cleanly in a few steps (no 64-round CoW/reset livelock!).
+        let p62 = p42.clone()
+        for k in 0u32..20u32 { p62.push(300u32 + k) }
+        let ch_b = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p62.clone(), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_b.sink()), mut d.waiting, mut d.next_id)
+        let steps = 0u32
+        while !d.idle() && steps < 16u32 {
+            let _ = d.step(model, cfg)
+            steps += 1u32
+        }
+        assert d.idle()
+        let (_, fb, cb) = collect_events_with_cache(move ch_b)
+        assert fb == .Some(core.FinishReason.Length) && cb == 42u64
+    }
+}
+
+test "regression bg-2: persistent KV offload failure pauses background retries and allows run_engine_actor clean exit" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 4u32,
+        fail_all_kv_offloads: true,
+        async_kv_polls_pending: 1u32,
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        // Part A: With TestDriver idle ticks, a failing background KV offload pauses after 1 failed attempt (no infinite retry).
+        let model = test_qwen4_model(4u32, 4u32, 32u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 1u32,
+            host_cache_tokens: 64u64,
+            max_num_batched_tokens: 16u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(make_prompt(10u32, 10u32), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (_, f1) = collect_events(move ch1)
+        assert f1 == .Some(core.FinishReason.Length)
+
+        // Drive 8 idle ticks: first pending offload fails & pauses; subsequent ticks must NOT re-submit.
+        for _ in 0u32..8u32 {
+            let _ = d.step(model, cfg)
+        }
+        assert d.cache.inflight_kv_offloads.is_empty()
+        assert d.cache.bg_kv_offload_paused
+        let off_count = std.sync.Shared.with_mutex(st, { s => s.kv_offloads })
+        assert off_count == 1u32
+
+        // Part B: run_engine_actor with failing KV offload exits cleanly once cmd_ch closes!
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.kv_offloads = 0u32
+            s.async_kv_polls_pending = 2u32
+        })
+        let actor_model = test_qwen4_model(4u32, 4u32, 32u32, false)?
+        let cmd_ch = std.sync.Channel.new<EngineRequest>(4u64)
+        let ev_ch = std.sync.Channel.new<TokenEvent>(16u64)
+        let tx = cmd_ch.sink()
+        match tx.try_send(EngineRequest.new(
+            make_prompt(50u32, 10u32), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ev_ch.sink(),
+        )) {
+            .Ok(()) => ()
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                EngineRequest.drop_unused(move item)
+                assert false
+            }
+        }
+        // Close sender so cmd_ch closes right after the request is queued; actor must finish request & exit cleanly!
+        std.sync.Sink.release(move tx)
+        run_engine_actor(move actor_model, move cmd_ch, cfg)
+        let (_, f_actor) = collect_events(move ev_ch)
+        assert f_actor == .Some(core.FinishReason.Length)
+        assert std.sync.Shared.with_mutex(st, { s => s.kv_offloads == 0u32 })
+    }
+}
+
+test "regression bg-3: background checkpoint offload skips O(N) rescans when no victim is eligible" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(32u32, 4u32, 64u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 256u64,
+            max_num_batched_tokens: 64u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Commit 4 distinct prompts (with bg offload disabled during seeding) to fill all 4 GPU checkpoint slots,
+        // and pin all 4 with active leases so no victim is eligible!
+        let pinned = Vec.new_linear<kv.PrefixLease>()
+        for k in 0u32..4u32 {
+            let p = make_prompt(10u32 + k * 50u32, 4u32)
+            let ch = std.sync.Channel.new<TokenEvent>(16u64)
+            enqueue(EngineRequest.new(p.clone(), 1u32, core.SamplingParams.greedy(),
+                std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+            while !d.idle() {
+                let _ = step_once(
+                    model, mut d.cache, cfg,
+                    mut d.waiting, mut d.running,
+                    mut d.batch, mut d.spec_batch,
+                    mut d.out, mut d.spec_counts, mut d.spec_suffix,
+                    mut d.pending,
+                    false,
+                )
+            }
+            let _ = collect_events(move ch)
+            let units = kv.encode_cache_units(p.view_of(), [], 0xFFFFFFFFu32)
+            pinned.push_linear(d.cache.radix.match_prefix(units.view_of(), true))
+        }
+        assert d.cache.ledger.gpu_checkpoints_used == 4u32
+
+        // Reset scan counter and mark dirty once; 5 consecutive ticks must scan ONCE and then O(1) skip!
+        d.cache.bg_ckpt_scans = 0u64
+        d.cache.bg_ckpt_offload_dirty = true
+        for _ in 0u32..5u32 {
+            let _ = d.step(model, cfg)
+        }
+        assert d.cache.bg_ckpt_scans == 1u64
+        assert !d.cache.bg_ckpt_offload_dirty
+        assert d.cache.inflight_ckpt_offloads.is_empty()
+
+        // Releasing one pinned lease via release_prefix_lease marks dirty again -> next tick scans & offloads!
+        let one_opt: Option<kv.PrefixLease> = try {
+            Option<kv.PrefixLease>.Some(pinned.pop_linear()?)
+        } catch {
+            NotFound => Option<kv.PrefixLease>.None
+        }
+        if move one_opt is .Some(l) {
+            cache_release_prefix_lease(mut d.cache, move l)
+        }
+        assert d.cache.bg_ckpt_offload_dirty
+        let _ = d.step(model, cfg)
+        assert d.cache.bg_ckpt_scans == 2u64
+        assert !d.cache.inflight_ckpt_offloads.is_empty() || std.sync.Shared.with_mutex(st, { s => s.ckpt_offloads >= 1u32 })
+
+        std.Vec.drain_with(move pinned, { move l => cache_release_prefix_lease(mut d.cache, move l) })
     }
 }

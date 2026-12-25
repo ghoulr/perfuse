@@ -100,6 +100,9 @@ priv linear struct EngineCache {
     inflight_kv_offloads: Vec<InflightKvOffload>
     inflight_ckpt_offloads: Vec<InflightCkptOffload>
     held_mid_ckpts: u32 = 0u32
+    bg_kv_offload_paused: bool = false
+    bg_ckpt_offload_dirty: bool = false
+    bg_ckpt_scans: u64 = 0u64
     prefix_enabled: bool
     is_hybrid: bool
     state_pool_ok: bool
@@ -226,6 +229,11 @@ priv fn EngineCache.avail_host_ckpt_slots(cache: EngineCache) -> u64 {
     }
 }
 
+priv fn cache_release_prefix_lease(mut cache: EngineCache, move lease: kv.PrefixLease) {
+    cache.radix.release_lease(move lease)
+    cache.bg_ckpt_offload_dirty = true
+}
+
 priv fn EngineCache.sync_ledger_gpu_ckpts(mut cache: EngineCache) {
     let expected = cache.radix.gpu_checkpoint_count() + cache.held_mid_ckpts
     while cache.ledger.gpu_checkpoints_used > expected {
@@ -278,6 +286,9 @@ priv fn EngineCache.poll_async_transfers(mut cache: EngineCache, model: core.Loa
                 } catch {
                     _ => false
                 }
+                if !ok {
+                    cache.bg_kv_offload_paused = true
+                }
                 for i in 0u64..ops.len() {
                     let g = if ok && i < gens.len() { gens[i] } else { 0u64 }
                     let _ = cache.radix.complete_kv_offload(ops[i].node_id, ok, g)
@@ -304,12 +315,15 @@ priv fn EngineCache.poll_async_transfers(mut cache: EngineCache, model: core.Loa
             }
             if !found {
                 let _ = kv.finalize_checkpoint_offload(mut cache.ledger, mut cache.radix, item.node_id, item.ckpt_id, false)
+                cache.bg_ckpt_offload_dirty = false
             } else if status == .Pending {
                 cache.inflight_ckpt_offloads.push(item)
             } else if status == .ReadyHost {
                 let _ = kv.finalize_checkpoint_offload(mut cache.ledger, mut cache.radix, item.node_id, item.ckpt_id, true)
+                cache.bg_ckpt_offload_dirty = true
             } else {
                 let _ = kv.finalize_checkpoint_offload(mut cache.ledger, mut cache.radix, item.node_id, item.ckpt_id, false)
+                cache.bg_ckpt_offload_dirty = false
                 if status == .Failed {
                     if cache.radix.drop_node_checkpoint(item.node_id) is .Some(cid) {
                         cache.free_checkpoint_by_id(cid, model)
@@ -338,6 +352,9 @@ priv fn EngineCache.sync_one_kv_offload(mut cache: EngineCache, model: core.Load
                 _ => false
             }
             sync_ok = ok
+            if !ok {
+                cache.bg_kv_offload_paused = true
+            }
             for i in 0u64..ops.len() {
                 let g = if ok && i < gens.len() { gens[i] } else { 0u64 }
                 let _ = cache.radix.complete_kv_offload(ops[i].node_id, ok, g)
@@ -352,11 +369,12 @@ priv fn EngineCache.sync_one_kv_offload(mut cache: EngineCache, model: core.Load
 
 /// Proactively initiates non-blocking L1->L2 KV and checkpoint offloads below low-watermark
 /// so background D2H transfers overlap with GPU compute and are harvested by `poll_async_transfers`.
+/// Only called after scheduling/admission when no waiting requests are queued and `cmd_rx` is open.
 priv fn EngineCache.maybe_background_offload(mut cache: EngineCache, model: core.LoadedModel) needs { core.ModelRunner } {
     if !cache.prefix_enabled || !cache.state_pool_ok { return }
 
-    // 1. Low-watermark non-blocking KV offload.
-    if cache.radix.config.total_host_slots > 0u32 && cache.inflight_kv_offloads.is_empty() {
+    // 1. Low-watermark non-blocking KV offload (paused after failure until cache state changes).
+    if !cache.bg_kv_offload_paused && cache.radix.config.total_host_slots > 0u32 && cache.inflight_kv_offloads.is_empty() {
         let low_water = std.num.min(32u64, std.num.max(2u64, cache.total_gpu_blocks.to_u64() / 4u64))
         let free_now = cache.radix.free_gpu_count()
         if free_now < low_water && cache.radix.evictable_gpu_leaves() > 0u64 {
@@ -364,7 +382,9 @@ priv fn EngineCache.maybe_background_offload(mut cache: EngineCache, model: core
             let pfx = kv.EvictedResources {}
             let ops = cache.radix.plan_gpu_offloads(batch_n, mut pfx)
             cache.apply_evictions(pfx, model)
-            if !ops.is_empty() {
+            if ops.is_empty() {
+                cache.bg_kv_offload_paused = true
+            } else {
                 let gpu_blks: Vec<u32> = Vec.with_capacity(ops.len())
                 let host_slots: Vec<u32> = Vec.with_capacity(ops.len())
                 let out_gens: Vec<u64> = Vec.with_capacity(ops.len())
@@ -391,6 +411,7 @@ priv fn EngineCache.maybe_background_offload(mut cache: EngineCache, model: core
                         gens: out_gens,
                     })
                 } else {
+                    cache.bg_kv_offload_paused = true
                     for op in ops {
                         let _ = cache.radix.complete_kv_offload(op.node_id, false, 0u64)
                     }
@@ -400,10 +421,12 @@ priv fn EngineCache.maybe_background_offload(mut cache: EngineCache, model: core
     }
 
     // 2. Proactive non-blocking checkpoint offload when GPU checkpoint slots are full.
-    if cache.is_hybrid && cache.inflight_ckpt_offloads.is_empty() &&
+    // `bg_ckpt_offload_dirty` avoids O(N) Radix Tree rescans when no victim is eligible or offload failed.
+    if cache.bg_ckpt_offload_dirty && cache.is_hybrid && cache.inflight_ckpt_offloads.is_empty() &&
         cache.ledger.max_gpu_checkpoints > 0u32 &&
         cache.ledger.gpu_checkpoints_used >= cache.ledger.max_gpu_checkpoints &&
         cache.avail_host_ckpt_slots() > 0u64 {
+        cache.bg_ckpt_scans += 1u64
         if cache.radix.select_checkpoint_victim(.Gpu) is .Some(v) {
             if cache.radix.mark_checkpoint_offload_pending(v.node_id) {
                 let started = false
@@ -420,9 +443,12 @@ priv fn EngineCache.maybe_background_offload(mut cache: EngineCache, model: core
                 if started {
                     cache.inflight_ckpt_offloads.push(InflightCkptOffload { node_id: v.node_id, ckpt_id: v.ckpt_id })
                 } else {
+                    cache.bg_ckpt_offload_dirty = false
                     let _ = cache.radix.complete_checkpoint_offload(v.node_id, v.ckpt_id, false)
                 }
             }
+        } else {
+            cache.bg_ckpt_offload_dirty = false
         }
     }
 }
@@ -447,8 +473,10 @@ priv fn EngineCache.sync_one_ckpt_offload(mut cache: EngineCache, model: core.Lo
     }
     if status == .ReadyHost {
         let _ = kv.finalize_checkpoint_offload(mut cache.ledger, mut cache.radix, item.node_id, item.ckpt_id, true)
+        cache.bg_ckpt_offload_dirty = true
     } else {
         let _ = kv.finalize_checkpoint_offload(mut cache.ledger, mut cache.radix, item.node_id, item.ckpt_id, false)
+        cache.bg_ckpt_offload_dirty = false
         if status == .Failed {
             if cache.radix.drop_node_checkpoint(item.node_id) is .Some(cid) {
                 cache.free_checkpoint_by_id(cid, model)
@@ -995,6 +1023,8 @@ priv fn seq_release_resources(
                     new_blks.view_of(),
                     ckpt_id_opt,
                 )
+                cache.bg_kv_offload_paused = false
+                cache.bg_ckpt_offload_dirty = true
                 cache.apply_evictions(fx, model)
 
                 // Attach any intermediate chunk checkpoint captured during long prefill.
@@ -1004,6 +1034,7 @@ priv fn seq_release_resources(
                     if cache.held_mid_ckpts > 0u32 { cache.held_mid_ckpts -= 1u32 }
                     if leaf_id != 0u64 && cache.radix.attach_checkpoint_at_len(leaf_id, prefix_len, mid_id).is_none() {
                         cache.checkpoints.push_linear(move mid_lease)
+                        cache.bg_ckpt_offload_dirty = true
                     } else {
                         model.free_checkpoint(move mid_lease)
                         cache.ledger.release_checkpoint()
@@ -1019,7 +1050,7 @@ priv fn seq_release_resources(
     // Release any remaining uncommitted blocks, lease, or mid checkpoint.
     drop_mid_checkpoint(mut s, mut cache, model)
     if std.mem.replace(mut s.prefix_lease, Option<kv.PrefixLease>.None) is .Some(lease) {
-        cache.radix.release_lease(move lease)
+        cache_release_prefix_lease(mut cache, move lease)
     }
     s.prefix_blocks.clear()
     let rem_blks = std.mem.replace(mut s.owned_blocks, [])
@@ -1044,7 +1075,7 @@ priv fn seq_drop(
     if move g is .Some(m) { grammar.Matcher.close(move m) }
     model.release_images(move leases)
     std.Vec.drain_with(move feature_leases, { move fl => cache.img_cache.release(move fl) })
-    if move prefix_lease is .Some(l) { cache.radix.release_lease(move l) }
+    if move prefix_lease is .Some(l) { cache_release_prefix_lease(mut cache, move l) }
     if move mid_checkpoint is .Some(mc) {
         let MidCheckpoint { lease, .. } = move mc
         model.free_checkpoint(move lease)
@@ -1202,7 +1233,8 @@ priv fn drain_new_requests(
     while true {
         match cmd_rx.try_recv() {
             .Ok(req) => enqueue(move req, mut waiting, mut next_seq_id)
-            .Err(_) => break
+            .Err(.Empty) => break
+            .Err(.Closed) => return false
         }
     }
     true
@@ -1261,7 +1293,7 @@ priv fn prepend_waiting(
 priv fn reset_kv(mut s: SeqState, mut cache: EngineCache, model: core.LoadedModel) needs { core.ModelRunner } {
     drop_mid_checkpoint(mut s, mut cache, model)
     if std.mem.replace(mut s.prefix_lease, Option<kv.PrefixLease>.None) is .Some(lease) {
-        cache.radix.release_lease(move lease)
+        cache_release_prefix_lease(mut cache, move lease)
     }
     s.prefix_blocks.clear()
     let blks = std.mem.replace(mut s.owned_blocks, [])
@@ -1610,6 +1642,7 @@ priv fn admit_prefix_cache(
         }
         let _ = cache.ledger.reserve_checkpoint()
         let _ = cache.radix.set_checkpoint_residency(lease.checkpoint_node, .Gpu)
+        cache.bg_ckpt_offload_dirty = true
     }
 
     // 3. CoW tail block copy when matched ends mid-page without exclusive tail_writer lock.
@@ -1665,7 +1698,7 @@ priv fn admit_prefix_cache(
     }
 
     let prev = std.mem.replace(mut s.prefix_lease, Option<kv.PrefixLease>.Some(move lease))
-    if move prev is .Some(old) { cache.radix.release_lease(move old) }
+    if move prev is .Some(old) { cache_release_prefix_lease(mut cache, move old) }
     s.prefix_blocks = prefix_blks
     s.owned_blocks = cow_owned
     matched
@@ -2640,13 +2673,13 @@ priv fn step_once(
     mut spec_counts: Vec<u32>,
     mut spec_suffix: Vec<u32>,
     mut pending: Option<core.StepTicket>,
+    allow_bg_offload: bool = true,
 ) -> bool needs { core.ModelRunner, EngineNotifier } {
     let capacity = std.num.min(
         model.meta.config.max_seq_len.to_u64(),
         cache.total_gpu_blocks.to_u64() * cache.block_size.to_u64(),
     )
     cache.poll_async_transfers(model)
-    cache.maybe_background_offload(model)
     filter_cancelled(mut waiting, mut cache, model)
     let flushed = flush_running_pending(mut running, mut cache, model)
 
@@ -2669,6 +2702,9 @@ priv fn step_once(
                 mut out, mut spec_counts, mut spec_suffix,
                 widths.view_of(), capacity, cfg.record_draft_stats,
             )
+            if allow_bg_offload && waiting.is_empty() {
+                cache.maybe_background_offload(model)
+            }
             return ran || drained_woke || flushed
         }
         // If draining finished all sequences or made them ineligible, continue seamlessly to ordinary scheduling.
@@ -2736,6 +2772,10 @@ priv fn step_once(
             maybe_capture_mid_checkpoint(mut running, mut cache, model, cfg)
         }
     }
+    // Start proactive background offloads only AFTER scheduling/admission and when no waiting requests are queued.
+    if allow_bg_offload && waiting.is_empty() {
+        cache.maybe_background_offload(model)
+    }
     retired || sent
 }
 
@@ -2775,12 +2815,17 @@ pub fn run_engine_actor(
     let init_healthy = model.is_healthy()
     EngineNotifier.health_changed(true, init_healthy, if init_healthy { "" } else { "model backend unhealthy" })
     let last_healthy = init_healthy
+    let cmd_closed = false
 
     while true {
-        let need_block = waiting.is_empty() && running.is_empty() && pending.is_none() &&
+        let need_block = !cmd_closed && waiting.is_empty() && running.is_empty() && pending.is_none() &&
             cache.inflight_kv_offloads.is_empty() && cache.inflight_ckpt_offloads.is_empty()
-        let keep_going = drain_new_requests(cmd_rx, mut waiting, mut next_seq_id, need_block)
-        if !keep_going && waiting.is_empty() && running.is_empty() && pending.is_none() {
+        if !cmd_closed {
+            if !drain_new_requests(cmd_rx, mut waiting, mut next_seq_id, need_block) {
+                cmd_closed = true
+            }
+        }
+        if cmd_closed && waiting.is_empty() && running.is_empty() && pending.is_none() {
             break
         }
         let woke = step_once(
@@ -2789,6 +2834,7 @@ pub fn run_engine_actor(
             mut batch, mut spec_batch,
             mut out_tokens, mut spec_counts, mut spec_suffix,
             mut pending,
+            !cmd_closed,
         )
         let now_healthy = model.is_healthy()
         if now_healthy != last_healthy {
@@ -2804,8 +2850,10 @@ pub fn run_engine_actor(
             if backpressured {
                 EngineNotifier.wake()
             }
-            if cmd_rx.recv_timeout(100000u64) is .Ok(req) {
-                enqueue(move req, mut waiting, mut next_seq_id)
+            if !cmd_closed {
+                if cmd_rx.recv_timeout(100000u64) is .Ok(req) {
+                    enqueue(move req, mut waiting, mut next_seq_id)
+                }
             }
         }
     }
