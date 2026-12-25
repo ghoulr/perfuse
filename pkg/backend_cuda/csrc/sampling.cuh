@@ -133,7 +133,7 @@ __device__ __forceinline__ void row_argmax_256(
 }
 
 __device__ __forceinline__ bool is_greedy_temperature(float temperature) {
-    if (!(temperature > 0.0f) || temperature <= 1e-7f) return true;
+    if (!(temperature > 0.0f)) return true;
     return !isfinite(1.0f / temperature);
 }
 

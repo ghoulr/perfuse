@@ -407,7 +407,38 @@ void test_lossless_rejection_sampling() {
         check_cuda(cudaDeviceSynchronize(), "sync 1c tiny temp verify");
         require(d_to.download<uint32_t>(1)[0] == 47u && d_ta.download<uint8_t>(1)[0] == 0u,
                 "1c speculative_verify_row_kernel T=1e-40 must return argmax 47 and reject draft 13");
-        std::printf("[PASS] Test 1c: Deterministic Top-P (V=8320, 0/2048 OOB, 6x identical) & T=1e-40 overflow guard\n");
+
+        // Positive small temperature T = 1e-7f must remain stochastic (not forced greedy) on tied maxima.
+        std::vector<fp16> tie_row(V, __float2half(-2.0f));
+        tie_row[13] = __float2half(5.25f);
+        tie_row[47] = __float2half(5.25f);
+        constexpr int TIE_TRIALS = 512;
+        std::vector<fp16> tie_batch(static_cast<size_t>(TIE_TRIALS) * V);
+        std::vector<GpuSamplingParams> tie_params(TIE_TRIALS);
+        for (int n = 0; n < TIE_TRIALS; ++n) {
+            std::memcpy(tie_batch.data() + static_cast<size_t>(n) * V, tie_row.data(), V * sizeof(fp16));
+            tie_params[n] = {0x9988776655443322ULL, static_cast<uint64_t>(n), 1e-7f, 1.0f, 0u, 0u};
+        }
+        DevBuf d_tb, d_tbp, d_tbo;
+        d_tb.upload(tie_batch);
+        d_tbp.upload(tie_params);
+        d_tbo.alloc(TIE_TRIALS * sizeof(uint32_t));
+        sample_logits_kernel<fp16><<<TIE_TRIALS, 256>>>(
+            d_tb.as<fp16>(), d_tbp.as<GpuSamplingParams>(), d_tbo.as<uint32_t>(), TIE_TRIALS, V);
+        check_cuda(cudaGetLastError(), "1c T=1e-7 tie sample");
+        check_cuda(cudaDeviceSynchronize(), "sync 1c T=1e-7 tie");
+        auto tie_got = d_tbo.download<uint32_t>(TIE_TRIALS);
+        int cnt13 = 0, cnt47 = 0;
+        for (uint32_t tok : tie_got) {
+            if (tok == 13u) ++cnt13;
+            else if (tok == 47u) ++cnt47;
+            else require(false, "1c T=1e-7 sampled non-maximum token " + std::to_string(tok));
+        }
+        require(cnt13 > 180 && cnt47 > 180,
+                "1c T=1e-7 tied maxima must remain stochastic, got 13=" + std::to_string(cnt13) +
+                " 47=" + std::to_string(cnt47));
+        std::printf("[PASS] Test 1c: Deterministic Top-P (V=8320, 0/2048 OOB, 6x identical), T=1e-40 overflow guard & T=1e-7 stochastic tie (%d/%d)\n",
+                    cnt13, cnt47);
     }
 }
 
