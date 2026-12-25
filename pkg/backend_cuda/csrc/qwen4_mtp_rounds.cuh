@@ -119,12 +119,8 @@ __global__ void ple_conv_commit_kernel(
 // ============================================================================
 
 struct alignas(16) RoundMetaPod {
-    GpuSamplingParams draft_sampling[MAX_ROUND_DRAFTS];
     GpuSamplingParams verify_sampling[MAX_ROUND_VERIFY];
-
     uint32_t draft_tokens[MAX_ROUND_DRAFTS];
-    uint32_t draft_positions[MAX_ROUND_DRAFTS];
-    int32_t draft_slots[MAX_ROUND_DRAFTS];
     uint32_t draft_contexts[MAX_ROUND_DRAFTS];
     uint32_t draft_starts[2];
     uint32_t draft_indices[1];
@@ -136,18 +132,46 @@ struct alignas(16) RoundMetaPod {
     uint32_t verify_starts[2];
     uint32_t verify_indices[MAX_ROUND_VERIFY];
 
-    uint32_t refill_tokens[MAX_ROUND_VERIFY - 1];
-    uint32_t refill_positions[MAX_ROUND_VERIFY - 1];
-    int32_t refill_slots[MAX_ROUND_VERIFY - 1];
-    uint32_t refill_contexts[1];
     uint32_t refill_starts[2];
 
     int32_t draft_hidden_src[1];
     int32_t seq_slot[1];
     uint8_t seq_reset[1];
-    uint8_t _pad[3];
     uint32_t period;
 };
+
+// Generate positions and physical slots from the device page table.
+// Refill uses the verification rows after the anchor.
+__global__ void prepare_round_kernel(RoundMetaPod* pod, const int32_t* blocks, uint32_t block_size,
+                                     int slot, uint32_t position, uint32_t anchor, uint32_t drafts,
+                                     uint32_t period) {
+    const uint32_t i = threadIdx.x;
+    if (i > drafts) return;
+    const uint32_t pos = position + i;
+    pod->verify_sampling[i] = {0ULL, 0ULL, 0.0f, 1.0f, 0U, 0U};
+    pod->verify_tokens[i] = i == 0 ? anchor : ~(i - 1);
+    pod->verify_positions[i] = pos;
+    pod->verify_slots[i] = blocks[pos / block_size] * block_size + pos % block_size;
+    pod->verify_indices[i] = i;
+    if (i < drafts && i < MAX_ROUND_DRAFTS) {
+        pod->draft_tokens[i] = i == 0 ? anchor : ~0u;
+        pod->draft_contexts[i] = pos + 1;
+    }
+    if (i == 0) {
+        pod->period = period;
+        pod->draft_starts[0] = 0;
+        pod->draft_starts[1] = 1;
+        pod->draft_indices[0] = 0;
+        pod->verify_contexts[0] = position + drafts + 1;
+        pod->verify_starts[0] = 0;
+        pod->verify_starts[1] = drafts + 1;
+        pod->refill_starts[0] = 0;
+        pod->refill_starts[1] = drafts;
+        pod->draft_hidden_src[0] = -(slot + 2);
+        pod->seq_slot[0] = slot;
+        pod->seq_reset[0] = 0;
+    }
+}
 
 struct RoundPleWorkItem {
     const qwen4::NgramTable* ngram = nullptr;
@@ -189,10 +213,10 @@ struct RoundsEngine {
     bool require_subset_head = false;
     bool wide_suffix = false;
     // Fixed device buffers for CUDA Graph stability (allocated once at finalize).
-    PinnedBuf h_meta;
     DeviceBuf d_meta;
     PinnedBuf h_block_table;
     DeviceBuf d_block_table;
+    uint32_t uploaded_blocks = 0;
 
     DeviceBuf d_result;    // [MAX_ROUND_VERIFY + 2] uint32: [A, tok_0..tok_W, optional next period]
     PinnedBuf h_result;    // [MAX_ROUND_VERIFY + 2] uint32
@@ -296,7 +320,6 @@ struct RoundsEngine {
 #endif
         const uint32_t rows = wide_suffix ? MAX_ROUND_VERIFY : MAX_ROUND_DRAFTS + 1;
 
-        h_meta.ensure(sizeof(RoundMetaPod));
         d_meta.ensure(sizeof(RoundMetaPod));
         h_block_table.ensure(static_cast<size_t>(st.graph_max_blocks) * sizeof(int32_t));
         d_block_table.ensure(static_cast<size_t>(st.graph_max_blocks) * sizeof(int32_t));
@@ -399,10 +422,10 @@ struct RoundsEngine {
 
     static StepMetadata make_draft_meta(RoundMetaPod* pod, int32_t* bt, uint32_t k) {
         StepMetadata m{};
-        m.sampling = &pod->draft_sampling[k];
+        m.sampling = pod->verify_sampling;
         m.tokens = &pod->draft_tokens[k];
-        m.positions = &pod->draft_positions[k];
-        m.slots = &pod->draft_slots[k];
+        m.positions = &pod->verify_positions[k];
+        m.slots = &pod->verify_slots[k];
         m.contexts = &pod->draft_contexts[k];
         m.starts = pod->draft_starts;
         m.indices = pod->draft_indices;
@@ -426,10 +449,10 @@ struct RoundsEngine {
     static StepMetadata make_refill_meta(RoundMetaPod* pod, int32_t* bt) {
         StepMetadata m{};
         m.sampling = nullptr;
-        m.tokens = pod->refill_tokens;
-        m.positions = pod->refill_positions;
-        m.slots = pod->refill_slots;
-        m.contexts = pod->refill_contexts;
+        m.tokens = pod->verify_tokens + 1;
+        m.positions = pod->verify_positions + 1;
+        m.slots = pod->verify_slots + 1;
+        m.contexts = pod->verify_contexts;
         m.starts = pod->refill_starts;
         m.indices = nullptr;
         m.tables = bt;
@@ -629,7 +652,12 @@ struct RoundsEngine {
         if (!blocks || blocks_len < needed_blocks || blocks_len > INT_MAX) {
             throw std::runtime_error("submit_mtp_round block table too small or null");
         }
-        for (size_t b = 0; b < blocks_len; ++b) {
+        // The pinned mirror holds a validated prefix for this fixed KV pool.
+        // Compare physical IDs, since a slot may be reused or its pages remapped.
+        auto* staged = h_block_table.as<int32_t>();
+        const uint32_t common = std::min(uploaded_blocks, needed_blocks);
+        const size_t first = std::mismatch(blocks, blocks + common, staged).first - blocks;
+        for (size_t b = first; b < blocks_len; ++b) {
             if (blocks[b] < 0 || static_cast<uint32_t>(blocks[b]) >= st.num_kv_blocks) {
                 throw std::runtime_error("submit_mtp_round invalid physical block id");
             }
@@ -670,59 +698,21 @@ struct RoundsEngine {
             captured_head_gen = draft_head.buf_gen;
         }
 
-        auto slot_for = [&](uint32_t pos) -> int32_t {
-            return blocks[pos / st.block_size] * static_cast<int32_t>(st.block_size) +
-                   static_cast<int32_t>(pos % st.block_size);
-        };
-
-        // Populate pinned round metadata and block table.
-        auto* pod = h_meta.as<RoundMetaPod>();
-        std::memset(pod, 0, sizeof(RoundMetaPod));
-        pod->period = progress[seq_slot].period;
-        const uint32_t draft_steps = wide ? 1 : drafts;
-        for (uint32_t k = 0; k < draft_steps; ++k) {
-            pod->draft_sampling[k] = {0ULL, 0ULL, 0.0f, 1.0f, 0U, 0U};
-            pod->draft_tokens[k] = (k == 0) ? anchor : static_cast<uint32_t>(~static_cast<int32_t>(0));
-            pod->draft_positions[k] = position + k;
-            pod->draft_slots[k] = slot_for(position + k);
-            pod->draft_contexts[k] = position + 1 + k;
+        // Only one round can be in flight. Preserve the tail on a shorter match.
+        auto* d_bt = d_block_table.as<int32_t>();
+        if (first < needed_blocks) {
+            const size_t bytes = (needed_blocks - first) * sizeof(int32_t);
+            uploaded_blocks = 0;
+            std::memcpy(staged + first, blocks + first, bytes);
+            check_cuda(cudaMemcpyAsync(d_bt + first, staged + first, bytes, cudaMemcpyHostToDevice, st.stream),
+                       "upload round block_table");
+            uploaded_blocks = needed_blocks;
         }
-        pod->draft_starts[0] = 0;
-        pod->draft_starts[1] = 1;
-        pod->draft_indices[0] = 0;
-
-        for (uint32_t i = 0; i < K; ++i) {
-            pod->verify_sampling[i] = {0ULL, 0ULL, 0.0f, 1.0f, 0U, 0U};
-            pod->verify_tokens[i] = (i == 0) ? anchor : static_cast<uint32_t>(~static_cast<int32_t>(i - 1));
-            pod->verify_positions[i] = position + i;
-            pod->verify_slots[i] = slot_for(position + i);
-            pod->verify_indices[i] = i;
-        }
-        pod->verify_contexts[0] = static_cast<uint32_t>(end_ctx);
-        pod->verify_starts[0] = 0;
-        pod->verify_starts[1] = K;
-
-        for (uint32_t i = 0; i < drafts; ++i) {
-            pod->refill_tokens[i] = static_cast<uint32_t>(~static_cast<int32_t>(i));
-            pod->refill_positions[i] = position + 1 + i;
-            pod->refill_slots[i] = slot_for(position + 1 + i);
-        }
-        pod->refill_contexts[0] = static_cast<uint32_t>(end_ctx);
-        pod->refill_starts[0] = 0;
-        pod->refill_starts[1] = drafts;
-
-        pod->draft_hidden_src[0] = -(seq_slot + 2);
-        pod->seq_slot[0] = seq_slot;
-        pod->seq_reset[0] = 0;
-        std::memcpy(h_block_table.ptr, blocks, static_cast<size_t>(needed_blocks) * sizeof(int32_t));
-        check_cuda(cudaMemcpyAsync(d_meta.ptr, h_meta.ptr, sizeof(RoundMetaPod),
-                                   cudaMemcpyHostToDevice, st.stream), "upload round meta");
-        check_cuda(cudaMemcpyAsync(d_block_table.ptr, h_block_table.ptr,
-                                   static_cast<size_t>(needed_blocks) * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, st.stream), "upload round block_table");
 
         auto* d_pod = d_meta.as<RoundMetaPod>();
-        int32_t* d_bt = d_block_table.as<int32_t>();
+        prepare_round_kernel<<<1, MAX_ROUND_VERIFY, 0, st.stream>>>(
+            d_pod, d_bt, st.block_size, seq_slot, position, anchor, drafts, progress[seq_slot].period);
+        check_cuda(cudaGetLastError(), "prepare_round_kernel");
         const int w_idx = wide ? MAX_ROUND_DRAFTS : drafts - 1;
 
         // 1. Try history lookup before running the autoregressive MTP draft graph.
