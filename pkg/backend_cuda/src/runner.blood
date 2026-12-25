@@ -138,6 +138,58 @@ shareable extern service CudaFfi {
         prefix_len: u32,
     ) -> i32 = "perfuse_cuda_qwen4_restore_prefix_snapshot"
     fn clear_prefix_snapshot(handle: u64) = "perfuse_cuda_qwen4_clear_prefix_snapshot"
+    fn state_pool_configure(
+        handle: u64,
+        host_kv_tokens: u64,
+        max_gpu_checkpoints: u32,
+        max_host_checkpoints: u32,
+    ) -> i32 = "perfuse_cuda_state_pool_configure"
+    fn state_pool_info(
+        handle: u64,
+        mut out_info: core.StatePoolInfo,
+    ) -> i32 = "perfuse_cuda_state_pool_info"
+    fn checkpoint_save(
+        handle: u64,
+        seq_id: u64,
+        prefix_len: u32,
+        tail_tokens: [u32],
+        mut out_ckpt_id: u64,
+    ) -> i32 = "perfuse_cuda_checkpoint_save"
+    fn checkpoint_restore(
+        handle: u64,
+        ckpt_id: u64,
+        seq_id: u64,
+        prefix_len: u32,
+        tail_tokens: [u32],
+    ) -> i32 = "perfuse_cuda_checkpoint_restore"
+    fn checkpoint_offload_async(handle: u64, ckpt_id: u64) -> i32 = "perfuse_cuda_checkpoint_offload_async"
+    fn checkpoint_load_async(handle: u64, ckpt_id: u64) -> i32 = "perfuse_cuda_checkpoint_load_async"
+    fn checkpoint_poll(handle: u64, ckpt_id: u64) -> i32 = "perfuse_cuda_checkpoint_poll"
+    fn checkpoint_sync(handle: u64, ckpt_id: u64) -> i32 = "perfuse_cuda_checkpoint_sync"
+    fn checkpoint_free(handle: u64, ckpt_id: u64) = "perfuse_cuda_checkpoint_free"
+    fn checkpoint_trim_gpu_pool(handle: u64, keep_free: u32) -> u64 = "perfuse_cuda_checkpoint_trim_gpu_pool"
+    fn kv_copy_blocks(
+        handle: u64,
+        src_blocks: [u32],
+        dst_blocks: [u32],
+    ) -> i32 = "perfuse_cuda_kv_copy_blocks"
+    fn kv_offload_async(
+        handle: u64,
+        gpu_blocks: [u32],
+        host_slots: [u32],
+        mut out_gens: [u64],
+        mut out_op_id: u64,
+    ) -> i32 = "perfuse_cuda_kv_offload_async"
+    fn kv_load_async(
+        handle: u64,
+        host_slots: [u32],
+        expected_gens: [u64],
+        gpu_blocks: [u32],
+        mut out_op_id: u64,
+    ) -> i32 = "perfuse_cuda_kv_load_async"
+    fn kv_transfer_poll(handle: u64, op_id: u64) -> i32 = "perfuse_cuda_kv_transfer_poll"
+    fn kv_transfer_sync(handle: u64, op_id: u64) -> i32 = "perfuse_cuda_kv_transfer_sync"
+    fn kv_host_free(handle: u64, host_slots: [u32], expected_gens: [u64]) = "perfuse_cuda_kv_host_free"
     fn release_seq(handle: u64, seq_id: u64) = "perfuse_cuda_release_seq"
     fn destroy(handle: u64) = "perfuse_cuda_destroy"
 }
@@ -170,6 +222,15 @@ priv fn check_quantization(raw: str, fp8: u8) fails { core.EngineError } {
     } catch {
         std.json.Bad { .. } => fail core.EngineError.InvalidConfig { msg: "invalid quantization_config" }
         _ => ?
+    }
+}
+
+priv fn decode_transfer_status(code: i32) -> core.TransferStatus {
+    match code {
+        0i32 => .Pending
+        1i32 => .ReadyGpu
+        2i32 => .ReadyHost
+        _ => .Failed
     }
 }
 
@@ -450,6 +511,142 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
 
     fn clear_prefix_snapshot(handle: u64) {
         CudaFfi.clear_prefix_snapshot(handle)
+    }
+
+    fn configure_state_pool(handle: u64, config: core.StatePoolConfig) fails { core.EngineError } {
+        let rc = CudaFfi.state_pool_configure(
+            handle, config.host_kv_tokens, config.max_gpu_checkpoints, config.max_host_checkpoints
+        )
+        if rc != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+    }
+
+    fn state_pool_info(handle: u64) -> core.StatePoolInfo fails { core.EngineError } {
+        let info = core.StatePoolInfo {}
+        if CudaFfi.state_pool_info(handle, mut info) != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+        info
+    }
+
+    fn save_checkpoint(
+        handle: u64,
+        seq_id: u64,
+        prefix_len: u32,
+        tail_tokens: [u32],
+    ) -> u64 fails { core.EngineError } {
+        let ckpt_id = 0u64
+        if CudaFfi.checkpoint_save(handle, seq_id, prefix_len, tail_tokens, mut ckpt_id) != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+        ckpt_id
+    }
+
+    fn restore_checkpoint(
+        handle: u64,
+        ckpt_id: u64,
+        seq_id: u64,
+        prefix_len: u32,
+        tail_tokens: [u32],
+    ) fails { core.EngineError } {
+        if CudaFfi.checkpoint_restore(handle, ckpt_id, seq_id, prefix_len, tail_tokens) != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+    }
+
+    fn offload_checkpoint_async(handle: u64, ckpt_id: u64) -> bool fails { core.EngineError } {
+        let rc = CudaFfi.checkpoint_offload_async(handle, ckpt_id)
+        if rc < 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+        rc != 0i32
+    }
+
+    fn load_checkpoint_async(handle: u64, ckpt_id: u64) fails { core.EngineError } {
+        if CudaFfi.checkpoint_load_async(handle, ckpt_id) != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+    }
+
+    fn poll_checkpoint(handle: u64, ckpt_id: u64) -> core.TransferStatus fails { core.EngineError } {
+        let rc = CudaFfi.checkpoint_poll(handle, ckpt_id)
+        if rc < 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+        decode_transfer_status(rc)
+    }
+
+    fn sync_checkpoint(handle: u64, ckpt_id: u64) -> core.TransferStatus fails { core.EngineError } {
+        let rc = CudaFfi.checkpoint_sync(handle, ckpt_id)
+        if rc < 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+        decode_transfer_status(rc)
+    }
+
+    fn free_checkpoint(handle: u64, ckpt_id: u64) {
+        CudaFfi.checkpoint_free(handle, ckpt_id)
+    }
+
+    fn trim_checkpoint_gpu_pool(handle: u64, keep_free: u32) -> u64 {
+        CudaFfi.checkpoint_trim_gpu_pool(handle, keep_free)
+    }
+
+    fn copy_kv_blocks(
+        handle: u64,
+        src_blocks: [u32],
+        dst_blocks: [u32],
+    ) fails { core.EngineError } {
+        if CudaFfi.kv_copy_blocks(handle, src_blocks, dst_blocks) != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+    }
+
+    fn offload_kv_pages_async(
+        handle: u64,
+        gpu_blocks: [u32],
+        host_slots: [u32],
+        mut out_gens: [u64],
+    ) -> u64 fails { core.EngineError } {
+        let op_id = 0u64
+        if CudaFfi.kv_offload_async(handle, gpu_blocks, host_slots, mut out_gens, mut op_id) != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+        op_id
+    }
+
+    fn load_kv_pages_async(
+        handle: u64,
+        host_slots: [u32],
+        expected_gens: [u64],
+        gpu_blocks: [u32],
+    ) -> u64 fails { core.EngineError } {
+        let op_id = 0u64
+        if CudaFfi.kv_load_async(handle, host_slots, expected_gens, gpu_blocks, mut op_id) != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+        op_id
+    }
+
+    fn poll_kv_transfer(handle: u64, op_id: u64) -> i32 fails { core.EngineError } {
+        let rc = CudaFfi.kv_transfer_poll(handle, op_id)
+        if rc < 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+        rc
+    }
+
+    fn sync_kv_transfer(handle: u64, op_id: u64) -> bool fails { core.EngineError } {
+        let rc = CudaFfi.kv_transfer_sync(handle, op_id)
+        if rc < 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+        rc != 0i32
+    }
+
+    fn free_host_kv_slots(handle: u64, host_slots: [u32], expected_gens: [u64]) {
+        CudaFfi.kv_host_free(handle, host_slots, expected_gens)
     }
 
     fn destroy_model(handle: u64) {

@@ -142,6 +142,48 @@ pub struct MtpResult {
     pub suffix_ready: bool = false
 }
 
+/// Configuration for the unified GPU L1 + Host Pinned L2 state cache pool.
+@derive(Copy)
+pub struct StatePoolConfig {
+    pub host_kv_tokens: u64 = 0u64
+    pub max_gpu_checkpoints: u32 = 4u32
+    pub max_host_checkpoints: u32 = 16u32
+}
+
+/// Exact device and host cache geometry queried by the Blood VRAM budget ledger.
+@repr(C) @derive(Copy)
+pub struct StatePoolInfo {
+    pub kv_page_bytes_gpu: u64 = 0u64
+    pub kv_page_bytes_host: u64 = 0u64
+    pub checkpoint_bytes: u64 = 0u64
+    pub host_kv_capacity_pages: u32 = 0u32
+    pub host_kv_allocated_pages: u32 = 0u32
+    pub gpu_checkpoints_used: u32 = 0u32
+    pub host_checkpoints_used: u32 = 0u32
+}
+
+/// Residency / async transfer state for a multi-tier checkpoint handle.
+@derive(Copy, Eq, Show)
+pub enum TransferStatus {
+    Pending
+    ReadyGpu
+    ReadyHost
+    Failed
+}
+
+/// Zero-leak linear handle to a recurrent state checkpoint managed by the backend.
+pub linear struct CheckpointLease {
+    priv owner: u64
+    pub id: u64
+    pub prefix_len: u32
+}
+
+/// Zero-leak linear ticket for an asynchronous Strata GPU<->Host KV page batch transfer.
+pub linear struct KvTransferTicket {
+    priv owner: u64
+    pub op_id: u64
+}
+
 pub service ModelRunner {
     fn init_model(meta: ModelMeta) -> u64 fails { EngineError }
     fn configure_draft(_handle: u64, _vocab_size: u32) fails { EngineError } {
@@ -209,6 +251,73 @@ pub service ModelRunner {
         fail EngineError.InvalidConfig { msg: "prefix snapshots require the CUDA backend" }
     }
     fn clear_prefix_snapshot(_handle: u64) {}
+    fn configure_state_pool(_handle: u64, _config: StatePoolConfig) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "unified state cache pool requires the CUDA backend" }
+    }
+    fn state_pool_info(_handle: u64) -> StatePoolInfo fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "unified state cache pool requires the CUDA backend" }
+    }
+    fn save_checkpoint(
+        _handle: u64,
+        _seq_id: u64,
+        _prefix_len: u32,
+        _tail_tokens: [u32],
+    ) -> u64 fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "multi-checkpoint state cache requires the CUDA backend" }
+    }
+    fn restore_checkpoint(
+        _handle: u64,
+        _ckpt_id: u64,
+        _seq_id: u64,
+        _prefix_len: u32,
+        _tail_tokens: [u32],
+    ) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "multi-checkpoint state cache requires the CUDA backend" }
+    }
+    fn offload_checkpoint_async(_handle: u64, _ckpt_id: u64) -> bool fails { EngineError } {
+        false
+    }
+    fn load_checkpoint_async(_handle: u64, _ckpt_id: u64) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "multi-checkpoint state cache requires the CUDA backend" }
+    }
+    fn poll_checkpoint(_handle: u64, _ckpt_id: u64) -> TransferStatus fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "multi-checkpoint state cache requires the CUDA backend" }
+    }
+    fn sync_checkpoint(_handle: u64, _ckpt_id: u64) -> TransferStatus fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "multi-checkpoint state cache requires the CUDA backend" }
+    }
+    fn free_checkpoint(_handle: u64, _ckpt_id: u64) {}
+    fn trim_checkpoint_gpu_pool(_handle: u64, _keep_free: u32) -> u64 { 0u64 }
+    fn copy_kv_blocks(
+        _handle: u64,
+        _src_blocks: [u32],
+        _dst_blocks: [u32],
+    ) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "KV CoW block copy requires the CUDA backend" }
+    }
+    fn offload_kv_pages_async(
+        _handle: u64,
+        _gpu_blocks: [u32],
+        _host_slots: [u32],
+        mut _out_gens: [u64],
+    ) -> u64 fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "Strata KV transfer requires the CUDA backend" }
+    }
+    fn load_kv_pages_async(
+        _handle: u64,
+        _host_slots: [u32],
+        _expected_gens: [u64],
+        _gpu_blocks: [u32],
+    ) -> u64 fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "Strata KV transfer requires the CUDA backend" }
+    }
+    fn poll_kv_transfer(_handle: u64, _op_id: u64) -> i32 fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "Strata KV transfer requires the CUDA backend" }
+    }
+    fn sync_kv_transfer(_handle: u64, _op_id: u64) -> bool fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "Strata KV transfer requires the CUDA backend" }
+    }
+    fn free_host_kv_slots(_handle: u64, _host_slots: [u32], _expected_gens: [u64]) {}
     fn release_seq(handle: u64, seq_id: u64)
     fn destroy_model(handle: u64)
 }
@@ -446,6 +555,132 @@ pub fn LoadedModel.restore_prefix_snapshot(
 
 pub fn LoadedModel.clear_prefix_snapshot(m: LoadedModel) needs { ModelRunner } {
     ModelRunner.clear_prefix_snapshot(m.handle)
+}
+
+pub fn LoadedModel.configure_state_pool(
+    m: LoadedModel,
+    config: StatePoolConfig,
+) needs { ModelRunner } fails { EngineError } {
+    ModelRunner.configure_state_pool(m.handle, config)?
+}
+
+pub fn LoadedModel.state_pool_info(m: LoadedModel) -> StatePoolInfo needs { ModelRunner } fails { EngineError } {
+    ModelRunner.state_pool_info(m.handle)?
+}
+
+pub fn LoadedModel.save_checkpoint(
+    m: LoadedModel,
+    seq_id: u64,
+    prefix_len: u32,
+    tail_tokens: [u32],
+) -> CheckpointLease needs { ModelRunner } fails { EngineError } {
+    let id = ModelRunner.save_checkpoint(m.handle, seq_id, prefix_len, tail_tokens)?
+    CheckpointLease { owner: m.handle, id, prefix_len }
+}
+
+pub fn LoadedModel.restore_checkpoint(
+    m: LoadedModel,
+    lease: CheckpointLease,
+    dst_seq_id: u64,
+    tail_tokens: [u32],
+) needs { ModelRunner } fails { EngineError } {
+    assert lease.owner == m.handle
+    ModelRunner.restore_checkpoint(m.handle, lease.id, dst_seq_id, lease.prefix_len, tail_tokens)?
+}
+
+pub fn LoadedModel.offload_checkpoint_async(
+    m: LoadedModel,
+    lease: CheckpointLease,
+) -> bool needs { ModelRunner } fails { EngineError } {
+    assert lease.owner == m.handle
+    ModelRunner.offload_checkpoint_async(m.handle, lease.id)?
+}
+
+pub fn LoadedModel.load_checkpoint_async(
+    m: LoadedModel,
+    lease: CheckpointLease,
+) needs { ModelRunner } fails { EngineError } {
+    assert lease.owner == m.handle
+    ModelRunner.load_checkpoint_async(m.handle, lease.id)?
+}
+
+pub fn LoadedModel.poll_checkpoint(
+    m: LoadedModel,
+    lease: CheckpointLease,
+) -> TransferStatus needs { ModelRunner } fails { EngineError } {
+    assert lease.owner == m.handle
+    ModelRunner.poll_checkpoint(m.handle, lease.id)?
+}
+
+pub fn LoadedModel.sync_checkpoint(
+    m: LoadedModel,
+    lease: CheckpointLease,
+) -> TransferStatus needs { ModelRunner } fails { EngineError } {
+    assert lease.owner == m.handle
+    ModelRunner.sync_checkpoint(m.handle, lease.id)?
+}
+
+pub fn LoadedModel.free_checkpoint(m: LoadedModel, move lease: CheckpointLease) needs { ModelRunner } {
+    let CheckpointLease { owner, id, .. } = move lease
+    assert owner == m.handle
+    ModelRunner.free_checkpoint(m.handle, id)
+}
+
+pub fn LoadedModel.trim_checkpoint_gpu_pool(m: LoadedModel, keep_free: u32 = 0u32) -> u64 needs { ModelRunner } {
+    ModelRunner.trim_checkpoint_gpu_pool(m.handle, keep_free)
+}
+
+pub fn LoadedModel.copy_kv_blocks(
+    m: LoadedModel,
+    src_blocks: [u32],
+    dst_blocks: [u32],
+) needs { ModelRunner } fails { EngineError } {
+    ModelRunner.copy_kv_blocks(m.handle, src_blocks, dst_blocks)?
+}
+
+pub fn LoadedModel.offload_kv_pages_async(
+    m: LoadedModel,
+    gpu_blocks: [u32],
+    host_slots: [u32],
+    mut out_gens: [u64],
+) -> KvTransferTicket needs { ModelRunner } fails { EngineError } {
+    let op_id = ModelRunner.offload_kv_pages_async(m.handle, gpu_blocks, host_slots, mut out_gens)?
+    KvTransferTicket { owner: m.handle, op_id }
+}
+
+pub fn LoadedModel.load_kv_pages_async(
+    m: LoadedModel,
+    host_slots: [u32],
+    expected_gens: [u64],
+    gpu_blocks: [u32],
+) -> KvTransferTicket needs { ModelRunner } fails { EngineError } {
+    let op_id = ModelRunner.load_kv_pages_async(m.handle, host_slots, expected_gens, gpu_blocks)?
+    KvTransferTicket { owner: m.handle, op_id }
+}
+
+pub fn LoadedModel.poll_kv_transfer(
+    m: LoadedModel,
+    ticket: KvTransferTicket,
+) -> i32 needs { ModelRunner } fails { EngineError } {
+    assert ticket.owner == m.handle
+    ModelRunner.poll_kv_transfer(m.handle, ticket.op_id)?
+}
+
+pub fn LoadedModel.sync_kv_transfer(
+    m: LoadedModel,
+    move ticket: KvTransferTicket,
+) -> bool needs { ModelRunner } fails { EngineError } {
+    let KvTransferTicket { owner, op_id } = move ticket
+    assert owner == m.handle
+    ModelRunner.sync_kv_transfer(m.handle, op_id)?
+}
+
+pub fn LoadedModel.free_host_kv_slots(
+    m: LoadedModel,
+    host_slots: [u32],
+    expected_gens: [u64],
+) needs { ModelRunner } {
+    ModelRunner.free_host_kv_slots(m.handle, host_slots, expected_gens)
 }
 
 pub struct GenerateResult {

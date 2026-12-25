@@ -69,6 +69,8 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_ngram.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/speculative_proposer.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_mtp_rounds.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kv_transfer.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/state_cache.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/q5_k.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/cohere.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/cohere_mel.cuh"
@@ -128,3 +130,16 @@ add_custom_command(
     VERBATIM
 )
 add_custom_target(check_logit_mask DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_logit_mask")
+
+set(STATE_CACHE_TEST "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test_cuda_state_cache.cu")
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_state_cache"
+    COMMAND "${CLANGXX_BIN}" ${CUDA_FLAGS} -Wall -Wextra -x cuda "${STATE_CACHE_TEST}"
+        -x none ${CUDA_RUNTIME} "${OUT_SO}" "-Wl,-rpath,${CMAKE_CURRENT_BINARY_DIR}"
+        -o "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_state_cache"
+    DEPENDS "${STATE_CACHE_TEST}" "${CMAKE_CURRENT_SOURCE_DIR}/kv_transfer.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/state_cache.cuh" "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_kv.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.h" "${OUT_SO}"
+    VERBATIM
+)
+add_custom_target(check_state_cache DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_state_cache")
