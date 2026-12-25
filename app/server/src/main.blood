@@ -4,8 +4,8 @@ priv const HELP: str = r#"Usage: perfuse-server --model DIR [options]
   --model-id NAME            Override the served model name
   --backend cuda             Use the native CUDA backend (default)
   --host HOST --port PORT    Bind to localhost, 127.0.0.1 or 0.0.0.0 (default 127.0.0.1:8000)
-  --mode solo|parallel       Prefer latency (default) or continuous batching
-  --max-num-seqs N           Active requests (Solo 1-2, default 2; Parallel default 16)
+  --concurrent N             Max active concurrent requests, N >= 1 (default 1)
+  --host-cache-tokens SIZE   Host pinned L2 prefix cache tokens, 0 disables, K/M suffix (default 4M)
   --max-queue N              In-flight request limit (default 64)
   --max-seq-len N            Per-request context limit (default 4096)
   --num-kv-blocks N          Shared 16-token pages (default: one full context, at least 512)
@@ -28,7 +28,7 @@ Default request parameters (overridden per field by client requests)
   --seed N                   RNG seed, 0 uses a random seed (default 0)
   --max-tokens N             Generation limit (default 512 chat, 256 completion)
 
-Qwen4 Solo with --draft-model mtp and greedy sampling
+Qwen4 speculative decoding with --draft-model mtp
   --num-draft-tokens N       Fix the draft count (1-7); omit for adaptive MTP and up to 31 history tokens
   --dynamic-draft            Use N as an adaptive ceiling instead
   --record-draft-stats       Report verification counters in /health
@@ -87,8 +87,8 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let offload_mib = 0u32
     let image_limit = core.ImageLimit.model_default()
     let defaults = api.GenerationDefaults.standard()
-    let mode = engine.ScheduleMode.Solo
-    let max_num_seqs = 0u32
+    let max_concurrent = engine.DEFAULT_CONCURRENT
+    let host_cache_tokens = engine.DEFAULT_HOST_CACHE_TOKENS
     let prefix_caching = true
     let max_batched_tokens = 512u32
     let use_fp8 = false
@@ -151,23 +151,38 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
             }
             num_kv_blocks = v.to_u32()
             i = i + 2u64
-        } else if arg == "--mode" && i + 1u64 < args.len() {
-            let name = args[i + 1u64]
-            if name == "solo" {
-                mode = .Solo
-            } else if name == "parallel" {
-                mode = .Parallel
+        } else if arg == "--concurrent" || arg.starts_with("--concurrent=") {
+            let raw = if arg == "--concurrent" {
+                if i + 1u64 >= args.len() {
+                    fail core.EngineError.InvalidConfig { msg: "missing value for --concurrent" }
+                }
+                i += 2u64
+                args[i - 1u64]
             } else {
-                fail core.EngineError.InvalidConfig { msg: "invalid --mode (use solo or parallel): $name" }
+                i += 1u64
+                arg[13u64..arg.len()]
             }
-            i += 2u64
-        } else if arg == "--max-num-seqs" && i + 1u64 < args.len() {
-            let v = parse_u64_flag(args[i + 1u64], "--max-num-seqs")?
+            let v = parse_u64_flag(raw, "--concurrent")?
             if v == 0u64 || v > 0xFFFFFFFFu64 {
-                fail core.EngineError.InvalidConfig { msg: "invalid --max-num-seqs: $v" }
+                fail core.EngineError.InvalidConfig { msg: "invalid --concurrent (must be >= 1): $v" }
             }
-            max_num_seqs = v.to_u32()
-            i = i + 2u64
+            max_concurrent = v.to_u32()
+        } else if arg == "--host-cache-tokens" || arg.starts_with("--host-cache-tokens=") {
+            let raw = if arg == "--host-cache-tokens" {
+                if i + 1u64 >= args.len() {
+                    fail core.EngineError.InvalidConfig { msg: "missing value for --host-cache-tokens" }
+                }
+                i += 2u64
+                args[i - 1u64]
+            } else {
+                i += 1u64
+                arg[20u64..arg.len()]
+            }
+            host_cache_tokens = try {
+                kv.parse_host_cache_tokens(raw)?
+            } catch {
+                std.Malformed { .. } => fail core.EngineError.InvalidConfig { msg: "invalid --host-cache-tokens (use 0 or integer with optional K/M suffix): $raw" }
+            }
         } else if arg == "--max-batched-tokens" && i + 1u64 < args.len() {
             let v = parse_u64_flag(args[i + 1u64], "--max-batched-tokens")?
             if v == 0u64 || v > 0xFFFFFFFFu64 {
@@ -186,7 +201,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         } else if arg == "--draft-model" && i + 1u64 < args.len() {
             draft_model = args[i + 1u64].clone()
             if draft_model.is_empty() {
-                fail core.EngineError.InvalidConfig { msg: "empty --draft-model (use mtp for Qwen4 solo, ngram, or an EAGLE3 directory)" }
+                fail core.EngineError.InvalidConfig { msg: "empty --draft-model (use mtp for Qwen4, ngram, or an EAGLE3 directory)" }
             }
             i += 2u64
         } else if arg == "--num-draft-tokens" {
@@ -277,15 +292,6 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     if num_kv_blocks == 0u32 {
         num_kv_blocks = std.num.max(512u32, context_blocks)
     }
-    if max_num_seqs == 0u32 {
-        max_num_seqs = if mode == .Solo { engine.SOLO_SLOTS } else { engine.PARALLEL_DEFAULT_SEQS }
-    }
-    if mode == .Solo && max_num_seqs > engine.SOLO_SLOTS {
-        fail core.EngineError.InvalidConfig { msg: "solo accepts at most 2 active sequences, use --mode parallel for more" }
-    }
-    if draft_model == "mtp" && mode != .Solo {
-        fail core.EngineError.InvalidConfig { msg: "--draft-model mtp is only supported with --mode solo on Qwen4" }
-    }
     if has_window {
         if mtp_config.ngram_size == .Some(0u32) {
             fail core.EngineError.InvalidConfig { msg: "--ngram-window conflicts with --ngram-size 0" }
@@ -301,7 +307,9 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     }
     mtp_config.wide_suffix = draft_model == "mtp" && draft_tokens == 0u32 && max_batched_tokens > core.SUFFIX_DRAFTS
     let engine_cfg = engine.EngineConfig {
-        mode, max_num_seqs, prefix_caching,
+        max_concurrent,
+        host_cache_tokens: if prefix_caching { host_cache_tokens } else { 0u64 },
+        prefix_caching,
         max_num_batched_tokens: max_batched_tokens,
         mtp_draft_steps: if draft_tokens == 0u32 { engine.MAX_MTP_DRAFTS } else { draft_tokens },
         dynamic_draft: dynamic_draft || draft_tokens == 0u32,
@@ -332,14 +340,14 @@ priv fn run_server(
 
         let t1 = std.perf.now_ns()
         let batch_limit = std.num.min(cfg.engine_cfg.max_num_batched_tokens.to_u64(),
-            cfg.max_seq_len.to_u64() * cfg.engine_cfg.max_num_seqs.to_u64()).to_u32()
+            cfg.max_seq_len.to_u64() * cfg.engine_cfg.max_concurrent.to_u64()).to_u32()
         let model = core.LoadedModel.from_dir(
             cfg.model_dir, cfg.max_seq_len, cfg.num_kv_blocks, core.KV_BLOCK_SIZE, cfg.use_fp8,
             cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, cfg.enable_vision, cfg.mtp_config, batch_limit, cfg.prefill,
         )?
         let model_ms = (std.perf.now_ns() - t1) / 1000000u64
 
-        std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=cuda, mode=${cfg.engine_cfg.mode}, max_num_seqs=${cfg.engine_cfg.max_num_seqs}, fp8=${cfg.use_fp8}, prefill=${cfg.prefill}, vision=${model.supports_images()}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model}, offload_mib=${cfg.offload_mib}, kv_blocks=${cfg.num_kv_blocks}x${core.KV_BLOCK_SIZE})")
+        std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=cuda, concurrent=${cfg.engine_cfg.max_concurrent}, host_cache_tokens=${cfg.engine_cfg.host_cache_tokens}, fp8=${cfg.use_fp8}, prefill=${cfg.prefill}, vision=${model.supports_images()}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model}, offload_mib=${cfg.offload_mib}, kv_blocks=${cfg.num_kv_blocks}x${core.KV_BLOCK_SIZE})")
         if model.mtp_rounds {
             let suffix = if cfg.mtp_config.ngram_size is .Some(n) { "$n" } else { "auto" }
             let blocks = if cfg.mtp_config.vocab_blocks is .Some(n) { "$n" } else { "auto" }

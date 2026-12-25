@@ -699,7 +699,7 @@ pub fn LoadedModel.generate_stream(
     images: Vec<Image> = [],
 ) -> FinishReason needs { ModelRunner } fails { EngineError } {
     if m.mtp_rounds {
-        fail EngineError.InvalidConfig { msg: "--draft-model mtp is only supported in solo server mode" }
+        fail EngineError.InvalidConfig { msg: "--draft-model mtp is only supported by perfuse-server" }
     }
     m.validate_prompt(prompt_ids)?
     let bs = m.block_size.to_u64()

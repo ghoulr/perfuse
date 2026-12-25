@@ -328,6 +328,38 @@ pub fn RadixStateCache.evictable_gpu_leaves(c: RadixStateCache) -> u64 {
     c.gpu_prob_leaves.len() + c.gpu_prot_leaves.len()
 }
 
+/// Returns total GPU blocks immediately free OR reclaimable via recursive Leaf-First eviction
+/// (all GPU nodes not pinned by active leases or in-flight KV offloads).
+pub fn RadixStateCache.available_gpu_blocks(c: RadixStateCache) -> u64 {
+    let pinned: Set<u64> = Set.new()
+    let keys = c.nodes.keys_view()
+    for i in 0u64..keys.len() {
+        let nid = keys[i]
+        let .Some(node) = c.nodes.lookup(nid) else { continue }
+        if node.kv_residency == .Gpu && (node.refs > 0u32 || node.offload_pending || node.tail_writer) {
+            let cur = nid
+            while cur != 0u64 && !pinned.contains(cur) {
+                pinned.insert(cur)
+                cur = match c.nodes.lookup(cur) {
+                    .Some(n) => n.parent
+                    .None => 0u64
+                }
+            }
+        }
+    }
+    let reclaimable = 0u64
+    for i in 0u64..keys.len() {
+        let nid = keys[i]
+        if pinned.contains(nid) { continue }
+        if c.nodes.lookup(nid) is .Some(node) {
+            if node.kv_residency == .Gpu && node.gpu_block.is_some() {
+                reclaimable += 1u64
+            }
+        }
+    }
+    c.free_gpu_blocks.len() + reclaimable
+}
+
 pub fn RadixStateCache.free_host_count(c: RadixStateCache) -> u64 {
     c.free_host_slots.len()
 }
@@ -1593,6 +1625,46 @@ pub fn RadixStateCache.drop_node_checkpoint(mut c: RadixStateCache, node_id: u64
     .Some(ck.ckpt_id)
 }
 
+/// Attaches a GPU checkpoint captured at an ancestor chunk boundary (`target_len`) along
+/// the path ending at `leaf_node_id`. Returns `.Some(ckpt_id)` if the ancestor already has
+/// a checkpoint or could not be found (so the caller can free the unused checkpoint).
+pub fn RadixStateCache.attach_checkpoint_at_len(
+    mut c: RadixStateCache,
+    leaf_node_id: u64,
+    target_len: u64,
+    ckpt_id: u64,
+) -> Option<u64> {
+    let cur = leaf_node_id
+    while cur != 0u64 {
+        let .Some(node) = c.nodes.lookup(cur) else { break }
+        if node.token_end == target_len {
+            if node.invalidated || node.checkpoint.is_some() {
+                return .Some(ckpt_id)
+            }
+            c.tick += 1u64
+            let is_anchor = c.config.anchor_interval_tokens > 0u64
+                && node.token_end % c.config.anchor_interval_tokens == 0u64
+            node.checkpoint = .Some(CheckpointMeta {
+                ckpt_id,
+                residency: .Gpu,
+                exact_len: node.token_end.to_u32(),
+                superseded: false,
+                is_anchor,
+                offload_pending: false,
+                last_touch: c.tick,
+            })
+            c.nodes.insert(cur, node)
+            c.gpu_checkpoint_count += 1u32
+            return .None
+        }
+        if node.token_end < target_len {
+            break
+        }
+        cur = node.parent
+    }
+    .Some(ckpt_id)
+}
+
 // ============================================================================
 // Deterministic VRAM Budget Ledger (J2)
 // ============================================================================
@@ -1807,6 +1879,20 @@ pub fn ImageFeatureCache.evict_one(mut c: ImageFeatureCache) -> Option<(u64, u64
     .Some((entry.image_id, entry.bytes))
 }
 
+pub fn ImageFeatureCache.drain_all_ids(mut c: ImageFeatureCache) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    let keys = c.entries.keys_view()
+    for i in 0u64..keys.len() {
+        if c.entries.lookup(keys[i]) is .Some(entry) {
+            ids.push(entry.image_id)
+        }
+    }
+    c.entries = Map.new()
+    c.idle_lru = std.OrderedMap.new()
+    c.total_bytes = 0u64
+    ids
+}
+
 pub fn finalize_checkpoint_offload(
     mut ledger: VramBudgetLedger,
     mut radix: RadixStateCache,
@@ -1935,10 +2021,25 @@ pub fn plan_vram_for_vision(
     plan
 }
 
+@derive(Copy, Eq)
+pub enum ImagePlanKind {
+    SkipPrefix
+    ReuseCached
+    EncodeNew
+}
+
 pub linear enum ImagePlanAction {
     SkipPrefix { span_index: u64 }
     ReuseCached { span_index: u64, lease: ImageFeatureLease }
     EncodeNew { span_index: u64, key: ImageCacheKey }
+}
+
+pub fn ImagePlanAction.unpack(move a: ImagePlanAction) -> (ImagePlanKind, u64, Option<ImageFeatureLease>) {
+    match move a {
+        .SkipPrefix { span_index } => (.SkipPrefix, span_index, .None)
+        .ReuseCached { span_index, lease } => (.ReuseCached, span_index, .Some(move lease))
+        .EncodeNew { span_index, .. } => (.EncodeNew, span_index, .None)
+    }
 }
 
 pub fn plan_multimodal_images(

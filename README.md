@@ -2,7 +2,7 @@
 
 Perfuse 是面向单卡本地推理的 OpenAI 兼容服务。Blood 负责请求、分词、调度和资源所有权，原生 CUDA 后端执行模型、采样和 KV 缓存操作。
 
-目前在 RTX 4090 上验证了 Qwen4-35B-A3B EXL3、Qwen3-VL-4B BF16 和 EXL3 的文本与 JPEG 输入。35B 支持量化 Engram、可选的 MTP 投机解码，以及 Solo 模式下的单份可复用纯文本前缀快照（可用 `--no-prefix-caching` 关闭）。服务还可同时加载 Cohere Transcribe 2.0 Q5_K 做语音转写。
+目前在 RTX 4090 上验证了 Qwen4-35B-A3B EXL3、Qwen3-VL-4B BF16 和 EXL3 的文本与 JPEG 输入。35B 支持量化 Engram、通用 MTP 投机解码（`B >= 1`、`T >= 0` 无损拒绝采样及带图后纯文本解码）、以及基于统一 Radix Tree 与 GPU L1 / Host Pinned L2（`--host-cache-tokens`）的多会话与多模态前缀缓存（可用 `--no-prefix-caching` 关闭）。服务还可同时加载 Cohere Transcribe 2.0 Q5_K 做语音转写。
 
 ## 构建
 
@@ -33,10 +33,10 @@ build/perfuse-server --model "$MODEL" --port 8000
 
 ### 24 GiB 单卡同时运行 35B 和语音
 
-将 `MODEL` 设为 EXL3 v3 的 **3.0 bpw** 快照目录，`ASR_MODEL` 设为 Cohere Q5_K 的 GGUF 文件。下面的 32K 配置启用 Solo、动态 MTP、原图输入和语音，允许两条聊天请求同时推进。构建时需启用 nvJPEG。
+将 `MODEL` 设为 EXL3 v3 的 **3.0 bpw** 快照目录，`ASR_MODEL` 设为 Cohere Q5_K 的 GGUF 文件。下面的 32K 配置启用动态 MTP、原图输入和语音，并发上限由 `--concurrent` 控制（默认 `1`，按需增大）。构建时需启用 nvJPEG。
 
 ```sh
-build/perfuse-server --model "$MODEL" --mode solo --port 8000 \
+build/perfuse-server --model "$MODEL" --concurrent=1 --port 8000 \
   --asr-model "$ASR_MODEL" --vision --draft-model mtp --temperature 0 \
   --kv-cache-dtype int4 --max-seq-len 32768 --max-batched-tokens 2048 \
   --offload-mib 0 --record-draft-stats
@@ -54,21 +54,21 @@ build/perfuse-server --model "$MODEL" --mode solo --port 8000 \
 
 把上面的 `--max-seq-len` 改为 `262144` 即可尝试 256K 共享池。[双模型同驻实测](benchmarks/README.md#双模型同驻)在 RTX 4090 上模拟已有占用 2,305 MiB，零卸载完成了长文取回、4K 原图读取和重叠转写，整卡采样峰值约 **24,006 MiB**。驱动也会预留显存，余量很小。建议先看加载日志中的 `free_mib`，再用实际长文和大图核对峰值。显存紧张时先缩短上下文或设置 `--image-max-pixels 2097152`。
 
-### 调度模式
+### 并发控制与投机解码
 
-默认的 `--mode solo` 优先推进第一条请求，第二条可同时运行，后续请求依次排队。指定 `--max-num-seqs 1` 可限制为单路。若希望同时处理更多请求，使用 `--mode parallel`，默认最多 16 路连续批处理，可通过 `--max-num-seqs` 调整。两种模式都用 `--max-queue` 限制在途请求总数，默认 64，超过上限返回 HTTP 429。
+服务采用单一统一连续批处理调度器，通过 `--concurrent=N`（同时兼容 `--concurrent N`，默认 `1`，`N >= 1`）控制同时活跃的请求上限，通过 `--max-queue` 限制在途请求总数（默认 `64`，超过上限返回 HTTP 429）。无论 `--concurrent` 设为多少，运行时当前步仅 1 条活跃序列时自动触发单序列纯 CUDA Graph 快路径，多条活跃序列时自动执行连续批处理与批量投机验证。
 
-使用 35B 模型自带的 MTP 层时，按以下方式启动 Solo 服务，并在请求中设 `temperature: 0`。
+使用 35B 模型自带的 MTP 层时，可在任意 `--concurrent=N` 下启用 `--draft-model mtp`，同时支持贪心（`temperature: 0`）与 `temperature > 0` 的 GPU 无损拒绝采样，以及带图请求预填完成后的纯文本解码投机：
 
 ```sh
-build/perfuse-server --model "$MODEL" --mode solo --draft-model mtp --port 8000
+build/perfuse-server --model "$MODEL" --concurrent=1 --draft-model mtp --port 8000
 ```
 
-单路且无人排队时，Solo 从每轮 3 个候选 token 开始，根据每轮接受的候选数做指数平滑，在 2～4 个之间调整。平滑后的估计达到 2.5 个，或连续两轮各有至少 3 个候选且全部通过时，可扩展到 7 个。剩余预算还会限制候选数。CUDA 12.8 及以上版本先在最近 32K 个 token 中查找与当前末尾完全相同的 24 个 token，命中时尝试沿用其后文，否则由 MTP 层提议。两种提案都由主模型逐个核对，服务只发送已确认的结果。
+每条解码序列从每轮 3 个候选 token 开始，根据每轮接受的候选数做指数平滑，在 2～4 个之间调整。平滑后的估计达到 2.5 个，或连续两轮各有至少 3 个候选且全部通过时，可扩展到 7 个。剩余预算还会限制候选数。CUDA 12.8 及以上版本先在最近 32K 个 token 中查找与当前末尾完全相同的 24 个 token，命中时尝试沿用其后文，否则由 MTP 层提议。两种提案都由主模型逐个核对，服务只发送已确认的结果。
 
-在 3.0 bpw 零卸载配置下，省略 `--num-draft-tokens` 时，GPU 会在每轮结束后检查下一轮能否继续复用历史。若找到匹配，下一轮可以一次验证 **31 个历史候选**，另有 1 个主模型输出。要求 CUDA 12.8+、支持相应张量核心内核的 GPU、`--ngram-size` 至少为 24，且批次、生成长度、上下文和 KV 都能容纳 32 个 token。启动日志中 `wide_suffix=auto` 表示由后端按这些条件选择。指定 `--num-draft-tokens` 即可关闭此扩展，即使同时指定 `--dynamic-draft` 也会遵守给出的上限。
+在 3.0 bpw 零卸载配置下，省略 `--num-draft-tokens` 且当前批次为单路（`B == 1`）时，GPU 会在每轮结束后检查下一轮能否继续复用历史。若找到匹配，下一轮可以一次验证 **31 个历史候选**，另有 1 个主模型输出。要求 CUDA 12.8+、支持相应张量核心内核的 GPU、`--ngram-size` 至少为 24，且批次、生成长度、上下文和 KV 都能容纳 32 个 token。启动日志中 `wide_suffix=auto` 表示由后端按这些条件选择。指定 `--num-draft-tokens` 即可关闭此扩展，即使同时指定 `--dynamic-draft` 也会遵守给出的上限。
 
-采样、双路或预算不足时自动走普通解码。省略 `--draft-model mtp` 即关闭投机解码，CLI 和 Parallel 模式不接受该选项。
+携带结构化输出约束（`response_format` / 强制 `tool_choice`）或预算不足时自动走普通解码（保持 1-step CPU/GPU overlap）。省略 `--draft-model mtp` 即关闭投机解码，CLI 不接受该选项。
 
 要固定每轮草稿数，在 `--draft-model mtp` 后加 `--num-draft-tokens 4`。可选 1～7，另有 1 个主模型输出，所以固定 4 个草稿时 `--max-batched-tokens` 至少为 5。加上 `--dynamic-draft` 则把指定数量作为动态上限。两种设置都会根据剩余生成长度、上下文和可用 KV 页缩短最后几轮。
 
@@ -96,16 +96,17 @@ build/perfuse-server --model "$MODEL" --mode solo --draft-model mtp --port 8000
 | `--seed` | `seed` | 默认 0，随机初始化。需要复现时显式指定非零种子 |
 | `--max-tokens` | `max_tokens`、`max_completion_tokens` | 聊天默认 512，续写 256，CLI 128 |
 
-双模型示例将服务温度设为 0，符合条件的单路请求会使用 MTP。转写后润色若需要采样，可单独在聊天请求中传 `"temperature": 0.1, "top_p": 0.9`。该请求走普通采样，其他请求仍继承启动值。
+双模型示例将服务温度设为 0。转写后润色若需要采样，可单独在聊天请求中传 `"temperature": 0.7, "top_p": 0.9`，同样支持 GPU 无损投机解码。
 
-### 多轮对话
+### 多轮对话与前缀缓存
 
-35B Solo 默认复用纯文本前缀，客户端照常发送完整历史。
+服务默认启用统一 Radix Tree 状态缓存（文本与多模态内容指纹统一编址）及 GPU L1 + Host Pinned L2 分级缓存池，客户端照常发送完整历史：
 
-- **连续追问**。单路贪心请求在 MTP 验证轮遇到结束符后，保留原来的 GPU 序列状态和 KV 页。下一条贪心请求的开头必须逐 token 匹配全部已计算内容，并且至少新增一个 token，才能从上一轮末尾继续。验证轮可能已经计算了结束符后的换行，这部分也要匹配。未命中就释放这份状态。
-- **修改或重复提示**。引擎另保留一份预填快照。在 KV 页、预填分块和 QSA 池都对齐的最后一个完整边界恢复循环状态，至少重算末尾一个 token。修改快照覆盖的内容、物理页被回收或显存不足时会重新预填。
+- **Exact-End + CoW 跨会话复用**：请求完成时自动提交精确末尾 KV 与混合模型递推 Checkpoint（GDN / PLE / MTP carry），支持多会话 A → B → A 切换与多轮追问，并在响应 `usage.prompt_tokens_details.cached_tokens` 中报告命中 token 数。
+- **Host Pinned L2 池（`--host-cache-tokens`）**：默认 `4M`（支持 `0` 关闭及 `K`/`M` 后缀，按需懒分配，空闲 0 字节驻留）。GPU KV 页满时自动将冷前缀异步下沉至主机页锁定内存，命中时校验完整性并回载。
+- **多模态前缀跳过**：多轮图文对话命中前缀时，自动跳过已缓存历史图片的 nvJPEG 与 ViT 编码并保持 MRoPE 位置偏移一致；未命中前缀但图像内容相同时复用共享图像特征缓存。
 
-两种复用都跳过带图请求和 Parallel 模式。复用可能改变浮点舍入和输出，适合单用户本地服务。要测完整预填时间或避免跨请求共享前缀，请使用 `--no-prefix-caching`。参见[多轮实测](benchmarks/README.md#多轮前缀复用)。
+要测完整预填时间或避免跨请求共享前缀，请使用 `--no-prefix-caching`。参见[多轮实测](benchmarks/README.md#多轮前缀复用)。
 
 ### 请求示例
 
@@ -130,7 +131,7 @@ CLI 和服务端默认使用 `--kv-cache-dtype fp16`。Qwen4 的 256 维注意�
 下面的配置给 35B 文本推理分配 262,144 个 token 的共享池。10 层 K/V 共占 1,600 MiB，QSA 每 4 个 token 保留一个池化键，共占 160 MiB。开启 MTP 后，还需为草稿层分配 176 MiB。各序列只保留用于跨块计算和回滚的短历史。模型权重、临时工作区和其他状态另计。单个长请求可能占满池，第二条请求需等待空闲块。
 
 ```sh
-build/perfuse-server --model "$MODEL" --mode solo --kv-cache-dtype int4 \
+build/perfuse-server --model "$MODEL" --concurrent=1 --kv-cache-dtype int4 \
   --max-seq-len 262144 --max-batched-tokens 256
 ```
 
@@ -142,7 +143,7 @@ build/perfuse-server --model "$MODEL" --mode solo --kv-cache-dtype int4 \
 
 ### JPEG 输入
 
-35B 服务端通过 `--vision` 加载视觉编码器。该选项要求构建时启用 nvJPEG，在 4K 上下文下实测增加约 950 MiB 常驻显存。CLI 传入 `--image` 时自动启用。4B 仍默认加载可用的视觉编码器。图片请求走普通解码，同一服务中的纯文本请求仍可使用 MTP。
+35B 服务端通过 `--vision` 加载视觉编码器。该选项要求构建时启用 nvJPEG，在 4K 上下文下实测增加约 950 MiB 常驻显存。CLI 传入 `--image` 时自动启用。4B 仍默认加载可用的视觉编码器。带图请求预填完成后进入纯文本解码阶段同样支持 MTP 投机解码。
 
 支持 8 位基线灰度或 RGB JPEG。服务端接受 `data:image/jpeg;base64,...` 或 `--image-dir` 目录下的单个文件名。多张图片按消息内容中的顺序传入。把 `IMAGE_DIR` 指向含有 `photo.jpg` 的目录，再分别运行服务端和客户端命令。
 
@@ -180,7 +181,7 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
 
 调用时，非流式响应在 `message.tool_calls` 中给出函数名、调用 ID 和 JSON 字符串参数，流式响应在 `delta.tool_calls` 中给出对应内容。客户端应等到 `finish_reason` 为 `tool_calls` 后再核对参数并执行工具，以免执行被截断的请求。随后将完整的 assistant 消息和带相同 `tool_call_id` 的 `role: "tool"` 结果追加到历史。服务端不会执行工具。
 
-默认关闭思考。可用 `reasoning_effort` 选择 `off`、`low`、`high` 或 `xhigh`。暂不支持强制调用、指定函数、`parallel_tool_calls: false`、`strict: true` 和非文本响应格式，传入这些选项会返回 HTTP 400。
+默认关闭思考。可用 `reasoning_effort` 选择 `off`、`low`、`high` 或 `xhigh`。支持增量流式 `tool_calls`、强制工具调用（`tool_choice: "required"` 或指定函数）与结构化输出（`response_format: json_object | json_schema`）。
 
 ## 同时提供语音转写
 

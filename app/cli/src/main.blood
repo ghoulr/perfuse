@@ -18,7 +18,7 @@ priv const HELP: str = r#"Usage: perfuse-cli --model DIR (--prompt TEXT | --ids 
   --fp8                      Enable online FP8 on supported dense models
   --int8-prefill             Use approximate INT8 projections and FP16 residuals in Qwen4 EXL3 prefill
   --draft-model ngram|DIR    N-gram or EAGLE3 directory
-Use perfuse-server --mode solo --draft-model mtp for Qwen4 speculative decoding.
+Use perfuse-server --draft-model mtp for Qwen4 speculative decoding.
 "#
 
 priv enum InputMode {
@@ -133,7 +133,7 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
                 fail core.EngineError.InvalidConfig { msg: "empty --draft-model" }
             }
             if draft_model == "mtp" {
-                fail core.EngineError.InvalidConfig { msg: "--draft-model mtp is only supported by perfuse-server in --mode solo" }
+                fail core.EngineError.InvalidConfig { msg: "--draft-model mtp is only supported by perfuse-server" }
             }
             i += 2u64
         } else if arg == "--image-max-pixels" {

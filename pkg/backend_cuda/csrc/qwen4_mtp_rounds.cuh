@@ -22,12 +22,16 @@ __global__ void mtp_verify_accept_kernel(
     const uint32_t* __restrict__ draft_tokens,  // [W]
     uint32_t* __restrict__ result_buf,          // [W + 2]: [A, tok_0, ..., tok_W]
     int32_t* __restrict__ carry_src_out,        // [1]: A - 1
-    int W
+    int W,
+    uint32_t stop_eos_token = 0xFFFFFFFFu
 ) {
     int accepted_drafts = 0;
     for (int i = 0; i < W; ++i) {
         uint32_t t = target_tokens[i];
         result_buf[1 + i] = t;
+        if (t == stop_eos_token) {
+            break;
+        }
         if (t == draft_tokens[i]) {
             ++accepted_drafts;
         } else {
@@ -544,7 +548,7 @@ struct RoundsEngine {
             uint32_t qe = query_starts_ptr[s + 1];
             uint32_t q_len = qe - qs;
             uint32_t start_kv_pos = context_lens_ptr[s] - q_len;
-            const bool is_vis = !vision_seqs.empty() && vision_seqs[s];
+            const bool is_vis = (!vision_seqs.empty() && vision_seqs[s]) || q4.seq_has_vision(seq_ids_ptr[s]);
             if (!is_vis) {
                 uint32_t start_pos = positions_ptr[qs];
                 for (uint32_t i = qs; i < qe; ++i) {
@@ -960,24 +964,28 @@ struct RoundsEngine {
                         static_cast<int>(K), V);
                     check_cuda(cudaGetLastError(), "speculative_verify_row_kernel(single)");
 
+                    const uint32_t stop_eos = q4.has_ple ? q4.cfg.ple_eos_token_id : 0xFFFFFFFFu;
                     speculative_accept_batch_kernel<<<1, 1, 0, st.stream>>>(
                         d_single_row_tokens.as<uint32_t>(),
                         d_single_row_accepted.as<uint8_t>(),
                         d_pod->verify_starts,
                         nullptr, nullptr,
                         d_carry_src.as<int32_t>(),
-                        d_result.as<uint32_t>());
+                        d_result.as<uint32_t>(),
+                        stop_eos);
                     check_cuda(cudaGetLastError(), "speculative_accept_batch_kernel(single)");
                 } else {
                     draft_head.launch_verify(st.logits_buf.template as<fp16>(), vc.meta.sampling,
                                              st.out_tokens_dev.template as<uint32_t>(), K, st.stream);
 
+                    const uint32_t stop_eos = q4.has_ple ? q4.cfg.ple_eos_token_id : 0xFFFFFFFFu;
                     mtp_verify_accept_kernel<<<1, 1, 0, st.stream>>>(
                         st.out_tokens_dev.template as<uint32_t>(),
                         mtp.d_draft_tokens.as<uint32_t>(),
                         d_result.as<uint32_t>(),
                         d_carry_src.as<int32_t>(),
-                        static_cast<int>(drafts));
+                        static_cast<int>(drafts),
+                        stop_eos);
                     check_cuda(cudaGetLastError(), "mtp_verify_accept_kernel");
 
                     draft_head.select_blocks(d_result.as<uint32_t>(), d_pod->seq_slot, K, st.stream);
@@ -1622,6 +1630,7 @@ struct RoundsEngine {
             static_cast<int>(total_rows), V);
         check_cuda(cudaGetLastError(), "speculative_verify_row_kernel(batch)");
 
+        const uint32_t stop_eos = q4.has_ple ? q4.cfg.ple_eos_token_id : 0xFFFFFFFFu;
         speculative_accept_batch_kernel<<<static_cast<uint32_t>(B), 1, 0, st.stream>>>(
             ws.d_row_tokens.as<uint32_t>(),
             ws.d_row_accepted.as<uint8_t>(),
@@ -1629,7 +1638,8 @@ struct RoundsEngine {
             ws.d_out_tokens.as<uint32_t>(),
             ws.d_out_counts.as<uint32_t>(),
             ws.d_carry_src.as<int32_t>(),
-            nullptr);
+            nullptr,
+            stop_eos);
         check_cuda(cudaGetLastError(), "speculative_accept_batch_kernel(batch)");
 
         // --- Stage 4: Exact Batched State Commit & Rollback ---

@@ -5,6 +5,7 @@ Package {
     deps: [
         Dep { name: "core" }
         Dep { name: "asr" }
+        Dep { name: "kv" }
         Dep { name: "engine" }
         Dep { name: "tokenizer" }
         Dep { name: "api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

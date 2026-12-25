@@ -142,6 +142,23 @@ pub linear struct VisionLease {
     priv cols: u32
 }
 
+@derive(Copy)
+pub struct VisionRef {
+    pub id: u64
+    pub start: u32
+    pub rows: u32
+    pub cols: u32
+}
+
+pub fn VisionLease.to_ref(l: VisionLease) -> VisionRef {
+    VisionRef { id: l.id, start: l.start, rows: l.rows, cols: l.cols }
+}
+
+pub fn VisionLease.into_id(move l: VisionLease) -> u64 {
+    let VisionLease { id, .. } = move l
+    id
+}
+
 @repr(C) @derive(Copy)
 pub struct VisionSlice {
     pub id: u64
@@ -165,6 +182,10 @@ pub fn LoadedModel.image_ready(m: LoadedModel, lease: VisionLease) -> bool needs
     ModelRunner.image_ready(m.handle, lease.id)?
 }
 
+pub fn LoadedModel.release_image_id(m: LoadedModel, id: u64) needs { ModelRunner } {
+    ModelRunner.release_image(m.handle, id)
+}
+
 pub fn LoadedModel.encode_images(m: LoadedModel, images: [Image]) -> Vec<VisionLease> needs { ModelRunner } fails { EngineError } {
     let leases = Vec.new_linear<VisionLease>()
     errdefer m.release_images(move leases)
@@ -184,12 +205,13 @@ pub fn LoadedModel.release_images(m: LoadedModel, move leases: Vec<VisionLease>)
 
 /// Physical KV addresses use the uncompressed sequence length. Rotary positions
 /// advance by the larger grid axis after each image, including during decode.
-pub fn StepBatch.attach_images(mut batch: StepBatch, leases: [VisionLease], start: u32, end: u32) {
-    if leases.is_empty() { return }
+/// `base_delta` preserves MRoPE position deltas from prefix-skipped images.
+pub fn StepBatch.attach_vision_refs(mut batch: StepBatch, refs: [VisionRef], base_delta: u32, start: u32, end: u32) {
+    if refs.is_empty() && base_delta == 0u32 { return }
     let base = batch.positions.len() - (end - start).to_u64()
-    let delta = 0u32
+    let delta = base_delta
     let cursor = start
-    for image in leases {
+    for image in refs {
         if image.start >= end { break }
         let finish = image.start + image.rows * image.cols
         if finish > start {
@@ -208,4 +230,11 @@ pub fn StepBatch.attach_images(mut batch: StepBatch, leases: [VisionLease], star
         delta += image.rows * image.cols - std.num.max(image.rows, image.cols)
     }
     for pos in cursor..end { batch.positions[base + (pos - start).to_u64()] = pos - delta }
+}
+
+pub fn StepBatch.attach_images(mut batch: StepBatch, leases: [VisionLease], start: u32, end: u32) {
+    if leases.is_empty() { return }
+    let refs: Vec<VisionRef> = Vec.with_capacity(leases.len())
+    for l in leases { refs.push(l.to_ref()) }
+    batch.attach_vision_refs(refs.view_of(), 0u32, start, end)
 }

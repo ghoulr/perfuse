@@ -884,7 +884,8 @@ __global__ void speculative_accept_batch_kernel(
     uint32_t* __restrict__ out_tokens,          // [total_rows] (compact per-seq at query_starts[s])
     uint32_t* __restrict__ out_counts,          // [B]
     int32_t* __restrict__ carry_src_out,        // [B]
-    uint32_t* __restrict__ single_result_buf = nullptr // optional B==1 [A, tok_0..tok_W] layout
+    uint32_t* __restrict__ single_result_buf = nullptr, // optional B==1 [A, tok_0..tok_W] layout
+    uint32_t stop_eos_token = 0xFFFFFFFFu
 ) {
     const int s = blockIdx.x;
     const uint32_t qs = query_starts[s];
@@ -896,6 +897,9 @@ __global__ void speculative_accept_batch_kernel(
         uint32_t tok = row_tokens[qs + k];
         if (out_tokens) out_tokens[qs + k] = tok;
         if (single_result_buf && s == 0) single_result_buf[1u + k] = tok;
+        if (tok == stop_eos_token) {
+            break;
+        }
         if (row_accepted[qs + k] != 0u) {
             ++accepted;
         } else {
