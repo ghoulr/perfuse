@@ -1363,6 +1363,90 @@ __global__ void gdn_conv1d_silu_kernel(
     }
 }
 
+// Bitwise-exact 128-dim L2 normalization matching the 4-warp left-to-right sum order.
+template <bool ApplyQScale>
+__device__ __forceinline__ void gdn_warp_l2norm_d128(
+    const fp16* __restrict__ src,
+    float* __restrict__ dst,
+    int lane
+) {
+    constexpr float q_scale = 0.08838834764831845f; // 1 / sqrt(128)
+    const float v0 = __half2float(src[lane]);
+    const float v1 = __half2float(src[32 + lane]);
+    const float v2 = __half2float(src[64 + lane]);
+    const float v3 = __half2float(src[96 + lane]);
+    const float s0 = warp_reduce_sum(v0 * v0);
+    const float s1 = warp_reduce_sum(v1 * v1);
+    const float s2 = warp_reduce_sum(v2 * v2);
+    const float s3 = warp_reduce_sum(v3 * v3);
+    const float inv = rsqrtf((((s0 + s1) + s2) + s3) + 1e-6f);
+    if constexpr (ApplyQScale) {
+        dst[lane]      = v0 * inv * q_scale;
+        dst[32 + lane] = v1 * inv * q_scale;
+        dst[64 + lane] = v2 * inv * q_scale;
+        dst[96 + lane] = v3 * inv * q_scale;
+    } else {
+        dst[lane]      = v0 * inv;
+        dst[32 + lane] = v1 * inv;
+        dst[64 + lane] = v2 * inv;
+        dst[96 + lane] = v3 * inv;
+    }
+}
+
+__device__ __forceinline__ float4 gdn_load_f4(const float* __restrict__ ptr) {
+    float4 v;
+    __builtin_memcpy(&v, __builtin_assume_aligned(ptr, 16), sizeof(v));
+    return v;
+}
+
+// Applies decay and accumulates the 32-element dk slice dot product in exact serial order.
+__device__ __forceinline__ float gdn_d128_decay_kv_step(
+    float (&st)[32],
+    const float* __restrict__ k_ptr,
+    float decay
+) {
+    float kv_part = 0.0f;
+    #pragma unroll
+    for (int e4 = 0; e4 < 8; ++e4) {
+        const int e = e4 * 4;
+        const float4 kv = gdn_load_f4(k_ptr + e);
+        st[e + 0] *= decay; kv_part += st[e + 0] * kv.x;
+        st[e + 1] *= decay; kv_part += st[e + 1] * kv.y;
+        st[e + 2] *= decay; kv_part += st[e + 2] * kv.z;
+        st[e + 3] *= decay; kv_part += st[e + 3] * kv.w;
+    }
+    return kv_part;
+}
+
+// Applies rank-1 state update and optionally accumulates the 32-element output dot product.
+template <bool ComputeOut>
+__device__ __forceinline__ float gdn_d128_update_step(
+    float (&st)[32],
+    const float* __restrict__ k_ptr,
+    const float* __restrict__ q_ptr,
+    float delta
+) {
+    float out_part = 0.0f;
+    #pragma unroll
+    for (int e4 = 0; e4 < 8; ++e4) {
+        const int e = e4 * 4;
+        const float4 kv = gdn_load_f4(k_ptr + e);
+        if constexpr (ComputeOut) {
+            const float4 qv = gdn_load_f4(q_ptr + e);
+            st[e + 0] += kv.x * delta; out_part += st[e + 0] * qv.x;
+            st[e + 1] += kv.y * delta; out_part += st[e + 1] * qv.y;
+            st[e + 2] += kv.z * delta; out_part += st[e + 2] * qv.z;
+            st[e + 3] += kv.w * delta; out_part += st[e + 3] * qv.w;
+        } else {
+            st[e + 0] += kv.x * delta;
+            st[e + 1] += kv.y * delta;
+            st[e + 2] += kv.z * delta;
+            st[e + 3] += kv.w * delta;
+        }
+    }
+    return out_part;
+}
+
 // Recurrent Gated Delta Rule scan in FP32.
 // Grid: (num_seqs, NV, 4), Block: (32, 4). Specialized for k_head_dim == 128, v_head_dim == 128.
 template <bool WriteState = true>
@@ -1406,8 +1490,8 @@ __global__ void gdn_recurrent_scan_d128_kernel(
         for (int e = 0; e < 32; ++e) st[e] = st_base[e * 128];
     }
 
-    __shared__ float sh_q[128];
-    __shared__ float sh_k[128];
+    __shared__ alignas(16) float sh_q[128];
+    __shared__ alignas(16) float sh_k[128];
     __shared__ float sh_red_q[4];
     __shared__ float sh_red_k[4];
     __shared__ float sh_dot[4][32];
@@ -1432,26 +1516,16 @@ __global__ void gdn_recurrent_scan_d128_kernel(
         float decay = expf(g_buf[static_cast<size_t>(t) * NV + hv]);
         float beta = beta_buf[static_cast<size_t>(t) * NV + hv];
         float vv = __half2float(row[2 * k_dim + hv * 128 + dv]);
+        const float* k_ptr = sh_k + ty * 32;
+        const float* q_ptr = sh_q + ty * 32;
 
-        float kv_part = 0.0f;
-        #pragma unroll
-        for (int e = 0; e < 32; ++e) {
-            st[e] *= decay;
-            kv_part += st[e] * sh_k[ty * 32 + e];
-        }
-        sh_dot[ty][tx] = kv_part;
+        sh_dot[ty][tx] = gdn_d128_decay_kv_step(st, k_ptr, decay);
         __syncthreads();
 
         float kv_mem = sh_dot[0][tx] + sh_dot[1][tx] + sh_dot[2][tx] + sh_dot[3][tx];
         float delta = (vv - kv_mem) * beta;
 
-        float out_part = 0.0f;
-        #pragma unroll
-        for (int e = 0; e < 32; ++e) {
-            st[e] += sh_k[ty * 32 + e] * delta;
-            out_part += st[e] * sh_q[ty * 32 + e];
-        }
-        sh_dot_out[ty][tx] = out_part;
+        sh_dot_out[ty][tx] = gdn_d128_update_step<true>(st, k_ptr, q_ptr, delta);
         __syncthreads();
 
         if (ty == 0) {
@@ -1466,6 +1540,128 @@ __global__ void gdn_recurrent_scan_d128_kernel(
         for (int e = 0; e < 32; ++e) {
             st_base[e * 128] = st[e];
         }
+    }
+}
+
+// Multi-step tiled FP32 GDN scan (TILE_T=8): pre-normalizes Q/K and preloads V/decay/beta
+// across warps, double-buffers kv_mem reduction (1 barrier/step), and defers core_out writeback.
+// Bit-for-bit identical to gdn_recurrent_scan_d128_kernel for all sequence lengths.
+template <bool WriteState = true>
+__global__ void gdn_recurrent_scan_d128_tiled_kernel(
+    const fp16* __restrict__ qkv,       // [T, 2*NK*128 + NV*128]
+    const float* __restrict__ beta_buf, // [T, NV]
+    const float* __restrict__ g_buf,    // [T, NV]
+    float* __restrict__ state_pool,     // [num_slots, NV, 128, 128]
+    float* __restrict__ core_out,       // [T, NV, 128]
+    const uint32_t* __restrict__ query_starts,
+    const int32_t* __restrict__ seq_slots,
+    const uint8_t* __restrict__ seq_resets,
+    int NK, int NV
+) {
+    constexpr int TILE_T = 8;
+    const int s = blockIdx.x;
+    const int hv = blockIdx.y;
+    const int v_chunk = blockIdx.z; // 0..3
+    const int tx = threadIdx.x;     // 0..31 (dv within chunk)
+    const int ty = threadIdx.y;     // 0..3 (dk slice of 32)
+
+    const int qs = static_cast<int>(query_starts[s]);
+    const int qe = static_cast<int>(query_starts[s + 1]);
+    const int slot = seq_slots[s];
+    const bool reset = seq_resets[s] != 0;
+
+    const int hk = hv / (NV / NK);
+    const int k_dim = NK * 128;
+    const int v_dim = NV * 128;
+    const int qkv_stride = 2 * k_dim + v_dim;
+    const int dv = v_chunk * 32 + tx;
+
+    float* st_base = state_pool + ((static_cast<size_t>(slot) * NV + hv) * 128 + ty * 32) * 128 + dv;
+    float st[32];
+    if (reset) {
+        #pragma unroll
+        for (int e = 0; e < 32; ++e) st[e] = 0.0f;
+    } else {
+        #pragma unroll
+        for (int e = 0; e < 32; ++e) st[e] = st_base[e * 128];
+    }
+
+    __shared__ alignas(16) float sh_q[TILE_T][128];
+    __shared__ alignas(16) float sh_k[TILE_T][128];
+    __shared__ float sh_v[TILE_T][32];
+    __shared__ float sh_decay[TILE_T];
+    __shared__ float sh_beta[TILE_T];
+    __shared__ float sh_dot[2][4][32];
+    __shared__ float sh_out[TILE_T][4][32];
+
+    for (int tb = qs; tb < qe; tb += TILE_T) {
+        const int n_steps = (qe - tb < TILE_T) ? (qe - tb) : TILE_T;
+        for (int lt = ty; lt < n_steps; lt += 4) {
+            const int t = tb + lt;
+            const fp16* row = qkv + static_cast<size_t>(t) * qkv_stride;
+            gdn_warp_l2norm_d128<true>(row + hk * 128, sh_q[lt], tx);
+            gdn_warp_l2norm_d128<false>(row + k_dim + hk * 128, sh_k[lt], tx);
+            sh_v[lt][tx] = __half2float(row[2 * k_dim + hv * 128 + dv]);
+            if (tx == 0) {
+                sh_decay[lt] = expf(g_buf[static_cast<size_t>(t) * NV + hv]);
+                sh_beta[lt] = beta_buf[static_cast<size_t>(t) * NV + hv];
+            }
+        }
+        __syncthreads();
+
+        for (int lt = 0; lt < n_steps; ++lt) {
+            const int b = lt & 1;
+            const float* k_ptr = sh_k[lt] + ty * 32;
+            const float* q_ptr = sh_q[lt] + ty * 32;
+            sh_dot[b][ty][tx] = gdn_d128_decay_kv_step(st, k_ptr, sh_decay[lt]);
+            __syncthreads();
+
+            const float kv_mem =
+                ((sh_dot[b][0][tx] + sh_dot[b][1][tx]) + sh_dot[b][2][tx]) + sh_dot[b][3][tx];
+            const float delta = (sh_v[lt][tx] - kv_mem) * sh_beta[lt];
+            sh_out[lt][ty][tx] = gdn_d128_update_step<true>(st, k_ptr, q_ptr, delta);
+        }
+        __syncthreads();
+
+        for (int lt = ty; lt < n_steps; lt += 4) {
+            const int t = tb + lt;
+            core_out[(static_cast<size_t>(t) * NV + hv) * 128 + dv] =
+                ((sh_out[lt][0][tx] + sh_out[lt][1][tx]) + sh_out[lt][2][tx]) + sh_out[lt][3][tx];
+        }
+        if (tb + TILE_T < qe) __syncthreads();
+    }
+
+    if constexpr (WriteState) {
+        #pragma unroll
+        for (int e = 0; e < 32; ++e) {
+            st_base[e * 128] = st[e];
+        }
+    }
+}
+
+template <bool WriteState>
+inline void launch_gdn_recurrent_scan_d128(
+    cudaStream_t stream,
+    const fp16* qkv,
+    const float* beta_buf,
+    const float* g_buf,
+    float* state_pool,
+    float* core_out,
+    const uint32_t* query_starts,
+    const int32_t* seq_slots,
+    const uint8_t* seq_resets,
+    int num_seqs, int NK, int NV, uint32_t max_q_len
+) {
+    if (max_q_len >= 2) {
+        gdn_recurrent_scan_d128_tiled_kernel<WriteState><<<dim3(num_seqs, NV, 4), dim3(32, 4), 0, stream>>>(
+            qkv, beta_buf, g_buf, state_pool, core_out,
+            query_starts, seq_slots, seq_resets, NK, NV);
+        check_cuda(cudaGetLastError(), "gdn_recurrent_scan_d128_tiled_kernel");
+    } else {
+        gdn_recurrent_scan_d128_kernel<WriteState><<<dim3(num_seqs, NV, 4), dim3(32, 4), 0, stream>>>(
+            qkv, beta_buf, g_buf, state_pool, core_out,
+            query_starts, seq_slots, seq_resets, NK, NV);
+        check_cuda(cudaGetLastError(), "gdn_recurrent_scan_d128_kernel");
     }
 }
 
@@ -4840,11 +5036,10 @@ struct Engine {
                         fdim_qkv, gdn_ksize);
                     check_cuda(cudaGetLastError(), "gdn_conv1d_silu_kernel");
 
-                    gdn_recurrent_scan_d128_kernel<false><<<dim3(num_seqs, NV, 4), dim3(32, 4), 0, st.stream>>>(
-                        qkv_conv_dst, beta_dst, g_dst,
+                    launch_gdn_recurrent_scan_d128<false>(
+                        st.stream, qkv_conv_dst, beta_dst, g_dst,
                         gdn_rec_states[ly.gdn_idx].as<float>(), gdn.core_out,
-                        meta.starts, seq_slots_dev, seq_resets_dev, NK, NV);
-                    check_cuda(cudaGetLastError(), "gdn_recurrent_scan_d128_kernel");
+                        meta.starts, seq_slots_dev, seq_resets_dev, num_seqs, NK, NV, max_q_len);
                 } else {
                     if (!capture && T >= gdn_prefill::PREFILL_THRESHOLD && max_q_len >= 24 &&
                         gdn_ksize == 4 && (fdim_qkv & 3) == 0) {
@@ -4873,11 +5068,10 @@ struct Engine {
                             meta.starts, seq_slots_dev, seq_resets_dev,
                             T, num_seqs, NK, NV), "gdn_prefill::launch_chunk_scan_d128");
                     } else {
-                        gdn_recurrent_scan_d128_kernel<true><<<dim3(num_seqs, NV, 4), dim3(32, 4), 0, st.stream>>>(
-                            qkv_conv_dst, beta_dst, g_dst,
+                        launch_gdn_recurrent_scan_d128<true>(
+                            st.stream, qkv_conv_dst, beta_dst, g_dst,
                             gdn_rec_states[ly.gdn_idx].as<float>(), gdn.core_out,
-                            meta.starts, seq_slots_dev, seq_resets_dev, NK, NV);
-                        check_cuda(cudaGetLastError(), "gdn_recurrent_scan_d128_kernel");
+                            meta.starts, seq_slots_dev, seq_resets_dev, num_seqs, NK, NV, max_q_len);
                     }
                 }
 
