@@ -62,6 +62,75 @@ __global__ void publish_tokens(const dec_detail::LoopState* state, const int32_t
 }
 #endif
 
+// Resolve the ASR kernels before a first transcription can stall behind other streams.
+inline void prepare_kernels() {
+    cudaFuncAttributes attrs{};
+    auto prepare = [&](auto fn) {
+        check_cuda(cudaFuncGetAttributes(&attrs, fn), "prepare ASR kernel");
+    };
+    prepare(pcm16_to_float);
+    prepare(mel_detail::stft_log_mel_kernel);
+    prepare(mel_detail::normalize_mel_kernel);
+
+    prepare(enc_detail::enc_pre_conv02_kernel);
+    prepare(enc_detail::enc_pw_conv1x1_silu_kernel<false>);
+    prepare(enc_detail::enc_pre_conv5_kernel);
+    prepare(enc_detail::enc_pw_conv1x1_silu_kernel<true>);
+    prepare(enc_detail::enc_rms_norm_kernel);
+    prepare(enc_detail::enc_swiglu_kernel);
+    prepare(enc_detail::enc_scaled_add_kernel);
+    prepare(enc_detail::enc_qk_norm_rope_kernel);
+    prepare(enc_detail::enc_flash_attn_kernel);
+    prepare(enc_detail::enc_glu_kernel);
+    prepare(enc_detail::enc_dw_conv1d_bn_silu_kernel);
+
+    prepare(dec_detail::dec_head_rmsnorm_kernel);
+    prepare(dec_detail::dec_rmsnorm_kernel);
+    prepare(dec_detail::dec_swiglu_kernel);
+    prepare(dec_detail::dec_argmax_stage1_kernel);
+#if CUDART_VERSION >= 12040
+    prepare(publish_tokens);
+    prepare(dec_detail::dec_init_state_kernel);
+    prepare(dec_detail::dec_embed_q5k_state_kernel);
+    prepare(dec_detail::dec_qk_norm_rope_scatter_kernel);
+    prepare(dec_detail::dec_self_attention_state_kernel);
+    prepare(dec_detail::dec_cross_attention_state_kernel);
+    prepare(dec_detail::dec_prompt_advance_kernel);
+    prepare(dec_detail::dec_argmax_stage2_loop_kernel);
+#else
+    prepare(dec_detail::dec_embed_q5k_kernel);
+    prepare(dec_detail::dec_qk_norm_rope_kernel);
+    prepare(dec_detail::dec_attention_kernel);
+    prepare(dec_detail::dec_argmax_stage2_kernel);
+#endif
+
+    // Clip length selects the Q5_K tile size, including the smallest GEMV variants.
+    using namespace q5_k::detail;
+    prepare(q5k_gemv_kernel<float, float, 1, 1>);
+    prepare(q5k_gemv_kernel<float, float, 1, 2>);
+    prepare(q5k_gemv_kernel<float, float, 2, 1>);
+    prepare(q5k_gemv_kernel<float, float, 2, 2>);
+    prepare(q5k_gemv_kernel<float, float, 4, 1>);
+    prepare(q5k_gemv_kernel<float, float, 4, 2>);
+    prepare(q5k_gemv_kernel<float, float, 8, 1>);
+    prepare(q5k_gemv_kernel<float, float, 8, 2>);
+    prepare(q5k_reduce_split_k_kernel<float>);
+
+    bool use_tc = false;
+    check_cuda(query_tc_kernel_supported<float, float>(use_tc), "query ASR q5k tensor core");
+    if (use_tc) {
+        prepare(q5k_gemm_tc_kernel<float, float, 32, 64, 2, 4, false, true>);
+        prepare(q5k_gemm_tc_kernel<float, float, 32, 64, 2, 4, true, true>);
+        prepare(q5k_gemm_tc_kernel<float, float, 128, 64, 4, 2, false, true>);
+        prepare(q5k_gemm_tc_kernel<float, float, 128, 64, 4, 2, true, true>);
+    } else {
+        prepare(q5k_gemm_kernel<float, float, 32, false>);
+        prepare(q5k_gemm_kernel<float, float, 32, true>);
+        prepare(q5k_gemm_kernel<float, float, 64, false>);
+        prepare(q5k_gemm_kernel<float, float, 64, true>);
+    }
+}
+
 // The ASR worker owns one stream and one clip at a time. All intermediate features,
 // attention caches and logits remain on the device through the entire decode loop.
 struct Engine {
@@ -119,9 +188,8 @@ struct Engine {
         download.ensure((limit + 1) * sizeof(int32_t));
 #if CUDART_VERSION >= 12040
         check_cuda(cudaHostGetDevicePointer(&mapped_result, download.ptr, 0), "map ASR result");
-        cudaFuncAttributes attrs{};
-        check_cuda(cudaFuncGetAttributes(&attrs, publish_tokens), "prepare ASR result kernel");
 #endif
+        prepare_kernels();
         eos = static_cast<int32_t>(end);
         std::memcpy(default_prompt, prompt, sizeof(default_prompt));
         check_cuda(cudaStreamSynchronize(nullptr), "finish ASR weight uploads");
