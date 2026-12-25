@@ -613,12 +613,10 @@ priv fn solo_mtp_drafts(
     if !cfg.dynamic_draft {
         return limit.to_u32()
     }
-    // Reuse normal widths for short tails instead of capturing extra graphs.
-    if s.mtp_full_rounds >= 2u32 && limit == ceiling.to_u64() {
-        return ceiling
-    }
-    let width = if s.mtp_balance > 1i32 { 4u32 }
-        else if s.mtp_balance < -1i32 { 2u32 }
+    // Keep common widths for short tails. Widen on sustained yield or a burst of full matches.
+    let width = if (s.mtp_recent >= 20u32 || s.mtp_full_rounds >= 2u32) && limit == ceiling.to_u64() { ceiling }
+        else if s.mtp_recent > 12u32 { 4u32 }
+        else if s.mtp_recent < 6u32 { 2u32 }
         else { DEFAULT_MTP_DRAFTS }
     std.num.min(width.to_u64(), limit).to_u32()
 }
@@ -691,12 +689,10 @@ priv fn run_mtp_round(
         }
     }
     if move cur is .Some(seq) {
-        // One correction or bonus token comes from the target. Bound the history
-        // so the window can shrink again after a long run of successful copies.
-        let accepted = (count - 1u32).to_i32()
-        let rejected = drafts.to_i32() - accepted
-        seq.mtp_full_rounds = if rejected == 0i32 && drafts >= DEFAULT_MTP_DRAFTS { seq.mtp_full_rounds + 1u32 } else { 0u32 }
-        seq.mtp_balance = std.num.max(-8i32, std.num.min(8i32, seq.mtp_balance + accepted - rejected))
+        // Track the recent number of accepted proposals, excluding the target token.
+        let accepted = solo.last_accepted
+        seq.mtp_full_rounds = if accepted == drafts && drafts >= DEFAULT_MTP_DRAFTS { seq.mtp_full_rounds + 1u32 } else { 0u32 }
+        seq.mtp_recent = seq.mtp_recent - (seq.mtp_recent + 4u32) / 8u32 + accepted
         seq.num_computed = (position + count.to_u64()).to_u32()
         trim_unused_blocks(mut seq, mut alloc)
         if seq.images.is_empty() {

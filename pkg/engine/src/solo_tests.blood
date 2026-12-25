@@ -1433,7 +1433,7 @@ priv fn test_mtp_model(num_blocks: u32, block_size: u32, max_seq_len: u32) -> co
 }
 
 test "solo mtp runs variable-accept rounds, mid-round EOS, and max_seq_len truncation" {
-    // Expand on full matches, then reject seven drafts and shrink after repeated misses.
+    // Widen after full matches, then shrink after misses and clamp the tail.
     let st = std.sync.Shared.new_mutex(MtpMockState {
         block_size: 4u32, eos_pos: 999u32, accept_pattern: [4u32, 5u32, 8u32, 1u32, 1u32, 1u32, 3u32, 1u32],
     })
@@ -1467,13 +1467,36 @@ test "solo mtp runs variable-accept rounds, mid-round EOS, and max_seq_len trunc
             !s.in_flight && s.normal_steps == 2u32 && s.mtp_rounds == 8u32 &&
                 s.mtp_drafts_seen[0] == 3u32 && s.mtp_drafts_seen[1] == 4u32 &&
                 s.mtp_drafts_seen[2] == 7u32 && s.mtp_drafts_seen[3] == 7u32 &&
-                s.mtp_drafts_seen[4] == 3u32 && s.mtp_drafts_seen[5] == 2u32 && s.mtp_drafts_seen[7] == 1u32
+                s.mtp_drafts_seen[4] == 4u32 && s.mtp_drafts_seen[5] == 4u32 &&
+                s.mtp_drafts_seen[6] == 4u32 && s.mtp_drafts_seen[7] == 1u32
         })
         let (toks, fin) = collect_events(move ch)
         assert fin == .Some(core.FinishReason.Length) && toks.len() == 26u64
         for i in 0u64..26u64 {
             assert toks[i] == 12u32 + i.to_u32()
         }
+
+        // After the opening full match, sustained 3-of-4 acceptance can still
+        // widen the window. Repeated misses must then return it to two drafts.
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.accept_pattern.clear()
+            for _ in 0u32..8u32 { s.accept_pattern.push(4u32) }
+            for _ in 0u32..12u32 { s.accept_pattern.push(1u32) }
+            s.pattern_idx = 0u64
+            s.mtp_drafts_seen.clear()
+        })
+        let ch_yield = std.sync.Channel.new<TokenEvent>(64u64)
+        waiting.push_linear(make_seq(3u64, [10u32, 11u32], 50u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_yield.sink()))
+        while !waiting.is_empty() || !running.is_empty() {
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        }
+        assert std.sync.Shared.with_mutex(st, { s =>
+            s.mtp_drafts_seen[0] == 3u32 && s.mtp_drafts_seen[7] == 4u32 &&
+                s.mtp_drafts_seen[8] == 7u32 && s.mtp_drafts_seen[19] == 2u32
+        })
+        let (ty, fy) = collect_events(move ch_yield)
+        assert fy == .Some(core.FinishReason.Length) && ty.len() == 50u64 && alloc.num_free() == 16u64
 
         // Part B: Mid-round EOS truncates remaining accepted tokens cleanly.
         std.sync.Shared.with_mutex(st, { mut s =>

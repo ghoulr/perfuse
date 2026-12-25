@@ -80,7 +80,8 @@ priv linear struct SeqState {
     sample_slot: i32 = -1i32
     next_slot: i32 = -1i32
     generated_count: u32
-    mtp_balance: i32 = 0i32
+    // Accepted drafts per round, in eighths of a token. Start at 1.5 drafts.
+    mtp_recent: u32 = 12u32
     mtp_full_rounds: u32 = 0u32
     max_new_tokens: u32
     sampling: core.SamplingParams
