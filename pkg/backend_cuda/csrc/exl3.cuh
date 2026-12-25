@@ -636,29 +636,43 @@ struct SplitPair {
 
 // Match the generic product's split boundaries (16, 64 or 128 inputs).
 // Eight warps share the input Hadamard and emit a contiguous 128-column group.
-template<int Tiles, bool Single, class Product = SplitProduct>
+template<int Tiles, bool Single, int Stack = 0, class Product = SplitProduct>
 __global__ void project_mul1_4bit(const fp16* __restrict__ x, Product product, int rows, int inputs) {
     const auto w = product.select();
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int first = blockIdx.z * Tiles;
-    const int k128 = (first >> 3) * 128;
-    const int active = Single ? 1 : rows;
+    int active = Single ? 1 : rows;
+    int first_row = 0;
+    int total = active;
+    if constexpr (Stack) {
+        // Pre-transformed inputs are [stack, embedding]. Plane zero projects the
+        // embedding and each remaining plane takes up to eight stacked rows.
+        total = (Stack + 1) * rows;
+        first_row = blockIdx.y ? (int(blockIdx.y) - 1) * 8 : Stack * rows;
+        if (blockIdx.y) active = min(Stack * rows - first_row, 8);
+    }
     uint32_t words[Tiles];
     #pragma unroll
     for (int j = 0; j < Tiles; ++j) {
         size_t tile = (size_t(first + j) * gridDim.x + blockIdx.x) * 8 + warp;
         words[j] = __ldg(w.trellis + tile * 32 + lane);
     }
-    alignas(16) __shared__ fp16 sx[Single ? 1 : 8][128];
-    if (warp < active) {
-        transform_to_smem(x + size_t(warp) * inputs + k128, w.suh + k128, sx[warp], lane);
-    }
-    __syncthreads();
-
     const int row = lane >> 2;
     const int col = (lane & 3) * 2;
-    const fp16* data = sx[min(row, active - 1)] + (first & 7) * 16 + col;
+    const int r = min(row, active - 1);
+    alignas(16) __shared__ fp16 sx[Single ? 1 : 8][128];
+    const fp16* data;
+    if constexpr (Stack) {
+        data = x + size_t(first_row + r) * inputs + first * 16 + col;
+    } else {
+        const int k128 = (first >> 3) * 128;
+        if (warp < active) {
+            transform_to_smem(x + size_t(warp) * inputs + k128, w.suh + k128, sx[warp], lane);
+        }
+        __syncthreads();
+        data = sx[r] + (first & 7) * 16 + col;
+    }
     float lo[4] = {}, hi[4] = {};
     #pragma unroll
     for (int j = 0; j < Tiles; ++j) {
@@ -669,7 +683,7 @@ __global__ void project_mul1_4bit(const fp16* __restrict__ x, Product product, i
         mma_m16n8k16<fp16>(hi, a, b[2], b[3]);
     }
     if (row < active) {
-        const size_t group = size_t(blockIdx.x) * active + row;
+        const size_t group = size_t(blockIdx.x) * total + first_row + row;
         float* out = w.partial + (group * gridDim.z + blockIdx.z) * 128 + warp * 16 + col;
         *reinterpret_cast<float2*>(out) = make_float2(lo[0], lo[1]);
         *reinterpret_cast<float2*>(out + 8) = make_float2(hi[0], hi[1]);
