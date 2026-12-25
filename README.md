@@ -33,7 +33,7 @@ build/perfuse-server --model "$MODEL" --port 8000
 
 ### 24 GiB 单卡同时运行 35B 和语音
 
-将 `MODEL` 和 `ASR_MODEL` 分别设为 3.0 bpw 快照目录和 Cohere Q5_K 的 GGUF 文件。加载 JPEG 编码器需要启用 nvJPEG。下面的 32K 配置启用 Solo、动态 MTP 和原图输入，允许两条请求同时推进。
+将 `MODEL` 设为 EXL3 v3 的 **3.0 bpw** 快照目录，`ASR_MODEL` 设为 Cohere Q5_K 的 GGUF 文件。下面的 32K 配置启用 Solo、动态 MTP、原图输入和语音，允许两条聊天请求同时推进。构建时需启用 nvJPEG。
 
 ```sh
 build/perfuse-server --model "$MODEL" --mode solo --port 8000 \
@@ -42,11 +42,21 @@ build/perfuse-server --model "$MODEL" --mode solo --port 8000 \
   --offload-mib 0 --record-draft-stats
 ```
 
-**3.0 bpw 零卸载**时，输入词嵌入、视觉投影和 MoE 专家都在 GPU 上。量化 Engram 仍独立映射到主机内存。参见[单模型性能对照](benchmarks/README.md#30-bpw-零卸载与-seppia-084)和[回答质量抽样](benchmarks/README.md#35b-两份权重的抽样检查)。
+**性能基准只用 3.0 bpw，固定零卸载**。指定 `--offload-mib 0` 时，输入词嵌入、视觉投影和全部 MoE 专家驻留 GPU。两套权重的量化 Engram（约 9.84 GiB）均独立映射到主机内存，按 token 读取。参见[与 Seppia 的单模型对照](benchmarks/README.md#30-bpw-零卸载与-seppia-084)和[回答质量抽样](benchmarks/README.md#35b-回答质量抽样)。
 
-**24GB 版兼容配置**保留两路、256K 共享池、INT4 KV、2,048 分块、原图和动态 MTP。将 `MODEL` 换成 24GB 版，改用 `--max-seq-len 262144 --offload-mib 4352`。这会将输入词嵌入、视觉投影和部分专家放在页锁定主机内存中。卸载量按净节省的 MiB 指定。动态草稿最多 7 个，按近期验收结果调整。
+把上面的 `--max-seq-len` 改为 `262144` 即可尝试 256K 共享池。[双模型同驻实测](benchmarks/README.md#双模型同驻)在 RTX 4090 上模拟已有占用 2,305 MiB，零卸载完成了长文取回、4K 原图读取和重叠转写，整卡峰值约 **24,012 MiB**。驱动也会预留显存，余量很小。建议先看加载日志中的 `free_mib`，再用实际长文和大图核对峰值。显存紧张时先缩短上下文或设置 `--image-max-pixels 2097152`。
 
-[双模型同驻实测](benchmarks/README.md#双模型同驻)在一张 RTX 4090 上将桌面等已有占用补至约 2,305 MiB，只模拟显存占用。启动时检查 `free_mib`，再用自己的长输入和大图核对峰值。显存吃紧时，可限制图片分辨率或缩短上下文。
+**24GB 版只验证原 `qwen4.service` 的使用场景**。将 `MODEL` 换成 24GB 版快照，使用下列配置。示例沿用原模型 ID 和端口，验证时只用临时端口。已有服务占用端口时请另选端口。
+
+```sh
+build/perfuse-server --model "$MODEL" --model-id qwen4-35b-a3b \
+  --host 127.0.0.1 --port 38082 --mode solo --max-num-seqs 2 \
+  --asr-model "$ASR_MODEL" --vision --image-max-pixels 0 \
+  --max-seq-len 262144 --kv-cache-dtype int4 --max-batched-tokens 2048 \
+  --draft-model mtp --temperature 0 --record-draft-stats --offload-mib 4352
+```
+
+这里按净节省的 MiB 设置卸载量。输入词嵌入、部分视觉投影和部分专家使用页锁定主机内存，计算留在 GPU。动态 MTP 按近期验收结果调节，最多 7 个候选。旧服务的 8 个候选、0.4 置信阈值、`moe_cpu_split=128`、21.5 GiB 自动布局和 64 项图像缓存没有逐项等价的开关。
 
 ### 调度模式
 

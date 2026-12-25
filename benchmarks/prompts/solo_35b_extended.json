@@ -1,0 +1,234 @@
+{
+  "name": "solo-35b-extended-v1",
+  "description": "Additional copy, edit, dialogue, code and multilingual prompts. The long edit prompt says 120 records but contains 65, as originally measured.",
+  "defaults": {
+    "temperature": 0.0,
+    "top_p": 1.0,
+    "seed": 42
+  },
+  "cases": [
+    {
+      "id": "verbatim_copy",
+      "max_tokens": 256,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Repeat the following Rust module verbatim without any commentary, markdown fences, or changes:\n\npub struct RingBuffer<T> {\n    storage: Vec<Option<T>>,\n    head: usize,\n    tail: usize,\n    len: usize,\n    capacity: usize,\n}\n\nimpl<T> RingBuffer<T> {\n    pub fn with_capacity(capacity: usize) -> Self {\n        assert!(capacity > 0, \"ring buffer capacity must be positive\");\n        let mut storage = Vec::with_capacity(capacity);\n        for _ in 0..capacity {\n            storage.push(None);\n        }\n        Self { storage, head: 0, tail: 0, len: 0, capacity }\n    }\n\n    pub fn push(&mut self, value: T) -> Result<(), T> {\n        if self.len == self.capacity {\n            return Err(value);\n        }\n        self.storage[self.tail] = Some(value);\n        self.tail = (self.tail + 1) % self.capacity;\n        self.len += 1;\n        Ok(())\n    }\n\n    pub fn pop(&mut self) -> Option<T> {\n        if self.len == 0 {\n            return None;\n        }\n        let value = self.storage[self.head].take();\n        self.head = (self.head + 1) % self.capacity;\n        self.len -= 1;\n        value\n    }\n\n    pub fn len(&self) -> usize {\n        self.len\n    }\n\n    pub fn is_empty(&self) -> bool {\n        self.len == 0\n    }\n}"
+        }
+      ]
+    },
+    {
+      "id": "code_edit",
+      "max_tokens": 320,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Update the following Python class with exactly two changes: (1) rename `max_retries` to `retry_limit` everywhere, and (2) change the default timeout from `15.0` to `30.0`. Output ONLY the complete updated Python code with no explanation.\n\n```python\nclass RequestDispatcher:\n    def __init__(self, endpoint: str, timeout: float = 15.0, max_retries: int = 3):\n        self.endpoint = endpoint.rstrip(\"/\")\n        self.timeout = timeout\n        self.max_retries = max_retries\n        self.completed = 0\n        self.failed = 0\n        self.inflight = {}\n\n    def build_url(self, route: str) -> str:\n        clean = route.lstrip(\"/\")\n        return f\"{self.endpoint}/{clean}\"\n\n    def can_retry(self, attempt: int, status_code: int) -> bool:\n        if attempt >= self.max_retries:\n            return False\n        return status_code in (429, 500, 502, 503, 504)\n\n    def record_result(self, req_id: str, ok: bool) -> None:\n        self.inflight.pop(req_id, None)\n        if ok:\n            self.completed += 1\n        else:\n            self.failed += 1\n\n    def snapshot(self) -> dict:\n        return {\n            \"endpoint\": self.endpoint,\n            \"timeout\": self.timeout,\n            \"max_retries\": self.max_retries,\n            \"completed\": self.completed,\n            \"failed\": self.failed,\n            \"active\": len(self.inflight),\n        }\n```"
+        }
+      ]
+    },
+    {
+      "id": "repetitive_table",
+      "max_tokens": 256,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Generate a CSV table with header `id,region,tier,port,status` for 24 worker nodes numbered `worker-01` through `worker-24`. Alternate regions between `us-west-2` and `eu-central-1`, set tier to `standard`, port to `8080`, and status to `ready`. Output only the CSV rows."
+        }
+      ]
+    },
+    {
+      "id": "multi_turn_edit",
+      "max_tokens": 256,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a concise YAML deployment config for a service named billing-api."
+        },
+        {
+          "role": "assistant",
+          "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: billing-api\n  namespace: production\n  labels:\n    app: billing-api\n    tier: backend\nspec:\n  replicas: 3\n  selector:\n    matchLabels:\n      app: billing-api\n  template:\n    metadata:\n      labels:\n        app: billing-api\n        tier: backend\n    spec:\n      containers:\n        - name: billing-api\n          image: registry.internal/billing-api:1.4.2\n          ports:\n            - containerPort: 8080\n          env:\n            - name: LOG_LEVEL\n              value: info\n            - name: DB_POOL_SIZE\n              value: \"16\"\n          resources:\n            requests:\n              cpu: \"500m\"\n              memory: \"512Mi\"\n            limits:\n              cpu: \"1000m\"\n              memory: \"1024Mi\""
+        },
+        {
+          "role": "user",
+          "content": "Keep the exact YAML above, only change replicas to 5, image tag to 1.5.0, and DB_POOL_SIZE to \"32\". Output only the full YAML."
+        }
+      ]
+    },
+    {
+      "id": "long_qsa_edit",
+      "max_tokens": 256,
+      "messages": [
+        {
+          "role": "user",
+          "template": {
+            "prefix": "You are reviewing an archival cluster manifest. Below are 120 shard records followed by a target service block to reproduce with one edit.\n",
+            "entry": "shard={idx:03d} zone={region} batch={batch} chunk={chunk} p50={p50}ms p95={p95}ms q={queue} kv={kv_util}% retries={retries} pool={pool} reqs={reqs} stalls={stalls} evict={evictions}\n",
+            "repeat_count": 65,
+            "suffix": "\nTARGET_BLOCK:\nstruct SchedulerBudget {\n    uint32_t max_active_seqs = 2;\n    uint32_t max_batched_tokens = 512;\n    uint32_t primary_quanta = 4;\n    uint32_t secondary_chunk = 128;\n    uint32_t kv_headroom_blocks = 2;\n    bool enable_mtp_rounds = true;\n    bool allow_preemption = true;\n};\n\ninline bool can_admit_secondary(const SchedulerBudget& cfg, uint32_t free_blocks, uint32_t active) {\n    if (active >= cfg.max_active_seqs) return false;\n    if (free_blocks <= cfg.kv_headroom_blocks) return false;\n    return cfg.secondary_chunk > 0 && cfg.max_batched_tokens >= cfg.secondary_chunk;\n}\n\nReproduce TARGET_BLOCK completely, changing only `secondary_chunk = 128` to `secondary_chunk = 256` and `kv_headroom_blocks = 2` to `kv_headroom_blocks = 4`. Output only the C++ code."
+          }
+        }
+      ]
+    },
+    {
+      "id": "open_prose",
+      "max_tokens": 192,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Explain why marine snow plays a critical role in the ocean's biological carbon pump, and contrast how coastal upwelling zones differ from oligotrophic subtropical gyres. Write in clear, non-repetitive prose."
+        }
+      ]
+    },
+    {
+      "id": "cn_env",
+      "messages": [
+        {
+          "role": "user",
+          "content": "我在一台家用电脑上同时运行语音转写和聊天模型。说明如何设置显存预算，尽量给出能操作的步骤。"
+        }
+      ],
+      "max_tokens": 160
+    },
+    {
+      "id": "cn_code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "请用 Python 写一个固定容量的最近最少使用缓存，附带两个简单的使用示例。"
+        }
+      ],
+      "max_tokens": 160
+    },
+    {
+      "id": "en_general",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Explain, with a short original example, the difference between a database transaction and a lock and how to prevent deadlocks."
+        }
+      ],
+      "max_tokens": 160
+    },
+    {
+      "id": "free_chinese",
+      "messages": [
+        {
+          "role": "user",
+          "content": "写一个以『灯塔在山里亮了』开头的短篇故事，要求包含三种颜色、一次误会、一段对白。总共三百字左右。"
+        }
+      ],
+      "max_tokens": 160
+    },
+    {
+      "id": "shell",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Explain how to inspect the last 200 log lines of a user service with systemd, watch new messages and search for a string. Please include example commands and common pitfalls."
+        }
+      ],
+      "max_tokens": 160
+    },
+    {
+      "id": "ch_poetry",
+      "messages": [
+        {
+          "role": "user",
+          "content": "请写四首不同风格的七言绝句，主题依次是风、云、雨、雪，每首后面用一句话赏析。"
+        }
+      ],
+      "max_tokens": 160
+    },
+    {
+      "id": "jp",
+      "messages": [
+        {
+          "role": "user",
+          "content": "東京で過ごす一日を想像し、雨が降った場合の代替案も含めて日本語で説明してください。"
+        }
+      ],
+      "max_tokens": 160
+    },
+    {
+      "id": "table",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Generate a markdown table of the first thirty prime numbers with columns index, number, square, and hexadecimal. No intro."
+        }
+      ],
+      "max_tokens": 160
+    },
+    {
+      "id": "reasoning",
+      "messages": [
+        {
+          "role": "user",
+          "content": "A train leaves a station at noon going 65 mph. A car leaves the station an hour later going 80 mph. When will it catch up? Explain the reasoning, then give the time."
+        }
+      ],
+      "max_tokens": 160
+    },
+    {
+      "id": "story",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write an original short story about a carpenter finding a recipe in a box of letters, using a first-person voice. No title."
+        }
+      ],
+      "max_tokens": 160
+    },
+    {
+      "id": "c_code",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Implement a circular byte buffer in C without dynamic allocation. Give push and pop and a size function with thread-safety notes. Provide a short main."
+        }
+      ],
+      "max_tokens": 160
+    },
+    {
+      "id": "yaml",
+      "messages": [
+        {
+          "role": "user",
+          "content": "请生成一个 Kubernetes YAML 示例，包含一个有三个副本的 nginx Deployment 和只可从集群内访问的 Service，再解释字段。"
+        }
+      ],
+      "max_tokens": 160
+    },
+    {
+      "id": "dictate",
+      "messages": [
+        {
+          "role": "user",
+          "content": "请将以下口述改成条理清晰的书面记录，保留关键数据和人名。那天老刘说，周三想先去六楼看看门牌号，然后就是那个新买的五十六个小字牌要改，诶上面字号不行，要从十八改成二十二，颜色还是蓝的。下周我们再约供应商，哦对了，费用是两千三百，单子放在我电脑边上了。"
+        }
+      ],
+      "max_tokens": 160
+    },
+    {
+      "id": "es",
+      "messages": [
+        {
+          "role": "user",
+          "content": "En español, explica cómo plantar un pequeño huerto en una terraza con sombra parcial y poca agua, con un calendario de tareas."
+        }
+      ],
+      "max_tokens": 160
+    },
+    {
+      "id": "diff",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a minimal unified diff to convert the following Python function into a type-annotated version supporting a configurable delimiter with a docstring. Provide tests.\ndef join_values(items):\n    return ','.join(str(x) for x in items)\n"
+        }
+      ],
+      "max_tokens": 160
+    }
+  ]
+}
