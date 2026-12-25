@@ -1363,111 +1363,124 @@ __global__ void gdn_conv1d_silu_kernel(
     }
 }
 
-// Recurrent Gated Delta Rule scan in FP32.
-// Grid: (num_seqs, NV, 4), Block: (32, 4). Specialized for k_head_dim == 128, v_head_dim == 128.
-template <bool WriteState = true>
-__global__ void gdn_recurrent_scan_d128_kernel(
-    const fp16* __restrict__ qkv,       // [T, 2*NK*128 + NV*128]
-    const float* __restrict__ beta_buf, // [T, NV]
-    const float* __restrict__ g_buf,    // [T, NV]
-    float* __restrict__ state_pool,     // [num_slots, NV, 128, 128]
-    float* __restrict__ core_out,       // [T, NV, 128]
-    const uint32_t* __restrict__ query_starts,
-    const int32_t* __restrict__ seq_slots,
-    const uint8_t* __restrict__ seq_resets,
-    int NK, int NV
-) {
-    int s = blockIdx.x;
-    int hv = blockIdx.y;
-    int v_chunk = blockIdx.z; // 0..3
-    int tx = threadIdx.x;     // 0..31 (dv within chunk)
-    int ty = threadIdx.y;     // 0..3 (dk slice of 32)
-    int tid = ty * 32 + tx;   // 0..127
-
-    int qs = static_cast<int>(query_starts[s]);
-    int qe = static_cast<int>(query_starts[s + 1]);
-    int slot = seq_slots[s];
-    bool reset = seq_resets[s] != 0;
-
-    int group = NV / NK;
-    int hk = hv / group;
-    int k_dim = NK * 128;
-    int v_dim = NV * 128;
-    int qkv_stride = 2 * k_dim + v_dim;
-    int dv = v_chunk * 32 + tx;
-
-    float* st_base = state_pool + ((static_cast<size_t>(slot) * NV + hv) * 128 + ty * 32) * 128 + dv;
-    float st[32];
-    if (reset) {
-        #pragma unroll
-        for (int e = 0; e < 32; ++e) st[e] = 0.0f;
-    } else {
-        #pragma unroll
-        for (int e = 0; e < 32; ++e) st[e] = st_base[e * 128];
+// Keep the four 32-element reductions and their original sum order.
+template<bool ScaleQ>
+__device__ __forceinline__ void gdn_warp_l2norm_d128(const fp16* src, float* dst, int lane) {
+    float v[4], sums[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] = __half2float(src[32 * i + lane]);
+        sums[i] = warp_reduce_sum(v[i] * v[i]);
     }
+    const float inv = rsqrtf(sums[0] + sums[1] + sums[2] + sums[3] + 1e-6f);
+    constexpr float scale = ScaleQ ? 0.08838834764831845f : 1.0f; // 1 / sqrt(128) for Q
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) dst[32 * i + lane] = v[i] * inv * scale;
+}
 
-    __shared__ float sh_q[128];
-    __shared__ float sh_k[128];
-    __shared__ float sh_red_q[4];
-    __shared__ float sh_red_k[4];
-    __shared__ float sh_dot[4][32];
-    __shared__ float sh_dot_out[4][32];
-
-    constexpr float q_scale = 0.08838834764831845f; // 1 / sqrt(128)
-
-    for (int t = qs; t < qe; ++t) {
-        const fp16* row = qkv + static_cast<size_t>(t) * qkv_stride;
-        float qv = __half2float(row[hk * 128 + tid]);
-        float kv = __half2float(row[k_dim + hk * 128 + tid]);
-        float sq_q = warp_reduce_sum(qv * qv);
-        float sq_k = warp_reduce_sum(kv * kv);
-        if (tx == 0) { sh_red_q[ty] = sq_q; sh_red_k[ty] = sq_k; }
-        __syncthreads();
-        float norm_q = sh_red_q[0] + sh_red_q[1] + sh_red_q[2] + sh_red_q[3];
-        float norm_k = sh_red_k[0] + sh_red_k[1] + sh_red_k[2] + sh_red_k[3];
-        sh_q[tid] = qv * rsqrtf(norm_q + 1e-6f) * q_scale;
-        sh_k[tid] = kv * rsqrtf(norm_k + 1e-6f);
-        __syncthreads();
-
-        float decay = expf(g_buf[static_cast<size_t>(t) * NV + hv]);
-        float beta = beta_buf[static_cast<size_t>(t) * NV + hv];
-        float vv = __half2float(row[2 * k_dim + hv * 128 + dv]);
-
-        float kv_part = 0.0f;
-        #pragma unroll
-        for (int e = 0; e < 32; ++e) {
-            st[e] *= decay;
-            kv_part += st[e] * sh_k[ty * 32 + e];
-        }
-        sh_dot[ty][tx] = kv_part;
-        __syncthreads();
-
-        float kv_mem = sh_dot[0][tx] + sh_dot[1][tx] + sh_dot[2][tx] + sh_dot[3][tx];
-        float delta = (vv - kv_mem) * beta;
-
-        float out_part = 0.0f;
-        #pragma unroll
-        for (int e = 0; e < 32; ++e) {
-            st[e] += sh_k[ty * 32 + e] * delta;
-            out_part += st[e] * sh_q[ty * 32 + e];
-        }
-        sh_dot_out[ty][tx] = out_part;
-        __syncthreads();
-
-        if (ty == 0) {
-            core_out[(static_cast<size_t>(t) * NV + hv) * 128 + dv] =
-                sh_dot_out[0][tx] + sh_dot_out[1][tx] + sh_dot_out[2][tx] + sh_dot_out[3][tx];
-        }
-        __syncthreads();
-    }
-
-    if constexpr (WriteState) {
-        #pragma unroll
-        for (int e = 0; e < 32; ++e) {
-            st_base[e * 128] = st[e];
-        }
+__device__ __forceinline__ void gdn_load_slice(float (&v)[32], const float* p) {
+    #pragma unroll
+    for (int i = 0; i < 32; i += 4) {
+        __builtin_memcpy(v + i, __builtin_assume_aligned(p + i, 16), 4 * sizeof(float));
     }
 }
+
+// FP32 GDN scan. Each warp handles a 32-element K slice; each lane owns
+// one V column. Verification leaves state unchanged. Replay omits the output.
+template<bool WriteState, bool Output>
+__device__ __forceinline__ void gdn_scan_d128(
+    const fp16* __restrict__ qkv, const float* __restrict__ beta_buf, const float* __restrict__ g_buf,
+    float* __restrict__ state_pool, float* __restrict__ core_out, int start, int end,
+    int slot, bool reset, int chunk, int NK, int NV
+) {
+    constexpr int TILE = 8;
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int hv = blockIdx.y;
+    const int hk = hv / (NV / NK);
+    const int dv = chunk * 32 + tx;
+    const int stride = (2 * NK + NV) * 128;
+    float* state = state_pool + ((size_t(slot) * NV + hv) * 128 + ty * 32) * 128 + dv;
+    float st[32];
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) st[i] = reset ? 0.0f : state[i * 128];
+
+    __shared__ alignas(16) float sh_q[TILE][128];
+    __shared__ alignas(16) float sh_k[TILE][128];
+    __shared__ float sh_v[TILE][32];
+    __shared__ float sh_decay[TILE];
+    __shared__ float sh_beta[TILE];
+    __shared__ float sh_dot[2][4][32];
+    __shared__ float sh_out[TILE][4][32];
+
+    for (int base = start; base < end;) {
+        const int n = min(TILE, end - base);
+        for (int i = ty; i < n; i += 4) {
+            const int t = base + i;
+            const fp16* row = qkv + size_t(t) * stride;
+            if constexpr (Output) gdn_warp_l2norm_d128<true>(row + hk * 128, sh_q[i], tx);
+            gdn_warp_l2norm_d128<false>(row + (NK + hk) * 128, sh_k[i], tx);
+            sh_v[i][tx] = __half2float(row[(2 * NK + hv) * 128 + dv]);
+            if (tx == 0) {
+                sh_decay[i] = expf(g_buf[size_t(t) * NV + hv]);
+                sh_beta[i] = beta_buf[size_t(t) * NV + hv];
+            }
+        }
+        __syncthreads();
+
+        for (int i = 0; i < n; ++i) {
+            // Alternate reductions so reads can overlap the next step's writes.
+            auto& dot = sh_dot[i & 1];
+            float k[32];
+            gdn_load_slice(k, sh_k[i] + ty * 32);
+            float kv_part = 0.0f;
+            #pragma unroll
+            for (int e = 0; e < 32; ++e) {
+                st[e] *= sh_decay[i];
+                kv_part += st[e] * k[e];
+            }
+            dot[ty][tx] = kv_part;
+            __syncthreads();
+            const float kv = dot[0][tx] + dot[1][tx] + dot[2][tx] + dot[3][tx];
+            const float delta = (sh_v[i][tx] - kv) * sh_beta[i];
+            float q[32];
+            if constexpr (Output) gdn_load_slice(q, sh_q[i] + ty * 32);
+            float out_part = 0.0f;
+            #pragma unroll
+            for (int e = 0; e < 32; ++e) {
+                st[e] += k[e] * delta;
+                if constexpr (Output) out_part += st[e] * q[e];
+            }
+            if constexpr (Output) sh_out[i][ty][tx] = out_part;
+        }
+        if constexpr (Output) {
+            __syncthreads();
+            for (int i = ty; i < n; i += 4) {
+                const auto& out = sh_out[i];
+                core_out[(size_t(base + i) * NV + hv) * 128 + dv] =
+                    out[0][tx] + out[1][tx] + out[2][tx] + out[3][tx];
+            }
+        }
+        base += n;
+        if (base < end) __syncthreads();
+    }
+    if constexpr (WriteState) {
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) state[i * 128] = st[i];
+    }
+}
+
+// Grid: (num_seqs, NV, 4), Block: (32, 4).
+template<bool WriteState>
+__global__ void gdn_recurrent_scan_d128_kernel(
+    const fp16* qkv, const float* beta_buf, const float* g_buf, float* state_pool, float* core_out,
+    const uint32_t* query_starts, const int32_t* seq_slots, const uint8_t* seq_resets, int NK, int NV
+) {
+    const int s = blockIdx.x;
+    gdn_scan_d128<WriteState, true>(qkv, beta_buf, g_buf, state_pool, core_out,
+        query_starts[s], query_starts[s + 1], seq_slots[s], seq_resets[s], blockIdx.z, NK, NV);
+}
+
 
 // Per-head GatedRMSNorm (no +1 bias!) with sigmoid or silu gate.
 __global__ void gdn_gated_rmsnorm_kernel(

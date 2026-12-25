@@ -44,7 +44,7 @@ __global__ void mtp_verify_accept_kernel(
 
 // Replays A accepted tokens (A read from device) across all GDN layers in one launch.
 // Numerically bit-for-bit identical to qwen4::gdn_recurrent_scan_d128_kernel state updates.
-// Grid: (num_gdn_layers, NV, 4), Block: (32, 4).
+// Grid: (4, NV, num_gdn_layers), Block: (32, 4).
 __global__ void gdn_commit_replay_d128_kernel(
     const fp16* __restrict__ saved_qkv_conv, // [num_gdn_layers, max_k, qkv_stride]
     const float* __restrict__ saved_beta,    // [num_gdn_layers, max_k, NV]
@@ -54,72 +54,12 @@ __global__ void gdn_commit_replay_d128_kernel(
     const uint32_t* __restrict__ result_buf, // result_buf[0] = A
     int max_k, int NK, int NV
 ) {
-    int g = blockIdx.x;
-    int hv = blockIdx.y;
-    int v_chunk = blockIdx.z; // 0..3
-    int tx = threadIdx.x;     // 0..31
-    int ty = threadIdx.y;     // 0..3
-    int tid = ty * 32 + tx;   // 0..127
-
-    int A = static_cast<int>(result_buf[0]);
-    int slot = seq_slot_ptr[0];
-    int group = NV / NK;
-    int hk = hv / group;
-    int k_dim = NK * 128;
-    int v_dim = NV * 128;
-    int qkv_stride = 2 * k_dim + v_dim;
-    int dv = v_chunk * 32 + tx;
-
-    float* st_base = state_pools[g] + ((static_cast<size_t>(slot) * NV + hv) * 128 + ty * 32) * 128 + dv;
-    float st[32];
-    #pragma unroll
-    for (int e = 0; e < 32; ++e) st[e] = st_base[e * 128];
-
-    __shared__ float sh_k[128];
-    __shared__ float sh_red_k[4];
-    __shared__ float sh_dot[4][32];
-
-    const fp16* layer_qkv = saved_qkv_conv + static_cast<size_t>(g) * max_k * qkv_stride;
-    const float* layer_beta = saved_beta + static_cast<size_t>(g) * max_k * NV;
-    const float* layer_g = saved_g + static_cast<size_t>(g) * max_k * NV;
-
-    for (int t = 0; t < A; ++t) {
-        const fp16* row = layer_qkv + static_cast<size_t>(t) * qkv_stride;
-        float kv = __half2float(row[k_dim + hk * 128 + tid]);
-        float sq_k = warp_reduce_sum(kv * kv);
-        if (tx == 0) sh_red_k[ty] = sq_k;
-        __syncthreads();
-        float norm_k = sh_red_k[0] + sh_red_k[1] + sh_red_k[2] + sh_red_k[3];
-        sh_k[tid] = kv * rsqrtf(norm_k + 1e-6f);
-        __syncthreads();
-
-        float decay = expf(layer_g[static_cast<size_t>(t) * NV + hv]);
-        float beta = layer_beta[static_cast<size_t>(t) * NV + hv];
-        float vv = __half2float(row[2 * k_dim + hv * 128 + dv]);
-
-        float kv_part = 0.0f;
-        #pragma unroll
-        for (int e = 0; e < 32; ++e) {
-            st[e] *= decay;
-            kv_part += st[e] * sh_k[ty * 32 + e];
-        }
-        sh_dot[ty][tx] = kv_part;
-        __syncthreads();
-
-        float kv_mem = sh_dot[0][tx] + sh_dot[1][tx] + sh_dot[2][tx] + sh_dot[3][tx];
-        float delta = (vv - kv_mem) * beta;
-
-        #pragma unroll
-        for (int e = 0; e < 32; ++e) {
-            st[e] += sh_k[ty * 32 + e] * delta;
-        }
-        __syncthreads();
-    }
-
-    #pragma unroll
-    for (int e = 0; e < 32; ++e) {
-        st_base[e * 128] = st[e];
-    }
+    // Replay the most recently visited layers first while their states are still hot.
+    const int g = gridDim.z - 1 - blockIdx.z;
+    const size_t offset = size_t(g) * max_k;
+    qwen4::gdn_scan_d128<true, false>(saved_qkv_conv + offset * (2 * NK + NV) * 128,
+        saved_beta + offset * NV, saved_g + offset * NV, state_pools[g], nullptr,
+        0, result_buf[0], seq_slot_ptr[0], false, blockIdx.x, NK, NV);
 }
 
 // Advances all GDN conv1d states by A accepted tokens in one launch.
@@ -885,7 +825,7 @@ struct RoundsEngine {
 
                 // Commit exact A-step GDN recurrent & conv states across all GDN layers.
                 if (q4.num_gdn_layers > 0) {
-                    gdn_commit_replay_d128_kernel<<<dim3(q4.num_gdn_layers, NV, 4), dim3(32, 4), 0, st.stream>>>(
+                    gdn_commit_replay_d128_kernel<<<dim3(4, NV, q4.num_gdn_layers), dim3(32, 4), 0, st.stream>>>(
                         saved_gdn_qkv_conv.as<fp16>(), saved_gdn_beta.as<float>(), saved_gdn_g.as<float>(),
                         d_gdn_rec_ptrs.as<float* const>(), d_pod->seq_slot, d_result.as<uint32_t>(),
                         static_cast<int>(MAX_ROUND_VERIFY), NK, NV);
