@@ -25,6 +25,7 @@ Build and run from repository root:
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -115,11 +116,19 @@ void build_rope_tables(int max_seq, int rotary_dim, float theta,
     }
 }
 
-// Exact FP32 reference attention evaluated directly on dequantized INT4 KV tiles.
-std::vector<float> ref_attention_from_dequant(
+void read_tile_cpu(const std::vector<QuantTileD256>& cache, size_t idx, float out[HEAD_DIM]) {
+    dequant_tile_cpu(cache[idx], out);
+}
+
+void read_tile_cpu(const std::vector<fp16>& cache, size_t idx, float out[HEAD_DIM]) {
+    for (int d = 0; d < HEAD_DIM; ++d) out[d] = __half2float(cache[idx * HEAD_DIM + d]);
+}
+
+template <typename KV>
+std::vector<float> ref_attention(
     const std::vector<fp16>& q_buf,
-    const std::vector<QuantTileD256>& k_tiles,
-    const std::vector<QuantTileD256>& v_tiles,
+    const std::vector<KV>& k_tiles,
+    const std::vector<KV>& v_tiles,
     const std::vector<uint32_t>& query_starts,
     const std::vector<uint32_t>& context_lens,
     const std::vector<int32_t>& block_tables,
@@ -171,7 +180,7 @@ std::vector<float> ref_attention_from_dequant(
                     int pb = bt[kv_pos / block_size];
                     int bo = kv_pos % block_size;
                     size_t tile_idx = (static_cast<size_t>(pb) * NKV + kh) * block_size + bo;
-                    dequant_tile_cpu(k_tiles[tile_idx], k_deq);
+                    read_tile_cpu(k_tiles, tile_idx, k_deq);
                     double dot = 0.0;
                     for (int d = 0; d < HEAD_DIM; ++d) dot += static_cast<double>(qf[d]) * k_deq[d];
                     logits[i] = static_cast<float>(dot);
@@ -188,7 +197,7 @@ std::vector<float> ref_attention_from_dequant(
                     int pb = bt[kv_pos / block_size];
                     int bo = kv_pos % block_size;
                     size_t tile_idx = (static_cast<size_t>(pb) * NKV + kh) * block_size + bo;
-                    dequant_tile_cpu(v_tiles[tile_idx], v_deq);
+                    read_tile_cpu(v_tiles, tile_idx, v_deq);
                     for (int d = 0; d < HEAD_DIM; ++d) acc[d] += w * v_deq[d];
                 }
                 float* dst = out.data() + (static_cast<size_t>(t) * NH + h) * HEAD_DIM;
@@ -545,7 +554,7 @@ void run_attention_case(
         auto h_kc = d_kc.download<QuantTileD256>(n_tiles, stream);
         auto h_vc = d_vc.download<QuantTileD256>(n_tiles, stream);
         auto h_out1 = d_out.download<fp16>(static_cast<size_t>(T) * NH * HEAD_DIM, stream);
-        auto ref1 = ref_attention_from_dequant(
+        auto ref1 = ref_attention(
             q_buf, h_kc, h_vc, query_starts, context_lens, block_tables,
             sparse ? &sel_blocks : nullptr, sparse ? &sel_counts : nullptr,
             NH, NKV, block_size, max_blocks_per_seq, cr, block_topk);
@@ -586,7 +595,7 @@ void run_attention_case(
         check_cuda(cudaStreamSynchronize(stream), "sync replay 2");
 
         auto h_out2 = d_out.download<fp16>(static_cast<size_t>(T) * NH * HEAD_DIM, stream);
-        auto ref2 = ref_attention_from_dequant(
+        auto ref2 = ref_attention(
             q_buf, h_kc, h_vc, query_starts, ctx2, block_tables,
             sparse ? &sel_blocks : nullptr, sparse ? &sel_counts : nullptr,
             NH, NKV, block_size, max_blocks_per_seq, cr, block_topk);
@@ -604,7 +613,7 @@ void run_attention_case(
         auto h_kc = d_kc.download<QuantTileD256>(n_tiles, stream);
         auto h_vc = d_vc.download<QuantTileD256>(n_tiles, stream);
         auto h_out = d_out.download<fp16>(static_cast<size_t>(T) * NH * HEAD_DIM, stream);
-        auto ref = ref_attention_from_dequant(
+        auto ref = ref_attention(
             q_buf, h_kc, h_vc, query_starts, context_lens, block_tables,
             sparse ? &sel_blocks : nullptr, sparse ? &sel_counts : nullptr,
             NH, NKV, block_size, max_blocks_per_seq, cr, block_topk);
@@ -758,7 +767,7 @@ void test_cancel_and_reuse() {
     auto h_kc = d_kc.download<QuantTileD256>(n_tiles);
     auto h_vc = d_vc.download<QuantTileD256>(n_tiles);
     auto h_out = d_out.download<fp16>(NH * HEAD_DIM);
-    auto ref = ref_attention_from_dequant(q_buf, h_kc, h_vc, qs, ctx, bt, nullptr, nullptr, NH, NKV, block_size, 2, 4, 512);
+    auto ref = ref_attention(q_buf, h_kc, h_vc, qs, ctx, bt, nullptr, nullptr, NH, NKV, block_size, 2, 4, 512);
     float rel = 0.0f;
     float max_err = compare_fp16_to_ref(h_out, ref, &rel);
     require(rel < 1e-3f && max_err < 0.01f, "reuse attention mismatch: max=" + std::to_string(max_err) + " rel=" + std::to_string(rel));
@@ -1034,7 +1043,7 @@ void test_256k_pool_and_long_positions() {
     check_cuda(cudaGraphLaunch(exec, stream), "256K replay 1");
     check_cuda(cudaStreamSynchronize(stream), "sync 256K replay 1");
     auto out1 = d_out.download<fp16>(NH * HEAD_DIM, stream);
-    auto ref1 = ref_attention_from_dequant(q_buf, h_kc, h_vc, qs, ctx_v, bt, &sel_blocks, &sc_v,
+    auto ref1 = ref_attention(q_buf, h_kc, h_vc, qs, ctx_v, bt, &sel_blocks, &sc_v,
                                            NH, NKV, BLOCK_SIZE, NUM_BLOCKS, CR, TOPK);
     float err1 = compare_fp16_to_ref(out1, ref1);
     require(err1 < 2e-3f, "256K ctx=262143 err=" + std::to_string(err1));
@@ -1047,7 +1056,7 @@ void test_256k_pool_and_long_positions() {
     check_cuda(cudaGraphLaunch(exec, stream), "256K replay 2");
     check_cuda(cudaStreamSynchronize(stream), "sync 256K replay 2");
     auto out2 = d_out.download<fp16>(NH * HEAD_DIM, stream);
-    auto ref2 = ref_attention_from_dequant(q_buf, h_kc, h_vc, qs, ctx_v, bt, &sel_blocks, &sc_v,
+    auto ref2 = ref_attention(q_buf, h_kc, h_vc, qs, ctx_v, bt, &sel_blocks, &sc_v,
                                            NH, NKV, BLOCK_SIZE, NUM_BLOCKS, CR, TOPK);
     float err2 = compare_fp16_to_ref(out2, ref2);
     require(err2 < 2e-3f, "256K ctx=262144 err=" + std::to_string(err2));
@@ -1195,6 +1204,282 @@ void test_c_api_validation() {
     std::printf("[PASS] Test 5: C API validation & explicit rejections (non-Qwen4, head_dim!=256, unknown dtype, post-weight, dup qwen4, bad rotary_dim)\n");
 }
 
+// Compare tensor-core prefill to the same reference as the single-token path.
+template <bool Int4KV>
+void test_tc_prefill_suite() {
+    bool tc = false;
+    check_cuda(qwen4_attn::query_tc_prefill_supported<Int4KV>(tc), "query TC prefill support");
+    if (!tc) return;
+
+    const char* dtype_name = Int4KV ? "INT4" : "FP16";
+    constexpr int NH = 16, NKV = 2, BLOCK = 16, CR = 4, TOPK = 512;
+    constexpr int PHYS_BLOCKS = 64; // 1024 physical slots reused across logical pages
+    std::mt19937 rng(Int4KV ? 202601 : 202602);
+    std::normal_distribution<float> dist(0.0f, 0.7f);
+
+    using KV = std::conditional_t<Int4KV, QuantTileD256, fp16>;
+    auto make_cache = [&]() {
+        const size_t n = static_cast<size_t>(PHYS_BLOCKS) * NKV * BLOCK;
+        std::vector<KV> cache(n * (Int4KV ? 1 : HEAD_DIM));
+        for (auto& x : cache) {
+            if constexpr (Int4KV) {
+                for (auto& w : x.packed) w = rng();
+                for (auto& pm : x.params) {
+                    float step = 0.15f + 0.05f * dist(rng);
+                    pm = __floats2half2_rn(step, -7.5f * step + 0.2f * dist(rng));
+                }
+            } else {
+                x = __float2half(dist(rng));
+            }
+        }
+        return cache;
+    };
+    auto k = make_cache(), v = make_cache();
+    DevBuf d_kc, d_vc;
+    d_kc.upload(k);
+    d_vc.upload(v);
+
+    auto verify = [&](const char* label,
+                      const std::vector<uint32_t>& qs,
+                      const std::vector<uint32_t>& ctx,
+                      const std::vector<int32_t>& bt,
+                      int max_blks,
+                      const std::vector<int32_t>& sb,
+                      const std::vector<int32_t>& sc,
+                      bool sparse,
+                      int block_size,
+                      const std::vector<uint32_t>* ctx2 = nullptr,
+                      const std::vector<int32_t>* sb2 = nullptr,
+                      const std::vector<int32_t>* sc2 = nullptr) {
+        const int num_seqs = static_cast<int>(ctx.size());
+        const int T = static_cast<int>(qs.back());
+        std::vector<fp16> q_buf(static_cast<size_t>(T) * NH * HEAD_DIM);
+        for (auto& x : q_buf) x = __float2half(dist(rng));
+
+        DevBuf d_q, d_qs, d_ctx, d_bt, d_sb, d_sc, d_out;
+        d_q.upload(q_buf); d_qs.upload(qs); d_ctx.upload(ctx);
+        d_bt.upload(bt); d_sb.upload(sb); d_sc.upload(sc);
+        d_out.alloc(static_cast<size_t>(T) * NH * HEAD_DIM * sizeof(fp16));
+        check_cuda(cudaStreamSynchronize(nullptr), "sync TC suite upload");
+
+        cudaStream_t stream = nullptr;
+        check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "TC stream");
+
+        auto check_out = [&](const std::vector<uint32_t>& cur_ctx,
+                             const std::vector<int32_t>& cur_sb,
+                             const std::vector<int32_t>& cur_sc,
+                             const char* tag) {
+            auto got = d_out.download<fp16>(static_cast<size_t>(T) * NH * HEAD_DIM, stream);
+            auto ref = ref_attention(q_buf, k, v, qs, cur_ctx, bt,
+                                     sparse ? &cur_sb : nullptr, sparse ? &cur_sc : nullptr,
+                                     NH, NKV, block_size, max_blks, CR, TOPK);
+            float rel = 0.0f;
+            float max_err = compare_fp16_to_ref(got, ref, &rel);
+            require(max_err < 2e-3f, std::string(dtype_name) + " " + label + " " + tag +
+                    " max_err=" + std::to_string(max_err));
+            return std::pair<float, float>{max_err, rel};
+        };
+
+        auto launch = [&]() {
+            check_cuda(qwen4_attn::launch_d256_gqa8_prefill<Int4KV>(
+                stream, d_q.as<fp16>(), d_kc.ptr, d_vc.ptr,
+                d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
+                d_sb.as<int32_t>(), d_sc.as<int32_t>(), d_out.as<fp16>(),
+                T, num_seqs, NH, NKV, block_size, max_blks, CR, TOPK, sparse), label);
+        };
+        if (ctx2) {
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin TC capture");
+            launch();
+            check_cuda(cudaStreamEndCapture(stream, &graph), "end TC capture");
+            check_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate TC graph");
+
+            check_cuda(cudaGraphLaunch(exec, stream), "TC replay 1");
+            check_cuda(cudaStreamSynchronize(stream), "sync TC replay 1");
+            auto [e1, r1] = check_out(ctx, sb, sc, "replay1");
+
+            for (auto& x : q_buf) x = __float2half(dist(rng));
+            d_q.upload(q_buf, stream);
+            d_ctx.upload(*ctx2, stream);
+            d_sb.upload(*sb2, stream);
+            d_sc.upload(*sc2, stream);
+            check_cuda(cudaGraphLaunch(exec, stream), "TC replay 2");
+            check_cuda(cudaStreamSynchronize(stream), "sync TC replay 2");
+            auto [e2, r2] = check_out(*ctx2, *sb2, *sc2, "replay2");
+
+            cudaGraphExecDestroy(exec);
+            cudaGraphDestroy(graph);
+            std::printf("[PASS] TC %s %s (graph x2: max_err=%.5f/%.5f, rel_rms=%.6f/%.6f)\n",
+                        dtype_name, label, e1, e2, r1, r2);
+        } else {
+            launch();
+            check_cuda(cudaStreamSynchronize(stream), "sync TC direct");
+            auto [e1, r1] = check_out(ctx, sb, sc, "direct");
+            std::printf("[PASS] TC %s %s (max_err=%.5f, rel_rms=%.6f)\n", dtype_name, label, e1, r1);
+        }
+        cudaStreamDestroy(stream);
+    };
+
+    // Case A: Mixed dense prefill + decode with permuted pages.
+    {
+        const int max_blks = 16;
+        std::vector<int32_t> bt(2 * max_blks, 0);
+        for (int i = 0; i < max_blks; ++i) {
+            bt[i] = (i * 17 + 5) % PHYS_BLOCKS;
+            bt[max_blks + i] = (i * 23 + 11) % PHYS_BLOCKS;
+        }
+        std::vector<int32_t> sb(132 * TOPK, 0), sc(132, -1);
+        verify("dense mixed prefill+decode", {0, 131, 132}, {154, 58}, bt, max_blks, sb, sc, false, BLOCK);
+    }
+
+    // Case B: Five sparse tiles, a dense-to-sparse transition, and empty selections.
+    //   Tile 0 (t=0..3):   all 15 masks (m=1..15) + shuffled unique pool_ids
+    //   Tile 1 (t=4..7):   all4 fast-path (every pool m=15)
+    //   Tile 2 (t=8..11):  max disjoint (4 x 512 = 2048 distinct pools, u_total=2048!)
+    //   Tile 3 (t=12..15): unbalanced private (512, 7, 0, 19)
+    //   Tile 4 (t=16..18): partial 3-token tile crossing pool boundary (tail_span=5, attend_len%4={3,0,1})
+    //   Seq 1  (t=19..21): crossing 2051 dense->sparse boundary within one tile
+    //   Seq 2  (t=22..25): sel_counts=0 with no tail (attend_len%4==0 for last token -> exact 0 output)
+    {
+        const int max_blks = 640; // 10240 logical tokens mapped via non-periodic random pages
+        std::vector<int32_t> bt(3 * max_blks, 0);
+        for (int i = 0; i < 3 * max_blks; ++i) bt[i] = static_cast<int32_t>(rng() % PHYS_BLOCKS);
+        const std::vector<uint32_t> qs = {0, 19, 22, 26};
+        const std::vector<uint32_t> ctx = {9001, 2053, 2100};
+        const int T = 26;
+        std::vector<int32_t> sb(static_cast<size_t>(T) * TOPK, 0);
+        std::vector<int32_t> sc(T, 0);
+
+        // Tile 0 (t=0..3): all 15 masks with shuffled (unsorted) unique pool_ids
+        {
+            std::vector<int32_t> tp[4];
+            int pid = 0;
+            for (int m = 1; m <= 15; ++m) {
+                int reps = (m == 1 || m == 2 || m == 4 || m == 8) ? 23 : ((m == 3 || m == 12 || m == 6 || m == 9) ? 19 : 13);
+                for (int r = 0; r < reps; ++r) {
+                    int p = pid++;
+                    for (int w = 0; w < 4; ++w) {
+                        if ((m >> w) & 1) tp[w].push_back(p);
+                    }
+                }
+            }
+            for (int w = 0; w < 4; ++w) {
+                std::shuffle(tp[w].begin(), tp[w].end(), rng);
+                sc[w] = std::min<int>(static_cast<int>(tp[w].size()), TOPK);
+                for (int k = 0; k < sc[w]; ++k) sb[static_cast<size_t>(w) * TOPK + k] = tp[w][k];
+            }
+        }
+        // Tile 1 (t=4..7): all4 fast path (512 identical pools)
+        for (int w = 0; w < 4; ++w) {
+            sc[4 + w] = TOPK;
+            for (int k = 0; k < TOPK; ++k) sb[static_cast<size_t>(4 + w) * TOPK + k] = k * 3;
+        }
+        // Tile 2 (t=8..11): max disjoint u_total=2048
+        for (int w = 0; w < 4; ++w) {
+            sc[8 + w] = TOPK;
+            for (int k = 0; k < TOPK; ++k) sb[static_cast<size_t>(8 + w) * TOPK + k] = w * TOPK + k;
+        }
+        // Tile 3 (t=12..15): unbalanced private (512, 7, 0, 19)
+        const int unbal[4] = {TOPK, 7, 0, 19};
+        for (int w = 0; w < 4; ++w) {
+            sc[12 + w] = unbal[w];
+            for (int k = 0; k < unbal[w]; ++k) sb[static_cast<size_t>(12 + w) * TOPK + k] = w * 512 + k;
+        }
+        // Tile 4 (t=16..18): partial 3-token tile spanning five tail positions
+        for (int w = 0; w < 3; ++w) {
+            sc[16 + w] = 35;
+            for (int k = 0; k < 35; ++k) sb[static_cast<size_t>(16 + w) * TOPK + k] = 100 + k * 7 + w;
+        }
+        // Seq 1 (t=19..21): attend_len = 2051 (dense), 2052 (sparse, tail=0), 2053 (sparse, tail=1)
+        sc[19] = -1;
+        sc[20] = TOPK;
+        sc[21] = TOPK;
+        for (int k = 0; k < TOPK; ++k) {
+            sb[static_cast<size_t>(20) * TOPK + k] = k;
+            sb[static_cast<size_t>(21) * TOPK + k] = k + 1;
+        }
+        // Seq 2 (t=22..25): sel_counts = 0 for all 4 tokens; t=25 has attend_len=2100 (no tail -> 0 output)
+        for (int w = 0; w < 4; ++w) sc[22 + w] = 0;
+        verify("sparse union all-15-masks/disj2048/unbal/shuffled/zero-sel/mixed", qs, ctx, bt, max_blks, sb, sc, true, BLOCK);
+    }
+
+    // Case C: Two bitmap windows with different selections across graph replays.
+    // Uses non-periodic random page table and explicitly asserts boundary pools map to distinct pages
+    // so dropping w_base or misindexing Window 1 cannot silently alias Window 0 KV.
+    {
+        const int max_blks = 16400; // 262,400 logical tokens mapped to 64 physical pages
+        std::vector<int32_t> bt(max_blks);
+        for (int i = 0; i < max_blks; ++i) bt[i] = static_cast<int32_t>(rng() % PHYS_BLOCKS);
+        // Ensure boundary pools across Window 0 / Window 1 hit distinct physical pages.
+        bt[0] = 1;
+        bt[65536 / 4] = 2;
+        bt[32767 / 4] = 3;
+        bt[65535 / 4] = 4;
+        bt[15] = 5;           // relative block for pools 65597/65598 if w_base were dropped
+        bt[65598 / 4] = 6;    // logical block 16399 (shared by pools 65597 and 65598)
+        const std::vector<uint32_t> qs = {0, 8};
+        const std::vector<uint32_t> ctx1 = {262399};
+        const std::vector<uint32_t> ctx2 = {262400};
+        const int T = 8;
+        std::vector<int32_t> sb1(static_cast<size_t>(T) * TOPK, 0), sb2(static_cast<size_t>(T) * TOPK, 0);
+        std::vector<int32_t> sc1(T, TOPK), sc2(T, TOPK);
+        // Tile 0 (t=0..3): spans Window 0 [0..65535] AND Window 1 [65536..65597] (strictly distinct pools)
+        for (int t = 0; t < 4; ++t) {
+            sb1[static_cast<size_t>(t) * TOPK + 0] = 0;
+            sb1[static_cast<size_t>(t) * TOPK + 1] = 65535;
+            sb2[static_cast<size_t>(t) * TOPK + 0] = 32767;
+            sb2[static_cast<size_t>(t) * TOPK + 1] = 65536;
+            for (int k = 2; k < 460; ++k) {
+                int p = 10 + (k - 2) * 140 + t; // in [10..64133], never hits 0, 32767, 65535
+                if (p == 32767) p = 32766;
+                sb1[static_cast<size_t>(t) * TOPK + k] = p;
+                sb2[static_cast<size_t>(t) * TOPK + k] = p;
+            }
+            for (int k = 460; k < TOPK; ++k) {
+                sb1[static_cast<size_t>(t) * TOPK + k] = 65536 + (k - 460) + (t & 1);
+                sb2[static_cast<size_t>(t) * TOPK + k] = 65537 + (k - 460) + (t & 1);
+            }
+            // Replay 1 max attend_len for t=0..3 is 262392..262395 -> nb_q = 65598; replay 2 is 262393..262396 -> nb_q = 65598..65599
+            sb1[static_cast<size_t>(t) * TOPK + (TOPK - 1)] = 65597;
+            sb2[static_cast<size_t>(t) * TOPK + (TOPK - 1)] = (t == 3) ? 65598 : 65597;
+        }
+        // Tile 1 (t=4..7): only the second window has selected pools.
+        for (int t = 4; t < 8; ++t) {
+            sc1[t] = 32;
+            sc2[t] = 33;
+            for (int k = 0; k < 32; ++k) {
+                sb1[static_cast<size_t>(t) * TOPK + k] = 65536 + k + (t - 4) * 4;
+                sb2[static_cast<size_t>(t) * TOPK + k] = 65536 + k + (t - 4) * 3;
+            }
+            sb2[static_cast<size_t>(t) * TOPK + 32] = 65598;
+        }
+        verify("sparse union >256K multi-window (65535/65536/empty-win0)",
+               qs, ctx1, bt, max_blks, sb1, sc1, true, BLOCK, &ctx2, &sb2, &sc2);
+    }
+
+    // Case D: Non-16 block_size (=32) sparse union verification.
+    {
+        constexpr int BLK32 = 32;
+        constexpr int PBLK32 = 32; // 1024 slots (reuses same 1024 physical slots with block_size=32)
+        const int max_blks = 80;
+        std::vector<int32_t> bt(max_blks);
+        for (int i = 0; i < max_blks; ++i) bt[i] = static_cast<int32_t>(rng() % PBLK32);
+        const std::vector<uint32_t> qs = {0, 8};
+        const std::vector<uint32_t> ctx = {2507};
+        const int T = 8;
+        std::vector<int32_t> sb(static_cast<size_t>(T) * TOPK, 0);
+        std::vector<int32_t> sc(T, TOPK);
+        for (int t = 0; t < T; ++t) {
+            std::vector<int32_t> pools(620);
+            std::iota(pools.begin(), pools.end(), 0);
+            std::shuffle(pools.begin(), pools.end(), rng);
+            for (int k = 0; k < TOPK; ++k) sb[static_cast<size_t>(t) * TOPK + k] = pools[k];
+        }
+        verify("sparse union block_size=32", qs, ctx, bt, max_blks, sb, sc, true, BLK32);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1211,6 +1496,8 @@ int main() {
         test_ngram_history();
 #endif
         test_256k_pool_and_long_positions();
+        test_tc_prefill_suite<true>();
+        test_tc_prefill_suite<false>();
         test_c_api_validation();
         std::printf("ALL QWEN4 INT4 KV TESTS PASSED\n");
         return 0;
