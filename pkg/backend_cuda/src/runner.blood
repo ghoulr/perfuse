@@ -30,9 +30,10 @@ shareable extern service CudaFfi {
     fn configure_qwen4_offload(
         handle: u64,
         offload_mib: u32,
+        max_batched_tokens: u32,
         expert_bytes: [u64],
         expert_order: [u32],
-    ) -> i32 = "perfuse_cuda_configure_qwen4_offload_ordered"
+    ) -> i32 = "perfuse_cuda_plan_qwen4_offload"
     fn configure_vision(handle: u64, config: core.VisionConfig) -> i32 = "perfuse_cuda_configure_vision"
     fn supports_images(handle: u64) -> i32 = "perfuse_cuda_supports_images"
     fn can_encode_image(handle: u64) -> i32 = "perfuse_cuda_can_encode_image"
@@ -177,7 +178,7 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
                 fail core.EngineError.InvalidConfig { msg: "--vision requires a CUDA backend built with nvJPEG" }
             }
             // Only an expert budget needs a shard scan and the router weights.
-            let status = CudaFfi.configure_qwen4_offload(handle, meta.offload_mib, [], [])
+            let status = CudaFfi.configure_qwen4_offload(handle, meta.offload_mib, meta.max_batched_tokens, [], [])
             if status == 1i32 {
                 let .Some(q4) = meta.qwen4 else {
                     fail core.EngineError.InvalidConfig { msg: "expert offload requires Qwen4" }
@@ -186,7 +187,8 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
                     meta.model_dir, meta.config.num_hidden_layers, q4.num_experts, meta.config.hidden_size
                 )?
                 status = CudaFfi.configure_qwen4_offload(
-                    handle, meta.offload_mib, plan.expert_bytes.view_of(), plan.expert_order.view_of()
+                    handle, meta.offload_mib, meta.max_batched_tokens,
+                    plan.expert_bytes.view_of(), plan.expert_order.view_of()
                 )
             }
             if status != 0i32 {

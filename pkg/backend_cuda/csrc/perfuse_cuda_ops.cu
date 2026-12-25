@@ -3889,8 +3889,8 @@ int32_t perfuse_cuda_configure_qwen4(uint64_t handle, const PerfuseCudaQwen4Conf
     }
 }
 
-int32_t perfuse_cuda_configure_qwen4_offload_ordered(
-    uint64_t handle, uint32_t offload_mib,
+int32_t perfuse_cuda_plan_qwen4_offload(
+    uint64_t handle, uint32_t offload_mib, uint32_t max_batched_tokens,
     const uint64_t* expert_bytes_ptr, size_t expert_bytes_len,
     const uint32_t* expert_order_ptr, size_t expert_order_len) {
     clear_error();
@@ -3912,7 +3912,7 @@ int32_t perfuse_cuda_configure_qwen4_offload_ordered(
 #ifdef PERFUSE_NVJPEG
         if (state->encoder) vision_cfg = &state->encoder->cfg;
 #endif
-        if (!pool->init(state->cfg, state->qwen4->cfg, offload_mib,
+        if (!pool->init(state->cfg, state->qwen4->cfg, offload_mib, max_batched_tokens,
                         expert_bytes_ptr, expert_bytes_len, expert_order_ptr, expert_order_len, vision_cfg)) {
             return 1;
         }

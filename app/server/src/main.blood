@@ -324,7 +324,12 @@ priv fn run_server(
         let tok_ms = (std.perf.now_ns() - t0) / 1000000u64
 
         let t1 = std.perf.now_ns()
-        let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.num_kv_blocks, core.KV_BLOCK_SIZE, cfg.use_fp8, cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, cfg.enable_vision, cfg.mtp_config)?
+        let batch_limit = std.num.min(cfg.engine_cfg.max_num_batched_tokens.to_u64(),
+            cfg.max_seq_len.to_u64() * cfg.engine_cfg.max_num_seqs.to_u64()).to_u32()
+        let model = core.LoadedModel.from_dir(
+            cfg.model_dir, cfg.max_seq_len, cfg.num_kv_blocks, core.KV_BLOCK_SIZE, cfg.use_fp8,
+            cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, cfg.enable_vision, cfg.mtp_config, batch_limit,
+        )?
         let model_ms = (std.perf.now_ns() - t1) / 1000000u64
 
         std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=cuda, mode=${cfg.engine_cfg.mode}, max_num_seqs=${cfg.engine_cfg.max_num_seqs}, fp8=${cfg.use_fp8}, vision=${model.supports_images()}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model}, offload_mib=${cfg.offload_mib}, kv_blocks=${cfg.num_kv_blocks}x${core.KV_BLOCK_SIZE})")

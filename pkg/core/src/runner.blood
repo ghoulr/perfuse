@@ -156,6 +156,7 @@ pub fn LoadedModel.from_dir(
     offload_mib: u32 = 0u32,
     enable_vision: bool = false,
     mtp_config: MtpConfig = MtpConfig {},
+    max_batched_tokens: u32 = 0u32,
 ) -> LoadedModel needs { std.sys.Fs, ModelRunner } fails { EngineError } {
     if num_kv_blocks == 0u32 || block_size == 0u32 {
         fail EngineError.InvalidConfig { msg: "num_kv_blocks and block_size must be > 0" }
@@ -172,6 +173,8 @@ pub fn LoadedModel.from_dir(
             fail EngineError.InvalidConfig { msg: "--offload-mib is only supported for Qwen4 EXL3 models" }
         }
         meta.offload_mib = offload_mib
+        let limit = if max_batched_tokens == 0u32 { max_seq_len } else { max_batched_tokens }
+        meta.max_batched_tokens = std.num.min(limit.to_u64(), num_kv_blocks.to_u64() * block_size.to_u64()).to_u32()
     }
     merge_generation_config(gen_config_path, mut meta)?
     let handle = ModelRunner.init_model(meta)?

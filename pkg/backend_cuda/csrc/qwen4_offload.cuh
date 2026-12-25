@@ -4,9 +4,10 @@ namespace qwen4 {
 
 // Map the input embedding (one row per token), optionally whole vision blocks'
 // large BF16 weights in pinned host memory for on-demand media-stream staging,
-// and then whole EXL3 experts in mapped pinned host memory. No weight borrows
-// outlive the Blood shard mapping.
+// and then whole EXL3 experts. Decode reads mapped host weights on demand.
+// Large prefills can reuse a layer's weights in VRAM across many tokens.
 struct OffloadPool {
+    static constexpr int PREFETCH_ROWS = 1024;
     static constexpr size_t ALIGN = 256;
     static constexpr size_t MAX_SLAB_BYTES = 256ULL * 1024ULL * 1024ULL;
     static constexpr uint64_t MIB = 1024ULL * 1024ULL;
@@ -28,14 +29,42 @@ struct OffloadPool {
     uint32_t moe_intermediate = 0;
     bool embed_loaded = false;
 
-    // A planned projection is erased once loaded. The value identifies down projections.
-    std::unordered_map<std::string, bool> pending;
+    struct Allocation { uint8_t* host; uint8_t* device; };
+    struct ExpertLayer {
+        Allocation base{};
+        size_t bytes = 0, used = 0;
+        uint8_t* staged = nullptr;
+    };
+    struct Projection { uint32_t layer; bool down; };
+    std::unordered_map<std::string, Projection> pending;
+    std::vector<ExpertLayer> layers;
+    DeviceBuf expert_staging;
+    cudaEvent_t ready[2] = {};
+
     std::unordered_map<std::string, VisionWeightSpec> pending_vision;
     std::unordered_map<std::string, HostWeight> loaded_vision;
     PinnedBuf embedding;
     std::vector<std::unique_ptr<PinnedBuf>> slabs;
     uint8_t* slab_device = nullptr;
     size_t used = 0;
+
+    ~OffloadPool() {
+        for (auto ev : ready) if (ev) cudaEventDestroy(ev);
+    }
+
+    // The copy stream fills the alternate buffer while the current layer runs.
+    // Waits bind to the most recent event record at enqueue time. Each slot
+    // alternates between a release on the compute stream and a copy completion.
+    void prefetch(size_t layer, cudaStream_t compute, cudaStream_t copy) const {
+        if (layer >= layers.size()) return;
+        const auto& l = layers[layer];
+        auto event = ready[layer % 2];
+        check_cuda(cudaEventRecord(event, compute), "release expert staging buffer");
+        check_cuda(cudaStreamWaitEvent(copy, event, 0), "wait for expert staging buffer");
+        check_cuda(cudaMemcpyAsync(l.staged, l.base.host, l.bytes, cudaMemcpyHostToDevice, copy),
+                   "prefetch Qwen4 experts");
+        check_cuda(cudaEventRecord(event, copy), "record expert prefetch");
+    }
 
     static uint64_t checked_mul_u64(uint64_t a, uint64_t b, const char* msg) {
         if (a != 0 && b > UINT64_MAX / a) throw std::runtime_error(msg);
@@ -57,7 +86,7 @@ struct OffloadPool {
     // When experts are offloaded, expert_order_ptr supplies each layer's permutation
     // of 0..num_experts-1 ordered from coldest to hottest.
     bool init(const PerfuseCudaModelConfig& mcfg, const PerfuseCudaQwen4Config& qcfg,
-              uint32_t offload_mib, const uint64_t* expert_bytes_ptr, size_t expert_bytes_len,
+              uint32_t offload_mib, uint32_t max_batch, const uint64_t* expert_bytes_ptr, size_t expert_bytes_len,
               const uint32_t* expert_order_ptr = nullptr, size_t expert_order_len = 0,
               const PerfuseCudaVisionConfig* vcfg = nullptr) {
         if (offload_mib == 0) {
@@ -164,7 +193,7 @@ struct OffloadPool {
             throw std::runtime_error("missing or mismatched Qwen4 expert trellis byte table for --offload-mib");
         }
 
-        uint64_t total_expert_bytes = 0;
+        uint64_t total_expert_bytes = 0, max_expert = 0, max_layer = 0, layer_bytes = 0;
         for (size_t i = 0; i < total_experts; ++i) {
             uint64_t eb = expert_bytes_ptr[i];
             if (eb == 0) {
@@ -174,6 +203,12 @@ struct OffloadPool {
                 throw std::runtime_error("expert trellis byte sum overflow");
             }
             total_expert_bytes += eb;
+            max_expert = std::max(max_expert, eb);
+            layer_bytes += eb;
+            if ((i + 1) % num_experts == 0) {
+                max_layer = std::max(max_layer, layer_bytes);
+                layer_bytes = 0;
+            }
         }
         const uint64_t total_offloadable = checked_add_u64(
             checked_add_u64(embed_bytes, max_vision_net, "offloadable weight byte sum overflow"),
@@ -201,23 +236,52 @@ struct OffloadPool {
             }
         }
 
-        // Visit the coldest expert of every layer, then the next coldest, etc.
+        // Budget the two reusable buffers only when every layer has host experts
+        // and the requested net saving is attainable with staging.
+        const uint64_t table_bytes = 3 * total_experts * sizeof(const uint32_t*);
+        const uint64_t spare = total_expert_bytes - target;
+        const bool stage = max_batch >= PREFETCH_ROWS && target / num_layers >= max_expert &&
+                           spare >= table_bytes && max_layer <= (spare - table_bytes) / 2;
+        if (stage) {
+            layers.resize(num_layers);
+            target += table_bytes;
+        }
+        const uint64_t base_target = target;
+
+        // Visit each layer's coldest expert, then its next coldest, and so on.
         // Bit-reversed order spreads the final partial round across depth.
         for (uint32_t rank = 0; rank < num_experts && remaining_bytes < target; ++rank) {
             for (uint32_t i = 0; i < 64 && remaining_bytes < target; ++i) {
                 uint32_t l = reverse6(i);
                 if (l >= num_layers) continue;
                 const uint32_t e = expert_order_ptr[static_cast<size_t>(l) * num_experts + rank];
-                remaining_bytes += expert_bytes_ptr[static_cast<size_t>(l) * num_experts + e];
+                const uint64_t bytes = expert_bytes_ptr[static_cast<size_t>(l) * num_experts + e];
+                remaining_bytes += bytes;
+                if (stage) {
+                    layers[l].bytes += bytes;
+                    // Both buffers must fit the largest layer loaded so far.
+                    target = std::max(target, base_target + 2 * layers[l].bytes);
+                }
                 auto prefix = "model.layers." + std::to_string(l) + ".mlp.experts." +
                               std::to_string(e) + ".";
-                pending.emplace(prefix + "gate_proj.trellis", false);
-                pending.emplace(prefix + "up_proj.trellis", false);
-                pending.emplace(prefix + "down_proj.trellis", true);
+                pending.emplace(prefix + "gate_proj.trellis", Projection{l, false});
+                pending.emplace(prefix + "up_proj.trellis", Projection{l, false});
+                pending.emplace(prefix + "down_proj.trellis", Projection{l, true});
                 ++placement.experts;
             }
         }
         placement.expert_bytes = remaining_bytes;
+        if (stage) {
+            const size_t bytes = target - base_target;
+            expert_staging.ensure(bytes);
+            placement.staging_bytes += bytes + table_bytes;
+            for (size_t l = 0; l < layers.size(); ++l) {
+                layers[l].staged = expert_staging.as<uint8_t>() + (l % 2) * (bytes / 2);
+            }
+            for (auto& ev : ready) {
+                check_cuda(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "create expert staging event");
+            }
+        }
         return true;
     }
 
@@ -229,17 +293,13 @@ struct OffloadPool {
     }
 
     // Share stable, bounded slabs across projections regardless of shard order.
-    // Vision stages the host pointer. Experts read the mapped device pointer directly.
-    struct Allocation { uint8_t* host; uint8_t* device; };
-
-    Allocation allocate(size_t nbytes, uint64_t& remaining) {
+    Allocation allocate(size_t nbytes, uint64_t& remaining, size_t slab_limit = MAX_SLAB_BYTES) {
         if (nbytes > remaining || nbytes > SIZE_MAX - (ALIGN - 1)) {
             throw std::runtime_error("offloaded Qwen4 weight exceeded planned budget");
         }
         const size_t aligned = (nbytes + ALIGN - 1) & ~(ALIGN - 1);
         if (slabs.empty() || slabs.back()->bytes - used < aligned) {
-            const auto pending_bytes = remaining_bytes + remaining_vision_bytes;
-            const size_t capacity = std::max(aligned, std::min<size_t>(pending_bytes, MAX_SLAB_BYTES));
+            const size_t capacity = std::max(aligned, std::min<size_t>(remaining, slab_limit));
             auto slab = std::make_unique<PinnedBuf>();
             slab_device = map(*slab, capacity);
             slabs.push_back(std::move(slab));
@@ -320,7 +380,7 @@ struct OffloadPool {
 
         auto it = pending.find(name);
         if (it == pending.end()) return false;
-        const bool down = it->second;
+        const bool down = it->second.down;
         int64_t exp_d0 = (down ? moe_intermediate : hidden_size) / 16;
         int64_t exp_d1 = (down ? hidden_size : moe_intermediate) / 16;
         if (dtype_code != 6 || shape.size() != 3 ||
@@ -328,7 +388,20 @@ struct OffloadPool {
             throw std::runtime_error("unexpected shape or dtype for offloaded expert trellis: " + name);
         }
         out_lw.dtype = 6;
-        const auto alloc = allocate(data_len, remaining_bytes);
+        Allocation alloc;
+        if (layers.empty()) {
+            alloc = allocate(data_len, remaining_bytes);
+        } else {
+            auto& l = layers[it->second.layer];
+            // A whole layer must be contiguous. Size its slab exactly to avoid
+            // leaving nearly half of each large pinned allocation unused.
+            if (!l.base.host) l.base = allocate(l.bytes, remaining_bytes, l.bytes);
+            if (data_len > l.bytes - l.used || data_len % 16 != 0) {
+                throw std::runtime_error("invalid staged expert weight: " + name);
+            }
+            alloc = {l.base.host + l.used, l.base.device + l.used};
+            l.used += data_len;
+        }
         std::memcpy(alloc.host, data_ptr, data_len);
         out_lw.buf = DeviceBuf::view(alloc.device, data_len);
         pending.erase(it);
@@ -353,6 +426,9 @@ struct OffloadPool {
     void finalize_and_verify() const {
         if (!embed_loaded) {
             throw std::runtime_error("missing required weight for offload: model.embed_tokens.weight");
+        }
+        for (const auto& l : layers) {
+            if (l.used != l.bytes) throw std::runtime_error("incomplete expert staging layer");
         }
         if (!pending.empty() || remaining_bytes != 0 ||
             !pending_vision.empty() || remaining_vision_bytes != 0) {

@@ -1232,32 +1232,39 @@ void test_c_api_validation() {
         // Embed-only budget (4 MiB) does not require expert_order.
         {
             uint64_t h = make_ready();
-            require(perfuse_cuda_configure_qwen4_offload_ordered(h, 4, nullptr, 0, nullptr, 0) == 0,
+            require(perfuse_cuda_plan_qwen4_offload(h, 4, 2048, nullptr, 0, nullptr, 0) == 0,
                     "embed-only offload without expert order");
             perfuse_cuda_destroy(h);
         }
         // Expert offload without order must fail fast.
         {
             uint64_t h = make_ready();
-            require(perfuse_cuda_configure_qwen4_offload_ordered(h, 7, bytes.data(), bytes.size(), nullptr, 0) == -1,
+            require(perfuse_cuda_plan_qwen4_offload(h, 7, 2048, bytes.data(), bytes.size(), nullptr, 0) == -1,
                     "reject missing expert order");
             perfuse_cuda_destroy(h);
         }
         // Bad order length, out-of-range expert id, and duplicate expert id must fail fast.
         {
             uint64_t h = make_ready();
-            require(perfuse_cuda_configure_qwen4_offload_ordered(h, 7, bytes.data(), bytes.size(), order.data(), order.size() - 1) == -1,
+            require(perfuse_cuda_plan_qwen4_offload(h, 7, 2048, bytes.data(), bytes.size(), order.data(), order.size() - 1) == -1,
                     "reject short expert order");
             auto bad_range = order;
             bad_range[0] = static_cast<uint32_t>(E);
-            require(perfuse_cuda_configure_qwen4_offload_ordered(h, 7, bytes.data(), bytes.size(), bad_range.data(), bad_range.size()) == -1,
+            require(perfuse_cuda_plan_qwen4_offload(h, 7, 2048, bytes.data(), bytes.size(), bad_range.data(), bad_range.size()) == -1,
                     "reject out-of-range expert id");
             auto bad_dup = order;
             bad_dup[1] = bad_dup[0];
-            require(perfuse_cuda_configure_qwen4_offload_ordered(h, 7, bytes.data(), bytes.size(), bad_dup.data(), bad_dup.size()) == -1,
+            require(perfuse_cuda_plan_qwen4_offload(h, 7, 2048, bytes.data(), bytes.size(), bad_dup.data(), bad_dup.size()) == -1,
                     "reject duplicate expert id");
             perfuse_cuda_destroy(h);
         }
+        // Only planned host projections undergo offload shape validation at upload.
+        auto try_bad = [](uint64_t h, const char* name) {
+            int64_t bad_shape[1] = {4};
+            uint16_t dummy[4] = {};
+            return perfuse_cuda_load_weight(h, reinterpret_cast<const uint8_t*>(name), std::strlen(name),
+                6u, bad_shape, 1, reinterpret_cast<const uint8_t*>(dummy), sizeof(dummy));
+        };
         // Budget 7 MiB = 4 MiB embed + 3 MiB experts.
         // Bit-reversed order for L=4 visits layers 0, 2, 1, 3:
         //   (l=0, e=3) adds 1 MiB -> remaining=1 MiB
@@ -1265,25 +1272,39 @@ void test_c_api_validation() {
         // Sequential layer order would have picked l=1 instead of l=2; uniform 1 MiB would not stop after 2 experts.
         {
             uint64_t h = make_ready();
-            require(perfuse_cuda_configure_qwen4_offload_ordered(h, 7, nullptr, 0, nullptr, 0) == 1,
+            require(perfuse_cuda_plan_qwen4_offload(h, 7, 2048, nullptr, 0, nullptr, 0) == 1,
                     "request the expert plan without changing the handle");
-            require(perfuse_cuda_configure_qwen4_offload_ordered(h, 7, bytes.data(), bytes.size(), order.data(), order.size()) == 0,
+            require(perfuse_cuda_plan_qwen4_offload(h, 7, 2048, bytes.data(), bytes.size(), order.data(), order.size()) == 0,
                     "accept valid offload order");
-            // Passing an invalid trellis shape [4] triggers offload validation ONLY for planned offloaded experts.
-            int64_t bad_shape[1] = {4};
-            uint16_t dummy[4] = {0, 0, 0, 0};
-            auto try_bad = [&](const char* name) {
-                return perfuse_cuda_load_weight(
-                    h, reinterpret_cast<const uint8_t*>(name), std::strlen(name),
-                    6u, bad_shape, 1, reinterpret_cast<const uint8_t*>(dummy), sizeof(dummy));
-            };
-            require(try_bad("model.layers.0.mlp.experts.3.gate_proj.trellis") != 0, "l=0 e=3 must be planned offloaded");
-            require(try_bad("model.layers.2.mlp.experts.2.gate_proj.trellis") != 0, "l=2 e=2 must be planned offloaded");
-            require(try_bad("model.layers.1.mlp.experts.5.gate_proj.trellis") == 0, "l=1 e=5 must stay on GPU (reverse6 skips l=1 after target met)");
-            require(try_bad("model.layers.3.mlp.experts.6.gate_proj.trellis") == 0, "l=3 e=6 must stay on GPU");
-            require(try_bad("model.layers.0.mlp.experts.7.gate_proj.trellis") == 0, "l=0 e=7 (legacy tail) must stay on GPU");
+            require(try_bad(h, "model.layers.0.mlp.experts.3.gate_proj.trellis") != 0, "l=0 e=3 must be planned offloaded");
+            require(try_bad(h, "model.layers.2.mlp.experts.2.gate_proj.trellis") != 0, "l=2 e=2 must be planned offloaded");
+            require(try_bad(h, "model.layers.1.mlp.experts.5.gate_proj.trellis") == 0, "l=1 e=5 must stay on GPU (reverse6 skips l=1 after target met)");
+            require(try_bad(h, "model.layers.3.mlp.experts.6.gate_proj.trellis") == 0, "l=3 e=6 must stay on GPU");
+            require(try_bad(h, "model.layers.0.mlp.experts.7.gate_proj.trellis") == 0, "l=0 e=7 (legacy tail) must stay on GPU");
             perfuse_cuda_destroy(h);
         }
+        // Four layers of 1 MiB experts: saving 8 MiB net needs 8 experts
+        // without prefetch, or 19 with two 5 MiB buffers and pointer tables.
+        std::fill(bytes.begin(), bytes.end(), MIB);
+        auto check_plan = [&](uint32_t rows, uint32_t budget, int expected) {
+            uint64_t h = make_ready();
+            require(perfuse_cuda_plan_qwen4_offload(h, budget, rows, bytes.data(), bytes.size(),
+                                                   order.data(), order.size()) == 0, "plan expert staging");
+            int planned = 0;
+            for (size_t l = 0; l < L; ++l) {
+                for (int rank = 0; rank < static_cast<int>(E); ++rank) {
+                    const auto name = "model.layers." + std::to_string(l) + ".mlp.experts." +
+                        std::to_string(order[l * E + rank]) + ".gate_proj.trellis";
+                    const int rc = try_bad(h, name.c_str());
+                    if (rc != 0) ++planned;
+                }
+            }
+            require(planned == expected, "unexpected expert count with staging");
+            perfuse_cuda_destroy(h);
+        };
+        check_plan(512, 12, 8);
+        check_plan(2048, 12, 19);
+        check_plan(2048, 36, 32); // Full offload cannot pay for staging.
     }
     std::printf("[PASS] Test 5: C API validation & explicit rejections (non-Qwen4, head_dim!=256, unknown dtype, post-weight, dup qwen4, bad rotary_dim, offload order)\n");
 }

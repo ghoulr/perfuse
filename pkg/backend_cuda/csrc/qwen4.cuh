@@ -2897,6 +2897,10 @@ struct PleWeights {
     DeviceBuf conv1d;     // [HC * H, ksize] fp16
 };
 
+struct RoutedExperts {
+    ExpertPtrTable gate, up, down;
+};
+
 struct Qwen4Layer {
     bool is_full = false;
     int full_idx = -1;
@@ -2938,9 +2942,7 @@ struct Qwen4Layer {
     std::vector<exl3::Matrix> exp_gate;
     std::vector<exl3::Matrix> exp_up;
     std::vector<exl3::Matrix> exp_down;
-    ExpertPtrTable exp_gate_ptrs;
-    ExpertPtrTable exp_up_ptrs;
-    ExpertPtrTable exp_down_ptrs;
+    RoutedExperts direct, staged;
 };
 
 struct SeqRecurrentSlot {
@@ -3428,7 +3430,8 @@ struct Engine {
         return v;
     }
 
-    static void build_ptr_table(const std::vector<exl3::Matrix>& mats, ExpertPtrTable& tab) {
+    static void build_ptr_table(const std::vector<exl3::Matrix>& mats, ExpertPtrTable& tab,
+                                ExpertPtrTable& staged, const OffloadPool::ExpertLayer* stage) {
         size_t n = mats.size();
         std::vector<const uint32_t*> tr(n);
         std::vector<const fp16*> su(n), sv(n);
@@ -3456,6 +3459,28 @@ struct Engine {
         check_cuda(cudaMemcpy(tab.svh.ptr, sv.data(), n * sizeof(const fp16*), cudaMemcpyHostToDevice), "upload expert svh ptrs");
         check_cuda(cudaMemcpy(tab.rate2.ptr, r2.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice), "upload expert rates");
         check_cuda(cudaMemcpy(tab.book.ptr, bk.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice), "upload expert books");
+
+        if (!stage) return;
+        // Only the trellis addresses differ. Borrow all other tables from direct.
+        for (size_t i = 0; i < n; ++i) {
+            if (!mats[i].trellis.owned) {
+                const auto off = uintptr_t(tr[i]) - uintptr_t(stage->base.device);
+                if (off > stage->bytes || mats[i].trellis.bytes > stage->bytes - off) {
+                    throw std::runtime_error("expert outside its prefetch layer");
+                }
+                tr[i] = reinterpret_cast<const uint32_t*>(stage->staged + off);
+            }
+        }
+        staged.trellis.ensure(tab.trellis.bytes);
+        check_cuda(cudaMemcpy(staged.trellis.ptr, tr.data(), tab.trellis.bytes, cudaMemcpyHostToDevice),
+                   "upload staged expert trellis ptrs");
+        staged.suh = DeviceBuf::view(tab.suh.ptr, tab.suh.bytes);
+        staged.svh = DeviceBuf::view(tab.svh.ptr, tab.svh.bytes);
+        staged.rate2 = DeviceBuf::view(tab.rate2.ptr, tab.rate2.bytes);
+        staged.book = DeviceBuf::view(tab.book.ptr, tab.book.bytes);
+        staged.uniform = tab.uniform;
+        staged.uniform_rate2 = tab.uniform_rate2;
+        staged.uniform_book = tab.uniform_book;
     }
 
     void grow_recurrent_pool(int needed, cudaStream_t stream) {
@@ -3565,7 +3590,35 @@ struct Engine {
     }
 
     template <typename State>
-    void load_full_layer_weights(State& st, const std::string& p, Qwen4Layer& ly, bool& saw_indexer) {
+    void load_moe_weights(State& st, const std::string& p, Qwen4Layer& ly,
+                          const OffloadPool::ExpertLayer* stage) {
+        const int64_t H = model_cfg.hidden_size;
+        const int64_t MOE_I = cfg.moe_intermediate_size;
+        const int64_t SH_I = cfg.shared_expert_intermediate_size;
+        const int64_t E = cfg.num_experts;
+        ly.router_gate = st.take_weight(p + "mlp.gate.weight", {E, H});
+        ly.shared_gate = st.take_weight(p + "mlp.shared_expert_gate.weight", {1, H});
+        ly.sh_gate_proj = st.load_exl3({p + "mlp.shared_expert.gate_proj", SH_I}, static_cast<int>(H));
+        ly.sh_up_proj = st.load_exl3({p + "mlp.shared_expert.up_proj", SH_I}, static_cast<int>(H));
+        ly.sh_down_proj = st.load_exl3({p + "mlp.shared_expert.down_proj", H}, static_cast<int>(SH_I));
+
+        ly.exp_gate.reserve(E);
+        ly.exp_up.reserve(E);
+        ly.exp_down.reserve(E);
+        for (int64_t e = 0; e < E; ++e) {
+            std::string ep = p + "mlp.experts." + std::to_string(e) + ".";
+            ly.exp_gate.push_back(st.load_exl3({ep + "gate_proj", MOE_I}, static_cast<int>(H)));
+            ly.exp_up.push_back(st.load_exl3({ep + "up_proj", MOE_I}, static_cast<int>(H)));
+            ly.exp_down.push_back(st.load_exl3({ep + "down_proj", H}, static_cast<int>(MOE_I)));
+        }
+        build_ptr_table(ly.exp_gate, ly.direct.gate, ly.staged.gate, stage);
+        build_ptr_table(ly.exp_up, ly.direct.up, ly.staged.up, stage);
+        build_ptr_table(ly.exp_down, ly.direct.down, ly.staged.down, stage);
+    }
+
+    template <typename State>
+    void load_full_layer_weights(State& st, const std::string& p, Qwen4Layer& ly, bool& saw_indexer,
+                                 const OffloadPool::ExpertLayer* stage = nullptr) {
         const int64_t H = model_cfg.hidden_size;
         const int64_t HC = cfg.hc_count;
         const int64_t HC_H = HC * H;
@@ -3573,9 +3626,6 @@ struct Engine {
         const int64_t NH = model_cfg.num_attention_heads;
         const int64_t NKV = model_cfg.num_key_value_heads;
         const int64_t D = model_cfg.head_dim;
-        const int64_t MOE_I = cfg.moe_intermediate_size;
-        const int64_t SH_I = cfg.shared_expert_intermediate_size;
-        const int64_t E = cfg.num_experts;
 
         ly.is_full = true;
         ly.attn_hc = load_hc_weights(st, p + "attn_hyper_connection", true, HC, HC_H, RANK);
@@ -3598,24 +3648,7 @@ struct Engine {
             saw_indexer = true;
         }
 
-        ly.router_gate = st.take_weight(p + "mlp.gate.weight", {E, H});
-        ly.shared_gate = st.take_weight(p + "mlp.shared_expert_gate.weight", {1, H});
-        ly.sh_gate_proj = st.load_exl3({p + "mlp.shared_expert.gate_proj", SH_I}, static_cast<int>(H));
-        ly.sh_up_proj = st.load_exl3({p + "mlp.shared_expert.up_proj", SH_I}, static_cast<int>(H));
-        ly.sh_down_proj = st.load_exl3({p + "mlp.shared_expert.down_proj", H}, static_cast<int>(SH_I));
-
-        ly.exp_gate.reserve(E);
-        ly.exp_up.reserve(E);
-        ly.exp_down.reserve(E);
-        for (int64_t e = 0; e < E; ++e) {
-            std::string ep = p + "mlp.experts." + std::to_string(e) + ".";
-            ly.exp_gate.push_back(st.load_exl3({ep + "gate_proj", MOE_I}, static_cast<int>(H)));
-            ly.exp_up.push_back(st.load_exl3({ep + "up_proj", MOE_I}, static_cast<int>(H)));
-            ly.exp_down.push_back(st.load_exl3({ep + "down_proj", H}, static_cast<int>(MOE_I)));
-        }
-        build_ptr_table(ly.exp_gate, ly.exp_gate_ptrs);
-        build_ptr_table(ly.exp_up, ly.exp_up_ptrs);
-        build_ptr_table(ly.exp_down, ly.exp_down_ptrs);
+        load_moe_weights(st, p, ly, stage);
     }
 
     template <typename State>
@@ -3658,9 +3691,6 @@ struct Engine {
         const int64_t NV = cfg.linear_num_value_heads;
         const int64_t DK = cfg.linear_key_head_dim;
         const int64_t DV = cfg.linear_value_head_dim;
-        const int64_t MOE_I = cfg.moe_intermediate_size;
-        const int64_t SH_I = cfg.shared_expert_intermediate_size;
-        const int64_t E = cfg.num_experts;
 
         fdim_qkv = static_cast<int>(2 * NK * DK + NV * DV);
         v_dim = static_cast<int>(NV * DV);
@@ -3698,9 +3728,11 @@ struct Engine {
             Qwen4Layer& ly = layers[l];
             ly.is_full = ((cfg.layer_is_full_mask >> l) & 1ULL) != 0;
 
+            const auto* stage = st.qwen4_offload && !st.qwen4_offload->layers.empty()
+                ? &st.qwen4_offload->layers[l] : nullptr;
             if (ly.is_full) {
                 ly.full_idx = num_full_layers++;
-                load_full_layer_weights(st, p, ly, has_qsa);
+                load_full_layer_weights(st, p, ly, has_qsa, stage);
                 continue;
             }
 
@@ -3717,24 +3749,7 @@ struct Engine {
             ly.gdn_dt_bias = st.take_weight(p + "linear_attn.dt_bias", {NV});
             ly.gdn_norm = st.take_weight(p + "linear_attn.norm.weight", {DV});
 
-            ly.router_gate = st.take_weight(p + "mlp.gate.weight", {E, H});
-            ly.shared_gate = st.take_weight(p + "mlp.shared_expert_gate.weight", {1, H});
-            ly.sh_gate_proj = st.load_exl3({p + "mlp.shared_expert.gate_proj", SH_I}, static_cast<int>(H));
-            ly.sh_up_proj = st.load_exl3({p + "mlp.shared_expert.up_proj", SH_I}, static_cast<int>(H));
-            ly.sh_down_proj = st.load_exl3({p + "mlp.shared_expert.down_proj", H}, static_cast<int>(SH_I));
-
-            ly.exp_gate.reserve(E);
-            ly.exp_up.reserve(E);
-            ly.exp_down.reserve(E);
-            for (int64_t e = 0; e < E; ++e) {
-                std::string ep = p + "mlp.experts." + std::to_string(e) + ".";
-                ly.exp_gate.push_back(st.load_exl3({ep + "gate_proj", MOE_I}, static_cast<int>(H)));
-                ly.exp_up.push_back(st.load_exl3({ep + "up_proj", MOE_I}, static_cast<int>(H)));
-                ly.exp_down.push_back(st.load_exl3({ep + "down_proj", H}, static_cast<int>(MOE_I)));
-            }
-            build_ptr_table(ly.exp_gate, ly.exp_gate_ptrs);
-            build_ptr_table(ly.exp_up, ly.exp_up_ptrs);
-            build_ptr_table(ly.exp_down, ly.exp_down_ptrs);
+            load_moe_weights(st, p, ly, stage);
         }
         check_cuda(cudaStreamSynchronize(st.stream), "finalize qwen4 weights");
 
@@ -4535,48 +4550,48 @@ struct Engine {
     }
 
     template <typename State>
-    void run_moe_ungrouped(State& st, const Qwen4Layer& ly, const MoeView& mv,
+    void run_moe_ungrouped(State& st, const RoutedExperts& experts, const MoeView& mv,
                            int cm, int m_off, int H, int MOE_I, int K) {
         moe_exl3_transform_kernel<<<dim3(H / 128, cm), 32, 0, st.stream>>>(
             sublayer_in.as<fp16>(), mv.topk_idx,
-            ly.exp_gate_ptrs.suh.as<const fp16*>(), mv.x_rot_g, H, K, m_off, false);
+            experts.gate.suh.as<const fp16*>(), mv.x_rot_g, H, K, m_off, false);
         moe_exl3_transform_kernel<<<dim3(H / 128, cm), 32, 0, st.stream>>>(
             sublayer_in.as<fp16>(), mv.topk_idx,
-            ly.exp_up_ptrs.suh.as<const fp16*>(), mv.x_rot_u, H, K, m_off, false);
+            experts.up.suh.as<const fp16*>(), mv.x_rot_u, H, K, m_off, false);
 
         int sp_gu = moe_splits(cm, H, MOE_I);
-        launch_moe_product(st.stream, ly.exp_gate_ptrs, mv.x_rot_g,
+        launch_moe_product(st.stream, experts.gate, mv.x_rot_g,
                            mv.topk_idx, mv.partial_g, cm, H, MOE_I, sp_gu, m_off);
-        launch_moe_product(st.stream, ly.exp_up_ptrs, mv.x_rot_u,
+        launch_moe_product(st.stream, experts.up, mv.x_rot_u,
                            mv.topk_idx, mv.partial_u, cm, H, MOE_I, sp_gu, m_off);
 
         moe_exl3_finish_silu_mul_kernel<<<dim3(MOE_I / 128, cm), 32, 0, st.stream>>>(
             mv.partial_g, mv.partial_u, mv.topk_idx,
-            ly.exp_gate_ptrs.svh.as<const fp16*>(), ly.exp_up_ptrs.svh.as<const fp16*>(),
+            experts.gate.svh.as<const fp16*>(), experts.up.svh.as<const fp16*>(),
             mv.act, cm, MOE_I, sp_gu, m_off);
         check_cuda(cudaGetLastError(), "moe_exl3_finish_silu_mul_kernel");
 
         moe_exl3_transform_kernel<<<dim3(MOE_I / 128, cm), 32, 0, st.stream>>>(
             mv.act, mv.topk_idx,
-            ly.exp_down_ptrs.suh.as<const fp16*>(), mv.x_rot_g, MOE_I, K, m_off, true);
+            experts.down.suh.as<const fp16*>(), mv.x_rot_g, MOE_I, K, m_off, true);
 
         int sp_d = moe_splits(cm, MOE_I, H);
-        launch_moe_product(st.stream, ly.exp_down_ptrs, mv.x_rot_g,
+        launch_moe_product(st.stream, experts.down, mv.x_rot_g,
                            mv.topk_idx, mv.partial_g, cm, MOE_I, H, sp_d, m_off);
 
         moe_exl3_finish_f32_kernel<<<dim3(H / 128, cm), 32, 0, st.stream>>>(
             mv.partial_g, mv.topk_idx,
-            ly.exp_down_ptrs.svh.as<const fp16*>(), mv.down_out_ungrouped, cm, H, sp_d, m_off);
+            experts.down.svh.as<const fp16*>(), mv.down_out_ungrouped, cm, H, sp_d, m_off);
         check_cuda(cudaGetLastError(), "moe_exl3_finish_f32_kernel");
     }
 
     template <typename State>
-    void run_moe_routed_experts(State& st, const Qwen4Layer& ly, const MoeView& mv,
+    void run_moe_routed_experts(State& st, const RoutedExperts& experts, const MoeView& mv,
                                 int T, int H, int MOE_I, int E, int K, bool verify) {
         // Keep ordinary prefill and continuous batches on their original split-K path.
         if ((verify || T <= 5) && launch_moe_small_routed_experts(
                 st.stream, sublayer_in.as<fp16>(), mv.topk_idx, mv.topk_w,
-                ly.exp_gate_ptrs, ly.exp_up_ptrs, ly.exp_down_ptrs, moe_small,
+                experts.gate, experts.up, experts.down, moe_small,
                 mv.partial_g, mv.partial_g_bytes,
                 mv.x_rot_g, mv.down_out_ungrouped, sublayer_out.as<float>(),
                 T, H, MOE_I, K)) {
@@ -4602,14 +4617,14 @@ struct Engine {
                 launch_moe_buckets(st.stream, moe_grouped, mv.topk_idx, cm, m_off, E);
                 launch_moe_grouped_gate_up(
                     st.stream, sublayer_in.as<fp16>(), moe_grouped,
-                    ly.exp_gate_ptrs, ly.exp_up_ptrs, ly.exp_down_ptrs,
+                    experts.gate, experts.up, experts.down,
                     x_rot_down, max_tiles, H, MOE_I, K, t0, cm, E);
                 launch_moe_grouped_down_reduce(
-                    st.stream, x_rot_down, moe_grouped, ly.exp_down_ptrs,
+                    st.stream, x_rot_down, moe_grouped, experts.down,
                     mv.down_out_grouped, mv.topk_w, sublayer_out.as<float>(),
                     max_tiles, ct, t0, K, MOE_I, H);
             } else {
-                run_moe_ungrouped(st, ly, mv, cm, m_off, H, MOE_I, K);
+                run_moe_ungrouped(st, experts, mv, cm, m_off, H, MOE_I, K);
                 size_t red_n = static_cast<size_t>(ct) * H;
                 moe_weighted_reduce_kernel<<<(red_n + 255) / 256, 256, 0, st.stream>>>(
                     mv.down_out_ungrouped, mv.topk_w, sublayer_out.as<float>(), ct, t0, K, H);
@@ -4623,7 +4638,7 @@ struct Engine {
     template <typename State>
     void run_full_attention_kv_only(
         State& st,
-        const Qwen4Layer& ly,
+        const Qwen4Layer& experts,
         void* layer_k_cache,
         void* layer_v_cache,
         fp16* layer_qsa_raw_k_hist,
@@ -4643,31 +4658,32 @@ struct Engine {
         const int KV_DIM = NKV * D;
         const float eps = model_cfg.rms_norm_eps;
 
-        run_hc_mix(st, ly.attn_hc, streams, T, sublayer_in.as<fp16>(), nullptr);
+        run_hc_mix(st, experts.attn_hc, streams, T, sublayer_in.as<fp16>(), nullptr);
 
         const FaView fa = fa_view(static_cast<size_t>(T), stage_scratch.ptr);
 
-        exl3::project(st.stream, ly.k_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
+        exl3::project(st.stream, experts.k_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
                       fa.k, st.exl_scratch, false);
-        exl3::project(st.stream, ly.v_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
+        exl3::project(st.stream, experts.v_proj, T, H, KV_DIM, sublayer_in.as<fp16>(),
                       fa.v, st.exl_scratch, false);
 
-        write_attention_cache(st, ly, meta, fa, layer_k_cache, layer_v_cache, T, 0);
+        write_attention_cache(st, experts, meta, fa, layer_k_cache, layer_v_cache, T, 0);
 
         if (qsa_active) {
             const int idx_h = static_cast<int>(cfg.indexer_n_heads);
             const int idx_dk = static_cast<int>(cfg.indexer_head_dim);
-            exl3::project(st.stream, ly.idx_qk_proj, T, H, (idx_h + 1) * idx_dk, sublayer_in.as<fp16>(),
+            exl3::project(st.stream, experts.idx_qk_proj, T, H, (idx_h + 1) * idx_dk, sublayer_in.as<fp16>(),
                           fa.qsa_qk, st.exl_scratch, false);
             run_qsa_pool_and_history(
-                st, fa, ly, layer_qsa_raw_k_hist, layer_qsa_hist_len, layer_qsa_pooled_k,
+                st, fa, experts, layer_qsa_raw_k_hist, layer_qsa_hist_len, layer_qsa_pooled_k,
                 meta, seq_slots_dev, num_seqs, max_blocks_stride, max_q_len);
         }
     }
 
     template <typename State>
     void run_moe_sublayer(State& st, const Qwen4Layer& ly, float* streams, int T,
-                          bool apply_prev = false, bool defer_apply = false, bool verify = false) {
+                          bool apply_prev = false, bool defer_apply = false, bool verify = false,
+                          cudaEvent_t prefetched = nullptr) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
         const int MOE_I = static_cast<int>(cfg.moe_intermediate_size);
@@ -4686,7 +4702,10 @@ struct Engine {
 
         run_moe_router(st, sublayer_in.as<fp16>(), ly.router_gate.as<fp16>(), mv, T, H, E, K, verify);
 
-        run_moe_routed_experts(st, ly, mv, T, H, MOE_I, E, K, verify);
+        if (prefetched) {
+            check_cuda(cudaStreamWaitEvent(st.stream, prefetched, 0), "wait for expert prefetch");
+        }
+        run_moe_routed_experts(st, prefetched ? ly.staged : ly.direct, mv, T, H, MOE_I, E, K, verify);
 
         // Shared expert + sigmoid gate (reuses stage_scratch after routed experts finish)
         exl3::project(st.stream, ly.sh_gate_proj, T, H, SH_I, sublayer_in.as<fp16>(),
@@ -4775,8 +4794,12 @@ struct Engine {
             streams_buf.as<float>(), nullptr, hcv_check.work,
             sublayer_in.as<fp16>(), hcv_check.tmp);
         bool pending_apply = false;
+        const auto* offload = !capture && !verify && T >= OffloadPool::PREFETCH_ROWS &&
+            st.qwen4_offload && !st.qwen4_offload->layers.empty() ? st.qwen4_offload.get() : nullptr;
+        if (offload) offload->prefetch(0, st.stream, st.copy_stream);
 
         for (uint32_t l = 0; l < model_cfg.num_hidden_layers; ++l) {
+            if (offload) offload->prefetch(l + 1, st.stream, st.copy_stream);
             // PLE injection ahead of ple_layer_idx
             if (has_ple && static_cast<int32_t>(l) == cfg.ple_layer_idx) {
                 cudaEvent_t ready_ev = verify ? verify->ple_ready_event : ple_ready[slot_idx];
@@ -4958,7 +4981,8 @@ struct Engine {
             const bool defer_mlp_apply = fuse_hc_apply &&
                 (l + 1 < model_cfg.num_hidden_layers) &&
                 !(has_ple && static_cast<int32_t>(l + 1) == cfg.ple_layer_idx);
-            run_moe_sublayer(st, ly, streams_buf.as<float>(), T, pending_apply, defer_mlp_apply, verify != nullptr);
+            run_moe_sublayer(st, ly, streams_buf.as<float>(), T, pending_apply, defer_mlp_apply,
+                             verify != nullptr, offload ? offload->ready[l % 2] : nullptr);
             pending_apply = defer_mlp_apply;
         }
 
