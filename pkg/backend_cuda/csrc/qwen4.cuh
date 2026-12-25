@@ -2866,9 +2866,11 @@ struct ExpertPtrTable {
     DeviceBuf trellis; // const uint32_t*[E]
     DeviceBuf suh;     // const fp16*[E]
     DeviceBuf svh;     // const fp16*[E]
+    DeviceBuf suh_rms; // float[E] (opt-in INT8 gate/up prefill)
     DeviceBuf rate2;   // int32_t[E]
     DeviceBuf book;    // int32_t[E]
     bool uniform = false;
+    bool all_resident = false;
     int uniform_rate2 = 0;
     int uniform_book = 0;
 };
@@ -2876,6 +2878,7 @@ struct ExpertPtrTable {
 } // namespace qwen4
 #include "qwen4_attn.cuh"
 #include "qwen4_moe.cuh"
+#include "qwen4_moe_int8.cuh"
 #include "qwen4_moe_small.cuh"
 #include "qwen4_hc_small.cuh"
 namespace qwen4 {
@@ -3425,6 +3428,7 @@ struct Engine {
     static constexpr int MOE_CHUNK_TOKENS = 64;
     MoeGroupedScratch moe_grouped;
     MoeSmallScratch moe_small;
+    bool moe_int8_supported = false;
 
     struct ScratchArena {
         uint8_t* base = nullptr;
@@ -3692,12 +3696,16 @@ struct Engine {
     }
 
     static void build_ptr_table(const std::vector<exl3::Matrix>& mats, ExpertPtrTable& tab,
-                                ExpertPtrTable& staged, const OffloadPool::ExpertLayer* stage) {
+                                ExpertPtrTable& staged, const OffloadPool::ExpertLayer* stage,
+                                cudaStream_t stream, bool compute_suh_rms) {
         size_t n = mats.size();
         std::vector<const uint32_t*> tr(n);
         std::vector<const fp16*> su(n), sv(n);
         std::vector<int32_t> r2(n), bk(n);
         tab.uniform = (n > 0);
+        tab.all_resident = (n > 0);
+        size_t suh_bytes = (n > 0) ? mats[0].suh.bytes : 0;
+        bool uniform_suh = (n > 0 && suh_bytes > 0);
         if (n > 0) {
             tab.uniform_rate2 = mats[0].rate2;
             tab.uniform_book = mats[0].codebook;
@@ -3709,6 +3717,8 @@ struct Engine {
             r2[i] = mats[i].rate2;
             bk[i] = mats[i].codebook;
             if (r2[i] != tab.uniform_rate2 || bk[i] != tab.uniform_book) tab.uniform = false;
+            if (!mats[i].trellis.owned || mats[i].parts() != 1) tab.all_resident = false;
+            if (mats[i].suh.bytes != suh_bytes) uniform_suh = false;
         }
         tab.trellis.ensure(n * sizeof(const uint32_t*));
         tab.suh.ensure(n * sizeof(const fp16*));
@@ -3720,6 +3730,13 @@ struct Engine {
         check_cuda(cudaMemcpy(tab.svh.ptr, sv.data(), n * sizeof(const fp16*), cudaMemcpyHostToDevice), "upload expert svh ptrs");
         check_cuda(cudaMemcpy(tab.rate2.ptr, r2.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice), "upload expert rates");
         check_cuda(cudaMemcpy(tab.book.ptr, bk.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice), "upload expert books");
+        if (compute_suh_rms && tab.all_resident && tab.uniform && uniform_suh &&
+            tab.uniform_rate2 == 6 && tab.uniform_book == 2 && suh_bytes == 2048 * sizeof(fp16)) {
+            tab.suh_rms.ensure(n * sizeof(float));
+            moe_int8_suh_rms_kernel<<<static_cast<unsigned>(n), 256, 0, stream>>>(
+                tab.suh.as<const fp16*>(), tab.suh_rms.as<float>(), static_cast<int>(n), 2048);
+            check_cuda(cudaGetLastError(), "moe_int8_suh_rms_kernel");
+        }
 
         if (!stage) return;
         // Only the trellis addresses differ. Borrow all other tables from direct.
@@ -3740,6 +3757,7 @@ struct Engine {
         staged.rate2 = DeviceBuf::view(tab.rate2.ptr, tab.rate2.bytes);
         staged.book = DeviceBuf::view(tab.book.ptr, tab.book.bytes);
         staged.uniform = tab.uniform;
+        staged.all_resident = false;
         staged.uniform_rate2 = tab.uniform_rate2;
         staged.uniform_book = tab.uniform_book;
     }
@@ -3852,7 +3870,7 @@ struct Engine {
 
     template <typename State>
     void load_moe_weights(State& st, const std::string& p, Qwen4Layer& ly,
-                          const OffloadPool::ExpertLayer* stage) {
+                          const OffloadPool::ExpertLayer* stage, bool allow_int8 = true) {
         const int64_t H = model_cfg.hidden_size;
         const int64_t MOE_I = cfg.moe_intermediate_size;
         const int64_t SH_I = cfg.shared_expert_intermediate_size;
@@ -3872,14 +3890,17 @@ struct Engine {
             ly.exp_up.push_back(st.load_exl3({ep + "up_proj", MOE_I}, static_cast<int>(H)));
             ly.exp_down.push_back(st.load_exl3({ep + "down_proj", H}, static_cast<int>(MOE_I)));
         }
-        build_ptr_table(ly.exp_gate, ly.direct.gate, ly.staged.gate, stage);
-        build_ptr_table(ly.exp_up, ly.direct.up, ly.staged.up, stage);
-        build_ptr_table(ly.exp_down, ly.direct.down, ly.staged.down, stage);
+        const bool want_int8_rms = allow_int8 && moe_int8_supported && !stage &&
+            H == 2048 && MOE_I == 512 && cfg.num_experts_per_tok == 8;
+        build_ptr_table(ly.exp_gate, ly.direct.gate, ly.staged.gate, stage, st.stream, want_int8_rms);
+        build_ptr_table(ly.exp_up, ly.direct.up, ly.staged.up, stage, st.stream, want_int8_rms);
+        build_ptr_table(ly.exp_down, ly.direct.down, ly.staged.down, stage, st.stream, false);
     }
 
     template <typename State>
     void load_full_layer_weights(State& st, const std::string& p, Qwen4Layer& ly, bool& saw_indexer,
-                                 const OffloadPool::ExpertLayer* stage = nullptr) {
+                                 const OffloadPool::ExpertLayer* stage = nullptr,
+                                 bool allow_int8_moe = false) {
         const int64_t H = model_cfg.hidden_size;
         const int64_t HC = cfg.hc_count;
         const int64_t HC_H = HC * H;
@@ -3909,7 +3930,7 @@ struct Engine {
             saw_indexer = true;
         }
 
-        load_moe_weights(st, p, ly, stage);
+        load_moe_weights(st, p, ly, stage, allow_int8_moe);
     }
 
     template <typename State>
@@ -3983,6 +4004,7 @@ struct Engine {
 
         num_full_layers = 0;
         num_gdn_layers = 0;
+        moe_int8_supported = model_cfg.int8_prefill && moe_grouped_int8_device_supported();
         layers.resize(model_cfg.num_hidden_layers);
         for (uint32_t l = 0; l < model_cfg.num_hidden_layers; ++l) {
             std::string p = "model.layers." + std::to_string(l) + ".";
@@ -3993,7 +4015,7 @@ struct Engine {
                 ? &st.qwen4_offload->layers[l] : nullptr;
             if (ly.is_full) {
                 ly.full_idx = num_full_layers++;
-                load_full_layer_weights(st, p, ly, has_qsa, stage);
+                load_full_layer_weights(st, p, ly, has_qsa, stage, true);
                 continue;
             }
 
@@ -4910,7 +4932,7 @@ struct Engine {
 
     template <typename State>
     void run_moe_routed_experts(State& st, const RoutedExperts& experts, const MoeView& mv,
-                                int T, int H, int MOE_I, int E, int K, bool verify) {
+                                int T, int H, int MOE_I, int E, int K, bool verify, bool int8 = false) {
         // Keep ordinary prefill and continuous batches on their original split-K path.
         if ((verify || T <= 5) && launch_moe_small_routed_experts(
                 st.stream, sublayer_in.as<fp16>(), mv.topk_idx, mv.topk_w,
@@ -4938,14 +4960,21 @@ struct Engine {
                 fp16* x_rot_down = st.exl_scratch.partial.template as<fp16>();
                 const int max_tiles = moe_grouped_max_tiles(cm, E);
                 launch_moe_buckets(st.stream, moe_grouped, mv.topk_idx, cm, m_off, E);
-                launch_moe_grouped_gate_up(
-                    st.stream, sublayer_in.as<fp16>(), moe_grouped,
-                    experts.gate, experts.up, experts.down,
-                    x_rot_down, max_tiles, H, MOE_I, K, t0, cm, E);
-                launch_moe_grouped_down_reduce(
-                    st.stream, x_rot_down, moe_grouped, experts.down,
-                    mv.down_out_grouped, mv.topk_w, sublayer_out.as<float>(),
-                    max_tiles, ct, t0, K, MOE_I, H);
+                if (!(int8 && moe_int8_supported && launch_moe_grouped_int8(
+                        st.stream, sublayer_in.as<fp16>(), moe_grouped,
+                        experts.gate, experts.up, experts.down,
+                        x_rot_down, st.exl_scratch.partial.bytes,
+                        mv.down_out_grouped, mv.topk_w, sublayer_out.as<float>(),
+                        max_tiles, ct, t0, K, H, MOE_I))) {
+                    launch_moe_grouped_gate_up(
+                        st.stream, sublayer_in.as<fp16>(), moe_grouped,
+                        experts.gate, experts.up, experts.down,
+                        x_rot_down, max_tiles, H, MOE_I, K, t0, cm, E);
+                    launch_moe_grouped_down_reduce(
+                        st.stream, x_rot_down, moe_grouped, experts.down,
+                        mv.down_out_grouped, mv.topk_w, sublayer_out.as<float>(),
+                        max_tiles, ct, t0, K, MOE_I, H);
+                }
             } else {
                 run_moe_ungrouped(st, experts, mv, cm, m_off, H, MOE_I, K);
                 size_t red_n = static_cast<size_t>(ct) * H;
@@ -4998,7 +5027,7 @@ struct Engine {
     template <typename State>
     void run_moe_sublayer(State& st, const Qwen4Layer& ly, float* streams, int T,
                           bool apply_prev = false, bool defer_apply = false, bool verify = false,
-                          cudaEvent_t prefetched = nullptr) {
+                          cudaEvent_t prefetched = nullptr, bool int8 = false) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
         const int MOE_I = static_cast<int>(cfg.moe_intermediate_size);
@@ -5020,7 +5049,8 @@ struct Engine {
         if (prefetched) {
             check_cuda(cudaStreamWaitEvent(st.stream, prefetched, 0), "wait for expert prefetch");
         }
-        run_moe_routed_experts(st, prefetched ? ly.staged : ly.direct, mv, T, H, MOE_I, E, K, verify);
+        run_moe_routed_experts(st, prefetched ? ly.staged : ly.direct, mv, T, H, MOE_I, E, K, verify,
+                               int8 && !prefetched);
 
         // Shared expert + sigmoid gate (reuses stage_scratch after routed experts finish)
         const auto* x = sublayer_in.as<fp16>();
@@ -5261,7 +5291,7 @@ struct Engine {
                 (l + 1 < model_cfg.num_hidden_layers) &&
                 !(has_ple && static_cast<int32_t>(l + 1) == cfg.ple_layer_idx);
             run_moe_sublayer(st, ly, streams_buf.as<float>(), T, pending_apply, defer_mlp_apply,
-                             verify != nullptr, offload ? offload->ready[l % 2] : nullptr);
+                             verify != nullptr, offload ? offload->ready[l % 2] : nullptr, int8);
             pending_apply = defer_mlp_apply;
         }
 
