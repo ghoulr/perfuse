@@ -13,7 +13,7 @@ shareable extern service CudaFfi {
     fn configure_draft(handle: u64, vocab_size: u32) -> i32 = "perfuse_cuda_configure_draft"
     fn configure_exl3(handle: u64) -> i32 = "perfuse_cuda_configure_exl3"
     fn configure_qwen4(handle: u64, config: core.Qwen4Config, model_dir: [u8]) -> i32 = "perfuse_cuda_configure_qwen4"
-    fn configure_qwen4_mtp_rounds(handle: u64) -> i32 = "perfuse_cuda_configure_qwen4_mtp_rounds"
+    fn configure_qwen4_mtp_options(handle: u64, ngram_size: u32, ngram_window: u32, vocab_blocks: u32) -> i32 = "perfuse_cuda_configure_qwen4_mtp_options"
     fn configure_kv_cache_dtype(handle: u64, kv_cache_dtype: u32) -> i32 = "perfuse_cuda_configure_kv_cache_dtype"
     fn configure_qwen4_offload(handle: u64, offload_mib: u32, expert_bytes: [u64]) -> i32 = "perfuse_cuda_configure_qwen4_offload"
     fn configure_vision(handle: u64, config: core.VisionConfig) -> i32 = "perfuse_cuda_configure_vision"
@@ -155,8 +155,10 @@ pub layer Live: core.ModelRunner needs { CudaFfi } {
         }
     }
 
-    fn configure_qwen4_mtp_rounds(handle: u64) fails { core.EngineError } {
-        if CudaFfi.configure_qwen4_mtp_rounds(handle) != 0i32 {
+    fn configure_qwen4_mtp_rounds(handle: u64, config: core.MtpConfig) fails { core.EngineError } {
+        let size = if config.ngram_size is .Some(n) { n } else { 0xFFFFFFFFu32 }
+        let blocks = if config.vocab_blocks is .Some(n) { n } else { 0xFFFFFFFFu32 }
+        if CudaFfi.configure_qwen4_mtp_options(handle, size, config.ngram_window, blocks) != 0i32 {
             fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
         }
     }

@@ -245,6 +245,7 @@ inline void CUDART_CB ple_round_gather_cb(void* userdata) {
 // ============================================================================
 
 struct RoundsEngine {
+    bool require_subset_head = false;
     // Fixed device buffers for CUDA Graph stability (allocated once at finalize).
     PinnedBuf h_meta;
     DeviceBuf d_meta;
@@ -270,6 +271,8 @@ struct RoundsEngine {
 
 #if CUDART_VERSION >= 12080
     // Token history uses the same physical slots as KV.
+    int ngram_size = 24;
+    int ngram_window = 32768;
     DeviceBuf d_history;      // [total_kv_slots] uint32
 #endif
 
@@ -390,11 +393,16 @@ struct RoundsEngine {
 
         refresh_gdn_ptrs(q4, st.stream);
         draft_head.finalize(st, static_cast<int>(MAX_ROUND_VERIFY), std::max(1, q4.pool_capacity));
+        if (require_subset_head && !draft_head.enabled) {
+            throw std::runtime_error("--mtp-vocab-blocks requires a compatible 6-bit mul1 output head");
+        }
         seq_committed_len.assign(static_cast<size_t>(std::max(1, q4.pool_capacity)), 0);
 #if CUDART_VERSION >= 12080
-        const size_t hist_bytes = static_cast<size_t>(st.total_kv_slots) * sizeof(uint32_t);
-        d_history.ensure(hist_bytes);
-        check_cuda(cudaMemsetAsync(d_history.ptr, 0, hist_bytes, st.stream), "zero qwen4 ngram history");
+        if (ngram_size > 0) {
+            const size_t hist_bytes = static_cast<size_t>(st.total_kv_slots) * sizeof(uint32_t);
+            d_history.ensure(hist_bytes);
+            check_cuda(cudaMemsetAsync(d_history.ptr, 0, hist_bytes, st.stream), "zero qwen4 ngram history");
+        }
 #endif
         captured_q4_gen = q4.graph_gen;
         captured_mtp_gen = mtp.buf_gen;
@@ -555,10 +563,12 @@ struct RoundsEngine {
             if (slot < 0) throw std::runtime_error("missing Qwen4 sequence for MTP priming");
             draft_head.record_prefill_tokens(target.tokens, slot, qs, qe, positions_ptr[qs] == 0, st.stream);
 #if CUDART_VERSION >= 12080
-            qwen4_ngram::record_step_history_kernel<<<(qe - qs + 255) / 256, 256, 0, st.stream>>>(
-                target.tokens + qs, target.slots + qs, static_cast<int>(qe - qs),
-                d_history.as<uint32_t>());
-            check_cuda(cudaGetLastError(), "qwen4_ngram::record_step_history_kernel");
+            if (ngram_size > 0) {
+                qwen4_ngram::record_step_history_kernel<<<(qe - qs + 255) / 256, 256, 0, st.stream>>>(
+                    target.tokens + qs, target.slots + qs, static_cast<int>(qe - qs),
+                    d_history.as<uint32_t>());
+                check_cuda(cudaGetLastError(), "qwen4_ngram::record_step_history_kernel");
+            }
 #endif
             hidden_indices[qs] = (positions_ptr[qs] == 0) ? -2 : -1;
             for (uint32_t i = qs + 1; i < qe; ++i) {
@@ -781,29 +791,32 @@ struct RoundsEngine {
                 }
             };
 #if CUDART_VERSION >= 12080
-            GraphEntry entry;
-            auto branch = speculative::capture_branch(st.stream, entry.graph, 2, [&](cudaGraphConditionalHandle handle) {
-                qwen4_ngram::propose_kernel<<<1, 512, 0, st.stream>>>(
-                    handle, d_history.as<uint32_t>(), d_bt, d_pod->verify_slots, d_pod->verify_tokens,
-                    d_pod->verify_positions, mtp.d_draft_tokens.as<uint32_t>(),
-                    static_cast<int>(st.block_size), static_cast<int>(drafts));
-                check_cuda(cudaGetLastError(), "qwen4_ngram::propose_kernel");
-            });
-            // Arm 0: n-gram miss -> standard autoregressive MTP drafting.
-            speculative::capture(st.stream, branch.arms[0], record_mtp_draft);
-            // Arm 1: n-gram hit -> proposals already populated; populate MTP anchor KV only.
-            speculative::capture(st.stream, branch.arms[1], [&] {
-                StepMetadata dm0 = make_draft_meta(d_pod, d_bt, 0);
-                mtp.run_layer_forward_explicit(
-                    st, q4, dm0, d_pod->seq_slot, 1, 1, st.graph_max_blocks, false, 1,
-                    nullptr, d_pod->draft_hidden_src, nullptr, nullptr, 0, nullptr);
-            });
-            check_cuda(cudaGraphInstantiate(&entry.exec, entry.graph, nullptr, nullptr, 0),
-                       "instantiate mtp round draft graph");
-            dgraph = std::move(entry);
-#else
-            dgraph = GraphEntry::capture(st.stream, record_mtp_draft);
+            if (ngram_size > 0) {
+                GraphEntry entry;
+                auto branch = speculative::capture_branch(st.stream, entry.graph, 2, [&](cudaGraphConditionalHandle handle) {
+                    qwen4_ngram::propose_kernel<<<1, 512, 0, st.stream>>>(
+                        handle, d_history.as<uint32_t>(), d_bt, d_pod->verify_slots, d_pod->verify_tokens,
+                        d_pod->verify_positions, mtp.d_draft_tokens.as<uint32_t>(),
+                        static_cast<int>(st.block_size), static_cast<int>(drafts), ngram_size, ngram_window);
+                    check_cuda(cudaGetLastError(), "qwen4_ngram::propose_kernel");
+                });
+                // Arm 0: n-gram miss -> standard autoregressive MTP drafting.
+                speculative::capture(st.stream, branch.arms[0], record_mtp_draft);
+                // Arm 1: n-gram hit -> proposals already populated; populate MTP anchor KV only.
+                speculative::capture(st.stream, branch.arms[1], [&] {
+                    StepMetadata dm0 = make_draft_meta(d_pod, d_bt, 0);
+                    mtp.run_layer_forward_explicit(
+                        st, q4, dm0, d_pod->seq_slot, 1, 1, st.graph_max_blocks, false, 1,
+                        nullptr, d_pod->draft_hidden_src, nullptr, nullptr, 0, nullptr);
+                });
+                check_cuda(cudaGraphInstantiate(&entry.exec, entry.graph, nullptr, nullptr, 0),
+                           "instantiate mtp round draft graph");
+                dgraph = std::move(entry);
+            } else
 #endif
+            {
+                dgraph = GraphEntry::capture(st.stream, record_mtp_draft);
+            }
         }
         check_cuda(cudaGraphLaunch(dgraph.exec, st.stream), "launch mtp round draft graph");
         check_cuda(cudaEventRecord(ev_draft_done, st.stream), "record round draft done");
@@ -872,9 +885,11 @@ struct RoundsEngine {
                         d_pod->seq_slot, static_cast<int>(MAX_ROUND_VERIFY), st.stream);
                 }
 #if CUDART_VERSION >= 12080
-                qwen4_ngram::commit_kernel<<<1, 1, 0, st.stream>>>(
-                    d_history.as<uint32_t>(), d_pod->verify_slots, d_result.as<uint32_t>());
-                check_cuda(cudaGetLastError(), "qwen4_ngram::commit_kernel");
+                if (ngram_size > 0) {
+                    qwen4_ngram::commit_kernel<<<1, 1, 0, st.stream>>>(
+                        d_history.as<uint32_t>(), d_pod->verify_slots, d_result.as<uint32_t>());
+                    check_cuda(cudaGetLastError(), "qwen4_ngram::commit_kernel");
+                }
 #endif
 
                 // Commit exact A-step GDN recurrent & conv states across all GDN layers.

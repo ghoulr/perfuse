@@ -285,7 +285,9 @@ priv layer MtpCoreRunner(st: std.sync.Shared<std.sync.Mutex<MtpCoreState>>): Mod
         std.sync.Shared.with_mutex(st, { mut s => s.events.push("init") })
         77u64
     }
-    fn configure_qwen4_mtp_rounds(_handle: u64) fails { EngineError } {
+    fn configure_qwen4_mtp_rounds(_handle: u64, config: MtpConfig) fails { EngineError } {
+        assert config.ngram_size == .Some(16u32) && config.ngram_window == 8192u32
+        assert config.vocab_blocks == .Some(0u32)
         std.sync.Shared.with_mutex(st, { mut s => s.events.push("configure_mtp") })
     }
     fn load_weight(_h: u64, _name: [u8], _dt: DType, _shape: [i64], _data: [u8]) fails { EngineError } {
@@ -309,7 +311,7 @@ test "default ModelRunner MTP methods fail without affecting existing runners" {
     let st = std.sync.Shared.new_mutex(FakeState { slot0: [], slot1: [], next_slot: 0u32 })
     defer std.sync.Shared.release_mutex(move st)
     provide { FakeRunner(st) } {
-        assert (try ModelRunner.configure_qwen4_mtp_rounds(42u64)).is_err()
+        assert (try ModelRunner.configure_qwen4_mtp_rounds(42u64, MtpConfig {})).is_err()
         let blks: Vec<i32> = [0i32]
         assert (try ModelRunner.submit_mtp_round(42u64, 1u64, 10u32, 1u32, blks.view_of(), 2u32)).is_err()
         let out: Vec<u32> = [0u32, 0u32, 0u32]
@@ -362,7 +364,8 @@ test "from_dir configures Qwen4 MTP rounds before weight load, rejects non-Qwen4
                 "bos_token_id": 1
             }
         }"#)?
-        let model = LoadedModel.from_dir(dir.path(), 16u32, 4u32, 4u32, false, "mtp")?
+        let mtp = MtpConfig { ngram_size: .Some(16u32), ngram_window: 8192u32, vocab_blocks: .Some(0u32) }
+        let model = LoadedModel.from_dir(dir.path(), 16u32, 4u32, 4u32, false, "mtp", .Fp16, 0u32, false, mtp)?
         defer LoadedModel.close(move model)
         assert model.mtp_rounds
         assert std.sync.Shared.with_mutex(st, { s =>

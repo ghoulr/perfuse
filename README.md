@@ -22,7 +22,7 @@ export LD_LIBRARY_PATH="$PWD/pkg/backend_cuda/csrc/build${LD_LIBRARY_PATH:+:$LD_
 
 ## 运行
 
-将 `MODEL` 设为本地模型快照目录。35B 需要完整的 `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB`，包括独立的 Engram 数据。以下两条命令依次运行。
+将 `MODEL` 设为完整的本地模型快照目录，包括独立的 Engram 数据。35B 使用 `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB`，显存紧张时可改用 `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-3.0bpw`。两者均使用量化 Engram，主模型专家的量化精度不同。以下两条命令依次运行。
 
 ```sh
 build/perfuse-cli --model "$MODEL" --prompt "法国的首都是哪里？" --max-tokens 32
@@ -48,6 +48,16 @@ build/perfuse-server --model "$MODEL" --mode solo --draft-model mtp --port 8000
 要固定每轮草稿数，在 `--draft-model mtp` 后加 `--num-draft-tokens 4`。可选 1～7，另有 1 个主模型输出，所以固定 4 个草稿时 `--max-batched-tokens` 至少为 5。加上 `--dynamic-draft` 则把指定数量作为动态上限。两种设置都会根据剩余生成长度、上下文和可用 KV 页缩短最后几轮。
 
 加上 `--record-draft-stats` 后，`GET /health` 增加 `mtp_stats`，从本次启动开始累计验证轮数 `rounds`、实际提议数 `drafted_tokens`、主模型接受数 `accepted_tokens` 和最大单轮草稿数 `max_drafts_seen`。计数涵盖 MTP 和历史匹配的候选，不含主模型额外输出的 token。验收率为接受数除以提议数。遇到结束符或客户端断开时，已完成的验证仍计入统计。
+
+以下参数只控制 `--draft-model mtp` 如何选候选。调整时可同时观察验收率和端到端耗时。
+
+| 参数 | 默认行为 | 可用范围 |
+| --- | --- | --- |
+| `--ngram-size` | CUDA 12.8+ 匹配 24 个 token，旧版本跳过查找 | 1～128，设为 0 关闭历史匹配。不会关闭模型本身的 Engram |
+| `--ngram-window` | 在距离当前末尾最多 32,768 个 token 内查找匹配的末尾位置 | 正整数，最大 2,147,483,647。关闭匹配时省略 |
+| `--mtp-vocab-blocks` | 兼容的 6-bit mul1 输出层在首轮后动态挑选 192 个词表块，每块 128 个 token | 这两份 35B 权重可选 1～1,939，设为 0 始终使用完整词表 |
+
+主模型始终对完整词表做贪心验收。若要单测 MTP 层本身，可指定 `--ngram-size 0 --mtp-vocab-blocks 0`。显式开启历史匹配需要用 CUDA Toolkit 12.8 或更新版本构建。
 
 ### 多轮对话
 

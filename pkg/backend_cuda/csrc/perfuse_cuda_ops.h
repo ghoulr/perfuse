@@ -100,6 +100,11 @@ int32_t perfuse_cuda_configure_qwen4_offload(uint64_t handle, uint32_t offload_m
                                              const uint64_t* expert_bytes_ptr, size_t expert_bytes_len);
 int32_t perfuse_cuda_configure_qwen4_mtp(uint64_t handle);
 int32_t perfuse_cuda_configure_qwen4_mtp_rounds(uint64_t handle);
+/* UINT32_MAX selects automatic n-gram size or draft vocab blocks. Zero disables
+ * that optimization. The window bounds the distance between matching suffixes. */
+#define PERFUSE_CUDA_MTP_MAX_SUFFIX 128u
+int32_t perfuse_cuda_configure_qwen4_mtp_options(uint64_t handle, uint32_t ngram_size,
+                                               uint32_t ngram_window, uint32_t vocab_blocks);
 int32_t perfuse_cuda_configure_kv_cache_dtype(uint64_t handle, uint32_t kv_cache_dtype);
 int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionConfig* config);
 int32_t perfuse_cuda_supports_images(uint64_t handle);

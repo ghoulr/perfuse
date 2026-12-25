@@ -830,10 +830,10 @@ void test_qsa_history() {
 }
 
 #if CUDART_VERSION >= 12080
-void test_ngram_lookup() {
+void test_ngram_lookup(int suffix_len, int window) {
     DevBuf history, pages, anchor, pos, slot, draft;
-    history.alloc(32 * sizeof(uint32_t));
-    pages.upload(std::vector<int32_t>{1, 0});
+    history.alloc(160 * sizeof(uint32_t));
+    pages.upload(std::vector<int32_t>{1, 0, 3, 2, 5, 4, 7, 6, 9, 8});
     pos.alloc(sizeof(uint32_t));
     anchor.alloc(sizeof(uint32_t));
     slot.alloc(sizeof(int32_t));
@@ -846,7 +846,7 @@ void test_ngram_lookup() {
     auto branch = speculative::capture_branch(stream, graph, 2, [&](cudaGraphConditionalHandle handle) {
         qwen4_ngram::propose_kernel<<<1, 512, 0, stream>>>(
             handle, history.as<uint32_t>(), pages.as<int32_t>(), slot.as<int32_t>(),
-            anchor.as<uint32_t>(), pos.as<uint32_t>(), draft.as<uint32_t>(), 16, drafts);
+            anchor.as<uint32_t>(), pos.as<uint32_t>(), draft.as<uint32_t>(), 16, drafts, suffix_len, window);
     });
     speculative::capture(stream, branch.arms[0], [&] {
         check_cuda(cudaMemsetAsync(draft.ptr, 0xff, draft.bytes, stream), "MTP fallback marker");
@@ -854,7 +854,7 @@ void test_ngram_lookup() {
     check_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "ngram instantiate");
 
     auto replay = [&](uint32_t last, uint32_t period, bool hit) {
-        std::vector<uint32_t> buf(32, 0);
+        std::vector<uint32_t> buf(160, 0);
         for (uint32_t i = 0; i < last; ++i) buf[i ^ 16] = 10 + i % period;
         history.upload(buf, stream);
         pos.upload(std::vector<uint32_t>{last}, stream);
@@ -867,15 +867,15 @@ void test_ngram_lookup() {
             require(got[i] == expected, "ngram suffix boundary or periodic continuation");
         }
     };
-    replay(23, 1, false);
-    replay(24, 1, true);
-    replay(24, 2, false);
-    replay(25, 2, true);
-    replay(31, 3, true);
+    replay(suffix_len - 1, 1, false);
+    replay(suffix_len, 1, true);
+    replay(suffix_len, 2, false);
+    replay(suffix_len + 1, 2, window >= 2);
+    replay(suffix_len + 7, 3, window >= 3);
     check_cuda(cudaGraphExecDestroy(exec), "destroy ngram exec");
     check_cuda(cudaGraphDestroy(graph), "destroy ngram graph");
     check_cuda(cudaStreamDestroy(stream), "destroy ngram stream");
-    std::printf("[PASS] Qwen4 ngram graph replay at the suffix boundary and periods 1..3\n");
+    std::printf("[PASS] Qwen4 ngram graph replay, suffix=%d window=%d periods 1..3\n", suffix_len, window);
 }
 
 void test_ngram_history() {
@@ -1153,6 +1153,11 @@ void test_c_api_validation() {
         require(perfuse_cuda_configure_kv_cache_dtype(h, PERFUSE_CUDA_KV_CACHE_INT4) == 0, "accept qwen4 d256 int4");
         require(perfuse_cuda_configure_kv_cache_dtype(h, PERFUSE_CUDA_KV_CACHE_FP16) == 0, "accept qwen4 d256 fp16");
         require(perfuse_cuda_configure_kv_cache_dtype(h, PERFUSE_CUDA_KV_CACHE_INT4) == 0, "re-select int4 before weights");
+        require(perfuse_cuda_configure_qwen4_mtp_options(h, 129, 1, 0) != 0, "reject oversized suffix");
+        require(perfuse_cuda_configure_qwen4_mtp_options(h, 0, 0, 0) != 0, "reject empty window");
+        require(perfuse_cuda_configure_qwen4_mtp_options(h, 0, 1, cfg.vocab_size / 128) != 0, "reject untrimmed subset");
+        require(perfuse_cuda_configure_qwen4_mtp_options(h, 0, 1, 0) == 0, "allow exact MTP without lookup");
+        require(perfuse_cuda_configure_qwen4_mtp_rounds(h) == 0, "restore automatic MTP options");
 
         const char* wname = "dummy.weight";
         int64_t shape[1] = {4};
@@ -1161,6 +1166,7 @@ void test_c_api_validation() {
                                          1u, shape, 1, reinterpret_cast<const uint8_t*>(data), sizeof(data)) == 0,
                 "load dummy weight");
         int32_t rc_late = perfuse_cuda_configure_kv_cache_dtype(h, PERFUSE_CUDA_KV_CACHE_FP16);
+        require(perfuse_cuda_configure_qwen4_mtp_options(h, 0, 1, 0) != 0, "reject late MTP options");
         perfuse_cuda_destroy(h);
         require(rc_late != 0, "expected rejection when configuring kv_cache_dtype after loading weights");
     }
@@ -1199,7 +1205,9 @@ int main() {
         test_cancel_and_reuse();
         test_qsa_history();
 #if CUDART_VERSION >= 12080
-        test_ngram_lookup();
+        test_ngram_lookup(24, 32768);
+        test_ngram_lookup(1, 1);
+        test_ngram_lookup(128, 2);
         test_ngram_history();
 #endif
         test_256k_pool_and_long_positions();

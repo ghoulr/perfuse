@@ -3938,6 +3938,11 @@ int32_t perfuse_cuda_configure_qwen4_mtp(uint64_t handle) {
 }
 
 int32_t perfuse_cuda_configure_qwen4_mtp_rounds(uint64_t handle) {
+    return perfuse_cuda_configure_qwen4_mtp_options(handle, UINT32_MAX, 32768, UINT32_MAX);
+}
+
+int32_t perfuse_cuda_configure_qwen4_mtp_options(uint64_t handle, uint32_t ngram_size,
+                                               uint32_t ngram_window, uint32_t vocab_blocks) {
     clear_error();
     if (!handle) { set_error("invalid model handle"); return -1; }
     try {
@@ -3945,12 +3950,35 @@ int32_t perfuse_cuda_configure_qwen4_mtp_rounds(uint64_t handle) {
         if (!state->qwen4 || state->finalized || !state->raw_weights.empty()) {
             throw std::runtime_error("Qwen4 MTP rounds must be configured after Qwen4 and before weights");
         }
+        if (ngram_size != UINT32_MAX && ngram_size > PERFUSE_CUDA_MTP_MAX_SUFFIX) {
+            throw std::runtime_error("--ngram-size must be in 0..128");
+        }
+        if (!ngram_window || ngram_window > INT32_MAX) {
+            throw std::runtime_error("--ngram-window must be a positive 32-bit signed integer");
+        }
+#if CUDART_VERSION < 12080
+        if (ngram_size != UINT32_MAX && ngram_size != 0) {
+            throw std::runtime_error("Qwen4 MTP n-gram lookup requires CUDA Toolkit 12.8 or newer");
+        }
+#endif
+        if (vocab_blocks != UINT32_MAX && vocab_blocks > 0 &&
+            (vocab_blocks >= state->cfg.vocab_size / 128 || vocab_blocks >= qwen4_mtp::HEAD_MAX_BLOCKS)) {
+            throw std::runtime_error("--mtp-vocab-blocks must select fewer than all 128-token vocabulary blocks; use 0 for full vocabulary");
+        }
         if (!state->qwen4_mtp) {
             state->qwen4_mtp = std::make_unique<qwen4_mtp::Engine>();
         }
         if (!state->qwen4_mtp_rounds) {
             state->qwen4_mtp_rounds = std::make_unique<qwen4_mtp::RoundsEngine>();
         }
+        auto& rounds = *state->qwen4_mtp_rounds;
+#if CUDART_VERSION >= 12080
+        rounds.ngram_size = ngram_size == UINT32_MAX ? 24 : static_cast<int>(ngram_size);
+        rounds.ngram_window = static_cast<int>(ngram_window);
+#endif
+        rounds.require_subset_head = vocab_blocks != UINT32_MAX && vocab_blocks != 0;
+        rounds.draft_head.active_blocks = vocab_blocks == UINT32_MAX
+            ? qwen4_mtp::HEAD_ACTIVE_BLOCKS : static_cast<int>(vocab_blocks);
         return 0;
     } catch (const std::exception& e) {
         set_error(e.what());

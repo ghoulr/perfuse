@@ -23,6 +23,9 @@ Qwen4 Solo with --draft-model mtp and greedy sampling
   --num-draft-tokens N       Fix the draft count (1-7); omit for adaptive width
   --dynamic-draft            Use N as an adaptive ceiling instead
   --record-draft-stats       Report verification counters in /health
+  --ngram-size N             Match 1-128 suffix tokens, 0 disables (default 24 on CUDA 12.8+)
+  --ngram-window N           Maximum match distance in tokens (default 32768)
+  --mtp-vocab-blocks N       Draft subset in 128-token blocks (default 192 if supported, 0 for full vocabulary)
 "#
 
 priv struct ServerArgs {
@@ -38,6 +41,7 @@ priv struct ServerArgs {
     num_kv_blocks: u32
     offload_mib: u32
     engine_cfg: engine.EngineConfig
+    mtp_config: core.MtpConfig
     use_fp8: bool
     kv_cache_dtype: core.KvCacheDType
     enable_vision: bool
@@ -58,6 +62,8 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let draft_tokens = 0u32
     let dynamic_draft = false
     let record_draft_stats = false
+    let mtp_config = core.MtpConfig {}
+    let has_window = false
     let image_dir = ""
     let model_id = ""
     let host_any = false
@@ -184,6 +190,29 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         } else if arg == "--record-draft-stats" {
             record_draft_stats = true
             i += 1u64
+        } else if arg == "--ngram-size" || arg == "--ngram-window" || arg == "--mtp-vocab-blocks" {
+            if i + 1u64 >= args.len() {
+                fail core.EngineError.InvalidConfig { msg: "missing value for $arg" }
+            }
+            let n = parse_u64_flag(args[i + 1u64], arg)?
+            if arg == "--ngram-size" {
+                if n > 128u64 {
+                    fail core.EngineError.InvalidConfig { msg: "--ngram-size must be in 0..128" }
+                }
+                mtp_config.ngram_size = .Some(n.to_u32())
+            } else if arg == "--ngram-window" {
+                if n == 0u64 || n > 0x7FFFFFFFu64 {
+                    fail core.EngineError.InvalidConfig { msg: "--ngram-window must be in 1..2147483647" }
+                }
+                mtp_config.ngram_window = n.to_u32()
+                has_window = true
+            } else {
+                if n >= 2048u64 {
+                    fail core.EngineError.InvalidConfig { msg: "--mtp-vocab-blocks must be below 2048 and smaller than the full vocabulary" }
+                }
+                mtp_config.vocab_blocks = .Some(n.to_u32())
+            }
+            i += 2u64
         } else if arg == "--offload-mib" {
             if i + 1u64 >= args.len() {
                 fail core.EngineError.InvalidConfig { msg: "missing value for --offload-mib" }
@@ -223,8 +252,15 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     if draft_model == "mtp" && mode != .Solo {
         fail core.EngineError.InvalidConfig { msg: "--draft-model mtp is only supported with --mode solo on Qwen4" }
     }
-    if draft_model != "mtp" && (draft_tokens != 0u32 || dynamic_draft || record_draft_stats) {
-        fail core.EngineError.InvalidConfig { msg: "--num-draft-tokens, --dynamic-draft and --record-draft-stats require --draft-model mtp" }
+    if has_window {
+        if mtp_config.ngram_size == .Some(0u32) {
+            fail core.EngineError.InvalidConfig { msg: "--ngram-window conflicts with --ngram-size 0" }
+        }
+        if mtp_config.ngram_size.is_none() { mtp_config.ngram_size = .Some(24u32) }
+    }
+    if draft_model != "mtp" && (draft_tokens != 0u32 || dynamic_draft || record_draft_stats ||
+        mtp_config.ngram_size.is_some() || mtp_config.vocab_blocks.is_some()) {
+        fail core.EngineError.InvalidConfig { msg: "draft width, stats, n-gram lookup and draft vocabulary options require --draft-model mtp" }
     }
     if !dynamic_draft && draft_tokens >= max_batched_tokens {
         fail core.EngineError.InvalidConfig { msg: "fixed drafts require --max-batched-tokens greater than --num-draft-tokens" }
@@ -236,7 +272,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         dynamic_draft: dynamic_draft || draft_tokens == 0u32,
         record_draft_stats,
     }
-    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_model, max_seq_len, max_queue, num_kv_blocks, engine_cfg, use_fp8, draft_model, kv_cache_dtype, offload_mib, enable_vision }
+    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_model, max_seq_len, max_queue, num_kv_blocks, engine_cfg, mtp_config, use_fp8, draft_model, kv_cache_dtype, offload_mib, enable_vision }
 }
 
 priv fn run_server(
@@ -260,12 +296,14 @@ priv fn run_server(
         let tok_ms = (std.perf.now_ns() - t0) / 1000000u64
 
         let t1 = std.perf.now_ns()
-        let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.num_kv_blocks, 16u32, cfg.use_fp8, cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, cfg.enable_vision)?
+        let model = core.LoadedModel.from_dir(cfg.model_dir, cfg.max_seq_len, cfg.num_kv_blocks, 16u32, cfg.use_fp8, cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, cfg.enable_vision, cfg.mtp_config)?
         let model_ms = (std.perf.now_ns() - t1) / 1000000u64
 
         std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, backend=cuda, mode=${cfg.engine_cfg.mode}, max_num_seqs=${cfg.engine_cfg.max_num_seqs}, fp8=${cfg.use_fp8}, vision=${model.supports_images()}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model}, offload_mib=${cfg.offload_mib}, kv_blocks=${cfg.num_kv_blocks}x16)")
         if model.mtp_rounds {
-            std.sys.Stdio.eprintln("perfuse-server: num_draft_tokens=${cfg.engine_cfg.mtp_draft_steps}, dynamic_draft=${cfg.engine_cfg.dynamic_draft}, record_draft_stats=${cfg.engine_cfg.record_draft_stats}")
+            let suffix = if cfg.mtp_config.ngram_size is .Some(n) { "$n" } else { "auto" }
+            let blocks = if cfg.mtp_config.vocab_blocks is .Some(n) { "$n" } else { "auto" }
+            std.sys.Stdio.eprintln("perfuse-server: num_draft_tokens=${cfg.engine_cfg.mtp_draft_steps}, dynamic_draft=${cfg.engine_cfg.dynamic_draft}, record_draft_stats=${cfg.engine_cfg.record_draft_stats}, ngram_size=$suffix, ngram_window=${cfg.mtp_config.ngram_window}, mtp_vocab_blocks=$blocks")
         }
         (move model, tok)
     } catch {

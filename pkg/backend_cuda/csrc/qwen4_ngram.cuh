@@ -21,14 +21,13 @@ __global__ void propose_kernel(
     const uint32_t* __restrict__ verify_tokens,
     const uint32_t* __restrict__ verify_positions,
     uint32_t* __restrict__ draft_tokens,
-    int block_size, int drafts
+    int block_size, int drafts, int suffix_len, int window
 ) {
-    constexpr int suffix_len = 24;
-    constexpr int window = 32768;
     const int tid = threadIdx.x;
     const int64_t last = verify_positions[0];
     const uint32_t anchor = verify_tokens[0];
-    __shared__ uint32_t suffix[suffix_len];
+    __shared__ uint32_t suffix[PERFUSE_CUDA_MTP_MAX_SUFFIX];
+    // Store end + 1 so even a single-token match at position zero is a hit.
     __shared__ uint32_t latest;
     if (tid == 0) {
         history[verify_slots[0]] = anchor;
@@ -51,14 +50,14 @@ __global__ void propose_kernel(
         int n = 1;
         while (n < suffix_len && at(end - n) == suffix[n]) ++n;
         if (n == suffix_len) {
-            atomicMax(&latest, static_cast<uint32_t>(end));
+            atomicMax(&latest, static_cast<uint32_t>(end + 1));
             break;
         }
     }
     __syncthreads();
     if (latest && tid < drafts) {
-        const int64_t period = last - latest;
-        draft_tokens[tid] = at(static_cast<int64_t>(latest) + 1 + tid % period);
+        const int64_t period = last + 1 - latest;
+        draft_tokens[tid] = at(latest + tid % period);
     }
     if (tid == 0) cudaGraphSetConditional(handle, latest != 0);
 }

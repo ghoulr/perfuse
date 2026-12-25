@@ -1244,7 +1244,7 @@ priv fn mtp_next_tok(pos: u32, tok: u32, eos_pos: u32) -> u32 {
 
 priv layer MtpMockRunner(st: std.sync.Shared<std.sync.Mutex<MtpMockState>>): core.ModelRunner {
     fn init_model(_meta: core.ModelMeta) -> u64 fails { core.EngineError } { 1u64 }
-    fn configure_qwen4_mtp_rounds(_h: u64) fails { core.EngineError } {}
+    fn configure_qwen4_mtp_rounds(_h: u64, _config: core.MtpConfig) fails { core.EngineError } {}
     fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
     fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
     fn can_encode_image(_h: u64) -> bool fails { core.EngineError } { true }
@@ -1428,7 +1428,7 @@ priv fn test_mtp_model(num_blocks: u32, block_size: u32, max_seq_len: u32) -> co
     }
     let meta = core.ModelMeta { config: cfg, qwen4: .Some(q4), eos_token_ids: [999u32], bos_token_id: 1u32 }
     let handle = core.ModelRunner.init_model(meta)?
-    core.ModelRunner.configure_qwen4_mtp_rounds(handle)?
+    core.ModelRunner.configure_qwen4_mtp_rounds(handle, core.MtpConfig {})?
     core.LoadedModel.from_handle(handle, meta, num_blocks, block_size, true)
 }
 
@@ -1938,7 +1938,7 @@ priv layer CancelDuringCollectRunner(
     cancel_flag: std.sync.Shared<std.sync.Atomic<bool>>,
 ): core.ModelRunner {
     fn init_model(_meta: core.ModelMeta) -> u64 fails { core.EngineError } { 1u64 }
-    fn configure_qwen4_mtp_rounds(_h: u64) fails { core.EngineError } {}
+    fn configure_qwen4_mtp_rounds(_h: u64, _config: core.MtpConfig) fails { core.EngineError } {}
     fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
     fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
     fn submit_step(_h: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
@@ -2063,7 +2063,7 @@ priv fn prefix_token_from_state(state: u64) -> u32 {
 
 priv layer PrefixSnapshotMockRunner(st: std.sync.Shared<std.sync.Mutex<PrefixMockState>>): core.ModelRunner {
     fn init_model(_meta: core.ModelMeta) -> u64 fails { core.EngineError } { 1u64 }
-    fn configure_qwen4_mtp_rounds(_h: u64) fails { core.EngineError } {}
+    fn configure_qwen4_mtp_rounds(_h: u64, _config: core.MtpConfig) fails { core.EngineError } {}
     fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
     fn finalize_model(_h: u64, num_blocks: u32, block_size: u32) fails { core.EngineError } {
         std.sync.Shared.with_mutex(st, { mut s =>

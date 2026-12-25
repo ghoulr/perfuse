@@ -56,12 +56,20 @@ pub linear struct StepTicket {
     pub is_mtp_round: bool = false
 }
 
+/// None lets the backend pick a supported default. Zero disables the optimization.
+@derive(Copy)
+pub struct MtpConfig {
+    pub ngram_size: Option<u32> = .None
+    pub ngram_window: u32 = 32768u32
+    pub vocab_blocks: Option<u32> = .None
+}
+
 pub service ModelRunner {
     fn init_model(meta: ModelMeta) -> u64 fails { EngineError }
     fn configure_draft(_handle: u64, _vocab_size: u32) fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "speculative decoding requires the CUDA backend" }
     }
-    fn configure_qwen4_mtp_rounds(_handle: u64) fails { EngineError } {
+    fn configure_qwen4_mtp_rounds(_handle: u64, _config: MtpConfig) fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "Qwen4 MTP rounds require the CUDA backend" }
     }
     fn load_weight(handle: u64, name: [u8], dtype: DType, shape: [i64], data: [u8]) fails { EngineError }
@@ -136,6 +144,7 @@ pub fn LoadedModel.from_dir(
     kv_cache_dtype: KvCacheDType = .Fp16,
     offload_mib: u32 = 0u32,
     enable_vision: bool = false,
+    mtp_config: MtpConfig = MtpConfig {},
 ) -> LoadedModel needs { std.sys.Fs, ModelRunner } fails { EngineError } {
     if num_kv_blocks == 0u32 || block_size == 0u32 {
         fail EngineError.InvalidConfig { msg: "num_kv_blocks and block_size must be > 0" }
@@ -175,7 +184,7 @@ pub fn LoadedModel.from_dir(
         if meta.qwen4.is_none() {
             fail EngineError.InvalidConfig { msg: "--draft-model mtp requires a Qwen4 model" }
         }
-        ModelRunner.configure_qwen4_mtp_rounds(handle)?
+        ModelRunner.configure_qwen4_mtp_rounds(handle, mtp_config)?
         mtp_rounds = true
     } else if draft_model == "ngram" {
         ModelRunner.configure_draft(handle, 0u32)?
