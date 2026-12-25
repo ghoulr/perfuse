@@ -3643,7 +3643,8 @@ struct Engine {
         MoeWideScratch* wide = nullptr;  // Replaces partial_u during suffix verification.
         fp16* act = nullptr;              // [chunk_m, MOE_I]
         float* down_out_ungrouped = nullptr; // [chunk_m, H]
-        // Shared expert branch (runs after routed experts finish)
+        // Small and wide routed kernels leave space beside the bucket metadata.
+        bool separate_shared = false;
         fp16* sh_gate = nullptr;          // [T_pad, SH_I]
         fp16* sh_up = nullptr;            // [T_pad, SH_I]
         fp16* sh_act = nullptr;           // [T_pad, SH_I]
@@ -3683,14 +3684,17 @@ struct Engine {
         ScratchArena a_wide = a_ungrp;
         v.wide = a_wide.alloc<MoeWideScratch>(1);
         v.partial_u = a_ungrp.alloc<float>(max_part_elems);
+        const size_t partial_u_end = a_ungrp.bytes();
         v.act = a_ungrp.alloc<fp16>(chunk_m * MOE_I);
         v.down_out_ungrouped = a_ungrp.alloc<float>(chunk_m * H);
 
-        ScratchArena a_sh{static_cast<uint8_t*>(base), 0};
+        ScratchArena a_sh = T <= SUFFIX_ROWS ? a_wide : ScratchArena{static_cast<uint8_t*>(base), 0};
         v.sh_gate = a_sh.alloc<fp16>(T_pad * SH_I);
         v.sh_up = a_sh.alloc<fp16>(T_pad * SH_I);
         v.sh_act = a_sh.alloc<fp16>(T_pad * SH_I);
         v.sh_out = a_sh.alloc<float>(T_pad * H);
+        v.separate_shared = T <= SUFFIX_ROWS && a_router.bytes() <= a_wide.bytes() &&
+            a_sh.bytes() <= partial_u_end;
 
         v.bytes = std::max({a_router.bytes(), a_grp.bytes(), a_ungrp.bytes(), a_wide.bytes(), a_sh.bytes()});
         return v;
@@ -4979,8 +4983,10 @@ struct Engine {
         check_cuda(cudaGetLastError(), "moe_exl3_finish_f32_kernel");
     }
 
+    // Only the decode kernels leave the space after the wide buckets and
+    // the EXL3 projection workspace free for the shared expert.
     template <typename State>
-    void run_moe_routed_experts(State& st, const RoutedExperts& experts, const MoeView& mv,
+    bool run_moe_routed_experts(State& st, const RoutedExperts& experts, const MoeView& mv,
                                 int T, int H, int MOE_I, int E, int K, bool verify, bool int8) {
         if (verify && T > MOE_SMALL_MAX_T) {
             if (!launch_moe_wide_routed_experts(
@@ -4991,7 +4997,7 @@ struct Engine {
                     T, H, MOE_I, E, K)) {
                 throw std::runtime_error("unsupported wide expert shape");
             }
-            return;
+            return true;
         }
         // Keep ordinary prefill and continuous batches on their original split-K path.
         if ((verify || T <= 5) && launch_moe_small_routed_experts(
@@ -5000,7 +5006,7 @@ struct Engine {
                 mv.partial_g, mv.partial_g_bytes,
                 mv.x_rot_g, mv.down_out_ungrouped, sublayer_out.as<float>(),
                 T, H, MOE_I, K)) {
-            return;
+            return true;
         }
 
         const int capacity = moe_grouped_chunk_tokens(T, K, MOE_I, st.exl_scratch.partial.bytes);
@@ -5045,6 +5051,7 @@ struct Engine {
             }
             t0 += ct;
         }
+        return false;
     }
 
     // Populates paged KV cache and QSA indexer planes without running Q/attention/O/MoE.
@@ -5106,24 +5113,27 @@ struct Engine {
 
         const MoeView mv = moe_view(static_cast<size_t>(T), st.exl_scratch.partial.bytes, stage_scratch.ptr);
 
-        run_moe_router(st, sublayer_in.as<fp16>(), ly.router_gate.as<fp16>(), mv, T, H, E, K, verify);
+        const auto* x = sublayer_in.as<fp16>();
+        const auto fork = mv.separate_shared && !prefetched && (verify || T == 1)
+            ? GraphEntry::capture_tail(st.stream) : nullptr;
+        run_moe_router(st, x, ly.router_gate.as<fp16>(), mv, T, H, E, K, verify);
 
         if (prefetched) {
             check_cuda(cudaStreamWaitEvent(st.stream, prefetched, 0), "wait for expert prefetch");
         }
-        run_moe_routed_experts(st, prefetched ? ly.staged : ly.direct, mv, T, H, MOE_I, E, K, verify,
-                               int8 && !prefetched);
+        const bool independent = run_moe_routed_experts(
+            st, prefetched ? ly.staged : ly.direct, mv, T, H, MOE_I, E, K, verify, int8 && !prefetched);
 
-        // Shared expert + sigmoid gate (reuses stage_scratch after routed experts finish)
-        const auto* x = sublayer_in.as<fp16>();
-        if (!exl3::project_pair(st.stream, ly.sh_gate_proj, ly.sh_up_proj, T, H, x, st.exl_scratch, mv.sh_act, nullptr, verify)) {
-            project_rows(st, ly.sh_gate_proj, T, H, x, mv.sh_gate, int8, verify);
-            project_rows(st, ly.sh_up_proj, T, H, x, mv.sh_up, int8, verify);
-            size_t sh_n = static_cast<size_t>(T) * SH_I;
-            silu_mul_2buf_fp16_kernel<<<(sh_n + 255) / 256, 256, 0, st.stream>>>(
-                mv.sh_gate, mv.sh_up, mv.sh_act, sh_n);
-        }
-        project_rows(st, ly.sh_down_proj, T, SH_I, mv.sh_act, mv.sh_out, false, verify);
+        GraphEntry::capture_sibling(st.stream, independent ? fork : nullptr, [&] {
+            if (!exl3::project_pair(st.stream, ly.sh_gate_proj, ly.sh_up_proj, T, H, x, st.exl_scratch, mv.sh_act, nullptr, verify)) {
+                project_rows(st, ly.sh_gate_proj, T, H, x, mv.sh_gate, int8, verify);
+                project_rows(st, ly.sh_up_proj, T, H, x, mv.sh_up, int8, verify);
+                size_t sh_n = static_cast<size_t>(T) * SH_I;
+                silu_mul_2buf_fp16_kernel<<<(sh_n + 255) / 256, 256, 0, st.stream>>>(
+                    mv.sh_gate, mv.sh_up, mv.sh_act, sh_n);
+            }
+            project_rows(st, ly.sh_down_proj, T, SH_I, mv.sh_act, mv.sh_out, false, verify);
+        });
         const bool fast = H == 2048 &&
             ((reinterpret_cast<uintptr_t>(mv.sh_out) | reinterpret_cast<uintptr_t>(sublayer_out.as<float>())) & 15) == 0;
         const bool apply = fast && !defer_apply && HC == 4 && (T <= HC_FAST_MAX_ROWS || verify);
@@ -5292,21 +5302,33 @@ struct Engine {
                 const int gdn_ksize = static_cast<int>(cfg.linear_conv_kernel_dim);
                 const bool use_prefill_conv = !verify && !capture && T >= gdn_prefill::PREFILL_THRESHOLD &&
                     max_q_len >= 24 && gdn_ksize == 4 && (fdim_qkv & 3) == 0;
-                launch_gdn_ba_gate_conv1d(
-                    st.stream, sublayer_in.as<fp16>(), ly.gdn_b.as<fp16>(), ly.gdn_a.as<fp16>(),
-                    ly.gdn_dt_bias.as<fp16>(), ly.gdn_a_log.as<fp16>(), beta_dst, g_dst,
-                    qkv_raw_dst, ly.gdn_conv1d.as<fp16>(), qkv_conv_dst,
-                    gdn_conv_states[ly.gdn_idx].as<fp16>(),
-                    meta.starts, seq_slots_dev, seq_resets_dev,
-                    T, num_seqs, H, NV, fdim_qkv, gdn_ksize, !verify, use_prefill_conv);
+                auto project_z = [&] {
+                    project_rows(st, ly.gdn_z, T, H, sublayer_in.as<fp16>(), gdn.z, int8, verify != nullptr);
+                };
+                auto convolve = [&] {
+                    launch_gdn_ba_gate_conv1d(
+                        st.stream, sublayer_in.as<fp16>(), ly.gdn_b.as<fp16>(), ly.gdn_a.as<fp16>(),
+                        ly.gdn_dt_bias.as<fp16>(), ly.gdn_a_log.as<fp16>(), beta_dst, g_dst,
+                        qkv_raw_dst, ly.gdn_conv1d.as<fp16>(), qkv_conv_dst,
+                        gdn_conv_states[ly.gdn_idx].as<fp16>(),
+                        meta.starts, seq_slots_dev, seq_resets_dev,
+                        T, num_seqs, H, NV, fdim_qkv, gdn_ksize, !verify, use_prefill_conv);
+                };
 
                 if (verify) {
-                    gdn_recurrent_scan_d128_kernel<false><<<dim3(num_seqs, NV, 4), dim3(32, 4), 0, st.stream>>>(
-                        qkv_conv_dst, beta_dst, g_dst,
-                        gdn_rec_states[ly.gdn_idx].as<float>(), gdn.core_out,
-                        meta.starts, seq_slots_dev, seq_resets_dev, NK, NV);
-                    check_cuda(cudaGetLastError(), "gdn_recurrent_scan_d128_kernel");
+                    // Replay inputs live outside the stage workspace, so Z can run alongside the scan.
+                    auto fork = GraphEntry::capture_tail(st.stream);
+                    project_z();
+                    GraphEntry::capture_sibling(st.stream, fork, [&] {
+                        convolve();
+                        gdn_recurrent_scan_d128_kernel<false><<<dim3(num_seqs, NV, 4), dim3(32, 4), 0, st.stream>>>(
+                            qkv_conv_dst, beta_dst, g_dst,
+                            gdn_rec_states[ly.gdn_idx].as<float>(), gdn.core_out,
+                            meta.starts, seq_slots_dev, seq_resets_dev, NK, NV);
+                        check_cuda(cudaGetLastError(), "gdn_recurrent_scan_d128_kernel");
+                    });
                 } else {
+                    convolve();
                     // Image features amplify rounding in the FP16 chunk factors.
                     // Use the FP32 recurrence while a batch contains image rows.
                     if (!capture && !media && max_q_len >= gdn_prefill::CHUNK_SIZE &&
@@ -5324,10 +5346,9 @@ struct Engine {
                             meta.starts, seq_slots_dev, seq_resets_dev, NK, NV);
                         check_cuda(cudaGetLastError(), "gdn_recurrent_scan_d128_kernel");
                     }
+                    // Z reuses the convolution scratch after the scan.
+                    project_z();
                 }
-
-                // Project z after scan finishes so z/normed_out reuse qkv_conv/prefill storage.
-                project_rows(st, ly.gdn_z, T, H, sublayer_in.as<fp16>(), gdn.z, int8, verify != nullptr);
 
                 if (T >= 32 && DV == 128) {
                     const size_t total_heads = static_cast<size_t>(T) * static_cast<size_t>(NV);

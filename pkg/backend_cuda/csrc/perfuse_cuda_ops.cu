@@ -1818,6 +1818,42 @@ struct GraphEntry {
         return *this;
     }
 
+    // A fork starts at a single captured node. Both paths must have disjoint
+    // writes until the next launch, which depends on the tails of both paths.
+    static cudaGraphNode_t capture_tail(cudaStream_t stream) {
+        cudaStreamCaptureStatus status;
+        const cudaGraphNode_t* deps = nullptr;
+        size_t count = 0;
+#if CUDART_VERSION >= 13000
+        auto rc = cudaStreamGetCaptureInfo(stream, &status, nullptr, nullptr, &deps, nullptr, &count);
+#else
+        auto rc = cudaStreamGetCaptureInfo(stream, &status, nullptr, nullptr, &deps, &count);
+#endif
+        check_cuda(rc, "get capture dependencies");
+        if (status == cudaStreamCaptureStatusNone) return nullptr;
+        if (status != cudaStreamCaptureStatusActive || count != 1) {
+            throw std::runtime_error("expected one active capture dependency");
+        }
+        return deps[0];
+    }
+
+    template<class Launch>
+    static void capture_sibling(cudaStream_t stream, cudaGraphNode_t start, Launch launch) {
+        if (!start) return launch();
+        auto update = [&](cudaGraphNode_t node, unsigned flags) {
+#if CUDART_VERSION >= 13000
+            auto rc = cudaStreamUpdateCaptureDependencies(stream, &node, nullptr, 1, flags);
+#else
+            auto rc = cudaStreamUpdateCaptureDependencies(stream, &node, 1, flags);
+#endif
+            check_cuda(rc, "update capture dependencies");
+        };
+        auto tail = capture_tail(stream);
+        update(start, cudaStreamSetCaptureDependencies);
+        launch();
+        update(tail, cudaStreamAddCaptureDependencies);
+    }
+
     template<class Launch>
     static GraphEntry capture(cudaStream_t stream, Launch launch) {
         GraphEntry entry;
