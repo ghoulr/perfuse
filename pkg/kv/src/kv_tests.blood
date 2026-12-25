@@ -699,7 +699,7 @@ test "VramBudgetLedger aligns pooled GPU checkpoint buffers, skips offload_pendi
     radix.release_lease(move check_pending)
 
     // Complete n1 offload -> moves slot into `pooled_free_gpu_checkpoints = 1` (physical VRAM still held in CUDA pool!).
-    assert finalize_checkpoint_offload(mut ledger, mut radix, n1, true)
+    assert finalize_checkpoint_offload(mut ledger, mut radix, n1, 1u64, true)
     assert ledger.gpu_checkpoints_used == 1u32 && ledger.pooled_free_gpu_checkpoints == 1u32
     assert ledger.dynamic_free_bytes() == 72u64 * mib
 
@@ -714,4 +714,164 @@ test "VramBudgetLedger aligns pooled GPU checkpoint buffers, skips offload_pendi
     assert ledger.pooled_free_gpu_checkpoints == 0u32
     assert ledger.reserve_vision(96u64 * mib)
     assert ledger.vision_cache_bytes_used == 96u64 * mib
+}
+
+test "exact-end hit on partial leaf locks tail_writer so decode continuation attaches correct GPU pages" {
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 8u32,
+        total_host_slots: 0u32,
+        block_size: 4u32,
+    })
+    let fx = EvictedResources {}
+
+    // Seed length-6 prefix (block 0: [1..4], partial leaf block 1: [5,6]) with ckpt=10.
+    let p6 = text_units([1u32, 2u32, 3u32, 4u32, 5u32, 6u32])
+    let l0 = cache.match_prefix(p6.view_of(), true)
+    let .Some(b0) = cache.alloc_gpu_blocks(2u64, mut fx) else { cache.release_lease(move l0); assert false; return }
+    let orig_partial_blk = b0[1]
+    let (_, _) = cache.commit_exact_end(move l0, p6.view_of(), b0.view_of(), .Some(10u64))
+
+    // Request matches EXACTLY length 6 -> must lock `owns_tail_writer == true && cow_tail == false`.
+    let l_exact = cache.match_prefix(p6.view_of(), true)
+    assert l_exact.exact_end_hit && l_exact.matched_tokens == 6u64
+    assert l_exact.owns_tail_writer && !l_exact.cow_tail
+
+    // Decode continues 4 more tokens to length 10 using only 1 new GPU block for [9,10].
+    let p10 = text_units([1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32])
+    let .Some(b_tail) = cache.alloc_gpu_blocks(1u64, mut fx) else {
+        cache.release_lease(move l_exact); assert false; return
+    }
+    let tail_blk = b_tail[0]
+    let (tip10, commit_fx) = cache.commit_exact_end(move l_exact, p10.view_of(), b_tail.view_of(), .Some(20u64))
+    assert tip10 != 0u64
+    assert commit_fx.dropped_checkpoints.len() == 1u64 && commit_fx.dropped_checkpoints[0] == 10u64
+
+    // Verify block mapping: [0..4] = b0[0], [4..8] = orig_partial_blk (extended in place), [8..10] = tail_blk!
+    let verify = cache.match_prefix(p10.view_of(), true)
+    assert verify.matched_tokens == 10u64 && verify.checkpoint_id == .Some(20u64)
+    assert verify.gpu_blocks.len() == 3u64
+    assert verify.gpu_blocks[1] == orig_partial_blk && verify.gpu_blocks[2] == tail_blk
+    cache.release_lease(move verify)
+
+    // Safety check: if caller passes too few blocks to cover `units`, checkpoint is NOT attached prematurely!
+    let p18 = text_units([1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32, 17u32, 18u32])
+    let l_short = cache.match_prefix(p18.view_of(), true)
+    let (_, short_fx) = cache.commit_exact_end(move l_short, p18.view_of(), [], .Some(99u64))
+    assert short_fx.dropped_checkpoints.len() == 1u64 && short_fx.dropped_checkpoints[0] == 99u64
+}
+
+test "invalidated tail_writer lease rejects commit without re-polluting index and releases all new resources" {
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 8u32,
+        total_host_slots: 0u32,
+        block_size: 4u32,
+    })
+    let fx = EvictedResources {}
+
+    let p6 = text_units([1u32, 2u32, 3u32, 4u32, 5u32, 6u32])
+    let l0 = cache.match_prefix(p6.view_of(), true)
+    let .Some(b0) = cache.alloc_gpu_blocks(2u64, mut fx) else { cache.release_lease(move l0); assert false; return }
+    let (leaf6, _) = cache.commit_exact_end(move l0, p6.view_of(), b0.view_of(), .Some(10u64))
+
+    // Acquire exclusive tail_writer on leaf6, then invalidate leaf6 while request is running!
+    let p10 = text_units([1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32])
+    let l_writer = cache.match_prefix(p10.view_of(), true)
+    assert l_writer.owns_tail_writer && l_writer.leaf_node == leaf6
+    cache.invalidate_host_subtree(leaf6, mut fx)
+
+    // Committing the invalidated lease MUST return tip=0, return new blocks/ckpt, and NOT re-index!
+    let .Some(b_new) = cache.alloc_gpu_blocks(1u64, mut fx) else {
+        cache.release_lease(move l_writer); assert false; return
+    }
+    let (tip, bad_fx) = cache.commit_exact_end(move l_writer, p10.view_of(), b_new.view_of(), .Some(20u64))
+    assert tip == 0u64
+    assert bad_fx.freed_gpu_blocks.len() == 1u64
+    assert bad_fx.dropped_checkpoints.len() == 1u64 && bad_fx.dropped_checkpoints[0] == 20u64
+    // Invalidated node must have been reclaimed and p10 must not match past [1..4].
+    let check = cache.match_prefix(p10.view_of(), false)
+    assert check.matched_tokens == 4u64
+    cache.release_lease(move check)
+}
+
+test "drop_evictable_gpu_leaf prunes idle Host descendants Leaf-First after Host offload failure" {
+    // 2 GPU blocks, 4 Host slots: chain P(GPU) -> C(Host), plus 1 other pinned GPU block so free_gpu == 0.
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 2u32,
+        total_host_slots: 4u32,
+        block_size: 2u32,
+    })
+    let fx = EvictedResources {}
+
+    let chain = text_units([1u32, 2u32, 3u32, 4u32])
+    let l0 = cache.match_prefix(chain.view_of(), true)
+    let .Some(b) = cache.alloc_gpu_blocks(2u64, mut fx) else { cache.release_lease(move l0); assert false; return }
+    let (node_c, _) = cache.commit_exact_end(move l0, chain.view_of(), b.view_of(), .Some(30u64))
+
+    // Offload leaf C to Host L2 -> now P is on GPU with 1 idle Host child C, and 1 GPU block is free.
+    let ops_c = cache.plan_gpu_offloads(1u64, mut fx)
+    assert ops_c.len() == 1u64 && ops_c[0].node_id == node_c
+    assert cache.complete_kv_offload(node_c, true, 501u64).is_some()
+    assert cache.node_residency(node_c) == .Some(Residency.Host)
+
+    // Pin the remaining GPU block with another active sequence so 0 GPU blocks are free.
+    let other = text_units([9u32, 8u32])
+    let lo = cache.match_prefix(other.view_of(), false)
+    let .Some(bo) = cache.alloc_gpu_blocks(1u64, mut fx) else { cache.release_lease(move lo); assert false; return }
+    let (_, _) = cache.commit_exact_end(move lo, other.view_of(), bo.view_of(), .None)
+    let pin_other = cache.match_prefix(other.view_of(), false)
+    assert cache.free_gpu_count() == 0u64
+
+    // Attempt offload of P -> simulate Host allocation / write-back failure (`ok = false`).
+    let ops_p = cache.plan_gpu_offloads(1u64, mut fx)
+    assert ops_p.len() == 1u64
+    let node_p = ops_p[0].node_id
+    assert cache.complete_kv_offload(node_p, false, 0u64).is_none()
+
+    // Fallback drop MUST prune idle Host child C (freeing C's host slot + ckpt 30) and then reclaim P's GPU block!
+    let drop_fx = EvictedResources {}
+    let .Some(reclaimed_gpu) = cache.drop_evictable_gpu_leaf(mut drop_fx) else {
+        cache.release_lease(move pin_other); assert false; return
+    }
+    assert drop_fx.freed_host_slots.len() == 1u64 && drop_fx.freed_host_slots[0].1 == 501u64
+    assert drop_fx.dropped_checkpoints.len() == 1u64 && drop_fx.dropped_checkpoints[0] == 30u64
+    assert cache.node_residency(node_c).is_none() && cache.node_residency(node_p).is_none()
+    cache.return_free_gpu_block(reclaimed_gpu)
+    cache.release_lease(move pin_other)
+}
+
+test "stale checkpoint offload completion callback with old ckpt_id is ignored after replacement" {
+    let mib = 1048576u64
+    let ledger = VramBudgetLedger.new(1000u64 * mib, 700u64 * mib, 100u64 * mib, 64u64 * mib, 4u32, 128u64 * mib)
+    let radix = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 8u32,
+        total_host_slots: 8u32,
+        block_size: 2u32,
+    })
+    let fx = EvictedResources {}
+
+    // Seed node N with ckpt 10, start offloading ckpt 10.
+    assert ledger.reserve_checkpoint()
+    let p = text_units([1u32, 2u32])
+    let l1 = radix.match_prefix(p.view_of(), true)
+    let .Some(b1) = radix.alloc_gpu_blocks(1u64, mut fx) else { radix.release_lease(move l1); assert false; return }
+    let (nid, _) = radix.commit_exact_end(move l1, p.view_of(), b1.view_of(), .Some(10u64))
+    assert radix.mark_checkpoint_offload_pending(nid)
+
+    // Concurrent cold prefill replaces node N's checkpoint with ckpt 11, then ckpt 11 also starts offloading.
+    let empty_l = radix.match_prefix([], false)
+    let .Some(b_dup) = radix.alloc_gpu_blocks(1u64, mut fx) else { radix.release_lease(move empty_l); assert false; return }
+    let (_, _) = radix.commit_exact_end(move empty_l, p.view_of(), b_dup.view_of(), .Some(11u64))
+    assert radix.mark_checkpoint_offload_pending(nid)
+
+    // Stale success callback for ckpt 10 arrives first -> MUST be ignored!
+    assert !finalize_checkpoint_offload(mut ledger, mut radix, nid, 10u64, true)
+    assert ledger.gpu_checkpoints_used == 1u32 && ledger.pooled_free_gpu_checkpoints == 0u32
+    let .Some(ck_now) = radix.node_checkpoint(nid) else { assert false; return }
+    assert ck_now.ckpt_id == 11u64 && ck_now.residency == .Gpu && ck_now.offload_pending
+
+    // Subsequently ckpt 11's own failure callback arrives -> cleanly clears offload_pending, stays on GPU.
+    assert !finalize_checkpoint_offload(mut ledger, mut radix, nid, 11u64, false)
+    assert ledger.gpu_checkpoints_used == 1u32
+    let .Some(ck_after) = radix.node_checkpoint(nid) else { assert false; return }
+    assert ck_after.ckpt_id == 11u64 && ck_after.residency == .Gpu && !ck_after.offload_pending
 }
