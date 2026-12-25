@@ -1,0 +1,52 @@
+namespace core
+
+pub fn parse_u32_flag(val: str, flag: str) -> u32 fails { EngineError } {
+    let v = try {
+        std.num.parse_u64(val)?
+    } catch {
+        std.Malformed { .. } => fail EngineError.InvalidConfig { msg: "invalid $flag" }
+        std.Overflow { .. } => fail EngineError.InvalidConfig { msg: "overflow $flag" }
+    }
+    if v > 0xFFFFFFFFu64 {
+        fail EngineError.InvalidConfig { msg: "$flag exceeds u32" }
+    }
+    v.to_u32()
+}
+
+pub fn SamplingParams.is_flag(flag: str) -> bool {
+    flag == "--temperature" || flag == "--top-p" || flag == "--top-k" || flag == "--seed"
+}
+
+pub fn SamplingParams.valid_temperature(value: f64, raw: [u8]) -> bool {
+    if !(value >= 0.0 && value <= 2.0) { return false }
+    if value.to_f32() > 0.0f32 { return true }
+    // Only an actual zero may enable greedy decoding, even if parsing underflowed.
+    for b in raw {
+        if b == 'e' || b == 'E' { break }
+        if b >= '1' && b <= '9' { return false }
+    }
+    true
+}
+
+pub fn SamplingParams.valid_top_p(value: f64) -> bool {
+    value.to_f32() > 0.0f32 && value <= 1.0
+}
+
+pub fn SamplingParams.set_flag(mut params: SamplingParams, flag: str, value: str) fails { EngineError } {
+    if flag == "--top-k" {
+        params.top_k = parse_u32_flag(value, flag)?
+    } else if flag == "--seed" {
+        params.seed = parse_u32_flag(value, flag)?
+    } else {
+        let v = try { std.num.parse_f64(value)? } catch {
+            std.Malformed { .. } => fail EngineError.InvalidConfig { msg: "invalid $flag: $value" }
+        }
+        if flag == "--temperature" && SamplingParams.valid_temperature(v, value) {
+            params.temperature = v.to_f32()
+        } else if flag == "--top-p" && SamplingParams.valid_top_p(v) {
+            params.top_p = v.to_f32()
+        } else {
+            fail EngineError.InvalidConfig { msg: "invalid $flag: $value" }
+        }
+    }
+}

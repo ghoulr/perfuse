@@ -371,6 +371,7 @@ test "loopback HTTP serves Qwen4 non-streaming and streaming tool_calls, tool hi
                         .Ok(r) => move r
                         .Err(_) => break
                     }
+                    assert req.sampling.temperature == 0.75f32 && req.max_new_tokens == 384u32
                     let decoded_prompt = tcopy.decode(req.prompt_ids.view_of(), false)
                     let out_ids: Vec<u32> = []
                     if decoded_prompt.contains("<|im_start|>tool\n") {
@@ -408,8 +409,12 @@ test "loopback HTTP serves Qwen4 non-streaming and streaming tool_calls, tool hi
                     defer std.sync.Shared.release_mutex(move stats)
                     let flights = flights_store_new()
                     defer flights_store_drop(move flights)
+                    let defaults = GenerationDefaults {
+                        sampling: core.SamplingParams { temperature: 0.75f32 },
+                        max_tokens: .Some(384u32),
+                    }
                     provide {
-                        OpenAiExchange(false, true, .None, "", "qwen4-35b-a3b", 1700000000u64, false, 4096u32, 8u64, tcopy, tx, stats, flights),
+                        OpenAiExchange(false, true, .None, "", "qwen4-35b-a3b", 1700000000u64, false, 4096u32, 8u64, tcopy, tx, stats, flights, defaults),
                         http.Ticker.None,
                         http.SseHub.None,
                         http.WorkerLane.None,
@@ -478,6 +483,9 @@ test "loopback HTTP serves Qwen4 non-streaming and streaming tool_calls, tool hi
                 let body5: [u8] = r#"{"model":"qwen4-35b-a3b","tool_choice":"required","messages":[{"role":"user","content":"hi"}]}"#
                 let r5 = test_post(port, "/v1/chat/completions", "application/json", body5)?
                 assert r5.status == 400u16
+                // Both endpoints pass the configured defaults through to the engine.
+                let text: [u8] = r#"{"model":"qwen4-35b-a3b","prompt":"Explain tags","temperature":null}"#
+                assert test_post(port, "/v1/completions", "application/json", text)?.status == 200u16
                 true
             } catch {
                 _ => { std.sys.Stdio.eprintln("Unexpected Qwen4 tool HTTP test failure"); false }

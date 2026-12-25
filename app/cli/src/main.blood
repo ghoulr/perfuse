@@ -7,6 +7,10 @@ priv const HELP: str = r#"Usage: perfuse-cli --model DIR (--prompt TEXT | --ids 
   --image JPEG               Attach a JPEG to a chat prompt (repeatable)
   --vision                   Load the vision encoder
   --max-tokens N             Generation limit (default 128)
+  --temperature F            Sampling temperature in 0..2 (default 0, greedy)
+  --top-p F                  Nucleus sampling mass in (0, 1] (default 1.0)
+  --top-k N                  Top-k sampling limit, 0 disables (default 0)
+  --seed N                   RNG seed, 0 uses a random seed (default 0)
   --max-seq-len N            Context limit (default 2048)
   --kv-cache-dtype fp16|int4 KV format (default fp16; int4 for Qwen4)
   --image-max-pixels N       Per-image encoder pixel cap (default 0 uses the model limit)
@@ -28,6 +32,7 @@ priv struct CliArgs {
     draft_model: str
     mode: InputMode
     max_new_tokens: u32
+    sampling: core.SamplingParams
     max_seq_len: u32
     offload_mib: u32
     image_limit: core.ImageLimit
@@ -57,19 +62,6 @@ priv fn parse_token_ids(csv: str) -> Vec<u32> fails { core.EngineError } {
     ids
 }
 
-priv fn parse_u32_flag(val: str, flag: str) -> u32 fails { core.EngineError } {
-    let v = try {
-        std.num.parse_u64(val)?
-    } catch {
-        std.Malformed { .. } => fail core.EngineError.InvalidConfig { msg: "invalid $flag" }
-        std.Overflow { .. } => fail core.EngineError.InvalidConfig { msg: "overflow $flag" }
-    }
-    if v > 0xFFFFFFFFu64 {
-        fail core.EngineError.InvalidConfig { msg: "$flag exceeds u32" }
-    }
-    v.to_u32()
-}
-
 priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
     let model_dir = ""
     let draft_model = ""
@@ -83,6 +75,7 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
     let raw = false
     let enable_thinking = false
     let max_new_tokens = 128u32
+    let sampling = core.SamplingParams.greedy()
     let max_seq_len = 2048u32
     let offload_mib = 0u32
     let image_limit = core.ImageLimit.model_default()
@@ -111,11 +104,14 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
             encode_text = args[i + 1u64].clone()
             has_encode = true
             i = i + 2u64
+        } else if core.SamplingParams.is_flag(arg) && i + 1u64 < args.len() {
+            sampling.set_flag(arg, args[i + 1u64])?
+            i += 2u64
         } else if arg == "--max-tokens" && i + 1u64 < args.len() {
-            max_new_tokens = parse_u32_flag(args[i + 1u64], "--max-tokens")?
+            max_new_tokens = core.parse_u32_flag(args[i + 1u64], "--max-tokens")?
             i = i + 2u64
         } else if arg == "--max-seq-len" && i + 1u64 < args.len() {
-            max_seq_len = parse_u32_flag(args[i + 1u64], "--max-seq-len")?
+            max_seq_len = core.parse_u32_flag(args[i + 1u64], "--max-seq-len")?
             i = i + 2u64
         } else if arg == "--raw" {
             raw = true
@@ -141,13 +137,13 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
             if i + 1u64 >= args.len() {
                 fail core.EngineError.InvalidConfig { msg: "missing value for --image-max-pixels" }
             }
-            image_limit = core.ImageLimit.from_pixels(parse_u32_flag(args[i + 1u64], arg)?.to_u64())?
+            image_limit = core.ImageLimit.from_pixels(core.parse_u32_flag(args[i + 1u64], arg)?.to_u64())?
             i += 2u64
         } else if arg == "--offload-mib" {
             if i + 1u64 >= args.len() {
                 fail core.EngineError.InvalidConfig { msg: "missing value for --offload-mib" }
             }
-            offload_mib = parse_u32_flag(args[i + 1u64], "--offload-mib")?
+            offload_mib = core.parse_u32_flag(args[i + 1u64], "--offload-mib")?
             i += 2u64
         } else if arg == "--fp8" {
             use_fp8 = true
@@ -180,7 +176,7 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
     if !image_paths.is_empty() && (!has_prompt || has_ids || has_encode || raw) {
         fail core.EngineError.InvalidConfig { msg: "--image requires a chat --prompt" }
     }
-    CliArgs { image_paths, model_dir, mode, max_new_tokens, max_seq_len, use_fp8, draft_model, kv_cache_dtype, offload_mib, image_limit, enable_vision }
+    CliArgs { image_paths, model_dir, mode, max_new_tokens, sampling, max_seq_len, use_fp8, draft_model, kv_cache_dtype, offload_mib, image_limit, enable_vision }
 }
 
 priv fn format_ids(ids: [u32]) -> str {
@@ -211,12 +207,13 @@ priv fn run_stream_prompt(
     prompt_ids: [u32],
     images: Vec<core.Image>,
     max_new_tokens: u32,
+    sampling: core.SamplingParams,
 ) needs { std.sys.Stdio, core.ModelRunner } fails { core.EngineError } {
     let decoder = tokenizer.StreamDecoder.new(true)
     let t_start = std.perf.now_ns()
     let count = 0u64
     let ttft_ms = 0u64
-    let _ = model.generate_stream(prompt_ids, max_new_tokens, core.SamplingParams.greedy(), { id =>
+    let _ = model.generate_stream(prompt_ids, max_new_tokens, sampling, { id =>
         if count == 0u64 {
             ttft_ms = (std.perf.now_ns() - t_start) / 1000000u64
         }
@@ -282,7 +279,7 @@ priv fn run_cli(cfg: CliArgs) needs { std.sys.Fs, std.sys.Stdio, core.ModelRunne
                     core.expand_images(mut prompt_ids, mut images, vision.image_token_id, cfg.max_seq_len)?
                 }
             }
-            run_stream_prompt(model, tok, prompt_ids.view_of(), images, cfg.max_new_tokens)?
+            run_stream_prompt(model, tok, prompt_ids.view_of(), images, cfg.max_new_tokens, cfg.sampling)?
         }
         .TokenIds { ids } => {
             let t0 = std.perf.now_ns()
@@ -292,7 +289,7 @@ priv fn run_cli(cfg: CliArgs) needs { std.sys.Fs, std.sys.Stdio, core.ModelRunne
             std.sys.Stdio.eprintln("perfuse: loaded model in ${model_ms}ms (backend=cuda, fp8=${cfg.use_fp8}, vision=${model.supports_images()}, kv=${cfg.kv_cache_dtype}, draft=${cfg.draft_model}, offload_mib=${cfg.offload_mib})")
 
             let t1 = std.perf.now_ns()
-            let res = model.generate(ids.view_of(), cfg.max_new_tokens, core.SamplingParams.greedy())?
+            let res = model.generate(ids.view_of(), cfg.max_new_tokens, cfg.sampling)?
             let gen_ms = (std.perf.now_ns() - t1) / 1000000u64
             std.sys.Stdio.eprintln("perfuse: generated ${res.tokens.len()} tokens in ${gen_ms}ms (finish=${res.finish_reason})")
             let line = format_ids(res.tokens.view_of())
