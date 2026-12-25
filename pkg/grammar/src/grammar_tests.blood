@@ -753,3 +753,80 @@ test "regression round 2: untyped oneOf, exact int const/enum, unknown regex esc
     seq_rr.push(ctrl.tool_call_close)
     assert verify_sequence(mut m_rr, seq_rr.view_of(), eos, true)
 }
+
+test "regression round 3: deep const oneOf, type:[null] & contradictory null branch, and large XML string enum trie" {
+    let tok = make_test_tokenizer()?
+    let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(tok, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+
+    // 1. Deeply nested identical consts (depth 20 > old limit 16, <= 48) in oneOf must be detected as equal and rejected!
+    let deep_a = ""
+    let deep_b = ""
+    for _ in 0u64..20u64 { deep_a.push("["); deep_b.push("[") }
+    deep_a.push("1")
+    deep_b.push("1")
+    for _ in 0u64..20u64 { deep_a.push("]"); deep_b.push("]") }
+    assert (try compile_json_schema("{\"oneOf\":[{\"const\":$deep_a},{\"const\":$deep_b}]}")).is_err()
+
+    // Depth 50 (> 48) in oneOf must conservatively fail fast rather than falsely reporting disjoint!
+    let huge = ""
+    for _ in 0u64..50u64 { huge.push("[") }
+    huge.push("1")
+    for _ in 0u64..50u64 { huge.push("]") }
+    assert (try compile_json_schema("{\"oneOf\":[{\"const\":$huge},{\"const\":$huge}]}")).is_err()
+
+    // 2. Qwen4 tool union: type: ["null"] works in raw XML mode; contradictory {"type":"null","enum":[1]} fails fast!
+    let t_null_arr: Vec<ToolDef> = [
+        ToolDef {
+            name: "f_ok",
+            parameters_json: r#"{"type":"object","properties":{"v":{"anyOf":[{"const":"123"},{"type":["null"]}]}},"required":["v"],"additionalProperties":false}"#,
+        },
+    ]
+    let g_na = compile_qwen4_tool_call(t_null_arr.view_of(), .Some("f_ok"), ctrl, false)?
+    let m_na = Matcher.new(vocab.share(), move g_na)
+    defer Matcher.close(move m_na)
+    let seq_na: Vec<u32> = [ctrl.tool_call_open]
+    for tid in bytes_to_single_byte_tokens("\n<function=f_ok>\n<parameter=v>\n123\n</parameter>\n</function>\n") { seq_na.push(tid) }
+    seq_na.push(ctrl.tool_call_close)
+    assert verify_sequence(mut m_na, seq_na.view_of(), eos, true)
+
+    let t_bad_null: Vec<ToolDef> = [
+        ToolDef {
+            name: "f_bad",
+            parameters_json: r#"{"type":"object","properties":{"v":{"anyOf":[{"const":"123"},{"type":"null","enum":[1]}]}},"required":["v"],"additionalProperties":false}"#,
+        },
+    ]
+    assert (try compile_qwen4_tool_call(t_bad_null.view_of(), .Some("f_bad"), ctrl, false)).is_err()
+
+    // 3. Large Qwen4 XML string enum (600 shared-prefix items) trie-merges cleanly without hitting MAX_EPS_VISITED!
+    let ew = std.json.Writer.with_capacity(8192u64)
+    ew.begin_object()
+    ew.field_str("type", "object")
+    ew.key("properties")
+    ew.begin_object()
+    ew.key("choice")
+    ew.begin_object()
+    ew.field_str("type", "string")
+    ew.key("enum")
+    ew.begin_array()
+    for i in 0u64..600u64 { ew.str("opt_$i") }
+    ew.end_array()
+    ew.end_object()
+    ew.end_object()
+    ew.key("required")
+    ew.begin_array()
+    ew.str("choice")
+    ew.end_array()
+    ew.field_bool("additionalProperties", false)
+    ew.end_object()
+    let big_xml_tool: Vec<ToolDef> = [ToolDef { name: "pick", parameters_json: ew.finish() }]
+    let g_bx = compile_qwen4_tool_call(big_xml_tool.view_of(), .Some("pick"), ctrl, false)?
+    let m_bx = Matcher.new(vocab.share(), move g_bx)
+    defer Matcher.close(move m_bx)
+    let seq_bx: Vec<u32> = [ctrl.tool_call_open]
+    for tid in bytes_to_single_byte_tokens("\n<function=pick>\n<parameter=choice>\nopt_599\n</parameter>\n</function>\n") { seq_bx.push(tid) }
+    seq_bx.push(ctrl.tool_call_close)
+    assert verify_sequence(mut m_bx, seq_bx.view_of(), eos, true)
+}

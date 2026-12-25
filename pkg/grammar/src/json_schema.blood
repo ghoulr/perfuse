@@ -1184,46 +1184,97 @@ priv fn json_literal_type_bit(cur: std.json.Cursor) -> u8 fails { std.json.Bad }
     }
 }
 
-priv fn json_literals_equal(a: std.json.Cursor, b: std.json.Cursor, depth: u64) -> bool fails { std.json.Bad } {
-    if depth > 16u64 { return false }
+/// Compiles a list of byte literals into a deterministic shared prefix Trie from `rs` to `re`.
+/// Enforces `MAX_GRAMMAR_NODES` at compile time and keeps active PDA thread count at 1.
+pub fn emit_byte_literals_trie(
+    mut b: GrammarBuilder,
+    rs: u32,
+    re: u32,
+    literals: [Vec<u8>],
+) fails { GrammarError } {
+    if literals.is_empty() { return }
+    let trie: Vec<KeyTrieNode> = [KeyTrieNode { edges: [], is_terminal: false }]
+    for lit_bytes in literals {
+        let u = 0u64
+        for byte_val in lit_bytes {
+            let nxt_opt: Option<u64> = .None
+            for pair in trie[u].edges {
+                if pair.0 == byte_val { nxt_opt = .Some(pair.1); break }
+            }
+            match nxt_opt {
+                .Some(nxt) => u = nxt
+                .None => {
+                    let nid = trie.len()
+                    if b.node_count() + nid > MAX_GRAMMAR_NODES {
+                        fail GrammarError.UnsupportedSchema {
+                            msg: "'enum' size exceeds safe grammar node limit ($MAX_GRAMMAR_NODES)",
+                        }
+                    }
+                    trie.push(KeyTrieNode { edges: [], is_terminal: false })
+                    trie[u].edges.push((byte_val, nid))
+                    u = nid
+                }
+            }
+        }
+        trie[u].is_terminal = true
+    }
+    let gnodes: Vec<u32> = Vec.with_capacity(trie.len())
+    gnodes.push(rs)
+    for _ in 1u64..trie.len() { gnodes.push(b.add_node(false)) }
+    for u in 0u64..trie.len() {
+        if trie[u].is_terminal {
+            b.add_eps(gnodes[u], re)
+        }
+        for pair in trie[u].edges {
+            b.add_byte(gnodes[u], pair.0, gnodes[pair.1])
+        }
+    }
+}
+
+priv fn json_literals_equal(a: std.json.Cursor, b: std.json.Cursor, depth: u64) -> Option<bool> fails { std.json.Bad } {
+    if depth > MAX_SCHEMA_DEPTH { return .None }
     let ka = a.kind()?
     let kb = b.kind()?
     match ka {
-        .Null => kb is .Null
-        .Bool => if kb is .Bool { a.as_bool()? == b.as_bool()? } else { false }
-        .Str => if kb is .Str { a.as_str()? == b.as_str()? } else { false }
+        .Null => .Some(kb is .Null)
+        .Bool => .Some(if kb is .Bool { a.as_bool()? == b.as_bool()? } else { false })
+        .Str => .Some(if kb is .Str { a.as_str()? == b.as_str()? } else { false })
         .Number => {
-            if !(kb is .Number) { return false }
+            if !(kb is .Number) { return .Some(false) }
             let ra = a.raw()?
             let rb = b.raw()?
             if canonicalize_json_number(ra) is .Some(da) && canonicalize_json_number(rb) is .Some(db) {
-                return canonical_decimal_eq(da, db)
+                return .Some(canonical_decimal_eq(da, db))
             }
-            if ra.len() != rb.len() { return false }
+            if ra.len() != rb.len() { return .Some(false) }
             for i in 0u64..ra.len() {
-                if ra[i] != rb[i] { return false }
+                if ra[i] != rb[i] { return .Some(false) }
             }
-            true
+            .Some(true)
         }
         .Array => {
-            if !(kb is .Array) { return false }
+            if !(kb is .Array) { return .Some(false) }
             let aa = a
             let bb = b
             while true {
                 let oa = aa.next_elem()?
                 let ob = bb.next_elem()?
                 match oa {
-                    .None => return ob.is_none()
+                    .None => return .Some(ob.is_none())
                     .Some(ea) => {
-                        let .Some(eb) = ob else { return false }
-                        if !json_literals_equal(ea, eb, depth + 1u64)? { return false }
+                        let .Some(eb) = ob else { return .Some(false) }
+                        match json_literals_equal(ea, eb, depth + 1u64)? {
+                            .None => return .None
+                            .Some(false) => return .Some(false)
+                            .Some(true) => ()
+                        }
                     }
                 }
             }
-            true
+            .Some(true)
         }
         .Object => {
-            if !(kb is .Object) { return false }
+            if !(kb is .Object) { return .Some(false) }
             let count_a = 0u64
             let oa = a
             while true {
@@ -1231,13 +1282,17 @@ priv fn json_literals_equal(a: std.json.Cursor, b: std.json.Cursor, depth: u64) 
                 let .Some(fa) = opt else { break }
                 count_a += 1u64
                 let k = fa.key_str()?
-                let .Some(vb) = b.get_field(k)? else { return false }
-                if !json_literals_equal(fa.value, vb, depth + 1u64)? { return false }
+                let .Some(vb) = b.get_field(k)? else { return .Some(false) }
+                match json_literals_equal(fa.value, vb, depth + 1u64)? {
+                    .None => return .None
+                    .Some(false) => return .Some(false)
+                    .Some(true) => ()
+                }
             }
             let count_b = 0u64
             let ob = b
             while ob.next_field()?.is_some() { count_b += 1u64 }
-            count_a == count_b
+            .Some(count_a == count_b)
         }
     }
 }
@@ -1383,19 +1438,19 @@ pub fn schemas_are_disjoint(c: SchemaCompiler, raw_a: [u8], raw_b: [u8], depth: 
     let ca = std.json.Cursor.new(ra.view_of())
     let cb = std.json.Cursor.new(rb.view_of())
 
-    // 2. Disjoint finite literal sets (const / enum)
+    // 2. Disjoint finite literal sets (const / enum); depth overflow conservatively treated as overlapping.
     if extract_finite_literals(ca)? is .Some(la) && extract_finite_literals(cb)? is .Some(lb) {
-        let any_eq = false
+        let maybe_eq = false
         for va in la {
             for vb in lb {
-                if json_literals_equal(std.json.Cursor.new(va.view_of()), std.json.Cursor.new(vb.view_of()), 0u64)? {
-                    any_eq = true
-                    break
+                match json_literals_equal(std.json.Cursor.new(va.view_of()), std.json.Cursor.new(vb.view_of()), 0u64)? {
+                    .Some(false) => ()
+                    .Some(true) | .None => { maybe_eq = true; break }
                 }
             }
-            if any_eq { break }
+            if maybe_eq { break }
         }
-        if !any_eq { return true }
+        if !maybe_eq { return true }
     }
 
     // 3. Disjoint object schemas (discriminated union or incompatible required/additionalProperties: false)
@@ -2116,7 +2171,11 @@ pub fn compile_schema_cursor(
                 while true {
                     let opt = arr.next_elem()?
                     let .Some(el) = opt else { break }
-                    if json_literals_equal(cc, el, 0u64)? { in_enum = true; break }
+                    match json_literals_equal(cc, el, 0u64)? {
+                        .None => fail GrammarError.InvalidSchema { msg: "JSON literal nesting depth exceeds limit" }
+                        .Some(true) => { in_enum = true; break }
+                        .Some(false) => ()
+                    }
                 }
                 if in_enum {
                     let end = emit_json_literal_cursor(mut b, c.prims, cc, rs, 0u64)?
@@ -2137,10 +2196,8 @@ pub fn compile_schema_cursor(
             if !(ec.kind()? is .Array) {
                 fail GrammarError.InvalidSchema { msg: "'enum' must be a non-empty array" }
             }
-            // Merge primitive enum literals into a deterministic prefix Trie so large enums
-            // keep active PDA thread count at 1 and never hit MAX_EPS_VISITED at runtime.
-            let prim_trie: Vec<KeyTrieNode> = [KeyTrieNode { edges: [], is_terminal: false }]
-            let prim_count = 0u64
+            // Merge primitive enum literals into a deterministic prefix Trie via shared helper.
+            let prim_lits: Vec<Vec<u8>> = []
             let compound_count = 0u64
             let arr = ec
             while true {
@@ -2172,45 +2229,13 @@ pub fn compile_schema_cursor(
                             .Str => json_encoded_string_bytes(el.as_str()?)
                             _ => []
                         }
-                        let u = 0u64
-                        for byte_val in lit_bytes {
-                            let nxt_opt: Option<u64> = .None
-                            for pair in prim_trie[u].edges {
-                                if pair.0 == byte_val { nxt_opt = .Some(pair.1); break }
-                            }
-                            match nxt_opt {
-                                .Some(nxt) => u = nxt
-                                .None => {
-                                    let nid = prim_trie.len()
-                                    if b.node_count() + nid > MAX_GRAMMAR_NODES {
-                                        fail GrammarError.UnsupportedSchema {
-                                            msg: "'enum' size exceeds safe grammar node limit ($MAX_GRAMMAR_NODES)",
-                                        }
-                                    }
-                                    prim_trie.push(KeyTrieNode { edges: [], is_terminal: false })
-                                    prim_trie[u].edges.push((byte_val, nid))
-                                    u = nid
-                                }
-                            }
-                        }
-                        prim_trie[u].is_terminal = true
-                        prim_count += 1u64
+                        prim_lits.push(move lit_bytes)
                     }
                     count += 1u64
                 }
             }
-            if prim_count > 0u64 {
-                let gnodes: Vec<u32> = Vec.with_capacity(prim_trie.len())
-                gnodes.push(rs)
-                for _ in 1u64..prim_trie.len() { gnodes.push(b.add_node(false)) }
-                for u in 0u64..prim_trie.len() {
-                    if prim_trie[u].is_terminal {
-                        b.add_eps(gnodes[u], re)
-                    }
-                    for pair in prim_trie[u].edges {
-                        b.add_byte(gnodes[u], pair.0, gnodes[pair.1])
-                    }
-                }
+            if !prim_lits.is_empty() {
+                emit_byte_literals_trie(mut b, rs, re, prim_lits.view_of())?
             }
         }
         if count == 0u64 {

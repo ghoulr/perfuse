@@ -282,26 +282,23 @@ priv fn compile_qwen4_string_param_rule(
             fail GrammarError.InvalidSchema { msg: "parameter 'enum' must be an array" }
         }
         let (rid, rs, re) = b.new_rule()
+        let xml_lits: Vec<Vec<u8>> = []
         let arr = ec
-        let count = 0u64
         while true {
             let opt = arr.next_elem()?
             let .Some(el) = opt else { break }
             if el.kind()? is .Str {
                 let val = el.as_str()?
                 validate_raw_xml_string_literal(val)?
-                let end = b.add_literal_str(rs, val)
-                b.add_eps(end, re)
-                count += 1u64
+                xml_lits.push(std.bytes.of_str(val))
             } else if nullable && (el.kind()? is .Null) {
-                let end = b.add_literal_str(rs, "null")
-                b.add_eps(end, re)
-                count += 1u64
+                xml_lits.push(std.bytes.of_str("null"))
             }
         }
-        if count == 0u64 {
+        if xml_lits.is_empty() {
             fail GrammarError.InvalidSchema { msg: "parameter 'enum' must not be empty" }
         }
+        emit_byte_literals_trie(mut b, rs, re, xml_lits.view_of())?
         return rid
     } else if has_pattern {
         let .Some(pc) = cur.get_field("pattern")? else { fail GrammarError.InvalidSchema { msg: "missing 'pattern'" } }
@@ -361,13 +358,60 @@ priv fn compile_qwen4_string_param_rule(
 
 priv fn is_pure_null_schema(cur: std.json.Cursor) -> bool fails { std.json.Bad } {
     if !(cur.kind()? is .Object) { return false }
+    let scan = cur
+    while true {
+        let opt = scan.next_field()?
+        let .Some(f) = opt else { break }
+        let k = f.key_str()?
+        if is_unsupported_schema_keyword(k)
+            || k == "anyOf" || k == "oneOf" || k == "allOf"
+            || k == "properties" || k == "required" || k == "additionalProperties"
+            || k == "items" || k == "minItems" || k == "maxItems"
+            || k == "pattern" || k == "minLength" || k == "maxLength"
+        {
+            return false
+        }
+    }
+    let has_null_constraint = false
     if cur.get_field("type")? is .Some(tc) {
-        if tc.kind()? is .Str && tc.as_str()? == "null" { return true }
+        let tk = tc.kind()?
+        if tk is .Str {
+            if tc.as_str()? != "null" { return false }
+            has_null_constraint = true
+        } else if tk is .Array {
+            let arr = tc
+            let count = 0u64
+            while true {
+                let opt = arr.next_elem()?
+                let .Some(el) = opt else { break }
+                if !(el.kind()? is .Str) || el.as_str()? != "null" { return false }
+                count += 1u64
+            }
+            if count == 0u64 { return false }
+            has_null_constraint = true
+        } else {
+            return false
+        }
     }
-    if cur.get_field("const")? is .Some(cc) && (cc.kind()? is .Null) {
-        return true
+    if cur.get_field("const")? is .Some(cc) {
+        if !(cc.kind()? is .Null) { return false }
+        has_null_constraint = true
     }
-    false
+    if cur.get_field("enum")? is .Some(ec) {
+        if !(ec.kind()? is .Array) { return false }
+        let arr = ec
+        let saw_null = false
+        let saw_other = false
+        while true {
+            let opt = arr.next_elem()?
+            let .Some(el) = opt else { break }
+            if el.kind()? is .Null { saw_null = true } else { saw_other = true }
+        }
+        if !saw_null { return false }
+        if saw_other && !has_null_constraint { return false }
+        has_null_constraint = true
+    }
+    has_null_constraint
 }
 
 /// If `cur` is a clean `anyOf`/`oneOf` whose branches are exclusively string or null schemas
