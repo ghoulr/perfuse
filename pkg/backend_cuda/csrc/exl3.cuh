@@ -1024,6 +1024,164 @@ inline bool project_pair(cudaStream_t stream, const Matrix& a, const Matrix& b, 
     return true;
 }
 
+// Paired 4-bit mul1 projection for MTP inputs (fc_hidden: T*4 rows, fc_embedding: T rows)
+// consuming pre-transformed activations without shared-memory staging or block barriers.
+template<bool Small8, int MaxTilesM>
+__global__ void project_mtp_4bit_kernel(
+    const fp16* __restrict__ x_hid, const uint32_t* __restrict__ trellis_hid, float* __restrict__ partial_hid,
+    const fp16* __restrict__ x_emb, const uint32_t* __restrict__ trellis_emb, float* __restrict__ partial_emb,
+    int T, int inputs
+) {
+    const bool is_emb = blockIdx.y != 0;
+    const int rows = is_emb ? T : (T * 4);
+    const fp16* x = is_emb ? x_emb : x_hid;
+    const uint32_t* trellis = is_emb ? trellis_emb : trellis_hid;
+    float* partial = is_emb ? partial_emb : partial_hid;
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int first = blockIdx.z * 4;
+    const int k_off = first * 16;
+    const int r_lane = lane >> 2;
+    const int col = (lane & 3) * 2;
+
+    uint32_t words[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        size_t tile = (size_t(first + j) * gridDim.x + blockIdx.x) * 8 + warp;
+        words[j] = __ldg(trellis + tile * 32 + lane);
+    }
+
+    auto store_row = [&](int r, float l0, float l1, float h0, float h1) __attribute__((always_inline)) {
+        if (r >= rows) return;
+        const size_t group = size_t(blockIdx.x) * rows + r;
+        float* out = partial + (group * gridDim.z + blockIdx.z) * 128 + warp * 16 + col;
+        *reinterpret_cast<float2*>(out) = make_float2(l0, l1);
+        *reinterpret_cast<float2*>(out + 8) = make_float2(h0, h1);
+    };
+
+    if constexpr (Small8) {
+        const fp16* x0 = x + size_t(min(r_lane, rows - 1)) * inputs + k_off + col;
+        uint32_t a0[4], a2[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const auto* p0 = reinterpret_cast<const uint32_t*>(x0 + j * 16);
+            a0[j] = __ldg(p0);
+            a2[j] = __ldg(p0 + 4);
+        }
+        float lo[4] = {}, hi[4] = {};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint32_t a[4] = {a0[j], a0[j], a2[j], a2[j]}, b[4];
+            decode_mul1_4bit(words[j], lane, b);
+            mma_m16n8k16<fp16>(lo, a, b[0], b[1]);
+            mma_m16n8k16<fp16>(hi, a, b[2], b[3]);
+        }
+        store_row(r_lane, lo[0], lo[1], hi[0], hi[1]);
+        return;
+    }
+
+    const int m_tiles = (rows + 15) >> 4;
+    float lo[MaxTilesM][4] = {}, hi[MaxTilesM][4] = {};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t b[4];
+        decode_mul1_4bit(words[j], lane, b);
+        #pragma unroll
+        for (int m = 0; m < MaxTilesM; ++m) {
+            if (m >= m_tiles) break;
+            const int r0 = min(m * 16 + r_lane, rows - 1);
+            const int r1 = min(m * 16 + 8 + r_lane, rows - 1);
+            const auto* p0 = reinterpret_cast<const uint32_t*>(x + size_t(r0) * inputs + k_off + j * 16 + col);
+            const auto* p1 = reinterpret_cast<const uint32_t*>(x + size_t(r1) * inputs + k_off + j * 16 + col);
+            uint32_t a[4] = {__ldg(p0), __ldg(p1), __ldg(p0 + 4), __ldg(p1 + 4)};
+            mma_m16n8k16<fp16>(lo[m], a, b[0], b[1]);
+            mma_m16n8k16<fp16>(hi[m], a, b[2], b[3]);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < MaxTilesM; ++m) {
+        if (m >= m_tiles) break;
+        const int r0 = m * 16 + r_lane;
+        store_row(r0, lo[m][0], lo[m][1], hi[m][0], hi[m][1]);
+        store_row(r0 + 8, lo[m][2], lo[m][3], hi[m][2], hi[m][3]);
+    }
+}
+
+// Reduces fc_hidden (4 warps) and fc_embedding (warp 4) partials in parallel, preserves
+// each projection's FP16 rounding, and writes the combined FP32 stream stack directly.
+template<int Splits>
+__global__ void finish_mtp_combine_kernel(
+    const float* __restrict__ partial_hid, const fp16* __restrict__ svh_hid,
+    const float* __restrict__ partial_emb, const fp16* __restrict__ svh_emb,
+    float* __restrict__ streams, int T, int outputs
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g = blockIdx.x;
+    const int t = blockIdx.y;
+    const int col = g * 128 + lane * 4;
+    const bool is_emb = warp == 4;
+
+    const float* p = is_emb
+        ? partial_emb + (size_t(g) * T + t) * Splits * 128 + lane * 4
+        : partial_hid + (size_t(g) * (T * 4) + t * 4 + warp) * Splits * 128 + lane * 4;
+    float v[4] = {};
+    reduce_ordered_f4<Splits, false>(p, Splits, v);
+
+    __shared__ Pack<fp16> s_emb[32];
+    Pack<fp16> val;
+    finish_column_group(v, *reinterpret_cast<const Pack<fp16>*>((is_emb ? svh_emb : svh_hid) + col),
+                        val.v, lane, false);
+    if (is_emb) s_emb[lane] = val;
+    __syncthreads();
+
+    if (!is_emb) {
+        const auto e = s_emb[lane];
+        float4 out = {
+            __half2float(val.v[0]) + __half2float(e.v[0]),
+            __half2float(val.v[1]) + __half2float(e.v[1]),
+            __half2float(val.v[2]) + __half2float(e.v[2]),
+            __half2float(val.v[3]) + __half2float(e.v[3])
+        };
+        *reinterpret_cast<float4*>(streams + size_t(t * 4 + warp) * outputs + col) = out;
+    }
+}
+
+inline bool can_project_mtp_4bit(const Matrix& hidden, const Matrix& emb,
+                                 int T, int HC, int H, const Workspace& scratch) {
+    if (T < 1 || T > 8 || HC != 4 || H != 2048) return false;
+    if (hidden.parts() != 1 || emb.parts() != 1 ||
+        hidden.codebook != 2 || emb.codebook != 2 ||
+        hidden.rate2 != 8 || emb.rate2 != 8 ||
+        hidden.outputs != H || emb.outputs != H) return false;
+    const size_t need_floats = size_t(T) * (HC + 1) * H * 32;
+    return scratch.partial.bytes >= need_floats * sizeof(float);
+}
+
+inline void project_mtp_4bit(cudaStream_t stream, const Matrix& hidden, const Matrix& emb,
+                             int T, int H, const fp16* x_hid, const fp16* x_emb,
+                             float* streams, const Workspace& scratch) {
+    float* p_hid = scratch.partial.as<float>();
+    float* p_emb = p_hid + size_t(T * 4) * H * 32;
+    const dim3 grid(H >> 7, 2, 32);
+    if (T <= 2) {
+        project_mtp_4bit_kernel<true, 1><<<grid, 256, 0, stream>>>(
+            x_hid, hidden.trellis.as<uint32_t>(), p_hid,
+            x_emb, emb.trellis.as<uint32_t>(), p_emb, T, H);
+    } else if (T <= 4) {
+        project_mtp_4bit_kernel<false, 1><<<grid, 256, 0, stream>>>(
+            x_hid, hidden.trellis.as<uint32_t>(), p_hid,
+            x_emb, emb.trellis.as<uint32_t>(), p_emb, T, H);
+    } else {
+        project_mtp_4bit_kernel<false, 2><<<grid, 256, 0, stream>>>(
+            x_hid, hidden.trellis.as<uint32_t>(), p_hid,
+            x_emb, emb.trellis.as<uint32_t>(), p_emb, T, H);
+    }
+    finish_mtp_combine_kernel<32><<<dim3(H >> 7, T), 160, 0, stream>>>(
+        p_hid, hidden.svh.as<fp16>(), p_emb, emb.svh.as<fp16>(), streams, T, H);
+}
+
 #include "exl3_prefill.cuh"
 
 template<class Output>

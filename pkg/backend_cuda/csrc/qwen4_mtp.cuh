@@ -10,16 +10,12 @@ using fp16 = __half;
 // Qwen4 Single-Layer MTP Input / Export Kernels
 // ============================================================================
 
-// Preserve the original 256-thread FP32 reduction order for every input shape.
-template<int Width = 0>
-__device__ __forceinline__ void mtp_rms_norm(
+// Preserve the original 256-thread FP32 reduction order for arbitrary fallback widths.
+__device__ __forceinline__ void mtp_rms_norm_fallback(
     const fp16* src, const fp16* w, fp16* dst, int size, float eps
 ) {
-    static_assert(Width % 256 == 0);
     const int tid = threadIdx.x;
-    const int dim = Width ? Width : size;
-    // Fixed widths give every thread the same trip count. The fallback may have a tail.
-    const int count = Width ? Width : size - tid;
+    const int count = size - tid;
     float sq = 0.0f;
     for (int d = 0; d < count; d += 256) {
         int i = tid + d;
@@ -32,10 +28,87 @@ __device__ __forceinline__ void mtp_rms_norm(
     if (lane == 0) sums[tid >> 5] = sq;
     __syncthreads();
     float total = warp_reduce_sum(lane < 8 ? sums[lane] : 0.0f);
-    float inv = rsqrtf(total / static_cast<float>(dim) + eps);
+    float inv = rsqrtf(total / static_cast<float>(size) + eps);
     for (int d = 0; d < count; d += 256) {
         int i = tid + d;
         dst[i] = __float2half(__half2float(src[i]) * inv * (1.0f + __half2float(w[i])));
+    }
+}
+
+// Vectorized 256-thread RMSNorm for 2048/8192 widths. Overlaps input, weight, and
+// optional EXL3 suh loads, preserves exact stride-256 FP32 reduction order, and
+// optionally fuses the per-128 Hadamard input transform before writing dst.
+template<int Width>
+__device__ __forceinline__ void mtp_rms_norm_fast(
+    const fp16* __restrict__ src,
+    const fp16* __restrict__ w,
+    const fp16* __restrict__ suh,
+    fp16* __restrict__ dst,
+    fp16* s_x,
+    float eps,
+    bool zero_input
+) {
+    static_assert(Width == 8192 || Width == 2048);
+    constexpr int ITERS = (Width / 128) / 8; // 8 for 8192, 2 for 2048
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    exl3::Pack<fp16> regs[ITERS];
+    exl3::Pack<fp16> wregs[ITERS];
+    exl3::Pack<fp16> sregs[2];
+    if (suh) {
+        sregs[0] = *reinterpret_cast<const exl3::Pack<fp16>*>(suh + warp * 128 + lane * 4);
+        sregs[1] = *reinterpret_cast<const exl3::Pack<fp16>*>(suh + (warp + 8) * 128 + lane * 4);
+    }
+
+    float inv = 0.0f;
+    if (!zero_input) {
+        #pragma unroll
+        for (int it = 0; it < ITERS; ++it) {
+            const int col = (warp + it * 8) * 128 + lane * 4;
+            regs[it] = *reinterpret_cast<const exl3::Pack<fp16>*>(src + col);
+            wregs[it] = *reinterpret_cast<const exl3::Pack<fp16>*>(w + col);
+            *reinterpret_cast<exl3::Pack<fp16>*>(s_x + col) = regs[it];
+        }
+        __syncthreads();
+        float sq = 0.0f;
+        #pragma unroll
+        for (int d = 0; d < Width; d += 256) {
+            float x = __half2float(s_x[tid + d]);
+            sq += x * x;
+        }
+        sq = warp_reduce_sum(sq);
+        __shared__ float sums[8];
+        if (lane == 0) sums[warp] = sq;
+        __syncthreads();
+        float total = warp_reduce_sum(lane < 8 ? sums[lane] : 0.0f);
+        inv = rsqrtf(total / static_cast<float>(Width) + eps);
+    }
+
+    #pragma unroll
+    for (int it = 0; it < ITERS; ++it) {
+        const int col = (warp + it * 8) * 128 + lane * 4;
+        exl3::Pack<fp16> y;
+        if (zero_input) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) y.v[j] = __float2half(0.0f);
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                y.v[j] = __float2half(__half2float(regs[it].v[j]) * inv * (1.0f + __half2float(wregs[it].v[j])));
+            }
+        }
+        if (suh) {
+            const auto& s = sregs[it & 1];
+            float v[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) v[j] = __half2float(__hmul(y.v[j], s.v[j]));
+            exl3::had128(v, lane);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) y.v[j] = fp16(v[j]);
+        }
+        *reinterpret_cast<exl3::Pack<fp16>*>(dst + col) = y;
     }
 }
 
@@ -51,13 +124,17 @@ __global__ void mtp_norm_inputs_kernel(
     const uint32_t* __restrict__ prev_tokens,
     const fp16* __restrict__ hidden_w,
     const fp16* __restrict__ embed_w,
+    const fp16* __restrict__ hidden_suh,
+    const fp16* __restrict__ embed_suh,
     fp16* __restrict__ out_hidden,
     fp16* __restrict__ out_emb,
     int flat_dim, int H, float eps
 ) {
+    alignas(16) __shared__ fp16 s_x[8192];
     const int t = blockIdx.x >> 1;
     const bool emb = blockIdx.x & 1;
-    const fp16* src;
+    const fp16* src = nullptr;
+    bool zero_input = false;
     if (emb) {
         int32_t id = static_cast<int32_t>(tokens[t]);
         uint32_t token = id < 0 ? prev_tokens[~id] : static_cast<uint32_t>(id);
@@ -67,19 +144,25 @@ __global__ void mtp_norm_inputs_kernel(
     } else {
         int code = hidden_src[t];
         if (code == -1) {
-            fp16* dst = out_hidden + static_cast<size_t>(t) * flat_dim;
-            for (int i = threadIdx.x; i < flat_dim; i += blockDim.x) dst[i] = __float2half(0.0f);
-            return;
+            zero_input = true;
+        } else {
+            src = code >= 0 ? target + static_cast<size_t>(code) * flat_dim
+                            : carry + static_cast<size_t>(-(code + 2)) * flat_dim;
         }
-        src = code >= 0 ? target + static_cast<size_t>(code) * flat_dim
-                        : carry + static_cast<size_t>(-(code + 2)) * flat_dim;
     }
     const int dim = emb ? H : flat_dim;
     fp16* dst = (emb ? out_emb : out_hidden) + static_cast<size_t>(t) * dim;
     const fp16* w = emb ? embed_w : hidden_w;
-    if (dim == 8192) mtp_rms_norm<8192>(src, w, dst, dim, eps);
-    else if (dim == 2048) mtp_rms_norm<2048>(src, w, dst, dim, eps);
-    else mtp_rms_norm(src, w, dst, dim, eps);
+    const fp16* suh = emb ? embed_suh : hidden_suh;
+    if (dim == 8192) {
+        mtp_rms_norm_fast<8192>(src, w, suh, dst, s_x, eps, zero_input);
+    } else if (dim == 2048) {
+        mtp_rms_norm_fast<2048>(src, w, suh, dst, s_x, eps, zero_input);
+    } else if (zero_input) {
+        for (int i = threadIdx.x; i < dim; i += blockDim.x) dst[i] = __float2half(0.0f);
+    } else {
+        mtp_rms_norm_fallback(src, w, dst, dim, eps);
+    }
 }
 
 // Stream-tap combine: streams[t, h, d] = float(fc_hidden[t, h, d]) + float(fc_emb[t, d]).
@@ -377,28 +460,37 @@ struct Engine {
         const int V = static_cast<int>(q4.model_cfg.vocab_size);
         const float eps = q4.model_cfg.rms_norm_eps;
         float* streams = q4.streams_buf.as<float>();
-        const auto in_view = q4.mtp_input_view(static_cast<size_t>(T), q4.stage_scratch.ptr);
+        const size_t total_stream_elems = static_cast<size_t>(T) * HC_H;
+        const bool fused_4bit = exl3::can_project_mtp_4bit(
+            fc_hidden, fc_embedding, T, HC, H, st.exl_scratch);
 
-        // Both normalized FP16 inputs fit in the idle FP32 stream stack (HC >= 1).
+        // Both normalized (or pre-transformed) FP16 inputs fit in the idle FP32 stream stack.
         // The projections finish reading them before the combine overwrites the stack.
         fp16* normed_hidden = q4.streams_buf.as<fp16>();
-        fp16* normed_emb = normed_hidden + static_cast<size_t>(T) * HC_H;
+        fp16* normed_emb = normed_hidden + total_stream_elems;
         mtp_norm_inputs_kernel<<<2u * T, 256, 0, st.stream>>>(
             q4.mtp_target_hidden.as<fp16>(), carry_hidden.as<fp16>(), direct_hidden_dev,
             hidden_src_dev, st.embed_tokens.template as<fp16>(), meta.tokens, prev_tokens_dev,
             pre_fc_norm_hidden.as<fp16>(), pre_fc_norm_embedding.as<fp16>(),
+            fused_4bit ? fc_hidden.suh.as<fp16>() : nullptr,
+            fused_4bit ? fc_embedding.suh.as<fp16>() : nullptr,
             normed_hidden, normed_emb, HC_H, H, eps);
         check_cuda(cudaGetLastError(), "mtp_norm_inputs_kernel");
 
-        exl3::project(st.stream, fc_hidden, T * HC, H, H, normed_hidden,
-                      in_view.fc_hidden_out, st.exl_scratch, false);
-        exl3::project(st.stream, fc_embedding, T, H, H, normed_emb,
-                      in_view.fc_emb_out, st.exl_scratch, false);
-
-        size_t total_stream_elems = static_cast<size_t>(T) * HC_H;
-        mtp_combine_streams_kernel<<<(total_stream_elems + 255) / 256, 256, 0, st.stream>>>(
-            in_view.fc_hidden_out, in_view.fc_emb_out, streams, T, HC, H);
-        check_cuda(cudaGetLastError(), "mtp_combine_streams_kernel");
+        if (fused_4bit) {
+            exl3::project_mtp_4bit(st.stream, fc_hidden, fc_embedding, T, H,
+                                   normed_hidden, normed_emb, streams, st.exl_scratch);
+            check_cuda(cudaGetLastError(), "exl3::project_mtp_4bit");
+        } else {
+            const auto in_view = q4.mtp_input_view(static_cast<size_t>(T), q4.stage_scratch.ptr);
+            exl3::project(st.stream, fc_hidden, T * HC, H, H, normed_hidden,
+                          in_view.fc_hidden_out, st.exl_scratch, false);
+            exl3::project(st.stream, fc_embedding, T, H, H, normed_emb,
+                          in_view.fc_emb_out, st.exl_scratch, false);
+            mtp_combine_streams_kernel<<<(total_stream_elems + 255) / 256, 256, 0, st.stream>>>(
+                in_view.fc_hidden_out, in_view.fc_emb_out, streams, T, HC, H);
+            check_cuda(cudaGetLastError(), "mtp_combine_streams_kernel");
+        }
 
         // Fast KV-only path when neither hidden export nor sampling is requested (prefill priming / post-verify refill).
         if (!out_hidden_dev && sample_count <= 0) {
