@@ -3334,9 +3334,7 @@ struct Engine {
 
     struct MtpInputView {
         fp16* fc_hidden_out = nullptr; // [T_pad, HC_H]
-        fp16* normed_hidden = nullptr; // [T_pad, HC_H] (dead after fc_hidden)
-        fp16* normed_emb = nullptr;    // [T_pad, H] (reuses normed_hidden)
-        fp16* fc_emb_out = nullptr;    // [T_pad, H] (reuses normed_hidden)
+        fp16* fc_emb_out = nullptr;    // [T_pad, H]
         size_t bytes = 0;
     };
 
@@ -3347,12 +3345,8 @@ struct Engine {
         ScratchArena a{static_cast<uint8_t*>(base), 0};
         MtpInputView v;
         v.fc_hidden_out = a.alloc<fp16>(T_pad * HC_H);
-        ScratchArena a_hid = a;
-        v.normed_hidden = a_hid.alloc<fp16>(T_pad * HC_H);
-        ScratchArena a_emb = a;
-        v.normed_emb = a_emb.alloc<fp16>(T_pad * H);
-        v.fc_emb_out = a_emb.alloc<fp16>(T_pad * H);
-        v.bytes = std::max(a_hid.bytes(), a_emb.bytes());
+        v.fc_emb_out = a.alloc<fp16>(T_pad * H);
+        v.bytes = a.bytes();
         return v;
     }
 

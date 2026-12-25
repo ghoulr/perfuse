@@ -10,106 +10,76 @@ using fp16 = __half;
 // Qwen4 Single-Layer MTP Input / Export Kernels
 // ============================================================================
 
-// Full-width (HC * H) zero-init RMSNorm (+1 weight) over the pre-collapse stream stack.
-// hidden_src[t] selects the input row for token t:
-//   -1       : all zeros (used for pos == 0 where no prior target hidden exists)
-//   >= 0     : target_hidden[hidden_src[t]]
-//   <= -2    : carry_hidden[-(hidden_src[t] + 2)]
-// If hidden_src is null, reads direct_hidden[t] directly.
-__global__ void mtp_norm_hidden_kernel(
-    const fp16* __restrict__ target_hidden,
-    const fp16* __restrict__ carry_hidden,
-    const fp16* __restrict__ direct_hidden,
-    const int32_t* __restrict__ hidden_src,
-    const fp16* __restrict__ norm_w, // [flat_dim]
-    fp16* __restrict__ out,          // [T, flat_dim]
-    int flat_dim,
-    float eps
+// Preserve the original 256-thread FP32 reduction order for every input shape.
+template<int Width = 0>
+__device__ __forceinline__ void mtp_rms_norm(
+    const fp16* src, const fp16* w, fp16* dst, int size, float eps
 ) {
-    int t = blockIdx.x;
-    const fp16* src = nullptr;
-    if (!hidden_src) {
-        src = direct_hidden + static_cast<size_t>(t) * flat_dim;
-    } else {
-        int code = hidden_src[t];
-        if (code == -1) {
-            fp16* dst = out + static_cast<size_t>(t) * flat_dim;
-            fp16 zero = __float2half(0.0f);
-            for (int i = threadIdx.x; i < flat_dim; i += blockDim.x) dst[i] = zero;
-            return;
-        } else if (code >= 0) {
-            src = target_hidden + static_cast<size_t>(code) * flat_dim;
-        } else {
-            int slot = -(code + 2);
-            src = carry_hidden + static_cast<size_t>(slot) * flat_dim;
-        }
-    }
-
+    static_assert(Width % 256 == 0);
+    const int tid = threadIdx.x;
+    const int dim = Width ? Width : size;
+    // Fixed widths give every thread the same trip count. The fallback may have a tail.
+    const int count = Width ? Width : size - tid;
     float sq = 0.0f;
-    for (int i = threadIdx.x; i < flat_dim; i += blockDim.x) {
-        float v = __half2float(src[i]);
-        sq += v * v;
+    for (int d = 0; d < count; d += 256) {
+        int i = tid + d;
+        float x = __half2float(src[i]);
+        sq += x * x;
     }
     sq = warp_reduce_sum(sq);
     __shared__ float sums[8];
-    int lane = threadIdx.x & 31;
-    int wid = threadIdx.x >> 5;
-    if (lane == 0) sums[wid] = sq;
+    int lane = tid & 31;
+    if (lane == 0) sums[tid >> 5] = sq;
     __syncthreads();
-    __shared__ float inv_rms;
-    if (wid == 0) {
-        float tot = warp_reduce_sum(lane < 8 ? sums[lane] : 0.0f);
-        if (lane == 0) inv_rms = rsqrtf(tot / static_cast<float>(flat_dim) + eps);
-    }
-    __syncthreads();
-
-    float inv = inv_rms;
-    fp16* dst = out + static_cast<size_t>(t) * flat_dim;
-    for (int i = threadIdx.x; i < flat_dim; i += blockDim.x) {
-        float y = __half2float(src[i]) * inv * (1.0f + __half2float(norm_w[i]));
-        dst[i] = __float2half(y);
+    float total = warp_reduce_sum(lane < 8 ? sums[lane] : 0.0f);
+    float inv = rsqrtf(total / static_cast<float>(dim) + eps);
+    for (int d = 0; d < count; d += 256) {
+        int i = tid + d;
+        dst[i] = __float2half(__half2float(src[i]) * inv * (1.0f + __half2float(w[i])));
     }
 }
 
-// Token embedding lookup (supporting negative ~slot GPU token relay) + zero-init RMSNorm (+1 weight).
-__global__ void mtp_embed_norm_kernel(
+// One pair of independent blocks per token. The embedding can use GPU token relay.
+// Hidden rows: -1 for zero, nonnegative for a target row, <= -2 for a carry slot.
+__global__ void mtp_norm_inputs_kernel(
+    const fp16* __restrict__ target,
+    const fp16* __restrict__ carry,
+    const fp16* __restrict__ direct,
+    const int32_t* __restrict__ hidden_src,
     const fp16* __restrict__ embed_table,
-    const uint32_t* __restrict__ token_ids,
+    const uint32_t* __restrict__ tokens,
     const uint32_t* __restrict__ prev_tokens,
-    const fp16* __restrict__ norm_w, // [H]
-    fp16* __restrict__ out,          // [T, H]
-    int H,
-    float eps
+    const fp16* __restrict__ hidden_w,
+    const fp16* __restrict__ embed_w,
+    fp16* __restrict__ out_hidden,
+    fp16* __restrict__ out_emb,
+    int flat_dim, int H, float eps
 ) {
-    int t = blockIdx.x;
-    int32_t id = static_cast<int32_t>(token_ids[t]);
-    uint32_t tid = id < 0 ? prev_tokens[~id] : static_cast<uint32_t>(id);
-    const fp16* src = embed_table + static_cast<size_t>(tid) * H;
-
-    float sq = 0.0f;
-    for (int d = threadIdx.x; d < H; d += blockDim.x) {
-        float v = __half2float(src[d]);
-        sq += v * v;
+    const int t = blockIdx.x >> 1;
+    const bool emb = blockIdx.x & 1;
+    const fp16* src;
+    if (emb) {
+        int32_t id = static_cast<int32_t>(tokens[t]);
+        uint32_t token = id < 0 ? prev_tokens[~id] : static_cast<uint32_t>(id);
+        src = embed_table + static_cast<size_t>(token) * H;
+    } else if (!hidden_src) {
+        src = direct + static_cast<size_t>(t) * flat_dim;
+    } else {
+        int code = hidden_src[t];
+        if (code == -1) {
+            fp16* dst = out_hidden + static_cast<size_t>(t) * flat_dim;
+            for (int i = threadIdx.x; i < flat_dim; i += blockDim.x) dst[i] = __float2half(0.0f);
+            return;
+        }
+        src = code >= 0 ? target + static_cast<size_t>(code) * flat_dim
+                        : carry + static_cast<size_t>(-(code + 2)) * flat_dim;
     }
-    sq = warp_reduce_sum(sq);
-    __shared__ float sums[8];
-    int lane = threadIdx.x & 31;
-    int wid = threadIdx.x >> 5;
-    if (lane == 0) sums[wid] = sq;
-    __syncthreads();
-    __shared__ float inv_rms;
-    if (wid == 0) {
-        float tot = warp_reduce_sum(lane < 8 ? sums[lane] : 0.0f);
-        if (lane == 0) inv_rms = rsqrtf(tot / static_cast<float>(H) + eps);
-    }
-    __syncthreads();
-
-    float inv = inv_rms;
-    fp16* dst = out + static_cast<size_t>(t) * H;
-    for (int d = threadIdx.x; d < H; d += blockDim.x) {
-        float y = __half2float(src[d]) * inv * (1.0f + __half2float(norm_w[d]));
-        dst[d] = __float2half(y);
-    }
+    const int dim = emb ? H : flat_dim;
+    fp16* dst = (emb ? out_emb : out_hidden) + static_cast<size_t>(t) * dim;
+    const fp16* w = emb ? embed_w : hidden_w;
+    if (dim == 8192) mtp_rms_norm<8192>(src, w, dst, dim, eps);
+    else if (dim == 2048) mtp_rms_norm<2048>(src, w, dst, dim, eps);
+    else mtp_rms_norm(src, w, dst, dim, eps);
 }
 
 // Stream-tap combine: streams[t, h, d] = float(fc_hidden[t, h, d]) + float(fc_emb[t, d]).
@@ -409,21 +379,20 @@ struct Engine {
         float* streams = q4.streams_buf.as<float>();
         const auto in_view = q4.mtp_input_view(static_cast<size_t>(T), q4.stage_scratch.ptr);
 
-        // 1. MTP input layer: full-width norm(hidden) -> per-stream fc_hidden, norm(embed) -> fc_embedding
-        mtp_norm_hidden_kernel<<<T, 256, 0, st.stream>>>(
+        // Both normalized FP16 inputs fit in the idle FP32 stream stack (HC >= 1).
+        // The projections finish reading them before the combine overwrites the stack.
+        fp16* normed_hidden = q4.streams_buf.as<fp16>();
+        fp16* normed_emb = normed_hidden + static_cast<size_t>(T) * HC_H;
+        mtp_norm_inputs_kernel<<<2u * T, 256, 0, st.stream>>>(
             q4.mtp_target_hidden.as<fp16>(), carry_hidden.as<fp16>(), direct_hidden_dev,
-            hidden_src_dev, pre_fc_norm_hidden.as<fp16>(), in_view.normed_hidden, HC_H, eps);
-        check_cuda(cudaGetLastError(), "mtp_norm_hidden_kernel");
+            hidden_src_dev, st.embed_tokens.template as<fp16>(), meta.tokens, prev_tokens_dev,
+            pre_fc_norm_hidden.as<fp16>(), pre_fc_norm_embedding.as<fp16>(),
+            normed_hidden, normed_emb, HC_H, H, eps);
+        check_cuda(cudaGetLastError(), "mtp_norm_inputs_kernel");
 
-        exl3::project(st.stream, fc_hidden, T * HC, H, H, in_view.normed_hidden,
+        exl3::project(st.stream, fc_hidden, T * HC, H, H, normed_hidden,
                       in_view.fc_hidden_out, st.exl_scratch, false);
-
-        mtp_embed_norm_kernel<<<T, 256, 0, st.stream>>>(
-            st.embed_tokens.template as<fp16>(), meta.tokens, prev_tokens_dev,
-            pre_fc_norm_embedding.as<fp16>(), in_view.normed_emb, H, eps);
-        check_cuda(cudaGetLastError(), "mtp_embed_norm_kernel");
-
-        exl3::project(st.stream, fc_embedding, T, H, H, in_view.normed_emb,
+        exl3::project(st.stream, fc_embedding, T, H, H, normed_emb,
                       in_view.fc_emb_out, st.exl_scratch, false);
 
         size_t total_stream_elems = static_cast<size_t>(T) * HC_H;
