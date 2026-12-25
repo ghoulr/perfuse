@@ -3969,15 +3969,28 @@ struct Engine {
                 1.0f / static_cast<float>(HC)
             ), "hc_prefill::launch_silu_div_vec8");
 
-            // up: [rows, RANK] @ [HC_H, RANK]^T -> [rows, HC_H] (reuses hcv.work)
-            st.run_cublas_gemm(rows, HC_H, RANK,
-                               reinterpret_cast<const __nv_bfloat16*>(hcv.tmp), hc.up.as<__nv_bfloat16>(),
-                               reinterpret_cast<__nv_bfloat16*>(hcv.work), false);
+            bool use_fused_up = false;
+            if (hc_prefill::fused_up_collapse_geom_ok(
+                    rows, HC, H, RANK, hc.hc_norm.ptr, hc.up.ptr)) {
+                check_cuda(hc_prefill::check_fused_up_collapse_supported(use_fused_up),
+                           "hc_prefill::check_fused_up_collapse_supported");
+            }
+            if (use_fused_up) {
+                check_cuda(hc_prefill::launch_fused_up_collapse(
+                    st.stream, hcv.tmp, hc.up.as<fp16>(), in_streams,
+                    hc_inv_rms.as<float>(), hc.hc_norm.as<fp16>(), out_mixed, rows
+                ), "hc_prefill::launch_fused_up_collapse");
+            } else {
+                // up: [rows, RANK] @ [HC_H, RANK]^T -> [rows, HC_H] (reuses hcv.work)
+                st.run_cublas_gemm(rows, HC_H, RANK,
+                                   reinterpret_cast<const __nv_bfloat16*>(hcv.tmp), hc.up.as<__nv_bfloat16>(),
+                                   reinterpret_cast<__nv_bfloat16*>(hcv.work), false);
 
-            check_cuda(hc_prefill::launch_collapse_from_streams(
-                st.stream, in_streams, hc_inv_rms.as<float>(),
-                hc.hc_norm.as<fp16>(), hcv.work, out_mixed, rows
-            ), "hc_prefill::launch_collapse_from_streams");
+                check_cuda(hc_prefill::launch_collapse_from_streams(
+                    st.stream, in_streams, hc_inv_rms.as<float>(),
+                    hc.hc_norm.as<fp16>(), hcv.work, out_mixed, rows
+                ), "hc_prefill::launch_collapse_from_streams");
+            }
             return;
         }
 
