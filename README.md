@@ -31,6 +31,28 @@ build/perfuse-server --model "$MODEL" --port 8000
 
 运行 `build/perfuse-server --help` 或 `build/perfuse-cli --help` 可直接查看启动参数和默认值。服务启动时会打印实际可用的单请求上下文上限、分块、队列上限和前缀复用设置。
 
+### 24 GiB 单卡同时运行 35B 和语音
+
+日常聊天可从 24GB 版的 32K 配置开始。将 `MODEL` 和 `ASR_MODEL` 分别设为 EXL3 快照目录和 Cohere Q5_K 的 GGUF 文件。加载 JPEG 编码器需要启用 nvJPEG。
+
+```sh
+build/perfuse-server --model "$MODEL" --mode solo --port 8000 \
+  --asr-model "$ASR_MODEL" --vision --draft-model mtp --temperature 0 \
+  --kv-cache-dtype int4 --max-seq-len 32768 --max-batched-tokens 2048 \
+  --offload-mib 1728 --record-draft-stats
+```
+
+下表列出与这条命令配套的四组启动参数。均保留原始 3840×2160 JPEG 网格。长对话优先考虑 3.0 bpw 版，替换 `MODEL` 时要同时切换对应的卸载量。3.0 bpw 版的主干专家精度更低，选用前可参考[回答质量抽样](benchmarks/README.md#35b-两份权重的抽样检查)。
+
+| 权重 | `--max-seq-len` | `--offload-mib` | GPU 之外的权重（不含 Engram） |
+| --- | ---: | ---: | --- |
+| 24GB 版 | 32768 | 1728 | 输入词嵌入、27 层视觉投影 |
+| 3.0 bpw | 32768 | 0 | 无 |
+| 3.0 bpw | 262144 | 970 | 输入词嵌入 |
+| 24GB 版 | 262144 | 4352 | 输入词嵌入、视觉投影和部分 MoE 专家 |
+
+实测使用一张 RTX 4090，在启动服务前将桌面等已有占用补至约 2,305 MiB。这个方法只模拟显存占用。各组实测见[双模型同驻](benchmarks/README.md#双模型同驻)。桌面渲染负载、并发图片数量和实际峰值会影响余量。启动时检查 `free_mib`，再用自己的长输入和大图核对峰值。若显存吃紧，可先限制图片分辨率或缩短上下文，再考虑移走更多专家。卸载需要相应的页锁定主机内存。
+
 ### 调度模式
 
 默认的 `--mode solo` 优先推进第一条请求，第二条可同时运行，后续请求依次排队。指定 `--max-num-seqs 1` 可限制为单路。若希望同时处理更多请求，使用 `--mode parallel`，默认最多 16 路连续批处理，可通过 `--max-num-seqs` 调整。两种模式都用 `--max-queue` 限制在途请求总数，默认 64，超过上限返回 HTTP 429。
@@ -58,6 +80,20 @@ build/perfuse-server --model "$MODEL" --mode solo --draft-model mtp --port 8000
 | `--mtp-vocab-blocks` | 兼容的 6-bit mul1 输出层在首轮后动态挑选 192 个词表块，每块 128 个 token | 这两份 35B 权重可选 1～1,939，设为 0 始终使用完整词表 |
 
 主模型始终对完整词表做贪心验收。若要单测 MTP 层本身，可指定 `--ngram-size 0 --mtp-vocab-blocks 0`。显式开启历史匹配需要用 CUDA Toolkit 12.8 或更新版本构建。
+
+### 生成参数
+
+服务和 CLI 都可在启动时设置以下参数。服务端按字段读取请求，省略或传 `null` 时沿用启动值。聊天或续写请求同时传入 `max_completion_tokens` 和 `max_tokens` 时，优先采用前者。参数值仍受上下文和 KV 容量限制。
+
+| 启动参数 | HTTP 字段 | 默认值与含义 |
+| --- | --- | --- |
+| `--temperature` | `temperature` | 服务为 1，CLI 为 0。取值 0～2，0 使用贪心解码 |
+| `--top-p` | `top_p` | 默认 1，须大于 0 且不超过 1 |
+| `--top-k` | `top_k` | 默认 0，即不限制候选数量 |
+| `--seed` | `seed` | 默认 0，随机初始化。需要复现时显式指定非零种子 |
+| `--max-tokens` | `max_tokens`、`max_completion_tokens` | 聊天默认 512，续写 256，CLI 128 |
+
+双模型示例将服务温度设为 0，符合条件的单路请求会使用 MTP。转写后润色若需要采样，可单独在聊天请求中传 `"temperature": 0.1, "top_p": 0.9`。该请求走普通采样，其他请求仍继承启动值。
 
 ### 多轮对话
 
@@ -102,7 +138,9 @@ build/perfuse-server --model "$MODEL" --mode solo --kv-cache-dtype int4 \
 2. 启用视觉且目标更高时，先将末尾若干个视觉层的大投影权重放在主机。仅在编码图片时，通过媒体流分次上传到复用的暂存区。以这份模型为例，目标 `1728` 会卸载 27 层，计入约 9.5 MiB 暂存区后共节省约 1,745 MiB。代价是每张图多传约 784 MiB。
 3. 未启用视觉或上述两步仍不够时，按完整 MoE 专家卸载压缩权重。此时 Blood 才扫描分片头部和主干路由权重。每层优先卸载路由权重行的绝对值之和（L1 范数）较小的专家，各层轮流分配。这个值只能估计专家的访问频率。分配在加载时确定，命中已卸载专家时仍有 PCIe 开销。
 
-CLI 和服务端在模型加载完成后将 CUDA 报告的整卡可用显存 `free_mib` 和总显存 `total_mib` 写到标准错误。驱动预留会使这里的总量小于 `nvidia-smi` 显示的物理容量。启用卸载时，日志还会列出输入词嵌入、视觉层和专家的卸载量。看 `experts` 就能确认有多少个主模型专家放在主机上。`saved_mib` 按实际卸载的权重字节数扣除视觉暂存区后计算，各项分别向下取整到 MiB。加载后的剩余显存还要留给预填、CUDA Graph、图片处理和其他应用，运行时可能继续下降。
+对于 24GB 版 256K、卸载 4,352 MiB 的配置，长预填会将一层的主机专家权重连续上传到 GPU，在当前层计算时预取下一层。只有当最大批量可达 1,024 个 token、卸载量足够覆盖各层且能满足净节省目标时，才分配双缓冲区。短批次、逐 token 解码和草稿验证直接按需读取页锁定权重。将 `--max-batched-tokens` 设为 512 可避免专家暂存开销，长文首次预填会更慢。
+
+CLI 和服务端在模型加载完成后将 CUDA 报告的整卡可用显存 `free_mib` 和总显存 `total_mib` 写到标准错误。驱动预留会使这里的总量小于 `nvidia-smi` 显示的物理容量。启用卸载时，日志还会列出输入词嵌入、视觉层和专家的卸载量。看 `experts` 就能确认有多少个主模型专家放在主机上。`staging_mib` 包含视觉暂存区、专家双缓冲区和附加的专家指针表。`saved_mib` 按实际卸载的权重字节数扣除上述暂存开销后计算，各项分别向下取整到 MiB。加载后的剩余显存还要留给预填、CUDA Graph、图片处理和其他应用，运行时可能继续下降。
 
 ### JPEG 输入
 
@@ -150,7 +188,7 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
 
 `--asr-model` 指向本地 Cohere Transcribe 2.0 Q5_K 的 GGUF 文件。同一进程用原生 CUDA 执行音频特征提取、48 层编码器和 8 层解码器。启动时加载并验证两个模型，任一加载失败就退出。省略该参数时仅提供语言模型。
 
-以下配置给 24 GiB 显卡上的两个模型预留工作空间。请先将 `ASR_MODEL` 指向 `cohere-transcribe-2-q5_k.gguf`，将 `WAV_FILE` 指向本地测试语音。
+可复用[上面的双模型服务](#24-gib-单卡同时运行-35b-和语音)，也可单独使用下面的 2K 配置。将 `ASR_MODEL` 指向 `cohere-transcribe-2-q5_k.gguf`，将 `WAV_FILE` 指向本地测试语音。
 
 ```sh
 build/perfuse-server --model "$MODEL" --port 8000 --asr-model "$ASR_MODEL" \
