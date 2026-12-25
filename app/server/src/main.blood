@@ -18,7 +18,7 @@ priv const HELP: str = r#"Usage: perfuse-server --model DIR [options]
   --image-dir DIR            Allow JPEG filenames from DIR
   --asr-model FILE           Serve Cohere Transcribe 2 Q5_K GGUF in the same process
   --fp8                      Enable online FP8 on supported dense models
-  --int8-prefill             Use approximate INT8 for large Qwen4 EXL3 attention projections
+  --int8-prefill             Use approximate INT8 projections and FP16 residuals in Qwen4 EXL3 prefill
   --draft-model mtp|ngram|DIR  Qwen4 MTP, n-gram or EAGLE3 directory
 
 Default request parameters (overridden per field by client requests)

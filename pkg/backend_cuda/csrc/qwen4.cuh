@@ -4310,7 +4310,7 @@ struct Engine {
     template <typename State>
     void run_hc_mix_impl(State& st, const GatedResidualWeights& hc, float* mut_streams,
                          const float* in_streams, int rows, fp16* out_mixed, float* out_post,
-                         const float* prev_y) {
+                         const float* prev_y, hc_prefill::ResidualLayout layout = {}) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
         const int HC_H = HC * H;
@@ -4388,7 +4388,7 @@ struct Engine {
                 st.stream, do_apply, do_inject,
                 mut_streams, in_streams, prev_y,
                 hc.hc_norm.as<fp16>(), do_inject ? hc.inject.as<fp16>() : nullptr,
-                hc_inv_rms.as<float>(), hcv.work, out_post, rows, eps
+                hc_inv_rms.as<float>(), hcv.work, out_post, rows, eps, layout
             ), "hc_prefill::launch_apply_norm_inject");
 
             // down: [rows, HC_H] @ [RANK, HC_H]^T -> [rows, RANK]
@@ -4404,7 +4404,8 @@ struct Engine {
                 hc.hc_norm.ptr && hc.up.ptr && hc_prefill::is_aligned16(hc.up.ptr)) {
                 check_cuda(hc_prefill::launch_fused_up_collapse(
                     st.stream, hcv.tmp, hc.up.as<fp16>(), in_streams,
-                    hc_inv_rms.as<float>(), hc.hc_norm.as<fp16>(), out_mixed, rows
+                    hc_inv_rms.as<float>(), hc.hc_norm.as<fp16>(), out_mixed, rows,
+                    layout.write_half ? hcv.work : nullptr
                 ), "hc_prefill::launch_fused_up_collapse");
             } else {
                 // up: [rows, RANK] @ [HC_H, RANK]^T -> [rows, HC_H] (reuses hcv.work)
@@ -4468,8 +4469,9 @@ struct Engine {
 
     template <typename State>
     void run_hc_apply_and_mix(State& st, const GatedResidualWeights& hc, float* streams,
-                              const float* prev_y, int rows, fp16* out_mixed, float* post) {
-        run_hc_mix_impl(st, hc, streams, streams, rows, out_mixed, post, prev_y);
+                              const float* prev_y, int rows, fp16* out_mixed, float* post,
+                              hc_prefill::ResidualLayout layout) {
+        run_hc_mix_impl(st, hc, streams, streams, rows, out_mixed, post, prev_y, layout);
     }
 
     void run_gr_apply(cudaStream_t stream, float* streams, const float* y, const float* post,
@@ -4697,7 +4699,8 @@ struct Engine {
         const QsaRopePos* qsa_pos_ptr = nullptr,
         bool apply_prev = false,
         bool defer_apply = false,
-        bool int8 = false
+        bool int8 = false,
+        bool compact = false
     ) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int NH = static_cast<int>(model_cfg.num_attention_heads);
@@ -4708,7 +4711,7 @@ struct Engine {
 
         if (apply_prev) {
             run_hc_apply_and_mix(st, ly.attn_hc, streams, sublayer_out.as<float>(), T,
-                                 sublayer_in.as<fp16>(), hc_post.as<float>());
+                                 sublayer_in.as<fp16>(), hc_post.as<float>(), {compact, compact});
         } else {
             run_hc_mix(st, ly.attn_hc, streams, T, sublayer_in.as<fp16>(), hc_post.as<float>());
         }
@@ -5008,7 +5011,7 @@ struct Engine {
     template <typename State>
     void run_moe_sublayer(State& st, const Qwen4Layer& ly, float* streams, int T,
                           bool apply_prev = false, bool defer_apply = false, bool verify = false,
-                          cudaEvent_t prefetched = nullptr) {
+                          cudaEvent_t prefetched = nullptr, hc_prefill::ResidualLayout layout = {}) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
         const int MOE_I = static_cast<int>(cfg.moe_intermediate_size);
@@ -5018,7 +5021,7 @@ struct Engine {
 
         if (apply_prev) {
             run_hc_apply_and_mix(st, ly.mlp_hc, streams, sublayer_out.as<float>(), T,
-                                 sublayer_in.as<fp16>(), hc_post.as<float>());
+                                 sublayer_in.as<fp16>(), hc_post.as<float>(), layout);
         } else {
             run_hc_mix(st, ly.mlp_hc, streams, T, sublayer_in.as<fp16>(), hc_post.as<float>());
         }
@@ -5117,6 +5120,7 @@ struct Engine {
             T, HC_FAST_MAX_ROWS, HC, H, static_cast<int>(cfg.hc_lowrank),
             streams_buf.as<float>(), nullptr, hcv_check.work,
             sublayer_in.as<fp16>(), hcv_check.tmp);
+        const bool compact = int8 && fuse_hc_apply && hc_fused_up_ok && T >= hc_prefill::FUSED_UP_MIN_ROWS;
         bool pending_apply = false;
         const auto* offload = !capture && !verify && T >= OffloadPool::PREFETCH_ROWS &&
             st.qwen4_offload && !st.qwen4_offload->layers.empty() ? st.qwen4_offload.get() : nullptr;
@@ -5181,12 +5185,11 @@ struct Engine {
                     streams_buf.as<float>(), meta, seq_slots_dev, T, num_seqs, max_blocks_stride, use_qsa_sparse, max_q_len,
                     verify ? AttentionPass::Verify : AttentionPass::Target,
                     media ? media->grid : nullptr, qsa_pos_cache.as<QsaRopePos>(),
-                    pending_apply, fuse_hc_apply, int8);
-                pending_apply = fuse_hc_apply;
+                    pending_apply, fuse_hc_apply, int8, compact);
             } else {
                 if (pending_apply) {
                     run_hc_apply_and_mix(st, ly.attn_hc, streams_buf.as<float>(), sublayer_out.as<float>(),
-                                         T, sublayer_in.as<fp16>(), hc_post.as<float>());
+                                         T, sublayer_in.as<fp16>(), hc_post.as<float>(), {compact, compact});
                 } else {
                     run_hc_mix(st, ly.attn_hc, streams_buf.as<float>(), T, sublayer_in.as<fp16>(), hc_post.as<float>());
                 }
@@ -5264,15 +5267,17 @@ struct Engine {
 
                 project_attention_output(st, ly.gdn_out, gdn.normed_out, streams_buf.as<float>(),
                                          T, v_dim, fuse_hc_apply, int8);
-                pending_apply = fuse_hc_apply;
             }
 
             // --- MoE MLP sublayer ---
             const bool defer_mlp_apply = fuse_hc_apply &&
                 (l + 1 < model_cfg.num_hidden_layers) &&
                 !(has_ple && static_cast<int32_t>(l + 1) == cfg.ple_layer_idx);
-            run_moe_sublayer(st, ly, streams_buf.as<float>(), T, pending_apply, defer_mlp_apply,
-                             verify != nullptr, offload ? offload->ready[l % 2] : nullptr);
+            // Only the deferred residual between layers may stay compact. PLE,
+            // the final mixer and MTP export always consume FP32 streams.
+            run_moe_sublayer(st, ly, streams_buf.as<float>(), T, fuse_hc_apply, defer_mlp_apply,
+                             verify != nullptr, offload ? offload->ready[l % 2] : nullptr,
+                             {compact && pending_apply, compact && defer_mlp_apply});
             pending_apply = defer_mlp_apply;
         }
 

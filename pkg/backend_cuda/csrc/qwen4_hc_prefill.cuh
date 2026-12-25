@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "qwen4_mma.cuh"
 
@@ -136,12 +137,19 @@ inline bool can_use(
            is_aligned16(tmp);
 }
 
+// A compact residual occupies the first half of each FP32 row. One block owns
+// the whole row, including transitions at PLE and the end of the decoder.
+struct ResidualLayout {
+    bool read_half = false;
+    bool write_half = false;
+};
+
 // Fused residual apply (optional) + grouped RMSNorm + post-injection gate (optional)
 // for HC=4, H=2048. Preserves the exact 256-thread summation order and rounding of
 // gr_apply_vec4_kernel + gr_norm_kernel + gr_inject_kernel while reducing barriers
 // across all 4 streams (3 total vs 9), indexing rows in reverse to favor MRU prev_y
 // reuse and help keep pinned streams and normed_f16 warm in L2 for down GEMM and fused up.
-template<bool APPLY, bool INJECT>
+template<bool APPLY, bool INJECT, bool ReadHalf = false, bool WriteHalf = false>
 __global__ __launch_bounds__(256, 4)
 void gr_apply_norm_inject_hc4_h2048_kernel(
     float* __restrict__ mut_streams,       // [T, 4, 2048] (when APPLY)
@@ -179,8 +187,13 @@ void gr_apply_norm_inject_hc4_h2048_kernel(
         for (int h_in = 0; h_in < HC; ++h_in) {
             const float* sp = mut_streams + (static_cast<size_t>(t) * HC + h_in) * H;
             #pragma unroll
-            for (int k = 0; k < 8; ++k) v[h_in][k] = ld_l2hint_f32(sp + k * 256 + tid, s_hint);
+            for (int k = 0; k < 8; ++k) {
+                const int d = k * 256 + tid;
+                if constexpr (ReadHalf) v[h_in][k] = __half2float(reinterpret_cast<const fp16*>(sp)[d]);
+                else v[h_in][k] = ld_l2hint_f32(sp + d, s_hint);
+            }
         }
+        if constexpr (ReadHalf != WriteHalf) __syncthreads();
         #pragma unroll
         for (int h_in = 0; h_in < HC; ++h_in) {
             const float p = pa[h_in];
@@ -192,7 +205,8 @@ void gr_apply_norm_inject_hc4_h2048_kernel(
                 const float x = fmaf(p, yv[k], v[h_in][k]);
                 v[h_in][k] = x;
                 sq = __fmaf_rn(x, x, sq);
-                st_l2hint_f32(sp + d, x, s_hint);
+                if constexpr (WriteHalf) reinterpret_cast<fp16*>(sp)[d] = __float2half(x);
+                else st_l2hint_f32(sp + d, x, s_hint);
             }
             sq = warp_reduce_sum(sq);
             if (lane == 0) smem[h_in][wid] = sq;
@@ -382,11 +396,17 @@ inline cudaError_t launch_apply_norm_inject(
     fp16* normed_f16,
     float* post,
     int rows,
-    float eps
+    float eps,
+    ResidualLayout layout
 ) {
     if (rows <= 0) return cudaSuccess;
     if (do_apply && do_inject) {
-        gr_apply_norm_inject_hc4_h2048_kernel<true, true><<<rows, 256, 0, stream>>>(
+        auto kernel = layout.read_half
+            ? (layout.write_half ? gr_apply_norm_inject_hc4_h2048_kernel<true, true, true, true>
+                                 : gr_apply_norm_inject_hc4_h2048_kernel<true, true, true, false>)
+            : (layout.write_half ? gr_apply_norm_inject_hc4_h2048_kernel<true, true, false, true>
+                                 : gr_apply_norm_inject_hc4_h2048_kernel<true, true>);
+        kernel<<<rows, 256, 0, stream>>>(
             mut_streams, nullptr, prev_y, norm_w, inject_w, inv_rms_out, normed_f16, post, eps);
     } else if (do_apply && !do_inject) {
         gr_apply_norm_inject_hc4_h2048_kernel<true, false><<<rows, 256, 0, stream>>>(
@@ -431,17 +451,19 @@ __device__ __forceinline__ int swz32(int row, int chunk8) {
 // Eliminates the [rows, 8192] FP16 w_logits global round-trip while keeping FP32 MMA
 // accumulation, FP16 logit rounding, and per-stream collapse order aligned with the
 // SM 8.0+ cuBLASLt up + gr_collapse_from_streams path.
+template<typename T>
 __global__ __launch_bounds__(256, 2)
 void gr_fused_up_collapse_hc4_h2048_r256_kernel(
     const fp16* __restrict__ tmp_act,    // [rows, 256] (post-SiLU)
     const fp16* __restrict__ up_w,       // [4, 2048, 256]
-    const float* __restrict__ streams,   // [rows, 4, 2048]
+    const T* __restrict__ streams,       // FP32 residuals or already-normalized FP16
     const float* __restrict__ inv_rms,   // [rows, 4]
     const fp16* __restrict__ norm_w,     // [4, 2048]
     fp16* __restrict__ mixed,            // [rows, 2048]
     int rows
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr bool normalized = std::is_same_v<T, fp16>;
     constexpr int BM = FUSED_UP_BM;
     constexpr int BN = FUSED_UP_BN;
     constexpr int RANK = FUSED_UP_RANK;
@@ -548,11 +570,11 @@ void gr_fused_up_collapse_hc4_h2048_r256_kernel(
         }
 
         const fp16* nw_h = norm_w + static_cast<size_t>(h) * H;
-        float2 nf[4];
+        float2 nf[4] = {};
         #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
             const int col = d0 + wn * 32 + ni * 8 + tg * 2;
-            nf[ni] = __half22float2(__ldg(reinterpret_cast<const __half2*>(nw_h + col)));
+            if constexpr (!normalized) nf[ni] = __half22float2(__ldg(reinterpret_cast<const __half2*>(nw_h + col)));
         }
 
         #pragma unroll
@@ -561,14 +583,18 @@ void gr_fused_up_collapse_hc4_h2048_r256_kernel(
             for (int half_r = 0; half_r < 2; ++half_r) {
                 const int r = t0 + wm * 32 + mi * 16 + half_r * 8 + group;
                 if (r < rows) {
-                    const float inv = inv_rms[static_cast<size_t>(r) * HC + h];
+                    const float inv = normalized ? 1.f : inv_rms[static_cast<size_t>(r) * HC + h];
                     const uint64_t sh = (r < L2_PIN_ROWS) ? p_pin : p_first;
                     const size_t sb = (static_cast<size_t>(r) * HC + h) * H;
                     float2 xv[4];
                     #pragma unroll
                     for (int ni = 0; ni < 4; ++ni) {
                         const int col = d0 + wn * 32 + ni * 8 + tg * 2;
-                        xv[ni] = ld_l2hint_f2(reinterpret_cast<const float2*>(streams + sb + col), sh);
+                        if constexpr (normalized) {
+                            xv[ni] = __half22float2(*reinterpret_cast<const __half2*>(streams + sb + col));
+                        } else {
+                            xv[ni] = ld_l2hint_f2(reinterpret_cast<const float2*>(streams + sb + col), sh);
+                        }
                     }
                     const int slot = half_r * 2;
                     float g0[4], g1[4];
@@ -625,12 +651,16 @@ void gr_fused_up_collapse_hc4_h2048_r256_kernel(
 
 inline cudaError_t configure_fused_up_collapse(bool& supported) {
     cudaFuncAttributes attr{};
-    const auto err = cudaFuncGetAttributes(&attr, gr_fused_up_collapse_hc4_h2048_r256_kernel);
+    auto err = cudaFuncGetAttributes(&attr, gr_fused_up_collapse_hc4_h2048_r256_kernel<float>);
     if (err != cudaSuccess) return err;
     supported = (attr.ptxVersion ? attr.ptxVersion : attr.binaryVersion) >= 80;
     if (!supported) return cudaSuccess;
     // Allow two 48 KiB blocks on each SM.
-    return cudaFuncSetAttribute(gr_fused_up_collapse_hc4_h2048_r256_kernel,
+    err = cudaFuncSetAttribute(gr_fused_up_collapse_hc4_h2048_r256_kernel<float>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout,
+                               cudaSharedmemCarveoutMaxShared);
+    if (err != cudaSuccess) return err;
+    return cudaFuncSetAttribute(gr_fused_up_collapse_hc4_h2048_r256_kernel<fp16>,
                                 cudaFuncAttributePreferredSharedMemoryCarveout,
                                 cudaSharedmemCarveoutMaxShared);
 }
@@ -643,13 +673,19 @@ inline cudaError_t launch_fused_up_collapse(
     const float* inv_rms,
     const fp16* norm_w,
     fp16* mixed,
-    int rows
+    int rows,
+    const fp16* normalized
 ) {
     if (rows <= 0) return cudaSuccess;
     const unsigned m_tiles = (static_cast<unsigned>(rows) + FUSED_UP_BM - 1) / FUSED_UP_BM;
     const dim3 grid(m_tiles, H / FUSED_UP_BN);
-    gr_fused_up_collapse_hc4_h2048_r256_kernel<<<grid, 256, 0, stream>>>(
-        tmp_act, up_w, streams, inv_rms, norm_w, mixed, rows);
+    if (normalized) {
+        gr_fused_up_collapse_hc4_h2048_r256_kernel<<<grid, 256, 0, stream>>>(
+            tmp_act, up_w, normalized, inv_rms, norm_w, mixed, rows);
+    } else {
+        gr_fused_up_collapse_hc4_h2048_r256_kernel<<<grid, 256, 0, stream>>>(
+            tmp_act, up_w, streams, inv_rms, norm_w, mixed, rows);
+    }
     return cudaGetLastError();
 }
 
