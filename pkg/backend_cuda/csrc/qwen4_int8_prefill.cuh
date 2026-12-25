@@ -86,14 +86,21 @@ __global__ void rotate_input(const fp16* __restrict__ x, const fp16* __restrict_
     }
 }
 
-template<class T>
+template<class T, int Batch = 1>
 __global__ void finish(const int* __restrict__ sums, const float* __restrict__ scales,
-                       const fp16* __restrict__ svh, T* __restrict__ dst, int outputs) {
+                       const fp16* __restrict__ svh, T* __restrict__ dst, int outputs, int rows) {
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.y * 4 + (threadIdx.x >> 5);
     const int col = blockIdx.x * 128 + lane * 4;
-    const int off = row * outputs + col;
-    const int4 q = *reinterpret_cast<const int4*>(sums + off);
+    const size_t off = size_t(row) * outputs + col;
+    int4 q = __ldcs(reinterpret_cast<const int4*>(sums + off));
+    if constexpr (Batch == 2) {
+        const int4 q1 = __ldcs(reinterpret_cast<const int4*>(sums + size_t(rows) * outputs + off));
+        q.x += q1.x;
+        q.y += q1.y;
+        q.z += q1.z;
+        q.w += q1.w;
+    }
     const float s = scales[row];
     const auto w = *reinterpret_cast<const Pack<fp16>*>(svh + col);
     float v[4] = {q.x * s, q.y * s, q.z * s, q.w * s};
@@ -121,8 +128,16 @@ void project(State& st, const exl3::Matrix& w, int total, int inputs, const fp16
     auto* sums = st.exl_scratch.partial.template as<int>();
     constexpr int max_rows = 2048;
     static_assert(State::WORKSPACE_BYTES >= 8192 * 2048 + max_rows * sizeof(float));
-    const int cap = n == 8192 || st.exl_scratch.partial.bytes < max_rows * n * sizeof(int)
-        ? 1024 : max_rows;
+    if (total < 128) {
+        return exl3::project(st.stream, w, total, inputs, n, x, dst, st.exl_scratch, false);
+    }
+    const size_t by_partial = st.exl_scratch.partial.bytes / (size_t(n) * sizeof(int));
+    const size_t by_input = st.exl_scratch.input.bytes / size_t(inputs);
+    const int cap = static_cast<int>(std::min<size_t>({
+        size_t(n == 8192 ? 1024 : max_rows), by_partial, by_input})) & ~127;
+    if (cap < 128) {
+        throw std::runtime_error("INT8 prefill scratch buffer is smaller than one 128-row tile");
+    }
     expand_weights<<<dim3(inputs / 128, n / 16), 256, 0, st.stream>>>(
         w.trellis.as<uint32_t>(), weights, inputs, n);
     const auto rotate = inputs == 2048 ? rotate_input<2048> : rotate_input<4096>;
@@ -131,17 +146,23 @@ void project(State& st, const exl3::Matrix& w, int total, int inputs, const fp16
     while (total >= 128) {
         const int rows = std::min(total, cap) & ~127;
         rotate<<<rows, 256, 0, st.stream>>>(x, w.suh.as<fp16>(), acts, scales);
+        const size_t out_elems = size_t(rows) * n;
+        // Split K into two strided batches when output tiles sit just below the
+        // two-wave 256x128 threshold and both INT32 halves fit in scratch.
+        const int batch = out_elems >= (7ULL << 19) && out_elems <= (1ULL << 22) &&
+            st.exl_scratch.partial.bytes >= out_elems * 2 * sizeof(int) ? 2 : 1;
         const auto& plan = dense_plan(st.gemm_cache, st.lt_handle, 0, CUDA_R_8I,
-                                      {rows, n, inputs, false, GemmKey::Int8});
+                                      {rows, n, inputs, false, GemmKey::Int8, batch});
         const int one = 1, zero = 0;
         check_cublas(cublasLtMatmul(
             st.lt_handle, plan.op_desc, &one, weights, plan.a_desc, acts, plan.b_desc, &zero,
             sums, plan.c_desc, sums, plan.c_desc, &plan.algo, nullptr, 0, st.stream
         ), "Qwen4 INT8 prefill projection");
-        finish<<<dim3(n / 128, rows / 4), 128, 0, st.stream>>>(
-            sums, scales, w.svh.as<fp16>(), dst, n);
-        x += rows * inputs;
-        dst += rows * n;
+        const auto fin = batch == 2 ? finish<T, 2> : finish<T, 1>;
+        fin<<<dim3(n / 128, rows / 4), 128, 0, st.stream>>>(
+            sums, scales, w.svh.as<fp16>(), dst, n, rows);
+        x += size_t(rows) * inputs;
+        dst += size_t(rows) * n;
         total -= rows;
     }
     if (total) exl3::project(st.stream, w, total, inputs, n, x, dst, st.exl_scratch, false);

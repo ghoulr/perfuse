@@ -144,9 +144,10 @@ struct GemmKey {
     int k;
     int accum;
     enum Kind { Dense, Fp8, Bias, GeluBias, FloatOutput, Int8 } kind;
+    int batch = 1;
 
     bool operator==(const GemmKey& o) const {
-        return m == o.m && n == o.n && k == o.k && accum == o.accum && kind == o.kind;
+        return m == o.m && n == o.n && k == o.k && accum == o.accum && kind == o.kind && batch == o.batch;
     }
 };
 
@@ -157,6 +158,7 @@ struct GemmKeyHash {
         h = h * 1315423911ULL ^ static_cast<size_t>(k.k);
         h = h * 1315423911ULL ^ static_cast<size_t>(k.accum);
         h = h * 1315423911ULL ^ static_cast<size_t>(k.kind);
+        h = h * 1315423911ULL ^ static_cast<size_t>(k.batch);
         return h;
     }
 };
@@ -222,10 +224,28 @@ const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspa
         set(CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, dtype);
         set(CUBLASLT_MATMUL_DESC_BIAS_POINTER, bias);
     }
-    check_cublas(cublasLtMatrixLayoutCreate(&plan.a_desc, dtype, key.k, key.n, key.k), "LayoutA");
-    check_cublas(cublasLtMatrixLayoutCreate(&plan.b_desc, dtype, key.k, key.m, key.k), "LayoutB");
+    const int batch = int8 ? key.batch : 1;
+    if (int8 && (batch < 1 || (key.k % batch) != 0 || (batch > 1 && ((key.k / batch) & 15) != 0))) {
+        throw std::runtime_error("invalid INT8 GEMM K-batch split");
+    }
+    const int k_part = key.k / batch;
+    check_cublas(cublasLtMatrixLayoutCreate(&plan.a_desc, dtype, k_part, key.n, key.k), "LayoutA");
+    check_cublas(cublasLtMatrixLayoutCreate(&plan.b_desc, dtype, k_part, key.m, key.k), "LayoutB");
     const auto output_type = int8 ? CUDA_R_32I : key.kind == GemmKey::FloatOutput ? CUDA_R_32F : dtype;
     check_cublas(cublasLtMatrixLayoutCreate(&plan.c_desc, output_type, key.n, key.m, key.n), "LayoutC");
+    if (batch > 1) {
+        const int64_t k_stride = k_part;
+        const int64_t out_stride = int64_t(key.m) * key.n;
+        auto set_batch = [&](cublasLtMatrixLayout_t desc, int64_t stride) {
+            check_cublas(cublasLtMatrixLayoutSetAttribute(
+                desc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)), "LayoutBatchCount");
+            check_cublas(cublasLtMatrixLayoutSetAttribute(
+                desc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)), "LayoutBatchStride");
+        };
+        set_batch(plan.a_desc, k_stride);
+        set_batch(plan.b_desc, k_stride);
+        set_batch(plan.c_desc, out_stride);
+    }
 
     cublasLtMatmulPreference_t pref = nullptr;
     check_cublas(cublasLtMatmulPreferenceCreate(&pref), "PrefCreate");
