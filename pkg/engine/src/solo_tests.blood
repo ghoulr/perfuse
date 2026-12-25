@@ -66,6 +66,7 @@ test "solo enforces max 2 active, fifo 3rd queue/cancel, and clean 1->2->1 retur
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         // Even with max_num_seqs=16, Solo must never allow 3 concurrent active sequences.
         let cfg = EngineConfig { mode: .Solo, max_num_seqs: 16u32, max_num_batched_tokens: 8u32 }
 
@@ -163,6 +164,7 @@ priv fn run_long_secondary_prefill_case(mode: ScheduleMode) -> LongPrefillMetric
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode, max_num_seqs: 4u32, max_num_batched_tokens: 16u32 }
 
         let ch1 = std.sync.Channel.new<TokenEvent>(32u64)
@@ -256,6 +258,7 @@ priv fn run_single_token_budget_case(mode: ScheduleMode) -> (u32, Vec<u32>, Vec<
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode, max_num_seqs: 2u32, max_num_batched_tokens: 1u32 }
 
         let ch1 = std.sync.Channel.new<TokenEvent>(32u64)
@@ -309,6 +312,7 @@ test "solo admits waiting secondary during long primary prefill and respects max
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
 
         // Primary has a 48-token prompt (6+ chunks at budget 8); secondary has a short 2-token prompt.
@@ -375,6 +379,7 @@ test "solo promotes secondary and refills 3rd request promptly on primary early 
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
 
         // Part A: Primary hits early EOS (pos >= 6 -> 999 after 1 token from 6-token prompt).
@@ -466,6 +471,7 @@ test "solo preserves mixed sampling params across co-scheduled primary and secon
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
 
         let greedy = core.SamplingParams.greedy()
@@ -518,6 +524,7 @@ test "solo kv shortage preempts only secondary, preserves fifo ahead of 3rd, and
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
 
         let ch1 = std.sync.Channel.new<TokenEvent>(32u64)
@@ -583,6 +590,7 @@ test "solo kv headroom protects primary on both admission and secondary expansio
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
 
         let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
@@ -627,6 +635,7 @@ test "solo kv headroom protects primary on both admission and secondary expansio
         let running_b = Vec.new_linear<SeqState>()
         let pending_b: Option<core.StepTicket> = .None
         let solo_b = SoloState {}
+        defer solo_close(move solo_b, mut alloc_b, model_b)
         let cfg_b = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 16u32 }
 
         let ch3 = std.sync.Channel.new<TokenEvent>(16u64)
@@ -676,6 +685,7 @@ test "solo prefix caching with preemption reuses cached blocks and recovers 100%
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode: .Solo, prefix_caching: true, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
 
         // Warm shared prefix block [100, 101] with request 1.
@@ -746,6 +756,7 @@ test "solo media pending, backpressure, error, and cancel never block text sibli
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 4u32 }
 
         let ch_vl = std.sync.Channel.new<TokenEvent>(16u64)
@@ -830,6 +841,7 @@ test "solo secondary media becoming ready during long primary prefill or 1-token
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
 
         let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
@@ -928,6 +940,7 @@ test "solo error draining and run_engine_actor end-to-end recover all resources"
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 4u32 }
         let ch = std.sync.Channel.new<TokenEvent>(8u64)
         waiting.push_linear(make_seq(1u64, [1u32, 2u32], 4u32, core.SamplingParams.greedy(),
@@ -1085,6 +1098,7 @@ test "solo failed media poll terminates secondary without scheduling it into GPU
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
 
         let ch_p = std.sync.Channel.new<TokenEvent>(16u64)
@@ -1131,6 +1145,7 @@ test "solo failed media poll terminates secondary without scheduling it into GPU
         let out2: Vec<u32> = []
         let pending2: Option<core.StepTicket> = .None
         let solo2 = SoloState {}
+        defer solo_close(move solo2, mut alloc2, model2)
         let cfg2 = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
 
         let ch_p2 = std.sync.Channel.new<TokenEvent>(16u64)
@@ -1191,6 +1206,7 @@ priv fn check_blocked_waiter(blocks: u32, budget: u32) fails { core.EngineError 
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode: .Solo, max_num_batched_tokens: budget }
         let ch = std.sync.Channel.new<TokenEvent>(8u64)
         for id in 1u64..3u64 {
@@ -1512,6 +1528,8 @@ test "solo mtp runs variable-accept rounds, mid-round EOS, and max_seq_len trunc
             if waiting.is_empty() && running.is_empty() { break }
             let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
         }
+        assert solo.continuation.is_some() && alloc.num_free() == 14u64
+        solo_close(move solo, mut alloc, model)
         assert running.is_empty() && waiting.is_empty() && alloc.num_free() == 16u64
         assert std.sync.Shared.with_mutex(st, { s => !s.in_flight && s.mtp_rounds == 1u32 })
         let eos_toks: Vec<u32> = []
@@ -1552,6 +1570,7 @@ test "solo mtp runs variable-accept rounds, mid-round EOS, and max_seq_len trunc
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 16u32 }
 
         let ch = std.sync.Channel.new<TokenEvent>(16u64)
@@ -1586,6 +1605,7 @@ test "solo mtp respects budget, non-greedy, VLM guards, and trims unused specula
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
 
         // 1. Trailing speculative block trimming: prompt len 1 -> prefill uses 1 block (pos=1).
         // MTP round with drafts=3 allocates 3 blocks (1+3+1=5), accepts A=1 (num_computed=2 -> 1 block).
@@ -1678,6 +1698,7 @@ test "solo mtp pauses for 2nd request, handles preemption/recompute, and resumes
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
 
         let ch1 = std.sync.Channel.new<TokenEvent>(32u64)
@@ -1733,6 +1754,7 @@ test "solo mtp pauses for 2nd request, handles preemption/recompute, and resumes
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
 
         let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
@@ -1778,6 +1800,7 @@ test "solo mtp pauses for 2nd request, handles preemption/recompute, and resumes
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 2u32 }
 
         let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
@@ -1825,6 +1848,7 @@ test "solo mtp handles cancellation, submit/collect failures, and actor end-to-e
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
 
         // 1. Cancellation before an MTP round drops immediately without submitting MTP.
@@ -2029,6 +2053,7 @@ test "solo mtp cancellation arriving during collect_mtp_round delivers zero extr
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode: .Solo, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
 
         let ch = std.sync.Channel.new<TokenEvent>(16u64)
@@ -2064,6 +2089,7 @@ priv struct PrefixMockState {
     next_slot: u64 = 0u64
     mtp_pending: bool = false
     mtp_out: Vec<u32> = []
+    mtp_count: u32 = 2u32
     skip_save: bool = false
     fail_save: bool = false
     fail_restore: bool = false
@@ -2192,7 +2218,7 @@ priv layer PrefixSnapshotMockRunner(st: std.sync.Shared<std.sync.Mutex<PrefixMoc
             let cur_state = s.seq_state.lookup(seq_id) ?? 0u64
             let bs = s.block_size.to_u64()
             assert s.kv_slots[blocks[0].to_u64() * bs] != 0u32
-            let accept = std.num.min(2u32, drafts + 1u32)
+            let accept = std.num.min(s.mtp_count, drafts + 1u32)
             let out: Vec<u32> = []
             let tok = anchor
             for k in 0u32..accept {
@@ -2319,6 +2345,62 @@ priv fn run_seq_to_done(
     toks
 }
 
+test "solo continues the exact committed MTP turn or restores the aligned snapshot after an edit" {
+    let st = std.sync.Shared.new_mutex(PrefixMockState { mtp_count: 4u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { PrefixSnapshotMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(6u32, 4u32, 24u32, true)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(6u32, 4u32, false)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
+        let cfg = EngineConfig { mode: .Solo, max_num_batched_tokens: 8u32 }
+        let cold = cfg
+        cold.prefix_caching = false
+        let prompt = make_prompt(10u32, 18u32)
+        let ids = run_seq_to_done(model, mut alloc, cold, mut solo, mut waiting, mut running, mut batch, mut out, mut pending, 1u64, prompt, 5u32)
+        assert ids[0] != ids[1]
+        // Stop at the first verified output. Two later tokens are already in KV.
+        for trial in 0u64..4u64 {
+            let sid = trial * 3u64 + 2u64
+            let ch = std.sync.Channel.new<TokenEvent>(8u64)
+            model.meta.eos_token_ids = [ids[1]]
+            waiting.push_linear(make_seq(sid, prompt.clone(), 5u32, core.SamplingParams.greedy(),
+                std.sync.Shared.new_atomic<bool>(false), ch.sink()))
+            let caching = if trial == 3u64 { cold } else { cfg }
+            while !waiting.is_empty() || !running.is_empty() {
+                let _ = step_once(model, mut alloc, caching, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+            }
+            let (toks, fin) = collect_events(move ch)
+            assert fin == .Some(core.FinishReason.Stop) && toks == [ids[0]]
+            assert solo.continuation.is_some() == caching.prefix_caching
+            model.meta.eos_token_ids = [999u32]
+            let next = prompt.clone()
+            for i in 0u64..4u64 { next.push(ids[i]) }
+            if trial == 1u64 { next[21] += 1u32 }
+            if trial != 2u64 { next.push(55u32) }
+            let got = run_seq_to_done(model, mut alloc, caching, mut solo, mut waiting, mut running, mut batch, mut out, mut pending, sid + 1u64, next, 1u32)
+            if trial == 0u64 {
+                assert batch.positions == [22u32] && batch.seq_ids == [sid]
+            } else {
+                assert batch.seq_ids == [sid + 1u64] && batch.positions[0] == 16u32
+            }
+            assert alloc.num_free() == 6u64 && solo.continuation.is_none()
+            assert std.sync.Shared.with_mutex(st, { s => s.seq_len.is_empty() })
+            let reference = run_seq_to_done(model, mut alloc, cold, mut solo, mut waiting, mut running, mut batch, mut out, mut pending, sid + 2u64, next, 1u32)
+            assert got == reference
+        }
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+}
+
 test "solo qwen4 prefix snapshot hits, advances across turns, misses on tail edit, and matches no-prefix-caching" {
     let base_prompts: Vec<Vec<u32>> = [
         make_prompt(10u32, 18u32), // Turn 1: last full chunk = 16 (budget 8, bs 4)
@@ -2342,6 +2424,7 @@ test "solo qwen4 prefix snapshot hits, advances across turns, misses on tail edi
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode: .Solo, prefix_caching: false, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
         for i in 0u64..base_prompts.len() {
             base_outs.push(run_seq_to_done(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending, i + 1u64, base_prompts[i], 4u32))
@@ -2367,6 +2450,7 @@ test "solo qwen4 prefix snapshot hits, advances across turns, misses on tail edi
             let out: Vec<u32> = []
             let pending: Option<core.StepTicket> = .None
             let solo = SoloState {}
+            defer solo_close(move solo, mut alloc, model)
             let cfg = EngineConfig { mode: .Solo, prefix_caching: true, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
 
             // Short prompt (<= budget, no remaining token after chunk) does not save snapshot.
@@ -2417,6 +2501,7 @@ test "solo qwen4 prefix snapshot misses after page eviction and skips vision, du
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode: .Solo, prefix_caching: true, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
 
         let p1 = make_prompt(10u32, 18u32)
@@ -2447,6 +2532,7 @@ test "solo qwen4 prefix snapshot misses after page eviction and skips vision, du
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode: .Solo, prefix_caching: true, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
 
         let base_p = make_prompt(30u32, 18u32)
@@ -2556,6 +2642,7 @@ test "solo qwen4 prefix snapshot rejects promoted secondary, honors lcm alignmen
         let out: Vec<u32> = []
         let pending: Option<core.StepTicket> = .None
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let cfg = EngineConfig { mode: .Solo, prefix_caching: true, max_num_seqs: 2u32, max_num_batched_tokens: 8u32 }
 
         let ch_a = std.sync.Channel.new<TokenEvent>(16u64)

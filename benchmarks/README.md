@@ -103,6 +103,25 @@ Perfuse FP16 的总耗时比 IQ3 INT8 少 8.8%，逐题有 20 题更快。与 IQ
 
 #### 多轮前缀复用
 
+**连续追问**。Perfuse 去掉 `--no-prefix-caching`，Seppia 使用 `--cache-isolation global` 并省略 `--checkpoint-slots`，其他参数沿用前文。先用短问答预热，再按 64、160、319 分片顺序各进行一次四轮对话，重复三组。每格为第二到第四轮共 9 次追问的 **首字毫秒 / 全程毫秒** 中位数，不含首次读入。各配置 36 次回答均与预期完全一致。
+
+| 引擎与 KV | 6.3K 上下文 | 15.7K 上下文 | 31.2K 上下文 |
+| --- | ---: | ---: | ---: |
+| Perfuse · FP16 | 16.5 / 22.7 | 17.4 / 23.6 | 18.5 / 24.8 |
+| Perfuse · INT4 | 17.1 / 23.2 | 17.9 / 24.4 | 19.0 / 25.4 |
+| Seppia IQ3 · INT8 | 32.6 / 41.0 | 34.2 / 42.5 | 34.7 / 42.8 |
+| Seppia IQ4 · INT8 | 27.1 / 34.9 | 28.8 / 37.3 | 29.2 / 36.9 |
+
+此前仅使用分块快照的 Perfuse（`74e59e5`，FP16 KV）三档首字为 29.2、108.5、59.0 毫秒。以 15.7K 为例，原先从 14,336 处恢复，每次追问重算 1,390～1,449 个 token。直接续接后，三次分别补算 26、25、26 个 token。此处每次回答只有 3～4 个输出 token，长回答、历史编辑和首次预填应另测。
+
+复现时使用以下消息，每次最多生成 12 个 token。
+
+1. 系统消息为 `Telemetry review {n}. Answer with only the requested value. No extra explanation.`，其中 `{n}` 为组号 1～3。
+2. 首次用户消息先写一行 `Header: A=ORCHID, B=RIVER, C=SUNSET, D=NOVA.`，换行后接上面长输入模板的前缀和全部分片，去掉模板的 `suffix`。再换行写问题 `Return only the value of field A in the header. No extra text.`。
+3. 每次追加上一轮实际返回的助手正文和下一条用户问题。后续三问只将问题里的 A 依次改为 B、C、D。
+
+**重复与改尾**。以下为 `74e59e5` 的结果。
+
 Perfuse 恢复默认前缀缓存，Seppia 改用 `--cache-isolation global --checkpoint-slots 1`。先用短问答预热，再发一次长文 A。原样重发 3 次，随后交替发 B、A 各 3 次。B 只把问题末尾的 `highest p95_ms` 和 `highest queue_ms` 分别改为 `lowest p95_ms` 和 `lowest queue_ms`。均为 6,368 输入、192 输出。每格为 **首字毫秒 / 生成 token 每秒 / 全程毫秒**，取三次中位数。
 
 | 引擎与 KV | 重复 A | 改尾 B | 改回 A |

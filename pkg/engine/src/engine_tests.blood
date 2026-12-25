@@ -164,6 +164,7 @@ test "continuous batching with chunked prefill, preemption, and mid-batch cancel
         })
 
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let pending: Option<core.StepTicket> = .None
         let steps = 0u32
         while (!waiting.is_empty() || !running.is_empty() || pending.is_some()) && steps < 40u32 {
@@ -240,6 +241,7 @@ test "real preemption recomputes without duplicate tokens and preserves fifo" {
         })
 
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let pending: Option<core.StepTicket> = .None
         let steps = 0u32
         while (!waiting.is_empty() || !running.is_empty() || pending.is_some()) && steps < 20u32 {
@@ -279,6 +281,7 @@ test "failed collect drains the dependent ticket and releases the sequence befor
         let batch = core.StepBatch.new()
         let out: Vec<u32> = []
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let pending: Option<core.StepTicket> = .None
         let next_id = 1u64
         let ch = std.sync.Channel.new<TokenEvent>(8u64)
@@ -315,6 +318,7 @@ test "rejected lookahead does not erase a completed sibling" {
         let batch = core.StepBatch.new()
         let out: Vec<u32> = []
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let pending: Option<core.StepTicket> = .None
         let next_id = 1u64
         let good = std.sync.Channel.new<TokenEvent>(8u64)
@@ -351,6 +355,7 @@ test "pending media does not block a text sibling and cancellation returns its l
         let batch = core.StepBatch.new()
         let out: Vec<u32> = []
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let pending: Option<core.StepTicket> = .None
         let seq = 1u64
         let vl = std.sync.Channel.new<TokenEvent>(8u64)
@@ -404,6 +409,7 @@ priv fn check_media_progress(budget: u32, arrival: u32) fails { core.EngineError
         let batch = core.StepBatch.new()
         let out: Vec<u32> = []
         let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
         let pending: Option<core.StepTicket> = .None
         let seq = 1u64
         let vl = std.sync.Channel.new<TokenEvent>(8u64)

@@ -101,15 +101,28 @@ priv fn try_send_event(tx: std.sync.Sink<TokenEvent>, move ev: TokenEvent) -> bo
     }
 }
 
-priv fn seq_drop(move s: SeqState, mut alloc: kv.BlockAllocator, model: core.LoadedModel) needs { core.ModelRunner } {
-    let SeqState {
-        seq_id, blocks, leases, cancel, tx, ..
-    } = move s
-    alloc.free_all(move blocks)
+priv linear struct SeqPrefix {
+    seq_id: u64
+    tokens: Vec<u32>
+    blocks: Vec<kv.BlockLease>
+}
+
+priv fn seq_detach(move s: SeqState, model: core.LoadedModel) -> SeqPrefix needs { core.ModelRunner } {
+    let SeqState { seq_id, all_tokens, blocks, leases, cancel, tx, .. } = move s
     model.release_images(move leases)
-    model.release_seq(seq_id)
     std.sync.Shared.release_atomic(move cancel)
     std.sync.Sink.release(move tx)
+    SeqPrefix { seq_id, tokens: all_tokens, blocks: move blocks }
+}
+
+priv fn seq_prefix_close(move p: SeqPrefix, mut alloc: kv.BlockAllocator, model: core.LoadedModel) needs { core.ModelRunner } {
+    let SeqPrefix { seq_id, blocks, .. } = move p
+    alloc.free_all(move blocks)
+    model.release_seq(seq_id)
+}
+
+priv fn seq_drop(move s: SeqState, mut alloc: kv.BlockAllocator, model: core.LoadedModel) needs { core.ModelRunner } {
+    seq_prefix_close(seq_detach(move s, model), mut alloc, model)
 }
 
 priv fn seq_fail_and_drop(
@@ -122,14 +135,17 @@ priv fn seq_fail_and_drop(
     seq_drop(move s, mut alloc, model)
 }
 
+priv fn seq_send_done(s: SeqState, reason: core.FinishReason) -> bool {
+    try_send_event(s.tx, TokenEvent.Done { reason, completion_tokens: s.generated_count.to_u64() })
+}
+
 priv fn seq_done_and_drop(
     move s: SeqState,
     reason: core.FinishReason,
     mut alloc: kv.BlockAllocator,
     model: core.LoadedModel,
 ) needs { core.ModelRunner } {
-    let emitted = s.generated_count.to_u64()
-    let _ = try_send_event(s.tx, TokenEvent.Done { reason, completion_tokens: emitted })
+    let _ = seq_send_done(s, reason)
     seq_drop(move s, mut alloc, model)
 }
 
@@ -392,14 +408,14 @@ priv fn admit_waiting(
             seq_done_and_drop(move s, .Length, mut alloc, model)
             sent = true
         } else {
-            // Solo can supply a verified set of complete stateful prefix pages.
+            // Solo can resume inside the last page of a committed sequence.
             let start = if !s.blocks.is_empty() {
-                s.blocks.len() * alloc.block_size.to_u64()
+                s.num_computed.to_u64()
             } else if s.images.is_empty() {
                 alloc.reuse(s.all_tokens, mut s.blocks)
             } else { 0u64 }
             s.num_computed = start.to_u32()
-            s.published = s.blocks.len()
+            s.published = start / alloc.block_size.to_u64()
             let want = std.num.min(n - start, budget)
             let take = match headroom {
                 .Some(reserve) => fit_tokens(s, start, want, alloc, reserve)
@@ -626,7 +642,8 @@ priv fn step_once_mtp(
     let drafts = solo_mtp_drafts(running, waiting, alloc, capacity, cfg)
     if drafts > 0u32 {
         solo.primary_streak = 0u32
-        return run_mtp_round(model, mut alloc, mut running, mut batch, mut out, capacity, drafts, mut solo)
+        return run_mtp_round(model, mut alloc, mut running, mut batch, mut out, capacity, drafts, mut solo,
+            solo_prefix_snapshot_enabled(model, cfg))
     }
     let sent = schedule_solo(mut solo, mut waiting, mut running, mut alloc, model, capacity, false, cfg)
     build_batch(mut running, alloc.block_size, mut batch)
@@ -787,6 +804,7 @@ pub fn run_engine_actor(
     let next_seq_id = 1u64
     let pending: Option<core.StepTicket> = .None
     let solo = SoloState {}
+    defer solo_close(move solo, mut alloc, model)
 
     while true {
         let need_block = waiting.is_empty() && running.is_empty() && pending.is_none()

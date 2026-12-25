@@ -4,15 +4,22 @@ namespace engine
 priv const PRIMARY_QUANTA: u32 = 4u32
 priv const SECONDARY_PREFILL_MAX: u64 = 32u64
 
-priv struct SoloState {
+priv linear struct SoloState {
     primary_streak: u32 = 0u32
     last_drafts: u32 = 0u32
     last_accepted: u32 = 0u32
     // A single text snapshot. Its pages are evictable in BlockAllocator.
     prefix_tokens: Vec<u32> = []
+    // A finished MTP round lends its active GPU slot to the next turn only.
+    continuation: Option<SeqPrefix> = .None
     // A nonzero ID defers reuse until the pipelined prefill ticket retires.
     staged_seq_id: u64 = 0u64
     pending_seq_id: u64 = 0u64
+}
+
+priv fn solo_close(move solo: SoloState, mut alloc: kv.BlockAllocator, model: core.LoadedModel) needs { core.ModelRunner } {
+    let SoloState { continuation, .. } = move solo
+    if move continuation is .Some(p) { seq_prefix_close(move p, mut alloc, model) }
 }
 
 priv fn gcd_u64(a: u64, b: u64) -> u64 {
@@ -47,22 +54,43 @@ priv fn solo_clear_snapshot(
     model.clear_prefix_snapshot()
 }
 
-priv fn solo_snapshot_matches(solo: SoloState, s: SeqState, capacity: u64) -> bool {
-    if solo.staged_seq_id != 0u64 || s.ever_submitted || s.generated_count > 0u32 ||
+priv fn solo_prefix_matches(tokens: Vec<u32>, s: SeqState, capacity: u64) -> bool {
+    if s.ever_submitted || s.generated_count > 0u32 ||
         !s.images.is_empty() || is_cancelled(s.cancel) || s.max_new_tokens == 0u32 {
         return false
     }
-    let prefix_len = solo.prefix_tokens.len()
+    let prefix_len = tokens.len()
     let n = s.all_tokens.len()
     if prefix_len == 0u64 || n <= prefix_len || n > capacity {
         return false
     }
     for i in 0u64..prefix_len {
-        if s.all_tokens[i] != solo.prefix_tokens[i] {
+        if s.all_tokens[i] != tokens[i] {
             return false
         }
     }
     true
+}
+
+priv fn solo_resume_turn(
+    mut solo: SoloState,
+    mut s: SeqState,
+    mut alloc: kv.BlockAllocator,
+    model: core.LoadedModel,
+    capacity: u64,
+    enabled: bool,
+) -> bool needs { core.ModelRunner } {
+    let .Some(p) = std.mem.replace(mut solo.continuation, Option<SeqPrefix>.None) else { return false }
+    if enabled && s.sampling.temperature <= 0.0f32 && solo_prefix_matches(p.tokens, s, capacity) {
+        let SeqPrefix { seq_id, tokens, blocks } = move p
+        s.seq_id = seq_id
+        s.num_computed = tokens.len().to_u32()
+        s.solo_pure_prefill = false
+        alloc.free_all(std.mem.replace(mut s.blocks, move blocks))
+        return true
+    }
+    seq_prefix_close(move p, mut alloc, model)
+    false
 }
 
 /// Tracks whether a sequence has ever been submitted and whether its prefill has
@@ -436,13 +464,16 @@ priv fn schedule_solo(
     // Empty active set: admit primary immediately with full budget.
     if running.is_empty() {
         let restore = false
-        if solo_prefix_snapshot_enabled(model, cfg) && !waiting.is_empty() &&
-            solo_snapshot_matches(solo, waiting[0], capacity) {
+        let enabled = solo_prefix_snapshot_enabled(model, cfg)
+        let resumed = !waiting.is_empty() && solo_resume_turn(mut solo, mut waiting[0], mut alloc, model, capacity, enabled)
+        if !resumed && enabled && !waiting.is_empty() && solo.staged_seq_id == 0u64 &&
+            solo_prefix_matches(solo.prefix_tokens, waiting[0], capacity) {
             // Restore needs an idle stream and unmodified, full KV pages.
             if in_flight { return sent }
             if move alloc.try_acquire_pins() is .Some(blocks) {
                 let old = std.mem.replace(mut waiting[0].blocks, move blocks)
                 alloc.free_all(move old)
+                waiting[0].num_computed = solo.prefix_tokens.len().to_u32()
                 restore = true
             } else {
                 solo_clear_snapshot(mut solo, mut alloc, model)
@@ -621,6 +652,27 @@ priv fn solo_mtp_drafts(
     std.num.min(width.to_u64(), limit).to_u32()
 }
 
+/// The GPU committed the anchor and all verified outputs except the last. Match
+/// even tokens committed past EOS, but never deliver them to the client.
+priv fn solo_finish_turn(
+    mut solo: SoloState,
+    move s: SeqState,
+    committed_tail: [u32],
+    mut alloc: kv.BlockAllocator,
+    model: core.LoadedModel,
+) needs { core.ModelRunner } {
+    s.generated_count += 1u32
+    if !seq_send_done(s, .Stop) {
+        seq_drop(move s, mut alloc, model)
+        return
+    }
+    for id in committed_tail { s.all_tokens.push(id) }
+    s.num_computed = s.all_tokens.len().to_u32()
+    trim_unused_blocks(mut s, mut alloc)
+    let old = std.mem.replace(mut solo.continuation, Option<SeqPrefix>.Some(seq_detach(move s, model)))
+    if move old is .Some(p) { seq_prefix_close(move p, mut alloc, model) }
+}
+
 /// Submits and synchronously collects one bounded Solo greedy MTP verification round,
 /// delivering verified tokens one-by-one until EOS, cancellation, or length/capacity limit.
 priv fn run_mtp_round(
@@ -632,6 +684,7 @@ priv fn run_mtp_round(
     capacity: u64,
     drafts: u32,
     mut solo: SoloState,
+    cache_turn: bool,
 ) -> bool needs { core.ModelRunner } {
     let position = running[0].num_computed.to_u64()
     let target_tokens = position + drafts.to_u64() + 1u64
@@ -682,6 +735,10 @@ priv fn run_mtp_round(
             break
         }
         sent = true
+        if cache_turn && model.meta.is_eos(out[k]) && position + count.to_u64() < capacity {
+            solo_finish_turn(mut solo, move seq, out.view_of()[k..count.to_u64() - 1u64], mut alloc, model)
+            break
+        }
         let next = deliver_token(model, mut alloc, move seq, out[k], position + k + 1u64, capacity)
         let prev = std.mem.replace(mut cur, move next)
         if move prev is .Some(extra) {
