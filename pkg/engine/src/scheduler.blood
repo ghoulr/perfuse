@@ -75,6 +75,7 @@ priv linear struct SeqState {
     leases: Vec<core.VisionLease> = Vec.new_linear<core.VisionLease>()
     media_pending: bool = false
     media_error: Option<str> = .None
+    grammar_error: Option<str> = .None
     num_computed: u32
     published: u64 = 0u64
     step_tokens: u32
@@ -303,7 +304,7 @@ priv fn decoding(s: SeqState) -> bool {
 priv fn can_advance(s: SeqState, capacity: u64) -> bool {
     if s.grammar.is_some() && s.sample_slot >= 0i32 { return false }
     s.num_computed.to_u64() < capacity && (s.sample_slot < 0i32 || s.generated_count + 1u32 < s.max_new_tokens) &&
-        !is_cancelled(s.cancel) && s.media_error.is_none()
+        !is_cancelled(s.cancel) && s.media_error.is_none() && s.grammar_error.is_none()
 }
 
 /// Share one prefill allowance across the batch. Reserve one token per
@@ -445,40 +446,77 @@ priv fn admit_waiting(
     sent
 }
 
+priv fn mask_has_allowed_token(mask: [u32], vocab_size: u32) -> bool {
+    let full_words = (vocab_size >> 5u32).to_u64()
+    let tail_bits = vocab_size & 31u32
+    let limit = std.num.min(full_words, mask.len())
+    for w in 0u64..limit {
+        if mask[w] != 0u32 { return true }
+    }
+    if tail_bits > 0u32 && full_words < mask.len() {
+        let tail_mask = (1u32 << tail_bits) - 1u32
+        if (mask[full_words] & tail_mask) != 0u32 { return true }
+    }
+    false
+}
+
 priv fn build_batch(mut running: Vec<SeqState>, bs: u32, mut batch: core.StepBatch, vocab_size: u32 = 0u32) {
     batch.clear()
     let max_blocks = 0u64
     let any_masked = false
+    let eff_vocab = vocab_size
     for i in 0u64..running.len() {
         if running[i].step_tokens > 0u32 {
             max_blocks = std.num.max(max_blocks, running[i].blocks.len())
             let end = running[i].num_computed.to_u64() + running[i].step_tokens.to_u64()
             if end >= running[i].all_tokens.len() && running[i].grammar.is_some() {
                 any_masked = true
+                if eff_vocab == 0u32 {
+                    if running[i].grammar is .Some(m) {
+                        eff_vocab = m.vocab_size()
+                    }
+                }
             }
         }
     }
-    let mask_words = if any_masked && vocab_size > 0u32 {
-        (vocab_size + 31u32) / 32u32
+    let mask_words = if any_masked && eff_vocab > 0u32 {
+        (eff_vocab + 31u32) / 32u32
     } else {
         0u32
     }
-    if any_masked && mask_words == 0u32 {
-        for i in 0u64..running.len() {
-            if running[i].grammar is .Some(m) {
-                mask_words = m.mask_words()
-                break
-            }
-        }
-    }
+    let scratch_mask: Vec<u32> = Vec.with_capacity(mask_words.to_u64())
+    for _ in 0u64..mask_words.to_u64() { scratch_mask.push(0u32) }
+
     batch.vocab_mask_words = mask_words
     batch.max_blocks_per_seq = max_blocks.to_u32()
     batch.query_starts.push(0u32)
+    let populated_masks = 0u64
+
     for s in mut running {
         if s.step_tokens == 0u32 { continue }
-        s.suffix_ready = false
         let start = s.num_computed.to_u64()
         let end = start + s.step_tokens.to_u64()
+        let will_sample = end >= s.all_tokens.len()
+
+        // Pre-validate constrained sequence bitmask BEFORE adding to GPU batch:
+        // a dead (all-zero) grammar state fast-fails immediately instead of running unconstrained sampling!
+        let seq_has_mask = false
+        if will_sample && mask_words > 0u32 && s.grammar.is_some() {
+            let gopt = std.mem.replace(mut s.grammar, Option<grammar.Matcher>.None)
+            if move gopt is .Some(m) {
+                m.fill_mask(mut scratch_mask.items.slice_mut(0u64, mask_words.to_u64()))
+                let prev_g = std.mem.replace(mut s.grammar, Option<grammar.Matcher>.Some(move m))
+                if move prev_g is .Some(extra) { grammar.Matcher.close(move extra) }
+                if !mask_has_allowed_token(scratch_mask.view_of(), eff_vocab) {
+                    s.step_tokens = 0u32
+                    s.grammar_error = .Some("grammar deadlock: no valid tokens permitted at current state")
+                    continue
+                }
+                seq_has_mask = true
+            }
+        }
+
+        s.suffix_ready = false
         for pos in start..end {
             batch.token_ids.push(if s.sample_slot >= 0i32 { 0u32 } else { s.all_tokens[pos] })
             batch.prev_sample_slots.push(s.sample_slot)
@@ -493,25 +531,31 @@ priv fn build_batch(mut running: Vec<SeqState>, bs: u32, mut batch: core.StepBat
         for b in 0u64..max_blocks {
             batch.block_tables.push(if b < s.blocks.len() { s.blocks[b].id().to_i32() } else { -1i32 })
         }
-        if end >= s.all_tokens.len() {
+        if will_sample {
             s.next_slot = batch.sample_token_indices.len().to_i32()
             batch.sample_token_indices.push(q_end - 1u32)
             batch.sample_seq_ids.push(s.seq_id)
             batch.sampling.push(s.sampling)
             if mask_words > 0u32 {
-                let gopt = std.mem.replace(mut s.grammar, Option<grammar.Matcher>.None)
-                if move gopt is .Some(m) {
+                if seq_has_mask {
                     let off = batch.vocab_masks.len()
                     batch.mask_seq_offsets.push(off.to_i32())
-                    for _ in 0u64..mask_words.to_u64() { batch.vocab_masks.push(0u32) }
-                    m.fill_mask(mut batch.vocab_masks.items.slice_mut(off, off + mask_words.to_u64()))
-                    let prev_g = std.mem.replace(mut s.grammar, Option<grammar.Matcher>.Some(move m))
-                    if move prev_g is .Some(extra) { grammar.Matcher.close(move extra) }
+                    for w in 0u64..mask_words.to_u64() {
+                        batch.vocab_masks.push(scratch_mask[w])
+                    }
+                    populated_masks += 1u64
                 } else {
                     batch.mask_seq_offsets.push(-1i32)
                 }
             }
         }
+    }
+
+    // If every constrained sequence deadlocked before launch, keep unconstrained peers on zero-mask path.
+    if populated_masks == 0u64 {
+        batch.vocab_masks.clear()
+        batch.vocab_mask_words = 0u32
+        batch.mask_seq_offsets.clear()
     }
 }
 
@@ -528,7 +572,8 @@ priv fn collect(
     }
 }
 
-/// Delivers one sampled/verified token. Returns `.None` if the sequence finished or dropped.
+/// Delivers one sampled/verified token. Validates against grammar BEFORE EOS, emission,
+/// or length termination (including the final token within `max_new_tokens`).
 priv fn deliver_token(
     model: core.LoadedModel,
     mut alloc: kv.BlockAllocator,
@@ -537,19 +582,6 @@ priv fn deliver_token(
     computed: u64,
     capacity: u64,
 ) -> Option<SeqState> needs { core.ModelRunner } {
-    s.generated_count += 1u32
-    if model.meta.is_eos(id) {
-        seq_done_and_drop(move s, .Stop, mut alloc, model)
-        return Option<SeqState>.None
-    }
-    if !try_send_event(s.tx, TokenEvent.Token { id }) {
-        seq_drop(move s, mut alloc, model)
-        return Option<SeqState>.None
-    }
-    if s.generated_count >= s.max_new_tokens || computed >= capacity {
-        seq_done_and_drop(move s, .Length, mut alloc, model)
-        return Option<SeqState>.None
-    }
     let gopt = std.mem.replace(mut s.grammar, Option<grammar.Matcher>.None)
     if move gopt is .Some(m) {
         let adv_err: Option<str> = try {
@@ -564,6 +596,19 @@ priv fn deliver_token(
             seq_fail_and_drop(move s, msg, mut alloc, model)
             return Option<SeqState>.None
         }
+    }
+    s.generated_count += 1u32
+    if model.meta.is_eos(id) {
+        seq_done_and_drop(move s, .Stop, mut alloc, model)
+        return Option<SeqState>.None
+    }
+    if !try_send_event(s.tx, TokenEvent.Token { id }) {
+        seq_drop(move s, mut alloc, model)
+        return Option<SeqState>.None
+    }
+    if s.generated_count >= s.max_new_tokens || computed >= capacity {
+        seq_done_and_drop(move s, .Length, mut alloc, model)
+        return Option<SeqState>.None
     }
     s.all_tokens.push(id)
     Option<SeqState>.Some(move s)
@@ -597,6 +642,12 @@ priv fn retire(
             return
         }
         if s.media_error is .Some(msg) {
+            let reason = msg.clone()
+            seq_fail_and_drop(move s, reason, mut alloc, model)
+            sent = true
+            return
+        }
+        if s.grammar_error is .Some(msg) {
             let reason = msg.clone()
             seq_fail_and_drop(move s, reason, mut alloc, model)
             sent = true
@@ -648,6 +699,12 @@ priv fn retire_sync(
             return
         }
         if s.media_error is .Some(msg) {
+            let reason = msg.clone()
+            seq_fail_and_drop(move s, reason, mut alloc, model)
+            sent = true
+            return
+        }
+        if s.grammar_error is .Some(msg) {
             let reason = msg.clone()
             seq_fail_and_drop(move s, reason, mut alloc, model)
             sent = true

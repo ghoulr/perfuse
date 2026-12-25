@@ -118,3 +118,81 @@ test "compile_structured_matcher compiles json_schema and forced tool calls and 
     }
     assert !bad_res
 }
+
+test "regression: grammar forced tool output round-trips accurately through parse_qwen4_tool_call_body for const, nullable, union, and $defs/$ref params" {
+    let tok = make_qwen4_api_test_tokenizer()?
+    let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(grammar.VocabIndex.from_tokenizer(tok, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+
+    let raw_req: [u8] = r##"{
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "submit"}],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "submit_record",
+                    "parameters": {
+                        "$defs": {
+                            "Meta": {
+                                "type": "object",
+                                "properties": {"tag": {"type": "string"}},
+                                "required": ["tag"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "type": "object",
+                        "properties": {
+                            "ver": {"const": "123"},
+                            "count": {"type": ["integer", "null"]},
+                            "note": {"type": ["string", "null"]},
+                            "flex": {"type": ["string", "integer"]},
+                            "meta": {"$ref": "#/$defs/Meta"}
+                        },
+                        "required": ["ver", "count", "note", "flex", "meta"],
+                        "additionalProperties": false
+                    }
+                }
+            }
+        ],
+        "tool_choice": {"type": "function", "function": {"name": "submit_record"}}
+    }"##
+    let req = parse_chat_request(raw_req)?
+    let m_opt = compile_structured_matcher(req.constraint, req.tools.view_of(), vocab.share(), true, false, .Some(ctrl))?
+    let .Some(m) = move m_opt else { assert false; return }
+    defer grammar.Matcher.close(move m)
+
+    let xml_body = "\n<function=submit_record>\n<parameter=ver>\n123\n</parameter>\n<parameter=count>\nnull\n</parameter>\n<parameter=note>\nnull\n</parameter>\n<parameter=flex>\n7\n</parameter>\n<parameter=meta>\n{\"tag\":\"ok\"}\n</parameter>\n</function>\n"
+    let seq: Vec<u32> = [ctrl.tool_call_open]
+    let xb: [u8] = xml_body
+    for b in xb { seq.push(b.to_u32()) }
+    seq.push(ctrl.tool_call_close)
+
+    let words = m.mask_words().to_u64()
+    let mask: Vec<u32> = Vec.with_capacity(words)
+    for _ in 0u64..words { mask.push(0u32) }
+    for tid in seq {
+        m.fill_mask(mut mask.items.slice_mut(0u64, words))
+        let w = (tid >> 5u32).to_u64()
+        assert ((mask[w] >> (tid & 31u32)) & 1u32) != 0u32
+        m.advance(tid)?
+    }
+    assert m.can_stop()
+
+    let .Some((fn_name, args_json)) = parse_qwen4_tool_call_body(xml_body, req.tools.view_of()) else {
+        assert false
+        return
+    }
+    assert fn_name == "submit_record"
+    // ver="123" MUST remain a JSON string, count=null & note=null MUST be JSON null, flex=7 integer, meta object!
+    let ab: [u8] = args_json
+    let cur = std.json.Cursor.new(ab)
+    assert cur.field("ver")?.kind()? is .Str
+    assert cur.field("ver")?.as_str()? == "123"
+    assert cur.field("count")?.kind()? is .Null
+    assert cur.field("note")?.kind()? is .Null
+    assert cur.field("flex")?.as_u64()? == 7u64
+    assert cur.field("meta")?.field("tag")?.as_str()? == "ok"
+}

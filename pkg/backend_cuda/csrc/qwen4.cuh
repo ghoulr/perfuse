@@ -5151,10 +5151,12 @@ struct Engine {
 
     template <typename State>
     void forward(State& st, uint32_t slot_idx, int T, int num_seqs, int max_blocks_stride, int NS,
-                 uint32_t max_ctx_len, uint32_t max_q_len, const vision::Batch& media) {
+                 uint32_t max_ctx_len, uint32_t max_q_len, const vision::Batch& media,
+                 bool skip_sample = false) {
         const bool sparse = qsa_active && max_ctx_len > static_cast<uint32_t>(qsa_sparse_threshold);
-        if (T != 1 || NS != 1 || media.count > 0) {
-            launch(st, slot_idx, T, num_seqs, max_blocks_stride, NS, sparse, max_q_len, false, nullptr, media.count ? &media : nullptr);
+        if (T != 1 || NS != 1 || media.count > 0 || skip_sample) {
+            launch(st, slot_idx, T, num_seqs, max_blocks_stride, NS, sparse, max_q_len, false, nullptr,
+                   media.count ? &media : nullptr, skip_sample);
             return;
         }
         auto& entry = decode[sparse][has_ple ? slot_idx : 0];
@@ -5169,7 +5171,8 @@ struct Engine {
     template <typename State>
     void launch(State& st, uint32_t slot_idx, int T, int num_seqs, int max_blocks_stride, int NS,
                 bool use_qsa_sparse, uint32_t max_q_len, bool capture,
-                const VerifyCapture* verify = nullptr, const vision::Batch* media = nullptr) {
+                const VerifyCapture* verify = nullptr, const vision::Batch* media = nullptr,
+                bool skip_sample = false) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
         const int HC_H = HC * H;
@@ -5410,7 +5413,8 @@ struct Engine {
         }
 
         // MTP rounds select exact greedy tokens and retain block maxima for drafting.
-        if (verify) return;
+        // Constrained steps mask logits first and run sample_logits_kernel once in submit_step.
+        if (verify || skip_sample) return;
         sample_logits_kernel<<<NS, 256, 0, st.stream>>>(
             st.logits_buf.template as<fp16>(), meta.sampling, st.out_tokens_dev.template as<uint32_t>(), NS, V);
         check_cuda(cudaGetLastError(), "sample_logits_kernel(qwen4)");

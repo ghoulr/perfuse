@@ -28,6 +28,7 @@ pub struct ToolSchema {
     pub name: str
     pub schema_json: str
     pub param_types: Map<str, SchemaKind>
+    pub param_nullable: Set<str> = Set.new()
 }
 
 pub struct ParsedToolCall {
@@ -224,8 +225,22 @@ priv fn is_json_integer_literal(raw: [u8]) -> bool {
     true
 }
 
-priv fn infer_enum_kind(arr: std.json.Cursor) -> SchemaKind fails { std.json.Bad } {
+priv fn infer_const_kind(cur: std.json.Cursor) -> (SchemaKind, bool) fails { std.json.Bad } {
+    match cur.kind()? {
+        .Null => (.Null, true)
+        .Bool => (.Boolean, false)
+        .Str => (.String, false)
+        .Object => (.Object, false)
+        .Array => (.Array, false)
+        .Number => {
+            if is_json_integer_literal(cur.raw()?) { (.Integer, false) } else { (.Number, false) }
+        }
+    }
+}
+
+priv fn infer_enum_info(arr: std.json.Cursor) -> (SchemaKind, bool) fails { std.json.Bad } {
     let seen_non_null = false
+    let saw_null = false
     let all_str = true
     let all_bool = true
     let all_int = true
@@ -235,7 +250,7 @@ priv fn infer_enum_kind(arr: std.json.Cursor) -> SchemaKind fails { std.json.Bad
         let opt = c.next_elem()?
         let .Some(el) = opt else { break }
         let k = el.kind()?
-        if k is .Null { continue }
+        if k is .Null { saw_null = true; continue }
         seen_non_null = true
         if !(k is .Str) { all_str = false }
         if !(k is .Bool) { all_bool = false }
@@ -248,25 +263,57 @@ priv fn infer_enum_kind(arr: std.json.Cursor) -> SchemaKind fails { std.json.Bad
             all_num = false
         }
     }
-    if !seen_non_null { return .Null }
-    if all_str { return .String }
-    if all_bool { return .Boolean }
-    if all_int { return .Integer }
-    if all_num { return .Number }
-    .Any
+    if !seen_non_null { return (.Null, saw_null) }
+    if all_str { return (.String, saw_null) }
+    if all_bool { return (.Boolean, saw_null) }
+    if all_int { return (.Integer, saw_null) }
+    if all_num { return (.Number, saw_null) }
+    (.Any, saw_null)
 }
 
-priv fn infer_schema_kind(cur: std.json.Cursor, depth: u64) -> SchemaKind fails { std.json.Bad } {
+priv fn collect_param_defs(params_cur: std.json.Cursor, mut defs: Map<str, Vec<u8>>) fails { std.json.Bad } {
+    let dkeys: Vec<str> = ["$$defs", "definitions"]
+    for dk in dkeys {
+        if params_cur.get_field(dk)? is .Some(dc) && (dc.kind()? is .Object) {
+            let obj = dc
+            while true {
+                let opt = obj.next_field()?
+                let .Some(f) = opt else { break }
+                let ptr = "#/$dk/${f.key_str()?}"
+                let r = f.value.raw()?
+                let cp: Vec<u8> = Vec.with_capacity(r.len())
+                for x in r { cp.push(x) }
+                defs.insert(ptr, move cp)
+            }
+        }
+    }
+}
+
+priv fn infer_schema_info(cur: std.json.Cursor, defs: Map<str, Vec<u8>>, depth: u64) -> (SchemaKind, bool) fails { std.json.Bad } {
     if depth > 16u64 || !(cur.kind()? is .Object) {
-        return .Any
+        return (.Any, false)
+    }
+    if cur.get_field("$$ref")? is .Some(rc) && (rc.kind()? is .Str) {
+        let ptr = rc.as_str()?
+        if defs.lookup(ptr) is .Some(target) {
+            let tcur = std.json.Cursor.new(target.view_of())
+            return infer_schema_info(tcur, defs, depth + 1u64)?
+        }
+        return (.Any, false)
+    }
+    if cur.get_field("const")? is .Some(cc) {
+        return infer_const_kind(cc)?
     }
     if cur.get_field("type")? is .Some(tc) {
         let tk = tc.kind()?
         if tk is .Str {
-            return schema_kind_from_name(tc.as_str()?)
+            let k = schema_kind_from_name(tc.as_str()?)
+            return (k, k is .Null)
         } else if tk is .Array {
             let arr = tc
             let saw_null = false
+            let single: Option<SchemaKind> = .None
+            let conflict = false
             while true {
                 let opt = arr.next_elem()?
                 let .Some(item) = opt else { break }
@@ -275,37 +322,57 @@ priv fn infer_schema_kind(cur: std.json.Cursor, depth: u64) -> SchemaKind fails 
                     if kind is .Null {
                         saw_null = true
                     } else if !(kind is .Any) {
-                        return kind
+                        match single {
+                            .None => single = .Some(kind)
+                            .Some(prev) => if prev != kind { conflict = true }
+                        }
                     }
                 }
             }
-            if saw_null { return .Null }
+            if conflict { return (.Any, saw_null) }
+            if single is .Some(k) { return (k, saw_null) }
+            if saw_null { return (.Null, true) }
         }
     }
     let union_keys: Vec<str> = ["anyOf", "oneOf"]
     for uk in union_keys {
         if cur.get_field(uk)? is .Some(uc) && uc.kind()? is .Array {
             let arr = uc
+            let saw_null = false
+            let single: Option<SchemaKind> = .None
+            let conflict = false
             while true {
                 let opt = arr.next_elem()?
                 let .Some(choice) = opt else { break }
-                let kind = infer_schema_kind(choice, depth + 1u64)?
+                let (kind, n) = infer_schema_info(choice, defs, depth + 1u64)?
+                if n || (kind is .Null) { saw_null = true }
                 if !(kind is .Any) && !(kind is .Null) {
-                    return kind
+                    match single {
+                        .None => single = .Some(kind)
+                        .Some(prev) => if prev != kind { conflict = true }
+                    }
+                } else if kind is .Any {
+                    conflict = true
                 }
             }
+            if conflict { return (.Any, saw_null) }
+            if single is .Some(k) { return (k, saw_null) }
+            if saw_null { return (.Null, true) }
         }
     }
     if cur.get_field("properties")? is .Some(_) {
-        return .Object
+        return (.Object, false)
     }
     if cur.get_field("items")? is .Some(_) {
-        return .Array
+        return (.Array, false)
     }
     if cur.get_field("enum")? is .Some(ec) && ec.kind()? is .Array {
-        return infer_enum_kind(ec)?
+        return infer_enum_info(ec)?
     }
-    .Any
+    if cur.get_field("pattern")?.is_some() || cur.get_field("minLength")?.is_some() || cur.get_field("maxLength")?.is_some() {
+        return (.String, false)
+    }
+    (.Any, false)
 }
 
 // ---- Request parsing helpers ----------------------------------------------
@@ -449,12 +516,15 @@ pub fn parse_tools_field(cur: std.json.Cursor) -> Vec<ToolSchema> fails { std.js
         }
 
         let param_types: Map<str, SchemaKind> = Map.new()
+        let param_nullable: Set<str> = Set.new()
         if fn_cur.get_field("parameters")? is .Some(params_cur) {
             let pk = params_cur.kind()?
             if !(pk is .Null) {
                 if !(pk is .Object) {
                     fail Error.BadRequest { msg: "tool 'function.parameters' must be an object" }
                 }
+                let pdefs: Map<str, Vec<u8>> = Map.new()
+                collect_param_defs(params_cur, mut pdefs)?
                 if params_cur.get_field("properties")? is .Some(props_cur) {
                     let prk = props_cur.kind()?
                     if !(prk is .Null) {
@@ -466,7 +536,8 @@ pub fn parse_tools_field(cur: std.json.Cursor) -> Vec<ToolSchema> fails { std.js
                             let fopt = pc.next_field()?
                             let .Some(pf) = fopt else { break }
                             let pname = pf.key_str()?
-                            let pkind = infer_schema_kind(pf.value, 0u64)?
+                            let (pkind, pnull) = infer_schema_info(pf.value, pdefs, 0u64)?
+                            if pnull { param_nullable.insert(pname.clone()) }
                             param_types.insert(pname, pkind)
                         }
                     }
@@ -475,7 +546,7 @@ pub fn parse_tools_field(cur: std.json.Cursor) -> Vec<ToolSchema> fails { std.js
         }
 
         let schema_json = py_json_from_cursor(item)?
-        out.push(ToolSchema { name, schema_json, param_types })
+        out.push(ToolSchema { name, schema_json, param_types, param_nullable })
     }
     out
 }
@@ -773,13 +844,13 @@ priv fn find_param_end(body: str, val_start: u64) -> Option<u64> {
     }
 }
 
-priv fn lookup_param_schema(tools: [ToolSchema], fn_name: str, key: str) -> SchemaKind {
+priv fn lookup_param_schema(tools: [ToolSchema], fn_name: str, key: str) -> (SchemaKind, bool) {
     for t in tools {
         if t.name == fn_name {
-            return t.param_types.lookup(key) ?? .Any
+            return (t.param_types.lookup(key) ?? .Any, t.param_nullable.contains(key))
         }
     }
-    .Any
+    (.Any, false)
 }
 
 priv fn parse_strict_json_value(raw: str) -> Option<(std.json.Kind, str)> {
@@ -808,14 +879,22 @@ priv fn parse_strict_json_value(raw: str) -> Option<(std.json.Kind, str)> {
     }
 }
 
-priv fn write_typed_param_value(mut w: std.json.Writer, key: str, raw: str, schema: SchemaKind) {
+priv fn write_typed_param_value(mut w: std.json.Writer, key: str, raw: str, schema: SchemaKind, nullable: bool) {
     w.key(key)
     if schema is .String {
-        w.str(raw)
+        if nullable && raw.trim() == "null" {
+            w.null()
+        } else {
+            w.str(raw)
+        }
         return
     }
     let .Some((kind, compact)) = parse_strict_json_value(raw) else {
         w.str(raw)
+        return
+    }
+    if nullable && (kind is .Null) {
+        w.null()
         return
     }
     let matched = match schema {
@@ -942,8 +1021,8 @@ pub fn parse_qwen4_tool_call_body(raw_body: str, tools: [ToolSchema]) -> Option<
     w.begin_object()
     for key in param_keys {
         let val_raw = param_vals.lookup(key) ?? ""
-        let schema = lookup_param_schema(tools, fn_name, key)
-        write_typed_param_value(mut w, key, val_raw, schema)
+        let (schema, nullable) = lookup_param_schema(tools, fn_name, key)
+        write_typed_param_value(mut w, key, val_raw, schema, nullable)
     }
     w.end_object()
     .Some((fn_name, w.finish()))

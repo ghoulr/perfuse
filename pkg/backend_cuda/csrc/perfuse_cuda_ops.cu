@@ -2861,7 +2861,8 @@ struct Qwen3CudaState {
     // Prefill, chunked prefill, and mixed batches.
     template<class Scalar>
     void launch_general_forward(int T, int num_seqs, int max_blocks_stride, int NS,
-                                const vision::Batch& media, int partitions = 1, Pass pass = Pass::Normal) {
+                                const vision::Batch& media, int partitions = 1, Pass pass = Pass::Normal,
+                                bool skip_sample = false) {
         const int H = static_cast<int>(cfg.hidden_size);
         const int I = static_cast<int>(cfg.intermediate_size);
         const int V = static_cast<int>(cfg.vocab_size);
@@ -2943,6 +2944,8 @@ struct Qwen3CudaState {
         check_cuda(cudaGetLastError(), "gather final norm");
 
         project(lm_head, NS, sample_hidden_buf, logits_buf, false, false);
+
+        if (skip_sample) return;
 
         sample_logits_kernel<<<NS, 256, 0, stream>>>(
             logits_buf.as<Scalar>(), meta.sampling, out_tokens_dev.as<uint32_t>(), NS, V);
@@ -3331,8 +3334,23 @@ struct Qwen3CudaState {
                 if (off < -1) {
                     throw std::runtime_error("mask_seq_offsets entry < -1");
                 }
-                if (off >= 0 && static_cast<size_t>(off) + static_cast<size_t>(vocab_mask_words) > vocab_masks_len) {
-                    throw std::runtime_error("mask_seq_offsets out of bounds for vocab_masks");
+                if (off >= 0) {
+                    if (static_cast<size_t>(off) + static_cast<size_t>(vocab_mask_words) > vocab_masks_len) {
+                        throw std::runtime_error("mask_seq_offsets out of bounds for vocab_masks");
+                    }
+                    const uint32_t* row_mask = vocab_masks_ptr + static_cast<size_t>(off);
+                    const uint32_t full_words = cfg.vocab_size >> 5;
+                    const uint32_t tail_bits = cfg.vocab_size & 31u;
+                    uint32_t any_valid = 0u;
+                    for (uint32_t w = 0; w < full_words; ++w) {
+                        any_valid |= row_mask[w];
+                    }
+                    if (tail_bits > 0u) {
+                        any_valid |= (row_mask[full_words] & ((1u << tail_bits) - 1u));
+                    }
+                    if (any_valid == 0u) {
+                        throw std::runtime_error("logit mask row has zero allowed tokens");
+                    }
                 }
             }
         }
@@ -3380,7 +3398,7 @@ struct Qwen3CudaState {
                 }
             }
         }
-        bool is_canonical_decode = !qwen4 && !vision_len && (token_ids_len == num_seqs)
+        bool is_canonical_decode = !qwen4 && !vision_len && !has_logit_mask && (token_ids_len == num_seqs)
             && (sample_token_indices_len == num_seqs)
             && (num_seqs <= static_cast<size_t>(GRAPH_MAX_BATCH))
             && (static_cast<int>(max_blocks_per_seq) <= graph_max_blocks);
@@ -3570,14 +3588,15 @@ struct Qwen3CudaState {
                 }
             }
             qwen4->forward(*this, next_slot, static_cast<int>(T), static_cast<int>(num_seqs),
-                           static_cast<int>(stride), static_cast<int>(NS), max_ctx_len, max_q_len, media);
+                           static_cast<int>(stride), static_cast<int>(NS), max_ctx_len, max_q_len, media,
+                           has_logit_mask);
             if (qwen4_mtp) qwen4->mtp_target_hidden_rows = static_cast<int>(T);
         } else if (graph) {
             check_cuda(cudaGraphLaunch(graph, stream), "launch decode graph");
         } else {
             auto pass = prime ? Pass::Prime : Pass::Normal;
-            if (use_exl3) launch_general_forward<__half>(T, num_seqs, stride, NS, media, 1, pass);
-            else launch_general_forward<__nv_bfloat16>(T, num_seqs, stride, NS, media, 1, pass);
+            if (use_exl3) launch_general_forward<__half>(T, num_seqs, stride, NS, media, 1, pass, has_logit_mask);
+            else launch_general_forward<__nv_bfloat16>(T, num_seqs, stride, NS, media, 1, pass, has_logit_mask);
         }
 
         if (has_logit_mask) {

@@ -660,3 +660,153 @@ test "scheduler runs mixed constrained and unconstrained sequences with zero KV 
         std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
     }
 }
+
+priv struct RogueRunnerState {
+    slots: Vec<Vec<u32>>
+    busy: Vec<bool>
+    next: u32 = 0u32
+    submits: u32 = 0u32
+    forced_token: u32
+}
+
+priv layer RogueMockRunner(st: std.sync.Shared<std.sync.Mutex<RogueRunnerState>>): core.ModelRunner {
+    fn init_model(_meta: core.ModelMeta) -> u64 fails { core.EngineError } { 1u64 }
+    fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
+    fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
+    fn submit_step(_h: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let slot = s.next
+            s.submits += 1u32
+            let out: Vec<u32> = []
+            for _ in 0u64..batch.sample_token_indices.len() { out.push(s.forced_token) }
+            s.slots[slot.to_u64()] = out
+            s.busy[slot.to_u64()] = true
+            s.next = 1u32 - slot
+            slot
+        })
+    }
+    fn collect_step(_h: u64, slot: u32, mut out_tokens: [u32]) fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let i = slot.to_u64()
+            s.busy[i] = false
+            for k in 0u64..out_tokens.len() { out_tokens[k] = s.slots[i][k] }
+        })
+    }
+    fn release_seq(_h: u64, _seq_id: u64) {}
+    fn destroy_model(_h: u64) {}
+}
+
+test "scheduler validates sampled token against grammar before emitting even on final token and fails fast on dead mask" {
+    let w = std.json.Writer.with_capacity(4096u64)
+    w.begin_object()
+    w.key("added_tokens")
+    w.begin_array()
+    w.begin_object()
+    w.field_u64("id", 256u64)
+    w.field_str("content", "<|im_end|>")
+    w.field_bool("special", true)
+    w.end_object()
+    w.end_array()
+    w.key("model")
+    w.begin_object()
+    w.key("vocab")
+    w.begin_object()
+    let extra_cp = 256u32
+    for b in 0u64..256u64 {
+        let cp: u32 = if (b >= 33u64 && b <= 126u64) || (b >= 161u64 && b <= 172u64) || (b >= 174u64 && b <= 255u64) {
+            b.to_u32()
+        } else {
+            let c = extra_cp
+            extra_cp += 1u32
+            c
+        }
+        let kb = std.bytes.Bytes.new()
+        if cp < 0x80u32 { kb.push_byte(cp.to_u8()) }
+        else {
+            kb.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+            kb.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        }
+        let k = (try kb.to_str()).ok() ?? ""
+        w.field_u64(k, b)
+    }
+    w.end_object()
+    w.key("merges")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    let raw = w.finish()
+    let rb: [u8] = raw
+    let tok = tokenizer.Tokenizer.from_json_bytes(rb)?
+    let vocab = std.sync.Shared.new(grammar.VocabIndex.from_tokenizer(tok, 300u32, [256u32]))
+    defer std.sync.Shared.release(move vocab)
+
+    // Case 1: Runner produces disallowed token 'A' (65) on final budget token (max_new_tokens == 1):
+    // must fail BEFORE emitting TokenEvent.Token!
+    let st = std.sync.Shared.new_mutex(RogueRunnerState { slots: [[], []], busy: [false, false], forced_token: 65u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { RogueMockRunner(st), NoopNotifier } {
+        let cfg_m = core.ModelConfig {
+            vocab_size: 300u32, hidden_size: 64u32, intermediate_size: 128u32,
+            num_hidden_layers: 1u32, num_attention_heads: 2u32, num_key_value_heads: 2u32,
+            head_dim: 32u32, max_seq_len: 32u32, rms_norm_eps: 1e-6f32,
+            rope_theta: 1000000.0f32, tie_word_embeddings: 1u8, use_fp8: 0u8, _pad: 0u8,
+        }
+        let meta = core.ModelMeta { config: cfg_m, eos_token_ids: [256u32], bos_token_id: 1u32 }
+        let handle = core.ModelRunner.init_model(meta)?
+        let model = core.LoadedModel.from_handle(handle, meta, 8u32, 4u32)
+        defer core.LoadedModel.close(move model)
+
+        let alloc = kv.BlockAllocator.new(model.num_kv_blocks, model.block_size)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out_tokens: Vec<u32> = []
+        let cfg = EngineConfig { mode: .Parallel, max_num_seqs: 4u32, max_num_batched_tokens: 16u32 }
+        let next_seq = 1u64
+
+        let ch1 = std.sync.Channel.new<TokenEvent>(8u64)
+        let c1 = std.sync.Shared.new_atomic<bool>(false)
+        let c1_s = c1.share()
+        defer std.sync.Shared.release_atomic(move c1)
+        let m1 = grammar.Matcher.new(vocab.share(), grammar.compile_json_object())
+        enqueue(EngineRequest.new([10u32], 1u32, core.SamplingParams.greedy(), move c1_s, ch1.sink(), [], .Some(move m1)), mut waiting, mut next_seq)
+
+        let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
+        let pending: Option<core.StepTicket> = .None
+        for _ in 0u32..10u32 {
+            if waiting.is_empty() && running.is_empty() && pending.is_none() { break }
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out_tokens, mut pending)
+        }
+        assert alloc.num_free() == 8u64 && pending.is_none()
+        let ev = ch1.try_recv()
+        assert ev is .Ok(.Failed { .. })
+        std.sync.Channel.release(move ch1)
+
+        // Case 2: Dead grammar (zero allowed tokens) must fail fast BEFORE submitting to ModelRunner!
+        std.sync.Shared.with_mutex(st, { mut s => s.submits = 0u32 })
+        let gb = grammar.GrammarBuilder.new()
+        let (dead_root, _, _) = gb.new_rule()
+        let dead_g = gb.finalize(dead_root)
+        let m2 = grammar.Matcher.new(vocab.share(), move dead_g)
+        let ch2 = std.sync.Channel.new<TokenEvent>(8u64)
+        let c2 = std.sync.Shared.new_atomic<bool>(false)
+        let c2_s = c2.share()
+        defer std.sync.Shared.release_atomic(move c2)
+        enqueue(EngineRequest.new([10u32], 4u32, core.SamplingParams.greedy(), move c2_s, ch2.sink(), [], .Some(move m2)), mut waiting, mut next_seq)
+
+        for _ in 0u32..6u32 {
+            if waiting.is_empty() && running.is_empty() && pending.is_none() { break }
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out_tokens, mut pending)
+        }
+        assert alloc.num_free() == 8u64 && pending.is_none()
+        assert (try collect(model, move pending, mut out_tokens)).is_ok()
+        assert std.sync.Shared.with_mutex(st, { s => s.submits == 0u32 })
+        assert ch2.try_recv() is .Ok(.Failed { .. })
+        std.sync.Channel.release(move ch2)
+
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+}

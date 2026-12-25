@@ -156,6 +156,10 @@ pub fn GrammarBuilder.new() -> GrammarBuilder {
     }
 }
 
+pub fn GrammarBuilder.node_count(b: GrammarBuilder) -> u64 {
+    b.node_edges.len()
+}
+
 pub fn GrammarBuilder.add_node(mut b: GrammarBuilder, is_accept: bool = false, fast_kind: FastRuleKind = .None) -> u32 {
     let id = b.node_edges.len().to_u32()
     b.node_edges.push([])

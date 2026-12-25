@@ -3,6 +3,7 @@ namespace grammar
 priv const MAX_STACK_DEPTH: u16 = 64u16
 priv const MAX_CACHE_ENTRIES: u64 = 24u64
 priv const MAX_DFS_DEPTH: u64 = 64u64
+priv const MAX_EPS_VISITED: u64 = 4096u64
 
 @derive(Copy, Eq)
 priv struct StackFrame {
@@ -152,7 +153,7 @@ priv fn eps_close_into(
 
     let can_accept = false
     let wi = 0u64
-    while wi < work.len() {
+    while wi < work.len() && visited.len() < MAX_EPS_VISITED {
         let cur = work[wi]
         wi += 1u64
         let nd = g.nodes[cur.node.to_u64()]

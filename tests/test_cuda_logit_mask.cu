@@ -175,10 +175,10 @@ void test_mixed_batch_and_zero_guard(int vocab_size) {
     for (int v = 0; v < vocab_size; ++v) {
         require(to_float(after[vocab_size + v]) == to_float(orig_row1[v]), "row1 unconstrained must be untouched");
     }
-    // Verify Row 2 untouched (all-zero guard)
+    // Verify Row 2 (all-zero mask): every logit in [0, vocab_size) is -inf (never degrades to unconstrained!)
     for (int v = 0; v < vocab_size; ++v) {
         float val = to_float(after[2 * vocab_size + v]);
-        require(std::isfinite(val) && val == to_float(orig_row2[v]), "row2 all-zero guard must leave logits untouched");
+        require(std::isinf(val) && val < 0.0f, "row2 all-zero mask must set all logits to -inf");
     }
     // Verify Row 3: only token 42 finite
     for (int v = 0; v < vocab_size; ++v) {
@@ -200,7 +200,7 @@ void test_mixed_batch_and_zero_guard(int vocab_size) {
     auto ids = d_out.download<uint32_t>(NS);
     require(ids[0] == static_cast<uint32_t>(vocab_size - 3), "greedy row0 must pick highest allowed token");
     require(ids[1] == 13u, "greedy row1 unconstrained must pick 13");
-    require(ids[2] == 31u, "greedy row2 all-zero guard must pick 31 without NaN");
+    require(ids[2] == 0u, "greedy row2 all-zero mask must not degrade to unmasked argmax 31");
     require(ids[3] == 42u, "greedy row3 must pick single allowed negative-logit token 42");
 
     // Stochastic sampling (T > 0, top_k > num_allowed, top_p = 1.0 and top_p = 0.9) across 64 steps!
@@ -208,7 +208,7 @@ void test_mixed_batch_and_zero_guard(int vocab_size) {
         std::vector<GpuSamplingParams> sp = {
             {777ULL, step, 1.2f, 1.0f, 50u, 0u},      // Row 0: 2 allowed, top_k=50, top_p=1.0
             {888ULL, step, 0.8f, 0.9f, 40u, 0u},      // Row 1: unconstrained
-            {999ULL, step, 1.0f, 0.95f, 20u, 0u},     // Row 2: all-zero guard (finite logits)
+            {999ULL, step, 1.0f, 0.95f, 20u, 0u},     // Row 2: all -inf row must stay finite-safe (deterministic fallback 0, no NaN)
             {555ULL, step, 1.5f, 1.0f, 100u, 0u},     // Row 3: 1 allowed, top_k=100, top_p=1.0
         };
         d_params.upload(sp);
@@ -218,7 +218,7 @@ void test_mixed_batch_and_zero_guard(int vocab_size) {
         require(sids[0] == 19u || sids[0] == static_cast<uint32_t>(vocab_size - 3),
                 "stochastic row0 sampled forbidden token " + std::to_string(sids[0]));
         require(sids[1] < static_cast<uint32_t>(vocab_size), "stochastic row1 out of range");
-        require(sids[2] < static_cast<uint32_t>(vocab_size), "stochastic row2 out of range");
+        require(sids[2] == 0u, "stochastic row2 all -inf must deterministically return fallback 0 without NaN");
         require(sids[3] == 42u, "stochastic row3 must always pick single allowed token 42, got " + std::to_string(sids[3]));
     }
 
