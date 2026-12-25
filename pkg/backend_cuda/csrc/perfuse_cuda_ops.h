@@ -133,6 +133,7 @@ int32_t perfuse_cuda_load_weight(
 );
 
 int32_t perfuse_cuda_finalize(uint64_t handle, uint32_t num_kv_blocks, uint32_t block_size);
+int32_t perfuse_cuda_is_healthy(uint64_t handle);
 
 // Device-wide memory and finalized weight placement, in bytes.
 typedef struct PerfuseCudaMemoryInfo {

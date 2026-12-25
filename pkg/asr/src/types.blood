@@ -10,12 +10,14 @@ pub enum Error {
 }
 
 /// Decodes validated 16 kHz mono PCM16 on the ASR worker.
-pub shareable service Backend {
+pub shareable service Backend default Disabled {
     fn transcribe(pcm: [u8], language: str, mode: str, cancelled: () -> bool) -> str fails { Error }
+    fn is_healthy() -> bool { true }
 }
 
 pub layer Disabled: Backend {
     fn transcribe(_pcm: [u8], _language: str, _mode: str, _cancelled: () -> bool) -> str fails { Error } {
         fail Error.Unavailable { msg: "ASR is not enabled" }
     }
+    fn is_healthy() -> bool { false }
 }

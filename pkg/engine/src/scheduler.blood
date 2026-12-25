@@ -4,6 +4,7 @@ namespace engine
 pub service EngineNotifier {
     fn wake()
     fn draft_round(_drafted: u32, _accepted: u32) {}
+    fn health_changed(_alive: bool, _model_healthy: bool, _reason: str) {}
 }
 
 pub layer NoopNotifier: EngineNotifier {
@@ -12,7 +13,7 @@ pub layer NoopNotifier: EngineNotifier {
 
 pub enum TokenEvent {
     Token { id: u32 }
-    Done { reason: core.FinishReason, completion_tokens: u64 }
+    Done { reason: core.FinishReason, completion_tokens: u64, cached_tokens: u64 = 0u64 }
     Failed { msg: str }
 }
 
@@ -86,13 +87,103 @@ priv linear struct SeqState {
     suffix_ready: bool = false
     max_new_tokens: u32
     sampling: core.SamplingParams
+    cached_tokens: u64 = 0u64
+    pending_events: Vec<TokenEvent> = []
+    pending_finish: bool = false
     blocks: Vec<kv.BlockLease>
     cancel: std.sync.Shared<std.sync.Atomic<bool>>
     tx: std.sync.Sink<TokenEvent>
 }
 
+@derive(Copy, Eq)
+priv enum SendOutcome {
+    Sent
+    Full
+    Closed
+}
+
 priv fn is_cancelled(cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
     std.sync.Shared.with<std.sync.Atomic<bool>, bool>(cancel, { a => a.load(std.sync.Ordering.Acquire) })
+}
+
+priv fn try_send_event_checked(tx: std.sync.Sink<TokenEvent>, move ev: TokenEvent) -> (SendOutcome, Option<TokenEvent>) {
+    match tx.try_send(move ev) {
+        .Ok(()) => (.Sent, .None)
+        .Err(.Full { item }) => (.Full, .Some(item))
+        .Err(.Closed { item: _ }) => (.Closed, .None)
+    }
+}
+
+priv fn flush_pending_events(mut s: SeqState) -> (SendOutcome, bool) {
+    if s.pending_events.is_empty() {
+        return (.Sent, false)
+    }
+    let old = std.mem.replace(mut s.pending_events, [])
+    let sent_any = false
+    let n = old.len()
+    let i = 0u64
+    while i < n {
+        let ev = old[i].clone()
+        let (outcome, back) = try_send_event_checked(s.tx, move ev)
+        match outcome {
+            .Sent => {
+                sent_any = true
+                i += 1u64
+            }
+            .Full => {
+                if back is .Some(item) {
+                    s.pending_events.push(move item)
+                }
+                i += 1u64
+                while i < n {
+                    s.pending_events.push(old[i].clone())
+                    i += 1u64
+                }
+                return (.Full, sent_any)
+            }
+            .Closed => {
+                return (.Closed, sent_any)
+            }
+        }
+    }
+    (.Sent, sent_any)
+}
+
+priv fn enqueue_or_send(mut s: SeqState, move ev: TokenEvent) -> (SendOutcome, bool) {
+    if !s.pending_events.is_empty() {
+        let (flushed, sent_any) = flush_pending_events(mut s)
+        match flushed {
+            .Closed => return (.Closed, sent_any)
+            .Full => {
+                s.pending_events.push(move ev)
+                return (.Full, sent_any)
+            }
+            .Sent => {
+                let (outcome, back) = try_send_event_checked(s.tx, move ev)
+                match outcome {
+                    .Sent => return (.Sent, true)
+                    .Full => {
+                        if back is .Some(item) {
+                            s.pending_events.push(move item)
+                        }
+                        return (.Full, sent_any)
+                    }
+                    .Closed => return (.Closed, sent_any)
+                }
+            }
+        }
+    }
+    let (outcome, back) = try_send_event_checked(s.tx, move ev)
+    match outcome {
+        .Sent => (.Sent, true)
+        .Full => {
+            if back is .Some(item) {
+                s.pending_events.push(move item)
+            }
+            (.Full, false)
+        }
+        .Closed => (.Closed, false)
+    }
 }
 
 priv fn try_send_event(tx: std.sync.Sink<TokenEvent>, move ev: TokenEvent) -> bool {
@@ -137,7 +228,11 @@ priv fn seq_fail_and_drop(
 }
 
 priv fn seq_send_done(s: SeqState, reason: core.FinishReason) -> bool {
-    try_send_event(s.tx, TokenEvent.Done { reason, completion_tokens: s.generated_count.to_u64() })
+    try_send_event(s.tx, TokenEvent.Done {
+        reason,
+        completion_tokens: s.generated_count.to_u64(),
+        cached_tokens: s.cached_tokens,
+    })
 }
 
 priv fn seq_done_and_drop(
@@ -148,6 +243,58 @@ priv fn seq_done_and_drop(
 ) needs { core.ModelRunner } {
     let _ = seq_send_done(s, reason)
     seq_drop(move s, mut alloc, model)
+}
+
+/// Flushes buffered backpressured events for running sequences. Drops any sequence whose
+/// channel closed or whose final Done event finished flushing (when no GPU ticket is in flight).
+priv fn flush_running_pending(
+    mut running: Vec<SeqState>,
+    mut alloc: kv.BlockAllocator,
+    model: core.LoadedModel,
+) -> bool needs { core.ModelRunner } {
+    let has_pending = for i in 0u64..running.len() {
+        if !running[i].pending_events.is_empty() || running[i].pending_finish { break true }
+    } else { false }
+    if !has_pending {
+        return false
+    }
+    let sent_any = false
+    let old = std.mem.replace(mut running, Vec.new_linear<SeqState>())
+    std.Vec.drain_with(move old, { move s =>
+        if is_cancelled(s.cancel) {
+            if s.sample_slot < 0i32 {
+                seq_drop(move s, mut alloc, model)
+            } else {
+                s.pending_events.clear()
+                running.push_linear(move s)
+            }
+            return
+        }
+        let (outcome, flushed) = flush_pending_events(mut s)
+        if flushed { sent_any = true }
+        match outcome {
+            .Closed => {
+                if s.sample_slot < 0i32 {
+                    seq_drop(move s, mut alloc, model)
+                } else {
+                    s.pending_finish = true
+                    s.pending_events.clear()
+                    running.push_linear(move s)
+                }
+            }
+            .Sent => {
+                if s.pending_finish && s.sample_slot < 0i32 {
+                    seq_drop(move s, mut alloc, model)
+                } else {
+                    running.push_linear(move s)
+                }
+            }
+            .Full => {
+                running.push_linear(move s)
+            }
+        }
+    })
+    sent_any
 }
 
 priv fn enqueue(move request: EngineRequest, mut waiting: Vec<SeqState>, mut seq_id: u64) {
@@ -295,6 +442,7 @@ priv fn decoding(s: SeqState) -> bool {
 }
 
 priv fn can_advance(s: SeqState, capacity: u64) -> bool {
+    s.pending_events.is_empty() && !s.pending_finish &&
     s.num_computed.to_u64() < capacity && (s.sample_slot < 0i32 || s.generated_count + 1u32 < s.max_new_tokens) &&
         !is_cancelled(s.cancel) && s.media_error.is_none()
 }
@@ -416,6 +564,9 @@ priv fn admit_waiting(
             } else if s.images.is_empty() {
                 alloc.reuse(s.all_tokens, mut s.blocks)
             } else { 0u64 }
+            if !s.ever_submitted && s.cached_tokens == 0u64 && start > 0u64 {
+                s.cached_tokens = start
+            }
             s.num_computed = start.to_u32()
             s.published = start / alloc.block_size.to_u64()
             let want = std.num.min(n - start, budget)
@@ -489,7 +640,9 @@ priv fn collect(
     }
 }
 
-/// Delivers one sampled/verified token. Returns `.None` if the sequence finished or dropped.
+/// Delivers one sampled/verified token. Returns `.None` if the sequence finished or closed.
+/// Distinguishes `.Closed` (client disconnected: drop immediately) from `.Full` (downstream
+/// backpressure: buffer event and pause advancing the sequence until channel space frees up).
 priv fn deliver_token(
     model: core.LoadedModel,
     mut alloc: kv.BlockAllocator,
@@ -500,15 +653,34 @@ priv fn deliver_token(
 ) -> Option<SeqState> needs { core.ModelRunner } {
     s.generated_count += 1u32
     if model.meta.is_eos(id) {
-        seq_done_and_drop(move s, .Stop, mut alloc, model)
+        let (outcome, _) = enqueue_or_send(mut s, TokenEvent.Done {
+            reason: .Stop,
+            completion_tokens: s.generated_count.to_u64(),
+            cached_tokens: s.cached_tokens,
+        })
+        if outcome is .Full {
+            s.pending_finish = true
+            return Option<SeqState>.Some(move s)
+        }
+        seq_drop(move s, mut alloc, model)
         return Option<SeqState>.None
     }
-    if !try_send_event(s.tx, TokenEvent.Token { id }) {
+    let (tok_outcome, _) = enqueue_or_send(mut s, TokenEvent.Token { id })
+    if tok_outcome is .Closed {
         seq_drop(move s, mut alloc, model)
         return Option<SeqState>.None
     }
     if s.generated_count >= s.max_new_tokens || computed >= capacity {
-        seq_done_and_drop(move s, .Length, mut alloc, model)
+        let (done_outcome, _) = enqueue_or_send(mut s, TokenEvent.Done {
+            reason: .Length,
+            completion_tokens: s.generated_count.to_u64(),
+            cached_tokens: s.cached_tokens,
+        })
+        if done_outcome is .Full {
+            s.pending_finish = true
+            return Option<SeqState>.Some(move s)
+        }
+        seq_drop(move s, mut alloc, model)
         return Option<SeqState>.None
     }
     s.all_tokens.push(id)
@@ -546,6 +718,23 @@ priv fn retire(
             let reason = msg.clone()
             seq_fail_and_drop(move s, reason, mut alloc, model)
             sent = true
+            return
+        }
+        if s.pending_finish {
+            // Discard any in-flight lookahead sample now that the sequence already reached finish.
+            let (outcome, flushed) = flush_pending_events(mut s)
+            if flushed { sent = true }
+            s.step_tokens = 0u32
+            s.sample_slot = s.next_slot
+            s.next_slot = -1i32
+            if s.sample_slot < 0i32 && !(outcome is .Full) {
+                seq_drop(move s, mut alloc, model)
+                return
+            }
+            if outcome is .Closed {
+                s.pending_events.clear()
+            }
+            running.push_linear(move s)
             return
         }
         if s.images.is_empty() {
@@ -599,6 +788,18 @@ priv fn retire_sync(
             sent = true
             return
         }
+        if s.pending_finish {
+            let (outcome, flushed) = flush_pending_events(mut s)
+            if flushed { sent = true }
+            s.step_tokens = 0u32
+            s.next_slot = -1i32
+            if !(outcome is .Full) {
+                seq_drop(move s, mut alloc, model)
+                return
+            }
+            running.push_linear(move s)
+            return
+        }
         if submit_error is .Some(msg) {
             if s.step_tokens > 0u32 {
                 seq_fail_and_drop(move s, msg.clone(), mut alloc, model)
@@ -642,13 +843,16 @@ priv fn step_once_mtp(
     capacity: u64,
 ) -> bool needs { core.ModelRunner } {
     assert cfg.mode == .Solo
-    let drafts = solo_mtp_drafts(running, waiting, alloc, capacity, cfg)
+    let flushed = flush_running_pending(mut running, mut alloc, model)
+    let can_mtp = !running.is_empty() && running[0].pending_events.is_empty() && !running[0].pending_finish
+    let drafts = if can_mtp { solo_mtp_drafts(running, waiting, alloc, capacity, cfg) } else { 0u32 }
     if drafts > 0u32 {
         solo.primary_streak = 0u32
-        return run_mtp_round(model, mut alloc, mut running, mut batch, mut out, capacity, drafts, mut solo,
+        let ran = run_mtp_round(model, mut alloc, mut running, mut batch, mut out, capacity, drafts, mut solo,
             solo_prefix_snapshot_enabled(model, cfg))
+        return ran || flushed
     }
-    let sent = schedule_solo(mut solo, mut waiting, mut running, mut alloc, model, capacity, false, cfg)
+    let sent = schedule_solo(mut solo, mut waiting, mut running, mut alloc, model, capacity, false, cfg) || flushed
     build_batch(mut running, alloc.block_size, mut batch)
     solo_mark_batch_purity(mut running, batch, cfg.max_num_batched_tokens.to_u64())
     let (capture_seq, capture_len) = solo_capture_candidate(model, cfg, alloc, running, batch, false)
@@ -706,6 +910,7 @@ priv fn step_once(
         assert pending.is_none()
         return step_once_mtp(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, capacity)
     }
+    let flushed = flush_running_pending(mut running, mut alloc, model)
     let sent = match cfg.mode {
         .Parallel => {
             let budget = cfg.max_num_batched_tokens.to_u64()
@@ -713,7 +918,7 @@ priv fn step_once(
             admit_waiting(mut waiting, mut running, mut alloc, model, mut budget, capacity, cfg.max_num_seqs.to_u64())
         }
         .Solo => schedule_solo(mut solo, mut waiting, mut running, mut alloc, model, capacity, pending.is_some(), cfg)
-    }
+    } || flushed
     build_batch(mut running, alloc.block_size, mut batch)
     if cfg.mode == .Solo {
         solo_mark_batch_purity(mut running, batch, cfg.max_num_batched_tokens.to_u64())
@@ -808,6 +1013,10 @@ pub fn run_engine_actor(
     let pending: Option<core.StepTicket> = .None
     let solo = SoloState {}
     defer solo_close(move solo, mut alloc, model)
+    let init_healthy = model.is_healthy()
+    EngineNotifier.health_changed(true, init_healthy, if init_healthy { "" } else { "model backend unhealthy" })
+    defer EngineNotifier.health_changed(false, false, "engine actor stopped")
+    let last_healthy = init_healthy
 
     while true {
         let need_block = waiting.is_empty() && running.is_empty() && pending.is_none()
@@ -816,6 +1025,11 @@ pub fn run_engine_actor(
             break
         }
         let woke = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out_tokens, mut pending)
+        let now_healthy = model.is_healthy()
+        if now_healthy != last_healthy {
+            last_healthy = now_healthy
+            EngineNotifier.health_changed(true, now_healthy, if now_healthy { "" } else { "model backend unhealthy" })
+        }
         if cfg.record_draft_stats && solo.last_drafts > 0u32 {
             EngineNotifier.draft_round(solo.last_drafts, solo.last_accepted)
             solo.last_drafts = 0u32
@@ -823,7 +1037,14 @@ pub fn run_engine_actor(
         if woke {
             EngineNotifier.wake()
         } else if pending.is_none() && !running.is_empty() {
-            // No text work is in flight while waiting for media. Wake early on new requests.
+            // Wake the HTTP reactor when a sequence is backpressured on ev_ch so it drains promptly.
+            let backpressured = for i in 0u64..running.len() {
+                if !running[i].pending_events.is_empty() || running[i].pending_finish { break true }
+            } else { false }
+            if backpressured {
+                EngineNotifier.wake()
+            }
+            // No text work is in flight while waiting for media or ev_ch drain. Wake early on new requests.
             if cmd_rx.recv_timeout(100000u64) is .Ok(req) {
                 enqueue(move req, mut waiting, mut next_seq_id)
             }

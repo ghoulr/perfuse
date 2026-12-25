@@ -271,10 +271,15 @@ test "unconfigured ASR preserves existing health, models, and 404 on transcripti
                 if (try srv_ch.recv()) is .Ok(wsrv) {
                     let stats = std.sync.Shared.new_mutex(DraftStats {})
                     defer std.sync.Shared.release_mutex(move stats)
+                    let health = engine_health_new()
+                    defer std.sync.Shared.release_mutex(move health)
+                    let token_cache = tokenizer.TokenCache.new()
+                    defer token_cache.release()
                     let flights = flights_store_new()
                     defer flights_store_drop(move flights)
                     provide {
-                        OpenAiExchange(false, true, .None, "", "qwen4-35b-a3b", 1700000000u64, false, 4096u32, 8u64, tok_copy, tx, stats, flights, GenerationDefaults {}),
+                        asr.Disabled,
+                        OpenAiExchange(false, true, .None, "", "qwen4-35b-a3b", 1700000000u64, false, 4096u32, 8u64, tok_copy, token_cache, tx, stats, health, flights, GenerationDefaults {}),
                         http.Ticker.None,
                         http.SseHub.None,
                         http.WorkerLane.None,
@@ -319,37 +324,42 @@ test "unconfigured ASR preserves existing health, models, and 404 on transcripti
 
 priv fn run_test_api_with_asr(
     move wsrv: http.BoundServer,
-    tok_copy: tokenizer.Tokenizer,
+    tok_shared: std.sync.Shared<tokenizer.Tokenizer>,
     tx: std.sync.Sink<engine.EngineRequest>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, ApiMockAsrCtrl } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, ApiMockAsrCtrl } {
     let stats = std.sync.Shared.new_mutex(DraftStats {})
     defer std.sync.Shared.release_mutex(move stats)
+    let health = engine_health_new()
+    defer std.sync.Shared.release_mutex(move health)
+    let token_cache = tokenizer.TokenCache.new()
+    defer token_cache.release()
     let flights = flights_store_new()
     defer flights_store_drop(move flights)
-    if (try http.WorkerPool.new(asr_worker_config())) is .Ok(pool) {
-        defer pool.release()
-        provide { http.SseHub.None, TestTranscriber, AsrWorkerHandler(flights) } {
-            scope {
-                let t_pool = fork { pool.run() }
-                provide {
-                    OpenAiExchange(false, true, .None, "", "qwen4-35b-a3b", 1700000000u64, true, 4096u32, 8u64, tok_copy, tx, stats, flights, GenerationDefaults {}),
-                    http.Ticker.None,
-                    http.WorkerLane.FromPool(pool),
-                    http.PipeLane.None,
-                } {
-                    try {
-                        wsrv.run()?
-                    } catch {
-                        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("HTTP test server I/O failure"); assert false }
-                        conflict => { std.sys.Stdio.eprintln("Test route conflict: $conflict"); assert false }
-                    }
-                }
-                pool.close()
-                std.tasks.Task.cancel(move t_pool)
-            }
+    provide { TestTranscriber } {
+        let err = run_reactor_with_workers(
+            move wsrv,
+            move Option<std.sys.SignalWatcher>.None,
+            false,
+            true,
+            .None,
+            "",
+            "qwen4-35b-a3b",
+            1700000000u64,
+            true,
+            4096u32,
+            8u64,
+            tok_shared,
+            token_cache,
+            tx,
+            stats,
+            health,
+            flights,
+            GenerationDefaults {},
+        )
+        if err is .Some(msg) {
+            std.sys.Stdio.eprintln("Test server error: $msg")
+            assert false
         }
-    } else {
-        http.BoundServer.close(move wsrv)
     }
 }
 
@@ -468,9 +478,8 @@ test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps
                 defer std.sync.Sink.release(move tx)
                 let tok_ref = tok_shared.share()
                 defer std.sync.Shared.release(move tok_ref)
-                let tok_copy = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(tok_ref, { t => t.clone() })
                 if (try api_srv_ch.recv()) is .Ok(wsrv) {
-                    run_test_api_with_asr(move wsrv, tok_copy, tx)
+                    run_test_api_with_asr(move wsrv, tok_ref, tx)
                 }
             }
 
@@ -510,9 +519,13 @@ test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps
                 assert r_big.status == 200u16
                 assert std.text.from_utf8_slice(r_big.body.view_of())? == r#"{"text":"ok:1120000"}"#
 
-                // Verify /v1/chat/completions keeps its 1 MiB Config.max_body cap (413 on >1 MiB).
-                let r_chat_big = test_post(api_port, "/v1/chat/completions", "application/json", big_audio.view_of())?
-                assert r_chat_big.status == 413u16
+                // Verify /v1/chat/completions enforces derived max_body (2 MiB for max_seq_len=4096):
+                // >1 MiB is accepted by HTTP framing (returns 400 on non-JSON body), >2 MiB returns 413.
+                let r_chat_1m = test_post(api_port, "/v1/chat/completions", "application/json", big_audio.view_of())?
+                assert r_chat_1m.status == 400u16
+                let over_2m = std.Vec.zeroed_u8(2u64 * 1048576u64 + 64u64)
+                let r_chat_over = test_post(api_port, "/v1/chat/completions", "application/json", over_2m.view_of())?
+                assert r_chat_over.status == 413u16
 
                 // Validation errors: bad Content-Type -> 400, unknown model -> 404.
                 let r_badct = test_post(api_port, "/v1/audio/transcriptions", "application/json", b"{}")?
@@ -587,4 +600,281 @@ test "sampling defaults and JSON reject overflow and accidental greedy decoding"
     let overflow: [u8] = r#"{"model":"m","prompt":"hi","max_completion_tokens":4294967296}"#
     assert (try parse_completion_request(underflow, cfg)).is_err()
     assert (try parse_completion_request(overflow, cfg)).is_err()
+}
+
+test "derive_llm_max_body scales with effective_max_seq_len and vision mode" {
+    assert derive_llm_max_body(4096u32, false) == 2u64 * 1048576u64
+    assert derive_llm_max_body(262144u32, false) == 2u64 * 1048576u64
+    assert derive_llm_max_body(524288u32, false) == 4u64 * 1048576u64
+    assert derive_llm_max_body(4096u32, true) == 26u64 * 1048576u64
+    assert derive_llm_max_body(524288u32, true) == 28u64 * 1048576u64
+}
+
+test "real /health returns 503 with llm_ok=false and reason when model or actor is unhealthy" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let tok = make_test_tokenizer()?
+        let tok_shared = std.sync.Shared.new(tok)
+        defer std.sync.Shared.release(move tok_shared)
+
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig {
+            config: http.Config { max_body: CONTROL_ROUTE_MAX_BODY },
+            drain_ms: 500u64,
+        })?
+        defer handle.release()
+        let port = srv.port()
+        let h_cli = handle.share()
+        defer h_cli.release()
+
+        let srv_ch = std.sync.Channel.new<http.BoundServer>(1u64)
+        match srv_ch.try_send(move srv) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => http.BoundServer.close(move item)
+            .Err(.Closed { item }) => http.BoundServer.close(move item)
+        }
+        defer std.sync.Channel.close_drain(move srv_ch, { move s => http.BoundServer.close(move s) })
+
+        let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(4u64)
+        let cmd_tx = cmd_ch.sink()
+        defer std.sync.Sink.release(move cmd_tx)
+        defer std.sync.Channel.close_drain(move cmd_ch, { move r => engine.EngineRequest.drop_unused(move r) })
+
+        let health = engine_health_new(true, true, "")
+        defer std.sync.Shared.release_mutex(move health)
+
+        let ok = scope {
+            let t_srv = fork {
+                let tx = cmd_tx.share()
+                defer std.sync.Sink.release(move tx)
+                let tref = tok_shared.share()
+                defer std.sync.Shared.release(move tref)
+                let href = health.share()
+                defer std.sync.Shared.release_mutex(move href)
+                if (try srv_ch.recv()) is .Ok(wsrv) {
+                    let stats = std.sync.Shared.new_mutex(DraftStats {})
+                    defer std.sync.Shared.release_mutex(move stats)
+                    let token_cache = tokenizer.TokenCache.new()
+                    defer token_cache.release()
+                    let flights = flights_store_new()
+                    defer flights_store_drop(move flights)
+                    let err = provide { asr.Disabled } {
+                        run_reactor_with_workers(
+                            move wsrv,
+                            move Option<std.sys.SignalWatcher>.None,
+                            false,
+                            true,
+                            .None,
+                            "",
+                            "qwen4-35b-a3b",
+                            1700000000u64,
+                            false,
+                            4096u32,
+                            8u64,
+                            tref,
+                            token_cache,
+                            tx,
+                            stats,
+                            href,
+                            flights,
+                            GenerationDefaults {},
+                        )
+                    }
+                    assert err.is_none()
+                }
+            }
+
+            let res = try {
+                let r_ok = test_get(port, "/health")?
+                assert r_ok.status == 200u16
+
+                // Mark CUDA model poisoned -> 503 with llm_ok=false and reason.
+                std.sync.Shared.with_mutex(health, { mut h =>
+                    h.model_healthy = false
+                    h.reason = "model backend unhealthy"
+                })
+                let r_bad = test_get(port, "/health")?
+                assert r_bad.status == 503u16
+                let cb = std.json.Cursor.new(r_bad.body.view_of())
+                assert cb.field("status")?.as_str()? == "unhealthy"
+                assert !cb.field("ok")?.as_bool()?
+                assert !cb.field("llm_ok")?.as_bool()?
+                assert cb.field("reason")?.as_str()? == "model backend unhealthy"
+
+                // Mark engine actor stopped -> 503 with reason.
+                std.sync.Shared.with_mutex(health, { mut h =>
+                    h.alive = false
+                    h.model_healthy = true
+                    h.reason = ""
+                })
+                let r_dead = test_get(port, "/health")?
+                assert r_dead.status == 503u16
+                let cd = std.json.Cursor.new(r_dead.body.view_of())
+                assert !cd.field("llm_ok")?.as_bool()?
+                assert cd.field("reason")?.as_str()? == "engine actor is not running"
+                true
+            } catch {
+                _ => { std.sys.Stdio.eprintln("Unexpected /health 503 test failure"); false }
+            }
+
+            h_cli.shutdown()
+            std.tasks.Task.join_ok<()>(move t_srv)
+            res
+        }
+        assert ok
+    }
+}
+
+test "large LLM request preprocessing runs on CPU worker pool without blocking SSE or /health" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let tok = make_test_tokenizer()?
+        let tok_shared = std.sync.Shared.new(tok.clone())
+        defer std.sync.Shared.release(move tok_shared)
+
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig {
+            config: http.Config { max_body: CONTROL_ROUTE_MAX_BODY },
+            drain_ms: 500u64,
+        })?
+        defer handle.release()
+        let port = srv.port()
+        let h_cli = handle.share()
+        defer h_cli.release()
+        let wake = handle.share()
+        defer wake.release()
+
+        let srv_ch = std.sync.Channel.new<http.BoundServer>(1u64)
+        match srv_ch.try_send(move srv) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => http.BoundServer.close(move item)
+            .Err(.Closed { item }) => http.BoundServer.close(move item)
+        }
+        defer std.sync.Channel.close_drain(move srv_ch, { move s => http.BoundServer.close(move s) })
+
+        let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(8u64)
+        let cmd_tx = cmd_ch.sink()
+        defer std.sync.Sink.release(move cmd_tx)
+        let cmd_close_tx = cmd_ch.sink()
+        defer std.sync.Sink.release(move cmd_close_tx)
+        defer std.sync.Channel.close_drain(move cmd_ch, { move r => engine.EngineRequest.drop_unused(move r) })
+
+        let ok = scope {
+            let t_engine = fork {
+                let w = wake.share()
+                defer w.release()
+                let tref = tok_shared.share()
+                defer std.sync.Shared.release(move tref)
+                let tcopy = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(tref, { t => t.clone() })
+                while true {
+                    let req = match (try cmd_ch.recv()) {
+                        .Ok(r) => move r
+                        .Err(_) => break
+                    }
+                    let out_ids: Vec<u32> = []
+                    tcopy.encode_segment("ok", false, mut out_ids)
+                    let count = out_ids.len()
+                    for id in out_ids {
+                        let _ = req.tx.try_send(engine.TokenEvent.Token { id })
+                        w.wake()
+                    }
+                    let _ = req.tx.try_send(engine.TokenEvent.Done {
+                        reason: core.FinishReason.Stop,
+                        completion_tokens: count,
+                    })
+                    w.wake()
+                    engine.EngineRequest.drop_unused(move req)
+                }
+            }
+
+            let t_srv = fork {
+                let tx = cmd_tx.share()
+                defer std.sync.Sink.release(move tx)
+                let tref = tok_shared.share()
+                defer std.sync.Shared.release(move tref)
+                if (try srv_ch.recv()) is .Ok(wsrv) {
+                    let stats = std.sync.Shared.new_mutex(DraftStats {})
+                    defer std.sync.Shared.release_mutex(move stats)
+                    let health = engine_health_new()
+                    defer std.sync.Shared.release_mutex(move health)
+                    let token_cache = tokenizer.TokenCache.new()
+                    defer token_cache.release()
+                    let flights = flights_store_new()
+                    defer flights_store_drop(move flights)
+                    let err = provide { asr.Disabled } {
+                        run_reactor_with_workers(
+                            move wsrv,
+                            move Option<std.sys.SignalWatcher>.None,
+                            false,
+                            false,
+                            .None,
+                            "",
+                            "qwen3",
+                            1700000000u64,
+                            false,
+                            1_500_000u32,
+                            8u64,
+                            tref,
+                            token_cache,
+                            tx,
+                            stats,
+                            health,
+                            flights,
+                            GenerationDefaults {},
+                        )
+                    }
+                    assert err.is_none()
+                }
+            }
+
+            // Build a >1 MiB valid JSON chat request (tests both derived max_body and CPU worker offload).
+            let pad = std.text.Builder.new()
+            for _ in 0u64..17000u64 {
+                pad.push_str("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda ")
+            }
+            let big_json = "{\"model\":\"qwen3\",\"messages\":[{\"role\":\"user\",\"content\":\"${pad.finish()}\"}],\"max_tokens\":8}"
+            let big_bytes: [u8] = big_json
+            assert big_bytes.len() > 1048576u64
+
+            let big_shared = std.sync.Shared.new(big_json)
+            defer std.sync.Shared.release(move big_shared)
+
+            let t_big = fork {
+                let bs_ref = big_shared.share()
+                defer std.sync.Shared.release(move bs_ref)
+                let s = std.sync.Shared.with<str, str>(bs_ref, { x => x.clone() })
+                let sb: [u8] = s
+                try {
+                    let r = test_post(port, "/v1/chat/completions", "application/json", sb)?
+                    r.status == 200u16
+                } catch {
+                    _ => false
+                }
+            }
+            let t_sse = fork {
+                let req_body: [u8] = r#"{"model":"qwen3","messages":[{"role":"user","content":"ping"}],"stream":true}"#
+                let raw = std.bytes.Bytes.with_capacity(256u64 + req_body.len())
+                raw.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${req_body.len()}\r\nConnection: close\r\n\r\n")
+                raw.push_bytes(req_body)
+                try {
+                    let resp = test_http_raw(port, raw.view_of())?
+                    let text = std.text.from_utf8_slice(resp.view_of())?
+                    text.contains("text/event-stream") && text.contains("data: [DONE]")
+                } catch {
+                    _ => false
+                }
+            }
+            let health_ok = try {
+                let rh = test_get(port, "/health")?
+                rh.status == 200u16
+            } catch {
+                _ => false
+            }
+            let big_ok = std.tasks.Task.join_ok<bool>(move t_big)
+            let sse_ok = std.tasks.Task.join_ok<bool>(move t_sse)
+
+            h_cli.shutdown()
+            std.sync.Sink.close(cmd_close_tx)
+            std.tasks.Task.join_ok<()>(move t_srv)
+            std.tasks.Task.join_ok<()>(move t_engine)
+            health_ok && big_ok && sse_ok
+        }
+        assert ok
+    }
 }

@@ -249,6 +249,24 @@ priv fn append_model(mut w: std.json.Writer, id: str, created: u64) {
     w.end_object()
 }
 
+priv fn write_usage_object(
+    mut w: std.json.Writer,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cached_tokens: u64,
+) {
+    w.key("usage")
+    w.begin_object()
+    w.field_u64("prompt_tokens", prompt_tokens)
+    w.field_u64("completion_tokens", completion_tokens)
+    w.field_u64("total_tokens", prompt_tokens + completion_tokens)
+    w.key("prompt_tokens_details")
+    w.begin_object()
+    w.field_u64("cached_tokens", cached_tokens)
+    w.end_object()
+    w.end_object()
+}
+
 pub fn encode_chat_response_json(
     req_id: str,
     created: u64,
@@ -257,6 +275,7 @@ pub fn encode_chat_response_json(
     finish_reason: core.FinishReason,
     prompt_tokens: u64,
     completion_tokens: u64,
+    cached_tokens: u64 = 0u64,
 ) -> str {
     let w = std.json.Writer.with_capacity(256u64 + content.len())
     w.begin_object()
@@ -276,12 +295,7 @@ pub fn encode_chat_response_json(
     w.field_str("finish_reason", finish_reason_str(finish_reason))
     w.end_object()
     w.end_array()
-    w.key("usage")
-    w.begin_object()
-    w.field_u64("prompt_tokens", prompt_tokens)
-    w.field_u64("completion_tokens", completion_tokens)
-    w.field_u64("total_tokens", prompt_tokens + completion_tokens)
-    w.end_object()
+    write_usage_object(mut w, prompt_tokens, completion_tokens, cached_tokens)
     w.end_object()
     w.finish()
 }
@@ -331,6 +345,7 @@ pub fn encode_completion_response_json(
     finish_reason: core.FinishReason,
     prompt_tokens: u64,
     completion_tokens: u64,
+    cached_tokens: u64 = 0u64,
 ) -> str {
     let w = std.json.Writer.with_capacity(256u64 + text.len())
     w.begin_object()
@@ -347,12 +362,7 @@ pub fn encode_completion_response_json(
     w.field_str("finish_reason", finish_reason_str(finish_reason))
     w.end_object()
     w.end_array()
-    w.key("usage")
-    w.begin_object()
-    w.field_u64("prompt_tokens", prompt_tokens)
-    w.field_u64("completion_tokens", completion_tokens)
-    w.field_u64("total_tokens", prompt_tokens + completion_tokens)
-    w.end_object()
+    write_usage_object(mut w, prompt_tokens, completion_tokens, cached_tokens)
     w.end_object()
     w.finish()
 }
@@ -393,6 +403,7 @@ pub fn encode_usage_chunk_json(
     is_chat: bool,
     prompt_tokens: u64,
     completion_tokens: u64,
+    cached_tokens: u64 = 0u64,
 ) -> str {
     let w = std.json.Writer.with_capacity(256u64)
     w.begin_object()
@@ -403,12 +414,7 @@ pub fn encode_usage_chunk_json(
     w.key("choices")
     w.begin_array()
     w.end_array()
-    w.key("usage")
-    w.begin_object()
-    w.field_u64("prompt_tokens", prompt_tokens)
-    w.field_u64("completion_tokens", completion_tokens)
-    w.field_u64("total_tokens", prompt_tokens + completion_tokens)
-    w.end_object()
+    write_usage_object(mut w, prompt_tokens, completion_tokens, cached_tokens)
     w.end_object()
     w.finish()
 }

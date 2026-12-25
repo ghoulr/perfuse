@@ -3,6 +3,7 @@ namespace backend_cuda
 pub struct SpeechState {
     handle: u64
     model: asr.Cohere
+    healthy: bool = true
 }
 
 pub linear struct NativeAsr {
@@ -59,28 +60,32 @@ pub fn NativeAsr.close(move native: NativeAsr) needs { CudaFfi } {
     CudaFfi.asr_destroy(handle)
 }
 
-priv fn speech_failure(handle: u64, msg: str) -> asr.Error needs { CudaFfi } {
-    if CudaFfi.asr_cancel(handle) != 0i32 {
+priv fn speech_failure(mut speech: SpeechState, msg: str) -> asr.Error needs { CudaFfi } {
+    if CudaFfi.asr_cancel(speech.handle) != 0i32 {
+        speech.healthy = false
         return asr.Error.Unavailable { msg: "$msg, drain failed: ${fetch_last_error()}" }
     }
     asr.Error.Unavailable { msg: msg.clone() }
 }
 
-priv fn transcribe_pcm(speech: SpeechState, pcm: [u8], language: str, mode: str, cancelled: () -> bool) -> str needs { CudaFfi, std.sys.Clock } fails { asr.Error } {
+priv fn transcribe_pcm(mut speech: SpeechState, pcm: [u8], language: str, mode: str, cancelled: () -> bool) -> str needs { CudaFfi, std.sys.Clock } fails { asr.Error } {
+    if !speech.healthy || speech.handle == 0u64 {
+        fail asr.Error.Unavailable { msg: "ASR backend is unhealthy" }
+    }
     let prompt = speech.model.prompt_for(language, mode)?
     let h = speech.handle
     let tokens: [u32; 512] = [0u32; 512]
     let count = 0u32
     if cancelled() { fail asr.Error.Unavailable { msg: "ASR request cancelled" } }
     if CudaFfi.asr_submit(h, pcm, prompt.view_of()) != 0i32 {
-        fail speech_failure(h, fetch_last_error())
+        fail speech_failure(mut speech, fetch_last_error())
     }
     loop {
         if cancelled() {
-            fail speech_failure(h, "ASR request cancelled")
+            fail speech_failure(mut speech, "ASR request cancelled")
         }
         let status = CudaFfi.asr_poll(h, mut tokens, mut count)
-        if status < 0i32 { fail speech_failure(h, fetch_last_error()) }
+        if status < 0i32 { fail speech_failure(mut speech, fetch_last_error()) }
         if status == 0i32 { break }
         std.sys.Clock.sleep(std.time.nanos(500000u64))
     }
@@ -89,9 +94,13 @@ priv fn transcribe_pcm(speech: SpeechState, pcm: [u8], language: str, mode: str,
 
 pub layer CohereBackend(native: std.sync.Shared<std.sync.Mutex<SpeechState>>): asr.Backend needs { CudaFfi, std.sys.Clock } {
     fn transcribe(pcm: [u8], language: str, mode: str, cancelled: () -> bool) -> str fails { asr.Error } {
-        let res: Result<str, asr.Error> = std.sync.Shared.with_mutex(native, { state =>
-            try transcribe_pcm(state, pcm, language, mode, cancelled)
+        let res: Result<str, asr.Error> = std.sync.Shared.with_mutex(native, { mut state =>
+            try transcribe_pcm(mut state, pcm, language, mode, cancelled)
         })
         res?
+    }
+
+    fn is_healthy() -> bool {
+        std.sync.Shared.with_mutex(native, { state => state.healthy && state.handle != 0u64 })
     }
 }

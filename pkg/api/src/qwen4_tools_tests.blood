@@ -239,7 +239,7 @@ test "Qwen4ToolStreamParser distinguishes control tokens from literal text and h
         text1.push(d.content)
         calls1 = calls1 + d.tool_calls.len()
     }
-    let tail1 = p1.finish()
+    let tail1 = p1.finish(tools.view_of())
     text1.push(tail1.content)
     assert calls1 == 0u64
     assert text1 == "Use <tool_call>\n<function=get_time>\n</function>\n</tool_call> format."
@@ -261,19 +261,43 @@ test "Qwen4ToolStreamParser distinguishes control tokens from literal text and h
     let r2 = ""
     let c2 = ""
     let tcs2: Vec<ParsedToolCall> = []
+    let tool_delta_count = 0u64
     for id in stream_ids {
         let d = p2.push_token(tok, id, tools.view_of())
         r2.push(d.reasoning)
         c2.push(d.content)
-        for tc in move d.tool_calls {
-            tcs2.push(move tc)
+        for td in move d.tool_calls {
+            tool_delta_count += 1u64
+            if td.id is .Some(cid) && td.name is .Some(fn_name) {
+                tcs2.push(ParsedToolCall { index: td.index, id: cid, name: fn_name, arguments_json: td.arguments })
+            } else {
+                for i in 0u64..tcs2.len() {
+                    if tcs2[i].index == td.index {
+                        tcs2[i].arguments_json.push(td.arguments)
+                        break
+                    }
+                }
+            }
         }
     }
-    let tail2 = p2.finish()
+    let tail2 = p2.finish(tools.view_of())
     r2.push(tail2.reasoning)
     c2.push(tail2.content)
+    for td in move tail2.tool_calls {
+        if td.id is .Some(cid) && td.name is .Some(fn_name) {
+            tcs2.push(ParsedToolCall { index: td.index, id: cid, name: fn_name, arguments_json: td.arguments })
+        } else {
+            for i in 0u64..tcs2.len() {
+                if tcs2[i].index == td.index {
+                    tcs2[i].arguments_json.push(td.arguments)
+                    break
+                }
+            }
+        }
+    }
     assert r2 == "思考中 <tool_call> 不触发"
     assert c2 == "好的"
+    assert tool_delta_count > 2u64
     assert tcs2.len() == 2u64
     assert tcs2[0].index == 0u64 && tcs2[0].id == "call_7_0" && tcs2[0].name == "write_file"
     let t0b: [u8] = tcs2[0].arguments_json
@@ -296,23 +320,48 @@ test "Qwen4ToolStreamParser distinguishes control tokens from literal text and h
     for id in trailing_ids {
         let d = p_trail.push_token(tok, id, tools.view_of())
         c_trail.push(d.content)
-        n_trail = n_trail + d.tool_calls.len()
+        for td in d.tool_calls {
+            if td.id.is_some() { n_trail = n_trail + 1u64 }
+        }
     }
-    let tail_trail = p_trail.finish()
+    let tail_trail = p_trail.finish(tools.view_of())
     c_trail.push(tail_trail.content)
     assert c_trail == "before" && n_trail == 1u64
 
-    // 4. Truncated stream inside <tool_call> (no </tool_call>) emits no broken tool call.
+    // 4. Truncated stream inside <tool_call> (max_tokens before </tool_call>) preserves
+    //    the already-emitted function header and partial parameter content instead of dropping it.
     let trunc_ids: Vec<u32> = [ctrl.tool_call_open]
-    tok.encode_segment("\n<function=get_time>\n", false, mut trunc_ids)
+    tok.encode_segment("\n<function=write_file>\n<parameter=path>\npartial_dir/file.txt", false, mut trunc_ids)
     let p3 = Qwen4ToolStreamParser.new(ctrl, false, 9u64)
-    let calls3 = 0u64
+    let tcs3: Vec<ParsedToolCall> = []
     for id in trunc_ids {
         let d = p3.push_token(tok, id, tools.view_of())
-        calls3 = calls3 + d.tool_calls.len()
+        for td in move d.tool_calls {
+            if td.id is .Some(cid) && td.name is .Some(fn_name) {
+                tcs3.push(ParsedToolCall { index: td.index, id: cid, name: fn_name, arguments_json: td.arguments })
+            } else {
+                for i in 0u64..tcs3.len() {
+                    if tcs3[i].index == td.index {
+                        tcs3[i].arguments_json.push(td.arguments)
+                        break
+                    }
+                }
+            }
+        }
     }
-    let tail3 = p3.finish()
-    assert calls3 == 0u64 && tail3.tool_calls.is_empty() && tail3.content.is_empty()
+    let tail3 = p3.finish(tools.view_of())
+    for td in move tail3.tool_calls {
+        for i in 0u64..tcs3.len() {
+            if tcs3[i].index == td.index {
+                tcs3[i].arguments_json.push(td.arguments)
+                break
+            }
+        }
+    }
+    assert tcs3.len() == 1u64
+    assert tcs3[0].name == "write_file"
+    assert tcs3[0].arguments_json.contains("partial_dir/file.txt")
+    assert tail3.content.is_empty()
 }
 
 priv fn post_chat_raw(port: u16, body: [u8]) -> Vec<u8>
@@ -407,25 +456,41 @@ test "loopback HTTP serves Qwen4 non-streaming and streaming tool_calls, tool hi
                 if (try srv_ch.recv()) is .Ok(wsrv) {
                     let stats = std.sync.Shared.new_mutex(DraftStats {})
                     defer std.sync.Shared.release_mutex(move stats)
+                    let health = engine_health_new()
+                    defer std.sync.Shared.release_mutex(move health)
+                    let token_cache = tokenizer.TokenCache.new()
+                    defer token_cache.release()
                     let flights = flights_store_new()
                     defer flights_store_drop(move flights)
                     let defaults = GenerationDefaults {
                         sampling: core.SamplingParams { temperature: 0.75f32 },
                         max_tokens: .Some(384u32),
                     }
-                    provide {
-                        OpenAiExchange(false, true, .None, "", "qwen4-35b-a3b", 1700000000u64, false, 4096u32, 8u64, tcopy, tx, stats, flights, defaults),
-                        http.Ticker.None,
-                        http.SseHub.None,
-                        http.WorkerLane.None,
-                        http.PipeLane.None,
-                    } {
-                        try {
-                            wsrv.run()?
-                        } catch {
-                            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("HTTP test server I/O failure"); assert false }
-                            conflict => { std.sys.Stdio.eprintln("Test route conflict: $conflict"); assert false }
-                        }
+                    let err = provide { asr.Disabled } {
+                        run_reactor_with_workers(
+                            move wsrv,
+                            move Option<std.sys.SignalWatcher>.None,
+                            false,
+                            true,
+                            .None,
+                            "",
+                            "qwen4-35b-a3b",
+                            1700000000u64,
+                            false,
+                            4096u32,
+                            8u64,
+                            tref,
+                            token_cache,
+                            tx,
+                            stats,
+                            health,
+                            flights,
+                            defaults,
+                        )
+                    }
+                    if err is .Some(msg) {
+                        std.sys.Stdio.eprintln("HTTP test server error: $msg")
+                        assert false
                     }
                 }
             }
@@ -489,6 +554,263 @@ test "loopback HTTP serves Qwen4 non-streaming and streaming tool_calls, tool hi
                 true
             } catch {
                 _ => { std.sys.Stdio.eprintln("Unexpected Qwen4 tool HTTP test failure"); false }
+            }
+
+            h_cli.shutdown()
+            std.sync.Sink.close(cmd_close_tx)
+            std.tasks.Task.join_ok<()>(move t_srv)
+            std.tasks.Task.join_ok<()>(move t_engine)
+            res
+        }
+        assert ok
+    }
+}
+
+priv fn collect_stream_parser_chunks(
+    tok: tokenizer.Tokenizer,
+    ctrl: tokenizer.Qwen4ControlIds,
+    tools: [ToolSchema],
+    ids: [u32],
+    chunk_size: u64,
+    expect_thinking: bool,
+    parse_tools: bool,
+) -> (str, str, Vec<ParsedToolCall>, u64) {
+    let p = Qwen4ToolStreamParser.new(ctrl, expect_thinking, 42u64, parse_tools)
+    let r = ""
+    let c = ""
+    let calls: Vec<ParsedToolCall> = []
+    let delta_count = 0u64
+    let i = 0u64
+    while i < ids.len() {
+        let end = std.num.min(ids.len(), i + chunk_size)
+        for k in i..end {
+            let d = p.push_token(tok, ids[k], tools)
+            r.push(d.reasoning)
+            c.push(d.content)
+            for td in move d.tool_calls {
+                delta_count += 1u64
+                if td.id is .Some(cid) && td.name is .Some(fn_name) {
+                    assert td.arguments.is_empty()
+                    calls.push(ParsedToolCall { index: td.index, id: cid, name: fn_name, arguments_json: td.arguments })
+                } else {
+                    for j in 0u64..calls.len() {
+                        if calls[j].index == td.index {
+                            calls[j].arguments_json.push(td.arguments)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        i = end
+    }
+    let tail = p.finish(tools)
+    r.push(tail.reasoning)
+    c.push(tail.content)
+    for td in move tail.tool_calls {
+        delta_count += 1u64
+        if td.id is .Some(cid) && td.name is .Some(fn_name) {
+            calls.push(ParsedToolCall { index: td.index, id: cid, name: fn_name, arguments_json: td.arguments })
+        } else {
+            for j in 0u64..calls.len() {
+                if calls[j].index == td.index {
+                    calls[j].arguments_json.push(td.arguments)
+                    break
+                }
+            }
+        }
+    }
+    (r, c, calls, delta_count)
+}
+
+test "incremental tool_calls stream immediately with safe-end watermark and chunk-size invariance" {
+    let tok = make_qwen4_api_test_tokenizer()?
+    let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+    let tools = make_sample_tools()?
+
+    // Payload with quotes, newlines, false-prefix "\n</param" inside string, UTF-8, and typed params.
+    let ids: Vec<u32> = []
+    ids.push(ctrl.tool_call_open)
+    tok.encode_segment(
+        "\n<function=write_file>\n<parameter=path>\nnotes/你好.md\n</parameter>\n<parameter=content>\nline1 \"quoted\"\n</param not close\nline3\n</parameter>\n<parameter=lines>\n128\n</parameter>\n<parameter=overwrite>\nTrue\n</parameter>\n<parameter=tags>\n[\"x\",\"y\"]\n</parameter>\n</function>\n",
+        false,
+        mut ids,
+    )
+    ids.push(ctrl.tool_call_close)
+
+    let (r1, c1, calls1, deltas1) = collect_stream_parser_chunks(tok, ctrl, tools.view_of(), ids.view_of(), 1u64, false, true)
+    let (r3, c3, calls3, _) = collect_stream_parser_chunks(tok, ctrl, tools.view_of(), ids.view_of(), 3u64, false, true)
+    let (r7, c7, calls7, _) = collect_stream_parser_chunks(tok, ctrl, tools.view_of(), ids.view_of(), 7u64, false, true)
+    assert r1.is_empty() && c1.is_empty() && r3.is_empty() && c3.is_empty() && r7.is_empty() && c7.is_empty()
+    assert calls1.len() == 1u64 && calls3.len() == 1u64 && calls7.len() == 1u64
+    // Must stream incrementally in many deltas rather than buffering until </tool_call>.
+    assert deltas1 > 10u64
+    // Chunk-size invariance across 1-token and MTP multi-token chunks.
+    assert calls1[0].name == "write_file"
+    assert calls1[0].arguments_json == calls3[0].arguments_json
+    assert calls1[0].arguments_json == calls7[0].arguments_json
+
+    let ab: [u8] = calls1[0].arguments_json
+    let cur = std.json.Cursor.new(ab)
+    assert cur.field("path")?.as_str()? == "notes/你好.md"
+    assert cur.field("content")?.as_str()? == "line1 \"quoted\"\n</param not close\nline3"
+    assert cur.field("lines")?.as_i64()? == 128i64
+    assert cur.field("overwrite")?.as_bool()?
+    assert cur.field("tags")?.index(0u64)?.as_str()? == "x"
+    assert cur.field("tags")?.index(1u64)?.as_str()? == "y"
+
+    // Decoupled thinking without tools: separates reasoning_content and content even when parse_tools=false.
+    let think_ids: Vec<u32> = []
+    tok.encode_segment("step 1 <tool_call> thought", false, mut think_ids)
+    think_ids.push(ctrl.think_close)
+    tok.encode_segment("Final answer.", false, mut think_ids)
+    let (rt, ct, callst, _) = collect_stream_parser_chunks(tok, ctrl, [], think_ids.view_of(), 1u64, true, false)
+    assert rt == "step 1 <tool_call> thought"
+    assert ct == "Final answer."
+    assert callst.is_empty()
+}
+
+test "HTTP decouples reasoning_content without tools, streams cached_tokens, and returns 500 on non-stream failure" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let tok = make_qwen4_api_test_tokenizer()?
+        let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+        let tok_shared = std.sync.Shared.new(tok.clone())
+        defer std.sync.Shared.release(move tok_shared)
+
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig {
+            config: http.Config { max_body: CONTROL_ROUTE_MAX_BODY },
+            drain_ms: 500u64,
+        })?
+        defer handle.release()
+        let port = srv.port()
+        let h_cli = handle.share()
+        defer h_cli.release()
+        let wake = handle.share()
+        defer wake.release()
+
+        let srv_ch = std.sync.Channel.new<http.BoundServer>(1u64)
+        match srv_ch.try_send(move srv) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => http.BoundServer.close(move item)
+            .Err(.Closed { item }) => http.BoundServer.close(move item)
+        }
+        defer std.sync.Channel.close_drain(move srv_ch, { move s => http.BoundServer.close(move s) })
+
+        let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(8u64)
+        let cmd_tx = cmd_ch.sink()
+        defer std.sync.Sink.release(move cmd_tx)
+        let cmd_close_tx = cmd_ch.sink()
+        defer std.sync.Sink.release(move cmd_close_tx)
+        defer std.sync.Channel.close_drain(move cmd_ch, { move r => engine.EngineRequest.drop_unused(move r) })
+
+        let ok = scope {
+            let t_engine = fork {
+                let w = wake.share()
+                defer w.release()
+                let tref = tok_shared.share()
+                defer std.sync.Shared.release(move tref)
+                let tcopy = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(tref, { t => t.clone() })
+                while true {
+                    let req = match (try cmd_ch.recv()) {
+                        .Ok(r) => move r
+                        .Err(_) => break
+                    }
+                    let decoded = tcopy.decode(req.prompt_ids.view_of(), false)
+                    if decoded.contains("TRIGGER_FAIL") {
+                        let _ = req.tx.try_send(engine.TokenEvent.Failed { msg: "simulated cuda fault" })
+                        w.wake()
+                        engine.EngineRequest.drop_unused(move req)
+                        continue
+                    }
+                    let out_ids: Vec<u32> = []
+                    tcopy.encode_segment("deep reasoning", false, mut out_ids)
+                    out_ids.push(ctrl.think_close)
+                    tcopy.encode_segment("visible reply", false, mut out_ids)
+                    let count = out_ids.len()
+                    for id in out_ids {
+                        let _ = req.tx.try_send(engine.TokenEvent.Token { id })
+                        w.wake()
+                    }
+                    let _ = req.tx.try_send(engine.TokenEvent.Done {
+                        reason: core.FinishReason.Stop,
+                        completion_tokens: count,
+                        cached_tokens: 12u64,
+                    })
+                    w.wake()
+                    engine.EngineRequest.drop_unused(move req)
+                }
+            }
+
+            let t_srv = fork {
+                let tx = cmd_tx.share()
+                defer std.sync.Sink.release(move tx)
+                let tref = tok_shared.share()
+                defer std.sync.Shared.release(move tref)
+                if (try srv_ch.recv()) is .Ok(wsrv) {
+                    let stats = std.sync.Shared.new_mutex(DraftStats {})
+                    defer std.sync.Shared.release_mutex(move stats)
+                    let health = engine_health_new()
+                    defer std.sync.Shared.release_mutex(move health)
+                    let token_cache = tokenizer.TokenCache.new()
+                    defer token_cache.release()
+                    let flights = flights_store_new()
+                    defer flights_store_drop(move flights)
+                    let err = provide { asr.Disabled } {
+                        run_reactor_with_workers(
+                            move wsrv,
+                            move Option<std.sys.SignalWatcher>.None,
+                            false,
+                            true,
+                            .None,
+                            "",
+                            "qwen4-35b-a3b",
+                            1700000000u64,
+                            false,
+                            4096u32,
+                            8u64,
+                            tref,
+                            token_cache,
+                            tx,
+                            stats,
+                            health,
+                            flights,
+                            GenerationDefaults {},
+                        )
+                    }
+                    assert err.is_none()
+                }
+            }
+
+            let res = try {
+                // 1. Non-streaming thinking WITHOUT tools separates reasoning_content & content and reports cached_tokens.
+                let b1: [u8] = r#"{"model":"qwen4-35b-a3b","reasoning_effort":"high","messages":[{"role":"user","content":"think without tools"}]}"#
+                let r1 = test_post(port, "/v1/chat/completions", "application/json", b1)?
+                assert r1.status == 200u16
+                let c1 = std.json.Cursor.new(r1.body.view_of())
+                let m1 = c1.field("choices")?.index(0u64)?.field("message")?
+                assert m1.field("reasoning_content")?.as_str()? == "deep reasoning"
+                assert m1.field("content")?.as_str()? == "visible reply"
+                assert c1.field("usage")?.field("prompt_tokens_details")?.field("cached_tokens")?.as_u64()? == 12u64
+
+                // 2. Streaming thinking WITHOUT tools + include_usage exposes reasoning_content, content, and cached_tokens.
+                let b2: [u8] = r#"{"model":"qwen4-35b-a3b","reasoning_effort":"high","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"stream think"}]}"#
+                let raw2 = post_chat_raw(port, b2)?
+                let s2 = std.text.from_utf8_slice(raw2.view_of())?
+                assert s2.contains("\"reasoning_content\":\"")
+                assert s2.contains("\"content\":\"")
+                assert s2.contains("\"prompt_tokens_details\":{\"cached_tokens\":12}")
+                assert s2.contains("data: [DONE]")
+
+                // 3. Non-streaming engine TokenEvent.Failed returns HTTP 500 (not 200).
+                let b3: [u8] = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"TRIGGER_FAIL"}]}"#
+                let r3 = test_post(port, "/v1/chat/completions", "application/json", b3)?
+                assert r3.status == 500u16
+                let c3 = std.json.Cursor.new(r3.body.view_of())
+                assert c3.field("error")?.field("code")?.as_str()? == "engine_error"
+                assert c3.field("error")?.field("message")?.as_str()? == "simulated cuda fault"
+                true
+            } catch {
+                _ => { std.sys.Stdio.eprintln("Unexpected M2/M3 HTTP test failure"); false }
             }
 
             h_cli.shutdown()

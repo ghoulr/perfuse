@@ -4286,6 +4286,15 @@ int32_t perfuse_cuda_finalize(uint64_t handle, uint32_t num_kv_blocks, uint32_t 
     }
 }
 
+int32_t perfuse_cuda_is_healthy(uint64_t handle) {
+    if (handle == 0) return 0;
+    auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+    if (!state->finalized) return 0;
+    if (state->qwen4_mtp && state->qwen4_mtp->poisoned) return 0;
+    if (cudaPeekAtLastError() != cudaSuccess) return 0;
+    return 1;
+}
+
 int32_t perfuse_cuda_memory_info(uint64_t handle, PerfuseCudaMemoryInfo* out) {
     clear_error();
     auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));

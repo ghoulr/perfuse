@@ -191,16 +191,23 @@ priv fn compute_message_order(messages: [Qwen4Message], roles: [str]) -> Vec<u64
     order
 }
 
-priv fn encode_content_parts(tok: Tokenizer, parts: [Qwen4ContentPart], mut out: Vec<u32>) {
+priv fn encode_seg(tok: Tokenizer, cache: Option<TokenCache>, text: str, allow_special: bool, mut out: Vec<u32>) {
+    match cache {
+        .Some(c) => c.encode_segment(tok, text, allow_special, mut out)
+        .None => tok.encode_segment(text, allow_special, mut out)
+    }
+}
+
+priv fn encode_content_parts(tok: Tokenizer, cache: Option<TokenCache>, parts: [Qwen4ContentPart], mut out: Vec<u32>) {
     for p in parts {
         match p {
-            .Text { text } => tok.encode_segment(text, false, mut out)
+            .Text { text } => encode_seg(tok, cache, text, false, mut out)
             .Image => tok.encode_segment(core.image_placeholder(), true, mut out)
         }
     }
 }
 
-priv fn encode_assistant_content(tok: Tokenizer, parts: [Qwen4ContentPart], mut out: Vec<u32>) {
+priv fn encode_assistant_content(tok: Tokenizer, cache: Option<TokenCache>, parts: [Qwen4ContentPart], mut out: Vec<u32>) {
     let texts: Vec<Option<str>> = Vec.with_capacity(parts.len())
     for p in parts {
         match p {
@@ -237,29 +244,35 @@ priv fn encode_assistant_content(tok: Tokenizer, parts: [Qwen4ContentPart], mut 
     }
     for item in texts {
         match item {
-            .Some(s) => tok.encode_segment(s, false, mut out)
+            .Some(s) => encode_seg(tok, cache, s, false, mut out)
             .None => tok.encode_segment(core.image_placeholder(), true, mut out)
         }
     }
 }
 
-priv fn encode_tools_block(tok: Tokenizer, tools_json: [str], mut out: Vec<u32>) {
-    tok.encode_segment(
+priv fn encode_tools_block(tok: Tokenizer, cache: Option<TokenCache>, tools_json: [str], mut out: Vec<u32>) {
+    encode_seg(
+        tok,
+        cache,
         "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
         true,
         mut out,
     )
     for schema in tools_json {
-        tok.encode_segment(schema, false, mut out)
+        encode_seg(tok, cache, schema, false, mut out)
         tok.encode_segment("\n", true, mut out)
     }
-    tok.encode_segment(
+    encode_seg(
+        tok,
+        cache,
         "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
         true,
         mut out,
     )
     tok.encode_segment("<tool_call>\n", true, mut out)
-    tok.encode_segment(
+    encode_seg(
+        tok,
+        cache,
         "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
         false,
         mut out,
@@ -267,7 +280,7 @@ priv fn encode_tools_block(tok: Tokenizer, tools_json: [str], mut out: Vec<u32>)
     tok.encode_segment("</tool_call>", true, mut out)
 }
 
-priv fn encode_tool_call(tok: Tokenizer, tc: Qwen4ToolCall, mut out: Vec<u32>) {
+priv fn encode_tool_call(tok: Tokenizer, cache: Option<TokenCache>, tc: Qwen4ToolCall, mut out: Vec<u32>) {
     let body = std.text.Builder.new()
     body.push_str("<function=")
     body.push_str(tc.name)
@@ -285,14 +298,13 @@ priv fn encode_tool_call(tok: Tokenizer, tc: Qwen4ToolCall, mut out: Vec<u32>) {
     // Keep <tool_call> / </tool_call> as control tokens and the full XML body in one
     // plain data segment so BPE boundaries match encoding_qwen4.py exactly.
     tok.encode_segment("<tool_call>\n", true, mut out)
-    tok.encode_segment(body_str, false, mut out)
+    encode_seg(tok, cache, body_str, false, mut out)
     tok.encode_segment("</tool_call>", true, mut out)
 }
 
-/// Encodes a Qwen4 conversation into token IDs using segmented control-token anti-injection
-/// matching `encoding_qwen4.py` and `chat_template.jinja`.
-pub fn encode_chat_qwen4(
+priv fn encode_chat_qwen4_impl(
     tok: Tokenizer,
+    cache: Option<TokenCache>,
     messages: [Qwen4Message],
     tools_json: [str],
     options: Qwen4EncodeOptions,
@@ -319,10 +331,10 @@ pub fn encode_chat_qwen4(
     // Leading synthetic system turn carrying reasoning effort and optional tool definitions.
     tok.encode_segment("<|im_start|>system\n", true, mut out)
     let effort_text = "Reasoning effort is set to ${options.effort.as_str()}."
-    tok.encode_segment(effort_text, false, mut out)
+    encode_seg(tok, cache, effort_text, false, mut out)
     if !tools_json.is_empty() {
         tok.encode_segment("\n\n", true, mut out)
-        encode_tools_block(tok, tools_json, mut out)
+        encode_tools_block(tok, cache, tools_json, mut out)
     }
     tok.encode_segment("<|im_end|>\n", true, mut out)
 
@@ -332,15 +344,15 @@ pub fn encode_chat_qwen4(
         let role = roles[idx]
         if role == "system" {
             tok.encode_segment("<|im_start|>system\n", true, mut out)
-            encode_content_parts(tok, m.parts.view_of(), mut out)
+            encode_content_parts(tok, cache, m.parts.view_of(), mut out)
             tok.encode_segment("<|im_end|>\n", true, mut out)
         } else if role == "user" {
             tok.encode_segment("<|im_start|>user\n", true, mut out)
-            encode_content_parts(tok, m.parts.view_of(), mut out)
+            encode_content_parts(tok, cache, m.parts.view_of(), mut out)
             tok.encode_segment("<|im_end|>\n", true, mut out)
         } else if role == "tool" {
             tok.encode_segment("<|im_start|>tool\n", true, mut out)
-            encode_content_parts(tok, m.parts.view_of(), mut out)
+            encode_content_parts(tok, cache, m.parts.view_of(), mut out)
             tok.encode_segment("\n<|im_end|>\n", true, mut out)
         } else {
             // assistant
@@ -349,12 +361,12 @@ pub fn encode_chat_qwen4(
             let reasoning_text = if drop_reasoning { "" } else { m.reasoning.trim() }
             tok.encode_segment("<think>", true, mut out)
             if !reasoning_text.is_empty() {
-                tok.encode_segment(reasoning_text, false, mut out)
+                encode_seg(tok, cache, reasoning_text, false, mut out)
             }
             tok.encode_segment("</think>", true, mut out)
-            encode_assistant_content(tok, m.parts.view_of(), mut out)
+            encode_assistant_content(tok, cache, m.parts.view_of(), mut out)
             for tc in m.tool_calls {
-                encode_tool_call(tok, tc, mut out)
+                encode_tool_call(tok, cache, tc, mut out)
             }
             tok.encode_segment("<|im_end|>", true, mut out)
             tok.encode_segment("\n", true, mut out)
@@ -369,4 +381,36 @@ pub fn encode_chat_qwen4(
         }
     }
     out
+}
+
+priv fn release_opt_cache(move opt: Option<TokenCache>) {
+    if move opt is .Some(c) {
+        c.release()
+    }
+}
+
+/// Encodes a Qwen4 conversation into token IDs using segmented control-token anti-injection
+/// matching `encoding_qwen4.py` and `chat_template.jinja`.
+pub fn encode_chat_qwen4(
+    tok: Tokenizer,
+    messages: [Qwen4Message],
+    tools_json: [str],
+    options: Qwen4EncodeOptions,
+) -> Vec<u32> fails { core.EngineError } {
+    let none = Option<TokenCache>.None
+    defer release_opt_cache(move none)
+    encode_chat_qwen4_impl(tok, none, messages, tools_json, options)?
+}
+
+/// Encodes a Qwen4 conversation while reusing cached segment tokenizations from `cache`.
+pub fn encode_chat_qwen4_cached(
+    cache: TokenCache,
+    tok: Tokenizer,
+    messages: [Qwen4Message],
+    tools_json: [str],
+    options: Qwen4EncodeOptions,
+) -> Vec<u32> fails { core.EngineError } {
+    let opt = Option<TokenCache>.Some(cache.share())
+    defer release_opt_cache(move opt)
+    encode_chat_qwen4_impl(tok, opt, messages, tools_json, options)?
 }

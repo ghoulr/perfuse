@@ -31,10 +31,20 @@ pub struct ParsedToolCall {
     pub arguments_json: str
 }
 
+/// Incremental OpenAI streaming tool-call delta.
+/// The initial delta for a call carries `id = .Some(...)`, `name = .Some(...)`, `arguments = ""`;
+/// subsequent deltas carry only `index` and incremental `arguments` JSON fragments.
+pub struct ToolCallDelta {
+    pub index: u64
+    pub id: Option<str> = .None
+    pub name: Option<str> = .None
+    pub arguments: str = ""
+}
+
 pub struct Qwen4StreamDelta {
     pub reasoning: str = ""
     pub content: str = ""
-    pub tool_calls: Vec<ParsedToolCall> = []
+    pub tool_calls: Vec<ToolCallDelta> = []
 }
 
 @derive(Copy, Eq)
@@ -45,15 +55,35 @@ priv enum Qwen4ParserState {
     AfterToolCall
 }
 
+@derive(Copy, Eq)
+priv enum ToolCallPhase {
+    ExpectFunction
+    ExpectParamOrEnd
+    InStringParam
+    InTypedParam
+    DoneFunction
+    Malformed
+}
+
 /// Token-ID driven streaming and non-streaming parser for Qwen4 assistant output.
 /// Uses control token IDs (<think>, </think>, <tool_call>, </tool_call>) rather than
 /// raw text matching so ordinary text mentioning `<tool_call>` is never misclassified.
+/// When `parse_tools` is false, only thinking/content separation is performed.
 pub struct Qwen4ToolStreamParser {
     priv ctrl: tokenizer.Qwen4ControlIds
+    priv parse_tools: bool
     priv state: Qwen4ParserState
     priv text_dec: tokenizer.StreamDecoder
     priv tool_dec: tokenizer.StreamDecoder
-    priv tool_buf: str
+    priv tc_phase: ToolCallPhase
+    priv tc_buf: str
+    priv pending_cr: bool
+    priv emitted_header: bool
+    priv cur_tool_index: u64
+    priv cur_fn_name: str
+    priv cur_param_schema: SchemaKind
+    priv opened_json: bool
+    priv closed_json: bool
     priv next_tool_index: u64
     priv req_seq: u64
 }
@@ -62,6 +92,7 @@ pub fn Qwen4ToolStreamParser.new(
     ctrl: tokenizer.Qwen4ControlIds,
     expect_thinking: bool,
     req_seq: u64,
+    parse_tools: bool = true,
 ) -> Qwen4ToolStreamParser {
     let state = if expect_thinking {
         Qwen4ParserState.InThinking
@@ -70,10 +101,19 @@ pub fn Qwen4ToolStreamParser.new(
     }
     Qwen4ToolStreamParser {
         ctrl,
+        parse_tools,
         state,
         text_dec: tokenizer.StreamDecoder.new(true),
         tool_dec: tokenizer.StreamDecoder.new(false),
-        tool_buf: "",
+        tc_phase: ToolCallPhase.ExpectFunction,
+        tc_buf: "",
+        pending_cr: false,
+        emitted_header: false,
+        cur_tool_index: 0u64,
+        cur_fn_name: "",
+        cur_param_schema: SchemaKind.Any,
+        opened_json: false,
+        closed_json: false,
         next_tool_index: 0u64,
         req_seq,
     }
@@ -849,9 +889,21 @@ priv fn parse_strict_json_value(raw: str) -> Option<(std.json.Kind, str)> {
     }
 }
 
-priv fn write_typed_param_value(mut w: std.json.Writer, key: str, raw: str, schema: SchemaKind) {
-    w.key(key)
+priv fn write_typed_json_value(mut w: std.json.Writer, raw: str, schema: SchemaKind) {
     if schema is .String {
+        w.str(raw)
+        return
+    }
+    if schema is .Boolean {
+        let trimmed = raw.trim()
+        if std.text.eq_ignore_ascii_case(trimmed, "true") {
+            w.bool(true)
+            return
+        }
+        if std.text.eq_ignore_ascii_case(trimmed, "false") {
+            w.bool(false)
+            return
+        }
         w.str(raw)
         return
     }
@@ -902,6 +954,33 @@ priv fn write_typed_param_value(mut w: std.json.Writer, key: str, raw: str, sche
         }
     } else {
         w.str(raw)
+    }
+}
+
+priv fn write_typed_param_value(mut w: std.json.Writer, key: str, raw: str, schema: SchemaKind) {
+    w.key(key)
+    write_typed_json_value(mut w, raw, schema)
+}
+
+priv fn format_typed_param_json(raw: str, schema: SchemaKind) -> str {
+    let w = std.json.Writer.new()
+    write_typed_json_value(mut w, raw, schema)
+    w.finish()
+}
+
+priv fn json_encode_string(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    std.json.push_str_with(mut buf, s, std.json.PutStrOptions {})
+    (try buf.to_str()).ok() ?? "\"\""
+}
+
+priv fn json_escape_inner(s: str) -> str {
+    if s.is_empty() { return "" }
+    let quoted = json_encode_string(s)
+    if quoted.len() >= 2u64 {
+        quoted[1u64..quoted.len() - 1u64].clone()
+    } else {
+        ""
     }
 }
 
@@ -990,7 +1069,303 @@ pub fn parse_qwen4_tool_call_body(raw_body: str, tools: [ToolSchema]) -> Option<
     .Some((fn_name, w.finish()))
 }
 
-// ---- Token-ID streaming state machine -------------------------------------
+// ---- Token-ID incremental streaming state machine -------------------------
+
+priv const PARAM_CLOSE_MARKER: str = "\n</parameter>"
+priv const FUNC_OPEN_PREFIX: str = "<function="
+priv const FUNC_CLOSE_MARKER: str = "</function>"
+priv const PARAM_OPEN_PREFIX: str = "<parameter="
+
+priv fn reset_tool_call_state(mut p: Qwen4ToolStreamParser) {
+    p.tool_dec = tokenizer.StreamDecoder.new(false)
+    p.tc_phase = ToolCallPhase.ExpectFunction
+    p.tc_buf = ""
+    p.pending_cr = false
+    p.emitted_header = false
+    p.cur_fn_name = ""
+    p.cur_param_schema = SchemaKind.Any
+    p.opened_json = false
+    p.closed_json = false
+}
+
+/// Appends `piece` into `p.tc_buf`, normalizing CRLF to LF even when split across tokens.
+priv fn append_normalized_tool_text(mut p: Qwen4ToolStreamParser, piece: str) {
+    if piece.is_empty() {
+        return
+    }
+    let pb: [u8] = piece
+    let start = 0u64
+    if p.pending_cr {
+        p.pending_cr = false
+        if pb[0] == 10u8 {
+            p.tc_buf.push("\n")
+            start = 1u64
+        } else {
+            p.tc_buf.push("\r")
+        }
+    }
+    if start >= pb.len() {
+        return
+    }
+    let sub = piece[start..pb.len()].clone()
+    let norm = sub.replace("\r\n", "\n")
+    let nb: [u8] = norm
+    if !nb.is_empty() && nb[nb.len() - 1u64] == 13u8 {
+        p.pending_cr = true
+        if nb.len() > 1u64 {
+            p.tc_buf.push(norm[0u64..nb.len() - 1u64])
+        }
+    } else {
+        p.tc_buf.push(norm)
+    }
+}
+
+priv fn flush_pending_cr(mut p: Qwen4ToolStreamParser) {
+    if p.pending_cr {
+        p.pending_cr = false
+        p.tc_buf.push("\r")
+    }
+}
+
+/// Longest suffix of `buf` that is a proper prefix of `marker` (for safe-end watermark).
+priv fn suffix_prefix_hold_len(buf: str, marker: str) -> u64 {
+    let b: [u8] = buf
+    let m: [u8] = marker
+    let n = b.len()
+    if n == 0u64 || m.len() <= 1u64 {
+        return 0u64
+    }
+    let max_k = std.num.min(n, m.len() - 1u64)
+    let k = max_k
+    while k > 0u64 {
+        let start = n - k
+        let matched = true
+        for i in 0u64..k {
+            if b[start + i] != m[i] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return k
+        }
+        k = k - 1u64
+    }
+    0u64
+}
+
+priv fn skip_leading_ascii_ws(s: str) -> u64 {
+    let bs: [u8] = s
+    let i = 0u64
+    let n = bs.len()
+    while i < n && api_is_ascii_ws(bs[i]) {
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn push_arg_fragment(mut delta: Qwen4StreamDelta, index: u64, frag: str) {
+    if frag.is_empty() {
+        return
+    }
+    let n = delta.tool_calls.len()
+    if n > 0u64 {
+        let last = n - 1u64
+        if delta.tool_calls[last].index == index && delta.tool_calls[last].id.is_none() {
+            delta.tool_calls[last].arguments.push(frag)
+            return
+        }
+    }
+    delta.tool_calls.push(ToolCallDelta { index, arguments: frag.clone() })
+}
+
+priv fn advance_tool_call_parser(
+    mut p: Qwen4ToolStreamParser,
+    tools: [ToolSchema],
+    is_eof: bool,
+    mut delta: Qwen4StreamDelta,
+) {
+    while true {
+        match p.tc_phase {
+            .ExpectFunction => {
+                let ws = skip_leading_ascii_ws(p.tc_buf)
+                if ws > 0u64 {
+                    p.tc_buf = p.tc_buf[ws..p.tc_buf.len()].clone()
+                }
+                if p.tc_buf.is_empty() {
+                    break
+                }
+                if p.tc_buf.len() < FUNC_OPEN_PREFIX.len() {
+                    if FUNC_OPEN_PREFIX.starts_with(p.tc_buf) {
+                        break
+                    }
+                    p.tc_phase = .Malformed
+                    break
+                }
+                if !p.tc_buf.starts_with(FUNC_OPEN_PREFIX) {
+                    p.tc_phase = .Malformed
+                    break
+                }
+                let gt_opt: Option<u64> = try {
+                    Option<u64>.Some(p.tc_buf.find_from(">", FUNC_OPEN_PREFIX.len())?)
+                } catch {
+                    NotFound => .None
+                }
+                let .Some(gt) = gt_opt else {
+                    if p.tc_buf.contains("\n") {
+                        p.tc_phase = .Malformed
+                    }
+                    break
+                }
+                let raw_name = p.tc_buf[FUNC_OPEN_PREFIX.len()..gt]
+                if raw_name.contains("\n") {
+                    p.tc_phase = .Malformed
+                    break
+                }
+                let fn_name = raw_name.trim()
+                if fn_name.is_empty() {
+                    p.tc_phase = .Malformed
+                    break
+                }
+                let consume = gt + 1u64
+                let bs: [u8] = p.tc_buf
+                if consume < bs.len() && bs[consume] == 10u8 {
+                    consume = consume + 1u64
+                }
+                p.tc_buf = p.tc_buf[consume..p.tc_buf.len()].clone()
+
+                let idx = p.next_tool_index
+                p.next_tool_index = idx + 1u64
+                let call_id = "call_${p.req_seq}_${idx}"
+                p.emitted_header = true
+                p.cur_tool_index = idx
+                p.cur_fn_name = fn_name.clone()
+                p.opened_json = false
+                p.closed_json = false
+                delta.tool_calls.push(ToolCallDelta {
+                    index: idx,
+                    id: .Some(call_id),
+                    name: .Some(fn_name),
+                    arguments: "",
+                })
+                p.tc_phase = .ExpectParamOrEnd
+            }
+            .ExpectParamOrEnd => {
+                let ws = skip_leading_ascii_ws(p.tc_buf)
+                if ws > 0u64 {
+                    p.tc_buf = p.tc_buf[ws..p.tc_buf.len()].clone()
+                }
+                if p.tc_buf.is_empty() {
+                    break
+                }
+                if p.tc_buf.starts_with(FUNC_CLOSE_MARKER) {
+                    p.tc_buf = p.tc_buf[FUNC_CLOSE_MARKER.len()..p.tc_buf.len()].clone()
+                    if !p.closed_json {
+                        let closing = if !p.opened_json { "{}" } else { "}" }
+                        p.opened_json = true
+                        p.closed_json = true
+                        push_arg_fragment(mut delta, p.cur_tool_index, closing)
+                    }
+                    p.tc_phase = .DoneFunction
+                    break
+                }
+                if p.tc_buf.starts_with(PARAM_OPEN_PREFIX) {
+                    let gt_opt: Option<u64> = try {
+                        Option<u64>.Some(p.tc_buf.find_from(">", PARAM_OPEN_PREFIX.len())?)
+                    } catch {
+                        NotFound => .None
+                    }
+                    let .Some(gt) = gt_opt else {
+                        if p.tc_buf.contains("\n") {
+                            p.tc_phase = .Malformed
+                        }
+                        break
+                    }
+                    // Wait one char past '>' so we consume the protocol newline after <parameter=k>.
+                    if gt + 1u64 == p.tc_buf.len() && !is_eof {
+                        break
+                    }
+                    let key = p.tc_buf[PARAM_OPEN_PREFIX.len()..gt].clone()
+                    if key.is_empty() || key.contains("\n") {
+                        p.tc_phase = .Malformed
+                        break
+                    }
+                    let consume = gt + 1u64
+                    let bs: [u8] = p.tc_buf
+                    if consume < bs.len() && bs[consume] == 10u8 {
+                        consume = consume + 1u64
+                    }
+                    p.tc_buf = p.tc_buf[consume..p.tc_buf.len()].clone()
+
+                    let schema = lookup_param_schema(tools, p.cur_fn_name, key)
+                    let prefix = std.text.Builder.new()
+                    prefix.push_str(if !p.opened_json { "{" } else { "," })
+                    prefix.push_str(json_encode_string(key))
+                    prefix.push_str(":")
+                    p.opened_json = true
+                    p.cur_param_schema = schema
+                    if schema is .String {
+                        prefix.push_str("\"")
+                        push_arg_fragment(mut delta, p.cur_tool_index, prefix.finish())
+                        p.tc_phase = .InStringParam
+                    } else {
+                        push_arg_fragment(mut delta, p.cur_tool_index, prefix.finish())
+                        p.tc_phase = .InTypedParam
+                    }
+                    continue
+                }
+                if FUNC_CLOSE_MARKER.starts_with(p.tc_buf) || PARAM_OPEN_PREFIX.starts_with(p.tc_buf) {
+                    break
+                }
+                p.tc_phase = .Malformed
+                break
+            }
+            .InStringParam => {
+                let end_opt: Option<u64> = try {
+                    Option<u64>.Some(p.tc_buf.find(PARAM_CLOSE_MARKER)?)
+                } catch {
+                    NotFound => .None
+                }
+                if end_opt is .Some(pos) {
+                    let frag = std.text.Builder.new()
+                    if pos > 0u64 {
+                        frag.push_str(json_escape_inner(p.tc_buf[0u64..pos]))
+                    }
+                    frag.push_str("\"")
+                    push_arg_fragment(mut delta, p.cur_tool_index, frag.finish())
+                    p.tc_buf = p.tc_buf[pos + PARAM_CLOSE_MARKER.len()..p.tc_buf.len()].clone()
+                    p.tc_phase = .ExpectParamOrEnd
+                    continue
+                }
+                let hold = suffix_prefix_hold_len(p.tc_buf, PARAM_CLOSE_MARKER)
+                let raw_safe = p.tc_buf.len() - hold
+                let safe_end = p.tc_buf.floor_char_boundary(raw_safe)
+                if safe_end > 0u64 {
+                    let escaped = json_escape_inner(p.tc_buf[0u64..safe_end])
+                    push_arg_fragment(mut delta, p.cur_tool_index, escaped)
+                    p.tc_buf = p.tc_buf[safe_end..p.tc_buf.len()].clone()
+                }
+                break
+            }
+            .InTypedParam => {
+                let end_opt: Option<u64> = try {
+                    Option<u64>.Some(p.tc_buf.find(PARAM_CLOSE_MARKER)?)
+                } catch {
+                    NotFound => .None
+                }
+                let .Some(pos) = end_opt else { break }
+                let val_raw = p.tc_buf[0u64..pos]
+                let formatted = format_typed_param_json(val_raw, p.cur_param_schema)
+                push_arg_fragment(mut delta, p.cur_tool_index, formatted)
+                p.tc_buf = p.tc_buf[pos + PARAM_CLOSE_MARKER.len()..p.tc_buf.len()].clone()
+                p.tc_phase = .ExpectParamOrEnd
+            }
+            .DoneFunction | .Malformed => {
+                break
+            }
+        }
+    }
+}
 
 pub fn Qwen4ToolStreamParser.push_token(
     mut p: Qwen4ToolStreamParser,
@@ -1009,19 +1384,17 @@ pub fn Qwen4ToolStreamParser.push_token(
             }
         }
         .InContent => {
-            if id == p.ctrl.tool_call_open {
+            if p.parse_tools && id == p.ctrl.tool_call_open {
                 delta.content = p.text_dec.flush()
-                p.tool_buf = ""
-                p.tool_dec = tokenizer.StreamDecoder.new(false)
+                reset_tool_call_state(mut p)
                 p.state = .InToolCall
             } else {
                 delta.content = p.text_dec.push(tok, id)
             }
         }
         .AfterToolCall => {
-            if id == p.ctrl.tool_call_open {
-                p.tool_buf = ""
-                p.tool_dec = tokenizer.StreamDecoder.new(false)
+            if p.parse_tools && id == p.ctrl.tool_call_open {
+                reset_tool_call_state(mut p)
                 p.state = .InToolCall
             }
             // Match encoding_qwen4.py and qwen4_detector.py: only text before the first
@@ -1031,36 +1404,46 @@ pub fn Qwen4ToolStreamParser.push_token(
         .InToolCall => {
             if id == p.ctrl.tool_call_close {
                 let tail = p.tool_dec.flush()
-                p.tool_buf.push(tail)
-                let body = std.mem.replace(mut p.tool_buf, "")
-                if parse_qwen4_tool_call_body(body, tools) is .Some((name, args_json)) {
-                    let idx = p.next_tool_index
-                    p.next_tool_index = idx + 1u64
-                    let call_id = "call_${p.req_seq}_${idx}"
-                    delta.tool_calls.push(ParsedToolCall {
-                        index: idx,
-                        id: call_id,
-                        name,
-                        arguments_json: args_json,
-                    })
-                    p.state = .AfterToolCall
-                } else {
-                    p.state = if p.next_tool_index > 0u64 { .AfterToolCall } else { .InContent }
+                append_normalized_tool_text(mut p, tail)
+                flush_pending_cr(mut p)
+                advance_tool_call_parser(mut p, tools, true, mut delta)
+                if p.emitted_header && !p.closed_json {
+                    if p.tc_phase is .InStringParam {
+                        let hold = suffix_prefix_hold_len(p.tc_buf, PARAM_CLOSE_MARKER)
+                        let cut = p.tc_buf.floor_char_boundary(p.tc_buf.len() - hold)
+                        let frag = std.text.Builder.new()
+                        if cut > 0u64 {
+                            frag.push_str(json_escape_inner(p.tc_buf[0u64..cut]))
+                        }
+                        frag.push_str("\"")
+                        push_arg_fragment(mut delta, p.cur_tool_index, frag.finish())
+                    } else if p.tc_phase is .InTypedParam {
+                        let hold = suffix_prefix_hold_len(p.tc_buf, PARAM_CLOSE_MARKER)
+                        let cut = p.tc_buf.floor_char_boundary(p.tc_buf.len() - hold)
+                        let raw = p.tc_buf[0u64..cut]
+                        push_arg_fragment(mut delta, p.cur_tool_index, format_typed_param_json(raw, p.cur_param_schema))
+                    }
+                    let closing = if !p.opened_json { "{}" } else { "}" }
+                    p.opened_json = true
+                    p.closed_json = true
+                    push_arg_fragment(mut delta, p.cur_tool_index, closing)
                 }
+                reset_tool_call_state(mut p)
+                p.state = if p.next_tool_index > 0u64 { .AfterToolCall } else { .InContent }
             } else if id == p.ctrl.tool_call_open {
                 // Recover from an unclosed <tool_call> by starting the new call cleanly.
-                p.tool_buf = ""
-                p.tool_dec = tokenizer.StreamDecoder.new(false)
+                reset_tool_call_state(mut p)
             } else {
                 let piece = p.tool_dec.push(tok, id)
-                p.tool_buf.push(piece)
+                append_normalized_tool_text(mut p, piece)
+                advance_tool_call_parser(mut p, tools, false, mut delta)
             }
         }
     }
     delta
 }
 
-pub fn Qwen4ToolStreamParser.finish(mut p: Qwen4ToolStreamParser) -> Qwen4StreamDelta {
+pub fn Qwen4ToolStreamParser.finish(mut p: Qwen4ToolStreamParser, tools: [ToolSchema]) -> Qwen4StreamDelta {
     let delta = Qwen4StreamDelta {}
     match p.state {
         .InThinking => {
@@ -1073,9 +1456,30 @@ pub fn Qwen4ToolStreamParser.finish(mut p: Qwen4ToolStreamParser) -> Qwen4Stream
             let _ = p.text_dec.flush()
         }
         .InToolCall => {
-            // Stream terminated inside an incomplete <tool_call>; drop the partial block.
-            let _ = p.tool_dec.flush()
-            p.tool_buf = ""
+            // Preserve already-generated partial arguments on max_tokens truncation instead of
+            // silently discarding buffered progress.
+            let tail = p.tool_dec.flush()
+            append_normalized_tool_text(mut p, tail)
+            flush_pending_cr(mut p)
+            advance_tool_call_parser(mut p, tools, true, mut delta)
+            if p.emitted_header && !p.closed_json {
+                if p.tc_phase is .InStringParam && !p.tc_buf.is_empty() {
+                    let hold = suffix_prefix_hold_len(p.tc_buf, PARAM_CLOSE_MARKER)
+                    let cut = p.tc_buf.floor_char_boundary(p.tc_buf.len() - hold)
+                    let emit_end = if cut > 0u64 { cut } else if !p.tc_buf.starts_with("\n<") { p.tc_buf.len() } else { 0u64 }
+                    if emit_end > 0u64 {
+                        push_arg_fragment(mut delta, p.cur_tool_index, json_escape_inner(p.tc_buf[0u64..emit_end]))
+                    }
+                } else if p.tc_phase is .InTypedParam && !p.tc_buf.is_empty() {
+                    let hold = suffix_prefix_hold_len(p.tc_buf, PARAM_CLOSE_MARKER)
+                    let cut = p.tc_buf.floor_char_boundary(p.tc_buf.len() - hold)
+                    let emit_end = if cut > 0u64 { cut } else if !p.tc_buf.starts_with("\n<") { p.tc_buf.len() } else { 0u64 }
+                    if emit_end > 0u64 {
+                        push_arg_fragment(mut delta, p.cur_tool_index, format_typed_param_json(p.tc_buf[0u64..emit_end], p.cur_param_schema))
+                    }
+                }
+            }
+            p.tc_buf = ""
         }
     }
     delta
@@ -1093,6 +1497,7 @@ pub fn encode_chat_response_full_json(
     finish_reason: str,
     prompt_tokens: u64,
     completion_tokens: u64,
+    cached_tokens: u64 = 0u64,
 ) -> str {
     let w = std.json.Writer.with_capacity(256u64 + content.len() + reasoning.len())
     w.begin_object()
@@ -1135,12 +1540,7 @@ pub fn encode_chat_response_full_json(
     w.field_str("finish_reason", finish_reason)
     w.end_object()
     w.end_array()
-    w.key("usage")
-    w.begin_object()
-    w.field_u64("prompt_tokens", prompt_tokens)
-    w.field_u64("completion_tokens", completion_tokens)
-    w.field_u64("total_tokens", prompt_tokens + completion_tokens)
-    w.end_object()
+    write_usage_object(mut w, prompt_tokens, completion_tokens, cached_tokens)
     w.end_object()
     w.finish()
 }
@@ -1150,9 +1550,9 @@ pub fn encode_chat_tool_chunk_json(
     created: u64,
     model_id: str,
     include_role: bool,
-    tc: ParsedToolCall,
+    tc: ToolCallDelta,
 ) -> str {
-    let w = std.json.Writer.with_capacity(256u64 + tc.arguments_json.len())
+    let w = std.json.Writer.with_capacity(256u64 + tc.arguments.len())
     w.begin_object()
     w.field_str("id", req_id)
     w.field_str("object", "chat.completion.chunk")
@@ -1171,12 +1571,16 @@ pub fn encode_chat_tool_chunk_json(
     w.begin_array()
     w.begin_object()
     w.field_u64("index", tc.index)
-    w.field_str("id", tc.id)
-    w.field_str("type", "function")
+    if tc.id is .Some(call_id) {
+        w.field_str("id", call_id)
+        w.field_str("type", "function")
+    }
     w.key("function")
     w.begin_object()
-    w.field_str("name", tc.name)
-    w.field_str("arguments", tc.arguments_json)
+    if tc.name is .Some(fn_name) {
+        w.field_str("name", fn_name)
+    }
+    w.field_str("arguments", tc.arguments)
     w.end_object()
     w.end_object()
     w.end_array()

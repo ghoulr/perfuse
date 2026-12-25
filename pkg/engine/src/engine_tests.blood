@@ -472,3 +472,141 @@ test "media backpressure and chunked prefill preserve each text decode" {
     // With only two slots, the younger decoder must yield and recompute.
     check_media_progress(1u32, 0u32)?
 }
+
+test "ev_ch Full pauses sequence without dropping while Closed drops immediately and frees KV" {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
+        let model = test_model(16u32, 2u32, 32u32)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(model.num_kv_blocks, model.block_size)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
+        let cfg = EngineConfig { mode: .Parallel, max_num_seqs: 4u32, max_num_batched_tokens: 16u32 }
+
+        // seq1 has a tiny 2-slot channel that fills immediately; seq2 has a normal channel;
+        // seq3 will have its receiver closed mid-generation.
+        let ch1 = std.sync.Channel.new<TokenEvent>(2u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch3 = std.sync.Channel.new<TokenEvent>(2u64)
+        let next_id = 1u64
+        enqueue(EngineRequest.new([10u32], 5u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()), mut waiting, mut next_id)
+        enqueue(EngineRequest.new([20u32], 3u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()), mut waiting, mut next_id)
+        enqueue(EngineRequest.new([30u32], 5u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch3.sink()), mut waiting, mut next_id)
+
+        // Advance several steps WITHOUT draining ch1 so ch1 hits Full backpressure;
+        // close ch3 after step 1 to verify Closed triggers immediate drop.
+        for step in 0u32..8u32 {
+            if step == 1u32 {
+                std.sync.Channel.close(ch3)
+            }
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        }
+        // seq2 finished normally despite seq1 being backpressured; seq3 was dropped on Closed;
+        // seq1 is still alive (paused with buffered events) and NOT killed!
+        let (t2, f2) = collect_events(move ch2)
+        assert f2 == .Some(core.FinishReason.Length) && t2.len() == 3u64 && t2[0] == 21u32 && t2[2] == 23u32
+        std.sync.Channel.release(move ch3)
+        assert running.len() == 1u64 && running[0].seq_id == 1u64
+
+        // Now drain ch1 as the engine steps and verify seq1 resumes and delivers all 5 tokens + Done.
+        let t1: Vec<u32> = []
+        let f1: Option<core.FinishReason> = .None
+        let guard = 0u32
+        while (!running.is_empty() || pending.is_some()) && guard < 30u32 {
+            while true {
+                match ch1.try_recv() {
+                    .Ok(.Token { id }) => t1.push(id)
+                    .Ok(.Done { reason, .. }) => { f1 = .Some(reason) }
+                    .Ok(.Failed { .. }) => assert false
+                    .Err(_) => break
+                }
+            }
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+            guard += 1u32
+        }
+        while true {
+            match ch1.try_recv() {
+                .Ok(.Token { id }) => t1.push(id)
+                .Ok(.Done { reason, .. }) => { f1 = .Some(reason) }
+                .Ok(.Failed { .. }) => assert false
+                .Err(_) => break
+            }
+        }
+        std.sync.Channel.release(move ch1)
+        assert f1 == .Some(core.FinishReason.Length)
+        assert t1.len() == 5u64 && t1[0] == 11u32 && t1[1] == 12u32 && t1[2] == 13u32 && t1[3] == 14u32 && t1[4] == 15u32
+        assert pending.is_none() && running.is_empty() && waiting.is_empty()
+        assert alloc.num_free() == 16u64
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+}
+
+test "TokenEvent.Done reports cached_tokens on prefix cache hit" {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
+        let model = test_model(8u32, 2u32, 16u32)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(model.num_kv_blocks, model.block_size, true)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
+        let cfg = EngineConfig { mode: .Parallel, prefix_caching: true, max_num_seqs: 4u32, max_num_batched_tokens: 16u32 }
+        let next_id = 1u64
+
+        // First request warms prefix blocks [100, 101, 102, 103].
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new([100u32, 101u32, 102u32, 103u32, 104u32], 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()), mut waiting, mut next_id)
+        while !waiting.is_empty() || !running.is_empty() || pending.is_some() {
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        }
+        let cached1 = 999u64
+        while true {
+            match ch1.try_recv() {
+                .Ok(.Done { cached_tokens, .. }) => { cached1 = cached_tokens }
+                .Ok(_) => ()
+                .Err(_) => break
+            }
+        }
+        std.sync.Channel.release(move ch1)
+        assert cached1 == 0u64
+
+        // Second request shares 4 prefix tokens -> Done.cached_tokens must equal 4.
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new([100u32, 101u32, 102u32, 103u32, 105u32], 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()), mut waiting, mut next_id)
+        while !waiting.is_empty() || !running.is_empty() || pending.is_some() {
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        }
+        let cached2 = 0u64
+        while true {
+            match ch2.try_recv() {
+                .Ok(.Done { cached_tokens, .. }) => { cached2 = cached_tokens }
+                .Ok(_) => ()
+                .Err(_) => break
+            }
+        }
+        std.sync.Channel.release(move ch2)
+        assert cached2 == 4u64
+        assert alloc.num_free() == 8u64
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+}

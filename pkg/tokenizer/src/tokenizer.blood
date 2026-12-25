@@ -217,62 +217,296 @@ priv fn match_added_at(t: Tokenizer, bytes: [u8], pos: u64) -> Option<(u32, u64)
     .None
 }
 
+priv const BPE_NONE: u32 = 0xFFFFFFFFu32
+priv const BPE_DELETED: u32 = 0xFFFFFFFEu32
+
+priv fn pack_heap_entry(rank: u32, idx: u32) -> u64 {
+    (rank.to_u64() << 32u64) | idx.to_u64()
+}
+
+priv fn bpe_heap_push(mut heap: Vec<u64>, val: u64) {
+    heap.push(val)
+    let i = heap.len() - 1u64
+    while i > 0u64 {
+        let parent = (i - 1u64) / 2u64
+        if heap[i] < heap[parent] {
+            let tmp = heap[parent]
+            heap[parent] = heap[i]
+            heap[i] = tmp
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn bpe_heap_pop(mut heap: Vec<u64>) -> u64 {
+    let top = heap[0]
+    let last_idx = heap.len() - 1u64
+    let last = heap[last_idx]
+    heap.truncate(last_idx)
+    if !heap.is_empty() {
+        heap[0] = last
+        let n = heap.len()
+        let i = 0u64
+        while true {
+            let left = i * 2u64 + 1u64
+            if left >= n {
+                break
+            }
+            let right = left + 1u64
+            let smallest = if right < n && heap[right] < heap[left] { right } else { left }
+            if heap[smallest] < heap[i] {
+                let tmp = heap[i]
+                heap[i] = heap[smallest]
+                heap[smallest] = tmp
+                i = smallest
+            } else {
+                break
+            }
+        }
+    }
+    top
+}
+
 priv fn bpe_encode_piece(t: Tokenizer, piece: [u8], mut out: Vec<u32>) {
     let n = piece.len()
     if n == 0u64 {
         return
     }
-    let work: Vec<u32> = Vec.with_capacity(n)
-    for b in piece {
-        work.push(t.byte_to_id[b.to_u64()])
+    if n == 1u64 {
+        out.push(t.byte_to_id[piece[0].to_u64()])
+        return
+    }
+    if n == 2u64 {
+        let a = t.byte_to_id[piece[0].to_u64()]
+        let b = t.byte_to_id[piece[1].to_u64()]
+        if t.merges.get_view(pack_pair(a, b)) is .Some(rule) {
+            out.push(rule.merged_id)
+        } else {
+            out.push(a)
+            out.push(b)
+        }
+        return
     }
 
-    while work.len() >= 2u64 {
-        let best_rank = 0xFFFFFFFFu32
-        let best_idx = 0u64
-        let best_merged = 0u32
-        let found = false
-
-        let pairs = work.len() - 1u64
-        for i in 0u64..pairs {
-            let key = pack_pair(work[i], work[i + 1u64])
-            if t.merges.get_view(key) is .Some(rule) {
-                if !found || rule.rank < best_rank {
-                    best_rank = rule.rank
-                    best_idx = i
-                    best_merged = rule.merged_id
-                    found = true
-                }
-            }
-        }
-
-        if !found {
-            break
-        }
-
-        // Merge all non-overlapping occurrences of the best pair in one pass.
-        let target_l = work[best_idx]
-        let target_r = work[best_idx + 1u64]
-        let write = 0u64
-        let read = 0u64
-        let wlen = work.len()
-        while read < wlen {
-            if read + 1u64 < wlen && work[read] == target_l && work[read + 1u64] == target_r {
-                work[write] = best_merged
-                write = write + 1u64
-                read = read + 2u64
-            } else {
-                work[write] = work[read]
-                write = write + 1u64
-                read = read + 1u64
-            }
-        }
-        work.truncate(write)
+    // Doubly-linked node arrays paired with a min-heap keyed by (rank << 32) | left_index.
+    // Ordering ties by left_index guarantees left-to-right non-overlapping merges identical
+    // to the reference O(L^2) pass while running in O(L log L).
+    let tok: Vec<u32> = Vec.with_capacity(n)
+    let prev: Vec<u32> = Vec.with_capacity(n)
+    let next: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        tok.push(t.byte_to_id[piece[i].to_u64()])
+        prev.push(if i == 0u64 { BPE_NONE } else { (i - 1u64).to_u32() })
+        next.push(if i + 1u64 < n { (i + 1u64).to_u32() } else { BPE_NONE })
     }
 
-    for id in work {
+    let heap: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..(n - 1u64) {
+        if t.merges.get_view(pack_pair(tok[i], tok[i + 1u64])) is .Some(rule) {
+            bpe_heap_push(mut heap, pack_heap_entry(rule.rank, i.to_u32()))
+        }
+    }
+
+    while !heap.is_empty() {
+        let entry = bpe_heap_pop(mut heap)
+        let rank = (entry >> 32u64).to_u32()
+        let l = (entry & 0xFFFFFFFFu64)
+        let r_u32 = next[l]
+        if r_u32 == BPE_NONE || r_u32 == BPE_DELETED {
+            continue
+        }
+        let r = r_u32.to_u64()
+        let .Some(rule) = t.merges.get_view(pack_pair(tok[l], tok[r])) else {
+            continue
+        }
+        if rule.rank != rank {
+            continue
+        }
+
+        tok[l] = rule.merged_id
+        let rr_u32 = next[r]
+        next[l] = rr_u32
+        if rr_u32 != BPE_NONE {
+            prev[rr_u32.to_u64()] = l.to_u32()
+        }
+        next[r] = BPE_DELETED
+        prev[r] = BPE_DELETED
+
+        let pl_u32 = prev[l]
+        if pl_u32 != BPE_NONE {
+            let pl = pl_u32.to_u64()
+            if t.merges.get_view(pack_pair(tok[pl], tok[l])) is .Some(left_rule) {
+                bpe_heap_push(mut heap, pack_heap_entry(left_rule.rank, pl_u32))
+            }
+        }
+        if rr_u32 != BPE_NONE {
+            let rr = rr_u32.to_u64()
+            if t.merges.get_view(pack_pair(tok[l], tok[rr])) is .Some(right_rule) {
+                bpe_heap_push(mut heap, pack_heap_entry(right_rule.rank, l.to_u32()))
+            }
+        }
+    }
+
+    let cur = 0u32
+    while cur != BPE_NONE {
+        let idx = cur.to_u64()
+        out.push(tok[idx])
+        cur = next[idx]
+    }
+}
+
+priv const DEFAULT_TOKEN_CACHE_MAX_ENTRIES: u64 = 1024u64
+priv const DEFAULT_TOKEN_CACHE_MAX_BYTES: u64 = 32u64 * 1048576u64
+priv const TOKEN_CACHE_MIN_BYTES: u64 = 32u64
+priv const TOKEN_CACHE_ENTRY_OVERHEAD: u64 = 64u64
+
+@derive(Eq, Hash)
+priv struct SegmentCacheKey {
+    allow_special: bool
+    text: str
+}
+
+priv struct SegmentCacheState {
+    entries: std.OrderedMap<SegmentCacheKey, Vec<u32>>
+    used_bytes: u64 = 0u64
+    max_entries: u64
+    max_bytes: u64
+    hits: u64 = 0u64
+    misses: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct TokenCacheStats {
+    pub hits: u64
+    pub misses: u64
+    pub entries: u64
+    pub used_bytes: u64
+}
+
+/// Thread-safe, memory-bounded LRU segment cache for multi-turn prompt tokenization.
+/// Call `share()` to clone a handle across workers and `release()` to drop each handle.
+pub struct TokenCache {
+    priv inner: std.sync.Shared<std.sync.Mutex<SegmentCacheState>>
+}
+
+priv fn segment_entry_bytes(text_len: u64, ids_len: u64) -> u64 {
+    text_len + ids_len * 4u64 + TOKEN_CACHE_ENTRY_OVERHEAD
+}
+
+pub fn TokenCache.new(
+    max_entries: u64 = DEFAULT_TOKEN_CACHE_MAX_ENTRIES,
+    max_bytes: u64 = DEFAULT_TOKEN_CACHE_MAX_BYTES,
+) -> TokenCache {
+    let state = SegmentCacheState {
+        entries: std.OrderedMap.new<SegmentCacheKey, Vec<u32>>(),
+        max_entries,
+        max_bytes,
+    }
+    TokenCache { inner: std.sync.Shared.new_mutex(move state) }
+}
+
+pub fn TokenCache.share(c: TokenCache) -> TokenCache {
+    TokenCache { inner: c.inner.share() }
+}
+
+pub fn TokenCache.release(move c: TokenCache) {
+    let TokenCache { inner } = move c
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn TokenCache.stats(c: TokenCache) -> TokenCacheStats {
+    std.sync.Shared.with_mutex(c.inner, { st =>
+        TokenCacheStats {
+            hits: st.hits,
+            misses: st.misses,
+            entries: st.entries.len(),
+            used_bytes: st.used_bytes,
+        }
+    })
+}
+
+priv fn token_cache_evict(mut st: SegmentCacheState) {
+    while st.entries.len() > st.max_entries || st.used_bytes > st.max_bytes {
+        let oldest_opt: Option<SegmentCacheKey> = match st.entries.key_view_at(0u64) {
+            .Some(k) => .Some(SegmentCacheKey { allow_special: k.allow_special, text: k.text.clone() })
+            .None => .None
+        }
+        let .Some(oldest) = oldest_opt else { break }
+        let removed_opt = st.entries.remove(oldest)
+        if removed_opt is .Some(ids) {
+            let sz = segment_entry_bytes(oldest.text.len(), ids.len())
+            st.used_bytes = if st.used_bytes >= sz { st.used_bytes - sz } else { 0u64 }
+        }
+    }
+}
+
+/// Encodes one segment using `c` when eligible, computing BPE outside the cache mutex.
+pub fn TokenCache.encode_segment(
+    c: TokenCache,
+    t: Tokenizer,
+    text: str,
+    allow_special: bool,
+    mut out: Vec<u32>,
+) {
+    if text.is_empty() {
+        return
+    }
+    if text.len() < TOKEN_CACHE_MIN_BYTES {
+        t.encode_segment(text, allow_special, mut out)
+        return
+    }
+    let key = SegmentCacheKey { allow_special, text: text.clone() }
+    let cached: Option<Vec<u32>> = std.sync.Shared.with_mutex(c.inner, { mut st =>
+        if st.max_entries == 0u64 || st.max_bytes == 0u64 {
+            return Option<Vec<u32>>.None
+        }
+        if st.entries.remove(key) is .Some(ids) {
+            let copy = ids.clone()
+            st.entries.insert(SegmentCacheKey { allow_special, text: text.clone() }, move ids)
+            st.hits += 1u64
+            Option<Vec<u32>>.Some(move copy)
+        } else {
+            st.misses += 1u64
+            Option<Vec<u32>>.None
+        }
+    })
+    if cached is .Some(ids) {
+        for id in ids {
+            out.push(id)
+        }
+        return
+    }
+
+    // Run BPE outside the mutex so multiple CPU workers tokenize concurrently.
+    let encoded: Vec<u32> = []
+    t.encode_segment(text, allow_special, mut encoded)
+    for id in encoded {
         out.push(id)
     }
+
+    let sz = segment_entry_bytes(text.len(), encoded.len())
+    std.sync.Shared.with_mutex(c.inner, { mut st =>
+        if st.max_entries == 0u64 || st.max_bytes == 0u64 || sz > st.max_bytes {
+            return
+        }
+        let ins_key = SegmentCacheKey { allow_special, text: text.clone() }
+        if st.entries.remove(ins_key) is .Some(old_ids) {
+            let old_sz = segment_entry_bytes(text.len(), old_ids.len())
+            st.used_bytes = if st.used_bytes >= old_sz { st.used_bytes - old_sz } else { 0u64 }
+        }
+        st.entries.insert(SegmentCacheKey { allow_special, text: text.clone() }, move encoded)
+        st.used_bytes += sz
+        token_cache_evict(mut st)
+    })
+}
+
+/// Encodes text with special tokens enabled, consulting `c`.
+pub fn TokenCache.encode(c: TokenCache, t: Tokenizer, text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    c.encode_segment(t, text, true, mut out)
+    out
 }
 
 priv fn encode_plain_segment(t: Tokenizer, seg: str, mut out: Vec<u32>) {

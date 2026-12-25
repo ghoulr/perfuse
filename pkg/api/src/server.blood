@@ -16,6 +16,16 @@ pub struct ServerOptions {
 // At most 35 seconds of mono PCM16 (1,120,000 bytes), plus WAV and multipart headers.
 priv const ASR_MAX_UPLOAD_BYTES: u64 = 2u64 * 1048576u64
 priv const ASR_EXTRA_CONNECTIONS: u64 = 16u64
+priv const CONTROL_ROUTE_MAX_BODY: u64 = 65_536u64
+priv const LLM_MIN_MAX_BODY: u64 = 2u64 * 1048576u64
+priv const VISION_EXTRA_MAX_BODY: u64 = 24u64 * 1048576u64
+priv const MAX_LLM_CPU_WORKERS: u64 = 4u64
+
+/// Derives HTTP request body limit for LLM endpoints from effective context capacity and vision mode.
+pub fn derive_llm_max_body(effective_max_seq_len: u32, vision_enabled: bool) -> u64 {
+    let text_cap = std.num.max(LLM_MIN_MAX_BODY, effective_max_seq_len.to_u64() * 8u64)
+    if vision_enabled { text_cap + VISION_EXTRA_MAX_BODY } else { text_cap }
+}
 
 @derive(Copy)
 priv struct DraftStats {
@@ -26,9 +36,20 @@ priv struct DraftStats {
     max_drafts: u32 = 0u32
 }
 
+priv struct EngineHealthState {
+    alive: bool = true
+    model_healthy: bool = true
+    reason: str = ""
+}
+
+priv fn engine_health_new(alive: bool = true, model_healthy: bool = true, reason: str = "") -> std.sync.Shared<std.sync.Mutex<EngineHealthState>> {
+    std.sync.Shared.new_mutex(EngineHealthState { alive, model_healthy, reason: reason.clone() })
+}
+
 priv layer HttpNotifier(
     handle: http.ServerHandle,
     stats: std.sync.Shared<std.sync.Mutex<DraftStats>>,
+    health: std.sync.Shared<std.sync.Mutex<EngineHealthState>>,
 ): engine.EngineNotifier {
     fn wake() {
         handle.wake()
@@ -42,17 +63,41 @@ priv layer HttpNotifier(
             s.max_drafts = std.num.max(s.max_drafts, drafted)
         })
     }
+
+    fn health_changed(alive: bool, model_healthy: bool, reason: str) {
+        std.sync.Shared.with_mutex(health, { mut h =>
+            h.alive = alive
+            h.model_healthy = model_healthy
+            h.reason = reason.clone()
+        })
+    }
 }
 
-priv fn health_json(asr_enabled: bool, stats: DraftStats) -> str {
+priv fn health_reply(asr_enabled: bool, h: EngineHealthState, asr_ok: bool, stats: DraftStats) -> http.Response {
+    let llm_ok = h.alive && h.model_healthy
+    let overall_ok = llm_ok && (!asr_enabled || asr_ok)
     let w = std.json.Writer.new()
     w.begin_object()
-    w.field_str("status", "ok")
+    w.field_str("status", if overall_ok { "ok" } else { "unhealthy" })
+    if !overall_ok || asr_enabled {
+        w.field_bool("ok", overall_ok)
+        w.field_bool("llm_ok", llm_ok)
+    }
     if asr_enabled {
-        w.field_bool("ok", true)
-        w.field_bool("llm_ok", true)
-        w.field_bool("asr_ok", true)
+        w.field_bool("asr_ok", asr_ok)
         w.field_str("asr_backend", "cuda")
+    }
+    if !overall_ok {
+        let reason = if !h.reason.is_empty() {
+            h.reason.clone()
+        } else if !h.alive {
+            "engine actor is not running"
+        } else if !h.model_healthy {
+            "model backend is unhealthy"
+        } else {
+            "ASR backend is unhealthy"
+        }
+        w.field_str("reason", reason)
     }
     if stats.enabled {
         w.key("mtp_stats")
@@ -64,7 +109,8 @@ priv fn health_json(asr_enabled: bool, stats: DraftStats) -> str {
         w.end_object()
     }
     w.end_object()
-    w.finish()
+    let status: u16 = if overall_ok { 200u16 } else { 503u16 }
+    json_reply(status, w.finish())
 }
 
 priv linear struct FlightState {
@@ -76,6 +122,7 @@ priv linear struct FlightState {
     is_chat: bool
     prompt_tokens: u64
     completion_tokens: u64
+    cached_tokens: u64 = 0u64
     sent_role: bool
     stop: Vec<str>
     max_stop_len: u64
@@ -87,6 +134,7 @@ priv linear struct FlightState {
     tool_calls: Vec<ParsedToolCall>
     emitted_tool_calls: u64
     tool_parser: Option<Qwen4ToolStreamParser>
+    deferred_job: Option<http.OffloadJob<http.Outcome>> = .None
     cancel: std.sync.Shared<std.sync.Atomic<bool>>
     rx: std.sync.Channel<engine.TokenEvent>
 }
@@ -94,10 +142,13 @@ priv linear struct FlightState {
 priv fn flight_cancel_and_close(move f: FlightState) {
     let FlightState {
         id: _, req_id: _, created: _, stream: _, include_usage: _, is_chat: _, prompt_tokens: _,
-        completion_tokens: _, sent_role: _, stop: _, max_stop_len: _,
+        completion_tokens: _, cached_tokens: _, sent_role: _, stop: _, max_stop_len: _,
         decoder: _, hold_buf: _, full_text: _, full_reasoning: _, tools: _,
-        tool_calls: _, emitted_tool_calls: _, tool_parser: _, cancel, rx,
+        tool_calls: _, emitted_tool_calls: _, tool_parser: _, deferred_job, cancel, rx,
     } = move f
+    if move deferred_job is .Some(job) {
+        job.cancel()
+    }
     std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel, { a => a.store(true, std.sync.Ordering.Release) })
     std.sync.Shared.release_atomic(move cancel)
     std.sync.Channel.close(rx)
@@ -106,12 +157,17 @@ priv fn flight_cancel_and_close(move f: FlightState) {
 
 priv struct FlightsStore {
     items: Vec<FlightState>
+    pending_preproc: Set<u64>
     next_seq: u64
     closed_asr: u64 = 0u64
 }
 
 priv fn flights_store_new() -> std.sync.Shared<std.sync.Mutex<FlightsStore>> {
-    std.sync.Shared.new_mutex(FlightsStore { items: Vec.new_linear<FlightState>(), next_seq: 1u64 })
+    std.sync.Shared.new_mutex(FlightsStore {
+        items: Vec.new_linear<FlightState>(),
+        pending_preproc: Set.new<u64>(),
+        next_seq: 1u64,
+    })
 }
 
 priv fn flights_store_drop(move s: std.sync.Shared<std.sync.Mutex<FlightsStore>>) {
@@ -236,14 +292,30 @@ priv fn emit_reasoning_delta(mut f: FlightState, model_id: str, delta: str, mut 
     }
 }
 
-priv fn emit_tool_call_delta(mut f: FlightState, model_id: str, move tc: ParsedToolCall, mut out: std.bytes.Bytes) {
-    f.emitted_tool_calls = f.emitted_tool_calls + 1u64
+priv fn emit_tool_call_delta(mut f: FlightState, model_id: str, move tc: ToolCallDelta, mut out: std.bytes.Bytes) {
+    if tc.id.is_some() {
+        f.emitted_tool_calls = f.emitted_tool_calls + 1u64
+    }
     if f.stream {
         let include_role = !f.sent_role
         f.sent_role = true
         push_sse_data(mut out, encode_chat_tool_chunk_json(f.req_id, f.created, model_id, include_role, tc))
     } else {
-        f.tool_calls.push(move tc)
+        if tc.id is .Some(call_id) && tc.name is .Some(fn_name) {
+            f.tool_calls.push(ParsedToolCall {
+                index: tc.index,
+                id: call_id,
+                name: fn_name,
+                arguments_json: tc.arguments,
+            })
+        } else {
+            for i in 0u64..f.tool_calls.len() {
+                if f.tool_calls[i].index == tc.index {
+                    f.tool_calls[i].arguments_json.push(tc.arguments)
+                    break
+                }
+            }
+        }
     }
 }
 
@@ -271,7 +343,15 @@ priv fn emit_final(
             push_sse_data(mut out, encode_completion_chunk_json(f.req_id, f.created, model_id, "", .Some(reason)))
         }
         if f.include_usage {
-            push_sse_data(mut out, encode_usage_chunk_json(f.req_id, f.created, model_id, f.is_chat, f.prompt_tokens, f.completion_tokens))
+            push_sse_data(mut out, encode_usage_chunk_json(
+                f.req_id,
+                f.created,
+                model_id,
+                f.is_chat,
+                f.prompt_tokens,
+                f.completion_tokens,
+                f.cached_tokens,
+            ))
         }
         out.push_str("data: [DONE]\n\n")
     } else {
@@ -286,9 +366,19 @@ priv fn emit_final(
                 reason_str,
                 f.prompt_tokens,
                 f.completion_tokens,
+                f.cached_tokens,
             )
         } else {
-            encode_completion_response_json(f.req_id, f.created, model_id, f.full_text, reason, f.prompt_tokens, f.completion_tokens)
+            encode_completion_response_json(
+                f.req_id,
+                f.created,
+                model_id,
+                f.full_text,
+                reason,
+                f.prompt_tokens,
+                f.completion_tokens,
+                f.cached_tokens,
+            )
         }
         out.push_str(body)
     }
@@ -361,7 +451,7 @@ priv fn flush_remaining_text(mut f: FlightState, model_id: str, mut out: std.byt
     let parser_opt = std.mem.replace(mut f.tool_parser, .None)
     if parser_opt is .Some(parser) {
         let p = parser
-        let tail = p.finish()
+        let tail = p.finish(f.tools.view_of())
         f.tool_parser = .Some(p)
         if apply_tool_delta(mut f, model_id, move tail, mut out) {
             return true
@@ -412,8 +502,9 @@ priv fn pull_flight(
                             return http.PullStep.Done
                         }
                     }
-                    .Done { reason, completion_tokens } => {
+                    .Done { reason, completion_tokens, cached_tokens } => {
                         f.completion_tokens = completion_tokens
+                        f.cached_tokens = cached_tokens
                         let stopped = flush_remaining_text(mut f, model_id, mut out)
                         let final_reason = if stopped { core.FinishReason.Stop } else { reason }
                         emit_final(mut f, model_id, final_reason, stopped, mut out)
@@ -441,6 +532,60 @@ priv fn pull_flight(
         }
     }
     http.PullStep.Wait
+}
+
+/// Advances a non-streaming deferred flight without blocking. Returns `.Some(Response)` once
+/// the engine finishes (HTTP 200) or fails before headers are sent (HTTP 500).
+priv fn poll_deferred_flight(
+    mut f: FlightState,
+    tok: tokenizer.Tokenizer,
+    model_id: str,
+) -> Option<http.Response> {
+    let body_buf = std.bytes.Bytes.new()
+    while true {
+        match f.rx.try_recv() {
+            .Ok(ev) => {
+                match ev {
+                    .Token { id } => {
+                        f.completion_tokens = f.completion_tokens + 1u64
+                        let parser_opt = std.mem.replace(mut f.tool_parser, .None)
+                        let stopped = if parser_opt is .Some(parser) {
+                            let p = parser
+                            let delta = p.push_token(tok, id, f.tools.view_of())
+                            f.tool_parser = .Some(p)
+                            apply_tool_delta(mut f, model_id, move delta, mut body_buf)
+                        } else {
+                            let piece = f.decoder.push(tok, id)
+                            feed_text_with_stops(mut f, model_id, piece, mut body_buf)
+                        }
+                        if stopped {
+                            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(f.cancel, { a => a.store(true, std.sync.Ordering.Release) })
+                            emit_final(mut f, model_id, .Stop, true, mut body_buf)
+                            let body = (try body_buf.to_str()).ok() ?? "{}"
+                            return .Some(json_reply(200u16, move body))
+                        }
+                    }
+                    .Done { reason, completion_tokens, cached_tokens } => {
+                        f.completion_tokens = completion_tokens
+                        f.cached_tokens = cached_tokens
+                        let stopped = flush_remaining_text(mut f, model_id, mut body_buf)
+                        let final_reason = if stopped { core.FinishReason.Stop } else { reason }
+                        emit_final(mut f, model_id, final_reason, stopped, mut body_buf)
+                        let body = (try body_buf.to_str()).ok() ?? "{}"
+                        return .Some(json_reply(200u16, move body))
+                    }
+                    .Failed { msg } => {
+                        return .Some(json_reply(500u16, encode_error_json(msg, "server_error", "engine_error")))
+                    }
+                }
+            }
+            .Err(.Empty) => return .None
+            .Err(.Closed) => {
+                return .Some(json_reply(500u16, encode_error_json("inference engine stopped unexpectedly", "server_error", "engine_error")))
+            }
+        }
+    }
+    .None
 }
 
 @derive(Copy)
@@ -491,6 +636,40 @@ priv fn prepare_images(
     images
 }
 
+priv struct LlmPreprocConfig {
+    vl: bool
+    is_qwen4: bool
+    image_input: Option<ImageInput>
+    image_dir: str
+    model_id: str
+    max_seq_len: u32
+    max_queue: u64
+    defaults: GenerationDefaults
+}
+
+priv fn cancel_opt_job(move opt: Option<http.OffloadJob<http.Outcome>>) {
+    if move opt is .Some(job) {
+        job.cancel()
+    }
+}
+
+priv fn finish_with_opt_job(
+    move opt: Option<http.OffloadJob<http.Outcome>>,
+    move outcome: http.Outcome,
+) -> Option<http.Outcome> {
+    match move opt {
+        .Some(job) => {
+            let _ = job.complete(move outcome)
+            .None
+        }
+        .None => .Some(move outcome)
+    }
+}
+
+/// Submits a preprocessed request to the inference engine.
+/// For worker-offloaded non-streaming requests (`deferred_job.is_some() && !stream`), ownership of
+/// `deferred_job` moves into `FlightState` so the HTTP response head is held until the engine emits
+/// `Done` (HTTP 200) or `Failed` (HTTP 500), without blocking the CPU worker thread.
 priv fn submit_generation(
     meta: http.RequestMeta,
     move prompt_ids: Vec<u32>,
@@ -503,23 +682,33 @@ priv fn submit_generation(
     move stop: Vec<str>,
     move tools: Vec<ToolSchema>,
     tool_ctrl: Option<tokenizer.Qwen4ControlIds>,
+    parse_tools: bool,
     expect_thinking: bool,
     max_seq_len: u32,
     max_queue: u64,
     cmd_tx: std.sync.Sink<engine.EngineRequest>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
-) -> http.Outcome needs { std.sys.Clock } {
+    move deferred_job: Option<http.OffloadJob<http.Outcome>>,
+) -> Option<http.Outcome> needs { std.sys.Clock } {
     if prompt_ids.is_empty() {
-        return http.Outcome.Reply(error_reply(Error.BadRequest { msg: "encoded prompt is empty" }))
+        return finish_with_opt_job(move deferred_job, http.Outcome.Reply(error_reply(Error.BadRequest { msg: "encoded prompt is empty" })))
     }
     if prompt_ids.len() > max_seq_len.to_u64() {
-        return http.Outcome.Reply(error_reply(Error.BadRequest {
+        return finish_with_opt_job(move deferred_job, http.Outcome.Reply(error_reply(Error.BadRequest {
             msg: "prompt has ${prompt_ids.len()} tokens, exceeding effective capacity $max_seq_len",
-        }))
+        })))
     }
-    let in_flight = std.sync.Shared.with_mutex(flights, { st => st.items.len() })
+    let fid = meta.request_id
+    let (still_open, in_flight) = std.sync.Shared.with_mutex(flights, { mut st =>
+        let open = if deferred_job.is_some() { st.pending_preproc.remove(fid) } else { true }
+        (open, st.items.len())
+    })
+    if !still_open {
+        cancel_opt_job(move deferred_job)
+        return .None
+    }
     if in_flight >= max_queue {
-        return http.Outcome.Reply(error_reply(Error.TooManyRequests { msg: "inference queue is full" }))
+        return finish_with_opt_job(move deferred_job, http.Outcome.Reply(error_reply(Error.TooManyRequests { msg: "inference queue is full" })))
     }
 
     let max_stop_len = 0u64
@@ -550,26 +739,32 @@ priv fn submit_generation(
             engine.EngineRequest.drop_unused(move item)
             std.sync.Shared.release_atomic(move cancel_a)
             std.sync.Channel.release(move ev_ch)
-            return http.Outcome.Reply(error_reply(Error.TooManyRequests { msg: "inference queue is full" }))
+            return finish_with_opt_job(move deferred_job, http.Outcome.Reply(error_reply(Error.TooManyRequests { msg: "inference queue is full" })))
         }
         .Err(.Closed { item }) => {
             engine.EngineRequest.drop_unused(move item)
             std.sync.Shared.release_atomic(move cancel_a)
             std.sync.Channel.release(move ev_ch)
-            return http.Outcome.Reply(error_reply(Error.Internal { msg: "inference engine stopped" }))
+            return finish_with_opt_job(move deferred_job, http.Outcome.Reply(error_reply(Error.Internal { msg: "inference engine stopped" })))
         }
     }
 
     let created = now_unix_secs()
-    let fid = meta.request_id
-    let seq = std.sync.Shared.with_mutex(flights, { mut st =>
+    let defer_non_stream = !stream && deferred_job.is_some()
+    let job_slot = if defer_non_stream {
+        std.mem.replace(mut deferred_job, Option<http.OffloadJob<http.Outcome>>.None)
+    } else {
+        Option<http.OffloadJob<http.Outcome>>.None
+    }
+    let _ = std.sync.Shared.with_mutex(flights, { mut st =>
         let s = st.next_seq
         st.next_seq = s + 1u64
         let req_id = if is_chat { "chatcmpl-perfuse-$s" } else { "cmpl-perfuse-$s" }
         let tool_parser: Option<Qwen4ToolStreamParser> = match tool_ctrl {
-            .Some(ctrl) => .Some(Qwen4ToolStreamParser.new(ctrl, expect_thinking, s))
+            .Some(ctrl) => .Some(Qwen4ToolStreamParser.new(ctrl, expect_thinking, s, parse_tools))
             .None => .None
         }
+        let stored_job = std.mem.replace(mut job_slot, Option<http.OffloadJob<http.Outcome>>.None)
         let fs = FlightState {
             id: fid,
             req_id,
@@ -590,24 +785,211 @@ priv fn submit_generation(
             tool_calls: [],
             emitted_tool_calls: 0u64,
             tool_parser,
+            deferred_job: move stored_job,
             cancel: move cancel_a,
             rx: move ev_ch,
         }
         st.items.push_linear(move fs)
         s
     })
-    let _ = seq
+    cancel_opt_job(move job_slot)
+
+    if defer_non_stream {
+        cancel_opt_job(move deferred_job)
+        return .None
+    }
 
     let head = if stream {
         http.ResponseHead.sse()
     } else {
         (try http.ResponseHead.ok().with_content_type("application/json")).ok() ?? http.ResponseHead.ok()
     }
-    http.Outcome.Pull { head, flight: http.FlightId.new(fid) }
+    finish_with_opt_job(move deferred_job, http.Outcome.Pull { head, flight: http.FlightId.new(fid) })
+}
+
+priv fn process_chat_request(
+    meta: http.RequestMeta,
+    body: [u8],
+    cfg: LlmPreprocConfig,
+    tok: tokenizer.Tokenizer,
+    token_cache: tokenizer.TokenCache,
+    cmd_tx: std.sync.Sink<engine.EngineRequest>,
+    flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
+    move deferred_job: Option<http.OffloadJob<http.Outcome>>,
+) -> Option<http.Outcome> needs { std.sys.Clock, std.sys.Fs } {
+    let parsed: Result<ChatRequest, Error> = try {
+        Result<ChatRequest, Error>.Ok(parse_chat_request(body, cfg.defaults)?)
+    } catch {
+        e => Result<ChatRequest, Error>.Err(e)
+    }
+    let chat_req = match parsed {
+        .Err(err) => {
+            if deferred_job.is_some() {
+                std.sync.Shared.with_mutex(flights, { mut st => let _ = st.pending_preproc.remove(meta.request_id) })
+            }
+            return finish_with_opt_job(move deferred_job, http.Outcome.Reply(error_reply(err)))
+        }
+        .Ok(r) => move r
+    }
+    if chat_req.model != cfg.model_id {
+        if deferred_job.is_some() {
+            std.sync.Shared.with_mutex(flights, { mut st => let _ = st.pending_preproc.remove(meta.request_id) })
+        }
+        return finish_with_opt_job(move deferred_job, http.Outcome.Reply(error_reply(Error.NotFound {
+            msg: "model '${chat_req.model}' not found; loaded model is '${cfg.model_id}'",
+        })))
+    }
+    if !cfg.is_qwen4 && (!chat_req.tools.is_empty() || chat_req.has_tool_history) {
+        if deferred_job.is_some() {
+            std.sync.Shared.with_mutex(flights, { mut st => let _ = st.pending_preproc.remove(meta.request_id) })
+        }
+        return finish_with_opt_job(move deferred_job, http.Outcome.Reply(error_reply(Error.BadRequest {
+            msg: "tool calls are only supported on Qwen4 models",
+        })))
+    }
+    let active_tools = cfg.is_qwen4 && !chat_req.tools.is_empty() && (chat_req.tool_choice is .Auto)
+    // Decouple thinking separation from tools: enable Qwen4 control-token parser whenever
+    // thinking is enabled OR tools are active on Qwen4.
+    let use_qwen4_parser = cfg.is_qwen4 && (active_tools || chat_req.enable_thinking)
+    let tool_ctrl: Option<tokenizer.Qwen4ControlIds> = if use_qwen4_parser {
+        match tok.qwen4_control_ids() {
+            .Some(c) => .Some(c)
+            .None => {
+                if deferred_job.is_some() {
+                    std.sync.Shared.with_mutex(flights, { mut st => let _ = st.pending_preproc.remove(meta.request_id) })
+                }
+                return finish_with_opt_job(move deferred_job, http.Outcome.Reply(error_reply(Error.Internal {
+                    msg: "tokenizer is missing required Qwen4 control tokens",
+                })))
+            }
+        }
+    } else {
+        .None
+    }
+    let prompt_ids: Vec<u32> = if cfg.is_qwen4 {
+        let tools_json: Vec<str> = []
+        if active_tools {
+            for t in chat_req.tools {
+                tools_json.push(t.schema_json.clone())
+            }
+        }
+        try {
+            tokenizer.encode_chat_qwen4_cached(
+                token_cache,
+                tok,
+                chat_req.qwen4_messages.view_of(),
+                tools_json.view_of(),
+                tokenizer.Qwen4EncodeOptions {
+                    effort: chat_req.reasoning_effort,
+                    preserve_thinking: chat_req.preserve_thinking,
+                    add_generation_prompt: true,
+                },
+            )?
+        } catch {
+            e => {
+                if deferred_job.is_some() {
+                    std.sync.Shared.with_mutex(flights, { mut st => let _ = st.pending_preproc.remove(meta.request_id) })
+                }
+                return finish_with_opt_job(move deferred_job, http.Outcome.Reply(error_reply(Error.BadRequest { msg: "$e" })))
+            }
+        }
+    } else {
+        let formatted = tokenizer.format_chat_qwen3(chat_req.messages.view_of(), chat_req.enable_thinking, cfg.vl)
+        token_cache.encode(tok, formatted)
+    }
+    let images: Vec<core.Image> = if chat_req.image_urls.is_empty() { [] } else {
+        try {
+            prepare_images(chat_req.image_urls.view_of(), cfg.image_dir, cfg.image_input, mut prompt_ids, cfg.max_seq_len)?
+        } catch {
+            e => {
+                if deferred_job.is_some() {
+                    std.sync.Shared.with_mutex(flights, { mut st => let _ = st.pending_preproc.remove(meta.request_id) })
+                }
+                return finish_with_opt_job(move deferred_job, http.Outcome.Reply(error_reply(Error.BadRequest { msg: "$e" })))
+            }
+        }
+    }
+    let flight_tools: Vec<ToolSchema> = if active_tools { move chat_req.tools } else { [] }
+    submit_generation(
+        meta,
+        move prompt_ids,
+        move images,
+        chat_req.max_tokens,
+        chat_req.sampling,
+        chat_req.stream,
+        chat_req.include_usage,
+        true,
+        move chat_req.stop,
+        move flight_tools,
+        tool_ctrl,
+        active_tools,
+        chat_req.enable_thinking,
+        cfg.max_seq_len,
+        cfg.max_queue,
+        cmd_tx,
+        flights,
+        move deferred_job,
+    )
+}
+
+priv fn process_completion_request(
+    meta: http.RequestMeta,
+    body: [u8],
+    cfg: LlmPreprocConfig,
+    tok: tokenizer.Tokenizer,
+    token_cache: tokenizer.TokenCache,
+    cmd_tx: std.sync.Sink<engine.EngineRequest>,
+    flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
+    move deferred_job: Option<http.OffloadJob<http.Outcome>>,
+) -> Option<http.Outcome> needs { std.sys.Clock } {
+    let parsed: Result<CompletionRequest, Error> = try {
+        Result<CompletionRequest, Error>.Ok(parse_completion_request(body, cfg.defaults)?)
+    } catch {
+        e => Result<CompletionRequest, Error>.Err(e)
+    }
+    let cmpl_req = match parsed {
+        .Err(err) => {
+            if deferred_job.is_some() {
+                std.sync.Shared.with_mutex(flights, { mut st => let _ = st.pending_preproc.remove(meta.request_id) })
+            }
+            return finish_with_opt_job(move deferred_job, http.Outcome.Reply(error_reply(err)))
+        }
+        .Ok(r) => move r
+    }
+    if cmpl_req.model != cfg.model_id {
+        if deferred_job.is_some() {
+            std.sync.Shared.with_mutex(flights, { mut st => let _ = st.pending_preproc.remove(meta.request_id) })
+        }
+        return finish_with_opt_job(move deferred_job, http.Outcome.Reply(error_reply(Error.NotFound {
+            msg: "model '${cmpl_req.model}' not found; loaded model is '${cfg.model_id}'",
+        })))
+    }
+    let prompt_ids = token_cache.encode(tok, cmpl_req.prompt)
+    submit_generation(
+        meta,
+        move prompt_ids,
+        [],
+        cmpl_req.max_tokens,
+        cmpl_req.sampling,
+        cmpl_req.stream,
+        cmpl_req.include_usage,
+        false,
+        move cmpl_req.stop,
+        [],
+        .None,
+        false,
+        false,
+        cfg.max_seq_len,
+        cfg.max_queue,
+        cmd_tx,
+        flights,
+        move deferred_job,
+    )
 }
 
 priv fn remove_flight(flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>, fid: u64) {
     std.sync.Shared.with_mutex(flights, { mut st =>
+        let _ = st.pending_preproc.remove(fid)
         let old = std.mem.replace(mut st.items, Vec.new_linear<FlightState>())
         let kept = Vec.new_linear<FlightState>()
         std.Vec.drain_with(move old, { move f =>
@@ -622,6 +1004,481 @@ priv fn remove_flight(flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>, fi
     })
 }
 
+priv fn poll_deferred_non_stream_flights(
+    flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
+    tok: tokenizer.Tokenizer,
+    model_id: str,
+    mut out: Vec<http.OffloadResult<http.Outcome>>,
+) -> u64 {
+    let completed = 0u64
+    std.sync.Shared.with_mutex(flights, { mut st =>
+        let any_deferred = for i in 0u64..st.items.len() {
+            if st.items[i].deferred_job.is_some() { break true }
+        } else { false }
+        if !any_deferred {
+            return
+        }
+        let old = std.mem.replace(mut st.items, Vec.new_linear<FlightState>())
+        let kept = Vec.new_linear<FlightState>()
+        std.Vec.drain_with(move old, { move f =>
+            if f.deferred_job.is_none() {
+                kept.push_linear(move f)
+                return
+            }
+            match poll_deferred_flight(mut f, tok, model_id) {
+                .None => kept.push_linear(move f)
+                .Some(resp) => {
+                    let job_opt = std.mem.replace(mut f.deferred_job, Option<http.OffloadJob<http.Outcome>>.None)
+                    if move job_opt is .Some(job) {
+                        let conn = job.conn()
+                        job.cancel()
+                        out.push(http.OffloadResult<http.Outcome> { conn, value: http.Outcome.Reply(move resp) })
+                        completed += 1u64
+                    }
+                    flight_cancel_and_close(move f)
+                }
+            }
+        })
+        let empty = std.mem.replace(mut st.items, move kept)
+        std.Vec.drain_with(move empty, { move f => flight_cancel_and_close(move f) })
+    })
+    completed
+}
+
+// ---- Independent CPU worker pool for LLM request preprocessing ------------
+
+priv linear struct LlmWork {
+    job: http.OffloadJob<http.Outcome>
+    meta: http.RequestMeta
+    req: http.Request
+}
+
+priv struct LlmPoolState {
+    options: http.OffloadOptions
+    closed: bool = false
+    reactor_id: Option<u64> = .None
+    queue: Option<http.OffloadQueue<http.Outcome>> = .None
+}
+
+priv struct LlmPoolInner {
+    n_workers: u64
+    work_ch: std.sync.Channel<LlmWork>
+    state: std.sync.Mutex<LlmPoolState>
+}
+
+priv struct LlmWorkerPool {
+    inner: std.sync.Shared<LlmPoolInner>
+}
+
+priv fn llm_worker_count(asr_enabled: bool) -> u64 needs { std.tasks.Tasks } {
+    let cap = http.WorkerPool.max_workers()
+    let avail = if asr_enabled && cap > 1u64 { cap - 1u64 } else { cap }
+    std.num.max(1u64, std.num.min(MAX_LLM_CPU_WORKERS, avail))
+}
+
+priv fn llm_pool_new(max_in_flight: u64, n_workers: u64) -> LlmWorkerPool {
+    let cap = std.num.max(1u64, max_in_flight)
+    let options = http.OffloadOptions { max_in_flight: cap, retry_after_secs: .Some(1u64) }
+    let inner = LlmPoolInner {
+        n_workers: std.num.max(1u64, n_workers),
+        work_ch: std.sync.Channel.new<LlmWork>(cap),
+        state: std.sync.Mutex.new(LlmPoolState { options }),
+    }
+    LlmWorkerPool { inner: std.sync.Shared.new(move inner) }
+}
+
+priv fn llm_pool_share(p: LlmWorkerPool) -> LlmWorkerPool {
+    LlmWorkerPool { inner: p.inner.share() }
+}
+
+priv fn llm_drop_opt_queue(move opt: Option<http.OffloadQueue<http.Outcome>>) {
+    if move opt is .Some(q) {
+        q.close_drain({ move _ => () })
+    }
+}
+
+priv fn llm_state_close(
+    state: std.sync.Mutex<LlmPoolState>,
+    work_ch: std.sync.Channel<LlmWork>,
+) -> (Option<http.OffloadQueue<http.Outcome>>, Vec<LlmWork>) {
+    std.sync.Mutex.with<LlmPoolState, (Option<http.OffloadQueue<http.Outcome>>, Vec<LlmWork>)>(state, { mut st =>
+        st.closed = true
+        st.reactor_id = .None
+        if st.queue is .Some(q) { q.close() }
+        let old_q = std.mem.replace(mut st.queue, Option<http.OffloadQueue<http.Outcome>>.None)
+        work_ch.close()
+        let items = Vec.new_linear<LlmWork>()
+        while true {
+            match work_ch.try_recv() {
+                .Ok(w) => items.push_linear(move w)
+                .Err(_) => break
+            }
+        }
+        (move old_q, move items)
+    })
+}
+
+priv fn llm_pool_close(p: LlmWorkerPool) {
+    let (old_q, drained): (Option<http.OffloadQueue<http.Outcome>>, Vec<LlmWork>) =
+        std.sync.Shared.with<LlmPoolInner, (Option<http.OffloadQueue<http.Outcome>>, Vec<LlmWork>)>(p.inner, { inn =>
+            llm_state_close(inn.state, inn.work_ch)
+        })
+    for w in move drained {
+        let LlmWork { job, .. } = move w
+        job.cancel()
+    }
+    llm_drop_opt_queue(move old_q)
+}
+
+priv fn llm_pool_release(move p: LlmWorkerPool) {
+    let LlmWorkerPool { inner } = move p
+    std.sync.Shared.release_with<LlmPoolInner>(move inner, { move inn =>
+        let LlmPoolInner { n_workers: _, work_ch, state } = move inn
+        let st = std.sync.Mutex.into_inner<LlmPoolState>(move state)
+        let LlmPoolState { queue, .. } = move st
+        llm_drop_opt_queue(move queue)
+        work_ch.close_drain({ move w =>
+            let LlmWork { job, .. } = move w
+            job.cancel()
+        })
+    })
+}
+
+priv fn llm_state_claim_reactor(
+    state: std.sync.Mutex<LlmPoolState>,
+    rid: u64,
+    mut pending: Option<http.OffloadWake>,
+) -> (Option<http.OffloadQueue<http.Outcome>>, bool) {
+    std.sync.Mutex.with<LlmPoolState, (Option<http.OffloadQueue<http.Outcome>>, bool)>(state, { mut st =>
+        if st.closed { return (Option<http.OffloadQueue<http.Outcome>>.None, false) }
+        if st.reactor_id is .Some(cur) {
+            return (Option<http.OffloadQueue<http.Outcome>>.None, cur == rid)
+        }
+        let .Some(w) = std.mem.replace(mut pending, Option<http.OffloadWake>.None) else {
+            return (Option<http.OffloadQueue<http.Outcome>>.None, false)
+        }
+        st.reactor_id = .Some(rid)
+        let q = http.OffloadQueue.with_wake<http.Outcome>(st.options, move w)
+        let prev = std.mem.replace(mut st.queue, Option<http.OffloadQueue<http.Outcome>>.Some(move q))
+        (move prev, true)
+    })
+}
+
+priv fn llm_pool_claim_reactor(p: LlmWorkerPool, rid: u64, move wake: http.OffloadWake) -> bool {
+    let pending = Option<http.OffloadWake>.Some(move wake)
+    let (prev_q, ok): (Option<http.OffloadQueue<http.Outcome>>, bool) =
+        std.sync.Shared.with<LlmPoolInner, (Option<http.OffloadQueue<http.Outcome>>, bool)>(p.inner, { inn =>
+            llm_state_claim_reactor(inn.state, rid, mut pending)
+        })
+    if move pending is .Some(w) { w.release() }
+    llm_drop_opt_queue(move prev_q)
+    ok
+}
+
+priv fn llm_state_release_reactor(
+    state: std.sync.Mutex<LlmPoolState>,
+    work_ch: std.sync.Channel<LlmWork>,
+    rid: u64,
+) -> (Option<http.OffloadQueue<http.Outcome>>, Vec<LlmWork>) {
+    std.sync.Mutex.with<LlmPoolState, (Option<http.OffloadQueue<http.Outcome>>, Vec<LlmWork>)>(state, { mut st =>
+        if st.reactor_id != Option<u64>.Some(rid) {
+            return (Option<http.OffloadQueue<http.Outcome>>.None, Vec.new_linear<LlmWork>())
+        }
+        st.reactor_id = .None
+        if st.queue is .Some(q) { q.close() }
+        let old_q = std.mem.replace(mut st.queue, Option<http.OffloadQueue<http.Outcome>>.None)
+        let items = Vec.new_linear<LlmWork>()
+        while true {
+            match work_ch.try_recv() {
+                .Ok(w) => items.push_linear(move w)
+                .Err(_) => break
+            }
+        }
+        (move old_q, move items)
+    })
+}
+
+priv fn llm_pool_release_reactor(p: LlmWorkerPool, rid: u64) {
+    let (old_q, drained): (Option<http.OffloadQueue<http.Outcome>>, Vec<LlmWork>) =
+        std.sync.Shared.with<LlmPoolInner, (Option<http.OffloadQueue<http.Outcome>>, Vec<LlmWork>)>(p.inner, { inn =>
+            llm_state_release_reactor(inn.state, inn.work_ch, rid)
+        })
+    for w in move drained {
+        let LlmWork { job, .. } = move w
+        job.cancel()
+    }
+    llm_drop_opt_queue(move old_q)
+}
+
+priv fn llm_state_try_submit(
+    state: std.sync.Mutex<LlmPoolState>,
+    work_ch: std.sync.Channel<LlmWork>,
+    rid: u64,
+    conn: http.ConnId,
+    meta: http.RequestMeta,
+    mut req_slot: Option<http.Request>,
+) -> (Option<http.Overloaded>, Option<http.OffloadJob<http.Outcome>>) {
+    std.sync.Mutex.with<LlmPoolState, (Option<http.Overloaded>, Option<http.OffloadJob<http.Outcome>>)>(state, { mut st =>
+        let opts = st.options
+        if st.closed || st.reactor_id != Option<u64>.Some(rid) {
+            return (.Some(http.Overloaded { in_flight: 0u64, max_in_flight: opts.max_in_flight, retry_after_secs: opts.retry_after_secs }), Option<http.OffloadJob<http.Outcome>>.None)
+        }
+        let res: Result<http.OffloadJob<http.Outcome>, http.Overloaded> = match st.queue {
+            .None => .Err(http.Overloaded { in_flight: 0u64, max_in_flight: opts.max_in_flight, retry_after_secs: opts.retry_after_secs })
+            .Some(q) => try {
+                Result<http.OffloadJob<http.Outcome>, http.Overloaded>.Ok(q.try_submit(conn)?)
+            } catch {
+                e => Result<http.OffloadJob<http.Outcome>, http.Overloaded>.Err(e)
+            }
+        }
+        match move res {
+            .Err(e) => (.Some(e), Option<http.OffloadJob<http.Outcome>>.None)
+            .Ok(job) => {
+                let .Some(owned_req) = std.mem.replace(mut req_slot, Option<http.Request>.None) else {
+                    return (.Some(http.Overloaded { in_flight: opts.max_in_flight, max_in_flight: opts.max_in_flight, retry_after_secs: opts.retry_after_secs }), Option<http.OffloadJob<http.Outcome>>.Some(move job))
+                }
+                match work_ch.try_send(LlmWork { job: move job, meta, req: move owned_req }) {
+                    .Ok(()) => (Option<http.Overloaded>.None, Option<http.OffloadJob<http.Outcome>>.None)
+                    .Err(send_err) => {
+                        let back = match move send_err {
+                            .Full { item } => move item
+                            .Closed { item } => move item
+                        }
+                        let LlmWork { job: back_job, meta: _, req: back_req } = move back
+                        req_slot = .Some(move back_req)
+                        (.Some(http.Overloaded { in_flight: opts.max_in_flight, max_in_flight: opts.max_in_flight, retry_after_secs: opts.retry_after_secs }), Option<http.OffloadJob<http.Outcome>>.Some(move back_job))
+                    }
+                }
+            }
+        }
+    })
+}
+
+priv fn llm_pool_try_submit(
+    p: LlmWorkerPool,
+    rid: u64,
+    conn: http.ConnId,
+    meta: http.RequestMeta,
+    move req: http.Request,
+) -> Result<(), (http.Overloaded, http.Request)> {
+    let req_slot = Option<http.Request>.Some(move req)
+    let (err_opt, cancel_job): (Option<http.Overloaded>, Option<http.OffloadJob<http.Outcome>>) =
+        std.sync.Shared.with<LlmPoolInner, (Option<http.Overloaded>, Option<http.OffloadJob<http.Outcome>>)>(p.inner, { inn =>
+            llm_state_try_submit(inn.state, inn.work_ch, rid, conn, meta, mut req_slot)
+        })
+    cancel_opt_job(move cancel_job)
+    match err_opt {
+        .None => .Ok(())
+        .Some(ov) => {
+            if std.mem.replace(mut req_slot, Option<http.Request>.None) is .Some(back) {
+                .Err((ov, move back))
+            } else {
+                .Ok(())
+            }
+        }
+    }
+}
+
+priv fn llm_state_drain_into(
+    state: std.sync.Mutex<LlmPoolState>,
+    rid: u64,
+    mut out: Vec<http.OffloadResult<http.Outcome>>,
+) -> u64 {
+    std.sync.Mutex.with<LlmPoolState, u64>(state, { st =>
+        if st.reactor_id != Option<u64>.Some(rid) { return 0u64 }
+        match st.queue {
+            .Some(q) => q.drain_into(mut out)
+            .None => 0u64
+        }
+    })
+}
+
+priv fn llm_pool_drain_into(p: LlmWorkerPool, rid: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+    std.sync.Shared.with<LlmPoolInner, u64>(p.inner, { inn =>
+        llm_state_drain_into(inn.state, rid, mut out)
+    })
+}
+
+priv fn llm_state_is_closed(state: std.sync.Mutex<LlmPoolState>) -> bool {
+    std.sync.Mutex.with<LlmPoolState, bool>(state, { st => st.closed })
+}
+
+priv fn llm_pool_is_closed(p: LlmWorkerPool) -> bool {
+    std.sync.Shared.with<LlmPoolInner, bool>(p.inner, { inn =>
+        llm_state_is_closed(inn.state)
+    })
+}
+
+priv fn llm_state_in_flight(state: std.sync.Mutex<LlmPoolState>) -> u64 {
+    std.sync.Mutex.with<LlmPoolState, u64>(state, { st =>
+        match st.queue {
+            .Some(q) => q.in_flight()
+            .None => 0u64
+        }
+    })
+}
+
+priv fn llm_pool_in_flight(p: LlmWorkerPool) -> u64 {
+    std.sync.Shared.with<LlmPoolInner, u64>(p.inner, { inn =>
+        llm_state_in_flight(inn.state)
+    })
+}
+
+priv fn llm_pool_recv(p: LlmWorkerPool) -> Option<LlmWork> {
+    std.sync.Shared.with<LlmPoolInner, Option<LlmWork>>(p.inner, { inn =>
+        try {
+            Option<LlmWork>.Some(inn.work_ch.recv()?)
+        } catch {
+            std.sync.ChannelClosed { .. } => Option<LlmWork>.None
+        }
+    })
+}
+
+priv fn llm_worker_loop(
+    pool: LlmWorkerPool,
+    cfg: LlmPreprocConfig,
+    tok: tokenizer.Tokenizer,
+    token_cache: tokenizer.TokenCache,
+    cmd_tx: std.sync.Sink<engine.EngineRequest>,
+    flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
+) needs { std.sys.Clock, std.sys.Fs } {
+    while !std.tasks.scope_cancelled() {
+        let next = llm_pool_recv(pool)
+        let .Some(work) = move next else { break }
+        let LlmWork { job, meta, req } = move work
+        let still_open = std.sync.Shared.with_mutex(flights, { st => st.pending_preproc.contains(meta.request_id) })
+        if !still_open {
+            job.cancel()
+            continue
+        }
+        let body = req.body_bytes()
+        let _ = if meta.route_id == 3u32 {
+            process_chat_request(meta, body, cfg, tok, token_cache, cmd_tx, flights, .Some(move job))
+        } else {
+            process_completion_request(meta, body, cfg, tok, token_cache, cmd_tx, flights, .Some(move job))
+        }
+    }
+}
+
+priv fn llm_pool_run(
+    pool: LlmWorkerPool,
+    cfg: LlmPreprocConfig,
+    tok_shared: std.sync.Shared<tokenizer.Tokenizer>,
+    token_cache: tokenizer.TokenCache,
+    cmd_tx: std.sync.Sink<engine.EngineRequest>,
+    flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
+) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let n_workers = std.sync.Shared.with<LlmPoolInner, u64>(pool.inner, { inn => inn.n_workers })
+    let cfg_shared = std.sync.Shared.new(cfg.clone())
+    defer std.sync.Shared.release(move cfg_shared)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..n_workers {
+            let t = fork {
+                let wp = llm_pool_share(pool)
+                defer llm_pool_release(move wp)
+                let wt = tok_shared.share()
+                defer std.sync.Shared.release(move wt)
+                let wc = token_cache.share()
+                defer wc.release()
+                let wcfg = cfg_shared.share()
+                defer std.sync.Shared.release(move wcfg)
+                let wtx = cmd_tx.share()
+                defer std.sync.Sink.release(move wtx)
+                let wf = flights.share()
+                defer flights_store_drop(move wf)
+                let tok_local = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(wt, { x => x.clone() })
+                let cfg_local = std.sync.Shared.with<LlmPreprocConfig, LlmPreprocConfig>(wcfg, { x => x.clone() })
+                llm_worker_loop(wp, cfg_local, tok_local, wc, wtx, wf)
+            }
+            tasks.push_linear(move t)
+        }
+        for t in move tasks {
+            std.tasks.Task.join_ok<()>(move t)
+        }
+    }
+    llm_pool_close(pool)
+}
+
+/// Composite WorkerLane isolating LLM CPU preprocessing (and deferred non-streaming replies)
+/// from the single-slot ASR WorkerPool so neither blocks the other or the HTTP reactor.
+priv layer PerfuseWorkerLane(
+    llm_pool: LlmWorkerPool,
+    asr_enabled: bool,
+    flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
+    tok: tokenizer.Tokenizer,
+    model_id: str,
+): http.WorkerLane needs { http.WorkerLane } {
+    fn is_active() -> bool { true }
+
+    fn is_closed() -> bool {
+        llm_pool_is_closed(llm_pool) || (asr_enabled && http.WorkerLane.is_closed())
+    }
+
+    fn max_response_bytes() -> u64 {
+        http.DEFAULT_WORKER_MAX_RESPONSE_BYTES
+    }
+
+    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool {
+        if asr_enabled {
+            let asr_wake = wake.share()
+            if !http.WorkerLane.claim_reactor(reactor_id, move asr_wake) {
+                wake.release()
+                return false
+            }
+        }
+        if !llm_pool_claim_reactor(llm_pool, reactor_id, move wake) {
+            if asr_enabled {
+                http.WorkerLane.release_reactor(reactor_id)
+            }
+            return false
+        }
+        true
+    }
+
+    fn release_reactor(reactor_id: u64) {
+        llm_pool_release_reactor(llm_pool, reactor_id)
+        if asr_enabled {
+            http.WorkerLane.release_reactor(reactor_id)
+        }
+    }
+
+    fn try_submit(
+        reactor_id: u64,
+        conn: http.ConnId,
+        meta: http.RequestMeta,
+        move req: http.Request,
+        move body: http.CompletedBody,
+    ) -> Result<(), (http.Overloaded, http.Request)> {
+        if meta.route_id == 8u32 {
+            return http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body)
+        }
+        std.sync.Shared.with_mutex(flights, { mut st => let _ = st.pending_preproc.insert(meta.request_id) })
+        match llm_pool_try_submit(llm_pool, reactor_id, conn, meta, move req) {
+            .Ok(()) => .Ok(())
+            .Err((ov, back_req)) => {
+                std.sync.Shared.with_mutex(flights, { mut st => let _ = st.pending_preproc.remove(meta.request_id) })
+                .Err((ov, move back_req))
+            }
+        }
+    }
+
+    fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let count = 0u64
+        if asr_enabled {
+            count += http.WorkerLane.drain_into(reactor_id, mut out)
+        }
+        count += llm_pool_drain_into(llm_pool, reactor_id, mut out)
+        count += poll_deferred_non_stream_flights(flights, tok, model_id, mut out)
+        count
+    }
+
+    fn in_flight() -> u64 {
+        let llm_n = llm_pool_in_flight(llm_pool)
+        if asr_enabled { llm_n + http.WorkerLane.in_flight() } else { llm_n }
+    }
+}
+
 priv layer OpenAiExchange(
     vl: bool,
     is_qwen4: bool,
@@ -633,13 +1490,16 @@ priv layer OpenAiExchange(
     max_seq_len: u32,
     max_queue: u64,
     tok: tokenizer.Tokenizer,
+    token_cache: tokenizer.TokenCache,
     cmd_tx: std.sync.Sink<engine.EngineRequest>,
     stats: std.sync.Shared<std.sync.Mutex<DraftStats>>,
+    health: std.sync.Shared<std.sync.Mutex<EngineHealthState>>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
     defaults: GenerationDefaults,
-): http.Exchange needs { std.sys.Clock, std.sys.Fs } {
+): http.Exchange needs { std.sys.Clock, std.sys.Fs, asr.Backend } {
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let llm_max_body = derive_llm_max_body(max_seq_len, image_input.is_some())
         if asr_enabled {
             b.add(
                 http.Method.Post,
@@ -652,10 +1512,36 @@ priv layer OpenAiExchange(
             )?
             b.add(http.Method.Options, "/v1/audio/transcriptions", 9u32)?
         }
-        b.add(http.Method.Get, "/health", 1u32)?
-        b.add(http.Method.Get, "/v1/models", 2u32)?
-        b.add(http.Method.Post, "/v1/chat/completions", 3u32)?
-        b.add(http.Method.Post, "/v1/completions", 4u32)?
+        b.add(
+            http.Method.Get,
+            "/health",
+            1u32,
+            http.RoutePolicy { max_body: Option<u64>.Some(CONTROL_ROUTE_MAX_BODY) },
+        )?
+        b.add(
+            http.Method.Get,
+            "/v1/models",
+            2u32,
+            http.RoutePolicy { max_body: Option<u64>.Some(CONTROL_ROUTE_MAX_BODY) },
+        )?
+        b.add(
+            http.Method.Post,
+            "/v1/chat/completions",
+            3u32,
+            http.RoutePolicy {
+                body_plan: http.BodyPlan.Worker { max_bytes: Option<u64>.Some(llm_max_body) },
+                max_body: Option<u64>.Some(llm_max_body),
+            },
+        )?
+        b.add(
+            http.Method.Post,
+            "/v1/completions",
+            4u32,
+            http.RoutePolicy {
+                body_plan: http.BodyPlan.Worker { max_bytes: Option<u64>.Some(llm_max_body) },
+                max_body: Option<u64>.Some(llm_max_body),
+            },
+        )?
         b.add(http.Method.Options, "/v1/chat/completions", 5u32)?
         b.add(http.Method.Options, "/v1/completions", 6u32)?
         b.add(http.Method.Options, "/v1/models", 7u32)?
@@ -674,128 +1560,28 @@ priv layer OpenAiExchange(
         match meta.route_id {
             1u32 => {
                 let snapshot = std.sync.Shared.with_mutex(stats, { s => s })
-                http.Outcome.Reply(json_reply(200u16, health_json(asr_enabled, snapshot)))
+                let h = std.sync.Shared.with_mutex(health, { x =>
+                    EngineHealthState { alive: x.alive, model_healthy: x.model_healthy, reason: x.reason.clone() }
+                })
+                let asr_ok = if asr_enabled { asr.Backend.is_healthy() } else { true }
+                http.Outcome.Reply(health_reply(asr_enabled, h, asr_ok, snapshot))
             }
             2u32 => http.Outcome.Reply(json_reply(200u16, encode_models_json(model_id, model_created, asr_enabled)))
             3u32 => {
-                let parsed: Result<ChatRequest, Error> = try {
-                    Result<ChatRequest, Error>.Ok(parse_chat_request(req.body_bytes(), defaults)?)
-                } catch {
-                    e => Result<ChatRequest, Error>.Err(e)
+                let cfg = LlmPreprocConfig {
+                    vl, is_qwen4, image_input, image_dir: image_dir.clone(),
+                    model_id: model_id.clone(), max_seq_len, max_queue, defaults,
                 }
-                match parsed {
-                    .Err(err) => http.Outcome.Reply(error_reply(err))
-                    .Ok(chat_req) => {
-                        if chat_req.model != model_id {
-                            return http.Outcome.Reply(error_reply(Error.NotFound {
-                                msg: "model '${chat_req.model}' not found; loaded model is '$model_id'",
-                            }))
-                        }
-                        if !is_qwen4 && (!chat_req.tools.is_empty() || chat_req.has_tool_history) {
-                            return http.Outcome.Reply(error_reply(Error.BadRequest {
-                                msg: "tool calls are only supported on Qwen4 models",
-                            }))
-                        }
-                        let active_tools = is_qwen4 && !chat_req.tools.is_empty() && (chat_req.tool_choice is .Auto)
-                        let tool_ctrl: Option<tokenizer.Qwen4ControlIds> = if active_tools {
-                            match tok.qwen4_control_ids() {
-                                .Some(c) => .Some(c)
-                                .None => return http.Outcome.Reply(error_reply(Error.Internal {
-                                    msg: "tokenizer is missing required Qwen4 tool-call control tokens",
-                                }))
-                            }
-                        } else {
-                            .None
-                        }
-                        let prompt_ids: Vec<u32> = if is_qwen4 {
-                            let tools_json: Vec<str> = []
-                            if active_tools {
-                                for t in chat_req.tools {
-                                    tools_json.push(t.schema_json.clone())
-                                }
-                            }
-                            try {
-                                tokenizer.encode_chat_qwen4(
-                                    tok,
-                                    chat_req.qwen4_messages.view_of(),
-                                    tools_json.view_of(),
-                                    tokenizer.Qwen4EncodeOptions {
-                                        effort: chat_req.reasoning_effort,
-                                        preserve_thinking: chat_req.preserve_thinking,
-                                        add_generation_prompt: true,
-                                    },
-                                )?
-                            } catch {
-                                e => return http.Outcome.Reply(error_reply(Error.BadRequest { msg: "$e" }))
-                            }
-                        } else {
-                            let formatted = tokenizer.format_chat_qwen3(chat_req.messages.view_of(), chat_req.enable_thinking, vl)
-                            tok.encode(formatted)
-                        }
-                        let images: Vec<core.Image> = if chat_req.image_urls.is_empty() { [] } else {
-                            try {
-                                prepare_images(chat_req.image_urls.view_of(), image_dir, image_input, mut prompt_ids, max_seq_len)?
-                            } catch {
-                                e => return http.Outcome.Reply(error_reply(Error.BadRequest { msg: "$e" }))
-                            }
-                        }
-                        let flight_tools: Vec<ToolSchema> = if active_tools { move chat_req.tools } else { [] }
-                        submit_generation(
-                            meta,
-                            move prompt_ids,
-                            move images,
-                            chat_req.max_tokens,
-                            chat_req.sampling,
-                            chat_req.stream,
-                            chat_req.include_usage,
-                            true,
-                            move chat_req.stop,
-                            move flight_tools,
-                            tool_ctrl,
-                            chat_req.enable_thinking,
-                            max_seq_len,
-                            max_queue,
-                            cmd_tx,
-                            flights,
-                        )
-                    }
-                }
+                process_chat_request(meta, req.body_bytes(), cfg, tok, token_cache, cmd_tx, flights, .None)
+                    ?? http.Outcome.Reply(error_reply(Error.Internal { msg: "unexpected empty outcome" }))
             }
             4u32 => {
-                let parsed: Result<CompletionRequest, Error> = try {
-                    Result<CompletionRequest, Error>.Ok(parse_completion_request(req.body_bytes(), defaults)?)
-                } catch {
-                    e => Result<CompletionRequest, Error>.Err(e)
+                let cfg = LlmPreprocConfig {
+                    vl, is_qwen4, image_input, image_dir: image_dir.clone(),
+                    model_id: model_id.clone(), max_seq_len, max_queue, defaults,
                 }
-                match parsed {
-                    .Err(err) => http.Outcome.Reply(error_reply(err))
-                    .Ok(cmpl_req) => {
-                        if cmpl_req.model != model_id {
-                            return http.Outcome.Reply(error_reply(Error.NotFound {
-                                msg: "model '${cmpl_req.model}' not found; loaded model is '$model_id'",
-                            }))
-                        }
-                        let prompt_ids = tok.encode(cmpl_req.prompt)
-                        submit_generation(
-                            meta,
-                            move prompt_ids,
-                            [],
-                            cmpl_req.max_tokens,
-                            cmpl_req.sampling,
-                            cmpl_req.stream,
-                            cmpl_req.include_usage,
-                            false,
-                            move cmpl_req.stop,
-                            [],
-                            .None,
-                            false,
-                            max_seq_len,
-                            max_queue,
-                            cmd_tx,
-                            flights,
-                        )
-                    }
-                }
+                process_completion_request(meta, req.body_bytes(), cfg, tok, token_cache, cmd_tx, flights, .None)
+                    ?? http.Outcome.Reply(error_reply(Error.Internal { msg: "unexpected empty outcome" }))
             }
             5u32 | 6u32 | 7u32 | 9u32 => http.Outcome.Reply(http.Response.status(204u16))
             _ => http.Outcome.Reply(error_reply(Error.NotFound { msg: "endpoint not found" }))
@@ -839,20 +1625,66 @@ priv fn asr_worker_config() -> http.WorkerConfig {
     }
 }
 
-priv fn run_server_with_asr(
+priv fn close_opt_signal(move opt: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    if move opt is .Some(sig) {
+        std.sys.Signals.close(move sig) ?? ()
+    }
+}
+
+priv fn run_bound_server(
+    move srv: http.BoundServer,
+    move sig: Option<std.sys.SignalWatcher>,
+) -> Option<str> needs {
+    http.Exchange,
+    http.Ticker,
+    http.SseHub,
+    http.WorkerLane,
+    http.PipeLane,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+} {
+    match move sig {
+        .Some(s) => {
+            defer { std.sys.Signals.close(move s) ?? () }
+            try {
+                srv.run_on_signals(s)?
+                Option<str>.None
+            } catch {
+                std.sys.IoError { .. } => Option<str>.Some("http server I/O error")
+                conflict => Option<str>.Some("route conflict: $conflict")
+            }
+        }
+        .None => {
+            try {
+                srv.run()?
+                Option<str>.None
+            } catch {
+                std.sys.IoError { .. } => Option<str>.Some("http server I/O error")
+                conflict => Option<str>.Some("route conflict: $conflict")
+            }
+        }
+    }
+}
+
+priv fn run_reactor_with_workers(
     move worker_srv: http.BoundServer,
-    worker_sig: std.sys.SignalWatcher,
+    move worker_sig: Option<std.sys.SignalWatcher>,
     vl: bool,
     is_qwen4: bool,
     image_input: Option<ImageInput>,
     dir: str,
     model_id: str,
     model_created: u64,
+    asr_enabled: bool,
     effective_max_seq: u32,
     max_queue: u64,
-    tok_copy: tokenizer.Tokenizer,
+    tok_shared: std.sync.Shared<tokenizer.Tokenizer>,
+    token_cache: tokenizer.TokenCache,
     tx: std.sync.Sink<engine.EngineRequest>,
     stats: std.sync.Shared<std.sync.Mutex<DraftStats>>,
+    health: std.sync.Shared<std.sync.Mutex<EngineHealthState>>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
     defaults: GenerationDefaults,
 ) -> Option<str> needs {
@@ -864,36 +1696,97 @@ priv fn run_server_with_asr(
     std.tasks.Tasks,
     asr.Backend,
 } {
-    match (try http.WorkerPool.new(asr_worker_config())) {
-        .Err(_) => {
-            http.BoundServer.close(move worker_srv)
-            Option<str>.Some("failed to initialize ASR worker pool")
-        }
-        .Ok(pool) => {
-            defer pool.release()
-            provide { http.SseHub.None, AsrWorkerHandler(flights) } {
-                scope {
-                    let t_pool = fork { pool.run() }
-                    let run_err = provide {
-                        OpenAiExchange(vl, is_qwen4, image_input, dir, model_id, model_created, true, effective_max_seq, max_queue, tok_copy, tx, stats, flights, defaults),
-                        http.Ticker.None,
-                        http.WorkerLane.FromPool(pool),
-                        http.PipeLane.None,
-                    } {
-                        try {
-                            worker_srv.run_on_signals(worker_sig)?
-                            Option<str>.None
-                        } catch {
-                            std.sys.IoError { .. } => Option<str>.Some("http server I/O error")
-                            conflict => Option<str>.Some("route conflict: $conflict")
+    let tok_copy = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(tok_shared, { t => t.clone() })
+    let llm_cap = std.u64.saturating_add(max_queue, 8u64)
+    let llm_pool = llm_pool_new(llm_cap, llm_worker_count(asr_enabled))
+    defer llm_pool_release(move llm_pool)
+
+    let preproc_cfg_shared = std.sync.Shared.new(LlmPreprocConfig {
+        vl, is_qwen4, image_input, image_dir: dir.clone(),
+        model_id: model_id.clone(), max_seq_len: effective_max_seq, max_queue, defaults,
+    })
+    defer std.sync.Shared.release(move preproc_cfg_shared)
+
+    if asr_enabled {
+        match (try http.WorkerPool.new(asr_worker_config())) {
+            .Err(_) => {
+                http.BoundServer.close(move worker_srv)
+                close_opt_signal(move worker_sig)
+                Option<str>.Some("failed to initialize ASR worker pool")
+            }
+            .Ok(asr_pool) => {
+                defer asr_pool.release()
+                provide { http.SseHub.None, AsrWorkerHandler(flights) } {
+                    scope {
+                        let t_asr = fork { asr_pool.run() }
+                        let t_llm = fork {
+                            let lp_run = llm_pool_share(llm_pool)
+                            defer llm_pool_release(move lp_run)
+                            let tc_run = token_cache.share()
+                            defer tc_run.release()
+                            let ts_run = tok_shared.share()
+                            defer std.sync.Shared.release(move ts_run)
+                            let cfg_run = preproc_cfg_shared.share()
+                            defer std.sync.Shared.release(move cfg_run)
+                            let cfg_copy = std.sync.Shared.with<LlmPreprocConfig, LlmPreprocConfig>(cfg_run, { x => x.clone() })
+                            let tx_run = tx.share()
+                            defer std.sync.Sink.release(move tx_run)
+                            let fl_run = flights.share()
+                            defer flights_store_drop(move fl_run)
+                            llm_pool_run(lp_run, cfg_copy, ts_run, tc_run, tx_run, fl_run)
                         }
+                        let run_err = provide { http.WorkerLane.FromPool(asr_pool) } {
+                            provide {
+                                OpenAiExchange(vl, is_qwen4, image_input, dir, model_id, model_created, true, effective_max_seq, max_queue, tok_copy, token_cache, tx, stats, health, flights, defaults),
+                                http.Ticker.None,
+                                PerfuseWorkerLane(llm_pool, true, flights, tok_copy, model_id),
+                                http.PipeLane.None,
+                            } {
+                                run_bound_server(move worker_srv, move worker_sig)
+                            }
+                        }
+                        llm_pool_close(llm_pool)
+                        asr_pool.close()
+                        std.tasks.Task.join_ok<()>(move t_llm)
+                        // A cancelled transcription drains the active CUDA stream before reuse.
+                        std.tasks.Task.cancel(move t_asr)
+                        run_err
                     }
-                    pool.close()
-                    // A cancelled transcription drains the active CUDA stream before reuse.
-                    std.tasks.Task.cancel(move t_pool)
-                    run_err
                 }
             }
+        }
+    } else {
+        scope {
+            let t_llm = fork {
+                let lp_run = llm_pool_share(llm_pool)
+                defer llm_pool_release(move lp_run)
+                let tc_run = token_cache.share()
+                defer tc_run.release()
+                let ts_run = tok_shared.share()
+                defer std.sync.Shared.release(move ts_run)
+                let cfg_run = preproc_cfg_shared.share()
+                defer std.sync.Shared.release(move cfg_run)
+                let cfg_copy = std.sync.Shared.with<LlmPreprocConfig, LlmPreprocConfig>(cfg_run, { x => x.clone() })
+                let tx_run = tx.share()
+                defer std.sync.Sink.release(move tx_run)
+                let fl_run = flights.share()
+                defer flights_store_drop(move fl_run)
+                llm_pool_run(lp_run, cfg_copy, ts_run, tc_run, tx_run, fl_run)
+            }
+            let run_err = provide { http.WorkerLane.None } {
+                provide {
+                    OpenAiExchange(vl, is_qwen4, image_input, dir, model_id, model_created, false, effective_max_seq, max_queue, tok_copy, token_cache, tx, stats, health, flights, defaults),
+                    http.Ticker.None,
+                    http.SseHub.None,
+                    PerfuseWorkerLane(llm_pool, false, flights, tok_copy, model_id),
+                    http.PipeLane.None,
+                } {
+                    run_bound_server(move worker_srv, move worker_sig)
+                }
+            }
+            llm_pool_close(llm_pool)
+            std.tasks.Task.join_ok<()>(move t_llm)
+            run_err
         }
     }
 }
@@ -934,7 +1827,7 @@ pub fn serve_on_signals(
             port: opts.port,
             // Multipart bodies are buffered before worker admission. Bound the uploading connections too.
             max_conns: if asr_enabled { std.u64.saturating_add(opts.max_queue, ASR_EXTRA_CONNECTIONS) } else { 0u64 },
-            config: http.Config { max_body: if image_input.is_some() { 24u64 * 1048576u64 } else { 1048576u64 } },
+            config: http.Config { max_body: CONTROL_ROUTE_MAX_BODY },
             drain_ms: opts.drain_ms,
         })?
     } catch {
@@ -981,13 +1874,20 @@ pub fn serve_on_signals(
     defer std.sync.Shared.release(move model_id_shared)
     let tok_shared = std.sync.Shared.new(tok.clone())
     defer std.sync.Shared.release(move tok_shared)
+    let token_cache = tokenizer.TokenCache.new()
+    defer token_cache.release()
 
     let meter = std.sync.Shared.new_mutex(DraftStats { enabled: opts.engine_cfg.record_draft_stats })
     defer std.sync.Shared.release_mutex(move meter)
+    let health = engine_health_new(true, model.is_healthy(), "")
+    defer std.sync.Shared.release_mutex(move health)
+
     let http_err: Option<str> = scope {
         let t_http = fork {
             let stats = meter.share()
             defer std.sync.Shared.release_mutex(move stats)
+            let health_ref = health.share()
+            defer std.sync.Shared.release_mutex(move health_ref)
             let dir_ref = image_dir.share()
             defer std.sync.Shared.release(move dir_ref)
             let dir = std.sync.Shared.with<str, str>(dir_ref, { s => s.clone() })
@@ -997,9 +1897,10 @@ pub fn serve_on_signals(
             defer std.sync.Shared.release(move mid_ref)
             let tok_ref = tok_shared.share()
             defer std.sync.Shared.release(move tok_ref)
+            let tc_ref = token_cache.share()
+            defer tc_ref.release()
 
             let model_id = std.sync.Shared.with<str, str>(mid_ref, { s => s.clone() })
-            let tok_copy = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(tok_ref, { t => t.clone() })
 
             let srv_res: Option<http.BoundServer> = try {
                 Option<http.BoundServer>.Some(srv_ch.recv()?)
@@ -1020,45 +1921,29 @@ pub fn serve_on_signals(
                             Option<str>.Some("failed to hand off signal watcher")
                         }
                         .Some(worker_sig) => {
-                            defer { std.sys.Signals.close(move worker_sig) ?? () }
                             let flights = flights_store_new()
                             defer flights_store_drop(move flights)
 
-                            if asr_enabled {
-                                run_server_with_asr(
-                                    move worker_srv,
-                                    worker_sig,
-                                    vl,
-                                    is_qwen4,
-                                    image_input,
-                                    dir,
-                                    model_id,
-                                    model_created,
-                                    effective_max_seq,
-                                    max_queue,
-                                    tok_copy,
-                                    tx,
-                                    stats,
-                                    flights,
-                                    defaults,
-                                )
-                            } else {
-                                provide {
-                                    OpenAiExchange(vl, is_qwen4, image_input, dir, model_id, model_created, false, effective_max_seq, max_queue, tok_copy, tx, stats, flights, defaults),
-                                    http.Ticker.None,
-                                    http.SseHub.None,
-                                    http.WorkerLane.None,
-                                    http.PipeLane.None,
-                                } {
-                                    try {
-                                        worker_srv.run_on_signals(worker_sig)?
-                                        Option<str>.None
-                                    } catch {
-                                        std.sys.IoError { .. } => Option<str>.Some("http server I/O error")
-                                        conflict => Option<str>.Some("route conflict: $conflict")
-                                    }
-                                }
-                            }
+                            run_reactor_with_workers(
+                                move worker_srv,
+                                Option<std.sys.SignalWatcher>.Some(move worker_sig),
+                                vl,
+                                is_qwen4,
+                                image_input,
+                                dir,
+                                model_id,
+                                model_created,
+                                asr_enabled,
+                                effective_max_seq,
+                                max_queue,
+                                tok_ref,
+                                tc_ref,
+                                tx,
+                                stats,
+                                health_ref,
+                                flights,
+                                defaults,
+                            )
                         }
                     }
                 }
@@ -1067,7 +1952,7 @@ pub fn serve_on_signals(
             out_err
         }
         // Main thread owns LoadedModel + CUDA context until HTTP reactor exits and closes cmd_tx.
-        provide { HttpNotifier(wake_handle, meter) } {
+        provide { HttpNotifier(wake_handle, meter, health) } {
             engine.run_engine_actor(move model, move cmd_ch, opts.engine_cfg)
         }
         match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_http) {

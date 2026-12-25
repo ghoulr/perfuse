@@ -37,3 +37,194 @@ test "complete_utf8_prefix holds trailing incomplete multibyte char" {
     let full: Vec<u8> = [97u8, 0xE4u8, 0xBDu8, 0xA0u8]
     assert complete_utf8_prefix(full.view_of()) == 4u64
 }
+
+priv fn push_utf8_cp_test(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn make_bpe_test_tokenizer() -> Tokenizer fails { core.EngineError } {
+    let w = std.json.Writer.with_capacity(8192u64)
+    w.begin_object()
+    w.key("added_tokens")
+    w.begin_array()
+    let specials: Vec<(u64, str)> = [
+        (300u64, "<|im_start|>"),
+        (301u64, "<|im_end|>"),
+        (302u64, "<think>"),
+        (303u64, "</think>"),
+        (304u64, "<tool_call>"),
+        (305u64, "</tool_call>"),
+    ]
+    for sp in specials {
+        w.begin_object()
+        w.field_u64("id", sp.0)
+        w.field_str("content", sp.1)
+        w.field_bool("special", true)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("model")
+    w.begin_object()
+    w.key("vocab")
+    w.begin_object()
+    let extra_cp = 256u32
+    for b in 0u64..256u64 {
+        let cp: u32 = if (b >= 33u64 && b <= 126u64)
+            || (b >= 161u64 && b <= 172u64)
+            || (b >= 174u64 && b <= 255u64)
+        {
+            b.to_u32()
+        } else {
+            let c = extra_cp
+            extra_cp += 1u32
+            c
+        }
+        let kb = std.bytes.Bytes.new()
+        push_utf8_cp_test(mut kb, cp)
+        let k = (try kb.to_str()).ok() ?? ""
+        w.field_u64(k, b)
+    }
+    // Merged tokens exercising chain merges, repeated runs, and rank ordering.
+    w.field_u64("aa", 256u64)
+    w.field_u64("ab", 257u64)
+    w.field_u64("ba", 258u64)
+    w.field_u64("aaaa", 259u64)
+    w.field_u64("aab", 260u64)
+    w.field_u64("abab", 261u64)
+    w.field_u64("he", 262u64)
+    w.field_u64("ll", 263u64)
+    w.field_u64("hel", 264u64)
+    w.field_u64("hell", 265u64)
+    w.field_u64("hello", 266u64)
+    w.end_object()
+    w.key("merges")
+    w.begin_array()
+    // Rank 0: a + a -> aa; Rank 1: a + b -> ab; Rank 2: b + a -> ba;
+    // Rank 3: aa + aa -> aaaa; Rank 4: aa + b -> aab; Rank 5: ab + ab -> abab;
+    // Rank 6..10: h+e -> he, l+l -> ll, he+l -> hel, he+ll -> hell, hell+o -> hello
+    let merges: Vec<str> = [
+        "a a", "a b", "b a", "aa aa", "aa b", "ab ab",
+        "h e", "l l", "he l", "he ll", "hell o",
+    ]
+    for m in merges {
+        w.str(m)
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    let raw = w.finish()
+    let rb: [u8] = raw
+    Tokenizer.from_json_bytes(rb)?
+}
+
+priv fn bpe_reference_quadratic(t: Tokenizer, piece: [u8]) -> Vec<u32> {
+    let work: Vec<u32> = Vec.with_capacity(piece.len())
+    for b in piece {
+        work.push(t.byte_to_id[b.to_u64()])
+    }
+    while work.len() >= 2u64 {
+        let best_rank = 0xFFFFFFFFu32
+        let best_idx = 0u64
+        let best_merged = 0u32
+        let found = false
+        for i in 0u64..(work.len() - 1u64) {
+            if t.merges.get_view(pack_pair(work[i], work[i + 1u64])) is .Some(rule) {
+                if !found || rule.rank < best_rank {
+                    best_rank = rule.rank
+                    best_idx = i
+                    best_merged = rule.merged_id
+                    found = true
+                }
+            }
+        }
+        if !found { break }
+        let tl = work[best_idx]
+        let tr = work[best_idx + 1u64]
+        let write = 0u64
+        let read = 0u64
+        let wlen = work.len()
+        while read < wlen {
+            if read + 1u64 < wlen && work[read] == tl && work[read + 1u64] == tr {
+                work[write] = best_merged
+                write += 1u64
+                read += 2u64
+            } else {
+                work[write] = work[read]
+                write += 1u64
+                read += 1u64
+            }
+        }
+        work.truncate(write)
+    }
+    work
+}
+
+test "heap BPE matches quadratic reference token-for-token on ties, runs, and long pieces" {
+    let tok = make_bpe_test_tokenizer()?
+    let samples: Vec<str> = [
+        "a", "aa", "aaa", "aaaa", "aaaaa", "aaaaaa", "aaaaaaa",
+        "aab", "aaab", "ababab", "baaabaab", "hello", "helllo", "hell", "helo",
+    ]
+    for s in samples {
+        let bs: [u8] = s
+        let got: Vec<u32> = []
+        bpe_encode_piece(tok, bs, mut got)
+        let want = bpe_reference_quadratic(tok, bs)
+        assert got == want
+    }
+    // Long single piece (2048 bytes) that would trigger O(L^2) behavior in the old loop.
+    let long_b = std.text.Builder.new()
+    for i in 0u64..256u64 {
+        long_b.push_str(if i % 3u64 == 0u64 { "aaaaabaa" } else { "ababhell" })
+    }
+    let long_s = long_b.finish()
+    let lbs: [u8] = long_s
+    let got_long: Vec<u32> = []
+    bpe_encode_piece(tok, lbs, mut got_long)
+    let want_long = bpe_reference_quadratic(tok, lbs)
+    assert got_long == want_long
+}
+
+test "TokenCache speeds multi-turn Qwen4 chat identically and enforces byte/entry bounds" {
+    let tok = make_bpe_test_tokenizer()?
+    let cache = TokenCache.new(4u64, 2048u64)
+    defer cache.release()
+
+    let msg_hist = "This is a long shared user history message with hello and aaaaabaa repeated content."
+    let msg_t2 = "Follow-up question about the same hello aaaaabaa context in turn two."
+    let msgs1: Vec<Qwen4Message> = [
+        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: msg_hist.clone() }] },
+    ]
+    let tools: Vec<str> = []
+    let opts = Qwen4EncodeOptions { effort: .High, preserve_thinking: true, add_generation_prompt: true }
+
+    let uncached1 = encode_chat_qwen4(tok, msgs1.view_of(), tools.view_of(), opts)?
+    let cached1 = encode_chat_qwen4_cached(cache, tok, msgs1.view_of(), tools.view_of(), opts)?
+    assert cached1 == uncached1
+    let st1 = cache.stats()
+    assert st1.misses >= 1u64
+
+    // Second turn appends a new user message while reusing the first message from cache.
+    let msgs2: Vec<Qwen4Message> = [
+        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: msg_hist }] },
+        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: msg_t2 }] },
+    ]
+    let uncached2 = encode_chat_qwen4(tok, msgs2.view_of(), tools.view_of(), opts)?
+    let cached2 = encode_chat_qwen4_cached(cache, tok, msgs2.view_of(), tools.view_of(), opts)?
+    assert cached2 == uncached2
+    let st2 = cache.stats()
+    assert st2.hits >= 1u64
+
+    // Eviction strictly respects max_entries and max_bytes.
+    for i in 0u64..12u64 {
+        let seg = "eviction-segment-payload-number-$i-with-enough-bytes-for-caching-threshold"
+        let _ = cache.encode(tok, seg)
+    }
+    let st3 = cache.stats()
+    assert st3.entries <= 4u64 && st3.used_bytes <= 2048u64
+}

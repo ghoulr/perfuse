@@ -48,6 +48,7 @@ shareable extern service CudaFfi {
         data: [u8],
     ) -> i32 = "perfuse_cuda_load_weight"
     fn finalize(handle: u64, num_kv_blocks: u32, block_size: u32) -> i32 = "perfuse_cuda_finalize"
+    fn is_healthy(handle: u64) -> i32 = "perfuse_cuda_is_healthy"
     fn memory_info(handle: u64, mut info: MemoryInfo) -> i32 = "perfuse_cuda_memory_info"
     fn submit_step(
         handle: u64,
@@ -251,6 +252,10 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
             fail core.EngineError.Backend { msg: fetch_last_error() }
         }
         report_memory(handle)?
+    }
+
+    fn is_healthy(handle: u64) -> bool {
+        CudaFfi.is_healthy(handle) != 0i32
     }
 
     fn submit_step(handle: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
