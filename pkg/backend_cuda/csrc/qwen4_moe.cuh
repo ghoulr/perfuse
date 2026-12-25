@@ -594,33 +594,21 @@ __device__ __forceinline__ void moe_grouped_ldmatrix_x4(uint32_t (&a)[4], const 
         : "r"(addr));
 }
 
-// Bit-identical packed HFMA2 decode for EXL3 mul1 codebook (codebook == 2).
-__device__ __forceinline__ uint32_t moe_grouped_decode_mul1_pair(uint32_t idx0, uint32_t idx1) {
-    uint32_t p0 = idx0 * 0x83dcd12du;
-    uint32_t p1 = idx1 * 0x83dcd12du;
-    uint32_t b0 = __dp4a(p0, 0x01010101u, 0x6400u);
-    uint32_t b1 = __dp4a(p1, 0x01010101u, 0x6400u);
-    uint32_t packed = __byte_perm(b0, b1, 0x5410u);
-    __half2 h_in;
-    memcpy(&h_in, &packed, sizeof(uint32_t));
-    const __half2 mul_c = __halves2half2(__ushort_as_half(0x1eee), __ushort_as_half(0x1eee));
-    const __half2 add_c = __halves2half2(__ushort_as_half(0xc931), __ushort_as_half(0xc931));
-    __half2 h_out = __hfma2(h_in, mul_c, add_c);
-    uint32_t out;
-    memcpy(&out, &h_out, sizeof(uint32_t));
-    return out;
+template<int Rate>
+__device__ __forceinline__ int moe_grouped_word(int lane) {
+    static_assert(Rate == 6 || Rate == 8);
+    return Rate == 8 ? lane : exl3::mul1_3bit_word(lane);
 }
 
-// Bit-identical 4-bit mul1 (rate2 == 8, codebook == 2) fragment decode.
-// Decodes the prev-independent lower half while __shfl_sync is in flight.
-__device__ __forceinline__ void moe_grouped_decode_r8_mul1(uint32_t word, int lane, uint32_t (&b)[4]) {
-    uint32_t prev = __shfl_sync(0xffffffffu, word, (lane + 31) & 31);
-    b[2] = moe_grouped_decode_mul1_pair((word >> 12) & 0xFFFFu, (word >> 8) & 0xFFFFu);
-    b[3] = moe_grouped_decode_mul1_pair((word >> 4) & 0xFFFFu, word & 0xFFFFu);
-    b[0] = moe_grouped_decode_mul1_pair(__funnelshift_r(word, prev, 28) & 0xFFFFu,
-                                        __funnelshift_r(word, prev, 24) & 0xFFFFu);
-    b[1] = moe_grouped_decode_mul1_pair(__funnelshift_r(word, prev, 20) & 0xFFFFu,
-                                        word >> 16);
+template<int Rate>
+__device__ __forceinline__ void moe_grouped_decode_mul1(uint32_t word, int lane, uint32_t (&b)[4]) {
+    if constexpr (Rate == 8) {
+        exl3::decode_mul1_4bit(word, lane, b);
+    } else {
+        // Lanes 0..3 load words 0, 1, 2, 2. Fetch the preceding word with one shuffle.
+        int src = (lane - 1 - ((lane & 3) == 3)) & 31;
+        exl3::decode_mul1_3bit(__shfl_sync(0xffffffffu, word, src), word, lane, b);
+    }
 }
 
 // Bit-identical interleaved pair had128 hiding warp-shuffle latency across gate and up.
@@ -651,12 +639,12 @@ __device__ __forceinline__ void moe_grouped_had128_pair(float (&vg)[4], float (&
     }
 }
 
-// Specialized 8-warp (4 Gate + 4 Up) fused Gate+Up EXL3 <8, 2> kernel.
+// Specialized 8-warp (4 Gate + 4 Up) fused Gate+Up EXL3 3/4-bit mul1 kernel.
 // NB_CTA=2 computes 256 output columns per CTA (halving redundant x loads and input Hadamards),
 // uses in-place ring-buffer trellis prefetching, ldmatrix.x4, and hoisted m1 specialization.
-template<int NB_CTA, bool UseCS, bool DblBuf, int MinBlocks>
+template<int Rate, int NB_CTA, bool UseCS, bool DblBuf, int MinBlocks>
 __launch_bounds__(256, MinBlocks)
-__global__ void moe_grouped_gate_up_r8_mul1_kernel(
+__global__ void moe_grouped_gate_up_mul1_kernel(
     const fp16* __restrict__ x,                   // [T, H]
     const int32_t* __restrict__ sorted_m,         // [cm]
     const int32_t* __restrict__ tile_expert,      // [max_tiles]
@@ -720,7 +708,7 @@ __global__ void moe_grouped_gate_up_r8_mul1_kernel(
     const fp16* suh_g = suhs_g[e];
     const fp16* suh_u = suhs_u[e];
     const uint32_t* tr = is_up ? trs_u[e] : trs_g[e];
-    constexpr int step = 32; // 4 * 8
+    constexpr int step = 4 * Rate;
     const int cols = I >> 4;
     const int n_block_base = blockIdx.x * NB_CTA;
     const int n_tile_base = n_block_base * 8 + w_local * NT;
@@ -736,7 +724,7 @@ __global__ void moe_grouped_gate_up_r8_mul1_kernel(
         constexpr bool DO_CS = decltype(cs_tag)::value;
         constexpr int ACTIVE_ROWS = HAS_M1 ? 32 : 16;
         const int k_blocks = H >> 7;
-        const uint32_t* tile_ptr = tr + static_cast<size_t>(n_tile_base) * step + lane;
+        const uint32_t* tile_ptr = tr + static_cast<size_t>(n_tile_base) * step + moe_grouped_word<Rate>(lane);
 
         auto load_w = [&] __attribute__((always_inline)) (const uint32_t* p) -> uint32_t {
             if constexpr (DO_CS) return moe_grouped_ld_cs_u32(p);
@@ -806,7 +794,7 @@ __global__ void moe_grouped_gate_up_r8_mul1_kernel(
                 #pragma unroll
                 for (int n = 0; n < NT; ++n) {
                     uint32_t b[4];
-                    moe_grouped_decode_r8_mul1(w[n], lane, b);
+                    moe_grouped_decode_mul1<Rate>(w[n], lane, b);
                     if (has_next) w[n] = load_w(tile_ptr + n * step);
                     mma_m16n8k16<fp16>(sum[0][n][0], f0, b[0], b[1]);
                     mma_m16n8k16<fp16>(sum[0][n][1], f0, b[2], b[3]);
@@ -901,12 +889,12 @@ __global__ void moe_grouped_gate_up_r8_mul1_kernel(
     }
 }
 
-// Specialized grouped Down EXL3 <8, 2> kernel with double-buffered smem, ldmatrix.x4,
+// Specialized grouped Down EXL3 3/4-bit mul1 kernel with double-buffered smem, ldmatrix.x4,
 // selective L2 caching (when !ForceCS, cache multi-tile hot experts and stream cold experts),
 // ring-buffer prefetch, and H-slicing.
-template<bool ForceCS>
+template<int Rate, bool ForceCS>
 __launch_bounds__(128, 6)
-__global__ void moe_grouped_down_r8_mul1_kernel(
+__global__ void moe_grouped_down_mul1_kernel(
     const fp16* __restrict__ x_rot_down,          // [cm, I]
     const int32_t* __restrict__ sorted_m,         // [cm]
     const int32_t* __restrict__ tile_expert,      // [max_tiles]
@@ -949,7 +937,7 @@ __global__ void moe_grouped_down_r8_mul1_kernel(
     } smem;
 
     const uint32_t* tr_d = trs_d[e];
-    constexpr int step = 32; // 4 * 8
+    constexpr int step = 4 * Rate;
     const int cols = H >> 4;
     const int n_tile_base = n_block * 8 + wid * 2;
     const size_t k_stride = static_cast<size_t>(cols) * step;
@@ -992,7 +980,7 @@ __global__ void moe_grouped_down_r8_mul1_kernel(
         load_a_stage(0, 0);
         __syncthreads();
 
-        const uint32_t* tile_ptr = tr_d + static_cast<size_t>(n_tile_base) * step + lane;
+        const uint32_t* tile_ptr = tr_d + static_cast<size_t>(n_tile_base) * step + moe_grouped_word<Rate>(lane);
         uint32_t w0 = load_w(tile_ptr);
         uint32_t w1 = load_w(tile_ptr + step);
 
@@ -1012,7 +1000,7 @@ __global__ void moe_grouped_down_r8_mul1_kernel(
                 }
 
                 uint32_t b0[4], b1[4];
-                moe_grouped_decode_r8_mul1(w0, lane, b0);
+                moe_grouped_decode_mul1<Rate>(w0, lane, b0);
                 if (has_next) w0 = load_w(tile_ptr);
                 mma_m16n8k16<fp16>(sum[0][0][0], f0, b0[0], b0[1]);
                 mma_m16n8k16<fp16>(sum[0][0][1], f0, b0[2], b0[3]);
@@ -1021,7 +1009,7 @@ __global__ void moe_grouped_down_r8_mul1_kernel(
                     mma_m16n8k16<fp16>(sum[1][0][1], f1, b0[2], b0[3]);
                 }
 
-                moe_grouped_decode_r8_mul1(w1, lane, b1);
+                moe_grouped_decode_mul1<Rate>(w1, lane, b1);
                 if (has_next) w1 = load_w(tile_ptr + step);
                 mma_m16n8k16<fp16>(sum[0][1][0], f0, b1[0], b1[1]);
                 mma_m16n8k16<fp16>(sum[0][1][1], f0, b1[2], b1[3]);
@@ -1146,10 +1134,10 @@ inline void launch_moe_grouped_gate_up(
     fp16* x_rot_down,
     int max_tiles, int H, int I, int K, int t_offset, int cm, int E
 ) {
-    if (gate_tab.uniform && up_tab.uniform &&
-        gate_tab.uniform_rate2 == 8 && gate_tab.uniform_book == 2 &&
-        up_tab.uniform_rate2 == 8 && up_tab.uniform_book == 2) {
-        auto call_r8 = [&](auto kernel, int nb_cta) {
+    const int rate = gate_tab.uniform_rate2;
+    if (gate_tab.uniform && up_tab.uniform && gate_tab.uniform_book == 2 && up_tab.uniform_book == 2 &&
+        rate == up_tab.uniform_rate2 && (rate == 6 || rate == 8)) {
+        auto call_mul1 = [&](auto kernel, int nb_cta) {
             dim3 grid(I / (128 * nb_cta), max_tiles);
             kernel<<<grid, 256, 0, stream>>>(
                 x, sc.sorted_m.as<int32_t>(), sc.tile_expert.as<int32_t>(),
@@ -1160,23 +1148,27 @@ inline void launch_moe_grouped_gate_up(
                 up_tab.svh.as<const fp16*>(),
                 down_tab.suh.as<const fp16*>(), x_rot_down, H, I, K, t_offset);
         };
-        const bool can_bn256 = (I % 256 == 0);
-        if (can_bn256 && cm > E * 5) {
-            static const bool carveout_set = []() {
-                check_cuda(
-                    cudaFuncSetAttribute(
-                        moe_grouped_gate_up_r8_mul1_kernel<2, false, true, 2>,
-                        cudaFuncAttributePreferredSharedMemoryCarveout,
-                        cudaSharedmemCarveoutMaxShared),
-                    "set moe_grouped_gate_up_r8_mul1 smem carveout");
-                return true;
-            }();
-            (void)carveout_set;
-            call_r8(moe_grouped_gate_up_r8_mul1_kernel<2, false, true, 2>, 2);
-        } else {
-            call_r8(moe_grouped_gate_up_r8_mul1_kernel<1, true, false, 3>, 1);
-        }
-        check_cuda(cudaGetLastError(), "moe_grouped_gate_up_r8_mul1_kernel");
+        auto launch = [&](auto rate_tag) {
+            constexpr int Rate = decltype(rate_tag)::value;
+            if (I % 256 == 0 && cm > E * (Rate == 6 ? 16 : 5)) {
+                static const bool carveout_set = []() {
+                    check_cuda(
+                        cudaFuncSetAttribute(
+                            moe_grouped_gate_up_mul1_kernel<Rate, 2, false, true, 2>,
+                            cudaFuncAttributePreferredSharedMemoryCarveout,
+                            cudaSharedmemCarveoutMaxShared),
+                        "set moe_grouped_gate_up_mul1 smem carveout");
+                    return true;
+                }();
+                (void)carveout_set;
+                call_mul1(moe_grouped_gate_up_mul1_kernel<Rate, 2, false, true, 2>, 2);
+            } else {
+                call_mul1(moe_grouped_gate_up_mul1_kernel<Rate, 1, true, false, 3>, 1);
+            }
+        };
+        if (rate == 6) launch(std::integral_constant<int, 6>{});
+        else launch(std::integral_constant<int, 8>{});
+        check_cuda(cudaGetLastError(), "moe_grouped_gate_up_mul1_kernel");
         return;
     }
 
@@ -1216,8 +1208,9 @@ inline void launch_moe_grouped_down_slice(
     int max_tiles, int I, int H, int n_block_offset, int H_slice
 ) {
     dim3 grid(H_slice / 128, max_tiles);
-    if (down_tab.uniform && down_tab.uniform_rate2 == 8 && down_tab.uniform_book == 2) {
-        auto launch_r8_dn = [&](auto kernel) {
+    const int rate = down_tab.uniform_rate2;
+    if (down_tab.uniform && down_tab.uniform_book == 2 && (rate == 6 || rate == 8)) {
+        auto launch_dn = [&](auto kernel) {
             kernel<<<grid, 128, 0, stream>>>(
                 x_rot_down, sc.sorted_m.as<int32_t>(),
                 sc.tile_expert.as<int32_t>(), sc.tile_start.as<int32_t>(),
@@ -1225,12 +1218,14 @@ inline void launch_moe_grouped_down_slice(
                 down_tab.trellis.as<const uint32_t*>(), down_tab.svh.as<const fp16*>(),
                 down_out, I, H, n_block_offset, H_slice);
         };
-        if (H_slice < H) {
-            launch_r8_dn(moe_grouped_down_r8_mul1_kernel<true>);
+        if (rate == 6) {
+            launch_dn(moe_grouped_down_mul1_kernel<6, true>);
+        } else if (H_slice < H) {
+            launch_dn(moe_grouped_down_mul1_kernel<8, true>);
         } else {
-            launch_r8_dn(moe_grouped_down_r8_mul1_kernel<false>);
+            launch_dn(moe_grouped_down_mul1_kernel<8, false>);
         }
-        check_cuda(cudaGetLastError(), "moe_grouped_down_r8_mul1_kernel");
+        check_cuda(cudaGetLastError(), "moe_grouped_down_mul1_kernel");
         return;
     }
     auto call = [&](auto kernel) {

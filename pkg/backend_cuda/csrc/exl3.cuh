@@ -460,6 +460,33 @@ __device__ __forceinline__ uint32_t decode_pair_mul1(uint32_t pair, int shift) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
+// The packed 4-bit tile has one word per lane. Only the top two pairs
+// need bits from the preceding word in the cyclic stream.
+__device__ __forceinline__ void decode_mul1_4bit(uint32_t word, int lane, uint32_t (&b)[4]) {
+    uint32_t prev = __shfl_sync(0xffffffffu, word, (lane + 31) & 31);
+    b[2] = decode_pair_mul1(word >> 8, 4);
+    b[3] = decode_pair_mul1(word, 4);
+    b[0] = decode_pair_mul1(__funnelshift_r(word, prev, 24), 4);
+    b[1] = decode_pair_mul1(__funnelshift_r(word, prev, 16), 4);
+}
+
+// Each 3-bit lane spans two adjacent words in a 24-word tile.
+__device__ __forceinline__ int mul1_3bit_word(int lane) {
+    return (3 * lane + 2) >> 2;
+}
+
+__device__ __forceinline__ void decode_mul1_3bit(
+    uint32_t prev, uint32_t word, int lane, uint32_t (&b)[4]
+) {
+    const int shift = ((lane + 1) & 3) * 8;
+    uint32_t lo = __funnelshift_r(word, prev, shift);
+    uint32_t hi = prev >> shift;
+    b[0] = decode_pair_mul1(__funnelshift_r(lo, hi, 18), 3);
+    b[1] = decode_pair_mul1(lo >> 12, 3);
+    b[2] = decode_pair_mul1(lo >> 6, 3);
+    b[3] = decode_pair_mul1(lo, 3);
+}
+
 template<int Rate>
 __device__ __forceinline__ RawWords3 load_raw3(const uint32_t* __restrict__ tile, int lane) {
     if constexpr (Rate == 10) {

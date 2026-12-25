@@ -87,64 +87,24 @@ __device__ __forceinline__ int32_t moe_small_atomic_inc_acq_rel(int32_t* p) {
     return prev;
 }
 
-// Bit-identical packed HFMA2 decode for EXL3 mul1 codebook (codebook == 2).
-__device__ __forceinline__ uint32_t moe_small_decode_mul1_pair(uint32_t idx0, uint32_t idx1) {
-    uint32_t p0 = (idx0 & 0xFFFFu) * 0x83dcd12du;
-    uint32_t p1 = (idx1 & 0xFFFFu) * 0x83dcd12du;
-    uint32_t b0 = __dp4a(p0, 0x01010101u, 0x6400u);
-    uint32_t b1 = __dp4a(p1, 0x01010101u, 0x6400u);
-    uint32_t packed = b0 | (b1 << 16);
-    __half2 h_in;
-    memcpy(&h_in, &packed, sizeof(uint32_t));
-    const __half2 mul_c = __halves2half2(__ushort_as_half(0x1eee), __ushort_as_half(0x1eee));
-    const __half2 add_c = __halves2half2(__ushort_as_half(0xc931), __ushort_as_half(0xc931));
-    __half2 h_out = __hfma2(h_in, mul_c, add_c);
-    uint32_t out;
-    memcpy(&out, &h_out, sizeof(uint32_t));
-    return out;
-}
-
-__device__ __forceinline__ void moe_small_decode_r8_mul1(uint32_t word, int lane, uint32_t (&b)[4]) {
-    uint32_t prev = __shfl_sync(0xffffffffu, word, (lane + 31) & 31);
-    b[0] = moe_small_decode_mul1_pair(__funnelshift_r(word, prev, 28), __funnelshift_r(word, prev, 24));
-    b[1] = moe_small_decode_mul1_pair(__funnelshift_r(word, prev, 20), __funnelshift_r(word, prev, 16));
-    b[2] = moe_small_decode_mul1_pair(__funnelshift_r(word, prev, 12), word >> 8);
-    b[3] = moe_small_decode_mul1_pair(word >> 4, word);
-}
-
-// Bit-identical 3-bit mul1 (Rate2=6, Book=2) decode from the two adjacent
-// cyclic tile words covering lane's 24-bit window plus 16-bit lookback.
-__device__ __forceinline__ void moe_small_decode_r6_mul1_words(
-    uint32_t w_lo, uint32_t w_hi, int lane, uint32_t (&b)[4]
-) {
-    const int rem = ((lane + 1) & 3) * 8;
-    const uint32_t s0 = __funnelshift_r(w_hi, w_lo, rem);
-    const uint32_t s1 = w_lo >> rem;
-    const uint32_t p0 = __funnelshift_r(s0, s1, 18);
-    b[0] = moe_small_decode_mul1_pair(p0 >> 3, p0);
-    b[1] = moe_small_decode_mul1_pair(s0 >> 15, s0 >> 12);
-    b[2] = moe_small_decode_mul1_pair(s0 >> 9, s0 >> 6);
-    b[3] = moe_small_decode_mul1_pair(s0 >> 3, s0);
-}
-
 __device__ __forceinline__ void moe_small_decode_r6_mul1_shfl(uint32_t word, int lane, uint32_t (&b)[4]) {
-    const int hi_idx = (3 * lane + 2) >> 2;
+    const int hi_idx = exl3::mul1_3bit_word(lane);
     const int lo_idx = hi_idx ? (hi_idx - 1) : 23;
     const uint32_t w_hi = __shfl_sync(0xffffffffu, word, hi_idx);
     const uint32_t w_lo = __shfl_sync(0xffffffffu, word, lo_idx);
-    moe_small_decode_r6_mul1_words(w_lo, w_hi, lane, b);
+    exl3::decode_mul1_3bit(w_lo, w_hi, lane, b);
 }
 
 __device__ __forceinline__ void moe_small_decode_r6_mul1_smem(const uint32_t* tile, int lane, uint32_t (&b)[4]) {
-    const int hi_idx = (3 * lane + 2) >> 2;
+    const int hi_idx = exl3::mul1_3bit_word(lane);
     const int lo_idx = hi_idx ? (hi_idx - 1) : 23;
-    moe_small_decode_r6_mul1_words(tile[lo_idx], tile[hi_idx], lane, b);
+    exl3::decode_mul1_3bit(tile[lo_idx], tile[hi_idx], lane, b);
 }
 
 template<int Rate2>
 __device__ __forceinline__ void moe_small_decode_shfl(uint32_t word, int lane, uint32_t (&b)[4]) {
     if constexpr (Rate2 == 8) {
-        moe_small_decode_r8_mul1(word, lane, b);
+        exl3::decode_mul1_4bit(word, lane, b);
     } else {
         static_assert(Rate2 == 6, "unsupported EXL3 Rate2 for moe_small");
         moe_small_decode_r6_mul1_shfl(word, lane, b);
@@ -154,7 +114,7 @@ __device__ __forceinline__ void moe_small_decode_shfl(uint32_t word, int lane, u
 template<int Rate2>
 __device__ __forceinline__ void moe_small_decode_smem(const uint32_t* tile, int lane, uint32_t (&b)[4]) {
     if constexpr (Rate2 == 8) {
-        moe_small_decode_r8_mul1(tile[lane], lane, b);
+        exl3::decode_mul1_4bit(tile[lane], lane, b);
     } else {
         static_assert(Rate2 == 6, "unsupported EXL3 Rate2 for moe_small");
         moe_small_decode_r6_mul1_smem(tile, lane, b);
