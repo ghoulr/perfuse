@@ -37,7 +37,7 @@ struct MoeGroupedScratch {
     DeviceBuf tile_expert; // [max_tiles] int32
     DeviceBuf tile_start;  // [max_tiles] int32
     DeviceBuf tile_count;  // [max_tiles] int32
-    DeviceBuf num_tiles;   // [1] int32
+    DeviceBuf num_tiles;   // [2] int32: [0]=total_tiles, [1]=hot_tiles (cnt > BM)
 
     bool ensure(size_t E, size_t max_m) {
         if (E == 0 || max_m == 0) return false;
@@ -50,7 +50,7 @@ struct MoeGroupedScratch {
         moved |= tile_expert.ensure(max_t * sizeof(int32_t));
         moved |= tile_start.ensure(max_t * sizeof(int32_t));
         moved |= tile_count.ensure(max_t * sizeof(int32_t));
-        moved |= num_tiles.ensure(sizeof(int32_t));
+        moved |= num_tiles.ensure(2 * sizeof(int32_t));
         return moved;
     }
 };
@@ -80,6 +80,10 @@ __global__ void moe_bucket_count_kernel(
     }
 }
 
+// Prefix-scans expert counts and buckets tiles in 3-tier LPT order:
+// multi-tile hot experts first (keeping all tiles of an expert contiguous for L2 locality),
+// then medium single-tile experts (> BM/2 rows), then small experts (<= BM/2 rows) last
+// to eliminate tail-wave stragglers in Gate+Up.
 __global__ void moe_bucket_scan_kernel(
     const int32_t* __restrict__ exp_counts,
     int32_t* __restrict__ exp_cursor,
@@ -96,54 +100,85 @@ __global__ void moe_bucket_scan_kernel(
     int cnt = (tid < E) ? exp_counts[tid] : 0;
     int nt = (cnt + MOE_GROUPED_BM - 1) / MOE_GROUPED_BM;
 
+    int b0 = (cnt > MOE_GROUPED_BM) ? nt : 0;
+    int b1 = (cnt > (MOE_GROUPED_BM >> 1) && cnt <= MOE_GROUPED_BM) ? nt : 0;
+    int b2 = (cnt > 0 && cnt <= (MOE_GROUPED_BM >> 1)) ? nt : 0;
+
     int r_inc = cnt;
-    int t_inc = nt;
+    int c0 = b0, c1 = b1, c2 = b2;
     #pragma unroll
     for (int off = 1; off < 32; off <<= 1) {
         int r_up = __shfl_up_sync(0xffffffffu, r_inc, off);
-        int t_up = __shfl_up_sync(0xffffffffu, t_inc, off);
+        int u0 = __shfl_up_sync(0xffffffffu, c0, off);
+        int u1 = __shfl_up_sync(0xffffffffu, c1, off);
+        int u2 = __shfl_up_sync(0xffffffffu, c2, off);
         if (lane >= off) {
             r_inc += r_up;
-            t_inc += t_up;
+            c0 += u0;
+            c1 += u1;
+            c2 += u2;
         }
     }
 
     __shared__ int32_t s_warp_r[16];
-    __shared__ int32_t s_warp_t[16];
+    __shared__ int32_t s_warp_0[16];
+    __shared__ int32_t s_warp_1[16];
+    __shared__ int32_t s_warp_2[16];
     if (lane == 31) {
         s_warp_r[wid] = r_inc;
-        s_warp_t[wid] = t_inc;
+        s_warp_0[wid] = c0;
+        s_warp_1[wid] = c1;
+        s_warp_2[wid] = c2;
     }
     __syncthreads();
 
     if (wid == 0) {
         int wr = (lane < 16) ? s_warp_r[lane] : 0;
-        int wt = (lane < 16) ? s_warp_t[lane] : 0;
+        int w0 = (lane < 16) ? s_warp_0[lane] : 0;
+        int w1 = (lane < 16) ? s_warp_1[lane] : 0;
+        int w2 = (lane < 16) ? s_warp_2[lane] : 0;
         #pragma unroll
         for (int off = 1; off < 16; off <<= 1) {
             int wr_up = __shfl_up_sync(0xffffffffu, wr, off);
-            int wt_up = __shfl_up_sync(0xffffffffu, wt, off);
+            int w0_up = __shfl_up_sync(0xffffffffu, w0, off);
+            int w1_up = __shfl_up_sync(0xffffffffu, w1, off);
+            int w2_up = __shfl_up_sync(0xffffffffu, w2, off);
             if (lane >= off) {
                 wr += wr_up;
-                wt += wt_up;
+                w0 += w0_up;
+                w1 += w1_up;
+                w2 += w2_up;
             }
         }
         if (lane < 16) {
             s_warp_r[lane] = wr;
-            s_warp_t[lane] = wt;
+            s_warp_0[lane] = w0;
+            s_warp_1[lane] = w1;
+            s_warp_2[lane] = w2;
         }
     }
     __syncthreads();
 
     int r_base = (wid > 0) ? s_warp_r[wid - 1] : 0;
-    int t_base = (wid > 0) ? s_warp_t[wid - 1] : 0;
     int row_off = r_base + r_inc - cnt;
-    int tile_off = t_base + t_inc - nt;
+    int tot0 = s_warp_0[15];
+    int tot1 = s_warp_1[15];
+    int tot2 = s_warp_2[15];
+
+    int tile_off;
+    if (cnt > MOE_GROUPED_BM) {
+        tile_off = ((wid > 0) ? s_warp_0[wid - 1] : 0) + c0 - b0;
+    } else if (cnt > (MOE_GROUPED_BM >> 1)) {
+        tile_off = tot0 + ((wid > 0) ? s_warp_1[wid - 1] : 0) + c1 - b1;
+    } else {
+        tile_off = tot0 + tot1 + ((wid > 0) ? s_warp_2[wid - 1] : 0) + c2 - b2;
+    }
 
     if (tid < E) {
         exp_cursor[tid] = row_off;
-        if (tid == E - 1) {
-            *num_tiles = tile_off + nt;
+        if (tid == 0) {
+            num_tiles[0] = tot0 + tot1 + tot2;
+            num_tiles[1] = tot0;
         }
         for (int t = 0; t < nt; ++t) {
             int idx = tile_off + t;
@@ -202,7 +237,7 @@ __global__ void moe_grouped_gate_up_kernel(
     const int32_t* __restrict__ tile_expert,      // [max_tiles]
     const int32_t* __restrict__ tile_start,       // [max_tiles]
     const int32_t* __restrict__ tile_count,       // [max_tiles]
-    const int32_t* __restrict__ num_tiles,        // [1]
+    const int32_t* __restrict__ num_tiles,        // [2]
     const uint32_t* const* __restrict__ trs_g,    // [E]
     const fp16* const* __restrict__ suhs_g,       // [E]
     const fp16* const* __restrict__ svhs_g,       // [E]
@@ -435,7 +470,7 @@ __global__ void moe_grouped_down_kernel(
     const int32_t* __restrict__ tile_expert,      // [max_tiles]
     const int32_t* __restrict__ tile_start,       // [max_tiles]
     const int32_t* __restrict__ tile_count,       // [max_tiles]
-    const int32_t* __restrict__ num_tiles,        // [1]
+    const int32_t* __restrict__ num_tiles,        // [2]
     const uint32_t* const* __restrict__ trs_d,    // [E]
     const fp16* const* __restrict__ svhs_d,       // [E]
     const int32_t* __restrict__ rates_d,          // [E]
@@ -444,7 +479,7 @@ __global__ void moe_grouped_down_kernel(
     int I, int H, int n_block_offset, int H_slice
 ) {
     const int tile_id = blockIdx.y;
-    if (tile_id >= *num_tiles) return;
+    if (tile_id >= num_tiles[0]) return;
 
     const int n_block_local = blockIdx.x;
     const int n_block = n_block_offset + n_block_local;
@@ -660,7 +695,7 @@ __global__ void moe_grouped_gate_up_r8_mul1_kernel(
     const int32_t* __restrict__ tile_expert,      // [max_tiles]
     const int32_t* __restrict__ tile_start,       // [max_tiles]
     const int32_t* __restrict__ tile_count,       // [max_tiles]
-    const int32_t* __restrict__ num_tiles,        // [1]
+    const int32_t* __restrict__ num_tiles,        // [2]
     const uint32_t* const* __restrict__ trs_g,    // [E]
     const fp16* const* __restrict__ suhs_g,       // [E]
     const fp16* const* __restrict__ svhs_g,       // [E]
@@ -672,7 +707,7 @@ __global__ void moe_grouped_gate_up_r8_mul1_kernel(
     int H, int I, int K, int t_offset
 ) {
     const int tile_id = blockIdx.y;
-    if (tile_id >= *num_tiles) return;
+    if (tile_id >= num_tiles[0]) return;
 
     constexpr int TOTAL_WARPS = 8;
     constexpr int NT = NB_CTA * 2;
@@ -729,15 +764,17 @@ __global__ void moe_grouped_gate_up_r8_mul1_kernel(
     const int ldm_row0 = lane & 15;
     const int ldm_col0 = (lane >> 4) * 8;
 
-    auto load_w = [&] __attribute__((always_inline)) (const uint32_t* p) -> uint32_t {
-        return UseCS ? moe_grouped_ld_cs_u32(p) : *p;
-    };
-
-    auto run_k_loop = [&] __attribute__((always_inline)) (auto has_m1_tag) {
+    auto run_k_loop = [&] __attribute__((always_inline)) (auto has_m1_tag, auto cs_tag) {
         constexpr bool HAS_M1 = decltype(has_m1_tag)::value;
+        constexpr bool DO_CS = decltype(cs_tag)::value;
         constexpr int ACTIVE_ROWS = HAS_M1 ? 32 : 16;
         const int k_blocks = H >> 7;
         const uint32_t* tile_ptr = tr + static_cast<size_t>(n_tile_base) * step + lane;
+
+        auto load_w = [&] __attribute__((always_inline)) (const uint32_t* p) -> uint32_t {
+            if constexpr (DO_CS) return moe_grouped_ld_cs_u32(p);
+            else return *p;
+        };
 
         auto xform_stage = [&] __attribute__((always_inline)) (int stage, int kb) {
             const int k_base = kb * 128;
@@ -822,10 +859,23 @@ __global__ void moe_grouped_gate_up_r8_mul1_kernel(
         }
     };
 
-    if (has_m1) {
-        run_k_loop(std::true_type{});
+    if constexpr (UseCS) {
+        if (has_m1) {
+            run_k_loop(std::true_type{}, std::true_type{});
+        } else {
+            run_k_loop(std::false_type{}, std::true_type{});
+        }
     } else {
-        run_k_loop(std::false_type{});
+        // Cache multi-tile hot experts in L2 (reused 2..90x); stream single-tile cold experts
+        // so they never evict x, x_rot_down, or hot experts from the 72 MiB L2.
+        const bool use_cs = (tile_id >= num_tiles[1]);
+        if (has_m1) {
+            if (use_cs) run_k_loop(std::true_type{}, std::true_type{});
+            else run_k_loop(std::true_type{}, std::false_type{});
+        } else {
+            if (use_cs) run_k_loop(std::false_type{}, std::true_type{});
+            else run_k_loop(std::false_type{}, std::false_type{});
+        }
     }
 
     const int group = lane >> 2;
@@ -896,7 +946,9 @@ __global__ void moe_grouped_gate_up_r8_mul1_kernel(
 }
 
 // Specialized grouped Down EXL3 <8, 2> kernel with double-buffered smem, ldmatrix.x4,
-// streaming trellis loads (keeping down_out resident in L2), ring-buffer prefetch, and H-slicing.
+// selective L2 caching (when !ForceCS, cache multi-tile hot experts and stream cold experts),
+// ring-buffer prefetch, and H-slicing.
+template<bool ForceCS>
 __launch_bounds__(128, 6)
 __global__ void moe_grouped_down_r8_mul1_kernel(
     const fp16* __restrict__ x_rot_down,          // [cm, I]
@@ -904,14 +956,23 @@ __global__ void moe_grouped_down_r8_mul1_kernel(
     const int32_t* __restrict__ tile_expert,      // [max_tiles]
     const int32_t* __restrict__ tile_start,       // [max_tiles]
     const int32_t* __restrict__ tile_count,       // [max_tiles]
-    const int32_t* __restrict__ num_tiles,        // [1]
+    const int32_t* __restrict__ num_tiles,        // [2]
     const uint32_t* const* __restrict__ trs_d,    // [E]
     const fp16* const* __restrict__ svhs_d,       // [E]
     float* __restrict__ down_out,                 // [cm, H_slice]
     int I, int H, int n_block_offset, int H_slice
 ) {
-    const int tile_id = blockIdx.y;
-    if (tile_id >= *num_tiles) return;
+    const int nt = num_tiles[0];
+    const int raw_tile = blockIdx.y;
+    if (raw_tile >= nt) return;
+    // When H-sliced (ForceCS=true), all weights stream via ld.global.cs so bijectively
+    // interleaving front (heavy) and back (light) LPT tiles spreads out down_out scatter
+    // write bursts. When unsliced (ForceCS=false), keep hot multi-tile experts contiguous
+    // at the front and cache them in L2 while streaming single-tile cold experts.
+    const int tile_id = ForceCS
+        ? ((raw_tile & 1) ? (nt - 1 - (raw_tile >> 1)) : (raw_tile >> 1))
+        : raw_tile;
+    const bool use_cs = ForceCS || (tile_id >= num_tiles[1]);
 
     const int n_block_local = blockIdx.x;
     const int n_block = n_block_offset + n_block_local;
@@ -946,8 +1007,14 @@ __global__ void moe_grouped_down_r8_mul1_kernel(
     const int lr = threadIdx.x >> 3;
     const int lc = (threadIdx.x & 7) * 8;
 
-    auto run_k_loop = [&] __attribute__((always_inline)) (auto has_m1_tag) {
+    auto run_k_loop = [&] __attribute__((always_inline)) (auto has_m1_tag, auto cs_tag) {
         constexpr bool HAS_M1 = decltype(has_m1_tag)::value;
+        constexpr bool DO_CS = decltype(cs_tag)::value;
+
+        auto load_w = [&] __attribute__((always_inline)) (const uint32_t* p) -> uint32_t {
+            if constexpr (DO_CS) return moe_grouped_ld_cs_u32(p);
+            else return *p;
+        };
 
         auto load_a_stage = [&] __attribute__((always_inline)) (int stage, int kb) {
             const int k_base = kb * 64;
@@ -972,8 +1039,8 @@ __global__ void moe_grouped_down_r8_mul1_kernel(
         __syncthreads();
 
         const uint32_t* tile_ptr = tr_d + static_cast<size_t>(n_tile_base) * step + lane;
-        uint32_t w0 = moe_grouped_ld_cs_u32(tile_ptr);
-        uint32_t w1 = moe_grouped_ld_cs_u32(tile_ptr + step);
+        uint32_t w0 = load_w(tile_ptr);
+        uint32_t w1 = load_w(tile_ptr + step);
 
         for (int kb = 0; kb < k_blocks; ++kb) {
             const int cur = kb & 1;
@@ -992,7 +1059,7 @@ __global__ void moe_grouped_down_r8_mul1_kernel(
 
                 uint32_t b0[4], b1[4];
                 moe_grouped_decode_r8_mul1(w0, lane, b0);
-                if (has_next) w0 = moe_grouped_ld_cs_u32(tile_ptr);
+                if (has_next) w0 = load_w(tile_ptr);
                 mma_m16n8k16<fp16>(sum[0][0][0], f0, b0[0], b0[1]);
                 mma_m16n8k16<fp16>(sum[0][0][1], f0, b0[2], b0[3]);
                 if constexpr (HAS_M1) {
@@ -1001,7 +1068,7 @@ __global__ void moe_grouped_down_r8_mul1_kernel(
                 }
 
                 moe_grouped_decode_r8_mul1(w1, lane, b1);
-                if (has_next) w1 = moe_grouped_ld_cs_u32(tile_ptr + step);
+                if (has_next) w1 = load_w(tile_ptr + step);
                 mma_m16n8k16<fp16>(sum[0][1][0], f0, b1[0], b1[1]);
                 mma_m16n8k16<fp16>(sum[0][1][1], f0, b1[2], b1[3]);
                 if constexpr (HAS_M1) {
@@ -1013,10 +1080,20 @@ __global__ void moe_grouped_down_r8_mul1_kernel(
         }
     };
 
-    if (has_m1) {
-        run_k_loop(std::true_type{});
+    if constexpr (ForceCS) {
+        if (has_m1) {
+            run_k_loop(std::true_type{}, std::true_type{});
+        } else {
+            run_k_loop(std::false_type{}, std::true_type{});
+        }
     } else {
-        run_k_loop(std::false_type{});
+        if (has_m1) {
+            if (use_cs) run_k_loop(std::true_type{}, std::true_type{});
+            else run_k_loop(std::true_type{}, std::false_type{});
+        } else {
+            if (use_cs) run_k_loop(std::false_type{}, std::true_type{});
+            else run_k_loop(std::false_type{}, std::false_type{});
+        }
     }
 
     const int out_col = n_block * 128 + lane * 4;
@@ -1130,7 +1207,7 @@ inline void launch_moe_grouped_gate_up(
                 down_tab.suh.as<const fp16*>(), x_rot_down, H, I, K, t_offset);
         };
         const bool can_bn256 = (I % 256 == 0);
-        if (can_bn256 && cm > E * 16) {
+        if (can_bn256 && cm > E * 5) {
             static const bool carveout_set = []() {
                 check_cuda(
                     cudaFuncSetAttribute(
@@ -1142,8 +1219,6 @@ inline void launch_moe_grouped_gate_up(
             }();
             (void)carveout_set;
             call_r8(moe_grouped_gate_up_r8_mul1_kernel<2, false, true, 2>, 2);
-        } else if (can_bn256 && cm > E * 8) {
-            call_r8(moe_grouped_gate_up_r8_mul1_kernel<2, true, false, 2>, 2);
         } else {
             call_r8(moe_grouped_gate_up_r8_mul1_kernel<1, true, false, 3>, 1);
         }
@@ -1188,12 +1263,19 @@ inline void launch_moe_grouped_down_slice(
 ) {
     dim3 grid(H_slice / 128, max_tiles);
     if (down_tab.uniform && down_tab.uniform_rate2 == 8 && down_tab.uniform_book == 2) {
-        moe_grouped_down_r8_mul1_kernel<<<grid, 128, 0, stream>>>(
-            x_rot_down, sc.sorted_m.as<int32_t>(),
-            sc.tile_expert.as<int32_t>(), sc.tile_start.as<int32_t>(),
-            sc.tile_count.as<int32_t>(), sc.num_tiles.as<int32_t>(),
-            down_tab.trellis.as<const uint32_t*>(), down_tab.svh.as<const fp16*>(),
-            down_out, I, H, n_block_offset, H_slice);
+        auto launch_r8_dn = [&](auto kernel) {
+            kernel<<<grid, 128, 0, stream>>>(
+                x_rot_down, sc.sorted_m.as<int32_t>(),
+                sc.tile_expert.as<int32_t>(), sc.tile_start.as<int32_t>(),
+                sc.tile_count.as<int32_t>(), sc.num_tiles.as<int32_t>(),
+                down_tab.trellis.as<const uint32_t*>(), down_tab.svh.as<const fp16*>(),
+                down_out, I, H, n_block_offset, H_slice);
+        };
+        if (H_slice < H) {
+            launch_r8_dn(moe_grouped_down_r8_mul1_kernel<true>);
+        } else {
+            launch_r8_dn(moe_grouped_down_r8_mul1_kernel<false>);
+        }
         check_cuda(cudaGetLastError(), "moe_grouped_down_r8_mul1_kernel");
         return;
     }
@@ -1229,7 +1311,14 @@ inline void launch_moe_grouped_down_reduce(
     int max_tiles, int ct, int t_offset, int K, int I, int H
 ) {
     const size_t full_bytes = static_cast<size_t>(ct) * K * H * sizeof(float);
-    const int step_h = full_bytes > MOE_GROUPED_DOWN_LIMIT ? MOE_GROUPED_DOWN_SLICE : H;
+    int step_h = full_bytes > MOE_GROUPED_DOWN_LIMIT ? MOE_GROUPED_DOWN_SLICE : H;
+    // When a 512-column slice exceeds 40 MiB (e.g., ct=4096 -> 64 MiB), down_out + x_rot_down
+    // overflows the 72 MiB L2; halve the slice to 256 columns within the existing scratch buffer.
+    if (step_h == MOE_GROUPED_DOWN_SLICE &&
+        static_cast<size_t>(ct) * K * step_h * sizeof(float) > 40ULL * 1024 * 1024 &&
+        (H % 256 == 0)) {
+        step_h = 256;
+    }
     for (int h0 = 0; h0 < H; h0 += step_h) {
         const int hs = std::min(step_h, H - h0);
         launch_moe_grouped_down_slice(
