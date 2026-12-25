@@ -655,23 +655,40 @@ priv fn solo_mtp_drafts(
 
 /// The GPU committed the anchor and all verified outputs except the last. Match
 /// even tokens committed past EOS, but never deliver them to the client.
+/// Preserves FIFO order with `pending_events`: only detaches continuation when Done sends
+/// cleanly; under `.Full` backpressure, releases GPU resources and queues Done without dropping.
 priv fn solo_finish_turn(
     mut solo: SoloState,
     move s: SeqState,
     committed_tail: [u32],
     mut alloc: kv.BlockAllocator,
     model: core.LoadedModel,
-) needs { core.ModelRunner } {
+) -> Option<SeqState> needs { core.ModelRunner } {
     s.generated_count += 1u32
-    if !seq_send_done(s, .Stop) {
-        seq_drop(move s, mut alloc, model)
-        return
+    let (outcome, _) = enqueue_or_send(mut s, TokenEvent.Done {
+        reason: .Stop,
+        completion_tokens: s.generated_count.to_u64(),
+        cached_tokens: s.cached_tokens,
+    })
+    match outcome {
+        .Closed => {
+            seq_drop(move s, mut alloc, model)
+            Option<SeqState>.None
+        }
+        .Full => {
+            s.pending_finish = true
+            seq_release_resources(mut s, mut alloc, model)
+            Option<SeqState>.Some(move s)
+        }
+        .Sent => {
+            for id in committed_tail { s.all_tokens.push(id) }
+            s.num_computed = s.all_tokens.len().to_u32()
+            trim_unused_blocks(mut s, mut alloc)
+            let old = std.mem.replace(mut solo.continuation, Option<SeqPrefix>.Some(seq_detach(move s, model)))
+            if move old is .Some(p) { seq_prefix_close(move p, mut alloc, model) }
+            Option<SeqState>.None
+        }
     }
-    for id in committed_tail { s.all_tokens.push(id) }
-    s.num_computed = s.all_tokens.len().to_u32()
-    trim_unused_blocks(mut s, mut alloc)
-    let old = std.mem.replace(mut solo.continuation, Option<SeqPrefix>.Some(seq_detach(move s, model)))
-    if move old is .Some(p) { seq_prefix_close(move p, mut alloc, model) }
 }
 
 /// Submits and synchronously collects one bounded Solo greedy MTP verification round,
@@ -738,27 +755,39 @@ priv fn run_mtp_round(
         }
         sent = true
         if cache_turn && model.meta.is_eos(out[k]) && position + count.to_u64() < capacity {
-            solo_finish_turn(mut solo, move seq, out.view_of()[k..count.to_u64() - 1u64], mut alloc, model)
+            let next = solo_finish_turn(mut solo, move seq, out.view_of()[k..count.to_u64() - 1u64], mut alloc, model)
+            let prev = std.mem.replace(mut cur, move next)
+            if move prev is .Some(extra) { seq_drop(move extra, mut alloc, model) }
             break
         }
         let next = deliver_token(model, mut alloc, move seq, out[k], position + k + 1u64, capacity)
-        let prev = std.mem.replace(mut cur, move next)
+        let (stop_loop, next_keep): (bool, Option<SeqState>) = match move next {
+            .Some(kept) => (kept.pending_finish, Option<SeqState>.Some(move kept))
+            .None => (true, Option<SeqState>.None)
+        }
+        let prev = std.mem.replace(mut cur, move next_keep)
         if move prev is .Some(extra) {
             seq_drop(move extra, mut alloc, model)
         }
+        if stop_loop { break }
     }
     if move cur is .Some(seq) {
-        // Track the recent number of accepted proposals, excluding the target token.
-        let accepted = solo.last_accepted
-        seq.mtp_full_rounds = if accepted == drafts && drafts >= DEFAULT_MTP_DRAFTS { seq.mtp_full_rounds + 1u32 } else { 0u32 }
-        seq.mtp_recent = seq.mtp_recent - (seq.mtp_recent + 4u32) / 8u32 + std.num.min(accepted, MAX_MTP_DRAFTS)
-        seq.suffix_ready = result.suffix_ready
-        seq.num_computed = (position + count.to_u64()).to_u32()
-        trim_unused_blocks(mut seq, mut alloc)
-        if seq.images.is_empty() {
-            seq.published = alloc.publish(seq.all_tokens, seq.blocks.view_of(), seq.published, seq.num_computed.to_u64())
+        if seq.pending_finish {
+            seq_release_resources(mut seq, mut alloc, model)
+            running.push_linear(move seq)
+        } else {
+            // Track the recent number of accepted proposals, excluding the target token.
+            let accepted = solo.last_accepted
+            seq.mtp_full_rounds = if accepted == drafts && drafts >= DEFAULT_MTP_DRAFTS { seq.mtp_full_rounds + 1u32 } else { 0u32 }
+            seq.mtp_recent = seq.mtp_recent - (seq.mtp_recent + 4u32) / 8u32 + std.num.min(accepted, MAX_MTP_DRAFTS)
+            seq.suffix_ready = result.suffix_ready
+            seq.num_computed = (position + count.to_u64()).to_u32()
+            trim_unused_blocks(mut seq, mut alloc)
+            if seq.images.is_empty() {
+                seq.published = alloc.publish(seq.all_tokens, seq.blocks.view_of(), seq.published, seq.num_computed.to_u64())
+            }
+            running.push_linear(move seq)
         }
-        running.push_linear(move seq)
     }
     sent
 }

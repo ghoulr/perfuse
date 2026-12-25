@@ -822,3 +822,256 @@ test "HTTP decouples reasoning_content without tools, streams cached_tokens, and
         assert ok
     }
 }
+
+priv fn make_split_boundary_tokenizer(extra_tokens: [(u64, str)]) -> tokenizer.Tokenizer fails { core.EngineError } {
+    let w = std.json.Writer.with_capacity(8192u64)
+    w.begin_object()
+    w.key("added_tokens")
+    w.begin_array()
+    let specials: Vec<(u64, str)> = [
+        (300u64, "<|im_start|>"),
+        (301u64, "<|im_end|>"),
+        (302u64, "<think>"),
+        (303u64, "</think>"),
+        (304u64, "<tool_call>"),
+        (305u64, "</tool_call>"),
+    ]
+    for sp in specials {
+        w.begin_object()
+        w.field_u64("id", sp.0)
+        w.field_str("content", sp.1)
+        w.field_bool("special", true)
+        w.end_object()
+    }
+    for et in extra_tokens {
+        w.begin_object()
+        w.field_u64("id", et.0)
+        w.field_str("content", et.1)
+        w.field_bool("special", false)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("model")
+    w.begin_object()
+    w.key("vocab")
+    w.begin_object()
+    let extra_cp = 256u32
+    for b in 0u64..256u64 {
+        let cp: u32 = if (b >= 33u64 && b <= 126u64)
+            || (b >= 161u64 && b <= 172u64)
+            || (b >= 174u64 && b <= 255u64)
+        {
+            b.to_u32()
+        } else {
+            let c = extra_cp
+            extra_cp += 1u32
+            c
+        }
+        let kb = std.bytes.Bytes.new()
+        push_utf8_cp(mut kb, cp)
+        let k = (try kb.to_str()).ok() ?? ""
+        w.field_u64(k, b)
+    }
+    w.end_object()
+    w.key("merges")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    let raw = w.finish()
+    let rb: [u8] = raw
+    tokenizer.Tokenizer.from_json_bytes(rb)?
+}
+
+test "streaming tool_calls stays invariant across distinct BPE token boundaries and rejects unclosed/malformed calls" {
+    let tools = make_sample_tools()?
+
+    // Tokenizer A: single-byte tokens.
+    let tok_a = make_split_boundary_tokenizer([])?
+    let .Some(ctrl_a) = tok_a.qwen4_control_ids() else { assert false; return }
+    let ids_a: Vec<u32> = [ctrl_a.tool_call_open]
+    tok_a.encode_segment("\n<function=write_file>\n<parameter=path>\n你好.txt\n</parameter>\n<parameter=lines>\n7\n</parameter>\n</function>\n", false, mut ids_a)
+    ids_a.push(ctrl_a.tool_call_close)
+
+    // Tokenizer B: multi-byte tokens that split across `<parameter=`, `\n</parameter>`, and UTF-8.
+    let multi: Vec<(u64, str)> = [
+        (400u64, "\n<func"),
+        (401u64, "tion=write_file>\n<para"),
+        (402u64, "meter=path>\n"),
+        (403u64, "你好"),
+        (404u64, ".txt\n</para"),
+        (405u64, "meter>\n<parameter=lines>\n7\n</parameter>\n</func"),
+        (406u64, "tion>\n"),
+    ]
+    let tok_b = make_split_boundary_tokenizer(multi.view_of())?
+    let .Some(ctrl_b) = tok_b.qwen4_control_ids() else { assert false; return }
+    let ids_b: Vec<u32> = [ctrl_b.tool_call_open, 400u32, 401u32, 402u32, 403u32, 404u32, 405u32, 406u32, ctrl_b.tool_call_close]
+
+    let (_, _, calls_a, _) = collect_stream_parser_chunks(tok_a, ctrl_a, tools.view_of(), ids_a.view_of(), 1u64, false, true)
+    let (_, _, calls_b, _) = collect_stream_parser_chunks(tok_b, ctrl_b, tools.view_of(), ids_b.view_of(), 1u64, false, true)
+    assert calls_a.len() == 1u64 && calls_b.len() == 1u64
+    assert calls_a[0].name == calls_b[0].name
+    assert calls_a[0].arguments_json == calls_b[0].arguments_json
+
+    // Unclosed </function> inside </tool_call> MUST NOT fabricate '}' or increment completed_tool_calls.
+    let bad_ids: Vec<u32> = [ctrl_a.tool_call_open]
+    tok_a.encode_segment("\n<function=write_file>\n<parameter=path>\nfoo.txt", false, mut bad_ids)
+    bad_ids.push(ctrl_a.tool_call_close)
+    let p_bad = Qwen4ToolStreamParser.new(ctrl_a, false, 11u64, true)
+    let completed_bad = 0u64
+    for id in bad_ids {
+        let d = p_bad.push_token(tok_a, id, tools.view_of())
+        completed_bad += d.completed_tool_calls
+    }
+    let tail_bad = p_bad.finish(tools.view_of())
+    completed_bad += tail_bad.completed_tool_calls
+    assert completed_bad == 0u64 && p_bad.has_incomplete_tool_call()
+}
+
+test "HTTP stop sequence halts thinking with cached_tokens and max_tokens=0 non-streaming completes without stalling" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let tok = make_qwen4_api_test_tokenizer()?
+        let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+        let tok_shared = std.sync.Shared.new(tok.clone())
+        defer std.sync.Shared.release(move tok_shared)
+
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig {
+            config: http.Config { max_body: CONTROL_ROUTE_MAX_BODY },
+            drain_ms: 500u64,
+        })?
+        defer handle.release()
+        let port = srv.port()
+        let h_cli = handle.share()
+        defer h_cli.release()
+        let wake = handle.share()
+        defer wake.release()
+
+        let srv_ch = std.sync.Channel.new<http.BoundServer>(1u64)
+        match srv_ch.try_send(move srv) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => http.BoundServer.close(move item)
+            .Err(.Closed { item }) => http.BoundServer.close(move item)
+        }
+        defer std.sync.Channel.close_drain(move srv_ch, { move s => http.BoundServer.close(move s) })
+
+        let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(8u64)
+        let cmd_tx = cmd_ch.sink()
+        defer std.sync.Sink.release(move cmd_tx)
+        let cmd_close_tx = cmd_ch.sink()
+        defer std.sync.Sink.release(move cmd_close_tx)
+        defer std.sync.Channel.close_drain(move cmd_ch, { move r => engine.EngineRequest.drop_unused(move r) })
+
+        let ok = scope {
+            let t_engine = fork {
+                let w = wake.share()
+                defer w.release()
+                let tref = tok_shared.share()
+                defer std.sync.Shared.release(move tref)
+                let tcopy = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(tref, { t => t.clone() })
+                while true {
+                    let req = match (try cmd_ch.recv()) {
+                        .Ok(r) => move r
+                        .Err(_) => break
+                    }
+                    if req.max_new_tokens == 0u32 {
+                        // Instant Done (no wake race test): send Done immediately.
+                        let _ = req.tx.try_send(engine.TokenEvent.Done {
+                            reason: core.FinishReason.Length,
+                            completion_tokens: 0u64,
+                            cached_tokens: 5u64,
+                        })
+                        w.wake()
+                        engine.EngineRequest.drop_unused(move req)
+                        continue
+                    }
+                    let out_ids: Vec<u32> = []
+                    tcopy.encode_segment("thought before HALT thought after", false, mut out_ids)
+                    out_ids.push(ctrl.think_close)
+                    tcopy.encode_segment("never reached", false, mut out_ids)
+                    for id in out_ids {
+                        let _ = req.tx.try_send(engine.TokenEvent.Token { id, cached_tokens: 19u64 })
+                        w.wake()
+                    }
+                    let _ = req.tx.try_send(engine.TokenEvent.Done {
+                        reason: core.FinishReason.Stop,
+                        completion_tokens: out_ids.len(),
+                        cached_tokens: 19u64,
+                    })
+                    w.wake()
+                    engine.EngineRequest.drop_unused(move req)
+                }
+            }
+
+            let t_srv = fork {
+                let tx = cmd_tx.share()
+                defer std.sync.Sink.release(move tx)
+                let tref = tok_shared.share()
+                defer std.sync.Shared.release(move tref)
+                if (try srv_ch.recv()) is .Ok(wsrv) {
+                    let stats = std.sync.Shared.new_mutex(DraftStats {})
+                    defer std.sync.Shared.release_mutex(move stats)
+                    let health = engine_health_new()
+                    defer std.sync.Shared.release_mutex(move health)
+                    let token_cache = tokenizer.TokenCache.new()
+                    defer token_cache.release()
+                    let flights = flights_store_new()
+                    defer flights_store_drop(move flights)
+                    let err = provide { asr.Disabled } {
+                        run_reactor_with_workers(
+                            move wsrv,
+                            move Option<std.sys.SignalWatcher>.None,
+                            false,
+                            true,
+                            .None,
+                            "",
+                            "qwen4-35b-a3b",
+                            1700000000u64,
+                            false,
+                            4096u32,
+                            8u64,
+                            tref,
+                            token_cache,
+                            tx,
+                            stats,
+                            health,
+                            flights,
+                            GenerationDefaults {},
+                        )
+                    }
+                    assert err.is_none()
+                }
+            }
+
+            let res = try {
+                // 1. Custom stop sequence inside reasoning_content stops generation and preserves cached_tokens.
+                let b_stop: [u8] = r#"{"model":"qwen4-35b-a3b","reasoning_effort":"high","stop":["HALT"],"messages":[{"role":"user","content":"go"}]}"#
+                let r_stop = test_post(port, "/v1/chat/completions", "application/json", b_stop)?
+                assert r_stop.status == 200u16
+                let cs = std.json.Cursor.new(r_stop.body.view_of())
+                let chs = cs.field("choices")?.index(0u64)?
+                assert chs.field("finish_reason")?.as_str()? == "stop"
+                assert chs.field("message")?.field("reasoning_content")?.as_str()? == "thought before "
+                assert chs.field("message")?.field("content")?.as_str()? == ""
+                assert cs.field("usage")?.field("prompt_tokens_details")?.field("cached_tokens")?.as_u64()? == 19u64
+
+                // 2. Non-streaming max_tokens=0 returns promptly without losing wake.
+                let b_zero: [u8] = r#"{"model":"qwen4-35b-a3b","max_tokens":0,"messages":[{"role":"user","content":"zero"}]}"#
+                let r_zero = test_post(port, "/v1/chat/completions", "application/json", b_zero)?
+                assert r_zero.status == 200u16
+                let cz = std.json.Cursor.new(r_zero.body.view_of())
+                assert cz.field("choices")?.index(0u64)?.field("finish_reason")?.as_str()? == "length"
+                assert cz.field("usage")?.field("prompt_tokens_details")?.field("cached_tokens")?.as_u64()? == 5u64
+                true
+            } catch {
+                _ => { std.sys.Stdio.eprintln("Unexpected stop/max_tokens=0 HTTP test failure"); false }
+            }
+
+            h_cli.shutdown()
+            std.sync.Sink.close(cmd_close_tx)
+            std.tasks.Task.join_ok<()>(move t_srv)
+            std.tasks.Task.join_ok<()>(move t_engine)
+            res
+        }
+        assert ok
+    }
+}

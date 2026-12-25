@@ -101,7 +101,7 @@ priv fn collect_events(move ch: std.sync.Channel<TokenEvent>) -> (Vec<u32>, Opti
     let fin: Option<core.FinishReason> = .None
     while true {
         match ch.try_recv() {
-            .Ok(.Token { id }) => toks.push(id)
+            .Ok(.Token { id, .. }) => toks.push(id)
             .Ok(.Done { reason, completion_tokens: _ }) => {
                 fin = .Some(reason)
                 break
@@ -445,7 +445,7 @@ priv fn check_media_progress(budget: u32, arrival: u32) fails { core.EngineError
             if tick == 1u32 { assert std.sync.Shared.with_mutex(st, { s => s.active_images == requests }) }
             if !tiny && tick > arrival && tick <= arrival + 5u32 {
                 match text.try_recv() {
-                    .Ok(.Token { id }) => assert id == 30u32 + tick - arrival
+                    .Ok(.Token { id, .. }) => assert id == 30u32 + tick - arrival
                     _ => assert false
                 }
             }
@@ -454,7 +454,7 @@ priv fn check_media_progress(budget: u32, arrival: u32) fails { core.EngineError
         assert finish == .Some(core.FinishReason.Length)
         if tiny { assert rest.len() == 2u64 && rest[0] == 31u32 && rest[1] == 32u32 }
         for _ in 0u32..requests {
-            assert vl.try_recv() is .Ok(.Token { id: 4u32 })
+            assert vl.try_recv() is .Ok(.Token { id: 4u32, .. })
             assert vl.try_recv() is .Ok(.Done { reason: .Length, .. })
         }
         std.sync.Channel.release(move vl)
@@ -524,7 +524,7 @@ test "ev_ch Full pauses sequence without dropping while Closed drops immediately
         while (!running.is_empty() || pending.is_some()) && guard < 30u32 {
             while true {
                 match ch1.try_recv() {
-                    .Ok(.Token { id }) => t1.push(id)
+                    .Ok(.Token { id, .. }) => t1.push(id)
                     .Ok(.Done { reason, .. }) => { f1 = .Some(reason) }
                     .Ok(.Failed { .. }) => assert false
                     .Err(_) => break
@@ -535,7 +535,7 @@ test "ev_ch Full pauses sequence without dropping while Closed drops immediately
         }
         while true {
             match ch1.try_recv() {
-                .Ok(.Token { id }) => t1.push(id)
+                .Ok(.Token { id, .. }) => t1.push(id)
                 .Ok(.Done { reason, .. }) => { f1 = .Some(reason) }
                 .Ok(.Failed { .. }) => assert false
                 .Err(_) => break
@@ -608,5 +608,180 @@ test "TokenEvent.Done reports cached_tokens on prefix cache hit" {
         assert (try collect(model, move pending, mut out)).is_ok()
         std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
         std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+}
+
+test "Failed event queues behind backpressured pending_events and releases KV immediately" {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
+        let model = test_model(8u32, 2u32, 16u32)?
+        defer core.LoadedModel.close(move model)
+        let alloc = kv.BlockAllocator.new(model.num_kv_blocks, model.block_size)
+        let waiting = Vec.new_linear<SeqState>()
+        let running = Vec.new_linear<SeqState>()
+        let batch = core.StepBatch.new()
+        let out: Vec<u32> = []
+        let pending: Option<core.StepTicket> = .None
+        let solo = SoloState {}
+        defer solo_close(move solo, mut alloc, model)
+        let cfg = EngineConfig { mode: .Parallel, max_num_seqs: 4u32, max_num_batched_tokens: 16u32 }
+        let next_id = 1u64
+
+        // 1-slot channel: fills on token 1; token 2 enters pending_events; then collect fails.
+        let ch = std.sync.Channel.new<TokenEvent>(1u64)
+        enqueue(EngineRequest.new([10u32], 6u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut waiting, mut next_id)
+
+        // Step 0 submits prefill; step 1 collects token 1 (fills 1-slot ch) & submits token 2;
+        // step 2 injects collect failure so Failed must queue behind pending_events while freeing KV.
+        let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        std.sync.Shared.with_mutex(st, { mut s => s.fail_collect = true })
+        let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+
+        // All KV blocks are released immediately even though ch is still full.
+        assert alloc.num_free() == 8u64 && pending.is_none()
+
+        // Drain channel across subsequent flush steps: client receives token 1 THEN Failed.
+        let got_tokens: Vec<u32> = []
+        let got_failed = false
+        for _ in 0u32..10u32 {
+            while true {
+                match ch.try_recv() {
+                    .Ok(.Token { id, .. }) => got_tokens.push(id)
+                    .Ok(.Failed { .. }) => { got_failed = true }
+                    .Ok(.Done { .. }) => assert false
+                    .Err(_) => break
+                }
+            }
+            if running.is_empty() { break }
+            let _ = step_once(model, mut alloc, cfg, mut solo, mut waiting, mut running, mut batch, mut out, mut pending)
+        }
+        std.sync.Channel.release(move ch)
+        assert got_tokens.len() == 1u64 && got_tokens[0] == 11u32
+        assert got_failed
+        assert running.is_empty() && alloc.num_free() == 8u64
+        assert (try collect(model, move pending, mut out)).is_ok()
+        std.Vec.drain_with(move running, { move s => seq_drop(move s, mut alloc, model) })
+        std.Vec.drain_with(move waiting, { move s => seq_drop(move s, mut alloc, model) })
+    }
+}
+
+priv struct FixedMtpRoundRunnerState {
+    tokens: Vec<u32>
+}
+
+priv layer FixedMtpRoundRunner(st: std.sync.Shared<std.sync.Mutex<FixedMtpRoundRunnerState>>): core.ModelRunner {
+    fn init_model(_meta: core.ModelMeta) -> u64 fails { core.EngineError } { 1u64 }
+    fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
+    fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
+    fn submit_step(_h: u64, _batch: core.StepBatch) -> u32 fails { core.EngineError } { 0u32 }
+    fn collect_step(_h: u64, _slot: u32, mut out_tokens: [u32]) fails { core.EngineError } {
+        for i in 0u64..out_tokens.len() { out_tokens[i] = 11u32 }
+    }
+    fn submit_mtp_round(_h: u64, _seq_id: u64, _anchor: u32, _pos: u32, _blocks: [i32], _drafts: u32) -> u32 fails { core.EngineError } { 0u32 }
+    fn collect_mtp_round(_h: u64, _slot: u32, mut out_tokens: [u32]) -> core.MtpResult fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { s =>
+            for i in 0u64..s.tokens.len() { out_tokens[i] = s.tokens[i] }
+            core.MtpResult { count: s.tokens.len().to_u32(), suffix_ready: false }
+        })
+    }
+    fn release_seq(_h: u64, _seq_id: u64) {}
+    fn destroy_model(_h: u64) {}
+}
+
+test "MTP round EOS under ev_ch Full backpressure stops delivery at EOS and never drops Done" {
+    // Round emits [20, 21, 999 (EOS), 22 (post-EOS draft)]: with 1-slot channel, 20 fills ch,
+    // 21 and Done(.Stop) queue in pending_events, and 22 MUST NOT be delivered after Done.
+    for cache_turn in [false, true] {
+        let st = std.sync.Shared.new_mutex(FixedMtpRoundRunnerState { tokens: [20u32, 21u32, 999u32, 22u32] })
+        defer std.sync.Shared.release_mutex(move st)
+        provide { FixedMtpRoundRunner(st), NoopNotifier } {
+            let base = test_model(8u32, 2u32, 16u32)?
+            let model = core.LoadedModel.from_handle(1u64, base.meta.clone(), 8u32, 2u32, true)
+            core.LoadedModel.close(move base)
+            defer core.LoadedModel.close(move model)
+
+            let alloc = kv.BlockAllocator.new(8u32, 2u32)
+            let running = Vec.new_linear<SeqState>()
+            let batch = core.StepBatch.new()
+            let out: Vec<u32> = []
+            let solo = SoloState {}
+            defer solo_close(move solo, mut alloc, model)
+
+            let ch = std.sync.Channel.new<TokenEvent>(1u64)
+            let s = SeqState {
+                seq_id: 1u64, all_tokens: [10u32, 11u32], num_computed: 1u32,
+                step_tokens: 0u32, generated_count: 1u32, max_new_tokens: 10u32,
+                sampling: core.SamplingParams.greedy(), blocks: Vec.new_linear<kv.BlockLease>(),
+                cancel: std.sync.Shared.new_atomic<bool>(false), tx: ch.sink(),
+            }
+            assert alloc_blocks_for_seq(mut s, 2u64, mut alloc)
+            running.push_linear(move s)
+
+            let _ = run_mtp_round(model, mut alloc, mut running, mut batch, mut out, 16u64, 3u32, mut solo, cache_turn)
+            // Sequence finished under backpressure: GPU KV already freed, awaiting flush of queued events.
+            assert alloc.num_free() == 8u64 && running.len() == 1u64 && running[0].pending_finish
+
+            let toks: Vec<u32> = []
+            let saw_done = false
+            let saw_token_after_done = false
+            for _ in 0u32..8u32 {
+                while true {
+                    match ch.try_recv() {
+                        .Ok(.Token { id, .. }) => {
+                            if saw_done { saw_token_after_done = true }
+                            toks.push(id)
+                        }
+                        .Ok(.Done { reason, .. }) => {
+                            assert reason == .Stop
+                            saw_done = true
+                        }
+                        .Ok(.Failed { .. }) => assert false
+                        .Err(_) => break
+                    }
+                }
+                if running.is_empty() { break }
+                let _ = flush_running_pending(mut running, mut alloc, model)
+            }
+            std.sync.Channel.release(move ch)
+            assert saw_done && !saw_token_after_done
+            assert toks.len() == 2u64 && toks[0] == 20u32 && toks[1] == 21u32
+            assert running.is_empty() && alloc.num_free() == 8u64
+            std.Vec.drain_with(move running, { move x => seq_drop(move x, mut alloc, model) })
+        }
+    }
+}
+
+priv struct HealthTrack {
+    alive: bool = true
+    model_healthy: bool = true
+    calls: u32 = 0u32
+}
+
+priv layer HealthTrackNotifier(tr: std.sync.Shared<std.sync.Mutex<HealthTrack>>): EngineNotifier {
+    fn wake() {}
+    fn health_changed(alive: bool, model_healthy: bool, _reason: str) {
+        std.sync.Shared.with_mutex(tr, { mut t =>
+            t.alive = alive
+            t.model_healthy = model_healthy
+            t.calls += 1u32
+        })
+    }
+}
+
+test "run_engine_actor marks health false even on early config-validation return" {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    let tr = std.sync.Shared.new_mutex(HealthTrack {})
+    defer std.sync.Shared.release_mutex(move tr)
+    provide { MockBatchRunner(st), HealthTrackNotifier(tr) } {
+        let model = test_model(4u32, 2u32, 8u32)?
+        let cmd_ch = std.sync.Channel.new<EngineRequest>(4u64)
+        // Invalid max_num_seqs=0 triggers immediate early return.
+        run_engine_actor(move model, move cmd_ch, EngineConfig { max_num_seqs: 0u32 })
+        let (alive, mh, calls) = std.sync.Shared.with_mutex(tr, { t => (t.alive, t.model_healthy, t.calls) })
+        assert !alive && !mh && calls >= 1u32
     }
 }

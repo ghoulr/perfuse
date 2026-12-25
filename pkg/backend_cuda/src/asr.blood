@@ -1,13 +1,17 @@
 namespace backend_cuda
 
-pub struct SpeechState {
+priv struct SpeechInner {
     handle: u64
     model: asr.Cohere
-    healthy: bool = true
+}
+
+pub struct SpeechState {
+    healthy: std.sync.Shared<std.sync.Atomic<bool>>
+    inner: std.sync.Shared<std.sync.Mutex<SpeechInner>>
 }
 
 pub linear struct NativeAsr {
-    pub state: std.sync.Shared<std.sync.Mutex<SpeechState>>
+    pub state: SpeechState
 }
 
 priv fn upload_speech_weights(handle: u64, file: gguf.File) needs { CudaFfi } fails { core.EngineError } {
@@ -48,28 +52,51 @@ pub fn NativeAsr.load(path: str) -> NativeAsr needs { std.sys.Fs, CudaFfi } fail
     if CudaFfi.asr_finalize(handle, model.prompt.view_of(), model.eos) != 0i32 {
         fail core.EngineError.Backend { msg: fetch_last_error() }
     }
-    NativeAsr { state: std.sync.Shared.new_mutex(SpeechState { handle, model }) }
+    NativeAsr {
+        state: SpeechState {
+            healthy: std.sync.Shared.new_atomic<bool>(true),
+            inner: std.sync.Shared.new_mutex(SpeechInner { handle, model }),
+        },
+    }
+}
+
+priv fn set_asr_healthy(healthy: std.sync.Shared<std.sync.Atomic<bool>>, ok: bool) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(healthy, { a => a.store(ok, std.sync.Ordering.Release) })
+}
+
+priv fn get_asr_healthy(healthy: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(healthy, { a => a.load(std.sync.Ordering.Acquire) })
 }
 
 pub fn NativeAsr.close(move native: NativeAsr) needs { CudaFfi } {
     let NativeAsr { state } = move native
-    let handle = std.sync.Shared.with_mutex(state, { mut speech =>
+    let SpeechState { healthy, inner } = move state
+    set_asr_healthy(healthy, false)
+    let handle = std.sync.Shared.with_mutex(inner, { mut speech =>
         std.mem.replace(mut speech.handle, 0u64)
     })
-    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_atomic(move healthy)
+    std.sync.Shared.release_mutex(move inner)
     CudaFfi.asr_destroy(handle)
 }
 
-priv fn speech_failure(mut speech: SpeechState, msg: str) -> asr.Error needs { CudaFfi } {
+priv fn speech_failure(speech: SpeechInner, healthy: std.sync.Shared<std.sync.Atomic<bool>>, msg: str) -> asr.Error needs { CudaFfi } {
     if CudaFfi.asr_cancel(speech.handle) != 0i32 {
-        speech.healthy = false
+        set_asr_healthy(healthy, false)
         return asr.Error.Unavailable { msg: "$msg, drain failed: ${fetch_last_error()}" }
     }
     asr.Error.Unavailable { msg: msg.clone() }
 }
 
-priv fn transcribe_pcm(mut speech: SpeechState, pcm: [u8], language: str, mode: str, cancelled: () -> bool) -> str needs { CudaFfi, std.sys.Clock } fails { asr.Error } {
-    if !speech.healthy || speech.handle == 0u64 {
+priv fn transcribe_pcm(
+    speech: SpeechInner,
+    healthy: std.sync.Shared<std.sync.Atomic<bool>>,
+    pcm: [u8],
+    language: str,
+    mode: str,
+    cancelled: () -> bool,
+) -> str needs { CudaFfi, std.sys.Clock } fails { asr.Error } {
+    if !get_asr_healthy(healthy) || speech.handle == 0u64 {
         fail asr.Error.Unavailable { msg: "ASR backend is unhealthy" }
     }
     let prompt = speech.model.prompt_for(language, mode)?
@@ -78,29 +105,30 @@ priv fn transcribe_pcm(mut speech: SpeechState, pcm: [u8], language: str, mode: 
     let count = 0u32
     if cancelled() { fail asr.Error.Unavailable { msg: "ASR request cancelled" } }
     if CudaFfi.asr_submit(h, pcm, prompt.view_of()) != 0i32 {
-        fail speech_failure(mut speech, fetch_last_error())
+        fail speech_failure(speech, healthy, fetch_last_error())
     }
     loop {
         if cancelled() {
-            fail speech_failure(mut speech, "ASR request cancelled")
+            fail speech_failure(speech, healthy, "ASR request cancelled")
         }
         let status = CudaFfi.asr_poll(h, mut tokens, mut count)
-        if status < 0i32 { fail speech_failure(mut speech, fetch_last_error()) }
+        if status < 0i32 { fail speech_failure(speech, healthy, fetch_last_error()) }
         if status == 0i32 { break }
         std.sys.Clock.sleep(std.time.nanos(500000u64))
     }
     speech.model.decode(tokens[0u64..count.to_u64()])?
 }
 
-pub layer CohereBackend(native: std.sync.Shared<std.sync.Mutex<SpeechState>>): asr.Backend needs { CudaFfi, std.sys.Clock } {
+pub layer CohereBackend(native: SpeechState): asr.Backend needs { CudaFfi, std.sys.Clock } {
     fn transcribe(pcm: [u8], language: str, mode: str, cancelled: () -> bool) -> str fails { asr.Error } {
-        let res: Result<str, asr.Error> = std.sync.Shared.with_mutex(native, { mut state =>
-            try transcribe_pcm(mut state, pcm, language, mode, cancelled)
+        let res: Result<str, asr.Error> = std.sync.Shared.with_mutex(native.inner, { speech =>
+            try transcribe_pcm(speech, native.healthy, pcm, language, mode, cancelled)
         })
         res?
     }
 
     fn is_healthy() -> bool {
-        std.sync.Shared.with_mutex(native, { state => state.healthy && state.handle != 0u64 })
+        // Lock-free atomic read so /health never blocks behind an active transcription.
+        get_asr_healthy(native.healthy)
     }
 }

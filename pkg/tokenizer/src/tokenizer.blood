@@ -18,6 +18,16 @@ pub struct Tokenizer {
     priv byte_to_id: Vec<u32>
     priv merges: Map<u64, MergeRule>
     priv added_tokens: Vec<AddedToken>
+    priv vocab_fingerprint: u64
+}
+
+@overflow(wrap)
+priv fn fnv1a_bytes(bs: [u8]) -> u64 {
+    let h = 14695981039346656037u64
+    for b in bs {
+        h = (h ^ b.to_u64()) * 1099511628211u64
+    }
+    h
 }
 
 priv fn pack_pair(a: u32, b: u32) -> u64 {
@@ -185,7 +195,8 @@ pub fn Tokenizer.from_json_bytes(raw: [u8]) -> Tokenizer fails { core.EngineErro
         _ => ?
     }
 
-    Tokenizer { id_to_bytes, is_special, byte_to_id, merges, added_tokens }
+    let vocab_fingerprint = fnv1a_bytes(raw)
+    Tokenizer { id_to_bytes, is_special, byte_to_id, merges, added_tokens, vocab_fingerprint }
 }
 
 pub fn Tokenizer.vocab_size(t: Tokenizer) -> u64 {
@@ -309,42 +320,81 @@ priv fn bpe_encode_piece(t: Tokenizer, piece: [u8], mut out: Vec<u32>) {
         }
     }
 
+    let merged_nodes: Vec<u32> = Vec.with_capacity(8u64)
     while !heap.is_empty() {
         let entry = bpe_heap_pop(mut heap)
-        let rank = (entry >> 32u64).to_u32()
-        let l = (entry & 0xFFFFFFFFu64)
-        let r_u32 = next[l]
-        if r_u32 == BPE_NONE || r_u32 == BPE_DELETED {
+        let best_rank = (entry >> 32u64).to_u32()
+        let first_l = entry & 0xFFFFFFFFu64
+        let first_r_u32 = next[first_l]
+        if first_r_u32 == BPE_NONE || first_r_u32 == BPE_DELETED {
             continue
         }
-        let r = r_u32.to_u64()
-        let .Some(rule) = t.merges.get_view(pack_pair(tok[l], tok[r])) else {
+        let first_r = first_r_u32.to_u64()
+        let .Some(first_rule) = t.merges.get_view(pack_pair(tok[first_l], tok[first_r])) else {
             continue
         }
-        if rule.rank != rank {
+        if first_rule.rank != best_rank {
             continue
         }
 
-        tok[l] = rule.merged_id
-        let rr_u32 = next[r]
-        next[l] = rr_u32
-        if rr_u32 != BPE_NONE {
-            prev[rr_u32.to_u64()] = l.to_u32()
-        }
-        next[r] = BPE_DELETED
-        prev[r] = BPE_DELETED
+        // Apply all non-overlapping occurrences of this best_rank left-to-right BEFORE pushing
+        // newly formed neighbor pairs, guaranteeing strict equivalence even on non-topological
+        // merge rank tables (e.g., rank(aa, a) < rank(a, a) on "aaaa").
+        let target_l = tok[first_l]
+        let target_r = tok[first_r]
+        let merged_id = first_rule.merged_id
+        merged_nodes.clear()
 
-        let pl_u32 = prev[l]
-        if pl_u32 != BPE_NONE {
-            let pl = pl_u32.to_u64()
-            if t.merges.get_view(pack_pair(tok[pl], tok[l])) is .Some(left_rule) {
-                bpe_heap_push(mut heap, pack_heap_entry(left_rule.rank, pl_u32))
+        // Merge the first occurrence.
+        tok[first_l] = merged_id
+        let rr0_u32 = next[first_r]
+        next[first_l] = rr0_u32
+        if rr0_u32 != BPE_NONE {
+            prev[rr0_u32.to_u64()] = first_l.to_u32()
+        }
+        next[first_r] = BPE_DELETED
+        prev[first_r] = BPE_DELETED
+        merged_nodes.push(first_l.to_u32())
+
+        // Drain any remaining occurrences at the exact same best_rank in left-to-right order.
+        while !heap.is_empty() && (heap[0] >> 32u64).to_u32() == best_rank {
+            let e2 = bpe_heap_pop(mut heap)
+            let l = e2 & 0xFFFFFFFFu64
+            let r_u32 = next[l]
+            if r_u32 == BPE_NONE || r_u32 == BPE_DELETED {
+                continue
             }
+            let r = r_u32.to_u64()
+            if tok[l] != target_l || tok[r] != target_r {
+                continue
+            }
+            tok[l] = merged_id
+            let rr_u32 = next[r]
+            next[l] = rr_u32
+            if rr_u32 != BPE_NONE {
+                prev[rr_u32.to_u64()] = l.to_u32()
+            }
+            next[r] = BPE_DELETED
+            prev[r] = BPE_DELETED
+            merged_nodes.push(l.to_u32())
         }
-        if rr_u32 != BPE_NONE {
-            let rr = rr_u32.to_u64()
-            if t.merges.get_view(pack_pair(tok[l], tok[rr])) is .Some(right_rule) {
-                bpe_heap_push(mut heap, pack_heap_entry(right_rule.rank, l.to_u32()))
+
+        // Now push newly created neighbor pairs around every merged node.
+        for ml_u32 in merged_nodes {
+            let ml = ml_u32.to_u64()
+            let pl_u32 = prev[ml]
+            if pl_u32 != BPE_NONE {
+                let pl = pl_u32.to_u64()
+                if t.merges.get_view(pack_pair(tok[pl], tok[ml])) is .Some(left_rule) {
+                    bpe_heap_push(mut heap, pack_heap_entry(left_rule.rank, pl_u32))
+                }
+            }
+            let nl_u32 = next[ml]
+            if nl_u32 != BPE_NONE {
+                let nl = nl_u32.to_u64()
+                if t.merges.get_view(pack_pair(tok[ml], tok[nl])) is .Some(right_rule) {
+                    bpe_heap_push(mut heap, pack_heap_entry(right_rule.rank, ml_u32))
+                }
             }
         }
     }
@@ -364,6 +414,7 @@ priv const TOKEN_CACHE_ENTRY_OVERHEAD: u64 = 64u64
 
 @derive(Eq, Hash)
 priv struct SegmentCacheKey {
+    vocab_fingerprint: u64
     allow_special: bool
     text: str
 }
@@ -430,7 +481,11 @@ pub fn TokenCache.stats(c: TokenCache) -> TokenCacheStats {
 priv fn token_cache_evict(mut st: SegmentCacheState) {
     while st.entries.len() > st.max_entries || st.used_bytes > st.max_bytes {
         let oldest_opt: Option<SegmentCacheKey> = match st.entries.key_view_at(0u64) {
-            .Some(k) => .Some(SegmentCacheKey { allow_special: k.allow_special, text: k.text.clone() })
+            .Some(k) => .Some(SegmentCacheKey {
+                vocab_fingerprint: k.vocab_fingerprint,
+                allow_special: k.allow_special,
+                text: k.text.clone(),
+            })
             .None => .None
         }
         let .Some(oldest) = oldest_opt else { break }
@@ -457,14 +512,15 @@ pub fn TokenCache.encode_segment(
         t.encode_segment(text, allow_special, mut out)
         return
     }
-    let key = SegmentCacheKey { allow_special, text: text.clone() }
+    let fp = t.vocab_fingerprint
+    let key = SegmentCacheKey { vocab_fingerprint: fp, allow_special, text: text.clone() }
     let cached: Option<Vec<u32>> = std.sync.Shared.with_mutex(c.inner, { mut st =>
         if st.max_entries == 0u64 || st.max_bytes == 0u64 {
             return Option<Vec<u32>>.None
         }
         if st.entries.remove(key) is .Some(ids) {
             let copy = ids.clone()
-            st.entries.insert(SegmentCacheKey { allow_special, text: text.clone() }, move ids)
+            st.entries.insert(SegmentCacheKey { vocab_fingerprint: fp, allow_special, text: text.clone() }, move ids)
             st.hits += 1u64
             Option<Vec<u32>>.Some(move copy)
         } else {
@@ -491,12 +547,12 @@ pub fn TokenCache.encode_segment(
         if st.max_entries == 0u64 || st.max_bytes == 0u64 || sz > st.max_bytes {
             return
         }
-        let ins_key = SegmentCacheKey { allow_special, text: text.clone() }
+        let ins_key = SegmentCacheKey { vocab_fingerprint: fp, allow_special, text: text.clone() }
         if st.entries.remove(ins_key) is .Some(old_ids) {
             let old_sz = segment_entry_bytes(text.len(), old_ids.len())
             st.used_bytes = if st.used_bytes >= old_sz { st.used_bytes - old_sz } else { 0u64 }
         }
-        st.entries.insert(SegmentCacheKey { allow_special, text: text.clone() }, move encoded)
+        st.entries.insert(SegmentCacheKey { vocab_fingerprint: fp, allow_special, text: text.clone() }, move encoded)
         st.used_bytes += sz
         token_cache_evict(mut st)
     })

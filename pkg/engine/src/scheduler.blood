@@ -12,7 +12,7 @@ pub layer NoopNotifier: EngineNotifier {
 }
 
 pub enum TokenEvent {
-    Token { id: u32 }
+    Token { id: u32, cached_tokens: u64 = 0u64 }
     Done { reason: core.FinishReason, completion_tokens: u64, cached_tokens: u64 = 0u64 }
     Failed { msg: str }
 }
@@ -87,9 +87,11 @@ priv linear struct SeqState {
     suffix_ready: bool = false
     max_new_tokens: u32
     sampling: core.SamplingParams
+    admitted_recorded: bool = false
     cached_tokens: u64 = 0u64
     pending_events: Vec<TokenEvent> = []
     pending_finish: bool = false
+    resources_released: bool = false
     blocks: Vec<kv.BlockLease>
     cancel: std.sync.Shared<std.sync.Atomic<bool>>
     tx: std.sync.Sink<TokenEvent>
@@ -213,8 +215,26 @@ priv fn seq_prefix_close(move p: SeqPrefix, mut alloc: kv.BlockAllocator, model:
     model.release_seq(seq_id)
 }
 
+priv fn seq_release_resources(mut s: SeqState, mut alloc: kv.BlockAllocator, model: core.LoadedModel) needs { core.ModelRunner } {
+    if s.resources_released {
+        return
+    }
+    let blocks = std.mem.replace(mut s.blocks, Vec.new_linear<kv.BlockLease>())
+    alloc.free_all(move blocks)
+    let leases = std.mem.replace(mut s.leases, Vec.new_linear<core.VisionLease>())
+    model.release_images(move leases)
+    model.release_seq(s.seq_id)
+    s.resources_released = true
+}
+
 priv fn seq_drop(move s: SeqState, mut alloc: kv.BlockAllocator, model: core.LoadedModel) needs { core.ModelRunner } {
-    seq_prefix_close(seq_detach(move s, model), mut alloc, model)
+    let released = s.resources_released
+    let p = seq_detach(move s, model)
+    let SeqPrefix { seq_id, blocks, .. } = move p
+    alloc.free_all(move blocks)
+    if !released {
+        model.release_seq(seq_id)
+    }
 }
 
 priv fn seq_fail_and_drop(
@@ -225,6 +245,36 @@ priv fn seq_fail_and_drop(
 ) needs { core.ModelRunner } {
     let _ = try_send_event(s.tx, TokenEvent.Failed { msg: msg.clone() })
     seq_drop(move s, mut alloc, model)
+}
+
+/// Releases GPU resources immediately when no ticket is in flight, and queues `Failed` behind
+/// any backpressured `pending_events` so the client receives prior tokens and the exact error.
+priv fn seq_fail_or_queue(
+    move s: SeqState,
+    msg: str,
+    mut alloc: kv.BlockAllocator,
+    model: core.LoadedModel,
+) -> Option<SeqState> needs { core.ModelRunner } {
+    if s.sample_slot < 0i32 && s.next_slot < 0i32 {
+        seq_release_resources(mut s, mut alloc, model)
+    }
+    let (outcome, _) = enqueue_or_send(mut s, TokenEvent.Failed { msg: msg.clone() })
+    match outcome {
+        .Full => {
+            s.pending_finish = true
+            Option<SeqState>.Some(move s)
+        }
+        .Sent | .Closed => {
+            if s.sample_slot < 0i32 && s.next_slot < 0i32 {
+                seq_drop(move s, mut alloc, model)
+                Option<SeqState>.None
+            } else {
+                s.pending_finish = true
+                s.pending_events.clear()
+                Option<SeqState>.Some(move s)
+            }
+        }
+    }
 }
 
 priv fn seq_send_done(s: SeqState, reason: core.FinishReason) -> bool {
@@ -564,8 +614,9 @@ priv fn admit_waiting(
             } else if s.images.is_empty() {
                 alloc.reuse(s.all_tokens, mut s.blocks)
             } else { 0u64 }
-            if !s.ever_submitted && s.cached_tokens == 0u64 && start > 0u64 {
-                s.cached_tokens = start
+            if !s.admitted_recorded {
+                s.admitted_recorded = true
+                s.cached_tokens = std.num.min(start, n)
             }
             s.num_computed = start.to_u32()
             s.published = start / alloc.block_size.to_u64()
@@ -601,6 +652,7 @@ priv fn build_batch(mut running: Vec<SeqState>, bs: u32, mut batch: core.StepBat
     batch.query_starts.push(0u32)
     for s in mut running {
         if s.step_tokens == 0u32 { continue }
+        s.ever_submitted = true
         s.suffix_ready = false
         let start = s.num_computed.to_u64()
         let end = start + s.step_tokens.to_u64()
@@ -665,7 +717,7 @@ priv fn deliver_token(
         seq_drop(move s, mut alloc, model)
         return Option<SeqState>.None
     }
-    let (tok_outcome, _) = enqueue_or_send(mut s, TokenEvent.Token { id })
+    let (tok_outcome, _) = enqueue_or_send(mut s, TokenEvent.Token { id, cached_tokens: s.cached_tokens })
     if tok_outcome is .Closed {
         seq_drop(move s, mut alloc, model)
         return Option<SeqState>.None
@@ -695,7 +747,12 @@ priv fn fail_all_running(
 ) needs { core.ModelRunner } {
     let failed = std.mem.replace(mut running, Vec.new_linear<SeqState>())
     std.Vec.drain_with(move failed, { move s =>
-        seq_fail_and_drop(move s, msg.clone(), mut alloc, model)
+        s.step_tokens = 0u32
+        s.sample_slot = -1i32
+        s.next_slot = -1i32
+        if seq_fail_or_queue(move s, msg.clone(), mut alloc, model) is .Some(kept) {
+            running.push_linear(move kept)
+        }
     })
 }
 
@@ -716,7 +773,12 @@ priv fn retire(
         }
         if s.media_error is .Some(msg) {
             let reason = msg.clone()
-            seq_fail_and_drop(move s, reason, mut alloc, model)
+            s.step_tokens = 0u32
+            s.sample_slot = s.next_slot
+            s.next_slot = -1i32
+            if seq_fail_or_queue(move s, reason, mut alloc, model) is .Some(kept) {
+                running.push_linear(move kept)
+            }
             sent = true
             return
         }
@@ -727,9 +789,12 @@ priv fn retire(
             s.step_tokens = 0u32
             s.sample_slot = s.next_slot
             s.next_slot = -1i32
-            if s.sample_slot < 0i32 && !(outcome is .Full) {
-                seq_drop(move s, mut alloc, model)
-                return
+            if s.sample_slot < 0i32 {
+                if !(outcome is .Full) {
+                    seq_drop(move s, mut alloc, model)
+                    return
+                }
+                seq_release_resources(mut s, mut alloc, model)
             }
             if outcome is .Closed {
                 s.pending_events.clear()
@@ -751,7 +816,12 @@ priv fn retire(
         }
         if submit_error is .Some(msg) {
             if s.step_tokens > 0u32 {
-                seq_fail_and_drop(move s, msg.clone(), mut alloc, model)
+                s.step_tokens = 0u32
+                s.sample_slot = -1i32
+                s.next_slot = -1i32
+                if seq_fail_or_queue(move s, msg.clone(), mut alloc, model) is .Some(kept) {
+                    running.push_linear(move kept)
+                }
                 sent = true
                 return
             }
@@ -760,6 +830,9 @@ priv fn retire(
         s.step_tokens = 0u32
         s.sample_slot = s.next_slot
         s.next_slot = -1i32
+        if s.pending_finish && s.sample_slot < 0i32 {
+            seq_release_resources(mut s, mut alloc, model)
+        }
         running.push_linear(move s)
     })
     sent
@@ -784,7 +857,11 @@ priv fn retire_sync(
         }
         if s.media_error is .Some(msg) {
             let reason = msg.clone()
-            seq_fail_and_drop(move s, reason, mut alloc, model)
+            s.step_tokens = 0u32
+            s.next_slot = -1i32
+            if seq_fail_or_queue(move s, reason, mut alloc, model) is .Some(kept) {
+                running.push_linear(move kept)
+            }
             sent = true
             return
         }
@@ -797,12 +874,17 @@ priv fn retire_sync(
                 seq_drop(move s, mut alloc, model)
                 return
             }
+            seq_release_resources(mut s, mut alloc, model)
             running.push_linear(move s)
             return
         }
         if submit_error is .Some(msg) {
             if s.step_tokens > 0u32 {
-                seq_fail_and_drop(move s, msg.clone(), mut alloc, model)
+                s.step_tokens = 0u32
+                s.next_slot = -1i32
+                if seq_fail_or_queue(move s, msg.clone(), mut alloc, model) is .Some(kept) {
+                    running.push_linear(move kept)
+                }
                 sent = true
                 return
             }
@@ -819,6 +901,9 @@ priv fn retire_sync(
             sent = true
             let .Some(kept) = deliver_token(model, mut alloc, move s, out[slot.to_u64()], computed, capacity) else {
                 return
+            }
+            if kept.pending_finish {
+                seq_release_resources(mut kept, mut alloc, model)
             }
             running.push_linear(move kept)
         } else {
@@ -998,6 +1083,7 @@ pub fn run_engine_actor(
     move cmd_rx: std.sync.Channel<EngineRequest>,
     cfg: EngineConfig,
 ) needs { core.ModelRunner, EngineNotifier } {
+    defer EngineNotifier.health_changed(false, false, "engine actor stopped")
     defer core.LoadedModel.close(move model)
     defer std.sync.Channel.close_drain(move cmd_rx, { move req => EngineRequest.drop_unused(move req) })
     if cfg.max_num_seqs == 0u32 || cfg.max_num_batched_tokens == 0u32 || (model.mtp_rounds && cfg.mode != .Solo) {
@@ -1015,7 +1101,6 @@ pub fn run_engine_actor(
     defer solo_close(move solo, mut alloc, model)
     let init_healthy = model.is_healthy()
     EngineNotifier.health_changed(true, init_healthy, if init_healthy { "" } else { "model backend unhealthy" })
-    defer EngineNotifier.health_changed(false, false, "engine actor stopped")
     let last_healthy = init_healthy
 
     while true {

@@ -45,6 +45,7 @@ pub struct Qwen4StreamDelta {
     pub reasoning: str = ""
     pub content: str = ""
     pub tool_calls: Vec<ToolCallDelta> = []
+    pub completed_tool_calls: u64 = 0u64
 }
 
 @derive(Copy, Eq)
@@ -84,8 +85,13 @@ pub struct Qwen4ToolStreamParser {
     priv cur_param_schema: SchemaKind
     priv opened_json: bool
     priv closed_json: bool
+    priv incomplete_tool_call: bool = false
     priv next_tool_index: u64
     priv req_seq: u64
+}
+
+pub fn Qwen4ToolStreamParser.has_incomplete_tool_call(p: Qwen4ToolStreamParser) -> bool {
+    p.incomplete_tool_call
 }
 
 pub fn Qwen4ToolStreamParser.new(
@@ -1407,31 +1413,21 @@ pub fn Qwen4ToolStreamParser.push_token(
                 append_normalized_tool_text(mut p, tail)
                 flush_pending_cr(mut p)
                 advance_tool_call_parser(mut p, tools, true, mut delta)
-                if p.emitted_header && !p.closed_json {
-                    if p.tc_phase is .InStringParam {
-                        let hold = suffix_prefix_hold_len(p.tc_buf, PARAM_CLOSE_MARKER)
-                        let cut = p.tc_buf.floor_char_boundary(p.tc_buf.len() - hold)
-                        let frag = std.text.Builder.new()
-                        if cut > 0u64 {
-                            frag.push_str(json_escape_inner(p.tc_buf[0u64..cut]))
-                        }
-                        frag.push_str("\"")
-                        push_arg_fragment(mut delta, p.cur_tool_index, frag.finish())
-                    } else if p.tc_phase is .InTypedParam {
-                        let hold = suffix_prefix_hold_len(p.tc_buf, PARAM_CLOSE_MARKER)
-                        let cut = p.tc_buf.floor_char_boundary(p.tc_buf.len() - hold)
-                        let raw = p.tc_buf[0u64..cut]
-                        push_arg_fragment(mut delta, p.cur_tool_index, format_typed_param_json(raw, p.cur_param_schema))
-                    }
-                    let closing = if !p.opened_json { "{}" } else { "}" }
-                    p.opened_json = true
-                    p.closed_json = true
-                    push_arg_fragment(mut delta, p.cur_tool_index, closing)
+                // Only count a tool call as completed when `</function>` closed cleanly.
+                // Never fabricate `{}` / `}` for truncated or malformed blocks.
+                if p.emitted_header && (p.tc_phase is .DoneFunction) && p.closed_json {
+                    delta.completed_tool_calls += 1u64
+                } else if p.emitted_header {
+                    p.incomplete_tool_call = true
                 }
                 reset_tool_call_state(mut p)
                 p.state = if p.next_tool_index > 0u64 { .AfterToolCall } else { .InContent }
             } else if id == p.ctrl.tool_call_open {
-                // Recover from an unclosed <tool_call> by starting the new call cleanly.
+                // Recover from an unclosed <tool_call> by starting the new call cleanly,
+                // marking the abandoned header as incomplete so finish_reason stays honest.
+                if p.emitted_header && !((p.tc_phase is .DoneFunction) && p.closed_json) {
+                    p.incomplete_tool_call = true
+                }
                 reset_tool_call_state(mut p)
             } else {
                 let piece = p.tool_dec.push(tok, id)
@@ -1456,26 +1452,30 @@ pub fn Qwen4ToolStreamParser.finish(mut p: Qwen4ToolStreamParser, tools: [ToolSc
             let _ = p.text_dec.flush()
         }
         .InToolCall => {
-            // Preserve already-generated partial arguments on max_tokens truncation instead of
-            // silently discarding buffered progress.
+            // Preserve already-generated partial arguments on truncation instead of
+            // silently discarding buffered progress, but mark unclosed calls incomplete
+            // so finish_reason never falsely claims "tool_calls".
             let tail = p.tool_dec.flush()
             append_normalized_tool_text(mut p, tail)
             flush_pending_cr(mut p)
             advance_tool_call_parser(mut p, tools, true, mut delta)
-            if p.emitted_header && !p.closed_json {
-                if p.tc_phase is .InStringParam && !p.tc_buf.is_empty() {
-                    let hold = suffix_prefix_hold_len(p.tc_buf, PARAM_CLOSE_MARKER)
-                    let cut = p.tc_buf.floor_char_boundary(p.tc_buf.len() - hold)
-                    let emit_end = if cut > 0u64 { cut } else if !p.tc_buf.starts_with("\n<") { p.tc_buf.len() } else { 0u64 }
-                    if emit_end > 0u64 {
-                        push_arg_fragment(mut delta, p.cur_tool_index, json_escape_inner(p.tc_buf[0u64..emit_end]))
-                    }
-                } else if p.tc_phase is .InTypedParam && !p.tc_buf.is_empty() {
-                    let hold = suffix_prefix_hold_len(p.tc_buf, PARAM_CLOSE_MARKER)
-                    let cut = p.tc_buf.floor_char_boundary(p.tc_buf.len() - hold)
-                    let emit_end = if cut > 0u64 { cut } else if !p.tc_buf.starts_with("\n<") { p.tc_buf.len() } else { 0u64 }
-                    if emit_end > 0u64 {
-                        push_arg_fragment(mut delta, p.cur_tool_index, format_typed_param_json(p.tc_buf[0u64..emit_end], p.cur_param_schema))
+            if p.emitted_header {
+                p.incomplete_tool_call = true
+                if !p.closed_json {
+                    if p.tc_phase is .InStringParam && !p.tc_buf.is_empty() {
+                        let hold = suffix_prefix_hold_len(p.tc_buf, PARAM_CLOSE_MARKER)
+                        let cut = p.tc_buf.floor_char_boundary(p.tc_buf.len() - hold)
+                        let emit_end = if cut > 0u64 { cut } else if !p.tc_buf.starts_with("\n<") { p.tc_buf.len() } else { 0u64 }
+                        if emit_end > 0u64 {
+                            push_arg_fragment(mut delta, p.cur_tool_index, json_escape_inner(p.tc_buf[0u64..emit_end]))
+                        }
+                    } else if p.tc_phase is .InTypedParam && !p.tc_buf.is_empty() {
+                        let hold = suffix_prefix_hold_len(p.tc_buf, PARAM_CLOSE_MARKER)
+                        let cut = p.tc_buf.floor_char_boundary(p.tc_buf.len() - hold)
+                        let emit_end = if cut > 0u64 { cut } else if !p.tc_buf.starts_with("\n<") { p.tc_buf.len() } else { 0u64 }
+                        if emit_end > 0u64 {
+                            push_arg_fragment(mut delta, p.cur_tool_index, format_typed_param_json(p.tc_buf[0u64..emit_end], p.cur_param_schema))
+                        }
                     }
                 }
             }

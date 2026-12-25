@@ -228,3 +228,72 @@ test "TokenCache speeds multi-turn Qwen4 chat identically and enforces byte/entr
     let st3 = cache.stats()
     assert st3.entries <= 4u64 && st3.used_bytes <= 2048u64
 }
+
+priv fn make_non_topological_bpe_tokenizer() -> Tokenizer fails { core.EngineError } {
+    let w = std.json.Writer.with_capacity(4096u64)
+    w.begin_object()
+    w.key("added_tokens")
+    w.begin_array()
+    w.end_array()
+    w.key("model")
+    w.begin_object()
+    w.key("vocab")
+    w.begin_object()
+    let extra_cp = 256u32
+    for b in 0u64..256u64 {
+        let cp: u32 = if (b >= 33u64 && b <= 126u64)
+            || (b >= 161u64 && b <= 172u64)
+            || (b >= 174u64 && b <= 255u64)
+        {
+            b.to_u32()
+        } else {
+            let c = extra_cp
+            extra_cp += 1u32
+            c
+        }
+        let kb = std.bytes.Bytes.new()
+        push_utf8_cp_test(mut kb, cp)
+        let k = (try kb.to_str()).ok() ?? ""
+        w.field_u64(k, b)
+    }
+    w.field_u64("aa", 256u64)
+    w.field_u64("aaa", 257u64)
+    w.end_object()
+    w.key("merges")
+    w.begin_array()
+    // Non-topological ranks: rank(aa, a) = 0 < rank(a, a) = 1.
+    w.str("aa a")
+    w.str("a a")
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    let raw = w.finish()
+    let rb: [u8] = raw
+    Tokenizer.from_json_bytes(rb)?
+}
+
+test "heap BPE matches reference strictly on non-topological rank tables and TokenCache isolates distinct vocabs" {
+    let tok_nt = make_non_topological_bpe_tokenizer()?
+    for s in ["aaa", "aaaa", "aaaaa", "aaaaaa", "aaaaaaa"] {
+        let bs: [u8] = s
+        let got: Vec<u32> = []
+        bpe_encode_piece(tok_nt, bs, mut got)
+        let want = bpe_reference_quadratic(tok_nt, bs)
+        assert got == want
+    }
+    // Specifically verify "aaaa" -> [256, 256] (two "aa" tokens), NOT [257, 97] ("aaa" + "a").
+    let a4_got: Vec<u32> = []
+    bpe_encode_piece(tok_nt, b"aaaa", mut a4_got)
+    assert a4_got.len() == 2u64 && a4_got[0] == 256u32 && a4_got[1] == 256u32
+
+    // Distinct tokenizers sharing one TokenCache must never collide.
+    let tok_other = make_bpe_test_tokenizer()?
+    let shared_cache = TokenCache.new(16u64, 16384u64)
+    defer shared_cache.release()
+    let text = "aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa"
+    let ids_nt = shared_cache.encode(tok_nt, text)
+    let ids_other = shared_cache.encode(tok_other, text)
+    assert ids_nt == tok_nt.encode(text)
+    assert ids_other == tok_other.encode(text)
+    assert ids_nt != ids_other
+}
