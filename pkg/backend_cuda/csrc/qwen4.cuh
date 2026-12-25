@@ -1793,7 +1793,7 @@ __global__ void qsa_select_blocks_kernel(
 }
 
 // Parallel coalesced QSA pool scoring for DK=128, H_idx=4.
-// Grid: (score_splits, chunk_T), Block: 256 (16 half-warps, 1 half-warp per pool).
+// Grid: (score_splits, chunk_T), Block: 128 (8 half-warps, 1 half-warp per pool).
 // Graph-safe: reads sequence context_lens on device and partitions pools across gridDim.x.
 __global__ void qsa_score_pools_d128_h4_kernel(
     const fp16* __restrict__ idx_q,          // [T, 4, 128]
@@ -1848,7 +1848,7 @@ __global__ void qsa_score_pools_d128_h4_kernel(
     constexpr float scale = 0.08838834764831845f; // rsqrtf(128.0f)
     uint32_t* scores = score_scratch + static_cast<size_t>(lt) * max_pools;
 
-    for (int b = b_start + sw; b < b_end; b += 16) {
+    for (int b = b_start + sw; b < b_end; b += 8) {
         int phys_blk = (block_size == 16 && cr == 4)
             ? bt[b >> 2]
             : bt[(b * cr) / block_size];
@@ -1879,151 +1879,6 @@ __global__ void qsa_score_pools_d128_h4_kernel(
             scores[b] = (sc <= 0.0f) ? 0u : __float_as_uint(sc);
         }
     }
-}
-
-// Exact top-block_topk selection over precomputed score_scratch with parallel ordered compaction.
-// Grid: chunk_T, Block: 256.
-__global__ void qsa_select_topk_kernel(
-    const uint32_t* __restrict__ query_starts,
-    const uint32_t* __restrict__ context_lens,
-    const uint32_t* __restrict__ score_scratch, // [chunk_T, max_pools]
-    int32_t* __restrict__ sel_blocks,           // [T, block_topk]
-    int32_t* __restrict__ sel_counts,           // [T] (-1 = dense fallback)
-    int t_offset, int num_seqs, int max_pools, int cr, int block_topk
-) {
-    int lt = blockIdx.x;
-    int t = t_offset + lt;
-    int tid = threadIdx.x;
-
-    int s = 0;
-    while (s + 1 < num_seqs && static_cast<int>(query_starts[s + 1]) <= t) ++s;
-    int q_end = static_cast<int>(query_starts[s + 1]);
-    int ctx_len = static_cast<int>(context_lens[s]);
-    int attend_len = ctx_len - (q_end - 1 - t);
-    int nb_q = attend_len / cr;
-
-    if (nb_q <= block_topk) {
-        if (tid == 0) sel_counts[t] = -1;
-        return;
-    }
-
-    const uint32_t* scores = score_scratch + static_cast<size_t>(lt) * max_pools;
-
-    __shared__ uint32_t hist[256];
-    __shared__ uint32_t prefix;
-    __shared__ int remaining;
-    __shared__ int warp_cnts[8];
-    __shared__ int warp_offs[8];
-    int lane = tid & 31;
-    int wid = tid >> 5;
-    if (tid == 0) {
-        prefix = 0u;
-        remaining = block_topk;
-    }
-    __syncthreads();
-
-    for (int pass = 0; pass < 4; ++pass) {
-        int shift = 24 - pass * 8;
-        uint32_t mask = (pass == 0) ? 0u : (~0u << (shift + 8));
-        uint32_t cur_prefix = prefix;
-        int rem = remaining;
-        hist[tid] = 0u;
-        __syncthreads();
-
-        for (int b_base = 0; b_base < nb_q; b_base += 256) {
-            int b = b_base + tid;
-            bool match = false;
-            uint32_t key = 0x100u;
-            if (b < nb_q) {
-                uint32_t v = scores[b];
-                if ((v & mask) == cur_prefix) {
-                    match = true;
-                    key = (v >> shift) & 0xFFu;
-                }
-            }
-            uint32_t peer = __match_any_sync(0xffffffff, key);
-            if (match && lane == (__ffs(peer) - 1)) {
-                atomicAdd(&hist[key], static_cast<uint32_t>(__popc(peer)));
-            }
-        }
-        __syncthreads();
-
-        // Parallel 256-thread descending prefix scan over hist[255..0].
-        int my_cnt = static_cast<int>(hist[255 - tid]);
-        int w_incl = my_cnt;
-        #pragma unroll
-        for (int off = 1; off < 32; off <<= 1) {
-            int up = __shfl_up_sync(0xffffffff, w_incl, off);
-            if (lane >= off) w_incl += up;
-        }
-        if (lane == 31) warp_cnts[wid] = w_incl;
-        __syncthreads();
-        if (wid == 0) {
-            int c = (lane < 8) ? warp_cnts[lane] : 0;
-            int pref = c;
-            #pragma unroll
-            for (int off = 1; off < 8; off <<= 1) {
-                int up = __shfl_up_sync(0xffffffff, pref, off);
-                if (lane >= off) pref += up;
-            }
-            if (lane < 8) warp_offs[lane] = pref - c;
-        }
-        __syncthreads();
-        int incl = w_incl + warp_offs[wid];
-        int excl = incl - my_cnt;
-        if (excl < rem && incl >= rem) {
-            prefix = cur_prefix | (static_cast<uint32_t>(255 - tid) << shift);
-            remaining = rem - excl;
-        }
-        __syncthreads();
-    }
-
-    uint32_t thresh = prefix;
-    int32_t* dst = sel_blocks + static_cast<size_t>(t) * block_topk;
-    __shared__ int total_written;
-
-    if (tid == 0) total_written = 0;
-    __syncthreads();
-
-    auto collect_pass = [&](auto pred) {
-        for (int b_base = 0; b_base < nb_q; b_base += 256) {
-            int b = b_base + tid;
-            bool take = (b < nb_q) && pred(scores[b]);
-            uint32_t ballot = __ballot_sync(0xffffffff, take);
-            int w_cnt = __popc(ballot);
-            int l_off = __popc(ballot & ((1u << lane) - 1u));
-            if (lane == 0) warp_cnts[wid] = w_cnt;
-            __syncthreads();
-            if (wid == 0) {
-                int c = (lane < 8) ? warp_cnts[lane] : 0;
-                int pref = c;
-                #pragma unroll
-                for (int off = 1; off < 8; off <<= 1) {
-                    int up = __shfl_up_sync(0xffffffff, pref, off);
-                    if (lane >= off) pref += up;
-                }
-                if (lane < 8) warp_offs[lane] = pref - c;
-            }
-            __syncthreads();
-            int base_w = total_written;
-            if (take) {
-                int pos = base_w + warp_offs[wid] + l_off;
-                if (pos < block_topk) dst[pos] = b;
-            }
-            __syncthreads();
-            if (tid == 0) {
-                total_written = min(block_topk, base_w + warp_offs[7] + warp_cnts[7]);
-            }
-            __syncthreads();
-            if (total_written >= block_topk) break;
-        }
-    };
-
-    collect_pass([&](uint32_t v) { return v > thresh; });
-    if (total_written < block_topk) {
-        collect_pass([&](uint32_t v) { return v == thresh; });
-    }
-    if (tid == 0) sel_counts[t] = total_written;
 }
 
 using qwen4_kv::Partial256;
@@ -3171,7 +3026,7 @@ struct Engine {
     int qsa_sparse_threshold = 0;
     uint32_t qsa_effective_cap = 0;
     int qsa_hist_len = 0;
-    static constexpr int QSA_CHUNK_TOKENS = 64;
+    static constexpr int QSA_CHUNK_TOKENS = 256;
     std::vector<DeviceBuf> qsa_raw_k_hist;     // [num_full_layers] each [pool_capacity, qsa_hist_len, idx_dk] fp16
     std::vector<DeviceBuf> qsa_pooled_k_cache; // [num_full_layers] each [num_kv_blocks * (block_size/cr), idx_dk] fp16
     DeviceBuf qsa_pos_cache;                   // [num_kv_blocks * (block_size / cr)] QsaRopePos (only when vision enabled)
@@ -3303,7 +3158,7 @@ struct Engine {
         int32_t* qsa_sel_counts = nullptr; // [T] (reuses qg/k/v)
         fp16* qsa_qk = nullptr;        // [T_pad, (idx_h + 1) * idx_dk] (dead before attention)
         fp16* qsa_q = nullptr;         // [T_pad, idx_h * idx_dk] (dead before attention)
-        uint32_t* qsa_score = nullptr; // [QSA_CHUNK_TOKENS, max_pools] (dead before attention)
+        uint32_t* qsa_score = nullptr; // [min(T, QSA_CHUNK_TOKENS), max_pools]
         fp16* attn_out = nullptr;      // [T_pad, Q_DIM] (reuses qsa_qk/qsa_q/qsa_score)
         size_t bytes = 0;
     };
@@ -3334,7 +3189,7 @@ struct Engine {
             const size_t max_pools = std::max<size_t>(1, qsa_effective_cap / cfg.indexer_compress_ratio);
             v.qsa_qk = a_qsa.alloc<fp16>(T_pad * (idx_h + 1) * idx_dk);
             v.qsa_q = a_qsa.alloc<fp16>(T_pad * idx_h * idx_dk);
-            v.qsa_score = a_qsa.alloc<uint32_t>(static_cast<size_t>(QSA_CHUNK_TOKENS) * max_pools);
+            v.qsa_score = a_qsa.alloc<uint32_t>(std::min<size_t>(T, QSA_CHUNK_TOKENS) * max_pools);
         }
         ScratchArena a_out = a_attn;
         v.attn_out = a_out.alloc<fp16>(T_pad * Q_DIM);
@@ -4417,15 +4272,16 @@ struct Engine {
                 for (int t0 = 0; t0 < T; t0 += QSA_CHUNK_TOKENS) {
                     int ct = std::min(QSA_CHUNK_TOKENS, T - t0);
                     if (idx_dk == 128 && idx_h == 4) {
-                        int score_splits = (ct == 1) ? 32 : std::max(1, (128 + ct - 1) / ct);
-                        qsa_score_pools_d128_h4_kernel<<<dim3(score_splits, ct), 256, 0, st.stream>>>(
+                        // Keep the scoring grid populated without splitting a row into tiny slices.
+                        const int splits = std::min({512, (4096 + ct - 1) / ct, (max_pools + 31) / 32});
+                        qsa_score_pools_d128_h4_kernel<<<dim3(splits, ct), 128, 0, st.stream>>>(
                             fa.qsa_q, layer_qsa_pooled_k,
                             meta.starts, meta.contexts, meta.tables,
                             fa.qsa_score, t0, num_seqs, max_blocks_stride,
                             max_pools, static_cast<int>(st.block_size), cr, qsa_block_topk);
                         check_cuda(cudaGetLastError(), "qsa_score_pools_d128_h4_kernel");
 
-                        qsa_select_topk_kernel<<<ct, 256, 0, st.stream>>>(
+                        qwen4_kv::qsa_select_topk_kernel<<<ct, 256, 0, st.stream>>>(
                             meta.starts, meta.contexts,
                             fa.qsa_score, fa.qsa_sel_blocks,
                             fa.qsa_sel_counts, t0, num_seqs,

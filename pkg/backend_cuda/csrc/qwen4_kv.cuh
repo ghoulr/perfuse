@@ -264,6 +264,163 @@ __global__ void qsa_pool_update_kernel(
     }
 }
 
+// Exact top-block_topk selection over precomputed score_scratch with parallel ordered compaction.
+// Grid: chunk_T, Block: 256.
+__global__ void qsa_select_topk_kernel(
+    const uint32_t* __restrict__ query_starts,
+    const uint32_t* __restrict__ context_lens,
+    const uint32_t* __restrict__ score_scratch, // [chunk_T, max_pools]
+    int32_t* __restrict__ sel_blocks,           // [T, block_topk]
+    int32_t* __restrict__ sel_counts,           // [T] (-1 = dense fallback)
+    int t_offset, int num_seqs, int max_pools, int cr, int block_topk
+) {
+    int lt = blockIdx.x;
+    int t = t_offset + lt;
+    int tid = threadIdx.x;
+
+    int s = 0;
+    while (s + 1 < num_seqs && static_cast<int>(query_starts[s + 1]) <= t) ++s;
+    int q_end = static_cast<int>(query_starts[s + 1]);
+    int ctx_len = static_cast<int>(context_lens[s]);
+    int attend_len = ctx_len - (q_end - 1 - t);
+    int nb_q = attend_len / cr;
+
+    if (nb_q <= block_topk) {
+        if (tid == 0) sel_counts[t] = -1;
+        return;
+    }
+
+    const uint32_t* scores = score_scratch + static_cast<size_t>(lt) * max_pools;
+
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t prefix;
+    __shared__ int remaining;
+    __shared__ int warp_cnts[8];
+    __shared__ int warp_offs[8];
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    if (tid == 0) {
+        prefix = 0u;
+        remaining = block_topk;
+    }
+    __syncthreads();
+
+    constexpr int batch = 8;
+    for (int pass = 0; pass < 4; ++pass) {
+        int shift = 24 - pass * 8;
+        uint32_t mask = (pass == 0) ? 0u : (~0u << (shift + 8));
+        uint32_t cur_prefix = prefix;
+        int rem = remaining;
+        hist[tid] = 0u;
+        __syncthreads();
+
+        // Only the most significant byte usually has enough collisions to group warp votes.
+        for (int base = 0; base < nb_q; base += batch * 256) {
+            uint32_t values[batch];
+            #pragma unroll
+            for (int i = 0; i < batch; ++i) {
+                const int b = base + i * 256 + tid;
+                values[i] = b < nb_q ? scores[b] : 0u;
+            }
+            #pragma unroll
+            for (int i = 0; i < batch; ++i) {
+                const uint32_t v = values[i];
+                const bool match = base + i * 256 + tid < nb_q && (v & mask) == cur_prefix;
+                const uint32_t key = (v >> shift) & 255u;
+                if (pass == 0) {
+                    const uint32_t peers = __match_any_sync(0xffffffff, match ? key : 256u);
+                    if (match && lane == __ffs(peers) - 1) atomicAdd(&hist[key], uint32_t(__popc(peers)));
+                } else if (match) {
+                    atomicAdd(&hist[key], 1u);
+                }
+            }
+        }
+        __syncthreads();
+
+        // Parallel 256-thread descending prefix scan over hist[255..0].
+        int my_cnt = static_cast<int>(hist[255 - tid]);
+        int w_incl = my_cnt;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            int up = __shfl_up_sync(0xffffffff, w_incl, off);
+            if (lane >= off) w_incl += up;
+        }
+        if (lane == 31) warp_cnts[wid] = w_incl;
+        __syncthreads();
+        if (wid == 0) {
+            int c = (lane < 8) ? warp_cnts[lane] : 0;
+            int pref = c;
+            #pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                int up = __shfl_up_sync(0xffffffff, pref, off);
+                if (lane >= off) pref += up;
+            }
+            if (lane < 8) warp_offs[lane] = pref - c;
+        }
+        __syncthreads();
+        int incl = w_incl + warp_offs[wid];
+        int excl = incl - my_cnt;
+        if (excl < rem && incl >= rem) {
+            prefix = cur_prefix | (static_cast<uint32_t>(255 - tid) << shift);
+            remaining = rem - excl;
+        }
+        __syncthreads();
+    }
+
+    uint32_t thresh = prefix;
+    int32_t* dst = sel_blocks + static_cast<size_t>(t) * block_topk;
+    // Each warp owns a contiguous slice. Order first by score class, then pool ID.
+    const uint32_t n = nb_q;
+    const uint32_t tiles = (n + 31u) / 32;
+    const uint32_t first = ((tiles * wid) / 8) * 32;
+    const uint32_t end = min(n, ((tiles * (wid + 1)) / 8) * 32);
+    int higher = 0, equal = 0;
+    auto scan = [&](bool write) {
+        const uint32_t lower_lanes = (1u << lane) - 1u;
+        for (uint32_t base = first; base < end; base += 32 * batch) {
+            uint32_t values[batch];
+            #pragma unroll
+            for (int i = 0; i < batch; ++i) {
+                const uint32_t b = base + i * 32 + lane;
+                values[i] = b < end ? scores[b] : 0u;
+            }
+            #pragma unroll
+            for (int i = 0; i < batch; ++i) {
+                const uint32_t b = base + i * 32 + lane;
+                const bool above = b < end && values[i] > thresh;
+                const bool tied = b < end && values[i] == thresh;
+                const uint32_t gt = __ballot_sync(0xffffffff, above);
+                const uint32_t eq = __ballot_sync(0xffffffff, tied);
+                if (write && above) dst[higher + __popc(gt & lower_lanes)] = b;
+                if (write && tied) {
+                    const int rank = equal + __popc(eq & lower_lanes);
+                    if (rank < block_topk) dst[rank] = b;
+                }
+                higher += __popc(gt);
+                equal += __popc(eq);
+            }
+        }
+    };
+    scan(false);
+    if (lane == 0) {
+        warp_cnts[wid] = higher;
+        warp_offs[wid] = equal;
+    }
+    __syncthreads();
+    // The final radix pass leaves the number of threshold ties still needed.
+    higher = 0;
+    equal = block_topk - remaining;
+    #pragma unroll
+    for (int w = 0; w < 7; ++w) {
+        if (w < wid) {
+            higher += warp_cnts[w];
+            equal += warp_offs[w];
+        }
+    }
+    scan(true);
+    if (tid == 0) sel_counts[t] = block_topk;
+}
+
 // Qwen4 QK-Norm (+1) + Partial RoPE + Group-32 INT4 Paged KV Scatter (head_dim == 256).
 // Grid: (T, NH + NKV), Block: 256 (8 warps, 1 warp per 32-dim quantization group).
 __global__ void qk_norm_rope_cache_int4_kernel(

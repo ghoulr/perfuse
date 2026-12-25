@@ -21,6 +21,7 @@ Build and run from repository root:
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -776,6 +777,52 @@ void test_cancel_and_reuse() {
         require(__half2float(v) < -5.0f, "stale Sequence A value leaked after cancel/reuse");
     }
     std::printf("[PASS] Test 3: Cancel and physical page reuse (max_err=%.5f, rel_rms=%.6f)\n", max_err, rel);
+}
+
+// The attention gather visits all scores above the cutoff in pool order,
+// then the lowest pool IDs tied at the cutoff. Check the exact order, not just the set.
+void test_qsa_selection() {
+    constexpr int offset = 3, rows = 9, stride = 65553, k = 512, cr = 4;
+    const std::vector<uint32_t> starts{0, 5, 7, 9, 12};
+    const std::vector<uint32_t> contexts{(k + 1) * cr, 2133 * cr, 8192 * cr, stride * cr};
+    std::vector<uint32_t> scores(rows * stride);
+    std::mt19937 rng(4819);
+    for (int r = 0; r < rows; ++r) {
+        for (int p = 0; p < stride; ++p) {
+            uint32_t score = 0;
+            if (r % 4 == 1) score = rng() % 4;
+            if (r % 4 == 2) score = rng() >> 1;
+            if (r % 4 == 3) score = 0x40000000u + (p & 1);
+            scores[r * stride + p] = score;
+        }
+    }
+    DevBuf qs, ctx, src, dst, cnt;
+    qs.upload(starts);
+    ctx.upload(contexts);
+    src.upload(scores);
+    dst.upload(std::vector<int32_t>((offset + rows) * k, -1));
+    cnt.upload(std::vector<int32_t>(offset + rows, -2));
+    qwen4_kv::qsa_select_topk_kernel<<<rows, 256>>>(
+        qs.as<uint32_t>(), ctx.as<uint32_t>(), src.as<uint32_t>(), dst.as<int32_t>(),
+        cnt.as<int32_t>(), offset, contexts.size(), stride, cr, k);
+    check_cuda(cudaGetLastError(), "launch QSA selection");
+    auto ids = dst.download<int32_t>((offset + rows) * k);
+    auto counts = cnt.download<int32_t>(offset + rows);
+    for (int t = 0; t < rows + offset; ++t) {
+        int s = std::upper_bound(starts.begin(), starts.end(), t) - starts.begin() - 1;
+        int n = (contexts[s] - (starts[s + 1] - 1 - t)) / cr;
+        require(counts[t] == (t < offset ? -2 : n <= k ? -1 : k), "QSA count");
+        if (t < offset || n <= k) continue;
+        auto first = scores.begin() + (t - offset) * stride;
+        std::vector<uint32_t> ranked(first, first + n);
+        std::nth_element(ranked.begin(), ranked.begin() + k - 1, ranked.end(), std::greater<uint32_t>());
+        const auto cutoff = ranked[k - 1];
+        std::vector<int32_t> expected;
+        for (int i = 0; i < n; ++i) if (first[i] > cutoff) expected.push_back(i);
+        for (int i = 0; i < n && expected.size() < k; ++i) if (first[i] == cutoff) expected.push_back(i);
+        require(std::equal(expected.begin(), expected.end(), ids.begin() + t * k), "QSA ordered selection");
+    }
+    std::printf("[PASS] QSA ordered top-k with mixed contexts, ties and offset\n");
 }
 
 // The first visual position of a pool may arrive before the remaining keys.
@@ -1593,6 +1640,7 @@ int main() {
         test_quantize_write_accuracy(true);
         test_attention_matrix();
         test_cancel_and_reuse();
+        test_qsa_selection();
         test_qsa_history();
 #if CUDART_VERSION >= 12080
         test_ngram_lookup(24, 32768);
