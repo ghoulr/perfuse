@@ -145,6 +145,25 @@ pub fn LoadedModel.from_handle(
     LoadedModel { handle, meta, num_kv_blocks, block_size, mtp_rounds }
 }
 
+priv fn vision_max_offload_net_bytes(v: VisionConfig) -> u64 fails { EngineError } {
+    if v.depth == 0u32 || v.hidden_size == 0u32 || v.intermediate_size == 0u32 {
+        fail EngineError.InvalidConfig { msg: "invalid vision dimensions for --offload-mib" }
+    }
+    let vh = v.hidden_size.to_u64()
+    let vi = v.intermediate_size.to_u64()
+    try {
+        let vh_sq = vh.checked_mul(vh)?
+        let qkv = vh_sq.checked_mul(6u64)?
+        let proj = vh_sq.checked_mul(2u64)?
+        let fc = vi.checked_mul(vh)?.checked_mul(2u64)?
+        let block = qkv.checked_add(proj)?.checked_add(fc.checked_mul(2u64)?)?
+        let gross = v.depth.to_u64().checked_mul(block)?
+        gross - std.num.max(qkv, fc)
+    } catch {
+        std.Overflow => fail EngineError.InvalidConfig { msg: "vision offload byte size overflow" }
+    }
+}
+
 pub fn LoadedModel.from_dir(
     model_dir: str,
     max_seq_len: u32,
@@ -176,10 +195,15 @@ pub fn LoadedModel.from_dir(
         }
         meta.offload_mib = offload_mib
         let embed_bytes = meta.config.vocab_size.to_u64() * meta.config.hidden_size.to_u64() * 2u64
-        if offload_mib.to_u64() * 1048576u64 > embed_bytes {
-            meta.offload_expert_bytes = scan_qwen4_expert_trellis_bytes(
-                model_dir, meta.config.num_hidden_layers, q4.num_experts
+        let budget_bytes = offload_mib.to_u64() * 1048576u64
+        if budget_bytes > embed_bytes {
+            let vision_net = if meta.vision is .Some(v) { vision_max_offload_net_bytes(v)? } else { 0u64 }
+            let need_order = budget_bytes - embed_bytes > vision_net
+            let plan = scan_qwen4_offload_plan(
+                model_dir, meta.config.num_hidden_layers, q4.num_experts, meta.config.hidden_size, need_order
             )?
+            meta.offload_expert_bytes = plan.expert_bytes
+            meta.offload_expert_order = plan.expert_order
         }
     }
     merge_generation_config(gen_config_path, mut meta)?
@@ -189,6 +213,7 @@ pub fn LoadedModel.from_dir(
         fail EngineError.InvalidConfig { msg: "--vision requires a CUDA backend built with nvJPEG" }
     }
     meta.offload_expert_bytes = []
+    meta.offload_expert_order = []
 
     let mtp_rounds = false
     if draft_model == "mtp" {

@@ -524,8 +524,182 @@ test "offload_mib rejects non-Qwen4 or non-EXL3 checkpoints and scans expert tre
         data.push_str(hdr)
         for _ in 0u64..10u64 { data.push_u32_le(0u32) }
         std.sys.Fs.write(dir.join("model.safetensors")?, std.bytes.Bytes.into_vec(move data))?
-        let sizes = scan_qwen4_expert_trellis_bytes(dir.path(), 1u32, 2u32)?
-        assert sizes.len() == 2u64 && sizes[0] == 12u64 && sizes[1] == 24u64
+        let plan_no_order = scan_qwen4_offload_plan(dir.path(), 1u32, 2u32, 2u32, false)?
+        assert plan_no_order.expert_bytes.len() == 2u64
+        assert plan_no_order.expert_bytes[0] == 12u64 && plan_no_order.expert_bytes[1] == 24u64
+        assert plan_no_order.expert_order.is_empty()
+        // Requesting router order when no router gate tensor exists must fail with missing gate error.
+        match try scan_qwen4_offload_plan(dir.path(), 1u32, 2u32, 2u32, true) {
+            .Err(EngineError.InvalidWeights { msg }) => assert msg.contains("missing router gate")
+            _ => assert false
+        }
+    }
+}
+
+priv fn write_raw_safetensors(path: str, hdr_str: str, payload: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(hdr_str.len())
+    b.push_str(hdr_str)
+    b.push_bytes(payload)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+test "scan_qwen4_offload_plan ranks experts by router L1 across shards, prefixes and float dtypes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // 3 layers x 3 experts, hidden_size=2 across 2 shards in non-standard order:
+        // - layer 0 gate (F16, prefixed) in shard2; layer 0 experts in shard1
+        // - layer 1 gate (BF16, unprefixed) in shard1; layer 1 experts split across shards
+        // - layer 2 gate (F32, prefixed) in shard2; MTP gate in shard1 must be ignored
+        let s1_hdr = r#"{"model.layers.1.mlp.gate.weight":{"dtype":"BF16","shape":[3,2],"data_offsets":[0,12]},"mtp.layers.0.mlp.gate.weight":{"dtype":"F16","shape":[3,2],"data_offsets":[12,24]},"model.language_model.layers.0.mlp.experts.0.gate_proj.trellis":{"dtype":"I16","shape":[2],"data_offsets":[24,28]},"model.language_model.layers.0.mlp.experts.0.up_proj.trellis":{"dtype":"I16","shape":[2],"data_offsets":[28,32]},"model.language_model.layers.0.mlp.experts.0.down_proj.trellis":{"dtype":"I16","shape":[2],"data_offsets":[32,36]},"model.language_model.layers.0.mlp.experts.1.gate_proj.trellis":{"dtype":"I16","shape":[3],"data_offsets":[36,42]},"model.language_model.layers.0.mlp.experts.1.up_proj.trellis":{"dtype":"I16","shape":[3],"data_offsets":[42,48]},"model.language_model.layers.0.mlp.experts.1.down_proj.trellis":{"dtype":"I16","shape":[3],"data_offsets":[48,54]},"model.language_model.layers.0.mlp.experts.2.gate_proj.trellis":{"dtype":"I16","shape":[1],"data_offsets":[54,56]},"model.language_model.layers.0.mlp.experts.2.up_proj.trellis":{"dtype":"I16","shape":[1],"data_offsets":[56,58]},"model.language_model.layers.0.mlp.experts.2.down_proj.trellis":{"dtype":"I16","shape":[1],"data_offsets":[58,60]},"model.layers.1.mlp.experts.0.gate_proj.trellis":{"dtype":"I16","shape":[1],"data_offsets":[60,62]},"model.layers.1.mlp.experts.0.up_proj.trellis":{"dtype":"I16","shape":[1],"data_offsets":[62,64]},"model.layers.1.mlp.experts.0.down_proj.trellis":{"dtype":"I16","shape":[1],"data_offsets":[64,66]}}"#
+        let s1 = std.bytes.Bytes.new()
+        s1.push_u64_le(s1_hdr.len())
+        s1.push_str(s1_hdr)
+        // Layer 1 BF16 rows:
+        //   e0: [-1.0, 2.0] -> L1 = 3.0
+        //   e1: [-0.5, -0.5] -> L1 = 1.0  (tie with e2 -> higher expert index 2 first)
+        //   e2: [0.25, -0.75] -> L1 = 1.0
+        for v in [-1.0f32, 2.0f32, -0.5f32, -0.5f32, 0.25f32, -0.75f32] {
+            s1.push_u16_le((std.f32.to_bits(v) >> 16u32).to_u16())
+        }
+        // MTP gate payload (non-finite NaN bits would fail if mistakenly parsed)
+        for _ in 0u64..6u64 { s1.push_u16_le(0x7E00u16) }
+        for _ in 0u64..42u64 { s1.push_byte(0u8) }
+        std.sys.Fs.write(dir.join("shard1.safetensors")?, std.bytes.Bytes.into_vec(move s1))?
+
+        let s2_hdr = r#"{"model.language_model.layers.2.mlp.gate.weight":{"dtype":"F32","shape":[3,2],"data_offsets":[0,24]},"model.language_model.layers.0.mlp.gate.weight":{"dtype":"F16","shape":[3,2],"data_offsets":[24,36]},"model.layers.1.mlp.experts.1.gate_proj.trellis":{"dtype":"I16","shape":[1],"data_offsets":[36,38]},"model.layers.1.mlp.experts.1.up_proj.trellis":{"dtype":"I16","shape":[1],"data_offsets":[38,40]},"model.layers.1.mlp.experts.1.down_proj.trellis":{"dtype":"I16","shape":[1],"data_offsets":[40,42]},"model.layers.1.mlp.experts.2.gate_proj.trellis":{"dtype":"I16","shape":[1],"data_offsets":[42,44]},"model.layers.1.mlp.experts.2.up_proj.trellis":{"dtype":"I16","shape":[1],"data_offsets":[44,46]},"model.layers.1.mlp.experts.2.down_proj.trellis":{"dtype":"I16","shape":[1],"data_offsets":[46,48]},"model.language_model.layers.2.mlp.experts.0.gate_proj.trellis":{"dtype":"I16","shape":[1],"data_offsets":[48,50]},"model.language_model.layers.2.mlp.experts.0.up_proj.trellis":{"dtype":"I16","shape":[1],"data_offsets":[50,52]},"model.language_model.layers.2.mlp.experts.0.down_proj.trellis":{"dtype":"I16","shape":[1],"data_offsets":[52,54]},"model.language_model.layers.2.mlp.experts.1.gate_proj.trellis":{"dtype":"I16","shape":[1],"data_offsets":[54,56]},"model.language_model.layers.2.mlp.experts.1.up_proj.trellis":{"dtype":"I16","shape":[1],"data_offsets":[56,58]},"model.language_model.layers.2.mlp.experts.1.down_proj.trellis":{"dtype":"I16","shape":[1],"data_offsets":[58,60]},"model.language_model.layers.2.mlp.experts.2.gate_proj.trellis":{"dtype":"I16","shape":[1],"data_offsets":[60,62]},"model.language_model.layers.2.mlp.experts.2.up_proj.trellis":{"dtype":"I16","shape":[1],"data_offsets":[62,64]},"model.language_model.layers.2.mlp.experts.2.down_proj.trellis":{"dtype":"I16","shape":[1],"data_offsets":[64,66]}}"#
+        let s2 = std.bytes.Bytes.new()
+        s2.push_u64_le(s2_hdr.len())
+        s2.push_str(s2_hdr)
+        // Layer 2 F32 rows: e0 L1=0.3, e1 L1=4.0, e2 L1=1.5 -> order [0, 2, 1]
+        for v in [-0.1f32, 0.2f32, -3.5f32, -0.5f32, 1.5f32, 0.0f32] {
+            s2.push_u32_le(std.f32.to_bits(v))
+        }
+        // Layer 0 F16 rows: e0 L1=5.0, e1 L1=0.5, e2 L1=2.0 -> order [1, 2, 0]
+        for v in [-2.0f32, 3.0f32, -0.25f32, -0.25f32, 1.5f32, -0.5f32] {
+            s2.push_u16_le(std.f16.to_bits(v.to_f16()))
+        }
+        for _ in 0u64..30u64 { s2.push_byte(0u8) }
+        std.sys.Fs.write(dir.join("shard2.safetensors")?, std.bytes.Bytes.into_vec(move s2))?
+
+        std.sys.write_text(dir.join("model.safetensors.index.json")?, r#"{"weight_map":{
+            "model.layers.1.mlp.gate.weight":"shard1.safetensors",
+            "mtp.layers.0.mlp.gate.weight":"shard1.safetensors",
+            "model.language_model.layers.0.mlp.experts.0.gate_proj.trellis":"shard1.safetensors",
+            "model.language_model.layers.0.mlp.experts.0.up_proj.trellis":"shard1.safetensors",
+            "model.language_model.layers.0.mlp.experts.0.down_proj.trellis":"shard1.safetensors",
+            "model.language_model.layers.0.mlp.experts.1.gate_proj.trellis":"shard1.safetensors",
+            "model.language_model.layers.0.mlp.experts.1.up_proj.trellis":"shard1.safetensors",
+            "model.language_model.layers.0.mlp.experts.1.down_proj.trellis":"shard1.safetensors",
+            "model.language_model.layers.0.mlp.experts.2.gate_proj.trellis":"shard1.safetensors",
+            "model.language_model.layers.0.mlp.experts.2.up_proj.trellis":"shard1.safetensors",
+            "model.language_model.layers.0.mlp.experts.2.down_proj.trellis":"shard1.safetensors",
+            "model.layers.1.mlp.experts.0.gate_proj.trellis":"shard1.safetensors",
+            "model.layers.1.mlp.experts.0.up_proj.trellis":"shard1.safetensors",
+            "model.layers.1.mlp.experts.0.down_proj.trellis":"shard1.safetensors",
+            "model.language_model.layers.2.mlp.gate.weight":"shard2.safetensors",
+            "model.language_model.layers.0.mlp.gate.weight":"shard2.safetensors",
+            "model.layers.1.mlp.experts.1.gate_proj.trellis":"shard2.safetensors",
+            "model.layers.1.mlp.experts.1.up_proj.trellis":"shard2.safetensors",
+            "model.layers.1.mlp.experts.1.down_proj.trellis":"shard2.safetensors",
+            "model.layers.1.mlp.experts.2.gate_proj.trellis":"shard2.safetensors",
+            "model.layers.1.mlp.experts.2.up_proj.trellis":"shard2.safetensors",
+            "model.layers.1.mlp.experts.2.down_proj.trellis":"shard2.safetensors",
+            "model.language_model.layers.2.mlp.experts.0.gate_proj.trellis":"shard2.safetensors",
+            "model.language_model.layers.2.mlp.experts.0.up_proj.trellis":"shard2.safetensors",
+            "model.language_model.layers.2.mlp.experts.0.down_proj.trellis":"shard2.safetensors",
+            "model.language_model.layers.2.mlp.experts.1.gate_proj.trellis":"shard2.safetensors",
+            "model.language_model.layers.2.mlp.experts.1.up_proj.trellis":"shard2.safetensors",
+            "model.language_model.layers.2.mlp.experts.1.down_proj.trellis":"shard2.safetensors",
+            "model.language_model.layers.2.mlp.experts.2.gate_proj.trellis":"shard2.safetensors",
+            "model.language_model.layers.2.mlp.experts.2.up_proj.trellis":"shard2.safetensors",
+            "model.language_model.layers.2.mlp.experts.2.down_proj.trellis":"shard2.safetensors"
+        }}"#)?
+
+        let plan = scan_qwen4_offload_plan(dir.path(), 3u32, 3u32, 2u32, true)?
+        assert plan.expert_bytes.len() == 9u64
+        assert plan.expert_bytes[0] == 12u64 && plan.expert_bytes[1] == 18u64 && plan.expert_bytes[2] == 6u64
+        assert plan.expert_order.len() == 9u64
+        // Layer 0: [1, 2, 0]
+        assert plan.expert_order[0] == 1u32 && plan.expert_order[1] == 2u32 && plan.expert_order[2] == 0u32
+        // Layer 1: tie between e1 and e2 breaks by descending expert id -> [2, 1, 0]
+        assert plan.expert_order[3] == 2u32 && plan.expert_order[4] == 1u32 && plan.expert_order[5] == 0u32
+        // Layer 2: [0, 2, 1]
+        assert plan.expert_order[6] == 0u32 && plan.expert_order[7] == 2u32 && plan.expert_order[8] == 1u32
+
+        // Error paths on single-file shards: bad shape, bad dtype, NaN/Inf, duplicate prefixed+unprefixed gate.
+        let err_dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move err_dir)
+        let err_file = err_dir.join("model.safetensors")?
+        // Wrong shape [2, 3] instead of [2, 2]
+        let p12 = std.bytes.Bytes.zeroed(12u64)
+        write_raw_safetensors(err_file, r#"{"model.layers.0.mlp.gate.weight":{"dtype":"F16","shape":[2,3],"data_offsets":[0,12]}}"#, p12.view_of())?
+        match try scan_qwen4_offload_plan(err_dir.path(), 1u32, 2u32, 2u32, true) {
+            .Err(EngineError.InvalidWeights { msg }) => assert msg.contains("unexpected shape for router gate")
+            _ => assert false
+        }
+
+        // Unsupported dtype I16
+        let p8 = std.bytes.Bytes.zeroed(8u64)
+        write_raw_safetensors(err_file, r#"{"model.layers.0.mlp.gate.weight":{"dtype":"I16","shape":[2,2],"data_offsets":[0,8]}}"#, p8.view_of())?
+        match try scan_qwen4_offload_plan(err_dir.path(), 1u32, 2u32, 2u32, true) {
+            .Err(EngineError.InvalidWeights { msg }) => assert msg.contains("unsupported dtype for router gate")
+            _ => assert false
+        }
+
+        // Non-finite F16 Inf (0x7C00)
+        let p_inf = std.bytes.Bytes.new()
+        p_inf.push_u16_le(0x7C00u16)
+        p_inf.push_u16_le(0u16)
+        p_inf.push_u16_le(0u16)
+        p_inf.push_u16_le(0u16)
+        write_raw_safetensors(err_file, r#"{"model.layers.0.mlp.gate.weight":{"dtype":"F16","shape":[2,2],"data_offsets":[0,8]}}"#, p_inf.view_of())?
+        match try scan_qwen4_offload_plan(err_dir.path(), 1u32, 2u32, 2u32, true) {
+            .Err(EngineError.InvalidWeights { msg }) => assert msg.contains("non-finite router gate")
+            _ => assert false
+        }
+
+        // Non-finite BF16 NaN (0x7FC0)
+        let p_bf_nan = std.bytes.Bytes.new()
+        p_bf_nan.push_u16_le(0x7FC0u16)
+        p_bf_nan.push_u16_le(0u16)
+        p_bf_nan.push_u16_le(0u16)
+        p_bf_nan.push_u16_le(0u16)
+        write_raw_safetensors(err_file, r#"{"model.layers.0.mlp.gate.weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}}"#, p_bf_nan.view_of())?
+        match try scan_qwen4_offload_plan(err_dir.path(), 1u32, 2u32, 2u32, true) {
+            .Err(EngineError.InvalidWeights { msg }) => assert msg.contains("non-finite router gate")
+            _ => assert false
+        }
+
+        // Non-finite F32 -Inf (0xFF800000)
+        let p_f32_inf = std.bytes.Bytes.new()
+        p_f32_inf.push_u32_le(0xFF800000u32)
+        p_f32_inf.push_u32_le(0u32)
+        p_f32_inf.push_u32_le(0u32)
+        p_f32_inf.push_u32_le(0u32)
+        write_raw_safetensors(err_file, r#"{"model.layers.0.mlp.gate.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}}"#, p_f32_inf.view_of())?
+        match try scan_qwen4_offload_plan(err_dir.path(), 1u32, 2u32, 2u32, true) {
+            .Err(EngineError.InvalidWeights { msg }) => assert msg.contains("non-finite router gate")
+            _ => assert false
+        }
+
+        // Duplicate gate after prefix normalization
+        let p16 = std.bytes.Bytes.zeroed(16u64)
+        write_raw_safetensors(err_file, r#"{"model.layers.0.mlp.gate.weight":{"dtype":"F16","shape":[2,2],"data_offsets":[0,8]},"model.language_model.layers.0.mlp.gate.weight":{"dtype":"F16","shape":[2,2],"data_offsets":[8,16]}}"#, p16.view_of())?
+        match try scan_qwen4_offload_plan(err_dir.path(), 1u32, 2u32, 2u32, true) {
+            .Err(EngineError.InvalidWeights { msg }) => assert msg.contains("duplicate router gate")
+            _ => assert false
+        }
+
+        // Vision net budget check matches Qwen4-35B vision encoder geometry (27 layers -> ~774.60 MiB net).
+        let vcfg = VisionConfig {
+            depth: 27u32, hidden_size: 1152u32, intermediate_size: 4304u32, num_heads: 16u32,
+            num_position_embeddings: 2304u32, patch_size: 16u32, merge_size: 2u32,
+            image_token_id: 248056u32, deepstack0: 0u32, deepstack1: 0u32, deepstack2: 0u32, deepstack_count: 0u32,
+        }
+        assert vision_max_offload_net_bytes(vcfg)? == 812224512u64
     }
 }
 

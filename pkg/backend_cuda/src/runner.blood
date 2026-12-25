@@ -27,7 +27,12 @@ shareable extern service CudaFfi {
     fn configure_qwen4(handle: u64, config: core.Qwen4Config, model_dir: [u8]) -> i32 = "perfuse_cuda_configure_qwen4"
     fn configure_qwen4_mtp_options(handle: u64, ngram_size: u32, ngram_window: u32, vocab_blocks: u32) -> i32 = "perfuse_cuda_configure_qwen4_mtp_options"
     fn configure_kv_cache_dtype(handle: u64, kv_cache_dtype: u32) -> i32 = "perfuse_cuda_configure_kv_cache_dtype"
-    fn configure_qwen4_offload(handle: u64, offload_mib: u32, expert_bytes: [u64]) -> i32 = "perfuse_cuda_configure_qwen4_offload"
+    fn configure_qwen4_offload(
+        handle: u64,
+        offload_mib: u32,
+        expert_bytes: [u64],
+        expert_order: [u32],
+    ) -> i32 = "perfuse_cuda_configure_qwen4_offload_ordered"
     fn configure_vision(handle: u64, config: core.VisionConfig) -> i32 = "perfuse_cuda_configure_vision"
     fn supports_images(handle: u64) -> i32 = "perfuse_cuda_supports_images"
     fn can_encode_image(handle: u64) -> i32 = "perfuse_cuda_can_encode_image"
@@ -168,7 +173,15 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio } {
             }
         }
         if meta.offload_mib > 0u32 {
-            if CudaFfi.configure_qwen4_offload(handle, meta.offload_mib, meta.offload_expert_bytes.view_of()) != 0i32 {
+            if meta.vision.is_some() && CudaFfi.supports_images(handle) == 0i32 {
+                fail core.EngineError.InvalidConfig { msg: "--vision requires a CUDA backend built with nvJPEG" }
+            }
+            if CudaFfi.configure_qwen4_offload(
+                handle,
+                meta.offload_mib,
+                meta.offload_expert_bytes.view_of(),
+                meta.offload_expert_order.view_of(),
+            ) != 0i32 {
                 fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
             }
         }

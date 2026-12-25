@@ -3889,8 +3889,10 @@ int32_t perfuse_cuda_configure_qwen4(uint64_t handle, const PerfuseCudaQwen4Conf
     }
 }
 
-int32_t perfuse_cuda_configure_qwen4_offload(uint64_t handle, uint32_t offload_mib,
-                                             const uint64_t* expert_bytes_ptr, size_t expert_bytes_len) {
+int32_t perfuse_cuda_configure_qwen4_offload_ordered(
+    uint64_t handle, uint32_t offload_mib,
+    const uint64_t* expert_bytes_ptr, size_t expert_bytes_len,
+    const uint32_t* expert_order_ptr, size_t expert_order_len) {
     clear_error();
     if (!handle) { set_error("invalid model handle"); return -1; }
     try {
@@ -3910,7 +3912,9 @@ int32_t perfuse_cuda_configure_qwen4_offload(uint64_t handle, uint32_t offload_m
 #ifdef PERFUSE_NVJPEG
         if (state->encoder) vision_cfg = &state->encoder->cfg;
 #endif
-        pool->init(state->cfg, state->qwen4->cfg, offload_mib, expert_bytes_ptr, expert_bytes_len, vision_cfg);
+        pool->init(state->cfg, state->qwen4->cfg, offload_mib,
+                   expert_bytes_ptr, expert_bytes_len,
+                   expert_order_ptr, expert_order_len, vision_cfg);
         state->qwen4_offload = std::move(pool);
         return 0;
     } catch (const std::exception& e) {

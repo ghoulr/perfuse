@@ -175,6 +175,7 @@ pub struct ModelMeta {
     pub model_dir: str = ""
     pub offload_mib: u32 = 0u32
     pub offload_expert_bytes: Vec<u64> = []
+    pub offload_expert_order: Vec<u32> = []
     pub config: ModelConfig
     pub eos_token_ids: Vec<u32>
     pub bos_token_id: u32
