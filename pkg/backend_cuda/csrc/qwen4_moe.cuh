@@ -719,10 +719,16 @@ __global__ void moe_grouped_gate_up_mul1_kernel(
     const int ldm_row0 = lane & 15;
     const int ldm_col0 = (lane >> 4) * 8;
 
+    struct alignas(8) Half4 { __half2 lo, hi; };
+    auto pack = [](const float (&v)[4]) {
+        return Half4{__floats2half2_rn(v[0], v[1]), __floats2half2_rn(v[2], v[3])};
+    };
+
     auto run_k_loop = [&] __attribute__((always_inline)) (auto has_m1_tag, auto cs_tag) {
         constexpr bool HAS_M1 = decltype(has_m1_tag)::value;
         constexpr bool DO_CS = decltype(cs_tag)::value;
         constexpr int ACTIVE_ROWS = HAS_M1 ? 32 : 16;
+        constexpr int NROWS_W = ACTIVE_ROWS / TOTAL_WARPS;
         const int k_blocks = H >> 7;
         const uint32_t* tile_ptr = tr + static_cast<size_t>(n_tile_base) * step + moe_grouped_word<Rate>(lane);
 
@@ -731,36 +737,38 @@ __global__ void moe_grouped_gate_up_mul1_kernel(
             else return *p;
         };
 
-        auto xform_stage = [&] __attribute__((always_inline)) (int stage, int kb) {
-            const int k_base = kb * 128;
-            const auto sg = *reinterpret_cast<const exl3::Pack<fp16>*>(suh_g + k_base + lane * 4);
-            const auto su = *reinterpret_cast<const exl3::Pack<fp16>*>(suh_u + k_base + lane * 4);
+        auto load_pack = [&](const fp16* src, int kb) {
+            return *reinterpret_cast<const Half4*>(src + kb * 128 + lane * 4);
+        };
+        auto load_x = [&](int tok, int kb) {
+            return tok >= 0 ? load_pack(x + static_cast<size_t>(tok) * H, kb) : Half4{};
+        };
+        auto xform_one = [&] __attribute__((always_inline)) (int stage, int i, int tok, Half4 xp, Half4 sg, Half4 su) {
+            const int r = wid + i * TOTAL_WARPS;
+            auto* gout = reinterpret_cast<Half4*>(&smem.a[stage][0][r][lane * 4]);
+            auto* uout = reinterpret_cast<Half4*>(&smem.a[stage][1][r][lane * 4]);
+            if (tok >= 0) {
+                float2 g0 = __half22float2(__hmul2(xp.lo, sg.lo));
+                float2 g1 = __half22float2(__hmul2(xp.hi, sg.hi));
+                float2 u0 = __half22float2(__hmul2(xp.lo, su.lo));
+                float2 u1 = __half22float2(__hmul2(xp.hi, su.hi));
+                float vg[4] = {g0.x, g0.y, g1.x, g1.y};
+                float vu[4] = {u0.x, u0.y, u1.x, u1.y};
+                moe_grouped_had128_pair(vg, vu, lane);
+                *gout = pack(vg);
+                *uout = pack(vu);
+            } else {
+                *gout = {};
+                *uout = {};
+            }
+        };
+        auto xform_stage = [&] __attribute__((always_inline)) (int kb) {
+            const auto sg = load_pack(suh_g, kb);
+            const auto su = load_pack(suh_u, kb);
             #pragma unroll
-            for (int r = wid; r < ACTIVE_ROWS; r += TOTAL_WARPS) {
-                if (r < row_count) {
-                    const int tok = s_tok[r];
-                    const auto xp = *reinterpret_cast<const exl3::Pack<fp16>*>(
-                        x + static_cast<size_t>(tok) * H + k_base + lane * 4);
-                    float vg[4], vu[4];
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        vg[j] = __half2float(__hmul(xp.v[j], sg.v[j]));
-                        vu[j] = __half2float(__hmul(xp.v[j], su.v[j]));
-                    }
-                    moe_grouped_had128_pair(vg, vu, lane);
-                    exl3::Pack<fp16> og, ou;
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        og.v[j] = __float2half(vg[j]);
-                        ou.v[j] = __float2half(vu[j]);
-                    }
-                    *reinterpret_cast<exl3::Pack<fp16>*>(&smem.a[stage][0][r][lane * 4]) = og;
-                    *reinterpret_cast<exl3::Pack<fp16>*>(&smem.a[stage][1][r][lane * 4]) = ou;
-                } else {
-                    exl3::Pack<fp16> zp = {};
-                    *reinterpret_cast<exl3::Pack<fp16>*>(&smem.a[stage][0][r][lane * 4]) = zp;
-                    *reinterpret_cast<exl3::Pack<fp16>*>(&smem.a[stage][1][r][lane * 4]) = zp;
-                }
+            for (int i = 0; i < NROWS_W; ++i) {
+                const int tok = s_tok[wid + i * TOTAL_WARPS];
+                xform_one(0, i, tok, load_x(tok, kb), sg, su);
             }
         };
 
@@ -768,47 +776,70 @@ __global__ void moe_grouped_gate_up_mul1_kernel(
         #pragma unroll
         for (int n = 0; n < NT; ++n) w[n] = load_w(tile_ptr + n * step);
 
-        if constexpr (DblBuf) {
-            xform_stage(0, 0);
-            __syncthreads();
-        }
-
-        #pragma unroll 1
-        for (int kb = 0; kb < k_blocks; ++kb) {
-            const int cur = DblBuf ? (kb & 1) : 0;
-            if constexpr (!DblBuf) {
-                xform_stage(0, kb);
-                __syncthreads();
+        auto mma_ks = [&] __attribute__((always_inline)) (int stage, int ks, bool has_next) {
+            uint32_t f0[4], f1[4];
+            moe_grouped_ldmatrix_x4(f0, &smem.a[stage][is_up][ldm_row0][ks * 16 + ldm_col0]);
+            if constexpr (HAS_M1) {
+                moe_grouped_ldmatrix_x4(f1, &smem.a[stage][is_up][16 + ldm_row0][ks * 16 + ldm_col0]);
             }
-
+            if (has_next) tile_ptr += k_stride;
             #pragma unroll
-            for (int ks = 0; ks < 8; ++ks) {
-                uint32_t f0[4], f1[4];
-                moe_grouped_ldmatrix_x4(f0, &smem.a[cur][is_up][ldm_row0][ks * 16 + ldm_col0]);
+            for (int n = 0; n < NT; ++n) {
+                uint32_t b[4];
+                moe_grouped_decode_mul1<Rate>(w[n], lane, b);
+                if (has_next) w[n] = load_w(tile_ptr + n * step);
+                mma_m16n8k16<fp16>(sum[0][n][0], f0, b[0], b[1]);
+                mma_m16n8k16<fp16>(sum[0][n][1], f0, b[2], b[3]);
                 if constexpr (HAS_M1) {
-                    moe_grouped_ldmatrix_x4(f1, &smem.a[cur][is_up][16 + ldm_row0][ks * 16 + ldm_col0]);
+                    mma_m16n8k16<fp16>(sum[1][n][0], f1, b[0], b[1]);
+                    mma_m16n8k16<fp16>(sum[1][n][1], f1, b[2], b[3]);
+                }
+            }
+        };
+
+        if constexpr (DblBuf) {
+            int my_tok[NROWS_W];
+            #pragma unroll
+            for (int i = 0; i < NROWS_W; ++i) my_tok[i] = s_tok[wid + i * TOTAL_WARPS];
+            xform_stage(0);
+            __syncthreads();
+            #pragma unroll 1
+            for (int kb = 0; kb < k_blocks; ++kb) {
+                const int cur = kb & 1;
+                const bool more = kb + 1 < k_blocks;
+                Half4 sg = {}, su = {}, xp = {};
+                if (more) {
+                    sg = load_pack(suh_g, kb + 1);
+                    su = load_pack(suh_u, kb + 1);
+                    xp = load_x(my_tok[0], kb + 1);
                 }
 
-                const bool has_next = (ks < 7) || (kb + 1 < k_blocks);
-                if (has_next) tile_ptr += k_stride;
+                // Spread the next block's row gathers and transforms across this block's MMA steps.
+                constexpr int steps = 8 / NROWS_W;
                 #pragma unroll
-                for (int n = 0; n < NT; ++n) {
-                    uint32_t b[4];
-                    moe_grouped_decode_mul1<Rate>(w[n], lane, b);
-                    if (has_next) w[n] = load_w(tile_ptr + n * step);
-                    mma_m16n8k16<fp16>(sum[0][n][0], f0, b[0], b[1]);
-                    mma_m16n8k16<fp16>(sum[0][n][1], f0, b[2], b[3]);
-                    if constexpr (HAS_M1) {
-                        mma_m16n8k16<fp16>(sum[1][n][0], f1, b[0], b[1]);
-                        mma_m16n8k16<fp16>(sum[1][n][1], f1, b[2], b[3]);
+                for (int i = 0; i < NROWS_W; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < steps; ++j) {
+                        const int ks = i * steps + j;
+                        mma_ks(cur, ks, ks < 7 || more);
+                    }
+                    if (more) {
+                        const auto row = xp;
+                        if (i + 1 < NROWS_W) xp = load_x(my_tok[i + 1], kb + 1);
+                        xform_one(cur ^ 1, i, my_tok[i], row, sg, su);
                     }
                 }
-            }
-
-            if constexpr (DblBuf) {
-                if (kb + 1 < k_blocks) xform_stage(cur ^ 1, kb + 1);
                 __syncthreads();
-            } else {
+            }
+        } else {
+            #pragma unroll 1
+            for (int kb = 0; kb < k_blocks; ++kb) {
+                xform_stage(kb);
+                __syncthreads();
+                #pragma unroll
+                for (int ks = 0; ks < 8; ++ks) {
+                    mma_ks(0, ks, (ks < 7) || (kb + 1 < k_blocks));
+                }
                 __syncthreads();
             }
         }
@@ -878,12 +909,9 @@ __global__ void moe_grouped_gate_up_mul1_kernel(
                 }
                 exl3::had128(vd, lane);
 
-                exl3::Pack<fp16> out_p;
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) out_p.v[i] = __float2half(vd[i]);
                 const int pos = rs + mh * 16 + r;
-                *reinterpret_cast<exl3::Pack<fp16>*>(
-                    x_rot_down + static_cast<size_t>(pos) * I + out_col) = out_p;
+                *reinterpret_cast<Half4*>(
+                    x_rot_down + static_cast<size_t>(pos) * I + out_col) = pack(vd);
             }
         }
     }
@@ -1150,7 +1178,7 @@ inline void launch_moe_grouped_gate_up(
         };
         auto launch = [&](auto rate_tag) {
             constexpr int Rate = decltype(rate_tag)::value;
-            if (I % 256 == 0 && cm > E * (Rate == 6 ? 16 : 5)) {
+            if (I % 256 == 0 && cm > E * (Rate == 6 ? 12 : 5)) {
                 static const bool carveout_set = []() {
                     check_cuda(
                         cudaFuncSetAttribute(
