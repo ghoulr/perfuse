@@ -2964,3 +2964,27 @@ test "admit_waiting seeds penalty state on dense prefix hit with media filter, h
         let _ = collect_events(move ch_cold)
     }
 }
+
+test "VRAM budget ledger accounts for tiered 1M GPU KV + QSA footprint" {
+    // 1M context = 65,536 virtual blocks; tiered GPU hot KV (4096 blocks) + GPU QSA (65,536 blocks)
+    // averages ~17,712 B/virt-block on GPU vs ~112,704 B/virt-block on Host Strata L2.
+    let tiered_info = core.StatePoolInfo {
+        kv_page_bytes_gpu: 17712u64,
+        kv_page_bytes_host: 112704u64,
+        checkpoint_bytes: 64u64 * 1048576u64,
+        host_kv_capacity_pages: 65536u32,
+        host_kv_allocated_pages: 0u32,
+        gpu_checkpoints_used: 0u32,
+        host_checkpoints_used: 0u32,
+    }
+    let tiered_gpu_bytes = compute_kv_l1_vram_bytes(tiered_info, 65536u32)
+    let non_tiered_256k_info = core.StatePoolInfo {
+        kv_page_bytes_gpu: 112704u64,
+        kv_page_bytes_host: 112704u64,
+        checkpoint_bytes: 64u64 * 1048576u64,
+    }
+    let non_tiered_256k_bytes = compute_kv_l1_vram_bytes(non_tiered_256k_info, 16384u32)
+    // Tiered 1M GPU footprint (~1,107 MiB) must be strictly smaller than all-GPU 256K (~1,761 MiB)!
+    assert tiered_gpu_bytes == 17712u64 * 65536u64
+    assert tiered_gpu_bytes < non_tiered_256k_bytes
+}

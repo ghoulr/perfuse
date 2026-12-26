@@ -241,19 +241,26 @@ __device__ __forceinline__ void mma_sparse_bk64(
 
 // Gather 16 pools per iteration. Each thread reads the same token offset
 // across eight FP16 rows or two compressed rows, with a checked tail.
-template <int Rows>
+template <int Rows, bool Tiered = false>
 __device__ __forceinline__ void sparse_union_slots(
     int32_t (&slots)[Rows], const uint32_t* pools, const int32_t* blocks,
-    int iter, int total, int window, int row, int block_size, int stride
+    int iter, int total, int window, int row, int block_size, int stride,
+    const int32_t* virt_to_gpu = nullptr, uint32_t* out_gpu_mask = nullptr
 ) {
     static_assert(Rows == 2 || Rows == 8);
+    uint32_t gmask = 0u;
     const int start = iter * 16 + (row >> 2);
     const bool full = (iter + 1) * 16 <= total;
     if (full && block_size == 16) {
         #pragma unroll
         for (int s = 0; s < Rows; ++s) {
             const int pool = window + static_cast<int>(pools[start + s * (16 / Rows)] >> 4);
-            slots[s] = blocks[pool >> 2] * stride + ((pool & 3) << 2) + (row & 3);
+            int blk = blocks[pool >> 2];
+            if constexpr (Tiered) {
+                const int32_t g = virt_to_gpu[blk];
+                if (g >= 0) { blk = g; gmask |= (1u << s); }
+            }
+            slots[s] = blk * stride + ((pool & 3) << 2) + (row & 3);
         }
     } else {
         #pragma unroll
@@ -264,8 +271,16 @@ __device__ __forceinline__ void sparse_union_slots(
             const int pos = (window + static_cast<int>(pools[idx] >> 4)) * 4 + (row & 3);
             const int page = block_size == 16 ? pos >> 4 : pos / block_size;
             const int off = block_size == 16 ? pos & 15 : pos % block_size;
-            slots[s] = blocks[page] * stride + off;
+            int blk = blocks[page];
+            if constexpr (Tiered) {
+                const int32_t g = virt_to_gpu[blk];
+                if (g >= 0) { blk = g; gmask |= (1u << s); }
+            }
+            slots[s] = blk * stride + off;
         }
+    }
+    if constexpr (Tiered) {
+        *out_gpu_mask = gmask;
     }
 }
 
@@ -474,12 +489,15 @@ struct Int4HalfPrefetch {
 };
 
 // Issues non-blocking L1/L2-cached global loads for half-D INT4 tiles into registers.
-template <int BK>
+// When Tiered == true, selects GPU hot base vs mapped host base per row using `on_gpu_mask`.
+template <int BK, bool Tiered = false>
 __device__ __forceinline__ Int4HalfPrefetch<BK / 32> prefetch_int4_half128(
     const qwen4_kv::QuantTileD256* cache_head_base,
     const int32_t* row_slots,
     int half_idx,
-    int tid
+    int tid,
+    const qwen4_kv::QuantTileD256* host_head_base = nullptr,
+    uint32_t on_gpu_mask = ~0u
 ) {
     static_assert(BK == 32 || BK == 64);
     constexpr int Steps = BK / 32;
@@ -491,7 +509,11 @@ __device__ __forceinline__ Int4HalfPrefetch<BK / 32> prefetch_int4_half128(
     for (int s = 0; s < Steps; ++s) {
         int32_t slot = row_slots[s];
         if (slot >= 0) {
-            const qwen4_kv::QuantTileD256* tile = cache_head_base + static_cast<size_t>(slot);
+            const qwen4_kv::QuantTileD256* base = cache_head_base;
+            if constexpr (Tiered) {
+                if (((on_gpu_mask >> s) & 1u) == 0u) base = host_head_base;
+            }
+            const qwen4_kv::QuantTileD256* tile = base + static_cast<size_t>(slot);
             const uint4* wp = reinterpret_cast<const uint4*>(tile->packed) + u4_off;
             const uint16_t* sp = reinterpret_cast<const uint16_t*>(tile->scales) + u4_off;
             asm volatile("ld.global.ca.v4.u32 {%0, %1, %2, %3}, [%4];\n"
@@ -507,6 +529,7 @@ __device__ __forceinline__ Int4HalfPrefetch<BK / 32> prefetch_int4_half128(
     }
 #else
     (void)cache_head_base; (void)row_slots; (void)half_idx; (void)tid;
+    (void)host_head_base; (void)on_gpu_mask;
     #pragma unroll
     for (int s = 0; s < Steps; ++s) {
         out.w[s] = make_uint4(0u, 0u, 0u, 0u);
@@ -586,7 +609,7 @@ __device__ __forceinline__ void dequant_store_int4_half128(
 // streaming 64-key tiles in a 32 KiB half-D double-buffered pipeline.
 // When CheckSparse=true, tokens with sel_counts[t] >= 0 are skipped for the sparse kernel.
 // Grid: (num_tiles, num_groups), Block: 128.
-template <bool CheckSparse, bool Int4KV = false>
+template <bool CheckSparse, bool Int4KV = false, bool Tiered = false>
 __global__ __launch_bounds__(128, 3)
 void qwen4_prefill_d256_gqa8_dense_kernel(
     const __half* __restrict__ q_buf,
@@ -598,12 +621,16 @@ void qwen4_prefill_d256_gqa8_dense_kernel(
     const int32_t* __restrict__ sel_counts,
     __half* __restrict__ attn_out,
     int num_seqs, int num_heads, int num_kv_heads,
-    int block_size, int max_blocks_per_seq
+    int block_size, int max_blocks_per_seq,
+    const void* __restrict__ host_k_cache_raw = nullptr,
+    const void* __restrict__ host_v_cache_raw = nullptr,
+    const int32_t* __restrict__ virt_to_gpu = nullptr
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
     (void)q_buf; (void)k_cache_raw; (void)v_cache_raw; (void)query_starts; (void)context_lens;
     (void)block_tables; (void)sel_counts; (void)attn_out; (void)num_seqs;
     (void)num_heads; (void)num_kv_heads; (void)block_size; (void)max_blocks_per_seq;
+    (void)host_k_cache_raw; (void)host_v_cache_raw; (void)virt_to_gpu;
     __trap();
     return;
 #else
@@ -668,27 +695,40 @@ void qwen4_prefill_d256_gqa8_dense_kernel(
             static_cast<size_t>(kv_head) * block_size;
         const auto* v_head = static_cast<const qwen4_kv::QuantTileD256*>(v_cache_raw) +
             static_cast<size_t>(kv_head) * block_size;
+        const auto* hk_head = Tiered
+            ? (static_cast<const qwen4_kv::QuantTileD256*>(host_k_cache_raw) + static_cast<size_t>(kv_head) * block_size)
+            : nullptr;
+        const auto* hv_head = Tiered
+            ? (static_cast<const qwen4_kv::QuantTileD256*>(host_v_cache_raw) + static_cast<size_t>(kv_head) * block_size)
+            : nullptr;
         const int r0 = tid >> 2;
 
-        auto compute_slots_q4 = [&](int iter, int32_t slots[2]) {
+        auto compute_slots_q4 = [&](int iter, int32_t slots[2], uint32_t& gpu_mask) {
             const int iter_base = iter * 64;
+            uint32_t gm = 0u;
             #pragma unroll
             for (int s = 0; s < 2; ++s) {
                 int kv_pos = iter_base + s * 32 + r0;
                 if (kv_pos < limit) {
                     int phys_blk = (block_size == 16) ? seq_blocks[kv_pos >> 4] : seq_blocks[kv_pos / block_size];
                     int blk_off = (block_size == 16) ? (kv_pos & 15) : (kv_pos % block_size);
+                    if constexpr (Tiered) {
+                        const int32_t g = virt_to_gpu[phys_blk];
+                        if (g >= 0) { phys_blk = g; gm |= (1u << s); }
+                    }
                     slots[s] = phys_blk * block_stride_slots + blk_off;
                 } else {
                     slots[s] = -1;
                 }
             }
+            gpu_mask = gm;
         };
 
         int32_t row_slots[2];
+        uint32_t row_gpu_mask = ~0u;
         if (num_iters > 0) {
-            compute_slots_q4(0, row_slots);
-            auto pref = prefetch_int4_half128<64>(k_head, row_slots, 0, tid);
+            compute_slots_q4(0, row_slots, row_gpu_mask);
+            auto pref = prefetch_int4_half128<64, Tiered>(k_head, row_slots, 0, tid, hk_head, row_gpu_mask);
             dequant_store_int4_half128<64>(smem.kv[0], pref, tid);
             __syncthreads();
         }
@@ -698,7 +738,7 @@ void qwen4_prefill_d256_gqa8_dense_kernel(
             const bool unmasked = (iter < full_iters);
             const bool warp_active = my_dense && (iter_base < my_attend_len);
 
-            auto pref = prefetch_int4_half128<64>(k_head, row_slots, 1, tid);
+            auto pref = prefetch_int4_half128<64, Tiered>(k_head, row_slots, 1, tid, hk_head, row_gpu_mask);
             float scores[4][4] = {};
             if (warp_active) {
                 #pragma unroll
@@ -709,7 +749,7 @@ void qwen4_prefill_d256_gqa8_dense_kernel(
             dequant_store_int4_half128<64>(smem.kv[1], pref, tid);
             __syncthreads();
 
-            pref = prefetch_int4_half128<64>(v_head, row_slots, 0, tid);
+            pref = prefetch_int4_half128<64, Tiered>(v_head, row_slots, 0, tid, hv_head, row_gpu_mask);
             uint32_t p_b[4][2];
             if (warp_active) {
                 #pragma unroll
@@ -727,7 +767,7 @@ void qwen4_prefill_d256_gqa8_dense_kernel(
             dequant_store_int4_half128<64>(smem.kv[0], pref, tid);
             __syncthreads();
 
-            pref = prefetch_int4_half128<64>(v_head, row_slots, 1, tid);
+            pref = prefetch_int4_half128<64, Tiered>(v_head, row_slots, 1, tid, hv_head, row_gpu_mask);
             if (warp_active) {
                 #pragma unroll
                 for (int n = 0; n < 4; ++n) {
@@ -738,8 +778,8 @@ void qwen4_prefill_d256_gqa8_dense_kernel(
             __syncthreads();
 
             if (iter + 1 < num_iters) {
-                compute_slots_q4(iter + 1, row_slots);
-                pref = prefetch_int4_half128<64>(k_head, row_slots, 0, tid);
+                compute_slots_q4(iter + 1, row_slots, row_gpu_mask);
+                pref = prefetch_int4_half128<64, Tiered>(k_head, row_slots, 0, tid, hk_head, row_gpu_mask);
             }
             if (warp_active) {
                 #pragma unroll
@@ -998,7 +1038,7 @@ __device__ __forceinline__ void repack_sparse_union_bk64(
 // 4-bit-nibble shared-memory window, deterministically repacks by visibility mask so private
 // and complementary-pair pools execute in full 4-warp parallelism, and streams 64-key tiles.
 // Grid: (num_tiles, num_groups), Block: 128, Shared memory: ~40 KiB.
-template <bool Int4KV = false>
+template <bool Int4KV = false, bool Tiered = false>
 __global__ __launch_bounds__(128, 2)
 void qwen4_prefill_d256_gqa8_sparse_union_kernel(
     const __half* __restrict__ q_buf,
@@ -1011,13 +1051,17 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
     const int32_t* __restrict__ sel_counts,
     __half* __restrict__ attn_out,
     int num_seqs, int num_heads, int num_kv_heads,
-    int block_size, int max_blocks_per_seq, int block_topk
+    int block_size, int max_blocks_per_seq, int block_topk,
+    const void* __restrict__ host_k_cache_raw = nullptr,
+    const void* __restrict__ host_v_cache_raw = nullptr,
+    const int32_t* __restrict__ virt_to_gpu = nullptr
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
     (void)q_buf; (void)k_cache_raw; (void)v_cache_raw; (void)query_starts; (void)context_lens;
     (void)block_tables; (void)sel_blocks; (void)sel_counts; (void)attn_out;
     (void)num_seqs; (void)num_heads; (void)num_kv_heads; (void)block_size;
     (void)max_blocks_per_seq; (void)block_topk;
+    (void)host_k_cache_raw; (void)host_v_cache_raw; (void)virt_to_gpu;
     __trap();
     return;
 #else
@@ -1188,38 +1232,45 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
                 static_cast<size_t>(kv_head) * block_size;
             const auto* v_head = static_cast<const qwen4_kv::QuantTileD256*>(v_cache_raw) +
                 static_cast<size_t>(kv_head) * block_size;
+            const auto* hk_head = Tiered
+                ? (static_cast<const qwen4_kv::QuantTileD256*>(host_k_cache_raw) + static_cast<size_t>(kv_head) * block_size)
+                : nullptr;
+            const auto* hv_head = Tiered
+                ? (static_cast<const qwen4_kv::QuantTileD256*>(host_v_cache_raw) + static_cast<size_t>(kv_head) * block_size)
+                : nullptr;
             int32_t row_slots[2];
-            sparse_union_slots(row_slots, smem.union_list, seq_blocks, 0, u_total, w_base,
-                               tid >> 2, block_size, block_stride_slots);
-            auto pref0 = prefetch_int4_half128<BK>(k_head, row_slots, 0, tid);
+            uint32_t row_gpu_mask = ~0u;
+            sparse_union_slots<2, Tiered>(row_slots, smem.union_list, seq_blocks, 0, u_total, w_base,
+                                          tid >> 2, block_size, block_stride_slots, virt_to_gpu, &row_gpu_mask);
+            auto pref0 = prefetch_int4_half128<BK, Tiered>(k_head, row_slots, 0, tid, hk_head, row_gpu_mask);
             dequant_store_int4_half128<BK>(smem.work.kv[0], pref0, tid);
             __syncthreads();
 
             for (int iter = 0; iter < num_iters; ++iter) {
                 const uint32_t vm = warp_vis_mask(iter);
 
-                auto pref = prefetch_int4_half128<BK>(k_head, row_slots, 1, tid);
+                auto pref = prefetch_int4_half128<BK, Tiered>(k_head, row_slots, 1, tid, hk_head, row_gpu_mask);
                 float scores[CHUNKS][4] = {};
                 mma_sparse_bk64<false>(scores, smem.work.kv[0], q, 0, lane, vm);
                 dequant_store_int4_half128<BK>(smem.work.kv[1], pref, tid);
                 __syncthreads();
 
-                pref = prefetch_int4_half128<BK>(v_head, row_slots, 0, tid);
+                pref = prefetch_int4_half128<BK, Tiered>(v_head, row_slots, 0, tid, hv_head, row_gpu_mask);
                 uint32_t p_b[CHUNKS][2];
                 mma_sparse_bk64<false>(scores, smem.work.kv[1], q, 8, lane, vm);
                 state.template update_masked<CHUNKS>(scores, p_b, lane, vm);
                 dequant_store_int4_half128<BK>(smem.work.kv[0], pref, tid);
                 __syncthreads();
 
-                pref = prefetch_int4_half128<BK>(v_head, row_slots, 1, tid);
+                pref = prefetch_int4_half128<BK, Tiered>(v_head, row_slots, 1, tid, hv_head, row_gpu_mask);
                 mma_sparse_bk64<true>(state.acc, smem.work.kv[0], p_b, 0, lane, vm);
                 dequant_store_int4_half128<BK>(smem.work.kv[1], pref, tid);
                 __syncthreads();
 
                 if (iter + 1 < num_iters) {
-                    sparse_union_slots(row_slots, smem.union_list, seq_blocks, iter + 1, u_total, w_base,
-                                       tid >> 2, block_size, block_stride_slots);
-                    pref = prefetch_int4_half128<BK>(k_head, row_slots, 0, tid);
+                    sparse_union_slots<2, Tiered>(row_slots, smem.union_list, seq_blocks, iter + 1, u_total, w_base,
+                                                  tid >> 2, block_size, block_stride_slots, virt_to_gpu, &row_gpu_mask);
+                    pref = prefetch_int4_half128<BK, Tiered>(k_head, row_slots, 0, tid, hk_head, row_gpu_mask);
                 }
                 mma_sparse_bk64<true>(state.acc, smem.work.kv[1], p_b, 8, lane, vm);
                 if (iter + 1 < num_iters) {
@@ -1300,28 +1351,39 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
                 static_cast<size_t>(kv_head) * block_size;
             const auto* v_head = static_cast<const qwen4_kv::QuantTileD256*>(v_cache_raw) +
                 static_cast<size_t>(kv_head) * block_size;
+            const auto* hk_head = Tiered
+                ? (static_cast<const qwen4_kv::QuantTileD256*>(host_k_cache_raw) + static_cast<size_t>(kv_head) * block_size)
+                : nullptr;
+            const auto* hv_head = Tiered
+                ? (static_cast<const qwen4_kv::QuantTileD256*>(host_v_cache_raw) + static_cast<size_t>(kv_head) * block_size)
+                : nullptr;
             const int r0 = tid >> 2;
             int32_t row_slots[1];
+            uint32_t tail_gpu_mask = 0u;
             if (r0 < tail_span) {
                 int kv_pos = tail_base + r0;
                 int phys_blk = (block_size == 16) ? seq_blocks[kv_pos >> 4] : seq_blocks[kv_pos / block_size];
                 int blk_off = (block_size == 16) ? (kv_pos & 15) : (kv_pos % block_size);
+                if constexpr (Tiered) {
+                    const int32_t g = virt_to_gpu[phys_blk];
+                    if (g >= 0) { phys_blk = g; tail_gpu_mask = 1u; }
+                }
                 row_slots[0] = phys_blk * block_stride_slots + blk_off;
             } else {
                 row_slots[0] = -1;
             }
 
-            auto pref = prefetch_int4_half128<32>(k_head, row_slots, 0, tid);
+            auto pref = prefetch_int4_half128<32, Tiered>(k_head, row_slots, 0, tid, hk_head, tail_gpu_mask);
             dequant_store_int4_half128<32>(smem.work.kv[0], pref, tid);
             __syncthreads();
 
-            pref = prefetch_int4_half128<32>(k_head, row_slots, 1, tid);
+            pref = prefetch_int4_half128<32, Tiered>(k_head, row_slots, 1, tid, hk_head, tail_gpu_mask);
             float scores[1][4] = {};
             if (my_has_tail) mma_kq_half128(scores[0], smem.work.kv[0], 0, q, 0, lane);
             dequant_store_int4_half128<32>(smem.work.kv[1], pref, tid);
             __syncthreads();
 
-            pref = prefetch_int4_half128<32>(v_head, row_slots, 0, tid);
+            pref = prefetch_int4_half128<32, Tiered>(v_head, row_slots, 0, tid, hv_head, tail_gpu_mask);
             uint32_t p_b[1][2];
             if (my_has_tail) {
                 mma_kq_half128(scores[0], smem.work.kv[1], 0, q, 8, lane);
@@ -1333,7 +1395,7 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
             dequant_store_int4_half128<32>(smem.work.kv[0], pref, tid);
             __syncthreads();
 
-            pref = prefetch_int4_half128<32>(v_head, row_slots, 1, tid);
+            pref = prefetch_int4_half128<32, Tiered>(v_head, row_slots, 1, tid, hv_head, tail_gpu_mask);
             if (my_has_tail) mma_vp_half128(state.acc, smem.work.kv[0], 0, p_b[0], 0, lane);
             dequant_store_int4_half128<32>(smem.work.kv[1], pref, tid);
             __syncthreads();
@@ -1409,7 +1471,7 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
 // 4 warps cooperatively stage 64 keys in half-D double-buffered smem (32 KiB) and split keys across
 // the 4 warps (16 keys/warp) with an exact FP32 warp merge in reused shared memory.
 // Grid: (T, num_groups), Block: 128.
-template <bool Int4KV = false>
+template <bool Int4KV = false, bool Tiered = false>
 __global__ __launch_bounds__(128, 3)
 void qwen4_prefill_d256_gqa8_sparse_kernel(
     const __half* __restrict__ q_buf,
@@ -1422,13 +1484,17 @@ void qwen4_prefill_d256_gqa8_sparse_kernel(
     const int32_t* __restrict__ sel_counts,
     __half* __restrict__ attn_out,
     int num_seqs, int num_heads, int num_kv_heads,
-    int block_size, int max_blocks_per_seq, int cr, int block_topk
+    int block_size, int max_blocks_per_seq, int cr, int block_topk,
+    const void* __restrict__ host_k_cache_raw = nullptr,
+    const void* __restrict__ host_v_cache_raw = nullptr,
+    const int32_t* __restrict__ virt_to_gpu = nullptr
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
     (void)q_buf; (void)k_cache_raw; (void)v_cache_raw; (void)query_starts; (void)context_lens;
     (void)block_tables; (void)sel_blocks; (void)sel_counts; (void)attn_out;
     (void)num_seqs; (void)num_heads; (void)num_kv_heads; (void)block_size;
     (void)max_blocks_per_seq; (void)cr; (void)block_topk;
+    (void)host_k_cache_raw; (void)host_v_cache_raw; (void)virt_to_gpu;
     __trap();
     return;
 #else
@@ -1485,10 +1551,17 @@ void qwen4_prefill_d256_gqa8_sparse_kernel(
             static_cast<size_t>(kv_head) * block_size;
         const auto* v_head = static_cast<const qwen4_kv::QuantTileD256*>(v_cache_raw) +
             static_cast<size_t>(kv_head) * block_size;
+        const auto* hk_head = Tiered
+            ? (static_cast<const qwen4_kv::QuantTileD256*>(host_k_cache_raw) + static_cast<size_t>(kv_head) * block_size)
+            : nullptr;
+        const auto* hv_head = Tiered
+            ? (static_cast<const qwen4_kv::QuantTileD256*>(host_v_cache_raw) + static_cast<size_t>(kv_head) * block_size)
+            : nullptr;
         const int r0 = tid >> 2;
 
-        auto compute_slots_q4 = [&](int iter, int32_t slots[2]) {
+        auto compute_slots_q4 = [&](int iter, int32_t slots[2], uint32_t& gpu_mask) {
             const int iter_base = iter * 64;
+            uint32_t gm = 0u;
             #pragma unroll
             for (int s = 0; s < 2; ++s) {
                 int local_i = iter_base + s * 32 + r0;
@@ -1503,17 +1576,23 @@ void qwen4_prefill_d256_gqa8_sparse_kernel(
                     }
                     int phys_blk = (block_size == 16) ? seq_blocks[kv_pos >> 4] : seq_blocks[kv_pos / block_size];
                     int blk_off = (block_size == 16) ? (kv_pos & 15) : (kv_pos % block_size);
+                    if constexpr (Tiered) {
+                        const int32_t g = virt_to_gpu[phys_blk];
+                        if (g >= 0) { phys_blk = g; gm |= (1u << s); }
+                    }
                     slots[s] = phys_blk * block_stride_slots + blk_off;
                 } else {
                     slots[s] = -1;
                 }
             }
+            gpu_mask = gm;
         };
 
         int32_t row_slots[2];
+        uint32_t row_gpu_mask = ~0u;
         if (num_iters > 0) {
-            compute_slots_q4(0, row_slots);
-            auto pref = prefetch_int4_half128<64>(k_head, row_slots, 0, tid);
+            compute_slots_q4(0, row_slots, row_gpu_mask);
+            auto pref = prefetch_int4_half128<64, Tiered>(k_head, row_slots, 0, tid, hk_head, row_gpu_mask);
             dequant_store_int4_half128<64>(smem.kv[0], pref, tid);
             __syncthreads();
         }
@@ -1523,7 +1602,7 @@ void qwen4_prefill_d256_gqa8_sparse_kernel(
             const bool warp_active = (warp_k_base < total_toks);
             const bool warp_full = (warp_k_base + 16 <= total_toks);
 
-            auto pref = prefetch_int4_half128<64>(k_head, row_slots, 1, tid);
+            auto pref = prefetch_int4_half128<64, Tiered>(k_head, row_slots, 1, tid, hk_head, row_gpu_mask);
             float scores[1][4] = {};
             if (warp_active) {
                 mma_kq_half128(scores[0], smem.kv[0], wid * 16, q, 0, lane);
@@ -1531,7 +1610,7 @@ void qwen4_prefill_d256_gqa8_sparse_kernel(
             dequant_store_int4_half128<64>(smem.kv[1], pref, tid);
             __syncthreads();
 
-            pref = prefetch_int4_half128<64>(v_head, row_slots, 0, tid);
+            pref = prefetch_int4_half128<64, Tiered>(v_head, row_slots, 0, tid, hv_head, row_gpu_mask);
             uint32_t p_b[1][2];
             if (warp_active) {
                 mma_kq_half128(scores[0], smem.kv[1], wid * 16, q, 8, lane);
@@ -1546,7 +1625,7 @@ void qwen4_prefill_d256_gqa8_sparse_kernel(
             dequant_store_int4_half128<64>(smem.kv[0], pref, tid);
             __syncthreads();
 
-            pref = prefetch_int4_half128<64>(v_head, row_slots, 1, tid);
+            pref = prefetch_int4_half128<64, Tiered>(v_head, row_slots, 1, tid, hv_head, row_gpu_mask);
             if (warp_active) {
                 mma_vp_half128(state.acc, smem.kv[0], wid * 16, p_b[0], 0, lane);
             }
@@ -1554,8 +1633,8 @@ void qwen4_prefill_d256_gqa8_sparse_kernel(
             __syncthreads();
 
             if (iter + 1 < num_iters) {
-                compute_slots_q4(iter + 1, row_slots);
-                pref = prefetch_int4_half128<64>(k_head, row_slots, 0, tid);
+                compute_slots_q4(iter + 1, row_slots, row_gpu_mask);
+                pref = prefetch_int4_half128<64, Tiered>(k_head, row_slots, 0, tid, hk_head, row_gpu_mask);
             }
             if (warp_active) {
                 mma_vp_half128(state.acc, smem.kv[1], wid * 16, p_b[0], 8, lane);
@@ -1741,15 +1820,15 @@ void qwen4_prefill_d256_gqa8_sparse_kernel(
 #endif
 }
 
-template <bool Int4KV>
+template <bool Int4KV, bool Tiered = false>
 inline cudaError_t query_tc_prefill_supported(bool& supported) noexcept {
     supported = false;
     cudaFuncAttributes attr_d{}, attr_u{}, attr_s{};
-    cudaError_t err = cudaFuncGetAttributes(&attr_d, qwen4_prefill_d256_gqa8_dense_kernel<false, Int4KV>);
+    cudaError_t err = cudaFuncGetAttributes(&attr_d, qwen4_prefill_d256_gqa8_dense_kernel<false, Int4KV, Tiered>);
     if (err != cudaSuccess) return err;
-    err = cudaFuncGetAttributes(&attr_u, qwen4_prefill_d256_gqa8_sparse_union_kernel<Int4KV>);
+    err = cudaFuncGetAttributes(&attr_u, qwen4_prefill_d256_gqa8_sparse_union_kernel<Int4KV, Tiered>);
     if (err != cudaSuccess) return err;
-    err = cudaFuncGetAttributes(&attr_s, qwen4_prefill_d256_gqa8_sparse_kernel<Int4KV>);
+    err = cudaFuncGetAttributes(&attr_s, qwen4_prefill_d256_gqa8_sparse_kernel<Int4KV, Tiered>);
     if (err != cudaSuccess) return err;
     auto ok_fn = [](const cudaFuncAttributes& a) {
         return (a.ptxVersion >= 80) || (a.ptxVersion == 0 && a.binaryVersion >= 80);
@@ -1758,7 +1837,7 @@ inline cudaError_t query_tc_prefill_supported(bool& supported) noexcept {
     return cudaSuccess;
 }
 
-template <bool Int4KV>
+template <bool Int4KV, bool Tiered = false>
 inline cudaError_t launch_d256_gqa8_prefill(
     cudaStream_t stream,
     const __half* q_buf,
@@ -1772,38 +1851,46 @@ inline cudaError_t launch_d256_gqa8_prefill(
     __half* attn_out,
     int T, int num_seqs, int num_heads, int num_kv_heads,
     int block_size, int max_blocks_per_seq,
-    int cr, int block_topk, bool use_qsa_sparse
+    int cr, int block_topk, bool use_qsa_sparse,
+    const void* host_k_cache = nullptr,
+    const void* host_v_cache = nullptr,
+    const int32_t* virt_to_gpu = nullptr
 ) noexcept {
+    static_assert(!Tiered || Int4KV, "Tiered KV TC prefill requires Int4KV=true");
     if (T <= 0 || num_seqs <= 0 || num_heads <= 0 || num_kv_heads <= 0) return cudaSuccess;
     const int num_groups = num_heads / 8;
     const size_t tiles_sz = (static_cast<size_t>(T) + static_cast<size_t>(num_seqs) * 3) / 4;
     const uint32_t tiles = static_cast<uint32_t>(tiles_sz);
 
     if (!use_qsa_sparse) {
-        qwen4_prefill_d256_gqa8_dense_kernel<false, Int4KV><<<dim3(tiles, num_groups), 128, 0, stream>>>(
+        qwen4_prefill_d256_gqa8_dense_kernel<false, Int4KV, Tiered><<<dim3(tiles, num_groups), 128, 0, stream>>>(
             q_buf, k_cache, v_cache, query_starts, context_lens, block_tables,
-            nullptr, attn_out, num_seqs, num_heads, num_kv_heads, block_size, max_blocks_per_seq);
+            nullptr, attn_out, num_seqs, num_heads, num_kv_heads, block_size, max_blocks_per_seq,
+            host_k_cache, host_v_cache, virt_to_gpu);
         return cudaGetLastError();
     }
 
-    qwen4_prefill_d256_gqa8_dense_kernel<true, Int4KV><<<dim3(tiles, num_groups), 128, 0, stream>>>(
+    qwen4_prefill_d256_gqa8_dense_kernel<true, Int4KV, Tiered><<<dim3(tiles, num_groups), 128, 0, stream>>>(
         q_buf, k_cache, v_cache, query_starts, context_lens, block_tables,
-        sel_counts, attn_out, num_seqs, num_heads, num_kv_heads, block_size, max_blocks_per_seq);
+        sel_counts, attn_out, num_seqs, num_heads, num_kv_heads, block_size, max_blocks_per_seq,
+        host_k_cache, host_v_cache, virt_to_gpu);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return err;
 
     // 4-token union requires cr == 4 and block_topk <= 512 (so 4 * block_topk <= 2048 union entries)
     // and benefits when sequences average >= 2 tokens per sequence.
     if (cr == 4 && block_topk <= 512 && T >= num_seqs * 2) {
-        qwen4_prefill_d256_gqa8_sparse_union_kernel<Int4KV><<<dim3(tiles, num_groups), 128, 0, stream>>>(
+        qwen4_prefill_d256_gqa8_sparse_union_kernel<Int4KV, Tiered><<<dim3(tiles, num_groups), 128, 0, stream>>>(
             q_buf, k_cache, v_cache, query_starts, context_lens, block_tables,
             sel_blocks, sel_counts, attn_out,
-            num_seqs, num_heads, num_kv_heads, block_size, max_blocks_per_seq, block_topk);
+            num_seqs, num_heads, num_kv_heads, block_size, max_blocks_per_seq, block_topk,
+            host_k_cache, host_v_cache, virt_to_gpu);
     } else {
-        qwen4_prefill_d256_gqa8_sparse_kernel<Int4KV><<<dim3(T, num_groups), 128, 0, stream>>>(
+        qwen4_prefill_d256_gqa8_sparse_kernel<Int4KV, Tiered><<<dim3(T, num_groups), 128, 0, stream>>>(
             q_buf, k_cache, v_cache, query_starts, context_lens, block_tables,
             sel_blocks, sel_counts, attn_out,
-            num_seqs, num_heads, num_kv_heads, block_size, max_blocks_per_seq, cr, block_topk);
+            num_seqs, num_heads, num_kv_heads, block_size, max_blocks_per_seq, cr, block_topk,
+            host_k_cache, host_v_cache, virt_to_gpu);
     }
     return cudaGetLastError();
 }

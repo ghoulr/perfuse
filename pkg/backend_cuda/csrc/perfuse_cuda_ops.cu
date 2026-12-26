@@ -20,6 +20,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <functional>
@@ -1936,6 +1937,7 @@ struct StepMetadata {
 #include "speculative.cuh"
 #include "eagle.cuh"
 #include "qwen4_kv.cuh"
+#include "tiered_slot_cache.cuh"
 #include "qwen4_offload.cuh"
 #include "qwen4.cuh"
 #include "qwen4_mtp.cuh"
@@ -2122,11 +2124,14 @@ struct Qwen3CudaState {
     DeviceBuf sin_cache;
 
     uint32_t num_kv_blocks = 0;
+    uint32_t requested_gpu_kv_blocks = 0;
     uint32_t block_size = 0;
     int64_t total_kv_slots = 0;
     int graph_max_blocks = 0;
     std::vector<DeviceBuf> k_cache;
     std::vector<DeviceBuf> v_cache;
+    tiered_cache::TieredKvInvalidator tiered_invalidator;
+    size_t tiered_gpu_kv_total_bytes = 0;
     state_io::StrataKvPool kv_pool;
     state_io::CheckpointPool ckpt_pool;
     std::unordered_map<uint64_t, uint32_t> qwen4_committed_len;
@@ -3320,7 +3325,28 @@ struct Qwen3CudaState {
         total_kv_slots = static_cast<int64_t>(total_slots_u64);
         graph_max_blocks = static_cast<int>((cfg.max_seq_len + blk_size - 1) / blk_size);
 
+        if (requested_gpu_kv_blocks > 0) {
+            if (!qwen4 || !qwen4->use_int4_kv) {
+                throw std::runtime_error("gpu_kv_blocks requires Qwen4 with INT4 KV cache");
+            }
+            if (requested_gpu_kv_blocks < tiered_cache::MIN_GPU_KV_BLOCKS) {
+                throw std::runtime_error("gpu_kv_blocks must be >= " +
+                                         std::to_string(tiered_cache::MIN_GPU_KV_BLOCKS));
+            }
+            if (requested_gpu_kv_blocks > n_blocks) {
+                throw std::runtime_error("gpu_kv_blocks (" + std::to_string(requested_gpu_kv_blocks) +
+                                         ") exceeds num_kv_blocks (" + std::to_string(n_blocks) + ")");
+            }
+        }
+
         if (qwen4) {
+            if (requested_gpu_kv_blocks > 0) {
+                qwen4->tiered_kv_blocks = (requested_gpu_kv_blocks < n_blocks) ? requested_gpu_kv_blocks : 0u;
+            } else if (qwen4->use_int4_kv && n_blocks > tiered_cache::AUTO_TIER_TRIGGER_BLOCKS) {
+                qwen4->tiered_kv_blocks = tiered_cache::AUTO_GPU_KV_BLOCKS;
+            } else {
+                qwen4->tiered_kv_blocks = 0u;
+            }
             if (qwen4_offload) {
                 qwen4_offload->finalize_and_verify();
             }
@@ -3328,7 +3354,7 @@ struct Qwen3CudaState {
 #ifdef PERFUSE_NVJPEG
             has_vision = bool(encoder);
 #endif
-            qwen4->finalize(*this, n_blocks, blk_size, has_vision);
+            qwen4->finalize(*this, n_blocks, blk_size, has_vision, bool(qwen4_mtp));
 #ifdef PERFUSE_NVJPEG
             if (encoder) {
                 encoder->init(*this);
@@ -4259,38 +4285,78 @@ struct Qwen3CudaState {
 
     void init_state_pools() {
         std::vector<std::pair<void*, uint32_t>> planes;
+        std::vector<tiered_cache::TieredKvLayerView> tiered_views;
+        tiered_gpu_kv_total_bytes = 0;
+        size_t tiered_host_kv_total_bytes = 0;
         if (qwen4) {
             const uint32_t kv_page = static_cast<uint32_t>(
                 qwen4->kv_layer_bytes(1u, block_size));
-            for (int i = 0; i < qwen4->num_full_layers; ++i) {
-                planes.emplace_back(k_cache[i].ptr, kv_page);
-            }
-            for (int i = 0; i < qwen4->num_full_layers; ++i) {
-                planes.emplace_back(v_cache[i].ptr, kv_page);
+            const bool is_tiered = qwen4->tiered_kv_active();
+            size_t gpu_only_page_bytes = 0;
+            if (is_tiered) {
+                for (int i = 0; i < qwen4->num_full_layers; ++i) {
+                    planes.emplace_back(qwen4->tiered_kv[i].host_k_dev, kv_page);
+                    tiered_views.push_back(qwen4->tiered_kv[i].view());
+                    tiered_gpu_kv_total_bytes += qwen4->tiered_kv[i].gpu_bytes;
+                    tiered_host_kv_total_bytes += qwen4->tiered_kv[i].host_bytes;
+                }
+                for (int i = 0; i < qwen4->num_full_layers; ++i) {
+                    planes.emplace_back(qwen4->tiered_kv[i].host_v_dev, kv_page);
+                }
+            } else {
+                for (int i = 0; i < qwen4->num_full_layers; ++i) {
+                    planes.emplace_back(k_cache[i].ptr, kv_page);
+                }
+                for (int i = 0; i < qwen4->num_full_layers; ++i) {
+                    planes.emplace_back(v_cache[i].ptr, kv_page);
+                }
             }
             if (qwen4->qsa_active) {
                 const uint32_t pools_per_blk = block_size / qwen4->cfg.indexer_compress_ratio;
                 const uint32_t qsa_page = pools_per_blk * qwen4->cfg.indexer_head_dim * static_cast<uint32_t>(sizeof(__half));
                 for (int i = 0; i < qwen4->num_full_layers; ++i) {
                     planes.emplace_back(qwen4->qsa_pooled_k_cache[i].ptr, qsa_page);
+                    gpu_only_page_bytes += qsa_page;
                 }
                 if (qwen4->qsa_pos_cache.ptr) {
                     const uint32_t pos_page = pools_per_blk * static_cast<uint32_t>(sizeof(qwen4_kv::QsaRopePos));
                     planes.emplace_back(qwen4->qsa_pos_cache.ptr, pos_page);
+                    gpu_only_page_bytes += pos_page;
                 }
             }
             if (qwen4_mtp && qwen4_mtp->initialized) {
-                planes.emplace_back(qwen4_mtp->k_cache.ptr, kv_page);
-                planes.emplace_back(qwen4_mtp->v_cache.ptr, kv_page);
+                if (is_tiered) {
+                    planes.emplace_back(qwen4_mtp->tiered_kv.host_k_dev, kv_page);
+                    planes.emplace_back(qwen4_mtp->tiered_kv.host_v_dev, kv_page);
+                    tiered_views.push_back(qwen4_mtp->tiered_kv.view());
+                    tiered_gpu_kv_total_bytes += qwen4_mtp->tiered_kv.gpu_bytes;
+                    tiered_host_kv_total_bytes += qwen4_mtp->tiered_kv.host_bytes;
+                } else {
+                    planes.emplace_back(qwen4_mtp->k_cache.ptr, kv_page);
+                    planes.emplace_back(qwen4_mtp->v_cache.ptr, kv_page);
+                }
                 if (qwen4->qsa_active && qwen4_mtp->qsa_pooled_k_cache.ptr) {
                     const uint32_t pools_per_blk = block_size / qwen4->cfg.indexer_compress_ratio;
                     const uint32_t qsa_page = pools_per_blk * qwen4->cfg.indexer_head_dim * static_cast<uint32_t>(sizeof(__half));
                     planes.emplace_back(qwen4_mtp->qsa_pooled_k_cache.ptr, qsa_page);
+                    gpu_only_page_bytes += qsa_page;
                 }
             }
             if (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized && qwen4_mtp_rounds->d_history.ptr) {
-                planes.emplace_back(qwen4_mtp_rounds->d_history.ptr,
-                                    block_size * static_cast<uint32_t>(sizeof(uint32_t)));
+                const uint32_t hist_page = block_size * static_cast<uint32_t>(sizeof(uint32_t));
+                planes.emplace_back(qwen4_mtp_rounds->d_history.ptr, hist_page);
+                gpu_only_page_bytes += hist_page;
+            }
+            if (is_tiered) {
+                tiered_gpu_kv_total_bytes += gpu_only_page_bytes * static_cast<size_t>(num_kv_blocks);
+                constexpr size_t MIB = 1024ULL * 1024ULL;
+                std::fprintf(
+                    stderr,
+                    "perfuse: tiered_kv: virt_blocks=%u, gpu_hot_blocks=%u, tiered_kv_gpu_mib=%llu, tiered_kv_host_mib=%llu\n",
+                    num_kv_blocks,
+                    qwen4->tiered_kv_blocks,
+                    static_cast<unsigned long long>((tiered_gpu_kv_total_bytes + MIB - 1) / MIB),
+                    static_cast<unsigned long long>((tiered_host_kv_total_bytes + MIB - 1) / MIB));
             }
         } else {
             const uint32_t kv_page = cfg.num_key_value_heads * block_size * cfg.head_dim * static_cast<uint32_t>(sizeof(__nv_bfloat16));
@@ -4300,6 +4366,11 @@ struct Qwen3CudaState {
             for (uint32_t i = 0; i < cfg.num_hidden_layers; ++i) {
                 planes.emplace_back(v_cache[i].ptr, kv_page);
             }
+        }
+        if (!tiered_views.empty()) {
+            tiered_invalidator.init(tiered_views);
+        } else {
+            tiered_invalidator.destroy();
         }
         kv_pool.init_geometry(planes, num_kv_blocks, block_size);
 
@@ -4343,7 +4414,9 @@ struct Qwen3CudaState {
     PerfuseCudaStatePoolInfo state_pool_info() const {
         if (!finalized) throw std::runtime_error("model must be finalized before querying state pool info");
         PerfuseCudaStatePoolInfo info{};
-        info.kv_page_bytes_gpu = kv_pool.gpu_page_bytes;
+        info.kv_page_bytes_gpu = (qwen4 && qwen4->tiered_kv_active() && num_kv_blocks > 0)
+            ? ((tiered_gpu_kv_total_bytes + num_kv_blocks - 1) / num_kv_blocks)
+            : kv_pool.gpu_page_bytes;
         info.kv_page_bytes_host = kv_pool.host_page_stride;
         info.checkpoint_bytes = ckpt_pool.layout.total_bytes;
         info.host_kv_capacity_pages = kv_pool.capacity_pages;
@@ -4941,6 +5014,34 @@ int32_t perfuse_cuda_configure_kv_cache_dtype(uint64_t handle, uint32_t kv_cache
                                      std::to_string(state->cfg.head_dim) + ")");
         }
         state->qwen4->use_int4_kv = true;
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_configure_gpu_kv_blocks(uint64_t handle, uint32_t gpu_kv_blocks) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
+        if (state->finalized) {
+            throw std::runtime_error("gpu_kv_blocks must be configured before finalize");
+        }
+        if (gpu_kv_blocks == 0u) {
+            state->requested_gpu_kv_blocks = 0u;
+            return 0;
+        }
+        if (!state->qwen4 || !state->qwen4->use_int4_kv) {
+            throw std::runtime_error("gpu_kv_blocks requires Qwen4 with INT4 KV cache");
+        }
+        if (gpu_kv_blocks < tiered_cache::MIN_GPU_KV_BLOCKS) {
+            throw std::runtime_error("gpu_kv_blocks must be >= " +
+                                     std::to_string(tiered_cache::MIN_GPU_KV_BLOCKS) +
+                                     " (got " + std::to_string(gpu_kv_blocks) + ")");
+        }
+        state->requested_gpu_kv_blocks = gpu_kv_blocks;
         return 0;
     } catch (const std::exception& e) {
         set_error(e.what());
@@ -5939,7 +6040,9 @@ int32_t perfuse_cuda_kv_copy_blocks(
     }
     try {
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-        state->kv_pool.copy_blocks(state->stream, src_blocks_ptr, dst_blocks_ptr, src_blocks_len);
+        tiered_cache::tiered_cow_copy_blocks(
+            state->stream, state->kv_pool, state->tiered_invalidator,
+            state->num_kv_blocks, src_blocks_ptr, dst_blocks_ptr, src_blocks_len);
         return 0;
     } catch (const std::exception& e) {
         set_error(e.what());
@@ -5998,8 +6101,9 @@ int32_t perfuse_cuda_kv_load_async(
     }
     try {
         auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-        *out_op_id = state->kv_pool.load_async(
-            state->stream, host_slots_ptr, expected_gens_ptr, gpu_blocks_ptr, host_slots_len);
+        *out_op_id = tiered_cache::tiered_strata_load_async(
+            state->stream, state->kv_pool, state->tiered_invalidator,
+            state->num_kv_blocks, host_slots_ptr, expected_gens_ptr, gpu_blocks_ptr, host_slots_len);
         return 0;
     } catch (const std::exception& e) {
         set_error(e.what());

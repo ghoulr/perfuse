@@ -27,6 +27,7 @@ shareable extern service CudaFfi {
     fn configure_qwen4(handle: u64, config: core.Qwen4Config, model_dir: [u8]) -> i32 = "perfuse_cuda_configure_qwen4"
     fn configure_qwen4_mtp_policy(handle: u64, ngram_size: u32, ngram_window: u32, vocab_blocks: u32, wide_suffix: u32) -> i32 = "perfuse_cuda_configure_qwen4_mtp_policy"
     fn configure_kv_cache_dtype(handle: u64, kv_cache_dtype: u32) -> i32 = "perfuse_cuda_configure_kv_cache_dtype"
+    fn configure_gpu_kv_blocks(handle: u64, gpu_kv_blocks: u32) -> i32 = "perfuse_cuda_configure_gpu_kv_blocks"
     fn configure_eos_tokens(handle: u64, eos_ids: [u32]) -> i32 = "perfuse_cuda_configure_eos_tokens"
     fn configure_qwen4_offload(
         handle: u64,
@@ -275,6 +276,11 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
         }
         if meta.kv_cache_dtype != .Fp16 {
             if CudaFfi.configure_kv_cache_dtype(handle, meta.kv_cache_dtype.code()) != 0i32 {
+                fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
+            }
+        }
+        if meta.gpu_kv_blocks > 0u32 {
+            if CudaFfi.configure_gpu_kv_blocks(handle, meta.gpu_kv_blocks) != 0i32 {
                 fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
             }
         }

@@ -16,6 +16,7 @@ priv const HELP: str = r#"Usage: perfuse-cli --model DIR (--prompt TEXT | --ids 
   --repetition-penalty F     Repetition penalty > 0 (default 1.0)
   --max-seq-len N            Context limit (default 2048)
   --kv-cache-dtype fp16|int4 KV format (default fp16; int4 for Qwen4)
+  --gpu-kv-blocks N          GPU hot KV blocks for Qwen4 INT4 tiered cache (0=auto: full GPU when <=16384 blocks, else 4096 GPU hot blocks; set equal to num_kv_blocks to force full GPU)
   --image-max-pixels N       Per-image encoder pixel cap (default 0 uses the model limit)
   --offload-mib N            Qwen4 target VRAM savings in MiB (default 0)
   --fp8                      Enable online FP8 on supported dense models
@@ -38,6 +39,7 @@ priv struct CliArgs {
     max_new_tokens: u32
     sampling: core.SamplingParams
     max_seq_len: u32
+    gpu_kv_blocks: u32
     offload_mib: u32
     image_limit: core.ImageLimit
     use_fp8: bool
@@ -82,6 +84,7 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
     let max_new_tokens = 128u32
     let sampling = core.SamplingParams.greedy()
     let max_seq_len = 2048u32
+    let gpu_kv_blocks = 0u32
     let offload_mib = 0u32
     let image_limit = core.ImageLimit.model_default()
     let use_fp8 = false
@@ -160,6 +163,12 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
         } else if arg == "--kv-cache-dtype" && i + 1u64 < args.len() {
             kv_cache_dtype = core.KvCacheDType.parse(args[i + 1u64])?
             i = i + 2u64
+        } else if arg == "--gpu-kv-blocks" {
+            if i + 1u64 >= args.len() {
+                fail core.EngineError.InvalidConfig { msg: "missing value for --gpu-kv-blocks" }
+            }
+            gpu_kv_blocks = core.parse_u32_flag(args[i + 1u64], "--gpu-kv-blocks")?
+            i += 2u64
         } else if arg == "--vision" {
             enable_vision = true
             i += 1u64
@@ -185,7 +194,7 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
     if !image_paths.is_empty() && (!has_prompt || has_ids || has_encode || raw) {
         fail core.EngineError.InvalidConfig { msg: "--image requires a chat --prompt" }
     }
-    CliArgs { image_paths, model_dir, mode, max_new_tokens, sampling, max_seq_len, use_fp8, prefill, draft_model, kv_cache_dtype, offload_mib, image_limit, enable_vision }
+    CliArgs { image_paths, model_dir, mode, max_new_tokens, sampling, max_seq_len, gpu_kv_blocks, use_fp8, prefill, draft_model, kv_cache_dtype, offload_mib, image_limit, enable_vision }
 }
 
 priv fn format_ids(ids: [u32]) -> str {
@@ -244,6 +253,7 @@ priv fn CliArgs.load_model(cfg: CliArgs, num_blocks: u32, vision: bool) -> core.
     core.LoadedModel.from_dir(
         cfg.model_dir, cfg.max_seq_len, num_blocks, core.KV_BLOCK_SIZE, cfg.use_fp8,
         cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, vision, core.MtpConfig {}, 0u32, cfg.prefill,
+        cfg.gpu_kv_blocks,
     )?
 }
 

@@ -69,6 +69,7 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_moe.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_moe_int8.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_kv.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tiered_slot_cache.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_offload.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_hc_small.cuh"
@@ -113,6 +114,7 @@ add_custom_command(
         -x none ${CUDA_RUNTIME} "${OUT_SO}" "-Wl,-rpath,${CMAKE_CURRENT_BINARY_DIR}"
         -o "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_qwen4_kv"
     DEPENDS "${QWEN4_KV_TEST}" "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_kv.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tiered_slot_cache.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_attn.cuh" "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_ngram.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/speculative_graph.cuh" "${OUT_SO}"
     VERBATIM
@@ -153,6 +155,7 @@ add_custom_command(
         -o "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_state_cache"
     DEPENDS "${STATE_CACHE_TEST}" "${CMAKE_CURRENT_SOURCE_DIR}/kv_transfer.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/state_cache.cuh" "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_kv.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tiered_slot_cache.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.h" "${OUT_SO}"
     VERBATIM
 )

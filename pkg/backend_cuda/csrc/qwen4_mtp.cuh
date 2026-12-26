@@ -289,6 +289,7 @@ struct Engine {
     static constexpr int MAX_DRAFT_STEPS = 32;
     DeviceBuf k_cache;
     DeviceBuf v_cache;
+    tiered_cache::TieredKvLayer tiered_kv;
     DeviceBuf qsa_raw_k_hist;      // [carry_capacity, qsa_hist_len, qsa_idx_dk] fp16
     DeviceBuf qsa_pooled_k_cache;
     int qsa_hist_len = 0;
@@ -437,9 +438,17 @@ struct Engine {
             throw std::runtime_error("long-context Qwen4 MTP requires mtp.layers.0.self_attn.indexer weights");
         }
 
-        size_t kv_bytes = q4.kv_layer_bytes(num_kv_blocks, block_size);
-        k_cache.ensure(kv_bytes);
-        v_cache.ensure(kv_bytes);
+        if (q4.tiered_kv_active()) {
+            k_cache.reset();
+            v_cache.reset();
+            tiered_kv.init(num_kv_blocks, q4.tiered_kv_blocks,
+                           q4.model_cfg.num_key_value_heads, block_size, st.stream);
+        } else {
+            tiered_kv.reset();
+            size_t kv_bytes = q4.kv_layer_bytes(num_kv_blocks, block_size);
+            k_cache.ensure(kv_bytes);
+            v_cache.ensure(kv_bytes);
+        }
         if (q4.qsa_active) {
             qsa_hist_len = qwen4::Engine::next_pow2_int(MAX_DRAFT_STEPS + static_cast<int>(q4.cfg.indexer_compress_ratio));
             qsa_idx_dk = static_cast<int>(q4.cfg.indexer_head_dim);
@@ -546,30 +555,35 @@ struct Engine {
         }
 
         const auto* qsa_pos_ptr = q4.qsa_pos_cache.template as<qwen4_kv::QsaRopePos>();
+        const bool is_tiered = q4.tiered_kv_active();
+        const auto tiered_view = is_tiered ? tiered_kv.view() : tiered_cache::TieredKvLayerView{};
+        void* layer_k_ptr = is_tiered ? static_cast<void*>(tiered_view.gpu_k) : k_cache.ptr;
+        void* layer_v_ptr = is_tiered ? static_cast<void*>(tiered_view.gpu_v) : v_cache.ptr;
+        const tiered_cache::TieredKvLayerView* tiered_ptr = is_tiered ? &tiered_view : nullptr;
 
         // Fast KV-only path when neither hidden export nor sampling is requested (prefill priming / post-verify refill).
         if (!out_hidden_dev && sample_count <= 0) {
             q4.run_full_attention_kv_only(
                 st, layer,
-                k_cache.ptr, v_cache.ptr,
+                layer_k_ptr, layer_v_ptr,
                 q4.qsa_active ? qsa_raw_k_hist.as<fp16>() : nullptr,
                 qsa_hist_len,
                 q4.qsa_active ? qsa_pooled_k_cache.as<fp16>() : nullptr,
                 streams, meta, seq_slots_dev, T, num_seqs, max_blocks_stride, max_q_len,
-                image_grid, qsa_pos_ptr);
+                image_grid, qsa_pos_ptr, tiered_ptr);
             return;
         }
 
         // 2. Single Qwen4 full-attention + MoE decoder layer (reusing qwen4::Engine helpers)
         q4.run_full_attention_sublayer(
             st, layer,
-            k_cache.ptr, v_cache.ptr,
+            layer_k_ptr, layer_v_ptr,
             q4.qsa_active ? qsa_raw_k_hist.as<fp16>() : nullptr,
             qsa_hist_len,
             q4.qsa_active ? qsa_pooled_k_cache.as<fp16>() : nullptr,
             streams, meta, seq_slots_dev, T, num_seqs, max_blocks_stride,
             use_qsa_sparse, max_q_len, qwen4::Engine::AttentionPass::Draft,
-            image_grid, qsa_pos_ptr);
+            image_grid, qsa_pos_ptr, false, false, false, false, tiered_ptr);
 
         q4.run_moe_sublayer(st, layer, streams, T);
 
