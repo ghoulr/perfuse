@@ -51,6 +51,37 @@ pub fn parse_token_count(val: str, flag: str) -> u64 fails { EngineError } {
     base * mult
 }
 
+/// Parses `--concurrent` (`auto` -> `None`, positive u32 -> `Some(N)`).
+pub fn parse_concurrent_value(val: str) -> Option<u32> fails { EngineError } {
+    let s = val.trim()
+    if s == "auto" {
+        return .None
+    }
+    let v = try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => fail EngineError.InvalidConfig { msg: "invalid --concurrent (use auto or >= 1): $val" }
+        std.Overflow { .. } => fail EngineError.InvalidConfig { msg: "invalid --concurrent (use auto or >= 1): $val" }
+    }
+    if v == 0u64 || v > 0xFFFFFFFFu64 {
+        fail EngineError.InvalidConfig { msg: "invalid --concurrent (use auto or >= 1): $val" }
+    }
+    .Some(v.to_u32())
+}
+
+/// Parses an optional token-count CLI flag (`auto`/`0` -> `0` when `allow_auto` is true).
+pub fn parse_optional_token_count(val: str, flag: str, allow_auto: bool) -> u64 fails { EngineError } {
+    let s = val.trim()
+    if allow_auto && (s == "auto" || s == "0") {
+        return 0u64
+    }
+    let tokens = parse_token_count(val, flag)?
+    if tokens == 0u64 && !allow_auto {
+        fail EngineError.InvalidConfig { msg: "$flag must be positive" }
+    }
+    tokens
+}
+
 /// Parses a token-count CLI flag into KV blocks (rounded up to `KV_BLOCK_SIZE`).
 /// When `allow_zero` is true, `0` and `auto` both resolve to `0` (automatic).
 pub fn parse_kv_blocks_from_tokens(val: str, flag: str, allow_zero: bool) -> u32 fails { EngineError } {

@@ -6,11 +6,11 @@
 
 ### 复现
 
-将 `MODEL` 指向 3.0 bpw 快照目录。这里给 35B 分配 32,768 个 token 的共享 KV 池，测试期间关闭语音模型和前缀复用。GPU 应由当前服务独占，其他推理服务分时运行。
+将 `MODEL` 指向 3.0 bpw 快照目录。这里通过统一 `--kv-cache-tokens 32K` 给 35B 分配 32,768 个 token 的共享 KV 池（默认自动弹性并发，也可用 `--concurrent auto|N` 可选限流），测试期间关闭语音模型和前缀复用。GPU 应由当前服务独占，其他推理服务分时运行。
 
 ```sh
-build/perfuse-server --model "$MODEL" --concurrent=1 --port 8000 \
-  --max-seq-len 32K --kv-cache-tokens 32K --no-prefix-caching \
+build/perfuse-server --model "$MODEL" --port 8000 \
+  --kv-cache-tokens 32K --no-prefix-caching \
   --mtp --offload-mib 0 --kv-cache-dtype fp16
 ```
 

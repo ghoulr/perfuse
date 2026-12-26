@@ -211,6 +211,7 @@ pub struct ModelMeta {
     pub qwen4: Option<Qwen4Config> = .None
     pub kv_cache_dtype: KvCacheDType = .Fp16
     pub gpu_kv_blocks: u32 = 0u32
+    pub max_position_embeddings: u32 = 0u32
     pub quantization_config: str = ""
     pub model_dir: str = ""
     pub offload_mib: u32 = 0u32
@@ -336,4 +337,188 @@ pub fn ModelMeta.is_eos(m: ModelMeta, token_id: u32) -> bool {
         }
     }
     false
+}
+
+@derive(Copy, Eq, Show)
+pub struct KvPoolRequest {
+    pub kv_cache_tokens: u64 = 0u64      // 0 = auto
+    pub gpu_kv_tokens: u64 = 0u64        // 0 = auto
+    pub max_seq_len: u32 = 0u32          // 0 = auto
+    pub prefix_caching: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub struct KvPoolPlan {
+    pub max_seq_len: u32
+    pub total_kv_tokens: u64             // unified total KV capacity (GPU + Host L2)
+    pub gpu_kv_tokens: u64               // GPU L1 hot KV capacity
+    pub active_kv_blocks: u32            // passed to LoadedModel.from_dir num_kv_blocks
+    pub gpu_kv_blocks_arg: u32           // passed to LoadedModel.from_dir gpu_kv_blocks
+    pub host_l2_tokens: u64              // passed to EngineConfig.host_cache_tokens
+}
+
+priv fn align_up_bs(tokens: u64, bs: u64, flag: str) -> u64 fails { EngineError } {
+    if tokens == 0u64 {
+        return 0u64
+    }
+    let rem = tokens % bs
+    if rem == 0u64 {
+        return tokens
+    }
+    let pad = bs - rem
+    if tokens > std.u64.MAX - pad {
+        fail EngineError.InvalidConfig { msg: "$flag overflows block alignment" }
+    }
+    tokens + pad
+}
+
+/// Resolves unified KV pool settings (`--kv-cache-tokens`, `--gpu-kv-tokens`, `--max-seq-len`)
+/// into active KV blocks, tiered GPU hot blocks, and Host L2 prefix cache tokens without double allocation.
+pub fn ModelMeta.resolve_kv_pool_plan(m: ModelMeta, req: KvPoolRequest) -> KvPoolPlan fails { EngineError } {
+    let caps = m.resolve_capabilities()?
+    m.validate_kv_cache_dtype()?
+    let can_tier = caps.supports_tiered_kv && m.kv_cache_dtype == .Int4
+    let effective_prefix = req.prefix_caching && m.config.use_fp8 == 0u8
+    let bs = KV_BLOCK_SIZE.to_u64()
+    let max_active_tokens = MAX_KV_BLOCKS.to_u64() * bs
+    let max_total_tokens = 0xFFFFFFFFu64 * bs
+    let auto_tier_trigger = TIERED_KV_AUTO_TRIGGER_BLOCKS.to_u64() * bs
+    let auto_gpu_tokens = TIERED_KV_AUTO_GPU_BLOCKS.to_u64() * bs
+    let min_tiered_gpu = TIERED_KV_MIN_GPU_BLOCKS.to_u64() * bs
+    let native_max_pos = if m.max_position_embeddings > 0u32 {
+        std.num.min(m.max_position_embeddings.to_u64(), max_active_tokens)
+    } else {
+        262144u64
+    }
+
+    // Step 1: Resolve total_kv_tokens and provisional max_seq_len.
+    let total_kv_tokens = 0u64
+    let max_seq_len = 0u32
+    if req.kv_cache_tokens == 0u64 && req.max_seq_len == 0u32 {
+        max_seq_len = if native_max_pos == 0u64 { 4096u32 } else { std.num.min(4096u64, native_max_pos).to_u32() }
+        total_kv_tokens = std.num.max(8192u64, align_up_bs(max_seq_len.to_u64(), bs, "--max-seq-len")?)
+    } else if req.kv_cache_tokens == 0u64 {
+        let _ = context_blocks(req.max_seq_len)?
+        max_seq_len = req.max_seq_len
+        total_kv_tokens = std.num.max(8192u64, align_up_bs(max_seq_len.to_u64(), bs, "--max-seq-len")?)
+    } else {
+        total_kv_tokens = align_up_bs(req.kv_cache_tokens, bs, "--kv-cache-tokens")?
+        if total_kv_tokens > max_total_tokens {
+            fail EngineError.InvalidConfig { msg: "--kv-cache-tokens ($total_kv_tokens) exceeds uint32 page limit" }
+        }
+        if req.max_seq_len > 0u32 {
+            let _ = context_blocks(req.max_seq_len)?
+            let seq_aligned = align_up_bs(req.max_seq_len.to_u64(), bs, "--max-seq-len")?
+            if total_kv_tokens < seq_aligned {
+                fail EngineError.InvalidConfig {
+                    msg: "--kv-cache-tokens ($total_kv_tokens) must be at least --max-seq-len (${req.max_seq_len})"
+                }
+            }
+            max_seq_len = req.max_seq_len
+        } else {
+            max_seq_len = std.num.min(total_kv_tokens, native_max_pos).to_u32()
+        }
+    }
+
+    // Step 2: Resolve gpu_kv_tokens and adjust auto max_seq_len on non-tiered models.
+    let gpu_kv_tokens = 0u64
+    if req.gpu_kv_tokens > 0u64 {
+        gpu_kv_tokens = align_up_bs(req.gpu_kv_tokens, bs, "--gpu-kv-tokens")?
+        if gpu_kv_tokens > total_kv_tokens {
+            fail EngineError.InvalidConfig {
+                msg: "--gpu-kv-tokens ($gpu_kv_tokens) exceeds --kv-cache-tokens ($total_kv_tokens)"
+            }
+        }
+        if gpu_kv_tokens > max_active_tokens {
+            fail EngineError.InvalidConfig {
+                msg: "--gpu-kv-tokens ($gpu_kv_tokens) exceeds maximum GPU KV capacity"
+            }
+        }
+        if !can_tier {
+            if req.max_seq_len > 0u32 && align_up_bs(max_seq_len.to_u64(), bs, "--max-seq-len")? > gpu_kv_tokens {
+                fail EngineError.InvalidConfig {
+                    msg: "--max-seq-len ($max_seq_len) exceeds --gpu-kv-tokens ($gpu_kv_tokens); single sequences larger than GPU KV require a tiered-KV-capable model with --kv-cache-dtype int4"
+                }
+            } else if req.max_seq_len == 0u32 && max_seq_len.to_u64() > gpu_kv_tokens {
+                max_seq_len = gpu_kv_tokens.to_u32()
+            }
+        }
+    } else if total_kv_tokens <= auto_tier_trigger {
+        gpu_kv_tokens = total_kv_tokens
+    } else if can_tier {
+        gpu_kv_tokens = auto_gpu_tokens
+    } else if req.max_seq_len > 0u32 {
+        let seq_aligned = align_up_bs(max_seq_len.to_u64(), bs, "--max-seq-len")?
+        gpu_kv_tokens = std.num.min(total_kv_tokens, std.num.max(auto_gpu_tokens, seq_aligned))
+        if gpu_kv_tokens > max_active_tokens {
+            fail EngineError.InvalidConfig {
+                msg: "resolved GPU KV capacity ($gpu_kv_tokens) exceeds maximum GPU KV capacity"
+            }
+        }
+    } else {
+        gpu_kv_tokens = std.num.min(total_kv_tokens, auto_gpu_tokens)
+        max_seq_len = std.num.min(max_seq_len.to_u64(), gpu_kv_tokens).to_u32()
+    }
+
+    // Step 3: Split into (active_kv_blocks, gpu_kv_blocks_arg, host_l2_tokens).
+    let seq_aligned = align_up_bs(max_seq_len.to_u64(), bs, "--max-seq-len")?
+    let active_tokens = 0u64
+    let active_kv_blocks = 0u32
+    let gpu_kv_blocks_arg = 0u32
+    let host_l2_tokens = 0u64
+    if seq_aligned > gpu_kv_tokens {
+        // Tiered active KV pool (already validated can_tier == true).
+        if gpu_kv_tokens < min_tiered_gpu {
+            fail EngineError.InvalidConfig {
+                msg: "--gpu-kv-tokens must be at least $min_tiered_gpu tokens for tiered KV (got $gpu_kv_tokens)"
+            }
+        }
+        active_tokens = seq_aligned
+        if active_tokens > max_active_tokens {
+            fail EngineError.InvalidConfig {
+                msg: "active KV capacity ($active_tokens) exceeds maximum KV capacity"
+            }
+        }
+        active_kv_blocks = (active_tokens / bs).to_u32()
+        gpu_kv_blocks_arg = (gpu_kv_tokens / bs).to_u32()
+        host_l2_tokens = if effective_prefix && total_kv_tokens > active_tokens {
+            total_kv_tokens - active_tokens
+        } else {
+            0u64
+        }
+    } else {
+        // Pure GPU active KV pool.
+        active_tokens = gpu_kv_tokens
+        if active_tokens > max_active_tokens {
+            fail EngineError.InvalidConfig {
+                msg: "active KV capacity ($active_tokens) exceeds maximum GPU KV capacity"
+            }
+        }
+        active_kv_blocks = (active_tokens / bs).to_u32()
+        gpu_kv_blocks_arg = if can_tier && active_kv_blocks > TIERED_KV_AUTO_TRIGGER_BLOCKS {
+            active_kv_blocks
+        } else {
+            0u32
+        }
+        host_l2_tokens = if effective_prefix && total_kv_tokens > gpu_kv_tokens {
+            total_kv_tokens - gpu_kv_tokens
+        } else {
+            0u64
+        }
+    }
+
+    if host_l2_tokens / bs > 0xFFFFFFFFu64 {
+        fail EngineError.InvalidConfig {
+            msg: "host L2 KV capacity ($host_l2_tokens) exceeds uint32 page limit"
+        }
+    }
+
+    KvPoolPlan {
+        max_seq_len,
+        total_kv_tokens: if effective_prefix { total_kv_tokens } else { active_tokens },
+        gpu_kv_tokens,
+        active_kv_blocks,
+        gpu_kv_blocks_arg,
+        host_l2_tokens,
+    }
 }
