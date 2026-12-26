@@ -6248,8 +6248,17 @@ int32_t perfuse_cuda_submit_speculative_round(
     std::vector<int> mutated_seq_slots;
     try {
         if (!out_slot) throw std::runtime_error("null out_slot");
+        if (!seqs || num_seqs == 0) {
+            throw std::runtime_error("submit_speculative_round requires non-empty seqs");
+        }
         if (!state->finalized || !state->qwen4) {
             throw std::runtime_error("Qwen4 speculative rounds mode is not enabled and finalized");
+        }
+        // Pre-allocate seq_id list before mutating pending state so OOM cannot wedge pending=true.
+        std::vector<uint64_t> round_seqs;
+        round_seqs.reserve(num_seqs);
+        for (size_t i = 0; i < num_seqs; ++i) {
+            round_seqs.push_back(seqs[i].seq_id);
         }
         const bool any_step_pending = state->slots[0].pending || state->slots[1].pending;
         if (state->qwen4_dflash2 && state->qwen4_dflash2_rounds) {
@@ -6269,11 +6278,7 @@ int32_t perfuse_cuda_submit_speculative_round(
         } else {
             throw std::runtime_error("Qwen4 speculative rounds mode is not enabled and finalized");
         }
-        state->pending_spec_round_seqs.clear();
-        state->pending_spec_round_seqs.reserve(num_seqs);
-        for (size_t i = 0; i < num_seqs; ++i) {
-            state->pending_spec_round_seqs.push_back(seqs[i].seq_id);
-        }
+        state->pending_spec_round_seqs = std::move(round_seqs);
         return 0;
     } catch (const std::exception& e) {
         if (mutated_gpu) {

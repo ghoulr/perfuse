@@ -6202,6 +6202,19 @@ void test_dflash2_end_to_end() {
         bad = good_df;
         bad.block_size = 1;
         require(perfuse_cuda_configure_dflash2(h_df, &bad, 4, 256, 0) != 0, "13a block_size < 2 must fail");
+        bad = good_df;
+        bad.num_attention_heads = 33554433u;
+        bad.num_key_value_heads = 1u;
+        bad.head_dim = 128u;
+        require(perfuse_cuda_configure_dflash2(h_df, &bad, 4, 256, 0) != 0, "13a q_dim overflow must fail");
+        bad = good_df;
+        bad.num_attention_heads = 8388608u;
+        bad.num_key_value_heads = 8388608u;
+        bad.head_dim = 128u;
+        require(perfuse_cuda_configure_dflash2(h_df, &bad, 4, 256, 0) != 0, "13a qkv_dim overflow must fail");
+        bad = good_df;
+        bad.intermediate_size = 0x40000001u;
+        require(perfuse_cuda_configure_dflash2(h_df, &bad, 4, 256, 0) != 0, "13a 2*intermediate overflow must fail");
         require(perfuse_cuda_configure_dflash2(h_df, &good_df, 999, 256, 0) != 0, "13a bad ngram_size must fail");
         require(perfuse_cuda_configure_dflash2(h_df, &good_df, 4, 0, 0) != 0, "13a zero ngram_window must fail");
 
@@ -6656,7 +6669,127 @@ void test_dflash2_end_to_end() {
 
         run_stochastic_suite(1, "block_verification=1");
         run_stochastic_suite(0, "block_verification=0");
-        std::printf("[PASS] Test 13c: DFlash2 stochastic (T>0) + penalties + Block Verification + B=1 & B=4 CUDA Graph == Eager bit-exact + dflash_aux_hidden_rows updated\n");
+
+        // 13c-2: Pending-round preempt_seq advances seeded verifier RNG step on collect (no RNG reuse),
+        //        while pending-round release_seq erases RNG state cleanly without resurrection!
+        {
+            auto df_cfg = make_synth_dflash2_cfg(256, 256, 8, 64, 1);
+            MiniQwen4Model m_rng;
+            m_rng.build(false, false, 4, false, 256, 0, 256, 256, 64, 4, 32, 0, false, &df_cfg, 0);
+            const std::vector<uint32_t> pr = {10, 21, 32, 43, 54, 65, 76, 87};
+            const std::vector<int32_t> bt = {0, 1, 2, 3, 4, 5, 6, 7};
+            const PerfuseCudaSamplingParams greedy{0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 1.0f};
+            const PerfuseCudaSamplingParams sp{1.5f, 1.0f, 0u, 7777u, 0.0f, 0.0f, 1.0f};
+            const std::vector<uint32_t> fixed_ext = {1, 2, 3, 4, 5, 6, 7};
+
+            auto prefill_rng = [&](uint64_t sid, PerfuseCudaSamplingParams p) -> uint32_t {
+                const size_t P = pr.size();
+                std::vector<uint32_t> pos(P);
+                std::vector<int32_t> slots(P);
+                for (size_t i = 0; i < P; ++i) {
+                    pos[i] = static_cast<uint32_t>(i);
+                    slots[i] = bt[i / m_rng.block_size] * static_cast<int32_t>(m_rng.block_size) +
+                               static_cast<int32_t>(i % m_rng.block_size);
+                }
+                uint32_t qs[2] = {0u, static_cast<uint32_t>(P)}, ctx[1] = {static_cast<uint32_t>(P)};
+                uint32_t si[1] = {static_cast<uint32_t>(P - 1)}, ticket = 0, tok0 = 0;
+                require_api(perfuse_cuda_submit_step(
+                    m_rng.handle, pr.data(), P, nullptr, 0, pos.data(), P, slots.data(), P,
+                    qs, 2, ctx, 1, &sid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+                    si, 1, &sid, 1, &p, 1, nullptr, 0, &ticket), "13c-2 prefill");
+                require_api(perfuse_cuda_collect_step(m_rng.handle, ticket, &tok0, 1), "13c-2 collect");
+                return tok0;
+            };
+
+            auto run_probe_rounds = [&](uint64_t sid, uint32_t anchor) {
+                std::vector<uint32_t> out_all;
+                uint32_t kv_p = static_cast<uint32_t>(pr.size());
+                uint32_t cur = anchor;
+                for (int r = 0; r < 2; ++r) {
+                    PerfuseCudaSpecSeq ss{sid, cur, kv_p, kv_p, 7u, PERFUSE_CUDA_SPEC_PROPOSER_BLOCK,
+                                          0u, static_cast<uint32_t>(bt.size()), 0u, sp};
+                    uint32_t rslot = 0, cnt = 0, sfx = 0;
+                    std::vector<uint32_t> out(8);
+                    require_api(perfuse_cuda_submit_speculative_round(
+                        m_rng.handle, &ss, 1, bt.data(), bt.size(),
+                        fixed_ext.data(), fixed_ext.size(), &rslot), "13c-2 probe submit");
+                    require_api(perfuse_cuda_collect_speculative_round(
+                        m_rng.handle, rslot, out.data(), 8, &cnt, 1, &sfx, 1), "13c-2 probe collect");
+                    for (uint32_t k = 0; k < cnt; ++k) out_all.push_back(out[k]);
+                    cur = out[cnt - 1];
+                    kv_p += cnt;
+                }
+                return out_all;
+            };
+
+            // Reference at sample_steps == 1 (stale step if I4 bug occurred).
+            const uint64_t sid_step1 = 3500;
+            uint32_t tok0_ref = prefill_rng(sid_step1, sp);
+            auto probe_step1 = run_probe_rounds(sid_step1, tok0_ref);
+            perfuse_cuda_release_seq(m_rng.handle, sid_step1);
+
+            // Reference A: preempt AFTER collect -> sample_steps == 1 + A0.
+            const uint64_t sid_after = 3501;
+            uint32_t tok0_a = prefill_rng(sid_after, sp);
+            require(tok0_a == tok0_ref, "13c-2 tok0_a mismatch");
+            PerfuseCudaSpecSeq ss_a{sid_after, tok0_a, static_cast<uint32_t>(pr.size()),
+                                    static_cast<uint32_t>(pr.size()), 7u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
+                                    0u, static_cast<uint32_t>(bt.size()), 0u, sp};
+            uint32_t rslot_a = 0, cnt_a = 0, sfx_a = 0;
+            std::vector<uint32_t> r0_a(8);
+            require_api(perfuse_cuda_submit_speculative_round(
+                m_rng.handle, &ss_a, 1, bt.data(), bt.size(), nullptr, 0, &rslot_a), "13c-2 A submit");
+            require_api(perfuse_cuda_collect_speculative_round(
+                m_rng.handle, rslot_a, r0_a.data(), 8, &cnt_a, 1, &sfx_a, 1), "13c-2 A collect");
+            perfuse_cuda_preempt_seq(m_rng.handle, sid_after);
+            (void)prefill_rng(sid_after, greedy);
+            auto probe_after = run_probe_rounds(sid_after, tok0_a);
+            perfuse_cuda_release_seq(m_rng.handle, sid_after);
+
+            // Case B: preempt WHILE pending, then collect -> must advance sample_steps to 1 + A0!
+            const uint64_t sid_pend = 3502;
+            uint32_t tok0_b = prefill_rng(sid_pend, sp);
+            require(tok0_b == tok0_ref, "13c-2 tok0_b mismatch");
+            PerfuseCudaSpecSeq ss_b = ss_a;
+            ss_b.seq_id = sid_pend;
+            uint32_t rslot_b = 0, cnt_b = 0, sfx_b = 0;
+            std::vector<uint32_t> r0_b(8);
+            require_api(perfuse_cuda_submit_speculative_round(
+                m_rng.handle, &ss_b, 1, bt.data(), bt.size(), nullptr, 0, &rslot_b), "13c-2 B submit");
+            perfuse_cuda_preempt_seq(m_rng.handle, sid_pend);
+            require_api(perfuse_cuda_collect_speculative_round(
+                m_rng.handle, rslot_b, r0_b.data(), 8, &cnt_b, 1, &sfx_b, 1), "13c-2 B collect");
+            require(cnt_b == cnt_a && r0_b == r0_a, "13c-2 preempt-while-pending altered collected round!");
+            (void)prefill_rng(sid_pend, greedy);
+            auto probe_pend = run_probe_rounds(sid_pend, tok0_b);
+            perfuse_cuda_release_seq(m_rng.handle, sid_pend);
+
+            require(probe_pend == probe_after,
+                    "13c-2 preempt-while-pending failed to advance seeded verifier RNG step!");
+            require(probe_pend != probe_step1,
+                    "13c-2 resumed sequence reused stale verifier RNG step 1!");
+
+            // Case C: release_seq WHILE pending, then collect -> must NOT resurrect sample_steps!
+            const uint64_t sid_rel = 3503;
+            uint32_t tok0_c = prefill_rng(sid_rel, sp);
+            PerfuseCudaSpecSeq ss_c = ss_a;
+            ss_c.seq_id = sid_rel;
+            uint32_t rslot_c = 0, cnt_c = 0, sfx_c = 0;
+            std::vector<uint32_t> r0_c(8);
+            require_api(perfuse_cuda_submit_speculative_round(
+                m_rng.handle, &ss_c, 1, bt.data(), bt.size(), nullptr, 0, &rslot_c), "13c-2 C submit");
+            perfuse_cuda_release_seq(m_rng.handle, sid_rel);
+            require_api(perfuse_cuda_collect_speculative_round(
+                m_rng.handle, rslot_c, r0_c.data(), 8, &cnt_c, 1, &sfx_c, 1), "13c-2 C collect");
+            // Reusing sid_rel must start fresh at step 0 -> prefill takes step 0, probe starts at step 1!
+            uint32_t tok0_c_reuse = prefill_rng(sid_rel, sp);
+            require(tok0_c_reuse == tok0_c, "13c-2 released seq_id reused stale sample_steps on prefill!");
+            auto probe_rel_reuse = run_probe_rounds(sid_rel, tok0_c_reuse);
+            perfuse_cuda_release_seq(m_rng.handle, sid_rel);
+            require(probe_rel_reuse == probe_step1,
+                    "13c-2 collect resurrected sample_steps after release_seq while pending!");
+        }
+        std::printf("[PASS] Test 13c: DFlash2 stochastic (T>0) + penalties + Block Verification + B=1 & B=4 CUDA Graph == Eager bit-exact + pending preempt/release RNG semantics\n");
     }
 
     // --- 13d: 31-token Wide-Suffix Hybrid Mode (B=1, W=31, T=0 bit-exact & T>0 Graph==Eager + Ring KV commit) ---
@@ -6761,30 +6894,86 @@ void test_dflash2_end_to_end() {
         std::printf("[PASS] Test 13d: DFlash2 31-token Wide-Suffix hybrid mode (T=0 bit-exact, T>0 Graph==Eager, Ring KV commit verified)\n");
     }
 
-    // --- 13e: Prefix Cache Checkpoint Save/Offload/Load/Restore + Snapshot + Vision (kv_pos != rope_pos) ---
+    // --- 13e: Prefix Cache Checkpoint + Physical KV/d_history Migration (CoW & Host L2) + Snapshot + Vision ---
     {
-        auto df_cfg = make_synth_dflash2_cfg(256, 256, 8, 64, 1);
-        MiniQwen4Model model;
-        model.build(false, true, 4, false, 256, 0, 256, 256, 64, 4, 32, 0, false, &df_cfg, 0);
-        require_api(perfuse_cuda_state_pool_configure(model.handle, 256, 4, 4), "13e state_pool_configure");
-
-        auto make_bt = [&](int seq_idx) {
-            std::vector<int32_t> bt(8);
-            for (int b = 0; b < 8; ++b) bt[b] = seq_idx * 8 + b;
-            return bt;
-        };
         const PerfuseCudaSamplingParams greedy{0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 1.0f};
 
-        // 13e-1: Text prefix (16 tokens, block-aligned) -> checkpoint save + Host L2 offload/reload + restore
-        //        -> tail prefill (4 tokens) -> DFlash2 rounds -> bit-exact with fresh 20-token ordinary greedy!
-        const std::vector<uint32_t> full_prompt = {
-            10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160,
-            17, 27, 37, 47
-        };
-        constexpr uint32_t PREFIX = 16u;
-        auto ref_full = model.run_ordinary_greedy(5000, full_prompt, make_bt(0), 20);
+        // 13e-1: Text prefix (128 tokens = 8 blocks, V=128, ngram_size=1, wide_suffix=1)
+        //        -> checkpoint save + prefix_snapshot + GPU CoW copy (0..7 -> 16..23) + Host L2 KV+d_history offload
+        //        -> clobber original blocks 0..7 with all-zeros
+        //        -> reload Host L2 KV+d_history into disjoint blocks 32..39
+        //        -> verify BOTH migrated CoW (16..23) and Host L2 (32..39) produce bit-exact decode AND
+        //           migrated paged d_history triggers suffix_ready==1 + W=31 wide-suffix round!
         {
-            auto bt0 = make_bt(0);
+            auto df_cfg = make_synth_dflash2_cfg(256, 128, 8, 64, 1);
+            MiniQwen4Model model;
+            model.build(false, false, 1, false, 128, 0, 256, 256, 64, 4, 64, 0, false, &df_cfg, 1);
+            require_api(perfuse_cuda_state_pool_configure(model.handle, 512, 4, 4), "13e state_pool_configure");
+
+            auto make_bt_base = [&](int base_blk) {
+                std::vector<int32_t> bt(16);
+                for (int b = 0; b < 16; ++b) bt[b] = base_blk + b;
+                return bt;
+            };
+            constexpr uint32_t PREFIX = 128u;
+            constexpr uint32_t PREFIX_BLKS = PREFIX / 16u; // 8 blocks
+            std::vector<uint32_t> prefix_prompt(PREFIX);
+            std::iota(prefix_prompt.begin(), prefix_prompt.end(), 0u);
+            std::vector<uint32_t> full_prompt = prefix_prompt;
+            const uint32_t tail_toks[4] = {17u, 27u, 37u, 47u};
+            full_prompt.insert(full_prompt.end(), tail_toks, tail_toks + 4);
+
+            auto bt0 = make_bt_base(0);
+            auto ref_prefix = model.run_ordinary_greedy(5000, prefix_prompt, bt0, 40);
+            // Reference for split prefill (128 prefix + 4 tail -> ordinary 1-token greedy decode),
+            // matching exact chunked-GDN vs short-tail execution boundary.
+            std::vector<uint32_t> ref_full;
+            {
+                const uint64_t sid_ref = 5009;
+                std::vector<uint32_t> ppos(PREFIX);
+                std::vector<int32_t> pslots(PREFIX);
+                for (uint32_t i = 0; i < PREFIX; ++i) {
+                    ppos[i] = i;
+                    pslots[i] = bt0[i / model.block_size] * static_cast<int32_t>(model.block_size) +
+                                static_cast<int32_t>(i % model.block_size);
+                }
+                uint32_t pqs[2] = {0u, PREFIX}, pctx[1] = {PREFIX}, ptkt = 0;
+                require_api(perfuse_cuda_submit_step(
+                    model.handle, prefix_prompt.data(), PREFIX, nullptr, 0, ppos.data(), PREFIX, pslots.data(), PREFIX,
+                    pqs, 2, pctx, 1, &sid_ref, 1, bt0.data(), bt0.size(), static_cast<uint32_t>(bt0.size()),
+                    nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, &ptkt), "13e ref prefix");
+                require_api(perfuse_cuda_collect_step(model.handle, ptkt, nullptr, 0), "13e ref prefix collect");
+
+                std::vector<uint32_t> tpos(4);
+                std::vector<int32_t> tslots(4);
+                for (uint32_t i = 0; i < 4; ++i) {
+                    uint32_t p = PREFIX + i;
+                    tpos[i] = p;
+                    tslots[i] = bt0[p / model.block_size] * static_cast<int32_t>(model.block_size) +
+                                static_cast<int32_t>(p % model.block_size);
+                }
+                uint32_t tqs[2] = {0u, 4u}, tctx[1] = {PREFIX + 4u}, tsi[1] = {3u}, ttkt = 0, tok = 0;
+                require_api(perfuse_cuda_submit_step(
+                    model.handle, tail_toks, 4, nullptr, 0, tpos.data(), 4, tslots.data(), 4,
+                    tqs, 2, tctx, 1, &sid_ref, 1, bt0.data(), bt0.size(), static_cast<uint32_t>(bt0.size()),
+                    tsi, 1, &sid_ref, 1, &greedy, 1, nullptr, 0, &ttkt), "13e ref tail");
+                require_api(perfuse_cuda_collect_step(model.handle, ttkt, &tok, 1), "13e ref tail collect");
+                ref_full.push_back(tok);
+                for (int step = 1; step < 20; ++step) {
+                    uint32_t pos_d = PREFIX + 4u + static_cast<uint32_t>(step - 1);
+                    int32_t sl_d = bt0[pos_d / model.block_size] * static_cast<int32_t>(model.block_size) +
+                                   static_cast<int32_t>(pos_d % model.block_size);
+                    uint32_t dqs[2] = {0u, 1u}, dctx[1] = {pos_d + 1u}, dsi[1] = {0u}, dtkt = 0;
+                    require_api(perfuse_cuda_submit_step(
+                        model.handle, &tok, 1, nullptr, 0, &pos_d, 1, &sl_d, 1,
+                        dqs, 2, dctx, 1, &sid_ref, 1, bt0.data(), bt0.size(), static_cast<uint32_t>(bt0.size()),
+                        dsi, 1, &sid_ref, 1, &greedy, 1, nullptr, 0, &dtkt), "13e ref decode");
+                    require_api(perfuse_cuda_collect_step(model.handle, dtkt, &tok, 1), "13e ref decode collect");
+                    ref_full.push_back(tok);
+                }
+                perfuse_cuda_release_seq(model.handle, sid_ref);
+            }
+
             const uint64_t sid_src = 5001;
             std::vector<uint32_t> pos(PREFIX);
             std::vector<int32_t> slots(PREFIX);
@@ -6793,49 +6982,126 @@ void test_dflash2_end_to_end() {
                 slots[i] = bt0[i / model.block_size] * static_cast<int32_t>(model.block_size) +
                            static_cast<int32_t>(i % model.block_size);
             }
-            uint32_t qs[2] = {0u, PREFIX}, ctx[1] = {PREFIX}, ticket = 0;
+            uint32_t qs[2] = {0u, PREFIX}, ctx[1] = {PREFIX}, si[1] = {PREFIX - 1u};
+            uint32_t ticket = 0, tok_at_prefix = 0;
             require_api(perfuse_cuda_submit_step(
-                model.handle, full_prompt.data(), PREFIX, nullptr, 0, pos.data(), PREFIX, slots.data(), PREFIX,
+                model.handle, prefix_prompt.data(), PREFIX, nullptr, 0, pos.data(), PREFIX, slots.data(), PREFIX,
                 qs, 2, ctx, 1, &sid_src, 1, bt0.data(), bt0.size(), static_cast<uint32_t>(bt0.size()),
-                nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, &ticket), "13e prefix prefill");
-            require_api(perfuse_cuda_collect_step(model.handle, ticket, nullptr, 0), "13e prefix collect");
+                si, 1, &sid_src, 1, &greedy, 1, nullptr, 0, &ticket), "13e prefix prefill");
+            require_api(perfuse_cuda_collect_step(model.handle, ticket, &tok_at_prefix, 1), "13e prefix collect");
+            require(tok_at_prefix == ref_prefix[0], "13e tok_at_prefix mismatch");
 
-            // Save BOTH multi-tier checkpoint and solo prefix snapshot.
             uint64_t ckpt_id = 0;
             require_api(perfuse_cuda_checkpoint_save(
-                model.handle, sid_src, PREFIX, full_prompt.data() + PREFIX - 2, 2, &ckpt_id), "13e ckpt save");
+                model.handle, sid_src, PREFIX, prefix_prompt.data() + PREFIX - 2, 2, &ckpt_id), "13e ckpt save");
             require(perfuse_cuda_qwen4_save_prefix_snapshot(
-                model.handle, sid_src, PREFIX, full_prompt.data() + PREFIX - 2, 2) == 1, "13e snap save");
-            perfuse_cuda_release_seq(model.handle, sid_src);
+                model.handle, sid_src, PREFIX, prefix_prompt.data() + PREFIX - 2, 2) == 1, "13e snap save");
 
-            // Offload checkpoint to Host L2 and reload back to GPU L1.
+            // Migrate physical blocks 0..7 via BOTH GPU CoW (16..23) and Host L2 offload (slots 0..7).
+            std::vector<uint32_t> src_blks(PREFIX_BLKS), cow_blks(PREFIX_BLKS), dst_l2_blks(PREFIX_BLKS);
+            std::vector<uint32_t> hslots(PREFIX_BLKS);
+            std::vector<uint64_t> hgens(PREFIX_BLKS, 0u);
+            for (uint32_t b = 0; b < PREFIX_BLKS; ++b) {
+                src_blks[b] = b;
+                cow_blks[b] = 16u + b;
+                dst_l2_blks[b] = 32u + b;
+                hslots[b] = b;
+            }
+            require_api(perfuse_cuda_kv_copy_blocks(
+                model.handle, src_blks.data(), PREFIX_BLKS, cow_blks.data(), PREFIX_BLKS), "13e kv copy_blocks");
+            uint64_t op_off = 0;
+            require_api(perfuse_cuda_kv_offload_async(
+                model.handle, src_blks.data(), PREFIX_BLKS, hslots.data(), PREFIX_BLKS,
+                hgens.data(), PREFIX_BLKS, &op_off), "13e kv offload");
+            require(perfuse_cuda_kv_transfer_sync(model.handle, op_off) == 1, "13e kv offload sync");
+
             require(perfuse_cuda_checkpoint_offload_async(model.handle, ckpt_id) == 1, "13e ckpt offload");
             require(perfuse_cuda_checkpoint_sync(model.handle, ckpt_id) == PERFUSE_CUDA_CKPT_READY_HOST, "13e ckpt on host");
+            perfuse_cuda_release_seq(model.handle, sid_src);
+
+            // Clobber original physical blocks 0..7 with all-zero prompt so KV and d_history on 0..7 are overwritten!
+            {
+                std::vector<uint32_t> zeros(PREFIX, 0u);
+                const uint64_t sid_clob = 5099;
+                uint32_t c_tkt = 0;
+                require_api(perfuse_cuda_submit_step(
+                    model.handle, zeros.data(), PREFIX, nullptr, 0, pos.data(), PREFIX, slots.data(), PREFIX,
+                    qs, 2, ctx, 1, &sid_clob, 1, bt0.data(), bt0.size(), static_cast<uint32_t>(bt0.size()),
+                    nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, &c_tkt), "13e clobber prefill");
+                require_api(perfuse_cuda_collect_step(model.handle, c_tkt, nullptr, 0), "13e clobber collect");
+                perfuse_cuda_release_seq(model.handle, sid_clob);
+            }
+
+            // Reload checkpoint to GPU L1 and Host L2 KV+d_history into disjoint physical blocks 32..39.
             require_api(perfuse_cuda_checkpoint_load_async(model.handle, ckpt_id), "13e ckpt load");
             require(perfuse_cuda_checkpoint_sync(model.handle, ckpt_id) == PERFUSE_CUDA_CKPT_READY_GPU, "13e ckpt on gpu");
+            uint64_t op_ld = 0;
+            require_api(perfuse_cuda_kv_load_async(
+                model.handle, hslots.data(), PREFIX_BLKS, hgens.data(), PREFIX_BLKS,
+                dst_l2_blks.data(), PREFIX_BLKS, &op_ld), "13e kv load to 32..39");
+            require(perfuse_cuda_kv_transfer_sync(model.handle, op_ld) == 1, "13e kv load sync");
 
-            auto run_after_restore = [&](uint64_t dst_sid, bool use_snap) {
+            // (a) Direct restore at PREFIX (no tail tokens) on disjoint blocks 32..39 (Host L2) and 16..23 (CoW):
+            //     proves paged d_history actually migrated and drives suffix_ready==1 + W=31 wide-suffix!
+            auto verify_direct_migrated = [&](uint64_t dst_sid, const std::vector<int32_t>& bt_mig, bool use_snap) {
                 if (use_snap) {
                     require_api(perfuse_cuda_qwen4_restore_prefix_snapshot(model.handle, dst_sid, PREFIX), "13e snap restore");
                 } else {
                     require_api(perfuse_cuda_checkpoint_restore(
-                        model.handle, ckpt_id, dst_sid, PREFIX, full_prompt.data() + PREFIX - 2, 2), "13e ckpt restore");
+                        model.handle, ckpt_id, dst_sid, PREFIX, prefix_prompt.data() + PREFIX - 2, 2), "13e ckpt restore");
                 }
-                // Reuse same physical prefix block bt0[0], fresh tail blocks from bt0[1..].
-                const uint32_t tail = static_cast<uint32_t>(full_prompt.size()) - PREFIX;
+                std::vector<uint32_t> got = {tok_at_prefix};
+                uint32_t kv_p = PREFIX;
+                const uint32_t widths[3] = {7u, 31u, 7u};
+                bool proved_nonzero_history_match = false;
+                for (int r = 0; r < 3; ++r) {
+                    const uint32_t W = widths[r];
+                    PerfuseCudaSpecSeq ss{dst_sid, got.back(), kv_p, kv_p, W, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
+                                          0u, static_cast<uint32_t>(bt_mig.size()), 0u, greedy};
+                    uint32_t rslot = 0, cnt = 0, sfx = 0;
+                    std::vector<uint32_t> out(W + 1);
+                    require_api(perfuse_cuda_submit_speculative_round(
+                        model.handle, &ss, 1, bt_mig.data(), bt_mig.size(), nullptr, 0, &rslot), "13e mig submit");
+                    require_api(perfuse_cuda_collect_speculative_round(
+                        model.handle, rslot, out.data(), out.size(), &cnt, 1, &sfx, 1), "13e mig collect");
+                    require(cnt >= 1 && cnt <= W + 1, "13e mig count");
+                    require(sfx == 1u, "13e migrated d_history must report suffix_ready == 1!");
+                    if (out[cnt - 1] != 0u) proved_nonzero_history_match = true;
+                    for (uint32_t k = 0; k < cnt; ++k) got.push_back(out[k]);
+                    kv_p += cnt;
+                }
+                perfuse_cuda_release_seq(model.handle, dst_sid);
+                require(proved_nonzero_history_match, "13e expected non-zero token suffix match from migrated d_history");
+                require(got.size() <= ref_prefix.size(), "13e mig exceeded ref_prefix");
+                for (size_t i = 0; i < got.size(); ++i) {
+                    require(got[i] == ref_prefix[i], "13e migrated direct restore diverged!");
+                }
+            };
+
+            auto bt_l2 = make_bt_base(32);
+            auto bt_cow = make_bt_base(16);
+            verify_direct_migrated(5002, bt_l2, false);
+            verify_direct_migrated(5003, bt_cow, true);
+
+            // (b) Tail prefill (4 tokens into fresh block 40) after Host L2 restore on disjoint blocks 32..47.
+            {
+                const uint64_t dst_sid = 5004;
+                require_api(perfuse_cuda_checkpoint_restore(
+                    model.handle, ckpt_id, dst_sid, PREFIX, prefix_prompt.data() + PREFIX - 2, 2), "13e tail ckpt restore");
+                const uint32_t tail = 4u;
                 std::vector<uint32_t> tpos(tail);
                 std::vector<int32_t> tslots(tail);
                 for (uint32_t i = 0; i < tail; ++i) {
                     uint32_t p = PREFIX + i;
                     tpos[i] = p;
-                    tslots[i] = bt0[p / model.block_size] * static_cast<int32_t>(model.block_size) +
+                    tslots[i] = bt_l2[p / model.block_size] * static_cast<int32_t>(model.block_size) +
                                 static_cast<int32_t>(p % model.block_size);
                 }
                 uint32_t tqs[2] = {0u, tail}, tctx[1] = {PREFIX + tail}, tsi[1] = {tail - 1u};
                 uint32_t tslot = 0, tok0 = 0;
                 require_api(perfuse_cuda_submit_step(
-                    model.handle, full_prompt.data() + PREFIX, tail, nullptr, 0, tpos.data(), tail, tslots.data(), tail,
-                    tqs, 2, tctx, 1, &dst_sid, 1, bt0.data(), bt0.size(), static_cast<uint32_t>(bt0.size()),
+                    model.handle, tail_toks, tail, nullptr, 0, tpos.data(), tail, tslots.data(), tail,
+                    tqs, 2, tctx, 1, &dst_sid, 1, bt_l2.data(), bt_l2.size(), static_cast<uint32_t>(bt_l2.size()),
                     tsi, 1, &dst_sid, 1, &greedy, 1, nullptr, 0, &tslot), "13e tail prefill");
                 require_api(perfuse_cuda_collect_step(model.handle, tslot, &tok0, 1), "13e tail collect");
 
@@ -6843,90 +7109,102 @@ void test_dflash2_end_to_end() {
                 uint32_t kv_p = PREFIX + tail;
                 while (static_cast<int>(got.size()) < 20) {
                     PerfuseCudaSpecSeq ss{dst_sid, got.back(), kv_p, kv_p, 7u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
-                                          0u, static_cast<uint32_t>(bt0.size()), 0u, greedy};
+                                          0u, static_cast<uint32_t>(bt_l2.size()), 0u, greedy};
                     uint32_t rslot = 0, cnt = 0, sfx = 0;
                     std::vector<uint32_t> out(8);
                     require_api(perfuse_cuda_submit_speculative_round(
-                        model.handle, &ss, 1, bt0.data(), bt0.size(), nullptr, 0, &rslot), "13e spec submit");
+                        model.handle, &ss, 1, bt_l2.data(), bt_l2.size(), nullptr, 0, &rslot), "13e tail spec submit");
                     require_api(perfuse_cuda_collect_speculative_round(
-                        model.handle, rslot, out.data(), 8, &cnt, 1, &sfx, 1), "13e spec collect");
+                        model.handle, rslot, out.data(), 8, &cnt, 1, &sfx, 1), "13e tail spec collect");
                     for (uint32_t k = 0; k < cnt && static_cast<int>(got.size()) < 20; ++k) got.push_back(out[k]);
                     kv_p += cnt;
                 }
                 perfuse_cuda_release_seq(model.handle, dst_sid);
-                require(got == ref_full, use_snap ? "13e snapshot restore diverged!" : "13e checkpoint restore diverged!");
-            };
+                require(got == ref_full, "13e tail restore on migrated blocks diverged!");
+            }
 
-            run_after_restore(5002, false);
-            run_after_restore(5003, true);
+            perfuse_cuda_kv_host_free(model.handle, hslots.data(), PREFIX_BLKS, hgens.data(), PREFIX_BLKS);
             perfuse_cuda_checkpoint_free(model.handle, ckpt_id);
             perfuse_cuda_qwen4_clear_prefix_snapshot(model.handle);
+            std::printf("[PASS] Test 13e-1: DFlash2 Prefix Cache checkpoint + Host L2 & CoW disjoint block migration (KV + paged d_history suffix_ready==1 + W=31) + tail restore bit-exact\n");
         }
 
         // 13e-2: Vision (kv_position != rope_position) + DFlash2 post-vision speculative rounds + checkpoint restore!
-        if (model.has_vision) {
-            auto jpeg = make_tiny_jpeg_32x32();
-            uint64_t img_id = 0;
-            constexpr uint32_t ROWS = 2, COLS = 3, IMG_TOKS = ROWS * COLS, MROPE_DELTA = IMG_TOKS - 3u;
-            require_api(perfuse_cuda_encode_image(
-                model.handle, jpeg.data(), jpeg.size(), ROWS, COLS, &img_id), "13e encode_image");
-            std::vector<uint32_t> vprompt = {11, 12, 13, 250, 250, 250, 250, 250, 250, 40, 41, 42, 43};
-            std::vector<uint32_t> vpos = {0, 1, 2, 3, 3, 3, 3, 3, 3, 6, 7, 8, 9};
-            PerfuseCudaVisionSlice vslice{img_id, 3u, 0u, IMG_TOKS, 0u};
+        {
+            auto df_cfg = make_synth_dflash2_cfg(256, 256, 8, 64, 1);
+            MiniQwen4Model model;
+            model.build(false, true, 4, false, 256, 0, 256, 256, 64, 4, 32, 0, false, &df_cfg, 0);
+            require_api(perfuse_cuda_state_pool_configure(model.handle, 256, 4, 4), "13e-2 state_pool_configure");
 
-            auto vref = model.run_ordinary_greedy(5100, vprompt, make_bt(0), 18, &vslice, 1, &vpos, MROPE_DELTA);
-
-            auto bt = make_bt(1);
-            const uint64_t sid = 5101;
-            const size_t P = vprompt.size();
-            std::vector<int32_t> slots(P);
-            for (size_t i = 0; i < P; ++i) {
-                slots[i] = bt[i / model.block_size] * static_cast<int32_t>(model.block_size) +
-                           static_cast<int32_t>(i % model.block_size);
-            }
-            uint32_t qs[2] = {0u, static_cast<uint32_t>(P)}, ctx[1] = {static_cast<uint32_t>(P)}, si[1] = {static_cast<uint32_t>(P - 1)};
-            uint32_t ticket = 0, tok0 = 0;
-            require_api(perfuse_cuda_submit_step(
-                model.handle, vprompt.data(), P, nullptr, 0, vpos.data(), P, slots.data(), P,
-                qs, 2, ctx, 1, &sid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
-                si, 1, &sid, 1, &greedy, 1, &vslice, 1, &ticket), "13e vision prefill");
-            require_api(perfuse_cuda_collect_step(model.handle, ticket, &tok0, 1), "13e vision collect");
-
-            // Also save a checkpoint right after vision prefill to verify direct post-restore DFlash2 rounds!
-            uint64_t vckpt = 0;
-            require_api(perfuse_cuda_checkpoint_save(
-                model.handle, sid, static_cast<uint32_t>(P), vprompt.data() + P - 2, 2, &vckpt), "13e vckpt save");
-
-            auto run_vision_spec = [&](uint64_t use_sid) {
-                std::vector<uint32_t> vgot = {tok0};
-                uint32_t kv_p = static_cast<uint32_t>(P);
-                while (static_cast<int>(vgot.size()) < 18) {
-                    PerfuseCudaSpecSeq ss{use_sid, vgot.back(), kv_p, kv_p - MROPE_DELTA, 7u,
-                                          PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
-                                          0u, static_cast<uint32_t>(bt.size()), 0u, greedy};
-                    uint32_t rslot = 0, cnt = 0, sfx = 0;
-                    std::vector<uint32_t> out(8);
-                    require_api(perfuse_cuda_submit_speculative_round(
-                        model.handle, &ss, 1, bt.data(), bt.size(), nullptr, 0, &rslot), "13e vspec submit");
-                    require_api(perfuse_cuda_collect_speculative_round(
-                        model.handle, rslot, out.data(), 8, &cnt, 1, &sfx, 1), "13e vspec collect");
-                    for (uint32_t k = 0; k < cnt && static_cast<int>(vgot.size()) < 18; ++k) vgot.push_back(out[k]);
-                    kv_p += cnt;
-                }
-                perfuse_cuda_release_seq(model.handle, use_sid);
-                require(vgot == vref, "13e post-vision DFlash2 diverged from ordinary decode!");
+            auto make_bt = [&](int seq_idx) {
+                std::vector<int32_t> bt(8);
+                for (int b = 0; b < 8; ++b) bt[b] = seq_idx * 8 + b;
+                return bt;
             };
-            run_vision_spec(sid);
+            if (model.has_vision) {
+                auto jpeg = make_tiny_jpeg_32x32();
+                uint64_t img_id = 0;
+                constexpr uint32_t ROWS = 2, COLS = 3, IMG_TOKS = ROWS * COLS, MROPE_DELTA = IMG_TOKS - 3u;
+                require_api(perfuse_cuda_encode_image(
+                    model.handle, jpeg.data(), jpeg.size(), ROWS, COLS, &img_id), "13e encode_image");
+                std::vector<uint32_t> vprompt = {11, 12, 13, 250, 250, 250, 250, 250, 250, 40, 41, 42, 43};
+                std::vector<uint32_t> vpos = {0, 1, 2, 3, 3, 3, 3, 3, 3, 6, 7, 8, 9};
+                PerfuseCudaVisionSlice vslice{img_id, 3u, 0u, IMG_TOKS, 0u};
 
-            // Restore vision checkpoint into fresh seq_id 5102 (no tail prefill: DFlash2 Ring KV starts fresh at P).
-            require_api(perfuse_cuda_checkpoint_restore(
-                model.handle, vckpt, 5102, static_cast<uint32_t>(P), vprompt.data() + P - 2, 2), "13e vckpt restore");
-            run_vision_spec(5102);
+                auto vref = model.run_ordinary_greedy(5100, vprompt, make_bt(0), 18, &vslice, 1, &vpos, MROPE_DELTA);
 
-            perfuse_cuda_checkpoint_free(model.handle, vckpt);
-            perfuse_cuda_release_image(model.handle, img_id);
+                auto bt = make_bt(1);
+                const uint64_t sid = 5101;
+                const size_t P = vprompt.size();
+                std::vector<int32_t> slots(P);
+                for (size_t i = 0; i < P; ++i) {
+                    slots[i] = bt[i / model.block_size] * static_cast<int32_t>(model.block_size) +
+                               static_cast<int32_t>(i % model.block_size);
+                }
+                uint32_t qs[2] = {0u, static_cast<uint32_t>(P)}, ctx[1] = {static_cast<uint32_t>(P)}, si[1] = {static_cast<uint32_t>(P - 1)};
+                uint32_t ticket = 0, tok0 = 0;
+                require_api(perfuse_cuda_submit_step(
+                    model.handle, vprompt.data(), P, nullptr, 0, vpos.data(), P, slots.data(), P,
+                    qs, 2, ctx, 1, &sid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+                    si, 1, &sid, 1, &greedy, 1, &vslice, 1, &ticket), "13e vision prefill");
+                require_api(perfuse_cuda_collect_step(model.handle, ticket, &tok0, 1), "13e vision collect");
+
+                uint64_t vckpt = 0;
+                require_api(perfuse_cuda_checkpoint_save(
+                    model.handle, sid, static_cast<uint32_t>(P), vprompt.data() + P - 2, 2, &vckpt), "13e vckpt save");
+
+                auto run_vision_spec = [&](uint64_t use_sid) {
+                    std::vector<uint32_t> vgot = {tok0};
+                    uint32_t kv_p = static_cast<uint32_t>(P);
+                    while (static_cast<int>(vgot.size()) < 18) {
+                        PerfuseCudaSpecSeq ss{use_sid, vgot.back(), kv_p, kv_p - MROPE_DELTA, 7u,
+                                              PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
+                                              0u, static_cast<uint32_t>(bt.size()), 0u, greedy};
+                        uint32_t rslot = 0, cnt = 0, sfx = 0;
+                        std::vector<uint32_t> out(8);
+                        require_api(perfuse_cuda_submit_speculative_round(
+                            model.handle, &ss, 1, bt.data(), bt.size(), nullptr, 0, &rslot), "13e vspec submit");
+                        require_api(perfuse_cuda_collect_speculative_round(
+                            model.handle, rslot, out.data(), 8, &cnt, 1, &sfx, 1), "13e vspec collect");
+                        for (uint32_t k = 0; k < cnt && static_cast<int>(vgot.size()) < 18; ++k) vgot.push_back(out[k]);
+                        kv_p += cnt;
+                    }
+                    perfuse_cuda_release_seq(model.handle, use_sid);
+                    require(vgot == vref, "13e post-vision DFlash2 diverged from ordinary decode!");
+                };
+                run_vision_spec(sid);
+
+                require_api(perfuse_cuda_checkpoint_restore(
+                    model.handle, vckpt, 5102, static_cast<uint32_t>(P), vprompt.data() + P - 2, 2), "13e vckpt restore");
+                run_vision_spec(5102);
+
+                perfuse_cuda_checkpoint_free(model.handle, vckpt);
+                perfuse_cuda_release_image(model.handle, img_id);
+                std::printf("[PASS] Test 13e-2: DFlash2 Vision (kv_pos != rope_pos) + checkpoint restore bit-exact\n");
+            } else {
+                std::printf("[SKIP] Test 13e-2: DFlash2 Vision skipped (nvJPEG not enabled in build)\n");
+            }
         }
-        std::printf("[PASS] Test 13e: DFlash2 Prefix Cache checkpoint (Host L2 roundtrip) + prefix_snapshot + Vision (kv_pos != rope_pos) bit-exact\n");
     }
 
     // --- 13f: working_pool_info (includes DFlash2 slot_bytes) & trim_working_pool (reclaims Ring KV + invalidates graphs) ---

@@ -450,14 +450,17 @@ struct RoundsEngine {
     }
 
     void ensure_onehot_ones(int count, cudaStream_t stream) {
-        if (count <= onehot_q_ones_cap) return;
-        const int cap = std::max(count, std::max(static_cast<int>(WIDE_VERIFY_ROWS), onehot_q_ones_cap * 2));
+        if (count <= 0) return;
+        if (d_onehot_q_ones.ptr && count <= onehot_q_ones_cap) return;
+        const int prev_cap = d_onehot_q_ones.ptr ? onehot_q_ones_cap : 0;
+        const int cap = std::max(count, std::max(static_cast<int>(WIDE_VERIFY_ROWS), prev_cap * 2));
+        onehot_q_ones_cap = 0;
         if (d_onehot_q_ones.ensure(static_cast<size_t>(cap) * sizeof(float))) {
             ++ws_buf_gen;
         }
-        onehot_q_ones_cap = cap;
         dflash2_fill_ones_kernel<<<(cap + 255) / 256, 256, 0, stream>>>(d_onehot_q_ones.as<float>(), cap);
         check_cuda(cudaGetLastError(), "dflash2_fill_ones_kernel");
+        onehot_q_ones_cap = cap;
     }
 
     template <typename State>
@@ -855,24 +858,6 @@ struct RoundsEngine {
         mutated_seq_slots.reserve(B);
         for (const auto& info : infos) mutated_seq_slots.push_back(info.seq_slot);
 
-        // Assign independent Philox RNG streams for target verifier and draft selector.
-        for (size_t s = 0; s < B; ++s) {
-            auto& info = infos[s];
-            if (info.stochastic) {
-                info.rng_seed = info.raw_sampling.seed
-                    ? static_cast<uint64_t>(info.raw_sampling.seed)
-                    : st.random_seed;
-                if (info.raw_sampling.seed != 0) {
-                    info.rng_step_base = st.sample_steps[info.seq_id];
-                    info.draft_rng_step = draft_rng_steps[info.seq_id]++;
-                } else {
-                    info.rng_step_base = st.unseeded_step;
-                    st.unseeded_step += (info.drafts + 1u);
-                    info.draft_rng_step = unseeded_draft_step++;
-                }
-            }
-        }
-
         const uint32_t W_uniform = uniform_widths ? infos[0].drafts : 0u;
         const bool can_use_graph = !disable_graph &&
             B >= 1 && B <= GRAPH_MAX_B &&
@@ -922,8 +907,10 @@ struct RoundsEngine {
         } else {
             ensure_onehot_ones(static_cast<int>(total_drafts), st.stream);
         }
-        if (static_cast<int>(total_rows) > sv_row_states_cap) {
-            const int new_cap = std::max<int>(static_cast<int>(total_rows), std::max(32, sv_row_states_cap * 2));
+        if (!d_sv_row_states.ptr || static_cast<int>(total_rows) > sv_row_states_cap) {
+            const int prev_cap = d_sv_row_states.ptr ? sv_row_states_cap : 0;
+            const int new_cap = std::max<int>(static_cast<int>(total_rows), std::max(32, prev_cap * 2));
+            sv_row_states_cap = 0;
             ws_moved |= d_sv_row_states.ensure(static_cast<size_t>(new_cap) * sizeof(SparseVerifyRowState));
             sv_row_states_cap = new_cap;
         }
@@ -974,6 +961,25 @@ struct RoundsEngine {
             captured_aux_ptr = q4.dflash_aux_hidden.ptr;
             captured_ple_conv_ptr = q4.ple_normed_conv.ptr;
             captured_history_ptr = cur_hist_ptr;
+        }
+
+        // Assign independent Philox RNG streams after all buffer allocations succeed so OOM
+        // cannot mutate RNG step maps before GPU submission begins.
+        for (size_t s = 0; s < B; ++s) {
+            auto& info = infos[s];
+            if (info.stochastic) {
+                info.rng_seed = info.raw_sampling.seed
+                    ? static_cast<uint64_t>(info.raw_sampling.seed)
+                    : st.random_seed;
+                if (info.raw_sampling.seed != 0) {
+                    info.rng_step_base = st.sample_steps[info.seq_id];
+                    info.draft_rng_step = draft_rng_steps[info.seq_id]++;
+                } else {
+                    info.rng_step_base = st.unseeded_step;
+                    st.unseeded_step += (info.drafts + 1u);
+                    info.draft_rng_step = unseeded_draft_step++;
+                }
+            }
         }
 
         // Populate contiguous pinned upload slab.
@@ -1050,12 +1056,6 @@ struct RoundsEngine {
 
         // --- Stage 1 Closure: Draft Proposal ---
         auto launch_draft_stage = [&] {
-            if (q4.qsa_pos_cache.ptr) {
-                qwen4_kv::qsa_record_positions_kernel<<<(total_rows + 255) / 256, 256, 0, st.stream>>>(
-                    q4.qsa_pos_cache.as<qwen4_kv::QsaRopePos>(), dv.slots, dv.positions,
-                    nullptr, static_cast<int>(total_rows), static_cast<int>(q4.cfg.indexer_compress_ratio));
-                check_cuda(cudaGetLastError(), "qsa_record_positions_kernel(dflash2_round)");
-            }
             if (wide) {
 #if CUDART_VERSION >= 12080
                 qwen4_ngram::propose_kernel<<<1, 32, 0, st.stream>>>(
@@ -1506,8 +1506,13 @@ struct RoundsEngine {
                 if (static_cast<size_t>(m.seq_slot) < progress.size()) {
                     progress[m.seq_slot] = {m.kv_position + A, seq_toks[A - 1u], period};
                 }
-                if (m.seeded_stochastic) {
-                    st.sample_steps[m.seq_id] = m.rng_step_base + A;
+            }
+            // Advance seeded target RNG step even if the sequence was preempted while pending
+            // (preempt_seq preserves the sample_steps entry; release_seq erases it).
+            if (m.seeded_stochastic) {
+                auto step_it = st.sample_steps.find(m.seq_id);
+                if (step_it != st.sample_steps.end() && step_it->second < m.rng_step_base + A) {
+                    step_it->second = m.rng_step_base + A;
                 }
             }
         }

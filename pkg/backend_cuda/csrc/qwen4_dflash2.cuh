@@ -205,6 +205,25 @@ struct DFlash2Config {
         if (max_batch <= 0) {
             throw std::runtime_error("DFlash2Config: max_batch must be positive");
         }
+        const int64_t q64 = static_cast<int64_t>(num_attention_heads) * static_cast<int64_t>(head_dim);
+        const int64_t kv64 = static_cast<int64_t>(num_key_value_heads) * static_cast<int64_t>(head_dim);
+        if (q64 <= 0 || kv64 <= 0 || q64 > INT_MAX || kv64 > INT_MAX ||
+            kv64 > INT_MAX / 2 || q64 + 2 * kv64 > INT_MAX) {
+            throw std::runtime_error("DFlash2Config: attention QKV dimensions overflow int32");
+        }
+        if (intermediate_size > INT_MAX / 2) {
+            throw std::runtime_error("DFlash2Config: 2 * intermediate_size overflows int32");
+        }
+        if (static_cast<int64_t>(num_context_features) * static_cast<int64_t>(hidden_size) > INT_MAX) {
+            throw std::runtime_error("DFlash2Config: num_context_features * hidden_size overflows int32");
+        }
+        const int64_t num_groups64 = static_cast<int64_t>(hidden_size) / static_cast<int64_t>(conv_group_size);
+        if (2 * static_cast<int64_t>(conv_kernel_size) * num_groups64 > INT_MAX) {
+            throw std::runtime_error("DFlash2Config: conv_proj_out overflows int32");
+        }
+        if (static_cast<int64_t>(max_batch) * static_cast<int64_t>(block_size) > INT_MAX) {
+            throw std::runtime_error("DFlash2Config: max_batch * block_size overflows int32");
+        }
     }
 };
 

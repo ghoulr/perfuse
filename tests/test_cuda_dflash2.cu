@@ -1791,7 +1791,116 @@ void test_verify_stride_and_overflow_guards(cudaStream_t stream, cublasLtHandle_
                 "anchor near INT_MAX overflowed ring state!");
     }
 
-    std::printf("[PASS] Test 2C verify_stride (partial=4, wide=32, bounds fast-fail, INT_MAX overflow guard)\n");
+    // 4. Ring overwrite race guard when accepted count exceeds sliding_window (sliding_window=8, stride=32, ACC=20).
+    {
+        auto small_cfg = cfg;
+        small_cfg.sliding_window = 8;
+        small_cfg.block_size = 8;
+        DFlash2Engine eng_ov, eng_ref32, eng_rag;
+        build_and_load_synthetic_engine(eng_ov, small_cfg, stream, lt, 7779u);
+        build_and_load_synthetic_engine(eng_ref32, small_cfg, stream, lt, 7779u);
+        build_and_load_synthetic_engine(eng_rag, small_cfg, stream, lt, 7779u);
+        eng_ov.ensure_pool_capacity(1, stream);
+        eng_ref32.ensure_pool_capacity(1, stream);
+        eng_rag.ensure_pool_capacity(1, stream);
+
+        constexpr int STRIDE = 32, ACC = 20, ANCHOR = 10;
+        const size_t row_elems = static_cast<size_t>(K_ctx) * H;
+        auto aux = random_bf16(rng, static_cast<size_t>(STRIDE) * row_elems, 0.25f);
+        // Poison superseded rows [0..11] with large magnitude so any race from j < ACC - sliding_window is loud.
+        const uint16_t poison_bf16 = __bfloat16_as_ushort(__float2bfloat16(64.0f));
+        std::fill(aux.begin(), aux.begin() + 12 * row_elems, poison_bf16);
+        auto d_aux = upload_bf16_vec(aux);
+
+        // Same M=32 GEMM batch containing only the surviving last 8 rows [12..19] at anchor=22, ACC=8 (no overlap).
+        std::vector<uint16_t> aux_tail(static_cast<size_t>(STRIDE) * row_elems, 0u);
+        std::memcpy(aux_tail.data(), aux.data() + 12 * row_elems, 8 * row_elems * sizeof(uint16_t));
+        auto d_aux_tail = upload_bf16_vec(aux_tail);
+
+        eng_ov.reset_slot(0, ANCHOR, stream);
+        eng_ref32.reset_slot(0, ANCHOR + 12, stream);
+        eng_rag.reset_slot(0, ANCHOR, stream);
+
+        auto d_sl = upload_vec(std::vector<int32_t>{0});
+        auto d_ap = upload_vec(std::vector<int32_t>{ANCHOR});
+        auto d_ac = upload_vec(std::vector<uint32_t>{static_cast<uint32_t>(ACC)});
+        eng_ov.prewarm_ctx_gemm_plan(lt, STRIDE);
+        eng_ov.materialize_ctx_kv_verify_batch(lt, stream, d_aux.as<__nv_bfloat16>(), 1,
+                                               d_sl.as<int32_t>(), d_ap.as<int32_t>(), d_ac.as<uint32_t>(), STRIDE);
+
+        auto d_ap_tail = upload_vec(std::vector<int32_t>{ANCHOR + 12});
+        auto d_ac_tail = upload_vec(std::vector<uint32_t>{8u});
+        eng_ref32.prewarm_ctx_gemm_plan(lt, STRIDE);
+        eng_ref32.materialize_ctx_kv_verify_batch(lt, stream, d_aux_tail.as<__nv_bfloat16>(), 1,
+                                                  d_sl.as<int32_t>(), d_ap_tail.as<int32_t>(),
+                                                  d_ac_tail.as<uint32_t>(), STRIDE);
+
+        // Also compare against ragged materialization of all 20 sequential positions [10..29].
+        std::vector<int32_t> r_pos(ACC), r_sl(ACC, 0);
+        for (int i = 0; i < ACC; ++i) r_pos[i] = ANCHOR + i;
+        eng_rag.materialize_ctx_kv_ragged(lt, stream, d_aux.as<__nv_bfloat16>(), ACC, r_pos.data(), r_sl.data());
+        check_cuda(cudaStreamSynchronize(stream), "sync ring overwrite guard");
+
+        const int exp_start = ANCHOR + ACC - small_cfg.sliding_window; // 22
+        const int exp_end = ANCHOR + ACC;                              // 30
+        require(download_vec<int32_t>(eng_ov.d_ring_valid_start, 1)[0] == exp_start &&
+                download_vec<int32_t>(eng_ov.d_ring_valid_end, 1)[0] == exp_end,
+                "ring overwrite valid bounds mismatch");
+        require(download_vec<int32_t>(eng_rag.d_ring_valid_start, 1)[0] == exp_start &&
+                download_vec<int32_t>(eng_rag.d_ring_valid_end, 1)[0] == exp_end,
+                "ragged overwrite valid bounds mismatch");
+        const size_t slot_elems = static_cast<size_t>(small_cfg.sliding_window) * small_cfg.kv_dim();
+        for (int l = 0; l < small_cfg.num_hidden_layers; ++l) {
+            std::vector<uint16_t> kv_v(slot_elems), kv_32(slot_elems), kv_r(slot_elems);
+            std::vector<uint16_t> vv_v(slot_elems), vv_32(slot_elems), vv_r(slot_elems);
+            check_cuda(cudaMemcpy(kv_v.data(), eng_ov.k_ring[l].ptr, slot_elems * 2, cudaMemcpyDeviceToHost), "dl ov k");
+            check_cuda(cudaMemcpy(kv_32.data(), eng_ref32.k_ring[l].ptr, slot_elems * 2, cudaMemcpyDeviceToHost), "dl 32 k");
+            check_cuda(cudaMemcpy(kv_r.data(), eng_rag.k_ring[l].ptr, slot_elems * 2, cudaMemcpyDeviceToHost), "dl rag k");
+            check_cuda(cudaMemcpy(vv_v.data(), eng_ov.v_ring[l].ptr, slot_elems * 2, cudaMemcpyDeviceToHost), "dl ov v");
+            check_cuda(cudaMemcpy(vv_32.data(), eng_ref32.v_ring[l].ptr, slot_elems * 2, cudaMemcpyDeviceToHost), "dl 32 v");
+            check_cuda(cudaMemcpy(vv_r.data(), eng_rag.v_ring[l].ptr, slot_elems * 2, cudaMemcpyDeviceToHost), "dl rag v");
+            require(kv_v == kv_32 && vv_v == vv_32, "ring overwrite (ACC > sliding_window) bit-exact K/V mismatch!");
+            for (size_t e = 0; e < slot_elems; ++e) {
+                float dk = std::fabs(__bfloat162float(__ushort_as_bfloat16(kv_v[e])) -
+                                     __bfloat162float(__ushort_as_bfloat16(kv_r[e])));
+                float dv = std::fabs(__bfloat162float(__ushort_as_bfloat16(vv_v[e])) -
+                                     __bfloat162float(__ushort_as_bfloat16(vv_r[e])));
+                require(dk <= 0.05f && dv <= 0.05f, "ring overwrite diverged from materialize_ctx_kv_ragged!");
+            }
+        }
+    }
+
+    // 5. DFlash2Config::validate() 64-bit derived dimension overflow guards.
+    {
+        auto expect_invalid = [](DFlash2Config bad, const char* msg) {
+            bool threw = false;
+            try { bad.validate(); } catch (const std::runtime_error&) { threw = true; }
+            require(threw, msg);
+        };
+        auto b1 = cfg;
+        b1.num_attention_heads = 33554433;
+        b1.num_key_value_heads = 1;
+        b1.head_dim = 128;
+        expect_invalid(b1, "q_dim overflow was not rejected");
+
+        auto b2 = cfg;
+        b2.num_attention_heads = 8388608;
+        b2.num_key_value_heads = 8388608;
+        b2.head_dim = 128;
+        expect_invalid(b2, "q_dim + 2*kv_dim overflow was not rejected");
+
+        auto b3 = cfg;
+        b3.intermediate_size = (INT_MAX / 2) + 1;
+        expect_invalid(b3, "2*intermediate_size overflow was not rejected");
+
+        auto b4 = cfg;
+        b4.hidden_size = 1073741824;
+        b4.num_context_features = 2;
+        b4.conv_group_size = 16;
+        expect_invalid(b4, "num_context_features*hidden_size overflow was not rejected");
+    }
+
+    std::printf("[PASS] Test 2C verify_stride (partial=4, wide=32, ACC>sliding_window overwrite guard, bounds fast-fail, INT_MAX & dim-overflow guards)\n");
 }
 
 // ============================================================================
