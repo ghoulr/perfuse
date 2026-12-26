@@ -133,8 +133,8 @@ __device__ __forceinline__ void load_q_gqa8_b(uint32_t q[16][2], const __half* q
             return make_float2(__half2float(lo), __half2float(hi));
         };
         auto pack_h2 = [](float a, float b) -> uint32_t {
-            a = fminf(fmaxf(a, -65504.0f), 65504.0f);
-            b = fminf(fmaxf(b, -65504.0f), 65504.0f);
+            a = qwen4_kv::clamp_fp16(a);
+            b = qwen4_kv::clamp_fp16(b);
             return pair_bits_f16(__float2half_rn(a), __float2half_rn(b));
         };
         #pragma unroll
@@ -369,7 +369,7 @@ struct OnlineSoftmaxD256Trans {
         const float inv1 = (sums[1] > 0.0f) ? (1.0f / sums[1]) : 0.0f;
         auto to_h = [](float v) -> __half {
             if constexpr (Int4KV) {
-                v = fminf(fmaxf(v, -65504.0f), 65504.0f);
+                v = qwen4_kv::clamp_fp16(v);
             }
             return __float2half(v);
         };
@@ -516,23 +516,23 @@ __device__ __forceinline__ Int4HalfPrefetch<BK / 32> prefetch_int4_half128(
     return out;
 }
 
-// Dequantizes 8 unsigned 4-bit nibbles with fused FP16 FMA: (q - 8) * step + 0.5 * step = (q - 7.5) * step.
-// Using power-of-two multiples (scale / 8, scale / 16) avoids FP16 mantissa rounding in the offset,
-// eliminating coherent DC bias across 32-element groups under inverse H32.
-__device__ __forceinline__ uint4 dequant_u4x8_to_fp16x8(uint32_t w, uint32_t step2, uint32_t half_step2) {
+// Dequantizes 8 unsigned 4-bit nibbles in FP16x2 without pre-scaling `scale`:
+//   (64.0 + 2*q/16) - 64.9375 = (2*q - 15) / 16 = (q - 7.5) / 8 (exact FP16 for q in [0..15]),
+// then multiplies directly by the raw FP16 scale to preserve subnormal precision and odd symmetry.
+__device__ __forceinline__ uint4 dequant_u4x8_to_fp16x8(uint32_t w, uint32_t scale2) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr uint32_t MAGIC = 0x64006400u;    // __half2(1024.0, 1024.0); exact for q in [0..15]
-    constexpr uint32_t MAGIC_M8 = 0x64086408u; // __half2(1032.0, 1032.0); u - MAGIC_M8 = q - 8
+    constexpr uint32_t MAGIC = 0x54005400u;     // __half2(64.0, 64.0); 1 ULP = 1/16
+    constexpr uint32_t MAGIC_SUB = 0x540F540Fu; // __half2(64.9375, 64.9375) = 64 + 15/16
     auto cvt = [&](uint32_t u) -> uint32_t {
-        uint32_t q, r;
-        asm("sub.f16x2 %0, %1, %2;" : "=r"(q) : "r"(u), "r"(MAGIC_M8));
-        asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(q), "r"(step2), "r"(half_step2));
+        uint32_t norm, r;
+        asm("sub.f16x2 %0, %1, %2;" : "=r"(norm) : "r"(u), "r"(MAGIC_SUB));
+        asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(r) : "r"(norm), "r"(scale2));
         return r;
     };
-    const uint32_t r04 = cvt((w & 0x000F000Fu) | MAGIC);
-    const uint32_t r15 = cvt(((w >> 4) & 0x000F000Fu) | MAGIC);
-    const uint32_t r26 = cvt(((w >> 8) & 0x000F000Fu) | MAGIC);
-    const uint32_t r37 = cvt(((w >> 12) & 0x000F000Fu) | MAGIC);
+    const uint32_t r04 = cvt(((w << 1) & 0x001E001Eu) | MAGIC);
+    const uint32_t r15 = cvt(((w >> 3) & 0x001E001Eu) | MAGIC);
+    const uint32_t r26 = cvt(((w >> 7) & 0x001E001Eu) | MAGIC);
+    const uint32_t r37 = cvt(((w >> 11) & 0x001E001Eu) | MAGIC);
     return make_uint4(
         __byte_perm(r04, r15, 0x5410u),
         __byte_perm(r26, r37, 0x5410u),
@@ -540,7 +540,7 @@ __device__ __forceinline__ uint4 dequant_u4x8_to_fp16x8(uint32_t w, uint32_t ste
         __byte_perm(r26, r37, 0x7632u)
     );
 #else
-    (void)w; (void)step2; (void)half_step2;
+    (void)w; (void)scale2;
     return make_uint4(0u, 0u, 0u, 0u);
 #endif
 }
@@ -567,20 +567,17 @@ __device__ __forceinline__ void dequant_store_int4_half128(
     for (int s = 0; s < Steps; ++s) {
         const int smem_r = s * 32 + r0;
         const int swiz = smem_r & 7;
-        const float sf = __half2float(__ushort_as_half(pref.sc[s]));
-        const __half step_h = __float2half_rn(sf * 0.125f);
-        const __half half_step_h = __float2half_rn(sf * 0.0625f);
-        const uint32_t step2 = pair_bits_f16(step_h, step_h);
-        const uint32_t half_step2 = pair_bits_f16(half_step_h, half_step_h);
+        const uint32_t sc = static_cast<uint32_t>(pref.sc[s]);
+        const uint32_t scale2 = (sc << 16) | sc;
         const uint4 w4 = pref.w[s];
         const uint32_t w0 = flip ? w4.z : w4.x;
         const uint32_t w1 = flip ? w4.w : w4.y;
         const uint32_t w2 = flip ? w4.x : w4.z;
         const uint32_t w3 = flip ? w4.y : w4.w;
-        smem[smem_r][c0 ^ swiz] = dequant_u4x8_to_fp16x8(w0, step2, half_step2);
-        smem[smem_r][c1 ^ swiz] = dequant_u4x8_to_fp16x8(w1, step2, half_step2);
-        smem[smem_r][c2 ^ swiz] = dequant_u4x8_to_fp16x8(w2, step2, half_step2);
-        smem[smem_r][c3 ^ swiz] = dequant_u4x8_to_fp16x8(w3, step2, half_step2);
+        smem[smem_r][c0 ^ swiz] = dequant_u4x8_to_fp16x8(w0, scale2);
+        smem[smem_r][c1 ^ swiz] = dequant_u4x8_to_fp16x8(w1, scale2);
+        smem[smem_r][c2 ^ swiz] = dequant_u4x8_to_fp16x8(w2, scale2);
+        smem[smem_r][c3 ^ swiz] = dequant_u4x8_to_fp16x8(w3, scale2);
     }
 }
 
@@ -1031,7 +1028,7 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
     constexpr int WIN_POOLS = WIN_WORDS * 8;
 
     // Process longer tiles first. Interleave both KV heads for L2 reuse up to
-    // ~64 MiB (FP16) or ~80 MiB (INT4), then visit one KV head at a time.
+    // ~64 MiB (FP16) or ~72 MiB (INT4), then visit one KV head at a time.
     constexpr uint32_t max_interleaved = Int4KV ? 131072 : 32768;
     uint32_t tile_idx = gridDim.x - 1 - blockIdx.x;
     int grp = blockIdx.y;
@@ -1734,8 +1731,8 @@ void qwen4_prefill_d256_gqa8_sparse_kernel(
             float r0 = r[2 * k];
             float r1 = r[2 * k + 1];
             if constexpr (Int4KV) {
-                r0 = fminf(fmaxf(r0, -65504.0f), 65504.0f);
-                r1 = fminf(fmaxf(r1, -65504.0f), 65504.0f);
+                r0 = qwen4_kv::clamp_fp16(r0);
+                r1 = qwen4_kv::clamp_fp16(r1);
             }
             out_pack.v[k] = __floats2half2_rn(r0, r1);
         }

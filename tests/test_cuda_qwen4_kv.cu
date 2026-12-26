@@ -632,6 +632,199 @@ void test_h32_orthogonality_and_outlier_accuracy() {
             "H32 must dramatically beat raw min-max on 50x outlier vectors");
 }
 
+void test_h32_edge_regression() {
+    constexpr int NH = 8;
+    constexpr int NKV = 1;
+    constexpr int BLOCK = 16;
+
+    // 1. P1: Inverse-H32 FP16 saturation across all 4 INT4 attention kernels (GQA8 non-Split,
+    //    GQA8 Split-K + merge, generic, Tensor Core dense) for +/-[65504, 600, ..., 600].
+    for (float sign : {1.0f, -1.0f}) {
+        std::vector<fp16> qg(static_cast<size_t>(NH) * 2 * HEAD_DIM, __float2half(0.0f));
+        std::vector<fp16> k_raw(HEAD_DIM, __float2half(0.5f));
+        std::vector<fp16> v_raw(HEAD_DIM, __float2half(sign * 600.0f));
+        for (int g = 0; g < NUM_GROUPS; ++g) {
+            v_raw[g * 32] = __float2half(sign * 65504.0f);
+        }
+        std::vector<fp16> norm_w(HEAD_DIM, __float2half(0.0f));
+        std::vector<fp16> cos_h, sin_h;
+        build_rope_tables(16, 64, 10000000.0f, cos_h, sin_h);
+        std::vector<uint32_t> pos = {0};
+        std::vector<int32_t> slot = {0};
+
+        DevBuf d_qg, d_kr, d_vr, d_qo, d_go, d_nw, d_cos, d_sin, d_pos, d_sl, d_kc, d_vc;
+        d_qg.upload(qg); d_kr.upload(k_raw); d_vr.upload(v_raw);
+        d_nw.upload(norm_w); d_cos.upload(cos_h); d_sin.upload(sin_h);
+        d_pos.upload(pos); d_sl.upload(slot);
+        d_qo.alloc(NH * HEAD_DIM * sizeof(fp16));
+        d_go.alloc(NH * HEAD_DIM * sizeof(fp16));
+        d_kc.alloc(BLOCK * sizeof(QuantTileD256));
+        d_vc.alloc(BLOCK * sizeof(QuantTileD256));
+        check_cuda(cudaMemset(d_kc.ptr, 0, BLOCK * sizeof(QuantTileD256)), "zero kc");
+        check_cuda(cudaMemset(d_vc.ptr, 0, BLOCK * sizeof(QuantTileD256)), "zero vc");
+
+        qwen4_kv::qk_norm_rope_cache_int4_kernel<<<dim3(1, NH + NKV), HEAD_DIM>>>(
+            d_qg.as<fp16>(), d_kr.as<fp16>(), d_vr.as<fp16>(),
+            d_qo.as<fp16>(), d_go.as<fp16>(),
+            d_nw.as<fp16>(), d_nw.as<fp16>(),
+            d_cos.as<fp16>(), d_sin.as<fp16>(),
+            d_pos.as<uint32_t>(), d_sl.as<int32_t>(),
+            d_kc.as<QuantTileD256>(), d_vc.as<QuantTileD256>(),
+            NH, NKV, 64, BLOCK, 1e-6f);
+        check_cuda(cudaGetLastError(), "quantize overflow repro vector");
+
+        std::vector<fp16> q_buf(NH * HEAD_DIM, __float2half(0.25f));
+        std::vector<uint32_t> qs = {0, 1};
+        std::vector<uint32_t> ctx = {1};
+        std::vector<int32_t> bt = {0};
+        std::vector<int32_t> sb(1, 0), sc(1, -1);
+        DevBuf d_q, d_qs, d_ctx, d_bt, d_sb, d_sc, d_out, d_partials;
+        d_q.upload(q_buf); d_qs.upload(qs); d_ctx.upload(ctx);
+        d_bt.upload(bt); d_sb.upload(sb); d_sc.upload(sc);
+        d_out.alloc(NH * HEAD_DIM * sizeof(fp16));
+        d_partials.alloc(NH * 2 * sizeof(Partial256));
+
+        auto check_finite_saturated = [&](const char* label) {
+            check_cuda(cudaDeviceSynchronize(), label);
+            auto h_out = d_out.download<fp16>(NH * HEAD_DIM);
+            for (int h = 0; h < NH; ++h) {
+                for (int d = 0; d < HEAD_DIM; ++d) {
+                    float v = __half2float(h_out[h * HEAD_DIM + d]);
+                    require(std::isfinite(v) && std::fabs(v) <= 65504.0f,
+                            std::string(label) + " produced non-finite output: " + std::to_string(v));
+                }
+                require(__half2float(h_out[h * HEAD_DIM + 0]) == sign * 65504.0f,
+                        std::string(label) + " expected saturated +-65504 at dim 0");
+            }
+        };
+
+        qwen4_kv::paged_attention_d256_gqa8_int4_kernel<false, false><<<dim3(1, 1, 1), 256>>>(
+            d_q.as<fp16>(), d_kc.as<QuantTileD256>(), d_vc.as<QuantTileD256>(),
+            d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
+            d_sb.as<int32_t>(), d_sc.as<int32_t>(),
+            d_out.as<fp16>(), nullptr, 1, NH, NKV, BLOCK, 1, 4, 512);
+        check_finite_saturated("GQA8 non-Split");
+
+        qwen4_kv::paged_attention_d256_gqa8_int4_kernel<false, true><<<dim3(1, 1, 2), 256>>>(
+            d_q.as<fp16>(), d_kc.as<QuantTileD256>(), d_vc.as<QuantTileD256>(),
+            d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
+            d_sb.as<int32_t>(), d_sc.as<int32_t>(),
+            d_out.as<fp16>(), d_partials.as<Partial256>(), 1, NH, NKV, BLOCK, 1, 4, 512);
+        qwen4_kv::merge_d256_kernel<false, true><<<dim3(NH, 1), 256>>>(
+            d_partials.as<Partial256>(), d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(),
+            d_sc.as<int32_t>(), d_out.as<fp16>(), 1, 2);
+        check_finite_saturated("GQA8 Split-K merge");
+
+        qwen4_kv::paged_attention_d256_generic_int4_kernel<false><<<dim3(1, NH), 32>>>(
+            d_q.as<fp16>(), d_kc.as<QuantTileD256>(), d_vc.as<QuantTileD256>(),
+            d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
+            d_sb.as<int32_t>(), d_sc.as<int32_t>(),
+            d_out.as<fp16>(), 1, NH, NKV, BLOCK, 1, 4, 512);
+        check_finite_saturated("Generic INT4");
+
+        bool tc_ok = false;
+        check_cuda(qwen4_attn::query_tc_prefill_supported<true>(tc_ok), "query TC");
+        if (tc_ok) {
+            check_cuda(qwen4_attn::launch_d256_gqa8_prefill<true>(
+                nullptr, d_q.as<fp16>(), d_kc.ptr, d_vc.ptr,
+                d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
+                d_sb.as<int32_t>(), d_sc.as<int32_t>(), d_out.as<fp16>(),
+                1, 1, NH, NKV, BLOCK, 1, 4, 512, false), "TC overflow repro");
+            check_finite_saturated("TC dense INT4");
+        }
+    }
+
+    // 2. P2: Tensor Core subnormal scale dequantization (scale = 4 * 2^-24 and 12 * 2^-24)
+    //    must preserve non-zero values and exact odd symmetry (q vs 15 - q).
+    bool tc_ok = false;
+    check_cuda(qwen4_attn::query_tc_prefill_supported<true>(tc_ok), "query TC subnormal");
+    if (tc_ok) {
+        for (uint16_t raw_scale : {uint16_t(4), uint16_t(12)}) {
+            fp16 scale_h = *reinterpret_cast<const fp16*>(&raw_scale);
+            auto run_tc_tile = [&](uint32_t packed_word) -> std::vector<fp16> {
+                std::vector<QuantTileD256> kc(BLOCK), vc(BLOCK);
+                std::memset(kc.data(), 0, kc.size() * sizeof(QuantTileD256));
+                std::memset(vc.data(), 0, vc.size() * sizeof(QuantTileD256));
+                for (int w = 0; w < qwen4_kv::WORDS_PER_TOKEN; ++w) vc[0].packed[w] = packed_word;
+                for (int g = 0; g < NUM_GROUPS; ++g) vc[0].scales[g] = scale_h;
+
+                std::vector<fp16> q_buf(NH * HEAD_DIM, __float2half(0.0f));
+                std::vector<uint32_t> qs = {0, 1};
+                std::vector<uint32_t> ctx = {1};
+                std::vector<int32_t> bt = {0};
+                std::vector<int32_t> sb(1, 0), sc(1, -1);
+                DevBuf d_q, d_kc, d_vc, d_qs, d_ctx, d_bt, d_sb, d_sc, d_out;
+                d_q.upload(q_buf); d_kc.upload(kc); d_vc.upload(vc);
+                d_qs.upload(qs); d_ctx.upload(ctx); d_bt.upload(bt);
+                d_sb.upload(sb); d_sc.upload(sc);
+                d_out.alloc(NH * HEAD_DIM * sizeof(fp16));
+
+                check_cuda(qwen4_attn::launch_d256_gqa8_prefill<true>(
+                    nullptr, d_q.as<fp16>(), d_kc.ptr, d_vc.ptr,
+                    d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
+                    d_sb.as<int32_t>(), d_sc.as<int32_t>(), d_out.as<fp16>(),
+                    1, 1, NH, NKV, BLOCK, 1, 4, 512, false), "TC subnormal launch");
+                check_cuda(cudaDeviceSynchronize(), "TC subnormal sync");
+                return d_out.download<fp16>(NH * HEAD_DIM);
+            };
+
+            // All rotated lanes q=15 (all-positive constant -> inverse H32 concentrates sqrt(32)*val at dim 0)
+            // vs all rotated lanes q=0 (exact negation).
+            auto out_pos = run_tc_tile(0xFFFFFFFFu);
+            auto out_neg = run_tc_tile(0x00000000u);
+            float v_pos = __half2float(out_pos[0]);
+            float v_neg = __half2float(out_neg[0]);
+            float expected = __half2float(__float2half_rn(
+                std::sqrt(32.0f) * __half2float(__float2half_rn(__half2float(scale_h) * (7.5f / 8.0f)))));
+            require(v_pos > 0.0f && v_pos == expected,
+                    "TC subnormal scale underflowed or mismatched: got=" + std::to_string(v_pos) +
+                    " expected=" + std::to_string(expected));
+            require(v_neg == -v_pos,
+                    "TC subnormal odd symmetry broken: pos=" + std::to_string(v_pos) +
+                    " neg=" + std::to_string(v_neg));
+        }
+    }
+
+    // 3. NaN propagation: a single NaN lane must propagate to scale (NaN) rather than clamping to 65504.
+    {
+        std::vector<fp16> qg(static_cast<size_t>(NH) * 2 * HEAD_DIM, __float2half(0.0f));
+        std::vector<fp16> k_raw(HEAD_DIM, __float2half(1.0f));
+        std::vector<fp16> v_raw(HEAD_DIM, __float2half(1.0f));
+        v_raw[3] = __float2half(std::numeric_limits<float>::quiet_NaN());
+        std::vector<fp16> norm_w(HEAD_DIM, __float2half(0.0f));
+        std::vector<fp16> cos_h, sin_h;
+        build_rope_tables(16, 64, 10000000.0f, cos_h, sin_h);
+        std::vector<uint32_t> pos = {0};
+        std::vector<int32_t> slot = {0};
+
+        DevBuf d_qg, d_kr, d_vr, d_qo, d_go, d_nw, d_cos, d_sin, d_pos, d_sl, d_kc, d_vc;
+        d_qg.upload(qg); d_kr.upload(k_raw); d_vr.upload(v_raw);
+        d_nw.upload(norm_w); d_cos.upload(cos_h); d_sin.upload(sin_h);
+        d_pos.upload(pos); d_sl.upload(slot);
+        d_qo.alloc(NH * HEAD_DIM * sizeof(fp16));
+        d_go.alloc(NH * HEAD_DIM * sizeof(fp16));
+        d_kc.alloc(BLOCK * sizeof(QuantTileD256));
+        d_vc.alloc(BLOCK * sizeof(QuantTileD256));
+
+        qwen4_kv::qk_norm_rope_cache_int4_kernel<<<dim3(1, NH + NKV), HEAD_DIM>>>(
+            d_qg.as<fp16>(), d_kr.as<fp16>(), d_vr.as<fp16>(),
+            d_qo.as<fp16>(), d_go.as<fp16>(),
+            d_nw.as<fp16>(), d_nw.as<fp16>(),
+            d_cos.as<fp16>(), d_sin.as<fp16>(),
+            d_pos.as<uint32_t>(), d_sl.as<int32_t>(),
+            d_kc.as<QuantTileD256>(), d_vc.as<QuantTileD256>(),
+            NH, NKV, 64, BLOCK, 1e-6f);
+        check_cuda(cudaDeviceSynchronize(), "NaN write sync");
+        auto h_vc = d_vc.download<QuantTileD256>(BLOCK);
+        require(std::isnan(__half2float(h_vc[0].scales[0])),
+                "NaN input in group 0 must propagate to FP16 NaN scale");
+        require(std::isfinite(__half2float(h_vc[0].scales[1])),
+                "clean group 1 must remain finite");
+    }
+
+    std::printf("[PASS] Test 1c: H32 inverse-overflow clamping, TC subnormal dequant, and NaN propagation\n");
+}
+
 // ============================================================================
 // Test 2: Attention Kernels (Dense/Sparse, Split/Non-Split, GQA8 & Generic,
 //         Chunked Prefill, Mixed Batch, Permuted Pages, Cancel/Reuse, Graphs)
@@ -1936,6 +2129,7 @@ int main() {
         test_quantize_write_accuracy(false);
         test_quantize_write_accuracy(true);
         test_h32_orthogonality_and_outlier_accuracy();
+        test_h32_edge_regression();
         test_attention_matrix();
         test_cancel_and_reuse();
         test_qsa_selection();

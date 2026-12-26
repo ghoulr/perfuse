@@ -166,6 +166,13 @@ __device__ __forceinline__ void hadamard32_4x8(float v[4], int lane, float scale
     }
 }
 
+// Clamps magnitudes exceeding FP16 range to +-65504 while preserving NaN (fast-fail).
+__device__ __forceinline__ float clamp_fp16(float v) {
+    if (v > 65504.0f) return 65504.0f;
+    if (v < -65504.0f) return -65504.0f;
+    return v;
+}
+
 // Rotates one 32-element group held across the 32 lanes of a warp via normalized H32 and
 // writes midpoint symmetric 4-bit nibbles + FP16 absmax scale into QuantTileD256.
 // Decode grid: val = (float(q) - 7.5f) * (scale * 0.125f).
@@ -176,7 +183,8 @@ __device__ __forceinline__ void quantize_write_group32(
     int lane
 ) {
     float r = hadamard32_warp(val, lane);
-    float absmax = fminf(warp_max(fabsf(r)), 65504.0f);
+    float absmax = warp_max(fabsf(r));
+    if (absmax > 65504.0f) absmax = 65504.0f;
     fp16 scale_h = __float2half_rn(absmax);
     float scale_f = __half2float(scale_h);
 
@@ -802,7 +810,7 @@ __global__ void paged_attention_d256_gqa8_int4_kernel(
     alignas(16) __half2 out_h2[4];
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        out_h2[k] = __floats2half2_rn(acc[2 * k], acc[2 * k + 1]);
+        out_h2[k] = __floats2half2_rn(clamp_fp16(acc[2 * k]), clamp_fp16(acc[2 * k + 1]));
     }
     reinterpret_cast<uint4*>(out_ptr)[lane] = *reinterpret_cast<const uint4*>(out_h2);
 }
@@ -918,7 +926,7 @@ __global__ void paged_attention_d256_generic_int4_kernel(
     alignas(16) __half2 out_h2[4];
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        out_h2[k] = __floats2half2_rn(acc[2 * k], acc[2 * k + 1]);
+        out_h2[k] = __floats2half2_rn(clamp_fp16(acc[2 * k]), clamp_fp16(acc[2 * k + 1]));
     }
     reinterpret_cast<uint4*>(out_ptr)[lane] = *reinterpret_cast<const uint4*>(out_h2);
 }
@@ -1001,7 +1009,7 @@ __global__ void merge_d256_kernel(
     float inv_denom = (denominator > 0.0f) ? (1.0f / denominator) : 0.0f;
     float out_val = value * inv_denom;
     if constexpr (Int4KV) {
-        out_val = hadamard32_warp(out_val, tid & 31);
+        out_val = clamp_fp16(hadamard32_warp(out_val, tid & 31));
     }
     attn_out[row_idx * HEAD_DIM + tid] = __float2half(out_val);
 }
