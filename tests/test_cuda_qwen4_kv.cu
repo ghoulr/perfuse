@@ -2139,27 +2139,31 @@ void test_1m_tiered_kv_and_bench() {
         sel_blocks[w * 128u + 127u] = static_cast<int32_t>(w == 3 ? 262142u : (w_start + 65535u));
     }
 
-    // Collect every logical position touched by sel_blocks + pool 262143 + Graph thrash replays 2..5
-    // + multi-sequence shared prefix pools (0..511)*4 so zero tests ever read uninitialized KV tiles (P2-a).
+    // Collect every unique pool touched by sel_blocks + pool 262143 + Graph thrash replays 2..5
+    // + epoch-wraparound replay ((10000+i)*4) + multi-sequence shared prefix pools (0..511)*4.
+    // Deduplicating pools eliminates concurrent writes to identical slots and ensures zero uninitialized KV reads.
+    std::vector<int32_t> init_pools(sel_blocks.begin(), sel_blocks.end());
+    for (int rep = 2; rep <= 5; ++rep) {
+        for (uint32_t i = 0; i < TOPK; ++i) {
+            init_pools.push_back(static_cast<int32_t>(((rep - 2) * 512u + i) * 4u + 1u));
+        }
+    }
+    for (uint32_t i = 0; i < TOPK; ++i) init_pools.push_back(static_cast<int32_t>((10000u + i) * 4u));
+    for (uint32_t i = 0; i < TOPK; ++i) init_pools.push_back(static_cast<int32_t>(i * 4u));
+    init_pools.push_back(static_cast<int32_t>(MAX_SEQ / CR - 1u)); // pool 262143 (pos MAX_SEQ-4..MAX_SEQ-1)
+    std::sort(init_pools.begin(), init_pools.end());
+    init_pools.erase(std::unique(init_pools.begin(), init_pools.end()), init_pools.end());
+
     std::vector<uint32_t> write_pos;
     std::vector<int32_t> write_slots;
-    auto add_pool_positions = [&](int32_t p) {
+    write_pos.reserve(init_pools.size() * CR);
+    write_slots.reserve(init_pools.size() * CR);
+    for (int32_t p : init_pools) {
         for (uint32_t off = 0; off < CR; ++off) {
             uint32_t pos = static_cast<uint32_t>(p) * CR + off;
             write_pos.push_back(pos);
             write_slots.push_back(bt[pos / BLOCK_SIZE] * static_cast<int32_t>(BLOCK_SIZE) + static_cast<int32_t>(pos % BLOCK_SIZE));
         }
-    };
-    for (int32_t p : sel_blocks) add_pool_positions(p);
-    for (int rep = 2; rep <= 5; ++rep) {
-        for (uint32_t i = 0; i < TOPK; ++i) {
-            add_pool_positions(static_cast<int32_t>(((rep - 2) * 512u + i) * 4u + 1u));
-        }
-    }
-    for (uint32_t i = 0; i < TOPK; ++i) add_pool_positions(static_cast<int32_t>(i * 4u));
-    for (uint32_t pos = MAX_SEQ - 4u; pos < MAX_SEQ; ++pos) {
-        write_pos.push_back(pos);
-        write_slots.push_back(bt[pos / BLOCK_SIZE] * static_cast<int32_t>(BLOCK_SIZE) + static_cast<int32_t>(pos % BLOCK_SIZE));
     }
 
     const int W = static_cast<int>(write_pos.size());
@@ -2744,8 +2748,9 @@ void test_1m_tiered_kv_and_bench() {
         ov_layer.init(OV_VIRT, OV_HOT, NKV, BLOCK_SIZE, stream);
         auto ov_view = ov_layer.view();
 
-        // Populate 1,500 distinct virtual blocks (4 tokens per block = pool 0 of each block, 6000 tiles total).
-        const int NW = 1500 * 4;
+        // Populate 1,500 distinct virtual blocks (4 tokens per block = pool 0 of each block,
+        // plus offsets 12..15 of the final block 1499 read by the incomplete tail pool of queries 0..3).
+        const int NW = 1500 * 4 + 4;
         std::vector<fp16> qg_o(static_cast<size_t>(NW) * NH * 2 * HEAD_DIM, __float2half(0.0f));
         std::vector<fp16> kr_o(static_cast<size_t>(NW) * NKV * HEAD_DIM);
         std::vector<fp16> vr_o(static_cast<size_t>(NW) * NKV * HEAD_DIM);
@@ -2758,6 +2763,10 @@ void test_1m_tiered_kv_and_bench() {
                 pos_o[b * 4 + off] = static_cast<uint32_t>((b * 4 + off) & 63);
                 sl_o[b * 4 + off] = b * static_cast<int32_t>(BLOCK_SIZE) + off;
             }
+        }
+        for (int off = 0; off < 4; ++off) {
+            pos_o[1500 * 4 + off] = static_cast<uint32_t>((12 + off) & 63);
+            sl_o[1500 * 4 + off] = 1499 * static_cast<int32_t>(BLOCK_SIZE) + (12 + off);
         }
         std::vector<fp16> c_o, s_o;
         build_rope_tables(64, 64, 10000000.0f, c_o, s_o);
