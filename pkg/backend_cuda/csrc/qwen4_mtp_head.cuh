@@ -26,10 +26,11 @@ static constexpr float HEAD_PROMPT_BONUS = 0.015f;
 
 struct DraftHeadView {
     const uint16_t* active_blocks_pool = nullptr; // [cap, active_blocks]
-    const int32_t* seq_slot_ptr = nullptr;        // [1]
-    float* blk_max_val = nullptr;                 // [active_blocks]
-    uint32_t* blk_max_idx = nullptr;              // [active_blocks]
+    const int32_t* seq_slot_ptr = nullptr;        // [1] if single_seq_slot, else [num_rows]
+    float* blk_max_val = nullptr;                 // [num_rows, active_blocks]
+    uint32_t* blk_max_idx = nullptr;              // [num_rows, active_blocks]
     int active_blocks = 0;                        // 0 => exact full-vocab fallback
+    bool single_seq_slot = true;                  // true => seq_slot_ptr[0]; false => seq_slot_ptr[row]
 };
 
 // Maps any finite float32 to a monotonic uint16 (BF16 precision, full float32 exponent range).
@@ -41,8 +42,9 @@ __device__ __forceinline__ uint16_t float_to_ord16(float x) {
     return static_cast<uint16_t>(ord >> 16);
 }
 
-// Intra-block split-K EXL3 6-bit mul1 single-row projection over selected
+// Intra-block split-K EXL3 6-bit mul1 projection over per-row selected
 // 128-column blocks, with fused block-level FP16 argmax (no logits write).
+// Grid: dim3(active_blocks, num_rows), Block: 128 * WK.
 template<int WK>
 __global__ __launch_bounds__(128 * WK, WK == 4 ? 2 : 4)
 void mtp_subset_head_6bit_mul1_kernel(
@@ -56,7 +58,8 @@ void mtp_subset_head_6bit_mul1_kernel(
     uint32_t* __restrict__ blk_max_idx,
     int inputs,
     int outputs,
-    int active_blocks
+    int active_blocks,
+    bool single_seq_slot = true
 ) {
     constexpr int WN = 4;
     constexpr int NT = 2;
@@ -68,8 +71,10 @@ void mtp_subset_head_6bit_mul1_kernel(
     const int wn = warp_id & 3;
     const int wk = warp_id >> 2;
     const int col = (lane & 3) * 2;
+    const int row = blockIdx.y;
 
-    const int seq_slot = seq_slot_ptr[0];
+    const fp16* x_row = x + static_cast<size_t>(row) * inputs;
+    const int seq_slot = seq_slot_ptr[single_seq_slot ? 0 : row];
     const uint16_t* block_ids = active_blocks_pool + static_cast<size_t>(seq_slot) * active_blocks;
     const int block_col128 = static_cast<int>(block_ids[blockIdx.x]);
     const int first_col = block_col128 * 8 + wn * NT;
@@ -82,7 +87,7 @@ void mtp_subset_head_6bit_mul1_kernel(
     } smem;
 
     for (int c = warp_id; c < num_k128; c += TOTAL_W) {
-        exl3::transform_to_smem(x + c * 128, suh + c * 128, smem.x + c * 128, lane);
+        exl3::transform_to_smem(x_row + c * 128, suh + c * 128, smem.x + c * 128, lane);
     }
     __syncthreads();
 
@@ -147,15 +152,17 @@ void mtp_subset_head_6bit_mul1_kernel(
             }
         }
         if (lane == 0) {
-            blk_max_val[blockIdx.x] = best_v;
-            blk_max_idx[blockIdx.x] = best_i;
+            const size_t out_idx = static_cast<size_t>(row) * active_blocks + blockIdx.x;
+            blk_max_val[out_idx] = best_v;
+            blk_max_idx[out_idx] = best_i;
         }
     }
 }
 
-// Intra-block split-K EXL3 6-bit mul1 single-row projection over selected
-// 128-column blocks, writing compact FP16 subset logits [active_blocks * 128]
-// for lossless stochastic (T > 0) speculative drafting.
+// Intra-block split-K EXL3 6-bit mul1 projection over per-row selected
+// 128-column blocks, writing compact FP16 subset logits [num_rows, active_blocks * 128]
+// for lossless stochastic (T > 0) or penalized speculative drafting.
+// Grid: dim3(active_blocks, num_rows), Block: 128 * WK.
 template<int WK>
 __global__ __launch_bounds__(128 * WK, WK == 4 ? 2 : 4)
 void mtp_subset_head_6bit_mul1_logits_kernel(
@@ -168,7 +175,8 @@ void mtp_subset_head_6bit_mul1_logits_kernel(
     fp16* __restrict__ out_logits,
     int inputs,
     int outputs,
-    int active_blocks
+    int active_blocks,
+    bool single_seq_slot = true
 ) {
     constexpr int WN = 4;
     constexpr int NT = 2;
@@ -180,8 +188,10 @@ void mtp_subset_head_6bit_mul1_logits_kernel(
     const int wn = warp_id & 3;
     const int wk = warp_id >> 2;
     const int col = (lane & 3) * 2;
+    const int row = blockIdx.y;
 
-    const int seq_slot = seq_slot_ptr[0];
+    const fp16* x_row = x + static_cast<size_t>(row) * inputs;
+    const int seq_slot = seq_slot_ptr[single_seq_slot ? 0 : row];
     const uint16_t* block_ids = active_blocks_pool + static_cast<size_t>(seq_slot) * active_blocks;
     const int block_col128 = static_cast<int>(block_ids[blockIdx.x]);
     const int first_col = block_col128 * 8 + wn * NT;
@@ -194,7 +204,7 @@ void mtp_subset_head_6bit_mul1_logits_kernel(
     } smem;
 
     for (int c = warp_id; c < num_k128; c += TOTAL_W) {
-        exl3::transform_to_smem(x + c * 128, suh + c * 128, smem.x + c * 128, lane);
+        exl3::transform_to_smem(x_row + c * 128, suh + c * 128, smem.x + c * 128, lane);
     }
     __syncthreads();
 
@@ -242,7 +252,8 @@ void mtp_subset_head_6bit_mul1_logits_kernel(
         for (int i = 0; i < 4; ++i) {
             y.v[i] = fp16(v[i] * __half2float(sv.v[i]));
         }
-        *reinterpret_cast<exl3::Pack<fp16>*>(out_logits + static_cast<size_t>(blockIdx.x) * 128 + lane * 4) = y;
+        *reinterpret_cast<exl3::Pack<fp16>*>(
+            out_logits + (static_cast<size_t>(row) * active_blocks + blockIdx.x) * 128 + lane * 4) = y;
     }
 }
 
@@ -314,7 +325,7 @@ __global__ void mtp_head_extract_block_max_kernel(
     const int b = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (b >= n128) return;
     const int lane = threadIdx.x & 31;
-    const int i = blockIdx.y * n128 + b;
+    const size_t i = static_cast<size_t>(blockIdx.y) * n128 + b;
     const auto pack = reinterpret_cast<const exl3::Pack<fp16>*>(logits)[i * 32 + lane];
     uint32_t best = 0;
     #pragma unroll
@@ -330,35 +341,49 @@ __global__ void mtp_head_extract_block_max_kernel(
 }
 
 // Start with prompt blocks, then update scores only from verified rows.
+// Grid: B blocks (B == 1 uses result_buf; B >= 1 uses out_counts + query_starts).
 __global__ void mtp_head_update_select_blocks_kernel(
-    const float* __restrict__ row_blk_max,        // [max_k, n128]
-    const uint32_t* __restrict__ result_buf,      // Null before the first verification, otherwise [A, tokens...]
-    const int32_t* __restrict__ seq_slot_ptr,
+    const float* __restrict__ row_blk_max,         // [total_rows, n128]
+    const uint32_t* __restrict__ result_buf,       // B == 1: [A, tokens...] or null before first verify
+    const int32_t* __restrict__ seq_slot_ptr,      // [B]
     float* __restrict__ seq_scores_pool,           // [cap, n128]
     const uint32_t* __restrict__ prompt_mask_pool, // [cap, mask_words]
     uint16_t* __restrict__ active_blocks_pool,     // [cap, active_blocks]
     int n128,
     int mask_words,
     int max_k,
-    int active_blocks
+    int active_blocks,
+    const uint32_t* __restrict__ out_counts = nullptr,  // B >= 1: [B] accepted counts
+    const uint32_t* __restrict__ query_starts = nullptr // B >= 1: [B + 1] row offsets
 ) {
+    const int s = blockIdx.x;
     const int tid = threadIdx.x;
-    const int seq_slot = seq_slot_ptr[0];
-    const int A = result_buf ? min(static_cast<int>(result_buf[0]), max_k) : 0;
+    const int seq_slot = seq_slot_ptr[s];
+    const uint32_t qs = query_starts ? query_starts[s] : 0u;
+    const int seq_max_k = query_starts ? static_cast<int>(query_starts[s + 1] - qs) : max_k;
+    int A = 0;
+    if (out_counts) {
+        A = min(static_cast<int>(out_counts[s]), seq_max_k);
+    } else if (result_buf) {
+        A = min(static_cast<int>(result_buf[0]), seq_max_k);
+    }
+    constexpr int MAX_ROW_CACHE = 64;
+    if (A > MAX_ROW_CACHE) A = MAX_ROW_CACHE;
 
     float* seq_scores = seq_scores_pool + static_cast<size_t>(seq_slot) * n128;
     const uint32_t* pmask = prompt_mask_pool + static_cast<size_t>(seq_slot) * mask_words;
     uint16_t* out_blocks = active_blocks_pool + static_cast<size_t>(seq_slot) * active_blocks;
 
     // Compute true per-row maximum across all n128 blocks (exact for both greedy and T > 0 stochastic).
-    __shared__ float s_row_max[32];
+    __shared__ float s_row_max[MAX_ROW_CACHE];
     __shared__ float s_warp_max[8];
     const int lane = tid & 31;
     const int warp = tid >> 5;
     for (int r = 0; r < A; ++r) {
         float local_max = -INFINITY;
+        const size_t row_off = static_cast<size_t>(qs + r) * n128;
         for (int b = tid; b < n128; b += blockDim.x) {
-            float v = row_blk_max[static_cast<size_t>(r) * n128 + b];
+            float v = row_blk_max[row_off + b];
             if (v > local_max) local_max = v;
         }
         float wm = warp_reduce_max(local_max);
@@ -367,7 +392,7 @@ __global__ void mtp_head_update_select_blocks_kernel(
         if (warp == 0) {
             float v = lane < 8 ? s_warp_max[lane] : -INFINITY;
             float rm = warp_reduce_max(v);
-            if (lane == 0 && r < 32) s_row_max[r] = rm;
+            if (lane == 0) s_row_max[r] = rm;
         }
         __syncthreads();
     }
@@ -376,8 +401,8 @@ __global__ void mtp_head_update_select_blocks_kernel(
     for (int b = tid; b < n128; b += blockDim.x) {
         float sc = seq_scores[b];
         for (int r = 0; r < A; ++r) {
-            float rm = (r < 32) ? s_row_max[r] : row_blk_max[static_cast<size_t>(r) * n128 + (result_buf[1 + r] >> 7)];
-            float bm = row_blk_max[static_cast<size_t>(r) * n128 + b];
+            float rm = s_row_max[r];
+            float bm = row_blk_max[static_cast<size_t>(qs + r) * n128 + b];
             float margin = (isfinite(rm) && isfinite(bm)) ? (bm - rm) : -60.0f;
             if (margin < -60.0f) margin = -60.0f;
             if (margin > 0.0f) margin = 0.0f;
@@ -491,7 +516,16 @@ struct DraftHeadState {
         ++buf_gen;
     }
 
-    DraftHeadView make_view(const int32_t* seq_slot_ptr) const {
+    void ensure_rows(int rows) {
+        if (!enabled || rows <= 0) return;
+        const size_t needed = static_cast<size_t>(rows) * n128;
+        bool moved = false;
+        moved |= blk_max_val.ensure(needed * sizeof(float));
+        moved |= blk_max_idx.ensure(needed * sizeof(uint32_t));
+        if (moved) ++buf_gen;
+    }
+
+    DraftHeadView make_view(const int32_t* seq_slot_ptr, bool single_seq_slot = true) const {
         DraftHeadView v;
         if (!enabled) return v;
         v.active_blocks_pool = seq_active_blocks.as<uint16_t>();
@@ -499,6 +533,7 @@ struct DraftHeadState {
         v.blk_max_val = blk_max_val.as<float>();
         v.blk_max_idx = blk_max_idx.as<uint32_t>();
         v.active_blocks = active_blocks;
+        v.single_seq_slot = single_seq_slot;
         return v;
     }
 
@@ -567,22 +602,39 @@ struct DraftHeadState {
         check_cuda(cudaGetLastError(), "mtp_head_update_select_blocks_kernel");
     }
 
+    void select_blocks_batch(
+        const uint32_t* out_counts_dev,
+        const uint32_t* query_starts_dev,
+        const int32_t* seq_slots_dev,
+        int num_seqs,
+        cudaStream_t stream
+    ) const {
+        if (!enabled || num_seqs <= 0) return;
+        mtp_head_update_select_blocks_kernel<<<static_cast<unsigned>(num_seqs), 256, 0, stream>>>(
+            blk_max_val.as<float>(), nullptr, seq_slots_dev,
+            seq_scores.as<float>(), seq_prompt_mask.as<uint32_t>(),
+            seq_active_blocks.as<uint16_t>(),
+            n128, mask_words, 0, active_blocks, out_counts_dev, query_starts_dev);
+        check_cuda(cudaGetLastError(), "mtp_head_update_select_blocks_kernel(batch)");
+    }
+
     static void launch_draft_head(
         cudaStream_t stream,
         const exl3::Matrix& lm_head,
         int inputs,
         const fp16* hidden,
         const DraftHeadView& view,
-        uint32_t* out_token
+        uint32_t* out_token,
+        int num_rows = 1
     ) {
         const int M = view.active_blocks;
-        mtp_subset_head_6bit_mul1_kernel<4><<<M, 512, 0, stream>>>(
+        mtp_subset_head_6bit_mul1_kernel<4><<<dim3(M, num_rows), 512, 0, stream>>>(
             hidden, lm_head.suh.as<fp16>(), lm_head.trellis.as<uint32_t>(),
             lm_head.svh.as<fp16>(), view.active_blocks_pool, view.seq_slot_ptr,
-            view.blk_max_val, view.blk_max_idx, inputs, lm_head.outputs, M);
+            view.blk_max_val, view.blk_max_idx, inputs, lm_head.outputs, M, view.single_seq_slot);
         check_cuda(cudaGetLastError(), "mtp_subset_head_6bit_mul1_kernel");
 
-        mtp_head_reduce_argmax_kernel<<<1, 256, 0, stream>>>(
+        mtp_head_reduce_argmax_kernel<<<num_rows, 256, 0, stream>>>(
             view.blk_max_val, view.blk_max_idx, out_token, M);
         check_cuda(cudaGetLastError(), "mtp_head_reduce_argmax_kernel");
     }
@@ -593,13 +645,14 @@ struct DraftHeadState {
         int inputs,
         const fp16* hidden,
         const DraftHeadView& view,
-        fp16* out_logits
+        fp16* out_logits,
+        int num_rows = 1
     ) {
         const int M = view.active_blocks;
-        mtp_subset_head_6bit_mul1_logits_kernel<4><<<M, 512, 0, stream>>>(
+        mtp_subset_head_6bit_mul1_logits_kernel<4><<<dim3(M, num_rows), 512, 0, stream>>>(
             hidden, lm_head.suh.as<fp16>(), lm_head.trellis.as<uint32_t>(),
             lm_head.svh.as<fp16>(), view.active_blocks_pool, view.seq_slot_ptr,
-            out_logits, inputs, lm_head.outputs, M);
+            out_logits, inputs, lm_head.outputs, M, view.single_seq_slot);
         check_cuda(cudaGetLastError(), "mtp_subset_head_6bit_mul1_logits_kernel");
     }
 };

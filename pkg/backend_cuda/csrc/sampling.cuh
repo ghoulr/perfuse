@@ -1257,20 +1257,24 @@ __device__ __forceinline__ uint32_t sample_from_dist_dsum_t0(
 __device__ __forceinline__ uint32_t map_subset_token(
     uint32_t idx,
     const uint16_t* subset_block_ids_pool,
-    const int32_t* subset_seq_slot,
-    int subset_active_blocks
+    const int32_t* subset_seq_slots,
+    int subset_active_blocks,
+    int slot_idx = 0
 ) {
     if (!subset_block_ids_pool || subset_active_blocks <= 0) return idx;
-    const int slot = subset_seq_slot ? subset_seq_slot[0] : 0;
+    const int slot = subset_seq_slots ? subset_seq_slots[slot_idx] : 0;
     const uint16_t* bids = subset_block_ids_pool + static_cast<size_t>(slot) * subset_active_blocks;
     return (static_cast<uint32_t>(bids[idx >> 7]) << 7) | (idx & 127u);
 }
 
 // ============================================================================
 // Multi-SM Stage 1 Top-K Extraction Kernel (Grid: (G, num_rows), Block: 256)
+// When SKIP_GREEDY is true (used for draft q rows in speculative verification),
+// rows with temperature <= 0 (greedy or ragged-batch hole slots) return early
+// without reading potentially uninitialized draft logits.
 // ============================================================================
 
-template<class T>
+template<class T, bool SKIP_GREEDY = false>
 __global__ void topk_multism_stage1_kernel(
     const T* __restrict__ logits,
     const GpuSamplingParams* __restrict__ params,
@@ -1284,19 +1288,26 @@ __global__ void topk_multism_stage1_kernel(
     const int r = blockIdx.y;
     if (r >= num_rows || g >= G) return;
 
+    BlockTopKHeader* out_hdr = headers + static_cast<size_t>(r) * G + g;
+    const GpuSamplingParams sp = params[r];
+    if constexpr (SKIP_GREEDY) {
+        if (is_greedy_temperature(sp.temperature)) {
+            if (threadIdx.x == 0) *out_hdr = {-INFINITY, UINT32_MAX, 0u, 0u, 0u};
+            return;
+        }
+    }
+
     const int slice = (((row_len + G - 1) / G) + 7) & ~7;
     const int s_start = g * slice;
     const int s_end = min(s_start + slice, row_len);
     const int s_len = max(0, s_end - s_start);
 
-    BlockTopKHeader* out_hdr = headers + static_cast<size_t>(r) * G + g;
     if (s_len == 0) {
         if (threadIdx.x == 0) *out_hdr = {-INFINITY, UINT32_MAX, 0u, 0u, 0u};
         return;
     }
 
     const T* row = logits + static_cast<size_t>(r) * row_len;
-    const GpuSamplingParams sp = params[r];
     const bool want_topk = !is_greedy_temperature(sp.temperature) &&
                            sp.top_k > 0u && sp.top_k <= FAST_TOPK_MAX &&
                            sp.top_k < static_cast<uint32_t>(row_len);
@@ -1643,13 +1654,15 @@ __global__ void sample_logits_kernel(
     int num_samples,
     int vocab_size,
     const uint16_t* __restrict__ subset_block_ids_pool = nullptr,
-    const int32_t* __restrict__ subset_seq_slot = nullptr,
-    int subset_active_blocks = 0
+    const int32_t* __restrict__ subset_seq_slots = nullptr,
+    int subset_active_blocks = 0,
+    bool subset_single_slot = true
 ) {
     int s = blockIdx.x;
     if (s >= num_samples) return;
     const T* row = logits + static_cast<size_t>(s) * vocab_size;
     const GpuSamplingParams sp = params[s];
+    const int sub_slot_idx = subset_single_slot ? 0 : s;
 
     __shared__ float s_vals[256];
     __shared__ uint32_t s_idxs[256];
@@ -1657,7 +1670,8 @@ __global__ void sample_logits_kernel(
     if (is_greedy_temperature(sp.temperature)) {
         row_argmax_256<T>(row, vocab_size, s_vals, s_idxs);
         if (threadIdx.x == 0) {
-            out_ids[s] = map_subset_token(s_idxs[0], subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+            out_ids[s] = map_subset_token(s_idxs[0], subset_block_ids_pool, subset_seq_slots,
+                                          subset_active_blocks, sub_slot_idx);
         }
         return;
     }
@@ -1677,12 +1691,14 @@ __global__ void sample_logits_kernel(
             if (threadIdx.x == 0) {
                 double u = philox_uniform_f64(sp.seed, sp.step);
                 uint32_t picked = sample_from_candidates_t0(s_cands, s_probs, kept, u);
-                out_ids[s] = map_subset_token(picked, subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+                out_ids[s] = map_subset_token(picked, subset_block_ids_pool, subset_seq_slots,
+                                              subset_active_blocks, sub_slot_idx);
             }
             return;
         }
         if (threadIdx.x == 0) {
-            out_ids[s] = map_subset_token(s_cands[0].idx, subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+            out_ids[s] = map_subset_token(s_cands[0].idx, subset_block_ids_pool, subset_seq_slots,
+                                          subset_active_blocks, sub_slot_idx);
         }
         return;
     }
@@ -1691,7 +1707,8 @@ __global__ void sample_logits_kernel(
         row, sp, vocab_size, s_vals, s_idxs, s_hist, s_dsum, s_meta, s_dmeta, false);
     if (!dist.finite || !(dist.total_mass > 0.0) || !isfinite(dist.total_mass)) {
         if (threadIdx.x == 0) {
-            out_ids[s] = map_subset_token(dist.fallback_id, subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+            out_ids[s] = map_subset_token(dist.fallback_id, subset_block_ids_pool, subset_seq_slots,
+                                          subset_active_blocks, sub_slot_idx);
         }
         return;
     }
@@ -1701,7 +1718,8 @@ __global__ void sample_logits_kernel(
         row, vocab_size, dist, static_cast<double>(sp.temperature), u, dist.total_mass,
         UINT32_MAX, s_dsum, s_meta, s_dmeta);
     if (threadIdx.x == 0) {
-        out_ids[s] = map_subset_token(picked, subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+        out_ids[s] = map_subset_token(picked, subset_block_ids_pool, subset_seq_slots,
+                                      subset_active_blocks, sub_slot_idx);
     }
 }
 
@@ -1716,14 +1734,16 @@ __global__ void sample_logits_stage2_kernel(
     int vocab_size,
     int G,
     const uint16_t* __restrict__ subset_block_ids_pool = nullptr,
-    const int32_t* __restrict__ subset_seq_slot = nullptr,
-    int subset_active_blocks = 0
+    const int32_t* __restrict__ subset_seq_slots = nullptr,
+    int subset_active_blocks = 0,
+    bool subset_single_slot = true
 ) {
     int s = blockIdx.x;
     if (s >= num_samples) return;
     const T* row = logits + static_cast<size_t>(s) * vocab_size;
     const GpuSamplingParams sp = params[s];
     const bool greedy = is_greedy_temperature(sp.temperature);
+    const int sub_slot_idx = subset_single_slot ? 0 : s;
 
     __shared__ float s_vals[256];
     __shared__ uint32_t s_idxs[256];
@@ -1741,7 +1761,8 @@ __global__ void sample_logits_stage2_kernel(
 
     if (greedy) {
         if (threadIdx.x == 0) {
-            out_ids[s] = map_subset_token(s_idxs[0], subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+            out_ids[s] = map_subset_token(s_idxs[0], subset_block_ids_pool, subset_seq_slots,
+                                          subset_active_blocks, sub_slot_idx);
         }
         return;
     }
@@ -1752,12 +1773,14 @@ __global__ void sample_logits_stage2_kernel(
             if (threadIdx.x == 0) {
                 double u = philox_uniform_f64(sp.seed, sp.step);
                 uint32_t picked = sample_from_candidates_t0(s_cands, s_probs, kept, u);
-                out_ids[s] = map_subset_token(picked, subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+                out_ids[s] = map_subset_token(picked, subset_block_ids_pool, subset_seq_slots,
+                                              subset_active_blocks, sub_slot_idx);
             }
             return;
         }
         if (threadIdx.x == 0) {
-            out_ids[s] = map_subset_token(s_cands[0].idx, subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+            out_ids[s] = map_subset_token(s_cands[0].idx, subset_block_ids_pool, subset_seq_slots,
+                                          subset_active_blocks, sub_slot_idx);
         }
         return;
     }
@@ -1766,7 +1789,8 @@ __global__ void sample_logits_stage2_kernel(
         row, sp, vocab_size, s_vals, s_idxs, s_hist, s_dsum, s_meta, s_dmeta, true);
     if (!dist.finite || !(dist.total_mass > 0.0) || !isfinite(dist.total_mass)) {
         if (threadIdx.x == 0) {
-            out_ids[s] = map_subset_token(dist.fallback_id, subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+            out_ids[s] = map_subset_token(dist.fallback_id, subset_block_ids_pool, subset_seq_slots,
+                                          subset_active_blocks, sub_slot_idx);
         }
         return;
     }
@@ -1776,7 +1800,8 @@ __global__ void sample_logits_stage2_kernel(
         row, vocab_size, dist, static_cast<double>(sp.temperature), u, dist.total_mass,
         UINT32_MAX, s_dsum, s_meta, s_dmeta);
     if (threadIdx.x == 0) {
-        out_ids[s] = map_subset_token(picked, subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+        out_ids[s] = map_subset_token(picked, subset_block_ids_pool, subset_seq_slots,
+                                      subset_active_blocks, sub_slot_idx);
     }
 }
 
@@ -1806,8 +1831,9 @@ __device__ __forceinline__ void speculative_verify_row_impl(
     int total_rows,
     int vocab_size,
     const uint16_t* __restrict__ subset_block_ids_pool,
-    const int32_t* __restrict__ subset_seq_slot,
+    const int32_t* __restrict__ subset_seq_slots,
     int subset_active_blocks,
+    bool subset_single_slot,
     const BlockTopKHeader* __restrict__ p_headers,
     const TopKCand* __restrict__ p_cands,
     int Gp,
@@ -1976,6 +2002,7 @@ __device__ __forceinline__ void speculative_verify_row_impl(
 
     // Stochastic draft distribution q(x) (either compact subset S or full vocab V).
     const bool use_subset = (subset_block_ids_pool != nullptr && subset_active_blocks > 0);
+    const int sub_slot_idx = subset_single_slot ? 0 : desc.seq_idx;
     const int q_len = use_subset ? (subset_active_blocks * 128) : vocab_size;
     const T* q_row = draft_logits + static_cast<size_t>(desc.draft_logit_slot) * q_len;
     const double temp_q = static_cast<double>(sp_q.temperature);
@@ -2010,7 +2037,8 @@ __device__ __forceinline__ void speculative_verify_row_impl(
             // Remap compact subset indices in s_cands_q to real vocab token IDs.
             if (use_subset && threadIdx.x < static_cast<unsigned>(q_kept)) {
                 s_cands_q[threadIdx.x].idx = map_subset_token(
-                    s_cands_q[threadIdx.x].idx, subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+                    s_cands_q[threadIdx.x].idx, subset_block_ids_pool, subset_seq_slots,
+                    subset_active_blocks, sub_slot_idx);
             }
             __syncthreads();
         }
@@ -2031,7 +2059,7 @@ __device__ __forceinline__ void speculative_verify_row_impl(
         const int n128 = min((vocab_size + 127) >> 7, SAMPLING_MAX_SUBSET_BLOCKS);
         for (int b = threadIdx.x; b < n128; b += blockDim.x) s_blk_to_sub[b] = -1;
         __syncthreads();
-        const int slot = subset_seq_slot ? subset_seq_slot[0] : 0;
+        const int slot = subset_seq_slots ? subset_seq_slots[sub_slot_idx] : 0;
         const uint16_t* bids = subset_block_ids_pool + static_cast<size_t>(slot) * subset_active_blocks;
         for (int m = threadIdx.x; m < subset_active_blocks; m += blockDim.x) {
             int blk = static_cast<int>(bids[m]);
@@ -2200,13 +2228,14 @@ __global__ void speculative_verify_row_kernel(
     int total_rows,
     int vocab_size,
     const uint16_t* __restrict__ subset_block_ids_pool = nullptr,
-    const int32_t* __restrict__ subset_seq_slot = nullptr,
-    int subset_active_blocks = 0
+    const int32_t* __restrict__ subset_seq_slots = nullptr,
+    int subset_active_blocks = 0,
+    bool subset_single_slot = true
 ) {
     speculative_verify_row_impl<T, false>(
         target_logits, params, descs, draft_tokens, draft_logits, draft_params,
         seq_onehot_flags, out_row_tokens, out_accepted, total_rows, vocab_size,
-        subset_block_ids_pool, subset_seq_slot, subset_active_blocks,
+        subset_block_ids_pool, subset_seq_slots, subset_active_blocks, subset_single_slot,
         nullptr, nullptr, 0, nullptr, nullptr, 0);
 }
 
@@ -2230,13 +2259,14 @@ __global__ void speculative_verify_stage2_kernel(
     const TopKCand* __restrict__ q_cands,
     int Gq,
     const uint16_t* __restrict__ subset_block_ids_pool = nullptr,
-    const int32_t* __restrict__ subset_seq_slot = nullptr,
-    int subset_active_blocks = 0
+    const int32_t* __restrict__ subset_seq_slots = nullptr,
+    int subset_active_blocks = 0,
+    bool subset_single_slot = true
 ) {
     speculative_verify_row_impl<T, true>(
         target_logits, params, descs, draft_tokens, draft_logits, draft_params,
         seq_onehot_flags, out_row_tokens, out_accepted, total_rows, vocab_size,
-        subset_block_ids_pool, subset_seq_slot, subset_active_blocks,
+        subset_block_ids_pool, subset_seq_slots, subset_active_blocks, subset_single_slot,
         p_headers, p_cands, Gp, q_headers, q_cands, Gq);
 }
 
@@ -2265,8 +2295,9 @@ inline cudaError_t launch_sample_logits(
     int row_len,
     const SamplingWorkspaceView* ws = nullptr,
     const uint16_t* subset_block_ids_pool = nullptr,
-    const int32_t* subset_seq_slot = nullptr,
-    int subset_active_blocks = 0
+    const int32_t* subset_seq_slots = nullptr,
+    int subset_active_blocks = 0,
+    bool subset_single_slot = true
 ) {
     if (num_samples <= 0) return cudaSuccess;
     int G = (ws && ws->headers && ws->cands && num_samples <= ws->max_rows)
@@ -2278,12 +2309,12 @@ inline cudaError_t launch_sample_logits(
         if (rc != cudaSuccess) return rc;
         sample_logits_stage2_kernel<T><<<num_samples, 256, 0, stream>>>(
             logits, params, ws->headers, ws->cands, out_ids, num_samples, row_len, G,
-            subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+            subset_block_ids_pool, subset_seq_slots, subset_active_blocks, subset_single_slot);
         return cudaGetLastError();
     }
     sample_logits_kernel<T><<<num_samples, 256, 0, stream>>>(
         logits, params, out_ids, num_samples, row_len,
-        subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+        subset_block_ids_pool, subset_seq_slots, subset_active_blocks, subset_single_slot);
     return cudaGetLastError();
 }
 
@@ -2305,8 +2336,9 @@ inline cudaError_t launch_speculative_verify(
     const SamplingWorkspaceView* p_ws = nullptr,
     const SamplingWorkspaceView* q_ws = nullptr,
     const uint16_t* subset_block_ids_pool = nullptr,
-    const int32_t* subset_seq_slot = nullptr,
-    int subset_active_blocks = 0
+    const int32_t* subset_seq_slots = nullptr,
+    int subset_active_blocks = 0,
+    bool subset_single_slot = true
 ) {
     if (total_rows <= 0) return cudaSuccess;
     const int Gp = (p_ws && p_ws->headers && p_ws->cands && total_rows <= p_ws->max_rows)
@@ -2324,7 +2356,7 @@ inline cudaError_t launch_speculative_verify(
             q_ws && q_ws->headers && q_ws->cands && num_draft_logit_rows <= q_ws->max_rows) {
             Gq = choose_sampling_groups(num_draft_logit_rows, q_len, q_ws->max_groups);
             if (Gq > 1) {
-                topk_multism_stage1_kernel<T><<<dim3(Gq, num_draft_logit_rows), 256, 0, stream>>>(
+                topk_multism_stage1_kernel<T, true><<<dim3(Gq, num_draft_logit_rows), 256, 0, stream>>>(
                     draft_logits, draft_params, q_ws->headers, q_ws->cands, num_draft_logit_rows, q_len, Gq);
                 rc = cudaGetLastError();
                 if (rc != cudaSuccess) return rc;
@@ -2337,13 +2369,13 @@ inline cudaError_t launch_speculative_verify(
             seq_onehot_flags, out_row_tokens, out_accepted, total_rows, vocab_size,
             p_ws->headers, p_ws->cands, Gp,
             Gq > 0 ? q_ws->headers : nullptr, Gq > 0 ? q_ws->cands : nullptr, Gq,
-            subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+            subset_block_ids_pool, subset_seq_slots, subset_active_blocks, subset_single_slot);
         return cudaGetLastError();
     }
     speculative_verify_row_kernel<T><<<total_rows, 256, 0, stream>>>(
         target_logits, params, descs, draft_tokens, draft_logits, draft_params,
         seq_onehot_flags, out_row_tokens, out_accepted, total_rows, vocab_size,
-        subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+        subset_block_ids_pool, subset_seq_slots, subset_active_blocks, subset_single_slot);
     return cudaGetLastError();
 }
 
