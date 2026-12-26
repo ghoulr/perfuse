@@ -27,6 +27,7 @@ Build and run from repository root:
 #include <sys/stat.h>
 #include <type_traits>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 // Minimal Pack8/unpack2 helpers matching perfuse_cuda_ops.cu for standalone sampling.cuh inclusion.
@@ -40,6 +41,9 @@ __device__ inline float2 unpack2(__nv_bfloat162 v) { return __bfloat1622float2(v
 #include "qwen4_ngram.cuh"
 
 extern "C" void perfuse_cuda_qwen4_batch_graph_stats(uint64_t* captures, uint64_t* replays);
+extern "C" int32_t perfuse_cuda_qwen4_test_configure_dflash_taps(uint64_t handle, const uint32_t* layer_ids, int count);
+extern "C" int32_t perfuse_cuda_qwen4_test_copy_dflash_aux_hidden(
+    uint64_t handle, uint16_t* dst, size_t dst_elems, uint32_t* out_rows, uint64_t* out_bytes);
 
 namespace {
 
@@ -684,6 +688,7 @@ struct MiniQwen4Model {
     uint32_t num_kv_blocks = 32;
     uint32_t block_size = 16;
     bool has_vision = false;
+    std::unordered_map<std::string, std::vector<uint16_t>> saved_f16_weights;
 
     ~MiniQwen4Model() {
         if (handle) perfuse_cuda_destroy(handle);
@@ -698,7 +703,9 @@ struct MiniQwen4Model {
                bool six_bit_lm_head = false, uint32_t vocab_size = 256,
                uint32_t vocab_blocks = 0, uint32_t indexer_budget = 256,
                uint32_t hidden_size = 256, uint32_t hc_lowrank = 64,
-               uint32_t num_hidden_layers = 4, uint32_t kv_blocks = 32) {
+               uint32_t num_hidden_layers = 4, uint32_t kv_blocks = 32,
+               uint64_t layer_is_full_mask_override = 0,
+               bool save_host_hc_weights = false) {
         char tmpl[] = "/tmp/perfuse-spec-test-XXXXXX";
         char* d = mkdtemp(tmpl);
         require(d != nullptr, "mkdtemp failed");
@@ -709,7 +716,7 @@ struct MiniQwen4Model {
         mcfg.vocab_size = vocab_size;
         mcfg.hidden_size = hidden_size;
         mcfg.intermediate_size = hidden_size;
-        mcfg.num_hidden_layers = num_hidden_layers; // 0..L-2 = GDN; L-1 = FullAttn
+        mcfg.num_hidden_layers = num_hidden_layers; // 0..L-2 = GDN; L-1 = FullAttn (unless overridden)
         mcfg.num_attention_heads = 4;
         mcfg.num_key_value_heads = 2;
         mcfg.head_dim = 64;
@@ -718,7 +725,9 @@ struct MiniQwen4Model {
         mcfg.rope_theta = 100000.0f;
 
         qcfg = {};
-        qcfg.layer_is_full_mask = (1ULL << (num_hidden_layers - 1));
+        qcfg.layer_is_full_mask = layer_is_full_mask_override
+            ? layer_is_full_mask_override
+            : (1ULL << (num_hidden_layers - 1));
         qcfg.hc_count = 4;
         qcfg.hc_lowrank = hc_lowrank;
         qcfg.linear_conv_kernel_dim = 4;
@@ -791,6 +800,11 @@ struct MiniQwen4Model {
                 handle, reinterpret_cast<const uint8_t*>(name.data()), name.size(),
                 1u, sh.data(), sh.size(), reinterpret_cast<const uint8_t*>(data.data()), data.size() * 2),
                 "load_f16 " + name);
+            if (save_host_hc_weights &&
+                (name == "model.embed_tokens.weight" ||
+                 name.find("attn_hyper_connection.") != std::string::npos)) {
+                saved_f16_weights[name] = data;
+            }
         };
 
         auto load_bf16 = [&](const std::string& name, std::initializer_list<int64_t> shape, float scale = 0.1f) {
@@ -4351,10 +4365,1678 @@ void test_batched_subset_and_graphs_end_to_end() {
     }
 }
 
+// ============================================================================
+// Test 12: 16-Sparse Lossless Rejection & Block Verifier (DFlash2)
+//   12a: Exact joint target distribution proof (2-step V=24 & 4-step V=2048,
+//        with penalties, top_p, top_k=10 and top_k=0) for BOTH block=false & true,
+//        plus strict acceptance-length gain proof for block=true.
+//   12b: Boundary/edge cases (T=0, T=1e-40, q_d=0, p_d=0, p==q 100% accept,
+//        covering/disjoint residual, mixed batch B=4 w/ penalties + EOS, CUDA Graph).
+//   12c: Qwen4 DFlash2 target layer taps (6-layer GDN+FullAttn, eager prefill,
+//        B=1 & B=2 CUDA Graph decode capture/replay, verify forward, tap ordering,
+//        validation fast-fail, and disable-frees-VRAM).
+// ============================================================================
+
+std::vector<fp16> cpu_apply_penalties_fp16(
+    const std::vector<fp16>& raw_logits,
+    const std::vector<uint32_t>& prompt_seen,
+    const std::vector<uint32_t>& gen_counts,
+    const GpuSamplingParams& sp
+) {
+    std::vector<fp16> out = raw_logits;
+    if (!sp.has_penalties()) return out;
+    for (size_t i = 0; i < out.size(); ++i) {
+        uint32_t cnt = gen_counts[i];
+        bool pseen = ((prompt_seen[i >> 5] >> (i & 31u)) & 1u) != 0u;
+        if (cnt == 0u && !pseen) continue;
+        float raw_f = __half2float(out[i]);
+        if (!std::isfinite(raw_f)) continue;
+        double logit = static_cast<double>(raw_f);
+        if (sp.repetition_penalty != 1.0f && (pseen || cnt > 0u)) {
+            double rp = static_cast<double>(sp.repetition_penalty);
+            logit = (logit > 0.0) ? (logit / rp) : (logit * rp);
+        }
+        if (cnt > 0u) {
+            logit -= static_cast<double>(sp.presence_penalty) +
+                     static_cast<double>(sp.frequency_penalty) * static_cast<double>(cnt);
+        }
+        if (logit > 65504.0) logit = 65504.0;
+        if (logit < -65504.0) logit = -65504.0;
+        out[i] = __float2half(static_cast<float>(logit));
+    }
+    return out;
+}
+
+void test_sparse_verify_lossless_proof() {
+    // --- 12a-1: 2-Step Markov Joint Distribution Proof (V=24, W=2, K=16, T=1.0, top_p=0.9, top_k=10, WITH penalties) ---
+    {
+        constexpr int V = 24;
+        constexpr int W = 2;
+        constexpr int K = 16;
+        constexpr int BATCH = 4000;
+        constexpr int NUM_BATCHES = 12; // 48,000 independent trials
+        constexpr int TOTAL_TRIALS = BATCH * NUM_BATCHES;
+        constexpr int MASK_WORDS = (V + 31) / 32;
+
+        const GpuSamplingParams base_sp{0xD1A542026ULL, 0ULL, 1.0f, 0.9f, 10u, 0.4f, 0.25f, 1.25f};
+        std::vector<uint32_t> init_prompt_seen(MASK_WORDS, 0u);
+        init_prompt_seen[0] = (1u << 1u) | (1u << 4u) | (1u << 9u);
+        std::vector<uint32_t> init_gen_counts(V, 0u);
+        init_gen_counts[2] = 1u;
+        init_gen_counts[5] = 2u;
+
+        // Build sharply diverging target logits L0[V] and conditional L1[prev][V], L2[V].
+        // Specifically make token 0 have p_0(0) < q_0(0) (~0.22 vs 0.65), and conditioned on x0=0,
+        // make token 1 have p_1(1|0) > q_1(1|0) (~0.75 vs 0.22) so Block Verification achieves a large
+        // acceptance-length gain over token-wise while preserving the EXACT joint P(x0, x1)!
+        std::mt19937 rng(20260401);
+        std::normal_distribution<float> nd(0.0f, 0.7f);
+
+        std::vector<fp16> L0(V);
+        for (int i = 0; i < V; ++i) L0[i] = __float2half(-1.5f + nd(rng));
+        L0[0] = __float2half(2.2f);
+        L0[1] = __float2half(2.5f);
+        L0[2] = __float2half(2.7f);
+        L0[3] = __float2half(1.9f);
+        L0[4] = __float2half(2.1f);
+        L0[5] = __float2half(2.6f);
+
+        std::vector<std::vector<fp16>> L1(V, std::vector<fp16>(V));
+        for (int prev = 0; prev < V; ++prev) {
+            for (int j = 0; j < V; ++j) L1[prev][j] = __float2half(-2.0f + nd(rng));
+            if (prev == 0) {
+                L1[prev][1] = __float2half(3.8f); // strong p_1 > q_1 after prev=0!
+                L1[prev][2] = __float2half(1.2f);
+                L1[prev][3] = __float2half(1.5f);
+                L1[prev][6] = __float2half(1.1f);
+            } else if (prev == 1) {
+                L1[prev][0] = __float2half(3.5f);
+                L1[prev][3] = __float2half(2.4f);
+                L1[prev][4] = __float2half(1.8f);
+            } else {
+                L1[prev][(prev + 1) % 8] = __float2half(3.0f);
+                L1[prev][(prev + 3) % 8] = __float2half(2.4f);
+                L1[prev][(prev + 5) % 8] = __float2half(1.9f);
+            }
+        }
+        std::vector<fp16> L2(V, __float2half(0.0f));
+        L2[0] = __float2half(2.0f);
+        L2[7] = __float2half(2.5f);
+
+        // Sparse draft distributions q0 (K=16) and q1[prev] (K=16).
+        struct SparseDist {
+            uint32_t ids[K];
+            float probs[K];
+        };
+        auto make_sparse = [&](const std::vector<double>& weights) -> SparseDist {
+            SparseDist sd{};
+            std::vector<std::pair<double, uint32_t>> items;
+            for (int i = 0; i < V; ++i) items.push_back({weights[i], static_cast<uint32_t>(i)});
+            std::stable_sort(items.begin(), items.end(), [](auto& a, auto& b) { return a.first > b.first; });
+            double sum = 0.0;
+            for (int j = 0; j < K; ++j) sum += items[j].first;
+            for (int j = 0; j < K; ++j) {
+                sd.ids[j] = items[j].second;
+                sd.probs[j] = static_cast<float>(items[j].first / sum);
+            }
+            return sd;
+        };
+
+        std::vector<double> qw0(V, 0.01);
+        qw0[0] = 0.65; // heavily over-proposed relative to p_0(0)
+        qw0[1] = 0.08;
+        qw0[2] = 0.06;
+        qw0[3] = 0.12;
+        qw0[4] = 0.04;
+        qw0[5] = 0.05;
+        SparseDist q0 = make_sparse(qw0);
+
+        std::vector<SparseDist> q1(V);
+        for (int prev = 0; prev < V; ++prev) {
+            std::vector<double> qw(V, 0.01);
+            if (prev == 0) {
+                qw[1] = 0.22; // under-proposed relative to p_1(1|0) -> p_1/q_1 >> 1!
+                qw[2] = 0.35;
+                qw[3] = 0.25;
+                qw[6] = 0.10;
+            } else {
+                qw[(prev + 1) % 8] = 0.25;
+                qw[(prev + 3) % 8] = 0.45;
+                qw[(prev + 5) % 8] = 0.20;
+            }
+            q1[prev] = make_sparse(qw);
+        }
+
+        // Exact analytical CPU joint distribution P_exact(x0, x1).
+        auto p0_exact = cpu_target_probs(
+            cpu_apply_penalties_fp16(L0, init_prompt_seen, init_gen_counts, base_sp),
+            base_sp.temperature, base_sp.top_p, base_sp.top_k);
+        std::vector<double> joint_exact(V * V, 0.0);
+        for (int x0 = 0; x0 < V; ++x0) {
+            if (p0_exact[x0] == 0.0) continue;
+            auto gc1 = init_gen_counts;
+            gc1[x0] += 1u;
+            // Note: inline draft x0 increments gen_counts (NOT prompt_seen) in apply_penalties_sparse_verify_kernel!
+            // On round 2 after rejecting at slot 0, x0 was committed to gen_counts (NOT prompt_seen, since i+1 == A).
+            auto p1_exact = cpu_target_probs(
+                cpu_apply_penalties_fp16(L1[x0], init_prompt_seen, gc1, base_sp),
+                base_sp.temperature, base_sp.top_p, base_sp.top_k);
+            for (int x1 = 0; x1 < V; ++x1) {
+                joint_exact[x0 * V + x1] = p0_exact[x0] * p1_exact[x1];
+            }
+        }
+
+        DevBuf d_logits, d_params, d_drafts, d_cids, d_qrows, d_out_tok, d_out_cnt, d_out_acc;
+        DevBuf d_states, d_gc, d_ps, d_slots;
+        d_logits.alloc(static_cast<size_t>(BATCH) * (W + 1) * V * sizeof(fp16));
+        d_params.alloc(BATCH * sizeof(GpuSamplingParams));
+        d_drafts.alloc(static_cast<size_t>(BATCH) * W * sizeof(uint32_t));
+        d_cids.alloc(static_cast<size_t>(BATCH) * W * K * sizeof(uint32_t));
+        d_qrows.alloc(static_cast<size_t>(BATCH) * W * K * sizeof(float));
+        d_out_tok.alloc(static_cast<size_t>(BATCH) * (W + 1) * sizeof(uint32_t));
+        d_out_cnt.alloc(BATCH * sizeof(uint32_t));
+        d_out_acc.alloc(BATCH * sizeof(uint32_t));
+        d_states.alloc(static_cast<size_t>(BATCH) * (W + 1) * sizeof(SparseVerifyRowState));
+        d_gc.alloc(static_cast<size_t>(BATCH) * V * sizeof(uint32_t));
+        d_ps.alloc(static_cast<size_t>(BATCH) * MASK_WORDS * sizeof(uint32_t));
+        d_slots.alloc(BATCH * sizeof(int32_t));
+
+        SparseVerifyWorkspaceView sv_ws{d_states.as<SparseVerifyRowState>(), BATCH * (W + 1)};
+        std::vector<int32_t> slots(BATCH);
+        std::iota(slots.begin(), slots.end(), 0);
+        d_slots.upload(slots);
+
+        auto draw_from_sparse = [](const SparseDist& sd, std::mt19937& r) -> uint32_t {
+            std::uniform_real_distribution<double> ud(0.0, 1.0);
+            double u = ud(r), acc = 0.0;
+            for (int j = 0; j < K; ++j) {
+                acc += sd.probs[j];
+                if (u < acc) return sd.ids[j];
+            }
+            return sd.ids[K - 1];
+        };
+
+        double mean_accept[2] = {0.0, 0.0};
+        for (int mode = 0; mode < 2; ++mode) {
+            const bool block_ver = (mode == 1);
+            std::vector<int> joint_counts(V * V, 0);
+            uint64_t total_r1_accept = 0;
+            std::mt19937 drng(9001u + static_cast<uint32_t>(mode) * 17u);
+
+            std::vector<fp16> h_logits(static_cast<size_t>(BATCH) * (W + 1) * V);
+            std::vector<GpuSamplingParams> h_params(BATCH);
+            std::vector<uint32_t> h_drafts(static_cast<size_t>(BATCH) * W);
+            std::vector<uint32_t> h_cids(static_cast<size_t>(BATCH) * W * K);
+            std::vector<float> h_qrows(static_cast<size_t>(BATCH) * W * K);
+            std::vector<uint32_t> h_gc(static_cast<size_t>(BATCH) * V);
+            std::vector<uint32_t> h_ps(static_cast<size_t>(BATCH) * MASK_WORDS);
+
+            for (int bi = 0; bi < NUM_BATCHES; ++bi) {
+                // Reset per-trial penalty state.
+                for (int b = 0; b < BATCH; ++b) {
+                    std::memcpy(h_gc.data() + static_cast<size_t>(b) * V, init_gen_counts.data(), V * sizeof(uint32_t));
+                    std::memcpy(h_ps.data() + static_cast<size_t>(b) * MASK_WORDS, init_prompt_seen.data(), MASK_WORDS * sizeof(uint32_t));
+                }
+                d_gc.upload(h_gc);
+                d_ps.upload(h_ps);
+
+                // Round 1: propose (d0, d1) from (q0, q1[d0]).
+                for (int b = 0; b < BATCH; ++b) {
+                    uint32_t d0 = draw_from_sparse(q0, drng);
+                    uint32_t d1 = draw_from_sparse(q1[d0], drng);
+                    h_drafts[b * W + 0] = d0;
+                    h_drafts[b * W + 1] = d1;
+                    std::memcpy(&h_cids[(b * W + 0) * K], q0.ids, K * sizeof(uint32_t));
+                    std::memcpy(&h_qrows[(b * W + 0) * K], q0.probs, K * sizeof(float));
+                    std::memcpy(&h_cids[(b * W + 1) * K], q1[d0].ids, K * sizeof(uint32_t));
+                    std::memcpy(&h_qrows[(b * W + 1) * K], q1[d0].probs, K * sizeof(float));
+
+                    size_t lbase = static_cast<size_t>(b) * (W + 1) * V;
+                    std::memcpy(&h_logits[lbase + 0 * V], L0.data(), V * sizeof(fp16));
+                    std::memcpy(&h_logits[lbase + 1 * V], L1[d0].data(), V * sizeof(fp16));
+                    std::memcpy(&h_logits[lbase + 2 * V], L2.data(), V * sizeof(fp16));
+
+                    h_params[b] = base_sp;
+                    h_params[b].seed = 0x1122334455667788ULL ^ (static_cast<uint64_t>(mode) << 60);
+                    h_params[b].step = static_cast<uint64_t>(bi * BATCH + b) * 16ULL;
+                }
+                d_logits.upload(h_logits);
+                d_params.upload(h_params);
+                d_drafts.upload(h_drafts);
+                d_cids.upload(h_cids);
+                d_qrows.upload(h_qrows);
+
+                check_cuda(launch_sparse_draft_verify<fp16>(
+                    nullptr, d_logits.as<fp16>(), d_params.as<GpuSamplingParams>(),
+                    d_drafts.as<uint32_t>(), d_cids.as<uint32_t>(), d_qrows.as<float>(),
+                    d_out_tok.as<uint32_t>(), d_out_cnt.as<uint32_t>(), d_out_acc.as<uint32_t>(),
+                    BATCH, W, K, V, block_ver, &sv_ws, nullptr,
+                    d_gc.as<uint32_t>(), d_ps.as<uint32_t>(), d_slots.as<int32_t>(), MASK_WORDS),
+                    "12a-1 round 1 launch_sparse_draft_verify");
+                auto out1_tok = d_out_tok.download<uint32_t>(static_cast<size_t>(BATCH) * (W + 1));
+                auto out1_cnt = d_out_cnt.download<uint32_t>(BATCH);
+                auto out1_acc = d_out_acc.download<uint32_t>(BATCH);
+
+                // Trials with out1_cnt >= 2 already have (x0, x1). Trials with out1_cnt == 1 run round 2
+                // with their GPU-updated penalty state (d_gc already incremented x0!) to obtain x1!
+                std::vector<int> need_r2;
+                need_r2.reserve(BATCH);
+                std::vector<uint32_t> x0_arr(BATCH), x1_arr(BATCH);
+                for (int b = 0; b < BATCH; ++b) {
+                    total_r1_accept += out1_acc[b];
+                    require(out1_cnt[b] == out1_acc[b] + 1u && out1_cnt[b] >= 1u && out1_cnt[b] <= W + 1u,
+                            "12a-1 invalid out_cnt");
+                    x0_arr[b] = out1_tok[b * (W + 1) + 0];
+                    if (out1_cnt[b] >= 2u) {
+                        x1_arr[b] = out1_tok[b * (W + 1) + 1];
+                    } else {
+                        need_r2.push_back(b);
+                    }
+                }
+
+                if (!need_r2.empty()) {
+                    const int B2 = static_cast<int>(need_r2.size());
+                    std::vector<fp16> l_r2(static_cast<size_t>(B2) * 2 * V);
+                    std::vector<GpuSamplingParams> p_r2(B2);
+                    std::vector<uint32_t> dr_r2(B2);
+                    std::vector<uint32_t> cid_r2(static_cast<size_t>(B2) * K);
+                    std::vector<float> qr_r2(static_cast<size_t>(B2) * K);
+                    std::vector<int32_t> sl_r2(B2);
+                    for (int i = 0; i < B2; ++i) {
+                        int b = need_r2[i];
+                        uint32_t x0 = x0_arr[b];
+                        uint32_t d1 = draw_from_sparse(q1[x0], drng);
+                        dr_r2[i] = d1;
+                        std::memcpy(&cid_r2[i * K], q1[x0].ids, K * sizeof(uint32_t));
+                        std::memcpy(&qr_r2[i * K], q1[x0].probs, K * sizeof(float));
+                        std::memcpy(&l_r2[(i * 2 + 0) * V], L1[x0].data(), V * sizeof(fp16));
+                        std::memcpy(&l_r2[(i * 2 + 1) * V], L2.data(), V * sizeof(fp16));
+                        p_r2[i] = base_sp;
+                        p_r2[i].seed = 0x5566778899AABBCCULL ^ (static_cast<uint64_t>(mode) << 60);
+                        p_r2[i].step = static_cast<uint64_t>(bi * BATCH + b) * 16ULL + 4ULL;
+                        sl_r2[i] = b;
+                    }
+                    d_logits.upload(l_r2);
+                    d_params.upload(p_r2);
+                    d_drafts.upload(dr_r2);
+                    d_cids.upload(cid_r2);
+                    d_qrows.upload(qr_r2);
+                    d_slots.upload(sl_r2);
+                    check_cuda(launch_sparse_draft_verify<fp16>(
+                        nullptr, d_logits.as<fp16>(), d_params.as<GpuSamplingParams>(),
+                        d_drafts.as<uint32_t>(), d_cids.as<uint32_t>(), d_qrows.as<float>(),
+                        d_out_tok.as<uint32_t>(), d_out_cnt.as<uint32_t>(), nullptr,
+                        B2, 1, K, V, block_ver, &sv_ws, nullptr,
+                        d_gc.as<uint32_t>(), d_ps.as<uint32_t>(), d_slots.as<int32_t>(), MASK_WORDS),
+                        "12a-1 round 2 launch_sparse_draft_verify");
+                    auto out2_tok = d_out_tok.download<uint32_t>(static_cast<size_t>(B2) * 2);
+                    for (int i = 0; i < B2; ++i) {
+                        x1_arr[need_r2[i]] = out2_tok[i * 2 + 0];
+                    }
+                    // Restore sequential slots for next batch.
+                    d_slots.upload(slots);
+                }
+
+                for (int b = 0; b < BATCH; ++b) {
+                    require(x0_arr[b] < static_cast<uint32_t>(V) && x1_arr[b] < static_cast<uint32_t>(V),
+                            "12a-1 token out of range");
+                    joint_counts[x0_arr[b] * V + x1_arr[b]]++;
+                }
+            }
+
+            double tvd = 0.0, max_err = 0.0, chi2 = 0.0;
+            int dof = 0;
+            for (int i = 0; i < V * V; ++i) {
+                double emp = static_cast<double>(joint_counts[i]) / TOTAL_TRIALS;
+                double ex = joint_exact[i];
+                tvd += 0.5 * std::fabs(emp - ex);
+                max_err = std::max(max_err, std::fabs(emp - ex));
+                if (ex == 0.0) {
+                    require(joint_counts[i] == 0,
+                            std::string("12a-1 sampled zero-prob joint pair (block=") +
+                            (block_ver ? "true" : "false") + ") idx=" + std::to_string(i));
+                } else if (ex * TOTAL_TRIALS >= 20.0) {
+                    double diff = joint_counts[i] - ex * TOTAL_TRIALS;
+                    chi2 += (diff * diff) / (ex * TOTAL_TRIALS);
+                    ++dof;
+                }
+            }
+            double red_chi2 = (dof > 1) ? (chi2 / (dof - 1)) : 0.0;
+            mean_accept[mode] = static_cast<double>(total_r1_accept) / TOTAL_TRIALS;
+            require(tvd < 0.01 && max_err < 0.005 && red_chi2 < 2.2,
+                    std::string("12a-1 joint distribution mismatch (block=") + (block_ver ? "true" : "false") +
+                    "): tvd=" + std::to_string(tvd) + " max_err=" + std::to_string(max_err) +
+                    " chi2/dof=" + std::to_string(red_chi2));
+            std::printf("[PASS] Test 12a-1 (V=24 2-step Markov w/ penalties, top_k=10, top_p=0.9, block=%s): TVD=%.5f, max_err=%.5f, chi2/dof=%.3f, mean_accept=%.4f\n",
+                        block_ver ? "true" : "false", tvd, max_err, red_chi2, mean_accept[mode]);
+        }
+        require(mean_accept[1] > mean_accept[0] + 0.04,
+                "12a-1 block_verification=true must achieve strictly higher acceptance length than token-wise! got block=" +
+                std::to_string(mean_accept[1]) + " vs token=" + std::to_string(mean_accept[0]));
+        std::printf("[PASS] Test 12a-1 gain: block_verification mean_accept %.4f > token-wise %.4f (+%.4f tokens/round)\n",
+                    mean_accept[1], mean_accept[0], mean_accept[1] - mean_accept[0]);
+    }
+
+    // --- 12a-2: 4-Step Markov Chain Proof (V=2048, W=4, K=16, T=1.0, top_p=0.9) ---
+    // Exercise ALL 3 target distribution code paths:
+    //   1. top_k=0 (general coalesced path)
+    //   2. top_k=10 with 10 distinct strictly-decreasing top logits (FAST_CAND_CAP=128 fast path!)
+    //   3. top_k=10 with tied tail overflow > FAST_CAND_CAP (general fallback path!)
+    struct Case12a2 {
+        const char* label;
+        uint32_t top_k;
+        bool distinct_top10;
+    };
+    const Case12a2 cases_12a2[] = {
+        {"top_k=0 general",            0u,  false},
+        {"top_k=10 fast-cand-path",    10u, true},
+        {"top_k=10 tie-overflow-gen",  10u, false},
+    };
+    for (const auto& tc : cases_12a2) {
+        const uint32_t top_k = tc.top_k;
+        constexpr int V = 2048;
+        constexpr int W = 4;
+        constexpr int K = 16;
+        constexpr int BATCH = 1000;
+        constexpr int NUM_BATCHES = 40; // 40,000 independent trials
+        constexpr int TOTAL_TRIALS = BATCH * NUM_BATCHES;
+        constexpr int MASK_WORDS = (V + 31) / 32;
+
+        // 4 active tokens spread across distinct vocab chunks to exercise multi-chunk general path!
+        const uint32_t active_toks[4] = {17u, 523u, 1179u, 1981u};
+        auto tok_to_state = [&](uint32_t tok) -> int {
+            for (int s = 0; s < 4; ++s) if (active_toks[s] == tok) return s;
+            return -1;
+        };
+
+        const GpuSamplingParams base_sp{0xBEEF2048ULL, 0ULL, 1.0f, 0.9f, top_k, 0.2f, 0.1f, 1.15f};
+        std::vector<uint32_t> init_ps(MASK_WORDS, 0u);
+        init_ps[active_toks[0] >> 5] |= (1u << (active_toks[0] & 31u));
+        std::vector<uint32_t> init_gc(V, 0u);
+
+        // State-dependent target logits.
+        // For distinct_top10: place 6 distinct strictly-decreasing filler logits at [-18.0..-20.5]
+        // (and rest -30.0) so K=10 threshold has total_ge == 10 <= FAST_CAND_CAP (exercising p_fast=1!)
+        // while contributing 0 nucleus mass under top_p=0.9!
+        std::vector<std::vector<fp16>> L_step(4, std::vector<fp16>(V, __float2half(-30.0f)));
+        const float target_logits_4x4[4][4] = {
+            { 2.0f, 2.8f, 2.5f, 1.9f }, // from state 0: tok0 moderate, tok1/tok2 higher
+            { 3.9f, 1.4f, 2.2f, 1.0f }, // from state 1: tok0 dominant
+            { 1.5f, 3.7f, 1.6f, 2.1f }, // from state 2: tok1 dominant
+            { 2.6f, 2.0f, 3.6f, 1.2f }, // from state 3: tok2 dominant
+        };
+        const uint32_t filler_toks[6] = {31u, 257u, 701u, 1021u, 1451u, 1877u};
+        for (int s = 0; s < 4; ++s) {
+            for (int ns = 0; ns < 4; ++ns) {
+                L_step[s][active_toks[ns]] = __float2half(target_logits_4x4[s][ns]);
+            }
+            if (tc.distinct_top10) {
+                for (int f = 0; f < 6; ++f) {
+                    L_step[s][filler_toks[f]] = __float2half(-18.0f - 0.5f * f);
+                }
+            }
+        }
+        // Notice: at step 0 (state 0), q over-proposes active_toks[0] (p < q);
+        // then from state 0 -> active_toks[0] (next state 0), wait: make state 0 -> active_toks[1] under-proposed
+        // when prev is active_toks[0]:
+        // Better: state s = 0..3; at state 0: p(tok0) < q(tok0), and at state 1 (after tok0!): wait, tok_to_state(tok0)=0!
+        // So make L_step[0] have tok0 low (p<q) and L_step_next after tok0 have tok1 VERY high (p>>q)!
+        // Specifically let step_idx mod 2 distinguish odd/even or simply make state 0 have q(tok0)=0.68 vs p(tok0)~0.20,
+        // and state 0 -> tok1 have q(tok1)=0.12 vs p(tok1)~0.40! Because both step 0 and step 1 from state 0 share
+        // q(tok0)=0.68, q(tok1)=0.12, whenever d0=tok0 (p/q < 1) and d1=tok1 (p/q > 1), block verification gains!
+        struct SparseDist {
+            uint32_t ids[K];
+            float probs[K];
+        };
+        std::vector<SparseDist> q_state(4);
+        const float q_4x4[4][4] = {
+            { 0.65f, 0.10f, 0.15f, 0.08f }, // state 0: tok0 over-proposed (p<q), tok1 under-proposed (p>>q)
+            { 0.15f, 0.55f, 0.18f, 0.10f }, // state 1: tok0 under-proposed (p>>q), tok1 over-proposed (p<q)
+            { 0.45f, 0.12f, 0.30f, 0.11f }, // state 2: tok1 under-proposed (p>>q)
+            { 0.18f, 0.45f, 0.15f, 0.20f }, // state 3: tok2 under-proposed (p>>q)
+        };
+        for (int s = 0; s < 4; ++s) {
+            double sum = 0.0;
+            for (int j = 0; j < 4; ++j) {
+                q_state[s].ids[j] = active_toks[j];
+                q_state[s].probs[j] = q_4x4[s][j];
+                sum += q_4x4[s][j];
+            }
+            // Remaining 12 sparse slots are distractor tokens outside active_toks with tiny mass totaling 0.02.
+            for (int j = 4; j < K; ++j) {
+                q_state[s].ids[j] = static_cast<uint32_t>(100 + s * 20 + j);
+                q_state[s].probs[j] = static_cast<float>((1.0 - sum) / (K - 4));
+            }
+        }
+
+        // Exact analytical 4-step joint distribution P_exact(s0, s1, s2, s3) over 4^4 = 256 trajectories!
+        std::vector<double> traj_exact(256, 0.0);
+        auto dfs = [&](auto&& self, int step, int cur_state, int code, double prob,
+                       const std::vector<uint32_t>& gc) -> void {
+            if (step == 4) {
+                traj_exact[code] = prob;
+                return;
+            }
+            auto p_row = cpu_target_probs(
+                cpu_apply_penalties_fp16(L_step[cur_state], init_ps, gc, base_sp),
+                base_sp.temperature, base_sp.top_p, base_sp.top_k);
+            for (int ns = 0; ns < 4; ++ns) {
+                double p_ns = p_row[active_toks[ns]];
+                if (p_ns <= 0.0) continue;
+                auto next_gc = gc;
+                next_gc[active_toks[ns]] += 1u;
+                self(self, step + 1, ns, (code << 2) | ns, prob * p_ns, next_gc);
+            }
+        };
+        dfs(dfs, 0, 0, 0, 1.0, init_gc);
+
+        DevBuf d_logits, d_params, d_drafts, d_cids, d_qrows, d_out_tok, d_out_cnt, d_out_acc;
+        DevBuf d_states, d_gc, d_ps, d_slots;
+        d_logits.alloc(static_cast<size_t>(BATCH) * (W + 1) * V * sizeof(fp16));
+        d_params.alloc(BATCH * sizeof(GpuSamplingParams));
+        d_drafts.alloc(static_cast<size_t>(BATCH) * W * sizeof(uint32_t));
+        d_cids.alloc(static_cast<size_t>(BATCH) * W * K * sizeof(uint32_t));
+        d_qrows.alloc(static_cast<size_t>(BATCH) * W * K * sizeof(float));
+        d_out_tok.alloc(static_cast<size_t>(BATCH) * (W + 1) * sizeof(uint32_t));
+        d_out_cnt.alloc(BATCH * sizeof(uint32_t));
+        d_out_acc.alloc(BATCH * sizeof(uint32_t));
+        d_states.alloc(static_cast<size_t>(BATCH) * (W + 1) * sizeof(SparseVerifyRowState));
+        d_gc.alloc(static_cast<size_t>(BATCH) * V * sizeof(uint32_t));
+        d_ps.alloc(static_cast<size_t>(BATCH) * MASK_WORDS * sizeof(uint32_t));
+        d_slots.alloc(BATCH * sizeof(int32_t));
+        SparseVerifyWorkspaceView sv_ws{d_states.as<SparseVerifyRowState>(), BATCH * (W + 1)};
+
+        auto draw_q = [](const SparseDist& sd, std::mt19937& r) -> uint32_t {
+            std::uniform_real_distribution<double> ud(0.0, 1.0);
+            double u = ud(r), acc = 0.0;
+            for (int j = 0; j < K; ++j) {
+                acc += sd.probs[j];
+                if (u < acc) return sd.ids[j];
+            }
+            return sd.ids[K - 1];
+        };
+
+        double mean_accept[2] = {0.0, 0.0};
+        for (int mode = 0; mode < 2; ++mode) {
+            const bool block_ver = (mode == 1);
+            std::vector<int> traj_counts(256, 0);
+            uint64_t total_r1_accept = 0;
+            std::mt19937 drng(77777u + static_cast<uint32_t>(mode) * 31u + top_k);
+
+            std::vector<fp16> h_logits(static_cast<size_t>(BATCH) * (W + 1) * V);
+            std::vector<GpuSamplingParams> h_params(BATCH);
+            std::vector<uint32_t> h_drafts(static_cast<size_t>(BATCH) * W);
+            std::vector<uint32_t> h_cids(static_cast<size_t>(BATCH) * W * K);
+            std::vector<float> h_qrows(static_cast<size_t>(BATCH) * W * K);
+            std::vector<uint32_t> h_gc(static_cast<size_t>(BATCH) * V, 0u);
+            std::vector<uint32_t> h_ps(static_cast<size_t>(BATCH) * MASK_WORDS);
+            std::vector<int32_t> h_slots(BATCH);
+
+            for (int bi = 0; bi < NUM_BATCHES; ++bi) {
+                std::fill(h_gc.begin(), h_gc.end(), 0u);
+                for (int b = 0; b < BATCH; ++b) {
+                    std::memcpy(&h_ps[static_cast<size_t>(b) * MASK_WORDS], init_ps.data(), MASK_WORDS * sizeof(uint32_t));
+                }
+                d_gc.upload(h_gc);
+                d_ps.upload(h_ps);
+
+                std::vector<int> cur_len(BATCH, 0);
+                std::vector<int> cur_state(BATCH, 0);
+                std::vector<int> traj_code(BATCH, 0);
+
+                for (int round = 0; round < 4; ++round) {
+                    std::vector<int> active;
+                    active.reserve(BATCH);
+                    for (int b = 0; b < BATCH; ++b) if (cur_len[b] < 4) active.push_back(b);
+                    if (active.empty()) break;
+
+                    const int BA = static_cast<int>(active.size());
+                    const int cur_w = (round == 0) ? W : 1; // round 0 tests full W=4 block; follow-ups finish remaining tokens
+                    for (int i = 0; i < BA; ++i) {
+                        int b = active[i];
+                        int st = cur_state[b];
+                        size_t lbase = static_cast<size_t>(i) * (cur_w + 1) * V;
+                        for (int e = 0; e < cur_w; ++e) {
+                            std::memcpy(&h_logits[lbase + e * V], L_step[st].data(), V * sizeof(fp16));
+                            uint32_t d = draw_q(q_state[st], drng);
+                            h_drafts[i * cur_w + e] = d;
+                            std::memcpy(&h_cids[(i * cur_w + e) * K], q_state[st].ids, K * sizeof(uint32_t));
+                            std::memcpy(&h_qrows[(i * cur_w + e) * K], q_state[st].probs, K * sizeof(float));
+                            int nst = tok_to_state(d);
+                            st = (nst >= 0) ? nst : st;
+                        }
+                        std::memcpy(&h_logits[lbase + cur_w * V], L_step[st].data(), V * sizeof(fp16));
+                        h_params[i] = base_sp;
+                        h_params[i].seed = 0xCAFEBABE12340000ULL ^ (static_cast<uint64_t>(mode) << 60) ^ top_k;
+                        h_params[i].step = static_cast<uint64_t>(bi * BATCH + b) * 32ULL + static_cast<uint64_t>(round) * 8ULL;
+                        h_slots[i] = b;
+                    }
+                    check_cuda(cudaMemcpy(d_logits.ptr, h_logits.data(),
+                                          static_cast<size_t>(BA) * (cur_w + 1) * V * sizeof(fp16), cudaMemcpyHostToDevice), "upload 12a-2 logits");
+                    check_cuda(cudaMemcpy(d_params.ptr, h_params.data(), BA * sizeof(GpuSamplingParams), cudaMemcpyHostToDevice), "upload 12a-2 params");
+                    check_cuda(cudaMemcpy(d_drafts.ptr, h_drafts.data(), static_cast<size_t>(BA) * cur_w * sizeof(uint32_t), cudaMemcpyHostToDevice), "upload 12a-2 drafts");
+                    check_cuda(cudaMemcpy(d_cids.ptr, h_cids.data(), static_cast<size_t>(BA) * cur_w * K * sizeof(uint32_t), cudaMemcpyHostToDevice), "upload 12a-2 cids");
+                    check_cuda(cudaMemcpy(d_qrows.ptr, h_qrows.data(), static_cast<size_t>(BA) * cur_w * K * sizeof(float), cudaMemcpyHostToDevice), "upload 12a-2 qrows");
+                    check_cuda(cudaMemcpy(d_slots.ptr, h_slots.data(), BA * sizeof(int32_t), cudaMemcpyHostToDevice), "upload 12a-2 slots");
+
+                    // Note: pass nullptr for prompt_seen commit (we only want gen_counts updated, prompt_seen fixed to init_ps!)
+                    // Wait: penalty_commit marks accepted drafts into prompt_seen too! To keep exact analytical CPU match,
+                    // remember prompt_seen only affects repetition_penalty if cnt == 0; once a token is in gen_counts (cnt >= 1),
+                    // (pseen || cnt > 0) is ALREADY true! So prompt_seen marking of emitted tokens has ZERO effect on rep_p!
+                    check_cuda(launch_sparse_draft_verify<fp16>(
+                        nullptr, d_logits.as<fp16>(), d_params.as<GpuSamplingParams>(),
+                        d_drafts.as<uint32_t>(), d_cids.as<uint32_t>(), d_qrows.as<float>(),
+                        d_out_tok.as<uint32_t>(), d_out_cnt.as<uint32_t>(), d_out_acc.as<uint32_t>(),
+                        BA, cur_w, K, V, block_ver, &sv_ws, nullptr,
+                        d_gc.as<uint32_t>(), d_ps.as<uint32_t>(), d_slots.as<int32_t>(), MASK_WORDS),
+                        "12a-2 launch_sparse_draft_verify");
+                    auto ot = d_out_tok.download<uint32_t>(static_cast<size_t>(BA) * (cur_w + 1));
+                    auto oc = d_out_cnt.download<uint32_t>(BA);
+                    auto oa = d_out_acc.download<uint32_t>(BA);
+                    for (int i = 0; i < BA; ++i) {
+                        int b = active[i];
+                        if (round == 0) total_r1_accept += oa[i];
+                        uint32_t A = oc[i];
+                        for (uint32_t k = 0; k < A && cur_len[b] < 4; ++k) {
+                            int ns = tok_to_state(ot[i * (cur_w + 1) + k]);
+                            require(ns >= 0, "12a-2 sampled out-of-support token");
+                            traj_code[b] = (traj_code[b] << 2) | ns;
+                            cur_state[b] = ns;
+                            cur_len[b]++;
+                        }
+                    }
+                }
+                for (int b = 0; b < BATCH; ++b) {
+                    require(cur_len[b] == 4, "12a-2 incomplete trajectory");
+                    traj_counts[traj_code[b]]++;
+                }
+            }
+
+            double tvd = 0.0, max_err = 0.0;
+            for (int c = 0; c < 256; ++c) {
+                double emp = static_cast<double>(traj_counts[c]) / TOTAL_TRIALS;
+                double ex = traj_exact[c];
+                tvd += 0.5 * std::fabs(emp - ex);
+                max_err = std::max(max_err, std::fabs(emp - ex));
+                if (ex == 0.0) {
+                    require(traj_counts[c] == 0, "12a-2 sampled zero-prob 4-step trajectory");
+                }
+            }
+            mean_accept[mode] = static_cast<double>(total_r1_accept) / TOTAL_TRIALS;
+            // 256-bin Monte Carlo expected TVD at N=40,000 is ~0.015; check marginal/2-step TVD < 0.01 AND 4-step TVD < 0.03!
+            double tvd_2step = 0.0;
+            for (int p2 = 0; p2 < 16; ++p2) {
+                double emp2 = 0.0, ex2 = 0.0;
+                for (int s2 = 0; s2 < 16; ++s2) {
+                    emp2 += static_cast<double>(traj_counts[(p2 << 4) | s2]) / TOTAL_TRIALS;
+                    ex2 += traj_exact[(p2 << 4) | s2];
+                }
+                tvd_2step += 0.5 * std::fabs(emp2 - ex2);
+            }
+            require(tvd_2step < 0.01 && tvd < 0.03 && max_err < 0.005,
+                    "12a-2 4-step V=2048 mismatch: tvd_2step=" + std::to_string(tvd_2step) +
+                    " tvd_4step=" + std::to_string(tvd) + " max_err=" + std::to_string(max_err));
+            std::printf("[PASS] Test 12a-2 (V=2048 4-step Markov w/ penalties, %s, top_p=0.9, block=%s): TVD_2step=%.5f, TVD_4step=%.5f, max_err=%.5f, mean_accept=%.4f\n",
+                        tc.label, block_ver ? "true" : "false", tvd_2step, tvd, max_err, mean_accept[mode]);
+        }
+        require(mean_accept[1] > mean_accept[0] + 0.08,
+                "12a-2 block_verification=true must achieve strictly higher acceptance length on 4-step V=2048!");
+        std::printf("[PASS] Test 12a-2 gain (%s): block_verification mean_accept %.4f > token-wise %.4f (+%.4f tokens/round)\n",
+                    tc.label, mean_accept[1], mean_accept[0], mean_accept[1] - mean_accept[0]);
+    }
+
+    // --- 12a-3 (C1 Regression): Cross-round Philox counter disjointness across variable W and A ---
+    // Part 1 (Astra counterexample): V=2, p=(0.5, 0.5), q=(1, 0), Round 1 W=2 (step=0), advance step += A;
+    //   Round 2 W=1 (step=1 when A=1). Prove P(X_1=0 | X_0=1) == 0.500 +/- 0.015 (NOT 1/3!).
+    // Part 2 (Residual independence): V=3, p=(0.5, 0.5, 0), q=(0, 0, 1) (always rejects, A=1),
+    //   Round 1 W=2 (step=0) -> Round 2 W=1 (step=1). Prove P(X_0 == X_1) == 0.500 +/- 0.015 (NOT 1.0!).
+    {
+        constexpr int BATCH = 4000;
+        constexpr int NUM_BATCHES = 12; // 48,000 independent trials
+        constexpr int TOTAL_TRIALS = BATCH * NUM_BATCHES;
+        constexpr int K = 4;
+
+        DevBuf d_logits, d_params, d_drafts, d_cids, d_qrows, d_out_tok, d_out_cnt, d_states;
+        d_logits.alloc(static_cast<size_t>(BATCH) * 3 * 3 * sizeof(fp16));
+        d_params.alloc(BATCH * sizeof(GpuSamplingParams));
+        d_drafts.alloc(static_cast<size_t>(BATCH) * 2 * sizeof(uint32_t));
+        d_cids.alloc(static_cast<size_t>(BATCH) * 2 * K * sizeof(uint32_t));
+        d_qrows.alloc(static_cast<size_t>(BATCH) * 2 * K * sizeof(float));
+        d_out_tok.alloc(static_cast<size_t>(BATCH) * 3 * sizeof(uint32_t));
+        d_out_cnt.alloc(BATCH * sizeof(uint32_t));
+        d_states.alloc(static_cast<size_t>(BATCH) * 3 * sizeof(SparseVerifyRowState));
+        SparseVerifyWorkspaceView sv_ws{d_states.as<SparseVerifyRowState>(), BATCH * 3};
+
+        for (bool block_ver : {false, true}) {
+            // Part 1: V=2, p=(0.5, 0.5), q=(1, 0), W=2 -> step += A -> W=1
+            int joint_2x2[4] = {0, 0, 0, 0};
+            for (int bi = 0; bi < NUM_BATCHES; ++bi) {
+                std::vector<fp16> l1(BATCH * 3 * 2, __float2half(0.0f));
+                std::vector<GpuSamplingParams> p1(BATCH);
+                std::vector<uint32_t> dr1(BATCH * 2, 0u);
+                std::vector<uint32_t> ci1(BATCH * 2 * K, 0u);
+                std::vector<float> qr1(BATCH * 2 * K, 0.0f);
+                for (int b = 0; b < BATCH; ++b) {
+                    p1[b] = {0xC1C1C1C100000000ULL ^ static_cast<uint64_t>(bi * BATCH + b),
+                             0ULL, 1.0f, 1.0f, 0u, 0.0f, 0.0f, 1.0f};
+                    qr1[(b * 2 + 0) * K + 0] = 1.0f;
+                    qr1[(b * 2 + 1) * K + 0] = 1.0f;
+                }
+                d_logits.upload(l1); d_params.upload(p1); d_drafts.upload(dr1);
+                d_cids.upload(ci1); d_qrows.upload(qr1);
+                check_cuda(launch_sparse_draft_verify<fp16>(
+                    nullptr, d_logits.as<fp16>(), d_params.as<GpuSamplingParams>(),
+                    d_drafts.as<uint32_t>(), d_cids.as<uint32_t>(), d_qrows.as<float>(),
+                    d_out_tok.as<uint32_t>(), d_out_cnt.as<uint32_t>(), nullptr,
+                    BATCH, 2, K, 2, block_ver, &sv_ws), "12a-3 part1 r1");
+                auto ot1 = d_out_tok.download<uint32_t>(BATCH * 3);
+                auto oc1 = d_out_cnt.download<uint32_t>(BATCH);
+
+                std::vector<int> need_r2;
+                std::vector<uint32_t> x0(BATCH), x1(BATCH);
+                for (int b = 0; b < BATCH; ++b) {
+                    x0[b] = ot1[b * 3 + 0];
+                    if (oc1[b] >= 2u) {
+                        x1[b] = ot1[b * 3 + 1];
+                    } else {
+                        need_r2.push_back(b);
+                    }
+                }
+                if (!need_r2.empty()) {
+                    const int B2 = static_cast<int>(need_r2.size());
+                    std::vector<fp16> l2(B2 * 2 * 2, __float2half(0.0f));
+                    std::vector<GpuSamplingParams> p2(B2);
+                    std::vector<uint32_t> dr2(B2, 0u);
+                    std::vector<uint32_t> ci2(B2 * K, 0u);
+                    std::vector<float> qr2(B2 * K, 0.0f);
+                    for (int i = 0; i < B2; ++i) {
+                        int b = need_r2[i];
+                        p2[i] = p1[b];
+                        p2[i].step += oc1[b]; // exact step += A (= 1)!
+                        qr2[i * K + 0] = 1.0f;
+                    }
+                    d_logits.upload(l2); d_params.upload(p2); d_drafts.upload(dr2);
+                    d_cids.upload(ci2); d_qrows.upload(qr2);
+                    check_cuda(launch_sparse_draft_verify<fp16>(
+                        nullptr, d_logits.as<fp16>(), d_params.as<GpuSamplingParams>(),
+                        d_drafts.as<uint32_t>(), d_cids.as<uint32_t>(), d_qrows.as<float>(),
+                        d_out_tok.as<uint32_t>(), d_out_cnt.as<uint32_t>(), nullptr,
+                        B2, 1, K, 2, block_ver, &sv_ws), "12a-3 part1 r2");
+                    auto ot2 = d_out_tok.download<uint32_t>(B2 * 2);
+                    for (int i = 0; i < B2; ++i) x1[need_r2[i]] = ot2[i * 2 + 0];
+                }
+                for (int b = 0; b < BATCH; ++b) joint_2x2[x0[b] * 2 + x1[b]]++;
+            }
+            const int n_x0_1 = joint_2x2[2] + joint_2x2[3];
+            const double p_x1_0_given_x0_1 = static_cast<double>(joint_2x2[2]) / n_x0_1;
+            double tvd = 0.0;
+            for (int i = 0; i < 4; ++i) {
+                tvd += 0.5 * std::fabs(static_cast<double>(joint_2x2[i]) / TOTAL_TRIALS - 0.25);
+            }
+            require(std::fabs(p_x1_0_given_x0_1 - 0.5) < 0.015 && tvd < 0.01,
+                    "12a-3 C1 cross-round RNG correlation detected! P(X1=0|X0=1)=" +
+                    std::to_string(p_x1_0_given_x0_1) + " tvd=" + std::to_string(tvd));
+
+            // Part 2: Consecutive W=2 -> W=1 residual draws must be independent (P(X0==X1) == 0.500 +/- 0.015).
+            int same_res = 0;
+            for (int bi = 0; bi < NUM_BATCHES; ++bi) {
+                std::vector<fp16> l1(BATCH * 3 * 3, __float2half(-30.0f));
+                std::vector<GpuSamplingParams> p1(BATCH);
+                std::vector<uint32_t> dr1(BATCH * 2, 2u);
+                std::vector<uint32_t> ci1(BATCH * 2 * K, 2u);
+                std::vector<float> qr1(BATCH * 2 * K, 0.0f);
+                for (int b = 0; b < BATCH; ++b) {
+                    for (int e = 0; e < 3; ++e) {
+                        l1[(b * 3 + e) * 3 + 0] = __float2half(0.0f);
+                        l1[(b * 3 + e) * 3 + 1] = __float2half(0.0f);
+                    }
+                    p1[b] = {0xD2D2D2D200000000ULL ^ static_cast<uint64_t>(bi * BATCH + b),
+                             0ULL, 1.0f, 1.0f, 2u, 0.0f, 0.0f, 1.0f};
+                    qr1[(b * 2 + 0) * K + 0] = 1.0f;
+                    qr1[(b * 2 + 1) * K + 0] = 1.0f;
+                }
+                d_logits.upload(l1); d_params.upload(p1); d_drafts.upload(dr1);
+                d_cids.upload(ci1); d_qrows.upload(qr1);
+                check_cuda(launch_sparse_draft_verify<fp16>(
+                    nullptr, d_logits.as<fp16>(), d_params.as<GpuSamplingParams>(),
+                    d_drafts.as<uint32_t>(), d_cids.as<uint32_t>(), d_qrows.as<float>(),
+                    d_out_tok.as<uint32_t>(), d_out_cnt.as<uint32_t>(), nullptr,
+                    BATCH, 2, K, 3, block_ver, &sv_ws), "12a-3 part2 r1");
+                auto ot1 = d_out_tok.download<uint32_t>(BATCH * 3);
+                auto oc1 = d_out_cnt.download<uint32_t>(BATCH);
+
+                std::vector<fp16> l2(BATCH * 2 * 3, __float2half(-30.0f));
+                std::vector<GpuSamplingParams> p2(BATCH);
+                std::vector<uint32_t> dr2(BATCH, 2u);
+                std::vector<uint32_t> ci2(BATCH * K, 2u);
+                std::vector<float> qr2(BATCH * K, 0.0f);
+                for (int b = 0; b < BATCH; ++b) {
+                    require(oc1[b] == 1u, "12a-3 part2 must always reject draft 2");
+                    for (int e = 0; e < 2; ++e) {
+                        l2[(b * 2 + e) * 3 + 0] = __float2half(0.0f);
+                        l2[(b * 2 + e) * 3 + 1] = __float2half(0.0f);
+                    }
+                    p2[b] = p1[b];
+                    p2[b].step += 1ULL; // step += A (= 1), W=2 -> W=1!
+                    qr2[b * K + 0] = 1.0f;
+                }
+                d_logits.upload(l2); d_params.upload(p2); d_drafts.upload(dr2);
+                d_cids.upload(ci2); d_qrows.upload(qr2);
+                check_cuda(launch_sparse_draft_verify<fp16>(
+                    nullptr, d_logits.as<fp16>(), d_params.as<GpuSamplingParams>(),
+                    d_drafts.as<uint32_t>(), d_cids.as<uint32_t>(), d_qrows.as<float>(),
+                    d_out_tok.as<uint32_t>(), d_out_cnt.as<uint32_t>(), nullptr,
+                    BATCH, 1, K, 3, block_ver, &sv_ws), "12a-3 part2 r2");
+                auto ot2 = d_out_tok.download<uint32_t>(BATCH * 2);
+                for (int b = 0; b < BATCH; ++b) {
+                    if (ot1[b * 3 + 0] == ot2[b * 2 + 0]) ++same_res;
+                }
+            }
+            const double p_same = static_cast<double>(same_res) / TOTAL_TRIALS;
+            require(std::fabs(p_same - 0.5) < 0.015,
+                    "12a-3 W=2 -> W=1 residual draws correlated! P(X0==X1)=" + std::to_string(p_same));
+            std::printf("[PASS] Test 12a-3 (C1 cross-round Philox W=2->W=1, block=%s): P(X1=0|X0=1)=%.4f (expect 0.500), TVD=%.5f, P(res_eq)=%.4f (expect 0.500)\n",
+                        block_ver ? "true" : "false", p_x1_0_given_x0_1, tvd, p_same);
+        }
+    }
+}
+
+void test_sparse_verify_edge_cases() {
+    constexpr int V = 128;
+    constexpr int W = 7;
+    constexpr int K = 16;
+    constexpr int MASK_WORDS = (V + 31) / 32;
+
+    DevBuf d_logits, d_params, d_drafts, d_cids, d_qrows, d_out_tok, d_out_cnt, d_out_acc, d_states;
+    DevBuf d_gc, d_ps, d_slots, d_anchors;
+
+    // 1. Greedy (T=0), Tiny positive T=1e-40, q_d==0, p_d==0, covering/disjoint residual, NaN logits.
+    for (bool block_ver : {false, true}) {
+        constexpr int B = 7;
+        std::vector<fp16> logits(B * (W + 1) * V, __float2half(-10.0f));
+        std::vector<GpuSamplingParams> params(B);
+        std::vector<uint32_t> drafts(B * W, 0u);
+        std::vector<uint32_t> cids(B * W * K, 0u);
+        std::vector<float> qrows(B * W * K, 0.0f);
+
+        auto set_row_peak = [&](int b, int e, uint32_t tok, float val) {
+            logits[(b * (W + 1) + e) * V + tok] = __float2half(val);
+        };
+        auto set_sparse_one = [&](int b, int e, uint32_t tok) {
+            cids[(b * W + e) * K + 0] = tok;
+            qrows[(b * W + e) * K + 0] = 1.0f;
+        };
+
+        // Seq 0: Greedy T=0, matches slots 0,1,2, mismatches slot 3 (argmax=40, draft=41) -> A=4, tok[3]=40.
+        params[0] = {1ULL, 0ULL, 0.0f, 1.0f, 0u, 0.0f, 0.0f, 1.0f};
+        for (int e = 0; e < W; ++e) {
+            uint32_t t = 10u + e;
+            set_row_peak(0, e, e == 3 ? 40u : t, 9.0f);
+            drafts[0 * W + e] = (e == 3) ? 41u : t;
+            set_sparse_one(0, e, drafts[0 * W + e]);
+        }
+        set_row_peak(0, W, 99u, 9.0f);
+
+        // Seq 1: Greedy T=0, all W=7 match -> A=8, bonus=77.
+        params[1] = {2ULL, 0ULL, 0.0f, 1.0f, 0u, 0.0f, 0.0f, 1.0f};
+        for (int e = 0; e < W; ++e) {
+            set_row_peak(1, e, 20u + e, 9.0f);
+            drafts[1 * W + e] = 20u + e;
+            set_sparse_one(1, e, 20u + e);
+        }
+        set_row_peak(1, W, 77u, 9.0f);
+
+        // Seq 2: Tiny positive T=1e-40f, argmax at slot 0 is 53 (draft=5 -> must reject and return 53, never 0!).
+        params[2] = {3ULL, 0ULL, 1e-40f, 0.9f, 0u, 0.0f, 0.0f, 1.0f};
+        set_row_peak(2, 0, 53u, 6.5f);
+        set_row_peak(2, 0, 5u, 4.0f);
+        drafts[2 * W + 0] = 5u;
+        set_sparse_one(2, 0, 5u);
+
+        // Seq 3: q_d == 0 (draft=60 not in candidate_ids [61..76]) -> must reject at slot 0 (A=1), sample valid residual!
+        params[3] = {4ULL, 0ULL, 1.0f, 0.9f, 10u, 0.0f, 0.0f, 1.0f};
+        set_row_peak(3, 0, 60u, 6.0f);
+        set_row_peak(3, 0, 62u, 5.0f);
+        drafts[3 * W + 0] = 60u;
+        for (int j = 0; j < K; ++j) {
+            cids[(3 * W + 0) * K + j] = 61u + j;
+            qrows[(3 * W + 0) * K + j] = 1.0f / K;
+        }
+
+        // Seq 4: p_d == 0 (draft=80 outside top_k=2 set {81, 82}) -> must reject at slot 0 (A=1), pick from {81, 82}!
+        params[4] = {5ULL, 0ULL, 1.0f, 1.0f, 2u, 0.0f, 0.0f, 1.0f};
+        set_row_peak(4, 0, 81u, 8.0f);
+        set_row_peak(4, 0, 82u, 7.5f);
+        drafts[4 * W + 0] = 80u;
+        set_sparse_one(4, 0, 80u);
+
+        // Seq 5: Unnormalized q_sum > 1 (0.99 + 0.99 = 1.98) -> must immediately reject (oa=0, oc=1)
+        // and fall back cleanly to target p_c(x) in {90, 91}!
+        params[5] = {6ULL, 0ULL, 1.0f, 0.95f, 2u, 0.0f, 0.0f, 1.0f};
+        set_row_peak(5, 0, 90u, 8.0f);
+        set_row_peak(5, 0, 91u, 8.0f);
+        drafts[5 * W + 0] = 90u;
+        cids[(5 * W + 0) * K + 0] = 90u; qrows[(5 * W + 0) * K + 0] = 0.99f;
+        cids[(5 * W + 0) * K + 1] = 91u; qrows[(5 * W + 0) * K + 1] = 0.99f;
+
+        // Seq 6: All-rejected residual when candidate_ids is COMPLETELY DISJOINT from target top-p set
+        // (general !p_fast path top_k=0 -> must pick from {100, 101}!).
+        params[6] = {7ULL, 0ULL, 0.5f, 0.95f, 0u, 0.0f, 0.0f, 1.0f};
+        set_row_peak(6, 0, 100u, 8.0f);
+        set_row_peak(6, 0, 101u, 8.0f);
+        drafts[6 * W + 0] = 110u;
+        cids[(6 * W + 0) * K + 0] = 110u; qrows[(6 * W + 0) * K + 0] = 0.6f;
+        cids[(6 * W + 0) * K + 1] = 111u; qrows[(6 * W + 0) * K + 1] = 0.4f;
+
+        d_logits.upload(logits);
+        d_params.upload(params);
+        d_drafts.upload(drafts);
+        d_cids.upload(cids);
+        d_qrows.upload(qrows);
+        d_out_tok.alloc(B * (W + 1) * sizeof(uint32_t));
+        d_out_cnt.alloc(B * sizeof(uint32_t));
+        d_out_acc.alloc(B * sizeof(uint32_t));
+        d_states.alloc(B * (W + 1) * sizeof(SparseVerifyRowState));
+        SparseVerifyWorkspaceView sv_ws{d_states.as<SparseVerifyRowState>(), B * (W + 1)};
+
+        check_cuda(launch_sparse_draft_verify<fp16>(
+            nullptr, d_logits.as<fp16>(), d_params.as<GpuSamplingParams>(),
+            d_drafts.as<uint32_t>(), d_cids.as<uint32_t>(), d_qrows.as<float>(),
+            d_out_tok.as<uint32_t>(), d_out_cnt.as<uint32_t>(), d_out_acc.as<uint32_t>(),
+            B, W, K, V, block_ver, &sv_ws), "12b edge launch");
+        auto ot = d_out_tok.download<uint32_t>(B * (W + 1));
+        auto oc = d_out_cnt.download<uint32_t>(B);
+        auto oa = d_out_acc.download<uint32_t>(B);
+
+        require(oc[0] == 4u && oa[0] == 3u && ot[0] == 10u && ot[1] == 11u && ot[2] == 12u && ot[3] == 40u, "12b seq 0 greedy partial");
+        require(oc[1] == 8u && oa[1] == 7u && ot[1 * (W + 1) + 7] == 77u, "12b seq 1 greedy full+bonus");
+        require(oc[2] == 1u && oa[2] == 0u && ot[2 * (W + 1) + 0] == 53u, "12b seq 2 T=1e-40 argmax");
+        require(oc[3] == 1u && oa[3] == 0u && ot[3 * (W + 1) + 0] < static_cast<uint32_t>(V), "12b seq 3 q_d==0");
+        uint32_t s4 = ot[4 * (W + 1) + 0];
+        require(oc[4] == 1u && oa[4] == 0u && (s4 == 81u || s4 == 82u), "12b seq 4 p_d==0");
+        uint32_t s5 = ot[5 * (W + 1) + 0];
+        require(oc[5] == 1u && oa[5] == 0u && (s5 == 90u || s5 == 91u),
+                "12b seq 5 unnormalized q_sum > 1 must immediately reject and fall back to p_c");
+        uint32_t s6 = ot[6 * (W + 1) + 0];
+        require(oc[6] == 1u && oa[6] == 0u && (s6 == 100u || s6 == 101u), "12b seq 6 disjoint residual");
+    }
+
+    // 1b. Duplicate candidate_ids deduplication, invalid/NaN q_rows lossless fallback, & UINT32_MAX penalty saturation!
+    {
+        // (i) Duplicate candidate_ids: splitting tok 10's q=0.70 across 3 duplicate entries [0.2, 0.2, 0.3]
+        //     must produce BIT-FOR-BIT identical tokens & counts as clean [10: 0.70, 11: 0.30]!
+        constexpr int B_DUP = 256;
+        std::vector<fp16> l_dup(B_DUP * 2 * V, __float2half(-10.0f));
+        std::vector<GpuSamplingParams> p_dup(B_DUP);
+        std::vector<uint32_t> dr_dup(B_DUP, 10u);
+        std::vector<uint32_t> cid_clean(B_DUP * K, 0u), cid_split(B_DUP * K, 0u);
+        std::vector<float> qr_clean(B_DUP * K, 0.0f), qr_split(B_DUP * K, 0.0f);
+        for (int b = 0; b < B_DUP; ++b) {
+            l_dup[(b * 2 + 0) * V + 10] = __float2half(2.5f);
+            l_dup[(b * 2 + 0) * V + 11] = __float2half(3.2f);
+            l_dup[(b * 2 + 0) * V + 12] = __float2half(2.8f);
+            l_dup[(b * 2 + 1) * V + 13] = __float2half(4.0f);
+            p_dup[b] = {0xD001ULL, static_cast<uint64_t>(b), 1.0f, 1.0f, 4u, 0.0f, 0.0f, 1.0f};
+            cid_clean[b * K + 0] = 10u; qr_clean[b * K + 0] = 0.70f;
+            cid_clean[b * K + 1] = 11u; qr_clean[b * K + 1] = 0.30f;
+
+            cid_split[b * K + 0] = 10u; qr_split[b * K + 0] = 0.20f;
+            cid_split[b * K + 1] = 11u; qr_split[b * K + 1] = 0.15f;
+            cid_split[b * K + 2] = 10u; qr_split[b * K + 2] = 0.20f;
+            cid_split[b * K + 3] = 10u; qr_split[b * K + 3] = 0.30f;
+            cid_split[b * K + 4] = 11u; qr_split[b * K + 4] = 0.15f;
+        }
+        d_logits.upload(l_dup); d_params.upload(p_dup); d_drafts.upload(dr_dup);
+        d_out_tok.alloc(B_DUP * 2 * sizeof(uint32_t));
+        d_out_cnt.alloc(B_DUP * sizeof(uint32_t));
+        d_out_acc.alloc(B_DUP * sizeof(uint32_t));
+        d_states.alloc(B_DUP * 2 * sizeof(SparseVerifyRowState));
+        SparseVerifyWorkspaceView sv_ws{d_states.as<SparseVerifyRowState>(), B_DUP * 2};
+
+        for (bool block_ver : {false, true}) {
+            d_cids.upload(cid_clean); d_qrows.upload(qr_clean);
+            check_cuda(launch_sparse_draft_verify<fp16>(
+                nullptr, d_logits.as<fp16>(), d_params.as<GpuSamplingParams>(),
+                d_drafts.as<uint32_t>(), d_cids.as<uint32_t>(), d_qrows.as<float>(),
+                d_out_tok.as<uint32_t>(), d_out_cnt.as<uint32_t>(), d_out_acc.as<uint32_t>(),
+                B_DUP, 1, K, V, block_ver, &sv_ws), "12b dup clean");
+            auto ot_c = d_out_tok.download<uint32_t>(B_DUP * 2);
+            auto oc_c = d_out_cnt.download<uint32_t>(B_DUP);
+
+            d_cids.upload(cid_split); d_qrows.upload(qr_split);
+            check_cuda(launch_sparse_draft_verify<fp16>(
+                nullptr, d_logits.as<fp16>(), d_params.as<GpuSamplingParams>(),
+                d_drafts.as<uint32_t>(), d_cids.as<uint32_t>(), d_qrows.as<float>(),
+                d_out_tok.as<uint32_t>(), d_out_cnt.as<uint32_t>(), d_out_acc.as<uint32_t>(),
+                B_DUP, 1, K, V, block_ver, &sv_ws), "12b dup split");
+            auto ot_s = d_out_tok.download<uint32_t>(B_DUP * 2);
+            auto oc_s = d_out_cnt.download<uint32_t>(B_DUP);
+            require(ot_c == ot_s && oc_c == oc_s, "12b duplicate candidate_ids must match deduplicated bit-for-bit");
+        }
+
+        // (ii) Invalid / NaN / negative / zero / OOB / under-normalized (q_sum < 1) / over-normalized (q_sum > 1)
+        //      q_rows: must reject immediately (oa=0, oc=1) and fall back losslessly to exact target p_e
+        //      (checked per-kind over 1,000 trials each = 6,000 total)!
+        constexpr int NUM_BAD_KINDS = 6;
+        constexpr int TRIALS_PER_KIND = 1000;
+        constexpr int B_BAD = NUM_BAD_KINDS * TRIALS_PER_KIND;
+        std::vector<fp16> l_bad(B_BAD * 2 * V, __float2half(-20.0f));
+        std::vector<GpuSamplingParams> p_bad(B_BAD);
+        std::vector<uint32_t> dr_bad(B_BAD, 20u);
+        std::vector<uint32_t> cid_bad(B_BAD * K, 0u);
+        std::vector<float> qr_bad(B_BAD * K, 0.0f);
+        for (int b = 0; b < B_BAD; ++b) {
+            l_bad[(b * 2 + 0) * V + 20] = __float2half(3.0f);
+            l_bad[(b * 2 + 0) * V + 21] = __float2half(3.0f);
+            p_bad[b] = {0xBAD0ULL, static_cast<uint64_t>(b), 1.0f, 1.0f, 2u, 0.0f, 0.0f, 1.0f};
+            int kind = b % NUM_BAD_KINDS;
+            if (kind == 0) { // NaN entry
+                cid_bad[b * K + 0] = 20u; qr_bad[b * K + 0] = 0.5f;
+                cid_bad[b * K + 1] = 21u; qr_bad[b * K + 1] = std::numeric_limits<float>::quiet_NaN();
+            } else if (kind == 1) { // negative entry
+                cid_bad[b * K + 0] = 20u; qr_bad[b * K + 0] = 1.0f;
+                cid_bad[b * K + 1] = 21u; qr_bad[b * K + 1] = -0.1f;
+            } else if (kind == 2) { // all zeros (q_sum == 0)
+                cid_bad[b * K + 0] = 20u; qr_bad[b * K + 0] = 0.0f;
+            } else if (kind == 3) { // OOB token id with positive q
+                cid_bad[b * K + 0] = 20u; qr_bad[b * K + 0] = 0.5f;
+                cid_bad[b * K + 1] = static_cast<uint32_t>(V + 5); qr_bad[b * K + 1] = 0.5f;
+            } else if (kind == 4) { // under-normalized q_sum = 0.5 < 1 (p=(0.5,0.5), q=(0.5,0), draft=20)
+                cid_bad[b * K + 0] = 20u; qr_bad[b * K + 0] = 0.5f;
+            } else { // over-normalized q_sum = 1.98 > 1 (p=(0.5,0.5), q=(0.99,0.99), draft=20)
+                cid_bad[b * K + 0] = 20u; qr_bad[b * K + 0] = 0.99f;
+                cid_bad[b * K + 1] = 21u; qr_bad[b * K + 1] = 0.99f;
+            }
+        }
+        d_logits.upload(l_bad); d_params.upload(p_bad); d_drafts.upload(dr_bad);
+        d_cids.upload(cid_bad); d_qrows.upload(qr_bad);
+        d_out_tok.alloc(B_BAD * 2 * sizeof(uint32_t));
+        d_out_cnt.alloc(B_BAD * sizeof(uint32_t));
+        d_out_acc.alloc(B_BAD * sizeof(uint32_t));
+        d_states.alloc(B_BAD * 2 * sizeof(SparseVerifyRowState));
+        sv_ws = {d_states.as<SparseVerifyRowState>(), B_BAD * 2};
+        for (bool block_ver : {false, true}) {
+            check_cuda(launch_sparse_draft_verify<fp16>(
+                nullptr, d_logits.as<fp16>(), d_params.as<GpuSamplingParams>(),
+                d_drafts.as<uint32_t>(), d_cids.as<uint32_t>(), d_qrows.as<float>(),
+                d_out_tok.as<uint32_t>(), d_out_cnt.as<uint32_t>(), d_out_acc.as<uint32_t>(),
+                B_BAD, 1, K, V, block_ver, &sv_ws), "12b invalid q fallback");
+            auto ot = d_out_tok.download<uint32_t>(B_BAD * 2);
+            auto oc = d_out_cnt.download<uint32_t>(B_BAD);
+            auto oa = d_out_acc.download<uint32_t>(B_BAD);
+            int cnt20[NUM_BAD_KINDS] = {};
+            int cnt21[NUM_BAD_KINDS] = {};
+            for (int b = 0; b < B_BAD; ++b) {
+                require(oa[b] == 0u && oc[b] == 1u, "12b invalid q_rows must immediately reject");
+                const int kind = b % NUM_BAD_KINDS;
+                if (ot[b * 2 + 0] == 20u) ++cnt20[kind];
+                else if (ot[b * 2 + 0] == 21u) ++cnt21[kind];
+                else require(false, "12b invalid q_rows fallback sampled out-of-target token");
+            }
+            for (int kind = 0; kind < NUM_BAD_KINDS; ++kind) {
+                require(cnt20[kind] + cnt21[kind] == TRIALS_PER_KIND &&
+                        std::fabs(static_cast<double>(cnt20[kind]) / TRIALS_PER_KIND - 0.5) < 0.06,
+                        "12b invalid q_rows kind " + std::to_string(kind) +
+                        " fallback did not preserve exact target distribution p_e");
+            }
+        }
+
+        // (iii) UINT32_MAX penalty count saturation on BOTH inline (slot 1 with s_inline[0]==3)
+        //       and commit (writeback to gen_counts[3]): no wrap-around to 0!
+        //       With gc[3]=UINT32_MAX (~4.295e9) and freq_penalty=1e-6f -> penalty ~= 4295:
+        //       - Slot 0: logit(3)=5000 -> 5000-4295=+705 > logit(4)=5 -> accepts draft 3.
+        //       - Slot 1: inline adds draft 3 onto UINT32_MAX. If wrapped to 0, logit(3)=10 > logit(4)=5
+        //         would wrongly pick 3; saturated at UINT32_MAX, logit(3)=10-4295=-4285 < 5 -> picks 4!
+        std::vector<fp16> l_sat(2 * V, __float2half(-10.0f));
+        l_sat[0 * V + 3] = __float2half(5000.0f);
+        l_sat[0 * V + 4] = __float2half(5.0f);
+        l_sat[1 * V + 3] = __float2half(10.0f);
+        l_sat[1 * V + 4] = __float2half(5.0f);
+        std::vector<GpuSamplingParams> p_sat = {{1ULL, 0ULL, 0.0f, 1.0f, 0u, 0.0f, 1e-6f, 1.0f}};
+        std::vector<uint32_t> dr_sat = {3u};
+        std::vector<uint32_t> cid_sat(K, 3u);
+        std::vector<float> qr_sat(K, 0.0f); qr_sat[0] = 1.0f;
+        std::vector<uint32_t> gc_sat(V, 0u); gc_sat[3] = UINT32_MAX;
+        std::vector<uint32_t> ps_sat(MASK_WORDS, 0u);
+        std::vector<int32_t> sl_sat = {0};
+        d_logits.upload(l_sat); d_params.upload(p_sat); d_drafts.upload(dr_sat);
+        d_cids.upload(cid_sat); d_qrows.upload(qr_sat);
+        d_gc.upload(gc_sat); d_ps.upload(ps_sat); d_slots.upload(sl_sat);
+        d_out_tok.alloc(2 * sizeof(uint32_t)); d_out_cnt.alloc(sizeof(uint32_t));
+        d_states.alloc(2 * sizeof(SparseVerifyRowState));
+        sv_ws = {d_states.as<SparseVerifyRowState>(), 2};
+        check_cuda(launch_sparse_draft_verify<fp16>(
+            nullptr, d_logits.as<fp16>(), d_params.as<GpuSamplingParams>(),
+            d_drafts.as<uint32_t>(), d_cids.as<uint32_t>(), d_qrows.as<float>(),
+            d_out_tok.as<uint32_t>(), d_out_cnt.as<uint32_t>(), nullptr,
+            1, 1, K, V, false, &sv_ws, nullptr,
+            d_gc.as<uint32_t>(), d_ps.as<uint32_t>(), d_slots.as<int32_t>(), MASK_WORDS), "12b UINT32_MAX sat");
+        auto ot_sat = d_out_tok.download<uint32_t>(2);
+        auto oc_sat = d_out_cnt.download<uint32_t>(1);
+        auto gc_after = d_gc.download<uint32_t>(V);
+        require(oc_sat[0] == 2u && ot_sat[0] == 3u && ot_sat[1] == 4u,
+                "12b UINT32_MAX inline penalty count wrapped around!");
+        require(gc_after[3] == UINT32_MAX && gc_after[4] == 1u,
+                "12b UINT32_MAX commit penalty count wrapped around!");
+    }
+
+    // 2. Exact p == q -> 100% acceptance across 1,000 trials (W=7) for BOTH modes!
+    for (bool block_ver : {false, true}) {
+        constexpr int B = 1000;
+        std::vector<fp16> row(V, __float2half(-20.0f));
+        for (int j = 0; j < 8; ++j) row[j * 7] = __float2half(3.5f - 0.35f * j);
+        auto ref_p = cpu_target_probs(row, 1.0f, 1.0f, 8u);
+
+        std::vector<fp16> logits(B * (W + 1) * V);
+        std::vector<GpuSamplingParams> params(B);
+        std::vector<uint32_t> drafts(B * W);
+        std::vector<uint32_t> cids(B * W * K, 0u);
+        std::vector<float> qrows(B * W * K, 0.0f);
+        std::mt19937 rng(4242);
+        for (int b = 0; b < B; ++b) {
+            params[b] = {0x7777ULL, static_cast<uint64_t>(b * 16), 1.0f, 1.0f, 8u, 0.0f, 0.0f, 1.0f};
+            for (int e = 0; e <= W; ++e) {
+                std::memcpy(&logits[(b * (W + 1) + e) * V], row.data(), V * sizeof(fp16));
+            }
+            for (int e = 0; e < W; ++e) {
+                for (int j = 0; j < 8; ++j) {
+                    cids[(b * W + e) * K + j] = static_cast<uint32_t>(j * 7);
+                    qrows[(b * W + e) * K + j] = static_cast<float>(ref_p[j * 7]);
+                }
+                drafts[b * W + e] = static_cast<uint32_t>((rng() % 8) * 7);
+            }
+        }
+        d_logits.upload(logits); d_params.upload(params); d_drafts.upload(drafts);
+        d_cids.upload(cids); d_qrows.upload(qrows);
+        d_out_tok.alloc(B * (W + 1) * sizeof(uint32_t));
+        d_out_cnt.alloc(B * sizeof(uint32_t));
+        d_out_acc.alloc(B * sizeof(uint32_t));
+        d_states.alloc(B * (W + 1) * sizeof(SparseVerifyRowState));
+        SparseVerifyWorkspaceView sv_ws{d_states.as<SparseVerifyRowState>(), B * (W + 1)};
+
+        check_cuda(launch_sparse_draft_verify<fp16>(
+            nullptr, d_logits.as<fp16>(), d_params.as<GpuSamplingParams>(),
+            d_drafts.as<uint32_t>(), d_cids.as<uint32_t>(), d_qrows.as<float>(),
+            d_out_tok.as<uint32_t>(), d_out_cnt.as<uint32_t>(), d_out_acc.as<uint32_t>(),
+            B, W, K, V, block_ver, &sv_ws), "12b p==q launch");
+        auto oc = d_out_cnt.download<uint32_t>(B);
+        auto oa = d_out_acc.download<uint32_t>(B);
+        uint64_t total_acc = 0;
+        for (int b = 0; b < B; ++b) {
+            require(oc[b] == oa[b] + 1u, "12b p==q out_count != out_accepted + 1");
+            total_acc += oa[b];
+        }
+        const double acc_rate = static_cast<double>(total_acc) / (static_cast<double>(B) * W);
+        require(acc_rate >= 0.9999,
+                "12b p==q must achieve >= 0.9999 acceptance across W=7 slots, got " + std::to_string(acc_rate));
+    }
+
+    // 3. Mixed batch B=4 (greedy + penalized fast-topk + penalized general + unpenalized w/ EOS)
+    //    AND CUDA Graph capture/replay bit-exactness!
+    for (bool block_ver : {false, true}) {
+        constexpr int B = 4;
+        std::vector<fp16> logits(B * (W + 1) * V, __float2half(-6.0f));
+        for (int b = 0; b < B; ++b) {
+            for (int e = 0; e <= W; ++e) {
+                logits[(b * (W + 1) + e) * V + (10 + e)] = __float2half(6.0f);
+                logits[(b * (W + 1) + e) * V + (30 + e)] = __float2half(5.5f);
+            }
+        }
+        std::vector<GpuSamplingParams> params = {
+            {101ULL, 0ULL, 0.0f, 1.0f, 0u,  0.0f, 0.0f, 1.0f}, // seq 0: greedy, no penalties
+            {102ULL, 0ULL, 0.8f, 0.9f, 16u, 1.5f, 0.8f, 1.4f}, // seq 1: stoch fast-topk + penalties
+            {103ULL, 0ULL, 1.0f, 0.9f, 0u,  1.2f, 0.5f, 1.3f}, // seq 2: stoch general + penalties
+            {104ULL, 0ULL, 0.0f, 1.0f, 0u,  0.0f, 0.0f, 1.0f}, // seq 3: greedy + EOS at slot 2 (tok 12)!
+        };
+        std::vector<uint32_t> drafts(B * W, 0u);
+        std::vector<uint32_t> cids(B * W * K, 0u);
+        std::vector<float> qrows(B * W * K, 0.0f);
+        for (int b = 0; b < B; ++b) {
+            for (int e = 0; e < W; ++e) {
+                drafts[b * W + e] = 10u + e;
+                cids[(b * W + e) * K + 0] = 10u + e; qrows[(b * W + e) * K + 0] = 0.7f;
+                cids[(b * W + e) * K + 1] = 30u + e; qrows[(b * W + e) * K + 1] = 0.3f;
+            }
+        }
+        StopTokenSet eos{};
+        eos.ids[0] = 12u;
+        eos.count = 1u;
+
+        std::vector<int32_t> slots = {0, 1, 2, 3};
+        std::vector<uint32_t> anchors = {5u, 6u, 7u, 8u};
+        std::vector<uint32_t> init_gc(B * V, 0u);
+        init_gc[1 * V + 10] = 4u; // heavy penalty on tok 10 for seq 1
+        init_gc[2 * V + 10] = 3u;
+        std::vector<uint32_t> init_ps(B * MASK_WORDS, 0u);
+
+        d_slots.upload(slots);
+        d_anchors.upload(anchors);
+        d_out_tok.alloc(B * (W + 1) * sizeof(uint32_t));
+        d_out_cnt.alloc(B * sizeof(uint32_t));
+        d_out_acc.alloc(B * sizeof(uint32_t));
+        d_states.alloc(B * (W + 1) * sizeof(SparseVerifyRowState));
+        SparseVerifyWorkspaceView sv_ws{d_states.as<SparseVerifyRowState>(), B * (W + 1)};
+
+        auto run_mixed = [&](bool use_graph) {
+            d_logits.upload(logits);
+            d_params.upload(params);
+            d_drafts.upload(drafts);
+            d_cids.upload(cids);
+            d_qrows.upload(qrows);
+            d_gc.upload(init_gc);
+            d_ps.upload(init_ps);
+
+            if (!use_graph) {
+                check_cuda(launch_sparse_draft_verify<fp16>(
+                    nullptr, d_logits.as<fp16>(), d_params.as<GpuSamplingParams>(),
+                    d_drafts.as<uint32_t>(), d_cids.as<uint32_t>(), d_qrows.as<float>(),
+                    d_out_tok.as<uint32_t>(), d_out_cnt.as<uint32_t>(), d_out_acc.as<uint32_t>(),
+                    B, W, K, V, block_ver, &sv_ws, nullptr,
+                    d_gc.as<uint32_t>(), d_ps.as<uint32_t>(), d_slots.as<int32_t>(), MASK_WORDS,
+                    d_anchors.as<uint32_t>(), eos), "12b mixed eager");
+            } else {
+                cudaStream_t st = nullptr;
+                check_cuda(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "12b stream");
+                cudaGraph_t graph = nullptr;
+                cudaGraphExec_t exec = nullptr;
+                check_cuda(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal), "12b begin capture");
+                check_cuda(launch_sparse_draft_verify<fp16>(
+                    st, d_logits.as<fp16>(), d_params.as<GpuSamplingParams>(),
+                    d_drafts.as<uint32_t>(), d_cids.as<uint32_t>(), d_qrows.as<float>(),
+                    d_out_tok.as<uint32_t>(), d_out_cnt.as<uint32_t>(), d_out_acc.as<uint32_t>(),
+                    B, W, K, V, block_ver, &sv_ws, nullptr,
+                    d_gc.as<uint32_t>(), d_ps.as<uint32_t>(), d_slots.as<int32_t>(), MASK_WORDS,
+                    d_anchors.as<uint32_t>(), eos), "12b mixed graph capture");
+                check_cuda(cudaStreamEndCapture(st, &graph), "12b end capture");
+                check_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "12b instantiate");
+                // Reset state before replay to confirm replay mutates outputs & penalty state identically!
+                d_logits.upload(logits, st);
+                d_gc.upload(init_gc, st);
+                d_ps.upload(init_ps, st);
+                check_cuda(cudaGraphLaunch(exec, st), "12b graph replay");
+                check_cuda(cudaStreamSynchronize(st), "12b graph sync");
+                cudaGraphExecDestroy(exec);
+                cudaGraphDestroy(graph);
+                cudaStreamDestroy(st);
+            }
+            struct Res {
+                std::vector<uint32_t> ot, oc, oa, gc, ps;
+            };
+            return Res{
+                d_out_tok.download<uint32_t>(B * (W + 1)),
+                d_out_cnt.download<uint32_t>(B),
+                d_out_acc.download<uint32_t>(B),
+                d_gc.download<uint32_t>(B * V),
+                d_ps.download<uint32_t>(B * MASK_WORDS),
+            };
+        };
+
+        auto re = run_mixed(false);
+        auto rg = run_mixed(true);
+        require(re.ot == rg.ot && re.oc == rg.oc && re.oa == rg.oa && re.gc == rg.gc && re.ps == rg.ps,
+                "12b mixed batch CUDA Graph replay != eager!");
+        // Seq 0 and Seq 3 both hit EOS tok 12 at slot 2 -> truncated to A=3 ([10, 11, 12])!
+        require(re.oc[0] == 3u && re.oa[0] == 2u && re.ot[0] == 10u && re.ot[1] == 11u && re.ot[2] == 12u,
+                "12b seq 0 EOS truncation failed");
+        require(re.oc[3] == 3u && re.oa[3] == 2u && re.ot[3 * (W + 1) + 2] == 12u,
+                "12b seq 3 EOS truncation failed");
+        // Verify penalty commit updated gen_counts and prompt_seen for all 4 sequences accurately.
+        for (int b = 0; b < B; ++b) {
+            std::vector<uint32_t> exp_gc(init_gc.begin() + b * V, init_gc.begin() + (b + 1) * V);
+            std::vector<uint32_t> exp_ps(MASK_WORDS, 0u);
+            exp_ps[anchors[b] >> 5] |= (1u << (anchors[b] & 31u));
+            for (uint32_t i = 0u; i < re.oc[b]; ++i) {
+                uint32_t t = re.ot[b * (W + 1) + i];
+                exp_gc[t] += 1u;
+                if (i + 1u < re.oc[b]) exp_ps[t >> 5] |= (1u << (t & 31u));
+            }
+            for (int v = 0; v < V; ++v) {
+                require(re.gc[b * V + v] == exp_gc[v], "12b gen_counts commit mismatch");
+            }
+            for (int w = 0; w < MASK_WORDS; ++w) {
+                require(re.ps[b * MASK_WORDS + w] == exp_ps[w], "12b prompt_seen commit mismatch");
+            }
+        }
+    }
+    // 4. Multi-SM Stage 1 (Gp > 1, V=16384) bit-for-bit equivalence vs single-block (Gp == 1)
+    //    across greedy, fast Top-K (p_fast=1), and general Top-P (p_fast=0) for BOTH block=false & true!
+    {
+        constexpr int VB = 16384;
+        constexpr int BB = 3;
+        constexpr int ROWS = BB * (W + 1);
+        std::mt19937 rng(202616384);
+        std::normal_distribution<float> nd(0.0f, 1.8f);
+        std::vector<fp16> big_logits(static_cast<size_t>(ROWS) * VB);
+        for (auto& x : big_logits) x = __float2half(nd(rng));
+        std::vector<GpuSamplingParams> big_params = {
+            {901ULL, 11ULL, 0.0f, 1.0f, 0u,  0.0f, 0.0f, 1.0f}, // greedy
+            {902ULL, 13ULL, 0.8f, 0.9f, 16u, 0.0f, 0.0f, 1.0f}, // fast top-k
+            {903ULL, 17ULL, 0.9f, 0.9f, 0u,  0.0f, 0.0f, 1.0f}, // general top-p
+        };
+        std::vector<uint32_t> big_drafts(BB * W);
+        std::vector<uint32_t> big_cids(BB * W * K);
+        std::vector<float> big_qrows(BB * W * K);
+        for (int b = 0; b < BB; ++b) {
+            for (int e = 0; e < W; ++e) {
+                // Pick top-1 of row (b,e) for seq 0 so greedy matches partially, and spread cids across vocab.
+                uint32_t base_id = static_cast<uint32_t>((b * 1000 + e * 97) % (VB - K));
+                big_drafts[b * W + e] = base_id;
+                for (int j = 0; j < K; ++j) {
+                    big_cids[(b * W + e) * K + j] = base_id + j;
+                    big_qrows[(b * W + e) * K + j] = 1.0f / K;
+                }
+            }
+        }
+        DevBuf d_bl, d_bp, d_bd, d_bc, d_bq, d_bo1, d_bc1, d_ba1, d_bo2, d_bc2, d_ba2;
+        DevBuf d_bs, d_hdr, d_cand;
+        d_bl.upload(big_logits); d_bp.upload(big_params); d_bd.upload(big_drafts);
+        d_bc.upload(big_cids); d_bq.upload(big_qrows);
+        d_bo1.alloc(ROWS * sizeof(uint32_t)); d_bc1.alloc(BB * sizeof(uint32_t)); d_ba1.alloc(BB * sizeof(uint32_t));
+        d_bo2.alloc(ROWS * sizeof(uint32_t)); d_bc2.alloc(BB * sizeof(uint32_t)); d_ba2.alloc(BB * sizeof(uint32_t));
+        d_bs.alloc(ROWS * sizeof(SparseVerifyRowState));
+        d_hdr.alloc(static_cast<size_t>(ROWS) * SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
+        d_cand.alloc(static_cast<size_t>(ROWS) * SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
+        SparseVerifyWorkspaceView sv_ws{d_bs.as<SparseVerifyRowState>(), ROWS};
+        SamplingWorkspaceView p_ws{d_hdr.as<BlockTopKHeader>(), d_cand.as<TopKCand>(), ROWS, SAMPLING_MULTISM_MAX_GROUPS};
+
+        for (bool block_ver : {false, true}) {
+            check_cuda(launch_sparse_draft_verify<fp16>(
+                nullptr, d_bl.as<fp16>(), d_bp.as<GpuSamplingParams>(),
+                d_bd.as<uint32_t>(), d_bc.as<uint32_t>(), d_bq.as<float>(),
+                d_bo1.as<uint32_t>(), d_bc1.as<uint32_t>(), d_ba1.as<uint32_t>(),
+                BB, W, K, VB, block_ver, &sv_ws, nullptr), "12b multism G=1");
+            check_cuda(launch_sparse_draft_verify<fp16>(
+                nullptr, d_bl.as<fp16>(), d_bp.as<GpuSamplingParams>(),
+                d_bd.as<uint32_t>(), d_bc.as<uint32_t>(), d_bq.as<float>(),
+                d_bo2.as<uint32_t>(), d_bc2.as<uint32_t>(), d_ba2.as<uint32_t>(),
+                BB, W, K, VB, block_ver, &sv_ws, &p_ws), "12b multism G>1");
+            require(d_bo1.download<uint32_t>(ROWS) == d_bo2.download<uint32_t>(ROWS) &&
+                    d_bc1.download<uint32_t>(BB) == d_bc2.download<uint32_t>(BB) &&
+                    d_ba1.download<uint32_t>(BB) == d_ba2.download<uint32_t>(BB),
+                    "12b multi-SM Stage 1 (Gp>1) != single-block (Gp==1)!");
+        }
+    }
+    std::printf("[PASS] Test 12b: Edge cases (T=0, T=1e-40, q_d=0, p_d=0, dup cids, NaN/neg/OOB q fallback, UINT32_MAX sat, p==q >=99.99%% accept, mixed B=4 w/ penalties+EOS, CUDA Graph == eager, multi-SM Gp>1 == Gp==1)\n");
+}
+
+void test_qwen4_dflash_taps() {
+    // 6-layer synthetic Qwen4 model: layer 3 = FullAttn, layers 0,1,2,4,5 = GDN.
+    // Taps [0, 3, 5] & [1, 3, 5] test BOTH GDN layers and FullAttn layer, verified independently
+    // per-tap against a direct CPU reference of attn_hc.mix(streams_buf)!
+    constexpr uint32_t NUM_LAYERS = 6;
+    constexpr uint32_t H = 256;
+    constexpr uint32_t V = 256;
+    constexpr uint64_t FULL_MASK = (1ULL << 3);
+
+    MiniQwen4Model model;
+    model.build(true, false, 4, false, V, 0, 256, H, 64, NUM_LAYERS, 32, FULL_MASK, true);
+
+    // Direct CPU reference of qwen4::Engine::run_hc_mix (gr_norm + down + silu/HC + up + sigmoid collapse -> bf16).
+    auto cpu_attn_hc_mix_bf16 = [&](uint32_t layer_idx, const std::vector<float>& streams_in, size_t T) -> std::vector<uint16_t> {
+        const size_t HC = model.qcfg.hc_count;
+        const size_t HC_H = HC * H;
+        const size_t RANK = model.qcfg.hc_lowrank;
+        const float eps = model.mcfg.rms_norm_eps;
+        const std::string pfx = "model.layers." + std::to_string(layer_idx) + ".attn_hyper_connection";
+        const auto& norm_w = model.saved_f16_weights.at(pfx + ".hc_norm.weight");
+        const auto& down_w = model.saved_f16_weights.at(pfx + ".input_mix_weight_down.weight");
+        const auto& up_w = model.saved_f16_weights.at(pfx + ".input_mix_weight_up.weight");
+
+        std::vector<uint16_t> out_bf16(T * H, 0u);
+        std::vector<float> normed(HC_H);
+        std::vector<float> tmp(RANK);
+        std::vector<float> w_logits(HC_H);
+        for (size_t t = 0; t < T; ++t) {
+            for (size_t c = 0; c < HC; ++c) {
+                double sq = 0.0;
+                for (size_t d = 0; d < H; ++d) {
+                    float v = streams_in[(t * HC + c) * H + d];
+                    sq += static_cast<double>(v) * static_cast<double>(v);
+                }
+                float inv = 1.0f / std::sqrt(static_cast<float>(sq / H) + eps);
+                for (size_t d = 0; d < H; ++d) {
+                    float w = __half2float(__ushort_as_half(norm_w[c * H + d]));
+                    normed[c * H + d] = streams_in[(t * HC + c) * H + d] * inv * (1.0f + w);
+                }
+            }
+            for (size_t r = 0; r < RANK; ++r) {
+                double acc = 0.0;
+                for (size_t k = 0; k < HC_H; ++k) {
+                    acc += static_cast<double>(normed[k]) *
+                           static_cast<double>(__half2float(__ushort_as_half(down_w[r * HC_H + k])));
+                }
+                float x = static_cast<float>(acc);
+                tmp[r] = (x / (1.0f + std::exp(-x))) / static_cast<float>(HC);
+            }
+            for (size_t k = 0; k < HC_H; ++k) {
+                double acc = 0.0;
+                for (size_t r = 0; r < RANK; ++r) {
+                    acc += static_cast<double>(tmp[r]) *
+                           static_cast<double>(__half2float(__ushort_as_half(up_w[k * RANK + r])));
+                }
+                w_logits[k] = static_cast<float>(acc);
+            }
+            for (size_t d = 0; d < H; ++d) {
+                float acc = 0.0f;
+                for (size_t c = 0; c < HC; ++c) {
+                    float g = 1.0f / (1.0f + std::exp(-w_logits[c * H + d]));
+                    acc += g * normed[c * H + d];
+                }
+                float mixed = acc / static_cast<float>(HC);
+                out_bf16[t * H + d] = __bfloat16_as_ushort(__float2bfloat16(mixed));
+            }
+        }
+        return out_bf16;
+    };
+
+    auto bf16_vec_close = [&](const uint16_t* a, const uint16_t* b, size_t n, const char* label) {
+        double dot = 0.0, na = 0.0, nb = 0.0, max_diff = 0.0;
+        for (size_t j = 0; j < n; ++j) {
+            float fa = __bfloat162float(__ushort_as_bfloat16(a[j]));
+            float fb = __bfloat162float(__ushort_as_bfloat16(b[j]));
+            require(std::isfinite(fa) && std::isfinite(fb), std::string(label) + ": non-finite bf16");
+            dot += static_cast<double>(fa) * static_cast<double>(fb);
+            na += static_cast<double>(fa) * static_cast<double>(fa);
+            nb += static_cast<double>(fb) * static_cast<double>(fb);
+            max_diff = std::max(max_diff, std::fabs(static_cast<double>(fa - fb)));
+        }
+        double cos_sim = (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
+        require(na > 0.0 && nb > 0.0 && cos_sim > 0.998 && max_diff < 0.08,
+                std::string(label) + ": mismatch cos=" + std::to_string(cos_sim) +
+                " max_diff=" + std::to_string(max_diff));
+    };
+
+    // 1. Validation fast-fail tests for configure_dflash_taps.
+    {
+        uint32_t bad_oob[2] = {1u, 6u};
+        uint32_t bad_dup[3] = {1u, 3u, 1u};
+        uint32_t too_many[9] = {0u, 1u, 2u, 3u, 4u, 5u, 0u, 1u, 2u};
+        require(perfuse_cuda_qwen4_test_configure_dflash_taps(model.handle, nullptr, -1) != 0, "negative tap count must fail");
+        require(perfuse_cuda_qwen4_test_configure_dflash_taps(model.handle, too_many, 9) != 0, "tap count > MAX_DFLASH_TAPS must fail");
+        require(perfuse_cuda_qwen4_test_configure_dflash_taps(model.handle, nullptr, 1) != 0, "null layer_ids with count > 0 must fail");
+        require(perfuse_cuda_qwen4_test_configure_dflash_taps(model.handle, bad_oob, 2) != 0, "layer_id >= num_hidden_layers must fail");
+        require(perfuse_cuda_qwen4_test_configure_dflash_taps(model.handle, bad_dup, 3) != 0, "duplicate layer_id must fail");
+        // Verify failed calls left taps disabled with 0 VRAM!
+        uint32_t rows = 99; uint64_t bytes = 99;
+        require_api(perfuse_cuda_qwen4_test_copy_dflash_aux_hidden(model.handle, nullptr, 0, &rows, &bytes), "copy disabled");
+        require(rows == 0u && bytes == 0u, "disabled taps must allocate 0 bytes");
+    }
+
+    const uint32_t taps_135[3] = {1u, 3u, 5u};
+    require_api(perfuse_cuda_qwen4_test_configure_dflash_taps(model.handle, taps_135, 3), "configure taps [1,3,5]");
+
+    const PerfuseCudaSamplingParams greedy{0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 1.0f};
+    auto make_bt = [](int slot) -> std::vector<int32_t> {
+        std::vector<int32_t> bt(8);
+        for (int i = 0; i < 8; ++i) bt[i] = slot * 8 + i;
+        return bt;
+    };
+
+    auto run_step = [&](const std::vector<uint64_t>& sids,
+                        const std::vector<uint32_t>& toks,
+                        const std::vector<uint32_t>& positions,
+                        const std::vector<int32_t>& kv_slots,
+                        const std::vector<uint32_t>& qstarts,
+                        const std::vector<uint32_t>& ctx_lens,
+                        const std::vector<std::vector<int32_t>>& bts,
+                        const std::vector<uint32_t>& sample_idx) -> std::vector<uint32_t> {
+        std::vector<int32_t> flat_bt;
+        const uint32_t bt_stride = static_cast<uint32_t>(bts[0].size());
+        for (const auto& bt : bts) {
+            flat_bt.insert(flat_bt.end(), bt.begin(), bt.end());
+        }
+        std::vector<PerfuseCudaSamplingParams> sps(sample_idx.size(), greedy);
+        uint32_t slot = 0;
+        require_api(perfuse_cuda_submit_step(
+            model.handle, toks.data(), toks.size(), nullptr, 0,
+            positions.data(), positions.size(), kv_slots.data(), kv_slots.size(),
+            qstarts.data(), qstarts.size(), ctx_lens.data(), ctx_lens.size(),
+            sids.data(), sids.size(), flat_bt.data(), flat_bt.size(), bt_stride,
+            sample_idx.data(), sample_idx.size(), sids.data(), sids.size(),
+            sps.data(), sps.size(), nullptr, 0, &slot), "12c submit_step");
+        std::vector<uint32_t> out(sample_idx.size(), 0u);
+        require_api(perfuse_cuda_collect_step(model.handle, slot, out.data(), out.size()), "12c collect_step");
+        return out;
+    };
+
+    auto prefill_seq = [&](uint64_t sid, const std::vector<uint32_t>& toks, const std::vector<int32_t>& bt) -> uint32_t {
+        std::vector<uint32_t> pos(toks.size());
+        std::vector<int32_t> kvs(toks.size());
+        for (size_t i = 0; i < toks.size(); ++i) {
+            pos[i] = static_cast<uint32_t>(i);
+            kvs[i] = bt[i / model.block_size] * static_cast<int32_t>(model.block_size) + static_cast<int32_t>(i % model.block_size);
+        }
+        return run_step({sid}, toks, pos, kvs, {0u, static_cast<uint32_t>(toks.size())},
+                        {static_cast<uint32_t>(toks.size())}, {bt},
+                        {static_cast<uint32_t>(toks.size() - 1)})[0];
+    };
+
+    auto decode_batch = [&](const std::vector<uint64_t>& sids,
+                            const std::vector<uint32_t>& toks,
+                            const std::vector<uint32_t>& pos,
+                            const std::vector<std::vector<int32_t>>& bts) -> std::vector<uint32_t> {
+        const size_t B = sids.size();
+        std::vector<int32_t> kvs(B);
+        std::vector<uint32_t> qs(B + 1), ctx(B), sidx(B);
+        for (size_t i = 0; i < B; ++i) {
+            kvs[i] = bts[i][pos[i] / model.block_size] * static_cast<int32_t>(model.block_size) +
+                     static_cast<int32_t>(pos[i] % model.block_size);
+            qs[i] = static_cast<uint32_t>(i);
+            ctx[i] = pos[i] + 1u;
+            sidx[i] = static_cast<uint32_t>(i);
+        }
+        qs[B] = static_cast<uint32_t>(B);
+        return run_step(sids, toks, pos, kvs, qs, ctx, bts, sidx);
+    };
+
+    auto copy_aux = [&](uint32_t expected_rows) -> std::vector<uint16_t> {
+        uint32_t rows = 0;
+        uint64_t bytes = 0;
+        std::vector<uint16_t> buf(static_cast<size_t>(expected_rows) * 3u * H, 0u);
+        require_api(perfuse_cuda_qwen4_test_copy_dflash_aux_hidden(
+            model.handle, buf.data(), buf.size(), &rows, &bytes), "12c copy aux");
+        require(rows == expected_rows,
+                "12c dflash_aux_hidden_rows mismatch: expected " + std::to_string(expected_rows) +
+                " got " + std::to_string(rows));
+        require(bytes >= static_cast<uint64_t>(expected_rows) * 3u * H * sizeof(uint16_t),
+                "12c dflash_aux_hidden bytes too small");
+        return buf;
+    };
+
+    // Check EVERY tapped slot independently (per-tap cosine & max_abs, not concatenated!).
+    auto bf16_row_close = [&](const std::vector<uint16_t>& a, size_t row_a,
+                              const std::vector<uint16_t>& b, size_t row_b,
+                              const char* label) {
+        const size_t stride = 3u * H;
+        for (size_t tap = 0; tap < 3u; ++tap) {
+            std::string tlabel = std::string(label) + " [tap " + std::to_string(tap) + "]";
+            bf16_vec_close(
+                a.data() + row_a * stride + tap * H,
+                b.data() + row_b * stride + tap * H,
+                H, tlabel.c_str());
+        }
+    };
+
+    // 1b. Direct independent CPU verification of attn_hc.mix(streams_buf) for ALL 3 tapped layers [0 (GDN), 3 (FullAttn), 5 (GDN)]!
+    const std::vector<uint32_t> seqA = {11u, 22u, 33u, 44u, 55u, 66u, 77u, 88u};
+    const std::vector<uint32_t> seqB = {5u, 15u, 25u, 35u, 45u, 55u};
+    auto bt0 = make_bt(0), bt1 = make_bt(1), bt2 = make_bt(2), bt3 = make_bt(3);
+    {
+        const uint32_t taps_035[3] = {0u, 3u, 5u};
+        require_api(perfuse_cuda_qwen4_test_configure_dflash_taps(model.handle, taps_035, 3), "configure taps [0,3,5]");
+        // Export post-layer-2 and post-layer-4 streams_buf (the exact inputs to layers 3 & 5 attn_hc!).
+        require_api(perfuse_cuda_configure_qwen4_hidden_export(model.handle, (1ULL << 2) | (1ULL << 4)), "export L2,L4");
+        prefill_seq(99ULL, seqA, bt0);
+        auto aux_035 = copy_aux(static_cast<uint32_t>(seqA.size()));
+
+        const size_t T = seqA.size();
+        const size_t HC = model.qcfg.hc_count;
+        const size_t HC_H = HC * H;
+        // Layer 0 input streams: embed_tokens[seqA[t]] replicated across HC streams.
+        const auto& emb = model.saved_f16_weights.at("model.embed_tokens.weight");
+        std::vector<float> s_in_l0(T * HC_H);
+        for (size_t t = 0; t < T; ++t) {
+            for (size_t c = 0; c < HC; ++c) {
+                for (size_t d = 0; d < H; ++d) {
+                    s_in_l0[(t * HC + c) * H + d] = __half2float(__ushort_as_half(emb[seqA[t] * H + d]));
+                }
+            }
+        }
+        auto ref_l0 = cpu_attn_hc_mix_bf16(0, s_in_l0, T);
+
+        std::vector<uint16_t> exp_l2(T * HC_H), exp_l4(T * HC_H);
+        uint32_t r2 = 0, r4 = 0;
+        require_api(perfuse_cuda_qwen4_copy_exported_hidden(model.handle, 2, exp_l2.data(), exp_l2.size(), &r2), "copy L2");
+        require_api(perfuse_cuda_qwen4_copy_exported_hidden(model.handle, 4, exp_l4.data(), exp_l4.size(), &r4), "copy L4");
+        require(r2 == T && r4 == T, "12c exported L2/L4 row mismatch");
+        std::vector<float> s_in_l3(T * HC_H), s_in_l5(T * HC_H);
+        for (size_t i = 0; i < T * HC_H; ++i) {
+            s_in_l3[i] = __half2float(__ushort_as_half(exp_l2[i]));
+            s_in_l5[i] = __half2float(__ushort_as_half(exp_l4[i]));
+        }
+        auto ref_l3 = cpu_attn_hc_mix_bf16(3, s_in_l3, T);
+        auto ref_l5 = cpu_attn_hc_mix_bf16(5, s_in_l5, T);
+
+        for (size_t t = 0; t < T; ++t) {
+            bf16_vec_close(aux_035.data() + t * 3 * H + 0 * H, ref_l0.data() + t * H, H, "12c CPU ref GDN L0 sublayer_in");
+            bf16_vec_close(aux_035.data() + t * 3 * H + 1 * H, ref_l3.data() + t * H, H, "12c CPU ref FullAttn L3 sublayer_in");
+            bf16_vec_close(aux_035.data() + t * 3 * H + 2 * H, ref_l5.data() + t * H, H, "12c CPU ref GDN L5 sublayer_in");
+        }
+        require_api(perfuse_cuda_configure_qwen4_hidden_export(model.handle, 0ULL), "disable hidden export");
+        perfuse_cuda_release_seq(model.handle, 99ULL);
+
+        // Restore taps [1, 3, 5] for remaining tests.
+        require_api(perfuse_cuda_qwen4_test_configure_dflash_taps(model.handle, taps_135, 3), "reconfigure taps [1,3,5]");
+    }
+
+    // 2. Eager prefill reference on seqA and seqB with taps [1, 3, 5].
+
+    prefill_seq(100ULL, seqA, bt0);
+    auto aux_prefill_A = copy_aux(static_cast<uint32_t>(seqA.size()));
+    perfuse_cuda_release_seq(model.handle, 100ULL);
+
+    prefill_seq(101ULL, seqB, bt1);
+    auto aux_prefill_B = copy_aux(static_cast<uint32_t>(seqB.size()));
+    perfuse_cuda_release_seq(model.handle, 101ULL);
+
+    // Check tap slots 0 (GDN L1), 1 (FullAttn L3), 2 (GDN L5) are distinct & non-zero.
+    {
+        const size_t r = 3; // token index 3
+        bool diff01 = false, diff12 = false;
+        for (uint32_t h = 0; h < H; ++h) {
+            if (aux_prefill_A[r * 3 * H + 0 * H + h] != aux_prefill_A[r * 3 * H + 1 * H + h]) diff01 = true;
+            if (aux_prefill_A[r * 3 * H + 1 * H + h] != aux_prefill_A[r * 3 * H + 2 * H + h]) diff12 = true;
+        }
+        require(diff01 && diff12, "12c tap slots [1,3,5] must capture distinct layer sublayer_in tensors");
+    }
+
+    // 3. B=1 CUDA Graph decode capture & replay (with intervening T=4 prefill to verify Graph replay updates rows=1!).
+    prefill_seq(200ULL, {seqA[0], seqA[1], seqA[2], seqA[3]}, bt0);
+    (void)copy_aux(4u);
+    decode_batch({200ULL}, {seqA[4]}, {4u}, {bt0}); // B=1 decode graph capture
+    auto aux_b1_cap = copy_aux(1u);
+    bf16_row_close(aux_b1_cap, 0, aux_prefill_A, 4, "12c B=1 decode graph capture vs prefill row 4");
+
+    // Intervening T=4 prefill sets dflash_aux_hidden_rows = 4.
+    prefill_seq(201ULL, {seqB[0], seqB[1], seqB[2], seqB[3]}, bt1);
+    (void)copy_aux(4u);
+
+    // Replay B=1 decode graph on seq 200 for seqA[5] -> MUST update rows to 1 and match row 5!
+    decode_batch({200ULL}, {seqA[5]}, {5u}, {bt0});
+    auto aux_b1_rep = copy_aux(1u);
+    bf16_row_close(aux_b1_rep, 0, aux_prefill_A, 5, "12c B=1 decode graph replay vs prefill row 5");
+
+    // 4. B=2 CUDA Graph decode capture & replay (with intervening T=4 prefill to verify Graph replay updates rows=2!).
+    decode_batch({200ULL, 201ULL}, {seqA[6], seqB[4]}, {6u, 4u}, {bt0, bt1}); // B=2 capture
+    auto aux_b2_cap = copy_aux(2u);
+    bf16_row_close(aux_b2_cap, 0, aux_prefill_A, 6, "12c B=2 decode capture seq0 vs prefill A row 6");
+    bf16_row_close(aux_b2_cap, 1, aux_prefill_B, 4, "12c B=2 decode capture seq1 vs prefill B row 4");
+
+    // Intervening T=4 prefill on seq 202 sets rows = 4.
+    prefill_seq(202ULL, {1u, 2u, 3u, 4u}, bt2);
+    (void)copy_aux(4u);
+
+    // Replay B=2 decode graph -> MUST update rows from 4 to 2 and match rows A[7] & B[5]!
+    decode_batch({200ULL, 201ULL}, {seqA[7], seqB[5]}, {7u, 5u}, {bt0, bt1});
+    auto aux_b2_rep = copy_aux(2u);
+    bf16_row_close(aux_b2_rep, 0, aux_prefill_A, 7, "12c B=2 decode replay seq0 vs prefill A row 7");
+    bf16_row_close(aux_b2_rep, 1, aux_prefill_B, 5, "12c B=2 decode replay seq1 vs prefill B row 5");
+
+    perfuse_cuda_release_seq(model.handle, 200ULL);
+    perfuse_cuda_release_seq(model.handle, 201ULL);
+    perfuse_cuda_release_seq(model.handle, 202ULL);
+
+    // 5. Verify forward (speculative round with external draft tokens [seqA[5], seqA[6], seqA[7]], anchor=seqA[4]):
+    //    T = 4 verify rows must match eager prefill rows [4, 5, 6, 7]!
+    {
+        prefill_seq(300ULL, {seqA[0], seqA[1], seqA[2], seqA[3]}, bt0);
+        const uint32_t ext_drafts[3] = {seqA[5], seqA[6], seqA[7]};
+        PerfuseCudaSpecSeq spec_seq{
+            300ULL, seqA[4], 4u, 4u, 3u, PERFUSE_CUDA_SPEC_PROPOSER_BLOCK,
+            0u, static_cast<uint32_t>(bt0.size()), 0u, greedy
+        };
+        uint32_t rslot = 0, out_t[4] = {}, out_c[1] = {}, out_s[1] = {};
+        require_api(perfuse_cuda_submit_speculative_round(
+            model.handle, &spec_seq, 1, bt0.data(), bt0.size(), ext_drafts, 3, &rslot), "12c verify submit");
+        require_api(perfuse_cuda_collect_speculative_round(
+            model.handle, rslot, out_t, 4, out_c, 1, out_s, 1), "12c verify collect");
+        auto aux_ver = copy_aux(4u);
+        for (size_t k = 0; k < 4; ++k) {
+            bf16_row_close(aux_ver, k, aux_prefill_A, 4 + k, "12c verify row vs prefill row");
+        }
+        perfuse_cuda_release_seq(model.handle, 300ULL);
+    }
+
+    // 6. Permuted tap order [5, 1, 3] must match [1, 3, 5] slots [2, 0, 1] BIT-FOR-BIT!
+    {
+        const uint32_t taps_513[3] = {5u, 1u, 3u};
+        require_api(perfuse_cuda_qwen4_test_configure_dflash_taps(model.handle, taps_513, 3), "configure taps [5,1,3]");
+        prefill_seq(400ULL, seqA, bt3);
+        auto aux_perm = copy_aux(static_cast<uint32_t>(seqA.size()));
+        perfuse_cuda_release_seq(model.handle, 400ULL);
+        for (size_t t = 0; t < seqA.size(); ++t) {
+            for (uint32_t h = 0; h < H; ++h) {
+                require(aux_perm[t * 3 * H + 0 * H + h] == aux_prefill_A[t * 3 * H + 2 * H + h], "12c perm slot 0 != L5");
+                require(aux_perm[t * 3 * H + 1 * H + h] == aux_prefill_A[t * 3 * H + 0 * H + h], "12c perm slot 1 != L1");
+                require(aux_perm[t * 3 * H + 2 * H + h] == aux_prefill_A[t * 3 * H + 1 * H + h], "12c perm slot 2 != L3");
+            }
+        }
+    }
+
+    // 7. Disabling taps (nullptr, 0) frees dflash_aux_hidden VRAM completely (bytes == 0, rows == 0)!
+    {
+        require_api(perfuse_cuda_qwen4_test_configure_dflash_taps(model.handle, nullptr, 0), "disable taps");
+        uint32_t rows = 99;
+        uint64_t bytes = 99;
+        require_api(perfuse_cuda_qwen4_test_copy_dflash_aux_hidden(model.handle, nullptr, 0, &rows, &bytes), "copy after disable");
+        require(rows == 0u && bytes == 0u, "12c configure_dflash_taps(nullptr, 0) must free dflash_aux_hidden completely");
+        // Run a subsequent step with taps disabled to confirm zero crash and 0 VRAM.
+        prefill_seq(401ULL, {1u, 2u, 3u, 4u}, bt0);
+        require_api(perfuse_cuda_qwen4_test_copy_dflash_aux_hidden(model.handle, nullptr, 0, &rows, &bytes), "copy disabled post-step");
+        require(rows == 0u && bytes == 0u, "12c disabled taps must allocate 0 bytes on subsequent forward");
+        perfuse_cuda_release_seq(model.handle, 401ULL);
+    }
+
+    std::printf("[PASS] Test 12c: Qwen4 DFlash2 layer taps [0,3,5] & [1,3,5] (independent CPU attn_hc.mix ref per tap, GDN+FullAttn, eager prefill, B=1 & B=2 Graph decode replay, verify forward, permuted order bit-exact, disable frees VRAM)\n");
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool only_sparse_verify = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--only-sparse-verify") == 0) {
+            only_sparse_verify = true;
+        }
+    }
     try {
+        if (only_sparse_verify) {
+            test_sparse_verify_lossless_proof();
+            test_sparse_verify_edge_cases();
+            test_qwen4_dflash_taps();
+            std::printf("ALL SPARSE VERIFY & DFLASH2 TAP TESTS PASSED\n");
+            return 0;
+        }
         test_lossless_rejection_sampling();
         test_vision_safe_ngram_history();
         test_end_to_end_speculative();
@@ -4365,6 +6047,9 @@ int main() {
         test_dense_penalty_slot_and_seeding();
         test_batched_subset_draft_head_lossless();
         test_batched_subset_and_graphs_end_to_end();
+        test_sparse_verify_lossless_proof();
+        test_sparse_verify_edge_cases();
+        test_qwen4_dflash_taps();
         bench_sampling_and_verify_248k();
         std::printf("ALL GENERAL SPECULATIVE DECODING TESTS PASSED\n");
         return 0;

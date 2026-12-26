@@ -62,10 +62,12 @@ struct UniformPairF64 {
     double u1;
 };
 
-__device__ __forceinline__ UniformPairF64 philox_uniform_f64_pair(uint64_t seed, uint64_t step) {
+__device__ __forceinline__ UniformPairF64 philox_uniform_f64_pair_domain(
+    uint64_t seed, uint64_t step, uint32_t domain_and_slot
+) {
     uint32_t c0 = static_cast<uint32_t>(step);
     uint32_t c1 = static_cast<uint32_t>(step >> 32);
-    uint32_t c2 = 0x9E3779B9u;
+    uint32_t c2 = domain_and_slot;
     uint32_t c3 = 0xBB67AE85u;
     uint32_t k0 = static_cast<uint32_t>(seed);
     uint32_t k1 = static_cast<uint32_t>(seed >> 32);
@@ -92,6 +94,10 @@ __device__ __forceinline__ UniformPairF64 philox_uniform_f64_pair(uint64_t seed,
     uint64_t u53_0 = (static_cast<uint64_t>(c0) << 21) | (c1 >> 11);
     uint64_t u53_1 = (static_cast<uint64_t>(c2) << 21) | (c3 >> 11);
     return {static_cast<double>(u53_0) * inv2p53, static_cast<double>(u53_1) * inv2p53};
+}
+
+__device__ __forceinline__ UniformPairF64 philox_uniform_f64_pair(uint64_t seed, uint64_t step) {
+    return philox_uniform_f64_pair_domain(seed, step, 0x9E3779B9u);
 }
 
 __device__ __forceinline__ double philox_uniform_f64(uint64_t seed, uint64_t step) {
@@ -1282,14 +1288,15 @@ __global__ void topk_multism_stage1_kernel(
     TopKCand* __restrict__ cands,          // [num_rows, G, FAST_TOPK_MAX]
     int num_rows,
     int row_len,
-    int G
+    int G,
+    int rows_per_seq = 1
 ) {
     const int g = blockIdx.x;
     const int r = blockIdx.y;
     if (r >= num_rows || g >= G) return;
 
     BlockTopKHeader* out_hdr = headers + static_cast<size_t>(r) * G + g;
-    const GpuSamplingParams sp = params[r];
+    const GpuSamplingParams sp = params[rows_per_seq > 1 ? (r / rows_per_seq) : r];
     if constexpr (SKIP_GREEDY) {
         if (is_greedy_temperature(sp.temperature)) {
             if (threadIdx.x == 0) *out_hdr = {-INFINITY, UINT32_MAX, 0u, 0u, 0u};
@@ -2424,4 +2431,809 @@ __global__ void speculative_accept_batch_kernel(
     if (out_counts) out_counts[s] = A;
     if (single_result_buf && s == 0) single_result_buf[0] = A;
     if (carry_src_out) carry_src_out[s] = static_cast<int32_t>(qs + A - 1u);
+}
+
+// ============================================================================
+// GPU-Resident 16-Sparse Lossless Rejection & Block Verifier (DFlash2)
+// Zero [B, W, V] dense probability buffer; reuses exact U40 Top-K / Top-P and
+// penalty pipelines from sampling.cuh; 100% CUDA-Graph-capturable.
+// ============================================================================
+
+static constexpr int SPARSE_VERIFY_MAX_W = 32;
+static constexpr int SPARSE_VERIFY_MAX_K = 32;
+// Orthogonal Philox c2 domain tags for sparse verification.
+// Putting the round's 64-bit rng_step intact in (c0, c1) and (domain | slot) in c2
+// guarantees strictly disjoint RNG streams across all rounds (regardless of variable W or A >= 1)
+// and across all slots and draw types within a round.
+static constexpr uint32_t SPARSE_RNG_DOMAIN_ACCEPT = 0x51A50000u;
+static constexpr uint32_t SPARSE_RNG_DOMAIN_FINAL  = 0x51A60000u;
+
+struct SparseVerifyRowState {
+    double p_draft;                         // p_e(draft_tokens[b, e]) for e < W
+    double q_draft;                         // q_e(draft_tokens[b, e]) for e < W
+    double p_cands[SPARSE_VERIFY_MAX_K];    // p_e(cand_ids[j]) for j < num_cands
+    double q_cands[SPARSE_VERIFY_MAX_K];    // deduplicated positive q_e(cand_ids[j])
+    uint32_t cand_ids[SPARSE_VERIFY_MAX_K]; // deduplicated candidate token IDs in [0, V)
+    uint32_t num_cands;
+    uint32_t greedy_tok;                    // argmax (greedy), fallback (invalid), or bonus token (e == W)
+    uint8_t valid_dist;
+    uint8_t p_fast;
+    uint8_t _pad[2];
+    FilteredDistState dist_p;
+};
+
+struct SparseVerifyWorkspaceView {
+    SparseVerifyRowState* row_states = nullptr; // [max_rows], requires max_rows >= B * (W + 1)
+    int max_rows = 0;
+};
+
+// In-place penalty kernel for fixed-width [B, W + 1, V] sparse verify logits.
+// Assumes the round's anchor token is already counted in gen_counts_pool (matching
+// apply_penalties_kernel), and seq_slots[0..B-1] are distinct across sequences in a batch.
+// Row e (0 <= e <= W) of sequence b sees committed gen_counts plus inline draft_tokens[b, 0..e-1].
+// Grid: dim3((vocab_size + 1023) / 1024, B * (W + 1)), Block: 256.
+template<class T>
+__global__ void apply_penalties_sparse_verify_kernel(
+    T* __restrict__ logits,
+    const GpuSamplingParams* __restrict__ seq_params,
+    const uint32_t* __restrict__ gen_counts_pool,
+    const uint32_t* __restrict__ prompt_seen_pool,
+    const int32_t* __restrict__ seq_slots,
+    const uint32_t* __restrict__ draft_tokens,
+    int B,
+    int W,
+    int vocab_size,
+    int mask_words
+) {
+    const int stride_rows = W + 1;
+    const int r = blockIdx.y;
+    if (r >= B * stride_rows) return;
+    const int b = r / stride_rows;
+    const int e = r - b * stride_rows;
+
+    const GpuSamplingParams sp = seq_params[b];
+    if (!sp.has_penalties()) return;
+    const int slot = seq_slots[b];
+    if (slot < 0) return;
+
+    const uint32_t inline_cnt = static_cast<uint32_t>(min(e, 32));
+    __shared__ uint32_t s_inline[32];
+    __shared__ uint32_t s_bloom[8];
+    if (inline_cnt > 0u) {
+        if (threadIdx.x < 8u) s_bloom[threadIdx.x] = 0u;
+        __syncthreads();
+        if (threadIdx.x < inline_cnt) {
+            uint32_t tok = draft_tokens[static_cast<size_t>(b) * W + threadIdx.x];
+            s_inline[threadIdx.x] = tok;
+            atomicOr(&s_bloom[(tok >> 5) & 7u], 1u << (tok & 31u));
+        }
+        __syncthreads();
+    }
+
+    const uint32_t* gen_counts = gen_counts_pool + static_cast<size_t>(slot) * vocab_size;
+    const uint32_t* prompt_seen = prompt_seen_pool + static_cast<size_t>(slot) * mask_words;
+    T* row = logits + static_cast<size_t>(r) * vocab_size;
+
+    const int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int idx = base + k;
+        if (idx >= vocab_size) break;
+        const uint32_t tok = static_cast<uint32_t>(idx);
+        uint32_t cnt = gen_counts[tok];
+        const bool pseen = ((prompt_seen[tok >> 5] >> (tok & 31u)) & 1u) != 0u;
+        if (inline_cnt > 0u && ((s_bloom[(tok >> 5) & 7u] >> (tok & 31u)) & 1u) != 0u) {
+            for (uint32_t j = 0u; j < inline_cnt; ++j) {
+                if (s_inline[j] == tok && cnt < UINT32_MAX) ++cnt;
+            }
+        }
+        if (cnt == 0u && !pseen) continue;
+        row[idx] = apply_penalty_to_logit<T>(
+            row[idx], pseen, cnt, sp.presence_penalty, sp.frequency_penalty, sp.repetition_penalty);
+    }
+}
+
+// Commits A = out_counts[b] confirmed tokens from a fixed-width [B, W + 1] sparse verify round:
+// - Increments saturating gen_counts for all A emitted tokens out_tokens[b*(W+1) + 0..A-1].
+// - Marks anchor_tokens[b] (if provided) and accepted drafts out_tokens[b*(W+1) + 0..A-2] into prompt_seen.
+// Grid: B blocks, Block: 1 thread.
+__global__ void penalty_commit_sparse_verify_kernel(
+    const uint32_t* __restrict__ out_tokens,
+    const uint32_t* __restrict__ out_counts,
+    const uint32_t* __restrict__ anchor_tokens,
+    const int32_t* __restrict__ seq_slots,
+    uint32_t* __restrict__ gen_counts_pool,
+    uint32_t* __restrict__ prompt_seen_pool,
+    int B,
+    int W,
+    int vocab_size,
+    int mask_words
+) {
+    const int b = blockIdx.x;
+    if (b >= B || threadIdx.x != 0) return;
+    const int slot = seq_slots[b];
+    if (slot < 0) return;
+    const uint32_t stride = static_cast<uint32_t>(W + 1);
+    const uint32_t A = min(out_counts[b], stride);
+    uint32_t* counts = gen_counts_pool + static_cast<size_t>(slot) * vocab_size;
+    uint32_t* pseen = prompt_seen_pool + static_cast<size_t>(slot) * mask_words;
+    if (anchor_tokens) {
+        uint32_t anchor = anchor_tokens[b];
+        if (anchor < static_cast<uint32_t>(vocab_size)) {
+            pseen[anchor >> 5] |= (1u << (anchor & 31u));
+        }
+    }
+    const size_t base = static_cast<size_t>(b) * stride;
+    for (uint32_t i = 0u; i < A; ++i) {
+        uint32_t tok = out_tokens[base + i];
+        if (tok < static_cast<uint32_t>(vocab_size)) {
+            uint32_t cur = counts[tok];
+            if (cur < UINT32_MAX) counts[tok] = cur + 1u;
+            if (i + 1u < A) {
+                pseen[tok >> 5] |= (1u << (tok & 31u));
+            }
+        }
+    }
+}
+
+// Stage 1: Per-row exact target distribution extraction for [B, W + 1, V].
+// Evaluates p_e(d_e) and p_e(cand_ids[j]) for e < W, and samples bonus token from p_W for e == W.
+// Grid: B * (W + 1) blocks, Block: 256.
+template<class T, bool USE_STAGE1>
+__global__ void sparse_verify_row_stats_kernel(
+    const T* __restrict__ target_logits,
+    const GpuSamplingParams* __restrict__ seq_params,
+    const uint32_t* __restrict__ draft_tokens,
+    const uint32_t* __restrict__ candidate_ids,
+    const float* __restrict__ q_rows,
+    SparseVerifyRowState* __restrict__ row_states,
+    int B,
+    int W,
+    int K,
+    int vocab_size,
+    const BlockTopKHeader* __restrict__ p_headers,
+    const TopKCand* __restrict__ p_cands,
+    int Gp
+) {
+    const int stride_rows = W + 1;
+    const int r = blockIdx.x;
+    if (r >= B * stride_rows) return;
+    const int b = r / stride_rows;
+    const int e = r - b * stride_rows;
+
+    const T* t_row = target_logits + static_cast<size_t>(r) * vocab_size;
+    const GpuSamplingParams sp = seq_params[b];
+    const bool greedy = is_greedy_temperature(sp.temperature);
+    SparseVerifyRowState& rs = row_states[r];
+
+    __shared__ float s_vals[256];
+    __shared__ uint32_t s_idxs[256];
+    __shared__ uint32_t s_hist[256];
+    __shared__ double s_dsum[256];
+    __shared__ uint32_t s_meta[8];
+    __shared__ double s_dmeta[4];
+    __shared__ TopKCand s_cands_p[FAST_CAND_CAP];
+    __shared__ double s_probs_p[FAST_CAND_CAP];
+
+    int p_cnt = 0;
+    bool p_argmax_ready = false;
+    if constexpr (USE_STAGE1) {
+        p_cnt = merge_stage1_topk(
+            p_headers + static_cast<size_t>(r) * Gp,
+            p_cands + static_cast<size_t>(r) * Gp * FAST_TOPK_MAX,
+            Gp, sp.top_k, vocab_size, greedy, s_vals, s_idxs, s_hist, s_meta, s_cands_p);
+        p_argmax_ready = true;
+    } else if (greedy) {
+        row_argmax_256<T>(t_row, vocab_size, s_vals, s_idxs);
+        p_argmax_ready = true;
+    } else {
+        p_cnt = extract_block_topk_cands<T>(t_row, vocab_size, sp.top_k, s_hist, s_meta, s_cands_p);
+    }
+
+    if (greedy) {
+        if (threadIdx.x == 0) {
+            rs.p_draft = 0.0;
+            rs.q_draft = 0.0;
+            rs.num_cands = 0u;
+            rs.greedy_tok = s_idxs[0];
+            rs.valid_dist = 0u;
+            rs.p_fast = 0u;
+        }
+        return;
+    }
+
+    const double temp_p = static_cast<double>(sp.temperature);
+    bool p_fast = false;
+    int p_kept = 0;
+    uint32_t fallback_tok = 0u;
+    FilteredDistState dist_p{};
+
+    if (p_cnt > 0) {
+        p_kept = finalize_candidate_dist<T>(s_cands_p, s_probs_p, p_cnt, sp, s_meta);
+        fallback_tok = (s_cands_p[0].idx < static_cast<uint32_t>(vocab_size)) ? s_cands_p[0].idx : 0u;
+        if (p_kept > 0) {
+            p_fast = true;
+        } else {
+            if (threadIdx.x == 0) {
+                rs.p_draft = 0.0;
+                rs.q_draft = 0.0;
+                rs.num_cands = 0u;
+                rs.greedy_tok = fallback_tok;
+                rs.valid_dist = 0u;
+                rs.p_fast = 0u;
+            }
+            return;
+        }
+    } else {
+        dist_p = prepare_filtered_dist<T>(
+            t_row, sp, vocab_size, s_vals, s_idxs, s_hist, s_dsum, s_meta, s_dmeta, p_argmax_ready);
+        fallback_tok = dist_p.fallback_id;
+        if (!dist_p.finite || !(dist_p.total_mass > 0.0) || !isfinite(dist_p.total_mass)) {
+            if (threadIdx.x == 0) {
+                rs.p_draft = 0.0;
+                rs.q_draft = 0.0;
+                rs.num_cands = 0u;
+                rs.greedy_tok = fallback_tok;
+                rs.valid_dist = 0u;
+                rs.p_fast = 0u;
+            }
+            return;
+        }
+    }
+
+    // Bonus row (e == W): sample bonus token directly from p_W while p_W is hot in shared memory.
+    if (e == W) {
+        const double u_bonus = philox_uniform_f64_pair_domain(
+            sp.seed, sp.step, SPARSE_RNG_DOMAIN_FINAL).u0;
+        uint32_t bonus_tok = fallback_tok;
+        if (p_fast) {
+            if (threadIdx.x == 0) {
+                bonus_tok = sample_from_candidates_t0(s_cands_p, s_probs_p, p_kept, u_bonus);
+            }
+        } else {
+            bonus_tok = sample_from_dist_dsum_t0<T>(
+                t_row, vocab_size, dist_p, temp_p, u_bonus, dist_p.total_mass,
+                UINT32_MAX, s_dsum, s_meta, s_dmeta);
+        }
+        if (threadIdx.x == 0) {
+            rs.p_draft = 0.0;
+            rs.q_draft = 0.0;
+            rs.num_cands = 0u;
+            rs.greedy_tok = bonus_tok;
+            rs.valid_dist = 1u;
+            rs.p_fast = p_fast ? 1u : 0u;
+            rs.dist_p = dist_p;
+        }
+        return;
+    }
+
+    // Draft slot row (0 <= e < W): evaluate p_e on draft token and K sparse candidates.
+    // Callers must pass the exact normalized proposal distribution q_rows that draft_tokens were
+    // sampled from (sum q_j == 1 within FP32 rounding slack). If q_rows is invalid or unnormalized
+    // (|q_sum - 1| > 1e-4, NaN, negative, OOB positive id) or q_e(d_e) <= 0, fall back losslessly
+    // to immediate rejection with q = 0 (residual == exact p_e).
+    if (threadIdx.x == 0) {
+        const size_t slot_idx = static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(e);
+        const uint32_t d = draft_tokens[slot_idx];
+        const size_t q_off = slot_idx * static_cast<size_t>(K);
+
+        uint32_t uniq_n = 0u;
+        double q_sum = 0.0;
+        bool q_ok = true;
+        for (int j = 0; j < K; ++j) {
+            const uint32_t cid = candidate_ids[q_off + j];
+            const float qf = q_rows[q_off + j];
+            if (!isfinite(qf) || qf < 0.0f) {
+                q_ok = false;
+                break;
+            }
+            if (!(qf > 0.0f)) continue;
+            if (cid >= static_cast<uint32_t>(vocab_size)) {
+                q_ok = false;
+                break;
+            }
+            const double qd = static_cast<double>(qf);
+            q_sum += qd;
+            bool merged = false;
+            for (uint32_t u = 0u; u < uniq_n; ++u) {
+                if (rs.cand_ids[u] == cid) {
+                    rs.q_cands[u] += qd;
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged && uniq_n < static_cast<uint32_t>(SPARSE_VERIFY_MAX_K)) {
+                rs.cand_ids[uniq_n] = cid;
+                rs.q_cands[uniq_n] = qd;
+                ++uniq_n;
+            }
+        }
+
+        auto eval_p = [&](uint32_t tok) -> double {
+            if (tok >= static_cast<uint32_t>(vocab_size)) return 0.0;
+            if (p_fast) {
+                for (int i = 0; i < p_kept; ++i) {
+                    if (s_cands_p[i].idx == tok) return s_probs_p[i];
+                }
+                return 0.0;
+            }
+            return eval_filtered_token_weight_o1<T>(t_row, tok, vocab_size, dist_p, temp_p) / dist_p.total_mass;
+        };
+
+        constexpr double Q_SUM_TOL = 1e-4;
+        const bool q_norm_ok = q_ok && isfinite(q_sum) && fabs(q_sum - 1.0) <= Q_SUM_TOL;
+        double q_d = 0.0;
+        if (q_norm_ok) {
+            for (uint32_t u = 0u; u < uniq_n; ++u) {
+                if (rs.cand_ids[u] == d) { q_d = rs.q_cands[u]; break; }
+            }
+        }
+
+        if (!q_norm_ok || !(q_d > 0.0)) {
+            // Graceful lossless fallback: treat slot as q = 0 -> immediate rejection, residual = exact p_e.
+            rs.num_cands = 0u;
+            rs.q_draft = 0.0;
+        } else {
+            for (uint32_t u = 0u; u < uniq_n; ++u) {
+                rs.p_cands[u] = eval_p(rs.cand_ids[u]);
+            }
+            rs.num_cands = uniq_n;
+            rs.q_draft = q_d;
+        }
+        rs.p_draft = eval_p(d);
+        rs.greedy_tok = fallback_tok;
+        rs.valid_dist = 1u;
+        rs.p_fast = p_fast ? 1u : 0u;
+        rs.dist_p = dist_p;
+    }
+}
+
+// Stage 2: Exact prefix acceptance decision (greedy, token-wise lossless rejection, or
+// Sun et al. 2024 Algorithm 2 lossless block verification) + sparse residual resampling.
+// Grid: B blocks, Block: 256.
+template<class T, bool USE_STAGE1>
+__global__ void sparse_verify_decide_and_sample_kernel(
+    const T* __restrict__ target_logits,
+    const GpuSamplingParams* __restrict__ seq_params,
+    const uint32_t* __restrict__ draft_tokens,
+    const SparseVerifyRowState* __restrict__ row_states,
+    uint32_t* __restrict__ out_tokens,
+    uint32_t* __restrict__ out_counts,
+    uint32_t* __restrict__ out_accepted,
+    int B,
+    int W,
+    int vocab_size,
+    bool block_verification,
+    const BlockTopKHeader* __restrict__ p_headers,
+    const TopKCand* __restrict__ p_cands,
+    int Gp,
+    StopTokenSet stop_eos = {}
+) {
+    const int b = blockIdx.x;
+    if (b >= B) return;
+    const GpuSamplingParams sp = seq_params[b];
+    const size_t stride_rows = static_cast<size_t>(W + 1);
+    const size_t row_base = static_cast<size_t>(b) * stride_rows;
+    const size_t draft_base = static_cast<size_t>(b) * static_cast<size_t>(W);
+
+    __shared__ int s_acc;
+    __shared__ double s_res_scale;
+    __shared__ uint32_t s_done_tok;
+    __shared__ int s_need_residual;
+    __shared__ int s_eos_cut;
+
+    if (threadIdx.x == 0) {
+        int acc = 0;
+        double residual_scale = 1.0;
+        uint32_t done_tok = 0u;
+        int need_residual = 0;
+
+        if (is_greedy_temperature(sp.temperature)) {
+            for (int e = 0; e < W; ++e) {
+                if (row_states[row_base + e].greedy_tok == draft_tokens[draft_base + e]) {
+                    ++acc;
+                } else {
+                    break;
+                }
+            }
+            done_tok = row_states[row_base + acc].greedy_tok;
+        } else if (!block_verification) {
+            // Mode 1: Exact token-wise lossless rejection sampling.
+            for (int e = 0; e < W; ++e) {
+                const SparseVerifyRowState& rs = row_states[row_base + e];
+                if (!rs.valid_dist) {
+                    if (rs.greedy_tok == draft_tokens[draft_base + e]) {
+                        ++acc;
+                        continue;
+                    }
+                    break;
+                }
+                const double u = philox_uniform_f64_pair_domain(
+                    sp.seed, sp.step, SPARSE_RNG_DOMAIN_ACCEPT | static_cast<uint32_t>(e)).u0;
+                if (rs.q_draft > 0.0 && u * rs.q_draft < rs.p_draft) {
+                    ++acc;
+                } else {
+                    break;
+                }
+            }
+            if (acc == W) {
+                done_tok = row_states[row_base + W].greedy_tok;
+            } else if (!row_states[row_base + acc].valid_dist) {
+                done_tok = row_states[row_base + acc].greedy_tok;
+            } else {
+                need_residual = 1;
+            }
+        } else {
+            // Mode 2: Exact lossless Block Verification (Sun et al., ICLR 2025, Algorithm 2).
+            double r_prefix[SPARSE_VERIFY_MAX_W + 1];
+            r_prefix[0] = 1.0;
+            for (int e = 0; e < W; ++e) {
+                const SparseVerifyRowState& rs = row_states[row_base + e];
+                if (rs.valid_dist && rs.q_draft > 0.0 && r_prefix[e] > 0.0) {
+                    const double ratio = r_prefix[e] * (rs.p_draft / rs.q_draft);
+                    r_prefix[e + 1] = (ratio < 1.0) ? ratio : 1.0;
+                } else {
+                    r_prefix[e + 1] = 0.0;
+                }
+            }
+
+            for (int step = W; step >= 1; --step) {
+                const double rp = r_prefix[step];
+                if (!(rp > 0.0)) continue;
+                const double coin = philox_uniform_f64_pair_domain(
+                    sp.seed, sp.step, SPARSE_RNG_DOMAIN_ACCEPT | static_cast<uint32_t>(step - 1)).u0;
+                // Exact upper-bound short-circuit: h_step <= r_prefix[step].
+                if (!(coin < rp)) continue;
+
+                double accept_prob = rp;
+                if (step < W && rp < 1.0) {
+                    const SparseVerifyRowState& next_rs = row_states[row_base + step];
+                    if (next_rs.valid_dist) {
+                        // Sparse support identity:
+                        //   M_step = sum_x max(rp * p_step(x) - q_step(x), 0)
+                        //          = rp - sum_{j in supp(q_step)} min(rp * p_step(c_j), q_step(c_j))
+                        double overlap = 0.0;
+                        for (uint32_t j = 0u; j < next_rs.num_cands; ++j) {
+                            const double sp_j = rp * next_rs.p_cands[j];
+                            const double q_j = next_rs.q_cands[j];
+                            overlap += (sp_j < q_j) ? sp_j : q_j;
+                        }
+                        double residual_mass = rp - overlap;
+                        if (residual_mass < 0.0) residual_mass = 0.0;
+                        const double denom = residual_mass + (1.0 - rp);
+                        accept_prob = (denom > 0.0) ? (residual_mass / denom) : 0.0;
+                    }
+                }
+                if (coin < accept_prob) {
+                    acc = step;
+                    residual_scale = rp;
+                    break;
+                }
+            }
+
+            if (acc == W) {
+                done_tok = row_states[row_base + W].greedy_tok;
+            } else if (!row_states[row_base + acc].valid_dist) {
+                done_tok = row_states[row_base + acc].greedy_tok;
+            } else {
+                need_residual = 1;
+            }
+        }
+
+        int eos_cut = -1;
+        if (stop_eos.count > 0u) {
+            for (int k = 0; k < acc; ++k) {
+                if (stop_eos.contains(draft_tokens[draft_base + k])) {
+                    eos_cut = k;
+                    need_residual = 0;
+                    break;
+                }
+            }
+        }
+
+        s_acc = acc;
+        s_res_scale = residual_scale;
+        s_done_tok = done_tok;
+        s_need_residual = need_residual;
+        s_eos_cut = eos_cut;
+    }
+    __syncthreads();
+
+    if (s_need_residual != 0) {
+        const int acc = s_acc;
+        const double res_scale = s_res_scale;
+        const size_t r = row_base + static_cast<size_t>(acc);
+        const SparseVerifyRowState& rs = row_states[r];
+        const T* t_row = target_logits + r * static_cast<size_t>(vocab_size);
+        const double u_final = philox_uniform_f64_pair_domain(
+            sp.seed, sp.step, SPARSE_RNG_DOMAIN_FINAL).u0;
+
+        __shared__ uint32_t s_q_ids[SPARSE_VERIFY_MAX_K];
+        __shared__ double s_q_vals[SPARSE_VERIFY_MAX_K];
+        const uint32_t num_cands = rs.num_cands;
+        if (threadIdx.x < num_cands) {
+            s_q_ids[threadIdx.x] = rs.cand_ids[threadIdx.x];
+            s_q_vals[threadIdx.x] = rs.q_cands[threadIdx.x];
+        }
+        __syncthreads();
+
+        __shared__ float s_vals[256];
+        __shared__ uint32_t s_idxs[256];
+        __shared__ uint32_t s_hist[256];
+        __shared__ double s_dsum[256];
+        __shared__ double s_p_dsum[256];
+        __shared__ uint32_t s_meta[8];
+        __shared__ double s_dmeta[4];
+        __shared__ TopKCand s_cands_p[FAST_CAND_CAP];
+        __shared__ double s_probs_p[FAST_CAND_CAP];
+        __shared__ uint32_t s_chunk_mask[8];
+        __shared__ int s_fallback_p;
+
+        if (rs.p_fast != 0u) {
+            int p_cnt = 0;
+            if constexpr (USE_STAGE1) {
+                p_cnt = merge_stage1_topk(
+                    p_headers + r * static_cast<size_t>(Gp),
+                    p_cands + r * static_cast<size_t>(Gp) * FAST_TOPK_MAX,
+                    Gp, sp.top_k, vocab_size, false, s_vals, s_idxs, s_hist, s_meta, s_cands_p);
+            } else {
+                p_cnt = extract_block_topk_cands<T>(t_row, vocab_size, sp.top_k, s_hist, s_meta, s_cands_p);
+            }
+            const int p_kept = (p_cnt > 0) ? finalize_candidate_dist<T>(s_cands_p, s_probs_p, p_cnt, sp, s_meta) : 0;
+            if (p_kept > 0) {
+                const double orig_p = (threadIdx.x < static_cast<unsigned>(p_kept)) ? s_probs_p[threadIdx.x] : 0.0;
+                if (threadIdx.x < static_cast<unsigned>(p_kept)) {
+                    const uint32_t tok = s_cands_p[threadIdx.x].idx;
+                    double qx = 0.0;
+                    for (uint32_t j = 0u; j < num_cands; ++j) {
+                        if (s_q_ids[j] == tok) { qx = s_q_vals[j]; break; }
+                    }
+                    const double diff = res_scale * orig_p - qx;
+                    s_probs_p[threadIdx.x] = (diff > 0.0) ? diff : 0.0;
+                }
+                __syncthreads();
+                if (threadIdx.x == 0) {
+                    double total_res = 0.0;
+                    for (int i = 0; i < p_kept; ++i) total_res += s_probs_p[i];
+                    if (total_res > 0.0 && isfinite(total_res)) {
+                        s_done_tok = sample_from_candidates_t0(s_cands_p, s_probs_p, p_kept, u_final);
+                        s_fallback_p = 0;
+                    } else {
+                        s_fallback_p = 1;
+                    }
+                }
+                __syncthreads();
+                if (s_fallback_p != 0) {
+                    if (threadIdx.x < static_cast<unsigned>(p_kept)) s_probs_p[threadIdx.x] = orig_p;
+                    __syncthreads();
+                    if (threadIdx.x == 0) {
+                        s_done_tok = sample_from_candidates_t0(s_cands_p, s_probs_p, p_kept, u_final);
+                    }
+                }
+            } else if (threadIdx.x == 0) {
+                s_done_tok = rs.greedy_tok;
+            }
+        } else {
+            // General FilteredDistState residual sampling: single coalesced warp-per-chunk pass
+            // reusing saved `rs.dist_p` (no radix histogram recomputation).
+            const FilteredDistState dist_p = rs.dist_p;
+            const int chunk = (vocab_size + 255) / 256;
+            const int warp_id = static_cast<int>(threadIdx.x) >> 5;
+            const int lane = static_cast<int>(threadIdx.x) & 31;
+            const double temp_p = static_cast<double>(sp.temperature);
+            const double inv_total_p = 1.0 / dist_p.total_mass;
+            const double scale_p = res_scale * inv_total_p;
+            const float max_p_f = static_cast<float>(dist_p.max_logit);
+            const float inv_temp_p = 1.0f / static_cast<float>(temp_p);
+            const bool tiny_pos_p = !isfinite(inv_temp_p);
+            const uint16_t min_nz_ord_p = compute_min_nz_ord<T>(max_p_f, static_cast<float>(temp_p), tiny_pos_p);
+
+            if (threadIdx.x < 8u) s_chunk_mask[threadIdx.x] = 0u;
+            __syncthreads();
+            if (threadIdx.x < num_cands) {
+                int c = static_cast<int>(s_q_ids[threadIdx.x]) / chunk;
+                atomicOr(&s_chunk_mask[c >> 5], 1u << (c & 31));
+            }
+            __syncthreads();
+
+            for (int c = warp_id; c < 256; c += 8) {
+                const int c_start = c * chunk;
+                const int c_end = min(c_start + chunk, vocab_size);
+                const bool has_q = ((s_chunk_mask[c >> 5] >> (c & 31)) & 1u) != 0u;
+                double cmass_p = 0.0;
+                double cmass_res = 0.0;
+                for (int i = c_start + lane; i < c_end; i += 32) {
+                    const uint16_t ord_p = to_ordered(t_row[i]);
+                    if (ord_p >= min_nz_ord_p && dist_keeps(ord_p, static_cast<uint32_t>(i), dist_p)) {
+                        const double wp = static_cast<double>(
+                            eval_logit_weight_f32(ordered_to_float<T>(ord_p), max_p_f, inv_temp_p, tiny_pos_p));
+                        cmass_p += wp;
+                        if (has_q && wp > 0.0) {
+                            double qx = 0.0;
+                            const uint32_t tok = static_cast<uint32_t>(i);
+                            for (uint32_t j = 0u; j < num_cands; ++j) {
+                                if (s_q_ids[j] == tok) { qx = s_q_vals[j]; break; }
+                            }
+                            const double diff = wp * scale_p - qx;
+                            if (diff > 0.0) cmass_res += diff;
+                        }
+                    }
+                }
+                cmass_p = warp_reduce_sum_f64(cmass_p);
+                cmass_res = has_q ? warp_reduce_sum_f64(cmass_res) : (cmass_p * scale_p);
+                if (lane == 0) {
+                    s_p_dsum[c] = cmass_p;
+                    s_dsum[c] = cmass_res;
+                }
+            }
+            __syncthreads();
+
+            if (threadIdx.x == 0) {
+                double tot_res = 0.0;
+                for (int t = 0; t < 256; ++t) tot_res += s_dsum[t];
+                s_dmeta[3] = tot_res;
+            }
+            __syncthreads();
+
+            const double total_res = s_dmeta[3];
+            __syncthreads();
+            if (!(total_res > 0.0) || !isfinite(total_res)) {
+                // Degenerate residual mass <= 0 due to FP rounding: fall back cleanly to p_c(x).
+                uint32_t picked = sample_from_dist_dsum_t0<T>(
+                    t_row, vocab_size, dist_p, temp_p, u_final, dist_p.total_mass,
+                    UINT32_MAX, s_p_dsum, s_meta, s_dmeta);
+                if (threadIdx.x == 0) s_done_tok = picked;
+            } else {
+                select_chunk_from_dsum(u_final, total_res, s_dsum, s_meta, s_dmeta);
+                if (threadIdx.x == 0) {
+                    const int win_c = static_cast<int>(s_meta[5]);
+                    const int c_start = win_c * chunk;
+                    const int c_end = min(c_start + chunk, vocab_size);
+                    const bool has_q = ((s_chunk_mask[win_c >> 5] >> (win_c & 31)) & 1u) != 0u;
+                    const double rem = s_dmeta[2];
+                    double acc_mass = 0.0;
+                    uint32_t picked = dist_p.fallback_id;
+                    for (int i = c_start; i < c_end; ++i) {
+                        const uint16_t ord_p = to_ordered(t_row[i]);
+                        if (ord_p >= min_nz_ord_p && dist_keeps(ord_p, static_cast<uint32_t>(i), dist_p)) {
+                            const double wp = static_cast<double>(
+                                eval_logit_weight_f32(ordered_to_float<T>(ord_p), max_p_f, inv_temp_p, tiny_pos_p));
+                            if (wp > 0.0) {
+                                double rmass = wp * scale_p;
+                                if (has_q) {
+                                    double qx = 0.0;
+                                    const uint32_t tok = static_cast<uint32_t>(i);
+                                    for (uint32_t j = 0u; j < num_cands; ++j) {
+                                        if (s_q_ids[j] == tok) { qx = s_q_vals[j]; break; }
+                                    }
+                                    rmass = (rmass > qx) ? (rmass - qx) : 0.0;
+                                }
+                                if (rmass > 0.0) {
+                                    picked = static_cast<uint32_t>(i);
+                                    acc_mass += rmass;
+                                    if (acc_mass > rem) break;
+                                }
+                            }
+                        }
+                    }
+                    s_done_tok = picked;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        const int acc = s_acc;
+        const int eos_cut = s_eos_cut;
+        uint32_t A = 0u;
+        if (eos_cut >= 0) {
+            for (int k = 0; k <= eos_cut; ++k) {
+                out_tokens[row_base + k] = draft_tokens[draft_base + k];
+            }
+            A = static_cast<uint32_t>(eos_cut + 1);
+        } else {
+            for (int k = 0; k < acc; ++k) {
+                out_tokens[row_base + k] = draft_tokens[draft_base + k];
+            }
+            out_tokens[row_base + acc] = s_done_tok;
+            A = static_cast<uint32_t>(acc + 1);
+        }
+        for (uint32_t k = A; k <= static_cast<uint32_t>(W); ++k) {
+            out_tokens[row_base + k] = 0u;
+        }
+        out_counts[b] = A;
+        if (out_accepted) out_accepted[b] = A - 1u;
+    }
+}
+
+// Host launcher for the 16-Sparse Lossless Rejection / Block Verifier (CUDA-Graph-capturable).
+// Callers must pass the exact normalized proposal probabilities `q_rows` from which `draft_tokens`
+// were sampled, and distinct `seq_slots` per sequence when penalties are enabled (with anchor
+// tokens already counted in `gen_counts_pool`). Advance `seq_params[b].step += out_counts[b]`
+// between rounds for strictly disjoint Philox streams across arbitrary W and A >= 1.
+template<class T>
+inline cudaError_t launch_sparse_draft_verify(
+    cudaStream_t stream,
+    T* target_logits,                         // [B * (W + 1), vocab_size] (modified in-place iff penalties active)
+    const GpuSamplingParams* seq_params,      // [B]
+    const uint32_t* draft_tokens,             // [B * W]
+    const uint32_t* candidate_ids,            // [B * W * K]
+    const float* q_rows,                      // [B * W * K]
+    uint32_t* out_tokens,                     // [B * (W + 1)]
+    uint32_t* out_counts,                     // [B] (1 .. W + 1)
+    uint32_t* out_accepted,                   // [B] optional (0 .. W)
+    int B,
+    int W,
+    int K,
+    int vocab_size,
+    bool block_verification,
+    const SparseVerifyWorkspaceView* sv_ws,
+    const SamplingWorkspaceView* p_ws = nullptr,
+    uint32_t* gen_counts_pool = nullptr,
+    uint32_t* prompt_seen_pool = nullptr,
+    const int32_t* seq_slots = nullptr,
+    int mask_words = 0,
+    const uint32_t* anchor_tokens = nullptr,
+    StopTokenSet stop_eos = {}
+) {
+    if (B <= 0) return cudaSuccess;
+    if (W < 0 || W > SPARSE_VERIFY_MAX_W || K <= 0 || K > SPARSE_VERIFY_MAX_K || vocab_size <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    const int total_rows = B * (W + 1);
+    if (!sv_ws || !sv_ws->row_states || sv_ws->max_rows < total_rows) {
+        return cudaErrorInvalidValue;
+    }
+
+    const bool use_penalties = (gen_counts_pool != nullptr && prompt_seen_pool != nullptr &&
+                                seq_slots != nullptr && mask_words > 0);
+    if (use_penalties) {
+        const int blocks_x = (vocab_size + 1023) / 1024;
+        apply_penalties_sparse_verify_kernel<T><<<dim3(blocks_x, total_rows), 256, 0, stream>>>(
+            target_logits, seq_params, gen_counts_pool, prompt_seen_pool, seq_slots,
+            draft_tokens, B, W, vocab_size, mask_words);
+        cudaError_t rc = cudaGetLastError();
+        if (rc != cudaSuccess) return rc;
+    }
+
+    const int Gp = (p_ws && p_ws->headers && p_ws->cands && total_rows <= p_ws->max_rows)
+        ? choose_sampling_groups(total_rows, vocab_size, p_ws->max_groups) : 1;
+    if (Gp > 1) {
+        topk_multism_stage1_kernel<T><<<dim3(Gp, total_rows), 256, 0, stream>>>(
+            target_logits, seq_params, p_ws->headers, p_ws->cands, total_rows, vocab_size, Gp, W + 1);
+        cudaError_t rc = cudaGetLastError();
+        if (rc != cudaSuccess) return rc;
+        sparse_verify_row_stats_kernel<T, true><<<total_rows, 256, 0, stream>>>(
+            target_logits, seq_params, draft_tokens, candidate_ids, q_rows,
+            sv_ws->row_states, B, W, K, vocab_size, p_ws->headers, p_ws->cands, Gp);
+        rc = cudaGetLastError();
+        if (rc != cudaSuccess) return rc;
+        sparse_verify_decide_and_sample_kernel<T, true><<<B, 256, 0, stream>>>(
+            target_logits, seq_params, draft_tokens, sv_ws->row_states,
+            out_tokens, out_counts, out_accepted, B, W, vocab_size, block_verification,
+            p_ws->headers, p_ws->cands, Gp, stop_eos);
+        rc = cudaGetLastError();
+        if (rc != cudaSuccess) return rc;
+    } else {
+        sparse_verify_row_stats_kernel<T, false><<<total_rows, 256, 0, stream>>>(
+            target_logits, seq_params, draft_tokens, candidate_ids, q_rows,
+            sv_ws->row_states, B, W, K, vocab_size, nullptr, nullptr, 0);
+        cudaError_t rc = cudaGetLastError();
+        if (rc != cudaSuccess) return rc;
+        sparse_verify_decide_and_sample_kernel<T, false><<<B, 256, 0, stream>>>(
+            target_logits, seq_params, draft_tokens, sv_ws->row_states,
+            out_tokens, out_counts, out_accepted, B, W, vocab_size, block_verification,
+            nullptr, nullptr, 0, stop_eos);
+        cudaError_t rc2 = cudaGetLastError();
+        if (rc2 != cudaSuccess) return rc2;
+    }
+
+    if (use_penalties) {
+        penalty_commit_sparse_verify_kernel<<<B, 1, 0, stream>>>(
+            out_tokens, out_counts, anchor_tokens, seq_slots,
+            gen_counts_pool, prompt_seen_pool, B, W, vocab_size, mask_words);
+        return cudaGetLastError();
+    }
+    return cudaSuccess;
 }
