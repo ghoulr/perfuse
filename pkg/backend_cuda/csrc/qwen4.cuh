@@ -414,7 +414,7 @@ __global__ void streams_f32_to_f16_kernel(
     if (i < n) dst[i] = __float2half(src[i]);
 }
 
-// Packs [T, H] fp16 sublayer_in into [T, num_taps * H] bf16 at slot `tap_slot`.
+// Packs [T, H] fp16 sublayer_in into [T, num_taps * H] bf16 at slot `tap_slot` (H % 8 == 0, 16B-aligned).
 __global__ void fp16_to_bf16_strided_pack_kernel(
     const fp16* __restrict__ src,
     __nv_bfloat16* __restrict__ dst,
@@ -423,42 +423,26 @@ __global__ void fp16_to_bf16_strided_pack_kernel(
     int num_taps,
     int tap_slot
 ) {
-    if ((H & 7) == 0 &&
-        ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u)) {
-        const size_t h_vecs = static_cast<size_t>(H >> 3);
-        const size_t total_vecs = static_cast<size_t>(T) * h_vecs;
-        const size_t dst_stride_vecs = static_cast<size_t>(num_taps) * h_vecs;
-        const size_t tap_off_vecs = static_cast<size_t>(tap_slot) * h_vecs;
-        const uint4* __restrict__ src_v = reinterpret_cast<const uint4*>(src);
-        uint4* __restrict__ dst_v = reinterpret_cast<uint4*>(dst);
-        for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-             idx < total_vecs;
-             idx += static_cast<size_t>(gridDim.x) * blockDim.x) {
-            const size_t t = idx / h_vecs;
-            const size_t hv = idx - t * h_vecs;
-            uint4 in_v = src_v[idx];
-            const __half2* h2 = reinterpret_cast<const __half2*>(&in_v);
-            uint4 out_v;
-            __nv_bfloat162* b2 = reinterpret_cast<__nv_bfloat162*>(&out_v);
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                b2[k] = __float22bfloat162_rn(__half22float2(h2[k]));
-            }
-            dst_v[t * dst_stride_vecs + tap_off_vecs + hv] = out_v;
-        }
-        return;
-    }
-    const size_t h_sz = static_cast<size_t>(H);
-    const size_t total = static_cast<size_t>(T) * h_sz;
-    const size_t dst_stride = static_cast<size_t>(num_taps) * h_sz;
-    const size_t tap_off = static_cast<size_t>(tap_slot) * h_sz;
+    const size_t h_vecs = static_cast<size_t>(H >> 3);
+    const size_t total_vecs = static_cast<size_t>(T) * h_vecs;
+    const size_t dst_stride_vecs = static_cast<size_t>(num_taps) * h_vecs;
+    const size_t tap_off_vecs = static_cast<size_t>(tap_slot) * h_vecs;
+    const uint4* __restrict__ src_v = reinterpret_cast<const uint4*>(src);
+    uint4* __restrict__ dst_v = reinterpret_cast<uint4*>(dst);
     for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         idx < total;
+         idx < total_vecs;
          idx += static_cast<size_t>(gridDim.x) * blockDim.x) {
-        const size_t t = idx / h_sz;
-        const size_t h = idx - t * h_sz;
-        dst[t * dst_stride + tap_off + h] = __float2bfloat16(__half2float(src[idx]));
+        const size_t t = idx / h_vecs;
+        const size_t hv = idx - t * h_vecs;
+        uint4 in_v = src_v[idx];
+        const __half2* h2 = reinterpret_cast<const __half2*>(&in_v);
+        uint4 out_v;
+        __nv_bfloat162* b2 = reinterpret_cast<__nv_bfloat162*>(&out_v);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            b2[k] = __float22bfloat162_rn(__half22float2(h2[k]));
+        }
+        dst_v[t * dst_stride_vecs + tap_off_vecs + hv] = out_v;
     }
 }
 
@@ -3424,11 +3408,13 @@ struct Engine {
     }
 
     // Optional DFlash2 target aux hidden state tap (captures post-attn_hc sublayer_in
-    // into [T, dflash_num_taps * H] bf16). Zero VRAM and zero kernel launches when disabled.
+    // into [T, dflash_num_taps * H] bf16; capture index == num_hidden_layers taps final_mixer,
+    // matching SGLang Qwen4ExpModel.set_dflash_layers_to_capture). Zero overhead when disabled.
     static constexpr int MAX_DFLASH_TAPS = 8;
     uint64_t dflash_tap_mask = 0;
     int dflash_num_taps = 0;
     int dflash_tap_slot[64];
+    int dflash_final_tap_slot = -1;
     DeviceBuf dflash_aux_hidden; // [cap_rows, dflash_num_taps * H] __nv_bfloat16
     int dflash_aux_hidden_rows = 0;
 
@@ -3440,6 +3426,7 @@ struct Engine {
             dflash_tap_mask = 0;
             dflash_num_taps = 0;
             std::fill_n(dflash_tap_slot, 64, -1);
+            dflash_final_tap_slot = -1;
             dflash_aux_hidden_rows = 0;
             dflash_aux_hidden.reset();
             invalidate_decode();
@@ -3448,12 +3435,23 @@ struct Engine {
         if (!layer_ids) {
             throw std::runtime_error("dflash tap layer_ids pointer is null");
         }
+        if ((model_cfg.hidden_size & 7u) != 0u) {
+            throw std::runtime_error("dflash taps require hidden_size % 8 == 0");
+        }
         uint64_t new_mask = 0;
         int new_slots[64];
         std::fill_n(new_slots, 64, -1);
+        int new_final_slot = -1;
         for (int i = 0; i < count; ++i) {
             const uint32_t lid = layer_ids[i];
-            if (lid >= model_cfg.num_hidden_layers || lid >= 64u) {
+            if (lid == model_cfg.num_hidden_layers) {
+                if (new_final_slot >= 0) {
+                    throw std::runtime_error("duplicate layer_id in dflash taps");
+                }
+                new_final_slot = i;
+                continue;
+            }
+            if (lid > model_cfg.num_hidden_layers || lid >= 64u) {
                 throw std::runtime_error("dflash tap layer_id out of range");
             }
             if (((new_mask >> lid) & 1ULL) != 0) {
@@ -3465,6 +3463,7 @@ struct Engine {
         dflash_tap_mask = new_mask;
         dflash_num_taps = count;
         std::copy_n(new_slots, 64, dflash_tap_slot);
+        dflash_final_tap_slot = new_final_slot;
         dflash_aux_hidden_rows = 0;
         invalidate_decode();
     }
@@ -3482,18 +3481,7 @@ struct Engine {
     void capture_dflash_tap(cudaStream_t stream, int T, int tap_slot) {
         if (tap_slot < 0 || dflash_num_taps <= 0 || T <= 0) return;
         const int H = static_cast<int>(model_cfg.hidden_size);
-        const size_t need = static_cast<size_t>(T) *
-            static_cast<size_t>(dflash_num_taps) *
-            static_cast<size_t>(H) * sizeof(__nv_bfloat16);
-        if (dflash_aux_hidden.bytes < need) {
-            throw std::runtime_error("dflash_aux_hidden buffer undersized for tap capture");
-        }
-        const bool vec8 = ((H & 7) == 0) &&
-            ((reinterpret_cast<uintptr_t>(sublayer_in.ptr) & 15u) == 0u) &&
-            ((reinterpret_cast<uintptr_t>(dflash_aux_hidden.ptr) & 15u) == 0u);
-        const size_t work = vec8
-            ? (static_cast<size_t>(T) * static_cast<size_t>(H >> 3))
-            : (static_cast<size_t>(T) * static_cast<size_t>(H));
+        const size_t work = static_cast<size_t>(T) * static_cast<size_t>(H >> 3);
         const unsigned int blocks = static_cast<unsigned int>(std::max<size_t>(1, (work + 255) / 256));
         fp16_to_bf16_strided_pack_kernel<<<blocks, 256, 0, stream>>>(
             sublayer_in.as<fp16>(), dflash_aux_hidden.as<__nv_bfloat16>(),
@@ -5723,6 +5711,11 @@ struct Engine {
         }
         if (export_layer_mask != 0) {
             exported_layer_hidden_rows = T;
+        }
+        if (dflash_final_tap_slot >= 0) {
+            run_hc_mix(st, final_mixer, streams_buf.as<float>(), T,
+                       sublayer_in.as<fp16>(), nullptr, verify != nullptr);
+            capture_dflash_tap(st.stream, T, dflash_final_tap_slot);
         }
         if (dflash_num_taps > 0) {
             dflash_aux_hidden_rows = T;

@@ -406,7 +406,7 @@ __global__ void apply_penalties_kernel(
         const bool pseen = ((prompt_seen[tok >> 5] >> (tok & 31u)) & 1u) != 0u;
         if (inline_cnt > 0u && ((s_bloom[(tok >> 5) & 7u] >> (tok & 31u)) & 1u) != 0u) {
             for (uint32_t j = 0u; j < inline_cnt; ++j) {
-                if (s_inline[j] == tok && cnt < UINT32_MAX) ++cnt;
+                if (s_inline[j] == tok) ++cnt;
             }
         }
         if (cnt == 0u && !pseen) continue;
@@ -2451,10 +2451,7 @@ static constexpr uint32_t SPARSE_RNG_DOMAIN_FINAL  = 0x51A60000u;
 struct SparseVerifyRowState {
     double p_draft;                         // p_e(draft_tokens[b, e]) for e < W
     double q_draft;                         // q_e(draft_tokens[b, e]) for e < W
-    double p_cands[SPARSE_VERIFY_MAX_K];    // p_e(cand_ids[j]) for j < num_cands
-    double q_cands[SPARSE_VERIFY_MAX_K];    // deduplicated positive q_e(cand_ids[j])
-    uint32_t cand_ids[SPARSE_VERIFY_MAX_K]; // deduplicated candidate token IDs in [0, V)
-    uint32_t num_cands;
+    double p_cands[SPARSE_VERIFY_MAX_K];    // p_e(candidate_ids[j]) for j < K (0 if q_rows[j] <= 0)
     uint32_t greedy_tok;                    // argmax (greedy), fallback (invalid), or bonus token (e == W)
     uint8_t valid_dist;
     uint8_t p_fast;
@@ -2524,7 +2521,7 @@ __global__ void apply_penalties_sparse_verify_kernel(
         const bool pseen = ((prompt_seen[tok >> 5] >> (tok & 31u)) & 1u) != 0u;
         if (inline_cnt > 0u && ((s_bloom[(tok >> 5) & 7u] >> (tok & 31u)) & 1u) != 0u) {
             for (uint32_t j = 0u; j < inline_cnt; ++j) {
-                if (s_inline[j] == tok && cnt < UINT32_MAX) ++cnt;
+                if (s_inline[j] == tok) ++cnt;
             }
         }
         if (cnt == 0u && !pseen) continue;
@@ -2567,8 +2564,7 @@ __global__ void penalty_commit_sparse_verify_kernel(
     for (uint32_t i = 0u; i < A; ++i) {
         uint32_t tok = out_tokens[base + i];
         if (tok < static_cast<uint32_t>(vocab_size)) {
-            uint32_t cur = counts[tok];
-            if (cur < UINT32_MAX) counts[tok] = cur + 1u;
+            counts[tok] += 1u;
             if (i + 1u < A) {
                 pseen[tok >> 5] |= (1u << (tok & 31u));
             }
@@ -2634,7 +2630,6 @@ __global__ void sparse_verify_row_stats_kernel(
         if (threadIdx.x == 0) {
             rs.p_draft = 0.0;
             rs.q_draft = 0.0;
-            rs.num_cands = 0u;
             rs.greedy_tok = s_idxs[0];
             rs.valid_dist = 0u;
             rs.p_fast = 0u;
@@ -2657,7 +2652,6 @@ __global__ void sparse_verify_row_stats_kernel(
             if (threadIdx.x == 0) {
                 rs.p_draft = 0.0;
                 rs.q_draft = 0.0;
-                rs.num_cands = 0u;
                 rs.greedy_tok = fallback_tok;
                 rs.valid_dist = 0u;
                 rs.p_fast = 0u;
@@ -2672,7 +2666,6 @@ __global__ void sparse_verify_row_stats_kernel(
             if (threadIdx.x == 0) {
                 rs.p_draft = 0.0;
                 rs.q_draft = 0.0;
-                rs.num_cands = 0u;
                 rs.greedy_tok = fallback_tok;
                 rs.valid_dist = 0u;
                 rs.p_fast = 0u;
@@ -2698,7 +2691,6 @@ __global__ void sparse_verify_row_stats_kernel(
         if (threadIdx.x == 0) {
             rs.p_draft = 0.0;
             rs.q_draft = 0.0;
-            rs.num_cands = 0u;
             rs.greedy_tok = bonus_tok;
             rs.valid_dist = 1u;
             rs.p_fast = p_fast ? 1u : 0u;
@@ -2707,48 +2699,9 @@ __global__ void sparse_verify_row_stats_kernel(
         return;
     }
 
-    // Draft slot row (0 <= e < W): evaluate p_e on draft token and K sparse candidates.
-    // Callers must pass the exact normalized proposal distribution q_rows that draft_tokens were
-    // sampled from (sum q_j == 1 within FP32 rounding slack). If q_rows is invalid or unnormalized
-    // (|q_sum - 1| > 1e-4, NaN, negative, OOB positive id) or q_e(d_e) <= 0, fall back losslessly
-    // to immediate rejection with q = 0 (residual == exact p_e).
-    if (threadIdx.x == 0) {
-        const size_t slot_idx = static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(e);
-        const uint32_t d = draft_tokens[slot_idx];
-        const size_t q_off = slot_idx * static_cast<size_t>(K);
-
-        uint32_t uniq_n = 0u;
-        double q_sum = 0.0;
-        bool q_ok = true;
-        for (int j = 0; j < K; ++j) {
-            const uint32_t cid = candidate_ids[q_off + j];
-            const float qf = q_rows[q_off + j];
-            if (!isfinite(qf) || qf < 0.0f) {
-                q_ok = false;
-                break;
-            }
-            if (!(qf > 0.0f)) continue;
-            if (cid >= static_cast<uint32_t>(vocab_size)) {
-                q_ok = false;
-                break;
-            }
-            const double qd = static_cast<double>(qf);
-            q_sum += qd;
-            bool merged = false;
-            for (uint32_t u = 0u; u < uniq_n; ++u) {
-                if (rs.cand_ids[u] == cid) {
-                    rs.q_cands[u] += qd;
-                    merged = true;
-                    break;
-                }
-            }
-            if (!merged && uniq_n < static_cast<uint32_t>(SPARSE_VERIFY_MAX_K)) {
-                rs.cand_ids[uniq_n] = cid;
-                rs.q_cands[uniq_n] = qd;
-                ++uniq_n;
-            }
-        }
-
+    // Draft slot row (0 <= e < W): evaluate p_e on K sparse candidates in parallel across warp 0.
+    // Producer guarantees candidate_ids are distinct in [0, V) and q_rows are normalized non-negative floats.
+    if (threadIdx.x < 32u) {
         auto eval_p = [&](uint32_t tok) -> double {
             if (tok >= static_cast<uint32_t>(vocab_size)) return 0.0;
             if (p_fast) {
@@ -2760,31 +2713,27 @@ __global__ void sparse_verify_row_stats_kernel(
             return eval_filtered_token_weight_o1<T>(t_row, tok, vocab_size, dist_p, temp_p) / dist_p.total_mass;
         };
 
-        constexpr double Q_SUM_TOL = 1e-4;
-        const bool q_norm_ok = q_ok && isfinite(q_sum) && fabs(q_sum - 1.0) <= Q_SUM_TOL;
-        double q_d = 0.0;
-        if (q_norm_ok) {
-            for (uint32_t u = 0u; u < uniq_n; ++u) {
-                if (rs.cand_ids[u] == d) { q_d = rs.q_cands[u]; break; }
-            }
-        }
+        const size_t slot_idx = static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(e);
+        const uint32_t d = draft_tokens[slot_idx];
+        const size_t q_off = slot_idx * static_cast<size_t>(K);
+        const int j = static_cast<int>(threadIdx.x);
 
-        if (!q_norm_ok || !(q_d > 0.0)) {
-            // Graceful lossless fallback: treat slot as q = 0 -> immediate rejection, residual = exact p_e.
-            rs.num_cands = 0u;
-            rs.q_draft = 0.0;
-        } else {
-            for (uint32_t u = 0u; u < uniq_n; ++u) {
-                rs.p_cands[u] = eval_p(rs.cand_ids[u]);
-            }
-            rs.num_cands = uniq_n;
-            rs.q_draft = q_d;
+        double q_match = 0.0;
+        if (j < K) {
+            const uint32_t cid = candidate_ids[q_off + j];
+            const float qf = q_rows[q_off + j];
+            rs.p_cands[j] = (qf > 0.0f) ? eval_p(cid) : 0.0;
+            if (cid == d && qf > 0.0f) q_match = static_cast<double>(qf);
         }
-        rs.p_draft = eval_p(d);
-        rs.greedy_tok = fallback_tok;
-        rs.valid_dist = 1u;
-        rs.p_fast = p_fast ? 1u : 0u;
-        rs.dist_p = dist_p;
+        const double q_d = warp_reduce_sum_f64(q_match);
+        if (j == 0) {
+            rs.p_draft = eval_p(d);
+            rs.q_draft = q_d;
+            rs.greedy_tok = fallback_tok;
+            rs.valid_dist = 1u;
+            rs.p_fast = p_fast ? 1u : 0u;
+            rs.dist_p = dist_p;
+        }
     }
 }
 
@@ -2796,12 +2745,15 @@ __global__ void sparse_verify_decide_and_sample_kernel(
     const T* __restrict__ target_logits,
     const GpuSamplingParams* __restrict__ seq_params,
     const uint32_t* __restrict__ draft_tokens,
+    const uint32_t* __restrict__ candidate_ids,
+    const float* __restrict__ q_rows,
     const SparseVerifyRowState* __restrict__ row_states,
     uint32_t* __restrict__ out_tokens,
     uint32_t* __restrict__ out_counts,
     uint32_t* __restrict__ out_accepted,
     int B,
     int W,
+    int K,
     int vocab_size,
     bool block_verification,
     const BlockTopKHeader* __restrict__ p_headers,
@@ -2892,11 +2844,14 @@ __global__ void sparse_verify_decide_and_sample_kernel(
                         // Sparse support identity:
                         //   M_step = sum_x max(rp * p_step(x) - q_step(x), 0)
                         //          = rp - sum_{j in supp(q_step)} min(rp * p_step(c_j), q_step(c_j))
+                        const size_t q_off = (draft_base + static_cast<size_t>(step)) * static_cast<size_t>(K);
                         double overlap = 0.0;
-                        for (uint32_t j = 0u; j < next_rs.num_cands; ++j) {
-                            const double sp_j = rp * next_rs.p_cands[j];
-                            const double q_j = next_rs.q_cands[j];
-                            overlap += (sp_j < q_j) ? sp_j : q_j;
+                        for (int j = 0; j < K; ++j) {
+                            const double q_j = static_cast<double>(q_rows[q_off + j]);
+                            if (q_j > 0.0) {
+                                const double sp_j = rp * next_rs.p_cands[j];
+                                overlap += (sp_j < q_j) ? sp_j : q_j;
+                            }
                         }
                         double residual_mass = rp - overlap;
                         if (residual_mass < 0.0) residual_mass = 0.0;
@@ -2950,10 +2905,11 @@ __global__ void sparse_verify_decide_and_sample_kernel(
 
         __shared__ uint32_t s_q_ids[SPARSE_VERIFY_MAX_K];
         __shared__ double s_q_vals[SPARSE_VERIFY_MAX_K];
-        const uint32_t num_cands = rs.num_cands;
-        if (threadIdx.x < num_cands) {
-            s_q_ids[threadIdx.x] = rs.cand_ids[threadIdx.x];
-            s_q_vals[threadIdx.x] = rs.q_cands[threadIdx.x];
+        const size_t q_off = (draft_base + static_cast<size_t>(acc)) * static_cast<size_t>(K);
+        if (threadIdx.x < static_cast<unsigned>(K)) {
+            s_q_ids[threadIdx.x] = candidate_ids[q_off + threadIdx.x];
+            const float qf = q_rows[q_off + threadIdx.x];
+            s_q_vals[threadIdx.x] = (qf > 0.0f) ? static_cast<double>(qf) : 0.0;
         }
         __syncthreads();
 
@@ -2985,8 +2941,8 @@ __global__ void sparse_verify_decide_and_sample_kernel(
                 if (threadIdx.x < static_cast<unsigned>(p_kept)) {
                     const uint32_t tok = s_cands_p[threadIdx.x].idx;
                     double qx = 0.0;
-                    for (uint32_t j = 0u; j < num_cands; ++j) {
-                        if (s_q_ids[j] == tok) { qx = s_q_vals[j]; break; }
+                    for (int j = 0; j < K; ++j) {
+                        if (s_q_vals[j] > 0.0 && s_q_ids[j] == tok) { qx = s_q_vals[j]; break; }
                     }
                     const double diff = res_scale * orig_p - qx;
                     s_probs_p[threadIdx.x] = (diff > 0.0) ? diff : 0.0;
@@ -3030,7 +2986,7 @@ __global__ void sparse_verify_decide_and_sample_kernel(
 
             if (threadIdx.x < 8u) s_chunk_mask[threadIdx.x] = 0u;
             __syncthreads();
-            if (threadIdx.x < num_cands) {
+            if (threadIdx.x < static_cast<unsigned>(K) && s_q_vals[threadIdx.x] > 0.0) {
                 int c = static_cast<int>(s_q_ids[threadIdx.x]) / chunk;
                 atomicOr(&s_chunk_mask[c >> 5], 1u << (c & 31));
             }
@@ -3051,8 +3007,8 @@ __global__ void sparse_verify_decide_and_sample_kernel(
                         if (has_q && wp > 0.0) {
                             double qx = 0.0;
                             const uint32_t tok = static_cast<uint32_t>(i);
-                            for (uint32_t j = 0u; j < num_cands; ++j) {
-                                if (s_q_ids[j] == tok) { qx = s_q_vals[j]; break; }
+                            for (int j = 0; j < K; ++j) {
+                                if (s_q_vals[j] > 0.0 && s_q_ids[j] == tok) { qx = s_q_vals[j]; break; }
                             }
                             const double diff = wp * scale_p - qx;
                             if (diff > 0.0) cmass_res += diff;
@@ -3103,8 +3059,8 @@ __global__ void sparse_verify_decide_and_sample_kernel(
                                 if (has_q) {
                                     double qx = 0.0;
                                     const uint32_t tok = static_cast<uint32_t>(i);
-                                    for (uint32_t j = 0u; j < num_cands; ++j) {
-                                        if (s_q_ids[j] == tok) { qx = s_q_vals[j]; break; }
+                                    for (int j = 0; j < K; ++j) {
+                                        if (s_q_vals[j] > 0.0 && s_q_ids[j] == tok) { qx = s_q_vals[j]; break; }
                                     }
                                     rmass = (rmass > qx) ? (rmass - qx) : 0.0;
                                 }
@@ -3210,8 +3166,8 @@ inline cudaError_t launch_sparse_draft_verify(
         rc = cudaGetLastError();
         if (rc != cudaSuccess) return rc;
         sparse_verify_decide_and_sample_kernel<T, true><<<B, 256, 0, stream>>>(
-            target_logits, seq_params, draft_tokens, sv_ws->row_states,
-            out_tokens, out_counts, out_accepted, B, W, vocab_size, block_verification,
+            target_logits, seq_params, draft_tokens, candidate_ids, q_rows, sv_ws->row_states,
+            out_tokens, out_counts, out_accepted, B, W, K, vocab_size, block_verification,
             p_ws->headers, p_ws->cands, Gp, stop_eos);
         rc = cudaGetLastError();
         if (rc != cudaSuccess) return rc;
@@ -3222,8 +3178,8 @@ inline cudaError_t launch_sparse_draft_verify(
         cudaError_t rc = cudaGetLastError();
         if (rc != cudaSuccess) return rc;
         sparse_verify_decide_and_sample_kernel<T, false><<<B, 256, 0, stream>>>(
-            target_logits, seq_params, draft_tokens, sv_ws->row_states,
-            out_tokens, out_counts, out_accepted, B, W, vocab_size, block_verification,
+            target_logits, seq_params, draft_tokens, candidate_ids, q_rows, sv_ws->row_states,
+            out_tokens, out_counts, out_accepted, B, W, K, vocab_size, block_verification,
             nullptr, nullptr, 0, stop_eos);
         cudaError_t rc2 = cudaGetLastError();
         if (rc2 != cudaSuccess) return rc2;

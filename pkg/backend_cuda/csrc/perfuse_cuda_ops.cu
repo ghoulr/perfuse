@@ -3439,9 +3439,15 @@ struct Qwen3CudaState {
                 qwen4_mtp_rounds->finalize(*this, *qwen4, *qwen4_mtp);
             }
             if (qwen4_dflash2) {
-                qwen4->configure_dflash_taps(
-                    dflash2_raw_cfg.target_layer_ids,
-                    static_cast<int>(dflash2_raw_cfg.num_target_layers));
+                // DFlash2 target_layer_ids are HF 0-based post-layer output indices.
+                // Capture happens before layer l+1's attention stage (or at final_mixer when
+                // l+1 == num_hidden_layers), matching SGLang Qwen3VLForConditionalGeneration.
+                uint32_t capture_ids[PERFUSE_CUDA_DFLASH2_MAX_TARGET_LAYERS];
+                const int n_taps = static_cast<int>(dflash2_raw_cfg.num_target_layers);
+                for (int i = 0; i < n_taps; ++i) {
+                    capture_ids[i] = dflash2_raw_cfg.target_layer_ids[i] + 1u;
+                }
+                qwen4->configure_dflash_taps(capture_ids, n_taps);
                 qwen4_dflash2->finalize(stream, lt_handle);
                 qwen4_dflash2->ensure_pool_capacity(qwen4->pool_capacity, stream);
                 qwen4_dflash2_rounds->finalize(*this, *qwen4, *qwen4_dflash2);
@@ -5234,35 +5240,26 @@ int32_t perfuse_cuda_configure_dflash2(
             !std::isfinite(config->final_logit_softcapping) || config->final_logit_softcapping < 0.0f) {
             throw std::runtime_error("DFlash2 float hyperparameters are invalid");
         }
-        auto check_i32 = [](uint32_t v, const char* field) -> int {
-            if (v > static_cast<uint32_t>(INT_MAX)) {
-                throw std::runtime_error(std::string("DFlash2 ") + field + " exceeds INT_MAX");
-            }
-            return static_cast<int>(v);
-        };
-
         qwen4_dflash2::DFlash2Config df_cfg{};
-        df_cfg.hidden_size = check_i32(config->hidden_size, "hidden_size");
-        df_cfg.intermediate_size = check_i32(config->intermediate_size, "intermediate_size");
-        df_cfg.num_hidden_layers = check_i32(config->num_hidden_layers, "num_hidden_layers");
-        df_cfg.vocab_size = check_i32(config->vocab_size, "vocab_size");
-        df_cfg.num_attention_heads = check_i32(config->num_attention_heads, "num_attention_heads");
-        df_cfg.num_key_value_heads = check_i32(config->num_key_value_heads, "num_key_value_heads");
-        df_cfg.head_dim = check_i32(config->head_dim, "head_dim");
-        df_cfg.sliding_window = check_i32(config->sliding_window, "sliding_window");
-        df_cfg.block_size = check_i32(config->block_size, "block_size");
-        df_cfg.mask_token_id = check_i32(config->mask_token_id, "mask_token_id");
+        df_cfg.hidden_size = static_cast<int>(config->hidden_size);
+        df_cfg.intermediate_size = static_cast<int>(config->intermediate_size);
+        df_cfg.num_hidden_layers = static_cast<int>(config->num_hidden_layers);
+        df_cfg.vocab_size = static_cast<int>(config->vocab_size);
+        df_cfg.num_attention_heads = static_cast<int>(config->num_attention_heads);
+        df_cfg.num_key_value_heads = static_cast<int>(config->num_key_value_heads);
+        df_cfg.head_dim = static_cast<int>(config->head_dim);
+        df_cfg.sliding_window = static_cast<int>(config->sliding_window);
+        df_cfg.block_size = static_cast<int>(config->block_size);
+        df_cfg.mask_token_id = static_cast<int>(config->mask_token_id);
         df_cfg.num_context_features = static_cast<int>(config->num_target_layers);
-        df_cfg.conv_kernel_size = check_i32(config->conv_kernel_size, "conv_kernel_size");
-        df_cfg.conv_group_size = check_i32(config->conv_group_size, "conv_group_size");
-        df_cfg.selector_rank = check_i32(config->selector_rank, "selector_rank");
-        df_cfg.selector_top_k = check_i32(config->selector_top_k, "selector_top_k");
+        df_cfg.conv_kernel_size = static_cast<int>(config->conv_kernel_size);
+        df_cfg.conv_group_size = static_cast<int>(config->conv_group_size);
+        df_cfg.selector_rank = static_cast<int>(config->selector_rank);
+        df_cfg.selector_top_k = static_cast<int>(config->selector_top_k);
         df_cfg.rope_theta = config->rope_theta;
         df_cfg.rms_norm_eps = config->rms_norm_eps;
         df_cfg.output_multiplier = config->output_multiplier;
         df_cfg.final_logit_softcapping = config->final_logit_softcapping;
-        df_cfg.is_causal = true;
-        df_cfg.use_gemma_norm = false;
         df_cfg.max_batch = 16;
 
         auto eng = std::make_unique<qwen4_dflash2::DFlash2Engine>();
@@ -6251,16 +6248,8 @@ int32_t perfuse_cuda_submit_speculative_round(
         if (!state->finalized || !state->qwen4) {
             throw std::runtime_error("Qwen4 speculative rounds mode is not enabled and finalized");
         }
-        if (!seqs || num_seqs == 0 ||
-            num_seqs > static_cast<size_t>(INT_MAX) ||
-            num_seqs > static_cast<size_t>(std::max(0, state->qwen4->pool_capacity))) {
-            throw std::runtime_error("submit_speculative_round num_seqs out of range");
-        }
-        // Pre-allocate seq_id list before mutating pending state so OOM cannot wedge pending=true.
-        std::vector<uint64_t> round_seqs;
-        round_seqs.reserve(num_seqs);
-        for (size_t i = 0; i < num_seqs; ++i) {
-            round_seqs.push_back(seqs[i].seq_id);
+        if (!seqs || num_seqs == 0) {
+            throw std::runtime_error("submit_speculative_round requires non-empty seqs");
         }
         const bool any_step_pending = state->slots[0].pending || state->slots[1].pending;
         if (state->qwen4_dflash2 && state->qwen4_dflash2_rounds) {
@@ -6280,7 +6269,10 @@ int32_t perfuse_cuda_submit_speculative_round(
         } else {
             throw std::runtime_error("Qwen4 speculative rounds mode is not enabled and finalized");
         }
-        state->pending_spec_round_seqs = std::move(round_seqs);
+        state->pending_spec_round_seqs.clear();
+        for (size_t i = 0; i < num_seqs; ++i) {
+            state->pending_spec_round_seqs.push_back(seqs[i].seq_id);
+        }
         return 0;
     } catch (const std::exception& e) {
         if (mutated_gpu) {

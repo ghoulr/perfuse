@@ -69,7 +69,8 @@ build/perfuse-server --model "$MODEL" --concurrent 2 --mtp 3 --port 8000
 
 - `--mtp` / `--mtp auto`：自适应动态 MTP。每条序列从 3 个候选起步，根据接受率平滑在 2～7 之间调整（多路 `B ∈ [2, 8]` 自动对齐至批内最小安全宽度以命中 Batch CUDA Graph）；CUDA 12.8+ 在最近 32K 个 token 内自动做 24-token 历史匹配，3.0 bpw 单路零卸载下支持单轮验证最多 **31 个历史候选**；兼容的 6-bit 输出头自动使用 192 块（24,576 token）紧凑草稿子集并由主模型全词表无损验收。
 - `--mtp N`（`1`～`7`）：固定每轮草稿数为 `N`（需满足 `--max-batched-tokens > N`）。
-- 省略 `--mtp` 或传入 `--mtp 0` 即关闭 MTP 投机解码；携带结构化输出约束（`response_format` / 强制 `tool_choice`）或预算不足时自动走普通解码。CLI 不接受 `--mtp`。
+- `--draft-model DIR`（DFlash2 块扩散投机）：指向包含 `DFlash2DraftModel` 权重的本地目录（如 `incoai/Qwen4-35B-A3B-DFlash2`）时自动识别并替代原生 `--mtp`（不加载目标 `mtp.*` 权重与 MTP KV，显存占用与原生 MTP 相当），单步并行生成 7 个候选并经 16-sparse Sun et al. 2024 无损 Block Verification 验收，同时保留单路 31-token wide-suffix 混合加速、双阶段 CUDA Graph、多路并发、Vision 与 Prefix Cache 支持（不可与 `--mtp` 同时传入）。
+- 省略 `--mtp` / `--draft-model` 或传入 `--mtp 0` 即关闭投机解码；携带结构化输出约束（`response_format` / 强制 `tool_choice`）或预算不足时自动走普通解码。CLI 不接受 `--mtp` 或 DFlash2 `--draft-model`。
 
 ### 生成参数
 

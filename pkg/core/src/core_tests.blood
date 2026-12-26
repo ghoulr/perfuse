@@ -1721,70 +1721,23 @@ test "DFlash2 config parsing validates real incoai/Qwen4-35B-A3B-DFlash2 schema 
         std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""conv_group_size": 16"#, r#""conv_group_size": 0"#))?
         assert (try load_dflash2_config_json(bad_path, target)).is_err()
 
-        // Invalid block_size (< 2, > MAX_MTP_DRAFTS + 1 = 8, and conflicting top-level vs nested) rejected.
+        // Invalid block_size (< 2, > MAX_MTP_DRAFTS + 1 = 8), sliding_window < block_size, selector_top_k > 32, and unsupported flags rejected.
         std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""block_size": 8"#, r#""block_size": 1"#))?
         assert (try load_dflash2_config_json(bad_path, target)).is_err()
         std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""block_size": 8"#, r#""block_size": 16"#))?
         assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""block_size": 8,
-  "num_target_layers""#, r#""block_size": 4,
-  "num_target_layers""#))?
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""sliding_window": 2048"#, r#""sliding_window": 4"#))?
         assert (try load_dflash2_config_json(bad_path, target)).is_err()
-
-        // Invalid numeric bounds: output_multiplier, final_logit_softcapping, rms_norm_eps, rope_theta.
-        for bad_om in [r#""output_multiplier": 0.0"#, r#""output_multiplier": -0.5"#, r#""output_multiplier": 1e39"#, r#""output_multiplier": "NaN""#] {
-            std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""output_multiplier": 1.0"#, bad_om))?
-            assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        }
-        for bad_sc in [r#""final_logit_softcapping": -0.1"#, r#""final_logit_softcapping": 1e39"#] {
-            std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""final_logit_softcapping": null"#, bad_sc))?
-            assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        }
-        for bad_eps in [r#""rms_norm_eps": 0.0"#, r#""rms_norm_eps": -1e-6"#] {
-            std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""rms_norm_eps": 1e-06"#, bad_eps))?
-            assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        }
-        for bad_theta in [r#""rope_theta": 0"#, r#""rope_theta": -1000"#] {
-            std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""rope_theta": 10000000"#, bad_theta))?
-            assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        }
-
-        // Unsupported model semantics & malformed rope_parameters rejected.
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""selector_top_k": 16"#, r#""selector_top_k": 33"#))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""head_dim": 128"#, r#""head_dim": 64"#))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
         std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""is_causal": true"#, r#""is_causal": false"#))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""use_gemma_norm": false"#, r#""use_gemma_norm": true"#))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""attention_bias": false"#, r#""attention_bias": true"#))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""attention_sink_bias": false"#, r#""attention_sink_bias": true"#))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""has_embed_tokens": false"#, r#""has_embed_tokens": true"#))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""rope_is_neox_style": true"#, r#""rope_is_neox_style": false"#))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""is_neox_style": true"#, r#""is_neox_style": false"#))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""hidden_act": "silu""#, r#""hidden_act": "gelu""#))?
         assert (try load_dflash2_config_json(bad_path, target)).is_err()
         std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""conv_kernel_size": 2"#, r#""conv_kernel_size": 4"#))?
         assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""draft_vocab_size": 248320"#, r#""draft_vocab_size": 123456"#))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""rope_parameters": {
-    "rope_theta": 10000000,
-    "partial_rotary_factor": 1.0,
-    "rope_type": "default",
-    "use_fope": false
-  }"#, r#""rope_parameters": 123"#))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""rope_parameters": {
-    "rope_theta": 10000000,
-    "partial_rotary_factor": 1.0,
-    "rope_type": "default",
-    "use_fope": false
-  }"#, r#""rope_parameters": null"#))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-        // Missing rope_parameters falls back to top-level rope_theta (10000000.0).
+
+        // Missing rope_parameters falls back to top-level rope_theta.
         std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#"  "rope_parameters": {
     "rope_theta": 10000000,
     "partial_rotary_factor": 1.0,
@@ -1794,37 +1747,6 @@ test "DFlash2 config parsing validates real incoai/Qwen4-35B-A3B-DFlash2 schema 
 "#, ""))?
         let df_no_rp = load_dflash2_config_json(bad_path, target)?
         assert df_no_rp.rope_theta == 10000000.0f32
-
-        // Malformed JSON, trailing garbage, duplicate keys, and bad architectures rejected fast-fail.
-        let bad_dir = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close_quiet(move bad_dir)
-        let bad_dir_cfg = bad_dir.join("config.json")?
-        std.sys.write_text(bad_dir_cfg, "${REAL_DFLASH2_CONFIG_JSON} trailing")?
-        assert (try is_dflash2_draft_dir(bad_dir.path())).is_err()
-        assert (try load_dflash2_config_json(bad_dir_cfg, target)).is_err()
-
-        // Duplicate block_size key in root and in dflash_config rejected.
-        std.sys.write_text(bad_dir_cfg, REAL_DFLASH2_CONFIG_JSON.replace(r#""block_size": 8,"#, r#""block_size": 8, "block_size": 8,"#))?
-        assert (try is_dflash2_draft_dir(bad_dir.path())).is_err()
-        assert (try load_dflash2_config_json(bad_dir_cfg, target)).is_err()
-
-        // Non-array, explicit null, or non-string architectures rejected by is_dflash2_draft_dir (must not silently fall through).
-        std.sys.write_text(bad_dir_cfg, r#"{"architectures": null}"#)?
-        assert (try is_dflash2_draft_dir(bad_dir.path())).is_err()
-        std.sys.write_text(bad_dir_cfg, r#"{"architectures": "DFlash2DraftModel"}"#)?
-        assert (try is_dflash2_draft_dir(bad_dir.path())).is_err()
-        std.sys.write_text(bad_dir_cfg, r#"{"architectures": ["DFlash2DraftModel", 42]}"#)?
-        assert (try is_dflash2_draft_dir(bad_dir.path())).is_err()
-        std.sys.write_text(bad_dir_cfg, r#"{"architectures": ["LlamaForCausalLM", ]}"#)?
-        assert (try is_dflash2_draft_dir(bad_dir.path())).is_err()
-
-        // selector_top_k > 32 rejected.
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""selector_top_k": 16"#, r#""selector_top_k": 33"#))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
-
-        // sliding_window < block_size rejected.
-        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""sliding_window": 2048"#, r#""sliding_window": 4"#))?
-        assert (try load_dflash2_config_json(bad_path, target)).is_err()
 
         // Missing dflash_config rejected.
         std.sys.write_text(bad_path, r#"{

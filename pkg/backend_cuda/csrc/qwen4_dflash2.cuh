@@ -93,18 +93,10 @@ inline uint16_t host_f32_to_bf16_bits(float f) {
     uint32_t u = 0;
     std::memcpy(&u, &f, sizeof(u));
     if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
-        // Preserve NaN as quiet NaN in BF16.
         return static_cast<uint16_t>((u >> 16) | 0x0040u);
     }
     uint32_t rounding_bias = 0x00007FFFu + ((u >> 16) & 1u);
     return static_cast<uint16_t>((u + rounding_bias) >> 16);
-}
-
-inline float host_bf16_bits_to_f32(uint16_t b) {
-    uint32_t u = static_cast<uint32_t>(b) << 16;
-    float f = 0.0f;
-    std::memcpy(&f, &u, sizeof(f));
-    return f;
 }
 
 inline float host_f16_bits_to_f32(uint16_t h) {
@@ -154,8 +146,6 @@ struct DFlash2Config {
     float rms_norm_eps = 1e-6f;
     float output_multiplier = 1.0f;
     float final_logit_softcapping = 0.0f; // Disabled when <= 0
-    bool is_causal = true;
-    bool use_gemma_norm = false;
     int max_batch = 16;
 
     int q_dim() const { return num_attention_heads * head_dim; }
@@ -175,14 +165,11 @@ struct DFlash2Config {
             (num_attention_heads % num_key_value_heads) != 0) {
             throw std::runtime_error("DFlash2Config: invalid GQA head counts");
         }
-        if (head_dim <= 0 || (head_dim & 1) != 0 || head_dim > 256) {
-            throw std::runtime_error("DFlash2Config: head_dim must be even and <= 256");
+        if (head_dim != 128) {
+            throw std::runtime_error("DFlash2Config: head_dim must be 128");
         }
-        if (sliding_window <= 0 || sliding_window < block_size) {
-            throw std::runtime_error("DFlash2Config: sliding_window must be >= block_size");
-        }
-        if (block_size < 2) {
-            throw std::runtime_error("DFlash2Config: block_size must be >= 2");
+        if (block_size < 2 || sliding_window < block_size) {
+            throw std::runtime_error("DFlash2Config: require block_size >= 2 and sliding_window >= block_size");
         }
         if (mask_token_id < 0 || mask_token_id >= vocab_size) {
             throw std::runtime_error("DFlash2Config: mask_token_id out of vocab_size range");
@@ -199,30 +186,8 @@ struct DFlash2Config {
         if (selector_rank <= 0 || selector_top_k <= 0 || selector_top_k > 32 || selector_top_k > vocab_size) {
             throw std::runtime_error("DFlash2Config: invalid selector_rank or selector_top_k");
         }
-        if (rope_theta <= 0.0f || rms_norm_eps <= 0.0f) {
-            throw std::runtime_error("DFlash2Config: rope_theta and rms_norm_eps must be positive");
-        }
-        if (max_batch <= 0) {
-            throw std::runtime_error("DFlash2Config: max_batch must be positive");
-        }
-        const int64_t q64 = static_cast<int64_t>(num_attention_heads) * static_cast<int64_t>(head_dim);
-        const int64_t kv64 = static_cast<int64_t>(num_key_value_heads) * static_cast<int64_t>(head_dim);
-        if (q64 <= 0 || kv64 <= 0 || q64 > INT_MAX || kv64 > INT_MAX ||
-            kv64 > INT_MAX / 2 || q64 + 2 * kv64 > INT_MAX) {
-            throw std::runtime_error("DFlash2Config: attention QKV dimensions overflow int32");
-        }
-        if (intermediate_size > INT_MAX / 2) {
-            throw std::runtime_error("DFlash2Config: 2 * intermediate_size overflows int32");
-        }
-        if (static_cast<int64_t>(num_context_features) * static_cast<int64_t>(hidden_size) > INT_MAX) {
-            throw std::runtime_error("DFlash2Config: num_context_features * hidden_size overflows int32");
-        }
-        const int64_t num_groups64 = static_cast<int64_t>(hidden_size) / static_cast<int64_t>(conv_group_size);
-        if (2 * static_cast<int64_t>(conv_kernel_size) * num_groups64 > INT_MAX) {
-            throw std::runtime_error("DFlash2Config: conv_proj_out overflows int32");
-        }
-        if (static_cast<int64_t>(max_batch) * static_cast<int64_t>(block_size) > INT_MAX) {
-            throw std::runtime_error("DFlash2Config: max_batch * block_size overflows int32");
+        if (rope_theta <= 0.0f || rms_norm_eps <= 0.0f || max_batch <= 0) {
+            throw std::runtime_error("DFlash2Config: rope_theta, rms_norm_eps, and max_batch must be positive");
         }
     }
 };
@@ -319,8 +284,7 @@ __global__ void rmsnorm_kernel(
     const __nv_bfloat16* __restrict__ w,
     __nv_bfloat16* y,
     int H,
-    float eps,
-    bool gemma_norm
+    float eps
 ) {
     const int t = blockIdx.x;
     const __nv_bfloat16* x_row = x + static_cast<size_t>(t) * H;
@@ -333,10 +297,7 @@ __global__ void rmsnorm_kernel(
     float total_sq = block_reduce_sum(sq);
     float rstd = rsqrtf(total_sq / static_cast<float>(H) + eps);
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
-        float v = __bfloat162float(x_row[i]);
-        float wi = __bfloat162float(w[i]);
-        if (gemma_norm) wi += 1.0f;
-        y_row[i] = __float2bfloat16(v * rstd * wi);
+        y_row[i] = __float2bfloat16(__bfloat162float(x_row[i]) * rstd * __bfloat162float(w[i]));
     }
 }
 
@@ -394,8 +355,7 @@ __global__ void conv_finish_add_rmsnorm_kernel(
     int taps,
     int num_groups,
     int group_size,
-    float eps,
-    bool gemma_norm
+    float eps
 ) {
     extern __shared__ float sh_s[];
     const int t = blockIdx.x;
@@ -429,9 +389,38 @@ __global__ void conv_finish_add_rmsnorm_kernel(
     float rstd = rsqrtf(total_sq / static_cast<float>(H) + eps);
 
     for (int col = threadIdx.x; col < H; col += blockDim.x) {
-        float wi = __bfloat162float(norm_w[col]);
-        if (gemma_norm) wi += 1.0f;
-        y_row[col] = __float2bfloat16(sh_s[col] * rstd * wi);
+        y_row[col] = __float2bfloat16(sh_s[col] * rstd * __bfloat162float(norm_w[col]));
+    }
+}
+
+// Warp-level per-head RMSNorm + full NeoX RoPE (D=128).
+__device__ __forceinline__ void norm_rope_head_bf16(
+    const __nv_bfloat16* __restrict__ src,
+    const __nv_bfloat16* __restrict__ norm_w,
+    const double* __restrict__ inv_freq,
+    __nv_bfloat16* __restrict__ dst,
+    int head_dim,
+    int pos,
+    float eps
+) {
+    const int lane = threadIdx.x;
+    const int half = head_dim >> 1;
+    float sq = 0.0f;
+    for (int i = lane; i < half; i += 32) {
+        float a = __bfloat162float(src[i]);
+        float b_v = __bfloat162float(src[i + half]);
+        sq += a * a + b_v * b_v;
+    }
+    float rstd = rsqrtf(warp_reduce_sum(sq) / static_cast<float>(head_dim) + eps);
+    for (int i = lane; i < half; i += 32) {
+        float a = __bfloat162float(__float2bfloat16(__bfloat162float(src[i]) * rstd * __bfloat162float(norm_w[i])));
+        float b_v = __bfloat162float(__float2bfloat16(__bfloat162float(src[i + half]) * rstd * __bfloat162float(norm_w[i + half])));
+        double s_d = 0.0, c_d = 0.0;
+        sincos(static_cast<double>(pos) * inv_freq[i], &s_d, &c_d);
+        float cf = static_cast<float>(c_d);
+        float sf = static_cast<float>(s_d);
+        dst[i] = __float2bfloat16(a * cf - b_v * sf);
+        dst[i + half] = __float2bfloat16(b_v * cf + a * sf);
     }
 }
 
@@ -450,71 +439,29 @@ __global__ void qkv_norm_rope_block_kernel(
     int num_kv_heads,
     int head_dim,
     int block_size,
-    float eps,
-    bool gemma_norm
+    float eps
 ) {
     const int h = blockIdx.x;
     const int t = blockIdx.y;
-    const int lane = threadIdx.x;
-    const int half = head_dim >> 1;
     const int q_dim = num_heads * head_dim;
     const int kv_dim = num_kv_heads * head_dim;
-    const int qkv_stride = q_dim + 2 * kv_dim;
-    const int b = t / block_size;
-    const int j = t % block_size;
-    const int anchor = d_anchor_positions[b];
-    const int64_t pos = static_cast<int64_t>(anchor >= 0 ? anchor : 0) + static_cast<int64_t>(j);
-    const __nv_bfloat16* row = qkv + static_cast<size_t>(t) * qkv_stride;
+    const int pos = d_anchor_positions[t / block_size] + (t % block_size);
+    const __nv_bfloat16* row = qkv + static_cast<size_t>(t) * (q_dim + 2 * kv_dim);
 
     if (h < num_heads) {
-        const __nv_bfloat16* src = row + h * head_dim;
-        __nv_bfloat16* dst = q_out + (static_cast<size_t>(t) * num_heads + h) * head_dim;
-        float sq = 0.0f;
-        for (int i = lane; i < half; i += 32) {
-            float a = __bfloat162float(src[i]);
-            float b_v = __bfloat162float(src[i + half]);
-            sq += a * a + b_v * b_v;
-        }
-        float rstd = rsqrtf(warp_reduce_sum(sq) / static_cast<float>(head_dim) + eps);
-        for (int i = lane; i < half; i += 32) {
-            float w0 = __bfloat162float(q_norm_w[i]) + (gemma_norm ? 1.0f : 0.0f);
-            float w1 = __bfloat162float(q_norm_w[i + half]) + (gemma_norm ? 1.0f : 0.0f);
-            float a = __bfloat162float(__float2bfloat16(__bfloat162float(src[i]) * rstd * w0));
-            float b_v = __bfloat162float(__float2bfloat16(__bfloat162float(src[i + half]) * rstd * w1));
-            double s_d = 0.0, c_d = 0.0;
-            sincos(static_cast<double>(pos) * inv_freq[i], &s_d, &c_d);
-            float cf = static_cast<float>(c_d);
-            float sf = static_cast<float>(s_d);
-            dst[i] = __float2bfloat16(a * cf - b_v * sf);
-            dst[i + half] = __float2bfloat16(b_v * cf + a * sf);
-        }
+        norm_rope_head_bf16(
+            row + h * head_dim, q_norm_w, inv_freq,
+            q_out + (static_cast<size_t>(t) * num_heads + h) * head_dim,
+            head_dim, pos, eps);
     } else {
         const int kvh = h - num_heads;
         const __nv_bfloat16* k_src = row + q_dim + kvh * head_dim;
         const __nv_bfloat16* v_src = row + q_dim + kv_dim + kvh * head_dim;
-        __nv_bfloat16* k_dst = k_out + (static_cast<size_t>(t) * num_kv_heads + kvh) * head_dim;
-        __nv_bfloat16* v_dst = v_out + (static_cast<size_t>(t) * num_kv_heads + kvh) * head_dim;
-
-        float sq = 0.0f;
-        for (int i = lane; i < half; i += 32) {
-            float a = __bfloat162float(k_src[i]);
-            float b_v = __bfloat162float(k_src[i + half]);
-            sq += a * a + b_v * b_v;
-        }
-        float rstd = rsqrtf(warp_reduce_sum(sq) / static_cast<float>(head_dim) + eps);
-        for (int i = lane; i < half; i += 32) {
-            float w0 = __bfloat162float(k_norm_w[i]) + (gemma_norm ? 1.0f : 0.0f);
-            float w1 = __bfloat162float(k_norm_w[i + half]) + (gemma_norm ? 1.0f : 0.0f);
-            float a = __bfloat162float(__float2bfloat16(__bfloat162float(k_src[i]) * rstd * w0));
-            float b_v = __bfloat162float(__float2bfloat16(__bfloat162float(k_src[i + half]) * rstd * w1));
-            double s_d = 0.0, c_d = 0.0;
-            sincos(static_cast<double>(pos) * inv_freq[i], &s_d, &c_d);
-            float cf = static_cast<float>(c_d);
-            float sf = static_cast<float>(s_d);
-            k_dst[i] = __float2bfloat16(a * cf - b_v * sf);
-            k_dst[i + half] = __float2bfloat16(b_v * cf + a * sf);
+        const size_t dst_off = (static_cast<size_t>(t) * num_kv_heads + kvh) * head_dim;
+        norm_rope_head_bf16(k_src, k_norm_w, inv_freq, k_out + dst_off, head_dim, pos, eps);
+        __nv_bfloat16* v_dst = v_out + dst_off;
+        for (int i = threadIdx.x; i < head_dim; i += 32) {
             v_dst[i] = v_src[i];
-            v_dst[i + half] = v_src[i + half];
         }
     }
 }
@@ -532,12 +479,10 @@ __global__ void swa_causal_attn_d128_kernel(
     const int32_t* __restrict__ d_ring_valid_start,
     const int32_t* __restrict__ d_ring_valid_end,
     __nv_bfloat16* __restrict__ O,
-    int pool_capacity,
     int num_heads,
     int num_kv_heads,
     int block_size,
-    int sliding_window,
-    bool is_causal
+    int sliding_window
 ) {
     constexpr int D = 128;
     constexpr int NUM_WARPS = 8;
@@ -547,33 +492,27 @@ __global__ void swa_causal_attn_d128_kernel(
     const int lane = threadIdx.x & 31;
     const int b = t / block_size;
     const int j = t % block_size;
-    const int gqa = num_heads / num_kv_heads;
-    const int kv_h = q_h / gqa;
+    const int kv_h = q_h / (num_heads / num_kv_heads);
     const float scale = rsqrtf(static_cast<float>(D));
 
     const int slot = d_seq_slots[b];
     const int anchor_pos = d_anchor_positions[b];
-    const int64_t q_pos = static_cast<int64_t>(anchor_pos) + static_cast<int64_t>(j);
+    const int q_pos = anchor_pos + j;
 
     int ctx_start = 0;
     int ctx_end = 0;
-    if (slot >= 0 && slot < pool_capacity && anchor_pos >= 0 &&
-        K_ring && V_ring && d_ring_valid_start && d_ring_valid_end) {
-        int v_start = d_ring_valid_start[slot];
-        int v_end = d_ring_valid_end[slot];
-        if (v_start < 0) v_start = 0;
+    if (slot >= 0 && K_ring) {
+        const int v_start = d_ring_valid_start[slot];
+        const int v_end = d_ring_valid_end[slot];
         if (v_end == anchor_pos && v_end > v_start) {
-            int64_t win_lo64 = (q_pos >= static_cast<int64_t>(sliding_window - 1))
-                ? (q_pos - static_cast<int64_t>(sliding_window - 1)) : 0;
-            int win_lo = (win_lo64 > static_cast<int64_t>(anchor_pos)) ? anchor_pos : static_cast<int>(win_lo64);
+            const int win_lo = (q_pos >= sliding_window - 1) ? (q_pos - (sliding_window - 1)) : 0;
             ctx_start = (v_start > win_lo) ? v_start : win_lo;
             ctx_end = anchor_pos;
             if (ctx_start > ctx_end) ctx_start = ctx_end;
         }
     }
     const int ctx_len = ctx_end - ctx_start;
-    const int local_len = is_causal ? (j + 1) : block_size;
-    const int total_kv = ctx_len + local_len;
+    const int total_kv = ctx_len + (j + 1);
 
     const __nv_bfloat16* q_ptr = Q + (static_cast<size_t>(t) * num_heads + q_h) * D + lane * 4;
     uint2 q_pack = *reinterpret_cast<const uint2*>(q_ptr);
@@ -589,8 +528,7 @@ __global__ void swa_causal_attn_d128_kernel(
     float l_w = 0.0f;
     float o_w[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    const size_t ring_slot_base = (slot >= 0 && slot < pool_capacity)
-        ? (static_cast<size_t>(slot) * sliding_window) : 0;
+    const size_t ring_slot_base = (slot >= 0) ? (static_cast<size_t>(slot) * sliding_window) : 0;
     const size_t local_b_base = static_cast<size_t>(b) * block_size;
     const bool pow2_w = (sliding_window & (sliding_window - 1)) == 0;
     const int w_mask = sliding_window - 1;
@@ -685,169 +623,6 @@ __global__ void swa_causal_attn_d128_kernel(
     }
 }
 
-// General head_dim <= 256 fallback causal sliding-window GQA attention kernel.
-__global__ void swa_causal_attn_generic_kernel(
-    const __nv_bfloat16* __restrict__ Q,
-    const __nv_bfloat16* __restrict__ K_local,
-    const __nv_bfloat16* __restrict__ V_local,
-    const __nv_bfloat16* __restrict__ K_ring,
-    const __nv_bfloat16* __restrict__ V_ring,
-    const int32_t* __restrict__ d_seq_slots,
-    const int32_t* __restrict__ d_anchor_positions,
-    const int32_t* __restrict__ d_ring_valid_start,
-    const int32_t* __restrict__ d_ring_valid_end,
-    __nv_bfloat16* __restrict__ O,
-    int pool_capacity,
-    int num_heads,
-    int num_kv_heads,
-    int head_dim,
-    int block_size,
-    int sliding_window,
-    bool is_causal
-) {
-    constexpr int MAX_E = 8; // Supports head_dim <= 256
-    const int q_h = blockIdx.x;
-    const int t = blockIdx.y;
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int b = t / block_size;
-    const int j = t % block_size;
-    const int gqa = num_heads / num_kv_heads;
-    const int kv_h = q_h / gqa;
-    const float scale = rsqrtf(static_cast<float>(head_dim));
-
-    const int slot = d_seq_slots[b];
-    const int anchor_pos = d_anchor_positions[b];
-    const int64_t q_pos = static_cast<int64_t>(anchor_pos) + static_cast<int64_t>(j);
-
-    int ctx_start = 0;
-    int ctx_end = 0;
-    if (slot >= 0 && slot < pool_capacity && anchor_pos >= 0 &&
-        K_ring && V_ring && d_ring_valid_start && d_ring_valid_end) {
-        int v_start = d_ring_valid_start[slot];
-        int v_end = d_ring_valid_end[slot];
-        if (v_start < 0) v_start = 0;
-        if (v_end == anchor_pos && v_end > v_start) {
-            int64_t win_lo64 = (q_pos >= static_cast<int64_t>(sliding_window - 1))
-                ? (q_pos - static_cast<int64_t>(sliding_window - 1)) : 0;
-            int win_lo = (win_lo64 > static_cast<int64_t>(anchor_pos)) ? anchor_pos : static_cast<int>(win_lo64);
-            ctx_start = (v_start > win_lo) ? v_start : win_lo;
-            ctx_end = anchor_pos;
-            if (ctx_start > ctx_end) ctx_start = ctx_end;
-        }
-    }
-    const int ctx_len = ctx_end - ctx_start;
-    const int local_len = is_causal ? (j + 1) : block_size;
-    const int total_kv = ctx_len + local_len;
-
-    const __nv_bfloat16* q_base = Q + (static_cast<size_t>(t) * num_heads + q_h) * head_dim;
-    float q_reg[MAX_E];
-    #pragma unroll
-    for (int e = 0; e < MAX_E; ++e) {
-        int d = lane + e * 32;
-        q_reg[e] = (d < head_dim) ? __bfloat162float(q_base[d]) : 0.0f;
-    }
-
-    float m_w = -INFINITY;
-    float l_w = 0.0f;
-    float o_w[MAX_E] = {};
-
-    const size_t ring_slot_base = (slot >= 0 && slot < pool_capacity)
-        ? (static_cast<size_t>(slot) * sliding_window) : 0;
-    const size_t local_b_base = static_cast<size_t>(b) * block_size;
-
-    for (int idx = warp; idx < total_kv; idx += 4) {
-        const __nv_bfloat16* k_ptr = nullptr;
-        const __nv_bfloat16* v_ptr = nullptr;
-        if (idx < ctx_len) {
-            int p = ctx_start + idx;
-            int ring_pos = p % sliding_window;
-            size_t off = ((ring_slot_base + static_cast<size_t>(ring_pos)) * num_kv_heads + kv_h) * head_dim;
-            k_ptr = K_ring + off;
-            v_ptr = V_ring + off;
-        } else {
-            int s = idx - ctx_len;
-            size_t off = ((local_b_base + static_cast<size_t>(s)) * num_kv_heads + kv_h) * head_dim;
-            k_ptr = K_local + off;
-            v_ptr = V_local + off;
-        }
-
-        float dot = 0.0f;
-        #pragma unroll
-        for (int e = 0; e < MAX_E; ++e) {
-            int d = lane + e * 32;
-            if (d < head_dim) dot += q_reg[e] * __bfloat162float(k_ptr[d]);
-        }
-        float score = warp_reduce_sum(dot) * scale;
-        if (score > m_w) {
-            float alpha = (l_w == 0.0f) ? 0.0f : expf(m_w - score);
-            l_w = l_w * alpha + 1.0f;
-            #pragma unroll
-            for (int e = 0; e < MAX_E; ++e) {
-                int d = lane + e * 32;
-                if (d < head_dim) {
-                    o_w[e] = o_w[e] * alpha + __bfloat162float(v_ptr[d]);
-                }
-            }
-            m_w = score;
-        } else if (score > -INFINITY) {
-            float p_val = expf(score - m_w);
-            l_w += p_val;
-            #pragma unroll
-            for (int e = 0; e < MAX_E; ++e) {
-                int d = lane + e * 32;
-                if (d < head_dim) {
-                    o_w[e] += p_val * __bfloat162float(v_ptr[d]);
-                }
-            }
-        }
-    }
-
-    __shared__ float sh_m[4];
-    __shared__ float sh_l[4];
-    __shared__ float sh_o[4][256];
-
-    if (lane == 0) {
-        sh_m[warp] = m_w;
-        sh_l[warp] = l_w;
-    }
-    #pragma unroll
-    for (int e = 0; e < MAX_E; ++e) {
-        int d = lane + e * 32;
-        if (d < head_dim) sh_o[warp][d] = o_w[e];
-    }
-    __syncthreads();
-
-    if (warp == 0) {
-        float m_all = -INFINITY;
-        #pragma unroll
-        for (int w = 0; w < 4; ++w) {
-            if (sh_l[w] > 0.0f) m_all = fmaxf(m_all, sh_m[w]);
-        }
-        float l_all = 0.0f;
-        float o_all[MAX_E] = {};
-        #pragma unroll
-        for (int w = 0; w < 4; ++w) {
-            if (sh_l[w] > 0.0f) {
-                float sw = expf(sh_m[w] - m_all);
-                l_all += sh_l[w] * sw;
-                #pragma unroll
-                for (int e = 0; e < MAX_E; ++e) {
-                    int d = lane + e * 32;
-                    if (d < head_dim) o_all[e] += sh_o[w][d] * sw;
-                }
-            }
-        }
-        float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
-        __nv_bfloat16* o_ptr = O + (static_cast<size_t>(t) * num_heads + q_h) * head_dim;
-        #pragma unroll
-        for (int e = 0; e < MAX_E; ++e) {
-            int d = lane + e * 32;
-            if (d < head_dim) o_ptr[d] = __float2bfloat16(o_all[e] * inv_l);
-        }
-    }
-}
-
 __global__ void silu_mul_kernel(
     const __nv_bfloat16* __restrict__ gate_up,
     __nv_bfloat16* __restrict__ out,
@@ -879,45 +654,24 @@ __global__ void ctx_kv_write_run_kernel(
     int num_kv_heads,
     int head_dim,
     int sliding_window,
-    float eps,
-    bool gemma_norm
+    float eps
 ) {
     const int kvh = blockIdx.x;
     const int t = blockIdx.y;
-    const int lane = threadIdx.x;
-    const int half = head_dim >> 1;
     const int kv_dim = num_kv_heads * head_dim;
     const int pos = start_pos + t;
-    const int ring_pos = pos % sliding_window;
+    const int ring_pos = ((sliding_window & (sliding_window - 1)) == 0)
+        ? (pos & (sliding_window - 1)) : (pos % sliding_window);
 
     const __nv_bfloat16* row = kv_proj_out + static_cast<size_t>(t) * (2 * kv_dim);
     const __nv_bfloat16* k_src = row + kvh * head_dim;
     const __nv_bfloat16* v_src = row + kv_dim + kvh * head_dim;
+    const size_t dst_off = ((static_cast<size_t>(slot) * sliding_window + ring_pos) * num_kv_heads + kvh) * head_dim;
 
-    size_t dst_off = ((static_cast<size_t>(slot) * sliding_window + ring_pos) * num_kv_heads + kvh) * head_dim;
-    __nv_bfloat16* k_dst = k_ring + dst_off;
+    norm_rope_head_bf16(k_src, k_norm_w, inv_freq, k_ring + dst_off, head_dim, pos, eps);
     __nv_bfloat16* v_dst = v_ring + dst_off;
-
-    float sq = 0.0f;
-    for (int i = lane; i < half; i += 32) {
-        float a = __bfloat162float(k_src[i]);
-        float b_v = __bfloat162float(k_src[i + half]);
-        sq += a * a + b_v * b_v;
-    }
-    float rstd = rsqrtf(warp_reduce_sum(sq) / static_cast<float>(head_dim) + eps);
-    for (int i = lane; i < half; i += 32) {
-        float w0 = __bfloat162float(k_norm_w[i]) + (gemma_norm ? 1.0f : 0.0f);
-        float w1 = __bfloat162float(k_norm_w[i + half]) + (gemma_norm ? 1.0f : 0.0f);
-        float a = __bfloat162float(__float2bfloat16(__bfloat162float(k_src[i]) * rstd * w0));
-        float b_v = __bfloat162float(__float2bfloat16(__bfloat162float(k_src[i + half]) * rstd * w1));
-        double s_d = 0.0, c_d = 0.0;
-        sincos(static_cast<double>(pos) * inv_freq[i], &s_d, &c_d);
-        float cf = static_cast<float>(c_d);
-        float sf = static_cast<float>(s_d);
-        k_dst[i] = __float2bfloat16(a * cf - b_v * sf);
-        k_dst[i + half] = __float2bfloat16(b_v * cf + a * sf);
+    for (int i = threadIdx.x; i < head_dim; i += 32) {
         v_dst[i] = v_src[i];
-        v_dst[i + half] = v_src[i + half];
     }
 }
 
@@ -968,8 +722,7 @@ __global__ void ctx_kv_write_verify_batch_kernel(
     int head_dim,
     int verify_stride,
     int sliding_window,
-    float eps,
-    bool gemma_norm
+    float eps
 ) {
     const int kvh = blockIdx.x;
     const int t = blockIdx.y;
@@ -977,51 +730,24 @@ __global__ void ctx_kv_write_verify_batch_kernel(
     const int j = t % verify_stride;
     const int slot = d_seq_slots[b];
     if (slot < 0 || slot >= pool_capacity) return;
-    const int anchor = d_anchor_positions[b];
-    if (anchor < 0) return;
     uint32_t acc = d_accept_counts[b];
     if (acc > static_cast<uint32_t>(verify_stride)) acc = static_cast<uint32_t>(verify_stride);
-    if (anchor > INT_MAX - static_cast<int>(acc)) return;
     if (static_cast<uint32_t>(j) >= acc) return;
-    if (acc > static_cast<uint32_t>(sliding_window) &&
-        static_cast<uint32_t>(j) < acc - static_cast<uint32_t>(sliding_window)) {
-        return;
-    }
 
-    const int lane = threadIdx.x;
-    const int half = head_dim >> 1;
     const int kv_dim = num_kv_heads * head_dim;
-    const int64_t pos = static_cast<int64_t>(anchor) + static_cast<int64_t>(j);
-    const int ring_pos = static_cast<int>(pos % static_cast<int64_t>(sliding_window));
+    const int pos = d_anchor_positions[b] + j;
+    const int ring_pos = ((sliding_window & (sliding_window - 1)) == 0)
+        ? (pos & (sliding_window - 1)) : (pos % sliding_window);
 
     const __nv_bfloat16* row = kv_proj_out + static_cast<size_t>(t) * (2 * kv_dim);
     const __nv_bfloat16* k_src = row + kvh * head_dim;
     const __nv_bfloat16* v_src = row + kv_dim + kvh * head_dim;
+    const size_t dst_off = ((static_cast<size_t>(slot) * sliding_window + ring_pos) * num_kv_heads + kvh) * head_dim;
 
-    size_t dst_off = ((static_cast<size_t>(slot) * sliding_window + ring_pos) * num_kv_heads + kvh) * head_dim;
-    __nv_bfloat16* k_dst = k_ring + dst_off;
+    norm_rope_head_bf16(k_src, k_norm_w, inv_freq, k_ring + dst_off, head_dim, pos, eps);
     __nv_bfloat16* v_dst = v_ring + dst_off;
-
-    float sq = 0.0f;
-    for (int i = lane; i < half; i += 32) {
-        float a = __bfloat162float(k_src[i]);
-        float b_v = __bfloat162float(k_src[i + half]);
-        sq += a * a + b_v * b_v;
-    }
-    float rstd = rsqrtf(warp_reduce_sum(sq) / static_cast<float>(head_dim) + eps);
-    for (int i = lane; i < half; i += 32) {
-        float w0 = __bfloat162float(k_norm_w[i]) + (gemma_norm ? 1.0f : 0.0f);
-        float w1 = __bfloat162float(k_norm_w[i + half]) + (gemma_norm ? 1.0f : 0.0f);
-        float a = __bfloat162float(__float2bfloat16(__bfloat162float(k_src[i]) * rstd * w0));
-        float b_v = __bfloat162float(__float2bfloat16(__bfloat162float(k_src[i + half]) * rstd * w1));
-        double s_d = 0.0, c_d = 0.0;
-        sincos(static_cast<double>(pos) * inv_freq[i], &s_d, &c_d);
-        float cf = static_cast<float>(c_d);
-        float sf = static_cast<float>(s_d);
-        k_dst[i] = __float2bfloat16(a * cf - b_v * sf);
-        k_dst[i + half] = __float2bfloat16(b_v * cf + a * sf);
+    for (int i = threadIdx.x; i < head_dim; i += 32) {
         v_dst[i] = v_src[i];
-        v_dst[i + half] = v_src[i + half];
     }
 }
 
@@ -1041,15 +767,12 @@ __global__ void update_ring_state_verify_batch_kernel(
     int slot = d_seq_slots[b];
     if (slot < 0 || slot >= pool_capacity) return;
     int anchor = d_anchor_positions[b];
-    if (anchor < 0) return;
     uint32_t acc_u = d_accept_counts[b];
     if (acc_u > static_cast<uint32_t>(verify_stride)) acc_u = static_cast<uint32_t>(verify_stride);
     int acc = static_cast<int>(acc_u);
-    if (anchor > INT_MAX - acc) return;
 
     int old_start = d_ring_valid_start[slot];
     int old_end = d_ring_valid_end[slot];
-    if (old_start < 0) old_start = 0;
     int start = (old_end == anchor) ? old_start : anchor;
     int end = anchor + acc;
     int min_valid = (end > sliding_window) ? (end - sliding_window) : 0;
@@ -1092,8 +815,7 @@ __global__ void gather_block_embeds_kernel(
     __nv_bfloat16* __restrict__ out_embeds,
     int B,
     int block_size,
-    int H,
-    int vocab_size
+    int H
 ) {
     const int row = blockIdx.x;
     const int b = row / block_size;
@@ -1101,12 +823,6 @@ __global__ void gather_block_embeds_kernel(
     if (b >= B) return;
     const uint32_t tok = (j == 0) ? d_anchor_tokens[b] : mask_token_id;
     __nv_bfloat16* dst = out_embeds + static_cast<size_t>(row) * H;
-    if (tok >= static_cast<uint32_t>(vocab_size)) {
-        for (int i = threadIdx.x; i < H; i += blockDim.x) {
-            dst[i] = __float2bfloat16(0.0f);
-        }
-        return;
-    }
     const T* src = embed_table + static_cast<size_t>(tok) * H;
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
         if constexpr (std::is_same_v<T, __nv_bfloat16>) {
@@ -1220,8 +936,7 @@ __global__ void topk_stage1_kernel(
     }
 }
 
-// Stage 2: Merge num_chunks * K candidates per row into final descending Top-K with unary transform.
-// Fast register path when num_chunks * K <= 4096 (covers V up to 1,048,576 at K=16), with exact global fallback.
+// Stage 2: Merge num_chunks * K <= 4096 candidates per row into final descending Top-K with unary transform.
 __global__ void topk_stage2_kernel(
     const float* __restrict__ stage1_vals,
     const uint32_t* __restrict__ stage1_ids,
@@ -1243,95 +958,55 @@ __global__ void topk_stage2_kernel(
 
     __shared__ float sh_val[8];
     __shared__ uint32_t sh_id[8];
-    __shared__ uint32_t sh_picked[32];
+    __shared__ uint32_t sh_picked;
 
-    if (total_cands <= TOPK_CHUNK_ELEMS) {
-        float rv[TOPK_ELEMS_PER_THREAD];
-        uint32_t ri[TOPK_ELEMS_PER_THREAD];
+    float rv[TOPK_ELEMS_PER_THREAD];
+    uint32_t ri[TOPK_ELEMS_PER_THREAD];
+    #pragma unroll
+    for (int e = 0; e < TOPK_ELEMS_PER_THREAD; ++e) {
+        int idx = tid + e * TOPK_STAGE1_THREADS;
+        if (idx < total_cands) {
+            rv[e] = in_v[idx];
+            ri[e] = in_i[idx];
+        } else {
+            rv[e] = -INFINITY;
+            ri[e] = 0xFFFFFFFFu;
+        }
+    }
+    for (int t = 0; t < K; ++t) {
+        float bv = -INFINITY;
+        uint32_t bi = 0xFFFFFFFFu;
+        int best_e = -1;
         #pragma unroll
         for (int e = 0; e < TOPK_ELEMS_PER_THREAD; ++e) {
-            int idx = tid + e * TOPK_STAGE1_THREADS;
-            if (idx < total_cands) {
-                rv[e] = in_v[idx];
-                ri[e] = in_i[idx];
-            } else {
-                rv[e] = -INFINITY;
-                ri[e] = 0xFFFFFFFFu;
+            if (ri[e] != 0xFFFFFFFFu && cand_better(rv[e], ri[e], bv, bi)) {
+                bv = rv[e];
+                bi = ri[e];
+                best_e = e;
             }
         }
-        for (int t = 0; t < K; ++t) {
-            float bv = -INFINITY;
-            uint32_t bi = 0xFFFFFFFFu;
-            int best_e = -1;
-            #pragma unroll
-            for (int e = 0; e < TOPK_ELEMS_PER_THREAD; ++e) {
-                if (ri[e] != 0xFFFFFFFFu && cand_better(rv[e], ri[e], bv, bi)) {
-                    bv = rv[e];
-                    bi = ri[e];
-                    best_e = e;
-                }
-            }
-            warp_reduce_best(bv, bi);
+        warp_reduce_best(bv, bi);
+        if (lane == 0) {
+            sh_val[warp] = bv;
+            sh_id[warp] = bi;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float wv = (lane < 8) ? sh_val[lane] : -INFINITY;
+            uint32_t wi = (lane < 8) ? sh_id[lane] : 0xFFFFFFFFu;
+            warp_reduce_best(wv, wi);
             if (lane == 0) {
-                sh_val[warp] = bv;
-                sh_id[warp] = bi;
-            }
-            __syncthreads();
-            if (warp == 0) {
-                float wv = (lane < 8) ? sh_val[lane] : -INFINITY;
-                uint32_t wi = (lane < 8) ? sh_id[lane] : 0xFFFFFFFFu;
-                warp_reduce_best(wv, wi);
-                if (lane == 0) {
-                    float x = wv * output_multiplier;
-                    if (softcap > 0.0f) x = tanhf(x / softcap) * softcap;
-                    dst_i[t] = wi;
-                    dst_v[t] = x;
-                    sh_picked[0] = wi;
-                }
-            }
-            __syncthreads();
-            if (best_e >= 0 && ri[best_e] == sh_picked[0]) {
-                rv[best_e] = -INFINITY;
-                ri[best_e] = 0xFFFFFFFFu;
+                float x = wv * output_multiplier;
+                if (softcap > 0.0f) x = tanhf(x / softcap) * softcap;
+                dst_i[t] = wi;
+                dst_v[t] = x;
+                sh_picked = wi;
             }
         }
-    } else {
-        for (int t = 0; t < K; ++t) {
-            float bv = -INFINITY;
-            uint32_t bi = 0xFFFFFFFFu;
-            for (int idx = tid; idx < total_cands; idx += TOPK_STAGE1_THREADS) {
-                uint32_t id = in_i[idx];
-                if (id == 0xFFFFFFFFu) continue;
-                bool used = false;
-                for (int p = 0; p < t; ++p) {
-                    if (sh_picked[p] == id) { used = true; break; }
-                }
-                if (used) continue;
-                float v = in_v[idx];
-                if (cand_better(v, id, bv, bi)) {
-                    bv = v;
-                    bi = id;
-                }
-            }
-            warp_reduce_best(bv, bi);
-            if (lane == 0) {
-                sh_val[warp] = bv;
-                sh_id[warp] = bi;
-            }
-            __syncthreads();
-            if (warp == 0) {
-                float wv = (lane < 8) ? sh_val[lane] : -INFINITY;
-                uint32_t wi = (lane < 8) ? sh_id[lane] : 0xFFFFFFFFu;
-                warp_reduce_best(wv, wi);
-                if (lane == 0) {
-                    float x = wv * output_multiplier;
-                    if (softcap > 0.0f) x = tanhf(x / softcap) * softcap;
-                    dst_i[t] = wi;
-                    dst_v[t] = x;
-                    sh_picked[t] = wi;
-                }
-            }
-            __syncthreads();
+        __syncthreads();
+        if (best_e >= 0 && ri[best_e] == sh_picked) {
+            rv[best_e] = -INFINITY;
+            ri[best_e] = 0xFFFFFFFFu;
         }
     }
 }
@@ -1349,8 +1024,7 @@ __global__ void selector_score_lattice_kernel(
     float* __restrict__ d_scores,
     int S,
     int K,
-    int R,
-    int vocab_size
+    int R
 ) {
     constexpr int TILE_R = 64;
     const int e = blockIdx.x;
@@ -1379,7 +1053,6 @@ __global__ void selector_score_lattice_kernel(
 
     // Up to 4 (p, c) pairs per thread when K <= 32 (for K = 16, 1 pair per thread!).
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    const uint32_t vocab_u = static_cast<uint32_t>(vocab_size);
     for (int r0 = 0; r0 < R; r0 += TILE_R) {
         int r_len = (R - r0 < TILE_R) ? (R - r0) : TILE_R;
         if (tid < r_len) {
@@ -1390,19 +1063,12 @@ __global__ void selector_score_lattice_kernel(
         for (int idx = tid; idx < num_p * r_len; idx += blockDim.x) {
             int p = idx / r_len;
             int rl = idx % r_len;
-            uint32_t pid = sh_pred_ids[p];
-            float pv = (pid < vocab_u)
-                ? __bfloat162float(pred_cb[static_cast<size_t>(pid) * R + (r0 + rl)])
-                : 0.0f;
-            sh_pred_h[p][rl] = pv * sh_h[rl];
+            sh_pred_h[p][rl] = __bfloat162float(pred_cb[static_cast<size_t>(sh_pred_ids[p]) * R + (r0 + rl)]) * sh_h[rl];
         }
         for (int idx = tid; idx < K * r_len; idx += blockDim.x) {
             int c = idx / r_len;
             int rl = idx % r_len;
-            uint32_t cid = sh_succ_ids[c];
-            sh_succ[c][rl] = (cid < vocab_u)
-                ? succ_cb[static_cast<size_t>(cid) * R + (r0 + rl)]
-                : __float2bfloat16(0.0f);
+            sh_succ[c][rl] = succ_cb[static_cast<size_t>(sh_succ_ids[c]) * R + (r0 + rl)];
         }
         __syncthreads();
 
@@ -2028,6 +1694,9 @@ struct DFlash2Engine {
         ws_sel_scores.alloc_exact(S_max * K * K * sizeof(float));
 
         const int default_chunks = (cfg.vocab_size + TOPK_CHUNK_ELEMS - 1) / TOPK_CHUNK_ELEMS;
+        if (default_chunks * static_cast<int>(K) > TOPK_CHUNK_ELEMS) {
+            throw std::runtime_error("DFlash2Engine::finalize: vocab_size * selector_top_k exceeds Top-K stage2 limit");
+        }
         ws_topk_max_rows = static_cast<int>(S_max);
         ws_topk_max_chunks = default_chunks;
         ws_topk_vals.alloc_exact(S_max * static_cast<size_t>(default_chunks) * K * sizeof(float));
@@ -2242,9 +1911,87 @@ struct DFlash2Engine {
     // Context KV Materialization (Prefill Ragged + Post-Verify GPU Batch)
     // ========================================================================
 
-    // Prefill / variable-length context KV materialization.
-    // Groups contiguous runs per sequence slot; for runs longer than sliding_window,
-    // projects and writes only the last sliding_window rows to save compute and preserve ring integrity.
+    // Materializes one contiguous sequence run [start_pos, start_pos + count) into ring `slot`.
+    // Runs longer than sliding_window project only the last sliding_window rows.
+    void materialize_ctx_kv_run(
+        cublasLtHandle_t lt,
+        cudaStream_t stream,
+        const __nv_bfloat16* d_aux_hidden, // [count, K * H] BF16
+        int slot,
+        int start_pos,
+        int count
+    ) {
+        if (!finalized) {
+            throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_run called before finalize()");
+        }
+        if (count <= 0 || slot < 0) return;
+        if (slot >= pool_capacity) {
+            throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_run: slot out of range");
+        }
+
+        const int H = cfg.hidden_size;
+        const int K_ctx = cfg.num_context_features;
+        const int Q = cfg.q_dim();
+        const int KV = cfg.kv_dim();
+        const int W = cfg.sliding_window;
+        const int keep = std::min(count, W);
+        const int skip = count - keep;
+        const int kept_first_pos = start_pos + skip;
+        const int end_pos = start_pos + count;
+
+        for (int off = 0; off < keep; off += ctx_chunk_rows) {
+            const int chunk = std::min(ctx_chunk_rows, keep - off);
+            const __nv_bfloat16* aux_ptr =
+                d_aux_hidden + static_cast<size_t>(skip + off) * (static_cast<size_t>(K_ctx) * H);
+
+            gemm_cache.run(lt, stream, ws_cublaslt.ptr, CUBLASLT_WS_BYTES,
+                           chunk, H, K_ctx * H,
+                           aux_ptr, fc_weight.as<__nv_bfloat16>(), ws_ctx_hidden.as<__nv_bfloat16>());
+            rmsnorm_kernel<<<chunk, 256, 0, stream>>>(
+                ws_ctx_hidden.as<__nv_bfloat16>(),
+                hidden_norm.as<__nv_bfloat16>(),
+                ws_ctx_hidden.as<__nv_bfloat16>(),
+                H, cfg.rms_norm_eps
+            );
+            check_cuda(cudaGetLastError(), "dflash2 ctx hidden_norm");
+
+            for (int d = 0; d < cfg.num_hidden_layers; ++d) {
+                const auto& lw = layers[static_cast<size_t>(d)];
+                const __nv_bfloat16* kv_w = lw.qkv_proj.as<__nv_bfloat16>() + static_cast<size_t>(Q) * H;
+                gemm_cache.run(lt, stream, ws_cublaslt.ptr, CUBLASLT_WS_BYTES,
+                               chunk, 2 * KV, H,
+                               ws_ctx_hidden.as<__nv_bfloat16>(), kv_w, ws_ctx_kv.as<__nv_bfloat16>());
+                dim3 grid(cfg.num_key_value_heads, chunk);
+                ctx_kv_write_run_kernel<<<grid, 32, 0, stream>>>(
+                    ws_ctx_kv.as<__nv_bfloat16>(),
+                    lw.k_norm.as<__nv_bfloat16>(),
+                    d_inv_freq.as<double>(),
+                    k_ring[static_cast<size_t>(d)].as<__nv_bfloat16>(),
+                    v_ring[static_cast<size_t>(d)].as<__nv_bfloat16>(),
+                    slot,
+                    kept_first_pos + off,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                    W,
+                    cfg.rms_norm_eps
+                );
+                check_cuda(cudaGetLastError(), "ctx_kv_write_run_kernel");
+            }
+        }
+
+        update_ring_state_run_kernel<<<1, 1, 0, stream>>>(
+            d_ring_valid_start.as<int32_t>(),
+            d_ring_valid_end.as<int32_t>(),
+            slot,
+            start_pos,
+            kept_first_pos,
+            end_pos,
+            W
+        );
+        check_cuda(cudaGetLastError(), "update_ring_state_run_kernel");
+    }
+
+    // Variable-length ragged wrapper over materialize_ctx_kv_run (groups contiguous runs per slot).
     void materialize_ctx_kv_ragged(
         cublasLtHandle_t lt,
         cudaStream_t stream,
@@ -2253,109 +2000,25 @@ struct DFlash2Engine {
         const int32_t* h_positions,        // [N] logical positions
         const int32_t* h_seq_slots         // [N] ring slot indices
     ) {
-        if (!finalized) {
-            throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_ragged called before finalize()");
-        }
-        if (N < 0) {
-            throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_ragged: negative N");
-        }
-        if (N == 0) return;
-        if (!d_aux_hidden || !h_positions || !h_seq_slots) {
-            throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_ragged: null input pointer");
-        }
-
-        // Fast-fail validate all positions and active slot bounds before launching any GPU work.
-        for (int i = 0; i < N; ++i) {
-            if (h_positions[i] < 0 || h_positions[i] == INT_MAX) {
-                throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_ragged: invalid position");
-            }
-            if (h_seq_slots[i] >= 0 && h_seq_slots[i] >= pool_capacity) {
-                throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_ragged: slot out of range");
-            }
-        }
-
-        const int H = cfg.hidden_size;
-        const int K_ctx = cfg.num_context_features;
-        const int Q = cfg.q_dim();
-        const int KV = cfg.kv_dim();
-        const int W = cfg.sliding_window;
-
+        if (N <= 0) return;
+        const size_t row_elems = static_cast<size_t>(cfg.num_context_features) * cfg.hidden_size;
         int idx = 0;
         while (idx < N) {
-            int slot = h_seq_slots[idx];
+            const int slot = h_seq_slots[idx];
             if (slot < 0) {
                 ++idx;
                 continue;
             }
-            int run_start = idx;
             int run_end = idx + 1;
             while (run_end < N &&
                    h_seq_slots[run_end] == slot &&
                    h_positions[run_end] == h_positions[run_end - 1] + 1) {
                 ++run_end;
             }
-
-            const int run_len = run_end - run_start;
-            const int orig_first_pos = h_positions[run_start];
-            const int end_pos = h_positions[run_end - 1] + 1;
-            const int keep = std::min(run_len, W);
-            const int kept_start_idx = run_end - keep;
-            const int kept_first_pos = h_positions[kept_start_idx];
-
-            // Process kept rows in bounded chunks to keep scratch VRAM constant.
-            for (int off = 0; off < keep; off += ctx_chunk_rows) {
-                const int chunk = std::min(ctx_chunk_rows, keep - off);
-                const __nv_bfloat16* aux_ptr =
-                    d_aux_hidden + static_cast<size_t>(kept_start_idx + off) * (static_cast<size_t>(K_ctx) * H);
-
-                // ctx_hidden = RMSNorm(aux_hidden @ fc^T, hidden_norm, eps)
-                gemm_cache.run(lt, stream, ws_cublaslt.ptr, CUBLASLT_WS_BYTES,
-                               chunk, H, K_ctx * H,
-                               aux_ptr, fc_weight.as<__nv_bfloat16>(), ws_ctx_hidden.as<__nv_bfloat16>());
-                rmsnorm_kernel<<<chunk, 256, 0, stream>>>(
-                    ws_ctx_hidden.as<__nv_bfloat16>(),
-                    hidden_norm.as<__nv_bfloat16>(),
-                    ws_ctx_hidden.as<__nv_bfloat16>(),
-                    H, cfg.rms_norm_eps, cfg.use_gemma_norm
-                );
-                check_cuda(cudaGetLastError(), "dflash2 ctx hidden_norm");
-
-                for (int d = 0; d < cfg.num_hidden_layers; ++d) {
-                    const auto& lw = layers[static_cast<size_t>(d)];
-                    const __nv_bfloat16* kv_w = lw.qkv_proj.as<__nv_bfloat16>() + static_cast<size_t>(Q) * H;
-                    gemm_cache.run(lt, stream, ws_cublaslt.ptr, CUBLASLT_WS_BYTES,
-                                   chunk, 2 * KV, H,
-                                   ws_ctx_hidden.as<__nv_bfloat16>(), kv_w, ws_ctx_kv.as<__nv_bfloat16>());
-                    dim3 grid(cfg.num_key_value_heads, chunk);
-                    ctx_kv_write_run_kernel<<<grid, 32, 0, stream>>>(
-                        ws_ctx_kv.as<__nv_bfloat16>(),
-                        lw.k_norm.as<__nv_bfloat16>(),
-                        d_inv_freq.as<double>(),
-                        k_ring[static_cast<size_t>(d)].as<__nv_bfloat16>(),
-                        v_ring[static_cast<size_t>(d)].as<__nv_bfloat16>(),
-                        slot,
-                        kept_first_pos + off,
-                        cfg.num_key_value_heads,
-                        cfg.head_dim,
-                        W,
-                        cfg.rms_norm_eps,
-                        cfg.use_gemma_norm
-                    );
-                    check_cuda(cudaGetLastError(), "ctx_kv_write_run_kernel");
-                }
-            }
-
-            update_ring_state_run_kernel<<<1, 1, 0, stream>>>(
-                d_ring_valid_start.as<int32_t>(),
-                d_ring_valid_end.as<int32_t>(),
-                slot,
-                orig_first_pos,
-                kept_first_pos,
-                end_pos,
-                W
-            );
-            check_cuda(cudaGetLastError(), "update_ring_state_run_kernel");
-
+            materialize_ctx_kv_run(
+                lt, stream,
+                d_aux_hidden + static_cast<size_t>(idx) * row_elems,
+                slot, h_positions[idx], run_end - idx);
             idx = run_end;
         }
     }
@@ -2408,7 +2071,7 @@ struct DFlash2Engine {
             ws_ctx_hidden.as<__nv_bfloat16>(),
             hidden_norm.as<__nv_bfloat16>(),
             ws_ctx_hidden.as<__nv_bfloat16>(),
-            H, cfg.rms_norm_eps, cfg.use_gemma_norm
+            H, cfg.rms_norm_eps
         );
         check_cuda(cudaGetLastError(), "dflash2 verify ctx hidden_norm");
 
@@ -2433,8 +2096,7 @@ struct DFlash2Engine {
                 cfg.head_dim,
                 stride,
                 cfg.sliding_window,
-                cfg.rms_norm_eps,
-                cfg.use_gemma_norm
+                cfg.rms_norm_eps
             );
             check_cuda(cudaGetLastError(), "ctx_kv_write_verify_batch_kernel");
         }
@@ -2477,8 +2139,7 @@ struct DFlash2Engine {
             d_out_block_embeds,
             B,
             cfg.block_size,
-            cfg.hidden_size,
-            cfg.vocab_size
+            cfg.hidden_size
         );
         check_cuda(cudaGetLastError(), "gather_block_embeds_kernel");
     }
@@ -2538,7 +2199,7 @@ struct DFlash2Engine {
             res,
             layers[0].input_layernorm.as<__nv_bfloat16>(),
             h,
-            H, cfg.rms_norm_eps, cfg.use_gemma_norm
+            H, cfg.rms_norm_eps
         );
         check_cuda(cudaGetLastError(), "dflash2 layer0 input_layernorm");
 
@@ -2568,35 +2229,23 @@ struct DFlash2Engine {
                 d_anchor_positions,
                 q_buf, k_buf, v_buf,
                 cfg.num_attention_heads, cfg.num_key_value_heads,
-                cfg.head_dim, cfg.block_size, cfg.rms_norm_eps, cfg.use_gemma_norm
+                cfg.head_dim, cfg.block_size, cfg.rms_norm_eps
             );
             check_cuda(cudaGetLastError(), "dflash2 qkv_norm_rope_block");
 
-            // 3. Causal sliding-window GQA over ring ctx KV + local block KV.
+            // 3. Causal sliding-window GQA (D=128) over ring ctx KV + local block KV.
             dim3 attn_grid(cfg.num_attention_heads, M);
             const __nv_bfloat16* kr = (pool_capacity > 0) ? k_ring[static_cast<size_t>(d)].as<__nv_bfloat16>() : nullptr;
             const __nv_bfloat16* vr = (pool_capacity > 0) ? v_ring[static_cast<size_t>(d)].as<__nv_bfloat16>() : nullptr;
             const int32_t* vs = (pool_capacity > 0) ? d_ring_valid_start.as<int32_t>() : nullptr;
             const int32_t* ve = (pool_capacity > 0) ? d_ring_valid_end.as<int32_t>() : nullptr;
-            if (cfg.head_dim == 128) {
-                swa_causal_attn_d128_kernel<<<attn_grid, 256, 0, stream>>>(
-                    q_buf, k_buf, v_buf, kr, vr,
-                    d_seq_slots, d_anchor_positions, vs, ve,
-                    attn_o,
-                    pool_capacity,
-                    cfg.num_attention_heads, cfg.num_key_value_heads,
-                    cfg.block_size, cfg.sliding_window, cfg.is_causal
-                );
-            } else {
-                swa_causal_attn_generic_kernel<<<attn_grid, 128, 0, stream>>>(
-                    q_buf, k_buf, v_buf, kr, vr,
-                    d_seq_slots, d_anchor_positions, vs, ve,
-                    attn_o,
-                    pool_capacity,
-                    cfg.num_attention_heads, cfg.num_key_value_heads,
-                    cfg.head_dim, cfg.block_size, cfg.sliding_window, cfg.is_causal
-                );
-            }
+            swa_causal_attn_d128_kernel<<<attn_grid, 256, 0, stream>>>(
+                q_buf, k_buf, v_buf, kr, vr,
+                d_seq_slots, d_anchor_positions, vs, ve,
+                attn_o,
+                cfg.num_attention_heads, cfg.num_key_value_heads,
+                cfg.block_size, cfg.sliding_window
+            );
             check_cuda(cudaGetLastError(), "dflash2 swa_causal_attn");
 
             // 4. O projection.
@@ -2611,7 +2260,7 @@ struct DFlash2Engine {
                 sub_out, conv_c, attn_base1, res,
                 lw.post_attention_layernorm.as<__nv_bfloat16>(),
                 res, h,
-                H, cfg.block_size, taps, G, GS, cfg.rms_norm_eps, cfg.use_gemma_norm
+                H, cfg.block_size, taps, G, GS, cfg.rms_norm_eps
             );
             check_cuda(cudaGetLastError(), "dflash2 attn conv_finish_add_rmsnorm");
 
@@ -2650,7 +2299,7 @@ struct DFlash2Engine {
                 sub_out, conv_c, mlp_base1, res,
                 next_norm_w,
                 res, next_y,
-                H, cfg.block_size, taps, G, GS, cfg.rms_norm_eps, cfg.use_gemma_norm
+                H, cfg.block_size, taps, G, GS, cfg.rms_norm_eps
             );
             check_cuda(cudaGetLastError(), "dflash2 mlp conv_finish_add_rmsnorm");
         }
@@ -2763,7 +2412,7 @@ struct DFlash2Engine {
             d_cand_ids,
             d_unary_vals,
             ws_sel_scores.as<float>(),
-            S, K, R, cfg.vocab_size
+            S, K, R
         );
         check_cuda(cudaGetLastError(), "dflash2 selector_score_lattice");
 

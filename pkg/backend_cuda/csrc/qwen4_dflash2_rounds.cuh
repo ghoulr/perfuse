@@ -396,6 +396,27 @@ struct RoundsEngine {
     const void* captured_ple_conv_ptr = nullptr;
     const void* captured_history_ptr = nullptr;
 
+    struct SeqInfo {
+        uint64_t seq_id = 0;
+        int seq_slot = -1;
+        uint32_t anchor = 0;
+        uint32_t kv_position = 0;
+        uint32_t rope_position = 0;
+        uint32_t drafts = 0;
+        uint32_t proposer_kind = PERFUSE_CUDA_SPEC_PROPOSER_AUTO;
+        uint32_t block_offset = 0;
+        uint32_t block_count = 0;
+        uint32_t proposal_offset = 0;
+        uint32_t query_start = 0;
+        uint32_t draft_offset = 0;
+        PerfuseCudaSamplingParams raw_sampling{};
+        uint64_t rng_seed = 0;
+        uint64_t rng_step_base = 0;
+        uint64_t draft_rng_step = 0;
+        bool stochastic = false;
+    };
+    std::vector<SeqInfo> scratch_infos;
+
     // Pending round metadata.
     uint32_t next_slot_id = 0;
     uint32_t active_slot_id = 0;
@@ -474,6 +495,7 @@ struct RoundsEngine {
 
 #if CUDART_VERSION >= 12080
         wide_suffix = wide_suffix && ngram_size > 0 &&
+            dflash2.cfg.sliding_window >= static_cast<int>(WIDE_VERIFY_ROWS) &&
             q4.model_cfg.max_seq_len >= WIDE_VERIFY_ROWS &&
             st.total_kv_slots >= static_cast<int64_t>(WIDE_VERIFY_ROWS);
 #else
@@ -645,8 +667,12 @@ struct RoundsEngine {
             skip_mask_dev = d_step_skip_mask[bslot].as<uint8_t>();
         }
 
-        std::vector<int32_t> h_kv_positions(T);
-        std::vector<int32_t> h_seq_slots(T);
+        if (progress.size() < static_cast<size_t>(q4.pool_capacity)) {
+            progress.resize(static_cast<size_t>(q4.pool_capacity));
+        }
+        const size_t aux_row_elems = static_cast<size_t>(dflash2.cfg.num_context_features) *
+                                     static_cast<size_t>(dflash2.cfg.hidden_size);
+        const __nv_bfloat16* aux_base = q4.dflash_aux_hidden.as<__nv_bfloat16>();
         for (size_t s = 0; s < num_seqs; ++s) {
             const uint32_t qs = query_starts_ptr[s];
             const uint32_t qe = query_starts_ptr[s + 1];
@@ -655,10 +681,6 @@ struct RoundsEngine {
             const int slot = q4.find_seq_slot(seq_ids_ptr[s]);
             if (slot < 0) throw std::runtime_error("missing Qwen4 sequence for DFlash2 priming");
 
-            for (uint32_t k = 0; k < q_len; ++k) {
-                h_kv_positions[qs + k] = static_cast<int32_t>(start_kv_pos + k);
-                h_seq_slots[qs + k] = slot;
-            }
 #if CUDART_VERSION >= 12080
             if (ngram_size > 0 && d_history.ptr) {
                 qwen4_ngram::record_step_history_kernel<<<(q_len + 255) / 256, 256, 0, st.stream>>>(
@@ -668,23 +690,11 @@ struct RoundsEngine {
                 check_cuda(cudaGetLastError(), "qwen4_ngram::record_step_history_kernel(dflash2)");
             }
 #endif
-        }
-
-        dflash2.materialize_ctx_kv_ragged(
-            st.lt_handle, st.stream,
-            q4.dflash_aux_hidden.as<__nv_bfloat16>(),
-            static_cast<int>(T),
-            h_kv_positions.data(),
-            h_seq_slots.data());
-
-        if (progress.size() < static_cast<size_t>(q4.pool_capacity)) {
-            progress.resize(static_cast<size_t>(q4.pool_capacity));
-        }
-        for (size_t s = 0; s < num_seqs; ++s) {
-            const int slot = q4.find_seq_slot(seq_ids_ptr[s]);
-            if (slot >= 0) {
-                progress[slot] = {context_lens_ptr[s], 0, 0};
-            }
+            dflash2.materialize_ctx_kv_run(
+                st.lt_handle, st.stream,
+                aux_base + static_cast<size_t>(qs) * aux_row_elems,
+                slot, static_cast<int>(start_kv_pos), static_cast<int>(q_len));
+            progress[slot] = {context_lens_ptr[s], 0, 0};
         }
     }
 
@@ -722,27 +732,8 @@ struct RoundsEngine {
                            seqs_ptr[0].proposer_kind == PERFUSE_CUDA_SPEC_PROPOSER_AUTO &&
                            seqs_ptr[0].drafts == WIDE_DRAFTS);
 
-        struct SeqInfo {
-            uint64_t seq_id = 0;
-            int seq_slot = -1;
-            uint32_t anchor = 0;
-            uint32_t kv_position = 0;
-            uint32_t rope_position = 0;
-            uint32_t drafts = 0;
-            uint32_t proposer_kind = PERFUSE_CUDA_SPEC_PROPOSER_AUTO;
-            uint32_t block_offset = 0;
-            uint32_t block_count = 0;
-            uint32_t proposal_offset = 0;
-            uint32_t query_start = 0;
-            uint32_t draft_offset = 0;
-            PerfuseCudaSamplingParams raw_sampling{};
-            uint64_t rng_seed = 0;
-            uint64_t rng_step_base = 0;
-            uint64_t draft_rng_step = 0;
-            bool stochastic = false;
-        };
-
-        std::vector<SeqInfo> infos(B);
+        scratch_infos.assign(B, SeqInfo{});
+        auto& infos = scratch_infos;
         uint32_t total_rows = 0;
         uint32_t total_drafts = 0;
         uint32_t max_blocks_per_seq = 0;
@@ -848,9 +839,6 @@ struct RoundsEngine {
             if (static_cast<uint32_t>(end_ctx) > max_ctx_len) max_ctx_len = static_cast<uint32_t>(end_ctx);
             if (K_rows > max_q_len) max_q_len = K_rows;
         }
-
-        // Pre-allocate host pending vector before mutating GPU state.
-        std::vector<PendingSeqMeta> next_pending(B);
 
         // Validation complete; GPU mutation begins.
         mutated_gpu = true;
@@ -1080,6 +1068,14 @@ struct RoundsEngine {
                     d_final_drafts.as<uint32_t>());
                 check_cuda(cudaGetLastError(), "dflash2_copy_ext_drafts_kernel");
             } else {
+                // Hot path: uniform full-width DFlash2 (B <= max_batch) writes directly to d_final_*
+                // without an intermediate raw copy or pack kernel launch.
+                const bool direct_pack = (!any_block && uniform_widths &&
+                                          W_uniform == S && static_cast<int>(B) <= max_b);
+                uint32_t* dst_cids = direct_pack ? d_final_cand_ids.as<uint32_t>() : d_raw_cand_ids.as<uint32_t>();
+                uint32_t* dst_drafts = direct_pack ? d_final_drafts.as<uint32_t>() : d_raw_drafts.as<uint32_t>();
+                float* dst_qrows = direct_pack ? d_final_q_rows.as<float>() : d_raw_q_rows.as<float>();
+
                 // Chunk by dflash2.cfg.max_batch so arbitrary concurrency B > max_batch works seamlessly.
                 for (int b0 = 0; b0 < static_cast<int>(B); b0 += max_b) {
                     const int cb = std::min(max_b, static_cast<int>(B) - b0);
@@ -1102,7 +1098,7 @@ struct RoundsEngine {
                         st.logits_buf.template as<__half>(),
                         cb * static_cast<int>(S),
                         V,
-                        d_raw_cand_ids.as<uint32_t>(),
+                        dst_cids,
                         d_raw_unary.as<float>(),
                         dflash2.cfg.output_multiplier,
                         dflash2.cfg.final_logit_softcapping);
@@ -1110,28 +1106,30 @@ struct RoundsEngine {
                         st.lt_handle, st.stream, cb,
                         d_pred_bf16.as<__nv_bfloat16>(),
                         d_uv.anchor_tokens + b0,
-                        d_raw_cand_ids.as<uint32_t>(),
+                        dst_cids,
                         d_raw_unary.as<float>(),
                         d_uv.draft_temps + b0,
                         d_uv.draft_greedy + b0,
                         d_uv.draft_seeds + b0,
                         d_uv.draft_steps + b0,
-                        d_raw_drafts.as<uint32_t>(),
-                        d_raw_q_rows.as<float>());
-                    dflash2_pack_proposals_kernel<<<static_cast<uint32_t>(cb), 256, 0, st.stream>>>(
-                        b0, static_cast<int>(S), K_top,
-                        d_uv.proposer_kinds,
-                        d_uv.draft_offsets,
-                        d_uv.draft_widths,
-                        d_uv.ext_offsets,
-                        d_uv.ext_drafts,
-                        d_raw_drafts.as<uint32_t>(),
-                        d_raw_cand_ids.as<uint32_t>(),
-                        d_raw_q_rows.as<float>(),
-                        d_final_drafts.as<uint32_t>(),
-                        d_final_cand_ids.as<uint32_t>(),
-                        d_final_q_rows.as<float>());
-                    check_cuda(cudaGetLastError(), "dflash2_pack_proposals_kernel");
+                        dst_drafts,
+                        dst_qrows);
+                    if (!direct_pack) {
+                        dflash2_pack_proposals_kernel<<<static_cast<uint32_t>(cb), 256, 0, st.stream>>>(
+                            b0, static_cast<int>(S), K_top,
+                            d_uv.proposer_kinds,
+                            d_uv.draft_offsets,
+                            d_uv.draft_widths,
+                            d_uv.ext_offsets,
+                            d_uv.ext_drafts,
+                            d_raw_drafts.as<uint32_t>(),
+                            d_raw_cand_ids.as<uint32_t>(),
+                            d_raw_q_rows.as<float>(),
+                            d_final_drafts.as<uint32_t>(),
+                            d_final_cand_ids.as<uint32_t>(),
+                            d_final_q_rows.as<float>());
+                        check_cuda(cudaGetLastError(), "dflash2_pack_proposals_kernel");
+                    }
                 }
             }
         };
@@ -1422,15 +1420,15 @@ struct RoundsEngine {
         }
         check_cuda(cudaEventRecord(ev_copied, st.copy_stream), "record dflash2 round copied");
 
+        pending_batch.resize(B);
         for (size_t s = 0; s < B; ++s) {
-            next_pending[s] = {
+            pending_batch[s] = {
                 infos[s].seq_id, infos[s].seq_slot, infos[s].anchor,
                 infos[s].kv_position, infos[s].drafts, infos[s].query_start,
                 infos[s].stochastic && infos[s].raw_sampling.seed != 0,
                 infos[s].rng_step_base
             };
         }
-        pending_batch = std::move(next_pending);
         active_slot_id = next_slot_id;
         next_slot_id ^= 1u;
         pending_total_rows = total_rows;
@@ -1491,8 +1489,7 @@ struct RoundsEngine {
             const uint32_t period = h_pers ? h_pers[s] : 0u;
 
             if (q4.find_seq_slot(m.seq_id) == m.seq_slot &&
-                static_cast<size_t>(m.seq_slot) < progress.size() &&
-                progress[m.seq_slot].length == m.kv_position) {
+                static_cast<size_t>(m.seq_slot) < progress.size()) {
                 if (q4.has_ple) {
                     auto& hist = q4.ple_hist_pool[m.seq_slot];
                     const size_t ctx = hist.size();
