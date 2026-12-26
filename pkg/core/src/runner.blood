@@ -378,12 +378,13 @@ pub fn LoadedModel.from_dir(
     meta.gpu_kv_blocks = gpu_kv_blocks
     meta.validate_kv_cache_dtype()?
     let _ = meta.resolve_gpu_kv_blocks(num_kv_blocks)?
+    let caps = meta.capabilities()
     let int8_prefill = prefill == .Int8
-    if offload_mib > 0u32 || int8_prefill {
-        if meta.qwen4.is_none() || !is_exl3_quantization(meta.quantization_config)? {
-            let flag = if int8_prefill { "--int8-prefill" } else { "--offload-mib" }
-            fail EngineError.InvalidConfig { msg: "$flag is only supported for Qwen4 EXL3 models" }
-        }
+    if int8_prefill && !caps.supports_int8_prefill {
+        fail EngineError.InvalidConfig { msg: "--int8-prefill is only supported for Qwen4 EXL3 models" }
+    }
+    if offload_mib > 0u32 && !caps.supports_weight_offload {
+        fail EngineError.InvalidConfig { msg: "--offload-mib is only supported for Qwen4 EXL3 models" }
     }
     if int8_prefill { meta.config.int8_prefill = 1u8 }
     if offload_mib > 0u32 {
@@ -400,8 +401,8 @@ pub fn LoadedModel.from_dir(
 
     let mtp_rounds = false
     if draft_model == "mtp" {
-        if meta.qwen4.is_none() {
-            fail EngineError.InvalidConfig { msg: "--mtp requires a Qwen4 model" }
+        if caps.speculative != .NativeMtp {
+            fail EngineError.InvalidConfig { msg: "--mtp requires a model with native MTP support" }
         }
         ModelRunner.configure_qwen4_mtp_rounds(handle, mtp_config)?
         mtp_rounds = true
@@ -410,13 +411,13 @@ pub fn LoadedModel.from_dir(
     } else if !draft_model.is_empty() {
         load_eagle3(handle, draft_model, meta)?
     }
-    load_weights(handle, model_dir, meta.vision.is_some() || meta.qwen4.is_some())?
+    load_weights(handle, model_dir, caps.has_aux_weights)?
     ModelRunner.finalize_model(handle, num_kv_blocks, block_size)?
     LoadedModel { handle, meta, num_kv_blocks, block_size, mtp_rounds }
 }
 
 pub fn LoadedModel.supports_images(m: LoadedModel) -> bool needs { ModelRunner } {
-    m.meta.vision.is_some() && ModelRunner.supports_images(m.handle)
+    m.meta.capabilities().has_vision && ModelRunner.supports_images(m.handle)
 }
 
 pub fn LoadedModel.is_healthy(m: LoadedModel) -> bool needs { ModelRunner } {

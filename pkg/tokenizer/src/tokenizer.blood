@@ -756,6 +756,23 @@ pub struct ChatMessage {
     pub content: str
 }
 
+/// Encoded chat prompt token IDs together with stable prefix boundary offsets
+/// (e.g., end of system/tools preamble and completed assistant turns) for prefix caching.
+pub struct EncodedChat {
+    pub token_ids: Vec<u32>
+    pub prefix_hints: Vec<u64>
+}
+
+priv fn push_prefix_hint(mut hints: Vec<u64>, offset: u64) {
+    if offset == 0u64 {
+        return
+    }
+    if !hints.is_empty() && hints[hints.len() - 1u64] == offset {
+        return
+    }
+    hints.push(offset)
+}
+
 /// Formats messages with the Qwen3 ChatML template.
 pub fn format_chat_qwen3(messages: [ChatMessage], enable_thinking: bool, vl: bool = false) -> str {
     let b = std.text.Builder.new()
@@ -771,6 +788,81 @@ pub fn format_chat_qwen3(messages: [ChatMessage], enable_thinking: bool, vl: boo
         b.push_str("<think>\n\n</think>\n\n")
     }
     b.finish()
+}
+
+priv fn encode_chat_qwen3_impl(
+    tok: Tokenizer,
+    cache: Option<TokenCache>,
+    messages: [ChatMessage],
+    enable_thinking: bool,
+    vl: bool,
+) -> EncodedChat {
+    let token_ids: Vec<u32> = []
+    let prefix_hints: Vec<u64> = []
+    let in_leading_system = true
+    let saw_leading_system = false
+
+    for msg in messages {
+        let is_system = msg.role == "system" || msg.role == "developer"
+        if !is_system && in_leading_system {
+            in_leading_system = false
+            if saw_leading_system {
+                push_prefix_hint(mut prefix_hints, token_ids.len())
+            }
+        }
+        let turn = std.text.Builder.new()
+        turn.push_str("<|im_start|>")
+        turn.push_str(msg.role)
+        turn.push_str("\n")
+        turn.push_str(msg.content)
+        turn.push_str("<|im_end|>\n")
+        let turn_str = turn.finish()
+        match cache {
+            .Some(c) => c.encode_segment(tok, turn_str, true, mut token_ids)
+            .None => tok.encode_segment(turn_str, true, mut token_ids)
+        }
+        if is_system && in_leading_system {
+            saw_leading_system = true
+        } else if msg.role == "assistant" {
+            push_prefix_hint(mut prefix_hints, token_ids.len())
+        }
+    }
+    if in_leading_system && saw_leading_system {
+        push_prefix_hint(mut prefix_hints, token_ids.len())
+    }
+
+    let gen_prompt = if !vl && !enable_thinking {
+        "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    } else {
+        "<|im_start|>assistant\n"
+    }
+    tok.encode_segment(gen_prompt, true, mut token_ids)
+    EncodedChat { token_ids, prefix_hints }
+}
+
+/// Encodes a Qwen3 ChatML conversation and records stable prefix boundary offsets.
+pub fn encode_chat_qwen3_with_hints(
+    tok: Tokenizer,
+    messages: [ChatMessage],
+    enable_thinking: bool,
+    vl: bool = false,
+) -> EncodedChat {
+    let none = Option<TokenCache>.None
+    defer release_opt_cache(move none)
+    encode_chat_qwen3_impl(tok, none, messages, enable_thinking, vl)
+}
+
+/// Encodes a Qwen3 ChatML conversation using `cache` and records stable prefix boundary offsets.
+pub fn encode_chat_qwen3_cached_with_hints(
+    cache: TokenCache,
+    tok: Tokenizer,
+    messages: [ChatMessage],
+    enable_thinking: bool,
+    vl: bool = false,
+) -> EncodedChat {
+    let opt = Option<TokenCache>.Some(cache.share())
+    defer release_opt_cache(move opt)
+    encode_chat_qwen3_impl(tok, opt, messages, enable_thinking, vl)
 }
 
 /// Formats messages with the Qwen4 ChatML template.
@@ -792,4 +884,17 @@ pub fn format_chat_qwen4(messages: [ChatMessage], enable_thinking: bool) -> str 
         b.push_str("</think>")
     }
     b.finish()
+}
+
+/// Formats chat messages according to the model's `ChatProtocolKind`.
+pub fn format_chat_for_protocol(
+    protocol: core.ChatProtocolKind,
+    messages: [ChatMessage],
+    enable_thinking: bool,
+    vl: bool = false,
+) -> str {
+    match protocol {
+        .Qwen3ChatML => format_chat_qwen3(messages, enable_thinking, vl)
+        .Qwen4XmlTools => format_chat_qwen4(messages, enable_thinking)
+    }
 }

@@ -180,6 +180,32 @@ pub const TIERED_KV_MIN_GPU_BLOCKS: u32 = 1024u32
 pub const TIERED_KV_AUTO_TRIGGER_BLOCKS: u32 = 16384u32
 pub const TIERED_KV_AUTO_GPU_BLOCKS: u32 = 4096u32
 
+@derive(Copy, Eq, Show)
+pub enum ChatProtocolKind {
+    Qwen3ChatML
+    Qwen4XmlTools
+}
+
+@derive(Copy, Eq, Show)
+pub enum SpeculativeKind {
+    None
+    NativeMtp
+}
+
+@derive(Eq, Show)
+pub struct ModelCapabilities {
+    pub default_model_id: str
+    pub chat_protocol: ChatProtocolKind
+    pub supports_int4_kv: bool
+    pub supports_tiered_kv: bool
+    pub supports_int8_prefill: bool
+    pub supports_weight_offload: bool
+    pub speculative: SpeculativeKind
+    pub has_aux_weights: bool
+    pub has_vision: bool
+    pub requires_recurrent_state: bool
+}
+
 pub struct ModelMeta {
     pub vision: Option<VisionConfig> = .None
     pub qwen4: Option<Qwen4Config> = .None
@@ -194,13 +220,51 @@ pub struct ModelMeta {
     pub bos_token_id: u32
 }
 
+/// Single source of truth deriving model-family capabilities from `ModelMeta`.
+pub fn ModelMeta.capabilities(m: ModelMeta) -> ModelCapabilities {
+    let is_qwen4 = m.qwen4.is_some()
+    let has_vision = m.vision.is_some()
+    let is_exl3 = (try is_exl3_quantization(m.quantization_config)).ok() ?? false
+    let default_model_id = if is_qwen4 {
+        "qwen4-35b-a3b"
+    } else if has_vision {
+        "qwen3-vl"
+    } else {
+        "qwen3"
+    }
+    let chat_protocol = if is_qwen4 {
+        ChatProtocolKind.Qwen4XmlTools
+    } else {
+        ChatProtocolKind.Qwen3ChatML
+    }
+    let supports_int4_kv = is_qwen4 && m.config.head_dim == 256u32
+    let supports_exl3_qwen4 = is_qwen4 && is_exl3
+    let speculative = if is_qwen4 {
+        SpeculativeKind.NativeMtp
+    } else {
+        SpeculativeKind.None
+    }
+    ModelCapabilities {
+        default_model_id,
+        chat_protocol,
+        supports_int4_kv,
+        supports_tiered_kv: supports_int4_kv,
+        supports_int8_prefill: supports_exl3_qwen4,
+        supports_weight_offload: supports_exl3_qwen4,
+        speculative,
+        has_aux_weights: has_vision || is_qwen4,
+        has_vision,
+        requires_recurrent_state: is_qwen4,
+    }
+}
+
 pub fn ModelMeta.validate_kv_cache_dtype(m: ModelMeta) fails { EngineError } {
     if m.kv_cache_dtype == .Int4 {
-        if m.qwen4.is_none() {
-            fail EngineError.InvalidConfig { msg: "--kv-cache-dtype int4 is only supported for Qwen4 models" }
-        }
-        if m.config.head_dim != 256u32 {
-            fail EngineError.InvalidConfig { msg: "--kv-cache-dtype int4 requires head_dim == 256 (got ${m.config.head_dim})" }
+        let caps = m.capabilities()
+        if !caps.supports_int4_kv {
+            fail EngineError.InvalidConfig {
+                msg: "--kv-cache-dtype int4 is not supported for this model (requires INT4-capable architecture with head_dim == 256, got head_dim=${m.config.head_dim})",
+            }
         }
     }
 }
@@ -208,9 +272,10 @@ pub fn ModelMeta.validate_kv_cache_dtype(m: ModelMeta) fails { EngineError } {
 /// Validates and resolves the tiered GPU hot-block budget.
 /// Returns > 0 (and < num_kv_blocks) when tiered KV is active, or 0 when all blocks stay on GPU.
 pub fn ModelMeta.resolve_gpu_kv_blocks(m: ModelMeta, num_kv_blocks: u32) -> u32 fails { EngineError } {
+    let caps = m.capabilities()
     if m.gpu_kv_blocks > 0u32 {
-        if m.qwen4.is_none() || m.kv_cache_dtype != .Int4 {
-            fail EngineError.InvalidConfig { msg: "--gpu-kv-tokens requires Qwen4 with --kv-cache-dtype int4" }
+        if !caps.supports_tiered_kv || m.kv_cache_dtype != .Int4 {
+            fail EngineError.InvalidConfig { msg: "--gpu-kv-tokens requires a tiered-KV-capable model with --kv-cache-dtype int4" }
         }
         if m.gpu_kv_blocks < TIERED_KV_MIN_GPU_BLOCKS {
             let min_tok = TIERED_KV_MIN_GPU_BLOCKS.to_u64() * KV_BLOCK_SIZE.to_u64()
@@ -231,16 +296,17 @@ pub fn ModelMeta.resolve_gpu_kv_blocks(m: ModelMeta, num_kv_blocks: u32) -> u32 
         }
         return 0u32
     }
-    if m.qwen4.is_some() && m.kv_cache_dtype == .Int4 && num_kv_blocks > TIERED_KV_AUTO_TRIGGER_BLOCKS {
+    if caps.supports_tiered_kv && m.kv_cache_dtype == .Int4 && num_kv_blocks > TIERED_KV_AUTO_TRIGGER_BLOCKS {
         return TIERED_KV_AUTO_GPU_BLOCKS
     }
     0u32
 }
 
-/// Online FP8 scales depend on the full activation batch, and Qwen4 carries
-/// per-sequence recurrent GDN/PLE state. Neither can safely share KV prefixes.
+/// Returns whether pure KV-only prefix reuse is safe without recurrent state checkpoints.
+/// Online FP8 scales depend on the full activation batch, while models with
+/// `capabilities().requires_recurrent_state` require checkpointed state cache policies.
 pub fn ModelMeta.can_reuse_prefix(m: ModelMeta) -> bool {
-    m.config.use_fp8 == 0u8 && m.qwen4.is_none()
+    m.config.use_fp8 == 0u8 && !m.capabilities().requires_recurrent_state
 }
 
 pub fn ModelMeta.is_eos(m: ModelMeta, token_id: u32) -> bool {

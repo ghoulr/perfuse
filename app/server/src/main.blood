@@ -289,9 +289,7 @@ priv fn run_server(
     }
     let (model, tok) = move loaded
     let model_id = if !cfg.model_id.is_empty() { cfg.model_id.clone() }
-        else if model.meta.qwen4.is_some() { "qwen4-35b-a3b" }
-        else if model.meta.vision.is_some() { "qwen3-vl" }
-        else { "qwen3" }
+        else { model.meta.capabilities().default_model_id }
     api.serve_on_signals(move model, tok, move signals, api.ServerOptions {
         host_any: cfg.host_any,
         image_dir: cfg.image_dir.clone(),

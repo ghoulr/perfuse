@@ -102,6 +102,10 @@ pub fn Qwen4ToolStreamParser.has_incomplete_tool_call(p: Qwen4ToolStreamParser) 
     p.incomplete_tool_call
 }
 
+pub fn Qwen4ToolStreamParser.set_req_seq(mut p: Qwen4ToolStreamParser, req_seq: u64) {
+    p.req_seq = req_seq
+}
+
 pub fn Qwen4ToolStreamParser.new(
     ctrl: tokenizer.Qwen4ControlIds,
     expect_thinking: bool,

@@ -190,3 +190,79 @@ test "qwen4 preserves tool order on unresolved id and honors preserve_thinking=f
     // Unresolved tool run keeps original order (r_unknown before r1).
     assert decoded.contains("<|im_start|>tool\nr_unknown\n<|im_end|>\n<|im_start|>tool\nr1\n<|im_end|>\n")
 }
+
+test "encode_chat_qwen4_cached_with_hints records exact prefix_hints for no-system, system-only, system+tools, and multi-turn" {
+    let tok = make_qwen4_test_tokenizer()?
+    let cache = TokenCache.new(32u64, 32768u64)
+    defer cache.release()
+    let opts = Qwen4EncodeOptions { effort: .Off, preserve_thinking: true, add_generation_prompt: true }
+    let no_tools: Vec<str> = []
+    let tools: Vec<str> = [
+        r#"{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}"#,
+    ]
+
+    // 1. No system message and no tools -> empty prefix_hints.
+    let no_sys: Vec<Qwen4Message> = [
+        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: "hello" }] },
+    ]
+    let r_no_sys = encode_chat_qwen4_cached_with_hints(cache, tok, no_sys.view_of(), no_tools.view_of(), opts)?
+    assert r_no_sys.token_ids == encode_chat_qwen4(tok, no_sys.view_of(), no_tools.view_of(), opts)?
+    assert r_no_sys.prefix_hints.is_empty()
+
+    // 2. System-only (no tools) -> 1 hint right after explicit system turn.
+    let sys_only: Vec<Qwen4Message> = [
+        Qwen4Message { role: "system", parts: [Qwen4ContentPart.Text { text: "Be brief and accurate." }] },
+        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: "hello" }] },
+    ]
+    let r_sys = encode_chat_qwen4_cached_with_hints(cache, tok, sys_only.view_of(), no_tools.view_of(), opts)?
+    assert r_sys.prefix_hints.len() == 1u64
+    let h_sys = r_sys.prefix_hints[0]
+    assert tok.decode(r_sys.token_ids.view_of()[0u64..h_sys], false)
+        == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nBe brief and accurate.<|im_end|>\n"
+
+    // 3. Tools-only (no explicit system message) -> 1 hint right after synthetic system+tools turn.
+    let r_tools_only = encode_chat_qwen4_cached_with_hints(cache, tok, no_sys.view_of(), tools.view_of(), opts)?
+    assert r_tools_only.prefix_hints.len() == 1u64
+    let h_tools = r_tools_only.prefix_hints[0]
+    let tools_prefix = tok.decode(r_tools_only.token_ids.view_of()[0u64..h_tools], false)
+    assert tools_prefix.starts_with("<|im_start|>system\nReasoning effort is set to off.\n\n# Tools")
+    assert tools_prefix.ends_with("</tool_call><|im_end|>\n")
+
+    // 4. System + tools -> 2 hints: after synthetic tools turn, then after explicit developer/system turn.
+    let sys_and_tools: Vec<Qwen4Message> = [
+        Qwen4Message { role: "developer", parts: [Qwen4ContentPart.Text { text: "Always use tools when helpful." }] },
+        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: "Weather in Tokyo?" }] },
+    ]
+    let r_both = encode_chat_qwen4_cached_with_hints(cache, tok, sys_and_tools.view_of(), tools.view_of(), opts)?
+    assert r_both.prefix_hints.len() == 2u64
+    assert r_both.prefix_hints[0] == h_tools
+    let h_both_sys = r_both.prefix_hints[1]
+    assert h_both_sys > h_tools && h_both_sys < r_both.token_ids.len()
+    let both_prefix = tok.decode(r_both.token_ids.view_of()[0u64..h_both_sys], false)
+    assert both_prefix.ends_with("<|im_start|>system\nAlways use tools when helpful.<|im_end|>\n")
+
+    // 5. Multi-turn with system + tools + completed assistant turns -> strictly increasing hints,
+    //    cached matches uncached identically.
+    let multi: Vec<Qwen4Message> = [
+        Qwen4Message { role: "system", parts: [Qwen4ContentPart.Text { text: "Always use tools when helpful." }] },
+        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: "Turn 1?" }] },
+        Qwen4Message { role: "assistant", parts: [Qwen4ContentPart.Text { text: "Reply 1." }] },
+        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: "Turn 2?" }] },
+        Qwen4Message { role: "assistant", parts: [Qwen4ContentPart.Text { text: "Reply 2." }] },
+        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: "Turn 3?" }] },
+    ]
+    let r_multi = encode_chat_qwen4_cached_with_hints(cache, tok, multi.view_of(), tools.view_of(), opts)?
+    let r_multi_uncached = encode_chat_qwen4_with_hints(tok, multi.view_of(), tools.view_of(), opts)?
+    assert r_multi.token_ids == r_multi_uncached.token_ids
+    assert r_multi.prefix_hints == r_multi_uncached.prefix_hints
+    assert r_multi.prefix_hints.len() == 4u64
+    assert r_multi.prefix_hints[0] == h_tools
+    assert r_multi.prefix_hints[1] == h_both_sys
+    let h_turn1 = r_multi.prefix_hints[2]
+    let h_turn2 = r_multi.prefix_hints[3]
+    assert h_both_sys < h_turn1 && h_turn1 < h_turn2 && h_turn2 < r_multi.token_ids.len()
+    assert tok.decode(r_multi.token_ids.view_of()[0u64..h_turn1], false)
+        .ends_with("<|im_start|>assistant\n<think></think>Reply 1.<|im_end|>\n")
+    assert tok.decode(r_multi.token_ids.view_of()[0u64..h_turn2], false)
+        .ends_with("<|im_start|>assistant\n<think></think>Reply 2.<|im_end|>\n")
+}

@@ -240,26 +240,14 @@ priv fn map_grammar_error(err: grammar.GrammarError) -> Error {
     }
 }
 
-/// Compiles a `StructuredConstraintSpec` into a `grammar.Matcher` ready for the Engine scheduler.
-pub fn compile_structured_matcher(
+/// Compiles JSON (`json_object` / `json_schema`) structured constraints into a `grammar.Matcher`.
+/// Rejects tool-call constraints for protocols without native tool grammar support.
+pub fn compile_json_structured_matcher(
     spec: StructuredConstraintSpec,
-    tools: [ToolSchema],
     move vocab: std.sync.Shared<grammar.VocabIndex>,
-    is_qwen4: bool,
-    enable_thinking: bool,
-    ctrl: Option<tokenizer.Qwen4ControlIds>,
+    allow_thinking: bool,
+    think_close_id: u32,
 ) -> Option<grammar.Matcher> fails { Error } {
-    if spec is .None {
-        std.sync.Shared.release(move vocab)
-        return .None
-    }
-
-    let allow_thinking = enable_thinking && ctrl.is_some()
-    let think_close_id = match ctrl {
-        .Some(c) => c.think_close
-        .None => 0u32
-    }
-
     let compiled_res: Result<grammar.CompiledGrammar, Error> = match spec {
         .None => {
             std.sync.Shared.release(move vocab)
@@ -279,59 +267,93 @@ pub fn compile_structured_matcher(
                 e => Result<grammar.CompiledGrammar, Error>.Err(map_grammar_error(e))
             }
         }
-        .ToolRequired => {
-            if !is_qwen4 {
-                Result<grammar.CompiledGrammar, Error>.Err(Error.BadRequest {
-                    msg: "forced tool calls are only supported on Qwen4 models",
-                })
-            } else if ctrl is .Some(c) {
-                try {
-                    let defs = extract_tool_defs(tools)?
-                    let g = try {
-                        grammar.compile_qwen4_tool_call(defs.view_of(), .None, c, enable_thinking)?
-                    } catch {
-                        ge => fail map_grammar_error(ge)
-                    }
-                    Result<grammar.CompiledGrammar, Error>.Ok(move g)
-                } catch {
-                    e => Result<grammar.CompiledGrammar, Error>.Err(e)
-                }
-            } else {
-                Result<grammar.CompiledGrammar, Error>.Err(Error.Internal {
-                    msg: "tokenizer is missing required Qwen4 tool-call control tokens",
-                })
-            }
-        }
-        .ToolFunction { name } => {
-            if !is_qwen4 {
-                Result<grammar.CompiledGrammar, Error>.Err(Error.BadRequest {
-                    msg: "forced tool calls are only supported on Qwen4 models",
-                })
-            } else if ctrl is .Some(c) {
-                try {
-                    let defs = extract_tool_defs(tools)?
-                    let g = try {
-                        grammar.compile_qwen4_tool_call(defs.view_of(), .Some(name.clone()), c, enable_thinking)?
-                    } catch {
-                        ge => fail map_grammar_error(ge)
-                    }
-                    Result<grammar.CompiledGrammar, Error>.Ok(move g)
-                } catch {
-                    e => Result<grammar.CompiledGrammar, Error>.Err(e)
-                }
-            } else {
-                Result<grammar.CompiledGrammar, Error>.Err(Error.Internal {
-                    msg: "tokenizer is missing required Qwen4 tool-call control tokens",
-                })
-            }
+        .ToolRequired | .ToolFunction { .. } => {
+            Result<grammar.CompiledGrammar, Error>.Err(Error.BadRequest {
+                msg: "forced tool calls are only supported on Qwen4 models",
+            })
         }
     }
-
     match move compiled_res {
         .Ok(compiled) => Option<grammar.Matcher>.Some(grammar.Matcher.new(move vocab, move compiled))
         .Err(err) => {
             std.sync.Shared.release(move vocab)
             fail err
+        }
+    }
+}
+
+/// Compiles Qwen4 forced tool-call grammar constraints into a `grammar.Matcher`.
+pub fn compile_qwen4_tool_matcher(
+    tools: [ToolSchema],
+    forced_name: Option<str>,
+    move vocab: std.sync.Shared<grammar.VocabIndex>,
+    ctrl: tokenizer.Qwen4ControlIds,
+    enable_thinking: bool,
+) -> Option<grammar.Matcher> fails { Error } {
+    let compiled_res: Result<grammar.CompiledGrammar, Error> = try {
+        let defs = extract_tool_defs(tools)?
+        let g = try {
+            grammar.compile_qwen4_tool_call(defs.view_of(), forced_name, ctrl, enable_thinking)?
+        } catch {
+            ge => fail map_grammar_error(ge)
+        }
+        Result<grammar.CompiledGrammar, Error>.Ok(move g)
+    } catch {
+        e => Result<grammar.CompiledGrammar, Error>.Err(e)
+    }
+    match move compiled_res {
+        .Ok(compiled) => Option<grammar.Matcher>.Some(grammar.Matcher.new(move vocab, move compiled))
+        .Err(err) => {
+            std.sync.Shared.release(move vocab)
+            fail err
+        }
+    }
+}
+
+/// Legacy compatibility shim for existing unit tests; callers should use
+/// `ChatProtocol.compile_structured_matcher`.
+pub fn compile_structured_matcher(
+    spec: StructuredConstraintSpec,
+    tools: [ToolSchema],
+    move vocab: std.sync.Shared<grammar.VocabIndex>,
+    is_qwen4: bool,
+    enable_thinking: bool,
+    ctrl: Option<tokenizer.Qwen4ControlIds>,
+) -> Option<grammar.Matcher> fails { Error } {
+    match spec {
+        .None => {
+            std.sync.Shared.release(move vocab)
+            .None
+        }
+        .JsonObject | .JsonSchema { .. } => {
+            let allow_thinking = enable_thinking && ctrl.is_some()
+            let think_close_id = match ctrl {
+                .Some(c) => c.think_close
+                .None => 0u32
+            }
+            compile_json_structured_matcher(spec, move vocab, allow_thinking, think_close_id)?
+        }
+        .ToolRequired => {
+            if !is_qwen4 {
+                std.sync.Shared.release(move vocab)
+                fail Error.BadRequest { msg: "forced tool calls are only supported on Qwen4 models" }
+            }
+            let .Some(c) = ctrl else {
+                std.sync.Shared.release(move vocab)
+                fail Error.Internal { msg: "tokenizer is missing required Qwen4 tool-call control tokens" }
+            }
+            compile_qwen4_tool_matcher(tools, .None, move vocab, c, enable_thinking)?
+        }
+        .ToolFunction { name } => {
+            if !is_qwen4 {
+                std.sync.Shared.release(move vocab)
+                fail Error.BadRequest { msg: "forced tool calls are only supported on Qwen4 models" }
+            }
+            let .Some(c) = ctrl else {
+                std.sync.Shared.release(move vocab)
+                fail Error.Internal { msg: "tokenizer is missing required Qwen4 tool-call control tokens" }
+            }
+            compile_qwen4_tool_matcher(tools, .Some(name.clone()), move vocab, c, enable_thinking)?
         }
     }
 }
