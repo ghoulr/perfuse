@@ -114,14 +114,44 @@ __device__ __forceinline__ void mma_m16n8k16_f16(float* c, const uint32_t* a, ui
 
 // Loads Q[8, 256] for one token's 8 GQA heads into the m16n8k16 B operand registers q[16][2].
 // Lane (g = lane >> 2, t = lane & 3) owns head h = g and elements {16*j + 2*t + {0,1}, +8}.
+// When Int4KV=true, applies normalized H32 rotation in FP32 on each 32-element group once.
+template <bool Int4KV = false>
 __device__ __forceinline__ void load_q_gqa8_b(uint32_t q[16][2], const __half* q_token_group, int lane) {
     const int g = lane >> 2;
     const int t = lane & 3;
     const uint32_t* q_row = reinterpret_cast<const uint32_t*>(q_token_group + g * 256);
-    #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        q[j][0] = q_row[j * 8 + t];
-        q[j][1] = q_row[j * 8 + t + 4];
+    if constexpr (!Int4KV) {
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            q[j][0] = q_row[j * 8 + t];
+            q[j][1] = q_row[j * 8 + t + 4];
+        }
+    } else {
+        auto unpack_h2 = [](uint32_t bits) -> float2 {
+            __half lo = __ushort_as_half(static_cast<uint16_t>(bits & 0xFFFFu));
+            __half hi = __ushort_as_half(static_cast<uint16_t>(bits >> 16));
+            return make_float2(__half2float(lo), __half2float(hi));
+        };
+        auto pack_h2 = [](float a, float b) -> uint32_t {
+            a = qwen4_kv::clamp_fp16(a);
+            b = qwen4_kv::clamp_fp16(b);
+            return pair_bits_f16(__float2half_rn(a), __float2half_rn(b));
+        };
+        #pragma unroll
+        for (int grp32 = 0; grp32 < 8; ++grp32) {
+            const int j0 = grp32 * 2;
+            const int j1 = j0 + 1;
+            float2 f0 = unpack_h2(q_row[j0 * 8 + t]);
+            float2 f1 = unpack_h2(q_row[j0 * 8 + t + 4]);
+            float2 f2 = unpack_h2(q_row[j1 * 8 + t]);
+            float2 f3 = unpack_h2(q_row[j1 * 8 + t + 4]);
+            float v[8] = {f0.x, f0.y, f1.x, f1.y, f2.x, f2.y, f3.x, f3.y};
+            qwen4_kv::hadamard32_8x4(v, lane, qwen4_kv::INV_SQRT32);
+            q[j0][0] = pack_h2(v[0], v[1]);
+            q[j0][1] = pack_h2(v[2], v[3]);
+            q[j1][0] = pack_h2(v[4], v[5]);
+            q[j1][1] = pack_h2(v[6], v[7]);
+        }
     }
 }
 
@@ -324,7 +354,8 @@ struct OnlineSoftmaxD256Trans {
     }
 
     // Transposes O^T[256, 8] through a warp-private 4 KiB FP16 buffer and writes coalesced 16B stores.
-    template <bool ClampFinite = false>
+    // When Int4KV=true, applies inverse H32 in FP32 on each 32-element group before FP16 clamping.
+    template <bool Int4KV = false>
     __device__ __forceinline__ void store_gqa8(
         __half (*smem_out_warp)[256],
         __half* out_tok_group,
@@ -337,19 +368,42 @@ struct OnlineSoftmaxD256Trans {
         const float inv0 = (sums[0] > 0.0f) ? (1.0f / sums[0]) : 0.0f;
         const float inv1 = (sums[1] > 0.0f) ? (1.0f / sums[1]) : 0.0f;
         auto to_h = [](float v) -> __half {
-            if constexpr (ClampFinite) {
-                v = fminf(fmaxf(v, -65504.0f), 65504.0f);
+            if constexpr (Int4KV) {
+                v = qwen4_kv::clamp_fp16(v);
             }
             return __float2half(v);
         };
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            int d0 = j * 16 + g;
-            int d1 = d0 + 8;
-            smem_out_warp[h0][d0] = to_h(acc[j][0] * inv0);
-            smem_out_warp[h1][d0] = to_h(acc[j][1] * inv1);
-            smem_out_warp[h0][d1] = to_h(acc[j][2] * inv0);
-            smem_out_warp[h1][d1] = to_h(acc[j][3] * inv1);
+        if constexpr (!Int4KV) {
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                int d0 = j * 16 + g;
+                int d1 = d0 + 8;
+                smem_out_warp[h0][d0] = to_h(acc[j][0] * inv0);
+                smem_out_warp[h1][d0] = to_h(acc[j][1] * inv1);
+                smem_out_warp[h0][d1] = to_h(acc[j][2] * inv0);
+                smem_out_warp[h1][d1] = to_h(acc[j][3] * inv1);
+            }
+        } else {
+            const float s0 = inv0 * qwen4_kv::INV_SQRT32;
+            const float s1 = inv1 * qwen4_kv::INV_SQRT32;
+            #pragma unroll
+            for (int grp32 = 0; grp32 < 8; ++grp32) {
+                const int j0 = grp32 * 2;
+                const int j1 = j0 + 1;
+                const int base = grp32 * 32 + g;
+                float v0[4] = {acc[j0][0], acc[j0][2], acc[j1][0], acc[j1][2]};
+                float v1[4] = {acc[j0][1], acc[j0][3], acc[j1][1], acc[j1][3]};
+                qwen4_kv::hadamard32_4x8(v0, lane, s0);
+                qwen4_kv::hadamard32_4x8(v1, lane, s1);
+                smem_out_warp[h0][base]      = to_h(v0[0]);
+                smem_out_warp[h0][base + 8]  = to_h(v0[1]);
+                smem_out_warp[h0][base + 16] = to_h(v0[2]);
+                smem_out_warp[h0][base + 24] = to_h(v0[3]);
+                smem_out_warp[h1][base]      = to_h(v1[0]);
+                smem_out_warp[h1][base + 8]  = to_h(v1[1]);
+                smem_out_warp[h1][base + 16] = to_h(v1[2]);
+                smem_out_warp[h1][base + 24] = to_h(v1[3]);
+            }
         }
         __syncwarp();
         #pragma unroll
@@ -416,7 +470,7 @@ __device__ __forceinline__ void load_kv_half128(
 template <int Steps>
 struct Int4HalfPrefetch {
     uint4 w[Steps];
-    uint32_t pm[Steps];
+    uint16_t sc[Steps];
 };
 
 // Issues non-blocking L1/L2-cached global loads for half-D INT4 tiles into registers.
@@ -439,16 +493,16 @@ __device__ __forceinline__ Int4HalfPrefetch<BK / 32> prefetch_int4_half128(
         if (slot >= 0) {
             const qwen4_kv::QuantTileD256* tile = cache_head_base + static_cast<size_t>(slot);
             const uint4* wp = reinterpret_cast<const uint4*>(tile->packed) + u4_off;
-            const uint32_t* pp = reinterpret_cast<const uint32_t*>(tile->params) + u4_off;
+            const uint16_t* sp = reinterpret_cast<const uint16_t*>(tile->scales) + u4_off;
             asm volatile("ld.global.ca.v4.u32 {%0, %1, %2, %3}, [%4];\n"
                          : "=r"(out.w[s].x), "=r"(out.w[s].y), "=r"(out.w[s].z), "=r"(out.w[s].w)
                          : "l"(wp));
-            asm volatile("ld.global.ca.u32 %0, [%1];\n"
-                         : "=r"(out.pm[s])
-                         : "l"(pp));
+            asm volatile("ld.global.ca.u16 %0, [%1];\n"
+                         : "=h"(out.sc[s])
+                         : "l"(sp));
         } else {
             out.w[s] = make_uint4(0u, 0u, 0u, 0u);
-            out.pm[s] = 0u;
+            out.sc[s] = 0u;
         }
     }
 #else
@@ -456,26 +510,29 @@ __device__ __forceinline__ Int4HalfPrefetch<BK / 32> prefetch_int4_half128(
     #pragma unroll
     for (int s = 0; s < Steps; ++s) {
         out.w[s] = make_uint4(0u, 0u, 0u, 0u);
-        out.pm[s] = 0u;
+        out.sc[s] = 0u;
     }
 #endif
     return out;
 }
 
-// Dequantizes 8 unsigned 4-bit nibbles with fused FP16 FMA: min + q * scale.
-__device__ __forceinline__ uint4 dequant_u4x8_to_fp16x8(uint32_t w, uint32_t scale2, uint32_t min2) {
+// Dequantizes 8 unsigned 4-bit nibbles in FP16x2 without pre-scaling `scale`:
+//   (64.0 + 2*q/16) - 64.9375 = (2*q - 15) / 16 = (q - 7.5) / 8 (exact FP16 for q in [0..15]),
+// then multiplies directly by the raw FP16 scale to preserve subnormal precision and odd symmetry.
+__device__ __forceinline__ uint4 dequant_u4x8_to_fp16x8(uint32_t w, uint32_t scale2) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr uint32_t MAGIC = 0x64006400u; // __half2(1024.0, 1024.0); exact for q in [0..15]
+    constexpr uint32_t MAGIC = 0x54005400u;     // __half2(64.0, 64.0); 1 ULP = 1/16
+    constexpr uint32_t MAGIC_SUB = 0x540F540Fu; // __half2(64.9375, 64.9375) = 64 + 15/16
     auto cvt = [&](uint32_t u) -> uint32_t {
-        uint32_t q, r;
-        asm("sub.f16x2 %0, %1, %2;" : "=r"(q) : "r"(u), "r"(MAGIC));
-        asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(q), "r"(scale2), "r"(min2));
+        uint32_t norm, r;
+        asm("sub.f16x2 %0, %1, %2;" : "=r"(norm) : "r"(u), "r"(MAGIC_SUB));
+        asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(r) : "r"(norm), "r"(scale2));
         return r;
     };
-    const uint32_t r04 = cvt((w & 0x000F000Fu) | MAGIC);
-    const uint32_t r15 = cvt(((w >> 4) & 0x000F000Fu) | MAGIC);
-    const uint32_t r26 = cvt(((w >> 8) & 0x000F000Fu) | MAGIC);
-    const uint32_t r37 = cvt(((w >> 12) & 0x000F000Fu) | MAGIC);
+    const uint32_t r04 = cvt(((w << 1) & 0x001E001Eu) | MAGIC);
+    const uint32_t r15 = cvt(((w >> 3) & 0x001E001Eu) | MAGIC);
+    const uint32_t r26 = cvt(((w >> 7) & 0x001E001Eu) | MAGIC);
+    const uint32_t r37 = cvt(((w >> 11) & 0x001E001Eu) | MAGIC);
     return make_uint4(
         __byte_perm(r04, r15, 0x5410u),
         __byte_perm(r26, r37, 0x5410u),
@@ -483,7 +540,7 @@ __device__ __forceinline__ uint4 dequant_u4x8_to_fp16x8(uint32_t w, uint32_t sca
         __byte_perm(r26, r37, 0x7632u)
     );
 #else
-    (void)w; (void)scale2; (void)min2;
+    (void)w; (void)scale2;
     return make_uint4(0u, 0u, 0u, 0u);
 #endif
 }
@@ -510,18 +567,17 @@ __device__ __forceinline__ void dequant_store_int4_half128(
     for (int s = 0; s < Steps; ++s) {
         const int smem_r = s * 32 + r0;
         const int swiz = smem_r & 7;
-        const uint32_t pm = pref.pm[s];
-        const uint32_t scale2 = __byte_perm(pm, pm, 0x1010u);
-        const uint32_t min2 = __byte_perm(pm, pm, 0x3232u);
+        const uint32_t sc = static_cast<uint32_t>(pref.sc[s]);
+        const uint32_t scale2 = (sc << 16) | sc;
         const uint4 w4 = pref.w[s];
         const uint32_t w0 = flip ? w4.z : w4.x;
         const uint32_t w1 = flip ? w4.w : w4.y;
         const uint32_t w2 = flip ? w4.x : w4.z;
         const uint32_t w3 = flip ? w4.y : w4.w;
-        smem[smem_r][c0 ^ swiz] = dequant_u4x8_to_fp16x8(w0, scale2, min2);
-        smem[smem_r][c1 ^ swiz] = dequant_u4x8_to_fp16x8(w1, scale2, min2);
-        smem[smem_r][c2 ^ swiz] = dequant_u4x8_to_fp16x8(w2, scale2, min2);
-        smem[smem_r][c3 ^ swiz] = dequant_u4x8_to_fp16x8(w3, scale2, min2);
+        smem[smem_r][c0 ^ swiz] = dequant_u4x8_to_fp16x8(w0, scale2);
+        smem[smem_r][c1 ^ swiz] = dequant_u4x8_to_fp16x8(w1, scale2);
+        smem[smem_r][c2 ^ swiz] = dequant_u4x8_to_fp16x8(w2, scale2);
+        smem[smem_r][c3 ^ swiz] = dequant_u4x8_to_fp16x8(w3, scale2);
     }
 }
 
@@ -593,7 +649,7 @@ void qwen4_prefill_d256_gqa8_dense_kernel(
 
     uint32_t q[16][2];
     if (my_dense && my_attend_len > 0) {
-        load_q_gqa8_b(q, q_buf + (static_cast<size_t>(my_tok) * num_heads + head_base) * 256, lane);
+        load_q_gqa8_b<Int4KV>(q, q_buf + (static_cast<size_t>(my_tok) * num_heads + head_base) * 256, lane);
     }
 
     const int32_t* seq_blocks = block_tables + static_cast<size_t>(seq) * max_blocks_per_seq;
@@ -972,7 +1028,7 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
     constexpr int WIN_POOLS = WIN_WORDS * 8;
 
     // Process longer tiles first. Interleave both KV heads for L2 reuse up to
-    // ~64 MiB (FP16) or ~80 MiB (INT4), then visit one KV head at a time.
+    // ~64 MiB (FP16) or ~72 MiB (INT4), then visit one KV head at a time.
     constexpr uint32_t max_interleaved = Int4KV ? 131072 : 32768;
     uint32_t tile_idx = gridDim.x - 1 - blockIdx.x;
     int grp = blockIdx.y;
@@ -1014,7 +1070,7 @@ void qwen4_prefill_d256_gqa8_sparse_union_kernel(
 
     uint32_t q[16][2];
     if (my_sparse && my_attend_len > 0) {
-        load_q_gqa8_b(q, q_buf + (static_cast<size_t>(my_tok) * num_heads + head_base) * 256, lane);
+        load_q_gqa8_b<Int4KV>(q, q_buf + (static_cast<size_t>(my_tok) * num_heads + head_base) * 256, lane);
     }
 
     const int32_t* seq_blocks = block_tables + static_cast<size_t>(seq) * max_blocks_per_seq;
@@ -1407,7 +1463,7 @@ void qwen4_prefill_d256_gqa8_sparse_kernel(
 
     uint32_t q[16][2];
     if (total_toks > 0) {
-        load_q_gqa8_b(q, q_buf + (static_cast<size_t>(t) * num_heads + head_base) * 256, lane);
+        load_q_gqa8_b<Int4KV>(q, q_buf + (static_cast<size_t>(t) * num_heads + head_base) * 256, lane);
     }
 
     const int32_t* seq_blocks = block_tables + static_cast<size_t>(seq) * max_blocks_per_seq;
@@ -1652,21 +1708,31 @@ void qwen4_prefill_d256_gqa8_sparse_kernel(
             }
         }
         const float inv_sum = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
-        Half8 out_pack;
         const int d_base = lane * 8;
+        float r[8];
         #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            float v0 = 0.0f, v1 = 0.0f;
+        for (int k = 0; k < 8; ++k) {
+            float v = 0.0f;
             #pragma unroll
             for (int w = 0; w < 4; ++w) {
-                v0 += smem.merge[w][h][d_base + 2 * k] * wt[w];
-                v1 += smem.merge[w][h][d_base + 2 * k + 1] * wt[w];
+                v += smem.merge[w][h][d_base + k] * wt[w];
             }
-            float r0 = v0 * inv_sum;
-            float r1 = v1 * inv_sum;
+            r[k] = v;
+        }
+        if constexpr (Int4KV) {
+            qwen4_kv::hadamard32_8x4(r, lane, inv_sum * qwen4_kv::INV_SQRT32);
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) r[k] *= inv_sum;
+        }
+        Half8 out_pack;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float r0 = r[2 * k];
+            float r1 = r[2 * k + 1];
             if constexpr (Int4KV) {
-                r0 = fminf(fmaxf(r0, -65504.0f), 65504.0f);
-                r1 = fminf(fmaxf(r1, -65504.0f), 65504.0f);
+                r0 = qwen4_kv::clamp_fp16(r0);
+                r1 = qwen4_kv::clamp_fp16(r1);
             }
             out_pack.v[k] = __floats2half2_rn(r0, r1);
         }

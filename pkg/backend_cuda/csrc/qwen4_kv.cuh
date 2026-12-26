@@ -13,19 +13,21 @@ constexpr int HEAD_DIM = 256;
 constexpr int GROUP_SIZE = 32;
 constexpr int NUM_GROUPS = HEAD_DIM / GROUP_SIZE; // 8
 constexpr int WORDS_PER_TOKEN = HEAD_DIM / 8;     // 32
+constexpr float INV_SQRT32 = 0.17677669529663688f; // 1.0f / sqrtf(32.0f)
 
-// Asymmetric per-group (G=32) INT4 KV tile for one (block, kv_head, offset) token.
-// Layout: 128 bytes packed unsigned 4-bit nibbles + 32 bytes FP16 (scale, min) pairs.
-// Total: 160 bytes (3.2x smaller than 512-byte FP16), 16-byte aligned for cp.async.cg.
+// H32 Walsh-Hadamard rotated, midpoint symmetric per-group (G=32) INT4 KV tile
+// for one (block, kv_head, offset) token.
+// Layout: 128 bytes packed unsigned 4-bit nibbles + 16 bytes FP16 absmax scales.
+// Total: 144 bytes (3.56x smaller than 512-byte FP16), 16-byte aligned for cp.async.cg.
 struct alignas(16) QuantTileD256 {
-    uint32_t packed[WORDS_PER_TOKEN]; // packed[i]: 8 nibbles for dims [8*i .. 8*i+7]
-    __half2 params[NUM_GROUPS];       // params[g]: (scale, min) for dims [32*g .. 32*g+31]
+    uint32_t packed[WORDS_PER_TOKEN]; // packed[i]: 8 nibbles for rotated dims [8*i .. 8*i+7]
+    fp16 scales[NUM_GROUPS];          // scales[g]: FP16 absmax for rotated dims [32*g .. 32*g+31]
 };
 
-static_assert(sizeof(QuantTileD256) == 160, "QuantTileD256 must be 160 bytes");
+static_assert(sizeof(QuantTileD256) == 144, "QuantTileD256 must be 144 bytes");
 static_assert(alignof(QuantTileD256) == 16, "QuantTileD256 must be 16-byte aligned");
-static_assert(offsetof(QuantTileD256, params) == 128, "QuantTileD256 params offset must be 128");
-static_assert(sizeof(QuantTileD256) == 10 * sizeof(uint4), "QuantTileD256 must span 10 uint4 vectors");
+static_assert(offsetof(QuantTileD256, scales) == 128, "QuantTileD256 scales offset must be 128");
+static_assert(sizeof(QuantTileD256) == 9 * sizeof(uint4), "QuantTileD256 must span 9 uint4 vectors");
 
 struct alignas(32) Partial256 {
     float values[HEAD_DIM];
@@ -88,34 +90,109 @@ __device__ __forceinline__ int sparse_block_chunk(int n_sel, int partitions) {
     return max(2, (n_sel + partitions - 1) / partitions);
 }
 
-// Quantizes one 32-element group held across the 32 lanes of a warp into QuantTileD256.
-// Quantizes against the FP16-rounded (scale, min) so dequantization error is minimized.
+// Normalized 32-point Walsh-Hadamard transform R = H_32 / sqrt(32) across the 32 lanes of a warp.
+// Lane i in [0..31] holds element i. R is symmetric orthogonal (R^T = R, R^2 = I).
+__device__ __forceinline__ float hadamard32_warp(float v, int lane) {
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        float peer = __shfl_xor_sync(0xffffffff, v, off);
+        float sign = (lane & off) ? -1.0f : 1.0f;
+        v = fmaf(v, sign, peer);
+    }
+    return v * INV_SQRT32;
+}
+
+// 32-point Walsh-Hadamard transform across 4 consecutive lanes (lane & 3) each holding 8 elements.
+// Valid for any layout whose 3 in-register bit axes (k in 0..7) and 2 subwarp bit axes (lane & 3)
+// partition the 5 bit positions of the 32-element group index.
+__device__ __forceinline__ void hadamard32_8x4(float v[8], int lane, float scale) {
+    float a0 = v[0] + v[1], a1 = v[0] - v[1];
+    float a2 = v[2] + v[3], a3 = v[2] - v[3];
+    float a4 = v[4] + v[5], a5 = v[4] - v[5];
+    float a6 = v[6] + v[7], a7 = v[6] - v[7];
+
+    float b0 = a0 + a2, b2 = a0 - a2;
+    float b1 = a1 + a3, b3 = a1 - a3;
+    float b4 = a4 + a6, b6 = a4 - a6;
+    float b5 = a5 + a7, b7 = a5 - a7;
+
+    v[0] = b0 + b4; v[4] = b0 - b4;
+    v[1] = b1 + b5; v[5] = b1 - b5;
+    v[2] = b2 + b6; v[6] = b2 - b6;
+    v[3] = b3 + b7; v[7] = b3 - b7;
+
+    const float s1 = (lane & 1) ? -1.0f : 1.0f;
+    const float s2 = (lane & 2) ? -1.0f : 1.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        v[k] = fmaf(v[k], s1, __shfl_xor_sync(0xffffffff, v[k], 1));
+    }
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        v[k] = fmaf(v[k], s2, __shfl_xor_sync(0xffffffff, v[k], 2));
+    }
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        v[k] *= scale;
+    }
+}
+
+// 32-point Walsh-Hadamard transform across 8 stride-4 lanes (g = lane >> 2 in [0..7]) each
+// holding 4 elements at group-local offsets {g, g+8, g+16, g+24} (m16n8k16 transposed O layout).
+__device__ __forceinline__ void hadamard32_4x8(float v[4], int lane, float scale) {
+    float a0 = v[0] + v[1], a1 = v[0] - v[1];
+    float a2 = v[2] + v[3], a3 = v[2] - v[3];
+    v[0] = a0 + a2; v[2] = a0 - a2;
+    v[1] = a1 + a3; v[3] = a1 - a3;
+
+    const float s0 = (lane & 4) ? -1.0f : 1.0f;
+    const float s1 = (lane & 8) ? -1.0f : 1.0f;
+    const float s2 = (lane & 16) ? -1.0f : 1.0f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        v[k] = fmaf(v[k], s0, __shfl_xor_sync(0xffffffff, v[k], 4));
+    }
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        v[k] = fmaf(v[k], s1, __shfl_xor_sync(0xffffffff, v[k], 8));
+    }
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        v[k] = fmaf(v[k], s2, __shfl_xor_sync(0xffffffff, v[k], 16));
+    }
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        v[k] *= scale;
+    }
+}
+
+// Clamps magnitudes exceeding FP16 range to +-65504 while preserving NaN (fast-fail).
+__device__ __forceinline__ float clamp_fp16(float v) {
+    if (v > 65504.0f) return 65504.0f;
+    if (v < -65504.0f) return -65504.0f;
+    return v;
+}
+
+// Rotates one 32-element group held across the 32 lanes of a warp via normalized H32 and
+// writes midpoint symmetric 4-bit nibbles + FP16 absmax scale into QuantTileD256.
+// Decode grid: val = (float(q) - 7.5f) * (scale * 0.125f).
 __device__ __forceinline__ void quantize_write_group32(
     float val,
     QuantTileD256* dst,
     int group_idx,
     int lane
 ) {
-    float mn = warp_min(val);
-    float mx = warp_max(val);
-    mn = fminf(fmaxf(mn, -65504.0f), 65504.0f);
-    mx = fminf(fmaxf(mx, -65504.0f), 65504.0f);
-
-    fp16 min_h = __float2half(mn);
-    float min_f = __half2float(min_h);
-    float range = fmaxf(mx - min_f, 0.0f);
-    fp16 scale_h = __float2half(range * (1.0f / 15.0f));
+    float r = hadamard32_warp(val, lane);
+    float absmax = warp_max(fabsf(r));
+    if (absmax > 65504.0f) absmax = 65504.0f;
+    fp16 scale_h = __float2half_rn(absmax);
     float scale_f = __half2float(scale_h);
-    // Guard against FP16 scale rounding up so min + 15 * scale never overflows FP16 max.
-    if (scale_f > 0.0f && min_f + 15.0f * scale_f > 65504.0f) {
-        scale_h = __ushort_as_half(static_cast<uint16_t>(__half_as_ushort(scale_h) - 1u));
-        scale_f = __half2float(scale_h);
-    }
 
     uint32_t q = 0u;
     if (scale_f > 0.0f) {
-        float qf = rintf((val - min_f) / scale_f);
-        int qi = static_cast<int>(fminf(fmaxf(qf, 0.0f), 15.0f));
+        float norm_v = fminf(fmaxf(r / scale_f, -1.0f), 1.0f);
+        int qi = __float2int_rd(fmaf(norm_v, 8.0f, 8.0f));
+        qi = max(0, min(15, qi));
         q = static_cast<uint32_t>(qi);
     }
 
@@ -128,7 +205,7 @@ __device__ __forceinline__ void quantize_write_group32(
         dst->packed[group_idx * 4 + (lane >> 3)] = packed;
     }
     if (lane == 0) {
-        dst->params[group_idx] = __halves2half2(scale_h, min_h);
+        dst->scales[group_idx] = scale_h;
     }
 }
 
@@ -608,14 +685,19 @@ __global__ void paged_attention_d256_gqa8_int4_kernel(
         q_buf + (static_cast<size_t>(t) * num_heads + head) * HEAD_DIM)[lane];
     const __half2* q_h2 = reinterpret_cast<const __half2*>(&q_raw);
     float q_reg[8];
-    float q_sum_lane = 0.0f;
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
         float2 f = __half22float2(q_h2[k]);
-        q_reg[2 * k] = f.x * scale;
-        q_reg[2 * k + 1] = f.y * scale;
-        q_sum_lane += q_reg[2 * k] + q_reg[2 * k + 1];
+        q_reg[2 * k] = f.x;
+        q_reg[2 * k + 1] = f.y;
     }
+    hadamard32_8x4(q_reg, lane, scale * INV_SQRT32);
+    float q_sum_lane = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        q_sum_lane += q_reg[k];
+    }
+    const float q_bias_lane = -7.5f * q_sum_lane;
 
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float m_max = -INFINITY;
@@ -645,10 +727,10 @@ __global__ void paged_attention_d256_gqa8_int4_kernel(
             int phys_blk = (block_size == 16) ? seq_blocks[kv_pos >> 4] : seq_blocks[kv_pos / block_size];
             int blk_off = (block_size == 16) ? (kv_pos & 15) : (kv_pos % block_size);
             size_t kv_tile = (static_cast<size_t>(phys_blk) * num_kv_heads + kv_head) * block_size + blk_off;
-            if (lane < 10) {
+            if (lane < 9) {
                 cp_async_cg(reinterpret_cast<uint4*>(&smem_k[buf][wid]) + lane,
                             reinterpret_cast<const uint4*>(k_cache + kv_tile) + lane);
-            } else if (lane >= 16 && lane < 26) {
+            } else if (lane >= 16 && lane < 25) {
                 int v_lane = lane - 16;
                 cp_async_cg(reinterpret_cast<uint4*>(&smem_v[buf][wid]) + v_lane,
                             reinterpret_cast<const uint4*>(v_cache + kv_tile) + v_lane);
@@ -675,14 +757,14 @@ __global__ void paged_attention_d256_gqa8_int4_kernel(
         int valid = min(8, total_part_toks - tile * 8);
         auto attend_smem = [&](int i) {
             uint32_t k_word = smem_k[cur][i].packed[lane];
-            float2 k_pm = __half22float2(smem_k[cur][i].params[group_idx]);
-            float dot_q = 0.0f;
+            float k_step = __half2float(smem_k[cur][i].scales[group_idx]) * 0.125f;
+            float dot_q = q_bias_lane;
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
                 float qv = static_cast<float>((k_word >> (k * 4)) & 0xFu);
                 dot_q = fmaf(q_reg[k], qv, dot_q);
             }
-            float score = warp_sum(fmaf(dot_q, k_pm.x, q_sum_lane * k_pm.y));
+            float score = warp_sum(dot_q * k_step);
             float m_new = fmaxf(m_max, score);
             float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
             float p = expf(score - m_new);
@@ -690,13 +772,13 @@ __global__ void paged_attention_d256_gqa8_int4_kernel(
             m_max = m_new;
 
             uint32_t v_word = smem_v[cur][i].packed[lane];
-            float2 v_pm = __half22float2(smem_v[cur][i].params[group_idx]);
-            float p_scale = p * v_pm.x;
-            float p_min = p * v_pm.y;
+            float v_step = __half2float(smem_v[cur][i].scales[group_idx]) * 0.125f;
+            float p_scale = p * v_step;
+            float p_off = -7.5f * p_scale;
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
                 float vv = static_cast<float>((v_word >> (k * 4)) & 0xFu);
-                acc[k] = fmaf(acc[k], alpha, fmaf(p_scale, vv, p_min));
+                acc[k] = fmaf(acc[k], alpha, fmaf(p_scale, vv, p_off));
             }
         };
         if (valid == 8) {
@@ -724,10 +806,11 @@ __global__ void paged_attention_d256_gqa8_int4_kernel(
 
     fp16* out_ptr = attn_out + (static_cast<size_t>(t) * num_heads + head) * HEAD_DIM;
     float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    hadamard32_8x4(acc, lane, inv_l * INV_SQRT32);
     alignas(16) __half2 out_h2[4];
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        out_h2[k] = __floats2half2_rn(acc[2 * k] * inv_l, acc[2 * k + 1] * inv_l);
+        out_h2[k] = __floats2half2_rn(clamp_fp16(acc[2 * k]), clamp_fp16(acc[2 * k + 1]));
     }
     reinterpret_cast<uint4*>(out_ptr)[lane] = *reinterpret_cast<const uint4*>(out_h2);
 }
@@ -767,14 +850,19 @@ __global__ void paged_attention_d256_generic_int4_kernel(
         q_buf + (static_cast<size_t>(t) * num_heads + head) * HEAD_DIM)[lane];
     const __half2* q_h2 = reinterpret_cast<const __half2*>(&q_raw);
     float q_reg[8];
-    float q_sum_lane = 0.0f;
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
         float2 f = __half22float2(q_h2[k]);
-        q_reg[2 * k] = f.x * scale;
-        q_reg[2 * k + 1] = f.y * scale;
-        q_sum_lane += q_reg[2 * k] + q_reg[2 * k + 1];
+        q_reg[2 * k] = f.x;
+        q_reg[2 * k + 1] = f.y;
     }
+    hadamard32_8x4(q_reg, lane, scale * INV_SQRT32);
+    float q_sum_lane = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        q_sum_lane += q_reg[k];
+    }
+    const float q_bias_lane = -7.5f * q_sum_lane;
 
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float m_max = -INFINITY;
@@ -788,14 +876,14 @@ __global__ void paged_attention_d256_generic_int4_kernel(
         size_t kv_tile = (static_cast<size_t>(phys_blk) * num_kv_heads + kv_head) * block_size + blk_off;
 
         uint32_t k_word = k_cache[kv_tile].packed[lane];
-        float2 k_pm = __half22float2(k_cache[kv_tile].params[group_idx]);
-        float dot_q = 0.0f;
+        float k_step = __half2float(k_cache[kv_tile].scales[group_idx]) * 0.125f;
+        float dot_q = q_bias_lane;
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
             float qv = static_cast<float>((k_word >> (k * 4)) & 0xFu);
             dot_q = fmaf(q_reg[k], qv, dot_q);
         }
-        float score = warp_sum(fmaf(dot_q, k_pm.x, q_sum_lane * k_pm.y));
+        float score = warp_sum(dot_q * k_step);
         float m_new = fmaxf(m_max, score);
         float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
         float p = expf(score - m_new);
@@ -803,13 +891,13 @@ __global__ void paged_attention_d256_generic_int4_kernel(
         m_max = m_new;
 
         uint32_t v_word = v_cache[kv_tile].packed[lane];
-        float2 v_pm = __half22float2(v_cache[kv_tile].params[group_idx]);
-        float p_scale = p * v_pm.x;
-        float p_min = p * v_pm.y;
+        float v_step = __half2float(v_cache[kv_tile].scales[group_idx]) * 0.125f;
+        float p_scale = p * v_step;
+        float p_off = -7.5f * p_scale;
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
             float vv = static_cast<float>((v_word >> (k * 4)) & 0xFu);
-            acc[k] = fmaf(acc[k], alpha, fmaf(p_scale, vv, p_min));
+            acc[k] = fmaf(acc[k], alpha, fmaf(p_scale, vv, p_off));
         }
     };
 
@@ -834,18 +922,20 @@ __global__ void paged_attention_d256_generic_int4_kernel(
 
     fp16* out_ptr = attn_out + (static_cast<size_t>(t) * num_heads + head) * HEAD_DIM;
     float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    hadamard32_8x4(acc, lane, inv_l * INV_SQRT32);
     alignas(16) __half2 out_h2[4];
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        out_h2[k] = __floats2half2_rn(acc[2 * k] * inv_l, acc[2 * k + 1] * inv_l);
+        out_h2[k] = __floats2half2_rn(clamp_fp16(acc[2 * k]), clamp_fp16(acc[2 * k + 1]));
     }
     reinterpret_cast<uint4*>(out_ptr)[lane] = *reinterpret_cast<const uint4*>(out_h2);
 }
 
 // Merges up to 64 Split-K Partial256 blocks per (token, head) in FP32.
-// Shared by FP16 and INT4 D256 GQA-8 attention paths.
+// Shared by FP16 and INT4 D256 GQA-8 attention paths. When Int4KV=true, partials store
+// outputs in H32-rotated space and one inverse H32 is applied after merging.
 // Grid: (num_heads, T), Block: 256.
-template<bool Sparse>
+template<bool Sparse, bool Int4KV = false>
 __global__ void merge_d256_kernel(
     const Partial256* __restrict__ partials,
     const uint32_t* __restrict__ query_starts,
@@ -917,7 +1007,11 @@ __global__ void merge_d256_kernel(
         value += weights[i] * blocks[i].values[tid];
     }
     float inv_denom = (denominator > 0.0f) ? (1.0f / denominator) : 0.0f;
-    attn_out[row_idx * HEAD_DIM + tid] = __float2half(value * inv_denom);
+    float out_val = value * inv_denom;
+    if constexpr (Int4KV) {
+        out_val = clamp_fp16(hadamard32_warp(out_val, tid & 31));
+    }
+    attn_out[row_idx * HEAD_DIM + tid] = __float2half(out_val);
 }
 
 } // namespace qwen4_kv
