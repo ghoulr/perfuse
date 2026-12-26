@@ -9,7 +9,7 @@ priv const HELP: str = r#"Usage: perfuse-server --model DIR [options]
   --max-queue N              In-flight request limit (default 64)
   --max-seq-len N            Per-request context limit (default 4096)
   --num-kv-blocks N          Shared 16-token pages (default: one full context, at least 512)
-  --gpu-kv-blocks N          GPU hot KV blocks for Qwen4 INT4 tiered cache, 0=auto (default 0)
+  --gpu-kv-blocks N          GPU hot KV blocks for Qwen4 INT4 tiered cache (0=auto: full GPU when <=16384 blocks, else 4096 GPU hot blocks; set equal to num_kv_blocks to force full GPU)
   --max-batched-tokens N     Scheduler token budget per step (default 512)
   --kv-cache-dtype fp16|int4 KV format (default fp16; int4 for Qwen4)
   --image-max-pixels N       Per-image encoder pixel cap (default 0 uses the model limit)

@@ -3462,6 +3462,7 @@ struct Engine {
     int qsa_hist_len = 0;
     static constexpr int QSA_CHUNK_TOKENS = 256;
     int qsa_chunk_tokens() const {
+        if (!tiered_kv_active()) return QSA_CHUNK_TOKENS;
         const size_t max_pools = std::max<size_t>(1, qsa_effective_cap / cfg.indexer_compress_ratio);
         return (max_pools > 65536) ? 64 : QSA_CHUNK_TOKENS;
     }

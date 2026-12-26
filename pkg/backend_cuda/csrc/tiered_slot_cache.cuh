@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -16,7 +18,7 @@ namespace tiered_cache {
 // ============================================================================
 // Reusable GPU-Autonomous 2-Tier Slot Cache (GPU Hot L1 + Host Mapped Pinned L2)
 //
-// Designed as a minimal, CUDA-Graph-compatible primitive shared between:
+// Designed as a minimal primitive shared between:
 //   - Milestone N2: Qwen4 INT4 KV 1M-context tiered cache (virtual blocks -> GPU hot slots)
 //   - Future Milestone N4: MoE dynamic expert weight caching (virtual experts -> GPU hot slots)
 //
@@ -27,7 +29,10 @@ namespace tiered_cache {
 //   3. `pin_epoch[slot] == *cur_epoch` protects slots needed by the current step/layer from
 //      mid-step eviction; if all GPU slots are pinned, remaining misses fall back seamlessly
 //      to zero-copy mapped host reads without OOM.
-//   4. Zero CPU synchronization during promote/evict/invalidate; 100% CUDA Graph safe.
+//   4. `launch_promote_kv` (`tiered_kv_promote_plan_kernel` + `tiered_kv_promote_copy_kernel`)
+//      is 100% GPU-autonomous, performs zero CPU synchronization, and is CUDA Graph capturable.
+//   5. `TieredKvInvalidator::invalidate_async` uses an asynchronous host-pinned staging ring
+//      for CoW block copies and Strata L2 reloads and MUST NOT be called during CUDA Graph capture.
 // ============================================================================
 
 constexpr uint32_t MIN_GPU_KV_BLOCKS = 1024u;
@@ -38,7 +43,7 @@ constexpr uint32_t AUTO_GPU_KV_BLOCKS = 4096u;        // 64K hot tokens on GPU
 struct TieredSlotTableView {
     int32_t* virt_to_gpu;   // [num_virt_slots], -1 if cold on Host, >= 0 GPU slot if resident
     int32_t* gpu_to_virt;   // [num_gpu_slots],  -1 if free, else owning virt_slot
-    uint8_t* ref_bits;      // [num_gpu_slots],  Clock-LRU second-chance bit
+    uint32_t* ref_bits;     // [num_gpu_slots],  Clock-LRU second-chance bit (uint32 for atomicExch)
     uint32_t* pin_epoch;    // [num_gpu_slots],  step epoch pinning active slots
     uint32_t* clock_hand;   // [1] device counter
     uint32_t* cur_epoch;    // [1] monotonic step epoch (never 0 after start)
@@ -59,7 +64,7 @@ struct TieredKvLayerView {
     qwen4_kv::QuantTileD256* host_v;  // [num_virt_blocks, nkv, block_size] (mapped pinned dev ptr)
     int32_t* virt_to_gpu;             // [num_virt_blocks]
     int32_t* gpu_to_virt;             // [num_gpu_blocks]
-    uint8_t* ref_bits;                // [num_gpu_blocks]
+    uint32_t* ref_bits;               // [num_gpu_blocks]
     uint32_t* pin_epoch;              // [num_gpu_blocks]
     uint32_t* clock_hand;             // [1]
     uint32_t* cur_epoch;              // [1]
@@ -169,18 +174,30 @@ __global__ void tiered_kv_promote_plan_kernel(
 ) {
     const int tid = threadIdx.x;
     __shared__ uint32_t s_epoch;
+    __shared__ uint32_t s_wrapped;
     __shared__ uint32_t s_cold_cnt;
     __shared__ int32_t s_cold_queue[PROMOTE_MAX_COLD_QUEUE];
 
     if (tid == 0) {
         uint32_t ep = (*view.cur_epoch) + 1u;
-        if (ep == 0u) ep = 1u;
+        uint32_t wrapped = 0u;
+        if (ep == 0u) {
+            ep = 1u;
+            wrapped = 1u;
+        }
         *view.cur_epoch = ep;
         *d_promote_count = 0u;
         s_epoch = ep;
+        s_wrapped = wrapped;
         s_cold_cnt = 0u;
     }
     __syncthreads();
+    if (s_wrapped != 0u) {
+        for (int g = tid; g < view.num_gpu_blocks; g += blockDim.x) {
+            view.pin_epoch[g] = 0u;
+        }
+        __syncthreads();
+    }
 
     const uint32_t epoch = s_epoch;
     const int n_virt = view.num_virt_blocks;
@@ -189,9 +206,9 @@ __global__ void tiered_kv_promote_plan_kernel(
         if (vb < 0 || vb >= n_virt) return;
         const int32_t g = view.virt_to_gpu[vb];
         if (g >= 0) {
-            // Idempotent writes of constant values across threads hitting the same hot block.
-            view.ref_bits[g] = 1u;
-            view.pin_epoch[g] = epoch;
+            // Atomic hit updates avoid concurrent non-atomic stores when multiple pools/rows hit the same block.
+            atomicExch(&view.ref_bits[g], 1u);
+            atomicExch(&view.pin_epoch[g], epoch);
         } else {
             const uint32_t idx = atomicAdd(&s_cold_cnt, 1u);
             if (idx < static_cast<uint32_t>(PROMOTE_MAX_COLD_QUEUE)) {
@@ -359,6 +376,44 @@ inline void check_tiered_cuda(cudaError_t err, const char* what) {
     }
 }
 
+// Queries Linux /proc/meminfo MemAvailable in bytes (returns 0 if unreadable).
+inline uint64_t query_host_available_bytes() {
+    FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return 0ULL;
+    char line[256];
+    uint64_t avail_kb = 0ULL;
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::strncmp(line, "MemAvailable:", 13) == 0) {
+            unsigned long long val = 0ULL;
+            if (std::sscanf(line + 13, "%llu", &val) == 1) {
+                avail_kb = static_cast<uint64_t>(val);
+            }
+            break;
+        }
+    }
+    std::fclose(f);
+    return avail_kb * 1024ULL;
+}
+
+// Fast-fail guard before pinning large Host Mapped KV backing buffers so invalid configs
+// never pin all system RAM and trigger the OS OOM-killer.
+inline void check_host_pinned_budget(size_t required_bytes) {
+    if (required_bytes == 0) return;
+    const uint64_t avail = query_host_available_bytes();
+    if (avail == 0ULL) return;
+    // Keep at least 15% of MemAvailable unpinned for OS, process heap, and page cache.
+    const uint64_t safe_budget = (avail / 100ULL) * 85ULL;
+    if (static_cast<uint64_t>(required_bytes) > safe_budget) {
+        const uint64_t mib = 1024ULL * 1024ULL;
+        throw std::runtime_error(
+            "tiered KV host pinned allocation requires " +
+            std::to_string((required_bytes + mib - 1) / mib) +
+            " MiB, exceeding safe host memory budget (" +
+            std::to_string(safe_budget / mib) + " MiB of " +
+            std::to_string(avail / mib) + " MiB MemAvailable)");
+    }
+}
+
 struct TieredPromoteScratch {
     PromotePair* d_list = nullptr;
     uint32_t* d_count = nullptr;
@@ -418,7 +473,7 @@ struct TieredKvLayer {
     qwen4_kv::QuantTileD256* gpu_v = nullptr;
     int32_t* virt_to_gpu = nullptr;
     int32_t* gpu_to_virt = nullptr;
-    uint8_t* ref_bits = nullptr;
+    uint32_t* ref_bits = nullptr;
     uint32_t* pin_epoch = nullptr;
     uint32_t* clock_hand = nullptr;
     uint32_t* cur_epoch = nullptr;
@@ -518,7 +573,7 @@ struct TieredKvLayer {
 
             const size_t v2g_bytes = static_cast<size_t>(virt_blocks) * sizeof(int32_t);
             const size_t g2v_bytes = static_cast<size_t>(gpu_blocks) * sizeof(int32_t);
-            const size_t ref_bytes = static_cast<size_t>(gpu_blocks) * sizeof(uint8_t);
+            const size_t ref_bytes = static_cast<size_t>(gpu_blocks) * sizeof(uint32_t);
             const size_t ep_bytes = static_cast<size_t>(gpu_blocks) * sizeof(uint32_t);
 
             check_tiered_cuda(cudaMalloc(&virt_to_gpu, v2g_bytes), "alloc tiered virt_to_gpu");
@@ -685,7 +740,12 @@ public:
         check_tiered_cuda(cudaMemcpyAsync(slot.d_ids, slot.h_ids, count * sizeof(uint32_t),
                                           cudaMemcpyHostToDevice, stream),
                           "upload tiered invalidator block ids");
-        check_tiered_cuda(cudaEventRecord(slot.h2d_done, stream), "record tiered invalidator H2D");
+        cudaError_t ev_rc = cudaEventRecord(slot.h2d_done, stream);
+        if (ev_rc != cudaSuccess) {
+            // Drain the stream before throwing so slot.h_ids is never overwritten while an async H2D DMA is live.
+            (void)cudaStreamSynchronize(stream);
+            check_tiered_cuda(ev_rc, "record tiered invalidator H2D");
+        }
         slot.in_flight = true;
 
         const dim3 grid(static_cast<unsigned>((count + 255) / 256), static_cast<unsigned>(num_layers));
@@ -694,5 +754,59 @@ public:
         check_tiered_cuda(cudaGetLastError(), "tiered_kv_invalidate_layers_kernel");
     }
 };
+
+// Shared production CoW block copy with tiered cache coherency:
+// 1. Validate all src/dst virtual block indices (fast-fail before mutating any state).
+// 2. Invalidate destination GPU hot slots FIRST on compute_stream so if invalidation fails,
+//    Host backing remains untouched and consistent with GPU hot slots.
+// 3. Copy authoritative planes on compute_stream.
+template <typename KvPool>
+inline void tiered_cow_copy_blocks(
+    cudaStream_t compute_stream,
+    KvPool& kv_pool,
+    TieredKvInvalidator& invalidator,
+    uint32_t num_virt_blocks,
+    const uint32_t* src_blocks,
+    const uint32_t* dst_blocks,
+    size_t count
+) {
+    if (count == 0) return;
+    for (size_t i = 0; i < count; ++i) {
+        if (src_blocks[i] >= num_virt_blocks || dst_blocks[i] >= num_virt_blocks) {
+            throw std::runtime_error("copy_kv_blocks block index out of range");
+        }
+    }
+    if (invalidator.active()) {
+        invalidator.invalidate_async(compute_stream, dst_blocks, count);
+    }
+    kv_pool.copy_blocks(compute_stream, src_blocks, dst_blocks, count);
+}
+
+// Shared production Strata L2 -> L1 reload with tiered cache coherency:
+// 1. Validate all destination virtual block indices (fast-fail before mutating any state).
+// 2. Invalidate destination GPU hot slots FIRST on compute_stream (strictly ordered before io_stream).
+// 3. Enqueue async Strata reload on io_stream ordered after compute_stream.
+template <typename KvPool>
+inline uint64_t tiered_strata_load_async(
+    cudaStream_t compute_stream,
+    KvPool& kv_pool,
+    TieredKvInvalidator& invalidator,
+    uint32_t num_virt_blocks,
+    const uint32_t* host_slots,
+    const uint64_t* expected_gens,
+    const uint32_t* gpu_blocks,
+    size_t count
+) {
+    if (count == 0) throw std::runtime_error("load_kv_pages_async requires count > 0");
+    for (size_t i = 0; i < count; ++i) {
+        if (gpu_blocks[i] >= num_virt_blocks) {
+            throw std::runtime_error("load_kv_pages_async block/slot index out of range");
+        }
+    }
+    if (invalidator.active()) {
+        invalidator.invalidate_async(compute_stream, gpu_blocks, count);
+    }
+    return kv_pool.load_async(compute_stream, host_slots, expected_gens, gpu_blocks, count);
+}
 
 } // namespace tiered_cache

@@ -730,8 +730,12 @@ pub struct GenerateResult {
     pub finish_reason: FinishReason
 }
 
+pub const CLI_PREFILL_CHUNK_SIZE: u64 = 2048u64
+
 /// Submit the next decode before reading the previous result. The final lookahead
 /// (if EOS arrives early) is always collected, but never delivered to the caller.
+/// Long prompts (> CLI_PREFILL_CHUNK_SIZE) are prefilled in bounded chunks to avoid
+/// oversized scratchpad allocations (e.g. at 1M context).
 pub fn LoadedModel.generate_stream(
     m: LoadedModel,
     prompt_ids: [u32],
@@ -754,15 +758,46 @@ pub fn LoadedModel.generate_stream(
     defer m.release_images(move leases)
     let batch = StepBatch.new()
     let out: Vec<u32> = [0u32]
-    let pending: Option<StepTicket> = .None
     defer m.release_seq(1u64)
+
+    // Bounded chunked prefill for prompts exceeding CLI_PREFILL_CHUNK_SIZE.
+    // Intermediate chunks advance KV/recurrent state without sampling; the final chunk
+    // runs inside i == 0 below with sampling so short prompts keep the exact single-step path.
+    let prefill_pos = 0u64
+    if limit > 0u64 && prompt_ids.len() > CLI_PREFILL_CHUNK_SIZE {
+        let empty_out: Vec<u32> = []
+        while prompt_ids.len() - prefill_pos > CLI_PREFILL_CHUNK_SIZE {
+            let chunk_end = prefill_pos + CLI_PREFILL_CHUNK_SIZE
+            batch.clear()
+            for p in prefill_pos..chunk_end {
+                batch.token_ids.push(prompt_ids[p])
+                batch.positions.push(p.to_u32())
+                batch.slot_mapping.push(p.to_i32())
+            }
+            batch.attach_images(leases.view_of(), prefill_pos.to_u32(), chunk_end.to_u32())
+            batch.query_starts.push(0u32)
+            batch.query_starts.push(batch.token_ids.len().to_u32())
+            batch.context_lens.push(chunk_end.to_u32())
+            batch.seq_ids.push(1u64)
+            batch.max_blocks_per_seq = ((chunk_end + bs - 1u64) / bs).to_u32()
+            for b in 0u32..batch.max_blocks_per_seq {
+                batch.block_tables.push(b.to_i32())
+            }
+            let ticket = m.submit_step(batch)?
+            m.collect_step(move ticket, mut empty_out.items.slice_mut(0u64, 0u64))?
+            prefill_pos = chunk_end
+        }
+    }
+
+    let pending: Option<StepTicket> = .None
     let reason = FinishReason.Length
     let error: Option<EngineError> = .None
+
     for i in 0u64..limit {
         batch.clear()
         let end = prompt_ids.len() + i
         if i == 0u64 {
-            for p in 0u64..end {
+            for p in prefill_pos..end {
                 batch.token_ids.push(prompt_ids[p])
                 batch.positions.push(p.to_u32())
                 batch.slot_mapping.push(p.to_i32())

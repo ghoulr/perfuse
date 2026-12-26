@@ -646,6 +646,118 @@ test "gpu_kv_blocks auto tiering policy and fast-fail validation" {
     }
 }
 
+priv struct ChunkRec {
+    token_len: u64
+    first_pos: u32
+    last_pos: u32
+    ctx_len: u32
+    sample_len: u64
+    max_blocks: u32
+}
+
+priv struct ChunkTraceState {
+    steps: Vec<ChunkRec>
+    slot0: Vec<u32>
+    slot1: Vec<u32>
+    next_slot: u32
+}
+
+priv layer ChunkTraceRunner(st: std.sync.Shared<std.sync.Mutex<ChunkTraceState>>): ModelRunner {
+    fn init_model(_meta: ModelMeta) -> u64 fails { EngineError } { 77u64 }
+    fn load_weight(_h: u64, _name: [u8], _dtype: DType, _shape: [i64], _data: [u8]) fails { EngineError } {}
+    fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { EngineError } {}
+
+    fn submit_step(_h: u64, batch: StepBatch) -> u32 fails { EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let n = batch.token_ids.len()
+            assert n > 0u64 && batch.positions.len() == n && batch.slot_mapping.len() == n
+            assert batch.query_starts.len() == 2u64 && batch.query_starts[0] == 0u32 && batch.query_starts[1] == n.to_u32()
+            assert batch.context_lens.len() == 1u64
+            let rec = ChunkRec {
+                token_len: n,
+                first_pos: batch.positions[0],
+                last_pos: batch.positions[n - 1u64],
+                ctx_len: batch.context_lens[0],
+                sample_len: batch.sample_token_indices.len(),
+                max_blocks: batch.max_blocks_per_seq,
+            }
+            s.steps.push(rec)
+            let slot = s.next_slot
+            let out: Vec<u32> = []
+            for idx in batch.sample_token_indices {
+                let k = idx.to_u64()
+                out.push(batch.positions[k] + 100u32)
+            }
+            if slot == 0u32 { s.slot0 = out } else { s.slot1 = out }
+            s.next_slot = 1u32 - slot
+            slot
+        })
+    }
+
+    fn collect_step(_h: u64, slot: u32, mut out_tokens: [u32]) fails { EngineError } {
+        std.sync.Shared.with_mutex(st, { s =>
+            let src = if slot == 0u32 { s.slot0 } else { s.slot1 }
+            assert src.len() == out_tokens.len()
+            for i in 0u64..src.len() { out_tokens[i] = src[i] }
+        })
+    }
+
+    fn release_seq(_h: u64, _seq_id: u64) {}
+    fn destroy_model(_h: u64) {}
+}
+
+test "generate_stream chunks long prompts and keeps short prompts single-step" {
+    let st = std.sync.Shared.new_mutex(ChunkTraceState { steps: [], slot0: [], slot1: [], next_slot: 0u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { ChunkTraceRunner(st) } {
+        let cfg = ModelConfig {
+            vocab_size: 10000u32, hidden_size: 64u32, intermediate_size: 128u32,
+            num_hidden_layers: 1u32, num_attention_heads: 2u32, num_key_value_heads: 2u32,
+            head_dim: 32u32, max_seq_len: 8192u32, rms_norm_eps: 1e-6f32, rope_theta: 1000000.0f32,
+            tie_word_embeddings: 1u8,
+        }
+        let meta = ModelMeta { config: cfg, eos_token_ids: [99999u32], bos_token_id: 1u32 }
+        let handle = ModelRunner.init_model(meta)?
+        let model = LoadedModel.from_handle(handle, move meta, 512u32, KV_BLOCK_SIZE)
+        defer LoadedModel.close(move model)
+
+        // 1. Long prompt (4500 > 2048): 2 unsampled chunks [0..2048), [2048..4096) + 1 sampled chunk [4096..4500) + 2 decode steps.
+        let long_prompt: Vec<u32> = Vec.with_capacity(4500u64)
+        for i in 0u64..4500u64 { long_prompt.push((i % 900u64).to_u32()) }
+        let res = model.generate(long_prompt.view_of(), 3u32, SamplingParams.greedy())?
+        assert res.finish_reason == .Length
+        assert res.tokens.len() == 3u64
+        assert res.tokens[0] == 4599u32 && res.tokens[1] == 4600u32 && res.tokens[2] == 4601u32
+
+        std.sync.Shared.with_mutex(st, { mut s =>
+            assert s.steps.len() == 5u64
+            // Chunk 0: [0..2048), unsampled
+            assert s.steps[0].token_len == 2048u64 && s.steps[0].first_pos == 0u32 && s.steps[0].last_pos == 2047u32
+            assert s.steps[0].ctx_len == 2048u32 && s.steps[0].sample_len == 0u64 && s.steps[0].max_blocks == 128u32
+            // Chunk 1: [2048..4096), unsampled
+            assert s.steps[1].token_len == 2048u64 && s.steps[1].first_pos == 2048u32 && s.steps[1].last_pos == 4095u32
+            assert s.steps[1].ctx_len == 4096u32 && s.steps[1].sample_len == 0u64 && s.steps[1].max_blocks == 256u32
+            // Chunk 2: [4096..4500), sampled at end
+            assert s.steps[2].token_len == 404u64 && s.steps[2].first_pos == 4096u32 && s.steps[2].last_pos == 4499u32
+            assert s.steps[2].ctx_len == 4500u32 && s.steps[2].sample_len == 1u64 && s.steps[2].max_blocks == 282u32
+            // Decode steps continue seamlessly at positions 4500, 4501
+            assert s.steps[3].token_len == 1u64 && s.steps[3].first_pos == 4500u32 && s.steps[3].ctx_len == 4501u32
+            assert s.steps[4].token_len == 1u64 && s.steps[4].first_pos == 4501u32 && s.steps[4].ctx_len == 4502u32
+            s.steps.clear()
+        })
+
+        // 2. Short prompt (<= 2048): single prefill step with sampling + 1 decode step.
+        let short_prompt: Vec<u32> = [1u32, 2u32, 3u32, 4u32]
+        let res2 = model.generate(short_prompt.view_of(), 2u32, SamplingParams.greedy())?
+        assert res2.tokens.len() == 2u64
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.steps.len() == 2u64
+            assert s.steps[0].token_len == 4u64 && s.steps[0].first_pos == 0u32 && s.steps[0].sample_len == 1u64
+            assert s.steps[1].token_len == 1u64 && s.steps[1].first_pos == 4u32 && s.steps[1].sample_len == 1u64
+        })
+    }
+}
+
 priv fn assert_qwen4_features_rejected(dir: str) needs { std.sys.Fs, ModelRunner } {
     for prefill in [PrefillPrecision.Native, PrefillPrecision.Int8] {
         let mib = if prefill == .Native { 1024u32 } else { 0u32 }

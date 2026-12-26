@@ -16,7 +16,7 @@ priv const HELP: str = r#"Usage: perfuse-cli --model DIR (--prompt TEXT | --ids 
   --repetition-penalty F     Repetition penalty > 0 (default 1.0)
   --max-seq-len N            Context limit (default 2048)
   --kv-cache-dtype fp16|int4 KV format (default fp16; int4 for Qwen4)
-  --gpu-kv-blocks N          GPU hot KV blocks for Qwen4 INT4 tiered cache, 0=auto (default 0)
+  --gpu-kv-blocks N          GPU hot KV blocks for Qwen4 INT4 tiered cache (0=auto: full GPU when <=16384 blocks, else 4096 GPU hot blocks; set equal to num_kv_blocks to force full GPU)
   --image-max-pixels N       Per-image encoder pixel cap (default 0 uses the model limit)
   --offload-mib N            Qwen4 target VRAM savings in MiB (default 0)
   --fp8                      Enable online FP8 on supported dense models
