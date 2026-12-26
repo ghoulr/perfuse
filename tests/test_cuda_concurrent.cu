@@ -724,15 +724,36 @@ void test_decode_graphs_bit_exact() {
             require(rg.tokens == re.tokens, "extra seq prime mismatch " + std::to_string(i));
         }
 
-        // Toggle export mask off, run recapture across B = 2 -> 8 -> 16 -> 2 (twice on B=2 for replay),
-        // then re-enable export mask and verify recapture + replay with export enabled.
+        // First verify pool growth alone (export mask unchanged) invalidated old graphs,
+        // recaptured both PLE slots, and replayed the cached graph key on a different sequence pair.
+        for (int step_i = 0; step_i < 3; ++step_i) {
+            constexpr int B = 2;
+            std::vector<SeqState*> sg = {&extra_g[(step_i * 3) % extra_g.size()],
+                                         &extra_g[(step_i * 3 + 1) % extra_g.size()]};
+            std::vector<SeqState*> se = {&extra_e[(step_i * 3) % extra_e.size()],
+                                         &extra_e[(step_i * 3 + 1) % extra_e.size()]};
+            std::vector<std::vector<uint32_t>> toks = {
+                {static_cast<uint32_t>((step_i * 19 + 5) % sp.vocab_size)},
+                {static_cast<uint32_t>((step_i * 19 + 11) % sp.vocab_size)},
+            };
+            std::vector<PerfuseCudaSamplingParams> samp(B, greedy_sampling());
+            auto rg = run_batch_step(graph_m, alloc_g, sg, toks, samp, false, export_layer);
+            auto re = run_batch_step(eager_m, alloc_e, se, toks, samp, true, export_layer);
+            require(rg.tokens == re.tokens, "pool growth recapture/replay token mismatch");
+            require(rg.exported_rows == static_cast<uint32_t>(B), "pool growth export rows mismatch");
+            require(rg.exported_hidden == re.exported_hidden, "pool growth export hidden mismatch");
+        }
+
+        // Toggle export mask off, run recapture + replay across B = 2 -> 8 -> 16 -> 2 -> 2 -> 2
+        // (three trailing B=2 steps cycle both PLE slots and guarantee a cached Graph replay),
+        // then re-enable export mask and verify recapture + cached Graph replay with export enabled.
         for (int pass = 0; pass < 2; ++pass) {
             const uint64_t mask = (pass == 0) ? 0ULL : (1ULL << export_layer);
             const int exp_layer = (pass == 0) ? -1 : export_layer;
             require_api(perfuse_cuda_configure_qwen4_hidden_export(graph_m.handle, mask), "toggle export (graph)");
             require_api(perfuse_cuda_configure_qwen4_hidden_export(eager_m.handle, mask), "toggle export (eager)");
 
-            std::vector<int> seq_order = {2, 8, 16, 2, 2};
+            std::vector<int> seq_order = {2, 8, 16, 2, 2, 2};
             for (size_t step_i = 0; step_i < seq_order.size(); ++step_i) {
                 int B = seq_order[step_i];
                 std::vector<SeqState*> sg, se;
