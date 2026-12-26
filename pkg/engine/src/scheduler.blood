@@ -2247,7 +2247,10 @@ priv fn fail_all_running(
         s.step_tokens = 0u32
         s.sample_slot = -1i32
         s.next_slot = -1i32
-        if seq_fail_or_queue(move s, msg.clone(), mut cache, model) is .Some(kept) {
+        if s.pending_finish {
+            seq_release_resources(mut s, mut cache, model, false)
+            running.push_linear(move s)
+        } else if seq_fail_or_queue(move s, msg.clone(), mut cache, model) is .Some(kept) {
             running.push_linear(move kept)
         }
     })

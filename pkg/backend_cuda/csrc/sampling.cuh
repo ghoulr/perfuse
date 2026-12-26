@@ -215,8 +215,11 @@ __global__ void penalty_add_gen_tokens_kernel(
     if (i >= count) return;
     uint32_t tok = tokens[i];
     if (tok < static_cast<uint32_t>(vocab_size)) {
-        if (gen_counts[tok] < UINT32_MAX) {
-            atomicAdd(&gen_counts[tok], 1u);
+        uint32_t old = atomicCAS(&gen_counts[tok], 0u, 0u);
+        while (old < UINT32_MAX) {
+            uint32_t prev = atomicCAS(&gen_counts[tok], old, old + 1u);
+            if (prev == old) break;
+            old = prev;
         }
     }
 }

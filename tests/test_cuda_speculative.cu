@@ -2644,8 +2644,8 @@ void test_c1_c2_i4_regressions() {
         for (int i = 1; i <= 33; ++i) {
             t_row[i] = L1;
             q_row[i] = L1;
-            t_row[12288 + i] = L1;
-            q_row[12288 + i] = L1;
+            t_row[3072 + i] = L1;
+            q_row[3072 + i] = L1;
         }
 
         // 1) Bit-exact parity between single-block (general path) and multi-SM (fast path) on S=24576!
@@ -2663,13 +2663,16 @@ void test_c1_c2_i4_regressions() {
         SamplingWorkspaceView p_ws{d_ph.as<BlockTopKHeader>(), d_pc.as<TopKCand>(), K, SAMPLING_MULTISM_MAX_GROUPS};
         SamplingWorkspaceView q_ws{d_qh.as<BlockTopKHeader>(), d_qc.as<TopKCand>(), W, SAMPLING_MULTISM_MAX_GROUPS};
 
+        SamplingWorkspaceView q_ws_g4{d_qh.as<BlockTopKHeader>(), d_qc.as<TopKCand>(), W, 4};
         int draft_cnt0 = 0, draft_cnt1 = 0;
         for (int t = 0; t < PARITY_TRIALS; ++t) {
             GpuSamplingParams sp{0xC100001ULL, static_cast<uint64_t>(t), 1.0f, TOP_P, 3u, 0.0f, 0.0f, 1.0f};
             d_p1.upload(std::vector<GpuSamplingParams>{sp});
-            sample_logits_kernel<fp16><<<1, 256>>>(
-                d_q1.as<fp16>(), d_p1.as<GpuSamplingParams>(), d_o_gen.as<uint32_t>(), 1, S,
-                d_ab.as<uint16_t>(), d_slot.as<int32_t>(), ACTIVE_BLOCKS);
+            // G=4 puts all 67 top/tied tokens into group 0 (>64) -> Stage 1 overflow -> general path;
+            // G=8 splits them across groups 0 and 1 (<=34 each) -> fast path. Both must match bit-exact!
+            check_cuda(launch_sample_logits<fp16>(
+                nullptr, d_q1.as<fp16>(), d_p1.as<GpuSamplingParams>(), d_o_gen.as<uint32_t>(), 1, S, &q_ws_g4,
+                d_ab.as<uint16_t>(), d_slot.as<int32_t>(), ACTIVE_BLOCKS), "C1 general-fallback draft sample");
             check_cuda(launch_sample_logits<fp16>(
                 nullptr, d_q1.as<fp16>(), d_p1.as<GpuSamplingParams>(), d_o_fast.as<uint32_t>(), 1, S, &q_ws,
                 d_ab.as<uint16_t>(), d_slot.as<int32_t>(), ACTIVE_BLOCKS), "C1 fast draft sample");
