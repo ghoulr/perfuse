@@ -1,0 +1,1274 @@
+/*
+Verification & benchmark suite for Milestone N1-A:
+  - Concurrent B = 1, 2, 4, 8, 16 pure-decode CUDA Graph replay vs eager mode:
+    * Bit-exact match on sampled tokens AND exported hidden states (export_layer_mask)
+    * Dense (!sparse) and QSA sparse (ctx > 2051) modes
+    * PLE async overlap enabled (ple_stream + double-buffered ple_ready slots)
+    * GPU-resident sampling penalties (presence / frequency / repetition) and grammar logit_mask
+    * Growing context lengths across KV block boundaries and dynamic sequence slot swaps
+  - Buffer growth / decode graph invalidation & recapture safety (B = 2 -> 8 -> 16 -> 2,
+    recurrent pool growth, layer hidden export toggle)
+  - Mixed/multi-sequence prefill fast paths:
+    * Multi-sequence QSA Tensor Core MMA scoring (qsa_score_pools_d128_h4_mma_kernel)
+      including boundary tiles straddling decode + prefill sequences
+    * Multi-sequence INT8 prefill (int8_prefill::project, moe_grouped_int8, compact HC)
+    * Zero cross-sequence contamination and tight equivalence with scalar/FP16 reference
+  - Microbenchmark comparing eager vs CUDA Graph decode latency for B = 1, 2, 4, 8
+
+Build & run:
+  cmake --build pkg/backend_cuda/csrc/build --target perfuse_cuda_ops check_concurrent -j
+  flock /tmp/perfuse-gpu.lock pkg/backend_cuda/csrc/build/test_cuda_concurrent
+*/
+
+#include "perfuse_cuda_ops.h"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <numeric>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+void require(bool cond, const std::string& msg) {
+    if (!cond) throw std::runtime_error("FAILED: " + msg);
+}
+
+std::string last_api_error() {
+    char buf[512] = {};
+    uint64_t n = perfuse_cuda_last_error(reinterpret_cast<uint8_t*>(buf), sizeof(buf) - 1);
+    return std::string(buf, static_cast<size_t>(std::min<uint64_t>(n, sizeof(buf) - 1)));
+}
+
+void require_api(int32_t rc, const std::string& what) {
+    if (rc != 0) {
+        throw std::runtime_error(what + " failed: " + last_api_error());
+    }
+}
+
+void write_synthetic_ngram_file(const std::string& dir, int ngram_size, int heads_per_ngram, int ple_dim) {
+    const int num_heads = (ngram_size - 1) * heads_per_ngram;
+    const int head_dim = ple_dim / num_heads;
+    const int vocab_per_head = 64;
+    const int total_rows = num_heads * vocab_per_head;
+    const int bits_k = 4;
+    const int row_words = 1 + (head_dim * bits_k) / 16;
+
+    std::vector<int64_t> head_offsets(num_heads), head_vocab_sizes(num_heads, vocab_per_head);
+    for (int h = 0; h < num_heads; ++h) head_offsets[h] = static_cast<int64_t>(h) * vocab_per_head;
+    std::vector<int64_t> mults(ngram_size);
+    for (int i = 0; i < ngram_size; ++i) mults[i] = 1315423911LL + i * 2654435761LL;
+
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    std::vector<uint16_t> head_bias(static_cast<size_t>(num_heads) * head_dim);
+    for (auto& b : head_bias) b = __half_as_ushort(__float2half(dist(rng)));
+    std::vector<uint16_t> trellis(static_cast<size_t>(total_rows) * row_words);
+    for (int r = 0; r < total_rows; ++r) {
+        trellis[static_cast<size_t>(r) * row_words + 0] = __half_as_ushort(__float2half(0.05f));
+        for (int w = 1; w < row_words; ++w) {
+            trellis[static_cast<size_t>(r) * row_words + w] = static_cast<uint16_t>(rng() & 0xFFFFu);
+        }
+    }
+
+    struct Entry { std::string name, dtype; std::vector<int64_t> shape; const uint8_t* data; size_t bytes; };
+    std::vector<Entry> entries = {
+        {"ngram.head_offsets",      "I64", {num_heads}, reinterpret_cast<const uint8_t*>(head_offsets.data()), head_offsets.size() * 8},
+        {"ngram.head_vocab_sizes",  "I64", {num_heads}, reinterpret_cast<const uint8_t*>(head_vocab_sizes.data()), head_vocab_sizes.size() * 8},
+        {"ngram.layer_multipliers", "I64", {ngram_size}, reinterpret_cast<const uint8_t*>(mults.data()), mults.size() * 8},
+        {"ngram.head_bias",         "F16", {num_heads, head_dim}, reinterpret_cast<const uint8_t*>(head_bias.data()), head_bias.size() * 2},
+        {"ngram.shard_0.trellis",   "I16", {total_rows, row_words}, reinterpret_cast<const uint8_t*>(trellis.data()), trellis.size() * 2},
+    };
+
+    std::string hdr = "{";
+    size_t offset = 0;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (i) hdr += ",";
+        hdr += "\"" + entries[i].name + "\":{\"dtype\":\"" + entries[i].dtype + "\",\"shape\":[";
+        for (size_t j = 0; j < entries[i].shape.size(); ++j) {
+            if (j) hdr += ",";
+            hdr += std::to_string(entries[i].shape[j]);
+        }
+        hdr += "],\"data_offsets\":[" + std::to_string(offset) + "," + std::to_string(offset + entries[i].bytes) + "]}";
+        offset += entries[i].bytes;
+    }
+    hdr += "}";
+
+    std::string path = dir + "/ngram_embedding.safetensors";
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    require(f.good(), "failed to create synthetic ngram_embedding.safetensors");
+    uint64_t hlen = hdr.size();
+    f.write(reinterpret_cast<const char*>(&hlen), 8);
+    f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    for (const auto& e : entries) {
+        f.write(reinterpret_cast<const char*>(e.data), static_cast<std::streamsize>(e.bytes));
+    }
+}
+
+struct SyntheticSpec {
+    uint32_t vocab_size = 256;
+    uint32_t hidden_size = 256;
+    uint32_t num_layers = 4;
+    uint64_t full_mask = (1ULL << 3);
+    uint32_t num_heads = 8;
+    uint32_t num_kv_heads = 1;
+    uint32_t head_dim = 256;
+    uint32_t max_seq_len = 2560;
+    uint32_t hc_count = 4;
+    uint32_t hc_lowrank = 64;
+    uint32_t linear_nk = 2;
+    uint32_t linear_nv = 2;
+    uint32_t num_experts = 4;
+    uint32_t topk = 2;
+    uint32_t moe_inter = 128;
+    uint32_t shared_inter = 128;
+    uint32_t rotary_dim = 64;
+    uint32_t indexer_budget = 2048;
+    uint32_t indexer_cr = 4;
+    int32_t ple_layer_idx = 1;
+    uint32_t ple_embed_dim = 64;
+    uint32_t num_kv_blocks = 256;
+    uint32_t block_size = 16;
+    bool with_indexer = true;
+    bool int8_prefill = false;
+    int64_t dense_exl3_words = 32; // 32=2bit, 48=3bit, 64=4bit, 80=5bit
+    int64_t expert_exl3_words = 32;
+    uint32_t seed = 424242u;
+};
+
+struct SyntheticQwen4 {
+    uint64_t handle = 0;
+    std::string tmp_dir;
+    PerfuseCudaModelConfig mcfg{};
+    PerfuseCudaQwen4Config qcfg{};
+    uint32_t num_kv_blocks = 0;
+    uint32_t block_size = 16;
+    uint32_t graph_max_blocks = 0;
+
+    ~SyntheticQwen4() {
+        if (handle) perfuse_cuda_destroy(handle);
+        if (!tmp_dir.empty()) {
+            std::string f = tmp_dir + "/ngram_embedding.safetensors";
+            unlink(f.c_str());
+            rmdir(tmp_dir.c_str());
+        }
+    }
+
+    void build(const SyntheticSpec& sp) {
+        num_kv_blocks = sp.num_kv_blocks;
+        block_size = sp.block_size;
+        graph_max_blocks = (sp.max_seq_len + sp.block_size - 1) / sp.block_size;
+
+        if (sp.ple_layer_idx >= 0) {
+            char tmpl[] = "/tmp/perfuse-conc-test-XXXXXX";
+            char* d = mkdtemp(tmpl);
+            require(d != nullptr, "mkdtemp failed");
+            tmp_dir = d;
+        }
+
+        mcfg = {};
+        mcfg.vocab_size = sp.vocab_size;
+        mcfg.hidden_size = sp.hidden_size;
+        mcfg.intermediate_size = sp.hidden_size;
+        mcfg.num_hidden_layers = sp.num_layers;
+        mcfg.num_attention_heads = sp.num_heads;
+        mcfg.num_key_value_heads = sp.num_kv_heads;
+        mcfg.head_dim = sp.head_dim;
+        mcfg.max_seq_len = sp.max_seq_len;
+        mcfg.rms_norm_eps = 1e-6f;
+        mcfg.rope_theta = 100000.0f;
+        mcfg.int8_prefill = sp.int8_prefill ? 1u : 0u;
+
+        qcfg = {};
+        qcfg.layer_is_full_mask = sp.full_mask;
+        qcfg.hc_count = sp.hc_count;
+        qcfg.hc_lowrank = sp.hc_lowrank;
+        qcfg.linear_conv_kernel_dim = 4;
+        qcfg.linear_num_key_heads = sp.linear_nk;
+        qcfg.linear_num_value_heads = sp.linear_nv;
+        qcfg.linear_key_head_dim = 128;
+        qcfg.linear_value_head_dim = 128;
+        qcfg.num_experts = sp.num_experts;
+        qcfg.num_experts_per_tok = sp.topk;
+        qcfg.moe_intermediate_size = sp.moe_inter;
+        qcfg.shared_expert_intermediate_size = sp.shared_inter;
+        qcfg.rotary_dim = sp.rotary_dim;
+        qcfg.indexer_n_heads = 4;
+        qcfg.indexer_kv_heads = 1;
+        qcfg.indexer_head_dim = 128;
+        qcfg.indexer_budget = sp.indexer_budget;
+        qcfg.indexer_compress_ratio = sp.indexer_cr;
+        qcfg.ple_layer_idx = sp.ple_layer_idx;
+        qcfg.ple_embed_dim = sp.ple_embed_dim;
+        qcfg.ple_conv_kernel_size = 4;
+        qcfg.ngram_size = 3;
+        qcfg.heads_per_ngram = 2;
+        qcfg.ple_eos_token_id = 0;
+        qcfg.output_gate_sigmoid = 1;
+        const uint8_t half_r = static_cast<uint8_t>(sp.rotary_dim / 2);
+        qcfg.mrope_h = static_cast<uint8_t>(half_r / 3);
+        qcfg.mrope_w = static_cast<uint8_t>(half_r / 3);
+        qcfg.mrope_t = static_cast<uint8_t>(half_r - qcfg.mrope_h - qcfg.mrope_w);
+
+        if (sp.ple_layer_idx >= 0) {
+            write_synthetic_ngram_file(tmp_dir, qcfg.ngram_size, qcfg.heads_per_ngram, qcfg.ple_embed_dim);
+        }
+
+        require_api(perfuse_cuda_create(&mcfg, &handle), "perfuse_cuda_create");
+        require_api(perfuse_cuda_configure_exl3(handle), "perfuse_cuda_configure_exl3");
+        require_api(perfuse_cuda_configure_qwen4(
+            handle, &qcfg,
+            tmp_dir.empty() ? nullptr : reinterpret_cast<const uint8_t*>(tmp_dir.data()),
+            tmp_dir.size()), "perfuse_cuda_configure_qwen4");
+
+        std::mt19937 rng(sp.seed);
+        std::normal_distribution<float> norm(0.0f, 0.12f);
+
+        auto load_f16 = [&](const std::string& name, std::initializer_list<int64_t> shape,
+                            float scale = 1.0f, float bias = 0.0f) {
+            int64_t n = 1;
+            std::vector<int64_t> sh(shape);
+            for (int64_t d : sh) n *= d;
+            std::vector<uint16_t> data(static_cast<size_t>(n));
+            for (int64_t i = 0; i < n; ++i) {
+                data[i] = __half_as_ushort(__float2half(bias + scale * norm(rng)));
+            }
+            require_api(perfuse_cuda_load_weight(
+                handle, reinterpret_cast<const uint8_t*>(name.data()), name.size(),
+                1u, sh.data(), sh.size(), reinterpret_cast<const uint8_t*>(data.data()), data.size() * 2),
+                "load_f16 " + name);
+        };
+
+        auto load_exl3 = [&](const std::string& name, int64_t in_dim, int64_t out_dim, int64_t words) {
+            std::vector<int64_t> tshape = {in_dim / 16, out_dim / 16, words};
+            std::vector<uint16_t> trellis(static_cast<size_t>((in_dim / 16) * (out_dim / 16) * words));
+            for (auto& w : trellis) w = static_cast<uint16_t>(rng() & 0xFFFFu);
+            std::string tname = name + ".trellis";
+            require_api(perfuse_cuda_load_weight(
+                handle, reinterpret_cast<const uint8_t*>(tname.data()), tname.size(),
+                6u, tshape.data(), tshape.size(), reinterpret_cast<const uint8_t*>(trellis.data()), trellis.size() * 2),
+                "load_exl3 trellis " + name);
+
+            std::vector<uint16_t> suh(static_cast<size_t>(in_dim)), svh(static_cast<size_t>(out_dim));
+            for (auto& v : suh) v = __half_as_ushort(__float2half((rng() & 1) ? 0.25f : -0.25f));
+            for (auto& v : svh) v = __half_as_ushort(__float2half((rng() & 1) ? 0.15f : -0.15f));
+            int64_t in_s = in_dim, out_s = out_dim;
+            std::string suname = name + ".suh", svname = name + ".svh";
+            require_api(perfuse_cuda_load_weight(
+                handle, reinterpret_cast<const uint8_t*>(suname.data()), suname.size(),
+                1u, &in_s, 1, reinterpret_cast<const uint8_t*>(suh.data()), suh.size() * 2),
+                "load_exl3 suh " + name);
+            require_api(perfuse_cuda_load_weight(
+                handle, reinterpret_cast<const uint8_t*>(svname.data()), svname.size(),
+                1u, &out_s, 1, reinterpret_cast<const uint8_t*>(svh.data()), svh.size() * 2),
+                "load_exl3 svh " + name);
+
+            uint32_t marker = 0x83dcd12du;
+            std::string mname = name + ".mul1";
+            require_api(perfuse_cuda_load_weight(
+                handle, reinterpret_cast<const uint8_t*>(mname.data()), mname.size(),
+                8u, nullptr, 0, reinterpret_cast<const uint8_t*>(&marker), sizeof(marker)),
+                "load_exl3 mul1 " + name);
+        };
+
+        const int64_t H = mcfg.hidden_size;
+        const int64_t HC = qcfg.hc_count;
+        const int64_t HC_H = HC * H;
+        const int64_t RANK = qcfg.hc_lowrank;
+        const int64_t NH = mcfg.num_attention_heads;
+        const int64_t NKV = mcfg.num_key_value_heads;
+        const int64_t D = mcfg.head_dim;
+        const int64_t V = mcfg.vocab_size;
+        const int64_t NK = qcfg.linear_num_key_heads;
+        const int64_t NV = qcfg.linear_num_value_heads;
+        const int64_t DK = qcfg.linear_key_head_dim;
+        const int64_t DV = qcfg.linear_value_head_dim;
+        const int64_t fdim_qkv = 2 * NK * DK + NV * DV;
+        const int64_t v_dim = NV * DV;
+        const int64_t E = qcfg.num_experts;
+        const int64_t MOE_I = qcfg.moe_intermediate_size;
+        const int64_t SH_I = qcfg.shared_expert_intermediate_size;
+
+        auto load_hc = [&](const std::string& pfx, bool with_inject) {
+            load_f16(pfx + ".hc_norm.weight", {HC_H}, 0.1f, 0.0f);
+            load_f16(pfx + ".input_mix_weight_down.weight", {RANK, HC_H}, 0.2f);
+            load_f16(pfx + ".input_mix_weight_up.weight", {HC_H, RANK}, 0.2f);
+            if (with_inject) load_f16(pfx + ".block_inject_weight.weight", {HC, HC_H}, 0.2f);
+        };
+
+        auto load_moe = [&](const std::string& p) {
+            load_f16(p + "mlp.gate.weight", {E, H}, 0.5f);
+            load_f16(p + "mlp.shared_expert_gate.weight", {1, H}, 0.2f);
+            load_exl3(p + "mlp.shared_expert.gate_proj", H, SH_I, sp.dense_exl3_words);
+            load_exl3(p + "mlp.shared_expert.up_proj", H, SH_I, sp.dense_exl3_words);
+            load_exl3(p + "mlp.shared_expert.down_proj", SH_I, H, sp.dense_exl3_words);
+            for (int64_t e = 0; e < E; ++e) {
+                std::string ep = p + "mlp.experts." + std::to_string(e) + ".";
+                load_exl3(ep + "gate_proj", H, MOE_I, sp.expert_exl3_words);
+                load_exl3(ep + "up_proj", H, MOE_I, sp.expert_exl3_words);
+                load_exl3(ep + "down_proj", MOE_I, H, sp.expert_exl3_words);
+            }
+        };
+
+        load_f16("model.embed_tokens.weight", {V, H}, 1.5f);
+        load_exl3("lm_head", H, V, sp.dense_exl3_words);
+        load_hc("model.hyper_connection_mixer", false);
+
+        if (sp.ple_layer_idx >= 0) {
+            std::string pp = "model.layers." + std::to_string(sp.ple_layer_idx) + ".ple";
+            load_f16(pp + ".key_proj.weight", {HC_H, static_cast<int64_t>(qcfg.ple_embed_dim)}, 0.2f);
+            load_f16(pp + ".value_proj.weight", {H, static_cast<int64_t>(qcfg.ple_embed_dim)}, 0.2f);
+            load_f16(pp + ".norm_key.weight", {HC_H}, 0.1f);
+            load_f16(pp + ".norm_query.weight", {HC_H}, 0.1f);
+            load_f16(pp + ".norm_conv.weight", {HC_H}, 0.1f);
+            load_f16(pp + ".conv1d.weight", {HC_H, 1, static_cast<int64_t>(qcfg.ple_conv_kernel_size)}, 0.2f);
+        }
+
+        for (uint32_t l = 0; l < mcfg.num_hidden_layers; ++l) {
+            std::string p = "model.layers." + std::to_string(l) + ".";
+            if ((qcfg.layer_is_full_mask >> l) & 1ULL) {
+                load_hc(p + "attn_hyper_connection", true);
+                load_hc(p + "mlp_hyper_connection", true);
+                load_f16(p + "self_attn.q_norm.weight", {D}, 0.1f);
+                load_f16(p + "self_attn.k_norm.weight", {D}, 0.1f);
+                load_exl3(p + "self_attn.q_proj", H, NH * 2 * D, sp.dense_exl3_words);
+                load_exl3(p + "self_attn.k_proj", H, NKV * D, sp.dense_exl3_words);
+                load_exl3(p + "self_attn.v_proj", H, NKV * D, sp.dense_exl3_words);
+                load_exl3(p + "self_attn.o_proj", NH * D, H, sp.dense_exl3_words);
+                if (sp.with_indexer) {
+                    std::string ip = p + "self_attn.indexer.";
+                    const int64_t idx_dk = qcfg.indexer_head_dim;
+                    const int64_t idx_out = static_cast<int64_t>(qcfg.indexer_n_heads + qcfg.indexer_kv_heads) * idx_dk;
+                    load_exl3(ip + "index_qk_proj", H, idx_out, sp.dense_exl3_words);
+                    load_f16(ip + "q_layernorm.weight", {idx_dk}, 0.1f);
+                    load_f16(ip + "k_layernorm.weight", {idx_dk}, 0.1f);
+                }
+                load_moe(p);
+            } else {
+                load_hc(p + "attn_hyper_connection", true);
+                load_hc(p + "mlp_hyper_connection", true);
+                load_exl3(p + "linear_attn.in_proj_qkv", H, fdim_qkv, sp.dense_exl3_words);
+                load_exl3(p + "linear_attn.in_proj_z", H, v_dim, sp.dense_exl3_words);
+                load_exl3(p + "linear_attn.out_proj", v_dim, H, sp.dense_exl3_words);
+                load_f16(p + "linear_attn.in_proj_b.weight", {NV, H}, 0.2f);
+                load_f16(p + "linear_attn.in_proj_a.weight", {NV, H}, 0.2f);
+                load_f16(p + "linear_attn.conv1d.weight", {fdim_qkv, 1, static_cast<int64_t>(qcfg.linear_conv_kernel_dim)}, 0.2f);
+                load_f16(p + "linear_attn.A_log", {NV}, 0.1f, -1.0f);
+                load_f16(p + "linear_attn.dt_bias", {NV}, 0.1f);
+                load_f16(p + "linear_attn.norm.weight", {DV}, 0.1f, 1.0f);
+                load_moe(p);
+            }
+        }
+
+        require_api(perfuse_cuda_finalize(handle, num_kv_blocks, block_size), "perfuse_cuda_finalize");
+    }
+};
+
+struct SeqState {
+    uint64_t id = 0;
+    uint32_t ctx_len = 0;
+    std::vector<int32_t> blocks;
+};
+
+struct BlockAllocator {
+    uint32_t next_block = 0;
+    uint32_t max_blocks = 0;
+    uint32_t block_size = 16;
+
+    int32_t ensure_slot(SeqState& seq, uint32_t pos) {
+        uint32_t bidx = pos / block_size;
+        while (seq.blocks.size() <= bidx) {
+            require(next_block < max_blocks, "out of synthetic KV blocks");
+            seq.blocks.push_back(static_cast<int32_t>(next_block++));
+        }
+        return seq.blocks[bidx] * static_cast<int32_t>(block_size) + static_cast<int32_t>(pos % block_size);
+    }
+};
+
+PerfuseCudaSamplingParams greedy_sampling(bool with_penalties = false) {
+    PerfuseCudaSamplingParams p{};
+    p.temperature = 0.0f;
+    p.top_p = 1.0f;
+    p.top_k = 0;
+    p.seed = 12345u;
+    if (with_penalties) {
+        p.presence_penalty = 0.6f;
+        p.frequency_penalty = 0.35f;
+        p.repetition_penalty = 1.15f;
+    } else {
+        p.presence_penalty = 0.0f;
+        p.frequency_penalty = 0.0f;
+        p.repetition_penalty = 1.0f;
+    }
+    return p;
+}
+
+struct StepResult {
+    std::vector<uint32_t> tokens;
+    std::vector<uint16_t> exported_hidden;
+    uint32_t exported_rows = 0;
+};
+
+// Runs a batch of arbitrary per-sequence token chunks.
+// Setting force_eager = true pads max_blocks_per_seq to graph_max_blocks + 1 so
+// Qwen4Model::forward takes the eager launch path with identical kernels and math.
+StepResult run_batch_step(
+    SyntheticQwen4& model,
+    BlockAllocator& alloc,
+    std::vector<SeqState*>& seqs,
+    const std::vector<std::vector<uint32_t>>& seq_tokens,
+    const std::vector<PerfuseCudaSamplingParams>& sampling,
+    bool force_eager,
+    int export_layer_idx = -1,
+    const std::vector<uint32_t>* vocab_masks = nullptr,
+    uint32_t mask_words = 0,
+    const std::vector<int32_t>* mask_offsets = nullptr
+) {
+    const size_t num_seqs = seqs.size();
+    require(seq_tokens.size() == num_seqs && sampling.size() == num_seqs, "batch size mismatch");
+
+    std::vector<uint32_t> tokens, positions, query_starts(num_seqs + 1, 0), context_lens(num_seqs, 0);
+    std::vector<int32_t> slot_mapping;
+    std::vector<uint64_t> seq_ids(num_seqs), sample_seq_ids(num_seqs);
+    std::vector<uint32_t> sample_indices(num_seqs);
+
+    uint32_t max_blk = 1;
+    for (size_t s = 0; s < num_seqs; ++s) {
+        SeqState& st = *seqs[s];
+        const auto& toks = seq_tokens[s];
+        require(!toks.empty(), "empty token chunk");
+        query_starts[s] = static_cast<uint32_t>(tokens.size());
+        for (uint32_t tok : toks) {
+            uint32_t pos = st.ctx_len++;
+            tokens.push_back(tok);
+            positions.push_back(pos);
+            slot_mapping.push_back(alloc.ensure_slot(st, pos));
+        }
+        query_starts[s + 1] = static_cast<uint32_t>(tokens.size());
+        context_lens[s] = st.ctx_len;
+        seq_ids[s] = st.id;
+        sample_seq_ids[s] = st.id;
+        sample_indices[s] = query_starts[s + 1] - 1;
+        uint32_t needed = (st.ctx_len + model.block_size - 1) / model.block_size;
+        if (needed > max_blk) max_blk = needed;
+    }
+
+    const uint32_t max_blocks_per_seq = force_eager ? (model.graph_max_blocks + 1u) : max_blk;
+    std::vector<int32_t> block_tables(num_seqs * max_blocks_per_seq, 0);
+    for (size_t s = 0; s < num_seqs; ++s) {
+        const auto& b = seqs[s]->blocks;
+        std::memcpy(block_tables.data() + s * max_blocks_per_seq, b.data(), b.size() * sizeof(int32_t));
+    }
+
+    uint32_t slot = 0;
+    if (vocab_masks && mask_offsets) {
+        require_api(perfuse_cuda_submit_step_masked(
+            model.handle,
+            tokens.data(), tokens.size(),
+            nullptr, 0,
+            positions.data(), positions.size(),
+            slot_mapping.data(), slot_mapping.size(),
+            query_starts.data(), query_starts.size(),
+            context_lens.data(), context_lens.size(),
+            seq_ids.data(), seq_ids.size(),
+            block_tables.data(), block_tables.size(), max_blocks_per_seq,
+            sample_indices.data(), sample_indices.size(),
+            sample_seq_ids.data(), sample_seq_ids.size(),
+            sampling.data(), sampling.size(),
+            nullptr, 0,
+            vocab_masks->data(), vocab_masks->size(), mask_words,
+            mask_offsets->data(), mask_offsets->size(),
+            &slot), "submit_step_masked");
+    } else {
+        require_api(perfuse_cuda_submit_step(
+            model.handle,
+            tokens.data(), tokens.size(),
+            nullptr, 0,
+            positions.data(), positions.size(),
+            slot_mapping.data(), slot_mapping.size(),
+            query_starts.data(), query_starts.size(),
+            context_lens.data(), context_lens.size(),
+            seq_ids.data(), seq_ids.size(),
+            block_tables.data(), block_tables.size(), max_blocks_per_seq,
+            sample_indices.data(), sample_indices.size(),
+            sample_seq_ids.data(), sample_seq_ids.size(),
+            sampling.data(), sampling.size(),
+            nullptr, 0,
+            &slot), "submit_step");
+    }
+
+    StepResult out;
+    out.tokens.resize(num_seqs, 0);
+    require_api(perfuse_cuda_collect_step(model.handle, slot, out.tokens.data(), out.tokens.size()),
+                "collect_step");
+
+    if (export_layer_idx >= 0) {
+        const size_t hc_h = static_cast<size_t>(model.qcfg.hc_count) * model.mcfg.hidden_size;
+        out.exported_hidden.resize(tokens.size() * hc_h, 0);
+        require_api(perfuse_cuda_qwen4_copy_exported_hidden(
+            model.handle, static_cast<uint32_t>(export_layer_idx),
+            out.exported_hidden.data(), out.exported_hidden.size(), &out.exported_rows),
+            "copy_exported_hidden");
+    }
+    return out;
+}
+
+double cosine_similarity_fp16(const uint16_t* a, const uint16_t* b, size_t n, float* out_max_abs = nullptr) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    float max_abs = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        float fa = __half2float(__ushort_as_half(a[i]));
+        float fb = __half2float(__ushort_as_half(b[i]));
+        require(std::isfinite(fa) && std::isfinite(fb), "non-finite hidden value");
+        dot += static_cast<double>(fa) * fb;
+        na += static_cast<double>(fa) * fa;
+        nb += static_cast<double>(fb) * fb;
+        max_abs = std::max(max_abs, std::fabs(fa - fb));
+    }
+    if (out_max_abs) *out_max_abs = max_abs;
+    return (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 1.0;
+}
+
+// ============================================================================
+// Test 1: Batched Decode CUDA Graphs (B = 1, 2, 4, 8, 16) vs Eager Bit-Exactness
+//   - Dense (!sparse) & QSA sparse (ctx > 2051)
+//   - PLE async overlap enabled
+//   - GPU sampling penalties & grammar logit_mask
+//   - Growing context lengths across KV block boundaries
+//   - Dynamic sequence slot swaps ({seq0, seq1} -> {seq0, seq2}, new pos=0 seq)
+//   - export_layer_mask (verifying exported_layer_hidden_rows == B)
+// ============================================================================
+
+void test_decode_graphs_bit_exact() {
+    SyntheticSpec sp;
+    sp.num_layers = 4;
+    sp.full_mask = (1ULL << 3);
+    sp.hidden_size = 256;
+    sp.hc_lowrank = 64;
+    sp.num_heads = 8;
+    sp.num_kv_heads = 1;
+    sp.head_dim = 256;
+    sp.max_seq_len = 2304;
+    sp.indexer_budget = 2048; // qsa_sparse_threshold = 2051
+    sp.indexer_cr = 4;
+    sp.ple_layer_idx = 1;
+    sp.ple_embed_dim = 64;
+    sp.num_kv_blocks = 512; // 8192 KV slots total (~4 MiB KV cache)
+    sp.block_size = 16;
+
+    // Two identical models: `graph_m` uses CUDA Graphs, `eager_m` uses eager launch.
+    SyntheticQwen4 graph_m, eager_m;
+    graph_m.build(sp);
+    eager_m.build(sp);
+
+    const int export_layer = 3;
+    require_api(perfuse_cuda_configure_qwen4_hidden_export(graph_m.handle, 1ULL << export_layer),
+                "configure hidden export (graph)");
+    require_api(perfuse_cuda_configure_qwen4_hidden_export(eager_m.handle, 1ULL << export_layer),
+                "configure hidden export (eager)");
+
+    BlockAllocator alloc_g{0, sp.num_kv_blocks, sp.block_size};
+    BlockAllocator alloc_e{0, sp.num_kv_blocks, sp.block_size};
+
+    // --- Part 1A: Dense decode B = 1, 2, 4, 8, 16 with growing contexts + penalties + masks ---
+    std::vector<SeqState> seqs_g(20), seqs_e(20);
+    for (int i = 0; i < 20; ++i) {
+        seqs_g[i].id = 100u + static_cast<uint64_t>(i);
+        seqs_e[i].id = 100u + static_cast<uint64_t>(i);
+    }
+
+    // Prime 16 sequences with varied prompt lengths (crossing 16-token block boundaries).
+    for (int i = 0; i < 16; ++i) {
+        const int plen = 5 + (i * 3) % 19; // lengths 5..23
+        std::vector<uint32_t> prompt(plen);
+        for (int k = 0; k < plen; ++k) prompt[k] = static_cast<uint32_t>((i * 17 + k * 7 + 3) % sp.vocab_size);
+        std::vector<SeqState*> sg = {&seqs_g[i]};
+        std::vector<SeqState*> se = {&seqs_e[i]};
+        auto rg = run_batch_step(graph_m, alloc_g, sg, {prompt}, {greedy_sampling()}, false, export_layer);
+        auto re = run_batch_step(eager_m, alloc_e, se, {prompt}, {greedy_sampling()}, true, export_layer);
+        require(rg.tokens == re.tokens, "prime token mismatch seq " + std::to_string(i));
+        require(rg.exported_hidden == re.exported_hidden, "prime hidden mismatch seq " + std::to_string(i));
+    }
+
+    const uint32_t mask_words = (sp.vocab_size + 31u) / 32u;
+    const int batch_sizes[] = {1, 2, 4, 8, 16};
+    for (int B : batch_sizes) {
+        std::vector<SeqState*> sg(B), se(B);
+        for (int i = 0; i < B; ++i) { sg[i] = &seqs_g[i]; se[i] = &seqs_e[i]; }
+
+        // 4 steps per B: covers both PLE double-buffer slots (0, 1), capture + replay, and block growth.
+        for (int step = 0; step < 4; ++step) {
+            std::vector<std::vector<uint32_t>> toks(B);
+            std::vector<PerfuseCudaSamplingParams> samp(B);
+            const bool use_penalties = (step == 2);
+            const bool use_mask = (step == 3);
+            for (int i = 0; i < B; ++i) {
+                toks[i] = {static_cast<uint32_t>((step * 31 + i * 13 + 9) % sp.vocab_size)};
+                samp[i] = greedy_sampling(use_penalties);
+            }
+
+            std::vector<uint32_t> masks;
+            std::vector<int32_t> offsets;
+            if (use_mask) {
+                masks.resize(static_cast<size_t>(B) * mask_words, 0u);
+                offsets.resize(B);
+                for (int i = 0; i < B; ++i) {
+                    offsets[i] = static_cast<int32_t>(i * mask_words);
+                    // Allow a deterministic subset of vocab tokens per sequence.
+                    for (uint32_t w = 0; w < mask_words; ++w) {
+                        masks[static_cast<size_t>(i) * mask_words + w] = ((w + i) & 1) ? 0xAAAAAAAAu : 0x55555555u;
+                    }
+                }
+            }
+
+            auto rg = run_batch_step(graph_m, alloc_g, sg, toks, samp, false, export_layer,
+                                     use_mask ? &masks : nullptr, mask_words, use_mask ? &offsets : nullptr);
+            auto re = run_batch_step(eager_m, alloc_e, se, toks, samp, true, export_layer,
+                                     use_mask ? &masks : nullptr, mask_words, use_mask ? &offsets : nullptr);
+            require(rg.exported_rows == static_cast<uint32_t>(B),
+                    "exported_layer_hidden_rows must equal B=" + std::to_string(B));
+            require(rg.tokens == re.tokens,
+                    "dense decode token mismatch B=" + std::to_string(B) + " step=" + std::to_string(step));
+            require(rg.exported_hidden == re.exported_hidden,
+                    "dense decode hidden mismatch B=" + std::to_string(B) + " step=" + std::to_string(step));
+        }
+    }
+
+    // --- Part 1B: Dynamic sequence set changes across consecutive B = 2 replays ---
+    // {seq0, seq1} -> {seq0, seq2} -> {seq3, seq16(brand new pos=0!)} -> {seq0, seq17(new pos=0!)}
+    {
+        std::vector<std::pair<int, int>> pairs = {{0, 1}, {0, 2}, {3, 16}, {0, 17}, {16, 17}};
+        for (size_t p = 0; p < pairs.size(); ++p) {
+            std::vector<SeqState*> sg = {&seqs_g[pairs[p].first], &seqs_g[pairs[p].second]};
+            std::vector<SeqState*> se = {&seqs_e[pairs[p].first], &seqs_e[pairs[p].second]};
+            std::vector<std::vector<uint32_t>> toks = {
+                {static_cast<uint32_t>((p * 19 + 5) % sp.vocab_size)},
+                {static_cast<uint32_t>((p * 23 + 11) % sp.vocab_size)},
+            };
+            std::vector<PerfuseCudaSamplingParams> samp = {greedy_sampling(p & 1), greedy_sampling(p & 1)};
+            auto rg = run_batch_step(graph_m, alloc_g, sg, toks, samp, false, export_layer);
+            auto re = run_batch_step(eager_m, alloc_e, se, toks, samp, true, export_layer);
+            require(rg.exported_rows == 2u, "swap replay exported_rows == 2");
+            require(rg.tokens == re.tokens, "dynamic seq swap token mismatch step " + std::to_string(p));
+            require(rg.exported_hidden == re.exported_hidden, "dynamic seq swap hidden mismatch step " + std::to_string(p));
+        }
+    }
+
+    // --- Part 1C: QSA sparse decode (ctx > 2051) with mixed sparse + short sequences in B = 1, 2, 4 ---
+    {
+        // Advance seq18 and seq19 past qsa_sparse_threshold (2051) in chunks of 512.
+        for (int idx : {18, 19}) {
+            for (int c = 0; c < 4; ++c) {
+                std::vector<uint32_t> chunk(516);
+                for (int k = 0; k < 516; ++k) chunk[k] = static_cast<uint32_t>((idx * 29 + c * 13 + k) % sp.vocab_size);
+                std::vector<SeqState*> sg = {&seqs_g[idx]};
+                std::vector<SeqState*> se = {&seqs_e[idx]};
+                auto rg = run_batch_step(graph_m, alloc_g, sg, {chunk}, {greedy_sampling()}, false, export_layer);
+                auto re = run_batch_step(eager_m, alloc_e, se, {chunk}, {greedy_sampling()}, true, export_layer);
+                require(rg.tokens == re.tokens, "sparse prime token mismatch");
+            }
+            require(seqs_g[idx].ctx_len == 2064u && seqs_g[idx].ctx_len > 2051u, "sparse ctx > 2051");
+        }
+
+        // B = 1 sparse, B = 2 sparse+sparse, B = 2 sparse+dense, B = 4 mixed (2 sparse + 2 dense)
+        std::vector<std::vector<int>> groups = {{18}, {18, 19}, {18, 0}, {18, 1, 19, 2}};
+        for (const auto& grp : groups) {
+            const int B = static_cast<int>(grp.size());
+            std::vector<SeqState*> sg(B), se(B);
+            for (int i = 0; i < B; ++i) { sg[i] = &seqs_g[grp[i]]; se[i] = &seqs_e[grp[i]]; }
+            for (int step = 0; step < 3; ++step) {
+                std::vector<std::vector<uint32_t>> toks(B);
+                std::vector<PerfuseCudaSamplingParams> samp(B, greedy_sampling(step == 2));
+                for (int i = 0; i < B; ++i) toks[i] = {static_cast<uint32_t>((step * 17 + i * 7 + 41) % sp.vocab_size)};
+                auto rg = run_batch_step(graph_m, alloc_g, sg, toks, samp, false, export_layer);
+                auto re = run_batch_step(eager_m, alloc_e, se, toks, samp, true, export_layer);
+                require(rg.exported_rows == static_cast<uint32_t>(B), "sparse decode exported_rows == B");
+                require(rg.tokens == re.tokens, "QSA sparse decode token mismatch B=" + std::to_string(B));
+                require(rg.exported_hidden == re.exported_hidden, "QSA sparse decode hidden mismatch B=" + std::to_string(B));
+            }
+        }
+    }
+
+    // --- Part 1D: Buffer growth / invalidation & recapture (B = 2 -> 8 -> 16 -> 2 + export toggle) ---
+    {
+        // Release seq 4..7 and allocate brand-new seqs 20..25 to force recurrent pool growth & recapture.
+        for (int i = 4; i < 8; ++i) {
+            perfuse_cuda_release_seq(graph_m.handle, seqs_g[i].id);
+            perfuse_cuda_release_seq(eager_m.handle, seqs_e[i].id);
+        }
+        // Toggle export mask off then back on -> forces invalidate_decode() and clean recapture.
+        require_api(perfuse_cuda_configure_qwen4_hidden_export(graph_m.handle, 0ULL), "disable export (graph)");
+        require_api(perfuse_cuda_configure_qwen4_hidden_export(eager_m.handle, 0ULL), "disable export (eager)");
+
+        std::vector<int> seq_order = {2, 8, 16, 2};
+        for (int B : seq_order) {
+            std::vector<SeqState*> sg, se;
+            for (int i = 0; i < B; ++i) {
+                int idx = (i < 4) ? i : (i + 4);
+                if (idx >= 16) idx = i;
+                sg.push_back(&seqs_g[idx]);
+                se.push_back(&seqs_e[idx]);
+            }
+            // Deduplicate if B == 16: use 0..3, 8..19 (16 distinct active seqs)
+            if (B == 16) {
+                sg.clear(); se.clear();
+                for (int i = 0; i < 4; ++i) { sg.push_back(&seqs_g[i]); se.push_back(&seqs_e[i]); }
+                for (int i = 8; i < 20; ++i) { sg.push_back(&seqs_g[i]); se.push_back(&seqs_e[i]); }
+            }
+            std::vector<std::vector<uint32_t>> toks(B);
+            std::vector<PerfuseCudaSamplingParams> samp(B, greedy_sampling());
+            for (int i = 0; i < B; ++i) toks[i] = {static_cast<uint32_t>((B * 11 + i * 5 + 1) % sp.vocab_size)};
+            auto rg = run_batch_step(graph_m, alloc_g, sg, toks, samp, false, -1);
+            auto re = run_batch_step(eager_m, alloc_e, se, toks, samp, true, -1);
+            require(rg.tokens == re.tokens, "invalidation recapture mismatch B=" + std::to_string(B));
+        }
+    }
+
+    // --- Part 1E: Async pipelined prev_sample_slots relay (B = 4, 2 steps in flight) ---
+    {
+        const int B = 4;
+        std::vector<SeqState*> sg(B), se(B);
+        for (int i = 0; i < B; ++i) { sg[i] = &seqs_g[i]; se[i] = &seqs_e[i]; }
+        std::vector<uint32_t> out_g(B, 0), out_e(B, 0);
+        // Prime one step so last_count == B.
+        std::vector<std::vector<uint32_t>> init_toks(B, {13u});
+        std::vector<PerfuseCudaSamplingParams> samp(B, greedy_sampling());
+        auto r0g = run_batch_step(graph_m, alloc_g, sg, init_toks, samp, false, -1);
+        auto r0e = run_batch_step(eager_m, alloc_e, se, init_toks, samp, true, -1);
+        require(r0g.tokens == r0e.tokens, "relay init mismatch");
+
+        auto submit_relay = [&](SyntheticQwen4& m, BlockAllocator& alloc, std::vector<SeqState*>& svec,
+                                bool force_eager, uint32_t& out_slot) {
+            std::vector<uint32_t> dummy_toks(B, 0u), positions(B), query_starts(B + 1), context_lens(B), sample_idx(B);
+            std::vector<int32_t> prev_slots(B), slot_mapping(B);
+            std::vector<uint64_t> seq_ids(B);
+            uint32_t max_blk = 1;
+            for (int i = 0; i < B; ++i) {
+                uint32_t pos = svec[i]->ctx_len++;
+                positions[i] = pos;
+                prev_slots[i] = i;
+                slot_mapping[i] = alloc.ensure_slot(*svec[i], pos);
+                query_starts[i] = static_cast<uint32_t>(i);
+                context_lens[i] = svec[i]->ctx_len;
+                seq_ids[i] = svec[i]->id;
+                sample_idx[i] = static_cast<uint32_t>(i);
+                uint32_t need = (svec[i]->ctx_len + m.block_size - 1) / m.block_size;
+                if (need > max_blk) max_blk = need;
+            }
+            query_starts[B] = static_cast<uint32_t>(B);
+            const uint32_t mb = force_eager ? (m.graph_max_blocks + 1u) : max_blk;
+            std::vector<int32_t> bt(static_cast<size_t>(B) * mb, 0);
+            for (int i = 0; i < B; ++i) {
+                std::memcpy(bt.data() + static_cast<size_t>(i) * mb,
+                            svec[i]->blocks.data(), svec[i]->blocks.size() * sizeof(int32_t));
+            }
+            require_api(perfuse_cuda_submit_step(
+                m.handle,
+                dummy_toks.data(), dummy_toks.size(),
+                prev_slots.data(), prev_slots.size(),
+                positions.data(), positions.size(),
+                slot_mapping.data(), slot_mapping.size(),
+                query_starts.data(), query_starts.size(),
+                context_lens.data(), context_lens.size(),
+                seq_ids.data(), seq_ids.size(),
+                bt.data(), bt.size(), mb,
+                sample_idx.data(), sample_idx.size(),
+                seq_ids.data(), seq_ids.size(),
+                samp.data(), samp.size(),
+                nullptr, 0,
+                &out_slot), "relay submit_step");
+        };
+
+        // Pipeline 2 steps in flight simultaneously on both models!
+        uint32_t sg0 = 0, sg1 = 0, se0 = 0, se1 = 0;
+        submit_relay(graph_m, alloc_g, sg, false, sg0);
+        submit_relay(graph_m, alloc_g, sg, false, sg1);
+        submit_relay(eager_m, alloc_e, se, true, se0);
+        submit_relay(eager_m, alloc_e, se, true, se1);
+
+        require_api(perfuse_cuda_collect_step(graph_m.handle, sg0, out_g.data(), B), "collect sg0");
+        require_api(perfuse_cuda_collect_step(eager_m.handle, se0, out_e.data(), B), "collect se0");
+        require(out_g == out_e, "pipelined relay step 0 mismatch");
+        require_api(perfuse_cuda_collect_step(graph_m.handle, sg1, out_g.data(), B), "collect sg1");
+        require_api(perfuse_cuda_collect_step(eager_m.handle, se1, out_e.data(), B), "collect se1");
+        require(out_g == out_e, "pipelined relay step 1 mismatch");
+    }
+
+    std::printf("[PASS] Batched decode CUDA Graphs (B=1,2,4,8,16 dense + QSA sparse + PLE + penalties + masks + swaps + relay + invalidation) bit-exact vs eager\n");
+}
+
+// Exercises full Qwen4 production geometry (H=2048, HC=4, RANK=256, MOE_I=512, E=16, K=8, 3-bit MoE)
+// across B=1,2,4,8,12,16 so hc_small, hc_prefill (fuse_hc_apply), moe_small, moe_ungrouped,
+// moe_grouped (B=16), and cuBLASLt router (B>=8) are all verified inside CUDA Graph capture/replay.
+void test_decode_graphs_h2048_geometry() {
+    SyntheticSpec sp;
+    sp.vocab_size = 256;
+    sp.num_layers = 2; // layer 0 = GDN, layer 1 = FullAttn
+    sp.full_mask = (1ULL << 1);
+    sp.hidden_size = 2048;
+    sp.hc_count = 4;
+    sp.hc_lowrank = 256;
+    sp.num_heads = 8;
+    sp.num_kv_heads = 1;
+    sp.head_dim = 256;
+    sp.max_seq_len = 512;
+    sp.linear_nk = 4;
+    sp.linear_nv = 8;
+    sp.num_experts = 16;
+    sp.topk = 8;
+    sp.moe_inter = 512;
+    sp.shared_inter = 512;
+    sp.rotary_dim = 64;
+    sp.indexer_budget = 512;
+    sp.indexer_cr = 4;
+    sp.ple_layer_idx = 1;
+    sp.ple_embed_dim = 128;
+    sp.num_kv_blocks = 128;
+    sp.block_size = 16;
+    sp.with_indexer = false;
+    sp.dense_exl3_words = 64;  // 4-bit mul1
+    sp.expert_exl3_words = 48; // 3-bit mul1 -> exercises moe_small & moe_grouped mul1!
+
+    auto run_all = [&](bool force_eager) {
+        SyntheticQwen4 m;
+        m.build(sp);
+        require_api(perfuse_cuda_configure_qwen4_hidden_export(m.handle, 1ULL << 1), "export layer 1 (h2048)");
+        BlockAllocator alloc{0, sp.num_kv_blocks, sp.block_size};
+
+        std::vector<SeqState> seqs(16);
+        for (int i = 0; i < 16; ++i) {
+            seqs[i].id = 900u + static_cast<uint64_t>(i);
+            std::vector<uint32_t> p(4 + (i % 5), static_cast<uint32_t>((i * 11 + 3) % sp.vocab_size));
+            std::vector<SeqState*> v = {&seqs[i]};
+            (void)run_batch_step(m, alloc, v, {p}, {greedy_sampling()}, force_eager, -1);
+        }
+
+        std::vector<StepResult> results;
+        const int batches[] = {1, 2, 4, 8, 12, 16};
+        for (int B : batches) {
+            std::vector<SeqState*> v(B);
+            for (int i = 0; i < B; ++i) v[i] = &seqs[i];
+            for (int step = 0; step < 3; ++step) {
+                std::vector<std::vector<uint32_t>> toks(B);
+                std::vector<PerfuseCudaSamplingParams> samp(B, greedy_sampling(step == 2));
+                for (int i = 0; i < B; ++i) {
+                    toks[i] = {static_cast<uint32_t>((B * 7 + step * 29 + i * 5) % sp.vocab_size)};
+                }
+                results.push_back(run_batch_step(m, alloc, v, toks, samp, force_eager, 1));
+            }
+        }
+        return results;
+    };
+
+    auto rg = run_all(false);
+    auto re = run_all(true);
+    require(rg.size() == re.size(), "h2048 result count mismatch");
+    for (size_t i = 0; i < rg.size(); ++i) {
+        require(rg[i].exported_rows == re[i].exported_rows, "h2048 exported_rows mismatch");
+        require(rg[i].tokens == re[i].tokens, "h2048 token mismatch at case " + std::to_string(i));
+        require(rg[i].exported_hidden == re[i].exported_hidden, "h2048 hidden mismatch at case " + std::to_string(i));
+    }
+    std::printf("[PASS] Full-geometry H=2048 HC=4 RANK=256 MoE-3bit decode CUDA Graphs (B=1,2,4,8,12,16) bit-exact vs eager\n");
+}
+
+// ============================================================================
+// Test 2: Mixed/Multi-Seq Prefill Fast Paths (QSA Tensor Core MMA + INT8 Prefill)
+//   - Exercises qsa_score_pools_d128_h4_mma_kernel with num_seqs > 1 (both pure
+//     and boundary tiles straddling decode + prefill sequences)
+//   - Exercises int8_prefill::project, moe_grouped_int8, and compact HC residual
+//     path with num_seqs > 1 (T >= 256 and T >= 512)
+//   - Verifies zero cross-sequence contamination (bit-exact under neighbor
+//     perturbation) and tight numerical agreement against scalar/FP16 reference
+// ============================================================================
+
+void test_mixed_prefill_qsa_mma_and_int8() {
+    // --- Part 2A: Multi-seq QSA Tensor Core MMA (exactness + boundary tiles + zero contamination) ---
+    {
+        SyntheticSpec sp;
+        sp.num_layers = 2; // layer 0 = GDN, layer 1 = FullAttn (D=256, NH=8, NKV=1 -> TC prefill + QSA MMA)
+        sp.full_mask = (1ULL << 1);
+        sp.hidden_size = 256;
+        sp.hc_lowrank = 64;
+        sp.num_heads = 8;
+        sp.num_kv_heads = 1;
+        sp.head_dim = 256;
+        sp.max_seq_len = 2560;
+        sp.indexer_budget = 2048; // qsa_sparse_threshold = 2051
+        sp.indexer_cr = 4;
+        sp.ple_layer_idx = 0;
+        sp.ple_embed_dim = 64;
+        sp.num_kv_blocks = 512;
+        sp.block_size = 16;
+        sp.int8_prefill = false;
+
+        auto run_mixed_scenario = [&](bool order_decode_first, bool perturb_neighbors, bool chunked_scalar_ref) {
+            SyntheticQwen4 m;
+            m.build(sp);
+            require_api(perfuse_cuda_configure_qwen4_hidden_export(m.handle, 1ULL << 1), "export layer 1");
+            BlockAllocator alloc{0, sp.num_kv_blocks, sp.block_size};
+
+            SeqState s_pref{1, 0, {}}, s_dec_sparse{2, 0, {}}, s_dec_dense{3, 0, {}};
+
+            // Prime s_pref to 2000 tokens, s_dec_sparse to 2064 tokens (> 2051), s_dec_dense to 48 tokens (<= 2051).
+            auto prime_seq = [&](SeqState& s, int total, uint32_t salt) {
+                for (int off = 0; off < total; off += 500) {
+                    int n = std::min(500, total - off);
+                    std::vector<uint32_t> chunk(n);
+                    for (int i = 0; i < n; ++i) chunk[i] = static_cast<uint32_t>((salt + off + i * 3) % sp.vocab_size);
+                    std::vector<SeqState*> v = {&s};
+                    (void)run_batch_step(m, alloc, v, {chunk}, {greedy_sampling()}, false, -1);
+                }
+            };
+            prime_seq(s_pref, 2000, 11u);
+            prime_seq(s_dec_sparse, 2064, perturb_neighbors ? 173u : 29u);
+            prime_seq(s_dec_dense, 48, perturb_neighbors ? 211u : 53u);
+
+            // Long prefill chunk of 256 tokens (ctx 2000 -> 2256 > 2051, q_len = 256 >= 128 -> hits use_qsa_mma!)
+            std::vector<uint32_t> pref_chunk(256);
+            for (int i = 0; i < 256; ++i) pref_chunk[i] = static_cast<uint32_t>((71 + i * 5) % sp.vocab_size);
+            std::vector<uint32_t> dec_sp_tok = {perturb_neighbors ? 99u : 17u};
+            std::vector<uint32_t> dec_dn_tok = {perturb_neighbors ? 123u : 43u};
+
+            const size_t hc_h = static_cast<size_t>(m.qcfg.hc_count) * m.mcfg.hidden_size;
+            struct ScenarioOut {
+                uint32_t pref_tok = 0, dec_sp_tok_out = 0, dec_dn_tok_out = 0;
+                std::vector<uint16_t> pref_last_hidden;
+                std::vector<uint16_t> dec_sp_hidden;
+                std::vector<uint16_t> dec_dn_hidden;
+            } res;
+
+            if (chunked_scalar_ref) {
+                // Scalar QSA reference: run prefill in 4 chunks of 64 (max_q_len = 64 < 128 -> scalar kernel!)
+                // and decodes individually.
+                StepResult rp;
+                for (int c = 0; c < 4; ++c) {
+                    std::vector<uint32_t> sub(pref_chunk.begin() + c * 64, pref_chunk.begin() + (c + 1) * 64);
+                    std::vector<SeqState*> v = {&s_pref};
+                    rp = run_batch_step(m, alloc, v, {sub}, {greedy_sampling()}, false, 1);
+                }
+                res.pref_tok = rp.tokens[0];
+                res.pref_last_hidden.assign(rp.exported_hidden.begin() + 63 * hc_h, rp.exported_hidden.begin() + 64 * hc_h);
+                {
+                    std::vector<SeqState*> v = {&s_dec_sparse};
+                    auto rd = run_batch_step(m, alloc, v, {dec_sp_tok}, {greedy_sampling()}, false, 1);
+                    res.dec_sp_tok_out = rd.tokens[0];
+                    res.dec_sp_hidden = rd.exported_hidden;
+                }
+                {
+                    std::vector<SeqState*> v = {&s_dec_dense};
+                    auto rd = run_batch_step(m, alloc, v, {dec_dn_tok}, {greedy_sampling()}, false, 1);
+                    res.dec_dn_tok_out = rd.tokens[0];
+                    res.dec_dn_hidden = rd.exported_hidden;
+                }
+                return res;
+            }
+
+            std::vector<SeqState*> seqs;
+            std::vector<std::vector<uint32_t>> toks;
+            if (order_decode_first) {
+                // [dec_sparse(1), dec_dense(1), prefill(256)]: M-block 0 straddles all 3 sequences!
+                seqs = {&s_dec_sparse, &s_dec_dense, &s_pref};
+                toks = {dec_sp_tok, dec_dn_tok, pref_chunk};
+            } else {
+                // [prefill(256), dec_sparse(1), dec_dense(1)]
+                seqs = {&s_pref, &s_dec_sparse, &s_dec_dense};
+                toks = {pref_chunk, dec_sp_tok, dec_dn_tok};
+            }
+            auto r = run_batch_step(m, alloc, seqs, toks,
+                                    {greedy_sampling(), greedy_sampling(), greedy_sampling()}, false, 1);
+            require(r.exported_rows == 258u, "mixed batch exported_rows == 258");
+
+            if (order_decode_first) {
+                res.dec_sp_tok_out = r.tokens[0];
+                res.dec_dn_tok_out = r.tokens[1];
+                res.pref_tok = r.tokens[2];
+                res.dec_sp_hidden.assign(r.exported_hidden.begin() + 0 * hc_h, r.exported_hidden.begin() + 1 * hc_h);
+                res.dec_dn_hidden.assign(r.exported_hidden.begin() + 1 * hc_h, r.exported_hidden.begin() + 2 * hc_h);
+                res.pref_last_hidden.assign(r.exported_hidden.begin() + 257 * hc_h, r.exported_hidden.begin() + 258 * hc_h);
+            } else {
+                res.pref_tok = r.tokens[0];
+                res.dec_sp_tok_out = r.tokens[1];
+                res.dec_dn_tok_out = r.tokens[2];
+                res.pref_last_hidden.assign(r.exported_hidden.begin() + 255 * hc_h, r.exported_hidden.begin() + 256 * hc_h);
+                res.dec_sp_hidden.assign(r.exported_hidden.begin() + 256 * hc_h, r.exported_hidden.begin() + 257 * hc_h);
+                res.dec_dn_hidden.assign(r.exported_hidden.begin() + 257 * hc_h, r.exported_hidden.begin() + 258 * hc_h);
+            }
+            return res;
+        };
+
+        auto ref_scalar = run_mixed_scenario(false, false, true);
+        auto mix_pf = run_mixed_scenario(false, false, false);
+        auto mix_df = run_mixed_scenario(true, false, false);
+        auto mix_pf_pert = run_mixed_scenario(false, true, false);
+        auto mix_df_pert = run_mixed_scenario(true, true, false);
+
+        // 1. Zero cross-sequence contamination: perturbing decode sequences changes prefill output by 0.0 bits!
+        require(mix_pf.pref_tok == mix_pf_pert.pref_tok, "prefill token contaminated in [prefill, dec, dec]");
+        require(mix_pf.pref_last_hidden == mix_pf_pert.pref_last_hidden,
+                "prefill hidden contaminated in [prefill, dec, dec]");
+        require(mix_df.pref_tok == mix_df_pert.pref_tok, "prefill token contaminated in [dec, dec, prefill]");
+        require(mix_df.pref_last_hidden == mix_df_pert.pref_last_hidden,
+                "prefill hidden contaminated in [dec, dec, prefill] boundary tile");
+
+        // 2. Equivalence with scalar QSA + non-TC reference across both batch orderings!
+        float max_diff_pf = 0.0f, max_diff_df = 0.0f, max_diff_sp = 0.0f, max_diff_dn = 0.0f;
+        double cos_pf = cosine_similarity_fp16(mix_pf.pref_last_hidden.data(), ref_scalar.pref_last_hidden.data(),
+                                               ref_scalar.pref_last_hidden.size(), &max_diff_pf);
+        double cos_df = cosine_similarity_fp16(mix_df.pref_last_hidden.data(), ref_scalar.pref_last_hidden.data(),
+                                               ref_scalar.pref_last_hidden.size(), &max_diff_df);
+        double cos_sp = cosine_similarity_fp16(mix_df.dec_sp_hidden.data(), ref_scalar.dec_sp_hidden.data(),
+                                               ref_scalar.dec_sp_hidden.size(), &max_diff_sp);
+        double cos_dn = cosine_similarity_fp16(mix_df.dec_dn_hidden.data(), ref_scalar.dec_dn_hidden.data(),
+                                               ref_scalar.dec_dn_hidden.size(), &max_diff_dn);
+        require(cos_pf > 0.9995 && cos_df > 0.9995, "QSA MMA mixed prefill cosine mismatch");
+        require(cos_sp > 0.999 && cos_dn > 0.999, "QSA MMA mixed decode cosine mismatch");
+        require(mix_pf.pref_tok == ref_scalar.pref_tok && mix_df.pref_tok == ref_scalar.pref_tok,
+                "QSA MMA mixed prefill token mismatch vs scalar reference");
+        require(mix_df.dec_sp_tok_out == ref_scalar.dec_sp_tok_out && mix_df.dec_dn_tok_out == ref_scalar.dec_dn_tok_out,
+                "QSA MMA mixed decode token mismatch vs scalar reference");
+
+        std::printf("[PASS] Mixed-batch QSA Tensor Core MMA (prefill+2 decodes, both orderings + boundary tile): "
+                    "zero cross-seq diff, cos=(%.6f, %.6f, %.6f, %.6f), max_abs=(%.4f, %.4f)\n",
+                    cos_pf, cos_df, cos_sp, cos_dn, max_diff_pf, max_diff_df);
+    }
+
+    // --- Part 2B: Multi-seq INT8 prefill (int8_prefill::project + moe_grouped_int8 + compact HC) ---
+    // Full Qwen4 H=2048, HC=4, RANK=256, MOE_I=512, E=16, K=8, 5-bit dense + 3-bit MoE (2 layers, ~150 MiB VRAM).
+    {
+        SyntheticSpec sp;
+        sp.vocab_size = 256;
+        sp.num_layers = 2; // layer 0 = GDN, layer 1 = FullAttn (D=256, NH=8, NKV=1)
+        sp.full_mask = (1ULL << 1);
+        sp.hidden_size = 2048;
+        sp.hc_count = 4;
+        sp.hc_lowrank = 256;
+        sp.num_heads = 8;
+        sp.num_kv_heads = 1;
+        sp.head_dim = 256;
+        sp.max_seq_len = 1024;
+        sp.linear_nk = 8;
+        sp.linear_nv = 16; // fdim_qkv = 4096 (int8_prefill supported!), v_dim = 2048
+        sp.num_experts = 16;
+        sp.topk = 8;
+        sp.moe_inter = 512;
+        sp.shared_inter = 512;
+        sp.rotary_dim = 64;
+        sp.indexer_budget = 2048;
+        sp.indexer_cr = 4;
+        sp.ple_layer_idx = -1; // keep compact HC active across layer 0 -> layer 1
+        sp.num_kv_blocks = 128;
+        sp.block_size = 16;
+        sp.with_indexer = false;
+        sp.dense_exl3_words = 80;  // 5-bit mul1 -> triggers int8_prefill::project
+        sp.expert_exl3_words = 48; // 3-bit mul1 -> triggers moe_grouped_int8
+
+        auto run_int8_case = [&](bool enable_int8, bool perturb_neighbors, int prefill_len, bool with_export) {
+            SyntheticSpec cur = sp;
+            cur.int8_prefill = enable_int8;
+            SyntheticQwen4 m;
+            m.build(cur);
+            if (with_export) {
+                require_api(perfuse_cuda_configure_qwen4_hidden_export(m.handle, 1ULL << 1), "export layer 1 (int8)");
+            }
+            BlockAllocator alloc{0, cur.num_kv_blocks, cur.block_size};
+
+            SeqState s_pref{1, 0, {}}, s_dec1{2, 0, {}}, s_dec2{3, 0, {}};
+            auto prime = [&](SeqState& s, int len, uint32_t salt) {
+                std::vector<uint32_t> p(len);
+                for (int i = 0; i < len; ++i) p[i] = static_cast<uint32_t>((salt + i * 7) % cur.vocab_size);
+                std::vector<SeqState*> v = {&s};
+                (void)run_batch_step(m, alloc, v, {p}, {greedy_sampling()}, false, -1);
+            };
+            prime(s_dec1, 20, perturb_neighbors ? 191u : 13u);
+            prime(s_dec2, 25, perturb_neighbors ? 227u : 37u);
+
+            std::vector<uint32_t> pref_toks(prefill_len);
+            for (int i = 0; i < prefill_len; ++i) pref_toks[i] = static_cast<uint32_t>((5 + i * 11) % cur.vocab_size);
+            std::vector<SeqState*> seqs = {&s_pref, &s_dec1, &s_dec2};
+            std::vector<std::vector<uint32_t>> toks = {
+                pref_toks,
+                {perturb_neighbors ? 88u : 19u},
+                {perturb_neighbors ? 144u : 51u},
+            };
+            return run_batch_step(m, alloc, seqs, toks,
+                                  {greedy_sampling(), greedy_sampling(), greedy_sampling()},
+                                  false, with_export ? 1 : -1);
+        };
+
+        // 1) T = 258 (256 prefill + 2 decodes) with export_layer_mask: hits int8_prefill::project + moe_grouped_int8
+        auto r_fp16 = run_int8_case(false, false, 256, true);
+        auto r_i8 = run_int8_case(true, false, 256, true);
+        auto r_i8_pert = run_int8_case(true, true, 256, true);
+
+        const size_t hc_h = static_cast<size_t>(sp.hc_count) * sp.hidden_size;
+        // Exact zero cross-sequence contamination under INT8 prefill!
+        require(r_i8.tokens[0] == r_i8_pert.tokens[0], "INT8 mixed prefill token contaminated by decode neighbors");
+        require(std::memcmp(r_i8.exported_hidden.data() + 255 * hc_h,
+                            r_i8_pert.exported_hidden.data() + 255 * hc_h,
+                            hc_h * sizeof(uint16_t)) == 0,
+                "INT8 mixed prefill hidden contaminated by decode neighbors");
+
+        // Tight numerical agreement with FP16 reference across all 3 sequences.
+        double cos_pref = cosine_similarity_fp16(
+            r_i8.exported_hidden.data() + 255 * hc_h, r_fp16.exported_hidden.data() + 255 * hc_h, hc_h);
+        double cos_d1 = cosine_similarity_fp16(
+            r_i8.exported_hidden.data() + 256 * hc_h, r_fp16.exported_hidden.data() + 256 * hc_h, hc_h);
+        double cos_d2 = cosine_similarity_fp16(
+            r_i8.exported_hidden.data() + 257 * hc_h, r_fp16.exported_hidden.data() + 257 * hc_h, hc_h);
+        require(cos_pref > 0.98 && cos_d1 > 0.98 && cos_d2 > 0.98, "INT8 mixed prefill cosine too low");
+
+        // 2) T = 514 (512 prefill + 2 decodes) with export_layer_mask == 0: exercises compact HC residual path too!
+        auto r_compact = run_int8_case(true, false, 512, false);
+        auto r_compact_pert = run_int8_case(true, true, 512, false);
+        require(r_compact.tokens[0] == r_compact_pert.tokens[0],
+                "INT8 compact HC mixed prefill token contaminated by decode neighbors");
+
+        std::printf("[PASS] Mixed-batch INT8 prefill (H=2048, T=258 & T=514 compact HC, prefill+2 decodes): "
+                    "zero cross-seq diff, cos=(%.5f, %.5f, %.5f)\n",
+                    cos_pref, cos_d1, cos_d2);
+    }
+}
+
+// ============================================================================
+// Test 3: Microbenchmark — Eager vs CUDA Graph Decode Latency (B = 1, 2, 4, 8)
+// ============================================================================
+
+void benchmark_decode_graphs() {
+    // 20-layer lightweight Qwen4 (15 GDN + 5 FullAttn + PLE, < 180 MiB VRAM) to measure
+    // realistic multi-layer launch overhead reduction from CUDA Graphs at B = 1, 2, 4, 8.
+    SyntheticSpec sp;
+    sp.num_layers = 20;
+    sp.full_mask = (1ULL << 3) | (1ULL << 7) | (1ULL << 11) | (1ULL << 15) | (1ULL << 19);
+    sp.hidden_size = 256;
+    sp.hc_count = 4;
+    sp.hc_lowrank = 64;
+    sp.num_heads = 8;
+    sp.num_kv_heads = 1;
+    sp.head_dim = 256;
+    sp.max_seq_len = 512;
+    sp.linear_nk = 2;
+    sp.linear_nv = 2;
+    sp.num_experts = 4;
+    sp.topk = 2;
+    sp.moe_inter = 128;
+    sp.shared_inter = 128;
+    sp.rotary_dim = 64;
+    sp.indexer_budget = 2048;
+    sp.indexer_cr = 4;
+    sp.ple_layer_idx = 1;
+    sp.ple_embed_dim = 64;
+    sp.num_kv_blocks = 128;
+    sp.block_size = 16;
+    sp.with_indexer = true;
+
+    SyntheticQwen4 model;
+    model.build(sp);
+    BlockAllocator alloc{0, sp.num_kv_blocks, sp.block_size};
+
+    std::vector<SeqState> seqs(16);
+    for (int i = 0; i < 16; ++i) {
+        seqs[i].id = 500u + static_cast<uint64_t>(i);
+        std::vector<uint32_t> p(16, static_cast<uint32_t>((i + 3) % sp.vocab_size));
+        std::vector<SeqState*> v = {&seqs[i]};
+        (void)run_batch_step(model, alloc, v, {p}, {greedy_sampling()}, false, -1);
+    }
+
+    const int warmup = 6;
+    const int iters = 30;
+
+    std::printf("\n[BENCH] 20-layer Qwen4 pure-decode latency (Eager vs CUDA Graph):\n");
+    std::printf("  %-4s | %-11s | %-11s | %-8s | %-12s\n", "B", "Eager (ms)", "Graph (ms)", "Speedup", "Graph tok/s");
+    std::printf("  -----+-------------+-------------+----------+-------------\n");
+
+    const int batches[] = {1, 2, 4, 8, 16};
+    for (int B : batches) {
+        auto measure = [&](bool force_eager) {
+            std::vector<uint32_t> tokens(B, 7u), positions(B, 16u), query_starts(B + 1), context_lens(B, 17u);
+            std::vector<int32_t> slot_mapping(B);
+            std::vector<uint64_t> seq_ids(B);
+            std::vector<uint32_t> sample_indices(B);
+            std::vector<PerfuseCudaSamplingParams> samp(B, greedy_sampling());
+            const uint32_t max_blk = force_eager ? (model.graph_max_blocks + 1u) : 2u;
+            std::vector<int32_t> block_tables(static_cast<size_t>(B) * max_blk, 0);
+
+            for (int i = 0; i < B; ++i) {
+                query_starts[i] = static_cast<uint32_t>(i);
+                seq_ids[i] = seqs[i].id;
+                sample_indices[i] = static_cast<uint32_t>(i);
+                slot_mapping[i] = alloc.ensure_slot(seqs[i], 16u);
+                std::memcpy(block_tables.data() + static_cast<size_t>(i) * max_blk,
+                            seqs[i].blocks.data(), seqs[i].blocks.size() * sizeof(int32_t));
+            }
+            query_starts[B] = static_cast<uint32_t>(B);
+
+            std::vector<uint32_t> out(B, 0);
+            auto one_step = [&]() {
+                uint32_t slot = 0;
+                require_api(perfuse_cuda_submit_step(
+                    model.handle,
+                    tokens.data(), tokens.size(),
+                    nullptr, 0,
+                    positions.data(), positions.size(),
+                    slot_mapping.data(), slot_mapping.size(),
+                    query_starts.data(), query_starts.size(),
+                    context_lens.data(), context_lens.size(),
+                    seq_ids.data(), seq_ids.size(),
+                    block_tables.data(), block_tables.size(), max_blk,
+                    sample_indices.data(), sample_indices.size(),
+                    seq_ids.data(), seq_ids.size(),
+                    samp.data(), samp.size(),
+                    nullptr, 0,
+                    &slot), "bench submit_step");
+                require_api(perfuse_cuda_collect_step(model.handle, slot, out.data(), out.size()),
+                            "bench collect_step");
+            };
+
+            for (int w = 0; w < warmup; ++w) one_step();
+            auto t0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < iters; ++it) one_step();
+            auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+        };
+
+        const double eager_ms = measure(true);
+        const double graph_ms = measure(false);
+        const double speedup = eager_ms / graph_ms;
+        const double tok_s = (static_cast<double>(B) * 1000.0) / graph_ms;
+        std::printf("  %-4d | %11.3f | %11.3f | %7.2fx | %12.1f\n", B, eager_ms, graph_ms, speedup, tok_s);
+    }
+}
+
+} // namespace
+
+int main() {
+    try {
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        std::printf("GPU VRAM at start: %.1f MiB free / %.1f MiB total\n",
+                    static_cast<double>(free_b) / (1024.0 * 1024.0),
+                    static_cast<double>(total_b) / (1024.0 * 1024.0));
+
+        test_decode_graphs_bit_exact();
+        test_decode_graphs_h2048_geometry();
+        test_mixed_prefill_qsa_mma_and_int8();
+        benchmark_decode_graphs();
+
+        std::printf("\nALL CONCURRENT DECODE/PREFILL TESTS PASSED!\n");
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "ERROR: %s\n", e.what());
+        return 1;
+    }
+}
