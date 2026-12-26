@@ -4935,7 +4935,11 @@ struct Engine {
                 check_cuda(cudaGetLastError(), "qwen4_paged_attention_d256_gqa8_kernel");
             }
             if (split) {
-                auto merge = use_qsa_sparse ? qwen4_kv::merge_d256_kernel<true> : qwen4_kv::merge_d256_kernel<false>;
+                auto merge = use_int4_kv
+                    ? (use_qsa_sparse ? qwen4_kv::merge_d256_kernel<true, true>
+                                      : qwen4_kv::merge_d256_kernel<false, true>)
+                    : (use_qsa_sparse ? qwen4_kv::merge_d256_kernel<true, false>
+                                      : qwen4_kv::merge_d256_kernel<false, false>);
                 merge<<<dim3(NH, T), 256, 0, st.stream>>>(
                     partials, meta.starts, meta.contexts,
                     fa.qsa_sel_counts, fa.attn_out,

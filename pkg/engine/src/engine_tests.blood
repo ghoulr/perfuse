@@ -1455,6 +1455,7 @@ priv struct StatePoolMock {
     next_img_id: u64 = 100u64
     gpu_ckpts: Map<u64, u64> = Map.new()
     host_ckpts: Map<u64, u64> = Map.new()
+    pending_ckpt_offloads: Map<u64, u64> = Map.new()
     host_kv_gens: Map<u32, u64> = Map.new()
     next_gen: u64 = 1u64
     seq_state: Map<u64, u64> = Map.new()
@@ -1466,6 +1467,7 @@ priv struct StatePoolMock {
     ckpt_restores: u32 = 0u32
     ckpt_offloads: u32 = 0u32
     ckpt_loads: u32 = 0u32
+    ckpt_syncs: u32 = 0u32
     kv_offloads: u32 = 0u32
     kv_loads: u32 = 0u32
     kv_copies: u32 = 0u32
@@ -1475,6 +1477,8 @@ priv struct StatePoolMock {
     fail_state_pool_config: bool = false
     fail_all_kv_offloads: bool = false
     fail_next_encode_image: bool = false
+    pending_ckpt_offload_mode: bool = false
+    fail_ckpt_sync: bool = false
     async_kv_polls_pending: u32 = 0u32
     preempt_calls: u32 = 0u32
     seq_rng_step: Map<u64, u32> = Map.new()
@@ -1566,7 +1570,11 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
     fn offload_checkpoint_async(_h: u64, ckpt_id: u64) -> bool fails { core.EngineError } {
         std.sync.Shared.with_mutex(st, { mut s =>
             if s.gpu_ckpts.remove(ckpt_id) is .Some(val) {
-                s.host_ckpts.insert(ckpt_id, val)
+                if s.pending_ckpt_offload_mode {
+                    s.pending_ckpt_offloads.insert(ckpt_id, val)
+                } else {
+                    s.host_ckpts.insert(ckpt_id, val)
+                }
                 s.ckpt_offloads += 1u32
                 true
             } else { false }
@@ -1584,14 +1592,23 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
 
     fn poll_checkpoint(_h: u64, ckpt_id: u64) -> core.TransferStatus fails { core.EngineError } {
         std.sync.Shared.with_mutex(st, { s =>
-            if s.gpu_ckpts.contains(ckpt_id) { .ReadyGpu }
+            if s.pending_ckpt_offloads.contains(ckpt_id) { .Pending }
+            else if s.gpu_ckpts.contains(ckpt_id) { .ReadyGpu }
             else if s.host_ckpts.contains(ckpt_id) { .ReadyHost }
             else { .Failed }
         })
     }
 
     fn sync_checkpoint(_h: u64, ckpt_id: u64) -> core.TransferStatus fails { core.EngineError } {
-        std.sync.Shared.with_mutex(st, { s =>
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.ckpt_syncs += 1u32
+            if s.pending_ckpt_offloads.remove(ckpt_id) is .Some(val) {
+                if s.fail_ckpt_sync {
+                    return core.TransferStatus.Failed
+                }
+                s.host_ckpts.insert(ckpt_id, val)
+                return core.TransferStatus.ReadyHost
+            }
             if s.gpu_ckpts.contains(ckpt_id) { .ReadyGpu }
             else if s.host_ckpts.contains(ckpt_id) { .ReadyHost }
             else { .Failed }
@@ -1602,6 +1619,7 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
         std.sync.Shared.with_mutex(st, { mut s =>
             let _ = s.gpu_ckpts.remove(ckpt_id)
             let _ = s.host_ckpts.remove(ckpt_id)
+            let _ = s.pending_ckpt_offloads.remove(ckpt_id)
         })
     }
 
@@ -2262,6 +2280,8 @@ test "regression bg-1: background offload does not livelock partial-tail CoW adm
         assert d.idle()
         let (_, fb, cb) = collect_events_with_cache(move ch_b)
         assert fb == .Some(core.FinishReason.Length) && cb == 42u64
+        // Verify Req B actually took the partial-tail CoW path while A's background KV offload was pending!
+        assert std.sync.Shared.with_mutex(st, { s => s.kv_copies >= 1u32 })
     }
 }
 
@@ -2393,5 +2413,381 @@ test "regression bg-3: background checkpoint offload skips O(N) rescans when no 
         assert !d.cache.inflight_ckpt_offloads.is_empty() || std.sync.Shared.with_mutex(st, { s => s.ckpt_offloads >= 1u32 })
 
         std.Vec.drain_with(move pinned, { move l => cache_release_prefix_lease(mut d.cache, move l) })
+    }
+}
+
+test "regression ckpt-hit-1: 6 repeated long prompts keep hot mid-checkpoint on GPU with zero cache drops" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 4u32,
+        pending_ckpt_offload_mode: true,
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        // 20-token prompt with max_num_batched_tokens=16 -> chunk 1 captures mid-checkpoint at 16.
+        // Each request uses a distinct seed so it branches after the prompt and commits a distinct leaf,
+        // filling all 4 GPU checkpoint slots by Request 3 while background offloads remain Pending.
+        let model = test_qwen4_model(64u32, 4u32, 64u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 1u32,
+            host_cache_tokens: 1024u64,
+            max_num_batched_tokens: 16u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let prompt = make_prompt(50u32, 20u32)
+        for req_idx in 0u32..6u32 {
+            let ch = std.sync.Channel.new<TokenEvent>(16u64)
+            let sp = core.SamplingParams { temperature: 0.7f32, top_p: 0.9f32, top_k: 0u32, seed: 100u32 + req_idx }
+            enqueue(EngineRequest.new(prompt.clone(), 2u32, sp,
+                std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+            while !d.idle() {
+                let _ = d.step(model, cfg)
+            }
+            let (toks, fin, cached) = collect_events_with_cache(move ch)
+            assert fin == .Some(core.FinishReason.Length) && toks.len() == 2u64
+            if req_idx == 0u32 {
+                assert cached == 0u64
+            } else {
+                // Requests 2..6 MUST ALL hit the 16-token mid-checkpoint (zero drops to 0!).
+                assert cached == 16u64
+            }
+        }
+        // Cold leaves offloaded to Host L2 while the hot mid-checkpoint stayed resident on GPU L1.
+        let (offloads, loads) = std.sync.Shared.with_mutex(st, { s => (s.ckpt_offloads, s.ckpt_loads) })
+        assert offloads >= 1u32 && loads == 0u32
+    }
+}
+
+test "regression ckpt-hit-2: admit_prefix_cache syncs pending checkpoint offload on hit and degrades cleanly on failure" {
+    // Part A: In-flight Pending checkpoint offload at exact admission time -> syncs, reloads from L2, hits cached_tokens > 0!
+    let st_ok = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 4u32,
+        pending_ckpt_offload_mode: true,
+    })
+    defer std.sync.Shared.release_mutex(move st_ok)
+    provide { StatePoolMockRunner(st_ok), NoopNotifier } {
+        let model = test_qwen4_model(64u32, 4u32, 64u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 1u32,
+            host_cache_tokens: 1024u64,
+            max_num_batched_tokens: 32u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Seed 4 distinct 8-token prompts (with bg offload disabled during seeding) so all 4 GPU slots fill.
+        let p0 = make_prompt(10u32, 8u32)
+        for k in 0u32..4u32 {
+            let p = make_prompt(10u32 + k * 50u32, 8u32)
+            let ch = std.sync.Channel.new<TokenEvent>(16u64)
+            enqueue(EngineRequest.new(p, 1u32, core.SamplingParams.greedy(),
+                std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+            while !d.idle() {
+                let _ = step_once(
+                    model, mut d.cache, cfg,
+                    mut d.waiting, mut d.running,
+                    mut d.batch, mut d.spec_batch,
+                    mut d.out, mut d.spec_counts, mut d.spec_suffix,
+                    mut d.pending,
+                    false,
+                )
+            }
+            let _ = collect_events(move ch)
+        }
+        assert d.cache.ledger.gpu_checkpoints_used == 4u32
+
+        // Trigger one idle tick -> background offload starts on oldest leaf p0 and stays Pending!
+        let _ = d.step(model, cfg)
+        assert d.cache.inflight_ckpt_offloads.len() == 1u64
+
+        // Enqueue follow-up extending p0 while p0's checkpoint offload is STILL Pending!
+        let p0_ext = p0.clone()
+        p0_ext.push(700u32)
+        p0_ext.push(701u32)
+        let ch_hit = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p0_ext, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_hit.sink()), mut d.waiting, mut d.next_id)
+        let steps = 0u32
+        while !d.idle() && steps < 16u32 {
+            let _ = d.step(model, cfg)
+            steps += 1u32
+        }
+        assert d.idle()
+        let (toks, fin, cached) = collect_events_with_cache(move ch_hit)
+        assert fin == .Some(core.FinishReason.Length) && toks.len() == 1u64
+        // Prefix hit must recover p0's 8-token cached prefix (after syncing offload + L2->L1 reload)!
+        assert cached == 8u64
+        let (syncs, loads) = std.sync.Shared.with_mutex(st_ok, { s => (s.ckpt_syncs, s.ckpt_loads) })
+        assert syncs >= 1u32 && loads >= 1u32
+    }
+
+    // Part B: Failing Pending checkpoint offload at admission time -> drops cleanly and degrades to cold prefill (0)!
+    let st_fail = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 4u32,
+        pending_ckpt_offload_mode: true,
+        fail_ckpt_sync: true,
+    })
+    defer std.sync.Shared.release_mutex(move st_fail)
+    provide { StatePoolMockRunner(st_fail), NoopNotifier } {
+        let model = test_qwen4_model(64u32, 4u32, 64u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 1u32,
+            host_cache_tokens: 1024u64,
+            max_num_batched_tokens: 32u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let p0 = make_prompt(10u32, 8u32)
+        for k in 0u32..4u32 {
+            let p = make_prompt(10u32 + k * 50u32, 8u32)
+            let ch = std.sync.Channel.new<TokenEvent>(16u64)
+            enqueue(EngineRequest.new(p, 1u32, core.SamplingParams.greedy(),
+                std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+            while !d.idle() {
+                let _ = step_once(
+                    model, mut d.cache, cfg,
+                    mut d.waiting, mut d.running,
+                    mut d.batch, mut d.spec_batch,
+                    mut d.out, mut d.spec_counts, mut d.spec_suffix,
+                    mut d.pending,
+                    false,
+                )
+            }
+            let _ = collect_events(move ch)
+        }
+        let _ = d.step(model, cfg)
+        assert d.cache.inflight_ckpt_offloads.len() == 1u64
+        let failed_cid = d.cache.inflight_ckpt_offloads[0].ckpt_id
+
+        let p0_ext = p0.clone()
+        p0_ext.push(700u32)
+        p0_ext.push(701u32)
+        let ch_cold = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p0_ext, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_cold.sink()), mut d.waiting, mut d.next_id)
+        let steps = 0u32
+        while !d.idle() && steps < 16u32 {
+            let _ = d.step(model, cfg)
+            steps += 1u32
+        }
+        assert d.idle()
+        let (toks, fin, cached) = collect_events_with_cache(move ch_cold)
+        assert fin == .Some(core.FinishReason.Length) && toks.len() == 1u64
+        assert cached == 0u64
+        for item in d.cache.inflight_ckpt_offloads {
+            assert item.ckpt_id != failed_cid
+        }
+        assert std.sync.Shared.with_mutex(st_fail, { s =>
+            s.ckpt_syncs >= 1u32 &&
+                !s.gpu_ckpts.contains(failed_cid) &&
+                !s.host_ckpts.contains(failed_cid) &&
+                !s.pending_ckpt_offloads.contains(failed_cid)
+        })
+        assert d.cache.ledger.gpu_checkpoints_used == d.cache.radix.gpu_checkpoint_count()
+    }
+}
+
+test "regression ckpt-hit-3: stale failed poll keeps replacement checkpoint and targeted sync preserves queue order" {
+    // Part A: Stale failed checkpoint offload poll callback must NOT drop a newer replacement checkpoint on the same node.
+    let st_stale = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 4u32,
+        pending_ckpt_offload_mode: true,
+    })
+    defer std.sync.Shared.release_mutex(move st_stale)
+    provide { StatePoolMockRunner(st_stale), NoopNotifier } {
+        let model = test_qwen4_model(32u32, 4u32, 64u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 1u32,
+            host_cache_tokens: 256u64,
+            max_num_batched_tokens: 32u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let p = make_prompt(10u32, 4u32)
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p.clone(), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let _ = collect_events(move ch1)
+
+        // Save a fresh replacement checkpoint before acquiring the linear `pin` lease.
+        std.sync.Shared.with_mutex(st_stale, { mut s =>
+            s.seq_len.insert(999u64, 4u32)
+            s.seq_state.insert(999u64, 42u64)
+        })
+        let new_lease = model.save_checkpoint(999u64, 4u32, [])?
+        let new_cid = new_lease.id
+        let _ = d.cache.ledger.reserve_checkpoint()
+        d.cache.checkpoints.push_linear(move new_lease)
+
+        // Pin node N with an active lease so replacing old_cid defers freeing old_cid (keeping it in cache.checkpoints).
+        let units = kv.encode_cache_units(p.view_of(), [], 0xFFFFFFFFu32)
+        let pin = d.cache.radix.match_prefix(units.view_of(), true)
+        let node_id = pin.checkpoint_node
+        let .Some(old_cid) = pin.checkpoint_id else {
+            d.cache.radix.release_lease(move pin); assert false; return
+        }
+
+        // Start async offload for old_cid, then replace node_id's checkpoint with new_cid via dedup commit.
+        assert d.cache.radix.mark_checkpoint_offload_pending(node_id)
+        d.cache.inflight_ckpt_offloads.push(InflightCkptOffload { node_id, ckpt_id: old_cid })
+        let empty_l = d.cache.radix.match_prefix([], false)
+        let fx_alloc = kv.EvictedResources {}
+        let .Some(dup_blks) = d.cache.radix.alloc_gpu_blocks(1u64, mut fx_alloc) else {
+            d.cache.radix.release_lease(move empty_l)
+            d.cache.radix.release_lease(move pin)
+            assert false
+            return
+        }
+        let (_, commit_fx) = d.cache.radix.commit_exact_end(move empty_l, units.view_of(), dup_blks.view_of(), .Some(new_cid))
+        // old_cid is pinned by `pin`, so it was retired rather than dropped immediately.
+        assert commit_fx.dropped_checkpoints.is_empty()
+
+        // Simulate late failure of old_cid (still present in cache.checkpoints because `pin` holds a ref!).
+        std.sync.Shared.with_mutex(st_stale, { mut s =>
+            let _ = s.gpu_ckpts.remove(old_cid)
+            let _ = s.host_ckpts.remove(old_cid)
+            let _ = s.pending_ckpt_offloads.remove(old_cid)
+        })
+        let _ = d.step(model, cfg)
+
+        // Stale failure MUST NOT drop replacement checkpoint new_cid!
+        assert d.cache.inflight_ckpt_offloads.is_empty()
+        let .Some(ck_now) = d.cache.radix.node_checkpoint(node_id) else {
+            d.cache.radix.release_lease(move pin); assert false; return
+        }
+        assert ck_now.ckpt_id == new_cid && ck_now.residency == .Gpu && !ck_now.offload_pending
+        assert std.sync.Shared.with_mutex(st_stale, { s => s.gpu_ckpts.contains(new_cid) })
+
+        // Releasing pin drains deferred eviction of old_cid while keeping new_cid intact.
+        cache_release_prefix_lease(mut d.cache, move pin)
+        let _ = d.step(model, cfg)
+        let .Some(ck_after) = d.cache.radix.node_checkpoint(node_id) else { assert false; return }
+        assert ck_after.ckpt_id == new_cid && ck_after.residency == .Gpu
+        assert std.sync.Shared.with_mutex(st_stale, { s => s.gpu_ckpts.contains(new_cid) })
+    }
+
+    // Part B: Targeted sync on a multi-entry inflight_ckpt_offloads queue preserves exact FIFO order of remaining items.
+    let st_q = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 4u32,
+        pending_ckpt_offload_mode: true,
+    })
+    defer std.sync.Shared.release_mutex(move st_q)
+    provide { StatePoolMockRunner(st_q), NoopNotifier } {
+        let model = test_qwen4_model(64u32, 4u32, 64u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 1u32,
+            host_cache_tokens: 1024u64,
+            max_num_batched_tokens: 32u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let prompts: Vec<Vec<u32>> = []
+        let nids: Vec<u64> = []
+        let cids: Vec<u64> = []
+        for k in 0u32..3u32 {
+            let p = make_prompt(10u32 + k * 50u32, 8u32)
+            prompts.push(p.clone())
+            let ch = std.sync.Channel.new<TokenEvent>(16u64)
+            enqueue(EngineRequest.new(p.clone(), 1u32, core.SamplingParams.greedy(),
+                std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+            while !d.idle() {
+                let _ = step_once(
+                    model, mut d.cache, cfg,
+                    mut d.waiting, mut d.running,
+                    mut d.batch, mut d.spec_batch,
+                    mut d.out, mut d.spec_counts, mut d.spec_suffix,
+                    mut d.pending,
+                    false,
+                )
+            }
+            let _ = collect_events(move ch)
+            let units = kv.encode_cache_units(p.view_of(), [], 0xFFFFFFFFu32)
+            let l = d.cache.radix.match_prefix(units.view_of(), true)
+            let nid = l.checkpoint_node
+            let .Some(cid) = l.checkpoint_id else {
+                d.cache.radix.release_lease(move l); assert false; return
+            }
+            d.cache.radix.release_lease(move l)
+            nids.push(nid)
+            cids.push(cid)
+        }
+
+        // Start Pending offloads for all 3 checkpoints in order [c0, c1, c2].
+        for idx in 0u64..3u64 {
+            assert d.cache.radix.mark_checkpoint_offload_pending(nids[idx])
+            assert core.ModelRunner.offload_checkpoint_async(1u64, cids[idx])?
+            d.cache.inflight_ckpt_offloads.push(InflightCkptOffload { node_id: nids[idx], ckpt_id: cids[idx] })
+        }
+        assert d.cache.inflight_ckpt_offloads.len() == 3u64
+
+        // Admit a follow-up matching middle element c1 -> targeted sync completes c1, reloads L2->L1,
+        // hits cached_tokens == 8, and leaves [c0, c2] in exact FIFO order!
+        let p1_ext = prompts[1].clone()
+        p1_ext.push(700u32)
+        p1_ext.push(701u32)
+        let ch_mid = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p1_ext, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_mid.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() {
+            let _ = step_once(
+                model, mut d.cache, cfg,
+                mut d.waiting, mut d.running,
+                mut d.batch, mut d.spec_batch,
+                mut d.out, mut d.spec_counts, mut d.spec_suffix,
+                mut d.pending,
+                false,
+            )
+        }
+        let (_, fin1, cached1) = collect_events_with_cache(move ch_mid)
+        assert fin1 == .Some(core.FinishReason.Length) && cached1 == 8u64
+        assert d.cache.inflight_ckpt_offloads.len() == 2u64
+        assert d.cache.inflight_ckpt_offloads[0].ckpt_id == cids[0]
+        assert d.cache.inflight_ckpt_offloads[1].ckpt_id == cids[2]
+        let .Some(ck0) = d.cache.radix.node_checkpoint(nids[0]) else { assert false; return }
+        let .Some(ck2) = d.cache.radix.node_checkpoint(nids[2]) else { assert false; return }
+        assert ck0.offload_pending && ck2.offload_pending
+
+        // Admit a follow-up matching tail element c2 -> targeted sync removes c2 from [c0, c2] and hits cached == 8.
+        // Committing p2_ext's 5th checkpoint then offloads a cold leaf and drains FIFO head c0 to Host L2!
+        let p2_ext = prompts[2].clone()
+        p2_ext.push(800u32)
+        p2_ext.push(801u32)
+        let ch_tail = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p2_ext, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_tail.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() {
+            let _ = step_once(
+                model, mut d.cache, cfg,
+                mut d.waiting, mut d.running,
+                mut d.batch, mut d.spec_batch,
+                mut d.out, mut d.spec_counts, mut d.spec_suffix,
+                mut d.pending,
+                false,
+            )
+        }
+        let (_, fin2, cached2) = collect_events_with_cache(move ch_tail)
+        assert fin2 == .Some(core.FinishReason.Length) && cached2 == 8u64
+        let .Some(ck0_done) = d.cache.radix.node_checkpoint(nids[0]) else { assert false; return }
+        let .Some(ck2_done) = d.cache.radix.node_checkpoint(nids[2]) else { assert false; return }
+        assert ck0_done.residency == .Host && !ck0_done.offload_pending
+        assert ck2_done.residency == .Gpu && !ck2_done.offload_pending
+        for item in d.cache.inflight_ckpt_offloads {
+            assert item.ckpt_id != cids[0] && item.ckpt_id != cids[1] && item.ckpt_id != cids[2]
+        }
     }
 }
