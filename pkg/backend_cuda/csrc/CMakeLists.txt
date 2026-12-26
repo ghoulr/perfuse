@@ -171,3 +171,17 @@ add_custom_command(
     VERBATIM
 )
 add_custom_target(check_concurrent DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_concurrent")
+
+set(DFLASH2_TEST "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test_cuda_dflash2.cu")
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_dflash2.stamp"
+    BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_dflash2"
+    COMMAND "${CLANGXX_BIN}" ${CUDA_FLAGS} -Wall -Wextra -x cuda "${DFLASH2_TEST}"
+        -x none ${CUDA_RUNTIME} "${PERFUSE_CUBLASLT_LIB}"
+        -o "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_dflash2"
+    COMMAND "${CMAKE_COMMAND}" -E touch "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_dflash2.stamp"
+    DEPENDS "${DFLASH2_TEST}" "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_dflash2.cuh"
+    VERBATIM
+)
+add_custom_target(test_cuda_dflash2 DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_dflash2.stamp")
+add_custom_target(check_dflash2 DEPENDS test_cuda_dflash2)
