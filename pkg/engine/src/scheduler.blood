@@ -807,6 +807,7 @@ priv linear struct SeqState {
     step_tokens: u32
     sample_slot: i32 = -1i32
     next_slot: i32 = -1i32
+    in_pending_ticket: bool = false
     generated_count: u32
     // Accepted drafts per round, in eighths of a token. Start at 1.5 drafts.
     mtp_recent: u32 = 12u32
@@ -1068,8 +1069,12 @@ priv fn seq_release_resources(
                 if opt is .Some(blk) { cache.radix.return_free_gpu_block(blk) }
             }
 
+            seq_sync_units(mut s, cache.image_token_id)
+            let already_has_ckpt = need_anchor && commit_len == committed &&
+                cache.radix.has_exact_checkpoint_at_units(s.cached_units.view_of()[0u64..commit_len])
+
             let ckpt_id_opt: Option<u64> = .None
-            if need_anchor && commit_len == committed {
+            if need_anchor && commit_len == committed && !already_has_ckpt {
                 if cache.prepare_vram_for_checkpoint(model) {
                     let tail = cache.policy.extract_state_context(s.all_tokens.view_of(), commit_len)
                     let saved: Option<core.CheckpointLease> = try {
@@ -1093,9 +1098,8 @@ priv fn seq_release_resources(
                 }
             }
 
-            let should_commit = !need_anchor || ckpt_id_opt.is_some()
+            let should_commit = !need_anchor || ckpt_id_opt.is_some() || already_has_ckpt
             if should_commit {
-                seq_sync_units(mut s, cache.image_token_id)
                 let lease = match std.mem.replace(mut s.prefix_lease, Option<kv.PrefixLease>.None) {
                     .Some(l) => move l
                     .None => kv.PrefixLease.empty()
@@ -1168,7 +1172,8 @@ priv fn seq_fail_or_queue(
     mut cache: EngineCache,
     model: core.LoadedModel,
 ) -> Option<SeqState> needs { core.ModelRunner } {
-    if s.sample_slot < 0i32 && s.next_slot < 0i32 {
+    let idle_gpu = !s.in_pending_ticket && s.sample_slot < 0i32 && s.next_slot < 0i32
+    if idle_gpu {
         seq_release_resources(mut s, mut cache, model, false)
     }
     let (outcome, _) = enqueue_or_send(mut s, TokenEvent.Failed { msg: msg.clone() })
@@ -1178,7 +1183,7 @@ priv fn seq_fail_or_queue(
             Option<SeqState>.Some(move s)
         }
         .Sent | .Closed => {
-            if s.sample_slot < 0i32 && s.next_slot < 0i32 {
+            if idle_gpu {
                 seq_drop(move s, mut cache, model, false)
                 Option<SeqState>.None
             } else {
@@ -1220,11 +1225,13 @@ priv fn flush_running_pending(
     let sent_any = false
     let old = std.mem.replace(mut running, Vec.new_linear<SeqState>())
     std.Vec.drain_with(move old, { move s =>
+        let idle_gpu = !s.in_pending_ticket && s.sample_slot < 0i32
         if is_cancelled(s.cancel) {
-            if s.sample_slot < 0i32 {
+            if idle_gpu {
                 let commit = s.num_computed > 0u32 && !s.resources_released
                 seq_drop(move s, mut cache, model, commit)
             } else {
+                s.pending_finish = true
                 s.pending_events.clear()
                 running.push_linear(move s)
             }
@@ -1234,7 +1241,7 @@ priv fn flush_running_pending(
         if flushed { sent_any = true }
         match outcome {
             .Closed => {
-                if s.sample_slot < 0i32 {
+                if idle_gpu {
                     let commit = s.num_computed > 0u32 && !s.resources_released
                     seq_drop(move s, mut cache, model, commit)
                 } else {
@@ -1244,7 +1251,7 @@ priv fn flush_running_pending(
                 }
             }
             .Sent => {
-                if s.pending_finish && s.sample_slot < 0i32 {
+                if s.pending_finish && idle_gpu {
                     let commit = !s.resources_released
                     seq_drop(move s, mut cache, model, commit)
                 } else {
@@ -2740,6 +2747,7 @@ priv fn fail_all_running(
         s.step_tokens = 0u32
         s.sample_slot = -1i32
         s.next_slot = -1i32
+        s.in_pending_ticket = false
         if s.pending_finish {
             seq_release_resources(mut s, mut cache, model, false)
             running.push_linear(move s)
@@ -2760,17 +2768,22 @@ priv fn retire(
     let sent = false
     let old = std.mem.replace(mut running, Vec.new_linear<SeqState>())
     std.Vec.drain_with(move old, { move s =>
+        let submitted_cur = s.step_tokens > 0u32 && submit_error.is_none()
         if is_cancelled(s.cancel) {
-            if s.next_slot < 0i32 && s.step_tokens == 0u32 {
+            if s.next_slot < 0i32 && !submitted_cur {
+                s.step_tokens = 0u32
+                s.in_pending_ticket = false
                 let commit = s.num_computed > 0u32 && !s.resources_released
                 seq_drop(move s, mut cache, model, commit)
                 return
             }
-            // Wait for any already-submitted lookahead step to finish before releasing blocks.
+            // Wait for any already-submitted GPU step (including non-sampling prefill chunks)
+            // to be verified by `collect_step` before releasing or committing blocks.
             s.num_computed += s.step_tokens
             s.step_tokens = 0u32
             s.sample_slot = s.next_slot
             s.next_slot = -1i32
+            s.in_pending_ticket = true
             s.pending_finish = true
             s.pending_events.clear()
             running.push_linear(move s)
@@ -2781,6 +2794,7 @@ priv fn retire(
             s.step_tokens = 0u32
             s.sample_slot = s.next_slot
             s.next_slot = -1i32
+            s.in_pending_ticket = submitted_cur
             if seq_fail_or_queue(move s, reason, mut cache, model) is .Some(kept) {
                 running.push_linear(move kept)
             }
@@ -2792,6 +2806,7 @@ priv fn retire(
             s.step_tokens = 0u32
             s.sample_slot = s.next_slot
             s.next_slot = -1i32
+            s.in_pending_ticket = submitted_cur
             if seq_fail_or_queue(move s, reason, mut cache, model) is .Some(kept) {
                 running.push_linear(move kept)
             }
@@ -2804,7 +2819,8 @@ priv fn retire(
             s.step_tokens = 0u32
             s.sample_slot = s.next_slot
             s.next_slot = -1i32
-            if s.sample_slot < 0i32 {
+            s.in_pending_ticket = submitted_cur
+            if !s.in_pending_ticket && s.sample_slot < 0i32 {
                 if !(outcome is .Full) {
                     let commit = !s.resources_released
                     seq_drop(move s, mut cache, model, commit)
@@ -2822,7 +2838,7 @@ priv fn retire(
         if s.sample_slot >= 0i32 {
             let id = out[s.sample_slot.to_u64()]
             let computed = s.num_computed.to_u64()
-            let has_lookahead = s.step_tokens > 0u32 || s.next_slot >= 0i32
+            let has_lookahead = submitted_cur || s.next_slot >= 0i32
             sent = true
             let .Some(kept) = deliver_token(model, mut cache, move s, id, computed, capacity, has_lookahead) else {
                 return
@@ -2834,6 +2850,7 @@ priv fn retire(
                 s.step_tokens = 0u32
                 s.sample_slot = -1i32
                 s.next_slot = -1i32
+                s.in_pending_ticket = false
                 if seq_fail_or_queue(move s, msg.clone(), mut cache, model) is .Some(kept) {
                     running.push_linear(move kept)
                 }
@@ -2846,7 +2863,8 @@ priv fn retire(
         s.step_tokens = 0u32
         s.sample_slot = s.next_slot
         s.next_slot = -1i32
-        if s.pending_finish && s.sample_slot < 0i32 {
+        s.in_pending_ticket = submitted_cur
+        if s.pending_finish && !s.in_pending_ticket && s.sample_slot < 0i32 {
             seq_release_resources(mut s, mut cache, model, true)
             if s.pending_events.is_empty() {
                 seq_drop(move s, mut cache, model, false)
@@ -2924,28 +2942,29 @@ priv fn seq_spec_draft_width(
     }
     let ceiling = std.num.min(cfg.mtp_draft_steps, MAX_MTP_DRAFTS)
     let available = std.num.min(rem_gen, std.num.min(capacity - pos, std.num.min(avail_kv_tokens - pos, per_seq_budget)))
-    let w = if allow_wide_suffix && cfg.dynamic_draft && s.suffix_ready &&
-        ceiling == MAX_MTP_DRAFTS && available > core.SUFFIX_DRAFTS.to_u64() {
-        core.SUFFIX_DRAFTS
-    } else {
-        let limit = std.num.min(ceiling.to_u64(), available - 1u64)
-        if limit == 0u64 { return 0u32 }
-        if !cfg.dynamic_draft {
-            limit.to_u32()
-        } else {
-            // Keep common widths for short tails. Widen on sustained yield or a burst of full matches.
-            let width = if (s.mtp_recent >= 20u32 || s.mtp_full_rounds >= 2u32) && limit == ceiling.to_u64() { ceiling }
-                else if s.mtp_recent > 12u32 { 4u32 }
-                else if s.mtp_recent < 6u32 { 2u32 }
-                else { DEFAULT_MTP_DRAFTS }
-            std.num.min(width.to_u64(), limit).to_u32()
-        }
-    }
+    // Apply periodic decode anchor budget BEFORE wide-suffix eligibility so dynamic MTP never
+    // clamps SUFFIX_DRAFTS (31) into unsupported CUDA AUTO widths 8..30.
     if anchor_target is .Some(target) {
-        let max_to_anchor = target - pos - 1u64
-        return std.num.min(w.to_u64(), max_to_anchor).to_u32()
+        available = std.num.min(available, target - pos)
     }
-    w
+    if available < 2u64 {
+        return 0u32
+    }
+    if allow_wide_suffix && cfg.dynamic_draft && s.suffix_ready &&
+        ceiling == MAX_MTP_DRAFTS && available > core.SUFFIX_DRAFTS.to_u64() {
+        return core.SUFFIX_DRAFTS
+    }
+    let limit = std.num.min(ceiling.to_u64(), available - 1u64)
+    if limit == 0u64 { return 0u32 }
+    if !cfg.dynamic_draft {
+        return limit.to_u32()
+    }
+    // Keep common widths for short tails. Widen on sustained yield or a burst of full matches.
+    let width = if (s.mtp_recent >= 20u32 || s.mtp_full_rounds >= 2u32) && limit == ceiling.to_u64() { ceiling }
+        else if s.mtp_recent > 12u32 { 4u32 }
+        else if s.mtp_recent < 6u32 { 2u32 }
+        else { DEFAULT_MTP_DRAFTS }
+    std.num.min(width.to_u64(), limit).to_u32()
 }
 
 /// Checks whether the current `running` set is a speculative-eligible decode batch (either

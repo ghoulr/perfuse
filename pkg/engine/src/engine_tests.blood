@@ -4015,3 +4015,149 @@ test "Important #7 regression: preempted replay leader and media_pending leader 
     }
     assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
 }
+
+test "C1 regression: cancelling an in-flight non-final prefill chunk waits for collect_step and never pollutes Radix on failure" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(128u32, 16u32, 1024u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 2u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 256u32, // 512-token prompt takes 2 chunks (non-final chunk 1 has sample_slot == -1)
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let p512 = make_prompt(10u32, 512u32)
+        let units256 = kv.encode_cache_units(p512.view_of()[0u64..256u64], [], 0xFFFFFFFFu32)
+        let cancel_flag = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel_flag)
+        let ch = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p512.clone(), 2u32, core.SamplingParams.greedy(),
+            cancel_flag.share(), ch.sink()), mut d.waiting, mut d.next_id)
+
+        // Step 1 submits non-final chunk [0..256) (sample_slot == -1, in_pending_ticket == true) and stages anchor 256.
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 1u64
+        assert d.running[0].sample_slot == -1i32 && d.running[0].in_pending_ticket
+        assert d.cache.pending_staged.len() == 1u64
+
+        // Mark pending_finish (simulating cancellation before retire AND forcing flush_running_pending traversal),
+        // cancel A, and inject collect_step failure -> Step 2 MUST NOT commit via flush_running_pending before
+        // collect_step; collect failure must drop staged publish and leave RadixStateCache completely empty!
+        d.running[0].pending_finish = true
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel_flag, { a => a.store(true, std.sync.Ordering.Release) })
+        std.sync.Shared.with_mutex(st, { mut s => s.fail_collect = true })
+        let _ = d.step(model, cfg)
+        assert d.cache.pending_staged.is_empty()
+        assert d.cache.held_staged_ckpts == 0u32
+        assert d.cache.radix.peek_matched_tokens(units256.view_of(), true, true) == 0u64
+        assert d.cache.radix.peek_matched_tokens(units256.view_of(), false, true) == 0u64
+        assert d.cache.radix.gpu_checkpoint_count() == 0u32
+        assert d.cache.ledger.gpu_checkpoints_used == 0u32
+        std.sync.Channel.release(move ch)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        assert cache_num_free(d.cache) == 128u64
+    }
+    assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
+}
+
+test "C2 regression: dynamic MTP with suffix_ready near periodic anchor falls back to 1..7 and never emits 8..30" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(64u32, 16u32, 4096u32, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            mtp_draft_steps: MAX_MTP_DRAFTS,
+            dynamic_draft: true,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let ch = std.sync.Channel.new<TokenEvent>(8u64)
+        let seq = SeqState {
+            seq_id: 1u64,
+            all_tokens: make_prompt(1u32, 2032u32),
+            prompt_len: 100u64,
+            num_computed: 2032u32,
+            step_tokens: 0u32,
+            generated_count: 1932u32,
+            suffix_ready: true,
+            max_new_tokens: 4096u32,
+            sampling: core.SamplingParams.greedy(),
+            cancel: std.sync.Shared.new_atomic<bool>(false),
+            tx: ch.sink(),
+        }
+        // At pos=2032 with anchor target=2048 (16 tokens left): MUST NOT clamp 31 to 15! Must fall back to valid 1..7!
+        let w_near = seq_spec_draft_width(seq, 256u64, 4096u64, 4096u64, cfg, true, .Some(2048u64))
+        assert w_near >= 1u32 && w_near <= MAX_MTP_DRAFTS
+
+        // At pos=2040 with anchor target=2048 (8 tokens left): valid width <= 7 (never > 7).
+        seq.num_computed = 2040u32
+        let w_8 = seq_spec_draft_width(seq, 256u64, 4096u64, 4096u64, cfg, true, .Some(2048u64))
+        assert w_8 >= 1u32 && w_8 <= 7u32 && 2040u64 + 1u64 + w_8.to_u64() <= 2048u64
+
+        // At pos=2047 with anchor target=2048 (1 token left): 0 drafts so ordinary decode hits 2048 exactly.
+        seq.num_computed = 2047u32
+        assert seq_spec_draft_width(seq, 256u64, 4096u64, 4096u64, cfg, true, .Some(2048u64)) == 0u32
+
+        // At pos=2000 with anchor target=2048 (48 tokens left > 31): full SUFFIX_DRAFTS (31) is allowed!
+        seq.num_computed = 2000u32
+        assert seq_spec_draft_width(seq, 256u64, 4096u64, 4096u64, cfg, true, .Some(2048u64)) == core.SUFFIX_DRAFTS
+
+        seq_drop(move seq, mut d.cache, model, false)
+        std.sync.Channel.release(move ch)
+    }
+}
+
+test "I2 regression: duplicate Exact-End request skips redundant save_checkpoint and never evicts other GPU checkpoints" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(256u32, 16u32, 1024u32, false)?
+        defer core.LoadedModel.close(move model)
+        // Host L2 disabled (0) so all 4 GPU slots are strictly precious; repeating the 4th Exact-End must NOT evict slot 1!
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 1u32,
+            host_cache_tokens: 0u64,
+            max_num_batched_tokens: 512u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Fill all 4 GPU checkpoint slots with 4 distinct non-aligned Exact-End requests (len 37 + 1 gen = 38).
+        let last_prompt: Vec<u32> = []
+        for idx in 0u32..4u32 {
+            let p = make_prompt(100u32 + idx * 100u32, 37u32)
+            if idx == 3u32 { last_prompt = p.clone() }
+            let ch = std.sync.Channel.new<TokenEvent>(16u64)
+            enqueue(EngineRequest.new(p, 1u32, core.SamplingParams.greedy(),
+                std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+            while !d.idle() { let _ = d.step(model, cfg) }
+            let _ = collect_events(move ch)
+        }
+        assert d.cache.radix.gpu_checkpoint_count() == 4u32
+        assert d.cache.ledger.gpu_checkpoints_used == 4u32
+        let saves_before = std.sync.Shared.with_mutex(st, { s => s.ckpt_saves })
+
+        // Repeat the exact same 4th prompt (max_new_tokens=1 -> same Exact-End length 38):
+        // pre-check must detect existing Exact-End checkpoint, skip save_checkpoint, and preserve all 4 GPU checkpoints!
+        let ch_dup = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(last_prompt, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_dup.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let _ = collect_events(move ch_dup)
+
+        let saves_after = std.sync.Shared.with_mutex(st, { s => s.ckpt_saves })
+        assert saves_after == saves_before
+        assert d.cache.radix.gpu_checkpoint_count() == 4u32
+        assert d.cache.ledger.gpu_checkpoints_used == 4u32
+        assert cache_num_free(d.cache) == 256u64
+    }
+    assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
+}

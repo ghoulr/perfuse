@@ -1156,6 +1156,40 @@ pub fn RadixStateCache.peek_matched_tokens(
     if need_checkpoint { plan.ckpt_len } else { plan.kv_lcp_tokens }
 }
 
+/// Returns true iff `units` (full-block or exact-end partial) already exist in the Radix Tree
+/// and the tip node carries a non-pending checkpoint of the exact same length.
+pub fn RadixStateCache.has_exact_checkpoint_at_units(
+    c: RadixStateCache,
+    units: [CacheUnit],
+) -> bool {
+    let bs = c.config.block_size.to_u64()
+    if bs == 0u64 || units.is_empty() {
+        return false
+    }
+    let parent = 0u64
+    let offset = 0u64
+    while offset < units.len() {
+        let rem = units.len() - offset
+        let step = if rem >= bs { bs } else { rem }
+        let key = RadixBlockKey {
+            parent_node: parent,
+            units: units[offset..(offset + step)].to_vec(),
+        }
+        let .Some(nid) = c.index.lookup(key) else { return false }
+        let .Some(node) = c.nodes.lookup(nid) else { return false }
+        if node.invalidated { return false }
+        parent = nid
+        offset += step
+    }
+    if c.nodes.lookup(parent) is .Some(tip) {
+        return match tip.checkpoint {
+            .Some(ck) => !ck.offload_pending && ck.exact_len.to_u64() == units.len()
+            .None => false
+        }
+    }
+    false
+}
+
 /// Returns true iff full-block-aligned `units` already exist in the Radix Tree and the tip
 /// node already carries a non-invalidated checkpoint (GPU or Host).
 pub fn RadixStateCache.has_checkpoint_at_units(
@@ -2203,26 +2237,49 @@ pub fn RadixStateCache.mark_checkpoint_offload_pending(mut c: RadixStateCache, n
 }
 
 /// Completes an asynchronous GPU L1 -> Host L2 checkpoint offload only if `ckpt_id` still
-/// matches the node's currently offloading checkpoint (ignores stale callbacks after replacement).
+/// matches the node's currently offloading checkpoint or a retired checkpoint awaiting lease
+/// release (updating its physical GPU/Host residency accounting).
 pub fn RadixStateCache.complete_checkpoint_offload(
     mut c: RadixStateCache,
     node_id: u64,
     ckpt_id: u64,
     ok: bool,
 ) -> bool {
-    let .Some(node) = c.nodes.lookup(node_id) else { return false }
-    let .Some(ck) = node.checkpoint else { return false }
-    if !ck.offload_pending || ck.ckpt_id != ckpt_id { return false }
-    let updated = ck
-    updated.offload_pending = false
-    if ok && updated.residency == .Gpu {
-        updated.residency = .Host
-        if c.gpu_checkpoint_count > 0u32 { c.gpu_checkpoint_count -= 1u32 }
-        c.host_checkpoint_count += 1u32
+    if c.nodes.lookup(node_id) is .Some(node) {
+        if node.checkpoint is .Some(ck) && ck.offload_pending && ck.ckpt_id == ckpt_id {
+            let updated = ck
+            updated.offload_pending = false
+            if ok && updated.residency == .Gpu {
+                updated.residency = .Host
+                if c.gpu_checkpoint_count > 0u32 { c.gpu_checkpoint_count -= 1u32 }
+                c.host_checkpoint_count += 1u32
+            }
+            node.checkpoint = .Some(updated)
+            c.nodes.insert(node_id, node)
+            return ok
+        }
     }
-    node.checkpoint = .Some(updated)
-    c.nodes.insert(node_id, node)
-    ok
+    // Check retired checkpoints on `node_id` whose async offload completed after replacement.
+    if c.retired_checkpoints.lookup(node_id) is .Some(retired) {
+        let updated_retired = false
+        for i in 0u64..retired.len() {
+            let (cid, res) = retired[i]
+            if cid == ckpt_id {
+                if ok && res == .Gpu {
+                    retired[i] = (cid, Residency.Host)
+                    if c.gpu_checkpoint_count > 0u32 { c.gpu_checkpoint_count -= 1u32 }
+                    c.host_checkpoint_count += 1u32
+                    updated_retired = true
+                }
+                break
+            }
+        }
+        if updated_retired {
+            c.retired_checkpoints.insert(node_id, retired)
+            return true
+        }
+    }
+    false
 }
 
 pub fn RadixStateCache.set_checkpoint_residency(

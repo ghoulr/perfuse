@@ -1382,3 +1382,44 @@ test "Minor #8 regression: detach_cow_tail on Host-resident partial leaf pops ho
     cache.release_lease(move l)
     assert cache.available_gpu_blocks() == 8u64
 }
+
+test "I1 regression: async offload completion on a retired checkpoint transitions residency counts and releases ledger" {
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 8u32,
+        total_host_slots: 8u32,
+        block_size: 4u32,
+        anchor_interval_tokens: 0u64,
+    })
+    let ledger = VramBudgetLedger.new(1024u64 * 1048576u64, 0u64, 64u64 * 1048576u64, 64u64 * 1048576u64, 4u32, 0u64)
+    let fx = EvictedResources {}
+
+    // Seed node [1..4] with GPU ckpt=50.
+    let p4 = text_units([1u32, 2u32, 3u32, 4u32])
+    let .Some(b4) = cache.alloc_gpu_blocks(1u64, mut fx) else { assert false; return }
+    let (node4, _) = cache.commit_exact_end(PrefixLease.empty(), p4.view_of(), b4.view_of(), .Some(50u64))
+    assert ledger.reserve_checkpoint()
+    assert cache.gpu_checkpoint_count() == 1u32 && cache.host_checkpoint_count() == 0u32
+
+    // Hold an active lease on node4 (refs == 1), mark ckpt 50 offload_pending, then replace with ckpt 55 -> 50 is retired (.Gpu).
+    let holder = cache.match_prefix(p4.view_of(), true, true)
+    assert cache.mark_checkpoint_offload_pending(node4)
+    let .Some(b4_dup) = cache.alloc_gpu_blocks(1u64, mut fx) else { cache.release_lease(move holder); assert false; return }
+    let (_, cfx) = cache.commit_exact_end(PrefixLease.empty(), p4.view_of(), b4_dup.view_of(), .Some(55u64))
+    assert ledger.reserve_checkpoint()
+    assert cfx.dropped_checkpoints.is_empty()
+    assert cache.gpu_checkpoint_count() == 2u32 && cache.host_checkpoint_count() == 0u32
+    assert ledger.gpu_checkpoints_used == 2u32
+
+    // Async offload of retired ckpt 50 succeeds -> MUST update GPU/Host counts AND release 1 GPU ledger slot!
+    assert finalize_checkpoint_offload(mut ledger, mut cache, node4, 50u64, true)
+    assert cache.gpu_checkpoint_count() == 1u32 && cache.host_checkpoint_count() == 1u32
+    assert ledger.gpu_checkpoints_used == 1u32
+
+    // Releasing the final lease MUST drop retired ckpt 50 from Host (decrementing host_checkpoint_count, NOT gpu_checkpoint_count)!
+    cache.release_lease(move holder)
+    let dfx = cache.drain_deferred_evictions()
+    assert dfx.dropped_checkpoints.len() == 1u64 && dfx.dropped_checkpoints[0] == 50u64
+    assert cache.gpu_checkpoint_count() == 1u32 && cache.host_checkpoint_count() == 0u32
+    assert ledger.gpu_checkpoints_used == 1u32
+    assert cache.has_exact_checkpoint_at_units(p4.view_of())
+}
