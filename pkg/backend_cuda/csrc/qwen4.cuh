@@ -3285,7 +3285,9 @@ struct Engine {
 
     static int next_pool_capacity(int cur, int needed) {
         if (needed <= cur) return cur;
-        const int stepped = (cur == 0) ? 1 : (cur < 4 ? cur * 2 : cur + 2);
+        const int stepped = (cur == 0) ? 1
+            : (cur < 4 ? cur * 2
+                       : (cur >= INT_MAX - 2 ? INT_MAX : cur + 2));
         return std::max(needed, stepped);
     }
 
@@ -3306,8 +3308,7 @@ struct Engine {
         const size_t cap = static_cast<size_t>(target_cap);
         size_t peak = 0;
         if (num_gdn_layers > 0) {
-            peak = std::max(peak, cap * gdn_rec_slot_bytes());
-            peak = std::max(peak, cap * gdn_conv_slot_bytes());
+            peak = std::max(peak, cap * (gdn_conv_slot_bytes() + gdn_rec_slot_bytes()));
         }
         if (has_ple) {
             peak = std::max(peak, cap * ple_conv_slot_bytes());

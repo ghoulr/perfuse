@@ -163,12 +163,13 @@ pub struct StatePoolInfo {
 }
 
 /// Working-pool concurrency state and live device VRAM headroom for elastic scheduling.
+/// `telemetry_state`: 0 = unsupported/mock, 1 = valid VRAM telemetry, 2 = telemetry query error.
 @repr(C) @derive(Copy)
 pub struct WorkingPoolInfo {
     pub active_slots: u32 = 0u32
     pub pool_capacity: u32 = 0u32
     pub max_graph_batch: u32 = 0u32
-    pub _pad: u32 = 0u32
+    pub telemetry_state: u32 = 0u32
     pub slot_bytes: u64 = 0u64
     pub grow_overhead_bytes: u64 = 0u64
     pub free_vram_bytes: u64 = 0u64
@@ -303,7 +304,7 @@ pub service ModelRunner {
     fn free_checkpoint(_handle: u64, _ckpt_id: u64) {}
     fn trim_checkpoint_gpu_pool(_handle: u64, _keep_free: u32) -> u64 { 0u64 }
     fn working_pool_info(_handle: u64) -> WorkingPoolInfo { WorkingPoolInfo {} }
-    fn trim_working_pool(_handle: u64, _keep_slots: u32) -> u64 { 0u64 }
+    fn trim_working_pool(_handle: u64, _keep_slots: u32) -> u64 fails { EngineError } { 0u64 }
     fn copy_kv_blocks(
         _handle: u64,
         _src_blocks: [u32],
@@ -692,8 +693,8 @@ pub fn LoadedModel.working_pool_info(m: LoadedModel) -> WorkingPoolInfo needs { 
     ModelRunner.working_pool_info(m.handle)
 }
 
-pub fn LoadedModel.trim_working_pool(m: LoadedModel, keep_slots: u32) -> u64 needs { ModelRunner } {
-    ModelRunner.trim_working_pool(m.handle, keep_slots)
+pub fn LoadedModel.trim_working_pool(m: LoadedModel, keep_slots: u32) -> u64 needs { ModelRunner } fails { EngineError } {
+    ModelRunner.trim_working_pool(m.handle, keep_slots)?
 }
 
 pub fn LoadedModel.copy_kv_blocks(

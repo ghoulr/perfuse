@@ -53,7 +53,7 @@ shareable extern service CudaFfi {
     fn is_healthy(handle: u64) -> i32 = "perfuse_cuda_is_healthy"
     fn memory_info(handle: u64, mut info: MemoryInfo) -> i32 = "perfuse_cuda_memory_info"
     fn working_pool_info(handle: u64, mut out_info: core.WorkingPoolInfo) -> i32 = "perfuse_cuda_working_pool_info"
-    fn trim_working_pool(handle: u64, keep_slots: u32) -> u64 = "perfuse_cuda_trim_working_pool"
+    fn trim_working_pool(handle: u64, keep_slots: u32, mut out_freed_bytes: u64) -> i32 = "perfuse_cuda_trim_working_pool"
     fn submit_step(
         handle: u64,
         token_ids: [u32],
@@ -639,13 +639,17 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
     fn working_pool_info(handle: u64) -> core.WorkingPoolInfo {
         let info = core.WorkingPoolInfo {}
         if CudaFfi.working_pool_info(handle, mut info) != 0i32 {
-            return core.WorkingPoolInfo {}
+            return core.WorkingPoolInfo { telemetry_state: 2u32 }
         }
         info
     }
 
-    fn trim_working_pool(handle: u64, keep_slots: u32) -> u64 {
-        CudaFfi.trim_working_pool(handle, keep_slots)
+    fn trim_working_pool(handle: u64, keep_slots: u32) -> u64 fails { core.EngineError } {
+        let freed = 0u64
+        if CudaFfi.trim_working_pool(handle, keep_slots, mut freed) != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+        freed
     }
 
     fn copy_kv_blocks(

@@ -84,24 +84,25 @@ pub struct EngineConfig {
     pub idle_trim_timeout_us: u64 = DEFAULT_IDLE_TRIM_TIMEOUT_US
 }
 
+/// Computes the final pool capacity reached by sequential 1-slot-at-a-time growth
+/// (`0->1->2->4`, then `+2` per step) matching `qwen4::Engine::get_or_alloc_seq`.
 pub fn projected_pool_capacity(cur: u32, needed: u32) -> u32 {
     if needed <= cur {
         return cur
     }
-    let cap = cur
-    while cap < needed {
-        let stepped = if cap == 0u32 {
-            1u32
-        } else if cap < 4u32 {
-            cap * 2u32
-        } else if cap <= 0xFFFFFFFFu32 - 2u32 {
-            cap + 2u32
-        } else {
-            return 0xFFFFFFFFu32
-        }
-        cap = stepped
+    if needed <= 2u32 {
+        return needed
     }
-    cap
+    if needed <= 4u32 {
+        return 4u32
+    }
+    let base = if cur < 4u32 { 4u32 } else { cur }
+    let delta = needed - base
+    let steps_of_two = (delta / 2u32) + (delta & 1u32)
+    if steps_of_two > (0xFFFFFFFFu32 - base) / 2u32 {
+        return 0xFFFFFFFFu32
+    }
+    base + steps_of_two * 2u32
 }
 
 priv fn vram_fits_growth(
@@ -128,10 +129,14 @@ pub fn admissible_concurrency(
     if hard_cap == 0u64 {
         return 0u64
     }
-    if info.total_vram_bytes == 0u64 {
+    if info.telemetry_state == 0u32 {
         return hard_cap
     }
-    let allowed = std.num.min(hard_cap, std.num.max(1u64, live_running))
+    let floor = std.num.min(hard_cap, std.num.max(1u64, live_running))
+    if info.telemetry_state != 1u32 {
+        return floor
+    }
+    let allowed = floor
     let start = std.num.max(2u64, live_running + 1u64)
     if start > hard_cap {
         return allowed
@@ -3562,15 +3567,26 @@ priv fn step_once(
     if !had_waiters && !waiting.is_empty() {
         admit_limit = effective_max_concurrent(running, model, cfg, mut cache, true)
     }
-    // Trim oversized idle working pools before admitting an image request under tight VRAM headroom.
-    if running.is_empty() && pending.is_none() && !waiting.is_empty() && !waiting[0].images.is_empty() {
-        let winfo = model.working_pool_info()
-        if winfo.pool_capacity > 1u32 && winfo.total_vram_bytes > 0u64 &&
-            winfo.free_vram_bytes < VISION_PREFER_FREE_VRAM_BYTES {
-            let freed_ckpt = model.trim_checkpoint_gpu_pool(0u32)
-            cache.ledger.account_gpu_pool_trimmed(freed_ckpt)
-            let _ = model.trim_working_pool(1u32)
-            admit_limit = effective_max_concurrent(running, model, cfg, mut cache, false)
+    // Reclaim idle GPU checkpoint buffers and oversized working pools before admitting any queued
+    // image request while idle under tight VRAM headroom (or broken telemetry).
+    if running.is_empty() && pending.is_none() && !waiting.is_empty() {
+        let any_waiting_image = for i in 0u64..waiting.len() {
+            if !waiting[i].images.is_empty() { break true }
+        } else { false }
+        if any_waiting_image {
+            let winfo = model.working_pool_info()
+            let need_vision_trim = (winfo.telemetry_state == 1u32 && winfo.free_vram_bytes < VISION_PREFER_FREE_VRAM_BYTES) ||
+                winfo.telemetry_state == 2u32
+            if need_vision_trim {
+                let freed_ckpt = model.trim_checkpoint_gpu_pool(0u32)
+                if freed_ckpt > 0u64 {
+                    cache.ledger.account_gpu_pool_trimmed(freed_ckpt)
+                }
+                if winfo.pool_capacity > 1u32 {
+                    let _ = (try model.trim_working_pool(1u32)).ok()
+                }
+                admit_limit = effective_max_concurrent(running, model, cfg, mut cache, false)
+            }
         }
     }
     let admitted_sent = admit_waiting(
@@ -3694,8 +3710,20 @@ pub fn run_engine_actor(
                         .Err(.Closed) => cmd_closed = true
                         .Err(.Timeout) => {
                             let freed_ckpt = model.trim_checkpoint_gpu_pool(0u32)
-                            cache.ledger.account_gpu_pool_trimmed(freed_ckpt)
-                            let _ = model.trim_working_pool(IDLE_KEEP_SLOTS)
+                            if freed_ckpt > 0u64 {
+                                cache.ledger.account_gpu_pool_trimmed(freed_ckpt)
+                            }
+                            if (try model.trim_working_pool(IDLE_KEEP_SLOTS)).is_err() {
+                                let now_healthy = model.is_healthy()
+                                if now_healthy != last_healthy {
+                                    last_healthy = now_healthy
+                                    EngineNotifier.health_changed(
+                                        true,
+                                        now_healthy,
+                                        if now_healthy { "" } else { "model backend unhealthy" },
+                                    )
+                                }
+                            }
                             idle_trim_attempted = true
                             trimmed_idle = true
                         }

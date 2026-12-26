@@ -1502,12 +1502,16 @@ priv struct StatePoolMock {
     drafts_seen: Vec<u32> = []
     seed_calls: Vec<PenaltySeedCall> = []
     pool_capacity: u32 = 1u32
+    telemetry_state: u32 = 0u32
     slot_bytes: u64 = 67108864u64
     grow_overhead_bytes: u64 = 67108864u64
     free_vram_bytes: u64 = 0u64
     total_vram_bytes: u64 = 0u64
+    min_working_pool_slots: u32 = 0u32
+    trim_working_attempts: u32 = 0u32
     trim_working_calls: u32 = 0u32
     last_trim_keep_slots: u32 = 0u32
+    fail_trim_working: bool = false
     trim_ckpt_pool_calls: u32 = 0u32
     pooled_free_ckpt_bytes: u64 = 0u64
 }
@@ -1673,11 +1677,18 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
 
     fn working_pool_info(_h: u64) -> core.WorkingPoolInfo {
         std.sync.Shared.with_mutex(st, { s =>
+            let tstate = if s.telemetry_state != 0u32 {
+                s.telemetry_state
+            } else if s.total_vram_bytes > 0u64 {
+                1u32
+            } else {
+                0u32
+            }
             core.WorkingPoolInfo {
                 active_slots: s.seq_len.len().to_u32(),
                 pool_capacity: s.pool_capacity,
                 max_graph_batch: 16u32,
-                _pad: 0u32,
+                telemetry_state: tstate,
                 slot_bytes: s.slot_bytes,
                 grow_overhead_bytes: s.grow_overhead_bytes,
                 free_vram_bytes: s.free_vram_bytes,
@@ -1686,16 +1697,24 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
         })
     }
 
-    fn trim_working_pool(_h: u64, keep_slots: u32) -> u64 {
+    fn trim_working_pool(_h: u64, keep_slots: u32) -> u64 fails { core.EngineError } {
+        let should_fail = std.sync.Shared.with_mutex(st, { mut s =>
+            s.trim_working_attempts += 1u32
+            s.fail_trim_working
+        })
+        if should_fail {
+            fail core.EngineError.Backend { msg: "simulated trim_working_pool error" }
+        }
         std.sync.Shared.with_mutex(st, { mut s =>
-            if !s.seq_len.is_empty() || s.pool_capacity <= keep_slots {
+            let eff_keep = std.num.max(keep_slots.to_u64(), s.min_working_pool_slots.to_u64()).to_u32()
+            if !s.seq_len.is_empty() || s.pool_capacity <= eff_keep {
                 return 0u64
             }
-            let freed = (s.pool_capacity - keep_slots).to_u64() * s.slot_bytes
-            s.pool_capacity = keep_slots
+            let freed = (s.pool_capacity - eff_keep).to_u64() * s.slot_bytes
+            s.pool_capacity = eff_keep
             s.free_vram_bytes += freed
             s.trim_working_calls += 1u32
-            s.last_trim_keep_slots = keep_slots
+            s.last_trim_keep_slots = eff_keep
             freed
         })
     }
@@ -4423,21 +4442,36 @@ test "projected_pool_capacity and admissible_concurrency enforce smooth stepping
     assert projected_pool_capacity(10u32, 11u32) == 12u32
     assert projected_pool_capacity(12u32, 13u32) == 14u32
     assert projected_pool_capacity(14u32, 15u32) == 16u32
-    // Multi-step projection from lower capacity.
+    // Multi-step projection from lower capacity, odd cur >= 4, and u32 saturation.
     assert projected_pool_capacity(0u32, 3u32) == 4u32
     assert projected_pool_capacity(4u32, 7u32) == 8u32
+    assert projected_pool_capacity(5u32, 6u32) == 7u32
     assert projected_pool_capacity(8u32, 6u32) == 8u32
     assert projected_pool_capacity(0xFFFFFFFEu32, 0xFFFFFFFFu32) == 0xFFFFFFFFu32
+    assert projected_pool_capacity(0u32, 0xFFFFFFFFu32) == 0xFFFFFFFFu32
+    assert projected_pool_capacity(0u32, 0xFFFFFFFEu32) == 0xFFFFFFFEu32
 
     // Zero hard cap returns 0.
     assert admissible_concurrency(0u64, core.WorkingPoolInfo {}, 0u32) == 0u64
 
-    // Unconstrained mock backend (total_vram_bytes == 0) returns hard cap.
+    // Unconstrained mock backend (telemetry_state == 0) returns hard cap.
     assert admissible_concurrency(0u64, core.WorkingPoolInfo {}, 16u32) == 16u64
+
+    // Telemetry query failure (telemetry_state == 2) pauses growth while keeping B=1 and live running active.
+    let err_vram = core.WorkingPoolInfo {
+        pool_capacity: 8u32,
+        telemetry_state: 2u32,
+        free_vram_bytes: 16384u64 * mib,
+        total_vram_bytes: 24576u64 * mib,
+    }
+    assert admissible_concurrency(0u64, err_vram, 16u32) == 1u64
+    assert admissible_concurrency(1u64, err_vram, 16u32) == 1u64
+    assert admissible_concurrency(3u64, err_vram, 16u32) == 3u64
 
     // Slot 1 is NEVER deadlocked even at zero free VRAM, and never drops below live_running.
     let tight_vram = core.WorkingPoolInfo {
         pool_capacity: 1u32,
+        telemetry_state: 1u32,
         slot_bytes: 64u64 * mib,
         grow_overhead_bytes: 64u64 * mib,
         free_vram_bytes: 0u64,
@@ -4449,6 +4483,7 @@ test "projected_pool_capacity and admissible_concurrency enforce smooth stepping
     // Reusing already-allocated slots (s <= pool_capacity) only requires VRAM_MIN_HEADROOM_BYTES.
     let reuse_low = core.WorkingPoolInfo {
         pool_capacity: 4u32,
+        telemetry_state: 1u32,
         slot_bytes: 64u64 * mib,
         grow_overhead_bytes: 64u64 * mib,
         free_vram_bytes: VRAM_MIN_HEADROOM_BYTES - 1u64,
@@ -4458,6 +4493,7 @@ test "projected_pool_capacity and admissible_concurrency enforce smooth stepping
 
     let reuse_ok = core.WorkingPoolInfo {
         pool_capacity: 4u32,
+        telemetry_state: 1u32,
         slot_bytes: 64u64 * mib,
         grow_overhead_bytes: 64u64 * mib,
         free_vram_bytes: VRAM_MIN_HEADROOM_BYTES,
@@ -4471,6 +4507,7 @@ test "projected_pool_capacity and admissible_concurrency enforce smooth stepping
     //   s=5..6 -> target_cap=6 (extra=4) -> need = 256 + 64 = 320 MiB -> required = 832 MiB
     let info_703 = core.WorkingPoolInfo {
         pool_capacity: 2u32,
+        telemetry_state: 1u32,
         slot_bytes: 64u64 * mib,
         grow_overhead_bytes: 64u64 * mib,
         free_vram_bytes: 703u64 * mib,
@@ -4480,6 +4517,7 @@ test "projected_pool_capacity and admissible_concurrency enforce smooth stepping
 
     let info_704 = core.WorkingPoolInfo {
         pool_capacity: 2u32,
+        telemetry_state: 1u32,
         slot_bytes: 64u64 * mib,
         grow_overhead_bytes: 64u64 * mib,
         free_vram_bytes: 704u64 * mib,
@@ -4489,6 +4527,7 @@ test "projected_pool_capacity and admissible_concurrency enforce smooth stepping
 
     let info_832 = core.WorkingPoolInfo {
         pool_capacity: 2u32,
+        telemetry_state: 1u32,
         slot_bytes: 64u64 * mib,
         grow_overhead_bytes: 64u64 * mib,
         free_vram_bytes: 832u64 * mib,
@@ -4499,6 +4538,7 @@ test "projected_pool_capacity and admissible_concurrency enforce smooth stepping
     // Overflow safety: extreme slot_bytes / grow_overhead_bytes must never wrap and falsely admit.
     let overflow_info = core.WorkingPoolInfo {
         pool_capacity: 1u32,
+        telemetry_state: 1u32,
         slot_bytes: 0xFFFFFFFFFFFFFFFFu64,
         grow_overhead_bytes: 0xFFFFFFFFFFFFFFFFu64,
         free_vram_bytes: 0xFFFFFFFFFFFFFFFFu64,
@@ -4799,5 +4839,170 @@ test "tiered KV model with host_cache_tokens=0 still enables Host GDN checkpoint
         std.sync.Shared.with_mutex(st, { s =>
             assert s.max_host_ckpts == 0u32
         })
+    }
+}
+
+test "vision VRAM trim covers mixed [text, image] queue and reclaims idle checkpoints even when pool_capacity==1" {
+    let mib = 1048576u64
+    // Part A: Mixed waiting queue [text_req, image_req] while idle trims checkpoint + working pool to 1.
+    let st_mix = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 16u32,
+        pool_capacity: 8u32,
+        slot_bytes: 64u64 * mib,
+        grow_overhead_bytes: 64u64 * mib,
+        free_vram_bytes: 1024u64 * mib,
+        total_vram_bytes: 24576u64 * mib,
+        pooled_free_ckpt_bytes: 128u64 * mib,
+    })
+    defer std.sync.Shared.release_mutex(move st_mix)
+    provide { StatePoolMockRunner(st_mix), NoopNotifier } {
+        let model = test_qwen4_model(64u32, 16u32, 256u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 16u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 64u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let ch_txt = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_img = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(make_prompt(10u32, 8u32), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_txt.sink()), mut d.waiting, mut d.next_id)
+        let img_prompt: Vec<u32> = [10u32, 3u32, 3u32, 3u32, 3u32, 20u32]
+        let img = core.Image { bytes: [5u8, 6u8, 7u8, 8u8], start: 1u32, rows: 2u32, cols: 2u32 }
+        enqueue(EngineRequest.new(img_prompt, 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_img.sink(), [img]), mut d.waiting, mut d.next_id)
+
+        // Step 1: waiting[0] is text, waiting[1] has an image -> must STILL trim before admitting!
+        let _ = d.step(model, cfg)
+        std.sync.Shared.with_mutex(st_mix, { s =>
+            assert s.trim_working_calls == 1u32
+            assert s.last_trim_keep_slots == 1u32
+            assert s.trim_ckpt_pool_calls >= 1u32
+        })
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (t1, f1) = collect_events(move ch_txt)
+        let (t2, f2) = collect_events(move ch_img)
+        assert t1.len() == 2u64 && f1 == .Some(core.FinishReason.Length)
+        assert t2.len() == 2u64 && f2 == .Some(core.FinishReason.Length)
+    }
+
+    // Part B: pool_capacity == 1 with queued image request under low VRAM still trims checkpoint GPU pool!
+    let st_one = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 16u32,
+        pool_capacity: 1u32,
+        slot_bytes: 64u64 * mib,
+        grow_overhead_bytes: 64u64 * mib,
+        free_vram_bytes: 1024u64 * mib,
+        total_vram_bytes: 24576u64 * mib,
+        pooled_free_ckpt_bytes: 256u64 * mib,
+    })
+    defer std.sync.Shared.release_mutex(move st_one)
+    provide { StatePoolMockRunner(st_one), NoopNotifier } {
+        let model = test_qwen4_model(64u32, 16u32, 256u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 16u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 64u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let img_prompt: Vec<u32> = [10u32, 3u32, 3u32, 3u32, 3u32, 20u32]
+        let img = core.Image { bytes: [9u8, 8u8, 7u8, 6u8], start: 1u32, rows: 2u32, cols: 2u32 }
+        let ch = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(img_prompt, 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch.sink(), [img]), mut d.waiting, mut d.next_id)
+
+        let _ = d.step(model, cfg)
+        std.sync.Shared.with_mutex(st_one, { s =>
+            assert s.trim_ckpt_pool_calls == 1u32
+            assert s.pooled_free_ckpt_bytes == 0u64
+            assert s.trim_working_attempts == 0u32
+        })
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (toks, fin) = collect_events(move ch)
+        assert toks.len() == 2u64 && fin == .Some(core.FinishReason.Length)
+    }
+}
+
+test "dense zero-freed idle trim fires once per idle period without busy-looping and wakes on new work" {
+    let mib = 1048576u64
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        // Dense-like mock: pool_capacity == 4 with min_working_pool_slots == 4, so trim_working_pool(2) returns 0
+        // and leaves pool_capacity == 4. Actor must attempt trim ONCE per idle period (no busy loop!).
+        let st = std.sync.Shared.new_mutex(StatePoolMock {
+            block_size: 16u32,
+            pool_capacity: 4u32,
+            min_working_pool_slots: 4u32,
+            slot_bytes: 1u64 * mib,
+            grow_overhead_bytes: 4u64 * mib,
+            free_vram_bytes: 4096u64 * mib,
+            total_vram_bytes: 24576u64 * mib,
+        })
+        defer std.sync.Shared.release_mutex(move st)
+        provide { StatePoolMockRunner(st), NoopNotifier } {
+            let model = test_model(64u32, 16u32, 256u32)?
+            let cmd_ch = std.sync.Channel.new<EngineRequest>(4u64)
+            let cmd_tx = cmd_ch.sink()
+            defer std.sync.Sink.release(move cmd_tx)
+            let req_ch = std.sync.Channel.new<TokenEvent>(16u64)
+            let req_tx = req_ch.sink()
+            defer std.sync.Sink.release(move req_tx)
+            let cfg = EngineConfig {
+                prefix_caching: false,
+                max_concurrent: 16u32,
+                max_num_batched_tokens: 64u32,
+                idle_trim_timeout_us: 1000u64,
+            }
+            scope {
+                let t_ctrl = fork {
+                    let tx = cmd_tx.share()
+                    defer std.sync.Sink.release(move tx)
+                    let rtx = req_tx.share()
+                    let st_ref = st.share()
+                    defer std.sync.Shared.release_mutex(move st_ref)
+                    // Wait for first idle trim attempt, then sleep 15ms to prove zero busy-looping.
+                    let saw_first = false
+                    for _ in 0u64..2000u64 {
+                        if std.sync.Shared.with_mutex(st_ref, { s => s.trim_working_attempts >= 1u32 }) {
+                            saw_first = true
+                            break
+                        }
+                        std.sys.Clock.sleep(std.time.millis(1i64))
+                    }
+                    assert saw_first
+                    std.sys.Clock.sleep(std.time.millis(15i64))
+                    assert std.sync.Shared.with_mutex(st_ref, { s =>
+                        s.trim_working_attempts == 1u32 && s.trim_working_calls == 0u32 && s.pool_capacity == 4u32
+                    })
+
+                    // Send a request while blocked -> actor wakes, processes it, then trims once on next idle!
+                    send_req(tx, EngineRequest.new(make_prompt(10u32, 8u32), 2u32, core.SamplingParams.greedy(),
+                        std.sync.Shared.new_atomic<bool>(false), move rtx))
+                    let saw_second = false
+                    for _ in 0u64..2000u64 {
+                        if std.sync.Shared.with_mutex(st_ref, { s => s.trim_working_attempts >= 2u32 }) {
+                            saw_second = true
+                            break
+                        }
+                        std.sys.Clock.sleep(std.time.millis(1i64))
+                    }
+                    assert saw_second
+                    std.sys.Clock.sleep(std.time.millis(15i64))
+                    assert std.sync.Shared.with_mutex(st_ref, { s => s.trim_working_attempts == 2u32 })
+                    std.sync.Sink.close(tx)
+                }
+                run_engine_actor(move model, move cmd_ch, cfg)
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_ctrl)
+            }
+            let (toks, fin) = collect_events(move req_ch)
+            assert toks.len() == 2u64 && fin == .Some(core.FinishReason.Length)
+        }
     }
 }
