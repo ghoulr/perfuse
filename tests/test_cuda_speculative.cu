@@ -3568,10 +3568,11 @@ void test_batched_subset_draft_head_lossless() {
         std::printf("[PASS] Test 10 (B=4 Multi-SM Stage1+2): single-block == multi-SM bit-exact & per-seq subset verified (V=%d, S=%d)\n", VM, SM);
 
         // I3 Regression: ragged stochastic batch (B=2, W=[5,2], 10 q-slots with 3 uninitialized NaN hole rows).
-        // Multi-SM Stage 1 must skip hole rows (temperature == 0) cleanly and match single-block bit-exact.
+        // Multi-SM Stage 1 must skip hole rows (temperature == 0) cleanly, emit sentinel headers, and match single-block bit-exact.
         constexpr int RB = 2, RW0 = 5, RW1 = 2, RMAX_W = 5;
         constexpr int R_TOTAL_ROWS = (RW0 + 1) + (RW1 + 1); // 9
-        constexpr int R_Q_SLOTS = RMAX_W * RB;              // 10 (3 holes at k=2,3,4 for seq 1)
+        constexpr int R_Q_SLOTS = RMAX_W * RB;              // 10 (3 holes at k=2,3,4 for seq 1 => rows 5, 7, 9)
+        const int32_t r_slots[RB] = {slots_b4[0], slots_b4[1]}; // {5, 2}, both populated in pool above
         std::vector<fp16> r_t(static_cast<size_t>(R_TOTAL_ROWS) * VM);
         std::vector<fp16> r_q(static_cast<size_t>(R_Q_SLOTS) * SM, __ushort_as_half(0x7E00u)); // NaN poison!
         for (auto& v : r_t) v = __float2half(-3.0f + norm(rng));
@@ -3592,7 +3593,7 @@ void test_batched_subset_draft_head_lossless() {
                     for (int j = 0; j < SM; ++j) {
                         r_q[static_cast<size_t>(lslot) * SM + j] = __float2half(-3.0f + norm(rng));
                     }
-                    uint32_t blk0 = pool[static_cast<size_t>(slots_b2[s]) * ABM];
+                    uint32_t blk0 = pool[static_cast<size_t>(r_slots[s]) * ABM];
                     r_drafts[lslot] = (blk0 << 7) | static_cast<uint32_t>(i);
                 }
             }
@@ -3600,9 +3601,14 @@ void test_batched_subset_draft_head_lossless() {
         DevBuf drt, drq, drtp, drqp, drdesc, drdr, drss, dro1, dro2, dra1, dra2;
         drt.upload(r_t); drq.upload(r_q); drtp.upload(r_tp); drqp.upload(r_qp);
         drdesc.upload(r_descs); drdr.upload(r_drafts);
-        drss.upload(std::vector<int32_t>(slots_b2, slots_b2 + RB));
+        drss.upload(std::vector<int32_t>(r_slots, r_slots + RB));
         dro1.alloc(R_TOTAL_ROWS * sizeof(uint32_t)); dro2.alloc(R_TOTAL_ROWS * sizeof(uint32_t));
         dra1.alloc(R_TOTAL_ROWS * sizeof(uint8_t)); dra2.alloc(R_TOTAL_ROWS * sizeof(uint8_t));
+        const int r_Gq = choose_sampling_groups(R_Q_SLOTS, SM, q_ws.max_groups);
+        require(r_Gq > 1, "Test 10 I3 must exercise Multi-SM Stage 1 on q_ws");
+        // Poison q_ws headers before launch so untouched or NaN-processed hole rows fail explicitly.
+        dqh.upload(std::vector<BlockTopKHeader>(
+            static_cast<size_t>(BW) * SAMPLING_MULTISM_MAX_GROUPS, {123.0f, 777u, 99u, 55u, 1u}));
         check_cuda(launch_speculative_verify<fp16>(
             nullptr, drt.as<fp16>(), drtp.as<GpuSamplingParams>(), drdesc.as<SpecVerifyRowDesc>(),
             drdr.as<uint32_t>(), drq.as<fp16>(), drqp.as<GpuSamplingParams>(), nullptr,
@@ -3614,11 +3620,27 @@ void test_batched_subset_draft_head_lossless() {
             dro2.as<uint32_t>(), dra2.as<uint8_t>(), R_TOTAL_ROWS, VM, R_Q_SLOTS, &p_ws, &q_ws,
             dpool.as<uint16_t>(), drss.as<int32_t>(), ABM, false), "Test 10 I3 ragged msm");
         check_cuda(cudaDeviceSynchronize(), "Test 10 I3 sync");
+        auto q_hdrs = dqh.download<BlockTopKHeader>(static_cast<size_t>(R_Q_SLOTS) * r_Gq);
+        for (int r = 0; r < R_Q_SLOTS; ++r) {
+            const bool is_hole = (r_qp[r].temperature == 0.0f);
+            for (int g = 0; g < r_Gq; ++g) {
+                const BlockTopKHeader& h = q_hdrs[static_cast<size_t>(r) * r_Gq + g];
+                if (is_hole) {
+                    require(h.max_idx == UINT32_MAX && h.max_val == -INFINITY && h.count == 0u,
+                            "Test 10 I3 hole row " + std::to_string(r) + " group " + std::to_string(g) +
+                            " was not cleanly skipped by Stage 1!");
+                } else {
+                    require(h.max_idx != UINT32_MAX && std::isfinite(h.max_val) && h.count > 0u,
+                            "Test 10 I3 active row " + std::to_string(r) + " group " + std::to_string(g) +
+                            " produced invalid Stage 1 header!");
+                }
+            }
+        }
         require(dro1.download<uint32_t>(R_TOTAL_ROWS) == dro2.download<uint32_t>(R_TOTAL_ROWS),
                 "Test 10 I3 ragged NaN hole rows corrupted Multi-SM tokens!");
         require(dra1.download<uint8_t>(R_TOTAL_ROWS) == dra2.download<uint8_t>(R_TOTAL_ROWS),
                 "Test 10 I3 ragged NaN hole rows corrupted Multi-SM accepts!");
-        std::printf("[PASS] Test 10 (I3 ragged Stage1 skip): B=2 W=[5,2] NaN hole rows skipped cleanly (single-block == multi-SM)\n");
+        std::printf("[PASS] Test 10 (I3 ragged Stage1 skip): B=2 W=[5,2] NaN hole rows skipped cleanly (headers + single-block == multi-SM)\n");
     }
 }
 
@@ -3900,29 +3922,35 @@ void test_batched_subset_and_graphs_end_to_end() {
         {
             const PerfuseCudaSamplingParams sp0{0.7f, 0.9f, 20u, 1111u, 0.0f, 0.0f, 1.0f};
             const PerfuseCudaSamplingParams sp1{0.7f, 0.9f, 20u, 2222u, 0.0f, 0.0f, 1.0f};
-            auto run_permuted_slots = [&](MiniQwen4Model& m, uint64_t id_base, bool reverse_release,
+            auto run_permuted_slots = [&](MiniQwen4Model& m, uint64_t id_base, bool second_pass,
                                           int expect_new_cap, int expect_rep, bool check_stats) -> RunRes {
-                // Allocate 4 slots [0,1,2,3], release two non-adjacent slots, leaving permuted non-contiguous slots.
+                // Free-slot stack is LIFO:
+                // - Pass 1 pops [0,1,2,3], releases s0(0) & s2(2) => active slots [3,1], then releases s3(3) & s1(1).
+                // - Pass 2 pops [1,3,2,0], releases s0(1) & s1(3) => active slots [2,0] (truly non-contiguous & disjoint!).
                 const uint64_t s0 = id_base, s1 = id_base + 1, s2 = id_base + 2, s3 = id_base + 3;
-                uint32_t t0 = prefill_seq(m, s0, prompts[reverse_release ? 1 : 0], make_bt(0), sp1);
-                uint32_t t1 = prefill_seq(m, s1, prompts[reverse_release ? 0 : 1], make_bt(1), sp1);
-                uint32_t t2 = prefill_seq(m, s2, prompts[reverse_release ? 3 : 2], make_bt(2), sp0);
-                uint32_t t3 = prefill_seq(m, s3, prompts[reverse_release ? 2 : 3], make_bt(3), sp0);
                 uint64_t sa, sb;
                 uint32_t ta, tb;
                 std::vector<int32_t> bta, btb;
-                if (!reverse_release) {
+                if (!second_pass) {
+                    (void)prefill_seq(m, s0, prompts[0], make_bt(0), sp1);
+                    uint32_t t1 = prefill_seq(m, s1, prompts[1], make_bt(1), sp1);
+                    (void)prefill_seq(m, s2, prompts[2], make_bt(2), sp0);
+                    uint32_t t3 = prefill_seq(m, s3, prompts[3], make_bt(3), sp0);
                     perfuse_cuda_release_seq(m.handle, s0);
                     perfuse_cuda_release_seq(m.handle, s2);
                     // Active batch: [s3 (slot 3, len 20 > 19), s1 (slot 1, len 12 < 19)].
                     sa = s3; ta = t3; bta = make_bt(3);
                     sb = s1; tb = t1; btb = make_bt(1);
                 } else {
+                    (void)prefill_seq(m, s0, prompts[0], make_bt(1), sp1); // slot 1
+                    (void)prefill_seq(m, s1, prompts[2], make_bt(3), sp0); // slot 3
+                    uint32_t t2 = prefill_seq(m, s2, prompts[3], make_bt(2), sp0); // slot 2
+                    uint32_t t3 = prefill_seq(m, s3, prompts[1], make_bt(0), sp1); // slot 0
+                    perfuse_cuda_release_seq(m.handle, s0);
                     perfuse_cuda_release_seq(m.handle, s1);
-                    perfuse_cuda_release_seq(m.handle, s3);
-                    // Active batch: [s2 (slot 2, len 20 > 19), s0 (slot 0, len 12 < 19)].
+                    // Active batch: [s2 (slot 2, len 20 > 19), s3 (slot 0, len 12 < 19)].
                     sa = s2; ta = t2; bta = make_bt(2);
-                    sb = s0; tb = t0; btb = make_bt(0);
+                    sb = s3; tb = t3; btb = make_bt(0);
                 }
 
                 std::vector<int32_t> flat_bt = bta;
@@ -4094,28 +4122,60 @@ void test_batched_subset_and_graphs_end_to_end() {
             require(r_graph == r_eager, "11b pending double-submit corrupted first round output!");
         }
 
-        // I4.5: EOS reconfiguration invalidation using an ACTUAL emitted token -> assert recapture & truncation!
+        // I4.5: EOS reconfiguration invalidation using an ACTUAL emitted token from a multi-accept round (A > 1)
+        // -> assert recapture, Graph==Eager, AND strict accept-count truncation (new_A < base_A)!
         {
             std::vector<PerfuseCudaSamplingParams> sps = {
                 {0.7f, 0.9f, 20u, 7777u, 0.0f, 0.0f, 1.0f},
                 {0.7f, 0.9f, 20u, 8888u, 0.0f, 0.0f, 1.0f},
             };
-            auto base_res = run_batch_case(model_eager, 2, 3u, 12, 6050ULL, sps);
-            // Pick the first token emitted by round 0 of seq 0 (tokens[0][1]) as the new EOS!
-            const uint32_t actual_eos_tok = base_res.tokens[0][1];
+            auto base_res = run_batch_case(model_eager, 2, 3u, 28, 6050ULL, sps);
+            // Locate a (seq, round, pos_in_round) where baseline accepted A_base > 1 and the token at
+            // pos_in_round < A_base - 1 did not appear in any earlier round of that sequence.
+            int target_s = -1, target_rd = -1;
+            uint32_t target_k = 0, base_a = 0, actual_eos_tok = 0;
+            for (int s = 0; s < 2 && target_s < 0; ++s) {
+                std::vector<uint32_t> prior_toks;
+                size_t off = 1; // tokens[s][0] is prefill token
+                for (size_t rd = 0; rd < base_res.counts[s].size() && target_s < 0; ++rd) {
+                    uint32_t A = base_res.counts[s][rd];
+                    if (A > 1) {
+                        for (uint32_t k = 0; k + 1 < A; ++k) {
+                            uint32_t cand = base_res.tokens[s][off + k];
+                            bool seen_before = false;
+                            for (uint32_t pt : prior_toks) if (pt == cand) { seen_before = true; break; }
+                            if (!seen_before) {
+                                target_s = s;
+                                target_rd = static_cast<int>(rd);
+                                target_k = k;
+                                base_a = A;
+                                actual_eos_tok = cand;
+                                break;
+                            }
+                        }
+                    }
+                    for (uint32_t k = 0; k < A; ++k) prior_toks.push_back(base_res.tokens[s][off + k]);
+                    off += A;
+                }
+            }
+            require(target_s >= 0 && base_a > 1u,
+                    "11b EOS test requires a baseline round with accepted count > 1 to prove truncation");
             require_api(perfuse_cuda_configure_eos_tokens(model_graph.handle, &actual_eos_tok, 1), "11b eos graph");
             require_api(perfuse_cuda_configure_eos_tokens(model_eager.handle, &actual_eos_tok, 1), "11b eos eager");
 
             auto [c0, r0] = read_stats();
-            auto rg = run_batch_case(model_graph, 2, 3u, 12, 6100ULL, sps);
+            auto rg = run_batch_case(model_graph, 2, 3u, 28, 6100ULL, sps);
             auto [c1, r1] = read_stats();
-            auto re = run_batch_case(model_eager, 2, 3u, 12, 6100ULL, sps);
+            auto re = run_batch_case(model_eager, 2, 3u, 28, 6100ULL, sps);
             require(c1 > c0, "11b EOS reconfiguration must invalidate and recapture batch graphs");
             require(rg.tokens == re.tokens && rg.counts == re.counts,
                     "11b Graph vs Eager mismatch after EOS reconfiguration!");
-            // On round 0 of seq 0, actual_eos_tok appears at position 0 of the verified round => accept count MUST truncate to 1!
-            require(rg.counts[0][0] == 1u && rg.tokens[0][1] == actual_eos_tok,
-                    "11b EOS reconfiguration did not truncate seq 0 round 0 at actual_eos_tok!");
+            require(static_cast<size_t>(target_rd) < rg.counts[target_s].size(),
+                    "11b EOS truncation target round missing");
+            require(rg.counts[target_s][target_rd] == target_k + 1u && rg.counts[target_s][target_rd] < base_a,
+                    "11b EOS reconfiguration did not truncate multi-accept round from " +
+                    std::to_string(base_a) + " to " + std::to_string(target_k + 1u) +
+                    " (got " + std::to_string(rg.counts[target_s][target_rd]) + ")!");
         }
 
         // I4.6: B = 8, W = 7 (T = 64) boundary batch (max graph batch & max MTP draft width).
@@ -4193,7 +4253,8 @@ void test_batched_subset_and_graphs_end_to_end() {
         struct ProdRes {
             std::vector<std::vector<uint32_t>> greedy_tokens, greedy_counts;
             std::vector<std::vector<uint32_t>> stoch_tokens, stoch_counts;
-            std::vector<uint16_t> exported_l0, exported_l1;
+            std::vector<uint16_t> greedy_l0, greedy_l1;
+            std::vector<uint16_t> stoch_l0, stoch_l1;
         };
         auto run_prod_geom = [&](bool eager) -> ProdRes {
             if (eager) setenv("PERFUSE_DISABLE_BATCH_SPEC_GRAPH", "1", 1);
@@ -4214,7 +4275,8 @@ void test_batched_subset_and_graphs_end_to_end() {
             auto run_one = [&](uint64_t sid_base, bool stoch,
                                std::vector<std::vector<uint32_t>>& toks,
                                std::vector<std::vector<uint32_t>>& cnts,
-                               bool capture_hidden) {
+                               std::vector<uint16_t>& exp_l0,
+                               std::vector<uint16_t>& exp_l1) {
                 toks.assign(B, {});
                 cnts.assign(B, {});
                 std::vector<uint32_t> kv_pos(B);
@@ -4259,21 +4321,19 @@ void test_batched_subset_and_graphs_end_to_end() {
                 } else {
                     require(c1 == c0 && r1 == r0, "11c eager mode must not capture/replay batch graphs");
                 }
-                if (capture_hidden) {
-                    out.exported_l0.resize(T * hc_h);
-                    out.exported_l1.resize(T * hc_h);
-                    uint32_t rows0 = 0, rows1 = 0;
-                    require_api(perfuse_cuda_qwen4_copy_exported_hidden(
-                        m.handle, 0, out.exported_l0.data(), out.exported_l0.size(), &rows0), "11c copy l0");
-                    require_api(perfuse_cuda_qwen4_copy_exported_hidden(
-                        m.handle, 1, out.exported_l1.data(), out.exported_l1.size(), &rows1), "11c copy l1");
-                    require(rows0 == T && rows1 == T, "11c exported hidden row count mismatch");
-                }
+                exp_l0.resize(T * hc_h);
+                exp_l1.resize(T * hc_h);
+                uint32_t rows0 = 0, rows1 = 0;
+                require_api(perfuse_cuda_qwen4_copy_exported_hidden(
+                    m.handle, 0, exp_l0.data(), exp_l0.size(), &rows0), "11c copy l0");
+                require_api(perfuse_cuda_qwen4_copy_exported_hidden(
+                    m.handle, 1, exp_l1.data(), exp_l1.size(), &rows1), "11c copy l1");
+                require(rows0 == T && rows1 == T, "11c exported hidden row count mismatch");
                 for (int s = 0; s < B; ++s) perfuse_cuda_release_seq(m.handle, sid_base + s);
             };
 
-            run_one(9000ULL, false, out.greedy_tokens, out.greedy_counts, false);
-            run_one(9100ULL, true, out.stoch_tokens, out.stoch_counts, true);
+            run_one(9000ULL, false, out.greedy_tokens, out.greedy_counts, out.greedy_l0, out.greedy_l1);
+            run_one(9100ULL, true, out.stoch_tokens, out.stoch_counts, out.stoch_l0, out.stoch_l1);
             return out;
         };
 
@@ -4281,11 +4341,13 @@ void test_batched_subset_and_graphs_end_to_end() {
         auto re = run_prod_geom(true);
         require(rg.greedy_tokens == re.greedy_tokens && rg.greedy_counts == re.greedy_counts,
                 "11c C1 production HC geometry (H=2048,HC=4,RANK=256,T=16) greedy Graph vs Eager mismatch!");
+        require(rg.greedy_l0 == re.greedy_l0 && rg.greedy_l1 == re.greedy_l1 && !rg.greedy_l0.empty(),
+                "11c C1 production HC geometry greedy exported hidden states diverged between Graph and Eager!");
         require(rg.stoch_tokens == re.stoch_tokens && rg.stoch_counts == re.stoch_counts,
                 "11c C1 production HC geometry (H=2048,HC=4,RANK=256,T=16) stochastic Graph vs Eager mismatch!");
-        require(rg.exported_l0 == re.exported_l0 && rg.exported_l1 == re.exported_l1,
-                "11c C1 production HC geometry exported layer hidden states diverged between Graph and Eager!");
-        std::printf("[PASS] Test 11c (C1): Production HC geometry (H=2048, HC=4, RANK=256, B=4, W=3, T=16) Graph == Eager bit-exact (tokens + exported hidden)\n");
+        require(rg.stoch_l0 == re.stoch_l0 && rg.stoch_l1 == re.stoch_l1 && !rg.stoch_l0.empty(),
+                "11c C1 production HC geometry stochastic exported hidden states diverged between Graph and Eager!");
+        std::printf("[PASS] Test 11c (C1): Production HC geometry (H=2048, HC=4, RANK=256, B=4, W=3, T=16) Graph == Eager bit-exact (greedy + stoch tokens & exported hidden)\n");
     }
 }
 
