@@ -1492,6 +1492,7 @@ priv struct StatePoolMock {
     max_host_ckpts: u32 = 0u32
     total_query_tokens: u64 = 0u64
     fail_collect: bool = false
+    fail_submit: bool = false
     media_ready: bool = true
     spec_pending: bool = false
     spec_tokens: Vec<u32> = []
@@ -1716,6 +1717,10 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
     }
 
     fn submit_step(_h: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
+        let should_fail = std.sync.Shared.with_mutex(st, { s => s.fail_submit })
+        if should_fail {
+            fail core.EngineError.Backend { msg: "simulated submit_step failure" }
+        }
         std.sync.Shared.with_mutex(st, { mut s =>
             let slot = s.next_slot
             let prev = 1u32 - slot
@@ -4157,6 +4162,104 @@ test "I2 regression: duplicate Exact-End request skips redundant save_checkpoint
         assert saves_after == saves_before
         assert d.cache.radix.gpu_checkpoint_count() == 4u32
         assert d.cache.ledger.gpu_checkpoints_used == 4u32
+        assert cache_num_free(d.cache) == 256u64
+    }
+    assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
+}
+
+test "C1 v3 regression: cancelling during a failed final prefill submit_step never advances num_computed or commits unexecuted KV" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(128u32, 16u32, 1024u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 2u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 256u32, // 512-token prompt: chunk 1 [0..256), final chunk 2 [256..512) sets next_slot >= 0
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let p512 = make_prompt(20u32, 512u32)
+        let units512 = kv.encode_cache_units(p512.view_of(), [], 0xFFFFFFFFu32)
+        let cancel_flag = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel_flag)
+        let ch = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p512.clone(), 2u32, core.SamplingParams.greedy(),
+            cancel_flag.share(), ch.sink()), mut d.waiting, mut d.next_id)
+
+        // Step 1 submits chunk 1 [0..256).
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 1u64 && d.running[0].num_computed == 256u32
+
+        // Before Step 2: cancel AND fail submit_step on final prefill chunk [256..512) (where build_batch sets next_slot == 0!).
+        // Step 2 collects chunk 1 cleanly, sees submit_error + cancel on chunk 2, and MUST drop immediately with
+        // commit_cache == false (never advancing num_computed to 512 or committing unexecuted [256..512) KV!).
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel_flag, { a => a.store(true, std.sync.Ordering.Release) })
+        std.sync.Shared.with_mutex(st, { mut s => s.fail_submit = true })
+        let _ = d.step(model, cfg)
+        assert d.idle()
+        // Only chunk 1's verified staged anchor (256) may exist; unexecuted [256..512) MUST NOT exist in Radix!
+        assert d.cache.radix.peek_matched_tokens(units512.view_of(), true, true) == 256u64
+        assert d.cache.radix.peek_matched_tokens(units512.view_of(), false, true) == 256u64
+        assert cache_num_free(d.cache) == 128u64
+        std.sync.Channel.release(move ch)
+    }
+    assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
+}
+
+test "I2 v3 regression: duplicate Exact-End during pending async offload syncs existing offload without evicting other checkpoints" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 16u32,
+        pending_ckpt_offload_mode: true,
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(256u32, 16u32, 1024u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 1u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 512u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Fill all 4 GPU checkpoint slots with A, B, C, D (len 37 + 1 = 38).
+        // When D finishes, background offload begins on the oldest slot A (offload_pending == true!).
+        let prompt_a: Vec<u32> = []
+        for idx in 0u32..4u32 {
+            let p = make_prompt(100u32 + idx * 100u32, 37u32)
+            if idx == 0u32 { prompt_a = p.clone() }
+            let ch = std.sync.Channel.new<TokenEvent>(16u64)
+            enqueue(EngineRequest.new(p, 1u32, core.SamplingParams.greedy(),
+                std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+            while !d.idle() { let _ = d.step(model, cfg) }
+            let _ = collect_events(move ch)
+        }
+        // Confirm A's background offload is currently in-flight (`inflight_ckpt_offloads.len() == 1`).
+        assert d.cache.inflight_ckpt_offloads.len() == 1u64
+        let (saves_before, offloads_before) = std.sync.Shared.with_mutex(st, { s => (s.ckpt_saves, s.ckpt_offloads) })
+        assert saves_before == 4u32 && offloads_before == 1u32
+
+        // Repeat prompt_a (max_new_tokens=1 -> exact same len 38) while A is still offload_pending!
+        // `seq_release_resources` must sync A's pending offload first, observe A is now ReadyHost,
+        // skip `prepare_vram_for_checkpoint` & `save_checkpoint`, and NEVER evict/offload B/C/D!
+        let ch_dup = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(prompt_a, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_dup.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let _ = collect_events(move ch_dup)
+
+        let (saves_after, offloads_after) = std.sync.Shared.with_mutex(st, { s => (s.ckpt_saves, s.ckpt_offloads) })
+        assert saves_after == saves_before
+        assert offloads_after == offloads_before
+        assert d.cache.radix.gpu_checkpoint_count() == 3u32
+        assert d.cache.radix.host_checkpoint_count() == 1u32
+        assert d.cache.ledger.gpu_checkpoints_used == 3u32
         assert cache_num_free(d.cache) == 256u64
     }
     assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })

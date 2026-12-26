@@ -1156,15 +1156,15 @@ pub fn RadixStateCache.peek_matched_tokens(
     if need_checkpoint { plan.ckpt_len } else { plan.kv_lcp_tokens }
 }
 
-/// Returns true iff `units` (full-block or exact-end partial) already exist in the Radix Tree
-/// and the tip node carries a non-pending checkpoint of the exact same length.
-pub fn RadixStateCache.has_exact_checkpoint_at_units(
+/// Probes an exact-length path (full-block or partial exact-end) for an existing checkpoint.
+/// Returns `(has_ready_ckpt, pending_offload_ckpt_id)`.
+pub fn RadixStateCache.probe_exact_checkpoint_at_units(
     c: RadixStateCache,
     units: [CacheUnit],
-) -> bool {
+) -> (bool, Option<u64>) {
     let bs = c.config.block_size.to_u64()
     if bs == 0u64 || units.is_empty() {
-        return false
+        return (false, .None)
     }
     let parent = 0u64
     let offset = 0u64
@@ -1175,19 +1175,37 @@ pub fn RadixStateCache.has_exact_checkpoint_at_units(
             parent_node: parent,
             units: units[offset..(offset + step)].to_vec(),
         }
-        let .Some(nid) = c.index.lookup(key) else { return false }
-        let .Some(node) = c.nodes.lookup(nid) else { return false }
-        if node.invalidated { return false }
+        let .Some(nid) = c.index.lookup(key) else { return (false, .None) }
+        let .Some(node) = c.nodes.lookup(nid) else { return (false, .None) }
+        if node.invalidated { return (false, .None) }
         parent = nid
         offset += step
     }
     if c.nodes.lookup(parent) is .Some(tip) {
         return match tip.checkpoint {
-            .Some(ck) => !ck.offload_pending && ck.exact_len.to_u64() == units.len()
-            .None => false
+            .Some(ck) => {
+                if ck.exact_len.to_u64() != units.len() {
+                    (false, .None)
+                } else if ck.offload_pending {
+                    (false, .Some(ck.ckpt_id))
+                } else {
+                    (true, .None)
+                }
+            }
+            .None => (false, .None)
         }
     }
-    false
+    (false, .None)
+}
+
+/// Returns true iff `units` (full-block or exact-end partial) already exist in the Radix Tree
+/// and the tip node carries a non-pending checkpoint of the exact same length.
+pub fn RadixStateCache.has_exact_checkpoint_at_units(
+    c: RadixStateCache,
+    units: [CacheUnit],
+) -> bool {
+    let (ready, _) = c.probe_exact_checkpoint_at_units(units)
+    ready
 }
 
 /// Returns true iff full-block-aligned `units` already exist in the Radix Tree and the tip

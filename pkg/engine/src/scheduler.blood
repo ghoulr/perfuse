@@ -1070,8 +1070,22 @@ priv fn seq_release_resources(
             }
 
             seq_sync_units(mut s, cache.image_token_id)
-            let already_has_ckpt = need_anchor && commit_len == committed &&
-                cache.radix.has_exact_checkpoint_at_units(s.cached_units.view_of()[0u64..commit_len])
+            let already_has_ckpt = false
+            if need_anchor && commit_len == committed {
+                let (ready_ckpt, pending_ckpt) = cache.radix.probe_exact_checkpoint_at_units(
+                    s.cached_units.view_of()[0u64..commit_len]
+                )
+                if ready_ckpt {
+                    already_has_ckpt = true
+                } else if pending_ckpt is .Some(target_cid) {
+                    // Finish an in-flight offload for this exact same node BEFORE reserving VRAM
+                    // so we neither evict another checkpoint nor save a redundant duplicate.
+                    let _ = cache.sync_ckpt_offload_by_id(target_cid, model)
+                    already_has_ckpt = cache.radix.has_exact_checkpoint_at_units(
+                        s.cached_units.view_of()[0u64..commit_len]
+                    )
+                }
+            }
 
             let ckpt_id_opt: Option<u64> = .None
             if need_anchor && commit_len == committed && !already_has_ckpt {
@@ -2769,11 +2783,15 @@ priv fn retire(
     let old = std.mem.replace(mut running, Vec.new_linear<SeqState>())
     std.Vec.drain_with(move old, { move s =>
         let submitted_cur = s.step_tokens > 0u32 && submit_error.is_none()
+        let eff_next_slot = if submit_error.is_none() { s.next_slot } else { -1i32 }
         if is_cancelled(s.cancel) {
-            if s.next_slot < 0i32 && !submitted_cur {
+            if eff_next_slot < 0i32 && !submitted_cur {
+                let had_failed_submit = submit_error.is_some()
                 s.step_tokens = 0u32
+                s.sample_slot = -1i32
+                s.next_slot = -1i32
                 s.in_pending_ticket = false
-                let commit = s.num_computed > 0u32 && !s.resources_released
+                let commit = !had_failed_submit && s.num_computed > 0u32 && !s.resources_released
                 seq_drop(move s, mut cache, model, commit)
                 return
             }
@@ -2781,7 +2799,7 @@ priv fn retire(
             // to be verified by `collect_step` before releasing or committing blocks.
             s.num_computed += s.step_tokens
             s.step_tokens = 0u32
-            s.sample_slot = s.next_slot
+            s.sample_slot = eff_next_slot
             s.next_slot = -1i32
             s.in_pending_ticket = true
             s.pending_finish = true
@@ -2792,7 +2810,7 @@ priv fn retire(
         if s.media_error is .Some(msg) {
             let reason = msg.clone()
             s.step_tokens = 0u32
-            s.sample_slot = s.next_slot
+            s.sample_slot = eff_next_slot
             s.next_slot = -1i32
             s.in_pending_ticket = submitted_cur
             if seq_fail_or_queue(move s, reason, mut cache, model) is .Some(kept) {
@@ -2804,7 +2822,7 @@ priv fn retire(
         if s.grammar_error is .Some(msg) {
             let reason = msg.clone()
             s.step_tokens = 0u32
-            s.sample_slot = s.next_slot
+            s.sample_slot = eff_next_slot
             s.next_slot = -1i32
             s.in_pending_ticket = submitted_cur
             if seq_fail_or_queue(move s, reason, mut cache, model) is .Some(kept) {
@@ -2817,16 +2835,16 @@ priv fn retire(
             let (outcome, flushed) = flush_pending_events(mut s)
             if flushed { sent = true }
             s.step_tokens = 0u32
-            s.sample_slot = s.next_slot
+            s.sample_slot = eff_next_slot
             s.next_slot = -1i32
             s.in_pending_ticket = submitted_cur
             if !s.in_pending_ticket && s.sample_slot < 0i32 {
                 if !(outcome is .Full) {
-                    let commit = !s.resources_released
+                    let commit = submit_error.is_none() && !s.resources_released
                     seq_drop(move s, mut cache, model, commit)
                     return
                 }
-                let commit = !s.resources_released
+                let commit = submit_error.is_none() && !s.resources_released
                 seq_release_resources(mut s, mut cache, model, commit)
             }
             if outcome is .Closed {
@@ -2838,7 +2856,7 @@ priv fn retire(
         if s.sample_slot >= 0i32 {
             let id = out[s.sample_slot.to_u64()]
             let computed = s.num_computed.to_u64()
-            let has_lookahead = submitted_cur || s.next_slot >= 0i32
+            let has_lookahead = submitted_cur || eff_next_slot >= 0i32
             sent = true
             let .Some(kept) = deliver_token(model, mut cache, move s, id, computed, capacity, has_lookahead) else {
                 return
@@ -2861,7 +2879,7 @@ priv fn retire(
         s.prev_computed = s.num_computed
         s.num_computed += s.step_tokens
         s.step_tokens = 0u32
-        s.sample_slot = s.next_slot
+        s.sample_slot = eff_next_slot
         s.next_slot = -1i32
         s.in_pending_ticket = submitted_cur
         if s.pending_finish && !s.in_pending_ticket && s.sample_slot < 0i32 {
