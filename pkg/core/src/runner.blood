@@ -364,6 +364,7 @@ pub fn LoadedModel.from_dir(
     mtp_config: MtpConfig = MtpConfig {},
     max_batched_tokens: u32 = 0u32,
     prefill: PrefillPrecision = .Native,
+    gpu_kv_blocks: u32 = 0u32,
 ) -> LoadedModel needs { std.sys.Fs, ModelRunner } fails { EngineError } {
     if num_kv_blocks == 0u32 || block_size == 0u32 {
         fail EngineError.InvalidConfig { msg: "num_kv_blocks and block_size must be > 0" }
@@ -374,7 +375,9 @@ pub fn LoadedModel.from_dir(
     let meta = load_config_json(config_path, max_seq_len, use_fp8, enable_vision)?
     meta.model_dir = model_dir.clone()
     meta.kv_cache_dtype = kv_cache_dtype
+    meta.gpu_kv_blocks = gpu_kv_blocks
     meta.validate_kv_cache_dtype()?
+    let _ = meta.resolve_gpu_kv_blocks(num_kv_blocks)?
     let int8_prefill = prefill == .Int8
     if offload_mib > 0u32 || int8_prefill {
         if meta.qwen4.is_none() || !is_exl3_quantization(meta.quantization_config)? {
@@ -422,6 +425,16 @@ pub fn LoadedModel.is_healthy(m: LoadedModel) -> bool needs { ModelRunner } {
 
 pub fn LoadedModel.supports_state_pool(m: LoadedModel) -> bool needs { ModelRunner } {
     ModelRunner.supports_state_pool(m.handle)
+}
+
+pub fn LoadedModel.effective_gpu_kv_blocks(m: LoadedModel) -> u32 {
+    let resolved = m.meta.resolve_gpu_kv_blocks(m.num_kv_blocks) ?? 0u32
+    if resolved > 0u32 { resolved } else { m.num_kv_blocks }
+}
+
+pub fn LoadedModel.is_tiered_kv(m: LoadedModel) -> bool {
+    let resolved = m.meta.resolve_gpu_kv_blocks(m.num_kv_blocks) ?? 0u32
+    resolved > 0u32
 }
 
 /// Validates prompt fits within max_seq_len before any prefill work begins.

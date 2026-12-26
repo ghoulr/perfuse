@@ -148,6 +148,10 @@ pub fn configure_model_state_pool(
     info
 }
 
+pub fn compute_kv_l1_vram_bytes(info: core.StatePoolInfo, num_kv_blocks: u32) -> u64 {
+    info.kv_page_bytes_gpu * num_kv_blocks.to_u64()
+}
+
 priv fn cache_init(model: core.LoadedModel, cfg: EngineConfig) -> EngineCache needs { core.ModelRunner } fails { core.EngineError } {
     let want_hybrid = model.meta.qwen4.is_some()
     let has_state_pool = model.supports_state_pool()
@@ -171,7 +175,7 @@ priv fn cache_init(model: core.LoadedModel, cfg: EngineConfig) -> EngineCache ne
     let total_host_slots = if state_pool_ok && prefix_enabled { info.host_kv_capacity_pages } else { 0u32 }
     let eff_gpu_ckpts = max_gpu_ckpts
     let eff_host_ckpts = max_host_ckpts
-    let kv_l1_bytes = info.kv_page_bytes_gpu * model.num_kv_blocks.to_u64()
+    let kv_l1_bytes = compute_kv_l1_vram_bytes(info, model.num_kv_blocks)
     let ckpt_bytes = info.checkpoint_bytes
     let vision_cache_enabled = prefix_enabled && state_pool_ok && model.meta.vision.is_some()
     let max_vision_bytes = if vision_cache_enabled { DEFAULT_MAX_VISION_CACHE_BYTES } else { 0u64 }

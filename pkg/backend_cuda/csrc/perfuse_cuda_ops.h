@@ -116,6 +116,10 @@ int32_t perfuse_cuda_configure_qwen4_mtp_policy(uint64_t handle, uint32_t ngram_
                                               uint32_t ngram_window, uint32_t vocab_blocks,
                                               uint32_t wide_suffix);
 int32_t perfuse_cuda_configure_kv_cache_dtype(uint64_t handle, uint32_t kv_cache_dtype);
+/* Optional GPU hot-block budget for Qwen4 INT4 tiered KV cache.
+ * 0 = auto (non-tiered up to 16,384 blocks; auto-tiered with 4,096 GPU hot blocks above 16,384).
+ * Explicit N > 0 requires Qwen4 INT4 KV and 1024 <= N <= num_kv_blocks. */
+int32_t perfuse_cuda_configure_gpu_kv_blocks(uint64_t handle, uint32_t gpu_kv_blocks);
 int32_t perfuse_cuda_configure_eos_tokens(uint64_t handle, const uint32_t* eos_ids_ptr, size_t eos_ids_len);
 int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionConfig* config);
 int32_t perfuse_cuda_supports_images(uint64_t handle);

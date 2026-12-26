@@ -176,10 +176,15 @@ pub fn KvCacheDType.parse(name: str) -> KvCacheDType fails { EngineError } {
     }
 }
 
+pub const TIERED_KV_MIN_GPU_BLOCKS: u32 = 1024u32
+pub const TIERED_KV_AUTO_TRIGGER_BLOCKS: u32 = 16384u32
+pub const TIERED_KV_AUTO_GPU_BLOCKS: u32 = 4096u32
+
 pub struct ModelMeta {
     pub vision: Option<VisionConfig> = .None
     pub qwen4: Option<Qwen4Config> = .None
     pub kv_cache_dtype: KvCacheDType = .Fp16
+    pub gpu_kv_blocks: u32 = 0u32
     pub quantization_config: str = ""
     pub model_dir: str = ""
     pub offload_mib: u32 = 0u32
@@ -198,6 +203,34 @@ pub fn ModelMeta.validate_kv_cache_dtype(m: ModelMeta) fails { EngineError } {
             fail EngineError.InvalidConfig { msg: "--kv-cache-dtype int4 requires head_dim == 256 (got ${m.config.head_dim})" }
         }
     }
+}
+
+/// Validates and resolves the tiered GPU hot-block budget.
+/// Returns > 0 (and < num_kv_blocks) when tiered KV is active, or 0 when all blocks stay on GPU.
+pub fn ModelMeta.resolve_gpu_kv_blocks(m: ModelMeta, num_kv_blocks: u32) -> u32 fails { EngineError } {
+    if m.gpu_kv_blocks > 0u32 {
+        if m.qwen4.is_none() || m.kv_cache_dtype != .Int4 {
+            fail EngineError.InvalidConfig { msg: "--gpu-kv-blocks requires Qwen4 with --kv-cache-dtype int4" }
+        }
+        if m.gpu_kv_blocks < TIERED_KV_MIN_GPU_BLOCKS {
+            fail EngineError.InvalidConfig {
+                msg: "--gpu-kv-blocks must be at least $TIERED_KV_MIN_GPU_BLOCKS (got ${m.gpu_kv_blocks})"
+            }
+        }
+        if m.gpu_kv_blocks > num_kv_blocks {
+            fail EngineError.InvalidConfig {
+                msg: "--gpu-kv-blocks (${m.gpu_kv_blocks}) exceeds num_kv_blocks ($num_kv_blocks)"
+            }
+        }
+        if m.gpu_kv_blocks < num_kv_blocks {
+            return m.gpu_kv_blocks
+        }
+        return 0u32
+    }
+    if m.qwen4.is_some() && m.kv_cache_dtype == .Int4 && num_kv_blocks > TIERED_KV_AUTO_TRIGGER_BLOCKS {
+        return TIERED_KV_AUTO_GPU_BLOCKS
+    }
+    0u32
 }
 
 /// Online FP8 scales depend on the full activation batch, and Qwen4 carries
