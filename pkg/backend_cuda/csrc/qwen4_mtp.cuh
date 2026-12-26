@@ -593,43 +593,47 @@ struct Engine {
         q4.run_hc_mix(st, final_mixer, mixer_in, sample_count,
                       st.sample_hidden_buf.template as<fp16>(), nullptr);
 
-        if (!save_logits_dst && draft_head && draft_head->active_blocks > 0 && sample_count == 1) {
-            DraftHeadState::launch_draft_head(
-                st.stream, st.lm_head.quantized[0], st.lm_head.inputs,
-                st.sample_hidden_buf.template as<fp16>(), *draft_head, sample_out_tokens_dev);
-            return;
-        }
-
-        // Lossless subset draft head for T > 0: project ONLY active_blocks * 128 logits,
-        // apply penalties in-place on the compact subset, and sample from the subset.
-        if (save_logits_dst && draft_head && draft_head->active_blocks > 0 && sample_count == 1) {
+        const bool has_penalties = (penalty_args && penalty_args->gen_counts_pool && penalty_args->prompt_seen_pool);
+        if (draft_head && draft_head->active_blocks > 0) {
+            // Unpenalized greedy draft fast path: fused block argmax with zero logits write.
+            if (!save_logits_dst && !has_penalties) {
+                DraftHeadState::launch_draft_head(
+                    st.stream, st.lm_head.quantized[0], st.lm_head.inputs,
+                    st.sample_hidden_buf.template as<fp16>(), *draft_head, sample_out_tokens_dev,
+                    sample_count);
+                return;
+            }
+            // Lossless subset draft head for T > 0 or penalized drafting: project ONLY
+            // active_blocks * 128 logits per row, apply penalties in-place on the compact
+            // subset, and sample with per-row sequence-slot remapping.
             const int S = draft_head->active_blocks * 128;
+            fp16* sub_logits = save_logits_dst ? save_logits_dst : st.logits_buf.template as<fp16>();
             DraftHeadState::launch_draft_head_logits(
                 st.stream, st.lm_head.quantized[0], st.lm_head.inputs,
-                st.sample_hidden_buf.template as<fp16>(), *draft_head, save_logits_dst);
-            if (penalty_args && penalty_args->gen_counts_pool && penalty_args->prompt_seen_pool) {
-                apply_penalties_kernel<fp16><<<dim3((S + 1023) / 1024, 1), 256, 0, st.stream>>>(
-                    save_logits_dst, meta.sampling,
+                st.sample_hidden_buf.template as<fp16>(), *draft_head, sub_logits, sample_count);
+            if (has_penalties) {
+                apply_penalties_kernel<fp16><<<dim3((S + 1023) / 1024, sample_count), 256, 0, st.stream>>>(
+                    sub_logits, meta.sampling,
                     penalty_args->gen_counts_pool, penalty_args->prompt_seen_pool,
                     penalty_args->row_seq_slots, penalty_args->inline_tokens,
                     penalty_args->row_inline_offsets, penalty_args->row_inline_counts,
                     draft_head->active_blocks_pool,
-                    1, S, V, penalty_args->mask_words,
+                    sample_count, S, V, penalty_args->mask_words,
                     penalty_args->single_seq_slot, penalty_args->single_inline_count,
                     penalty_args->inline_stride, draft_head->active_blocks);
                 check_cuda(cudaGetLastError(), "apply_penalties_kernel(mtp,subset)");
             }
             check_cuda(launch_sample_logits<fp16>(
-                st.stream, save_logits_dst, meta.sampling, sample_out_tokens_dev, 1, S,
+                st.stream, sub_logits, meta.sampling, sample_out_tokens_dev, sample_count, S,
                 sample_ws, draft_head->active_blocks_pool, draft_head->seq_slot_ptr,
-                draft_head->active_blocks), "launch_sample_logits(mtp,subset)");
+                draft_head->active_blocks, draft_head->single_seq_slot), "launch_sample_logits(mtp,subset)");
             return;
         }
 
         if (save_logits_dst) {
             DeviceBuf logits_view = DeviceBuf::view(save_logits_dst, static_cast<size_t>(sample_count) * V * sizeof(fp16));
             st.project(st.lm_head, sample_count, st.sample_hidden_buf, logits_view, false, false);
-            if (penalty_args && penalty_args->gen_counts_pool && penalty_args->prompt_seen_pool) {
+            if (has_penalties) {
                 apply_penalties_kernel<fp16><<<dim3((V + 1023) / 1024, sample_count), 256, 0, st.stream>>>(
                     save_logits_dst, meta.sampling,
                     penalty_args->gen_counts_pool, penalty_args->prompt_seen_pool,
@@ -648,7 +652,7 @@ struct Engine {
         }
 
         st.project(st.lm_head, sample_count, st.sample_hidden_buf, st.logits_buf, false, false);
-        if (penalty_args && penalty_args->gen_counts_pool && penalty_args->prompt_seen_pool) {
+        if (has_penalties) {
             apply_penalties_kernel<fp16><<<dim3((V + 1023) / 1024, sample_count), 256, 0, st.stream>>>(
                 st.logits_buf.template as<fp16>(), meta.sampling,
                 penalty_args->gen_counts_pool, penalty_args->prompt_seen_pool,

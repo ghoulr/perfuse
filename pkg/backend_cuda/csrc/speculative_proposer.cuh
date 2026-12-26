@@ -211,70 +211,205 @@ struct ProposalSeqInfo {
     bool stochastic = false;
 };
 
+// ============================================================================
+// Contiguous Packed Upload Slab for General B >= 1 Speculative Rounds
+// ============================================================================
+// Consolidates all per-round host-to-device metadata (verify meta, refill meta,
+// per-seq/per-row descriptors, MTP step metas, and optional external block drafts)
+// into a single 16-byte-aligned pinned slab uploaded in ONE cudaMemcpyAsync.
+// For uniform graph-eligible batches with fixed bt_stride = graph_max_blocks,
+// every offset is deterministic from (B, W, any_mtp_stochastic), enabling direct
+// CUDA Graph capture & replay with zero H2D copies inside the graph.
+
+struct BatchUploadLayout {
+    size_t off_verify_meta = 0;
+    size_t off_refill_meta = 0;
+    size_t off_seq_slots = 0;
+    size_t off_seq_resets = 0;
+    size_t off_kv_positions = 0;
+    size_t off_block_offsets = 0;
+    size_t off_draft_offsets = 0;
+    size_t off_draft_widths = 0;
+    size_t off_proposer_kinds = 0;
+    size_t off_allow_suffix = 0;
+    size_t off_seq_mtp_rank = 0;
+    size_t off_ext_offsets = 0;
+    size_t off_row_descs = 0;
+    size_t off_row_seq_slots = 0;
+    size_t off_row_inline_offsets = 0;
+    size_t off_row_inline_counts = 0;
+    size_t off_refill_hidden_src = 0;
+    size_t off_draft_params = 0;
+    size_t off_mtp_step_slots = 0;
+    size_t off_mtp_step_hsrc = 0;
+    size_t off_mtp_inline_offsets = 0;
+    size_t off_mtp_tables = 0;
+    size_t off_mtp_step_meta = 0;
+    size_t mtp_step_meta_stride = 0;
+    size_t off_ext_drafts = 0;
+    size_t off_blk_meta = 0;
+    size_t off_blk_slots = 0;
+    size_t off_blk_hsrc = 0;
+    size_t total_bytes = 0;
+
+    static size_t align16(size_t n) { return (n + 15u) & ~static_cast<size_t>(15u); }
+
+    static BatchUploadLayout compute(
+        size_t B,
+        size_t total_rows,
+        size_t total_drafts,
+        size_t bt_stride,
+        size_t B_mtp,
+        size_t max_mtp_drafts,
+        size_t total_mtp_slots,
+        bool any_mtp_stochastic,
+        bool mtp_separate_tables,
+        size_t ext_drafts_len,
+        size_t Bb
+    ) {
+        BatchUploadLayout l{};
+        size_t cur = 0;
+        auto alloc = [&](size_t bytes) -> size_t {
+            size_t off = cur;
+            cur += align16(bytes);
+            return off;
+        };
+
+        l.off_verify_meta = alloc(StepMetadata::bytes(total_rows, total_rows, B, B * bt_stride));
+        l.off_refill_meta = alloc(StepMetadata::bytes(total_drafts, 0, B, 0));
+        l.off_seq_slots = alloc(B * sizeof(int32_t));
+        l.off_seq_resets = alloc(B * sizeof(uint8_t));
+        l.off_kv_positions = alloc(B * sizeof(uint32_t));
+        l.off_block_offsets = alloc(B * sizeof(uint32_t));
+        l.off_draft_offsets = alloc(B * sizeof(uint32_t));
+        l.off_draft_widths = alloc(B * sizeof(uint32_t));
+        l.off_proposer_kinds = alloc(B * sizeof(uint8_t));
+        l.off_allow_suffix = alloc(B * sizeof(uint8_t));
+        l.off_seq_mtp_rank = alloc(B * sizeof(int32_t));
+        l.off_ext_offsets = alloc(B * sizeof(uint32_t));
+        l.off_row_descs = alloc(total_rows * sizeof(SpecVerifyRowDesc));
+        l.off_row_seq_slots = alloc(total_rows * sizeof(int32_t));
+        l.off_row_inline_offsets = alloc(total_rows * sizeof(uint32_t));
+        l.off_row_inline_counts = alloc(total_rows * sizeof(uint32_t));
+        l.off_refill_hidden_src = alloc(total_drafts * sizeof(int32_t));
+        if (any_mtp_stochastic && total_mtp_slots > 0) {
+            l.off_draft_params = alloc(total_mtp_slots * sizeof(GpuSamplingParams));
+        }
+        if (B_mtp > 0 && max_mtp_drafts > 0) {
+            l.off_mtp_step_slots = alloc(B_mtp * sizeof(int32_t));
+            l.off_mtp_step_hsrc = alloc(B_mtp * sizeof(int32_t));
+            l.off_mtp_inline_offsets = alloc(B_mtp * sizeof(uint32_t));
+            if (mtp_separate_tables) {
+                l.off_mtp_tables = alloc(B_mtp * bt_stride * sizeof(int32_t));
+            }
+            l.mtp_step_meta_stride = align16(StepMetadata::bytes(B_mtp, B_mtp, B_mtp, 0));
+            l.off_mtp_step_meta = alloc(max_mtp_drafts * l.mtp_step_meta_stride);
+        }
+        if (ext_drafts_len > 0) {
+            l.off_ext_drafts = alloc(ext_drafts_len * sizeof(uint32_t));
+        }
+        if (Bb > 0) {
+            l.off_blk_meta = alloc(StepMetadata::bytes(Bb, 0, Bb, Bb * bt_stride));
+            l.off_blk_slots = alloc(Bb * sizeof(int32_t));
+            l.off_blk_hsrc = alloc(Bb * sizeof(int32_t));
+        }
+        l.total_bytes = cur;
+        return l;
+    }
+};
+
+struct BatchUploadView {
+    void* verify_meta = nullptr;
+    void* refill_meta = nullptr;
+    int32_t* seq_slots = nullptr;
+    uint8_t* seq_resets = nullptr;
+    uint32_t* kv_positions = nullptr;
+    uint32_t* block_offsets = nullptr;
+    uint32_t* draft_offsets = nullptr;
+    uint32_t* draft_widths = nullptr;
+    uint8_t* proposer_kinds = nullptr;
+    uint8_t* allow_suffix = nullptr;
+    int32_t* seq_mtp_rank = nullptr;
+    uint32_t* ext_offsets = nullptr;
+    SpecVerifyRowDesc* row_descs = nullptr;
+    int32_t* row_seq_slots = nullptr;
+    uint32_t* row_inline_offsets = nullptr;
+    uint32_t* row_inline_counts = nullptr;
+    int32_t* refill_hidden_src = nullptr;
+    GpuSamplingParams* draft_params = nullptr;
+    int32_t* mtp_step_slots = nullptr;
+    int32_t* mtp_step_hsrc = nullptr;
+    uint32_t* mtp_inline_offsets = nullptr;
+    int32_t* mtp_tables = nullptr;
+    uint8_t* mtp_step_meta = nullptr;
+    uint32_t* ext_drafts = nullptr;
+    void* blk_meta = nullptr;
+    int32_t* blk_slots = nullptr;
+    int32_t* blk_hsrc = nullptr;
+
+    static BatchUploadView bind(
+        void* base,
+        const BatchUploadLayout& l,
+        bool has_draft_params,
+        bool has_mtp,
+        bool mtp_separate_tables,
+        bool has_ext_drafts,
+        bool has_blk
+    ) {
+        auto* p = static_cast<uint8_t*>(base);
+        BatchUploadView v{};
+        v.verify_meta = p + l.off_verify_meta;
+        v.refill_meta = p + l.off_refill_meta;
+        v.seq_slots = reinterpret_cast<int32_t*>(p + l.off_seq_slots);
+        v.seq_resets = p + l.off_seq_resets;
+        v.kv_positions = reinterpret_cast<uint32_t*>(p + l.off_kv_positions);
+        v.block_offsets = reinterpret_cast<uint32_t*>(p + l.off_block_offsets);
+        v.draft_offsets = reinterpret_cast<uint32_t*>(p + l.off_draft_offsets);
+        v.draft_widths = reinterpret_cast<uint32_t*>(p + l.off_draft_widths);
+        v.proposer_kinds = p + l.off_proposer_kinds;
+        v.allow_suffix = p + l.off_allow_suffix;
+        v.seq_mtp_rank = reinterpret_cast<int32_t*>(p + l.off_seq_mtp_rank);
+        v.ext_offsets = reinterpret_cast<uint32_t*>(p + l.off_ext_offsets);
+        v.row_descs = reinterpret_cast<SpecVerifyRowDesc*>(p + l.off_row_descs);
+        v.row_seq_slots = reinterpret_cast<int32_t*>(p + l.off_row_seq_slots);
+        v.row_inline_offsets = reinterpret_cast<uint32_t*>(p + l.off_row_inline_offsets);
+        v.row_inline_counts = reinterpret_cast<uint32_t*>(p + l.off_row_inline_counts);
+        v.refill_hidden_src = reinterpret_cast<int32_t*>(p + l.off_refill_hidden_src);
+        if (has_draft_params) {
+            v.draft_params = reinterpret_cast<GpuSamplingParams*>(p + l.off_draft_params);
+        }
+        if (has_mtp) {
+            v.mtp_step_slots = reinterpret_cast<int32_t*>(p + l.off_mtp_step_slots);
+            v.mtp_step_hsrc = reinterpret_cast<int32_t*>(p + l.off_mtp_step_hsrc);
+            v.mtp_inline_offsets = reinterpret_cast<uint32_t*>(p + l.off_mtp_inline_offsets);
+            if (mtp_separate_tables) {
+                v.mtp_tables = reinterpret_cast<int32_t*>(p + l.off_mtp_tables);
+            }
+            v.mtp_step_meta = p + l.off_mtp_step_meta;
+        }
+        if (has_ext_drafts) {
+            v.ext_drafts = reinterpret_cast<uint32_t*>(p + l.off_ext_drafts);
+        }
+        if (has_blk) {
+            v.blk_meta = p + l.off_blk_meta;
+            v.blk_slots = reinterpret_cast<int32_t*>(p + l.off_blk_slots);
+            v.blk_hsrc = reinterpret_cast<int32_t*>(p + l.off_blk_hsrc);
+        }
+        return v;
+    }
+};
+
 struct BatchWorkspace {
-    // Host-staged + device-resident batch arrays for general B >= 1 execution.
-    PinnedBuf h_block_tables;
-    DeviceBuf d_block_tables;
-    DeviceBuf d_verify_meta;
-    PinnedBuf h_verify_meta;
-    DeviceBuf d_refill_meta;
-    PinnedBuf h_refill_meta;
+    // Contiguous pinned host + device upload slab (ONE cudaMemcpyAsync per round).
+    PinnedBuf h_upload_slab;
+    DeviceBuf d_upload_slab;
 
-    PinnedBuf h_seq_slots;
-    DeviceBuf d_seq_slots;
-    PinnedBuf h_seq_resets;
-    DeviceBuf d_seq_resets;
-
-    PinnedBuf h_kv_positions;
-    DeviceBuf d_kv_positions;
-    PinnedBuf h_block_offsets;
-    DeviceBuf d_block_offsets;
-    PinnedBuf h_draft_offsets;
-    DeviceBuf d_draft_offsets;
-    PinnedBuf h_draft_widths;
-    DeviceBuf d_draft_widths;
-    PinnedBuf h_proposer_kinds;
-    DeviceBuf d_proposer_kinds;
-    PinnedBuf h_allow_suffix;
-    DeviceBuf d_allow_suffix;
-    PinnedBuf h_seq_mtp_rank;
-    DeviceBuf d_seq_mtp_rank;
-    PinnedBuf h_ext_offsets;
-    DeviceBuf d_ext_offsets;
-    PinnedBuf h_ext_drafts;
-    DeviceBuf d_ext_drafts;
-
+    // Proposer intermediate buffers.
     DeviceBuf d_suffix_drafts;
     DeviceBuf d_seq_used_suffix;
     DeviceBuf d_seq_onehot_flags;
 
-    PinnedBuf h_row_descs;
-    DeviceBuf d_row_descs;
-    PinnedBuf h_row_seq_slots;
-    DeviceBuf d_row_seq_slots;
-    PinnedBuf h_row_inline_offsets;
-    DeviceBuf d_row_inline_offsets;
-    PinnedBuf h_row_inline_counts;
-    DeviceBuf d_row_inline_counts;
-    PinnedBuf h_draft_params;
-    DeviceBuf d_draft_params;
-    PinnedBuf h_refill_hidden_src;
-    DeviceBuf d_refill_hidden_src;
-
-    // MTP step staging for general B >= 1 drafting (block anchors use disjoint pinned staging).
-    PinnedBuf h_mtp_step_meta;
-    DeviceBuf d_mtp_step_meta;
-    PinnedBuf h_mtp_step_slots;
-    DeviceBuf d_mtp_step_slots;
-    PinnedBuf h_mtp_step_hsrc;
-    DeviceBuf d_mtp_step_hsrc;
-    PinnedBuf h_mtp_inline_offsets;
-    DeviceBuf d_mtp_inline_offsets;
-    PinnedBuf h_blk_meta;
-    PinnedBuf h_blk_slots;
-    PinnedBuf h_blk_hsrc;
-
-    // Lazy-allocated stochastic draft logits ([total_mtp_draft_slots, V] fp16).
+    // Lazy-allocated stochastic draft logits ([total_mtp_draft_slots, S or V] fp16).
     // Never allocated when temperature <= 0 (zero VRAM overhead for greedy).
     DeviceBuf d_draft_logits;
 
@@ -295,6 +430,9 @@ struct BatchWorkspace {
     PinnedBuf h_ple_packed;
     DeviceBuf d_ple_packed;
     BatchPleWorkItem ple_work;
+
+    // Bumped whenever any device buffer referenced by captured batch graphs reallocates.
+    uint64_t buf_gen = 0;
 };
 
 struct SuffixProposer {
@@ -303,21 +441,22 @@ struct SuffixProposer {
         cudaStream_t stream,
         uint32_t* d_history,
         const BatchWorkspace& ws,
+        const BatchUploadView& uv,
         const StepMetadata& vmeta,
         int B, int block_size, int ngram_size, int ngram_window
     ) {
         if (!d_history) return;
         qwen4_ngram::propose_batch_kernel<<<B, 256, 0, stream>>>(
             d_history,
-            ws.d_block_tables.as<int32_t>(),
-            ws.d_block_offsets.as<uint32_t>(),
+            vmeta.tables,
+            uv.block_offsets,
             vmeta.slots,
             vmeta.tokens,
             vmeta.starts,
-            ws.d_kv_positions.as<uint32_t>(),
-            ws.d_draft_offsets.as<uint32_t>(),
-            ws.d_draft_widths.as<uint32_t>(),
-            ws.d_allow_suffix.as<uint8_t>(),
+            uv.kv_positions,
+            uv.draft_offsets,
+            uv.draft_widths,
+            uv.allow_suffix,
             ws.d_suffix_drafts.as<uint32_t>(),
             ws.d_seq_used_suffix.as<uint8_t>(),
             block_size, ngram_size, ngram_window);
@@ -328,6 +467,7 @@ struct SuffixProposer {
         cudaStream_t stream,
         uint32_t* d_history,
         const BatchWorkspace& ws,
+        const BatchUploadView& uv,
         const StepMetadata& vmeta,
         int B, int block_size, int ngram_size, int ngram_window,
         bool wide_suffix, int wide_drafts
@@ -337,11 +477,11 @@ struct SuffixProposer {
             d_history,
             vmeta.slots,
             vmeta.starts,
-            ws.d_kv_positions.as<uint32_t>(),
+            uv.kv_positions,
             ws.d_out_tokens.as<uint32_t>(),
             ws.d_out_counts.as<uint32_t>(),
-            ws.d_block_tables.as<int32_t>(),
-            ws.d_block_offsets.as<uint32_t>(),
+            vmeta.tables,
+            uv.block_offsets,
             wide_suffix ? ws.d_next_periods.as<uint32_t>() : nullptr,
             block_size, wide_suffix ? ngram_size : 0, ngram_window, wide_drafts);
         check_cuda(cudaGetLastError(), "qwen4_ngram::commit_batch_kernel");
@@ -353,138 +493,92 @@ struct SuffixProposer {
 // Uploads caller-supplied parallel block tokens (1..32 per sequence) and keeps
 // MTP anchor KV synchronized so subsequent rounds can switch proposers freely.
 struct BlockProposer {
-    template <typename State>
-    static void sync_anchors_kv_only(
-        State& st,
-        qwen4::Engine& q4,
-        qwen4_mtp::Engine& mtp,
-        BatchWorkspace& ws,
+    static void stage_anchors_host(
+        BatchUploadView& h_uv,
         const std::vector<ProposalSeqInfo>& seqs,
         const std::vector<int>& block_seq_indices,
         const int32_t* host_block_tables,
-        uint32_t max_blocks_per_seq
+        uint32_t bt_stride,
+        uint32_t block_size
     ) {
-        if (block_seq_indices.empty()) return;
         const size_t Bb = block_seq_indices.size();
-        const size_t bt_elems = Bb * static_cast<size_t>(max_blocks_per_seq);
-        const size_t meta_bytes = StepMetadata::bytes(Bb, 0, Bb, bt_elems);
-
-        ws.h_blk_meta.ensure(meta_bytes);
-        ws.d_mtp_step_meta.ensure(meta_bytes);
-        ws.h_blk_slots.ensure(Bb * sizeof(int32_t));
-        ws.d_mtp_step_slots.ensure(Bb * sizeof(int32_t));
-        ws.h_blk_hsrc.ensure(Bb * sizeof(int32_t));
-        ws.d_mtp_step_hsrc.ensure(Bb * sizeof(int32_t));
-
-        StepMetadata hm(ws.h_blk_meta.ptr, Bb, 0, Bb);
-        auto* h_sl = ws.h_blk_slots.as<int32_t>();
-        auto* h_hs = ws.h_blk_hsrc.as<int32_t>();
-        std::memset(hm.tables, 0, bt_elems * sizeof(int32_t));
-
+        if (Bb == 0) return;
+        StepMetadata hm(h_uv.blk_meta, Bb, 0, Bb);
+        std::memset(hm.tables, 0, Bb * static_cast<size_t>(bt_stride) * sizeof(int32_t));
         for (size_t i = 0; i < Bb; ++i) {
             const auto& info = seqs[block_seq_indices[i]];
             const int32_t* bt = host_block_tables + info.block_offset;
             hm.tokens[i] = info.anchor;
             hm.positions[i] = info.rope_position;
-            hm.slots[i] = bt[info.kv_position / st.block_size] * static_cast<int32_t>(st.block_size) +
-                          static_cast<int32_t>(info.kv_position % st.block_size);
+            hm.slots[i] = bt[info.kv_position / block_size] * static_cast<int32_t>(block_size) +
+                          static_cast<int32_t>(info.kv_position % block_size);
             hm.contexts[i] = info.kv_position + 1;
             hm.starts[i] = static_cast<uint32_t>(i);
-            std::memcpy(hm.tables + i * max_blocks_per_seq, bt, info.block_count * sizeof(int32_t));
-            h_sl[i] = info.seq_slot;
-            h_hs[i] = -(info.seq_slot + 2);
+            std::memcpy(hm.tables + i * bt_stride, bt, info.block_count * sizeof(int32_t));
+            h_uv.blk_slots[i] = info.seq_slot;
+            h_uv.blk_hsrc[i] = -(info.seq_slot + 2);
         }
         hm.starts[Bb] = static_cast<uint32_t>(Bb);
+    }
 
-        check_cuda(cudaMemcpyAsync(ws.d_mtp_step_meta.ptr, ws.h_blk_meta.ptr, meta_bytes,
-                                   cudaMemcpyHostToDevice, st.stream), "upload block anchor meta");
-        check_cuda(cudaMemcpyAsync(ws.d_mtp_step_slots.ptr, ws.h_blk_slots.ptr, Bb * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, st.stream), "upload block anchor slots");
-        check_cuda(cudaMemcpyAsync(ws.d_mtp_step_hsrc.ptr, ws.h_blk_hsrc.ptr, Bb * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, st.stream), "upload block anchor hsrc");
-
-        StepMetadata dm(ws.d_mtp_step_meta.ptr, Bb, 0, Bb);
+    template <typename State>
+    static void launch_anchors_kv_only(
+        State& st,
+        qwen4::Engine& q4,
+        qwen4_mtp::Engine& mtp,
+        const BatchUploadView& d_uv,
+        size_t Bb,
+        uint32_t bt_stride
+    ) {
+        if (Bb == 0) return;
+        StepMetadata dm(d_uv.blk_meta, Bb, 0, Bb);
         mtp.run_layer_forward_explicit(
-            st, q4, dm, ws.d_mtp_step_slots.as<int32_t>(),
-            static_cast<int>(Bb), static_cast<int>(Bb), static_cast<int>(max_blocks_per_seq),
-            false, 1, nullptr, ws.d_mtp_step_hsrc.as<int32_t>(), nullptr, nullptr, 0, nullptr);
+            st, q4, dm, d_uv.blk_slots,
+            static_cast<int>(Bb), static_cast<int>(Bb), static_cast<int>(bt_stride),
+            false, 1, nullptr, d_uv.blk_hsrc, nullptr, nullptr, 0, nullptr);
     }
 };
 
 // MtpProposer: Autoregressive single-layer MTP drafter for B >= 1 sequences,
-// supporting mixed per-sequence widths W_s and both greedy (T <= 0) and
-// stochastic (T > 0, full-vocab draft logits export) sampling.
+// supporting mixed per-sequence widths W_s, compact per-sequence subset draft_head
+// projection (S = active_blocks * 128), and both greedy (T <= 0) and lossless
+// stochastic (T > 0) sampling with zero H2D copies inside the launch path.
 struct MtpProposer {
-    template <typename State>
-    static void propose_batch(
-        State& st,
-        qwen4::Engine& q4,
-        qwen4_mtp::Engine& mtp,
-        BatchWorkspace& ws,
+    static void stage_steps_host(
+        BatchUploadView& h_uv,
+        const BatchUploadLayout& layout,
         const std::vector<ProposalSeqInfo>& seqs,
         const std::vector<int>& mtp_order, // sorted by descending W_s
         const int32_t* host_block_tables,
-        uint32_t max_blocks_per_seq,
+        uint32_t bt_stride,
         uint32_t max_mtp_drafts,
-        bool any_mtp_stochastic
+        uint32_t block_size,
+        bool mtp_separate_tables
     ) {
-        if (mtp_order.empty() || max_mtp_drafts == 0) return;
         const size_t B_mtp = mtp_order.size();
-        const int HC_H = static_cast<int>(q4.cfg.hc_count * q4.model_cfg.hidden_size);
-        const int V = static_cast<int>(q4.model_cfg.vocab_size);
+        if (B_mtp == 0 || max_mtp_drafts == 0) return;
 
-        bool mtp_moved = false;
-        mtp_moved |= mtp.out_hidden[0].ensure(B_mtp * HC_H * sizeof(fp16));
-        mtp_moved |= mtp.out_hidden[1].ensure(B_mtp * HC_H * sizeof(fp16));
-        mtp_moved |= mtp.d_draft_tokens.ensure(static_cast<size_t>(max_mtp_drafts) * B_mtp * sizeof(uint32_t));
-        if (mtp_moved) ++mtp.buf_gen;
-
-        if (any_mtp_stochastic) {
-            ws.d_draft_logits.ensure(static_cast<size_t>(max_mtp_drafts) * B_mtp * V * sizeof(fp16));
+        if (mtp_separate_tables) {
+            std::memset(h_uv.mtp_tables, 0, B_mtp * static_cast<size_t>(bt_stride) * sizeof(int32_t));
         }
-
-        const size_t bt_elems = B_mtp * static_cast<size_t>(max_blocks_per_seq);
-        const size_t meta_bytes_max = StepMetadata::bytes(B_mtp, B_mtp, B_mtp, bt_elems);
-        const size_t meta_stride = (meta_bytes_max + 15) & ~static_cast<size_t>(15);
-        ws.h_mtp_step_meta.ensure(static_cast<size_t>(max_mtp_drafts) * meta_stride);
-        ws.d_mtp_step_meta.ensure(meta_bytes_max);
-        ws.h_mtp_step_slots.ensure(B_mtp * sizeof(int32_t));
-        ws.d_mtp_step_slots.ensure(B_mtp * sizeof(int32_t));
-        ws.h_mtp_step_hsrc.ensure(B_mtp * sizeof(int32_t));
-        ws.d_mtp_step_hsrc.ensure(B_mtp * sizeof(int32_t));
-        ws.h_mtp_inline_offsets.ensure(B_mtp * sizeof(uint32_t));
-        ws.d_mtp_inline_offsets.ensure(B_mtp * sizeof(uint32_t));
-
-        auto* h_sl = ws.h_mtp_step_slots.as<int32_t>();
-        auto* h_hs = ws.h_mtp_step_hsrc.as<int32_t>();
-        auto* h_io = ws.h_mtp_inline_offsets.as<uint32_t>();
         for (size_t i = 0; i < B_mtp; ++i) {
-            int slot = seqs[mtp_order[i]].seq_slot;
-            h_sl[i] = slot;
-            h_hs[i] = -(slot + 2);
-            h_io[i] = static_cast<uint32_t>(i);
+            const auto& info = seqs[mtp_order[i]];
+            h_uv.mtp_step_slots[i] = info.seq_slot;
+            h_uv.mtp_step_hsrc[i] = -(info.seq_slot + 2);
+            h_uv.mtp_inline_offsets[i] = static_cast<uint32_t>(i);
+            if (mtp_separate_tables) {
+                const int32_t* bt = host_block_tables + info.block_offset;
+                std::memcpy(h_uv.mtp_tables + i * bt_stride, bt, info.block_count * sizeof(int32_t));
+            }
         }
-        check_cuda(cudaMemcpyAsync(ws.d_mtp_step_slots.ptr, ws.h_mtp_step_slots.ptr, B_mtp * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, st.stream), "upload mtp propose slots");
-        check_cuda(cudaMemcpyAsync(ws.d_mtp_step_hsrc.ptr, ws.h_mtp_step_hsrc.ptr, B_mtp * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, st.stream), "upload mtp propose hsrc");
-        check_cuda(cudaMemcpyAsync(ws.d_mtp_inline_offsets.ptr, ws.h_mtp_inline_offsets.ptr, B_mtp * sizeof(uint32_t),
-                                   cudaMemcpyHostToDevice, st.stream), "upload mtp propose inline offsets");
-
-        const SamplingWorkspaceView sample_ws = st.ensure_sampling_workspace(static_cast<int>(B_mtp));
 
         for (uint32_t k = 0; k < max_mtp_drafts; ++k) {
             size_t Bk = 0;
             while (Bk < B_mtp && k < seqs[mtp_order[Bk]].drafts) ++Bk;
             if (Bk == 0) break;
 
-            const size_t step_bt = Bk * static_cast<size_t>(max_blocks_per_seq);
-            const size_t step_bytes = StepMetadata::bytes(Bk, Bk, Bk, step_bt);
-            uint8_t* stage = ws.h_mtp_step_meta.as<uint8_t>() + static_cast<size_t>(k) * meta_stride;
+            uint8_t* stage = h_uv.mtp_step_meta + static_cast<size_t>(k) * layout.mtp_step_meta_stride;
             StepMetadata hm(stage, Bk, Bk, Bk);
-            std::memset(hm.tables, 0, step_bt * sizeof(int32_t));
-
-            uint32_t max_ctx_len = 0;
             for (size_t i = 0; i < Bk; ++i) {
                 const auto& info = seqs[mtp_order[i]];
                 const int32_t* bt = host_block_tables + info.block_offset;
@@ -504,51 +598,78 @@ struct MtpProposer {
                 hm.tokens[i] = (k == 0) ? info.anchor : static_cast<uint32_t>(~static_cast<int32_t>(i));
                 const uint32_t kv_pos = info.kv_position + k;
                 const uint32_t rope_pos = info.rope_position + k;
-                const uint32_t ctx = kv_pos + 1;
                 hm.positions[i] = rope_pos;
-                hm.slots[i] = bt[kv_pos / st.block_size] * static_cast<int32_t>(st.block_size) +
-                              static_cast<int32_t>(kv_pos % st.block_size);
-                hm.contexts[i] = ctx;
+                hm.slots[i] = bt[kv_pos / block_size] * static_cast<int32_t>(block_size) +
+                              static_cast<int32_t>(kv_pos % block_size);
+                hm.contexts[i] = kv_pos + 1;
                 hm.starts[i] = static_cast<uint32_t>(i);
                 hm.indices[i] = static_cast<uint32_t>(i);
-                if (ctx > max_ctx_len) max_ctx_len = ctx;
-                std::memcpy(hm.tables + i * max_blocks_per_seq, bt, info.block_count * sizeof(int32_t));
             }
             hm.starts[Bk] = static_cast<uint32_t>(Bk);
+        }
+    }
 
-            check_cuda(cudaMemcpyAsync(ws.d_mtp_step_meta.ptr, stage, step_bytes,
-                                       cudaMemcpyHostToDevice, st.stream), "upload mtp propose step meta");
+    template <typename State>
+    static void propose_batch(
+        State& st,
+        qwen4::Engine& q4,
+        qwen4_mtp::Engine& mtp,
+        BatchWorkspace& ws,
+        const BatchUploadView& d_uv,
+        const BatchUploadLayout& layout,
+        const std::vector<ProposalSeqInfo>& seqs,
+        const std::vector<int>& mtp_order,
+        int32_t* mtp_tables_dev,
+        uint32_t bt_stride,
+        uint32_t max_mtp_drafts,
+        bool any_mtp_stochastic,
+        bool any_mtp_penalties,
+        bool sparse,
+        const qwen4_mtp::DraftHeadView* draft_head,
+        const SamplingWorkspaceView& sample_ws
+    ) {
+        const size_t B_mtp = mtp_order.size();
+        if (B_mtp == 0 || max_mtp_drafts == 0) return;
+        const int V = static_cast<int>(q4.model_cfg.vocab_size);
+        const size_t logit_stride = (draft_head && draft_head->active_blocks > 0)
+            ? static_cast<size_t>(draft_head->active_blocks * 128)
+            : static_cast<size_t>(V);
+
+        for (uint32_t k = 0; k < max_mtp_drafts; ++k) {
+            size_t Bk = 0;
+            while (Bk < B_mtp && k < seqs[mtp_order[Bk]].drafts) ++Bk;
+            if (Bk == 0) break;
 
             const uint32_t* prev_toks = (k == 0)
                 ? nullptr
                 : (mtp.d_draft_tokens.as<uint32_t>() + static_cast<size_t>(k - 1) * B_mtp);
-            const int32_t* hsrc_dev = (k == 0) ? ws.d_mtp_step_hsrc.as<int32_t>() : nullptr;
+            const int32_t* hsrc_dev = (k == 0) ? d_uv.mtp_step_hsrc : nullptr;
             const fp16* direct_in = (k == 0) ? nullptr : mtp.out_hidden[(k - 1) & 1].as<fp16>();
             fp16* next_out = (k + 1 < max_mtp_drafts) ? mtp.out_hidden[k & 1].as<fp16>() : nullptr;
             uint32_t* step_tok_out = mtp.d_draft_tokens.as<uint32_t>() + static_cast<size_t>(k) * B_mtp;
             fp16* step_logits_out = any_mtp_stochastic
-                ? (ws.d_draft_logits.as<fp16>() + static_cast<size_t>(k) * B_mtp * V)
+                ? (ws.d_draft_logits.as<fp16>() + static_cast<size_t>(k) * B_mtp * logit_stride)
                 : nullptr;
 
             qwen4_mtp::Engine::DraftPenaltyArgs pen_args{};
             pen_args.gen_counts_pool = st.penalty_state.gen_counts.template as<uint32_t>();
             pen_args.prompt_seen_pool = st.penalty_state.prompt_seen.template as<uint32_t>();
-            pen_args.row_seq_slots = ws.d_mtp_step_slots.as<int32_t>();
+            pen_args.row_seq_slots = d_uv.mtp_step_slots;
             pen_args.inline_tokens = (k > 0) ? mtp.d_draft_tokens.as<uint32_t>() : nullptr;
-            pen_args.row_inline_offsets = (k > 0) ? ws.d_mtp_inline_offsets.as<uint32_t>() : nullptr;
+            pen_args.row_inline_offsets = (k > 0) ? d_uv.mtp_inline_offsets : nullptr;
             pen_args.mask_words = st.penalty_state.mask_words;
             pen_args.single_seq_slot = false;
             pen_args.single_inline_count = static_cast<int>(k);
             pen_args.inline_stride = static_cast<int>(B_mtp);
 
-            const bool sparse = q4.qsa_active && max_ctx_len > static_cast<uint32_t>(q4.qsa_sparse_threshold);
-            StepMetadata dm(ws.d_mtp_step_meta.ptr, Bk, Bk, Bk);
+            StepMetadata dm(d_uv.mtp_step_meta + static_cast<size_t>(k) * layout.mtp_step_meta_stride, Bk, Bk, Bk);
+            dm.tables = mtp_tables_dev;
             mtp.run_layer_forward_explicit(
-                st, q4, dm, ws.d_mtp_step_slots.as<int32_t>(),
-                static_cast<int>(Bk), static_cast<int>(Bk), static_cast<int>(max_blocks_per_seq),
+                st, q4, dm, d_uv.mtp_step_slots,
+                static_cast<int>(Bk), static_cast<int>(Bk), static_cast<int>(bt_stride),
                 sparse, 1, prev_toks, hsrc_dev, direct_in, next_out,
-                static_cast<int>(Bk), step_tok_out, nullptr, nullptr, nullptr, step_logits_out,
-                &sample_ws, &pen_args);
+                static_cast<int>(Bk), step_tok_out, draft_head, nullptr, nullptr, step_logits_out,
+                &sample_ws, any_mtp_penalties ? &pen_args : nullptr);
         }
     }
 };

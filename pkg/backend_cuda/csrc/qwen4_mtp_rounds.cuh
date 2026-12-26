@@ -303,12 +303,54 @@ struct RoundsEngine {
     GraphEntry verify_graphs[MAX_ROUND_DRAFTS + 1][2];
     GraphEntry stochastic_draft_graphs[MAX_ROUND_DRAFTS + 1][2][2];
     GraphEntry stochastic_verify_graphs[MAX_ROUND_DRAFTS + 1][2][2];
+
+    // Lazily captured B > 1 uniform-shape CUDA graphs (split into draft + PLE + verify like B == 1).
+    static constexpr size_t BATCH_GRAPH_MAX_B = 8;
+    static constexpr size_t BATCH_GRAPH_MAX_ENTRIES = 64;
+    struct BatchGraphKey {
+        uint16_t batch_size = 0;
+        uint8_t drafts = 0;
+        uint8_t sparse = 0;
+        uint8_t stochastic = 0;
+        uint8_t use_subset = 0;
+        uint8_t draft_penalties = 0;
+        bool operator==(const BatchGraphKey& o) const {
+            return batch_size == o.batch_size && drafts == o.drafts &&
+                   sparse == o.sparse && stochastic == o.stochastic &&
+                   use_subset == o.use_subset && draft_penalties == o.draft_penalties;
+        }
+    };
+    struct BatchGraphKeyHash {
+        size_t operator()(const BatchGraphKey& k) const {
+            uint64_t v = static_cast<uint64_t>(k.batch_size) |
+                         (static_cast<uint64_t>(k.drafts) << 16) |
+                         (static_cast<uint64_t>(k.sparse) << 24) |
+                         (static_cast<uint64_t>(k.stochastic) << 25) |
+                         (static_cast<uint64_t>(k.use_subset) << 26) |
+                         (static_cast<uint64_t>(k.draft_penalties) << 27);
+            return std::hash<uint64_t>{}(v);
+        }
+    };
+    struct BatchGraphEntry {
+        GraphEntry draft;
+        GraphEntry verify;
+        const fp16* saved_gdn_qkv_raw = nullptr;
+        void destroy() {
+            draft.destroy();
+            verify.destroy();
+            saved_gdn_qkv_raw = nullptr;
+        }
+    };
+    std::unordered_map<BatchGraphKey, BatchGraphEntry, BatchGraphKeyHash> batch_graphs;
+    bool disable_batch_graph = false;
+
     DraftHeadState draft_head;
     uint64_t captured_q4_gen = UINT64_MAX;
     uint64_t captured_mtp_gen = UINT64_MAX;
     uint64_t captured_head_gen = UINT64_MAX;
     uint64_t captured_penalty_gen = UINT64_MAX;
     uint64_t captured_sample_ws_gen = UINT64_MAX;
+    uint64_t captured_batch_ws_gen = UINT64_MAX;
 
     // In-flight speculative round state.
     bool initialized = false;
@@ -377,6 +419,7 @@ struct RoundsEngine {
                 for (auto& g : sp) g.destroy();
             }
         }
+        batch_graphs.clear();
     }
 
     template <typename State>
@@ -469,6 +512,9 @@ struct RoundsEngine {
         captured_head_gen = draft_head.buf_gen;
         captured_penalty_gen = st.penalty_state.buf_gen;
         captured_sample_ws_gen = st.sample_ws_gen;
+        captured_batch_ws_gen = batch_ws.buf_gen;
+        const char* disable_env = std::getenv("PERFUSE_DISABLE_BATCH_SPEC_GRAPH");
+        disable_batch_graph = (disable_env && disable_env[0] != '\0' && disable_env[0] != '0');
         check_cuda(cudaStreamSynchronize(st.stream), "finalize qwen4 mtp rounds");
         initialized = true;
     }
@@ -502,6 +548,32 @@ struct RoundsEngine {
             const int ple_dim = static_cast<int>(q4.cfg.ple_embed_dim);
             (void)st.get_or_create_plan(1, HC_H, ple_dim, false);
             (void)st.get_or_create_plan(1, H, ple_dim, false);
+        }
+    }
+
+    template <typename State>
+    void warm_cublas_plans_batch(State& st, const qwen4::Engine& q4, int B, int W) {
+        const int H = static_cast<int>(q4.model_cfg.hidden_size);
+        const int HC_H = static_cast<int>(q4.cfg.hc_count) * H;
+        const int RANK = static_cast<int>(q4.cfg.hc_lowrank);
+        const int E = static_cast<int>(q4.cfg.num_experts);
+        const int V = static_cast<int>(q4.model_cfg.vocab_size);
+        for (int m : {B, B * W, B * (W + 1)}) {
+            (void)st.get_or_create_plan(m, RANK, HC_H, false);
+            (void)st.get_or_create_plan(m, HC_H, RANK, false);
+        }
+        if (q4.has_ple) {
+            const int ple_dim = static_cast<int>(q4.cfg.ple_embed_dim);
+            (void)st.get_or_create_plan(1, HC_H, ple_dim, false);
+            (void)st.get_or_create_plan(1, H, ple_dim, false);
+        }
+        if (B >= 8 && (H & 7) == 0 && (E & 7) == 0) {
+            (void)dense_plan(st.gemm_cache, st.lt_handle, st.WORKSPACE_BYTES, CUDA_R_16F,
+                             {B, E, H, false, GemmKey::FloatOutput});
+        }
+        if (st.lm_head.dense) {
+            (void)st.get_or_create_plan(B, V, H, false);
+            (void)st.get_or_create_plan(B * (W + 1), V, H, false);
         }
     }
 
@@ -804,7 +876,8 @@ struct RoundsEngine {
         if (captured_q4_gen != q4.graph_gen || captured_mtp_gen != mtp.buf_gen ||
             captured_head_gen != draft_head.buf_gen ||
             captured_penalty_gen != st.penalty_state.buf_gen ||
-            captured_sample_ws_gen != st.sample_ws_gen) {
+            captured_sample_ws_gen != st.sample_ws_gen ||
+            captured_batch_ws_gen != batch_ws.buf_gen) {
             invalidate_graphs();
             refresh_gdn_ptrs(q4, st.stream);
             captured_q4_gen = q4.graph_gen;
@@ -812,6 +885,7 @@ struct RoundsEngine {
             captured_head_gen = draft_head.buf_gen;
             captured_penalty_gen = st.penalty_state.buf_gen;
             captured_sample_ws_gen = st.sample_ws_gen;
+            captured_batch_ws_gen = batch_ws.buf_gen;
         }
 
         auto* d_bt = d_block_table.as<int32_t>();
@@ -1243,7 +1317,7 @@ struct RoundsEngine {
         uint32_t max_q_len = 0;
         uint32_t max_mtp_drafts = 0;
         bool any_mtp_stochastic = false;
-        bool any_suffix_allowed = false;
+        bool any_mtp_penalties = false;
 
         for (size_t s = 0; s < B; ++s) {
             const auto& in = seqs_ptr[s];
@@ -1311,7 +1385,11 @@ struct RoundsEngine {
                 mtp_order.push_back(static_cast<int>(s));
                 if (in.drafts > max_mtp_drafts) max_mtp_drafts = in.drafts;
                 if (in.sampling.temperature > 0.0f) any_mtp_stochastic = true;
-                if (in.proposer_kind == PERFUSE_CUDA_SPEC_PROPOSER_AUTO) any_suffix_allowed = true;
+                if (in.sampling.presence_penalty != 0.0f ||
+                    in.sampling.frequency_penalty != 0.0f ||
+                    in.sampling.repetition_penalty != 1.0f) {
+                    any_mtp_penalties = true;
+                }
             }
 
             auto& info = infos[s];
@@ -1346,14 +1424,35 @@ struct RoundsEngine {
         mutated_seq_slots.reserve(B);
         for (const auto& info : infos) mutated_seq_slots.push_back(info.seq_slot);
 
-        // Sort MTP sequences by descending draft width so step k always reads prefix [0..B_k).
-        std::sort(mtp_order.begin(), mtp_order.end(), [&](int a, int b) {
+        // Stable-sort MTP sequences by descending draft width so step k always reads prefix [0..B_k)
+        // and uniform-width batches preserve identity order [0..B-1] (sharing dv.tables directly).
+        std::stable_sort(mtp_order.begin(), mtp_order.end(), [&](int a, int b) {
             return infos[a].drafts > infos[b].drafts;
         });
         std::vector<int32_t> seq_mtp_rank(B, -1);
         for (size_t i = 0; i < mtp_order.size(); ++i) {
             seq_mtp_rank[mtp_order[i]] = static_cast<int32_t>(i);
         }
+        bool mtp_identity_order = (mtp_order.size() == B);
+        if (mtp_identity_order) {
+            for (size_t i = 0; i < B; ++i) {
+                if (mtp_order[i] != static_cast<int>(i)) { mtp_identity_order = false; break; }
+            }
+        }
+        const bool mtp_separate_tables = !mtp_order.empty() && !mtp_identity_order;
+
+        bool uniform_drafts = true;
+        for (size_t s = 1; s < B; ++s) {
+            if (infos[s].drafts != infos[0].drafts) { uniform_drafts = false; break; }
+        }
+        const bool can_use_batch_graph = !disable_batch_graph &&
+            B >= 2 && B <= BATCH_GRAPH_MAX_B &&
+            uniform_drafts && block_order.empty() && mtp_identity_order &&
+            infos[0].drafts >= 1 && infos[0].drafts <= MAX_ROUND_DRAFTS &&
+            max_blocks_per_seq <= static_cast<uint32_t>(st.graph_max_blocks);
+        const uint32_t bt_stride = can_use_batch_graph
+            ? static_cast<uint32_t>(st.graph_max_blocks)
+            : max_blocks_per_seq;
 
         // Assign deterministic Philox RNG bases for stochastic sequences.
         for (size_t s = 0; s < B; ++s) {
@@ -1384,25 +1483,90 @@ struct RoundsEngine {
         mtp.wait_staging();
         mtp.ensure_carry_capacity(q4.pool_capacity, HC_H, st.stream);
         draft_head.ensure_capacity(q4.pool_capacity, st.stream);
+        draft_head.ensure_rows(static_cast<int>(total_rows));
         st.penalty_state.ensure_capacity(q4.pool_capacity, st.stream);
+
+        // Engage compact subset draft_head iff enabled and every MTP sequence has warmed scores.
+        // Any cold first-round sequence falls back to full vocab V for this round and populates
+        // draft_head scores after verify so subsequent rounds hit compact subset S.
+        bool use_subset_batch = draft_head.enabled && !mtp_order.empty();
+        if (use_subset_batch) {
+            for (int s_idx : mtp_order) {
+                const int slot = infos[s_idx].seq_slot;
+                if (static_cast<size_t>(slot) >= draft_head.seq_ready.size() || draft_head.seq_ready[slot] == 0) {
+                    use_subset_batch = false;
+                    break;
+                }
+            }
+        }
+
         const SamplingWorkspaceView p_ws = st.ensure_sampling_workspace(static_cast<int>(total_rows));
-        const size_t total_mtp_slots = static_cast<size_t>(max_mtp_drafts) * mtp_order.size();
+        const size_t B_mtp = mtp_order.size();
+        const size_t total_mtp_slots = static_cast<size_t>(max_mtp_drafts) * B_mtp;
         const SamplingWorkspaceView q_ws = st.ensure_draft_sampling_workspace(
             static_cast<int>(std::max<size_t>(1, total_mtp_slots)));
 
         qwen4::VerifyCapture vc;
         vc.max_k = static_cast<int>(total_rows);
-        const size_t padded_bt_elems = B * static_cast<size_t>(max_blocks_per_seq);
+        const size_t padded_bt_elems = B * static_cast<size_t>(bt_stride);
         q4.ensure_scratchpads(st, total_rows, total_rows, B, padded_bt_elems, &vc);
         if (q4.mtp_target_hidden.ensure(static_cast<size_t>(total_rows) * HC_H * sizeof(fp16))) {
             q4.invalidate_decode();
         }
         mtp.ensure_scratchpads(st, q4, std::max<size_t>(total_drafts, B), B, B, padded_bt_elems);
+        if (B_mtp > 0 && max_mtp_drafts > 0) {
+            bool mtp_moved = false;
+            mtp_moved |= mtp.out_hidden[0].ensure(B_mtp * HC_H * sizeof(fp16));
+            mtp_moved |= mtp.out_hidden[1].ensure(B_mtp * HC_H * sizeof(fp16));
+            mtp_moved |= mtp.d_draft_tokens.ensure(total_mtp_slots * sizeof(uint32_t));
+            if (mtp_moved) ++mtp.buf_gen;
+        }
+
+        auto& ws = batch_ws;
+        const size_t ext_len = (ext_drafts_len > 0 && ext_drafts_ptr) ? ext_drafts_len : 0;
+        const auto layout = qwen4_spec::BatchUploadLayout::compute(
+            B, total_rows, total_drafts, bt_stride,
+            B_mtp, max_mtp_drafts, total_mtp_slots,
+            any_mtp_stochastic, mtp_separate_tables, ext_len, block_order.size());
+
+        bool ws_moved = false;
+        ws.h_upload_slab.ensure(layout.total_bytes);
+        ws_moved |= ws.d_upload_slab.ensure(layout.total_bytes);
+        ws_moved |= ws.d_suffix_drafts.ensure(total_drafts * sizeof(uint32_t));
+        ws_moved |= ws.d_seq_used_suffix.ensure(B * sizeof(uint8_t));
+        ws_moved |= ws.d_seq_onehot_flags.ensure(B * sizeof(uint8_t));
+        ws_moved |= d_batch_final_drafts.ensure(total_drafts * sizeof(uint32_t));
+        if (any_mtp_stochastic && total_mtp_slots > 0) {
+            const size_t draft_stride = use_subset_batch
+                ? static_cast<size_t>(draft_head.active_blocks * 128)
+                : static_cast<size_t>(V);
+            ws_moved |= ws.d_draft_logits.ensure(total_mtp_slots * draft_stride * sizeof(fp16));
+        }
+        ws_moved |= ws.d_row_tokens.ensure(total_rows * sizeof(uint32_t));
+        ws_moved |= ws.d_row_accepted.ensure(total_rows * sizeof(uint8_t));
+        ws_moved |= ws.d_out_tokens.ensure(total_rows * sizeof(uint32_t));
+        ws_moved |= ws.d_out_counts.ensure(B * sizeof(uint32_t));
+        ws_moved |= ws.d_carry_src.ensure(B * sizeof(int32_t));
+        ws_moved |= ws.d_next_periods.ensure(B * sizeof(uint32_t));
+        ws.h_out_tokens.ensure(total_rows * sizeof(uint32_t));
+        ws.h_out_counts.ensure(B * sizeof(uint32_t));
+        ws.h_next_periods.ensure(B * sizeof(uint32_t));
+
+        size_t ple_bytes = 0;
+        if (q4.has_ple) {
+            ple_bytes = static_cast<size_t>(total_rows) * q4.ngram.num_heads *
+                        q4.ngram.row_words * sizeof(uint16_t);
+            ws.h_drafts_ple.ensure(total_drafts * sizeof(uint32_t));
+            ws.h_ple_packed.ensure(ple_bytes);
+            ws_moved |= ws.d_ple_packed.ensure(ple_bytes);
+        }
+        if (ws_moved) ++ws.buf_gen;
 
         if (captured_q4_gen != q4.graph_gen || captured_mtp_gen != mtp.buf_gen ||
             captured_head_gen != draft_head.buf_gen ||
             captured_penalty_gen != st.penalty_state.buf_gen ||
-            captured_sample_ws_gen != st.sample_ws_gen) {
+            captured_sample_ws_gen != st.sample_ws_gen ||
+            captured_batch_ws_gen != ws.buf_gen) {
             invalidate_graphs();
             refresh_gdn_ptrs(q4, st.stream);
             captured_q4_gen = q4.graph_gen;
@@ -1410,72 +1574,32 @@ struct RoundsEngine {
             captured_head_gen = draft_head.buf_gen;
             captured_penalty_gen = st.penalty_state.buf_gen;
             captured_sample_ws_gen = st.sample_ws_gen;
+            captured_batch_ws_gen = ws.buf_gen;
         }
 
-        auto& ws = batch_ws;
-        const size_t vmeta_bytes = StepMetadata::bytes(total_rows, total_rows, B, padded_bt_elems);
-        const size_t rmeta_bytes = StepMetadata::bytes(total_drafts, 0, B, padded_bt_elems);
+        const bool has_draft_params = any_mtp_stochastic && total_mtp_slots > 0;
+        const bool has_mtp = B_mtp > 0 && max_mtp_drafts > 0;
+        const bool has_ext = ext_len > 0;
+        const bool has_blk = !block_order.empty();
 
-        ws.h_block_tables.ensure(block_tables_len * sizeof(int32_t));
-        ws.d_block_tables.ensure(block_tables_len * sizeof(int32_t));
-        ws.h_verify_meta.ensure(vmeta_bytes);
-        ws.d_verify_meta.ensure(vmeta_bytes);
-        ws.h_refill_meta.ensure(rmeta_bytes);
-        ws.d_refill_meta.ensure(rmeta_bytes);
+        auto h_uv = qwen4_spec::BatchUploadView::bind(
+            ws.h_upload_slab.ptr, layout, has_draft_params, has_mtp, mtp_separate_tables, has_ext, has_blk);
+        auto d_uv = qwen4_spec::BatchUploadView::bind(
+            ws.d_upload_slab.ptr, layout, has_draft_params, has_mtp, mtp_separate_tables, has_ext, has_blk);
 
-        ws.h_seq_slots.ensure(B * sizeof(int32_t));
-        ws.d_seq_slots.ensure(B * sizeof(int32_t));
-        ws.h_seq_resets.ensure(B * sizeof(uint8_t));
-        ws.d_seq_resets.ensure(B * sizeof(uint8_t));
-        ws.h_kv_positions.ensure(B * sizeof(uint32_t));
-        ws.d_kv_positions.ensure(B * sizeof(uint32_t));
-        ws.h_block_offsets.ensure(B * sizeof(uint32_t));
-        ws.d_block_offsets.ensure(B * sizeof(uint32_t));
-        ws.h_draft_offsets.ensure(B * sizeof(uint32_t));
-        ws.d_draft_offsets.ensure(B * sizeof(uint32_t));
-        ws.h_draft_widths.ensure(B * sizeof(uint32_t));
-        ws.d_draft_widths.ensure(B * sizeof(uint32_t));
-        ws.h_proposer_kinds.ensure(B * sizeof(uint8_t));
-        ws.d_proposer_kinds.ensure(B * sizeof(uint8_t));
-        ws.h_allow_suffix.ensure(B * sizeof(uint8_t));
-        ws.d_allow_suffix.ensure(B * sizeof(uint8_t));
-        ws.h_seq_mtp_rank.ensure(B * sizeof(int32_t));
-        ws.d_seq_mtp_rank.ensure(B * sizeof(int32_t));
-        ws.h_ext_offsets.ensure(B * sizeof(uint32_t));
-        ws.d_ext_offsets.ensure(B * sizeof(uint32_t));
-        if (ext_drafts_len > 0 && ext_drafts_ptr) {
-            ws.h_ext_drafts.ensure(ext_drafts_len * sizeof(uint32_t));
-            ws.d_ext_drafts.ensure(ext_drafts_len * sizeof(uint32_t));
+        // Populate contiguous pinned upload slab on host.
+        if (has_ext) {
+            std::memcpy(h_uv.ext_drafts, ext_drafts_ptr, ext_len * sizeof(uint32_t));
         }
-
-        ws.d_suffix_drafts.ensure(total_drafts * sizeof(uint32_t));
-        ws.d_seq_used_suffix.ensure(B * sizeof(uint8_t));
-        ws.d_seq_onehot_flags.ensure(B * sizeof(uint8_t));
-        d_batch_final_drafts.ensure(total_drafts * sizeof(uint32_t));
-
-        ws.h_row_descs.ensure(total_rows * sizeof(SpecVerifyRowDesc));
-        ws.d_row_descs.ensure(total_rows * sizeof(SpecVerifyRowDesc));
-        ws.h_row_seq_slots.ensure(total_rows * sizeof(int32_t));
-        ws.d_row_seq_slots.ensure(total_rows * sizeof(int32_t));
-        ws.h_row_inline_offsets.ensure(total_rows * sizeof(uint32_t));
-        ws.d_row_inline_offsets.ensure(total_rows * sizeof(uint32_t));
-        ws.h_row_inline_counts.ensure(total_rows * sizeof(uint32_t));
-        ws.d_row_inline_counts.ensure(total_rows * sizeof(uint32_t));
-        ws.h_refill_hidden_src.ensure(total_drafts * sizeof(int32_t));
-        ws.d_refill_hidden_src.ensure(total_drafts * sizeof(int32_t));
-
-        if (any_mtp_stochastic && total_mtp_slots > 0) {
-            ws.h_draft_params.ensure(total_mtp_slots * sizeof(GpuSamplingParams));
-            ws.d_draft_params.ensure(total_mtp_slots * sizeof(GpuSamplingParams));
-            auto* h_dp = ws.h_draft_params.as<GpuSamplingParams>();
+        if (has_draft_params) {
             for (size_t i = 0; i < total_mtp_slots; ++i) {
-                h_dp[i] = {0ULL, 0ULL, 0.0f, 1.0f, 0U, 0.0f, 0.0f, 1.0f};
+                h_uv.draft_params[i] = {0ULL, 0ULL, 0.0f, 1.0f, 0U, 0.0f, 0.0f, 1.0f};
             }
-            for (size_t rank = 0; rank < mtp_order.size(); ++rank) {
+            for (size_t rank = 0; rank < B_mtp; ++rank) {
                 const auto& info = infos[mtp_order[rank]];
                 if (!info.stochastic) continue;
                 for (uint32_t k = 0; k < info.drafts; ++k) {
-                    h_dp[static_cast<size_t>(k) * mtp_order.size() + rank] = {
+                    h_uv.draft_params[static_cast<size_t>(k) * B_mtp + rank] = {
                         info.rng_seed ^ qwen4_spec::DRAFT_SEED_SALT,
                         info.draft_rng_step_base + k,
                         info.raw_sampling.temperature,
@@ -1487,47 +1611,11 @@ struct RoundsEngine {
                     };
                 }
             }
-            check_cuda(cudaMemcpyAsync(ws.d_draft_params.ptr, ws.h_draft_params.ptr,
-                                       total_mtp_slots * sizeof(GpuSamplingParams),
-                                       cudaMemcpyHostToDevice, st.stream), "upload batch draft params");
         }
 
-        ws.d_row_tokens.ensure(total_rows * sizeof(uint32_t));
-        ws.d_row_accepted.ensure(total_rows * sizeof(uint8_t));
-        ws.d_out_tokens.ensure(total_rows * sizeof(uint32_t));
-        ws.d_out_counts.ensure(B * sizeof(uint32_t));
-        ws.d_carry_src.ensure(B * sizeof(int32_t));
-        ws.d_next_periods.ensure(B * sizeof(uint32_t));
-        ws.h_out_tokens.ensure(total_rows * sizeof(uint32_t));
-        ws.h_out_counts.ensure(B * sizeof(uint32_t));
-        ws.h_next_periods.ensure(B * sizeof(uint32_t));
-
-        // Populate host staging metadata for verification and refill.
-        std::memcpy(ws.h_block_tables.ptr, block_tables_ptr, block_tables_len * sizeof(int32_t));
-        if (ext_drafts_len > 0 && ext_drafts_ptr) {
-            std::memcpy(ws.h_ext_drafts.ptr, ext_drafts_ptr, ext_drafts_len * sizeof(uint32_t));
-        }
-
-        StepMetadata hv(ws.h_verify_meta.ptr, total_rows, total_rows, B);
-        StepMetadata hr(ws.h_refill_meta.ptr, total_drafts, 0, B);
+        StepMetadata hv(h_uv.verify_meta, total_rows, total_rows, B);
+        StepMetadata hr(h_uv.refill_meta, total_drafts, 0, B);
         std::memset(hv.tables, 0, padded_bt_elems * sizeof(int32_t));
-        std::memset(hr.tables, 0, padded_bt_elems * sizeof(int32_t));
-
-        auto* h_slots = ws.h_seq_slots.as<int32_t>();
-        auto* h_resets = ws.h_seq_resets.as<uint8_t>();
-        auto* h_kvpos = ws.h_kv_positions.as<uint32_t>();
-        auto* h_boffs = ws.h_block_offsets.as<uint32_t>();
-        auto* h_doffs = ws.h_draft_offsets.as<uint32_t>();
-        auto* h_dwidths = ws.h_draft_widths.as<uint32_t>();
-        auto* h_pkinds = ws.h_proposer_kinds.as<uint8_t>();
-        auto* h_asuf = ws.h_allow_suffix.as<uint8_t>();
-        auto* h_mrank = ws.h_seq_mtp_rank.as<int32_t>();
-        auto* h_eoffs = ws.h_ext_offsets.as<uint32_t>();
-        auto* h_rdescs = ws.h_row_descs.as<SpecVerifyRowDesc>();
-        auto* h_rslots = ws.h_row_seq_slots.as<int32_t>();
-        auto* h_rioffs = ws.h_row_inline_offsets.as<uint32_t>();
-        auto* h_ricnts = ws.h_row_inline_counts.as<uint32_t>();
-        auto* h_rhsrc = ws.h_refill_hidden_src.as<int32_t>();
 
         for (size_t s = 0; s < B; ++s) {
             const auto& info = infos[s];
@@ -1536,23 +1624,22 @@ struct RoundsEngine {
             const uint32_t d_off = info.draft_offset;
             const uint32_t W = info.drafts;
 
-            h_slots[s] = info.seq_slot;
-            h_resets[s] = 0;
-            h_kvpos[s] = info.kv_position;
-            h_boffs[s] = info.block_offset;
-            h_doffs[s] = d_off;
-            h_dwidths[s] = W;
-            h_pkinds[s] = static_cast<uint8_t>(info.proposer_kind);
-            h_asuf[s] = (info.proposer_kind == PERFUSE_CUDA_SPEC_PROPOSER_AUTO) ? 1u : 0u;
-            h_mrank[s] = seq_mtp_rank[s];
-            h_eoffs[s] = info.proposal_offset;
+            h_uv.seq_slots[s] = info.seq_slot;
+            h_uv.seq_resets[s] = 0;
+            h_uv.kv_positions[s] = info.kv_position;
+            h_uv.block_offsets[s] = static_cast<uint32_t>(s * bt_stride);
+            h_uv.draft_offsets[s] = d_off;
+            h_uv.draft_widths[s] = W;
+            h_uv.proposer_kinds[s] = static_cast<uint8_t>(info.proposer_kind);
+            h_uv.allow_suffix[s] = (info.proposer_kind == PERFUSE_CUDA_SPEC_PROPOSER_AUTO) ? 1u : 0u;
+            h_uv.seq_mtp_rank[s] = seq_mtp_rank[s];
+            h_uv.ext_offsets[s] = info.proposal_offset;
 
             hv.starts[s] = qs;
             hv.contexts[s] = info.kv_position + W + 1;
             hr.starts[s] = d_off;
             hr.contexts[s] = info.kv_position + W + 1;
-            std::memcpy(hv.tables + s * max_blocks_per_seq, bt, info.block_count * sizeof(int32_t));
-            std::memcpy(hr.tables + s * max_blocks_per_seq, bt, info.block_count * sizeof(int32_t));
+            std::memcpy(hv.tables + s * bt_stride, bt, info.block_count * sizeof(int32_t));
 
             for (uint32_t i = 0; i <= W; ++i) {
                 const uint32_t r = qs + i;
@@ -1579,124 +1666,260 @@ struct RoundsEngine {
                 }
                 int32_t d_slot = (i < W) ? static_cast<int32_t>(d_off + i) : -1;
                 int32_t l_slot = (i < W && info.stochastic && seq_mtp_rank[s] >= 0)
-                    ? static_cast<int32_t>(static_cast<size_t>(i) * mtp_order.size() + seq_mtp_rank[s])
+                    ? static_cast<int32_t>(static_cast<size_t>(i) * B_mtp + seq_mtp_rank[s])
                     : -1;
-                h_rdescs[r] = {static_cast<int32_t>(s), d_slot, l_slot, 0};
-                h_rslots[r] = info.seq_slot;
-                h_rioffs[r] = d_off;
-                h_ricnts[r] = i;
+                h_uv.row_descs[r] = {static_cast<int32_t>(s), d_slot, l_slot, 0};
+                h_uv.row_seq_slots[r] = info.seq_slot;
+                h_uv.row_inline_offsets[r] = d_off;
+                h_uv.row_inline_counts[r] = i;
 
                 if (i >= 1) {
                     const uint32_t k = i - 1;
                     hr.tokens[d_off + k] = static_cast<uint32_t>(~static_cast<int32_t>(d_off + k));
                     hr.positions[d_off + k] = rope_pos;
                     hr.slots[d_off + k] = phys_slot;
-                    h_rhsrc[d_off + k] = static_cast<int32_t>(qs + k);
+                    h_uv.refill_hidden_src[d_off + k] = static_cast<int32_t>(qs + k);
                 }
             }
         }
         hv.starts[B] = total_rows;
         hr.starts[B] = total_drafts;
 
-        // Upload batch metadata to GPU.
-        check_cuda(cudaMemcpyAsync(ws.d_block_tables.ptr, ws.h_block_tables.ptr,
-                                   block_tables_len * sizeof(int32_t), cudaMemcpyHostToDevice, st.stream), "upload batch bt");
-        check_cuda(cudaMemcpyAsync(ws.d_verify_meta.ptr, ws.h_verify_meta.ptr, vmeta_bytes,
-                                   cudaMemcpyHostToDevice, st.stream), "upload batch vmeta");
-        check_cuda(cudaMemcpyAsync(ws.d_refill_meta.ptr, ws.h_refill_meta.ptr, rmeta_bytes,
-                                   cudaMemcpyHostToDevice, st.stream), "upload batch rmeta");
-        check_cuda(cudaMemcpyAsync(ws.d_seq_slots.ptr, ws.h_seq_slots.ptr, B * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, st.stream), "upload batch seq_slots");
-        check_cuda(cudaMemcpyAsync(ws.d_seq_resets.ptr, ws.h_seq_resets.ptr, B * sizeof(uint8_t),
-                                   cudaMemcpyHostToDevice, st.stream), "upload batch seq_resets");
-        check_cuda(cudaMemcpyAsync(ws.d_kv_positions.ptr, ws.h_kv_positions.ptr, B * sizeof(uint32_t),
-                                   cudaMemcpyHostToDevice, st.stream), "upload batch kv_pos");
-        check_cuda(cudaMemcpyAsync(ws.d_block_offsets.ptr, ws.h_block_offsets.ptr, B * sizeof(uint32_t),
-                                   cudaMemcpyHostToDevice, st.stream), "upload batch boffs");
-        check_cuda(cudaMemcpyAsync(ws.d_draft_offsets.ptr, ws.h_draft_offsets.ptr, B * sizeof(uint32_t),
-                                   cudaMemcpyHostToDevice, st.stream), "upload batch doffs");
-        check_cuda(cudaMemcpyAsync(ws.d_draft_widths.ptr, ws.h_draft_widths.ptr, B * sizeof(uint32_t),
-                                   cudaMemcpyHostToDevice, st.stream), "upload batch dwidths");
-        check_cuda(cudaMemcpyAsync(ws.d_proposer_kinds.ptr, ws.h_proposer_kinds.ptr, B * sizeof(uint8_t),
-                                   cudaMemcpyHostToDevice, st.stream), "upload batch pkinds");
-        check_cuda(cudaMemcpyAsync(ws.d_allow_suffix.ptr, ws.h_allow_suffix.ptr, B * sizeof(uint8_t),
-                                   cudaMemcpyHostToDevice, st.stream), "upload batch asuf");
-        check_cuda(cudaMemcpyAsync(ws.d_seq_mtp_rank.ptr, ws.h_seq_mtp_rank.ptr, B * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, st.stream), "upload batch mrank");
-        check_cuda(cudaMemcpyAsync(ws.d_ext_offsets.ptr, ws.h_ext_offsets.ptr, B * sizeof(uint32_t),
-                                   cudaMemcpyHostToDevice, st.stream), "upload batch eoffs");
-        if (ext_drafts_len > 0 && ext_drafts_ptr) {
-            check_cuda(cudaMemcpyAsync(ws.d_ext_drafts.ptr, ws.h_ext_drafts.ptr,
-                                       ext_drafts_len * sizeof(uint32_t), cudaMemcpyHostToDevice, st.stream), "upload ext drafts");
+        if (has_blk) {
+            qwen4_spec::BlockProposer::stage_anchors_host(
+                h_uv, infos, block_order, block_tables_ptr, bt_stride, st.block_size);
         }
-        check_cuda(cudaMemcpyAsync(ws.d_row_descs.ptr, ws.h_row_descs.ptr,
-                                   total_rows * sizeof(SpecVerifyRowDesc), cudaMemcpyHostToDevice, st.stream), "upload row descs");
-        check_cuda(cudaMemcpyAsync(ws.d_row_seq_slots.ptr, ws.h_row_seq_slots.ptr,
-                                   total_rows * sizeof(int32_t), cudaMemcpyHostToDevice, st.stream), "upload row seq slots");
-        check_cuda(cudaMemcpyAsync(ws.d_row_inline_offsets.ptr, ws.h_row_inline_offsets.ptr,
-                                   total_rows * sizeof(uint32_t), cudaMemcpyHostToDevice, st.stream), "upload row inline offsets");
-        check_cuda(cudaMemcpyAsync(ws.d_row_inline_counts.ptr, ws.h_row_inline_counts.ptr,
-                                   total_rows * sizeof(uint32_t), cudaMemcpyHostToDevice, st.stream), "upload row inline counts");
-        check_cuda(cudaMemcpyAsync(ws.d_refill_hidden_src.ptr, ws.h_refill_hidden_src.ptr,
-                                   total_drafts * sizeof(int32_t), cudaMemcpyHostToDevice, st.stream), "upload refill hsrc");
+        if (has_mtp) {
+            qwen4_spec::MtpProposer::stage_steps_host(
+                h_uv, layout, infos, mtp_order, block_tables_ptr, bt_stride,
+                max_mtp_drafts, st.block_size, mtp_separate_tables);
+        }
 
-        StepMetadata dv(ws.d_verify_meta.ptr, total_rows, total_rows, B);
-        StepMetadata dr(ws.d_refill_meta.ptr, total_drafts, 0, B);
+        // Single contiguous H2D upload for ALL batch metadata (zero staging jitter).
+        check_cuda(cudaMemcpyAsync(ws.d_upload_slab.ptr, ws.h_upload_slab.ptr, layout.total_bytes,
+                                   cudaMemcpyHostToDevice, st.stream), "upload batch packed slab");
 
-        if (q4.qsa_pos_cache.ptr) {
-            qwen4_kv::qsa_record_positions_kernel<<<(total_rows + 255) / 256, 256, 0, st.stream>>>(
-                q4.qsa_pos_cache.as<qwen4_kv::QsaRopePos>(), dv.slots, dv.positions,
-                nullptr, static_cast<int>(total_rows), static_cast<int>(q4.cfg.indexer_compress_ratio));
-            check_cuda(cudaGetLastError(), "qsa_record_positions_kernel(batch_round)");
+        StepMetadata dv(d_uv.verify_meta, total_rows, total_rows, B);
+        StepMetadata dr(d_uv.refill_meta, total_drafts, 0, B);
+        dr.tables = dv.tables;
+        int32_t* mtp_tables_dev = mtp_separate_tables ? d_uv.mtp_tables : dv.tables;
+        const DraftHeadView head_view = use_subset_batch
+            ? draft_head.make_view(d_uv.mtp_step_slots, false)
+            : DraftHeadView{};
+        const DraftHeadView* head_view_ptr = use_subset_batch ? &head_view : nullptr;
+
+        auto launch_draft_stage = [&] {
+            if (q4.qsa_pos_cache.ptr) {
+                qwen4_kv::qsa_record_positions_kernel<<<(total_rows + 255) / 256, 256, 0, st.stream>>>(
+                    q4.qsa_pos_cache.as<qwen4_kv::QsaRopePos>(), dv.slots, dv.positions,
+                    nullptr, static_cast<int>(total_rows), static_cast<int>(q4.cfg.indexer_compress_ratio));
+                check_cuda(cudaGetLastError(), "qsa_record_positions_kernel(batch_round)");
+            }
+#if CUDART_VERSION >= 12080
+            if (ngram_size > 0) {
+                qwen4_spec::SuffixProposer::propose_batch(
+                    st.stream, d_history.as<uint32_t>(), ws, d_uv, dv,
+                    static_cast<int>(B), static_cast<int>(st.block_size),
+                    ngram_size, ngram_window);
+            } else
+#endif
+            {
+                check_cuda(cudaMemsetAsync(ws.d_seq_used_suffix.ptr, 0, B, st.stream), "zero seq_used_suffix");
+            }
+            if (has_blk) {
+                qwen4_spec::BlockProposer::launch_anchors_kv_only(
+                    st, q4, mtp, d_uv, block_order.size(), bt_stride);
+            }
+            if (has_mtp) {
+                qwen4_spec::MtpProposer::propose_batch(
+                    st, q4, mtp, ws, d_uv, layout, infos, mtp_order, mtp_tables_dev,
+                    bt_stride, max_mtp_drafts, any_mtp_stochastic, any_mtp_penalties,
+                    sparse, head_view_ptr, p_ws);
+            }
+            qwen4_spec::select_batch_proposals_kernel<<<static_cast<uint32_t>(B), 64, 0, st.stream>>>(
+                d_uv.proposer_kinds,
+                ws.d_seq_used_suffix.as<uint8_t>(),
+                d_uv.seq_mtp_rank,
+                d_uv.draft_offsets,
+                d_uv.draft_widths,
+                d_uv.ext_offsets,
+                ws.d_suffix_drafts.as<uint32_t>(),
+                mtp.d_draft_tokens.as<uint32_t>(),
+                d_uv.ext_drafts,
+                d_batch_final_drafts.as<uint32_t>(),
+                ws.d_seq_onehot_flags.as<uint8_t>(),
+                static_cast<int>(B_mtp));
+            check_cuda(cudaGetLastError(), "select_batch_proposals_kernel");
+        };
+
+        vc.draft_tokens = d_batch_final_drafts.as<uint32_t>();
+        vc.ple_packed = q4.has_ple ? ws.d_ple_packed.as<uint16_t>() : nullptr;
+        vc.ple_ready_event = ev_ple_ready;
+        vc.seq_slots = d_uv.seq_slots;
+        vc.seq_resets = d_uv.seq_resets;
+        vc.meta = dv;
+        const StopTokenSet stop_eos = st.effective_stop_eos(q4);
+
+        auto launch_verify_stage = [&](bool capture) {
+            q4.launch(st, 0, static_cast<int>(total_rows), static_cast<int>(B),
+                      static_cast<int>(bt_stride), static_cast<int>(total_rows),
+                      sparse, max_q_len, capture, &vc);
+
+            apply_penalties_kernel<fp16><<<dim3((V + 1023) / 1024, total_rows), 256, 0, st.stream>>>(
+                st.logits_buf.template as<fp16>(),
+                dv.sampling,
+                st.penalty_state.gen_counts.template as<uint32_t>(),
+                st.penalty_state.prompt_seen.template as<uint32_t>(),
+                d_uv.row_seq_slots,
+                d_batch_final_drafts.as<uint32_t>(),
+                d_uv.row_inline_offsets,
+                d_uv.row_inline_counts,
+                nullptr,
+                static_cast<int>(total_rows), V, V, st.penalty_state.mask_words,
+                false, 0, 1, 0);
+            check_cuda(cudaGetLastError(), "apply_penalties_kernel(batch_verify)");
+
+            if (draft_head.enabled) {
+                draft_head.extract_block_max(st.logits_buf.template as<fp16>(), static_cast<int>(total_rows), st.stream);
+            }
+
+            check_cuda(launch_speculative_verify<fp16>(
+                st.stream,
+                st.logits_buf.template as<fp16>(),
+                dv.sampling,
+                d_uv.row_descs,
+                d_batch_final_drafts.as<uint32_t>(),
+                any_mtp_stochastic ? ws.d_draft_logits.as<fp16>() : nullptr,
+                has_draft_params ? d_uv.draft_params : nullptr,
+                ws.d_seq_onehot_flags.as<uint8_t>(),
+                ws.d_row_tokens.as<uint32_t>(),
+                ws.d_row_accepted.as<uint8_t>(),
+                static_cast<int>(total_rows), V,
+                any_mtp_stochastic ? static_cast<int>(total_mtp_slots) : 0,
+                &p_ws, &q_ws,
+                use_subset_batch ? draft_head.seq_active_blocks.as<uint16_t>() : nullptr,
+                use_subset_batch ? d_uv.seq_slots : nullptr,
+                use_subset_batch ? draft_head.active_blocks : 0,
+                false), "launch_speculative_verify(batch)");
+
+            speculative_accept_batch_kernel<<<static_cast<uint32_t>(B), 1, 0, st.stream>>>(
+                ws.d_row_tokens.as<uint32_t>(),
+                ws.d_row_accepted.as<uint8_t>(),
+                dv.starts,
+                ws.d_out_tokens.as<uint32_t>(),
+                ws.d_out_counts.as<uint32_t>(),
+                ws.d_carry_src.as<int32_t>(),
+                nullptr,
+                stop_eos);
+            check_cuda(cudaGetLastError(), "speculative_accept_batch_kernel(batch)");
+
+            if (draft_head.enabled) {
+                draft_head.select_blocks_batch(
+                    ws.d_out_counts.as<uint32_t>(), dv.starts, d_uv.seq_slots,
+                    static_cast<int>(B), st.stream);
+            }
+
+            penalty_commit_round_batch_kernel<<<static_cast<uint32_t>(B), 1, 0, st.stream>>>(
+                ws.d_out_tokens.as<uint32_t>(),
+                ws.d_out_counts.as<uint32_t>(),
+                dv.tokens,
+                dv.starts,
+                d_uv.seq_slots,
+                st.penalty_state.gen_counts.template as<uint32_t>(),
+                st.penalty_state.prompt_seen.template as<uint32_t>(),
+                V, st.penalty_state.mask_words);
+            check_cuda(cudaGetLastError(), "penalty_commit_round_batch_kernel");
+
+#if CUDART_VERSION >= 12080
+            if (ngram_size > 0) {
+                qwen4_spec::SuffixProposer::commit_batch(
+                    st.stream, d_history.as<uint32_t>(), ws, d_uv, dv,
+                    static_cast<int>(B), static_cast<int>(st.block_size),
+                    ngram_size, ngram_window, wide_suffix, static_cast<int>(MAX_ROUND_VERIFY - 1));
+            } else
+#endif
+            {
+                check_cuda(cudaMemsetAsync(ws.d_next_periods.ptr, 0, B * sizeof(uint32_t), st.stream), "zero next periods");
+            }
+
+            if (q4.num_gdn_layers > 0) {
+                const int gdn_conv_state_len = static_cast<int>(q4.cfg.linear_conv_kernel_dim - 1);
+                qwen4_spec::gdn_commit_replay_batch_d128_kernel
+                    <<<dim3(4, NV, static_cast<unsigned>(B * q4.num_gdn_layers)), dim3(32, 4), 0, st.stream>>>(
+                    vc.saved_gdn_qkv_conv, vc.saved_gdn_beta, vc.saved_gdn_g,
+                    d_gdn_rec_ptrs.as<float* const>(),
+                    dv.starts, d_uv.seq_slots, ws.d_out_counts.as<uint32_t>(),
+                    static_cast<int>(B), vc.max_k, NK, NV);
+                check_cuda(cudaGetLastError(), "gdn_commit_replay_batch_d128_kernel");
+
+                qwen4_spec::gdn_conv_commit_batch_kernel
+                    <<<dim3(static_cast<unsigned>(B * q4.num_gdn_layers), (q4.fdim_qkv + 255) / 256), 256, 0, st.stream>>>(
+                    vc.saved_gdn_qkv_raw, d_gdn_conv_ptrs.as<fp16* const>(),
+                    dv.starts, d_uv.seq_slots, ws.d_out_counts.as<uint32_t>(),
+                    static_cast<int>(B), vc.max_k, q4.fdim_qkv, gdn_conv_state_len);
+                check_cuda(cudaGetLastError(), "gdn_conv_commit_batch_kernel");
+            }
+
+            if (q4.has_ple) {
+                qwen4_spec::ple_conv_commit_batch_kernel
+                    <<<dim3(static_cast<unsigned>(B), (HC_H + 255) / 256), 256, 0, st.stream>>>(
+                    q4.ple_normed_conv.as<fp16>(), q4.ple_conv_state.as<fp16>(),
+                    dv.starts, d_uv.seq_slots, ws.d_out_counts.as<uint32_t>(),
+                    HC_H, q4.ple_conv_state_len);
+                check_cuda(cudaGetLastError(), "ple_conv_commit_batch_kernel");
+            }
+
+            // KV-only MTP refill for all B sequences' draft positions [L_s + 1 .. L_s + W_s].
+            mtp.run_layer_forward_explicit(
+                st, q4, dr, d_uv.seq_slots,
+                static_cast<int>(total_drafts), static_cast<int>(B), static_cast<int>(bt_stride),
+                false, max_q_len > 1 ? max_q_len - 1 : 1,
+                d_batch_final_drafts.as<uint32_t>(),
+                d_uv.refill_hidden_src,
+                nullptr, nullptr, 0, nullptr);
+
+            // Update carry_hidden[seq_slot[s]] from target_hidden[query_starts[s] + A_s - 1].
+            mtp_copy_carry_kernel<<<static_cast<uint32_t>(B), 256, 0, st.stream>>>(
+                q4.mtp_target_hidden.as<fp16>(), ws.d_carry_src.as<int32_t>(),
+                d_uv.seq_slots, mtp.carry_hidden.as<fp16>(), HC_H);
+            check_cuda(cudaGetLastError(), "mtp_copy_carry_kernel(batch_round)");
+        };
+
+        BatchGraphEntry* bg_entry = nullptr;
+        if (can_use_batch_graph) {
+            const BatchGraphKey key{
+                static_cast<uint16_t>(B),
+                static_cast<uint8_t>(infos[0].drafts),
+                static_cast<uint8_t>(sparse ? 1 : 0),
+                static_cast<uint8_t>(any_mtp_stochastic ? 1 : 0),
+                static_cast<uint8_t>(use_subset_batch ? 1 : 0),
+                static_cast<uint8_t>(any_mtp_penalties ? 1 : 0)
+            };
+            auto it = batch_graphs.find(key);
+            if (it == batch_graphs.end()) {
+                if (batch_graphs.size() >= BATCH_GRAPH_MAX_ENTRIES) batch_graphs.clear();
+                it = batch_graphs.emplace(key, BatchGraphEntry{}).first;
+            }
+            bg_entry = &it->second;
+            if (bg_entry->verify.exec && bg_entry->saved_gdn_qkv_raw != vc.saved_gdn_qkv_raw) {
+                bg_entry->destroy();
+            }
         }
 
         // --- Stage 1: Propose (Suffix + Block + MTP) ---
-#if CUDART_VERSION >= 12080
-        if (ngram_size > 0) {
-            qwen4_spec::SuffixProposer::propose_batch(
-                st.stream, d_history.as<uint32_t>(), ws, dv,
-                static_cast<int>(B), static_cast<int>(st.block_size),
-                any_suffix_allowed ? ngram_size : 0, ngram_window);
-        } else
-#endif
-        {
-            check_cuda(cudaMemsetAsync(ws.d_seq_used_suffix.ptr, 0, B, st.stream), "zero seq_used_suffix");
+        if (bg_entry) {
+            if (!bg_entry->draft.exec) {
+                warm_cublas_plans_batch(st, q4, static_cast<int>(B), static_cast<int>(infos[0].drafts));
+                bg_entry->draft = GraphEntry::capture(st.stream, launch_draft_stage);
+            }
+            check_cuda(cudaGraphLaunch(bg_entry->draft.exec, st.stream), "launch batch draft graph");
+        } else {
+            launch_draft_stage();
         }
-
-        if (!block_order.empty()) {
-            qwen4_spec::BlockProposer::sync_anchors_kv_only(
-                st, q4, mtp, ws, infos, block_order, block_tables_ptr, max_blocks_per_seq);
-        }
-        if (!mtp_order.empty()) {
-            qwen4_spec::MtpProposer::propose_batch(
-                st, q4, mtp, ws, infos, mtp_order, block_tables_ptr,
-                max_blocks_per_seq, max_mtp_drafts, any_mtp_stochastic);
-        }
-
-        qwen4_spec::select_batch_proposals_kernel<<<static_cast<uint32_t>(B), 64, 0, st.stream>>>(
-            ws.d_proposer_kinds.as<uint8_t>(),
-            ws.d_seq_used_suffix.as<uint8_t>(),
-            ws.d_seq_mtp_rank.as<int32_t>(),
-            ws.d_draft_offsets.as<uint32_t>(),
-            ws.d_draft_widths.as<uint32_t>(),
-            ws.d_ext_offsets.as<uint32_t>(),
-            ws.d_suffix_drafts.as<uint32_t>(),
-            mtp.d_draft_tokens.as<uint32_t>(),
-            ws.d_ext_drafts.as<uint32_t>(),
-            d_batch_final_drafts.as<uint32_t>(),
-            ws.d_seq_onehot_flags.as<uint8_t>(),
-            static_cast<int>(mtp_order.size()));
-        check_cuda(cudaGetLastError(), "select_batch_proposals_kernel");
         check_cuda(cudaEventRecord(ev_draft_done, st.stream), "record batch draft done");
 
         // --- Stage 2: Async PLE Host Gather (B >= 1) ---
         if (q4.has_ple) {
-            const size_t ple_bytes = static_cast<size_t>(total_rows) * q4.ngram.num_heads *
-                                     q4.ngram.row_words * sizeof(uint16_t);
-            ws.h_drafts_ple.ensure(total_drafts * sizeof(uint32_t));
-            ws.h_ple_packed.ensure(ple_bytes);
-            ws.d_ple_packed.ensure(ple_bytes);
-
             auto& pw = ws.ple_work;
             pw.ngram = &q4.ngram;
             pw.ple_hists = &q4.ple_hist_pool;
@@ -1727,124 +1950,25 @@ struct RoundsEngine {
             check_cuda(cudaEventRecord(ev_ple_ready, q4.ple_stream), "record batch ple ready");
         }
 
-        // --- Stage 3: Target Verify Forward + Lossless Sampler ---
-        vc.draft_tokens = d_batch_final_drafts.as<uint32_t>();
-        vc.ple_packed = q4.has_ple ? ws.d_ple_packed.as<uint16_t>() : nullptr;
-        vc.ple_ready_event = ev_ple_ready;
-        vc.seq_slots = ws.d_seq_slots.as<int32_t>();
-        vc.seq_resets = ws.d_seq_resets.as<uint8_t>();
-        vc.meta = dv;
-
-        q4.launch(st, 0, static_cast<int>(total_rows), static_cast<int>(B),
-                  static_cast<int>(max_blocks_per_seq), static_cast<int>(total_rows),
-                  sparse, max_q_len, false, &vc);
-
-        apply_penalties_kernel<fp16><<<dim3((V + 1023) / 1024, total_rows), 256, 0, st.stream>>>(
-            st.logits_buf.template as<fp16>(),
-            dv.sampling,
-            st.penalty_state.gen_counts.template as<uint32_t>(),
-            st.penalty_state.prompt_seen.template as<uint32_t>(),
-            ws.d_row_seq_slots.as<int32_t>(),
-            d_batch_final_drafts.as<uint32_t>(),
-            ws.d_row_inline_offsets.as<uint32_t>(),
-            ws.d_row_inline_counts.as<uint32_t>(),
-            nullptr,
-            static_cast<int>(total_rows), V, V, st.penalty_state.mask_words,
-            false, 0, 1, 0);
-        check_cuda(cudaGetLastError(), "apply_penalties_kernel(batch_verify)");
-
-        check_cuda(launch_speculative_verify<fp16>(
-            st.stream,
-            st.logits_buf.template as<fp16>(),
-            dv.sampling,
-            ws.d_row_descs.as<SpecVerifyRowDesc>(),
-            d_batch_final_drafts.as<uint32_t>(),
-            any_mtp_stochastic ? ws.d_draft_logits.as<fp16>() : nullptr,
-            any_mtp_stochastic ? ws.d_draft_params.as<GpuSamplingParams>() : nullptr,
-            ws.d_seq_onehot_flags.as<uint8_t>(),
-            ws.d_row_tokens.as<uint32_t>(),
-            ws.d_row_accepted.as<uint8_t>(),
-            static_cast<int>(total_rows), V,
-            any_mtp_stochastic ? static_cast<int>(total_mtp_slots) : 0,
-            &p_ws, &q_ws), "launch_speculative_verify(batch)");
-
-        const StopTokenSet stop_eos = st.effective_stop_eos(q4);
-        speculative_accept_batch_kernel<<<static_cast<uint32_t>(B), 1, 0, st.stream>>>(
-            ws.d_row_tokens.as<uint32_t>(),
-            ws.d_row_accepted.as<uint8_t>(),
-            dv.starts,
-            ws.d_out_tokens.as<uint32_t>(),
-            ws.d_out_counts.as<uint32_t>(),
-            ws.d_carry_src.as<int32_t>(),
-            nullptr,
-            stop_eos);
-        check_cuda(cudaGetLastError(), "speculative_accept_batch_kernel(batch)");
-
-        penalty_commit_round_batch_kernel<<<static_cast<uint32_t>(B), 1, 0, st.stream>>>(
-            ws.d_out_tokens.as<uint32_t>(),
-            ws.d_out_counts.as<uint32_t>(),
-            dv.tokens,
-            dv.starts,
-            ws.d_seq_slots.as<int32_t>(),
-            st.penalty_state.gen_counts.template as<uint32_t>(),
-            st.penalty_state.prompt_seen.template as<uint32_t>(),
-            V, st.penalty_state.mask_words);
-        check_cuda(cudaGetLastError(), "penalty_commit_round_batch_kernel");
-
-        // --- Stage 4: Exact Batched State Commit & Rollback ---
-#if CUDART_VERSION >= 12080
-        if (ngram_size > 0) {
-            qwen4_spec::SuffixProposer::commit_batch(
-                st.stream, d_history.as<uint32_t>(), ws, dv,
-                static_cast<int>(B), static_cast<int>(st.block_size),
-                ngram_size, ngram_window, wide_suffix, static_cast<int>(MAX_ROUND_VERIFY - 1));
-        } else
-#endif
-        {
-            check_cuda(cudaMemsetAsync(ws.d_next_periods.ptr, 0, B * sizeof(uint32_t), st.stream), "zero next periods");
+        // --- Stage 3 & 4: Target Verify + Lossless Sampler + Exact Batched State Commit ---
+        if (bg_entry) {
+            if (!bg_entry->verify.exec) {
+                warm_cublas_plans_batch(st, q4, static_cast<int>(B), static_cast<int>(infos[0].drafts));
+                bg_entry->verify = GraphEntry::capture(st.stream, [&] { launch_verify_stage(true); });
+                bg_entry->saved_gdn_qkv_raw = vc.saved_gdn_qkv_raw;
+            }
+            check_cuda(cudaGraphLaunch(bg_entry->verify.exec, st.stream), "launch batch verify graph");
+        } else {
+            launch_verify_stage(false);
         }
 
-        if (q4.num_gdn_layers > 0) {
-            const int gdn_conv_state_len = static_cast<int>(q4.cfg.linear_conv_kernel_dim - 1);
-            qwen4_spec::gdn_commit_replay_batch_d128_kernel
-                <<<dim3(4, NV, static_cast<unsigned>(B * q4.num_gdn_layers)), dim3(32, 4), 0, st.stream>>>(
-                vc.saved_gdn_qkv_conv, vc.saved_gdn_beta, vc.saved_gdn_g,
-                d_gdn_rec_ptrs.as<float* const>(),
-                dv.starts, ws.d_seq_slots.as<int32_t>(), ws.d_out_counts.as<uint32_t>(),
-                static_cast<int>(B), vc.max_k, NK, NV);
-            check_cuda(cudaGetLastError(), "gdn_commit_replay_batch_d128_kernel");
-
-            qwen4_spec::gdn_conv_commit_batch_kernel
-                <<<dim3(static_cast<unsigned>(B * q4.num_gdn_layers), (q4.fdim_qkv + 255) / 256), 256, 0, st.stream>>>(
-                vc.saved_gdn_qkv_raw, d_gdn_conv_ptrs.as<fp16* const>(),
-                dv.starts, ws.d_seq_slots.as<int32_t>(), ws.d_out_counts.as<uint32_t>(),
-                static_cast<int>(B), vc.max_k, q4.fdim_qkv, gdn_conv_state_len);
-            check_cuda(cudaGetLastError(), "gdn_conv_commit_batch_kernel");
+        if (draft_head.enabled) {
+            for (const auto& info : infos) {
+                if (static_cast<size_t>(info.seq_slot) < draft_head.seq_ready.size()) {
+                    draft_head.seq_ready[info.seq_slot] = 1;
+                }
+            }
         }
-
-        if (q4.has_ple) {
-            qwen4_spec::ple_conv_commit_batch_kernel
-                <<<dim3(static_cast<unsigned>(B), (HC_H + 255) / 256), 256, 0, st.stream>>>(
-                q4.ple_normed_conv.as<fp16>(), q4.ple_conv_state.as<fp16>(),
-                dv.starts, ws.d_seq_slots.as<int32_t>(), ws.d_out_counts.as<uint32_t>(),
-                HC_H, q4.ple_conv_state_len);
-            check_cuda(cudaGetLastError(), "ple_conv_commit_batch_kernel");
-        }
-
-        // KV-only MTP refill for all B sequences' draft positions [L_s + 1 .. L_s + W_s].
-        mtp.run_layer_forward_explicit(
-            st, q4, dr, ws.d_seq_slots.as<int32_t>(),
-            static_cast<int>(total_drafts), static_cast<int>(B), static_cast<int>(max_blocks_per_seq),
-            false, max_q_len > 1 ? max_q_len - 1 : 1,
-            d_batch_final_drafts.as<uint32_t>(),
-            ws.d_refill_hidden_src.as<int32_t>(),
-            nullptr, nullptr, 0, nullptr);
-
-        // Update carry_hidden[seq_slot[s]] from target_hidden[query_starts[s] + A_s - 1].
-        mtp_copy_carry_kernel<<<static_cast<uint32_t>(B), 256, 0, st.stream>>>(
-            q4.mtp_target_hidden.as<fp16>(), ws.d_carry_src.as<int32_t>(),
-            ws.d_seq_slots.as<int32_t>(), mtp.carry_hidden.as<fp16>(), HC_H);
-        check_cuda(cudaGetLastError(), "mtp_copy_carry_kernel(batch_round)");
 
         q4.mtp_target_hidden_rows = static_cast<int>(total_rows);
         if (q4.export_layer_mask != 0) q4.exported_layer_hidden_rows = static_cast<int>(total_rows);
