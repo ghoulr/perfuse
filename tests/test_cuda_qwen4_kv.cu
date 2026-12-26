@@ -87,14 +87,72 @@ struct DevBuf {
     template <typename T> T* as() const { return reinterpret_cast<T*>(ptr); }
 };
 
-void dequant_tile_cpu(const QuantTileD256& tile, float out[HEAD_DIM]) {
+void hadamard32_cpu(float v[32]) {
+    for (int off = 1; off < 32; off <<= 1) {
+        for (int i = 0; i < 32; i += off * 2) {
+            for (int j = 0; j < off; ++j) {
+                float a = v[i + j];
+                float b = v[i + j + off];
+                v[i + j] = a + b;
+                v[i + j + off] = a - b;
+            }
+        }
+    }
+    for (int i = 0; i < 32; ++i) v[i] *= qwen4_kv::INV_SQRT32;
+}
+
+void dequant_tile_rot_cpu(const QuantTileD256& tile, float out[HEAD_DIM]) {
     for (int lane = 0; lane < 32; ++lane) {
         uint32_t w = tile.packed[lane];
         int g = lane >> 2;
-        float2 pm = __half22float2(tile.params[g]);
+        float step = __half2float(tile.scales[g]) * 0.125f;
         for (int k = 0; k < 8; ++k) {
             float q = static_cast<float>((w >> (k * 4)) & 0xFu);
-            out[lane * 8 + k] = pm.y + pm.x * q;
+            out[lane * 8 + k] = (q - 7.5f) * step;
+        }
+    }
+}
+
+void dequant_tile_cpu(const QuantTileD256& tile, float out[HEAD_DIM]) {
+    dequant_tile_rot_cpu(tile, out);
+    for (int g = 0; g < NUM_GROUPS; ++g) {
+        hadamard32_cpu(out + g * 32);
+    }
+}
+
+__global__ void test_h32_variants_kernel(
+    const float* __restrict__ in,
+    float* __restrict__ out_warp,
+    float* __restrict__ out_8x4,
+    float* __restrict__ out_4x8
+) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    // 1. Warp-32 variant (1 element per lane for group 0).
+    if (tid < 32) {
+        out_warp[lane] = qwen4_kv::hadamard32_warp(in[lane], lane);
+    }
+    // 2. 8x4 variant (4 lanes x 8 consecutive elements per group, 8 groups = 256 dims).
+    if (tid < 32) {
+        float v[8];
+        for (int k = 0; k < 8; ++k) v[k] = in[lane * 8 + k];
+        qwen4_kv::hadamard32_8x4(v, lane, qwen4_kv::INV_SQRT32);
+        for (int k = 0; k < 8; ++k) out_8x4[lane * 8 + k] = v[k];
+    }
+    // 3. 4x8 variant (8 stride-4 lanes x 4 stride-8 elements per group, 8 groups = 256 dims).
+    if (tid < 32) {
+        const int g = lane >> 2;
+        const int t = lane & 3;
+        for (int grp = 0; grp < 8; ++grp) {
+            const int base = grp * 32 + g;
+            float v[4] = {in[base], in[base + 8], in[base + 16], in[base + 24]};
+            qwen4_kv::hadamard32_4x8(v, lane, qwen4_kv::INV_SQRT32);
+            if (t == 0) {
+                out_4x8[base] = v[0];
+                out_4x8[base + 8] = v[1];
+                out_4x8[base + 16] = v[2];
+                out_4x8[base + 24] = v[3];
+            }
         }
     }
 }
@@ -370,36 +428,208 @@ void test_quantize_write_accuracy(bool vision) {
             require(!std::memcmp(&h_kc[tile_idx], &refill_k[tile_idx], sizeof(QuantTileD256)), "refill K mismatch");
             require(!std::memcmp(&h_vc[tile_idx], &refill_v[tile_idx], sizeof(QuantTileD256)), "refill V mismatch");
             float v_deq[HEAD_DIM], k_deq[HEAD_DIM];
+            float v_rot_deq[HEAD_DIM], k_rot_deq[HEAD_DIM];
+            dequant_tile_rot_cpu(h_vc[tile_idx], v_rot_deq);
+            dequant_tile_rot_cpu(h_kc[tile_idx], k_rot_deq);
             dequant_tile_cpu(h_vc[tile_idx], v_deq);
             dequant_tile_cpu(h_kc[tile_idx], k_deq);
             auto k = norm_rope(k_raw.data() + (t * NKV + kh) * HEAD_DIM, k_norm, t);
 
-            // Allow half a quantization step plus FP16 rounding of scale/min.
+            // Verify midpoint symmetric H32 quantization bounds in rotated space and finiteness in spatial space.
             for (int g = 0; g < NUM_GROUPS; ++g) {
-                float2 vpm = __half22float2(h_vc[tile_idx].params[g]);
-                float2 kpm = __half22float2(h_kc[tile_idx].params[g]);
-                require(std::isfinite(vpm.x) && std::isfinite(vpm.y), "V params non-finite");
-                require(std::isfinite(kpm.x) && std::isfinite(kpm.y), "K params non-finite");
-                float bound = 0.501f * vpm.x + 1e-3f * (1.0f + std::fabs(vpm.y)) + (t == 6 ? 64.0f : 0.0f);
+                float v_scale = __half2float(h_vc[tile_idx].scales[g]);
+                float k_scale = __half2float(h_kc[tile_idx].scales[g]);
+                require(std::isfinite(v_scale) && v_scale >= 0.0f && v_scale <= 65504.0f, "V scale out of range");
+                require(std::isfinite(k_scale) && k_scale >= 0.0f && k_scale <= 65504.0f, "K scale out of range");
+                float v_rot_orig[32], k_rot_orig[32];
                 for (int i = 0; i < 32; ++i) {
                     int d = g * 32 + i;
-                    require(std::fabs(k_deq[d] - k[d]) <= 0.501 * kpm.x + 1e-3 * (1 + std::fabs(kpm.y)),
-                            "K norm/RoPE quantization mismatch");
+                    v_rot_orig[i] = __half2float(v_raw[(static_cast<size_t>(t) * NKV + kh) * HEAD_DIM + d]);
+                    k_rot_orig[i] = static_cast<float>(k[d]);
+                }
+                hadamard32_cpu(v_rot_orig);
+                hadamard32_cpu(k_rot_orig);
+                float v_step = v_scale * 0.125f;
+                float k_step = k_scale * 0.125f;
+                float v_bound = 0.501f * v_step + 1e-3f * (1.0f + v_scale);
+                float k_bound = 0.501f * k_step + 1e-3f * (1.0f + k_scale);
+                double v_sq_err = 0.0;
+                for (int i = 0; i < 32; ++i) {
+                    int d = g * 32 + i;
+                    require(std::isfinite(v_deq[d]) && std::isfinite(k_deq[d]), "dequantized KV non-finite");
                     float orig_v = __half2float(v_raw[(static_cast<size_t>(t) * NKV + kh) * HEAD_DIM + d]);
-                    require(std::fabs(v_deq[d]) <= 65504.0f && std::isfinite(__half2float(__float2half(v_deq[d]))),
-                            "dequantized V overflowed FP16 finite range");
-                    float err = std::fabs(v_deq[d] - orig_v);
-                    require(err <= bound, "V quant error exceeds bound: err=" + std::to_string(err) + " bound=" + std::to_string(bound));
-                    if (t == 0) {
-                        require(v_deq[d] == 0.0f && k_deq[d] == 0.0f, "all-zero tile must dequant to exact 0");
-                    } else if (t == 1) {
-                        require(std::fabs(v_deq[d] - (-3.75f)) < 1e-4f, "constant V tile must dequant accurately");
+                    double dv = static_cast<double>(v_deq[d] - orig_v);
+                    v_sq_err += dv * dv;
+                    if (t != 6) {
+                        require(std::fabs(k_rot_deq[d] - k_rot_orig[i]) <= k_bound,
+                                "K H32 quantization mismatch");
+                        float err = std::fabs(v_rot_deq[d] - v_rot_orig[i]);
+                        require(err <= v_bound, "V H32 quant error exceeds bound: err=" + std::to_string(err) + " bound=" + std::to_string(v_bound));
+                    } else {
+                        // t == 6 pushes H32 DC component > 65504; verify clamping keeps output finite without NaN/Inf.
+                        require(std::fabs(v_rot_deq[d]) <= 65504.0f && std::fabs(k_rot_deq[d]) <= 65504.0f,
+                                "clamped H32 tile exceeded FP16 max");
                     }
+                    if (t == 0) {
+                        require(v_deq[d] == 0.0f && k_deq[d] == 0.0f && v_scale == 0.0f && k_scale == 0.0f,
+                                "all-zero tile must dequant to exact 0");
+                    }
+                }
+                if (t != 6) {
+                    // By Parseval's identity (orthogonality of H32), spatial RMS error <= rotated max bound.
+                    double v_rms = std::sqrt(v_sq_err / 32.0);
+                    require(v_rms <= v_bound, "spatial V RMS exceeds Parseval bound");
                 }
             }
         }
     }
-    std::printf("[PASS] Test 1: INT4 %s write accuracy & edge cases\n", vision ? "MRoPE" : "RoPE");
+    std::printf("[PASS] Test 1: INT4 H32 %s write accuracy & edge cases\n", vision ? "MRoPE" : "RoPE");
+}
+
+void test_h32_orthogonality_and_outlier_accuracy() {
+    std::mt19937 rng(202604);
+    std::normal_distribution<float> norm(0.0f, 1.0f);
+
+    // 1. Verify exact orthogonality (R^T = R, R^2 = I, dot preservation) and GPU/CPU equivalence
+    //    across hadamard32_warp, hadamard32_8x4, and hadamard32_4x8.
+    std::vector<float> x(HEAD_DIM), y(HEAD_DIM);
+    for (int d = 0; d < HEAD_DIM; ++d) {
+        x[d] = norm(rng);
+        y[d] = norm(rng);
+    }
+    std::vector<float> rx = x, ry = y;
+    for (int g = 0; g < NUM_GROUPS; ++g) {
+        hadamard32_cpu(rx.data() + g * 32);
+        hadamard32_cpu(ry.data() + g * 32);
+    }
+    double dot_orig = 0.0, dot_rot = 0.0;
+    for (int d = 0; d < HEAD_DIM; ++d) {
+        dot_orig += static_cast<double>(x[d]) * y[d];
+        dot_rot += static_cast<double>(rx[d]) * ry[d];
+    }
+    require(std::fabs(dot_orig - dot_rot) < 1e-4, "H32 inner product not preserved");
+
+    std::vector<float> rrx = rx;
+    for (int g = 0; g < NUM_GROUPS; ++g) hadamard32_cpu(rrx.data() + g * 32);
+    for (int d = 0; d < HEAD_DIM; ++d) {
+        require(std::fabs(rrx[d] - x[d]) < 1e-5f, "H32 involution R^2 != I");
+    }
+
+    DevBuf d_in, d_warp, d_8x4, d_4x8;
+    d_in.upload(x);
+    d_warp.alloc(32 * sizeof(float));
+    d_8x4.alloc(HEAD_DIM * sizeof(float));
+    d_4x8.alloc(HEAD_DIM * sizeof(float));
+    test_h32_variants_kernel<<<1, 32>>>(
+        d_in.as<float>(), d_warp.as<float>(), d_8x4.as<float>(), d_4x8.as<float>());
+    check_cuda(cudaGetLastError(), "test_h32_variants_kernel");
+    auto h_warp = d_warp.download<float>(32);
+    auto h_8x4 = d_8x4.download<float>(HEAD_DIM);
+    auto h_4x8 = d_4x8.download<float>(HEAD_DIM);
+    for (int i = 0; i < 32; ++i) {
+        require(std::fabs(h_warp[i] - rx[i]) < 1e-5f, "hadamard32_warp mismatch vs CPU");
+    }
+    for (int d = 0; d < HEAD_DIM; ++d) {
+        require(std::fabs(h_8x4[d] - rx[d]) < 1e-5f, "hadamard32_8x4 mismatch vs CPU");
+        require(std::fabs(h_4x8[d] - rx[d]) < 1e-5f, "hadamard32_4x8 mismatch vs CPU");
+    }
+
+    // 2. Compare GPU H32 midpoint INT4 (144 B/tok) vs legacy raw per-group min-max INT4 (160 B/tok)
+    //    on both Gaussian N(0,1) vectors and 50x single-channel outlier vectors.
+    auto eval_dist = [&](const char* label, bool with_outlier, double& out_h32_mse, double& out_mm_mse,
+                         double& out_h32_snr, double& out_mm_snr) {
+        constexpr int T = 64, NKV = 2, BLOCK = 16, NUM_BLKS = 4;
+        std::vector<fp16> v_raw(static_cast<size_t>(T) * NKV * HEAD_DIM);
+        std::vector<fp16> k_raw(static_cast<size_t>(T) * NKV * HEAD_DIM, __float2half(0.0f));
+        std::vector<fp16> k_norm(HEAD_DIM, __float2half(0.0f));
+        std::vector<fp16> cos_h, sin_h;
+        build_rope_tables(T, 64, 10000000.0f, cos_h, sin_h);
+        std::vector<uint32_t> pos(T);
+        std::vector<int32_t> slots(T);
+        for (int t = 0; t < T; ++t) {
+            pos[t] = t;
+            slots[t] = t;
+            for (int kh = 0; kh < NKV; ++kh) {
+                for (int g = 0; g < NUM_GROUPS; ++g) {
+                    int outlier_ch = (t * 7 + kh * 3 + g * 5) & 31;
+                    for (int i = 0; i < 32; ++i) {
+                        float val = norm(rng);
+                        if (with_outlier && i == outlier_ch) {
+                            val = ((t + g) & 1 ? 50.0f : -50.0f) + val;
+                        }
+                        v_raw[(static_cast<size_t>(t) * NKV + kh) * HEAD_DIM + g * 32 + i] = __float2half(val);
+                    }
+                }
+            }
+        }
+        DevBuf d_kr, d_vr, d_kn, d_cos, d_sin, d_pos, d_sl, d_kc, d_vc;
+        d_kr.upload(k_raw); d_vr.upload(v_raw); d_kn.upload(k_norm);
+        d_cos.upload(cos_h); d_sin.upload(sin_h); d_pos.upload(pos); d_sl.upload(slots);
+        size_t n_tiles = static_cast<size_t>(NUM_BLKS) * NKV * BLOCK;
+        d_kc.alloc(n_tiles * sizeof(QuantTileD256));
+        d_vc.alloc(n_tiles * sizeof(QuantTileD256));
+        qwen4_kv::qk_norm_rope_cache_int4_kernel<<<dim3(T, NKV), HEAD_DIM>>>(
+            nullptr, d_kr.as<fp16>(), d_vr.as<fp16>(), nullptr, nullptr,
+            nullptr, d_kn.as<fp16>(), d_cos.as<fp16>(), d_sin.as<fp16>(),
+            d_pos.as<uint32_t>(), d_sl.as<int32_t>(),
+            d_kc.as<QuantTileD256>(), d_vc.as<QuantTileD256>(),
+            0, NKV, 64, BLOCK, 1e-6f);
+        check_cuda(cudaGetLastError(), "H32 accuracy eval write");
+        auto h_vc = d_vc.download<QuantTileD256>(n_tiles);
+
+        double h32_err2 = 0.0, mm_err2 = 0.0, sig2 = 0.0;
+        size_t total_elems = 0;
+        for (int t = 0; t < T; ++t) {
+            int blk = slots[t] / BLOCK;
+            int off = slots[t] % BLOCK;
+            for (int kh = 0; kh < NKV; ++kh) {
+                size_t tile_idx = (static_cast<size_t>(blk) * NKV + kh) * BLOCK + off;
+                float v_h32[HEAD_DIM];
+                dequant_tile_cpu(h_vc[tile_idx], v_h32);
+                const fp16* orig_row = v_raw.data() + (static_cast<size_t>(t) * NKV + kh) * HEAD_DIM;
+                for (int g = 0; g < NUM_GROUPS; ++g) {
+                    float mn = 1e30f, mx = -1e30f;
+                    for (int i = 0; i < 32; ++i) {
+                        float x0 = __half2float(orig_row[g * 32 + i]);
+                        mn = std::min(mn, x0);
+                        mx = std::max(mx, x0);
+                    }
+                    float min_f = __half2float(__float2half(mn));
+                    float scale_f = __half2float(__float2half(std::max(mx - min_f, 0.0f) / 15.0f));
+                    for (int i = 0; i < 32; ++i) {
+                        int d = g * 32 + i;
+                        float x0 = __half2float(orig_row[d]);
+                        float q_mm = (scale_f > 0.0f)
+                            ? std::min(15.0f, std::max(0.0f, std::rint((x0 - min_f) / scale_f)))
+                            : 0.0f;
+                        float v_mm = min_f + scale_f * q_mm;
+                        double eh = static_cast<double>(v_h32[d] - x0);
+                        double em = static_cast<double>(v_mm - x0);
+                        h32_err2 += eh * eh;
+                        mm_err2 += em * em;
+                        sig2 += static_cast<double>(x0) * x0;
+                        ++total_elems;
+                    }
+                }
+            }
+        }
+        out_h32_mse = h32_err2 / static_cast<double>(total_elems);
+        out_mm_mse = mm_err2 / static_cast<double>(total_elems);
+        out_h32_snr = 10.0 * std::log10(sig2 / std::max(h32_err2, 1e-30));
+        out_mm_snr = 10.0 * std::log10(sig2 / std::max(mm_err2, 1e-30));
+        std::printf("[PASS] Test 1b (%s): H32-144B MSE=%.6f (SNR=%.2f dB) vs RawMinMax-160B MSE=%.6f (SNR=%.2f dB) [%.2fx lower MSE, %+.2f dB]\n",
+                    label, out_h32_mse, out_h32_snr, out_mm_mse, out_mm_snr,
+                    out_mm_mse / std::max(out_h32_mse, 1e-30), out_h32_snr - out_mm_snr);
+    };
+
+    double g_h32_mse, g_mm_mse, g_h32_snr, g_mm_snr;
+    eval_dist("Gaussian N(0,1)", false, g_h32_mse, g_mm_mse, g_h32_snr, g_mm_snr);
+    require(g_h32_snr > 18.0, "Gaussian H32 SNR unexpectedly low");
+
+    double o_h32_mse, o_mm_mse, o_h32_snr, o_mm_snr;
+    eval_dist("50x Channel Outlier", true, o_h32_mse, o_mm_mse, o_h32_snr, o_mm_snr);
+    require(o_mm_mse / o_h32_mse > 5.0 && (o_h32_snr - o_mm_snr) > 7.0,
+            "H32 must dramatically beat raw min-max on 50x outlier vectors");
 }
 
 // ============================================================================
@@ -532,7 +762,8 @@ void run_attention_case(
                 d_out.as<fp16>(), d_partials.as<Partial256>(),
                 num_seqs, NH, NKV, block_size, max_blocks_per_seq, cr, block_topk);
             if (split) {
-                auto merge = sparse ? qwen4_kv::merge_d256_kernel<true> : qwen4_kv::merge_d256_kernel<false>;
+                auto merge = sparse ? qwen4_kv::merge_d256_kernel<true, true>
+                                    : qwen4_kv::merge_d256_kernel<false, true>;
                 merge<<<dim3(NH, T), 256, 0, stream>>>(
                     d_partials.as<Partial256>(), d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(),
                     d_sc.as<int32_t>(), d_out.as<fp16>(), num_seqs, partitions);
@@ -760,7 +991,7 @@ void test_cancel_and_reuse() {
         d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
         nullptr, nullptr, d_out.as<fp16>(), d_partials.as<Partial256>(),
         1, NH, NKV, block_size, 2, 4, 512);
-    qwen4_kv::merge_d256_kernel<false><<<dim3(NH, 1), 256>>>(
+    qwen4_kv::merge_d256_kernel<false, true><<<dim3(NH, 1), 256>>>(
         d_partials.as<Partial256>(), d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(),
         nullptr, d_out.as<fp16>(), 1, 32);
     check_cuda(cudaDeviceSynchronize(), "sync reuse attn");
@@ -772,10 +1003,15 @@ void test_cancel_and_reuse() {
     float rel = 0.0f;
     float max_err = compare_fp16_to_ref(h_out, ref, &rel);
     require(rel < 1e-3f && max_err < 0.01f, "reuse attention mismatch: max=" + std::to_string(max_err) + " rel=" + std::to_string(rel));
-    // Every output element must reflect Sequence B (~ -10), never Sequence A (+20).
+    // Output must reflect Sequence B (mean ~ -10, all elements negative), never Sequence A (+20).
+    double mean_b = 0.0;
     for (fp16 v : h_out) {
-        require(__half2float(v) < -5.0f, "stale Sequence A value leaked after cancel/reuse");
+        float fv = __half2float(v);
+        require(fv < 0.0f, "stale Sequence A value leaked after cancel/reuse: " + std::to_string(fv));
+        mean_b += fv;
     }
+    mean_b /= static_cast<double>(h_out.size());
+    require(mean_b < -9.0 && mean_b > -11.0, "unexpected Sequence B mean: " + std::to_string(mean_b));
     std::printf("[PASS] Test 3: Cancel and physical page reuse (max_err=%.5f, rel_rms=%.6f)\n", max_err, rel);
 }
 
@@ -1009,24 +1245,28 @@ void test_256k_pool_and_long_positions() {
     size_t fp16_layer_bytes = qwen4_kv::kv_layer_bytes(NUM_BLOCKS, NKV, BLOCK_SIZE, HEAD_DIM, false);
     size_t int4_layer_bytes = qwen4_kv::kv_layer_bytes(NUM_BLOCKS, NKV, BLOCK_SIZE, HEAD_DIM, true);
     require(fp16_layer_bytes == 268435456ULL, "FP16 256K plane must be 256 MiB");
-    require(int4_layer_bytes == 83886080ULL, "INT4 256K plane must be 80 MiB");
+    require(int4_layer_bytes == 75497472ULL, "INT4 256K plane must be 72 MiB");
 
     size_t free_before = 0, total_vram = 0;
     check_cuda(cudaMemGetInfo(&free_before, &total_vram), "cudaMemGetInfo before 256K");
 
     // Only pooled QSA keys scale with the page count. Raw history is per sequence.
-    std::vector<DevBuf> k_layers(NUM_FULL_LAYERS), v_layers(NUM_FULL_LAYERS);
-    std::vector<DevBuf> qsa_pool(NUM_FULL_LAYERS);
     size_t qsa_pool_bytes = static_cast<size_t>(NUM_BLOCKS) * (BLOCK_SIZE / CR) * 128 * sizeof(fp16);
-    for (uint32_t l = 0; l < NUM_FULL_LAYERS; ++l) {
+    size_t full_pool_need = static_cast<size_t>(NUM_FULL_LAYERS) * (2ULL * int4_layer_bytes + qsa_pool_bytes)
+                          + 384ULL * 1024 * 1024;
+    uint32_t alloc_layers = (free_before >= full_pool_need) ? NUM_FULL_LAYERS : 1u;
+    std::vector<DevBuf> k_layers(alloc_layers), v_layers(alloc_layers);
+    std::vector<DevBuf> qsa_pool(alloc_layers);
+    for (uint32_t l = 0; l < alloc_layers; ++l) {
         k_layers[l].alloc(int4_layer_bytes);
         v_layers[l].alloc(int4_layer_bytes);
         qsa_pool[l].alloc(qsa_pool_bytes);
     }
+    const uint32_t test_layer = alloc_layers - 1u;
     size_t free_after = 0;
     check_cuda(cudaMemGetInfo(&free_after, &total_vram), "cudaMemGetInfo after 256K");
-    double kv_gib = static_cast<double>(NUM_FULL_LAYERS * 2ULL * int4_layer_bytes) / (1024.0 * 1024.0 * 1024.0);
-    double qsa_gib = static_cast<double>(NUM_FULL_LAYERS * qsa_pool_bytes) / (1024.0 * 1024.0 * 1024.0);
+    double kv_gib = static_cast<double>(alloc_layers * 2ULL * int4_layer_bytes) / (1024.0 * 1024.0 * 1024.0);
+    double qsa_gib = static_cast<double>(alloc_layers * qsa_pool_bytes) / (1024.0 * 1024.0 * 1024.0);
     double delta_gib = static_cast<double>(free_before - free_after) / (1024.0 * 1024.0 * 1024.0);
 
     // Build a reversed/permuted 16,384-block table spanning the entire 256K pool.
@@ -1085,7 +1325,7 @@ void test_256k_pool_and_long_positions() {
         d_nw.as<fp16>(), d_nw.as<fp16>(),
         d_cos.as<fp16>(), d_sin.as<fp16>(),
         d_pos.as<uint32_t>(), d_sl.as<int32_t>(),
-        k_layers[9].as<QuantTileD256>(), v_layers[9].as<QuantTileD256>(),
+        k_layers[test_layer].as<QuantTileD256>(), v_layers[test_layer].as<QuantTileD256>(),
         NH, NKV, 64, BLOCK_SIZE, 1e-6f);
     check_cuda(cudaGetLastError(), "256K long-position INT4 write");
     check_cuda(cudaDeviceSynchronize(), "sync 256K write");
@@ -1107,21 +1347,21 @@ void test_256k_pool_and_long_positions() {
     cudaGraphExec_t exec = nullptr;
     check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin 256K capture");
     qwen4_kv::paged_attention_d256_gqa8_int4_kernel<true, true><<<dim3(1, NH / 8, 64), 256, 0, stream>>>(
-        d_q.as<fp16>(), k_layers[9].as<QuantTileD256>(), v_layers[9].as<QuantTileD256>(),
+        d_q.as<fp16>(), k_layers[test_layer].as<QuantTileD256>(), v_layers[test_layer].as<QuantTileD256>(),
         d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
         d_sb.as<int32_t>(), d_sc.as<int32_t>(),
         d_out.as<fp16>(), d_partials.as<Partial256>(),
         1, NH, NKV, BLOCK_SIZE, NUM_BLOCKS, CR, TOPK);
-    qwen4_kv::merge_d256_kernel<true><<<dim3(NH, 1), 256, 0, stream>>>(
+    qwen4_kv::merge_d256_kernel<true, true><<<dim3(NH, 1), 256, 0, stream>>>(
         d_partials.as<Partial256>(), d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(),
         d_sc.as<int32_t>(), d_out.as<fp16>(), 1, 64);
     check_cuda(cudaStreamEndCapture(stream, &graph), "end 256K capture");
     check_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate 256K graph");
 
-    // Download only the layer-9 cache (80 MiB each) for exact CPU dequantized reference verification.
+    // Download only the tested layer cache (72 MiB each) for exact CPU dequantized reference verification.
     size_t n_tiles = static_cast<size_t>(NUM_BLOCKS) * NKV * BLOCK_SIZE;
-    auto h_kc = k_layers[9].download<QuantTileD256>(n_tiles, stream);
-    auto h_vc = v_layers[9].download<QuantTileD256>(n_tiles, stream);
+    auto h_kc = k_layers[test_layer].download<QuantTileD256>(n_tiles, stream);
+    auto h_vc = v_layers[test_layer].download<QuantTileD256>(n_tiles, stream);
 
     check_cuda(cudaGraphLaunch(exec, stream), "256K replay 1");
     check_cuda(cudaStreamSynchronize(stream), "sync 256K replay 1");
@@ -1147,8 +1387,8 @@ void test_256k_pool_and_long_positions() {
     cudaGraphExecDestroy(exec);
     cudaGraphDestroy(graph);
     cudaStreamDestroy(stream);
-    std::printf("[PASS] Test 4: 256K pool allocation (10 layers INT4 KV=%.3f GiB + QSA=%.3f GiB, GPU delta=%.3f GiB) & long-pos sparse graph (ctx=262143/262144 max_err=%.5f/%.5f)\n",
-                kv_gib, qsa_gib, delta_gib, err1, err2);
+    std::printf("[PASS] Test 4: 256K pool allocation (%u/%u layers INT4 KV=%.3f GiB + QSA=%.3f GiB, GPU delta=%.3f GiB) & long-pos sparse graph (ctx=262143/262144 max_err=%.5f/%.5f)\n",
+                alloc_layers, NUM_FULL_LAYERS, kv_gib, qsa_gib, delta_gib, err1, err2);
 }
 
 // ============================================================================
@@ -1412,9 +1652,9 @@ void test_tc_prefill_suite() {
         for (auto& x : cache) {
             if constexpr (Int4KV) {
                 for (auto& w : x.packed) w = rng();
-                for (auto& pm : x.params) {
-                    float step = 0.15f + 0.05f * dist(rng);
-                    pm = __floats2half2_rn(step, -7.5f * step + 0.2f * dist(rng));
+                for (auto& sc : x.scales) {
+                    float absmax = 1.2f + 0.4f * std::fabs(dist(rng));
+                    sc = __float2half_rn(absmax);
                 }
             } else {
                 x = __float2half(dist(rng));
@@ -1666,6 +1906,27 @@ void test_tc_prefill_suite() {
         }
         verify("sparse union block_size=32", qs, ctx, bt, max_blks, sb, sc, true, BLK32);
     }
+
+    // Case E: 1-token-per-seq sparse path (T < num_seqs * 2), explicitly exercising
+    // qwen4_prefill_d256_gqa8_sparse_kernel (4-warp FP32 merge + H32 unrotate for Int4KV).
+    {
+        const int max_blks = 160;
+        std::vector<int32_t> bt(2 * max_blks);
+        for (int i = 0; i < 2 * max_blks; ++i) bt[i] = static_cast<int32_t>(rng() % PHYS_BLOCKS);
+        const std::vector<uint32_t> qs = {0, 1, 2};
+        const std::vector<uint32_t> ctx = {2403, 2107};
+        const int T = 2;
+        std::vector<int32_t> sb(static_cast<size_t>(T) * TOPK, 0);
+        std::vector<int32_t> sc(T, TOPK);
+        for (int t = 0; t < T; ++t) {
+            int nb_q = static_cast<int>(ctx[t]) / CR;
+            std::vector<int32_t> pools(nb_q);
+            std::iota(pools.begin(), pools.end(), 0);
+            std::shuffle(pools.begin(), pools.end(), rng);
+            for (int k = 0; k < TOPK; ++k) sb[static_cast<size_t>(t) * TOPK + k] = pools[k];
+        }
+        verify("sparse 1-tok/seq 4-warp-merge kernel", qs, ctx, bt, max_blks, sb, sc, true, BLOCK);
+    }
 }
 
 } // namespace
@@ -1674,6 +1935,7 @@ int main() {
     try {
         test_quantize_write_accuracy(false);
         test_quantize_write_accuracy(true);
+        test_h32_orthogonality_and_outlier_accuracy();
         test_attention_matrix();
         test_cancel_and_reuse();
         test_qsa_selection();
