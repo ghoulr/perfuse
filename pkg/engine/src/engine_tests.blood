@@ -1493,6 +1493,7 @@ priv struct StatePoolMock {
     total_query_tokens: u64 = 0u64
     fail_collect: bool = false
     fail_submit: bool = false
+    submit_failures_injected: u32 = 0u32
     media_ready: bool = true
     spec_pending: bool = false
     spec_tokens: Vec<u32> = []
@@ -1719,6 +1720,7 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
     fn submit_step(_h: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
         let should_fail = std.sync.Shared.with_mutex(st, { s => s.fail_submit })
         if should_fail {
+            std.sync.Shared.with_mutex(st, { mut s => s.submit_failures_injected += 1u32 })
             fail core.EngineError.Backend { msg: "simulated submit_step failure" }
         }
         std.sync.Shared.with_mutex(st, { mut s =>
@@ -4167,10 +4169,92 @@ test "I2 regression: duplicate Exact-End request skips redundant save_checkpoint
     assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
 }
 
+priv layer CancelOnFailSubmitRunner(
+    st: std.sync.Shared<std.sync.Mutex<StatePoolMock>>,
+    cancel_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+): core.ModelRunner {
+    fn init_model(_meta: core.ModelMeta) -> u64 fails { core.EngineError } { 1u64 }
+    fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
+    fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
+    fn supports_state_pool(_h: u64) -> bool { true }
+    fn configure_state_pool(_h: u64, cfg: core.StatePoolConfig) fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.host_kv_capacity = kv.host_cache_pages_for_tokens(cfg.host_kv_tokens, s.block_size)
+            s.max_gpu_ckpts = cfg.max_gpu_checkpoints
+            s.max_host_ckpts = cfg.max_host_checkpoints
+        })
+    }
+    fn state_pool_info(_h: u64) -> core.StatePoolInfo fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { s =>
+            core.StatePoolInfo {
+                kv_page_bytes_gpu: 4096u64,
+                kv_page_bytes_host: 4096u64,
+                checkpoint_bytes: s.ckpt_bytes,
+                host_kv_capacity_pages: s.host_kv_capacity,
+                host_kv_allocated_pages: s.host_kv_gens.len().to_u32(),
+                gpu_checkpoints_used: s.gpu_ckpts.len().to_u32(),
+                host_checkpoints_used: s.host_ckpts.len().to_u32(),
+            }
+        })
+    }
+    fn save_checkpoint(_h: u64, seq_id: u64, prefix_len: u32, _tail: [u32]) -> u64 fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            assert (s.seq_len.lookup(seq_id) ?? 0u32) == prefix_len
+            let id = s.next_ckpt_id
+            s.next_ckpt_id += 1u64
+            s.gpu_ckpts.insert(id, s.seq_state.lookup(seq_id) ?? 0u64)
+            s.ckpt_saves += 1u32
+            id
+        })
+    }
+    fn free_checkpoint(_h: u64, ckpt_id: u64) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let _ = s.gpu_ckpts.remove(ckpt_id)
+            let _ = s.host_ckpts.remove(ckpt_id)
+        })
+    }
+    fn submit_step(_h: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
+        let should_fail = std.sync.Shared.with_mutex(st, { s => s.fail_submit })
+        if should_fail {
+            assert !batch.sample_token_indices.is_empty()
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel_flag, { a => a.store(true, std.sync.Ordering.Release) })
+            std.sync.Shared.with_mutex(st, { mut s => s.submit_failures_injected += 1u32 })
+            fail core.EngineError.Backend { msg: "simulated submit_step failure" }
+        }
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let slot = s.next_slot
+            s.busy[slot.to_u64()] = true
+            s.slots[slot.to_u64()] = []
+            for si in 0u64..batch.seq_ids.len() {
+                let sid = batch.seq_ids[si]
+                s.seq_len.insert(sid, batch.context_lens[si])
+                s.seq_state.insert(sid, batch.context_lens[si].to_u64())
+            }
+            s.next_slot = 1u32 - slot
+            slot
+        })
+    }
+    fn collect_step(_h: u64, slot: u32, mut out_tokens: [u32]) fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.busy[slot.to_u64()] = false
+            for k in 0u64..out_tokens.len() { out_tokens[k] = 42u32 }
+        })
+    }
+    fn release_seq(_h: u64, seq_id: u64) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let _ = s.seq_state.remove(seq_id)
+            let _ = s.seq_len.remove(seq_id)
+        })
+    }
+    fn destroy_model(_h: u64) {}
+}
+
 test "C1 v3 regression: cancelling during a failed final prefill submit_step never advances num_computed or commits unexecuted KV" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
-    provide { StatePoolMockRunner(st), NoopNotifier } {
+    let cancel_flag = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move cancel_flag)
+    provide { CancelOnFailSubmitRunner(st, cancel_flag), NoopNotifier } {
         let model = test_qwen4_model(128u32, 16u32, 1024u32, false)?
         defer core.LoadedModel.close(move model)
         let cfg = EngineConfig {
@@ -4184,8 +4268,6 @@ test "C1 v3 regression: cancelling during a failed final prefill submit_step nev
 
         let p512 = make_prompt(20u32, 512u32)
         let units512 = kv.encode_cache_units(p512.view_of(), [], 0xFFFFFFFFu32)
-        let cancel_flag = std.sync.Shared.new_atomic<bool>(false)
-        defer std.sync.Shared.release_atomic(move cancel_flag)
         let ch = std.sync.Channel.new<TokenEvent>(16u64)
         enqueue(EngineRequest.new(p512.clone(), 2u32, core.SamplingParams.greedy(),
             cancel_flag.share(), ch.sink()), mut d.waiting, mut d.next_id)
@@ -4194,12 +4276,13 @@ test "C1 v3 regression: cancelling during a failed final prefill submit_step nev
         let _ = d.step(model, cfg)
         assert d.running.len() == 1u64 && d.running[0].num_computed == 256u32
 
-        // Before Step 2: cancel AND fail submit_step on final prefill chunk [256..512) (where build_batch sets next_slot == 0!).
-        // Step 2 collects chunk 1 cleanly, sees submit_error + cancel on chunk 2, and MUST drop immediately with
-        // commit_cache == false (never advancing num_computed to 512 or committing unexecuted [256..512) KV!).
-        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel_flag, { a => a.store(true, std.sync.Ordering.Release) })
+        // Before Step 2: leave cancel_flag FALSE so `schedule_running` + `build_batch` actually schedule final
+        // prefill chunk [256..512) (assigning `next_slot == 0`), then `submit_step` atomically sets cancel_flag=true
+        // AND fails! Step 2 collects chunk 1 cleanly, hits `is_cancelled` with `submit_error.is_some()` + `next_slot==0`,
+        // and MUST drop immediately with `commit_cache == false` without advancing num_computed to 512!
         std.sync.Shared.with_mutex(st, { mut s => s.fail_submit = true })
         let _ = d.step(model, cfg)
+        assert std.sync.Shared.with_mutex(st, { s => s.submit_failures_injected == 1u32 })
         assert d.idle()
         // Only chunk 1's verified staged anchor (256) may exist; unexecuted [256..512) MUST NOT exist in Radix!
         assert d.cache.radix.peek_matched_tokens(units512.view_of(), true, true) == 256u64
