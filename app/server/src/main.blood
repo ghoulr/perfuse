@@ -3,12 +3,11 @@ namespace server
 priv const HELP: str = r#"Usage: perfuse-server --model DIR [options]
   --model-id NAME            Override the served model name
   --host HOST --port PORT    Bind to localhost, 127.0.0.1 or 0.0.0.0 (default 127.0.0.1:8000)
-  --concurrent N             Max active concurrent requests, N >= 1 (default 1)
+  --concurrent auto|N        Optional concurrency cap (default auto: elastic VRAM/KV-driven)
   --max-queue N              In-flight request limit (default 64)
-  --max-seq-len SIZE         Per-request context limit, K/M suffix (default 4096)
-  --kv-cache-tokens SIZE     Shared active KV pool tokens, K/M suffix (default: max-seq-len, min 8K)
-  --gpu-kv-tokens SIZE       GPU hot KV tokens for Qwen4 INT4 tiered cache, K/M suffix (default auto: full GPU <=256K, else 64K)
-  --host-cache-tokens SIZE   Host pinned L2 prefix cache tokens, 0 disables, K/M suffix (default 4M)
+  --max-seq-len SIZE         Per-request context limit, K/M suffix (default: auto from model/pool, or 4096)
+  --kv-cache-tokens SIZE     Unified KV cache pool size (GPU + Host LRU), K/M suffix (default: max(8K, max-seq-len))
+  --gpu-kv-tokens SIZE       GPU hot KV budget (auto: full GPU <=256K, else 64K), K/M suffix
   --max-batched-tokens SIZE  Scheduler token budget per step, K/M suffix (default 2048)
   --kv-cache-dtype fp16|int4 KV format (default fp16; int4 for Qwen4)
   --no-prefix-caching        Disable cross-request prefix reuse
@@ -41,10 +40,9 @@ priv struct ServerArgs {
     host_any: bool
     port: u16
     asr_model: str
-    max_seq_len: u32
     max_queue: u64
-    num_kv_blocks: u32
-    gpu_kv_blocks: u32
+    kv_pool_req: core.KvPoolRequest
+    explicit_concurrent: Option<u32>
     offload_mib: u32
     image_limit: core.ImageLimit
     engine_cfg: engine.EngineConfig
@@ -76,15 +74,12 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let host_any = false
     let port = 8000u16
     let asr_model = ""
-    let max_seq_len = 4096u32
     let max_queue = 64u64
-    let num_kv_blocks = 0u32
-    let gpu_kv_blocks = 0u32
+    let kv_pool_req = core.KvPoolRequest {}
+    let explicit_concurrent: Option<u32> = .None
     let offload_mib = 0u32
     let image_limit = core.ImageLimit.model_default()
     let defaults = api.GenerationDefaults.standard()
-    let max_concurrent = engine.DEFAULT_CONCURRENT
-    let host_cache_tokens = engine.DEFAULT_HOST_CACHE_TOKENS
     let prefix_caching = true
     let max_batched_tokens = 2048u32
     let use_fp8 = false
@@ -121,31 +116,23 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
                 fail core.EngineError.InvalidConfig { msg: "empty --asr-model" }
             }
         } else if core.take_flag_value(args, mut i, "--max-seq-len")? is .Some(raw) {
-            let v = core.parse_token_count(raw, "--max-seq-len")?
-            if v == 0u64 || v > 0xFFFFFFFFu64 {
+            let v = core.parse_optional_token_count(raw, "--max-seq-len", false)?
+            if v > 0xFFFFFFFFu64 {
                 fail core.EngineError.InvalidConfig { msg: "invalid --max-seq-len: $raw" }
             }
-            max_seq_len = v.to_u32()
+            let _ = core.context_blocks(v.to_u32())?
+            kv_pool_req.max_seq_len = v.to_u32()
         } else if core.take_flag_value(args, mut i, "--max-queue")? is .Some(raw) {
             max_queue = parse_u64_flag(raw, "--max-queue")?
             if max_queue == 0u64 {
                 fail core.EngineError.InvalidConfig { msg: "--max-queue must be positive" }
             }
         } else if core.take_flag_value(args, mut i, "--kv-cache-tokens")? is .Some(raw) {
-            num_kv_blocks = core.parse_kv_blocks_from_tokens(raw, "--kv-cache-tokens", false)?
+            kv_pool_req.kv_cache_tokens = core.parse_optional_token_count(raw, "--kv-cache-tokens", false)?
         } else if core.take_flag_value(args, mut i, "--gpu-kv-tokens")? is .Some(raw) {
-            gpu_kv_blocks = core.parse_kv_blocks_from_tokens(raw, "--gpu-kv-tokens", true)?
+            kv_pool_req.gpu_kv_tokens = core.parse_optional_token_count(raw, "--gpu-kv-tokens", true)?
         } else if core.take_flag_value(args, mut i, "--concurrent")? is .Some(raw) {
-            let v = parse_u64_flag(raw, "--concurrent")?
-            if v == 0u64 || v > 0xFFFFFFFFu64 {
-                fail core.EngineError.InvalidConfig { msg: "invalid --concurrent (must be >= 1): $v" }
-            }
-            max_concurrent = v.to_u32()
-        } else if core.take_flag_value(args, mut i, "--host-cache-tokens")? is .Some(raw) {
-            host_cache_tokens = core.parse_token_count(raw, "--host-cache-tokens")?
-            if !kv.host_cache_tokens_valid(host_cache_tokens, core.KV_BLOCK_SIZE) {
-                fail core.EngineError.InvalidConfig { msg: "--host-cache-tokens=$raw exceeds uint32 page limit for block_size=${core.KV_BLOCK_SIZE}" }
-            }
+            explicit_concurrent = core.parse_concurrent_value(raw)?
         } else if core.take_flag_value(args, mut i, "--max-batched-tokens")? is .Some(raw) {
             let v = core.parse_token_count(raw, "--max-batched-tokens")?
             if v == 0u64 || v > 0xFFFFFFFFu64 {
@@ -154,6 +141,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
             max_batched_tokens = v.to_u32()
         } else if arg == "--no-prefix-caching" {
             prefix_caching = false
+            kv_pool_req.prefix_caching = false
             i += 1u64
         } else if arg == "--mtp" || arg.starts_with("--mtp=") {
             if arg.starts_with("--mtp=") {
@@ -221,24 +209,21 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     if mtp_enabled {
         draft_model = "mtp"
     }
-    let context_blocks = core.context_blocks(max_seq_len)?
-    if num_kv_blocks == 0u32 {
-        num_kv_blocks = std.num.max(512u32, context_blocks)
-    }
     if mtp_enabled && mtp_draft_tokens > 0u32 && mtp_draft_tokens >= max_batched_tokens {
         fail core.EngineError.InvalidConfig { msg: "--mtp $mtp_draft_tokens requires --max-batched-tokens greater than $mtp_draft_tokens" }
     }
     mtp_config.wide_suffix = mtp_enabled && mtp_draft_tokens == 0u32 && max_batched_tokens > core.SUFFIX_DRAFTS
+    let max_concurrent = explicit_concurrent ?? engine.DEFAULT_CONCURRENT
     let engine_cfg = engine.EngineConfig {
         max_concurrent,
-        host_cache_tokens: if prefix_caching { host_cache_tokens } else { 0u64 },
+        host_cache_tokens: 0u64,
         prefix_caching,
         max_num_batched_tokens: max_batched_tokens,
         mtp_draft_steps: if mtp_draft_tokens == 0u32 { engine.MAX_MTP_DRAFTS } else { mtp_draft_tokens },
         dynamic_draft: mtp_draft_tokens == 0u32,
         record_draft_stats: mtp_enabled,
     }
-    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_model, max_seq_len, max_queue, num_kv_blocks, gpu_kv_blocks, engine_cfg, mtp_config, defaults, use_fp8, prefill, draft_model, kv_cache_dtype, offload_mib, image_limit, enable_vision }
+    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_model, max_queue, kv_pool_req, explicit_concurrent, engine_cfg, mtp_config, defaults, use_fp8, prefill, draft_model, kv_cache_dtype, offload_mib, image_limit, enable_vision }
 }
 
 priv fn run_server(
@@ -256,38 +241,43 @@ priv fn run_server(
     asr.Backend,
 } fails { core.EngineError } {
     let loaded = try {
+        let probe = core.inspect_model_meta(cfg.model_dir, cfg.use_fp8, cfg.enable_vision)?
+        probe.kv_cache_dtype = cfg.kv_cache_dtype
+        let plan = probe.resolve_kv_pool_plan(cfg.kv_pool_req)?
+        let engine_cfg = cfg.engine_cfg
+        engine_cfg.host_cache_tokens = plan.host_l2_tokens
+
         let tok_path = std.path.join(cfg.model_dir, "tokenizer.json")
         let t0 = std.perf.now_ns()
         let tok = tokenizer.Tokenizer.from_file(tok_path)?
         let tok_ms = (std.perf.now_ns() - t0) / 1000000u64
 
         let t1 = std.perf.now_ns()
-        let batch_limit = std.num.min(cfg.engine_cfg.max_num_batched_tokens.to_u64(),
-            cfg.max_seq_len.to_u64() * cfg.engine_cfg.max_concurrent.to_u64()).to_u32()
+        let active_kv_tokens = plan.active_kv_blocks.to_u64() * core.KV_BLOCK_SIZE.to_u64()
+        let batch_limit = std.num.min(engine_cfg.max_num_batched_tokens.to_u64(), active_kv_tokens).to_u32()
         let model = core.LoadedModel.from_dir(
-            cfg.model_dir, cfg.max_seq_len, cfg.num_kv_blocks, core.KV_BLOCK_SIZE, cfg.use_fp8,
+            cfg.model_dir, plan.max_seq_len, plan.active_kv_blocks, core.KV_BLOCK_SIZE, cfg.use_fp8,
             cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, cfg.enable_vision, cfg.mtp_config, batch_limit, cfg.prefill,
-            cfg.gpu_kv_blocks,
+            plan.gpu_kv_blocks_arg,
         )?
         errdefer core.LoadedModel.close(move model)
         // Validate and initialize unified L1/L2 state pool upfront (fast-fail on invalid config or CUDA error).
-        let _ = engine.configure_model_state_pool(model, cfg.engine_cfg)?
+        let _ = engine.configure_model_state_pool(model, engine_cfg)?
         let model_ms = (std.perf.now_ns() - t1) / 1000000u64
 
-        let kv_tokens = cfg.num_kv_blocks.to_u64() * core.KV_BLOCK_SIZE.to_u64()
-        let gpu_kv_tokens = model.effective_gpu_kv_blocks().to_u64() * core.KV_BLOCK_SIZE.to_u64()
+        let concurrent_label = if cfg.explicit_concurrent is .Some(n) { "$n" } else { "auto" }
         let mtp_label = if !model.mtp_rounds { "off" }
-            else if cfg.engine_cfg.dynamic_draft { "auto" }
-            else { "${cfg.engine_cfg.mtp_draft_steps}" }
-        std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, concurrent=${cfg.engine_cfg.max_concurrent}, kv=${cfg.kv_cache_dtype}, kv_tokens=$kv_tokens, gpu_kv_tokens=$gpu_kv_tokens, tiered_kv=${model.is_tiered_kv()}, host_cache_tokens=${cfg.engine_cfg.host_cache_tokens}, mtp=$mtp_label, vision=${model.supports_images()}, fp8=${cfg.use_fp8}, prefill=${cfg.prefill}, offload_mib=${cfg.offload_mib})")
-        (move model, tok)
+            else if engine_cfg.dynamic_draft { "auto" }
+            else { "${engine_cfg.mtp_draft_steps}" }
+        std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, concurrent=$concurrent_label, kv=${cfg.kv_cache_dtype}, kv_cache_tokens=${plan.total_kv_tokens}, gpu_kv_tokens=${plan.gpu_kv_tokens}, active_kv_tokens=$active_kv_tokens, host_l2_tokens=${plan.host_l2_tokens}, tiered_kv=${model.is_tiered_kv()}, mtp=$mtp_label, vision=${model.supports_images()}, fp8=${cfg.use_fp8}, prefill=${cfg.prefill}, offload_mib=${cfg.offload_mib})")
+        (move model, tok, engine_cfg)
     } catch {
         e => {
             std.sys.Signals.close(move signals) ?? ()
             fail e
         }
     }
-    let (model, tok) = move loaded
+    let (model, tok, engine_cfg) = move loaded
     let model_id = if !cfg.model_id.is_empty() { cfg.model_id.clone() }
         else { model.meta.capabilities().default_model_id }
     api.serve_on_signals(move model, tok, move signals, api.ServerOptions {
@@ -299,7 +289,7 @@ priv fn run_server(
         model_id,
         max_queue: cfg.max_queue,
         drain_ms: 5000u64,
-        engine_cfg: cfg.engine_cfg,
+        engine_cfg,
         defaults: cfg.defaults,
     })?
 }

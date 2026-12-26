@@ -669,6 +669,9 @@ priv fn load_config_json(
             cur.f64_or("rope_theta", default_theta)?.to_f32()
         }
         let tie_emb = cur.bool_or("tie_word_embeddings", false)?
+        let raw_max_pos = cur.u64_or("max_position_embeddings", 0u64)?
+        let max_cap = MAX_KV_BLOCKS.to_u64() * KV_BLOCK_SIZE.to_u64()
+        let max_position_embeddings = if raw_max_pos > max_cap { max_cap.to_u32() } else { raw_max_pos.to_u32() }
         let eos_id = cur.u64_or("eos_token_id", 151645u64)?.to_u32()
         let eos_token_ids: Vec<u32> = [eos_id]
         let bos_token_id = cur.u64_or("bos_token_id", 151643u64)?.to_u32()
@@ -716,12 +719,30 @@ priv fn load_config_json(
             use_fp8: if use_fp8 { 1u8 } else { 0u8 },
             _pad: 0u8,
         }
-        ModelMeta { config: cfg, vision, qwen4, quantization_config, eos_token_ids, bos_token_id }
+        ModelMeta {
+            config: cfg,
+            vision,
+            qwen4,
+            max_position_embeddings,
+            quantization_config,
+            eos_token_ids,
+            bos_token_id,
+        }
     } catch {
         std.Malformed { .. } => fail EngineError.InvalidConfig { msg: "invalid quantization_config" }
         std.json.Bad { .. } => fail EngineError.InvalidConfig { msg: "malformed config.json: $path" }
         _ => ?
     }
+}
+
+/// Reads `config.json` from `model_dir` to inspect architecture and `max_position_embeddings`
+/// before initializing the backend or allocating KV pools.
+pub fn inspect_model_meta(
+    model_dir: str,
+    use_fp8: bool = false,
+    enable_vision: bool = false,
+) -> ModelMeta needs { std.sys.Fs } fails { EngineError } {
+    load_config_json(std.path.join(model_dir, "config.json"), 1u32, use_fp8, enable_vision)?
 }
 
 /// Appends any additional `eos_token_id` entries from `generation_config.json` (int or array).
