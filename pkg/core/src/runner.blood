@@ -401,7 +401,7 @@ pub fn LoadedModel.from_dir(
     let mtp_rounds = false
     if draft_model == "mtp" {
         if meta.qwen4.is_none() {
-            fail EngineError.InvalidConfig { msg: "--draft-model mtp requires a Qwen4 model" }
+            fail EngineError.InvalidConfig { msg: "--mtp requires a Qwen4 model" }
         }
         ModelRunner.configure_qwen4_mtp_rounds(handle, mtp_config)?
         mtp_rounds = true
@@ -745,7 +745,7 @@ pub fn LoadedModel.generate_stream(
     images: Vec<Image> = [],
 ) -> FinishReason needs { ModelRunner } fails { EngineError } {
     if m.mtp_rounds {
-        fail EngineError.InvalidConfig { msg: "--draft-model mtp is only supported by perfuse-server" }
+        fail EngineError.InvalidConfig { msg: "--mtp is only supported by perfuse-server" }
     }
     m.validate_prompt(prompt_ids)?
     let bs = m.block_size.to_u64()

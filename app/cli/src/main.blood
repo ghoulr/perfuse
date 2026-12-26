@@ -1,10 +1,9 @@
 namespace cli
 
 priv const HELP: str = r#"Usage: perfuse-cli --model DIR (--prompt TEXT | --ids N,N,... | --encode TEXT) [options]
-  --backend cuda             Use the native CUDA backend (default)
   --raw                      Skip the chat template
   --think                    Enable thinking in the chat template
-  --image JPEG               Attach a JPEG to a chat prompt (repeatable)
+  --image FILE               Attach a JPEG/PNG/WebP image to a chat prompt (repeatable)
   --vision                   Load the vision encoder
   --max-tokens N             Generation limit (default 128)
   --temperature F            Sampling temperature in 0..2 (default 0, greedy)
@@ -14,15 +13,15 @@ priv const HELP: str = r#"Usage: perfuse-cli --model DIR (--prompt TEXT | --ids 
   --presence-penalty F       Presence penalty in [-2, 2] (default 0.0)
   --frequency-penalty F      Frequency penalty in [-2, 2] (default 0.0)
   --repetition-penalty F     Repetition penalty > 0 (default 1.0)
-  --max-seq-len N            Context limit (default 2048)
+  --max-seq-len SIZE         Context limit, K/M suffix (default 2048)
   --kv-cache-dtype fp16|int4 KV format (default fp16; int4 for Qwen4)
-  --gpu-kv-blocks N          GPU hot KV blocks for Qwen4 INT4 tiered cache (0=auto: full GPU when <=16384 blocks, else 4096 GPU hot blocks; set equal to num_kv_blocks to force full GPU)
+  --gpu-kv-tokens SIZE       GPU hot KV tokens for Qwen4 INT4 tiered cache, K/M suffix (default auto: full GPU <=256K, else 64K)
   --image-max-pixels N       Per-image encoder pixel cap (default 0 uses the model limit)
   --offload-mib N            Qwen4 target VRAM savings in MiB (default 0)
   --fp8                      Enable online FP8 on supported dense models
   --int8-prefill             Use approximate INT8 projections and FP16 residuals in Qwen4 EXL3 prefill
-  --draft-model ngram|DIR    N-gram or EAGLE3 directory
-Use perfuse-server --draft-model mtp for Qwen4 speculative decoding.
+  --draft-model ngram|DIR    Non-MTP draft model (n-gram or EAGLE3 directory)
+Use perfuse-server --mtp for Qwen4 MTP speculative decoding.
 "#
 
 priv enum InputMode {
@@ -95,80 +94,58 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { core.EngineError } {
     let i = 0u64
     while i < args.len() {
         let arg = args[i]
-        if arg == "--model" && i + 1u64 < args.len() {
-            model_dir = args[i + 1u64].clone()
-            i = i + 2u64
-        } else if arg == "--image" && i + 1u64 < args.len() {
-            image_paths.push(args[i + 1u64].clone())
-            i += 2u64
-        } else if arg == "--prompt" && i + 1u64 < args.len() {
-            prompt_text = args[i + 1u64].clone()
+        if core.take_flag_value(args, mut i, "--model")? is .Some(v) {
+            model_dir = v.clone()
+        } else if core.take_flag_value(args, mut i, "--image")? is .Some(v) {
+            image_paths.push(v.clone())
+        } else if core.take_flag_value(args, mut i, "--prompt")? is .Some(v) {
+            prompt_text = v.clone()
             has_prompt = true
-            i = i + 2u64
-        } else if arg == "--ids" && i + 1u64 < args.len() {
-            ids_csv = args[i + 1u64].clone()
+        } else if core.take_flag_value(args, mut i, "--ids")? is .Some(v) {
+            ids_csv = v.clone()
             has_ids = true
-            i = i + 2u64
-        } else if arg == "--encode" && i + 1u64 < args.len() {
-            encode_text = args[i + 1u64].clone()
+        } else if core.take_flag_value(args, mut i, "--encode")? is .Some(v) {
+            encode_text = v.clone()
             has_encode = true
-            i = i + 2u64
         } else if core.SamplingParams.is_flag(arg) && i + 1u64 < args.len() {
             sampling.set_flag(arg, args[i + 1u64])?
             i += 2u64
-        } else if arg == "--max-tokens" && i + 1u64 < args.len() {
-            max_new_tokens = core.parse_u32_flag(args[i + 1u64], "--max-tokens")?
-            i = i + 2u64
-        } else if arg == "--max-seq-len" && i + 1u64 < args.len() {
-            max_seq_len = core.parse_u32_flag(args[i + 1u64], "--max-seq-len")?
-            i = i + 2u64
+        } else if core.take_flag_value(args, mut i, "--max-tokens")? is .Some(raw) {
+            max_new_tokens = core.parse_u32_flag(raw, "--max-tokens")?
+        } else if core.take_flag_value(args, mut i, "--max-seq-len")? is .Some(raw) {
+            let v = core.parse_token_count(raw, "--max-seq-len")?
+            if v == 0u64 || v > 0xFFFFFFFFu64 {
+                fail core.EngineError.InvalidConfig { msg: "invalid --max-seq-len: $raw" }
+            }
+            max_seq_len = v.to_u32()
         } else if arg == "--raw" {
             raw = true
             i = i + 1u64
         } else if arg == "--think" {
             enable_thinking = true
             i = i + 1u64
-        } else if arg == "--backend" && i + 1u64 < args.len() {
-            if args[i + 1u64] != "cuda" {
-                fail core.EngineError.InvalidConfig { msg: "only the CUDA backend is supported" }
-            }
-            i += 2u64
-        } else if arg == "--draft-model" && i + 1u64 < args.len() {
-            draft_model = args[i + 1u64].clone()
+        } else if core.take_flag_value(args, mut i, "--draft-model")? is .Some(v) {
+            draft_model = v.clone()
             if draft_model.is_empty() {
                 fail core.EngineError.InvalidConfig { msg: "empty --draft-model" }
             }
             if draft_model == "mtp" {
-                fail core.EngineError.InvalidConfig { msg: "--draft-model mtp is only supported by perfuse-server" }
+                fail core.EngineError.InvalidConfig { msg: "--mtp is only supported by perfuse-server" }
             }
-            i += 2u64
-        } else if arg == "--image-max-pixels" {
-            if i + 1u64 >= args.len() {
-                fail core.EngineError.InvalidConfig { msg: "missing value for --image-max-pixels" }
-            }
-            image_limit = core.ImageLimit.from_pixels(core.parse_u32_flag(args[i + 1u64], arg)?.to_u64())?
-            i += 2u64
-        } else if arg == "--offload-mib" {
-            if i + 1u64 >= args.len() {
-                fail core.EngineError.InvalidConfig { msg: "missing value for --offload-mib" }
-            }
-            offload_mib = core.parse_u32_flag(args[i + 1u64], "--offload-mib")?
-            i += 2u64
+        } else if core.take_flag_value(args, mut i, "--image-max-pixels")? is .Some(raw) {
+            image_limit = core.ImageLimit.from_pixels(core.parse_u32_flag(raw, "--image-max-pixels")?.to_u64())?
+        } else if core.take_flag_value(args, mut i, "--offload-mib")? is .Some(raw) {
+            offload_mib = core.parse_u32_flag(raw, "--offload-mib")?
         } else if arg == "--int8-prefill" {
             prefill = .Int8
             i += 1u64
         } else if arg == "--fp8" {
             use_fp8 = true
             i = i + 1u64
-        } else if arg == "--kv-cache-dtype" && i + 1u64 < args.len() {
-            kv_cache_dtype = core.KvCacheDType.parse(args[i + 1u64])?
-            i = i + 2u64
-        } else if arg == "--gpu-kv-blocks" {
-            if i + 1u64 >= args.len() {
-                fail core.EngineError.InvalidConfig { msg: "missing value for --gpu-kv-blocks" }
-            }
-            gpu_kv_blocks = core.parse_u32_flag(args[i + 1u64], "--gpu-kv-blocks")?
-            i += 2u64
+        } else if core.take_flag_value(args, mut i, "--kv-cache-dtype")? is .Some(v) {
+            kv_cache_dtype = core.KvCacheDType.parse(v)?
+        } else if core.take_flag_value(args, mut i, "--gpu-kv-tokens")? is .Some(raw) {
+            gpu_kv_blocks = core.parse_kv_blocks_from_tokens(raw, "--gpu-kv-tokens", true)?
         } else if arg == "--vision" {
             enable_vision = true
             i += 1u64

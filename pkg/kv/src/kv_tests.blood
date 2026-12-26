@@ -139,28 +139,13 @@ priv fn text_units(ids: [u32]) -> Vec<CacheUnit> {
     encode_cache_units(ids, [], 0xFFFFFFFFu32)
 }
 
-test "parse_host_cache_tokens parses zero, integers, K/M suffixes, and rejects invalid values" {
-    assert parse_host_cache_tokens("0")? == 0u64
-    assert parse_host_cache_tokens("65536")? == 65536u64
-    assert parse_host_cache_tokens("256K")? == 262144u64
-    assert parse_host_cache_tokens("16k")? == 16384u64
-    assert parse_host_cache_tokens("4M")? == 4194304u64
-    assert parse_host_cache_tokens("2m")? == 2097152u64
-    assert parse_host_cache_tokens("  1M  ")? == 1048576u64
-
+test "host_cache_pages_for_tokens computes overflow-safe ceiling page counts" {
     assert host_cache_pages_for_tokens(0u64, 16u32) == 0u32
     assert host_cache_pages_for_tokens(1u64, 16u32) == 1u32
     assert host_cache_pages_for_tokens(4194304u64, 16u32) == 262144u32
     // Overflow-safe ceiling division at u64::MAX boundary.
     assert host_cache_pages_for_tokens(0xFFFFFFFFFFFFFFFFu64, 16u32) == 0xFFFFFFFFu32
     assert host_cache_pages_for_tokens(0xFFFFFFFFFFFFFFFFu64, 1u32) == 0xFFFFFFFFu32
-
-    assert (try parse_host_cache_tokens("")).is_err()
-    assert (try parse_host_cache_tokens("M")).is_err()
-    assert (try parse_host_cache_tokens("-4M")).is_err()
-    assert (try parse_host_cache_tokens("4G")).is_err()
-    assert (try parse_host_cache_tokens("12x3")).is_err()
-    assert (try parse_host_cache_tokens("99999999999999999999M")).is_err()
 }
 
 test "multimodal Token-is-Token prevents same-grid image_pad collisions and plans prefix skip" {

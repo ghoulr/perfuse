@@ -13,6 +13,103 @@ pub fn parse_u32_flag(val: str, flag: str) -> u32 fails { EngineError } {
     v.to_u32()
 }
 
+/// Parses a token-count CLI value: decimal integer or binary `K`/`M` suffix (e.g. `256K`, `1M`).
+pub fn parse_token_count(val: str, flag: str) -> u64 fails { EngineError } {
+    let s = val.trim()
+    if s.is_empty() {
+        fail EngineError.InvalidConfig { msg: "invalid $flag (use integer or K/M suffix): $val" }
+    }
+    let n = s.len()
+    let last = s.byte(n - 1u64)
+    let mult = 1u64
+    let digits = s
+    if last == 107u8 || last == 75u8 {
+        mult = 1024u64
+        digits = s[0u64..(n - 1u64)]
+    } else if last == 109u8 || last == 77u8 {
+        mult = 1048576u64
+        digits = s[0u64..(n - 1u64)]
+    }
+    if digits.is_empty() {
+        fail EngineError.InvalidConfig { msg: "invalid $flag (use integer or K/M suffix): $val" }
+    }
+    for i in 0u64..digits.len() {
+        let ch = digits.byte(i)
+        if ch < 48u8 || ch > 57u8 {
+            fail EngineError.InvalidConfig { msg: "invalid $flag (use integer or K/M suffix): $val" }
+        }
+    }
+    let base = try {
+        std.num.parse_u64(digits)?
+    } catch {
+        std.Malformed { .. } => fail EngineError.InvalidConfig { msg: "invalid $flag: $val" }
+        std.Overflow { .. } => fail EngineError.InvalidConfig { msg: "overflow $flag: $val" }
+    }
+    if base > 0xFFFFFFFFFFFFFFFFu64 / mult {
+        fail EngineError.InvalidConfig { msg: "overflow $flag: $val" }
+    }
+    base * mult
+}
+
+/// Parses a token-count CLI flag into KV blocks (rounded up to `KV_BLOCK_SIZE`).
+/// When `allow_zero` is true, `0` and `auto` both resolve to `0` (automatic).
+pub fn parse_kv_blocks_from_tokens(val: str, flag: str, allow_zero: bool) -> u32 fails { EngineError } {
+    if allow_zero && val.trim() == "auto" {
+        return 0u32
+    }
+    let tokens = parse_token_count(val, flag)?
+    if tokens == 0u64 {
+        if allow_zero {
+            return 0u32
+        }
+        fail EngineError.InvalidConfig { msg: "$flag must be positive" }
+    }
+    let bs = KV_BLOCK_SIZE.to_u64()
+    let blocks = (tokens - 1u64) / bs + 1u64
+    if blocks > MAX_KV_BLOCKS.to_u64() {
+        fail EngineError.InvalidConfig { msg: "$flag exceeds maximum KV capacity: $val" }
+    }
+    blocks.to_u32()
+}
+
+/// Parses `--mtp` value (`auto`, `0`/`off`/`none`, or `1..MAX_MTP_DRAFTS`) into `(enabled, fixed_drafts)`.
+pub fn parse_mtp_value(val: str) -> (bool, u32) fails { EngineError } {
+    let s = val.trim()
+    if s == "auto" {
+        return (true, 0u32)
+    }
+    if s == "0" || s == "off" || s == "none" {
+        return (false, 0u32)
+    }
+    let n = parse_u32_flag(s, "--mtp")?
+    if n == 0u32 || n > MAX_MTP_DRAFTS {
+        fail EngineError.InvalidConfig { msg: "--mtp must be auto, 0, or 1..$MAX_MTP_DRAFTS (got $val)" }
+    }
+    (true, n)
+}
+
+/// Extracts the value for `--flag VAL` or `--flag=VAL`.
+/// In separated `--flag VAL` form, rejects a missing value or a subsequent `--...` flag so
+/// missing option values fail fast instead of silently swallowing the next switch.
+pub fn take_flag_value(args: Vec<str>, mut i: u64, flag: str) -> Option<str> fails { EngineError } {
+    let arg = args[i]
+    let eq_prefix = "${flag}="
+    if arg == flag {
+        if i + 1u64 >= args.len() || args[i + 1u64].starts_with("--") {
+            fail EngineError.InvalidConfig { msg: "missing value for $flag" }
+        }
+        let v = args[i + 1u64].clone()
+        i += 2u64
+        return .Some(v)
+    }
+    if arg.starts_with(eq_prefix) {
+        let v = arg[eq_prefix.len()..arg.len()].clone()
+        i += 1u64
+        return .Some(v)
+    }
+    .None
+}
+
 pub fn SamplingParams.is_flag(flag: str) -> bool {
     flag == "--temperature"
         || flag == "--top-p"

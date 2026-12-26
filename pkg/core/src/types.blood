@@ -210,16 +210,20 @@ pub fn ModelMeta.validate_kv_cache_dtype(m: ModelMeta) fails { EngineError } {
 pub fn ModelMeta.resolve_gpu_kv_blocks(m: ModelMeta, num_kv_blocks: u32) -> u32 fails { EngineError } {
     if m.gpu_kv_blocks > 0u32 {
         if m.qwen4.is_none() || m.kv_cache_dtype != .Int4 {
-            fail EngineError.InvalidConfig { msg: "--gpu-kv-blocks requires Qwen4 with --kv-cache-dtype int4" }
+            fail EngineError.InvalidConfig { msg: "--gpu-kv-tokens requires Qwen4 with --kv-cache-dtype int4" }
         }
         if m.gpu_kv_blocks < TIERED_KV_MIN_GPU_BLOCKS {
+            let min_tok = TIERED_KV_MIN_GPU_BLOCKS.to_u64() * KV_BLOCK_SIZE.to_u64()
+            let got_tok = m.gpu_kv_blocks.to_u64() * KV_BLOCK_SIZE.to_u64()
             fail EngineError.InvalidConfig {
-                msg: "--gpu-kv-blocks must be at least $TIERED_KV_MIN_GPU_BLOCKS (got ${m.gpu_kv_blocks})"
+                msg: "--gpu-kv-tokens must be at least $min_tok tokens (got $got_tok)"
             }
         }
         if m.gpu_kv_blocks > num_kv_blocks {
+            let got_tok = m.gpu_kv_blocks.to_u64() * KV_BLOCK_SIZE.to_u64()
+            let cap_tok = num_kv_blocks.to_u64() * KV_BLOCK_SIZE.to_u64()
             fail EngineError.InvalidConfig {
-                msg: "--gpu-kv-blocks (${m.gpu_kv_blocks}) exceeds num_kv_blocks ($num_kv_blocks)"
+                msg: "--gpu-kv-tokens ($got_tok) exceeds active KV pool ($cap_tok)"
             }
         }
         if m.gpu_kv_blocks < num_kv_blocks {

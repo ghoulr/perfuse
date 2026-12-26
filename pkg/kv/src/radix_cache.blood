@@ -94,45 +94,6 @@ pub fn encode_cache_units(
     out
 }
 
-/// Parses `--host-cache-tokens` values: `0`, decimal integer, or `K`/`M` binary suffix
-/// (e.g. `4M` = 4 * 1024 * 1024 tokens).
-pub fn parse_host_cache_tokens(raw: str) -> u64 fails { std.Malformed } {
-    let s = raw.trim()
-    if s.is_empty() {
-        fail std.Malformed { at: 0u64 }
-    }
-    let n = s.len()
-    let last = s.byte(n - 1u64)
-    let mult = 1u64
-    let digits = s
-    if last == 107u8 || last == 75u8 {
-        mult = 1024u64
-        digits = s[0u64..(n - 1u64)]
-    } else if last == 109u8 || last == 77u8 {
-        mult = 1048576u64
-        digits = s[0u64..(n - 1u64)]
-    }
-    if digits.is_empty() {
-        fail std.Malformed { at: 0u64 }
-    }
-    for i in 0u64..digits.len() {
-        let ch = digits.byte(i)
-        if ch < 48u8 || ch > 57u8 {
-            fail std.Malformed { at: i }
-        }
-    }
-    let base = try {
-        std.num.parse_u64(digits)?
-    } catch {
-        std.Overflow { .. } => fail std.Malformed { at: 0u64 }
-        std.Malformed { at } => fail std.Malformed { at }
-    }
-    if base > 0xFFFFFFFFFFFFFFFFu64 / mult {
-        fail std.Malformed { at: 0u64 }
-    }
-    base * mult
-}
-
 /// Returns true iff `tokens` fits within the uint32 host KV page index limit for `block_size`.
 pub fn host_cache_tokens_valid(tokens: u64, block_size: u32) -> bool {
     if tokens == 0u64 { return true }

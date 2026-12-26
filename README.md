@@ -2,7 +2,7 @@
 
 Perfuse 是面向单卡本地推理的 OpenAI 兼容服务。Blood 负责请求、分词、调度和资源所有权，原生 CUDA 后端执行模型、采样和 KV 缓存操作。
 
-目前在 RTX 4090 上验证了 Qwen4-35B-A3B EXL3、Qwen3-VL-4B BF16 和 EXL3 的文本与图像（JPEG / 渐进式 JPEG / PNG / WebP）输入。35B 支持量化 Engram、通用 MTP 投机解码（`B >= 1`、`T >= 0` 无损拒绝采样、并发批量子集 `draft_head` 与 Batch CUDA Graph、带图后纯文本解码）、`B = 1..16` 并发纯解码分桶 CUDA Graph 与混批预填快路径、单序列 **1M 上下文 GPU 自主两级分层 INT4 KV（`--gpu-kv-blocks`）**、全 GPU 常驻采样惩罚、以及基于统一 Radix Tree 与 GPU L1 / Host Pinned L2（`--host-cache-tokens`）的多会话与多模态前缀缓存（可用 `--no-prefix-caching` 关闭）。服务还可同时加载 Cohere Transcribe 2.0 Q5_K 做语音转写。
+目前在 RTX 4090 上验证了 Qwen4-35B-A3B EXL3、Qwen3-VL-4B BF16 和 EXL3 的文本与图像（JPEG / 渐进式 JPEG / PNG / WebP）输入。35B 支持量化 Engram、通用 MTP 投机解码（`--mtp`，`B >= 1`、`T >= 0` 无损拒绝采样、并发批量子集 `draft_head` 与 Batch CUDA Graph、带图后纯文本解码）、`B = 1..16` 并发纯解码分桶 CUDA Graph 与混批预填快路径、单序列 **1M 上下文 GPU 自主两级分层 INT4 KV（`--gpu-kv-tokens`）**、全 GPU 常驻采样惩罚、以及基于统一 Radix Tree 与 GPU L1 / Host Pinned L2（`--host-cache-tokens`）的多会话与多模态前缀缓存（可用 `--no-prefix-caching` 关闭）。服务还可同时加载 Cohere Transcribe 2.0 Q5_K 做语音转写。
 
 ## 构建
 
@@ -37,9 +37,8 @@ build/perfuse-server --model "$MODEL" --port 8000
 
 ```sh
 build/perfuse-server --model "$MODEL" --concurrent=1 --port 8000 \
-  --asr-model "$ASR_MODEL" --vision --draft-model mtp --temperature 0 \
-  --kv-cache-dtype int4 --max-seq-len 32768 --max-batched-tokens 2048 \
-  --offload-mib 0 --record-draft-stats
+  --asr-model "$ASR_MODEL" --vision --mtp --temperature 0 \
+  --kv-cache-dtype int4 --max-seq-len 32K --offload-mib 0
 ```
 
 **性能基准只用 3.0 bpw，固定零卸载**。指定 `--offload-mib 0` 时，输入词嵌入、视觉投影和全部 MoE 专家驻留 GPU。两套权重的量化 Engram（约 9.84 GiB）均独立映射到主机内存，按 token 读取。参见[与 Seppia 的单模型对照](benchmarks/README.md#30-bpw-零卸载与-seppia-084)和[回答质量抽样](benchmarks/README.md#35b-回答质量抽样)。
@@ -56,33 +55,21 @@ build/perfuse-server --model "$MODEL" --concurrent=1 --port 8000 \
 
 ### 并发控制与投机解码
 
-服务采用单一统一连续批处理调度器，通过 `--concurrent=N`（同时兼容 `--concurrent N`，默认 `1`，`N >= 1`）控制同时活跃的请求上限，通过 `--max-queue` 限制在途请求总数（默认 `64`，超过上限返回 HTTP 429）。纯解码批次在 `B = 1..16`（覆盖 dense 与 QSA sparse）均自动命中分桶 CUDA Graph，混合预填与解码批次同样复用 QSA Tensor Core 评分与可选 INT8 预填快路径；开启 `--draft-model mtp` 时，`B == 1` 自动走单序列极速 Graph，`B ∈ [2, 8]` 自动对齐同批安全草稿宽度并命中按序列无损子集 `draft_head`、单次 Slab 上传与 Batch 投机 CUDA Graph。
+服务采用单一统一连续批处理调度器，通过 `--concurrent=N`（同时兼容 `--concurrent N`，默认 `1`，`N >= 1`）控制同时活跃的请求上限，通过 `--max-queue` 限制在途请求总数（默认 `64`，超过上限返回 HTTP 429）。纯解码批次在 `B = 1..16`（覆盖 dense 与 QSA sparse）均自动命中分桶 CUDA Graph，混合预填与解码批次同样复用 QSA Tensor Core 评分与可选 INT8 预填快路径；开启 `--mtp` 时，`B == 1` 自动走单序列极速 Graph，`B ∈ [2, 8]` 自动对齐同批安全草稿宽度并命中按序列无损子集 `draft_head`、单次 Slab 上传与 Batch 投机 CUDA Graph。
 
-使用 35B 模型自带的 MTP 层时，可在任意 `--concurrent=N` 下启用 `--draft-model mtp`，同时支持贪心（`temperature: 0`）与 `temperature > 0` 的 GPU 无损拒绝采样，以及带图请求预填完成后的纯文本解码投机：
+使用 35B 模型自带的 MTP 层时，可在任意 `--concurrent=N` 下用 `--mtp [N|auto]` 一键启用（支持贪心 `temperature: 0` 与 `temperature > 0` 的 GPU 无损拒绝采样，以及带图请求预填完成后的纯文本解码投机；`GET /health` 自动报告 `mtp_stats` 验证统计）：
 
 ```sh
-build/perfuse-server --model "$MODEL" --concurrent=1 --draft-model mtp --port 8000
+# 自适应动态 MTP（推荐：1-7 草稿，单路支持最多 31 个历史候选，多路自动对齐 Batch CUDA Graph）
+build/perfuse-server --model "$MODEL" --concurrent=1 --mtp --port 8000
+
+# 固定每轮 3 个草稿（如追求 2 路并发极致稳态吞吐）
+build/perfuse-server --model "$MODEL" --concurrent=2 --mtp 3 --port 8000
 ```
 
-每条解码序列从每轮 3 个候选 token 开始，根据每轮接受的候选数做指数平滑，在 2～4 个之间调整。平滑后的估计达到 2.5 个，或连续两轮各有至少 3 个候选且全部通过时，可扩展到 7 个。剩余预算还会限制候选数。CUDA 12.8 及以上版本先在最近 32K 个 token 中查找与当前末尾完全相同的 24 个 token，命中时尝试沿用其后文，否则由 MTP 层提议。两种提案都由主模型逐个核对，服务只发送已确认的结果。
-
-在 3.0 bpw 零卸载配置下，省略 `--num-draft-tokens` 且当前批次为单路（`B == 1`）时，GPU 会在每轮结束后检查下一轮能否继续复用历史。若找到匹配，下一轮可以一次验证 **31 个历史候选**，另有 1 个主模型输出。要求 CUDA 12.8+、支持相应张量核心内核的 GPU、`--ngram-size` 至少为 24，且批次、生成长度、上下文和 KV 都能容纳 32 个 token。启动日志中 `wide_suffix=auto` 表示由后端按这些条件选择。指定 `--num-draft-tokens` 即可关闭此扩展，即使同时指定 `--dynamic-draft` 也会遵守给出的上限。
-
-携带结构化输出约束（`response_format` / 强制 `tool_choice`）或预算不足时自动走普通解码（保持 1-step CPU/GPU overlap）。省略 `--draft-model mtp` 即关闭投机解码，CLI 不接受该选项。
-
-要固定每轮草稿数，在 `--draft-model mtp` 后加 `--num-draft-tokens 4`。可选 1～7，另有 1 个主模型输出，所以固定 4 个草稿时 `--max-batched-tokens` 至少为 5。加上 `--dynamic-draft` 则把指定数量作为动态上限。两种设置都会根据剩余生成长度、上下文和可用 KV 页缩短最后几轮。
-
-加上 `--record-draft-stats` 后，`GET /health` 增加 `mtp_stats`，从本次启动开始累计验证轮数 `rounds`、实际提议数 `drafted_tokens`、主模型接受数 `accepted_tokens` 和最大单轮草稿数 `max_drafts_seen`。计数涵盖 MTP 和历史匹配的候选，不含主模型额外输出的 token。验收率为接受数除以提议数。遇到结束符或客户端断开时，已完成的验证仍计入统计。
-
-以下参数只控制 `--draft-model mtp` 如何选候选。调整时可同时观察验收率和端到端耗时。
-
-| 参数 | 默认行为 | 可用范围 |
-| --- | --- | --- |
-| `--ngram-size` | CUDA 12.8+ 匹配 24 个 token，旧版本跳过查找 | 1～128，设为 0 关闭历史匹配。不会关闭模型本身的 Engram |
-| `--ngram-window` | 在距离当前末尾最多 32,768 个 token 内查找匹配的末尾位置 | 正整数，最大 2,147,483,647。关闭匹配时省略 |
-| `--mtp-vocab-blocks` | 兼容的 6-bit mul1 输出层每轮选 192 个词表块，每块 128 个 token。首轮优先选择提示词用到的块，之后结合主模型验收分数更新 | 这两份 35B 权重可选 1～1,939，设为 0 始终使用完整词表 |
-
-主模型始终对完整词表做精确验收（`T = 0` 贪心或 `T > 0` 无损拒绝/残差重采样）。若要单测 MTP 层本身，可指定 `--ngram-size 0 --mtp-vocab-blocks 0`。显式开启历史匹配需要用 CUDA Toolkit 12.8 或更新版本构建。
+- `--mtp` / `--mtp auto`：自适应动态 MTP。每条序列从 3 个候选起步，根据接受率平滑在 2～7 之间调整（多路 `B ∈ [2, 8]` 自动对齐至批内最小安全宽度以命中 Batch CUDA Graph）；CUDA 12.8+ 在最近 32K 个 token 内自动做 24-token 历史匹配，3.0 bpw 单路零卸载下支持单轮验证最多 **31 个历史候选**；兼容的 6-bit 输出头自动使用 192 块（24,576 token）紧凑草稿子集并由主模型全词表无损验收。
+- `--mtp N`（`1`～`7`）：固定每轮草稿数为 `N`（需满足 `--max-batched-tokens > N`）。
+- 省略 `--mtp` 或传入 `--mtp 0` 即关闭 MTP 投机解码；携带结构化输出约束（`response_format` / 强制 `tool_choice`）或预算不足时自动走普通解码。CLI 不接受 `--mtp`。
 
 ### 生成参数
 
@@ -123,9 +110,9 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"法国的首都是哪里？"}],"temperature":0,"max_tokens":32,"stream":true,"chat_template_kwargs":{"enable_thinking":false}}'
 ```
 
-`--max-seq-len` 控制单条序列的上下文上限，服务端默认 4096 个 token，CLI 默认 2048 个 token。服务端默认给共享 KV 池分配至少 512 个块，每块 16 个 token。上下文超过 8192 时，池会自动扩大到能容纳一条完整序列，向上取整到整块。设置 32K 上下文会分配 2048 块，256K 会分配 16,384 块。请为增加的 KV 池预留显存。
+`--max-seq-len` 控制单条序列的上下文上限（支持 `K`/`M` 后缀，如 `32K`、`256K`、`1M`），服务端默认 `4096`，CLI 默认 `2048`。服务端默认将共享活跃 KV 池自动设为容纳一条完整序列（至少 `8K` tokens）。
 
-可以显式设置 `--num-kv-blocks` 调整共享池。若小于一条完整序列所需的块数，实际单请求上限为块数乘 16。若要多条长请求同时推进，可以增大共享池。启动日志会显示块数和实际的单请求上限。
+需要多条长请求并发推进时，可显式设置 `--kv-cache-tokens SIZE`（支持 `K`/`M` 后缀，内部自动按 16-token 页对齐）调整共享活跃 KV 池总容量。启动日志会显示实际 KV 池与 GPU 热槽的 token 数。
 
 ### 35B 长上下文
 
@@ -135,14 +122,14 @@ CLI 和服务端默认使用 `--kv-cache-dtype fp16`。Qwen4 的 256 维注意�
 
 ```sh
 build/perfuse-server --model "$MODEL" --concurrent=1 --kv-cache-dtype int4 \
-  --max-seq-len 262144 --max-batched-tokens 256
+  --max-seq-len 256K
 ```
 
-**单序列 1M 上下文（GPU 自主两级分层 KV）**。当 Qwen4 开启 `--kv-cache-dtype int4` 且共享池超过 `16,384` 块（如 `--max-seq-len 1048576`，65,536 虚拟块）时，服务与 CLI（CLI 自动按 2,048 token 有界分块预填）默认自动启用两级分层 KV 缓存（也可通过 `--gpu-kv-blocks` 显式配置：`0` 为自动——`<=16384` 块全驻留 GPU，超过则分配 `4096` 个 GPU 热块 = 64K 热 tokens；设为 `>= 1024` 可自定义热块数，设为等于 `num_kv_blocks` 则强制全 GPU）。全量 H32 INT4 KV 驻留页锁定主机内存（1M 10L+MTP 共约 `6.19 GiB` Host RAM，启动前自动检查可用内存并快失败），QSA 索引全驻留 GPU（`704 MiB`），每层按 GPU 端 Clock-LRU 零 CPU 同步合并换入热块、冷块透明回退 Mapped Host 读取。在 24 GiB RTX 4090 上与 3.0 bpw 零卸载 + MTP + 原图 Vision + Cohere ASR 全同驻时，1M 仅占约 `1,110 MiB` KV+QSA 显存（比 256K 全 GPU 反省 ~500 MiB，加载后仍余 ~`2.8 GiB` 显存）。
+**单序列 1M 上下文（GPU 自主两级分层 KV）**。当 Qwen4 开启 `--kv-cache-dtype int4` 且活跃 KV 池超过 `256K` tokens（如 `--max-seq-len 1M`）时，服务与 CLI（CLI 自动按 2,048 token 有界分块预填）默认自动启用两级分层 KV 缓存；也可通过 `--gpu-kv-tokens SIZE` 显式配置 GPU 热槽容量（`0` 或 `auto` 为自动——`<=256K` 全驻留 GPU，超过则默认 `64K` GPU 热 tokens；支持 `K`/`M` 后缀，内部按 16-token 页向上取整且对齐后至少 `16K`，设成与活跃池相等则强制全 GPU）。全量 H32 INT4 KV 驻留页锁定主机内存（1M 10L+MTP 共约 `6.19 GiB` Host RAM，启动前自动检查可用内存并快失败），QSA 索引全驻留 GPU（`704 MiB`），每层按 GPU 端 Clock-LRU 零 CPU 同步合并换入热块、冷块透明回退 Mapped Host 读取。在 24 GiB RTX 4090 上与 3.0 bpw 零卸载 + MTP + 原图 Vision + Cohere ASR 全同驻时，1M 自动 64K 热槽仅占约 `1,110 MiB` KV+QSA 显存（加载后余 ~`2.86 GiB`），指定 `--gpu-kv-tokens 128K` 仍余 ~`2.46 GiB` 显存。
 
 ```sh
 build/perfuse-server --model "$MODEL" --concurrent=1 --kv-cache-dtype int4 \
-  --max-seq-len 1048576 --max-batched-tokens 2048 --draft-model mtp --offload-mib 0
+  --max-seq-len 1M --gpu-kv-tokens 128K --mtp --offload-mib 0
 ```
 
 可用 `cmake --build pkg/backend_cuda/csrc/build --target check_qwen4_kv` 构建数值测试，再运行 `pkg/backend_cuda/csrc/build/test_cuda_qwen4_kv`。测试涵盖量化、MTP 回填、分页注意力、256K 与 1M 分层两级热槽的 CUDA Graph 重放、CoW/Strata 失效及超容量淘汰。
@@ -201,7 +188,7 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
 
 ```sh
 build/perfuse-server --model "$MODEL" --port 8000 --asr-model "$ASR_MODEL" \
-  --num-kv-blocks 128 --max-seq-len 2048 --max-batched-tokens 128
+  --kv-cache-tokens 2K --max-seq-len 2K --max-batched-tokens 128
 
 curl -fsS http://127.0.0.1:8000/v1/audio/transcriptions \
   -F model=cohere-transcribe-2.0 -F language=auto -F response_format=json \
