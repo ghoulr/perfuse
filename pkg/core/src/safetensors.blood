@@ -173,6 +173,12 @@ priv fn weight_map(index: str) -> Map<str, str> fails { EngineError } {
     names
 }
 
+@derive(Copy)
+priv enum WeightLoadMode {
+    Target { strip_lm_prefix: bool, load_mtp: bool }
+    DFlash2
+}
+
 /// Map only one shard at a time. The backend must own its copy before load_weight returns.
 priv fn load_shard(
     handle: u64,
@@ -180,7 +186,7 @@ priv fn load_shard(
     shard: str,
     indexed: bool,
     mut names: Map<str, str>,
-    vl: bool,
+    mode: WeightLoadMode,
 ) needs { std.sys.Fs, ModelRunner } fails { EngineError } {
     let file = SafetensorsFile.open(std.path.join(dir, shard))?
     defer SafetensorsFile.close(move file)
@@ -193,12 +199,22 @@ priv fn load_shard(
                 fail EngineError.InvalidWeights { msg: "wrong shard for ${entry.name}: $shard" }
             }
         }
-        let prefix = "model.language_model."
-        if vl && entry.name.starts_with(prefix) {
-            let name = "model.${entry.name[prefix.len()..entry.name.len()]}"
-            ModelRunner.load_weight(handle, name, entry.dtype, entry.shape.view_of(), file.tensor_bytes(entry))?
-        } else {
-            ModelRunner.load_weight(handle, entry.name, entry.dtype, entry.shape.view_of(), file.tensor_bytes(entry))?
+        match mode {
+            .Target { strip_lm_prefix, load_mtp } => {
+                if !load_mtp && entry.name.starts_with("mtp.") {
+                    continue
+                }
+                let prefix = "model.language_model."
+                if strip_lm_prefix && entry.name.starts_with(prefix) {
+                    let name = "model.${entry.name[prefix.len()..entry.name.len()]}"
+                    ModelRunner.load_weight(handle, name, entry.dtype, entry.shape.view_of(), file.tensor_bytes(entry))?
+                } else {
+                    ModelRunner.load_weight(handle, entry.name, entry.dtype, entry.shape.view_of(), file.tensor_bytes(entry))?
+                }
+            }
+            .DFlash2 => {
+                ModelRunner.load_dflash2_weight(handle, entry.name, entry.dtype, entry.shape.view_of(), file.tensor_bytes(entry))?
+            }
         }
     }
 }
@@ -340,20 +356,29 @@ priv fn is_exl3_quantization(raw: str) -> bool fails { EngineError } {
     }
 }
 
-priv fn load_weights(handle: u64, dir: str, vl: bool) needs { std.sys.Fs, ModelRunner } fails { EngineError } {
+priv fn load_weights_dir(handle: u64, dir: str, mode: WeightLoadMode) needs { std.sys.Fs, ModelRunner } fails { EngineError } {
     let path = std.path.join(dir, "model.safetensors.index.json")
     let names: Map<str, str> = Map.new()
     if !file_exists(path)? {
-        load_shard(handle, dir, "model.safetensors", false, mut names, vl)?
+        load_shard(handle, dir, "model.safetensors", false, mut names, mode)?
         return
     }
     names = weight_map(read_json(path)?)?
     for file in shard_names(names).items_view() {
-        load_shard(handle, dir, file, true, mut names, vl)?
+        load_shard(handle, dir, file, true, mut names, mode)?
     }
     if !names.is_empty() {
         fail EngineError.InvalidWeights { msg: "missing indexed tensor: ${names.keys_view()[0]}" }
     }
+}
+
+priv fn load_weights(
+    handle: u64,
+    dir: str,
+    vl: bool,
+    load_mtp_weights: bool = true,
+) needs { std.sys.Fs, ModelRunner } fails { EngineError } {
+    load_weights_dir(handle, dir, .Target { strip_lm_prefix: vl, load_mtp: load_mtp_weights })?
 }
 
 priv fn dimension(n: u64) -> u32 fails { EngineError } {
@@ -417,6 +442,222 @@ priv fn load_eagle3(handle: u64, dir: str, target: ModelMeta) needs { std.sys.Fs
         let name = "draft.${entry.name}"
         ModelRunner.load_weight(handle, name, entry.dtype, entry.shape.view_of(), file.tensor_bytes(entry))?
     }
+}
+
+priv fn json_u64_or_null(cur: std.json.Cursor, key: str, default_val: u64) -> u64 fails { std.json.Bad } {
+    if cur.opt_field(key)? is .Some(v) && !(v.kind()? is .Null) {
+        v.as_u64()?
+    } else {
+        default_val
+    }
+}
+
+priv fn json_f64_or_null(cur: std.json.Cursor, key: str, default_val: f64) -> f64 fails { std.json.Bad } {
+    if cur.opt_field(key)? is .Some(v) && !(v.kind()? is .Null) {
+        v.as_f64()?
+    } else {
+        default_val
+    }
+}
+
+priv fn json_bool_or_null(cur: std.json.Cursor, key: str, default_val: bool) -> bool fails { std.json.Bad } {
+    if cur.opt_field(key)? is .Some(v) && !(v.kind()? is .Null) {
+        v.as_bool()?
+    } else {
+        default_val
+    }
+}
+
+priv fn has_dflash2_architecture(root: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let .Some(arch_cur) = root.opt_field("architectures")? else { return false }
+    if !(arch_cur.kind()? is .Array) {
+        return false
+    }
+    while arch_cur.next_elem()? is .Some(elem) {
+        if elem.kind()? is .Str && elem.as_str()? == "DFlash2DraftModel" {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks whether `draft_dir/config.json` declares `DFlash2DraftModel` in `architectures`.
+pub fn is_dflash2_draft_dir(draft_dir: str) -> bool needs { std.sys.Fs } fails { EngineError } {
+    let path = std.path.join(draft_dir, "config.json")
+    let text = read_json(path)?
+    let root = std.json.Cursor.new(text)
+    try {
+        has_dflash2_architecture(root)?
+    } catch {
+        std.json.Bad { .. } => fail EngineError.InvalidConfig { msg: "malformed config.json: $path" }
+    }
+}
+
+/// Parses and validates a DFlash2 draft `config.json` against the target model metadata.
+pub fn load_dflash2_config_json(path: str, target: ModelMeta) -> DFlash2Config needs { std.sys.Fs } fails { EngineError } {
+    if target.qwen4.is_none() {
+        fail EngineError.InvalidConfig { msg: "DFlash2 draft requires a Qwen4 target" }
+    }
+    let text = read_json(path)?
+    let root = std.json.Cursor.new(text)
+    try {
+        if !has_dflash2_architecture(root)? {
+            fail EngineError.InvalidConfig { msg: "DFlash2 config.json must declare DFlash2DraftModel in architectures" }
+        }
+        let hidden_size = dimension(root.field("hidden_size")?.as_u64()?)?
+        let intermediate_size = dimension(root.field("intermediate_size")?.as_u64()?)?
+        let num_hidden_layers = dimension(root.field("num_hidden_layers")?.as_u64()?)?
+        let vocab_size = dimension(root.field("vocab_size")?.as_u64()?)?
+        let num_attention_heads = dimension(root.field("num_attention_heads")?.as_u64()?)?
+        let num_key_value_heads = dimension(root.u64_or("num_key_value_heads", num_attention_heads.to_u64())?)?
+        if num_attention_heads % num_key_value_heads != 0u32 {
+            fail EngineError.InvalidConfig { msg: "invalid DFlash2 attention head counts" }
+        }
+        let default_head_dim = hidden_size.to_u64() / num_attention_heads.to_u64()
+        let head_dim = dimension(root.u64_or("head_dim", default_head_dim)?)?
+        if head_dim % 2u32 != 0u32 {
+            fail EngineError.InvalidConfig { msg: "invalid DFlash2 head_dim: $head_dim" }
+        }
+        let sliding_window = dimension(root.field("sliding_window")?.as_u64()?)?
+        let rope_theta = if root.opt_field("rope_parameters")? is .Some(rp) && (rp.kind()? is .Object) {
+            json_f64_or_null(rp, "rope_theta", json_f64_or_null(root, "rope_theta", 10000000.0)?)?.to_f32()
+        } else {
+            json_f64_or_null(root, "rope_theta", 10000000.0)?.to_f32()
+        }
+        let rms_norm_eps = json_f64_or_null(root, "rms_norm_eps", 1e-6)?.to_f32()
+        if !std.f32.is_finite(rope_theta) || rope_theta <= 0.0f32 {
+            fail EngineError.InvalidConfig { msg: "invalid DFlash2 rope_theta" }
+        }
+        if !std.f32.is_finite(rms_norm_eps) || rms_norm_eps <= 0.0f32 {
+            fail EngineError.InvalidConfig { msg: "invalid DFlash2 rms_norm_eps" }
+        }
+
+        if hidden_size != target.config.hidden_size {
+            fail EngineError.InvalidConfig {
+                msg: "DFlash2 hidden_size ($hidden_size) does not match target (${target.config.hidden_size})"
+            }
+        }
+        if vocab_size != target.config.vocab_size {
+            fail EngineError.InvalidConfig {
+                msg: "DFlash2 vocab_size ($vocab_size) does not match target (${target.config.vocab_size})"
+            }
+        }
+
+        let df = root.field("dflash_config")?
+        if !(df.kind()? is .Object) {
+            fail EngineError.InvalidConfig { msg: "DFlash2 dflash_config must be a JSON object" }
+        }
+        let raw_block_size = df.field("block_size")?.as_u64()?
+        if raw_block_size < 2u64 || raw_block_size > (MAX_SPEC_DRAFTS + 1u32).to_u64() {
+            fail EngineError.InvalidConfig {
+                msg: "invalid DFlash2 block_size ($raw_block_size; expected 2..=${MAX_SPEC_DRAFTS + 1u32})"
+            }
+        }
+        let block_size = raw_block_size.to_u32()
+        if sliding_window < block_size {
+            fail EngineError.InvalidConfig {
+                msg: "DFlash2 sliding_window ($sliding_window) must be >= block_size ($block_size)"
+            }
+        }
+        let raw_mask_id = df.field("mask_token_id")?.as_u64()?
+        if raw_mask_id >= vocab_size.to_u64() {
+            fail EngineError.InvalidConfig {
+                msg: "DFlash2 mask_token_id ($raw_mask_id) out of range for vocab_size ($vocab_size)"
+            }
+        }
+        let mask_token_id = raw_mask_id.to_u32()
+        let conv_kernel_size = dimension(json_u64_or_null(df, "conv_kernel_size", 2u64)?)?
+        let conv_group_size = dimension(json_u64_or_null(df, "conv_group_size", 16u64)?)?
+        if hidden_size % conv_group_size != 0u32 {
+            fail EngineError.InvalidConfig {
+                msg: "DFlash2 hidden_size ($hidden_size) must be divisible by conv_group_size ($conv_group_size)"
+            }
+        }
+        let selector_rank = dimension(json_u64_or_null(df, "selector_rank", 256u64)?)?
+        let selector_top_k = dimension(json_u64_or_null(df, "selector_top_k", 16u64)?)?
+        if selector_top_k > 32u32 {
+            fail EngineError.InvalidConfig { msg: "DFlash2 selector_top_k ($selector_top_k) exceeds maximum 32" }
+        }
+        let output_multiplier = json_f64_or_null(df, "output_multiplier", 1.0)?.to_f32()
+        if !std.f32.is_finite(output_multiplier) || output_multiplier <= 0.0f32 {
+            fail EngineError.InvalidConfig { msg: "invalid DFlash2 output_multiplier" }
+        }
+        let final_logit_softcapping = json_f64_or_null(df, "final_logit_softcapping", 0.0)?.to_f32()
+        if !std.f32.is_finite(final_logit_softcapping) || final_logit_softcapping < 0.0f32 {
+            fail EngineError.InvalidConfig { msg: "invalid DFlash2 final_logit_softcapping" }
+        }
+        let use_block_verification = if json_bool_or_null(df, "use_block_verification", true)? { 1u8 } else { 0u8 }
+
+        let ids_cur = df.field("target_layer_ids")?
+        if !(ids_cur.kind()? is .Array) {
+            fail EngineError.InvalidConfig { msg: "DFlash2 target_layer_ids must be a JSON array" }
+        }
+        let target_layer_ids: [u32; 8] = [0u32; 8]
+        let num_target_layers = 0u32
+        while ids_cur.next_elem()? is .Some(elem) {
+            if num_target_layers >= MAX_DFLASH2_TARGET_LAYERS {
+                fail EngineError.InvalidConfig {
+                    msg: "DFlash2 target_layer_ids exceeds maximum $MAX_DFLASH2_TARGET_LAYERS"
+                }
+            }
+            let lid = elem.as_u64()?
+            if lid >= target.config.num_hidden_layers.to_u64() {
+                fail EngineError.InvalidConfig {
+                    msg: "DFlash2 target_layer_ids entry $lid exceeds target num_hidden_layers (${target.config.num_hidden_layers})"
+                }
+            }
+            let lid_u32 = lid.to_u32()
+            for j in 0u64..num_target_layers.to_u64() {
+                if target_layer_ids[j] == lid_u32 {
+                    fail EngineError.InvalidConfig { msg: "duplicate DFlash2 target_layer_ids entry: $lid_u32" }
+                }
+            }
+            target_layer_ids[num_target_layers.to_u64()] = lid_u32
+            num_target_layers += 1u32
+        }
+        if num_target_layers == 0u32 {
+            fail EngineError.InvalidConfig { msg: "DFlash2 target_layer_ids must not be empty" }
+        }
+
+        DFlash2Config {
+            hidden_size,
+            intermediate_size,
+            num_hidden_layers,
+            vocab_size,
+            num_attention_heads,
+            num_key_value_heads,
+            head_dim,
+            sliding_window,
+            block_size,
+            mask_token_id,
+            conv_kernel_size,
+            conv_group_size,
+            selector_rank,
+            selector_top_k,
+            num_target_layers,
+            use_block_verification,
+            rope_theta,
+            rms_norm_eps,
+            output_multiplier,
+            final_logit_softcapping,
+            target_layer_ids,
+        }
+    } catch {
+        std.json.Bad { .. } => fail EngineError.InvalidConfig { msg: "malformed DFlash2 config.json: $path" }
+        _ => ?
+    }
+}
+
+priv fn load_dflash2(
+    handle: u64,
+    dir: str,
+    target: ModelMeta,
+    mtp_config: MtpConfig,
+) -> DFlash2Config needs { std.sys.Fs, ModelRunner } fails { EngineError } {
+    let df_cfg = load_dflash2_config_json(std.path.join(dir, "config.json"), target)?
+    ModelRunner.configure_dflash2(handle, df_cfg, mtp_config)?
+    load_weights_dir(handle, dir, .DFlash2)?
+    df_cfg
 }
 
 priv fn vision_config(

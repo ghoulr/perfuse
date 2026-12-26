@@ -3071,8 +3071,10 @@ priv fn drain_pending_step(
 // General Speculative Decoding Framework (Milestone K: B >= 1, T >= 0, Vision)
 // ============================================================================
 
-/// Computes adaptive draft width for a single eligible decoding sequence, capping draft width
+/// Computes draft width for a single eligible decoding sequence, capping draft width
 /// near periodic decode anchors so speculative steps deterministically land on aligned anchors.
+/// For DFlash2 (`dflash2_block_drafts > 0`), proposes the full parallel block width immediately
+/// (with 31-token wide suffix override on `B == 1` when `suffix_ready`) instead of serial EMA ramping.
 priv fn seq_spec_draft_width(
     s: SeqState,
     per_seq_budget: u64,
@@ -3081,6 +3083,7 @@ priv fn seq_spec_draft_width(
     cfg: EngineConfig,
     allow_wide_suffix: bool,
     anchor_target: Option<u64> = .None,
+    dflash2_block_drafts: u32 = 0u32,
 ) -> u32 {
     if cfg.mtp_draft_steps == 0u32 || per_seq_budget < 2u64 {
         return 0u32
@@ -3100,16 +3103,24 @@ priv fn seq_spec_draft_width(
     if rem_gen < 2u64 || capacity < pos + 2u64 || avail_kv_tokens < pos + 2u64 {
         return 0u32
     }
-    let ceiling = std.num.min(cfg.mtp_draft_steps, MAX_MTP_DRAFTS)
     let available = std.num.min(rem_gen, std.num.min(capacity - pos, std.num.min(avail_kv_tokens - pos, per_seq_budget)))
-    // Apply periodic decode anchor budget BEFORE wide-suffix eligibility so dynamic MTP never
-    // clamps SUFFIX_DRAFTS (31) into unsupported CUDA AUTO widths 8..30.
+    // Apply periodic decode anchor budget BEFORE wide-suffix eligibility so dynamic speculation
+    // never clamps SUFFIX_DRAFTS (31) into unsupported CUDA AUTO widths 8..30.
     if anchor_target is .Some(target) {
         available = std.num.min(available, target - pos)
     }
     if available < 2u64 {
         return 0u32
     }
+    if dflash2_block_drafts > 0u32 {
+        if allow_wide_suffix && cfg.dynamic_draft && s.suffix_ready &&
+            available > core.SUFFIX_DRAFTS.to_u64() {
+            return core.SUFFIX_DRAFTS
+        }
+        let target_w = std.num.min(dflash2_block_drafts, core.MAX_SPEC_DRAFTS)
+        return std.num.min(target_w.to_u64(), available - 1u64).to_u32()
+    }
+    let ceiling = std.num.min(cfg.mtp_draft_steps, MAX_MTP_DRAFTS)
     if allow_wide_suffix && cfg.dynamic_draft && s.suffix_ready &&
         ceiling == MAX_MTP_DRAFTS && available > core.SUFFIX_DRAFTS.to_u64() {
         return core.SUFFIX_DRAFTS
@@ -3137,7 +3148,7 @@ priv fn batch_wants_speculation(
     cfg: EngineConfig,
     admit_limit: u64,
 ) -> bool {
-    if !model.mtp_rounds || cfg.mtp_draft_steps == 0u32 || running.is_empty() {
+    if !model.speculative_rounds() || cfg.mtp_draft_steps == 0u32 || running.is_empty() {
         return false
     }
     // If free concurrency slots exist and requests are waiting, admit them first via ordinary step.
@@ -3179,6 +3190,7 @@ priv fn plan_speculative_widths(
     cache: EngineCache,
     capacity: u64,
     cfg: EngineConfig,
+    dflash2_block_drafts: u32 = 0u32,
 ) -> Vec<u32> {
     let b = running.len()
     if b == 0u64 { return [] }
@@ -3196,6 +3208,8 @@ priv fn plan_speculative_widths(
         let held = s.effective_block_count()
         let max_w = if allow_wide && s.suffix_ready {
             core.SUFFIX_DRAFTS.to_u64()
+        } else if dflash2_block_drafts > 0u32 {
+            std.num.min(dflash2_block_drafts, core.MAX_SPEC_DRAFTS).to_u64()
         } else {
             cfg.mtp_draft_steps.to_u64()
         }
@@ -3226,7 +3240,9 @@ priv fn plan_speculative_widths(
         } else {
             Option<u64>.None
         }
-        let w = seq_spec_draft_width(s, per_seq_budget, avail_kv_tokens, capacity, cfg, allow_wide, anchor_target)
+        let w = seq_spec_draft_width(
+            s, per_seq_budget, avail_kv_tokens, capacity, cfg, allow_wide, anchor_target, dflash2_block_drafts,
+        )
         if w == 0u32 {
             return []
         }
@@ -3238,10 +3254,10 @@ priv fn plan_speculative_widths(
         free_blocks_rem -= extra
         widths.push(w)
     }
-    // Align draft widths within the Batch CUDA Graph range (B in [2, 8]) to the
-    // minimum safe width across the batch so uniform rounds hit cached CUDA Graphs
-    // while strictly honoring every sequence's budget, capacity, and KV block limit.
-    if b >= 2u64 && b <= 8u64 {
+    // Align draft widths within the Batch CUDA Graph range (B in [2, 8]) — and for all B >= 2
+    // under DFlash2 — to the minimum safe width across the batch so uniform rounds hit cached
+    // CUDA Graphs while strictly honoring every sequence's budget, capacity, and KV block limit.
+    if (b >= 2u64 && b <= 8u64) || (dflash2_block_drafts > 0u32 && b >= 2u64) {
         let min_w = widths[0u64]
         for i in 1u64..b {
             if widths[i] < min_w {
@@ -3527,7 +3543,7 @@ priv fn step_once(
             // Wake HTTP reactor immediately so the first prefill token flushes while GPU runs round 1.
             if drained_woke || flushed { EngineNotifier.wake() }
         }
-        let widths = plan_speculative_widths(running, cache, capacity, cfg)
+        let widths = plan_speculative_widths(running, cache, capacity, cfg, model.dflash2_block_drafts)
         if !widths.is_empty() {
             let ran = run_speculative_round(
                 model, mut cache, mut running, mut spec_batch,

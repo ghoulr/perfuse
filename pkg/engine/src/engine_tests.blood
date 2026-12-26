@@ -120,6 +120,7 @@ priv fn test_qwen4_model(
     max_seq_len: u32,
     mtp_rounds: bool,
     with_vision: bool = false,
+    dflash2_block_drafts: u32 = 0u32,
 ) -> core.LoadedModel needs { core.ModelRunner } fails { core.EngineError } {
     let cfg = core.ModelConfig {
         vocab_size: 1000u32,
@@ -183,10 +184,10 @@ priv fn test_qwen4_model(
     }
     let meta = core.ModelMeta { config: cfg, vision, qwen4: .Some(q4), eos_token_ids: [999u32], bos_token_id: 1u32 }
     let handle = core.ModelRunner.init_model(meta)?
-    if mtp_rounds {
+    if mtp_rounds && dflash2_block_drafts == 0u32 {
         core.ModelRunner.configure_qwen4_mtp_rounds(handle, core.MtpConfig {})?
     }
-    core.LoadedModel.from_handle(handle, meta, num_blocks, block_size, mtp_rounds)
+    core.LoadedModel.from_handle(handle, meta, num_blocks, block_size, mtp_rounds, dflash2_block_drafts)
 }
 
 priv fn make_prompt(base: u32, len: u32) -> Vec<u32> {
@@ -5005,4 +5006,202 @@ test "dense zero-freed idle trim fires once per idle period without busy-looping
             assert toks.len() == 2u64 && fin == .Some(core.FinishReason.Length)
         }
     }
+}
+
+test "DFlash2 scheduler proposes full block width from round 1, switches to 31-token wide suffix at B=1, clamps boundaries, and aligns B=2" {
+    let st = std.sync.Shared.new_mutex(SpecMockState {
+        block_size: 4u32,
+        accept_pattern: [1u32, 2u32, 8u32],
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    let wc = std.sync.Shared.new_mutex(WakeCounter {})
+    defer std.sync.Shared.release_mutex(move wc)
+    provide { SpecMockRunner(st), CountingNotifier(wc) } {
+        let model = test_qwen4_model(64u32, 4u32, 256u32, true, false, 7u32)?
+        defer core.LoadedModel.close(move model)
+        assert model.is_dflash2() && model.dflash2_block_drafts == 7u32
+
+        let cfg = EngineConfig {
+            prefix_caching: false,
+            max_concurrent: 2u32,
+            max_num_batched_tokens: 64u32,
+            mtp_draft_steps: 7u32,
+            dynamic_draft: true,
+            record_draft_stats: true,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // 1. Direct boundary checks on seq_spec_draft_width for DFlash2 (dflash2_block_drafts = 7):
+        //    - Full width 7 from round 1 (low mtp_recent, 0 full rounds)
+        //    - Wide suffix 31 on B==1 when suffix_ready && available > 31
+        //    - Clamps at max_new_tokens, capacity, per_seq_budget - 1, and periodic decode anchor
+        let ch_u = std.sync.Channel.new<TokenEvent>(8u64)
+        let seq = SeqState {
+            seq_id: 99u64,
+            all_tokens: make_prompt(1u32, 2000u32),
+            prompt_len: 100u64,
+            num_computed: 2000u32,
+            step_tokens: 0u32,
+            generated_count: 1900u32,
+            mtp_recent: 2u32,
+            mtp_full_rounds: 0u32,
+            suffix_ready: false,
+            max_new_tokens: 4096u32,
+            sampling: core.SamplingParams.greedy(),
+            cancel: std.sync.Shared.new_atomic<bool>(false),
+            tx: ch_u.sink(),
+        }
+        // Full width 7 despite low mtp_recent (no serial 2->3->4 ramp).
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .None, 7u32) == 7u32
+        // Wide suffix 31 at B==1 when suffix_ready, and 7 at B>=2 (allow_wide_suffix == false).
+        seq.suffix_ready = true
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .None, 7u32) == core.SUFFIX_DRAFTS
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, false, .None, 7u32) == 7u32
+        // Clamps at per_seq_budget - 1.
+        seq.suffix_ready = false
+        assert seq_spec_draft_width(seq, 4u64, 4096u64, 4096u64, cfg, true, .None, 7u32) == 3u32
+        assert seq_spec_draft_width(seq, 1u64, 4096u64, 4096u64, cfg, true, .None, 7u32) == 0u32
+        // Clamps at capacity.
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 2006u64, cfg, true, .None, 7u32) == 5u32
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 2001u64, cfg, true, .None, 7u32) == 0u32
+        // Clamps at max_new_tokens.
+        seq.max_new_tokens = 1905u32
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .None, 7u32) == 4u32
+        seq.max_new_tokens = 1901u32
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .None, 7u32) == 0u32
+        // Clamps at periodic decode anchor without ever emitting widths 8..30.
+        seq.max_new_tokens = 4096u32
+        seq.suffix_ready = true
+        seq.num_computed = 2032u32
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .Some(2048u64), 7u32) == 7u32
+        seq.num_computed = 2044u32
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .Some(2048u64), 7u32) == 3u32
+        seq.num_computed = 2047u32
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .Some(2048u64), 7u32) == 0u32
+        seq_drop(move seq, mut d.cache, model, false)
+        std.sync.Channel.release(move ch_u)
+
+        // 2. B == 1 end-to-end: proposes full width 7 from round 1 and keeps proposing 7 even after accept=1!
+        let ch1 = std.sync.Channel.new<TokenEvent>(64u64)
+        enqueue(EngineRequest.new([10u32, 11u32], 24u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (t1, f1) = collect_events(move ch1)
+        assert f1 == .Some(core.FinishReason.Length) && t1.len() == 24u64
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.drafts_seen.len() >= 3u64
+            assert s.drafts_seen[0] == 7u32 && s.drafts_seen[1] == 7u32 && s.drafts_seen[2] == 7u32
+        })
+        assert std.sync.Shared.with_mutex(wc, { c => c.drafted > 0u32 && c.accepted > 0u32 && c.max_drafts == 7u32 })
+
+        // 3. B == 1 with suffix_ready switches to 31-token wide suffix cleanly.
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.suffix_ready = true
+            s.accept_pattern = [4u32, 32u32]
+            s.pattern_idx = 0u64
+            s.drafts_seen.clear()
+        })
+        let ch_ws = std.sync.Channel.new<TokenEvent>(64u64)
+        enqueue(EngineRequest.new([20u32, 21u32], 42u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_ws.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (tws, fws) = collect_events(move ch_ws)
+        assert fws == .Some(core.FinishReason.Length) && tws.len() == 42u64
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.drafts_seen[0] == 7u32 && s.drafts_seen.contains(core.SUFFIX_DRAFTS)
+        })
+
+        // 4. B == 2 concurrent batch: proposes uniform width 7 from round 1 (never 31 at B==2) and
+        //    clamps both sequences uniformly when one approaches max_new_tokens.
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.suffix_ready = true
+            s.accept_pattern = [4u32, 1u32]
+            s.pattern_idx = 0u64
+            s.drafts_seen.clear()
+            s.max_batch_seen = 0u64
+        })
+        let ch_a = std.sync.Channel.new<TokenEvent>(64u64)
+        let ch_b = std.sync.Channel.new<TokenEvent>(64u64)
+        enqueue(EngineRequest.new([30u32, 31u32], 20u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_a.sink()), mut d.waiting, mut d.next_id)
+        enqueue(EngineRequest.new([40u32, 41u32], 12u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_b.sink()), mut d.waiting, mut d.next_id)
+
+        let checked_b2_rounds = 0u64
+        let saw_first_b2_7 = false
+        while !d.idle() {
+            let prev = std.sync.Shared.with_mutex(st, { s => s.drafts_seen.len() })
+            let _ = d.step(model, cfg)
+            let cur = std.sync.Shared.with_mutex(st, { s => s.drafts_seen.len() })
+            if cur == prev + 2u64 {
+                std.sync.Shared.with_mutex(st, { s =>
+                    let w0 = s.drafts_seen[prev]
+                    let w1 = s.drafts_seen[prev + 1u64]
+                    assert w0 == w1 && w0 <= 7u32
+                    if checked_b2_rounds == 0u64 && w0 == 7u32 { saw_first_b2_7 = true }
+                })
+                checked_b2_rounds += 1u64
+            }
+        }
+        assert saw_first_b2_7 && checked_b2_rounds >= 2u64
+        let (ta, fa) = collect_events(move ch_a)
+        let (tb, fb) = collect_events(move ch_b)
+        assert fa == .Some(core.FinishReason.Length) && ta.len() == 20u64
+        assert fb == .Some(core.FinishReason.Length) && tb.len() == 12u64
+        assert cache_num_free(d.cache) == 64u64
+    }
+}
+
+test "DFlash2 scheduler clamps draft width cleanly at periodic decode anchor and hits cached anchor" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(64u32, 16u32, 512u32, true, false, 7u32)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 1u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 256u32,
+            mtp_draft_steps: 7u32,
+            dynamic_draft: true,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        d.cache.policy.decode_anchor_stride = 64u64
+
+        // Prompt 65 + 70 generated tokens crosses periodic decode anchor at 128.
+        let p65 = make_prompt(10u32, 65u32)
+        let ch1 = std.sync.Channel.new<TokenEvent>(128u64)
+        enqueue(EngineRequest.new(p65.clone(), 70u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()), mut d.waiting, mut d.next_id)
+
+        let captured_128 = false
+        while !d.idle() {
+            let _ = d.step(model, cfg)
+            if d.running.len() == 1u64 && d.running[0].last_anchor_len == 128u64 {
+                captured_128 = true
+            }
+        }
+        let (t1, f1, _) = collect_events_with_cache(move ch1)
+        assert f1 == .Some(core.FinishReason.Length) && t1.len() == 70u64
+        assert captured_128
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.drafts_seen.len() >= 2u64 && s.drafts_seen[0] == 7u32
+        })
+
+        // Follow-up forking at 128 hits cached_tokens == 128.
+        let fork128 = p65.clone()
+        for k in 0u64..63u64 { fork128.push(t1[k]) }
+        fork128.push(9999u32)
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(fork128, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (_, f2, c2) = collect_events_with_cache(move ch2)
+        assert f2 == .Some(core.FinishReason.Length) && c2 == 128u64
+        assert cache_num_free(d.cache) == 64u64
+    }
+    assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
 }
