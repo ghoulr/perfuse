@@ -172,6 +172,7 @@ pub struct CheckpointMeta {
     pub superseded: bool = false
     pub is_anchor: bool = false
     pub offload_pending: bool = false
+    pub hit_count: u32 = 0u32
     pub last_touch: u64 = 0u64
 }
 
@@ -220,6 +221,7 @@ pub linear struct PrefixLease {
     pub checkpoint_id: Option<u64>
     pub checkpoint_len: u64
     pub checkpoint_on_host: bool
+    pub pending_checkpoint_id: Option<u64>
 }
 
 /// Plan describing GPU L1 -> Host L2 KV offload operations whose GPU blocks remain pinned
@@ -950,6 +952,7 @@ pub fn RadixStateCache.match_prefix(
             checkpoint_id: .None,
             checkpoint_len: 0u64,
             checkpoint_on_host: false,
+            pending_checkpoint_id: .None,
         }
     }
 
@@ -1015,6 +1018,7 @@ pub fn RadixStateCache.match_prefix(
     let ckpt_id: Option<u64> = .None
     let ckpt_len = 0u64
     let ckpt_on_host = false
+    let pending_ckpt_id: Option<u64> = .None
 
     let i = matched_nodes.len()
     while i > 0u64 {
@@ -1023,7 +1027,12 @@ pub fn RadixStateCache.match_prefix(
         if c.nodes.lookup(nid) is .Some(n) {
             if n.checkpoint is .Some(ck) {
                 // Never report an in-flight offloading checkpoint as GPU-ready (#7).
-                if ck.offload_pending { continue }
+                if ck.offload_pending {
+                    if pending_ckpt_id.is_none() {
+                        pending_ckpt_id = .Some(ck.ckpt_id)
+                    }
+                    continue
+                }
                 ckpt_node = nid
                 ckpt_id = .Some(ck.ckpt_id)
                 ckpt_len = ck.exact_len.to_u64()
@@ -1049,6 +1058,7 @@ pub fn RadixStateCache.match_prefix(
             checkpoint_id: .None,
             checkpoint_len: 0u64,
             checkpoint_on_host: false,
+            pending_checkpoint_id: pending_ckpt_id,
         }
     }
 
@@ -1084,6 +1094,14 @@ pub fn RadixStateCache.match_prefix(
         if node.checkpoint is .Some(ck) {
             let updated_ck = ck
             updated_ck.last_touch = now
+            if need_checkpoint && nid == ckpt_node {
+                updated_ck.hit_count += 1u32
+                // Reusing an internal checkpoint (node already has children) proves it is
+                // a shared prefix checkpoint rather than a single linear turn extension.
+                if !node.children.is_empty() {
+                    updated_ck.hit_count = std.num.max(updated_ck.hit_count, 2u32)
+                }
+            }
             node.checkpoint = .Some(updated_ck)
         }
         if node.kv_residency == .Gpu {
@@ -1136,6 +1154,7 @@ pub fn RadixStateCache.match_prefix(
         checkpoint_id: ckpt_id,
         checkpoint_len: ckpt_len,
         checkpoint_on_host: ckpt_on_host,
+        pending_checkpoint_id: .None,
     }
 }
 
@@ -1570,7 +1589,10 @@ pub fn RadixStateCache.select_checkpoint_victim(
 
         let is_branch = node.children.len() > 1u64
         let is_leaf = node.children.is_empty()
-        let rank = if ck.superseded && !is_branch && !ck.is_anchor {
+        let is_hot = ck.hit_count >= 2u32
+        let rank = if is_hot {
+            if is_branch || is_leaf { 5u32 } else { 4u32 }
+        } else if ck.superseded && !is_branch && !ck.is_anchor {
             0u32
         } else if !is_leaf && !is_branch && !ck.is_anchor {
             1u32

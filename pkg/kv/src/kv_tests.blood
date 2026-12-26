@@ -950,3 +950,108 @@ test "available_gpu_blocks_at_least fast path and recursive chain accuracy" {
     assert cache.available_gpu_blocks_at_least(3u64) == 1u64
     cache.release_lease(move pin)
 }
+
+test "reused superseded mid-checkpoint ranks after cold unshared leaf checkpoints in select_checkpoint_victim" {
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 32u32,
+        total_host_slots: 0u32,
+        block_size: 2u32,
+        anchor_interval_tokens: 0u64,
+    })
+    let fx = EvictedResources {}
+
+    // Chain A (cold single-turn linear extension): a1 [1,2] (ckpt=1) -> a2 [1,2,3,4] (ckpt=2, supersedes a1).
+    let a1_u = text_units([1u32, 2u32])
+    let la1 = cache.match_prefix(a1_u.view_of(), true)
+    let .Some(ba1) = cache.alloc_gpu_blocks(1u64, mut fx) else { cache.release_lease(move la1); assert false; return }
+    let (node_a1, _) = cache.commit_exact_end(move la1, a1_u.view_of(), ba1.view_of(), .Some(1u64))
+
+    let a2_u = text_units([1u32, 2u32, 3u32, 4u32])
+    let la2 = cache.match_prefix(a2_u.view_of(), true)
+    let .Some(ba2) = cache.alloc_gpu_blocks(1u64, mut fx) else { cache.release_lease(move la2); assert false; return }
+    let (node_a2, _) = cache.commit_exact_end(move la2, a2_u.view_of(), ba2.view_of(), .Some(2u64))
+
+    // Chain B (hot reused prompt): b1 [10,11] (ckpt=3) -> b2 [10,11,12,13] (ckpt=4, supersedes b1).
+    let b1_u = text_units([10u32, 11u32])
+    let lb1 = cache.match_prefix(b1_u.view_of(), true)
+    let .Some(bb1) = cache.alloc_gpu_blocks(1u64, mut fx) else { cache.release_lease(move lb1); assert false; return }
+    let (node_b1, _) = cache.commit_exact_end(move lb1, b1_u.view_of(), bb1.view_of(), .Some(3u64))
+
+    let b2_u = text_units([10u32, 11u32, 12u32, 13u32])
+    let lb2 = cache.match_prefix(b2_u.view_of(), true)
+    let .Some(bb2) = cache.alloc_gpu_blocks(1u64, mut fx) else { cache.release_lease(move lb2); assert false; return }
+    let (node_b2, _) = cache.commit_exact_end(move lb2, b2_u.view_of(), bb2.view_of(), .Some(4u64))
+
+    // Reuse superseded mid-checkpoint b1 (node_b1 still has children.len() == 1 and superseded == true!).
+    let reuse_b1 = cache.match_prefix(b1_u.view_of(), true)
+    assert reuse_b1.matched_tokens == 2u64 && reuse_b1.checkpoint_id == .Some(3u64)
+    cache.release_lease(move reuse_b1)
+    let .Some(ck_b1) = cache.node_checkpoint(node_b1) else { assert false; return }
+    assert ck_b1.superseded && ck_b1.hit_count >= 2u32
+
+    // Victim 1 MUST be cold unshared superseded mid-checkpoint node_a1 (rank 0).
+    let .Some(v1) = cache.select_checkpoint_victim(.Gpu) else { assert false; return }
+    assert v1.node_id == node_a1 && v1.ckpt_id == 1u64 && v1.superseded
+    let _ = cache.drop_node_checkpoint(v1.node_id)
+
+    // Victim 2 MUST be oldest cold leaf node_a2 (rank 3), NOT hot reused superseded node_b1 (rank 4)!
+    let .Some(v2) = cache.select_checkpoint_victim(.Gpu) else { assert false; return }
+    assert v2.node_id == node_a2 && v2.ckpt_id == 2u64
+    let _ = cache.drop_node_checkpoint(v2.node_id)
+
+    // Victim 3 MUST be remaining cold leaf node_b2 (rank 3), still ahead of hot reused node_b1 (rank 4)!
+    let .Some(v3) = cache.select_checkpoint_victim(.Gpu) else { assert false; return }
+    assert v3.node_id == node_b2 && v3.ckpt_id == 4u64
+    let _ = cache.drop_node_checkpoint(v3.node_id)
+
+    // Victim 4 is finally hot reused superseded mid-checkpoint node_b1.
+    let .Some(v4) = cache.select_checkpoint_victim(.Gpu) else { assert false; return }
+    assert v4.node_id == node_b1 && v4.ckpt_id == 3u64
+}
+
+test "match_prefix reports pending_checkpoint_id only when no ready checkpoint exists along prefix" {
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 16u32,
+        total_host_slots: 16u32,
+        block_size: 2u32,
+        anchor_interval_tokens: 0u64,
+    })
+    let fx = EvictedResources {}
+
+    // Commit p2 [1,2] (ckpt=10) and extend to p4 [1,2,3,4] (ckpt=20).
+    let p2 = text_units([1u32, 2u32])
+    let l1 = cache.match_prefix(p2.view_of(), true)
+    let .Some(b1) = cache.alloc_gpu_blocks(1u64, mut fx) else { cache.release_lease(move l1); assert false; return }
+    let (n1, _) = cache.commit_exact_end(move l1, p2.view_of(), b1.view_of(), .Some(10u64))
+
+    let p4 = text_units([1u32, 2u32, 3u32, 4u32])
+    let l2 = cache.match_prefix(p4.view_of(), true)
+    let .Some(b2) = cache.alloc_gpu_blocks(1u64, mut fx) else { cache.release_lease(move l2); assert false; return }
+    let (n2, _) = cache.commit_exact_end(move l2, p4.view_of(), b2.view_of(), .Some(20u64))
+
+    // 1. Both ready -> ready hit on ckpt=20, pending_checkpoint_id is .None.
+    let m_ready = cache.match_prefix(p4.view_of(), true)
+    assert m_ready.matched_tokens == 4u64 && m_ready.checkpoint_id == .Some(20u64)
+    assert m_ready.pending_checkpoint_id.is_none()
+    cache.release_lease(move m_ready)
+
+    // 2. Deeper n2 is offload_pending, but ancestor n1 is ready -> hits n1 (ckpt=10) and leaves pending_checkpoint_id .None!
+    assert cache.mark_checkpoint_offload_pending(n2)
+    let m_fallback = cache.match_prefix(p4.view_of(), true)
+    assert m_fallback.matched_tokens == 2u64 && m_fallback.checkpoint_id == .Some(10u64)
+    assert m_fallback.pending_checkpoint_id.is_none()
+    cache.release_lease(move m_fallback)
+
+    // 3. Both n1 and n2 are offload_pending (no ready checkpoint on prefix) -> matched_tokens == 0 and reports deepest pending ckpt=20!
+    assert cache.mark_checkpoint_offload_pending(n1)
+    let m_pending = cache.match_prefix(p4.view_of(), true)
+    assert m_pending.matched_tokens == 0u64 && m_pending.checkpoint_id.is_none()
+    assert m_pending.pending_checkpoint_id == .Some(20u64)
+    cache.release_lease(move m_pending)
+
+    // 4. Unmatched prefix has no pending checkpoint -> pending_checkpoint_id is .None.
+    let p_miss = text_units([99u32, 98u32])
+    let m_miss = cache.match_prefix(p_miss.view_of(), true)
+    assert m_miss.matched_tokens == 0u64 && m_miss.pending_checkpoint_id.is_none()
+    cache.release_lease(move m_miss)
+}

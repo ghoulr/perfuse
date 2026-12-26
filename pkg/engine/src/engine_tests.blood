@@ -1455,6 +1455,7 @@ priv struct StatePoolMock {
     next_img_id: u64 = 100u64
     gpu_ckpts: Map<u64, u64> = Map.new()
     host_ckpts: Map<u64, u64> = Map.new()
+    pending_ckpt_offloads: Map<u64, u64> = Map.new()
     host_kv_gens: Map<u32, u64> = Map.new()
     next_gen: u64 = 1u64
     seq_state: Map<u64, u64> = Map.new()
@@ -1466,6 +1467,7 @@ priv struct StatePoolMock {
     ckpt_restores: u32 = 0u32
     ckpt_offloads: u32 = 0u32
     ckpt_loads: u32 = 0u32
+    ckpt_syncs: u32 = 0u32
     kv_offloads: u32 = 0u32
     kv_loads: u32 = 0u32
     kv_copies: u32 = 0u32
@@ -1475,6 +1477,8 @@ priv struct StatePoolMock {
     fail_state_pool_config: bool = false
     fail_all_kv_offloads: bool = false
     fail_next_encode_image: bool = false
+    pending_ckpt_offload_mode: bool = false
+    fail_ckpt_sync: bool = false
     async_kv_polls_pending: u32 = 0u32
     preempt_calls: u32 = 0u32
     seq_rng_step: Map<u64, u32> = Map.new()
@@ -1566,7 +1570,11 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
     fn offload_checkpoint_async(_h: u64, ckpt_id: u64) -> bool fails { core.EngineError } {
         std.sync.Shared.with_mutex(st, { mut s =>
             if s.gpu_ckpts.remove(ckpt_id) is .Some(val) {
-                s.host_ckpts.insert(ckpt_id, val)
+                if s.pending_ckpt_offload_mode {
+                    s.pending_ckpt_offloads.insert(ckpt_id, val)
+                } else {
+                    s.host_ckpts.insert(ckpt_id, val)
+                }
                 s.ckpt_offloads += 1u32
                 true
             } else { false }
@@ -1584,14 +1592,23 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
 
     fn poll_checkpoint(_h: u64, ckpt_id: u64) -> core.TransferStatus fails { core.EngineError } {
         std.sync.Shared.with_mutex(st, { s =>
-            if s.gpu_ckpts.contains(ckpt_id) { .ReadyGpu }
+            if s.pending_ckpt_offloads.contains(ckpt_id) { .Pending }
+            else if s.gpu_ckpts.contains(ckpt_id) { .ReadyGpu }
             else if s.host_ckpts.contains(ckpt_id) { .ReadyHost }
             else { .Failed }
         })
     }
 
     fn sync_checkpoint(_h: u64, ckpt_id: u64) -> core.TransferStatus fails { core.EngineError } {
-        std.sync.Shared.with_mutex(st, { s =>
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.ckpt_syncs += 1u32
+            if s.pending_ckpt_offloads.remove(ckpt_id) is .Some(val) {
+                if s.fail_ckpt_sync {
+                    return core.TransferStatus.Failed
+                }
+                s.host_ckpts.insert(ckpt_id, val)
+                return core.TransferStatus.ReadyHost
+            }
             if s.gpu_ckpts.contains(ckpt_id) { .ReadyGpu }
             else if s.host_ckpts.contains(ckpt_id) { .ReadyHost }
             else { .Failed }
@@ -1602,6 +1619,7 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
         std.sync.Shared.with_mutex(st, { mut s =>
             let _ = s.gpu_ckpts.remove(ckpt_id)
             let _ = s.host_ckpts.remove(ckpt_id)
+            let _ = s.pending_ckpt_offloads.remove(ckpt_id)
         })
     }
 
@@ -2393,5 +2411,184 @@ test "regression bg-3: background checkpoint offload skips O(N) rescans when no 
         assert !d.cache.inflight_ckpt_offloads.is_empty() || std.sync.Shared.with_mutex(st, { s => s.ckpt_offloads >= 1u32 })
 
         std.Vec.drain_with(move pinned, { move l => cache_release_prefix_lease(mut d.cache, move l) })
+    }
+}
+
+test "regression ckpt-hit-1: 6 repeated long prompts keep hot mid-checkpoint on GPU with zero cache drops" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 4u32,
+        pending_ckpt_offload_mode: true,
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        // 20-token prompt with max_num_batched_tokens=16 -> chunk 1 captures mid-checkpoint at 16.
+        // Each request uses a distinct seed so it branches after the prompt and commits a distinct leaf,
+        // filling all 4 GPU checkpoint slots by Request 3 while background offloads remain Pending.
+        let model = test_qwen4_model(64u32, 4u32, 64u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 1u32,
+            host_cache_tokens: 1024u64,
+            max_num_batched_tokens: 16u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let prompt = make_prompt(50u32, 20u32)
+        for req_idx in 0u32..6u32 {
+            let ch = std.sync.Channel.new<TokenEvent>(16u64)
+            let sp = core.SamplingParams { temperature: 0.7f32, top_p: 0.9f32, top_k: 0u32, seed: 100u32 + req_idx }
+            enqueue(EngineRequest.new(prompt.clone(), 2u32, sp,
+                std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+            while !d.idle() {
+                let _ = d.step(model, cfg)
+            }
+            let (toks, fin, cached) = collect_events_with_cache(move ch)
+            assert fin == .Some(core.FinishReason.Length) && toks.len() == 2u64
+            if req_idx == 0u32 {
+                assert cached == 0u64
+            } else {
+                // Requests 2..6 MUST ALL hit the 16-token mid-checkpoint (zero drops to 0!).
+                assert cached == 16u64
+            }
+        }
+        // Cold leaves offloaded to Host L2 while the hot mid-checkpoint stayed resident on GPU L1.
+        let (offloads, loads) = std.sync.Shared.with_mutex(st, { s => (s.ckpt_offloads, s.ckpt_loads) })
+        assert offloads >= 1u32 && loads == 0u32
+    }
+}
+
+test "regression ckpt-hit-2: admit_prefix_cache syncs pending checkpoint offload on hit and degrades cleanly on failure" {
+    // Part A: In-flight Pending checkpoint offload at exact admission time -> syncs, reloads from L2, hits cached_tokens > 0!
+    let st_ok = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 4u32,
+        pending_ckpt_offload_mode: true,
+    })
+    defer std.sync.Shared.release_mutex(move st_ok)
+    provide { StatePoolMockRunner(st_ok), NoopNotifier } {
+        let model = test_qwen4_model(64u32, 4u32, 64u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 1u32,
+            host_cache_tokens: 1024u64,
+            max_num_batched_tokens: 32u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Seed 4 distinct 8-token prompts (with bg offload disabled during seeding) so all 4 GPU slots fill.
+        let p0 = make_prompt(10u32, 8u32)
+        for k in 0u32..4u32 {
+            let p = make_prompt(10u32 + k * 50u32, 8u32)
+            let ch = std.sync.Channel.new<TokenEvent>(16u64)
+            enqueue(EngineRequest.new(p, 1u32, core.SamplingParams.greedy(),
+                std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+            while !d.idle() {
+                let _ = step_once(
+                    model, mut d.cache, cfg,
+                    mut d.waiting, mut d.running,
+                    mut d.batch, mut d.spec_batch,
+                    mut d.out, mut d.spec_counts, mut d.spec_suffix,
+                    mut d.pending,
+                    false,
+                )
+            }
+            let _ = collect_events(move ch)
+        }
+        assert d.cache.ledger.gpu_checkpoints_used == 4u32
+
+        // Trigger one idle tick -> background offload starts on oldest leaf p0 and stays Pending!
+        let _ = d.step(model, cfg)
+        assert d.cache.inflight_ckpt_offloads.len() == 1u64
+
+        // Enqueue follow-up extending p0 while p0's checkpoint offload is STILL Pending!
+        let p0_ext = p0.clone()
+        p0_ext.push(700u32)
+        p0_ext.push(701u32)
+        let ch_hit = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p0_ext, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_hit.sink()), mut d.waiting, mut d.next_id)
+        let steps = 0u32
+        while !d.idle() && steps < 16u32 {
+            let _ = d.step(model, cfg)
+            steps += 1u32
+        }
+        assert d.idle()
+        let (toks, fin, cached) = collect_events_with_cache(move ch_hit)
+        assert fin == .Some(core.FinishReason.Length) && toks.len() == 1u64
+        // Prefix hit must recover p0's 8-token cached prefix (after syncing offload + L2->L1 reload)!
+        assert cached == 8u64
+        let (syncs, loads) = std.sync.Shared.with_mutex(st_ok, { s => (s.ckpt_syncs, s.ckpt_loads) })
+        assert syncs >= 1u32 && loads >= 1u32
+    }
+
+    // Part B: Failing Pending checkpoint offload at admission time -> drops cleanly and degrades to cold prefill (0)!
+    let st_fail = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 4u32,
+        pending_ckpt_offload_mode: true,
+        fail_ckpt_sync: true,
+    })
+    defer std.sync.Shared.release_mutex(move st_fail)
+    provide { StatePoolMockRunner(st_fail), NoopNotifier } {
+        let model = test_qwen4_model(64u32, 4u32, 64u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 1u32,
+            host_cache_tokens: 1024u64,
+            max_num_batched_tokens: 32u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let p0 = make_prompt(10u32, 8u32)
+        for k in 0u32..4u32 {
+            let p = make_prompt(10u32 + k * 50u32, 8u32)
+            let ch = std.sync.Channel.new<TokenEvent>(16u64)
+            enqueue(EngineRequest.new(p, 1u32, core.SamplingParams.greedy(),
+                std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+            while !d.idle() {
+                let _ = step_once(
+                    model, mut d.cache, cfg,
+                    mut d.waiting, mut d.running,
+                    mut d.batch, mut d.spec_batch,
+                    mut d.out, mut d.spec_counts, mut d.spec_suffix,
+                    mut d.pending,
+                    false,
+                )
+            }
+            let _ = collect_events(move ch)
+        }
+        let _ = d.step(model, cfg)
+        assert d.cache.inflight_ckpt_offloads.len() == 1u64
+        let failed_cid = d.cache.inflight_ckpt_offloads[0].ckpt_id
+
+        let p0_ext = p0.clone()
+        p0_ext.push(700u32)
+        p0_ext.push(701u32)
+        let ch_cold = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p0_ext, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_cold.sink()), mut d.waiting, mut d.next_id)
+        let steps = 0u32
+        while !d.idle() && steps < 16u32 {
+            let _ = d.step(model, cfg)
+            steps += 1u32
+        }
+        assert d.idle()
+        let (toks, fin, cached) = collect_events_with_cache(move ch_cold)
+        assert fin == .Some(core.FinishReason.Length) && toks.len() == 1u64
+        assert cached == 0u64
+        for item in d.cache.inflight_ckpt_offloads {
+            assert item.ckpt_id != failed_cid
+        }
+        assert std.sync.Shared.with_mutex(st_fail, { s =>
+            s.ckpt_syncs >= 1u32 &&
+                !s.gpu_ckpts.contains(failed_cid) &&
+                !s.host_ckpts.contains(failed_cid) &&
+                !s.pending_ckpt_offloads.contains(failed_cid)
+        })
+        assert d.cache.ledger.gpu_checkpoints_used == d.cache.radix.gpu_checkpoint_count()
     }
 }
