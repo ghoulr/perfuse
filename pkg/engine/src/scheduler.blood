@@ -1867,6 +1867,50 @@ priv fn schedule_running(
     prepend_waiting(mut waiting, move victims, mut cache, model)
 }
 
+priv fn non_media_prefix_tokens(all_tokens: [u32], len: u64, spans: [kv.MediaSpan]) -> Vec<u32> {
+    if spans.is_empty() {
+        return all_tokens[0u64..len].to_vec()
+    }
+    let out: Vec<u32> = Vec.with_capacity(len)
+    for pos in 0u64..len {
+        let in_media = false
+        for sp in spans {
+            let s0 = sp.start.to_u64()
+            let s1 = s0 + (sp.rows * sp.cols).to_u64()
+            if pos >= s0 && pos < s1 {
+                in_media = true
+                break
+            }
+        }
+        if !in_media {
+            out.push(all_tokens[pos])
+        }
+    }
+    out
+}
+
+priv fn seed_admitted_penalties(
+    s: SeqState,
+    matched: u64,
+    is_hybrid: bool,
+    model: core.LoadedModel,
+) needs { core.ModelRunner } fails { core.EngineError } {
+    let has_gen = s.generated_count > 0u32 && s.prompt_len < s.all_tokens.len()
+    if !is_hybrid && matched > 0u64 {
+        let seen = non_media_prefix_tokens(s.all_tokens.view_of(), matched, s.media_spans.view_of())
+        let gen = if has_gen { s.all_tokens[s.prompt_len..s.all_tokens.len()].to_vec() } else { [] }
+        model.seed_penalty_state(s.seq_id, seen.view_of(), gen.view_of(), true)?
+    } else if is_hybrid && matched > 0u64 && has_gen {
+        let empty: Vec<u32> = []
+        let gen = s.all_tokens[s.prompt_len..s.all_tokens.len()].to_vec()
+        model.seed_penalty_state(s.seq_id, empty.view_of(), gen.view_of(), false)?
+    } else if matched == 0u64 && has_gen {
+        let empty: Vec<u32> = []
+        let gen = s.all_tokens[s.prompt_len..s.all_tokens.len()].to_vec()
+        model.seed_penalty_state(s.seq_id, empty.view_of(), gen.view_of(), true)?
+    }
+}
+
 priv fn admit_waiting(
     mut waiting: Vec<SeqState>,
     mut running: Vec<SeqState>,
@@ -1894,17 +1938,28 @@ priv fn admit_waiting(
             s.num_computed = start.to_u32()
             let take = std.num.min(n - start, budget)
             if take > 0u64 && alloc_blocks_for_seq(mut s, start + take, mut cache, model) {
-                if !s.admitted_recorded {
-                    s.admitted_recorded = true
-                    s.cached_tokens = std.num.min(start, n)
+                let seed_err: Option<str> = try {
+                    seed_admitted_penalties(s, start, cache.is_hybrid, model)?
+                    Option<str>.None
+                } catch {
+                    e => Option<str>.Some("$e")
                 }
-                // Always plan multimodal skipping/reuse for the current admission offset (handles post-preemption re-entry).
-                apply_multimodal_plan(mut s, start, mut cache)
-                if media_ready(mut s, mut cache, model, start + take) {
-                    s.step_tokens = take.to_u32()
-                    budget -= take
+                if seed_err is .Some(msg) {
+                    seq_fail_and_drop(move s, "failed to seed penalty state: $msg", mut cache, model)
+                    sent = true
+                } else {
+                    if !s.admitted_recorded {
+                        s.admitted_recorded = true
+                        s.cached_tokens = std.num.min(start, n)
+                    }
+                    // Always plan multimodal skipping/reuse for the current admission offset (handles post-preemption re-entry).
+                    apply_multimodal_plan(mut s, start, mut cache)
+                    if media_ready(mut s, mut cache, model, start + take) {
+                        s.step_tokens = take.to_u32()
+                        budget -= take
+                    }
+                    running.push_linear(move s)
                 }
-                running.push_linear(move s)
             } else {
                 reset_kv(mut s, mut cache, model)
                 waiting.push_linear(move s)

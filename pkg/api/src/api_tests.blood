@@ -620,11 +620,11 @@ test "penalty fields parse on chat and completions with defaults, nulls, and str
     assert c1.sampling.frequency_penalty == 0.75f32
     assert c1.sampling.repetition_penalty == 1.2f32
 
-    let comp_override: [u8] = r#"{"model":"m","prompt":"hi","presence_penalty":-1.5,"frequency_penalty":2.0,"repetition_penalty":0.8}"#
+    let comp_override: [u8] = r#"{"model":"m","prompt":"hi","presence_penalty":-1.5,"frequency_penalty":2.0,"repetition_penalty":2.5}"#
     let t1 = parse_completion_request(comp_override, defaults)?
     assert t1.sampling.presence_penalty == -1.5f32
     assert t1.sampling.frequency_penalty == 2.0f32
-    assert t1.sampling.repetition_penalty == 0.8f32
+    assert t1.sampling.repetition_penalty == 2.5f32
 
     let bad_requests: Vec<str> = [
         r#"{"model":"m","prompt":"hi","presence_penalty":2.1}"#,
@@ -636,7 +636,7 @@ test "penalty fields parse on chat and completions with defaults, nulls, and str
         r#"{"model":"m","prompt":"hi","repetition_penalty":0}"#,
         r#"{"model":"m","prompt":"hi","repetition_penalty":-1.0}"#,
         r#"{"model":"m","prompt":"hi","repetition_penalty":1e-50}"#,
-        r#"{"model":"m","prompt":"hi","repetition_penalty":2.1}"#,
+        r#"{"model":"m","prompt":"hi","repetition_penalty":1e39}"#,
         r#"{"model":"m","prompt":"hi","repetition_penalty":"1.1"}"#,
     ]
     for raw in bad_requests {

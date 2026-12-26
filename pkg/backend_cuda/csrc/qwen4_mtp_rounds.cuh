@@ -764,6 +764,10 @@ struct RoundsEngine {
         mutated_seq_slot = seq_slot;
 
         const bool stochastic = sampling.temperature > 0.0f;
+        const bool pen_active = (sampling.presence_penalty != 0.0f ||
+                                 sampling.frequency_penalty != 0.0f ||
+                                 sampling.repetition_penalty != 1.0f);
+        const bool use_logits_draft = stochastic || (pen_active && !wide);
         const int HC_H = static_cast<int>(q4.cfg.hc_count * q4.model_cfg.hidden_size);
         const int NV = static_cast<int>(q4.cfg.linear_num_value_heads);
         const int NK = static_cast<int>(q4.cfg.linear_num_key_heads);
@@ -788,10 +792,10 @@ struct RoundsEngine {
         mtp_moved |= mtp.out_hidden[0].ensure(static_cast<size_t>(HC_H) * sizeof(fp16));
         mtp_moved |= mtp.out_hidden[1].ensure(static_cast<size_t>(HC_H) * sizeof(fp16));
         mtp_moved |= mtp.d_draft_tokens.ensure(drafts * sizeof(uint32_t));
+        if (use_logits_draft && !wide) {
+            mtp_moved |= d_single_draft_logits.ensure(static_cast<size_t>(MAX_ROUND_DRAFTS) * V * sizeof(fp16));
+        }
         if (stochastic) {
-            if (!wide) {
-                mtp_moved |= d_single_draft_logits.ensure(static_cast<size_t>(MAX_ROUND_DRAFTS) * V * sizeof(fp16));
-            }
             mtp_moved |= d_single_row_tokens.ensure(static_cast<size_t>(MAX_ROUND_VERIFY) * sizeof(uint32_t));
             mtp_moved |= d_single_row_accepted.ensure(static_cast<size_t>(MAX_ROUND_VERIFY) * sizeof(uint8_t));
         }
@@ -866,21 +870,22 @@ struct RoundsEngine {
         }
 
         const int w_idx = wide ? MAX_ROUND_DRAFTS : drafts - 1;
-        // For T > 0, use lossless subset draft_head once seq_ready is populated; fall back to full vocab on round 0.
-        const bool use_subset_stochastic = stochastic && !wide && draft_head.enabled &&
+        // For T > 0 or penalized greedy, use lossless subset draft_head once seq_ready is populated;
+        // fall back to full vocab on round 0. Unpenalized greedy keeps its zero-logits fused-argmax fast path.
+        const bool use_subset_draft = use_logits_draft && !wide && draft_head.enabled &&
             static_cast<size_t>(seq_slot) < draft_head.seq_ready.size() && draft_head.seq_ready[seq_slot] != 0;
 
         // 1. Draft graph: try history lookup before running the autoregressive MTP draft graph.
-        if (!stochastic && draft_head.enabled && !draft_head.seq_ready[seq_slot]) {
+        if (!use_logits_draft && draft_head.enabled && !draft_head.seq_ready[seq_slot]) {
             draft_head.select_blocks(nullptr, d_pod->seq_slot, 0, st.stream);
         }
-        GraphEntry& dgraph = stochastic
-            ? stochastic_draft_graphs[w_idx][sparse ? 1 : 0][use_subset_stochastic ? 1 : 0]
+        GraphEntry& dgraph = use_logits_draft
+            ? stochastic_draft_graphs[w_idx][sparse ? 1 : 0][use_subset_draft ? 1 : 0]
             : draft_graphs[w_idx][sparse ? 1 : 0];
         if (!dgraph.exec) {
             warm_cublas_plans(st, q4, static_cast<int>(drafts));
             DraftHeadView head_view = draft_head.make_view(d_pod->seq_slot);
-            const size_t draft_logit_stride = use_subset_stochastic
+            const size_t draft_logit_stride = use_subset_draft
                 ? static_cast<size_t>(draft_head.active_blocks * 128)
                 : static_cast<size_t>(V);
             auto record_mtp_draft = [&] {
@@ -893,11 +898,11 @@ struct RoundsEngine {
                     const fp16* direct_in = (k == 0) ? nullptr : mtp.out_hidden[(k - 1) & 1].as<fp16>();
                     fp16* next_out = (k + 1 < drafts) ? mtp.out_hidden[k & 1].as<fp16>() : nullptr;
                     uint32_t* step_out = mtp.d_draft_tokens.as<uint32_t>() + k;
-                    fp16* save_logits = stochastic
+                    fp16* save_logits = use_logits_draft
                         ? (d_single_draft_logits.as<fp16>() + static_cast<size_t>(k) * draft_logit_stride)
                         : nullptr;
                     Engine::DraftPenaltyArgs pen_args{};
-                    pen_args.gen_counts_pool = st.penalty_state.gen_counts.template as<uint16_t>();
+                    pen_args.gen_counts_pool = st.penalty_state.gen_counts.template as<uint32_t>();
                     pen_args.prompt_seen_pool = st.penalty_state.prompt_seen.template as<uint32_t>();
                     pen_args.row_seq_slots = d_pod->seq_slot;
                     pen_args.inline_tokens = (k > 0) ? mtp.d_draft_tokens.as<uint32_t>() : nullptr;
@@ -905,13 +910,13 @@ struct RoundsEngine {
                     pen_args.single_seq_slot = true;
                     pen_args.single_inline_count = static_cast<int>(k);
                     pen_args.inline_stride = 1;
-                    const DraftHeadView* use_head = (!stochastic || use_subset_stochastic) ? &head_view : nullptr;
+                    const DraftHeadView* use_head = (!use_logits_draft || use_subset_draft) ? &head_view : nullptr;
                     mtp.run_layer_forward_explicit(
                         st, q4, dm, d_pod->seq_slot, 1, 1, st.graph_max_blocks, sparse, 1,
                         prev_toks, hsrc_dev, direct_in, next_out, 1, step_out,
                         use_head, nullptr, nullptr, save_logits,
-                        stochastic ? &q_ws : nullptr,
-                        stochastic ? &pen_args : nullptr);
+                        use_logits_draft ? &q_ws : nullptr,
+                        use_logits_draft ? &pen_args : nullptr);
                 }
             };
 #if CUDART_VERSION >= 12080
@@ -976,7 +981,7 @@ struct RoundsEngine {
 
         // 3. Target verify + accept (greedy or GPU lossless rejection) + exact state commit.
         GraphEntry& vgraph = stochastic
-            ? stochastic_verify_graphs[w_idx][sparse ? 1 : 0][use_subset_stochastic ? 1 : 0]
+            ? stochastic_verify_graphs[w_idx][sparse ? 1 : 0][use_subset_draft ? 1 : 0]
             : verify_graphs[w_idx][sparse ? 1 : 0];
         if (!vgraph.exec) {
             warm_cublas_plans(st, q4, static_cast<int>(drafts));
@@ -1000,7 +1005,7 @@ struct RoundsEngine {
                 apply_penalties_kernel<fp16><<<dim3((V + 1023) / 1024, K), 256, 0, st.stream>>>(
                     st.logits_buf.template as<fp16>(),
                     d_pod->verify_sampling,
-                    st.penalty_state.gen_counts.template as<uint16_t>(),
+                    st.penalty_state.gen_counts.template as<uint32_t>(),
                     st.penalty_state.prompt_seen.template as<uint32_t>(),
                     d_pod->seq_slot,
                     mtp.d_draft_tokens.as<uint32_t>(),
@@ -1027,9 +1032,9 @@ struct RoundsEngine {
                         static_cast<int>(K), V,
                         wide ? 0 : static_cast<int>(drafts),
                         &p_ws, &q_ws,
-                        use_subset_stochastic ? draft_head.seq_active_blocks.as<uint16_t>() : nullptr,
-                        use_subset_stochastic ? d_pod->seq_slot : nullptr,
-                        use_subset_stochastic ? draft_head.active_blocks : 0),
+                        use_subset_draft ? draft_head.seq_active_blocks.as<uint16_t>() : nullptr,
+                        use_subset_draft ? d_pod->seq_slot : nullptr,
+                        use_subset_draft ? draft_head.active_blocks : 0),
                         "launch_speculative_verify(single)");
 
                     const StopTokenSet stop_eos = st.effective_stop_eos(q4);
@@ -1063,11 +1068,13 @@ struct RoundsEngine {
                     draft_head.select_blocks(d_result.as<uint32_t>(), d_pod->seq_slot, K, st.stream);
                 }
 
-                // Commit ONLY the A confirmed tokens into GPU-resident gen_counts (never rejected drafts).
+                // Commit ONLY the A confirmed tokens into gen_counts and mark the A KV-entered tokens
+                // (anchor + A-1 accepted drafts) into prompt_seen so Exact-End checkpoints stay exact.
                 penalty_commit_round_single_kernel<<<1, 1, 0, st.stream>>>(
-                    d_result.as<uint32_t>(), d_pod->seq_slot,
-                    st.penalty_state.gen_counts.template as<uint16_t>(),
-                    static_cast<int>(K), V);
+                    d_result.as<uint32_t>(), d_pod->verify_tokens, d_pod->seq_slot,
+                    st.penalty_state.gen_counts.template as<uint32_t>(),
+                    st.penalty_state.prompt_seen.template as<uint32_t>(),
+                    static_cast<int>(K), V, st.penalty_state.mask_words);
                 check_cuda(cudaGetLastError(), "penalty_commit_round_single_kernel");
 #if CUDART_VERSION >= 12080
                 if (ngram_size > 0) {
@@ -1735,7 +1742,7 @@ struct RoundsEngine {
         apply_penalties_kernel<fp16><<<dim3((V + 1023) / 1024, total_rows), 256, 0, st.stream>>>(
             st.logits_buf.template as<fp16>(),
             dv.sampling,
-            st.penalty_state.gen_counts.template as<uint16_t>(),
+            st.penalty_state.gen_counts.template as<uint32_t>(),
             st.penalty_state.prompt_seen.template as<uint32_t>(),
             ws.d_row_seq_slots.as<int32_t>(),
             d_batch_final_drafts.as<uint32_t>(),
@@ -1776,10 +1783,12 @@ struct RoundsEngine {
         penalty_commit_round_batch_kernel<<<static_cast<uint32_t>(B), 1, 0, st.stream>>>(
             ws.d_out_tokens.as<uint32_t>(),
             ws.d_out_counts.as<uint32_t>(),
+            dv.tokens,
             dv.starts,
             ws.d_seq_slots.as<int32_t>(),
-            st.penalty_state.gen_counts.template as<uint16_t>(),
-            V);
+            st.penalty_state.gen_counts.template as<uint32_t>(),
+            st.penalty_state.prompt_seen.template as<uint32_t>(),
+            V, st.penalty_state.mask_words);
         check_cuda(cudaGetLastError(), "penalty_commit_round_batch_kernel");
 
         // --- Stage 4: Exact Batched State Commit & Rollback ---

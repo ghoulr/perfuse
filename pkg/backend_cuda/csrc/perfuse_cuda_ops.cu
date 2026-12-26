@@ -31,6 +31,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -1947,14 +1948,14 @@ struct PenaltyStatePool {
     int capacity = 0;
     uint64_t buf_gen = 0;
 
-    DeviceBuf gen_counts;  // [capacity, vocab_size] uint16_t
+    DeviceBuf gen_counts;  // [capacity, vocab_size] uint32_t
     DeviceBuf prompt_seen; // [capacity, mask_words] uint32_t
 
     // Standalone slot pool used when qwen4 is not active (dense models).
     std::unordered_map<uint64_t, int> standalone_seq_map;
     std::vector<int> standalone_free_slots;
-    // Tracks whether at least one generated token has been sampled for seq_id.
-    std::unordered_map<uint64_t, bool> seq_has_sampled;
+    // Sequences explicitly seeded via perfuse_cuda_seed_penalty_state; consumed on pos-0 submit_step.
+    std::unordered_set<uint64_t> seq_seeded;
 
     // Double-buffered staging for overlapped submit_step penalty metadata.
     PinnedBuf h_sample_slots[2];
@@ -1962,20 +1963,37 @@ struct PenaltyStatePool {
     PinnedBuf h_skip_mask[2];
     DeviceBuf d_skip_mask[2];
 
+    // Staging buffers for perfuse_cuda_seed_penalty_state.
+    PinnedBuf h_seed_tokens;
+    DeviceBuf d_seed_tokens;
+    cudaEvent_t seed_h2d_done = nullptr;
+    bool seed_h2d_pending = false;
+
+    ~PenaltyStatePool() {
+        if (seed_h2d_done) {
+            cudaEventDestroy(seed_h2d_done);
+            seed_h2d_done = nullptr;
+        }
+    }
+
     void finalize(int vocab, int init_cap, cudaStream_t stream) {
         vocab_size = vocab;
         mask_words = (vocab + 31) / 32;
         capacity = 0;
         standalone_seq_map.clear();
         standalone_free_slots.clear();
-        seq_has_sampled.clear();
+        seq_seeded.clear();
+        if (!seed_h2d_done) {
+            check_cuda(cudaEventCreateWithFlags(&seed_h2d_done, cudaEventDisableTiming), "create seed_h2d_done");
+        }
+        seed_h2d_pending = false;
         ensure_capacity(std::max(4, init_cap), stream);
     }
 
     void ensure_capacity(int needed, cudaStream_t stream) {
         if (vocab_size <= 0 || needed <= capacity) return;
         const int new_cap = std::max(needed, std::max(4, capacity * 2));
-        const size_t gc_slot = static_cast<size_t>(vocab_size) * sizeof(uint16_t);
+        const size_t gc_slot = static_cast<size_t>(vocab_size) * sizeof(uint32_t);
         const size_t ps_slot = static_cast<size_t>(mask_words) * sizeof(uint32_t);
 
         DeviceBuf next_gc, next_ps;
@@ -2006,7 +2024,7 @@ struct PenaltyStatePool {
 
     void reset_slot_gpu(int slot, cudaStream_t stream) {
         if (slot < 0 || slot >= capacity) return;
-        const size_t gc_slot = static_cast<size_t>(vocab_size) * sizeof(uint16_t);
+        const size_t gc_slot = static_cast<size_t>(vocab_size) * sizeof(uint32_t);
         const size_t ps_slot = static_cast<size_t>(mask_words) * sizeof(uint32_t);
         check_cuda(cudaMemsetAsync(gen_counts.as<uint8_t>() + static_cast<size_t>(slot) * gc_slot,
                                    0, gc_slot, stream), "zero penalty gen_counts slot");
@@ -2016,7 +2034,7 @@ struct PenaltyStatePool {
 
     void zero_gen_counts_slot_gpu(int slot, cudaStream_t stream) {
         if (slot < 0 || slot >= capacity) return;
-        const size_t gc_slot = static_cast<size_t>(vocab_size) * sizeof(uint16_t);
+        const size_t gc_slot = static_cast<size_t>(vocab_size) * sizeof(uint32_t);
         check_cuda(cudaMemsetAsync(gen_counts.as<uint8_t>() + static_cast<size_t>(slot) * gc_slot,
                                    0, gc_slot, stream), "zero penalty gen_counts on restore");
     }
@@ -2030,6 +2048,8 @@ struct PenaltyStatePool {
         int slot = standalone_free_slots.back();
         standalone_free_slots.pop_back();
         standalone_seq_map.emplace(seq_id, slot);
+        // Always zero newly assigned slots so reused dense slots cannot inherit stale state.
+        reset_slot_gpu(slot, stream);
         return slot;
     }
 
@@ -2039,7 +2059,7 @@ struct PenaltyStatePool {
     }
 
     void release_seq(uint64_t seq_id, bool is_qwen4) {
-        seq_has_sampled.erase(seq_id);
+        seq_seeded.erase(seq_id);
         if (!is_qwen4) {
             auto it = standalone_seq_map.find(seq_id);
             if (it != standalone_seq_map.end()) {
@@ -2153,8 +2173,8 @@ struct Qwen3CudaState {
         if (!std::isfinite(p.frequency_penalty) || p.frequency_penalty < -2.0f || p.frequency_penalty > 2.0f) {
             throw std::runtime_error("invalid frequency_penalty (must be in [-2, 2])");
         }
-        if (!std::isfinite(p.repetition_penalty) || !(p.repetition_penalty > 0.0f) || p.repetition_penalty > 2.0f) {
-            throw std::runtime_error("invalid repetition_penalty (must be in (0, 2])");
+        if (!std::isfinite(p.repetition_penalty) || !(p.repetition_penalty > 0.0f)) {
+            throw std::runtime_error("invalid repetition_penalty (must be a positive finite float)");
         }
     }
 
@@ -3808,10 +3828,11 @@ struct Qwen3CudaState {
                     const uint32_t qe = query_starts_ptr[s + 1];
                     const uint32_t q_len = qe - qs;
                     if (context_lens_ptr[s] == q_len) {
-                        penalty_state.reset_slot_gpu(pslot, stream);
-                        penalty_state.seq_has_sampled[sid] = false;
+                        if (penalty_state.seq_seeded.erase(sid) == 0) {
+                            penalty_state.reset_slot_gpu(pslot, stream);
+                        }
                     }
-                    if (!penalty_state.seq_has_sampled[sid] && q_len > 0) {
+                    if (q_len > 0) {
                         penalty_mark_prompt_kernel<<<(q_len + 255) / 256, 256, 0, stream>>>(
                             dmeta.tokens, qs, qe,
                             penalty_state.prompt_seen.as<uint32_t>() + static_cast<size_t>(pslot) * penalty_state.mask_words,
@@ -3875,7 +3896,7 @@ struct Qwen3CudaState {
                 if (any_penalties) {
                     apply_penalties_kernel<__half><<<dim3((V + 1023) / 1024, NS), 256, 0, stream>>>(
                         logits_buf.as<__half>(), real_meta.sampling,
-                        penalty_state.gen_counts.as<uint16_t>(),
+                        penalty_state.gen_counts.as<uint32_t>(),
                         penalty_state.prompt_seen.as<uint32_t>(),
                         penalty_state.d_sample_slots[bslot].as<int32_t>(),
                         nullptr, nullptr, nullptr, nullptr,
@@ -3896,7 +3917,7 @@ struct Qwen3CudaState {
                 if (any_penalties) {
                     apply_penalties_kernel<__nv_bfloat16><<<dim3((V + 1023) / 1024, NS), 256, 0, stream>>>(
                         logits_buf.as<__nv_bfloat16>(), real_meta.sampling,
-                        penalty_state.gen_counts.as<uint16_t>(),
+                        penalty_state.gen_counts.as<uint32_t>(),
                         penalty_state.prompt_seen.as<uint32_t>(),
                         penalty_state.d_sample_slots[bslot].as<int32_t>(),
                         nullptr, nullptr, nullptr, nullptr,
@@ -3921,7 +3942,7 @@ struct Qwen3CudaState {
             penalty_commit_samples_kernel<<<(NS + 255) / 256, 256, 0, stream>>>(
                 out_tokens_dev.as<uint32_t>(),
                 penalty_state.d_sample_slots[bslot].as<int32_t>(),
-                penalty_state.gen_counts.as<uint16_t>(),
+                penalty_state.gen_counts.as<uint32_t>(),
                 static_cast<int>(NS), static_cast<int>(cfg.vocab_size));
             check_cuda(cudaGetLastError(), "penalty_commit_samples_kernel");
         }
@@ -3965,9 +3986,6 @@ struct Qwen3CudaState {
         }
         slot.pending = true;
         slot.count = last_count = NS;
-        for (size_t i = 0; i < NS; ++i) {
-            penalty_state.seq_has_sampled[sample_seq_ids_ptr[i]] = true;
-        }
         if (qwen4) {
             for (size_t s = 0; s < num_seqs; ++s) {
                 qwen4_committed_len[seq_ids_ptr[s]] = context_lens_ptr[s];
@@ -4149,7 +4167,6 @@ struct Qwen3CudaState {
                 qwen4_mtp_rounds->progress[slot] = {prefix_len};
             }
             qwen4_committed_len[seq_id] = prefix_len;
-            penalty_state.seq_has_sampled[seq_id] = false;
         } catch (...) {
             if (stream) cudaStreamSynchronize(stream);
             if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot);
@@ -4157,6 +4174,74 @@ struct Qwen3CudaState {
             qwen4->release_seq(seq_id);
             throw;
         }
+    }
+
+    void seed_penalty_state(
+        uint64_t seq_id,
+        const uint32_t* seen_tokens_ptr,
+        size_t seen_tokens_len,
+        const uint32_t* gen_tokens_ptr,
+        size_t gen_tokens_len,
+        uint8_t reset_first
+    ) {
+        if (!finalized) throw std::runtime_error("model is not finalized");
+        if ((seen_tokens_len > 0 && !seen_tokens_ptr) || (gen_tokens_len > 0 && !gen_tokens_ptr)) {
+            throw std::runtime_error("null token pointer in seed_penalty_state");
+        }
+        if (seen_tokens_len > static_cast<size_t>(INT_MAX) || gen_tokens_len > static_cast<size_t>(INT_MAX)) {
+            throw std::runtime_error("seed_penalty_state token count out of range");
+        }
+        int slot = -1;
+        if (qwen4) {
+            slot = qwen4->find_seq_slot(seq_id);
+            if (slot < 0) {
+                slot = qwen4->get_or_alloc_seq(seq_id, stream).slot_idx;
+            }
+            penalty_state.ensure_capacity(qwen4->pool_capacity, stream);
+        } else {
+            slot = penalty_state.get_or_alloc_standalone_slot(seq_id, stream);
+        }
+        if (reset_first != 0u) {
+            penalty_state.reset_slot_gpu(slot, stream);
+        }
+        const size_t total = seen_tokens_len + gen_tokens_len;
+        if (total > 0) {
+            if (penalty_state.seed_h2d_pending) {
+                check_cuda(cudaEventSynchronize(penalty_state.seed_h2d_done), "sync seed_penalty staging");
+                penalty_state.seed_h2d_pending = false;
+            }
+            const size_t bytes = total * sizeof(uint32_t);
+            penalty_state.h_seed_tokens.ensure(bytes);
+            penalty_state.d_seed_tokens.ensure(bytes);
+            auto* h_buf = penalty_state.h_seed_tokens.as<uint32_t>();
+            if (seen_tokens_len > 0) {
+                std::memcpy(h_buf, seen_tokens_ptr, seen_tokens_len * sizeof(uint32_t));
+            }
+            if (gen_tokens_len > 0) {
+                std::memcpy(h_buf + seen_tokens_len, gen_tokens_ptr, gen_tokens_len * sizeof(uint32_t));
+            }
+            check_cuda(cudaMemcpyAsync(penalty_state.d_seed_tokens.ptr, h_buf, bytes,
+                                       cudaMemcpyHostToDevice, stream), "upload seed_penalty tokens");
+            check_cuda(cudaEventRecord(penalty_state.seed_h2d_done, stream), "record seed_h2d_done");
+            penalty_state.seed_h2d_pending = true;
+
+            const uint32_t* d_buf = penalty_state.d_seed_tokens.as<uint32_t>();
+            if (seen_tokens_len > 0) {
+                penalty_mark_prompt_kernel<<<static_cast<unsigned>((seen_tokens_len + 255) / 256), 256, 0, stream>>>(
+                    d_buf, 0u, static_cast<uint32_t>(seen_tokens_len),
+                    penalty_state.prompt_seen.as<uint32_t>() + static_cast<size_t>(slot) * penalty_state.mask_words,
+                    static_cast<int>(cfg.vocab_size), nullptr, nullptr);
+                check_cuda(cudaGetLastError(), "penalty_mark_prompt_kernel(seed)");
+            }
+            if (gen_tokens_len > 0) {
+                penalty_add_gen_tokens_kernel<<<static_cast<unsigned>((gen_tokens_len + 255) / 256), 256, 0, stream>>>(
+                    d_buf + seen_tokens_len, static_cast<uint32_t>(gen_tokens_len),
+                    penalty_state.gen_counts.as<uint32_t>() + static_cast<size_t>(slot) * penalty_state.vocab_size,
+                    static_cast<int>(cfg.vocab_size));
+                check_cuda(cudaGetLastError(), "penalty_add_gen_tokens_kernel(seed)");
+            }
+        }
+        penalty_state.seq_seeded.insert(seq_id);
     }
 
     void qwen4_clear_prefix_snapshot() {
@@ -4513,7 +4598,6 @@ struct Qwen3CudaState {
                 };
             }
             qwen4_committed_len[seq_id] = prefix_len;
-            penalty_state.seq_has_sampled[seq_id] = false;
         } catch (...) {
             if (stream) cudaStreamSynchronize(stream);
             if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot);
@@ -5297,6 +5381,27 @@ void perfuse_cuda_release_seq(uint64_t handle, uint64_t seq_id) {
 
 void perfuse_cuda_preempt_seq(uint64_t handle, uint64_t seq_id) {
     release_seq_impl(handle, seq_id, true);
+}
+
+int32_t perfuse_cuda_seed_penalty_state(
+    uint64_t handle,
+    uint64_t seq_id,
+    const uint32_t* seen_tokens_ptr,
+    size_t seen_tokens_len,
+    const uint32_t* gen_tokens_ptr,
+    size_t gen_tokens_len,
+    uint8_t reset_first
+) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle))->seed_penalty_state(
+            seq_id, seen_tokens_ptr, seen_tokens_len, gen_tokens_ptr, gen_tokens_len, reset_first);
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
 }
 
 int32_t perfuse_cuda_qwen4_mtp_sync(

@@ -192,6 +192,13 @@ shareable extern service CudaFfi {
     fn kv_transfer_sync(handle: u64, op_id: u64) -> i32 = "perfuse_cuda_kv_transfer_sync"
     fn kv_host_free(handle: u64, host_slots: [u32], expected_gens: [u64]) = "perfuse_cuda_kv_host_free"
     fn preempt_seq(handle: u64, seq_id: u64) = "perfuse_cuda_preempt_seq"
+    fn seed_penalty_state(
+        handle: u64,
+        seq_id: u64,
+        seen_tokens: [u32],
+        gen_tokens: [u32],
+        reset_first: u8,
+    ) -> i32 = "perfuse_cuda_seed_penalty_state"
     fn release_seq(handle: u64, seq_id: u64) = "perfuse_cuda_release_seq"
     fn destroy(handle: u64) = "perfuse_cuda_destroy"
 }
@@ -492,6 +499,21 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
 
     fn preempt_seq(handle: u64, seq_id: u64) {
         CudaFfi.preempt_seq(handle, seq_id)
+    }
+
+    fn seed_penalty_state(
+        handle: u64,
+        seq_id: u64,
+        seen_tokens: [u32],
+        gen_tokens: [u32],
+        reset_first: bool,
+    ) fails { core.EngineError } {
+        let rc = CudaFfi.seed_penalty_state(
+            handle, seq_id, seen_tokens, gen_tokens, if reset_first { 1u8 } else { 0u8 },
+        )
+        if rc != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
     }
 
     fn release_seq(handle: u64, seq_id: u64) {

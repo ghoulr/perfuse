@@ -1487,6 +1487,15 @@ priv struct StatePoolMock {
     last_block_table: Vec<i32> = []
     last_cow_src: u32 = 0u32
     last_cow_dst: u32 = 0u32
+    is_hybrid: bool = true
+    seed_calls: Vec<PenaltySeedCall> = []
+}
+
+priv struct PenaltySeedCall {
+    seq_id: u64
+    seen: Vec<u32>
+    gen: Vec<u32>
+    reset_first: bool
 }
 
 priv fn state_mix(st: u64, tok: u32, pos: u32) -> u64 {
@@ -1494,7 +1503,10 @@ priv fn state_mix(st: u64, tok: u32, pos: u32) -> u64 {
 }
 
 priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>>): core.ModelRunner {
-    fn init_model(_meta: core.ModelMeta) -> u64 fails { core.EngineError } { 1u64 }
+    fn init_model(meta: core.ModelMeta) -> u64 fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s => s.is_hybrid = meta.qwen4.is_some() })
+        1u64
+    }
     fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
     fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
     fn supports_state_pool(_h: u64) -> bool { true }
@@ -1702,7 +1714,9 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
                 let ctx_len = batch.context_lens[si]
                 let q_len = (qe - qs).to_u32()
                 let cur = if ctx_len == q_len { 0u64 } else {
-                    assert (s.seq_len.lookup(sid) ?? 999999u32) == ctx_len - q_len
+                    if s.is_hybrid {
+                        assert (s.seq_len.lookup(sid) ?? 999999u32) == ctx_len - q_len
+                    }
                     s.seq_state.lookup(sid) ?? 0u64
                 }
                 for ti in qs..qe {
@@ -1748,6 +1762,23 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
             s.preempt_calls += 1u32
             let _ = s.seq_state.remove(seq_id)
             let _ = s.seq_len.remove(seq_id)
+        })
+    }
+
+    fn seed_penalty_state(
+        _h: u64,
+        seq_id: u64,
+        seen_tokens: [u32],
+        gen_tokens: [u32],
+        reset_first: bool,
+    ) fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.seed_calls.push(PenaltySeedCall {
+                seq_id,
+                seen: seen_tokens.to_vec(),
+                gen: gen_tokens.to_vec(),
+                reset_first,
+            })
         })
     }
 
@@ -2789,5 +2820,147 @@ test "regression ckpt-hit-3: stale failed poll keeps replacement checkpoint and 
         for item in d.cache.inflight_ckpt_offloads {
             assert item.ckpt_id != cids[0] && item.ckpt_id != cids[1] && item.ckpt_id != cids[2]
         }
+    }
+}
+
+test "admit_waiting seeds penalty state on dense prefix hit with media filter, hybrid preemption, and cold preemption" {
+    let mock = std.sync.Shared.new_mutex(StatePoolMock {
+        slots: [[], []],
+        busy: [false, false],
+        block_size: 4u32,
+    })
+    defer std.sync.Shared.release_mutex(move mock)
+    let wc = std.sync.Shared.new_mutex(WakeCounter {})
+    defer std.sync.Shared.release_mutex(move wc)
+
+    // Part 1: Dense multimodal prefix hit filters media spans from seen_tokens and skips seeding on cold start.
+    provide { StatePoolMockRunner(mock), CountingNotifier(wc) } {
+        let cfg_m = core.ModelConfig {
+            vocab_size: 1000u32, hidden_size: 64u32, intermediate_size: 128u32,
+            num_hidden_layers: 1u32, num_attention_heads: 2u32, num_key_value_heads: 2u32,
+            head_dim: 32u32, max_seq_len: 64u32, rms_norm_eps: 1e-6f32, rope_theta: 1000000.0f32,
+            tie_word_embeddings: 1u8,
+        }
+        let vis = core.VisionConfig {
+            depth: 1u32, hidden_size: 64u32, intermediate_size: 128u32, num_heads: 2u32,
+            num_position_embeddings: 16u32, patch_size: 14u32, merge_size: 2u32,
+            image_token_id: 900u32, deepstack0: 0u32, deepstack1: 0u32, deepstack2: 0u32, deepstack_count: 0u32,
+        }
+        let meta = core.ModelMeta { vision: .Some(vis), config: cfg_m, eos_token_ids: [999u32], bos_token_id: 1u32 }
+        let handle = core.ModelRunner.init_model(meta)?
+        let model = core.LoadedModel.from_handle(handle, meta, 16u32, 4u32)
+        defer core.LoadedModel.close(move model)
+
+        let cfg = EngineConfig {
+            max_concurrent: 2u32,
+            max_num_batched_tokens: 32u32,
+            prefix_caching: true,
+            host_cache_tokens: 0u64,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Prompt with a 2x2 image span at positions [2..6): [10, 11, 900, 900, 900, 900, 12, 13, 14]
+        let prompt1: Vec<u32> = [10u32, 11u32, 900u32, 900u32, 900u32, 900u32, 12u32, 13u32, 14u32]
+        let img1: Vec<core.Image> = [core.Image { bytes: [1u8, 2u8, 3u8], rows: 2u32, cols: 2u32, start: 2u32 }]
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(prompt1, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink(), move img1), mut d.waiting, mut d.next_id)
+        while !d.idle() {
+            let _ = step_once(model, mut d.cache, cfg, mut d.waiting, mut d.running, mut d.batch,
+                mut d.spec_batch, mut d.out, mut d.spec_counts, mut d.spec_suffix, mut d.pending, false)
+        }
+        let _ = collect_events(move ch1)
+        // Normal cold admission must make zero seed_penalty_state calls.
+        let calls_after_cold = std.sync.Shared.with_mutex(mock, { s => s.seed_calls.len() })
+        assert calls_after_cold == 0u64
+
+        // Follow-up sharing prefix [0..8) (2 pages of 4 tokens) with same image span at [2..6).
+        let prompt2: Vec<u32> = [10u32, 11u32, 900u32, 900u32, 900u32, 900u32, 12u32, 13u32, 99u32]
+        let img2: Vec<core.Image> = [core.Image { bytes: [1u8, 2u8, 3u8], rows: 2u32, cols: 2u32, start: 2u32 }]
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(prompt2, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink(), move img2), mut d.waiting, mut d.next_id)
+        while !d.idle() {
+            let _ = step_once(model, mut d.cache, cfg, mut d.waiting, mut d.running, mut d.batch,
+                mut d.spec_batch, mut d.out, mut d.spec_counts, mut d.spec_suffix, mut d.pending, false)
+        }
+        let (_, fin2, cached2) = collect_events_with_cache(move ch2)
+        assert fin2 == .Some(core.FinishReason.Length) && cached2 == 8u64
+        std.sync.Shared.with_mutex(mock, { s =>
+            assert s.seed_calls.len() == 1u64
+            let c = s.seed_calls[0]
+            assert c.reset_first
+            assert c.gen.is_empty()
+            // Media positions [2..6) MUST be filtered out, leaving [10, 11, 12, 13]!
+            assert c.seen.len() == 4u64
+            assert c.seen[0] == 10u32 && c.seen[1] == 11u32 && c.seen[2] == 12u32 && c.seen[3] == 13u32
+        })
+    }
+
+    // Part 2: Hybrid checkpoint hit + post-preemption re-entry (reset_first=false, gen_tokens non-empty)
+    // and cold preemption re-entry (matched == 0, reset_first=true, gen_tokens non-empty).
+    std.sync.Shared.with_mutex(mock, { mut s => s.seed_calls.clear() })
+    provide { StatePoolMockRunner(mock), CountingNotifier(wc) } {
+        let model = test_qwen4_model(16u32, 4u32, 64u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            max_concurrent: 2u32,
+            max_num_batched_tokens: 32u32,
+            prefix_caching: true,
+            host_cache_tokens: 0u64,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Populate hybrid checkpoint at prefix [1..8] (8 tokens).
+        let p_base: Vec<u32> = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32]
+        let ch0 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p_base.clone(), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch0.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() {
+            let _ = step_once(model, mut d.cache, cfg, mut d.waiting, mut d.running, mut d.batch,
+                mut d.spec_batch, mut d.out, mut d.spec_counts, mut d.spec_suffix, mut d.pending, false)
+        }
+        let _ = collect_events(move ch0)
+        std.sync.Shared.with_mutex(mock, { s => assert s.seed_calls.is_empty() })
+
+        // Case A: Hybrid preempted sequence matching checkpoint [1..8] with 2 already-generated tokens [501, 502].
+        let ch_hyb = std.sync.Channel.new<TokenEvent>(16u64)
+        let hyb_toks = p_base.clone()
+        hyb_toks.push(501u32)
+        hyb_toks.push(502u32)
+        let hyb_id = d.next_id
+        enqueue(EngineRequest.new(hyb_toks, 4u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_hyb.sink()), mut d.waiting, mut d.next_id)
+        d.waiting[0].prompt_len = 8u64
+        d.waiting[0].generated_count = 2u32
+
+        // Case B: Cold preempted sequence (no prefix match) with prompt [90..94] and 2 generated tokens [601, 602].
+        let ch_cold = std.sync.Channel.new<TokenEvent>(16u64)
+        let cold_toks: Vec<u32> = [90u32, 91u32, 92u32, 93u32, 601u32, 602u32]
+        let cold_id = d.next_id
+        enqueue(EngineRequest.new(cold_toks, 4u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_cold.sink()), mut d.waiting, mut d.next_id)
+        d.waiting[1].prompt_len = 4u64
+        d.waiting[1].generated_count = 2u32
+
+        let budget = 32u64
+        let _ = admit_waiting(mut d.waiting, mut d.running, mut d.cache, model, mut budget, 64u64, 2u64)
+        std.sync.Shared.with_mutex(mock, { s =>
+            assert s.seed_calls.len() == 2u64
+            let c0 = s.seed_calls[0]
+            assert c0.seq_id == hyb_id && !c0.reset_first && c0.seen.is_empty()
+            assert c0.gen.len() == 2u64 && c0.gen[0] == 501u32 && c0.gen[1] == 502u32
+            let c1 = s.seed_calls[1]
+            assert c1.seq_id == cold_id && c1.reset_first && c1.seen.is_empty()
+            assert c1.gen.len() == 2u64 && c1.gen[0] == 601u32 && c1.gen[1] == 602u32
+        })
+        while !d.idle() {
+            let _ = step_once(model, mut d.cache, cfg, mut d.waiting, mut d.running, mut d.batch,
+                mut d.spec_batch, mut d.out, mut d.spec_counts, mut d.spec_suffix, mut d.pending, false)
+        }
+        let _ = collect_events(move ch_hyb)
+        let _ = collect_events(move ch_cold)
     }
 }

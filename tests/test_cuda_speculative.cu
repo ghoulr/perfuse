@@ -1876,7 +1876,8 @@ void test_end_to_end_speculative() {
                 {0.0f, 1.0f, 0u, 0u, 2.5f, 0.0f, 1.0f},
                 {0.0f, 1.0f, 0u, 0u, 0.0f, -2.5f, 1.0f},
                 {0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 0.0f},
-                {0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 2.5f},
+                {0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, -0.5f},
+                {0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, INFINITY},
                 {0.0f, 1.0f, 0u, 0u, NAN, 0.0f, 1.0f},
             };
             for (const auto& bad : bad_cases) {
@@ -1886,6 +1887,15 @@ void test_end_to_end_speculative() {
                     si, 1, &sid, 1, &bad, 1, nullptr, 0, &ticket) != 0,
                     "3i invalid penalty parameter must be rejected");
             }
+            // M1: finite repetition_penalty > 2.0 (vLLM/HF compatible) must be accepted!
+            const PerfuseCudaSamplingParams high_rep{0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 2.5f};
+            uint32_t ok_tok = 0;
+            require_api(perfuse_cuda_submit_step(
+                model.handle, &tok, 1, nullptr, 0, pos, 1, sl, 1,
+                qs, 2, ctx, 1, &sid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+                si, 1, &sid, 1, &high_rep, 1, nullptr, 0, &ticket), "3i M1 rep_p=2.5 submit");
+            require_api(perfuse_cuda_collect_step(model.handle, ticket, &ok_tok, 1), "3i M1 rep_p=2.5 collect");
+            perfuse_cuda_release_seq(model.handle, sid);
         }
 
         // Helper: ordinary step-by-step reference under arbitrary sampling params.
@@ -2171,7 +2181,155 @@ void test_end_to_end_speculative() {
             require(got_restored == ref_pen_0,
                     "3i checkpoint-restored sequence with penalties diverged from fresh prefill!");
         }
-        std::printf("[PASS] Test 3i: GPU-resident penalties exact across ordinary, B=1/B=2 spec, rejection rollback & checkpoint restore\n");
+
+        // 5) C4 Regression: Exact-End checkpoints MUST include all KV-entered generated tokens
+        //    (from BOTH ordinary decode steps and MTP speculative rounds) while STRICTLY excluding
+        //    the latest sampled token that has NOT yet entered KV!
+        {
+            const PerfuseCudaSamplingParams rep_only{0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 3.0f};
+            auto run_cold_continuation = [&](uint64_t sid, const std::vector<uint32_t>& full_prefix, int n_gen) {
+                auto bt = make_bt(0);
+                const size_t N = full_prefix.size();
+                std::vector<uint32_t> pos(N);
+                std::vector<int32_t> slots(N);
+                for (size_t i = 0; i < N; ++i) {
+                    pos[i] = static_cast<uint32_t>(i);
+                    slots[i] = bt[i / model.block_size] * static_cast<int32_t>(model.block_size) +
+                               static_cast<int32_t>(i % model.block_size);
+                }
+                uint32_t qs[2] = {0u, static_cast<uint32_t>(N)}, ctx[1] = {static_cast<uint32_t>(N)}, si[1] = {static_cast<uint32_t>(N - 1)};
+                uint32_t ticket = 0, tok = 0;
+                require_api(perfuse_cuda_submit_step(
+                    model.handle, full_prefix.data(), N, nullptr, 0, pos.data(), N, slots.data(), N,
+                    qs, 2, ctx, 1, &sid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+                    si, 1, &sid, 1, &rep_only, 1, nullptr, 0, &ticket), "3i C4 cold prefill");
+                require_api(perfuse_cuda_collect_step(model.handle, ticket, &tok, 1), "3i C4 cold collect");
+                std::vector<uint32_t> out = {tok};
+                for (int step = 1; step < n_gen; ++step) {
+                    uint32_t p = static_cast<uint32_t>(N + step - 1);
+                    int32_t sl = bt[p / model.block_size] * static_cast<int32_t>(model.block_size) +
+                                 static_cast<int32_t>(p % model.block_size);
+                    uint32_t dqs[2] = {0u, 1u}, dctx[1] = {p + 1u}, dsi[1] = {0u};
+                    require_api(perfuse_cuda_submit_step(
+                        model.handle, &tok, 1, nullptr, 0, &p, 1, &sl, 1,
+                        dqs, 2, dctx, 1, &sid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+                        dsi, 1, &sid, 1, &rep_only, 1, nullptr, 0, &ticket), "3i C4 cold decode");
+                    require_api(perfuse_cuda_collect_step(model.handle, ticket, &tok, 1), "3i C4 cold decode collect");
+                    out.push_back(tok);
+                }
+                perfuse_cuda_release_seq(model.handle, sid);
+                return out;
+            };
+
+            // Case 5A: Ordinary decode enters g0 into KV (samples g1, which is NOT in KV), then save checkpoint at P+1.
+            // Case 5B: MTP speculative round (both BLOCK/batch and AUTO/fast-path) enters anchor + A-1 drafts into KV
+            //          while excluding out[A-1] (NOT yet in KV), then save checkpoint at P+A.
+            for (int kind = 0; kind < 3; ++kind) {
+                auto bt = make_bt(0);
+                const uint64_t sid_save = 920 + kind * 10;
+                std::vector<uint32_t> kv_prefix = prompts[0];
+                std::vector<uint32_t> pos(P);
+                std::vector<int32_t> slots(P);
+                for (size_t i = 0; i < P; ++i) {
+                    pos[i] = static_cast<uint32_t>(i);
+                    slots[i] = bt[i / model.block_size] * static_cast<int32_t>(model.block_size) +
+                               static_cast<int32_t>(i % model.block_size);
+                }
+                uint32_t qs[2] = {0u, static_cast<uint32_t>(P)}, ctx[1] = {static_cast<uint32_t>(P)}, si[1] = {static_cast<uint32_t>(P - 1)};
+                uint32_t ticket = 0, g0 = 0;
+                require_api(perfuse_cuda_submit_step(
+                    model.handle, prompts[0].data(), P, nullptr, 0, pos.data(), P, slots.data(), P,
+                    qs, 2, ctx, 1, &sid_save, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+                    si, 1, &sid_save, 1, &default_greedy, 1, nullptr, 0, &ticket), "3i C4 prefill");
+                require_api(perfuse_cuda_collect_step(model.handle, ticket, &g0, 1), "3i C4 prefill collect");
+
+                uint32_t unentered_tok = g0;
+                if (kind == 0) {
+                    // Ordinary decode step feeds g0 into KV at pos P and samples g1 (not in KV).
+                    uint32_t p = static_cast<uint32_t>(P);
+                    int32_t sl = bt[p / model.block_size] * static_cast<int32_t>(model.block_size) +
+                                 static_cast<int32_t>(p % model.block_size);
+                    uint32_t dqs[2] = {0u, 1u}, dctx[1] = {p + 1u}, dsi[1] = {0u};
+                    uint32_t g1 = 0;
+                    require_api(perfuse_cuda_submit_step(
+                        model.handle, &g0, 1, nullptr, 0, &p, 1, &sl, 1,
+                        dqs, 2, dctx, 1, &sid_save, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+                        dsi, 1, &sid_save, 1, &default_greedy, 1, nullptr, 0, &ticket), "3i C4 ord decode");
+                    require_api(perfuse_cuda_collect_step(model.handle, ticket, &g1, 1), "3i C4 ord collect");
+                    kv_prefix.push_back(g0);
+                    unentered_tok = g1;
+                } else {
+                    // Speculative round: kind==1 uses BLOCK (batch path) with 2 exact drafts -> A == 3;
+                    // kind==2 uses AUTO (B==1 fast path).
+                    std::vector<uint32_t> ext = {refs[0][1], refs[0][2], (refs[0][3] + 17u) % model.mcfg.vocab_size};
+                    PerfuseCudaSpecSeq ss{
+                        sid_save, g0, static_cast<uint32_t>(P), static_cast<uint32_t>(P), 3u,
+                        (kind == 1) ? PERFUSE_CUDA_SPEC_PROPOSER_BLOCK : PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
+                        0u, static_cast<uint32_t>(bt.size()), 0u, default_greedy
+                    };
+                    uint32_t rslot = 0, cnt = 0;
+                    std::vector<uint32_t> rtoks(4, 0u);
+                    require_api(perfuse_cuda_submit_speculative_round(
+                        model.handle, &ss, 1, bt.data(), bt.size(),
+                        (kind == 1) ? ext.data() : nullptr, (kind == 1) ? ext.size() : 0, &rslot), "3i C4 spec submit");
+                    require_api(perfuse_cuda_collect_speculative_round(
+                        model.handle, rslot, rtoks.data(), rtoks.size(), &cnt, 1, nullptr, 0), "3i C4 spec collect");
+                    require(cnt >= 1u && cnt <= 4u, "3i C4 invalid spec count");
+                    if (kind == 1) require(cnt >= 3u, "3i C4 BLOCK expected A >= 3");
+                    // Tokens committed into KV are: anchor (g0) + accepted drafts rtoks[0..cnt-2].
+                    // rtoks[cnt-1] is newly sampled and NOT yet in KV!
+                    kv_prefix.push_back(g0);
+                    for (uint32_t k = 0; k + 1 < cnt; ++k) kv_prefix.push_back(rtoks[k]);
+                    unentered_tok = rtoks[cnt - 1];
+                }
+
+                uint64_t ckpt_id = 0;
+                const uint32_t committed = static_cast<uint32_t>(kv_prefix.size());
+                require_api(perfuse_cuda_checkpoint_save(
+                    model.handle, sid_save, committed, kv_prefix.data(), kv_prefix.size(), &ckpt_id), "3i C4 save");
+                perfuse_cuda_release_seq(model.handle, sid_save);
+
+                // Restore into new seq_id and feed a fresh token distinct from unentered_tok.
+                const uint64_t sid_res = sid_save + 1;
+                require_api(perfuse_cuda_checkpoint_restore(
+                    model.handle, ckpt_id, sid_res, committed, kv_prefix.data(), kv_prefix.size()), "3i C4 restore");
+
+                const uint32_t probe_tok = (unentered_tok + 19u) % model.mcfg.vocab_size;
+                uint32_t p = committed;
+                int32_t sl = bt[p / model.block_size] * static_cast<int32_t>(model.block_size) +
+                             static_cast<int32_t>(p % model.block_size);
+                uint32_t dqs[2] = {0u, 1u}, dctx[1] = {p + 1u}, dsi[1] = {0u};
+                uint32_t tok = 0;
+                require_api(perfuse_cuda_submit_step(
+                    model.handle, &probe_tok, 1, nullptr, 0, &p, 1, &sl, 1,
+                    dqs, 2, dctx, 1, &sid_res, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+                    dsi, 1, &sid_res, 1, &rep_only, 1, nullptr, 0, &ticket), "3i C4 resumed prefill");
+                require_api(perfuse_cuda_collect_step(model.handle, ticket, &tok, 1), "3i C4 resumed collect");
+                std::vector<uint32_t> got = {tok};
+                for (int step = 1; step < 6; ++step) {
+                    uint32_t dp = committed + static_cast<uint32_t>(step);
+                    int32_t dsl = bt[dp / model.block_size] * static_cast<int32_t>(model.block_size) +
+                                  static_cast<int32_t>(dp % model.block_size);
+                    uint32_t sqs[2] = {0u, 1u}, sctx[1] = {dp + 1u}, ssi[1] = {0u};
+                    require_api(perfuse_cuda_submit_step(
+                        model.handle, &tok, 1, nullptr, 0, &dp, 1, &dsl, 1,
+                        sqs, 2, sctx, 1, &sid_res, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+                        ssi, 1, &sid_res, 1, &rep_only, 1, nullptr, 0, &ticket), "3i C4 resumed decode");
+                    require_api(perfuse_cuda_collect_step(model.handle, ticket, &tok, 1), "3i C4 resumed decode collect");
+                    got.push_back(tok);
+                }
+                perfuse_cuda_checkpoint_free(model.handle, ckpt_id);
+                perfuse_cuda_release_seq(model.handle, sid_res);
+
+                std::vector<uint32_t> cold_prefix = kv_prefix;
+                cold_prefix.push_back(probe_tok);
+                auto ref_cold = run_cold_continuation(sid_save + 2, cold_prefix, 6);
+                require(got == ref_cold,
+                        "3i C4 checkpoint restore kind=" + std::to_string(kind) +
+                        " diverged from cold prefill under repetition_penalty!");
+            }
+        }
+        std::printf("[PASS] Test 3i: GPU-resident penalties exact across ordinary, B=1/B=2 spec, rollback, M1 & C4 checkpoints\n");
     }
 }
 
@@ -2377,12 +2535,12 @@ void test_fast_topk_exact_equivalence() {
 }
 
 // ============================================================================
-// Test 6: Direct Kernel Verification of GPU Penalties (Full + Subset + Inline Drafts)
+// Test 6: Direct Kernel Verification of GPU Penalties (Full + Subset + Inline Drafts + I3 uint32_t)
 // ============================================================================
 void test_gpu_penalties_kernels() {
     constexpr int V = 256;
     constexpr int MASK_WORDS = (V + 31) / 32;
-    std::vector<uint16_t> h_gc(V, 0u);
+    std::vector<uint32_t> h_gc(V, 0u);
     std::vector<uint32_t> h_ps(MASK_WORDS, 0u);
     // Token 10: prompt_seen ONLY (gen_cnt = 0) -> ONLY repetition_penalty applies!
     // Token 20: gen_cnt = 2, NOT prompt_seen -> rep_p + presence + 2*frequency apply!
@@ -2413,7 +2571,7 @@ void test_gpu_penalties_kernels() {
     d_slot.upload(std::vector<int32_t>{0}); d_dr.upload(drafts);
 
     apply_penalties_kernel<fp16><<<dim3((V + 1023) / 1024, 3), 256>>>(
-        d_log.as<fp16>(), d_sp.as<GpuSamplingParams>(), d_gc.as<uint16_t>(), d_ps.as<uint32_t>(),
+        d_log.as<fp16>(), d_sp.as<GpuSamplingParams>(), d_gc.as<uint32_t>(), d_ps.as<uint32_t>(),
         d_slot.as<int32_t>(), d_dr.as<uint32_t>(), nullptr, nullptr, nullptr,
         3, V, V, MASK_WORDS, true, -1, 1, 0);
     check_cuda(cudaGetLastError(), "apply_penalties_kernel test");
@@ -2429,7 +2587,381 @@ void test_gpu_penalties_kernels() {
                 "inline draft count mismatch at row " + std::to_string(r));
         require(close(out[r * V + 50], 2.5f), "unseen token must remain untouched");
     }
-    std::printf("[PASS] Test 6: apply_penalties_kernel exact (prompt_seen vs gen_counts, pos/neg rep_p, inline drafts)\n");
+
+    // I3 Regression: gen_counts > 65535 (e.g. 70,000) must NOT saturate at uint16_t max 65,535!
+    {
+        std::vector<uint32_t> gc_hi(V, 0u);
+        gc_hi[60] = 70000u;
+        std::vector<fp16> row_hi(V, __float2half(0.0f));
+        row_hi[60] = __float2half(10.0f);
+        GpuSamplingParams sp_hi{0ULL, 0ULL, 0.7f, 1.0f, 0u, 0.5f, 1e-4f, 1.0f};
+        d_log.upload(row_hi);
+        d_sp.upload(std::vector<GpuSamplingParams>{sp_hi});
+        d_gc.upload(gc_hi);
+        apply_penalties_kernel<fp16><<<dim3((V + 1023) / 1024, 1), 256>>>(
+            d_log.as<fp16>(), d_sp.as<GpuSamplingParams>(), d_gc.as<uint32_t>(), d_ps.as<uint32_t>(),
+            d_slot.as<int32_t>(), nullptr, nullptr, nullptr, nullptr,
+            1, V, V, MASK_WORDS, false, -1, 0, 0);
+        check_cuda(cudaGetLastError(), "I3 high gen_counts apply_penalties");
+        check_cuda(cudaDeviceSynchronize(), "sync I3 high gen_counts");
+        auto out_hi = d_log.download<fp16>(V);
+        // Expected: 10.0 - (0.5 + 70000 * 1e-4) = 10.0 - 7.5 = 2.5 (vs 65535 saturation -> 2.9465).
+        const float got_hi = __half2float(out_hi[60]);
+        require(std::fabs(got_hi - 2.5f) < 1e-2f,
+                "I3 gen_counts=70000 saturated! expected 2.5 got " + std::to_string(got_hi));
+    }
+    std::printf("[PASS] Test 6: apply_penalties_kernel exact (prompt_seen vs gen_counts, pos/neg rep_p, inline drafts, I3 >65535)\n");
+}
+
+// ============================================================================
+// Test 8: Phase-2 Review Regressions (C1 Fast/General Top-P Parity, C2 Unaligned Pack8, I4 T=1e-40 Ties, C3+I1 Dense)
+// ============================================================================
+void test_c1_c2_i4_regressions() {
+    // --- C1: Exact Astra repro (V=248320, S=24576, W=3, T=1.0, top_k=3, top_p=0.014997333288192749) ---
+    // Two 33-tie segments at logit = 1.0 - 5/1024 = 0.9951171875f below token 0 (logit = 1.0f).
+    // With G=1 (single-block) all 67 tied/top tokens overflow FAST_TOPK_MAX=64 -> general path;
+    // with G>1 (multi-SM) each group sees <=34 <= 64 -> Stage 1+2 fast path (finalize_candidate_dist).
+    // Both paths MUST produce identical Top-P cutoff and lossless ~50%/50% distribution (NOT 99.7%)!
+    {
+        constexpr int V = 248320;
+        constexpr int ACTIVE_BLOCKS = 192;
+        constexpr int S = ACTIVE_BLOCKS * 128; // 24,576
+        constexpr int W = 3;
+        constexpr int K = W + 1;
+        constexpr float TOP_P = 0.014997333288192749f;
+        const fp16 L0 = __float2half(1.0f);
+        const fp16 L1 = __float2half(1.0f - 5.0f / 1024.0f);
+        const fp16 L_LOW = __float2half(-20.0f);
+
+        std::vector<uint16_t> active_blocks(ACTIVE_BLOCKS);
+        for (int b = 0; b < ACTIVE_BLOCKS; ++b) active_blocks[b] = static_cast<uint16_t>(b);
+
+        std::vector<fp16> t_row(V, L_LOW);
+        std::vector<fp16> q_row(S, L_LOW);
+        t_row[0] = L0;
+        q_row[0] = L0;
+        for (int i = 1; i <= 33; ++i) {
+            t_row[i] = L1;
+            q_row[i] = L1;
+            t_row[12288 + i] = L1;
+            q_row[12288 + i] = L1;
+        }
+
+        // 1) Bit-exact parity between single-block (general path) and multi-SM (fast path) on S=24576!
+        constexpr int PARITY_TRIALS = 512;
+        DevBuf d_q1, d_p1, d_o_gen, d_o_fast, d_ab, d_slot, d_ph, d_pc, d_qh, d_qc;
+        d_q1.upload(q_row);
+        d_ab.upload(active_blocks);
+        d_slot.upload(std::vector<int32_t>{0});
+        d_o_gen.alloc(sizeof(uint32_t));
+        d_o_fast.alloc(sizeof(uint32_t));
+        d_ph.alloc(static_cast<size_t>(K) * SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
+        d_pc.alloc(static_cast<size_t>(K) * SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
+        d_qh.alloc(static_cast<size_t>(W) * SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
+        d_qc.alloc(static_cast<size_t>(W) * SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
+        SamplingWorkspaceView p_ws{d_ph.as<BlockTopKHeader>(), d_pc.as<TopKCand>(), K, SAMPLING_MULTISM_MAX_GROUPS};
+        SamplingWorkspaceView q_ws{d_qh.as<BlockTopKHeader>(), d_qc.as<TopKCand>(), W, SAMPLING_MULTISM_MAX_GROUPS};
+
+        int draft_cnt0 = 0, draft_cnt1 = 0;
+        for (int t = 0; t < PARITY_TRIALS; ++t) {
+            GpuSamplingParams sp{0xC100001ULL, static_cast<uint64_t>(t), 1.0f, TOP_P, 3u, 0.0f, 0.0f, 1.0f};
+            d_p1.upload(std::vector<GpuSamplingParams>{sp});
+            sample_logits_kernel<fp16><<<1, 256>>>(
+                d_q1.as<fp16>(), d_p1.as<GpuSamplingParams>(), d_o_gen.as<uint32_t>(), 1, S,
+                d_ab.as<uint16_t>(), d_slot.as<int32_t>(), ACTIVE_BLOCKS);
+            check_cuda(launch_sample_logits<fp16>(
+                nullptr, d_q1.as<fp16>(), d_p1.as<GpuSamplingParams>(), d_o_fast.as<uint32_t>(), 1, S, &q_ws,
+                d_ab.as<uint16_t>(), d_slot.as<int32_t>(), ACTIVE_BLOCKS), "C1 fast draft sample");
+            uint32_t g_tok = d_o_gen.download<uint32_t>(1)[0];
+            uint32_t f_tok = d_o_fast.download<uint32_t>(1)[0];
+            require(g_tok == f_tok, "C1 fast vs general sample_logits diverged at trial " + std::to_string(t) +
+                    " (gen=" + std::to_string(g_tok) + " fast=" + std::to_string(f_tok) + ")");
+            if (f_tok == 0u) ++draft_cnt0;
+            else if (f_tok == 1u) ++draft_cnt1;
+            else require(false, "C1 unexpected token " + std::to_string(f_tok));
+        }
+        require(draft_cnt0 > 180 && draft_cnt0 < 332 && draft_cnt1 > 180 && draft_cnt1 < 332,
+                "C1 draft distribution biased! tok0=" + std::to_string(draft_cnt0) +
+                " tok1=" + std::to_string(draft_cnt1));
+
+        // 2) End-to-end speculative verification (W=3, K=4, V=248320, S=24576) using launch_sample_logits +
+        //    launch_speculative_verify over 512 rounds (1536 verified draft positions): tok0 must stay ~50%!
+        std::vector<fp16> t_k(static_cast<size_t>(K) * V);
+        std::vector<fp16> q_w(static_cast<size_t>(W) * S);
+        for (int r = 0; r < K; ++r) std::memcpy(t_k.data() + static_cast<size_t>(r) * V, t_row.data(), V * sizeof(fp16));
+        for (int r = 0; r < W; ++r) std::memcpy(q_w.data() + static_cast<size_t>(r) * S, q_row.data(), S * sizeof(fp16));
+        std::vector<SpecVerifyRowDesc> descs(K);
+        for (int r = 0; r < K; ++r) descs[r] = {0, r < W ? r : -1, r < W ? r : -1, 0};
+
+        DevBuf d_tk, d_qw, d_descs, d_tp, d_qp, d_dr, d_out, d_acc;
+        d_tk.upload(t_k); d_qw.upload(q_w); d_descs.upload(descs);
+        d_dr.alloc(W * sizeof(uint32_t));
+        d_out.alloc(K * sizeof(uint32_t));
+        d_acc.alloc(K * sizeof(uint8_t));
+
+        int ver_cnt0 = 0, ver_cnt1 = 0;
+        constexpr int VER_ROUNDS = 512;
+        for (int rd = 0; rd < VER_ROUNDS; ++rd) {
+            std::vector<GpuSamplingParams> tp(K), qp(W);
+            for (int r = 0; r < K; ++r) {
+                tp[r] = {0xC1DEADULL, static_cast<uint64_t>(rd * K + r), 1.0f, TOP_P, 3u, 0.0f, 0.0f, 1.0f};
+            }
+            for (int r = 0; r < W; ++r) {
+                qp[r] = {0xC1BEEFULL, static_cast<uint64_t>(rd * W + r), 1.0f, TOP_P, 3u, 0.0f, 0.0f, 1.0f};
+            }
+            d_tp.upload(tp);
+            d_qp.upload(qp);
+            for (int r = 0; r < W; ++r) {
+                check_cuda(launch_sample_logits<fp16>(
+                    nullptr, d_qw.as<fp16>() + static_cast<size_t>(r) * S, d_qp.as<GpuSamplingParams>() + r,
+                    d_dr.as<uint32_t>() + r, 1, S, &q_ws,
+                    d_ab.as<uint16_t>(), d_slot.as<int32_t>(), ACTIVE_BLOCKS), "C1 round draft");
+            }
+            check_cuda(launch_speculative_verify<fp16>(
+                nullptr, d_tk.as<fp16>(), d_tp.as<GpuSamplingParams>(), d_descs.as<SpecVerifyRowDesc>(),
+                d_dr.as<uint32_t>(), d_qw.as<fp16>(), d_qp.as<GpuSamplingParams>(), nullptr,
+                d_out.as<uint32_t>(), d_acc.as<uint8_t>(), K, V, W, &p_ws, &q_ws,
+                d_ab.as<uint16_t>(), d_slot.as<int32_t>(), ACTIVE_BLOCKS), "C1 round verify");
+            auto outs = d_out.download<uint32_t>(K);
+            for (int r = 0; r < W; ++r) {
+                if (outs[r] == 0u) ++ver_cnt0;
+                else if (outs[r] == 1u) ++ver_cnt1;
+                else require(false, "C1 verify emitted out-of-nucleus token " + std::to_string(outs[r]));
+            }
+        }
+        require(ver_cnt0 + ver_cnt1 == VER_ROUNDS * W, "C1 verify token count mismatch");
+        const double p0 = static_cast<double>(ver_cnt0) / static_cast<double>(VER_ROUNDS * W);
+        require(p0 > 0.43 && p0 < 0.57,
+                "C1 speculative verify biased! p(tok0)=" + std::to_string(p0));
+        std::printf("[PASS] Test 8a (C1): Fast/general Top-P parity exact (V=%d, S=%d, W=%d, draft=%d/%d, verify p0=%.4f)\n",
+                    V, S, W, draft_cnt0, draft_cnt1, p0);
+    }
+
+    // --- C2: Misaligned Pack8 row address (FP16, row_len=8193, num_rows=2, top_k=3 & top_k=0) ---
+    {
+        constexpr int ROW_LEN = 8193; // odd! Row 1 byte offset = 16386 (NOT 16-byte aligned!)
+        constexpr int NUM_ROWS = 2;
+        std::vector<fp16> rows(NUM_ROWS * ROW_LEN, __float2half(-4.0f));
+        rows[0 * ROW_LEN + 100]  = __float2half(7.5f);
+        rows[0 * ROW_LEN + 5000] = __float2half(5.0f);
+        rows[1 * ROW_LEN + 8192] = __float2half(8.5f); // last element of misaligned row 1
+        rows[1 * ROW_LEN + 4096] = __float2half(6.0f);
+
+        DevBuf d_rows, d_p, d_o, d_hdr, d_cnd;
+        d_rows.upload(rows);
+        d_o.alloc(NUM_ROWS * sizeof(uint32_t));
+        d_hdr.alloc(static_cast<size_t>(NUM_ROWS) * SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
+        d_cnd.alloc(static_cast<size_t>(NUM_ROWS) * SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
+        SamplingWorkspaceView ws{d_hdr.as<BlockTopKHeader>(), d_cnd.as<TopKCand>(), NUM_ROWS, SAMPLING_MULTISM_MAX_GROUPS};
+
+        // Test both fast multi-SM path (top_k=3, top_p=0.1 -> deterministic argmax) and general path (top_k=0).
+        const uint32_t ks[2] = {3u, 0u};
+        for (uint32_t k : ks) {
+            std::vector<GpuSamplingParams> sp(NUM_ROWS, {0xC2ULL, 0ULL, 0.01f, 0.5f, k, 0.0f, 0.0f, 1.0f});
+            d_p.upload(sp);
+            check_cuda(launch_sample_logits<fp16>(
+                nullptr, d_rows.as<fp16>(), d_p.as<GpuSamplingParams>(), d_o.as<uint32_t>(), NUM_ROWS, ROW_LEN, &ws),
+                "C2 launch_sample_logits misaligned row");
+            check_cuda(cudaDeviceSynchronize(), "C2 sync");
+            auto got = d_o.download<uint32_t>(NUM_ROWS);
+            require(got[0] == 100u && got[1] == 8192u,
+                    "C2 misaligned row_len=8193 wrong output (k=" + std::to_string(k) + ")");
+        }
+        std::printf("[PASS] Test 8b (C2): Pack8 16-byte alignment guard safe on FP16 row_len=8193 num_rows=2 (top_k=3 & top_k=0)\n");
+    }
+
+    // --- I4: Tiny positive temperature T=1e-40 on tied maxima [6.5, 6.5, -3, ...] must stay ~50/50 ---
+    {
+        constexpr int V = 32768;
+        constexpr int TRIALS = 512;
+        std::vector<fp16> row(V, __float2half(-3.0f));
+        row[0] = __float2half(6.5f);
+        row[1] = __float2half(6.5f);
+
+        DevBuf d_row, d_p, d_o, d_hdr, d_cnd;
+        d_row.upload(row);
+        d_o.alloc(sizeof(uint32_t));
+        d_hdr.alloc(SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
+        d_cnd.alloc(SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
+        SamplingWorkspaceView ws{d_hdr.as<BlockTopKHeader>(), d_cnd.as<TopKCand>(), 1, SAMPLING_MULTISM_MAX_GROUPS};
+
+        // Check both general path (top_k=0) and fast multi-SM path (top_k=20).
+        const uint32_t ks[2] = {0u, 20u};
+        for (uint32_t k : ks) {
+            int c0 = 0, c1 = 0;
+            for (int t = 0; t < TRIALS; ++t) {
+                GpuSamplingParams sp{0x141414ULL, static_cast<uint64_t>(t), 1e-40f, 1.0f, k, 0.0f, 0.0f, 1.0f};
+                d_p.upload(std::vector<GpuSamplingParams>{sp});
+                check_cuda(launch_sample_logits<fp16>(
+                    nullptr, d_row.as<fp16>(), d_p.as<GpuSamplingParams>(), d_o.as<uint32_t>(), 1, V, &ws),
+                    "I4 T=1e-40 tie sample");
+                uint32_t got = d_o.download<uint32_t>(1)[0];
+                if (got == 0u) ++c0;
+                else if (got == 1u) ++c1;
+                else require(false, "I4 T=1e-40 sampled non-maximum token " + std::to_string(got));
+            }
+            require(c0 > 180 && c1 > 180,
+                    "I4 T=1e-40 tied maxima must remain ~50/50 (k=" + std::to_string(k) +
+                    " got " + std::to_string(c0) + "/" + std::to_string(c1) + ")");
+            std::printf("[PASS] Test 8c (I4): T=1e-40 tied maxima stochastic 50/50 (top_k=%u: %d/%d)\n", k, c0, c1);
+        }
+    }
+}
+
+// ============================================================================
+// Test 9: Dense Qwen3 Penalty Slot Reuse (C3), Pure KV Hit Seeding (C3), & Preemption gen_counts (I1)
+// ============================================================================
+void test_dense_penalty_slot_and_seeding() {
+    PerfuseCudaModelConfig cfg{};
+    cfg.vocab_size = 256;
+    cfg.hidden_size = 64;
+    cfg.intermediate_size = 128;
+    cfg.num_hidden_layers = 1;
+    cfg.num_attention_heads = 2;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 32;
+    cfg.max_seq_len = 128;
+    cfg.rms_norm_eps = 1e-6f;
+    cfg.rope_theta = 100000.0f;
+    cfg.tie_word_embeddings = 1;
+
+    uint64_t handle = 0;
+    require_api(perfuse_cuda_create(&cfg, &handle), "dense create");
+    struct Guard {
+        uint64_t h;
+        ~Guard() { if (h) perfuse_cuda_destroy(h); }
+    } guard{handle};
+
+    std::mt19937 rng(98765);
+    std::normal_distribution<float> norm(0.0f, 0.25f);
+    auto load_bf16 = [&](const std::string& name, std::initializer_list<int64_t> shape, float bias = 0.0f) {
+        std::vector<int64_t> sh(shape);
+        int64_t n = 1;
+        for (int64_t d : sh) n *= d;
+        std::vector<uint16_t> data(static_cast<size_t>(n));
+        for (int64_t i = 0; i < n; ++i) {
+            data[i] = __bfloat16_as_ushort(__float2bfloat16(bias + norm(rng)));
+        }
+        require_api(perfuse_cuda_load_weight(
+            handle, reinterpret_cast<const uint8_t*>(name.data()), name.size(),
+            0u, sh.data(), sh.size(), reinterpret_cast<const uint8_t*>(data.data()), data.size() * 2),
+            "dense load " + name);
+    };
+
+    const int64_t V = cfg.vocab_size, H = cfg.hidden_size, I = cfg.intermediate_size, D = cfg.head_dim;
+    const int64_t Q = cfg.num_attention_heads * D, KV = cfg.num_key_value_heads * D;
+    load_bf16("model.embed_tokens.weight", {V, H});
+    load_bf16("model.norm.weight", {H}, 1.0f);
+    load_bf16("model.layers.0.input_layernorm.weight", {H}, 1.0f);
+    load_bf16("model.layers.0.post_attention_layernorm.weight", {H}, 1.0f);
+    load_bf16("model.layers.0.self_attn.q_norm.weight", {D}, 1.0f);
+    load_bf16("model.layers.0.self_attn.k_norm.weight", {D}, 1.0f);
+    load_bf16("model.layers.0.self_attn.q_proj.weight", {Q, H});
+    load_bf16("model.layers.0.self_attn.k_proj.weight", {KV, H});
+    load_bf16("model.layers.0.self_attn.v_proj.weight", {KV, H});
+    load_bf16("model.layers.0.self_attn.o_proj.weight", {H, Q});
+    load_bf16("model.layers.0.mlp.gate_proj.weight", {I, H});
+    load_bf16("model.layers.0.mlp.up_proj.weight", {I, H});
+    load_bf16("model.layers.0.mlp.down_proj.weight", {H, I});
+
+    constexpr uint32_t BLOCK_SIZE = 16;
+    constexpr uint32_t NUM_BLOCKS = 16;
+    require_api(perfuse_cuda_finalize(handle, NUM_BLOCKS, BLOCK_SIZE), "dense finalize");
+
+    auto run_step = [&](uint64_t sid, const std::vector<uint32_t>& toks, uint32_t start_pos,
+                        const std::vector<int32_t>& bt, PerfuseCudaSamplingParams sp) -> uint32_t {
+        const size_t T = toks.size();
+        std::vector<uint32_t> pos(T);
+        std::vector<int32_t> slots(T);
+        for (size_t i = 0; i < T; ++i) {
+            uint32_t p = start_pos + static_cast<uint32_t>(i);
+            pos[i] = p;
+            slots[i] = bt[p / BLOCK_SIZE] * static_cast<int32_t>(BLOCK_SIZE) + static_cast<int32_t>(p % BLOCK_SIZE);
+        }
+        uint32_t qs[2] = {0u, static_cast<uint32_t>(T)};
+        uint32_t ctx[1] = {start_pos + static_cast<uint32_t>(T)};
+        uint32_t si[1] = {static_cast<uint32_t>(T - 1)};
+        uint32_t ticket = 0, tok = 0;
+        require_api(perfuse_cuda_submit_step(
+            handle, toks.data(), T, nullptr, 0, pos.data(), T, slots.data(), T,
+            qs, 2, ctx, 1, &sid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+            si, 1, &sid, 1, &sp, 1, nullptr, 0, &ticket), "dense submit_step");
+        require_api(perfuse_cuda_collect_step(handle, ticket, &tok, 1), "dense collect_step");
+        return tok;
+    };
+
+    const std::vector<int32_t> bt0 = {0, 1, 2, 3};
+    const std::vector<int32_t> bt1 = {4, 5, 6, 7};
+    const std::vector<uint32_t> prompt = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180};
+    const PerfuseCudaSamplingParams pen{0.0f, 1.0f, 0u, 0u, 1.2f, 0.9f, 2.8f};
+
+    // Baseline uninterrupted generation on fresh seq 1 (cold start, 8 tokens).
+    std::vector<uint32_t> base;
+    {
+        uint32_t tok = run_step(1, prompt, 0u, bt0, pen);
+        base.push_back(tok);
+        for (int i = 1; i < 8; ++i) {
+            tok = run_step(1, {tok}, static_cast<uint32_t>(prompt.size() + i - 1), bt0, pen);
+            base.push_back(tok);
+        }
+        perfuse_cuda_release_seq(handle, 1);
+    }
+
+    // 1) C3: Pure KV prefix hit on a REUSED standalone slot!
+    //    First pollute slot 0 with a heavy prompt full of many tokens (seq 2), release seq 2,
+    //    then populate KV block 0 (first 16 tokens) into bt1, release seq 3, then run seq 4
+    //    starting at pos=16 (pure KV hit on bt1[0]) seeded via perfuse_cuda_seed_penalty_state!
+    {
+        std::vector<uint32_t> polluter(48);
+        std::iota(polluter.begin(), polluter.end(), 1u);
+        (void)run_step(2, polluter, 0u, bt0, pen);
+        perfuse_cuda_release_seq(handle, 2);
+
+        // Populate KV block 0 of bt1 with prompt[0..15].
+        std::vector<uint32_t> prefix16(prompt.begin(), prompt.begin() + 16);
+        (void)run_step(3, prefix16, 0u, bt1, pen);
+        perfuse_cuda_release_seq(handle, 3);
+
+        // Seq 4 reuses standalone slot 0 and starts at start_pos=16 (pure KV hit!).
+        require_api(perfuse_cuda_seed_penalty_state(
+            handle, 4, prefix16.data(), prefix16.size(), nullptr, 0, 1u), "C3 seed pure KV hit");
+        std::vector<uint32_t> suffix(prompt.begin() + 16, prompt.end());
+        std::vector<uint32_t> hit_out;
+        uint32_t tok = run_step(4, suffix, 16u, bt1, pen);
+        hit_out.push_back(tok);
+        for (int i = 1; i < 8; ++i) {
+            tok = run_step(4, {tok}, static_cast<uint32_t>(prompt.size() + i - 1), bt1, pen);
+            hit_out.push_back(tok);
+        }
+        perfuse_cuda_release_seq(handle, 4);
+        require(hit_out == base, "C3 Dense pure KV hit on reused slot diverged from cold baseline!");
+    }
+
+    // 2) I1: Preemption cold re-entry preserves gen_counts across full re-prefill!
+    {
+        std::vector<uint32_t> resumed;
+        uint32_t tok = run_step(5, prompt, 0u, bt0, pen);
+        resumed.push_back(tok);
+        for (int i = 1; i < 4; ++i) {
+            tok = run_step(5, {tok}, static_cast<uint32_t>(prompt.size() + i - 1), bt0, pen);
+            resumed.push_back(tok);
+        }
+        // Preempt seq 5 (drops penalty slot & compute state), then re-seed gen_counts before cold re-prefill!
+        perfuse_cuda_preempt_seq(handle, 5);
+        require_api(perfuse_cuda_seed_penalty_state(
+            handle, 5, nullptr, 0, resumed.data(), resumed.size(), 1u), "I1 seed preempted gen_counts");
+        std::vector<uint32_t> replay = prompt;
+        replay.insert(replay.end(), resumed.begin(), resumed.end());
+        tok = run_step(5, replay, 0u, bt0, pen);
+        resumed.push_back(tok);
+        for (int i = 5; i < 8; ++i) {
+            tok = run_step(5, {tok}, static_cast<uint32_t>(prompt.size() + i - 1), bt0, pen);
+            resumed.push_back(tok);
+        }
+        perfuse_cuda_release_seq(handle, 5);
+        require(resumed == base, "I1 Dense preempted re-entry lost gen_counts and diverged from uninterrupted baseline!");
+    }
+    std::printf("[PASS] Test 9 (C3+I1): Dense slot reuse reset, pure KV hit penalty seeding & preemption gen_counts exact\n");
 }
 
 // ============================================================================
@@ -2535,6 +3067,8 @@ int main() {
         test_subset_draft_head_lossless();
         test_fast_topk_exact_equivalence();
         test_gpu_penalties_kernels();
+        test_c1_c2_i4_regressions();
+        test_dense_penalty_slot_and_seeding();
         bench_sampling_and_verify_248k();
         std::printf("ALL GENERAL SPECULATIVE DECODING TESTS PASSED\n");
         return 0;

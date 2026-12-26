@@ -28,7 +28,7 @@ Default request parameters (overridden per field by client requests)
   --seed N                   RNG seed, 0 uses a random seed (default 0)
   --presence-penalty F       Presence penalty in [-2, 2] (default 0.0)
   --frequency-penalty F      Frequency penalty in [-2, 2] (default 0.0)
-  --repetition-penalty F     Repetition penalty in (0, 2] (default 1.0)
+  --repetition-penalty F     Repetition penalty > 0 (default 1.0)
   --max-tokens N             Generation limit (default 512 chat, 256 completion)
 
 Qwen4 speculative decoding with --draft-model mtp

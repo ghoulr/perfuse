@@ -128,7 +128,7 @@ priv fn parse_sampling(cur: std.json.Cursor, defaults: core.SamplingParams) -> c
     if cur.opt_field("repetition_penalty")? is .Some(c) {
         let v = c.as_f64()?
         if !core.SamplingParams.valid_repetition_penalty(v) {
-            fail Error.BadRequest { msg: "'repetition_penalty' must be in (0, 2]" }
+            fail Error.BadRequest { msg: "'repetition_penalty' must be a positive finite float" }
         }
         params.repetition_penalty = v.to_f32()
     }

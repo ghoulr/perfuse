@@ -322,6 +322,13 @@ pub service ModelRunner {
     fn preempt_seq(handle: u64, seq_id: u64) {
         ModelRunner.release_seq(handle, seq_id)
     }
+    fn seed_penalty_state(
+        _handle: u64,
+        _seq_id: u64,
+        _seen_tokens: [u32],
+        _gen_tokens: [u32],
+        _reset_first: bool,
+    ) fails { EngineError } {}
     fn release_seq(handle: u64, seq_id: u64)
     fn destroy_model(handle: u64)
 }
@@ -578,6 +585,16 @@ pub fn LoadedModel.configure_state_pool(
 
 pub fn LoadedModel.state_pool_info(m: LoadedModel) -> StatePoolInfo needs { ModelRunner } fails { EngineError } {
     ModelRunner.state_pool_info(m.handle)?
+}
+
+pub fn LoadedModel.seed_penalty_state(
+    m: LoadedModel,
+    seq_id: u64,
+    seen_tokens: [u32],
+    gen_tokens: [u32],
+    reset_first: bool,
+) needs { ModelRunner } fails { EngineError } {
+    ModelRunner.seed_penalty_state(m.handle, seq_id, seen_tokens, gen_tokens, reset_first)?
 }
 
 pub fn LoadedModel.save_checkpoint(

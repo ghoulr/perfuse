@@ -13,7 +13,7 @@ priv const HELP: str = r#"Usage: perfuse-cli --model DIR (--prompt TEXT | --ids 
   --seed N                   RNG seed, 0 uses a random seed (default 0)
   --presence-penalty F       Presence penalty in [-2, 2] (default 0.0)
   --frequency-penalty F      Frequency penalty in [-2, 2] (default 0.0)
-  --repetition-penalty F     Repetition penalty in (0, 2] (default 1.0)
+  --repetition-penalty F     Repetition penalty > 0 (default 1.0)
   --max-seq-len N            Context limit (default 2048)
   --kv-cache-dtype fp16|int4 KV format (default fp16; int4 for Qwen4)
   --image-max-pixels N       Per-image encoder pixel cap (default 0 uses the model limit)

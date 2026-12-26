@@ -531,7 +531,7 @@ struct MtpProposer {
                 : nullptr;
 
             qwen4_mtp::Engine::DraftPenaltyArgs pen_args{};
-            pen_args.gen_counts_pool = st.penalty_state.gen_counts.template as<uint16_t>();
+            pen_args.gen_counts_pool = st.penalty_state.gen_counts.template as<uint32_t>();
             pen_args.prompt_seen_pool = st.penalty_state.prompt_seen.template as<uint32_t>();
             pen_args.row_seq_slots = ws.d_mtp_step_slots.as<int32_t>();
             pen_args.inline_tokens = (k > 0) ? mtp.d_draft_tokens.as<uint32_t>() : nullptr;

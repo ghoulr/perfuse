@@ -805,13 +805,14 @@ test "sampling penalty flags validate bounds and defaults" {
     assert p.presence_penalty == -2.0f32 && p.frequency_penalty == 1.25f32 && p.repetition_penalty == 1.15f32
     p.set_flag("--presence-penalty", "2.0")?
     p.set_flag("--frequency-penalty", "-2.0")?
-    p.set_flag("--repetition-penalty", "2.0")?
+    p.set_flag("--repetition-penalty", "2.5")?
+    assert p.repetition_penalty == 2.5f32
 
     for bad in ["-2.001", "2.001", "nan", "inf", "-inf", "abc"] {
         assert (try p.set_flag("--presence-penalty", bad)).is_err()
         assert (try p.set_flag("--frequency-penalty", bad)).is_err()
     }
-    for bad in ["0", "-0.1", "1e-50", "2.001", "nan", "inf", "-inf", "abc"] {
+    for bad in ["0", "-0.1", "1e-50", "1e39", "nan", "inf", "-inf", "abc"] {
         assert (try p.set_flag("--repetition-penalty", bad)).is_err()
     }
 }

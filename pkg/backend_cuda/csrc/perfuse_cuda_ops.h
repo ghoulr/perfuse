@@ -562,6 +562,22 @@ void perfuse_cuda_kv_host_free(
 );
 
 void perfuse_cuda_preempt_seq(uint64_t handle, uint64_t seq_id);
+/*
+ * Seeds GPU-resident sampling penalty state for a sequence (used on dense KV prefix cache hits
+ * and post-preemption re-entry so prompt_seen and gen_counts remain exact).
+ * - reset_first != 0 resets both prompt_seen and gen_counts before seeding.
+ * - seen_tokens_ptr marks non-vision tokens into prompt_seen (tokens >= vocab_size ignored).
+ * - gen_tokens_ptr increments gen_counts for previously generated tokens.
+ */
+int32_t perfuse_cuda_seed_penalty_state(
+    uint64_t handle,
+    uint64_t seq_id,
+    const uint32_t* seen_tokens_ptr,
+    size_t seen_tokens_len,
+    const uint32_t* gen_tokens_ptr,
+    size_t gen_tokens_len,
+    uint8_t reset_first
+);
 void perfuse_cuda_destroy(uint64_t handle);
 
 #ifdef __cplusplus

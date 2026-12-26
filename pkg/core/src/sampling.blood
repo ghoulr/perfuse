@@ -43,7 +43,7 @@ pub fn SamplingParams.valid_penalty(value: f64) -> bool {
 }
 
 pub fn SamplingParams.valid_repetition_penalty(value: f64) -> bool {
-    value.to_f32() > 0.0f32 && value <= 2.0
+    value > 0.0 && value.to_f32() > 0.0f32 && value <= 3.4028234663852885e38
 }
 
 pub fn SamplingParams.set_flag(mut params: SamplingParams, flag: str, value: str) fails { EngineError } {

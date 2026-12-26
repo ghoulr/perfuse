@@ -471,7 +471,7 @@ struct Engine {
     }
 
     struct DraftPenaltyArgs {
-        const uint16_t* gen_counts_pool = nullptr;
+        const uint32_t* gen_counts_pool = nullptr;
         const uint32_t* prompt_seen_pool = nullptr;
         const int32_t* row_seq_slots = nullptr;
         const uint32_t* inline_tokens = nullptr;
