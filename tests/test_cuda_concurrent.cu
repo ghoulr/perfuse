@@ -538,7 +538,8 @@ double cosine_similarity_fp16(const uint16_t* a, const uint16_t* b, size_t n, fl
         max_abs = std::max(max_abs, std::fabs(fa - fb));
     }
     if (out_max_abs) *out_max_abs = max_abs;
-    return (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 1.0;
+    if (na > 0.0 && nb > 0.0) return dot / (std::sqrt(na) * std::sqrt(nb));
+    return (na == 0.0 && nb == 0.0) ? 1.0 : 0.0;
 }
 
 // ============================================================================
@@ -608,12 +609,13 @@ void test_decode_graphs_bit_exact() {
         std::vector<SeqState*> sg(B), se(B);
         for (int i = 0; i < B; ++i) { sg[i] = &seqs_g[i]; se[i] = &seqs_e[i]; }
 
-        // 4 steps per B: covers both PLE double-buffer slots (0, 1), capture + replay, and block growth.
-        for (int step = 0; step < 4; ++step) {
+        // 7 steps per B: steps 0..3 hit identical (skip_sample=false, ple_slot=0/1) keys twice each
+        // (capture + actual replay); steps 4..6 hit (skip_sample=true, ple_slot=0/1) with capture + replay.
+        for (int step = 0; step < 7; ++step) {
             std::vector<std::vector<uint32_t>> toks(B);
             std::vector<PerfuseCudaSamplingParams> samp(B);
-            const bool use_penalties = (step == 2);
-            const bool use_mask = (step == 3);
+            const bool use_penalties = (step == 4 || step == 6);
+            const bool use_mask = (step == 5 || step == 6);
             for (int i = 0; i < B; ++i) {
                 toks[i] = {static_cast<uint32_t>((step * 31 + i * 13 + 9) % sp.vocab_size)};
                 samp[i] = greedy_sampling(use_penalties);
@@ -701,38 +703,61 @@ void test_decode_graphs_bit_exact() {
         }
     }
 
-    // --- Part 1D: Buffer growth / invalidation & recapture (B = 2 -> 8 -> 16 -> 2 + export toggle) ---
+    // --- Part 1D: True recurrent pool growth (>32 seqs), invalidation & recapture (B = 2 -> 8 -> 16 -> 2) ---
     {
-        // Release seq 4..7 and allocate brand-new seqs 20..25 to force recurrent pool growth & recapture.
+        // Release seq 4..7, then allocate 24 brand-new sequences (ids 200..223) so active count exceeds 32
+        // and forces recurrent pool reallocation -> invalidate_decode() -> clean recapture & replay.
         for (int i = 4; i < 8; ++i) {
             perfuse_cuda_release_seq(graph_m.handle, seqs_g[i].id);
             perfuse_cuda_release_seq(eager_m.handle, seqs_e[i].id);
         }
-        // Toggle export mask off then back on -> forces invalidate_decode() and clean recapture.
-        require_api(perfuse_cuda_configure_qwen4_hidden_export(graph_m.handle, 0ULL), "disable export (graph)");
-        require_api(perfuse_cuda_configure_qwen4_hidden_export(eager_m.handle, 0ULL), "disable export (eager)");
+        std::vector<SeqState> extra_g(24), extra_e(24);
+        for (int i = 0; i < 24; ++i) {
+            extra_g[i].id = 200u + static_cast<uint64_t>(i);
+            extra_e[i].id = 200u + static_cast<uint64_t>(i);
+            std::vector<uint32_t> p = {static_cast<uint32_t>((i * 5 + 3) % sp.vocab_size),
+                                       static_cast<uint32_t>((i * 7 + 9) % sp.vocab_size)};
+            std::vector<SeqState*> sg = {&extra_g[i]};
+            std::vector<SeqState*> se = {&extra_e[i]};
+            auto rg = run_batch_step(graph_m, alloc_g, sg, {p}, {greedy_sampling()}, false, export_layer);
+            auto re = run_batch_step(eager_m, alloc_e, se, {p}, {greedy_sampling()}, true, export_layer);
+            require(rg.tokens == re.tokens, "extra seq prime mismatch " + std::to_string(i));
+        }
 
-        std::vector<int> seq_order = {2, 8, 16, 2};
-        for (int B : seq_order) {
-            std::vector<SeqState*> sg, se;
-            for (int i = 0; i < B; ++i) {
-                int idx = (i < 4) ? i : (i + 4);
-                if (idx >= 16) idx = i;
-                sg.push_back(&seqs_g[idx]);
-                se.push_back(&seqs_e[idx]);
+        // Toggle export mask off, run recapture across B = 2 -> 8 -> 16 -> 2 (twice on B=2 for replay),
+        // then re-enable export mask and verify recapture + replay with export enabled.
+        for (int pass = 0; pass < 2; ++pass) {
+            const uint64_t mask = (pass == 0) ? 0ULL : (1ULL << export_layer);
+            const int exp_layer = (pass == 0) ? -1 : export_layer;
+            require_api(perfuse_cuda_configure_qwen4_hidden_export(graph_m.handle, mask), "toggle export (graph)");
+            require_api(perfuse_cuda_configure_qwen4_hidden_export(eager_m.handle, mask), "toggle export (eager)");
+
+            std::vector<int> seq_order = {2, 8, 16, 2, 2};
+            for (size_t step_i = 0; step_i < seq_order.size(); ++step_i) {
+                int B = seq_order[step_i];
+                std::vector<SeqState*> sg, se;
+                for (int i = 0; i < B; ++i) {
+                    int ex = static_cast<int>((step_i * 3 + i) % extra_g.size());
+                    sg.push_back(&extra_g[ex]);
+                    se.push_back(&extra_e[ex]);
+                }
+                std::vector<std::vector<uint32_t>> toks(B);
+                std::vector<PerfuseCudaSamplingParams> samp(B, greedy_sampling());
+                for (int i = 0; i < B; ++i) {
+                    toks[i] = {static_cast<uint32_t>((pass * 37 + step_i * 13 + i * 5 + 1) % sp.vocab_size)};
+                }
+                auto rg = run_batch_step(graph_m, alloc_g, sg, toks, samp, false, exp_layer);
+                auto re = run_batch_step(eager_m, alloc_e, se, toks, samp, true, exp_layer);
+                require(rg.tokens == re.tokens, "invalidation recapture mismatch B=" + std::to_string(B));
+                if (exp_layer >= 0) {
+                    require(rg.exported_rows == static_cast<uint32_t>(B), "re-enabled export rows mismatch");
+                    require(rg.exported_hidden == re.exported_hidden, "re-enabled export hidden mismatch");
+                }
             }
-            // Deduplicate if B == 16: use 0..3, 8..19 (16 distinct active seqs)
-            if (B == 16) {
-                sg.clear(); se.clear();
-                for (int i = 0; i < 4; ++i) { sg.push_back(&seqs_g[i]); se.push_back(&seqs_e[i]); }
-                for (int i = 8; i < 20; ++i) { sg.push_back(&seqs_g[i]); se.push_back(&seqs_e[i]); }
-            }
-            std::vector<std::vector<uint32_t>> toks(B);
-            std::vector<PerfuseCudaSamplingParams> samp(B, greedy_sampling());
-            for (int i = 0; i < B; ++i) toks[i] = {static_cast<uint32_t>((B * 11 + i * 5 + 1) % sp.vocab_size)};
-            auto rg = run_batch_step(graph_m, alloc_g, sg, toks, samp, false, -1);
-            auto re = run_batch_step(eager_m, alloc_e, se, toks, samp, true, -1);
-            require(rg.tokens == re.tokens, "invalidation recapture mismatch B=" + std::to_string(B));
+        }
+        for (int i = 0; i < 24; ++i) {
+            perfuse_cuda_release_seq(graph_m.handle, extra_g[i].id);
+            perfuse_cuda_release_seq(eager_m.handle, extra_e[i].id);
         }
     }
 
@@ -860,9 +885,11 @@ void test_decode_graphs_h2048_geometry() {
         for (int B : batches) {
             std::vector<SeqState*> v(B);
             for (int i = 0; i < B; ++i) v[i] = &seqs[i];
-            for (int step = 0; step < 3; ++step) {
+            // 5 steps: steps 0..3 reuse identical (skip_sample=false, ple_slot=0/1) keys (capture + replay),
+            // step 4 exercises penalties (skip_sample=true).
+            for (int step = 0; step < 5; ++step) {
                 std::vector<std::vector<uint32_t>> toks(B);
-                std::vector<PerfuseCudaSamplingParams> samp(B, greedy_sampling(step == 2));
+                std::vector<PerfuseCudaSamplingParams> samp(B, greedy_sampling(step == 4));
                 for (int i = 0; i < B; ++i) {
                     toks[i] = {static_cast<uint32_t>((B * 7 + step * 29 + i * 5) % sp.vocab_size)};
                 }
@@ -921,23 +948,26 @@ void test_mixed_prefill_qsa_mma_and_int8() {
 
             SeqState s_pref{1, 0, {}}, s_dec_sparse{2, 0, {}}, s_dec_dense{3, 0, {}};
 
-            // Prime s_pref to 2000 tokens, s_dec_sparse to 2064 tokens (> 2051), s_dec_dense to 48 tokens (<= 2051).
+            // Prime BOTH s_pref and s_dec_sparse past qsa_sparse_threshold (2051) so boundary MMA tiles
+            // genuinely execute multiple sparse sequences sharing tile smem (and s_dec_dense stays dense <= 2051).
             auto prime_seq = [&](SeqState& s, int total, uint32_t salt) {
-                for (int off = 0; off < total; off += 500) {
-                    int n = std::min(500, total - off);
+                for (int off = 0; off < total; off += 516) {
+                    int n = std::min(516, total - off);
                     std::vector<uint32_t> chunk(n);
                     for (int i = 0; i < n; ++i) chunk[i] = static_cast<uint32_t>((salt + off + i * 3) % sp.vocab_size);
                     std::vector<SeqState*> v = {&s};
                     (void)run_batch_step(m, alloc, v, {chunk}, {greedy_sampling()}, false, -1);
                 }
             };
-            prime_seq(s_pref, 2000, 11u);
+            prime_seq(s_pref, 2064, 11u);
             prime_seq(s_dec_sparse, 2064, perturb_neighbors ? 173u : 29u);
             prime_seq(s_dec_dense, 48, perturb_neighbors ? 211u : 53u);
 
-            // Long prefill chunk of 256 tokens (ctx 2000 -> 2256 > 2051, q_len = 256 >= 128 -> hits use_qsa_mma!)
-            std::vector<uint32_t> pref_chunk(256);
-            for (int i = 0; i < 256; ++i) pref_chunk[i] = static_cast<uint32_t>((71 + i * 5) % sp.vocab_size);
+            // Long prefill chunk of 283 tokens (ctx 2064 -> 2347, T=285 -> chunk 0 ct=256, chunk 1 t0=256 ct=29 >= 16!)
+            // Covers: multi-sparse tile smem reuse, non-zero t_offset=256, and partial tail MMA tile (13 rows).
+            constexpr int PREF_LEN = 283;
+            std::vector<uint32_t> pref_chunk(PREF_LEN);
+            for (int i = 0; i < PREF_LEN; ++i) pref_chunk[i] = static_cast<uint32_t>((71 + i * 5) % sp.vocab_size);
             std::vector<uint32_t> dec_sp_tok = {perturb_neighbors ? 99u : 17u};
             std::vector<uint32_t> dec_dn_tok = {perturb_neighbors ? 123u : 43u};
 
@@ -950,16 +980,20 @@ void test_mixed_prefill_qsa_mma_and_int8() {
             } res;
 
             if (chunked_scalar_ref) {
-                // Scalar QSA reference: run prefill in 4 chunks of 64 (max_q_len = 64 < 128 -> scalar kernel!)
-                // and decodes individually.
+                // Scalar QSA reference: run prefill in chunks <= 64 (< 128 -> scalar kernel!) and decodes individually.
                 StepResult rp;
-                for (int c = 0; c < 4; ++c) {
-                    std::vector<uint32_t> sub(pref_chunk.begin() + c * 64, pref_chunk.begin() + (c + 1) * 64);
+                int last_chunk_len = 0;
+                for (int off = 0; off < PREF_LEN; off += 64) {
+                    int n = std::min(64, PREF_LEN - off);
+                    std::vector<uint32_t> sub(pref_chunk.begin() + off, pref_chunk.begin() + off + n);
                     std::vector<SeqState*> v = {&s_pref};
                     rp = run_batch_step(m, alloc, v, {sub}, {greedy_sampling()}, false, 1);
+                    last_chunk_len = n;
                 }
                 res.pref_tok = rp.tokens[0];
-                res.pref_last_hidden.assign(rp.exported_hidden.begin() + 63 * hc_h, rp.exported_hidden.begin() + 64 * hc_h);
+                res.pref_last_hidden.assign(
+                    rp.exported_hidden.begin() + (last_chunk_len - 1) * hc_h,
+                    rp.exported_hidden.begin() + last_chunk_len * hc_h);
                 {
                     std::vector<SeqState*> v = {&s_dec_sparse};
                     auto rd = run_batch_step(m, alloc, v, {dec_sp_tok}, {greedy_sampling()}, false, 1);
@@ -978,17 +1012,17 @@ void test_mixed_prefill_qsa_mma_and_int8() {
             std::vector<SeqState*> seqs;
             std::vector<std::vector<uint32_t>> toks;
             if (order_decode_first) {
-                // [dec_sparse(1), dec_dense(1), prefill(256)]: M-block 0 straddles all 3 sequences!
+                // [dec_sparse(1), dec_dense(1), prefill(283)]: M-block 0 straddles 2 sparse seqs + 1 dense seq!
                 seqs = {&s_dec_sparse, &s_dec_dense, &s_pref};
                 toks = {dec_sp_tok, dec_dn_tok, pref_chunk};
             } else {
-                // [prefill(256), dec_sparse(1), dec_dense(1)]
+                // [prefill(283), dec_sparse(1), dec_dense(1)]: chunk 1 (t0=256, ct=29) tail tile straddles all 3!
                 seqs = {&s_pref, &s_dec_sparse, &s_dec_dense};
                 toks = {pref_chunk, dec_sp_tok, dec_dn_tok};
             }
             auto r = run_batch_step(m, alloc, seqs, toks,
                                     {greedy_sampling(), greedy_sampling(), greedy_sampling()}, false, 1);
-            require(r.exported_rows == 258u, "mixed batch exported_rows == 258");
+            require(r.exported_rows == static_cast<uint32_t>(PREF_LEN + 2), "mixed batch exported_rows == 285");
 
             if (order_decode_first) {
                 res.dec_sp_tok_out = r.tokens[0];
@@ -996,14 +1030,22 @@ void test_mixed_prefill_qsa_mma_and_int8() {
                 res.pref_tok = r.tokens[2];
                 res.dec_sp_hidden.assign(r.exported_hidden.begin() + 0 * hc_h, r.exported_hidden.begin() + 1 * hc_h);
                 res.dec_dn_hidden.assign(r.exported_hidden.begin() + 1 * hc_h, r.exported_hidden.begin() + 2 * hc_h);
-                res.pref_last_hidden.assign(r.exported_hidden.begin() + 257 * hc_h, r.exported_hidden.begin() + 258 * hc_h);
+                res.pref_last_hidden.assign(
+                    r.exported_hidden.begin() + (PREF_LEN + 1) * hc_h,
+                    r.exported_hidden.begin() + (PREF_LEN + 2) * hc_h);
             } else {
                 res.pref_tok = r.tokens[0];
                 res.dec_sp_tok_out = r.tokens[1];
                 res.dec_dn_tok_out = r.tokens[2];
-                res.pref_last_hidden.assign(r.exported_hidden.begin() + 255 * hc_h, r.exported_hidden.begin() + 256 * hc_h);
-                res.dec_sp_hidden.assign(r.exported_hidden.begin() + 256 * hc_h, r.exported_hidden.begin() + 257 * hc_h);
-                res.dec_dn_hidden.assign(r.exported_hidden.begin() + 257 * hc_h, r.exported_hidden.begin() + 258 * hc_h);
+                res.pref_last_hidden.assign(
+                    r.exported_hidden.begin() + (PREF_LEN - 1) * hc_h,
+                    r.exported_hidden.begin() + PREF_LEN * hc_h);
+                res.dec_sp_hidden.assign(
+                    r.exported_hidden.begin() + PREF_LEN * hc_h,
+                    r.exported_hidden.begin() + (PREF_LEN + 1) * hc_h);
+                res.dec_dn_hidden.assign(
+                    r.exported_hidden.begin() + (PREF_LEN + 1) * hc_h,
+                    r.exported_hidden.begin() + (PREF_LEN + 2) * hc_h);
             }
             return res;
         };
@@ -1135,7 +1177,36 @@ void test_mixed_prefill_qsa_mma_and_int8() {
         require(r_compact.tokens[0] == r_compact_pert.tokens[0],
                 "INT8 compact HC mixed prefill token contaminated by decode neighbors");
 
-        std::printf("[PASS] Mixed-batch INT8 prefill (H=2048, T=258 & T=514 compact HC, prefill+2 decodes): "
+        // 3) Pure-decode batch with T = num_seqs = 256 (max_q_len == 1) must NOT enter approximate INT8!
+        {
+            auto run_pure_decode_256 = [&](bool enable_int8) {
+                SyntheticSpec cur = sp;
+                cur.int8_prefill = enable_int8;
+                cur.num_kv_blocks = 300; // 256 seqs x 1 block each
+                SyntheticQwen4 m;
+                m.build(cur);
+                require_api(perfuse_cuda_configure_qwen4_hidden_export(m.handle, 1ULL << 1), "export pure decode 256");
+                BlockAllocator alloc{0, cur.num_kv_blocks, cur.block_size};
+                std::vector<SeqState> seqs(256);
+                std::vector<SeqState*> ptrs(256);
+                std::vector<std::vector<uint32_t>> toks(256);
+                std::vector<PerfuseCudaSamplingParams> samps(256, greedy_sampling());
+                for (int i = 0; i < 256; ++i) {
+                    seqs[i].id = 3000u + static_cast<uint64_t>(i);
+                    ptrs[i] = &seqs[i];
+                    toks[i] = {static_cast<uint32_t>((i * 13 + 7) % cur.vocab_size)};
+                }
+                return run_batch_step(m, alloc, ptrs, toks, samps, false, 1);
+            };
+            auto r_d256_fp16 = run_pure_decode_256(false);
+            auto r_d256_i8 = run_pure_decode_256(true);
+            require(r_d256_fp16.tokens == r_d256_i8.tokens,
+                    "pure decode B=256 must NOT enter INT8 (token mismatch)");
+            require(r_d256_fp16.exported_hidden == r_d256_i8.exported_hidden,
+                    "pure decode B=256 must NOT enter INT8 (hidden mismatch)");
+        }
+
+        std::printf("[PASS] Mixed-batch INT8 prefill (H=2048, T=258 & T=514 compact HC, prefill+2 decodes, B=256 pure decode exact): "
                     "zero cross-seq diff, cos=(%.5f, %.5f, %.5f)\n",
                     cos_pref, cos_d1, cos_d2);
     }

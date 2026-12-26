@@ -5306,7 +5306,7 @@ struct Engine {
         }
 
         // 2. Decoder layers
-        const bool int8 = model_cfg.int8_prefill && T >= 256 && !verify && !media;
+        const bool int8 = model_cfg.int8_prefill && T >= 256 && max_q_len > 1 && !verify && !media;
         const HcView hcv_check = hc_view(static_cast<size_t>(T), stage_scratch.ptr);
         const bool fuse_hc_apply = !verify && hc_prefill::can_use(
             T, HC_FAST_MAX_ROWS, HC, H, static_cast<int>(cfg.hc_lowrank),
