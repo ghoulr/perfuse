@@ -2988,3 +2988,47 @@ test "VRAM budget ledger accounts for tiered 1M GPU KV + QSA footprint" {
     assert tiered_gpu_bytes == 17712u64 * 65536u64
     assert tiered_gpu_bytes < non_tiered_256k_bytes
 }
+
+test "batch speculative dynamic_draft aligns B in [2, 8] to uniform min safe width for CUDA Graphs" {
+    // Seq 0 accepts 4 tokens/round (high EMA -> wants 4..7 drafts); Seq 1 accepts 1 token/round
+    // (low EMA -> wants 2 drafts). For B=2, plan_speculative_widths must align both sequences
+    // to the minimum safe width so every batch round stays uniform and hits Batch CUDA Graphs.
+    let st = std.sync.Shared.new_mutex(SpecMockState { block_size: 4u32, accept_pattern: [4u32, 1u32] })
+    defer std.sync.Shared.release_mutex(move st)
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move cancel)
+    provide { SpecMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(32u32, 4u32, 64u32, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: false,
+            max_concurrent: 2u32,
+            max_num_batched_tokens: 64u32,
+            mtp_draft_steps: 7u32,
+            dynamic_draft: true,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let ch0 = std.sync.Channel.new<TokenEvent>(64u64)
+        let ch1 = std.sync.Channel.new<TokenEvent>(64u64)
+        enqueue(EngineRequest.new([10u32, 11u32], 18u32, core.SamplingParams.greedy(), cancel.share(), ch0.sink()), mut d.waiting, mut d.next_id)
+        enqueue(EngineRequest.new([20u32, 21u32], 18u32, core.SamplingParams.greedy(), cancel.share(), ch1.sink()), mut d.waiting, mut d.next_id)
+
+        // Step until seq 0 finishes; verify every B=2 speculative round used identical drafts for both seqs.
+        let rounds_checked = 0u64
+        while !d.idle() {
+            let prev_len = std.sync.Shared.with_mutex(st, { s => s.drafts_seen.len() })
+            let _ = d.step(model, cfg)
+            let cur_len = std.sync.Shared.with_mutex(st, { s => s.drafts_seen.len() })
+            if cur_len == prev_len + 2u64 {
+                std.sync.Shared.with_mutex(st, { s =>
+                    assert s.drafts_seen[prev_len] == s.drafts_seen[prev_len + 1u64]
+                })
+                rounds_checked += 1u64
+            }
+        }
+        assert rounds_checked >= 3u64
+        let _ = collect_events(move ch0)
+        let _ = collect_events(move ch1)
+    }
+}

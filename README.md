@@ -2,7 +2,7 @@
 
 Perfuse 是面向单卡本地推理的 OpenAI 兼容服务。Blood 负责请求、分词、调度和资源所有权，原生 CUDA 后端执行模型、采样和 KV 缓存操作。
 
-目前在 RTX 4090 上验证了 Qwen4-35B-A3B EXL3、Qwen3-VL-4B BF16 和 EXL3 的文本与图像（JPEG / 渐进式 JPEG / PNG / WebP）输入。35B 支持量化 Engram、通用 MTP 投机解码（`B >= 1`、`T >= 0` 无损拒绝采样及带图后纯文本解码）、全 GPU 常驻采样惩罚、以及基于统一 Radix Tree 与 GPU L1 / Host Pinned L2（`--host-cache-tokens`）的多会话与多模态前缀缓存（可用 `--no-prefix-caching` 关闭）。服务还可同时加载 Cohere Transcribe 2.0 Q5_K 做语音转写。
+目前在 RTX 4090 上验证了 Qwen4-35B-A3B EXL3、Qwen3-VL-4B BF16 和 EXL3 的文本与图像（JPEG / 渐进式 JPEG / PNG / WebP）输入。35B 支持量化 Engram、通用 MTP 投机解码（`B >= 1`、`T >= 0` 无损拒绝采样、并发批量子集 `draft_head` 与 Batch CUDA Graph、带图后纯文本解码）、`B = 1..16` 并发纯解码分桶 CUDA Graph 与混批预填快路径、单序列 **1M 上下文 GPU 自主两级分层 INT4 KV（`--gpu-kv-blocks`）**、全 GPU 常驻采样惩罚、以及基于统一 Radix Tree 与 GPU L1 / Host Pinned L2（`--host-cache-tokens`）的多会话与多模态前缀缓存（可用 `--no-prefix-caching` 关闭）。服务还可同时加载 Cohere Transcribe 2.0 Q5_K 做语音转写。
 
 ## 构建
 
@@ -44,7 +44,7 @@ build/perfuse-server --model "$MODEL" --concurrent=1 --port 8000 \
 
 **性能基准只用 3.0 bpw，固定零卸载**。指定 `--offload-mib 0` 时，输入词嵌入、视觉投影和全部 MoE 专家驻留 GPU。两套权重的量化 Engram（约 9.84 GiB）均独立映射到主机内存，按 token 读取。参见[与 Seppia 的单模型对照](benchmarks/README.md#30-bpw-零卸载与-seppia-084)和[回答质量抽样](benchmarks/README.md#35b-回答质量抽样)。
 
-**可选的长文本加速**。在 3.0 bpw 的服务或 CLI 命令中加 `--int8-prefill`，会改变预填精度，可能改变回答。默认关闭，与 `--fp8` 互斥。仅当一次提交包含单条序列且无图像行时启用以下优化。
+**可选的长文本加速**。在 3.0 bpw 的服务或 CLI 命令中加 `--int8-prefill`，会改变预填精度，可能改变回答。默认关闭，与 `--fp8` 互斥。在单序列或含长预填的混合批次（总 token `>= 256`、`max_q_len > 1` 且无图像行）时启用以下优化，纯解码批次保持原精度不变。
 
 - 至少 256 个 token 时，采用 5-bit mul1 的注意力投影、GDN 投影以及共享专家的门控和上投影使用 INT8 乘法与 INT32 累加。每 128 行为一组，不足一组的尾部沿用原投影精度。
 - 同样从 256 个 token 起，SM 8.0 及以上设备上的常驻 3-bit mul1 路由专家可用 INT8 计算门控、上投影和下投影。要求隐藏维 2,048、专家中间维 512、每个 token 选择 8 个专家。分组计算时不足 128 个 token 的小块回到原精度。
@@ -56,7 +56,7 @@ build/perfuse-server --model "$MODEL" --concurrent=1 --port 8000 \
 
 ### 并发控制与投机解码
 
-服务采用单一统一连续批处理调度器，通过 `--concurrent=N`（同时兼容 `--concurrent N`，默认 `1`，`N >= 1`）控制同时活跃的请求上限，通过 `--max-queue` 限制在途请求总数（默认 `64`，超过上限返回 HTTP 429）。无论 `--concurrent` 设为多少，运行时当前步仅 1 条活跃序列时自动触发单序列纯 CUDA Graph 快路径，多条活跃序列时自动执行连续批处理与批量投机验证。
+服务采用单一统一连续批处理调度器，通过 `--concurrent=N`（同时兼容 `--concurrent N`，默认 `1`，`N >= 1`）控制同时活跃的请求上限，通过 `--max-queue` 限制在途请求总数（默认 `64`，超过上限返回 HTTP 429）。纯解码批次在 `B = 1..16`（覆盖 dense 与 QSA sparse）均自动命中分桶 CUDA Graph，混合预填与解码批次同样复用 QSA Tensor Core 评分与可选 INT8 预填快路径；开启 `--draft-model mtp` 时，`B == 1` 自动走单序列极速 Graph，`B ∈ [2, 8]` 自动对齐同批安全草稿宽度并命中按序列无损子集 `draft_head`、单次 Slab 上传与 Batch 投机 CUDA Graph。
 
 使用 35B 模型自带的 MTP 层时，可在任意 `--concurrent=N` 下启用 `--draft-model mtp`，同时支持贪心（`temperature: 0`）与 `temperature > 0` 的 GPU 无损拒绝采样，以及带图请求预填完成后的纯文本解码投机：
 
@@ -131,14 +131,21 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 
 CLI 和服务端默认使用 `--kv-cache-dtype fp16`。Qwen4 的 256 维注意力头可选 `--kv-cache-dtype int4`，主模型和 MTP 共用这一设置。每 32 个元素经 H32 Walsh-Hadamard 旋转后存一组 FP16 缩放与对称中点 4-bit 量化码，单个 K 或 V 向量由 512 字节减到 144 字节。QSA 索引保持 FP16。量化可能改变生成内容，分块和混合批次也会影响浮点舍入。
 
-下面的配置给 35B 文本推理分配 262,144 个 token 的共享池。10 层 K/V 共占 1,440 MiB，QSA 每 4 个 token 保留一个池化键，共占 160 MiB。开启 MTP 后，还需为草稿层分配 160 MiB。各序列只保留用于跨块计算和回滚的短历史。模型权重、临时工作区和其他状态另计。单个长请求可能占满池，第二条请求需等待空闲块。
+下面的配置给 35B 文本推理分配 262,144 个 token 的全 GPU 共享池。10 层 K/V 共占 1,440 MiB，QSA 每 4 个 token 保留一个池化键，共占 160 MiB。开启 MTP 后，还需为草稿层分配 160 MiB。各序列只保留用于跨块计算和回滚的短历史。模型权重、临时工作区和其他状态另计。单个长请求可能占满池，第二条请求需等待空闲块。
 
 ```sh
 build/perfuse-server --model "$MODEL" --concurrent=1 --kv-cache-dtype int4 \
   --max-seq-len 262144 --max-batched-tokens 256
 ```
 
-可用 `cmake --build pkg/backend_cuda/csrc/build --target check_qwen4_kv` 构建数值测试，再运行 `pkg/backend_cuda/csrc/build/test_cuda_qwen4_kv`。测试涵盖量化、MTP 回填、分页注意力和 256K 末端的 CUDA Graph 重放。
+**单序列 1M 上下文（GPU 自主两级分层 KV）**。当 Qwen4 开启 `--kv-cache-dtype int4` 且共享池超过 `16,384` 块（如 `--max-seq-len 1048576`，65,536 虚拟块）时，服务与 CLI（CLI 自动按 2,048 token 有界分块预填）默认自动启用两级分层 KV 缓存（也可通过 `--gpu-kv-blocks` 显式配置：`0` 为自动——`<=16384` 块全驻留 GPU，超过则分配 `4096` 个 GPU 热块 = 64K 热 tokens；设为 `>= 1024` 可自定义热块数，设为等于 `num_kv_blocks` 则强制全 GPU）。全量 H32 INT4 KV 驻留页锁定主机内存（1M 10L+MTP 共约 `6.19 GiB` Host RAM，启动前自动检查可用内存并快失败），QSA 索引全驻留 GPU（`704 MiB`），每层按 GPU 端 Clock-LRU 零 CPU 同步合并换入热块、冷块透明回退 Mapped Host 读取。在 24 GiB RTX 4090 上与 3.0 bpw 零卸载 + MTP + 原图 Vision + Cohere ASR 全同驻时，1M 仅占约 `1,110 MiB` KV+QSA 显存（比 256K 全 GPU 反省 ~500 MiB，加载后仍余 ~`2.8 GiB` 显存）。
+
+```sh
+build/perfuse-server --model "$MODEL" --concurrent=1 --kv-cache-dtype int4 \
+  --max-seq-len 1048576 --max-batched-tokens 2048 --draft-model mtp --offload-mib 0
+```
+
+可用 `cmake --build pkg/backend_cuda/csrc/build --target check_qwen4_kv` 构建数值测试，再运行 `pkg/backend_cuda/csrc/build/test_cuda_qwen4_kv`。测试涵盖量化、MTP 回填、分页注意力、256K 与 1M 分层两级热槽的 CUDA Graph 重放、CoW/Strata 失效及超容量淘汰。
 
 ### 35B 权重卸载（实验性，后续单列专项优化）
 
