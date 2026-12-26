@@ -6289,7 +6289,7 @@ void test_dflash2_end_to_end() {
             std::vector<uint32_t> got = {prefill_one(sid, prompts[0], bt)};
             uint32_t kv_pos = static_cast<uint32_t>(prompts[0].size());
 
-            // Reject PROPOSER_MTP fast-fail.
+            // Reject PROPOSER_MTP and out-of-range num_seqs (> INT_MAX or > pool_capacity) fast-fail before reserve().
             {
                 PerfuseCudaSpecSeq bad_s{sid, got.back(), kv_pos, kv_pos, 3u, PERFUSE_CUDA_SPEC_PROPOSER_MTP,
                                          0u, static_cast<uint32_t>(bt.size()), 0u, greedy};
@@ -6297,6 +6297,16 @@ void test_dflash2_end_to_end() {
                 require(perfuse_cuda_submit_speculative_round(
                     model.handle, &bad_s, 1, bt.data(), bt.size(), nullptr, 0, &dummy) != 0,
                     "13b PROPOSER_MTP must be rejected when DFlash2 is enabled");
+                PerfuseCudaSpecSeq ok_s = bad_s;
+                ok_s.proposer_kind = PERFUSE_CUDA_SPEC_PROPOSER_AUTO;
+                require(perfuse_cuda_submit_speculative_round(
+                    model.handle, &ok_s, static_cast<size_t>(INT_MAX) + 1ULL, bt.data(), bt.size(),
+                    nullptr, 0, &dummy) != 0,
+                    "13b num_seqs > INT_MAX must fast-fail before host reserve()");
+                require(perfuse_cuda_submit_speculative_round(
+                    model.handle, &ok_s, 1000000ULL, bt.data(), bt.size(),
+                    nullptr, 0, &dummy) != 0,
+                    "13b num_seqs > pool_capacity must fast-fail before host reserve()");
             }
 
             const uint32_t widths[] = {7u, 3u, 7u, 1u, 4u};
@@ -6788,6 +6798,33 @@ void test_dflash2_end_to_end() {
             perfuse_cuda_release_seq(m_rng.handle, sid_rel);
             require(probe_rel_reuse == probe_step1,
                     "13c-2 collect resurrected sample_steps after release_seq while pending!");
+
+            // Case D: release_seq + seed_penalty_state (re-binds LIFO slot with same seq_id) WHILE pending,
+            //         then collect -> must NOT write stale progress/PLE onto the newly bound sequence!
+            const uint64_t sid_rebind = 3504;
+            uint32_t tok0_d = prefill_rng(sid_rebind, sp);
+            PerfuseCudaSpecSeq ss_d = ss_a;
+            ss_d.seq_id = sid_rebind;
+            ss_d.anchor = tok0_d;
+            uint32_t rslot_d = 0, cnt_d = 0, sfx_d = 0;
+            std::vector<uint32_t> r0_d(8);
+            require_api(perfuse_cuda_submit_speculative_round(
+                m_rng.handle, &ss_d, 1, bt.data(), bt.size(), nullptr, 0, &rslot_d), "13c-2 D submit");
+            perfuse_cuda_release_seq(m_rng.handle, sid_rebind);
+            require_api(perfuse_cuda_seed_penalty_state(
+                m_rng.handle, sid_rebind, pr.data(), 2, nullptr, 0, 1), "13c-2 D seed_penalty rebind");
+            require_api(perfuse_cuda_collect_speculative_round(
+                m_rng.handle, rslot_d, r0_d.data(), 8, &cnt_d, 1, &sfx_d, 1), "13c-2 D collect");
+            // Stale progress must NOT be restored: submitting at old kv_position + cnt_d must fail continuity check!
+            PerfuseCudaSpecSeq ss_stale = ss_d;
+            ss_stale.anchor = r0_d[cnt_d - 1];
+            ss_stale.kv_position = static_cast<uint32_t>(pr.size()) + cnt_d;
+            ss_stale.rope_position = ss_stale.kv_position;
+            uint32_t stale_slot = 0;
+            require(perfuse_cuda_submit_speculative_round(
+                m_rng.handle, &ss_stale, 1, bt.data(), bt.size(), nullptr, 0, &stale_slot) != 0,
+                "13c-2 collect restored stale progress onto re-bound sequence!");
+            perfuse_cuda_release_seq(m_rng.handle, sid_rebind);
         }
         std::printf("[PASS] Test 13c: DFlash2 stochastic (T>0) + penalties + Block Verification + B=1 & B=4 CUDA Graph == Eager bit-exact + pending preempt/release RNG semantics\n");
     }

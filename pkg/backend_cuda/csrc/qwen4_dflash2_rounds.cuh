@@ -1490,7 +1490,9 @@ struct RoundsEngine {
             const uint32_t* seq_toks = h_toks + m.query_start;
             const uint32_t period = h_pers ? h_pers[s] : 0u;
 
-            if (q4.find_seq_slot(m.seq_id) == m.seq_slot) {
+            if (q4.find_seq_slot(m.seq_id) == m.seq_slot &&
+                static_cast<size_t>(m.seq_slot) < progress.size() &&
+                progress[m.seq_slot].length == m.kv_position) {
                 if (q4.has_ple) {
                     auto& hist = q4.ple_hist_pool[m.seq_slot];
                     const size_t ctx = hist.size();
@@ -1503,9 +1505,7 @@ struct RoundsEngine {
                         }
                     }
                 }
-                if (static_cast<size_t>(m.seq_slot) < progress.size()) {
-                    progress[m.seq_slot] = {m.kv_position + A, seq_toks[A - 1u], period};
-                }
+                progress[m.seq_slot] = {m.kv_position + A, seq_toks[A - 1u], period};
             }
             // Advance seeded target RNG step even if the sequence was preempted while pending
             // (preempt_seq preserves the sample_steps entry; release_seq erases it).

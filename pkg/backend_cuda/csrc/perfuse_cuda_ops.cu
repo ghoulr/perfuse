@@ -6248,11 +6248,13 @@ int32_t perfuse_cuda_submit_speculative_round(
     std::vector<int> mutated_seq_slots;
     try {
         if (!out_slot) throw std::runtime_error("null out_slot");
-        if (!seqs || num_seqs == 0) {
-            throw std::runtime_error("submit_speculative_round requires non-empty seqs");
-        }
         if (!state->finalized || !state->qwen4) {
             throw std::runtime_error("Qwen4 speculative rounds mode is not enabled and finalized");
+        }
+        if (!seqs || num_seqs == 0 ||
+            num_seqs > static_cast<size_t>(INT_MAX) ||
+            num_seqs > static_cast<size_t>(std::max(0, state->qwen4->pool_capacity))) {
+            throw std::runtime_error("submit_speculative_round num_seqs out of range");
         }
         // Pre-allocate seq_id list before mutating pending state so OOM cannot wedge pending=true.
         std::vector<uint64_t> round_seqs;

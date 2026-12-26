@@ -1872,32 +1872,50 @@ void test_verify_stride_and_overflow_guards(cudaStream_t stream, cublasLtHandle_
 
     // 5. DFlash2Config::validate() 64-bit derived dimension overflow guards.
     {
-        auto expect_invalid = [](DFlash2Config bad, const char* msg) {
+        auto expect_overflow = [](DFlash2Config bad, const char* expected_substr, const char* msg) {
             bool threw = false;
-            try { bad.validate(); } catch (const std::runtime_error&) { threw = true; }
-            require(threw, msg);
+            std::string err;
+            try { bad.validate(); } catch (const std::runtime_error& e) { threw = true; err = e.what(); }
+            require(threw && err.find(expected_substr) != std::string::npos,
+                    std::string(msg) + " (got: " + err + ")");
         };
         auto b1 = cfg;
         b1.num_attention_heads = 33554433;
         b1.num_key_value_heads = 1;
         b1.head_dim = 128;
-        expect_invalid(b1, "q_dim overflow was not rejected");
+        expect_overflow(b1, "QKV dimensions overflow", "q_dim overflow was not rejected");
 
         auto b2 = cfg;
         b2.num_attention_heads = 8388608;
         b2.num_key_value_heads = 8388608;
         b2.head_dim = 128;
-        expect_invalid(b2, "q_dim + 2*kv_dim overflow was not rejected");
+        expect_overflow(b2, "QKV dimensions overflow", "q_dim + 2*kv_dim overflow was not rejected");
 
         auto b3 = cfg;
         b3.intermediate_size = (INT_MAX / 2) + 1;
-        expect_invalid(b3, "2*intermediate_size overflow was not rejected");
+        expect_overflow(b3, "2 * intermediate_size overflows", "2*intermediate_size overflow was not rejected");
 
         auto b4 = cfg;
-        b4.hidden_size = 1073741824;
-        b4.num_context_features = 2;
+        b4.hidden_size = 8192;
+        b4.num_context_features = 262144;
         b4.conv_group_size = 16;
-        expect_invalid(b4, "num_context_features*hidden_size overflow was not rejected");
+        expect_overflow(b4, "num_context_features * hidden_size overflows",
+                        "num_context_features*hidden_size overflow was not rejected");
+
+        auto b5 = cfg;
+        b5.hidden_size = 8192;
+        b5.conv_group_size = 1;
+        b5.block_size = 200000;
+        b5.sliding_window = 200000;
+        b5.conv_kernel_size = 131072;
+        b5.max_batch = 1;
+        expect_overflow(b5, "conv_proj_out overflows", "conv_proj_out overflow was not rejected");
+
+        auto b6 = cfg;
+        b6.block_size = 2048;
+        b6.sliding_window = 2048;
+        b6.max_batch = 1048576;
+        expect_overflow(b6, "max_batch * block_size overflows", "max_batch*block_size overflow was not rejected");
     }
 
     std::printf("[PASS] Test 2C verify_stride (partial=4, wide=32, ACC>sliding_window overwrite guard, bounds fast-fail, INT_MAX & dim-overflow guards)\n");
