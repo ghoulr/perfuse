@@ -470,7 +470,7 @@ priv fn validate_json_object_doc(text: str, path: str, label: str) -> std.json.C
 }
 
 priv fn has_dflash2_architecture(root: std.json.Cursor) -> bool fails { std.json.Bad, EngineError } {
-    let .Some(arch_cur) = root.opt_field("architectures")? else { return false }
+    let .Some(arch_cur) = root.get_field("architectures")? else { return false }
     if !(arch_cur.kind()? is .Array) {
         fail EngineError.InvalidConfig { msg: "config.json architectures must be a JSON array of strings" }
     }
@@ -553,7 +553,7 @@ pub fn load_dflash2_config_json(path: str, target: ModelMeta) -> DFlash2Config n
             fail EngineError.InvalidConfig { msg: "invalid DFlash2 head_dim: $head_dim" }
         }
         let sliding_window = dimension(root.field("sliding_window")?.as_u64()?)?
-        let rope_theta = if root.opt_field("rope_parameters")? is .Some(rp) {
+        let rope_theta = if root.get_field("rope_parameters")? is .Some(rp) {
             check_object_no_duplicate_keys(rp, "rope_parameters")?
             rp.f64_or("rope_theta", root.f64_or("rope_theta", 10000000.0)?)?.to_f32()
         } else {

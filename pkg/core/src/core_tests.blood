@@ -1777,6 +1777,23 @@ test "DFlash2 config parsing validates real incoai/Qwen4-35B-A3B-DFlash2 schema 
     "use_fope": false
   }"#, r#""rope_parameters": 123"#))?
         assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""rope_parameters": {
+    "rope_theta": 10000000,
+    "partial_rotary_factor": 1.0,
+    "rope_type": "default",
+    "use_fope": false
+  }"#, r#""rope_parameters": null"#))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        // Missing rope_parameters falls back to top-level rope_theta (10000000.0).
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#"  "rope_parameters": {
+    "rope_theta": 10000000,
+    "partial_rotary_factor": 1.0,
+    "rope_type": "default",
+    "use_fope": false
+  },
+"#, ""))?
+        let df_no_rp = load_dflash2_config_json(bad_path, target)?
+        assert df_no_rp.rope_theta == 10000000.0f32
 
         // Malformed JSON, trailing garbage, duplicate keys, and bad architectures rejected fast-fail.
         let bad_dir = std.r#test.TempDir.new()?
@@ -1791,7 +1808,9 @@ test "DFlash2 config parsing validates real incoai/Qwen4-35B-A3B-DFlash2 schema 
         assert (try is_dflash2_draft_dir(bad_dir.path())).is_err()
         assert (try load_dflash2_config_json(bad_dir_cfg, target)).is_err()
 
-        // Non-array or non-string architectures rejected by is_dflash2_draft_dir (must not silently fall through).
+        // Non-array, explicit null, or non-string architectures rejected by is_dflash2_draft_dir (must not silently fall through).
+        std.sys.write_text(bad_dir_cfg, r#"{"architectures": null}"#)?
+        assert (try is_dflash2_draft_dir(bad_dir.path())).is_err()
         std.sys.write_text(bad_dir_cfg, r#"{"architectures": "DFlash2DraftModel"}"#)?
         assert (try is_dflash2_draft_dir(bad_dir.path())).is_err()
         std.sys.write_text(bad_dir_cfg, r#"{"architectures": ["DFlash2DraftModel", 42]}"#)?
