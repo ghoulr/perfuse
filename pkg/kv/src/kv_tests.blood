@@ -1040,3 +1040,222 @@ test "match_prefix reports pending_checkpoint_id only when no ready checkpoint e
     assert m_miss.matched_tokens == 0u64 && m_miss.pending_checkpoint_id.is_none()
     cache.release_lease(move m_miss)
 }
+
+test "Bug 1 regression: protected or reused partial leaf forces CoW and preserves checkpoint across repeated branches" {
+    // block_size = 16; test len 789 (49 full blocks = 784 + 5-token partial leaf) with an ancestor anchor at 768.
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 256u32,
+        total_host_slots: 0u32,
+        block_size: 16u32,
+        anchor_interval_tokens: 0u64,
+    })
+    let fx = EvictedResources {}
+
+    let base_ids: Vec<u32> = Vec.with_capacity(789u64)
+    for i in 0u32..789u32 { base_ids.push(100u32 + i) }
+    let base_units = text_units(base_ids.view_of())
+
+    // Publish immutable full-block anchor at 768 (48 blocks), then commit partial leaf at 789 (2 more blocks) with ckpt=200.
+    let .Some(blks_anchor) = cache.alloc_gpu_blocks(48u64, mut fx) else { assert false; return }
+    let (lease_anchor, pfx, pub_ok) = cache.publish_full_blocks(
+        PrefixLease.empty(),
+        base_units.view_of()[0u64..768u64],
+        blks_anchor.view_of(),
+        .Some(100u64),
+        true,
+    )
+    assert pub_ok && pfx.dropped_checkpoints.is_empty()
+    assert lease_anchor.matched_tokens == 768u64 && lease_anchor.checkpoint_id == .Some(100u64)
+
+    let .Some(blks_tail) = cache.alloc_gpu_blocks(2u64, mut fx) else {
+        cache.release_lease(move lease_anchor); assert false; return
+    }
+    let (leaf_789, _) = cache.commit_exact_end(move lease_anchor, base_units.view_of(), blks_tail.view_of(), .Some(200u64))
+    assert leaf_789 != 0u64
+
+    // First match on partial leaf 789 (simulating a hit that promotes it to protected / ck.hit_count == 1):
+    // Even if released without extending, the partial leaf is now shared/protected (`hit_count == 2, ck.hit_count == 1`).
+    let probe = cache.match_prefix(base_units.view_of(), true, true)
+    assert probe.matched_tokens == 789u64 && probe.checkpoint_id == .Some(200u64)
+    assert probe.owns_tail_writer && !probe.cow_tail
+    cache.release_lease(move probe)
+
+    // Repeated sequential branches from 789 MUST all force CoW (`owns_tail_writer == false && cow_tail == true`)
+    // and NEVER destroy leaf_789 or ckpt=200!
+    for br in 0u32..4u32 {
+        let br_ids = base_ids.clone()
+        for k in 0u32..20u32 { br_ids.push(5000u32 + br * 100u32 + k) }
+        let br_units = text_units(br_ids.view_of())
+
+        let l_br = cache.match_prefix(br_units.view_of(), true, false)
+        assert l_br.matched_tokens == 789u64
+        assert l_br.checkpoint_id == .Some(200u64)
+        assert !l_br.owns_tail_writer && l_br.cow_tail
+
+        // Detach CoW tail (as scheduler does after copy_kv_blocks) and commit 2 new blocks ([784..800], [800..809]).
+        cache.detach_cow_tail(mut l_br)
+        assert l_br.matched_tokens == 784u64 && !l_br.cow_tail
+        let .Some(b_new) = cache.alloc_gpu_blocks(2u64, mut fx) else {
+            cache.release_lease(move l_br); assert false; return
+        }
+        let (_, cfx) = cache.commit_exact_end(move l_br, br_units.view_of(), b_new.view_of(), .Some(300u64 + br.to_u64()))
+        assert cfx.dropped_checkpoints.is_empty()
+    }
+
+    // Verify partial leaf 789 (ckpt=200) AND immutable ancestor anchor 768 (ckpt=100) are BOTH still intact!
+    let verify_789 = cache.match_prefix(base_units.view_of(), true, true)
+    assert verify_789.matched_tokens == 789u64 && verify_789.checkpoint_id == .Some(200u64)
+    cache.release_lease(move verify_789)
+    assert cache.has_checkpoint_at_units(base_units.view_of()[0u64..768u64])
+}
+
+test "match_prefix exposes raw kv_lcp_tokens even when need_checkpoint misses or truncates to ancestor" {
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 32u32,
+        total_host_slots: 0u32,
+        block_size: 4u32,
+        anchor_interval_tokens: 0u64,
+    })
+    let fx = EvictedResources {}
+
+    // Commit 12 tokens [1..12] with a checkpoint ONLY at exact-end 12 (no intermediate checkpoints).
+    let p12 = text_units([1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32])
+    let l0 = cache.match_prefix(p12.view_of(), true)
+    let .Some(b0) = cache.alloc_gpu_blocks(3u64, mut fx) else { cache.release_lease(move l0); assert false; return }
+    let (leaf12, _) = cache.commit_exact_end(move l0, p12.view_of(), b0.view_of(), .Some(10u64))
+
+    // Fork at token 8: [1..8, 99, 98, 97, 96] -> no checkpoint <= 8, so matched_tokens == 0,
+    // BUT kv_lcp_tokens MUST be 8 so policy can auto-capture a fork anchor at 8!
+    let fork8 = text_units([1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 99u32, 98u32, 97u32, 96u32])
+    let m_miss = cache.match_prefix(fork8.view_of(), true, false)
+    assert m_miss.matched_tokens == 0u64
+    assert m_miss.kv_lcp_tokens == 8u64
+    assert m_miss.checkpoint_id.is_none()
+    cache.release_lease(move m_miss)
+
+    // Attach an ancestor anchor at 4 -> now fork8 matches 4 (ckpt=40) while kv_lcp_tokens STILL reports 8!
+    assert cache.attach_checkpoint_at_len(leaf12, 4u64, 40u64, true).is_none()
+    let m_anc = cache.match_prefix(fork8.view_of(), true, false)
+    assert m_anc.matched_tokens == 4u64 && m_anc.checkpoint_id == .Some(40u64)
+    assert m_anc.kv_lcp_tokens == 8u64
+    assert cache.peek_matched_tokens(fork8.view_of(), true, false) == 4u64
+    assert cache.peek_matched_tokens(fork8.view_of(), false, false) == 8u64
+    cache.release_lease(move m_anc)
+}
+
+test "publish_full_blocks handles concurrent overlapping publish, Host promotion, and preserves existing checkpoints" {
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 16u32,
+        total_host_slots: 8u32,
+        block_size: 4u32,
+        anchor_interval_tokens: 0u64,
+    })
+    let fx = EvictedResources {}
+
+    let p8 = text_units([10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32, 17u32])
+
+    // 1. Sequence A publishes 0..8 with anchor ckpt=50 while still active (holding refs == 1).
+    let .Some(blks_a) = cache.alloc_gpu_blocks(2u64, mut fx) else { assert false; return }
+    let (lease_a, fx_a, ok_a) = cache.publish_full_blocks(
+        PrefixLease.empty(),
+        p8.view_of(),
+        blks_a.view_of(),
+        .Some(50u64),
+        true,
+    )
+    assert ok_a && fx_a.freed_gpu_blocks.is_empty() && fx_a.dropped_checkpoints.is_empty()
+    assert lease_a.matched_tokens == 8u64 && lease_a.checkpoint_id == .Some(50u64)
+    assert cache.gpu_checkpoint_count() == 1u32
+
+    // 2. Concurrent sequence B (which raced cold) ALSO publishes overlapping 0..8 with ckpt=51:
+    // MUST deduplicate both GPU blocks (returning them to free_gpu_blocks), preserve existing ckpt=50,
+    // and return redundant ckpt=51 in dropped_checkpoints!
+    let .Some(blks_b) = cache.alloc_gpu_blocks(2u64, mut fx) else {
+        cache.release_lease(move lease_a); assert false; return
+    }
+    let free_before_b = cache.free_gpu_count()
+    let (lease_b, fx_b, ok_b) = cache.publish_full_blocks(
+        PrefixLease.empty(),
+        p8.view_of(),
+        blks_b.view_of(),
+        .Some(51u64),
+        true,
+    )
+    assert ok_b
+    assert fx_b.freed_gpu_blocks.len() == 2u64
+    assert cache.free_gpu_count() == free_before_b + 2u64
+    assert fx_b.dropped_checkpoints.len() == 1u64 && fx_b.dropped_checkpoints[0] == 51u64
+    assert lease_b.gpu_blocks == lease_a.gpu_blocks
+    assert lease_b.checkpoint_id == .Some(50u64)
+    assert cache.gpu_checkpoint_count() == 1u32
+    assert cache.node_count() == 2u64
+
+    // Release both leases -> nodes become idle and evictable, zero block leaks!
+    cache.release_lease(move lease_a)
+    cache.release_lease(move lease_b)
+    assert cache.available_gpu_blocks() == 16u64
+
+    // 3. Offload block 1 ([14..17]) to Host L2, then concurrent cold publish promotes it in-place back to GPU!
+    let off_ops = cache.plan_gpu_offloads(1u64, mut fx)
+    assert off_ops.len() == 1u64
+    let off_nid = off_ops[0].node_id
+    assert cache.complete_kv_offload(off_nid, true, 901u64).is_some()
+    assert cache.node_residency(off_nid) == .Some(Residency.Host)
+
+    let .Some(blks_c) = cache.alloc_gpu_blocks(2u64, mut fx) else { assert false; return }
+    let blk_c1 = blks_c[1]
+    let (lease_c, fx_c, ok_c) = cache.publish_full_blocks(
+        PrefixLease.empty(),
+        p8.view_of(),
+        blks_c.view_of(),
+        .None,
+        false,
+    )
+    assert ok_c
+    // Block 0 deduplicated (freed), block 1 promoted Host->GPU in-place (freed host slot gen 901)!
+    assert fx_c.freed_gpu_blocks.len() == 1u64
+    assert fx_c.freed_host_slots.len() == 1u64 && fx_c.freed_host_slots[0].1 == 901u64
+    assert cache.node_residency(off_nid) == .Some(Residency.Gpu)
+    assert lease_c.gpu_blocks[1] == blk_c1
+    assert lease_c.checkpoint_id == .Some(50u64)
+
+    // 4. Invalid publish (unaligned length) rejects cleanly without touching lease_c or leaking ckpt=99.
+    let p6 = text_units([10u32, 11u32, 12u32, 13u32, 14u32, 15u32])
+    let (lease_c2, fx_bad, ok_bad) = cache.publish_full_blocks(
+        move lease_c,
+        p6.view_of(),
+        [],
+        .Some(99u64),
+        true,
+    )
+    assert !ok_bad && fx_bad.dropped_checkpoints.len() == 1u64 && fx_bad.dropped_checkpoints[0] == 99u64
+    cache.release_lease(move lease_c2)
+    assert cache.available_gpu_blocks() == 16u64
+}
+
+test "select_checkpoint_victim prefers keeping shared internal full-block anchors on GPU over cold leaves" {
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 32u32,
+        total_host_slots: 0u32,
+        block_size: 4u32,
+        anchor_interval_tokens: 0u64,
+    })
+    let fx = EvictedResources {}
+
+    // Publish an explicit full-block anchor at len 4 (ckpt=1, is_anchor=true), then commit cold leaf at len 6 (ckpt=2).
+    let p6 = text_units([1u32, 2u32, 3u32, 4u32, 5u32, 6u32])
+    let .Some(b_anc) = cache.alloc_gpu_blocks(1u64, mut fx) else { assert false; return }
+    let (l_anc, _, ok) = cache.publish_full_blocks(PrefixLease.empty(), p6.view_of()[0u64..4u64], b_anc.view_of(), .Some(1u64), true)
+    assert ok
+    let n_anc = l_anc.leaf_node
+    let .Some(b_leaf) = cache.alloc_gpu_blocks(1u64, mut fx) else { cache.release_lease(move l_anc); assert false; return }
+    let (n_leaf, _) = cache.commit_exact_end(move l_anc, p6.view_of(), b_leaf.view_of(), .Some(2u64))
+
+    // Even before a 2nd hit on n_anc, cold non-anchor leaf n_leaf MUST be evicted BEFORE shared full-block anchor n_anc!
+    let .Some(v1) = cache.select_checkpoint_victim(.Gpu) else { assert false; return }
+    assert v1.node_id == n_leaf && v1.ckpt_id == 2u64
+    let _ = cache.drop_node_checkpoint(v1.node_id)
+
+    let .Some(v2) = cache.select_checkpoint_victim(.Gpu) else { assert false; return }
+    assert v2.node_id == n_anc && v2.ckpt_id == 1u64 && v2.is_anchor
+}

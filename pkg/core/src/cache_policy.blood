@@ -1,0 +1,222 @@
+namespace core
+
+/// Model-agnostic prefix state caching mode.
+/// - `PureKv`: standard transformer KV cache; any full KV block prefix can be reused directly.
+/// - `RecurrentAnchor`: hybrid/recurrent architectures (e.g. GDN/Conv/PLE) that require a
+///   captured recurrent state checkpoint anchor at the reuse boundary.
+@derive(Copy, Eq, Show)
+pub enum PrefixStateMode {
+    PureKv
+    RecurrentAnchor
+}
+
+/// Result of resolving a raw KV longest-common-prefix match against a model's cache policy.
+@derive(Copy, Eq, Show)
+pub struct PrefixHitDecision {
+    pub reusable_tokens: u64
+    pub fork_capture_target: Option<u64>
+}
+
+pub const DEFAULT_MIN_HINT_TOKENS: u64 = 256u64
+pub const DEFAULT_MIN_FORK_TOKENS: u64 = 64u64
+pub const DEFAULT_DECODE_ANCHOR_STRIDE: u64 = 2048u64
+pub const DEFAULT_MAX_GPU_ANCHORS: u32 = 4u32
+pub const MIN_HOST_ANCHORS: u32 = 64u32
+pub const MAX_HOST_ANCHORS: u32 = 128u32
+pub const HOST_TOKENS_PER_ANCHOR: u64 = 32768u64
+
+pub const CHUNK_GRID_DENSE_LIMIT: u64 = 8192u64
+pub const CHUNK_GRID_MEDIUM_LIMIT: u64 = 32768u64
+pub const CHUNK_GRID_MEDIUM_STRIDE: u64 = 4096u64
+pub const CHUNK_GRID_SPARSE_STRIDE: u64 = 8192u64
+
+/// Aligns `tokens` down to the nearest full `block_size` boundary.
+pub fn align_down_block(tokens: u64, block_size: u64) -> u64 {
+    if block_size == 0u64 { return 0u64 }
+    (tokens / block_size) * block_size
+}
+
+priv fn align_up_block(tokens: u64, block_size: u64) -> u64 {
+    if block_size == 0u64 || tokens == 0u64 { return 0u64 }
+    ((tokens + block_size - 1u64) / block_size) * block_size
+}
+
+/// Decoupled prefix caching policy plugin that isolates model-specific recurrent state rules
+/// (anchor budgets, tail context extraction, capture boundaries) from the generic KV/engine layer.
+@derive(Copy)
+pub struct PrefixCachePolicy {
+    pub mode: PrefixStateMode
+    pub tail_context_tokens: u64 = 0u64
+    pub min_hint_tokens: u64 = DEFAULT_MIN_HINT_TOKENS
+    pub min_fork_tokens: u64 = DEFAULT_MIN_FORK_TOKENS
+    pub decode_anchor_stride: u64 = DEFAULT_DECODE_ANCHOR_STRIDE
+    pub max_gpu_anchors: u32 = 0u32
+    pub max_host_anchors: u32 = 0u32
+}
+
+/// Derives the prefix cache policy for `meta` and the configured `host_cache_tokens` budget.
+pub fn PrefixCachePolicy.for_model(meta: ModelMeta, host_cache_tokens: u64) -> PrefixCachePolicy {
+    if meta.qwen4 is .Some(q4) {
+        let tail_ctx = if q4.ple_layer_idx >= 0i32 && q4.ngram_size > 1u32 {
+            (q4.ngram_size - 1u32).to_u64()
+        } else {
+            0u64
+        }
+        let max_host = if host_cache_tokens == 0u64 {
+            0u32
+        } else {
+            let scaled = host_cache_tokens / HOST_TOKENS_PER_ANCHOR
+            let clamped = std.num.max(
+                MIN_HOST_ANCHORS.to_u64(),
+                std.num.min(MAX_HOST_ANCHORS.to_u64(), scaled),
+            )
+            clamped.to_u32()
+        }
+        return PrefixCachePolicy {
+            mode: .RecurrentAnchor,
+            tail_context_tokens: tail_ctx,
+            max_gpu_anchors: DEFAULT_MAX_GPU_ANCHORS,
+            max_host_anchors: max_host,
+        }
+    }
+    PrefixCachePolicy {
+        mode: .PureKv,
+    }
+}
+
+pub fn PrefixCachePolicy.needs_state_anchor(p: PrefixCachePolicy) -> bool {
+    p.mode == .RecurrentAnchor
+}
+
+/// Resolves a raw KV LCP match and the deepest valid anchor length into a reuse length
+/// plus an optional full-block fork-point anchor capture target.
+pub fn PrefixCachePolicy.resolve_hit(
+    p: PrefixCachePolicy,
+    kv_lcp_tokens: u64,
+    anchor_len: u64,
+    block_size: u64,
+) -> PrefixHitDecision {
+    if p.mode == .PureKv {
+        return PrefixHitDecision {
+            reusable_tokens: kv_lcp_tokens,
+            fork_capture_target: .None,
+        }
+    }
+    let reusable = std.num.min(kv_lcp_tokens, anchor_len)
+    let aligned_lcp = align_down_block(kv_lcp_tokens, block_size)
+    let fork_target = if aligned_lcp > reusable && aligned_lcp >= reusable + p.min_fork_tokens {
+        Option<u64>.Some(aligned_lcp)
+    } else {
+        Option<u64>.None
+    }
+    PrefixHitDecision {
+        reusable_tokens: reusable,
+        fork_capture_target: fork_target,
+    }
+}
+
+/// Plans the earliest immutable full-block anchor capture target within `(computed, computed + max_chunk]`
+/// strictly before `prompt_len` for caller-supplied `hints` or a detected `fork_target`.
+/// Never forces an extra split on single-chunk unaligned prompts when no hint or fork target applies.
+pub fn PrefixCachePolicy.plan_prefill_capture_target(
+    p: PrefixCachePolicy,
+    computed: u64,
+    prompt_len: u64,
+    matched: u64,
+    max_chunk: u64,
+    hints: [u64],
+    fork_target: Option<u64>,
+    block_size: u64,
+) -> Option<u64> {
+    if !p.needs_state_anchor() || block_size == 0u64 || max_chunk == 0u64 || computed >= prompt_len {
+        return .None
+    }
+    let end_limit = std.num.min(prompt_len, computed + max_chunk)
+    let best: Option<u64> = .None
+
+    for h in hints {
+        let aligned = align_down_block(h, block_size)
+        if aligned >= p.min_hint_tokens && aligned > matched && aligned > computed &&
+            aligned < prompt_len && aligned <= end_limit {
+            best = match best {
+                .Some(cur) => .Some(std.num.min(cur, aligned))
+                .None => .Some(aligned)
+            }
+        }
+    }
+
+    if fork_target is .Some(ft) {
+        let aligned = align_down_block(ft, block_size)
+        if aligned > matched && aligned >= matched + p.min_fork_tokens &&
+            aligned > computed && aligned < prompt_len && aligned <= end_limit {
+            best = match best {
+                .Some(cur) => .Some(std.num.min(cur, aligned))
+                .None => .Some(aligned)
+            }
+        }
+    }
+
+    best
+}
+
+/// Stepped chunk-grid policy for capturing full-block anchors during multi-chunk prefills:
+/// - Every block-aligned chunk boundary up to 8K tokens
+/// - Every 4K tokens between 8K and 32K tokens
+/// - Every 8K tokens beyond 32K tokens
+pub fn PrefixCachePolicy.should_capture_chunk_anchor(
+    p: PrefixCachePolicy,
+    computed: u64,
+    prompt_len: u64,
+    last_anchor: u64,
+    block_size: u64,
+) -> bool {
+    if !p.needs_state_anchor() || block_size == 0u64 {
+        return false
+    }
+    if computed == 0u64 || computed >= prompt_len || computed <= last_anchor || (computed % block_size) != 0u64 {
+        return false
+    }
+    if computed <= CHUNK_GRID_DENSE_LIMIT {
+        return true
+    }
+    let gap = computed - last_anchor
+    if computed <= CHUNK_GRID_MEDIUM_LIMIT {
+        return gap >= CHUNK_GRID_MEDIUM_STRIDE
+    }
+    gap >= CHUNK_GRID_SPARSE_STRIDE
+}
+
+/// Periodic decode anchor policy: returns `.Some(new_len)` when decoding lands on a full-block
+/// boundary at least `decode_anchor_stride` tokens beyond `last_anchor`.
+pub fn PrefixCachePolicy.should_capture_decode_anchor(
+    p: PrefixCachePolicy,
+    prev_len: u64,
+    new_len: u64,
+    last_anchor: u64,
+    block_size: u64,
+) -> Option<u64> {
+    if !p.needs_state_anchor() || block_size == 0u64 || p.decode_anchor_stride == 0u64 || new_len <= prev_len {
+        return .None
+    }
+    if (new_len % block_size) != 0u64 {
+        return .None
+    }
+    let stride = align_up_block(p.decode_anchor_stride, block_size)
+    if new_len >= last_anchor + stride {
+        return .Some(new_len)
+    }
+    .None
+}
+
+/// Extracts the model-specific trailing token context required when saving or restoring a state
+/// checkpoint at `pos` (e.g. Qwen4 PLE `ngram_size - 1` tokens; empty for models without PLE).
+pub fn PrefixCachePolicy.extract_state_context(
+    p: PrefixCachePolicy,
+    tokens: [u32],
+    pos: u64,
+) -> Vec<u32> {
+    if p.tail_context_tokens == 0u64 || pos < p.tail_context_tokens || pos > tokens.len() {
+        return []
+    }
+    tokens[(pos - p.tail_context_tokens)..pos].to_vec()
+}
