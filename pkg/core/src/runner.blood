@@ -206,6 +206,12 @@ pub service ModelRunner {
     fn configure_qwen4_mtp_rounds(_handle: u64, _config: MtpConfig) fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "Qwen4 MTP rounds require the CUDA backend" }
     }
+    fn configure_dflash2(_handle: u64, _config: DFlash2Config, _mtp_config: MtpConfig) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "DFlash2 speculative decoding requires the CUDA backend" }
+    }
+    fn load_dflash2_weight(_handle: u64, _name: [u8], _dtype: DType, _shape: [i64], _data: [u8]) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "DFlash2 speculative decoding requires the CUDA backend" }
+    }
     fn load_weight(handle: u64, name: [u8], dtype: DType, shape: [i64], data: [u8]) fails { EngineError }
     fn finalize_model(handle: u64, num_kv_blocks: u32, block_size: u32) fails { EngineError }
     fn is_healthy(_handle: u64) -> bool { true }
@@ -355,6 +361,15 @@ pub linear struct LoadedModel {
     pub num_kv_blocks: u32
     pub block_size: u32
     pub mtp_rounds: bool = false
+    pub dflash2_block_drafts: u32 = 0u32
+}
+
+pub fn LoadedModel.is_dflash2(m: LoadedModel) -> bool {
+    m.dflash2_block_drafts > 0u32
+}
+
+pub fn LoadedModel.speculative_rounds(m: LoadedModel) -> bool {
+    m.mtp_rounds || m.dflash2_block_drafts > 0u32
 }
 
 pub fn LoadedModel.from_handle(
@@ -363,8 +378,9 @@ pub fn LoadedModel.from_handle(
     num_kv_blocks: u32,
     block_size: u32,
     mtp_rounds: bool = false,
+    dflash2_block_drafts: u32 = 0u32,
 ) -> LoadedModel {
-    LoadedModel { handle, meta, num_kv_blocks, block_size, mtp_rounds }
+    LoadedModel { handle, meta, num_kv_blocks, block_size, mtp_rounds, dflash2_block_drafts }
 }
 
 pub fn LoadedModel.from_dir(
@@ -416,20 +432,28 @@ pub fn LoadedModel.from_dir(
     }
 
     let mtp_rounds = false
+    let dflash2_block_drafts = 0u32
+    let load_mtp_weights = false
     if draft_model == "mtp" {
         if caps.speculative != .NativeMtp {
             fail EngineError.InvalidConfig { msg: "--mtp requires a model with native MTP support" }
         }
         ModelRunner.configure_qwen4_mtp_rounds(handle, mtp_config)?
         mtp_rounds = true
+        load_mtp_weights = true
     } else if draft_model == "ngram" {
         ModelRunner.configure_draft(handle, 0u32)?
     } else if !draft_model.is_empty() {
-        load_eagle3(handle, draft_model, meta)?
+        if is_dflash2_draft_dir(draft_model)? {
+            let df_cfg = load_dflash2(handle, draft_model, meta, mtp_config)?
+            dflash2_block_drafts = df_cfg.block_size - 1u32
+        } else {
+            load_eagle3(handle, draft_model, meta)?
+        }
     }
-    load_weights(handle, model_dir, caps.has_aux_weights)?
+    load_weights(handle, model_dir, caps.has_aux_weights, load_mtp_weights)?
     ModelRunner.finalize_model(handle, num_kv_blocks, block_size)?
-    LoadedModel { handle, meta, num_kv_blocks, block_size, mtp_rounds }
+    LoadedModel { handle, meta, num_kv_blocks, block_size, mtp_rounds, dflash2_block_drafts }
 }
 
 pub fn LoadedModel.supports_images(m: LoadedModel) -> bool needs { ModelRunner } {
@@ -527,7 +551,7 @@ pub fn LoadedModel.submit_speculative_round(
     m: LoadedModel,
     batch: SpecRoundBatch,
 ) -> StepTicket needs { ModelRunner } fails { EngineError } {
-    if !m.mtp_rounds {
+    if !m.speculative_rounds() {
         fail EngineError.InvalidConfig { msg: "speculative rounds are not configured on this model" }
     }
     if batch.seqs.is_empty() {
@@ -769,6 +793,9 @@ pub fn LoadedModel.generate_stream(
     emit: u32 -> Result<(), EngineError>,
     images: Vec<Image> = [],
 ) -> FinishReason needs { ModelRunner } fails { EngineError } {
+    if m.is_dflash2() {
+        fail EngineError.InvalidConfig { msg: "DFlash2 speculative decoding is only supported by perfuse-server" }
+    }
     if m.mtp_rounds {
         fail EngineError.InvalidConfig { msg: "--mtp is only supported by perfuse-server" }
     }

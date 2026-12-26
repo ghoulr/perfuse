@@ -1507,3 +1507,559 @@ test "parse_concurrent_value, parse_optional_token_count, and inspect_model_meta
         assert absent.max_position_embeddings == 0u32
     }
 }
+
+priv fn test_qwen4_target_meta(num_layers: u32 = 40u32) -> ModelMeta {
+    let cfg = ModelConfig {
+        vocab_size: 248320u32,
+        hidden_size: 2048u32,
+        intermediate_size: 512u32,
+        num_hidden_layers: num_layers,
+        num_attention_heads: 16u32,
+        num_key_value_heads: 2u32,
+        head_dim: 256u32,
+        max_seq_len: 4096u32,
+        rms_norm_eps: 1e-6f32,
+        rope_theta: 10000000.0f32,
+        tie_word_embeddings: 0u8,
+    }
+    let q4 = Qwen4Config {
+        layer_is_full_mask: 8u64,
+        hc_count: 4u32,
+        hc_lowrank: 256u32,
+        linear_conv_kernel_dim: 4u32,
+        linear_num_key_heads: 16u32,
+        linear_num_value_heads: 32u32,
+        linear_key_head_dim: 128u32,
+        linear_value_head_dim: 128u32,
+        num_experts: 256u32,
+        num_experts_per_tok: 8u32,
+        moe_intermediate_size: 512u32,
+        shared_expert_intermediate_size: 512u32,
+        rotary_dim: 64u32,
+        indexer_n_heads: 4u32,
+        indexer_kv_heads: 1u32,
+        indexer_head_dim: 128u32,
+        indexer_budget: 2048u32,
+        indexer_compress_ratio: 4u32,
+        ple_layer_idx: 1i32,
+        ple_embed_dim: 2048u32,
+        ple_conv_kernel_size: 4u32,
+        ngram_size: 3u32,
+        heads_per_ngram: 8u32,
+        ple_eos_token_id: 248044u32,
+        output_gate_sigmoid: 1u8,
+    }
+    ModelMeta {
+        qwen4: .Some(q4),
+        config: cfg,
+        eos_token_ids: [248044u32],
+        bos_token_id: 248044u32,
+    }
+}
+
+priv const REAL_DFLASH2_CONFIG_JSON: str = r#"{
+  "hidden_size": 2048,
+  "vocab_size": 248320,
+  "draft_vocab_size": 248320,
+  "max_position_embeddings": 1048576,
+  "initializer_range": 0.02,
+  "num_hidden_layers": 5,
+  "model_type": "qwen3",
+  "tie_word_embeddings": false,
+  "intermediate_size": 6144,
+  "hidden_act": "silu",
+  "rms_norm_eps": 1e-06,
+  "use_gemma_norm": false,
+  "num_attention_heads": 16,
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "is_causal": true,
+  "layer_types": [
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention"
+  ],
+  "sliding_window": 2048,
+  "use_sliding_window": true,
+  "max_window_layers": 5,
+  "rope_theta": 10000000,
+  "partial_rotary_factor": 1.0,
+  "rope_scaling": {
+    "rope_theta": 10000000,
+    "partial_rotary_factor": 1.0,
+    "rope_type": "default",
+    "use_fope": false
+  },
+  "rope_parameters": {
+    "rope_theta": 10000000,
+    "partial_rotary_factor": 1.0,
+    "rope_type": "default",
+    "use_fope": false
+  },
+  "rope_is_neox_style": true,
+  "is_neox_style": true,
+  "attention_sink_bias": false,
+  "pad_token_id": null,
+  "bos_token_id": null,
+  "eos_token_id": null,
+  "num_key_value_heads": 2,
+  "head_dim": 128,
+  "block_size": 8,
+  "num_target_layers": null,
+  "has_embed_tokens": false,
+  "dflash_config": {
+    "block_size": 8,
+    "target_layer_ids": [
+      19,
+      23,
+      27,
+      31,
+      35
+    ],
+    "num_target_layers": null,
+    "mask_token_id": 248077,
+    "mask_token": "<|MASK|>",
+    "attention_mode": "gqa",
+    "conv_kernel_size": 2,
+    "conv_group_size": 16,
+    "selector_rank": 256,
+    "selector_top_k": 16,
+    "output_multiplier": 1.0,
+    "final_logit_softcapping": null,
+    "projector_type": null,
+    "attention_sink_bias": false,
+    "attention_value_scale": null
+  },
+  "architectures": [
+    "DFlash2DraftModel"
+  ],
+  "torch_dtype": "bfloat16",
+  "specforge_artifact": {
+    "format": "sglang",
+    "version": 1,
+    "converter_version": 1,
+    "sglang_commit": "c19e9c7d19a873498c4fee1d789596c1a2b6e6f0"
+  },
+  "dtype": "bfloat16"
+}"#
+
+test "DFlash2 config parsing validates real incoai/Qwen4-35B-A3B-DFlash2 schema and fast-fails invalid configs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg_path = dir.join("config.json")?
+        std.sys.write_text(cfg_path, REAL_DFLASH2_CONFIG_JSON)?
+
+        assert is_dflash2_draft_dir(dir.path())?
+
+        let target = test_qwen4_target_meta(40u32)
+        let df = load_dflash2_config_json(cfg_path, target)?
+        assert df.hidden_size == 2048u32
+        assert df.intermediate_size == 6144u32
+        assert df.num_hidden_layers == 5u32
+        assert df.vocab_size == 248320u32
+        assert df.num_attention_heads == 16u32
+        assert df.num_key_value_heads == 2u32
+        assert df.head_dim == 128u32
+        assert df.sliding_window == 2048u32
+        assert df.block_size == 8u32
+        assert df.mask_token_id == 248077u32
+        assert df.conv_kernel_size == 2u32
+        assert df.conv_group_size == 16u32
+        assert df.selector_rank == 256u32
+        assert df.selector_top_k == 16u32
+        assert df.num_target_layers == 5u32
+        assert df.use_block_verification == 1u8
+        assert df.rope_theta == 10000000.0f32
+        assert df.rms_norm_eps == 1e-6f32
+        assert df.output_multiplier == 1.0f32
+        assert df.final_logit_softcapping == 0.0f32
+        assert df.target_layer_ids == [19u32, 23u32, 27u32, 31u32, 35u32, 0u32, 0u32, 0u32]
+
+        // Non-Qwen4 target rejected.
+        let non_q4 = ModelMeta {
+            config: target.config,
+            eos_token_ids: [248044u32],
+            bos_token_id: 248044u32,
+        }
+        assert (try load_dflash2_config_json(cfg_path, non_q4)).is_err()
+
+        // Mismatched hidden_size and vocab_size rejected.
+        let bad_hidden = test_qwen4_target_meta(40u32)
+        bad_hidden.config.hidden_size = 1024u32
+        assert (try load_dflash2_config_json(cfg_path, bad_hidden)).is_err()
+        let bad_vocab = test_qwen4_target_meta(40u32)
+        bad_vocab.config.vocab_size = 151936u32
+        assert (try load_dflash2_config_json(cfg_path, bad_vocab)).is_err()
+
+        // Out-of-range target_layer_ids (35 >= 35) rejected.
+        let short_target = test_qwen4_target_meta(35u32)
+        assert (try load_dflash2_config_json(cfg_path, short_target)).is_err()
+
+        // Duplicate target_layer_ids rejected.
+        let bad_path = dir.join("bad.json")?
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace("23,", "19,"))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+
+        // Empty target_layer_ids rejected.
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace("19,\n      23,\n      27,\n      31,\n      35", ""))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+
+        // > 8 target_layer_ids rejected.
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace("19,\n      23,\n      27,\n      31,\n      35", "1, 2, 3, 4, 5, 6, 7, 8, 9"))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+
+        // mask_token_id >= vocab_size rejected.
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace("248077", "248320"))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+
+        // Invalid conv_group_size (non-divisor & zero) rejected.
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""conv_group_size": 16"#, r#""conv_group_size": 17"#))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""conv_group_size": 16"#, r#""conv_group_size": 0"#))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+
+        // Invalid block_size (< 2, > MAX_MTP_DRAFTS + 1 = 8, and conflicting top-level vs nested) rejected.
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""block_size": 8"#, r#""block_size": 1"#))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""block_size": 8"#, r#""block_size": 16"#))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""block_size": 8,
+  "num_target_layers""#, r#""block_size": 4,
+  "num_target_layers""#))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+
+        // Invalid numeric bounds: output_multiplier, final_logit_softcapping, rms_norm_eps, rope_theta.
+        for bad_om in [r#""output_multiplier": 0.0"#, r#""output_multiplier": -0.5"#, r#""output_multiplier": 1e39"#, r#""output_multiplier": "NaN""#] {
+            std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""output_multiplier": 1.0"#, bad_om))?
+            assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        }
+        for bad_sc in [r#""final_logit_softcapping": -0.1"#, r#""final_logit_softcapping": 1e39"#] {
+            std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""final_logit_softcapping": null"#, bad_sc))?
+            assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        }
+        for bad_eps in [r#""rms_norm_eps": 0.0"#, r#""rms_norm_eps": -1e-6"#] {
+            std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""rms_norm_eps": 1e-06"#, bad_eps))?
+            assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        }
+        for bad_theta in [r#""rope_theta": 0"#, r#""rope_theta": -1000"#] {
+            std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""rope_theta": 10000000"#, bad_theta))?
+            assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        }
+
+        // Unsupported model semantics & malformed rope_parameters rejected.
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""is_causal": true"#, r#""is_causal": false"#))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""use_gemma_norm": false"#, r#""use_gemma_norm": true"#))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""attention_bias": false"#, r#""attention_bias": true"#))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""attention_sink_bias": false"#, r#""attention_sink_bias": true"#))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""has_embed_tokens": false"#, r#""has_embed_tokens": true"#))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""rope_is_neox_style": true"#, r#""rope_is_neox_style": false"#))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""is_neox_style": true"#, r#""is_neox_style": false"#))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""hidden_act": "silu""#, r#""hidden_act": "gelu""#))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""conv_kernel_size": 2"#, r#""conv_kernel_size": 4"#))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""draft_vocab_size": 248320"#, r#""draft_vocab_size": 123456"#))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""rope_parameters": {
+    "rope_theta": 10000000,
+    "partial_rotary_factor": 1.0,
+    "rope_type": "default",
+    "use_fope": false
+  }"#, r#""rope_parameters": 123"#))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""rope_parameters": {
+    "rope_theta": 10000000,
+    "partial_rotary_factor": 1.0,
+    "rope_type": "default",
+    "use_fope": false
+  }"#, r#""rope_parameters": null"#))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        // Missing rope_parameters falls back to top-level rope_theta (10000000.0).
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#"  "rope_parameters": {
+    "rope_theta": 10000000,
+    "partial_rotary_factor": 1.0,
+    "rope_type": "default",
+    "use_fope": false
+  },
+"#, ""))?
+        let df_no_rp = load_dflash2_config_json(bad_path, target)?
+        assert df_no_rp.rope_theta == 10000000.0f32
+
+        // Malformed JSON, trailing garbage, duplicate keys, and bad architectures rejected fast-fail.
+        let bad_dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move bad_dir)
+        let bad_dir_cfg = bad_dir.join("config.json")?
+        std.sys.write_text(bad_dir_cfg, "${REAL_DFLASH2_CONFIG_JSON} trailing")?
+        assert (try is_dflash2_draft_dir(bad_dir.path())).is_err()
+        assert (try load_dflash2_config_json(bad_dir_cfg, target)).is_err()
+
+        // Duplicate block_size key in root and in dflash_config rejected.
+        std.sys.write_text(bad_dir_cfg, REAL_DFLASH2_CONFIG_JSON.replace(r#""block_size": 8,"#, r#""block_size": 8, "block_size": 8,"#))?
+        assert (try is_dflash2_draft_dir(bad_dir.path())).is_err()
+        assert (try load_dflash2_config_json(bad_dir_cfg, target)).is_err()
+
+        // Non-array, explicit null, or non-string architectures rejected by is_dflash2_draft_dir (must not silently fall through).
+        std.sys.write_text(bad_dir_cfg, r#"{"architectures": null}"#)?
+        assert (try is_dflash2_draft_dir(bad_dir.path())).is_err()
+        std.sys.write_text(bad_dir_cfg, r#"{"architectures": "DFlash2DraftModel"}"#)?
+        assert (try is_dflash2_draft_dir(bad_dir.path())).is_err()
+        std.sys.write_text(bad_dir_cfg, r#"{"architectures": ["DFlash2DraftModel", 42]}"#)?
+        assert (try is_dflash2_draft_dir(bad_dir.path())).is_err()
+        std.sys.write_text(bad_dir_cfg, r#"{"architectures": ["LlamaForCausalLM", ]}"#)?
+        assert (try is_dflash2_draft_dir(bad_dir.path())).is_err()
+
+        // selector_top_k > 32 rejected.
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""selector_top_k": 16"#, r#""selector_top_k": 33"#))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+
+        // sliding_window < block_size rejected.
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""sliding_window": 2048"#, r#""sliding_window": 4"#))?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+
+        // Missing dflash_config rejected.
+        std.sys.write_text(bad_path, r#"{
+            "hidden_size": 2048, "intermediate_size": 6144, "num_hidden_layers": 5,
+            "vocab_size": 248320, "num_attention_heads": 16, "num_key_value_heads": 2,
+            "head_dim": 128, "sliding_window": 2048, "architectures": ["DFlash2DraftModel"]
+        }"#)?
+        assert (try load_dflash2_config_json(bad_path, target)).is_err()
+
+        // EAGLE3 / non-DFlash2 directory returns false from is_dflash2_draft_dir.
+        let eagle_dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move eagle_dir)
+        std.sys.write_text(eagle_dir.join("config.json")?, r#"{
+            "model_type": "llama", "target_model_type": "qwen3_vl",
+            "architectures": ["LlamaForCausalLM"]
+        }"#)?
+        assert !is_dflash2_draft_dir(eagle_dir.path())?
+        std.sys.write_text(eagle_dir.join("config.json")?, r#"{"model_type": "llama"}"#)?
+        assert !is_dflash2_draft_dir(eagle_dir.path())?
+    }
+}
+
+priv struct DFlash2CoreState {
+    events: Vec<str> = []
+    target_weights: Vec<str> = []
+    draft_weights: Vec<str> = []
+    configured_df: Option<DFlash2Config> = .None
+    configured_wide_suffix: bool = false
+}
+
+priv layer DFlash2CoreRunner(st: std.sync.Shared<std.sync.Mutex<DFlash2CoreState>>): ModelRunner {
+    fn init_model(_meta: ModelMeta) -> u64 fails { EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s => s.events.push("init") })
+        88u64
+    }
+    fn configure_draft(_handle: u64, _vocab_size: u32) fails { EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s => s.events.push("configure_eagle3") })
+    }
+    fn configure_qwen4_mtp_rounds(_handle: u64, _config: MtpConfig) fails { EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s => s.events.push("configure_mtp") })
+    }
+    fn configure_dflash2(_handle: u64, config: DFlash2Config, mtp_config: MtpConfig) fails { EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.events.push("configure_dflash2")
+            s.configured_df = .Some(config)
+            s.configured_wide_suffix = mtp_config.wide_suffix
+        })
+    }
+    fn load_dflash2_weight(_handle: u64, name: [u8], _dt: DType, _shape: [i64], _data: [u8]) fails { EngineError } {
+        let key = (try std.text.from_utf8_slice(name)).ok() ?? ""
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.events.push("load_dflash2_weight")
+            s.draft_weights.push(key)
+        })
+    }
+    fn load_weight(_h: u64, name: [u8], _dt: DType, _shape: [i64], _data: [u8]) fails { EngineError } {
+        let key = (try std.text.from_utf8_slice(name)).ok() ?? ""
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.events.push("load_weight")
+            s.target_weights.push(key)
+        })
+    }
+    fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s => s.events.push("finalize") })
+    }
+    fn submit_step(_h: u64, _batch: StepBatch) -> u32 fails { EngineError } { 0u32 }
+    fn collect_step(_h: u64, _slot: u32, mut _out_tokens: [u32]) fails { EngineError } {}
+    fn release_seq(_h: u64, _seq_id: u64) {}
+    fn destroy_model(_h: u64) {}
+}
+
+test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips target mtp.* weights, and keeps EAGLE3 fallback" {
+    // Default ModelRunner DFlash2 methods fail fast on backends without DFlash2 support.
+    let fake_st = std.sync.Shared.new_mutex(FakeState { slot0: [], slot1: [], next_slot: 0u32 })
+    defer std.sync.Shared.release_mutex(move fake_st)
+    provide { FakeRunner(fake_st) } {
+        assert (try ModelRunner.configure_dflash2(42u64, DFlash2Config {}, MtpConfig {})).is_err()
+        let empty_shape: Vec<i64> = [1i64]
+        let empty_data: Vec<u8> = [0u8, 0u8]
+        assert (try ModelRunner.load_dflash2_weight(42u64, "w", .Bf16, empty_shape.view_of(), empty_data.view_of())).is_err()
+    }
+
+    let st = std.sync.Shared.new_mutex(DFlash2CoreState {})
+    defer std.sync.Shared.release_mutex(move st)
+    provide { std.sys.Host, DFlash2CoreRunner(st) } {
+        let target_dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move target_dir)
+        let draft_dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move draft_dir)
+
+        // Qwen4 target with 40 layers (matching REAL_DFLASH2_CONFIG_JSON target_layer_ids [19,23,27,31,35]).
+        std.sys.write_text(target_dir.join("config.json")?, r#"{
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "vocab_size": 248320,
+                "hidden_size": 2048,
+                "num_hidden_layers": 40,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "num_experts": 8,
+                "num_experts_per_tok": 2,
+                "moe_intermediate_size": 512,
+                "eos_token_id": 248044,
+                "bos_token_id": 248044
+            }
+        }"#)?
+        // Target indexed shards contain language model, PLE, visual/aux, AND mtp.* tensors.
+        std.sys.write_text(target_dir.join("model.safetensors.index.json")?, r#"{
+            "weight_map": {
+                "model.language_model.layers.0.weight": "t0.safetensors",
+                "model.language_model.layers.1.ple_embed.weight": "t1.safetensors",
+                "model.visual.patch.weight": "t2.safetensors",
+                "mtp.layers.0.self_attn.q_proj.weight": "t3.safetensors"
+            }
+        }"#)?
+        write_shard(target_dir.join("t0.safetensors")?, "model.language_model.layers.0.weight")?
+        write_shard(target_dir.join("t1.safetensors")?, "model.language_model.layers.1.ple_embed.weight")?
+        write_shard(target_dir.join("t2.safetensors")?, "model.visual.patch.weight")?
+        write_shard(target_dir.join("t3.safetensors")?, "mtp.layers.0.self_attn.q_proj.weight")?
+
+        // DFlash2 draft directory with real config.json + draft safetensors weight.
+        std.sys.write_text(draft_dir.join("config.json")?, REAL_DFLASH2_CONFIG_JSON)?
+        write_shard(draft_dir.join("model.safetensors")?, "layers.0.self_attn.q_proj.weight")?
+
+        // 1. DFlash2 auto-detection: init -> configure_dflash2 -> load_dflash2_weight -> load_weight (skipping mtp.*, keeping PLE+vision) -> finalize.
+        let m_df = LoadedModel.from_dir(
+            target_dir.path(), 64u32, 8u32, 16u32, false, draft_dir.path(),
+            .Fp16, 0u32, false, MtpConfig { wide_suffix: true },
+        )?
+        defer LoadedModel.close(move m_df)
+        assert m_df.is_dflash2() && !m_df.mtp_rounds && m_df.speculative_rounds()
+        assert m_df.dflash2_block_drafts == 7u32
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.events.len() == 7u64
+            assert s.events[0] == "init"
+            assert s.events[1] == "configure_dflash2"
+            assert s.events[2] == "load_dflash2_weight"
+            assert s.events[3] == "load_weight"
+            assert s.events[4] == "load_weight"
+            assert s.events[5] == "load_weight"
+            assert s.events[6] == "finalize"
+            assert s.configured_wide_suffix
+            let .Some(df) = s.configured_df else { assert false; return }
+            assert df.block_size == 8u32 && df.num_target_layers == 5u32
+            assert s.draft_weights == ["layers.0.self_attn.q_proj.weight"]
+            assert s.target_weights.contains("model.layers.0.weight")
+            assert s.target_weights.contains("model.layers.1.ple_embed.weight")
+            assert s.target_weights.contains("model.visual.patch.weight")
+            assert !s.target_weights.contains("mtp.layers.0.self_attn.q_proj.weight")
+        })
+
+        // Legacy submit_mtp_round stays strictly gated on mtp_rounds (must reject DFlash2).
+        let blks: Vec<i32> = [0i32, 1i32]
+        let bad_mtp = try m_df.submit_mtp_round(1u64, 10u32, 1u32, blks.view_of(), 2u32)
+        if move bad_mtp is .Ok(t) {
+            let tmp: Vec<u32> = [0u32, 0u32, 0u32]
+            let _ = try m_df.collect_mtp_round(move t, mut tmp.items.slice_mut(0u64, 3u64))
+            assert false
+        }
+
+        // Direct CLI generate must reject DFlash2-configured models.
+        let p: Vec<u32> = [10u32, 11u32]
+        assert (try m_df.generate(p.view_of(), 4u32, SamplingParams.greedy())).is_err()
+
+        // 2. Non-MTP target load (draft_model == "") ALSO skips mtp.* weights while keeping PLE + visual weights.
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.events.clear()
+            s.target_weights.clear()
+            s.draft_weights.clear()
+        })
+        let m_plain = LoadedModel.from_dir(target_dir.path(), 64u32, 8u32, 16u32)?
+        defer LoadedModel.close(move m_plain)
+        assert !m_plain.is_dflash2() && !m_plain.mtp_rounds && !m_plain.speculative_rounds()
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.target_weights.contains("model.layers.0.weight")
+            assert s.target_weights.contains("model.layers.1.ple_embed.weight")
+            assert s.target_weights.contains("model.visual.patch.weight")
+            assert !s.target_weights.contains("mtp.layers.0.self_attn.q_proj.weight")
+        })
+
+        // 3. Native MTP load (draft_model == "mtp") DOES load mtp.* weights.
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.events.clear()
+            s.target_weights.clear()
+        })
+        let m_mtp = LoadedModel.from_dir(target_dir.path(), 64u32, 8u32, 16u32, false, "mtp")?
+        defer LoadedModel.close(move m_mtp)
+        assert !m_mtp.is_dflash2() && m_mtp.mtp_rounds && m_mtp.speculative_rounds()
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.target_weights.contains("mtp.layers.0.self_attn.q_proj.weight")
+        })
+
+        // 4. Valid Qwen3-VL + EAGLE3 draft dir routes cleanly through load_eagle3 (and not DFlash2).
+        let vl_dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move vl_dir)
+        let eagle_dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move eagle_dir)
+        std.sys.write_text(vl_dir.join("config.json")?, r#"{
+            "model_type": "qwen3_vl",
+            "image_token_id": 151655,
+            "text_config": {
+                "vocab_size": 151936, "hidden_size": 2560, "intermediate_size": 9728,
+                "num_hidden_layers": 36, "num_attention_heads": 32, "num_key_value_heads": 8,
+                "head_dim": 128, "rope_theta": 5000000, "rms_norm_eps": 1e-6,
+                "rope_scaling": {"mrope_interleaved": true, "mrope_section": [24, 20, 20]}
+            },
+            "vision_config": {
+                "depth": 27, "hidden_size": 1152, "intermediate_size": 4304,
+                "num_heads": 16, "num_position_embeddings": 2304, "patch_size": 16,
+                "spatial_merge_size": 2, "out_hidden_size": 2560, "in_channels": 3,
+                "temporal_patch_size": 2, "deepstack_visual_indexes": [8, 16, 24]
+            }
+        }"#)?
+        write_shard(vl_dir.join("model.safetensors")?, "model.language_model.layers.0.weight")?
+        std.sys.write_text(eagle_dir.join("config.json")?, r#"{
+            "model_type": "llama", "target_model_type": "qwen3_vl", "hidden_act": "silu",
+            "num_hidden_layers": 1, "draft_vocab_size": 32000, "vocab_size": 151936,
+            "hidden_size": 2560, "intermediate_size": 9728, "num_attention_heads": 32,
+            "num_key_value_heads": 8, "head_dim": 128, "rope_theta": 5000000, "rms_norm_eps": 1e-6
+        }"#)?
+        write_shard(eagle_dir.join("model.safetensors")?, "fc.weight")?
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.events.clear()
+            s.target_weights.clear()
+            s.draft_weights.clear()
+        })
+        let m_eagle = LoadedModel.from_dir(vl_dir.path(), 64u32, 8u32, 16u32, false, eagle_dir.path())?
+        defer LoadedModel.close(move m_eagle)
+        assert !m_eagle.is_dflash2() && !m_eagle.mtp_rounds && !m_eagle.speculative_rounds()
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.events.contains("configure_eagle3")
+            assert !s.events.contains("configure_dflash2")
+            assert s.target_weights.contains("draft.fc.weight")
+            assert s.target_weights.contains("model.layers.0.weight")
+        })
+    }
+}

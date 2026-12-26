@@ -12,7 +12,7 @@ priv const HELP: str = r#"Usage: perfuse-server --model DIR [options]
   --kv-cache-dtype fp16|int4 KV format (default fp16; int4 for Qwen4)
   --no-prefix-caching        Disable cross-request prefix reuse
   --mtp [N|auto]             Enable Qwen4 MTP speculative decoding (omit/auto=adaptive, 1-7=fixed drafts, 0=off)
-  --draft-model ngram|DIR    Non-MTP draft model (n-gram or EAGLE3 directory)
+  --draft-model ngram|DIR    Draft model (DFlash2 directory, EAGLE3 directory, or ngram)
   --vision                   Enable Qwen4 image input
   --image-max-pixels N       Per-image encoder pixel cap (default 0 uses the model limit)
   --image-dir DIR            Allow image filenames from DIR
@@ -162,7 +162,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         } else if core.take_flag_value(args, mut i, "--draft-model")? is .Some(v) {
             draft_model = v.clone()
             if draft_model.is_empty() {
-                fail core.EngineError.InvalidConfig { msg: "empty --draft-model (use ngram or an EAGLE3 directory)" }
+                fail core.EngineError.InvalidConfig { msg: "empty --draft-model (use ngram, DFlash2 directory, or EAGLE3 directory)" }
             }
             if draft_model == "mtp" {
                 fail core.EngineError.InvalidConfig { msg: "use --mtp [N|auto] instead of --draft-model mtp" }
@@ -257,21 +257,35 @@ priv fn run_server(
         let seq_cap = plan.max_seq_len.to_u64() * engine_cfg.max_concurrent.to_u64()
         let pool_limit = std.num.min(active_kv_tokens, seq_cap)
         let batch_limit = std.num.min(engine_cfg.max_num_batched_tokens.to_u64(), pool_limit).to_u32()
+        let mtp_config = cfg.mtp_config
+        if !cfg.draft_model.is_empty() && cfg.draft_model != "mtp" && cfg.draft_model != "ngram" {
+            mtp_config.wide_suffix = engine_cfg.max_num_batched_tokens > core.SUFFIX_DRAFTS
+        }
         let model = core.LoadedModel.from_dir(
             cfg.model_dir, plan.max_seq_len, plan.active_kv_blocks, core.KV_BLOCK_SIZE, cfg.use_fp8,
-            cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, cfg.enable_vision, cfg.mtp_config, batch_limit, cfg.prefill,
+            cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, cfg.enable_vision, mtp_config, batch_limit, cfg.prefill,
             plan.gpu_kv_blocks_arg,
         )?
         errdefer core.LoadedModel.close(move model)
+        if model.is_dflash2() {
+            engine_cfg.record_draft_stats = true
+            engine_cfg.mtp_draft_steps = model.dflash2_block_drafts
+        }
         // Validate and initialize unified L1/L2 state pool upfront (fast-fail on invalid config or CUDA error).
         let _ = engine.configure_model_state_pool(model, engine_cfg)?
         let model_ms = (std.perf.now_ns() - t1) / 1000000u64
 
         let concurrent_label = if cfg.explicit_concurrent is .Some(n) { "$n" } else { "auto(cap=${engine_cfg.max_concurrent})" }
-        let mtp_label = if !model.mtp_rounds { "off" }
-            else if engine_cfg.dynamic_draft { "auto" }
-            else { "${engine_cfg.mtp_draft_steps}" }
-        std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, concurrent=$concurrent_label, kv=${cfg.kv_cache_dtype}, kv_cache_tokens=${plan.total_kv_tokens}, gpu_kv_tokens=${plan.gpu_kv_tokens}, active_kv_tokens=$active_kv_tokens, host_l2_tokens=${plan.host_l2_tokens}, tiered_kv=${model.is_tiered_kv()}, mtp=$mtp_label, vision=${model.supports_images()}, fp8=${cfg.use_fp8}, prefill=${cfg.prefill}, offload_mib=${cfg.offload_mib})")
+        let spec_label = if model.is_dflash2() {
+            "spec=dflash2(block=${model.dflash2_block_drafts + 1u32})"
+        } else if !model.speculative_rounds() {
+            "mtp=off"
+        } else if engine_cfg.dynamic_draft {
+            "mtp=auto"
+        } else {
+            "mtp=${engine_cfg.mtp_draft_steps}"
+        }
+        std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, concurrent=$concurrent_label, kv=${cfg.kv_cache_dtype}, kv_cache_tokens=${plan.total_kv_tokens}, gpu_kv_tokens=${plan.gpu_kv_tokens}, active_kv_tokens=$active_kv_tokens, host_l2_tokens=${plan.host_l2_tokens}, tiered_kv=${model.is_tiered_kv()}, $spec_label, vision=${model.supports_images()}, fp8=${cfg.use_fp8}, prefill=${cfg.prefill}, offload_mib=${cfg.offload_mib})")
         (move model, tok, engine_cfg)
     } catch {
         e => {
