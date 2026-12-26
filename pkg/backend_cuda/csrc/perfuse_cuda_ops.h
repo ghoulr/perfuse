@@ -151,6 +151,20 @@ typedef struct PerfuseCudaMemoryInfo {
 } PerfuseCudaMemoryInfo;
 int32_t perfuse_cuda_memory_info(uint64_t handle, PerfuseCudaMemoryInfo* out);
 
+// Working-pool concurrency state and live device VRAM headroom for elastic scheduling.
+typedef struct PerfuseCudaWorkingPoolInfo {
+    uint32_t active_slots;
+    uint32_t pool_capacity;
+    uint32_t max_graph_batch;
+    uint32_t _pad;
+    uint64_t slot_bytes;
+    uint64_t grow_overhead_bytes;
+    uint64_t free_vram_bytes;
+    uint64_t total_vram_bytes;
+} PerfuseCudaWorkingPoolInfo;
+int32_t perfuse_cuda_working_pool_info(uint64_t handle, PerfuseCudaWorkingPoolInfo* out);
+uint64_t perfuse_cuda_trim_working_pool(uint64_t handle, uint32_t keep_slots);
+
 int32_t perfuse_cuda_submit_step(
     uint64_t handle,
     const uint32_t* token_ids_ptr,

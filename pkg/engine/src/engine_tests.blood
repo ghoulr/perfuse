@@ -1501,6 +1501,15 @@ priv struct StatePoolMock {
     spec_rounds: u32 = 0u32
     drafts_seen: Vec<u32> = []
     seed_calls: Vec<PenaltySeedCall> = []
+    pool_capacity: u32 = 1u32
+    slot_bytes: u64 = 67108864u64
+    grow_overhead_bytes: u64 = 67108864u64
+    free_vram_bytes: u64 = 0u64
+    total_vram_bytes: u64 = 0u64
+    trim_working_calls: u32 = 0u32
+    last_trim_keep_slots: u32 = 0u32
+    trim_ckpt_pool_calls: u32 = 0u32
+    pooled_free_ckpt_bytes: u64 = 0u64
 }
 
 priv struct PenaltySeedCall {
@@ -1652,6 +1661,45 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
         })
     }
 
+    fn trim_checkpoint_gpu_pool(_h: u64, _keep_free: u32) -> u64 {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.trim_ckpt_pool_calls += 1u32
+            let freed = s.pooled_free_ckpt_bytes
+            s.pooled_free_ckpt_bytes = 0u64
+            s.free_vram_bytes += freed
+            freed
+        })
+    }
+
+    fn working_pool_info(_h: u64) -> core.WorkingPoolInfo {
+        std.sync.Shared.with_mutex(st, { s =>
+            core.WorkingPoolInfo {
+                active_slots: s.seq_len.len().to_u32(),
+                pool_capacity: s.pool_capacity,
+                max_graph_batch: 16u32,
+                _pad: 0u32,
+                slot_bytes: s.slot_bytes,
+                grow_overhead_bytes: s.grow_overhead_bytes,
+                free_vram_bytes: s.free_vram_bytes,
+                total_vram_bytes: s.total_vram_bytes,
+            }
+        })
+    }
+
+    fn trim_working_pool(_h: u64, keep_slots: u32) -> u64 {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            if !s.seq_len.is_empty() || s.pool_capacity <= keep_slots {
+                return 0u64
+            }
+            let freed = (s.pool_capacity - keep_slots).to_u64() * s.slot_bytes
+            s.pool_capacity = keep_slots
+            s.free_vram_bytes += freed
+            s.trim_working_calls += 1u32
+            s.last_trim_keep_slots = keep_slots
+            freed
+        })
+    }
+
     fn copy_kv_blocks(_h: u64, src_blocks: [u32], dst_blocks: [u32]) fails { core.EngineError } {
         assert src_blocks.len() == dst_blocks.len()
         std.sync.Shared.with_mutex(st, { mut s =>
@@ -1749,6 +1797,15 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
                 }
                 s.seq_state.insert(sid, cur)
                 s.seq_len.insert(sid, ctx_len)
+            }
+            if s.total_vram_bytes > 0u64 {
+                let active = s.seq_len.len().to_u32()
+                if active > s.pool_capacity {
+                    let next_cap = projected_pool_capacity(s.pool_capacity, active)
+                    let delta = (next_cap - s.pool_capacity).to_u64() * s.slot_bytes
+                    s.pool_capacity = next_cap
+                    s.free_vram_bytes = if s.free_vram_bytes > delta { s.free_vram_bytes - delta } else { 0u64 }
+                }
             }
             let out: Vec<u32> = []
             for idx in 0u64..batch.sample_seq_ids.len() {
@@ -3018,7 +3075,7 @@ test "admit_waiting seeds penalty state on dense prefix hit with media filter, h
         d.waiting[1].generated_count = 2u32
 
         let budget = 32u64
-        let _ = admit_waiting(mut d.waiting, mut d.running, mut d.cache, model, mut budget, 64u64, 2u64)
+        let _ = admit_waiting(mut d.waiting, mut d.running, mut d.cache, model, mut budget, 64u64, 2u64, 2u64)
         std.sync.Shared.with_mutex(mock, { s =>
             assert s.seed_calls.len() == 2u64
             let c0 = s.seed_calls[0]
@@ -4346,4 +4403,401 @@ test "I2 v3 regression: duplicate Exact-End during pending async offload syncs e
         assert cache_num_free(d.cache) == 256u64
     }
     assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
+}
+
+// ============================================================================
+// Track 2: Elastic VRAM-Aware Concurrency & Idle / Vision Working-Pool Shrink
+// ============================================================================
+
+test "projected_pool_capacity and admissible_concurrency enforce smooth stepping and VRAM headroom safely" {
+    let mib = 1048576u64
+    // Smooth stepping sequence: 0 -> 1 -> 2 -> 4 -> 6 -> 8 -> 10 -> 12 -> 14 -> 16.
+    assert projected_pool_capacity(0u32, 0u32) == 0u32
+    assert projected_pool_capacity(0u32, 1u32) == 1u32
+    assert projected_pool_capacity(1u32, 2u32) == 2u32
+    assert projected_pool_capacity(2u32, 3u32) == 4u32
+    assert projected_pool_capacity(2u32, 4u32) == 4u32
+    assert projected_pool_capacity(4u32, 5u32) == 6u32
+    assert projected_pool_capacity(6u32, 7u32) == 8u32
+    assert projected_pool_capacity(8u32, 9u32) == 10u32
+    assert projected_pool_capacity(10u32, 11u32) == 12u32
+    assert projected_pool_capacity(12u32, 13u32) == 14u32
+    assert projected_pool_capacity(14u32, 15u32) == 16u32
+    // Multi-step projection from lower capacity.
+    assert projected_pool_capacity(0u32, 3u32) == 4u32
+    assert projected_pool_capacity(4u32, 7u32) == 8u32
+    assert projected_pool_capacity(8u32, 6u32) == 8u32
+    assert projected_pool_capacity(0xFFFFFFFEu32, 0xFFFFFFFFu32) == 0xFFFFFFFFu32
+
+    // Zero hard cap returns 0.
+    assert admissible_concurrency(0u64, core.WorkingPoolInfo {}, 0u32) == 0u64
+
+    // Unconstrained mock backend (total_vram_bytes == 0) returns hard cap.
+    assert admissible_concurrency(0u64, core.WorkingPoolInfo {}, 16u32) == 16u64
+
+    // Slot 1 is NEVER deadlocked even at zero free VRAM, and never drops below live_running.
+    let tight_vram = core.WorkingPoolInfo {
+        pool_capacity: 1u32,
+        slot_bytes: 64u64 * mib,
+        grow_overhead_bytes: 64u64 * mib,
+        free_vram_bytes: 0u64,
+        total_vram_bytes: 24576u64 * mib,
+    }
+    assert admissible_concurrency(0u64, tight_vram, 16u32) == 1u64
+    assert admissible_concurrency(3u64, tight_vram, 16u32) == 3u64
+
+    // Reusing already-allocated slots (s <= pool_capacity) only requires VRAM_MIN_HEADROOM_BYTES.
+    let reuse_low = core.WorkingPoolInfo {
+        pool_capacity: 4u32,
+        slot_bytes: 64u64 * mib,
+        grow_overhead_bytes: 64u64 * mib,
+        free_vram_bytes: VRAM_MIN_HEADROOM_BYTES - 1u64,
+        total_vram_bytes: 24576u64 * mib,
+    }
+    assert admissible_concurrency(0u64, reuse_low, 16u32) == 1u64
+
+    let reuse_ok = core.WorkingPoolInfo {
+        pool_capacity: 4u32,
+        slot_bytes: 64u64 * mib,
+        grow_overhead_bytes: 64u64 * mib,
+        free_vram_bytes: VRAM_MIN_HEADROOM_BYTES,
+        total_vram_bytes: 24576u64 * mib,
+    }
+    assert admissible_concurrency(0u64, reuse_ok, 16u32) == 4u64
+
+    // Exact multi-slot projection prevents overshooting in a single batch:
+    // pool_capacity=2, slot_bytes=64 MiB, grow_overhead=64 MiB, reserve=512 MiB:
+    //   s=3..4 -> target_cap=4 (extra=2) -> need = 128 + 64 = 192 MiB -> required = 704 MiB
+    //   s=5..6 -> target_cap=6 (extra=4) -> need = 256 + 64 = 320 MiB -> required = 832 MiB
+    let info_703 = core.WorkingPoolInfo {
+        pool_capacity: 2u32,
+        slot_bytes: 64u64 * mib,
+        grow_overhead_bytes: 64u64 * mib,
+        free_vram_bytes: 703u64 * mib,
+        total_vram_bytes: 24576u64 * mib,
+    }
+    assert admissible_concurrency(0u64, info_703, 16u32) == 2u64
+
+    let info_704 = core.WorkingPoolInfo {
+        pool_capacity: 2u32,
+        slot_bytes: 64u64 * mib,
+        grow_overhead_bytes: 64u64 * mib,
+        free_vram_bytes: 704u64 * mib,
+        total_vram_bytes: 24576u64 * mib,
+    }
+    assert admissible_concurrency(0u64, info_704, 16u32) == 4u64
+
+    let info_832 = core.WorkingPoolInfo {
+        pool_capacity: 2u32,
+        slot_bytes: 64u64 * mib,
+        grow_overhead_bytes: 64u64 * mib,
+        free_vram_bytes: 832u64 * mib,
+        total_vram_bytes: 24576u64 * mib,
+    }
+    assert admissible_concurrency(0u64, info_832, 16u32) == 6u64
+
+    // Overflow safety: extreme slot_bytes / grow_overhead_bytes must never wrap and falsely admit.
+    let overflow_info = core.WorkingPoolInfo {
+        pool_capacity: 1u32,
+        slot_bytes: 0xFFFFFFFFFFFFFFFFu64,
+        grow_overhead_bytes: 0xFFFFFFFFFFFFFFFFu64,
+        free_vram_bytes: 0xFFFFFFFFFFFFFFFFu64,
+        total_vram_bytes: 0xFFFFFFFFFFFFFFFFu64,
+    }
+    assert admissible_concurrency(0u64, overflow_info, 16u32) == 1u64
+}
+
+test "VRAM concurrency cap queues extra waiters while keeping MTP speculation active" {
+    let mib = 1048576u64
+    // pool_capacity=2 with 300 MiB free: allows reusing B=2 (>= 256 MiB), blocks growing to 4 (< 704 MiB).
+    let st = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 16u32,
+        pool_capacity: 2u32,
+        slot_bytes: 64u64 * mib,
+        grow_overhead_bytes: 64u64 * mib,
+        free_vram_bytes: 300u64 * mib,
+        total_vram_bytes: 24576u64 * mib,
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(256u32, 16u32, 512u32, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: false,
+            max_concurrent: 16u32,
+            max_num_batched_tokens: 256u32,
+            mtp_draft_steps: 3u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let ch1 = std.sync.Channel.new<TokenEvent>(32u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(32u64)
+        let ch3 = std.sync.Channel.new<TokenEvent>(32u64)
+        enqueue(EngineRequest.new(make_prompt(10u32, 16u32), 8u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()), mut d.waiting, mut d.next_id)
+        enqueue(EngineRequest.new(make_prompt(50u32, 16u32), 8u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()), mut d.waiting, mut d.next_id)
+        enqueue(EngineRequest.new(make_prompt(90u32, 16u32), 4u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch3.sink()), mut d.waiting, mut d.next_id)
+
+        // Step 1: only 2 sequences are admitted; waiter 3 stays queued by VRAM cap.
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 2u64 && d.waiting.len() == 1u64
+
+        // Step 2: drains pending prefill and immediately enters speculative round for B=2
+        // even though waiter 3 is waiting and max_concurrent == 16!
+        let _ = d.step(model, cfg)
+        assert d.waiting.len() == 1u64
+        let rounds_mid = std.sync.Shared.with_mutex(st, { s => s.spec_rounds })
+        assert rounds_mid >= 1u32
+
+        // Drain all 3 requests to completion; waiter 3 runs as soon as a slot frees.
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (t1, f1) = collect_events(move ch1)
+        let (t2, f2) = collect_events(move ch2)
+        let (t3, f3) = collect_events(move ch3)
+        assert t1.len() == 8u64 && f1 == .Some(core.FinishReason.Length)
+        assert t2.len() == 8u64 && f2 == .Some(core.FinishReason.Length)
+        assert t3.len() == 4u64 && f3 == .Some(core.FinishReason.Length)
+    }
+}
+
+test "idle GPU checkpoint pool trim reclaims VRAM and unlocks admitting a blocked waiter" {
+    let mib = 1048576u64
+    // Initially 500 MiB free (insufficient for 2->4 growth needing 704 MiB),
+    // but 256 MiB is sitting in pooled_free_ckpt_bytes! Trimming brings free to 756 MiB -> unlocks B=4.
+    let st = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 16u32,
+        pool_capacity: 2u32,
+        slot_bytes: 64u64 * mib,
+        grow_overhead_bytes: 64u64 * mib,
+        free_vram_bytes: 500u64 * mib,
+        total_vram_bytes: 24576u64 * mib,
+        pooled_free_ckpt_bytes: 256u64 * mib,
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(256u32, 16u32, 512u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 16u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 256u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch3 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(make_prompt(10u32, 16u32), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()), mut d.waiting, mut d.next_id)
+        enqueue(EngineRequest.new(make_prompt(40u32, 16u32), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()), mut d.waiting, mut d.next_id)
+
+        // Step 1 admits first 2 sequences (pool_capacity=2, free=500 MiB).
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 2u64
+        assert std.sync.Shared.with_mutex(st, { s => s.trim_ckpt_pool_calls == 0u32 })
+
+        // Enqueue waiter 3: blocked at 500 MiB -> scheduler trims idle checkpoint GPU pool (+256 MiB -> 756 MiB)
+        // and immediately admits waiter 3!
+        enqueue(EngineRequest.new(make_prompt(70u32, 16u32), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch3.sink()), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 3u64 && d.waiting.is_empty()
+        assert std.sync.Shared.with_mutex(st, { s => s.trim_ckpt_pool_calls >= 1u32 && s.pool_capacity == 4u32 })
+
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let _ = collect_events(move ch1)
+        let _ = collect_events(move ch2)
+        let _ = collect_events(move ch3)
+    }
+}
+
+test "run_engine_actor idle cooldown trims working pool once on timeout and skips trim when work arrives early" {
+    let mib = 1048576u64
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        // Part A: short timeout (1 ms) with pool_capacity=8 trims down to IDLE_KEEP_SLOTS cleanly once.
+        let st_a = std.sync.Shared.new_mutex(StatePoolMock {
+            block_size: 16u32,
+            pool_capacity: 8u32,
+            slot_bytes: 64u64 * mib,
+            grow_overhead_bytes: 64u64 * mib,
+            free_vram_bytes: 1024u64 * mib,
+            total_vram_bytes: 24576u64 * mib,
+            pooled_free_ckpt_bytes: 128u64 * mib,
+        })
+        defer std.sync.Shared.release_mutex(move st_a)
+        provide { StatePoolMockRunner(st_a), NoopNotifier } {
+            let model = test_qwen4_model(64u32, 16u32, 256u32, false)?
+            let cmd_ch = std.sync.Channel.new<EngineRequest>(4u64)
+            let cmd_tx = cmd_ch.sink()
+            defer std.sync.Sink.release(move cmd_tx)
+            let cfg = EngineConfig {
+                prefix_caching: false,
+                max_concurrent: 16u32,
+                max_num_batched_tokens: 64u32,
+                idle_trim_timeout_us: 1000u64,
+            }
+            scope {
+                let t_ctrl = fork {
+                    let tx = cmd_tx.share()
+                    defer std.sync.Sink.release(move tx)
+                    let st_ref = st_a.share()
+                    defer std.sync.Shared.release_mutex(move st_ref)
+                    // Wait until idle trim fires (within 2s), then wait another 10ms to confirm it fires only ONCE.
+                    let saw_trim = false
+                    for _ in 0u64..2000u64 {
+                        if std.sync.Shared.with_mutex(st_ref, { s => s.trim_working_calls >= 1u32 }) {
+                            saw_trim = true
+                            break
+                        }
+                        std.sys.Clock.sleep(std.time.millis(1i64))
+                    }
+                    assert saw_trim
+                    std.sys.Clock.sleep(std.time.millis(10i64))
+                    std.sync.Sink.close(tx)
+                }
+                run_engine_actor(move model, move cmd_ch, cfg)
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_ctrl)
+            }
+            std.sync.Shared.with_mutex(st_a, { s =>
+                assert s.trim_working_calls == 1u32
+                assert s.last_trim_keep_slots == IDLE_KEEP_SLOTS
+                assert s.pool_capacity == IDLE_KEEP_SLOTS
+                assert s.trim_ckpt_pool_calls == 1u32
+            })
+        }
+
+        // Part B: request arrives before timeout (5s) -> serves immediately without trimming!
+        let st_b = std.sync.Shared.new_mutex(StatePoolMock {
+            block_size: 16u32,
+            pool_capacity: 8u32,
+            slot_bytes: 64u64 * mib,
+            grow_overhead_bytes: 64u64 * mib,
+            free_vram_bytes: 2048u64 * mib,
+            total_vram_bytes: 24576u64 * mib,
+        })
+        defer std.sync.Shared.release_mutex(move st_b)
+        provide { StatePoolMockRunner(st_b), NoopNotifier } {
+            let model = test_qwen4_model(64u32, 16u32, 256u32, false)?
+            let cmd_ch = std.sync.Channel.new<EngineRequest>(4u64)
+            let cmd_tx = cmd_ch.sink()
+            defer std.sync.Sink.release(move cmd_tx)
+            let req_ch = std.sync.Channel.new<TokenEvent>(16u64)
+            let req_tx = req_ch.sink()
+            defer std.sync.Sink.release(move req_tx)
+            let cfg = EngineConfig {
+                prefix_caching: false,
+                max_concurrent: 16u32,
+                max_num_batched_tokens: 64u32,
+                idle_trim_timeout_us: 5000000u64,
+            }
+            scope {
+                let t_ctrl = fork {
+                    let tx = cmd_tx.share()
+                    defer std.sync.Sink.release(move tx)
+                    let rtx = req_tx.share()
+                    std.sys.Clock.sleep(std.time.millis(2i64))
+                    send_req(tx, EngineRequest.new(make_prompt(10u32, 8u32), 2u32, core.SamplingParams.greedy(),
+                        std.sync.Shared.new_atomic<bool>(false), move rtx))
+                    std.sync.Sink.close(tx)
+                }
+                run_engine_actor(move model, move cmd_ch, cfg)
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_ctrl)
+            }
+            let (toks, fin) = collect_events(move req_ch)
+            assert toks.len() == 2u64 && fin == .Some(core.FinishReason.Length)
+            std.sync.Shared.with_mutex(st_b, { s =>
+                assert s.trim_working_calls == 0u32
+                assert s.pool_capacity == 8u32
+            })
+        }
+    }
+}
+
+test "vision request arriving while idle under low VRAM trims working pool to 1 slot before admission" {
+    let mib = 1048576u64
+    let st = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 16u32,
+        pool_capacity: 8u32,
+        slot_bytes: 64u64 * mib,
+        grow_overhead_bytes: 64u64 * mib,
+        free_vram_bytes: 1024u64 * mib, // < VISION_PREFER_FREE_VRAM_BYTES (1536 MiB)
+        total_vram_bytes: 24576u64 * mib,
+        pooled_free_ckpt_bytes: 128u64 * mib,
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(64u32, 16u32, 256u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 16u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 64u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let prompt: Vec<u32> = [10u32, 3u32, 3u32, 3u32, 3u32, 20u32]
+        let img = core.Image { bytes: [1u8, 2u8, 3u8, 4u8], start: 1u32, rows: 2u32, cols: 2u32 }
+        let ch = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(prompt, 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch.sink(), [img]), mut d.waiting, mut d.next_id)
+
+        // Step 1: idle + vision request + free VRAM < 1.5 GiB -> trims checkpoint pool and working pool to 1!
+        let _ = d.step(model, cfg)
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.trim_working_calls == 1u32
+            assert s.last_trim_keep_slots == 1u32
+            assert s.pool_capacity == 1u32
+            assert s.trim_ckpt_pool_calls >= 1u32
+        })
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (toks, fin) = collect_events(move ch)
+        assert toks.len() == 2u64 && fin == .Some(core.FinishReason.Length)
+    }
+}
+
+test "tiered KV model with host_cache_tokens=0 still enables Host GDN checkpoints via host_backing_tokens" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        // Tiered 1M INT4 KV (65536 blocks * 16 = 1M tokens, gpu_kv_blocks = 8192) with host_cache_tokens = 0.
+        let tiered_model = test_qwen4_model(65536u32, 16u32, 1048576u32, false)?
+        tiered_model.meta.config.head_dim = 256u32
+        tiered_model.meta.kv_cache_dtype = .Int4
+        tiered_model.meta.gpu_kv_blocks = 8192u32
+        defer core.LoadedModel.close(move tiered_model)
+        assert tiered_model.is_tiered_kv()
+
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 0u64,
+            max_num_batched_tokens: 512u32,
+        }
+        let d_tiered = TestDriver.new(tiered_model, cfg)?
+        defer TestDriver.close(move d_tiered, tiered_model)
+        assert d_tiered.cache.max_host_checkpoints == 64u32
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.host_kv_capacity == 0u32
+            assert s.max_host_ckpts == 64u32
+        })
+
+        // Non-tiered model with host_cache_tokens = 0 keeps max_host_checkpoints == 0.
+        let plain_model = test_qwen4_model(256u32, 16u32, 4096u32, false)?
+        defer core.LoadedModel.close(move plain_model)
+        assert !plain_model.is_tiered_kv()
+        let d_plain = TestDriver.new(plain_model, cfg)?
+        defer TestDriver.close(move d_plain, plain_model)
+        assert d_plain.cache.max_host_checkpoints == 0u32
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.max_host_ckpts == 0u32
+        })
+    }
 }

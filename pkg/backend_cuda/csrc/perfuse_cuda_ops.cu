@@ -2024,6 +2024,27 @@ struct PenaltyStatePool {
         ++buf_gen;
     }
 
+    size_t slot_bytes() const {
+        return vocab_size > 0
+            ? (static_cast<size_t>(vocab_size) + static_cast<size_t>(mask_words)) * sizeof(uint32_t)
+            : 0;
+    }
+
+    void trim_pool_if_idle(int keep_slots, cudaStream_t stream) {
+        const int target = std::max(4, keep_slots);
+        if (vocab_size <= 0 || !standalone_seq_map.empty() || capacity <= target) return;
+        if (seed_h2d_pending && seed_h2d_done) {
+            check_cuda(cudaEventSynchronize(seed_h2d_done), "sync seed_penalty before trim");
+            seed_h2d_pending = false;
+        }
+        gen_counts.reset();
+        prompt_seen.reset();
+        standalone_free_slots.clear();
+        capacity = 0;
+        ++buf_gen;
+        ensure_capacity(target, stream);
+    }
+
     void reset_slot_gpu(int slot, cudaStream_t stream) {
         if (slot < 0 || slot >= capacity) return;
         const size_t gc_slot = static_cast<size_t>(vocab_size) * sizeof(uint32_t);
@@ -2164,6 +2185,22 @@ struct Qwen3CudaState {
     DeviceBuf draft_sample_ws_cands;
     int draft_sample_ws_max_rows = 0;
     uint64_t sample_ws_gen = 0;
+
+    size_t working_pool_allocated_bytes() const {
+        size_t total = 0;
+        if (qwen4) {
+            for (const auto& b : qwen4->gdn_conv_states) total += b.bytes;
+            for (const auto& b : qwen4->gdn_rec_states) total += b.bytes;
+            total += qwen4->ple_conv_state.bytes;
+            for (const auto& b : qwen4->qsa_raw_k_hist) total += b.bytes;
+            if (qwen4_mtp && qwen4_mtp->initialized) {
+                total += qwen4_mtp->carry_hidden.bytes;
+                total += qwen4_mtp->qsa_raw_k_hist.bytes;
+            }
+        }
+        total += penalty_state.gen_counts.bytes + penalty_state.prompt_seen.bytes;
+        return total;
+    }
 
     static void validate_sampling_params(const PerfuseCudaSamplingParams& p) {
         if (!std::isfinite(p.temperature) || p.temperature < 0.0f) {
@@ -5306,6 +5343,90 @@ int32_t perfuse_cuda_memory_info(uint64_t handle, PerfuseCudaMemoryInfo* out) {
     out->free_bytes = free_bytes;
     out->total_bytes = total_bytes;
     return 0;
+}
+
+int32_t perfuse_cuda_working_pool_info(uint64_t handle, PerfuseCudaWorkingPoolInfo* out) {
+    clear_error();
+    auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+    if (!state || !state->finalized || !out) {
+        set_error("working pool info requires a finalized model and an output buffer");
+        return -1;
+    }
+    size_t free_bytes = 0, total_bytes = 0;
+    const auto status = cudaMemGetInfo(&free_bytes, &total_bytes);
+    if (status != cudaSuccess) {
+        set_error(cudaGetErrorString(status));
+        return -1;
+    }
+    PerfuseCudaWorkingPoolInfo info{};
+    info.free_vram_bytes = static_cast<uint64_t>(free_bytes);
+    info.total_vram_bytes = static_cast<uint64_t>(total_bytes);
+    const size_t penalty_slot = state->penalty_state.slot_bytes();
+    if (state->qwen4) {
+        const auto& q4 = *state->qwen4;
+        const int cur_cap = q4.pool_capacity;
+        const int next_cap = qwen4::Engine::next_pool_capacity(cur_cap, cur_cap + 1);
+        const size_t mtp_slot = (state->qwen4_mtp && state->qwen4_mtp->initialized)
+            ? state->qwen4_mtp->carry_slot_bytes(static_cast<int>(q4.cfg.hc_count * state->cfg.hidden_size))
+            : 0;
+        info.active_slots = static_cast<uint32_t>(q4.seq_map.size());
+        info.pool_capacity = static_cast<uint32_t>(cur_cap);
+        info.max_graph_batch = static_cast<uint32_t>(qwen4::Engine::MAX_DECODE_GRAPH_BATCH);
+        info.slot_bytes = static_cast<uint64_t>(q4.recurrent_slot_bytes() + mtp_slot + penalty_slot);
+        info.grow_overhead_bytes = static_cast<uint64_t>(q4.grow_transient_bytes(next_cap) + (64ULL << 20));
+    } else {
+        info.active_slots = static_cast<uint32_t>(state->penalty_state.standalone_seq_map.size());
+        info.pool_capacity = static_cast<uint32_t>(state->penalty_state.capacity);
+        info.max_graph_batch = 16u;
+        info.slot_bytes = static_cast<uint64_t>(penalty_slot);
+        info.grow_overhead_bytes = static_cast<uint64_t>(4ULL * penalty_slot);
+    }
+    *out = info;
+    return 0;
+}
+
+uint64_t perfuse_cuda_trim_working_pool(uint64_t handle, uint32_t keep_slots) {
+    if (!handle) return 0;
+    auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+    if (!state->finalized) return 0;
+    if (state->slots[0].pending || state->slots[1].pending) return 0;
+    if (state->qwen4_mtp_rounds && state->qwen4_mtp_rounds->pending) return 0;
+    if (state->qwen4 && !state->qwen4->seq_map.empty()) return 0;
+    if (!state->penalty_state.standalone_seq_map.empty()) return 0;
+
+    try {
+        check_cuda(cudaStreamSynchronize(state->stream), "sync stream before trim working pool");
+        if (state->qwen4 && state->qwen4->ple_stream) {
+            check_cuda(cudaStreamSynchronize(state->qwen4->ple_stream), "sync ple stream before trim working pool");
+        }
+        const size_t before_bytes = state->working_pool_allocated_bytes();
+        const int keep = static_cast<int>(std::min<uint32_t>(keep_slots, static_cast<uint32_t>(INT_MAX)));
+        bool trimmed = false;
+        if (state->qwen4 && state->qwen4->pool_capacity > keep) {
+            if (state->qwen4_mtp_rounds) {
+                state->qwen4_mtp_rounds->invalidate_graphs();
+            }
+            state->qwen4->trim_recurrent_pool_if_idle(keep, state->stream);
+            if (state->qwen4_mtp && state->qwen4_mtp->initialized) {
+                const int flat_dim = static_cast<int>(state->qwen4->cfg.hc_count * state->cfg.hidden_size);
+                state->qwen4_mtp->trim_carry_pool_if_idle(keep, flat_dim, state->stream);
+            }
+            state->penalty_state.trim_pool_if_idle(keep, state->stream);
+            trimmed = true;
+        } else if (!state->qwen4 && state->penalty_state.capacity > std::max(4, keep)) {
+            state->decode_graphs.clear();
+            state->penalty_state.trim_pool_if_idle(keep, state->stream);
+            trimmed = true;
+        }
+        if (trimmed) {
+            check_cuda(cudaStreamSynchronize(state->stream), "sync stream after trim working pool");
+        }
+        const size_t after_bytes = state->working_pool_allocated_bytes();
+        return before_bytes > after_bytes ? static_cast<uint64_t>(before_bytes - after_bytes) : 0ULL;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return 0;
+    }
 }
 
 int32_t perfuse_cuda_submit_step_masked(
