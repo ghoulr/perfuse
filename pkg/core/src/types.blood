@@ -375,9 +375,10 @@ priv fn align_up_bs(tokens: u64, bs: u64, flag: str) -> u64 fails { EngineError 
 /// Resolves unified KV pool settings (`--kv-cache-tokens`, `--gpu-kv-tokens`, `--max-seq-len`)
 /// into active KV blocks, tiered GPU hot blocks, and Host L2 prefix cache tokens without double allocation.
 pub fn ModelMeta.resolve_kv_pool_plan(m: ModelMeta, req: KvPoolRequest) -> KvPoolPlan fails { EngineError } {
+    let caps = m.resolve_capabilities()?
     m.validate_kv_cache_dtype()?
-    let caps = m.capabilities()
     let can_tier = caps.supports_tiered_kv && m.kv_cache_dtype == .Int4
+    let effective_prefix = req.prefix_caching && m.config.use_fp8 == 0u8
     let bs = KV_BLOCK_SIZE.to_u64()
     let max_active_tokens = MAX_KV_BLOCKS.to_u64() * bs
     let max_total_tokens = 0xFFFFFFFFu64 * bs
@@ -480,7 +481,7 @@ pub fn ModelMeta.resolve_kv_pool_plan(m: ModelMeta, req: KvPoolRequest) -> KvPoo
         }
         active_kv_blocks = (active_tokens / bs).to_u32()
         gpu_kv_blocks_arg = (gpu_kv_tokens / bs).to_u32()
-        host_l2_tokens = if req.prefix_caching && total_kv_tokens > active_tokens {
+        host_l2_tokens = if effective_prefix && total_kv_tokens > active_tokens {
             total_kv_tokens - active_tokens
         } else {
             0u64
@@ -499,7 +500,7 @@ pub fn ModelMeta.resolve_kv_pool_plan(m: ModelMeta, req: KvPoolRequest) -> KvPoo
         } else {
             0u32
         }
-        host_l2_tokens = if req.prefix_caching && total_kv_tokens > gpu_kv_tokens {
+        host_l2_tokens = if effective_prefix && total_kv_tokens > gpu_kv_tokens {
             total_kv_tokens - gpu_kv_tokens
         } else {
             0u64
@@ -514,7 +515,7 @@ pub fn ModelMeta.resolve_kv_pool_plan(m: ModelMeta, req: KvPoolRequest) -> KvPoo
 
     KvPoolPlan {
         max_seq_len,
-        total_kv_tokens: if req.prefix_caching { total_kv_tokens } else { active_tokens },
+        total_kv_tokens: if effective_prefix { total_kv_tokens } else { active_tokens },
         gpu_kv_tokens,
         active_kv_blocks,
         gpu_kv_blocks_arg,

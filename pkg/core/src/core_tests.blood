@@ -1340,6 +1340,96 @@ test "resolve_kv_pool_plan covers unified pool modes, tiering, host L2, and fast
     assert (try q4_int4.resolve_kv_pool_plan(KvPoolRequest {
         kv_cache_tokens: 68719476736u64,
     })).is_err()
+    // u64.MAX alignment overflow in kv_cache_tokens and gpu_kv_tokens.
+    assert (try q4_int4.resolve_kv_pool_plan(KvPoolRequest {
+        kv_cache_tokens: std.u64.MAX,
+    })).is_err()
+    assert (try q4_int4.resolve_kv_pool_plan(KvPoolRequest {
+        kv_cache_tokens: 1048576u64,
+        gpu_kv_tokens: std.u64.MAX,
+    })).is_err()
+
+    // 11. Edge max_position_embeddings: missing (0 -> 256K fallback), tiny (< 4096), and huge (clamped).
+    let q4_no_pos = ModelMeta {
+        qwen4: .Some(q4_cfg),
+        kv_cache_dtype: .Int4,
+        max_position_embeddings: 0u32,
+        config: base_cfg,
+        eos_token_ids: [1u32],
+        bos_token_id: 1u32,
+    }
+    let p_no_pos = q4_no_pos.resolve_kv_pool_plan(KvPoolRequest { kv_cache_tokens: 1048576u64 })?
+    assert p_no_pos.max_seq_len == 262144u32 && p_no_pos.gpu_kv_tokens == 65536u64
+    assert p_no_pos.active_kv_blocks == 16384u32 && p_no_pos.gpu_kv_blocks_arg == 4096u32
+    assert p_no_pos.host_l2_tokens == 786432u64 && p_no_pos.total_kv_tokens == 1048576u64
+    assert_plan_compatible(q4_no_pos, p_no_pos)?
+
+    let q3_tiny_pos = ModelMeta {
+        kv_cache_dtype: .Fp16,
+        max_position_embeddings: 2048u32,
+        config: q3_cfg,
+        eos_token_ids: [1u32],
+        bos_token_id: 1u32,
+    }
+    let p_tiny = q3_tiny_pos.resolve_kv_pool_plan(KvPoolRequest {})?
+    assert p_tiny.max_seq_len == 2048u32 && p_tiny.total_kv_tokens == 8192u64
+    assert p_tiny.gpu_kv_tokens == 8192u64 && p_tiny.active_kv_blocks == 512u32
+    assert p_tiny.host_l2_tokens == 0u64
+    assert_plan_compatible(q3_tiny_pos, p_tiny)?
+
+    let q4_huge_pos = ModelMeta {
+        qwen4: .Some(q4_cfg),
+        kv_cache_dtype: .Int4,
+        max_position_embeddings: 0xFFFFFFFFu32,
+        config: base_cfg,
+        eos_token_ids: [1u32],
+        bos_token_id: 1u32,
+    }
+    let max_active_tok = MAX_KV_BLOCKS.to_u64() * KV_BLOCK_SIZE.to_u64()
+    let p_huge = q4_huge_pos.resolve_kv_pool_plan(KvPoolRequest {
+        kv_cache_tokens: max_active_tok + 65536u64,
+    })?
+    assert p_huge.max_seq_len == MAX_KV_BLOCKS * KV_BLOCK_SIZE
+    assert p_huge.active_kv_blocks == MAX_KV_BLOCKS && p_huge.gpu_kv_blocks_arg == 4096u32
+    assert p_huge.host_l2_tokens == 65536u64 && p_huge.total_kv_tokens == max_active_tok + 65536u64
+    assert_plan_compatible(q4_huge_pos, p_huge)?
+
+    // 12. Online FP8 disables effective prefix caching so host_l2_tokens is 0 and total_kv_tokens matches active GPU.
+    let fp8_cfg = q3_cfg
+    fp8_cfg.use_fp8 = 1u8
+    let q3_fp8 = ModelMeta {
+        kv_cache_dtype: .Fp16,
+        max_position_embeddings: 262144u32,
+        config: fp8_cfg,
+        eos_token_ids: [1u32],
+        bos_token_id: 1u32,
+    }
+    let p_fp8 = q3_fp8.resolve_kv_pool_plan(KvPoolRequest {
+        kv_cache_tokens: 1048576u64,
+        gpu_kv_tokens: 32768u64,
+        prefix_caching: true,
+    })?
+    assert p_fp8.max_seq_len == 32768u32 && p_fp8.gpu_kv_tokens == 32768u64
+    assert p_fp8.active_kv_blocks == 2048u32 && p_fp8.gpu_kv_blocks_arg == 0u32
+    assert p_fp8.host_l2_tokens == 0u64 && p_fp8.total_kv_tokens == 32768u64
+    assert_plan_compatible(q3_fp8, p_fp8)?
+
+    // 13. Malformed quantization_config on Qwen4 must fast-fail in resolve_kv_pool_plan.
+    for bad_qcfg in ["{}", r#"{"quant_method":123}"#] {
+        let bad_meta = ModelMeta {
+            qwen4: .Some(q4_cfg),
+            kv_cache_dtype: .Int4,
+            max_position_embeddings: 1048576u32,
+            quantization_config: bad_qcfg.clone(),
+            config: base_cfg,
+            eos_token_ids: [1u32],
+            bos_token_id: 1u32,
+        }
+        match try bad_meta.resolve_kv_pool_plan(KvPoolRequest { kv_cache_tokens: 262144u64 }) {
+            .Err(.InvalidConfig { msg }) => assert msg == "invalid quantization_config"
+            _ => assert false
+        }
+    }
 }
 
 test "parse_concurrent_value, parse_optional_token_count, and inspect_model_meta" {

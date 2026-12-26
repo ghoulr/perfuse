@@ -254,7 +254,9 @@ priv fn run_server(
 
         let t1 = std.perf.now_ns()
         let active_kv_tokens = plan.active_kv_blocks.to_u64() * core.KV_BLOCK_SIZE.to_u64()
-        let batch_limit = std.num.min(engine_cfg.max_num_batched_tokens.to_u64(), active_kv_tokens).to_u32()
+        let seq_cap = plan.max_seq_len.to_u64() * engine_cfg.max_concurrent.to_u64()
+        let pool_limit = std.num.min(active_kv_tokens, seq_cap)
+        let batch_limit = std.num.min(engine_cfg.max_num_batched_tokens.to_u64(), pool_limit).to_u32()
         let model = core.LoadedModel.from_dir(
             cfg.model_dir, plan.max_seq_len, plan.active_kv_blocks, core.KV_BLOCK_SIZE, cfg.use_fp8,
             cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, cfg.enable_vision, cfg.mtp_config, batch_limit, cfg.prefill,
@@ -265,7 +267,7 @@ priv fn run_server(
         let _ = engine.configure_model_state_pool(model, engine_cfg)?
         let model_ms = (std.perf.now_ns() - t1) / 1000000u64
 
-        let concurrent_label = if cfg.explicit_concurrent is .Some(n) { "$n" } else { "auto" }
+        let concurrent_label = if cfg.explicit_concurrent is .Some(n) { "$n" } else { "auto(cap=${engine_cfg.max_concurrent})" }
         let mtp_label = if !model.mtp_rounds { "off" }
             else if engine_cfg.dynamic_draft { "auto" }
             else { "${engine_cfg.mtp_draft_steps}" }

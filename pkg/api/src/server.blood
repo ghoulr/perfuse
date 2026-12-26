@@ -2122,7 +2122,7 @@ pub fn serve_on_signals(
     let prefix = engine.prefix_caching_enabled(model, opts.engine_cfg)
     let default_sampling = defaults.sampling
     let max_tok_str = if defaults.max_tokens is .Some(n) { "$n" } else { "${DEFAULT_CHAT_MAX_TOKENS}/${DEFAULT_COMPLETION_MAX_TOKENS}" }
-    std.sys.Stdio.eprintln("perfuse-server: listening on http://${host_str}:${bound_port} (model=${opts.model_id}, max_seq_len=${effective_max_seq}, concurrent=${opts.engine_cfg.max_concurrent}, asr=${asr_enabled}, max_batched_tokens=${opts.engine_cfg.max_num_batched_tokens}, max_queue=${max_queue}, prefix_caching=$prefix, host_l2_tokens=${opts.engine_cfg.host_cache_tokens}, temperature=${default_sampling.temperature}, top_p=${default_sampling.top_p}, top_k=${default_sampling.top_k}, seed=${default_sampling.seed}, max_tokens=$max_tok_str)")
+    std.sys.Stdio.eprintln("perfuse-server: listening on http://${host_str}:${bound_port} (model=${opts.model_id}, max_seq_len=${effective_max_seq}, max_concurrent=${opts.engine_cfg.max_concurrent}, asr=${asr_enabled}, max_batched_tokens=${opts.engine_cfg.max_num_batched_tokens}, max_queue=${max_queue}, prefix_caching=$prefix, host_l2_tokens=${opts.engine_cfg.host_cache_tokens}, temperature=${default_sampling.temperature}, top_p=${default_sampling.top_p}, top_k=${default_sampling.top_k}, seed=${default_sampling.seed}, max_tokens=$max_tok_str)")
     let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(max_queue)
     let cmd_tx = cmd_ch.sink()
     defer std.sync.Sink.release(move cmd_tx)
