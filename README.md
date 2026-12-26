@@ -2,7 +2,7 @@
 
 Perfuse 是面向单卡本地推理的 OpenAI 兼容服务。Blood 负责请求、分词、调度和资源所有权，原生 CUDA 后端执行模型、采样和 KV 缓存操作。
 
-目前在 RTX 4090 上验证了 Qwen4-35B-A3B EXL3、Qwen3-VL-4B BF16 和 EXL3 的文本与 JPEG 输入。35B 支持量化 Engram、通用 MTP 投机解码（`B >= 1`、`T >= 0` 无损拒绝采样及带图后纯文本解码）、以及基于统一 Radix Tree 与 GPU L1 / Host Pinned L2（`--host-cache-tokens`）的多会话与多模态前缀缓存（可用 `--no-prefix-caching` 关闭）。服务还可同时加载 Cohere Transcribe 2.0 Q5_K 做语音转写。
+目前在 RTX 4090 上验证了 Qwen4-35B-A3B EXL3、Qwen3-VL-4B BF16 和 EXL3 的文本与图像（JPEG / 渐进式 JPEG / PNG / WebP）输入。35B 支持量化 Engram、通用 MTP 投机解码（`B >= 1`、`T >= 0` 无损拒绝采样及带图后纯文本解码）、全 GPU 常驻采样惩罚、以及基于统一 Radix Tree 与 GPU L1 / Host Pinned L2（`--host-cache-tokens`）的多会话与多模态前缀缓存（可用 `--no-prefix-caching` 关闭）。服务还可同时加载 Cohere Transcribe 2.0 Q5_K 做语音转写。
 
 ## 构建
 
@@ -82,7 +82,7 @@ build/perfuse-server --model "$MODEL" --concurrent=1 --draft-model mtp --port 80
 | `--ngram-window` | 在距离当前末尾最多 32,768 个 token 内查找匹配的末尾位置 | 正整数，最大 2,147,483,647。关闭匹配时省略 |
 | `--mtp-vocab-blocks` | 兼容的 6-bit mul1 输出层每轮选 192 个词表块，每块 128 个 token。首轮优先选择提示词用到的块，之后结合主模型验收分数更新 | 这两份 35B 权重可选 1～1,939，设为 0 始终使用完整词表 |
 
-主模型始终对完整词表做贪心验收。若要单测 MTP 层本身，可指定 `--ngram-size 0 --mtp-vocab-blocks 0`。显式开启历史匹配需要用 CUDA Toolkit 12.8 或更新版本构建。
+主模型始终对完整词表做精确验收（`T = 0` 贪心或 `T > 0` 无损拒绝/残差重采样）。若要单测 MTP 层本身，可指定 `--ngram-size 0 --mtp-vocab-blocks 0`。显式开启历史匹配需要用 CUDA Toolkit 12.8 或更新版本构建。
 
 ### 生成参数
 
@@ -93,6 +93,9 @@ build/perfuse-server --model "$MODEL" --concurrent=1 --draft-model mtp --port 80
 | `--temperature` | `temperature` | 服务为 1，CLI 为 0。取值 0～2，0 使用贪心解码 |
 | `--top-p` | `top_p` | 默认 1，须大于 0 且不超过 1 |
 | `--top-k` | `top_k` | 默认 0，即不限制候选数量 |
+| `--presence-penalty` | `presence_penalty` | 默认 0，取值 -2～2，对已生成 token 施加存在惩罚 |
+| `--frequency-penalty` | `frequency_penalty` | 默认 0，取值 -2～2，按生成频次施加线性惩罚 |
+| `--repetition-penalty` | `repetition_penalty` | 默认 1，任意有限正数（`> 0`），对提示词与已生成 token 缩放 logits |
 | `--seed` | `seed` | 默认 0，随机初始化。需要复现时显式指定非零种子 |
 | `--max-tokens` | `max_tokens`、`max_completion_tokens` | 聊天默认 512，续写 256，CLI 128 |
 
@@ -141,11 +144,11 @@ build/perfuse-server --model "$MODEL" --concurrent=1 --kv-cache-dtype int4 \
 
 当前主力验收固定使用 3.0 bpw 零卸载（`--offload-mib 0`）。`--offload-mib` 仍保留作为实验性显存节省选项，按输入词嵌入 → 视觉层 → MoE 专家顺序卸载至页锁定主机内存，计算留在 GPU。量化 Engram 使用独立的主机文件映射，与该开关无关。CLI 和服务端在模型加载完成后会将 CUDA 报告的可用/总显存（`free_mib` / `total_mib`）写到标准错误。
 
-### JPEG 输入
+### 图像输入（JPEG / PNG / WebP）
 
-35B 服务端通过 `--vision` 加载视觉编码器。该选项要求构建时启用 nvJPEG，在 4K 上下文下实测增加约 950 MiB 常驻显存。CLI 传入 `--image` 时自动启用。4B 仍默认加载可用的视觉编码器。带图请求预填完成后进入纯文本解码阶段同样支持 MTP 投机解码。
+35B 服务端通过 `--vision` 加载视觉编码器。该选项要求构建时启用 nvJPEG（同时链接 `libpng` 与 `libwebp`），在 4K 上下文下实测增加约 950 MiB 常驻显存。CLI 传入 `--image` 时自动启用。4B 仍默认加载可用的视觉编码器。带图请求预填完成后进入纯文本解码阶段同样支持 MTP 投机解码。
 
-支持 8 位基线灰度或 RGB JPEG。服务端接受 `data:image/jpeg;base64,...` 或 `--image-dir` 目录下的单个文件名。多张图片按消息内容中的顺序传入。把 `IMAGE_DIR` 指向含有 `photo.jpg` 的目录，再分别运行服务端和客户端命令。
+支持基线/渐进式 JPEG、PNG（灰度/调色板/RGB/RGBA）与 WebP（有损/无损）。服务端接受 `data:image/{jpeg,jpg,png,webp};base64,...` 或 `--image-dir` 目录下的单个文件名。多张图片按消息内容中的顺序传入。把 `IMAGE_DIR` 指向含有 `photo.jpg` 的目录，再分别运行服务端和客户端命令。
 
 ```sh
 build/perfuse-server --model "$MODEL" --vision --image-dir "$IMAGE_DIR" --port 8000
