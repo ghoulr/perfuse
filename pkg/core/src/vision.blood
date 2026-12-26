@@ -32,10 +32,111 @@ priv fn be16(data: [u8], i: u64) -> u32 {
     data[i].to_u32() * 256u32 + data[i + 1u64].to_u32()
 }
 
+priv fn be32(data: [u8], i: u64) -> u32 {
+    (data[i].to_u32() << 24u32)
+        | (data[i + 1u64].to_u32() << 16u32)
+        | (data[i + 2u64].to_u32() << 8u32)
+        | data[i + 3u64].to_u32()
+}
+
+priv fn le16(data: [u8], i: u64) -> u32 {
+    data[i].to_u32() | (data[i + 1u64].to_u32() << 8u32)
+}
+
+priv fn le24(data: [u8], i: u64) -> u32 {
+    data[i].to_u32() | (data[i + 1u64].to_u32() << 8u32) | (data[i + 2u64].to_u32() << 16u32)
+}
+
+priv fn le32(data: [u8], i: u64) -> u32 {
+    data[i].to_u32()
+        | (data[i + 1u64].to_u32() << 8u32)
+        | (data[i + 2u64].to_u32() << 16u32)
+        | (data[i + 3u64].to_u32() << 24u32)
+}
+
+priv fn is_png(data: [u8]) -> bool {
+    data.len() >= 8u64
+        && data[0] == 0x89u8 && data[1] == 0x50u8 && data[2] == 0x4eu8 && data[3] == 0x47u8
+        && data[4] == 0x0du8 && data[5] == 0x0au8 && data[6] == 0x1au8 && data[7] == 0x0au8
+}
+
+priv fn is_webp(data: [u8]) -> bool {
+    data.len() >= 12u64
+        && data[0] == 0x52u8 && data[1] == 0x49u8 && data[2] == 0x46u8 && data[3] == 0x46u8
+        && data[8] == 0x57u8 && data[9] == 0x45u8 && data[10] == 0x42u8 && data[11] == 0x50u8
+}
+
+priv fn png_size(data: [u8]) -> (u32, u32) fails { EngineError } {
+    if data.len() < 33u64 || be32(data, 8u64) != 13u32
+        || data[12] != 0x49u8 || data[13] != 0x48u8 || data[14] != 0x44u8 || data[15] != 0x52u8
+    {
+        fail EngineError.InvalidConfig { msg: "expected a valid PNG image" }
+    }
+    let w = be32(data, 16u64)
+    let h = be32(data, 20u64)
+    let bd = data[24]
+    let ct = data[25]
+    let bd_ok = bd == 1u8 || bd == 2u8 || bd == 4u8 || bd == 8u8 || bd == 16u8
+    let ct_ok = ct == 0u8 || ct == 2u8 || ct == 3u8 || ct == 4u8 || ct == 6u8
+    if w == 0u32 || h == 0u32 || !bd_ok || !ct_ok || data[26] != 0u8 || data[27] != 0u8 || data[28] > 1u8 {
+        fail EngineError.InvalidConfig { msg: "invalid PNG header" }
+    }
+    (h, w)
+}
+
+priv fn webp_size(data: [u8]) -> (u32, u32) fails { EngineError } {
+    let n = data.len()
+    if n < 25u64 {
+        fail EngineError.InvalidConfig { msg: "expected a valid WebP image" }
+    }
+    let c0 = data[12]
+    let c1 = data[13]
+    let c2 = data[14]
+    let c3 = data[15]
+    let chunk_size = le32(data, 16u64)
+    if c0 == 0x56u8 && c1 == 0x50u8 && c2 == 0x38u8 && c3 == 0x20u8 {
+        // VP8 lossy bitstream
+        if n < 30u64 || chunk_size < 10u32 || (data[20] & 1u8) != 0u8
+            || data[23] != 0x9du8 || data[24] != 0x01u8 || data[25] != 0x2au8
+        {
+            fail EngineError.InvalidConfig { msg: "invalid WebP VP8 header" }
+        }
+        let w = le16(data, 26u64) & 0x3fffu32
+        let h = le16(data, 28u64) & 0x3fffu32
+        if w == 0u32 || h == 0u32 {
+            fail EngineError.InvalidConfig { msg: "invalid WebP VP8 dimensions" }
+        }
+        return (h, w)
+    }
+    if c0 == 0x56u8 && c1 == 0x50u8 && c2 == 0x38u8 && c3 == 0x4cu8 {
+        // VP8L lossless bitstream
+        if chunk_size < 5u32 || data[20] != 0x2fu8 {
+            fail EngineError.InvalidConfig { msg: "invalid WebP VP8L header" }
+        }
+        let bits = le32(data, 21u64)
+        let w = (bits & 0x3fffu32) + 1u32
+        let h = ((bits >> 14u32) & 0x3fffu32) + 1u32
+        return (h, w)
+    }
+    if c0 == 0x56u8 && c1 == 0x50u8 && c2 == 0x38u8 && c3 == 0x58u8 {
+        // VP8X extended container
+        if n < 30u64 || chunk_size < 10u32 {
+            fail EngineError.InvalidConfig { msg: "invalid WebP VP8X header" }
+        }
+        let w = le24(data, 24u64) + 1u32
+        let h = le24(data, 27u64) + 1u32
+        return (h, w)
+    }
+    fail EngineError.InvalidConfig { msg: "unsupported WebP chunk format" }
+}
+
 /// Only inspect the frame header on the host. The decoder verifies it again
 /// before allocating its pixel buffer from its own dimensions.
 priv fn jpeg_size(data: [u8]) -> (u32, u32) fails { EngineError } {
     let n = data.len()
+    while n > 4u64 && data[n - 1u64] == 0u8 {
+        n -= 1u64
+    }
     if n < 4u64 || be16(data, 0u64) != 0xffd8u32 || be16(data, n - 2u64) != 0xffd9u32 {
         fail EngineError.InvalidConfig { msg: "expected a complete JPEG image" }
     }
@@ -54,7 +155,7 @@ priv fn jpeg_size(data: [u8]) -> (u32, u32) fails { EngineError } {
             }
             break
         }
-        if marker == 0xc0u8 {
+        if marker == 0xc0u8 || marker == 0xc1u8 || marker == 0xc2u8 {
             if frame.is_some() || size < 11u64 || data[i + 2u64] != 8u8 { break }
             let components = data[i + 7u64]
             if (components != 1u8 && components != 3u8) || size != 8u64 + 3u64 * components.to_u64() { break }
@@ -62,7 +163,14 @@ priv fn jpeg_size(data: [u8]) -> (u32, u32) fails { EngineError } {
         }
         i += size
     }
-    fail EngineError.InvalidConfig { msg: "expected an 8-bit baseline grayscale or RGB JPEG" }
+    fail EngineError.InvalidConfig { msg: "expected an 8-bit baseline or progressive grayscale/RGB JPEG" }
+}
+
+priv fn image_size(data: [u8]) -> (u32, u32) fails { EngineError } {
+    if is_png(data) { return png_size(data)? }
+    if is_webp(data) { return webp_size(data)? }
+    if data.len() >= 2u64 && be16(data, 0u64) == 0xffd8u32 { return jpeg_size(data)? }
+    fail EngineError.InvalidConfig { msg: "expected a JPEG, PNG, or WebP image" }
 }
 
 priv fn image_grid(height: u32, width: u32, limit: ImageLimit = ImageLimit {}) -> (u32, u32) fails { EngineError } {
@@ -90,7 +198,7 @@ priv fn image_grid(height: u32, width: u32, limit: ImageLimit = ImageLimit {}) -
 }
 
 pub fn Image.from_bytes(move bytes: Vec<u8>, limit: ImageLimit = ImageLimit {}) -> Image fails { EngineError } {
-    let (h, w) = jpeg_size(bytes.view_of())?
+    let (h, w) = image_size(bytes.view_of())?
     let (rows, cols) = image_grid(h, w, limit)?
     Image { bytes, rows, cols }
 }

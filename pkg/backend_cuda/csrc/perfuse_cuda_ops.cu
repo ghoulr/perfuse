@@ -8,6 +8,12 @@
 #include <cuda_runtime.h>
 #ifdef PERFUSE_NVJPEG
 #include <nvjpeg.h>
+#ifdef PERFUSE_LIBPNG
+#include <png.h>
+#endif
+#ifdef PERFUSE_LIBWEBP
+#include <webp/decode.h>
+#endif
 #endif
 
 #include <algorithm>

@@ -453,6 +453,7 @@ struct DecodeSlot {
     nvjpegBufferPinned_t pinned = nullptr;
     nvjpegBufferDevice_t device = nullptr;
     nvjpegImage_t image{};
+    PinnedBuf host_rgb;
     cudaEvent_t done = nullptr;
     bool failed = false;
 
@@ -673,44 +674,121 @@ struct Encoder {
         return idx;
     }
 
+    static bool is_png_bytes(const uint8_t* bytes, size_t length) {
+        static constexpr uint8_t sig[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+        return length >= 8 && std::memcmp(bytes, sig, 8) == 0;
+    }
+
+    static bool is_webp_bytes(const uint8_t* bytes, size_t length) {
+        return length >= 12 && std::memcmp(bytes, "RIFF", 4) == 0 && std::memcmp(bytes + 8, "WEBP", 4) == 0;
+    }
+
     // Large images project each patch tile immediately. Small images keep
     // all patches as the input to the captured transformer.
     void decode_patches(const uint8_t* bytes, size_t length, int rows, int cols,
                         bf16* patches, void* scratch, size_t scratch_bytes, bf16* embedded = nullptr) {
         int idx = acquire_decoder();
         auto& slot = *slots[idx];
-        // Save the compressed bytes in the slot. The caller releases its
-        // buffer on return, before the GPU has necessarily read the stream.
-        check_jpeg(nvjpegJpegStreamParse(jpeg, bytes, length, 0, 1, slot.input), "parse JPEG");
-        unsigned width, height, channels;
-        check_jpeg(nvjpegJpegStreamGetFrameDimensions(slot.input, &width, &height), "read JPEG size");
-        check_jpeg(nvjpegJpegStreamGetComponentsNum(slot.input, &channels), "read JPEG channels");
-        if ((channels != 1 && channels != 3) || !width || !height || uint64_t(width)*height > 67108864) {
-            throw std::runtime_error("invalid JPEG dimensions");
-        }
-        const size_t rgb_bytes = size_t(width) * height * 3;
+        unsigned width = 0, height = 0;
         std::unique_ptr<Scratch> fallback;
-        if (rgb_bytes > scratch_bytes) {
-            fallback = std::make_unique<Scratch>(stream, rgb_bytes);
-            scratch = fallback->data;
+        uint8_t* gpu_rgb = nullptr;
+
+        if (is_png_bytes(bytes, length)) {
+#ifdef PERFUSE_LIBPNG
+            struct PngGuard {
+                png_image img{};
+                ~PngGuard() { png_image_free(&img); }
+            } g;
+            g.img.version = PNG_IMAGE_VERSION;
+            if (!png_image_begin_read_from_memory(&g.img, bytes, length)) {
+                throw std::runtime_error(std::string("parse PNG: ") + g.img.message);
+            }
+            width = g.img.width;
+            height = g.img.height;
+            if (!width || !height || uint64_t(width) * height > 67108864ULL) {
+                throw std::runtime_error("invalid PNG dimensions");
+            }
+            g.img.format = PNG_FORMAT_RGB;
+            const size_t rgb_bytes = size_t(width) * height * 3;
+            slot.host_rgb.ensure(rgb_bytes);
+            png_color bg{255, 255, 255};
+            if (!png_image_finish_read(&g.img, &bg, slot.host_rgb.ptr, 0, nullptr)) {
+                throw std::runtime_error(std::string("decode PNG: ") + g.img.message);
+            }
+            if (rgb_bytes > scratch_bytes) {
+                fallback = std::make_unique<Scratch>(stream, rgb_bytes);
+                scratch = fallback->data;
+            }
+            gpu_rgb = static_cast<uint8_t*>(scratch);
+            auto copy_rc = cudaMemcpyAsync(gpu_rgb, slot.host_rgb.ptr, rgb_bytes, cudaMemcpyHostToDevice, stream);
+            record_error = cudaEventRecord(slot.done, stream);
+            check_cuda(record_error, "record PNG event");
+            last_slot = idx;
+            check_cuda(copy_rc, "upload PNG RGB");
+#else
+            throw std::runtime_error("CUDA backend built without libpng");
+#endif
+        } else if (is_webp_bytes(bytes, length)) {
+#ifdef PERFUSE_LIBWEBP
+            int w = 0, h = 0;
+            if (!WebPGetInfo(bytes, length, &w, &h) || w <= 0 || h <= 0 ||
+                uint64_t(w) * uint64_t(h) > 67108864ULL) {
+                throw std::runtime_error("invalid WebP dimensions");
+            }
+            width = static_cast<unsigned>(w);
+            height = static_cast<unsigned>(h);
+            const size_t rgb_bytes = size_t(width) * height * 3;
+            slot.host_rgb.ensure(rgb_bytes);
+            if (!WebPDecodeRGBInto(bytes, length, slot.host_rgb.as<uint8_t>(), rgb_bytes, w * 3)) {
+                throw std::runtime_error("decode WebP failed");
+            }
+            if (rgb_bytes > scratch_bytes) {
+                fallback = std::make_unique<Scratch>(stream, rgb_bytes);
+                scratch = fallback->data;
+            }
+            gpu_rgb = static_cast<uint8_t*>(scratch);
+            auto copy_rc = cudaMemcpyAsync(gpu_rgb, slot.host_rgb.ptr, rgb_bytes, cudaMemcpyHostToDevice, stream);
+            record_error = cudaEventRecord(slot.done, stream);
+            check_cuda(record_error, "record WebP event");
+            last_slot = idx;
+            check_cuda(copy_rc, "upload WebP RGB");
+#else
+            throw std::runtime_error("CUDA backend built without libwebp");
+#endif
+        } else {
+            // Save the compressed bytes in the slot. The caller releases its
+            // buffer on return, before the GPU has necessarily read the stream.
+            check_jpeg(nvjpegJpegStreamParse(jpeg, bytes, length, 0, 1, slot.input), "parse JPEG");
+            unsigned channels = 0;
+            check_jpeg(nvjpegJpegStreamGetFrameDimensions(slot.input, &width, &height), "read JPEG size");
+            check_jpeg(nvjpegJpegStreamGetComponentsNum(slot.input, &channels), "read JPEG channels");
+            if ((channels != 1 && channels != 3) || !width || !height || uint64_t(width)*height > 67108864ULL) {
+                throw std::runtime_error("invalid JPEG dimensions");
+            }
+            const size_t rgb_bytes = size_t(width) * height * 3;
+            if (rgb_bytes > scratch_bytes) {
+                fallback = std::make_unique<Scratch>(stream, rgb_bytes);
+                scratch = fallback->data;
+            }
+            auto& image = slot.image;
+            image = {};
+            image.channel[0] = static_cast<uint8_t*>(scratch);
+            image.pitch[0] = width * 3;
+            auto rc = nvjpegDecodeJpeg(jpeg, decoder, slot.state, slot.input, &image, params, stream);
+            slot.failed = rc != NVJPEG_STATUS_SUCCESS;
+            // If the event cannot be recorded, its old value is unsafe. Retain
+            // both slots until teardown drains the stream in that case.
+            record_error = cudaEventRecord(slot.done, stream);
+            check_cuda(record_error, "record JPEG event");
+            last_slot = idx;
+            check_jpeg(rc, "decode JPEG");
+            gpu_rgb = image.channel[0];
         }
-        auto& image = slot.image;
-        image = {};
-        image.channel[0] = static_cast<uint8_t*>(scratch);
-        image.pitch[0] = width * 3;
-        auto rc = nvjpegDecodeJpeg(jpeg, decoder, slot.state, slot.input, &image, params, stream);
-        slot.failed = rc != NVJPEG_STATUS_SUCCESS;
-        // If the event cannot be recorded, its old value is unsafe. Retain
-        // both slots until teardown drains the stream in that case.
-        record_error = cudaEventRecord(slot.done, stream);
-        check_cuda(record_error, "record JPEG event");
-        last_slot = idx;
-        check_jpeg(rc, "decode JPEG");
         const int n = rows * cols * 4;
         const int tile = embedded ? large_tile_rows : n;
         for (int off = 0; off < n; off += tile) {
             const int count = std::min(tile, n - off);
-            patchify<<<count, 256, 0, stream>>>(image.channel[0], width, height, rows, cols, patches, off);
+            patchify<<<count, 256, 0, stream>>>(gpu_rgb, width, height, rows, cols, patches, off);
             if (embedded) linear(patch, count, patches, embedded + size_t(off) * hidden);
         }
     }

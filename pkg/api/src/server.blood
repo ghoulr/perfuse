@@ -657,11 +657,37 @@ priv struct ImageInput {
     limit: core.ImageLimit
 }
 
+priv fn ascii_eq_ignore_case(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = if a[i] >= 65u8 && a[i] <= 90u8 { a[i] + 32u8 } else { a[i] }
+        let cb = if b[i] >= 65u8 && b[i] <= 90u8 { b[i] + 32u8 } else { b[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+priv fn image_data_uri_payload_offset(url: str) -> Option<u64> {
+    let raw: [u8] = url
+    let prefixes: Vec<str> = [
+        "data:image/jpeg;base64,",
+        "data:image/jpg;base64,",
+        "data:image/png;base64,",
+        "data:image/webp;base64,",
+    ]
+    for p in prefixes {
+        let pb: [u8] = p
+        if raw.len() >= pb.len() && ascii_eq_ignore_case(raw[0u64..pb.len()], pb) {
+            return .Some(pb.len())
+        }
+    }
+    .None
+}
+
 priv fn read_image(url: str, dir: str, limit: core.ImageLimit) -> core.Image needs { std.sys.Fs } fails { core.EngineError } {
-    let prefix = "data:image/jpeg;base64,"
-    if url.starts_with(prefix) {
+    if image_data_uri_payload_offset(url) is .Some(off) {
         let bytes = try {
-            std.enc.base64_decode_vec(url[prefix.len()..url.len()], .Standard)?
+            std.enc.base64_decode_vec(url[off..url.len()], .Standard)?
         } catch {
             std.Malformed { .. } => fail core.EngineError.InvalidConfig { msg: "invalid base64 image" }
         }
@@ -670,7 +696,7 @@ priv fn read_image(url: str, dir: str, limit: core.ImageLimit) -> core.Image nee
     let name = if url.starts_with("file://") { url[7u64..url.len()].clone() } else { url.clone() }
     if dir.is_empty() || name.is_empty() || name.starts_with(".") ||
         name.contains("/") || name.contains("\\") || name.contains(":") || name.contains("\0") {
-        fail core.EngineError.InvalidConfig { msg: "expected a JPEG data URI or a filename under --image-dir" }
+        fail core.EngineError.InvalidConfig { msg: "expected a JPEG, PNG, or WebP data URI or a filename under --image-dir" }
     }
     core.Image.from_file(std.path.join(dir, name), limit)?
 }
