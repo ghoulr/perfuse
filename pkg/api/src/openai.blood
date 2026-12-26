@@ -111,6 +111,27 @@ priv fn parse_sampling(cur: std.json.Cursor, defaults: core.SamplingParams) -> c
     }
     if cur.opt_u64("top_k")? is .Some(k) { params.top_k = validate_u32_field(k, "top_k")? }
     if cur.opt_u64("seed")? is .Some(seed) { params.seed = validate_u32_field(seed, "seed")? }
+    if cur.opt_field("presence_penalty")? is .Some(c) {
+        let v = c.as_f64()?
+        if !core.SamplingParams.valid_penalty(v) {
+            fail Error.BadRequest { msg: "'presence_penalty' must be in [-2, 2]" }
+        }
+        params.presence_penalty = v.to_f32()
+    }
+    if cur.opt_field("frequency_penalty")? is .Some(c) {
+        let v = c.as_f64()?
+        if !core.SamplingParams.valid_penalty(v) {
+            fail Error.BadRequest { msg: "'frequency_penalty' must be in [-2, 2]" }
+        }
+        params.frequency_penalty = v.to_f32()
+    }
+    if cur.opt_field("repetition_penalty")? is .Some(c) {
+        let v = c.as_f64()?
+        if !core.SamplingParams.valid_repetition_penalty(v) {
+            fail Error.BadRequest { msg: "'repetition_penalty' must be in (0, 2]" }
+        }
+        params.repetition_penalty = v.to_f32()
+    }
     params
 }
 

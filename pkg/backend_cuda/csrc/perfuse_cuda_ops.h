@@ -83,6 +83,9 @@ typedef struct PerfuseCudaSamplingParams {
     float top_p;
     uint32_t top_k;
     uint32_t seed;
+    float presence_penalty;
+    float frequency_penalty;
+    float repetition_penalty;
 } PerfuseCudaSamplingParams;
 
 uint64_t perfuse_cuda_last_error(uint8_t* out_buf, size_t out_cap);

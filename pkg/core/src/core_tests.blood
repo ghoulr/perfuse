@@ -791,3 +791,27 @@ test "load_config_json gates Qwen4 vision behind enable_vision and validates MRo
         assert (try load_config_json(lm_only, 512u32, false, true)).is_err()
     }
 }
+
+test "sampling penalty flags validate bounds and defaults" {
+    let p = SamplingParams.greedy()
+    assert p.presence_penalty == 0.0f32 && p.frequency_penalty == 0.0f32 && p.repetition_penalty == 1.0f32
+    assert SamplingParams.is_flag("--presence-penalty")
+    assert SamplingParams.is_flag("--frequency-penalty")
+    assert SamplingParams.is_flag("--repetition-penalty")
+
+    p.set_flag("--presence-penalty", "-2.0")?
+    p.set_flag("--frequency-penalty", "1.25")?
+    p.set_flag("--repetition-penalty", "1.15")?
+    assert p.presence_penalty == -2.0f32 && p.frequency_penalty == 1.25f32 && p.repetition_penalty == 1.15f32
+    p.set_flag("--presence-penalty", "2.0")?
+    p.set_flag("--frequency-penalty", "-2.0")?
+    p.set_flag("--repetition-penalty", "2.0")?
+
+    for bad in ["-2.001", "2.001", "nan", "inf", "-inf", "abc"] {
+        assert (try p.set_flag("--presence-penalty", bad)).is_err()
+        assert (try p.set_flag("--frequency-penalty", bad)).is_err()
+    }
+    for bad in ["0", "-0.1", "1e-50", "2.001", "nan", "inf", "-inf", "abc"] {
+        assert (try p.set_flag("--repetition-penalty", bad)).is_err()
+    }
+}

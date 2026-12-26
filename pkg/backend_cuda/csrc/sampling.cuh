@@ -6,9 +6,15 @@ struct alignas(8) GpuSamplingParams {
     float temperature;
     float top_p;
     uint32_t top_k;
-    uint32_t _pad;
+    float presence_penalty;
+    float frequency_penalty;
+    float repetition_penalty;
+
+    __host__ __device__ __forceinline__ bool has_penalties() const {
+        return presence_penalty != 0.0f || frequency_penalty != 0.0f || repetition_penalty != 1.0f;
+    }
 };
-static_assert(sizeof(GpuSamplingParams) == 32, "GpuSamplingParams must be 32 bytes");
+static_assert(sizeof(GpuSamplingParams) == 40, "GpuSamplingParams must be 40 bytes");
 
 struct StopTokenSet {
     static constexpr uint32_t MAX_EOS = 8u;
@@ -21,6 +27,34 @@ struct StopTokenSet {
         }
         return false;
     }
+};
+
+static constexpr uint32_t FAST_TOPK_MAX = 64u;
+static constexpr uint32_t FAST_CAND_CAP = 128u;
+static constexpr int SAMPLING_MULTISM_MAX_GROUPS = 32;
+static constexpr int SAMPLING_MAX_SUBSET_BLOCKS = 2048;
+
+struct alignas(8) TopKCand {
+    uint32_t idx;
+    uint16_t ord;
+    uint16_t _pad;
+};
+static_assert(sizeof(TopKCand) == 8, "TopKCand must be 8 bytes");
+
+struct alignas(8) BlockTopKHeader {
+    float max_val;
+    uint32_t max_idx;
+    uint16_t k_thresh_ord;
+    uint16_t count;
+    uint32_t overflow;
+};
+static_assert(sizeof(BlockTopKHeader) == 16, "BlockTopKHeader must be 16 bytes");
+
+struct SamplingWorkspaceView {
+    BlockTopKHeader* headers = nullptr; // [max_rows, max_groups]
+    TopKCand* cands = nullptr;          // [max_rows, max_groups, FAST_TOPK_MAX]
+    int max_rows = 0;
+    int max_groups = 0;
 };
 
 struct UniformPairF64 {
@@ -86,16 +120,393 @@ __device__ __forceinline__ float ordered_to_float(uint16_t ord) {
     else return __bfloat162float(__ushort_as_bfloat16(raw));
 }
 
+__device__ __forceinline__ bool is_greedy_temperature(float temperature) {
+    if (!(temperature > 0.0f)) return true;
+    return !isfinite(1.0f / temperature);
+}
+
+// ============================================================================
+// GPU-Resident Sampling Penalty State Kernels
+// ============================================================================
+
+template<class T>
+__device__ __forceinline__ T apply_penalty_to_logit(
+    T raw_val,
+    bool pseen,
+    uint32_t total_cnt,
+    float pres_p,
+    float freq_p,
+    float rep_p
+) {
+    float logit = float(raw_val);
+    if (!isfinite(logit)) return raw_val;
+    if (rep_p != 1.0f && (pseen || total_cnt > 0u)) {
+        logit = (logit > 0.0f) ? (logit / rep_p) : (logit * rep_p);
+    }
+    if (total_cnt > 0u) {
+        logit -= pres_p + freq_p * static_cast<float>(total_cnt);
+    }
+    if constexpr (std::is_same_v<T, __half>) {
+        if (logit > 65504.0f) logit = 65504.0f;
+        if (logit < -65504.0f) logit = -65504.0f;
+    }
+    return T(logit);
+}
+
+// Marks prompt tokens [q_start, q_end) in prompt_seen bitset for one sequence slot.
+__global__ void penalty_mark_prompt_kernel(
+    const uint32_t* __restrict__ tokens,
+    uint32_t q_start,
+    uint32_t q_end,
+    uint32_t* __restrict__ prompt_seen,
+    int vocab_size,
+    const uint32_t* __restrict__ prev_tokens = nullptr,
+    const uint8_t* __restrict__ skip_mask = nullptr
+) {
+    uint32_t i = q_start + blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= q_end) return;
+    if (skip_mask && skip_mask[i]) return;
+    int32_t id = static_cast<int32_t>(tokens[i]);
+    uint32_t tok = (id < 0 && prev_tokens) ? prev_tokens[~id] : static_cast<uint32_t>(id);
+    if (tok < static_cast<uint32_t>(vocab_size)) {
+        atomicOr(&prompt_seen[tok >> 5], 1u << (tok & 31u));
+    }
+}
+
+// Increments saturating uint16 gen_counts for sampled tokens from an ordinary step.
+__global__ void penalty_commit_samples_kernel(
+    const uint32_t* __restrict__ out_tokens,
+    const int32_t* __restrict__ sample_slots,
+    uint16_t* __restrict__ gen_counts_pool,
+    int num_samples,
+    int vocab_size
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= num_samples) return;
+    int slot = sample_slots[i];
+    if (slot < 0) return;
+    uint32_t tok = out_tokens[i];
+    if (tok >= static_cast<uint32_t>(vocab_size)) return;
+    uint16_t* cell = gen_counts_pool + static_cast<size_t>(slot) * vocab_size + tok;
+    uint16_t cur = *cell;
+    if (cur < 65535u) *cell = static_cast<uint16_t>(cur + 1u);
+}
+
+// Commits A confirmed tokens from a B == 1 speculative round (sequential to avoid intra-round races).
+__global__ void penalty_commit_round_single_kernel(
+    const uint32_t* __restrict__ result_buf,
+    const int32_t* __restrict__ seq_slot_ptr,
+    uint16_t* __restrict__ gen_counts_pool,
+    int max_k,
+    int vocab_size
+) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    int slot = seq_slot_ptr[0];
+    if (slot < 0) return;
+    int A = min(static_cast<int>(result_buf[0]), max_k);
+    uint16_t* counts = gen_counts_pool + static_cast<size_t>(slot) * vocab_size;
+    for (int i = 0; i < A; ++i) {
+        uint32_t tok = result_buf[1 + i];
+        if (tok < static_cast<uint32_t>(vocab_size)) {
+            uint16_t cur = counts[tok];
+            if (cur < 65535u) counts[tok] = static_cast<uint16_t>(cur + 1u);
+        }
+    }
+}
+
+// Commits A_s confirmed tokens per sequence from a B >= 1 speculative round.
+__global__ void penalty_commit_round_batch_kernel(
+    const uint32_t* __restrict__ out_tokens,
+    const uint32_t* __restrict__ out_counts,
+    const uint32_t* __restrict__ query_starts,
+    const int32_t* __restrict__ seq_slots,
+    uint16_t* __restrict__ gen_counts_pool,
+    int vocab_size
+) {
+    int s = blockIdx.x;
+    if (threadIdx.x != 0) return;
+    int slot = seq_slots[s];
+    if (slot < 0) return;
+    uint32_t qs = query_starts[s];
+    uint32_t A = out_counts[s];
+    uint16_t* counts = gen_counts_pool + static_cast<size_t>(slot) * vocab_size;
+    for (uint32_t i = 0u; i < A; ++i) {
+        uint32_t tok = out_tokens[qs + i];
+        if (tok < static_cast<uint32_t>(vocab_size)) {
+            uint16_t cur = counts[tok];
+            if (cur < 65535u) counts[tok] = static_cast<uint16_t>(cur + 1u);
+        }
+    }
+}
+
+// High-occupancy multi-SM in-place penalty kernel (zero-op when penalties are inactive).
+// Supports full-vocab and compact subset-vocab rows, plus up to 32 inline draft tokens
+// per row with zero race across parallel speculative verify rows.
+// Grid: dim3((row_stride + 1023) / 1024, num_rows), Block: 256.
+template<class T>
+__global__ void apply_penalties_kernel(
+    T* __restrict__ logits,
+    const GpuSamplingParams* __restrict__ params,
+    const uint16_t* __restrict__ gen_counts_pool,
+    const uint32_t* __restrict__ prompt_seen_pool,
+    const int32_t* __restrict__ row_seq_slots,
+    const uint32_t* __restrict__ inline_tokens,
+    const uint32_t* __restrict__ row_inline_offsets,
+    const uint32_t* __restrict__ row_inline_counts,
+    const uint16_t* __restrict__ subset_block_ids_pool,
+    int num_rows,
+    int row_stride,
+    int vocab_size,
+    int mask_words,
+    bool single_seq_slot,
+    int single_inline_count,
+    int inline_stride,
+    int subset_active_blocks
+) {
+    const int r = blockIdx.y;
+    if (r >= num_rows) return;
+    const GpuSamplingParams sp = params[r];
+    if (!sp.has_penalties()) return;
+
+    const int slot = single_seq_slot ? row_seq_slots[0] : row_seq_slots[r];
+    if (slot < 0) return;
+
+    uint32_t inline_cnt = 0u;
+    uint32_t inline_off = 0u;
+    if (inline_tokens) {
+        if (row_inline_counts) {
+            inline_cnt = row_inline_counts[r];
+            inline_off = row_inline_offsets ? row_inline_offsets[r] : 0u;
+        } else {
+            inline_cnt = static_cast<uint32_t>(single_inline_count >= 0 ? single_inline_count : r);
+            inline_off = row_inline_offsets ? row_inline_offsets[r] : 0u;
+        }
+        if (inline_cnt > 32u) inline_cnt = 32u;
+    }
+
+    __shared__ uint32_t s_inline[32];
+    __shared__ uint32_t s_bloom[8];
+    if (inline_cnt > 0u) {
+        if (threadIdx.x < 8u) s_bloom[threadIdx.x] = 0u;
+        __syncthreads();
+        if (threadIdx.x < inline_cnt) {
+            uint32_t tok = inline_tokens[inline_off + threadIdx.x * static_cast<uint32_t>(inline_stride)];
+            s_inline[threadIdx.x] = tok;
+            atomicOr(&s_bloom[(tok >> 5) & 7u], 1u << (tok & 31u));
+        }
+        __syncthreads();
+    }
+
+    const uint16_t* gen_counts = gen_counts_pool + static_cast<size_t>(slot) * vocab_size;
+    const uint32_t* prompt_seen = prompt_seen_pool + static_cast<size_t>(slot) * mask_words;
+    const uint16_t* block_ids = (subset_block_ids_pool && subset_active_blocks > 0)
+        ? (subset_block_ids_pool + static_cast<size_t>(slot) * subset_active_blocks)
+        : nullptr;
+    T* row = logits + static_cast<size_t>(r) * row_stride;
+
+    const int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int idx = base + k;
+        if (idx >= row_stride) break;
+        const uint32_t tok = block_ids
+            ? ((static_cast<uint32_t>(block_ids[idx >> 7]) << 7) | static_cast<uint32_t>(idx & 127))
+            : static_cast<uint32_t>(idx);
+        if (tok >= static_cast<uint32_t>(vocab_size)) continue;
+
+        uint32_t cnt = static_cast<uint32_t>(gen_counts[tok]);
+        const bool pseen = ((prompt_seen[tok >> 5] >> (tok & 31u)) & 1u) != 0u;
+        if (inline_cnt > 0u && ((s_bloom[(tok >> 5) & 7u] >> (tok & 31u)) & 1u) != 0u) {
+            for (uint32_t j = 0u; j < inline_cnt; ++j) {
+                if (s_inline[j] == tok && cnt < 65535u) ++cnt;
+            }
+        }
+        if (cnt == 0u && !pseen) continue;
+        row[idx] = apply_penalty_to_logit<T>(
+            row[idx], pseen, cnt, sp.presence_penalty, sp.frequency_penalty, sp.repetition_penalty);
+    }
+}
+
+// ============================================================================
+// Warp-Aggregated Histogram, Coalesced Reduction & Exact Candidate Helpers
+// ============================================================================
+
+__device__ __forceinline__ void warp_hist_add(uint32_t* s_hist, uint32_t bin, bool active) {
+    uint32_t active_mask = __ballot_sync(0xFFFFFFFFu, active);
+    if (!active) return;
+    uint32_t same = __match_any_sync(active_mask, bin);
+    int leader = __ffs(same) - 1;
+    if ((static_cast<int>(threadIdx.x) & 31) == leader) {
+        atomicAdd(&s_hist[bin], static_cast<uint32_t>(__popc(same)));
+    }
+}
+
+__device__ __forceinline__ void warp_qsum_add(
+    unsigned long long* s_qsum, uint32_t bin, uint64_t q, bool active
+) {
+    uint32_t active_mask = __ballot_sync(0xFFFFFFFFu, active);
+    if (!active) return;
+    uint32_t same = __match_any_sync(active_mask, bin);
+    int lane = static_cast<int>(threadIdx.x) & 31;
+    int leader = __ffs(same) - 1;
+    uint64_t sum = q;
+    uint32_t rem = same & ~(1u << leader);
+    while (rem) {
+        int src = __ffs(rem) - 1;
+        uint32_t lo = __shfl_sync(same, static_cast<uint32_t>(q), src);
+        uint32_t hi = __shfl_sync(same, static_cast<uint32_t>(q >> 32), src);
+        if (lane == leader) sum += (static_cast<uint64_t>(hi) << 32) | lo;
+        rem &= (rem - 1u);
+    }
+    if (lane == leader) {
+        atomicAdd(&s_qsum[bin], static_cast<unsigned long long>(sum));
+    }
+}
+
+__device__ __forceinline__ double warp_reduce_sum_f64(double v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ uint32_t warp_reduce_sum_u32(uint32_t v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ uint64_t cand_sort_key(const TopKCand& c) {
+    return (static_cast<uint64_t>(c.ord) << 32) | (0xFFFFFFFFu - c.idx);
+}
+
+// Parallel 128-element descending Bitonic sort by (ord desc, idx asc).
+__device__ __forceinline__ void bitonic_sort_cands_128(TopKCand* s_cands) {
+    for (int k = 2; k <= 128; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            if (threadIdx.x < 128) {
+                int i = static_cast<int>(threadIdx.x);
+                int ixj = i ^ j;
+                if (ixj > i) {
+                    uint64_t ki = cand_sort_key(s_cands[i]);
+                    uint64_t kj = cand_sort_key(s_cands[ixj]);
+                    bool asc = ((i & k) == 0);
+                    if (asc ? (ki < kj) : (ki > kj)) {
+                        TopKCand tmp = s_cands[i];
+                        s_cands[i] = s_cands[ixj];
+                        s_cands[ixj] = tmp;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Builds exact normalized FP64 candidate probabilities (Top-P included) from `count` (1..128)
+// unsorted candidates in `s_cands[0..count-1]`. Writes sorted kept candidates & probs in-place
+// and returns kept count (0 if non-finite).
+template<class T>
+__device__ __forceinline__ int finalize_candidate_dist(
+    TopKCand* s_cands,
+    double* s_probs,
+    int count,
+    const GpuSamplingParams& sp,
+    uint32_t* s_meta
+) {
+    if (threadIdx.x >= static_cast<unsigned>(count) && threadIdx.x < 128u) {
+        s_cands[threadIdx.x] = {UINT32_MAX, 0u, 0u};
+    }
+    __syncthreads();
+    bitonic_sort_cands_128(s_cands);
+
+    const double max_logit = static_cast<double>(ordered_to_float<T>(s_cands[0].ord));
+    if (!isfinite(max_logit)) {
+        return 0;
+    }
+    const double temp = static_cast<double>(sp.temperature);
+    if (threadIdx.x < static_cast<unsigned>(count)) {
+        double v = static_cast<double>(ordered_to_float<T>(s_cands[threadIdx.x].ord));
+        double w = exp((v - max_logit) / temp);
+        s_probs[threadIdx.x] = isfinite(w) ? w : 0.0;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        double total_pre = 0.0;
+        for (int i = 0; i < count; ++i) total_pre += s_probs[i];
+        int kept = count;
+        if (sp.top_p > 0.0f && sp.top_p < 1.0f && total_pre > 0.0) {
+            double cutoff = static_cast<double>(sp.top_p) * total_pre;
+            double cum = 0.0;
+            kept = 0;
+            for (int i = 0; i < count; ++i) {
+                cum += s_probs[i];
+                kept = i + 1;
+                if (cum >= cutoff) break;
+            }
+        }
+        double total = 0.0;
+        for (int i = 0; i < kept; ++i) total += s_probs[i];
+        if (total > 0.0 && isfinite(total)) {
+            double inv = 1.0 / total;
+            for (int i = 0; i < kept; ++i) s_probs[i] *= inv;
+            s_meta[7] = static_cast<uint32_t>(kept);
+        } else {
+            s_meta[7] = 0u;
+        }
+    }
+    __syncthreads();
+    return static_cast<int>(s_meta[7]);
+}
+
+__device__ __forceinline__ uint32_t sample_from_candidates_t0(
+    const TopKCand* s_cands,
+    const double* s_probs,
+    int count,
+    double u,
+    uint32_t exclude_idx = UINT32_MAX
+) {
+    double total = 0.0;
+    for (int i = 0; i < count; ++i) {
+        if (s_cands[i].idx != exclude_idx) total += s_probs[i];
+    }
+    if (!(total > 0.0)) return s_cands[0].idx;
+    double target = u * total;
+    double acc = 0.0;
+    uint32_t picked = s_cands[0].idx;
+    for (int i = 0; i < count; ++i) {
+        if (s_cands[i].idx == exclude_idx) continue;
+        double p = s_probs[i];
+        if (p > 0.0) {
+            picked = s_cands[i].idx;
+            acc += p;
+            if (acc > target) break;
+        }
+    }
+    return picked;
+}
+
+// ============================================================================
+// General Filtered Distribution State (Coalesced Warp-per-Chunk + O(1) Lookup)
+// ============================================================================
+
 struct FilteredDistState {
     double max_logit;
     double total_mass;
-    double chunk_mass;
     uint32_t fallback_id;
     uint32_t p_thresh_ord;
     uint32_t keep_eq;
-    uint32_t eq_offset;
+    uint32_t eq_cutoff_idx;
     bool finite;
 };
+
+__device__ __forceinline__ bool dist_keeps(uint16_t ord, uint32_t idx, const FilteredDistState& d) {
+    return (ord > d.p_thresh_ord) || (ord == d.p_thresh_ord && idx <= d.eq_cutoff_idx);
+}
 
 template<class T>
 __device__ __forceinline__ void row_argmax_256(
@@ -145,22 +556,162 @@ __device__ __forceinline__ void row_argmax_256(
     }
 }
 
-__device__ __forceinline__ bool is_greedy_temperature(float temperature) {
-    if (!(temperature > 0.0f)) return true;
-    return !isfinite(1.0f / temperature);
-}
-
 // Deterministic 40-bit unsigned fixed-point quantization of exp((x - max) / T) in [0, 1].
-// 2^40 == 1099511627776.0f is an exact power-of-two FP32 constant (zero mantissa rounding),
-// and max sum across vocab <= 2^20 * 2^40 = 2^60 < 2^64 (overflow-free uint64_t atomicAdd).
 __device__ __forceinline__ uint64_t quantize_weight_u40(float w) {
     if (!(w > 0.0f)) return 0ULL;
     if (w >= 1.0f) return (1ULL << 40);
     return static_cast<uint64_t>(__float2ull_rn(w * 1099511627776.0f));
 }
 
-// Computes exact Top-K (inclusive ties) & Top-P filtered distribution parameters and
-// per-thread contiguous chunk probability masses (unnormalized exp weights) in s_dsum[0..255].
+// Attempts exact fast Top-K candidate extraction (1 <= top_k <= FAST_TOPK_MAX) in a single block.
+// Returns candidate count (1..FAST_CAND_CAP) on success, or 0 to signal fallback to general path
+// (e.g. > FAST_CAND_CAP ties at K-th threshold or top_k outside [1, FAST_TOPK_MAX]).
+template<class T>
+__device__ __forceinline__ int extract_block_topk_cands(
+    const T* __restrict__ row,
+    int row_len,
+    uint32_t top_k,
+    uint32_t* s_hist,
+    uint32_t* s_meta,
+    TopKCand* s_cands
+) {
+    if (top_k == 0u || top_k > FAST_TOPK_MAX || top_k >= static_cast<uint32_t>(row_len)) {
+        return 0;
+    }
+
+    s_hist[threadIdx.x] = 0u;
+    __syncthreads();
+    if ((row_len & 7) == 0) {
+        const int vecs = row_len >> 3;
+        const Pack8<T>* rv = reinterpret_cast<const Pack8<T>*>(row);
+        const int limit = ((vecs + 31) & ~31);
+        for (int vi = threadIdx.x; vi < limit; vi += blockDim.x) {
+            const bool valid = vi < vecs;
+            Pack8<T> pack{};
+            if (valid) pack = rv[vi];
+            const T* elems = reinterpret_cast<const T*>(&pack);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                uint32_t bin = valid ? static_cast<uint32_t>(to_ordered(elems[k]) >> 8) : 0u;
+                warp_hist_add(s_hist, bin, valid);
+            }
+        }
+    } else {
+        const int limit = ((row_len + 31) & ~31);
+        for (int i = threadIdx.x; i < limit; i += blockDim.x) {
+            const bool valid = i < row_len;
+            uint32_t bin = valid ? static_cast<uint32_t>(to_ordered(row[i]) >> 8) : 0u;
+            warp_hist_add(s_hist, bin, valid);
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        uint32_t cum = 0u;
+        uint32_t thi = 0u;
+        uint32_t need = top_k;
+        for (int hi = 255; hi >= 0; --hi) {
+            if (cum + s_hist[hi] >= top_k) {
+                thi = static_cast<uint32_t>(hi);
+                need = top_k - cum;
+                break;
+            }
+            cum += s_hist[hi];
+        }
+        s_meta[0] = thi;
+        s_meta[1] = need;
+        s_meta[2] = cum;
+    }
+    __syncthreads();
+
+    const uint32_t target_hi = s_meta[0];
+    s_hist[threadIdx.x] = 0u;
+    __syncthreads();
+    if ((row_len & 7) == 0) {
+        const int vecs = row_len >> 3;
+        const Pack8<T>* rv = reinterpret_cast<const Pack8<T>*>(row);
+        const int limit = ((vecs + 31) & ~31);
+        for (int vi = threadIdx.x; vi < limit; vi += blockDim.x) {
+            const bool valid = vi < vecs;
+            Pack8<T> pack{};
+            if (valid) pack = rv[vi];
+            const T* elems = reinterpret_cast<const T*>(&pack);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                uint16_t ord = valid ? to_ordered(elems[k]) : 0u;
+                bool hit = valid && ((ord >> 8) == target_hi);
+                warp_hist_add(s_hist, ord & 0xFFu, hit);
+            }
+        }
+    } else {
+        const int limit = ((row_len + 31) & ~31);
+        for (int i = threadIdx.x; i < limit; i += blockDim.x) {
+            const bool valid = i < row_len;
+            uint16_t ord = valid ? to_ordered(row[i]) : 0u;
+            bool hit = valid && ((ord >> 8) == target_hi);
+            warp_hist_add(s_hist, ord & 0xFFu, hit);
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        uint32_t cum = 0u;
+        uint32_t need = s_meta[1];
+        uint32_t tlo = 0u;
+        for (int lo = 255; lo >= 0; --lo) {
+            if (cum + s_hist[lo] >= need) {
+                tlo = static_cast<uint32_t>(lo);
+                break;
+            }
+            cum += s_hist[lo];
+        }
+        uint32_t total_ge = s_meta[2] + cum + s_hist[tlo];
+        s_meta[3] = (target_hi << 8) | tlo;
+        s_meta[4] = total_ge;
+        s_meta[5] = 0u; // write cursor
+    }
+    __syncthreads();
+
+    const uint32_t k_thresh = s_meta[3];
+    const uint32_t total_ge = s_meta[4];
+    if (total_ge == 0u || total_ge > FAST_CAND_CAP) {
+        return 0;
+    }
+
+    if ((row_len & 7) == 0) {
+        const int vecs = row_len >> 3;
+        const Pack8<T>* rv = reinterpret_cast<const Pack8<T>*>(row);
+        for (int vi = threadIdx.x; vi < vecs; vi += blockDim.x) {
+            Pack8<T> pack = rv[vi];
+            const T* elems = reinterpret_cast<const T*>(&pack);
+            const uint32_t base = static_cast<uint32_t>(vi << 3);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                uint16_t ord = to_ordered(elems[k]);
+                if (ord >= k_thresh) {
+                    uint32_t pos = atomicAdd(&s_meta[5], 1u);
+                    if (pos < FAST_CAND_CAP) {
+                        s_cands[pos] = {base + static_cast<uint32_t>(k), ord, 0u};
+                    }
+                }
+            }
+        }
+    } else {
+        for (int i = threadIdx.x; i < row_len; i += blockDim.x) {
+            uint16_t ord = to_ordered(row[i]);
+            if (ord >= k_thresh) {
+                uint32_t pos = atomicAdd(&s_meta[5], 1u);
+                if (pos < FAST_CAND_CAP) {
+                    s_cands[pos] = {static_cast<uint32_t>(i), ord, 0u};
+                }
+            }
+        }
+    }
+    __syncthreads();
+    return static_cast<int>(min(s_meta[5], FAST_CAND_CAP));
+}
+
+// Coalesced warp-per-chunk general filtered distribution (handles any top_k / top_p / arbitrary ties).
 template<class T>
 __device__ __forceinline__ FilteredDistState prepare_filtered_dist(
     const T* __restrict__ row,
@@ -194,17 +745,35 @@ __device__ __forceinline__ FilteredDistState prepare_filtered_dist(
 
     const float max_f = static_cast<float>(st.max_logit);
     const float inv_temp = 1.0f / sp.temperature;
-    // expf(-30) ~= 9.35e-14: even summed across 256K tokens, contribution < 2.4e-8.
     const float cutoff_val = max_f - 30.0f * sp.temperature;
     const uint16_t min_nz_ord = (cutoff_val > -65504.0f) ? to_ordered(T(cutoff_val)) : 0u;
 
-    // 2. Exact Top-K threshold via 2-pass 256-bin 16-bit radix histogram (keeps all ties >= threshold).
+    // 2. Exact Top-K threshold via 2-pass warp-aggregated 256-bin 16-bit radix histogram.
     if (sp.top_k > 0u && sp.top_k < static_cast<uint32_t>(vocab_size)) {
         s_hist[threadIdx.x] = 0u;
         __syncthreads();
-        for (int i = threadIdx.x; i < vocab_size; i += blockDim.x) {
-            uint16_t ord = to_ordered(row[i]);
-            atomicAdd(&s_hist[ord >> 8], 1u);
+        if ((vocab_size & 7) == 0) {
+            const int vecs = vocab_size >> 3;
+            const Pack8<T>* rv = reinterpret_cast<const Pack8<T>*>(row);
+            const int limit = (vecs + 31) & ~31;
+            for (int vi = threadIdx.x; vi < limit; vi += blockDim.x) {
+                const bool valid = vi < vecs;
+                Pack8<T> pack{};
+                if (valid) pack = rv[vi];
+                const T* elems = reinterpret_cast<const T*>(&pack);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    uint32_t bin = valid ? static_cast<uint32_t>(to_ordered(elems[k]) >> 8) : 0u;
+                    warp_hist_add(s_hist, bin, valid);
+                }
+            }
+        } else {
+            const int limit = (vocab_size + 31) & ~31;
+            for (int i = threadIdx.x; i < limit; i += blockDim.x) {
+                const bool valid = i < vocab_size;
+                uint32_t bin = valid ? static_cast<uint32_t>(to_ordered(row[i]) >> 8) : 0u;
+                warp_hist_add(s_hist, bin, valid);
+            }
         }
         __syncthreads();
         if (threadIdx.x == 0) {
@@ -226,10 +795,29 @@ __device__ __forceinline__ FilteredDistState prepare_filtered_dist(
         uint32_t target_hi = s_meta[1];
         s_hist[threadIdx.x] = 0u;
         __syncthreads();
-        for (int i = threadIdx.x; i < vocab_size; i += blockDim.x) {
-            uint16_t ord = to_ordered(row[i]);
-            if ((ord >> 8) == target_hi) {
-                atomicAdd(&s_hist[ord & 0xFFu], 1u);
+        if ((vocab_size & 7) == 0) {
+            const int vecs = vocab_size >> 3;
+            const Pack8<T>* rv = reinterpret_cast<const Pack8<T>*>(row);
+            const int limit = (vecs + 31) & ~31;
+            for (int vi = threadIdx.x; vi < limit; vi += blockDim.x) {
+                const bool valid = vi < vecs;
+                Pack8<T> pack{};
+                if (valid) pack = rv[vi];
+                const T* elems = reinterpret_cast<const T*>(&pack);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    uint16_t ord = valid ? to_ordered(elems[k]) : 0u;
+                    bool hit = valid && ((ord >> 8) == target_hi);
+                    warp_hist_add(s_hist, ord & 0xFFu, hit);
+                }
+            }
+        } else {
+            const int limit = (vocab_size + 31) & ~31;
+            for (int i = threadIdx.x; i < limit; i += blockDim.x) {
+                const bool valid = i < vocab_size;
+                uint16_t ord = valid ? to_ordered(row[i]) : 0u;
+                bool hit = valid && ((ord >> 8) == target_hi);
+                warp_hist_add(s_hist, ord & 0xFFu, hit);
             }
         }
         __syncthreads();
@@ -251,9 +839,7 @@ __device__ __forceinline__ FilteredDistState prepare_filtered_dist(
     const uint32_t k_thresh_ord = s_meta[0];
     const uint32_t eff_k_thresh = max(k_thresh_ord, static_cast<uint32_t>(min_nz_ord));
 
-    // 3. Exact deterministic probability mass & Top-P cutoff (if 0 < top_p < 1).
-    // Uses exact associative 64-bit fixed-point shared atomicAdd so coarse bin sums and
-    // fine bucket sums match identically and are 100% deterministic across thread schedules.
+    // 3. Exact deterministic Top-P cutoff using warp-aggregated 64-bit fixed-point bins.
     if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
         unsigned long long* s_qsum = reinterpret_cast<unsigned long long*>(s_dsum);
         s_qsum[threadIdx.x] = 0ULL;
@@ -261,27 +847,36 @@ __device__ __forceinline__ FilteredDistState prepare_filtered_dist(
         if ((vocab_size & 7) == 0) {
             const int vecs = vocab_size >> 3;
             const Pack8<T>* rv = reinterpret_cast<const Pack8<T>*>(row);
-            for (int vi = threadIdx.x; vi < vecs; vi += blockDim.x) {
-                Pack8<T> pack = rv[vi];
+            const int limit = (vecs + 31) & ~31;
+            for (int vi = threadIdx.x; vi < limit; vi += blockDim.x) {
+                const bool valid = vi < vecs;
+                Pack8<T> pack{};
+                if (valid) pack = rv[vi];
                 const T* elems = reinterpret_cast<const T*>(&pack);
                 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
-                    uint16_t ord = to_ordered(elems[k]);
-                    if (ord >= eff_k_thresh) {
+                    uint16_t ord = valid ? to_ordered(elems[k]) : 0u;
+                    bool keep = valid && (ord >= eff_k_thresh);
+                    uint64_t q = 0ULL;
+                    if (keep) {
                         float w = __expf((ordered_to_float<T>(ord) - max_f) * inv_temp);
-                        uint64_t q = quantize_weight_u40(w);
-                        if (q > 0ULL) atomicAdd(&s_qsum[ord >> 8], static_cast<unsigned long long>(q));
+                        q = quantize_weight_u40(w);
                     }
+                    warp_qsum_add(s_qsum, ord >> 8, q, q > 0ULL);
                 }
             }
         } else {
-            for (int i = threadIdx.x; i < vocab_size; i += blockDim.x) {
-                uint16_t ord = to_ordered(row[i]);
-                if (ord >= eff_k_thresh) {
+            const int limit = (vocab_size + 31) & ~31;
+            for (int i = threadIdx.x; i < limit; i += blockDim.x) {
+                const bool valid = i < vocab_size;
+                uint16_t ord = valid ? to_ordered(row[i]) : 0u;
+                bool keep = valid && (ord >= eff_k_thresh);
+                uint64_t q = 0ULL;
+                if (keep) {
                     float w = __expf((ordered_to_float<T>(ord) - max_f) * inv_temp);
-                    uint64_t q = quantize_weight_u40(w);
-                    if (q > 0ULL) atomicAdd(&s_qsum[ord >> 8], static_cast<unsigned long long>(q));
+                    q = quantize_weight_u40(w);
                 }
+                warp_qsum_add(s_qsum, ord >> 8, q, q > 0ULL);
             }
         }
         __syncthreads();
@@ -318,8 +913,8 @@ __device__ __forceinline__ FilteredDistState prepare_filtered_dist(
             }
             uint64_t* s_qmeta = reinterpret_cast<uint64_t*>(s_dmeta);
             s_meta[1] = phi;
-            s_qmeta[1] = cum_q;    // exact fixed-point mass strictly above phi
-            s_qmeta[2] = cutoff_q; // exact fixed-point target cutoff mass
+            s_qmeta[1] = cum_q;
+            s_qmeta[2] = cutoff_q;
         }
         __syncthreads();
         uint32_t p_hi = s_meta[1];
@@ -328,23 +923,26 @@ __device__ __forceinline__ FilteredDistState prepare_filtered_dist(
         if ((vocab_size & 7) == 0) {
             const int vecs = vocab_size >> 3;
             const Pack8<T>* rv = reinterpret_cast<const Pack8<T>*>(row);
-            for (int vi = threadIdx.x; vi < vecs; vi += blockDim.x) {
-                Pack8<T> pack = rv[vi];
+            const int limit = (vecs + 31) & ~31;
+            for (int vi = threadIdx.x; vi < limit; vi += blockDim.x) {
+                const bool valid = vi < vecs;
+                Pack8<T> pack{};
+                if (valid) pack = rv[vi];
                 const T* elems = reinterpret_cast<const T*>(&pack);
                 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
-                    uint16_t ord = to_ordered(elems[k]);
-                    if (ord >= eff_k_thresh && (ord >> 8) == p_hi) {
-                        atomicAdd(&s_hist[ord & 0xFFu], 1u);
-                    }
+                    uint16_t ord = valid ? to_ordered(elems[k]) : 0u;
+                    bool hit = valid && (ord >= eff_k_thresh) && ((ord >> 8) == p_hi);
+                    warp_hist_add(s_hist, ord & 0xFFu, hit);
                 }
             }
         } else {
-            for (int i = threadIdx.x; i < vocab_size; i += blockDim.x) {
-                uint16_t ord = to_ordered(row[i]);
-                if (ord >= eff_k_thresh && (ord >> 8) == p_hi) {
-                    atomicAdd(&s_hist[ord & 0xFFu], 1u);
-                }
+            const int limit = (vocab_size + 31) & ~31;
+            for (int i = threadIdx.x; i < limit; i += blockDim.x) {
+                const bool valid = i < vocab_size;
+                uint16_t ord = valid ? to_ordered(row[i]) : 0u;
+                bool hit = valid && (ord >= eff_k_thresh) && ((ord >> 8) == p_hi);
+                warp_hist_add(s_hist, ord & 0xFFu, hit);
             }
         }
         __syncthreads();
@@ -394,50 +992,66 @@ __device__ __forceinline__ FilteredDistState prepare_filtered_dist(
     st.p_thresh_ord = s_meta[3];
     st.keep_eq = s_meta[4];
 
-    // 4. Contiguous-chunk prefix counts and mass in ascending token-id order.
-    int chunk = (vocab_size + static_cast<int>(blockDim.x) - 1) / static_cast<int>(blockDim.x);
-    int c_start = static_cast<int>(threadIdx.x) * chunk;
-    int c_end = min(c_start + chunk, vocab_size);
+    // 4. Coalesced warp-per-chunk eq_cutoff_idx and chunk probability masses in s_dsum[0..255].
+    const int chunk = (vocab_size + 255) / 256;
+    const int warp_id = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
 
-    uint32_t eq_offset = 0u;
-    if (st.keep_eq != 0xFFFFFFFFu) {
-        uint32_t eq_cnt = 0u;
-        for (int i = c_start; i < c_end; ++i) {
-            if (to_ordered(row[i]) == st.p_thresh_ord) ++eq_cnt;
+    if (st.keep_eq == 0xFFFFFFFFu) {
+        st.eq_cutoff_idx = UINT32_MAX;
+    } else {
+        for (int c = warp_id; c < 256; c += 8) {
+            int c_start = c * chunk;
+            int c_end = min(c_start + chunk, vocab_size);
+            uint32_t cnt = 0u;
+            for (int i = c_start + lane; i < c_end; i += 32) {
+                if (to_ordered(row[i]) == st.p_thresh_ord) ++cnt;
+            }
+            cnt = warp_reduce_sum_u32(cnt);
+            if (lane == 0) s_hist[c] = cnt;
         }
-        s_hist[threadIdx.x] = eq_cnt;
         __syncthreads();
         if (threadIdx.x == 0) {
             uint32_t acc = 0u;
-            for (int t = 0; t < 256; ++t) {
-                uint32_t v = s_hist[t];
-                s_hist[t] = acc;
-                acc += v;
+            uint32_t cutoff_idx = UINT32_MAX;
+            for (int c = 0; c < 256; ++c) {
+                if (acc + s_hist[c] >= st.keep_eq) {
+                    uint32_t need = st.keep_eq - acc;
+                    int c_start = c * chunk;
+                    int c_end = min(c_start + chunk, vocab_size);
+                    uint32_t seen = 0u;
+                    for (int i = c_start; i < c_end; ++i) {
+                        if (to_ordered(row[i]) == st.p_thresh_ord) {
+                            ++seen;
+                            if (seen == need) {
+                                cutoff_idx = static_cast<uint32_t>(i);
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
+                acc += s_hist[c];
             }
+            s_meta[6] = cutoff_idx;
         }
         __syncthreads();
-        eq_offset = s_hist[threadIdx.x];
+        st.eq_cutoff_idx = s_meta[6];
     }
-    st.eq_offset = eq_offset;
 
-    double chunk_mass = 0.0;
-    uint32_t eq_seen = eq_offset;
-    for (int i = c_start; i < c_end; ++i) {
-        uint16_t ord = to_ordered(row[i]);
-        if (ord < st.p_thresh_ord) continue;
-        bool keep = false;
-        if (ord > st.p_thresh_ord) {
-            keep = true;
-        } else {
-            if (st.keep_eq == 0xFFFFFFFFu || eq_seen < st.keep_eq) keep = true;
-            ++eq_seen;
+    for (int c = warp_id; c < 256; c += 8) {
+        int c_start = c * chunk;
+        int c_end = min(c_start + chunk, vocab_size);
+        double cmass = 0.0;
+        for (int i = c_start + lane; i < c_end; i += 32) {
+            uint16_t ord = to_ordered(row[i]);
+            if (ord >= min_nz_ord && dist_keeps(ord, static_cast<uint32_t>(i), st)) {
+                cmass += static_cast<double>(__expf((ordered_to_float<T>(ord) - max_f) * inv_temp));
+            }
         }
-        if (keep && ord >= min_nz_ord) {
-            chunk_mass += static_cast<double>(__expf((ordered_to_float<T>(ord) - max_f) * inv_temp));
-        }
+        cmass = warp_reduce_sum_f64(cmass);
+        if (lane == 0) s_dsum[c] = cmass;
     }
-    st.chunk_mass = chunk_mass;
-    s_dsum[threadIdx.x] = chunk_mass;
     __syncthreads();
 
     if (threadIdx.x == 0) {
@@ -450,47 +1064,20 @@ __device__ __forceinline__ FilteredDistState prepare_filtered_dist(
     return st;
 }
 
-// Evaluates exact unnormalized weight of `token_id` under `dist`, broadcast to all threads.
+// O(1) evaluation of exact unnormalized weight of `token_idx` under `dist`.
 template<class T>
-__device__ __forceinline__ double eval_filtered_token_weight(
+__device__ __forceinline__ double eval_filtered_token_weight_o1(
     const T* __restrict__ row,
-    uint32_t token_id,
-    int vocab_size,
+    uint32_t token_idx,
+    int row_len,
     const FilteredDistState& dist,
-    double temp,
-    double* s_dmeta
+    double temp
 ) {
-    if (threadIdx.x == 0) s_dmeta[1] = 0.0;
-    __syncthreads();
-    if (token_id < static_cast<uint32_t>(vocab_size)) {
-        int chunk = (vocab_size + static_cast<int>(blockDim.x) - 1) / static_cast<int>(blockDim.x);
-        int c_start = static_cast<int>(threadIdx.x) * chunk;
-        int c_end = min(c_start + chunk, vocab_size);
-        int tok = static_cast<int>(token_id);
-        if (tok >= c_start && tok < c_end) {
-            uint16_t ord = to_ordered(row[tok]);
-            bool keep = false;
-            if (ord > dist.p_thresh_ord) {
-                keep = true;
-            } else if (ord == dist.p_thresh_ord) {
-                if (dist.keep_eq == 0xFFFFFFFFu) {
-                    keep = true;
-                } else {
-                    uint32_t eq_seen = dist.eq_offset;
-                    for (int i = c_start; i < tok; ++i) {
-                        if (to_ordered(row[i]) == dist.p_thresh_ord) ++eq_seen;
-                    }
-                    keep = (eq_seen < dist.keep_eq);
-                }
-            }
-            if (keep) {
-                float inv_t = 1.0f / static_cast<float>(temp);
-                s_dmeta[1] = static_cast<double>(__expf((ordered_to_float<T>(ord) - static_cast<float>(dist.max_logit)) * inv_t));
-            }
-        }
-    }
-    __syncthreads();
-    return s_dmeta[1];
+    if (token_idx >= static_cast<uint32_t>(row_len)) return 0.0;
+    uint16_t ord = to_ordered(row[token_idx]);
+    if (!dist_keeps(ord, token_idx, dist)) return 0.0;
+    float inv_t = 1.0f / static_cast<float>(temp);
+    return static_cast<double>(__expf((ordered_to_float<T>(ord) - static_cast<float>(dist.max_logit)) * inv_t));
 }
 
 // Selects winning chunk from s_dsum[0..255] for uniform u in [0, 1).
@@ -522,12 +1109,11 @@ __device__ __forceinline__ void select_chunk_from_dsum(
     __syncthreads();
 }
 
-// Samples a token from `dist` using chunk masses already loaded into `s_dsum[0..255]`,
-// optionally excluding `exclude_id` (pass UINT32_MAX to include all tokens).
+// Samples a token index from `dist` using chunk masses already loaded into `s_dsum[0..255]`.
 template<class T>
-__device__ __forceinline__ void sample_from_dist_dsum(
+__device__ __forceinline__ uint32_t sample_from_dist_dsum_t0(
     const T* __restrict__ row,
-    int vocab_size,
+    int row_len,
     const FilteredDistState& dist,
     double temp,
     double u,
@@ -535,29 +1121,22 @@ __device__ __forceinline__ void sample_from_dist_dsum(
     uint32_t exclude_id,
     const double* s_dsum,
     uint32_t* s_meta,
-    double* s_dmeta,
-    uint32_t* out_id
+    double* s_dmeta
 ) {
     select_chunk_from_dsum(u, total, s_dsum, s_meta, s_dmeta);
-    if (threadIdx.x == s_meta[5]) {
-        int chunk = (vocab_size + static_cast<int>(blockDim.x) - 1) / static_cast<int>(blockDim.x);
-        int c_start = static_cast<int>(threadIdx.x) * chunk;
-        int c_end = min(c_start + chunk, vocab_size);
-        double rem = s_dmeta[2];
+    uint32_t picked = dist.fallback_id;
+    if (threadIdx.x == 0) {
+        const int chunk = (row_len + 255) / 256;
+        const int c_start = static_cast<int>(s_meta[5]) * chunk;
+        const int c_end = min(c_start + chunk, row_len);
+        const double rem = s_dmeta[2];
         double acc = 0.0;
-        uint32_t eq_idx = dist.eq_offset;
-        uint32_t picked = dist.fallback_id;
+        const float max_f = static_cast<float>(dist.max_logit);
+        const float inv_t = 1.0f / static_cast<float>(temp);
         for (int i = c_start; i < c_end; ++i) {
             uint16_t ord = to_ordered(row[i]);
-            bool keep = false;
-            if (ord > dist.p_thresh_ord) {
-                keep = true;
-            } else if (ord == dist.p_thresh_ord) {
-                if (dist.keep_eq == 0xFFFFFFFFu || eq_idx < dist.keep_eq) keep = true;
-                ++eq_idx;
-            }
-            if (keep && static_cast<uint32_t>(i) != exclude_id) {
-                double w = static_cast<double>(__expf((ordered_to_float<T>(ord) - static_cast<float>(dist.max_logit)) * (1.0f / static_cast<float>(temp))));
+            if (static_cast<uint32_t>(i) != exclude_id && dist_keeps(ord, static_cast<uint32_t>(i), dist)) {
+                double w = static_cast<double>(__expf((ordered_to_float<T>(ord) - max_f) * inv_t));
                 if (w > 0.0) {
                     picked = static_cast<uint32_t>(i);
                     acc += w;
@@ -565,20 +1144,399 @@ __device__ __forceinline__ void sample_from_dist_dsum(
                 }
             }
         }
-        *out_id = picked;
+    }
+    return picked;
+}
+
+__device__ __forceinline__ uint32_t map_subset_token(
+    uint32_t idx,
+    const uint16_t* subset_block_ids_pool,
+    const int32_t* subset_seq_slot,
+    int subset_active_blocks
+) {
+    if (!subset_block_ids_pool || subset_active_blocks <= 0) return idx;
+    const int slot = subset_seq_slot ? subset_seq_slot[0] : 0;
+    const uint16_t* bids = subset_block_ids_pool + static_cast<size_t>(slot) * subset_active_blocks;
+    return (static_cast<uint32_t>(bids[idx >> 7]) << 7) | (idx & 127u);
+}
+
+// ============================================================================
+// Multi-SM Stage 1 Top-K Extraction Kernel (Grid: (G, num_rows), Block: 256)
+// ============================================================================
+
+template<class T>
+__global__ void topk_multism_stage1_kernel(
+    const T* __restrict__ logits,
+    const GpuSamplingParams* __restrict__ params,
+    BlockTopKHeader* __restrict__ headers, // [num_rows, G]
+    TopKCand* __restrict__ cands,          // [num_rows, G, FAST_TOPK_MAX]
+    int num_rows,
+    int row_len,
+    int G
+) {
+    const int g = blockIdx.x;
+    const int r = blockIdx.y;
+    if (r >= num_rows || g >= G) return;
+
+    const int slice = (((row_len + G - 1) / G) + 7) & ~7;
+    const int s_start = g * slice;
+    const int s_end = min(s_start + slice, row_len);
+    const int s_len = max(0, s_end - s_start);
+
+    BlockTopKHeader* out_hdr = headers + static_cast<size_t>(r) * G + g;
+    if (s_len == 0) {
+        if (threadIdx.x == 0) *out_hdr = {-INFINITY, UINT32_MAX, 0u, 0u, 0u};
+        return;
+    }
+
+    const T* row = logits + static_cast<size_t>(r) * row_len;
+    const GpuSamplingParams sp = params[r];
+    const bool want_topk = !is_greedy_temperature(sp.temperature) &&
+                           sp.top_k > 0u && sp.top_k <= FAST_TOPK_MAX &&
+                           sp.top_k < static_cast<uint32_t>(row_len);
+
+    __shared__ float s_vals[256];
+    __shared__ uint32_t s_idxs[256];
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_meta[8];
+
+    if (want_topk) {
+        s_hist[threadIdx.x] = 0u;
+        __syncthreads();
+    }
+
+    float best_val = -INFINITY;
+    uint32_t best_idx = static_cast<uint32_t>(s_start);
+
+    if ((s_start & 7) == 0 && (s_len & 7) == 0) {
+        const int vecs = s_len >> 3;
+        const Pack8<T>* rv = reinterpret_cast<const Pack8<T>*>(row + s_start);
+        const int limit = (vecs + 31) & ~31;
+        for (int vi = threadIdx.x; vi < limit; vi += blockDim.x) {
+            const bool valid = vi < vecs;
+            Pack8<T> pack{};
+            if (valid) {
+                pack = rv[vi];
+                const uint32_t base = static_cast<uint32_t>(s_start + (vi << 3));
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    float2 f = unpack2(pack.v[k]);
+                    uint32_t idx0 = base + static_cast<uint32_t>(2 * k);
+                    if (f.x > best_val) { best_val = f.x; best_idx = idx0; }
+                    if (f.y > best_val) { best_val = f.y; best_idx = idx0 + 1u; }
+                }
+            }
+            if (want_topk) {
+                const T* elems = reinterpret_cast<const T*>(&pack);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    uint32_t bin = valid ? static_cast<uint32_t>(to_ordered(elems[k]) >> 8) : 0u;
+                    warp_hist_add(s_hist, bin, valid);
+                }
+            }
+        }
+    } else {
+        const int limit = (s_len + 31) & ~31;
+        for (int off = threadIdx.x; off < limit; off += blockDim.x) {
+            const bool valid = off < s_len;
+            T v_raw{};
+            if (valid) {
+                v_raw = row[s_start + off];
+                float v = float(v_raw);
+                if (v > best_val) { best_val = v; best_idx = static_cast<uint32_t>(s_start + off); }
+            }
+            if (want_topk) {
+                uint32_t bin = valid ? static_cast<uint32_t>(to_ordered(v_raw) >> 8) : 0u;
+                warp_hist_add(s_hist, bin, valid);
+            }
+        }
+    }
+
+    s_vals[threadIdx.x] = best_val;
+    s_idxs[threadIdx.x] = best_idx;
+    __syncthreads();
+
+    for (unsigned stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            float ov = s_vals[threadIdx.x + stride];
+            uint32_t oi = s_idxs[threadIdx.x + stride];
+            if (ov > s_vals[threadIdx.x] || (ov == s_vals[threadIdx.x] && oi < s_idxs[threadIdx.x])) {
+                s_vals[threadIdx.x] = ov;
+                s_idxs[threadIdx.x] = oi;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (!want_topk) {
+        if (threadIdx.x == 0) *out_hdr = {s_vals[0], s_idxs[0], 0u, 0u, 0u};
+        return;
+    }
+
+    const uint32_t K = min(sp.top_k, static_cast<uint32_t>(s_len));
+    if (threadIdx.x == 0) {
+        uint32_t cum = 0u;
+        uint32_t thi = 0u;
+        uint32_t need = K;
+        for (int hi = 255; hi >= 0; --hi) {
+            if (cum + s_hist[hi] >= K) {
+                thi = static_cast<uint32_t>(hi);
+                need = K - cum;
+                break;
+            }
+            cum += s_hist[hi];
+        }
+        s_meta[0] = thi;
+        s_meta[1] = need;
+        s_meta[2] = cum; // strict_hi
+    }
+    __syncthreads();
+
+    const uint32_t target_hi = s_meta[0];
+    s_hist[threadIdx.x] = 0u;
+    __syncthreads();
+
+    if ((s_start & 7) == 0 && (s_len & 7) == 0) {
+        const int vecs = s_len >> 3;
+        const Pack8<T>* rv = reinterpret_cast<const Pack8<T>*>(row + s_start);
+        const int limit = (vecs + 31) & ~31;
+        for (int vi = threadIdx.x; vi < limit; vi += blockDim.x) {
+            const bool valid = vi < vecs;
+            Pack8<T> pack{};
+            if (valid) pack = rv[vi];
+            const T* elems = reinterpret_cast<const T*>(&pack);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                uint16_t ord = valid ? to_ordered(elems[k]) : 0u;
+                bool hit = valid && ((ord >> 8) == target_hi);
+                warp_hist_add(s_hist, ord & 0xFFu, hit);
+            }
+        }
+    } else {
+        const int limit = (s_len + 31) & ~31;
+        for (int off = threadIdx.x; off < limit; off += blockDim.x) {
+            const bool valid = off < s_len;
+            uint16_t ord = valid ? to_ordered(row[s_start + off]) : 0u;
+            bool hit = valid && ((ord >> 8) == target_hi);
+            warp_hist_add(s_hist, ord & 0xFFu, hit);
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        uint32_t cum = 0u;
+        uint32_t need = s_meta[1];
+        uint32_t tlo = 0u;
+        for (int lo = 255; lo >= 0; --lo) {
+            if (cum + s_hist[lo] >= need) {
+                tlo = static_cast<uint32_t>(lo);
+                break;
+            }
+            cum += s_hist[lo];
+        }
+        uint32_t strict_above = s_meta[2] + cum;
+        uint32_t eq_cnt = s_hist[tlo];
+        uint32_t total_ge = strict_above + eq_cnt;
+        s_meta[3] = (target_hi << 8) | tlo;
+        s_meta[4] = strict_above;
+        s_meta[5] = 0u;           // strict cursor [0 .. strict_above)
+        s_meta[6] = strict_above; // eq cursor [strict_above .. min(total_ge, FAST_TOPK_MAX))
+        s_meta[7] = (total_ge > FAST_TOPK_MAX) ? 1u : 0u;
+    }
+    __syncthreads();
+
+    const uint32_t k_thresh = s_meta[3];
+    TopKCand* out_cands = cands + (static_cast<size_t>(r) * G + g) * FAST_TOPK_MAX;
+
+    if ((s_start & 7) == 0 && (s_len & 7) == 0) {
+        const int vecs = s_len >> 3;
+        const Pack8<T>* rv = reinterpret_cast<const Pack8<T>*>(row + s_start);
+        for (int vi = threadIdx.x; vi < vecs; vi += blockDim.x) {
+            Pack8<T> pack = rv[vi];
+            const T* elems = reinterpret_cast<const T*>(&pack);
+            const uint32_t base = static_cast<uint32_t>(s_start + (vi << 3));
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                uint16_t ord = to_ordered(elems[k]);
+                if (ord > k_thresh) {
+                    uint32_t pos = atomicAdd(&s_meta[5], 1u);
+                    if (pos < FAST_TOPK_MAX) out_cands[pos] = {base + static_cast<uint32_t>(k), ord, 0u};
+                } else if (ord == k_thresh) {
+                    uint32_t pos = atomicAdd(&s_meta[6], 1u);
+                    if (pos < FAST_TOPK_MAX) out_cands[pos] = {base + static_cast<uint32_t>(k), ord, 0u};
+                }
+            }
+        }
+    } else {
+        for (int off = threadIdx.x; off < s_len; off += blockDim.x) {
+            uint16_t ord = to_ordered(row[s_start + off]);
+            if (ord > k_thresh) {
+                uint32_t pos = atomicAdd(&s_meta[5], 1u);
+                if (pos < FAST_TOPK_MAX) out_cands[pos] = {static_cast<uint32_t>(s_start + off), ord, 0u};
+            } else if (ord == k_thresh) {
+                uint32_t pos = atomicAdd(&s_meta[6], 1u);
+                if (pos < FAST_TOPK_MAX) out_cands[pos] = {static_cast<uint32_t>(s_start + off), ord, 0u};
+            }
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        uint32_t written = min(s_meta[6], FAST_TOPK_MAX);
+        *out_hdr = {
+            s_vals[0],
+            s_idxs[0],
+            static_cast<uint16_t>(k_thresh),
+            static_cast<uint16_t>(written),
+            s_meta[7]
+        };
     }
 }
 
-// Sample BF16 or FP16 logits in place. Only token IDs leave the device.
-// - temperature <= 0: fast vectorized argmax (tie-break: lowest token id).
-// - temperature > 0: exact 2-pass 256-bin 16-bit radix Top-K (inclusive ties) & Top-P + Philox RNG.
+// Merges Stage 1 per-group Top-K headers & candidates into `s_cands[0..count-1]` (1..FAST_CAND_CAP)
+// and sets global argmax in `s_vals[0], s_idxs[0]`. Returns merged candidate count (>0) if exact
+// Top-K fit without tie overflow, or 0 to fall back to general coalesced path (with argmax ready!).
+__device__ __forceinline__ int merge_stage1_topk(
+    const BlockTopKHeader* __restrict__ row_headers,
+    const TopKCand* __restrict__ row_cands,
+    int G,
+    uint32_t top_k,
+    int row_len,
+    bool greedy,
+    float* s_vals,
+    uint32_t* s_idxs,
+    uint32_t* s_hist,
+    uint32_t* s_meta,
+    TopKCand* s_out_cands
+) {
+    // 1. Reduce global (max_val, max_idx) across G headers.
+    if (threadIdx.x == 0) {
+        float bv = -INFINITY;
+        uint32_t bi = 0u;
+        uint32_t total_in = 0u;
+        for (int g = 0; g < G; ++g) {
+            const BlockTopKHeader h = row_headers[g];
+            if (h.max_idx != UINT32_MAX) {
+                if (h.max_val > bv || (h.max_val == bv && h.max_idx < bi)) {
+                    bv = h.max_val;
+                    bi = h.max_idx;
+                }
+            }
+            total_in += h.count;
+        }
+        s_vals[0] = bv;
+        s_idxs[0] = bi;
+        s_meta[0] = total_in;
+    }
+    __syncthreads();
+
+    if (greedy || top_k == 0u || top_k > FAST_TOPK_MAX || top_k >= static_cast<uint32_t>(row_len)) {
+        return 0;
+    }
+
+    // 2. Find exact global K-th threshold across all M <= G * 64 input candidates.
+    s_hist[threadIdx.x] = 0u;
+    __syncthreads();
+    const int slots = G * static_cast<int>(FAST_TOPK_MAX);
+    for (int idx = threadIdx.x; idx < slots; idx += blockDim.x) {
+        int g = idx / static_cast<int>(FAST_TOPK_MAX);
+        int local = idx - g * static_cast<int>(FAST_TOPK_MAX);
+        if (local < static_cast<int>(row_headers[g].count)) {
+            atomicAdd(&s_hist[row_cands[idx].ord >> 8], 1u);
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        uint32_t cum = 0u;
+        uint32_t thi = 0u;
+        uint32_t need = top_k;
+        for (int hi = 255; hi >= 0; --hi) {
+            if (cum + s_hist[hi] >= top_k) {
+                thi = static_cast<uint32_t>(hi);
+                need = top_k - cum;
+                break;
+            }
+            cum += s_hist[hi];
+        }
+        s_meta[1] = thi;
+        s_meta[2] = need;
+        s_meta[3] = cum;
+    }
+    __syncthreads();
+
+    const uint32_t target_hi = s_meta[1];
+    s_hist[threadIdx.x] = 0u;
+    __syncthreads();
+    for (int idx = threadIdx.x; idx < slots; idx += blockDim.x) {
+        int g = idx / static_cast<int>(FAST_TOPK_MAX);
+        int local = idx - g * static_cast<int>(FAST_TOPK_MAX);
+        if (local < static_cast<int>(row_headers[g].count)) {
+            uint16_t ord = row_cands[idx].ord;
+            if ((ord >> 8) == target_hi) atomicAdd(&s_hist[ord & 0xFFu], 1u);
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        uint32_t cum = 0u;
+        uint32_t need = s_meta[2];
+        uint32_t tlo = 0u;
+        for (int lo = 255; lo >= 0; --lo) {
+            if (cum + s_hist[lo] >= need) {
+                tlo = static_cast<uint32_t>(lo);
+                break;
+            }
+            cum += s_hist[lo];
+        }
+        uint32_t global_k_thresh = (target_hi << 8) | tlo;
+        uint32_t total_ge = s_meta[3] + cum + s_hist[tlo];
+        uint32_t any_overflow = 0u;
+        for (int g = 0; g < G; ++g) {
+            if (row_headers[g].overflow != 0u && row_headers[g].k_thresh_ord == global_k_thresh) {
+                any_overflow = 1u;
+                break;
+            }
+        }
+        s_meta[4] = global_k_thresh;
+        s_meta[5] = (any_overflow == 0u && total_ge > 0u && total_ge <= FAST_CAND_CAP) ? total_ge : 0u;
+        s_meta[6] = 0u; // write cursor
+    }
+    __syncthreads();
+
+    const uint32_t global_k_thresh = s_meta[4];
+    const uint32_t total_ge = s_meta[5];
+    if (total_ge == 0u) return 0;
+
+    for (int idx = threadIdx.x; idx < slots; idx += blockDim.x) {
+        int g = idx / static_cast<int>(FAST_TOPK_MAX);
+        int local = idx - g * static_cast<int>(FAST_TOPK_MAX);
+        if (local < static_cast<int>(row_headers[g].count)) {
+            TopKCand c = row_cands[idx];
+            if (c.ord >= global_k_thresh) {
+                uint32_t pos = atomicAdd(&s_meta[6], 1u);
+                if (pos < FAST_CAND_CAP) s_out_cands[pos] = c;
+            }
+        }
+    }
+    __syncthreads();
+    return static_cast<int>(min(s_meta[6], FAST_CAND_CAP));
+}
+
+// ============================================================================
+// Sampling Kernels (Single-Block & Multi-SM Stage 2)
+// ============================================================================
+
 template<class T>
 __global__ void sample_logits_kernel(
     const T* __restrict__ logits,
     const GpuSamplingParams* __restrict__ params,
     uint32_t* __restrict__ out_ids,
     int num_samples,
-    int vocab_size
+    int vocab_size,
+    const uint16_t* __restrict__ subset_block_ids_pool = nullptr,
+    const int32_t* __restrict__ subset_seq_slot = nullptr,
+    int subset_active_blocks = 0
 ) {
     int s = blockIdx.x;
     if (s >= num_samples) return;
@@ -588,9 +1546,11 @@ __global__ void sample_logits_kernel(
     __shared__ float s_vals[256];
     __shared__ uint32_t s_idxs[256];
 
-    row_argmax_256<T>(row, vocab_size, s_vals, s_idxs);
     if (is_greedy_temperature(sp.temperature)) {
-        if (threadIdx.x == 0) out_ids[s] = s_idxs[0];
+        row_argmax_256<T>(row, vocab_size, s_vals, s_idxs);
+        if (threadIdx.x == 0) {
+            out_ids[s] = map_subset_token(s_idxs[0], subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+        }
         return;
     }
 
@@ -598,18 +1558,118 @@ __global__ void sample_logits_kernel(
     __shared__ double s_dsum[256];
     __shared__ uint32_t s_meta[8];
     __shared__ double s_dmeta[4];
+    __shared__ TopKCand s_cands[FAST_CAND_CAP];
+    __shared__ double s_probs[FAST_CAND_CAP];
+
+    // Fast exact Top-K candidate path (1 <= top_k <= 64, no tie overflow).
+    int cand_cnt = extract_block_topk_cands<T>(row, vocab_size, sp.top_k, s_hist, s_meta, s_cands);
+    if (cand_cnt > 0) {
+        int kept = finalize_candidate_dist<T>(s_cands, s_probs, cand_cnt, sp, s_meta);
+        if (kept > 0) {
+            if (threadIdx.x == 0) {
+                double u = philox_uniform_f64(sp.seed, sp.step);
+                uint32_t picked = sample_from_candidates_t0(s_cands, s_probs, kept, u);
+                out_ids[s] = map_subset_token(picked, subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+            }
+            return;
+        }
+        if (threadIdx.x == 0) {
+            out_ids[s] = map_subset_token(s_cands[0].idx, subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+        }
+        return;
+    }
 
     FilteredDistState dist = prepare_filtered_dist<T>(
-        row, sp, vocab_size, s_vals, s_idxs, s_hist, s_dsum, s_meta, s_dmeta, true);
+        row, sp, vocab_size, s_vals, s_idxs, s_hist, s_dsum, s_meta, s_dmeta, false);
     if (!dist.finite || !(dist.total_mass > 0.0) || !isfinite(dist.total_mass)) {
-        if (threadIdx.x == 0) out_ids[s] = dist.fallback_id;
+        if (threadIdx.x == 0) {
+            out_ids[s] = map_subset_token(dist.fallback_id, subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+        }
         return;
     }
 
     double u = philox_uniform_f64(sp.seed, sp.step);
-    sample_from_dist_dsum<T>(
+    uint32_t picked = sample_from_dist_dsum_t0<T>(
         row, vocab_size, dist, static_cast<double>(sp.temperature), u, dist.total_mass,
-        UINT32_MAX, s_dsum, s_meta, s_dmeta, &out_ids[s]);
+        UINT32_MAX, s_dsum, s_meta, s_dmeta);
+    if (threadIdx.x == 0) {
+        out_ids[s] = map_subset_token(picked, subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+    }
+}
+
+template<class T>
+__global__ void sample_logits_stage2_kernel(
+    const T* __restrict__ logits,
+    const GpuSamplingParams* __restrict__ params,
+    const BlockTopKHeader* __restrict__ headers,
+    const TopKCand* __restrict__ cands,
+    uint32_t* __restrict__ out_ids,
+    int num_samples,
+    int vocab_size,
+    int G,
+    const uint16_t* __restrict__ subset_block_ids_pool = nullptr,
+    const int32_t* __restrict__ subset_seq_slot = nullptr,
+    int subset_active_blocks = 0
+) {
+    int s = blockIdx.x;
+    if (s >= num_samples) return;
+    const T* row = logits + static_cast<size_t>(s) * vocab_size;
+    const GpuSamplingParams sp = params[s];
+    const bool greedy = is_greedy_temperature(sp.temperature);
+
+    __shared__ float s_vals[256];
+    __shared__ uint32_t s_idxs[256];
+    __shared__ uint32_t s_hist[256];
+    __shared__ double s_dsum[256];
+    __shared__ uint32_t s_meta[8];
+    __shared__ double s_dmeta[4];
+    __shared__ TopKCand s_cands[FAST_CAND_CAP];
+    __shared__ double s_probs[FAST_CAND_CAP];
+
+    int cand_cnt = merge_stage1_topk(
+        headers + static_cast<size_t>(s) * G,
+        cands + static_cast<size_t>(s) * G * FAST_TOPK_MAX,
+        G, sp.top_k, vocab_size, greedy, s_vals, s_idxs, s_hist, s_meta, s_cands);
+
+    if (greedy) {
+        if (threadIdx.x == 0) {
+            out_ids[s] = map_subset_token(s_idxs[0], subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+        }
+        return;
+    }
+
+    if (cand_cnt > 0) {
+        int kept = finalize_candidate_dist<T>(s_cands, s_probs, cand_cnt, sp, s_meta);
+        if (kept > 0) {
+            if (threadIdx.x == 0) {
+                double u = philox_uniform_f64(sp.seed, sp.step);
+                uint32_t picked = sample_from_candidates_t0(s_cands, s_probs, kept, u);
+                out_ids[s] = map_subset_token(picked, subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+            }
+            return;
+        }
+        if (threadIdx.x == 0) {
+            out_ids[s] = map_subset_token(s_cands[0].idx, subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+        }
+        return;
+    }
+
+    FilteredDistState dist = prepare_filtered_dist<T>(
+        row, sp, vocab_size, s_vals, s_idxs, s_hist, s_dsum, s_meta, s_dmeta, true);
+    if (!dist.finite || !(dist.total_mass > 0.0) || !isfinite(dist.total_mass)) {
+        if (threadIdx.x == 0) {
+            out_ids[s] = map_subset_token(dist.fallback_id, subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+        }
+        return;
+    }
+
+    double u = philox_uniform_f64(sp.seed, sp.step);
+    uint32_t picked = sample_from_dist_dsum_t0<T>(
+        row, vocab_size, dist, static_cast<double>(sp.temperature), u, dist.total_mass,
+        UINT32_MAX, s_dsum, s_meta, s_dmeta);
+    if (threadIdx.x == 0) {
+        out_ids[s] = map_subset_token(picked, subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+    }
 }
 
 // ============================================================================
@@ -623,39 +1683,65 @@ struct alignas(16) SpecVerifyRowDesc {
     int32_t _pad;
 };
 
-// Verifies all rows of a B >= 1 speculative batch in parallel on GPU (zero logits D2H).
-// - temperature <= 0: exact vectorized argmax greedy comparison.
-// - temperature > 0: mathematically lossless rejection sampling:
-//     * accept draft d with probability min(1, p(d) / q(d)) using Philox RNG
-//     * on rejection, resample from normalized residual norm(max(0, p(x) - q(x)))
-//     * on bonus row (draft_slot < 0), sample directly from p(x)
-//     * when draft_logits is null or seq_onehot_flags[seq_idx] != 0, treats q as
-//       degenerate one-hot delta(x == d) (exact for suffix or deterministic block proposals).
-template<class T>
-__global__ void speculative_verify_row_kernel(
-    const T* __restrict__ target_logits,         // [total_rows, vocab_size]
-    const GpuSamplingParams* __restrict__ params,// [total_rows]
-    const SpecVerifyRowDesc* __restrict__ descs, // [total_rows]
-    const uint32_t* __restrict__ draft_tokens,   // [total_drafts]
-    const T* __restrict__ draft_logits,          // optional [total_drafts, vocab_size]
-    const GpuSamplingParams* __restrict__ draft_params, // optional [total_drafts]
-    const uint8_t* __restrict__ seq_onehot_flags,// optional [B]: nonzero => one-hot q
-    uint32_t* __restrict__ out_row_tokens,       // [total_rows]
-    uint8_t* __restrict__ out_accepted,          // [total_rows]
+// Shared implementation for both single-block speculative_verify_row_kernel and multi-SM Stage 2.
+template<class T, bool USE_STAGE1>
+__device__ __forceinline__ void speculative_verify_row_impl(
+    const T* __restrict__ target_logits,
+    const GpuSamplingParams* __restrict__ params,
+    const SpecVerifyRowDesc* __restrict__ descs,
+    const uint32_t* __restrict__ draft_tokens,
+    const T* __restrict__ draft_logits,
+    const GpuSamplingParams* __restrict__ draft_params,
+    const uint8_t* __restrict__ seq_onehot_flags,
+    uint32_t* __restrict__ out_row_tokens,
+    uint8_t* __restrict__ out_accepted,
     int total_rows,
-    int vocab_size
+    int vocab_size,
+    const uint16_t* __restrict__ subset_block_ids_pool,
+    const int32_t* __restrict__ subset_seq_slot,
+    int subset_active_blocks,
+    const BlockTopKHeader* __restrict__ p_headers,
+    const TopKCand* __restrict__ p_cands,
+    int Gp,
+    const BlockTopKHeader* __restrict__ q_headers,
+    const TopKCand* __restrict__ q_cands,
+    int Gq
 ) {
     const int r = blockIdx.x;
     if (r >= total_rows) return;
     const T* t_row = target_logits + static_cast<size_t>(r) * vocab_size;
     const GpuSamplingParams sp = params[r];
     const SpecVerifyRowDesc desc = descs[r];
+    const bool greedy = is_greedy_temperature(sp.temperature);
 
     __shared__ float s_vals[256];
     __shared__ uint32_t s_idxs[256];
+    __shared__ uint32_t s_hist[256];
+    __shared__ double s_dsum[256];
+    __shared__ uint32_t s_meta[8];
+    __shared__ double s_dmeta[4];
+    __shared__ TopKCand s_cands_p[FAST_CAND_CAP];
+    __shared__ double s_probs_p[FAST_CAND_CAP];
+    __shared__ TopKCand s_cands_q[FAST_CAND_CAP];
+    __shared__ double s_probs_q[FAST_CAND_CAP];
+    __shared__ int16_t s_blk_to_sub[SAMPLING_MAX_SUBSET_BLOCKS];
 
-    row_argmax_256<T>(t_row, vocab_size, s_vals, s_idxs);
-    if (is_greedy_temperature(sp.temperature)) {
+    int p_cnt = 0;
+    bool p_argmax_ready = false;
+    if constexpr (USE_STAGE1) {
+        p_cnt = merge_stage1_topk(
+            p_headers + static_cast<size_t>(r) * Gp,
+            p_cands + static_cast<size_t>(r) * Gp * FAST_TOPK_MAX,
+            Gp, sp.top_k, vocab_size, greedy, s_vals, s_idxs, s_hist, s_meta, s_cands_p);
+        p_argmax_ready = true;
+    } else if (greedy) {
+        row_argmax_256<T>(t_row, vocab_size, s_vals, s_idxs);
+        p_argmax_ready = true;
+    } else {
+        p_cnt = extract_block_topk_cands<T>(t_row, vocab_size, sp.top_k, s_hist, s_meta, s_cands_p);
+    }
+
+    if (greedy) {
         if (threadIdx.x == 0) {
             uint32_t tok = s_idxs[0];
             out_row_tokens[r] = tok;
@@ -664,22 +1750,34 @@ __global__ void speculative_verify_row_kernel(
         return;
     }
 
-    __shared__ uint32_t s_hist[256];
-    __shared__ double s_dsum[256];
-    __shared__ uint32_t s_meta[8];
-    __shared__ double s_dmeta[4];
-
     const double temp_p = static_cast<double>(sp.temperature);
-    FilteredDistState dist_p = prepare_filtered_dist<T>(
-        t_row, sp, vocab_size, s_vals, s_idxs, s_hist, s_dsum, s_meta, s_dmeta, true);
+    bool p_fast = false;
+    int p_kept = 0;
+    FilteredDistState dist_p{};
 
-    if (!dist_p.finite || !(dist_p.total_mass > 0.0) || !isfinite(dist_p.total_mass)) {
-        if (threadIdx.x == 0) {
-            uint32_t tok = dist_p.fallback_id;
-            out_row_tokens[r] = tok;
-            out_accepted[r] = (desc.draft_slot >= 0 && tok == draft_tokens[desc.draft_slot]) ? 1u : 0u;
+    if (p_cnt > 0) {
+        p_kept = finalize_candidate_dist<T>(s_cands_p, s_probs_p, p_cnt, sp, s_meta);
+        if (p_kept > 0) {
+            p_fast = true;
+        } else {
+            if (threadIdx.x == 0) {
+                uint32_t tok = s_cands_p[0].idx;
+                out_row_tokens[r] = tok;
+                out_accepted[r] = (desc.draft_slot >= 0 && tok == draft_tokens[desc.draft_slot]) ? 1u : 0u;
+            }
+            return;
         }
-        return;
+    } else {
+        dist_p = prepare_filtered_dist<T>(
+            t_row, sp, vocab_size, s_vals, s_idxs, s_hist, s_dsum, s_meta, s_dmeta, p_argmax_ready);
+        if (!dist_p.finite || !(dist_p.total_mass > 0.0) || !isfinite(dist_p.total_mass)) {
+            if (threadIdx.x == 0) {
+                uint32_t tok = dist_p.fallback_id;
+                out_row_tokens[r] = tok;
+                out_accepted[r] = (desc.draft_slot >= 0 && tok == draft_tokens[desc.draft_slot]) ? 1u : 0u;
+            }
+            return;
+        }
     }
 
     const UniformPairF64 uv = philox_uniform_f64_pair(sp.seed, sp.step);
@@ -687,24 +1785,40 @@ __global__ void speculative_verify_row_kernel(
     // Bonus row (k == W_s): sample directly from p(x).
     if (desc.draft_slot < 0) {
         if (threadIdx.x == 0) out_accepted[r] = 0u;
-        sample_from_dist_dsum<T>(
-            t_row, vocab_size, dist_p, temp_p, uv.u1, dist_p.total_mass,
-            UINT32_MAX, s_dsum, s_meta, s_dmeta, &out_row_tokens[r]);
+        if (p_fast) {
+            if (threadIdx.x == 0) {
+                out_row_tokens[r] = sample_from_candidates_t0(s_cands_p, s_probs_p, p_kept, uv.u1);
+            }
+        } else {
+            uint32_t picked = sample_from_dist_dsum_t0<T>(
+                t_row, vocab_size, dist_p, temp_p, uv.u1, dist_p.total_mass,
+                UINT32_MAX, s_dsum, s_meta, s_dmeta);
+            if (threadIdx.x == 0) out_row_tokens[r] = picked;
+        }
         return;
     }
 
     const uint32_t d = draft_tokens[desc.draft_slot];
-    const double w_p_d = eval_filtered_token_weight<T>(t_row, d, vocab_size, dist_p, temp_p, s_dmeta);
-    const double p_d = w_p_d / dist_p.total_mass;
 
-    const GpuSamplingParams sp_q_raw = (draft_params && desc.draft_logit_slot >= 0)
+    // Evaluate p(d) (and w_p_d when !p_fast).
+    double p_d = 0.0;
+    double w_p_d = 0.0;
+    if (p_fast) {
+        for (int i = 0; i < p_kept; ++i) {
+            if (s_cands_p[i].idx == d) { p_d = s_probs_p[i]; break; }
+        }
+    } else {
+        w_p_d = eval_filtered_token_weight_o1<T>(t_row, d, vocab_size, dist_p, temp_p);
+        p_d = w_p_d / dist_p.total_mass;
+    }
+
+    const GpuSamplingParams sp_q = (draft_params && desc.draft_logit_slot >= 0)
         ? draft_params[desc.draft_logit_slot] : sp;
     const bool is_onehot = (!draft_logits) || (desc.draft_logit_slot < 0) ||
         (seq_onehot_flags && seq_onehot_flags[desc.seq_idx] != 0u) ||
-        is_greedy_temperature(sp_q_raw.temperature);
+        is_greedy_temperature(sp_q.temperature);
 
     if (is_onehot) {
-        // One-hot draft distribution q(x) = 1[x == d]: accept with probability p(d).
         if (uv.u0 < p_d) {
             if (threadIdx.x == 0) {
                 out_row_tokens[r] = d;
@@ -712,19 +1826,20 @@ __global__ void speculative_verify_row_kernel(
             }
             return;
         }
-        // Rejected: residual r(x) = p(x) for x != d, r(d) = 0.
         if (threadIdx.x == 0) out_accepted[r] = 0u;
-        int chunk = (vocab_size + static_cast<int>(blockDim.x) - 1) / static_cast<int>(blockDim.x);
-        int c_start = static_cast<int>(threadIdx.x) * chunk;
-        int c_end = min(c_start + chunk, vocab_size);
-        double my_res = dist_p.chunk_mass;
-        if (d < static_cast<uint32_t>(vocab_size) &&
-            static_cast<int>(d) >= c_start && static_cast<int>(d) < c_end) {
-            my_res = my_res > w_p_d ? (my_res - w_p_d) : 0.0;
+        if (p_fast) {
+            if (threadIdx.x == 0) {
+                out_row_tokens[r] = sample_from_candidates_t0(s_cands_p, s_probs_p, p_kept, uv.u1, d);
+            }
+            return;
         }
-        s_dsum[threadIdx.x] = my_res;
-        __syncthreads();
+        // General one-hot rejection: subtract w_p_d from d's chunk mass in s_dsum.
         if (threadIdx.x == 0) {
+            const int chunk = (vocab_size + 255) / 256;
+            if (d < static_cast<uint32_t>(vocab_size)) {
+                int c = static_cast<int>(d) / chunk;
+                s_dsum[c] = s_dsum[c] > w_p_d ? (s_dsum[c] - w_p_d) : 0.0;
+            }
             double tot = 0.0;
             for (int t = 0; t < 256; ++t) tot += s_dsum[t];
             s_dmeta[3] = tot;
@@ -732,35 +1847,112 @@ __global__ void speculative_verify_row_kernel(
         __syncthreads();
         const double total_res = s_dmeta[3];
         if (!(total_res > 0.0) || !isfinite(total_res)) {
-            // Degenerate rounding guard: p(d) == 1.0, fall back to target dist.
-            s_dsum[threadIdx.x] = dist_p.chunk_mass;
+            if (threadIdx.x == 0) {
+                const int chunk = (vocab_size + 255) / 256;
+                if (d < static_cast<uint32_t>(vocab_size)) s_dsum[static_cast<int>(d) / chunk] += w_p_d;
+            }
             __syncthreads();
-            sample_from_dist_dsum<T>(
+            uint32_t picked = sample_from_dist_dsum_t0<T>(
                 t_row, vocab_size, dist_p, temp_p, uv.u1, dist_p.total_mass,
-                UINT32_MAX, s_dsum, s_meta, s_dmeta, &out_row_tokens[r]);
+                UINT32_MAX, s_dsum, s_meta, s_dmeta);
+            if (threadIdx.x == 0) out_row_tokens[r] = picked;
             return;
         }
-        sample_from_dist_dsum<T>(
+        uint32_t picked = sample_from_dist_dsum_t0<T>(
             t_row, vocab_size, dist_p, temp_p, uv.u1, total_res,
-            d, s_dsum, s_meta, s_dmeta, &out_row_tokens[r]);
+            d, s_dsum, s_meta, s_dmeta);
+        if (threadIdx.x == 0) out_row_tokens[r] = picked;
         return;
     }
 
-    // Stochastic draft distribution q(x) from draft_logits[draft_logit_slot].
-    const T* q_row = draft_logits + static_cast<size_t>(desc.draft_logit_slot) * vocab_size;
-    const GpuSamplingParams sp_q = sp_q_raw;
+    // Stochastic draft distribution q(x) (either compact subset S or full vocab V).
+    const bool use_subset = (subset_block_ids_pool != nullptr && subset_active_blocks > 0);
+    const int q_len = use_subset ? (subset_active_blocks * 128) : vocab_size;
+    const T* q_row = draft_logits + static_cast<size_t>(desc.draft_logit_slot) * q_len;
     const double temp_q = static_cast<double>(sp_q.temperature);
-    FilteredDistState dist_q = prepare_filtered_dist<T>(
-        q_row, sp_q, vocab_size, s_vals, s_idxs, s_hist, s_dsum, s_meta, s_dmeta, false);
 
-    double q_d = 0.0;
-    const bool q_valid = dist_q.finite && (dist_q.total_mass > 0.0) && isfinite(dist_q.total_mass);
-    if (q_valid) {
-        double w_q_d = eval_filtered_token_weight<T>(q_row, d, vocab_size, dist_q, temp_q, s_dmeta);
-        q_d = w_q_d / dist_q.total_mass;
+    // Build q's distribution (fast candidate path if 1 <= sp_q.top_k <= 64, else general coalesced).
+    int q_cnt = 0;
+    bool q_argmax_ready = false;
+    if constexpr (USE_STAGE1) {
+        if (q_headers && Gq > 0) {
+            q_cnt = merge_stage1_topk(
+                q_headers + static_cast<size_t>(desc.draft_logit_slot) * Gq,
+                q_cands + static_cast<size_t>(desc.draft_logit_slot) * Gq * FAST_TOPK_MAX,
+                Gq, sp_q.top_k, q_len, false, s_vals, s_idxs, s_hist, s_meta, s_cands_q);
+            q_argmax_ready = true;
+        } else {
+            q_cnt = extract_block_topk_cands<T>(q_row, q_len, sp_q.top_k, s_hist, s_meta, s_cands_q);
+        }
+    } else {
+        q_cnt = extract_block_topk_cands<T>(q_row, q_len, sp_q.top_k, s_hist, s_meta, s_cands_q);
     }
 
-    // Accept iff q(d) > 0 and u_acc < min(1, p(d) / q(d)), written division-free as u_acc * q(d) < p(d).
+    bool q_fast = false;
+    int q_kept = 0;
+    bool q_valid = false;
+    FilteredDistState dist_q{};
+
+    if (q_cnt > 0) {
+        q_kept = finalize_candidate_dist<T>(s_cands_q, s_probs_q, q_cnt, sp_q, s_meta);
+        if (q_kept > 0) {
+            q_fast = true;
+            q_valid = true;
+            // Remap compact subset indices in s_cands_q to real vocab token IDs.
+            if (use_subset && threadIdx.x < static_cast<unsigned>(q_kept)) {
+                s_cands_q[threadIdx.x].idx = map_subset_token(
+                    s_cands_q[threadIdx.x].idx, subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+            }
+            __syncthreads();
+        }
+    } else {
+        // Save p's chunk masses? No: if !p_fast and !q_fast we recompute chunk_res directly below,
+        // and on q_invalid fallback we recompute dist_p chunk mass or preserve it in registers.
+        // Preserve per-thread s_dsum[threadIdx.x] in a register before prepare_filtered_dist overwrites s_dsum!
+        double saved_p_dsum = s_dsum[threadIdx.x];
+        dist_q = prepare_filtered_dist<T>(
+            q_row, sp_q, q_len, s_vals, s_idxs, s_hist, s_dsum, s_meta, s_dmeta, q_argmax_ready);
+        q_valid = dist_q.finite && (dist_q.total_mass > 0.0) && isfinite(dist_q.total_mass);
+        s_dsum[threadIdx.x] = saved_p_dsum;
+        __syncthreads();
+    }
+
+    // Build O(1) vocab-block -> subset-block lookup table when subset q uses general FilteredDistState.
+    if (use_subset && !q_fast && q_valid) {
+        const int n128 = min((vocab_size + 127) >> 7, SAMPLING_MAX_SUBSET_BLOCKS);
+        for (int b = threadIdx.x; b < n128; b += blockDim.x) s_blk_to_sub[b] = -1;
+        __syncthreads();
+        const int slot = subset_seq_slot ? subset_seq_slot[0] : 0;
+        const uint16_t* bids = subset_block_ids_pool + static_cast<size_t>(slot) * subset_active_blocks;
+        for (int m = threadIdx.x; m < subset_active_blocks; m += blockDim.x) {
+            int blk = static_cast<int>(bids[m]);
+            if (blk < SAMPLING_MAX_SUBSET_BLOCKS) s_blk_to_sub[blk] = static_cast<int16_t>(m);
+        }
+        __syncthreads();
+    }
+
+    auto eval_q_prob = [&](uint32_t tok) -> double {
+        if (!q_valid) return 0.0;
+        if (q_fast) {
+            for (int j = 0; j < q_kept; ++j) {
+                if (s_cands_q[j].idx == tok) return s_probs_q[j];
+            }
+            return 0.0;
+        }
+        uint32_t q_idx = tok;
+        if (use_subset) {
+            int blk = static_cast<int>(tok >> 7);
+            if (blk >= SAMPLING_MAX_SUBSET_BLOCKS) return 0.0;
+            int16_t sb = s_blk_to_sub[blk];
+            if (sb < 0) return 0.0;
+            q_idx = (static_cast<uint32_t>(sb) << 7) | (tok & 127u);
+        }
+        return eval_filtered_token_weight_o1<T>(q_row, q_idx, q_len, dist_q, temp_q) / dist_q.total_mass;
+    };
+
+    const double q_d = eval_q_prob(d);
+
+    // Accept iff q(d) > 0 and u_acc * q(d) < p(d).
     if (q_d > 0.0 && uv.u0 * q_d < p_d) {
         if (threadIdx.x == 0) {
             out_row_tokens[r] = d;
@@ -771,60 +1963,71 @@ __global__ void speculative_verify_row_kernel(
 
     // Rejected: sample from normalized residual norm(max(0, p(x) - q(x))).
     if (threadIdx.x == 0) out_accepted[r] = 0u;
-    if (!q_valid || q_d <= 0.0) {
-        // Impossible/invalid draft support: fall back to direct target sample p(x).
-        s_dsum[threadIdx.x] = dist_p.chunk_mass;
+
+    // Fast residual path whenever target p has <= 128 candidates (independent of whether q is fast/subset/general!).
+    // Because p(x) == 0 outside p's candidates, max(0, p(x) - q(x)) == 0 outside p's candidates.
+    if (p_fast) {
+        if (!q_valid || q_d <= 0.0) {
+            if (threadIdx.x == 0) {
+                out_row_tokens[r] = sample_from_candidates_t0(s_cands_p, s_probs_p, p_kept, uv.u1);
+            }
+            return;
+        }
+        if (threadIdx.x < static_cast<unsigned>(p_kept)) {
+            double px = s_probs_p[threadIdx.x];
+            double qx = eval_q_prob(s_cands_p[threadIdx.x].idx);
+            s_probs_p[threadIdx.x] = (px > qx) ? (px - qx) : 0.0;
+        }
         __syncthreads();
-        sample_from_dist_dsum<T>(
-            t_row, vocab_size, dist_p, temp_p, uv.u1, dist_p.total_mass,
-            UINT32_MAX, s_dsum, s_meta, s_dmeta, &out_row_tokens[r]);
+        if (threadIdx.x == 0) {
+            double total_res = 0.0;
+            for (int i = 0; i < p_kept; ++i) total_res += s_probs_p[i];
+            if (!(total_res > 0.0) || !isfinite(total_res)) {
+                // Degenerate rounding guard: fallback to highest-prob candidate.
+                out_row_tokens[r] = s_cands_p[0].idx;
+            } else {
+                out_row_tokens[r] = sample_from_candidates_t0(s_cands_p, s_probs_p, p_kept, uv.u1);
+            }
+        }
         return;
     }
 
-    const int chunk = (vocab_size + static_cast<int>(blockDim.x) - 1) / static_cast<int>(blockDim.x);
-    const int c_start = static_cast<int>(threadIdx.x) * chunk;
-    const int c_end = min(c_start + chunk, vocab_size);
-    const double inv_total_p = 1.0 / dist_p.total_mass;
-    const double inv_total_q = 1.0 / dist_q.total_mass;
-
-    const float max_p_f = static_cast<float>(dist_p.max_logit);
-    const float max_q_f = static_cast<float>(dist_q.max_logit);
-    const float inv_temp_p = 1.0f / static_cast<float>(temp_p);
-    const float inv_temp_q = 1.0f / static_cast<float>(temp_q);
-
-    double chunk_res = 0.0;
-    uint32_t eq_p = dist_p.eq_offset;
-    uint32_t eq_q = dist_q.eq_offset;
-    for (int i = c_start; i < c_end; ++i) {
-        uint16_t ord_p = to_ordered(t_row[i]);
-        double px = 0.0;
-        if (ord_p >= dist_p.p_thresh_ord) {
-            bool kp = (ord_p > dist_p.p_thresh_ord);
-            if (!kp) {
-                kp = (dist_p.keep_eq == 0xFFFFFFFFu || eq_p < dist_p.keep_eq);
-                ++eq_p;
-            }
-            if (kp) {
-                px = static_cast<double>(__expf((ordered_to_float<T>(ord_p) - max_p_f) * inv_temp_p)) * inv_total_p;
-            }
-        }
-
-        uint16_t ord_q = to_ordered(q_row[i]);
-        double qx = 0.0;
-        if (ord_q >= dist_q.p_thresh_ord) {
-            bool kq = (ord_q > dist_q.p_thresh_ord);
-            if (!kq) {
-                kq = (dist_q.keep_eq == 0xFFFFFFFFu || eq_q < dist_q.keep_eq);
-                ++eq_q;
-            }
-            if (kq) {
-                qx = static_cast<double>(__expf((ordered_to_float<T>(ord_q) - max_q_f) * inv_temp_q)) * inv_total_q;
-            }
-        }
-
-        if (px > qx) chunk_res += (px - qx);
+    // General residual path (!p_fast): coalesced warp-per-chunk scan over [0, vocab_size).
+    if (!q_valid || q_d <= 0.0) {
+        uint32_t picked = sample_from_dist_dsum_t0<T>(
+            t_row, vocab_size, dist_p, temp_p, uv.u1, dist_p.total_mass,
+            UINT32_MAX, s_dsum, s_meta, s_dmeta);
+        if (threadIdx.x == 0) out_row_tokens[r] = picked;
+        return;
     }
-    s_dsum[threadIdx.x] = chunk_res;
+
+    const int chunk = (vocab_size + 255) / 256;
+    const int warp_id = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const double inv_total_p = 1.0 / dist_p.total_mass;
+    const float max_p_f = static_cast<float>(dist_p.max_logit);
+    const float inv_temp_p = 1.0f / static_cast<float>(temp_p);
+
+    // Save p's original chunk mass in register in case total_res == 0 degenerate guard triggers.
+    const double saved_p_dsum = s_dsum[threadIdx.x];
+
+    for (int c = warp_id; c < 256; c += 8) {
+        int c_start = c * chunk;
+        int c_end = min(c_start + chunk, vocab_size);
+        double cres = 0.0;
+        for (int i = c_start + lane; i < c_end; i += 32) {
+            uint16_t ord_p = to_ordered(t_row[i]);
+            if (dist_keeps(ord_p, static_cast<uint32_t>(i), dist_p)) {
+                double px = static_cast<double>(__expf((ordered_to_float<T>(ord_p) - max_p_f) * inv_temp_p)) * inv_total_p;
+                if (px > 0.0) {
+                    double qx = eval_q_prob(static_cast<uint32_t>(i));
+                    if (px > qx) cres += (px - qx);
+                }
+            }
+        }
+        cres = warp_reduce_sum_f64(cres);
+        if (lane == 0) s_dsum[c] = cres;
+    }
     __syncthreads();
 
     if (threadIdx.x == 0) {
@@ -833,71 +2036,215 @@ __global__ void speculative_verify_row_kernel(
         s_dmeta[3] = tot;
     }
     __syncthreads();
+
     const double total_res = s_dmeta[3];
     if (!(total_res > 0.0) || !isfinite(total_res)) {
-        s_dsum[threadIdx.x] = dist_p.chunk_mass;
+        s_dsum[threadIdx.x] = saved_p_dsum;
         __syncthreads();
-        sample_from_dist_dsum<T>(
+        uint32_t picked = sample_from_dist_dsum_t0<T>(
             t_row, vocab_size, dist_p, temp_p, uv.u1, dist_p.total_mass,
-            UINT32_MAX, s_dsum, s_meta, s_dmeta, &out_row_tokens[r]);
+            UINT32_MAX, s_dsum, s_meta, s_dmeta);
+        if (threadIdx.x == 0) out_row_tokens[r] = picked;
         return;
     }
 
     select_chunk_from_dsum(uv.u1, total_res, s_dsum, s_meta, s_dmeta);
-    if (threadIdx.x == s_meta[5]) {
-        double rem = s_dmeta[2];
+    if (threadIdx.x == 0) {
+        const int c_start = static_cast<int>(s_meta[5]) * chunk;
+        const int c_end = min(c_start + chunk, vocab_size);
+        const double rem = s_dmeta[2];
         double acc = 0.0;
-        uint32_t eq_p2 = dist_p.eq_offset;
-        uint32_t eq_q2 = dist_q.eq_offset;
         uint32_t picked = dist_p.fallback_id;
         for (int i = c_start; i < c_end; ++i) {
             uint16_t ord_p = to_ordered(t_row[i]);
-            double px = 0.0;
-            if (ord_p >= dist_p.p_thresh_ord) {
-                bool kp = (ord_p > dist_p.p_thresh_ord);
-                if (!kp) {
-                    kp = (dist_p.keep_eq == 0xFFFFFFFFu || eq_p2 < dist_p.keep_eq);
-                    ++eq_p2;
+            if (dist_keeps(ord_p, static_cast<uint32_t>(i), dist_p)) {
+                double px = static_cast<double>(__expf((ordered_to_float<T>(ord_p) - max_p_f) * inv_temp_p)) * inv_total_p;
+                if (px > 0.0) {
+                    double qx = eval_q_prob(static_cast<uint32_t>(i));
+                    if (px > qx) {
+                        picked = static_cast<uint32_t>(i);
+                        acc += (px - qx);
+                        if (acc > rem) break;
+                    }
                 }
-                if (kp) {
-                    px = static_cast<double>(__expf((ordered_to_float<T>(ord_p) - max_p_f) * inv_temp_p)) * inv_total_p;
-                }
-            }
-
-            uint16_t ord_q = to_ordered(q_row[i]);
-            double qx = 0.0;
-            if (ord_q >= dist_q.p_thresh_ord) {
-                bool kq = (ord_q > dist_q.p_thresh_ord);
-                if (!kq) {
-                    kq = (dist_q.keep_eq == 0xFFFFFFFFu || eq_q2 < dist_q.keep_eq);
-                    ++eq_q2;
-                }
-                if (kq) {
-                    qx = static_cast<double>(__expf((ordered_to_float<T>(ord_q) - max_q_f) * inv_temp_q)) * inv_total_q;
-                }
-            }
-
-            if (px > qx) {
-                picked = static_cast<uint32_t>(i);
-                acc += (px - qx);
-                if (acc > rem) break;
             }
         }
         out_row_tokens[r] = picked;
     }
 }
 
+template<class T>
+__global__ void speculative_verify_row_kernel(
+    const T* __restrict__ target_logits,
+    const GpuSamplingParams* __restrict__ params,
+    const SpecVerifyRowDesc* __restrict__ descs,
+    const uint32_t* __restrict__ draft_tokens,
+    const T* __restrict__ draft_logits,
+    const GpuSamplingParams* __restrict__ draft_params,
+    const uint8_t* __restrict__ seq_onehot_flags,
+    uint32_t* __restrict__ out_row_tokens,
+    uint8_t* __restrict__ out_accepted,
+    int total_rows,
+    int vocab_size,
+    const uint16_t* __restrict__ subset_block_ids_pool = nullptr,
+    const int32_t* __restrict__ subset_seq_slot = nullptr,
+    int subset_active_blocks = 0
+) {
+    speculative_verify_row_impl<T, false>(
+        target_logits, params, descs, draft_tokens, draft_logits, draft_params,
+        seq_onehot_flags, out_row_tokens, out_accepted, total_rows, vocab_size,
+        subset_block_ids_pool, subset_seq_slot, subset_active_blocks,
+        nullptr, nullptr, 0, nullptr, nullptr, 0);
+}
+
+template<class T>
+__global__ void speculative_verify_stage2_kernel(
+    const T* __restrict__ target_logits,
+    const GpuSamplingParams* __restrict__ params,
+    const SpecVerifyRowDesc* __restrict__ descs,
+    const uint32_t* __restrict__ draft_tokens,
+    const T* __restrict__ draft_logits,
+    const GpuSamplingParams* __restrict__ draft_params,
+    const uint8_t* __restrict__ seq_onehot_flags,
+    uint32_t* __restrict__ out_row_tokens,
+    uint8_t* __restrict__ out_accepted,
+    int total_rows,
+    int vocab_size,
+    const BlockTopKHeader* __restrict__ p_headers,
+    const TopKCand* __restrict__ p_cands,
+    int Gp,
+    const BlockTopKHeader* __restrict__ q_headers,
+    const TopKCand* __restrict__ q_cands,
+    int Gq,
+    const uint16_t* __restrict__ subset_block_ids_pool = nullptr,
+    const int32_t* __restrict__ subset_seq_slot = nullptr,
+    int subset_active_blocks = 0
+) {
+    speculative_verify_row_impl<T, true>(
+        target_logits, params, descs, draft_tokens, draft_logits, draft_params,
+        seq_onehot_flags, out_row_tokens, out_accepted, total_rows, vocab_size,
+        subset_block_ids_pool, subset_seq_slot, subset_active_blocks,
+        p_headers, p_cands, Gp, q_headers, q_cands, Gq);
+}
+
+// ============================================================================
+// Multi-SM Host Launch Helpers (CUDA-Graph Safe)
+// ============================================================================
+
+inline int choose_sampling_groups(int num_rows, int row_len, int max_groups) {
+    if (max_groups <= 1 || row_len < 8192 || num_rows <= 0) return 1;
+    int g = 1;
+    if (row_len >= 65536) {
+        g = (num_rows <= 2) ? 32 : (num_rows <= 8 ? 16 : (num_rows <= 16 ? 8 : 4));
+    } else {
+        g = (num_rows <= 2) ? 8 : (num_rows <= 8 ? 4 : 2);
+    }
+    return g > max_groups ? max_groups : g;
+}
+
+template<class T>
+inline cudaError_t launch_sample_logits(
+    cudaStream_t stream,
+    const T* logits,
+    const GpuSamplingParams* params,
+    uint32_t* out_ids,
+    int num_samples,
+    int row_len,
+    const SamplingWorkspaceView* ws = nullptr,
+    const uint16_t* subset_block_ids_pool = nullptr,
+    const int32_t* subset_seq_slot = nullptr,
+    int subset_active_blocks = 0
+) {
+    if (num_samples <= 0) return cudaSuccess;
+    int G = (ws && ws->headers && ws->cands && num_samples <= ws->max_rows)
+        ? choose_sampling_groups(num_samples, row_len, ws->max_groups) : 1;
+    if (G > 1) {
+        topk_multism_stage1_kernel<T><<<dim3(G, num_samples), 256, 0, stream>>>(
+            logits, params, ws->headers, ws->cands, num_samples, row_len, G);
+        cudaError_t rc = cudaGetLastError();
+        if (rc != cudaSuccess) return rc;
+        sample_logits_stage2_kernel<T><<<num_samples, 256, 0, stream>>>(
+            logits, params, ws->headers, ws->cands, out_ids, num_samples, row_len, G,
+            subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+        return cudaGetLastError();
+    }
+    sample_logits_kernel<T><<<num_samples, 256, 0, stream>>>(
+        logits, params, out_ids, num_samples, row_len,
+        subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+    return cudaGetLastError();
+}
+
+template<class T>
+inline cudaError_t launch_speculative_verify(
+    cudaStream_t stream,
+    const T* target_logits,
+    const GpuSamplingParams* params,
+    const SpecVerifyRowDesc* descs,
+    const uint32_t* draft_tokens,
+    const T* draft_logits,
+    const GpuSamplingParams* draft_params,
+    const uint8_t* seq_onehot_flags,
+    uint32_t* out_row_tokens,
+    uint8_t* out_accepted,
+    int total_rows,
+    int vocab_size,
+    int num_draft_logit_rows = 0,
+    const SamplingWorkspaceView* p_ws = nullptr,
+    const SamplingWorkspaceView* q_ws = nullptr,
+    const uint16_t* subset_block_ids_pool = nullptr,
+    const int32_t* subset_seq_slot = nullptr,
+    int subset_active_blocks = 0
+) {
+    if (total_rows <= 0) return cudaSuccess;
+    const int Gp = (p_ws && p_ws->headers && p_ws->cands && total_rows <= p_ws->max_rows)
+        ? choose_sampling_groups(total_rows, vocab_size, p_ws->max_groups) : 1;
+    if (Gp > 1) {
+        topk_multism_stage1_kernel<T><<<dim3(Gp, total_rows), 256, 0, stream>>>(
+            target_logits, params, p_ws->headers, p_ws->cands, total_rows, vocab_size, Gp);
+        cudaError_t rc = cudaGetLastError();
+        if (rc != cudaSuccess) return rc;
+
+        const bool use_subset = (subset_block_ids_pool != nullptr && subset_active_blocks > 0);
+        const int q_len = use_subset ? (subset_active_blocks * 128) : vocab_size;
+        int Gq = 0;
+        if (draft_logits && draft_params && num_draft_logit_rows > 0 &&
+            q_ws && q_ws->headers && q_ws->cands && num_draft_logit_rows <= q_ws->max_rows) {
+            Gq = choose_sampling_groups(num_draft_logit_rows, q_len, q_ws->max_groups);
+            if (Gq > 1) {
+                topk_multism_stage1_kernel<T><<<dim3(Gq, num_draft_logit_rows), 256, 0, stream>>>(
+                    draft_logits, draft_params, q_ws->headers, q_ws->cands, num_draft_logit_rows, q_len, Gq);
+                rc = cudaGetLastError();
+                if (rc != cudaSuccess) return rc;
+            } else {
+                Gq = 0;
+            }
+        }
+        speculative_verify_stage2_kernel<T><<<total_rows, 256, 0, stream>>>(
+            target_logits, params, descs, draft_tokens, draft_logits, draft_params,
+            seq_onehot_flags, out_row_tokens, out_accepted, total_rows, vocab_size,
+            p_ws->headers, p_ws->cands, Gp,
+            Gq > 0 ? q_ws->headers : nullptr, Gq > 0 ? q_ws->cands : nullptr, Gq,
+            subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+        return cudaGetLastError();
+    }
+    speculative_verify_row_kernel<T><<<total_rows, 256, 0, stream>>>(
+        target_logits, params, descs, draft_tokens, draft_logits, draft_params,
+        seq_onehot_flags, out_row_tokens, out_accepted, total_rows, vocab_size,
+        subset_block_ids_pool, subset_seq_slot, subset_active_blocks);
+    return cudaGetLastError();
+}
+
 // Collapses per-row accept flags into prefix acceptance counts A_s (1..W_s+1),
 // confirmed token slices, and carry_src indices for B >= 1 sequences.
 // Grid: B blocks, Block: 1 thread.
 __global__ void speculative_accept_batch_kernel(
-    const uint32_t* __restrict__ row_tokens,    // [total_rows]
-    const uint8_t* __restrict__ row_accepted,   // [total_rows]
-    const uint32_t* __restrict__ query_starts,  // [B + 1]
-    uint32_t* __restrict__ out_tokens,          // [total_rows] (compact per-seq at query_starts[s])
-    uint32_t* __restrict__ out_counts,          // [B]
-    int32_t* __restrict__ carry_src_out,        // [B]
-    uint32_t* __restrict__ single_result_buf = nullptr, // optional B==1 [A, tok_0..tok_W] layout
+    const uint32_t* __restrict__ row_tokens,
+    const uint8_t* __restrict__ row_accepted,
+    const uint32_t* __restrict__ query_starts,
+    uint32_t* __restrict__ out_tokens,
+    uint32_t* __restrict__ out_counts,
+    int32_t* __restrict__ carry_src_out,
+    uint32_t* __restrict__ single_result_buf = nullptr,
     StopTokenSet stop_eos = {}
 ) {
     const int s = blockIdx.x;

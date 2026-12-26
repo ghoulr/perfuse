@@ -602,7 +602,7 @@ uint32_t run_prefill(
 ) {
     uint32_t pos = start_pos;
     uint32_t last_sampled = 0;
-    PerfuseCudaSamplingParams greedy{0.0f, 1.0f, 0u, 0u};
+    PerfuseCudaSamplingParams greedy{0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 1.0f};
 
     while (pos < tokens.size()) {
         const uint32_t end = std::min<uint32_t>(static_cast<uint32_t>(tokens.size()), pos + chunk_size);
@@ -657,7 +657,7 @@ std::vector<uint32_t> run_decode_steps(
     std::vector<uint32_t> out;
     out.reserve(num_steps);
     uint32_t cur = first_token;
-    PerfuseCudaSamplingParams greedy{0.0f, 1.0f, 0u, 0u};
+    PerfuseCudaSamplingParams greedy{0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 1.0f};
 
     for (uint32_t step = 0; step < num_steps; ++step) {
         uint32_t p = start_pos + step;

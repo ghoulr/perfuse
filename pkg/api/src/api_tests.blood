@@ -602,6 +602,50 @@ test "sampling defaults and JSON reject overflow and accidental greedy decoding"
     assert (try parse_completion_request(overflow, cfg)).is_err()
 }
 
+test "penalty fields parse on chat and completions with defaults, nulls, and strict validation" {
+    let defaults = GenerationDefaults.standard()
+    defaults.set_flag("--presence-penalty", "0.5")?
+    defaults.set_flag("--frequency-penalty", "-0.25")?
+    defaults.set_flag("--repetition-penalty", "1.1")?
+
+    let chat_nulls: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"presence_penalty":null,"frequency_penalty":null,"repetition_penalty":null}"#
+    let c0 = parse_chat_request(chat_nulls, defaults)?
+    assert c0.sampling.presence_penalty == 0.5f32
+    assert c0.sampling.frequency_penalty == -0.25f32
+    assert c0.sampling.repetition_penalty == 1.1f32
+
+    let chat_override: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"presence_penalty":1.5,"frequency_penalty":0.75,"repetition_penalty":1.2}"#
+    let c1 = parse_chat_request(chat_override, defaults)?
+    assert c1.sampling.presence_penalty == 1.5f32
+    assert c1.sampling.frequency_penalty == 0.75f32
+    assert c1.sampling.repetition_penalty == 1.2f32
+
+    let comp_override: [u8] = r#"{"model":"m","prompt":"hi","presence_penalty":-1.5,"frequency_penalty":2.0,"repetition_penalty":0.8}"#
+    let t1 = parse_completion_request(comp_override, defaults)?
+    assert t1.sampling.presence_penalty == -1.5f32
+    assert t1.sampling.frequency_penalty == 2.0f32
+    assert t1.sampling.repetition_penalty == 0.8f32
+
+    let bad_requests: Vec<str> = [
+        r#"{"model":"m","prompt":"hi","presence_penalty":2.1}"#,
+        r#"{"model":"m","prompt":"hi","presence_penalty":-2.1}"#,
+        r#"{"model":"m","prompt":"hi","presence_penalty":"0.5"}"#,
+        r#"{"model":"m","prompt":"hi","frequency_penalty":2.1}"#,
+        r#"{"model":"m","prompt":"hi","frequency_penalty":-2.1}"#,
+        r#"{"model":"m","prompt":"hi","frequency_penalty":true}"#,
+        r#"{"model":"m","prompt":"hi","repetition_penalty":0}"#,
+        r#"{"model":"m","prompt":"hi","repetition_penalty":-1.0}"#,
+        r#"{"model":"m","prompt":"hi","repetition_penalty":1e-50}"#,
+        r#"{"model":"m","prompt":"hi","repetition_penalty":2.1}"#,
+        r#"{"model":"m","prompt":"hi","repetition_penalty":"1.1"}"#,
+    ]
+    for raw in bad_requests {
+        assert (try parse_completion_request(raw, defaults)).is_err()
+    }
+    let bad_chat: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"repetition_penalty":0}"#
+    assert (try parse_chat_request(bad_chat, defaults)).is_err()
+}
+
 test "derive_llm_max_body scales with effective_max_seq_len and vision mode" {
     assert derive_llm_max_body(4096u32, false) == 2u64 * 1048576u64
     assert derive_llm_max_body(262144u32, false) == 2u64 * 1048576u64

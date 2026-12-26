@@ -162,7 +162,9 @@ __global__ void prepare_round_kernel(
     const uint32_t kv_pos = kv_position + i;
     const uint32_t rope_pos = rope_position + i;
     pod->verify_sampling[i] = {verify_base.seed, verify_base.step + i,
-                               verify_base.temperature, verify_base.top_p, verify_base.top_k, 0U};
+                               verify_base.temperature, verify_base.top_p, verify_base.top_k,
+                               verify_base.presence_penalty, verify_base.frequency_penalty,
+                               verify_base.repetition_penalty};
     pod->verify_row_desc[i] = {
         0,
         i < drafts ? static_cast<int32_t>(i) : -1,
@@ -175,7 +177,9 @@ __global__ void prepare_round_kernel(
     pod->verify_indices[i] = i;
     if (i < drafts && i < MAX_ROUND_DRAFTS) {
         pod->draft_sampling[i] = {draft_base.seed, draft_base.step + i,
-                                  draft_base.temperature, draft_base.top_p, draft_base.top_k, 0U};
+                                  draft_base.temperature, draft_base.top_p, draft_base.top_k,
+                                  draft_base.presence_penalty, draft_base.frequency_penalty,
+                                  draft_base.repetition_penalty};
         pod->draft_tokens[i] = i == 0 ? anchor : ~0u;
         pod->draft_contexts[i] = kv_pos + 1;
     }
@@ -294,14 +298,17 @@ struct RoundsEngine {
     cudaEvent_t ev_copied = nullptr;
 
     // Lazily captured B == 1 CUDA graphs indexed by [drafts - 1][sparse], with one extra suffix entry.
+    // Stochastic graphs also index by [use_subset_head] (0 = full-vocab fallback, 1 = subset draft_head).
     GraphEntry draft_graphs[MAX_ROUND_DRAFTS + 1][2];
     GraphEntry verify_graphs[MAX_ROUND_DRAFTS + 1][2];
-    GraphEntry stochastic_draft_graphs[MAX_ROUND_DRAFTS + 1][2];
-    GraphEntry stochastic_verify_graphs[MAX_ROUND_DRAFTS + 1][2];
+    GraphEntry stochastic_draft_graphs[MAX_ROUND_DRAFTS + 1][2][2];
+    GraphEntry stochastic_verify_graphs[MAX_ROUND_DRAFTS + 1][2][2];
     DraftHeadState draft_head;
     uint64_t captured_q4_gen = UINT64_MAX;
     uint64_t captured_mtp_gen = UINT64_MAX;
     uint64_t captured_head_gen = UINT64_MAX;
+    uint64_t captured_penalty_gen = UINT64_MAX;
+    uint64_t captured_sample_ws_gen = UINT64_MAX;
 
     // In-flight speculative round state.
     bool initialized = false;
@@ -361,10 +368,14 @@ struct RoundsEngine {
             for (auto& g : row) g.destroy();
         }
         for (auto& row : stochastic_draft_graphs) {
-            for (auto& g : row) g.destroy();
+            for (auto& sp : row) {
+                for (auto& g : sp) g.destroy();
+            }
         }
         for (auto& row : stochastic_verify_graphs) {
-            for (auto& g : row) g.destroy();
+            for (auto& sp : row) {
+                for (auto& g : sp) g.destroy();
+            }
         }
     }
 
@@ -456,6 +467,8 @@ struct RoundsEngine {
         captured_q4_gen = q4.graph_gen;
         captured_mtp_gen = mtp.buf_gen;
         captured_head_gen = draft_head.buf_gen;
+        captured_penalty_gen = st.penalty_state.buf_gen;
+        captured_sample_ws_gen = st.sample_ws_gen;
         check_cuda(cudaStreamSynchronize(st.stream), "finalize qwen4 mtp rounds");
         initialized = true;
     }
@@ -746,6 +759,7 @@ struct RoundsEngine {
         }
 
         // All argument validations passed; from here on any failure must clean up GPU streams/state.
+        st.validate_sampling_params(sampling);
         mutated_gpu = true;
         mutated_seq_slot = seq_slot;
 
@@ -760,6 +774,9 @@ struct RoundsEngine {
         mtp.wait_staging();
         mtp.ensure_carry_capacity(q4.pool_capacity, HC_H, st.stream);
         draft_head.ensure_capacity(q4.pool_capacity, st.stream);
+        st.penalty_state.ensure_capacity(q4.pool_capacity, st.stream);
+        const SamplingWorkspaceView p_ws = st.ensure_sampling_workspace(static_cast<int>(K));
+        const SamplingWorkspaceView q_ws = st.ensure_draft_sampling_workspace(static_cast<int>(std::max(1u, drafts)));
         qwen4::VerifyCapture vc;
         vc.max_k = static_cast<int>(K);
         q4.ensure_scratchpads(st, K, K, 1, static_cast<size_t>(st.graph_max_blocks), &vc);
@@ -781,12 +798,16 @@ struct RoundsEngine {
         if (mtp_moved) ++mtp.buf_gen;
 
         if (captured_q4_gen != q4.graph_gen || captured_mtp_gen != mtp.buf_gen ||
-            captured_head_gen != draft_head.buf_gen) {
+            captured_head_gen != draft_head.buf_gen ||
+            captured_penalty_gen != st.penalty_state.buf_gen ||
+            captured_sample_ws_gen != st.sample_ws_gen) {
             invalidate_graphs();
             refresh_gdn_ptrs(q4, st.stream);
             captured_q4_gen = q4.graph_gen;
             captured_mtp_gen = mtp.buf_gen;
             captured_head_gen = draft_head.buf_gen;
+            captured_penalty_gen = st.penalty_state.buf_gen;
+            captured_sample_ws_gen = st.sample_ws_gen;
         }
 
         auto* d_bt = d_block_table.as<int32_t>();
@@ -799,8 +820,10 @@ struct RoundsEngine {
             uploaded_blocks = needed_blocks;
         }
 
-        GpuSamplingParams v_base{0ULL, 0ULL, 0.0f, 1.0f, 0U, 0U};
-        GpuSamplingParams d_base{0ULL, 0ULL, 0.0f, 1.0f, 0U, 0U};
+        GpuSamplingParams v_base{0ULL, 0ULL, 0.0f, 1.0f, 0U,
+                                 sampling.presence_penalty, sampling.frequency_penalty, sampling.repetition_penalty};
+        GpuSamplingParams d_base{0ULL, 0ULL, 0.0f, 1.0f, 0U,
+                                 sampling.presence_penalty, sampling.frequency_penalty, sampling.repetition_penalty};
         bool seeded_stochastic = false;
         uint64_t rng_step_base = 0;
         if (stochastic) {
@@ -820,9 +843,11 @@ struct RoundsEngine {
                 draft_step = unseeded_draft_step;
                 unseeded_draft_step += drafts;
             }
-            v_base = {seed, rng_step_base, sampling.temperature, sampling.top_p, sampling.top_k, 0U};
+            v_base = {seed, rng_step_base, sampling.temperature, sampling.top_p, sampling.top_k,
+                      sampling.presence_penalty, sampling.frequency_penalty, sampling.repetition_penalty};
             d_base = {seed ^ qwen4_spec::DRAFT_SEED_SALT, draft_step,
-                      sampling.temperature, sampling.top_p, sampling.top_k, 0U};
+                      sampling.temperature, sampling.top_p, sampling.top_k,
+                      sampling.presence_penalty, sampling.frequency_penalty, sampling.repetition_penalty};
         }
 
         auto* d_pod = d_meta.as<RoundMetaPod>();
@@ -841,17 +866,23 @@ struct RoundsEngine {
         }
 
         const int w_idx = wide ? MAX_ROUND_DRAFTS : drafts - 1;
+        // For T > 0, use lossless subset draft_head once seq_ready is populated; fall back to full vocab on round 0.
+        const bool use_subset_stochastic = stochastic && !wide && draft_head.enabled &&
+            static_cast<size_t>(seq_slot) < draft_head.seq_ready.size() && draft_head.seq_ready[seq_slot] != 0;
 
         // 1. Draft graph: try history lookup before running the autoregressive MTP draft graph.
         if (!stochastic && draft_head.enabled && !draft_head.seq_ready[seq_slot]) {
             draft_head.select_blocks(nullptr, d_pod->seq_slot, 0, st.stream);
         }
         GraphEntry& dgraph = stochastic
-            ? stochastic_draft_graphs[w_idx][sparse ? 1 : 0]
+            ? stochastic_draft_graphs[w_idx][sparse ? 1 : 0][use_subset_stochastic ? 1 : 0]
             : draft_graphs[w_idx][sparse ? 1 : 0];
         if (!dgraph.exec) {
             warm_cublas_plans(st, q4, static_cast<int>(drafts));
             DraftHeadView head_view = draft_head.make_view(d_pod->seq_slot);
+            const size_t draft_logit_stride = use_subset_stochastic
+                ? static_cast<size_t>(draft_head.active_blocks * 128)
+                : static_cast<size_t>(V);
             auto record_mtp_draft = [&] {
                 for (uint32_t k = 0; k < drafts; ++k) {
                     StepMetadata dm = make_draft_meta(d_pod, d_bt, k);
@@ -863,12 +894,24 @@ struct RoundsEngine {
                     fp16* next_out = (k + 1 < drafts) ? mtp.out_hidden[k & 1].as<fp16>() : nullptr;
                     uint32_t* step_out = mtp.d_draft_tokens.as<uint32_t>() + k;
                     fp16* save_logits = stochastic
-                        ? (d_single_draft_logits.as<fp16>() + static_cast<size_t>(k) * V)
+                        ? (d_single_draft_logits.as<fp16>() + static_cast<size_t>(k) * draft_logit_stride)
                         : nullptr;
+                    Engine::DraftPenaltyArgs pen_args{};
+                    pen_args.gen_counts_pool = st.penalty_state.gen_counts.template as<uint16_t>();
+                    pen_args.prompt_seen_pool = st.penalty_state.prompt_seen.template as<uint32_t>();
+                    pen_args.row_seq_slots = d_pod->seq_slot;
+                    pen_args.inline_tokens = (k > 0) ? mtp.d_draft_tokens.as<uint32_t>() : nullptr;
+                    pen_args.mask_words = st.penalty_state.mask_words;
+                    pen_args.single_seq_slot = true;
+                    pen_args.single_inline_count = static_cast<int>(k);
+                    pen_args.inline_stride = 1;
+                    const DraftHeadView* use_head = (!stochastic || use_subset_stochastic) ? &head_view : nullptr;
                     mtp.run_layer_forward_explicit(
                         st, q4, dm, d_pod->seq_slot, 1, 1, st.graph_max_blocks, sparse, 1,
                         prev_toks, hsrc_dev, direct_in, next_out, 1, step_out,
-                        stochastic ? nullptr : &head_view, nullptr, nullptr, save_logits);
+                        use_head, nullptr, nullptr, save_logits,
+                        stochastic ? &q_ws : nullptr,
+                        stochastic ? &pen_args : nullptr);
                 }
             };
 #if CUDART_VERSION >= 12080
@@ -933,7 +976,7 @@ struct RoundsEngine {
 
         // 3. Target verify + accept (greedy or GPU lossless rejection) + exact state commit.
         GraphEntry& vgraph = stochastic
-            ? stochastic_verify_graphs[w_idx][sparse ? 1 : 0]
+            ? stochastic_verify_graphs[w_idx][sparse ? 1 : 0][use_subset_stochastic ? 1 : 0]
             : verify_graphs[w_idx][sparse ? 1 : 0];
         if (!vgraph.exec) {
             warm_cublas_plans(st, q4, static_cast<int>(drafts));
@@ -952,8 +995,26 @@ struct RoundsEngine {
                 q4.launch(st, 0, static_cast<int>(K), 1, st.graph_max_blocks, static_cast<int>(K),
                           sparse, K, true, &vc);
 
+                // Apply GPU-resident penalties in-place on target logits (zero-op when penalties are default).
+                // Row r (0 <= r <= W) sees committed gen_counts plus inline drafts[0..r-1].
+                apply_penalties_kernel<fp16><<<dim3((V + 1023) / 1024, K), 256, 0, st.stream>>>(
+                    st.logits_buf.template as<fp16>(),
+                    d_pod->verify_sampling,
+                    st.penalty_state.gen_counts.template as<uint16_t>(),
+                    st.penalty_state.prompt_seen.template as<uint32_t>(),
+                    d_pod->seq_slot,
+                    mtp.d_draft_tokens.as<uint32_t>(),
+                    nullptr, nullptr, nullptr,
+                    static_cast<int>(K), V, V, st.penalty_state.mask_words,
+                    true, -1, 1, 0);
+                check_cuda(cudaGetLastError(), "apply_penalties_kernel(single_verify)");
+
                 if (stochastic) {
-                    speculative_verify_row_kernel<fp16><<<K, 256, 0, st.stream>>>(
+                    if (draft_head.enabled) {
+                        draft_head.extract_block_max(st.logits_buf.template as<fp16>(), static_cast<int>(K), st.stream);
+                    }
+                    check_cuda(launch_speculative_verify<fp16>(
+                        st.stream,
                         st.logits_buf.template as<fp16>(),
                         d_pod->verify_sampling,
                         d_pod->verify_row_desc,
@@ -963,8 +1024,13 @@ struct RoundsEngine {
                         d_pod->used_suffix,
                         d_single_row_tokens.as<uint32_t>(),
                         d_single_row_accepted.as<uint8_t>(),
-                        static_cast<int>(K), V);
-                    check_cuda(cudaGetLastError(), "speculative_verify_row_kernel(single)");
+                        static_cast<int>(K), V,
+                        wide ? 0 : static_cast<int>(drafts),
+                        &p_ws, &q_ws,
+                        use_subset_stochastic ? draft_head.seq_active_blocks.as<uint16_t>() : nullptr,
+                        use_subset_stochastic ? d_pod->seq_slot : nullptr,
+                        use_subset_stochastic ? draft_head.active_blocks : 0),
+                        "launch_speculative_verify(single)");
 
                     const StopTokenSet stop_eos = st.effective_stop_eos(q4);
                     speculative_accept_batch_kernel<<<1, 1, 0, st.stream>>>(
@@ -976,6 +1042,10 @@ struct RoundsEngine {
                         d_result.as<uint32_t>(),
                         stop_eos);
                     check_cuda(cudaGetLastError(), "speculative_accept_batch_kernel(single)");
+
+                    if (draft_head.enabled) {
+                        draft_head.select_blocks(d_result.as<uint32_t>(), d_pod->seq_slot, K, st.stream);
+                    }
                 } else {
                     draft_head.launch_verify(st.logits_buf.template as<fp16>(), vc.meta.sampling,
                                              st.out_tokens_dev.template as<uint32_t>(), K, st.stream);
@@ -992,6 +1062,13 @@ struct RoundsEngine {
 
                     draft_head.select_blocks(d_result.as<uint32_t>(), d_pod->seq_slot, K, st.stream);
                 }
+
+                // Commit ONLY the A confirmed tokens into GPU-resident gen_counts (never rejected drafts).
+                penalty_commit_round_single_kernel<<<1, 1, 0, st.stream>>>(
+                    d_result.as<uint32_t>(), d_pod->seq_slot,
+                    st.penalty_state.gen_counts.template as<uint16_t>(),
+                    static_cast<int>(K), V);
+                check_cuda(cudaGetLastError(), "penalty_commit_round_single_kernel");
 #if CUDART_VERSION >= 12080
                 if (ngram_size > 0) {
                     qwen4_ngram::commit_kernel<<<1, wide_suffix ? 512 : 32, 0, st.stream>>>(
@@ -1036,7 +1113,7 @@ struct RoundsEngine {
             });
         }
         check_cuda(cudaGraphLaunch(vgraph.exec, st.stream), "launch mtp round verify graph");
-        if (!stochastic && draft_head.enabled && static_cast<size_t>(seq_slot) < draft_head.seq_ready.size()) {
+        if (draft_head.enabled && static_cast<size_t>(seq_slot) < draft_head.seq_ready.size()) {
             draft_head.seq_ready[seq_slot] = 1;
         }
 
@@ -1086,7 +1163,7 @@ struct RoundsEngine {
                 "legacy submit_mtp_round is not supported with image inputs; "
                 "use submit_speculative_round with explicit kv_position and rope_position");
         }
-        PerfuseCudaSamplingParams greedy{0.0f, 1.0f, 0u, 0u};
+        PerfuseCudaSamplingParams greedy{0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 1.0f};
         return submit_single_fast_round(
             st, q4, mtp, any_step_pending, seq_id, anchor, position, position,
             blocks, blocks_len, drafts, greedy, mutated_gpu, mutated_seq_slot);
@@ -1163,6 +1240,7 @@ struct RoundsEngine {
 
         for (size_t s = 0; s < B; ++s) {
             const auto& in = seqs_ptr[s];
+            st.validate_sampling_params(in.sampling);
             for (size_t j = 0; j < s; ++j) {
                 if (seqs_ptr[j].seq_id == in.seq_id) {
                     throw std::runtime_error("submit_speculative_round duplicate seq_id");
@@ -1299,6 +1377,11 @@ struct RoundsEngine {
         mtp.wait_staging();
         mtp.ensure_carry_capacity(q4.pool_capacity, HC_H, st.stream);
         draft_head.ensure_capacity(q4.pool_capacity, st.stream);
+        st.penalty_state.ensure_capacity(q4.pool_capacity, st.stream);
+        const SamplingWorkspaceView p_ws = st.ensure_sampling_workspace(static_cast<int>(total_rows));
+        const size_t total_mtp_slots = static_cast<size_t>(max_mtp_drafts) * mtp_order.size();
+        const SamplingWorkspaceView q_ws = st.ensure_draft_sampling_workspace(
+            static_cast<int>(std::max<size_t>(1, total_mtp_slots)));
 
         qwen4::VerifyCapture vc;
         vc.max_k = static_cast<int>(total_rows);
@@ -1310,12 +1393,16 @@ struct RoundsEngine {
         mtp.ensure_scratchpads(st, q4, std::max<size_t>(total_drafts, B), B, B, padded_bt_elems);
 
         if (captured_q4_gen != q4.graph_gen || captured_mtp_gen != mtp.buf_gen ||
-            captured_head_gen != draft_head.buf_gen) {
+            captured_head_gen != draft_head.buf_gen ||
+            captured_penalty_gen != st.penalty_state.buf_gen ||
+            captured_sample_ws_gen != st.sample_ws_gen) {
             invalidate_graphs();
             refresh_gdn_ptrs(q4, st.stream);
             captured_q4_gen = q4.graph_gen;
             captured_mtp_gen = mtp.buf_gen;
             captured_head_gen = draft_head.buf_gen;
+            captured_penalty_gen = st.penalty_state.buf_gen;
+            captured_sample_ws_gen = st.sample_ws_gen;
         }
 
         auto& ws = batch_ws;
@@ -1361,16 +1448,21 @@ struct RoundsEngine {
 
         ws.h_row_descs.ensure(total_rows * sizeof(SpecVerifyRowDesc));
         ws.d_row_descs.ensure(total_rows * sizeof(SpecVerifyRowDesc));
+        ws.h_row_seq_slots.ensure(total_rows * sizeof(int32_t));
+        ws.d_row_seq_slots.ensure(total_rows * sizeof(int32_t));
+        ws.h_row_inline_offsets.ensure(total_rows * sizeof(uint32_t));
+        ws.d_row_inline_offsets.ensure(total_rows * sizeof(uint32_t));
+        ws.h_row_inline_counts.ensure(total_rows * sizeof(uint32_t));
+        ws.d_row_inline_counts.ensure(total_rows * sizeof(uint32_t));
         ws.h_refill_hidden_src.ensure(total_drafts * sizeof(int32_t));
         ws.d_refill_hidden_src.ensure(total_drafts * sizeof(int32_t));
 
-        const size_t total_mtp_slots = static_cast<size_t>(max_mtp_drafts) * mtp_order.size();
         if (any_mtp_stochastic && total_mtp_slots > 0) {
             ws.h_draft_params.ensure(total_mtp_slots * sizeof(GpuSamplingParams));
             ws.d_draft_params.ensure(total_mtp_slots * sizeof(GpuSamplingParams));
             auto* h_dp = ws.h_draft_params.as<GpuSamplingParams>();
             for (size_t i = 0; i < total_mtp_slots; ++i) {
-                h_dp[i] = {0ULL, 0ULL, 0.0f, 1.0f, 0U, 0U};
+                h_dp[i] = {0ULL, 0ULL, 0.0f, 1.0f, 0U, 0.0f, 0.0f, 1.0f};
             }
             for (size_t rank = 0; rank < mtp_order.size(); ++rank) {
                 const auto& info = infos[mtp_order[rank]];
@@ -1381,7 +1473,10 @@ struct RoundsEngine {
                         info.draft_rng_step_base + k,
                         info.raw_sampling.temperature,
                         info.raw_sampling.top_p,
-                        info.raw_sampling.top_k, 0U
+                        info.raw_sampling.top_k,
+                        info.raw_sampling.presence_penalty,
+                        info.raw_sampling.frequency_penalty,
+                        info.raw_sampling.repetition_penalty
                     };
                 }
             }
@@ -1422,6 +1517,9 @@ struct RoundsEngine {
         auto* h_mrank = ws.h_seq_mtp_rank.as<int32_t>();
         auto* h_eoffs = ws.h_ext_offsets.as<uint32_t>();
         auto* h_rdescs = ws.h_row_descs.as<SpecVerifyRowDesc>();
+        auto* h_rslots = ws.h_row_seq_slots.as<int32_t>();
+        auto* h_rioffs = ws.h_row_inline_offsets.as<uint32_t>();
+        auto* h_ricnts = ws.h_row_inline_counts.as<uint32_t>();
         auto* h_rhsrc = ws.h_refill_hidden_src.as<int32_t>();
 
         for (size_t s = 0; s < B; ++s) {
@@ -1462,15 +1560,24 @@ struct RoundsEngine {
                 if (info.stochastic) {
                     hv.sampling[r] = {info.rng_seed, info.rng_step_base + i,
                                       info.raw_sampling.temperature, info.raw_sampling.top_p,
-                                      info.raw_sampling.top_k, 0U};
+                                      info.raw_sampling.top_k,
+                                      info.raw_sampling.presence_penalty,
+                                      info.raw_sampling.frequency_penalty,
+                                      info.raw_sampling.repetition_penalty};
                 } else {
-                    hv.sampling[r] = {0ULL, 0ULL, 0.0f, 1.0f, 0U, 0U};
+                    hv.sampling[r] = {0ULL, 0ULL, 0.0f, 1.0f, 0U,
+                                      info.raw_sampling.presence_penalty,
+                                      info.raw_sampling.frequency_penalty,
+                                      info.raw_sampling.repetition_penalty};
                 }
                 int32_t d_slot = (i < W) ? static_cast<int32_t>(d_off + i) : -1;
                 int32_t l_slot = (i < W && info.stochastic && seq_mtp_rank[s] >= 0)
                     ? static_cast<int32_t>(static_cast<size_t>(i) * mtp_order.size() + seq_mtp_rank[s])
                     : -1;
                 h_rdescs[r] = {static_cast<int32_t>(s), d_slot, l_slot, 0};
+                h_rslots[r] = info.seq_slot;
+                h_rioffs[r] = d_off;
+                h_ricnts[r] = i;
 
                 if (i >= 1) {
                     const uint32_t k = i - 1;
@@ -1517,6 +1624,12 @@ struct RoundsEngine {
         }
         check_cuda(cudaMemcpyAsync(ws.d_row_descs.ptr, ws.h_row_descs.ptr,
                                    total_rows * sizeof(SpecVerifyRowDesc), cudaMemcpyHostToDevice, st.stream), "upload row descs");
+        check_cuda(cudaMemcpyAsync(ws.d_row_seq_slots.ptr, ws.h_row_seq_slots.ptr,
+                                   total_rows * sizeof(int32_t), cudaMemcpyHostToDevice, st.stream), "upload row seq slots");
+        check_cuda(cudaMemcpyAsync(ws.d_row_inline_offsets.ptr, ws.h_row_inline_offsets.ptr,
+                                   total_rows * sizeof(uint32_t), cudaMemcpyHostToDevice, st.stream), "upload row inline offsets");
+        check_cuda(cudaMemcpyAsync(ws.d_row_inline_counts.ptr, ws.h_row_inline_counts.ptr,
+                                   total_rows * sizeof(uint32_t), cudaMemcpyHostToDevice, st.stream), "upload row inline counts");
         check_cuda(cudaMemcpyAsync(ws.d_refill_hidden_src.ptr, ws.h_refill_hidden_src.ptr,
                                    total_drafts * sizeof(int32_t), cudaMemcpyHostToDevice, st.stream), "upload refill hsrc");
 
@@ -1619,7 +1732,22 @@ struct RoundsEngine {
                   static_cast<int>(max_blocks_per_seq), static_cast<int>(total_rows),
                   sparse, max_q_len, false, &vc);
 
-        speculative_verify_row_kernel<fp16><<<total_rows, 256, 0, st.stream>>>(
+        apply_penalties_kernel<fp16><<<dim3((V + 1023) / 1024, total_rows), 256, 0, st.stream>>>(
+            st.logits_buf.template as<fp16>(),
+            dv.sampling,
+            st.penalty_state.gen_counts.template as<uint16_t>(),
+            st.penalty_state.prompt_seen.template as<uint32_t>(),
+            ws.d_row_seq_slots.as<int32_t>(),
+            d_batch_final_drafts.as<uint32_t>(),
+            ws.d_row_inline_offsets.as<uint32_t>(),
+            ws.d_row_inline_counts.as<uint32_t>(),
+            nullptr,
+            static_cast<int>(total_rows), V, V, st.penalty_state.mask_words,
+            false, 0, 1, 0);
+        check_cuda(cudaGetLastError(), "apply_penalties_kernel(batch_verify)");
+
+        check_cuda(launch_speculative_verify<fp16>(
+            st.stream,
             st.logits_buf.template as<fp16>(),
             dv.sampling,
             ws.d_row_descs.as<SpecVerifyRowDesc>(),
@@ -1629,8 +1757,9 @@ struct RoundsEngine {
             ws.d_seq_onehot_flags.as<uint8_t>(),
             ws.d_row_tokens.as<uint32_t>(),
             ws.d_row_accepted.as<uint8_t>(),
-            static_cast<int>(total_rows), V);
-        check_cuda(cudaGetLastError(), "speculative_verify_row_kernel(batch)");
+            static_cast<int>(total_rows), V,
+            any_mtp_stochastic ? static_cast<int>(total_mtp_slots) : 0,
+            &p_ws, &q_ws), "launch_speculative_verify(batch)");
 
         const StopTokenSet stop_eos = st.effective_stop_eos(q4);
         speculative_accept_batch_kernel<<<static_cast<uint32_t>(B), 1, 0, st.stream>>>(
@@ -1643,6 +1772,15 @@ struct RoundsEngine {
             nullptr,
             stop_eos);
         check_cuda(cudaGetLastError(), "speculative_accept_batch_kernel(batch)");
+
+        penalty_commit_round_batch_kernel<<<static_cast<uint32_t>(B), 1, 0, st.stream>>>(
+            ws.d_out_tokens.as<uint32_t>(),
+            ws.d_out_counts.as<uint32_t>(),
+            dv.starts,
+            ws.d_seq_slots.as<int32_t>(),
+            st.penalty_state.gen_counts.template as<uint16_t>(),
+            V);
+        check_cuda(cudaGetLastError(), "penalty_commit_round_batch_kernel");
 
         // --- Stage 4: Exact Batched State Commit & Rollback ---
 #if CUDART_VERSION >= 12080

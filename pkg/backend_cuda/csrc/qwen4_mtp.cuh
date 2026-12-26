@@ -470,6 +470,19 @@ struct Engine {
         throw;
     }
 
+    struct DraftPenaltyArgs {
+        const uint16_t* gen_counts_pool = nullptr;
+        const uint32_t* prompt_seen_pool = nullptr;
+        const int32_t* row_seq_slots = nullptr;
+        const uint32_t* inline_tokens = nullptr;
+        const uint32_t* row_inline_offsets = nullptr;
+        const uint32_t* row_inline_counts = nullptr;
+        int mask_words = 0;
+        bool single_seq_slot = true;
+        int single_inline_count = 0;
+        int inline_stride = 1;
+    };
+
     template <typename State>
     void run_layer_forward_explicit(
         State& st,
@@ -490,7 +503,9 @@ struct Engine {
         const DraftHeadView* draft_head = nullptr,
         const fp16* direct_emb_dev = nullptr,
         const ushort2* image_grid = nullptr,
-        fp16* save_logits_dst = nullptr
+        fp16* save_logits_dst = nullptr,
+        const SamplingWorkspaceView* sample_ws = nullptr,
+        const DraftPenaltyArgs* penalty_args = nullptr
     ) {
         const int H = static_cast<int>(q4.model_cfg.hidden_size);
         const int HC = static_cast<int>(q4.cfg.hc_count);
@@ -585,20 +600,69 @@ struct Engine {
             return;
         }
 
+        // Lossless subset draft head for T > 0: project ONLY active_blocks * 128 logits,
+        // apply penalties in-place on the compact subset, and sample from the subset.
+        if (save_logits_dst && draft_head && draft_head->active_blocks > 0 && sample_count == 1) {
+            const int S = draft_head->active_blocks * 128;
+            DraftHeadState::launch_draft_head_logits(
+                st.stream, st.lm_head.quantized[0], st.lm_head.inputs,
+                st.sample_hidden_buf.template as<fp16>(), *draft_head, save_logits_dst);
+            if (penalty_args && penalty_args->gen_counts_pool && penalty_args->prompt_seen_pool) {
+                apply_penalties_kernel<fp16><<<dim3((S + 1023) / 1024, 1), 256, 0, st.stream>>>(
+                    save_logits_dst, meta.sampling,
+                    penalty_args->gen_counts_pool, penalty_args->prompt_seen_pool,
+                    penalty_args->row_seq_slots, penalty_args->inline_tokens,
+                    penalty_args->row_inline_offsets, penalty_args->row_inline_counts,
+                    draft_head->active_blocks_pool,
+                    1, S, V, penalty_args->mask_words,
+                    penalty_args->single_seq_slot, penalty_args->single_inline_count,
+                    penalty_args->inline_stride, draft_head->active_blocks);
+                check_cuda(cudaGetLastError(), "apply_penalties_kernel(mtp,subset)");
+            }
+            check_cuda(launch_sample_logits<fp16>(
+                st.stream, save_logits_dst, meta.sampling, sample_out_tokens_dev, 1, S,
+                sample_ws, draft_head->active_blocks_pool, draft_head->seq_slot_ptr,
+                draft_head->active_blocks), "launch_sample_logits(mtp,subset)");
+            return;
+        }
+
         if (save_logits_dst) {
             DeviceBuf logits_view = DeviceBuf::view(save_logits_dst, static_cast<size_t>(sample_count) * V * sizeof(fp16));
             st.project(st.lm_head, sample_count, st.sample_hidden_buf, logits_view, false, false);
-            sample_logits_kernel<<<sample_count, 256, 0, st.stream>>>(
-                save_logits_dst, meta.sampling, sample_out_tokens_dev, sample_count, V);
-            check_cuda(cudaGetLastError(), "sample_logits_kernel(mtp,save_logits)");
+            if (penalty_args && penalty_args->gen_counts_pool && penalty_args->prompt_seen_pool) {
+                apply_penalties_kernel<fp16><<<dim3((V + 1023) / 1024, sample_count), 256, 0, st.stream>>>(
+                    save_logits_dst, meta.sampling,
+                    penalty_args->gen_counts_pool, penalty_args->prompt_seen_pool,
+                    penalty_args->row_seq_slots, penalty_args->inline_tokens,
+                    penalty_args->row_inline_offsets, penalty_args->row_inline_counts,
+                    nullptr,
+                    sample_count, V, V, penalty_args->mask_words,
+                    penalty_args->single_seq_slot, penalty_args->single_inline_count,
+                    penalty_args->inline_stride, 0);
+                check_cuda(cudaGetLastError(), "apply_penalties_kernel(mtp,save_logits)");
+            }
+            check_cuda(launch_sample_logits<fp16>(
+                st.stream, save_logits_dst, meta.sampling, sample_out_tokens_dev, sample_count, V,
+                sample_ws), "launch_sample_logits(mtp,save_logits)");
             return;
         }
 
         st.project(st.lm_head, sample_count, st.sample_hidden_buf, st.logits_buf, false, false);
-
-        sample_logits_kernel<<<sample_count, 256, 0, st.stream>>>(
-            st.logits_buf.template as<fp16>(), meta.sampling, sample_out_tokens_dev, sample_count, V);
-        check_cuda(cudaGetLastError(), "sample_logits_kernel(mtp)");
+        if (penalty_args && penalty_args->gen_counts_pool && penalty_args->prompt_seen_pool) {
+            apply_penalties_kernel<fp16><<<dim3((V + 1023) / 1024, sample_count), 256, 0, st.stream>>>(
+                st.logits_buf.template as<fp16>(), meta.sampling,
+                penalty_args->gen_counts_pool, penalty_args->prompt_seen_pool,
+                penalty_args->row_seq_slots, penalty_args->inline_tokens,
+                penalty_args->row_inline_offsets, penalty_args->row_inline_counts,
+                nullptr,
+                sample_count, V, V, penalty_args->mask_words,
+                penalty_args->single_seq_slot, penalty_args->single_inline_count,
+                penalty_args->inline_stride, 0);
+            check_cuda(cudaGetLastError(), "apply_penalties_kernel(mtp)");
+        }
+        check_cuda(launch_sample_logits<fp16>(
+            st.stream, st.logits_buf.template as<fp16>(), meta.sampling, sample_out_tokens_dev,
+            sample_count, V, sample_ws), "launch_sample_logits(mtp)");
     }
 
     template <typename State>
@@ -1065,7 +1129,7 @@ struct Engine {
             StepMetadata hmeta(stage, B, B, B);
             uint32_t max_ctx_len = 0;
             for (size_t s = 0; s < B; ++s) {
-                hmeta.sampling[s] = {0ULL, 0ULL, 0.0f, 1.0f, 0U, 0U}; // greedy draft argmax
+                hmeta.sampling[s] = {0ULL, 0ULL, 0.0f, 1.0f, 0U, 0.0f, 0.0f, 1.0f}; // greedy draft argmax
                 if (k == 0) {
                     int32_t prev = initial_prev_slots_len ? initial_prev_slots_ptr[s] : -1;
                     hmeta.tokens[s] = prev < 0 ? initial_tokens_ptr[s] : static_cast<uint32_t>(~prev);

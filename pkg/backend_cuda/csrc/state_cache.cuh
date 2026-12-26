@@ -33,6 +33,7 @@ struct CheckpointLayout {
     size_t draft_mask_bytes = 0;
     size_t draft_scores_bytes = 0;
     size_t draft_active_bytes = 0;
+    size_t penalty_prompt_seen_bytes = 0;
     size_t total_bytes = 0;
     uint64_t layout_hash = 0;
 
@@ -55,11 +56,13 @@ struct CheckpointLayout {
             off += align16(draft_scores_bytes);
             off += align16(draft_active_bytes);
         }
+        if (penalty_prompt_seen_bytes) off += align16(penalty_prompt_seen_bytes);
         total_bytes = off;
         uint64_t h = splitmix64(static_cast<uint64_t>(total_bytes) ^ (static_cast<uint64_t>(num_gdn_layers) << 40));
         h ^= splitmix64(gdn_rec_bytes ^ (gdn_conv_bytes << 24));
         h ^= splitmix64(ple_conv_bytes ^ (qsa_raw_k_bytes << 16) ^ (static_cast<uint64_t>(num_full_layers) << 48));
         h ^= splitmix64(mtp_carry_bytes ^ (mtp_qsa_raw_k_bytes << 20) ^ (draft_mask_bytes << 40));
+        h ^= splitmix64(penalty_prompt_seen_bytes ^ 0x9E3779B97F4A7C15ULL);
         layout_hash = h;
     }
 };

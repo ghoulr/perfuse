@@ -191,7 +191,7 @@ void test_mixed_batch_and_zero_guard(int vocab_size) {
     }
 
     // Greedy sampling check
-    std::vector<GpuSamplingParams> h_params(NS, GpuSamplingParams{12345ULL, 0ULL, 0.0f, 1.0f, 0u, 0u});
+    std::vector<GpuSamplingParams> h_params(NS, GpuSamplingParams{12345ULL, 0ULL, 0.0f, 1.0f, 0u, 0.0f, 0.0f, 1.0f});
     d_params.upload(h_params);
     d_out.alloc(NS * sizeof(uint32_t));
     sample_logits_kernel<T><<<NS, 256>>>(d_logits.as<T>(), d_params.as<GpuSamplingParams>(), d_out.as<uint32_t>(), NS, vocab_size);
@@ -206,10 +206,10 @@ void test_mixed_batch_and_zero_guard(int vocab_size) {
     // Stochastic sampling (T > 0, top_k > num_allowed, top_p = 1.0 and top_p = 0.9) across 64 steps!
     for (uint64_t step = 0; step < 64; ++step) {
         std::vector<GpuSamplingParams> sp = {
-            {777ULL, step, 1.2f, 1.0f, 50u, 0u},      // Row 0: 2 allowed, top_k=50, top_p=1.0
-            {888ULL, step, 0.8f, 0.9f, 40u, 0u},      // Row 1: unconstrained
-            {999ULL, step, 1.0f, 0.95f, 20u, 0u},     // Row 2: all -inf row must stay finite-safe (deterministic fallback 0, no NaN)
-            {555ULL, step, 1.5f, 1.0f, 100u, 0u},     // Row 3: 1 allowed, top_k=100, top_p=1.0
+            {777ULL, step, 1.2f, 1.0f, 50u, 0.0f, 0.0f, 1.0f},      // Row 0: 2 allowed, top_k=50, top_p=1.0
+            {888ULL, step, 0.8f, 0.9f, 40u, 0.0f, 0.0f, 1.0f},      // Row 1: unconstrained
+            {999ULL, step, 1.0f, 0.95f, 20u, 0.0f, 0.0f, 1.0f},     // Row 2: all -inf row must stay finite-safe (deterministic fallback 0, no NaN)
+            {555ULL, step, 1.5f, 1.0f, 100u, 0.0f, 0.0f, 1.0f},     // Row 3: 1 allowed, top_k=100, top_p=1.0
         };
         d_params.upload(sp);
         sample_logits_kernel<T><<<NS, 256>>>(d_logits.as<T>(), d_params.as<GpuSamplingParams>(), d_out.as<uint32_t>(), NS, vocab_size);
@@ -254,7 +254,7 @@ void test_qwen4_vocab_scale() {
         d_logits.as<T>(), d_masks.as<uint32_t>(), d_offsets.as<int32_t>(), 1, V);
     check_cuda(cudaGetLastError(), "apply_logit_mask_kernel(248320)");
 
-    std::vector<GpuSamplingParams> greedy = {{1ULL, 0ULL, 0.0f, 1.0f, 0u, 0u}};
+    std::vector<GpuSamplingParams> greedy = {{1ULL, 0ULL, 0.0f, 1.0f, 0u, 0.0f, 0.0f, 1.0f}};
     d_params.upload(greedy);
     sample_logits_kernel<T><<<1, 256>>>(d_logits.as<T>(), d_params.as<GpuSamplingParams>(), d_out.as<uint32_t>(), 1, V);
     check_cuda(cudaGetLastError(), "sample_logits_kernel(248320 greedy)");
@@ -262,7 +262,7 @@ void test_qwen4_vocab_scale() {
     require(out[0] == 248058u, "248320 greedy expected 248058, got " + std::to_string(out[0]));
 
     for (uint64_t step = 0; step < 32; ++step) {
-        std::vector<GpuSamplingParams> sp = {{4242ULL, step, 1.0f, 0.95f, 32u, 0u}};
+        std::vector<GpuSamplingParams> sp = {{4242ULL, step, 1.0f, 0.95f, 32u, 0.0f, 0.0f, 1.0f}};
         d_params.upload(sp);
         sample_logits_kernel<T><<<1, 256>>>(d_logits.as<T>(), d_params.as<GpuSamplingParams>(), d_out.as<uint32_t>(), 1, V);
         auto s = d_out.download<uint32_t>(1);

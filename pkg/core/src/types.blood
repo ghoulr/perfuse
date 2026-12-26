@@ -86,10 +86,13 @@ pub struct SamplingParams {
     pub top_p: f32 = 1.0f32
     pub top_k: u32 = 0u32
     pub seed: u32 = 0u32
+    pub presence_penalty: f32 = 0.0f32
+    pub frequency_penalty: f32 = 0.0f32
+    pub repetition_penalty: f32 = 1.0f32
 }
 
 pub fn SamplingParams.greedy() -> SamplingParams {
-    SamplingParams { temperature: 0.0f32, top_p: 1.0f32, top_k: 0u32, seed: 0u32 }
+    SamplingParams {}
 }
 
 @derive(Copy, Eq, Show)

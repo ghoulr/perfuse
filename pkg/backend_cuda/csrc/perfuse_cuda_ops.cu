@@ -1941,6 +1941,115 @@ struct StepMetadata {
 #include "qwen4_mtp_rounds.cuh"
 #include "state_cache.cuh"
 
+struct PenaltyStatePool {
+    int vocab_size = 0;
+    int mask_words = 0;
+    int capacity = 0;
+    uint64_t buf_gen = 0;
+
+    DeviceBuf gen_counts;  // [capacity, vocab_size] uint16_t
+    DeviceBuf prompt_seen; // [capacity, mask_words] uint32_t
+
+    // Standalone slot pool used when qwen4 is not active (dense models).
+    std::unordered_map<uint64_t, int> standalone_seq_map;
+    std::vector<int> standalone_free_slots;
+    // Tracks whether at least one generated token has been sampled for seq_id.
+    std::unordered_map<uint64_t, bool> seq_has_sampled;
+
+    // Double-buffered staging for overlapped submit_step penalty metadata.
+    PinnedBuf h_sample_slots[2];
+    DeviceBuf d_sample_slots[2];
+    PinnedBuf h_skip_mask[2];
+    DeviceBuf d_skip_mask[2];
+
+    void finalize(int vocab, int init_cap, cudaStream_t stream) {
+        vocab_size = vocab;
+        mask_words = (vocab + 31) / 32;
+        capacity = 0;
+        standalone_seq_map.clear();
+        standalone_free_slots.clear();
+        seq_has_sampled.clear();
+        ensure_capacity(std::max(4, init_cap), stream);
+    }
+
+    void ensure_capacity(int needed, cudaStream_t stream) {
+        if (vocab_size <= 0 || needed <= capacity) return;
+        const int new_cap = std::max(needed, std::max(4, capacity * 2));
+        const size_t gc_slot = static_cast<size_t>(vocab_size) * sizeof(uint16_t);
+        const size_t ps_slot = static_cast<size_t>(mask_words) * sizeof(uint32_t);
+
+        DeviceBuf next_gc, next_ps;
+        next_gc.ensure(static_cast<size_t>(new_cap) * gc_slot);
+        next_ps.ensure(static_cast<size_t>(new_cap) * ps_slot);
+        if (capacity > 0) {
+            check_cuda(cudaMemcpyAsync(next_gc.ptr, gen_counts.ptr,
+                                       static_cast<size_t>(capacity) * gc_slot,
+                                       cudaMemcpyDeviceToDevice, stream), "grow penalty gen_counts");
+            check_cuda(cudaMemcpyAsync(next_ps.ptr, prompt_seen.ptr,
+                                       static_cast<size_t>(capacity) * ps_slot,
+                                       cudaMemcpyDeviceToDevice, stream), "grow penalty prompt_seen");
+        }
+        check_cuda(cudaMemsetAsync(next_gc.as<uint8_t>() + static_cast<size_t>(capacity) * gc_slot,
+                                   0, static_cast<size_t>(new_cap - capacity) * gc_slot, stream),
+                   "zero new penalty gen_counts");
+        check_cuda(cudaMemsetAsync(next_ps.as<uint8_t>() + static_cast<size_t>(capacity) * ps_slot,
+                                   0, static_cast<size_t>(new_cap - capacity) * ps_slot, stream),
+                   "zero new penalty prompt_seen");
+        for (int i = new_cap - 1; i >= capacity; --i) {
+            standalone_free_slots.push_back(i);
+        }
+        gen_counts = std::move(next_gc);
+        prompt_seen = std::move(next_ps);
+        capacity = new_cap;
+        ++buf_gen;
+    }
+
+    void reset_slot_gpu(int slot, cudaStream_t stream) {
+        if (slot < 0 || slot >= capacity) return;
+        const size_t gc_slot = static_cast<size_t>(vocab_size) * sizeof(uint16_t);
+        const size_t ps_slot = static_cast<size_t>(mask_words) * sizeof(uint32_t);
+        check_cuda(cudaMemsetAsync(gen_counts.as<uint8_t>() + static_cast<size_t>(slot) * gc_slot,
+                                   0, gc_slot, stream), "zero penalty gen_counts slot");
+        check_cuda(cudaMemsetAsync(prompt_seen.as<uint8_t>() + static_cast<size_t>(slot) * ps_slot,
+                                   0, ps_slot, stream), "zero penalty prompt_seen slot");
+    }
+
+    void zero_gen_counts_slot_gpu(int slot, cudaStream_t stream) {
+        if (slot < 0 || slot >= capacity) return;
+        const size_t gc_slot = static_cast<size_t>(vocab_size) * sizeof(uint16_t);
+        check_cuda(cudaMemsetAsync(gen_counts.as<uint8_t>() + static_cast<size_t>(slot) * gc_slot,
+                                   0, gc_slot, stream), "zero penalty gen_counts on restore");
+    }
+
+    int get_or_alloc_standalone_slot(uint64_t seq_id, cudaStream_t stream) {
+        auto it = standalone_seq_map.find(seq_id);
+        if (it != standalone_seq_map.end()) return it->second;
+        if (standalone_free_slots.empty()) {
+            ensure_capacity(capacity + 1, stream);
+        }
+        int slot = standalone_free_slots.back();
+        standalone_free_slots.pop_back();
+        standalone_seq_map.emplace(seq_id, slot);
+        return slot;
+    }
+
+    int find_standalone_slot(uint64_t seq_id) const {
+        auto it = standalone_seq_map.find(seq_id);
+        return it == standalone_seq_map.end() ? -1 : it->second;
+    }
+
+    void release_seq(uint64_t seq_id, bool is_qwen4) {
+        seq_has_sampled.erase(seq_id);
+        if (!is_qwen4) {
+            auto it = standalone_seq_map.find(seq_id);
+            if (it != standalone_seq_map.end()) {
+                standalone_free_slots.push_back(it->second);
+                standalone_seq_map.erase(it);
+            }
+        }
+    }
+};
+
 struct Qwen3CudaState {
     std::unique_ptr<speculative::Decoder> draft;
     std::unique_ptr<eagle::Model> eagle;
@@ -2020,6 +2129,60 @@ struct Qwen3CudaState {
     DeviceBuf sample_hidden_buf;
     DeviceBuf logits_buf;
     DeviceBuf out_tokens_dev;
+
+    // GPU-resident sampling penalty state & multi-SM Top-K sampling workspaces.
+    PenaltyStatePool penalty_state;
+    DeviceBuf sample_ws_headers;
+    DeviceBuf sample_ws_cands;
+    int sample_ws_max_rows = 0;
+    DeviceBuf draft_sample_ws_headers;
+    DeviceBuf draft_sample_ws_cands;
+    int draft_sample_ws_max_rows = 0;
+    uint64_t sample_ws_gen = 0;
+
+    static void validate_sampling_params(const PerfuseCudaSamplingParams& p) {
+        if (!std::isfinite(p.temperature) || p.temperature < 0.0f) {
+            throw std::runtime_error("invalid sampling temperature");
+        }
+        if (!std::isfinite(p.top_p) || !(p.top_p > 0.0f) || p.top_p > 1.0f) {
+            throw std::runtime_error("invalid sampling top_p");
+        }
+        if (!std::isfinite(p.presence_penalty) || p.presence_penalty < -2.0f || p.presence_penalty > 2.0f) {
+            throw std::runtime_error("invalid presence_penalty (must be in [-2, 2])");
+        }
+        if (!std::isfinite(p.frequency_penalty) || p.frequency_penalty < -2.0f || p.frequency_penalty > 2.0f) {
+            throw std::runtime_error("invalid frequency_penalty (must be in [-2, 2])");
+        }
+        if (!std::isfinite(p.repetition_penalty) || !(p.repetition_penalty > 0.0f) || p.repetition_penalty > 2.0f) {
+            throw std::runtime_error("invalid repetition_penalty (must be in (0, 2])");
+        }
+    }
+
+    SamplingWorkspaceView ensure_sampling_workspace(int rows) {
+        if (rows > sample_ws_max_rows) {
+            int cap = std::max(rows, std::max(32, sample_ws_max_rows * 2));
+            bool moved = false;
+            moved |= sample_ws_headers.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
+            moved |= sample_ws_cands.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
+            sample_ws_max_rows = cap;
+            if (moved) ++sample_ws_gen;
+        }
+        return {sample_ws_headers.as<BlockTopKHeader>(), sample_ws_cands.as<TopKCand>(),
+                sample_ws_max_rows, SAMPLING_MULTISM_MAX_GROUPS};
+    }
+
+    SamplingWorkspaceView ensure_draft_sampling_workspace(int rows) {
+        if (rows > draft_sample_ws_max_rows) {
+            int cap = std::max(rows, std::max(8, draft_sample_ws_max_rows * 2));
+            bool moved = false;
+            moved |= draft_sample_ws_headers.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
+            moved |= draft_sample_ws_cands.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
+            draft_sample_ws_max_rows = cap;
+            if (moved) ++sample_ws_gen;
+        }
+        return {draft_sample_ws_headers.as<BlockTopKHeader>(), draft_sample_ws_cands.as<TopKCand>(),
+                draft_sample_ws_max_rows, SAMPLING_MULTISM_MAX_GROUPS};
+    }
 
     DeviceBuf d_meta_packed;
     DeviceBuf d_logit_masks;
@@ -3157,6 +3320,9 @@ struct Qwen3CudaState {
             if (qwen4_mtp) {
                 qwen4_mtp->finalize(*this, *qwen4, n_blocks, blk_size);
             }
+            penalty_state.finalize(static_cast<int>(cfg.vocab_size), std::max(4, qwen4->pool_capacity), stream);
+            (void)ensure_sampling_workspace(32);
+            (void)ensure_draft_sampling_workspace(8);
             if (qwen4_mtp_rounds) {
                 qwen4_mtp_rounds->finalize(*this, *qwen4, *qwen4_mtp);
             }
@@ -3284,6 +3450,8 @@ struct Qwen3CudaState {
             if (graph_max_blocks > 48) speculative_graph(48);
             speculative_graph(graph_max_blocks);
         }
+        penalty_state.finalize(static_cast<int>(cfg.vocab_size), 4, stream);
+        (void)ensure_sampling_workspace(GRAPH_MAX_BATCH);
         init_state_pools();
         finalized = true;
     }
@@ -3427,7 +3595,17 @@ struct Qwen3CudaState {
                 }
             }
         }
-        bool is_canonical_decode = !qwen4 && !vision_len && !has_logit_mask && (token_ids_len == num_seqs)
+        bool any_penalties = false;
+        for (size_t i = 0; i < sample_token_indices_len; ++i) {
+            validate_sampling_params(sampling_ptr[i]);
+            if (sampling_ptr[i].presence_penalty != 0.0f ||
+                sampling_ptr[i].frequency_penalty != 0.0f ||
+                sampling_ptr[i].repetition_penalty != 1.0f) {
+                any_penalties = true;
+            }
+        }
+        const bool defer_sample = has_logit_mask || any_penalties;
+        bool is_canonical_decode = !qwen4 && !vision_len && !defer_sample && (token_ids_len == num_seqs)
             && (sample_token_indices_len == num_seqs)
             && (num_seqs <= static_cast<size_t>(GRAPH_MAX_BATCH))
             && (static_cast<int>(max_blocks_per_seq) <= graph_max_blocks);
@@ -3531,7 +3709,8 @@ struct Qwen3CudaState {
             uint64_t id = sample_seq_ids_ptr[i];
             uint64_t step = 0;
             if (p.temperature > 0) step = p.seed ? sample_steps[id]++ : unseeded_step++;
-            meta.sampling[i] = {p.seed ? p.seed : random_seed, step, p.temperature, p.top_p, p.top_k, 0};
+            meta.sampling[i] = {p.seed ? p.seed : random_seed, step, p.temperature, p.top_p, p.top_k,
+                                p.presence_penalty, p.frequency_penalty, p.repetition_penalty};
         }
         for (size_t i = 0; i < T; ++i) {
             int32_t prev = prev_sample_slots_len ? prev_sample_slots_ptr[i] : -1;
@@ -3547,7 +3726,7 @@ struct Qwen3CudaState {
                         max_blocks_per_seq * sizeof(int32_t));
         }
         size_t limit = eagle ? eagle::batch_limit(use_exl3) : 1;
-        bool eligible = !has_logit_mask && draft && num_seqs == NS && NS <= limit;
+        bool eligible = !defer_sample && draft && num_seqs == NS && NS <= limit;
         bool speculate = eligible && draft->active == int(NS) && is_canonical_decode && prev_sample_slots_len;
         for (size_t i = 0; eligible && i < NS; ++i) {
             eligible = sampling_ptr[i].temperature == 0 && sample_token_indices_ptr[i] == query_starts_ptr[i+1]-1;
@@ -3597,6 +3776,64 @@ struct Qwen3CudaState {
             }
         }
         bool q4_rounds_mutated = false;
+        const uint32_t bslot = next_slot & 1u;
+        const uint32_t* step_prev_tokens = slots[next_slot ^ 1].snapshot.as<uint32_t>();
+        auto prepare_step_penalties = [&]() {
+            if (qwen4) {
+                penalty_state.ensure_capacity(qwen4->pool_capacity, stream);
+            }
+            const uint8_t* skip_mask_dev = nullptr;
+            if (vision_len > 0 && vision_ptr) {
+                penalty_state.h_skip_mask[bslot].ensure(T);
+                penalty_state.d_skip_mask[bslot].ensure(T);
+                auto* hm = penalty_state.h_skip_mask[bslot].as<uint8_t>();
+                std::memset(hm, 0, T);
+                for (size_t i = 0; i < vision_len; ++i) {
+                    std::memset(hm + vision_ptr[i].batch_offset, 1, vision_ptr[i].count);
+                }
+                check_cuda(cudaMemcpyAsync(penalty_state.d_skip_mask[bslot].ptr, hm, T,
+                                           cudaMemcpyHostToDevice, stream), "upload penalty skip mask");
+                skip_mask_dev = penalty_state.d_skip_mask[bslot].as<uint8_t>();
+            }
+            StepMetadata dmeta(d_meta_packed.ptr, T, NS, num_seqs);
+            const bool have_seq_ids = (seq_ids_ptr != nullptr && seq_ids_len == num_seqs);
+            const bool fallback_sample_ids = (!have_seq_ids && sample_seq_ids_ptr != nullptr && NS == num_seqs);
+            if (have_seq_ids || fallback_sample_ids) {
+                for (size_t s = 0; s < num_seqs; ++s) {
+                    const uint64_t sid = have_seq_ids ? seq_ids_ptr[s] : sample_seq_ids_ptr[s];
+                    const int pslot = qwen4 ? qwen4->find_seq_slot(sid)
+                                            : penalty_state.get_or_alloc_standalone_slot(sid, stream);
+                    if (pslot < 0) continue;
+                    const uint32_t qs = query_starts_ptr[s];
+                    const uint32_t qe = query_starts_ptr[s + 1];
+                    const uint32_t q_len = qe - qs;
+                    if (context_lens_ptr[s] == q_len) {
+                        penalty_state.reset_slot_gpu(pslot, stream);
+                        penalty_state.seq_has_sampled[sid] = false;
+                    }
+                    if (!penalty_state.seq_has_sampled[sid] && q_len > 0) {
+                        penalty_mark_prompt_kernel<<<(q_len + 255) / 256, 256, 0, stream>>>(
+                            dmeta.tokens, qs, qe,
+                            penalty_state.prompt_seen.as<uint32_t>() + static_cast<size_t>(pslot) * penalty_state.mask_words,
+                            static_cast<int>(cfg.vocab_size), step_prev_tokens, skip_mask_dev);
+                        check_cuda(cudaGetLastError(), "penalty_mark_prompt_kernel");
+                    }
+                }
+            }
+            if (NS > 0) {
+                penalty_state.h_sample_slots[bslot].ensure(NS * sizeof(int32_t));
+                penalty_state.d_sample_slots[bslot].ensure(NS * sizeof(int32_t));
+                auto* hs = penalty_state.h_sample_slots[bslot].as<int32_t>();
+                for (size_t i = 0; i < NS; ++i) {
+                    const uint64_t sid = sample_seq_ids_ptr[i];
+                    hs[i] = qwen4 ? qwen4->find_seq_slot(sid)
+                                  : penalty_state.get_or_alloc_standalone_slot(sid, stream);
+                }
+                check_cuda(cudaMemcpyAsync(penalty_state.d_sample_slots[bslot].ptr, hs,
+                                           NS * sizeof(int32_t), cudaMemcpyHostToDevice, stream),
+                           "upload penalty sample slots");
+            }
+        };
         try {
         if (qwen4) {
             StepSlot& prev_slot = slots[next_slot ^ 1];
@@ -3605,6 +3842,7 @@ struct Qwen3CudaState {
                                      prev_slot.tokens.as<uint32_t>(), prev_slot.copied,
                                      T, query_starts_ptr, context_lens_ptr,
                                      seq_ids_ptr, num_seqs, vision_seqs, stream);
+            prepare_step_penalties();
             if (qwen4_mtp) {
                 for (size_t s = 0; s < num_seqs; ++s) {
                     uint32_t q_len = query_starts_ptr[s + 1] - query_starts_ptr[s];
@@ -3617,38 +3855,75 @@ struct Qwen3CudaState {
             }
             qwen4->forward(*this, next_slot, static_cast<int>(T), static_cast<int>(num_seqs),
                            static_cast<int>(stride), static_cast<int>(NS), max_ctx_len, max_q_len, media,
-                           has_logit_mask);
+                           defer_sample);
             if (qwen4_mtp) qwen4->mtp_target_hidden_rows = static_cast<int>(T);
         } else if (graph) {
+            prepare_step_penalties();
             check_cuda(cudaGraphLaunch(graph, stream), "launch decode graph");
         } else {
+            prepare_step_penalties();
             auto pass = prime ? Pass::Prime : Pass::Normal;
-            if (use_exl3) launch_general_forward<__half>(T, num_seqs, stride, NS, media, 1, pass, has_logit_mask);
-            else launch_general_forward<__nv_bfloat16>(T, num_seqs, stride, NS, media, 1, pass, has_logit_mask);
+            if (use_exl3) launch_general_forward<__half>(T, num_seqs, stride, NS, media, 1, pass, defer_sample);
+            else launch_general_forward<__nv_bfloat16>(T, num_seqs, stride, NS, media, 1, pass, defer_sample);
         }
 
-        if (has_logit_mask) {
+        if (defer_sample && NS > 0) {
             StepMetadata real_meta(d_meta_packed.ptr, T, NS, num_seqs);
             const int V = static_cast<int>(cfg.vocab_size);
+            const SamplingWorkspaceView sws = ensure_sampling_workspace(static_cast<int>(NS));
             if (qwen4 || use_exl3) {
-                perfuse_logit_mask::apply_logit_mask_kernel<__half><<<static_cast<int>(NS), 256, 0, stream>>>(
-                    logits_buf.as<__half>(), d_logit_masks.as<uint32_t>(),
-                    d_mask_offsets.as<int32_t>(), static_cast<int>(NS), V);
-                check_cuda(cudaGetLastError(), "apply_logit_mask_kernel(fp16)");
-                sample_logits_kernel<__half><<<static_cast<int>(NS), 256, 0, stream>>>(
-                    logits_buf.as<__half>(), real_meta.sampling, out_tokens_dev.as<uint32_t>(),
-                    static_cast<int>(NS), V);
-                check_cuda(cudaGetLastError(), "sample_logits_kernel(masked fp16)");
+                if (any_penalties) {
+                    apply_penalties_kernel<__half><<<dim3((V + 1023) / 1024, NS), 256, 0, stream>>>(
+                        logits_buf.as<__half>(), real_meta.sampling,
+                        penalty_state.gen_counts.as<uint16_t>(),
+                        penalty_state.prompt_seen.as<uint32_t>(),
+                        penalty_state.d_sample_slots[bslot].as<int32_t>(),
+                        nullptr, nullptr, nullptr, nullptr,
+                        static_cast<int>(NS), V, V, penalty_state.mask_words,
+                        false, 0, 1, 0);
+                    check_cuda(cudaGetLastError(), "apply_penalties_kernel(step fp16)");
+                }
+                if (has_logit_mask) {
+                    perfuse_logit_mask::apply_logit_mask_kernel<__half><<<static_cast<int>(NS), 256, 0, stream>>>(
+                        logits_buf.as<__half>(), d_logit_masks.as<uint32_t>(),
+                        d_mask_offsets.as<int32_t>(), static_cast<int>(NS), V);
+                    check_cuda(cudaGetLastError(), "apply_logit_mask_kernel(fp16)");
+                }
+                check_cuda(launch_sample_logits<__half>(
+                    stream, logits_buf.as<__half>(), real_meta.sampling, out_tokens_dev.as<uint32_t>(),
+                    static_cast<int>(NS), V, &sws), "launch_sample_logits(deferred fp16)");
             } else {
-                perfuse_logit_mask::apply_logit_mask_kernel<__nv_bfloat16><<<static_cast<int>(NS), 256, 0, stream>>>(
-                    logits_buf.as<__nv_bfloat16>(), d_logit_masks.as<uint32_t>(),
-                    d_mask_offsets.as<int32_t>(), static_cast<int>(NS), V);
-                check_cuda(cudaGetLastError(), "apply_logit_mask_kernel(bf16)");
-                sample_logits_kernel<__nv_bfloat16><<<static_cast<int>(NS), 256, 0, stream>>>(
-                    logits_buf.as<__nv_bfloat16>(), real_meta.sampling, out_tokens_dev.as<uint32_t>(),
-                    static_cast<int>(NS), V);
-                check_cuda(cudaGetLastError(), "sample_logits_kernel(masked bf16)");
+                if (any_penalties) {
+                    apply_penalties_kernel<__nv_bfloat16><<<dim3((V + 1023) / 1024, NS), 256, 0, stream>>>(
+                        logits_buf.as<__nv_bfloat16>(), real_meta.sampling,
+                        penalty_state.gen_counts.as<uint16_t>(),
+                        penalty_state.prompt_seen.as<uint32_t>(),
+                        penalty_state.d_sample_slots[bslot].as<int32_t>(),
+                        nullptr, nullptr, nullptr, nullptr,
+                        static_cast<int>(NS), V, V, penalty_state.mask_words,
+                        false, 0, 1, 0);
+                    check_cuda(cudaGetLastError(), "apply_penalties_kernel(step bf16)");
+                }
+                if (has_logit_mask) {
+                    perfuse_logit_mask::apply_logit_mask_kernel<__nv_bfloat16><<<static_cast<int>(NS), 256, 0, stream>>>(
+                        logits_buf.as<__nv_bfloat16>(), d_logit_masks.as<uint32_t>(),
+                        d_mask_offsets.as<int32_t>(), static_cast<int>(NS), V);
+                    check_cuda(cudaGetLastError(), "apply_logit_mask_kernel(bf16)");
+                }
+                check_cuda(launch_sample_logits<__nv_bfloat16>(
+                    stream, logits_buf.as<__nv_bfloat16>(), real_meta.sampling, out_tokens_dev.as<uint32_t>(),
+                    static_cast<int>(NS), V, &sws), "launch_sample_logits(deferred bf16)");
             }
+        }
+
+        // Commit generated tokens into GPU-resident gen_counts (counted exactly once when sampled).
+        if (NS > 0) {
+            penalty_commit_samples_kernel<<<(NS + 255) / 256, 256, 0, stream>>>(
+                out_tokens_dev.as<uint32_t>(),
+                penalty_state.d_sample_slots[bslot].as<int32_t>(),
+                penalty_state.gen_counts.as<uint16_t>(),
+                static_cast<int>(NS), static_cast<int>(cfg.vocab_size));
+            check_cuda(cudaGetLastError(), "penalty_commit_samples_kernel");
         }
 
         // The next embedding reads out_tokens_dev directly. Snapshot before its sampler overwrites it.
@@ -3657,7 +3932,6 @@ struct Qwen3CudaState {
                                        cudaMemcpyDeviceToDevice, stream), "snapshot samples");
         }
         if (qwen4_mtp_rounds) {
-            const uint32_t* step_prev_tokens = slots[next_slot ^ 1].snapshot.as<uint32_t>();
             qwen4_mtp_rounds->auto_prime_after_step(
                 *this, *qwen4, *qwen4_mtp, next_slot,
                 token_ids_ptr, T, prev_sample_slots_ptr, prev_sample_slots_len, step_prev_tokens,
@@ -3691,6 +3965,9 @@ struct Qwen3CudaState {
         }
         slot.pending = true;
         slot.count = last_count = NS;
+        for (size_t i = 0; i < NS; ++i) {
+            penalty_state.seq_has_sampled[sample_seq_ids_ptr[i]] = true;
+        }
         if (qwen4) {
             for (size_t s = 0; s < num_seqs; ++s) {
                 qwen4_committed_len[seq_ids_ptr[s]] = context_lens_ptr[s];
@@ -3726,8 +4003,9 @@ struct Qwen3CudaState {
         auto* head = qwen4_mtp_rounds && qwen4_mtp_rounds->initialized
             ? &qwen4_mtp_rounds->draft_head : nullptr;
         const size_t mask_bytes = head && head->enabled ? head->mask_words * sizeof(uint32_t) : 0;
+        const size_t pen_mask_bytes = static_cast<size_t>(penalty_state.mask_words) * sizeof(uint32_t);
         const size_t bytes = qwen4->num_gdn_layers * (rec_bytes + conv_bytes)
-                           + ple_bytes + carry_bytes + mask_bytes;
+                           + ple_bytes + carry_bytes + mask_bytes + pen_mask_bytes;
         auto& snap = qwen4->prefix_snapshot;
         if (restore) {
             if (snap.state.bytes != bytes) throw std::runtime_error("incompatible prefix snapshot layout");
@@ -3737,6 +4015,10 @@ struct Qwen3CudaState {
                 // No verification round has run for a pure prefill. Clear scores
                 // from the prior slot owner and restore only the prompt bitset.
                 head->reset_slot_gpu(slot, stream);
+            }
+            if (pen_mask_bytes) {
+                penalty_state.ensure_capacity(qwen4->pool_capacity, stream);
+                penalty_state.zero_gen_counts_slot_gpu(slot, stream);
             }
         } else {
             if (!snap.reserve(bytes)) return false;
@@ -3757,6 +4039,7 @@ struct Qwen3CudaState {
         if (ple_bytes) transfer(qwen4->ple_conv_state, ple_bytes);
         if (carry_bytes) transfer(qwen4_mtp->carry_hidden, carry_bytes);
         if (mask_bytes) transfer(head->seq_prompt_mask, mask_bytes);
+        if (pen_mask_bytes) transfer(penalty_state.prompt_seen, pen_mask_bytes);
         return true;
     }
 
@@ -3866,6 +4149,7 @@ struct Qwen3CudaState {
                 qwen4_mtp_rounds->progress[slot] = {prefix_len};
             }
             qwen4_committed_len[seq_id] = prefix_len;
+            penalty_state.seq_has_sampled[seq_id] = false;
         } catch (...) {
             if (stream) cudaStreamSynchronize(stream);
             if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot);
@@ -3952,6 +4236,9 @@ struct Qwen3CudaState {
                 lay.draft_scores_bytes = static_cast<size_t>(head.n128) * sizeof(float);
                 lay.draft_active_bytes = static_cast<size_t>(head.active_blocks) * sizeof(uint16_t);
             }
+            if (penalty_state.mask_words > 0) {
+                lay.penalty_prompt_seen_bytes = static_cast<size_t>(penalty_state.mask_words) * sizeof(uint32_t);
+            }
             lay.finalize();
         }
         ckpt_pool.init(lay, kv_pool.io_stream);
@@ -3985,6 +4272,10 @@ struct Qwen3CudaState {
 
         if (with_mtp) qwen4_mtp->ensure_carry_capacity(qwen4->pool_capacity, flat_dim, stream);
         if (head) head->ensure_capacity(qwen4->pool_capacity, stream);
+        if (lay.penalty_prompt_seen_bytes) {
+            penalty_state.ensure_capacity(qwen4->pool_capacity, stream);
+            if (restore) penalty_state.zero_gen_counts_slot_gpu(slot, stream);
+        }
 
         auto* cursor = static_cast<uint8_t*>(ckpt_gpu_buf);
         auto copy_seg = [&](DeviceBuf& pool, size_t size) {
@@ -4021,6 +4312,9 @@ struct Qwen3CudaState {
             copy_seg(head->seq_prompt_mask, lay.draft_mask_bytes);
             copy_seg(head->seq_scores, lay.draft_scores_bytes);
             copy_seg(head->seq_active_blocks, lay.draft_active_bytes);
+        }
+        if (lay.penalty_prompt_seen_bytes) {
+            copy_seg(penalty_state.prompt_seen, lay.penalty_prompt_seen_bytes);
         }
     }
 
@@ -4219,6 +4513,7 @@ struct Qwen3CudaState {
                 };
             }
             qwen4_committed_len[seq_id] = prefix_len;
+            penalty_state.seq_has_sampled[seq_id] = false;
         } catch (...) {
             if (stream) cudaStreamSynchronize(stream);
             if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot);
@@ -4973,6 +5268,7 @@ static void release_seq_impl(uint64_t handle, uint64_t seq_id, bool preserve_rng
     if (!preserve_rng) {
         state->sample_steps.erase(seq_id);
     }
+    state->penalty_state.release_seq(seq_id, state->qwen4 != nullptr);
     if (state->qwen4) {
         if (state->qwen4_mtp_rounds && state->qwen4_mtp_rounds->pending && state->stream) {
             cudaStreamSynchronize(state->stream);
@@ -5251,7 +5547,8 @@ int32_t perfuse_cuda_submit_speculative_round(
     size_t external_draft_tokens_len,
     uint32_t* out_slot
 ) {
-    static_assert(sizeof(PerfuseCudaSpecSeq) == 56, "PerfuseCudaSpecSeq ABI layout must be 56 bytes");
+    static_assert(sizeof(PerfuseCudaSamplingParams) == 28, "PerfuseCudaSamplingParams ABI layout must be 28 bytes");
+    static_assert(sizeof(PerfuseCudaSpecSeq) == 72, "PerfuseCudaSpecSeq ABI layout must be 72 bytes");
     clear_error();
     if (!handle) { set_error("invalid model handle"); return -1; }
     auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));

@@ -153,6 +153,99 @@ void mtp_subset_head_6bit_mul1_kernel(
     }
 }
 
+// Intra-block split-K EXL3 6-bit mul1 single-row projection over selected
+// 128-column blocks, writing compact FP16 subset logits [active_blocks * 128]
+// for lossless stochastic (T > 0) speculative drafting.
+template<int WK>
+__global__ __launch_bounds__(128 * WK, WK == 4 ? 2 : 4)
+void mtp_subset_head_6bit_mul1_logits_kernel(
+    const fp16* __restrict__ x,
+    const fp16* __restrict__ suh,
+    const uint32_t* __restrict__ trellis,
+    const fp16* __restrict__ svh,
+    const uint16_t* __restrict__ active_blocks_pool,
+    const int32_t* __restrict__ seq_slot_ptr,
+    fp16* __restrict__ out_logits,
+    int inputs,
+    int outputs,
+    int active_blocks
+) {
+    constexpr int WN = 4;
+    constexpr int NT = 2;
+    constexpr int STEP = 48; // 4 * rate2 (rate2 == 12)
+    constexpr int TOTAL_W = WN * WK;
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int wn = warp_id & 3;
+    const int wk = warp_id >> 2;
+    const int col = (lane & 3) * 2;
+
+    const int seq_slot = seq_slot_ptr[0];
+    const uint16_t* block_ids = active_blocks_pool + static_cast<size_t>(seq_slot) * active_blocks;
+    const int block_col128 = static_cast<int>(block_ids[blockIdx.x]);
+    const int first_col = block_col128 * 8 + wn * NT;
+    const int cols = outputs >> 4;
+    const int num_k128 = inputs >> 7;
+
+    alignas(16) __shared__ union {
+        fp16 x[HEAD_MAX_INPUTS];
+        float out[WK][128];
+    } smem;
+
+    for (int c = warp_id; c < num_k128; c += TOTAL_W) {
+        exl3::transform_to_smem(x + c * 128, suh + c * 128, smem.x + c * 128, lane);
+    }
+    __syncthreads();
+
+    const int k_tiles = inputs >> 4;
+    const int k_first = (k_tiles * wk) / WK;
+    const int k_last = (k_tiles * (wk + 1)) / WK;
+
+    float sum[NT][2][4] = {};
+    for (int k = k_first; k < k_last; ++k) {
+        const auto* p = reinterpret_cast<const uint32_t*>(smem.x + k * 16 + col);
+        uint32_t a[4] = {p[0], p[0], p[4], p[4]};
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            uint32_t b[4];
+            const auto* tile = trellis + (static_cast<size_t>(k) * cols + first_col + n) * STEP;
+            exl3::fragment<12, 2>(tile, lane, 12, 2, b);
+            mma_m16n8k16<fp16>(sum[n][0], a, b[0], b[1]);
+            mma_m16n8k16<fp16>(sum[n][1], a, b[2], b[3]);
+        }
+    }
+
+    __syncthreads();
+    if (lane < 4) {
+        float* row_out = smem.out[wk] + wn * NT * 16 + col;
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            *reinterpret_cast<float2*>(row_out + n * 16) = make_float2(sum[n][0][0], sum[n][0][1]);
+            *reinterpret_cast<float2*>(row_out + n * 16 + 8) = make_float2(sum[n][1][0], sum[n][1][1]);
+        }
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+        float v[4] = {0.f, 0.f, 0.f, 0.f};
+        #pragma unroll
+        for (int w = 0; w < WK; ++w) {
+            auto p = *reinterpret_cast<const float4*>(smem.out[w] + lane * 4);
+            v[0] += p.x; v[1] += p.y; v[2] += p.z; v[3] += p.w;
+        }
+        exl3::had128(v, lane);
+        const int out_col = block_col128 * 128 + lane * 4;
+        const auto sv = *reinterpret_cast<const exl3::Pack<fp16>*>(svh + out_col);
+        exl3::Pack<fp16> y;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            y.v[i] = fp16(v[i] * __half2float(sv.v[i]));
+        }
+        *reinterpret_cast<exl3::Pack<fp16>*>(out_logits + static_cast<size_t>(blockIdx.x) * 128 + lane * 4) = y;
+    }
+}
+
 __global__ void mtp_head_reduce_argmax_kernel(
     const float* __restrict__ vals,
     const uint32_t* __restrict__ idxs,
@@ -257,15 +350,37 @@ __global__ void mtp_head_update_select_blocks_kernel(
     const uint32_t* pmask = prompt_mask_pool + static_cast<size_t>(seq_slot) * mask_words;
     uint16_t* out_blocks = active_blocks_pool + static_cast<size_t>(seq_slot) * active_blocks;
 
+    // Compute true per-row maximum across all n128 blocks (exact for both greedy and T > 0 stochastic).
+    __shared__ float s_row_max[32];
+    __shared__ float s_warp_max[8];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    for (int r = 0; r < A; ++r) {
+        float local_max = -INFINITY;
+        for (int b = tid; b < n128; b += blockDim.x) {
+            float v = row_blk_max[static_cast<size_t>(r) * n128 + b];
+            if (v > local_max) local_max = v;
+        }
+        float wm = warp_reduce_max(local_max);
+        if (lane == 0) s_warp_max[warp] = wm;
+        __syncthreads();
+        if (warp == 0) {
+            float v = lane < 8 ? s_warp_max[lane] : -INFINITY;
+            float rm = warp_reduce_max(v);
+            if (lane == 0 && r < 32) s_row_max[r] = rm;
+        }
+        __syncthreads();
+    }
+
     __shared__ uint16_t s_ord[HEAD_MAX_BLOCKS];
     for (int b = tid; b < n128; b += blockDim.x) {
         float sc = seq_scores[b];
         for (int r = 0; r < A; ++r) {
-            // Each confirmed token identifies the block holding the row maximum.
-            float rm = row_blk_max[r * n128 + (result_buf[1 + r] >> 7)];
+            float rm = (r < 32) ? s_row_max[r] : row_blk_max[static_cast<size_t>(r) * n128 + (result_buf[1 + r] >> 7)];
             float bm = row_blk_max[static_cast<size_t>(r) * n128 + b];
             float margin = (isfinite(rm) && isfinite(bm)) ? (bm - rm) : -60.0f;
             if (margin < -60.0f) margin = -60.0f;
+            if (margin > 0.0f) margin = 0.0f;
             float p = expf(margin / HEAD_LOGIT_TAU);
             sc = sc * HEAD_EMA_DECAY + (1.0f - HEAD_EMA_DECAY) * p;
         }
@@ -411,6 +526,17 @@ struct DraftHeadState {
         }
     }
 
+    void extract_block_max(
+        const fp16* logits,
+        int rows,
+        cudaStream_t stream
+    ) const {
+        if (!enabled) return;
+        mtp_head_extract_block_max_kernel<<<dim3((n128 + 7) / 8, rows), 256, 0, stream>>>(
+            logits, blk_max_val.as<float>(), blk_max_idx.as<uint32_t>(), n128);
+        check_cuda(cudaGetLastError(), "mtp_head_extract_block_max_kernel");
+    }
+
     void launch_verify(
         const fp16* logits, const GpuSamplingParams* params, uint32_t* tokens,
         int rows, cudaStream_t stream
@@ -420,9 +546,7 @@ struct DraftHeadState {
             check_cuda(cudaGetLastError(), "sample_logits_kernel(verify)");
             return;
         }
-        mtp_head_extract_block_max_kernel<<<dim3((n128 + 7) / 8, rows), 256, 0, stream>>>(
-            logits, blk_max_val.as<float>(), blk_max_idx.as<uint32_t>(), n128);
-        check_cuda(cudaGetLastError(), "mtp_head_extract_block_max_kernel");
+        extract_block_max(logits, rows, stream);
         mtp_head_reduce_argmax_kernel<<<rows, 256, 0, stream>>>(
             blk_max_val.as<float>(), blk_max_idx.as<uint32_t>(), tokens, n128);
         check_cuda(cudaGetLastError(), "mtp_head_reduce_argmax_kernel(verify)");
@@ -461,6 +585,22 @@ struct DraftHeadState {
         mtp_head_reduce_argmax_kernel<<<1, 256, 0, stream>>>(
             view.blk_max_val, view.blk_max_idx, out_token, M);
         check_cuda(cudaGetLastError(), "mtp_head_reduce_argmax_kernel");
+    }
+
+    static void launch_draft_head_logits(
+        cudaStream_t stream,
+        const exl3::Matrix& lm_head,
+        int inputs,
+        const fp16* hidden,
+        const DraftHeadView& view,
+        fp16* out_logits
+    ) {
+        const int M = view.active_blocks;
+        mtp_subset_head_6bit_mul1_logits_kernel<4><<<M, 512, 0, stream>>>(
+            hidden, lm_head.suh.as<fp16>(), lm_head.trellis.as<uint32_t>(),
+            lm_head.svh.as<fp16>(), view.active_blocks_pool, view.seq_slot_ptr,
+            out_logits, inputs, lm_head.outputs, M);
+        check_cuda(cudaGetLastError(), "mtp_subset_head_6bit_mul1_logits_kernel");
     }
 };
 

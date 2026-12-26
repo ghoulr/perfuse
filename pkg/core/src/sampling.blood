@@ -14,7 +14,13 @@ pub fn parse_u32_flag(val: str, flag: str) -> u32 fails { EngineError } {
 }
 
 pub fn SamplingParams.is_flag(flag: str) -> bool {
-    flag == "--temperature" || flag == "--top-p" || flag == "--top-k" || flag == "--seed"
+    flag == "--temperature"
+        || flag == "--top-p"
+        || flag == "--top-k"
+        || flag == "--seed"
+        || flag == "--presence-penalty"
+        || flag == "--frequency-penalty"
+        || flag == "--repetition-penalty"
 }
 
 pub fn SamplingParams.valid_temperature(value: f64, raw: [u8]) -> bool {
@@ -32,6 +38,14 @@ pub fn SamplingParams.valid_top_p(value: f64) -> bool {
     value.to_f32() > 0.0f32 && value <= 1.0
 }
 
+pub fn SamplingParams.valid_penalty(value: f64) -> bool {
+    value >= -2.0 && value <= 2.0
+}
+
+pub fn SamplingParams.valid_repetition_penalty(value: f64) -> bool {
+    value.to_f32() > 0.0f32 && value <= 2.0
+}
+
 pub fn SamplingParams.set_flag(mut params: SamplingParams, flag: str, value: str) fails { EngineError } {
     if flag == "--top-k" {
         params.top_k = parse_u32_flag(value, flag)?
@@ -45,6 +59,12 @@ pub fn SamplingParams.set_flag(mut params: SamplingParams, flag: str, value: str
             params.temperature = v.to_f32()
         } else if flag == "--top-p" && SamplingParams.valid_top_p(v) {
             params.top_p = v.to_f32()
+        } else if flag == "--presence-penalty" && SamplingParams.valid_penalty(v) {
+            params.presence_penalty = v.to_f32()
+        } else if flag == "--frequency-penalty" && SamplingParams.valid_penalty(v) {
+            params.frequency_penalty = v.to_f32()
+        } else if flag == "--repetition-penalty" && SamplingParams.valid_repetition_penalty(v) {
+            params.repetition_penalty = v.to_f32()
         } else {
             fail EngineError.InvalidConfig { msg: "invalid $flag: $value" }
         }
