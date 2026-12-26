@@ -1157,3 +1157,90 @@ test "ChatProtocol dispatches Qwen3ChatML and Qwen4XmlTools for encoding, stream
     let .Some(mq4t) = move m_q4_think_json else { assert false; return }
     grammar.Matcher.close(move mq4t)
 }
+
+test "remap_prefix_hints_for_images aligns offsets across single and multiple expanded image spans" {
+    // Original sequence: [10, 11, 12, IMG(pos=3 -> 2x3=6), 13, 14, IMG(pos=6 -> 3x3=9), 15, 16]
+    // Expanded positions:
+    //   orig 0..3 -> exp 0..3
+    //   orig 3 (IMG0) -> exp 3..9 (6 tokens)
+    //   orig 4,5 -> exp 9,10
+    //   orig 6 (IMG1) -> exp 11..20 (9 tokens)
+    //   orig 7,8 -> exp 20,21 (total 22 tokens)
+    let orig: Vec<u32> = [10u32, 11u32, 12u32, 99u32, 13u32, 14u32, 99u32, 15u32, 16u32]
+    let imgs: Vec<core.Image> = [
+        core.Image { bytes: [1u8], rows: 2u32, cols: 3u32 },
+        core.Image { bytes: [2u8], rows: 3u32, cols: 3u32 },
+    ]
+    let hints: Vec<u64> = [2u64, 3u64, 4u64, 6u64, 7u64, 8u64]
+    let remapped = remap_prefix_hints_for_images(hints.view_of(), orig.view_of(), imgs.view_of(), 99u32)
+    assert remapped == [2u64, 3u64, 9u64, 11u64, 20u64, 21u64]
+
+    // Verify exact consistency with core.expand_images on the same inputs.
+    let exp_ids = orig.clone()
+    let exp_imgs = imgs.clone()
+    core.expand_images(mut exp_ids, mut exp_imgs, 99u32, 64u32)?
+    assert exp_ids.len() == 22u64
+    assert exp_imgs[0].start == 3u32 && exp_imgs[1].start == 11u32
+    assert exp_ids[9] == 13u32 && exp_ids[20] == 15u32 && exp_ids[21] == 16u32
+
+    // Text-only (no images) returns hints unchanged.
+    assert remap_prefix_hints_for_images(hints.view_of(), orig.view_of(), [], 99u32) == hints
+}
+
+test "process_chat_request forwards encoded prefix_hints into EngineRequest" {
+    provide { std.sys.Host } {
+        let tok = make_qwen4_api_test_tokenizer()?
+        let token_cache = tokenizer.TokenCache.new(1024u64, 256u64)
+        defer token_cache.release()
+        let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(4u64)
+        let cmd_tx = cmd_ch.sink()
+        let flights = flights_store_new()
+        defer flights_store_drop(move flights)
+
+        let cfg = LlmPreprocConfig {
+            protocol: ChatProtocol.from_kind(.Qwen4XmlTools, false),
+            image_input: .None,
+            image_dir: "",
+            model_id: "qwen4-35b-a3b",
+            max_seq_len: 4096u32,
+            max_queue: 8u64,
+            defaults: GenerationDefaults {},
+        }
+        let meta = http.RequestMeta {
+            request_id: 1u64,
+            cancelled: false,
+        }
+        let body: [u8] = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"system","content":"be concise"},{"role":"user","content":"hello"}],"max_tokens":4,"stream":true}"#
+        let (outcome, _) = process_chat_request(
+            meta,
+            body,
+            cfg,
+            tok,
+            token_cache,
+            cmd_tx,
+            flights,
+            Option<http.OffloadJob<http.Outcome>>.None,
+        )
+        assert outcome is .Some(.Pull { .. })
+        let got_hints: Vec<u64> = []
+        let got_ids: Vec<u32> = []
+        let got_ok = false
+        match cmd_ch.try_recv() {
+            .Ok(req) => {
+                got_hints = req.prefix_hints.clone()
+                got_ids = req.prompt_ids.clone()
+                got_ok = true
+                engine.EngineRequest.drop_unused(move req)
+            }
+            .Err(_) => ()
+        }
+        std.sync.Sink.release(move cmd_tx)
+        std.sync.Channel.close_drain(move cmd_ch, { move req => engine.EngineRequest.drop_unused(move req) })
+        assert got_ok
+        assert got_hints.len() == 1u64
+        let h = got_hints[0]
+        assert h > 0u64 && h < got_ids.len()
+        assert tok.decode(got_ids.view_of()[0u64..h], false)
+            .ends_with("<|im_start|>system\nbe concise<|im_end|>\n")
+    }
+}

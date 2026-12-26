@@ -701,11 +701,46 @@ priv fn read_image(url: str, dir: str, limit: core.ImageLimit) -> core.Image nee
     core.Image.from_file(std.path.join(dir, name), limit)?
 }
 
+/// Remaps pre-expansion `prefix_hints` offsets to match the expanded token sequence produced by
+/// `core.expand_images` (where each image placeholder token expands to `rows * cols` tokens).
+priv fn remap_prefix_hints_for_images(
+    hints: [u64],
+    orig_ids: [u32],
+    images: [core.Image],
+    image_token: u32,
+) -> Vec<u64> {
+    if hints.is_empty() || images.is_empty() {
+        return hints.to_vec()
+    }
+    let out: Vec<u64> = Vec.with_capacity(hints.len())
+    let img_idx = 0u64
+    let expanded_pos = 0u64
+    let h_idx = 0u64
+    for pos in 0u64..orig_ids.len() {
+        while h_idx < hints.len() && hints[h_idx] <= pos {
+            if hints[h_idx] == pos && expanded_pos > 0u64 {
+                if out.is_empty() || out[out.len() - 1u64] != expanded_pos {
+                    out.push(expanded_pos)
+                }
+            }
+            h_idx += 1u64
+        }
+        if orig_ids[pos] == image_token && img_idx < images.len() {
+            expanded_pos += images[img_idx].rows.to_u64() * images[img_idx].cols.to_u64()
+            img_idx += 1u64
+        } else {
+            expanded_pos += 1u64
+        }
+    }
+    out
+}
+
 priv fn prepare_images(
     urls: [str],
     dir: str,
     input: Option<ImageInput>,
     mut ids: Vec<u32>,
+    mut prefix_hints: Vec<u64>,
     capacity: u32,
 ) -> Vec<core.Image> needs { std.sys.Fs } fails { core.EngineError } {
     let .Some(spec) = input else {
@@ -721,7 +756,14 @@ priv fn prepare_images(
         }
         images.push(image)
     }
+    let remapped = remap_prefix_hints_for_images(
+        prefix_hints.view_of(),
+        ids.view_of(),
+        images.view_of(),
+        spec.token,
+    )
     core.expand_images(mut ids, mut images, spec.token, capacity)?
+    prefix_hints = remapped
     images
 }
 
@@ -812,6 +854,7 @@ priv fn submit_generation(
     meta: http.RequestMeta,
     move prompt_ids: Vec<u32>,
     move images: Vec<core.Image>,
+    move prefix_hints: Vec<u64>,
     max_new_tokens: u32,
     sampling: core.SamplingParams,
     stream: bool,
@@ -865,6 +908,7 @@ priv fn submit_generation(
         move ev_tx,
         move images,
         move matcher,
+        move prefix_hints,
     )
 
     let created = now_unix_secs()
@@ -1092,12 +1136,10 @@ priv fn process_chat_request(
         }
     }
     let prompt_ids = move encoded.token_ids
-    // Stable prefix boundary offsets (`encoded.prefix_hints`) are computed by the chat protocol
-    // ready for engine prefix-hint forwarding.
-    let _ = move encoded.prefix_hints
+    let prefix_hints = move encoded.prefix_hints
     let images: Vec<core.Image> = if chat_req.image_urls.is_empty() { [] } else {
         try {
-            prepare_images(chat_req.image_urls.view_of(), cfg.image_dir, cfg.image_input, mut prompt_ids, cfg.max_seq_len)?
+            prepare_images(chat_req.image_urls.view_of(), cfg.image_dir, cfg.image_input, mut prompt_ids, mut prefix_hints, cfg.max_seq_len)?
         } catch {
             e => {
                 if move matcher is .Some(m) { grammar.Matcher.close(move m) }
@@ -1113,6 +1155,7 @@ priv fn process_chat_request(
         meta,
         move prompt_ids,
         move images,
+        move prefix_hints,
         chat_req.max_tokens,
         chat_req.sampling,
         chat_req.stream,
@@ -1166,6 +1209,7 @@ priv fn process_completion_request(
     submit_generation(
         meta,
         move prompt_ids,
+        [],
         [],
         cmpl_req.max_tokens,
         cmpl_req.sampling,
