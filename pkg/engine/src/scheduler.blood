@@ -268,6 +268,58 @@ priv fn EngineCache.apply_evictions(mut cache: EngineCache, fx: kv.EvictedResour
     cache.sync_ledger_gpu_ckpts()
 }
 
+priv fn EngineCache.complete_ckpt_offload_outcome(
+    mut cache: EngineCache,
+    item: InflightCkptOffload,
+    found: bool,
+    status: core.TransferStatus,
+    model: core.LoadedModel,
+) needs { core.ModelRunner } {
+    if !found {
+        let _ = kv.finalize_checkpoint_offload(mut cache.ledger, mut cache.radix, item.node_id, item.ckpt_id, false)
+        cache.bg_ckpt_offload_dirty = false
+    } else if status == .ReadyHost {
+        let _ = kv.finalize_checkpoint_offload(mut cache.ledger, mut cache.radix, item.node_id, item.ckpt_id, true)
+        cache.bg_ckpt_offload_dirty = true
+    } else {
+        let _ = kv.finalize_checkpoint_offload(mut cache.ledger, mut cache.radix, item.node_id, item.ckpt_id, false)
+        cache.bg_ckpt_offload_dirty = false
+        if status == .Failed {
+            if cache.radix.node_checkpoint(item.node_id) is .Some(ck) && ck.ckpt_id == item.ckpt_id {
+                if cache.radix.drop_node_checkpoint(item.node_id) is .Some(cid) {
+                    cache.free_checkpoint_by_id(cid, model)
+                }
+            }
+        }
+    }
+}
+
+priv fn EngineCache.poll_ckpt_offloads(mut cache: EngineCache, model: core.LoadedModel) needs { core.ModelRunner } {
+    if cache.inflight_ckpt_offloads.is_empty() { return }
+    let pending_ckpts = std.mem.replace(mut cache.inflight_ckpt_offloads, [])
+    for item in pending_ckpts {
+        let status = core.TransferStatus.Failed
+        let found = false
+        for i in 0u64..cache.checkpoints.len() {
+            if cache.checkpoints[i].id == item.ckpt_id {
+                found = true
+                status = try {
+                    model.poll_checkpoint(cache.checkpoints[i])?
+                } catch {
+                    _ => core.TransferStatus.Failed
+                }
+                break
+            }
+        }
+        if found && status == .Pending {
+            cache.inflight_ckpt_offloads.push(item)
+        } else {
+            cache.complete_ckpt_offload_outcome(item, found, status, model)
+        }
+    }
+    cache.apply_evictions(cache.radix.drain_deferred_evictions(), model)
+}
+
 priv fn EngineCache.poll_async_transfers(mut cache: EngineCache, model: core.LoadedModel) needs { core.ModelRunner } {
     if !cache.inflight_kv_offloads.is_empty() {
         let old = std.mem.replace(mut cache.inflight_kv_offloads, Vec.new_linear<InflightKvOffload>())
@@ -297,41 +349,7 @@ priv fn EngineCache.poll_async_transfers(mut cache: EngineCache, model: core.Loa
         })
     }
 
-    if !cache.inflight_ckpt_offloads.is_empty() {
-        let pending_ckpts = std.mem.replace(mut cache.inflight_ckpt_offloads, [])
-        for item in pending_ckpts {
-            let status = core.TransferStatus.Failed
-            let found = false
-            for i in 0u64..cache.checkpoints.len() {
-                if cache.checkpoints[i].id == item.ckpt_id {
-                    found = true
-                    status = try {
-                        model.poll_checkpoint(cache.checkpoints[i])?
-                    } catch {
-                        _ => core.TransferStatus.Failed
-                    }
-                    break
-                }
-            }
-            if !found {
-                let _ = kv.finalize_checkpoint_offload(mut cache.ledger, mut cache.radix, item.node_id, item.ckpt_id, false)
-                cache.bg_ckpt_offload_dirty = false
-            } else if status == .Pending {
-                cache.inflight_ckpt_offloads.push(item)
-            } else if status == .ReadyHost {
-                let _ = kv.finalize_checkpoint_offload(mut cache.ledger, mut cache.radix, item.node_id, item.ckpt_id, true)
-                cache.bg_ckpt_offload_dirty = true
-            } else {
-                let _ = kv.finalize_checkpoint_offload(mut cache.ledger, mut cache.radix, item.node_id, item.ckpt_id, false)
-                cache.bg_ckpt_offload_dirty = false
-                if status == .Failed {
-                    if cache.radix.drop_node_checkpoint(item.node_id) is .Some(cid) {
-                        cache.free_checkpoint_by_id(cid, model)
-                    }
-                }
-            }
-        }
-    }
+    cache.poll_ckpt_offloads(model)
 
     let deferred = cache.radix.drain_deferred_evictions()
     cache.apply_evictions(deferred, model)
@@ -471,23 +489,7 @@ priv fn EngineCache.finish_synced_ckpt_offload(
             break
         }
     }
-    if !found {
-        let _ = kv.finalize_checkpoint_offload(mut cache.ledger, mut cache.radix, item.node_id, item.ckpt_id, false)
-        cache.bg_ckpt_offload_dirty = false
-    } else if status == .ReadyHost {
-        let _ = kv.finalize_checkpoint_offload(mut cache.ledger, mut cache.radix, item.node_id, item.ckpt_id, true)
-        cache.bg_ckpt_offload_dirty = true
-    } else {
-        let _ = kv.finalize_checkpoint_offload(mut cache.ledger, mut cache.radix, item.node_id, item.ckpt_id, false)
-        cache.bg_ckpt_offload_dirty = false
-        if status == .Failed {
-            if cache.radix.node_checkpoint(item.node_id) is .Some(ck) && ck.ckpt_id == item.ckpt_id {
-                if cache.radix.drop_node_checkpoint(item.node_id) is .Some(cid) {
-                    cache.free_checkpoint_by_id(cid, model)
-                }
-            }
-        }
-    }
+    cache.complete_ckpt_offload_outcome(item, found, status, model)
     cache.apply_evictions(cache.radix.drain_deferred_evictions(), model)
 }
 
@@ -1555,7 +1557,7 @@ priv fn admit_prefix_cache(
     if !cache.prefix_enabled || s.all_tokens.len() <= 1u64 {
         return 0u64
     }
-    cache.poll_async_transfers(model)
+    cache.poll_ckpt_offloads(model)
     // Preempted sequences with already-generated tokens must skip partial-cache restore when
     // hybrid checkpoint cannot match an arbitrary generated offset; pure KV reuse still works.
     let units = kv.encode_cache_units(
