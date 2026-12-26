@@ -1491,6 +1491,13 @@ priv struct StatePoolMock {
     max_gpu_ckpts: u32 = 0u32
     max_host_ckpts: u32 = 0u32
     total_query_tokens: u64 = 0u64
+    fail_collect: bool = false
+    media_ready: bool = true
+    spec_pending: bool = false
+    spec_tokens: Vec<u32> = []
+    spec_counts: Vec<u32> = []
+    spec_rounds: u32 = 0u32
+    drafts_seen: Vec<u32> = []
     seed_calls: Vec<PenaltySeedCall> = []
 }
 
@@ -1530,7 +1537,10 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
             id
         })
     }
-    fn image_ready(_h: u64, _id: u64) -> bool fails { core.EngineError } { true }
+    fn configure_qwen4_mtp_rounds(_h: u64, _config: core.MtpConfig) fails { core.EngineError } {}
+    fn image_ready(_h: u64, _id: u64) -> bool fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { s => s.media_ready })
+    }
     fn release_image(_h: u64, id: u64) {
         std.sync.Shared.with_mutex(st, { mut s => let _ = s.active_image_ids.remove(id) })
     }
@@ -1755,11 +1765,58 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
     }
 
     fn collect_step(_h: u64, slot: u32, mut out_tokens: [u32]) fails { core.EngineError } {
-        std.sync.Shared.with_mutex(st, { mut s =>
+        let should_fail = std.sync.Shared.with_mutex(st, { mut s =>
             let i = slot.to_u64()
             assert s.busy[i] && out_tokens.len() == s.slots[i].len()
             s.busy[i] = false
             for k in 0u64..out_tokens.len() { out_tokens[k] = s.slots[i][k] }
+            std.mem.replace(mut s.fail_collect, false)
+        })
+        if should_fail {
+            fail core.EngineError.Backend { msg: "simulated collect_step failure" }
+        }
+    }
+
+    fn submit_speculative_round(_h: u64, batch: core.SpecRoundBatch) -> u32 fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            assert !s.busy[0] && !s.busy[1] && !s.spec_pending
+            s.spec_tokens.clear()
+            s.spec_counts.clear()
+            for seq in batch.seqs {
+                let expected = s.seq_len.lookup(seq.seq_id) ?? 999999u32
+                assert expected == seq.kv_position
+                s.drafts_seen.push(seq.drafts)
+                let width = seq.drafts + 1u32
+                let cur = s.seq_state.lookup(seq.seq_id) ?? 0u64
+                let tok = seq.anchor
+                for k in 0u32..width {
+                    cur = state_mix(cur, tok, seq.kv_position + k)
+                    tok = (cur % 800u64 + 10u64).to_u32()
+                    s.spec_tokens.push(tok)
+                }
+                s.seq_state.insert(seq.seq_id, cur)
+                s.seq_len.insert(seq.seq_id, seq.kv_position + width)
+                s.spec_counts.push(width)
+            }
+            s.spec_pending = true
+            s.spec_rounds += 1u32
+            0u32
+        })
+    }
+
+    fn collect_speculative_round(
+        _h: u64,
+        _slot: u32,
+        mut out_tokens: [u32],
+        mut out_counts: [u32],
+        mut out_suffix_ready: [u32],
+    ) fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            assert s.spec_pending
+            s.spec_pending = false
+            for i in 0u64..s.spec_tokens.len() { out_tokens[i] = s.spec_tokens[i] }
+            for i in 0u64..s.spec_counts.len() { out_counts[i] = s.spec_counts[i] }
+            for i in 0u64..out_suffix_ready.len() { out_suffix_ready[i] = 0u32 }
         })
     }
 
@@ -2402,8 +2459,9 @@ test "regression bg-3: background checkpoint offload skips O(N) rescans when no 
         defer TestDriver.close(move d, model)
 
         // Commit 4 distinct prompts (with bg offload disabled during seeding) to fill all 4 GPU checkpoint slots,
-        // and pin all 4 with active leases so no victim is eligible!
-        let pinned = Vec.new_linear<kv.PrefixLease>()
+        // and mark all 4 as already offloading so no victim is eligible in select_checkpoint_victim!
+        let node_ids: Vec<u64> = []
+        let ckpt_ids: Vec<u64> = []
         for k in 0u32..4u32 {
             let p = make_prompt(10u32 + k * 50u32, 4u32)
             let ch = std.sync.Channel.new<TokenEvent>(16u64)
@@ -2421,9 +2479,15 @@ test "regression bg-3: background checkpoint offload skips O(N) rescans when no 
             }
             let _ = collect_events(move ch)
             let units = kv.encode_cache_units(p.view_of(), [], 0xFFFFFFFFu32)
-            pinned.push_linear(d.cache.radix.match_prefix(units.view_of(), true))
+            let l = d.cache.radix.match_prefix(units.view_of(), true)
+            node_ids.push(l.checkpoint_node)
+            if l.checkpoint_id is .Some(cid) { ckpt_ids.push(cid) }
+            d.cache.radix.release_lease(move l)
         }
         assert d.cache.ledger.gpu_checkpoints_used == 4u32
+        for nid in node_ids {
+            assert d.cache.radix.mark_checkpoint_offload_pending(nid)
+        }
 
         // Reset scan counter and mark dirty once; 5 consecutive ticks must scan ONCE and then O(1) skip!
         d.cache.bg_ckpt_scans = 0u64
@@ -2435,21 +2499,16 @@ test "regression bg-3: background checkpoint offload skips O(N) rescans when no 
         assert !d.cache.bg_ckpt_offload_dirty
         assert d.cache.inflight_ckpt_offloads.is_empty()
 
-        // Releasing one pinned lease via release_prefix_lease marks dirty again -> next tick scans & offloads!
-        let one_opt: Option<kv.PrefixLease> = try {
-            Option<kv.PrefixLease>.Some(pinned.pop_linear()?)
-        } catch {
-            NotFound => Option<kv.PrefixLease>.None
-        }
-        if move one_opt is .Some(l) {
-            cache_release_prefix_lease(mut d.cache, move l)
-        }
-        assert d.cache.bg_ckpt_offload_dirty
+        // Clearing offload_pending on one node + marking dirty makes a victim eligible -> next tick scans & offloads!
+        let _ = d.cache.radix.complete_checkpoint_offload(node_ids[0], ckpt_ids[0], false)
+        d.cache.bg_ckpt_offload_dirty = true
         let _ = d.step(model, cfg)
         assert d.cache.bg_ckpt_scans == 2u64
         assert !d.cache.inflight_ckpt_offloads.is_empty() || std.sync.Shared.with_mutex(st, { s => s.ckpt_offloads >= 1u32 })
 
-        std.Vec.drain_with(move pinned, { move l => cache_release_prefix_lease(mut d.cache, move l) })
+        for idx in 1u64..node_ids.len() {
+            let _ = d.cache.radix.complete_checkpoint_offload(node_ids[idx], ckpt_ids[idx], false)
+        }
     }
 }
 
@@ -3317,11 +3376,10 @@ test "Bug 3 fix (prefill-complete publish): concurrent B hits A's published pref
         enqueue(EngineRequest.new(shared128.clone(), 12u32, core.SamplingParams.greedy(),
             move cancel_a_s, ch_a.sink()), mut d.waiting, mut d.next_id)
 
-        // Step 1: A finishes prefill (128 tokens) and IMMEDIATELY publishes 0..128 + anchor!
+        // Step 1: A submits prefill (128 tokens) and stages 0..128 + anchor until collect_step verifies!
         let _ = d.step(model, cfg)
         assert d.running.len() == 1u64 && d.running[0].num_computed == 128u32
-        assert d.running[0].prefix_blocks.len() == 8u64 && d.running[0].owned_blocks.is_empty()
-        assert d.cache.radix.gpu_checkpoint_count() == 1u32
+        assert d.cache.pending_staged.len() == 1u64 && d.cache.radix.gpu_checkpoint_count() == 0u32
 
         // While A is STILL actively decoding, submit Seq B extending shared128 + 16 tokens!
         let p_b = shared128.clone()
@@ -3330,12 +3388,12 @@ test "Bug 3 fix (prefill-complete publish): concurrent B hits A's published pref
         enqueue(EngineRequest.new(p_b.clone(), 4u32, core.SamplingParams.greedy(),
             std.sync.Shared.new_atomic<bool>(false), ch_b.sink()), mut d.waiting, mut d.next_id)
 
-        // Step 2: B admits while A is still decoding and IMMEDIATELY hits 128 cached tokens!
-        // Because B's remaining 16 tokens finish prefill at aligned 144, B also immediately publishes its 9th block!
+        // Step 2: drain_pending_step collects Step 1 -> commits A's verified 0..128 + anchor ->
+        // B admits immediately while A is still decoding and hits 128 cached tokens!
         let _ = d.step(model, cfg)
         assert d.running.len() == 2u64
         assert d.running[1].cached_tokens == 128u64
-        assert d.running[0].prefix_blocks.len() == 8u64 && d.running[1].prefix_blocks.len() == 9u64
+        assert d.running[0].prefix_blocks.len() == 8u64 && d.running[1].prefix_blocks.len() == 8u64
         // Verify A and B physically share the exact same 8 GPU prefix blocks!
         for bi in 0u64..8u64 {
             assert d.running[0].prefix_blocks[bi] == d.running[1].prefix_blocks[bi]
@@ -3373,9 +3431,9 @@ test "Bug 3 fix (prefill-complete publish): concurrent B hits A's published pref
         enqueue(EngineRequest.new(p_a.clone(), 6u32, core.SamplingParams.greedy(),
             std.sync.Shared.new_atomic<bool>(false), ch_a.sink()), mut d.waiting, mut d.next_id)
 
-        // Step 1: A finishes prefill and publishes 0..64 (4 full blocks); partial tail stays in owned_blocks (1 block).
+        // Step 1: A submits prefill and stages 0..64 (4 full blocks) until collect_step verifies!
         let _ = d.step(model, cfg)
-        assert d.running.len() == 1u64 && d.running[0].prefix_blocks.len() == 4u64 && d.running[0].owned_blocks.len() == 1u64
+        assert d.running.len() == 1u64 && d.cache.pending_staged.len() == 1u64 && d.running[0].prefix_blocks.is_empty()
 
         // Submit B sharing 0..64 + different tail while A is still decoding!
         let p_b = make_prompt(10u32, 64u32)
@@ -3383,6 +3441,11 @@ test "Bug 3 fix (prefill-complete publish): concurrent B hits A's published pref
         let ch_b = std.sync.Channel.new<TokenEvent>(32u64)
         enqueue(EngineRequest.new(p_b, 3u32, core.SamplingParams.greedy(),
             std.sync.Shared.new_atomic<bool>(false), ch_b.sink()), mut d.waiting, mut d.next_id)
+
+        // Step 2: Step 1 collects -> commits 0..64 -> B hits 64 while A keeps its partial tail in owned_blocks!
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 2u64 && d.running[0].prefix_blocks.len() == 4u64 && d.running[0].owned_blocks.len() == 1u64
+        assert d.running[1].cached_tokens == 64u64
 
         while !d.idle() { let _ = d.step(model, cfg) }
         let (_, fa, ca) = collect_events_with_cache(move ch_a)
@@ -3594,7 +3657,7 @@ test "multi-chunk prefill grid, periodic decode anchor, and expanded Host L2 che
         let saw_decode_anchor = false
         while !d.idle() {
             let _ = d.step(model, cfg)
-            if d.running.len() == 1u64 && d.running[0].num_computed == 16u32 && d.running[0].last_anchor_len == 16u64 {
+            if d.running.len() == 1u64 && d.running[0].last_anchor_len == 16u64 {
                 saw_decode_anchor = true
             }
         }
@@ -3639,6 +3702,316 @@ test "multi-chunk prefill grid, periodic decode anchor, and expanded Host L2 che
         assert std.sync.Shared.with_mutex(st, { s => s.ckpt_loads >= 1u32 })
         assert d.cache.ledger.gpu_checkpoints_used == d.cache.radix.gpu_checkpoint_count()
         assert cache_num_free(d.cache) == 128u64
+    }
+    assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
+}
+
+// ============================================================================
+// Astra Review v1 Regression Tests (Fixes #1-#9)
+// ============================================================================
+
+test "Critical #1 regression: collect_step failure drops staged publish and never pollutes RadixStateCache" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(128u32, 16u32, 1024u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 2u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 1024u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let p512 = make_prompt(10u32, 512u32)
+        let units512 = kv.encode_cache_units(p512.view_of(), [], 0xFFFFFFFFu32)
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p512.clone(), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink(), [], .None, [512u64]), mut d.waiting, mut d.next_id)
+
+        // Step 1: submits 512-token prefill and stages anchor; RadixStateCache MUST still be empty!
+        let _ = d.step(model, cfg)
+        assert d.cache.pending_staged.len() == 1u64
+        assert d.cache.held_staged_ckpts == 1u32
+        assert d.cache.radix.peek_matched_tokens(units512.view_of(), true, true) == 0u64
+        assert d.cache.radix.peek_matched_tokens(units512.view_of(), false, true) == 0u64
+
+        // Inject collect_step failure on the in-flight ticket -> Step 2 MUST fail request, drop staged ckpt,
+        // and leave zero entries in RadixStateCache, zero leaked blocks, and zero leaked checkpoints!
+        std.sync.Shared.with_mutex(st, { mut s => s.fail_collect = true })
+        let _ = d.step(model, cfg)
+        assert d.idle()
+        assert ch1.try_recv() is .Ok(.Failed { .. })
+        std.sync.Channel.release(move ch1)
+        assert d.cache.pending_staged.is_empty()
+        assert d.cache.held_staged_ckpts == 0u32
+        assert d.cache.radix.peek_matched_tokens(units512.view_of(), true, true) == 0u64
+        assert d.cache.radix.peek_matched_tokens(units512.view_of(), false, true) == 0u64
+        assert d.cache.radix.gpu_checkpoint_count() == 0u32
+        assert d.cache.ledger.gpu_checkpoints_used == 0u32
+        assert cache_num_free(d.cache) == 128u64
+        assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
+
+        // Subsequent identical request MUST cold-prefill (cached_tokens == 0), never hitting unverified state!
+        let p520 = p512.clone()
+        for k in 0u32..8u32 { p520.push(900u32 + k) }
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p520, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (_, f2, c2) = collect_events_with_cache(move ch2)
+        assert f2 == .Some(core.FinishReason.Length) && c2 == 0u64
+    }
+    assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
+}
+
+test "Critical #2 regression: single long request offloads ancestor checkpoints to Host L2 while holding refs > 0" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        // 10-chunk prefill (164 tokens with chunk=16, bs=4 -> chunk anchors at 16,32,48,64,80,96,112,128,144,160 + Exact-End 164!)
+        // With max_gpu_anchors == 4 and Host L2 enabled, a single active request holds refs==1 on its entire prefix path;
+        // decoupling node.refs from checkpoint eviction MUST allow older ancestor checkpoints to offload to Host L2
+        // so ALL 10+ anchors AND Exact-End save cleanly while all active GPU KV pages stay intact!
+        let model = test_qwen4_model(128u32, 4u32, 256u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 1u32,
+            host_cache_tokens: DEFAULT_HOST_CACHE_TOKENS,
+            max_num_batched_tokens: 16u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let p164 = make_prompt(10u32, 164u32)
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p164.clone(), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (t1, f1, _) = collect_events_with_cache(move ch1)
+        assert f1 == .Some(core.FinishReason.Length) && t1.len() == 1u64
+
+        // Must have saved > 4 checkpoints (offloading older active ancestors to Host L2) AND kept Exact-End 164!
+        let total_ckpts = d.cache.radix.gpu_checkpoint_count() + d.cache.radix.host_checkpoint_count()
+        assert total_ckpts >= 8u32
+        assert d.cache.radix.host_checkpoint_count() >= 4u32
+        assert d.cache.ledger.gpu_checkpoints_used == d.cache.radix.gpu_checkpoint_count()
+
+        // Verify Exact-End 164 is reusable (was NOT starved after chunk 4!)
+        let p_ext = p164.clone()
+        p_ext.push(t1[0])
+        p_ext.push(777u32)
+        let ch_ext = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p_ext, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_ext.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (_, f_ext, c_ext) = collect_events_with_cache(move ch_ext)
+        assert f_ext == .Some(core.FinishReason.Length) && c_ext == 164u64
+
+        // Verify early offloaded anchor (len 32) reloads cleanly from Host L2!
+        let p_early = make_prompt(10u32, 32u32)
+        p_early.push(8888u32)
+        let ch_early = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p_early, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_early.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (_, f_early, c_early) = collect_events_with_cache(move ch_early)
+        assert f_early == .Some(core.FinishReason.Length) && c_early == 32u64
+        assert std.sync.Shared.with_mutex(st, { s => s.ckpt_offloads >= 4u32 && s.ckpt_loads >= 1u32 })
+        assert cache_num_free(d.cache) == 128u64
+    }
+    assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
+}
+
+test "Critical #3 regression (engine E2E): A(789) -> B(789+24) -> C(789+24') with ZERO hints and ZERO probes keeps C at cached_tokens == 789" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(256u32, 16u32, 2048u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 2u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 2048u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // A(789): NO hints, single-chunk unaligned prompt -> commits partial leaf 789 with NO ancestor checkpoint!
+        let base789 = make_prompt(10u32, 789u32)
+        let ch_a = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(base789.clone(), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_a.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (_, fa, ca) = collect_events_with_cache(move ch_a)
+        assert fa == .Some(core.FinishReason.Length) && ca == 0u64
+
+        // B(789 + 24): immediately follows A with ZERO prior probes -> hits 789 via CoW!
+        let p_b = base789.clone()
+        for k in 0u32..24u32 { p_b.push(2000u32 + k) }
+        let ch_b = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p_b, 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_b.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (_, fb, cb) = collect_events_with_cache(move ch_b)
+        assert fb == .Some(core.FinishReason.Length) && cb == 789u64
+
+        // C(789 + 24'): branches from 789 -> MUST STILL hit 789 (NOT 0!) and match cold output bit-for-bit!
+        let p_c = base789.clone()
+        for k in 0u32..24u32 { p_c.push(3000u32 + k) }
+        let ch_c = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p_c.clone(), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_c.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (tc, fc, cc) = collect_events_with_cache(move ch_c)
+        assert fc == .Some(core.FinishReason.Length) && cc == 789u64
+
+        let cold_cfg = EngineConfig { prefix_caching: false, max_concurrent: 1u32, max_num_batched_tokens: 2048u32 }
+        let d_cold = TestDriver.new(model, cold_cfg)?
+        let ch_ref = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p_c, 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_ref.sink()), mut d_cold.waiting, mut d_cold.next_id)
+        while !d_cold.idle() { let _ = d_cold.step(model, cold_cfg) }
+        let (t_ref, _) = collect_events(move ch_ref)
+        assert tc == t_ref
+        TestDriver.close(move d_cold, model)
+
+        assert cache_num_free(d.cache) == 256u64
+        assert d.cache.ledger.gpu_checkpoints_used == d.cache.radix.gpu_checkpoint_count()
+    }
+    assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
+}
+
+test "Important #6 regression: fixed-width speculative decode caps drafts near periodic decode anchor and never skips it" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(64u32, 16u32, 512u32, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 1u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 256u32,
+            mtp_draft_steps: 3u32,
+            dynamic_draft: false, // Fixed 3 drafts (+4 tokens/round): starting at 65 stays 1 mod 4 forever without capping!
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        d.cache.policy.decode_anchor_stride = 64u64
+
+        // Prompt len 65 (65 % 16 == 1, 65 % 4 == 1); decode 70 tokens (65 -> 135) crossing stride target 128!
+        let p65 = make_prompt(10u32, 65u32)
+        let ch1 = std.sync.Channel.new<TokenEvent>(128u64)
+        enqueue(EngineRequest.new(p65.clone(), 70u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()), mut d.waiting, mut d.next_id)
+
+        let captured_128 = false
+        while !d.idle() {
+            let _ = d.step(model, cfg)
+            if d.running.len() == 1u64 && d.running[0].last_anchor_len == 128u64 {
+                captured_128 = true
+            }
+        }
+        let (t1, f1, _) = collect_events_with_cache(move ch1)
+        assert f1 == .Some(core.FinishReason.Length) && t1.len() == 70u64
+        assert captured_128
+        // Verify speculative decoding actually ran AND capped draft width < 3 near anchor 128!
+        assert std.sync.Shared.with_mutex(st, { s =>
+            s.spec_rounds >= 10u32 && (s.drafts_seen.contains(2u32) || s.drafts_seen.contains(1u32))
+        })
+
+        // Verify a follow-up forking at len 128 (prompt 65 + first 63 generated tokens + new suffix) hits cached_tokens == 128!
+        let fork128 = p65.clone()
+        for k in 0u64..63u64 { fork128.push(t1[k]) }
+        fork128.push(9999u32)
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(fork128, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (_, f2, c2) = collect_events_with_cache(move ch2)
+        assert f2 == .Some(core.FinishReason.Length) && c2 == 128u64
+        assert cache_num_free(d.cache) == 64u64
+    }
+    assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
+}
+
+test "Important #7 regression: preempted replay leader and media_pending leader never defer waiting request" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32, media_ready: false })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(256u32, 16u32, 2048u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 2048u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Part A: Vision-stalled leader (`media_pending == true`) sharing 320 tokens with text candidate B
+        // MUST NOT defer B!
+        let shared320 = make_prompt(20u32, 320u32)
+        let p_vl = shared320.clone()
+        // Place image span at [320..324) so the 320-token text prefix matches B cleanly, while VL stalls on image_ready!
+        p_vl.push(3u32); p_vl.push(3u32); p_vl.push(3u32); p_vl.push(3u32)
+        let vl_img = core.Image { bytes: [1u8, 2u8, 3u8], rows: 2u32, cols: 2u32, start: 320u32 }
+        let p_b = shared320.clone()
+        for k in 0u32..16u32 { p_b.push(5000u32 + k) }
+
+        let ch_vl = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_b = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p_vl, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_vl.sink(), [vl_img]), mut d.waiting, mut d.next_id)
+        enqueue(EngineRequest.new(p_b, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_b.sink()), mut d.waiting, mut d.next_id)
+
+        // Step 1: VL admits into running with media_pending == true; B MUST NOT be deferred!
+        let _ = d.step(model, cfg)
+        assert d.waiting.is_empty()
+        assert d.running.len() == 2u64 && d.running[0].media_pending && d.running[1].num_computed == 336u32
+
+        // Unblock VL media and finish both cleanly.
+        std.sync.Shared.with_mutex(st, { mut s => s.media_ready = true })
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let _ = collect_events(move ch_vl)
+        let (_, fb, _) = collect_events_with_cache(move ch_b)
+        assert fb == .Some(core.FinishReason.Length)
+
+        // Part B: Preempted replay leader (`generated_count > 0`) sharing 320 tokens with fresh candidate D
+        // MUST NOT defer D!
+        let shared2 = make_prompt(7000u32, 320u32)
+        let p_replay = shared2.clone()
+        for k in 0u32..16u32 { p_replay.push(8000u32 + k) }
+        p_replay.push(9001u32) // 1 already-generated token from before preemption
+        let p_d = shared2.clone()
+        for k in 0u32..16u32 { p_d.push(8500u32 + k) }
+
+        let ch_r = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_d = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p_replay, 3u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_r.sink()), mut d.waiting, mut d.next_id)
+        d.waiting[0].prompt_len = 336u64
+        d.waiting[0].generated_count = 1u32
+        enqueue(EngineRequest.new(p_d, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_d.sink()), mut d.waiting, mut d.next_id)
+
+        // Step 1: replay leader admits with generated_count == 1; fresh candidate D MUST NOT be deferred!
+        let _ = d.step(model, cfg)
+        assert d.waiting.is_empty() && d.running.len() == 2u64
+
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (_, fr, _) = collect_events_with_cache(move ch_r)
+        let (_, fd, _) = collect_events_with_cache(move ch_d)
+        assert fr == .Some(core.FinishReason.Length) && fd == .Some(core.FinishReason.Length)
+        assert cache_num_free(d.cache) == 256u64
+        assert d.cache.ledger.gpu_checkpoints_used == d.cache.radix.gpu_checkpoint_count()
     }
     assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
 }
