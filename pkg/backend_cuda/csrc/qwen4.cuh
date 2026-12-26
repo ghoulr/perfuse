@@ -3283,6 +3283,42 @@ struct Engine {
             : 0;
     }
 
+    static int next_pool_capacity(int cur, int needed) {
+        if (needed <= cur) return cur;
+        const int stepped = (cur == 0) ? 1
+            : (cur < 4 ? cur * 2
+                       : (cur >= INT_MAX - 2 ? INT_MAX : cur + 2));
+        return std::max(needed, stepped);
+    }
+
+    size_t qsa_raw_k_slot_bytes() const {
+        return qsa_active
+            ? static_cast<size_t>(qsa_hist_len) * cfg.indexer_head_dim * sizeof(fp16)
+            : 0;
+    }
+
+    size_t recurrent_slot_bytes() const {
+        return static_cast<size_t>(num_gdn_layers) * (gdn_conv_slot_bytes() + gdn_rec_slot_bytes())
+             + ple_conv_slot_bytes()
+             + static_cast<size_t>(num_full_layers) * qsa_raw_k_slot_bytes();
+    }
+
+    size_t grow_transient_bytes(int target_cap) const {
+        if (target_cap <= 0) return 0;
+        const size_t cap = static_cast<size_t>(target_cap);
+        size_t peak = 0;
+        if (num_gdn_layers > 0) {
+            peak = std::max(peak, cap * (gdn_conv_slot_bytes() + gdn_rec_slot_bytes()));
+        }
+        if (has_ple) {
+            peak = std::max(peak, cap * ple_conv_slot_bytes());
+        }
+        if (qsa_active && num_full_layers > 0) {
+            peak = std::max(peak, cap * qsa_raw_k_slot_bytes());
+        }
+        return peak;
+    }
+
     // Dedicated async stream for PLE host gather + H2D upload overlapping layer 0.
     cudaStream_t ple_stream = nullptr;
     cudaEvent_t ple_ready[2] = {nullptr, nullptr};
@@ -3748,7 +3784,7 @@ struct Engine {
         if (needed <= pool_capacity) return;
         invalidate_decode();
         if (ple_stream) check_cuda(cudaStreamSynchronize(ple_stream), "sync ple before pool grow");
-        int new_cap = std::max(needed, std::max(1, pool_capacity * 2));
+        int new_cap = next_pool_capacity(pool_capacity, needed);
         const size_t conv_slot_bytes = gdn_conv_slot_bytes();
         const size_t rec_slot_bytes = gdn_rec_slot_bytes();
 
@@ -3786,7 +3822,7 @@ struct Engine {
             ple_hist_pool.resize(new_cap, std::vector<int64_t>(cfg.ngram_size - 1, static_cast<int64_t>(cfg.ple_eos_token_id)));
         }
         if (qsa_active) {
-            const size_t qsa_slot_bytes = static_cast<size_t>(qsa_hist_len) * cfg.indexer_head_dim * sizeof(fp16);
+            const size_t qsa_slot_bytes = qsa_raw_k_slot_bytes();
             for (int i = 0; i < num_full_layers; ++i) {
                 DeviceBuf nq;
                 nq.ensure(static_cast<size_t>(new_cap) * qsa_slot_bytes);
@@ -3804,6 +3840,29 @@ struct Engine {
             free_slots.push_back(i);
         }
         pool_capacity = new_cap;
+    }
+
+    // Frees all recurrent pool device buffers before any reallocation to avoid a peak VRAM spike.
+    // Caller must verify seq_map.empty() and synchronize compute stream + ple_stream.
+    void reset_recurrent_pool_if_idle() {
+        invalidate_decode();
+        for (auto& buf : gdn_conv_states) buf.reset();
+        for (auto& buf : gdn_rec_states) buf.reset();
+        ple_conv_state.reset();
+        for (auto& buf : qsa_raw_k_hist) buf.reset();
+        ple_hist_pool.clear();
+        free_slots.clear();
+        pool_capacity = 0;
+    }
+
+    void trim_recurrent_pool_if_idle(int keep_slots, cudaStream_t stream) {
+        if (!seq_map.empty() || pool_capacity <= keep_slots) return;
+        check_cuda(cudaStreamSynchronize(stream), "sync stream before recurrent pool trim");
+        if (ple_stream) check_cuda(cudaStreamSynchronize(ple_stream), "sync ple stream before recurrent pool trim");
+        reset_recurrent_pool_if_idle();
+        if (keep_slots > 0) {
+            grow_recurrent_pool(keep_slots, stream);
+        }
     }
 
     SeqRecurrentSlot& get_or_alloc_seq(uint64_t seq_id, cudaStream_t stream) {

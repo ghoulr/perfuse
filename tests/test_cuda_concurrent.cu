@@ -142,6 +142,7 @@ struct SyntheticSpec {
     uint32_t num_kv_blocks = 256;
     uint32_t block_size = 16;
     bool with_indexer = true;
+    bool with_mtp = false;
     bool int8_prefill = false;
     int64_t dense_exl3_words = 32; // 32=2bit, 48=3bit, 64=4bit, 80=5bit
     int64_t expert_exl3_words = 32;
@@ -232,6 +233,9 @@ struct SyntheticQwen4 {
             handle, &qcfg,
             tmp_dir.empty() ? nullptr : reinterpret_cast<const uint8_t*>(tmp_dir.data()),
             tmp_dir.size()), "perfuse_cuda_configure_qwen4");
+        if (sp.with_mtp) {
+            require_api(perfuse_cuda_configure_qwen4_mtp_rounds(handle), "perfuse_cuda_configure_qwen4_mtp_rounds");
+        }
 
         std::mt19937 rng(sp.seed);
         std::normal_distribution<float> norm(0.0f, 0.12f);
@@ -370,6 +374,32 @@ struct SyntheticQwen4 {
                 load_f16(p + "linear_attn.norm.weight", {DV}, 0.1f, 1.0f);
                 load_moe(p);
             }
+        }
+
+        if (sp.with_mtp) {
+            load_f16("mtp.pre_fc_norm_hidden.weight", {HC_H}, 0.1f);
+            load_f16("mtp.pre_fc_norm_embedding.weight", {H}, 0.1f);
+            load_exl3("mtp.fc_hidden", H, H, sp.dense_exl3_words);
+            load_exl3("mtp.fc_embedding", H, H, sp.dense_exl3_words);
+            std::string mp = "mtp.layers.0.";
+            load_hc(mp + "attn_hyper_connection", true);
+            load_hc(mp + "mlp_hyper_connection", true);
+            load_f16(mp + "self_attn.q_norm.weight", {D}, 0.1f);
+            load_f16(mp + "self_attn.k_norm.weight", {D}, 0.1f);
+            load_exl3(mp + "self_attn.q_proj", H, NH * 2 * D, sp.dense_exl3_words);
+            load_exl3(mp + "self_attn.k_proj", H, NKV * D, sp.dense_exl3_words);
+            load_exl3(mp + "self_attn.v_proj", H, NKV * D, sp.dense_exl3_words);
+            load_exl3(mp + "self_attn.o_proj", NH * D, H, sp.dense_exl3_words);
+            if (sp.with_indexer) {
+                std::string ip = mp + "self_attn.indexer.";
+                const int64_t idx_dk = qcfg.indexer_head_dim;
+                const int64_t idx_out = static_cast<int64_t>(qcfg.indexer_n_heads + qcfg.indexer_kv_heads) * idx_dk;
+                load_exl3(ip + "index_qk_proj", H, idx_out, sp.dense_exl3_words);
+                load_f16(ip + "q_layernorm.weight", {idx_dk}, 0.1f);
+                load_f16(ip + "k_layernorm.weight", {idx_dk}, 0.1f);
+            }
+            load_moe(mp);
+            load_hc("mtp.hyper_connection_mixer", false);
         }
 
         require_api(perfuse_cuda_finalize(handle, num_kv_blocks, block_size), "perfuse_cuda_finalize");
@@ -1358,19 +1388,317 @@ void benchmark_decode_graphs() {
     }
 }
 
+// ============================================================================
+// Test 4: Smooth Pool Stepping, VRAM Telemetry, & Idle Working-Pool Shrink
+// ============================================================================
+
+void test_working_pool_smooth_growth_and_idle_trim() {
+    // 6 GDN + 2 FullAttn layers with linear_nv=8 (~3 MiB/slot) + PLE + active QSA + MTP rounds
+    // so shrinking 16 -> 2 slots frees > 40 MiB of real device VRAM while exercising every pool plane.
+    SyntheticSpec sp;
+    sp.num_layers = 8;
+    sp.full_mask = (1ULL << 3) | (1ULL << 7);
+    sp.hidden_size = 256;
+    sp.hc_count = 4;
+    sp.hc_lowrank = 64;
+    sp.num_heads = 8;
+    sp.num_kv_heads = 1;
+    sp.head_dim = 256;
+    sp.max_seq_len = 512;
+    sp.linear_nk = 4;
+    sp.linear_nv = 8;
+    sp.num_experts = 4;
+    sp.topk = 2;
+    sp.moe_inter = 128;
+    sp.shared_inter = 128;
+    sp.rotary_dim = 64;
+    sp.indexer_budget = 64; // qsa_sparse_threshold = 67 < max_seq_len=512 => qsa_active == true!
+    sp.indexer_cr = 4;
+    sp.ple_layer_idx = 1;
+    sp.ple_embed_dim = 64;
+    sp.num_kv_blocks = 128;
+    sp.block_size = 16;
+    sp.with_indexer = true;
+    sp.with_mtp = true;
+    sp.seed = 90909u;
+
+    SyntheticQwen4 model;
+    model.build(sp);
+    require_api(perfuse_cuda_state_pool_configure(model.handle, 0, 2, 0), "configure state pool for trim test");
+
+    // Verify invalid-handle error propagation on both working_pool_info and trim_working_pool.
+    {
+        PerfuseCudaWorkingPoolInfo bad_info{};
+        require(perfuse_cuda_working_pool_info(0, &bad_info) == -1 && bad_info.telemetry_state == 2,
+                "invalid handle working_pool_info must return -1 and set telemetry_state=2");
+        uint64_t dummy_freed = 99;
+        require(perfuse_cuda_trim_working_pool(0, 1, &dummy_freed) == -1 && dummy_freed == 0,
+                "invalid handle trim_working_pool must return -1 and zero out_freed_bytes");
+    }
+
+    // Compute exact expected per-slot footprint including active QSA raw_k_hist + MTP QSA raw_k_hist.
+    const size_t num_gdn = 6, num_full = 2;
+    const size_t fdim_qkv = 2 * sp.linear_nk * 128 + sp.linear_nv * 128;
+    const size_t gdn_conv_slot = fdim_qkv * (4 - 1) * sizeof(uint16_t);
+    const size_t gdn_rec_slot = static_cast<size_t>(sp.linear_nv) * 128 * 128 * sizeof(float);
+    const size_t ple_conv_state_len = static_cast<size_t>((4 - 1) * 3); // (ple_conv_kernel_size - 1) * ngram_size
+    const size_t ple_conv_slot = static_cast<size_t>(sp.hc_count) * sp.hidden_size * ple_conv_state_len * sizeof(uint16_t);
+    const size_t qsa_hist_len = 64; // next_pow2(QSA_MAX_ROLLBACK=31 + cr=4)
+    const size_t qsa_slot = qsa_hist_len * 128 * sizeof(uint16_t);
+    const size_t mtp_carry_slot = static_cast<size_t>(sp.hc_count) * sp.hidden_size * sizeof(uint16_t) + qsa_slot;
+    const size_t penalty_slot = (sp.vocab_size + (sp.vocab_size + 31) / 32) * sizeof(uint32_t);
+    const uint64_t expected_slot_bytes = static_cast<uint64_t>(
+        num_gdn * (gdn_conv_slot + gdn_rec_slot) + ple_conv_slot + num_full * qsa_slot + mtp_carry_slot + penalty_slot);
+
+    PerfuseCudaWorkingPoolInfo info{};
+    require_api(perfuse_cuda_working_pool_info(model.handle, &info), "working_pool_info initial");
+    require(info.active_slots == 0 && info.pool_capacity == 1, "initial pool capacity must be 1");
+    require(info.max_graph_batch == 16 && info.telemetry_state == 1, "valid max_graph_batch and telemetry_state");
+    require(info.slot_bytes == expected_slot_bytes,
+            "slot_bytes mismatch (QSA raw_k_hist must be active): got " + std::to_string(info.slot_bytes) +
+            ", expected " + std::to_string(expected_slot_bytes));
+    require(info.grow_overhead_bytes >= 16ULL * (gdn_conv_slot + gdn_rec_slot) + (64ULL << 20),
+            "grow_overhead_bytes must conservatively upper-bound peak transient up to MAX_DECODE_GRAPH_BATCH");
+    require(info.free_vram_bytes > 0 && info.total_vram_bytes >= info.free_vram_bytes, "valid VRAM telemetry");
+
+    auto make_stochastic = [](uint32_t seed) {
+        PerfuseCudaSamplingParams p = greedy_sampling();
+        p.temperature = 0.8f;
+        p.top_p = 0.95f;
+        p.top_k = 32;
+        p.seed = seed;
+        return p;
+    };
+
+    auto run_spec_batch = [&](BlockAllocator& al, std::vector<SeqState*> sptrs,
+                              const std::vector<uint32_t>& anchors,
+                              const std::vector<PerfuseCudaSamplingParams>& samps,
+                              uint32_t drafts,
+                              std::vector<uint32_t>& out_tokens,
+                              std::vector<uint32_t>& out_counts) {
+        const size_t B = sptrs.size();
+        std::vector<PerfuseCudaSpecSeq> specs(B);
+        std::vector<int32_t> bt;
+        for (size_t i = 0; i < B; ++i) {
+            SeqState& s = *sptrs[i];
+            for (uint32_t pos = s.ctx_len; pos <= s.ctx_len + drafts; ++pos) {
+                (void)al.ensure_slot(s, pos);
+            }
+            specs[i] = {};
+            specs[i].seq_id = s.id;
+            specs[i].anchor = anchors[i];
+            specs[i].kv_position = s.ctx_len;
+            specs[i].rope_position = s.ctx_len;
+            specs[i].drafts = drafts;
+            specs[i].proposer_kind = PERFUSE_CUDA_SPEC_PROPOSER_AUTO;
+            specs[i].block_offset = static_cast<uint32_t>(bt.size());
+            specs[i].block_count = static_cast<uint32_t>(s.blocks.size());
+            specs[i].sampling = samps[i];
+            bt.insert(bt.end(), s.blocks.begin(), s.blocks.end());
+        }
+        uint32_t slot = 0;
+        require_api(perfuse_cuda_submit_speculative_round(
+            model.handle, specs.data(), B, bt.data(), bt.size(), nullptr, 0, &slot),
+            "submit_speculative_round");
+        out_tokens.assign(B * (drafts + 1), 0);
+        out_counts.assign(B, 0);
+        std::vector<uint32_t> out_sr(B, 0);
+        require_api(perfuse_cuda_collect_speculative_round(
+            model.handle, slot, out_tokens.data(), out_tokens.size(),
+            out_counts.data(), out_counts.size(), out_sr.data(), out_sr.size()),
+            "collect_speculative_round");
+        for (size_t i = 0; i < B; ++i) {
+            require(out_counts[i] >= 1 && out_counts[i] <= drafts + 1, "spec round count out of range");
+            sptrs[i]->ctx_len += out_counts[i];
+        }
+    };
+
+    // 1. Grow smoothly through 1 -> 2 -> 4 -> 6 -> 8 -> 10 -> 12 -> 14 -> 16.
+    const uint32_t expected_caps[16] = {1, 2, 4, 4, 6, 6, 8, 8, 10, 10, 12, 12, 14, 14, 16, 16};
+    BlockAllocator alloc{0, sp.num_kv_blocks, sp.block_size};
+    std::vector<SeqState> seqs(16);
+    std::vector<std::vector<uint32_t>> prompts(16, std::vector<uint32_t>(16));
+    std::vector<uint32_t> ref_first_tokens(16, 0);
+    for (int i = 0; i < 16; ++i) {
+        seqs[i].id = 7000u + static_cast<uint64_t>(i);
+        for (int k = 0; k < 16; ++k) prompts[i][k] = static_cast<uint32_t>((i * 11 + k * 7 + 5) % sp.vocab_size);
+        std::vector<SeqState*> v = {&seqs[i]};
+        auto r = run_batch_step(model, alloc, v, {prompts[i]}, {greedy_sampling()}, false, -1);
+        ref_first_tokens[i] = r.tokens[0];
+
+        require_api(perfuse_cuda_working_pool_info(model.handle, &info), "working_pool_info step");
+        require(info.active_slots == static_cast<uint32_t>(i + 1), "active_slots mismatch during growth");
+        require(info.pool_capacity == expected_caps[i],
+                "smooth stepping mismatch at seq " + std::to_string(i + 1) +
+                ": got " + std::to_string(info.pool_capacity) +
+                ", expected " + std::to_string(expected_caps[i]));
+    }
+
+    // Save a pre-trim checkpoint on seqs[0] (at pool_capacity == 16, block-aligned len == 16)
+    // BEFORE trimming so we verify checkpoint restore survives trim(16 -> 2)!
+    uint64_t ckpt_pre_trim = 0;
+    const int32_t s0_prefix_blk = seqs[0].blocks[0];
+    require_api(perfuse_cuda_checkpoint_save(model.handle, seqs[0].id, seqs[0].ctx_len, nullptr, 0, &ckpt_pre_trim),
+                "pre-trim checkpoint_save");
+
+    // Capture untrimmed B=4 decode reference (primes B=4 decode CUDA graph) AND untrimmed MTP
+    // references: batched B=2 (greedy + stochastic, primes batch_graphs), solo greedy, solo stochastic!
+    std::vector<SeqState*> v4 = {&seqs[0], &seqs[1], &seqs[2], &seqs[3]};
+    auto ref_b4_dec = run_batch_step(
+        model, alloc, v4,
+        {{ref_first_tokens[0]}, {ref_first_tokens[1]}, {ref_first_tokens[2]}, {ref_first_tokens[3]}},
+        {greedy_sampling(), greedy_sampling(), greedy_sampling(), greedy_sampling()},
+        false, -1);
+
+    std::vector<uint32_t> ref_b2_toks, ref_b2_cnts;
+    run_spec_batch(alloc, {&seqs[0], &seqs[1]},
+                   {ref_b4_dec.tokens[0], ref_b4_dec.tokens[1]},
+                   {greedy_sampling(), make_stochastic(777u)}, 2u, ref_b2_toks, ref_b2_cnts);
+
+    std::vector<uint32_t> ref_solo_g_toks, ref_solo_g_cnts;
+    run_spec_batch(alloc, {&seqs[2]}, {ref_b4_dec.tokens[2]}, {greedy_sampling()}, 2u, ref_solo_g_toks, ref_solo_g_cnts);
+
+    std::vector<uint32_t> ref_solo_s_toks, ref_solo_s_cnts;
+    run_spec_batch(alloc, {&seqs[3]}, {ref_b4_dec.tokens[3]}, {make_stochastic(888u)}, 2u, ref_solo_s_toks, ref_solo_s_cnts);
+
+    // 2. Verify trim refuses to shrink while sequences are active (returns rc=0, freed=0).
+    uint64_t active_freed = 123;
+    require_api(perfuse_cuda_trim_working_pool(model.handle, 2, &active_freed), "trim while active");
+    require(active_freed == 0ULL, "trim must free 0 bytes while active_slots > 0");
+
+    // 3. Release all 16 sequences, capture VRAM, trim to keep_slots=2, verify real VRAM reclaimed.
+    for (int i = 0; i < 16; ++i) {
+        perfuse_cuda_release_seq(model.handle, seqs[i].id);
+    }
+    PerfuseCudaWorkingPoolInfo before_trim{};
+    require_api(perfuse_cuda_working_pool_info(model.handle, &before_trim), "working_pool_info before trim");
+    require(before_trim.active_slots == 0 && before_trim.pool_capacity == 16, "idle pool_capacity must be 16");
+
+    uint64_t freed_16_to_2 = 0;
+    require_api(perfuse_cuda_trim_working_pool(model.handle, 2, &freed_16_to_2), "trim 16 -> 2");
+    require(freed_16_to_2 > 0ULL, "trim 16 -> 2 must free > 0 bytes");
+
+    PerfuseCudaWorkingPoolInfo after_trim2{};
+    require_api(perfuse_cuda_working_pool_info(model.handle, &after_trim2), "working_pool_info after trim 2");
+    require(after_trim2.active_slots == 0 && after_trim2.pool_capacity == 2, "pool_capacity must be 2 after trim");
+    require(after_trim2.free_vram_bytes > before_trim.free_vram_bytes,
+            "real GPU free VRAM must increase after trimming 16 -> 2");
+
+    // Verify restoring the PRE-TRIM checkpoint (saved while pool_capacity==16!) into seq 8001 +
+    // fresh seq 8002 reproduces exact untrimmed decode AND batched B=2 (greedy + stochastic) MTP outputs!
+    SeqState s_rest{8001u, 16, {s0_prefix_blk}};
+    require_api(perfuse_cuda_checkpoint_restore(model.handle, ckpt_pre_trim, s_rest.id, 16, nullptr, 0),
+                "post-trim restore of pre-trim checkpoint");
+    SeqState s_post1{8002u, 0, {}};
+    std::vector<SeqState*> v_p1 = {&s_post1};
+    auto r_p1 = run_batch_step(model, alloc, v_p1, {prompts[1]}, {greedy_sampling()}, false, -1);
+    require(r_p1.tokens[0] == ref_first_tokens[1], "post-trim prefill token mismatch for seq 1");
+
+    std::vector<SeqState*> v_pair = {&s_rest, &s_post1};
+    auto r_dec_pair = run_batch_step(
+        model, alloc, v_pair, {{ref_first_tokens[0]}, {ref_first_tokens[1]}},
+        {greedy_sampling(), greedy_sampling()}, false, -1);
+    require(r_dec_pair.tokens[0] == ref_b4_dec.tokens[0],
+            "post-trim restored pre-trim checkpoint decode mismatch vs untrimmed reference");
+    require(r_dec_pair.tokens[1] == ref_b4_dec.tokens[1],
+            "post-trim seq 1 decode mismatch vs untrimmed reference");
+
+    std::vector<uint32_t> post_b2_toks, post_b2_cnts;
+    run_spec_batch(alloc, {&s_rest, &s_post1},
+                   {r_dec_pair.tokens[0], r_dec_pair.tokens[1]},
+                   {greedy_sampling(), make_stochastic(777u)}, 2u, post_b2_toks, post_b2_cnts);
+    require(post_b2_cnts == ref_b2_cnts, "post-trim B=2 MTP counts mismatch vs untrimmed reference");
+    for (size_t s = 0; s < 2; ++s) {
+        for (uint32_t k = 0; k < ref_b2_cnts[s]; ++k) {
+            require(post_b2_toks[s * 3 + k] == ref_b2_toks[s * 3 + k],
+                    "post-trim B=2 MTP token mismatch vs untrimmed reference");
+        }
+    }
+    perfuse_cuda_checkpoint_free(model.handle, ckpt_pre_trim);
+    perfuse_cuda_release_seq(model.handle, s_rest.id);
+    perfuse_cuda_release_seq(model.handle, s_post1.id);
+
+    // 4. Trim down to keep_slots=1, verify pool_capacity == 1, then re-grow to B=4 and verify
+    // bit-exact decode across ALL 4 sequences AND bit-exact solo stochastic MTP recapture!
+    uint64_t freed_2_to_1 = 0;
+    require_api(perfuse_cuda_trim_working_pool(model.handle, 1, &freed_2_to_1), "trim 2 -> 1");
+    require(freed_2_to_1 > 0ULL, "trim 2 -> 1 must free > 0 bytes");
+    PerfuseCudaWorkingPoolInfo after_trim1{};
+    require_api(perfuse_cuda_working_pool_info(model.handle, &after_trim1), "working_pool_info after trim 1");
+    require(after_trim1.pool_capacity == 1, "pool_capacity must be 1 after trim(1)");
+
+    std::vector<SeqState> regrow(4);
+    std::vector<SeqState*> rptrs(4);
+    std::vector<std::vector<uint32_t>> rtoks(4);
+    for (int i = 0; i < 4; ++i) {
+        regrow[i].id = 9000u + static_cast<uint64_t>(i);
+        rptrs[i] = &regrow[i];
+        rtoks[i] = prompts[i];
+    }
+    auto r_regrow = run_batch_step(
+        model, alloc, rptrs, rtoks,
+        {greedy_sampling(), greedy_sampling(), greedy_sampling(), greedy_sampling()}, false, -1);
+    for (int i = 0; i < 4; ++i) {
+        require(r_regrow.tokens[i] == ref_first_tokens[i], "regrow B=4 prefill token mismatch");
+    }
+    std::vector<std::vector<uint32_t>> dec_toks(4);
+    for (int i = 0; i < 4; ++i) dec_toks[i] = {r_regrow.tokens[i]};
+    auto r_dec_b4 = run_batch_step(
+        model, alloc, rptrs, dec_toks,
+        {greedy_sampling(), greedy_sampling(), greedy_sampling(), greedy_sampling()}, false, -1);
+    require(r_dec_b4.tokens == ref_b4_dec.tokens, "regrow B=4 decode tokens must match untrimmed reference bit-exactly");
+
+    std::vector<uint32_t> post_solo_g_toks, post_solo_g_cnts;
+    run_spec_batch(alloc, {&regrow[2]}, {r_dec_b4.tokens[2]}, {greedy_sampling()}, 2u, post_solo_g_toks, post_solo_g_cnts);
+    require(post_solo_g_cnts == ref_solo_g_cnts, "regrow solo greedy MTP count mismatch");
+    for (uint32_t k = 0; k < ref_solo_g_cnts[0]; ++k) {
+        require(post_solo_g_toks[k] == ref_solo_g_toks[k], "regrow solo greedy MTP token mismatch");
+    }
+
+    std::vector<uint32_t> post_solo_s_toks, post_solo_s_cnts;
+    run_spec_batch(alloc, {&regrow[3]}, {r_dec_b4.tokens[3]}, {make_stochastic(888u)}, 2u, post_solo_s_toks, post_solo_s_cnts);
+    require(post_solo_s_cnts == ref_solo_s_cnts, "regrow solo stochastic MTP count mismatch");
+    for (uint32_t k = 0; k < ref_solo_s_cnts[0]; ++k) {
+        require(post_solo_s_toks[k] == ref_solo_s_toks[k], "regrow solo stochastic MTP token mismatch");
+    }
+
+    PerfuseCudaWorkingPoolInfo after_regrow{};
+    require_api(perfuse_cuda_working_pool_info(model.handle, &after_regrow), "working_pool_info after regrow");
+    require(after_regrow.active_slots == 4 && after_regrow.pool_capacity == 4, "regrow B=4 pool capacity must be 4");
+    for (int i = 0; i < 4; ++i) perfuse_cuda_release_seq(model.handle, regrow[i].id);
+
+    std::printf("[PASS] Working-pool smooth stepping (1->2->4->6->8->10->12->14->16, QSA active) & idle trim "
+                "(16->2 freed %.1f MiB, real VRAM +%.1f MiB; 2->1 freed %.1f MiB; pre-trim ckpt restore + "
+                "B=2/solo greedy+stochastic MTP & regrow B=4 bit-exact)\n",
+                static_cast<double>(freed_16_to_2) / (1024.0 * 1024.0),
+                static_cast<double>(after_trim2.free_vram_bytes - before_trim.free_vram_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(freed_2_to_1) / (1024.0 * 1024.0));
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        bool only_trim = false;
+        for (int i = 1; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--only-trim") == 0) only_trim = true;
+        }
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
         std::printf("GPU VRAM at start: %.1f MiB free / %.1f MiB total\n",
                     static_cast<double>(free_b) / (1024.0 * 1024.0),
                     static_cast<double>(total_b) / (1024.0 * 1024.0));
 
+        if (only_trim) {
+            test_working_pool_smooth_growth_and_idle_trim();
+            std::printf("\nWORKING POOL TRIM TEST PASSED!\n");
+            return 0;
+        }
+
         test_decode_graphs_bit_exact();
         test_decode_graphs_h2048_geometry();
         test_mixed_prefill_qsa_mma_and_int8();
+        test_working_pool_smooth_growth_and_idle_trim();
         benchmark_decode_graphs();
 
         std::printf("\nALL CONCURRENT DECODE/PREFILL TESTS PASSED!\n");

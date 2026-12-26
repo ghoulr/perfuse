@@ -416,6 +416,27 @@ struct Engine {
         ++buf_gen;
     }
 
+    size_t carry_slot_bytes(int flat_dim) const {
+        size_t bytes = static_cast<size_t>(flat_dim) * sizeof(fp16);
+        if (qsa_hist_len > 0) {
+            bytes += static_cast<size_t>(qsa_hist_len) * qsa_idx_dk * sizeof(fp16);
+        }
+        return bytes;
+    }
+
+    void trim_carry_pool_if_idle(int keep_slots, int flat_dim, cudaStream_t stream) {
+        if (!initialized || carry_capacity <= keep_slots) return;
+        wait_staging();
+        carry_hidden.reset();
+        qsa_raw_k_hist.reset();
+        carry_valid.clear();
+        carry_capacity = 0;
+        ++buf_gen;
+        if (keep_slots > 0) {
+            ensure_carry_capacity(keep_slots, flat_dim, stream);
+        }
+    }
+
     template <typename State>
     void finalize(State& st, qwen4::Engine& q4, uint32_t num_kv_blocks, uint32_t block_size) {
         const int64_t H = q4.model_cfg.hidden_size;
