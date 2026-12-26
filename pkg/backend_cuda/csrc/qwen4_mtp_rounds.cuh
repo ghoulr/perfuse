@@ -4,6 +4,16 @@
 
 namespace qwen4_mtp {
 
+inline uint64_t& batch_graph_captures_total() {
+    static uint64_t counter = 0;
+    return counter;
+}
+
+inline uint64_t& batch_graph_replays_total() {
+    static uint64_t counter = 0;
+    return counter;
+}
+
 static constexpr uint32_t MAX_ROUND_DRAFTS = qwen4_spec::MAX_MTP_DRAFTS;
 static constexpr uint32_t MAX_ROUND_VERIFY = qwen4::Engine::SUFFIX_ROWS;
 static_assert(MAX_ROUND_DRAFTS + 1 <= qwen4::MOE_SMALL_MAX_T &&
@@ -343,6 +353,8 @@ struct RoundsEngine {
     };
     std::unordered_map<BatchGraphKey, BatchGraphEntry, BatchGraphKeyHash> batch_graphs;
     bool disable_batch_graph = false;
+    uint64_t batch_graph_captures = 0;
+    uint64_t batch_graph_replays = 0;
 
     DraftHeadState draft_head;
     uint64_t captured_q4_gen = UINT64_MAX;
@@ -876,8 +888,7 @@ struct RoundsEngine {
         if (captured_q4_gen != q4.graph_gen || captured_mtp_gen != mtp.buf_gen ||
             captured_head_gen != draft_head.buf_gen ||
             captured_penalty_gen != st.penalty_state.buf_gen ||
-            captured_sample_ws_gen != st.sample_ws_gen ||
-            captured_batch_ws_gen != batch_ws.buf_gen) {
+            captured_sample_ws_gen != st.sample_ws_gen) {
             invalidate_graphs();
             refresh_gdn_ptrs(q4, st.stream);
             captured_q4_gen = q4.graph_gen;
@@ -885,7 +896,6 @@ struct RoundsEngine {
             captured_head_gen = draft_head.buf_gen;
             captured_penalty_gen = st.penalty_state.buf_gen;
             captured_sample_ws_gen = st.sample_ws_gen;
-            captured_batch_ws_gen = batch_ws.buf_gen;
         }
 
         auto* d_bt = d_block_table.as<int32_t>();
@@ -1565,8 +1575,7 @@ struct RoundsEngine {
         if (captured_q4_gen != q4.graph_gen || captured_mtp_gen != mtp.buf_gen ||
             captured_head_gen != draft_head.buf_gen ||
             captured_penalty_gen != st.penalty_state.buf_gen ||
-            captured_sample_ws_gen != st.sample_ws_gen ||
-            captured_batch_ws_gen != ws.buf_gen) {
+            captured_sample_ws_gen != st.sample_ws_gen) {
             invalidate_graphs();
             refresh_gdn_ptrs(q4, st.stream);
             captured_q4_gen = q4.graph_gen;
@@ -1574,6 +1583,10 @@ struct RoundsEngine {
             captured_head_gen = draft_head.buf_gen;
             captured_penalty_gen = st.penalty_state.buf_gen;
             captured_sample_ws_gen = st.sample_ws_gen;
+            captured_batch_ws_gen = ws.buf_gen;
+        } else if (captured_batch_ws_gen != ws.buf_gen) {
+            // Batch workspace growth only invalidates batch graphs; B == 1 graphs and GDN ptrs stay live.
+            batch_graphs.clear();
             captured_batch_ws_gen = ws.buf_gen;
         }
 
@@ -1911,6 +1924,11 @@ struct RoundsEngine {
             if (!bg_entry->draft.exec) {
                 warm_cublas_plans_batch(st, q4, static_cast<int>(B), static_cast<int>(infos[0].drafts));
                 bg_entry->draft = GraphEntry::capture(st.stream, launch_draft_stage);
+                ++batch_graph_captures;
+                __atomic_fetch_add(&batch_graph_captures_total(), 1ULL, __ATOMIC_RELAXED);
+            } else {
+                ++batch_graph_replays;
+                __atomic_fetch_add(&batch_graph_replays_total(), 1ULL, __ATOMIC_RELAXED);
             }
             check_cuda(cudaGraphLaunch(bg_entry->draft.exec, st.stream), "launch batch draft graph");
         } else {
@@ -1956,6 +1974,11 @@ struct RoundsEngine {
                 warm_cublas_plans_batch(st, q4, static_cast<int>(B), static_cast<int>(infos[0].drafts));
                 bg_entry->verify = GraphEntry::capture(st.stream, [&] { launch_verify_stage(true); });
                 bg_entry->saved_gdn_qkv_raw = vc.saved_gdn_qkv_raw;
+                ++batch_graph_captures;
+                __atomic_fetch_add(&batch_graph_captures_total(), 1ULL, __ATOMIC_RELAXED);
+            } else {
+                ++batch_graph_replays;
+                __atomic_fetch_add(&batch_graph_replays_total(), 1ULL, __ATOMIC_RELAXED);
             }
             check_cuda(cudaGraphLaunch(bg_entry->verify.exec, st.stream), "launch batch verify graph");
         } else {
@@ -2222,3 +2245,9 @@ struct RoundsEngine {
 };
 
 } // namespace qwen4_mtp
+
+extern "C" __attribute__((visibility("default")))
+void perfuse_cuda_qwen4_batch_graph_stats(uint64_t* captures, uint64_t* replays) {
+    if (captures) *captures = __atomic_load_n(&qwen4_mtp::batch_graph_captures_total(), __ATOMIC_RELAXED);
+    if (replays) *replays = __atomic_load_n(&qwen4_mtp::batch_graph_replays_total(), __ATOMIC_RELAXED);
+}

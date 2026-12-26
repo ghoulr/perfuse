@@ -1269,9 +1269,12 @@ __device__ __forceinline__ uint32_t map_subset_token(
 
 // ============================================================================
 // Multi-SM Stage 1 Top-K Extraction Kernel (Grid: (G, num_rows), Block: 256)
+// When SKIP_GREEDY is true (used for draft q rows in speculative verification),
+// rows with temperature <= 0 (greedy or ragged-batch hole slots) return early
+// without reading potentially uninitialized draft logits.
 // ============================================================================
 
-template<class T>
+template<class T, bool SKIP_GREEDY = false>
 __global__ void topk_multism_stage1_kernel(
     const T* __restrict__ logits,
     const GpuSamplingParams* __restrict__ params,
@@ -1285,19 +1288,26 @@ __global__ void topk_multism_stage1_kernel(
     const int r = blockIdx.y;
     if (r >= num_rows || g >= G) return;
 
+    BlockTopKHeader* out_hdr = headers + static_cast<size_t>(r) * G + g;
+    const GpuSamplingParams sp = params[r];
+    if constexpr (SKIP_GREEDY) {
+        if (is_greedy_temperature(sp.temperature)) {
+            if (threadIdx.x == 0) *out_hdr = {-INFINITY, UINT32_MAX, 0u, 0u, 0u};
+            return;
+        }
+    }
+
     const int slice = (((row_len + G - 1) / G) + 7) & ~7;
     const int s_start = g * slice;
     const int s_end = min(s_start + slice, row_len);
     const int s_len = max(0, s_end - s_start);
 
-    BlockTopKHeader* out_hdr = headers + static_cast<size_t>(r) * G + g;
     if (s_len == 0) {
         if (threadIdx.x == 0) *out_hdr = {-INFINITY, UINT32_MAX, 0u, 0u, 0u};
         return;
     }
 
     const T* row = logits + static_cast<size_t>(r) * row_len;
-    const GpuSamplingParams sp = params[r];
     const bool want_topk = !is_greedy_temperature(sp.temperature) &&
                            sp.top_k > 0u && sp.top_k <= FAST_TOPK_MAX &&
                            sp.top_k < static_cast<uint32_t>(row_len);
@@ -2346,7 +2356,7 @@ inline cudaError_t launch_speculative_verify(
             q_ws && q_ws->headers && q_ws->cands && num_draft_logit_rows <= q_ws->max_rows) {
             Gq = choose_sampling_groups(num_draft_logit_rows, q_len, q_ws->max_groups);
             if (Gq > 1) {
-                topk_multism_stage1_kernel<T><<<dim3(Gq, num_draft_logit_rows), 256, 0, stream>>>(
+                topk_multism_stage1_kernel<T, true><<<dim3(Gq, num_draft_logit_rows), 256, 0, stream>>>(
                     draft_logits, draft_params, q_ws->headers, q_ws->cands, num_draft_logit_rows, q_len, Gq);
                 rc = cudaGetLastError();
                 if (rc != cudaSuccess) return rc;
