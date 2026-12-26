@@ -34,6 +34,7 @@ struct alignas(16) Bf16x8 { __nv_bfloat162 v[4]; };
 struct alignas(16) F16x8 { __half2 v[4]; };
 template<class T> using Pack8 = std::conditional_t<std::is_same_v<T, __half>, F16x8, Bf16x8>;
 __device__ inline float2 unpack2(__half2 v) { return __half22float2(v); }
+__device__ inline float2 unpack2(__nv_bfloat162 v) { return __bfloat1622float2(v); }
 
 #include "sampling.cuh"
 #include "qwen4_ngram.cuh"
@@ -2805,6 +2806,107 @@ void test_c1_c2_i4_regressions() {
                     " got " + std::to_string(c0) + "/" + std::to_string(c1) + ")");
             std::printf("[PASS] Test 8c (I4): T=1e-40 tied maxima stochastic 50/50 (top_k=%u: %d/%d)\n", k, c0, c1);
         }
+    }
+
+    // 4. Test 8d: One-hot draft rejection under general path (top_k = 0) across many concurrent
+    //    blocks verifies zero shared-memory race between prepare_filtered_dist and s_dmeta[3]/s_dsum.
+    {
+        constexpr int V = 2048;
+        constexpr int R = 128;
+        std::vector<fp16> h_t(static_cast<size_t>(R) * V, __float2half(-50.0f));
+        std::vector<GpuSamplingParams> h_p(R);
+        std::vector<SpecVerifyRowDesc> h_desc(R);
+        std::vector<uint32_t> h_dr(R, 0u);
+        for (int r = 0; r < R; ++r) {
+            // Equal logits on tokens 0, 1, 2 (p_0 = p_1 = p_2 = 1/3); draft = 0 (rejected 2/3 of time).
+            h_t[static_cast<size_t>(r) * V + 0] = __float2half(0.0f);
+            h_t[static_cast<size_t>(r) * V + 1] = __float2half(0.0f);
+            h_t[static_cast<size_t>(r) * V + 2] = __float2half(0.0f);
+            h_p[r] = {7777ULL + static_cast<uint64_t>(r), 0ULL, 1.0f, 1.0f, 0u, 0.0f, 0.0f, 1.0f};
+            h_desc[r] = {0u, r, -1, 0u}; // one-hot draft (draft_logit_slot = -1)
+        }
+        DevBuf d_t, d_p, d_desc, d_dr, d_out, d_acc;
+        d_t.upload(h_t); d_p.upload(h_p); d_desc.upload(h_desc); d_dr.upload(h_dr);
+        d_out.alloc(R * sizeof(uint32_t));
+        d_acc.alloc(R * sizeof(uint8_t));
+
+        int c0 = 0, c1 = 0, c2 = 0;
+        for (int it = 0; it < 16; ++it) {
+            for (int r = 0; r < R; ++r) h_p[r].step = static_cast<uint64_t>(it);
+            d_p.upload(h_p);
+            speculative_verify_row_kernel<fp16><<<R, 256>>>(
+                d_t.as<fp16>(), d_p.as<GpuSamplingParams>(), d_desc.as<SpecVerifyRowDesc>(),
+                d_dr.as<uint32_t>(), nullptr, nullptr, nullptr,
+                d_out.as<uint32_t>(), d_acc.as<uint8_t>(), R, V);
+            check_cuda(cudaDeviceSynchronize(), "Test 8d one-hot verify");
+            auto out = d_out.download<uint32_t>(R);
+            auto acc = d_acc.download<uint8_t>(R);
+            for (int r = 0; r < R; ++r) {
+                if (acc[r]) {
+                    require(out[r] == 0u, "Test 8d accepted non-draft token");
+                    ++c0;
+                } else {
+                    require(out[r] == 1u || out[r] == 2u,
+                            "Test 8d rejected one-hot sampled invalid token " + std::to_string(out[r]));
+                    if (out[r] == 1u) ++c1;
+                    else ++c2;
+                }
+            }
+        }
+        int total = c0 + c1 + c2;
+        require(total == R * 16 && c0 > 550 && c0 < 820 && c1 > 550 && c2 > 550,
+                "Test 8d one-hot distribution skewed: " + std::to_string(c0) + "/" +
+                std::to_string(c1) + "/" + std::to_string(c2));
+        std::printf("[PASS] Test 8d: General one-hot rejection barrier & exact distribution (%d/%d/%d)\n",
+                    c0, c1, c2);
+    }
+
+    // 5. Test 8e: BF16 extreme penalties + grammar mask (-Inf) must saturate to finite BF16
+    //    and never collide with -Inf masked tokens or sample a forbidden token.
+    {
+        constexpr int V = 256;
+        constexpr uint32_t ALLOWED = 5u;
+        std::vector<uint32_t> h_gen(V, 0u);
+        h_gen[ALLOWED] = 100000u;
+        std::vector<uint32_t> h_pseen((V + 31) / 32, 0u);
+        h_pseen[ALLOWED >> 5] |= (1u << (ALLOWED & 31u));
+        std::vector<int32_t> h_slots = {0};
+
+        DevBuf d_gen, d_pseen, d_slots, d_logits, d_p, d_out, d_hdr, d_cnd;
+        d_gen.upload(h_gen); d_pseen.upload(h_pseen); d_slots.upload(h_slots);
+        d_out.alloc(sizeof(uint32_t));
+        d_hdr.alloc(SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
+        d_cnd.alloc(SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
+        SamplingWorkspaceView ws{d_hdr.as<BlockTopKHeader>(), d_cnd.as<TopKCand>(), 1, SAMPLING_MULTISM_MAX_GROUPS};
+
+        for (uint32_t top_k : {0u, 20u}) {
+            for (float rep_p : {1e38f, 1e-38f, 10000.0f}) {
+                std::vector<__nv_bfloat16> h_l(V, __float2bfloat16(-INFINITY));
+                h_l[ALLOWED] = __float2bfloat16(rep_p < 1.0f ? 2.0f : -2.0f);
+                d_logits.upload(h_l);
+                GpuSamplingParams sp{4242ULL, 0ULL, 1.0f, 0.95f, top_k, 2.0f, 2.0f, rep_p};
+                d_p.upload(std::vector<GpuSamplingParams>{sp});
+
+                apply_penalties_kernel<__nv_bfloat16><<<dim3(1, 1), 256>>>(
+                    d_logits.as<__nv_bfloat16>(), d_p.as<GpuSamplingParams>(),
+                    d_gen.as<uint32_t>(), d_pseen.as<uint32_t>(), d_slots.as<int32_t>(),
+                    nullptr, nullptr, nullptr, nullptr,
+                    1, V, V, (V + 31) / 32, false, -1, 1, 0);
+                check_cuda(launch_sample_logits<__nv_bfloat16>(
+                    nullptr, d_logits.as<__nv_bfloat16>(), d_p.as<GpuSamplingParams>(),
+                    d_out.as<uint32_t>(), 1, V, &ws), "Test 8e BF16 sample");
+                check_cuda(cudaDeviceSynchronize(), "Test 8e sync");
+                auto h_after = d_logits.download<__nv_bfloat16>(V);
+                require(std::isfinite(__bfloat162float(h_after[ALLOWED])),
+                        "Test 8e BF16 allowed logit overflowed to non-finite");
+                require(!std::isfinite(__bfloat162float(h_after[0])) && __bfloat162float(h_after[0]) < 0.0f,
+                        "Test 8e BF16 masked -Inf token was altered");
+                uint32_t got = d_out.download<uint32_t>(1)[0];
+                require(got == ALLOWED,
+                        "Test 8e BF16 extreme penalty sampled forbidden masked token " + std::to_string(got));
+            }
+        }
+        std::printf("[PASS] Test 8e: BF16 extreme penalties saturate finitely and preserve grammar mask\n");
     }
 }
 

@@ -1945,7 +1945,9 @@ priv fn admit_waiting(
                     e => Option<str>.Some("$e")
                 }
                 if seed_err is .Some(msg) {
-                    seq_fail_and_drop(move s, "failed to seed penalty state: $msg", mut cache, model)
+                    if seq_fail_or_queue(move s, "failed to seed penalty state: $msg", mut cache, model) is .Some(rem) {
+                        running.push_linear(move rem)
+                    }
                     sent = true
                 } else {
                     if !s.admitted_recorded {

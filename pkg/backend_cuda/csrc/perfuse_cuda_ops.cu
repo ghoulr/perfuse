@@ -3827,10 +3827,9 @@ struct Qwen3CudaState {
                     const uint32_t qs = query_starts_ptr[s];
                     const uint32_t qe = query_starts_ptr[s + 1];
                     const uint32_t q_len = qe - qs;
-                    if (context_lens_ptr[s] == q_len) {
-                        if (penalty_state.seq_seeded.erase(sid) == 0) {
-                            penalty_state.reset_slot_gpu(pslot, stream);
-                        }
+                    const bool was_seeded = (penalty_state.seq_seeded.erase(sid) > 0);
+                    if (context_lens_ptr[s] == q_len && !was_seeded) {
+                        penalty_state.reset_slot_gpu(pslot, stream);
                     }
                     if (q_len > 0) {
                         penalty_mark_prompt_kernel<<<(q_len + 255) / 256, 256, 0, stream>>>(

@@ -135,8 +135,12 @@ __device__ __forceinline__ float eval_logit_weight_f32(
 template<class T>
 __device__ __forceinline__ uint16_t compute_min_nz_ord(float max_f, float temperature, bool tiny_pos_t) {
     if (tiny_pos_t) return to_ordered(T(max_f));
-    float cutoff_val = max_f - 30.0f * temperature;
-    return (cutoff_val > -65504.0f) ? to_ordered(T(cutoff_val)) : 0u;
+    constexpr float MIN_FINITE = std::is_same_v<T, __half> ? -65504.0f : -3.3895313892515355e38f;
+    double cutoff_d = static_cast<double>(max_f) - 30.0 * static_cast<double>(temperature);
+    float cutoff_f = (cutoff_d > static_cast<double>(MIN_FINITE))
+        ? static_cast<float>(cutoff_d)
+        : MIN_FINITE;
+    return to_ordered(T(cutoff_f));
 }
 
 template<class T>
@@ -164,19 +168,20 @@ __device__ __forceinline__ T apply_penalty_to_logit(
     float freq_p,
     float rep_p
 ) {
-    float logit = float(raw_val);
-    if (!isfinite(logit)) return raw_val;
+    float raw_f = float(raw_val);
+    if (!isfinite(raw_f)) return raw_val;
+    double logit = static_cast<double>(raw_f);
     if (rep_p != 1.0f && (pseen || total_cnt > 0u)) {
-        logit = (logit > 0.0f) ? (logit / rep_p) : (logit * rep_p);
+        double rp = static_cast<double>(rep_p);
+        logit = (logit > 0.0) ? (logit / rp) : (logit * rp);
     }
     if (total_cnt > 0u) {
-        logit -= pres_p + freq_p * static_cast<float>(total_cnt);
+        logit -= static_cast<double>(pres_p) + static_cast<double>(freq_p) * static_cast<double>(total_cnt);
     }
-    if constexpr (std::is_same_v<T, __half>) {
-        if (logit > 65504.0f) logit = 65504.0f;
-        if (logit < -65504.0f) logit = -65504.0f;
-    }
-    return T(logit);
+    constexpr double MAX_FINITE = std::is_same_v<T, __half> ? 65504.0 : 3.3895313892515355e38;
+    if (logit > MAX_FINITE) logit = MAX_FINITE;
+    if (logit < -MAX_FINITE) logit = -MAX_FINITE;
+    return T(static_cast<float>(logit));
 }
 
 // Marks prompt tokens [q_start, q_end) in prompt_seen bitset for one sequence slot.
@@ -552,7 +557,9 @@ __device__ __forceinline__ int finalize_candidate_dist(
         }
     }
     __syncthreads();
-    return static_cast<int>(s_meta[7]);
+    int kept_ret = static_cast<int>(s_meta[7]);
+    __syncthreads();
+    return kept_ret;
 }
 
 __device__ __forceinline__ uint32_t sample_from_candidates_t0(
@@ -760,6 +767,7 @@ __device__ __forceinline__ int extract_block_topk_cands(
     const uint32_t k_thresh = s_meta[3];
     const uint32_t total_ge = s_meta[4];
     if (total_ge == 0u || total_ge > FAST_CAND_CAP) {
+        __syncthreads();
         return 0;
     }
 
@@ -793,7 +801,9 @@ __device__ __forceinline__ int extract_block_topk_cands(
         }
     }
     __syncthreads();
-    return static_cast<int>(min(s_meta[5], FAST_CAND_CAP));
+    int out_cnt = static_cast<int>(min(s_meta[5], FAST_CAND_CAP));
+    __syncthreads();
+    return out_cnt;
 }
 
 // Coalesced warp-per-chunk general filtered distribution (handles any top_k / top_p / arbitrary ties).
@@ -1146,6 +1156,7 @@ __device__ __forceinline__ FilteredDistState prepare_filtered_dist(
     }
     __syncthreads();
     st.total_mass = s_dmeta[3];
+    __syncthreads();
     return st;
 }
 
@@ -1585,7 +1596,7 @@ __device__ __forceinline__ int merge_stage1_topk(
         uint32_t total_ge = s_meta[3] + cum + s_hist[tlo];
         uint32_t any_overflow = 0u;
         for (int g = 0; g < G; ++g) {
-            if (row_headers[g].overflow != 0u && row_headers[g].k_thresh_ord == global_k_thresh) {
+            if (row_headers[g].overflow != 0u && row_headers[g].k_thresh_ord >= global_k_thresh) {
                 any_overflow = 1u;
                 break;
             }
@@ -1612,7 +1623,9 @@ __device__ __forceinline__ int merge_stage1_topk(
         }
     }
     __syncthreads();
-    return static_cast<int>(min(s_meta[6], FAST_CAND_CAP));
+    int out_cnt = static_cast<int>(min(s_meta[6], FAST_CAND_CAP));
+    __syncthreads();
+    return out_cnt;
 }
 
 // ============================================================================
@@ -1938,6 +1951,7 @@ __device__ __forceinline__ void speculative_verify_row_impl(
         }
         __syncthreads();
         const double total_res = s_dmeta[3];
+        __syncthreads();
         if (!(total_res > 0.0) || !isfinite(total_res)) {
             if (threadIdx.x == 0) {
                 const int chunk = (vocab_size + 255) / 256;
@@ -2133,6 +2147,7 @@ __device__ __forceinline__ void speculative_verify_row_impl(
     __syncthreads();
 
     const double total_res = s_dmeta[3];
+    __syncthreads();
     if (!(total_res > 0.0) || !isfinite(total_res)) {
         s_dsum[threadIdx.x] = saved_p_dsum;
         __syncthreads();
