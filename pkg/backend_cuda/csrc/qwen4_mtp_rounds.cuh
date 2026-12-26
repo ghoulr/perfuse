@@ -1210,6 +1210,7 @@ struct RoundsEngine {
 
         q4.mtp_target_hidden_rows = static_cast<int>(K);
         if (q4.export_layer_mask != 0) q4.exported_layer_hidden_rows = static_cast<int>(K);
+        if (q4.dflash_num_taps > 0) q4.dflash_aux_hidden_rows = static_cast<int>(K);
         st.last_count = 0;
 
         check_cuda(cudaEventRecord(ev_computed, st.stream), "record round computed");
@@ -1995,6 +1996,7 @@ struct RoundsEngine {
 
         q4.mtp_target_hidden_rows = static_cast<int>(total_rows);
         if (q4.export_layer_mask != 0) q4.exported_layer_hidden_rows = static_cast<int>(total_rows);
+        if (q4.dflash_num_taps > 0) q4.dflash_aux_hidden_rows = static_cast<int>(total_rows);
         st.last_count = 0;
 
         // --- Stage 5: Async D2H Result Download ---

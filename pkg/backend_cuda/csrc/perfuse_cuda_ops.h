@@ -73,6 +73,35 @@ typedef struct PerfuseCudaQwen4Config {
     uint8_t mrope_t, mrope_h, mrope_w;
 } PerfuseCudaQwen4Config;
 
+#define PERFUSE_CUDA_DFLASH2_MAX_TARGET_LAYERS 8u
+
+typedef struct PerfuseCudaDFlash2Config {
+    uint32_t hidden_size;
+    uint32_t intermediate_size;
+    uint32_t num_hidden_layers;
+    uint32_t vocab_size;
+    uint32_t num_attention_heads;
+    uint32_t num_key_value_heads;
+    uint32_t head_dim;
+    uint32_t sliding_window;
+    uint32_t block_size;
+    uint32_t mask_token_id;
+    uint32_t conv_kernel_size;
+    uint32_t conv_group_size;
+    uint32_t selector_rank;
+    uint32_t selector_top_k;
+    uint32_t num_target_layers;
+    uint8_t use_block_verification;
+    uint8_t _pad0;
+    uint8_t _pad1;
+    uint8_t _pad2;
+    float rope_theta;
+    float rms_norm_eps;
+    float output_multiplier;
+    float final_logit_softcapping;
+    uint32_t target_layer_ids[PERFUSE_CUDA_DFLASH2_MAX_TARGET_LAYERS];
+} PerfuseCudaDFlash2Config;
+
 typedef struct PerfuseCudaVisionSlice {
     uint64_t id;
     uint32_t batch_offset, image_offset, count, _pad;
@@ -115,6 +144,19 @@ int32_t perfuse_cuda_configure_qwen4_mtp_options(uint64_t handle, uint32_t ngram
 int32_t perfuse_cuda_configure_qwen4_mtp_policy(uint64_t handle, uint32_t ngram_size,
                                               uint32_t ngram_window, uint32_t vocab_blocks,
                                               uint32_t wide_suffix);
+int32_t perfuse_cuda_configure_dflash2(uint64_t handle, const PerfuseCudaDFlash2Config* config,
+                                       uint32_t ngram_size, uint32_t ngram_window,
+                                       uint32_t wide_suffix);
+int32_t perfuse_cuda_load_dflash2_weight(
+    uint64_t handle,
+    const uint8_t* name_ptr,
+    size_t name_len,
+    uint32_t dtype_code,
+    const int64_t* shape_ptr,
+    size_t shape_len,
+    const uint8_t* data_ptr,
+    size_t data_len
+);
 int32_t perfuse_cuda_configure_kv_cache_dtype(uint64_t handle, uint32_t kv_cache_dtype);
 /* Optional GPU hot-block budget for Qwen4 INT4 tiered KV cache.
  * 0 = auto (non-tiered up to 16,384 blocks; auto-tiered with 4,096 GPU hot blocks above 16,384).

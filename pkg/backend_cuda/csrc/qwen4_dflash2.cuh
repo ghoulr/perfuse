@@ -444,7 +444,7 @@ __global__ void qkv_norm_rope_block_kernel(
     const int b = t / block_size;
     const int j = t % block_size;
     const int anchor = d_anchor_positions[b];
-    const int pos = (anchor >= 0 ? anchor : 0) + j;
+    const int64_t pos = static_cast<int64_t>(anchor >= 0 ? anchor : 0) + static_cast<int64_t>(j);
     const __nv_bfloat16* row = qkv + static_cast<size_t>(t) * qkv_stride;
 
     if (h < num_heads) {
@@ -534,7 +534,7 @@ __global__ void swa_causal_attn_d128_kernel(
 
     const int slot = d_seq_slots[b];
     const int anchor_pos = d_anchor_positions[b];
-    const int q_pos = anchor_pos + j;
+    const int64_t q_pos = static_cast<int64_t>(anchor_pos) + static_cast<int64_t>(j);
 
     int ctx_start = 0;
     int ctx_end = 0;
@@ -544,7 +544,9 @@ __global__ void swa_causal_attn_d128_kernel(
         int v_end = d_ring_valid_end[slot];
         if (v_start < 0) v_start = 0;
         if (v_end == anchor_pos && v_end > v_start) {
-            int win_lo = (q_pos >= sliding_window - 1) ? (q_pos - (sliding_window - 1)) : 0;
+            int64_t win_lo64 = (q_pos >= static_cast<int64_t>(sliding_window - 1))
+                ? (q_pos - static_cast<int64_t>(sliding_window - 1)) : 0;
+            int win_lo = (win_lo64 > static_cast<int64_t>(anchor_pos)) ? anchor_pos : static_cast<int>(win_lo64);
             ctx_start = (v_start > win_lo) ? v_start : win_lo;
             ctx_end = anchor_pos;
             if (ctx_start > ctx_end) ctx_start = ctx_end;
@@ -697,7 +699,7 @@ __global__ void swa_causal_attn_generic_kernel(
 
     const int slot = d_seq_slots[b];
     const int anchor_pos = d_anchor_positions[b];
-    const int q_pos = anchor_pos + j;
+    const int64_t q_pos = static_cast<int64_t>(anchor_pos) + static_cast<int64_t>(j);
 
     int ctx_start = 0;
     int ctx_end = 0;
@@ -707,7 +709,9 @@ __global__ void swa_causal_attn_generic_kernel(
         int v_end = d_ring_valid_end[slot];
         if (v_start < 0) v_start = 0;
         if (v_end == anchor_pos && v_end > v_start) {
-            int win_lo = (q_pos >= sliding_window - 1) ? (q_pos - (sliding_window - 1)) : 0;
+            int64_t win_lo64 = (q_pos >= static_cast<int64_t>(sliding_window - 1))
+                ? (q_pos - static_cast<int64_t>(sliding_window - 1)) : 0;
+            int win_lo = (win_lo64 > static_cast<int64_t>(anchor_pos)) ? anchor_pos : static_cast<int>(win_lo64);
             ctx_start = (v_start > win_lo) ? v_start : win_lo;
             ctx_end = anchor_pos;
             if (ctx_start > ctx_end) ctx_start = ctx_end;
@@ -930,7 +934,7 @@ __global__ void reset_slot_kernel(
 }
 
 // GPU-resident conditional verify-batch KV write: writes ONLY lanes j < d_accept_counts[b].
-// Grid: (num_kv_heads, B * block_size), Block: (32).
+// Grid: (num_kv_heads, B * verify_stride), Block: (32).
 __global__ void ctx_kv_write_verify_batch_kernel(
     const __nv_bfloat16* __restrict__ kv_proj_out,
     const __nv_bfloat16* __restrict__ k_norm_w,
@@ -943,28 +947,33 @@ __global__ void ctx_kv_write_verify_batch_kernel(
     int pool_capacity,
     int num_kv_heads,
     int head_dim,
-    int block_size,
+    int verify_stride,
     int sliding_window,
     float eps,
     bool gemma_norm
 ) {
     const int kvh = blockIdx.x;
     const int t = blockIdx.y;
-    const int b = t / block_size;
-    const int j = t % block_size;
+    const int b = t / verify_stride;
+    const int j = t % verify_stride;
     const int slot = d_seq_slots[b];
     if (slot < 0 || slot >= pool_capacity) return;
     const int anchor = d_anchor_positions[b];
     if (anchor < 0) return;
     uint32_t acc = d_accept_counts[b];
-    if (acc > static_cast<uint32_t>(block_size)) acc = static_cast<uint32_t>(block_size);
+    if (acc > static_cast<uint32_t>(verify_stride)) acc = static_cast<uint32_t>(verify_stride);
+    if (anchor > INT_MAX - static_cast<int>(acc)) return;
     if (static_cast<uint32_t>(j) >= acc) return;
+    if (acc > static_cast<uint32_t>(sliding_window) &&
+        static_cast<uint32_t>(j) < acc - static_cast<uint32_t>(sliding_window)) {
+        return;
+    }
 
     const int lane = threadIdx.x;
     const int half = head_dim >> 1;
     const int kv_dim = num_kv_heads * head_dim;
-    const int pos = anchor + j;
-    const int ring_pos = pos % sliding_window;
+    const int64_t pos = static_cast<int64_t>(anchor) + static_cast<int64_t>(j);
+    const int ring_pos = static_cast<int>(pos % static_cast<int64_t>(sliding_window));
 
     const __nv_bfloat16* row = kv_proj_out + static_cast<size_t>(t) * (2 * kv_dim);
     const __nv_bfloat16* k_src = row + kvh * head_dim;
@@ -1005,7 +1014,7 @@ __global__ void update_ring_state_verify_batch_kernel(
     int32_t* __restrict__ d_ring_valid_end,
     int B,
     int pool_capacity,
-    int block_size,
+    int verify_stride,
     int sliding_window
 ) {
     int b = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1015,8 +1024,9 @@ __global__ void update_ring_state_verify_batch_kernel(
     int anchor = d_anchor_positions[b];
     if (anchor < 0) return;
     uint32_t acc_u = d_accept_counts[b];
-    if (acc_u > static_cast<uint32_t>(block_size)) acc_u = static_cast<uint32_t>(block_size);
+    if (acc_u > static_cast<uint32_t>(verify_stride)) acc_u = static_cast<uint32_t>(verify_stride);
     int acc = static_cast<int>(acc_u);
+    if (anchor > INT_MAX - acc) return;
 
     int old_start = d_ring_valid_start[slot];
     int old_end = d_ring_valid_end[slot];
@@ -2012,26 +2022,37 @@ struct DFlash2Engine {
         finalized = true;
     }
 
-    void prewarm_gemm_plans(cublasLtHandle_t lt) {
+    void prewarm_ctx_gemm_plan(cublasLtHandle_t lt, int M) {
+        if (!lt || M <= 0) return;
+        const int H = cfg.hidden_size;
+        const int KV = cfg.kv_dim();
+        const int K_ctx = cfg.num_context_features;
+        gemm_cache.get_or_create(lt, CUBLASLT_WS_BYTES, M, H, K_ctx * H);
+        gemm_cache.get_or_create(lt, CUBLASLT_WS_BYTES, M, 2 * KV, H);
+    }
+
+    void prewarm_gemm_plans_for_batch(cublasLtHandle_t lt, int b) {
+        if (!lt || b <= 0) return;
         const int H = cfg.hidden_size;
         const int I = cfg.intermediate_size;
         const int Q = cfg.q_dim();
         const int KV = cfg.kv_dim();
         const int conv_out = cfg.conv_proj_out();
-        const int K_ctx = cfg.num_context_features;
         const int R = cfg.selector_rank;
+        const int M = b * cfg.block_size;
+        const int S = b * cfg.pred_slots();
+        gemm_cache.get_or_create(lt, CUBLASLT_WS_BYTES, M, conv_out, H);
+        gemm_cache.get_or_create(lt, CUBLASLT_WS_BYTES, M, Q + 2 * KV, H);
+        gemm_cache.get_or_create(lt, CUBLASLT_WS_BYTES, M, H, Q);
+        gemm_cache.get_or_create(lt, CUBLASLT_WS_BYTES, M, 2 * I, H);
+        gemm_cache.get_or_create(lt, CUBLASLT_WS_BYTES, M, H, I);
+        prewarm_ctx_gemm_plan(lt, M);
+        gemm_cache.get_or_create(lt, CUBLASLT_WS_BYTES, S, R, H);
+    }
 
+    void prewarm_gemm_plans(cublasLtHandle_t lt) {
         for (int b = 1; b <= cfg.max_batch; ++b) {
-            const int M = b * cfg.block_size;
-            const int S = b * cfg.pred_slots();
-            gemm_cache.get_or_create(lt, CUBLASLT_WS_BYTES, M, conv_out, H);
-            gemm_cache.get_or_create(lt, CUBLASLT_WS_BYTES, M, Q + 2 * KV, H);
-            gemm_cache.get_or_create(lt, CUBLASLT_WS_BYTES, M, H, Q);
-            gemm_cache.get_or_create(lt, CUBLASLT_WS_BYTES, M, 2 * I, H);
-            gemm_cache.get_or_create(lt, CUBLASLT_WS_BYTES, M, H, I);
-            gemm_cache.get_or_create(lt, CUBLASLT_WS_BYTES, M, H, K_ctx * H);
-            gemm_cache.get_or_create(lt, CUBLASLT_WS_BYTES, M, 2 * KV, H);
-            gemm_cache.get_or_create(lt, CUBLASLT_WS_BYTES, S, R, H);
+            prewarm_gemm_plans_for_batch(lt, b);
         }
     }
 
@@ -2226,8 +2247,8 @@ struct DFlash2Engine {
 
         // Fast-fail validate all positions and active slot bounds before launching any GPU work.
         for (int i = 0; i < N; ++i) {
-            if (h_positions[i] < 0) {
-                throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_ragged: negative position");
+            if (h_positions[i] < 0 || h_positions[i] == INT_MAX) {
+                throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_ragged: invalid position");
             }
             if (h_seq_slots[i] >= 0 && h_seq_slots[i] >= pool_capacity) {
                 throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_ragged: slot out of range");
@@ -2323,14 +2344,17 @@ struct DFlash2Engine {
     // 100% GPU-resident post-verify batched context KV commit (zero CPU sync, CUDA-Graph safe).
     // Precondition: callers must pass distinct active sequence slots in d_seq_slots (matching
     // qwen4_mtp::sequence_slots); out-of-range slots (< 0 or >= pool_capacity) are safely ignored.
+    // verify_stride == 0 defaults to cfg.block_size; otherwise supports any uniform stride W + 1
+    // (including partial blocks W < block_size - 1 and 31-token wide suffix stride = 32).
     void materialize_ctx_kv_verify_batch(
         cublasLtHandle_t lt,
         cudaStream_t stream,
-        const __nv_bfloat16* d_aux_hidden,   // [B * block_size, K * H] BF16
+        const __nv_bfloat16* d_aux_hidden,   // [B * stride, K * H] BF16
         int B,
         const int32_t* d_seq_slots,          // [B] int32 (<0 or >=pool_capacity skips)
         const int32_t* d_anchor_positions,   // [B] int32
-        const uint32_t* d_accept_counts      // [B] uint32 (1 <= A <= block_size)
+        const uint32_t* d_accept_counts,     // [B] uint32 (1 <= A <= stride)
+        int verify_stride = 0
     ) {
         if (!finalized) {
             throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_verify_batch called before finalize()");
@@ -2342,8 +2366,16 @@ struct DFlash2Engine {
         if (pool_capacity <= 0) {
             throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_verify_batch: ring KV pool is empty");
         }
+        const int stride = (verify_stride == 0) ? cfg.block_size : verify_stride;
+        if (stride < 1) {
+            throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_verify_batch: verify_stride must be >= 1");
+        }
+        const int64_t M64 = static_cast<int64_t>(B) * static_cast<int64_t>(stride);
+        if (M64 > static_cast<int64_t>(ctx_chunk_rows)) {
+            throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_verify_batch: B * verify_stride exceeds ctx_chunk_rows");
+        }
 
-        const int M = B * cfg.block_size;
+        const int M = static_cast<int>(M64);
         const int H = cfg.hidden_size;
         const int K_ctx = cfg.num_context_features;
         const int Q = cfg.q_dim();
@@ -2380,7 +2412,7 @@ struct DFlash2Engine {
                 pool_capacity,
                 cfg.num_key_value_heads,
                 cfg.head_dim,
-                cfg.block_size,
+                stride,
                 cfg.sliding_window,
                 cfg.rms_norm_eps,
                 cfg.use_gemma_norm
@@ -2397,7 +2429,7 @@ struct DFlash2Engine {
             d_ring_valid_end.as<int32_t>(),
             B,
             pool_capacity,
-            cfg.block_size,
+            stride,
             cfg.sliding_window
         );
         check_cuda(cudaGetLastError(), "update_ring_state_verify_batch_kernel");

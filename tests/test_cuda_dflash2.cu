@@ -1648,6 +1648,152 @@ void test_review_regressions(cudaStream_t stream, cublasLtHandle_t lt) {
                 "tail/tiny-T walk, 3-step multi-replay verify+forward+selector CUDA Graph bit-exact)\n");
 }
 
+void test_verify_stride_and_overflow_guards(cudaStream_t stream, cublasLtHandle_t lt) {
+    DFlash2Config cfg{};
+    cfg.hidden_size = 64;
+    cfg.intermediate_size = 128;
+    cfg.num_hidden_layers = 2;
+    cfg.vocab_size = 128;
+    cfg.num_attention_heads = 4;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 32;
+    cfg.sliding_window = 64;
+    cfg.block_size = 8;
+    cfg.mask_token_id = 127;
+    cfg.num_context_features = 2;
+    cfg.conv_kernel_size = 2;
+    cfg.conv_group_size = 16;
+    cfg.selector_rank = 32;
+    cfg.selector_top_k = 8;
+    cfg.max_batch = 4;
+
+    DFlash2Engine eng_v, eng_r;
+    build_and_load_synthetic_engine(eng_v, cfg, stream, lt, 7777u);
+    build_and_load_synthetic_engine(eng_r, cfg, stream, lt, 7777u);
+    eng_v.ensure_pool_capacity(2, stream);
+    eng_r.ensure_pool_capacity(2, stream);
+
+    std::mt19937 rng(7778u);
+    const int H = cfg.hidden_size;
+    const int K_ctx = cfg.num_context_features;
+
+    // 1. Partial verify_stride = 4 < block_size = 8, B = 2 (accepts {3, 4}).
+    {
+        constexpr int B = 2, STRIDE = 4;
+        auto aux = random_bf16(rng, static_cast<size_t>(B * STRIDE * K_ctx) * H, 0.2f);
+        auto d_aux = upload_bf16_vec(aux);
+        eng_v.reset_slot(0, 0, stream);
+        eng_v.reset_slot(1, 0, stream);
+        eng_r.reset_slot(0, 0, stream);
+        eng_r.reset_slot(1, 0, stream);
+
+        // Fill slot 0 ring layer 0 with sentinel to verify lane j=3 is untouched when accept=3.
+        const size_t slot_elems = static_cast<size_t>(cfg.sliding_window) * cfg.kv_dim();
+        std::vector<uint16_t> sentinel(slot_elems, 0x3C00u);
+        check_cuda(cudaMemcpy(eng_v.k_ring[0].ptr, sentinel.data(), slot_elems * 2, cudaMemcpyHostToDevice), "fill sent");
+
+        auto d_sl = upload_vec(std::vector<int32_t>{0, 1});
+        auto d_ap = upload_vec(std::vector<int32_t>{0, 0});
+        auto d_ac = upload_vec(std::vector<uint32_t>{3u, 4u});
+        eng_v.materialize_ctx_kv_verify_batch(lt, stream, d_aux.as<__nv_bfloat16>(), B,
+                                              d_sl.as<int32_t>(), d_ap.as<int32_t>(), d_ac.as<uint32_t>(), STRIDE);
+
+        // Reference via ragged on exact accepted rows.
+        std::vector<int32_t> r_pos = {0, 1, 2, 0, 1, 2, 3};
+        std::vector<int32_t> r_sl = {0, 0, 0, 1, 1, 1, 1};
+        std::vector<uint16_t> r_aux(7ULL * K_ctx * H);
+        const size_t row_e = static_cast<size_t>(K_ctx) * H;
+        std::memcpy(r_aux.data(), aux.data(), 3 * row_e * 2);
+        std::memcpy(r_aux.data() + 3 * row_e, aux.data() + STRIDE * row_e, 4 * row_e * 2);
+        auto d_raux = upload_bf16_vec(r_aux);
+        eng_r.materialize_ctx_kv_ragged(lt, stream, d_raux.as<__nv_bfloat16>(), 7, r_pos.data(), r_sl.data());
+        check_cuda(cudaStreamSynchronize(stream), "sync partial stride");
+
+        require(download_vec<int32_t>(eng_v.d_ring_valid_end, 2) == std::vector<int32_t>({3, 4}),
+                "partial verify_stride valid_end mismatch");
+        std::vector<uint16_t> kv_v(2 * slot_elems), kv_r(2 * slot_elems);
+        check_cuda(cudaMemcpy(kv_v.data(), eng_v.k_ring[0].ptr, 2 * slot_elems * 2, cudaMemcpyDeviceToHost), "dl kv_v");
+        check_cuda(cudaMemcpy(kv_r.data(), eng_r.k_ring[0].ptr, 2 * slot_elems * 2, cudaMemcpyDeviceToHost), "dl kv_r");
+        for (int p = 0; p < 3; ++p) {
+            for (int c = 0; c < cfg.kv_dim(); ++c) {
+                require(kv_v[p * cfg.kv_dim() + c] == kv_r[p * cfg.kv_dim() + c], "partial stride slot 0 k mismatch");
+            }
+        }
+        for (int c = 0; c < cfg.kv_dim(); ++c) {
+            require(kv_v[3 * cfg.kv_dim() + c] == 0x3C00u, "partial stride touched unaccepted lane 3!");
+        }
+        for (int p = 0; p < 4; ++p) {
+            for (int c = 0; c < cfg.kv_dim(); ++c) {
+                require(kv_v[slot_elems + p * cfg.kv_dim() + c] == kv_r[slot_elems + p * cfg.kv_dim() + c],
+                        "partial stride slot 1 k mismatch");
+            }
+        }
+    }
+
+    // 2. Wide verify_stride = 32 > block_size = 8 (wide-suffix mode), B = 1, accept = 20.
+    {
+        constexpr int STRIDE = 32, ACC = 20;
+        auto aux = random_bf16(rng, static_cast<size_t>(STRIDE * K_ctx) * H, 0.2f);
+        auto d_aux = upload_bf16_vec(aux);
+        eng_v.reset_slot(0, 10, stream);
+        eng_r.reset_slot(0, 10, stream);
+        auto d_sl = upload_vec(std::vector<int32_t>{0});
+        auto d_ap = upload_vec(std::vector<int32_t>{10});
+        auto d_ac = upload_vec(std::vector<uint32_t>{static_cast<uint32_t>(ACC)});
+        eng_v.prewarm_ctx_gemm_plan(lt, STRIDE);
+        eng_v.materialize_ctx_kv_verify_batch(lt, stream, d_aux.as<__nv_bfloat16>(), 1,
+                                              d_sl.as<int32_t>(), d_ap.as<int32_t>(), d_ac.as<uint32_t>(), STRIDE);
+
+        std::vector<int32_t> r_pos(ACC), r_sl(ACC, 0);
+        for (int i = 0; i < ACC; ++i) r_pos[i] = 10 + i;
+        eng_r.materialize_ctx_kv_ragged(lt, stream, d_aux.as<__nv_bfloat16>(), ACC, r_pos.data(), r_sl.data());
+        check_cuda(cudaStreamSynchronize(stream), "sync wide stride");
+
+        require(download_vec<int32_t>(eng_v.d_ring_valid_start, 1)[0] == 10 &&
+                download_vec<int32_t>(eng_v.d_ring_valid_end, 1)[0] == 30,
+                "wide verify_stride ring bounds mismatch");
+        const size_t slot_elems = static_cast<size_t>(cfg.sliding_window) * cfg.kv_dim();
+        std::vector<uint16_t> kv_v(slot_elems), kv_r(slot_elems);
+        check_cuda(cudaMemcpy(kv_v.data(), eng_v.k_ring[1].ptr, slot_elems * 2, cudaMemcpyDeviceToHost), "dl wv");
+        check_cuda(cudaMemcpy(kv_r.data(), eng_r.k_ring[1].ptr, slot_elems * 2, cudaMemcpyDeviceToHost), "dl wr");
+        for (int i = 0; i < ACC; ++i) {
+            int rp = (10 + i) % cfg.sliding_window;
+            for (int c = 0; c < cfg.kv_dim(); ++c) {
+                require(kv_v[rp * cfg.kv_dim() + c] == kv_r[rp * cfg.kv_dim() + c], "wide stride k mismatch");
+            }
+        }
+    }
+
+    // 3. Invalid verify_stride fast-fail & anchor near INT_MAX signed-overflow guard.
+    {
+        auto aux = random_bf16(rng, static_cast<size_t>(4 * K_ctx) * H, 0.1f);
+        auto d_aux = upload_bf16_vec(aux);
+        auto d_sl = upload_vec(std::vector<int32_t>{0});
+        auto d_ap = upload_vec(std::vector<int32_t>{INT_MAX - 2});
+        auto d_ac = upload_vec(std::vector<uint32_t>{4u});
+        bool caught_neg = false, caught_big = false;
+        try {
+            eng_v.materialize_ctx_kv_verify_batch(lt, stream, d_aux.as<__nv_bfloat16>(), 1,
+                                                  d_sl.as<int32_t>(), d_ap.as<int32_t>(), d_ac.as<uint32_t>(), -1);
+        } catch (const std::runtime_error&) { caught_neg = true; }
+        try {
+            eng_v.materialize_ctx_kv_verify_batch(lt, stream, d_aux.as<__nv_bfloat16>(), 1,
+                                                  d_sl.as<int32_t>(), d_ap.as<int32_t>(), d_ac.as<uint32_t>(),
+                                                  eng_v.ctx_chunk_rows + 1);
+        } catch (const std::runtime_error&) { caught_big = true; }
+        require(caught_neg && caught_big, "invalid verify_stride did not throw");
+
+        eng_v.reset_slot(0, 7, stream);
+        eng_v.materialize_ctx_kv_verify_batch(lt, stream, d_aux.as<__nv_bfloat16>(), 1,
+                                              d_sl.as<int32_t>(), d_ap.as<int32_t>(), d_ac.as<uint32_t>(), 4);
+        check_cuda(cudaStreamSynchronize(stream), "sync INT_MAX guard");
+        require(download_vec<int32_t>(eng_v.d_ring_valid_end, 1)[0] == 7,
+                "anchor near INT_MAX overflowed ring state!");
+    }
+
+    std::printf("[PASS] Test 2C verify_stride (partial=4, wide=32, bounds fast-fail, INT_MAX overflow guard)\n");
+}
+
 // ============================================================================
 // Minimal Safetensors Reader & Test 3 (Real Qwen4-35B-A3B-DFlash2 Checkpoint)
 // ============================================================================
@@ -2034,6 +2180,7 @@ int main() {
         {
             test_elastic_pool_grow_and_trim(stream, lt);
             test_review_regressions(stream, lt);
+            test_verify_stride_and_overflow_guards(stream, lt);
         }
         {
             test_real_checkpoint_and_benchmark(stream, lt);

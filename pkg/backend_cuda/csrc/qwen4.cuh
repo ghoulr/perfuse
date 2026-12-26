@@ -3380,20 +3380,6 @@ struct Engine {
     DeviceBuf d_seq_resets;
     DeviceBuf d_ple_packed[2];
 
-    // Thread-safe typed bridge from opaque C handle to live Qwen4 Engine & stream
-    // for Phase-1 unit-test hooks (superseded by perfuse_cuda_configure_dflash2 in Phase 2).
-    using StateToEngineFn = Engine* (*)(uint64_t, cudaStream_t*);
-    static StateToEngineFn* state_to_engine_slot() {
-        static StateToEngineFn fn = nullptr;
-        return &fn;
-    }
-    static void publish_state_to_engine_fn(StateToEngineFn fn) {
-        __atomic_store_n(state_to_engine_slot(), fn, __ATOMIC_RELEASE);
-    }
-    static StateToEngineFn load_state_to_engine_fn() {
-        return __atomic_load_n(state_to_engine_slot(), __ATOMIC_ACQUIRE);
-    }
-
     Engine() {
         std::fill_n(dflash_tap_slot, 64, -1);
     }
@@ -4368,12 +4354,6 @@ struct Engine {
             slot.tokens.ensure(st.out_tokens_dev.bytes);
         }
         check_cuda(cudaStreamSynchronize(st.stream), "sync qwen4 init");
-        publish_state_to_engine_fn(
-            +[](uint64_t h, cudaStream_t* out_stream) -> Engine* {
-                auto* s = reinterpret_cast<State*>(static_cast<uintptr_t>(h));
-                if (out_stream) *out_stream = s->stream;
-                return s->qwen4.get();
-            });
     }
 
     template <typename State>
@@ -5787,44 +5767,3 @@ struct Engine {
 };
 
 } // namespace qwen4
-
-extern "C" int32_t perfuse_cuda_qwen4_test_configure_dflash_taps(
-    uint64_t handle, const uint32_t* layer_ids, int count
-) {
-    try {
-        auto fn = qwen4::Engine::load_state_to_engine_fn();
-        if (!handle || !fn) return -1;
-        qwen4::Engine* eng = fn(handle, nullptr);
-        if (!eng) return -1;
-        eng->configure_dflash_taps(layer_ids, count);
-        return 0;
-    } catch (...) {
-        return -1;
-    }
-}
-
-extern "C" int32_t perfuse_cuda_qwen4_test_copy_dflash_aux_hidden(
-    uint64_t handle, uint16_t* dst, size_t dst_elems, uint32_t* out_rows, uint64_t* out_bytes
-) {
-    try {
-        auto fn = qwen4::Engine::load_state_to_engine_fn();
-        if (!handle || !fn) return -1;
-        cudaStream_t stream = nullptr;
-        qwen4::Engine* eng = fn(handle, &stream);
-        if (!eng) return -1;
-        auto& q4 = *eng;
-        if (out_rows) *out_rows = static_cast<uint32_t>(q4.dflash_aux_hidden_rows);
-        if (out_bytes) *out_bytes = static_cast<uint64_t>(q4.dflash_aux_hidden.bytes);
-        const size_t rows = static_cast<size_t>(q4.dflash_aux_hidden_rows);
-        const size_t need = rows * static_cast<size_t>(q4.dflash_num_taps) *
-            static_cast<size_t>(q4.model_cfg.hidden_size);
-        if (need == 0) return 0;
-        if (!dst || dst_elems < need) return -1;
-        check_cuda(cudaStreamSynchronize(stream), "sync stream before copy dflash aux hidden");
-        check_cuda(cudaMemcpy(dst, q4.dflash_aux_hidden.ptr, need * sizeof(uint16_t),
-                              cudaMemcpyDeviceToHost), "copy dflash aux hidden D2H");
-        return 0;
-    } catch (...) {
-        return -1;
-    }
-}

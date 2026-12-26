@@ -84,6 +84,8 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_ngram.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/speculative_proposer.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_mtp_rounds.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_dflash2.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_dflash2_rounds.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/kv_transfer.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/state_cache.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/q5_k.cuh"

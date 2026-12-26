@@ -26,6 +26,14 @@ shareable extern service CudaFfi {
     fn configure_exl3(handle: u64) -> i32 = "perfuse_cuda_configure_exl3"
     fn configure_qwen4(handle: u64, config: core.Qwen4Config, model_dir: [u8]) -> i32 = "perfuse_cuda_configure_qwen4"
     fn configure_qwen4_mtp_policy(handle: u64, ngram_size: u32, ngram_window: u32, vocab_blocks: u32, wide_suffix: u32) -> i32 = "perfuse_cuda_configure_qwen4_mtp_policy"
+    fn configure_dflash2(handle: u64, config: core.DFlash2Config, ngram_size: u32, ngram_window: u32, wide_suffix: u32) -> i32 = "perfuse_cuda_configure_dflash2"
+    fn load_dflash2_weight(
+        handle: u64,
+        name: [u8],
+        dtype_code: u32,
+        shape: [i64],
+        data: [u8],
+    ) -> i32 = "perfuse_cuda_load_dflash2_weight"
     fn configure_kv_cache_dtype(handle: u64, kv_cache_dtype: u32) -> i32 = "perfuse_cuda_configure_kv_cache_dtype"
     fn configure_gpu_kv_blocks(handle: u64, gpu_kv_blocks: u32) -> i32 = "perfuse_cuda_configure_gpu_kv_blocks"
     fn configure_eos_tokens(handle: u64, eos_ids: [u32]) -> i32 = "perfuse_cuda_configure_eos_tokens"
@@ -333,6 +341,21 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
         let wide = if config.wide_suffix { 1u32 } else { 0u32 }
         if CudaFfi.configure_qwen4_mtp_policy(handle, size, config.ngram_window, blocks, wide) != 0i32 {
             fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
+        }
+    }
+
+    fn configure_dflash2(handle: u64, config: core.DFlash2Config, mtp_config: core.MtpConfig) fails { core.EngineError } {
+        let size = if mtp_config.ngram_size is .Some(n) { n } else { 0xFFFFFFFFu32 }
+        let wide = if mtp_config.wide_suffix { 1u32 } else { 0u32 }
+        if CudaFfi.configure_dflash2(handle, config, size, mtp_config.ngram_window, wide) != 0i32 {
+            fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
+        }
+    }
+
+    fn load_dflash2_weight(handle: u64, name: [u8], dtype: core.DType, shape: [i64], data: [u8]) fails { core.EngineError } {
+        let rc = CudaFfi.load_dflash2_weight(handle, name, dtype.code(), shape, data)
+        if rc != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
         }
     }
 

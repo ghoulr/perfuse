@@ -1942,7 +1942,22 @@ struct StepMetadata {
 #include "qwen4.cuh"
 #include "qwen4_mtp.cuh"
 #include "qwen4_mtp_rounds.cuh"
+#include "qwen4_dflash2.cuh"
+#include "qwen4_dflash2_rounds.cuh"
 #include "state_cache.cuh"
+
+static_assert(sizeof(PerfuseCudaDFlash2Config) == 112,
+              "PerfuseCudaDFlash2Config ABI layout must be 112 bytes");
+static_assert(alignof(PerfuseCudaDFlash2Config) == 4,
+              "PerfuseCudaDFlash2Config ABI alignment must be 4 bytes");
+static_assert(offsetof(PerfuseCudaDFlash2Config, num_target_layers) == 56,
+              "PerfuseCudaDFlash2Config::num_target_layers offset mismatch");
+static_assert(offsetof(PerfuseCudaDFlash2Config, use_block_verification) == 60,
+              "PerfuseCudaDFlash2Config::use_block_verification offset mismatch");
+static_assert(offsetof(PerfuseCudaDFlash2Config, rope_theta) == 64,
+              "PerfuseCudaDFlash2Config::rope_theta offset mismatch");
+static_assert(offsetof(PerfuseCudaDFlash2Config, target_layer_ids) == 80,
+              "PerfuseCudaDFlash2Config::target_layer_ids offset mismatch");
 
 struct PenaltyStatePool {
     int vocab_size = 0;
@@ -2140,6 +2155,9 @@ struct Qwen3CudaState {
     std::unique_ptr<qwen4::Engine> qwen4;
     std::unique_ptr<qwen4_mtp::Engine> qwen4_mtp;
     std::unique_ptr<qwen4_mtp::RoundsEngine> qwen4_mtp_rounds;
+    std::unique_ptr<qwen4_dflash2::DFlash2Engine> qwen4_dflash2;
+    std::unique_ptr<qwen4_dflash2::RoundsEngine> qwen4_dflash2_rounds;
+    PerfuseCudaDFlash2Config dflash2_raw_cfg{};
     exl3::Workspace exl_scratch;
     size_t exl_inputs = 0, exl_outputs = 0;
     DeviceBuf embed_tokens;
@@ -2202,6 +2220,9 @@ struct Qwen3CudaState {
             if (qwen4_mtp && qwen4_mtp->initialized) {
                 total += qwen4_mtp->carry_hidden.bytes;
                 total += qwen4_mtp->qsa_raw_k_hist.bytes;
+            }
+            if (qwen4_dflash2 && qwen4_dflash2->finalized) {
+                total += static_cast<size_t>(qwen4_dflash2->pool_capacity) * qwen4_dflash2->slot_bytes();
             }
         }
         total += penalty_state.gen_counts.bytes + penalty_state.prompt_seen.bytes;
@@ -2290,6 +2311,8 @@ struct Qwen3CudaState {
         if (qwen4 && qwen4->ple_stream) cudaStreamSynchronize(qwen4->ple_stream);
         ckpt_pool.destroy();
         kv_pool.destroy();
+        qwen4_dflash2_rounds.reset();
+        qwen4_dflash2.reset();
         qwen4_mtp_rounds.reset();
         qwen4_mtp.reset();
         qwen4.reset();
@@ -3415,6 +3438,14 @@ struct Qwen3CudaState {
             if (qwen4_mtp_rounds) {
                 qwen4_mtp_rounds->finalize(*this, *qwen4, *qwen4_mtp);
             }
+            if (qwen4_dflash2) {
+                qwen4->configure_dflash_taps(
+                    dflash2_raw_cfg.target_layer_ids,
+                    static_cast<int>(dflash2_raw_cfg.num_target_layers));
+                qwen4_dflash2->finalize(stream, lt_handle);
+                qwen4_dflash2->ensure_pool_capacity(qwen4->pool_capacity, stream);
+                qwen4_dflash2_rounds->finalize(*this, *qwen4, *qwen4_dflash2);
+            }
             init_state_pools();
             raw_weights.clear();
             finalized = true;
@@ -3779,6 +3810,12 @@ struct Qwen3CudaState {
                 positions_ptr, query_starts_ptr, context_lens_ptr,
                 seq_ids_ptr, num_seqs, vision_seqs);
         }
+        if (qwen4_dflash2_rounds) {
+            qwen4_dflash2_rounds->validate_submit_step(
+                *qwen4,
+                positions_ptr, query_starts_ptr, context_lens_ptr,
+                seq_ids_ptr, num_seqs, vision_seqs);
+        }
 
         const size_t T = token_ids_len, NS = sample_token_indices_len;
         const size_t stride = (is_canonical_decode || use_qwen4_decode_graph)
@@ -3932,7 +3969,7 @@ struct Qwen3CudaState {
         try {
         if (qwen4) {
             StepSlot& prev_slot = slots[next_slot ^ 1];
-            if (qwen4_mtp_rounds) q4_rounds_mutated = true;
+            if (qwen4_mtp_rounds || qwen4_dflash2_rounds) q4_rounds_mutated = true;
             qwen4->prepare_step_host(next_slot, token_ids_ptr, prev_sample_slots_ptr, prev_sample_slots_len,
                                      prev_slot.tokens.as<uint32_t>(), prev_slot.copied,
                                      T, query_starts_ptr, context_lens_ptr,
@@ -3945,6 +3982,17 @@ struct Qwen3CudaState {
                         int slot_id = qwen4->find_seq_slot(seq_ids_ptr[s]);
                         qwen4_mtp->invalidate_seq(slot_id);
                         if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot_id);
+                    }
+                }
+            }
+            if (qwen4_dflash2) {
+                qwen4_dflash2->ensure_pool_capacity(qwen4->pool_capacity, stream);
+                for (size_t s = 0; s < num_seqs; ++s) {
+                    uint32_t q_len = query_starts_ptr[s + 1] - query_starts_ptr[s];
+                    if (context_lens_ptr[s] == q_len) {
+                        int slot_id = qwen4->find_seq_slot(seq_ids_ptr[s]);
+                        qwen4_dflash2->reset_slot(slot_id, 0, stream);
+                        if (qwen4_dflash2_rounds) qwen4_dflash2_rounds->invalidate_seq(slot_id);
                     }
                 }
             }
@@ -4036,6 +4084,15 @@ struct Qwen3CudaState {
                 StepMetadata(d_meta_packed.ptr, T, NS, num_seqs),
                 vision_ptr, vision_len, media.count ? &media : nullptr);
         }
+        if (qwen4_dflash2_rounds) {
+            qwen4_dflash2_rounds->auto_prime_after_step(
+                *this, *qwen4, *qwen4_dflash2, next_slot,
+                T, step_prev_tokens,
+                query_starts_ptr, context_lens_ptr,
+                seq_ids_ptr, num_seqs,
+                StepMetadata(d_meta_packed.ptr, T, NS, num_seqs),
+                vision_ptr, vision_len);
+        }
         check_cuda(cudaEventRecord(slot.computed, stream), "record compute");
         check_cuda(cudaStreamWaitEvent(copy_stream, slot.computed, 0), "wait for samples");
         if (NS) {
@@ -4044,11 +4101,12 @@ struct Qwen3CudaState {
         }
         check_cuda(cudaEventRecord(slot.copied, copy_stream), "record copy");
         } catch (...) {
-            if (q4_rounds_mutated && qwen4 && qwen4_mtp && qwen4_mtp_rounds) {
+            if (q4_rounds_mutated && qwen4) {
                 for (size_t s = 0; s < num_seqs; ++s) {
                     int slot_id = qwen4->find_seq_slot(seq_ids_ptr[s]);
-                    qwen4_mtp->invalidate_seq(slot_id);
-                    qwen4_mtp_rounds->invalidate_seq(slot_id);
+                    if (qwen4_mtp) qwen4_mtp->invalidate_seq(slot_id);
+                    if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot_id);
+                    if (qwen4_dflash2_rounds) qwen4_dflash2_rounds->invalidate_seq(slot_id);
                 }
             }
             throw;
@@ -4077,6 +4135,7 @@ struct Qwen3CudaState {
         cudaError_t sync_rc = cudaEventSynchronize(slot.copied);
         if (sync_rc != cudaSuccess) {
             if (qwen4_mtp_rounds && qwen4_mtp) qwen4_mtp->poisoned = true;
+            if (qwen4_dflash2_rounds) qwen4_dflash2_rounds->poisoned = true;
             check_cuda(sync_rc, "collect step");
         }
         if (slot.count != count || (count && !tokens)) throw std::runtime_error("collect_step output length mismatch");
@@ -4144,11 +4203,13 @@ struct Qwen3CudaState {
         if (!finalized || !qwen4) {
             throw std::runtime_error("Qwen4 model is not finalized");
         }
-        if (qwen4_mtp_rounds && qwen4_mtp_rounds->pending) {
-            throw std::runtime_error("cannot save prefix snapshot while an MTP round is pending");
+        if ((qwen4_mtp_rounds && qwen4_mtp_rounds->pending) ||
+            (qwen4_dflash2_rounds && qwen4_dflash2_rounds->pending)) {
+            throw std::runtime_error("cannot save prefix snapshot while a speculative round is pending");
         }
-        if (qwen4_mtp && qwen4_mtp->poisoned) {
-            throw std::runtime_error("Qwen4 MTP engine is poisoned after a CUDA stream failure");
+        if ((qwen4_mtp && qwen4_mtp->poisoned) ||
+            (qwen4_dflash2_rounds && qwen4_dflash2_rounds->poisoned)) {
+            throw std::runtime_error("Qwen4 speculative engine is poisoned after a CUDA stream failure");
         }
         if (prefix_len == 0 || prefix_len > cfg.max_seq_len || static_cast<int64_t>(prefix_len) > total_kv_slots) {
             throw std::runtime_error("prefix_len out of range for prefix snapshot");
@@ -4182,6 +4243,12 @@ struct Qwen3CudaState {
                 throw std::runtime_error("save_prefix_snapshot prefix_len does not match MTP committed length");
             }
         }
+        if (qwen4_dflash2_rounds && qwen4_dflash2_rounds->initialized) {
+            if (static_cast<size_t>(slot) >= qwen4_dflash2_rounds->progress.size() ||
+                qwen4_dflash2_rounds->progress[slot].length != prefix_len) {
+                throw std::runtime_error("save_prefix_snapshot prefix_len does not match DFlash2 committed length");
+            }
+        }
         size_t ple_ctx = 0;
         if (qwen4->has_ple) {
             ple_ctx = static_cast<size_t>(qwen4->cfg.ngram_size - 1);
@@ -4208,11 +4275,14 @@ struct Qwen3CudaState {
         if (!finalized || !qwen4) {
             throw std::runtime_error("Qwen4 model is not finalized");
         }
-        if (slots[0].pending || slots[1].pending || (qwen4_mtp_rounds && qwen4_mtp_rounds->pending)) {
-            throw std::runtime_error("cannot restore prefix snapshot while a step or MTP round is pending");
+        if (slots[0].pending || slots[1].pending ||
+            (qwen4_mtp_rounds && qwen4_mtp_rounds->pending) ||
+            (qwen4_dflash2_rounds && qwen4_dflash2_rounds->pending)) {
+            throw std::runtime_error("cannot restore prefix snapshot while a step or speculative round is pending");
         }
-        if (qwen4_mtp && qwen4_mtp->poisoned) {
-            throw std::runtime_error("Qwen4 MTP engine is poisoned after a CUDA stream failure");
+        if ((qwen4_mtp && qwen4_mtp->poisoned) ||
+            (qwen4_dflash2_rounds && qwen4_dflash2_rounds->poisoned)) {
+            throw std::runtime_error("Qwen4 speculative engine is poisoned after a CUDA stream failure");
         }
         const auto& snap = qwen4->prefix_snapshot;
         if (!prefix_len || snap.prefix_len != prefix_len) {
@@ -4240,11 +4310,22 @@ struct Qwen3CudaState {
                 }
                 qwen4_mtp_rounds->progress[slot] = {prefix_len};
             }
+            if (qwen4_dflash2 && qwen4_dflash2->finalized) {
+                qwen4_dflash2->ensure_pool_capacity(qwen4->pool_capacity, stream);
+                qwen4_dflash2->reset_slot(slot, static_cast<int32_t>(prefix_len), stream);
+            }
+            if (qwen4_dflash2_rounds && qwen4_dflash2_rounds->initialized) {
+                if (qwen4_dflash2_rounds->progress.size() < static_cast<size_t>(qwen4->pool_capacity)) {
+                    qwen4_dflash2_rounds->progress.resize(static_cast<size_t>(qwen4->pool_capacity));
+                }
+                qwen4_dflash2_rounds->progress[slot] = {prefix_len, 0u, 0u};
+            }
             qwen4_committed_len[seq_id] = prefix_len;
         } catch (...) {
             if (stream) cudaStreamSynchronize(stream);
             if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot);
             if (qwen4_mtp) qwen4_mtp->invalidate_seq(slot);
+            if (qwen4_dflash2_rounds) qwen4_dflash2_rounds->invalidate_seq(slot);
             qwen4->release_seq(seq_id);
             throw;
         }
@@ -4385,11 +4466,18 @@ struct Qwen3CudaState {
                     gpu_only_page_bytes += qsa_page;
                 }
             }
+#if CUDART_VERSION >= 12080
             if (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized && qwen4_mtp_rounds->d_history.ptr) {
                 const uint32_t hist_page = block_size * static_cast<uint32_t>(sizeof(uint32_t));
                 planes.emplace_back(qwen4_mtp_rounds->d_history.ptr, hist_page);
                 gpu_only_page_bytes += hist_page;
             }
+            if (qwen4_dflash2_rounds && qwen4_dflash2_rounds->initialized && qwen4_dflash2_rounds->d_history.ptr) {
+                const uint32_t hist_page = block_size * static_cast<uint32_t>(sizeof(uint32_t));
+                planes.emplace_back(qwen4_dflash2_rounds->d_history.ptr, hist_page);
+                gpu_only_page_bytes += hist_page;
+            }
+#endif
             if (is_tiered) {
                 tiered_gpu_kv_total_bytes += gpu_only_page_bytes * static_cast<size_t>(num_kv_blocks);
                 constexpr size_t MIB = 1024ULL * 1024ULL;
@@ -4533,11 +4621,13 @@ struct Qwen3CudaState {
         if (!finalized || !qwen4) {
             throw std::runtime_error("checkpoint_save requires a finalized Qwen4 model");
         }
-        if (qwen4_mtp_rounds && qwen4_mtp_rounds->pending) {
-            throw std::runtime_error("cannot save checkpoint while an MTP round is pending");
+        if ((qwen4_mtp_rounds && qwen4_mtp_rounds->pending) ||
+            (qwen4_dflash2_rounds && qwen4_dflash2_rounds->pending)) {
+            throw std::runtime_error("cannot save checkpoint while a speculative round is pending");
         }
-        if (qwen4_mtp && qwen4_mtp->poisoned) {
-            throw std::runtime_error("Qwen4 MTP engine is poisoned after a CUDA stream failure");
+        if ((qwen4_mtp && qwen4_mtp->poisoned) ||
+            (qwen4_dflash2_rounds && qwen4_dflash2_rounds->poisoned)) {
+            throw std::runtime_error("Qwen4 speculative engine is poisoned after a CUDA stream failure");
         }
         if (prefix_len == 0 || prefix_len > cfg.max_seq_len || static_cast<int64_t>(prefix_len) > total_kv_slots) {
             throw std::runtime_error("prefix_len out of range for checkpoint_save");
@@ -4556,6 +4646,12 @@ struct Qwen3CudaState {
             if (static_cast<size_t>(slot) >= qwen4_mtp_rounds->progress.size() ||
                 qwen4_mtp_rounds->progress[slot].length != prefix_len) {
                 throw std::runtime_error("checkpoint_save prefix_len does not match MTP committed length");
+            }
+        }
+        if (qwen4_dflash2_rounds && qwen4_dflash2_rounds->initialized) {
+            if (static_cast<size_t>(slot) >= qwen4_dflash2_rounds->progress.size() ||
+                qwen4_dflash2_rounds->progress[slot].length != prefix_len) {
+                throw std::runtime_error("checkpoint_save prefix_len does not match DFlash2 committed length");
             }
         }
 
@@ -4612,6 +4708,18 @@ struct Qwen3CudaState {
                 entry.mtp_progress_period = qwen4_mtp_rounds->d_history.ptr ? pr.period : 0u;
             }
         }
+        if (qwen4_dflash2_rounds && qwen4_dflash2_rounds->initialized) {
+            if (static_cast<size_t>(slot) < qwen4_dflash2_rounds->progress.size()) {
+                const auto& pr = qwen4_dflash2_rounds->progress[slot];
+                entry.mtp_progress_len = pr.length;
+                entry.mtp_progress_anchor = pr.anchor;
+#if CUDART_VERSION >= 12080
+                entry.mtp_progress_period = qwen4_dflash2_rounds->d_history.ptr ? pr.period : 0u;
+#else
+                entry.mtp_progress_period = 0u;
+#endif
+            }
+        }
 
         entry.ensure_sync_objects();
         entry.gpu_buf = ckpt_pool.acquire_gpu_buffer();
@@ -4640,11 +4748,14 @@ struct Qwen3CudaState {
         if (!finalized || !qwen4) {
             throw std::runtime_error("checkpoint_restore requires a finalized Qwen4 model");
         }
-        if (slots[0].pending || slots[1].pending || (qwen4_mtp_rounds && qwen4_mtp_rounds->pending)) {
-            throw std::runtime_error("cannot restore checkpoint while a step or MTP round is pending");
+        if (slots[0].pending || slots[1].pending ||
+            (qwen4_mtp_rounds && qwen4_mtp_rounds->pending) ||
+            (qwen4_dflash2_rounds && qwen4_dflash2_rounds->pending)) {
+            throw std::runtime_error("cannot restore checkpoint while a step or speculative round is pending");
         }
-        if (qwen4_mtp && qwen4_mtp->poisoned) {
-            throw std::runtime_error("Qwen4 MTP engine is poisoned after a CUDA stream failure");
+        if ((qwen4_mtp && qwen4_mtp->poisoned) ||
+            (qwen4_dflash2_rounds && qwen4_dflash2_rounds->poisoned)) {
+            throw std::runtime_error("Qwen4 speculative engine is poisoned after a CUDA stream failure");
         }
         auto it = ckpt_pool.entries.find(ckpt_id);
         if (it == ckpt_pool.entries.end()) {
@@ -4718,11 +4829,30 @@ struct Qwen3CudaState {
                     qwen4_mtp_rounds->d_history.ptr ? entry.mtp_progress_period : 0u
                 };
             }
+            if (qwen4_dflash2 && qwen4_dflash2->finalized) {
+                qwen4_dflash2->ensure_pool_capacity(qwen4->pool_capacity, stream);
+                qwen4_dflash2->reset_slot(slot, static_cast<int32_t>(prefix_len), stream);
+            }
+            if (qwen4_dflash2_rounds && qwen4_dflash2_rounds->initialized) {
+                if (qwen4_dflash2_rounds->progress.size() < static_cast<size_t>(qwen4->pool_capacity)) {
+                    qwen4_dflash2_rounds->progress.resize(static_cast<size_t>(qwen4->pool_capacity));
+                }
+                qwen4_dflash2_rounds->progress[slot] = {
+                    entry.mtp_progress_len ? entry.mtp_progress_len : prefix_len,
+                    entry.mtp_progress_anchor,
+#if CUDART_VERSION >= 12080
+                    qwen4_dflash2_rounds->d_history.ptr ? entry.mtp_progress_period : 0u
+#else
+                    0u
+#endif
+                };
+            }
             qwen4_committed_len[seq_id] = prefix_len;
         } catch (...) {
             if (stream) cudaStreamSynchronize(stream);
             if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot);
             if (qwen4_mtp) qwen4_mtp->invalidate_seq(slot);
+            if (qwen4_dflash2_rounds) qwen4_dflash2_rounds->invalidate_seq(slot);
             qwen4->release_seq(seq_id);
             throw;
         }
@@ -4863,7 +4993,7 @@ int32_t perfuse_cuda_configure_draft(uint64_t handle, uint32_t vocab_size) {
     clear_error();
     try {
         auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
-        if (!state || state->finalized || state->draft || !state->raw_weights.empty()) {
+        if (!state || state->finalized || state->draft || state->qwen4_dflash2 || !state->raw_weights.empty()) {
             throw std::runtime_error("configure speculation once before loading weights");
         }
         if (state->qwen4 || CUDART_VERSION < 12080 || state->cfg.use_fp8 || state->cfg.head_dim != 128 ||
@@ -4968,6 +5098,9 @@ int32_t perfuse_cuda_configure_qwen4_mtp(uint64_t handle) {
         if (!state->qwen4 || state->finalized || !state->raw_weights.empty()) {
             throw std::runtime_error("Qwen4 MTP must be configured after Qwen4 and before weights");
         }
+        if (state->qwen4_dflash2) {
+            throw std::runtime_error("Qwen4 MTP cannot be combined with DFlash2");
+        }
         if (!state->qwen4_mtp) {
             state->qwen4_mtp = std::make_unique<qwen4_mtp::Engine>();
         }
@@ -4996,6 +5129,9 @@ int32_t perfuse_cuda_configure_qwen4_mtp_policy(uint64_t handle, uint32_t ngram_
         auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
         if (!state->qwen4 || state->finalized || !state->raw_weights.empty()) {
             throw std::runtime_error("Qwen4 MTP rounds must be configured after Qwen4 and before weights");
+        }
+        if (state->qwen4_dflash2) {
+            throw std::runtime_error("Qwen4 MTP rounds cannot be combined with DFlash2");
         }
         if (ngram_size != UINT32_MAX && ngram_size > PERFUSE_CUDA_MTP_MAX_SUFFIX) {
             throw std::runtime_error("--ngram-size must be in 0..128");
@@ -5027,6 +5163,160 @@ int32_t perfuse_cuda_configure_qwen4_mtp_policy(uint64_t handle, uint32_t ngram_
         rounds.require_subset_head = vocab_blocks != UINT32_MAX && vocab_blocks != 0;
         rounds.draft_head.active_blocks = vocab_blocks == UINT32_MAX
             ? qwen4_mtp::HEAD_ACTIVE_BLOCKS : static_cast<int>(vocab_blocks);
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_configure_dflash2(
+    uint64_t handle,
+    const PerfuseCudaDFlash2Config* config,
+    uint32_t ngram_size,
+    uint32_t ngram_window,
+    uint32_t wide_suffix
+) {
+    clear_error();
+    if (!handle || !config) { set_error("invalid DFlash2 configuration"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        if (!state->qwen4) {
+            throw std::runtime_error("DFlash2 requires a Qwen4 target model");
+        }
+        if (state->finalized || !state->raw_weights.empty()) {
+            throw std::runtime_error("DFlash2 must be configured before loading weights and finalize");
+        }
+        if (state->qwen4_mtp || state->qwen4_mtp_rounds || state->draft || state->eagle) {
+            throw std::runtime_error("DFlash2 is mutually exclusive with MTP and EAGLE3/ngram speculation");
+        }
+        if (state->qwen4_dflash2 || state->qwen4_dflash2_rounds) {
+            throw std::runtime_error("DFlash2 is already configured");
+        }
+        if (ngram_size != UINT32_MAX && ngram_size > PERFUSE_CUDA_MTP_MAX_SUFFIX) {
+            throw std::runtime_error("--ngram-size must be in 0..128");
+        }
+        if (!ngram_window || ngram_window > INT32_MAX) {
+            throw std::runtime_error("--ngram-window must be a positive 32-bit signed integer");
+        }
+#if CUDART_VERSION < 12080
+        if (ngram_size != UINT32_MAX && ngram_size != 0) {
+            throw std::runtime_error("DFlash2 n-gram suffix lookup requires CUDA Toolkit 12.8 or newer");
+        }
+#endif
+        if (config->hidden_size != state->cfg.hidden_size) {
+            throw std::runtime_error("DFlash2 hidden_size does not match target model");
+        }
+        if (config->vocab_size != state->cfg.vocab_size) {
+            throw std::runtime_error("DFlash2 vocab_size does not match target model");
+        }
+        if (config->block_size < 2u || config->block_size - 1u > qwen4_spec::MAX_SPEC_DRAFTS) {
+            throw std::runtime_error("DFlash2 block_size must be in 2..33");
+        }
+        if (config->num_target_layers == 0u ||
+            config->num_target_layers > PERFUSE_CUDA_DFLASH2_MAX_TARGET_LAYERS) {
+            throw std::runtime_error("DFlash2 num_target_layers must be in 1..8");
+        }
+        uint64_t seen_taps = 0;
+        for (uint32_t i = 0; i < config->num_target_layers; ++i) {
+            const uint32_t lid = config->target_layer_ids[i];
+            if (lid >= state->cfg.num_hidden_layers || lid >= 64u) {
+                throw std::runtime_error("DFlash2 target_layer_ids entry out of range");
+            }
+            if (((seen_taps >> lid) & 1ULL) != 0) {
+                throw std::runtime_error("DFlash2 target_layer_ids contains duplicate layer id");
+            }
+            seen_taps |= (1ULL << lid);
+        }
+        if (!std::isfinite(config->rope_theta) || !(config->rope_theta > 0.0f) ||
+            !std::isfinite(config->rms_norm_eps) || !(config->rms_norm_eps > 0.0f) ||
+            !std::isfinite(config->output_multiplier) || !(config->output_multiplier > 0.0f) ||
+            !std::isfinite(config->final_logit_softcapping) || config->final_logit_softcapping < 0.0f) {
+            throw std::runtime_error("DFlash2 float hyperparameters are invalid");
+        }
+        auto check_i32 = [](uint32_t v, const char* field) -> int {
+            if (v > static_cast<uint32_t>(INT_MAX)) {
+                throw std::runtime_error(std::string("DFlash2 ") + field + " exceeds INT_MAX");
+            }
+            return static_cast<int>(v);
+        };
+
+        qwen4_dflash2::DFlash2Config df_cfg{};
+        df_cfg.hidden_size = check_i32(config->hidden_size, "hidden_size");
+        df_cfg.intermediate_size = check_i32(config->intermediate_size, "intermediate_size");
+        df_cfg.num_hidden_layers = check_i32(config->num_hidden_layers, "num_hidden_layers");
+        df_cfg.vocab_size = check_i32(config->vocab_size, "vocab_size");
+        df_cfg.num_attention_heads = check_i32(config->num_attention_heads, "num_attention_heads");
+        df_cfg.num_key_value_heads = check_i32(config->num_key_value_heads, "num_key_value_heads");
+        df_cfg.head_dim = check_i32(config->head_dim, "head_dim");
+        df_cfg.sliding_window = check_i32(config->sliding_window, "sliding_window");
+        df_cfg.block_size = check_i32(config->block_size, "block_size");
+        df_cfg.mask_token_id = check_i32(config->mask_token_id, "mask_token_id");
+        df_cfg.num_context_features = static_cast<int>(config->num_target_layers);
+        df_cfg.conv_kernel_size = check_i32(config->conv_kernel_size, "conv_kernel_size");
+        df_cfg.conv_group_size = check_i32(config->conv_group_size, "conv_group_size");
+        df_cfg.selector_rank = check_i32(config->selector_rank, "selector_rank");
+        df_cfg.selector_top_k = check_i32(config->selector_top_k, "selector_top_k");
+        df_cfg.rope_theta = config->rope_theta;
+        df_cfg.rms_norm_eps = config->rms_norm_eps;
+        df_cfg.output_multiplier = config->output_multiplier;
+        df_cfg.final_logit_softcapping = config->final_logit_softcapping;
+        df_cfg.is_causal = true;
+        df_cfg.use_gemma_norm = false;
+        df_cfg.max_batch = 16;
+
+        auto eng = std::make_unique<qwen4_dflash2::DFlash2Engine>();
+        eng->init(df_cfg);
+
+        auto rounds = std::make_unique<qwen4_dflash2::RoundsEngine>();
+        rounds->use_block_verification = (config->use_block_verification != 0u);
+#if CUDART_VERSION >= 12080
+        rounds->ngram_size = (ngram_size == UINT32_MAX) ? 24 : static_cast<int>(ngram_size);
+        rounds->ngram_window = static_cast<int>(ngram_window);
+        rounds->wide_suffix = (wide_suffix != 0u);
+#else
+        (void)wide_suffix;
+#endif
+
+        state->dflash2_raw_cfg = *config;
+        state->qwen4_dflash2 = std::move(eng);
+        state->qwen4_dflash2_rounds = std::move(rounds);
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_load_dflash2_weight(
+    uint64_t handle,
+    const uint8_t* name_ptr, size_t name_len,
+    uint32_t dtype_code,
+    const int64_t* shape_ptr, size_t shape_len,
+    const uint8_t* data_ptr, size_t data_len
+) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    if (!name_ptr || name_len == 0) { set_error("empty DFlash2 weight name"); return -1; }
+    if (shape_len > 0 && !shape_ptr) { set_error("null shape_ptr"); return -1; }
+    if (data_len > 0 && !data_ptr) { set_error("null data_ptr"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        if (state->finalized) {
+            throw std::runtime_error("cannot load DFlash2 weights after finalize");
+        }
+        if (!state->qwen4_dflash2) {
+            throw std::runtime_error("DFlash2 is not configured");
+        }
+        std::string name(reinterpret_cast<const char*>(name_ptr), name_len);
+        std::vector<int64_t> shape(shape_len);
+        for (size_t i = 0; i < shape_len; ++i) {
+            if (shape_ptr[i] < 0) {
+                throw std::runtime_error("negative dimension in DFlash2 weight: " + name);
+            }
+            shape[i] = shape_ptr[i];
+        }
+        state->qwen4_dflash2->load_weight(name, dtype_code, shape, data_ptr, data_len);
         return 0;
     } catch (const std::exception& e) {
         set_error(e.what());
@@ -5117,6 +5407,12 @@ int32_t perfuse_cuda_configure_eos_tokens(uint64_t handle, const uint32_t* eos_i
                 cudaStreamSynchronize(state->stream);
             }
             state->qwen4_mtp_rounds->invalidate_graphs();
+        }
+        if (state->qwen4_dflash2_rounds) {
+            if (state->qwen4_dflash2_rounds->pending && state->stream) {
+                cudaStreamSynchronize(state->stream);
+            }
+            state->qwen4_dflash2_rounds->invalidate_graphs();
         }
         return 0;
     } catch (const std::exception& e) {
@@ -5328,6 +5624,7 @@ int32_t perfuse_cuda_is_healthy(uint64_t handle) {
     auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
     if (!state->finalized) return 0;
     if (state->qwen4_mtp && state->qwen4_mtp->poisoned) return 0;
+    if (state->qwen4_dflash2_rounds && state->qwen4_dflash2_rounds->poisoned) return 0;
     if (cudaPeekAtLastError() != cudaSuccess) return 0;
     return 1;
 }
@@ -5383,12 +5680,19 @@ int32_t perfuse_cuda_working_pool_info(uint64_t handle, PerfuseCudaWorkingPoolIn
         const size_t mtp_slot = (state->qwen4_mtp && state->qwen4_mtp->initialized)
             ? state->qwen4_mtp->carry_slot_bytes(static_cast<int>(q4.cfg.hc_count * state->cfg.hidden_size))
             : 0;
+        const size_t dflash2_slot = (state->qwen4_dflash2 && state->qwen4_dflash2->finalized)
+            ? state->qwen4_dflash2->slot_bytes()
+            : 0;
+        const size_t dflash2_grow = (state->qwen4_dflash2 && state->qwen4_dflash2->finalized)
+            ? state->qwen4_dflash2->grow_transient_bytes(peak_cap)
+            : 0;
         info.active_slots = static_cast<uint32_t>(q4.seq_map.size());
         info.pool_capacity = static_cast<uint32_t>(cur_cap);
         info.max_graph_batch = static_cast<uint32_t>(qwen4::Engine::MAX_DECODE_GRAPH_BATCH);
-        info.slot_bytes = static_cast<uint64_t>(q4.recurrent_slot_bytes() + mtp_slot + penalty_slot);
+        info.slot_bytes = static_cast<uint64_t>(q4.recurrent_slot_bytes() + mtp_slot + dflash2_slot + penalty_slot);
         info.grow_overhead_bytes = static_cast<uint64_t>(
             q4.grow_transient_bytes(peak_cap)
+            + dflash2_grow
             + static_cast<size_t>(peak_cap) * (mtp_slot + penalty_slot)
             + (64ULL << 20));
     } else {
@@ -5419,6 +5723,7 @@ int32_t perfuse_cuda_trim_working_pool(uint64_t handle, uint32_t keep_slots, uin
     }
     if (state->slots[0].pending || state->slots[1].pending ||
         (state->qwen4_mtp_rounds && state->qwen4_mtp_rounds->pending) ||
+        (state->qwen4_dflash2_rounds && state->qwen4_dflash2_rounds->pending) ||
         (state->qwen4 && !state->qwen4->seq_map.empty()) ||
         !state->penalty_state.standalone_seq_map.empty()) {
         return 0;
@@ -5432,16 +5737,26 @@ int32_t perfuse_cuda_trim_working_pool(uint64_t handle, uint32_t keep_slots, uin
         const size_t before_bytes = state->working_pool_allocated_bytes();
         const int keep = static_cast<int>(std::min<uint32_t>(keep_slots, static_cast<uint32_t>(INT_MAX)));
         bool trimmed = false;
-        if (state->qwen4 && state->qwen4->pool_capacity > keep) {
+        const bool dflash2_needs_trim = (state->qwen4_dflash2 && state->qwen4_dflash2->finalized &&
+                                         state->qwen4_dflash2->pool_capacity > keep);
+        if (state->qwen4 && (state->qwen4->pool_capacity > keep || dflash2_needs_trim)) {
             if (state->qwen4_mtp_rounds) {
                 state->qwen4_mtp_rounds->invalidate_graphs();
             }
-            state->qwen4->trim_recurrent_pool_if_idle(keep, state->stream);
-            if (state->qwen4_mtp && state->qwen4_mtp->initialized) {
-                const int flat_dim = static_cast<int>(state->qwen4->cfg.hc_count * state->cfg.hidden_size);
-                state->qwen4_mtp->trim_carry_pool_if_idle(keep, flat_dim, state->stream);
+            if (state->qwen4_dflash2_rounds) {
+                state->qwen4_dflash2_rounds->invalidate_graphs();
             }
-            state->penalty_state.trim_pool_if_idle(keep, state->stream);
+            if (state->qwen4->pool_capacity > keep) {
+                state->qwen4->trim_recurrent_pool_if_idle(keep, state->stream);
+                if (state->qwen4_mtp && state->qwen4_mtp->initialized) {
+                    const int flat_dim = static_cast<int>(state->qwen4->cfg.hc_count * state->cfg.hidden_size);
+                    state->qwen4_mtp->trim_carry_pool_if_idle(keep, flat_dim, state->stream);
+                }
+                state->penalty_state.trim_pool_if_idle(keep, state->stream);
+            }
+            if (dflash2_needs_trim) {
+                (void)state->qwen4_dflash2->trim_pool_if_idle(keep, state->stream);
+            }
             trimmed = true;
         } else if (!state->qwen4 && state->penalty_state.capacity > std::max(4, keep)) {
             state->decode_graphs.clear();
@@ -5483,7 +5798,8 @@ int32_t perfuse_cuda_submit_step_masked(
     clear_error();
     if (handle == 0) { set_error("invalid model handle"); return -1; }
     auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-    const bool round_pending = state->qwen4_mtp_rounds && state->qwen4_mtp_rounds->pending;
+    const bool round_pending = (state->qwen4_mtp_rounds && state->qwen4_mtp_rounds->pending) ||
+                               (state->qwen4_dflash2_rounds && state->qwen4_dflash2_rounds->pending);
     try {
         if (!out_slot) throw std::runtime_error("null out_slot");
         *out_slot = state->submit_step(
@@ -5519,9 +5835,13 @@ int32_t perfuse_cuda_submit_step_masked(
                 state->qwen4->invalidate_decode();
                 state->qwen4->mtp_target_hidden_rows = 0;
                 state->qwen4->exported_layer_hidden_rows = 0;
+                state->qwen4->dflash_aux_hidden_rows = 0;
             }
             if (!sync_ok && state->qwen4_mtp) {
                 state->qwen4_mtp->poisoned = true;
+            }
+            if (!sync_ok && state->qwen4_dflash2_rounds) {
+                state->qwen4_dflash2_rounds->poisoned = true;
             }
         }
         set_error(e.what());
@@ -5612,7 +5932,9 @@ static void release_seq_impl(uint64_t handle, uint64_t seq_id, bool preserve_rng
     }
     state->penalty_state.release_seq(seq_id, state->qwen4 != nullptr);
     if (state->qwen4) {
-        if (state->qwen4_mtp_rounds && state->qwen4_mtp_rounds->pending && state->stream) {
+        if (((state->qwen4_mtp_rounds && state->qwen4_mtp_rounds->pending) ||
+             (state->qwen4_dflash2_rounds && state->qwen4_dflash2_rounds->pending)) &&
+            state->stream) {
             cudaStreamSynchronize(state->stream);
         }
         if (state->qwen4_mtp_rounds) {
@@ -5622,6 +5944,12 @@ static void release_seq_impl(uint64_t handle, uint64_t seq_id, bool preserve_rng
             }
         }
         if (state->qwen4_mtp) state->qwen4_mtp->invalidate_seq(state->qwen4->find_seq_slot(seq_id));
+        if (state->qwen4_dflash2_rounds) {
+            state->qwen4_dflash2_rounds->invalidate_seq(state->qwen4->find_seq_slot(seq_id));
+            if (!preserve_rng) {
+                state->qwen4_dflash2_rounds->erase_seq_rng(seq_id);
+            }
+        }
         state->qwen4_committed_len.erase(seq_id);
         if (state->has_pending_mtp_round_seq && state->last_mtp_round_seq_id == seq_id) {
             state->has_pending_mtp_round_seq = false;
@@ -5850,7 +6178,8 @@ int32_t perfuse_cuda_configure_qwen4_hidden_export(uint64_t handle, uint64_t lay
             throw std::runtime_error("hidden export requires a Qwen4 model");
         }
         if (state->slots[0].pending || state->slots[1].pending ||
-            (state->qwen4_mtp_rounds && state->qwen4_mtp_rounds->pending)) {
+            (state->qwen4_mtp_rounds && state->qwen4_mtp_rounds->pending) ||
+            (state->qwen4_dflash2_rounds && state->qwen4_dflash2_rounds->pending)) {
             throw std::runtime_error("cannot reconfigure hidden export while a step or round is pending");
         }
         state->qwen4->configure_layer_hidden_export(layer_mask);
@@ -5919,15 +6248,27 @@ int32_t perfuse_cuda_submit_speculative_round(
     std::vector<int> mutated_seq_slots;
     try {
         if (!out_slot) throw std::runtime_error("null out_slot");
-        if (!state->finalized || !state->qwen4 || !state->qwen4_mtp || !state->qwen4_mtp_rounds) {
+        if (!state->finalized || !state->qwen4) {
             throw std::runtime_error("Qwen4 speculative rounds mode is not enabled and finalized");
         }
-        *out_slot = state->qwen4_mtp_rounds->submit_speculative_round(
-            *state, *state->qwen4, *state->qwen4_mtp,
-            state->slots[0].pending || state->slots[1].pending,
-            seqs, num_seqs, block_tables, block_tables_len,
-            external_draft_tokens, external_draft_tokens_len,
-            mutated_gpu, mutated_seq_slots);
+        const bool any_step_pending = state->slots[0].pending || state->slots[1].pending;
+        if (state->qwen4_dflash2 && state->qwen4_dflash2_rounds) {
+            *out_slot = state->qwen4_dflash2_rounds->submit_speculative_round(
+                *state, *state->qwen4, *state->qwen4_dflash2,
+                any_step_pending,
+                seqs, num_seqs, block_tables, block_tables_len,
+                external_draft_tokens, external_draft_tokens_len,
+                mutated_gpu, mutated_seq_slots);
+        } else if (state->qwen4_mtp && state->qwen4_mtp_rounds) {
+            *out_slot = state->qwen4_mtp_rounds->submit_speculative_round(
+                *state, *state->qwen4, *state->qwen4_mtp,
+                any_step_pending,
+                seqs, num_seqs, block_tables, block_tables_len,
+                external_draft_tokens, external_draft_tokens_len,
+                mutated_gpu, mutated_seq_slots);
+        } else {
+            throw std::runtime_error("Qwen4 speculative rounds mode is not enabled and finalized");
+        }
         state->pending_spec_round_seqs.clear();
         state->pending_spec_round_seqs.reserve(num_seqs);
         for (size_t i = 0; i < num_seqs; ++i) {
@@ -5946,6 +6287,7 @@ int32_t perfuse_cuda_submit_speculative_round(
                 state->qwen4->invalidate_decode();
                 state->qwen4->mtp_target_hidden_rows = 0;
                 state->qwen4->exported_layer_hidden_rows = 0;
+                state->qwen4->dflash_aux_hidden_rows = 0;
             }
             if (state->qwen4_mtp) {
                 for (int sl : mutated_seq_slots) state->qwen4_mtp->invalidate_seq(sl);
@@ -5954,6 +6296,11 @@ int32_t perfuse_cuda_submit_speculative_round(
             if (state->qwen4_mtp_rounds) {
                 for (int sl : mutated_seq_slots) state->qwen4_mtp_rounds->invalidate_seq(sl);
                 state->qwen4_mtp_rounds->invalidate_graphs();
+            }
+            if (state->qwen4_dflash2_rounds) {
+                for (int sl : mutated_seq_slots) state->qwen4_dflash2_rounds->invalidate_seq(sl);
+                state->qwen4_dflash2_rounds->invalidate_graphs();
+                if (!sync_ok) state->qwen4_dflash2_rounds->poisoned = true;
             }
         }
         set_error(e.what());
@@ -5973,24 +6320,43 @@ int32_t perfuse_cuda_collect_speculative_round(
 ) {
     clear_error();
     if (!handle) { set_error("invalid model handle"); return -1; }
+    auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
     try {
-        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-        if (!state->finalized || !state->qwen4 || !state->qwen4_mtp || !state->qwen4_mtp_rounds) {
+        if (!state->finalized || !state->qwen4) {
             throw std::runtime_error("Qwen4 speculative rounds mode is not enabled and finalized");
         }
-        state->qwen4_mtp_rounds->collect_speculative_round(
-            *state, *state->qwen4, *state->qwen4_mtp, slot,
-            out_tokens, out_tokens_len, out_counts, out_counts_len,
-            out_suffix_ready, out_suffix_ready_len);
-        for (uint64_t sid : state->pending_spec_round_seqs) {
-            const int seq_slot = state->qwen4->find_seq_slot(sid);
-            if (seq_slot >= 0 && static_cast<size_t>(seq_slot) < state->qwen4_mtp_rounds->progress.size()) {
-                state->qwen4_committed_len[sid] = state->qwen4_mtp_rounds->progress[seq_slot].length;
+        if (state->qwen4_dflash2 && state->qwen4_dflash2_rounds) {
+            state->qwen4_dflash2_rounds->collect_speculative_round(
+                *state, *state->qwen4, slot,
+                out_tokens, out_tokens_len, out_counts, out_counts_len,
+                out_suffix_ready, out_suffix_ready_len);
+            for (uint64_t sid : state->pending_spec_round_seqs) {
+                const int seq_slot = state->qwen4->find_seq_slot(sid);
+                if (seq_slot >= 0 && static_cast<size_t>(seq_slot) < state->qwen4_dflash2_rounds->progress.size()) {
+                    state->qwen4_committed_len[sid] = state->qwen4_dflash2_rounds->progress[seq_slot].length;
+                }
             }
+        } else if (state->qwen4_mtp && state->qwen4_mtp_rounds) {
+            state->qwen4_mtp_rounds->collect_speculative_round(
+                *state, *state->qwen4, *state->qwen4_mtp, slot,
+                out_tokens, out_tokens_len, out_counts, out_counts_len,
+                out_suffix_ready, out_suffix_ready_len);
+            for (uint64_t sid : state->pending_spec_round_seqs) {
+                const int seq_slot = state->qwen4->find_seq_slot(sid);
+                if (seq_slot >= 0 && static_cast<size_t>(seq_slot) < state->qwen4_mtp_rounds->progress.size()) {
+                    state->qwen4_committed_len[sid] = state->qwen4_mtp_rounds->progress[seq_slot].length;
+                }
+            }
+        } else {
+            throw std::runtime_error("Qwen4 speculative rounds mode is not enabled and finalized");
         }
         state->pending_spec_round_seqs.clear();
         return 0;
     } catch (const std::exception& e) {
+        if ((state->qwen4_dflash2_rounds && !state->qwen4_dflash2_rounds->pending) ||
+            (state->qwen4_mtp_rounds && !state->qwen4_mtp_rounds->pending)) {
+            state->pending_spec_round_seqs.clear();
+        }
         set_error(e.what());
         return -1;
     }
@@ -6304,6 +6670,57 @@ void perfuse_cuda_destroy(uint64_t handle) {
     if (handle == 0) return;
     auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
     delete state;
+}
+
+int32_t perfuse_cuda_qwen4_test_configure_dflash_taps(
+    uint64_t handle, const uint32_t* layer_ids, int count
+) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        if (!state->qwen4) {
+            throw std::runtime_error("dflash taps require a Qwen4 model");
+        }
+        if (state->qwen4_dflash2) {
+            throw std::runtime_error("cannot override dflash taps while DFlash2 is configured");
+        }
+        state->qwen4->configure_dflash_taps(layer_ids, count);
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_qwen4_test_copy_dflash_aux_hidden(
+    uint64_t handle, uint16_t* dst, size_t dst_elems, uint32_t* out_rows, uint64_t* out_bytes
+) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        if (!state->qwen4) {
+            throw std::runtime_error("dflash aux hidden requires a Qwen4 model");
+        }
+        auto& q4 = *state->qwen4;
+        if (out_rows) *out_rows = static_cast<uint32_t>(q4.dflash_aux_hidden_rows);
+        if (out_bytes) *out_bytes = static_cast<uint64_t>(q4.dflash_aux_hidden.bytes);
+        const size_t rows = static_cast<size_t>(q4.dflash_aux_hidden_rows);
+        const size_t need = rows * static_cast<size_t>(q4.dflash_num_taps) *
+            static_cast<size_t>(q4.model_cfg.hidden_size);
+        if (need == 0) return 0;
+        if (!dst || dst_elems < need) {
+            throw std::runtime_error("copy_dflash_aux_hidden dst buffer null or too small");
+        }
+        check_cuda(cudaStreamSynchronize(state->stream), "sync stream before copy dflash aux hidden");
+        check_cuda(cudaMemcpy(dst, q4.dflash_aux_hidden.ptr, need * sizeof(uint16_t),
+                              cudaMemcpyDeviceToHost), "copy dflash aux hidden D2H");
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
 }
 
 } // extern "C"

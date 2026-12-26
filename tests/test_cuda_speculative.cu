@@ -41,6 +41,7 @@ __device__ inline float2 unpack2(__nv_bfloat162 v) { return __bfloat1622float2(v
 #include "qwen4_ngram.cuh"
 
 extern "C" void perfuse_cuda_qwen4_batch_graph_stats(uint64_t* captures, uint64_t* replays);
+extern "C" void perfuse_cuda_qwen4_dflash2_graph_stats(uint64_t* captures, uint64_t* replays);
 extern "C" int32_t perfuse_cuda_qwen4_test_configure_dflash_taps(uint64_t handle, const uint32_t* layer_ids, int count);
 extern "C" int32_t perfuse_cuda_qwen4_test_copy_dflash_aux_hidden(
     uint64_t handle, uint16_t* dst, size_t dst_elems, uint32_t* out_rows, uint64_t* out_bytes);
@@ -705,7 +706,10 @@ struct MiniQwen4Model {
                uint32_t hidden_size = 256, uint32_t hc_lowrank = 64,
                uint32_t num_hidden_layers = 4, uint32_t kv_blocks = 32,
                uint64_t layer_is_full_mask_override = 0,
-               bool save_host_hc_weights = false) {
+               bool save_host_hc_weights = false,
+               const PerfuseCudaDFlash2Config* dflash2_cfg = nullptr,
+               uint32_t dflash2_wide_suffix = 0,
+               uint32_t dflash2_seed = 909090u) {
         char tmpl[] = "/tmp/perfuse-spec-test-XXXXXX";
         char* d = mkdtemp(tmpl);
         require(d != nullptr, "mkdtemp failed");
@@ -783,6 +787,10 @@ struct MiniQwen4Model {
         if (with_mtp_rounds) {
             require_api(perfuse_cuda_configure_qwen4_mtp_policy(handle, ngram_size, 256, vocab_blocks, 0),
                         "configure_qwen4_mtp_policy");
+        }
+        if (dflash2_cfg) {
+            require_api(perfuse_cuda_configure_dflash2(handle, dflash2_cfg, ngram_size, 256, dflash2_wide_suffix),
+                        "configure_dflash2");
         }
 
         std::mt19937 rng(424242);
@@ -985,6 +993,61 @@ struct MiniQwen4Model {
             load_bf16(mp + "linear_fc1.bias", {4 * vh});
             load_bf16(mp + "linear_fc2.weight", {H, 4 * vh});
             load_bf16(mp + "linear_fc2.bias", {H});
+        }
+
+        if (dflash2_cfg) {
+            std::mt19937 df_rng(dflash2_seed);
+            std::normal_distribution<float> df_norm(0.0f, 0.10f);
+            auto load_df_bf16 = [&](const std::string& name, std::initializer_list<int64_t> shape,
+                                    float scale = 1.0f, float bias = 0.0f) {
+                std::vector<int64_t> sh(shape);
+                int64_t n = 1;
+                for (int64_t d : sh) n *= d;
+                std::vector<uint16_t> data(static_cast<size_t>(n));
+                for (int64_t i = 0; i < n; ++i) {
+                    data[i] = __bfloat16_as_ushort(__float2bfloat16(bias + scale * df_norm(df_rng)));
+                }
+                require_api(perfuse_cuda_load_dflash2_weight(
+                    handle, reinterpret_cast<const uint8_t*>(name.data()), name.size(),
+                    0u, sh.data(), sh.size(), reinterpret_cast<const uint8_t*>(data.data()), data.size() * 2),
+                    "load_dflash2_weight " + name);
+            };
+            const int64_t dh = dflash2_cfg->hidden_size;
+            const int64_t di = dflash2_cfg->intermediate_size;
+            const int64_t dv = dflash2_cfg->vocab_size;
+            const int64_t dq = static_cast<int64_t>(dflash2_cfg->num_attention_heads) * dflash2_cfg->head_dim;
+            const int64_t dkv = static_cast<int64_t>(dflash2_cfg->num_key_value_heads) * dflash2_cfg->head_dim;
+            const int64_t dd = dflash2_cfg->head_dim;
+            const int64_t dkt = dflash2_cfg->num_target_layers;
+            const int64_t dtaps = dflash2_cfg->conv_kernel_size;
+            const int64_t dg = dh / dflash2_cfg->conv_group_size;
+            const int64_t dconv_out = 2 * dtaps * dg;
+            const int64_t dr = dflash2_cfg->selector_rank;
+
+            load_df_bf16("model.fc.weight", {dh, dkt * dh}, 0.5f);
+            load_df_bf16("model.hidden_norm.weight", {dh}, 0.1f, 1.0f);
+            load_df_bf16("model.norm.weight", {dh}, 0.1f, 1.0f);
+            load_df_bf16("candidate_selector.hidden_projection.weight", {dr, dh}, 0.5f);
+            load_df_bf16("candidate_selector.predecessor_codebook", {dv, dr}, 0.5f);
+            load_df_bf16("candidate_selector.successor_codebook", {dv, dr}, 0.5f);
+            for (uint32_t l = 0; l < dflash2_cfg->num_hidden_layers; ++l) {
+                std::string p = "model.layers." + std::to_string(l) + ".";
+                load_df_bf16(p + "input_layernorm.weight", {dh}, 0.1f, 1.0f);
+                load_df_bf16(p + "post_attention_layernorm.weight", {dh}, 0.1f, 1.0f);
+                load_df_bf16(p + "attention_conv.base_kernel", {2, dtaps, dh}, 0.2f);
+                load_df_bf16(p + "attention_conv.kernel_projection.weight", {dconv_out, dh}, 0.2f);
+                load_df_bf16(p + "mlp_conv.base_kernel", {2, dtaps, dh}, 0.2f);
+                load_df_bf16(p + "mlp_conv.kernel_projection.weight", {dconv_out, dh}, 0.2f);
+                load_df_bf16(p + "self_attn.q_proj.weight", {dq, dh}, 0.5f);
+                load_df_bf16(p + "self_attn.k_proj.weight", {dkv, dh}, 0.5f);
+                load_df_bf16(p + "self_attn.v_proj.weight", {dkv, dh}, 0.5f);
+                load_df_bf16(p + "self_attn.o_proj.weight", {dh, dq}, 0.5f);
+                load_df_bf16(p + "self_attn.q_norm.weight", {dd}, 0.1f, 1.0f);
+                load_df_bf16(p + "self_attn.k_norm.weight", {dd}, 0.1f, 1.0f);
+                load_df_bf16(p + "mlp.gate_proj.weight", {di, dh}, 0.5f);
+                load_df_bf16(p + "mlp.up_proj.weight", {di, dh}, 0.5f);
+                load_df_bf16(p + "mlp.down_proj.weight", {dh, di}, 0.5f);
+            }
         }
 
         require_api(perfuse_cuda_finalize(handle, num_kv_blocks, block_size), "finalize");
@@ -6020,16 +6083,975 @@ void test_qwen4_dflash_taps() {
     std::printf("[PASS] Test 12c: Qwen4 DFlash2 layer taps [0,3,5] & [1,3,5] (independent CPU attn_hc.mix ref per tap, GDN+FullAttn, eager prefill, B=1 & B=2 Graph decode replay, verify forward, permuted order bit-exact, disable frees VRAM)\n");
 }
 
+// ============================================================================
+// Test 13: DFlash2 End-to-End Integration Suite (--only-dflash2-e2e)
+// ============================================================================
+static PerfuseCudaDFlash2Config make_synth_dflash2_cfg(
+    uint32_t H = 256, uint32_t V = 256, uint32_t block_size = 8,
+    uint32_t sliding_window = 64, uint8_t use_block_verif = 1
+) {
+    PerfuseCudaDFlash2Config c{};
+    c.hidden_size = H;
+    c.intermediate_size = H * 2;
+    c.num_hidden_layers = 2;
+    c.vocab_size = V;
+    c.num_attention_heads = 4;
+    c.num_key_value_heads = 2;
+    c.head_dim = 64;
+    c.sliding_window = sliding_window;
+    c.block_size = block_size;
+    c.mask_token_id = V - 1u;
+    c.conv_kernel_size = 2;
+    c.conv_group_size = 16;
+    c.selector_rank = 64;
+    c.selector_top_k = 16;
+    c.num_target_layers = 3;
+    c.use_block_verification = use_block_verif;
+    c.rope_theta = 10000000.0f;
+    c.rms_norm_eps = 1e-6f;
+    c.output_multiplier = 1.0f;
+    c.final_logit_softcapping = 0.0f;
+    c.target_layer_ids[0] = 0;
+    c.target_layer_ids[1] = 2;
+    c.target_layer_ids[2] = 3;
+    return c;
+}
+
+void test_dflash2_end_to_end() {
+    // --- 13a: 112B ABI, mutual exclusion with MTP/EAGLE3, and invalid config fast-fail ---
+    {
+        static_assert(sizeof(PerfuseCudaDFlash2Config) == 112, "PerfuseCudaDFlash2Config must be 112 bytes");
+        static_assert(alignof(PerfuseCudaDFlash2Config) == 4, "PerfuseCudaDFlash2Config must be 4-byte aligned");
+        static_assert(offsetof(PerfuseCudaDFlash2Config, num_target_layers) == 56, "offset num_target_layers");
+        static_assert(offsetof(PerfuseCudaDFlash2Config, use_block_verification) == 60, "offset use_block_verification");
+        static_assert(offsetof(PerfuseCudaDFlash2Config, rope_theta) == 64, "offset rope_theta");
+        static_assert(offsetof(PerfuseCudaDFlash2Config, target_layer_ids) == 80, "offset target_layer_ids");
+
+        PerfuseCudaModelConfig mcfg{};
+        mcfg.vocab_size = 256;
+        mcfg.hidden_size = 256;
+        mcfg.intermediate_size = 256;
+        mcfg.num_hidden_layers = 4;
+        mcfg.num_attention_heads = 4;
+        mcfg.num_key_value_heads = 2;
+        mcfg.head_dim = 64;
+        mcfg.max_seq_len = 256;
+        mcfg.rms_norm_eps = 1e-6f;
+        mcfg.rope_theta = 100000.0f;
+
+        PerfuseCudaQwen4Config qcfg{};
+        qcfg.layer_is_full_mask = (1ULL << 3);
+        qcfg.hc_count = 4;
+        qcfg.hc_lowrank = 64;
+        qcfg.linear_conv_kernel_dim = 4;
+        qcfg.linear_num_key_heads = 2;
+        qcfg.linear_num_value_heads = 2;
+        qcfg.linear_key_head_dim = 128;
+        qcfg.linear_value_head_dim = 128;
+        qcfg.num_experts = 4;
+        qcfg.num_experts_per_tok = 2;
+        qcfg.moe_intermediate_size = 128;
+        qcfg.shared_expert_intermediate_size = 128;
+        qcfg.rotary_dim = 32;
+        qcfg.indexer_n_heads = 4;
+        qcfg.indexer_kv_heads = 1;
+        qcfg.indexer_head_dim = 128;
+        qcfg.indexer_budget = 256;
+        qcfg.indexer_compress_ratio = 4;
+        qcfg.ple_layer_idx = -1;
+
+        const auto good_df = make_synth_dflash2_cfg();
+
+        // 1) DFlash2 without Qwen4 fails.
+        uint64_t h_no_q4 = 0;
+        require_api(perfuse_cuda_create(&mcfg, &h_no_q4), "13a create no_q4");
+        require(perfuse_cuda_configure_dflash2(h_no_q4, &good_df, 4, 256, 0) != 0, "13a dflash2 without qwen4 must fail");
+        perfuse_cuda_destroy(h_no_q4);
+
+        // 2) MTP configured first -> DFlash2 rejected.
+        uint64_t h_mtp = 0;
+        require_api(perfuse_cuda_create(&mcfg, &h_mtp), "13a create mtp");
+        require_api(perfuse_cuda_configure_exl3(h_mtp), "13a exl3");
+        require_api(perfuse_cuda_configure_qwen4(h_mtp, &qcfg, nullptr, 0), "13a q4");
+        require_api(perfuse_cuda_configure_qwen4_mtp(h_mtp), "13a mtp");
+        require(perfuse_cuda_configure_dflash2(h_mtp, &good_df, 4, 256, 0) != 0, "13a dflash2 after mtp must fail");
+        perfuse_cuda_destroy(h_mtp);
+
+        // 3) DFlash2 configured first -> MTP, MTP rounds, EAGLE/ngram draft, double configure rejected.
+        uint64_t h_df = 0;
+        require_api(perfuse_cuda_create(&mcfg, &h_df), "13a create df");
+        require_api(perfuse_cuda_configure_exl3(h_df), "13a exl3 df");
+        require_api(perfuse_cuda_configure_qwen4(h_df, &qcfg, nullptr, 0), "13a q4 df");
+
+        // Invalid configs fast-fail cleanly without poisoning handle.
+        auto bad = good_df;
+        bad.hidden_size = 128;
+        require(perfuse_cuda_configure_dflash2(h_df, &bad, 4, 256, 0) != 0, "13a hidden mismatch must fail");
+        bad = good_df;
+        bad.vocab_size = 512;
+        require(perfuse_cuda_configure_dflash2(h_df, &bad, 4, 256, 0) != 0, "13a vocab mismatch must fail");
+        bad = good_df;
+        bad.target_layer_ids[2] = 4; // >= num_hidden_layers
+        require(perfuse_cuda_configure_dflash2(h_df, &bad, 4, 256, 0) != 0, "13a oob tap layer must fail");
+        bad = good_df;
+        bad.target_layer_ids[2] = 0; // duplicate
+        require(perfuse_cuda_configure_dflash2(h_df, &bad, 4, 256, 0) != 0, "13a dup tap layer must fail");
+        bad = good_df;
+        bad.num_target_layers = 0;
+        require(perfuse_cuda_configure_dflash2(h_df, &bad, 4, 256, 0) != 0, "13a zero taps must fail");
+        bad = good_df;
+        bad.block_size = 1;
+        require(perfuse_cuda_configure_dflash2(h_df, &bad, 4, 256, 0) != 0, "13a block_size < 2 must fail");
+        require(perfuse_cuda_configure_dflash2(h_df, &good_df, 999, 256, 0) != 0, "13a bad ngram_size must fail");
+        require(perfuse_cuda_configure_dflash2(h_df, &good_df, 4, 0, 0) != 0, "13a zero ngram_window must fail");
+
+        const char* dummy_name = "model.norm.weight";
+        int64_t dshape[1] = {256};
+        std::vector<uint16_t> ddata(256, 0u);
+        require(perfuse_cuda_load_dflash2_weight(
+            h_df, reinterpret_cast<const uint8_t*>(dummy_name), std::strlen(dummy_name),
+            0u, dshape, 1, reinterpret_cast<const uint8_t*>(ddata.data()), ddata.size() * 2) != 0,
+            "13a load_dflash2_weight before configure must fail");
+
+        // Now valid configure succeeds and locks out MTP/draft/double-configure.
+        require_api(perfuse_cuda_configure_dflash2(h_df, &good_df, 4, 256, 0), "13a valid configure_dflash2");
+        require(perfuse_cuda_configure_dflash2(h_df, &good_df, 4, 256, 0) != 0, "13a double configure must fail");
+        require(perfuse_cuda_configure_qwen4_mtp(h_df) != 0, "13a mtp after dflash2 must fail");
+        require(perfuse_cuda_configure_qwen4_mtp_rounds(h_df) != 0, "13a mtp_rounds after dflash2 must fail");
+        require(perfuse_cuda_configure_draft(h_df, 0) != 0, "13a draft after dflash2 must fail");
+        perfuse_cuda_destroy(h_df);
+        std::printf("[PASS] Test 13a: DFlash2 112B ABI, MTP/EAGLE3 mutual exclusion, and invalid config fast-fail\n");
+    }
+
+    // --- 13b: Greedy (T=0) Bit-Exact Equivalence (B=1, B=4 uniform/partial/mixed, B=18 > max_batch, EOS) ---
+    {
+        auto df_cfg = make_synth_dflash2_cfg(256, 256, 8, 64, 1);
+        MiniQwen4Model model;
+        model.build(false, false, 4, false, 256, 0, 256, 256, 64, 4, 64, 0, false, &df_cfg, 0);
+
+        auto make_bt = [&](int seq_idx, int blks = 8) {
+            std::vector<int32_t> bt(static_cast<size_t>(blks));
+            for (int b = 0; b < blks; ++b) bt[b] = seq_idx * blks + b;
+            return bt;
+        };
+        const PerfuseCudaSamplingParams greedy{0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 1.0f};
+        const std::vector<uint32_t> prompts[4] = {
+            {10, 21, 32, 43, 54, 65, 76, 87, 98, 109},
+            {5, 15, 25, 35, 45, 55, 65, 75},
+            {1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4},
+            {200, 190, 180, 170, 160, 150, 140, 130, 120},
+        };
+        constexpr int GEN = 28;
+        std::vector<uint32_t> refs[4];
+        for (int s = 0; s < 4; ++s) {
+            refs[s] = model.run_ordinary_greedy(100 + s, prompts[s], make_bt(s), GEN);
+        }
+
+        auto prefill_one = [&](uint64_t sid, const std::vector<uint32_t>& pr, const std::vector<int32_t>& bt,
+                               PerfuseCudaSamplingParams sp = {0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 1.0f}) -> uint32_t {
+            const size_t P = pr.size();
+            std::vector<uint32_t> pos(P);
+            std::vector<int32_t> slots(P);
+            for (size_t i = 0; i < P; ++i) {
+                pos[i] = static_cast<uint32_t>(i);
+                slots[i] = bt[i / model.block_size] * static_cast<int32_t>(model.block_size) +
+                           static_cast<int32_t>(i % model.block_size);
+            }
+            uint32_t qs[2] = {0u, static_cast<uint32_t>(P)};
+            uint32_t ctx[1] = {static_cast<uint32_t>(P)};
+            uint32_t si[1] = {static_cast<uint32_t>(P - 1)};
+            uint32_t ticket = 0, tok0 = 0;
+            require_api(perfuse_cuda_submit_step(
+                model.handle, pr.data(), P, nullptr, 0, pos.data(), P, slots.data(), P,
+                qs, 2, ctx, 1, &sid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+                si, 1, &sid, 1, &sp, 1, nullptr, 0, &ticket), "13b prefill");
+            require_api(perfuse_cuda_collect_step(model.handle, ticket, &tok0, 1), "13b collect");
+            return tok0;
+        };
+
+        // 13b-1: B=1 full width W=7, partial W=3, W=1, and PROPOSER_BLOCK, plus reject PROPOSER_MTP.
+        {
+            auto bt = make_bt(0);
+            const uint64_t sid = 2000;
+            std::vector<uint32_t> got = {prefill_one(sid, prompts[0], bt)};
+            uint32_t kv_pos = static_cast<uint32_t>(prompts[0].size());
+
+            // Reject PROPOSER_MTP fast-fail.
+            {
+                PerfuseCudaSpecSeq bad_s{sid, got.back(), kv_pos, kv_pos, 3u, PERFUSE_CUDA_SPEC_PROPOSER_MTP,
+                                         0u, static_cast<uint32_t>(bt.size()), 0u, greedy};
+                uint32_t dummy = 0;
+                require(perfuse_cuda_submit_speculative_round(
+                    model.handle, &bad_s, 1, bt.data(), bt.size(), nullptr, 0, &dummy) != 0,
+                    "13b PROPOSER_MTP must be rejected when DFlash2 is enabled");
+            }
+
+            const uint32_t widths[] = {7u, 3u, 7u, 1u, 4u};
+            int it = 0;
+            while (static_cast<int>(got.size()) < GEN) {
+                const bool use_blk = (it == 4);
+                const uint32_t W = widths[it % 5];
+                ++it;
+                PerfuseCudaSpecSeq ss{};
+                ss.seq_id = sid;
+                ss.anchor = got.back();
+                ss.kv_position = kv_pos;
+                ss.rope_position = kv_pos;
+                ss.drafts = W;
+                ss.proposer_kind = use_blk ? PERFUSE_CUDA_SPEC_PROPOSER_BLOCK : PERFUSE_CUDA_SPEC_PROPOSER_AUTO;
+                ss.block_offset = 0;
+                ss.block_count = static_cast<uint32_t>(bt.size());
+                ss.sampling = greedy;
+                std::vector<uint32_t> ext;
+                if (use_blk) {
+                    for (uint32_t k = 0; k < W; ++k) {
+                        size_t idx = got.size() + k;
+                        ext.push_back((k < 2 && idx < refs[0].size()) ? refs[0][idx] : ((ss.anchor + 9u + k) % 256u));
+                    }
+                }
+                uint32_t rslot = 0, cnt = 0, sfx = 0;
+                std::vector<uint32_t> out(W + 1, 0xDEADBEEFu);
+                require_api(perfuse_cuda_submit_speculative_round(
+                    model.handle, &ss, 1, bt.data(), bt.size(),
+                    ext.empty() ? nullptr : ext.data(), ext.size(), &rslot), "13b B=1 submit");
+                require_api(perfuse_cuda_collect_speculative_round(
+                    model.handle, rslot, out.data(), out.size(), &cnt, 1, &sfx, 1), "13b B=1 collect");
+                require(cnt >= 1 && cnt <= W + 1, "13b B=1 invalid count");
+                for (uint32_t k = cnt; k <= W; ++k) require(out[k] == 0u, "13b B=1 tail not zeroed");
+                for (uint32_t k = 0; k < cnt && static_cast<int>(got.size()) < GEN; ++k) got.push_back(out[k]);
+                kv_pos += cnt;
+            }
+            perfuse_cuda_release_seq(model.handle, sid);
+            require(got == refs[0], "13b B=1 greedy DFlash2 diverged from ordinary decode!");
+        }
+
+        // 13b-2: B=4 concurrent (uniform W=7, uniform partial W=3, and ragged mixed widths {3,5,2,7} + mixed BLOCK).
+        {
+            std::vector<uint32_t> got[4];
+            uint32_t kv_pos[4];
+            std::vector<int32_t> bts[4];
+            for (int s = 0; s < 4; ++s) {
+                bts[s] = make_bt(s);
+                got[s] = {prefill_one(2100 + s, prompts[s], bts[s])};
+                kv_pos[s] = static_cast<uint32_t>(prompts[s].size());
+            }
+            int round = 0;
+            while (true) {
+                bool done = true;
+                for (int s = 0; s < 4; ++s) if (static_cast<int>(got[s].size()) < GEN) done = false;
+                if (done) break;
+                std::vector<PerfuseCudaSpecSeq> spec_seqs;
+                std::vector<int32_t> flat_bt;
+                std::vector<uint32_t> ext;
+                std::vector<int> act;
+                uint32_t total_rows = 0;
+                const uint32_t ragged_w[4] = {3u, 5u, 2u, 7u};
+                for (int s = 0; s < 4; ++s) {
+                    if (static_cast<int>(got[s].size()) >= GEN) continue;
+                    PerfuseCudaSpecSeq ss{};
+                    ss.seq_id = 2100 + s;
+                    ss.anchor = got[s].back();
+                    ss.kv_position = kv_pos[s];
+                    ss.rope_position = kv_pos[s];
+                    ss.drafts = (round == 0 || round == 1) ? 7u : (round == 2 ? 3u : ragged_w[s]);
+                    const bool is_blk = (round >= 3 && s == 2);
+                    ss.proposer_kind = is_blk ? PERFUSE_CUDA_SPEC_PROPOSER_BLOCK : PERFUSE_CUDA_SPEC_PROPOSER_AUTO;
+                    ss.block_offset = static_cast<uint32_t>(flat_bt.size());
+                    ss.block_count = static_cast<uint32_t>(bts[s].size());
+                    flat_bt.insert(flat_bt.end(), bts[s].begin(), bts[s].end());
+                    if (is_blk) {
+                        ss.proposal_offset = static_cast<uint32_t>(ext.size());
+                        for (uint32_t k = 0; k < ss.drafts; ++k) {
+                            size_t idx = got[s].size() + k;
+                            ext.push_back((k == 0 && idx < refs[s].size()) ? refs[s][idx] : ((ss.anchor + 5u + k) % 256u));
+                        }
+                    }
+                    ss.sampling = greedy;
+                    spec_seqs.push_back(ss);
+                    act.push_back(s);
+                    total_rows += ss.drafts + 1u;
+                }
+                uint32_t rslot = 0;
+                require_api(perfuse_cuda_submit_speculative_round(
+                    model.handle, spec_seqs.data(), spec_seqs.size(),
+                    flat_bt.data(), flat_bt.size(),
+                    ext.empty() ? nullptr : ext.data(), ext.size(), &rslot), "13b B=4 submit");
+                std::vector<uint32_t> out_t(total_rows), out_c(spec_seqs.size()), out_s(spec_seqs.size());
+                require_api(perfuse_cuda_collect_speculative_round(
+                    model.handle, rslot, out_t.data(), out_t.size(),
+                    out_c.data(), out_c.size(), out_s.data(), out_s.size()), "13b B=4 collect");
+                uint32_t off = 0;
+                for (size_t i = 0; i < act.size(); ++i) {
+                    int s = act[i];
+                    uint32_t A = out_c[i];
+                    require(A >= 1 && A <= spec_seqs[i].drafts + 1u, "13b B=4 bad count");
+                    for (uint32_t k = 0; k < A && static_cast<int>(got[s].size()) < GEN; ++k) got[s].push_back(out_t[off + k]);
+                    kv_pos[s] += A;
+                    off += spec_seqs[i].drafts + 1u;
+                }
+                ++round;
+            }
+            for (int s = 0; s < 4; ++s) {
+                perfuse_cuda_release_seq(model.handle, 2100 + s);
+                require(got[s] == refs[s], "13b B=4 greedy DFlash2 diverged for seq " + std::to_string(s));
+            }
+        }
+
+        // 13b-3: EOS mid-block truncation via perfuse_cuda_configure_eos_tokens.
+        {
+            // Force exact match on refs[0][1..3] via BLOCK drafts, and set refs[0][2] as EOS so accept MUST stop at A=2!
+            const uint32_t eos_tok = refs[0][2];
+            require_api(perfuse_cuda_configure_eos_tokens(model.handle, &eos_tok, 1), "13b set eos");
+            auto bt = make_bt(0);
+            const uint64_t sid = 2200;
+            uint32_t tok0 = prefill_one(sid, prompts[0], bt);
+            require(tok0 == refs[0][0], "13b eos tok0 mismatch");
+            const uint32_t kv_pos = static_cast<uint32_t>(prompts[0].size());
+            std::vector<uint32_t> ext = {refs[0][1], refs[0][2], refs[0][3], refs[0][4]};
+            PerfuseCudaSpecSeq ss{sid, tok0, kv_pos, kv_pos, 4u, PERFUSE_CUDA_SPEC_PROPOSER_BLOCK,
+                                  0u, static_cast<uint32_t>(bt.size()), 0u, greedy};
+            uint32_t rslot = 0, cnt = 0, sfx = 0;
+            std::vector<uint32_t> out(5, 0xDEADBEEFu);
+            require_api(perfuse_cuda_submit_speculative_round(
+                model.handle, &ss, 1, bt.data(), bt.size(), ext.data(), ext.size(), &rslot), "13b eos submit");
+            require_api(perfuse_cuda_collect_speculative_round(
+                model.handle, rslot, out.data(), out.size(), &cnt, 1, &sfx, 1), "13b eos collect");
+            require(cnt == 2u, "13b EOS truncation expected A=2, got " + std::to_string(cnt));
+            require(out[0] == refs[0][1] && out[1] == refs[0][2], "13b EOS tokens mismatch");
+            require(out[2] == 0u && out[3] == 0u && out[4] == 0u, "13b EOS trailing slots not zeroed");
+            perfuse_cuda_release_seq(model.handle, sid);
+            require_api(perfuse_cuda_configure_eos_tokens(model.handle, nullptr, 0), "13b clear eos");
+        }
+
+        // 13b-4: B = 18 > dflash2.cfg.max_batch (16) chunked draft + ctx materialize bit-exact!
+        {
+            constexpr int BIG_B = 18;
+            // 64 blocks total -> 3 blocks per seq = 48 tokens capacity (54 blocks used).
+            std::vector<uint32_t> got[BIG_B];
+            uint32_t kv_pos[BIG_B];
+            std::vector<int32_t> bts[BIG_B];
+            for (int s = 0; s < BIG_B; ++s) {
+                bts[s] = make_bt(s, 3);
+                const auto& pr = prompts[s % 4];
+                got[s] = {prefill_one(2300 + s, pr, bts[s])};
+                kv_pos[s] = static_cast<uint32_t>(pr.size());
+            }
+            for (int r = 0; r < 2; ++r) {
+                std::vector<PerfuseCudaSpecSeq> spec_seqs(BIG_B);
+                std::vector<int32_t> flat_bt;
+                for (int s = 0; s < BIG_B; ++s) {
+                    spec_seqs[s] = {
+                        static_cast<uint64_t>(2300 + s), got[s].back(), kv_pos[s], kv_pos[s],
+                        3u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
+                        static_cast<uint32_t>(flat_bt.size()), static_cast<uint32_t>(bts[s].size()), 0u, greedy
+                    };
+                    flat_bt.insert(flat_bt.end(), bts[s].begin(), bts[s].end());
+                }
+                uint32_t rslot = 0;
+                require_api(perfuse_cuda_submit_speculative_round(
+                    model.handle, spec_seqs.data(), spec_seqs.size(),
+                    flat_bt.data(), flat_bt.size(), nullptr, 0, &rslot), "13b B=18 submit");
+                std::vector<uint32_t> out_t(BIG_B * 4u), out_c(BIG_B), out_s(BIG_B);
+                require_api(perfuse_cuda_collect_speculative_round(
+                    model.handle, rslot, out_t.data(), out_t.size(),
+                    out_c.data(), out_c.size(), out_s.data(), out_s.size()), "13b B=18 collect");
+                for (int s = 0; s < BIG_B; ++s) {
+                    uint32_t A = out_c[s];
+                    require(A >= 1 && A <= 4u, "13b B=18 invalid A");
+                    for (uint32_t k = 0; k < A; ++k) got[s].push_back(out_t[s * 4u + k]);
+                    kv_pos[s] += A;
+                }
+            }
+            for (int s = 0; s < BIG_B; ++s) {
+                perfuse_cuda_release_seq(model.handle, 2300 + s);
+                const auto& ref = refs[s % 4];
+                require(got[s].size() >= 3 && got[s].size() <= ref.size(), "13b B=18 length invalid");
+                for (size_t i = 0; i < got[s].size(); ++i) {
+                    require(got[s][i] == ref[i], "13b B=18 chunked DFlash2 diverged for seq " + std::to_string(s));
+                }
+            }
+        }
+        std::printf("[PASS] Test 13b: DFlash2 greedy bit-exact (B=1 W=7/3/1/BLOCK, B=4 uniform/partial/ragged, B=18 > max_batch chunking, EOS truncation)\n");
+    }
+
+    // --- 13c: Stochastic (T>0) + Penalties + Block Verification + CUDA Graph == Eager Bit-Exact ---
+    {
+        auto run_stochastic_suite = [&](uint8_t use_bv, const char* label) {
+            auto df_cfg = make_synth_dflash2_cfg(256, 256, 8, 64, use_bv);
+
+            setenv("PERFUSE_DISABLE_DFLASH2_GRAPH", "1", 1);
+            MiniQwen4Model m_eager;
+            m_eager.build(false, false, 4, false, 256, 0, 256, 256, 64, 4, 40, 0, false, &df_cfg, 0);
+
+            setenv("PERFUSE_DISABLE_DFLASH2_GRAPH", "0", 1);
+            MiniQwen4Model m_graph;
+            m_graph.build(false, false, 4, false, 256, 0, 256, 256, 64, 4, 40, 0, false, &df_cfg, 0);
+            unsetenv("PERFUSE_DISABLE_DFLASH2_GRAPH");
+
+            uint64_t cap0 = 0, rep0 = 0;
+            perfuse_cuda_qwen4_dflash2_graph_stats(&cap0, &rep0);
+
+            auto make_bt = [&](int seq_idx) {
+                std::vector<int32_t> bt(8);
+                for (int b = 0; b < 8; ++b) bt[b] = seq_idx * 8 + b;
+                return bt;
+            };
+            const std::vector<uint32_t> prompts[4] = {
+                {10, 21, 32, 43, 54, 65, 76, 87},
+                {5, 15, 25, 35, 45, 55, 65, 75, 85},
+                {1, 2, 3, 4, 5, 6, 7},
+                {200, 190, 180, 170, 160, 150},
+            };
+            const PerfuseCudaSamplingParams sps[4] = {
+                {0.8f, 0.92f, 24u, 1111u, 0.4f, 0.25f, 1.15f}, // stochastic + full penalties + top_k/top_p
+                {0.0f, 1.0f, 0u, 0u, 0.3f, 0.2f, 1.1f},        // penalized greedy
+                {1.1f, 0.85f, 0u, 2222u, 0.0f, 0.0f, 1.0f},    // pure top_p stochastic
+                {0.6f, 1.0f, 16u, 3333u, -0.2f, 0.1f, 1.05f},  // top_k + mixed penalties
+            };
+
+            auto run_pair = [&](MiniQwen4Model& m, bool check_aux_rows) {
+                std::vector<std::vector<uint32_t>> all_out;
+                auto prefill_one = [&](uint64_t sid, const std::vector<uint32_t>& pr, const std::vector<int32_t>& bt,
+                                       PerfuseCudaSamplingParams sp) -> uint32_t {
+                    const size_t P = pr.size();
+                    std::vector<uint32_t> pos(P);
+                    std::vector<int32_t> slots(P);
+                    for (size_t i = 0; i < P; ++i) {
+                        pos[i] = static_cast<uint32_t>(i);
+                        slots[i] = bt[i / m.block_size] * static_cast<int32_t>(m.block_size) +
+                                   static_cast<int32_t>(i % m.block_size);
+                    }
+                    uint32_t qs[2] = {0u, static_cast<uint32_t>(P)};
+                    uint32_t ctx[1] = {static_cast<uint32_t>(P)};
+                    uint32_t si[1] = {static_cast<uint32_t>(P - 1)};
+                    uint32_t ticket = 0, tok0 = 0;
+                    require_api(perfuse_cuda_submit_step(
+                        m.handle, pr.data(), P, nullptr, 0, pos.data(), P, slots.data(), P,
+                        qs, 2, ctx, 1, &sid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+                        si, 1, &sid, 1, &sp, 1, nullptr, 0, &ticket), "13c prefill");
+                    require_api(perfuse_cuda_collect_step(m.handle, ticket, &tok0, 1), "13c collect");
+                    return tok0;
+                };
+
+                // B=1 across 4 rounds (captures on round 0, replays on rounds 1..3), with intervening T=5 step
+                // before round 2 (on pre-grown pool_capacity >= 2 so round 2 genuinely REPLAYS) to prove
+                // Graph replay updates q4.dflash_aux_hidden_rows from 5 to 8!
+                {
+                    auto bt0 = make_bt(0);
+                    auto bt_tmp = make_bt(4);
+                    const uint64_t sid = 3000;
+                    std::vector<uint32_t> seq = {prefill_one(sid, prompts[0], bt0, sps[0])};
+                    // Pre-grow pool_capacity to >= 2 before round 0 so intervening step at r==2 does not grow pool.
+                    (void)prefill_one(3098, {1, 2}, bt_tmp, sps[1]);
+                    perfuse_cuda_release_seq(m.handle, 3098);
+                    uint32_t kv_p = static_cast<uint32_t>(prompts[0].size());
+                    for (int r = 0; r < 4; ++r) {
+                        uint64_t c_pre = 0, r_pre = 0;
+                        if (r == 2) {
+                            (void)prefill_one(3099, {1, 2, 3, 4, 5}, bt_tmp, sps[1]);
+                            perfuse_cuda_release_seq(m.handle, 3099);
+                            if (check_aux_rows) {
+                                uint32_t pre_r = 0;
+                                uint64_t pre_b = 0;
+                                std::vector<uint16_t> tmp_buf(5ULL * 3ULL * 256ULL, 0u);
+                                require_api(perfuse_cuda_qwen4_test_copy_dflash_aux_hidden(
+                                    m.handle, tmp_buf.data(), tmp_buf.size(), &pre_r, &pre_b), "13c pre-replay aux check");
+                                require(pre_r == 5u, "13c intervening step expected dflash_aux_hidden_rows == 5");
+                                perfuse_cuda_qwen4_dflash2_graph_stats(&c_pre, &r_pre);
+                            }
+                        }
+                        PerfuseCudaSpecSeq ss{sid, seq.back(), kv_p, kv_p, 7u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
+                                              0u, static_cast<uint32_t>(bt0.size()), 0u, sps[0]};
+                        uint32_t rslot = 0, cnt = 0, sfx = 0;
+                        std::vector<uint32_t> out(8);
+                        require_api(perfuse_cuda_submit_speculative_round(
+                            m.handle, &ss, 1, bt0.data(), bt0.size(), nullptr, 0, &rslot), "13c B=1 submit");
+                        require_api(perfuse_cuda_collect_speculative_round(
+                            m.handle, rslot, out.data(), out.size(), &cnt, 1, &sfx, 1), "13c B=1 collect");
+                        require(cnt >= 1 && cnt <= 8u, "13c B=1 count");
+                        if (check_aux_rows) {
+                            uint32_t aux_r = 0;
+                            uint64_t aux_b = 0;
+                            std::vector<uint16_t> aux_buf(8ULL * 3ULL * 256ULL, 0u);
+                            require_api(perfuse_cuda_qwen4_test_copy_dflash_aux_hidden(
+                                m.handle, aux_buf.data(), aux_buf.size(), &aux_r, &aux_b), "13c aux rows check");
+                            require(aux_r == 8u, "13c B=1 Graph replay did not update dflash_aux_hidden_rows to 8!");
+                            if (r == 2) {
+                                uint64_t c_post = 0, r_post = 0;
+                                perfuse_cuda_qwen4_dflash2_graph_stats(&c_post, &r_post);
+                                require(c_post == c_pre && r_post == r_pre + 2,
+                                        "13c round 2 after intervening T=5 step must genuinely REPLAY Draft+Verify!");
+                            }
+                        }
+                        for (uint32_t k = 0; k < cnt; ++k) seq.push_back(out[k]);
+                        kv_p += cnt;
+                    }
+                    perfuse_cuda_release_seq(m.handle, sid);
+                    all_out.push_back(seq);
+                }
+
+                // B=4 mixed batch across 4 rounds (captures on round 0, replays on rounds 1..3).
+                {
+                    std::vector<uint32_t> seqs[4];
+                    uint32_t kv_p[4];
+                    std::vector<int32_t> bts[4];
+                    for (int s = 0; s < 4; ++s) {
+                        bts[s] = make_bt(s);
+                        seqs[s] = {prefill_one(3100 + s, prompts[s], bts[s], sps[s])};
+                        kv_p[s] = static_cast<uint32_t>(prompts[s].size());
+                    }
+                    for (int r = 0; r < 4; ++r) {
+                        std::vector<PerfuseCudaSpecSeq> spec_seqs(4);
+                        std::vector<int32_t> flat_bt;
+                        for (int s = 0; s < 4; ++s) {
+                            spec_seqs[s] = {
+                                static_cast<uint64_t>(3100 + s), seqs[s].back(), kv_p[s], kv_p[s],
+                                7u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
+                                static_cast<uint32_t>(flat_bt.size()), static_cast<uint32_t>(bts[s].size()), 0u, sps[s]
+                            };
+                            flat_bt.insert(flat_bt.end(), bts[s].begin(), bts[s].end());
+                        }
+                        uint32_t rslot = 0;
+                        require_api(perfuse_cuda_submit_speculative_round(
+                            m.handle, spec_seqs.data(), 4, flat_bt.data(), flat_bt.size(), nullptr, 0, &rslot),
+                            "13c B=4 submit");
+                        std::vector<uint32_t> out_t(32), out_c(4), out_s(4);
+                        require_api(perfuse_cuda_collect_speculative_round(
+                            m.handle, rslot, out_t.data(), 32, out_c.data(), 4, out_s.data(), 4), "13c B=4 collect");
+                        if (check_aux_rows) {
+                            uint32_t aux_r = 0;
+                            uint64_t aux_b = 0;
+                            std::vector<uint16_t> aux_buf(32ULL * 3ULL * 256ULL, 0u);
+                            require_api(perfuse_cuda_qwen4_test_copy_dflash_aux_hidden(
+                                m.handle, aux_buf.data(), aux_buf.size(), &aux_r, &aux_b), "13c B=4 aux rows check");
+                            require(aux_r == 32u, "13c B=4 Graph replay did not update dflash_aux_hidden_rows to 32!");
+                        }
+                        for (int s = 0; s < 4; ++s) {
+                            require(out_c[s] >= 1 && out_c[s] <= 8u, "13c B=4 count");
+                            for (uint32_t k = 0; k < out_c[s]; ++k) seqs[s].push_back(out_t[s * 8u + k]);
+                            kv_p[s] += out_c[s];
+                        }
+                    }
+                    for (int s = 0; s < 4; ++s) {
+                        perfuse_cuda_release_seq(m.handle, 3100 + s);
+                        all_out.push_back(seqs[s]);
+                    }
+                }
+                return all_out;
+            };
+
+            auto eager_res = run_pair(m_eager, false);
+            uint64_t cap1 = 0, rep1 = 0;
+            perfuse_cuda_qwen4_dflash2_graph_stats(&cap1, &rep1);
+            require(cap1 == cap0 && rep1 == rep0, "13c eager run must not capture/replay graphs");
+
+            auto graph_res = run_pair(m_graph, true);
+            uint64_t cap2 = 0, rep2 = 0;
+            perfuse_cuda_qwen4_dflash2_graph_stats(&cap2, &rep2);
+            require(cap2 >= cap1 + 4, "13c graph run must capture Draft+Verify for B=1 and B=4");
+            require(rep2 >= rep1 + 12, "13c graph run must replay Draft+Verify across rounds");
+            require(eager_res == graph_res,
+                    std::string("13c CUDA Graph != Eager bit-exact for ") + label);
+        };
+
+        run_stochastic_suite(1, "block_verification=1");
+        run_stochastic_suite(0, "block_verification=0");
+        std::printf("[PASS] Test 13c: DFlash2 stochastic (T>0) + penalties + Block Verification + B=1 & B=4 CUDA Graph == Eager bit-exact + dflash_aux_hidden_rows updated\n");
+    }
+
+    // --- 13d: 31-token Wide-Suffix Hybrid Mode (B=1, W=31, T=0 bit-exact & T>0 Graph==Eager + Ring KV commit) ---
+    {
+        auto df_cfg = make_synth_dflash2_cfg(256, 128, 8, 64, 1);
+        setenv("PERFUSE_DISABLE_DFLASH2_GRAPH", "0", 1);
+        MiniQwen4Model m_wide;
+        // V=128, ngram_size=1, wide_suffix=1; 128-token prompt [0..127] guarantees suffix_ready==1 on round 1!
+        m_wide.build(false, false, 1, false, 128, 0, 256, 256, 64, 4, 32, 0, false, &df_cfg, 1);
+
+        setenv("PERFUSE_DISABLE_DFLASH2_GRAPH", "1", 1);
+        MiniQwen4Model m_wide_eager;
+        m_wide_eager.build(false, false, 1, false, 128, 0, 256, 256, 64, 4, 32, 0, false, &df_cfg, 1);
+        unsetenv("PERFUSE_DISABLE_DFLASH2_GRAPH");
+
+        std::vector<uint32_t> prompt(128);
+        std::iota(prompt.begin(), prompt.end(), 0u);
+        std::vector<int32_t> bt(16);
+        std::iota(bt.begin(), bt.end(), 0);
+        auto ref = m_wide.run_ordinary_greedy(4000, prompt, bt, 48);
+
+        auto prefill_wide = [&](MiniQwen4Model& m, uint64_t sid, PerfuseCudaSamplingParams sp) -> uint32_t {
+            const size_t P = prompt.size();
+            std::vector<uint32_t> pos(P);
+            std::vector<int32_t> slots(P);
+            for (size_t i = 0; i < P; ++i) {
+                pos[i] = static_cast<uint32_t>(i);
+                slots[i] = bt[i / m.block_size] * static_cast<int32_t>(m.block_size) +
+                           static_cast<int32_t>(i % m.block_size);
+            }
+            uint32_t qs[2] = {0u, static_cast<uint32_t>(P)};
+            uint32_t ctx[1] = {static_cast<uint32_t>(P)};
+            uint32_t si[1] = {static_cast<uint32_t>(P - 1)};
+            uint32_t ticket = 0, tok0 = 0;
+            require_api(perfuse_cuda_submit_step(
+                m.handle, prompt.data(), P, nullptr, 0, pos.data(), P, slots.data(), P,
+                qs, 2, ctx, 1, &sid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+                si, 1, &sid, 1, &sp, 1, nullptr, 0, &ticket), "13d prefill");
+            require_api(perfuse_cuda_collect_step(m.handle, ticket, &tok0, 1), "13d collect");
+            return tok0;
+        };
+
+        // 13d-1: T=0 greedy wide-suffix (W=7 -> suffix_ready=1 -> W=31 capture -> W=31 replay -> W=7 post-wide).
+        {
+            const PerfuseCudaSamplingParams greedy{0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 1.0f};
+            const uint64_t sid = 4001;
+            std::vector<uint32_t> got = {prefill_wide(m_wide, sid, greedy)};
+            uint32_t kv_p = static_cast<uint32_t>(prompt.size());
+            const uint32_t seq_w[4] = {7u, 31u, 31u, 7u};
+            for (int r = 0; r < 4; ++r) {
+                uint32_t W = seq_w[r];
+                PerfuseCudaSpecSeq ss{sid, got.back(), kv_p, kv_p, W, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
+                                      0u, static_cast<uint32_t>(bt.size()), 0u, greedy};
+                uint32_t rslot = 0, cnt = 0, sfx = 0;
+                std::vector<uint32_t> out(W + 1);
+                require_api(perfuse_cuda_submit_speculative_round(
+                    m_wide.handle, &ss, 1, bt.data(), bt.size(), nullptr, 0, &rslot), "13d greedy submit");
+                require_api(perfuse_cuda_collect_speculative_round(
+                    m_wide.handle, rslot, out.data(), out.size(), &cnt, 1, &sfx, 1), "13d greedy collect");
+                require(cnt >= 1 && cnt <= W + 1, "13d greedy count");
+                if (r < 3) require(sfx == 1u, "13d expected suffix_ready == 1");
+                for (uint32_t k = 0; k < cnt; ++k) got.push_back(out[k]);
+                kv_p += cnt;
+            }
+            perfuse_cuda_release_seq(m_wide.handle, sid);
+            require(got.size() <= ref.size(), "13d generated more than ref");
+            for (size_t i = 0; i < got.size(); ++i) {
+                require(got[i] == ref[i], "13d greedy wide-suffix diverged from ordinary decode at " + std::to_string(i));
+            }
+        }
+
+        // 13d-2: T>0 stochastic + penalties wide-suffix W=31 followed by DFlash2 W=7 (Graph == Eager bit-exact).
+        {
+            const PerfuseCudaSamplingParams sp{0.9f, 0.95f, 32u, 4444u, 0.3f, 0.15f, 1.1f};
+            auto run_wide_stoch = [&](MiniQwen4Model& m) {
+                const uint64_t sid = 4002;
+                std::vector<uint32_t> got = {prefill_wide(m, sid, sp)};
+                uint32_t kv_p = static_cast<uint32_t>(prompt.size());
+                const uint32_t seq_w[3] = {7u, 31u, 7u};
+                for (int r = 0; r < 3; ++r) {
+                    uint32_t W = seq_w[r];
+                    PerfuseCudaSpecSeq ss{sid, got.back(), kv_p, kv_p, W, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
+                                          0u, static_cast<uint32_t>(bt.size()), 0u, sp};
+                    uint32_t rslot = 0, cnt = 0, sfx = 0;
+                    std::vector<uint32_t> out(W + 1);
+                    require_api(perfuse_cuda_submit_speculative_round(
+                        m.handle, &ss, 1, bt.data(), bt.size(), nullptr, 0, &rslot), "13d stoch submit");
+                    require_api(perfuse_cuda_collect_speculative_round(
+                        m.handle, rslot, out.data(), out.size(), &cnt, 1, &sfx, 1), "13d stoch collect");
+                    require(cnt >= 1 && cnt <= W + 1, "13d stoch count");
+                    if (r == 0) require(sfx == 1u, "13d stoch expected suffix_ready == 1");
+                    for (uint32_t k = 0; k < cnt; ++k) got.push_back(out[k]);
+                    kv_p += cnt;
+                }
+                perfuse_cuda_release_seq(m.handle, sid);
+                return got;
+            };
+            auto wg = run_wide_stoch(m_wide);
+            auto we = run_wide_stoch(m_wide_eager);
+            require(wg == we, "13d stochastic wide-suffix Graph != Eager!");
+        }
+        std::printf("[PASS] Test 13d: DFlash2 31-token Wide-Suffix hybrid mode (T=0 bit-exact, T>0 Graph==Eager, Ring KV commit verified)\n");
+    }
+
+    // --- 13e: Prefix Cache Checkpoint Save/Offload/Load/Restore + Snapshot + Vision (kv_pos != rope_pos) ---
+    {
+        auto df_cfg = make_synth_dflash2_cfg(256, 256, 8, 64, 1);
+        MiniQwen4Model model;
+        model.build(false, true, 4, false, 256, 0, 256, 256, 64, 4, 32, 0, false, &df_cfg, 0);
+        require_api(perfuse_cuda_state_pool_configure(model.handle, 256, 4, 4), "13e state_pool_configure");
+
+        auto make_bt = [&](int seq_idx) {
+            std::vector<int32_t> bt(8);
+            for (int b = 0; b < 8; ++b) bt[b] = seq_idx * 8 + b;
+            return bt;
+        };
+        const PerfuseCudaSamplingParams greedy{0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 1.0f};
+
+        // 13e-1: Text prefix (16 tokens, block-aligned) -> checkpoint save + Host L2 offload/reload + restore
+        //        -> tail prefill (4 tokens) -> DFlash2 rounds -> bit-exact with fresh 20-token ordinary greedy!
+        const std::vector<uint32_t> full_prompt = {
+            10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160,
+            17, 27, 37, 47
+        };
+        constexpr uint32_t PREFIX = 16u;
+        auto ref_full = model.run_ordinary_greedy(5000, full_prompt, make_bt(0), 20);
+        {
+            auto bt0 = make_bt(0);
+            const uint64_t sid_src = 5001;
+            std::vector<uint32_t> pos(PREFIX);
+            std::vector<int32_t> slots(PREFIX);
+            for (uint32_t i = 0; i < PREFIX; ++i) {
+                pos[i] = i;
+                slots[i] = bt0[i / model.block_size] * static_cast<int32_t>(model.block_size) +
+                           static_cast<int32_t>(i % model.block_size);
+            }
+            uint32_t qs[2] = {0u, PREFIX}, ctx[1] = {PREFIX}, ticket = 0;
+            require_api(perfuse_cuda_submit_step(
+                model.handle, full_prompt.data(), PREFIX, nullptr, 0, pos.data(), PREFIX, slots.data(), PREFIX,
+                qs, 2, ctx, 1, &sid_src, 1, bt0.data(), bt0.size(), static_cast<uint32_t>(bt0.size()),
+                nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, &ticket), "13e prefix prefill");
+            require_api(perfuse_cuda_collect_step(model.handle, ticket, nullptr, 0), "13e prefix collect");
+
+            // Save BOTH multi-tier checkpoint and solo prefix snapshot.
+            uint64_t ckpt_id = 0;
+            require_api(perfuse_cuda_checkpoint_save(
+                model.handle, sid_src, PREFIX, full_prompt.data() + PREFIX - 2, 2, &ckpt_id), "13e ckpt save");
+            require(perfuse_cuda_qwen4_save_prefix_snapshot(
+                model.handle, sid_src, PREFIX, full_prompt.data() + PREFIX - 2, 2) == 1, "13e snap save");
+            perfuse_cuda_release_seq(model.handle, sid_src);
+
+            // Offload checkpoint to Host L2 and reload back to GPU L1.
+            require(perfuse_cuda_checkpoint_offload_async(model.handle, ckpt_id) == 1, "13e ckpt offload");
+            require(perfuse_cuda_checkpoint_sync(model.handle, ckpt_id) == PERFUSE_CUDA_CKPT_READY_HOST, "13e ckpt on host");
+            require_api(perfuse_cuda_checkpoint_load_async(model.handle, ckpt_id), "13e ckpt load");
+            require(perfuse_cuda_checkpoint_sync(model.handle, ckpt_id) == PERFUSE_CUDA_CKPT_READY_GPU, "13e ckpt on gpu");
+
+            auto run_after_restore = [&](uint64_t dst_sid, bool use_snap) {
+                if (use_snap) {
+                    require_api(perfuse_cuda_qwen4_restore_prefix_snapshot(model.handle, dst_sid, PREFIX), "13e snap restore");
+                } else {
+                    require_api(perfuse_cuda_checkpoint_restore(
+                        model.handle, ckpt_id, dst_sid, PREFIX, full_prompt.data() + PREFIX - 2, 2), "13e ckpt restore");
+                }
+                // Reuse same physical prefix block bt0[0], fresh tail blocks from bt0[1..].
+                const uint32_t tail = static_cast<uint32_t>(full_prompt.size()) - PREFIX;
+                std::vector<uint32_t> tpos(tail);
+                std::vector<int32_t> tslots(tail);
+                for (uint32_t i = 0; i < tail; ++i) {
+                    uint32_t p = PREFIX + i;
+                    tpos[i] = p;
+                    tslots[i] = bt0[p / model.block_size] * static_cast<int32_t>(model.block_size) +
+                                static_cast<int32_t>(p % model.block_size);
+                }
+                uint32_t tqs[2] = {0u, tail}, tctx[1] = {PREFIX + tail}, tsi[1] = {tail - 1u};
+                uint32_t tslot = 0, tok0 = 0;
+                require_api(perfuse_cuda_submit_step(
+                    model.handle, full_prompt.data() + PREFIX, tail, nullptr, 0, tpos.data(), tail, tslots.data(), tail,
+                    tqs, 2, tctx, 1, &dst_sid, 1, bt0.data(), bt0.size(), static_cast<uint32_t>(bt0.size()),
+                    tsi, 1, &dst_sid, 1, &greedy, 1, nullptr, 0, &tslot), "13e tail prefill");
+                require_api(perfuse_cuda_collect_step(model.handle, tslot, &tok0, 1), "13e tail collect");
+
+                std::vector<uint32_t> got = {tok0};
+                uint32_t kv_p = PREFIX + tail;
+                while (static_cast<int>(got.size()) < 20) {
+                    PerfuseCudaSpecSeq ss{dst_sid, got.back(), kv_p, kv_p, 7u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
+                                          0u, static_cast<uint32_t>(bt0.size()), 0u, greedy};
+                    uint32_t rslot = 0, cnt = 0, sfx = 0;
+                    std::vector<uint32_t> out(8);
+                    require_api(perfuse_cuda_submit_speculative_round(
+                        model.handle, &ss, 1, bt0.data(), bt0.size(), nullptr, 0, &rslot), "13e spec submit");
+                    require_api(perfuse_cuda_collect_speculative_round(
+                        model.handle, rslot, out.data(), 8, &cnt, 1, &sfx, 1), "13e spec collect");
+                    for (uint32_t k = 0; k < cnt && static_cast<int>(got.size()) < 20; ++k) got.push_back(out[k]);
+                    kv_p += cnt;
+                }
+                perfuse_cuda_release_seq(model.handle, dst_sid);
+                require(got == ref_full, use_snap ? "13e snapshot restore diverged!" : "13e checkpoint restore diverged!");
+            };
+
+            run_after_restore(5002, false);
+            run_after_restore(5003, true);
+            perfuse_cuda_checkpoint_free(model.handle, ckpt_id);
+            perfuse_cuda_qwen4_clear_prefix_snapshot(model.handle);
+        }
+
+        // 13e-2: Vision (kv_position != rope_position) + DFlash2 post-vision speculative rounds + checkpoint restore!
+        if (model.has_vision) {
+            auto jpeg = make_tiny_jpeg_32x32();
+            uint64_t img_id = 0;
+            constexpr uint32_t ROWS = 2, COLS = 3, IMG_TOKS = ROWS * COLS, MROPE_DELTA = IMG_TOKS - 3u;
+            require_api(perfuse_cuda_encode_image(
+                model.handle, jpeg.data(), jpeg.size(), ROWS, COLS, &img_id), "13e encode_image");
+            std::vector<uint32_t> vprompt = {11, 12, 13, 250, 250, 250, 250, 250, 250, 40, 41, 42, 43};
+            std::vector<uint32_t> vpos = {0, 1, 2, 3, 3, 3, 3, 3, 3, 6, 7, 8, 9};
+            PerfuseCudaVisionSlice vslice{img_id, 3u, 0u, IMG_TOKS, 0u};
+
+            auto vref = model.run_ordinary_greedy(5100, vprompt, make_bt(0), 18, &vslice, 1, &vpos, MROPE_DELTA);
+
+            auto bt = make_bt(1);
+            const uint64_t sid = 5101;
+            const size_t P = vprompt.size();
+            std::vector<int32_t> slots(P);
+            for (size_t i = 0; i < P; ++i) {
+                slots[i] = bt[i / model.block_size] * static_cast<int32_t>(model.block_size) +
+                           static_cast<int32_t>(i % model.block_size);
+            }
+            uint32_t qs[2] = {0u, static_cast<uint32_t>(P)}, ctx[1] = {static_cast<uint32_t>(P)}, si[1] = {static_cast<uint32_t>(P - 1)};
+            uint32_t ticket = 0, tok0 = 0;
+            require_api(perfuse_cuda_submit_step(
+                model.handle, vprompt.data(), P, nullptr, 0, vpos.data(), P, slots.data(), P,
+                qs, 2, ctx, 1, &sid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+                si, 1, &sid, 1, &greedy, 1, &vslice, 1, &ticket), "13e vision prefill");
+            require_api(perfuse_cuda_collect_step(model.handle, ticket, &tok0, 1), "13e vision collect");
+
+            // Also save a checkpoint right after vision prefill to verify direct post-restore DFlash2 rounds!
+            uint64_t vckpt = 0;
+            require_api(perfuse_cuda_checkpoint_save(
+                model.handle, sid, static_cast<uint32_t>(P), vprompt.data() + P - 2, 2, &vckpt), "13e vckpt save");
+
+            auto run_vision_spec = [&](uint64_t use_sid) {
+                std::vector<uint32_t> vgot = {tok0};
+                uint32_t kv_p = static_cast<uint32_t>(P);
+                while (static_cast<int>(vgot.size()) < 18) {
+                    PerfuseCudaSpecSeq ss{use_sid, vgot.back(), kv_p, kv_p - MROPE_DELTA, 7u,
+                                          PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
+                                          0u, static_cast<uint32_t>(bt.size()), 0u, greedy};
+                    uint32_t rslot = 0, cnt = 0, sfx = 0;
+                    std::vector<uint32_t> out(8);
+                    require_api(perfuse_cuda_submit_speculative_round(
+                        model.handle, &ss, 1, bt.data(), bt.size(), nullptr, 0, &rslot), "13e vspec submit");
+                    require_api(perfuse_cuda_collect_speculative_round(
+                        model.handle, rslot, out.data(), 8, &cnt, 1, &sfx, 1), "13e vspec collect");
+                    for (uint32_t k = 0; k < cnt && static_cast<int>(vgot.size()) < 18; ++k) vgot.push_back(out[k]);
+                    kv_p += cnt;
+                }
+                perfuse_cuda_release_seq(model.handle, use_sid);
+                require(vgot == vref, "13e post-vision DFlash2 diverged from ordinary decode!");
+            };
+            run_vision_spec(sid);
+
+            // Restore vision checkpoint into fresh seq_id 5102 (no tail prefill: DFlash2 Ring KV starts fresh at P).
+            require_api(perfuse_cuda_checkpoint_restore(
+                model.handle, vckpt, 5102, static_cast<uint32_t>(P), vprompt.data() + P - 2, 2), "13e vckpt restore");
+            run_vision_spec(5102);
+
+            perfuse_cuda_checkpoint_free(model.handle, vckpt);
+            perfuse_cuda_release_image(model.handle, img_id);
+        }
+        std::printf("[PASS] Test 13e: DFlash2 Prefix Cache checkpoint (Host L2 roundtrip) + prefix_snapshot + Vision (kv_pos != rope_pos) bit-exact\n");
+    }
+
+    // --- 13f: working_pool_info (includes DFlash2 slot_bytes) & trim_working_pool (reclaims Ring KV + invalidates graphs) ---
+    {
+        auto df_cfg = make_synth_dflash2_cfg(256, 256, 8, 128, 1);
+        MiniQwen4Model m_plain, m_df;
+        m_plain.build(false, false, 4, false, 256, 0, 256, 256, 64, 4, 32);
+        m_df.build(false, false, 4, false, 256, 0, 256, 256, 64, 4, 32, 0, false, &df_cfg, 0);
+
+        PerfuseCudaWorkingPoolInfo info_plain{}, info_df{};
+        require_api(perfuse_cuda_working_pool_info(m_plain.handle, &info_plain), "13f plain pool info");
+        require_api(perfuse_cuda_working_pool_info(m_df.handle, &info_df), "13f df pool info");
+        const uint64_t expected_df_slot =
+            static_cast<uint64_t>(df_cfg.num_hidden_layers) * 2ULL *
+            static_cast<uint64_t>(df_cfg.sliding_window) *
+            static_cast<uint64_t>(df_cfg.num_key_value_heads) *
+            static_cast<uint64_t>(df_cfg.head_dim) * 2ULL;
+        require(info_df.slot_bytes == info_plain.slot_bytes + expected_df_slot,
+                "13f working_pool_info slot_bytes did not include exact DFlash2 ring KV slot bytes!");
+        require(info_df.grow_overhead_bytes > info_plain.grow_overhead_bytes,
+                "13f working_pool_info grow_overhead_bytes must reflect DFlash2 ring growth!");
+
+        // Grow pool to 6 active concurrent sequences, run a speculative round (captures graphs).
+        const PerfuseCudaSamplingParams greedy{0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 1.0f};
+        const std::vector<uint32_t> pr = {10, 20, 30, 40, 50, 60};
+        auto ref = m_df.run_ordinary_greedy(6099, pr, {0, 1, 2, 3}, 14);
+
+        uint32_t tok0_s0 = 0;
+        for (int s = 0; s < 6; ++s) {
+            std::vector<int32_t> bt = {s * 4, s * 4 + 1, s * 4 + 2, s * 4 + 3};
+            std::vector<uint32_t> pos = {0, 1, 2, 3, 4, 5};
+            std::vector<int32_t> slots(6);
+            for (int i = 0; i < 6; ++i) slots[i] = bt[0] * 16 + i;
+            uint32_t qs[2] = {0u, 6u}, ctx[1] = {6u}, si[1] = {5u};
+            uint64_t sid = 6000 + s;
+            uint32_t ticket = 0, t = 0;
+            require_api(perfuse_cuda_submit_step(
+                m_df.handle, pr.data(), 6, nullptr, 0, pos.data(), 6, slots.data(), 6,
+                qs, 2, ctx, 1, &sid, 1, bt.data(), 4, 4, si, 1, &sid, 1, &greedy, 1, nullptr, 0, &ticket),
+                "13f grow prefill");
+            require_api(perfuse_cuda_collect_step(m_df.handle, ticket, &t, 1), "13f grow collect");
+            if (s == 0) tok0_s0 = t;
+        }
+        // Capture a B=1 graph before trimming.
+        {
+            std::vector<int32_t> bt = {0, 1, 2, 3};
+            PerfuseCudaSpecSeq ss{6000, tok0_s0, 6u, 6u, 7u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0u, 4u, 0u, greedy};
+            uint32_t rslot = 0, cnt = 0, sfx = 0;
+            std::vector<uint32_t> out(8);
+            require_api(perfuse_cuda_submit_speculative_round(
+                m_df.handle, &ss, 1, bt.data(), 4, nullptr, 0, &rslot), "13f pre-trim spec");
+            require_api(perfuse_cuda_collect_speculative_round(
+                m_df.handle, rslot, out.data(), 8, &cnt, 1, &sfx, 1), "13f pre-trim collect");
+        }
+        require_api(perfuse_cuda_working_pool_info(m_df.handle, &info_df), "13f grown info");
+        require(info_df.active_slots == 6u && info_df.pool_capacity >= 6u, "13f pool did not grow to 6");
+        const uint32_t grown_cap = info_df.pool_capacity;
+
+        for (int s = 0; s < 6; ++s) perfuse_cuda_release_seq(m_df.handle, 6000 + s);
+
+        uint64_t freed_bytes = 0;
+        require_api(perfuse_cuda_trim_working_pool(m_df.handle, 1, &freed_bytes), "13f trim pool");
+        require(freed_bytes >= static_cast<uint64_t>(grown_cap - 1u) * expected_df_slot,
+                "13f trim_working_pool did not reclaim DFlash2 ring KV bytes!");
+
+        require_api(perfuse_cuda_working_pool_info(m_df.handle, &info_df), "13f trimmed info");
+        require(info_df.active_slots == 0u && info_df.pool_capacity == 1u, "13f pool_capacity != 1 after trim");
+
+        // Post-trim prefill + DFlash2 speculative rounds must recapture cleanly and match ordinary greedy bit-exact!
+        {
+            std::vector<int32_t> bt = {0, 1, 2, 3};
+            std::vector<uint32_t> pos = {0, 1, 2, 3, 4, 5};
+            std::vector<int32_t> slots(6);
+            for (int i = 0; i < 6; ++i) slots[i] = i;
+            uint32_t qs[2] = {0u, 6u}, ctx[1] = {6u}, si[1] = {5u};
+            uint64_t sid = 6100;
+            uint32_t ticket = 0, tok0 = 0;
+            require_api(perfuse_cuda_submit_step(
+                m_df.handle, pr.data(), 6, nullptr, 0, pos.data(), 6, slots.data(), 6,
+                qs, 2, ctx, 1, &sid, 1, bt.data(), 4, 4, si, 1, &sid, 1, &greedy, 1, nullptr, 0, &ticket),
+                "13f post-trim prefill");
+            require_api(perfuse_cuda_collect_step(m_df.handle, ticket, &tok0, 1), "13f post-trim collect");
+            std::vector<uint32_t> got = {tok0};
+            uint32_t kv_p = 6u;
+            uint64_t cap_before = 0, rep_before = 0;
+            perfuse_cuda_qwen4_dflash2_graph_stats(&cap_before, &rep_before);
+            while (static_cast<int>(got.size()) < 14) {
+                PerfuseCudaSpecSeq ss{sid, got.back(), kv_p, kv_p, 7u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0u, 4u, 0u, greedy};
+                uint32_t rslot = 0, cnt = 0, sfx = 0;
+                std::vector<uint32_t> out(8);
+                require_api(perfuse_cuda_submit_speculative_round(
+                    m_df.handle, &ss, 1, bt.data(), 4, nullptr, 0, &rslot), "13f post-trim spec");
+                require_api(perfuse_cuda_collect_speculative_round(
+                    m_df.handle, rslot, out.data(), 8, &cnt, 1, &sfx, 1), "13f post-trim collect");
+                for (uint32_t k = 0; k < cnt && static_cast<int>(got.size()) < 14; ++k) got.push_back(out[k]);
+                kv_p += cnt;
+            }
+            uint64_t cap_after = 0, rep_after = 0;
+            perfuse_cuda_qwen4_dflash2_graph_stats(&cap_after, &rep_after);
+            require(cap_after >= cap_before + 2, "13f post-trim round did not recapture invalidated graphs!");
+            perfuse_cuda_release_seq(m_df.handle, sid);
+            require(got == ref, "13f post-trim DFlash2 diverged from ordinary decode!");
+        }
+        std::printf("[PASS] Test 13f: DFlash2 working_pool_info (exact slot_bytes) & trim_working_pool (Ring KV reclaim + graph recapture bit-exact)\n");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     bool only_sparse_verify = false;
+    bool only_dflash2_e2e = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--only-sparse-verify") == 0) {
             only_sparse_verify = true;
+        } else if (std::strcmp(argv[i], "--only-dflash2-e2e") == 0) {
+            only_dflash2_e2e = true;
         }
     }
     try {
+        if (only_dflash2_e2e) {
+            test_dflash2_end_to_end();
+            std::printf("ALL DFLASH2 E2E TESTS PASSED\n");
+            return 0;
+        }
         if (only_sparse_verify) {
             test_sparse_verify_lossless_proof();
             test_sparse_verify_edge_cases();
@@ -6050,6 +7072,7 @@ int main(int argc, char** argv) {
         test_sparse_verify_lossless_proof();
         test_sparse_verify_edge_cases();
         test_qwen4_dflash_taps();
+        test_dflash2_end_to_end();
         bench_sampling_and_verify_248k();
         std::printf("ALL GENERAL SPECULATIVE DECODING TESTS PASSED\n");
         return 0;
