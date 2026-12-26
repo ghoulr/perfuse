@@ -62,10 +62,12 @@ struct UniformPairF64 {
     double u1;
 };
 
-__device__ __forceinline__ UniformPairF64 philox_uniform_f64_pair(uint64_t seed, uint64_t step) {
+__device__ __forceinline__ UniformPairF64 philox_uniform_f64_pair_domain(
+    uint64_t seed, uint64_t step, uint32_t domain_and_slot
+) {
     uint32_t c0 = static_cast<uint32_t>(step);
     uint32_t c1 = static_cast<uint32_t>(step >> 32);
-    uint32_t c2 = 0x9E3779B9u;
+    uint32_t c2 = domain_and_slot;
     uint32_t c3 = 0xBB67AE85u;
     uint32_t k0 = static_cast<uint32_t>(seed);
     uint32_t k1 = static_cast<uint32_t>(seed >> 32);
@@ -92,6 +94,10 @@ __device__ __forceinline__ UniformPairF64 philox_uniform_f64_pair(uint64_t seed,
     uint64_t u53_0 = (static_cast<uint64_t>(c0) << 21) | (c1 >> 11);
     uint64_t u53_1 = (static_cast<uint64_t>(c2) << 21) | (c3 >> 11);
     return {static_cast<double>(u53_0) * inv2p53, static_cast<double>(u53_1) * inv2p53};
+}
+
+__device__ __forceinline__ UniformPairF64 philox_uniform_f64_pair(uint64_t seed, uint64_t step) {
+    return philox_uniform_f64_pair_domain(seed, step, 0x9E3779B9u);
 }
 
 __device__ __forceinline__ double philox_uniform_f64(uint64_t seed, uint64_t step) {
@@ -2435,6 +2441,12 @@ __global__ void speculative_accept_batch_kernel(
 
 static constexpr int SPARSE_VERIFY_MAX_W = 32;
 static constexpr int SPARSE_VERIFY_MAX_K = 32;
+// Orthogonal Philox c2 domain tags for sparse verification.
+// Putting the round's 64-bit rng_step intact in (c0, c1) and (domain | slot) in c2
+// guarantees strictly disjoint RNG streams across all rounds (regardless of variable W or A >= 1)
+// and across all slots and draw types within a round.
+static constexpr uint32_t SPARSE_RNG_DOMAIN_ACCEPT = 0x51A50000u;
+static constexpr uint32_t SPARSE_RNG_DOMAIN_FINAL  = 0x51A60000u;
 
 struct SparseVerifyRowState {
     double p_draft;                         // p_e(draft_tokens[b, e]) for e < W
@@ -2456,6 +2468,8 @@ struct SparseVerifyWorkspaceView {
 };
 
 // In-place penalty kernel for fixed-width [B, W + 1, V] sparse verify logits.
+// Assumes the round's anchor token is already counted in gen_counts_pool (matching
+// apply_penalties_kernel), and seq_slots[0..B-1] are distinct across sequences in a batch.
 // Row e (0 <= e <= W) of sequence b sees committed gen_counts plus inline draft_tokens[b, 0..e-1].
 // Grid: dim3((vocab_size + 1023) / 1024, B * (W + 1)), Block: 256.
 template<class T>
@@ -2669,7 +2683,8 @@ __global__ void sparse_verify_row_stats_kernel(
 
     // Bonus row (e == W): sample bonus token directly from p_W while p_W is hot in shared memory.
     if (e == W) {
-        const double u_bonus = philox_uniform_f64_pair(sp.seed, sp.step + static_cast<uint64_t>(W)).u1;
+        const double u_bonus = philox_uniform_f64_pair_domain(
+            sp.seed, sp.step, SPARSE_RNG_DOMAIN_FINAL).u0;
         uint32_t bonus_tok = fallback_tok;
         if (p_fast) {
             if (threadIdx.x == 0) {
@@ -2693,17 +2708,31 @@ __global__ void sparse_verify_row_stats_kernel(
     }
 
     // Draft slot row (0 <= e < W): evaluate p_e on draft token and K sparse candidates.
+    // Callers must pass the exact normalized proposal distribution q_rows that draft_tokens were
+    // sampled from. If q_rows is invalid/unnormalized (q_sum <= 0, NaN, negative, OOB positive id)
+    // or q_e(d_e) <= 0, fall back losslessly to immediate rejection with q = 0 (residual == exact p_e).
     if (threadIdx.x == 0) {
         const size_t slot_idx = static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(e);
         const uint32_t d = draft_tokens[slot_idx];
         const size_t q_off = slot_idx * static_cast<size_t>(K);
 
         uint32_t uniq_n = 0u;
+        double q_sum = 0.0;
+        bool q_ok = true;
         for (int j = 0; j < K; ++j) {
             const uint32_t cid = candidate_ids[q_off + j];
             const float qf = q_rows[q_off + j];
-            if (cid >= static_cast<uint32_t>(vocab_size) || !isfinite(qf) || !(qf > 0.0f)) continue;
+            if (!isfinite(qf) || qf < 0.0f) {
+                q_ok = false;
+                break;
+            }
+            if (!(qf > 0.0f)) continue;
+            if (cid >= static_cast<uint32_t>(vocab_size)) {
+                q_ok = false;
+                break;
+            }
             const double qd = static_cast<double>(qf);
+            q_sum += qd;
             bool merged = false;
             for (uint32_t u = 0u; u < uniq_n; ++u) {
                 if (rs.cand_ids[u] == cid) {
@@ -2731,13 +2760,24 @@ __global__ void sparse_verify_row_stats_kernel(
         };
 
         double q_d = 0.0;
-        for (uint32_t u = 0u; u < uniq_n; ++u) {
-            rs.p_cands[u] = eval_p(rs.cand_ids[u]);
-            if (rs.cand_ids[u] == d) q_d = rs.q_cands[u];
+        if (q_ok && q_sum > 0.0 && isfinite(q_sum)) {
+            for (uint32_t u = 0u; u < uniq_n; ++u) {
+                if (rs.cand_ids[u] == d) { q_d = rs.q_cands[u]; break; }
+            }
         }
-        rs.num_cands = uniq_n;
+
+        if (!q_ok || !(q_sum > 0.0) || !isfinite(q_sum) || !(q_d > 0.0)) {
+            // Graceful lossless fallback: treat slot as q = 0 -> immediate rejection, residual = exact p_e.
+            rs.num_cands = 0u;
+            rs.q_draft = 0.0;
+        } else {
+            for (uint32_t u = 0u; u < uniq_n; ++u) {
+                rs.p_cands[u] = eval_p(rs.cand_ids[u]);
+            }
+            rs.num_cands = uniq_n;
+            rs.q_draft = q_d;
+        }
         rs.p_draft = eval_p(d);
-        rs.q_draft = q_d;
         rs.greedy_tok = fallback_tok;
         rs.valid_dist = 1u;
         rs.p_fast = p_fast ? 1u : 0u;
@@ -2805,7 +2845,8 @@ __global__ void sparse_verify_decide_and_sample_kernel(
                     }
                     break;
                 }
-                const double u = philox_uniform_f64_pair(sp.seed, sp.step + static_cast<uint64_t>(e)).u0;
+                const double u = philox_uniform_f64_pair_domain(
+                    sp.seed, sp.step, SPARSE_RNG_DOMAIN_ACCEPT | static_cast<uint32_t>(e)).u0;
                 if (rs.q_draft > 0.0 && u * rs.q_draft < rs.p_draft) {
                     ++acc;
                 } else {
@@ -2836,8 +2877,8 @@ __global__ void sparse_verify_decide_and_sample_kernel(
             for (int step = W; step >= 1; --step) {
                 const double rp = r_prefix[step];
                 if (!(rp > 0.0)) continue;
-                const double coin = philox_uniform_f64_pair(
-                    sp.seed, sp.step + static_cast<uint64_t>(step - 1)).u0;
+                const double coin = philox_uniform_f64_pair_domain(
+                    sp.seed, sp.step, SPARSE_RNG_DOMAIN_ACCEPT | static_cast<uint32_t>(step - 1)).u0;
                 // Exact upper-bound short-circuit: h_step <= r_prefix[step].
                 if (!(coin < rp)) continue;
 
@@ -2901,7 +2942,8 @@ __global__ void sparse_verify_decide_and_sample_kernel(
         const size_t r = row_base + static_cast<size_t>(acc);
         const SparseVerifyRowState& rs = row_states[r];
         const T* t_row = target_logits + r * static_cast<size_t>(vocab_size);
-        const double u_final = philox_uniform_f64_pair(sp.seed, sp.step + static_cast<uint64_t>(W)).u1;
+        const double u_final = philox_uniform_f64_pair_domain(
+            sp.seed, sp.step, SPARSE_RNG_DOMAIN_FINAL).u0;
 
         __shared__ uint32_t s_q_ids[SPARSE_VERIFY_MAX_K];
         __shared__ double s_q_vals[SPARSE_VERIFY_MAX_K];
@@ -3103,6 +3145,10 @@ __global__ void sparse_verify_decide_and_sample_kernel(
 }
 
 // Host launcher for the 16-Sparse Lossless Rejection / Block Verifier (CUDA-Graph-capturable).
+// Callers must pass the exact normalized proposal probabilities `q_rows` from which `draft_tokens`
+// were sampled, and distinct `seq_slots` per sequence when penalties are enabled (with anchor
+// tokens already counted in `gen_counts_pool`). Advance `seq_params[b].step += out_counts[b]`
+// between rounds for strictly disjoint Philox streams across arbitrary W and A >= 1.
 template<class T>
 inline cudaError_t launch_sparse_draft_verify(
     cudaStream_t stream,

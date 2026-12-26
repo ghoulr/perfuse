@@ -3380,39 +3380,18 @@ struct Engine {
     DeviceBuf d_seq_resets;
     DeviceBuf d_ple_packed[2];
 
-    struct HandleRegEntry {
-        Engine* engine = nullptr;
-        cudaStream_t stream = nullptr;
-    };
-    struct RegistryLock {
-        bool* flag;
-        explicit RegistryLock(bool& f) : flag(&f) {
-            while (__atomic_test_and_set(flag, __ATOMIC_ACQUIRE)) {}
-        }
-        ~RegistryLock() { __atomic_clear(flag, __ATOMIC_RELEASE); }
-    };
-    static bool& handle_registry_flag() {
-        static bool f = false;
-        return f;
+    // Stateless typed bridge from opaque C handle to live Qwen4 Engine & stream
+    // (populated once on Engine::finalize instantiation; zero map, zero lock, zero dtor work).
+    static Engine* (*&state_to_engine_fn())(uint64_t, cudaStream_t*) {
+        static Engine* (*fn)(uint64_t, cudaStream_t*) = nullptr;
+        return fn;
     }
-    static std::unordered_map<uint64_t, HandleRegEntry>& handle_registry() {
-        static std::unordered_map<uint64_t, HandleRegEntry> reg;
-        return reg;
-    }
-    uint64_t registered_handle_ = 0;
 
     Engine() {
         std::fill_n(dflash_tap_slot, 64, -1);
     }
 
     ~Engine() {
-        if (registered_handle_ != 0) {
-            RegistryLock lk(handle_registry_flag());
-            auto& reg = handle_registry();
-            auto it = reg.find(registered_handle_);
-            if (it != reg.end() && it->second.engine == this) reg.erase(it);
-            registered_handle_ = 0;
-        }
         if (ple_stream) {
             cudaStreamSynchronize(ple_stream);
             cudaStreamDestroy(ple_stream);
@@ -4382,11 +4361,12 @@ struct Engine {
             slot.tokens.ensure(st.out_tokens_dev.bytes);
         }
         check_cuda(cudaStreamSynchronize(st.stream), "sync qwen4 init");
-        {
-            const uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&st));
-            RegistryLock lk(handle_registry_flag());
-            handle_registry()[h] = {this, st.stream};
-            registered_handle_ = h;
+        if (!state_to_engine_fn()) {
+            state_to_engine_fn() = +[](uint64_t h, cudaStream_t* out_stream) -> Engine* {
+                auto* s = reinterpret_cast<State*>(static_cast<uintptr_t>(h));
+                if (out_stream) *out_stream = s->stream;
+                return s->qwen4.get();
+            };
         }
     }
 
@@ -4433,10 +4413,7 @@ struct Engine {
         if (export_layer_mask != 0 && !export_layers.empty()) {
             moved |= exported_layer_hidden.ensure(export_layers.size() * T * HC_H * sizeof(fp16));
         }
-        if (dflash_num_taps > 0) {
-            moved |= dflash_aux_hidden.ensure(
-                T * static_cast<size_t>(dflash_num_taps) * H * sizeof(__nv_bfloat16));
-        }
+        ensure_dflash_aux_capacity(static_cast<int>(T));
 
         if (has_ple) {
             size_t ple_bytes = T * ngram.num_heads * ngram.row_words * sizeof(uint16_t);
@@ -5809,14 +5786,10 @@ extern "C" int32_t perfuse_cuda_qwen4_test_configure_dflash_taps(
     uint64_t handle, const uint32_t* layer_ids, int count
 ) {
     try {
-        qwen4::Engine* eng = nullptr;
-        {
-            qwen4::Engine::RegistryLock lk(qwen4::Engine::handle_registry_flag());
-            auto& reg = qwen4::Engine::handle_registry();
-            auto it = reg.find(handle);
-            if (it == reg.end() || !it->second.engine) return -1;
-            eng = it->second.engine;
-        }
+        auto fn = qwen4::Engine::state_to_engine_fn();
+        if (!handle || !fn) return -1;
+        qwen4::Engine* eng = fn(handle, nullptr);
+        if (!eng) return -1;
         eng->configure_dflash_taps(layer_ids, count);
         return 0;
     } catch (...) {
@@ -5828,15 +5801,12 @@ extern "C" int32_t perfuse_cuda_qwen4_test_copy_dflash_aux_hidden(
     uint64_t handle, uint16_t* dst, size_t dst_elems, uint32_t* out_rows, uint64_t* out_bytes
 ) {
     try {
-        qwen4::Engine::HandleRegEntry entry{};
-        {
-            qwen4::Engine::RegistryLock lk(qwen4::Engine::handle_registry_flag());
-            auto& reg = qwen4::Engine::handle_registry();
-            auto it = reg.find(handle);
-            if (it == reg.end() || !it->second.engine) return -1;
-            entry = it->second;
-        }
-        auto& q4 = *entry.engine;
+        auto fn = qwen4::Engine::state_to_engine_fn();
+        if (!handle || !fn) return -1;
+        cudaStream_t stream = nullptr;
+        qwen4::Engine* eng = fn(handle, &stream);
+        if (!eng) return -1;
+        auto& q4 = *eng;
         if (out_rows) *out_rows = static_cast<uint32_t>(q4.dflash_aux_hidden_rows);
         if (out_bytes) *out_bytes = static_cast<uint64_t>(q4.dflash_aux_hidden.bytes);
         const size_t rows = static_cast<size_t>(q4.dflash_aux_hidden_rows);
@@ -5844,7 +5814,7 @@ extern "C" int32_t perfuse_cuda_qwen4_test_copy_dflash_aux_hidden(
             static_cast<size_t>(q4.model_cfg.hidden_size);
         if (need == 0) return 0;
         if (!dst || dst_elems < need) return -1;
-        check_cuda(cudaStreamSynchronize(entry.stream), "sync stream before copy dflash aux hidden");
+        check_cuda(cudaStreamSynchronize(stream), "sync stream before copy dflash aux hidden");
         check_cuda(cudaMemcpy(dst, q4.dflash_aux_hidden.ptr, need * sizeof(uint16_t),
                               cudaMemcpyDeviceToHost), "copy dflash aux hidden D2H");
         return 0;
