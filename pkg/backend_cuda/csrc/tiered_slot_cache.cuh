@@ -760,11 +760,11 @@ public:
 // 2. Invalidate destination GPU hot slots FIRST on compute_stream so if invalidation fails,
 //    Host backing remains untouched and consistent with GPU hot slots.
 // 3. Copy authoritative planes on compute_stream.
-template <typename KvPool>
+template <typename KvPool, typename Invalidator = TieredKvInvalidator>
 inline void tiered_cow_copy_blocks(
     cudaStream_t compute_stream,
     KvPool& kv_pool,
-    TieredKvInvalidator& invalidator,
+    Invalidator& invalidator,
     uint32_t num_virt_blocks,
     const uint32_t* src_blocks,
     const uint32_t* dst_blocks,
@@ -786,11 +786,11 @@ inline void tiered_cow_copy_blocks(
 // 1. Validate all destination virtual block indices (fast-fail before mutating any state).
 // 2. Invalidate destination GPU hot slots FIRST on compute_stream (strictly ordered before io_stream).
 // 3. Enqueue async Strata reload on io_stream ordered after compute_stream.
-template <typename KvPool>
+template <typename KvPool, typename Invalidator = TieredKvInvalidator>
 inline uint64_t tiered_strata_load_async(
     cudaStream_t compute_stream,
     KvPool& kv_pool,
-    TieredKvInvalidator& invalidator,
+    Invalidator& invalidator,
     uint32_t num_virt_blocks,
     const uint32_t* host_slots,
     const uint64_t* expected_gens,

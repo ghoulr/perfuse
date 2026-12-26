@@ -3347,11 +3347,6 @@ struct Qwen3CudaState {
             } else {
                 qwen4->tiered_kv_blocks = 0u;
             }
-            if (qwen4->tiered_kv_active()) {
-                const size_t tiered_layers = static_cast<size_t>(qwen4->num_full_layers) + (qwen4_mtp ? 1u : 0u);
-                const size_t total_host_bytes = tiered_layers * 2u * qwen4->kv_layer_bytes(n_blocks, blk_size);
-                tiered_cache::check_host_pinned_budget(total_host_bytes);
-            }
             if (qwen4_offload) {
                 qwen4_offload->finalize_and_verify();
             }
@@ -3359,7 +3354,7 @@ struct Qwen3CudaState {
 #ifdef PERFUSE_NVJPEG
             has_vision = bool(encoder);
 #endif
-            qwen4->finalize(*this, n_blocks, blk_size, has_vision);
+            qwen4->finalize(*this, n_blocks, blk_size, has_vision, bool(qwen4_mtp));
 #ifdef PERFUSE_NVJPEG
             if (encoder) {
                 encoder->init(*this);

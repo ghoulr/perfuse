@@ -481,6 +481,115 @@ __device__ __forceinline__ void select_topk(
     scan(true);
 }
 
+// Dynamic QSA score chunking: keep non-tiered paths identical (256), cap tiered >256K to 64
+// so score_scratch stays <= 64 MiB at 1M context (262,144 pools).
+constexpr int QSA_CHUNK_TOKENS_DEFAULT = 256;
+constexpr int QSA_CHUNK_TOKENS_TIERED_LONG = 64;
+
+inline int qsa_chunk_tokens(bool tiered_active, size_t max_pools) {
+    return (tiered_active && max_pools > 65536) ? QSA_CHUNK_TOKENS_TIERED_LONG : QSA_CHUNK_TOKENS_DEFAULT;
+}
+
+// Parallel coalesced QSA pool scoring for DK=128, H_idx=4.
+// Grid: (score_splits, chunk_T), Block: 128 (8 half-warps, 1 half-warp per pool).
+// Graph-safe: reads sequence context_lens on device and partitions pools across gridDim.x.
+__global__ void qsa_score_pools_d128_h4_kernel(
+    const fp16* __restrict__ idx_q,          // [T, 4, 128]
+    const fp16* __restrict__ pooled_k_cache, // [num_blocks * pools_per_blk, 128]
+    const uint32_t* __restrict__ query_starts,
+    const uint32_t* __restrict__ context_lens,
+    const int32_t* __restrict__ block_tables,
+    uint32_t* __restrict__ score_scratch,    // [chunk_T, max_pools]
+    int t_offset, int num_seqs, int max_blocks_per_seq, int max_pools,
+    int block_size, int cr, int block_topk
+) {
+    int split = blockIdx.x;
+    int lt = blockIdx.y;
+    int t = t_offset + lt;
+    int tid = threadIdx.x;
+
+    int s = 0;
+    while (s + 1 < num_seqs && static_cast<int>(query_starts[s + 1]) <= t) ++s;
+    int q_end = static_cast<int>(query_starts[s + 1]);
+    int ctx_len = static_cast<int>(context_lens[s]);
+    int attend_len = ctx_len - (q_end - 1 - t);
+    int nb_q = attend_len / cr;
+    if (nb_q <= block_topk) return;
+
+    int pools_per_split = (nb_q + static_cast<int>(gridDim.x) - 1) / static_cast<int>(gridDim.x);
+    int b_start = split * pools_per_split;
+    int b_end = min(b_start + pools_per_split, nb_q);
+    if (b_start >= b_end) return;
+
+    int sw = tid >> 4;
+    int slane = tid & 15;
+    unsigned half_mask = (sw & 1) ? 0xffff0000u : 0x0000ffffu;
+
+    const fp16* q_row = idx_q + static_cast<size_t>(t) * 4 * 128;
+    float q0[8], q1[8], q2[8], q3[8];
+    auto load_q = [&](int h, float dst[8]) {
+        const uint4 raw = reinterpret_cast<const uint4*>(q_row + h * 128)[slane];
+        const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 f = __half22float2(h2[k]);
+            dst[2 * k] = f.x;
+            dst[2 * k + 1] = f.y;
+        }
+    };
+    load_q(0, q0);
+    load_q(1, q1);
+    load_q(2, q2);
+    load_q(3, q3);
+
+    const int32_t* bt = block_tables + static_cast<size_t>(s) * max_blocks_per_seq;
+    const int pools_per_blk = block_size / cr;
+    constexpr float scale = 0.08838834764831845f; // rsqrtf(128.0f)
+    uint32_t* scores = score_scratch + static_cast<size_t>(lt) * max_pools;
+
+    for (int b = b_start + sw; b < b_end; b += 8) {
+        int phys_blk = (block_size == 16 && cr == 4)
+            ? bt[b >> 2]
+            : bt[(b * cr) / block_size];
+        int pool_off = (block_size == 16 && cr == 4)
+            ? (b & 3)
+            : (b % pools_per_blk);
+        int pool_slot = phys_blk * pools_per_blk + pool_off;
+        const uint4 kraw = reinterpret_cast<const uint4*>(
+            pooled_k_cache + static_cast<size_t>(pool_slot) * 128)[slane];
+        const __half2* kh2 = reinterpret_cast<const __half2*>(&kraw);
+
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 kf = __half22float2(kh2[k]);
+            d0 += q0[2 * k] * kf.x + q0[2 * k + 1] * kf.y;
+            d1 += q1[2 * k] * kf.x + q1[2 * k + 1] * kf.y;
+            d2 += q2[2 * k] * kf.x + q2[2 * k + 1] * kf.y;
+            d3 += q3[2 * k] * kf.x + q3[2 * k + 1] * kf.y;
+        }
+        // Distribute the four reductions across the half-warp. After the
+        // first two butterfly steps, lanes 0, 8, 4 and 12 own heads 0..3.
+        auto fold = [&](float a, float b, int offset) {
+            const bool high = (slane & offset) != 0;
+            const float peer = __shfl_xor_sync(half_mask, high ? a : b, offset);
+            return (high ? b : a) + peer;
+        };
+        float h = fold(fold(d0, d1, 8), fold(d2, d3, 8), 4);
+        h += __shfl_xor_sync(half_mask, h, 2);
+        h += __shfl_xor_sync(half_mask, h, 1);
+        h = fmaxf(h, 0.0f);
+        const float h1 = __shfl_xor_sync(half_mask, h, 8);
+        const float h2 = __shfl_xor_sync(half_mask, h, 4);
+        const float h3 = __shfl_xor_sync(half_mask, h, 12);
+        if (slane == 0) {
+            float total = h + h1 + h2 + h3;
+            float sc = total * scale;
+            scores[b] = (sc <= 0.0f) ? 0u : __float_as_uint(sc);
+        }
+    }
+}
+
 // Exact top-block_topk selection over precomputed score_scratch with parallel ordered compaction.
 // Grid: chunk_T, Block: 256.
 __global__ void qsa_select_topk_kernel(

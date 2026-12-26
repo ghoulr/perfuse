@@ -1988,104 +1988,6 @@ __global__ void qsa_select_blocks_kernel(
     }
 }
 
-// Parallel coalesced QSA pool scoring for DK=128, H_idx=4.
-// Grid: (score_splits, chunk_T), Block: 128 (8 half-warps, 1 half-warp per pool).
-// Graph-safe: reads sequence context_lens on device and partitions pools across gridDim.x.
-__global__ void qsa_score_pools_d128_h4_kernel(
-    const fp16* __restrict__ idx_q,          // [T, 4, 128]
-    const fp16* __restrict__ pooled_k_cache, // [num_blocks * pools_per_blk, 128]
-    const uint32_t* __restrict__ query_starts,
-    const uint32_t* __restrict__ context_lens,
-    const int32_t* __restrict__ block_tables,
-    uint32_t* __restrict__ score_scratch,    // [chunk_T, max_pools]
-    int t_offset, int num_seqs, int max_blocks_per_seq, int max_pools,
-    int block_size, int cr, int block_topk
-) {
-    int split = blockIdx.x;
-    int lt = blockIdx.y;
-    int t = t_offset + lt;
-    int tid = threadIdx.x;
-
-    int s = 0;
-    while (s + 1 < num_seqs && static_cast<int>(query_starts[s + 1]) <= t) ++s;
-    int q_end = static_cast<int>(query_starts[s + 1]);
-    int ctx_len = static_cast<int>(context_lens[s]);
-    int attend_len = ctx_len - (q_end - 1 - t);
-    int nb_q = attend_len / cr;
-    if (nb_q <= block_topk) return;
-
-    int pools_per_split = (nb_q + static_cast<int>(gridDim.x) - 1) / static_cast<int>(gridDim.x);
-    int b_start = split * pools_per_split;
-    int b_end = min(b_start + pools_per_split, nb_q);
-    if (b_start >= b_end) return;
-
-    int sw = tid >> 4;
-    int slane = tid & 15;
-    unsigned half_mask = (sw & 1) ? 0xffff0000u : 0x0000ffffu;
-
-    const fp16* q_row = idx_q + static_cast<size_t>(t) * 4 * 128;
-    float q0[8], q1[8], q2[8], q3[8];
-    auto load_q = [&](int h, float dst[8]) {
-        Pack8<fp16> qp = reinterpret_cast<const Pack8<fp16>*>(q_row + h * 128)[slane];
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            float2 f = unpack2(qp.v[k]);
-            dst[2 * k] = f.x;
-            dst[2 * k + 1] = f.y;
-        }
-    };
-    load_q(0, q0);
-    load_q(1, q1);
-    load_q(2, q2);
-    load_q(3, q3);
-
-    const int32_t* bt = block_tables + static_cast<size_t>(s) * max_blocks_per_seq;
-    const int pools_per_blk = block_size / cr;
-    constexpr float scale = 0.08838834764831845f; // rsqrtf(128.0f)
-    uint32_t* scores = score_scratch + static_cast<size_t>(lt) * max_pools;
-
-    for (int b = b_start + sw; b < b_end; b += 8) {
-        int phys_blk = (block_size == 16 && cr == 4)
-            ? bt[b >> 2]
-            : bt[(b * cr) / block_size];
-        int pool_off = (block_size == 16 && cr == 4)
-            ? (b & 3)
-            : (b % pools_per_blk);
-        int pool_slot = phys_blk * pools_per_blk + pool_off;
-        Pack8<fp16> kp = reinterpret_cast<const Pack8<fp16>*>(
-            pooled_k_cache + static_cast<size_t>(pool_slot) * 128)[slane];
-
-        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            float2 kf = unpack2(kp.v[k]);
-            d0 += q0[2 * k] * kf.x + q0[2 * k + 1] * kf.y;
-            d1 += q1[2 * k] * kf.x + q1[2 * k + 1] * kf.y;
-            d2 += q2[2 * k] * kf.x + q2[2 * k + 1] * kf.y;
-            d3 += q3[2 * k] * kf.x + q3[2 * k + 1] * kf.y;
-        }
-        // Distribute the four reductions across the half-warp. After the
-        // first two butterfly steps, lanes 0, 8, 4 and 12 own heads 0..3.
-        auto fold = [&](float a, float b, int offset) {
-            const bool high = (slane & offset) != 0;
-            const float peer = __shfl_xor_sync(half_mask, high ? a : b, offset);
-            return (high ? b : a) + peer;
-        };
-        float h = fold(fold(d0, d1, 8), fold(d2, d3, 8), 4);
-        h += __shfl_xor_sync(half_mask, h, 2);
-        h += __shfl_xor_sync(half_mask, h, 1);
-        h = fmaxf(h, 0.0f);
-        const float h1 = __shfl_xor_sync(half_mask, h, 8);
-        const float h2 = __shfl_xor_sync(half_mask, h, 4);
-        const float h3 = __shfl_xor_sync(half_mask, h, 12);
-        if (slane == 0) {
-            float total = h + h1 + h2 + h3;
-            float sc = total * scale;
-            scores[b] = (sc <= 0.0f) ? 0u : __float_as_uint(sc);
-        }
-    }
-}
-
 // Single-sequence long-prefill Tensor Core QSA pool scoring for DK=128, H_idx=4.
 // Grid: (splits, ceil(ct / 16)), Block: 128 (4 warps, 4 tokens/warp = one m16n8k16 M-tile).
 // Keeps Q[16, 128] resident in registers per warp and streams 32-pool paged K tiles via
@@ -3460,11 +3362,10 @@ struct Engine {
     int qsa_sparse_threshold = 0;
     uint32_t qsa_effective_cap = 0;
     int qsa_hist_len = 0;
-    static constexpr int QSA_CHUNK_TOKENS = 256;
+    static constexpr int QSA_CHUNK_TOKENS = qwen4_kv::QSA_CHUNK_TOKENS_DEFAULT;
     int qsa_chunk_tokens() const {
-        if (!tiered_kv_active()) return QSA_CHUNK_TOKENS;
         const size_t max_pools = std::max<size_t>(1, qsa_effective_cap / cfg.indexer_compress_ratio);
-        return (max_pools > 65536) ? 64 : QSA_CHUNK_TOKENS;
+        return qwen4_kv::qsa_chunk_tokens(tiered_kv_active(), max_pools);
     }
     std::vector<DeviceBuf> qsa_raw_k_hist;     // [num_full_layers] each [pool_capacity, qsa_hist_len, idx_dk] fp16
     std::vector<DeviceBuf> qsa_pooled_k_cache; // [num_full_layers] each [num_kv_blocks * (block_size/cr), idx_dk] fp16
@@ -3989,7 +3890,7 @@ struct Engine {
 
     template <typename State>
     void finalize(State& st, uint32_t num_kv_blocks, uint32_t block_size,
-                  bool enable_vision) {
+                  bool enable_vision, bool has_mtp = false) {
         model_cfg = st.cfg;
         if (!st.use_exl3) {
             throw std::runtime_error("Qwen4-35B-A3B currently requires an EXL3 quantized checkpoint");
@@ -4013,6 +3914,20 @@ struct Engine {
         }
         if (cfg.rotary_dim == 0 || (cfg.rotary_dim & 1U) != 0 || cfg.rotary_dim > model_cfg.head_dim) {
             throw std::runtime_error("unsupported Qwen4 rotary_dim");
+        }
+
+        // Fast-fail host pinned RAM check before uploading weights or allocating any tiered layer.
+        if (tiered_kv_active() && tiered_kv_blocks >= num_kv_blocks) {
+            tiered_kv_blocks = 0;
+        }
+        if (tiered_kv_active()) {
+            size_t planned_full = 0;
+            for (uint32_t l = 0; l < model_cfg.num_hidden_layers; ++l) {
+                if ((cfg.layer_is_full_mask >> l) & 1ULL) ++planned_full;
+            }
+            const size_t total_layers = planned_full + (has_mtp ? 1u : 0u);
+            const size_t total_host_bytes = total_layers * 2u * kv_layer_bytes(num_kv_blocks, block_size);
+            tiered_cache::check_host_pinned_budget(total_host_bytes);
         }
 
         const int64_t V = model_cfg.vocab_size;
@@ -4901,12 +4816,12 @@ struct Engine {
                         } else {
                             // Keep the scoring grid populated without splitting a row into tiny slices.
                             const int splits = std::min({512, (4096 + ct - 1) / ct, (max_pools + 31) / 32});
-                            qsa_score_pools_d128_h4_kernel<<<dim3(splits, ct), 128, 0, st.stream>>>(
+                            qwen4_kv::qsa_score_pools_d128_h4_kernel<<<dim3(splits, ct), 128, 0, st.stream>>>(
                                 fa.qsa_q, layer_qsa_pooled_k,
                                 meta.starts, meta.contexts, meta.tables,
                                 fa.qsa_score, t0, num_seqs, max_blocks_stride,
                                 max_pools, static_cast<int>(st.block_size), cr, qsa_block_topk);
-                            check_cuda(cudaGetLastError(), "qsa_score_pools_d128_h4_kernel");
+                            check_cuda(cudaGetLastError(), "qwen4_kv::qsa_score_pools_d128_h4_kernel");
                         }
 
                         qwen4_kv::qsa_select_topk_kernel<<<ct, 256, 0, st.stream>>>(

@@ -1863,9 +1863,9 @@ void test_c_api_validation() {
             require(threw, "check_host_pinned_budget must fast-fail with MemAvailable message");
         }
     }
-    // 8. Production perfuse_cuda_state_pool_info() & CoW/Strata FFI on a finalized tiny tiered Qwen4 INT4 model (M3)
+    // 8. Production perfuse_cuda_state_pool_info() & CoW/Strata FFI on a finalized tiny tiered Qwen4 INT4 model (M3 + P1)
     {
-        auto build_finalized_q4 = [&](uint32_t num_blocks, uint32_t gpu_blocks) -> uint64_t {
+        auto build_q4_before_finalize = [&](uint32_t max_seq, uint32_t gpu_blocks) -> uint64_t {
             constexpr uint32_t V = 256, H = 256, NH = 8, NKV = 1, D = 256;
             constexpr uint32_t HC = 4, RANK = 64, E = 2, K = 1, MOE_I = 128, SH_I = 128;
             constexpr uint32_t IDX_H = 4, IDX_DK = 128, CR = 4;
@@ -1877,7 +1877,7 @@ void test_c_api_validation() {
             mcfg.num_attention_heads = NH;
             mcfg.num_key_value_heads = NKV;
             mcfg.head_dim = D;
-            mcfg.max_seq_len = num_blocks * 16u;
+            mcfg.max_seq_len = max_seq;
             mcfg.rms_norm_eps = 1e-6f;
             mcfg.rope_theta = 10000000.0f;
 
@@ -1972,23 +1972,44 @@ void test_c_api_validation() {
                 load_exl3_mat(ep + "up_proj", H, MOE_I);
                 load_exl3_mat(ep + "down_proj", MOE_I, H);
             }
-            require(perfuse_cuda_finalize(h, num_blocks, 16u) == 0,
-                    "finalize tiny qwen4: " + last_api_error());
             return h;
         };
 
+        // P1 regression: real perfuse_cuda_finalize (trunk-only, no MTP) with oversized num_kv_blocks
+        // must count trunk full-attention layers and fast-fail with MemAvailable before pinning RAM!
+        const uint64_t host_avail = tiered_cache::query_host_available_bytes();
+        if (host_avail > 0ULL) {
+            const uint64_t bytes_per_blk = 2ULL * qwen4_kv::kv_layer_bytes(1u, 1u, 16u, 256u, true); // 4608 B
+            const uint64_t max_valid_blocks = static_cast<uint64_t>(INT32_MAX / 16);
+            const uint64_t huge_blocks = std::min<uint64_t>(max_valid_blocks, (host_avail / bytes_per_blk) + 100000ULL);
+            if (huge_blocks * bytes_per_blk > (host_avail / 100ULL) * 85ULL) {
+                uint64_t h_huge = build_q4_before_finalize(32768u, 1024u);
+                int32_t rc = perfuse_cuda_finalize(h_huge, static_cast<uint32_t>(huge_blocks), 16u);
+                std::string err = last_api_error();
+                perfuse_cuda_destroy(h_huge);
+                require(rc != 0 && err.find("MemAvailable") != std::string::npos,
+                        "production perfuse_cuda_finalize must reject oversized trunk host backing: rc=" +
+                        std::to_string(rc) + " err=" + err);
+            }
+        }
+
         constexpr uint32_t VIRT_BLKS = 2048u;
         constexpr uint32_t HOT_BLKS = 1024u;
-        uint64_t h_tiered = build_finalized_q4(VIRT_BLKS, HOT_BLKS);
-        uint64_t h_full = build_finalized_q4(VIRT_BLKS, 0u);
+        uint64_t h_tiered = build_q4_before_finalize(VIRT_BLKS * 16u, HOT_BLKS);
+        require(perfuse_cuda_finalize(h_tiered, VIRT_BLKS, 16u) == 0,
+                "finalize tiny tiered qwen4: " + last_api_error());
+        uint64_t h_full = build_q4_before_finalize(VIRT_BLKS * 16u, 0u);
+        require(perfuse_cuda_finalize(h_full, VIRT_BLKS, 16u) == 0,
+                "finalize tiny full qwen4: " + last_api_error());
         PerfuseCudaStatePoolInfo info_tiered{}, info_full{};
         require(perfuse_cuda_state_pool_info(h_tiered, &info_tiered) == 0, "state_pool_info tiered");
         require(perfuse_cuda_state_pool_info(h_full, &info_full) == 0, "state_pool_info full");
 
-        // Exact GPU VRAM accounting check for production state_pool_info():
+        // Exact GPU VRAM & Host page accounting check for production state_pool_info() (M3):
         //   1 layer, NKV=1, block_size=16:
         //     kv_page = 16 * 144 = 2304 B (K+V = 4608 B/blk)
         //     qsa_page = 4 * 128 * 2 = 1024 B/blk
+        //     host_page_stride = 2304 + 2304 + 1024 = 5632 B/blk
         //     tiered GPU = 2 * (1024 * 2304) + 2048*4 + 1024*4 + 1024*4 + 1024*4 + 8 + 2048*1024
         const size_t kv_plane_gpu = qwen4_kv::kv_layer_bytes(HOT_BLKS, 1u, 16u, 256u, true);
         const size_t meta_gpu = static_cast<size_t>(VIRT_BLKS) * sizeof(int32_t)
@@ -2002,8 +2023,8 @@ void test_c_api_validation() {
                 std::to_string(info_tiered.kv_page_bytes_gpu) + " expected=" + std::to_string(expected_per_virt));
         require(info_tiered.kv_page_bytes_gpu < info_full.kv_page_bytes_gpu,
                 "tiered kv_page_bytes_gpu must be strictly smaller than full-GPU");
-        require(info_tiered.kv_page_bytes_host == info_full.kv_page_bytes_host,
-                "tiered and full Strata host page stride must match");
+        require(info_tiered.kv_page_bytes_host == 5632u && info_tiered.kv_page_bytes_host == info_full.kv_page_bytes_host,
+                "tiered Strata host page stride must be exact 5632 B and match full-GPU");
 
         // Production FFI CoW copy + Strata offload/reload + out-of-range fast-fail on finalized tiered model.
         require(perfuse_cuda_state_pool_configure(h_tiered, 64u * 16u, 2u, 2u) == 0, "configure state pool tiered");
@@ -2022,74 +2043,6 @@ void test_c_api_validation() {
         perfuse_cuda_destroy(h_tiered);
     }
     std::printf("[PASS] Test 5: C API validation, host budget guard & production tiered state_pool_info() accounting\n");
-}
-
-// Lightweight exact 4-head ReLU-sum QSA pool scorer for 1M (262,144 pools) chunked QSA verification.
-// Grid: (splits, ct), Block: 128 (8 half-warps, 1 half-warp per pool).
-__global__ void test_qsa_score_1m_kernel(
-    const fp16* __restrict__ idx_q,          // [T, 4, 128]
-    const fp16* __restrict__ pooled_k_cache, // [num_blocks * 4, 128]
-    const int32_t* __restrict__ block_tables,
-    uint32_t* __restrict__ score_scratch,    // [ct, max_pools]
-    int t_offset, int max_pools, int nb_q
-) {
-    const int split = blockIdx.x;
-    const int lt = blockIdx.y;
-    const int t = t_offset + lt;
-    const int tid = threadIdx.x;
-    const int sw = tid >> 4;
-    const int slane = tid & 15;
-    const unsigned half_mask = (sw & 1) ? 0xffff0000u : 0x0000ffffu;
-
-    const int pools_per_split = (nb_q + static_cast<int>(gridDim.x) - 1) / static_cast<int>(gridDim.x);
-    const int b_start = split * pools_per_split;
-    const int b_end = min(b_start + pools_per_split, nb_q);
-    if (b_start >= b_end) return;
-
-    const fp16* q_row = idx_q + static_cast<size_t>(t) * 4 * 128;
-    float q0[8], q1[8], q2[8], q3[8];
-    auto load_q = [&](int h, float dst[8]) {
-        const uint4 raw = reinterpret_cast<const uint4*>(q_row + h * 128)[slane];
-        const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            float2 f = __half22float2(h2[k]);
-            dst[2 * k] = f.x;
-            dst[2 * k + 1] = f.y;
-        }
-    };
-    load_q(0, q0); load_q(1, q1); load_q(2, q2); load_q(3, q3);
-
-    constexpr float scale = 0.08838834764831845f; // rsqrtf(128.0f)
-    uint32_t* scores = score_scratch + static_cast<size_t>(lt) * max_pools;
-
-    for (int b = b_start + sw; b < b_end; b += 8) {
-        const int phys_blk = block_tables[b >> 2];
-        const int pool_slot = phys_blk * 4 + (b & 3);
-        const uint4 kraw = reinterpret_cast<const uint4*>(pooled_k_cache + static_cast<size_t>(pool_slot) * 128)[slane];
-        const __half2* kh2 = reinterpret_cast<const __half2*>(&kraw);
-        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            float2 kf = __half22float2(kh2[k]);
-            d0 += q0[2 * k] * kf.x + q0[2 * k + 1] * kf.y;
-            d1 += q1[2 * k] * kf.x + q1[2 * k + 1] * kf.y;
-            d2 += q2[2 * k] * kf.x + q2[2 * k + 1] * kf.y;
-            d3 += q3[2 * k] * kf.x + q3[2 * k + 1] * kf.y;
-        }
-        auto half_sum = [&](float v) {
-            v += __shfl_xor_sync(half_mask, v, 8);
-            v += __shfl_xor_sync(half_mask, v, 4);
-            v += __shfl_xor_sync(half_mask, v, 2);
-            v += __shfl_xor_sync(half_mask, v, 1);
-            return fmaxf(v, 0.0f);
-        };
-        float tot = half_sum(d0) + half_sum(d1) + half_sum(d2) + half_sum(d3);
-        if (slane == 0) {
-            float sc = tot * scale;
-            scores[b] = (sc <= 0.0f) ? 0u : __float_as_uint(sc);
-        }
-    }
 }
 
 // ============================================================================
@@ -2186,16 +2139,24 @@ void test_1m_tiered_kv_and_bench() {
         sel_blocks[w * 128u + 127u] = static_cast<int32_t>(w == 3 ? 262142u : (w_start + 65535u));
     }
 
-    // Collect every logical position touched by sel_blocks + pool 262143 (positions 1,048,572..1,048,575).
+    // Collect every logical position touched by sel_blocks + pool 262143 + Graph thrash replays 2..5
+    // + multi-sequence shared prefix pools (0..511)*4 so zero tests ever read uninitialized KV tiles (P2-a).
     std::vector<uint32_t> write_pos;
     std::vector<int32_t> write_slots;
-    for (int32_t p : sel_blocks) {
+    auto add_pool_positions = [&](int32_t p) {
         for (uint32_t off = 0; off < CR; ++off) {
             uint32_t pos = static_cast<uint32_t>(p) * CR + off;
             write_pos.push_back(pos);
             write_slots.push_back(bt[pos / BLOCK_SIZE] * static_cast<int32_t>(BLOCK_SIZE) + static_cast<int32_t>(pos % BLOCK_SIZE));
         }
+    };
+    for (int32_t p : sel_blocks) add_pool_positions(p);
+    for (int rep = 2; rep <= 5; ++rep) {
+        for (uint32_t i = 0; i < TOPK; ++i) {
+            add_pool_positions(static_cast<int32_t>(((rep - 2) * 512u + i) * 4u + 1u));
+        }
     }
+    for (uint32_t i = 0; i < TOPK; ++i) add_pool_positions(static_cast<int32_t>(i * 4u));
     for (uint32_t pos = MAX_SEQ - 4u; pos < MAX_SEQ; ++pos) {
         write_pos.push_back(pos);
         write_slots.push_back(bt[pos / BLOCK_SIZE] * static_cast<int32_t>(BLOCK_SIZE) + static_cast<int32_t>(pos % BLOCK_SIZE));
@@ -2674,19 +2635,61 @@ void test_1m_tiered_kv_and_bench() {
             require(eval_block_mean(*ml_layers[li], dst_blk) < -7.0f, "pre-CoW dst_blk attention must read -8");
         }
 
-        // Failure-path consistency test: invalid src_blk must fail BEFORE mutating GPU hot slots or Host backing!
+        // Failure-path consistency tests (I4 + P2-c):
+        //   (a) out-of-range src_blk fails before invalidating/copying;
+        //   (b) valid src_blk/dst_blk with invalidator submission failure throws BEFORE kv_pool.copy_blocks
+        //       runs, leaving Host backing bit-for-bit identical and GPU hot slots intact!
         {
-            uint32_t bad_src = SUB_VIRT + 3u;
-            bool threw = false;
+            const uint32_t bad_src = SUB_VIRT + 3u;
+            bool threw_oob = false;
             try {
                 tiered_cache::tiered_cow_copy_blocks(stream, ml_pool, ml_inv, SUB_VIRT, &bad_src, &dst_blk, 1);
             } catch (const std::exception&) {
-                threw = true;
+                threw_oob = true;
             }
-            require(threw, "tiered_cow_copy_blocks must reject out-of-range src");
+            require(threw_oob, "tiered_cow_copy_blocks must reject out-of-range src");
+
+            struct FailingInvalidator {
+                bool active() const { return true; }
+                void invalidate_async(cudaStream_t, const uint32_t*, size_t) {
+                    throw std::runtime_error("injected invalidator submission failure");
+                }
+            };
+            FailingInvalidator fail_inv;
+            std::vector<std::vector<uint8_t>> snap_k(3, std::vector<uint8_t>(kv_page));
+            std::vector<std::vector<uint8_t>> snap_v(3, std::vector<uint8_t>(kv_page));
+            int32_t pre_slots[3] = {};
             for (int li = 0; li < 3; ++li) {
-                require(read_v2g(*ml_layers[li], dst_blk) >= 0, "failed CoW must not invalidate dst_blk");
-                require(eval_block_mean(*ml_layers[li], dst_blk) < -7.0f, "failed CoW must keep dst_blk intact");
+                std::memcpy(snap_k[li].data(),
+                            static_cast<const uint8_t*>(ml_layers[li]->host_k_ptr) + static_cast<size_t>(dst_blk) * kv_page,
+                            kv_page);
+                std::memcpy(snap_v[li].data(),
+                            static_cast<const uint8_t*>(ml_layers[li]->host_v_ptr) + static_cast<size_t>(dst_blk) * kv_page,
+                            kv_page);
+                pre_slots[li] = read_v2g(*ml_layers[li], dst_blk);
+            }
+
+            bool threw_inv = false;
+            try {
+                tiered_cache::tiered_cow_copy_blocks(stream, ml_pool, fail_inv, SUB_VIRT, &src_blk, &dst_blk, 1);
+            } catch (const std::exception& e) {
+                threw_inv = std::string(e.what()).find("injected invalidator") != std::string::npos;
+            }
+            require(threw_inv, "tiered_cow_copy_blocks must propagate invalidator failure for valid indices");
+            check_cuda(cudaStreamSynchronize(stream), "sync after injected CoW invalidator failure");
+            for (int li = 0; li < 3; ++li) {
+                require(std::memcmp(snap_k[li].data(),
+                                    static_cast<const uint8_t*>(ml_layers[li]->host_k_ptr) + static_cast<size_t>(dst_blk) * kv_page,
+                                    kv_page) == 0,
+                        "Host K at dst_blk must be untouched when invalidator fails before CoW copy");
+                require(std::memcmp(snap_v[li].data(),
+                                    static_cast<const uint8_t*>(ml_layers[li]->host_v_ptr) + static_cast<size_t>(dst_blk) * kv_page,
+                                    kv_page) == 0,
+                        "Host V at dst_blk must be untouched when invalidator fails before CoW copy");
+                require(read_v2g(*ml_layers[li], dst_blk) == pre_slots[li],
+                        "GPU hot slot mapping must stay intact when invalidator fails");
+                require(eval_block_mean(*ml_layers[li], dst_blk) < -7.0f,
+                        "dst_blk attention must remain consistent after invalidator failure");
             }
         }
 
@@ -2845,7 +2848,7 @@ void test_1m_tiered_kv_and_bench() {
         require(err_ov < 2e-3f, "over-capacity 1500-block/1024-hot attention max_err=" + std::to_string(err_ov));
     }
 
-    // 5c. Multi-sequence shared prefix + distinct tails concurrent promote & attention (I5-b)
+    // 5c. Multi-sequence shared prefix + distinct tails concurrent promote & attention (I5-b + P2-a)
     {
         constexpr uint32_t MS_MAX_BLKS = 600u;
         std::vector<int32_t> ms_bt(2 * MS_MAX_BLKS, 0);
@@ -2854,10 +2857,48 @@ void test_1m_tiered_kv_and_bench() {
             ms_bt[b] = shared_vb;
             ms_bt[MS_MAX_BLKS + b] = shared_vb;
         }
-        // Distinct tail blocks for seq 0 and seq 1 using already-populated high virtual blocks.
-        ms_bt[512] = bt[NUM_VIRT_BLOCKS - 1u];
-        ms_bt[MS_MAX_BLKS + 512] = bt[NUM_VIRT_BLOCKS - 2u];
-        // Write distinct tail patterns into those two blocks (offset 0..2).
+        // Distinct tail blocks for seq 0 and seq 1 with explicitly written opposite-sign non-zero V (+12 vs -12)
+        // and strongly aligned K so tail tokens dominate softmax and any block-table mixup fails immediately!
+        const int32_t tail0_vb = bt[NUM_VIRT_BLOCKS - 3u];
+        const int32_t tail1_vb = bt[NUM_VIRT_BLOCKS - 4u];
+        ms_bt[512] = tail0_vb;
+        ms_bt[MS_MAX_BLKS + 512] = tail1_vb;
+        {
+            std::vector<fp16> qg_t(6 * NH * 2 * HEAD_DIM, __float2half(0.0f));
+            std::vector<fp16> kr_t(6 * NKV * HEAD_DIM, __float2half(2.5f));
+            std::vector<fp16> vr_t(6 * NKV * HEAD_DIM);
+            for (int i = 0; i < 3; ++i) {
+                for (size_t j = 0; j < NKV * HEAD_DIM; ++j) vr_t[static_cast<size_t>(i) * NKV * HEAD_DIM + j] = __float2half(+1.5f);
+            }
+            for (int i = 3; i < 6; ++i) {
+                for (size_t j = 0; j < NKV * HEAD_DIM; ++j) vr_t[static_cast<size_t>(i) * NKV * HEAD_DIM + j] = __float2half(-1.5f);
+            }
+            std::vector<fp16> c_t(32, __float2half(1.0f)), s_t(32, __float2half(0.0f));
+            std::vector<uint32_t> p_t(6, 0u);
+            std::vector<int32_t> sl_t = {
+                tail0_vb * static_cast<int32_t>(BLOCK_SIZE) + 0,
+                tail0_vb * static_cast<int32_t>(BLOCK_SIZE) + 1,
+                tail0_vb * static_cast<int32_t>(BLOCK_SIZE) + 2,
+                tail1_vb * static_cast<int32_t>(BLOCK_SIZE) + 0,
+                tail1_vb * static_cast<int32_t>(BLOCK_SIZE) + 1,
+                tail1_vb * static_cast<int32_t>(BLOCK_SIZE) + 2,
+            };
+            DevBuf d_qgt, d_krt, d_vrt, d_qot, d_got, d_nwt, d_ct, d_st, d_pt, d_slt;
+            d_qgt.upload(qg_t, stream); d_krt.upload(kr_t, stream); d_vrt.upload(vr_t, stream);
+            d_nwt.upload(norm_w, stream); d_ct.upload(c_t, stream); d_st.upload(s_t, stream);
+            d_pt.upload(p_t, stream); d_slt.upload(sl_t, stream);
+            d_qot.alloc(6 * NH * HEAD_DIM * sizeof(fp16));
+            d_got.alloc(6 * NH * HEAD_DIM * sizeof(fp16));
+            qwen4_kv::qk_norm_rope_cache_int4_kernel<true><<<dim3(6, NH + NKV), HEAD_DIM, 0, stream>>>(
+                d_qgt.as<fp16>(), d_krt.as<fp16>(), d_vrt.as<fp16>(),
+                d_qot.as<fp16>(), d_got.as<fp16>(),
+                d_nwt.as<fp16>(), d_nwt.as<fp16>(),
+                d_ct.as<fp16>(), d_st.as<fp16>(),
+                d_pt.as<uint32_t>(), d_slt.as<int32_t>(),
+                view.gpu_k, view.gpu_v, NH, NKV, 64, BLOCK_SIZE, 1e-6f, nullptr, 0, 0,
+                view.host_k, view.host_v, view.virt_to_gpu);
+            check_cuda(cudaStreamSynchronize(stream), "sync multi-seq distinct tail writes");
+        }
         std::vector<uint32_t> ms_qs = {0u, 1u, 2u};
         std::vector<uint32_t> ms_ctx = {512u * BLOCK_SIZE + 3u, 512u * BLOCK_SIZE + 2u};
         std::vector<int32_t> ms_sb(2 * TOPK);
@@ -2866,8 +2907,8 @@ void test_1m_tiered_kv_and_bench() {
             ms_sb[TOPK + i] = static_cast<int32_t>(i * 4u);     // same shared prefix pools!
         }
         std::vector<int32_t> ms_sc = {static_cast<int32_t>(TOPK), static_cast<int32_t>(TOPK)};
-        std::vector<fp16> ms_q(2 * NH * HEAD_DIM);
-        for (auto& x : ms_q) x = __float2half(dist(rng));
+        // Use positive query aligned with tail K (+2.5) so both sequences attend strongly to their distinct tails!
+        std::vector<fp16> ms_q(2 * NH * HEAD_DIM, __float2half(1.0f));
 
         DevBuf d_ms_q, d_ms_qs, d_ms_ctx, d_ms_bt, d_ms_sb, d_ms_sc, d_ms_out, d_ms_part;
         d_ms_q.upload(ms_q, stream);
@@ -2899,8 +2940,9 @@ void test_1m_tiered_kv_and_bench() {
         require(v2g_ms[ms_bt[512]] >= 0 && v2g_ms[ms_bt[MS_MAX_BLKS + 512]] >= 0,
                 "both sequences' distinct tail blocks must be promoted");
 
-        // Verify both sequences match exact CPU reference over host backing.
+        // Verify both sequences match exact CPU reference AND actually reflect their distinct opposite tails!
         auto got_ms = d_ms_out.download<fp16>(2 * NH * HEAD_DIM, stream);
+        float seq_means[2] = {0.0f, 0.0f};
         for (int s = 0; s < 2; ++s) {
             std::vector<fp16> qs_row(ms_q.begin() + static_cast<size_t>(s) * NH * HEAD_DIM,
                                      ms_q.begin() + static_cast<size_t>(s + 1) * NH * HEAD_DIM);
@@ -2943,30 +2985,41 @@ void test_1m_tiered_kv_and_bench() {
             }
             std::vector<fp16> got_s(got_ms.begin() + static_cast<size_t>(s) * NH * HEAD_DIM,
                                     got_ms.begin() + static_cast<size_t>(s + 1) * NH * HEAD_DIM);
-            float err_s = compare_fp16_to_ref(got_s, ref_s);
-            require(err_s < 2e-3f, "multi-seq shared prefix seq " + std::to_string(s) + " err=" + std::to_string(err_s));
+            float rel_s = 0.0f;
+            float err_s = compare_fp16_to_ref(got_s, ref_s, &rel_s);
+            require(err_s < 2e-3f && rel_s < 1e-3f,
+                    "multi-seq shared prefix seq " + std::to_string(s) +
+                    " err=" + std::to_string(err_s) + " rel=" + std::to_string(rel_s));
+            double sum = 0.0;
+            for (fp16 x : got_s) sum += __half2float(x);
+            seq_means[s] = static_cast<float>(sum / static_cast<double>(got_s.size()));
         }
+        require(seq_means[0] > +1.0f && seq_means[1] < -1.0f,
+                "multi-seq distinct tails must separate seq0/seq1 outputs: mean0=" +
+                std::to_string(seq_means[0]) + " mean1=" + std::to_string(seq_means[1]));
     }
 
-    // 5d. Real 1M (262,144 pools) QSA scoring + Top-K with qsa_chunk_tokens=64 boundaries T={63, 64, 65, 129} (I5-d)
+    // 5d. Production 1M (262,144 pools) QSA scoring + Top-K via qwen4_kv::qsa_score_pools_d128_h4_kernel
+    //     & qwen4_kv::qsa_chunk_tokens() across boundaries T={63, 64, 65, 129} with genuinely distinct adjacent rows (I5-d + P2-b)
     {
-        constexpr int QSA_CHUNK = 64;
+        require(qwen4_kv::qsa_chunk_tokens(true, NUM_POOLS) == 64, "tiered 1M qsa_chunk_tokens must be 64");
+        require(qwen4_kv::qsa_chunk_tokens(false, NUM_POOLS) == 256, "non-tiered qsa_chunk_tokens must remain 256");
+        const int QSA_CHUNK = qwen4_kv::qsa_chunk_tokens(true, NUM_POOLS);
         constexpr int IDX_H = 4, IDX_DK = 128;
-        // Initialize 1M pooled K on GPU with deterministic sparse spikes across all 4 windows so Top-512 is unambiguous.
+
+        // Plant 1,024 distinct pools across all 4 windows (0..262,143, including 262,143).
+        // Each planted pool i has a unique spike at dim (i & 127) with distinct amplitude so
+        // row-dependent dimension masks produce strictly different Top-512 sets across adjacent rows!
         std::vector<fp16> h_pooled_k(static_cast<size_t>(NUM_POOLS) * IDX_DK, __float2half(0.0f));
-        // Plant 600 distinct high-magnitude pools across all 4 windows (0..262,143) with distinct weights.
-        std::vector<int> planted_pools(600);
-        for (int i = 0; i < 600; ++i) {
-            int p = (i * 433) % static_cast<int>(NUM_POOLS);
-            if (i == 599) p = static_cast<int>(NUM_POOLS - 1u);
+        std::vector<int> planted_pools(1024);
+        for (int i = 0; i < 1024; ++i) {
+            int p = (i * 251) % static_cast<int>(NUM_POOLS);
+            if (i == 1023) p = static_cast<int>(NUM_POOLS - 1u);
             planted_pools[i] = p;
             int phys_blk = bt[p >> 2];
             int pool_slot = phys_blk * 4 + (p & 3);
-            float amp = 1.0f + 0.01f * static_cast<float>(i);
-            for (int d = 0; d < IDX_DK; ++d) {
-                h_pooled_k[static_cast<size_t>(pool_slot) * IDX_DK + d] =
-                    __float2half((d == (i & 127)) ? amp : 0.0f);
-            }
+            float amp = 1.0f + 0.25f * static_cast<float>(i >> 7);
+            h_pooled_k[static_cast<size_t>(pool_slot) * IDX_DK + (i & 127)] = __float2half(amp);
         }
         d_qsa_pool.upload(h_pooled_k, stream);
         DevBuf d_score_scratch;
@@ -2977,8 +3030,9 @@ void test_1m_tiered_kv_and_bench() {
             for (int t = 0; t < T_case; ++t) {
                 for (int h = 0; h < IDX_H; ++h) {
                     for (int d = 0; d < IDX_DK; ++d) {
-                        // Row-dependent positive query weights so every row produces a distinct ranking.
-                        float v = 0.5f + 0.25f * static_cast<float>((t + h + d) & 3);
+                        // Row-specific rotating 64-dim active window + head-specific slope -> distinct Top-512 per row!
+                        int rot = (d - t * 13) & 127;
+                        float v = (rot < 64) ? (4.0f + 0.125f * static_cast<float>((rot + h) & 7)) : 0.125f;
                         h_qsa_q[(static_cast<size_t>(t) * IDX_H + h) * IDX_DK + d] = __float2half(v);
                     }
                 }
@@ -2993,21 +3047,32 @@ void test_1m_tiered_kv_and_bench() {
             for (int t0 = 0; t0 < T_case; t0 += QSA_CHUNK) {
                 const int ct = std::min(QSA_CHUNK, T_case - t0);
                 const int splits = std::min({512, (4096 + ct - 1) / ct, (static_cast<int>(NUM_POOLS) + 31) / 32});
-                test_qsa_score_1m_kernel<<<dim3(splits, ct), 128, 0, stream>>>(
-                    d_qsa_q.as<fp16>(), d_qsa_pool.as<fp16>(), d_bt.as<int32_t>(),
-                    d_score_scratch.as<uint32_t>(), t0, static_cast<int>(NUM_POOLS), static_cast<int>(NUM_POOLS));
+                qwen4_kv::qsa_score_pools_d128_h4_kernel<<<dim3(splits, ct), 128, 0, stream>>>(
+                    d_qsa_q.as<fp16>(), d_qsa_pool.as<fp16>(),
+                    d_qsa_qs.as<uint32_t>(), d_qsa_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
+                    d_score_scratch.as<uint32_t>(), t0, 1, static_cast<int>(NUM_VIRT_BLOCKS),
+                    static_cast<int>(NUM_POOLS), BLOCK_SIZE, CR, TOPK);
                 qwen4_kv::qsa_select_topk_kernel<<<ct, 256, 0, stream>>>(
                     d_qsa_qs.as<uint32_t>(), d_qsa_ctx.as<uint32_t>(),
                     d_score_scratch.as<uint32_t>(), d_qsa_sb.as<int32_t>(), d_qsa_sc.as<int32_t>(),
                     t0, 1, static_cast<int>(NUM_POOLS), CR, TOPK);
             }
-            check_cuda(cudaStreamSynchronize(stream), "sync 1M chunked QSA");
+            check_cuda(cudaStreamSynchronize(stream), "sync 1M production chunked QSA");
             auto got_sc = d_qsa_sc.download<int32_t>(T_case, stream);
             auto got_sb = d_qsa_sb.download<int32_t>(static_cast<size_t>(T_case) * TOPK, stream);
             for (int t = 0; t < T_case; ++t) {
                 require(got_sc[t] == static_cast<int32_t>(TOPK), "1M QSA sel_count != 512");
             }
-            // Verify exact Top-512 selection at chunk boundary rows (0, 62, 63, 64, 127, 128 where valid).
+            // Assert adjacent rows across chunk=64 boundaries produce genuinely different Top-512 sets!
+            auto rows_differ = [&](int a, int b) {
+                return !std::equal(got_sb.begin() + static_cast<size_t>(a) * TOPK,
+                                   got_sb.begin() + static_cast<size_t>(a + 1) * TOPK,
+                                   got_sb.begin() + static_cast<size_t>(b) * TOPK);
+            };
+            if (T_case > 64) require(rows_differ(63, 64), "rows 63 and 64 across chunk=64 boundary must select distinct Top-512 sets");
+            if (T_case > 128) require(rows_differ(127, 128), "rows 127 and 128 across chunk=64 boundary must select distinct Top-512 sets");
+
+            // Verify exact Top-512 ordered list at every chunk boundary row against CPU FP32 reference.
             for (int check_t : {0, 62, 63, 64, 127, 128}) {
                 if (check_t >= T_case) continue;
                 const int attend_len = static_cast<int>(MAX_SEQ) - (T_case - 1 - check_t);
@@ -3041,7 +3106,7 @@ void test_1m_tiered_kv_and_bench() {
                 for (int p = 0; p < nb_q && expected.size() < TOPK; ++p) if (cpu_scores[p] == cutoff) expected.push_back(p);
                 require(std::equal(expected.begin(), expected.end(),
                                    got_sb.begin() + static_cast<size_t>(check_t) * TOPK),
-                        "1M QSA chunked Top-512 mismatch at T=" + std::to_string(T_case) +
+                        "1M production QSA chunked Top-512 mismatch at T=" + std::to_string(T_case) +
                         " row=" + std::to_string(check_t));
             }
         }
