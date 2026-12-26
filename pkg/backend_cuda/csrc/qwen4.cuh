@@ -3380,11 +3380,18 @@ struct Engine {
     DeviceBuf d_seq_resets;
     DeviceBuf d_ple_packed[2];
 
-    // Stateless typed bridge from opaque C handle to live Qwen4 Engine & stream
-    // (populated once on Engine::finalize instantiation; zero map, zero lock, zero dtor work).
-    static Engine* (*&state_to_engine_fn())(uint64_t, cudaStream_t*) {
-        static Engine* (*fn)(uint64_t, cudaStream_t*) = nullptr;
-        return fn;
+    // Thread-safe typed bridge from opaque C handle to live Qwen4 Engine & stream
+    // for Phase-1 unit-test hooks (superseded by perfuse_cuda_configure_dflash2 in Phase 2).
+    using StateToEngineFn = Engine* (*)(uint64_t, cudaStream_t*);
+    static StateToEngineFn* state_to_engine_slot() {
+        static StateToEngineFn fn = nullptr;
+        return &fn;
+    }
+    static void publish_state_to_engine_fn(StateToEngineFn fn) {
+        __atomic_store_n(state_to_engine_slot(), fn, __ATOMIC_RELEASE);
+    }
+    static StateToEngineFn load_state_to_engine_fn() {
+        return __atomic_load_n(state_to_engine_slot(), __ATOMIC_ACQUIRE);
     }
 
     Engine() {
@@ -4361,13 +4368,12 @@ struct Engine {
             slot.tokens.ensure(st.out_tokens_dev.bytes);
         }
         check_cuda(cudaStreamSynchronize(st.stream), "sync qwen4 init");
-        if (!state_to_engine_fn()) {
-            state_to_engine_fn() = +[](uint64_t h, cudaStream_t* out_stream) -> Engine* {
+        publish_state_to_engine_fn(
+            +[](uint64_t h, cudaStream_t* out_stream) -> Engine* {
                 auto* s = reinterpret_cast<State*>(static_cast<uintptr_t>(h));
                 if (out_stream) *out_stream = s->stream;
                 return s->qwen4.get();
-            };
-        }
+            });
     }
 
     template <typename State>
@@ -5786,7 +5792,7 @@ extern "C" int32_t perfuse_cuda_qwen4_test_configure_dflash_taps(
     uint64_t handle, const uint32_t* layer_ids, int count
 ) {
     try {
-        auto fn = qwen4::Engine::state_to_engine_fn();
+        auto fn = qwen4::Engine::load_state_to_engine_fn();
         if (!handle || !fn) return -1;
         qwen4::Engine* eng = fn(handle, nullptr);
         if (!eng) return -1;
@@ -5801,7 +5807,7 @@ extern "C" int32_t perfuse_cuda_qwen4_test_copy_dflash_aux_hidden(
     uint64_t handle, uint16_t* dst, size_t dst_elems, uint32_t* out_rows, uint64_t* out_bytes
 ) {
     try {
-        auto fn = qwen4::Engine::state_to_engine_fn();
+        auto fn = qwen4::Engine::load_state_to_engine_fn();
         if (!handle || !fn) return -1;
         cudaStream_t stream = nullptr;
         qwen4::Engine* eng = fn(handle, &stream);

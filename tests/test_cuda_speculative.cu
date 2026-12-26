@@ -5210,8 +5210,8 @@ void test_sparse_verify_edge_cases() {
         drafts[4 * W + 0] = 80u;
         set_sparse_one(4, 0, 80u);
 
-        // Seq 5: All-rejected residual when candidate_ids covers ENTIRE target top-p set with q > p
-        // (q_d > 0 triggers rejection when u * q_d >= p_d, and residual_mass == 0 triggers clean fallback to p_c(x)!).
+        // Seq 5: Unnormalized q_sum > 1 (0.99 + 0.99 = 1.98) -> must immediately reject (oa=0, oc=1)
+        // and fall back cleanly to target p_c(x) in {90, 91}!
         params[5] = {6ULL, 0ULL, 1.0f, 0.95f, 2u, 0.0f, 0.0f, 1.0f};
         set_row_peak(5, 0, 90u, 8.0f);
         set_row_peak(5, 0, 91u, 8.0f);
@@ -5255,7 +5255,8 @@ void test_sparse_verify_edge_cases() {
         uint32_t s4 = ot[4 * (W + 1) + 0];
         require(oc[4] == 1u && oa[4] == 0u && (s4 == 81u || s4 == 82u), "12b seq 4 p_d==0");
         uint32_t s5 = ot[5 * (W + 1) + 0];
-        require(s5 == 90u || s5 == 91u, "12b seq 5 zero-residual fallback to p_c");
+        require(oc[5] == 1u && oa[5] == 0u && (s5 == 90u || s5 == 91u),
+                "12b seq 5 unnormalized q_sum > 1 must immediately reject and fall back to p_c");
         uint32_t s6 = ot[6 * (W + 1) + 0];
         require(oc[6] == 1u && oa[6] == 0u && (s6 == 100u || s6 == 101u), "12b seq 6 disjoint residual");
     }
@@ -5313,9 +5314,12 @@ void test_sparse_verify_edge_cases() {
             require(ot_c == ot_s && oc_c == oc_s, "12b duplicate candidate_ids must match deduplicated bit-for-bit");
         }
 
-        // (ii) Invalid / NaN / negative / zero / OOB q_rows: must reject immediately (oa=0, oc=1)
-        //      and fall back losslessly to exact target p_e (checked over 2,000 trials)!
-        constexpr int B_BAD = 2000;
+        // (ii) Invalid / NaN / negative / zero / OOB / under-normalized (q_sum < 1) / over-normalized (q_sum > 1)
+        //      q_rows: must reject immediately (oa=0, oc=1) and fall back losslessly to exact target p_e
+        //      (checked per-kind over 1,000 trials each = 6,000 total)!
+        constexpr int NUM_BAD_KINDS = 6;
+        constexpr int TRIALS_PER_KIND = 1000;
+        constexpr int B_BAD = NUM_BAD_KINDS * TRIALS_PER_KIND;
         std::vector<fp16> l_bad(B_BAD * 2 * V, __float2half(-20.0f));
         std::vector<GpuSamplingParams> p_bad(B_BAD);
         std::vector<uint32_t> dr_bad(B_BAD, 20u);
@@ -5325,18 +5329,23 @@ void test_sparse_verify_edge_cases() {
             l_bad[(b * 2 + 0) * V + 20] = __float2half(3.0f);
             l_bad[(b * 2 + 0) * V + 21] = __float2half(3.0f);
             p_bad[b] = {0xBAD0ULL, static_cast<uint64_t>(b), 1.0f, 1.0f, 2u, 0.0f, 0.0f, 1.0f};
-            int kind = b & 3;
+            int kind = b % NUM_BAD_KINDS;
             if (kind == 0) { // NaN entry
                 cid_bad[b * K + 0] = 20u; qr_bad[b * K + 0] = 0.5f;
                 cid_bad[b * K + 1] = 21u; qr_bad[b * K + 1] = std::numeric_limits<float>::quiet_NaN();
             } else if (kind == 1) { // negative entry
                 cid_bad[b * K + 0] = 20u; qr_bad[b * K + 0] = 1.0f;
                 cid_bad[b * K + 1] = 21u; qr_bad[b * K + 1] = -0.1f;
-            } else if (kind == 2) { // all zeros
+            } else if (kind == 2) { // all zeros (q_sum == 0)
                 cid_bad[b * K + 0] = 20u; qr_bad[b * K + 0] = 0.0f;
-            } else { // OOB token id with positive q
+            } else if (kind == 3) { // OOB token id with positive q
                 cid_bad[b * K + 0] = 20u; qr_bad[b * K + 0] = 0.5f;
                 cid_bad[b * K + 1] = static_cast<uint32_t>(V + 5); qr_bad[b * K + 1] = 0.5f;
+            } else if (kind == 4) { // under-normalized q_sum = 0.5 < 1 (p=(0.5,0.5), q=(0.5,0), draft=20)
+                cid_bad[b * K + 0] = 20u; qr_bad[b * K + 0] = 0.5f;
+            } else { // over-normalized q_sum = 1.98 > 1 (p=(0.5,0.5), q=(0.99,0.99), draft=20)
+                cid_bad[b * K + 0] = 20u; qr_bad[b * K + 0] = 0.99f;
+                cid_bad[b * K + 1] = 21u; qr_bad[b * K + 1] = 0.99f;
             }
         }
         d_logits.upload(l_bad); d_params.upload(p_bad); d_drafts.upload(dr_bad);
@@ -5355,22 +5364,35 @@ void test_sparse_verify_edge_cases() {
             auto ot = d_out_tok.download<uint32_t>(B_BAD * 2);
             auto oc = d_out_cnt.download<uint32_t>(B_BAD);
             auto oa = d_out_acc.download<uint32_t>(B_BAD);
-            int cnt20 = 0, cnt21 = 0;
+            int cnt20[NUM_BAD_KINDS] = {};
+            int cnt21[NUM_BAD_KINDS] = {};
             for (int b = 0; b < B_BAD; ++b) {
                 require(oa[b] == 0u && oc[b] == 1u, "12b invalid q_rows must immediately reject");
-                if (ot[b * 2 + 0] == 20u) ++cnt20;
-                else if (ot[b * 2 + 0] == 21u) ++cnt21;
+                const int kind = b % NUM_BAD_KINDS;
+                if (ot[b * 2 + 0] == 20u) ++cnt20[kind];
+                else if (ot[b * 2 + 0] == 21u) ++cnt21[kind];
                 else require(false, "12b invalid q_rows fallback sampled out-of-target token");
             }
-            require(cnt20 + cnt21 == B_BAD && std::fabs(static_cast<double>(cnt20) / B_BAD - 0.5) < 0.04,
-                    "12b invalid q_rows fallback did not preserve exact target distribution p_e");
+            for (int kind = 0; kind < NUM_BAD_KINDS; ++kind) {
+                require(cnt20[kind] + cnt21[kind] == TRIALS_PER_KIND &&
+                        std::fabs(static_cast<double>(cnt20[kind]) / TRIALS_PER_KIND - 0.5) < 0.06,
+                        "12b invalid q_rows kind " + std::to_string(kind) +
+                        " fallback did not preserve exact target distribution p_e");
+            }
         }
 
-        // (iii) UINT32_MAX penalty count saturation (no wrap-around to 0 on inline or commit!).
+        // (iii) UINT32_MAX penalty count saturation on BOTH inline (slot 1 with s_inline[0]==3)
+        //       and commit (writeback to gen_counts[3]): no wrap-around to 0!
+        //       With gc[3]=UINT32_MAX (~4.295e9) and freq_penalty=1e-6f -> penalty ~= 4295:
+        //       - Slot 0: logit(3)=5000 -> 5000-4295=+705 > logit(4)=5 -> accepts draft 3.
+        //       - Slot 1: inline adds draft 3 onto UINT32_MAX. If wrapped to 0, logit(3)=10 > logit(4)=5
+        //         would wrongly pick 3; saturated at UINT32_MAX, logit(3)=10-4295=-4285 < 5 -> picks 4!
         std::vector<fp16> l_sat(2 * V, __float2half(-10.0f));
-        l_sat[0 * V + 3] = __float2half(10.0f);
+        l_sat[0 * V + 3] = __float2half(5000.0f);
+        l_sat[0 * V + 4] = __float2half(5.0f);
         l_sat[1 * V + 3] = __float2half(10.0f);
-        std::vector<GpuSamplingParams> p_sat = {{1ULL, 0ULL, 0.0f, 1.0f, 0u, 0.1f, 0.0f, 1.0f}};
+        l_sat[1 * V + 4] = __float2half(5.0f);
+        std::vector<GpuSamplingParams> p_sat = {{1ULL, 0ULL, 0.0f, 1.0f, 0u, 0.0f, 1e-6f, 1.0f}};
         std::vector<uint32_t> dr_sat = {3u};
         std::vector<uint32_t> cid_sat(K, 3u);
         std::vector<float> qr_sat(K, 0.0f); qr_sat[0] = 1.0f;
@@ -5389,8 +5411,13 @@ void test_sparse_verify_edge_cases() {
             d_out_tok.as<uint32_t>(), d_out_cnt.as<uint32_t>(), nullptr,
             1, 1, K, V, false, &sv_ws, nullptr,
             d_gc.as<uint32_t>(), d_ps.as<uint32_t>(), d_slots.as<int32_t>(), MASK_WORDS), "12b UINT32_MAX sat");
+        auto ot_sat = d_out_tok.download<uint32_t>(2);
+        auto oc_sat = d_out_cnt.download<uint32_t>(1);
         auto gc_after = d_gc.download<uint32_t>(V);
-        require(gc_after[3] == UINT32_MAX, "12b UINT32_MAX penalty count wrapped around!");
+        require(oc_sat[0] == 2u && ot_sat[0] == 3u && ot_sat[1] == 4u,
+                "12b UINT32_MAX inline penalty count wrapped around!");
+        require(gc_after[3] == UINT32_MAX && gc_after[4] == 1u,
+                "12b UINT32_MAX commit penalty count wrapped around!");
     }
 
     // 2. Exact p == q -> 100% acceptance across 1,000 trials (W=7) for BOTH modes!

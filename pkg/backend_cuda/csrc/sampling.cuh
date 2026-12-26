@@ -2709,8 +2709,9 @@ __global__ void sparse_verify_row_stats_kernel(
 
     // Draft slot row (0 <= e < W): evaluate p_e on draft token and K sparse candidates.
     // Callers must pass the exact normalized proposal distribution q_rows that draft_tokens were
-    // sampled from. If q_rows is invalid/unnormalized (q_sum <= 0, NaN, negative, OOB positive id)
-    // or q_e(d_e) <= 0, fall back losslessly to immediate rejection with q = 0 (residual == exact p_e).
+    // sampled from (sum q_j == 1 within FP32 rounding slack). If q_rows is invalid or unnormalized
+    // (|q_sum - 1| > 1e-4, NaN, negative, OOB positive id) or q_e(d_e) <= 0, fall back losslessly
+    // to immediate rejection with q = 0 (residual == exact p_e).
     if (threadIdx.x == 0) {
         const size_t slot_idx = static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(e);
         const uint32_t d = draft_tokens[slot_idx];
@@ -2759,14 +2760,16 @@ __global__ void sparse_verify_row_stats_kernel(
             return eval_filtered_token_weight_o1<T>(t_row, tok, vocab_size, dist_p, temp_p) / dist_p.total_mass;
         };
 
+        constexpr double Q_SUM_TOL = 1e-4;
+        const bool q_norm_ok = q_ok && isfinite(q_sum) && fabs(q_sum - 1.0) <= Q_SUM_TOL;
         double q_d = 0.0;
-        if (q_ok && q_sum > 0.0 && isfinite(q_sum)) {
+        if (q_norm_ok) {
             for (uint32_t u = 0u; u < uniq_n; ++u) {
                 if (rs.cand_ids[u] == d) { q_d = rs.q_cands[u]; break; }
             }
         }
 
-        if (!q_ok || !(q_sum > 0.0) || !isfinite(q_sum) || !(q_d > 0.0)) {
+        if (!q_norm_ok || !(q_d > 0.0)) {
             // Graceful lossless fallback: treat slot as q = 0 -> immediate rejection, residual = exact p_e.
             rs.num_cands = 0u;
             rs.q_draft = 0.0;
