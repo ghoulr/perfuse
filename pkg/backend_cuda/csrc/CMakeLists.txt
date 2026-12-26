@@ -157,3 +157,14 @@ add_custom_command(
     VERBATIM
 )
 add_custom_target(check_state_cache DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_state_cache")
+
+set(CONCURRENT_TEST "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test_cuda_concurrent.cu")
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_concurrent"
+    COMMAND "${CLANGXX_BIN}" ${CUDA_FLAGS} -Wall -Wextra -x cuda "${CONCURRENT_TEST}"
+        -x none ${CUDA_RUNTIME} "${OUT_SO}" "-Wl,-rpath,${CMAKE_CURRENT_BINARY_DIR}"
+        -o "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_concurrent"
+    DEPENDS "${CONCURRENT_TEST}" "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.h" "${OUT_SO}"
+    VERBATIM
+)
+add_custom_target(check_concurrent DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_concurrent")

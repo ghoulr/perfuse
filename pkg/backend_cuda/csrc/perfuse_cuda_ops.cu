@@ -3629,6 +3629,10 @@ struct Qwen3CudaState {
             && (sample_token_indices_len == num_seqs)
             && (num_seqs <= static_cast<size_t>(GRAPH_MAX_BATCH))
             && (static_cast<int>(max_blocks_per_seq) <= graph_max_blocks);
+        const bool use_qwen4_decode_graph = qwen4 && !vision_len && (token_ids_len == num_seqs)
+            && (sample_token_indices_len == num_seqs)
+            && (num_seqs >= 1 && num_seqs <= static_cast<size_t>(qwen4::Engine::MAX_DECODE_GRAPH_BATCH))
+            && (static_cast<int>(max_blocks_per_seq) <= graph_max_blocks);
 
         std::vector<uint8_t> vision_seqs;
         uint32_t max_ctx_len = 0, max_q_len = 0;
@@ -3708,11 +3712,13 @@ struct Qwen3CudaState {
         }
 
         const size_t T = token_ids_len, NS = sample_token_indices_len;
-        const size_t stride = is_canonical_decode ? static_cast<size_t>(graph_max_blocks) : max_blocks_per_seq;
+        const size_t stride = (is_canonical_decode || use_qwen4_decode_graph)
+            ? static_cast<size_t>(graph_max_blocks) : max_blocks_per_seq;
         const size_t blocks = (num_seqs - 1) * stride + max_blocks_per_seq;
+        const size_t ensure_blocks = use_qwen4_decode_graph ? num_seqs * stride : blocks;
         const size_t bytes = StepMetadata::bytes(T, NS, num_seqs, blocks);
         if (qwen4) {
-            qwen4->ensure_scratchpads(*this, T, NS, num_seqs, blocks);
+            qwen4->ensure_scratchpads(*this, T, NS, num_seqs, ensure_blocks);
             if (qwen4_mtp) {
                 const size_t hidden_bytes = T * qwen4->cfg.hc_count * cfg.hidden_size * sizeof(__half);
                 if (qwen4->mtp_target_hidden.ensure(hidden_bytes)) qwen4->invalidate_decode();
