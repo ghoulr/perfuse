@@ -773,6 +773,12 @@ priv fn push_prefix_hint(mut hints: Vec<u64>, offset: u64) {
     hints.push(offset)
 }
 
+priv fn trim_terminal_prefix_hints(mut hints: Vec<u64>, total_len: u64) {
+    while !hints.is_empty() && hints[hints.len() - 1u64] >= total_len {
+        let _ = try { hints.pop()? } catch { NotFound => 0u64 }
+    }
+}
+
 /// Formats messages with the Qwen3 ChatML template.
 pub fn format_chat_qwen3(messages: [ChatMessage], enable_thinking: bool, vl: bool = false) -> str {
     let b = std.text.Builder.new()
@@ -837,6 +843,7 @@ priv fn encode_chat_qwen3_impl(
         "<|im_start|>assistant\n"
     }
     tok.encode_segment(gen_prompt, true, mut token_ids)
+    trim_terminal_prefix_hints(mut prefix_hints, token_ids.len())
     EncodedChat { token_ids, prefix_hints }
 }
 

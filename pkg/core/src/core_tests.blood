@@ -1147,4 +1147,24 @@ test "ModelMeta.capabilities derives accurate feature profiles across model fami
     }
     let c4_d128 = q4_d128.capabilities()
     assert !c4_d128.supports_int4_kv && !c4_d128.supports_tiered_kv
+
+    // Malformed quantization_config on Qwen4 must fail fast instead of degrading to unsupported errors.
+    let bad_empty = ModelMeta {
+        qwen4: .Some(q4_cfg), config: q4_d256_cfg,
+        quantization_config: "{}",
+        eos_token_ids: [248044u32], bos_token_id: 248044u32,
+    }
+    match try bad_empty.resolve_capabilities() {
+        .Err(.InvalidConfig { msg }) => assert msg == "invalid quantization_config"
+        _ => assert false
+    }
+    let bad_type = ModelMeta {
+        qwen4: .Some(q4_cfg), config: q4_d256_cfg,
+        quantization_config: r#"{"quant_method":123}"#,
+        eos_token_ids: [248044u32], bos_token_id: 248044u32,
+    }
+    match try bad_type.resolve_capabilities() {
+        .Err(.InvalidConfig { msg }) => assert msg == "invalid quantization_config"
+        _ => assert false
+    }
 }

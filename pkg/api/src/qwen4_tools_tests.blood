@@ -467,11 +467,10 @@ test "loopback HTTP serves Qwen4 non-streaming and streaming tool_calls, tool hi
                         max_tokens: .Some(384u32),
                     }
                     let err = provide { asr.Disabled } {
-                        run_reactor_with_workers(
+                        run_reactor_with_protocol(
                             move wsrv,
                             move Option<std.sys.SignalWatcher>.None,
-                            false,
-                            true,
+                            ChatProtocol.from_kind(.Qwen4XmlTools, false),
                             .None,
                             "",
                             "qwen4-35b-a3b",
@@ -756,11 +755,10 @@ test "HTTP decouples reasoning_content without tools, streams cached_tokens, and
                     let flights = flights_store_new()
                     defer flights_store_drop(move flights)
                     let err = provide { asr.Disabled } {
-                        run_reactor_with_workers(
+                        run_reactor_with_protocol(
                             move wsrv,
                             move Option<std.sys.SignalWatcher>.None,
-                            false,
-                            true,
+                            ChatProtocol.from_kind(.Qwen4XmlTools, false),
                             .None,
                             "",
                             "qwen4-35b-a3b",
@@ -1061,11 +1059,10 @@ test "HTTP stop sequence halts thinking with cached_tokens and max_tokens=0 non-
                     let flights = flights_store_new()
                     defer flights_store_drop(move flights)
                     let err = provide { asr.Disabled } {
-                        run_reactor_with_workers(
+                        run_reactor_with_protocol(
                             move wsrv,
                             move Option<std.sys.SignalWatcher>.None,
-                            false,
-                            true,
+                            ChatProtocol.from_kind(.Qwen4XmlTools, false),
                             .None,
                             "",
                             "qwen4-35b-a3b",

@@ -265,4 +265,24 @@ test "encode_chat_qwen4_cached_with_hints records exact prefix_hints for no-syst
         .ends_with("<|im_start|>assistant\n<think></think>Reply 1.<|im_end|>\n")
     assert tok.decode(r_multi.token_ids.view_of()[0u64..h_turn2], false)
         .ends_with("<|im_start|>assistant\n<think></think>Reply 2.<|im_end|>\n")
+
+    // 6. add_generation_prompt=false must never emit hints >= token_ids.len().
+    let no_gen = Qwen4EncodeOptions { effort: .Off, add_generation_prompt: false }
+    let tools_only_no_gen = encode_chat_qwen4_with_hints(tok, [], tools.view_of(), no_gen)?
+    assert tools_only_no_gen.prefix_hints.is_empty()
+
+    let sys_only_msgs: Vec<Qwen4Message> = [
+        Qwen4Message { role: "system", parts: [Qwen4ContentPart.Text { text: "Only system." }] },
+    ]
+    let sys_only_no_gen = encode_chat_qwen4_with_hints(tok, sys_only_msgs.view_of(), [], no_gen)?
+    assert sys_only_no_gen.prefix_hints.is_empty()
+
+    let ends_asst: Vec<Qwen4Message> = [
+        Qwen4Message { role: "system", parts: [Qwen4ContentPart.Text { text: "Rules." }] },
+        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: "Hi" }] },
+        Qwen4Message { role: "assistant", parts: [Qwen4ContentPart.Text { text: "Hello" }] },
+    ]
+    let asst_no_gen = encode_chat_qwen4_with_hints(tok, ends_asst.view_of(), [], no_gen)?
+    assert asst_no_gen.prefix_hints.len() == 1u64
+    assert asst_no_gen.prefix_hints[0] < asst_no_gen.token_ids.len()
 }

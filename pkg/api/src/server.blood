@@ -2023,57 +2023,6 @@ priv fn run_reactor_with_protocol(
     }
 }
 
-/// Legacy test compatibility wrapper; prefer `run_reactor_with_protocol`.
-priv fn run_reactor_with_workers(
-    move worker_srv: http.BoundServer,
-    move worker_sig: Option<std.sys.SignalWatcher>,
-    vl: bool,
-    is_qwen4: bool,
-    image_input: Option<ImageInput>,
-    dir: str,
-    model_id: str,
-    model_created: u64,
-    asr_enabled: bool,
-    effective_max_seq: u32,
-    max_queue: u64,
-    tok_shared: std.sync.Shared<tokenizer.Tokenizer>,
-    token_cache: tokenizer.TokenCache,
-    tx: std.sync.Sink<engine.EngineRequest>,
-    stats: std.sync.Shared<std.sync.Mutex<DraftStats>>,
-    health: std.sync.Shared<std.sync.Mutex<EngineHealthState>>,
-    flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
-    defaults: GenerationDefaults,
-) -> Option<str> needs {
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Clock,
-    std.sys.Signals,
-    std.tasks.Tasks,
-    asr.Backend,
-} {
-    let kind = if is_qwen4 { core.ChatProtocolKind.Qwen4XmlTools } else { core.ChatProtocolKind.Qwen3ChatML }
-    run_reactor_with_protocol(
-        move worker_srv,
-        move worker_sig,
-        ChatProtocol.from_kind(kind, vl),
-        image_input,
-        dir,
-        model_id,
-        model_created,
-        asr_enabled,
-        effective_max_seq,
-        max_queue,
-        tok_shared,
-        token_cache,
-        tx,
-        stats,
-        health,
-        flights,
-        defaults,
-    )
-}
-
 /// Starts the OpenAI HTTP/SSE server paired with a dedicated Engine Actor on the caller's thread.
 /// Caller must open `signals` before spawning threads/loading native runtimes so SIGINT/SIGTERM
 /// are masked process-wide.

@@ -401,6 +401,7 @@ priv fn encode_chat_qwen4_impl(
             tok.encode_segment("</think>", true, mut out)
         }
     }
+    trim_terminal_prefix_hints(mut prefix_hints, out.len())
     EncodedChat { token_ids: move out, prefix_hints: move prefix_hints }
 }
 

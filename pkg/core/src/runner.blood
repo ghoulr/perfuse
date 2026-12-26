@@ -378,7 +378,7 @@ pub fn LoadedModel.from_dir(
     meta.gpu_kv_blocks = gpu_kv_blocks
     meta.validate_kv_cache_dtype()?
     let _ = meta.resolve_gpu_kv_blocks(num_kv_blocks)?
-    let caps = meta.capabilities()
+    let caps = meta.resolve_capabilities()?
     let int8_prefill = prefill == .Int8
     if int8_prefill && !caps.supports_int8_prefill {
         fail EngineError.InvalidConfig { msg: "--int8-prefill is only supported for Qwen4 EXL3 models" }

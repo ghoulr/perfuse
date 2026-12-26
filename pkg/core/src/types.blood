@@ -220,11 +220,9 @@ pub struct ModelMeta {
     pub bos_token_id: u32
 }
 
-/// Single source of truth deriving model-family capabilities from `ModelMeta`.
-pub fn ModelMeta.capabilities(m: ModelMeta) -> ModelCapabilities {
+priv fn build_capabilities(m: ModelMeta, is_exl3: bool) -> ModelCapabilities {
     let is_qwen4 = m.qwen4.is_some()
     let has_vision = m.vision.is_some()
-    let is_exl3 = (try is_exl3_quantization(m.quantization_config)).ok() ?? false
     let default_model_id = if is_qwen4 {
         "qwen4-35b-a3b"
     } else if has_vision {
@@ -256,6 +254,28 @@ pub fn ModelMeta.capabilities(m: ModelMeta) -> ModelCapabilities {
         has_vision,
         requires_recurrent_state: is_qwen4,
     }
+}
+
+/// Fallible capability resolution used during model loading so malformed
+/// `quantization_config` fails fast instead of degrading to unsupported-feature errors.
+pub fn ModelMeta.resolve_capabilities(m: ModelMeta) -> ModelCapabilities fails { EngineError } {
+    let is_exl3 = if m.qwen4.is_some() {
+        is_exl3_quantization(m.quantization_config)?
+    } else {
+        false
+    }
+    build_capabilities(m, is_exl3)
+}
+
+/// Single source of truth deriving model-family capabilities from `ModelMeta`
+/// (infallible convenience view for already-validated models).
+pub fn ModelMeta.capabilities(m: ModelMeta) -> ModelCapabilities {
+    let is_exl3 = if m.qwen4.is_some() {
+        (try is_exl3_quantization(m.quantization_config)).ok() ?? false
+    } else {
+        false
+    }
+    build_capabilities(m, is_exl3)
 }
 
 pub fn ModelMeta.validate_kv_cache_dtype(m: ModelMeta) fails { EngineError } {
