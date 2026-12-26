@@ -493,13 +493,13 @@ void test_qkv_norm_rope_and_swa_attn(cudaStream_t stream) {
                 d_q.as<__nv_bfloat16>(), d_k.as<__nv_bfloat16>(), d_v.as<__nv_bfloat16>(),
                 d_kr.as<__nv_bfloat16>(), d_vr.as<__nv_bfloat16>(),
                 d_slots.as<int32_t>(), d_ap.as<int32_t>(), d_vs.as<int32_t>(), d_ve.as<int32_t>(),
-                d_o.as<__nv_bfloat16>(), NH, NKV, block_size, W, true);
+                d_o.as<__nv_bfloat16>(), 3, NH, NKV, block_size, W, true);
         } else {
             swa_causal_attn_generic_kernel<<<dim3(NH, M), 128, 0, stream>>>(
                 d_q.as<__nv_bfloat16>(), d_k.as<__nv_bfloat16>(), d_v.as<__nv_bfloat16>(),
                 d_kr.as<__nv_bfloat16>(), d_vr.as<__nv_bfloat16>(),
                 d_slots.as<int32_t>(), d_ap.as<int32_t>(), d_vs.as<int32_t>(), d_ve.as<int32_t>(),
-                d_o.as<__nv_bfloat16>(), NH, NKV, head_dim, block_size, W, true);
+                d_o.as<__nv_bfloat16>(), 3, NH, NKV, head_dim, block_size, W, true);
         }
         check_cuda(cudaStreamSynchronize(stream), "sync swa_attn");
 
@@ -572,10 +572,10 @@ void test_topk_candidates(cudaStream_t stream, cublasLtHandle_t lt) {
 
         if (use_bf16) {
             topk_stage1_kernel<__nv_bfloat16><<<dim3(num_chunks, N_rows), TOPK_STAGE1_THREADS, 0, stream>>>(
-                d_logits.as<__nv_bfloat16>(), d_s1v.as<float>(), d_s1i.as<uint32_t>(), V, K, num_chunks);
+                d_logits.as<__nv_bfloat16>(), d_s1v.as<float>(), d_s1i.as<uint32_t>(), V, V, K, num_chunks);
         } else {
             topk_stage1_kernel<__half><<<dim3(num_chunks, N_rows), TOPK_STAGE1_THREADS, 0, stream>>>(
-                d_logits.as<__half>(), d_s1v.as<float>(), d_s1i.as<uint32_t>(), V, K, num_chunks);
+                d_logits.as<__half>(), d_s1v.as<float>(), d_s1i.as<uint32_t>(), V, V, K, num_chunks);
         }
         topk_stage2_kernel<<<N_rows, TOPK_STAGE1_THREADS, 0, stream>>>(
             d_s1v.as<float>(), d_s1i.as<uint32_t>(), d_ids.as<uint32_t>(), d_vals.as<float>(),
@@ -650,7 +650,7 @@ void test_selector_score_and_walk(cudaStream_t stream, cublasLtHandle_t lt) {
     selector_score_lattice_kernel<<<dim3(S, B), 256, 0, stream>>>(
         d_pred.as<__nv_bfloat16>(), d_succ.as<__nv_bfloat16>(), d_proj_h.as<__nv_bfloat16>(),
         d_anc.as<uint32_t>(), d_cands.as<uint32_t>(), d_unary.as<float>(),
-        d_scores.as<float>(), S, K, R);
+        d_scores.as<float>(), S, K, R, V);
     check_cuda(cudaStreamSynchronize(stream), "sync selector_score");
 
     // CPU reference lattice scores.
@@ -867,12 +867,14 @@ SyntheticModelWeights build_and_load_synthetic_engine(DFlash2Engine& eng, const 
     load_bf16("candidate_selector.predecessor_codebook", {V, R}, w.sel_pred);
     load_bf16("candidate_selector.successor_codebook", {V, R}, w.sel_succ);
 
-    // Verify fast-fail on duplicate, unknown, and wrong-shape weights!
-    bool caught_dup = false, caught_unk = false, caught_shape = false;
+    // Verify fast-fail on duplicate, unknown, malformed layer index, and wrong-shape weights!
+    bool caught_dup = false, caught_unk = false, caught_shape = false, caught_junk = false;
     try { load_bf16("fc.weight", {H, K_ctx * H}, w.fc); } catch (const std::runtime_error&) { caught_dup = true; }
     try { load_bf16("bogus.weight", {H}, w.norm); } catch (const std::runtime_error&) { caught_unk = true; }
     try { load_bf16("layers.0.input_layernorm.weight", {H + 1}, w.norm); } catch (const std::runtime_error&) { caught_shape = true; }
-    require(caught_dup && caught_unk && caught_shape, "load_weight fast-fail checks did not trigger");
+    try { load_bf16("layers.0junk.input_layernorm.weight", {H}, w.norm); } catch (const std::runtime_error&) { caught_junk = true; }
+    require(caught_dup && caught_unk && caught_shape && caught_junk,
+            "load_weight fast-fail checks did not trigger");
 
     w.layers.resize(static_cast<size_t>(cfg.num_hidden_layers));
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
@@ -1218,6 +1220,7 @@ void test_elastic_pool_grow_and_trim(cudaStream_t stream, cublasLtHandle_t lt) {
     cfg.head_dim = 128;
     cfg.sliding_window = 2048;
     cfg.block_size = 8;
+    cfg.mask_token_id = 511;
     cfg.num_context_features = 5;
     cfg.conv_kernel_size = 2;
     cfg.conv_group_size = 16;
@@ -1229,8 +1232,8 @@ void test_elastic_pool_grow_and_trim(cudaStream_t stream, cublasLtHandle_t lt) {
     build_and_load_synthetic_engine(eng, cfg, stream, lt, 4040u);
 
     require(eng.slot_bytes() == 10485760ULL, "slot_bytes must equal exactly 10,485,760 (10.0 MiB)");
-    require(eng.grow_transient_bytes(8) == 8ULL * 1024ULL * 1024ULL,
-            "grow_transient_bytes(8) must equal 8 MiB");
+    require(eng.grow_transient_bytes(8) == 8ULL * 10485760ULL,
+            "grow_transient_bytes(8) must equal 80 MiB (8 * slot_bytes)");
 
     uint64_t prev_gen = eng.buf_gen;
     eng.ensure_pool_capacity(1, stream);
@@ -1305,6 +1308,344 @@ void test_elastic_pool_grow_and_trim(cudaStream_t stream, cublasLtHandle_t lt) {
                 "cudaMemGetInfo reclaimed +%.1f MiB, post-trim bit-exact)\n",
                 static_cast<double>(freed) / (1024.0 * 1024.0),
                 static_cast<double>(vram_delta) / (1024.0 * 1024.0));
+}
+
+// ============================================================================
+// Test 2B: Review Regressions (Bounds Safety, Sentinel Preservation, Tail/Temp, Multi-Replay Graph)
+// ============================================================================
+
+void test_review_regressions(cudaStream_t stream, cublasLtHandle_t lt) {
+    // 1. Config fast-fail checks: sliding_window < block_size and mask_token_id >= vocab_size.
+    {
+        DFlash2Config bad{};
+        bad.sliding_window = 4;
+        bad.block_size = 8;
+        bool caught_sw = false;
+        try { bad.validate(); } catch (const std::runtime_error&) { caught_sw = true; }
+        require(caught_sw, "sliding_window < block_size did not fail validation");
+
+        DFlash2Config bad2{};
+        bad2.vocab_size = 512;
+        bad2.mask_token_id = 512;
+        bool caught_mask = false;
+        try { bad2.validate(); } catch (const std::runtime_error&) { caught_mask = true; }
+        require(caught_mask, "mask_token_id >= vocab_size did not fail validation");
+    }
+
+    // 2. Stochastic walk tail-rounding (never pick q == 0) + tiny temperature (no uniform collapse).
+    {
+        const int K = 16;
+        // Row 0: scores = [0, -12, -inf, ..., -inf], T = 1.0, u = 0.99999999f -> must pick lane 0 or 1 (q > 0).
+        // Row 1: scores = [1.5, 1.0, 0.5, ..., -6.0], T = 1e-7f, u = 0.5f -> must pick lane 0 with q[0] > 0.9999.
+        std::vector<float> scores(static_cast<size_t>(2 * K * K), -std::numeric_limits<float>::infinity());
+        scores[0] = 0.0f;
+        scores[1] = -12.0f;
+        for (int c = 0; c < K; ++c) scores[K * K + c] = 1.5f - 0.5f * static_cast<float>(c);
+
+        std::vector<uint32_t> cands(2 * K);
+        for (int i = 0; i < 2 * K; ++i) cands[i] = static_cast<uint32_t>(i % K);
+        std::vector<float> temps = {1.0f, 1e-7f};
+        std::vector<uint8_t> gmask = {0, 0};
+        std::vector<float> unis = {0.99999999f, 0.5f};
+
+        auto d_sc = upload_vec(scores);
+        auto d_cd = upload_vec(cands);
+        auto d_tp = upload_vec(temps);
+        auto d_gm = upload_vec(gmask);
+        auto d_un = upload_vec(unis);
+        DFlash2Buf d_toks, d_q;
+        d_toks.alloc_exact(2 * sizeof(uint32_t));
+        d_q.alloc_exact(2 * K * sizeof(float));
+
+        selector_walk_kernel<<<2, 32, 0, stream>>>(
+            d_sc.as<float>(), d_cd.as<uint32_t>(), d_tp.as<float>(), d_gm.as<uint8_t>(),
+            nullptr, nullptr, d_un.as<float>(), d_toks.as<uint32_t>(), d_q.as<float>(), 1, K);
+        check_cuda(cudaStreamSynchronize(stream), "sync tail/temp walk");
+
+        auto toks = download_vec<uint32_t>(d_toks, 2);
+        auto qs = download_vec<float>(d_q, 2 * K);
+        require(toks[0] == 1u && qs[toks[0]] > 0.0f,
+                "tail rounding selected q==0 candidate: tok=" + std::to_string(toks[0]));
+        for (int c = 2; c < K; ++c) require(qs[c] == 0.0f, "expected zero prob for -inf candidates");
+        require(toks[1] == 0u && qs[K + 0] > 0.9999f,
+                "tiny temperature collapsed to uniform or picked wrong token: tok=" +
+                std::to_string(toks[1]) + " q0=" + std::to_string(qs[K + 0]));
+    }
+
+    // 3. Build engine for bounds safety, empty-pool, padded logits, sentinel preservation, and multi-replay Graph.
+    DFlash2Config cfg{};
+    cfg.hidden_size = 128;
+    cfg.intermediate_size = 256;
+    cfg.num_hidden_layers = 2;
+    cfg.vocab_size = 256;
+    cfg.num_attention_heads = 4;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 128;
+    cfg.sliding_window = 32;
+    cfg.block_size = 8;
+    cfg.mask_token_id = 255;
+    cfg.num_context_features = 2;
+    cfg.conv_kernel_size = 2;
+    cfg.conv_group_size = 16;
+    cfg.selector_rank = 32;
+    cfg.selector_top_k = 16;
+    cfg.max_batch = 2;
+
+    DFlash2Engine eng;
+    build_and_load_synthetic_engine(eng, cfg, stream, lt, 5050u);
+    std::mt19937 rng(5051);
+    const int H = cfg.hidden_size, K_ctx = cfg.num_context_features, S = cfg.pred_slots(), K = cfg.selector_top_k;
+
+    auto aux2 = random_bf16(rng, static_cast<size_t>(2 * cfg.block_size) * K_ctx * H, 0.2f);
+    auto emb2 = random_bf16(rng, static_cast<size_t>(2 * cfg.block_size) * H, 0.2f);
+    auto d_aux2 = upload_bf16_vec(aux2);
+    auto d_emb2 = upload_bf16_vec(emb2);
+
+    // 3a. Empty-pool safety: verify_batch & ragged throw; forward_block runs safely with 0 ctx!
+    {
+        auto d_sl = upload_vec(std::vector<int32_t>{0});
+        auto d_ap = upload_vec(std::vector<int32_t>{0});
+        auto d_ac = upload_vec(std::vector<uint32_t>{3u});
+        bool caught_vb = false, caught_rg = false;
+        try {
+            eng.materialize_ctx_kv_verify_batch(lt, stream, d_aux2.as<__nv_bfloat16>(), 1,
+                                                d_sl.as<int32_t>(), d_ap.as<int32_t>(), d_ac.as<uint32_t>());
+        } catch (const std::runtime_error&) { caught_vb = true; }
+        int32_t p0 = 0, s0 = 0;
+        try {
+            eng.materialize_ctx_kv_ragged(lt, stream, d_aux2.as<__nv_bfloat16>(), 1, &p0, &s0);
+        } catch (const std::runtime_error&) { caught_rg = true; }
+        require(caught_vb && caught_rg, "empty-pool materialize did not throw");
+
+        DFlash2Buf d_p1, d_p2;
+        d_p1.alloc_exact(static_cast<size_t>(S) * H * 2);
+        d_p2.alloc_exact(static_cast<size_t>(S) * H * 2);
+        auto d_sl_neg = upload_vec(std::vector<int32_t>{-1});
+        eng.forward_block(lt, stream, 1, d_emb2.as<__nv_bfloat16>(), d_sl.as<int32_t>(), d_ap.as<int32_t>(),
+                          d_p1.as<__nv_bfloat16>());
+        eng.forward_block(lt, stream, 1, d_emb2.as<__nv_bfloat16>(), d_sl_neg.as<int32_t>(), d_ap.as<int32_t>(),
+                          d_p2.as<__nv_bfloat16>());
+        check_cuda(cudaStreamSynchronize(stream), "sync empty-pool forward");
+        require(download_vec<uint16_t>(d_p1, S * H) == download_vec<uint16_t>(d_p2, S * H),
+                "empty-pool forward_block did not match local-only forward");
+    }
+
+    // 3b. Padded logits (V > vocab_size) + oversized N_rows workspace stability check.
+    {
+        const int V_pad = cfg.vocab_size + 128;
+        std::vector<uint16_t> pad_logits(static_cast<size_t>(S) * V_pad);
+        for (int r = 0; r < S; ++r) {
+            for (int c = 0; c < V_pad; ++c) {
+                float val = (c >= cfg.vocab_size) ? 50.0f : (-1.0f + 0.01f * static_cast<float>(c));
+                pad_logits[static_cast<size_t>(r) * V_pad + c] = f32_to_f16(val);
+            }
+        }
+        auto d_pl = upload_vec(pad_logits);
+        DFlash2Buf d_cids, d_uvals;
+        d_cids.alloc_exact(static_cast<size_t>(S * K) * sizeof(uint32_t));
+        d_uvals.alloc_exact(static_cast<size_t>(S * K) * sizeof(float));
+        eng.extract_topk_candidates(stream, d_pl.as<__half>(), S, V_pad,
+                                    d_cids.as<uint32_t>(), d_uvals.as<float>(), 1.0f, 0.0f);
+        check_cuda(cudaStreamSynchronize(stream), "sync padded topk");
+        auto ids = download_vec<uint32_t>(d_cids, S * K);
+        for (uint32_t id : ids) {
+            require(id < static_cast<uint32_t>(cfg.vocab_size),
+                    "padded logits emitted out-of-vocab token id: " + std::to_string(id));
+        }
+        // Oversized N_rows must fast-fail without reallocating Top-K workspace!
+        void* prev_ptr = eng.ws_topk_vals.ptr;
+        bool caught_ovf = false;
+        try {
+            eng.extract_topk_candidates(stream, d_pl.as<__half>(), cfg.max_batch * S + 1, V_pad,
+                                        d_cids.as<uint32_t>(), d_uvals.as<float>(), 1.0f, 0.0f);
+        } catch (const std::runtime_error&) { caught_ovf = true; }
+        require(caught_ovf && eng.ws_topk_vals.ptr == prev_ptr, "extract_topk_candidates overflow check failed");
+    }
+
+    // 3c. Out-of-vocab anchor/cand IDs in gather_block_embeds & selector_score_and_walk must not crash/OOB.
+    {
+        auto tbl = random_bf16(rng, static_cast<size_t>(cfg.vocab_size) * H, 0.2f);
+        auto d_tbl = upload_bf16_vec(tbl);
+        auto d_oob_anc = upload_vec(std::vector<uint32_t>{999999u});
+        DFlash2Buf d_ge;
+        d_ge.alloc_exact(static_cast<size_t>(cfg.block_size) * H * 2);
+        eng.gather_block_embeds(stream, d_tbl.as<__nv_bfloat16>(), d_oob_anc.as<uint32_t>(), 1,
+                                d_ge.as<__nv_bfloat16>());
+        check_cuda(cudaStreamSynchronize(stream), "sync oob gather");
+        auto ge_f = download_bf16_as_f32(d_ge, H);
+        for (float v : ge_f) require(v == 0.0f, "OOB anchor token embedding was not zeroed");
+
+        std::vector<uint32_t> oob_cands(S * K, 888888u);
+        std::vector<float> unary(S * K, 1.0f);
+        auto d_oc = upload_vec(oob_cands);
+        auto d_un = upload_vec(unary);
+        auto d_tp = upload_vec(std::vector<float>{0.0f});
+        auto d_gm = upload_vec(std::vector<uint8_t>{1});
+        DFlash2Buf d_dt, d_qr;
+        d_dt.alloc_exact(S * sizeof(uint32_t));
+        d_qr.alloc_exact(S * K * sizeof(float));
+        eng.selector_score_and_walk(lt, stream, 1, d_emb2.as<__nv_bfloat16>(), d_oob_anc.as<uint32_t>(),
+                                    d_oc.as<uint32_t>(), d_un.as<float>(), d_tp.as<float>(), d_gm.as<uint8_t>(),
+                                    nullptr, nullptr, d_dt.as<uint32_t>(), d_qr.as<float>());
+        check_cuda(cudaStreamSynchronize(stream), "sync oob selector");
+    }
+
+    // 3d. Negative pos / out-of-range slot / huge unsigned accept_counts / valid_end != anchor + sentinel preservation.
+    eng.ensure_pool_capacity(2, stream);
+    {
+        int32_t neg_pos = -3, ok_slot = 0, bad_slot = 99;
+        bool caught_neg = false, caught_slot = false;
+        try { eng.materialize_ctx_kv_ragged(lt, stream, d_aux2.as<__nv_bfloat16>(), 1, &neg_pos, &ok_slot); }
+        catch (const std::runtime_error&) { caught_neg = true; }
+        int32_t ok_pos = 0;
+        try { eng.materialize_ctx_kv_ragged(lt, stream, d_aux2.as<__nv_bfloat16>(), 1, &ok_pos, &bad_slot); }
+        catch (const std::runtime_error&) { caught_slot = true; }
+        require(caught_neg && caught_slot, "ragged bounds checks did not trigger");
+
+        // Pre-fill layer 0 k_ring/v_ring slot 0 with known sentinel pattern 0x3C00 (BF16 0.0078125).
+        const size_t slot_elems = static_cast<size_t>(cfg.sliding_window) * cfg.kv_dim();
+        std::vector<uint16_t> sentinel(slot_elems, 0x3C00u);
+        check_cuda(cudaMemcpy(eng.k_ring[0].ptr, sentinel.data(), slot_elems * 2, cudaMemcpyHostToDevice), "fill k sent");
+        check_cuda(cudaMemcpy(eng.v_ring[0].ptr, sentinel.data(), slot_elems * 2, cudaMemcpyHostToDevice), "fill v sent");
+        eng.reset_slot(0, 10, stream); // valid_start = valid_end = 10
+
+        // Commit at mismatched anchor_pos = 20 with accept_count = 3, plus slot 1 with huge unsigned 0xFFFFFFFFu
+        // and out-of-range/negative guards in a second call.
+        auto d_sl = upload_vec(std::vector<int32_t>{0, 1});
+        auto d_ap = upload_vec(std::vector<int32_t>{20, 5});
+        auto d_ac = upload_vec(std::vector<uint32_t>{3u, 0xFFFFFFFFu});
+        eng.reset_slot(1, 5, stream);
+        eng.materialize_ctx_kv_verify_batch(lt, stream, d_aux2.as<__nv_bfloat16>(), 2,
+                                            d_sl.as<int32_t>(), d_ap.as<int32_t>(), d_ac.as<uint32_t>());
+        check_cuda(cudaStreamSynchronize(stream), "sync verify sentinel");
+
+        auto vs = download_vec<int32_t>(eng.d_ring_valid_start, 2);
+        auto ve = download_vec<int32_t>(eng.d_ring_valid_end, 2);
+        require(vs[0] == 20 && ve[0] == 23, "valid_end != anchor_pos did not reset valid_start cleanly");
+        require(vs[1] == 5 && ve[1] == 5 + cfg.block_size,
+                "huge unsigned accept_count did not clamp cleanly to block_size");
+
+        // Verify unaccepted lanes j = 3..7 (ring positions 23..27) retained sentinel 0x3C00 untouched!
+        std::vector<uint16_t> k_after(slot_elems), v_after(slot_elems);
+        check_cuda(cudaMemcpy(k_after.data(), eng.k_ring[0].ptr, slot_elems * 2, cudaMemcpyDeviceToHost), "dl k sent");
+        check_cuda(cudaMemcpy(v_after.data(), eng.v_ring[0].ptr, slot_elems * 2, cudaMemcpyDeviceToHost), "dl v sent");
+        for (int j = 3; j < cfg.block_size; ++j) {
+            int rp = (20 + j) % cfg.sliding_window;
+            for (int c = 0; c < cfg.kv_dim(); ++c) {
+                require(k_after[static_cast<size_t>(rp) * cfg.kv_dim() + c] == 0x3C00u,
+                        "unaccepted lane modified k_ring!");
+                require(v_after[static_cast<size_t>(rp) * cfg.kv_dim() + c] == 0x3C00u,
+                        "unaccepted lane modified v_ring!");
+            }
+        }
+
+        // Verify out-of-range slot and negative anchor in verify_batch & forward_block do not crash or corrupt slot 0!
+        auto d_bad_sl = upload_vec(std::vector<int32_t>{999, 0});
+        auto d_bad_ap = upload_vec(std::vector<int32_t>{0, -7});
+        eng.materialize_ctx_kv_verify_batch(lt, stream, d_aux2.as<__nv_bfloat16>(), 2,
+                                            d_bad_sl.as<int32_t>(), d_bad_ap.as<int32_t>(), d_ac.as<uint32_t>());
+        DFlash2Buf d_pf;
+        d_pf.alloc_exact(static_cast<size_t>(2 * S) * H * 2);
+        eng.forward_block(lt, stream, 2, d_emb2.as<__nv_bfloat16>(), d_bad_sl.as<int32_t>(), d_bad_ap.as<int32_t>(),
+                          d_pf.as<__nv_bfloat16>());
+        check_cuda(cudaStreamSynchronize(stream), "sync bad slot/neg anchor");
+        auto vs2 = download_vec<int32_t>(eng.d_ring_valid_start, 2);
+        auto ve2 = download_vec<int32_t>(eng.d_ring_valid_end, 2);
+        require(vs2[0] == 20 && ve2[0] == 23, "negative anchor corrupted slot 0 ring state!");
+    }
+
+    // 4. Multi-replay CUDA Graph capturing materialize_ctx_kv_verify_batch + forward_block + topk + selector!
+    {
+        DFlash2Engine eng_g, eng_e;
+        build_and_load_synthetic_engine(eng_g, cfg, stream, lt, 6060u);
+        build_and_load_synthetic_engine(eng_e, cfg, stream, lt, 6060u);
+        eng_g.ensure_pool_capacity(2, stream);
+        eng_e.ensure_pool_capacity(2, stream);
+
+        auto logits = random_bf16(rng, static_cast<size_t>(2 * S) * cfg.vocab_size, 3.0f);
+        auto d_logits = upload_bf16_vec(logits);
+        auto d_sl = upload_vec(std::vector<int32_t>{0, 1});
+        auto d_v_anc = upload_vec(std::vector<int32_t>{0, 0});
+        auto d_f_anc = upload_vec(std::vector<int32_t>{0, 0});
+        auto d_acc = upload_vec(std::vector<uint32_t>{1u, 1u});
+        auto d_anc_tok = upload_vec(std::vector<uint32_t>{10u, 20u});
+        auto d_temps = upload_vec(std::vector<float>{0.0f, 0.7f});
+        auto d_gmask = upload_vec(std::vector<uint8_t>{1, 0});
+        auto d_seeds = upload_vec(std::vector<uint64_t>{77ULL, 88ULL});
+        auto d_steps = upload_vec(std::vector<uint64_t>{0ULL, 0ULL});
+
+        DFlash2Buf d_pred_g, d_cids_g, d_uvals_g, d_toks_g, d_q_g;
+        DFlash2Buf d_pred_e, d_cids_e, d_uvals_e, d_toks_e, d_q_e;
+        d_pred_g.alloc_exact(static_cast<size_t>(2 * S) * H * 2);
+        d_pred_e.alloc_exact(static_cast<size_t>(2 * S) * H * 2);
+        d_cids_g.alloc_exact(static_cast<size_t>(2 * S * K) * sizeof(uint32_t));
+        d_cids_e.alloc_exact(static_cast<size_t>(2 * S * K) * sizeof(uint32_t));
+        d_uvals_g.alloc_exact(static_cast<size_t>(2 * S * K) * sizeof(float));
+        d_uvals_e.alloc_exact(static_cast<size_t>(2 * S * K) * sizeof(float));
+        d_toks_g.alloc_exact(static_cast<size_t>(2 * S) * sizeof(uint32_t));
+        d_toks_e.alloc_exact(static_cast<size_t>(2 * S) * sizeof(uint32_t));
+        d_q_g.alloc_exact(static_cast<size_t>(2 * S * K) * sizeof(float));
+        d_q_e.alloc_exact(static_cast<size_t>(2 * S * K) * sizeof(float));
+
+        auto run_full = [&](DFlash2Engine& e, DFlash2Buf& pred, DFlash2Buf& cids, DFlash2Buf& uvals,
+                            DFlash2Buf& toks, DFlash2Buf& qr) {
+            e.materialize_ctx_kv_verify_batch(lt, stream, d_aux2.as<__nv_bfloat16>(), 2,
+                                              d_sl.as<int32_t>(), d_v_anc.as<int32_t>(), d_acc.as<uint32_t>());
+            e.forward_block(lt, stream, 2, d_emb2.as<__nv_bfloat16>(), d_sl.as<int32_t>(), d_f_anc.as<int32_t>(),
+                            pred.as<__nv_bfloat16>());
+            e.extract_topk_candidates(stream, d_logits.as<__nv_bfloat16>(), 2 * S, cfg.vocab_size,
+                                      cids.as<uint32_t>(), uvals.as<float>(), 1.0f, 0.0f);
+            e.selector_score_and_walk(lt, stream, 2, pred.as<__nv_bfloat16>(), d_anc_tok.as<uint32_t>(),
+                                      cids.as<uint32_t>(), uvals.as<float>(), d_temps.as<float>(),
+                                      d_gmask.as<uint8_t>(), d_seeds.as<uint64_t>(), d_steps.as<uint64_t>(),
+                                      toks.as<uint32_t>(), qr.as<float>());
+        };
+
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "begin multi-replay capture");
+        run_full(eng_g, d_pred_g, d_cids_g, d_uvals_g, d_toks_g, d_q_g);
+        check_cuda(cudaStreamEndCapture(stream, &graph), "end multi-replay capture");
+        check_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate multi-replay graph");
+
+        // Replay 3 consecutive steps updating anchor, accept_counts, and RNG step!
+        std::vector<int32_t> cur_pos = {0, 0};
+        const std::vector<std::vector<uint32_t>> step_accs = {{4u, 2u}, {6u, 5u}, {3u, 8u}};
+        std::vector<uint32_t> prev_stoch_toks;
+        for (int step = 0; step < 3; ++step) {
+            std::vector<int32_t> next_pos = {
+                cur_pos[0] + static_cast<int32_t>(step_accs[step][0]),
+                cur_pos[1] + static_cast<int32_t>(step_accs[step][1]),
+            };
+            std::vector<uint64_t> rng_steps = {static_cast<uint64_t>(step + 1), static_cast<uint64_t>(step + 100)};
+            check_cuda(cudaMemcpy(d_v_anc.ptr, cur_pos.data(), 8, cudaMemcpyHostToDevice), "upd v_anc");
+            check_cuda(cudaMemcpy(d_f_anc.ptr, next_pos.data(), 8, cudaMemcpyHostToDevice), "upd f_anc");
+            check_cuda(cudaMemcpy(d_acc.ptr, step_accs[step].data(), 8, cudaMemcpyHostToDevice), "upd acc");
+            check_cuda(cudaMemcpy(d_steps.ptr, rng_steps.data(), 16, cudaMemcpyHostToDevice), "upd steps");
+
+            check_cuda(cudaGraphLaunch(exec, stream), "launch multi-replay");
+            run_full(eng_e, d_pred_e, d_cids_e, d_uvals_e, d_toks_e, d_q_e);
+            check_cuda(cudaStreamSynchronize(stream), "sync multi-replay");
+
+            require(download_vec<int32_t>(eng_g.d_ring_valid_end, 2) == next_pos, "graph ring_valid_end wrong");
+            require(download_vec<int32_t>(eng_g.d_ring_valid_start, 2) ==
+                    download_vec<int32_t>(eng_e.d_ring_valid_start, 2), "graph ring_valid_start mismatch");
+            require(download_vec<uint16_t>(d_pred_g, 2 * S * H) ==
+                    download_vec<uint16_t>(d_pred_e, 2 * S * H), "multi-replay pred mismatch");
+            auto tg = download_vec<uint32_t>(d_toks_g, 2 * S);
+            auto te = download_vec<uint32_t>(d_toks_e, 2 * S);
+            require(tg == te, "multi-replay draft tokens mismatch");
+            require(download_vec<float>(d_q_g, 2 * S * K) ==
+                    download_vec<float>(d_q_e, 2 * S * K), "multi-replay q_rows mismatch");
+            cur_pos = next_pos;
+        }
+
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(graph);
+    }
+
+    std::printf("[PASS] Test 2B review regressions (bounds, empty-pool, padded logits, sentinel untouched, "
+                "tail/tiny-T walk, 3-step multi-replay verify+forward+selector CUDA Graph bit-exact)\n");
 }
 
 // ============================================================================
@@ -1692,6 +2033,7 @@ int main() {
         }
         {
             test_elastic_pool_grow_and_trim(stream, lt);
+            test_review_regressions(stream, lt);
         }
         {
             test_real_checkpoint_and_benchmark(stream, lt);

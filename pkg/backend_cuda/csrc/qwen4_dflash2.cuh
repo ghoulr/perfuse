@@ -178,11 +178,14 @@ struct DFlash2Config {
         if (head_dim <= 0 || (head_dim & 1) != 0 || head_dim > 256) {
             throw std::runtime_error("DFlash2Config: head_dim must be even and <= 256");
         }
-        if (sliding_window <= 0) {
-            throw std::runtime_error("DFlash2Config: sliding_window must be positive");
+        if (sliding_window <= 0 || sliding_window < block_size) {
+            throw std::runtime_error("DFlash2Config: sliding_window must be >= block_size");
         }
         if (block_size < 2) {
             throw std::runtime_error("DFlash2Config: block_size must be >= 2");
+        }
+        if (mask_token_id < 0 || mask_token_id >= vocab_size) {
+            throw std::runtime_error("DFlash2Config: mask_token_id out of vocab_size range");
         }
         if (num_context_features <= 0) {
             throw std::runtime_error("DFlash2Config: num_context_features must be positive");
@@ -293,9 +296,9 @@ __device__ __forceinline__ float load_as_f32<__nv_bfloat16>(__nv_bfloat16 v) {
 // ============================================================================
 
 __global__ void rmsnorm_kernel(
-    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* x,
     const __nv_bfloat16* __restrict__ w,
-    __nv_bfloat16* __restrict__ y,
+    __nv_bfloat16* y,
     int H,
     float eps,
     bool gemma_norm
@@ -363,9 +366,9 @@ __global__ void conv_finish_add_rmsnorm_kernel(
     const __nv_bfloat16* __restrict__ X,
     const __nv_bfloat16* __restrict__ C,
     const __nv_bfloat16* __restrict__ base1,
-    const __nv_bfloat16* __restrict__ res_in,
+    const __nv_bfloat16* res_in,
     const __nv_bfloat16* __restrict__ norm_w,
-    __nv_bfloat16* __restrict__ res_out,
+    __nv_bfloat16* res_out,
     __nv_bfloat16* __restrict__ y_out,
     int H,
     int block_size,
@@ -440,7 +443,8 @@ __global__ void qkv_norm_rope_block_kernel(
     const int qkv_stride = q_dim + 2 * kv_dim;
     const int b = t / block_size;
     const int j = t % block_size;
-    const int pos = d_anchor_positions[b] + j;
+    const int anchor = d_anchor_positions[b];
+    const int pos = (anchor >= 0 ? anchor : 0) + j;
     const __nv_bfloat16* row = qkv + static_cast<size_t>(t) * qkv_stride;
 
     if (h < num_heads) {
@@ -509,6 +513,7 @@ __global__ void swa_causal_attn_d128_kernel(
     const int32_t* __restrict__ d_ring_valid_start,
     const int32_t* __restrict__ d_ring_valid_end,
     __nv_bfloat16* __restrict__ O,
+    int pool_capacity,
     int num_heads,
     int num_kv_heads,
     int block_size,
@@ -533,9 +538,11 @@ __global__ void swa_causal_attn_d128_kernel(
 
     int ctx_start = 0;
     int ctx_end = 0;
-    if (slot >= 0 && K_ring && V_ring && d_ring_valid_start && d_ring_valid_end) {
+    if (slot >= 0 && slot < pool_capacity && anchor_pos >= 0 &&
+        K_ring && V_ring && d_ring_valid_start && d_ring_valid_end) {
         int v_start = d_ring_valid_start[slot];
         int v_end = d_ring_valid_end[slot];
+        if (v_start < 0) v_start = 0;
         if (v_end == anchor_pos && v_end > v_start) {
             int win_lo = (q_pos >= sliding_window - 1) ? (q_pos - (sliding_window - 1)) : 0;
             ctx_start = (v_start > win_lo) ? v_start : win_lo;
@@ -561,7 +568,8 @@ __global__ void swa_causal_attn_d128_kernel(
     float l_w = 0.0f;
     float o_w[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    const size_t ring_slot_base = (slot >= 0) ? (static_cast<size_t>(slot) * sliding_window) : 0;
+    const size_t ring_slot_base = (slot >= 0 && slot < pool_capacity)
+        ? (static_cast<size_t>(slot) * sliding_window) : 0;
     const size_t local_b_base = static_cast<size_t>(b) * block_size;
     const bool pow2_w = (sliding_window & (sliding_window - 1)) == 0;
     const int w_mask = sliding_window - 1;
@@ -601,7 +609,7 @@ __global__ void swa_causal_attn_d128_kernel(
             o_w[2] = o_w[2] * alpha + __bfloat162float(v_b[2]);
             o_w[3] = o_w[3] * alpha + __bfloat162float(v_b[3]);
             m_w = score;
-        } else {
+        } else if (score > -INFINITY) {
             float p_val = __expf(score - m_w);
             l_w += p_val;
             o_w[0] += p_val * __bfloat162float(v_b[0]);
@@ -668,6 +676,7 @@ __global__ void swa_causal_attn_generic_kernel(
     const int32_t* __restrict__ d_ring_valid_start,
     const int32_t* __restrict__ d_ring_valid_end,
     __nv_bfloat16* __restrict__ O,
+    int pool_capacity,
     int num_heads,
     int num_kv_heads,
     int head_dim,
@@ -692,9 +701,11 @@ __global__ void swa_causal_attn_generic_kernel(
 
     int ctx_start = 0;
     int ctx_end = 0;
-    if (slot >= 0 && K_ring && V_ring && d_ring_valid_start && d_ring_valid_end) {
+    if (slot >= 0 && slot < pool_capacity && anchor_pos >= 0 &&
+        K_ring && V_ring && d_ring_valid_start && d_ring_valid_end) {
         int v_start = d_ring_valid_start[slot];
         int v_end = d_ring_valid_end[slot];
+        if (v_start < 0) v_start = 0;
         if (v_end == anchor_pos && v_end > v_start) {
             int win_lo = (q_pos >= sliding_window - 1) ? (q_pos - (sliding_window - 1)) : 0;
             ctx_start = (v_start > win_lo) ? v_start : win_lo;
@@ -718,7 +729,8 @@ __global__ void swa_causal_attn_generic_kernel(
     float l_w = 0.0f;
     float o_w[MAX_E] = {};
 
-    const size_t ring_slot_base = (slot >= 0) ? (static_cast<size_t>(slot) * sliding_window) : 0;
+    const size_t ring_slot_base = (slot >= 0 && slot < pool_capacity)
+        ? (static_cast<size_t>(slot) * sliding_window) : 0;
     const size_t local_b_base = static_cast<size_t>(b) * block_size;
 
     for (int idx = warp; idx < total_kv; idx += 4) {
@@ -744,18 +756,28 @@ __global__ void swa_causal_attn_generic_kernel(
             if (d < head_dim) dot += q_reg[e] * __bfloat162float(k_ptr[d]);
         }
         float score = warp_reduce_sum(dot) * scale;
-        float m_new = fmaxf(m_w, score);
-        float alpha = (l_w == 0.0f) ? 0.0f : expf(m_w - m_new);
-        float p_val = expf(score - m_new);
-        l_w = l_w * alpha + p_val;
-        #pragma unroll
-        for (int e = 0; e < MAX_E; ++e) {
-            int d = lane + e * 32;
-            if (d < head_dim) {
-                o_w[e] = o_w[e] * alpha + p_val * __bfloat162float(v_ptr[d]);
+        if (score > m_w) {
+            float alpha = (l_w == 0.0f) ? 0.0f : expf(m_w - score);
+            l_w = l_w * alpha + 1.0f;
+            #pragma unroll
+            for (int e = 0; e < MAX_E; ++e) {
+                int d = lane + e * 32;
+                if (d < head_dim) {
+                    o_w[e] = o_w[e] * alpha + __bfloat162float(v_ptr[d]);
+                }
+            }
+            m_w = score;
+        } else if (score > -INFINITY) {
+            float p_val = expf(score - m_w);
+            l_w += p_val;
+            #pragma unroll
+            for (int e = 0; e < MAX_E; ++e) {
+                int d = lane + e * 32;
+                if (d < head_dim) {
+                    o_w[e] += p_val * __bfloat162float(v_ptr[d]);
+                }
             }
         }
-        m_w = m_new;
     }
 
     __shared__ float sh_m[4];
@@ -918,6 +940,7 @@ __global__ void ctx_kv_write_verify_batch_kernel(
     const uint32_t* __restrict__ d_accept_counts,
     __nv_bfloat16* __restrict__ k_ring,
     __nv_bfloat16* __restrict__ v_ring,
+    int pool_capacity,
     int num_kv_heads,
     int head_dim,
     int block_size,
@@ -930,14 +953,17 @@ __global__ void ctx_kv_write_verify_batch_kernel(
     const int b = t / block_size;
     const int j = t % block_size;
     const int slot = d_seq_slots[b];
-    if (slot < 0) return;
-    const uint32_t acc = d_accept_counts[b];
+    if (slot < 0 || slot >= pool_capacity) return;
+    const int anchor = d_anchor_positions[b];
+    if (anchor < 0) return;
+    uint32_t acc = d_accept_counts[b];
+    if (acc > static_cast<uint32_t>(block_size)) acc = static_cast<uint32_t>(block_size);
     if (static_cast<uint32_t>(j) >= acc) return;
 
     const int lane = threadIdx.x;
     const int half = head_dim >> 1;
     const int kv_dim = num_kv_heads * head_dim;
-    const int pos = d_anchor_positions[b] + j;
+    const int pos = anchor + j;
     const int ring_pos = pos % sliding_window;
 
     const __nv_bfloat16* row = kv_proj_out + static_cast<size_t>(t) * (2 * kv_dim);
@@ -978,19 +1004,23 @@ __global__ void update_ring_state_verify_batch_kernel(
     int32_t* __restrict__ d_ring_valid_start,
     int32_t* __restrict__ d_ring_valid_end,
     int B,
+    int pool_capacity,
     int block_size,
     int sliding_window
 ) {
     int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= B) return;
     int slot = d_seq_slots[b];
-    if (slot < 0) return;
+    if (slot < 0 || slot >= pool_capacity) return;
     int anchor = d_anchor_positions[b];
-    int acc = static_cast<int>(d_accept_counts[b]);
-    if (acc > block_size) acc = block_size;
+    if (anchor < 0) return;
+    uint32_t acc_u = d_accept_counts[b];
+    if (acc_u > static_cast<uint32_t>(block_size)) acc_u = static_cast<uint32_t>(block_size);
+    int acc = static_cast<int>(acc_u);
 
     int old_start = d_ring_valid_start[slot];
     int old_end = d_ring_valid_end[slot];
+    if (old_start < 0) old_start = 0;
     int start = (old_end == anchor) ? old_start : anchor;
     int end = anchor + acc;
     int min_valid = (end > sliding_window) ? (end - sliding_window) : 0;
@@ -1033,15 +1063,22 @@ __global__ void gather_block_embeds_kernel(
     __nv_bfloat16* __restrict__ out_embeds,
     int B,
     int block_size,
-    int H
+    int H,
+    int vocab_size
 ) {
     const int row = blockIdx.x;
     const int b = row / block_size;
     const int j = row % block_size;
     if (b >= B) return;
     const uint32_t tok = (j == 0) ? d_anchor_tokens[b] : mask_token_id;
-    const T* src = embed_table + static_cast<size_t>(tok) * H;
     __nv_bfloat16* dst = out_embeds + static_cast<size_t>(row) * H;
+    if (tok >= static_cast<uint32_t>(vocab_size)) {
+        for (int i = threadIdx.x; i < H; i += blockDim.x) {
+            dst[i] = __float2bfloat16(0.0f);
+        }
+        return;
+    }
+    const T* src = embed_table + static_cast<size_t>(tok) * H;
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
         if constexpr (std::is_same_v<T, __nv_bfloat16>) {
             dst[i] = src[i];
@@ -1080,7 +1117,8 @@ __global__ void topk_stage1_kernel(
     const T* __restrict__ logits,
     float* __restrict__ stage1_vals,
     uint32_t* __restrict__ stage1_ids,
-    int V,
+    int row_stride,
+    int scan_v,
     int K,
     int num_chunks
 ) {
@@ -1090,14 +1128,14 @@ __global__ void topk_stage1_kernel(
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int base_col = chunk * TOPK_CHUNK_ELEMS;
-    const T* row_ptr = logits + static_cast<size_t>(row) * V;
+    const T* row_ptr = logits + static_cast<size_t>(row) * row_stride;
 
     float rv[TOPK_ELEMS_PER_THREAD];
     uint16_t alive_mask = 0u;
     #pragma unroll
     for (int e = 0; e < TOPK_ELEMS_PER_THREAD; ++e) {
         int col = base_col + tid + e * TOPK_STAGE1_THREADS;
-        if (col < V) {
+        if (col < scan_v) {
             float v = load_as_f32(row_ptr[col]);
             rv[e] = isnan(v) ? -INFINITY : v;
             alive_mask |= static_cast<uint16_t>(1u << e);
@@ -1282,7 +1320,8 @@ __global__ void selector_score_lattice_kernel(
     float* __restrict__ d_scores,
     int S,
     int K,
-    int R
+    int R,
+    int vocab_size
 ) {
     constexpr int TILE_R = 64;
     const int e = blockIdx.x;
@@ -1311,6 +1350,7 @@ __global__ void selector_score_lattice_kernel(
 
     // Up to 4 (p, c) pairs per thread when K <= 32 (for K = 16, 1 pair per thread!).
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint32_t vocab_u = static_cast<uint32_t>(vocab_size);
     for (int r0 = 0; r0 < R; r0 += TILE_R) {
         int r_len = (R - r0 < TILE_R) ? (R - r0) : TILE_R;
         if (tid < r_len) {
@@ -1321,13 +1361,19 @@ __global__ void selector_score_lattice_kernel(
         for (int idx = tid; idx < num_p * r_len; idx += blockDim.x) {
             int p = idx / r_len;
             int rl = idx % r_len;
-            float pv = __bfloat162float(pred_cb[static_cast<size_t>(sh_pred_ids[p]) * R + (r0 + rl)]);
+            uint32_t pid = sh_pred_ids[p];
+            float pv = (pid < vocab_u)
+                ? __bfloat162float(pred_cb[static_cast<size_t>(pid) * R + (r0 + rl)])
+                : 0.0f;
             sh_pred_h[p][rl] = pv * sh_h[rl];
         }
         for (int idx = tid; idx < K * r_len; idx += blockDim.x) {
             int c = idx / r_len;
             int rl = idx % r_len;
-            sh_succ[c][rl] = succ_cb[static_cast<size_t>(sh_succ_ids[c]) * R + (r0 + rl)];
+            uint32_t cid = sh_succ_ids[c];
+            sh_succ[c][rl] = (cid < vocab_u)
+                ? succ_cb[static_cast<size_t>(cid) * R + (r0 + rl)]
+                : __float2bfloat16(0.0f);
         }
         __syncthreads();
 
@@ -1393,11 +1439,18 @@ __global__ void selector_walk_kernel(
             chosen = static_cast<int>(bi);
             q_prob = (lane == chosen) ? 1.0f : 0.0f;
         } else {
-            float scaled = (active && !isnan(score)) ? (score / temp) : -INFINITY;
-            float max_s = warp_reduce_max(scaled);
-            float ex = active ? expf(scaled - max_s) : 0.0f;
-            float sum_ex = warp_reduce_sum(ex);
-            float prob = (active && sum_ex > 0.0f) ? (ex / sum_ex) : (active ? (1.0f / static_cast<float>(K)) : 0.0f);
+            // Subtract row max_raw BEFORE dividing by clamped temperature to prevent exp overflow/underflow.
+            float s_clean = (active && !isnan(score)) ? score : -INFINITY;
+            float max_raw = warp_reduce_max(s_clean);
+            float prob = 0.0f;
+            if (isfinite(max_raw)) {
+                float inv_t = 1.0f / fmaxf(temp, 1e-5f);
+                float ex = (active && isfinite(s_clean)) ? expf((s_clean - max_raw) * inv_t) : 0.0f;
+                float sum_ex = warp_reduce_sum(ex);
+                prob = (active && sum_ex > 0.0f) ? (ex / sum_ex) : 0.0f;
+            } else {
+                prob = active ? (1.0f / static_cast<float>(K)) : 0.0f;
+            }
 
             // Inclusive prefix sum across warp lanes 0..K-1.
             float cdf = prob;
@@ -1410,9 +1463,12 @@ __global__ void selector_walk_kernel(
             float u = d_uniforms
                 ? d_uniforms[static_cast<size_t>(b) * S + e]
                 : philox4x32_uniform_f32(seed, step, static_cast<uint32_t>(e));
-            uint32_t mask = __ballot_sync(0xFFFFFFFFu, active && (u >= cdf));
-            chosen = __popc(mask);
-            if (chosen >= K) chosen = K - 1;
+            // Pick the first positive-probability candidate with u < cdf, or fall back to
+            // the last positive-probability candidate (never selecting a q == 0 tail candidate).
+            uint32_t pos_mask = __ballot_sync(0xFFFFFFFFu, active && (prob > 0.0f));
+            int last_pos = (pos_mask != 0u) ? (31 - __clz(pos_mask)) : 0;
+            uint32_t hit_mask = __ballot_sync(0xFFFFFFFFu, active && (prob > 0.0f) && (u < cdf));
+            chosen = (hit_mask != 0u) ? (__ffs(hit_mask) - 1) : last_pos;
             q_prob = prob;
         }
 
@@ -1614,8 +1670,6 @@ struct DFlash2Engine {
     std::vector<DFlash2Buf> v_ring;     // [num_layers] each [cap, W, NKV, D] BF16
     DFlash2Buf d_ring_valid_start;      // [cap] int32
     DFlash2Buf d_ring_valid_end;        // [cap] int32
-    std::vector<int32_t> h_ring_valid_start;
-    std::vector<int32_t> h_ring_valid_end;
 
     // Scratch workspace (allocated once in finalize for up to max_batch)
     int ctx_chunk_rows = CTX_CHUNK_CAP;
@@ -1655,8 +1709,6 @@ struct DFlash2Engine {
         v_ring.resize(static_cast<size_t>(cfg.num_hidden_layers));
         d_ring_valid_start.reset();
         d_ring_valid_end.reset();
-        h_ring_valid_start.clear();
-        h_ring_valid_end.clear();
         pool_capacity = 0;
         ++buf_gen;
         gemm_cache.plans.clear();
@@ -1789,11 +1841,19 @@ struct DFlash2Engine {
             if (dot2 == std::string::npos) {
                 throw std::runtime_error("DFlash2 unknown weight: " + name);
             }
-            int layer_idx = -1;
-            try {
-                layer_idx = std::stoi(name.substr(7, dot2 - 7));
-            } catch (...) {
-                throw std::runtime_error("DFlash2 invalid layer index in weight: " + name);
+            const std::string idx_str = name.substr(7, dot2 - 7);
+            if (idx_str.empty()) {
+                throw std::runtime_error("DFlash2 empty layer index in weight: " + name);
+            }
+            int layer_idx = 0;
+            for (char ch : idx_str) {
+                if (ch < '0' || ch > '9') {
+                    throw std::runtime_error("DFlash2 invalid layer index in weight: " + name);
+                }
+                if (layer_idx > (INT_MAX - 9) / 10) {
+                    throw std::runtime_error("DFlash2 layer index overflow in weight: " + name);
+                }
+                layer_idx = layer_idx * 10 + (ch - '0');
             }
             if (layer_idx < 0 || layer_idx >= cfg.num_hidden_layers) {
                 throw std::runtime_error("DFlash2 layer index out of range in weight: " + name);
@@ -1996,33 +2056,42 @@ struct DFlash2Engine {
         return static_cast<size_t>(cfg.num_hidden_layers) * 2ULL * layer_kv_half_slot_bytes();
     }
 
-    // Peak transient allocation above final capacity while growing one ring buffer at a time.
+    // Peak transient allocation above existing capacity during atomic pool growth.
     size_t grow_transient_bytes(int target_cap) const {
         if (target_cap <= 0 || cfg.num_hidden_layers <= 0) return 0;
-        return static_cast<size_t>(target_cap) * layer_kv_half_slot_bytes();
+        return static_cast<size_t>(target_cap) * slot_bytes();
     }
 
     void allocate_pool_exact(int target_cap, cudaStream_t stream) {
         if (target_cap <= 0) return;
         const size_t half_slot = layer_kv_half_slot_bytes();
         const size_t total_half = static_cast<size_t>(target_cap) * half_slot;
-        for (int d = 0; d < cfg.num_hidden_layers; ++d) {
-            k_ring[static_cast<size_t>(d)].alloc_exact(total_half);
-            check_cuda(cudaMemsetAsync(k_ring[static_cast<size_t>(d)].ptr, 0, total_half, stream),
+        const int L = cfg.num_hidden_layers;
+
+        // Allocate all new buffers into temporaries first for strong exception safety.
+        std::vector<DFlash2Buf> next_k(static_cast<size_t>(L));
+        std::vector<DFlash2Buf> next_v(static_cast<size_t>(L));
+        for (int d = 0; d < L; ++d) {
+            next_k[static_cast<size_t>(d)].alloc_exact(total_half);
+            check_cuda(cudaMemsetAsync(next_k[static_cast<size_t>(d)].ptr, 0, total_half, stream),
                        "DFlash2 zero k_ring");
-            v_ring[static_cast<size_t>(d)].alloc_exact(total_half);
-            check_cuda(cudaMemsetAsync(v_ring[static_cast<size_t>(d)].ptr, 0, total_half, stream),
+            next_v[static_cast<size_t>(d)].alloc_exact(total_half);
+            check_cuda(cudaMemsetAsync(next_v[static_cast<size_t>(d)].ptr, 0, total_half, stream),
                        "DFlash2 zero v_ring");
         }
         const size_t meta_bytes = static_cast<size_t>(target_cap) * sizeof(int32_t);
-        d_ring_valid_start.alloc_exact(meta_bytes);
-        d_ring_valid_end.alloc_exact(meta_bytes);
-        check_cuda(cudaMemsetAsync(d_ring_valid_start.ptr, 0, meta_bytes, stream), "DFlash2 zero valid_start");
-        check_cuda(cudaMemsetAsync(d_ring_valid_end.ptr, 0, meta_bytes, stream), "DFlash2 zero valid_end");
-        h_ring_valid_start.assign(static_cast<size_t>(target_cap), 0);
-        h_ring_valid_end.assign(static_cast<size_t>(target_cap), 0);
-        pool_capacity = target_cap;
+        DFlash2Buf next_vs, next_ve;
+        next_vs.alloc_exact(meta_bytes);
+        next_ve.alloc_exact(meta_bytes);
+        check_cuda(cudaMemsetAsync(next_vs.ptr, 0, meta_bytes, stream), "DFlash2 zero valid_start");
+        check_cuda(cudaMemsetAsync(next_ve.ptr, 0, meta_bytes, stream), "DFlash2 zero valid_end");
+
         ++buf_gen;
+        k_ring = std::move(next_k);
+        v_ring = std::move(next_v);
+        d_ring_valid_start = std::move(next_vs);
+        d_ring_valid_end = std::move(next_ve);
+        pool_capacity = target_cap;
     }
 
     void ensure_pool_capacity(int needed, cudaStream_t stream) {
@@ -2036,42 +2105,56 @@ struct DFlash2Engine {
             return;
         }
 
+        const int L = cfg.num_hidden_layers;
         const size_t half_slot = layer_kv_half_slot_bytes();
         const size_t old_bytes = static_cast<size_t>(pool_capacity) * half_slot;
         const size_t new_bytes = static_cast<size_t>(new_cap) * half_slot;
         const size_t tail_bytes = new_bytes - old_bytes;
 
-        auto grow_one = [&](DFlash2Buf& buf, const char* tag) {
-            DFlash2Buf next;
-            next.alloc_exact(new_bytes);
-            check_cuda(cudaMemcpyAsync(next.ptr, buf.ptr, old_bytes, cudaMemcpyDeviceToDevice, stream), tag);
-            check_cuda(cudaMemsetAsync(next.as<uint8_t>() + old_bytes, 0, tail_bytes, stream), tag);
-            check_cuda(cudaStreamSynchronize(stream), "DFlash2 sync before freeing old ring buffer");
-            buf = std::move(next);
-        };
+        // Allocate and populate all replacement buffers before invalidating/releasing any old buffer
+        // so OOM leaves existing ring pool completely intact (strong exception guarantee).
+        std::vector<DFlash2Buf> next_k(static_cast<size_t>(L));
+        std::vector<DFlash2Buf> next_v(static_cast<size_t>(L));
+        for (int d = 0; d < L; ++d) {
+            next_k[static_cast<size_t>(d)].alloc_exact(new_bytes);
+            check_cuda(cudaMemcpyAsync(next_k[static_cast<size_t>(d)].ptr,
+                                       k_ring[static_cast<size_t>(d)].ptr,
+                                       old_bytes, cudaMemcpyDeviceToDevice, stream), "DFlash2 grow k_ring");
+            check_cuda(cudaMemsetAsync(next_k[static_cast<size_t>(d)].as<uint8_t>() + old_bytes,
+                                       0, tail_bytes, stream), "DFlash2 zero k_ring tail");
 
-        for (int d = 0; d < cfg.num_hidden_layers; ++d) {
-            grow_one(k_ring[static_cast<size_t>(d)], "DFlash2 grow k_ring");
-            grow_one(v_ring[static_cast<size_t>(d)], "DFlash2 grow v_ring");
+            next_v[static_cast<size_t>(d)].alloc_exact(new_bytes);
+            check_cuda(cudaMemcpyAsync(next_v[static_cast<size_t>(d)].ptr,
+                                       v_ring[static_cast<size_t>(d)].ptr,
+                                       old_bytes, cudaMemcpyDeviceToDevice, stream), "DFlash2 grow v_ring");
+            check_cuda(cudaMemsetAsync(next_v[static_cast<size_t>(d)].as<uint8_t>() + old_bytes,
+                                       0, tail_bytes, stream), "DFlash2 zero v_ring tail");
         }
 
         const size_t old_meta = static_cast<size_t>(pool_capacity) * sizeof(int32_t);
         const size_t new_meta = static_cast<size_t>(new_cap) * sizeof(int32_t);
-        auto grow_meta = [&](DFlash2Buf& buf, const char* tag) {
-            DFlash2Buf next;
-            next.alloc_exact(new_meta);
-            check_cuda(cudaMemcpyAsync(next.ptr, buf.ptr, old_meta, cudaMemcpyDeviceToDevice, stream), tag);
-            check_cuda(cudaMemsetAsync(next.as<uint8_t>() + old_meta, 0, new_meta - old_meta, stream), tag);
-            check_cuda(cudaStreamSynchronize(stream), "DFlash2 sync before freeing old ring meta");
-            buf = std::move(next);
-        };
-        grow_meta(d_ring_valid_start, "DFlash2 grow ring_valid_start");
-        grow_meta(d_ring_valid_end, "DFlash2 grow ring_valid_end");
+        DFlash2Buf next_vs, next_ve;
+        next_vs.alloc_exact(new_meta);
+        check_cuda(cudaMemcpyAsync(next_vs.ptr, d_ring_valid_start.ptr, old_meta,
+                                   cudaMemcpyDeviceToDevice, stream), "DFlash2 grow ring_valid_start");
+        check_cuda(cudaMemsetAsync(next_vs.as<uint8_t>() + old_meta, 0, new_meta - old_meta, stream),
+                   "DFlash2 zero ring_valid_start tail");
 
-        h_ring_valid_start.resize(static_cast<size_t>(new_cap), 0);
-        h_ring_valid_end.resize(static_cast<size_t>(new_cap), 0);
-        pool_capacity = new_cap;
+        next_ve.alloc_exact(new_meta);
+        check_cuda(cudaMemcpyAsync(next_ve.ptr, d_ring_valid_end.ptr, old_meta,
+                                   cudaMemcpyDeviceToDevice, stream), "DFlash2 grow ring_valid_end");
+        check_cuda(cudaMemsetAsync(next_ve.as<uint8_t>() + old_meta, 0, new_meta - old_meta, stream),
+                   "DFlash2 zero ring_valid_end tail");
+
+        check_cuda(cudaStreamSynchronize(stream), "DFlash2 sync before committing grown ring pool");
+
+        // Invalidate buf_gen BEFORE swapping/freeing old buffers.
         ++buf_gen;
+        k_ring = std::move(next_k);
+        v_ring = std::move(next_v);
+        d_ring_valid_start = std::move(next_vs);
+        d_ring_valid_end = std::move(next_ve);
+        pool_capacity = new_cap;
     }
 
     // Frees all old ring buffers FIRST before reallocating keep_slots (zero peak VRAM spike).
@@ -2083,16 +2166,14 @@ struct DFlash2Engine {
         check_cuda(cudaStreamSynchronize(stream), "DFlash2 sync before trim_pool_if_idle");
         const size_t old_bytes = static_cast<size_t>(pool_capacity) * slot_bytes();
 
+        ++buf_gen;
         for (int d = 0; d < cfg.num_hidden_layers; ++d) {
             k_ring[static_cast<size_t>(d)].reset();
             v_ring[static_cast<size_t>(d)].reset();
         }
         d_ring_valid_start.reset();
         d_ring_valid_end.reset();
-        h_ring_valid_start.clear();
-        h_ring_valid_end.clear();
         pool_capacity = 0;
-        ++buf_gen;
 
         if (target > 0) {
             allocate_pool_exact(target, stream);
@@ -2115,8 +2196,6 @@ struct DFlash2Engine {
             start_pos
         );
         check_cuda(cudaGetLastError(), "reset_slot_kernel");
-        h_ring_valid_start[static_cast<size_t>(slot)] = start_pos;
-        h_ring_valid_end[static_cast<size_t>(slot)] = start_pos;
     }
 
     // ========================================================================
@@ -2137,7 +2216,23 @@ struct DFlash2Engine {
         if (!finalized) {
             throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_ragged called before finalize()");
         }
-        if (N <= 0) return;
+        if (N < 0) {
+            throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_ragged: negative N");
+        }
+        if (N == 0) return;
+        if (!d_aux_hidden || !h_positions || !h_seq_slots) {
+            throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_ragged: null input pointer");
+        }
+
+        // Fast-fail validate all positions and active slot bounds before launching any GPU work.
+        for (int i = 0; i < N; ++i) {
+            if (h_positions[i] < 0) {
+                throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_ragged: negative position");
+            }
+            if (h_seq_slots[i] >= 0 && h_seq_slots[i] >= pool_capacity) {
+                throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_ragged: slot out of range");
+            }
+        }
 
         const int H = cfg.hidden_size;
         const int K_ctx = cfg.num_context_features;
@@ -2151,9 +2246,6 @@ struct DFlash2Engine {
             if (slot < 0) {
                 ++idx;
                 continue;
-            }
-            if (slot >= pool_capacity) {
-                throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_ragged: slot out of range");
             }
             int run_start = idx;
             int run_end = idx + 1;
@@ -2224,27 +2316,19 @@ struct DFlash2Engine {
             );
             check_cuda(cudaGetLastError(), "update_ring_state_run_kernel");
 
-            // Update host mirrors to match GPU logic.
-            int old_start = h_ring_valid_start[static_cast<size_t>(slot)];
-            int old_end = h_ring_valid_end[static_cast<size_t>(slot)];
-            int start = (old_end == orig_first_pos) ? old_start : kept_first_pos;
-            int min_valid = (end_pos > W) ? (end_pos - W) : 0;
-            if (start < min_valid) start = min_valid;
-            if (start > end_pos) start = end_pos;
-            h_ring_valid_start[static_cast<size_t>(slot)] = start;
-            h_ring_valid_end[static_cast<size_t>(slot)] = end_pos;
-
             idx = run_end;
         }
     }
 
     // 100% GPU-resident post-verify batched context KV commit (zero CPU sync, CUDA-Graph safe).
+    // Precondition: callers must pass distinct active sequence slots in d_seq_slots (matching
+    // qwen4_mtp::sequence_slots); out-of-range slots (< 0 or >= pool_capacity) are safely ignored.
     void materialize_ctx_kv_verify_batch(
         cublasLtHandle_t lt,
         cudaStream_t stream,
         const __nv_bfloat16* d_aux_hidden,   // [B * block_size, K * H] BF16
         int B,
-        const int32_t* d_seq_slots,          // [B] int32 (<0 skips)
+        const int32_t* d_seq_slots,          // [B] int32 (<0 or >=pool_capacity skips)
         const int32_t* d_anchor_positions,   // [B] int32
         const uint32_t* d_accept_counts      // [B] uint32 (1 <= A <= block_size)
     ) {
@@ -2254,6 +2338,9 @@ struct DFlash2Engine {
         if (B <= 0) return;
         if (B > cfg.max_batch) {
             throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_verify_batch: B > max_batch");
+        }
+        if (pool_capacity <= 0) {
+            throw std::runtime_error("DFlash2Engine::materialize_ctx_kv_verify_batch: ring KV pool is empty");
         }
 
         const int M = B * cfg.block_size;
@@ -2290,6 +2377,7 @@ struct DFlash2Engine {
                 d_accept_counts,
                 k_ring[static_cast<size_t>(d)].as<__nv_bfloat16>(),
                 v_ring[static_cast<size_t>(d)].as<__nv_bfloat16>(),
+                pool_capacity,
                 cfg.num_key_value_heads,
                 cfg.head_dim,
                 cfg.block_size,
@@ -2308,6 +2396,7 @@ struct DFlash2Engine {
             d_ring_valid_start.as<int32_t>(),
             d_ring_valid_end.as<int32_t>(),
             B,
+            pool_capacity,
             cfg.block_size,
             cfg.sliding_window
         );
@@ -2337,7 +2426,8 @@ struct DFlash2Engine {
             d_out_block_embeds,
             B,
             cfg.block_size,
-            cfg.hidden_size
+            cfg.hidden_size,
+            cfg.vocab_size
         );
         check_cuda(cudaGetLastError(), "gather_block_embeds_kernel");
     }
@@ -2442,6 +2532,7 @@ struct DFlash2Engine {
                     q_buf, k_buf, v_buf, kr, vr,
                     d_seq_slots, d_anchor_positions, vs, ve,
                     attn_o,
+                    pool_capacity,
                     cfg.num_attention_heads, cfg.num_key_value_heads,
                     cfg.block_size, cfg.sliding_window, cfg.is_causal
                 );
@@ -2450,6 +2541,7 @@ struct DFlash2Engine {
                     q_buf, k_buf, v_buf, kr, vr,
                     d_seq_slots, d_anchor_positions, vs, ve,
                     attn_o,
+                    pool_capacity,
                     cfg.num_attention_heads, cfg.num_key_value_heads,
                     cfg.head_dim, cfg.block_size, cfg.sliding_window, cfg.is_causal
                 );
@@ -2543,17 +2635,14 @@ struct DFlash2Engine {
         }
         if (N_rows <= 0) return;
         const int K = cfg.selector_top_k;
-        if (V < K) {
+        // Clamp scanned columns to cfg.vocab_size so padded target logits never emit IDs >= vocab_size.
+        const int scan_v = std::min(V, cfg.vocab_size);
+        if (scan_v < K) {
             throw std::runtime_error("DFlash2Engine::extract_topk_candidates: V < selector_top_k");
         }
-        const int num_chunks = (V + TOPK_CHUNK_ELEMS - 1) / TOPK_CHUNK_ELEMS;
+        const int num_chunks = (scan_v + TOPK_CHUNK_ELEMS - 1) / TOPK_CHUNK_ELEMS;
         if (N_rows > ws_topk_max_rows || num_chunks > ws_topk_max_chunks) {
-            ws_topk_max_rows = std::max(ws_topk_max_rows, N_rows);
-            ws_topk_max_chunks = std::max(ws_topk_max_chunks, num_chunks);
-            const size_t total = static_cast<size_t>(ws_topk_max_rows) *
-                                 static_cast<size_t>(ws_topk_max_chunks) * static_cast<size_t>(K);
-            ws_topk_vals.alloc_exact(total * sizeof(float));
-            ws_topk_ids.alloc_exact(total * sizeof(uint32_t));
+            throw std::runtime_error("DFlash2Engine::extract_topk_candidates: exceeds pre-allocated workspace capacity");
         }
 
         dim3 grid1(num_chunks, N_rows);
@@ -2561,7 +2650,7 @@ struct DFlash2Engine {
             d_logits,
             ws_topk_vals.as<float>(),
             ws_topk_ids.as<uint32_t>(),
-            V, K, num_chunks
+            V, scan_v, K, num_chunks
         );
         check_cuda(cudaGetLastError(), "dflash2 topk_stage1");
 
@@ -2623,7 +2712,7 @@ struct DFlash2Engine {
             d_cand_ids,
             d_unary_vals,
             ws_sel_scores.as<float>(),
-            S, K, R
+            S, K, R, cfg.vocab_size
         );
         check_cuda(cudaGetLastError(), "dflash2 selector_score_lattice");
 
