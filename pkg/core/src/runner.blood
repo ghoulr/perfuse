@@ -447,7 +447,6 @@ pub fn LoadedModel.from_dir(
         if is_dflash2_draft_dir(draft_model)? {
             let df_cfg = load_dflash2(handle, draft_model, meta, mtp_config)?
             dflash2_block_drafts = df_cfg.block_size - 1u32
-            mtp_rounds = true
         } else {
             load_eagle3(handle, draft_model, meta)?
         }

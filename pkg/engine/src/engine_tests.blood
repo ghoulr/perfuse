@@ -5017,9 +5017,9 @@ test "DFlash2 scheduler proposes full block width from round 1, switches to 31-t
     let wc = std.sync.Shared.new_mutex(WakeCounter {})
     defer std.sync.Shared.release_mutex(move wc)
     provide { SpecMockRunner(st), CountingNotifier(wc) } {
-        let model = test_qwen4_model(64u32, 4u32, 256u32, true, false, 7u32)?
+        let model = test_qwen4_model(64u32, 4u32, 256u32, false, false, 7u32)?
         defer core.LoadedModel.close(move model)
-        assert model.is_dflash2() && model.dflash2_block_drafts == 7u32
+        assert !model.mtp_rounds && model.is_dflash2() && model.speculative_rounds() && model.dflash2_block_drafts == 7u32
 
         let cfg = EngineConfig {
             prefix_caching: false,
@@ -5153,12 +5153,83 @@ test "DFlash2 scheduler proposes full block width from round 1, switches to 31-t
     }
 }
 
+test "DFlash2 scheduler aligns B >= 9 concurrent batch to uniform minimum safe width <= 7" {
+    let st = std.sync.Shared.new_mutex(SpecMockState {
+        block_size: 4u32,
+        accept_pattern: [4u32],
+        suffix_ready: true,
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { SpecMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(128u32, 4u32, 256u32, false, false, 7u32)?
+        defer core.LoadedModel.close(move model)
+        assert !model.mtp_rounds && model.is_dflash2() && model.speculative_rounds()
+        let cfg = EngineConfig {
+            prefix_caching: false,
+            max_concurrent: 9u32,
+            max_num_batched_tokens: 128u32,
+            mtp_draft_steps: 7u32,
+            dynamic_draft: true,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let chs = Vec.new_linear<std.sync.Channel<TokenEvent>>()
+        for i in 0u32..9u32 {
+            let ch = std.sync.Channel.new<TokenEvent>(64u64)
+            // 8 sequences generate 16 tokens; seq 8 generates 5 tokens (1 prefill + 4 left -> clamps to 3 on round 1).
+            let max_toks = if i == 8u32 { 5u32 } else { 16u32 }
+            enqueue(EngineRequest.new([10u32 + i * 10u32, 11u32 + i * 10u32], max_toks, core.SamplingParams.greedy(),
+                std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+            chs.push_linear(move ch)
+        }
+
+        let saw_b9_clamped_uniform = false
+        let saw_b8_full_7 = false
+        while !d.idle() {
+            let prev = std.sync.Shared.with_mutex(st, { s => s.drafts_seen.len() })
+            let _ = d.step(model, cfg)
+            let cur = std.sync.Shared.with_mutex(st, { s => s.drafts_seen.len() })
+            let batch_n = cur - prev
+            if batch_n == 9u64 {
+                std.sync.Shared.with_mutex(st, { s =>
+                    let w0 = s.drafts_seen[prev]
+                    assert w0 == 3u32
+                    for k in 1u64..9u64 {
+                        assert s.drafts_seen[prev + k] == w0
+                    }
+                })
+                saw_b9_clamped_uniform = true
+            } else if batch_n == 8u64 {
+                std.sync.Shared.with_mutex(st, { s =>
+                    let w0 = s.drafts_seen[prev]
+                    assert w0 <= 7u32
+                    for k in 1u64..8u64 {
+                        assert s.drafts_seen[prev + k] == w0
+                    }
+                    if w0 == 7u32 { saw_b8_full_7 = true }
+                })
+            }
+        }
+        assert saw_b9_clamped_uniform && saw_b8_full_7
+        let idx = 0u32
+        std.Vec.drain_with(move chs, { move ch =>
+            let (toks, fin) = collect_events(move ch)
+            let want = if idx == 8u32 { 5u64 } else { 16u64 }
+            assert fin == .Some(core.FinishReason.Length) && toks.len() == want
+            idx += 1u32
+        })
+        assert cache_num_free(d.cache) == 128u64
+    }
+}
+
 test "DFlash2 scheduler clamps draft width cleanly at periodic decode anchor and hits cached anchor" {
     let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
     defer std.sync.Shared.release_mutex(move st)
     provide { StatePoolMockRunner(st), NoopNotifier } {
-        let model = test_qwen4_model(64u32, 16u32, 512u32, true, false, 7u32)?
+        let model = test_qwen4_model(64u32, 16u32, 512u32, false, false, 7u32)?
         defer core.LoadedModel.close(move model)
+        assert !model.mtp_rounds && model.is_dflash2() && model.speculative_rounds()
         let cfg = EngineConfig {
             prefix_caching: true,
             max_concurrent: 1u32,

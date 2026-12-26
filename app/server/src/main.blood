@@ -257,12 +257,9 @@ priv fn run_server(
         let seq_cap = plan.max_seq_len.to_u64() * engine_cfg.max_concurrent.to_u64()
         let pool_limit = std.num.min(active_kv_tokens, seq_cap)
         let batch_limit = std.num.min(engine_cfg.max_num_batched_tokens.to_u64(), pool_limit).to_u32()
-        let is_dflash2 = !cfg.draft_model.is_empty() && cfg.draft_model != "mtp" && cfg.draft_model != "ngram" &&
-            core.is_dflash2_draft_dir(cfg.draft_model)?
         let mtp_config = cfg.mtp_config
-        if is_dflash2 {
+        if !cfg.draft_model.is_empty() && cfg.draft_model != "mtp" && cfg.draft_model != "ngram" {
             mtp_config.wide_suffix = engine_cfg.max_num_batched_tokens > core.SUFFIX_DRAFTS
-            engine_cfg.record_draft_stats = true
         }
         let model = core.LoadedModel.from_dir(
             cfg.model_dir, plan.max_seq_len, plan.active_kv_blocks, core.KV_BLOCK_SIZE, cfg.use_fp8,
@@ -281,11 +278,12 @@ priv fn run_server(
         let concurrent_label = if cfg.explicit_concurrent is .Some(n) { "$n" } else { "auto(cap=${engine_cfg.max_concurrent})" }
         let spec_label = if model.is_dflash2() {
             "spec=dflash2(block=${model.dflash2_block_drafts + 1u32})"
+        } else if !model.speculative_rounds() {
+            "mtp=off"
+        } else if engine_cfg.dynamic_draft {
+            "mtp=auto"
         } else {
-            let mtp_label = if !model.mtp_rounds { "off" }
-                else if engine_cfg.dynamic_draft { "auto" }
-                else { "${engine_cfg.mtp_draft_steps}" }
-            "mtp=$mtp_label"
+            "mtp=${engine_cfg.mtp_draft_steps}"
         }
         std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, concurrent=$concurrent_label, kv=${cfg.kv_cache_dtype}, kv_cache_tokens=${plan.total_kv_tokens}, gpu_kv_tokens=${plan.gpu_kv_tokens}, active_kv_tokens=$active_kv_tokens, host_l2_tokens=${plan.host_l2_tokens}, tiered_kv=${model.is_tiered_kv()}, $spec_label, vision=${model.supports_images()}, fp8=${cfg.use_fp8}, prefill=${cfg.prefill}, offload_mib=${cfg.offload_mib})")
         (move model, tok, engine_cfg)

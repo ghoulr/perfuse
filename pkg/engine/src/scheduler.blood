@@ -3117,7 +3117,7 @@ priv fn seq_spec_draft_width(
             available > core.SUFFIX_DRAFTS.to_u64() {
             return core.SUFFIX_DRAFTS
         }
-        let target_w = std.num.min(dflash2_block_drafts, core.MAX_SPEC_DRAFTS)
+        let target_w = std.num.min(dflash2_block_drafts, MAX_MTP_DRAFTS)
         return std.num.min(target_w.to_u64(), available - 1u64).to_u32()
     }
     let ceiling = std.num.min(cfg.mtp_draft_steps, MAX_MTP_DRAFTS)
@@ -3209,7 +3209,7 @@ priv fn plan_speculative_widths(
         let max_w = if allow_wide && s.suffix_ready {
             core.SUFFIX_DRAFTS.to_u64()
         } else if dflash2_block_drafts > 0u32 {
-            std.num.min(dflash2_block_drafts, core.MAX_SPEC_DRAFTS).to_u64()
+            std.num.min(dflash2_block_drafts, MAX_MTP_DRAFTS).to_u64()
         } else {
             cfg.mtp_draft_steps.to_u64()
         }
