@@ -705,6 +705,22 @@ void test_decode_graphs_bit_exact() {
 
     // --- Part 1D: True recurrent pool growth (>32 seqs), invalidation & recapture (B = 2 -> 8 -> 16 -> 2) ---
     {
+        // Pre-capture both dense B=2 PLE-slot graphs right before pool growth (Part 1C only left sparse
+        // graphs cached), so removing invalidate_decode() on pool reallocation would replay stale pointers.
+        for (int pre = 0; pre < 2; ++pre) {
+            std::vector<SeqState*> sg = {&seqs_g[8], &seqs_g[9]};
+            std::vector<SeqState*> se = {&seqs_e[8], &seqs_e[9]};
+            std::vector<std::vector<uint32_t>> toks = {
+                {static_cast<uint32_t>((pre * 13 + 7) % sp.vocab_size)},
+                {static_cast<uint32_t>((pre * 13 + 17) % sp.vocab_size)},
+            };
+            std::vector<PerfuseCudaSamplingParams> samp(2, greedy_sampling());
+            auto rg = run_batch_step(graph_m, alloc_g, sg, toks, samp, false, export_layer);
+            auto re = run_batch_step(eager_m, alloc_e, se, toks, samp, true, export_layer);
+            require(rg.tokens == re.tokens, "pre-growth dense B=2 capture mismatch");
+            require(rg.exported_hidden == re.exported_hidden, "pre-growth dense B=2 hidden mismatch");
+        }
+
         // Release seq 4..7, then allocate 24 brand-new sequences (ids 200..223) so active count exceeds 32
         // and forces recurrent pool reallocation -> invalidate_decode() -> clean recapture & replay.
         for (int i = 4; i < 8; ++i) {
