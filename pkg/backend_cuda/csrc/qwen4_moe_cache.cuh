@@ -336,6 +336,74 @@ __global__ void moe_expert_cache_warmfill_kernel(MoeExpertCacheLayerView view) {
 // Host-Side RAII Owners (Zero-Leak, Fast-Fail)
 // ============================================================================
 
+// Exports the current GPU residency bitmask (`1` for permanently GPU-resident or
+// currently cached dynamic experts, `0` for cold host-only experts).
+// Grid: 1, Block: 256.
+__global__ void moe_expert_cache_resident_mask_kernel(
+    MoeExpertCacheLayerView view,
+    uint8_t* __restrict__ out_mask
+) {
+    for (int e = threadIdx.x; e < view.num_experts; e += blockDim.x) {
+        out_mask[e] = (view.host_gate[e] == nullptr || view.virt_to_gpu[e] >= 0) ? 1u : 0u;
+    }
+}
+
+inline void launch_export_resident_mask(
+    cudaStream_t stream,
+    const MoeExpertCacheLayerView& view,
+    uint8_t* out_mask
+) {
+    if (!view.valid() || !out_mask) return;
+    moe_expert_cache_resident_mask_kernel<<<1, 256, 0, stream>>>(view, out_mask);
+    tiered_cache::check_tiered_cuda(cudaGetLastError(), "moe_expert_cache_resident_mask_kernel");
+}
+
+// Plans an in-place restoration of the initial warm-filled hot slots so layer-grouped
+// prefill can read those experts directly from GPU hot slots without extra staging VRAM.
+// Slots already holding their initial expert are skipped with zero copies.
+// Grid: 1, Block: 1.
+__global__ void moe_expert_cache_restore_plan_kernel(
+    MoeExpertCacheLayerView view,
+    const int32_t* __restrict__ initial_g2v,
+    ExpertPromoteDesc* __restrict__ d_promote_list,
+    uint32_t* __restrict__ d_promote_count,
+    uint32_t* __restrict__ d_copy_done
+) {
+    if (threadIdx.x != 0) return;
+    const int n_slots = view.num_gpu_slots;
+    // Pass 1: detach any slot whose current occupant does not match `initial_g2v[s]`.
+    for (int s = 0; s < n_slots; ++s) {
+        const int32_t cur = view.gpu_to_virt[s];
+        const int32_t want = initial_g2v[s];
+        if (cur != want) {
+            if (cur >= 0) {
+                view.virt_to_gpu[cur] = -1;
+                view.ptr_gate[cur] = view.host_gate[cur];
+                view.ptr_up[cur]   = view.host_up[cur];
+                view.ptr_down[cur] = view.host_down[cur];
+            }
+            view.gpu_to_virt[s] = -1;
+            view.ref_bits[s] = 0u;
+            view.pin_epoch[s] = 0u;
+        }
+    }
+    // Pass 2: schedule copies only for slots that are not already in place.
+    uint32_t num_promotes = 0u;
+    for (int s = 0; s < n_slots; ++s) {
+        const int32_t want = initial_g2v[s];
+        if (want >= 0 && view.gpu_to_virt[s] != want) {
+            view.virt_to_gpu[want] = s;
+            view.gpu_to_virt[s] = want;
+            view.ref_bits[s] = 1u;
+            view.pin_epoch[s] = 0u;
+            d_promote_list[num_promotes] = ExpertPromoteDesc{want, -1, s};
+            d_copy_done[num_promotes] = 0u;
+            ++num_promotes;
+        }
+    }
+    *d_promote_count = num_promotes;
+}
+
 struct MoeExpertCacheScratch {
     ExpertPromoteDesc* d_list = nullptr;
     uint32_t* d_count = nullptr;
@@ -391,6 +459,7 @@ struct MoeExpertCacheLayer {
     uint32_t* down_bytes = nullptr;
     int32_t* virt_to_gpu = nullptr;
     int32_t* gpu_to_virt = nullptr;
+    int32_t* initial_g2v = nullptr;
     uint32_t* ref_bits = nullptr;
     uint32_t* pin_epoch = nullptr;
     uint32_t* clock_hand = nullptr;
@@ -400,6 +469,11 @@ struct MoeExpertCacheLayer {
     const uint32_t** ptr_gate = nullptr;
     const uint32_t** ptr_up = nullptr;
     const uint32_t** ptr_down = nullptr;
+
+    // Host-side initial warm-slot lookup for layer-grouped prefill pointer binding.
+    std::vector<int32_t> initial_slot_of_expert;
+    std::vector<uint32_t> host_gate_bytes_;
+    std::vector<uint32_t> host_up_bytes_;
 
     int num_gpu_slots = 0;
     int num_experts = 0;
@@ -414,9 +488,13 @@ struct MoeExpertCacheLayer {
           host_gate(o.host_gate), host_up(o.host_up), host_down(o.host_down),
           gate_bytes(o.gate_bytes), up_bytes(o.up_bytes), down_bytes(o.down_bytes),
           virt_to_gpu(o.virt_to_gpu), gpu_to_virt(o.gpu_to_virt),
+          initial_g2v(o.initial_g2v),
           ref_bits(o.ref_bits), pin_epoch(o.pin_epoch),
           clock_hand(o.clock_hand), cur_epoch(o.cur_epoch),
           ptr_gate(o.ptr_gate), ptr_up(o.ptr_up), ptr_down(o.ptr_down),
+          initial_slot_of_expert(std::move(o.initial_slot_of_expert)),
+          host_gate_bytes_(std::move(o.host_gate_bytes_)),
+          host_up_bytes_(std::move(o.host_up_bytes_)),
           num_gpu_slots(o.num_gpu_slots), num_experts(o.num_experts) {
         o.clear_fields();
     }
@@ -441,6 +519,7 @@ struct MoeExpertCacheLayer {
         down_bytes = nullptr;
         virt_to_gpu = nullptr;
         gpu_to_virt = nullptr;
+        initial_g2v = nullptr;
         ref_bits = nullptr;
         pin_epoch = nullptr;
         clock_hand = nullptr;
@@ -448,6 +527,9 @@ struct MoeExpertCacheLayer {
         ptr_gate = nullptr;
         ptr_up = nullptr;
         ptr_down = nullptr;
+        initial_slot_of_expert.clear();
+        host_gate_bytes_.clear();
+        host_up_bytes_.clear();
         num_gpu_slots = 0;
         num_experts = 0;
     }
@@ -471,6 +553,7 @@ struct MoeExpertCacheLayer {
         size_t down_bytes_off = 0;
         size_t v2g_off = 0;
         size_t g2v_off = 0;
+        size_t initial_g2v_off = 0;
         size_t ref_off = 0;
         size_t pin_off = 0;
         size_t hand_off = 0;
@@ -497,6 +580,7 @@ struct MoeExpertCacheLayer {
         m.down_bytes_off = bump(cur, E * sizeof(uint32_t), 4);
         m.v2g_off        = bump(cur, E * sizeof(int32_t), 4);
         m.g2v_off        = bump(cur, N * sizeof(int32_t), 4);
+        m.initial_g2v_off = bump(cur, N * sizeof(int32_t), 4);
         m.ref_off        = bump(cur, N * sizeof(uint32_t), 4);
         m.pin_off        = bump(cur, N * sizeof(uint32_t), 4);
         m.hand_off       = bump(cur, sizeof(uint32_t), 4);
@@ -592,10 +676,13 @@ struct MoeExpertCacheLayer {
 
         auto* h_v2g = reinterpret_cast<int32_t*>(h_meta.data() + ml.v2g_off);
         auto* h_g2v = reinterpret_cast<int32_t*>(h_meta.data() + ml.g2v_off);
+        auto* h_init_g2v = reinterpret_cast<int32_t*>(h_meta.data() + ml.initial_g2v_off);
         auto* h_ref = reinterpret_cast<uint32_t*>(h_meta.data() + ml.ref_off);
         std::fill(h_v2g, h_v2g + n_experts, -1);
         std::fill(h_g2v, h_g2v + n_gpu_slots, -1);
+        std::fill(h_init_g2v, h_init_g2v + n_gpu_slots, -1);
 
+        std::vector<int32_t> init_slot_map(E, -1);
         for (size_t s = 0; s < initial_hot_experts.size(); ++s) {
             const uint32_t e = initial_hot_experts[s];
             if (e >= static_cast<uint32_t>(n_experts) || h_host_gate[e] == nullptr || h_v2g[e] >= 0) {
@@ -603,7 +690,9 @@ struct MoeExpertCacheLayer {
             }
             h_v2g[e] = static_cast<int32_t>(s);
             h_g2v[s] = static_cast<int32_t>(e);
+            h_init_g2v[s] = static_cast<int32_t>(e);
             h_ref[s] = 1u;
+            init_slot_map[e] = static_cast<int32_t>(s);
         }
 
         try {
@@ -624,6 +713,7 @@ struct MoeExpertCacheLayer {
             down_bytes = reinterpret_cast<uint32_t*>(meta_buf + ml.down_bytes_off);
             virt_to_gpu = reinterpret_cast<int32_t*>(meta_buf + ml.v2g_off);
             gpu_to_virt = reinterpret_cast<int32_t*>(meta_buf + ml.g2v_off);
+            initial_g2v = reinterpret_cast<int32_t*>(meta_buf + ml.initial_g2v_off);
             ref_bits    = reinterpret_cast<uint32_t*>(meta_buf + ml.ref_off);
             pin_epoch   = reinterpret_cast<uint32_t*>(meta_buf + ml.pin_off);
             clock_hand  = reinterpret_cast<uint32_t*>(meta_buf + ml.hand_off);
@@ -636,6 +726,9 @@ struct MoeExpertCacheLayer {
             gpu_bytes = total_vram;
             num_gpu_slots = n_gpu_slots;
             num_experts = n_experts;
+            initial_slot_of_expert = std::move(init_slot_map);
+            host_gate_bytes_ = h_gate_bytes;
+            host_up_bytes_ = h_up_bytes;
 
             if (!initial_hot_experts.empty()) {
                 moe_expert_cache_warmfill_kernel<<<static_cast<unsigned>(n_gpu_slots), 256, 0, stream>>>(view());
@@ -646,6 +739,37 @@ struct MoeExpertCacheLayer {
             reset();
             throw;
         }
+    }
+
+    int32_t initial_slot_of(int e) const noexcept {
+        if (e < 0 || static_cast<size_t>(e) >= initial_slot_of_expert.size()) return -1;
+        return initial_slot_of_expert[e];
+    }
+
+    const uint32_t* initial_slot_ptr(int e, size_t proj_idx) const noexcept {
+        const int32_t slot = initial_slot_of(e);
+        if (slot < 0 || !gpu_slots) return nullptr;
+        uint8_t* base = gpu_slots + static_cast<size_t>(slot) * slot_stride_bytes;
+        if (proj_idx == 0) return reinterpret_cast<const uint32_t*>(base);
+        const size_t up_off = align_up_256(static_cast<size_t>(host_gate_bytes_[e]));
+        if (proj_idx == 1) return reinterpret_cast<const uint32_t*>(base + up_off);
+        const size_t down_off = up_off + align_up_256(static_cast<size_t>(host_up_bytes_[e]));
+        return reinterpret_cast<const uint32_t*>(base + down_off);
+    }
+
+    void restore_initial_async(cudaStream_t stream, MoeExpertCacheScratch& scratch) const {
+        if (!active() || !initial_g2v) return;
+        if (!scratch.d_list || !scratch.d_count || !scratch.d_copy_done ||
+            scratch.capacity < num_gpu_slots) {
+            throw std::runtime_error("MoeExpertCacheScratch not initialized for restore_initial_async");
+        }
+        const MoeExpertCacheLayerView v = view();
+        moe_expert_cache_restore_plan_kernel<<<1, 1, 0, stream>>>(
+            v, initial_g2v, scratch.d_list, scratch.d_count, scratch.d_copy_done);
+        tiered_cache::check_tiered_cuda(cudaGetLastError(), "moe_expert_cache_restore_plan_kernel");
+        moe_expert_cache_copy_kernel<<<PROMOTE_COPY_GRID, 256, 0, stream>>>(
+            v, scratch.d_list, scratch.d_count, scratch.d_copy_done);
+        tiered_cache::check_tiered_cuda(cudaGetLastError(), "moe_expert_cache_copy_kernel(restore)");
     }
 
     MoeExpertCacheLayerView view() const noexcept {

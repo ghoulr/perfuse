@@ -70,6 +70,7 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_attn.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_moe.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_moe_int8.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_moe_prefetch.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_kv.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/tiered_slot_cache.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_moe_cache.cuh"
@@ -137,6 +138,8 @@ add_perfuse_cuda_so_test(qwen4_kv
     qwen4_kv.cuh tiered_slot_cache.cuh qwen4_mma.cuh qwen4_attn.cuh qwen4_ngram.cuh speculative_graph.cuh)
 add_perfuse_cuda_so_test(moe_cache
     qwen4_moe_cache.cuh tiered_slot_cache.cuh qwen4_kv.cuh perfuse_cuda_ops.h)
+add_perfuse_cuda_so_test(moe_prefetch
+    qwen4_moe_prefetch.cuh perfuse_cuda_ops.h)
 add_perfuse_cuda_so_test(speculative
     philox.cuh sampling.cuh qwen4_ngram.cuh speculative_proposer.cuh perfuse_cuda_ops.h)
 add_perfuse_cuda_so_test(logit_mask logit_mask.cuh philox.cuh sampling.cuh)

@@ -648,16 +648,22 @@ inline void run_layer_grouped_prefill(
             uint8_t* layer_stage_base = d_base_u8 + plan.layer_offsets[l];
             auto fill_proj = [&](const std::vector<exl3::Matrix>& mats, size_t proj_idx) {
                 const uint32_t** dst = h_ptrs + (l * 3u + proj_idx) * static_cast<size_t>(E);
+                const uintptr_t off_base = reinterpret_cast<uintptr_t>(off_l.base.device);
                 for (int e = 0; e < E; ++e) {
                     if (mats[e].trellis.owned) {
                         dst[e] = mats[e].trellis.template as<uint32_t>();
                     } else {
-                        const uintptr_t off = reinterpret_cast<uintptr_t>(mats[e].trellis.ptr) -
-                                              reinterpret_cast<uintptr_t>(off_l.base.device);
-                        if (off > off_l.bytes || mats[e].trellis.bytes > off_l.bytes - off) {
-                            throw std::runtime_error("grouped prefill expert outside its offload layer");
+                        const uintptr_t ptr = reinterpret_cast<uintptr_t>(mats[e].trellis.ptr);
+                        const bool in_offload = off_l.bytes > 0 && ptr >= off_base &&
+                            (ptr - off_base) <= off_l.bytes &&
+                            mats[e].trellis.bytes <= off_l.bytes - (ptr - off_base);
+                        if (in_offload) {
+                            dst[e] = reinterpret_cast<const uint32_t*>(layer_stage_base + (ptr - off_base));
+                        } else if (ly.expert_cache.active() && ly.expert_cache.initial_slot_of(e) >= 0) {
+                            dst[e] = ly.expert_cache.initial_slot_ptr(e, proj_idx);
+                        } else {
+                            dst[e] = mats[e].trellis.template as<uint32_t>();
                         }
-                        dst[e] = reinterpret_cast<const uint32_t*>(layer_stage_base + off);
                     }
                 }
             };
@@ -775,15 +781,21 @@ inline void run_layer_grouped_prefill(
             // remaining layers in the group transfer asynchronously in the background.
             auto enqueue_layer_h2d = [&](uint32_t l) {
                 const auto& off_l = offload->layers[l];
-                if (off_l.bytes == 0) return;
-                uint8_t* dst = static_cast<uint8_t*>(staging_ptr) + plan.layer_offsets[l];
-                check_grouped_cuda(
-                    cudaMemcpyAsync(dst, off_l.base.host, off_l.bytes,
-                                    cudaMemcpyHostToDevice, st.copy_stream),
-                    "grouped prefill H2D expert layer");
+                const bool has_cache = eng.layers[l].expert_cache.active();
+                if (off_l.bytes == 0 && !has_cache) return;
+                if (off_l.bytes > 0) {
+                    uint8_t* dst = static_cast<uint8_t*>(staging_ptr) + plan.layer_offsets[l];
+                    check_grouped_cuda(
+                        cudaMemcpyAsync(dst, off_l.base.host, off_l.bytes,
+                                        cudaMemcpyHostToDevice, st.copy_stream),
+                        "grouped prefill H2D expert layer");
+                    gs.stats.grouped_expert_h2d_bytes += off_l.bytes;
+                }
+                if (has_cache) {
+                    eng.layers[l].expert_cache.restore_initial_async(st.copy_stream, eng.moe_cache_scratch);
+                }
                 check_grouped_cuda(cudaEventRecord(gs.layer_ready[l], st.copy_stream),
                                    "record grouped layer_ready");
-                gs.stats.grouped_expert_h2d_bytes += off_l.bytes;
             };
 
             enqueue_layer_h2d(grp.layer_start);
@@ -941,7 +953,8 @@ inline void run_layer_grouped_prefill(
                         (l + 1 < num_layers) &&
                         !(eng.has_ple && static_cast<int32_t>(l + 1) == eng.cfg.ple_layer_idx);
 
-                    cudaEvent_t wait_ev = (c == 0 && offload->layers[l].bytes > 0) ? gs.layer_ready[l] : nullptr;
+                    cudaEvent_t wait_ev = (c == 0 && (offload->layers[l].bytes > 0 || ly.expert_cache.active()))
+                        ? gs.layer_ready[l] : nullptr;
                     auto layer_experts = make_layer_experts(l);
                     eng.run_moe_sublayer(
                         st, ly, cur_streams, ct, chunk_fuse_hc, defer_mlp_apply,
