@@ -372,8 +372,7 @@ pub fn finish_reason_str(reason: core.FinishReason) -> str {
     }
 }
 
-pub fn encode_error_json(message: str, err_type: str, code: str) -> str {
-    let w = std.json.Writer.new()
+priv fn write_error_json(mut w: std.json.Writer, message: str, err_type: str, code: str) {
     w.begin_object()
     w.key("error")
     w.begin_object()
@@ -383,6 +382,11 @@ pub fn encode_error_json(message: str, err_type: str, code: str) -> str {
     w.field_str("code", code)
     w.end_object()
     w.end_object()
+}
+
+pub fn encode_error_json(message: str, err_type: str, code: str) -> str {
+    let w = std.json.Writer.new()
+    write_error_json(mut w, message, err_type, code)
     w.finish()
 }
 
@@ -452,15 +456,13 @@ pub fn encode_chat_response_json(
     )
 }
 
-pub fn encode_chat_chunk_json(
+priv fn write_chat_chunk_open(
+    mut w: std.json.Writer,
     req_id: str,
     created: u64,
     model_id: str,
     include_role: bool,
-    delta_content: Option<str>,
-    finish_reason: Option<core.FinishReason>,
-) -> str {
-    let w = std.json.Writer.with_capacity(256u64)
+) {
     w.begin_object()
     w.field_str("id", req_id)
     w.field_str("object", "chat.completion.chunk")
@@ -475,17 +477,74 @@ pub fn encode_chat_chunk_json(
     if include_role {
         w.field_str("role", "assistant")
     }
-    if delta_content is .Some(text) {
-        w.field_str("content", text)
-    }
+}
+
+priv fn write_chat_chunk_close(
+    mut w: std.json.Writer,
+    finish_reason: Option<str>,
+    include_usage: bool,
+) {
     w.end_object()
     match finish_reason {
-        .Some(fr) => w.field_str("finish_reason", finish_reason_str(fr))
+        .Some(fr) => w.field_str("finish_reason", fr)
         .None => w.field_null("finish_reason")
     }
     w.end_object()
     w.end_array()
+    if include_usage {
+        w.field_null("usage")
+    }
     w.end_object()
+}
+
+priv fn write_chat_tool_delta_fields(
+    mut w: std.json.Writer,
+    index: u64,
+    id: Option<str>,
+    name: Option<str>,
+    arguments: str,
+) {
+    w.key("tool_calls")
+    w.begin_array()
+    w.begin_object()
+    w.field_u64("index", index)
+    if id is .Some(call_id) {
+        w.field_str("id", call_id)
+        w.field_str("type", "function")
+    }
+    w.key("function")
+    w.begin_object()
+    if name is .Some(fn_name) {
+        w.field_str("name", fn_name)
+    }
+    w.field_str("arguments", arguments)
+    w.end_object()
+    w.end_object()
+    w.end_array()
+}
+
+pub fn encode_chat_chunk_json(
+    req_id: str,
+    created: u64,
+    model_id: str,
+    include_role: bool,
+    delta_content: Option<str>,
+    finish_reason: Option<core.FinishReason>,
+) -> str {
+    let cap = match delta_content {
+        .Some(text) => 256u64 + text.len()
+        .None => 256u64
+    }
+    let w = std.json.Writer.with_capacity(cap)
+    write_chat_chunk_open(mut w, req_id, created, model_id, include_role)
+    if delta_content is .Some(text) {
+        w.field_str("content", text)
+    }
+    let fr = match finish_reason {
+        .Some(r) => Option<str>.Some(finish_reason_str(r))
+        .None => Option<str>.None
+    }
+    write_chat_chunk_close(mut w, fr, false)
     w.finish()
 }
 
@@ -519,14 +578,15 @@ pub fn encode_completion_response_json(
     w.finish()
 }
 
-pub fn encode_completion_chunk_json(
+priv fn write_completion_chunk_json(
+    mut w: std.json.Writer,
     req_id: str,
     created: u64,
     model_id: str,
     delta_text: str,
     finish_reason: Option<core.FinishReason>,
-) -> str {
-    let w = std.json.Writer.with_capacity(256u64)
+    include_usage: bool,
+) {
     w.begin_object()
     w.field_str("id", req_id)
     w.field_str("object", "text_completion")
@@ -544,8 +604,44 @@ pub fn encode_completion_chunk_json(
     }
     w.end_object()
     w.end_array()
+    if include_usage {
+        w.field_null("usage")
+    }
     w.end_object()
+}
+
+pub fn encode_completion_chunk_json(
+    req_id: str,
+    created: u64,
+    model_id: str,
+    delta_text: str,
+    finish_reason: Option<core.FinishReason>,
+) -> str {
+    let w = std.json.Writer.with_capacity(256u64 + delta_text.len())
+    write_completion_chunk_json(mut w, req_id, created, model_id, delta_text, finish_reason, false)
     w.finish()
+}
+
+priv fn write_usage_chunk_json(
+    mut w: std.json.Writer,
+    req_id: str,
+    created: u64,
+    model_id: str,
+    is_chat: bool,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cached_tokens: u64,
+) {
+    w.begin_object()
+    w.field_str("id", req_id)
+    w.field_str("object", if is_chat { "chat.completion.chunk" } else { "text_completion" })
+    w.field_u64("created", created)
+    w.field_str("model", model_id)
+    w.key("choices")
+    w.begin_array()
+    w.end_array()
+    write_usage_object(mut w, prompt_tokens, completion_tokens, cached_tokens)
+    w.end_object()
 }
 
 pub fn encode_usage_chunk_json(
@@ -558,15 +654,6 @@ pub fn encode_usage_chunk_json(
     cached_tokens: u64 = 0u64,
 ) -> str {
     let w = std.json.Writer.with_capacity(256u64)
-    w.begin_object()
-    w.field_str("id", req_id)
-    w.field_str("object", if is_chat { "chat.completion.chunk" } else { "text_completion" })
-    w.field_u64("created", created)
-    w.field_str("model", model_id)
-    w.key("choices")
-    w.begin_array()
-    w.end_array()
-    write_usage_object(mut w, prompt_tokens, completion_tokens, cached_tokens)
-    w.end_object()
+    write_usage_chunk_json(mut w, req_id, created, model_id, is_chat, prompt_tokens, completion_tokens, cached_tokens)
     w.finish()
 }
