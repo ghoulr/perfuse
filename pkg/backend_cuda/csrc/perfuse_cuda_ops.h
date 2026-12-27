@@ -310,6 +310,34 @@ int32_t perfuse_cuda_execute_step(
     size_t out_tokens_len
 );
 
+/*
+ * Model-Agnostic Adaptive Layer-Grouped Prefill fast path for ultra-long single-sequence
+ * pure-text tiered-KV prefill (eliminating PCIe cold KV readbacks when context exceeds
+ * single-layer GPU hot KV capacity).
+ *
+ * Returns:
+ *   0  on success (sampled token written to *out_sampled_token; all KV/QSA/GDN/PLE/penalty/
+ *      speculative history states updated identically to standard chunked prefill),
+ *   1  if not eligible (caller cleanly falls back to standard chunked prefill with zero
+ *      mutated backend state),
+ *  -1  on fatal validation or CUDA error (message available via perfuse_cuda_last_error).
+ */
+int32_t perfuse_cuda_try_grouped_prefill(
+    uint64_t handle,
+    uint64_t seq_id,
+    uint8_t seq_reset,
+    const uint32_t* token_ids_ptr,
+    size_t token_ids_len,
+    uint32_t start_pos,
+    const int32_t* slot_mapping_ptr,
+    size_t slot_mapping_len,
+    const int32_t* block_table_ptr,
+    size_t block_table_len,
+    uint32_t chunk_size,
+    const PerfuseCudaSamplingParams* sampling_params,
+    uint32_t* out_sampled_token
+);
+
 void perfuse_cuda_release_seq(uint64_t handle, uint64_t seq_id);
 
 /*

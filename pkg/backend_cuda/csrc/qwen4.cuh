@@ -2922,6 +2922,7 @@ struct Engine {
     int ple_conv_state_len = 0;
     bool use_int4_kv = false;
     uint32_t tiered_kv_blocks = 0;
+    tiered_cache::TieredKvGpuPool tiered_kv_pool;       // unified contiguous GPU KV pool (0 extra VRAM)
     std::vector<tiered_cache::TieredKvLayer> tiered_kv; // [num_full_layers] when tiered_kv_active()
     tiered_cache::TieredPromoteScratch tiered_promote_scratch;
     tiered_prefetch::TieredPrefetchEngine tiered_prefetch;
@@ -4286,18 +4287,28 @@ struct Engine {
             st.k_cache.clear();
             st.v_cache.clear();
             tiered_kv.clear();
-            tiered_kv.resize(num_full_layers);
+            tiered_kv_pool.reset();
             const uint32_t slot_tokens = tiered_slot_tokens(block_size);
             const uint32_t sub_per_block = block_size / slot_tokens;
-            for (int i = 0; i < num_full_layers; ++i) {
-                tiered_kv[i].init(num_kv_blocks, tiered_kv_blocks,
-                                  model_cfg.num_key_value_heads, block_size, st.stream,
-                                  slot_tokens);
+            if (num_full_layers > 0) {
+                tiered_kv_pool.init(num_full_layers, tiered_kv_blocks,
+                                    model_cfg.num_key_value_heads, block_size, slot_tokens);
+                tiered_kv.resize(num_full_layers);
+                for (int i = 0; i < num_full_layers; ++i) {
+                    tiered_kv[i].init_with_gpu_slices(
+                        num_kv_blocks, tiered_kv_blocks,
+                        model_cfg.num_key_value_heads, block_size, st.stream,
+                        tiered_kv_pool.slice_k(i), tiered_kv_pool.slice_v(i),
+                        slot_tokens);
+                }
             }
-            const int max_gpu_slots = static_cast<int>(tiered_kv_blocks * sub_per_block);
+            const int max_gpu_slots = (num_full_layers > 0)
+                ? tiered_kv_pool.total_gpu_slots
+                : static_cast<int>(tiered_kv_blocks * sub_per_block);
             tiered_promote_scratch.ensure(std::min<int>(max_gpu_slots, tiered_cache::PROMOTE_MAX_COLD_QUEUE));
         } else {
             tiered_kv.clear();
+            tiered_kv_pool.reset();
             tiered_promote_scratch.reset();
             size_t layer_kv_bytes = kv_layer_bytes(num_kv_blocks, block_size);
             st.k_cache.resize(num_full_layers);
@@ -5020,7 +5031,9 @@ struct Engine {
         const tiered_cache::TieredKvLayerView* tiered = nullptr,
         int dflash_tap_slot_idx = -1,
         bool async_prefetched = false,
-        int kv_layer_idx = -1
+        int kv_layer_idx = -1,
+        bool grouped_preclaimed = false,
+        bool grouped_preclaim_chunk = false
     ) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int NH = static_cast<int>(model_cfg.num_attention_heads);
@@ -5050,6 +5063,12 @@ struct Engine {
             // Join cross-layer async prefetch before write_attention_cache reads virt_to_gpu
             // and writes to gpu_k/gpu_v (zero hazard with prefetch_stream promotions).
             tiered_prefetch.wait_ready(st.stream, kv_layer_idx);
+        }
+        if (is_tiered && grouped_preclaim_chunk) {
+            // Overflow grouped prefill: pre-claim newly written chunk sub-slots via Clock-LRU
+            // before write_attention_cache so write-through mirrors directly to GPU HBM.
+            ::grouped_prefill::launch_claim_chunk_slots(
+                st.stream, *tiered, meta.starts, meta.contexts, meta.tables, max_blocks_stride);
         }
 
         write_attention_cache(st, ly, meta, fa, layer_k_cache, layer_v_cache, T, NH, image_grid, tiered);
@@ -5098,7 +5117,7 @@ struct Engine {
             }
         }
 
-        if (is_tiered && !async_prefetched) {
+        if (is_tiered && !async_prefetched && !grouped_preclaimed) {
             tiered_cache::launch_promote_kv(
                 st.stream, *tiered, tiered_promote_scratch,
                 meta.starts, meta.contexts, meta.tables,
@@ -5624,7 +5643,9 @@ struct Engine {
         bool compact,
         bool decode_math,
         int tap_slot,
-        bool layer_async_prefetched = false
+        bool layer_async_prefetched = false,
+        bool grouped_preclaimed = false,
+        bool grouped_preclaim_chunk = false
     ) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int NK = static_cast<int>(cfg.linear_num_key_heads);
@@ -5647,7 +5668,8 @@ struct Engine {
                 media ? media->grid : nullptr, qsa_pos_cache.as<QsaRopePos>(),
                 pending_apply, fuse_hc_apply, int8, compact,
                 is_tiered ? &tiered_view : nullptr, tap_slot,
-                layer_async_prefetched, ly.full_idx);
+                layer_async_prefetched, ly.full_idx,
+                grouped_preclaimed, grouped_preclaim_chunk);
             return;
         }
 
@@ -5773,42 +5795,36 @@ struct Engine {
     }
 
     template <typename State>
-    void launch(State& st, uint32_t slot_idx, int T, int num_seqs, int max_blocks_stride, int NS,
-                bool use_qsa_sparse, uint32_t max_q_len, bool capture,
-                const VerifyCapture* verify = nullptr, const vision::Batch* media = nullptr,
-                bool skip_sample = false) {
+    void launch_layer_range(
+        State& st,
+        uint32_t slot_idx,
+        int T,
+        int num_seqs,
+        int max_blocks_stride,
+        bool use_qsa_sparse,
+        uint32_t max_q_len,
+        bool capture,
+        uint32_t l_start,
+        uint32_t l_end,
+        bool& pending_apply,
+        size_t& export_slot,
+        const StepMetadata& meta,
+        const int32_t* seq_slots_dev,
+        const uint8_t* seq_resets_dev,
+        const VerifyCapture* verify = nullptr,
+        const vision::Batch* media = nullptr,
+        bool allow_async_prefetch = true,
+        bool grouped_preclaimed = false,
+        bool grouped_preclaim_chunk = false
+    ) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
         const int HC_H = HC * H;
         const int NK = static_cast<int>(cfg.linear_num_key_heads);
         const int NV = static_cast<int>(cfg.linear_num_value_heads);
         const int DV = static_cast<int>(cfg.linear_value_head_dim);
-        const int V = static_cast<int>(model_cfg.vocab_size);
         const float eps = model_cfg.rms_norm_eps;
 
-        StepMetadata meta = verify ? verify->meta : StepMetadata(st.d_meta_packed.ptr, T, NS, num_seqs);
-        const uint32_t* prev_tokens_dev = verify ? verify->draft_tokens : st.out_tokens_dev.template as<uint32_t>();
-        const int32_t* seq_slots_dev = verify ? verify->seq_slots : d_seq_slots.as<int32_t>();
-        const uint8_t* seq_resets_dev = verify ? verify->seq_resets : d_seq_resets.as<uint8_t>();
-
-        // 1. Token embedding -> expand into HC FP32 streams (and replace image placeholders)
-        expand_streams_kernel<<<T, 256, 0, st.stream>>>(
-            st.embed_tokens.template as<fp16>(), meta.tokens, prev_tokens_dev,
-            streams_buf.as<float>(), HC, H);
-        check_cuda(cudaGetLastError(), "expand_streams_kernel");
-        if (media) {
-            media->apply_streams(st.stream, streams_buf.as<float>(), HC, H);
-            check_cuda(cudaGetLastError(), "vision inject_streams");
-        }
-
-        if (qsa_pos_cache.ptr && !(verify && verify->positions_recorded)) {
-            qwen4_kv::qsa_record_positions_kernel<<<(T + 255) / 256, 256, 0, st.stream>>>(
-                qsa_pos_cache.as<QsaRopePos>(), meta.slots, meta.positions,
-                media ? media->grid : nullptr, T, static_cast<int>(cfg.indexer_compress_ratio));
-            check_cuda(cudaGetLastError(), "qsa_record_positions_kernel");
-        }
-
-        // 2. Decoder layers
         const bool int8 = model_cfg.int8_prefill && T >= 256 && max_q_len > 1 && !verify && !media;
         const HcView hcv_check = hc_view(static_cast<size_t>(T), stage_scratch.ptr);
         // Decode and verification must use the same reductions regardless of batch width.
@@ -5819,8 +5835,6 @@ struct Engine {
             sublayer_in.as<fp16>(), hcv_check.tmp);
         const bool compact = int8 && fuse_hc_apply && hc_fused_up_ok && T >= hc_prefill::FUSED_UP_MIN_ROWS &&
             export_layer_mask == 0;
-        bool pending_apply = false;
-        size_t export_slot = 0;
         const auto* offload = !capture && !verify && T >= OffloadPool::PREFETCH_ROWS &&
             st.qwen4_offload && !st.qwen4_offload->layers.empty() ? st.qwen4_offload.get() : nullptr;
         const bool use_l1_prefetch = !offload && moe_prefetch.active() &&
@@ -5843,19 +5857,16 @@ struct Engine {
             check_cuda(cudaEventRecord(ev, st.copy_stream), "record expert prefetch");
             offload->standard_prefetch_h2d_bytes += ol.bytes;
         };
-        if (offload) prefetch_staged_layer(0);
+        if (offload && l_start < l_end) prefetch_staged_layer(l_start);
 
-        if (tiered_prefetch.active()) {
-            tiered_prefetch.clear_reset_slots(st.stream, seq_slots_dev, seq_resets_dev, num_seqs);
-        }
-        const bool run_async_prefetch = tiered_prefetch.active() &&
+        const bool run_async_prefetch = allow_async_prefetch && tiered_prefetch.active() &&
             tiered_prefetch::TieredPrefetchEngine::eligible_for_step(T, max_q_len, num_seqs, use_qsa_sparse);
         const int prefetch_max_pools = run_async_prefetch
             ? static_cast<int>(std::max<size_t>(1, qsa_effective_cap / cfg.indexer_compress_ratio))
             : 0;
 
-        for (uint32_t l = 0; l < model_cfg.num_hidden_layers; ++l) {
-            if (offload) prefetch_staged_layer(l + 1);
+        for (uint32_t l = l_start; l < l_end; ++l) {
+            if (offload && l + 1 < l_end) prefetch_staged_layer(l + 1);
             if (run_async_prefetch) {
                 const int trig_kv = tiered_prefetch.trigger_kv_for_layer(static_cast<int>(l));
                 if (trig_kv >= 0) {
@@ -5925,15 +5936,16 @@ struct Engine {
                 st, ly, streams_buf.as<float>(), meta, seq_slots_dev, seq_resets_dev,
                 T, num_seqs, max_blocks_stride, use_qsa_sparse, max_q_len,
                 capture, verify, media, pending_apply, fuse_hc_apply,
-                int8, compact, decode_math, tap_slot, layer_async_prefetched);
+                int8, compact, decode_math, tap_slot, layer_async_prefetched,
+                grouped_preclaimed, grouped_preclaim_chunk);
 
             // --- MoE MLP sublayer ---
             const bool export_this_layer = (export_layer_mask != 0) && (((export_layer_mask >> l) & 1ULL) != 0);
             const bool defer_mlp_apply = fuse_hc_apply && !export_this_layer &&
-                (l + 1 < model_cfg.num_hidden_layers) &&
+                (l + 1 < l_end) &&
                 !(has_ple && static_cast<int32_t>(l + 1) == cfg.ple_layer_idx);
             // Only the deferred residual between layers may stay compact. PLE,
-            // the final mixer and MTP/layer export always consume FP32 streams.
+            // group boundaries, the final mixer and MTP/layer export always consume FP32 streams.
             run_moe_sublayer(st, ly, streams_buf.as<float>(), T, fuse_hc_apply, defer_mlp_apply,
                              decode_math, offload ? offload->ready[l % 2] : nullptr,
                              {compact && pending_apply, compact && defer_mlp_apply}, int8,
@@ -5948,6 +5960,86 @@ struct Engine {
                 ++export_slot;
             }
         }
+    }
+
+    template <typename State>
+    void launch_final_collapse_and_lm_head(
+        State& st,
+        const StepMetadata& meta,
+        int NS,
+        bool decode_math,
+        bool is_verify,
+        bool reuse_final_mix
+    ) {
+        if (NS <= 0) return;
+        const int H = static_cast<int>(model_cfg.hidden_size);
+        const int HC_H = static_cast<int>(cfg.hc_count) * H;
+        if (!reuse_final_mix) {
+            const float* final_in = streams_buf.as<float>();
+            if (!is_verify) {
+                gather_streams_kernel<<<NS, 256, 0, st.stream>>>(
+                    streams_buf.as<float>(), meta.indices, sample_streams.as<float>(), HC_H);
+                check_cuda(cudaGetLastError(), "gather_streams_kernel");
+                final_in = sample_streams.as<float>();
+            }
+            run_hc_mix(st, final_mixer, final_in, NS,
+                       st.sample_hidden_buf.template as<fp16>(), nullptr, decode_math);
+        }
+
+        if (decode_math && NS > HC_FAST_MAX_ROWS && st.lm_head.quantized.size() == 1) {
+            project_rows(st, st.lm_head.quantized[0], NS, H, st.sample_hidden_buf.template as<fp16>(),
+                         st.logits_buf.template as<fp16>(), false, true);
+        } else {
+            st.project(st.lm_head, NS, st.sample_hidden_buf, st.logits_buf, false, false);
+        }
+    }
+
+    template <typename State>
+    void launch(State& st, uint32_t slot_idx, int T, int num_seqs, int max_blocks_stride, int NS,
+                bool use_qsa_sparse, uint32_t max_q_len, bool capture,
+                const VerifyCapture* verify = nullptr, const vision::Batch* media = nullptr,
+                bool skip_sample = false) {
+        const int H = static_cast<int>(model_cfg.hidden_size);
+        const int HC = static_cast<int>(cfg.hc_count);
+        const int HC_H = HC * H;
+        const int V = static_cast<int>(model_cfg.vocab_size);
+
+        StepMetadata meta = verify ? verify->meta : StepMetadata(st.d_meta_packed.ptr, T, NS, num_seqs);
+        const uint32_t* prev_tokens_dev = verify ? verify->draft_tokens : st.out_tokens_dev.template as<uint32_t>();
+        const int32_t* seq_slots_dev = verify ? verify->seq_slots : d_seq_slots.as<int32_t>();
+        const uint8_t* seq_resets_dev = verify ? verify->seq_resets : d_seq_resets.as<uint8_t>();
+
+        // 1. Token embedding -> expand into HC FP32 streams (and replace image placeholders)
+        expand_streams_kernel<<<T, 256, 0, st.stream>>>(
+            st.embed_tokens.template as<fp16>(), meta.tokens, prev_tokens_dev,
+            streams_buf.as<float>(), HC, H);
+        check_cuda(cudaGetLastError(), "expand_streams_kernel");
+        if (media) {
+            media->apply_streams(st.stream, streams_buf.as<float>(), HC, H);
+            check_cuda(cudaGetLastError(), "vision inject_streams");
+        }
+
+        if (qsa_pos_cache.ptr && !(verify && verify->positions_recorded)) {
+            qwen4_kv::qsa_record_positions_kernel<<<(T + 255) / 256, 256, 0, st.stream>>>(
+                qsa_pos_cache.as<QsaRopePos>(), meta.slots, meta.positions,
+                media ? media->grid : nullptr, T, static_cast<int>(cfg.indexer_compress_ratio));
+            check_cuda(cudaGetLastError(), "qsa_record_positions_kernel");
+        }
+
+        if (tiered_prefetch.active()) {
+            tiered_prefetch.clear_reset_slots(st.stream, seq_slots_dev, seq_resets_dev, num_seqs);
+        }
+
+        // 2. Decoder layers
+        const bool decode_math = verify || T == num_seqs;
+        bool pending_apply = false;
+        size_t export_slot = 0;
+        launch_layer_range(
+            st, slot_idx, T, num_seqs, max_blocks_stride, use_qsa_sparse, max_q_len, capture,
+            0u, model_cfg.num_hidden_layers, pending_apply, export_slot,
+            meta, seq_slots_dev, seq_resets_dev, verify, media,
+            true, false, false);
+
         if (export_layer_mask != 0) {
             exported_layer_hidden_rows = T;
         }
@@ -5973,25 +6065,7 @@ struct Engine {
         if (NS <= 0) return;
 
         // 3. Final hyper-connection collapse + LM head + sampling
-        if (!reuse_final_mix) {
-            const float* final_in = streams_buf.as<float>();
-            if (!verify) {
-                gather_streams_kernel<<<NS, 256, 0, st.stream>>>(
-                    streams_buf.as<float>(), meta.indices, sample_streams.as<float>(), HC_H);
-                check_cuda(cudaGetLastError(), "gather_streams_kernel");
-                final_in = sample_streams.as<float>();
-            }
-
-            run_hc_mix(st, final_mixer, final_in, NS,
-                       st.sample_hidden_buf.template as<fp16>(), nullptr, decode_math);
-        }
-
-        if (decode_math && NS > HC_FAST_MAX_ROWS && st.lm_head.quantized.size() == 1) {
-            project_rows(st, st.lm_head.quantized[0], NS, H, st.sample_hidden_buf.template as<fp16>(),
-                         st.logits_buf.template as<fp16>(), false, true);
-        } else {
-            st.project(st.lm_head, NS, st.sample_hidden_buf, st.logits_buf, false, false);
-        }
+        launch_final_collapse_and_lm_head(st, meta, NS, decode_math, verify != nullptr, reuse_final_mix);
 
         // MTP rounds select exact greedy tokens and retain block maxima for drafting.
         // Constrained steps mask logits first and run sample_logits_kernel once in submit_step.

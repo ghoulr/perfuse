@@ -642,6 +642,7 @@ struct TieredKvLayer {
     uint32_t* clock_hand = nullptr;
     uint32_t* cur_epoch = nullptr;
     float* cache_bonus = nullptr;
+    bool owns_gpu_kv = true;
     int num_gpu_blocks = 0;
     int num_virt_blocks = 0;
     int num_gpu_slots = 0;
@@ -666,6 +667,7 @@ struct TieredKvLayer {
           ref_bits(o.ref_bits), pin_epoch(o.pin_epoch),
           clock_hand(o.clock_hand), cur_epoch(o.cur_epoch),
           cache_bonus(o.cache_bonus),
+          owns_gpu_kv(o.owns_gpu_kv),
           num_gpu_blocks(o.num_gpu_blocks), num_virt_blocks(o.num_virt_blocks),
           num_gpu_slots(o.num_gpu_slots), num_virt_slots(o.num_virt_slots),
           block_size(o.block_size), slot_tokens(o.slot_tokens),
@@ -685,6 +687,7 @@ struct TieredKvLayer {
         o.clock_hand = nullptr;
         o.cur_epoch = nullptr;
         o.cache_bonus = nullptr;
+        o.owns_gpu_kv = true;
         o.num_gpu_blocks = 0;
         o.num_virt_blocks = 0;
         o.num_gpu_slots = 0;
@@ -710,8 +713,13 @@ struct TieredKvLayer {
         if (host_v_ptr) { cudaFreeHost(host_v_ptr); host_v_ptr = nullptr; }
         host_k_dev = nullptr;
         host_v_dev = nullptr;
-        if (gpu_k) { cudaFree(gpu_k); gpu_k = nullptr; }
-        if (gpu_v) { cudaFree(gpu_v); gpu_v = nullptr; }
+        if (owns_gpu_kv) {
+            if (gpu_k) cudaFree(gpu_k);
+            if (gpu_v) cudaFree(gpu_v);
+        }
+        gpu_k = nullptr;
+        gpu_v = nullptr;
+        owns_gpu_kv = true;
         if (virt_to_gpu) { cudaFree(virt_to_gpu); virt_to_gpu = nullptr; }
         if (gpu_to_virt) { cudaFree(gpu_to_virt); gpu_to_virt = nullptr; }
         if (ref_bits) { cudaFree(ref_bits); ref_bits = nullptr; }
@@ -732,18 +740,23 @@ struct TieredKvLayer {
         host_bytes = 0;
     }
 
-    void init(
+    void init_with_gpu_slices(
         uint32_t virt_blocks,
         uint32_t gpu_blocks,
         uint32_t nkv,
         uint32_t blk_size,
         cudaStream_t stream,
+        qwen4_kv::QuantTileD256* ext_gpu_k,
+        qwen4_kv::QuantTileD256* ext_gpu_v,
         uint32_t phys_slot_tokens = 0,
         uint32_t promote_target = DEFAULT_TARGET_PROMOTES
     ) {
         reset();
         if (virt_blocks == 0 || gpu_blocks == 0 || gpu_blocks > virt_blocks || nkv == 0 || blk_size == 0) {
             throw std::runtime_error("invalid TieredKvLayer geometry");
+        }
+        if ((ext_gpu_k == nullptr) != (ext_gpu_v == nullptr)) {
+            throw std::runtime_error("TieredKvLayer: ext_gpu_k and ext_gpu_v must both be null or both non-null");
         }
         const uint32_t eff_st = (phys_slot_tokens == 0) ? blk_size : phys_slot_tokens;
         if (eff_st == 0 || (blk_size % eff_st) != 0) {
@@ -778,8 +791,15 @@ struct TieredKvLayer {
             host_k_dev = static_cast<qwen4_kv::QuantTileD256*>(hk_dp);
             host_v_dev = static_cast<qwen4_kv::QuantTileD256*>(hv_dp);
 
-            check_tiered_cuda(cudaMalloc(&gpu_k, plane_gpu_bytes), "alloc tiered KV gpu_k");
-            check_tiered_cuda(cudaMalloc(&gpu_v, plane_gpu_bytes), "alloc tiered KV gpu_v");
+            if (ext_gpu_k != nullptr) {
+                gpu_k = ext_gpu_k;
+                gpu_v = ext_gpu_v;
+                owns_gpu_kv = false;
+            } else {
+                owns_gpu_kv = true;
+                check_tiered_cuda(cudaMalloc(&gpu_k, plane_gpu_bytes), "alloc tiered KV gpu_k");
+                check_tiered_cuda(cudaMalloc(&gpu_v, plane_gpu_bytes), "alloc tiered KV gpu_v");
+            }
 
             const size_t v2g_bytes = static_cast<size_t>(v_slots_64) * sizeof(int32_t);
             const size_t g2v_bytes = static_cast<size_t>(g_slots_64) * sizeof(int32_t);
@@ -821,6 +841,39 @@ struct TieredKvLayer {
         }
     }
 
+    void init(
+        uint32_t virt_blocks,
+        uint32_t gpu_blocks,
+        uint32_t nkv,
+        uint32_t blk_size,
+        cudaStream_t stream,
+        uint32_t phys_slot_tokens = 0,
+        uint32_t promote_target = DEFAULT_TARGET_PROMOTES
+    ) {
+        init_with_gpu_slices(virt_blocks, gpu_blocks, nkv, blk_size, stream,
+                             nullptr, nullptr, phys_slot_tokens, promote_target);
+    }
+
+    // Invalidates all GPU hot-cache entries on `stream` without modifying Host Mapped backing.
+    void clear_gpu_mapping_async(cudaStream_t stream) const {
+        if (!virt_to_gpu || !gpu_to_virt) return;
+        check_tiered_cuda(cudaMemsetAsync(virt_to_gpu, 0xFF,
+                                          static_cast<size_t>(num_virt_slots) * sizeof(int32_t), stream),
+                          "clear tiered virt_to_gpu");
+        check_tiered_cuda(cudaMemsetAsync(gpu_to_virt, 0xFF,
+                                          static_cast<size_t>(num_gpu_slots) * sizeof(int32_t), stream),
+                          "clear tiered gpu_to_virt");
+        check_tiered_cuda(cudaMemsetAsync(ref_bits, 0,
+                                          static_cast<size_t>(num_gpu_slots) * sizeof(uint32_t), stream),
+                          "clear tiered ref_bits");
+        check_tiered_cuda(cudaMemsetAsync(pin_epoch, 0,
+                                          static_cast<size_t>(num_gpu_slots) * sizeof(uint32_t), stream),
+                          "clear tiered pin_epoch");
+        check_tiered_cuda(cudaMemsetAsync(clock_hand, 0, sizeof(uint32_t), stream), "clear tiered clock_hand");
+        check_tiered_cuda(cudaMemsetAsync(cur_epoch, 0, sizeof(uint32_t), stream), "clear tiered cur_epoch");
+        check_tiered_cuda(cudaMemsetAsync(cache_bonus, 0, sizeof(float), stream), "clear tiered cache_bonus");
+    }
+
     TieredKvLayerView view() const {
         return TieredKvLayerView{
             gpu_k, gpu_v, host_k_dev, host_v_dev,
@@ -828,6 +881,93 @@ struct TieredKvLayer {
             num_gpu_slots, num_virt_slots, block_size, slot_tokens, sub_per_block,
             slot_bytes, target_promotes
         };
+    }
+};
+
+// Unified contiguous GPU KV HBM pool shared across all tiered KV layers (0 bytes extra VRAM).
+// Normal operation assigns layer i to [i * single_layer_gpu_slots .. (i + 1) * single_layer_gpu_slots).
+// Adaptive Layer-Grouped Prefill temporarily rebinds K active KV layers to larger contiguous
+// slices of size `total_gpu_slots / K` and restores normal slices upon completion.
+struct TieredKvGpuPool {
+    qwen4_kv::QuantTileD256* gpu_k_pool = nullptr;
+    qwen4_kv::QuantTileD256* gpu_v_pool = nullptr;
+    int num_layers = 0;
+    int single_layer_gpu_slots = 0;
+    int total_gpu_slots = 0;
+    size_t slot_tiles = 0;
+    size_t plane_layer_bytes = 0;
+
+    TieredKvGpuPool() = default;
+    ~TieredKvGpuPool() { reset(); }
+    TieredKvGpuPool(const TieredKvGpuPool&) = delete;
+    TieredKvGpuPool& operator=(const TieredKvGpuPool&) = delete;
+
+    void reset() {
+        if (gpu_k_pool) { cudaFree(gpu_k_pool); gpu_k_pool = nullptr; }
+        if (gpu_v_pool) { cudaFree(gpu_v_pool); gpu_v_pool = nullptr; }
+        num_layers = 0;
+        single_layer_gpu_slots = 0;
+        total_gpu_slots = 0;
+        slot_tiles = 0;
+        plane_layer_bytes = 0;
+    }
+
+    void init(
+        int n_layers,
+        uint32_t gpu_blocks_per_layer,
+        uint32_t nkv,
+        uint32_t blk_size,
+        uint32_t phys_slot_tokens = 0
+    ) {
+        reset();
+        if (n_layers <= 0 || gpu_blocks_per_layer == 0 || nkv == 0 || blk_size == 0) {
+            throw std::runtime_error("invalid TieredKvGpuPool geometry");
+        }
+        const uint32_t eff_st = (phys_slot_tokens == 0) ? blk_size : phys_slot_tokens;
+        if (eff_st == 0 || (blk_size % eff_st) != 0) {
+            throw std::runtime_error("TieredKvGpuPool: block_size must be evenly divisible by slot_tokens");
+        }
+        const uint32_t spb = blk_size / eff_st;
+        const uint64_t layer_slots_64 = static_cast<uint64_t>(gpu_blocks_per_layer) * static_cast<uint64_t>(spb);
+        const uint64_t total_slots_64 = static_cast<uint64_t>(n_layers) * layer_slots_64;
+        if (total_slots_64 > static_cast<uint64_t>(INT32_MAX)) {
+            throw std::runtime_error("TieredKvGpuPool: total GPU sub-slot count exceeds int32 range");
+        }
+        const size_t per_layer_bytes = qwen4_kv::kv_layer_bytes(
+            gpu_blocks_per_layer, nkv, blk_size, qwen4_kv::HEAD_DIM, true);
+        const size_t total_plane_bytes = static_cast<size_t>(n_layers) * per_layer_bytes;
+        try {
+            check_tiered_cuda(cudaMalloc(&gpu_k_pool, total_plane_bytes), "alloc TieredKvGpuPool gpu_k_pool");
+            check_tiered_cuda(cudaMalloc(&gpu_v_pool, total_plane_bytes), "alloc TieredKvGpuPool gpu_v_pool");
+            num_layers = n_layers;
+            single_layer_gpu_slots = static_cast<int>(layer_slots_64);
+            total_gpu_slots = static_cast<int>(total_slots_64);
+            slot_tiles = static_cast<size_t>(nkv) * static_cast<size_t>(eff_st);
+            plane_layer_bytes = per_layer_bytes;
+        } catch (...) {
+            reset();
+            throw;
+        }
+    }
+
+    bool active() const noexcept {
+        return gpu_k_pool != nullptr && gpu_v_pool != nullptr && total_gpu_slots > 0;
+    }
+
+    qwen4_kv::QuantTileD256* offset_k(size_t slot_offset) const noexcept {
+        return gpu_k_pool + slot_offset * slot_tiles;
+    }
+
+    qwen4_kv::QuantTileD256* offset_v(size_t slot_offset) const noexcept {
+        return gpu_v_pool + slot_offset * slot_tiles;
+    }
+
+    qwen4_kv::QuantTileD256* slice_k(int layer_idx) const noexcept {
+        return offset_k(static_cast<size_t>(layer_idx) * static_cast<size_t>(single_layer_gpu_slots));
+    }
+
+    qwen4_kv::QuantTileD256* slice_v(int layer_idx) const noexcept {
+        return offset_v(static_cast<size_t>(layer_idx) * static_cast<size_t>(single_layer_gpu_slots));
     }
 };
 

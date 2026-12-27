@@ -1820,6 +1820,7 @@ struct StepMetadata {
 #include "qwen4_kv.cuh"
 #include "tiered_slot_cache.cuh"
 #include "tiered_prefetch.cuh"
+#include "grouped_prefill.cuh"
 #include "qwen4_moe_cache.cuh"
 #include "qwen4_offload.cuh"
 #include "qwen4.cuh"
@@ -3997,6 +3998,511 @@ struct Qwen3CudaState {
         if (count) std::memcpy(tokens, slot.tokens.ptr, count * sizeof(uint32_t));
     }
 
+    int32_t try_grouped_prefill(
+        uint64_t seq_id,
+        uint8_t seq_reset,
+        const uint32_t* token_ids_ptr,
+        size_t token_ids_len,
+        uint32_t start_pos,
+        const int32_t* slot_mapping_ptr,
+        size_t slot_mapping_len,
+        const int32_t* block_table_ptr,
+        size_t block_table_len,
+        uint32_t chunk_size,
+        const PerfuseCudaSamplingParams* sampling_params,
+        uint32_t* out_sampled_token
+    ) {
+        if (!finalized) throw std::runtime_error("model is not finalized");
+        if (slots[0].pending || slots[1].pending ||
+            (qwen4_mtp_rounds && qwen4_mtp_rounds->pending) ||
+            (qwen4_dflash2_rounds && qwen4_dflash2_rounds->pending)) {
+            throw std::runtime_error("cannot run grouped prefill while a step or speculative round is pending");
+        }
+        if (!token_ids_ptr || !slot_mapping_ptr || !block_table_ptr || !sampling_params || !out_sampled_token) {
+            throw std::runtime_error("null pointer passed to try_grouped_prefill");
+        }
+        if (token_ids_len == 0 || token_ids_len != slot_mapping_len || chunk_size == 0) {
+            throw std::runtime_error("invalid token/slot/chunk length in try_grouped_prefill");
+        }
+        validate_sampling_params(*sampling_params);
+
+        const uint64_t end_ctx_64 = static_cast<uint64_t>(start_pos) + static_cast<uint64_t>(token_ids_len);
+        if (end_ctx_64 > static_cast<uint64_t>(cfg.max_seq_len) ||
+            end_ctx_64 > static_cast<uint64_t>(total_kv_slots)) {
+            throw std::runtime_error("grouped prefill exceeds max_seq_len or KV cache capacity");
+        }
+        if ((start_pos == 0u) != (seq_reset != 0u)) {
+            throw std::runtime_error("grouped prefill seq_reset must match start_pos == 0");
+        }
+        const uint32_t end_ctx_len = static_cast<uint32_t>(end_ctx_64);
+        const uint32_t needed_blocks = (end_ctx_len + block_size - 1u) / block_size;
+        if (needed_blocks > block_table_len) {
+            throw std::runtime_error("block_table too small for grouped prefill context_len");
+        }
+        for (uint32_t b = 0; b < needed_blocks; ++b) {
+            if (block_table_ptr[b] < 0 || static_cast<uint32_t>(block_table_ptr[b]) >= num_kv_blocks) {
+                throw std::runtime_error("invalid physical block id in grouped prefill");
+            }
+        }
+        for (size_t i = 0; i < token_ids_len; ++i) {
+            if (token_ids_ptr[i] >= cfg.vocab_size) {
+                throw std::runtime_error("token id out of range in grouped prefill");
+            }
+            const uint32_t p = start_pos + static_cast<uint32_t>(i);
+            const int32_t expected_slot =
+                block_table_ptr[p / block_size] * static_cast<int32_t>(block_size) +
+                static_cast<int32_t>(p % block_size);
+            if (slot_mapping_ptr[i] != expected_slot) {
+                throw std::runtime_error("slot_mapping does not match block_table in grouped prefill");
+            }
+        }
+
+        // Eligibility checks (clean return 1 with zero mutated state).
+        if (!qwen4 || !qwen4->tiered_kv_active() || !qwen4->qsa_active ||
+            !qwen4->tiered_kv_pool.active() || qwen4->export_layer_mask != 0) {
+            return 1;
+        }
+        if (start_pos > 0u) {
+            const int existing_slot = qwen4->find_seq_slot(seq_id);
+            if (existing_slot < 0 || qwen4->seq_has_vision(seq_id) ||
+                qwen4->committed_len(seq_id) != start_pos) {
+                return 1;
+            }
+            if (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized) {
+                if (static_cast<size_t>(existing_slot) >= qwen4_mtp_rounds->progress.size() ||
+                    qwen4_mtp_rounds->progress[existing_slot].length != start_pos) {
+                    return 1;
+                }
+            }
+            if (qwen4_dflash2_rounds && qwen4_dflash2_rounds->initialized) {
+                if (static_cast<size_t>(existing_slot) >= qwen4_dflash2_rounds->progress.size() ||
+                    qwen4_dflash2_rounds->progress[existing_slot].length != start_pos) {
+                    return 1;
+                }
+            }
+        }
+
+        const uint32_t slot_tokens = qwen4->tiered_slot_tokens(block_size);
+        const int single_layer_gpu_slots = static_cast<int>(qwen4->tiered_kv_blocks * (block_size / slot_tokens));
+        const uint32_t total_tokens = static_cast<uint32_t>(token_ids_len);
+        const auto plan = grouped_prefill::GroupedPrefillPlanner::plan(
+            qwen4->topology,
+            qwen4->tiered_kv_active(),
+            qwen4->qsa_active,
+            start_pos,
+            total_tokens,
+            chunk_size,
+            single_layer_gpu_slots,
+            static_cast<int>(slot_tokens));
+        if (!plan.eligible) {
+            return 1;
+        }
+
+        const size_t H = cfg.hidden_size;
+        const size_t HC = qwen4->cfg.hc_count;
+        const size_t HC_H = HC * H;
+        grouped_prefill::HostResidualStaging staging;
+        if (!staging.try_init(token_ids_len, HC_H, chunk_size, plan.staging_mode)) {
+            return 1;
+        }
+
+        // All eligibility & host RAM checks passed; allocate scratchpads and run grouped prefill.
+        const size_t max_meta_bytes = StepMetadata::bytes(chunk_size, 1, 1, block_table_len);
+        qwen4->ensure_scratchpads(*this, chunk_size, 1, 1, block_table_len);
+        if (qwen4_mtp) {
+            const size_t hidden_bytes = static_cast<size_t>(chunk_size) * HC_H * sizeof(__half);
+            if (qwen4->mtp_target_hidden.ensure(hidden_bytes)) qwen4->invalidate_decode();
+        }
+        slots[0].metadata.ensure(max_meta_bytes);
+        slots[1].metadata.ensure(max_meta_bytes);
+        slots[0].tokens.ensure(sizeof(uint32_t));
+        slots[0].snapshot.ensure(sizeof(uint32_t));
+        qwen4->h_seq_slots[0].ensure(sizeof(int32_t));
+        qwen4->h_seq_slots[1].ensure(sizeof(int32_t));
+        qwen4->h_seq_resets[0].ensure(sizeof(uint8_t));
+        qwen4->h_seq_resets[1].ensure(sizeof(uint8_t));
+        if (qwen4->has_ple) {
+            const size_t max_ple_bytes = static_cast<size_t>(chunk_size) *
+                static_cast<size_t>(qwen4->ngram.num_heads) *
+                static_cast<size_t>(qwen4->ngram.row_words) * sizeof(uint16_t);
+            qwen4->h_ple_packed[0].ensure(max_ple_bytes);
+            qwen4->h_ple_packed[1].ensure(max_ple_bytes);
+        }
+
+        DeviceBuf d_block_table;
+        d_block_table.ensure(block_table_len * sizeof(int32_t));
+        check_cuda(cudaMemcpyAsync(d_block_table.ptr, block_table_ptr,
+                                   block_table_len * sizeof(int32_t), cudaMemcpyHostToDevice, stream),
+                   "upload grouped block_table");
+
+        struct LocalEvents {
+            cudaEvent_t ev[2] = {nullptr, nullptr};
+            bool pending[2] = {false, false};
+            void init() {
+                for (int i = 0; i < 2; ++i) {
+                    check_cuda(cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming), "create grouped meta event");
+                }
+            }
+            void wait(int i) {
+                if (pending[i] && ev[i]) {
+                    check_cuda(cudaEventSynchronize(ev[i]), "wait grouped meta event");
+                    pending[i] = false;
+                }
+            }
+            ~LocalEvents() {
+                for (int i = 0; i < 2; ++i) {
+                    if (pending[i] && ev[i]) (void)cudaEventSynchronize(ev[i]);
+                    if (ev[i]) cudaEventDestroy(ev[i]);
+                }
+            }
+        } meta_ev;
+        meta_ev.init();
+
+        const bool use_dflash_tail = (qwen4_dflash2 != nullptr && qwen4->dflash_num_taps > 0);
+        uint32_t dflash_keep_tail = 0u;
+        uint32_t dflash_tail_start = total_tokens;
+        DeviceBuf dflash_tail_aux;
+        if (use_dflash_tail) {
+            dflash_keep_tail = std::min<uint32_t>(total_tokens, static_cast<uint32_t>(qwen4_dflash2->cfg.sliding_window));
+            dflash_tail_start = total_tokens - dflash_keep_tail;
+            const size_t aux_bytes = static_cast<size_t>(dflash_keep_tail) *
+                static_cast<size_t>(qwen4->dflash_num_taps) * H * sizeof(__nv_bfloat16);
+            dflash_tail_aux.ensure(aux_bytes);
+        }
+
+        bool q4_state_mutated = false;
+        int slot_id = -1;
+        try {
+            qwen4::SeqRecurrentSlot& rec = qwen4->get_or_alloc_seq(seq_id, stream);
+            slot_id = rec.slot_idx;
+            rec.has_vision = false;
+            q4_state_mutated = true;
+
+            *qwen4->h_seq_slots[0].as<int32_t>() = slot_id;
+            *qwen4->h_seq_slots[1].as<int32_t>() = slot_id;
+            check_cuda(cudaMemcpyAsync(qwen4->d_seq_slots.ptr, qwen4->h_seq_slots[0].ptr,
+                                       sizeof(int32_t), cudaMemcpyHostToDevice, stream),
+                       "upload grouped seq_slot");
+
+            penalty_state.ensure_capacity(qwen4->pool_capacity, stream);
+            const bool was_seeded = (penalty_state.seq_seeded.erase(seq_id) > 0);
+            if (start_pos == 0u && !was_seeded) {
+                penalty_state.reset_slot_gpu(slot_id, stream);
+            }
+            if (qwen4_mtp && start_pos == 0u) {
+                qwen4_mtp->invalidate_seq(slot_id);
+                if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot_id);
+            }
+            if (qwen4_dflash2) {
+                qwen4_dflash2->ensure_pool_capacity(qwen4->pool_capacity, stream);
+                if (start_pos == 0u) {
+                    qwen4_dflash2->reset_slot(slot_id, 0, stream);
+                    if (qwen4_dflash2_rounds) qwen4_dflash2_rounds->invalidate_seq(slot_id);
+                }
+            }
+            if (qwen4->tiered_prefetch.active() && seq_reset != 0u) {
+                qwen4->tiered_prefetch.invalidate_slot(slot_id, stream);
+            }
+
+            const bool any_penalties =
+                sampling_params->presence_penalty != 0.0f ||
+                sampling_params->frequency_penalty != 0.0f ||
+                sampling_params->repetition_penalty != 1.0f;
+
+            grouped_prefill::GroupedKvSession kv_session;
+            kv_session.init(qwen4->tiered_kv, qwen4->tiered_kv_pool, stream);
+
+            auto copy_dflash_tap_overlap = [&](uint32_t off, uint32_t ct, int tap_slot) {
+                if (!use_dflash_tail || tap_slot < 0) return;
+                const uint32_t c_end = off + ct;
+                if (c_end <= dflash_tail_start) return;
+                const uint32_t ov_start = std::max(off, dflash_tail_start);
+                const uint32_t ov_rows = c_end - ov_start;
+                const size_t pitch = static_cast<size_t>(qwen4->dflash_num_taps) * H * sizeof(__nv_bfloat16);
+                const size_t width = H * sizeof(__nv_bfloat16);
+                const size_t col_off = static_cast<size_t>(tap_slot) * width;
+                const uint8_t* src = qwen4->dflash_aux_hidden.as<uint8_t>() +
+                    static_cast<size_t>(ov_start - off) * pitch + col_off;
+                uint8_t* dst = dflash_tail_aux.as<uint8_t>() +
+                    static_cast<size_t>(ov_start - dflash_tail_start) * pitch + col_off;
+                check_cuda(cudaMemcpy2DAsync(dst, pitch, src, pitch, width, ov_rows,
+                                             cudaMemcpyDeviceToDevice, stream),
+                           "copy grouped dflash tail tap");
+            };
+
+            const size_t num_groups = plan.groups.size();
+            for (size_t g = 0; g < num_groups; ++g) {
+                const auto& grp = plan.groups[g];
+                const bool is_first_group = (g == 0);
+                const bool is_last_group = (g + 1 == num_groups);
+
+                kv_session.bind_group(grp);
+                const bool all_preclaimed = (plan.need_slots <= grp.group_gpu_slots);
+                if (all_preclaimed) {
+                    for (int j = 0; j < grp.kv_count; ++j) {
+                        const int k = grp.kv_start + j;
+                        grouped_prefill::launch_preclaim_all_and_copy_prefix(
+                            stream,
+                            qwen4->tiered_kv[static_cast<size_t>(k)].view(),
+                            d_block_table.as<int32_t>(),
+                            static_cast<int>(block_table_len),
+                            plan.need_slots,
+                            start_pos);
+                    }
+                }
+
+                const bool group_has_ple = qwen4->has_ple &&
+                    static_cast<uint32_t>(qwen4->cfg.ple_layer_idx) >= grp.l_start &&
+                    static_cast<uint32_t>(qwen4->cfg.ple_layer_idx) < grp.l_end;
+                bool ple_used[2] = {false, false};
+
+                for (uint32_t chunk_idx = 0, off = 0; off < total_tokens; ++chunk_idx, off += chunk_size) {
+                    const uint32_t ct = std::min<uint32_t>(chunk_size, total_tokens - off);
+                    const uint32_t chunk_ctx_len = start_pos + off + ct;
+                    const bool chunk_reset = (off == 0u && seq_reset != 0u);
+                    const bool is_last_chunk = (off + ct == total_tokens);
+                    const bool want_sample = is_last_group && is_last_chunk;
+                    const int NS = want_sample ? 1 : 0;
+                    const uint32_t mslot = chunk_idx & 1u;
+
+                    meta_ev.wait(static_cast<int>(mslot));
+                    const size_t meta_bytes = StepMetadata::bytes(ct, static_cast<size_t>(NS), 1, block_table_len);
+                    StepMetadata hmeta(slots[mslot].metadata.ptr, ct, static_cast<size_t>(NS), 1);
+                    if (want_sample) {
+                        uint64_t step_seed = 0;
+                        if (sampling_params->temperature > 0.0f) {
+                            step_seed = sampling_params->seed ? sample_steps[seq_id]++ : unseeded_step++;
+                        }
+                        hmeta.sampling[0] = {
+                            sampling_params->seed ? sampling_params->seed : random_seed,
+                            step_seed,
+                            sampling_params->temperature,
+                            sampling_params->top_p,
+                            sampling_params->top_k,
+                            sampling_params->presence_penalty,
+                            sampling_params->frequency_penalty,
+                            sampling_params->repetition_penalty
+                        };
+                        hmeta.indices[0] = ct - 1u;
+                    }
+                    std::memcpy(hmeta.tokens, token_ids_ptr + off, static_cast<size_t>(ct) * sizeof(uint32_t));
+                    for (uint32_t i = 0; i < ct; ++i) {
+                        hmeta.positions[i] = start_pos + off + i;
+                    }
+                    std::memcpy(hmeta.slots, slot_mapping_ptr + off, static_cast<size_t>(ct) * sizeof(int32_t));
+                    hmeta.contexts[0] = chunk_ctx_len;
+                    hmeta.starts[0] = 0u;
+                    hmeta.starts[1] = ct;
+                    std::memcpy(hmeta.tables, block_table_ptr, block_table_len * sizeof(int32_t));
+
+                    check_cuda(cudaMemcpyAsync(d_meta_packed.ptr, slots[mslot].metadata.ptr, meta_bytes,
+                                               cudaMemcpyHostToDevice, stream),
+                               "upload grouped chunk metadata");
+                    check_cuda(cudaEventRecord(meta_ev.ev[mslot], stream), "record grouped meta h2d");
+                    meta_ev.pending[mslot] = true;
+
+                    if (chunk_idx == 0u || (chunk_idx == 1u && seq_reset != 0u)) {
+                        *qwen4->h_seq_resets[mslot].as<uint8_t>() = chunk_reset ? 1u : 0u;
+                        check_cuda(cudaMemcpyAsync(qwen4->d_seq_resets.ptr, qwen4->h_seq_resets[mslot].ptr,
+                                                   sizeof(uint8_t), cudaMemcpyHostToDevice, stream),
+                                   "upload grouped seq_reset");
+                    }
+
+                    StepMetadata dmeta(d_meta_packed.ptr, ct, static_cast<size_t>(NS), 1);
+
+                    if (is_first_group) {
+                        penalty_mark_prompt_kernel<<<(ct + 255u) / 256u, 256, 0, stream>>>(
+                            dmeta.tokens, 0u, ct,
+                            penalty_state.prompt_seen.as<uint32_t>() +
+                                static_cast<size_t>(slot_id) * penalty_state.mask_words,
+                            static_cast<int>(cfg.vocab_size), nullptr, nullptr);
+                        check_cuda(cudaGetLastError(), "penalty_mark_prompt_kernel(grouped)");
+#if CUDART_VERSION >= 12080
+                        if (qwen4_dflash2_rounds && qwen4_dflash2_rounds->wide_suffix &&
+                            qwen4_dflash2_rounds->d_history.ptr) {
+                            qwen4_ngram::record_step_history_kernel<<<(ct + 255u) / 256u, 256, 0, stream>>>(
+                                dmeta.tokens, dmeta.slots, static_cast<int>(ct),
+                                qwen4_dflash2_rounds->d_history.as<uint32_t>(), nullptr, nullptr);
+                            check_cuda(cudaGetLastError(), "qwen4_ngram::record_step_history_kernel(grouped dflash2)");
+                        }
+#endif
+                    }
+
+                    if (group_has_ple) {
+                        if (ple_used[mslot]) {
+                            check_cuda(cudaEventSynchronize(qwen4->ple_ready[mslot]), "wait grouped ple_ready");
+                        }
+                        auto& hist = qwen4->ple_hist_pool[static_cast<size_t>(slot_id)];
+                        if (chunk_reset) {
+                            hist.assign(static_cast<size_t>(qwen4->cfg.ngram_size - 1u),
+                                        static_cast<int64_t>(qwen4->cfg.ple_eos_token_id));
+                        }
+                        const size_t ple_bytes = static_cast<size_t>(ct) *
+                            static_cast<size_t>(qwen4->ngram.num_heads) *
+                            static_cast<size_t>(qwen4->ngram.row_words) * sizeof(uint16_t);
+                        qwen4->ngram.hash_and_gather_seq(
+                            token_ids_ptr + off,
+                            static_cast<int>(ct),
+                            hist,
+                            qwen4->h_ple_packed[mslot].as<uint16_t>());
+                        check_cuda(cudaMemcpyAsync(qwen4->d_ple_packed[mslot].ptr, qwen4->h_ple_packed[mslot].ptr,
+                                                   ple_bytes, cudaMemcpyHostToDevice, stream),
+                                   "upload grouped ple_packed");
+                        check_cuda(cudaEventRecord(qwen4->ple_ready[mslot], stream), "record grouped ple_ready");
+                        ple_used[mslot] = true;
+                    }
+
+                    if (is_first_group) {
+                        qwen4::expand_streams_kernel<<<ct, 256, 0, stream>>>(
+                            embed_tokens.as<__half>(), dmeta.tokens, nullptr,
+                            qwen4->streams_buf.as<float>(), static_cast<int>(HC), static_cast<int>(H));
+                        check_cuda(cudaGetLastError(), "expand_streams_kernel(grouped)");
+                        if (qwen4->qsa_pos_cache.ptr) {
+                            qwen4_kv::qsa_record_positions_kernel<<<(ct + 255u) / 256u, 256, 0, stream>>>(
+                                qwen4->qsa_pos_cache.as<qwen4_kv::QsaRopePos>(),
+                                dmeta.slots, dmeta.positions, nullptr,
+                                static_cast<int>(ct), static_cast<int>(qwen4->cfg.indexer_compress_ratio));
+                            check_cuda(cudaGetLastError(), "qsa_record_positions_kernel(grouped)");
+                        }
+                    } else {
+                        staging.upload_chunk(stream, off, ct, qwen4->streams_buf.as<float>());
+                    }
+
+                    const bool use_qsa_sparse =
+                        qwen4->qsa_active && (chunk_ctx_len > static_cast<uint32_t>(qwen4->qsa_sparse_threshold));
+                    bool pending_apply = false;
+                    size_t export_slot = 0;
+                    qwen4->launch_layer_range(
+                        *this, mslot, static_cast<int>(ct), 1, static_cast<int>(block_table_len),
+                        use_qsa_sparse, ct, false,
+                        grp.l_start, grp.l_end, pending_apply, export_slot,
+                        dmeta, qwen4->d_seq_slots.as<int32_t>(), qwen4->d_seq_resets.as<uint8_t>(),
+                        nullptr, nullptr,
+                        /*allow_async_prefetch=*/false,
+                        /*grouped_preclaimed=*/all_preclaimed,
+                        /*grouped_preclaim_chunk=*/!all_preclaimed);
+
+                    if (use_dflash_tail && (off + ct > dflash_tail_start)) {
+                        for (uint32_t l = grp.l_start; l < grp.l_end && l < 64u; ++l) {
+                            if (qwen4->dflash_tap_slot[l] >= 0) {
+                                copy_dflash_tap_overlap(off, ct, qwen4->dflash_tap_slot[l]);
+                            }
+                        }
+                    }
+
+                    if (!is_last_group) {
+                        staging.download_chunk(stream, off, ct, qwen4->streams_buf.as<float>(), chunk_idx);
+                    } else {
+                        if (use_dflash_tail && qwen4->dflash_final_tap_slot >= 0 && (off + ct > dflash_tail_start)) {
+                            qwen4->run_hc_mix(*this, qwen4->final_mixer, qwen4->streams_buf.as<float>(),
+                                              static_cast<int>(ct), qwen4->sublayer_in.as<__half>(), nullptr, false);
+                            qwen4->capture_dflash_tap(stream, static_cast<int>(ct),
+                                                      qwen4->dflash_final_tap_slot,
+                                                      qwen4->sublayer_in.as<__half>());
+                            copy_dflash_tap_overlap(off, ct, qwen4->dflash_final_tap_slot);
+                        }
+                        if (qwen4->capture_mtp_hidden) {
+                            const size_t n_elems = static_cast<size_t>(ct) * HC_H;
+                            qwen4::streams_f32_to_f16_kernel<<<(n_elems + 255u) / 256u, 256, 0, stream>>>(
+                                qwen4->streams_buf.as<float>(), qwen4->mtp_target_hidden.as<__half>(), n_elems);
+                            check_cuda(cudaGetLastError(), "streams_f32_to_f16_kernel(grouped mtp)");
+                            qwen4->mtp_target_hidden_rows = static_cast<int>(ct);
+                        }
+                        // Final collapse, LM head, and sampling MUST run before MTP auto_prime_after_step
+                        // because MTP sync reuses qwen4->streams_buf as scratch!
+                        if (want_sample) {
+                            const int V = static_cast<int>(cfg.vocab_size);
+                            const bool decode_math = (ct == 1u);
+                            qwen4->launch_final_collapse_and_lm_head(*this, dmeta, 1, decode_math, false, false);
+                            penalty_state.h_sample_slots[0].ensure(sizeof(int32_t));
+                            penalty_state.d_sample_slots[0].ensure(sizeof(int32_t));
+                            *penalty_state.h_sample_slots[0].as<int32_t>() = slot_id;
+                            check_cuda(cudaMemcpyAsync(penalty_state.d_sample_slots[0].ptr,
+                                                       penalty_state.h_sample_slots[0].ptr,
+                                                       sizeof(int32_t), cudaMemcpyHostToDevice, stream),
+                                       "upload grouped penalty sample slot");
+                            if (any_penalties) {
+                                apply_penalties_kernel<__half><<<dim3((V + 1023) / 1024, 1), 256, 0, stream>>>(
+                                    logits_buf.as<__half>(), dmeta.sampling,
+                                    penalty_state.gen_counts.as<uint32_t>(),
+                                    penalty_state.prompt_seen.as<uint32_t>(),
+                                    penalty_state.d_sample_slots[0].as<int32_t>(),
+                                    nullptr, nullptr, nullptr, nullptr,
+                                    1, V, V, penalty_state.mask_words,
+                                    false, 0, 1, 0);
+                                check_cuda(cudaGetLastError(), "apply_penalties_kernel(grouped)");
+                            }
+                            const SamplingWorkspaceView sws = ensure_sampling_workspace(1);
+                            check_cuda(launch_sample_logits<__half>(
+                                stream, logits_buf.as<__half>(), dmeta.sampling,
+                                out_tokens_dev.as<uint32_t>(), 1, V, &sws),
+                                "launch_sample_logits(grouped)");
+                            penalty_commit_samples_kernel<<<1, 256, 0, stream>>>(
+                                out_tokens_dev.as<uint32_t>(),
+                                penalty_state.d_sample_slots[0].as<int32_t>(),
+                                penalty_state.gen_counts.as<uint32_t>(),
+                                1, V);
+                            check_cuda(cudaGetLastError(), "penalty_commit_samples_kernel(grouped)");
+                            check_cuda(cudaMemcpyAsync(slots[0].tokens.ptr, out_tokens_dev.ptr,
+                                                       sizeof(uint32_t), cudaMemcpyDeviceToHost, stream),
+                                       "download grouped sampled token");
+                        }
+                        if (qwen4_mtp_rounds) {
+                            const uint32_t chunk_qs[2] = {0u, ct};
+                            const uint32_t chunk_ctx[1] = {chunk_ctx_len};
+                            qwen4_mtp_rounds->auto_prime_after_step(
+                                *this, *qwen4, *qwen4_mtp, mslot,
+                                static_cast<size_t>(ct), nullptr,
+                                chunk_qs, chunk_ctx, 1,
+                                block_table_len, chunk_ctx_len, ct,
+                                dmeta, nullptr, nullptr);
+                        }
+                    }
+                }
+
+                // Flush bounce buffers before the next group reads host_staging.
+                staging.flush_all();
+                if (group_has_ple) {
+                    if (ple_used[0]) check_cuda(cudaEventSynchronize(qwen4->ple_ready[0]), "flush grouped ple_ready[0]");
+                    if (ple_used[1]) check_cuda(cudaEventSynchronize(qwen4->ple_ready[1]), "flush grouped ple_ready[1]");
+                }
+            }
+
+            if (use_dflash_tail && qwen4_dflash2_rounds) {
+                if (qwen4_dflash2_rounds->progress.size() < static_cast<size_t>(qwen4->pool_capacity)) {
+                    qwen4_dflash2_rounds->progress.resize(static_cast<size_t>(qwen4->pool_capacity));
+                }
+                qwen4_dflash2->materialize_ctx_kv_run(
+                    lt_handle, stream,
+                    dflash_tail_aux.as<__nv_bfloat16>(),
+                    slot_id,
+                    static_cast<int>(start_pos + dflash_tail_start),
+                    static_cast<int>(dflash_keep_tail));
+                qwen4_dflash2_rounds->progress[static_cast<size_t>(slot_id)] = {end_ctx_len, 0, 0};
+                qwen4->dflash_aux_hidden_rows = static_cast<int>(dflash_keep_tail);
+            }
+
+            // Restore normal KV pool slices and synchronize stream before returning sampled token.
+            kv_session.restore_all();
+            meta_ev.wait(0);
+            meta_ev.wait(1);
+            *out_sampled_token = *slots[0].tokens.as<uint32_t>();
+            last_count = 0;
+            qwen4->set_committed_len(seq_id, end_ctx_len);
+            return 0;
+        } catch (...) {
+            if (q4_state_mutated && qwen4) {
+                qwen4->set_committed_len(seq_id, 0u);
+                if (slot_id >= 0) {
+                    if (qwen4_mtp) qwen4_mtp->invalidate_seq(slot_id);
+                    if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot_id);
+                    if (qwen4_dflash2_rounds) qwen4_dflash2_rounds->invalidate_seq(slot_id);
+                }
+            }
+            throw;
+        }
+    }
+
     // Save and restore use exactly the same device layout. The first QSA pool
     // after this boundary starts from scratch, so no raw key history is live.
     bool transfer_prefix_state(int slot, bool restore) {
@@ -5786,6 +6292,36 @@ int32_t perfuse_cuda_execute_step(
         sample_token_indices_ptr, sample_token_indices_len, sample_seq_ids_ptr, sample_seq_ids_len,
         sampling_ptr, sampling_len, nullptr, 0, &slot);
     return rc ? rc : perfuse_cuda_collect_step(handle, slot, out_tokens_ptr, out_tokens_len);
+}
+
+int32_t perfuse_cuda_try_grouped_prefill(
+    uint64_t handle,
+    uint64_t seq_id,
+    uint8_t seq_reset,
+    const uint32_t* token_ids_ptr,
+    size_t token_ids_len,
+    uint32_t start_pos,
+    const int32_t* slot_mapping_ptr,
+    size_t slot_mapping_len,
+    const int32_t* block_table_ptr,
+    size_t block_table_len,
+    uint32_t chunk_size,
+    const PerfuseCudaSamplingParams* sampling_params,
+    uint32_t* out_sampled_token
+) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        return reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle))->try_grouped_prefill(
+            seq_id, seq_reset,
+            token_ids_ptr, token_ids_len, start_pos,
+            slot_mapping_ptr, slot_mapping_len,
+            block_table_ptr, block_table_len,
+            chunk_size, sampling_params, out_sampled_token);
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
 }
 
 static void release_seq_impl(uint64_t handle, uint64_t seq_id, bool preserve_rng) {

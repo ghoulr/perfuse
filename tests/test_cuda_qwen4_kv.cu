@@ -16,6 +16,7 @@ Build and run from repository root:
 #include "sparse_index.cuh"
 #include "tiered_slot_cache.cuh"
 #include "tiered_prefetch.cuh"
+#include "grouped_prefill.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -5060,6 +5061,733 @@ void test_async_cross_layer_prefetch() {
 }
 
 // ============================================================================
+// Test 11: Phase 5 Model-Agnostic Adaptive Layer-Grouped Prefill
+// ============================================================================
+
+__global__ void t11_embed_streams_kernel(
+    const uint32_t* __restrict__ tokens,
+    float* __restrict__ streams,
+    int T,
+    int res_dim
+) {
+    const int t = blockIdx.x;
+    const int d = threadIdx.x;
+    if (t >= T || d >= res_dim) return;
+    const uint32_t tok = tokens[t];
+    const float phase = static_cast<float>((tok * 131u + static_cast<uint32_t>(d) * 17u) & 1023u) * 0.006135923f;
+    streams[static_cast<size_t>(t) * res_dim + d] = 0.5f * sinf(phase) + 0.25f * cosf(phase * 1.7f);
+}
+
+__global__ void t11_ple_inject_kernel(
+    const float* __restrict__ ple_delta,
+    float* __restrict__ streams,
+    int T,
+    int res_dim
+) {
+    const int t = blockIdx.x;
+    const int d = threadIdx.x;
+    if (t >= T || d >= res_dim) return;
+    streams[static_cast<size_t>(t) * res_dim + d] += ple_delta[static_cast<size_t>(t) * res_dim + d];
+}
+
+// Synthetic GDN recurrent layer: maintains per-channel exponential decay state across chunks.
+__global__ void t11_gdn_layer_kernel(
+    float* __restrict__ streams,
+    float* __restrict__ rec_state,
+    int T,
+    int res_dim,
+    int layer_idx,
+    int seq_reset
+) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= res_dim) return;
+    float st = (seq_reset != 0) ? 0.0f : rec_state[d];
+    const float decay = 0.85f + 0.01f * static_cast<float>((layer_idx + d) & 7);
+    const float gain = 0.12f * (1.0f + 0.05f * static_cast<float>((layer_idx * 3 + d) & 3));
+    for (int t = 0; t < T; ++t) {
+        const size_t idx = static_cast<size_t>(t) * res_dim + d;
+        const float x = streams[idx];
+        st = decay * st + (1.0f - decay) * tanhf(x);
+        streams[idx] = x + gain * st;
+    }
+    rec_state[d] = st;
+}
+
+// Synthetic linear projections for a QSA INT4 tiered KV attention layer.
+__global__ void t11_kv_proj_inputs_kernel(
+    const float* __restrict__ streams,
+    fp16* __restrict__ qg,
+    fp16* __restrict__ k_raw,
+    fp16* __restrict__ v_raw,
+    fp16* __restrict__ idx_qk,
+    fp16* __restrict__ idx_q,
+    int T,
+    int res_dim,
+    int NH,
+    int NKV,
+    int IDX_H,
+    int IDX_DK,
+    int layer_idx
+) {
+    const int t = blockIdx.x;
+    const int d = threadIdx.x; // 0..255 (HEAD_DIM)
+    if (t >= T || d >= HEAD_DIM) return;
+    const float* x = streams + static_cast<size_t>(t) * res_dim;
+    const int base_idx = (d + layer_idx * 19) % res_dim;
+    const int alt_idx = (d * 3 + layer_idx * 7 + 11) % res_dim;
+    const float xv0 = x[base_idx];
+    const float xv1 = x[alt_idx];
+
+    for (int h = 0; h < NH; ++h) {
+        const float s_q = 0.6f * xv0 + 0.3f * xv1 * (1.0f + 0.05f * static_cast<float>(h));
+        const size_t qg_base = (static_cast<size_t>(t) * NH + h) * (2 * HEAD_DIM);
+        qg[qg_base + d] = __float2half_rn(s_q);
+        qg[qg_base + HEAD_DIM + d] = __float2half_rn(1.0f);
+    }
+    for (int kh = 0; kh < NKV; ++kh) {
+        const size_t kv_off = (static_cast<size_t>(t) * NKV + kh) * HEAD_DIM + d;
+        k_raw[kv_off] = __float2half_rn(0.55f * xv0 - 0.35f * xv1);
+        v_raw[kv_off] = __float2half_rn(0.45f * xv1 + 0.25f * xv0);
+    }
+    if (d < IDX_DK) {
+        for (int ih = 0; ih < IDX_H; ++ih) {
+            const float iq = 0.7f * xv0 + 0.2f * static_cast<float>(ih + 1) * xv1;
+            const fp16 iqh = __float2half_rn(iq);
+            idx_qk[(static_cast<size_t>(t) * (IDX_H + 1) + ih) * IDX_DK + d] = iqh;
+            idx_q[(static_cast<size_t>(t) * IDX_H + ih) * IDX_DK + d] = iqh;
+        }
+        idx_qk[(static_cast<size_t>(t) * (IDX_H + 1) + IDX_H) * IDX_DK + d] =
+            __float2half_rn(0.65f * xv0 + 0.25f * xv1);
+    }
+}
+
+__global__ void t11_attn_residual_kernel(
+    const fp16* __restrict__ attn_out,
+    float* __restrict__ streams,
+    int T,
+    int res_dim,
+    int NH
+) {
+    const int t = blockIdx.x;
+    const int d = threadIdx.x;
+    if (t >= T || d >= res_dim) return;
+    float sum = 0.0f;
+    for (int h = 0; h < NH; ++h) {
+        sum += __half2float(attn_out[(static_cast<size_t>(t) * NH + h) * HEAD_DIM + (d % HEAD_DIM)]);
+    }
+    streams[static_cast<size_t>(t) * res_dim + d] += (0.20f / static_cast<float>(NH)) * sum;
+}
+
+__global__ void t11_final_logits_kernel(
+    const float* __restrict__ last_stream,
+    float* __restrict__ logits,
+    int res_dim,
+    int V
+) {
+    const int v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= V) return;
+    float acc = 0.0f;
+    for (int d = 0; d < res_dim; ++d) {
+        const float w = 0.05f * sinf(static_cast<float>((v * 29 + d * 13) & 255) * 0.02454369f);
+        acc = fmaf(last_stream[d], w, acc);
+    }
+    logits[v] = acc;
+}
+
+void test_adaptive_grouped_prefill() {
+    // ------------------------------------------------------------------------
+    // Part A: GroupedPrefillPlanner::plan Topology, K-Partitioning & RAM Budget
+    // ------------------------------------------------------------------------
+    {
+        // 40-layer 3:1 hybrid (10 KV layers at 3,7,...,39), HC*H*4 = 32768 B/tok.
+        uint64_t mask_3to1 = 0ULL;
+        for (int l = 0; l < 40; ++l) {
+            if ((l % 4) == 3) mask_3to1 |= (1ULL << l);
+        }
+        const auto topo_hybrid = sparse_index::LayerTopologyDesc::from_mask(mask_3to1, 40, 32768u);
+        require(topo_hybrid.num_kv_layers == 10, "t11 hybrid topology kv count");
+
+        constexpr int SINGLE_SLOTS = 16384; // 64K hot tokens at slot_tokens=4
+        constexpr int SLOT_TOKENS = 4;
+        constexpr uint64_t GIB = 1024ULL * 1024ULL * 1024ULL;
+
+        // 1. Ineligible cases: non-tiered, non-QSA, fits in single-layer hot cache, or < 2 chunks.
+        require(!grouped_prefill::GroupedPrefillPlanner::plan(
+                    topo_hybrid, false, true, 0u, 262144u, 512u, SINGLE_SLOTS, SLOT_TOKENS, 64ULL * GIB).eligible,
+                "t11 non-tiered must be ineligible");
+        require(!grouped_prefill::GroupedPrefillPlanner::plan(
+                    topo_hybrid, true, false, 0u, 262144u, 512u, SINGLE_SLOTS, SLOT_TOKENS, 64ULL * GIB).eligible,
+                "t11 non-QSA must be ineligible");
+        require(!grouped_prefill::GroupedPrefillPlanner::plan(
+                    topo_hybrid, true, true, 0u, 65536u, 512u, SINGLE_SLOTS, SLOT_TOKENS, 64ULL * GIB).eligible,
+                "t11 prompt fitting single-layer GPU hot must be ineligible");
+        require(!grouped_prefill::GroupedPrefillPlanner::plan(
+                    topo_hybrid, true, true, 65536u, 512u, 512u, SINGLE_SLOTS, SLOT_TOKENS, 64ULL * GIB).eligible,
+                "t11 single chunk (< 2*chunk_size) must be ineligible");
+
+        // 2. 256K tokens (need_slots = 65536, total_gpu_slots = 163840) -> K = 2, 5 groups, FP32 on 64 GiB RAM.
+        const auto p_256k = grouped_prefill::GroupedPrefillPlanner::plan(
+            topo_hybrid, true, true, 0u, 262144u, 512u, SINGLE_SLOTS, SLOT_TOKENS, 64ULL * GIB);
+        require(p_256k.eligible, "t11 256K must be eligible");
+        require(p_256k.max_kv_per_group == 2, "t11 256K K must be 2");
+        require(p_256k.groups.size() == 5u, "t11 256K must partition into 5 groups");
+        require(p_256k.staging_mode == grouped_prefill::ResidualStagingMode::Fp32, "t11 256K 64GiB selects FP32");
+        for (size_t g = 0; g < p_256k.groups.size(); ++g) {
+            require(p_256k.groups[g].l_start == g * 8u && p_256k.groups[g].l_end == (g + 1u) * 8u,
+                    "t11 256K group layer range mismatch");
+            require(p_256k.groups[g].kv_count == 2 && p_256k.groups[g].group_gpu_slots == 81920,
+                    "t11 256K group kv slice mismatch");
+        }
+
+        // 3. 512K tokens (need_slots = 131072) -> K = 1, 10 groups; check FP32 / FP16 / tight-RAM decline.
+        //    FP32 = 16 GiB, FP16 = 8 GiB.
+        const auto p_512k_fp32 = grouped_prefill::GroupedPrefillPlanner::plan(
+            topo_hybrid, true, true, 0u, 524288u, 512u, SINGLE_SLOTS, SLOT_TOKENS, 34ULL * GIB);
+        require(p_512k_fp32.eligible && p_512k_fp32.max_kv_per_group == 1 &&
+                p_512k_fp32.groups.size() == 10u &&
+                p_512k_fp32.staging_mode == grouped_prefill::ResidualStagingMode::Fp32,
+                "t11 512K 34GiB must pick K=1 FP32");
+
+        const auto p_512k_fp16 = grouped_prefill::GroupedPrefillPlanner::plan(
+            topo_hybrid, true, true, 0u, 524288u, 512u, SINGLE_SLOTS, SLOT_TOKENS, 20ULL * GIB);
+        require(p_512k_fp16.eligible &&
+                p_512k_fp16.staging_mode == grouped_prefill::ResidualStagingMode::Fp16 &&
+                p_512k_fp16.staging_bytes == 8ULL * GIB,
+                "t11 512K 20GiB must pick FP16");
+
+        const auto p_512k_oom = grouped_prefill::GroupedPrefillPlanner::plan(
+            topo_hybrid, true, true, 0u, 524288u, 512u, SINGLE_SLOTS, SLOT_TOKENS, 10ULL * GIB);
+        require(!p_512k_oom.eligible, "t11 512K 10GiB tight RAM must decline (eligible == false)");
+
+        // 4. Trailing non-KV layers attach to the last group (10 layers, KV at 3 and 7, non-KV at 8,9).
+        const auto topo_trail = sparse_index::LayerTopologyDesc::from_mask((1ULL << 3) | (1ULL << 7), 10, 32768u);
+        const auto p_trail = grouped_prefill::GroupedPrefillPlanner::plan(
+            topo_trail, true, true, 0u, 100000u, 512u, SINGLE_SLOTS, SLOT_TOKENS, 64ULL * GIB);
+        require(p_trail.eligible && p_trail.groups.size() == 2u, "t11 trailing non-KV groups");
+        require(p_trail.groups[0].l_start == 0u && p_trail.groups[0].l_end == 4u &&
+                p_trail.groups[1].l_start == 4u && p_trail.groups[1].l_end == 10u,
+                "t11 trailing non-KV layers must attach to last group");
+
+        // 5. Uniform all-KV topology (8 layers, all KV), K = 3 -> groups [0,3), [3,6), [6,8).
+        const auto topo_uni = sparse_index::LayerTopologyDesc::from_mask(0xFFULL, 8, 16384u);
+        const auto p_uni = grouped_prefill::GroupedPrefillPlanner::plan(
+            topo_uni, true, true, 0u, 2048u, 256u, 200, 4, 64ULL * GIB);
+        // total_gpu_slots = 1600, need_slots = 512 -> K = 1600 / 512 = 3.
+        require(p_uni.eligible && p_uni.max_kv_per_group == 3 && p_uni.groups.size() == 3u,
+                "t11 uniform topology K=3");
+        require(p_uni.groups[0].l_start == 0u && p_uni.groups[0].l_end == 3u && p_uni.groups[0].kv_count == 3 &&
+                p_uni.groups[1].l_start == 3u && p_uni.groups[1].l_end == 6u && p_uni.groups[1].kv_count == 3 &&
+                p_uni.groups[2].l_start == 6u && p_uni.groups[2].l_end == 8u && p_uni.groups[2].kv_count == 2,
+                "t11 uniform topology group boundaries mismatch");
+    }
+
+    // ------------------------------------------------------------------------
+    // Part B: Multi-Layer Hybrid (GDN + QSA INT4 Tiered KV + PLE) Forward Parity
+    // ------------------------------------------------------------------------
+    cudaStream_t stream = nullptr;
+    check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "t11 stream");
+
+    constexpr int NUM_LAYERS = 12;        // 3:1 hybrid: KV at layers 3, 7, 11; GDN at 0..2, 4..6, 8..10
+    constexpr int NUM_KV_LAYERS = 3;
+    constexpr int NUM_GDN_LAYERS = 9;
+    constexpr int PLE_LAYER_IDX = 2;
+    constexpr int NGRAM_SIZE = 3;
+    constexpr int RES_DIM = 256;          // HC=4 * H=64
+    constexpr int VOCAB_SIZE = 64;
+    constexpr int NH = 8, NKV = 1, CR = 4, TOPK = 32;
+    constexpr int IDX_H = 4, IDX_DK = 128;
+    constexpr int QSA_THRESH = CR * TOPK + CR - 1; // 131
+    constexpr uint32_t BLOCK_SIZE = 16u;
+    constexpr uint32_t SLOT_TOKENS = 4u;
+    constexpr uint32_t VIRT_BLOCKS = 32u;          // 512 virtual tokens
+    constexpr uint32_t GPU_BLOCKS_PER_LAYER = 8u;  // 128 hot tokens / 32 sub-slots per layer -> 96 total sub-slots!
+    constexpr uint32_t MAX_SEQ = VIRT_BLOCKS * BLOCK_SIZE;
+    constexpr int MAX_POOLS = static_cast<int>(MAX_SEQ / CR);
+    constexpr int QSA_HIST_LEN = 32;
+
+    uint64_t kv_mask = 0ULL;
+    for (int l = 0; l < NUM_LAYERS; ++l) {
+        if ((l % 4) == 3) kv_mask |= (1ULL << l);
+    }
+    const auto topo = sparse_index::LayerTopologyDesc::from_mask(kv_mask, NUM_LAYERS, RES_DIM * sizeof(float));
+
+    std::vector<fp16> cos_h, sin_h;
+    build_rope_tables(MAX_SEQ, 64, 10000000.0f, cos_h, sin_h);
+    std::vector<fp16> norm_zero_d256(HEAD_DIM, __float2half(0.0f));
+    std::vector<fp16> norm_zero_d128(IDX_DK, __float2half(0.0f));
+    DevBuf d_cos, d_sin, d_norm256, d_norm128;
+    d_cos.upload(cos_h, stream);
+    d_sin.upload(sin_h, stream);
+    d_norm256.upload(norm_zero_d256, stream);
+    d_norm128.upload(norm_zero_d128, stream);
+
+    // Non-trivial physical block permutation so block_table translation is genuinely tested.
+    std::vector<int32_t> h_bt(VIRT_BLOCKS);
+    for (uint32_t b = 0; b < VIRT_BLOCKS; ++b) {
+        h_bt[b] = static_cast<int32_t>((b * 13u + 5u) & (VIRT_BLOCKS - 1u));
+    }
+    DevBuf d_bt;
+    d_bt.upload(h_bt, stream);
+
+    struct SyntheticHybridModel {
+        const sparse_index::LayerTopologyDesc* topo_ptr = nullptr;
+        const DevBuf* cos_ptr = nullptr;
+        const DevBuf* sin_ptr = nullptr;
+        const DevBuf* norm256_ptr = nullptr;
+        const DevBuf* norm128_ptr = nullptr;
+        const DevBuf* bt_ptr = nullptr;
+
+        tiered_cache::TieredKvGpuPool kv_pool;
+        std::vector<tiered_cache::TieredKvLayer> kv_layers;
+        tiered_cache::TieredPromoteScratch promote_scratch;
+        std::vector<sparse_index::SparseIndexStore> qsa_pooled_k;
+        DevBuf qsa_raw_k_hist[NUM_KV_LAYERS];
+        DevBuf gdn_states[NUM_GDN_LAYERS];
+        std::vector<uint32_t> ple_hist;
+
+        DevBuf d_streams, d_ple_delta, d_qg, d_kr, d_vr, d_qbuf, d_gate, d_attn_out;
+        DevBuf d_idx_qk, d_idx_q, d_scores, d_sb, d_sc, d_logits;
+        DevBuf d_tokens, d_pos, d_slots, d_qs, d_ctx, d_seq_slots;
+
+        void init(
+            cudaStream_t s,
+            int max_chunk,
+            const sparse_index::LayerTopologyDesc& topo_ref,
+            const DevBuf& cos_ref,
+            const DevBuf& sin_ref,
+            const DevBuf& norm256_ref,
+            const DevBuf& norm128_ref,
+            const DevBuf& bt_ref
+        ) {
+            topo_ptr = &topo_ref;
+            cos_ptr = &cos_ref;
+            sin_ptr = &sin_ref;
+            norm256_ptr = &norm256_ref;
+            norm128_ptr = &norm128_ref;
+            bt_ptr = &bt_ref;
+
+            kv_pool.init(NUM_KV_LAYERS, GPU_BLOCKS_PER_LAYER, NKV, BLOCK_SIZE, SLOT_TOKENS);
+            kv_layers.resize(NUM_KV_LAYERS);
+            qsa_pooled_k.resize(NUM_KV_LAYERS);
+            for (int k = 0; k < NUM_KV_LAYERS; ++k) {
+                kv_layers[k].init_with_gpu_slices(
+                    VIRT_BLOCKS, GPU_BLOCKS_PER_LAYER, NKV, BLOCK_SIZE, s,
+                    kv_pool.slice_k(k), kv_pool.slice_v(k), SLOT_TOKENS);
+                qsa_pooled_k[k].alloc(MAX_POOLS, IDX_DK);
+                qsa_raw_k_hist[k].alloc(static_cast<size_t>(QSA_HIST_LEN) * IDX_DK * sizeof(fp16));
+                check_cuda(cudaMemsetAsync(qsa_raw_k_hist[k].ptr, 0, qsa_raw_k_hist[k].bytes, s), "t11 zero raw_k");
+            }
+            promote_scratch.ensure(tiered_cache::PROMOTE_MAX_COLD_QUEUE);
+            for (int g = 0; g < NUM_GDN_LAYERS; ++g) {
+                gdn_states[g].alloc(RES_DIM * sizeof(float));
+                check_cuda(cudaMemsetAsync(gdn_states[g].ptr, 0, RES_DIM * sizeof(float), s), "t11 zero gdn");
+            }
+            ple_hist.assign(NGRAM_SIZE - 1, 999u);
+
+            d_streams.alloc(static_cast<size_t>(max_chunk) * RES_DIM * sizeof(float));
+            d_ple_delta.alloc(static_cast<size_t>(max_chunk) * RES_DIM * sizeof(float));
+            d_qg.alloc(static_cast<size_t>(max_chunk) * NH * 2 * HEAD_DIM * sizeof(fp16));
+            d_kr.alloc(static_cast<size_t>(max_chunk) * NKV * HEAD_DIM * sizeof(fp16));
+            d_vr.alloc(static_cast<size_t>(max_chunk) * NKV * HEAD_DIM * sizeof(fp16));
+            d_qbuf.alloc(static_cast<size_t>(max_chunk) * NH * HEAD_DIM * sizeof(fp16));
+            d_gate.alloc(static_cast<size_t>(max_chunk) * NH * HEAD_DIM * sizeof(fp16));
+            d_attn_out.alloc(static_cast<size_t>(max_chunk) * NH * HEAD_DIM * sizeof(fp16));
+            d_idx_qk.alloc(static_cast<size_t>(max_chunk) * (IDX_H + 1) * IDX_DK * sizeof(fp16));
+            d_idx_q.alloc(static_cast<size_t>(max_chunk) * IDX_H * IDX_DK * sizeof(fp16));
+            d_scores.alloc(static_cast<size_t>(max_chunk) * MAX_POOLS * sizeof(uint32_t));
+            d_sb.alloc(static_cast<size_t>(max_chunk) * TOPK * sizeof(int32_t));
+            d_sc.alloc(static_cast<size_t>(max_chunk) * sizeof(int32_t));
+            d_logits.alloc(VOCAB_SIZE * sizeof(float));
+            d_tokens.alloc(static_cast<size_t>(max_chunk) * sizeof(uint32_t));
+            d_pos.alloc(static_cast<size_t>(max_chunk) * sizeof(uint32_t));
+            d_slots.alloc(static_cast<size_t>(max_chunk) * sizeof(int32_t));
+            d_qs.alloc(2 * sizeof(uint32_t));
+            d_ctx.alloc(sizeof(uint32_t));
+            d_seq_slots.upload(std::vector<int32_t>{0}, s);
+        }
+
+        void compute_ple_chunk(
+            cudaStream_t s,
+            const uint32_t* chunk_tokens,
+            int ct,
+            bool chunk_reset
+        ) {
+            if (chunk_reset) ple_hist.assign(NGRAM_SIZE - 1, 999u);
+            std::vector<float> delta(static_cast<size_t>(ct) * RES_DIM, 0.0f);
+            for (int t = 0; t < ct; ++t) {
+                uint32_t h = 2166136261u;
+                for (uint32_t p : ple_hist) h = (h ^ p) * 16777619u;
+                h = (h ^ chunk_tokens[t]) * 16777619u;
+                for (int d = 0; d < RES_DIM; ++d) {
+                    const uint32_t mix = (h ^ (static_cast<uint32_t>(d) * 2654435761u)) & 1023u;
+                    delta[static_cast<size_t>(t) * RES_DIM + d] =
+                        0.08f * (static_cast<float>(mix) / 512.0f - 1.0f);
+                }
+                for (size_t j = 0; j + 1 < ple_hist.size(); ++j) ple_hist[j] = ple_hist[j + 1];
+                ple_hist.back() = chunk_tokens[t];
+            }
+            d_ple_delta.upload(delta, s);
+        }
+
+        void run_layer_range(
+            cudaStream_t s,
+            const DevBuf& d_cos_ref,
+            const DevBuf& d_sin_ref,
+            const DevBuf& d_n256,
+            const DevBuf& d_n128,
+            const DevBuf& d_bt_ref,
+            uint32_t l_start,
+            uint32_t l_end,
+            int ct,
+            uint32_t chunk_ctx_len,
+            bool chunk_reset,
+            bool grouped_preclaimed,
+            bool grouped_preclaim_chunk
+        ) {
+            const auto& topo_ref = *topo_ptr;
+            const bool use_qsa_sparse = (chunk_ctx_len > static_cast<uint32_t>(QSA_THRESH));
+            int gdn_counter = 0;
+            for (uint32_t l = 0; l < l_start; ++l) {
+                if (!topo_ref.needs_kv[l]) ++gdn_counter;
+            }
+            for (uint32_t l = l_start; l < l_end; ++l) {
+                if (static_cast<int>(l) == PLE_LAYER_IDX) {
+                    t11_ple_inject_kernel<<<ct, RES_DIM, 0, s>>>(
+                        d_ple_delta.as<float>(), d_streams.as<float>(), ct, RES_DIM);
+                    check_cuda(cudaGetLastError(), "t11_ple_inject_kernel");
+                }
+                if (!topo_ref.needs_kv[l]) {
+                    const int g_idx = gdn_counter++;
+                    t11_gdn_layer_kernel<<<(RES_DIM + 127) / 128, 128, 0, s>>>(
+                        d_streams.as<float>(), gdn_states[g_idx].as<float>(),
+                        ct, RES_DIM, static_cast<int>(l), chunk_reset ? 1 : 0);
+                    check_cuda(cudaGetLastError(), "t11_gdn_layer_kernel");
+                } else {
+                    const int k = topo_ref.kv_layer_of[l];
+                    const auto tv = kv_layers[k].view();
+                    t11_kv_proj_inputs_kernel<<<ct, HEAD_DIM, 0, s>>>(
+                        d_streams.as<float>(),
+                        d_qg.as<fp16>(), d_kr.as<fp16>(), d_vr.as<fp16>(),
+                        d_idx_qk.as<fp16>(), d_idx_q.as<fp16>(),
+                        ct, RES_DIM, NH, NKV, IDX_H, IDX_DK, static_cast<int>(l));
+                    check_cuda(cudaGetLastError(), "t11_kv_proj_inputs_kernel");
+
+                    if (grouped_preclaim_chunk) {
+                        grouped_prefill::launch_claim_chunk_slots(
+                            s, tv, d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(),
+                            d_bt_ref.as<int32_t>(), static_cast<int>(VIRT_BLOCKS));
+                    }
+
+                    qwen4_kv::qk_norm_rope_cache_int4_kernel<true, 4><<<dim3(ct, NH + NKV), HEAD_DIM, 0, s>>>(
+                        d_qg.as<fp16>(), d_kr.as<fp16>(), d_vr.as<fp16>(),
+                        d_qbuf.as<fp16>(), d_gate.as<fp16>(),
+                        d_n256.as<fp16>(), d_n256.as<fp16>(),
+                        d_cos_ref.as<fp16>(), d_sin_ref.as<fp16>(),
+                        d_pos.as<uint32_t>(), d_slots.as<int32_t>(),
+                        tv.gpu_k, tv.gpu_v, NH, NKV, 64, BLOCK_SIZE, 1e-6f, nullptr, 0, 0,
+                        tv.host_k, tv.host_v, tv.virt_to_gpu, SLOT_TOKENS);
+                    check_cuda(cudaGetLastError(), "t11 qk_norm_rope_cache_int4_kernel");
+
+                    const int max_new_pools = ct / CR + 1;
+                    qwen4_kv::qsa_pool_update_kernel<<<dim3(max_new_pools, 1), IDX_DK, 0, s>>>(
+                        d_idx_qk.as<fp16>(), qsa_raw_k_hist[k].as<fp16>(),
+                        qsa_pooled_k[k].data, qsa_pooled_k[k].scales, nullptr,
+                        d_n128.as<fp16>(), d_cos_ref.as<fp16>(), d_sin_ref.as<fp16>(),
+                        d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt_ref.as<int32_t>(),
+                        d_seq_slots.as<int32_t>(), static_cast<int>(VIRT_BLOCKS), BLOCK_SIZE, CR,
+                        IDX_H, IDX_DK, 64, QSA_HIST_LEN, 1e-6f, 0, 0);
+                    check_cuda(cudaGetLastError(), "t11 qsa_pool_update_kernel");
+
+                    if (use_qsa_sparse) {
+                        sparse_index::QsaIndexedSelector::select(
+                            s, d_idx_q.as<fp16>(), qsa_pooled_k[k].view(),
+                            d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt_ref.as<int32_t>(),
+                            d_scores.as<uint32_t>(), d_sb.as<int32_t>(), d_sc.as<int32_t>(),
+                            ct, 1, static_cast<int>(VIRT_BLOCKS), MAX_POOLS,
+                            BLOCK_SIZE, CR, IDX_H, IDX_DK, TOPK, ct, true);
+                    }
+
+                    if (!grouped_preclaimed) {
+                        tiered_cache::launch_promote_kv(
+                            s, tv, promote_scratch,
+                            d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt_ref.as<int32_t>(),
+                            use_qsa_sparse ? d_sb.as<int32_t>() : nullptr,
+                            use_qsa_sparse ? d_sc.as<int32_t>() : nullptr,
+                            ct, 1, static_cast<int>(VIRT_BLOCKS),
+                            NKV, BLOCK_SIZE, CR, TOPK, use_qsa_sparse);
+                    }
+
+                    if (use_qsa_sparse) {
+                        qwen4_kv::paged_attention_d256_gqa8_int4_kernel<true, false, true, 4>
+                            <<<dim3(ct, NH / 8, 1), 256, 0, s>>>(
+                                d_qbuf.as<fp16>(), tv.gpu_k, tv.gpu_v,
+                                d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt_ref.as<int32_t>(),
+                                d_sb.as<int32_t>(), d_sc.as<int32_t>(),
+                                d_attn_out.as<fp16>(), nullptr,
+                                1, NH, NKV, BLOCK_SIZE, VIRT_BLOCKS, CR, TOPK,
+                                tv.host_k, tv.host_v, tv.virt_to_gpu, SLOT_TOKENS);
+                    } else {
+                        qwen4_kv::paged_attention_d256_gqa8_int4_kernel<false, false, true, 4>
+                            <<<dim3(ct, NH / 8, 1), 256, 0, s>>>(
+                                d_qbuf.as<fp16>(), tv.gpu_k, tv.gpu_v,
+                                d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt_ref.as<int32_t>(),
+                                nullptr, nullptr,
+                                d_attn_out.as<fp16>(), nullptr,
+                                1, NH, NKV, BLOCK_SIZE, VIRT_BLOCKS, CR, TOPK,
+                                tv.host_k, tv.host_v, tv.virt_to_gpu, SLOT_TOKENS);
+                    }
+                    check_cuda(cudaGetLastError(), "t11 paged_attention");
+
+                    t11_attn_residual_kernel<<<ct, RES_DIM, 0, s>>>(
+                        d_attn_out.as<fp16>(), d_streams.as<float>(), ct, RES_DIM, NH);
+                    check_cuda(cudaGetLastError(), "t11_attn_residual_kernel");
+                }
+            }
+        }
+
+        void upload_chunk_meta(
+            cudaStream_t s,
+            const std::vector<uint32_t>& all_tokens,
+            const std::vector<int32_t>& bt_host,
+            uint32_t start_pos,
+            uint32_t ct
+        ) {
+            std::vector<uint32_t> pos(ct);
+            std::vector<int32_t> sl(ct);
+            for (uint32_t i = 0; i < ct; ++i) {
+                const uint32_t p = start_pos + i;
+                pos[i] = p;
+                sl[i] = bt_host[p / BLOCK_SIZE] * static_cast<int32_t>(BLOCK_SIZE) +
+                        static_cast<int32_t>(p % BLOCK_SIZE);
+            }
+            d_tokens.upload(std::vector<uint32_t>(all_tokens.begin() + start_pos,
+                                                  all_tokens.begin() + start_pos + ct), s);
+            d_pos.upload(pos, s);
+            d_slots.upload(sl, s);
+            d_qs.upload(std::vector<uint32_t>{0u, ct}, s);
+            d_ctx.upload(std::vector<uint32_t>{start_pos + ct}, s);
+        }
+
+        std::vector<float> compute_logits(cudaStream_t s, int ct) {
+            t11_final_logits_kernel<<<(VOCAB_SIZE + 63) / 64, 64, 0, s>>>(
+                d_streams.as<float>() + static_cast<size_t>(ct - 1) * RES_DIM,
+                d_logits.as<float>(), RES_DIM, VOCAB_SIZE);
+            check_cuda(cudaGetLastError(), "t11_final_logits_kernel");
+            return d_logits.download<float>(VOCAB_SIZE, s);
+        }
+
+        std::vector<float> run_standard_span(
+            cudaStream_t s,
+            const std::vector<uint32_t>& all_tokens,
+            const std::vector<int32_t>& bt_host,
+            uint32_t start_ctx,
+            uint32_t total_tokens,
+            uint32_t chunk_size
+        ) {
+            std::vector<float> last_logits;
+            for (uint32_t off = 0; off < total_tokens; off += chunk_size) {
+                const uint32_t ct = std::min<uint32_t>(chunk_size, total_tokens - off);
+                const uint32_t pos0 = start_ctx + off;
+                const bool chunk_reset = (pos0 == 0u);
+                upload_chunk_meta(s, all_tokens, bt_host, pos0, ct);
+                compute_ple_chunk(s, all_tokens.data() + pos0, static_cast<int>(ct), chunk_reset);
+                t11_embed_streams_kernel<<<ct, RES_DIM, 0, s>>>(
+                    d_tokens.as<uint32_t>(), d_streams.as<float>(), static_cast<int>(ct), RES_DIM);
+                check_cuda(cudaGetLastError(), "t11_embed_streams_kernel(std)");
+                run_layer_range(s, *cos_ptr, *sin_ptr, *norm256_ptr, *norm128_ptr, *bt_ptr,
+                                0u, NUM_LAYERS, static_cast<int>(ct), pos0 + ct,
+                                chunk_reset, false, false);
+                if (off + ct == total_tokens) {
+                    last_logits = compute_logits(s, static_cast<int>(ct));
+                }
+            }
+            check_cuda(cudaStreamSynchronize(s), "t11 sync std");
+            return last_logits;
+        }
+
+        std::vector<float> run_grouped_span(
+            cudaStream_t s,
+            const std::vector<uint32_t>& all_tokens,
+            const std::vector<int32_t>& bt_host,
+            uint32_t start_ctx,
+            uint32_t total_tokens,
+            uint32_t chunk_size,
+            grouped_prefill::ResidualStagingMode force_mode
+        ) {
+            const uint64_t avail_ram = (force_mode == grouped_prefill::ResidualStagingMode::Fp32)
+                ? (64ULL * 1024ULL * 1024ULL * 1024ULL)
+                : ((static_cast<uint64_t>(total_tokens) * RES_DIM * sizeof(float) * 100ULL) / 60ULL);
+            const auto plan = grouped_prefill::GroupedPrefillPlanner::plan(
+                *topo_ptr, true, true, start_ctx, total_tokens, chunk_size,
+                kv_pool.single_layer_gpu_slots, static_cast<int>(SLOT_TOKENS), avail_ram);
+            require(plan.eligible && plan.staging_mode == force_mode,
+                    "t11 synthetic grouped plan must match requested staging mode");
+
+            grouped_prefill::HostResidualStaging staging;
+            require(staging.try_init(total_tokens, RES_DIM, chunk_size, plan.staging_mode),
+                    "t11 HostResidualStaging::try_init");
+
+            grouped_prefill::GroupedKvSession kv_session;
+            kv_session.init(kv_layers, kv_pool, s);
+
+            std::vector<float> last_logits;
+            for (size_t g = 0; g < plan.groups.size(); ++g) {
+                const auto& grp = plan.groups[g];
+                const bool is_first = (g == 0);
+                const bool is_last = (g + 1 == plan.groups.size());
+                kv_session.bind_group(grp);
+                const bool all_preclaimed = (plan.need_slots <= grp.group_gpu_slots);
+                if (all_preclaimed) {
+                    for (int j = 0; j < grp.kv_count; ++j) {
+                        grouped_prefill::launch_preclaim_all_and_copy_prefix(
+                            s, kv_layers[grp.kv_start + j].view(),
+                            bt_ptr->as<int32_t>(), static_cast<int>(VIRT_BLOCKS),
+                            plan.need_slots, start_ctx);
+                    }
+                }
+                const bool has_ple_in_grp =
+                    (static_cast<uint32_t>(PLE_LAYER_IDX) >= grp.l_start) &&
+                    (static_cast<uint32_t>(PLE_LAYER_IDX) < grp.l_end);
+
+                for (uint32_t c_idx = 0, off = 0; off < total_tokens; ++c_idx, off += chunk_size) {
+                    const uint32_t ct = std::min<uint32_t>(chunk_size, total_tokens - off);
+                    const uint32_t pos0 = start_ctx + off;
+                    const bool chunk_reset = (pos0 == 0u);
+                    upload_chunk_meta(s, all_tokens, bt_host, pos0, ct);
+                    if (has_ple_in_grp) {
+                        compute_ple_chunk(s, all_tokens.data() + pos0, static_cast<int>(ct), chunk_reset);
+                    }
+                    if (is_first) {
+                        t11_embed_streams_kernel<<<ct, RES_DIM, 0, s>>>(
+                            d_tokens.as<uint32_t>(), d_streams.as<float>(), static_cast<int>(ct), RES_DIM);
+                        check_cuda(cudaGetLastError(), "t11_embed_streams_kernel(grp)");
+                    } else {
+                        staging.upload_chunk(s, off, ct, d_streams.as<float>());
+                    }
+
+                    run_layer_range(s, *cos_ptr, *sin_ptr, *norm256_ptr, *norm128_ptr, *bt_ptr,
+                                    grp.l_start, grp.l_end, static_cast<int>(ct), pos0 + ct,
+                                    chunk_reset, all_preclaimed, !all_preclaimed);
+
+                    if (!is_last) {
+                        staging.download_chunk(s, off, ct, d_streams.as<float>(), c_idx);
+                    } else if (off + ct == total_tokens) {
+                        last_logits = compute_logits(s, static_cast<int>(ct));
+                    }
+                }
+                staging.flush_all();
+            }
+
+            kv_session.restore_all();
+            // Verify normal GPU pool slices were restored to exact initial addresses.
+            for (int k = 0; k < NUM_KV_LAYERS; ++k) {
+                require(kv_layers[k].gpu_k == kv_pool.slice_k(k) &&
+                        kv_layers[k].gpu_v == kv_pool.slice_v(k) &&
+                        kv_layers[k].num_gpu_slots == kv_pool.single_layer_gpu_slots,
+                        "t11 normal GPU slice not restored after grouped prefill");
+            }
+            return last_logits;
+        }
+    };
+
+    std::vector<uint32_t> tokens(MAX_SEQ);
+    for (uint32_t i = 0; i < MAX_SEQ; ++i) {
+        tokens[i] = (i * 37u + 11u) % 500u;
+    }
+
+    auto verify_case = [&](const char* label, uint32_t start_ctx, uint32_t total_tokens,
+                           uint32_t chunk_size, grouped_prefill::ResidualStagingMode mode,
+                           float logit_tol, bool check_bit_exact_kv) {
+        SyntheticHybridModel ref_m, grp_m;
+        ref_m.init(stream, static_cast<int>(chunk_size), topo, d_cos, d_sin, d_norm256, d_norm128, d_bt);
+        grp_m.init(stream, static_cast<int>(chunk_size), topo, d_cos, d_sin, d_norm256, d_norm128, d_bt);
+
+        // If suffix continuation (start_ctx > 0), warm both models identically through [0..start_ctx).
+        if (start_ctx > 0u) {
+            (void)ref_m.run_standard_span(stream, tokens, h_bt, 0u, start_ctx, chunk_size);
+            (void)grp_m.run_standard_span(stream, tokens, h_bt, 0u, start_ctx, chunk_size);
+        }
+
+        const auto ref_logits = ref_m.run_standard_span(stream, tokens, h_bt, start_ctx, total_tokens, chunk_size);
+        const auto grp_logits = grp_m.run_grouped_span(stream, tokens, h_bt, start_ctx, total_tokens, chunk_size, mode);
+
+        float max_logit_err = 0.0f;
+        for (int v = 0; v < VOCAB_SIZE; ++v) {
+            require(std::isfinite(grp_logits[v]), std::string(label) + " non-finite grouped logit");
+            max_logit_err = std::max(max_logit_err, std::fabs(ref_logits[v] - grp_logits[v]));
+        }
+        require(max_logit_err < logit_tol,
+                std::string(label) + " logit max_err=" + std::to_string(max_logit_err) +
+                " >= tol=" + std::to_string(logit_tol));
+
+        // Verify GDN recurrent states and PLE history match across all layers.
+        const float gdn_tol = (mode == grouped_prefill::ResidualStagingMode::Fp32) ? 1e-4f : 5e-3f;
+        for (int g = 0; g < NUM_GDN_LAYERS; ++g) {
+            auto r_st = ref_m.gdn_states[g].download<float>(RES_DIM, stream);
+            auto g_st = grp_m.gdn_states[g].download<float>(RES_DIM, stream);
+            float max_gdn_err = 0.0f;
+            for (int d = 0; d < RES_DIM; ++d) {
+                max_gdn_err = std::max(max_gdn_err, std::fabs(r_st[d] - g_st[d]));
+            }
+            require(max_gdn_err < gdn_tol,
+                    std::string(label) + " GDN layer " + std::to_string(g) +
+                    " max_err=" + std::to_string(max_gdn_err));
+        }
+        require(ref_m.ple_hist == grp_m.ple_hist, std::string(label) + " PLE sliding history mismatch");
+
+        // Verify authoritative Host Mapped KV backing contents across all KV layers.
+        if (check_bit_exact_kv) {
+            const uint32_t end_ctx = start_ctx + total_tokens;
+            for (int k = 0; k < NUM_KV_LAYERS; ++k) {
+                const auto* rk = static_cast<const QuantTileD256*>(ref_m.kv_layers[k].host_k_ptr);
+                const auto* gk = static_cast<const QuantTileD256*>(grp_m.kv_layers[k].host_k_ptr);
+                const auto* rv = static_cast<const QuantTileD256*>(ref_m.kv_layers[k].host_v_ptr);
+                const auto* gv = static_cast<const QuantTileD256*>(grp_m.kv_layers[k].host_v_ptr);
+                for (uint32_t pos = 0; pos < end_ctx; ++pos) {
+                    const int pb = h_bt[pos / BLOCK_SIZE];
+                    const int bo = static_cast<int>(pos % BLOCK_SIZE);
+                    const int vs = pb * static_cast<int>(BLOCK_SIZE / SLOT_TOKENS) + (bo / static_cast<int>(SLOT_TOKENS));
+                    const int in_sub = bo % static_cast<int>(SLOT_TOKENS);
+                    const size_t tidx = qwen4_kv::tiered_tile_index(vs, 0, in_sub, NKV, SLOT_TOKENS);
+                    require(std::memcmp(&rk[tidx], &gk[tidx], sizeof(QuantTileD256)) == 0,
+                            std::string(label) + " host_k mismatch at layer " + std::to_string(k) +
+                            " pos " + std::to_string(pos));
+                    require(std::memcmp(&rv[tidx], &gv[tidx], sizeof(QuantTileD256)) == 0,
+                            std::string(label) + " host_v mismatch at layer " + std::to_string(k) +
+                            " pos " + std::to_string(pos));
+                }
+            }
+        }
+
+        // Verify clean post-prefill normal single-token decode across 4 steps!
+        const uint32_t dec_start = start_ctx + total_tokens;
+        for (uint32_t step = 0; step < 4u; ++step) {
+            const auto r_dec = ref_m.run_standard_span(stream, tokens, h_bt, dec_start + step, 1u, 1u);
+            const auto g_dec = grp_m.run_standard_span(stream, tokens, h_bt, dec_start + step, 1u, 1u);
+            float max_dec_err = 0.0f;
+            for (int v = 0; v < VOCAB_SIZE; ++v) {
+                max_dec_err = std::max(max_dec_err, std::fabs(r_dec[v] - g_dec[v]));
+            }
+            require(max_dec_err < logit_tol,
+                    std::string(label) + " post-prefill decode step " + std::to_string(step) +
+                    " max_err=" + std::to_string(max_dec_err));
+        }
+
+        std::printf("[PASS] Test 11 (%s): max_logit_err=%.6g (tol=%.4g), post-prefill normal decode clean\n",
+                    label, max_logit_err, logit_tol);
+    };
+
+    verify_case("cold-256-FP32",     0u,  256u, 64u, grouped_prefill::ResidualStagingMode::Fp32, 1e-3f, true);
+    verify_case("cold-256-FP16",     0u,  256u, 64u, grouped_prefill::ResidualStagingMode::Fp16, 5e-3f, false);
+    verify_case("suffix-64+192-FP32", 64u, 192u, 64u, grouped_prefill::ResidualStagingMode::Fp32, 1e-3f, true);
+    verify_case("suffix-64+192-FP16", 64u, 192u, 64u, grouped_prefill::ResidualStagingMode::Fp16, 5e-3f, false);
+    verify_case("overflow-448-FP32",  0u,  448u, 64u, grouped_prefill::ResidualStagingMode::Fp32, 1e-3f, true);
+
+    cudaStreamDestroy(stream);
+    std::printf("[PASS] Test 11: Model-Agnostic Adaptive Layer-Grouped Prefill (Planner, FP32/FP16, Suffix, Overflow & Post-Decode)\n");
+}
+
+// ============================================================================
 // Standalone --bench Microbenchmark: 1M-Pool 8-bit QSA Scoring + Tiered Promote
 // ============================================================================
 void bench_1m_sparse_index_and_promote() {
@@ -5241,6 +5969,7 @@ int main(int argc, char** argv) {
         test_sparse_index_int8_parity_and_accuracy();
         test_fusion_point1_and_point2();
         test_async_cross_layer_prefetch();
+        test_adaptive_grouped_prefill();
         test_tc_prefill_suite<true>();
         test_tc_prefill_suite<false>();
         test_c_api_validation();
