@@ -1294,6 +1294,10 @@ struct RoundsEngine {
             throw std::runtime_error("submit_speculative_round requires non-empty seqs");
         }
 
+        // Pre-reserve rollback slot list before any GPU mutation so catch handlers never allocate.
+        mutated_seq_slots.clear();
+        mutated_seq_slots.reserve(num_seqs);
+
         // Fast-path routing: B == 1 AUTO round hits the pure CUDA Graph path (greedy & stochastic).
         if (num_seqs == 1 && seqs_ptr[0].proposer_kind == PERFUSE_CUDA_SPEC_PROPOSER_AUTO) {
             const auto& s0 = seqs_ptr[0];
@@ -1426,17 +1430,9 @@ struct RoundsEngine {
             if (K > max_q_len) max_q_len = K;
         }
 
-        // Pre-allocate pending metadata before mutating GPU state so an allocation failure cannot wedge pending.
-        std::vector<PendingSeqMeta> next_pending(B);
-
-        // Validation complete; GPU mutation begins.
-        mutated_gpu = true;
-        mutated_seq_slots.clear();
-        mutated_seq_slots.reserve(B);
-        for (const auto& info : infos) mutated_seq_slots.push_back(info.seq_slot);
-
-        // Stable-sort MTP sequences by descending draft width so step k always reads prefix [0..B_k)
-        // and uniform-width batches preserve identity order [0..B-1] (sharing dv.tables directly).
+        // Reuse pending_batch capacity before any GPU mutation; pending is guaranteed false here.
+        pending_batch.clear();
+        pending_batch.reserve(B);
         std::stable_sort(mtp_order.begin(), mtp_order.end(), [&](int a, int b) {
             return infos[a].drafts > infos[b].drafts;
         });
@@ -1444,6 +1440,10 @@ struct RoundsEngine {
         for (size_t i = 0; i < mtp_order.size(); ++i) {
             seq_mtp_rank[mtp_order[i]] = static_cast<int32_t>(i);
         }
+
+        // Validation complete; GPU mutation begins.
+        mutated_gpu = true;
+        for (const auto& info : infos) mutated_seq_slots.push_back(info.seq_slot);
         bool mtp_identity_order = (mtp_order.size() == B);
         if (mtp_identity_order) {
             for (size_t i = 0; i < B; ++i) {
@@ -2015,15 +2015,15 @@ struct RoundsEngine {
         }
         check_cuda(cudaEventRecord(ev_copied, st.copy_stream), "record batch round copied");
 
+        pending_batch.resize(B);
         for (size_t s = 0; s < B; ++s) {
-            next_pending[s] = {
+            pending_batch[s] = {
                 infos[s].seq_id, infos[s].seq_slot, infos[s].anchor,
                 infos[s].kv_position, infos[s].drafts, infos[s].query_start,
                 infos[s].stochastic && infos[s].raw_sampling.seed != 0,
                 infos[s].rng_step_base
             };
         }
-        pending_batch = std::move(next_pending);
         active_slot_id = next_slot_id;
         next_slot_id ^= 1U;
         pending_total_rows = total_rows;
@@ -2070,24 +2070,33 @@ struct RoundsEngine {
             throw std::runtime_error("collect_speculative_round out_suffix_ready null or too small");
         }
 
-        const auto metas = std::move(pending_batch);
+        // Clear pending_batch on exit without releasing its heap capacity so steady-state rounds do not allocate.
+        struct ClearGuard {
+            std::vector<PendingSeqMeta>& vec;
+            ~ClearGuard() { vec.clear(); }
+        } clear_pending{pending_batch};
+        const auto& metas = pending_batch;
         pending = false;
         pending_general = false;
 
-        if (cudaEventSynchronize(ev_copied) != cudaSuccess) {
+        auto invalidate_all = [&]() {
             for (const auto& m : metas) {
                 mtp.invalidate_seq(m.seq_slot);
                 invalidate_seq(m.seq_slot);
+                if (q4.find_seq_slot(m.seq_id) == m.seq_slot) {
+                    q4.set_committed_len(m.seq_id, 0u);
+                }
             }
+        };
+
+        if (cudaEventSynchronize(ev_copied) != cudaSuccess) {
+            invalidate_all();
             mtp.poisoned = true;
             throw std::runtime_error("collect speculative round CUDA sync failed");
         }
 
         if (q4.has_ple && batch_ws.ple_work.failed) {
-            for (const auto& m : metas) {
-                mtp.invalidate_seq(m.seq_slot);
-                invalidate_seq(m.seq_slot);
-            }
+            invalidate_all();
             throw std::runtime_error("PLE n-gram host gather failed during speculative round");
         }
 
@@ -2099,30 +2108,31 @@ struct RoundsEngine {
             const auto& m = metas[s];
             const uint32_t A = h_cnts[s];
             if (A == 0 || A > m.drafts + 1) {
-                for (const auto& x : metas) {
-                    mtp.invalidate_seq(x.seq_slot);
-                    invalidate_seq(x.seq_slot);
-                }
+                invalidate_all();
                 throw std::runtime_error("speculative round returned invalid accept count");
             }
             const uint32_t* seq_toks = h_toks + m.query_start;
             uint32_t period = h_pers ? h_pers[s] : 0;
 
             if (q4.find_seq_slot(m.seq_id) == m.seq_slot) {
-                if (q4.has_ple) {
-                    auto& hist = q4.ple_hist_pool[m.seq_slot];
-                    const size_t ctx = hist.size();
-                    if (ctx > 0) {
-                        for (uint32_t step = 0; step < A; ++step) {
-                            const int64_t tok = (step == 0) ? static_cast<int64_t>(m.anchor)
-                                                            : static_cast<int64_t>(seq_toks[step - 1]);
-                            for (size_t i = 0; i + 1 < ctx; ++i) hist[i] = hist[i + 1];
-                            hist[ctx - 1] = tok;
+                const bool matches_progress = static_cast<size_t>(m.seq_slot) < progress.size() &&
+                                              progress[m.seq_slot].length == m.kv_position;
+                if (matches_progress) {
+                    if (q4.has_ple) {
+                        auto& hist = q4.ple_hist_pool[m.seq_slot];
+                        const size_t ctx = hist.size();
+                        if (ctx > 0) {
+                            for (uint32_t step = 0; step < A; ++step) {
+                                const int64_t tok = (step == 0) ? static_cast<int64_t>(m.anchor)
+                                                                : static_cast<int64_t>(seq_toks[step - 1]);
+                                for (size_t i = 0; i + 1 < ctx; ++i) hist[i] = hist[i + 1];
+                                hist[ctx - 1] = tok;
+                            }
                         }
                     }
-                }
-                if (static_cast<size_t>(m.seq_slot) < progress.size()) {
-                    progress[m.seq_slot] = {m.kv_position + A, seq_toks[A - 1], period};
+                    const uint32_t next_len = m.kv_position + A;
+                    progress[m.seq_slot] = {next_len, seq_toks[A - 1], period};
+                    q4.set_committed_len(m.seq_id, next_len);
                 }
                 if (m.seeded_stochastic) {
                     st.sample_steps[m.seq_id] = m.rng_step_base + A;
@@ -2177,24 +2187,28 @@ struct RoundsEngine {
 
         // Release ticket slot before waiting so any CUDA error cannot wedge the engine.
         pending = false;
-        if (cudaEventSynchronize(ev_copied) != cudaSuccess) {
+        auto invalidate_one = [&]() {
             mtp.invalidate_seq(seq_slot);
             invalidate_seq(seq_slot);
+            if (q4.find_seq_slot(seq_id) == seq_slot) {
+                q4.set_committed_len(seq_id, 0u);
+            }
+        };
+        if (cudaEventSynchronize(ev_copied) != cudaSuccess) {
+            invalidate_one();
             mtp.poisoned = true;
             throw std::runtime_error("collect mtp round CUDA sync failed");
         }
 
         if (q4.has_ple && ple_work.failed) {
-            mtp.invalidate_seq(seq_slot);
-            invalidate_seq(seq_slot);
+            invalidate_one();
             throw std::runtime_error("PLE n-gram host gather failed during MTP round");
         }
 
         const uint32_t* res = h_result.as<uint32_t>();
         const uint32_t A = res[0];
         if (A == 0 || A > max_out) {
-            mtp.invalidate_seq(seq_slot);
-            invalidate_seq(seq_slot);
+            invalidate_one();
             throw std::runtime_error("MTP round returned invalid accept count");
         }
         const uint32_t* out_toks = res + 1;
@@ -2202,21 +2216,25 @@ struct RoundsEngine {
 
         // Commit host n-gram history in-place (no heap allocation) and update committed length.
         if (q4.find_seq_slot(seq_id) == seq_slot) {
-            if (q4.has_ple) {
-                auto& hist = q4.ple_hist_pool[seq_slot];
-                const size_t ctx = hist.size();
-                if (ctx > 0) {
-                    for (uint32_t step = 0; step < A; ++step) {
-                        const int64_t tok = (step == 0) ? static_cast<int64_t>(anchor)
-                                                        : static_cast<int64_t>(out_toks[step - 1]);
-                        for (size_t i = 0; i + 1 < ctx; ++i) hist[i] = hist[i + 1];
-                        hist[ctx - 1] = tok;
+            const bool matches_progress = static_cast<size_t>(seq_slot) < progress.size() &&
+                                          progress[seq_slot].length == start_pos;
+            if (matches_progress) {
+                if (q4.has_ple) {
+                    auto& hist = q4.ple_hist_pool[seq_slot];
+                    const size_t ctx = hist.size();
+                    if (ctx > 0) {
+                        for (uint32_t step = 0; step < A; ++step) {
+                            const int64_t tok = (step == 0) ? static_cast<int64_t>(anchor)
+                                                            : static_cast<int64_t>(out_toks[step - 1]);
+                            for (size_t i = 0; i + 1 < ctx; ++i) hist[i] = hist[i + 1];
+                            hist[ctx - 1] = tok;
+                        }
                     }
                 }
-            }
-            if (static_cast<size_t>(seq_slot) < progress.size()) {
                 if (wide_suffix) period = res[max_out + 1];
-                progress[seq_slot] = {start_pos + A, out_toks[A - 1], period};
+                const uint32_t next_len = start_pos + A;
+                progress[seq_slot] = {next_len, out_toks[A - 1], period};
+                q4.set_committed_len(seq_id, next_len);
             }
             if (seeded_stochastic) {
                 st.sample_steps[seq_id] = rng_step_base + A;

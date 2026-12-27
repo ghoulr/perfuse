@@ -39,6 +39,12 @@ Build & run:
 
 namespace {
 
+__global__ void busy_wait_cycles_kernel(uint64_t cycles, uint64_t* sink) {
+    const uint64_t start = clock64();
+    while (clock64() - start < cycles) {}
+    if (threadIdx.x == 0 && blockIdx.x == 0) *sink = clock64();
+}
+
 void check_cuda(cudaError_t err, const char* what) {
     if (err != cudaSuccess) {
         throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(err));
@@ -231,18 +237,10 @@ void test_checkpoint_pool_roundtrip() {
             if (i + 13 < ckpt_bytes) ref[i + 13] = static_cast<uint8_t>(seed_byte ^ 0x5Au);
         }
         state_io::CheckpointEntry e;
-        e.id = pool.next_id++;
         e.prefix_len = prefix_len;
-        e.layout_hash = lay.layout_hash;
-        e.generation = pool.next_generation++;
-        e.ensure_sync_objects();
-        e.gpu_buf = pool.acquire_gpu_buffer();
-        check_cuda(cudaMemcpyAsync(e.gpu_buf, ref.data(), ckpt_bytes, cudaMemcpyHostToDevice, stream), "upload ckpt");
-        state_io::CheckpointPool::enqueue_checksum(e.gpu_buf, ckpt_bytes, e.d_checksum, e.h_checksum, stream);
-        check_cuda(cudaEventRecord(e.save_done, stream), "record save_done");
-        uint64_t id = e.id;
-        pool.entries.emplace(id, std::move(e));
-        return id;
+        return pool.save_gpu_entry(stream, std::move(e), [&](state_io::CheckpointEntry& dst) {
+            check_cuda(cudaMemcpyAsync(dst.gpu_buf, ref.data(), ckpt_bytes, cudaMemcpyHostToDevice, stream), "upload ckpt");
+        });
     };
 
     std::vector<uint8_t> ref1, ref2, ref3;
@@ -295,6 +293,102 @@ void test_checkpoint_pool_roundtrip() {
 
     std::printf("[PASS] Multi-checkpoint L1<->L2 pool (%.2f MiB, H2D+verify=%.2f ms, %.2f GB/s, corruption rejected, trim=%zu MiB)\n",
                 static_cast<double>(ckpt_bytes) / (1024.0 * 1024.0), ms, gbps, trimmed / (1024 * 1024));
+}
+
+void test_checkpoint_cross_stream_zero_and_rollback() {
+    state_io::CheckpointLayout lay{};
+    lay.num_gdn_layers = 1;
+    lay.gdn_rec_bytes = 256 * 1024; // 256 KiB
+    lay.finalize();
+
+    state_io::CheckpointPool pool;
+    pool.init(lay);
+    pool.configure_limits(1, 1);
+
+    cudaStream_t nb_stream = nullptr;
+    check_cuda(cudaStreamCreateWithFlags(&nb_stream, cudaStreamNonBlocking), "create nb_stream");
+    uint64_t* d_sink = nullptr;
+    check_cuda(cudaMalloc(&d_sink, sizeof(uint64_t)), "alloc d_sink");
+    uint8_t* h_pattern = nullptr;
+    check_cuda(cudaMallocHost(&h_pattern, lay.total_bytes), "alloc h_pattern");
+    std::memset(h_pattern, 0x5A, lay.total_bytes);
+
+    // 1. B14 save path: block default stream (stream 0), allocate & populate fresh GPU buffer on nb_stream.
+    busy_wait_cycles_kernel<<<1, 1, 0, nullptr>>>(80000000ULL, d_sink);
+    state_io::CheckpointEntry proto;
+    proto.prefix_len = 64;
+    const uint64_t id1 = pool.save_gpu_entry(nb_stream, std::move(proto), [&](state_io::CheckpointEntry& dst) {
+        check_cuda(cudaMemcpyAsync(dst.gpu_buf, h_pattern, lay.total_bytes, cudaMemcpyHostToDevice, nb_stream),
+                   "upload pattern on nb_stream");
+    });
+    require(pool.sync_checkpoint(id1) == state_io::CKPT_STATUS_READY_GPU, "save_gpu_entry ready on nb_stream");
+    check_cuda(cudaDeviceSynchronize(), "drain default stream after B14 save");
+
+    std::vector<uint8_t> got(lay.total_bytes, 0);
+    check_cuda(cudaMemcpy(got.data(), pool.entries.at(id1).gpu_buf, lay.total_bytes, cudaMemcpyDeviceToHost),
+               "read back B14 saved buffer");
+    require(std::memcmp(got.data(), h_pattern, lay.total_bytes) == 0,
+            "B14: default-stream zero must not clobber non-blocking stream save");
+
+    // 2. B14 load_async path: offload to host, drop cached GPU buffers, block default stream, then reload.
+    require(pool.offload_async(id1), "offload B14 ckpt");
+    require(pool.sync_checkpoint(id1) == state_io::CKPT_STATUS_READY_HOST, "B14 ckpt on host");
+    require(pool.trim_gpu_pool(0) == lay.total_bytes, "trim B14 free gpu buffer");
+    busy_wait_cycles_kernel<<<1, 1, 0, nullptr>>>(80000000ULL, d_sink);
+    pool.load_async(id1);
+    require(pool.sync_checkpoint(id1) == state_io::CKPT_STATUS_READY_GPU, "B14 load_async checksum verified");
+    check_cuda(cudaDeviceSynchronize(), "drain default stream after B14 load");
+    std::fill(got.begin(), got.end(), 0);
+    check_cuda(cudaMemcpy(got.data(), pool.entries.at(id1).gpu_buf, lay.total_bytes, cudaMemcpyDeviceToHost),
+               "read back B14 reloaded buffer");
+    require(std::memcmp(got.data(), h_pattern, lay.total_bytes) == 0,
+            "B14: default-stream zero must not clobber non-blocking io_stream reload");
+    pool.free_checkpoint(id1);
+    require(pool.gpu_used == 0u && pool.host_used == 0u && pool.entries.empty(), "B14 cleanup");
+
+    // 3. save_gpu_entry rollback: populate failure must restore gpu_used, erase entry, and recycle gpu_buf.
+    void* borrowed_ptr = nullptr;
+    bool threw = false;
+    try {
+        state_io::CheckpointEntry fail_proto;
+        fail_proto.prefix_len = 32;
+        (void)pool.save_gpu_entry(nb_stream, std::move(fail_proto), [&](state_io::CheckpointEntry& dst) {
+            borrowed_ptr = dst.gpu_buf;
+            check_cuda(cudaMemcpyAsync(dst.gpu_buf, h_pattern, lay.total_bytes, cudaMemcpyHostToDevice, nb_stream),
+                       "partial async copy before failure");
+            throw std::runtime_error("injected populate failure");
+        });
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    require(threw, "save_gpu_entry must propagate populate failure");
+    require(pool.gpu_used == 0u && pool.entries.empty(), "rollback must restore gpu_used and erase entry");
+    require(pool.free_gpu_buffers.size() == 1u && pool.free_gpu_buffers.back() == borrowed_ptr,
+            "rollback must return borrowed gpu_buf to free pool for reuse");
+
+    // 4. Subsequent save must succeed by reusing the recycled buffer, and poll vs sync must match #87.
+    busy_wait_cycles_kernel<<<1, 1, 0, nb_stream>>>(80000000ULL, d_sink);
+    void* reused_ptr = nullptr;
+    state_io::CheckpointEntry ok_proto;
+    ok_proto.prefix_len = 96;
+    const uint64_t id2 = pool.save_gpu_entry(nb_stream, std::move(ok_proto), [&](state_io::CheckpointEntry& dst) {
+        reused_ptr = dst.gpu_buf;
+        check_cuda(cudaMemcpyAsync(dst.gpu_buf, h_pattern, lay.total_bytes, cudaMemcpyHostToDevice, nb_stream),
+                   "upload on reused buffer");
+    });
+    require(reused_ptr == borrowed_ptr, "subsequent save must reuse rolled-back gpu_buf");
+    require(pool.gpu_used == 1u, "gpu_used == 1 after retry");
+    const int32_t polled = pool.poll_checkpoint(id2);
+    require(polled == state_io::CKPT_STATUS_PENDING || polled == state_io::CKPT_STATUS_READY_GPU,
+            "poll_checkpoint must return PENDING or READY_GPU");
+    require(pool.sync_checkpoint(id2) == state_io::CKPT_STATUS_READY_GPU, "sync_checkpoint must reach READY_GPU");
+    pool.free_checkpoint(id2);
+    require(pool.gpu_used == 0u && pool.entries.empty(), "final pool cleanup");
+
+    cudaFreeHost(h_pattern);
+    cudaFree(d_sink);
+    check_cuda(cudaStreamDestroy(nb_stream), "destroy nb_stream");
+    std::printf("[PASS] Checkpoint B14 cross-stream zero ordering, save rollback/reuse & poll/sync\n");
 }
 
 // ============================================================================
@@ -1125,6 +1219,7 @@ int main(int argc, char** argv) {
         run_strata_kv_roundtrip(true, false, true);
         run_strata_kv_roundtrip(true, true, true);
         test_checkpoint_pool_roundtrip();
+        test_checkpoint_cross_stream_zero_and_rollback();
         test_unaligned_cow_generation_and_overflow();
 
         // Real 3.0 bpw RTX 4090 verification (when --model is supplied)

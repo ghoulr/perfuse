@@ -2016,6 +2016,7 @@ struct PenaltyStatePool {
     void ensure_capacity(int needed, cudaStream_t stream) {
         if (vocab_size <= 0 || needed <= capacity) return;
         const int new_cap = next_capacity(capacity, needed);
+        standalone_free_slots.reserve(static_cast<size_t>(new_cap));
         const size_t gc_slot = static_cast<size_t>(vocab_size) * sizeof(uint32_t);
         const size_t ps_slot = static_cast<size_t>(mask_words) * sizeof(uint32_t);
 
@@ -2090,8 +2091,8 @@ struct PenaltyStatePool {
             ensure_capacity(capacity + 1, stream);
         }
         int slot = standalone_free_slots.back();
-        standalone_free_slots.pop_back();
         standalone_seq_map.emplace(seq_id, slot);
+        standalone_free_slots.pop_back();
         // Always zero newly assigned slots so reused dense slots cannot inherit stale state.
         reset_slot_gpu(slot, stream);
         return slot;
@@ -2179,10 +2180,7 @@ struct Qwen3CudaState {
     size_t tiered_gpu_kv_total_bytes = 0;
     state_io::StrataKvPool kv_pool;
     state_io::CheckpointPool ckpt_pool;
-    std::unordered_map<uint64_t, uint32_t> qwen4_committed_len;
-    uint64_t last_mtp_round_seq_id = 0;
-    bool has_pending_mtp_round_seq = false;
-    std::vector<uint64_t> pending_spec_round_seqs;
+    std::vector<int> spec_mutated_seq_slots;
 
     // Persistent activation & metadata scratchpads.
     DeviceBuf hidden_buf;
@@ -3913,7 +3911,7 @@ struct Qwen3CudaState {
                 draft->owners[i] = {sample_seq_ids_ptr[i], context_lens_ptr[i], positions_ptr[sample_token_indices_ptr[i]]};
             }
         }
-        bool q4_rounds_mutated = false;
+        bool q4_state_mutated = false;
         const uint32_t bslot = next_slot & 1u;
         const uint32_t* step_prev_tokens = slots[next_slot ^ 1].snapshot.as<uint32_t>();
         auto prepare_step_penalties = [&]() {
@@ -3975,7 +3973,7 @@ struct Qwen3CudaState {
         try {
         if (qwen4) {
             StepSlot& prev_slot = slots[next_slot ^ 1];
-            if (qwen4_mtp_rounds || qwen4_dflash2_rounds) q4_rounds_mutated = true;
+            q4_state_mutated = true;
             qwen4->prepare_step_host(next_slot, token_ids_ptr, prev_sample_slots_ptr, prev_sample_slots_len,
                                      prev_slot.tokens.as<uint32_t>(), prev_slot.copied,
                                      T, query_starts_ptr, context_lens_ptr,
@@ -4107,12 +4105,16 @@ struct Qwen3CudaState {
         }
         check_cuda(cudaEventRecord(slot.copied, copy_stream), "record copy");
         } catch (...) {
-            if (q4_rounds_mutated && qwen4) {
+            if (q4_state_mutated && qwen4) {
                 for (size_t s = 0; s < num_seqs; ++s) {
-                    int slot_id = qwen4->find_seq_slot(seq_ids_ptr[s]);
-                    if (qwen4_mtp) qwen4_mtp->invalidate_seq(slot_id);
-                    if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot_id);
-                    if (qwen4_dflash2_rounds) qwen4_dflash2_rounds->invalidate_seq(slot_id);
+                    const uint64_t sid = seq_ids_ptr[s];
+                    qwen4->set_committed_len(sid, 0u);
+                    if (qwen4_mtp || qwen4_mtp_rounds || qwen4_dflash2_rounds) {
+                        int slot_id = qwen4->find_seq_slot(sid);
+                        if (qwen4_mtp) qwen4_mtp->invalidate_seq(slot_id);
+                        if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot_id);
+                        if (qwen4_dflash2_rounds) qwen4_dflash2_rounds->invalidate_seq(slot_id);
+                    }
                 }
             }
             throw;
@@ -4122,13 +4124,13 @@ struct Qwen3CudaState {
             if (use_exl3) eagle->prefill<__half>(*this, real, T, media.grid, NS);
             else eagle->prefill<__nv_bfloat16>(*this, real, T, media.grid, NS);
         }
-        slot.pending = true;
-        slot.count = last_count = NS;
         if (qwen4) {
             for (size_t s = 0; s < num_seqs; ++s) {
-                qwen4_committed_len[seq_ids_ptr[s]] = context_lens_ptr[s];
+                qwen4->set_committed_len(seq_ids_ptr[s], context_lens_ptr[s]);
             }
         }
+        slot.pending = true;
+        slot.count = last_count = NS;
         uint32_t submitted = next_slot;
         next_slot ^= 1;
         return submitted;
@@ -4326,7 +4328,7 @@ struct Qwen3CudaState {
                 }
                 qwen4_dflash2_rounds->progress[slot] = {prefix_len, 0u, 0u};
             }
-            qwen4_committed_len[seq_id] = prefix_len;
+            rec.committed_len = prefix_len;
         } catch (...) {
             if (stream) cudaStreamSynchronize(stream);
             if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot);
@@ -4644,11 +4646,10 @@ struct Qwen3CudaState {
         }
         const bool seq_vision = qwen4->seq_has_vision(seq_id);
         // Validate prefix_len against authoritative committed sequence length.
-        auto committed_it = qwen4_committed_len.find(seq_id);
-        if (committed_it == qwen4_committed_len.end() || committed_it->second != prefix_len) {
+        if (qwen4->committed_len(seq_id) != prefix_len) {
             throw std::runtime_error("checkpoint_save prefix_len does not match committed sequence length");
         }
-        if (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized && !seq_vision) {
+        if (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized) {
             if (static_cast<size_t>(slot) >= qwen4_mtp_rounds->progress.size() ||
                 qwen4_mtp_rounds->progress[slot].length != prefix_len) {
                 throw std::runtime_error("checkpoint_save prefix_len does not match MTP committed length");
@@ -4692,10 +4693,7 @@ struct Qwen3CudaState {
         }
 
         state_io::CheckpointEntry entry;
-        entry.id = ckpt_pool.next_id++;
         entry.prefix_len = prefix_len;
-        entry.layout_hash = ckpt_pool.layout.layout_hash;
-        entry.generation = ckpt_pool.next_generation++;
         entry.has_vision = seq_vision;
         entry.ple_hist = std::move(ple_hist);
         if (qwen4_mtp && qwen4_mtp->initialized &&
@@ -4727,21 +4725,9 @@ struct Qwen3CudaState {
             }
         }
 
-        entry.ensure_sync_objects();
-        entry.gpu_buf = ckpt_pool.acquire_gpu_buffer();
-        try {
-            transfer_checkpoint_payload(slot, entry.gpu_buf, false);
-            state_io::CheckpointPool::enqueue_checksum(
-                entry.gpu_buf, ckpt_pool.layout.total_bytes,
-                entry.d_checksum, entry.h_checksum, stream);
-            check_cuda(cudaEventRecord(entry.save_done, stream), "record checkpoint save_done");
-        } catch (...) {
-            ckpt_pool.release_gpu_buffer(entry.gpu_buf);
-            throw;
-        }
-        const uint64_t id = entry.id;
-        ckpt_pool.entries.emplace(id, std::move(entry));
-        return id;
+        return ckpt_pool.save_gpu_entry(stream, std::move(entry), [&](state_io::CheckpointEntry& e) {
+            transfer_checkpoint_payload(slot, e.gpu_buf, false);
+        });
     }
 
     void checkpoint_restore(
@@ -4853,7 +4839,7 @@ struct Qwen3CudaState {
 #endif
                 };
             }
-            qwen4_committed_len[seq_id] = prefix_len;
+            rec.committed_len = prefix_len;
         } catch (...) {
             if (stream) cudaStreamSynchronize(stream);
             if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot);
@@ -4861,6 +4847,30 @@ struct Qwen3CudaState {
             if (qwen4_dflash2_rounds) qwen4_dflash2_rounds->invalidate_seq(slot);
             qwen4->release_seq(seq_id);
             throw;
+        }
+    }
+
+    // Shared GPU recovery after a failed step or speculative submission: independently syncs
+    // all active streams without short-circuiting, clears exported hidden row counts, and
+    // poisons speculative engines if any stream sync fails.
+    void recover_after_submit_failure() {
+        bool sync_ok = true;
+        if (stream && cudaStreamSynchronize(stream) != cudaSuccess) sync_ok = false;
+        if (copy_stream && cudaStreamSynchronize(copy_stream) != cudaSuccess) sync_ok = false;
+        if (qwen4) {
+            if (qwen4->ple_stream && cudaStreamSynchronize(qwen4->ple_stream) != cudaSuccess) {
+                sync_ok = false;
+            }
+            qwen4->invalidate_decode();
+            qwen4->mtp_target_hidden_rows = 0;
+            qwen4->exported_layer_hidden_rows = 0;
+            qwen4->dflash_aux_hidden_rows = 0;
+        }
+        if (!sync_ok && qwen4_mtp) {
+            qwen4_mtp->poisoned = true;
+        }
+        if (!sync_ok && qwen4_dflash2_rounds) {
+            qwen4_dflash2_rounds->poisoned = true;
         }
     }
 };
@@ -5820,26 +5830,9 @@ int32_t perfuse_cuda_submit_step_masked(
         if (!round_pending) {
             // A partially queued copy must finish before this pinned slot can be reused.
             if (state->draft) state->draft->active = 0;
-            bool sync_ok = true;
-            if (cudaStreamSynchronize(state->stream) != cudaSuccess) sync_ok = false;
-            if (cudaStreamSynchronize(state->copy_stream) != cudaSuccess) sync_ok = false;
+            state->recover_after_submit_failure();
             // Scratch growth can fail after replacing some of the captured pointers.
             state->decode_graphs.clear();
-            if (state->qwen4) {
-                if (state->qwen4->ple_stream && cudaStreamSynchronize(state->qwen4->ple_stream) != cudaSuccess) {
-                    sync_ok = false;
-                }
-                state->qwen4->invalidate_decode();
-                state->qwen4->mtp_target_hidden_rows = 0;
-                state->qwen4->exported_layer_hidden_rows = 0;
-                state->qwen4->dflash_aux_hidden_rows = 0;
-            }
-            if (!sync_ok && state->qwen4_mtp) {
-                state->qwen4_mtp->poisoned = true;
-            }
-            if (!sync_ok && state->qwen4_dflash2_rounds) {
-                state->qwen4_dflash2_rounds->poisoned = true;
-            }
         }
         set_error(e.what());
         return -1;
@@ -5947,13 +5940,6 @@ static void release_seq_impl(uint64_t handle, uint64_t seq_id, bool preserve_rng
                 state->qwen4_dflash2_rounds->erase_seq_rng(seq_id);
             }
         }
-        state->qwen4_committed_len.erase(seq_id);
-        if (state->has_pending_mtp_round_seq && state->last_mtp_round_seq_id == seq_id) {
-            state->has_pending_mtp_round_seq = false;
-        }
-        state->pending_spec_round_seqs.erase(
-            std::remove(state->pending_spec_round_seqs.begin(), state->pending_spec_round_seqs.end(), seq_id),
-            state->pending_spec_round_seqs.end());
         state->qwen4->release_seq(seq_id);
     }
 }
@@ -6095,25 +6081,15 @@ int32_t perfuse_cuda_submit_mtp_round(
             state->slots[0].pending || state->slots[1].pending,
             seq_id, anchor, position, blocks, blocks_len, drafts,
             mutated_gpu, mutated_seq_slot);
-        state->last_mtp_round_seq_id = seq_id;
-        state->has_pending_mtp_round_seq = true;
         return 0;
     } catch (const std::exception& e) {
         if (mutated_gpu) {
-            bool sync_ok = true;
-            if (state->stream && cudaStreamSynchronize(state->stream) != cudaSuccess) sync_ok = false;
-            if (state->copy_stream && cudaStreamSynchronize(state->copy_stream) != cudaSuccess) sync_ok = false;
-            if (state->qwen4) {
-                if (state->qwen4->ple_stream && cudaStreamSynchronize(state->qwen4->ple_stream) != cudaSuccess) {
-                    sync_ok = false;
-                }
-                state->qwen4->invalidate_decode();
-                state->qwen4->mtp_target_hidden_rows = 0;
-                state->qwen4->exported_layer_hidden_rows = 0;
+            state->recover_after_submit_failure();
+            if (state->qwen4 && mutated_seq_slot >= 0) {
+                state->qwen4->set_committed_len(seq_id, 0u);
             }
-            if (state->qwen4_mtp) {
-                if (mutated_seq_slot >= 0) state->qwen4_mtp->invalidate_seq(mutated_seq_slot);
-                if (!sync_ok) state->qwen4_mtp->poisoned = true;
+            if (state->qwen4_mtp && mutated_seq_slot >= 0) {
+                state->qwen4_mtp->invalidate_seq(mutated_seq_slot);
             }
             if (state->qwen4_mtp_rounds) {
                 if (mutated_seq_slot >= 0) state->qwen4_mtp_rounds->invalidate_seq(mutated_seq_slot);
@@ -6151,14 +6127,6 @@ int32_t perfuse_cuda_collect_mtp_round_info(
             throw std::runtime_error("Qwen4 MTP rounds mode is not enabled and finalized");
         }
         state->qwen4_mtp_rounds->collect_round(*state, *state->qwen4, *state->qwen4_mtp, slot, tokens, tokens_len, count, suffix_ready);
-        if (state->has_pending_mtp_round_seq) {
-            const int seq_slot = state->qwen4->find_seq_slot(state->last_mtp_round_seq_id);
-            if (seq_slot >= 0 && static_cast<size_t>(seq_slot) < state->qwen4_mtp_rounds->progress.size()) {
-                state->qwen4_committed_len[state->last_mtp_round_seq_id] =
-                    state->qwen4_mtp_rounds->progress[seq_slot].length;
-            }
-            state->has_pending_mtp_round_seq = false;
-        }
         return 0;
     } catch (const std::exception& e) {
         set_error(e.what());
@@ -6242,7 +6210,8 @@ int32_t perfuse_cuda_submit_speculative_round(
     if (!handle) { set_error("invalid model handle"); return -1; }
     auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
     bool mutated_gpu = false;
-    std::vector<int> mutated_seq_slots;
+    auto& mutated_seq_slots = state->spec_mutated_seq_slots;
+    mutated_seq_slots.clear();
     try {
         if (!out_slot) throw std::runtime_error("null out_slot");
         if (!state->finalized || !state->qwen4) {
@@ -6269,28 +6238,17 @@ int32_t perfuse_cuda_submit_speculative_round(
         } else {
             throw std::runtime_error("Qwen4 speculative rounds mode is not enabled and finalized");
         }
-        state->pending_spec_round_seqs.clear();
-        for (size_t i = 0; i < num_seqs; ++i) {
-            state->pending_spec_round_seqs.push_back(seqs[i].seq_id);
-        }
         return 0;
     } catch (const std::exception& e) {
         if (mutated_gpu) {
-            bool sync_ok = true;
-            if (state->stream && cudaStreamSynchronize(state->stream) != cudaSuccess) sync_ok = false;
-            if (state->copy_stream && cudaStreamSynchronize(state->copy_stream) != cudaSuccess) sync_ok = false;
-            if (state->qwen4) {
-                if (state->qwen4->ple_stream && cudaStreamSynchronize(state->qwen4->ple_stream) != cudaSuccess) {
-                    sync_ok = false;
+            state->recover_after_submit_failure();
+            if (state->qwen4 && !mutated_seq_slots.empty()) {
+                for (size_t i = 0; i < num_seqs; ++i) {
+                    state->qwen4->set_committed_len(seqs[i].seq_id, 0u);
                 }
-                state->qwen4->invalidate_decode();
-                state->qwen4->mtp_target_hidden_rows = 0;
-                state->qwen4->exported_layer_hidden_rows = 0;
-                state->qwen4->dflash_aux_hidden_rows = 0;
             }
             if (state->qwen4_mtp) {
                 for (int sl : mutated_seq_slots) state->qwen4_mtp->invalidate_seq(sl);
-                if (!sync_ok) state->qwen4_mtp->poisoned = true;
             }
             if (state->qwen4_mtp_rounds) {
                 for (int sl : mutated_seq_slots) state->qwen4_mtp_rounds->invalidate_seq(sl);
@@ -6299,7 +6257,6 @@ int32_t perfuse_cuda_submit_speculative_round(
             if (state->qwen4_dflash2_rounds) {
                 for (int sl : mutated_seq_slots) state->qwen4_dflash2_rounds->invalidate_seq(sl);
                 state->qwen4_dflash2_rounds->invalidate_graphs();
-                if (!sync_ok) state->qwen4_dflash2_rounds->poisoned = true;
             }
         }
         set_error(e.what());
@@ -6329,33 +6286,16 @@ int32_t perfuse_cuda_collect_speculative_round(
                 *state, *state->qwen4, slot,
                 out_tokens, out_tokens_len, out_counts, out_counts_len,
                 out_suffix_ready, out_suffix_ready_len);
-            for (uint64_t sid : state->pending_spec_round_seqs) {
-                const int seq_slot = state->qwen4->find_seq_slot(sid);
-                if (seq_slot >= 0 && static_cast<size_t>(seq_slot) < state->qwen4_dflash2_rounds->progress.size()) {
-                    state->qwen4_committed_len[sid] = state->qwen4_dflash2_rounds->progress[seq_slot].length;
-                }
-            }
         } else if (state->qwen4_mtp && state->qwen4_mtp_rounds) {
             state->qwen4_mtp_rounds->collect_speculative_round(
                 *state, *state->qwen4, *state->qwen4_mtp, slot,
                 out_tokens, out_tokens_len, out_counts, out_counts_len,
                 out_suffix_ready, out_suffix_ready_len);
-            for (uint64_t sid : state->pending_spec_round_seqs) {
-                const int seq_slot = state->qwen4->find_seq_slot(sid);
-                if (seq_slot >= 0 && static_cast<size_t>(seq_slot) < state->qwen4_mtp_rounds->progress.size()) {
-                    state->qwen4_committed_len[sid] = state->qwen4_mtp_rounds->progress[seq_slot].length;
-                }
-            }
         } else {
             throw std::runtime_error("Qwen4 speculative rounds mode is not enabled and finalized");
         }
-        state->pending_spec_round_seqs.clear();
         return 0;
     } catch (const std::exception& e) {
-        if ((state->qwen4_dflash2_rounds && !state->qwen4_dflash2_rounds->pending) ||
-            (state->qwen4_mtp_rounds && !state->qwen4_mtp_rounds->pending)) {
-            state->pending_spec_round_seqs.clear();
-        }
         set_error(e.what());
         return -1;
     }

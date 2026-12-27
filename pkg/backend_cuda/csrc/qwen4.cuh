@@ -3162,6 +3162,7 @@ struct Qwen4Layer {
 struct SeqRecurrentSlot {
     int slot_idx = -1;
     bool has_vision = false;
+    uint32_t committed_len = 0;
 };
 
 // Fully aligned prefixes keep paged KV and QSA in place. The snapshot stores
@@ -3903,6 +3904,8 @@ struct Engine {
         invalidate_decode();
         if (ple_stream) check_cuda(cudaStreamSynchronize(ple_stream), "sync ple before pool grow");
         int new_cap = next_pool_capacity(pool_capacity, needed);
+        // Reserve full capacity upfront so slot pushes during growth and release_seq never allocate.
+        free_slots.reserve(static_cast<size_t>(new_cap));
         const size_t conv_slot_bytes = gdn_conv_slot_bytes();
         const size_t rec_slot_bytes = gdn_rec_slot_bytes();
 
@@ -3990,15 +3993,26 @@ struct Engine {
             grow_recurrent_pool(pool_capacity + 1, stream);
         }
         int slot = free_slots.back();
-        free_slots.pop_back();
         SeqRecurrentSlot s;
         s.slot_idx = slot;
-        return seq_map.emplace(seq_id, std::move(s)).first->second;
+        auto [inserted, _] = seq_map.emplace(seq_id, std::move(s));
+        free_slots.pop_back();
+        return inserted->second;
     }
 
     int find_seq_slot(uint64_t seq_id) const {
         auto it = seq_map.find(seq_id);
         return (it == seq_map.end()) ? -1 : it->second.slot_idx;
+    }
+
+    void set_committed_len(uint64_t seq_id, uint32_t len) noexcept {
+        auto it = seq_map.find(seq_id);
+        if (it != seq_map.end()) it->second.committed_len = len;
+    }
+
+    uint32_t committed_len(uint64_t seq_id) const noexcept {
+        auto it = seq_map.find(seq_id);
+        return (it == seq_map.end()) ? 0u : it->second.committed_len;
     }
 
     bool seq_has_vision(uint64_t seq_id) const {
