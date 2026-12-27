@@ -227,7 +227,7 @@ struct SyntheticQwen4 {
             for (int64_t d : sh) n *= d;
             std::vector<uint16_t> data(static_cast<size_t>(n));
             for (int64_t i = 0; i < n; ++i) {
-                data[i] = __half_as_ushort(__float2half(bias + scale * norm(rng)));
+                data[i] = perfuse_test::half_to_bits(__float2half(bias + scale * norm(rng)));
             }
             require_api(perfuse_cuda_load_weight(
                 handle, reinterpret_cast<const uint8_t*>(name.data()), name.size(),
@@ -246,8 +246,8 @@ struct SyntheticQwen4 {
                 "load_exl3 trellis " + name);
 
             std::vector<uint16_t> suh(static_cast<size_t>(in_dim)), svh(static_cast<size_t>(out_dim));
-            for (auto& v : suh) v = __half_as_ushort(__float2half((rng() & 1) ? 0.25f : -0.25f));
-            for (auto& v : svh) v = __half_as_ushort(__float2half((rng() & 1) ? 0.15f : -0.15f));
+            for (auto& v : suh) v = perfuse_test::half_to_bits(__float2half((rng() & 1) ? 0.25f : -0.25f));
+            for (auto& v : svh) v = perfuse_test::half_to_bits(__float2half((rng() & 1) ? 0.15f : -0.15f));
             int64_t in_s = in_dim, out_s = out_dim;
             std::string suname = name + ".suh", svname = name + ".svh";
             require_api(perfuse_cuda_load_weight(
@@ -524,8 +524,8 @@ double cosine_similarity_fp16(const uint16_t* a, const uint16_t* b, size_t n, fl
     double dot = 0.0, na = 0.0, nb = 0.0;
     float max_abs = 0.0f;
     for (size_t i = 0; i < n; ++i) {
-        float fa = __half2float(__ushort_as_half(a[i]));
-        float fb = __half2float(__ushort_as_half(b[i]));
+        float fa = __half2float(perfuse_test::bits_to_half(a[i]));
+        float fb = __half2float(perfuse_test::bits_to_half(b[i]));
         require(std::isfinite(fa) && std::isfinite(fb), "non-finite hidden value");
         dot += static_cast<double>(fa) * fb;
         na += static_cast<double>(fa) * fa;

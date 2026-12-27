@@ -232,7 +232,7 @@ void test_lossless_rejection_sampling() {
         q_edge[2 * V + 12] = __float2half(8.0f);
         // Row 3: NaN target logits -> must not produce NaN/out-of-range
         uint16_t nan_bits = 0x7E00u;
-        for (int i = 0; i < V; ++i) t_edge[3 * V + i] = __ushort_as_half(nan_bits);
+        for (int i = 0; i < V; ++i) t_edge[3 * V + i] = perfuse_test::bits_to_half(nan_bits);
         // Row 4: p == q identical distribution, one-hot flag overrides to one-hot
         t_edge[4 * V + 2] = __float2half(6.0f); t_edge[4 * V + 4] = __float2half(5.5f);
         q_edge[4 * V + 2] = __float2half(6.0f); q_edge[4 * V + 4] = __float2half(5.5f);
@@ -690,7 +690,7 @@ struct MiniQwen4Model {
             for (int64_t d : sh) n *= d;
             std::vector<uint16_t> data(static_cast<size_t>(n));
             for (int64_t i = 0; i < n; ++i) {
-                data[i] = __half_as_ushort(__float2half(bias + scale * norm(rng)));
+                data[i] = perfuse_test::half_to_bits(__float2half(bias + scale * norm(rng)));
             }
             require_api(perfuse_cuda_load_weight(
                 handle, reinterpret_cast<const uint8_t*>(name.data()), name.size(),
@@ -709,7 +709,7 @@ struct MiniQwen4Model {
             for (int64_t d : sh) n *= d;
             std::vector<uint16_t> data(static_cast<size_t>(n));
             for (int64_t i = 0; i < n; ++i) {
-                data[i] = __bfloat16_as_ushort(__float2bfloat16(scale * norm(rng)));
+                data[i] = perfuse_test::bf16_to_bits(__float2bfloat16(scale * norm(rng)));
             }
             require_api(perfuse_cuda_load_weight(
                 handle, reinterpret_cast<const uint8_t*>(name.data()), name.size(),
@@ -730,8 +730,8 @@ struct MiniQwen4Model {
                 "load_exl3 trellis " + name);
 
             std::vector<uint16_t> suh(static_cast<size_t>(in_dim)), svh(static_cast<size_t>(out_dim));
-            for (auto& v : suh) v = __half_as_ushort(__float2half((rng() & 1) ? 0.25f : -0.25f));
-            for (auto& v : svh) v = __half_as_ushort(__float2half((rng() & 1) ? 0.15f : -0.15f));
+            for (auto& v : suh) v = perfuse_test::half_to_bits(__float2half((rng() & 1) ? 0.25f : -0.25f));
+            for (auto& v : svh) v = perfuse_test::half_to_bits(__float2half((rng() & 1) ? 0.15f : -0.15f));
             int64_t in_s = in_dim, out_s = out_dim;
             std::string suname = name + ".suh", svname = name + ".svh";
             require_api(perfuse_cuda_load_weight(
@@ -893,7 +893,7 @@ struct MiniQwen4Model {
                 for (int64_t d : sh) n *= d;
                 std::vector<uint16_t> data(static_cast<size_t>(n));
                 for (int64_t i = 0; i < n; ++i) {
-                    data[i] = __bfloat16_as_ushort(__float2bfloat16(bias + scale * df_norm(df_rng)));
+                    data[i] = perfuse_test::bf16_to_bits(__float2bfloat16(bias + scale * df_norm(df_rng)));
                 }
                 require_api(perfuse_cuda_load_dflash2_weight(
                     handle, reinterpret_cast<const uint8_t*>(name.data()), name.size(),
@@ -1365,7 +1365,7 @@ void test_end_to_end_speculative() {
         auto check_finite_nonzero = [](const std::vector<uint16_t>& buf) {
             bool any_nz = false;
             for (uint16_t u : buf) {
-                float v = __half2float(__ushort_as_half(u));
+                float v = __half2float(perfuse_test::bits_to_half(u));
                 require(std::isfinite(v), "3d non-finite exported hidden value");
                 if (v != 0.0f) any_nz = true;
             }
@@ -3006,7 +3006,7 @@ void test_dense_penalty_slot_and_seeding() {
         for (int64_t d : sh) n *= d;
         std::vector<uint16_t> data(static_cast<size_t>(n));
         for (int64_t i = 0; i < n; ++i) {
-            data[i] = __bfloat16_as_ushort(__float2bfloat16(bias + norm(rng)));
+            data[i] = perfuse_test::bf16_to_bits(__float2bfloat16(bias + norm(rng)));
         }
         require_api(perfuse_cuda_load_weight(
             handle, reinterpret_cast<const uint8_t*>(name.data()), name.size(),
@@ -3620,7 +3620,7 @@ void test_batched_subset_draft_head_lossless() {
         constexpr int R_Q_SLOTS = RMAX_W * RB;              // 10 (3 holes at k=2,3,4 for seq 1 => rows 5, 7, 9)
         const int32_t r_slots[RB] = {slots_b4[0], slots_b4[1]}; // {5, 2}, both populated in pool above
         std::vector<fp16> r_t(static_cast<size_t>(R_TOTAL_ROWS) * VM);
-        std::vector<fp16> r_q(static_cast<size_t>(R_Q_SLOTS) * SM, __ushort_as_half(0x7E00u)); // NaN poison!
+        std::vector<fp16> r_q(static_cast<size_t>(R_Q_SLOTS) * SM, perfuse_test::bits_to_half(0x7E00u)); // NaN poison!
         for (auto& v : r_t) v = __float2half(-3.0f + norm(rng));
         std::vector<GpuSamplingParams> r_tp(R_TOTAL_ROWS), r_qp(R_Q_SLOTS, {0ULL, 0ULL, 0.0f, 1.0f, 0u, 0.0f, 0.0f, 1.0f});
         std::vector<SpecVerifyRowDesc> r_descs(R_TOTAL_ROWS);
@@ -5383,7 +5383,7 @@ void test_sparse_verify_edge_cases() {
         // Seq 2: Stochastic invalid distribution (all NaN on row 0) -> fallback_tok=0 without reading stale fields.
         params[2] = {103ULL, 3ULL, 1.0f, 1.0f, 0u, 0.0f, 0.0f, 1.0f};
         drafts[2 * WS + 0] = 30u; drafts[2 * WS + 1] = 31u;
-        const fp16 h_nan = __ushort_as_half(0x7E00u);
+        const fp16 h_nan = perfuse_test::bits_to_half(0x7E00u);
         for (int v = 0; v < V; ++v) logits[(2 * (WS + 1) + 0) * V + v] = h_nan;
         set_q1(2, 0, 30u); set_q1(2, 1, 31u);
 
@@ -5478,7 +5478,7 @@ void test_qwen4_dflash_taps() {
                 }
                 float inv = 1.0f / std::sqrt(static_cast<float>(sq / H) + eps);
                 for (size_t d = 0; d < H; ++d) {
-                    float w = __half2float(__ushort_as_half(norm_w[c * H + d]));
+                    float w = __half2float(perfuse_test::bits_to_half(norm_w[c * H + d]));
                     normed[c * H + d] = streams_in[(t * HC + c) * H + d] * inv * (1.0f + w);
                 }
             }
@@ -5486,7 +5486,7 @@ void test_qwen4_dflash_taps() {
                 double acc = 0.0;
                 for (size_t k = 0; k < HC_H; ++k) {
                     acc += static_cast<double>(normed[k]) *
-                           static_cast<double>(__half2float(__ushort_as_half(down_w[r * HC_H + k])));
+                           static_cast<double>(__half2float(perfuse_test::bits_to_half(down_w[r * HC_H + k])));
                 }
                 float x = static_cast<float>(acc);
                 tmp[r] = (x / (1.0f + std::exp(-x))) / static_cast<float>(HC);
@@ -5495,7 +5495,7 @@ void test_qwen4_dflash_taps() {
                 double acc = 0.0;
                 for (size_t r = 0; r < RANK; ++r) {
                     acc += static_cast<double>(tmp[r]) *
-                           static_cast<double>(__half2float(__ushort_as_half(up_w[k * RANK + r])));
+                           static_cast<double>(__half2float(perfuse_test::bits_to_half(up_w[k * RANK + r])));
                 }
                 w_logits[k] = static_cast<float>(acc);
             }
@@ -5506,7 +5506,7 @@ void test_qwen4_dflash_taps() {
                     acc += g * normed[c * H + d];
                 }
                 float mixed = acc / static_cast<float>(HC);
-                out_bf16[t * H + d] = __bfloat16_as_ushort(__float2bfloat16(mixed));
+                out_bf16[t * H + d] = perfuse_test::bf16_to_bits(__float2bfloat16(mixed));
             }
         }
         return out_bf16;
@@ -5515,8 +5515,8 @@ void test_qwen4_dflash_taps() {
     auto bf16_vec_close = [&](const uint16_t* a, const uint16_t* b, size_t n, const char* label) {
         double dot = 0.0, na = 0.0, nb = 0.0, max_diff = 0.0;
         for (size_t j = 0; j < n; ++j) {
-            float fa = __bfloat162float(__ushort_as_bfloat16(a[j]));
-            float fb = __bfloat162float(__ushort_as_bfloat16(b[j]));
+            float fa = __bfloat162float(perfuse_test::bits_to_bf16(a[j]));
+            float fb = __bfloat162float(perfuse_test::bits_to_bf16(b[j]));
             require(std::isfinite(fa) && std::isfinite(fb), std::string(label) + ": non-finite bf16");
             dot += static_cast<double>(fa) * static_cast<double>(fb);
             na += static_cast<double>(fa) * static_cast<double>(fa);
@@ -5661,7 +5661,7 @@ void test_qwen4_dflash_taps() {
         for (size_t t = 0; t < T; ++t) {
             for (size_t c = 0; c < HC; ++c) {
                 for (size_t d = 0; d < H; ++d) {
-                    s_in_l0[(t * HC + c) * H + d] = __half2float(__ushort_as_half(emb[seqA[t] * H + d]));
+                    s_in_l0[(t * HC + c) * H + d] = __half2float(perfuse_test::bits_to_half(emb[seqA[t] * H + d]));
                 }
             }
         }
@@ -5674,8 +5674,8 @@ void test_qwen4_dflash_taps() {
         require(r2 == T && r4 == T, "12c exported L2/L4 row mismatch");
         std::vector<float> s_in_l3(T * HC_H), s_in_l5(T * HC_H);
         for (size_t i = 0; i < T * HC_H; ++i) {
-            s_in_l3[i] = __half2float(__ushort_as_half(exp_l2[i]));
-            s_in_l5[i] = __half2float(__ushort_as_half(exp_l4[i]));
+            s_in_l3[i] = __half2float(perfuse_test::bits_to_half(exp_l2[i]));
+            s_in_l5[i] = __half2float(perfuse_test::bits_to_half(exp_l4[i]));
         }
         auto ref_l3 = cpu_attn_hc_mix_bf16(3, s_in_l3, T);
         auto ref_l5 = cpu_attn_hc_mix_bf16(5, s_in_l5, T);

@@ -383,7 +383,7 @@ void test_quantize_write_accuracy(bool vision) {
             for (int d = 0; d < HEAD_DIM; ++d) {
                 fp16 exp_g = qg[offset * 2 + HEAD_DIM + d];
                 fp16 got_g = h_go[offset + d];
-                require(__half_as_ushort(exp_g) == __half_as_ushort(got_g), "gate mismatch");
+                require(perfuse_test::half_to_bits(exp_g) == perfuse_test::half_to_bits(got_g), "gate mismatch");
                 require(std::fabs(__half2float(h_qo[offset + d]) - q[d]) <= 1e-5 + 5e-4 * std::fabs(q[d]),
                         "Q norm/RoPE mismatch");
             }
