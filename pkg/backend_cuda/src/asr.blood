@@ -99,6 +99,7 @@ priv fn transcribe_pcm(
     if !get_asr_healthy(healthy) || speech.handle == 0u64 {
         fail asr.Error.Unavailable { msg: "ASR backend is unhealthy" }
     }
+    asr.validate_segment_pcm16(pcm)?
     let prompt = speech.model.prompt_for(language, mode)?
     let h = speech.handle
     let tokens: [u32; 512] = [0u32; 512]

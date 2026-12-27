@@ -256,18 +256,10 @@ priv fn find_first_boundary(body: [u8], dash_boundary: [u8]) -> Option<(bool, u6
     if match_boundary_line(body, 0u64, dash_boundary) is .Some(hit) {
         return .Some(hit)
     }
-    let search = 0u64
-    let blen = body.len()
-    while search < blen {
-        let .Some(found) = find_subslice(body, search, dash_boundary) else { break }
-        if found > 0u64 && body[found - 1u64] == 10u8 {
-            if match_boundary_line(body, found, dash_boundary) is .Some(hit) {
-                return .Some(hit)
-            }
-        }
-        search = found + 1u64
+    match find_next_boundary(body, 0u64, dash_boundary) {
+        .Some((_, is_closing, next_start)) => .Some((is_closing, next_start))
+        .None => .None
     }
-    .None
 }
 
 /// Finds the next boundary delimiter after `part_start`.

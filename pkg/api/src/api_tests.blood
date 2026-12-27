@@ -145,10 +145,26 @@ priv fn test_post(port: u16, path: str, content_type: str, body: [u8]) -> http.R
     test_http_exchange(port, req.view_of())?
 }
 
-priv fn build_multipart_wav(boundary: str, model: str, audio: [u8]) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(256u64 + audio.len())
+priv fn build_multipart_wav_fields(
+    boundary: str,
+    model: str,
+    language: str,
+    mode: str,
+    format: str,
+    audio: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(384u64 + audio.len())
     if !model.is_empty() {
         out.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n${model}\r\n")
+    }
+    if !language.is_empty() {
+        out.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n${language}\r\n")
+    }
+    if !mode.is_empty() {
+        out.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"transcript_mode\"\r\n\r\n${mode}\r\n")
+    }
+    if !format.is_empty() {
+        out.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\n${format}\r\n")
     }
     out.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
     out.push_bytes(audio)
@@ -156,9 +172,15 @@ priv fn build_multipart_wav(boundary: str, model: str, audio: [u8]) -> Vec<u8> {
     out.into_vec()
 }
 
+priv fn build_multipart_wav(boundary: str, model: str, audio: [u8]) -> Vec<u8> {
+    build_multipart_wav_fields(boundary, model, "", "", "", audio)
+}
+
 priv shareable service ApiMockAsrCtrl {
     fn set_mode(mode: u64);
     fn mode() -> u64;
+    fn calls() -> u64;
+    fn bump_calls() -> u64;
     fn mark_slow_entered();
     fn wait_slow_entered() -> bool;
     fn wait_slow_release() -> bool;
@@ -175,15 +197,19 @@ priv fn wait_asr_flag(flag: std.sync.Atomic<bool>) -> bool needs { std.sys.Clock
 
 priv layer ApiMockAsrCtrlMem: ApiMockAsrCtrl needs { std.sys.Clock } {
     let r_mode: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let r_calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
     let entered: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     let released: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
 
     fn set_mode(mode: u64) {
+        r_calls.store(0u64, std.sync.Ordering.Release)
         entered.store(false, std.sync.Ordering.Release)
         released.store(false, std.sync.Ordering.Release)
         r_mode.store(mode, std.sync.Ordering.Release)
     }
     fn mode() -> u64 { r_mode.load(std.sync.Ordering.Acquire) }
+    fn calls() -> u64 { r_calls.load(std.sync.Ordering.Acquire) }
+    fn bump_calls() -> u64 { r_calls.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64 }
     fn mark_slow_entered() { entered.store(true, std.sync.Ordering.Release) }
     fn wait_slow_entered() -> bool { wait_asr_flag(entered) }
     fn wait_slow_release() -> bool { wait_asr_flag(released) }
@@ -191,7 +217,9 @@ priv layer ApiMockAsrCtrlMem: ApiMockAsrCtrl needs { std.sys.Clock } {
 }
 
 priv layer TestTranscriber: asr.Backend needs { ApiMockAsrCtrl, std.sys.Clock } {
-    fn transcribe(pcm: [u8], _language: str, _mode: str, cancelled: () -> bool) -> str fails { asr.Error } {
+    fn transcribe(pcm: [u8], language: str, mode: str, cancelled: () -> bool) -> str fails { asr.Error } {
+        asr.validate_segment_pcm16(pcm)?
+        let call_n = ApiMockAsrCtrl.bump_calls()
         match ApiMockAsrCtrl.mode() {
             1u64 => fail asr.Error.Unavailable { msg: "device failed" }
             2u64 => {
@@ -207,6 +235,24 @@ priv layer TestTranscriber: asr.Backend needs { ApiMockAsrCtrl, std.sys.Clock } 
                     if cancelled() {
                         ApiMockAsrCtrl.release_slow()
                         fail asr.Error.Unavailable { msg: "request cancelled" }
+                    }
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                }
+                fail asr.Error.Unavailable { msg: "disconnect not observed" }
+            }
+            4u64 => {
+                if call_n == 2u64 {
+                    fail asr.Error.Unavailable { msg: "segment 2 failed" }
+                }
+                "seg${call_n}:${pcm.len()}"
+            }
+            5u64 => "${language}/${mode}:${pcm.len()}"
+            6u64 => {
+                ApiMockAsrCtrl.mark_slow_entered()
+                for _ in 0u64..1000u64 {
+                    if cancelled() {
+                        ApiMockAsrCtrl.release_slow()
+                        return "seg${call_n}-before-cancel"
                     }
                     std.sys.Clock.sleep(std.time.millis(1i64))
                 }
@@ -406,18 +452,36 @@ priv fn verify_nonblocking_reactor(
     }
 }
 
-priv fn verify_asr_disconnect(port: u16, body: [u8]) needs { std.sys.Net, ApiMockAsrCtrl } fails { std.sys.IoError } {
-    ApiMockAsrCtrl.set_mode(3u64)
+/// Waits until the single ASR worker slot is reclaimed by the reactor without invoking `TestTranscriber`.
+priv fn wait_asr_worker_idle(port: u16) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let probe = build_multipart_wav("----idle", asr.DEFAULT_MODEL_ID, b"RIFF")
+    for _ in 0u64..200u64 {
+        let status = try {
+            test_post(port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----idle", probe.view_of())?.status
+        } catch {
+            _ => 0u16
+        }
+        if status == 400u16 {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    false
+}
+
+priv fn verify_asr_disconnect(port: u16, boundary: str, body: [u8], mode: u64) needs { std.sys.Net, std.sys.Clock, ApiMockAsrCtrl } fails { std.sys.IoError } {
+    ApiMockAsrCtrl.set_mode(mode)
     let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
     let fd = std.sys.Net.connect(addr, Option<std.os.Timespec>.None)?
     errdefer std.sys.Net.close_quiet(move fd)
     let req = std.bytes.Bytes.new()
-    req.push_str("POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=----t1\r\nContent-Length: ${body.len()}\r\n\r\n")
+    req.push_str("POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=${boundary}\r\nContent-Length: ${body.len()}\r\n\r\n")
     req.push_bytes(body)
     std.sys.Net.send(fd, req.view_of())?
     assert ApiMockAsrCtrl.wait_slow_entered()
     std.sys.Net.close_quiet(move fd)
     assert ApiMockAsrCtrl.wait_slow_release()
+    assert wait_asr_worker_idle(port)
 }
 
 test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps health and LLM SSE responsive" {
@@ -427,7 +491,7 @@ test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps
         defer std.sync.Shared.release(move tok_shared)
 
         let (api_srv, api_handle) = http.BoundServer.bind(http.ServerConfig {
-            config: http.Config { max_body: 1048576u64 },
+            config: http.Config { max_body: CONTROL_ROUTE_MAX_BODY },
             drain_ms: 500u64,
         })?
         defer api_handle.release()
@@ -517,6 +581,67 @@ test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps
                 let r_big = test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----big", big_body.view_of())?
                 assert r_big.status == 200u16
                 assert std.text.from_utf8_slice(r_big.body.view_of())? == r#"{"text":"ok:1120000"}"#
+                assert ApiMockAsrCtrl.calls() == 2u64
+
+                // Long recording boundary: 35 s + 1 sample (560001 samples = 1120002 bytes) -> 2 balanced segments.
+                ApiMockAsrCtrl.set_mode(0u64)
+                let plus1_audio = pcm_wav(1_120_002u32)
+                let plus1_body = build_multipart_wav("----p1", asr.DEFAULT_MODEL_ID, plus1_audio.view_of())
+                let r_p1 = test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----p1", plus1_body.view_of())?
+                assert r_p1.status == 200u16
+                assert std.text.from_utf8_slice(r_p1.body.view_of())? == r#"{"text":"ok:560000 ok:560002"}"#
+                assert ApiMockAsrCtrl.calls() == 2u64
+
+                // Reported 57.08 s WAV (913318 samples = 1826636 bytes) with language/mode in both json and text.
+                ApiMockAsrCtrl.set_mode(5u64)
+                let long57_audio = pcm_wav(1_826_636u32)
+                let long57_json_body = build_multipart_wav_fields("----l57j", asr.DEFAULT_MODEL_ID, "zh", "verbatim", "json", long57_audio.view_of())
+                let r_l57j = test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----l57j", long57_json_body.view_of())?
+                assert r_l57j.status == 200u16
+                assert std.text.from_utf8_slice(r_l57j.body.view_of())? == r#"{"text":"zh/verbatim:913280 zh/verbatim:913356"}"#
+
+                let long57_text_body = build_multipart_wav_fields("----l57t", asr.DEFAULT_MODEL_ID, "en", "clean", "text", long57_audio.view_of())
+                let r_l57t = test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----l57t", long57_text_body.view_of())?
+                assert r_l57t.status == 200u16
+                assert std.text.from_utf8_slice(r_l57t.body.view_of())? == "en/clean:913280 en/clean:913356"
+
+                // > 2 MiB upload (70 s + 1 sample = 1120001 samples = 2240002 PCM bytes) succeeds across 3 segments.
+                ApiMockAsrCtrl.set_mode(0u64)
+                let over2m_audio = pcm_wav(2_240_002u32)
+                let over2m_body = build_multipart_wav("----over2m", asr.DEFAULT_MODEL_ID, over2m_audio.view_of())
+                assert over2m_body.len() > 2u64 * 1048576u64
+                let r_over2m = test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----over2m", over2m_body.view_of())?
+                assert r_over2m.status == 200u16
+                assert ApiMockAsrCtrl.calls() == 3u64
+
+                // Mid-stream segment failure on 57.08 s upload returns 503 (never partial 200).
+                ApiMockAsrCtrl.set_mode(4u64)
+                let r_midfail = test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----l57j", long57_json_body.view_of())?
+                assert r_midfail.status == 503u16
+                assert ApiMockAsrCtrl.calls() == 2u64
+
+                // Upload exceeding ASR_MAX_UPLOAD_BYTES (32 MiB) returns 413; exact 32 MiB boundary is accepted;
+                // < 160 samples returns 400.
+                let over_asr_req = "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=----huge\r\nContent-Length: ${ASR_MAX_UPLOAD_BYTES + 1u64}\r\nConnection: close\r\n\r\n"
+                let over_asr_bytes: [u8] = over_asr_req
+                let r_asr_over = test_http_exchange(api_port, over_asr_bytes)?
+                assert r_asr_over.status == 413u16
+
+                // Exact 32 MiB multipart body passes HTTP body cap upward-overriding CONTROL_ROUTE_MAX_BODY (64 KiB).
+                ApiMockAsrCtrl.set_mode(0u64)
+                let probe_wrap = build_multipart_wav("----cap32m", asr.DEFAULT_MODEL_ID, pcm_wav(320u32).view_of())
+                let wrapper_overhead = probe_wrap.len() - 320u64
+                let exact_pcm_bytes = ((ASR_MAX_UPLOAD_BYTES - wrapper_overhead) & 0xFFFF_FFFF_FFFF_FFFEu64).to_u32()
+                let exact_32m_wav = pcm_wav(exact_pcm_bytes)
+                let exact_32m_body = build_multipart_wav("----cap32m", asr.DEFAULT_MODEL_ID, exact_32m_wav.view_of())
+                assert exact_32m_body.len() <= ASR_MAX_UPLOAD_BYTES && exact_32m_body.len() + 2u64 >= ASR_MAX_UPLOAD_BYTES
+                let r_32m = test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----cap32m", exact_32m_body.view_of())?
+                assert r_32m.status == 200u16
+                assert ApiMockAsrCtrl.calls() == 30u64
+
+                let too_short_wav = pcm_wav(318u32)
+                let too_short_body = build_multipart_wav("----short", asr.DEFAULT_MODEL_ID, too_short_wav.view_of())
+                assert test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----short", too_short_body.view_of())?.status == 400u16
 
                 // Verify /v1/chat/completions enforces derived max_body (2 MiB for max_seq_len=4096):
                 // >1 MiB is accepted by HTTP framing (returns 400 on non-JSON body), >2 MiB returns 413.
@@ -541,7 +666,15 @@ test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps
                 assert std.json.Cursor.new(unavailable.body.view_of()).field("error")?.field("code")?.as_str()? == "asr_unavailable"
                 if http.WorkerPool.max_workers() >= 2u64 {
                     assert verify_nonblocking_reactor(api_port, engine_hits)
-                    verify_asr_disconnect(api_port, small_body.view_of())?
+                    verify_asr_disconnect(api_port, "----t1", small_body.view_of(), 3u64)?
+                    verify_asr_disconnect(api_port, "----l57j", long57_json_body.view_of(), 3u64)?
+                    assert ApiMockAsrCtrl.calls() == 1u64
+                    verify_asr_disconnect(api_port, "----l57j", long57_json_body.view_of(), 6u64)?
+                    assert ApiMockAsrCtrl.calls() == 1u64
+                    ApiMockAsrCtrl.set_mode(0u64)
+                    let r_recover = test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----t1", small_body.view_of())?
+                    assert r_recover.status == 200u16
+                    assert std.text.from_utf8_slice(r_recover.body.view_of())? == r#"{"text":"ok:320"}"#
                 }
                 true
             } catch {

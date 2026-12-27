@@ -13,8 +13,8 @@ pub struct ServerOptions {
     pub defaults: GenerationDefaults = GenerationDefaults {}
 }
 
-// At most 35 seconds of mono PCM16 (1,120,000 bytes), plus WAV and multipart headers.
-priv const ASR_MAX_UPLOAD_BYTES: u64 = 2u64 * 1048576u64
+// Up to ~17 minutes of 16 kHz mono PCM16 WAV, plus WAV and multipart headers.
+priv const ASR_MAX_UPLOAD_BYTES: u64 = 32u64 * 1048576u64
 priv const ASR_EXTRA_CONNECTIONS: u64 = 16u64
 priv const CONTROL_ROUTE_MAX_BODY: u64 = 65_536u64
 priv const LLM_MIN_MAX_BODY: u64 = 2u64 * 1048576u64
@@ -242,7 +242,7 @@ priv fn transcribe(req: http.Request, cancelled: () -> bool) -> http.Response ne
         fail asr.Error.BadRequest { msg: "response_format must be json or text" }
     }
     let pcm = asr.wav_pcm16(body[fields.file_offset..fields.file_offset + fields.file_len])?
-    let text = asr.Backend.transcribe(pcm, fields.language, fields.transcript_mode, cancelled)?
+    let text = asr.transcribe_pcm16(pcm, fields.language, fields.transcript_mode, cancelled)?
     if format == "text" { return http.Response.text(200u16, move text) }
     let writer = std.json.Writer.new()
     writer.begin_object()

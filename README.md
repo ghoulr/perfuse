@@ -160,7 +160,7 @@ curl -fsS http://127.0.0.1:8000/v1/audio/transcriptions \
   -F "file=@${WAV_FILE};type=audio/wav"
 ```
 
-- **音频要求**：单声道、16 kHz、16 位 PCM WAV，时长 10 ms ～ 35 s，请求体不超过 2 MiB。
+- **音频要求**：单声道、16 kHz、16 位 PCM WAV，最短 10 ms（160 采样点），请求体不超过 32 MiB（约 17 分钟）。35 秒（560,000 采样点）及以内直传单段推理；更长录音自动优先在静音处分段并平衡尾段，顺序复用后端资源后合并文本。
 - **参数支持**：`language` 默认 `auto`（也支持 `zh`、`en` 等词表语言），`transcript_mode` 支持 `clean`（默认）和 `verbatim`，`response_format` 支持 `json` 和 `text`（暂不使用 `prompt` 词汇偏置）。
 - **并发行为**：转写可与聊天/视觉并行执行；同一时刻处理 1 条转写请求，繁忙时返回 HTTP 503。
 
