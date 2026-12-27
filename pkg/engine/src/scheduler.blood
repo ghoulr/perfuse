@@ -631,6 +631,24 @@ priv fn EngineCache.sync_ckpt_offload_by_id(
     true
 }
 
+priv fn EngineCache.has_available_gpu_blocks(
+    mut cache: EngineCache,
+    need: u64,
+    model: core.LoadedModel,
+) -> bool needs { core.ModelRunner } {
+    if need == 0u64 { return true }
+    if cache.radix.available_gpu_blocks_at_least(need) >= need {
+        return true
+    }
+    while !cache.inflight_kv_offloads.is_empty() {
+        let _ = cache.sync_one_kv_offload(model)
+        if cache.radix.available_gpu_blocks_at_least(need) >= need {
+            return true
+        }
+    }
+    false
+}
+
 /// Allocates `need` GPU KV blocks, asynchronously offloading cold L1 leaves to Host L2
 /// (or dropping leaves when L2 is disabled/unavailable) to guarantee forward progress.
 priv fn EngineCache.alloc_gpu_blocks(
@@ -1107,8 +1125,8 @@ priv fn enqueue_or_send(mut s: SeqState, move ev: TokenEvent) -> (SendOutcome, b
     }
 }
 
-priv fn trim_unused_blocks(mut s: SeqState, mut cache: EngineCache) {
-    let keep = cache.blocks_for_tokens(s.num_computed.to_u64())
+priv fn trim_blocks_to(mut s: SeqState, keep_tokens: u64, mut cache: EngineCache) {
+    let keep = cache.blocks_for_tokens(keep_tokens)
     let keep_owned = if keep > s.prefix_blocks.len() { keep - s.prefix_blocks.len() } else { 0u64 }
     while s.owned_blocks.len() > keep_owned {
         let opt: Option<u32> = try { Option<u32>.Some(s.owned_blocks.pop()?) } catch { NotFound => Option<u32>.None }
@@ -1164,12 +1182,7 @@ priv fn seq_release_resources(
         }
         if commit_len > existing_matched && commit_len > 0u64 {
             // Trim trailing blocks beyond `commit_len` before committing.
-            let keep = cache.blocks_for_tokens(commit_len)
-            let keep_owned = if keep > s.prefix_blocks.len() { keep - s.prefix_blocks.len() } else { 0u64 }
-            while s.owned_blocks.len() > keep_owned {
-                let opt: Option<u32> = try { Option<u32>.Some(s.owned_blocks.pop()?) } catch { NotFound => Option<u32>.None }
-                if opt is .Some(blk) { cache.radix.return_free_gpu_block(blk) }
-            }
+            trim_blocks_to(mut s, commit_len, mut cache)
 
             seq_sync_units(mut s, cache.image_token_id)
             let already_has_ckpt = false
@@ -1331,6 +1344,40 @@ priv fn seq_finish_or_queue(
     } else {
         (Option<SeqState>.Some(move s), sent_any)
     }
+}
+
+/// Flushes buffered backpressured events for waiting sequences (e.g. preempted slow consumers).
+/// Drops any sequence whose channel closed immediately so no resources or queue slots leak.
+priv fn flush_waiting_pending(
+    mut waiting: Vec<SeqState>,
+    mut cache: EngineCache,
+    model: core.LoadedModel,
+) -> bool needs { core.ModelRunner } {
+    let has_pending = for i in 0u64..waiting.len() {
+        if !waiting[i].pending_events.is_empty() { break true }
+    } else { false }
+    if !has_pending {
+        return false
+    }
+    let sent_any = false
+    let old = std.mem.replace(mut waiting, Vec.new_linear<SeqState>())
+    std.Vec.drain_with(move old, { move s =>
+        if s.pending_events.is_empty() {
+            waiting.push_linear(move s)
+            return
+        }
+        let (outcome, flushed) = flush_pending_events(mut s)
+        if flushed { sent_any = true }
+        match outcome {
+            .Closed => {
+                seq_drop(move s, mut cache, model, false)
+            }
+            .Sent | .Full => {
+                waiting.push_linear(move s)
+            }
+        }
+    })
+    sent_any
 }
 
 /// Flushes buffered backpressured events for running sequences. Drops any sequence whose
@@ -1711,6 +1758,7 @@ priv fn admit_prefix_cache(
     mut s: SeqState,
     mut cache: EngineCache,
     model: core.LoadedModel,
+    reserved_blocks: u64 = 0u64,
 ) -> u64 needs { core.ModelRunner } {
     s.fork_capture_target = .None
     s.last_anchor_len = 0u64
@@ -1754,6 +1802,16 @@ priv fn admit_prefix_cache(
     let expected_blks = cache.blocks_for_tokens(matched)
     if lease.page_gpu_blocks.len() != expected_blks ||
         lease.host_kv_page_indices.len() != lease.host_kv_nodes.len() {
+        s.fork_capture_target = .None
+        cache.radix.release_lease(move lease)
+        return 0u64
+    }
+    // Fail fast before Host L2 loads, CoW copies, or checkpoint restores when remaining GPU
+    // blocks cannot possibly cover Host promotions plus the blocks required to cross `all_tokens.len()`.
+    let want_progress = cache.blocks_for_tokens(s.all_tokens.len())
+    let tail_extra = if want_progress > expected_blks { want_progress - expected_blks } else { 0u64 }
+    let min_needed = lease.host_kv_nodes.len() + tail_extra + reserved_blocks
+    if !cache.has_available_gpu_blocks(min_needed, model) {
         s.fork_capture_target = .None
         cache.radix.release_lease(move lease)
         return 0u64
@@ -1942,6 +2000,114 @@ priv fn admit_prefix_cache(
 // Unified Continuous Batching Scheduler
 // ============================================================================
 
+priv fn seq_backpressured(s: SeqState) -> bool {
+    !s.pending_events.is_empty()
+}
+
+priv fn running_all_stalled(running: Vec<SeqState>, capacity: u64) -> bool {
+    !running.is_empty() && for i in 0u64..running.len() {
+        if can_advance(running[i], capacity) || !running[i].gpu_idle() { break false }
+    } else { true }
+}
+
+/// Tight read-only upper bound on GPU blocks `s` could share for free from currently running
+/// sequences' pinned or staged prefixes (never mutates cache hit counts or leases).
+priv fn shared_pinned_blocks_upper(
+    mut s: SeqState,
+    running: Vec<SeqState>,
+    cache: EngineCache,
+) -> u64 {
+    if !cache.prefix_enabled { return 0u64 }
+    let max_leased = 0u64
+    let max_staged = 0u64
+    for i in 0u64..running.len() {
+        if running[i].resources_released { continue }
+        let leased = match running[i].prefix_lease {
+            .Some(l) => l.matched_tokens
+            .None => 0u64
+        }
+        if leased > max_leased { max_leased = leased }
+        if running[i].staged_publish_len > leased && running[i].staged_publish_len > max_staged {
+            max_staged = running[i].staged_publish_len
+        }
+    }
+    if max_leased == 0u64 && max_staged == 0u64 { return 0u64 }
+
+    let best_tokens = 0u64
+    if max_leased > 0u64 {
+        // Authoritative read-only radix lookup (O(matched blocks), zero hit_count mutation).
+        seq_sync_units(mut s, cache.image_token_id)
+        let matched = cache.radix.peek_matched_tokens(
+            s.cached_units.view_of(),
+            cache.policy.needs_state_anchor(),
+            false,
+        )
+        best_tokens = std.num.min(matched, max_leased)
+    }
+    if max_staged > best_tokens {
+        // Staged publishes only span an in-flight chunk not yet committed into the radix tree.
+        for i in 0u64..running.len() {
+            if running[i].resources_released { continue }
+            let staged = running[i].staged_publish_len
+            if staged <= best_tokens { continue }
+            let limit = std.num.min(staged, std.num.min(running[i].all_tokens.len(), s.all_tokens.len()))
+            if limit <= best_tokens { continue }
+            let k = 0u64
+            while k < limit && running[i].all_tokens[k] == s.all_tokens[k] {
+                k += 1u64
+            }
+            if k > best_tokens { best_tokens = k }
+        }
+    }
+    cache.blocks_for_tokens(best_tokens)
+}
+
+/// Pure read-only admission feasibility check (never mutates cache hit counts or leases).
+/// Returns false only when `s` is backpressured or provably cannot cross `all_tokens.len()`
+/// with current GPU blocks (even assuming full free sharing of any pinned running prefixes).
+priv fn waiter_may_admit(
+    mut s: SeqState,
+    running: Vec<SeqState>,
+    cache: EngineCache,
+    capacity: u64,
+    reserved_blocks: u64 = 0u64,
+) -> bool {
+    if seq_backpressured(s) { return false }
+    let n = s.all_tokens.len()
+    if n == 0u64 || n > capacity || s.max_new_tokens == 0u32 { return true }
+    let want = cache.blocks_for_tokens(n)
+    let need_direct = want + reserved_blocks
+    let avail = cache.radix.available_gpu_blocks_at_least(need_direct)
+    if avail >= need_direct { return true }
+    if !cache.inflight_kv_offloads.is_empty() { return true }
+    let shared = shared_pinned_blocks_upper(mut s, running, cache)
+    let min_needed = (if want > shared { want - shared } else { 0u64 }) + reserved_blocks
+    // When `avail < need_direct`, `available_gpu_blocks_at_least` already returned the exact total.
+    avail >= min_needed
+}
+
+/// Returns the index of the first waiter that may currently be admitted, or `waiting.len()` if none.
+priv fn first_admissible_waiter(
+    mut waiting: Vec<SeqState>,
+    running: Vec<SeqState>,
+    cache: EngineCache,
+    capacity: u64,
+    max_concurrent: u32,
+) -> u64 {
+    if waiting.is_empty() || running.len() >= max_concurrent.to_u64() {
+        return waiting.len()
+    }
+    let stalled = running_all_stalled(running, capacity)
+    for i in 0u64..waiting.len() {
+        if seq_backpressured(waiting[i]) { continue }
+        if waiter_may_admit(mut waiting[i], running, cache, capacity) {
+            return i
+        }
+        if !stalled { return waiting.len() }
+    }
+    waiting.len()
+}
+
 priv fn decoding(s: SeqState) -> bool {
     s.sample_slot >= 0i32 || (s.generated_count > 0u32 && s.num_computed.to_u64() + 1u64 == s.all_tokens.len())
 }
@@ -1993,6 +2159,7 @@ priv fn effective_max_concurrent(
 priv fn prefill_budget(
     running: Vec<SeqState>,
     waiting: Vec<SeqState>,
+    first_admissible: u64,
     capacity: u64,
     cfg: EngineConfig,
     admit_limit: u64,
@@ -2002,8 +2169,9 @@ priv fn prefill_budget(
         if available <= 1u64 { return available }
         if decoding(running[i]) && can_advance(running[i], capacity) { available -= 1u64 }
     }
-    if can_admit_more(running, admit_limit, cfg.max_concurrent) && !waiting.is_empty() && waiting[0].images.is_empty() {
-        let prompt = waiting[0].all_tokens.len()
+    if can_admit_more(running, admit_limit, cfg.max_concurrent) && first_admissible < waiting.len() &&
+        waiting[first_admissible].images.is_empty() {
+        let prompt = waiting[first_admissible].all_tokens.len()
         if prompt <= available / 2u64 { available -= prompt }
     }
     available
@@ -2190,22 +2358,7 @@ priv fn should_defer_for_inflight_leader(
                 let new_take = best_aligned_shared - a_comp
                 running[best_leader_idx].step_tokens = new_take.to_u32()
                 budget += old_take - new_take
-                let keep = cache.blocks_for_tokens(a_comp + new_take)
-                let keep_owned = if keep > running[best_leader_idx].prefix_blocks.len() {
-                    keep - running[best_leader_idx].prefix_blocks.len()
-                } else {
-                    0u64
-                }
-                while running[best_leader_idx].owned_blocks.len() > keep_owned {
-                    let opt: Option<u32> = try {
-                        Option<u32>.Some(running[best_leader_idx].owned_blocks.pop()?)
-                    } catch {
-                        NotFound => Option<u32>.None
-                    }
-                    if opt is .Some(blk) {
-                        cache.radix.return_free_gpu_block(blk)
-                    }
-                }
+                trim_blocks_to(mut running[best_leader_idx], a_comp + new_take, mut cache)
             }
         }
     }
@@ -2222,9 +2375,10 @@ priv fn schedule_running(
     in_flight: bool,
     cfg: EngineConfig,
     admit_limit: u64,
+    first_admissible: u64,
 ) needs { core.ModelRunner } {
     let victims = Vec.new_linear<SeqState>()
-    let prefill = prefill_budget(running, waiting, capacity, cfg, admit_limit)
+    let prefill = prefill_budget(running, waiting, first_admissible, capacity, cfg, admit_limit)
     let i = 0u64
     while i < running.len() && budget > 0u64 {
         let start = running[i].num_computed.to_u64()
@@ -2320,10 +2474,16 @@ priv fn admit_waiting(
     if waiting.is_empty() || live_running_count(running) >= admit_limit || running.len() >= max_seqs { return false }
     let sent = false
     let memory_blocked = false
+    let stalled = running_all_stalled(running, capacity)
+    let reserved_blocks = 0u64
     let old = std.mem.replace(mut waiting, Vec.new_linear<SeqState>())
     std.Vec.drain_with(move old, { move s =>
         let n = s.all_tokens.len()
-        if memory_blocked || live_running_count(running) >= admit_limit || running.len() >= max_seqs {
+        if seq_backpressured(s) {
+            // Backpressured waiters must drain pending_events before re-admission so they neither
+            // sample past backpressure nor head-of-line block healthy waiters behind them.
+            waiting.push_linear(move s)
+        } else if memory_blocked || live_running_count(running) >= admit_limit || running.len() >= max_seqs {
             waiting.push_linear(move s)
         } else if n == 0u64 || n > capacity {
             let (kept, delivered) = seq_finish_or_queue(
@@ -2349,12 +2509,24 @@ priv fn admit_waiting(
         } else if budget == 0u64 {
             waiting.push_linear(move s)
         } else {
-            let start = admit_prefix_cache(mut s, mut cache, model)
+            if !waiter_may_admit(mut s, running, cache, capacity, reserved_blocks) {
+                // Keep FIFO memory ordering while any running sequence is actively making progress,
+                // but allow healthy waiters that fit into remaining blocks to proceed when all
+                // running sequences are stalled (e.g. backpressured).
+                if !stalled { memory_blocked = true }
+                waiting.push_linear(move s)
+                return
+            }
+            let want_progress = cache.blocks_for_tokens(n)
+            let start = admit_prefix_cache(mut s, mut cache, model, reserved_blocks)
             s.num_computed = start.to_u32()
             s.prev_computed = start.to_u32()
             let max_take = std.num.min(n - start, budget)
             let take = plan_prefill_step_tokens(s, start, start, max_take, cache)
-            if take > 0u64 && alloc_blocks_for_seq(mut s, start + take, mut cache, model) {
+            let have = s.effective_block_count()
+            let need_progress = if want_progress > have { want_progress - have } else { 0u64 }
+            if take > 0u64 && cache.has_available_gpu_blocks(need_progress + reserved_blocks, model) &&
+                alloc_blocks_for_seq(mut s, start + take, mut cache, model) {
                 let seed_err: Option<str> = try {
                     seed_admitted_penalties(s, start, cache.policy.needs_state_anchor(), model)?
                     Option<str>.None
@@ -2382,11 +2554,22 @@ priv fn admit_waiting(
                         s.step_tokens = take.to_u32()
                         budget -= take
                     }
+                    let after_have = s.effective_block_count()
+                    if want_progress > after_have {
+                        reserved_blocks += want_progress - after_have
+                    }
+                    stalled = false
                     running.push_linear(move s)
                 }
             } else {
-                reset_kv(mut s, mut cache, model)
-                memory_blocked = true
+                if start > 0u64 || s.prefix_lease.is_some() || s.effective_block_count() > 0u64 {
+                    reset_kv(mut s, mut cache, model)
+                } else {
+                    s.num_computed = 0u32
+                    s.prev_computed = 0u32
+                    s.fork_capture_target = .None
+                }
+                if !stalled { memory_blocked = true }
                 waiting.push_linear(move s)
             }
         }
@@ -3154,7 +3337,7 @@ priv fn seq_spec_draft_width(
 priv fn batch_wants_speculation(
     model: core.LoadedModel,
     running: Vec<SeqState>,
-    waiting: Vec<SeqState>,
+    has_admissible: bool,
     capacity: u64,
     cfg: EngineConfig,
     admit_limit: u64,
@@ -3162,8 +3345,8 @@ priv fn batch_wants_speculation(
     if !model.speculative_rounds() || cfg.mtp_draft_steps == 0u32 || running.is_empty() {
         return false
     }
-    // If free concurrency slots exist and requests are waiting, admit them first via ordinary step.
-    if !waiting.is_empty() && can_admit_more(running, admit_limit, cfg.max_concurrent) {
+    // If free concurrency slots exist and admissible requests are waiting, admit them first via ordinary step.
+    if has_admissible && can_admit_more(running, admit_limit, cfg.max_concurrent) {
         return false
     }
     let b = running.len()
@@ -3178,9 +3361,7 @@ priv fn batch_wants_speculation(
             return false
         }
         // Eligible if decoding (either already retired with anchor in all_tokens, or sample in pending).
-        let is_dec = s.sample_slot >= 0i32 ||
-            (s.generated_count > 0u32 && s.num_computed.to_u64() + 1u64 == s.all_tokens.len())
-        if !is_dec {
+        if !decoding(s) {
             return false
         }
         let proj_gen = s.generated_count + if s.sample_slot >= 0i32 { 1u32 } else { 0u32 }
@@ -3329,7 +3510,7 @@ priv fn run_speculative_round(
         let target_tokens = pos + widths[i].to_u64() + 1u64
         if !alloc_blocks_for_seq(mut running[i], target_tokens, mut cache, model) {
             for j in 0u64..b {
-                trim_unused_blocks(mut running[j], mut cache)
+                trim_blocks_to(mut running[j], running[j].num_computed.to_u64(), mut cache)
             }
             return false
         }
@@ -3502,7 +3683,7 @@ priv fn run_speculative_round(
                 seq.suffix_ready = suffix_ok
                 seq.prev_computed = pos.to_u32()
                 seq.num_computed = (pos + count).to_u32()
-                trim_unused_blocks(mut seq, mut cache)
+                trim_blocks_to(mut seq, seq.num_computed.to_u64(), mut cache)
                 running.push_linear(move seq)
             }
         }
@@ -3540,17 +3721,22 @@ priv fn step_once(
     )
     cache.poll_async_transfers(model)
     filter_cancelled(mut waiting, mut cache, model)
-    let flushed = flush_running_pending(mut running, mut cache, model)
-    let admit_limit = if waiting.is_empty() {
+    let flushed = flush_waiting_pending(mut waiting, mut cache, model)
+    if flush_running_pending(mut running, mut cache, model) { flushed = true }
+    let first_admissible = first_admissible_waiter(mut waiting, running, cache, capacity, cfg.max_concurrent)
+    let has_admissible = first_admissible < waiting.len()
+    let admit_limit = if !has_admissible {
         cfg.max_concurrent.to_u64()
     } else {
         effective_max_concurrent(running, model, cfg, mut cache, true)
     }
 
     // Path 1: General Speculative Round (drain any pending ordinary ticket first).
-    if batch_wants_speculation(model, running, waiting, capacity, cfg, admit_limit) {
+    if batch_wants_speculation(model, running, has_admissible, capacity, cfg, admit_limit) {
+        let did_drain = false
         let drained_woke = false
         if pending.is_some() {
+            did_drain = true
             let (dw, had_err) = drain_pending_step(model, mut cache, mut running, mut out, mut pending, capacity)
             drained_woke = dw
             if had_err { return dw || flushed }
@@ -3572,9 +3758,11 @@ priv fn step_once(
             return ran || drained_woke || flushed
         }
         // If draining finished all sequences or made them ineligible, continue seamlessly to ordinary scheduling.
-        if drained_woke {
-            flushed = true
-            if !waiting.is_empty() {
+        if drained_woke { flushed = true }
+        if did_drain {
+            first_admissible = first_admissible_waiter(mut waiting, running, cache, capacity, cfg.max_concurrent)
+            has_admissible = first_admissible < waiting.len()
+            if has_admissible {
                 admit_limit = effective_max_concurrent(running, model, cfg, mut cache, true)
             }
         }
@@ -3582,28 +3770,42 @@ priv fn step_once(
 
     // Recurrent state restore, Host L2 transfer, and staged publish commits require an idle compute
     // stream before admitting waiters so newly verified prefixes are visible immediately.
-    if cache.prefix_enabled && pending.is_some() && !waiting.is_empty() &&
+    if cache.prefix_enabled && pending.is_some() && has_admissible &&
         can_admit_more(running, admit_limit, cfg.max_concurrent) &&
         (cache.policy.needs_state_anchor() || cache.state_pool_ok || !cache.pending_staged.is_empty()) {
         let (dw, had_err) = drain_pending_step(model, mut cache, mut running, mut out, mut pending, capacity)
         if had_err { return dw || flushed }
         if dw { flushed = true }
         if flush_running_pending(mut running, mut cache, model) { flushed = true }
-        admit_limit = effective_max_concurrent(running, model, cfg, mut cache, true)
+        first_admissible = first_admissible_waiter(mut waiting, running, cache, capacity, cfg.max_concurrent)
+        has_admissible = first_admissible < waiting.len()
+        admit_limit = if has_admissible {
+            effective_max_concurrent(running, model, cfg, mut cache, true)
+        } else {
+            cfg.max_concurrent.to_u64()
+        }
     }
 
     // Path 2: Ordinary continuous batching step with 1-step CPU/GPU overlap.
     let budget = cfg.max_num_batched_tokens.to_u64()
-    let had_waiters = !waiting.is_empty()
-    schedule_running(mut running, mut waiting, mut cache, model, mut budget, capacity, pending.is_some(), cfg, admit_limit)
-    if !had_waiters && !waiting.is_empty() {
-        admit_limit = effective_max_concurrent(running, model, cfg, mut cache, true)
+    let prev_waiting_len = waiting.len()
+    schedule_running(
+        mut running, mut waiting, mut cache, model, mut budget, capacity,
+        pending.is_some(), cfg, admit_limit, first_admissible,
+    )
+    if waiting.len() != prev_waiting_len {
+        first_admissible = first_admissible_waiter(mut waiting, running, cache, capacity, cfg.max_concurrent)
+        let now_admissible = first_admissible < waiting.len()
+        if !has_admissible && now_admissible {
+            admit_limit = effective_max_concurrent(running, model, cfg, mut cache, true)
+        }
+        has_admissible = now_admissible
     }
     // Reclaim idle GPU checkpoint buffers and oversized working pools before admitting any queued
     // image request while idle under tight VRAM headroom (or broken telemetry).
-    if running.is_empty() && pending.is_none() && !waiting.is_empty() {
+    if running.is_empty() && pending.is_none() && has_admissible {
         let any_waiting_image = for i in 0u64..waiting.len() {
-            if !waiting[i].images.is_empty() { break true }
+            if !seq_backpressured(waiting[i]) && !waiting[i].images.is_empty() { break true }
         } else { false }
         if any_waiting_image {
             let winfo = model.working_pool_info()
@@ -3621,10 +3823,14 @@ priv fn step_once(
             }
         }
     }
-    let admitted_sent = admit_waiting(
-        mut waiting, mut running, mut cache, model, mut budget, capacity,
-        admit_limit, cfg.max_concurrent.to_u64(),
-    )
+    let admitted_sent = if has_admissible {
+        admit_waiting(
+            mut waiting, mut running, mut cache, model, mut budget, capacity,
+            admit_limit, cfg.max_concurrent.to_u64(),
+        )
+    } else {
+        false
+    }
     let sent = admitted_sent || flushed
 
     build_batch(mut running, cache.block_size, mut batch, model.meta.config.vocab_size)
@@ -3791,10 +3997,16 @@ pub fn run_engine_actor(
         }
         if woke {
             EngineNotifier.wake()
-        } else if pending.is_none() && (!running.is_empty() || !cache.inflight_kv_offloads.is_empty() || !cache.inflight_ckpt_offloads.is_empty()) {
+        } else if pending.is_none() && (!running.is_empty() || !waiting.is_empty() ||
+            !cache.inflight_kv_offloads.is_empty() || !cache.inflight_ckpt_offloads.is_empty()) {
             let backpressured = for i in 0u64..running.len() {
                 if !running[i].pending_events.is_empty() || running[i].pending_finish { break true }
             } else { false }
+            if !backpressured {
+                backpressured = for i in 0u64..waiting.len() {
+                    if !waiting[i].pending_events.is_empty() { break true }
+                } else { false }
+            }
             if backpressured {
                 EngineNotifier.wake()
             }
