@@ -460,42 +460,158 @@ __device__ __forceinline__ uint32_t decode_pair_mul1(uint32_t pair, int shift) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-// The packed 4-bit tile has one word per lane. Only the top two pairs
-// need bits from the preceding word in the cyclic stream.
-__device__ __forceinline__ void decode_mul1_4bit(uint32_t word, int lane, uint32_t (&b)[4]) {
-    uint32_t prev = __shfl_sync(0xffffffffu, word, (lane + 31) & 31);
-    b[2] = decode_pair_mul1(word >> 8, 4);
-    b[3] = decode_pair_mul1(word, 4);
-    b[0] = decode_pair_mul1(__funnelshift_r(word, prev, 24), 4);
-    b[1] = decode_pair_mul1(__funnelshift_r(word, prev, 16), 4);
+// Unified register-window decoders for 2.0..4.0 bpw mul1 tiles (rate2 in 4..8).
+// Each tile has 4 * Rate2 <= 32 words, so one 32-bit word per lane covers the whole tile.
+constexpr bool is_mul1_sub4(int rate2) {
+    return rate2 >= 4 && rate2 <= 8;
 }
 
-// Each 3-bit lane spans two adjacent words in a 24-word tile.
-__device__ __forceinline__ int mul1_3bit_word(int lane) {
-    return (3 * lane + 2) >> 2;
+template<class Fn>
+inline void dispatch_mul1_sub4(int rate2, Fn&& fn) {
+    switch (rate2) {
+        case 4: fn(std::integral_constant<int, 4>{}); return;
+        case 5: fn(std::integral_constant<int, 5>{}); return;
+        case 6: fn(std::integral_constant<int, 6>{}); return;
+        case 7: fn(std::integral_constant<int, 7>{}); return;
+        case 8: fn(std::integral_constant<int, 8>{}); return;
+    }
 }
 
-__device__ __forceinline__ void decode_mul1_3bit(
-    uint32_t prev, uint32_t word, int lane, uint32_t (&b)[4]
+template<int Rate2>
+__device__ __forceinline__ int mul1_sub4_word(int lane) {
+    static_assert(Rate2 >= 4 && Rate2 <= 8);
+    return ((4 * lane + 4) * Rate2 - 1) >> 5;
+}
+
+// Extract the 4 aligned 32-bit pair windows from up to 3 consecutive words (w0, w1, w2),
+// where w2 holds the highest word touched by this lane.
+template<int Rate2>
+__device__ __forceinline__ void mul1_sub4_pair_windows(
+    uint32_t w0, uint32_t w1, uint32_t w2, int lane, uint32_t (&p)[4]
 ) {
-    const int shift = ((lane + 1) & 3) * 8;
-    uint32_t lo = __funnelshift_r(word, prev, shift);
-    uint32_t hi = prev >> shift;
-    b[0] = decode_pair_mul1(__funnelshift_r(lo, hi, 18), 3);
-    b[1] = decode_pair_mul1(lo >> 12, 3);
-    b[2] = decode_pair_mul1(lo >> 6, 3);
-    b[3] = decode_pair_mul1(lo, 3);
+    static_assert(Rate2 >= 4 && Rate2 <= 8);
+    if constexpr (Rate2 == 4) {
+        const int shift = ((lane & 1) ^ 1) * 16;
+        const uint32_t lo = __funnelshift_r(w2, w1, shift);
+        p[0] = lo >> 12;
+        p[1] = lo >> 8;
+        p[2] = lo >> 4;
+        p[3] = lo;
+    } else if constexpr (Rate2 == 5) {
+        const int shift = (-(4 * lane + 4) * 5) & 31;
+        const uint32_t lo = __funnelshift_r(w2, w1, shift);
+        const uint32_t hi = w1 >> shift;
+        p[0] = __funnelshift_r(lo, hi, 15);
+        p[1] = lo >> 10;
+        p[2] = lo >> 5;
+        p[3] = lo;
+    } else if constexpr (Rate2 == 6) {
+        const int shift = ((lane + 1) & 3) * 8;
+        const uint32_t lo = __funnelshift_r(w2, w1, shift);
+        const uint32_t hi = w1 >> shift;
+        p[0] = __funnelshift_r(lo, hi, 18);
+        p[1] = lo >> 12;
+        p[2] = lo >> 6;
+        p[3] = lo;
+    } else if constexpr (Rate2 == 7) {
+        const int shift = (-(4 * lane + 4) * 7) & 31;
+        const uint32_t lo = __funnelshift_r(w2, w1, shift);
+        const uint32_t hi = __funnelshift_r(w1, w0, shift);
+        p[0] = __funnelshift_r(lo, hi, 21);
+        p[1] = __funnelshift_r(lo, hi, 14);
+        p[2] = lo >> 7;
+        p[3] = lo;
+    } else {
+        p[0] = __funnelshift_r(w2, w1, 24);
+        p[1] = __funnelshift_r(w2, w1, 16);
+        p[2] = w2 >> 8;
+        p[3] = w2;
+    }
+}
+
+// Each lane holds tile[mul1_sub4_word<Rate2>(lane)]. Fetch preceding words via warp shuffle.
+template<int Rate2>
+__device__ __forceinline__ void mul1_sub4_warp_windows(uint32_t word, int lane, uint32_t (&p)[4]) {
+    static_assert(Rate2 >= 4 && Rate2 <= 8);
+    int src1;
+    if constexpr (Rate2 == 4) src1 = (lane - 2) & 31;
+    else if constexpr (Rate2 == 5) src1 = (lane - 1 - ((0xa4u >> (lane & 7)) & 1u)) & 31;
+    else if constexpr (Rate2 == 6) src1 = (lane - 1 - ((lane & 3) == 3)) & 31;
+    else if constexpr (Rate2 == 7) src1 = (lane - 1 - ((lane & 7) == 7)) & 31;
+    else src1 = (lane - 1) & 31;
+    const uint32_t w1 = __shfl_sync(0xffffffffu, word, src1);
+    uint32_t w0 = 0u;
+    if constexpr (Rate2 == 7) {
+        const int src2 = (lane - 2 - ((0x81u >> (lane & 7)) & 1u)) & 31;
+        w0 = __shfl_sync(0xffffffffu, word, src2);
+    }
+    mul1_sub4_pair_windows<Rate2>(w0, w1, word, lane, p);
+}
+
+template<int Rate2>
+__device__ __forceinline__ void decode_mul1_sub4_warp(uint32_t word, int lane, uint32_t (&b)[4]) {
+    constexpr int ps = (Rate2 + 1) / 2;
+    uint32_t p[4];
+    mul1_sub4_warp_windows<Rate2>(word, lane, p);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) b[i] = decode_pair_mul1(p[i], ps);
+}
+
+// Lanes 0..(4*Rate2-1) hold contiguous tile[lane]. Gather needed words via warp shuffle.
+template<int Rate2>
+__device__ __forceinline__ void decode_mul1_sub4_contig(uint32_t word, int lane, uint32_t (&b)[4]) {
+    if constexpr (Rate2 == 8) {
+        decode_mul1_sub4_warp<8>(word, lane, b);
+    } else {
+        constexpr int step = 4 * Rate2;
+        constexpr int ps = (Rate2 + 1) / 2;
+        const int hi = mul1_sub4_word<Rate2>(lane);
+        const int lo1 = hi ? (hi - 1) : (step - 1);
+        const uint32_t w2 = __shfl_sync(0xffffffffu, word, hi);
+        const uint32_t w1 = __shfl_sync(0xffffffffu, word, lo1);
+        uint32_t w0 = 0u;
+        if constexpr (Rate2 == 7) {
+            const int lo2 = lo1 ? (lo1 - 1) : (step - 1);
+            w0 = __shfl_sync(0xffffffffu, word, lo2);
+        }
+        uint32_t p[4];
+        mul1_sub4_pair_windows<Rate2>(w0, w1, w2, lane, p);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) b[i] = decode_pair_mul1(p[i], ps);
+    }
+}
+
+constexpr bool is_mul1_dense(int rate2) {
+    return rate2 == 8 || rate2 == 10 || rate2 == 12;
+}
+
+template<class Fn>
+inline void dispatch_mul1_dense(int rate2, Fn&& fn) {
+    switch (rate2) {
+        case 8:  fn(std::integral_constant<int, 8>{});  return;
+        case 10: fn(std::integral_constant<int, 10>{}); return;
+        case 12: fn(std::integral_constant<int, 12>{}); return;
+    }
+}
+
+template<int Rate>
+__device__ __forceinline__ int raw3_word(int lane) {
+    static_assert(Rate == 10 || Rate == 12);
+    return Rate == 10 ? ((5 * lane) >> 2) : ((3 * lane) >> 1);
 }
 
 template<int Rate>
 __device__ __forceinline__ RawWords3 load_raw3(const uint32_t* __restrict__ tile, int lane) {
-    if constexpr (Rate == 10) {
-        const int base = (5 * lane) >> 2;
-        return {__ldg(tile + (base ? base - 1 : 39)), __ldg(tile + base), __ldg(tile + base + 1)};
-    } else {
-        const int base = (3 * lane) >> 1;
-        return {__ldg(tile + (base ? base - 1 : 47)), __ldg(tile + base), __ldg(tile + base + 1)};
-    }
+    constexpr int step = 4 * Rate;
+    const int base = raw3_word<Rate>(lane);
+    return {__ldg(tile + (base ? base - 1 : step - 1)), __ldg(tile + base), __ldg(tile + base + 1)};
+}
+
+template<int Rate>
+__device__ __forceinline__ RawWords3 load_smem_raw3(const uint32_t* smem_tile, int lane) {
+    constexpr int step = 4 * Rate;
+    const int base = raw3_word<Rate>(lane);
+    return {smem_tile[base ? base - 1 : step - 1], smem_tile[base], smem_tile[base + 1]};
 }
 
 template<int Rate>
@@ -519,6 +635,22 @@ __device__ __forceinline__ void decode_raw3(RawWords3 r, int lane, uint32_t (&b)
         b[2] = decode_pair_mul1(__funnelshift_r(w2, w1, 28), 6);
         b[3] = decode_pair_mul1(__funnelshift_r(w2, w1, 16), 6);
     }
+}
+
+template<int Rate>
+__device__ __forceinline__ void decode_mul1_dense_gmem(
+    const uint32_t* __restrict__ tile, int lane, uint32_t (&b)[4]
+) {
+    if constexpr (Rate == 8) decode_mul1_sub4_warp<8>(__ldg(tile + lane), lane, b);
+    else decode_raw3<Rate>(load_raw3<Rate>(tile, lane), lane, b);
+}
+
+template<int Rate>
+__device__ __forceinline__ void decode_mul1_dense_smem(
+    const uint32_t* smem_tile, int lane, uint32_t (&b)[4]
+) {
+    if constexpr (Rate == 8) decode_mul1_sub4_warp<8>(smem_tile[lane], lane, b);
+    else decode_raw3<Rate>(load_smem_raw3<Rate>(smem_tile, lane), lane, b);
 }
 
 // Each compute stream owns its scratch and one padded counter per output group.
@@ -579,11 +711,6 @@ __device__ __forceinline__ void reduce_ordered_f4(const float* __restrict__ base
         float4 p = __ldcg(reinterpret_cast<const float4*>(base + s * 128));
         v[0] += p.x; v[1] += p.y; v[2] += p.z; v[3] += p.w;
     }
-}
-
-__device__ __forceinline__ RawWords3 load_smem_raw3_r10(const uint32_t* smem_tile, int lane) {
-    const int base = (5 * lane) >> 2;
-    return {smem_tile[base ? base - 1 : 39], smem_tile[base], smem_tile[base + 1]};
 }
 
 template<class Output>
@@ -678,7 +805,7 @@ __global__ void project_mul1_4bit(const fp16* __restrict__ x, Product product, i
     for (int j = 0; j < Tiles; ++j) {
         const auto* p = reinterpret_cast<const uint32_t*>(data + j * 16);
         uint32_t a[4] = {p[0], p[0], p[4], p[4]}, b[4];
-        decode_mul1_4bit(words[j], lane, b);
+        decode_mul1_sub4_warp<8>(words[j], lane, b);
         mma_m16n8k16<fp16>(lo, a, b[0], b[1]);
         mma_m16n8k16<fp16>(hi, a, b[2], b[3]);
     }
@@ -761,7 +888,7 @@ void fused_splitk_product(const fp16* __restrict__ x, Product product, const fp1
     };
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    if constexpr (Rate == 10 && KBlocks == 2 && !Single && WN == 8 && WK == 1 && NT == 1) {
+    if constexpr (KBlocks == 2 && !Single && WN == 8 && WK == 1 && NT == 1) {
         // Five K-tiles in flight. The sixth buffer keeps the next write disjoint
         // from the current read until the following block-wide barrier.
         constexpr int stages = 6;
@@ -790,7 +917,7 @@ void fused_splitk_product(const fp16* __restrict__ x, Product product, const fp1
             else asm volatile("cp.async.wait_group 0;\n" ::: "memory");
             __syncthreads();
             if (j + stages - 1 < 16) issue_stage(j + stages - 1);
-            RawWords3 cur[NT] = {load_smem_raw3_r10(&s_tiles[j % stages][warp_id * step], lane)};
+            RawWords3 cur[NT] = {load_smem_raw3<Rate>(&s_tiles[j % stages][warp_id * step], lane)};
             mma_step(s_x[j >> 3][r_idx], j & 7, false, 0, cur);
         }
     } else
@@ -806,7 +933,7 @@ void fused_splitk_product(const fp16* __restrict__ x, Product product, const fp1
         for (int j = 0; j < 16; ++j) {
             mma_step(s_x[j / 8][r_idx], j % 8, j < 15, k_first * 8 + j + 1, pre);
         }
-    } else if constexpr (Rate == 10 && KBlocks == 1 && WK == 1 && PartialOnly) {
+    } else if constexpr (KBlocks == 1 && WK == 1 && PartialOnly) {
         // Two-ahead weight prefetch overlaps DRAM latency across all 8 K-tiles.
         RawWords3 pre0[NT], pre1[NT];
         preload_k(k_first * 8, pre0);
@@ -963,7 +1090,7 @@ void launch_small_rows(cudaStream_t stream, const Matrix& m, int rows, int input
         }
     };
     using One = std::integral_constant<int, 1>;
-    if constexpr (Rate == 10 && Book == 2) {
+    if constexpr (Book == 2) {
         if (sp == k128) {
             if (sp == 16) return run(One{}, std::integral_constant<int, 16>{});
             if (sp == 32) return run(One{}, std::integral_constant<int, 32>{});
@@ -1023,20 +1150,23 @@ inline bool project_pair(cudaStream_t stream, const Matrix& a, const Matrix& b, 
                          bool verify = false) {
     if (rows < 1 || (rows > 8 && !verify) || inputs != 2048 || a.outputs != 512 || b.outputs != 512 ||
         a.parts() != 1 || b.parts() != 1 || a.codebook != 2 || b.codebook != 2 ||
-        a.rate2 != b.rate2 || (a.rate2 != 10 && a.rate2 != 8)) return false;
+        a.rate2 != b.rate2 || !is_mul1_dense(a.rate2)) return false;
     static_assert(extra_partials >= 8 * 512 * 2 * 32);
-    const int sp = a.rate2 == 10 ? 16 : 32;
+    const int sp = a.rate2 == 8 ? 32 : 16;
     float* p = scratch.partial.as<float>();
     auto reduce = sp == 16 ? finish_pair<16> : finish_pair<32>;
     for (int i = 0; i < rows; i += 8) {
         const int n = std::min(rows - i, 8);
         SplitPair pair{{a, p}, {b, p + n * 512 * sp}};
         const auto* src = x + i * inputs;
-        if (a.rate2 == 10) {
+        if (a.rate2 == 8) {
+            project_mul1_4bit<4, false><<<dim3(4, 2, sp), 256, 0, stream>>>(src, pair, n, inputs);
+        } else if (a.rate2 == 10) {
             fused_splitk_product<10, false, 2, 4, 1, fp16, 1, 16, true>
                 <<<dim3(16, 2, sp), 256, 0, stream>>>(src, pair, nullptr, nullptr, n, inputs, 512, 512, false, nullptr);
         } else {
-            project_mul1_4bit<4, false><<<dim3(4, 2, sp), 256, 0, stream>>>(src, pair, n, inputs);
+            fused_splitk_product<12, false, 2, 4, 1, fp16, 1, 16, true>
+                <<<dim3(16, 2, sp), 256, 0, stream>>>(src, pair, nullptr, nullptr, n, inputs, 512, 512, false, nullptr);
         }
         reduce<<<dim3(4, n, dst1 ? 2 : 1), 32, 0, stream>>>(
             p, a.svh.as<fp16>(), b.svh.as<fp16>(), dst0 + i * 512, dst1 ? dst1 + i * 512 : nullptr);
@@ -1054,13 +1184,22 @@ void project(cudaStream_t stream, const Matrix& m, int total, int inputs, int st
     const bool mul1 = !gate && m.parts() == 1 && m.codebook == 2 &&
         inputs > 0 && m.outputs > 0 && (inputs & 127) == 0 && (m.outputs & 127) == 0;
     if (mul1 && total > 0 && total <= 8 && m.rate2 == 8) {
+        const int n128 = m.outputs >> 7;
+        if (n128 >= kMaxCounterGroups) {
+            auto kernel = total == 1
+                ? fused_single_project<8, 2, true, Output>
+                : fused_single_project<8, 2, false, Output>;
+            kernel<<<dim3(n128, 1, 1), 128, 0, stream>>>(
+                x, m.suh.as<fp16>(), m.trellis.as<uint32_t>(), m.svh.as<fp16>(), y,
+                total, inputs, m.outputs, stride, residual);
+            return;
+        }
         const int sp = splits(total, inputs, m.outputs);
         if (sp == 16 || sp == 32) {
             auto launch = [&](auto kernel) {
-                const int groups = m.outputs >> 7;
-                kernel<<<dim3(groups, 1, sp), 256, 0, stream>>>(x, {m, partial}, total, inputs);
+                kernel<<<dim3(n128, 1, sp), 256, 0, stream>>>(x, {m, partial}, total, inputs);
                 auto reduce = sp == 16 ? finish_splitk<16, Output> : finish_splitk<32, Output>;
-                reduce<<<dim3(groups, total), 32, 0, stream>>>(partial, m.svh.as<fp16>(), y, stride, residual);
+                reduce<<<dim3(n128, total), 32, 0, stream>>>(partial, m.svh.as<fp16>(), y, stride, residual);
             };
             if (inputs == 128 * sp) return launch(total == 1 ? project_mul1_4bit<8, true> : project_mul1_4bit<8, false>);
             if (inputs == 64 * sp) return launch(total == 1 ? project_mul1_4bit<4, true> : project_mul1_4bit<4, false>);
@@ -1075,8 +1214,11 @@ void project(cudaStream_t stream, const Matrix& m, int total, int inputs, int st
         }
         return;
     }
-    if (mul1 && total > 32 && m.rate2 == 10) {
-        prefill::project_prefill_10_2(stream, m, total, inputs, stride, x, y, transformed, partial, residual);
+    if (mul1 && total > 32 && is_mul1_dense(m.rate2)) {
+        dispatch_mul1_dense(m.rate2, [&](auto rate_tag) {
+            prefill::project_prefill_mul1<decltype(rate_tag)::value>(
+                stream, m, total, inputs, stride, x, y, transformed, partial, residual);
+        });
         return;
     }
     const Matrix& first = gate ? *gate : m;

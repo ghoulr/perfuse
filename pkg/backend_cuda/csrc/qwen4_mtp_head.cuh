@@ -5,7 +5,7 @@ namespace qwen4_mtp {
 using fp16 = __half;
 
 // ============================================================================
-// Dynamic Vocab-Block EXL3 6-bit Draft Head (MTP Rounds Only)
+// Dynamic Vocab-Block EXL3 4/5/6-bit Draft Head (MTP Rounds Only)
 // ============================================================================
 //
 // Accelerates autoregressive MTP draft candidate generation by evaluating only
@@ -42,9 +42,9 @@ __device__ __forceinline__ uint16_t float_to_ord16(float x) {
     return static_cast<uint16_t>(ord >> 16);
 }
 
-// Shared intra-block split-K EXL3 6-bit mul1 body over per-row selected 128-column blocks.
-template<int WK, bool WriteLogits>
-__device__ __forceinline__ void mtp_subset_head_6bit_mul1_body(
+// Shared intra-block split-K EXL3 4/5/6-bit mul1 body over per-row selected 128-column blocks.
+template<int Rate, int WK, bool WriteLogits>
+__device__ __forceinline__ void mtp_subset_head_mul1_body(
     const fp16* __restrict__ x,
     const fp16* __restrict__ suh,
     const uint32_t* __restrict__ trellis,
@@ -61,7 +61,7 @@ __device__ __forceinline__ void mtp_subset_head_6bit_mul1_body(
 ) {
     constexpr int WN = 4;
     constexpr int NT = 2;
-    constexpr int STEP = 48; // 4 * rate2 (rate2 == 12)
+    constexpr int STEP = 4 * Rate;
     constexpr int TOTAL_W = WN * WK;
 
     const int warp_id = threadIdx.x >> 5;
@@ -101,7 +101,7 @@ __device__ __forceinline__ void mtp_subset_head_6bit_mul1_body(
         for (int n = 0; n < NT; ++n) {
             uint32_t b[4];
             const auto* tile = trellis + (static_cast<size_t>(k) * cols + first_col + n) * STEP;
-            exl3::fragment<12, 2>(tile, lane, 12, 2, b);
+            exl3::decode_mul1_dense_gmem<Rate>(tile, lane, b);
             mma_m16n8k16<fp16>(sum[n][0], a, b[0], b[1]);
             mma_m16n8k16<fp16>(sum[n][1], a, b[2], b[3]);
         }
@@ -167,12 +167,12 @@ __device__ __forceinline__ void mtp_subset_head_6bit_mul1_body(
     }
 }
 
-// Intra-block split-K EXL3 6-bit mul1 projection over per-row selected
+// Intra-block split-K EXL3 4/5/6-bit mul1 projection over per-row selected
 // 128-column blocks, with fused block-level FP16 argmax (no logits write).
 // Grid: dim3(active_blocks, num_rows), Block: 128 * WK.
-template<int WK>
+template<int Rate, int WK>
 __global__ __launch_bounds__(128 * WK, WK == 4 ? 2 : 4)
-void mtp_subset_head_6bit_mul1_kernel(
+void mtp_subset_head_mul1_kernel(
     const fp16* __restrict__ x,
     const fp16* __restrict__ suh,
     const uint32_t* __restrict__ trellis,
@@ -186,18 +186,18 @@ void mtp_subset_head_6bit_mul1_kernel(
     int active_blocks,
     bool single_seq_slot = true
 ) {
-    mtp_subset_head_6bit_mul1_body<WK, false>(
+    mtp_subset_head_mul1_body<Rate, WK, false>(
         x, suh, trellis, svh, active_blocks_pool, seq_slot_ptr,
         blk_max_val, blk_max_idx, nullptr, inputs, outputs, active_blocks, single_seq_slot);
 }
 
-// Intra-block split-K EXL3 6-bit mul1 projection over per-row selected
+// Intra-block split-K EXL3 4/5/6-bit mul1 projection over per-row selected
 // 128-column blocks, writing compact FP16 subset logits [num_rows, active_blocks * 128]
 // for lossless stochastic (T > 0) or penalized speculative drafting.
 // Grid: dim3(active_blocks, num_rows), Block: 128 * WK.
-template<int WK>
+template<int Rate, int WK>
 __global__ __launch_bounds__(128 * WK, WK == 4 ? 2 : 4)
-void mtp_subset_head_6bit_mul1_logits_kernel(
+void mtp_subset_head_mul1_logits_kernel(
     const fp16* __restrict__ x,
     const fp16* __restrict__ suh,
     const uint32_t* __restrict__ trellis,
@@ -210,7 +210,7 @@ void mtp_subset_head_6bit_mul1_logits_kernel(
     int active_blocks,
     bool single_seq_slot = true
 ) {
-    mtp_subset_head_6bit_mul1_body<WK, true>(
+    mtp_subset_head_mul1_body<Rate, WK, true>(
         x, suh, trellis, svh, active_blocks_pool, seq_slot_ptr,
         nullptr, nullptr, out_logits, inputs, outputs, active_blocks, single_seq_slot);
 }
@@ -405,7 +405,7 @@ struct DraftHeadState {
             && st.lm_head.quantized.size() == 1
             && st.lm_head.quantized[0].parts() == 1
             && st.lm_head.quantized[0].codebook == 2
-            && st.lm_head.quantized[0].rate2 == 12
+            && exl3::is_mul1_dense(st.lm_head.quantized[0].rate2)
             && st.lm_head.inputs > 0 && st.lm_head.inputs <= HEAD_MAX_INPUTS
             && (st.lm_head.inputs & 127) == 0
             && vocab_size > 0 && (vocab_size & 127) == 0
@@ -586,11 +586,13 @@ struct DraftHeadState {
         int num_rows = 1
     ) {
         const int M = view.active_blocks;
-        mtp_subset_head_6bit_mul1_kernel<4><<<dim3(M, num_rows), 512, 0, stream>>>(
-            hidden, lm_head.suh.as<fp16>(), lm_head.trellis.as<uint32_t>(),
-            lm_head.svh.as<fp16>(), view.active_blocks_pool, view.seq_slot_ptr,
-            view.blk_max_val, view.blk_max_idx, inputs, lm_head.outputs, M, view.single_seq_slot);
-        check_cuda(cudaGetLastError(), "mtp_subset_head_6bit_mul1_kernel");
+        exl3::dispatch_mul1_dense(lm_head.rate2, [&](auto rate_tag) {
+            mtp_subset_head_mul1_kernel<decltype(rate_tag)::value, 4><<<dim3(M, num_rows), 512, 0, stream>>>(
+                hidden, lm_head.suh.as<fp16>(), lm_head.trellis.as<uint32_t>(),
+                lm_head.svh.as<fp16>(), view.active_blocks_pool, view.seq_slot_ptr,
+                view.blk_max_val, view.blk_max_idx, inputs, lm_head.outputs, M, view.single_seq_slot);
+        });
+        check_cuda(cudaGetLastError(), "mtp_subset_head_mul1_kernel");
 
         mtp_head_reduce_argmax_kernel<<<num_rows, 256, 0, stream>>>(
             view.blk_max_val, view.blk_max_idx, out_token, M);
@@ -607,11 +609,13 @@ struct DraftHeadState {
         int num_rows = 1
     ) {
         const int M = view.active_blocks;
-        mtp_subset_head_6bit_mul1_logits_kernel<4><<<dim3(M, num_rows), 512, 0, stream>>>(
-            hidden, lm_head.suh.as<fp16>(), lm_head.trellis.as<uint32_t>(),
-            lm_head.svh.as<fp16>(), view.active_blocks_pool, view.seq_slot_ptr,
-            out_logits, inputs, lm_head.outputs, M, view.single_seq_slot);
-        check_cuda(cudaGetLastError(), "mtp_subset_head_6bit_mul1_logits_kernel");
+        exl3::dispatch_mul1_dense(lm_head.rate2, [&](auto rate_tag) {
+            mtp_subset_head_mul1_logits_kernel<decltype(rate_tag)::value, 4><<<dim3(M, num_rows), 512, 0, stream>>>(
+                hidden, lm_head.suh.as<fp16>(), lm_head.trellis.as<uint32_t>(),
+                lm_head.svh.as<fp16>(), view.active_blocks_pool, view.seq_slot_ptr,
+                out_logits, inputs, lm_head.outputs, M, view.single_seq_slot);
+        });
+        check_cuda(cudaGetLastError(), "mtp_subset_head_mul1_logits_kernel");
     }
 };
 

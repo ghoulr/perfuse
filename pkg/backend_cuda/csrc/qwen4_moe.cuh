@@ -609,19 +609,12 @@ __device__ __forceinline__ void moe_grouped_ldmatrix_x4(uint32_t (&a)[4], const 
 
 template<int Rate>
 __device__ __forceinline__ int moe_grouped_word(int lane) {
-    static_assert(Rate == 6 || Rate == 8);
-    return Rate == 8 ? lane : exl3::mul1_3bit_word(lane);
+    return exl3::mul1_sub4_word<Rate>(lane);
 }
 
 template<int Rate>
 __device__ __forceinline__ void moe_grouped_decode_mul1(uint32_t word, int lane, uint32_t (&b)[4]) {
-    if constexpr (Rate == 8) {
-        exl3::decode_mul1_4bit(word, lane, b);
-    } else {
-        // Lanes 0..3 load words 0, 1, 2, 2. Fetch the preceding word with one shuffle.
-        int src = (lane - 1 - ((lane & 3) == 3)) & 31;
-        exl3::decode_mul1_3bit(__shfl_sync(0xffffffffu, word, src), word, lane, b);
-    }
+    exl3::decode_mul1_sub4_warp<Rate>(word, lane, b);
 }
 
 // Bit-identical interleaved pair had128 hiding warp-shuffle latency across gate and up.
@@ -652,7 +645,7 @@ __device__ __forceinline__ void moe_grouped_had128_pair(float (&vg)[4], float (&
     }
 }
 
-// Specialized 8-warp (4 Gate + 4 Up) fused Gate+Up EXL3 3/4-bit mul1 kernel.
+// Specialized 8-warp (4 Gate + 4 Up) fused Gate+Up EXL3 2.0..4.0-bit mul1 kernel.
 // NB_CTA=2 computes 256 output columns per CTA (halving redundant x loads and input Hadamards),
 // uses in-place ring-buffer trellis prefetching, ldmatrix.x4, and hoisted m1 specialization.
 template<int Rate, int NB_CTA, bool UseCS, bool DblBuf, int MinBlocks>
@@ -930,7 +923,7 @@ __global__ void moe_grouped_gate_up_mul1_kernel(
     }
 }
 
-// Specialized grouped Down EXL3 3/4-bit mul1 kernel with double-buffered smem, ldmatrix.x4,
+// Specialized grouped Down EXL3 2.0..4.0-bit mul1 kernel with double-buffered smem, ldmatrix.x4,
 // selective L2 caching (when !ForceCS, cache multi-tile hot experts and stream cold experts),
 // ring-buffer prefetch, and H-slicing.
 template<int Rate, bool ForceCS>
@@ -1167,7 +1160,7 @@ inline void launch_moe_grouped_gate_up(
 ) {
     const int rate = gate_tab.uniform_rate2;
     if (gate_tab.uniform && up_tab.uniform && gate_tab.uniform_book == 2 && up_tab.uniform_book == 2 &&
-        rate == up_tab.uniform_rate2 && (rate == 6 || rate == 8)) {
+        rate == up_tab.uniform_rate2 && exl3::is_mul1_sub4(rate)) {
         auto call_mul1 = [&](auto kernel, int nb_cta) {
             dim3 grid(I / (128 * nb_cta), max_tiles);
             kernel<<<grid, 256, 0, stream>>>(
@@ -1181,7 +1174,7 @@ inline void launch_moe_grouped_gate_up(
         };
         auto launch = [&](auto rate_tag) {
             constexpr int Rate = decltype(rate_tag)::value;
-            if (I % 256 == 0 && cm > E * (Rate == 6 ? 12 : 5)) {
+            if (I % 256 == 0 && cm > E * (Rate <= 6 ? 12 : 5)) {
                 static const bool carveout_set = []() {
                     check_cuda(
                         cudaFuncSetAttribute(
@@ -1197,36 +1190,20 @@ inline void launch_moe_grouped_gate_up(
                 call_mul1(moe_grouped_gate_up_mul1_kernel<Rate, 1, true, false, 3>, 1);
             }
         };
-        if (rate == 6) launch(std::integral_constant<int, 6>{});
-        else launch(std::integral_constant<int, 8>{});
+        exl3::dispatch_mul1_sub4(rate, launch);
         check_cuda(cudaGetLastError(), "moe_grouped_gate_up_mul1_kernel");
         return;
     }
 
     dim3 grid(I / 128, max_tiles);
-    auto call = [&](auto kernel) {
-        kernel<<<grid, 128, 0, stream>>>(
-            x, sc.sorted_m.as<int32_t>(), sc.tile_expert.as<int32_t>(),
-            sc.tile_start.as<int32_t>(), sc.tile_count.as<int32_t>(), sc.num_tiles.as<int32_t>(),
-            gate_tab.trellis.as<const uint32_t*>(), gate_tab.suh.as<const fp16*>(),
-            gate_tab.svh.as<const fp16*>(), gate_tab.rate2.as<int32_t>(), gate_tab.book.as<int32_t>(),
-            up_tab.trellis.as<const uint32_t*>(), up_tab.suh.as<const fp16*>(),
-            up_tab.svh.as<const fp16*>(), up_tab.rate2.as<int32_t>(), up_tab.book.as<int32_t>(),
-            down_tab.suh.as<const fp16*>(), x_rot_down, H, I, K, t_offset);
-    };
-    if (gate_tab.uniform && up_tab.uniform &&
-        gate_tab.uniform_rate2 == up_tab.uniform_rate2 &&
-        gate_tab.uniform_book == up_tab.uniform_book) {
-        if (gate_tab.uniform_rate2 == 8 && gate_tab.uniform_book == 1) {
-            call(moe_grouped_gate_up_kernel<8, 1, 8, 1>);
-        } else if (gate_tab.uniform_rate2 == 6 && gate_tab.uniform_book == 1) {
-            call(moe_grouped_gate_up_kernel<6, 1, 6, 1>);
-        } else {
-            call(moe_grouped_gate_up_kernel<0, -1, 0, -1>);
-        }
-    } else {
-        call(moe_grouped_gate_up_kernel<0, -1, 0, -1>);
-    }
+    moe_grouped_gate_up_kernel<0, -1, 0, -1><<<grid, 128, 0, stream>>>(
+        x, sc.sorted_m.as<int32_t>(), sc.tile_expert.as<int32_t>(),
+        sc.tile_start.as<int32_t>(), sc.tile_count.as<int32_t>(), sc.num_tiles.as<int32_t>(),
+        gate_tab.trellis.as<const uint32_t*>(), gate_tab.suh.as<const fp16*>(),
+        gate_tab.svh.as<const fp16*>(), gate_tab.rate2.as<int32_t>(), gate_tab.book.as<int32_t>(),
+        up_tab.trellis.as<const uint32_t*>(), up_tab.suh.as<const fp16*>(),
+        up_tab.svh.as<const fp16*>(), up_tab.rate2.as<int32_t>(), up_tab.book.as<int32_t>(),
+        down_tab.suh.as<const fp16*>(), x_rot_down, H, I, K, t_offset);
     check_cuda(cudaGetLastError(), "moe_grouped_gate_up_kernel");
 }
 
@@ -1240,7 +1217,7 @@ inline void launch_moe_grouped_down_slice(
 ) {
     dim3 grid(H_slice / 128, max_tiles);
     const int rate = down_tab.uniform_rate2;
-    if (down_tab.uniform && down_tab.uniform_book == 2 && (rate == 6 || rate == 8)) {
+    if (down_tab.uniform && down_tab.uniform_book == 2 && exl3::is_mul1_sub4(rate)) {
         auto launch_dn = [&](auto kernel) {
             kernel<<<grid, 128, 0, stream>>>(
                 x_rot_down, sc.sorted_m.as<int32_t>(),
@@ -1249,32 +1226,21 @@ inline void launch_moe_grouped_down_slice(
                 down_tab.trellis.as<const uint32_t*>(), down_tab.svh.as<const fp16*>(),
                 down_out, I, H, n_block_offset, H_slice);
         };
-        if (rate == 6) {
-            launch_dn(moe_grouped_down_mul1_kernel<6, true>);
-        } else if (H_slice < H) {
-            launch_dn(moe_grouped_down_mul1_kernel<8, true>);
-        } else {
-            launch_dn(moe_grouped_down_mul1_kernel<8, false>);
-        }
+        exl3::dispatch_mul1_sub4(rate, [&](auto rate_tag) {
+            constexpr int Rate = decltype(rate_tag)::value;
+            if (Rate <= 6 || H_slice < H) launch_dn(moe_grouped_down_mul1_kernel<Rate, true>);
+            else launch_dn(moe_grouped_down_mul1_kernel<Rate, false>);
+        });
         check_cuda(cudaGetLastError(), "moe_grouped_down_mul1_kernel");
         return;
     }
-    auto call = [&](auto kernel) {
-        kernel<<<grid, 128, 0, stream>>>(
-            x_rot_down, sc.sorted_m.as<int32_t>(),
-            sc.tile_expert.as<int32_t>(), sc.tile_start.as<int32_t>(),
-            sc.tile_count.as<int32_t>(), sc.num_tiles.as<int32_t>(),
-            down_tab.trellis.as<const uint32_t*>(), down_tab.svh.as<const fp16*>(),
-            down_tab.rate2.as<int32_t>(), down_tab.book.as<int32_t>(),
-            down_out, I, H, n_block_offset, H_slice);
-    };
-    if (down_tab.uniform && down_tab.uniform_rate2 == 8 && down_tab.uniform_book == 1) {
-        call(moe_grouped_down_kernel<8, 1>);
-    } else if (down_tab.uniform && down_tab.uniform_rate2 == 6 && down_tab.uniform_book == 1) {
-        call(moe_grouped_down_kernel<6, 1>);
-    } else {
-        call(moe_grouped_down_kernel<0, -1>);
-    }
+    moe_grouped_down_kernel<0, -1><<<grid, 128, 0, stream>>>(
+        x_rot_down, sc.sorted_m.as<int32_t>(),
+        sc.tile_expert.as<int32_t>(), sc.tile_start.as<int32_t>(),
+        sc.tile_count.as<int32_t>(), sc.num_tiles.as<int32_t>(),
+        down_tab.trellis.as<const uint32_t*>(), down_tab.svh.as<const fp16*>(),
+        down_tab.rate2.as<int32_t>(), down_tab.book.as<int32_t>(),
+        down_out, I, H, n_block_offset, H_slice);
     check_cuda(cudaGetLastError(), "moe_grouped_down_kernel");
 }
 

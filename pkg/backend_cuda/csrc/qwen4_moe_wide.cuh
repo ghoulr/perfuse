@@ -133,8 +133,9 @@ __device__ __forceinline__ void moe_wide_xform128_pair_swz(
 // Each CTA handles one or more of the eight K partitions. With a single
 // CTA, all eight sums stay in shared memory. Otherwise the last CTA to
 // finish reads the partials in the same order as the small decode kernel.
+template<int Rate2>
 __global__ __launch_bounds__(256, 4)
-void moe_wide_r6_gate_up_kernel(
+void moe_wide_gate_up_kernel(
     const fp16* __restrict__ x,
     MoeWideScratch* __restrict__ sc,
     const uint32_t* const* __restrict__ trs_g,
@@ -161,7 +162,7 @@ void moe_wide_r6_gate_up_kernel(
 
     constexpr int TOTAL_W = 8;
     constexpr int NT = 2;
-    constexpr int STEP = 24;
+    constexpr int STEP = 4 * Rate2;
 
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -200,7 +201,7 @@ void moe_wide_r6_gate_up_kernel(
             const int kb = sp * 2 + kb_sub;
             const int k0 = kb * 8;
             const uint32_t* tile_ptr = tr + (static_cast<size_t>(k0) * cols + n_tile_base) * STEP
-                                     + moe_grouped_word<6>(lane);
+                                     + moe_grouped_word<Rate2>(lane);
 
             uint32_t w0 = cold_tile ? moe_grouped_ld_cs_u32(tile_ptr)        : *tile_ptr;
             uint32_t w1 = cold_tile ? moe_grouped_ld_cs_u32(tile_ptr + STEP) : *(tile_ptr + STEP);
@@ -234,11 +235,11 @@ void moe_wide_r6_gate_up_kernel(
                 const bool has_next = (ks + 1 < 8);
                 if (has_next) tile_ptr += k_stride;
                 uint32_t b0[4], b1[4];
-                moe_grouped_decode_mul1<6>(w0, lane, b0);
+                moe_grouped_decode_mul1<Rate2>(w0, lane, b0);
                 if (has_next) w0 = cold_tile ? moe_grouped_ld_cs_u32(tile_ptr) : *tile_ptr;
                 mma_m16n8k16<fp16>(sp_sum[0][0], f0, b0[0], b0[1]);
                 mma_m16n8k16<fp16>(sp_sum[0][1], f0, b0[2], b0[3]);
-                moe_grouped_decode_mul1<6>(w1, lane, b1);
+                moe_grouped_decode_mul1<Rate2>(w1, lane, b1);
                 if (has_next) w1 = cold_tile ? moe_grouped_ld_cs_u32(tile_ptr + STEP) : *(tile_ptr + STEP);
                 mma_m16n8k16<fp16>(sp_sum[1][0], f0, b1[0], b1[1]);
                 mma_m16n8k16<fp16>(sp_sum[1][1], f0, b1[2], b1[3]);
@@ -314,8 +315,9 @@ void moe_wide_r6_gate_up_kernel(
 }
 
 // Explicit two-half WK=2 accumulation matching moe_small_batch_down_kernel.
+template<int Rate2>
 __global__ __launch_bounds__(128, 6)
-void moe_wide_r6_down_kernel(
+void moe_wide_down_kernel(
     const fp16* __restrict__ x_rot_down,
     const MoeWideScratch* __restrict__ sc,
     const uint32_t* const* __restrict__ trs_d,
@@ -339,7 +341,7 @@ void moe_wide_r6_down_kernel(
 
     constexpr int A_STRIDE = 72;
     constexpr int C_STRIDE = 132;
-    constexpr int STEP = 24;
+    constexpr int STEP = 4 * Rate2;
 
     __shared__ alignas(16) union {
         fp16 a[2][16][A_STRIDE];
@@ -376,7 +378,7 @@ void moe_wide_r6_down_kernel(
     load_a(0, 0);
     __syncthreads();
 
-    const uint32_t* tile_ptr = tr_d + static_cast<size_t>(n_tile_base) * STEP + moe_grouped_word<6>(lane);
+    const uint32_t* tile_ptr = tr_d + static_cast<size_t>(n_tile_base) * STEP + moe_grouped_word<Rate2>(lane);
     uint32_t w0 = load_w(tile_ptr);
     uint32_t w1 = load_w(tile_ptr + STEP);
 
@@ -393,11 +395,11 @@ void moe_wide_r6_down_kernel(
                 uint32_t f0[4];
                 moe_grouped_ldmatrix_x4(f0, &smem.a[cur][ldm_row0][ks * 16 + ldm_col0]);
                 uint32_t b0[4], b1[4];
-                moe_grouped_decode_mul1<6>(w0, lane, b0);
+                moe_grouped_decode_mul1<Rate2>(w0, lane, b0);
                 if (has_next) w0 = load_w(tile_ptr);
                 mma_m16n8k16<fp16>(acc[0][0], f0, b0[0], b0[1]);
                 mma_m16n8k16<fp16>(acc[0][1], f0, b0[2], b0[3]);
-                moe_grouped_decode_mul1<6>(w1, lane, b1);
+                moe_grouped_decode_mul1<Rate2>(w1, lane, b1);
                 if (has_next) w1 = load_w(tile_ptr + STEP);
                 mma_m16n8k16<fp16>(acc[1][0], f0, b1[0], b1[1]);
                 mma_m16n8k16<fp16>(acc[1][1], f0, b1[2], b1[3]);
@@ -432,10 +434,11 @@ void moe_wide_r6_down_kernel(
 
 inline bool wide_experts_supported(const ExpertPtrTable& gate, const ExpertPtrTable& up,
                                    const ExpertPtrTable& down) {
-    auto r6 = [](const ExpertPtrTable& tab) {
-        return tab.uniform && tab.uniform_rate2 == 6 && tab.uniform_book == 2;
+    const int rate2 = gate.uniform_rate2;
+    auto ok = [&](const ExpertPtrTable& tab) {
+        return tab.uniform && tab.uniform_rate2 == rate2 && tab.uniform_book == 2;
     };
-    return r6(gate) && r6(up) && r6(down);
+    return exl3::is_mul1_sub4(rate2) && ok(gate) && ok(up) && ok(down);
 }
 
 inline bool launch_moe_wide_routed_experts(
@@ -463,16 +466,19 @@ inline bool launch_moe_wide_routed_experts(
 
     constexpr int max_jobs = MOE_WIDE_TAIL_SPLIT_HI * 2;
     static_assert(max_jobs >= MOE_WIDE_ROUTES);
-    moe_wide_r6_gate_up_kernel<<<dim3(4, max_jobs), 256, 0, stream>>>(
-        x, scratch,
-        gate_ptrs.trellis.as<const uint32_t*>(), gate_ptrs.suh.as<const fp16*>(), gate_ptrs.svh.as<const fp16*>(),
-        up_ptrs.trellis.as<const uint32_t*>(), up_ptrs.suh.as<const fp16*>(), up_ptrs.svh.as<const fp16*>(),
-        down_ptrs.suh.as<const fp16*>(), partial, x_rot_d);
-    check_cuda(cudaGetLastError(), "moe_wide_r6_gate_up_kernel");
+    exl3::dispatch_mul1_sub4(gate_ptrs.uniform_rate2, [&](auto rate_tag) {
+        constexpr int Rate2 = decltype(rate_tag)::value;
+        moe_wide_gate_up_kernel<Rate2><<<dim3(4, max_jobs), 256, 0, stream>>>(
+            x, scratch,
+            gate_ptrs.trellis.as<const uint32_t*>(), gate_ptrs.suh.as<const fp16*>(), gate_ptrs.svh.as<const fp16*>(),
+            up_ptrs.trellis.as<const uint32_t*>(), up_ptrs.suh.as<const fp16*>(), up_ptrs.svh.as<const fp16*>(),
+            down_ptrs.suh.as<const fp16*>(), partial, x_rot_d);
+        check_cuda(cudaGetLastError(), "moe_wide_gate_up_kernel");
 
-    moe_wide_r6_down_kernel<<<dim3(16, MOE_WIDE_ROUTES), 128, 0, stream>>>(
-        x_rot_d, scratch, down_ptrs.trellis.as<const uint32_t*>(), down_ptrs.svh.as<const fp16*>(), down_out);
-    check_cuda(cudaGetLastError(), "moe_wide_r6_down_kernel");
+        moe_wide_down_kernel<Rate2><<<dim3(16, MOE_WIDE_ROUTES), 128, 0, stream>>>(
+            x_rot_d, scratch, down_ptrs.trellis.as<const uint32_t*>(), down_ptrs.svh.as<const fp16*>(), down_out);
+        check_cuda(cudaGetLastError(), "moe_wide_down_kernel");
+    });
 
     moe_grouped_weighted_reduce_kernel<<<T * H / (4 * 256), 256, 0, stream>>>(
         down_out, topk_w, out, T, 0, K, H, 0, H);

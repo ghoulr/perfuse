@@ -126,6 +126,8 @@ struct SyntheticSpec {
     bool int8_prefill = false;
     int64_t dense_exl3_words = 32; // 32=2bit, 48=3bit, 64=4bit, 80=5bit
     int64_t expert_exl3_words = 32;
+    int64_t last_expert_words = 0; // if >0, zero scales on expert E-1 and use this words count to force generic MoE
+    bool zero_last_expert = false;
     uint32_t seed = 424242u;
 };
 
@@ -272,9 +274,32 @@ struct SyntheticQwen4 {
             load_exl3(p + "mlp.shared_expert.down_proj", SH_I, H, sp.dense_exl3_words);
             for (int64_t e = 0; e < E; ++e) {
                 std::string ep = p + "mlp.experts." + std::to_string(e) + ".";
-                load_exl3(ep + "gate_proj", H, MOE_I, sp.expert_exl3_words);
-                load_exl3(ep + "up_proj", H, MOE_I, sp.expert_exl3_words);
-                load_exl3(ep + "down_proj", MOE_I, H, sp.expert_exl3_words);
+                if (e == E - 1 && sp.zero_last_expert) {
+                    const int64_t w = sp.last_expert_words > 0 ? sp.last_expert_words : sp.expert_exl3_words;
+                    auto load_zero_exl3 = [&](const std::string& name, int64_t in_dim, int64_t out_dim) {
+                        std::vector<int64_t> tshape = {in_dim / 16, out_dim / 16, w};
+                        std::vector<uint16_t> trellis(static_cast<size_t>((in_dim / 16) * (out_dim / 16) * w), 0u);
+                        std::vector<uint16_t> suh(static_cast<size_t>(in_dim), 0u);
+                        std::vector<uint16_t> svh(static_cast<size_t>(out_dim), 0u);
+                        std::string tname = name + ".trellis", uname = name + ".suh", vname = name + ".svh", mname = name + ".mul1";
+                        uint32_t marker = 0x83dcd12du;
+                        require_api(perfuse_cuda_load_weight(handle, reinterpret_cast<const uint8_t*>(tname.data()), tname.size(),
+                            6u, tshape.data(), tshape.size(), reinterpret_cast<const uint8_t*>(trellis.data()), trellis.size() * 2), "load zero trellis");
+                        require_api(perfuse_cuda_load_weight(handle, reinterpret_cast<const uint8_t*>(uname.data()), uname.size(),
+                            1u, &in_dim, 1, reinterpret_cast<const uint8_t*>(suh.data()), suh.size() * 2), "load zero suh");
+                        require_api(perfuse_cuda_load_weight(handle, reinterpret_cast<const uint8_t*>(vname.data()), vname.size(),
+                            1u, &out_dim, 1, reinterpret_cast<const uint8_t*>(svh.data()), svh.size() * 2), "load zero svh");
+                        require_api(perfuse_cuda_load_weight(handle, reinterpret_cast<const uint8_t*>(mname.data()), mname.size(),
+                            8u, nullptr, 0, reinterpret_cast<const uint8_t*>(&marker), sizeof(marker)), "load zero mul1");
+                    };
+                    load_zero_exl3(ep + "gate_proj", H, MOE_I);
+                    load_zero_exl3(ep + "up_proj", H, MOE_I);
+                    load_zero_exl3(ep + "down_proj", MOE_I, H);
+                } else {
+                    load_exl3(ep + "gate_proj", H, MOE_I, sp.expert_exl3_words);
+                    load_exl3(ep + "up_proj", H, MOE_I, sp.expert_exl3_words);
+                    load_exl3(ep + "down_proj", MOE_I, H, sp.expert_exl3_words);
+                }
             }
         };
 
@@ -1954,6 +1979,307 @@ void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
+// Verify all 5 Mia-AiLab EXL3 v3 bitrates (2.0, 2.5, 3.0, 3.5, 4.0 bpw mul1):
+//   - Fast-path moe_small/moe_wide/moe_grouped_mul1 matches generic exl3::fragment<0,-1>
+//   - Greedy decode is bit-identical across B = 1, 4, 8, 9, 16, 33
+//   - Opt-in INT8 MoE prefill (T=256) agrees tightly with FP16 prefill
+void test_exl3_v3_bitrates() {
+    for (int64_t words : {32, 40, 48, 56, 64}) {
+        const double bpw = static_cast<double>(words) / 16.0;
+        SyntheticSpec sp;
+        sp.vocab_size = 256;
+        sp.num_layers = 2; // layer 0 = GDN, layer 1 = FullAttn
+        sp.full_mask = (1ULL << 1);
+        sp.hidden_size = 2048;
+        sp.hc_count = 4;
+        sp.hc_lowrank = 256;
+        sp.num_heads = 8;
+        sp.num_kv_heads = 1;
+        sp.head_dim = 256;
+        sp.max_seq_len = 512;
+        sp.linear_nk = 8;
+        sp.linear_nv = 16;
+        sp.num_experts = 256;
+        sp.topk = 8;
+        sp.moe_inter = 512;
+        sp.shared_inter = 512;
+        sp.rotary_dim = 64;
+        sp.indexer_budget = 512;
+        sp.indexer_cr = 4;
+        sp.ple_layer_idx = -1;
+        sp.num_kv_blocks = 128;
+        sp.block_size = 16;
+        sp.with_indexer = false;
+        sp.dense_exl3_words = 80; // 5-bit mul1 (matches v3 recipe)
+        sp.expert_exl3_words = words;
+        sp.zero_last_expert = true;
+        sp.seed = 9001u + static_cast<uint32_t>(words);
+
+        const size_t hc_h = static_cast<size_t>(sp.hc_count) * sp.hidden_size;
+
+        // 1) Fast-path model: greedy batch invariance (B=1,4,8,9,16,33) + prefill (T=64, 256)
+        StepResult fast_solo, fast_pref64, fast_pref256;
+        {
+            SyntheticQwen4 m;
+            m.build(sp);
+            require_api(perfuse_cuda_configure_qwen4_hidden_export(m.handle, 1ULL << 1), "export v3 fast");
+            BlockAllocator alloc{0, sp.num_kv_blocks, sp.block_size};
+
+            for (int B : {1, 4, 8, 9, 16, 33}) {
+                std::vector<SeqState> fresh(B);
+                std::vector<SeqState*> v;
+                std::vector<std::vector<uint32_t>> toks;
+                for (int i = 0; i < B; ++i) {
+                    fresh[i].id = 5000 + B * 100 + i;
+                    v.push_back(&fresh[i]);
+                    toks.push_back({static_cast<uint32_t>((B - i) % sp.vocab_size)});
+                }
+                auto batch = run_batch_step(m, alloc, v, toks, std::vector(B, greedy_sampling()), false, 1);
+                if (B == 1) fast_solo = std::move(batch);
+                else {
+                    require(batch.tokens.back() == fast_solo.tokens.front(),
+                            "v3 " + std::to_string(bpw) + "bpw greedy token depends on batch width B=" + std::to_string(B));
+                    require(std::equal(fast_solo.exported_hidden.rbegin(), fast_solo.exported_hidden.rend(),
+                                       batch.exported_hidden.rbegin()),
+                            "v3 " + std::to_string(bpw) + "bpw greedy hidden depends on batch width B=" + std::to_string(B));
+                }
+            }
+
+            {
+                BlockAllocator alloc64{0, sp.num_kv_blocks, sp.block_size};
+                SeqState s{8001, 0, {}};
+                std::vector<uint32_t> p(64);
+                for (int i = 0; i < 64; ++i) p[i] = static_cast<uint32_t>((i * 13 + 5) % sp.vocab_size);
+                std::vector<SeqState*> v = {&s};
+                fast_pref64 = run_batch_step(m, alloc64, v, {p}, {greedy_sampling()}, false, 1);
+            }
+            {
+                BlockAllocator alloc256{0, sp.num_kv_blocks, sp.block_size};
+                SeqState s{8002, 0, {}};
+                std::vector<uint32_t> p(256);
+                for (int i = 0; i < 256; ++i) p[i] = static_cast<uint32_t>((i * 7 + 11) % sp.vocab_size);
+                std::vector<SeqState*> v = {&s};
+                fast_pref256 = run_batch_step(m, alloc256, v, {p}, {greedy_sampling()}, false, 1);
+            }
+        }
+
+        // 2) Generic reference model (last expert 5-bit -> forces generic exl3::fragment<0,-1> MoE)
+        StepResult ref_solo, ref_pref64;
+        {
+            SyntheticSpec ref_sp = sp;
+            ref_sp.last_expert_words = 80; // forces tab.uniform = false
+            SyntheticQwen4 m;
+            m.build(ref_sp);
+            require_api(perfuse_cuda_configure_qwen4_hidden_export(m.handle, 1ULL << 1), "export v3 ref");
+            {
+                BlockAllocator alloc{0, ref_sp.num_kv_blocks, ref_sp.block_size};
+                SeqState s{5100, 0, {}};
+                std::vector<SeqState*> v = {&s};
+                ref_solo = run_batch_step(m, alloc, v, {{1u}}, {greedy_sampling()}, false, 1);
+            }
+            {
+                BlockAllocator alloc{0, ref_sp.num_kv_blocks, ref_sp.block_size};
+                SeqState s{8001, 0, {}};
+                std::vector<uint32_t> p(64);
+                for (int i = 0; i < 64; ++i) p[i] = static_cast<uint32_t>((i * 13 + 5) % ref_sp.vocab_size);
+                std::vector<SeqState*> v = {&s};
+                ref_pref64 = run_batch_step(m, alloc, v, {p}, {greedy_sampling()}, false, 1);
+            }
+        }
+
+        double cos_solo = cosine_similarity_fp16(fast_solo.exported_hidden.data(), ref_solo.exported_hidden.data(), hc_h);
+        double cos_pref64 = cosine_similarity_fp16(
+            fast_pref64.exported_hidden.data() + 63 * hc_h, ref_pref64.exported_hidden.data() + 63 * hc_h, hc_h);
+        require(fast_solo.tokens == ref_solo.tokens, "v3 " + std::to_string(bpw) + "bpw decode token mismatch vs generic");
+        require(fast_pref64.tokens == ref_pref64.tokens, "v3 " + std::to_string(bpw) + "bpw prefill64 token mismatch vs generic");
+        require(cos_solo > 0.99999 && cos_pref64 > 0.99999,
+                "v3 " + std::to_string(bpw) + "bpw cosine vs generic too low: solo=" +
+                std::to_string(cos_solo) + " pref64=" + std::to_string(cos_pref64));
+
+        // 3) Opt-in INT8 MoE prefill (T=256)
+        double cos_i8 = 0.0;
+        {
+            SyntheticSpec i8_sp = sp;
+            i8_sp.int8_prefill = true;
+            SyntheticQwen4 m;
+            m.build(i8_sp);
+            require_api(perfuse_cuda_configure_qwen4_hidden_export(m.handle, 1ULL << 1), "export v3 int8");
+            BlockAllocator alloc{0, i8_sp.num_kv_blocks, i8_sp.block_size};
+            SeqState s{8002, 0, {}};
+            std::vector<uint32_t> p(256);
+            for (int i = 0; i < 256; ++i) p[i] = static_cast<uint32_t>((i * 7 + 11) % i8_sp.vocab_size);
+            std::vector<SeqState*> v = {&s};
+            auto i8_pref256 = run_batch_step(m, alloc, v, {p}, {greedy_sampling()}, false, 1);
+            cos_i8 = cosine_similarity_fp16(
+                i8_pref256.exported_hidden.data() + 255 * hc_h, fast_pref256.exported_hidden.data() + 255 * hc_h, hc_h);
+            require(cos_i8 > 0.98, "v3 " + std::to_string(bpw) + "bpw INT8 prefill cosine too low: " + std::to_string(cos_i8));
+        }
+
+        std::printf("[PASS] EXL3 v3 %.1f bpw (words=%lld, mul1): exact B=1,4,8,9,16,33, cos_vs_generic=(%.6f, %.6f), cos_int8=%.5f\n",
+                    bpw, static_cast<long long>(words), cos_solo, cos_pref64, cos_i8);
+    }
+
+    // Verify generalized 4-bit (words=64) and 6-bit (words=96) dense mul1 paths:
+    // decode/wide-verify batch invariance, exl3_prefill<8/12>, and int8_prefill<8/12>.
+    for (int64_t dense_words : {64, 96}) {
+        const double bpw = static_cast<double>(dense_words) / 16.0;
+        SyntheticSpec sp;
+        sp.vocab_size = 256;
+        sp.num_layers = 2;
+        sp.full_mask = (1ULL << 1);
+        sp.hidden_size = 2048;
+        sp.hc_count = 4;
+        sp.hc_lowrank = 256;
+        sp.num_heads = 8;
+        sp.num_kv_heads = 1;
+        sp.head_dim = 256;
+        sp.max_seq_len = 512;
+        sp.linear_nk = 8;
+        sp.linear_nv = 16;
+        sp.num_experts = 256;
+        sp.topk = 8;
+        sp.moe_inter = 512;
+        sp.shared_inter = 512;
+        sp.rotary_dim = 64;
+        sp.indexer_budget = 512;
+        sp.indexer_cr = 4;
+        sp.ple_layer_idx = -1;
+        sp.num_kv_blocks = 128;
+        sp.block_size = 16;
+        sp.with_indexer = false;
+        sp.dense_exl3_words = dense_words;
+        sp.expert_exl3_words = 48; // 3-bit mul1 MoE
+        sp.seed = 9500u + static_cast<uint32_t>(dense_words);
+        const size_t hc_h = static_cast<size_t>(sp.hc_count) * sp.hidden_size;
+
+        StepResult solo, pref64, pref256;
+        {
+            SyntheticQwen4 m;
+            m.build(sp);
+            require_api(perfuse_cuda_configure_qwen4_hidden_export(m.handle, 1ULL << 1), "export dense");
+            BlockAllocator alloc{0, sp.num_kv_blocks, sp.block_size};
+
+            for (int B : {1, 4, 8, 9, 32, 33}) {
+                std::vector<SeqState> fresh(B);
+                std::vector<SeqState*> v;
+                std::vector<std::vector<uint32_t>> toks;
+                for (int i = 0; i < B; ++i) {
+                    fresh[i].id = 6000 + B * 100 + i;
+                    v.push_back(&fresh[i]);
+                    toks.push_back({static_cast<uint32_t>((B - i + 4) % sp.vocab_size)});
+                }
+                auto batch = run_batch_step(m, alloc, v, toks, std::vector(B, greedy_sampling()), false, 1);
+                if (B == 1) solo = std::move(batch);
+                else {
+                    require(batch.tokens.back() == solo.tokens.front(),
+                            "dense " + std::to_string(bpw) + "bpw greedy token mismatch at B=" + std::to_string(B));
+                    require(std::equal(solo.exported_hidden.rbegin(), solo.exported_hidden.rend(),
+                                       batch.exported_hidden.rbegin()),
+                            "dense " + std::to_string(bpw) + "bpw greedy hidden mismatch at B=" + std::to_string(B));
+                }
+            }
+            {
+                BlockAllocator alloc64{0, sp.num_kv_blocks, sp.block_size};
+                SeqState s{8101, 0, {}};
+                std::vector<uint32_t> p(64);
+                for (int i = 0; i < 64; ++i) p[i] = static_cast<uint32_t>((i * 13 + 5) % sp.vocab_size);
+                std::vector<SeqState*> v = {&s};
+                pref64 = run_batch_step(m, alloc64, v, {p}, {greedy_sampling()}, false, 1);
+            }
+            {
+                BlockAllocator alloc256{0, sp.num_kv_blocks, sp.block_size};
+                SeqState s{8102, 0, {}};
+                std::vector<uint32_t> p(256);
+                for (int i = 0; i < 256; ++i) p[i] = static_cast<uint32_t>((i * 7 + 11) % sp.vocab_size);
+                std::vector<SeqState*> v = {&s};
+                pref256 = run_batch_step(m, alloc256, v, {p}, {greedy_sampling()}, false, 1);
+            }
+        }
+        // Token 0 of pref64 is token id 5 (identical to solo's token id 5).
+        double cos_pref_t0 = cosine_similarity_fp16(pref64.exported_hidden.data(), solo.exported_hidden.data(), hc_h);
+        require(cos_pref_t0 > 0.99999, "dense " + std::to_string(bpw) + "bpw prefill t0 cosine too low: " + std::to_string(cos_pref_t0));
+
+        double cos_i8 = 0.0;
+        {
+            SyntheticSpec i8_sp = sp;
+            i8_sp.int8_prefill = true;
+            SyntheticQwen4 m;
+            m.build(i8_sp);
+            require_api(perfuse_cuda_configure_qwen4_hidden_export(m.handle, 1ULL << 1), "export dense int8");
+            BlockAllocator alloc{0, i8_sp.num_kv_blocks, i8_sp.block_size};
+            SeqState s{8102, 0, {}};
+            std::vector<uint32_t> p(256);
+            for (int i = 0; i < 256; ++i) p[i] = static_cast<uint32_t>((i * 7 + 11) % i8_sp.vocab_size);
+            std::vector<SeqState*> v = {&s};
+            auto i8_pref256 = run_batch_step(m, alloc, v, {p}, {greedy_sampling()}, false, 1);
+            cos_i8 = cosine_similarity_fp16(
+                i8_pref256.exported_hidden.data() + 255 * hc_h, pref256.exported_hidden.data() + 255 * hc_h, hc_h);
+            require(cos_i8 > 0.98, "dense " + std::to_string(bpw) + "bpw INT8 prefill cosine too low: " + std::to_string(cos_i8));
+        }
+        std::printf("[PASS] EXL3 dense %.1f bpw (words=%lld, mul1): exact B=1,4,8,9,32,33, cos_prefill_t0=%.6f, cos_int8=%.5f\n",
+                    bpw, static_cast<long long>(dense_words), cos_pref_t0, cos_i8);
+    }
+
+    // Verify B=8/9 greedy invariance on non-standard MoE geometry where wide_experts is unsupported
+    // (must chunk through moe_small instead of falling back to generic ungrouped split-K order).
+    {
+        SyntheticSpec sp;
+        sp.vocab_size = 256;
+        sp.num_layers = 4;
+        sp.full_mask = 0xFULL;
+        sp.hidden_size = 256;
+        sp.hc_count = 4;
+        sp.hc_lowrank = 256;
+        sp.num_heads = 4;
+        sp.num_kv_heads = 2;
+        sp.head_dim = 64;
+        sp.max_seq_len = 256;
+        sp.linear_nk = 2;
+        sp.linear_nv = 2;
+        sp.num_experts = 4;
+        sp.topk = 1;
+        sp.moe_inter = 128;
+        sp.shared_inter = 128;
+        sp.rotary_dim = 32;
+        sp.indexer_budget = 256;
+        sp.indexer_cr = 4;
+        sp.ple_layer_idx = -1;
+        sp.num_kv_blocks = 64;
+        sp.block_size = 16;
+        sp.with_indexer = false;
+        sp.dense_exl3_words = 64;  // 4-bit mul1
+        sp.expert_exl3_words = 40; // 2.5-bit mul1
+        sp.seed = 2602u;
+
+        SyntheticQwen4 m;
+        m.build(sp);
+        require_api(perfuse_cuda_configure_qwen4_hidden_export(m.handle, 1ULL << 3), "export small-geom");
+        BlockAllocator alloc{0, sp.num_kv_blocks, sp.block_size};
+
+        StepResult solo;
+        for (int B : {1, 4, 8, 9, 16}) {
+            std::vector<SeqState> fresh(B);
+            std::vector<SeqState*> v;
+            std::vector<std::vector<uint32_t>> toks;
+            for (int i = 0; i < B; ++i) {
+                fresh[i].id = 7000 + B * 100 + i;
+                v.push_back(&fresh[i]);
+                toks.push_back({static_cast<uint32_t>(i == B - 1 ? 229u : (i * 7 + 3) % sp.vocab_size)});
+            }
+            auto batch = run_batch_step(m, alloc, v, toks, std::vector(B, greedy_sampling()), false, 3);
+            if (B == 1) solo = std::move(batch);
+            else {
+                require(batch.tokens.back() == solo.tokens.front(),
+                        "non-standard MoE geometry greedy token mismatch at B=" + std::to_string(B));
+                require(std::equal(solo.exported_hidden.rbegin(), solo.exported_hidden.rend(),
+                                   batch.exported_hidden.rbegin()),
+                        "non-standard MoE geometry greedy hidden mismatch at B=" + std::to_string(B));
+            }
+        }
+        std::printf("[PASS] EXL3 non-standard MoE geometry (H=256,I=128,E=4,K=1, 2.5bpw): exact B=1,4,8,9,16\n");
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         bool only_trim = false;
@@ -1976,6 +2302,7 @@ int main(int argc, char** argv) {
 
         test_decode_graphs_bit_exact();
         test_decode_graphs_h2048_geometry();
+        test_exl3_v3_bitrates();
         test_mixed_prefill_qsa_mma_and_int8();
         test_working_pool_smooth_growth_and_idle_trim();
         test_submit_and_checkpoint_failure_rollback();

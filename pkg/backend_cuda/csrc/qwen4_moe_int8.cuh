@@ -1,7 +1,7 @@
 #pragma once
 
-// Opt-in SM 8.0+ INT8 (s8 x s8 -> s32) grouped EXL3 3-bit mul1 MoE prefill.
-// Reuses existing EXL3 3-bit weights in VRAM, GPU buckets, scratch partial buffer,
+// Opt-in SM 8.0+ INT8 (s8 x s8 -> s32) grouped EXL3 2.0..4.0-bit mul1 MoE prefill.
+// Reuses existing EXL3 mul1 weights in VRAM, GPU buckets, scratch partial buffer,
 // Hadamard transforms, and H-sliced router-order FP32 weighted reduction.
 
 namespace qwen4 {
@@ -93,25 +93,19 @@ __device__ __forceinline__ uint32_t moe_int8_pack4_r(int32_t r0, int32_t r1, int
     return __byte_perm(__byte_perm(r0, r1, 0x0051u), __byte_perm(r2, r3, 0x0051u), 0x5410u);
 }
 
-__device__ __forceinline__ void moe_int8_decode_mul1_3bit(
+template<int Rate2>
+__device__ __forceinline__ void moe_int8_decode_mul1(
     uint32_t word, int lane, uint32_t& b_n0, uint32_t& b_n1
 ) {
-    int src = (lane - 1 - ((lane & 3) == 3)) & 31;
-    uint32_t prev = __shfl_sync(0xffffffffu, word, src);
-    const int shift = ((lane + 1) & 3) * 8;
-    uint32_t lo = __funnelshift_r(word, prev, shift);
-    uint32_t hi = prev >> shift;
-    uint32_t p0 = __funnelshift_r(lo, hi, 18);
-    uint32_t i0 = moe_int8_bfe16(p0, 3);
-    uint32_t i1 = p0 & 0xffffu;
-    uint32_t i2 = moe_int8_bfe16(lo, 15);
-    uint32_t i3 = moe_int8_bfe16(lo, 12);
-    uint32_t i4 = moe_int8_bfe16(lo, 9);
-    uint32_t i5 = moe_int8_bfe16(lo, 6);
-    uint32_t i6 = moe_int8_bfe16(lo, 3);
-    uint32_t i7 = lo & 0xffffu;
-    b_n0 = moe_int8_pack4_r(moe_int8_mul1(i0), moe_int8_mul1(i1), moe_int8_mul1(i2), moe_int8_mul1(i3));
-    b_n1 = moe_int8_pack4_r(moe_int8_mul1(i4), moe_int8_mul1(i5), moe_int8_mul1(i6), moe_int8_mul1(i7));
+    constexpr int ps = (Rate2 + 1) / 2;
+    uint32_t p[4];
+    exl3::mul1_sub4_warp_windows<Rate2>(word, lane, p);
+    b_n0 = moe_int8_pack4_r(
+        moe_int8_mul1(moe_int8_bfe16(p[0], ps)), moe_int8_mul1(p[0] & 0xffffu),
+        moe_int8_mul1(moe_int8_bfe16(p[1], ps)), moe_int8_mul1(p[1] & 0xffffu));
+    b_n1 = moe_int8_pack4_r(
+        moe_int8_mul1(moe_int8_bfe16(p[2], ps)), moe_int8_mul1(p[2] & 0xffffu),
+        moe_int8_mul1(moe_int8_bfe16(p[3], ps)), moe_int8_mul1(p[3] & 0xffffu));
 }
 
 __device__ __forceinline__ void moe_int8_had128_h2_local(__half2& a, __half2& b) {
@@ -179,6 +173,7 @@ __device__ __forceinline__ void moe_int8_quant128_fixed_pi(
 #endif // !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 
 // Grouped Gate+Up INT8 kernel (BM=32, I=512 in 1 CTA, 16 warps, 4-sigma single-acc, Row512).
+template<int Rate2>
 __launch_bounds__(512, 1)
 __global__ void moe_grouped_gate_up_int8_kernel(
     const fp16* __restrict__ x,
@@ -213,7 +208,7 @@ __global__ void moe_grouped_gate_up_int8_kernel(
     if (tile_id >= num_tiles[0]) return;
 
     constexpr int BM = 32, NB_CTA = 4, TOTAL_WARPS = 16, HALF_WARPS = 8, NT = 4;
-    constexpr int A_STRIDE = 144, C_STRIDE = 132, STEP = 24;
+    constexpr int A_STRIDE = 144, C_STRIDE = 132, STEP = 4 * Rate2;
 
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -287,7 +282,7 @@ __global__ void moe_grouped_gate_up_int8_kernel(
         constexpr int ACTIVE_ROWS = MT * 16;
         constexpr int NROWS_W = ACTIVE_ROWS / TOTAL_WARPS;
         const int k_blocks = H >> 7;
-        const uint32_t* tile_ptr = tr + static_cast<size_t>(n_tile_base) * STEP + exl3::mul1_3bit_word(lane);
+        const uint32_t* tile_ptr = tr + static_cast<size_t>(n_tile_base) * STEP + exl3::mul1_sub4_word<Rate2>(lane);
 
         auto load_w = [&] __attribute__((always_inline)) (const uint32_t* p) -> uint32_t {
             if constexpr (DO_CS) return moe_grouped_ld_cs_u32(p);
@@ -360,8 +355,8 @@ __global__ void moe_grouped_gate_up_int8_kernel(
                 #pragma unroll
                 for (int n = 0; n < NT; ++n) {
                     uint32_t b0_lo, b1_lo, b0_hi, b1_hi;
-                    moe_int8_decode_mul1_3bit(w_lo[n], lane, b0_lo, b1_lo);
-                    moe_int8_decode_mul1_3bit(w_hi[n], lane, b0_hi, b1_hi);
+                    moe_int8_decode_mul1<Rate2>(w_lo[n], lane, b0_lo, b1_lo);
+                    moe_int8_decode_mul1<Rate2>(w_hi[n], lane, b0_hi, b1_hi);
                     if (has_next) {
                         w_lo[n] = load_w(tile_ptr + n * STEP);
                         w_hi[n] = load_w(tile_ptr + k_stride + n * STEP);
@@ -470,6 +465,7 @@ __global__ void moe_grouped_gate_up_int8_kernel(
 }
 
 // Grouped Down projection. Each warp loads one 32-column slice.
+template<int Rate2>
 __launch_bounds__(256, 3)
 __global__ void moe_grouped_down_int8_kernel(
     const int8_t* __restrict__ x_rot_down_i8,
@@ -496,7 +492,7 @@ __global__ void moe_grouped_down_int8_kernel(
     const bool use_cs = (tile_id >= num_tiles[1]);
 
     constexpr int BM = 32, NB_CTA = 2, TOTAL_WARPS = 8, NT = 2;
-    constexpr int A_STRIDE = 144, C_STRIDE = 132, STEP = 24;
+    constexpr int A_STRIDE = 144, C_STRIDE = 132, STEP = 4 * Rate2;
 
     const int n_block_local_base = blockIdx.x * NB_CTA;
     const int n_block_base = n_block_offset + n_block_local_base;
@@ -557,7 +553,7 @@ __global__ void moe_grouped_down_int8_kernel(
         load_a_stage(0, 0);
         __syncthreads();
 
-        const uint32_t* tile_ptr = tr_d + static_cast<size_t>(n_tile_base) * STEP + exl3::mul1_3bit_word(lane);
+        const uint32_t* tile_ptr = tr_d + static_cast<size_t>(n_tile_base) * STEP + exl3::mul1_sub4_word<Rate2>(lane);
         uint32_t w_lo[NT], w_hi[NT];
         #pragma unroll
         for (int n = 0; n < NT; ++n) {
@@ -583,8 +579,8 @@ __global__ void moe_grouped_down_int8_kernel(
                 #pragma unroll
                 for (int n = 0; n < NT; ++n) {
                     uint32_t b0_lo, b1_lo, b0_hi, b1_hi;
-                    moe_int8_decode_mul1_3bit(w_lo[n], lane, b0_lo, b1_lo);
-                    moe_int8_decode_mul1_3bit(w_hi[n], lane, b0_hi, b1_hi);
+                    moe_int8_decode_mul1<Rate2>(w_lo[n], lane, b0_lo, b1_lo);
+                    moe_int8_decode_mul1<Rate2>(w_hi[n], lane, b0_hi, b1_hi);
                     if (has_next) {
                         w_lo[n] = load_w(tile_ptr + n * STEP);
                         w_hi[n] = load_w(tile_ptr + k_stride + n * STEP);
@@ -655,13 +651,13 @@ inline bool moe_grouped_int8_device_supported() {
                "cudaDeviceGetAttribute(moe_int8)");
     if (major < 8) return false;
     cudaFuncAttributes attr{};
-    check_cuda(cudaFuncGetAttributes(&attr, moe_grouped_gate_up_int8_kernel),
+    check_cuda(cudaFuncGetAttributes(&attr, moe_grouped_gate_up_int8_kernel<6>),
                "cudaFuncGetAttributes(moe_grouped_gate_up_int8_kernel)");
     return (attr.ptxVersion >= 80) || (attr.ptxVersion == 0 && attr.binaryVersion >= 80);
 }
 
 inline bool moe_int8_compatible(const ExpertPtrTable& tab) {
-    return tab.all_resident && tab.uniform && tab.uniform_rate2 == 6 && tab.uniform_book == 2;
+    return tab.all_resident && tab.uniform && exl3::is_mul1_sub4(tab.uniform_rate2) && tab.uniform_book == 2;
 }
 
 inline bool launch_moe_grouped_int8(
@@ -681,6 +677,7 @@ inline bool launch_moe_grouped_int8(
     if (ct < MOE_INT8_MIN_TOKENS) return false;
     if (H != 2048 || I != 512 || K != 8) return false;
     if (!moe_int8_compatible(gate_tab) || !moe_int8_compatible(up_tab) || !moe_int8_compatible(down_tab)) return false;
+    if (gate_tab.uniform_rate2 != up_tab.uniform_rate2) return false;
     if (!gate_tab.suh_rms.ptr || !up_tab.suh_rms.ptr) return false;
 
     const int cm = ct * K;
@@ -699,25 +696,29 @@ inline bool launch_moe_grouped_int8(
         x + static_cast<size_t>(t_offset) * H, tok_rms, H);
     check_cuda(cudaGetLastError(), "moe_int8_tok_rms_kernel");
 
-    moe_grouped_gate_up_int8_kernel<<<dim3(1, max_tiles), 512, 0, stream>>>(
-        x, tok_rms, gate_tab.suh_rms.as<float>(), up_tab.suh_rms.as<float>(),
-        sc.sorted_m.as<int32_t>(), sc.tile_expert.as<int32_t>(),
-        sc.tile_start.as<int32_t>(), sc.tile_count.as<int32_t>(), sc.num_tiles.as<int32_t>(),
-        gate_tab.trellis.as<const uint32_t*>(), gate_tab.suh.as<const fp16*>(), gate_tab.svh.as<const fp16*>(),
-        up_tab.trellis.as<const uint32_t*>(), up_tab.suh.as<const fp16*>(), up_tab.svh.as<const fp16*>(),
-        down_tab.suh.as<const fp16*>(), x_rot_i8, x_rot_sc, H, I, K, t_offset, MOE_INT8_K_SIGMA);
-    check_cuda(cudaGetLastError(), "moe_grouped_gate_up_int8_kernel");
+    exl3::dispatch_mul1_sub4(gate_tab.uniform_rate2, [&](auto rate_tag) {
+        moe_grouped_gate_up_int8_kernel<decltype(rate_tag)::value><<<dim3(1, max_tiles), 512, 0, stream>>>(
+            x, tok_rms, gate_tab.suh_rms.as<float>(), up_tab.suh_rms.as<float>(),
+            sc.sorted_m.as<int32_t>(), sc.tile_expert.as<int32_t>(),
+            sc.tile_start.as<int32_t>(), sc.tile_count.as<int32_t>(), sc.num_tiles.as<int32_t>(),
+            gate_tab.trellis.as<const uint32_t*>(), gate_tab.suh.as<const fp16*>(), gate_tab.svh.as<const fp16*>(),
+            up_tab.trellis.as<const uint32_t*>(), up_tab.suh.as<const fp16*>(), up_tab.svh.as<const fp16*>(),
+            down_tab.suh.as<const fp16*>(), x_rot_i8, x_rot_sc, H, I, K, t_offset, MOE_INT8_K_SIGMA);
+        check_cuda(cudaGetLastError(), "moe_grouped_gate_up_int8_kernel");
+    });
 
     launch_moe_grouped_down_reduce_loop(
         stream, down_out, topk_w, sublayer_out, ct, t_offset, K, H,
         [&](int h0, int hs) {
-            moe_grouped_down_int8_kernel<<<dim3(hs / 256, max_tiles), 256, 0, stream>>>(
-                x_rot_i8, x_rot_sc, sc.sorted_m.as<int32_t>(),
-                sc.tile_expert.as<int32_t>(), sc.tile_start.as<int32_t>(),
-                sc.tile_count.as<int32_t>(), sc.num_tiles.as<int32_t>(),
-                down_tab.trellis.as<const uint32_t*>(), down_tab.svh.as<const fp16*>(),
-                down_out, I, H, h0 / 128, hs);
-            check_cuda(cudaGetLastError(), "moe_grouped_down_int8_kernel");
+            exl3::dispatch_mul1_sub4(down_tab.uniform_rate2, [&](auto rate_tag) {
+                moe_grouped_down_int8_kernel<decltype(rate_tag)::value><<<dim3(hs / 256, max_tiles), 256, 0, stream>>>(
+                    x_rot_i8, x_rot_sc, sc.sorted_m.as<int32_t>(),
+                    sc.tile_expert.as<int32_t>(), sc.tile_start.as<int32_t>(),
+                    sc.tile_count.as<int32_t>(), sc.num_tiles.as<int32_t>(),
+                    down_tab.trellis.as<const uint32_t*>(), down_tab.svh.as<const fp16*>(),
+                    down_out, I, H, h0 / 128, hs);
+                check_cuda(cudaGetLastError(), "moe_grouped_down_int8_kernel");
+            });
         });
     return true;
 }

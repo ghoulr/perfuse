@@ -22,14 +22,15 @@ __device__ __forceinline__ uint32_t quantize4(float a, float b, float c, float d
 
 // Eight warps expand adjacent 16x16 MMA tiles. Each lane contributes the
 // pairs at k and k+8. Exchange with the adjacent lane for contiguous stores.
+template<int Rate2>
 __global__ void expand_weights(const uint32_t* __restrict__ trellis, int8_t* __restrict__ dst,
                                int inputs, int outputs) {
+    constexpr int step = 4 * Rate2;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int row = blockIdx.y * 16, col = blockIdx.x * 128;
     const int tile = (blockIdx.x * 8 + warp) * (outputs / 16) + blockIdx.y;
-    const auto raw = exl3::load_raw3<10>(trellis + tile * 40, lane);
     uint32_t b[4];
-    exl3::decode_raw3<10>(raw, lane, b);
+    exl3::decode_mul1_dense_gmem<Rate2>(trellis + static_cast<size_t>(tile) * step, lane, b);
     __shared__ uint32_t block[16][34];
     #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -108,7 +109,7 @@ __global__ void finish(const int* __restrict__ sums, const float* __restrict__ s
 }
 
 inline bool supported(const exl3::Matrix& w, int inputs) {
-    return w.rate2 == 10 && w.codebook == 2 && w.parts() == 1 &&
+    return exl3::is_mul1_dense(w.rate2) && w.codebook == 2 && w.parts() == 1 &&
         ((inputs == 2048 && (w.outputs == 8192 || w.outputs == 4096 || w.outputs == 512)) ||
          (inputs == 4096 && w.outputs == 2048));
 }
@@ -135,8 +136,10 @@ void project(State& st, const exl3::Matrix& w, int total, int inputs, const fp16
     if (cap < 128) {
         throw std::runtime_error("INT8 prefill scratch buffer is smaller than one 128-row tile");
     }
-    expand_weights<<<dim3(inputs / 128, n / 16), 256, 0, st.stream>>>(
-        w.trellis.as<uint32_t>(), weights, inputs, n);
+    exl3::dispatch_mul1_dense(w.rate2, [&](auto rate_tag) {
+        expand_weights<decltype(rate_tag)::value><<<dim3(inputs / 128, n / 16), 256, 0, st.stream>>>(
+            w.trellis.as<uint32_t>(), weights, inputs, n);
+    });
     const auto rotate = inputs == 2048 ? rotate_input<2048> : rotate_input<4096>;
     // Restrict cached plans to whole 128-row tiles. The original projection
     // handles the remaining rows without padding or quantizing them.
