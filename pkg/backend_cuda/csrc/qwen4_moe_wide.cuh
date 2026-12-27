@@ -8,7 +8,7 @@
 
 namespace qwen4 {
 
-// One 32-row suffix produces 256 routes. Bucket them into 16-row tiles
+// Up to 32 rows produce at most 256 routes. Bucket them into 16-row tiles
 // while preserving the decode kernel's split and accumulation order.
 constexpr int MOE_WIDE_ROWS = 32;
 constexpr int MOE_WIDE_K = 8;
@@ -25,7 +25,7 @@ struct MoeWideScratch {
 };
 
 __global__ void moe_wide_bucket_kernel(const int32_t* __restrict__ topk_idx,
-                                       MoeWideScratch* __restrict__ sc) {
+                                       MoeWideScratch* __restrict__ sc, int routes) {
     constexpr int BM = MOE_WIDE_BM;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -38,8 +38,8 @@ __global__ void moe_wide_bucket_kernel(const int32_t* __restrict__ topk_idx,
     s_cnt[tid] = 0;
     __syncthreads();
 
-    const int expert = topk_idx[tid];
-    atomicAdd(&s_cnt[expert], 1);
+    const int expert = tid < routes ? topk_idx[tid] : 0;
+    if (tid < routes) atomicAdd(&s_cnt[expert], 1);
     __syncthreads();
 
     const int cnt = s_cnt[tid];
@@ -98,7 +98,7 @@ __global__ void moe_wide_bucket_kernel(const int32_t* __restrict__ topk_idx,
     }
     for (int i = tid; i < MOE_WIDE_TAIL_SPLIT_HI * 4; i += blockDim.x) sc->counters[i] = 0;
     __syncthreads();
-    sc->sorted_m[atomicAdd(&s_cursor[expert], 1)] = tid;
+    if (tid < routes) sc->sorted_m[atomicAdd(&s_cursor[expert], 1)] = tid;
 }
 
 // XOR-swizzled input pair Hadamard into 16x128 fp16 tile (bank-conflict-free
@@ -455,10 +455,10 @@ inline bool launch_moe_wide_routed_experts(
     int T, int H, int MOE_I, int E, int K
 ) {
     constexpr size_t need = size_t(MOE_WIDE_ROUTES) * 512 * 2 * 8 * sizeof(float);
-    if (T != MOE_WIDE_ROWS || H != 2048 || MOE_I != 512 || E != 256 || K != MOE_WIDE_K ||
+    if (T < 1 || T > MOE_WIDE_ROWS || H != 2048 || MOE_I != 512 || E != 256 || K != MOE_WIDE_K ||
         partial_bytes < need || !wide_experts_supported(gate_ptrs, up_ptrs, down_ptrs)) return false;
 
-    moe_wide_bucket_kernel<<<1, MOE_WIDE_ROUTES, 0, stream>>>(topk_idx, scratch);
+    moe_wide_bucket_kernel<<<1, MOE_WIDE_ROUTES, 0, stream>>>(topk_idx, scratch, T * K);
     check_cuda(cudaGetLastError(), "moe_wide_bucket_kernel");
 
     constexpr int max_jobs = MOE_WIDE_TAIL_SPLIT_HI * 2;

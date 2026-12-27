@@ -837,9 +837,7 @@ void test_decode_graphs_bit_exact() {
     std::printf("[PASS] Batched decode CUDA Graphs (B=1,2,4,8,16 dense + QSA sparse + PLE + penalties + masks + swaps + relay + invalidation) bit-exact vs eager\n");
 }
 
-// Exercises full Qwen4 production geometry (H=2048, HC=4, RANK=256, MOE_I=512, E=16, K=8, 3-bit MoE)
-// across B=1,2,4,8,12,16 so hc_small, hc_prefill (fuse_hc_apply), moe_small, moe_ungrouped,
-// moe_grouped (B=16), and cuBLASLt router (B>=8) are all verified inside CUDA Graph capture/replay.
+// Compare graph replay to eager execution, and the same greedy row across MoE tile boundaries.
 void test_decode_graphs_h2048_geometry() {
     SyntheticSpec sp;
     sp.vocab_size = 256;
@@ -854,7 +852,7 @@ void test_decode_graphs_h2048_geometry() {
     sp.max_seq_len = 512;
     sp.linear_nk = 4;
     sp.linear_nv = 8;
-    sp.num_experts = 16;
+    sp.num_experts = 256;
     sp.topk = 8;
     sp.moe_inter = 512;
     sp.shared_inter = 512;
@@ -867,7 +865,7 @@ void test_decode_graphs_h2048_geometry() {
     sp.block_size = 16;
     sp.with_indexer = false;
     sp.dense_exl3_words = 64;  // 4-bit mul1
-    sp.expert_exl3_words = 48; // 3-bit mul1 -> exercises moe_small & moe_grouped mul1!
+    sp.expert_exl3_words = 48; // 3-bit mul1 for both small and wide experts
 
     auto run_all = [&](bool force_eager) {
         SyntheticQwen4 m;
@@ -897,6 +895,26 @@ void test_decode_graphs_h2048_geometry() {
                     toks[i] = {static_cast<uint32_t>((B * 7 + step * 29 + i * 5) % sp.vocab_size)};
                 }
                 results.push_back(run_batch_step(m, alloc, v, toks, samp, force_eager, 1));
+            }
+        }
+        if (!force_eager) {
+            StepResult solo;
+            for (int B : {1, 8, 9, 16, 33}) {
+                std::vector<SeqState> fresh(B);
+                std::vector<SeqState*> v;
+                std::vector<std::vector<uint32_t>> toks;
+                for (int i = 0; i < B; ++i) {
+                    fresh[i].id = 1000 + i;
+                    v.push_back(&fresh[i]);
+                    toks.push_back({static_cast<uint32_t>(B - i)});
+                }
+                auto batch = run_batch_step(m, alloc, v, toks, std::vector(B, greedy_sampling()), false, 1);
+                if (B == 1) solo = std::move(batch);
+                else {
+                    require(batch.tokens.back() == solo.tokens.front(), "greedy token depends on batch width");
+                    require(std::equal(solo.exported_hidden.rbegin(), solo.exported_hidden.rend(),
+                                       batch.exported_hidden.rbegin()), "greedy hidden state depends on batch width");
+                }
             }
         }
         return results;

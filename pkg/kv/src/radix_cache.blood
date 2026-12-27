@@ -56,6 +56,8 @@ pub fn MediaSpan.cache_key(s: MediaSpan) -> ImageCacheKey {
 @derive(Copy, Eq, Hash)
 pub enum CacheUnit {
     Text { token_id: u32 }
+    // Distinguish recurrent KV pages computed with different first chunk lengths.
+    ChunkStart { token_id: u32, rows: u32 }
     Media {
         fingerprint: ContentFingerprint
         rows: u32

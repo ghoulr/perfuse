@@ -3061,7 +3061,7 @@ test "admit_waiting seeds penalty state on dense prefix hit with media filter, h
         d.waiting[1].generated_count = 2u32
 
         let budget = 32u64
-        let _ = admit_waiting(mut d.waiting, mut d.running, mut d.cache, model, mut budget, 64u64, 2u64, 2u64)
+        let _ = admit_waiting(mut d.waiting, mut d.running, mut d.cache, model, mut budget, 64u64, 2u64, cfg)
         std.sync.Shared.with_mutex(mock, { s =>
             assert s.seed_calls.len() == 2u64
             let c0 = s.seed_calls[0]
@@ -3288,6 +3288,42 @@ test "Bug 2 fix (hints): single-turn repeated requests with prefix_hints hit 768
         assert d.cache.ledger.gpu_checkpoints_used == d.cache.radix.gpu_checkpoint_count()
     }
     assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
+}
+
+test "greedy replay keeps the cold prefill tail and never swaps in an unrelated short prompt page" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(64u32, 16u32, 512u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig { prefix_caching: true, max_num_batched_tokens: 128u32 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let short = make_prompt(10u32, 16u32)
+        short.push(999u32)
+        let long = make_prompt(10u32, 195u32)
+        for i in 0u64..3u64 {
+            let ch = std.sync.Channel.new<TokenEvent>(8u64)
+            let prompt = if i == 0u64 { short.clone() } else { long.clone() }
+            enqueue(EngineRequest.new(prompt, 2u32, core.SamplingParams.greedy(),
+                std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+            let _ = d.step(model, cfg)
+            if i == 1u64 {
+                assert d.batch.token_ids.len() == 128u64
+                let page = d.batch.block_tables[0]
+                let _ = d.step(model, cfg)
+                assert d.running[0].prefix_blocks[0].to_i32() == page
+            }
+            if i > 0u64 {
+                assert d.batch.token_ids.len() == 67u64 && d.batch.positions[0] == 128u32
+            }
+            while !d.idle() { let _ = d.step(model, cfg) }
+            let (_, reason, cached) = collect_events_with_cache(move ch)
+            assert reason == .Some(.Length)
+            assert cached == (if i == 2u64 { 128u64 } else { 0u64 })
+        }
+        assert cache_num_free(d.cache) == 64u64
+    }
 }
 
 test "Bug 2 fix (LCP fork auto-capture): repeated branching without hints captures full-block fork anchor and hits on request #3+" {
@@ -4552,8 +4588,11 @@ test "VRAM concurrency cap queues extra waiters while keeping MTP speculation ac
         let _ = d.step(model, cfg)
         assert d.running.len() == 2u64 && d.waiting.len() == 1u64
 
-        // Step 2: drains pending prefill and immediately enters speculative round for B=2
-        // even though waiter 3 is waiting and max_concurrent == 16!
+        // Greedy prompts prefill independently before sharing a B=2 speculative round.
+        assert d.batch.token_ids.len() == 16u64
+        let _ = d.step(model, cfg)
+        assert d.batch.token_ids.len() == 16u64
+        assert d.waiting.len() == 1u64
         let _ = d.step(model, cfg)
         assert d.waiting.len() == 1u64
         let rounds_mid = std.sync.Shared.with_mutex(st, { s => s.spec_rounds })
@@ -4615,7 +4654,9 @@ test "idle GPU checkpoint pool trim reclaims VRAM and unlocks admitting a blocke
             std.sync.Shared.new_atomic<bool>(false), ch3.sink()), mut d.waiting, mut d.next_id)
         let _ = d.step(model, cfg)
         assert d.running.len() == 3u64 && d.waiting.is_empty()
-        assert std.sync.Shared.with_mutex(st, { s => s.trim_ckpt_pool_calls >= 1u32 && s.pool_capacity == 4u32 })
+        assert std.sync.Shared.with_mutex(st, { s => s.trim_ckpt_pool_calls >= 1u32 })
+        let _ = d.step(model, cfg)
+        assert std.sync.Shared.with_mutex(st, { s => s.pool_capacity == 4u32 })
 
         while !d.idle() { let _ = d.step(model, cfg) }
         let _ = collect_events(move ch1)
@@ -6033,6 +6074,7 @@ test "H11 regression: batch speculative width planning is order-independent unde
                 std.sync.Shared.new_atomic<bool>(false), ch_a.sink()), mut d.waiting, mut d.next_id)
             enqueue(EngineRequest.new(make_prompt(100u32, len_b), max_new, core.SamplingParams.greedy(),
                 std.sync.Shared.new_atomic<bool>(false), ch_b.sink()), mut d.waiting, mut d.next_id)
+            let _ = d.step(model, cfg)
             let _ = d.step(model, cfg)
             let _ = d.step(model, cfg)
             let (drafts, spec_rounds) = std.sync.Shared.with_mutex(st, { s => (s.drafts_seen.clone(), s.spec_rounds) })
