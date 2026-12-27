@@ -1941,6 +1941,7 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
         slot_mapping: [i32],
         block_table: [i32],
         chunk_size: u32,
+        do_sample: bool,
         sampling: core.SamplingParams,
     ) -> Option<u32> fails { core.EngineError } {
         assert !token_ids.is_empty() && token_ids.len() == slot_mapping.len() && chunk_size > 0u32
@@ -1980,6 +1981,9 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
             s.grouped_prefill_accepted += 1u32
             s.grouped_prefill_last_tokens = token_ids.len()
             s.grouped_prefill_last_start_pos = start_pos
+            if !do_sample {
+                return Option<u32>.Some(0u32)
+            }
 
             let rng_mix = if sampling.temperature > 0.0f32 && sampling.seed != 0u32 {
                 let step = s.seq_rng_step.lookup(seq_id) ?? 0u32
@@ -6894,5 +6898,66 @@ test "Phase 5: scheduler grouped-prefill fast path adopts long tiered prompts an
         let (toks, fin) = collect_events(move ch)
         assert toks.len() == 2u64 && fin == .Some(core.FinishReason.Length)
         assert cache_num_free(d.cache) == 2048u64
+    }
+
+    // 4. Unaligned prompt under recurrent prefix caching stops grouped prefill at align_down_block,
+    //    captures the full-block Radix checkpoint, finishes the 1..bs-1 tail in one standard step,
+    //    and serves a second identical request with full prefix cache hit!
+    let unaligned_prompt = prompt.clone()
+    unaligned_prompt.push(999u32) // 17409 tokens (17408 + 1)
+    let st_unaligned = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 16u32,
+        grouped_prefill_enabled: true,
+    })
+    defer std.sync.Shared.release_mutex(move st_unaligned)
+    provide { StatePoolMockRunner(st_unaligned), NoopNotifier } {
+        let model = test_qwen4_model(2048u32, 16u32, 32768u32, false)?
+        model.meta.config.head_dim = 256u32
+        model.meta.kv_cache_dtype = .Int4
+        model.meta.gpu_kv_blocks = 1024u32
+        defer core.LoadedModel.close(move model)
+
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 0u64,
+            max_num_batched_tokens: 512u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(unaligned_prompt.clone(), 3u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()), mut d.waiting, mut d.next_id)
+
+        // Step 1: grouped prefill processes 0..17408 (aligned) without sampling and publishes anchor!
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 1u64
+        assert d.running[0].num_computed == 17408u32
+        assert d.running[0].generated_count == 0u32
+        let aligned_units = kv.encode_cache_units(unaligned_prompt.view_of()[0u64..17408u64], [], 0xFFFFFFFFu32)
+        assert d.cache.radix.has_exact_checkpoint_at_units(aligned_units.view_of())
+
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (toks1, fin1) = collect_events(move ch1)
+        assert toks1.len() == 3u64 && fin1 == .Some(core.FinishReason.Length)
+
+        // Request 2 with identical unaligned prompt hits the 17408-token cached prefix immediately!
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(unaligned_prompt.clone(), 3u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 1u64 && d.running[0].cached_tokens == 17408u64
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (toks2, fin2) = collect_events(move ch2)
+        assert toks2.len() == 3u64 && fin2 == .Some(core.FinishReason.Length)
+        for i in 0u64..3u64 {
+            assert toks1[i] == toks2[i]
+        }
+        std.sync.Shared.with_mutex(st_unaligned, { s =>
+            assert s.grouped_prefill_calls == 1u32
+            assert s.grouped_prefill_accepted == 1u32
+            assert s.grouped_prefill_last_tokens == 17408u64
+        })
     }
 }

@@ -230,6 +230,7 @@ pub service ModelRunner {
         _slot_mapping: [i32],
         _block_table: [i32],
         _chunk_size: u32,
+        _do_sample: bool,
         _sampling: SamplingParams,
     ) -> Option<u32> fails { EngineError } {
         .None
@@ -543,11 +544,12 @@ pub fn LoadedModel.try_grouped_prefill(
     slot_mapping: [i32],
     block_table: [i32],
     chunk_size: u32,
+    do_sample: bool,
     sampling: SamplingParams,
 ) -> Option<u32> needs { ModelRunner } fails { EngineError } {
     ModelRunner.try_grouped_prefill(
         m.handle, seq_id, seq_reset, token_ids, start_pos,
-        slot_mapping, block_table, chunk_size, sampling,
+        slot_mapping, block_table, chunk_size, do_sample, sampling,
     )?
 }
 

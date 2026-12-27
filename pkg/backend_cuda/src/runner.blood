@@ -114,6 +114,7 @@ shareable extern service CudaFfi {
         slot_mapping: [i32],
         block_table: [i32],
         chunk_size: u32,
+        do_sample: u8,
         sampling: core.SamplingParams,
         mut out_sampled_token: u32,
     ) -> i32 = "perfuse_cuda_try_grouped_prefill"
@@ -465,6 +466,7 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
         slot_mapping: [i32],
         block_table: [i32],
         chunk_size: u32,
+        do_sample: bool,
         sampling: core.SamplingParams,
     ) -> Option<u32> fails { core.EngineError } {
         let out_tok = 0u32
@@ -477,6 +479,7 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
             slot_mapping,
             block_table,
             chunk_size,
+            if do_sample { 1u8 } else { 0u8 },
             sampling,
             mut out_tok,
         )

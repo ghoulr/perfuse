@@ -334,6 +334,7 @@ int32_t perfuse_cuda_try_grouped_prefill(
     const int32_t* block_table_ptr,
     size_t block_table_len,
     uint32_t chunk_size,
+    uint8_t do_sample,
     const PerfuseCudaSamplingParams* sampling_params,
     uint32_t* out_sampled_token
 );

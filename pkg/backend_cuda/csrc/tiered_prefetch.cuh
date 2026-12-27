@@ -74,9 +74,11 @@ __global__ void clear_reset_slots_kernel(
     }
 }
 
-// Saves the last token's roped indexer query (`idx_q`) of each active sequence for KV layer `kv_idx`
-// into `prev_idx_q[slot, kv_idx]` and marks `prev_idx_q_valid[slot, kv_idx] = 1` for the next step.
-// Runs on `compute_stream` right after `qsa_stage_rope_q_kernel` (including on prefill chunks!).
+// Saves a representative roped indexer query (`idx_q`) of each active sequence for KV layer
+// `kv_idx` into `prev_idx_q[slot, kv_idx]` and marks `prev_idx_q_valid[slot, kv_idx] = 1`.
+// When `use_first_row` is true (speculative verify), saves `q_start` (the guaranteed-accepted
+// anchor token) instead of `q_end - 1` (the speculative tail draft token, frequently rejected).
+// Runs on `compute_stream` right after `qsa_stage_rope_q_kernel` (including on prefill chunks).
 // Grid: num_seqs, Block: 256. Graph-safe.
 __global__ void save_prev_idx_q_kernel(
     const fp16* __restrict__ idx_q,            // [T, q_elems]
@@ -87,7 +89,8 @@ __global__ void save_prev_idx_q_kernel(
     int num_seqs,
     int num_kv_layers,
     int kv_idx,
-    int q_elems
+    int q_elems,
+    bool use_first_row
 ) {
     const int s = blockIdx.x;
     if (s >= num_seqs) return;
@@ -96,8 +99,8 @@ __global__ void save_prev_idx_q_kernel(
     const uint32_t q_end = query_starts[s + 1];
     if (slot < 0 || q_end <= q_start) return;
 
-    const size_t t_last = static_cast<size_t>(q_end - 1u);
-    const fp16* src = idx_q + t_last * static_cast<size_t>(q_elems);
+    const size_t t_src = use_first_row ? static_cast<size_t>(q_start) : static_cast<size_t>(q_end - 1u);
+    const fp16* src = idx_q + t_src * static_cast<size_t>(q_elems);
     const size_t entry = static_cast<size_t>(slot) * num_kv_layers + kv_idx;
     fp16* dst = prev_idx_q + entry * static_cast<size_t>(q_elems);
 
@@ -510,13 +513,14 @@ public:
         const fp16* idx_q,
         const uint32_t* query_starts,
         const int32_t* seq_slots,
-        int num_seqs
+        int num_seqs,
+        bool use_first_row = false
     ) const {
         if (!active() || kv_idx < 0 || kv_idx >= num_kv_layers || num_seqs <= 0 || !prev_idx_q) return;
         save_prev_idx_q_kernel<<<num_seqs, 256, 0, compute_stream>>>(
             idx_q, query_starts, seq_slots,
             prev_idx_q, prev_idx_q_valid,
-            num_seqs, num_kv_layers, kv_idx, q_elems);
+            num_seqs, num_kv_layers, kv_idx, q_elems, use_first_row);
         check_prefetch_cuda(cudaGetLastError(), "save_prev_idx_q_kernel");
     }
 
@@ -577,10 +581,13 @@ public:
         check_prefetch_cuda(cudaGetLastError(), "prefetch_mask_invalid_counts_kernel");
 
         // Cache bonus was already applied inline by `select_with_bonus`; pass score_scratch=nullptr
-        // so `launch_promote_kv` promotes all selected cold sub-slots without double-counting bonus
-        // while keeping the closed-loop adaptive cache_bonus controller active.
+        // so `launch_promote_kv` promotes selected cold sub-slots without double-counting bonus.
+        // For single-sequence decode (`num_seqs == 1`), `compute_stream` runs a lightweight residual
+        // catch-up promote for multi-row speculative misses and owns the `*cache_bonus` update.
+        auto pf_promote_view = tiered_view;
+        if (num_seqs == 1) pf_promote_view.target_promotes = 0u;
         tiered_cache::launch_promote_kv(
-            prefetch_stream, tiered_view, promote_scratch,
+            prefetch_stream, pf_promote_view, promote_scratch,
             prefetch_starts, context_lens, block_tables,
             prefetch_sel_blocks, prefetch_sel_counts,
             num_seqs, num_seqs, max_blocks_stride,

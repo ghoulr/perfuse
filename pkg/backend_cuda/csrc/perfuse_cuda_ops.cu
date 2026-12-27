@@ -4009,6 +4009,7 @@ struct Qwen3CudaState {
         const int32_t* block_table_ptr,
         size_t block_table_len,
         uint32_t chunk_size,
+        uint8_t do_sample,
         const PerfuseCudaSamplingParams* sampling_params,
         uint32_t* out_sampled_token
     ) {
@@ -4018,13 +4019,16 @@ struct Qwen3CudaState {
             (qwen4_dflash2_rounds && qwen4_dflash2_rounds->pending)) {
             throw std::runtime_error("cannot run grouped prefill while a step or speculative round is pending");
         }
-        if (!token_ids_ptr || !slot_mapping_ptr || !block_table_ptr || !sampling_params || !out_sampled_token) {
+        if (!token_ids_ptr || !slot_mapping_ptr || !block_table_ptr ||
+            (do_sample != 0u && (!sampling_params || !out_sampled_token))) {
             throw std::runtime_error("null pointer passed to try_grouped_prefill");
         }
         if (token_ids_len == 0 || token_ids_len != slot_mapping_len || chunk_size == 0) {
             throw std::runtime_error("invalid token/slot/chunk length in try_grouped_prefill");
         }
-        validate_sampling_params(*sampling_params);
+        if (do_sample != 0u) {
+            validate_sampling_params(*sampling_params);
+        }
 
         const uint64_t end_ctx_64 = static_cast<uint64_t>(start_pos) + static_cast<uint64_t>(token_ids_len);
         if (end_ctx_64 > static_cast<uint64_t>(cfg.max_seq_len) ||
@@ -4204,10 +4208,10 @@ struct Qwen3CudaState {
                 qwen4->tiered_prefetch.invalidate_slot(slot_id, stream);
             }
 
-            const bool any_penalties =
+            const bool any_penalties = (do_sample != 0u) && (
                 sampling_params->presence_penalty != 0.0f ||
                 sampling_params->frequency_penalty != 0.0f ||
-                sampling_params->repetition_penalty != 1.0f;
+                sampling_params->repetition_penalty != 1.0f);
 
             grouped_prefill::GroupedKvSession kv_session;
             kv_session.init(qwen4->tiered_kv, qwen4->tiered_kv_pool, stream);
@@ -4261,7 +4265,7 @@ struct Qwen3CudaState {
                     const uint32_t chunk_ctx_len = start_pos + off + ct;
                     const bool chunk_reset = (off == 0u && seq_reset != 0u);
                     const bool is_last_chunk = (off + ct == total_tokens);
-                    const bool want_sample = is_last_group && is_last_chunk;
+                    const bool want_sample = (do_sample != 0u) && is_last_group && is_last_chunk;
                     const int NS = want_sample ? 1 : 0;
                     const uint32_t mslot = chunk_idx & 1u;
 
@@ -4486,7 +4490,9 @@ struct Qwen3CudaState {
             kv_session.restore_all();
             meta_ev.wait(0);
             meta_ev.wait(1);
-            *out_sampled_token = *slots[0].tokens.as<uint32_t>();
+            if (do_sample != 0u) {
+                *out_sampled_token = *slots[0].tokens.as<uint32_t>();
+            }
             last_count = 0;
             qwen4->set_committed_len(seq_id, end_ctx_len);
             return 0;
@@ -6306,6 +6312,7 @@ int32_t perfuse_cuda_try_grouped_prefill(
     const int32_t* block_table_ptr,
     size_t block_table_len,
     uint32_t chunk_size,
+    uint8_t do_sample,
     const PerfuseCudaSamplingParams* sampling_params,
     uint32_t* out_sampled_token
 ) {
@@ -6317,7 +6324,7 @@ int32_t perfuse_cuda_try_grouped_prefill(
             token_ids_ptr, token_ids_len, start_pos,
             slot_mapping_ptr, slot_mapping_len,
             block_table_ptr, block_table_len,
-            chunk_size, sampling_params, out_sampled_token);
+            chunk_size, do_sample, sampling_params, out_sampled_token);
     } catch (const std::exception& e) {
         set_error(e.what());
         return -1;

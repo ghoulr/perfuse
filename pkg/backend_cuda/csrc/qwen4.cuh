@@ -5093,10 +5093,12 @@ struct Engine {
                 check_cuda(cudaGetLastError(), "qsa_stage_rope_q_kernel");
 
                 if (kv_layer_idx >= 0 && tiered_prefetch.active()) {
-                    // Save each sequence's last-token roped indexer Q (including on prefill chunks)
-                    // so the very next step's L_trigger async prefetch has a valid Level-1 predictor.
+                    // Save a representative roped indexer Q for the next step's L_trigger async prefetch:
+                    // on speculative verify, save q_start (the guaranteed-accepted anchor token) rather than
+                    // q_end - 1 (the tail draft token, which is frequently rejected); on prefill/target, save q_end - 1.
                     tiered_prefetch.save_prev_idx_q(
-                        st.stream, kv_layer_idx, fa.qsa_q, meta.starts, seq_slots_dev, num_seqs);
+                        st.stream, kv_layer_idx, fa.qsa_q, meta.starts, seq_slots_dev, num_seqs,
+                        /*use_first_row=*/verify);
                 }
 
                 qsa_max_pools = static_cast<int>(std::max<size_t>(1, qsa_effective_cap / cr));
@@ -5117,7 +5119,13 @@ struct Engine {
             }
         }
 
-        if (is_tiered && !async_prefetched && !grouped_preclaimed) {
+        // When async L1 prefetch ran:
+        // - For multi-sequence batches (`num_seqs > 1`), skip synchronous promote completely to keep
+        //   the critical path 100% overlapped with non-KV layers (avoiding multi-row scan overhead).
+        // - For single-sequence decode (`num_seqs == 1`), run a lightweight residual catch-up promote
+        //   (~15 us when warm) so multi-row speculative union misses or cold post-grouped-prefill
+        //   starts never stall GQA attention on uncoalesced PCIe Mapped Host reads.
+        if (is_tiered && !grouped_preclaimed && (!async_prefetched || num_seqs == 1)) {
             tiered_cache::launch_promote_kv(
                 st.stream, *tiered, tiered_promote_scratch,
                 meta.starts, meta.contexts, meta.tables,
