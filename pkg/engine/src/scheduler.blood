@@ -3354,8 +3354,11 @@ priv fn drain_pending_step(
 
 /// Computes draft width for a single eligible decoding sequence, capping draft width
 /// near periodic decode anchors so speculative steps deterministically land on aligned anchors.
-/// For DFlash2 (`dflash2_block_drafts > 0`), proposes the full parallel block width immediately
-/// (with 31-token wide suffix override on `B == 1` when `suffix_ready`) instead of serial EMA ramping.
+/// Single-stream DFlash2 (`dflash2_block_drafts > 0 && allow_wide_suffix`) proposes the full
+/// parallel block width immediately (with 31-token wide suffix override when `suffix_ready`) since
+/// all block slots are generated in one pass and `T <= 8` stays memory-bandwidth-bound; concurrent
+/// DFlash2 (`!allow_wide_suffix`) reuses `dynamic_draft` acceptance adaptation so batch verify rows
+/// `B * (W + 1)` scale with observed yield.
 priv fn seq_spec_draft_width(
     s: SeqState,
     per_seq_budget: u64,
@@ -3393,22 +3396,19 @@ priv fn seq_spec_draft_width(
     if available < 2u64 {
         return 0u32
     }
-    if dflash2_block_drafts > 0u32 {
-        if allow_wide_suffix && cfg.dynamic_draft && s.suffix_ready &&
-            available > core.SUFFIX_DRAFTS.to_u64() {
-            return core.SUFFIX_DRAFTS
-        }
-        let target_w = std.num.min(dflash2_block_drafts, MAX_MTP_DRAFTS)
-        return std.num.min(target_w.to_u64(), available - 1u64).to_u32()
+    let ceiling = if dflash2_block_drafts > 0u32 {
+        std.num.min(dflash2_block_drafts, MAX_MTP_DRAFTS)
+    } else {
+        std.num.min(cfg.mtp_draft_steps, MAX_MTP_DRAFTS)
     }
-    let ceiling = std.num.min(cfg.mtp_draft_steps, MAX_MTP_DRAFTS)
     if allow_wide_suffix && cfg.dynamic_draft && s.suffix_ready &&
-        ceiling == MAX_MTP_DRAFTS && available > core.SUFFIX_DRAFTS.to_u64() {
+        (dflash2_block_drafts > 0u32 || ceiling == MAX_MTP_DRAFTS) &&
+        available > core.SUFFIX_DRAFTS.to_u64() {
         return core.SUFFIX_DRAFTS
     }
     let limit = std.num.min(ceiling.to_u64(), available - 1u64)
     if limit == 0u64 { return 0u32 }
-    if !cfg.dynamic_draft {
+    if !cfg.dynamic_draft || (dflash2_block_drafts > 0u32 && allow_wide_suffix) {
         return limit.to_u32()
     }
     // Keep common widths for short tails. Widen on sustained yield or a burst of full matches.

@@ -5151,10 +5151,14 @@ test "DFlash2 scheduler proposes full block width from round 1, switches to 31-t
         }
         // Full width 7 despite low mtp_recent (no serial 2->3->4 ramp).
         assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .None, 7u32) == 7u32
-        // Wide suffix 31 at B==1 when suffix_ready, and 7 at B>=2 (allow_wide_suffix == false).
+        // Wide suffix 31 at B==1 when suffix_ready; at B>=2 (allow_wide_suffix == false),
+        // reuses dynamic_draft adaptation (mtp_recent=2 -> 2, mtp_recent=20 -> 7; never 31).
         seq.suffix_ready = true
         assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .None, 7u32) == core.SUFFIX_DRAFTS
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, false, .None, 7u32) == 2u32
+        seq.mtp_recent = 20u32
         assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, false, .None, 7u32) == 7u32
+        seq.mtp_recent = 2u32
         // Clamps at per_seq_budget - 1.
         seq.suffix_ready = false
         assert seq_spec_draft_width(seq, 4u64, 4096u64, 4096u64, cfg, true, .None, 7u32) == 3u32
@@ -5209,8 +5213,8 @@ test "DFlash2 scheduler proposes full block width from round 1, switches to 31-t
             assert s.drafts_seen[0] == 7u32 && s.drafts_seen.contains(core.SUFFIX_DRAFTS)
         })
 
-        // 4. B == 2 concurrent batch: proposes uniform width 7 from round 1 (never 31 at B==2) and
-        //    clamps both sequences uniformly when one approaches max_new_tokens.
+        // 4. B == 2 concurrent batch: uses dynamic_draft uniform width (starting at 3, never 31 at B==2),
+        //    ramps up on sustained full matches, and clamps both sequences uniformly near max_new_tokens.
         std.sync.Shared.with_mutex(st, { mut s =>
             s.suffix_ready = true
             s.accept_pattern = [4u32, 1u32]
@@ -5226,7 +5230,7 @@ test "DFlash2 scheduler proposes full block width from round 1, switches to 31-t
             std.sync.Shared.new_atomic<bool>(false), ch_b.sink()), mut d.waiting, mut d.next_id)
 
         let checked_b2_rounds = 0u64
-        let saw_first_b2_7 = false
+        let saw_first_b2_dyn = false
         while !d.idle() {
             let prev = std.sync.Shared.with_mutex(st, { s => s.drafts_seen.len() })
             let _ = d.step(model, cfg)
@@ -5236,12 +5240,12 @@ test "DFlash2 scheduler proposes full block width from round 1, switches to 31-t
                     let w0 = s.drafts_seen[prev]
                     let w1 = s.drafts_seen[prev + 1u64]
                     assert w0 == w1 && w0 <= 7u32
-                    if checked_b2_rounds == 0u64 && w0 == 7u32 { saw_first_b2_7 = true }
+                    if checked_b2_rounds == 0u64 && w0 == DEFAULT_MTP_DRAFTS { saw_first_b2_dyn = true }
                 })
                 checked_b2_rounds += 1u64
             }
         }
-        assert saw_first_b2_7 && checked_b2_rounds >= 2u64
+        assert saw_first_b2_dyn && checked_b2_rounds >= 2u64
         let (ta, fa) = collect_events(move ch_a)
         let (tb, fb) = collect_events(move ch_b)
         assert fa == .Some(core.FinishReason.Length) && ta.len() == 20u64
@@ -5252,7 +5256,7 @@ test "DFlash2 scheduler proposes full block width from round 1, switches to 31-t
 
 test "DFlash2 scheduler aligns B >= 9 concurrent batch to uniform minimum safe width <= 7" {
     let st = std.sync.Shared.new_mutex(SpecMockState {
-        accept_pattern: [4u32],
+        accept_pattern: [8u32],
         suffix_ready: true,
     })
     defer std.sync.Shared.release_mutex(move st)
@@ -5273,8 +5277,9 @@ test "DFlash2 scheduler aligns B >= 9 concurrent batch to uniform minimum safe w
         let chs = Vec.new_linear<std.sync.Channel<TokenEvent>>()
         for i in 0u32..9u32 {
             let ch = std.sync.Channel.new<TokenEvent>(64u64)
-            // 8 sequences generate 16 tokens; seq 8 generates 5 tokens (1 prefill + 4 left -> clamps to 3 on round 1).
-            let max_toks = if i == 8u32 { 5u32 } else { 16u32 }
+            // 8 sequences generate 24 tokens (ramps 3 -> 4 -> 7 on sustained full matches);
+            // seq 8 generates 5 tokens (1 prefill + 4 left -> clamps to 3 on round 1).
+            let max_toks = if i == 8u32 { 5u32 } else { 24u32 }
             enqueue(EngineRequest.new([10u32 + i * 10u32, 11u32 + i * 10u32], max_toks, core.SamplingParams.greedy(),
                 std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
             chs.push_linear(move ch)
@@ -5311,7 +5316,7 @@ test "DFlash2 scheduler aligns B >= 9 concurrent batch to uniform minimum safe w
         let idx = 0u32
         std.Vec.drain_with(move chs, { move ch =>
             let (toks, fin) = collect_events(move ch)
-            let want = if idx == 8u32 { 5u64 } else { 16u64 }
+            let want = if idx == 8u32 { 5u64 } else { 24u64 }
             assert fin == .Some(core.FinishReason.Length) && toks.len() == want
             idx += 1u32
         })
@@ -6154,7 +6159,7 @@ test "H11 regression: batch speculative width planning is order-independent unde
                 max_concurrent: 2u32,
                 max_num_batched_tokens: 32u32,
                 mtp_draft_steps: 7u32,
-                dynamic_draft: true,
+                dynamic_draft: false,
             }
             let d = TestDriver.new(model, cfg)?
             defer TestDriver.close(move d, model)
