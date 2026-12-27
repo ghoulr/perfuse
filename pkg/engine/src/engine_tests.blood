@@ -6600,3 +6600,63 @@ test "capture_seq_checkpoint distinguishes existing anchor and rechecks after as
     }
     assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
 }
+
+test "maybe_expand_grouped_prefill expands solo offloaded pure-text prefill and respects hints and guards" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let base_model = test_qwen4_model(2048u32, 16u32, 32768u32, false)?
+        let meta = base_model.meta.clone()
+        core.LoadedModel.close(move base_model)
+        let model = core.LoadedModel.from_handle(1u64, move meta, 2048u32, 16u32, false, 0u32, true)
+        defer core.LoadedModel.close(move model)
+
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 0u64,
+            max_num_batched_tokens: 2048u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // 1. Solo 20K pure-text prompt expands first prefill step to 16384 macro-chunk, then finishes remaining 3616.
+        let prompt = make_prompt(10u32, 20000u32)
+        let ch = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(prompt, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 1u64
+        assert d.running[0].num_computed == 16384u32
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (toks, fin) = collect_events(move ch)
+        assert fin == .Some(.Length) && toks.len() == 1u64
+
+        // 2. Prefix hint inside macro-chunk stops expansion at the aligned hint boundary (6144).
+        let prompt_hint = make_prompt(500u32, 12000u32)
+        let ch_h = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(prompt_hint, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_h.sink(), [], .None, [6144u64]), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 1u64
+        assert d.running[0].num_computed == 6144u32
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (toks_h, fin_h) = collect_events(move ch_h)
+        assert fin_h == .Some(.Length) && toks_h.len() == 1u64
+
+        // 3. When grouped_prefill is disabled (offload_mib == 0), stays capped at max_num_batched_tokens (2048).
+        let model_off = test_qwen4_model(2048u32, 16u32, 32768u32, false)?
+        defer core.LoadedModel.close(move model_off)
+        let d_off = TestDriver.new(model_off, cfg)?
+        defer TestDriver.close(move d_off, model_off)
+        let prompt2 = make_prompt(900u32, 8192u32)
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(prompt2, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()), mut d_off.waiting, mut d_off.next_id)
+        let _ = d_off.step(model_off, cfg)
+        assert d_off.running.len() == 1u64
+        assert d_off.running[0].num_computed == 2048u32
+        while !d_off.idle() { let _ = d_off.step(model_off, cfg) }
+        let _ = collect_events(move ch2)
+    }
+}
