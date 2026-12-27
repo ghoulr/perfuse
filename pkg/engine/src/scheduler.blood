@@ -2759,38 +2759,44 @@ priv fn stage_pending_publishes(
     }
 }
 
-/// Commits staged publishes belonging to `s` after its ticket has been verified (and, when
-/// constrained, after its sampled token passed grammar validation).
-priv fn commit_staged_for_seq(
-    mut s: SeqState,
-    mut staged: Vec<StagedPublish>,
+/// Commits all staged publishes belonging to a just-collected (verified) StepTicket in a single
+/// pass, skipping any constrained sequence whose sampled token failed grammar validation.
+/// Any skipped or already-exited sequence releases its staged checkpoint cleanly.
+priv fn commit_staged_publishes(
+    move staged: Vec<StagedPublish>,
+    mut running: Vec<SeqState>,
     mut cache: EngineCache,
     model: core.LoadedModel,
 ) needs { core.ModelRunner } {
-    if staged.is_empty() || s.resources_released {
+    if staged.is_empty() {
+        drop_staged_publishes(move staged, mut cache, model)
         return
     }
-    let old = std.mem.replace(mut staged, Vec.new_linear<StagedPublish>())
-    std.Vec.drain_with(move old, { move sp =>
-        if sp.seq_id == s.seq_id {
-            let StagedPublish { target_len, mark_anchor, ckpt, .. } = move sp
-            if s.num_computed.to_u64() >= target_len {
-                let _ = publish_seq_full_blocks_with_ckpt(
-                    mut s,
-                    target_len,
-                    mark_anchor,
-                    move ckpt,
-                    true,
-                    mut cache,
-                    model,
-                )
-            } else if move ckpt is .Some(lease) {
-                model.free_checkpoint(move lease)
-                if cache.held_staged_ckpts > 0u32 { cache.held_staged_ckpts -= 1u32 }
-                cache.ledger.release_checkpoint()
+    std.Vec.drain_with(move staged, { move sp =>
+        let StagedPublish { seq_id, target_len, mark_anchor, ckpt } = move sp
+        let found_idx = running.len()
+        for i in 0u64..running.len() {
+            if running[i].seq_id == seq_id && !running[i].resources_released &&
+                !(running[i].sample_slot >= 0i32 && running[i].pending_error.is_some()) &&
+                running[i].num_computed.to_u64() >= target_len {
+                found_idx = i
+                break
             }
-        } else {
-            staged.push_linear(move sp)
+        }
+        if found_idx < running.len() {
+            let _ = publish_seq_full_blocks_with_ckpt(
+                mut running[found_idx],
+                target_len,
+                mark_anchor,
+                move ckpt,
+                true,
+                mut cache,
+                model,
+            )
+        } else if move ckpt is .Some(lease) {
+            model.free_checkpoint(move lease)
+            if cache.held_staged_ckpts > 0u32 { cache.held_staged_ckpts -= 1u32 }
+            cache.ledger.release_checkpoint()
         }
     })
     cache.sync_ledger_gpu_ckpts()
@@ -2841,6 +2847,17 @@ priv fn validate_seq_grammar(mut s: SeqState, id: u32) -> Option<str> {
         return adv_err
     }
     Option<str>.None
+}
+
+priv fn validate_sampled_grammars(mut running: Vec<SeqState>, out: [u32]) {
+    for s in mut running {
+        if !is_cancelled(s.cancel) && !s.pending_finish && s.sample_slot >= 0i32 && s.grammar.is_some() {
+            let id = out[s.sample_slot.to_u64()]
+            if validate_seq_grammar(mut s, id) is .Some(msg) {
+                s.record_error(msg)
+            }
+        }
+    }
 }
 
 /// Delivers one sampled/verified token after old ticket slots have been consumed, grammar
@@ -2934,6 +2951,11 @@ priv fn retire(
     capacity: u64,
     submit_error: Option<str>,
 ) -> bool needs { core.ModelRunner } {
+    // Validate constrained samples before committing staged prefixes in a single pass so
+    // grammar-rejected steps never publish prefixes or leak staged checkpoints.
+    validate_sampled_grammars(mut running, out)
+    commit_staged_publishes(move prev_staged, mut running, mut cache, model)
+
     let sent = false
     let old = std.mem.replace(mut running, Vec.new_linear<SeqState>())
     std.Vec.drain_with(move old, { move s =>
@@ -2950,10 +2972,8 @@ priv fn retire(
         s.next_slot = -1i32
         s.in_pending_ticket = submitted_cur
 
-        // 2. Cancellation takes precedence; commit verified prior staged publish, wait for any
-        //    newly submitted GPU step, and never commit after failure.
+        // 2. Cancellation takes precedence; wait for any newly submitted GPU step and never commit after failure.
         if is_cancelled(s.cancel) {
-            commit_staged_for_seq(mut s, mut prev_staged, mut cache, model)
             if submitted_cur {
                 s.prev_computed = s.num_computed
                 s.num_computed += scheduled_tokens
@@ -2972,7 +2992,6 @@ priv fn retire(
 
         // 3. Sequences already in terminal state only flush buffered events and release once GPU is idle.
         if s.pending_finish {
-            commit_staged_for_seq(mut s, mut prev_staged, mut cache, model)
             let allow_commit = s.commit_on_finish && submit_error.is_none()
             let (kept, delivered) = seq_finish_or_queue(move s, Option<TokenEvent>.None, allow_commit, mut cache, model)
             if delivered { sent = true }
@@ -2980,31 +2999,15 @@ priv fn retire(
             return
         }
 
-        // 4. Validate and deliver any sampled token from the just-collected ticket before
-        //    committing staged prefixes or handling next-step errors.
-        if old_sample_slot >= 0i32 {
+        // 4. Deliver any valid sampled token from the just-collected ticket before next-step errors.
+        if old_sample_slot >= 0i32 && pending_err.is_none() {
             let id = out[old_sample_slot.to_u64()]
-            if validate_seq_grammar(mut s, id) is .Some(msg) {
-                let (kept, delivered) = seq_finish_or_queue(
-                    move s,
-                    Option<TokenEvent>.Some(TokenEvent.Failed { msg }),
-                    false,
-                    mut cache,
-                    model,
-                )
-                if delivered { sent = true }
-                if move kept is .Some(k) { running.push_linear(move k) }
-                return
-            }
-            commit_staged_for_seq(mut s, mut prev_staged, mut cache, model)
             let computed = s.num_computed.to_u64()
             let allow_commit = submit_error.is_none()
             let (kept_opt, delivered) = deliver_token(model, mut cache, move s, id, computed, capacity, allow_commit)
             if delivered { sent = true }
             let .Some(kept) = move kept_opt else { return }
             s = move kept
-        } else {
-            commit_staged_for_seq(mut s, mut prev_staged, mut cache, model)
         }
 
         // 5. Advance computed position for the newly submitted step (even if step 4 finished with lookahead).
@@ -3042,7 +3045,6 @@ priv fn retire(
 
         running.push_linear(move s)
     })
-    drop_staged_publishes(move prev_staged, mut cache, model)
     sent
 }
 
