@@ -2703,7 +2703,71 @@ void test_gpu_penalties_kernels() {
         require(std::fabs(got_hi - 2.5f) < 1e-2f,
                 "I3 gen_counts=70000 saturated! expected 2.5 got " + std::to_string(got_hi));
     }
-    std::printf("[PASS] Test 6: apply_penalties_kernel exact (prompt_seen vs gen_counts, pos/neg rep_p, inline drafts, I3 >65535)\n");
+
+    // B21 Regression: UINT32_MAX gen_counts must saturate (never wrap to 0) across inline drafts and all commit paths.
+    {
+        std::vector<uint32_t> gc_sat(V, 0u);
+        gc_sat[70] = UINT32_MAX;
+        gc_sat[71] = 3u;
+        std::vector<uint32_t> ps_zero(MASK_WORDS, 0u);
+        std::vector<fp16> row_sat(V, __float2half(0.0f));
+        row_sat[70] = __float2half(5.0f);
+        GpuSamplingParams sp_sat{0ULL, 0ULL, 0.7f, 1.0f, 0u, 1.5f, 0.0f, 1.0f};
+        std::vector<uint32_t> inline_sat = {70u};
+        d_log.upload(row_sat);
+        d_sp.upload(std::vector<GpuSamplingParams>{sp_sat});
+        d_gc.upload(gc_sat);
+        d_ps.upload(ps_zero);
+        d_dr.upload(inline_sat);
+        apply_penalties_kernel<fp16><<<dim3((V + 1023) / 1024, 1), 256>>>(
+            d_log.as<fp16>(), d_sp.as<GpuSamplingParams>(), d_gc.as<uint32_t>(), d_ps.as<uint32_t>(),
+            d_slot.as<int32_t>(), d_dr.as<uint32_t>(), nullptr, nullptr, nullptr,
+            1, V, V, MASK_WORDS, true, 1, 1, 0);
+        check_cuda(cudaGetLastError(), "B21 apply_penalties_kernel inline saturation");
+        check_cuda(cudaDeviceSynchronize(), "sync B21 apply_penalties_kernel");
+        const float got_sat = __half2float(d_log.download<fp16>(V)[70]);
+        require(std::fabs(got_sat - 3.5f) < 1e-2f,
+                "B21 inline draft wrapped UINT32_MAX to 0! expected 3.5 got " + std::to_string(got_sat));
+
+        // Verify single, batch, and sparse round commit kernels all saturate UINT32_MAX and preserve prompt_seen rules.
+        DevBuf d_res, d_vtok, d_out, d_cnt, d_qs;
+        d_res.upload(std::vector<uint32_t>{2u, 70u, 71u});
+        d_vtok.upload(std::vector<uint32_t>{72u});
+        d_out.upload(std::vector<uint32_t>{70u, 71u});
+        d_cnt.upload(std::vector<uint32_t>{2u});
+        d_qs.upload(std::vector<uint32_t>{0u});
+
+        auto check_commit = [&](const char* label, auto launch_fn) {
+            d_gc.upload(gc_sat);
+            d_ps.upload(ps_zero);
+            launch_fn();
+            check_cuda(cudaGetLastError(), label);
+            check_cuda(cudaDeviceSynchronize(), label);
+            auto gc_out = d_gc.download<uint32_t>(V);
+            auto ps_out = d_ps.download<uint32_t>(MASK_WORDS);
+            require(gc_out[70] == UINT32_MAX, std::string(label) + ": UINT32_MAX wrapped");
+            require(gc_out[71] == 4u, std::string(label) + ": non-saturated count mismatch");
+            auto seen = [&](uint32_t t) { return ((ps_out[t >> 5] >> (t & 31u)) & 1u) != 0u; };
+            require(seen(72u) && seen(70u) && !seen(71u),
+                    std::string(label) + ": prompt_seen anchor/accepted/final mismatch");
+        };
+        check_commit("B21 penalty_commit_round_single_kernel", [&] {
+            penalty_commit_round_single_kernel<<<1, 1>>>(
+                d_res.as<uint32_t>(), d_vtok.as<uint32_t>(), d_slot.as<int32_t>(),
+                d_gc.as<uint32_t>(), d_ps.as<uint32_t>(), 4, V, MASK_WORDS);
+        });
+        check_commit("B21 penalty_commit_round_batch_kernel", [&] {
+            penalty_commit_round_batch_kernel<<<1, 1>>>(
+                d_out.as<uint32_t>(), d_cnt.as<uint32_t>(), d_vtok.as<uint32_t>(), d_qs.as<uint32_t>(),
+                d_slot.as<int32_t>(), d_gc.as<uint32_t>(), d_ps.as<uint32_t>(), V, MASK_WORDS);
+        });
+        check_commit("B21 penalty_commit_sparse_verify_kernel", [&] {
+            penalty_commit_sparse_verify_kernel<<<1, 1>>>(
+                d_out.as<uint32_t>(), d_cnt.as<uint32_t>(), d_vtok.as<uint32_t>(),
+                d_slot.as<int32_t>(), d_gc.as<uint32_t>(), d_ps.as<uint32_t>(), 1, 1, V, MASK_WORDS);
+        });
+    }
+    std::printf("[PASS] Test 6: apply_penalties_kernel exact (prompt_seen vs gen_counts, pos/neg rep_p, inline drafts, I3 >65535, B21 saturation)\n");
 }
 
 // ============================================================================
@@ -5112,6 +5176,8 @@ void test_sparse_verify_edge_cases() {
         d_out_cnt.alloc(B * sizeof(uint32_t));
         d_out_acc.alloc(B * sizeof(uint32_t));
         d_states.alloc(B * (W + 1) * sizeof(SparseVerifyRowState));
+        check_cuda(cudaMemset(d_states.ptr, 0xFF, B * (W + 1) * sizeof(SparseVerifyRowState)),
+                   "12b edge poison row_states");
         SparseVerifyWorkspaceView sv_ws{d_states.as<SparseVerifyRowState>(), B * (W + 1)};
 
         check_cuda(launch_sparse_draft_verify<fp16>(
@@ -5165,6 +5231,8 @@ void test_sparse_verify_edge_cases() {
         d_out_cnt.alloc(B * sizeof(uint32_t));
         d_out_acc.alloc(B * sizeof(uint32_t));
         d_states.alloc(B * (W + 1) * sizeof(SparseVerifyRowState));
+        check_cuda(cudaMemset(d_states.ptr, 0xFF, B * (W + 1) * sizeof(SparseVerifyRowState)),
+                   "12b edge poison row_states");
         SparseVerifyWorkspaceView sv_ws{d_states.as<SparseVerifyRowState>(), B * (W + 1)};
 
         check_cuda(launch_sparse_draft_verify<fp16>(
@@ -5228,6 +5296,8 @@ void test_sparse_verify_edge_cases() {
         d_out_cnt.alloc(B * sizeof(uint32_t));
         d_out_acc.alloc(B * sizeof(uint32_t));
         d_states.alloc(B * (W + 1) * sizeof(SparseVerifyRowState));
+        check_cuda(cudaMemset(d_states.ptr, 0xFF, B * (W + 1) * sizeof(SparseVerifyRowState)),
+                   "12b edge poison row_states");
         SparseVerifyWorkspaceView sv_ws{d_states.as<SparseVerifyRowState>(), B * (W + 1)};
 
         auto run_mixed = [&](bool use_graph) {
@@ -5369,7 +5439,102 @@ void test_sparse_verify_edge_cases() {
                     "12b multi-SM Stage 1 (Gp>1) != single-block (Gp==1)!");
         }
     }
-    std::printf("[PASS] Test 12b: Edge cases (T=0, T=1e-40, q_d=0, p_d=0, p==q >=99.99%% accept, mixed B=4 w/ penalties+EOS, CUDA Graph == eager, multi-SM Gp>1 == Gp==1)\n");
+    // 5. B21 sparse verify saturation (inline draft + commit at UINT32_MAX) and dirty row_states workspace reuse.
+    {
+        constexpr int BS = 3;
+        constexpr int WS = 2;
+        constexpr int ROWS = BS * (WS + 1);
+        std::vector<fp16> logits(ROWS * V, __float2half(-10.0f));
+        std::vector<GpuSamplingParams> params(BS);
+        std::vector<uint32_t> drafts(BS * WS, 0u);
+        std::vector<uint32_t> cids(BS * WS * K, 0u);
+        std::vector<float> qrows(BS * WS * K, 0.0f);
+
+        auto set_peak = [&](int b, int e, uint32_t tok, float val) {
+            logits[(b * (WS + 1) + e) * V + tok] = __float2half(val);
+        };
+        auto set_q1 = [&](int b, int e, uint32_t tok) {
+            cids[(b * WS + e) * K] = tok;
+            qrows[(b * WS + e) * K] = 1.0f;
+        };
+
+        // Seq 0: Greedy with presence_penalty=2.0 and gen_counts[10]=UINT32_MAX.
+        // Row 0: tok 10 raw=5.0 -> penalized 3.0 > tok 11 raw=2.0 -> accepted draft 10.
+        // Row 1: inline draft [10] must keep cnt saturated at UINT32_MAX (NOT wrap to 0):
+        //   tok 10 raw=5.0 -> penalized 3.0 < tok 12 raw=4.0 (wrapping would leave tok 10 at 5.0 and mispick 10!).
+        params[0] = {101ULL, 1ULL, 0.0f, 1.0f, 0u, 2.0f, 0.0f, 1.0f};
+        drafts[0] = 10u; drafts[1] = 12u;
+        set_peak(0, 0, 10u, 5.0f); set_peak(0, 0, 11u, 2.0f);
+        set_peak(0, 1, 10u, 5.0f); set_peak(0, 1, 12u, 4.0f);
+        set_peak(0, 2, 13u, 5.0f);
+
+        // Seq 1: Stochastic full-accept (acc == WS) with bonus row (exercises acc == W short-circuit on dirty workspace).
+        params[1] = {102ULL, 2ULL, 1.0f, 1.0f, 8u, 0.0f, 0.0f, 1.0f};
+        drafts[WS + 0] = 20u; drafts[WS + 1] = 21u;
+        set_peak(1, 0, 20u, 15.0f); set_q1(1, 0, 20u);
+        set_peak(1, 1, 21u, 15.0f); set_q1(1, 1, 21u);
+        set_peak(1, 2, 22u, 15.0f);
+
+        // Seq 2: Stochastic invalid distribution (all NaN on row 0) -> fallback_tok=0 without reading stale fields.
+        params[2] = {103ULL, 3ULL, 1.0f, 1.0f, 0u, 0.0f, 0.0f, 1.0f};
+        drafts[2 * WS + 0] = 30u; drafts[2 * WS + 1] = 31u;
+        const fp16 h_nan = __ushort_as_half(0x7E00u);
+        for (int v = 0; v < V; ++v) logits[(2 * (WS + 1) + 0) * V + v] = h_nan;
+        set_q1(2, 0, 30u); set_q1(2, 1, 31u);
+
+        std::vector<uint32_t> init_gc(BS * V, 0u);
+        init_gc[10] = UINT32_MAX;
+        std::vector<uint32_t> init_ps(BS * MASK_WORDS, 0u);
+        std::vector<int32_t> slots = {0, 1, 2};
+        std::vector<uint32_t> anchors = {5u, 6u, 7u};
+
+        d_params.upload(params); d_drafts.upload(drafts); d_cids.upload(cids); d_qrows.upload(qrows);
+        d_slots.upload(slots); d_anchors.upload(anchors);
+        d_out_tok.alloc(ROWS * sizeof(uint32_t));
+        d_out_cnt.alloc(BS * sizeof(uint32_t));
+        d_out_acc.alloc(BS * sizeof(uint32_t));
+        d_states.alloc(ROWS * sizeof(SparseVerifyRowState));
+        SparseVerifyWorkspaceView sv_ws{d_states.as<SparseVerifyRowState>(), ROWS};
+
+        for (bool block_ver : {false, true}) {
+            auto run_ws = [&](int fill_byte) {
+                d_logits.upload(logits);
+                d_gc.upload(init_gc);
+                d_ps.upload(init_ps);
+                check_cuda(cudaMemset(d_states.ptr, fill_byte, ROWS * sizeof(SparseVerifyRowState)),
+                           "12b fill row_states");
+                check_cuda(launch_sparse_draft_verify<fp16>(
+                    nullptr, d_logits.as<fp16>(), d_params.as<GpuSamplingParams>(),
+                    d_drafts.as<uint32_t>(), d_cids.as<uint32_t>(), d_qrows.as<float>(),
+                    d_out_tok.as<uint32_t>(), d_out_cnt.as<uint32_t>(), d_out_acc.as<uint32_t>(),
+                    BS, WS, K, V, block_ver, &sv_ws, nullptr,
+                    d_gc.as<uint32_t>(), d_ps.as<uint32_t>(), d_slots.as<int32_t>(), MASK_WORDS,
+                    d_anchors.as<uint32_t>()), "12b B21/dirty-ws launch");
+                struct Out { std::vector<uint32_t> tok, cnt, acc, gc, ps; };
+                return Out{
+                    d_out_tok.download<uint32_t>(ROWS),
+                    d_out_cnt.download<uint32_t>(BS),
+                    d_out_acc.download<uint32_t>(BS),
+                    d_gc.download<uint32_t>(BS * V),
+                    d_ps.download<uint32_t>(BS * MASK_WORDS),
+                };
+            };
+            auto clean = run_ws(0x00);
+            auto dirty = run_ws(0xFF);
+            require(clean.tok == dirty.tok && clean.cnt == dirty.cnt && clean.acc == dirty.acc &&
+                    clean.gc == dirty.gc && clean.ps == dirty.ps,
+                    "12b dirty SparseVerifyRowState diverged from zeroed workspace!");
+            require(clean.cnt[0] == 3u && clean.tok[0] == 10u && clean.tok[1] == 12u && clean.tok[2] == 13u,
+                    "12b B21 sparse inline penalty wrapped UINT32_MAX!");
+            require(clean.gc[10] == UINT32_MAX && clean.gc[12] == 1u && clean.gc[13] == 1u,
+                    "12b B21 sparse penalty commit wrapped UINT32_MAX!");
+            require(clean.cnt[1] == 3u && clean.tok[3] == 20u && clean.tok[4] == 21u && clean.tok[5] == 22u,
+                    "12b bonus row failed on dirty workspace!");
+            require(clean.cnt[2] == 1u && clean.tok[6] == 0u,
+                    "12b NaN fallback row failed on dirty workspace!");
+        }
+    }
+    std::printf("[PASS] Test 12b: Edge cases (T=0, T=1e-40, q_d=0, p_d=0, p==q >=99.99%% accept, mixed B=4 w/ penalties+EOS, CUDA Graph == eager, multi-SM Gp>1 == Gp==1, B21 saturation, dirty row_states)\n");
 }
 
 void test_qwen4_dflash_taps() {

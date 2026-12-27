@@ -230,6 +230,10 @@ __global__ void penalty_add_gen_tokens_kernel(
     }
 }
 
+__device__ __forceinline__ void saturating_inc_u32(uint32_t& val) {
+    if (val < UINT32_MAX) val += 1u;
+}
+
 // Increments saturating uint32 gen_counts for sampled tokens from an ordinary step.
 __global__ void penalty_commit_samples_kernel(
     const uint32_t* __restrict__ out_tokens,
@@ -244,9 +248,39 @@ __global__ void penalty_commit_samples_kernel(
     if (slot < 0) return;
     uint32_t tok = out_tokens[i];
     if (tok >= static_cast<uint32_t>(vocab_size)) return;
-    uint32_t* cell = gen_counts_pool + static_cast<size_t>(slot) * vocab_size + tok;
-    uint32_t cur = *cell;
-    if (cur < UINT32_MAX) *cell = cur + 1u;
+    saturating_inc_u32(gen_counts_pool[static_cast<size_t>(slot) * vocab_size + tok]);
+}
+
+// Commits emitted_count confirmed tokens for one sequence slot:
+// - Saturating-increments gen_counts for all emitted_tokens[0..emitted_count-1].
+// - Marks optional anchor_tok and accepted drafts emitted_tokens[0..emitted_count-2]
+//   into prompt_seen so Exact-End checkpoints retain complete S_kv without including the
+//   un-entered final emitted token.
+__device__ __forceinline__ void penalty_commit_seq_round(
+    int slot,
+    const uint32_t* __restrict__ emitted_tokens,
+    uint32_t emitted_count,
+    bool has_anchor,
+    uint32_t anchor_tok,
+    uint32_t* __restrict__ gen_counts_pool,
+    uint32_t* __restrict__ prompt_seen_pool,
+    int vocab_size,
+    int mask_words
+) {
+    uint32_t* counts = gen_counts_pool + static_cast<size_t>(slot) * vocab_size;
+    uint32_t* pseen = prompt_seen_pool + static_cast<size_t>(slot) * mask_words;
+    if (has_anchor && anchor_tok < static_cast<uint32_t>(vocab_size)) {
+        pseen[anchor_tok >> 5] |= (1u << (anchor_tok & 31u));
+    }
+    for (uint32_t i = 0u; i < emitted_count; ++i) {
+        uint32_t tok = emitted_tokens[i];
+        if (tok < static_cast<uint32_t>(vocab_size)) {
+            saturating_inc_u32(counts[tok]);
+            if (i + 1u < emitted_count) {
+                pseen[tok >> 5] |= (1u << (tok & 31u));
+            }
+        }
+    }
 }
 
 // Commits A confirmed tokens from a B == 1 speculative round (sequential to avoid intra-round races):
@@ -266,25 +300,11 @@ __global__ void penalty_commit_round_single_kernel(
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
     int slot = seq_slot_ptr[0];
     if (slot < 0) return;
-    int A = min(static_cast<int>(result_buf[0]), max_k);
-    uint32_t* counts = gen_counts_pool + static_cast<size_t>(slot) * vocab_size;
-    uint32_t* pseen = prompt_seen_pool + static_cast<size_t>(slot) * mask_words;
-    if (verify_tokens) {
-        uint32_t anchor = verify_tokens[0];
-        if (anchor < static_cast<uint32_t>(vocab_size)) {
-            pseen[anchor >> 5] |= (1u << (anchor & 31u));
-        }
-    }
-    for (int i = 0; i < A; ++i) {
-        uint32_t tok = result_buf[1 + i];
-        if (tok < static_cast<uint32_t>(vocab_size)) {
-            uint32_t cur = counts[tok];
-            if (cur < UINT32_MAX) counts[tok] = cur + 1u;
-            if (i + 1 < A) {
-                pseen[tok >> 5] |= (1u << (tok & 31u));
-            }
-        }
-    }
+    uint32_t A = (max_k > 0) ? min(result_buf[0], static_cast<uint32_t>(max_k)) : 0u;
+    penalty_commit_seq_round(
+        slot, result_buf + 1, A,
+        verify_tokens != nullptr, verify_tokens ? verify_tokens[0] : 0u,
+        gen_counts_pool, prompt_seen_pool, vocab_size, mask_words);
 }
 
 // Commits A_s confirmed tokens per sequence from a B >= 1 speculative round:
@@ -306,24 +326,65 @@ __global__ void penalty_commit_round_batch_kernel(
     int slot = seq_slots[s];
     if (slot < 0) return;
     uint32_t qs = query_starts[s];
-    uint32_t A = out_counts[s];
-    uint32_t* counts = gen_counts_pool + static_cast<size_t>(slot) * vocab_size;
-    uint32_t* pseen = prompt_seen_pool + static_cast<size_t>(slot) * mask_words;
-    if (verify_tokens) {
-        uint32_t anchor = verify_tokens[qs];
-        if (anchor < static_cast<uint32_t>(vocab_size)) {
-            pseen[anchor >> 5] |= (1u << (anchor & 31u));
+    penalty_commit_seq_round(
+        slot, out_tokens + qs, out_counts[s],
+        verify_tokens != nullptr, verify_tokens ? verify_tokens[qs] : 0u,
+        gen_counts_pool, prompt_seen_pool, vocab_size, mask_words);
+}
+
+// Shared per-row in-place penalty application supporting full-vocab and compact subset-vocab rows
+// plus up to 32 inline draft tokens with saturating uint32 count accounting.
+template<class T>
+__device__ __forceinline__ void apply_penalties_row_impl(
+    T* __restrict__ row,
+    const GpuSamplingParams& sp,
+    const uint32_t* __restrict__ gen_counts_pool,
+    const uint32_t* __restrict__ prompt_seen_pool,
+    int slot,
+    const uint32_t* __restrict__ inline_tokens_base,
+    uint32_t inline_cnt,
+    int inline_stride,
+    const uint16_t* __restrict__ block_ids,
+    int row_stride,
+    int vocab_size,
+    int mask_words
+) {
+    __shared__ uint32_t s_inline[32];
+    __shared__ uint32_t s_bloom[8];
+    if (inline_cnt > 0u) {
+        if (threadIdx.x < 8u) s_bloom[threadIdx.x] = 0u;
+        __syncthreads();
+        if (threadIdx.x < inline_cnt) {
+            uint32_t tok = inline_tokens_base[threadIdx.x * static_cast<uint32_t>(inline_stride)];
+            s_inline[threadIdx.x] = tok;
+            atomicOr(&s_bloom[(tok >> 5) & 7u], 1u << (tok & 31u));
         }
+        __syncthreads();
     }
-    for (uint32_t i = 0u; i < A; ++i) {
-        uint32_t tok = out_tokens[qs + i];
-        if (tok < static_cast<uint32_t>(vocab_size)) {
-            uint32_t cur = counts[tok];
-            if (cur < UINT32_MAX) counts[tok] = cur + 1u;
-            if (i + 1u < A) {
-                pseen[tok >> 5] |= (1u << (tok & 31u));
+
+    const uint32_t* gen_counts = gen_counts_pool + static_cast<size_t>(slot) * vocab_size;
+    const uint32_t* prompt_seen = prompt_seen_pool + static_cast<size_t>(slot) * mask_words;
+
+    const int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int idx = base + k;
+        if (idx >= row_stride) break;
+        const uint32_t tok = block_ids
+            ? ((static_cast<uint32_t>(block_ids[idx >> 7]) << 7) | static_cast<uint32_t>(idx & 127))
+            : static_cast<uint32_t>(idx);
+        if (tok >= static_cast<uint32_t>(vocab_size)) continue;
+
+        uint32_t cnt = gen_counts[tok];
+        const bool pseen = ((prompt_seen[tok >> 5] >> (tok & 31u)) & 1u) != 0u;
+        if (inline_cnt > 0u && ((s_bloom[(tok >> 5) & 7u] >> (tok & 31u)) & 1u) != 0u) {
+            for (uint32_t j = 0u; j < inline_cnt; ++j) {
+                if (s_inline[j] == tok) saturating_inc_u32(cnt);
             }
         }
+        if (cnt == 0u && !pseen) continue;
+        row[idx] = apply_penalty_to_logit<T>(
+            row[idx], pseen, cnt, sp.presence_penalty, sp.frequency_penalty, sp.repetition_penalty);
     }
 }
 
@@ -362,57 +423,21 @@ __global__ void apply_penalties_kernel(
     uint32_t inline_cnt = 0u;
     uint32_t inline_off = 0u;
     if (inline_tokens) {
-        if (row_inline_counts) {
-            inline_cnt = row_inline_counts[r];
-            inline_off = row_inline_offsets ? row_inline_offsets[r] : 0u;
-        } else {
-            inline_cnt = static_cast<uint32_t>(single_inline_count >= 0 ? single_inline_count : r);
-            inline_off = row_inline_offsets ? row_inline_offsets[r] : 0u;
-        }
+        inline_off = row_inline_offsets ? row_inline_offsets[r] : 0u;
+        inline_cnt = row_inline_counts
+            ? row_inline_counts[r]
+            : static_cast<uint32_t>(single_inline_count >= 0 ? single_inline_count : r);
         if (inline_cnt > 32u) inline_cnt = 32u;
     }
 
-    __shared__ uint32_t s_inline[32];
-    __shared__ uint32_t s_bloom[8];
-    if (inline_cnt > 0u) {
-        if (threadIdx.x < 8u) s_bloom[threadIdx.x] = 0u;
-        __syncthreads();
-        if (threadIdx.x < inline_cnt) {
-            uint32_t tok = inline_tokens[inline_off + threadIdx.x * static_cast<uint32_t>(inline_stride)];
-            s_inline[threadIdx.x] = tok;
-            atomicOr(&s_bloom[(tok >> 5) & 7u], 1u << (tok & 31u));
-        }
-        __syncthreads();
-    }
-
-    const uint32_t* gen_counts = gen_counts_pool + static_cast<size_t>(slot) * vocab_size;
-    const uint32_t* prompt_seen = prompt_seen_pool + static_cast<size_t>(slot) * mask_words;
     const uint16_t* block_ids = (subset_block_ids_pool && subset_active_blocks > 0)
         ? (subset_block_ids_pool + static_cast<size_t>(slot) * subset_active_blocks)
         : nullptr;
-    T* row = logits + static_cast<size_t>(r) * row_stride;
-
-    const int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int idx = base + k;
-        if (idx >= row_stride) break;
-        const uint32_t tok = block_ids
-            ? ((static_cast<uint32_t>(block_ids[idx >> 7]) << 7) | static_cast<uint32_t>(idx & 127))
-            : static_cast<uint32_t>(idx);
-        if (tok >= static_cast<uint32_t>(vocab_size)) continue;
-
-        uint32_t cnt = gen_counts[tok];
-        const bool pseen = ((prompt_seen[tok >> 5] >> (tok & 31u)) & 1u) != 0u;
-        if (inline_cnt > 0u && ((s_bloom[(tok >> 5) & 7u] >> (tok & 31u)) & 1u) != 0u) {
-            for (uint32_t j = 0u; j < inline_cnt; ++j) {
-                if (s_inline[j] == tok) ++cnt;
-            }
-        }
-        if (cnt == 0u && !pseen) continue;
-        row[idx] = apply_penalty_to_logit<T>(
-            row[idx], pseen, cnt, sp.presence_penalty, sp.frequency_penalty, sp.repetition_penalty);
-    }
+    apply_penalties_row_impl<T>(
+        logits + static_cast<size_t>(r) * row_stride, sp,
+        gen_counts_pool, prompt_seen_pool, slot,
+        inline_cnt > 0u ? (inline_tokens + inline_off) : nullptr, inline_cnt, inline_stride,
+        block_ids, row_stride, vocab_size, mask_words);
 }
 
 // ============================================================================
@@ -1462,7 +1487,6 @@ __global__ void topk_multism_stage1_kernel(
         uint32_t eq_cnt = s_hist[tlo];
         uint32_t total_ge = strict_above + eq_cnt;
         s_meta[3] = (target_hi << 8) | tlo;
-        s_meta[4] = strict_above;
         s_meta[5] = 0u;           // strict cursor [0 .. strict_above)
         s_meta[6] = strict_above; // eq cursor [strict_above .. min(total_ge, FAST_TOPK_MAX))
         s_meta[7] = (total_ge > FAST_TOPK_MAX) ? 1u : 0u;
@@ -1537,7 +1561,6 @@ __device__ __forceinline__ int merge_stage1_topk(
     if (threadIdx.x == 0) {
         float bv = -INFINITY;
         uint32_t bi = 0u;
-        uint32_t total_in = 0u;
         for (int g = 0; g < G; ++g) {
             const BlockTopKHeader h = row_headers[g];
             if (h.max_idx != UINT32_MAX) {
@@ -1546,11 +1569,9 @@ __device__ __forceinline__ int merge_stage1_topk(
                     bi = h.max_idx;
                 }
             }
-            total_in += h.count;
         }
         s_vals[0] = bv;
         s_idxs[0] = bi;
-        s_meta[0] = total_in;
     }
     __syncthreads();
 
@@ -1653,85 +1674,9 @@ __device__ __forceinline__ int merge_stage1_topk(
 // Sampling Kernels (Single-Block & Multi-SM Stage 2)
 // ============================================================================
 
-template<class T>
-__global__ void sample_logits_kernel(
-    const T* __restrict__ logits,
-    const GpuSamplingParams* __restrict__ params,
-    uint32_t* __restrict__ out_ids,
-    int num_samples,
-    int vocab_size,
-    const uint16_t* __restrict__ subset_block_ids_pool = nullptr,
-    const int32_t* __restrict__ subset_seq_slots = nullptr,
-    int subset_active_blocks = 0,
-    bool subset_single_slot = true
-) {
-    int s = blockIdx.x;
-    if (s >= num_samples) return;
-    const T* row = logits + static_cast<size_t>(s) * vocab_size;
-    const GpuSamplingParams sp = params[s];
-    const int sub_slot_idx = subset_single_slot ? 0 : s;
-
-    __shared__ float s_vals[256];
-    __shared__ uint32_t s_idxs[256];
-
-    if (is_greedy_temperature(sp.temperature)) {
-        row_argmax_256<T>(row, vocab_size, s_vals, s_idxs);
-        if (threadIdx.x == 0) {
-            out_ids[s] = map_subset_token(s_idxs[0], subset_block_ids_pool, subset_seq_slots,
-                                          subset_active_blocks, sub_slot_idx);
-        }
-        return;
-    }
-
-    __shared__ uint32_t s_hist[256];
-    __shared__ double s_dsum[256];
-    __shared__ uint32_t s_meta[8];
-    __shared__ double s_dmeta[4];
-    __shared__ TopKCand s_cands[FAST_CAND_CAP];
-    __shared__ double s_probs[FAST_CAND_CAP];
-
-    // Fast exact Top-K candidate path (1 <= top_k <= 64, no tie overflow).
-    int cand_cnt = extract_block_topk_cands<T>(row, vocab_size, sp.top_k, s_hist, s_meta, s_cands);
-    if (cand_cnt > 0) {
-        int kept = finalize_candidate_dist<T>(s_cands, s_probs, cand_cnt, sp, s_meta);
-        if (kept > 0) {
-            if (threadIdx.x == 0) {
-                double u = philox_uniform_f64(sp.seed, sp.step);
-                uint32_t picked = sample_from_candidates_t0(s_cands, s_probs, kept, u);
-                out_ids[s] = map_subset_token(picked, subset_block_ids_pool, subset_seq_slots,
-                                              subset_active_blocks, sub_slot_idx);
-            }
-            return;
-        }
-        if (threadIdx.x == 0) {
-            out_ids[s] = map_subset_token(s_cands[0].idx, subset_block_ids_pool, subset_seq_slots,
-                                          subset_active_blocks, sub_slot_idx);
-        }
-        return;
-    }
-
-    FilteredDistState dist = prepare_filtered_dist<T>(
-        row, sp, vocab_size, s_vals, s_idxs, s_hist, s_dsum, s_meta, s_dmeta, false);
-    if (!dist.finite || !(dist.total_mass > 0.0) || !isfinite(dist.total_mass)) {
-        if (threadIdx.x == 0) {
-            out_ids[s] = map_subset_token(dist.fallback_id, subset_block_ids_pool, subset_seq_slots,
-                                          subset_active_blocks, sub_slot_idx);
-        }
-        return;
-    }
-
-    double u = philox_uniform_f64(sp.seed, sp.step);
-    uint32_t picked = sample_from_dist_dsum_t0<T>(
-        row, vocab_size, dist, static_cast<double>(sp.temperature), u, dist.total_mass,
-        UINT32_MAX, s_dsum, s_meta, s_dmeta);
-    if (threadIdx.x == 0) {
-        out_ids[s] = map_subset_token(picked, subset_block_ids_pool, subset_seq_slots,
-                                      subset_active_blocks, sub_slot_idx);
-    }
-}
-
-template<class T>
-__global__ void sample_logits_stage2_kernel(
+// Shared implementation for both single-block sample_logits_kernel and multi-SM Stage 2.
+template<class T, bool USE_STAGE1>
+__device__ __forceinline__ void sample_logits_row_impl(
     const T* __restrict__ logits,
     const GpuSamplingParams* __restrict__ params,
     const BlockTopKHeader* __restrict__ headers,
@@ -1740,10 +1685,10 @@ __global__ void sample_logits_stage2_kernel(
     int num_samples,
     int vocab_size,
     int G,
-    const uint16_t* __restrict__ subset_block_ids_pool = nullptr,
-    const int32_t* __restrict__ subset_seq_slots = nullptr,
-    int subset_active_blocks = 0,
-    bool subset_single_slot = true
+    const uint16_t* __restrict__ subset_block_ids_pool,
+    const int32_t* __restrict__ subset_seq_slots,
+    int subset_active_blocks,
+    bool subset_single_slot
 ) {
     int s = blockIdx.x;
     if (s >= num_samples) return;
@@ -1761,10 +1706,17 @@ __global__ void sample_logits_stage2_kernel(
     __shared__ TopKCand s_cands[FAST_CAND_CAP];
     __shared__ double s_probs[FAST_CAND_CAP];
 
-    int cand_cnt = merge_stage1_topk(
-        headers + static_cast<size_t>(s) * G,
-        cands + static_cast<size_t>(s) * G * FAST_TOPK_MAX,
-        G, sp.top_k, vocab_size, greedy, s_vals, s_idxs, s_hist, s_meta, s_cands);
+    int cand_cnt = 0;
+    if constexpr (USE_STAGE1) {
+        cand_cnt = merge_stage1_topk(
+            headers + static_cast<size_t>(s) * G,
+            cands + static_cast<size_t>(s) * G * FAST_TOPK_MAX,
+            G, sp.top_k, vocab_size, greedy, s_vals, s_idxs, s_hist, s_meta, s_cands);
+    } else if (greedy) {
+        row_argmax_256<T>(row, vocab_size, s_vals, s_idxs);
+    } else {
+        cand_cnt = extract_block_topk_cands<T>(row, vocab_size, sp.top_k, s_hist, s_meta, s_cands);
+    }
 
     if (greedy) {
         if (threadIdx.x == 0) {
@@ -1793,7 +1745,7 @@ __global__ void sample_logits_stage2_kernel(
     }
 
     FilteredDistState dist = prepare_filtered_dist<T>(
-        row, sp, vocab_size, s_vals, s_idxs, s_hist, s_dsum, s_meta, s_dmeta, true);
+        row, sp, vocab_size, s_vals, s_idxs, s_hist, s_dsum, s_meta, s_dmeta, USE_STAGE1);
     if (!dist.finite || !(dist.total_mass > 0.0) || !isfinite(dist.total_mass)) {
         if (threadIdx.x == 0) {
             out_ids[s] = map_subset_token(dist.fallback_id, subset_block_ids_pool, subset_seq_slots,
@@ -1810,6 +1762,43 @@ __global__ void sample_logits_stage2_kernel(
         out_ids[s] = map_subset_token(picked, subset_block_ids_pool, subset_seq_slots,
                                       subset_active_blocks, sub_slot_idx);
     }
+}
+
+template<class T>
+__global__ void sample_logits_kernel(
+    const T* __restrict__ logits,
+    const GpuSamplingParams* __restrict__ params,
+    uint32_t* __restrict__ out_ids,
+    int num_samples,
+    int vocab_size,
+    const uint16_t* __restrict__ subset_block_ids_pool = nullptr,
+    const int32_t* __restrict__ subset_seq_slots = nullptr,
+    int subset_active_blocks = 0,
+    bool subset_single_slot = true
+) {
+    sample_logits_row_impl<T, false>(
+        logits, params, nullptr, nullptr, out_ids, num_samples, vocab_size, 0,
+        subset_block_ids_pool, subset_seq_slots, subset_active_blocks, subset_single_slot);
+}
+
+template<class T>
+__global__ void sample_logits_stage2_kernel(
+    const T* __restrict__ logits,
+    const GpuSamplingParams* __restrict__ params,
+    const BlockTopKHeader* __restrict__ headers,
+    const TopKCand* __restrict__ cands,
+    uint32_t* __restrict__ out_ids,
+    int num_samples,
+    int vocab_size,
+    int G,
+    const uint16_t* __restrict__ subset_block_ids_pool = nullptr,
+    const int32_t* __restrict__ subset_seq_slots = nullptr,
+    int subset_active_blocks = 0,
+    bool subset_single_slot = true
+) {
+    sample_logits_row_impl<T, true>(
+        logits, params, headers, cands, out_ids, num_samples, vocab_size, G,
+        subset_block_ids_pool, subset_seq_slots, subset_active_blocks, subset_single_slot);
 }
 
 // ============================================================================
@@ -1868,16 +1857,13 @@ __device__ __forceinline__ void speculative_verify_row_impl(
     __shared__ int16_t s_blk_to_sub[SAMPLING_MAX_SUBSET_BLOCKS];
 
     int p_cnt = 0;
-    bool p_argmax_ready = false;
     if constexpr (USE_STAGE1) {
         p_cnt = merge_stage1_topk(
             p_headers + static_cast<size_t>(r) * Gp,
             p_cands + static_cast<size_t>(r) * Gp * FAST_TOPK_MAX,
             Gp, sp.top_k, vocab_size, greedy, s_vals, s_idxs, s_hist, s_meta, s_cands_p);
-        p_argmax_ready = true;
     } else if (greedy) {
         row_argmax_256<T>(t_row, vocab_size, s_vals, s_idxs);
-        p_argmax_ready = true;
     } else {
         p_cnt = extract_block_topk_cands<T>(t_row, vocab_size, sp.top_k, s_hist, s_meta, s_cands_p);
     }
@@ -1910,7 +1896,7 @@ __device__ __forceinline__ void speculative_verify_row_impl(
         }
     } else {
         dist_p = prepare_filtered_dist<T>(
-            t_row, sp, vocab_size, s_vals, s_idxs, s_hist, s_dsum, s_meta, s_dmeta, p_argmax_ready);
+            t_row, sp, vocab_size, s_vals, s_idxs, s_hist, s_dsum, s_meta, s_dmeta, USE_STAGE1);
         if (!dist_p.finite || !(dist_p.total_mass > 0.0) || !isfinite(dist_p.total_mass)) {
             if (threadIdx.x == 0) {
                 uint32_t tok = dist_p.fallback_id;
@@ -2494,40 +2480,11 @@ __global__ void apply_penalties_sparse_verify_kernel(
     if (slot < 0) return;
 
     const uint32_t inline_cnt = static_cast<uint32_t>(min(e, 32));
-    __shared__ uint32_t s_inline[32];
-    __shared__ uint32_t s_bloom[8];
-    if (inline_cnt > 0u) {
-        if (threadIdx.x < 8u) s_bloom[threadIdx.x] = 0u;
-        __syncthreads();
-        if (threadIdx.x < inline_cnt) {
-            uint32_t tok = draft_tokens[static_cast<size_t>(b) * W + threadIdx.x];
-            s_inline[threadIdx.x] = tok;
-            atomicOr(&s_bloom[(tok >> 5) & 7u], 1u << (tok & 31u));
-        }
-        __syncthreads();
-    }
-
-    const uint32_t* gen_counts = gen_counts_pool + static_cast<size_t>(slot) * vocab_size;
-    const uint32_t* prompt_seen = prompt_seen_pool + static_cast<size_t>(slot) * mask_words;
-    T* row = logits + static_cast<size_t>(r) * vocab_size;
-
-    const int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int idx = base + k;
-        if (idx >= vocab_size) break;
-        const uint32_t tok = static_cast<uint32_t>(idx);
-        uint32_t cnt = gen_counts[tok];
-        const bool pseen = ((prompt_seen[tok >> 5] >> (tok & 31u)) & 1u) != 0u;
-        if (inline_cnt > 0u && ((s_bloom[(tok >> 5) & 7u] >> (tok & 31u)) & 1u) != 0u) {
-            for (uint32_t j = 0u; j < inline_cnt; ++j) {
-                if (s_inline[j] == tok) ++cnt;
-            }
-        }
-        if (cnt == 0u && !pseen) continue;
-        row[idx] = apply_penalty_to_logit<T>(
-            row[idx], pseen, cnt, sp.presence_penalty, sp.frequency_penalty, sp.repetition_penalty);
-    }
+    apply_penalties_row_impl<T>(
+        logits + static_cast<size_t>(r) * vocab_size, sp,
+        gen_counts_pool, prompt_seen_pool, slot,
+        inline_cnt > 0u ? (draft_tokens + static_cast<size_t>(b) * W) : nullptr, inline_cnt, 1,
+        nullptr, vocab_size, vocab_size, mask_words);
 }
 
 // Commits A = out_counts[b] confirmed tokens from a fixed-width [B, W + 1] sparse verify round:
@@ -2552,24 +2509,10 @@ __global__ void penalty_commit_sparse_verify_kernel(
     if (slot < 0) return;
     const uint32_t stride = static_cast<uint32_t>(W + 1);
     const uint32_t A = min(out_counts[b], stride);
-    uint32_t* counts = gen_counts_pool + static_cast<size_t>(slot) * vocab_size;
-    uint32_t* pseen = prompt_seen_pool + static_cast<size_t>(slot) * mask_words;
-    if (anchor_tokens) {
-        uint32_t anchor = anchor_tokens[b];
-        if (anchor < static_cast<uint32_t>(vocab_size)) {
-            pseen[anchor >> 5] |= (1u << (anchor & 31u));
-        }
-    }
-    const size_t base = static_cast<size_t>(b) * stride;
-    for (uint32_t i = 0u; i < A; ++i) {
-        uint32_t tok = out_tokens[base + i];
-        if (tok < static_cast<uint32_t>(vocab_size)) {
-            counts[tok] += 1u;
-            if (i + 1u < A) {
-                pseen[tok >> 5] |= (1u << (tok & 31u));
-            }
-        }
-    }
+    penalty_commit_seq_round(
+        slot, out_tokens + static_cast<size_t>(b) * stride, A,
+        anchor_tokens != nullptr, anchor_tokens ? anchor_tokens[b] : 0u,
+        gen_counts_pool, prompt_seen_pool, vocab_size, mask_words);
 }
 
 // Stage 1: Per-row exact target distribution extraction for [B, W + 1, V].
@@ -2612,27 +2555,20 @@ __global__ void sparse_verify_row_stats_kernel(
     __shared__ double s_probs_p[FAST_CAND_CAP];
 
     int p_cnt = 0;
-    bool p_argmax_ready = false;
     if constexpr (USE_STAGE1) {
         p_cnt = merge_stage1_topk(
             p_headers + static_cast<size_t>(r) * Gp,
             p_cands + static_cast<size_t>(r) * Gp * FAST_TOPK_MAX,
             Gp, sp.top_k, vocab_size, greedy, s_vals, s_idxs, s_hist, s_meta, s_cands_p);
-        p_argmax_ready = true;
     } else if (greedy) {
         row_argmax_256<T>(t_row, vocab_size, s_vals, s_idxs);
-        p_argmax_ready = true;
     } else {
         p_cnt = extract_block_topk_cands<T>(t_row, vocab_size, sp.top_k, s_hist, s_meta, s_cands_p);
     }
 
     if (greedy) {
         if (threadIdx.x == 0) {
-            rs.p_draft = 0.0;
-            rs.q_draft = 0.0;
             rs.greedy_tok = s_idxs[0];
-            rs.valid_dist = 0u;
-            rs.p_fast = 0u;
         }
         return;
     }
@@ -2650,25 +2586,19 @@ __global__ void sparse_verify_row_stats_kernel(
             p_fast = true;
         } else {
             if (threadIdx.x == 0) {
-                rs.p_draft = 0.0;
-                rs.q_draft = 0.0;
                 rs.greedy_tok = fallback_tok;
                 rs.valid_dist = 0u;
-                rs.p_fast = 0u;
             }
             return;
         }
     } else {
         dist_p = prepare_filtered_dist<T>(
-            t_row, sp, vocab_size, s_vals, s_idxs, s_hist, s_dsum, s_meta, s_dmeta, p_argmax_ready);
+            t_row, sp, vocab_size, s_vals, s_idxs, s_hist, s_dsum, s_meta, s_dmeta, USE_STAGE1);
         fallback_tok = dist_p.fallback_id;
         if (!dist_p.finite || !(dist_p.total_mass > 0.0) || !isfinite(dist_p.total_mass)) {
             if (threadIdx.x == 0) {
-                rs.p_draft = 0.0;
-                rs.q_draft = 0.0;
                 rs.greedy_tok = fallback_tok;
                 rs.valid_dist = 0u;
-                rs.p_fast = 0u;
             }
             return;
         }
@@ -2689,12 +2619,7 @@ __global__ void sparse_verify_row_stats_kernel(
                 UINT32_MAX, s_dsum, s_meta, s_dmeta);
         }
         if (threadIdx.x == 0) {
-            rs.p_draft = 0.0;
-            rs.q_draft = 0.0;
             rs.greedy_tok = bonus_tok;
-            rs.valid_dist = 1u;
-            rs.p_fast = p_fast ? 1u : 0u;
-            rs.dist_p = dist_p;
         }
         return;
     }
@@ -2732,7 +2657,7 @@ __global__ void sparse_verify_row_stats_kernel(
             rs.greedy_tok = fallback_tok;
             rs.valid_dist = 1u;
             rs.p_fast = p_fast ? 1u : 0u;
-            rs.dist_p = dist_p;
+            if (!p_fast) rs.dist_p = dist_p;
         }
     }
 }
@@ -2789,86 +2714,79 @@ __global__ void sparse_verify_decide_and_sample_kernel(
                 }
             }
             done_tok = row_states[row_base + acc].greedy_tok;
-        } else if (!block_verification) {
-            // Mode 1: Exact token-wise lossless rejection sampling.
-            for (int e = 0; e < W; ++e) {
-                const SparseVerifyRowState& rs = row_states[row_base + e];
-                if (!rs.valid_dist) {
-                    if (rs.greedy_tok == draft_tokens[draft_base + e]) {
-                        ++acc;
-                        continue;
-                    }
-                    break;
-                }
-                const double u = philox_uniform_f64_pair_domain(
-                    sp.seed, sp.step, SPARSE_RNG_DOMAIN_ACCEPT | static_cast<uint32_t>(e)).u0;
-                if (rs.q_draft > 0.0 && u * rs.q_draft < rs.p_draft) {
-                    ++acc;
-                } else {
-                    break;
-                }
-            }
-            if (acc == W) {
-                done_tok = row_states[row_base + W].greedy_tok;
-            } else if (!row_states[row_base + acc].valid_dist) {
-                done_tok = row_states[row_base + acc].greedy_tok;
-            } else {
-                need_residual = 1;
-            }
         } else {
-            // Mode 2: Exact lossless Block Verification (Sun et al., ICLR 2025, Algorithm 2).
-            double r_prefix[SPARSE_VERIFY_MAX_W + 1];
-            r_prefix[0] = 1.0;
-            for (int e = 0; e < W; ++e) {
-                const SparseVerifyRowState& rs = row_states[row_base + e];
-                if (rs.valid_dist && rs.q_draft > 0.0 && r_prefix[e] > 0.0) {
-                    const double ratio = r_prefix[e] * (rs.p_draft / rs.q_draft);
-                    r_prefix[e + 1] = (ratio < 1.0) ? ratio : 1.0;
-                } else {
-                    r_prefix[e + 1] = 0.0;
-                }
-            }
-
-            for (int step = W; step >= 1; --step) {
-                const double rp = r_prefix[step];
-                if (!(rp > 0.0)) continue;
-                const double coin = philox_uniform_f64_pair_domain(
-                    sp.seed, sp.step, SPARSE_RNG_DOMAIN_ACCEPT | static_cast<uint32_t>(step - 1)).u0;
-                // Exact upper-bound short-circuit: h_step <= r_prefix[step].
-                if (!(coin < rp)) continue;
-
-                double accept_prob = rp;
-                if (step < W && rp < 1.0) {
-                    const SparseVerifyRowState& next_rs = row_states[row_base + step];
-                    if (next_rs.valid_dist) {
-                        // Sparse support identity:
-                        //   M_step = sum_x max(rp * p_step(x) - q_step(x), 0)
-                        //          = rp - sum_{j in supp(q_step)} min(rp * p_step(c_j), q_step(c_j))
-                        const size_t q_off = (draft_base + static_cast<size_t>(step)) * static_cast<size_t>(K);
-                        double overlap = 0.0;
-                        for (int j = 0; j < K; ++j) {
-                            const double q_j = static_cast<double>(q_rows[q_off + j]);
-                            if (q_j > 0.0) {
-                                const double sp_j = rp * next_rs.p_cands[j];
-                                overlap += (sp_j < q_j) ? sp_j : q_j;
-                            }
+            if (!block_verification) {
+                // Mode 1: Exact token-wise lossless rejection sampling.
+                for (int e = 0; e < W; ++e) {
+                    const SparseVerifyRowState& rs = row_states[row_base + e];
+                    if (!rs.valid_dist) {
+                        if (rs.greedy_tok == draft_tokens[draft_base + e]) {
+                            ++acc;
+                            continue;
                         }
-                        double residual_mass = rp - overlap;
-                        if (residual_mass < 0.0) residual_mass = 0.0;
-                        const double denom = residual_mass + (1.0 - rp);
-                        accept_prob = (denom > 0.0) ? (residual_mass / denom) : 0.0;
+                        break;
+                    }
+                    const double u = philox_uniform_f64_pair_domain(
+                        sp.seed, sp.step, SPARSE_RNG_DOMAIN_ACCEPT | static_cast<uint32_t>(e)).u0;
+                    if (rs.q_draft > 0.0 && u * rs.q_draft < rs.p_draft) {
+                        ++acc;
+                    } else {
+                        break;
                     }
                 }
-                if (coin < accept_prob) {
-                    acc = step;
-                    residual_scale = rp;
-                    break;
+            } else {
+                // Mode 2: Exact lossless Block Verification (Sun et al., ICLR 2025, Algorithm 2).
+                double r_prefix[SPARSE_VERIFY_MAX_W + 1];
+                r_prefix[0] = 1.0;
+                for (int e = 0; e < W; ++e) {
+                    const SparseVerifyRowState& rs = row_states[row_base + e];
+                    if (rs.valid_dist && rs.q_draft > 0.0 && r_prefix[e] > 0.0) {
+                        const double ratio = r_prefix[e] * (rs.p_draft / rs.q_draft);
+                        r_prefix[e + 1] = (ratio < 1.0) ? ratio : 1.0;
+                    } else {
+                        r_prefix[e + 1] = 0.0;
+                    }
+                }
+
+                for (int step = W; step >= 1; --step) {
+                    const double rp = r_prefix[step];
+                    if (!(rp > 0.0)) continue;
+                    const double coin = philox_uniform_f64_pair_domain(
+                        sp.seed, sp.step, SPARSE_RNG_DOMAIN_ACCEPT | static_cast<uint32_t>(step - 1)).u0;
+                    // Exact upper-bound short-circuit: h_step <= r_prefix[step].
+                    if (!(coin < rp)) continue;
+
+                    double accept_prob = rp;
+                    if (step < W && rp < 1.0) {
+                        const SparseVerifyRowState& next_rs = row_states[row_base + step];
+                        if (next_rs.valid_dist) {
+                            // Sparse support identity:
+                            //   M_step = sum_x max(rp * p_step(x) - q_step(x), 0)
+                            //          = rp - sum_{j in supp(q_step)} min(rp * p_step(c_j), q_step(c_j))
+                            const size_t q_off = (draft_base + static_cast<size_t>(step)) * static_cast<size_t>(K);
+                            double overlap = 0.0;
+                            for (int j = 0; j < K; ++j) {
+                                const double q_j = static_cast<double>(q_rows[q_off + j]);
+                                if (q_j > 0.0) {
+                                    const double sp_j = rp * next_rs.p_cands[j];
+                                    overlap += (sp_j < q_j) ? sp_j : q_j;
+                                }
+                            }
+                            double residual_mass = rp - overlap;
+                            if (residual_mass < 0.0) residual_mass = 0.0;
+                            const double denom = residual_mass + (1.0 - rp);
+                            accept_prob = (denom > 0.0) ? (residual_mass / denom) : 0.0;
+                        }
+                    }
+                    if (coin < accept_prob) {
+                        acc = step;
+                        residual_scale = rp;
+                        break;
+                    }
                 }
             }
 
-            if (acc == W) {
-                done_tok = row_states[row_base + W].greedy_tok;
-            } else if (!row_states[row_base + acc].valid_dist) {
+            if (acc == W || !row_states[row_base + acc].valid_dist) {
                 done_tok = row_states[row_base + acc].greedy_tok;
             } else {
                 need_residual = 1;
