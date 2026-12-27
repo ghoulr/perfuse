@@ -80,7 +80,6 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let offload_mib = 0u32
     let image_limit = core.ImageLimit.model_default()
     let defaults = api.GenerationDefaults.standard()
-    let prefix_caching = true
     let max_batched_tokens = 2048u32
     let use_fp8 = false
     let prefill = core.PrefillPrecision.Native
@@ -140,7 +139,6 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
             }
             max_batched_tokens = v.to_u32()
         } else if arg == "--no-prefix-caching" {
-            prefix_caching = false
             kv_pool_req.prefix_caching = false
             i += 1u64
         } else if arg == "--mtp" || arg.starts_with("--mtp=") {
@@ -217,7 +215,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let engine_cfg = engine.EngineConfig {
         max_concurrent,
         host_cache_tokens: 0u64,
-        prefix_caching,
+        prefix_caching: kv_pool_req.prefix_caching,
         max_num_batched_tokens: max_batched_tokens,
         mtp_draft_steps: if mtp_draft_tokens == 0u32 { engine.MAX_MTP_DRAFTS } else { mtp_draft_tokens },
         dynamic_draft: mtp_draft_tokens == 0u32,
@@ -261,8 +259,8 @@ priv fn run_server(
         if !cfg.draft_model.is_empty() && cfg.draft_model != "mtp" && cfg.draft_model != "ngram" {
             mtp_config.wide_suffix = engine_cfg.max_num_batched_tokens > core.SUFFIX_DRAFTS
         }
-        let model = core.LoadedModel.from_dir(
-            cfg.model_dir, plan.max_seq_len, plan.active_kv_blocks, core.KV_BLOCK_SIZE, cfg.use_fp8,
+        let model = core.LoadedModel.from_meta(
+            move probe, cfg.model_dir, plan.max_seq_len, plan.active_kv_blocks, core.KV_BLOCK_SIZE,
             cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, cfg.enable_vision, mtp_config, batch_limit, cfg.prefill,
             plan.gpu_kv_blocks_arg,
         )?

@@ -319,7 +319,6 @@ test "GGUF v3 parses all 13 metadata types, nested arrays, vocab, and F32/F16/Q5
     let nested = file.meta_value("k.nested")?
     assert nested is .Array { elem_type: .Array, .. }
 
-    // Vocab reading.
     let vocab = file.read_vocab()?
     assert vocab.model == "gpt2"
     assert vocab.tokens.len() == 3u64 && vocab.tokens[1] == "hello"

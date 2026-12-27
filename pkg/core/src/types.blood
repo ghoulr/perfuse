@@ -388,9 +388,6 @@ pub struct KvPoolPlan {
 }
 
 priv fn align_up_bs(tokens: u64, bs: u64, flag: str) -> u64 fails { EngineError } {
-    if tokens == 0u64 {
-        return 0u64
-    }
     let rem = tokens % bs
     if rem == 0u64 {
         return tokens
@@ -480,11 +477,6 @@ pub fn ModelMeta.resolve_kv_pool_plan(m: ModelMeta, req: KvPoolRequest) -> KvPoo
     } else if req.max_seq_len > 0u32 {
         let seq_aligned = align_up_bs(max_seq_len.to_u64(), bs, "--max-seq-len")?
         gpu_kv_tokens = std.num.min(total_kv_tokens, std.num.max(auto_gpu_tokens, seq_aligned))
-        if gpu_kv_tokens > max_active_tokens {
-            fail EngineError.InvalidConfig {
-                msg: "resolved GPU KV capacity ($gpu_kv_tokens) exceeds maximum GPU KV capacity"
-            }
-        }
     } else {
         gpu_kv_tokens = std.num.min(total_kv_tokens, auto_gpu_tokens)
         max_seq_len = std.num.min(max_seq_len.to_u64(), gpu_kv_tokens).to_u32()
@@ -504,11 +496,6 @@ pub fn ModelMeta.resolve_kv_pool_plan(m: ModelMeta, req: KvPoolRequest) -> KvPoo
             }
         }
         active_tokens = seq_aligned
-        if active_tokens > max_active_tokens {
-            fail EngineError.InvalidConfig {
-                msg: "active KV capacity ($active_tokens) exceeds maximum KV capacity"
-            }
-        }
         active_kv_blocks = (active_tokens / bs).to_u32()
         gpu_kv_blocks_arg = (gpu_kv_tokens / bs).to_u32()
         host_l2_tokens = if effective_prefix && total_kv_tokens > active_tokens {
@@ -519,11 +506,6 @@ pub fn ModelMeta.resolve_kv_pool_plan(m: ModelMeta, req: KvPoolRequest) -> KvPoo
     } else {
         // Pure GPU active KV pool.
         active_tokens = gpu_kv_tokens
-        if active_tokens > max_active_tokens {
-            fail EngineError.InvalidConfig {
-                msg: "active KV capacity ($active_tokens) exceeds maximum GPU KV capacity"
-            }
-        }
         active_kv_blocks = (active_tokens / bs).to_u32()
         gpu_kv_blocks_arg = if can_tier && active_kv_blocks > TIERED_KV_AUTO_TRIGGER_BLOCKS {
             active_kv_blocks
@@ -534,12 +516,6 @@ pub fn ModelMeta.resolve_kv_pool_plan(m: ModelMeta, req: KvPoolRequest) -> KvPoo
             total_kv_tokens - gpu_kv_tokens
         } else {
             0u64
-        }
-    }
-
-    if host_l2_tokens / bs > 0xFFFFFFFFu64 {
-        fail EngineError.InvalidConfig {
-            msg: "host L2 KV capacity ($host_l2_tokens) exceeds uint32 page limit"
         }
     }
 
