@@ -254,25 +254,43 @@ priv fn transcribe(req: http.Request, cancelled: () -> bool) -> http.Response ne
     json_reply(200u16, writer.finish())
 }
 
-priv fn mark_asr_closed(asr_closed: std.sync.Shared<std.sync.Atomic<u64>>, req_id: u64) {
-    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(asr_closed, { a =>
-        let cur = a.load(std.sync.Ordering.Acquire)
-        while req_id > cur {
-            let (prev, ok) = a.compare_exchange(cur, req_id, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
-            if ok { break }
-            cur = prev
+priv struct AsrCancelState {
+    active: std.sync.Atomic<u64>
+    closed: std.sync.Atomic<u64>
+}
+
+priv fn asr_cancel_new() -> std.sync.Shared<AsrCancelState> {
+    std.sync.Shared.new(AsrCancelState {
+        active: std.sync.Atomic.new<u64>(0u64),
+        closed: std.sync.Atomic.new<u64>(0u64),
+    })
+}
+
+priv fn asr_cancel_admit(state: std.sync.Shared<AsrCancelState>, req_id: u64) {
+    std.sync.Shared.with<AsrCancelState, ()>(state, { s =>
+        s.active.store(req_id, std.sync.Ordering.Release)
+    })
+}
+
+priv fn asr_cancel_on_close(state: std.sync.Shared<AsrCancelState>, req_id: u64) {
+    std.sync.Shared.with<AsrCancelState, ()>(state, { s =>
+        let (_, ok) = s.active.compare_exchange(req_id, 0u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if ok {
+            s.closed.store(req_id, std.sync.Ordering.Release)
         }
     })
 }
 
-priv fn asr_cancelled(meta: http.RequestMeta, asr_closed: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+priv fn asr_cancelled(meta: http.RequestMeta, state: std.sync.Shared<AsrCancelState>) -> bool {
     meta.cancelled || std.tasks.scope_cancelled() ||
-        std.sync.Shared.with<std.sync.Atomic<u64>, bool>(asr_closed, { a => a.load(std.sync.Ordering.Acquire) == meta.request_id })
+        std.sync.Shared.with<AsrCancelState, bool>(state, { s =>
+            s.closed.load(std.sync.Ordering.Acquire) == meta.request_id
+        })
 }
 
-priv layer AsrWorkerHandler(asr_closed: std.sync.Shared<std.sync.Atomic<u64>>): http.WorkerHandler needs { asr.Backend } {
+priv layer AsrWorkerHandler(asr_cancel: std.sync.Shared<AsrCancelState>): http.WorkerHandler needs { asr.Backend } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        match (try transcribe(req, { => asr_cancelled(meta, asr_closed) })) {
+        match (try transcribe(req, { => asr_cancelled(meta, asr_cancel) })) {
             .Ok(reply) => http.Outcome.Reply(move reply)
             .Err(err) => http.Outcome.Reply(asr_error_reply(err))
         }
@@ -1637,6 +1655,7 @@ priv layer PerfuseWorkerLane(
     asr_enabled: bool,
     max_queue: u64,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
+    asr_cancel: std.sync.Shared<AsrCancelState>,
     tok: tokenizer.Tokenizer,
     model_id: str,
 ): http.WorkerLane needs { http.WorkerLane } {
@@ -1682,7 +1701,11 @@ priv layer PerfuseWorkerLane(
         move body: http.CompletedBody,
     ) -> Result<(), (http.Overloaded, http.Request)> {
         if meta.route_id == 8u32 {
-            return http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body)
+            let res = http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body)
+            if res.is_ok() {
+                asr_cancel_admit(asr_cancel, meta.request_id)
+            }
+            return res
         }
         // Reserve a slot under `max_queue` BEFORE worker preprocessing so saturated queues
         // return HTTP 429 without parsing, tokenizing, compiling grammars, or decoding images.
@@ -1736,7 +1759,7 @@ priv layer OpenAiExchange(
     stats: std.sync.Shared<std.sync.Mutex<DraftStats>>,
     health: std.sync.Shared<std.sync.Mutex<EngineHealthState>>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
-    asr_closed: std.sync.Shared<std.sync.Atomic<u64>>,
+    asr_cancel: std.sync.Shared<AsrCancelState>,
 ): http.Exchange needs { asr.Backend } {
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -1836,11 +1859,10 @@ priv layer OpenAiExchange(
 
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
         if meta.route_id == 8u32 {
-            // The single worker may start after disconnect. Rejected requests never own the slot.
-            // Keep the high-water mark so a late on_close from an earlier completed request cannot
-            // overwrite a newer active request's disconnect.
+            // Only the uniquely admitted ASR request owns the slot; rejected or earlier completed
+            // connections must never overwrite cancellation for the active ASR job.
             if !(reason is http.StreamCloseReason.Overflow) {
-                mark_asr_closed(asr_closed, meta.request_id)
+                asr_cancel_on_close(asr_cancel, meta.request_id)
             }
         } else if meta.route_id == 3u32 || meta.route_id == 4u32 {
             remove_flight(flights, meta.request_id)
@@ -1917,7 +1939,7 @@ priv fn run_llm_reactor(
     health: std.sync.Shared<std.sync.Mutex<EngineHealthState>>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
     vocab_cache: std.sync.Shared<std.sync.Mutex<VocabCache>>,
-    asr_closed: std.sync.Shared<std.sync.Atomic<u64>>,
+    asr_cancel: std.sync.Shared<AsrCancelState>,
 ) -> Option<str> needs {
     http.WorkerLane,
     http.SseHub,
@@ -1948,9 +1970,9 @@ priv fn run_llm_reactor(
             llm_pool_run(lp_run, cfg_run, ts_run, tc_run, tx_run, fl_run, vc_run)
         }
         let run_err = provide {
-            OpenAiExchange(vision_enabled, model_id, model_created, asr_enabled, effective_max_seq, tok_copy, stats, health, flights, asr_closed),
+            OpenAiExchange(vision_enabled, model_id, model_created, asr_enabled, effective_max_seq, tok_copy, stats, health, flights, asr_cancel),
             http.Ticker.None,
-            PerfuseWorkerLane(llm_pool, asr_enabled, max_queue, flights, tok_copy, model_id),
+            PerfuseWorkerLane(llm_pool, asr_enabled, max_queue, flights, asr_cancel, tok_copy, model_id),
             http.PipeLane.None,
         } {
             run_bound_server(move worker_srv, move worker_sig)
@@ -2002,8 +2024,8 @@ priv fn run_reactor_with_protocol(
     })
     defer std.sync.Shared.release(move preproc_cfg_shared)
 
-    let asr_closed = std.sync.Shared.new_atomic<u64>(0u64)
-    defer std.sync.Shared.release_atomic(move asr_closed)
+    let asr_cancel = asr_cancel_new()
+    defer std.sync.Shared.release(move asr_cancel)
 
     if asr_enabled {
         let asr_pool = match (try http.WorkerPool.new(asr_worker_config())) {
@@ -2015,7 +2037,7 @@ priv fn run_reactor_with_protocol(
             .Ok(p) => move p
         }
         defer asr_pool.release()
-        provide { http.SseHub.None, AsrWorkerHandler(asr_closed) } {
+        provide { http.SseHub.None, AsrWorkerHandler(asr_cancel) } {
             scope {
                 let t_asr = fork { asr_pool.run() }
                 let run_err = provide { http.WorkerLane.FromPool(asr_pool) } {
@@ -2023,7 +2045,7 @@ priv fn run_reactor_with_protocol(
                         move worker_srv, move worker_sig, image_input.is_some(),
                         model_id, model_created, true, effective_max_seq, max_queue,
                         llm_pool, preproc_cfg_shared, tok_shared, tok_copy, token_cache,
-                        tx, stats, health, flights, vocab_cache, asr_closed,
+                        tx, stats, health, flights, vocab_cache, asr_cancel,
                     )
                 }
                 asr_pool.close()
@@ -2038,7 +2060,7 @@ priv fn run_reactor_with_protocol(
                 move worker_srv, move worker_sig, image_input.is_some(),
                 model_id, model_created, false, effective_max_seq, max_queue,
                 llm_pool, preproc_cfg_shared, tok_shared, tok_copy, token_cache,
-                tx, stats, health, flights, vocab_cache, asr_closed,
+                tx, stats, health, flights, vocab_cache, asr_cancel,
             )
         }
     }

@@ -319,11 +319,11 @@ test "unconfigured ASR preserves existing health, models, and 404 on transcripti
                     defer std.sync.Shared.release_mutex(move health)
                     let flights = flights_store_new()
                     defer flights_store_drop(move flights)
-                    let asr_closed = std.sync.Shared.new_atomic<u64>(0u64)
-                    defer std.sync.Shared.release_atomic(move asr_closed)
+                    let asr_cancel = asr_cancel_new()
+                    defer std.sync.Shared.release(move asr_cancel)
                     provide {
                         asr.Disabled,
-                        OpenAiExchange(false, "qwen4-35b-a3b", 1700000000u64, false, 4096u32, tok_copy, stats, health, flights, asr_closed),
+                        OpenAiExchange(false, "qwen4-35b-a3b", 1700000000u64, false, 4096u32, tok_copy, stats, health, flights, asr_cancel),
                         http.Ticker.None,
                         http.SseHub.None,
                         http.WorkerLane.None,
@@ -556,9 +556,16 @@ priv fn verify_asr_disconnect(port: u16, boundary: str, body: [u8], mode: u64) n
     let fd = std.sys.Net.connect(addr, Option<std.os.Timespec>.None)?
     errdefer std.sys.Net.close_quiet(move fd)
     let req = std.bytes.Bytes.new()
-    req.push_str("POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=${boundary}\r\nContent-Length: ${body.len()}\r\n\r\n")
-    req.push_bytes(body)
+    // Pause before uploading body so a later-numbered request completes and closes first,
+    // verifying disconnect cancellation tracks the uniquely admitted ASR request (not monotonic IDs).
+    req.push_str("POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=${boundary}\r\nExpect: 100-continue\r\nContent-Length: ${body.len()}\r\n\r\n")
     std.sys.Net.send(fd, req.view_of())?
+    let reply = std.bytes.Bytes.new()
+    while reply.len() < 25u64 {
+        assert std.sys.Net.recv_upto(fd, mut reply, 1024u64)? > 0u64
+    }
+    assert wait_asr_worker_idle(port)
+    std.sys.Net.send(fd, body)?
     assert ApiMockAsrCtrl.wait_slow_entered()
     std.sys.Net.close_quiet(move fd)
     assert ApiMockAsrCtrl.wait_slow_release()
