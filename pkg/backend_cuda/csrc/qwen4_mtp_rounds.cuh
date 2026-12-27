@@ -476,7 +476,7 @@ struct RoundsEngine {
         refresh_gdn_ptrs(q4, st.stream);
         draft_head.finalize(st, static_cast<int>(rows), std::max(1, q4.pool_capacity));
         if (require_subset_head && !draft_head.enabled) {
-            throw std::runtime_error("--mtp-vocab-blocks requires a compatible 6-bit mul1 output head");
+            throw std::runtime_error("--mtp-vocab-blocks requires a compatible 4/5/6-bit mul1 output head");
         }
         progress.resize(static_cast<size_t>(std::max(1, q4.pool_capacity)));
 #if CUDART_VERSION >= 12080

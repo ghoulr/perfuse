@@ -4202,7 +4202,7 @@ struct Engine {
                     : int8_prefill::supported(ly.gdn_qkv, H) || int8_prefill::supported(ly.gdn_z, H) ||
                       int8_prefill::supported(ly.gdn_out, v_dim);
             })) {
-            throw std::runtime_error("--int8-prefill requires compatible 5-bit mul1 attention projections");
+            throw std::runtime_error("--int8-prefill requires compatible 4/5/6-bit mul1 attention projections");
         }
 
         // Partial RoPE cos/sin cache (rotary_dim / 2 frequencies).
@@ -4760,23 +4760,9 @@ struct Engine {
                             const int32_t* topk_idx, float* partial, int chunk_m, int inputs,
                             int outputs, int splits, int m_offset) {
         dim3 grid(outputs / 16, chunk_m, splits);
-        if (tab.uniform && tab.uniform_rate2 == 8 && tab.uniform_book == 2) {
-            moe_exl3_product_kernel<8, 2><<<grid, 32, 0, stream>>>(
-                x_rot, topk_idx, tab.trellis.as<const uint32_t*>(), tab.rate2.as<int32_t>(),
-                tab.book.as<int32_t>(), partial, chunk_m, inputs, outputs, m_offset);
-        } else if (tab.uniform && tab.uniform_rate2 == 8 && tab.uniform_book == 1) {
-            moe_exl3_product_kernel<8, 1><<<grid, 32, 0, stream>>>(
-                x_rot, topk_idx, tab.trellis.as<const uint32_t*>(), tab.rate2.as<int32_t>(),
-                tab.book.as<int32_t>(), partial, chunk_m, inputs, outputs, m_offset);
-        } else if (tab.uniform && tab.uniform_rate2 == 6 && tab.uniform_book == 1) {
-            moe_exl3_product_kernel<6, 1><<<grid, 32, 0, stream>>>(
-                x_rot, topk_idx, tab.trellis.as<const uint32_t*>(), tab.rate2.as<int32_t>(),
-                tab.book.as<int32_t>(), partial, chunk_m, inputs, outputs, m_offset);
-        } else {
-            moe_exl3_product_kernel<0, -1><<<grid, 32, 0, stream>>>(
-                x_rot, topk_idx, tab.trellis.as<const uint32_t*>(), tab.rate2.as<int32_t>(),
-                tab.book.as<int32_t>(), partial, chunk_m, inputs, outputs, m_offset);
-        }
+        moe_exl3_product_kernel<0, -1><<<grid, 32, 0, stream>>>(
+            x_rot, topk_idx, tab.trellis.as<const uint32_t*>(), tab.rate2.as<int32_t>(),
+            tab.book.as<int32_t>(), partial, chunk_m, inputs, outputs, m_offset);
         check_cuda(cudaGetLastError(), "moe_exl3_product_kernel");
     }
 
@@ -4897,17 +4883,20 @@ struct Engine {
                                   int T, int inputs, bool defer_apply, bool int8, bool verify) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
-        // Both 4096 -> 2048 formats split into 32 consecutive 128-element products.
+        // 4/5/6-bit 4096 -> 2048 projections all split into 32 consecutive 128-element products.
         if (!defer_apply && T <= HC_FAST_MAX_ROWS && HC == 4 && inputs == 4096 && H == 2048 &&
-            m.codebook == 2 && m.parts() == 1 && (m.rate2 == 10 || m.rate2 == 8)) {
+            m.codebook == 2 && m.parts() == 1 && exl3::is_mul1_dense(m.rate2)) {
             static_assert(exl3::extra_partials >= HC_FAST_MAX_ROWS * 2048 * 32);
             float* p = st.exl_scratch.partial.template as<float>();
             dim3 grid(16, 1, 32);
-            if (m.rate2 == 10) {
+            if (m.rate2 == 8) {
+                exl3::project_mul1_4bit<8, false><<<grid, 256, 0, st.stream>>>(x, {m, p}, T, inputs);
+            } else if (m.rate2 == 10) {
                 exl3::fused_splitk_product<10, false, 4, 1, 2, float, 1, 32, true>
                     <<<grid, 128, 0, st.stream>>>(x, {m, p}, nullptr, nullptr, T, inputs, H, H, false, nullptr);
             } else {
-                exl3::project_mul1_4bit<8, false><<<grid, 256, 0, st.stream>>>(x, {m, p}, T, inputs);
+                exl3::fused_splitk_product<12, false, 4, 1, 2, float, 1, 32, true>
+                    <<<grid, 128, 0, st.stream>>>(x, {m, p}, nullptr, nullptr, T, inputs, H, H, false, nullptr);
             }
             finish_attention_apply<<<dim3(16, T), 32, 0, st.stream>>>(p, m.svh.as<fp16>(), streams, hc_post.as<float>());
         } else {
@@ -5246,20 +5235,22 @@ struct Engine {
         if (verify || T <= 5) {
             int offset = 0;
             while (offset < T) {
-                const int rows = std::min(T - offset, MOE_WIDE_ROWS);
+                int rows = std::min(T - offset, MOE_WIDE_ROWS);
                 const auto* x = sublayer_in.as<fp16>() + offset * H;
                 const auto* idx = mv.topk_idx + offset * K;
                 const auto* weights = mv.topk_w + offset * K;
                 auto* out = sublayer_out.as<float>() + offset * H;
-                const bool done = rows > MOE_SMALL_MAX_T
-                    ? launch_moe_wide_routed_experts(
-                        st.stream, x, idx, weights, experts.gate, experts.up, experts.down, mv.wide,
-                        mv.partial_g, mv.partial_g_bytes, mv.x_rot_g, mv.down_out_ungrouped, out,
-                        rows, H, MOE_I, E, K)
-                    : launch_moe_small_routed_experts(
+                bool done = rows > MOE_SMALL_MAX_T && launch_moe_wide_routed_experts(
+                    st.stream, x, idx, weights, experts.gate, experts.up, experts.down, mv.wide,
+                    mv.partial_g, mv.partial_g_bytes, mv.x_rot_g, mv.down_out_ungrouped, out,
+                    rows, H, MOE_I, E, K);
+                if (!done) {
+                    rows = std::min(T - offset, MOE_SMALL_MAX_T);
+                    done = launch_moe_small_routed_experts(
                         st.stream, x, idx, weights, experts.gate, experts.up, experts.down, moe_small,
                         mv.partial_g, mv.partial_g_bytes, mv.x_rot_g, mv.down_out_ungrouped, out,
                         rows, H, MOE_I, K);
+                }
                 if (!done) break;
                 offset += rows;
             }

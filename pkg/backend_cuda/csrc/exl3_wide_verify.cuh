@@ -33,8 +33,6 @@ void project_large(const fp16* __restrict__ rotated, const uint32_t* __restrict_
     const int first = blockIdx.z * (inputs / Splits / 16);
     const int steps = inputs / Splits / 64;
     const int stride = (outputs / 16) * STEP;
-    const int word = Rate == 10 ? (5 * lane) >> 2 : (3 * lane) >> 1;
-    const int prev = word ? word - 1 : STEP - 1;
     alignas(16) __shared__ union {
         struct {
             fp16 a[2][ROWS][64];
@@ -80,7 +78,7 @@ void project_large(const fp16* __restrict__ rotated, const uint32_t* __restrict_
             for (int n = 0; n < 2; ++n) {
                 const auto* tr = &smem.pipe.tr[cur][k][(warp * 2 + n) * STEP];
                 uint32_t b[4];
-                decode_raw3<Rate>({tr[prev], tr[word], tr[word + 1]}, lane, b);
+                decode_mul1_dense_smem<Rate>(tr, lane, b);
                 #pragma unroll
                 for (int m = 0; m < 2; ++m) {
                     mma_m16n8k16<fp16>(sum[m][n][0], a[m], b[0], b[1]);
@@ -239,17 +237,23 @@ inline void project_wide_exact(cudaStream_t stream, const Matrix& m, int rows, i
                                const fp16* x, Out* y, const Workspace& ws) {
     using wide_verify::project32;
     static_assert(extra_partials >= wide_verify::ROWS * 65536);
-    if (rows == wide_verify::ROWS && m.parts() == 1 && m.codebook == 2) {
-        if (m.rate2 == 10) {
-            if (inputs == 2048 && m.outputs == 8192) return project32<10, 8, false>(stream, m, inputs, x, y, ws);
-            if (inputs == 2048 && m.outputs == 4096) return project32<10, 16, false>(stream, m, inputs, x, y, ws);
-            if (inputs == 4096 && m.outputs == 2048) return project32<10, 32, false>(stream, m, inputs, x, y, ws);
-            if (inputs == 512 && m.outputs == 2048) return project32<10, 4, true>(stream, m, inputs, x, y, ws);
-        }
-        if (m.rate2 == 12 && inputs == 2048) {
-            if (m.outputs == 640) return project32<12, 16, true>(stream, m, inputs, x, y, ws);
-            if (m.outputs >= 128 * kMaxCounterGroups && m.outputs % 128 == 0)
-                return project32<12, 1, false>(stream, m, inputs, x, y, ws);
+    if (rows == wide_verify::ROWS && m.parts() == 1 && m.codebook == 2 && (m.rate2 == 10 || m.rate2 == 12)) {
+        auto dispatch = [&](auto rate_tag) -> bool {
+            constexpr int Rate = decltype(rate_tag)::value;
+            if (inputs == 2048 && m.outputs == 8192) { project32<Rate, 8, false>(stream, m, inputs, x, y, ws); return true; }
+            if (inputs == 2048 && m.outputs == 4096) { project32<Rate, 16, false>(stream, m, inputs, x, y, ws); return true; }
+            if (inputs == 4096 && m.outputs == 2048) { project32<Rate, 32, false>(stream, m, inputs, x, y, ws); return true; }
+            if (inputs == 512 && m.outputs == 2048)  { project32<Rate, 4, true>(stream, m, inputs, x, y, ws); return true; }
+            if (inputs == 2048 && m.outputs == 640)  { project32<Rate, 16, true>(stream, m, inputs, x, y, ws); return true; }
+            if (inputs == 2048 && m.outputs >= 128 * kMaxCounterGroups && m.outputs % 128 == 0) {
+                project32<Rate, 1, false>(stream, m, inputs, x, y, ws);
+                return true;
+            }
+            return false;
+        };
+        if (m.rate2 == 10 ? dispatch(std::integral_constant<int, 10>{})
+                          : dispatch(std::integral_constant<int, 12>{})) {
+            return;
         }
     }
     for (int i = 0; i < rows; i += 8) {

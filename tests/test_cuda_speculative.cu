@@ -616,7 +616,8 @@ struct MiniQwen4Model {
                bool save_host_hc_weights = false,
                const PerfuseCudaDFlash2Config* dflash2_cfg = nullptr,
                uint32_t dflash2_wide_suffix = 0,
-               uint32_t dflash2_seed = 909090u) {
+               uint32_t dflash2_seed = 909090u,
+               int64_t lm_head_words_override = 0) {
         char tmpl[] = "/tmp/perfuse-spec-test-XXXXXX";
         char* d = mkdtemp(tmpl);
         require(d != nullptr, "mkdtemp failed");
@@ -801,7 +802,8 @@ struct MiniQwen4Model {
         };
 
         load_f16("model.embed_tokens.weight", {V, H}, 1.5f);
-        load_exl3("lm_head", H, V, six_bit_lm_head ? 96 : 32);
+        const int64_t lm_words = lm_head_words_override > 0 ? lm_head_words_override : (six_bit_lm_head ? 96 : 32);
+        load_exl3("lm_head", H, V, lm_words);
         load_hc("model.hyper_connection_mixer", false);
 
         // PLE at layer 1
@@ -1726,9 +1728,14 @@ void test_end_to_end_speculative() {
             }
             // Preempt: drops compute state while preserving sample_steps[sid] == PREEMPT_AT.
             perfuse_cuda_preempt_seq(model.handle, sid);
-            std::vector<uint32_t> replay = prompts[0];
-            replay.insert(replay.end(), resumed.begin(), resumed.end());
-            tok = run_seeded_step(sid, replay, 0u);
+            // Replay with identical prefill/decode chunking using greedy (temperature=0 does not
+            // advance sample_steps) so the compute state is bit-exact with base before seeded resume.
+            (void)model.step_seq(sid, prompts[0], 0u, bt, kGreedyParams, "3h replay-p");
+            for (int i = 1; i < PREEMPT_AT; ++i) {
+                (void)model.step_seq(sid, {resumed[i - 1]}, static_cast<uint32_t>(P + i - 1),
+                                     bt, kGreedyParams, "3h replay-d");
+            }
+            tok = run_seeded_step(sid, {resumed[PREEMPT_AT - 1]}, static_cast<uint32_t>(P + PREEMPT_AT - 1));
             resumed.push_back(tok);
             for (int i = PREEMPT_AT + 1; i < TOTAL_GEN; ++i) {
                 tok = run_seeded_step(sid, {tok}, static_cast<uint32_t>(P + i - 1));
@@ -1737,6 +1744,30 @@ void test_end_to_end_speculative() {
             perfuse_cuda_release_seq(model.handle, sid);
         }
         require(resumed == base, "3h preempted seeded sequence diverged from uninterrupted baseline!");
+
+        // Verify single-step full replay after preemption also matches greedy uninterrupted baseline.
+        {
+            std::vector<uint32_t> g_res;
+            const uint64_t sid = 822;
+            uint32_t tok = model.step_seq(sid, prompts[0], 0u, bt, kGreedyParams, "3h-g");
+            g_res.push_back(tok);
+            for (int i = 1; i < PREEMPT_AT; ++i) {
+                tok = model.step_seq(sid, {tok}, static_cast<uint32_t>(P + i - 1), bt, kGreedyParams, "3h-g");
+                g_res.push_back(tok);
+            }
+            perfuse_cuda_preempt_seq(model.handle, sid);
+            std::vector<uint32_t> replay = prompts[0];
+            replay.insert(replay.end(), g_res.begin(), g_res.end());
+            tok = model.step_seq(sid, replay, 0u, bt, kGreedyParams, "3h-g replay");
+            g_res.push_back(tok);
+            for (int i = PREEMPT_AT + 1; i < TOTAL_GEN; ++i) {
+                tok = model.step_seq(sid, {tok}, static_cast<uint32_t>(P + i - 1), bt, kGreedyParams, "3h-g");
+                g_res.push_back(tok);
+            }
+            perfuse_cuda_release_seq(model.handle, sid);
+            std::vector<uint32_t> g_ref(refs[0].begin(), refs[0].begin() + TOTAL_GEN);
+            require(g_res == g_ref, "3h greedy full replay after preempt diverged from baseline!");
+        }
 
         // Verify terminal release_seq DOES reset RNG counter (reusing same seq_id reproduces base[0]).
         {
@@ -7043,6 +7074,37 @@ static void test_mtp_device_metadata_reuse_regressions() {
         };
         run_vision_then_text(false);
         run_vision_then_text(true);
+    }
+
+    // Test 15c: Generalized 4-bit (words=64) and 5-bit (words=80) mul1 MTP subset draft head.
+    for (int64_t head_words : {64, 80}) {
+        MiniQwen4Model m;
+        m.build(true, false, kDefaultSpecNgramSize, false, 512, 2, 256, 256, 64, 2, 32,
+                0, false, nullptr, 0, 909090u, head_words);
+        std::vector<int32_t> bt_ref = {0, 1, 2, 3};
+        std::vector<int32_t> bt_spec = {4, 5, 6, 7};
+        std::vector<uint32_t> prompt = {11u, 22u, 33u, 44u};
+        const uint64_t sid_ref = 15301u, sid_spec = 15302u;
+
+        auto ref_toks = m.run_ordinary_greedy(sid_ref, prompt, bt_ref, 12);
+        std::vector<uint32_t> spec_toks = {m.prefill_seq(sid_spec, prompt, bt_spec, kGreedyParams, "15c prefill")};
+        uint32_t kv_len = static_cast<uint32_t>(prompt.size());
+        while (spec_toks.size() < ref_toks.size()) {
+            PerfuseCudaSpecSeq ss{sid_spec, spec_toks.back(), kv_len, kv_len, 3u,
+                                  PERFUSE_CUDA_SPEC_PROPOSER_MTP, 0u, static_cast<uint32_t>(bt_spec.size()), 0u, kGreedyParams};
+            uint32_t rslot = 0, cnt = 0, sfx = 0, out[4] = {};
+            require_api(perfuse_cuda_submit_speculative_round(
+                m.handle, &ss, 1, bt_spec.data(), bt_spec.size(), nullptr, 0, &rslot), "15c submit");
+            require_api(perfuse_cuda_collect_speculative_round(
+                m.handle, rslot, out, 4, &cnt, 1, &sfx, 1), "15c collect");
+            for (uint32_t k = 0; k < cnt && spec_toks.size() < ref_toks.size(); ++k) spec_toks.push_back(out[k]);
+            kv_len += cnt;
+        }
+        require(spec_toks == ref_toks, "15c MTP subset head mismatch for lm_head words=" + std::to_string(head_words));
+        perfuse_cuda_release_seq(m.handle, sid_ref);
+        perfuse_cuda_release_seq(m.handle, sid_spec);
+        std::printf("[PASS] Test 15c: MTP vocab-block subset head (%.0f-bit mul1 lm_head, words=%lld) bit-exact vs plain\n",
+                    static_cast<double>(head_words) / 16.0, static_cast<long long>(head_words));
     }
 }
 

@@ -1,7 +1,7 @@
 #pragma once
 
-// Prefill (rows > 32) bit-exact FP32 Tensor Core GEMM for EXL3 5-bit mul1 projections
-// (rate2 == 10, codebook == 2).
+// Prefill (rows > 32) bit-exact FP32 Tensor Core GEMM for EXL3 4/5/6-bit mul1 projections
+// (rate2 in {8, 10, 12}, codebook == 2).
 //
 // Included inside namespace exl3 from exl3.cuh.
 // Uses a coalesced row-major input Hadamard transform followed by a 4-warp BM=64, BN=128,
@@ -156,12 +156,12 @@ __global__ void finish_prefill_kernel(const float* __restrict__ partial,
     finish_row_had128(v, w, dst + size_t(row) * stride + col, stride, lane, residual);
 }
 
-// 4-warp BM=64, BN=128, BK=64 2-stage cp.async FP32-accum EXL3 5-bit mul1 GEMM.
+// 4-warp BM=64, BN=128, BK=64 2-stage cp.async FP32-accum EXL3 4/5/6-bit mul1 GEMM.
 // Asynchronously stages both XOR-swizzled activations (16 KB) and compressed trellis
-// tiles (10 KB) into shared memory (26.6 KB total, 3 CTAs/SM on SM 8.9, 0 spills).
-template<bool SplitK, class Output>
+// tiles (8..12 KB) into shared memory (24.6..28.7 KB total, 3 CTAs/SM on SM 8.9).
+template<int Rate, bool SplitK, class Output>
 __global__ __launch_bounds__(128, 3)
-void prefill_10_2_kernel(
+void prefill_mul1_kernel(
     const fp16* __restrict__ x_rot,
     const uint32_t* __restrict__ trellis,
     const fp16* __restrict__ svh,
@@ -169,6 +169,10 @@ void prefill_10_2_kernel(
     float* __restrict__ partial,
     int rows, int inputs, int outputs, int stride, bool residual
 ) {
+    static_assert(Rate == 8 || Rate == 10 || Rate == 12);
+    constexpr int STEP = 4 * Rate;
+    constexpr int ROW_U4 = 8 * Rate;
+    constexpr int TOTAL_TR_U4 = 4 * ROW_U4;
     constexpr int BM = 64;
     constexpr int MT = 4;
     constexpr int NT = 2;
@@ -207,17 +211,12 @@ void prefill_10_2_kernel(
     const int n_quads = k16_count >> 2;
     const int rem_k16 = k16_count & 3;
 
-    // Precompute lane's 3-word trellis window indices once per thread.
-    const int idx1 = (5 * lane) >> 2;
-    const int idx0 = idx1 ? idx1 - 1 : 39;
-    const int idx2 = idx1 + 1;
-
     alignas(16) __shared__ union {
         struct {
-            fp16 a[2][BM][64];          // 16,384 B (XOR-swizzled)
-            uint32_t tr[2][4][8 * 40];  // 10,240 B (4 k16 x 8 N-tiles x 160 B)
+            fp16 a[2][BM][64];            // 16,384 B (XOR-swizzled)
+            uint32_t tr[2][4][8 * STEP];  // 8..12 KB (4 k16 x 8 N-tiles x 4*STEP B)
         } pipe;
-        float c[32][C_STRIDE];          // 17,408 B (2 M-tiles per epilogue barrier)
+        float c[32][C_STRIDE];            // 17,408 B (2 M-tiles per epilogue barrier)
     } smem;
 
     float sum[MT][NT][2][4] = {};
@@ -227,15 +226,8 @@ void prefill_10_2_kernel(
     const int load_r = tid >> 3;
     const int load_c8 = tid & 7;
 
-    // 4 k16 tiles x 8 N-tiles x 10 uint4 = 320 16B trellis chunks across 128 threads.
-    const int tr_ks0 = tid / 80;
-    const int tr_u32_0 = (tid - tr_ks0 * 80) * 4;
-    const int tr_ks1 = (128 + tid) / 80;
-    const int tr_u32_1 = (128 + tid - tr_ks1 * 80) * 4;
-    const int tr_u32_2 = (16 + tid) * 4;
-
-    const uint32_t* tr_block = trellis + size_t(n_block_tile0) * 40;
-    const size_t k_stride_u32 = size_t(cols) * 40;
+    const uint32_t* tr_block = trellis + size_t(n_block_tile0) * STEP;
+    const size_t k_stride_u32 = size_t(cols) * STEP;
 
     auto issue_load_quad = [&](int stage, int kt) {
         const int k_base = kt * 16 + load_c8 * 8;
@@ -248,10 +240,11 @@ void prefill_10_2_kernel(
             cp_async_cg_16(&smem.pipe.a[stage][r][swizzle_a64(r, load_c8)], gptr, valid);
         }
         const uint32_t* t0 = tr_block + size_t(kt) * k_stride_u32;
-        cp_async_ca_16(&smem.pipe.tr[stage][tr_ks0][tr_u32_0], t0 + size_t(tr_ks0) * k_stride_u32 + tr_u32_0);
-        cp_async_ca_16(&smem.pipe.tr[stage][tr_ks1][tr_u32_1], t0 + size_t(tr_ks1) * k_stride_u32 + tr_u32_1);
-        if (tid < 64) {
-            cp_async_ca_16(&smem.pipe.tr[stage][3][tr_u32_2], t0 + 3 * k_stride_u32 + tr_u32_2);
+        #pragma unroll
+        for (int c = tid; c < TOTAL_TR_U4; c += 128) {
+            const int ks = c / ROW_U4;
+            const int u32 = (c - ks * ROW_U4) * 4;
+            cp_async_ca_16(&smem.pipe.tr[stage][ks][u32], t0 + size_t(ks) * k_stride_u32 + u32);
         }
         cp_async_commit();
     };
@@ -281,13 +274,11 @@ void prefill_10_2_kernel(
                                 &smem.pipe.a[cur][a_row][swizzle_a64(a_row, a_c8)]);
                 }
 
-                const uint32_t* st0 = &smem.pipe.tr[cur][ks][wid * 80];
-                const uint32_t* st1 = st0 + 40;
-                const RawWords3 r0 = { st0[idx0], st0[idx1], st0[idx2] };
-                const RawWords3 r1 = { st1[idx0], st1[idx1], st1[idx2] };
+                const uint32_t* st0 = &smem.pipe.tr[cur][ks][wid * 2 * STEP];
+                const uint32_t* st1 = st0 + STEP;
 
                 uint32_t b0[4];
-                decode_raw3<10>(r0, lane, b0);
+                decode_mul1_dense_smem<Rate>(st0, lane, b0);
                 #pragma unroll
                 for (int m = 0; m < MT; ++m) {
                     mma_m16n8k16<fp16>(sum[m][0][0], a[m], b0[0], b0[1]);
@@ -295,7 +286,7 @@ void prefill_10_2_kernel(
                 }
 
                 uint32_t b1[4];
-                decode_raw3<10>(r1, lane, b1);
+                decode_mul1_dense_smem<Rate>(st1, lane, b1);
                 #pragma unroll
                 for (int m = 0; m < MT; ++m) {
                     mma_m16n8k16<fp16>(sum[m][1][0], a[m], b1[0], b1[1]);
@@ -328,10 +319,10 @@ void prefill_10_2_kernel(
                 }
             }
             const uint32_t* t0 = tr_block + size_t(kt0) * k_stride_u32;
-            const int total_c = rem_k16 * 80;
+            const int total_c = rem_k16 * ROW_U4;
             for (int c = tid; c < total_c; c += 128) {
-                const int ks = c / 80;
-                const int u32 = (c - ks * 80) * 4;
+                const int ks = c / ROW_U4;
+                const int u32 = (c - ks * ROW_U4) * 4;
                 cp_async_ca_16(&smem.pipe.tr[0][ks][u32], t0 + size_t(ks) * k_stride_u32 + u32);
             }
             cp_async_commit();
@@ -347,11 +338,11 @@ void prefill_10_2_kernel(
                     ldmatrix_x4(a[m][0], a[m][1], a[m][2], a[m][3],
                                 &smem.pipe.a[0][a_row][swizzle_a64(a_row, a_c8)]);
                 }
-                const uint32_t* st0 = &smem.pipe.tr[0][ks][wid * 80];
-                const uint32_t* st1 = st0 + 40;
+                const uint32_t* st0 = &smem.pipe.tr[0][ks][wid * 2 * STEP];
+                const uint32_t* st1 = st0 + STEP;
                 uint32_t b0[4], b1[4];
-                decode_raw3<10>({ st0[idx0], st0[idx1], st0[idx2] }, lane, b0);
-                decode_raw3<10>({ st1[idx0], st1[idx1], st1[idx2] }, lane, b1);
+                decode_mul1_dense_smem<Rate>(st0, lane, b0);
+                decode_mul1_dense_smem<Rate>(st1, lane, b1);
                 #pragma unroll
                 for (int m = 0; m < MT; ++m) {
                     mma_m16n8k16<fp16>(sum[m][0][0], a[m], b0[0], b0[1]);
@@ -425,7 +416,7 @@ void prefill_10_2_kernel(
 
 // For narrow GEMMs, keep the K splits in one 8-warp CTA. Each group stages
 // its own input and trellis tiles, then shares the MMA partials in split order.
-template<int WK, class Output>
+template<int Rate, int WK, class Output>
 __global__ __launch_bounds__(256, WK == 2 ? 3 : 2)
 void prefill_incta_splitk_kernel(
     const fp16* __restrict__ x_rot,
@@ -434,7 +425,10 @@ void prefill_incta_splitk_kernel(
     Output* __restrict__ dst,
     int rows, int inputs, int outputs, int stride, bool residual
 ) {
+    static_assert(Rate == 8 || Rate == 10 || Rate == 12);
     static_assert(WK == 2 || WK == 4 || WK == 8);
+    constexpr int STEP = 4 * Rate;
+    constexpr int ROW_U4 = 8 * Rate;
     constexpr int WN = 8 / WK;
     constexpr int NT = WK;
     constexpr int MT = (WK == 8) ? 1 : 2;
@@ -460,14 +454,10 @@ void prefill_incta_splitk_kernel(
     const int k16_first = k16_per_split * wk;
     const int n_steps = k16_per_split / BK_TILES;
 
-    const int idx1 = (5 * lane) >> 2;
-    const int idx0 = idx1 ? idx1 - 1 : 39;
-    const int idx2 = idx1 + 1;
-
     alignas(16) __shared__ union {
         struct {
             fp16 a[2][WK][BM][BK];
-            uint32_t tr[2][WK][BK_TILES][8 * 40];
+            uint32_t tr[2][WK][BK_TILES][8 * STEP];
         } pipe;
         float c[WK][EPI_ROWS][C_STRIDE];
     } smem;
@@ -476,8 +466,8 @@ void prefill_incta_splitk_kernel(
 
     const int grp_tid = wn * 32 + lane;
     constexpr int grp_threads = WN * 32;
-    const uint32_t* tr_block = trellis + size_t(n_block_tile0) * 40;
-    const size_t k_stride_u32 = size_t(cols) * 40;
+    const uint32_t* tr_block = trellis + size_t(n_block_tile0) * STEP;
+    const size_t k_stride_u32 = size_t(cols) * STEP;
 
     auto swiz = [](int r, int c8) { return (c8 ^ (r & (BK / 8 - 1))) * 8; };
     auto sync_wk = [&]() __attribute__((always_inline)) {
@@ -506,12 +496,12 @@ void prefill_incta_splitk_kernel(
             cp_async_cg_16(&smem.pipe.a[stage][wk][r][swiz(r, c8)],
                            x_rot + size_t(valid ? gr : 0) * inputs + kt_base * 16 + c8 * 8, valid);
         }
-        constexpr int total_tr_chunks = BK_TILES * 80;
+        constexpr int total_tr_chunks = BK_TILES * ROW_U4;
         const uint32_t* t0 = tr_block + size_t(kt_base) * k_stride_u32;
         #pragma unroll
         for (int idx = grp_tid; idx < total_tr_chunks; idx += grp_threads) {
-            const int ks = idx / 80;
-            const int u32 = (idx % 80) * 4;
+            const int ks = idx / ROW_U4;
+            const int u32 = (idx - ks * ROW_U4) * 4;
             cp_async_ca_16(&smem.pipe.tr[stage][wk][ks][u32], t0 + size_t(ks) * k_stride_u32 + u32);
         }
         cp_async_commit();
@@ -538,12 +528,12 @@ void prefill_incta_splitk_kernel(
                 ldmatrix_x4(a[m][0], a[m][1], a[m][2], a[m][3],
                             &smem.pipe.a[cur][wk][a_row][swiz(a_row, a_c8)]);
             }
-            const uint32_t* st_base = &smem.pipe.tr[cur][wk][ks][wn * NT * 40];
+            const uint32_t* st_base = &smem.pipe.tr[cur][wk][ks][wn * NT * STEP];
             #pragma unroll
             for (int n = 0; n < NT; ++n) {
-                const uint32_t* st = st_base + n * 40;
+                const uint32_t* st = st_base + n * STEP;
                 uint32_t b[4];
-                decode_raw3<10>({ st[idx0], st[idx1], st[idx2] }, lane, b);
+                decode_mul1_dense_smem<Rate>(st, lane, b);
                 #pragma unroll
                 for (int m = 0; m < MT; ++m) {
                     mma_m16n8k16<fp16>(sum[m][n][0], a[m], b[0], b[1]);
@@ -606,8 +596,8 @@ inline bool use_incta_splitk(int sp, int inputs, int outputs) {
     return false;
 }
 
-template<class Output>
-inline void project_prefill_10_2(cudaStream_t stream, const Matrix& m, int total, int inputs, int stride,
+template<int Rate, class Output>
+inline void project_prefill_mul1(cudaStream_t stream, const Matrix& m, int total, int inputs, int stride,
                                  const fp16* x, Output* y, fp16* transformed, float* partial, bool residual) {
     const int n128 = m.outputs >> 7;
     const int full_sp = splits(chunk_rows, inputs, m.outputs);
@@ -646,20 +636,20 @@ inline void project_prefill_10_2(cudaStream_t stream, const Matrix& m, int total
 
         if (sp == 1) {
             const int my = (rows + 63) >> 6;
-            prefill_10_2_kernel<false, Output><<<dim3(n128, my), 128, 0, stream>>>(
+            prefill_mul1_kernel<Rate, false, Output><<<dim3(n128, my), 128, 0, stream>>>(
                 xbuf, m.trellis.as<uint32_t>(), m.svh.as<fp16>(),
                 y, nullptr, rows, inputs, m.outputs, stride, residual);
         } else if (use_incta_splitk(sp, inputs, m.outputs)) {
             const int bm = sp == 8 ? 16 : 32;
-            auto kernel = sp == 2 ? prefill_incta_splitk_kernel<2, Output> :
-                          sp == 4 ? prefill_incta_splitk_kernel<4, Output> :
-                                    prefill_incta_splitk_kernel<8, Output>;
+            auto kernel = sp == 2 ? prefill_incta_splitk_kernel<Rate, 2, Output> :
+                          sp == 4 ? prefill_incta_splitk_kernel<Rate, 4, Output> :
+                                    prefill_incta_splitk_kernel<Rate, 8, Output>;
             kernel<<<dim3(n128, (rows + bm - 1) / bm), 256, 0, stream>>>(
                 xbuf, m.trellis.as<uint32_t>(), m.svh.as<fp16>(),
                 y, rows, inputs, m.outputs, stride, residual);
         } else {
             const int my = (rows + 63) >> 6;
-            prefill_10_2_kernel<true, Output><<<dim3(n128, my, sp), 128, 0, stream>>>(
+            prefill_mul1_kernel<Rate, true, Output><<<dim3(n128, my, sp), 128, 0, stream>>>(
                 xbuf, m.trellis.as<uint32_t>(), m.svh.as<fp16>(),
                 y, partial, rows, inputs, m.outputs, stride, residual);
             finish_prefill_kernel<Output><<<dim3(n128, (rows + 3) >> 2), 128, 0, stream>>>(
