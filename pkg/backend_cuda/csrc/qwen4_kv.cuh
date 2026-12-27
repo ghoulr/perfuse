@@ -56,14 +56,6 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ float warp_min(float v) {
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v = fminf(v, __shfl_xor_sync(0xffffffff, v, offset));
-    }
-    return v;
-}
-
 __device__ __forceinline__ float warp_max(float v) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -741,6 +733,31 @@ __global__ void qk_norm_rope_cache_int4_kernel(
     }
 }
 
+// Loads one lane's 8 FP16 Q elements for a D=256 head, applies scaled H32 rotation,
+// and returns the lane's INT4 zero-point bias (-7.5 * sum(q_reg)).
+__device__ __forceinline__ float load_rotated_q_d256_int4(
+    const fp16* __restrict__ q_head_ptr,
+    int lane,
+    float (&q_reg)[8]
+) {
+    constexpr float scale = 0.0625f; // exact 1 / sqrt(256)
+    const uint4 q_raw = reinterpret_cast<const uint4*>(q_head_ptr)[lane];
+    const __half2* q_h2 = reinterpret_cast<const __half2*>(&q_raw);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float2 f = __half22float2(q_h2[k]);
+        q_reg[2 * k] = f.x;
+        q_reg[2 * k + 1] = f.y;
+    }
+    hadamard32_8x4(q_reg, lane, scale * INV_SQRT32);
+    float q_sum_lane = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        q_sum_lane += q_reg[k];
+    }
+    return -7.5f * q_sum_lane;
+}
+
 // Vectorized GQA-8 Split-K paged attention over Group-32 INT4 KV for head_dim == 256.
 // Supports both dense and QSA sparse attention; graph-safe (reads context_lens/sel_counts on device).
 // When Tiered == true, resolves virt_to_gpu[phys_blk] once per tile: hot blocks stream via cp.async
@@ -820,24 +837,9 @@ __global__ void paged_attention_d256_gqa8_int4_kernel(
         total_part_toks = min(chunk, attend_len - start);
     }
 
-    constexpr float scale = 0.0625f; // exact 1 / sqrt(256)
-    const uint4 q_raw = reinterpret_cast<const uint4*>(
-        q_buf + (static_cast<size_t>(t) * num_heads + head) * HEAD_DIM)[lane];
-    const __half2* q_h2 = reinterpret_cast<const __half2*>(&q_raw);
     float q_reg[8];
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        float2 f = __half22float2(q_h2[k]);
-        q_reg[2 * k] = f.x;
-        q_reg[2 * k + 1] = f.y;
-    }
-    hadamard32_8x4(q_reg, lane, scale * INV_SQRT32);
-    float q_sum_lane = 0.0f;
-    #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        q_sum_lane += q_reg[k];
-    }
-    const float q_bias_lane = -7.5f * q_sum_lane;
+    const float q_bias_lane = load_rotated_q_d256_int4(
+        q_buf + (static_cast<size_t>(t) * num_heads + head) * HEAD_DIM, lane, q_reg);
 
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float m_max = -INFINITY;
@@ -1012,25 +1014,10 @@ __global__ void paged_attention_d256_generic_int4_kernel(
 
     const int gqa_ratio = num_heads / num_kv_heads;
     const int kv_head = head / gqa_ratio;
-    constexpr float scale = 0.0625f;
 
-    const uint4 q_raw = reinterpret_cast<const uint4*>(
-        q_buf + (static_cast<size_t>(t) * num_heads + head) * HEAD_DIM)[lane];
-    const __half2* q_h2 = reinterpret_cast<const __half2*>(&q_raw);
     float q_reg[8];
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        float2 f = __half22float2(q_h2[k]);
-        q_reg[2 * k] = f.x;
-        q_reg[2 * k + 1] = f.y;
-    }
-    hadamard32_8x4(q_reg, lane, scale * INV_SQRT32);
-    float q_sum_lane = 0.0f;
-    #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        q_sum_lane += q_reg[k];
-    }
-    const float q_bias_lane = -7.5f * q_sum_lane;
+    const float q_bias_lane = load_rotated_q_d256_int4(
+        q_buf + (static_cast<size_t>(t) * num_heads + head) * HEAD_DIM, lane, q_reg);
 
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float m_max = -INFINITY;

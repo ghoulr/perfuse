@@ -1,5 +1,7 @@
 #pragma once
 
+#include "qwen4_mma.cuh"
+
 // GPU-bucketed grouped EXL3 expert projections for Qwen4 MoE prefill / large batches.
 // Groups routed (token, k) rows by expert on-device with zero host sync and fuses
 // gate/up input Hadamard, SiLU*mul, and down input Hadamard to avoid large partial buffers.
@@ -429,6 +431,31 @@ __global__ void moe_grouped_gate_up_kernel(
     }
 }
 
+template <int WarpStep, int CStride>
+__device__ __forceinline__ void moe_down_epilogue_had128(
+    const float (&smem_c)[16][CStride],
+    const int32_t* __restrict__ sorted_m,
+    float* __restrict__ down_out,
+    const exl3::Pack<fp16>& svd,
+    int row_base,
+    int valid,
+    int out_stride,
+    int out_col,
+    int wid,
+    int lane
+) {
+    for (int r = wid; r < valid; r += WarpStep) {
+        float4 p = *reinterpret_cast<const float4*>(&smem_c[r][lane * 4]);
+        float v[4] = {p.x, p.y, p.z, p.w};
+        exl3::had128(v, lane);
+        const int route = sorted_m[row_base + r];
+        float* dst = down_out + static_cast<size_t>(route) * out_stride + out_col;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] *= __half2float(svd.v[i]);
+        *reinterpret_cast<float4*>(dst) = make_float4(v[0], v[1], v[2], v[3]);
+    }
+}
+
 // Grouped Down EXL3 projection + output Hadamard + scatter by original route for ordered reduction.
 template<int Rate, int Book>
 __global__ void moe_grouped_down_kernel(
@@ -551,18 +578,8 @@ __global__ void moe_grouped_down_kernel(
         __syncthreads();
 
         const int valid = min(16, row_count - mh * 16);
-        for (int r = wid; r < valid; r += 4) {
-            float4 p = *reinterpret_cast<const float4*>(&smem.c[r][lane * 4]);
-            float v[4] = {p.x, p.y, p.z, p.w};
-            exl3::had128(v, lane);
-
-            const int local_row = mh * 16 + r;
-            const int route = sorted_m[row_start + local_row];
-            float* dst = down_out + static_cast<size_t>(route) * H_slice + local_out_col;
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) v[i] *= __half2float(svd.v[i]);
-            *reinterpret_cast<float4*>(dst) = make_float4(v[0], v[1], v[2], v[3]);
-        }
+        moe_down_epilogue_had128<4>(
+            smem.c, sorted_m, down_out, svd, row_start + mh * 16, valid, H_slice, local_out_col, wid, lane);
     };
 
     flush_half(0, sum[0]);
@@ -587,11 +604,7 @@ __device__ __forceinline__ float4 moe_grouped_ld_cs_f4(const float4* p) {
 }
 
 __device__ __forceinline__ void moe_grouped_ldmatrix_x4(uint32_t (&a)[4], const void* smem_ptr) {
-    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile(
-        "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
-        : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
-        : "r"(addr));
+    ldmatrix_x4(a[0], a[1], a[2], a[3], smem_ptr);
 }
 
 template<int Rate>
@@ -1090,18 +1103,8 @@ __global__ void moe_grouped_down_mul1_kernel(
         __syncthreads();
 
         const int valid = min(16, row_count - mh * 16);
-        for (int r = wid; r < valid; r += 4) {
-            float4 p = *reinterpret_cast<const float4*>(&smem.c[r][lane * 4]);
-            float v[4] = {p.x, p.y, p.z, p.w};
-            exl3::had128(v, lane);
-
-            const int local_row = mh * 16 + r;
-            const int route = sorted_m[row_start + local_row];
-            float* dst = down_out + static_cast<size_t>(route) * H_slice + local_out_col;
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) v[i] *= __half2float(svd.v[i]);
-            *reinterpret_cast<float4*>(dst) = make_float4(v[0], v[1], v[2], v[3]);
-        }
+        moe_down_epilogue_had128<4>(
+            smem.c, sorted_m, down_out, svd, row_start + mh * 16, valid, H_slice, local_out_col, wid, lane);
     }
 }
 

@@ -81,28 +81,6 @@ struct TieredKvLayerView {
             num_gpu_blocks, num_virt_blocks
         };
     }
-
-    __device__ __forceinline__ int32_t resolve_gpu_block(int virt_blk) const {
-        return virt_to_gpu[virt_blk];
-    }
-
-    __device__ __forceinline__ const qwen4_kv::QuantTileD256* k_tile(
-        int virt_blk, int kv_head, int blk_off, int nkv, int block_size
-    ) const {
-        const int32_t g = virt_to_gpu[virt_blk];
-        const qwen4_kv::QuantTileD256* base = (g >= 0) ? gpu_k : host_k;
-        const int blk = (g >= 0) ? g : virt_blk;
-        return base + (static_cast<size_t>(blk) * nkv + kv_head) * block_size + blk_off;
-    }
-
-    __device__ __forceinline__ const qwen4_kv::QuantTileD256* v_tile(
-        int virt_blk, int kv_head, int blk_off, int nkv, int block_size
-    ) const {
-        const int32_t g = virt_to_gpu[virt_blk];
-        const qwen4_kv::QuantTileD256* base = (g >= 0) ? gpu_v : host_v;
-        const int blk = (g >= 0) ? g : virt_blk;
-        return base + (static_cast<size_t>(blk) * nkv + kv_head) * block_size + blk_off;
-    }
 };
 
 // Reusable Clock-LRU claim helper (single-thread / lane-0 within a CTA).
@@ -423,24 +401,6 @@ struct TieredPromoteScratch {
     ~TieredPromoteScratch() { reset(); }
     TieredPromoteScratch(const TieredPromoteScratch&) = delete;
     TieredPromoteScratch& operator=(const TieredPromoteScratch&) = delete;
-    TieredPromoteScratch(TieredPromoteScratch&& o) noexcept
-        : d_list(o.d_list), d_count(o.d_count), capacity(o.capacity) {
-        o.d_list = nullptr;
-        o.d_count = nullptr;
-        o.capacity = 0;
-    }
-    TieredPromoteScratch& operator=(TieredPromoteScratch&& o) noexcept {
-        if (this != &o) {
-            reset();
-            d_list = o.d_list;
-            d_count = o.d_count;
-            capacity = o.capacity;
-            o.d_list = nullptr;
-            o.d_count = nullptr;
-            o.capacity = 0;
-        }
-        return *this;
-    }
 
     void reset() {
         if (d_list) { cudaFree(d_list); d_list = nullptr; }
@@ -479,8 +439,6 @@ struct TieredKvLayer {
     uint32_t* cur_epoch = nullptr;
     int num_gpu_blocks = 0;
     int num_virt_blocks = 0;
-    int num_kv_heads = 0;
-    int block_size = 0;
     size_t gpu_bytes = 0;
     size_t host_bytes = 0;
 
@@ -496,7 +454,6 @@ struct TieredKvLayer {
           ref_bits(o.ref_bits), pin_epoch(o.pin_epoch),
           clock_hand(o.clock_hand), cur_epoch(o.cur_epoch),
           num_gpu_blocks(o.num_gpu_blocks), num_virt_blocks(o.num_virt_blocks),
-          num_kv_heads(o.num_kv_heads), block_size(o.block_size),
           gpu_bytes(o.gpu_bytes), host_bytes(o.host_bytes) {
         o.host_k_ptr = nullptr;
         o.host_v_ptr = nullptr;
@@ -512,8 +469,6 @@ struct TieredKvLayer {
         o.cur_epoch = nullptr;
         o.num_gpu_blocks = 0;
         o.num_virt_blocks = 0;
-        o.num_kv_heads = 0;
-        o.block_size = 0;
         o.gpu_bytes = 0;
         o.host_bytes = 0;
     }
@@ -540,8 +495,6 @@ struct TieredKvLayer {
         if (cur_epoch) { cudaFree(cur_epoch); cur_epoch = nullptr; }
         num_gpu_blocks = 0;
         num_virt_blocks = 0;
-        num_kv_heads = 0;
-        block_size = 0;
         gpu_bytes = 0;
         host_bytes = 0;
     }
@@ -593,8 +546,6 @@ struct TieredKvLayer {
 
             num_gpu_blocks = static_cast<int>(gpu_blocks);
             num_virt_blocks = static_cast<int>(virt_blocks);
-            num_kv_heads = static_cast<int>(nkv);
-            block_size = static_cast<int>(blk_size);
             gpu_bytes = 2 * plane_gpu_bytes + v2g_bytes + g2v_bytes + ref_bytes + ep_bytes + 2 * sizeof(uint32_t);
             host_bytes = 2 * plane_host_bytes;
         } catch (...) {
@@ -609,10 +560,6 @@ struct TieredKvLayer {
             virt_to_gpu, gpu_to_virt, ref_bits, pin_epoch, clock_hand, cur_epoch,
             num_gpu_blocks, num_virt_blocks
         };
-    }
-
-    int u4_per_plane_block() const {
-        return num_kv_heads * block_size * static_cast<int>(sizeof(qwen4_kv::QuantTileD256) / sizeof(uint4));
     }
 };
 

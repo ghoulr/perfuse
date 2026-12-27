@@ -426,17 +426,8 @@ void moe_wide_r6_down_kernel(
     }
     __syncthreads();
 
-    for (int r = wid; r < row_count; r += 4) {
-        float4 p = *reinterpret_cast<const float4*>(&smem.c[r][lane * 4]);
-        float v[4] = {p.x, p.y, p.z, p.w};
-        exl3::had128(v, lane);
-        const int route = sc->sorted_m[row_start + r];
-        *reinterpret_cast<float4*>(down_out + static_cast<size_t>(route) * H + out_col) = make_float4(
-            v[0] * __half2float(svd.v[0]),
-            v[1] * __half2float(svd.v[1]),
-            v[2] * __half2float(svd.v[2]),
-            v[3] * __half2float(svd.v[3]));
-    }
+    moe_down_epilogue_had128<4>(
+        smem.c, sc->sorted_m, down_out, svd, row_start, row_count, H, out_col, wid, lane);
 }
 
 inline bool wide_experts_supported(const ExpertPtrTable& gate, const ExpertPtrTable& up,
