@@ -283,8 +283,8 @@ priv fn parse_thinking_effort_str(s: str) -> tokenizer.Qwen4ThinkingEffort fails
     }
 }
 
-priv fn read_opt_bool_strict(cur: std.json.Cursor, key: str) -> Option<bool> fails { std.json.Bad, Error } {
-    if cur.get_field(key)? is .Some(fc) {
+priv fn read_opt_bool_strict_val(fc_opt: Option<std.json.Cursor>, key: str) -> Option<bool> fails { std.json.Bad, Error } {
+    if fc_opt is .Some(fc) {
         let k = fc.kind()?
         if k is .Null { return .None }
         if k is .Bool { return .Some(fc.as_bool()?) }
@@ -293,8 +293,8 @@ priv fn read_opt_bool_strict(cur: std.json.Cursor, key: str) -> Option<bool> fai
     .None
 }
 
-priv fn read_opt_effort_strict(cur: std.json.Cursor, key: str) -> Option<tokenizer.Qwen4ThinkingEffort> fails { std.json.Bad, Error } {
-    if cur.get_field(key)? is .Some(fc) {
+priv fn read_opt_effort_strict_val(fc_opt: Option<std.json.Cursor>, key: str) -> Option<tokenizer.Qwen4ThinkingEffort> fails { std.json.Bad, Error } {
+    if fc_opt is .Some(fc) {
         let k = fc.kind()?
         if k is .Null { return .None }
         if k is .Str { return .Some(parse_thinking_effort_str(fc.as_str()?)?) }
@@ -310,25 +310,26 @@ pub struct ThinkingControls {
     pub preserve_thinking: bool
 }
 
-pub fn parse_thinking_controls(cur: std.json.Cursor) -> ThinkingControls fails { std.json.Bad, Error } {
-    let enable_opt = read_opt_bool_strict(cur, "enable_thinking")?
-    let effort_opt = read_opt_effort_strict(cur, "reasoning_effort")?
-    let preserve_opt = read_opt_bool_strict(cur, "preserve_thinking")?
-
-    if cur.get_field("chat_template_kwargs")? is .Some(kw) {
+priv fn resolve_thinking_controls(
+    mut enable_opt: Option<bool>,
+    mut effort_opt: Option<tokenizer.Qwen4ThinkingEffort>,
+    mut preserve_opt: Option<bool>,
+    kwargs_cur: Option<std.json.Cursor>,
+) -> ThinkingControls fails { std.json.Bad, Error } {
+    if kwargs_cur is .Some(kw) {
         let k = kw.kind()?
         if !(k is .Null) {
             if !(k is .Object) {
                 fail Error.BadRequest { msg: "'chat_template_kwargs' must be an object" }
             }
             if enable_opt.is_none() {
-                enable_opt = read_opt_bool_strict(kw, "enable_thinking")?
+                enable_opt = read_opt_bool_strict_val(kw.get_field("enable_thinking")?, "enable_thinking")?
             }
             if effort_opt.is_none() {
-                effort_opt = read_opt_effort_strict(kw, "reasoning_effort")?
+                effort_opt = read_opt_effort_strict_val(kw.get_field("reasoning_effort")?, "reasoning_effort")?
             }
             if preserve_opt.is_none() {
-                preserve_opt = read_opt_bool_strict(kw, "preserve_thinking")?
+                preserve_opt = read_opt_bool_strict_val(kw.get_field("preserve_thinking")?, "preserve_thinking")?
             }
         }
     }
@@ -365,16 +366,35 @@ pub fn parse_thinking_controls(cur: std.json.Cursor) -> ThinkingControls fails {
     ThinkingControls { enable_thinking, effort, preserve_thinking }
 }
 
-pub fn parse_tools_field(cur: std.json.Cursor) -> Vec<ToolSchema> fails { std.json.Bad, Error } {
-    parse_tools_field_for_choice(cur, .Required)?
+priv fn parse_thinking_controls_fields(
+    enable_cur: Option<std.json.Cursor>,
+    effort_cur: Option<std.json.Cursor>,
+    preserve_cur: Option<std.json.Cursor>,
+    kwargs_cur: Option<std.json.Cursor>,
+) -> ThinkingControls fails { std.json.Bad, Error } {
+    let enable_opt = read_opt_bool_strict_val(enable_cur, "enable_thinking")?
+    let effort_opt = read_opt_effort_strict_val(effort_cur, "reasoning_effort")?
+    let preserve_opt = read_opt_bool_strict_val(preserve_cur, "preserve_thinking")?
+    resolve_thinking_controls(mut enable_opt, mut effort_opt, mut preserve_opt, kwargs_cur)?
 }
 
-priv fn parse_tools_field_for_choice(
-    cur: std.json.Cursor,
+pub fn parse_thinking_controls(cur: std.json.Cursor) -> ThinkingControls fails { std.json.Bad, Error } {
+    let enable_opt = read_opt_bool_strict_val(cur.get_field("enable_thinking")?, "enable_thinking")?
+    let effort_opt = read_opt_effort_strict_val(cur.get_field("reasoning_effort")?, "reasoning_effort")?
+    let preserve_opt = read_opt_bool_strict_val(cur.get_field("preserve_thinking")?, "preserve_thinking")?
+    resolve_thinking_controls(mut enable_opt, mut effort_opt, mut preserve_opt, cur.get_field("chat_template_kwargs")?)?
+}
+
+pub fn parse_tools_field(cur: std.json.Cursor) -> Vec<ToolSchema> fails { std.json.Bad, Error } {
+    parse_tools_value_for_choice(cur.get_field("tools")?, .Required)?
+}
+
+priv fn parse_tools_value_for_choice(
+    tools_cur: Option<std.json.Cursor>,
     choice: ToolChoice,
 ) -> Vec<ToolSchema> fails { std.json.Bad, Error } {
     let out: Vec<ToolSchema> = []
-    let .Some(tc) = cur.get_field("tools")? else { return out }
+    let .Some(tc) = tools_cur else { return out }
     let tk = tc.kind()?
     if tk is .Null { return out }
     if !(tk is .Array) {
@@ -532,9 +552,16 @@ priv fn parse_tool_arguments(cur: std.json.Cursor) -> Vec<tokenizer.Qwen4ToolArg
     fail Error.BadRequest { msg: "tool call 'arguments' must be a JSON string or object" }
 }
 
-priv fn parse_message_tool_calls(item: std.json.Cursor, role: str) -> Vec<tokenizer.Qwen4ToolCall> fails { std.json.Bad, Error } {
+@derive(Copy, Eq)
+priv enum MessageTarget {
+    Both
+    FlatOnly
+    Qwen4Only
+}
+
+priv fn parse_message_tool_calls_value(tcc_opt: Option<std.json.Cursor>, role: str) -> Vec<tokenizer.Qwen4ToolCall> fails { std.json.Bad, Error } {
     let out: Vec<tokenizer.Qwen4ToolCall> = []
-    let .Some(tcc) = item.get_field("tool_calls")? else { return out }
+    let .Some(tcc) = tcc_opt else { return out }
     let tk = tcc.kind()?
     if tk is .Null { return out }
     if !(tk is .Array) {
@@ -588,12 +615,7 @@ priv fn parse_message_tool_calls(item: std.json.Cursor, role: str) -> Vec<tokeni
     out
 }
 
-priv fn parse_message_reasoning(item: std.json.Cursor) -> str fails { std.json.Bad, Error } {
-    let field_opt: Option<std.json.Cursor> = if item.get_field("reasoning_content")? is .Some(c) {
-        .Some(c)
-    } else {
-        item.get_field("reasoning")?
-    }
+priv fn parse_message_reasoning_value(field_opt: Option<std.json.Cursor>) -> str fails { std.json.Bad, Error } {
     let .Some(rc) = field_opt else { return "" }
     let k = rc.kind()?
     if k is .Null { return "" }
@@ -628,53 +650,98 @@ priv fn parse_message_reasoning(item: std.json.Cursor) -> str fails { std.json.B
     fail Error.BadRequest { msg: "message 'reasoning_content' must be a string or array" }
 }
 
-priv fn parse_message_content(
-    item: std.json.Cursor,
+priv fn parse_message_content_value(
+    content_opt: Option<std.json.Cursor>,
+    target: MessageTarget,
     mut urls: Vec<str>,
 ) -> (str, Vec<tokenizer.Qwen4ContentPart>) fails { std.json.Bad, Error } {
     let parts: Vec<tokenizer.Qwen4ContentPart> = []
-    let .Some(content) = item.opt_field("content")? else { return ("", parts) }
+    let .Some(content) = content_opt else { return ("", parts) }
     let ck = content.kind()?
     if ck is .Null { return ("", parts) }
     if ck is .Str {
         let s = content.as_str()?
-        if !s.is_empty() {
-            parts.push(tokenizer.Qwen4ContentPart.Text { text: s.clone() })
+        match target {
+            .FlatOnly => return (move s, parts)
+            .Qwen4Only => {
+                if !s.is_empty() {
+                    parts.push(tokenizer.Qwen4ContentPart.Text { text: move s })
+                }
+                return ("", parts)
+            }
+            .Both => {
+                if !s.is_empty() {
+                    parts.push(tokenizer.Qwen4ContentPart.Text { text: s.clone() })
+                }
+                return (move s, parts)
+            }
         }
-        return (s, parts)
     }
     if !(ck is .Array) {
         fail Error.BadRequest { msg: "message 'content' must be a string, array, or null" }
     }
-    let text = ""
+    let want_flat = !(target is .Qwen4Only)
+    let want_qwen4 = !(target is .FlatOnly)
+    let text = std.text.Builder.new()
     let arr = content
     while true {
         let .Some(part) = arr.next_elem()? else { break }
         if part.kind()? is .Str {
             let s = part.as_str()?
-            text.push(s)
-            if !s.is_empty() {
-                parts.push(tokenizer.Qwen4ContentPart.Text { text: s })
+            if want_flat { text.push_str(s) }
+            if want_qwen4 && !s.is_empty() {
+                parts.push(tokenizer.Qwen4ContentPart.Text { text: move s })
             }
             continue
         }
-        match part.field("type")?.as_str()? {
+        let part_raw = part.raw()?
+        let part_type: Option<JsonSpan> = .None
+        let part_text: Option<JsonSpan> = .None
+        let part_image_url: Option<JsonSpan> = .None
+        let pobj = part
+        while true {
+            let pf_opt = pobj.next_field()?
+            let .Some(pf) = pf_opt else { break }
+            let key = pf.key_str()?
+            let vlen = pf.value.raw()?.len()
+            let end = pobj.offset()
+            let sp = JsonSpan { start: end - vlen, end }
+            match key {
+                "type" => keep_first_span(mut part_type, sp)
+                "text" => keep_first_span(mut part_text, sp)
+                "image_url" => keep_first_span(mut part_image_url, sp)
+                _ => ()
+            }
+        }
+        let .Some(tc) = span_cursor(part_raw, part_type) else {
+            let _ = part.field("type")?
+            fail Error.BadRequest { msg: "expected a text or image_url content part" }
+        }
+        match tc.as_str()? {
             "text" => {
-                let s = part.field("text")?.as_str()?
-                text.push(s)
-                if !s.is_empty() {
-                    parts.push(tokenizer.Qwen4ContentPart.Text { text: s })
+                let .Some(txt_cur) = span_cursor(part_raw, part_text) else {
+                    let _ = part.field("text")?
+                    fail Error.BadRequest { msg: "expected a text or image_url content part" }
+                }
+                let s = txt_cur.as_str()?
+                if want_flat { text.push_str(s) }
+                if want_qwen4 && !s.is_empty() {
+                    parts.push(tokenizer.Qwen4ContentPart.Text { text: move s })
                 }
             }
             "image_url" => {
-                urls.push(part.field("image_url")?.field("url")?.as_str()?)
-                text.push(core.image_placeholder())
-                parts.push(tokenizer.Qwen4ContentPart.Image)
+                let .Some(iu_cur) = span_cursor(part_raw, part_image_url) else {
+                    let _ = part.field("image_url")?
+                    fail Error.BadRequest { msg: "expected a text or image_url content part" }
+                }
+                urls.push(iu_cur.field("url")?.as_str()?)
+                if want_flat { text.push_str(core.image_placeholder()) }
+                if want_qwen4 { parts.push(tokenizer.Qwen4ContentPart.Image) }
             }
             _ => fail Error.BadRequest { msg: "expected a text or image_url content part" }
         }
     }
-    (text, parts)
+    (if want_flat { text.finish() } else { "" }, parts)
 }
 
 pub struct ParsedChatMessages {
@@ -684,7 +751,10 @@ pub struct ParsedChatMessages {
     pub has_tool_history: bool
 }
 
-pub fn parse_chat_messages(msgs_cur: std.json.Cursor) -> ParsedChatMessages fails { std.json.Bad, Error } {
+priv fn parse_chat_messages_for(
+    msgs_cur: std.json.Cursor,
+    target: MessageTarget,
+) -> ParsedChatMessages fails { std.json.Bad, Error } {
     if !(msgs_cur.kind()? is .Array) {
         fail Error.BadRequest { msg: "'messages' must be an array" }
     }
@@ -700,30 +770,62 @@ pub fn parse_chat_messages(msgs_cur: std.json.Cursor) -> ParsedChatMessages fail
         if !(item.kind()? is .Object) {
             fail Error.BadRequest { msg: "each entry in 'messages' must be an object" }
         }
-        let role = item.field("role")?.as_str()?
+        let item_raw = item.raw()?
+        let role_sp: Option<JsonSpan> = .None
+        let content_sp: Option<JsonSpan> = .None
+        let reasoning_content_sp: Option<JsonSpan> = .None
+        let reasoning_sp: Option<JsonSpan> = .None
+        let tool_calls_sp: Option<JsonSpan> = .None
+        let tool_call_id_sp: Option<JsonSpan> = .None
+        let id_sp: Option<JsonSpan> = .None
+        let obj = item
+        while true {
+            let f_opt = obj.next_field()?
+            let .Some(f) = f_opt else { break }
+            let key = f.key_str()?
+            let vlen = f.value.raw()?.len()
+            let end = obj.offset()
+            let sp = JsonSpan { start: end - vlen, end }
+            match key {
+                "role" => keep_first_span(mut role_sp, sp)
+                "content" => keep_first_span(mut content_sp, sp)
+                "reasoning_content" => keep_first_span(mut reasoning_content_sp, sp)
+                "reasoning" => keep_first_span(mut reasoning_sp, sp)
+                "tool_calls" => keep_first_span(mut tool_calls_sp, sp)
+                "tool_call_id" => keep_first_span(mut tool_call_id_sp, sp)
+                "id" => keep_first_span(mut id_sp, sp)
+                _ => ()
+            }
+        }
+        let .Some(rc) = span_cursor(item_raw, role_sp) else {
+            let _ = item.field("role")?
+            fail Error.BadRequest { msg: "each entry in 'messages' must have a 'role'" }
+        }
+        let role = rc.as_str()?
         if role != "system" && role != "developer" && role != "user" && role != "assistant" && role != "tool" {
             fail Error.BadRequest {
                 msg: "unsupported message role '$role'; expected system, developer, user, assistant, or tool",
             }
         }
-        let (flat_content, parts) = parse_message_content(item, mut image_urls)?
-        let reasoning = parse_message_reasoning(item)?
-        let tool_calls = parse_message_tool_calls(item, role)?
-        let tool_call_id: Option<str> = if item.get_field("tool_call_id")? is .Some(id_cur) {
-            let ik = id_cur.kind()?
+        let (flat_content, parts) = parse_message_content_value(span_cursor(item_raw, content_sp), target, mut image_urls)?
+        let reasoning_span = if reasoning_content_sp.is_some() { reasoning_content_sp } else { reasoning_sp }
+        let reasoning = parse_message_reasoning_value(span_cursor(item_raw, reasoning_span))?
+        let tool_calls = parse_message_tool_calls_value(span_cursor(item_raw, tool_calls_sp), role)?
+        let tool_call_id: Option<str> = if span_cursor(item_raw, tool_call_id_sp) is .Some(tcid) {
+            let ik = tcid.kind()?
             if ik is .Null {
                 .None
             } else if ik is .Str {
-                .Some(id_cur.as_str()?)
+                .Some(tcid.as_str()?)
             } else {
                 fail Error.BadRequest { msg: "message 'tool_call_id' must be a string" }
             }
-        } else if role == "tool" && item.get_field("id")? is .Some(id_cur) {
-            let ik = id_cur.kind()?
+        } else if role == "tool" && span_cursor(item_raw, id_sp) is .Some(id_c) {
+            let ik = id_c.kind()?
             if ik is .Null {
                 .None
             } else if ik is .Str {
-                .Some(id_cur.as_str()?)
+                .Some(id_c.as_str()?)
             } else {
                 fail Error.BadRequest { msg: "tool message 'id' must be a string" }
             }
@@ -734,19 +836,39 @@ pub fn parse_chat_messages(msgs_cur: std.json.Cursor) -> ParsedChatMessages fail
         if role == "tool" || !tool_calls.is_empty() {
             has_tool_history = true
         }
-        messages.push(tokenizer.ChatMessage { role: role.clone(), content: flat_content })
-        qwen4_messages.push(tokenizer.Qwen4Message {
-            role,
-            parts,
-            reasoning,
-            tool_calls,
-            tool_call_id,
-        })
+        match target {
+            .Both => {
+                messages.push(tokenizer.ChatMessage { role: role.clone(), content: flat_content })
+                qwen4_messages.push(tokenizer.Qwen4Message {
+                    role,
+                    parts,
+                    reasoning,
+                    tool_calls,
+                    tool_call_id,
+                })
+            }
+            .FlatOnly => {
+                messages.push(tokenizer.ChatMessage { role, content: flat_content })
+            }
+            .Qwen4Only => {
+                qwen4_messages.push(tokenizer.Qwen4Message {
+                    role,
+                    parts,
+                    reasoning,
+                    tool_calls,
+                    tool_call_id,
+                })
+            }
+        }
     }
-    if messages.is_empty() {
+    if messages.is_empty() && qwen4_messages.is_empty() {
         fail Error.BadRequest { msg: "'messages' must be a non-empty array" }
     }
     ParsedChatMessages { messages, qwen4_messages, image_urls, has_tool_history }
+}
+
+pub fn parse_chat_messages(msgs_cur: std.json.Cursor) -> ParsedChatMessages fails { std.json.Bad, Error } {
+    parse_chat_messages_for(msgs_cur, .Both)?
 }
 
 // ---- Qwen4 XML tool-call body parsing & schema-aware JSON encoding --------

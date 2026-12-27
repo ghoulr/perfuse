@@ -24,11 +24,12 @@ pub fn ChatProtocol.supports_tools(p: ChatProtocol) -> bool {
     }
 }
 
-pub fn ChatProtocol.encode_chat(
+priv fn encode_chat_with_tools_json(
     p: ChatProtocol,
     tok: tokenizer.Tokenizer,
     token_cache: tokenizer.TokenCache,
     chat_req: ChatRequest,
+    tools_json: [str],
 ) -> tokenizer.EncodedChat fails { Error } {
     match p.kind {
         .Qwen3ChatML => {
@@ -41,19 +42,12 @@ pub fn ChatProtocol.encode_chat(
             )
         }
         .Qwen4XmlTools => {
-            let active_tools = !chat_req.tools.is_empty() && chat_req.tool_choice.enables_tools()
-            let tools_json: Vec<str> = []
-            if active_tools {
-                for t in chat_req.tools {
-                    tools_json.push(t.schema_json.clone())
-                }
-            }
             try {
                 tokenizer.encode_chat_qwen4_cached_with_hints(
                     token_cache,
                     tok,
                     chat_req.qwen4_messages.view_of(),
-                    tools_json.view_of(),
+                    tools_json,
                     tokenizer.Qwen4EncodeOptions {
                         effort: chat_req.reasoning_effort,
                         preserve_thinking: chat_req.preserve_thinking,
@@ -65,6 +59,47 @@ pub fn ChatProtocol.encode_chat(
             }
         }
     }
+}
+
+priv fn has_active_tools(p: ChatProtocol, chat_req: ChatRequest) -> bool {
+    p.supports_tools() && !chat_req.tools.is_empty() && chat_req.tool_choice.enables_tools()
+}
+
+pub fn ChatProtocol.encode_chat(
+    p: ChatProtocol,
+    tok: tokenizer.Tokenizer,
+    token_cache: tokenizer.TokenCache,
+    chat_req: ChatRequest,
+) -> tokenizer.EncodedChat fails { Error } {
+    let tools_json: Vec<str> = []
+    if has_active_tools(p, chat_req) {
+        tools_json = Vec.with_capacity(chat_req.tools.len())
+        for t in chat_req.tools {
+            tools_json.push(t.schema_json.clone())
+        }
+    }
+    encode_chat_with_tools_json(p, tok, token_cache, chat_req, tools_json.view_of())?
+}
+
+/// Encodes `chat_req` while moving display `schema_json` out into a transient buffer and
+/// clearing retained `parameters_json` so in-flight requests do not retain prompt/schema strings.
+priv fn encode_chat_releasing_tools(
+    p: ChatProtocol,
+    tok: tokenizer.Tokenizer,
+    token_cache: tokenizer.TokenCache,
+    mut chat_req: ChatRequest,
+) -> tokenizer.EncodedChat fails { Error } {
+    let active_tools = has_active_tools(p, chat_req)
+    let tools_json: Vec<str> = if active_tools { Vec.with_capacity(chat_req.tools.len()) } else { [] }
+    for t in mut chat_req.tools {
+        t.parameters_json = .None
+        if active_tools {
+            tools_json.push(std.mem.replace(mut t.schema_json, ""))
+        } else {
+            t.schema_json = ""
+        }
+    }
+    encode_chat_with_tools_json(p, tok, token_cache, chat_req, tools_json.view_of())?
 }
 
 /// Incremental assistant output delta emitted by protocol-specific stream parsers.

@@ -931,6 +931,8 @@ priv fn submit_generation(
     let cancel_slot = Option<std.sync.Shared<std.sync.Atomic<bool>>>.Some(move cancel_a)
     let rx_slot = Option<std.sync.Channel<engine.TokenEvent>>.Some(move ev_ch)
     let parser_slot = move stream_parser
+    let stop_slot = move stop
+    let tools_slot = move tools
     let (job_slot, sse_job) = if defer_non_stream {
         (Option<http.OffloadJob<http.Outcome>>.Some(move job), Option<http.OffloadJob<http.Outcome>>.None)
     } else {
@@ -965,6 +967,8 @@ priv fn submit_generation(
             std.sync.Shared.release_atomic(move c_owned)
             return false
         }
+        let stored_stop = std.mem.replace(mut stop_slot, [])
+        let stored_tools = std.mem.replace(mut tools_slot, [])
         let fs = FlightState {
             id: fid,
             req_id,
@@ -975,13 +979,13 @@ priv fn submit_generation(
             prompt_tokens,
             completion_tokens: 0u64,
             sent_role: false,
-            stop: stop.clone(),
+            stop: move stored_stop,
             max_stop_len,
             decoder: tokenizer.StreamDecoder.new(true),
             hold_buf: "",
             full_text: "",
             full_reasoning: "",
-            tools: tools.clone(),
+            tools: move stored_tools,
             tool_calls: [],
             stream_parser: move bound_parser,
             deferred_job: move stored_job,
@@ -1043,7 +1047,11 @@ priv fn prepare_chat_request(
     token_cache: tokenizer.TokenCache,
     vocab_cache: std.sync.Shared<std.sync.Mutex<VocabCache>>,
 ) -> PreparedGeneration needs { std.sys.Fs } fails { Error } {
-    let chat_req = parse_chat_request(body, cfg.defaults)?
+    let msg_target = match cfg.protocol.kind {
+        .Qwen3ChatML => MessageTarget.FlatOnly
+        .Qwen4XmlTools => MessageTarget.Qwen4Only
+    }
+    let chat_req = parse_chat_request_for(body, cfg.defaults, msg_target)?
     if chat_req.model != cfg.model_id {
         fail Error.NotFound {
             msg: "model '${chat_req.model}' not found; loaded model is '${cfg.model_id}'",
@@ -1054,7 +1062,7 @@ priv fn prepare_chat_request(
             msg: "tool calls are only supported on Qwen4 models",
         }
     }
-    let active_tools = cfg.protocol.supports_tools() && !chat_req.tools.is_empty() && chat_req.tool_choice.enables_tools()
+    let active_tools = has_active_tools(cfg.protocol, chat_req)
     let stream_parser = cfg.protocol.prepare_stream_parser(tok, chat_req.enable_thinking, active_tools, chat_req.stop.view_of())?
     let matcher: Option<grammar.Matcher> = if !(chat_req.constraint is .None) {
         let vocab = std.sync.Shared.with_mutex(vocab_cache, { mut vc =>
@@ -1071,7 +1079,7 @@ priv fn prepare_chat_request(
         .None
     }
     let encoded: tokenizer.EncodedChat = try {
-        cfg.protocol.encode_chat(tok, token_cache, chat_req)?
+        encode_chat_releasing_tools(cfg.protocol, tok, token_cache, mut chat_req)?
     } catch {
         err => {
             close_opt_matcher(move matcher)

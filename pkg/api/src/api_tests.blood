@@ -1745,3 +1745,174 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
         assert leaked == 0u64
     }
 }
+
+priv fn chat_bad_request_msg(raw: [u8]) -> str {
+    match (try parse_chat_request(raw)) {
+        .Err(.BadRequest { msg }) => msg
+        _ => { assert false; "unexpected outcome" }
+    }
+}
+
+test "single-pass request parsing preserves duplicate-key priority, trailing garbage, raw numbers, nulls, defaults, and error order" {
+    let defaults = GenerationDefaults.standard()
+    defaults.set_flag("--temperature", "0.6")?
+    defaults.set_flag("--max-tokens", "333")?
+
+    // First duplicate key wins (including escaped key, null-first overriding later value, and message/part duplicates).
+    let dup_chat: [u8] = r#"{
+        "mod\u0065l": "first-model",
+        "model": "",
+        "messages": [
+            {
+                "role": "user",
+                "role": "invalid",
+                "content": [
+                    {"image_url": {"url": "img1.jpg"}, "type": "image_url", "type": "video_url"},
+                    {"text": "hi", "type": "text", "text": "ignored"}
+                ],
+                "content": 123,
+                "reasoning_content": null,
+                "reasoning_content": "later",
+                "reasoning": "fallback"
+            }
+        ],
+        "temperature": null,
+        "temperature": 99.0,
+        "max_completion_tokens": 16,
+        "max_completion_tokens": 999999999999,
+        "max_tokens": "bad-ignored-by-precedence",
+        "stream": false,
+        "stream": "bad-ignored",
+        "stop": "END",
+        "stop": ["1","2","3","4","5"],
+        "functions": null,
+        "functions": [],
+        "enable_thinking": false,
+        "enable_thinking": true
+    }"#
+    let req = parse_chat_request(dup_chat, defaults)?
+    assert req.model == "first-model"
+    assert req.messages.len() == 1u64 && req.messages[0].role == "user"
+    assert req.messages[0].content == "<|vision_start|><|image_pad|><|vision_end|>hi"
+    assert req.qwen4_messages.len() == 1u64 && req.qwen4_messages[0].reasoning.is_empty()
+    assert req.image_urls == ["img1.jpg"]
+    assert req.sampling.temperature == 0.6f32
+    assert req.max_tokens == 16u32
+    assert !req.stream
+    assert req.stop == ["END"]
+    assert !req.enable_thinking
+
+    // Duplicate key first-wins and raw number text on completions.
+    let dup_cmpl: [u8] = r#"{"model":"m1","model":"m2","prompt":"p1","prompt":"","temperature":0e-400,"max_tokens":null,"max_tokens":9}"#
+    let cr = parse_completion_request(dup_cmpl, defaults)?
+    assert cr.model == "m1" && cr.prompt == "p1" && cr.sampling.temperature == 0.0f32 && cr.max_tokens == 333u32
+
+    // Raw number underflow rejected on chat too; trailing garbage rejected on object and non-object; malformed unknown field rejected.
+    let bad_underflow: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":1e-400}"#
+    assert (try parse_chat_request(bad_underflow)).is_err()
+    assert chat_bad_request_msg(b"[] xyz") == "trailing garbage after JSON object"
+    let bad_unknown_field: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"extra":[1,]}"#
+    assert (try parse_chat_request(bad_unknown_field)).is_err()
+
+    // Error order: model before messages -> deprecated functions -> sampling before stop -> stop before thinking.
+    assert chat_bad_request_msg(r#"{"model":"","messages":[]}"#) == "'model' must not be empty"
+    assert chat_bad_request_msg(r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stop":123,"temperature":-5,"functions":[]}"#).contains("deprecated 'functions'")
+    assert chat_bad_request_msg(r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"enable_thinking":"bad","stop":123,"temperature":-5}"#).contains("'temperature'")
+    assert chat_bad_request_msg(r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"enable_thinking":"bad","stop":123}"#).contains("'stop'")
+
+    // Public standalone option parsers keep lazy error priority before malformed trailing fields.
+    let bad_think_tail: [u8] = r#"{"enable_thinking":"bad","extra":}"#
+    let think_err = try {
+        let _ = parse_thinking_controls(std.json.Cursor.new(bad_think_tail))?
+        assert false
+        "unexpected ok"
+    } catch {
+        Error.BadRequest { msg } => msg
+        std.json.Bad { .. } => { assert false; "unexpected json bad" }
+        _ => { assert false; "unexpected err" }
+    }
+    assert think_err == "'enable_thinking' must be a boolean"
+    let bad_struct_tail: [u8] = r#"{"functions":[],"extra":}"#
+    let struct_err = try {
+        let _ = parse_structured_options(std.json.Cursor.new(bad_struct_tail), [])?
+        assert false
+        "unexpected ok"
+    } catch {
+        Error.BadRequest { msg } => msg
+        std.json.Bad { .. } => { assert false; "unexpected json bad" }
+        _ => { assert false; "unexpected err" }
+    }
+    assert struct_err.contains("deprecated 'functions'")
+}
+
+test "protocol-selected message parsing avoids dual construction and strips tool display strings after compilation" {
+    let tok = make_qwen4_api_test_tokenizer()?
+    let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+    let cache = tokenizer.TokenCache.new(32u64, 32768u64)
+    defer cache.release()
+
+    // Multi-turn + image request: FlatOnly skips qwen4_messages, Qwen4Only skips messages, public keeps both.
+    let raw_img: [u8] = r#"{"model":"m","messages":[{"role":"system","content":"sys"},{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"pic.jpg"}}]}]}"#
+    let both = parse_chat_request(raw_img)?
+    let flat = parse_chat_request_for(raw_img, GenerationDefaults {}, .FlatOnly)?
+    let q4 = parse_chat_request_for(raw_img, GenerationDefaults {}, .Qwen4Only)?
+    assert both.messages.len() == 2u64 && both.qwen4_messages.len() == 2u64
+    assert flat.messages.len() == 2u64 && flat.qwen4_messages.is_empty()
+    assert q4.messages.is_empty() && q4.qwen4_messages.len() == 2u64
+    assert flat.image_urls == ["pic.jpg"] && q4.image_urls == ["pic.jpg"]
+
+    let p_q3 = ChatProtocol.from_kind(.Qwen3ChatML, true)
+    let p_q4 = ChatProtocol.from_kind(.Qwen4XmlTools, true)
+    assert p_q3.encode_chat(tok, cache, flat)?.token_ids == p_q3.encode_chat(tok, cache, both)?.token_ids
+    assert p_q4.encode_chat(tok, cache, q4)?.token_ids == p_q4.encode_chat(tok, cache, both)?.token_ids
+
+    // prepare_chat_request strips tool schema_json and parameters_json while preserving runtime parameter decoding.
+    let tool_body: [u8] = r#"{"model":"qwen4","messages":[{"role":"user","content":"weather?"}],"tools":[{"type":"function","function":{"name":"get_weather","description":"Long tool description that must not stay resident on flights","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"},"flag":{"type":["boolean","null"]}},"required":["city"]}}}],"tool_choice":"required"}"#
+    let vocab_cache = vocab_cache_new(320u32, [301u32])
+    defer vocab_cache_drop(move vocab_cache)
+    let cfg = LlmPreprocConfig {
+        protocol: ChatProtocol.from_kind(.Qwen4XmlTools, false),
+        image_input: .None,
+        image_dir: "",
+        model_id: "qwen4",
+        max_seq_len: 4096u32,
+        defaults: GenerationDefaults {},
+    }
+    let expected_tool_enc = p_q4.encode_chat(tok, cache, parse_chat_request(tool_body)?)?
+    provide { std.sys.Host } {
+        let prep = prepare_chat_request(tool_body, cfg, tok, cache, vocab_cache)?
+        let PreparedGeneration { prompt_ids, prefix_hints, tools, stream_parser, matcher, .. } = move prep
+        defer close_opt_matcher(move matcher)
+        assert prompt_ids == expected_tool_enc.token_ids
+        assert prefix_hints == expected_tool_enc.prefix_hints
+        assert tools.len() == 1u64
+        assert tools[0].name == "get_weather"
+        assert tools[0].schema_json.is_empty()
+        assert tools[0].parameters_json.is_none()
+
+        // Stream parser still decodes typed arguments (string, integer, nullable bool) with stripped tools.
+        let .Some(sp) = move stream_parser else { assert false; return }
+        sp.set_req_seq(3u64)
+        let seq: Vec<u32> = [ctrl.tool_call_open]
+        tok.encode_segment("\n<function=get_weather>\n<parameter=city>\n123\n</parameter>\n<parameter=days>\n5\n</parameter>\n<parameter=flag>\nnull\n</parameter>\n</function>\n", false, mut seq)
+        seq.push(ctrl.tool_call_close)
+        let args = ""
+        for id in seq {
+            let d = sp.push_token(tok, id, tools.view_of())
+            for td in move d.tool_calls { args.push(td.arguments) }
+        }
+        let _ = sp.finish(tools.view_of())
+        assert args == r#"{"city":"123","days":5,"flag":null}"#
+    }
+
+    // #14: encode_chat_response_json keeps empty content as "" (never null) and omits reasoning/tool_calls.
+    let empty_resp = encode_chat_response_json("id-1", 10u64, "m", "", .Stop, 4u64, 0u64, 2u64)
+    let eb: [u8] = empty_resp
+    let ec = std.json.Cursor.new(eb)
+    let em = ec.field("choices")?.index(0u64)?.field("message")?
+    assert em.field("content")?.kind()? is .Str
+    assert em.field("content")?.as_str()? == ""
+    assert em.get_field("reasoning_content")?.is_none()
+    assert em.get_field("tool_calls")?.is_none()
+    assert ec.field("usage")?.field("prompt_tokens_details")?.field("cached_tokens")?.as_u64()? == 2u64
+}
