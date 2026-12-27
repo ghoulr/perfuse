@@ -1721,6 +1721,17 @@ void test_end_to_end_speculative() {
             si, 1, &sid, 1, &greedy, 1, &vslice, 1, &ticket), "3f vision prefill");
         require_api(perfuse_cuda_collect_step(model.handle, ticket, &tok0, 1), "3f vision collect");
 
+        // Verify ordinary vision prefill committed_len is tracked and enforced by checkpoint_save.
+        require_api(perfuse_cuda_state_pool_configure(model.handle, 0, 2, 0), "3f state_pool_configure");
+        {
+            uint64_t vck = 0;
+            require(perfuse_cuda_checkpoint_save(model.handle, sid, static_cast<uint32_t>(P - 1), nullptr, 0, &vck) != 0,
+                    "3f vision prefill must reject wrong committed_len");
+            require_api(perfuse_cuda_checkpoint_save(model.handle, sid, static_cast<uint32_t>(P), nullptr, 0, &vck),
+                        "3f vision prefill must accept exact committed_len");
+            perfuse_cuda_checkpoint_free(model.handle, vck);
+        }
+
         std::vector<uint32_t> vgot = {tok0};
         uint32_t kv_p = static_cast<uint32_t>(P);
         // Regression (Fix #8): legacy single-position submit_mtp_round must reject vision sequences cleanly.
@@ -1749,6 +1760,12 @@ void test_end_to_end_speculative() {
                 model.handle, rslot, out.data(), out.size(), &cnt, 1, &sfx, 1), "3f post-vision spec collect");
             for (uint32_t k = 0; k < cnt && static_cast<int>(vgot.size()) < 16; ++k) vgot.push_back(out[k]);
             kv_p += cnt;
+        }
+        {
+            uint64_t vck = 0;
+            require_api(perfuse_cuda_checkpoint_save(model.handle, sid, kv_p, nullptr, 0, &vck),
+                        "3f post-vision speculative collect must update committed_len");
+            perfuse_cuda_checkpoint_free(model.handle, vck);
         }
         perfuse_cuda_release_seq(model.handle, sid);
         perfuse_cuda_release_image(model.handle, img_id);

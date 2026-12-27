@@ -34,6 +34,7 @@ Build & run:
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <new>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -41,6 +42,20 @@ Build & run:
 #include <vector>
 
 namespace {
+
+thread_local int g_fail_new_after = -1;
+thread_local int g_new_count = 0;
+thread_local bool g_new_fail_triggered = false;
+
+struct ScopedNewFail {
+    explicit ScopedNewFail(int after_n) {
+        g_new_count = 0;
+        g_new_fail_triggered = false;
+        g_fail_new_after = after_n;
+    }
+    ~ScopedNewFail() { g_fail_new_after = -1; }
+    bool triggered() const { return g_new_fail_triggered; }
+};
 
 void require(bool cond, const std::string& msg) {
     if (!cond) throw std::runtime_error("FAILED: " + msg);
@@ -1675,7 +1690,367 @@ void test_working_pool_smooth_growth_and_idle_trim() {
                 static_cast<double>(freed_2_to_1) / (1024.0 * 1024.0));
 }
 
+// ============================================================================
+// Test 5: Submit & Checkpoint Failure Rollback (Fault Injection) + R6/Preempt
+// ============================================================================
+
+void test_submit_and_checkpoint_failure_rollback() {
+    SyntheticSpec sp{};
+    sp.vocab_size = 256;
+    sp.hidden_size = 128;
+    sp.num_layers = 2;
+    sp.full_mask = 0x2ULL;
+    sp.hc_count = 4;
+    sp.hc_lowrank = 32;
+    sp.num_heads = 4;
+    sp.num_kv_heads = 2;
+    sp.head_dim = 64;
+    sp.rotary_dim = 32;
+    sp.linear_nk = 2;
+    sp.linear_nv = 2;
+    sp.num_experts = 4;
+    sp.topk = 2;
+    sp.moe_inter = 128;
+    sp.shared_inter = 128;
+    sp.max_seq_len = 64;
+    sp.ple_layer_idx = -1;
+    sp.num_kv_blocks = 32;
+    sp.block_size = 16;
+    sp.with_indexer = false;
+    sp.with_mtp = true;
+    sp.seed = 919191u;
+
+    const PerfuseCudaSamplingParams greedy = greedy_sampling();
+    uint32_t tok = 7, pos = 0, qs[2] = {0, 1}, ctx = 1, sidx = 0;
+
+    // 1. Ordinary submit_step fault injection: allocation failure must never leave a ticketless pending slot.
+    {
+        SyntheticQwen4 model;
+        model.build(sp);
+        int32_t smap = 0, bt = 0;
+        uint64_t warm_sid = 100;
+        uint32_t slot = 0, out_tok = 0;
+        require_api(perfuse_cuda_submit_step(model.handle, &tok, 1, nullptr, 0, &pos, 1, &smap, 1,
+            qs, 2, &ctx, 1, &warm_sid, 1, &bt, 1, 1, &sidx, 1, &warm_sid, 1, &greedy, 1, nullptr, 0, &slot),
+            "rollback warmup submit");
+        require_api(perfuse_cuda_collect_step(model.handle, slot, &out_tok, 1), "rollback warmup collect");
+
+        bool reached_success = false;
+        for (int k = 0; k < 32; ++k) {
+            const uint64_t sid = 200 + static_cast<uint64_t>(k);
+            int32_t smap_k = 16, bt_k = 1;
+            uint32_t slot_k = 99;
+            int32_t rc = 0;
+            bool fail_triggered = false;
+            {
+                ScopedNewFail fail(k);
+                rc = perfuse_cuda_submit_step(model.handle, &tok, 1, nullptr, 0, &pos, 1, &smap_k, 1,
+                    qs, 2, &ctx, 1, &sid, 1, &bt_k, 1, 1, &sidx, 1, &sid, 1, &greedy, 1, nullptr, 0, &slot_k);
+                fail_triggered = fail.triggered();
+            }
+            if (rc == 0) {
+                require_api(perfuse_cuda_collect_step(model.handle, slot_k, &out_tok, 1), "collect step ok");
+                perfuse_cuda_release_seq(model.handle, sid);
+                if (!fail_triggered) {
+                    reached_success = true;
+                    break;
+                }
+                continue;
+            }
+            const uint64_t sid_rec = 500 + static_cast<uint64_t>(k);
+            uint32_t slot_rec = 99;
+            require_api(perfuse_cuda_submit_step(model.handle, &tok, 1, nullptr, 0, &pos, 1, &smap_k, 1,
+                qs, 2, &ctx, 1, &sid_rec, 1, &bt_k, 1, 1, &sidx, 1, &sid_rec, 1, &greedy, 1, nullptr, 0, &slot_rec),
+                "submit_step must remain unblocked after bad_alloc at k=" + std::to_string(k));
+            require_api(perfuse_cuda_collect_step(model.handle, slot_rec, &out_tok, 1), "collect recovery step");
+            perfuse_cuda_release_seq(model.handle, sid_rec);
+            perfuse_cuda_release_seq(model.handle, sid);
+        }
+        require(reached_success, "submit_step fault injection sweep must reach clean success");
+        perfuse_cuda_release_seq(model.handle, warm_sid);
+    }
+
+    // 1b. Recurrent pool 2->4 growth fault injection: failed growth must never leave OOB free slots.
+    {
+        bool reached_success = false;
+        for (int k = 0; k < 24; ++k) {
+            SyntheticQwen4 model;
+            model.build(sp);
+            for (int i = 0; i < 2; ++i) {
+                const uint64_t sid = static_cast<uint64_t>(i + 1);
+                int32_t smap_i = i * 16, bt_i = i;
+                uint32_t slot = 0, out_tok = 0;
+                require_api(perfuse_cuda_submit_step(model.handle, &tok, 1, nullptr, 0, &pos, 1, &smap_i, 1,
+                    qs, 2, &ctx, 1, &sid, 1, &bt_i, 1, 1, &sidx, 1, &sid, 1, &greedy, 1, nullptr, 0, &slot),
+                    "pool-grow setup prefill");
+                require_api(perfuse_cuda_collect_step(model.handle, slot, &out_tok, 1), "pool-grow setup collect");
+            }
+            const uint64_t sid3 = 3;
+            int32_t smap3 = 2 * 16, bt3 = 2;
+            uint32_t slot3 = 99, out3 = 0;
+            int32_t rc = 0;
+            bool fail_triggered = false;
+            {
+                ScopedNewFail fail(k);
+                rc = perfuse_cuda_submit_step(model.handle, &tok, 1, nullptr, 0, &pos, 1, &smap3, 1,
+                    qs, 2, &ctx, 1, &sid3, 1, &bt3, 1, 1, &sidx, 1, &sid3, 1, &greedy, 1, nullptr, 0, &slot3);
+                fail_triggered = fail.triggered();
+            }
+            if (rc == 0) {
+                require_api(perfuse_cuda_collect_step(model.handle, slot3, &out3, 1), "pool-grow ok collect");
+                if (!fail_triggered) {
+                    reached_success = true;
+                    break;
+                }
+                continue;
+            }
+            // Retry 3rd sequence after failed 2->4 growth: pool capacity must stay consistent with active slots.
+            require_api(perfuse_cuda_submit_step(model.handle, &tok, 1, nullptr, 0, &pos, 1, &smap3, 1,
+                qs, 2, &ctx, 1, &sid3, 1, &bt3, 1, 1, &sidx, 1, &sid3, 1, &greedy, 1, nullptr, 0, &slot3),
+                "retry 3rd seq after 2->4 pool growth failure at k=" + std::to_string(k));
+            require_api(perfuse_cuda_collect_step(model.handle, slot3, &out3, 1), "pool-grow retry collect");
+            PerfuseCudaWorkingPoolInfo winfo{};
+            require_api(perfuse_cuda_working_pool_info(model.handle, &winfo), "working_pool_info after retry");
+            require(winfo.active_slots == 3u && winfo.pool_capacity >= 3u,
+                    "pool capacity must cover all active slots after retry");
+        }
+        require(reached_success, "2->4 pool growth fault injection sweep must reach clean success");
+    }
+
+    // 2. checkpoint_save fault injection: allocation failure must not leak GPU slot or budget.
+    {
+        SyntheticQwen4 model;
+        model.build(sp);
+        require_api(perfuse_cuda_state_pool_configure(model.handle, 0, 1, 1), "state_pool_configure(1,1)");
+        int32_t smap = 0, bt = 0;
+        uint64_t sid = 1;
+        uint32_t slot = 0, out_tok = 0;
+        require_api(perfuse_cuda_submit_step(model.handle, &tok, 1, nullptr, 0, &pos, 1, &smap, 1,
+            qs, 2, &ctx, 1, &sid, 1, &bt, 1, 1, &sidx, 1, &sid, 1, &greedy, 1, nullptr, 0, &slot),
+            "ckpt prefill");
+        require_api(perfuse_cuda_collect_step(model.handle, slot, &out_tok, 1), "ckpt collect");
+
+        // Ordinary committed length enforcement.
+        uint64_t bad_ckpt = 0;
+        require(perfuse_cuda_checkpoint_save(model.handle, sid, 2, nullptr, 0, &bad_ckpt) != 0,
+                "checkpoint_save must reject mismatched ordinary committed_len");
+
+        bool reached_success = false;
+        for (int k = 0; k < 24; ++k) {
+            uint64_t ckpt_id = 0;
+            int32_t rc = 0;
+            bool fail_triggered = false;
+            {
+                ScopedNewFail fail(k);
+                rc = perfuse_cuda_checkpoint_save(model.handle, sid, 1, nullptr, 0, &ckpt_id);
+                fail_triggered = fail.triggered();
+            }
+            if (rc == 0) {
+                require(perfuse_cuda_checkpoint_sync(model.handle, ckpt_id) == PERFUSE_CUDA_CKPT_READY_GPU,
+                        "saved ckpt ready on GPU");
+                perfuse_cuda_checkpoint_free(model.handle, ckpt_id);
+                if (!fail_triggered) {
+                    reached_success = true;
+                    break;
+                }
+                continue;
+            }
+            PerfuseCudaStatePoolInfo info{};
+            require_api(perfuse_cuda_state_pool_info(model.handle, &info), "state_pool_info after bad_alloc");
+            require(info.gpu_checkpoints_used == 0u,
+                    "checkpoint_save failure must not leak gpu_checkpoints_used at k=" + std::to_string(k));
+            uint64_t retry_id = 0;
+            require_api(perfuse_cuda_checkpoint_save(model.handle, sid, 1, nullptr, 0, &retry_id),
+                        "checkpoint_save retry must succeed after rollback");
+            require(perfuse_cuda_checkpoint_sync(model.handle, retry_id) == PERFUSE_CUDA_CKPT_READY_GPU,
+                    "retry ckpt ready on GPU");
+            perfuse_cuda_checkpoint_free(model.handle, retry_id);
+        }
+        require(reached_success, "checkpoint_save fault injection sweep must reach clean success");
+        perfuse_cuda_release_seq(model.handle, sid);
+    }
+
+    // 3. Speculative submit fault injection (B=1 AUTO and B=2 batch): must never leave ticketless pending.
+    for (int batch_sz : {1, 2}) {
+        bool reached_success = false;
+        for (int k = 0; k < 48; ++k) {
+            SyntheticQwen4 model;
+            model.build(sp);
+            std::vector<uint32_t> anchors(static_cast<size_t>(batch_sz), 0);
+            std::vector<int32_t> bts(static_cast<size_t>(batch_sz), 0);
+            std::vector<PerfuseCudaSpecSeq> specs(static_cast<size_t>(batch_sz));
+            for (int b = 0; b < batch_sz; ++b) {
+                const uint64_t sid = static_cast<uint64_t>(b + 1);
+                int32_t smap_b = b * 16;
+                bts[b] = b;
+                uint32_t slot = 0;
+                require_api(perfuse_cuda_submit_step(model.handle, &tok, 1, nullptr, 0, &pos, 1, &smap_b, 1,
+                    qs, 2, &ctx, 1, &sid, 1, &bts[b], 1, 1, &sidx, 1, &sid, 1, &greedy, 1, nullptr, 0, &slot),
+                    "spec fi prefill");
+                require_api(perfuse_cuda_collect_step(model.handle, slot, &anchors[b], 1), "spec fi collect");
+                specs[b] = {sid, anchors[b], 1u, 1u, 2u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
+                            static_cast<uint32_t>(b), 1u, 0u, greedy};
+            }
+            uint32_t rslot = 99;
+            int32_t rc = 0;
+            bool fail_triggered = false;
+            {
+                ScopedNewFail fail(k);
+                rc = perfuse_cuda_submit_speculative_round(
+                    model.handle, specs.data(), specs.size(), bts.data(), bts.size(), nullptr, 0, &rslot);
+                fail_triggered = fail.triggered();
+            }
+            if (rc == 0) {
+                std::vector<uint32_t> rtoks(static_cast<size_t>(batch_sz) * 3u, 0);
+                std::vector<uint32_t> rcnts(static_cast<size_t>(batch_sz), 0);
+                require_api(perfuse_cuda_collect_speculative_round(
+                    model.handle, rslot, rtoks.data(), rtoks.size(), rcnts.data(), rcnts.size(), nullptr, 0),
+                    "spec fi collect round");
+                if (!fail_triggered) {
+                    reached_success = true;
+                    break;
+                }
+                continue;
+            }
+            // Verify engine is NOT wedged by submitting a fresh normal step.
+            const uint64_t sid_rec = 99;
+            int32_t smap_rec = 3 * 16, bt_rec = 3;
+            uint32_t slot_rec = 99, out_rec = 0;
+            require_api(perfuse_cuda_submit_step(model.handle, &tok, 1, nullptr, 0, &pos, 1, &smap_rec, 1,
+                qs, 2, &ctx, 1, &sid_rec, 1, &bt_rec, 1, 1, &sidx, 1, &sid_rec, 1, &greedy, 1, nullptr, 0, &slot_rec),
+                "speculative submit failure must not wedge engine at B=" + std::to_string(batch_sz) +
+                " k=" + std::to_string(k));
+            require_api(perfuse_cuda_collect_step(model.handle, slot_rec, &out_rec, 1), "collect post-spec-fi step");
+        }
+        require(reached_success, "speculative submit fault injection must reach clean success for B=" +
+                std::to_string(batch_sz));
+    }
+
+    // 4. R6 committed_len updates on collect + preempt/release protection while speculative round is in flight.
+    {
+        SyntheticQwen4 model;
+        model.build(sp);
+        require_api(perfuse_cuda_state_pool_configure(model.handle, 0, 4, 0), "r6 state_pool_configure");
+
+        auto prefill_one = [&](uint64_t sid, int32_t blk) -> uint32_t {
+            int32_t smap = blk * 16;
+            uint32_t slot = 0, out_tok = 0;
+            require_api(perfuse_cuda_submit_step(model.handle, &tok, 1, nullptr, 0, &pos, 1, &smap, 1,
+                qs, 2, &ctx, 1, &sid, 1, &blk, 1, 1, &sidx, 1, &sid, 1, &greedy, 1, nullptr, 0, &slot),
+                "r6 prefill");
+            require_api(perfuse_cuda_collect_step(model.handle, slot, &out_tok, 1), "r6 collect");
+            return out_tok;
+        };
+
+        // 4a. Legacy submit_mtp_round + collect_mtp_round_info updates committed_len directly.
+        {
+            uint32_t a0 = prefill_one(10, 0);
+            int32_t bt0 = 0;
+            uint32_t rslot = 0, rtoks[4] = {}, rcnt = 0;
+            require_api(perfuse_cuda_submit_mtp_round(model.handle, 10, a0, 1u, &bt0, 1, 2u, &rslot), "r6 legacy submit");
+            require_api(perfuse_cuda_collect_mtp_round_info(model.handle, rslot, rtoks, 3, &rcnt, nullptr), "r6 legacy collect");
+            uint64_t ck = 0;
+            require(perfuse_cuda_checkpoint_save(model.handle, 10, 1u, nullptr, 0, &ck) != 0,
+                    "r6 legacy old length must be rejected");
+            require_api(perfuse_cuda_checkpoint_save(model.handle, 10, 1u + rcnt, nullptr, 0, &ck),
+                        "r6 legacy new committed_len must be accepted");
+            perfuse_cuda_checkpoint_free(model.handle, ck);
+            perfuse_cuda_release_seq(model.handle, 10);
+        }
+
+        // 4b. B=2 speculative round with in-flight preempt_seq on seq 20 and survival of seq 21.
+        for (bool use_preempt : {true, false}) {
+            const uint64_t sid_drop = use_preempt ? 20 : 30;
+            const uint64_t sid_keep = use_preempt ? 21 : 31;
+            uint32_t a_drop = prefill_one(sid_drop, 1);
+            uint32_t a_keep = prefill_one(sid_keep, 2);
+            int32_t bts[2] = {1, 2};
+            PerfuseCudaSpecSeq specs[2] = {
+                {sid_drop, a_drop, 1u, 1u, 2u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0u, 1u, 0u, greedy},
+                {sid_keep, a_keep, 1u, 1u, 2u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 1u, 1u, 0u, greedy},
+            };
+            uint32_t rslot = 0, rtoks[6] = {}, rcnts[2] = {};
+            require_api(perfuse_cuda_submit_speculative_round(model.handle, specs, 2, bts, 2, nullptr, 0, &rslot),
+                        "r6 b2 submit");
+            if (use_preempt) {
+                perfuse_cuda_preempt_seq(model.handle, sid_drop);
+            } else {
+                perfuse_cuda_release_seq(model.handle, sid_drop);
+            }
+            require_api(perfuse_cuda_collect_speculative_round(model.handle, rslot, rtoks, 6, rcnts, 2, nullptr, 0),
+                        "r6 b2 collect");
+            uint64_t ck = 0;
+            require(perfuse_cuda_checkpoint_save(model.handle, sid_drop, 1u + rcnts[0], nullptr, 0, &ck) != 0,
+                    "preempted/released seq must not have committed_len revived on collect");
+            require_api(perfuse_cuda_checkpoint_save(model.handle, sid_keep, 1u + rcnts[1], nullptr, 0, &ck),
+                        "surviving seq committed_len must be updated on collect");
+            perfuse_cuda_checkpoint_free(model.handle, ck);
+            perfuse_cuda_release_seq(model.handle, sid_keep);
+        }
+        // 4c. Failed mid-step submission on an existing sequence must invalidate committed_len for checkpoint_save.
+        {
+            uint32_t a_fail = prefill_one(40, 3);
+            uint64_t ck = 0;
+            require_api(perfuse_cuda_checkpoint_save(model.handle, 40, 1u, nullptr, 0, &ck),
+                        "baseline checkpoint_save before failed decode step");
+            perfuse_cuda_checkpoint_free(model.handle, ck);
+
+            // Trigger an allocation failure during decode step after GPU state mutation starts (e.g. auto_prime_after_step).
+            uint32_t pos2 = 1u, ctx2 = 2u;
+            int32_t smap2 = 3 * 16 + 1, bt2 = 3;
+            bool observed_invalidated = false;
+            for (int k = 0; k < 24; ++k) {
+                uint64_t sid = 40;
+                uint32_t slot = 99;
+                int32_t rc = 0;
+                bool fail_triggered = false;
+                {
+                    ScopedNewFail fail(k);
+                    rc = perfuse_cuda_submit_step(model.handle, &a_fail, 1, nullptr, 0, &pos2, 1, &smap2, 1,
+                        qs, 2, &ctx2, 1, &sid, 1, &bt2, 1, 1, &sidx, 1, &sid, 1, &greedy, 1, nullptr, 0, &slot);
+                    fail_triggered = fail.triggered();
+                }
+                if (rc != 0) {
+                    require(perfuse_cuda_checkpoint_save(model.handle, 40, 1u, nullptr, 0, &ck) != 0,
+                            "failed decode step must invalidate old committed_len");
+                    observed_invalidated = true;
+                    break;
+                }
+                uint32_t out_t = 0;
+                require_api(perfuse_cuda_collect_step(model.handle, slot, &out_t, 1), "collect step 4c");
+                if (!fail_triggered) break;
+                perfuse_cuda_release_seq(model.handle, 40);
+                a_fail = prefill_one(40, 3);
+            }
+            require(observed_invalidated, "4c must hit at least one bad_alloc in decode step");
+            perfuse_cuda_release_seq(model.handle, 40);
+        }
+    }
+
+    std::printf("[PASS] Submit & checkpoint bad_alloc rollback (step/ckpt/spec B=1,2) + R6/preempt committed_len\n");
+}
+
 } // namespace
+
+void* operator new(std::size_t sz) {
+    if (g_fail_new_after >= 0) {
+        if (g_new_count++ == g_fail_new_after) {
+            g_fail_new_after = -1;
+            g_new_fail_triggered = true;
+            throw std::bad_alloc();
+        }
+    }
+    if (sz == 0) sz = 1;
+    void* p = std::malloc(sz);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+
+void* operator new[](std::size_t sz) { return ::operator new(sz); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 int main(int argc, char** argv) {
     try {
@@ -1701,6 +2076,7 @@ int main(int argc, char** argv) {
         test_decode_graphs_h2048_geometry();
         test_mixed_prefill_qsa_mma_and_int8();
         test_working_pool_smooth_growth_and_idle_trim();
+        test_submit_and_checkpoint_failure_rollback();
         if (run_bench) benchmark_decode_graphs();
 
         std::printf("\nALL CONCURRENT DECODE/PREFILL TESTS PASSED!\n");

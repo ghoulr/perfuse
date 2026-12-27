@@ -840,10 +840,14 @@ struct RoundsEngine {
             if (K_rows > max_q_len) max_q_len = K_rows;
         }
 
-        // Validation complete; GPU mutation begins.
-        mutated_gpu = true;
+        // Reuse pending_batch and rollback slot capacities before mutating GPU state.
+        pending_batch.clear();
+        pending_batch.reserve(B);
         mutated_seq_slots.clear();
         mutated_seq_slots.reserve(B);
+
+        // Validation complete; GPU mutation begins.
+        mutated_gpu = true;
         for (const auto& info : infos) mutated_seq_slots.push_back(info.seq_slot);
 
         const uint32_t W_uniform = uniform_widths ? infos[0].drafts : 0u;
@@ -1460,17 +1464,31 @@ struct RoundsEngine {
             throw std::runtime_error("collect_speculative_round out_suffix_ready null or too small");
         }
 
-        const auto metas = std::move(pending_batch);
+        // Clear pending_batch on exit without releasing its heap capacity so steady-state rounds do not allocate.
+        struct ClearGuard {
+            std::vector<PendingSeqMeta>& vec;
+            ~ClearGuard() { vec.clear(); }
+        } clear_pending{pending_batch};
+        const auto& metas = pending_batch;
         pending = false;
 
+        auto invalidate_all = [&]() {
+            for (const auto& m : metas) {
+                invalidate_seq(m.seq_slot);
+                if (q4.find_seq_slot(m.seq_id) == m.seq_slot) {
+                    q4.set_committed_len(m.seq_id, 0u);
+                }
+            }
+        };
+
         if (cudaEventSynchronize(ev_copied) != cudaSuccess) {
-            for (const auto& m : metas) invalidate_seq(m.seq_slot);
+            invalidate_all();
             poisoned = true;
             throw std::runtime_error("collect dflash2 speculative round CUDA sync failed");
         }
 
         if (q4.has_ple && ple_work.failed) {
-            for (const auto& m : metas) invalidate_seq(m.seq_slot);
+            invalidate_all();
             throw std::runtime_error("PLE n-gram host gather failed during DFlash2 speculative round");
         }
 
@@ -1482,14 +1500,15 @@ struct RoundsEngine {
             const auto& m = metas[s];
             const uint32_t A = h_cnts[s];
             if (A == 0 || A > m.drafts + 1u) {
-                for (const auto& x : metas) invalidate_seq(x.seq_slot);
+                invalidate_all();
                 throw std::runtime_error("DFlash2 speculative round returned invalid accept count");
             }
             const uint32_t* seq_toks = h_toks + m.query_start;
             const uint32_t period = h_pers ? h_pers[s] : 0u;
 
             if (q4.find_seq_slot(m.seq_id) == m.seq_slot &&
-                static_cast<size_t>(m.seq_slot) < progress.size()) {
+                static_cast<size_t>(m.seq_slot) < progress.size() &&
+                progress[m.seq_slot].length == m.kv_position) {
                 if (q4.has_ple) {
                     auto& hist = q4.ple_hist_pool[m.seq_slot];
                     const size_t ctx = hist.size();
@@ -1502,7 +1521,9 @@ struct RoundsEngine {
                         }
                     }
                 }
-                progress[m.seq_slot] = {m.kv_position + A, seq_toks[A - 1u], period};
+                const uint32_t next_len = m.kv_position + A;
+                progress[m.seq_slot] = {next_len, seq_toks[A - 1u], period};
+                q4.set_committed_len(m.seq_id, next_len);
             }
             // Advance seeded target RNG step even if the sequence was preempted while pending
             // (preempt_seq preserves the sample_steps entry; release_seq erases it).
