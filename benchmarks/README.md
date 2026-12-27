@@ -28,7 +28,7 @@ python3 benchmarks/http_sse_bench.py \
   --label perfuse-solo --output /tmp/perfuse-solo.json
 ```
 
-常用选项：`--suite benchmarks/prompts/solo_35b_extended.json` 运行扩展 21 题；`--cases short_chat,code_gen` 选择子集；`--endpoint completions` 测试 `/v1/completions`（其余见 `--help`）。
+常用选项：默认连接 `http://127.0.0.1:8000`；`--suite benchmarks/prompts/solo_35b_extended.json` 运行扩展 21 题；`--cases short_chat,code_gen` 选择子集；`--endpoint completions` 测试 `/v1/completions`；传入 `--extra-body` 覆盖模型、采样、thinking 或 `cache_prompt` 等参数时，控制台首行摘要与 JSON 报告中的对应参数按合并后的实际请求记录（其余见 `--help`）。
 
 **计时口径**：
 - **TTFT**：发送请求到首个非空正文或思考片段（跳过纯 role 事件）。

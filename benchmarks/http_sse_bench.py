@@ -163,8 +163,6 @@ def percentile(values: list[float], pct: float) -> float | None:
     if not values:
         return None
     ordered = sorted(values)
-    if len(ordered) == 1:
-        return ordered[0]
     rank = (pct / 100.0) * (len(ordered) - 1)
     lo = math.floor(rank)
     hi = math.ceil(rank)
@@ -257,18 +255,44 @@ def build_request_body(
         body["seed"] = int(seed)
     if args.top_k is not None:
         body["top_k"] = int(args.top_k)
-    if args.thinking_mode == "off":
-        body["enable_thinking"] = False
-        body["chat_template_kwargs"] = {"enable_thinking": False}
-    elif args.thinking_mode == "on":
-        body["enable_thinking"] = True
-        body["chat_template_kwargs"] = {"enable_thinking": True}
+    if args.thinking_mode != "omit":
+        enable_thinking = args.thinking_mode == "on"
+        body["enable_thinking"] = enable_thinking
+        body["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
     if args.cache_prompt != "omit":
         body["cache_prompt"] = args.cache_prompt == "true"
 
-    if extra_body:
-        body.update(extra_body)
+    body.update(extra_body)
     return body
+
+
+def effective_thinking_mode(body: dict[str, Any]) -> Any:
+    """Derive effective thinking_mode from the final request body (top-level wins)."""
+    kwargs = body.get("chat_template_kwargs")
+    kwargs_dict = kwargs if isinstance(kwargs, dict) else {}
+
+    val = body.get("enable_thinking")
+    if val is None:
+        val = kwargs_dict.get("enable_thinking")
+    if val is not None:
+        return ("on" if val else "off") if isinstance(val, bool) else val
+
+    effort = body.get("reasoning_effort")
+    if effort is None:
+        effort = kwargs_dict.get("reasoning_effort")
+    if isinstance(effort, str) and effort.strip():
+        return "off" if effort.strip().lower() == "off" else "on"
+    return "omit"
+
+
+def effective_cache_prompt(body: dict[str, Any]) -> Any:
+    """Derive effective cache_prompt state from the final request body."""
+    if "cache_prompt" not in body:
+        return "omit"
+    val = body["cache_prompt"]
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    return val
 
 
 def run_sse_request(
@@ -294,15 +318,13 @@ def run_sse_request(
     token_times: list[float] = []
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
-    content_chunks = 0
-    reasoning_chunks = 0
     sse_events = 0
     finish_reason: str | None = None
     usage: dict[str, Any] | None = None
     saw_done = False
 
     def handle_sse_event(event_name: str | None, data_lines: list[str], now: float) -> bool:
-        nonlocal first_event_t, first_token_t, content_chunks, reasoning_chunks
+        nonlocal first_event_t, first_token_t
         nonlocal sse_events, finish_reason, usage, saw_done
         data_str = "\n".join(data_lines).strip()
         if event_name == "error":
@@ -336,10 +358,8 @@ def run_sse_request(
                 first_token_t = now
             token_times.append(now)
             if c_piece:
-                content_chunks += 1
                 content_parts.append(c_piece)
             if r_piece:
-                reasoning_chunks += 1
                 reasoning_parts.append(r_piece)
         return False
 
@@ -442,8 +462,8 @@ def run_sse_request(
         "completion_tokens": effective_completion_tokens,
         "token_count_source": token_count_source,
         "token_chunks": token_chunks,
-        "content_chunks": content_chunks,
-        "reasoning_chunks": reasoning_chunks,
+        "content_chunks": len(content_parts),
+        "reasoning_chunks": len(reasoning_parts),
         "tokens_per_chunk": round(tokens_per_chunk, 3) if tokens_per_chunk is not None else None,
         "first_event_ms": round(first_event_ms, 3),
         "ttft_ms": round(ttft_ms, 3),
@@ -551,7 +571,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Single-stream OpenAI HTTP SSE benchmark client for Perfuse / Seppia."
     )
-    parser.add_argument("--base-url", default="http://127.0.0.1:8080", help="Server base URL")
+    parser.add_argument("--base-url", default="http://127.0.0.1:8000", help="Server base URL")
     parser.add_argument("--model", default=None, help="Model id (default: auto-detect via /v1/models)")
     parser.add_argument("--endpoint", choices=("chat", "completions"), default="chat")
     parser.add_argument("--suite", type=Path, default=default_suite, help="Prompt suite JSON path")
@@ -600,48 +620,57 @@ def main(argv: list[str]) -> int:
     selected = [c.strip() for c in args.cases.split(",") if c.strip()] if args.cases else None
     suite, cases = load_suite(args.suite, selected)
     suite_defaults = suite.get("defaults", {})
-    model = args.model or resolve_model_id(args.base_url, args.api_key, args.timeout)
+    if "model" in extra_body:
+        model = extra_body["model"]
+    else:
+        model = args.model or resolve_model_id(args.base_url, args.api_key, args.timeout)
+
+    first_body = build_request_body(cases[0], model, args, suite_defaults, extra_body)
+    effective_model = first_body.get("model")
+    effective_thinking = effective_thinking_mode(first_body)
+    effective_cache = effective_cache_prompt(first_body)
 
     vram_before = query_gpu_memory_mib(args.gpu_index) if args.record_vram else None
     case_results: list[dict[str, Any]] = []
     summaries: list[dict[str, Any]] = []
 
     print(
-        f"Benchmarking model={model} endpoint={args.endpoint} url={args.base_url} "
-        f"warmup={args.warmup} runs={args.runs} thinking={args.thinking_mode} "
-        f"cache_prompt={args.cache_prompt}",
+        f"Benchmarking model={effective_model} endpoint={args.endpoint} url={args.base_url} "
+        f"warmup={args.warmup} runs={args.runs} thinking={effective_thinking} "
+        f"cache_prompt={effective_cache}",
         flush=True,
     )
 
-    for case in cases:
+    for case_idx, case in enumerate(cases):
         case_id = case["id"]
-        body = build_request_body(case, model, args, suite_defaults, extra_body)
+        body = (
+            first_body
+            if case_idx == 0
+            else build_request_body(case, model, args, suite_defaults, extra_body)
+        )
         warmups: list[dict[str, Any]] = []
         measured: list[dict[str, Any]] = []
 
-        for w in range(args.warmup):
-            res = run_sse_request(args.base_url, args.endpoint, body, args.api_key, args.timeout)
-            warmups.append(res)
-            unit = "tok/s" if res["token_count_source"] == "usage" else "chk/s"
-            print(
-                f"  [{case_id}] warmup {w + 1}/{args.warmup}: "
-                f"ttft={res['ttft_ms']}ms post={res['post_ttft_tok_s']}{unit} "
-                f"out={res['completion_tokens']} total={res['total_ms']}ms",
-                flush=True,
-            )
-
-        for r in range(args.runs):
-            res = run_sse_request(args.base_url, args.endpoint, body, args.api_key, args.timeout)
-            measured.append(res)
-            unit = "tok/s" if res["token_count_source"] == "usage" else "chk/s"
-            print(
-                f"  [{case_id}] run {r + 1}/{args.runs}: "
-                f"ttft={res['ttft_ms']}ms post={res['post_ttft_tok_s']}{unit} "
-                f"out={res['completion_tokens']} total={res['total_ms']}ms "
-                f"itl_p50={res['itl_ms']['median_ms']}ms itl_p95={res['itl_ms']['p95_ms']}ms "
-                f"finish={res['finish_reason']}",
-                flush=True,
-            )
+        for phase, total, bucket in (
+            ("warmup", args.warmup, warmups),
+            ("run", args.runs, measured),
+        ):
+            for idx in range(1, total + 1):
+                res = run_sse_request(args.base_url, args.endpoint, body, args.api_key, args.timeout)
+                bucket.append(res)
+                unit = "tok/s" if res["token_count_source"] == "usage" else "chk/s"
+                extra = (
+                    f" itl_p50={res['itl_ms']['median_ms']}ms "
+                    f"itl_p95={res['itl_ms']['p95_ms']}ms finish={res['finish_reason']}"
+                    if phase == "run"
+                    else ""
+                )
+                print(
+                    f"  [{case_id}] {phase} {idx}/{total}: "
+                    f"ttft={res['ttft_ms']}ms post={res['post_ttft_tok_s']}{unit} "
+                    f"out={res['completion_tokens']} total={res['total_ms']}ms{extra}",
+                    flush=True,
+                )
 
         summary = summarize_case(case_id, measured)
         summaries.append(summary)
@@ -650,13 +679,17 @@ def main(argv: list[str]) -> int:
                 "case_id": case_id,
                 "category": case.get("category"),
                 "request_params": {
-                    "max_tokens": body["max_tokens"],
-                    "temperature": body["temperature"],
-                    "top_p": body["top_p"],
+                    "max_tokens": (
+                        body["max_completion_tokens"]
+                        if body.get("max_completion_tokens") is not None
+                        else body.get("max_tokens")
+                    ),
+                    "temperature": body.get("temperature"),
+                    "top_p": body.get("top_p"),
                     "seed": body.get("seed"),
                     "top_k": body.get("top_k"),
-                    "thinking_mode": args.thinking_mode,
-                    "cache_prompt": args.cache_prompt,
+                    "thinking_mode": effective_thinking_mode(body),
+                    "cache_prompt": effective_cache_prompt(body),
                 },
                 "warmups": warmups,
                 "runs": measured,
@@ -675,11 +708,11 @@ def main(argv: list[str]) -> int:
         "suite_name": suite.get("name"),
         "base_url": args.base_url,
         "endpoint": args.endpoint,
-        "model": model,
+        "model": effective_model,
         "warmup": args.warmup,
         "runs": args.runs,
-        "thinking_mode": args.thinking_mode,
-        "cache_prompt": args.cache_prompt,
+        "thinking_mode": effective_thinking,
+        "cache_prompt": effective_cache,
         "vram_before": vram_before,
         "vram_after": vram_after,
         "cases": case_results,
