@@ -105,6 +105,19 @@ shareable extern service CudaFfi {
         slot: u32,
         mut out_tokens: [u32],
     ) -> i32 = "perfuse_cuda_collect_step"
+    fn try_grouped_prefill(
+        handle: u64,
+        seq_id: u64,
+        seq_reset: u8,
+        token_ids: [u32],
+        start_pos: u32,
+        slot_mapping: [i32],
+        block_table: [i32],
+        chunk_size: u32,
+        do_sample: u8,
+        sampling: core.SamplingParams,
+        mut out_sampled_token: u32,
+    ) -> i32 = "perfuse_cuda_try_grouped_prefill"
     fn submit_mtp_round(
         handle: u64,
         seq_id: u64,
@@ -440,6 +453,41 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
     fn collect_step(handle: u64, slot: u32, mut out_tokens: [u32]) fails { core.EngineError } {
         let rc = CudaFfi.collect_step(handle, slot, mut out_tokens)
         if rc != 0i32 {
+            fail core.EngineError.Backend { msg: fetch_last_error() }
+        }
+    }
+
+    fn try_grouped_prefill(
+        handle: u64,
+        seq_id: u64,
+        seq_reset: bool,
+        token_ids: [u32],
+        start_pos: u32,
+        slot_mapping: [i32],
+        block_table: [i32],
+        chunk_size: u32,
+        do_sample: bool,
+        sampling: core.SamplingParams,
+    ) -> Option<u32> fails { core.EngineError } {
+        let out_tok = 0u32
+        let rc = CudaFfi.try_grouped_prefill(
+            handle,
+            seq_id,
+            if seq_reset { 1u8 } else { 0u8 },
+            token_ids,
+            start_pos,
+            slot_mapping,
+            block_table,
+            chunk_size,
+            if do_sample { 1u8 } else { 0u8 },
+            sampling,
+            mut out_tok,
+        )
+        if rc == 0i32 {
+            .Some(out_tok)
+        } else if rc == 1i32 {
+            .None
+        } else {
             fail core.EngineError.Backend { msg: fetch_last_error() }
         }
     }

@@ -1560,6 +1560,12 @@ priv struct StatePoolMock {
     configure_state_pool_calls: u32 = 0u32
     state_pool_info_calls: u32 = 0u32
     destroy_calls: u32 = 0u32
+    grouped_prefill_enabled: bool = false
+    grouped_prefill_fail: bool = false
+    grouped_prefill_calls: u32 = 0u32
+    grouped_prefill_accepted: u32 = 0u32
+    grouped_prefill_last_tokens: u64 = 0u64
+    grouped_prefill_last_start_pos: u32 = 0u32
 }
 
 priv struct PenaltySeedCall {
@@ -1924,6 +1930,74 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
         if should_fail {
             fail core.EngineError.Backend { msg: "simulated collect_step failure" }
         }
+    }
+
+    fn try_grouped_prefill(
+        _h: u64,
+        seq_id: u64,
+        seq_reset: bool,
+        token_ids: [u32],
+        start_pos: u32,
+        slot_mapping: [i32],
+        block_table: [i32],
+        chunk_size: u32,
+        do_sample: bool,
+        sampling: core.SamplingParams,
+    ) -> Option<u32> fails { core.EngineError } {
+        assert !token_ids.is_empty() && token_ids.len() == slot_mapping.len() && chunk_size > 0u32
+        assert seq_reset == (start_pos == 0u32)
+        let should_fail = std.sync.Shared.with_mutex(st, { mut s =>
+            s.grouped_prefill_calls += 1u32
+            s.grouped_prefill_fail
+        })
+        if should_fail {
+            fail core.EngineError.Backend { msg: "simulated grouped prefill failure" }
+        }
+        std.sync.Shared.with_mutex(st, { mut s =>
+            assert !s.busy[0] && !s.busy[1]
+            if !s.grouped_prefill_enabled {
+                return Option<u32>.None
+            }
+            let bs = s.block_size.to_u64()
+            for i in 0u64..token_ids.len() {
+                let pos = start_pos.to_u64() + i
+                let blk = block_table[pos / bs]
+                let expected = blk * s.block_size.to_i32() + (pos % bs).to_i32()
+                assert slot_mapping[i] == expected
+            }
+            let cur = if start_pos == 0u32 { 0u64 } else {
+                if s.is_hybrid {
+                    assert (s.seq_len.lookup(seq_id) ?? 999999u32) == start_pos
+                }
+                s.seq_state.lookup(seq_id) ?? 0u64
+            }
+            for i in 0u64..token_ids.len() {
+                cur = state_mix(cur, token_ids[i], start_pos + i.to_u32())
+            }
+            let end_pos = start_pos + token_ids.len().to_u32()
+            s.seq_state.insert(seq_id, cur)
+            s.seq_len.insert(seq_id, end_pos)
+            s.total_query_tokens += token_ids.len()
+            s.grouped_prefill_accepted += 1u32
+            s.grouped_prefill_last_tokens = token_ids.len()
+            s.grouped_prefill_last_start_pos = start_pos
+            if !do_sample {
+                return Option<u32>.Some(0u32)
+            }
+
+            let rng_mix = if sampling.temperature > 0.0f32 && sampling.seed != 0u32 {
+                let step = s.seq_rng_step.lookup(seq_id) ?? 0u32
+                s.seq_rng_step.insert(seq_id, step + 1u32)
+                (sampling.seed.to_u64() * 37u64 + step.to_u64() * 97u64) % 500u64
+            } else {
+                0u64
+            }
+            let sampled = match s.force_sample_token {
+                .Some(t) => t
+                .None => ((cur + rng_mix) % 800u64 + 10u64).to_u32()
+            }
+            Option<u32>.Some(sampled)
+        })
     }
 
     fn submit_speculative_round(_h: u64, batch: core.SpecRoundBatch) -> u32 fails { core.EngineError } {
@@ -4847,6 +4921,23 @@ test "tiered KV model with host_cache_tokens=0 still enables Host GDN checkpoint
         std.sync.Shared.with_mutex(st, { s =>
             assert s.max_host_ckpts == 0u32
         })
+
+        // Decoupled 4M active tiered KV (262144 blocks, max_seq_len = 1M, gpu_kv_blocks = 8192)
+        // scales host anchor budget to 128 and initializes the full 262144-block virtual pool cleanly.
+        let wide_tiered = test_qwen4_model(262144u32, 16u32, 1048576u32, false)?
+        wide_tiered.meta.config.head_dim = 256u32
+        wide_tiered.meta.kv_cache_dtype = .Int4
+        wide_tiered.meta.gpu_kv_blocks = 8192u32
+        defer core.LoadedModel.close(move wide_tiered)
+        assert wide_tiered.is_tiered_kv() && wide_tiered.effective_gpu_kv_blocks() == 8192u32
+        let d_wide = TestDriver.new(wide_tiered, cfg)?
+        defer TestDriver.close(move d_wide, wide_tiered)
+        assert d_wide.cache.total_gpu_blocks == 262144u32
+        assert d_wide.cache.max_host_checkpoints == 128u32
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.host_kv_capacity == 0u32
+            assert s.max_host_ckpts == 128u32
+        })
     }
 }
 
@@ -5060,10 +5151,14 @@ test "DFlash2 scheduler proposes full block width from round 1, switches to 31-t
         }
         // Full width 7 despite low mtp_recent (no serial 2->3->4 ramp).
         assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .None, 7u32) == 7u32
-        // Wide suffix 31 at B==1 when suffix_ready, and 7 at B>=2 (allow_wide_suffix == false).
+        // Wide suffix 31 at B==1 when suffix_ready; at B>=2 (allow_wide_suffix == false),
+        // reuses dynamic_draft adaptation (mtp_recent=2 -> 2, mtp_recent=20 -> 7; never 31).
         seq.suffix_ready = true
         assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .None, 7u32) == core.SUFFIX_DRAFTS
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, false, .None, 7u32) == 2u32
+        seq.mtp_recent = 20u32
         assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, false, .None, 7u32) == 7u32
+        seq.mtp_recent = 2u32
         // Clamps at per_seq_budget - 1.
         seq.suffix_ready = false
         assert seq_spec_draft_width(seq, 4u64, 4096u64, 4096u64, cfg, true, .None, 7u32) == 3u32
@@ -5118,8 +5213,8 @@ test "DFlash2 scheduler proposes full block width from round 1, switches to 31-t
             assert s.drafts_seen[0] == 7u32 && s.drafts_seen.contains(core.SUFFIX_DRAFTS)
         })
 
-        // 4. B == 2 concurrent batch: proposes uniform width 7 from round 1 (never 31 at B==2) and
-        //    clamps both sequences uniformly when one approaches max_new_tokens.
+        // 4. B == 2 concurrent batch: uses dynamic_draft uniform width (starting at 3, never 31 at B==2),
+        //    ramps up on sustained full matches, and clamps both sequences uniformly near max_new_tokens.
         std.sync.Shared.with_mutex(st, { mut s =>
             s.suffix_ready = true
             s.accept_pattern = [4u32, 1u32]
@@ -5135,7 +5230,7 @@ test "DFlash2 scheduler proposes full block width from round 1, switches to 31-t
             std.sync.Shared.new_atomic<bool>(false), ch_b.sink()), mut d.waiting, mut d.next_id)
 
         let checked_b2_rounds = 0u64
-        let saw_first_b2_7 = false
+        let saw_first_b2_dyn = false
         while !d.idle() {
             let prev = std.sync.Shared.with_mutex(st, { s => s.drafts_seen.len() })
             let _ = d.step(model, cfg)
@@ -5145,12 +5240,12 @@ test "DFlash2 scheduler proposes full block width from round 1, switches to 31-t
                     let w0 = s.drafts_seen[prev]
                     let w1 = s.drafts_seen[prev + 1u64]
                     assert w0 == w1 && w0 <= 7u32
-                    if checked_b2_rounds == 0u64 && w0 == 7u32 { saw_first_b2_7 = true }
+                    if checked_b2_rounds == 0u64 && w0 == DEFAULT_MTP_DRAFTS { saw_first_b2_dyn = true }
                 })
                 checked_b2_rounds += 1u64
             }
         }
-        assert saw_first_b2_7 && checked_b2_rounds >= 2u64
+        assert saw_first_b2_dyn && checked_b2_rounds >= 2u64
         let (ta, fa) = collect_events(move ch_a)
         let (tb, fb) = collect_events(move ch_b)
         assert fa == .Some(core.FinishReason.Length) && ta.len() == 20u64
@@ -5161,7 +5256,7 @@ test "DFlash2 scheduler proposes full block width from round 1, switches to 31-t
 
 test "DFlash2 scheduler aligns B >= 9 concurrent batch to uniform minimum safe width <= 7" {
     let st = std.sync.Shared.new_mutex(SpecMockState {
-        accept_pattern: [4u32],
+        accept_pattern: [8u32],
         suffix_ready: true,
     })
     defer std.sync.Shared.release_mutex(move st)
@@ -5182,8 +5277,9 @@ test "DFlash2 scheduler aligns B >= 9 concurrent batch to uniform minimum safe w
         let chs = Vec.new_linear<std.sync.Channel<TokenEvent>>()
         for i in 0u32..9u32 {
             let ch = std.sync.Channel.new<TokenEvent>(64u64)
-            // 8 sequences generate 16 tokens; seq 8 generates 5 tokens (1 prefill + 4 left -> clamps to 3 on round 1).
-            let max_toks = if i == 8u32 { 5u32 } else { 16u32 }
+            // 8 sequences generate 24 tokens (ramps 3 -> 4 -> 7 on sustained full matches);
+            // seq 8 generates 5 tokens (1 prefill + 4 left -> clamps to 3 on round 1).
+            let max_toks = if i == 8u32 { 5u32 } else { 24u32 }
             enqueue(EngineRequest.new([10u32 + i * 10u32, 11u32 + i * 10u32], max_toks, core.SamplingParams.greedy(),
                 std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
             chs.push_linear(move ch)
@@ -5220,7 +5316,7 @@ test "DFlash2 scheduler aligns B >= 9 concurrent batch to uniform minimum safe w
         let idx = 0u32
         std.Vec.drain_with(move chs, { move ch =>
             let (toks, fin) = collect_events(move ch)
-            let want = if idx == 8u32 { 5u64 } else { 16u64 }
+            let want = if idx == 8u32 { 5u64 } else { 24u64 }
             assert fin == .Some(core.FinishReason.Length) && toks.len() == want
             idx += 1u32
         })
@@ -6063,7 +6159,7 @@ test "H11 regression: batch speculative width planning is order-independent unde
                 max_concurrent: 2u32,
                 max_num_batched_tokens: 32u32,
                 mtp_draft_steps: 7u32,
-                dynamic_draft: true,
+                dynamic_draft: false,
             }
             let d = TestDriver.new(model, cfg)?
             defer TestDriver.close(move d, model)
@@ -6658,5 +6754,215 @@ test "maybe_expand_grouped_prefill expands solo offloaded pure-text prefill and 
         assert d_off.running[0].num_computed == 2048u32
         while !d_off.idle() { let _ = d_off.step(model_off, cfg) }
         let _ = collect_events(move ch2)
+    }
+}
+
+test "Phase 5: scheduler grouped-prefill fast path adopts long tiered prompts and matches .None fallback identically" {
+    // Tiered INT4 Qwen4: num_kv_blocks = 2048 (32768 tokens), gpu_kv_blocks = 1024 (16384 hot tokens).
+    // Prompt = 17408 tokens (> 16384 gpu_kv_tokens and >= 2 * chunk_size=512).
+    let prompt = make_prompt(42u32, 17408u32)
+
+    // 1. Run with grouped prefill enabled (fast path completes all 17408 prompt tokens in 1 step,
+    //    publishes Exact-End Radix anchor, and transitions seamlessly into decode).
+    let st_gp = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 16u32,
+        grouped_prefill_enabled: true,
+    })
+    defer std.sync.Shared.release_mutex(move st_gp)
+    let gp_tokens: Vec<u32> = []
+    let gp_finish: Option<core.FinishReason> = .None
+    provide { StatePoolMockRunner(st_gp), NoopNotifier } {
+        let model = test_qwen4_model(2048u32, 16u32, 32768u32, false)?
+        model.meta.config.head_dim = 256u32
+        model.meta.kv_cache_dtype = .Int4
+        model.meta.gpu_kv_blocks = 1024u32
+        defer core.LoadedModel.close(move model)
+        assert model.is_tiered_kv() && model.effective_gpu_kv_blocks() == 1024u32
+
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 0u64,
+            max_num_batched_tokens: 512u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let ch = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(prompt.clone(), 4u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+
+        // Step 1 executes grouped prefill for the full 17408-token prompt and emits token 1 immediately.
+        let woke = d.step(model, cfg)
+        assert woke
+        assert d.running.len() == 1u64
+        assert d.running[0].num_computed == 17408u32
+        assert d.running[0].generated_count == 1u32
+        assert d.pending.is_none()
+        std.sync.Shared.with_mutex(st_gp, { s =>
+            assert s.grouped_prefill_calls == 1u32
+            assert s.grouped_prefill_accepted == 1u32
+            assert s.grouped_prefill_last_tokens == 17408u64
+            assert s.grouped_prefill_last_start_pos == 0u32
+        })
+        // Exact-End Radix anchor at 17408 must already be published!
+        let units = kv.encode_cache_units(prompt.view_of(), [], 0xFFFFFFFFu32)
+        assert d.cache.radix.has_exact_checkpoint_at_units(units.view_of())
+
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (toks, fin) = collect_events(move ch)
+        gp_tokens = toks
+        gp_finish = fin
+        assert cache_num_free(d.cache) == 2048u64
+    }
+    assert gp_tokens.len() == 4u64 && gp_finish == .Some(core.FinishReason.Length)
+
+    // 2. Run identical request with grouped prefill returning .None -> seamless fallback to standard chunked prefill!
+    let st_fb = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 16u32,
+        grouped_prefill_enabled: false,
+    })
+    defer std.sync.Shared.release_mutex(move st_fb)
+    let fb_tokens: Vec<u32> = []
+    let fb_finish: Option<core.FinishReason> = .None
+    provide { StatePoolMockRunner(st_fb), NoopNotifier } {
+        let model = test_qwen4_model(2048u32, 16u32, 32768u32, false)?
+        model.meta.config.head_dim = 256u32
+        model.meta.kv_cache_dtype = .Int4
+        model.meta.gpu_kv_blocks = 1024u32
+        defer core.LoadedModel.close(move model)
+
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 0u64,
+            max_num_batched_tokens: 512u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let ch = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(prompt.clone(), 4u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+
+        // Step 1 attempts grouped prefill, gets .None, trims extra blocks, and falls back to 512-tok chunk 0!
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 1u64
+        assert d.running[0].num_computed == 512u32
+        assert d.running[0].prefix_blocks.len() + d.running[0].owned_blocks.len() == 32u64 // trimmed cleanly back to 512 / 16 = 32 blocks!
+        std.sync.Shared.with_mutex(st_fb, { s =>
+            assert s.grouped_prefill_calls == 1u32
+            assert s.grouped_prefill_accepted == 0u32
+        })
+
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (toks, fin) = collect_events(move ch)
+        fb_tokens = toks
+        fb_finish = fin
+        assert cache_num_free(d.cache) == 2048u64
+    }
+    assert fb_tokens.len() == 4u64 && fb_finish == .Some(core.FinishReason.Length)
+    for i in 0u64..4u64 {
+        assert gp_tokens[i] == fb_tokens[i]
+    }
+
+    // 3. Mid-prompt prefix_hints suppresses grouped prefill so the hint anchor split is respected!
+    let st_hint = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 16u32,
+        grouped_prefill_enabled: true,
+    })
+    defer std.sync.Shared.release_mutex(move st_hint)
+    provide { StatePoolMockRunner(st_hint), NoopNotifier } {
+        let model = test_qwen4_model(2048u32, 16u32, 32768u32, false)?
+        model.meta.config.head_dim = 256u32
+        model.meta.kv_cache_dtype = .Int4
+        model.meta.gpu_kv_blocks = 1024u32
+        defer core.LoadedModel.close(move model)
+
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 0u64,
+            max_num_batched_tokens: 512u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let ch = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(
+            prompt.clone(), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch.sink(),
+            [], .None, [4096u64],
+        ), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 1u64 && d.running[0].num_computed == 512u32
+        std.sync.Shared.with_mutex(st_hint, { s =>
+            assert s.grouped_prefill_calls == 0u32
+        })
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (toks, fin) = collect_events(move ch)
+        assert toks.len() == 2u64 && fin == .Some(core.FinishReason.Length)
+        assert cache_num_free(d.cache) == 2048u64
+    }
+
+    // 4. Unaligned prompt under recurrent prefix caching stops grouped prefill at align_down_block,
+    //    captures the full-block Radix checkpoint, finishes the 1..bs-1 tail in one standard step,
+    //    and serves a second identical request with full prefix cache hit!
+    let unaligned_prompt = prompt.clone()
+    unaligned_prompt.push(999u32) // 17409 tokens (17408 + 1)
+    let st_unaligned = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 16u32,
+        grouped_prefill_enabled: true,
+    })
+    defer std.sync.Shared.release_mutex(move st_unaligned)
+    provide { StatePoolMockRunner(st_unaligned), NoopNotifier } {
+        let model = test_qwen4_model(2048u32, 16u32, 32768u32, false)?
+        model.meta.config.head_dim = 256u32
+        model.meta.kv_cache_dtype = .Int4
+        model.meta.gpu_kv_blocks = 1024u32
+        defer core.LoadedModel.close(move model)
+
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 0u64,
+            max_num_batched_tokens: 512u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(unaligned_prompt.clone(), 3u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()), mut d.waiting, mut d.next_id)
+
+        // Step 1: grouped prefill processes 0..17408 (aligned) without sampling and publishes anchor!
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 1u64
+        assert d.running[0].num_computed == 17408u32
+        assert d.running[0].generated_count == 0u32
+        let aligned_units = kv.encode_cache_units(unaligned_prompt.view_of()[0u64..17408u64], [], 0xFFFFFFFFu32)
+        assert d.cache.radix.has_exact_checkpoint_at_units(aligned_units.view_of())
+
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (toks1, fin1) = collect_events(move ch1)
+        assert toks1.len() == 3u64 && fin1 == .Some(core.FinishReason.Length)
+
+        // Request 2 with identical unaligned prompt hits the 17408-token cached prefix immediately!
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(unaligned_prompt.clone(), 3u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 1u64 && d.running[0].cached_tokens == 17408u64
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (toks2, fin2) = collect_events(move ch2)
+        assert toks2.len() == 3u64 && fin2 == .Some(core.FinishReason.Length)
+        for i in 0u64..3u64 {
+            assert toks1[i] == toks2[i]
+        }
+        std.sync.Shared.with_mutex(st_unaligned, { s =>
+            assert s.grouped_prefill_calls == 1u32
+            assert s.grouped_prefill_accepted == 1u32
+            assert s.grouped_prefill_last_tokens == 17408u64
+        })
     }
 }

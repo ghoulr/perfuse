@@ -226,7 +226,7 @@ priv fn host_anchor_backing_tokens(model: core.LoadedModel, cfg: EngineConfig) -
     } else {
         0u64
     }
-    cfg.host_cache_tokens + tiered_tokens
+    std.u64.saturating_add(cfg.host_cache_tokens, tiered_tokens)
 }
 
 pub fn configure_model_state_pool(
@@ -3354,8 +3354,11 @@ priv fn drain_pending_step(
 
 /// Computes draft width for a single eligible decoding sequence, capping draft width
 /// near periodic decode anchors so speculative steps deterministically land on aligned anchors.
-/// For DFlash2 (`dflash2_block_drafts > 0`), proposes the full parallel block width immediately
-/// (with 31-token wide suffix override on `B == 1` when `suffix_ready`) instead of serial EMA ramping.
+/// Single-stream DFlash2 (`dflash2_block_drafts > 0 && allow_wide_suffix`) proposes the full
+/// parallel block width immediately (with 31-token wide suffix override when `suffix_ready`) since
+/// all block slots are generated in one pass and `T <= 8` stays memory-bandwidth-bound; concurrent
+/// DFlash2 (`!allow_wide_suffix`) reuses `dynamic_draft` acceptance adaptation so batch verify rows
+/// `B * (W + 1)` scale with observed yield.
 priv fn seq_spec_draft_width(
     s: SeqState,
     per_seq_budget: u64,
@@ -3393,22 +3396,19 @@ priv fn seq_spec_draft_width(
     if available < 2u64 {
         return 0u32
     }
-    if dflash2_block_drafts > 0u32 {
-        if allow_wide_suffix && cfg.dynamic_draft && s.suffix_ready &&
-            available > core.SUFFIX_DRAFTS.to_u64() {
-            return core.SUFFIX_DRAFTS
-        }
-        let target_w = std.num.min(dflash2_block_drafts, MAX_MTP_DRAFTS)
-        return std.num.min(target_w.to_u64(), available - 1u64).to_u32()
+    let ceiling = if dflash2_block_drafts > 0u32 {
+        std.num.min(dflash2_block_drafts, MAX_MTP_DRAFTS)
+    } else {
+        std.num.min(cfg.mtp_draft_steps, MAX_MTP_DRAFTS)
     }
-    let ceiling = std.num.min(cfg.mtp_draft_steps, MAX_MTP_DRAFTS)
     if allow_wide_suffix && cfg.dynamic_draft && s.suffix_ready &&
-        ceiling == MAX_MTP_DRAFTS && available > core.SUFFIX_DRAFTS.to_u64() {
+        (dflash2_block_drafts > 0u32 || ceiling == MAX_MTP_DRAFTS) &&
+        available > core.SUFFIX_DRAFTS.to_u64() {
         return core.SUFFIX_DRAFTS
     }
     let limit = std.num.min(ceiling.to_u64(), available - 1u64)
     if limit == 0u64 { return 0u32 }
-    if !cfg.dynamic_draft {
+    if !cfg.dynamic_draft || (dflash2_block_drafts > 0u32 && allow_wide_suffix) {
         return limit.to_u32()
     }
     // Keep common widths for short tails. Widen on sustained yield or a burst of full matches.
@@ -3828,6 +3828,146 @@ priv fn refresh_waiter_admission(
     WaiterAdmission { first, has, limit }
 }
 
+@derive(Copy, Eq)
+priv enum GroupedPrefillOutcome {
+    Skipped
+    Done { sent: bool }
+}
+
+priv fn seq_has_mid_prompt_hint(s: SeqState, start: u64, cache: EngineCache) -> bool {
+    if !cache.prefix_enabled || s.prefix_hints.is_empty() { return false }
+    let bs = cache.block_size.to_u64()
+    if bs == 0u64 { return false }
+    for h in s.prefix_hints {
+        let aligned = core.align_down_block(h, bs)
+        if aligned > start && aligned < s.prompt_len &&
+            aligned >= cache.policy.min_hint_tokens && aligned > s.cached_tokens {
+            return true
+        }
+    }
+    false
+}
+
+/// Fast path for ultra-long single-sequence pure-text tiered-KV prefill.
+/// Attempts coarse-grained adaptive layer-grouped prefill when remaining prompt tokens exceed
+/// single-layer GPU hot KV capacity (and no mid-prompt fork/hint split requires stopping early).
+/// Falls back seamlessly to standard chunked prefill on `.None` without losing any token.
+priv fn try_run_grouped_prefill(
+    model: core.LoadedModel,
+    mut cache: EngineCache,
+    mut running: Vec<SeqState>,
+    cfg: EngineConfig,
+    capacity: u64,
+) -> GroupedPrefillOutcome needs { core.ModelRunner } {
+    if running.len() != 1u64 || !model.is_tiered_kv() {
+        return .Skipped
+    }
+    let bs = cache.block_size
+    let gpu_kv_tokens = model.effective_gpu_kv_blocks().to_u64() * bs.to_u64()
+    let chunk_size = cfg.max_num_batched_tokens.to_u64()
+    // For recurrent models with prefix caching enabled, stop grouped prefill at the last full-block
+    // boundary when prompt_len is unaligned so `publish_sync_anchors` captures the Radix checkpoint
+    // covering ~100% of the prompt before the 1..bs-1 tail tokens run in a single fast step.
+    let align_for_anchor = cache.prefix_enabled && cache.policy.needs_state_anchor()
+    let eligible = {
+        let s = running[0]
+        let start = s.num_computed.to_u64()
+        let total_prompt = s.prompt_len
+        let grouped_end = if align_for_anchor {
+            core.align_down_block(total_prompt, bs.to_u64())
+        } else {
+            total_prompt
+        }
+        let rem = if grouped_end > start { grouped_end - start } else { 0u64 }
+        s.images.is_empty() && s.grammar.is_none() &&
+            s.generated_count == 0u32 && s.all_tokens.len() == total_prompt &&
+            can_advance(s, capacity) && s.sample_slot < 0i32 && s.step_tokens > 0u32 &&
+            s.fork_capture_target.is_none() &&
+            total_prompt <= capacity &&
+            rem > gpu_kv_tokens && rem >= 2u64 * chunk_size &&
+            !seq_has_mid_prompt_hint(s, start, cache)
+    }
+    if !eligible {
+        return .Skipped
+    }
+
+    let start = running[0].num_computed.to_u64()
+    let total_prompt = running[0].prompt_len
+    let grouped_end = if align_for_anchor {
+        core.align_down_block(total_prompt, bs.to_u64())
+    } else {
+        total_prompt
+    }
+    let do_sample = grouped_end == total_prompt
+    let prev_chunk_end = start + running[0].step_tokens.to_u64()
+    if !alloc_blocks_for_seq(mut running[0], grouped_end, mut cache, model) {
+        return .Skipped
+    }
+
+    let rem = grouped_end - start
+    let slot_mapping: Vec<i32> = Vec.with_capacity(rem)
+    for pos in start..grouped_end {
+        slot_mapping.push(running[0].slot_for_pos(bs, pos.to_u32()))
+    }
+    let nblks = running[0].effective_block_count()
+    let block_table: Vec<i32> = Vec.with_capacity(nblks)
+    for b in 0u64..nblks {
+        block_table.push(running[0].block_id(b).to_i32())
+    }
+
+    let seq_id = running[0].seq_id
+    let sampling = running[0].sampling
+    let res: Result<Option<u32>, core.EngineError> = try {
+        Result<Option<u32>, core.EngineError>.Ok(model.try_grouped_prefill(
+            seq_id,
+            start == 0u64,
+            running[0].all_tokens.view_of()[start..grouped_end],
+            start.to_u32(),
+            slot_mapping.view_of(),
+            block_table.view_of(),
+            cfg.max_num_batched_tokens,
+            do_sample,
+            sampling,
+        )?)
+    } catch {
+        e => Result<Option<u32>, core.EngineError>.Err(e)
+    }
+
+    match res {
+        .Err(e) => {
+            running[0].step_tokens = 0u32
+            let sent = fail_all_running(mut running, "$e", mut cache, model)
+            .Done { sent }
+        }
+        .Ok(.None) => {
+            trim_blocks_to(mut running[0], prev_chunk_end, mut cache)
+            .Skipped
+        }
+        .Ok(.Some(tok)) => {
+            running[0].step_tokens = 0u32
+            running[0].sample_slot = -1i32
+            running[0].next_slot = -1i32
+            running[0].in_pending_ticket = false
+            running[0].prev_computed = start.to_u32()
+            running[0].num_computed = grouped_end.to_u32()
+            publish_sync_anchors(mut running, mut cache, model)
+            if !do_sample {
+                return .Done { sent: false }
+            }
+            let sent = false
+            let old = std.mem.replace(mut running, Vec.new_linear<SeqState>())
+            std.Vec.drain_with(move old, { move s =>
+                let (kept, delivered) = deliver_token(model, mut cache, move s, tok, total_prompt, capacity, true)
+                if delivered { sent = true }
+                if move kept is .Some(k) {
+                    running.push_linear(move k)
+                }
+            })
+            .Done { sent }
+        }
+    }
+}
+
 /// Single unified step driver:
 /// - Non-blockingly polls in-flight L1->L2 KV & checkpoint offloads.
 /// - Runs general speculative rounds (`B >= 1`, `T >= 0`, post-vision decode) after draining any
@@ -3948,6 +4088,18 @@ priv fn step_once(
         false
     }
     let sent = admitted_sent || flushed
+
+    if pending.is_none() {
+        match try_run_grouped_prefill(model, mut cache, mut running, cfg, capacity) {
+            .Done { sent: gp_sent } => {
+                if allow_bg_offload && waiting.is_empty() {
+                    cache.maybe_background_offload(model)
+                }
+                return gp_sent || sent
+            }
+            .Skipped => ()
+        }
+    }
 
     if cache.policy.needs_state_anchor() && (running.len() > 1u64 || !waiting.is_empty()) {
         isolate_greedy_prefill(mut running, mut cache, model, cfg.max_num_batched_tokens.to_u64())

@@ -17,6 +17,7 @@ Build & run:
 #include "cuda_test_common.cuh"
 #include "qwen4_kv.cuh"
 #include "state_cache.cuh"
+#include "tiered_slot_cache.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -78,7 +79,8 @@ void run_strata_kv_roundtrip(bool use_int4, bool with_vision_pos, bool with_mtp)
 
     const uint32_t kv_page_bytes = static_cast<uint32_t>(
         qwen4_kv::kv_layer_bytes(1u, num_kv_heads, block_size, head_dim, use_int4));
-    const uint32_t qsa_page_bytes = (block_size / cr) * idx_dk * static_cast<uint32_t>(sizeof(__half));
+    const uint32_t qsa_data_bytes = sparse_index::SparseIndexStore::data_page_bytes(block_size / cr, idx_dk);
+    const uint32_t qsa_scale_bytes = sparse_index::SparseIndexStore::scales_page_bytes(block_size / cr);
     const uint32_t pos_page_bytes = (block_size / cr) * static_cast<uint32_t>(sizeof(qwen4_kv::QsaRopePos));
 
     std::vector<DevMem> buffers;
@@ -92,12 +94,16 @@ void run_strata_kv_roundtrip(bool use_int4, bool with_vision_pos, bool with_mtp)
 
     for (uint32_t i = 0; i < num_full_layers; ++i) add_plane(kv_page_bytes); // K
     for (uint32_t i = 0; i < num_full_layers; ++i) add_plane(kv_page_bytes); // V
-    for (uint32_t i = 0; i < num_full_layers; ++i) add_plane(qsa_page_bytes); // QSA pooled K
+    for (uint32_t i = 0; i < num_full_layers; ++i) {
+        add_plane(qsa_data_bytes);  // QSA pooled K int8 data
+        add_plane(qsa_scale_bytes); // QSA pooled K FP16 scales
+    }
     if (with_vision_pos) add_plane(pos_page_bytes); // QSA MRoPE pos
     if (with_mtp) {
-        add_plane(kv_page_bytes);  // MTP K
-        add_plane(kv_page_bytes);  // MTP V
-        add_plane(qsa_page_bytes); // MTP QSA pooled K
+        add_plane(kv_page_bytes);   // MTP K
+        add_plane(kv_page_bytes);   // MTP V
+        add_plane(qsa_data_bytes);  // MTP QSA pooled K int8 data
+        add_plane(qsa_scale_bytes); // MTP QSA pooled K FP16 scales
     }
 
     // Fill first 48 GPU blocks with deterministic pseudo-random bytes and keep host copies.
@@ -504,6 +510,138 @@ void test_unaligned_cow_generation_and_overflow() {
     require(pool.sync_transfer(ok_load), "load with fresh generation must still succeed");
 
     std::printf("[PASS] Unaligned block_size=12, back-to-back CoW copy ring, strict gen guard, and UINT64_MAX safety\n");
+}
+
+// ============================================================================
+// Test 5: Sub-block TieredSlotCache (slot_tokens=4, sub_per_block=4) + Strata L2 + CoW
+//   - Verifies contiguous sub-slot layout [num_slots, nkv, slot_tokens] is 100% compatible
+//     with logical-block StrataKvPool offload/reload and CoW copy_blocks
+//   - Verifies tiered_cow_copy_blocks and tiered_strata_load_async invalidate ALL 4 sub-slots
+//     of every mutated logical block while leaving untouched blocks' hot sub-slots resident
+// ============================================================================
+void test_subblock_tiered_strata_and_cow() {
+    constexpr uint32_t NUM_VIRT_BLKS = 64u;
+    constexpr uint32_t NUM_HOT_BLKS = 16u;
+    constexpr uint32_t NKV = 2u;
+    constexpr uint32_t BLOCK_SIZE = 16u;
+    constexpr uint32_t SLOT_TOKENS = 4u;
+    constexpr uint32_t SUB_PER_BLK = BLOCK_SIZE / SLOT_TOKENS; // 4
+    const uint32_t kv_page = static_cast<uint32_t>(
+        qwen4_kv::kv_layer_bytes(1u, NKV, BLOCK_SIZE, qwen4_kv::HEAD_DIM, true));
+
+    cudaStream_t stream = nullptr;
+    check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create subblock strata stream");
+
+    tiered_cache::TieredKvLayer layer;
+    layer.init(NUM_VIRT_BLKS, NUM_HOT_BLKS, NKV, BLOCK_SIZE, stream, SLOT_TOKENS);
+    require(layer.sub_per_block == static_cast<int>(SUB_PER_BLK) &&
+            layer.slot_tokens == static_cast<int>(SLOT_TOKENS) &&
+            layer.num_virt_slots == static_cast<int>(NUM_VIRT_BLKS * SUB_PER_BLK) &&
+            layer.num_gpu_slots == static_cast<int>(NUM_HOT_BLKS * SUB_PER_BLK) &&
+            layer.slot_bytes * SUB_PER_BLK == kv_page,
+            "sub-block layer geometry must tile kv_page contiguously");
+
+    tiered_cache::TieredPromoteScratch scratch;
+    scratch.ensure(tiered_cache::PROMOTE_MAX_COLD_QUEUE);
+    tiered_cache::TieredKvInvalidator invalidator;
+    invalidator.init({layer.view()});
+
+    // Populate deterministic distinct byte patterns per logical block directly in mapped Host backing.
+    std::mt19937_64 rng(0x5B0B10C4ULL);
+    auto* hk = static_cast<uint8_t*>(layer.host_k_ptr);
+    auto* hv = static_cast<uint8_t*>(layer.host_v_ptr);
+    std::vector<uint8_t> ref_k(static_cast<size_t>(NUM_VIRT_BLKS) * kv_page);
+    std::vector<uint8_t> ref_v(static_cast<size_t>(NUM_VIRT_BLKS) * kv_page);
+    for (size_t i = 0; i < ref_k.size(); i += 8) {
+        uint64_t wk = rng(), wv = rng();
+        std::memcpy(ref_k.data() + i, &wk, std::min<size_t>(8, ref_k.size() - i));
+        std::memcpy(ref_v.data() + i, &wv, std::min<size_t>(8, ref_v.size() - i));
+    }
+    std::memcpy(hk, ref_k.data(), ref_k.size());
+    std::memcpy(hv, ref_v.data(), ref_v.size());
+
+    // Promote logical blocks {2, 5, 9} (12 sub-slots total) onto GPU via dense promote.
+    std::vector<int32_t> bt = {2, 5, 9};
+    std::vector<uint32_t> qs = {0u, 1u};
+    std::vector<uint32_t> ctx = {3u * BLOCK_SIZE};
+    DevMem d_bt, d_qs, d_ctx;
+    d_bt.alloc(bt.size() * sizeof(int32_t));
+    d_qs.alloc(qs.size() * sizeof(uint32_t));
+    d_ctx.alloc(ctx.size() * sizeof(uint32_t));
+    check_cuda(cudaMemcpyAsync(d_bt.ptr, bt.data(), d_bt.bytes, cudaMemcpyHostToDevice, stream), "ul bt");
+    check_cuda(cudaMemcpyAsync(d_qs.ptr, qs.data(), d_qs.bytes, cudaMemcpyHostToDevice, stream), "ul qs");
+    check_cuda(cudaMemcpyAsync(d_ctx.ptr, ctx.data(), d_ctx.bytes, cudaMemcpyHostToDevice, stream), "ul ctx");
+
+    tiered_cache::launch_promote_kv(
+        stream, layer.view(), scratch,
+        static_cast<const uint32_t*>(d_qs.ptr),
+        static_cast<const uint32_t*>(d_ctx.ptr),
+        static_cast<const int32_t*>(d_bt.ptr),
+        nullptr, nullptr, 1, 1, 3, NKV, BLOCK_SIZE, 4, 512, false);
+    check_cuda(cudaStreamSynchronize(stream), "sync subblock promote");
+
+    auto read_v2g = [&](uint32_t blk, uint32_t sub) -> int32_t {
+        int32_t g = -2;
+        check_cuda(cudaMemcpy(&g, layer.virt_to_gpu + (blk * SUB_PER_BLK + sub),
+                              sizeof(int32_t), cudaMemcpyDeviceToHost), "dl v2g");
+        return g;
+    };
+    for (uint32_t blk : {2u, 5u, 9u}) {
+        for (uint32_t sub = 0; sub < SUB_PER_BLK; ++sub) {
+            const int32_t g = read_v2g(blk, sub);
+            require(g >= 0, "all 4 sub-slots must be resident after dense promote");
+            // Verify promoted sub-slot bytes on GPU match Host sub-slot bytes bit-for-bit!
+            std::vector<uint8_t> gk(layer.slot_bytes), gv(layer.slot_bytes);
+            check_cuda(cudaMemcpy(gk.data(),
+                                  reinterpret_cast<const uint8_t*>(layer.gpu_k) + static_cast<size_t>(g) * layer.slot_bytes,
+                                  layer.slot_bytes, cudaMemcpyDeviceToHost), "dl gk sub");
+            check_cuda(cudaMemcpy(gv.data(),
+                                  reinterpret_cast<const uint8_t*>(layer.gpu_v) + static_cast<size_t>(g) * layer.slot_bytes,
+                                  layer.slot_bytes, cudaMemcpyDeviceToHost), "dl gv sub");
+            const size_t h_off = static_cast<size_t>(blk * SUB_PER_BLK + sub) * layer.slot_bytes;
+            require(std::memcmp(gk.data(), ref_k.data() + h_off, layer.slot_bytes) == 0 &&
+                    std::memcmp(gv.data(), ref_v.data() + h_off, layer.slot_bytes) == 0,
+                    "sub-block promote copy mismatch");
+        }
+    }
+
+    state_io::StrataKvPool pool;
+    pool.init_geometry({{layer.host_k_dev, kv_page}, {layer.host_v_dev, kv_page}}, NUM_VIRT_BLKS, BLOCK_SIZE);
+    pool.configure_host_tokens(32u * BLOCK_SIZE);
+
+    // 1. CoW copy logical block 2 -> 5: MUST invalidate ALL 4 sub-slots of block 5, leave 2 & 9 hot!
+    const uint32_t cow_src = 2u, cow_dst = 5u;
+    tiered_cache::tiered_cow_copy_blocks(stream, pool, invalidator, NUM_VIRT_BLKS, &cow_src, &cow_dst, 1);
+    check_cuda(cudaStreamSynchronize(stream), "sync subblock cow");
+    for (uint32_t sub = 0; sub < SUB_PER_BLK; ++sub) {
+        require(read_v2g(5u, sub) == -1, "CoW must invalidate all 4 sub-slots of dst block 5");
+        require(read_v2g(2u, sub) >= 0 && read_v2g(9u, sub) >= 0,
+                "CoW must preserve untouched hot sub-slots on blocks 2 and 9");
+    }
+    require(std::memcmp(hk + static_cast<size_t>(5) * kv_page, ref_k.data() + static_cast<size_t>(2) * kv_page, kv_page) == 0 &&
+            std::memcmp(hv + static_cast<size_t>(5) * kv_page, ref_v.data() + static_cast<size_t>(2) * kv_page, kv_page) == 0,
+            "CoW Host backing must match source block bit-for-bit across all 4 sub-slots");
+
+    // 2. Strata offload logical block 2 -> reload into logical block 9: MUST invalidate ALL 4 sub-slots of 9!
+    uint32_t hslot = 0u;
+    uint64_t gen = 0ULL;
+    const uint32_t reload_dst = 9u;
+    uint64_t op_off = pool.offload_async(stream, &cow_src, &hslot, 1, &gen);
+    require(pool.sync_transfer(op_off), "subblock Strata offload failed");
+    uint64_t op_ld = tiered_cache::tiered_strata_load_async(
+        stream, pool, invalidator, NUM_VIRT_BLKS, &hslot, &gen, &reload_dst, 1);
+    require(pool.sync_transfer(op_ld), "subblock Strata reload checksum failed");
+    check_cuda(cudaStreamSynchronize(stream), "sync subblock reload");
+    for (uint32_t sub = 0; sub < SUB_PER_BLK; ++sub) {
+        require(read_v2g(9u, sub) == -1, "Strata reload must invalidate all 4 sub-slots of dst block 9");
+        require(read_v2g(2u, sub) >= 0, "Strata reload must preserve untouched block 2 sub-slots");
+    }
+    require(std::memcmp(hk + static_cast<size_t>(9) * kv_page, ref_k.data() + static_cast<size_t>(2) * kv_page, kv_page) == 0 &&
+            std::memcmp(hv + static_cast<size_t>(9) * kv_page, ref_v.data() + static_cast<size_t>(2) * kv_page, kv_page) == 0,
+            "Strata reload Host backing must match source block bit-for-bit across all 4 sub-slots");
+
+    check_cuda(cudaStreamDestroy(stream), "destroy subblock strata stream");
+    std::printf("[PASS] Sub-block TieredSlotCache (slot_tokens=4, spb=4) Strata L2 + CoW 4-subslot invalidation\n");
 }
 
 // ============================================================================
@@ -1195,6 +1333,7 @@ int main(int argc, char** argv) {
         test_checkpoint_pool_roundtrip();
         test_checkpoint_cross_stream_zero_and_rollback();
         test_unaligned_cow_generation_and_overflow();
+        test_subblock_tiered_strata_and_cow();
 
         // Real 3.0 bpw RTX 4090 verification (when --model is supplied)
         if (!model_dir.empty()) {
