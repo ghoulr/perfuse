@@ -2929,6 +2929,13 @@ struct Engine {
         return use_int4_kv && tiered_kv_blocks > 0;
     }
 
+    uint32_t tiered_slot_tokens(uint32_t block_size) const {
+        return (qsa_active && cfg.indexer_compress_ratio > 0 &&
+                (block_size % cfg.indexer_compress_ratio) == 0)
+            ? cfg.indexer_compress_ratio
+            : block_size;
+    }
+
     size_t kv_layer_bytes(uint32_t num_kv_blocks, uint32_t block_size) const {
         return qwen4_kv::kv_layer_bytes(
             num_kv_blocks, model_cfg.num_key_value_heads, block_size, model_cfg.head_dim, use_int4_kv);
@@ -4247,17 +4254,30 @@ struct Engine {
         check_cuda(cudaMemcpy(st.cos_cache.ptr, host_cos.data(), rope_elems * sizeof(fp16), cudaMemcpyHostToDevice), "upload qwen4 cos");
         check_cuda(cudaMemcpy(st.sin_cache.ptr, host_sin.data(), rope_elems * sizeof(fp16), cudaMemcpyHostToDevice), "upload qwen4 sin");
 
+        if (cfg.indexer_compress_ratio == 0 || cfg.indexer_budget < cfg.indexer_compress_ratio) {
+            throw std::runtime_error("invalid QSA indexer budget/compress_ratio");
+        }
+        qsa_block_topk = static_cast<int>(cfg.indexer_budget / cfg.indexer_compress_ratio);
+        qsa_sparse_threshold = static_cast<int>(cfg.indexer_compress_ratio * qsa_block_topk + cfg.indexer_compress_ratio - 1);
+        uint64_t kv_cap = static_cast<uint64_t>(num_kv_blocks) * static_cast<uint64_t>(block_size);
+        qsa_effective_cap = static_cast<uint32_t>(std::min<uint64_t>(model_cfg.max_seq_len, kv_cap));
+        qsa_active = (num_full_layers > 0) && (qsa_effective_cap > static_cast<uint32_t>(qsa_sparse_threshold));
+
         // KV cache only for full_attention layers!
         if (tiered_kv_active()) {
             st.k_cache.clear();
             st.v_cache.clear();
             tiered_kv.clear();
             tiered_kv.resize(num_full_layers);
+            const uint32_t slot_tokens = tiered_slot_tokens(block_size);
+            const uint32_t sub_per_block = block_size / slot_tokens;
             for (int i = 0; i < num_full_layers; ++i) {
                 tiered_kv[i].init(num_kv_blocks, tiered_kv_blocks,
-                                  model_cfg.num_key_value_heads, block_size, st.stream);
+                                  model_cfg.num_key_value_heads, block_size, st.stream,
+                                  slot_tokens);
             }
-            tiered_promote_scratch.ensure(std::min<int>(static_cast<int>(tiered_kv_blocks), 2048));
+            const int max_gpu_slots = static_cast<int>(tiered_kv_blocks * sub_per_block);
+            tiered_promote_scratch.ensure(std::min<int>(max_gpu_slots, tiered_cache::PROMOTE_MAX_COLD_QUEUE));
         } else {
             tiered_kv.clear();
             tiered_promote_scratch.reset();
@@ -4269,15 +4289,6 @@ struct Engine {
                 st.v_cache[i].ensure(layer_kv_bytes);
             }
         }
-
-        if (cfg.indexer_compress_ratio == 0 || cfg.indexer_budget < cfg.indexer_compress_ratio) {
-            throw std::runtime_error("invalid QSA indexer budget/compress_ratio");
-        }
-        qsa_block_topk = static_cast<int>(cfg.indexer_budget / cfg.indexer_compress_ratio);
-        qsa_sparse_threshold = static_cast<int>(cfg.indexer_compress_ratio * qsa_block_topk + cfg.indexer_compress_ratio - 1);
-        uint64_t kv_cap = static_cast<uint64_t>(num_kv_blocks) * static_cast<uint64_t>(block_size);
-        qsa_effective_cap = static_cast<uint32_t>(std::min<uint64_t>(model_cfg.max_seq_len, kv_cap));
-        qsa_active = (num_full_layers > 0) && (qsa_effective_cap > static_cast<uint32_t>(qsa_sparse_threshold));
 
         if (qsa_active) {
             if (!has_qsa) {
@@ -4814,7 +4825,12 @@ struct Engine {
         const float eps = model_cfg.rms_norm_eps;
         if (use_int4_kv) {
             if (tiered && tiered->valid()) {
-                qwen4_kv::qk_norm_rope_cache_int4_kernel<true><<<dim3(T, NH + NKV), qwen4_kv::HEAD_DIM, 0, st.stream>>>(
+                auto kern = (tiered->sub_per_block == 4 && st.block_size == 16)
+                    ? qwen4_kv::qk_norm_rope_cache_int4_kernel<true, 4>
+                    : ((tiered->sub_per_block == 1)
+                           ? qwen4_kv::qk_norm_rope_cache_int4_kernel<true, 1>
+                           : qwen4_kv::qk_norm_rope_cache_int4_kernel<true, 0>);
+                kern<<<dim3(T, NH + NKV), qwen4_kv::HEAD_DIM, 0, st.stream>>>(
                     fa.qg, fa.k, fa.v,
                     fa.q_buf, fa.gate,
                     ly.q_norm.as<fp16>(), ly.k_norm.as<fp16>(),
@@ -4823,7 +4839,7 @@ struct Engine {
                     tiered->gpu_k, tiered->gpu_v,
                     NH, NKV, static_cast<int>(cfg.rotary_dim), static_cast<int>(st.block_size), eps,
                     image_grid, cfg.mrope_h, cfg.mrope_w,
-                    tiered->host_k, tiered->host_v, tiered->virt_to_gpu);
+                    tiered->host_k, tiered->host_v, tiered->virt_to_gpu, tiered->slot_tokens);
                 check_cuda(cudaGetLastError(), "qwen4_kv::qk_norm_rope_cache_int4_kernel<tiered>");
             } else {
                 auto* k_int4 = static_cast<qwen4_kv::QuantTileD256*>(layer_k_cache);
@@ -4992,6 +5008,9 @@ struct Engine {
 
         write_attention_cache(st, ly, meta, fa, layer_k_cache, layer_v_cache, T, NH, image_grid, tiered);
 
+        const bool is_tiered = use_int4_kv && tiered != nullptr && tiered->valid();
+        int qsa_max_pools = 0;
+        int qsa_score_t_offset = 0;
         if (qsa_active) {
             const int idx_h = static_cast<int>(cfg.indexer_n_heads);
             const int idx_dk = static_cast<int>(cfg.indexer_head_dim);
@@ -5009,21 +5028,35 @@ struct Engine {
                     idx_h, idx_dk, static_cast<int>(cfg.rotary_dim), eps, image_grid, cfg.mrope_h, cfg.mrope_w);
                 check_cuda(cudaGetLastError(), "qsa_stage_rope_q_kernel");
 
-                const int max_pools = static_cast<int>(std::max<size_t>(1, qsa_effective_cap / cr));
+                qsa_max_pools = static_cast<int>(std::max<size_t>(1, qsa_effective_cap / cr));
+                const int qsa_chunk = qsa_chunk_tokens();
+                qsa_score_t_offset = (T > 0) ? (((T - 1) / qsa_chunk) * qsa_chunk) : 0;
                 const bool use_qsa_mma = pass == AttentionPass::Target && attn_tc_prefill_ok &&
                     max_q_len >= 128;
-                sparse_index::QsaIndexedSelector::select(
-                    st.stream, fa.qsa_q, layer_qsa_pooled_k,
-                    meta.starts, meta.contexts, meta.tables,
-                    fa.qsa_score, fa.qsa_sel_blocks, fa.qsa_sel_counts,
-                    T, num_seqs, max_blocks_stride,
-                    max_pools, static_cast<int>(st.block_size), cr,
-                    idx_h, idx_dk, qsa_block_topk,
-                    qsa_chunk_tokens(), use_qsa_mma);
+                if (is_tiered && tiered->cache_bonus != nullptr && tiered->target_promotes > 0u) {
+                    sparse_index::QsaIndexedSelector::select_with_bonus(
+                        st.stream, fa.qsa_q, layer_qsa_pooled_k,
+                        meta.starts, meta.contexts, meta.tables,
+                        fa.qsa_score, fa.qsa_sel_blocks, fa.qsa_sel_counts,
+                        T, num_seqs, max_blocks_stride,
+                        qsa_max_pools, static_cast<int>(st.block_size), cr,
+                        idx_h, idx_dk, qsa_block_topk,
+                        qsa_chunk, use_qsa_mma,
+                        tiered->virt_to_gpu, tiered->cache_bonus,
+                        tiered->sub_per_block, tiered->slot_tokens);
+                } else {
+                    sparse_index::QsaIndexedSelector::select(
+                        st.stream, fa.qsa_q, layer_qsa_pooled_k,
+                        meta.starts, meta.contexts, meta.tables,
+                        fa.qsa_score, fa.qsa_sel_blocks, fa.qsa_sel_counts,
+                        T, num_seqs, max_blocks_stride,
+                        qsa_max_pools, static_cast<int>(st.block_size), cr,
+                        idx_h, idx_dk, qsa_block_topk,
+                        qsa_chunk, use_qsa_mma);
+                }
             }
         }
 
-        const bool is_tiered = use_int4_kv && tiered != nullptr && tiered->valid();
         if (is_tiered) {
             tiered_cache::launch_promote_kv(
                 st.stream, *tiered, tiered_promote_scratch,
@@ -5033,7 +5066,10 @@ struct Engine {
                 T, num_seqs, max_blocks_stride,
                 NKV, static_cast<int>(st.block_size),
                 static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk,
-                use_qsa_sparse);
+                use_qsa_sparse,
+                use_qsa_sparse ? fa.qsa_score : nullptr,
+                qsa_max_pools,
+                qsa_score_t_offset);
         }
 
         const auto* k_int4 = static_cast<const qwen4_kv::QuantTileD256*>(layer_k_cache);
@@ -5061,7 +5097,7 @@ struct Engine {
                         fa.attn_out,
                         T, num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
                         static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk, use_qsa_sparse,
-                        tiered->host_k, tiered->host_v, tiered->virt_to_gpu),
+                        tiered->host_k, tiered->host_v, tiered->virt_to_gpu, tiered->slot_tokens),
                         "qwen4_prefill_d256_gqa8<tiered>");
                 } else {
                     const auto launch = use_int4_kv ? qwen4_attn::launch_d256_gqa8_prefill<true, false>
@@ -5074,24 +5110,34 @@ struct Engine {
                         fa.attn_out,
                         T, num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
                         static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk, use_qsa_sparse,
-                        nullptr, nullptr, nullptr),
+                        nullptr, nullptr, nullptr, 0),
                         "qwen4_prefill_d256_gqa8");
                 }
             } else if (use_int4_kv) {
                 if (is_tiered) {
-                    auto attention = use_qsa_sparse
-                        ? (split ? qwen4_kv::paged_attention_d256_gqa8_int4_kernel<true, true, true>
-                                 : qwen4_kv::paged_attention_d256_gqa8_int4_kernel<true, false, true>)
-                        : (split ? qwen4_kv::paged_attention_d256_gqa8_int4_kernel<false, true, true>
-                                 : qwen4_kv::paged_attention_d256_gqa8_int4_kernel<false, false, true>);
-                    attention<<<dim3(T, num_groups, partitions), 256, 0, st.stream>>>(
-                        fa.q_buf, tiered->gpu_k, tiered->gpu_v,
-                        meta.starts, meta.contexts, meta.tables,
-                        fa.qsa_sel_blocks, fa.qsa_sel_counts,
-                        fa.attn_out, partials,
-                        num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
-                        static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk,
-                        tiered->host_k, tiered->host_v, tiered->virt_to_gpu);
+                    auto launch_gqa8_tiered = [&](auto sub_tag) {
+                        constexpr int SPB = decltype(sub_tag)::value;
+                        auto attention = use_qsa_sparse
+                            ? (split ? qwen4_kv::paged_attention_d256_gqa8_int4_kernel<true, true, true, SPB>
+                                     : qwen4_kv::paged_attention_d256_gqa8_int4_kernel<true, false, true, SPB>)
+                            : (split ? qwen4_kv::paged_attention_d256_gqa8_int4_kernel<false, true, true, SPB>
+                                     : qwen4_kv::paged_attention_d256_gqa8_int4_kernel<false, false, true, SPB>);
+                        attention<<<dim3(T, num_groups, partitions), 256, 0, st.stream>>>(
+                            fa.q_buf, tiered->gpu_k, tiered->gpu_v,
+                            meta.starts, meta.contexts, meta.tables,
+                            fa.qsa_sel_blocks, fa.qsa_sel_counts,
+                            fa.attn_out, partials,
+                            num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
+                            static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk,
+                            tiered->host_k, tiered->host_v, tiered->virt_to_gpu, tiered->slot_tokens);
+                    };
+                    if (tiered->sub_per_block == 4 && st.block_size == 16) {
+                        launch_gqa8_tiered(std::integral_constant<int, 4>{});
+                    } else if (tiered->sub_per_block == 1) {
+                        launch_gqa8_tiered(std::integral_constant<int, 1>{});
+                    } else {
+                        launch_gqa8_tiered(std::integral_constant<int, 0>{});
+                    }
                     check_cuda(cudaGetLastError(), "qwen4_kv::paged_attention_d256_gqa8_int4_kernel<tiered>");
                 } else {
                     auto attention = use_qsa_sparse
@@ -5106,7 +5152,7 @@ struct Engine {
                         fa.attn_out, partials,
                         num_seqs, NH, NKV, static_cast<int>(st.block_size), max_blocks_stride,
                         static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk,
-                        nullptr, nullptr, nullptr);
+                        nullptr, nullptr, nullptr, 0);
                     check_cuda(cudaGetLastError(), "qwen4_kv::paged_attention_d256_gqa8_int4_kernel");
                 }
             } else {
@@ -5136,17 +5182,27 @@ struct Engine {
             }
         } else if (use_int4_kv) {
             if (is_tiered) {
-                auto attention = use_qsa_sparse
-                    ? qwen4_kv::paged_attention_d256_generic_int4_kernel<true, true>
-                    : qwen4_kv::paged_attention_d256_generic_int4_kernel<false, true>;
-                attention<<<dim3(T, NH), 32, 0, st.stream>>>(
-                    fa.q_buf, tiered->gpu_k, tiered->gpu_v,
-                    meta.starts, meta.contexts, meta.tables,
-                    fa.qsa_sel_blocks, fa.qsa_sel_counts,
-                    fa.attn_out, num_seqs, NH, NKV,
-                    static_cast<int>(st.block_size), max_blocks_stride,
-                    static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk,
-                    tiered->host_k, tiered->host_v, tiered->virt_to_gpu);
+                auto launch_generic_tiered = [&](auto sub_tag) {
+                    constexpr int SPB = decltype(sub_tag)::value;
+                    auto attention = use_qsa_sparse
+                        ? qwen4_kv::paged_attention_d256_generic_int4_kernel<true, true, SPB>
+                        : qwen4_kv::paged_attention_d256_generic_int4_kernel<false, true, SPB>;
+                    attention<<<dim3(T, NH), 32, 0, st.stream>>>(
+                        fa.q_buf, tiered->gpu_k, tiered->gpu_v,
+                        meta.starts, meta.contexts, meta.tables,
+                        fa.qsa_sel_blocks, fa.qsa_sel_counts,
+                        fa.attn_out, num_seqs, NH, NKV,
+                        static_cast<int>(st.block_size), max_blocks_stride,
+                        static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk,
+                        tiered->host_k, tiered->host_v, tiered->virt_to_gpu, tiered->slot_tokens);
+                };
+                if (tiered->sub_per_block == 4 && st.block_size == 16) {
+                    launch_generic_tiered(std::integral_constant<int, 4>{});
+                } else if (tiered->sub_per_block == 1) {
+                    launch_generic_tiered(std::integral_constant<int, 1>{});
+                } else {
+                    launch_generic_tiered(std::integral_constant<int, 0>{});
+                }
                 check_cuda(cudaGetLastError(), "qwen4_kv::paged_attention_d256_generic_int4_kernel<tiered>");
             } else {
                 auto attention = use_qsa_sparse
@@ -5159,7 +5215,7 @@ struct Engine {
                     fa.attn_out, num_seqs, NH, NKV,
                     static_cast<int>(st.block_size), max_blocks_stride,
                     static_cast<int>(cfg.indexer_compress_ratio), qsa_block_topk,
-                    nullptr, nullptr, nullptr);
+                    nullptr, nullptr, nullptr, 0);
                 check_cuda(cudaGetLastError(), "qwen4_kv::paged_attention_d256_generic_int4_kernel");
             }
         } else if (use_qsa_sparse) {

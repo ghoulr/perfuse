@@ -50,6 +50,94 @@ inline size_t kv_layer_bytes(
         : (slots * head_dim * sizeof(fp16));
 }
 
+// Single source of truth for Tiered KV contiguous sub-slot tile indexing:
+// layout [num_slots, num_kv_heads, slot_tokens] of QuantTileD256.
+// For sub_per_block = block_size / slot_tokens, all sub_per_block sub-slots of logical block b
+// occupy [b*sub_per_block .. (b+1)*sub_per_block - 1] contiguously (exact kv_page bytes).
+__host__ __device__ __forceinline__ size_t tiered_tile_index(
+    int32_t slot,
+    int kv_head,
+    int tok_in_slot,
+    int num_kv_heads,
+    int slot_tokens
+) {
+    return (static_cast<size_t>(slot) * static_cast<size_t>(num_kv_heads) +
+            static_cast<size_t>(kv_head)) * static_cast<size_t>(slot_tokens) +
+           static_cast<size_t>(tok_in_slot);
+}
+
+// Resolves a logical KV position into (virt_sub, in_sub, eff_slot_tokens) with compile-time
+// SubPerBlock fast paths (SubPerBlock=4 for 16-tok pages / 4-tok sub-slots; 1 for full block;
+// 0 for arbitrary runtime block_size and slot_tokens).
+template<int SubPerBlock = 0>
+__device__ __forceinline__ void resolve_tiered_subslot(
+    const int32_t* __restrict__ seq_blocks,
+    int kv_pos,
+    int block_size,
+    int slot_tokens,
+    int& out_virt_sub,
+    int& out_in_sub,
+    int& out_eff_st
+) {
+    if constexpr (SubPerBlock == 4) {
+        if (block_size == 16) {
+            out_eff_st = 4;
+            const int phys_blk = seq_blocks[kv_pos >> 4];
+            out_virt_sub = (phys_blk << 2) | ((kv_pos >> 2) & 3);
+            out_in_sub = kv_pos & 3;
+            return;
+        }
+        out_eff_st = block_size >> 2;
+        const int phys_blk = seq_blocks[kv_pos / block_size];
+        const int blk_off = kv_pos % block_size;
+        out_virt_sub = (phys_blk << 2) | (blk_off / out_eff_st);
+        out_in_sub = blk_off % out_eff_st;
+    } else if constexpr (SubPerBlock == 1) {
+        out_eff_st = block_size;
+        out_virt_sub = (block_size == 16) ? seq_blocks[kv_pos >> 4] : seq_blocks[kv_pos / block_size];
+        out_in_sub = (block_size == 16) ? (kv_pos & 15) : (kv_pos % block_size);
+    } else {
+        out_eff_st = (slot_tokens > 0) ? slot_tokens : block_size;
+        const int phys_blk = (block_size == 16) ? seq_blocks[kv_pos >> 4] : seq_blocks[kv_pos / block_size];
+        const int blk_off = (block_size == 16) ? (kv_pos & 15) : (kv_pos % block_size);
+        const int spb = block_size / out_eff_st;
+        const int sub_off = (out_eff_st == 4) ? (blk_off >> 2) : (blk_off / out_eff_st);
+        out_in_sub = (out_eff_st == 4) ? (blk_off & 3) : (blk_off % out_eff_st);
+        out_virt_sub = phys_blk * spb + sub_off;
+    }
+}
+
+// Resolves a linear slot_mapping[t] = phys_blk * block_size + blk_off into (virt_sub, in_sub, eff_st).
+template<int SubPerBlock = 0>
+__device__ __forceinline__ void resolve_tiered_linear_slot(
+    int linear_slot,
+    int block_size,
+    int slot_tokens,
+    int& out_virt_sub,
+    int& out_in_sub,
+    int& out_eff_st
+) {
+    if constexpr (SubPerBlock == 4) {
+        if (block_size == 16) {
+            out_eff_st = 4;
+            out_virt_sub = linear_slot >> 2;
+            out_in_sub = linear_slot & 3;
+            return;
+        }
+        out_eff_st = block_size >> 2;
+        out_virt_sub = linear_slot / out_eff_st;
+        out_in_sub = linear_slot % out_eff_st;
+    } else if constexpr (SubPerBlock == 1) {
+        out_eff_st = block_size;
+        out_virt_sub = (block_size == 16) ? (linear_slot >> 4) : (linear_slot / block_size);
+        out_in_sub = (block_size == 16) ? (linear_slot & 15) : (linear_slot % block_size);
+    } else {
+        out_eff_st = (slot_tokens > 0) ? slot_tokens : block_size;
+        out_virt_sub = (out_eff_st == 4) ? (linear_slot >> 2) : (linear_slot / out_eff_st);
+        out_in_sub = (out_eff_st == 4) ? (linear_slot & 3) : (linear_slot % out_eff_st);
+    }
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -385,9 +473,10 @@ using sparse_index::select_topk;
 
 // Qwen4 QK-Norm (+1) + Partial RoPE + Group-32 INT4 Paged KV Scatter (head_dim == 256).
 // When Tiered == true, performs write-through to authoritative mapped host backing
-// (host_k_cache / host_v_cache) and mirrors in-place into GPU hot slots when resident.
+// (host_k_cache / host_v_cache) in contiguous sub-slot layout [slot, NKV, slot_tokens]
+// and mirrors in-place into GPU hot slots when virt_to_gpu[virt_sub] >= 0.
 // Grid: (T, NH + NKV), Block: 256 (8 warps, 1 warp per 32-dim quantization group).
-template<bool Tiered = false>
+template<bool Tiered = false, int SubPerBlock = 0>
 __global__ void qk_norm_rope_cache_int4_kernel(
     const fp16* __restrict__ qg_buf, // [T, NH * 2 * 256]
     const fp16* __restrict__ k_raw,  // [T, NKV * 256]
@@ -406,7 +495,8 @@ __global__ void qk_norm_rope_cache_int4_kernel(
     const ushort2* __restrict__ image_grid = nullptr, uint8_t mrope_h = 0, uint8_t mrope_w = 0,
     QuantTileD256* __restrict__ host_k_cache = nullptr,
     QuantTileD256* __restrict__ host_v_cache = nullptr,
-    const int32_t* __restrict__ virt_to_gpu = nullptr
+    const int32_t* __restrict__ virt_to_gpu = nullptr,
+    int slot_tokens = 0
 ) {
     const int t = blockIdx.x;
     const int h = blockIdx.y; // 0..NH-1 -> Q/Gate, NH..NH+NKV-1 -> K/V
@@ -481,19 +571,21 @@ __global__ void qk_norm_rope_cache_int4_kernel(
 
         const float out_v = __half2float(v_raw[kv_in]);
         const int slot = slot_mapping[t];
-        const int blk = slot / block_size;
-        const int off = slot % block_size;
         if constexpr (!Tiered) {
+            const int blk = slot / block_size;
+            const int off = slot % block_size;
             const size_t dst_tile = (static_cast<size_t>(blk) * NKV + kh) * block_size + off;
             quantize_write_group32(out_k, k_cache + dst_tile, wid, lane);
             quantize_write_group32(out_v, v_cache + dst_tile, wid, lane);
         } else {
-            const size_t host_tile = (static_cast<size_t>(blk) * NKV + kh) * block_size + off;
-            const int32_t gpu_blk = virt_to_gpu[blk];
+            int virt_sub, in_sub, eff_st;
+            resolve_tiered_linear_slot<SubPerBlock>(slot, block_size, slot_tokens, virt_sub, in_sub, eff_st);
+            const size_t host_tile = tiered_tile_index(virt_sub, kh, in_sub, NKV, eff_st);
+            const int32_t gpu_slot = virt_to_gpu[virt_sub];
             QuantTileD256* gpu_k_dst = nullptr;
             QuantTileD256* gpu_v_dst = nullptr;
-            if (gpu_blk >= 0) {
-                const size_t gpu_tile = (static_cast<size_t>(gpu_blk) * NKV + kh) * block_size + off;
+            if (gpu_slot >= 0) {
+                const size_t gpu_tile = tiered_tile_index(gpu_slot, kh, in_sub, NKV, eff_st);
                 gpu_k_dst = k_cache + gpu_tile;
                 gpu_v_dst = v_cache + gpu_tile;
             }
@@ -530,10 +622,11 @@ __device__ __forceinline__ float load_rotated_q_d256_int4(
 
 // Vectorized GQA-8 Split-K paged attention over Group-32 INT4 KV for head_dim == 256.
 // Supports both dense and QSA sparse attention; graph-safe (reads context_lens/sel_counts on device).
-// When Tiered == true, resolves virt_to_gpu[phys_blk] once per tile: hot blocks stream via cp.async
-// from GPU HBM (`k_cache`/`v_cache`); cold blocks fall back seamlessly to mapped host loads.
+// When Tiered == true, resolves virt_to_gpu[virt_sub] per sub-slot (layout [slot, NKV, slot_tokens]):
+// hot sub-slots stream via cp.async from GPU HBM (`k_cache`/`v_cache`); cold sub-slots fall back
+// seamlessly to mapped host loads.
 // Grid: (T, num_heads / 8, partitions), Block: 256.
-template<bool Sparse, bool Split, bool Tiered = false>
+template<bool Sparse, bool Split, bool Tiered = false, int SubPerBlock = 0>
 __global__ void paged_attention_d256_gqa8_int4_kernel(
     const fp16* __restrict__ q_buf,
     const QuantTileD256* __restrict__ k_cache,
@@ -549,7 +642,8 @@ __global__ void paged_attention_d256_gqa8_int4_kernel(
     int block_size, int max_blocks_per_seq, int cr, int block_topk,
     const QuantTileD256* __restrict__ host_k_cache = nullptr,
     const QuantTileD256* __restrict__ host_v_cache = nullptr,
-    const int32_t* __restrict__ virt_to_gpu = nullptr
+    const int32_t* __restrict__ virt_to_gpu = nullptr,
+    int slot_tokens = 0
 ) {
     const int t = blockIdx.x;
     const int grp = blockIdx.y;
@@ -636,9 +730,9 @@ __global__ void paged_attention_d256_gqa8_int4_kernel(
             } else {
                 kv_pos = start + local_i;
             }
-            int phys_blk = (block_size == 16) ? seq_blocks[kv_pos >> 4] : seq_blocks[kv_pos / block_size];
-            int blk_off = (block_size == 16) ? (kv_pos & 15) : (kv_pos % block_size);
             if constexpr (!Tiered) {
+                int phys_blk = (block_size == 16) ? seq_blocks[kv_pos >> 4] : seq_blocks[kv_pos / block_size];
+                int blk_off = (block_size == 16) ? (kv_pos & 15) : (kv_pos % block_size);
                 size_t kv_tile = (static_cast<size_t>(phys_blk) * num_kv_heads + kv_head) * block_size + blk_off;
                 if (lane < 9) {
                     cp_async_cg(reinterpret_cast<uint4*>(&smem_k[buf][wid]) + lane,
@@ -649,9 +743,12 @@ __global__ void paged_attention_d256_gqa8_int4_kernel(
                                 reinterpret_cast<const uint4*>(v_cache + kv_tile) + v_lane);
                 }
             } else {
-                const int32_t gpu_blk = virt_to_gpu[phys_blk];
-                if (gpu_blk >= 0) {
-                    size_t kv_tile = (static_cast<size_t>(gpu_blk) * num_kv_heads + kv_head) * block_size + blk_off;
+                int virt_sub, in_sub, eff_st;
+                resolve_tiered_subslot<SubPerBlock>(
+                    seq_blocks, kv_pos, block_size, slot_tokens, virt_sub, in_sub, eff_st);
+                const int32_t gpu_slot = virt_to_gpu[virt_sub];
+                if (gpu_slot >= 0) {
+                    size_t kv_tile = tiered_tile_index(gpu_slot, kv_head, in_sub, num_kv_heads, eff_st);
                     if (lane < 9) {
                         cp_async_cg(reinterpret_cast<uint4*>(&smem_k[buf][wid]) + lane,
                                     reinterpret_cast<const uint4*>(k_cache + kv_tile) + lane);
@@ -661,7 +758,7 @@ __global__ void paged_attention_d256_gqa8_int4_kernel(
                                     reinterpret_cast<const uint4*>(v_cache + kv_tile) + v_lane);
                     }
                 } else {
-                    size_t kv_tile = (static_cast<size_t>(phys_blk) * num_kv_heads + kv_head) * block_size + blk_off;
+                    size_t kv_tile = tiered_tile_index(virt_sub, kv_head, in_sub, num_kv_heads, eff_st);
                     if (lane < 9) {
                         reinterpret_cast<uint4*>(&smem_k[buf][wid])[lane] =
                             reinterpret_cast<const uint4*>(host_k_cache + kv_tile)[lane];
@@ -754,7 +851,7 @@ __global__ void paged_attention_d256_gqa8_int4_kernel(
 
 // Warp-per-head fallback for head_dim == 256 when GQA ratio is not a multiple of 8.
 // Grid: (T, num_heads), Block: 32.
-template<bool Sparse, bool Tiered = false>
+template<bool Sparse, bool Tiered = false, int SubPerBlock = 0>
 __global__ void paged_attention_d256_generic_int4_kernel(
     const fp16* __restrict__ q_buf,
     const QuantTileD256* __restrict__ k_cache,
@@ -769,7 +866,8 @@ __global__ void paged_attention_d256_generic_int4_kernel(
     int block_size, int max_blocks_per_seq, int cr, int block_topk,
     const QuantTileD256* __restrict__ host_k_cache = nullptr,
     const QuantTileD256* __restrict__ host_v_cache = nullptr,
-    const int32_t* __restrict__ virt_to_gpu = nullptr
+    const int32_t* __restrict__ virt_to_gpu = nullptr,
+    int slot_tokens = 0
 ) {
     const int t = blockIdx.x;
     const int head = blockIdx.y;
@@ -795,23 +893,7 @@ __global__ void paged_attention_d256_generic_int4_kernel(
 
     const int32_t* seq_blocks = block_tables + static_cast<size_t>(s) * max_blocks_per_seq;
 
-    auto attend_pos = [&](int kv_pos) {
-        int phys_blk = seq_blocks[kv_pos / block_size];
-        int blk_off = kv_pos % block_size;
-        const QuantTileD256* k_src = k_cache;
-        const QuantTileD256* v_src = v_cache;
-        int resolved_blk = phys_blk;
-        if constexpr (Tiered) {
-            const int32_t gpu_blk = virt_to_gpu[phys_blk];
-            if (gpu_blk >= 0) {
-                resolved_blk = gpu_blk;
-            } else {
-                k_src = host_k_cache;
-                v_src = host_v_cache;
-            }
-        }
-        size_t kv_tile = (static_cast<size_t>(resolved_blk) * num_kv_heads + kv_head) * block_size + blk_off;
-
+    auto attend_tile = [&](const QuantTileD256* k_src, const QuantTileD256* v_src, size_t kv_tile) {
         uint32_t k_word = k_src[kv_tile].packed[lane];
         float k_step = __half2float(k_src[kv_tile].scales[group_idx]) * 0.125f;
         float dot_q = q_bias_lane;
@@ -838,6 +920,24 @@ __global__ void paged_attention_d256_generic_int4_kernel(
         }
     };
 
+    auto attend_pos = [&](int kv_pos) {
+        if constexpr (!Tiered) {
+            int phys_blk = seq_blocks[kv_pos / block_size];
+            int blk_off = kv_pos % block_size;
+            size_t kv_tile = (static_cast<size_t>(phys_blk) * num_kv_heads + kv_head) * block_size + blk_off;
+            attend_tile(k_cache, v_cache, kv_tile);
+        } else {
+            int virt_sub, in_sub, eff_st;
+            resolve_tiered_subslot<SubPerBlock>(
+                seq_blocks, kv_pos, block_size, slot_tokens, virt_sub, in_sub, eff_st);
+            const int32_t gpu_slot = virt_to_gpu[virt_sub];
+            const QuantTileD256* k_src = (gpu_slot >= 0) ? k_cache : host_k_cache;
+            const QuantTileD256* v_src = (gpu_slot >= 0) ? v_cache : host_v_cache;
+            const int32_t resolved = (gpu_slot >= 0) ? gpu_slot : virt_sub;
+            attend_tile(k_src, v_src, tiered_tile_index(resolved, kv_head, in_sub, num_kv_heads, eff_st));
+        }
+    };
+
     if (attend_len > 0) {
         if constexpr (Sparse) {
             int n_sel = sel_counts[t];
@@ -845,9 +945,44 @@ __global__ void paged_attention_d256_generic_int4_kernel(
                 for (int kv_pos = 0; kv_pos < attend_len; ++kv_pos) attend_pos(kv_pos);
             } else {
                 const int32_t* sb = sel_blocks + static_cast<size_t>(t) * block_topk;
-                for (int i = 0; i < n_sel; ++i) {
-                    int base = sb[i] * cr;
-                    for (int off = 0; off < cr; ++off) attend_pos(base + off);
+                if constexpr (Tiered) {
+                    const int eff_st_hint = (SubPerBlock == 4)
+                        ? ((block_size == 16) ? 4 : (block_size >> 2))
+                        : ((SubPerBlock == 1) ? block_size : ((slot_tokens > 0) ? slot_tokens : block_size));
+                    if (eff_st_hint == cr) {
+                        // 1:1 pool-to-sub-slot fast path: single virt_to_gpu lookup per selected pool!
+                        const int spb = block_size / cr;
+                        for (int i = 0; i < n_sel; ++i) {
+                            const int p = sb[i];
+                            const int phys_blk = (block_size == 16 && cr == 4)
+                                ? seq_blocks[p >> 2]
+                                : seq_blocks[p / spb];
+                            const int sub_off = (block_size == 16 && cr == 4)
+                                ? (p & 3)
+                                : (p % spb);
+                            const int virt_sub = (block_size == 16 && cr == 4)
+                                ? ((phys_blk << 2) | sub_off)
+                                : (phys_blk * spb + sub_off);
+                            const int32_t gpu_slot = virt_to_gpu[virt_sub];
+                            const QuantTileD256* k_src = (gpu_slot >= 0) ? k_cache : host_k_cache;
+                            const QuantTileD256* v_src = (gpu_slot >= 0) ? v_cache : host_v_cache;
+                            const int32_t resolved = (gpu_slot >= 0) ? gpu_slot : virt_sub;
+                            const size_t base_tile = tiered_tile_index(resolved, kv_head, 0, num_kv_heads, cr);
+                            for (int off = 0; off < cr; ++off) {
+                                attend_tile(k_src, v_src, base_tile + static_cast<size_t>(off));
+                            }
+                        }
+                    } else {
+                        for (int i = 0; i < n_sel; ++i) {
+                            int base = sb[i] * cr;
+                            for (int off = 0; off < cr; ++off) attend_pos(base + off);
+                        }
+                    }
+                } else {
+                    for (int i = 0; i < n_sel; ++i) {
+                        int base = sb[i] * cr;
+                        for (int off = 0; off < cr; ++off) attend_pos(base + off);
+                    }
                 }
                 int tail_start = (attend_len / cr) * cr;
                 for (int kv_pos = tail_start; kv_pos < attend_len; ++kv_pos) attend_pos(kv_pos);

@@ -5,6 +5,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <climits>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +16,8 @@
 #include <vector>
 
 namespace tiered_cache {
+
+using qwen4_kv::tiered_tile_index;
 
 // ============================================================================
 // Reusable GPU-Autonomous 2-Tier Slot Cache (GPU Hot L1 + Host Mapped Pinned L2)
@@ -39,7 +43,16 @@ constexpr uint32_t MIN_GPU_KV_BLOCKS = 1024u;
 constexpr uint32_t AUTO_TIER_TRIGGER_BLOCKS = 16384u; // > 256K tokens (block_size = 16)
 constexpr uint32_t AUTO_GPU_KV_BLOCKS = 4096u;        // 64K hot tokens on GPU
 
-// Generic translation & Clock-LRU metadata view reusable across KV blocks and MoE experts.
+// GPU-autonomous adaptive cache_bonus closed-loop controller parameters.
+// Production default target_promotes=512 keeps cache_bonus==0.0f under normal single-request
+// decode (~15-80 misses << 512) while smoothly activating under multi-request thrashing (> 512).
+constexpr uint32_t DEFAULT_TARGET_PROMOTES = 512u;
+constexpr float CACHE_BONUS_STEP_UP = 0.25f;
+constexpr float CACHE_BONUS_STEP_DOWN = 0.05f;
+constexpr float CACHE_BONUS_DECAY = 0.9f;
+constexpr float CACHE_BONUS_MAX = 8.0f;
+
+// Generic translation & Clock-LRU metadata view reusable across KV sub-slots and MoE experts.
 struct TieredSlotTableView {
     int32_t* virt_to_gpu;   // [num_virt_slots], -1 if cold on Host, >= 0 GPU slot if resident
     int32_t* gpu_to_virt;   // [num_gpu_slots],  -1 if free, else owning virt_slot
@@ -57,28 +70,43 @@ struct PromotePair {
 };
 
 // Lightweight POD passed by value into Qwen4 INT4 KV write / attention / promote kernels.
+// Contiguous sub-slot layout: [num_slots, nkv, slot_tokens] of QuantTileD256 on both GPU and Host.
 struct TieredKvLayerView {
-    qwen4_kv::QuantTileD256* gpu_k;   // [num_gpu_blocks, nkv, block_size]
-    qwen4_kv::QuantTileD256* gpu_v;   // [num_gpu_blocks, nkv, block_size]
-    qwen4_kv::QuantTileD256* host_k;  // [num_virt_blocks, nkv, block_size] (mapped pinned dev ptr)
-    qwen4_kv::QuantTileD256* host_v;  // [num_virt_blocks, nkv, block_size] (mapped pinned dev ptr)
-    int32_t* virt_to_gpu;             // [num_virt_blocks]
-    int32_t* gpu_to_virt;             // [num_gpu_blocks]
-    uint32_t* ref_bits;               // [num_gpu_blocks]
-    uint32_t* pin_epoch;              // [num_gpu_blocks]
+    qwen4_kv::QuantTileD256* gpu_k;   // [num_gpu_slots, nkv, slot_tokens]
+    qwen4_kv::QuantTileD256* gpu_v;   // [num_gpu_slots, nkv, slot_tokens]
+    qwen4_kv::QuantTileD256* host_k;  // [num_virt_slots, nkv, slot_tokens] (mapped pinned dev ptr)
+    qwen4_kv::QuantTileD256* host_v;  // [num_virt_slots, nkv, slot_tokens] (mapped pinned dev ptr)
+    int32_t* virt_to_gpu;             // [num_virt_slots]
+    int32_t* gpu_to_virt;             // [num_gpu_slots]
+    uint32_t* ref_bits;               // [num_gpu_slots]
+    uint32_t* pin_epoch;              // [num_gpu_slots]
     uint32_t* clock_hand;             // [1]
     uint32_t* cur_epoch;              // [1]
-    int num_gpu_blocks;
-    int num_virt_blocks;
+    float* cache_bonus;               // [1] per-layer adaptive cache bonus (0.0f when uncontended)
+    int num_gpu_slots;
+    int num_virt_slots;
+    int block_size;
+    int slot_tokens;
+    int sub_per_block;
+    uint32_t slot_bytes;              // bytes per plane per physical sub-slot
+    uint32_t target_promotes;         // cold miss budget per step (0 disables adaptive updates)
 
     __host__ __device__ __forceinline__ bool valid() const {
         return gpu_k != nullptr && host_k != nullptr && virt_to_gpu != nullptr;
     }
 
+    __host__ __device__ __forceinline__ int num_gpu_blocks() const {
+        return (sub_per_block > 0) ? (num_gpu_slots / sub_per_block) : num_gpu_slots;
+    }
+
+    __host__ __device__ __forceinline__ int num_virt_blocks() const {
+        return (sub_per_block > 0) ? (num_virt_slots / sub_per_block) : num_virt_slots;
+    }
+
     __host__ __device__ __forceinline__ TieredSlotTableView table() const {
         return TieredSlotTableView{
             virt_to_gpu, gpu_to_virt, ref_bits, pin_epoch, clock_hand, cur_epoch,
-            num_gpu_blocks, num_virt_blocks
+            num_gpu_slots, num_virt_slots
         };
     }
 };
@@ -126,17 +154,21 @@ __device__ __forceinline__ int clock_claim_slot(
 // GPU-Autonomous Sparse / Dense KV Promotion Kernels (CUDA Graph Safe)
 // ============================================================================
 
-constexpr int PROMOTE_MAX_COLD_QUEUE = 4096;
+constexpr int PROMOTE_MAX_COLD_QUEUE = 8192;
 constexpr int PROMOTE_MAX_QUERY_ROWS = 32;
 constexpr int PROMOTE_COPY_GRID = 64;
 
-// Step A: Parallel hit-pinning + Clock-LRU eviction planning for one KV layer.
+// Step A: Parallel hit-pinning + sub-block Clock-LRU eviction planning + adaptive cache_bonus
+// closed-loop controller for one KV layer.
 // Grid: 1, Block: 256.
-// - Marks all already-resident selected/tail blocks hot (`ref_bits = 1`, `pin_epoch = cur_epoch`)
+// - Marks all already-resident selected/tail sub-slots hot (`ref_bits = 1`, `pin_epoch = cur_epoch`)
 //   in parallel across all 256 threads.
-// - Collects cold misses (`virt_to_gpu[vb] < 0`) into shared memory, prioritizing active tail
-//   blocks first, then deduplicates and binds victim GPU slots via Clock-LRU in thread 0.
-// - Emits `(virt_blk, gpu_slot)` copy descriptors into `d_promote_list[0..*d_promote_count)`.
+// - Collects cold misses (`virt_to_gpu[virt_sub] < 0`) into shared memory, prioritizing active tail
+//   sub-slots first. When `*view.cache_bonus > 0.0f` and `score_scratch` is supplied, skips
+//   enqueueing cold QSA sub-slots whose score does not exceed `row_hot_floor + *view.cache_bonus`
+//   (unpromoted cold sub-slots still attend with exact accuracy via zero-copy Mapped Host reads).
+// - Deduplicates and binds victim GPU slots via Clock-LRU in thread 0, then updates `*view.cache_bonus`.
+// - Emits `(virt_sub, gpu_slot)` copy descriptors into `d_promote_list[0..*d_promote_count)`.
 template <bool Sparse>
 __global__ void tiered_kv_promote_plan_kernel(
     TieredKvLayerView view,
@@ -148,12 +180,21 @@ __global__ void tiered_kv_promote_plan_kernel(
     PromotePair* __restrict__ d_promote_list,
     uint32_t* __restrict__ d_promote_count,
     int T, int num_seqs, int max_blocks_per_seq,
-    int block_size, int cr, int block_topk, int max_promotes
+    int block_size, int cr, int block_topk, int max_promotes,
+    const uint32_t* __restrict__ score_scratch = nullptr,
+    int max_pools = 0,
+    int score_t_offset = 0
 ) {
     const int tid = threadIdx.x;
     __shared__ uint32_t s_epoch;
     __shared__ uint32_t s_wrapped;
     __shared__ uint32_t s_cold_cnt;
+    __shared__ uint32_t s_raw_cold_cnt;
+    __shared__ uint32_t s_has_sparse_row;
+    __shared__ float s_cur_bonus;
+    __shared__ float s_warp_min[8];
+    __shared__ uint32_t s_row_has_hot;
+    __shared__ float s_row_hot_floor;
     __shared__ int32_t s_cold_queue[PROMOTE_MAX_COLD_QUEUE];
 
     if (tid == 0) {
@@ -168,34 +209,56 @@ __global__ void tiered_kv_promote_plan_kernel(
         s_epoch = ep;
         s_wrapped = wrapped;
         s_cold_cnt = 0u;
+        s_raw_cold_cnt = 0u;
+        s_has_sparse_row = 0u;
+        s_cur_bonus = (view.cache_bonus != nullptr && view.target_promotes > 0u)
+            ? (*view.cache_bonus)
+            : 0.0f;
     }
     __syncthreads();
     if (s_wrapped != 0u) {
-        for (int g = tid; g < view.num_gpu_blocks; g += blockDim.x) {
+        for (int g = tid; g < view.num_gpu_slots; g += blockDim.x) {
             view.pin_epoch[g] = 0u;
         }
         __syncthreads();
     }
 
     const uint32_t epoch = s_epoch;
-    const int n_virt = view.num_virt_blocks;
+    const int n_virt = view.num_virt_slots;
+    const int n_gpu = view.num_gpu_slots;
+    const int eff_st = (view.slot_tokens > 0) ? view.slot_tokens : block_size;
+    const int spb = (view.sub_per_block > 0) ? view.sub_per_block : (block_size / eff_st);
+    const float cur_bonus = s_cur_bonus;
 
-    auto touch_block = [&](int32_t vb) {
-        if (vb < 0 || vb >= n_virt) return;
-        const int32_t g = view.virt_to_gpu[vb];
+    auto touch_slot = [&](int32_t vs) {
+        if (vs < 0 || vs >= n_virt) return;
+        const int32_t g = view.virt_to_gpu[vs];
         if (g >= 0) {
-            // Atomic hit updates avoid concurrent non-atomic stores when multiple pools/rows hit the same block.
+            // Atomic hit updates avoid concurrent non-atomic stores when multiple pools/rows hit the same sub-slot.
             atomicExch(&view.ref_bits[g], 1u);
             atomicExch(&view.pin_epoch[g], epoch);
         } else {
+            atomicAdd(&s_raw_cold_cnt, 1u);
             const uint32_t idx = atomicAdd(&s_cold_cnt, 1u);
             if (idx < static_cast<uint32_t>(PROMOTE_MAX_COLD_QUEUE)) {
-                s_cold_queue[idx] = vb;
+                s_cold_queue[idx] = vs;
             }
         }
     };
 
-    // 1. Always prioritize newly written / active tail blocks for every sequence so
+    auto touch_logical_sub = [&](const int32_t* bt, int ls) {
+        const int lb = (spb == 4) ? (ls >> 2) : (ls / spb);
+        const int sub_off = (spb == 4) ? (ls & 3) : (ls % spb);
+        if (lb >= 0 && lb < max_blocks_per_seq) {
+            const int32_t pb = bt[lb];
+            if (pb >= 0) {
+                const int32_t vs = (spb == 4) ? ((pb << 2) | sub_off) : (pb * spb + sub_off);
+                touch_slot(vs);
+            }
+        }
+    };
+
+    // 1. Always prioritize newly written / active tail sub-slots for every sequence so
     //    recent decode/verify tokens remain GPU-hot for write-through and tail attention.
     for (int s = 0; s < num_seqs; ++s) {
         const int q_start = static_cast<int>(query_starts[s]);
@@ -205,12 +268,12 @@ __global__ void tiered_kv_promote_plan_kernel(
         if (ctx_len <= 0 || q_len <= 0) continue;
         const int32_t* bt = block_tables + static_cast<size_t>(s) * max_blocks_per_seq;
         const int first_pos = max(0, ctx_len - q_len);
-        const int blk_lo = first_pos / block_size;
-        const int blk_hi = (ctx_len - 1) / block_size;
+        const int sub_lo = (eff_st == 4) ? (first_pos >> 2) : (first_pos / eff_st);
+        const int sub_hi = (eff_st == 4) ? ((ctx_len - 1) >> 2) : ((ctx_len - 1) / eff_st);
         // Cap tail scan per sequence for huge prefill chunks so cold queue retains room for QSA pools.
-        const int tail_start = max(blk_lo, blk_hi - 63);
-        for (int lb = tail_start + tid; lb <= blk_hi; lb += blockDim.x) {
-            if (lb < max_blocks_per_seq) touch_block(bt[lb]);
+        const int tail_start = max(sub_lo, sub_hi - 63);
+        for (int ls = tail_start + tid; ls <= sub_hi; ls += blockDim.x) {
+            touch_logical_sub(bt, ls);
         }
     }
     __syncthreads();
@@ -220,16 +283,45 @@ __global__ void tiered_kv_promote_plan_kernel(
         for (int s = 0; s < num_seqs; ++s) {
             const int ctx_len = static_cast<int>(context_lens[s]);
             if (ctx_len <= 0) continue;
-            const int num_blks = min(max_blocks_per_seq, (ctx_len + block_size - 1) / block_size);
+            const int max_subs = max_blocks_per_seq * spb;
+            const int num_subs = min(max_subs, (ctx_len + eff_st - 1) / eff_st);
             const int32_t* bt = block_tables + static_cast<size_t>(s) * max_blocks_per_seq;
-            for (int lb = tid; lb < num_blks; lb += blockDim.x) {
-                touch_block(bt[lb]);
+            for (int ls = tid; ls < num_subs; ls += blockDim.x) {
+                touch_logical_sub(bt, ls);
             }
         }
     } else {
+        auto resolve_pool_sub = [&](const int32_t* bt, int32_t pool_id) -> int32_t {
+            if (pool_id < 0) return -1;
+            if (block_size == 16 && cr == 4 && eff_st == 4 && spb == 4) {
+                const int lb = pool_id >> 2;
+                if (lb >= max_blocks_per_seq) return -1;
+                const int32_t pb = bt[lb];
+                return (pb >= 0) ? ((pb << 2) | (pool_id & 3)) : -1;
+            }
+            if (eff_st == cr) {
+                const int lb = pool_id / spb;
+                if (lb >= max_blocks_per_seq) return -1;
+                const int32_t pb = bt[lb];
+                return (pb >= 0) ? (pb * spb + (pool_id % spb)) : -1;
+            }
+            const int64_t kv_pos = static_cast<int64_t>(pool_id) * cr;
+            const int lb = (block_size == 16)
+                ? static_cast<int>(kv_pos >> 4)
+                : static_cast<int>(kv_pos / block_size);
+            if (lb < 0 || lb >= max_blocks_per_seq) return -1;
+            const int32_t pb = bt[lb];
+            if (pb < 0) return -1;
+            const int blk_off = (block_size == 16)
+                ? static_cast<int>(kv_pos & 15)
+                : static_cast<int>(kv_pos % block_size);
+            return pb * spb + (blk_off / eff_st);
+        };
+        const int subs_per_pool = (eff_st < cr) ? (cr / eff_st) : 1;
+
         // For decode/verify (T <= 32), inspect every query token. For large prefill chunks (T > 32),
         // sample strided query rows so the shared working set is promoted in bounded time while any
-        // unpromoted cold blocks read seamlessly from mapped host memory.
+        // unpromoted cold sub-slots read seamlessly from mapped host memory.
         const int row_count = min(T, PROMOTE_MAX_QUERY_ROWS);
         const int row_stride = (T <= PROMOTE_MAX_QUERY_ROWS) ? 1 : max(1, T / PROMOTE_MAX_QUERY_ROWS);
         for (int r = 0; r < row_count; ++r) {
@@ -243,86 +335,191 @@ __global__ void tiered_kv_promote_plan_kernel(
             const int32_t* bt = block_tables + static_cast<size_t>(s) * max_blocks_per_seq;
             const int n_sel = sel_counts[t];
             if (n_sel < 0) {
-                // Dense fallback below QSA sparse threshold (<= 2051 tokens -> <= 129 blocks).
-                const int num_blks = min(max_blocks_per_seq, (attend_len + block_size - 1) / block_size);
-                for (int lb = tid; lb < num_blks; lb += blockDim.x) {
-                    touch_block(bt[lb]);
+                // Dense fallback below QSA sparse threshold.
+                const int max_subs = max_blocks_per_seq * spb;
+                const int num_subs = min(max_subs, (attend_len + eff_st - 1) / eff_st);
+                for (int ls = tid; ls < num_subs; ls += blockDim.x) {
+                    touch_logical_sub(bt, ls);
                 }
             } else {
+                if (tid == 0) s_has_sparse_row = 1u;
                 const int capped_sel = min(n_sel, block_topk);
                 const int32_t* sb = sel_blocks + static_cast<size_t>(t) * block_topk;
-                for (int k = tid; k < capped_sel; k += blockDim.x) {
-                    const int64_t kv_pos = static_cast<int64_t>(sb[k]) * cr;
-                    const int lb = (block_size == 16)
-                        ? static_cast<int>(kv_pos >> 4)
-                        : static_cast<int>(kv_pos / block_size);
-                    if (lb >= 0 && lb < max_blocks_per_seq) {
-                        touch_block(bt[lb]);
+                const bool use_bonus_filter =
+                    (cur_bonus > 0.0f) && (score_scratch != nullptr) &&
+                    (max_pools > 0) && (t >= score_t_offset);
+
+                if (!use_bonus_filter) {
+                    for (int k = tid; k < capped_sel; k += blockDim.x) {
+                        const int32_t vs0 = resolve_pool_sub(bt, sb[k]);
+                        if (vs0 >= 0) {
+                            for (int d = 0; d < subs_per_pool; ++d) {
+                                touch_slot(vs0 + d);
+                            }
+                        }
                     }
+                } else {
+                    const uint32_t* row_scores =
+                        score_scratch + static_cast<size_t>(t - score_t_offset) * max_pools;
+                    float my_min = INFINITY;
+                    for (int k = tid; k < capped_sel; k += blockDim.x) {
+                        const int32_t p = sb[k];
+                        const int32_t vs0 = resolve_pool_sub(bt, p);
+                        if (vs0 < 0 || vs0 >= n_virt) continue;
+                        bool all_hot = true;
+                        for (int d = 0; d < subs_per_pool; ++d) {
+                            const int32_t vs = vs0 + d;
+                            if (vs >= n_virt) { all_hot = false; break; }
+                            const int32_t g = view.virt_to_gpu[vs];
+                            if (g >= 0) {
+                                atomicExch(&view.ref_bits[g], 1u);
+                                atomicExch(&view.pin_epoch[g], epoch);
+                            } else {
+                                all_hot = false;
+                            }
+                        }
+                        if (all_hot && p >= 0 && p < max_pools) {
+                            my_min = fminf(my_min, __uint_as_float(row_scores[p]));
+                        }
+                    }
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        my_min = fminf(my_min, __shfl_xor_sync(0xffffffffu, my_min, off));
+                    }
+                    const int lane = tid & 31;
+                    const int wid = tid >> 5;
+                    if (lane == 0) s_warp_min[wid] = my_min;
+                    __syncthreads();
+                    if (wid == 0) {
+                        float wmin = (lane < 8) ? s_warp_min[lane] : INFINITY;
+                        #pragma unroll
+                        for (int off = 4; off > 0; off >>= 1) {
+                            wmin = fminf(wmin, __shfl_xor_sync(0xffffffffu, wmin, off));
+                        }
+                        if (lane == 0) {
+                            const bool has_hot = isfinite(wmin);
+                            s_row_has_hot = has_hot ? 1u : 0u;
+                            s_row_hot_floor = has_hot ? wmin : 0.0f;
+                        }
+                    }
+                    __syncthreads();
+
+                    const bool has_hot = (s_row_has_hot != 0u);
+                    const float threshold = s_row_hot_floor + cur_bonus;
+                    for (int k = tid; k < capped_sel; k += blockDim.x) {
+                        const int32_t p = sb[k];
+                        const int32_t vs0 = resolve_pool_sub(bt, p);
+                        if (vs0 < 0 || vs0 >= n_virt) continue;
+                        const float sc = (p >= 0 && p < max_pools)
+                            ? __uint_as_float(row_scores[p])
+                            : INFINITY;
+                        const bool admit = !has_hot || (sc > threshold);
+                        for (int d = 0; d < subs_per_pool; ++d) {
+                            const int32_t vs = vs0 + d;
+                            if (vs >= n_virt) break;
+                            if (view.virt_to_gpu[vs] < 0) {
+                                atomicAdd(&s_raw_cold_cnt, 1u);
+                                if (admit) {
+                                    const uint32_t idx = atomicAdd(&s_cold_cnt, 1u);
+                                    if (idx < static_cast<uint32_t>(PROMOTE_MAX_COLD_QUEUE)) {
+                                        s_cold_queue[idx] = vs;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    __syncthreads();
                 }
             }
         }
     }
     __syncthreads();
 
-    // 3. Single-thread Clock-LRU victim allocation & O(1) deduplication over cold misses.
+    // 3. Single-thread Clock-LRU victim allocation, O(1) deduplication & closed-loop cache_bonus update.
     if (tid == 0) {
         const uint32_t cold_n = min(s_cold_cnt, static_cast<uint32_t>(PROMOTE_MAX_COLD_QUEUE));
-        const int cap = min(max_promotes, view.num_gpu_blocks);
+        const int cap = min(max_promotes, n_gpu);
         const TieredSlotTableView tab = view.table();
         uint32_t hand = *view.clock_hand;
         int num_promotes = 0;
 
         for (uint32_t i = 0; i < cold_n && num_promotes < cap; ++i) {
-            const int32_t vb = s_cold_queue[i];
-            // Deduplicate: an earlier occurrence in s_cold_queue may have already promoted `vb`.
-            if (view.virt_to_gpu[vb] >= 0) continue;
-            const int slot = clock_claim_slot(tab, vb, epoch, hand);
+            const int32_t vs = s_cold_queue[i];
+            // Deduplicate: an earlier occurrence in s_cold_queue may have already promoted `vs`.
+            if (view.virt_to_gpu[vs] >= 0) continue;
+            const int slot = clock_claim_slot(tab, vs, epoch, hand);
             if (slot < 0) break; // All GPU slots are pinned for this step; fallback to mapped host.
-            d_promote_list[num_promotes++] = PromotePair{vb, slot};
+            d_promote_list[num_promotes++] = PromotePair{vs, slot};
         }
         *view.clock_hand = hand;
         *d_promote_count = static_cast<uint32_t>(num_promotes);
+
+        if constexpr (Sparse) {
+            if (s_has_sparse_row != 0u && view.cache_bonus != nullptr && view.target_promotes > 0u) {
+                float b = cur_bonus;
+                if (s_raw_cold_cnt > view.target_promotes) {
+                    b = fminf(CACHE_BONUS_MAX, b + CACHE_BONUS_STEP_UP);
+                } else {
+                    b = fmaxf(0.0f, b * CACHE_BONUS_DECAY - CACHE_BONUS_STEP_DOWN);
+                }
+                *view.cache_bonus = b;
+            }
+        }
     }
 }
 
-// Step B: Coalesced 128-bit `uint4` H2D copy of promoted blocks (Host Mapped -> GPU HBM).
+// Step B: Generic coalesced 128-bit `uint4` H2D copy of promoted slots (Host Mapped -> GPU HBM).
+// Decoupled from KV tile types: operates on 1 or 2 generic 16-byte-aligned planes of `u4_per_plane_slot`
+// uint4 elements per slot (`slot_bytes / 16`). Reusable for both K+V sub-slots and single-plane MoE experts.
 // Grid: fixed (e.g. PROMOTE_COPY_GRID), Block: 256 -> 100% CUDA Graph compatible.
 __global__ void tiered_kv_promote_copy_kernel(
-    TieredKvLayerView view,
+    const void* __restrict__ host_plane0,
+    void* __restrict__ gpu_plane0,
+    const void* __restrict__ host_plane1,
+    void* __restrict__ gpu_plane1,
     const PromotePair* __restrict__ promote_list,
     const uint32_t* __restrict__ promote_count,
-    int u4_per_plane_block
+    int u4_per_plane_slot
 ) {
     const uint32_t count = *promote_count;
-    if (count == 0u) return;
+    if (count == 0u || u4_per_plane_slot <= 0) return;
 
     const int tid = threadIdx.x;
-    const int stride = blockDim.x;
-    const size_t total_u4 = static_cast<size_t>(u4_per_plane_block);
+    const size_t total_u4 = static_cast<size_t>(u4_per_plane_slot);
+    const bool dual_plane = (host_plane1 != nullptr && gpu_plane1 != nullptr);
 
-    for (uint32_t i = blockIdx.x; i < count; i += gridDim.x) {
-        const PromotePair p = promote_list[i];
-        const uint4* __restrict__ src_k =
-            reinterpret_cast<const uint4*>(view.host_k) + static_cast<size_t>(p.virt_slot) * total_u4;
-        uint4* __restrict__ dst_k =
-            reinterpret_cast<uint4*>(view.gpu_k) + static_cast<size_t>(p.gpu_slot) * total_u4;
-        const uint4* __restrict__ src_v =
-            reinterpret_cast<const uint4*>(view.host_v) + static_cast<size_t>(p.virt_slot) * total_u4;
-        uint4* __restrict__ dst_v =
-            reinterpret_cast<uint4*>(view.gpu_v) + static_cast<size_t>(p.gpu_slot) * total_u4;
+    if (dual_plane) {
+        // Split 256 threads into two 128-thread warp-aligned halves so plane 0 (K) and plane 1 (V)
+        // stream concurrently with exact 128-byte coalesced warp alignment (e.g. 72 uint4s = 1 pass!).
+        const bool is_p1 = (tid >= 128);
+        const int lt = is_p1 ? (tid - 128) : tid;
+        const uint4* __restrict__ src_base = static_cast<const uint4*>(is_p1 ? host_plane1 : host_plane0);
+        uint4* __restrict__ dst_base = static_cast<uint4*>(is_p1 ? gpu_plane1 : gpu_plane0);
 
-        for (size_t u = static_cast<size_t>(tid); u < total_u4; u += static_cast<size_t>(stride)) {
-            dst_k[u] = src_k[u];
+        for (uint32_t i = blockIdx.x; i < count; i += gridDim.x) {
+            const PromotePair p = promote_list[i];
+            const uint4* __restrict__ src = src_base + static_cast<size_t>(p.virt_slot) * total_u4;
+            uint4* __restrict__ dst = dst_base + static_cast<size_t>(p.gpu_slot) * total_u4;
+            for (size_t u = static_cast<size_t>(lt); u < total_u4; u += 128u) {
+                dst[u] = src[u];
+            }
         }
-        for (size_t u = static_cast<size_t>(tid); u < total_u4; u += static_cast<size_t>(stride)) {
-            dst_v[u] = src_v[u];
+    } else {
+        const uint4* __restrict__ src_base = static_cast<const uint4*>(host_plane0);
+        uint4* __restrict__ dst_base = static_cast<uint4*>(gpu_plane0);
+        for (uint32_t i = blockIdx.x; i < count; i += gridDim.x) {
+            const PromotePair p = promote_list[i];
+            const uint4* __restrict__ src = src_base + static_cast<size_t>(p.virt_slot) * total_u4;
+            uint4* __restrict__ dst = dst_base + static_cast<size_t>(p.gpu_slot) * total_u4;
+            for (size_t u = static_cast<size_t>(tid); u < total_u4; u += static_cast<size_t>(blockDim.x)) {
+                dst[u] = src[u];
+            }
         }
     }
 }
 
-// Invalidates GPU hot cache entries for mutated virtual blocks (CoW copy destinations,
-// Strata reload destinations, or block reuse) across an array of tiered KV layers.
+// Invalidates all `sub_per_block` GPU hot cache entries for mutated logical virtual blocks
+// (CoW copy destinations, Strata reload destinations, or block reuse) across tiered KV layers.
 // Grid: (ceil(count / 256), num_layers), Block: 256.
 __global__ void tiered_kv_invalidate_layers_kernel(
     const TieredKvLayerView* __restrict__ views,
@@ -335,14 +532,19 @@ __global__ void tiered_kv_invalidate_layers_kernel(
     if (layer_idx >= num_layers || idx >= count) return;
 
     const TieredKvLayerView view = views[layer_idx];
-    const uint32_t vb = virt_blocks[idx];
-    if (vb >= static_cast<uint32_t>(view.num_virt_blocks)) return;
+    const int spb = (view.sub_per_block > 0) ? view.sub_per_block : 1;
+    const uint64_t base = static_cast<uint64_t>(virt_blocks[idx]) * static_cast<uint64_t>(spb);
+    if (base >= static_cast<uint64_t>(view.num_virt_slots)) return;
 
-    const int32_t slot = atomicExch(&view.virt_to_gpu[vb], -1);
-    if (slot >= 0) {
-        view.gpu_to_virt[slot] = -1;
-        view.ref_bits[slot] = 0u;
-        view.pin_epoch[slot] = 0u;
+    for (int sub = 0; sub < spb; ++sub) {
+        const uint64_t vs = base + static_cast<uint64_t>(sub);
+        if (vs >= static_cast<uint64_t>(view.num_virt_slots)) break;
+        const int32_t slot = atomicExch(&view.virt_to_gpu[vs], -1);
+        if (slot >= 0) {
+            view.gpu_to_virt[slot] = -1;
+            view.ref_bits[slot] = 0u;
+            view.pin_epoch[slot] = 0u;
+        }
     }
 }
 
@@ -439,8 +641,16 @@ struct TieredKvLayer {
     uint32_t* pin_epoch = nullptr;
     uint32_t* clock_hand = nullptr;
     uint32_t* cur_epoch = nullptr;
+    float* cache_bonus = nullptr;
     int num_gpu_blocks = 0;
     int num_virt_blocks = 0;
+    int num_gpu_slots = 0;
+    int num_virt_slots = 0;
+    int block_size = 0;
+    int slot_tokens = 0;
+    int sub_per_block = 0;
+    uint32_t slot_bytes = 0;
+    uint32_t target_promotes = DEFAULT_TARGET_PROMOTES;
     size_t gpu_bytes = 0;
     size_t host_bytes = 0;
 
@@ -455,7 +665,12 @@ struct TieredKvLayer {
           virt_to_gpu(o.virt_to_gpu), gpu_to_virt(o.gpu_to_virt),
           ref_bits(o.ref_bits), pin_epoch(o.pin_epoch),
           clock_hand(o.clock_hand), cur_epoch(o.cur_epoch),
+          cache_bonus(o.cache_bonus),
           num_gpu_blocks(o.num_gpu_blocks), num_virt_blocks(o.num_virt_blocks),
+          num_gpu_slots(o.num_gpu_slots), num_virt_slots(o.num_virt_slots),
+          block_size(o.block_size), slot_tokens(o.slot_tokens),
+          sub_per_block(o.sub_per_block), slot_bytes(o.slot_bytes),
+          target_promotes(o.target_promotes),
           gpu_bytes(o.gpu_bytes), host_bytes(o.host_bytes) {
         o.host_k_ptr = nullptr;
         o.host_v_ptr = nullptr;
@@ -469,8 +684,16 @@ struct TieredKvLayer {
         o.pin_epoch = nullptr;
         o.clock_hand = nullptr;
         o.cur_epoch = nullptr;
+        o.cache_bonus = nullptr;
         o.num_gpu_blocks = 0;
         o.num_virt_blocks = 0;
+        o.num_gpu_slots = 0;
+        o.num_virt_slots = 0;
+        o.block_size = 0;
+        o.slot_tokens = 0;
+        o.sub_per_block = 0;
+        o.slot_bytes = 0;
+        o.target_promotes = DEFAULT_TARGET_PROMOTES;
         o.gpu_bytes = 0;
         o.host_bytes = 0;
     }
@@ -495,18 +718,50 @@ struct TieredKvLayer {
         if (pin_epoch) { cudaFree(pin_epoch); pin_epoch = nullptr; }
         if (clock_hand) { cudaFree(clock_hand); clock_hand = nullptr; }
         if (cur_epoch) { cudaFree(cur_epoch); cur_epoch = nullptr; }
+        if (cache_bonus) { cudaFree(cache_bonus); cache_bonus = nullptr; }
         num_gpu_blocks = 0;
         num_virt_blocks = 0;
+        num_gpu_slots = 0;
+        num_virt_slots = 0;
+        block_size = 0;
+        slot_tokens = 0;
+        sub_per_block = 0;
+        slot_bytes = 0;
+        target_promotes = DEFAULT_TARGET_PROMOTES;
         gpu_bytes = 0;
         host_bytes = 0;
     }
 
-    void init(uint32_t virt_blocks, uint32_t gpu_blocks, uint32_t nkv, uint32_t blk_size, cudaStream_t stream) {
+    void init(
+        uint32_t virt_blocks,
+        uint32_t gpu_blocks,
+        uint32_t nkv,
+        uint32_t blk_size,
+        cudaStream_t stream,
+        uint32_t phys_slot_tokens = 0,
+        uint32_t promote_target = DEFAULT_TARGET_PROMOTES
+    ) {
         reset();
         if (virt_blocks == 0 || gpu_blocks == 0 || gpu_blocks > virt_blocks || nkv == 0 || blk_size == 0) {
             throw std::runtime_error("invalid TieredKvLayer geometry");
         }
+        const uint32_t eff_st = (phys_slot_tokens == 0) ? blk_size : phys_slot_tokens;
+        if (eff_st == 0 || (blk_size % eff_st) != 0) {
+            throw std::runtime_error("TieredKvLayer: block_size must be evenly divisible by slot_tokens");
+        }
+        const uint32_t spb = blk_size / eff_st;
+        const uint64_t v_slots_64 = static_cast<uint64_t>(virt_blocks) * static_cast<uint64_t>(spb);
+        const uint64_t g_slots_64 = static_cast<uint64_t>(gpu_blocks) * static_cast<uint64_t>(spb);
+        if (v_slots_64 > static_cast<uint64_t>(INT32_MAX) || g_slots_64 > static_cast<uint64_t>(INT32_MAX)) {
+            throw std::runtime_error("TieredKvLayer: sub-slot count exceeds int32 range");
+        }
+        const size_t s_bytes = static_cast<size_t>(nkv) * static_cast<size_t>(eff_st) * sizeof(qwen4_kv::QuantTileD256);
+        if (s_bytes == 0 || (s_bytes % sizeof(uint4)) != 0 || s_bytes > UINT32_MAX) {
+            throw std::runtime_error("TieredKvLayer: slot_bytes must be a positive 16-byte multiple");
+        }
         try {
+            // Contiguous sub-slot layout [num_slots, nkv, slot_tokens] occupies identical total bytes
+            // as [num_blocks, nkv, block_size] so Strata L2 / CoW page geometry stays 100% unchanged.
             const size_t plane_host_bytes = qwen4_kv::kv_layer_bytes(virt_blocks, nkv, blk_size, qwen4_kv::HEAD_DIM, true);
             const size_t plane_gpu_bytes = qwen4_kv::kv_layer_bytes(gpu_blocks, nkv, blk_size, qwen4_kv::HEAD_DIM, true);
 
@@ -526,10 +781,10 @@ struct TieredKvLayer {
             check_tiered_cuda(cudaMalloc(&gpu_k, plane_gpu_bytes), "alloc tiered KV gpu_k");
             check_tiered_cuda(cudaMalloc(&gpu_v, plane_gpu_bytes), "alloc tiered KV gpu_v");
 
-            const size_t v2g_bytes = static_cast<size_t>(virt_blocks) * sizeof(int32_t);
-            const size_t g2v_bytes = static_cast<size_t>(gpu_blocks) * sizeof(int32_t);
-            const size_t ref_bytes = static_cast<size_t>(gpu_blocks) * sizeof(uint32_t);
-            const size_t ep_bytes = static_cast<size_t>(gpu_blocks) * sizeof(uint32_t);
+            const size_t v2g_bytes = static_cast<size_t>(v_slots_64) * sizeof(int32_t);
+            const size_t g2v_bytes = static_cast<size_t>(g_slots_64) * sizeof(int32_t);
+            const size_t ref_bytes = static_cast<size_t>(g_slots_64) * sizeof(uint32_t);
+            const size_t ep_bytes = static_cast<size_t>(g_slots_64) * sizeof(uint32_t);
 
             check_tiered_cuda(cudaMalloc(&virt_to_gpu, v2g_bytes), "alloc tiered virt_to_gpu");
             check_tiered_cuda(cudaMalloc(&gpu_to_virt, g2v_bytes), "alloc tiered gpu_to_virt");
@@ -537,18 +792,28 @@ struct TieredKvLayer {
             check_tiered_cuda(cudaMalloc(&pin_epoch, ep_bytes), "alloc tiered pin_epoch");
             check_tiered_cuda(cudaMalloc(&clock_hand, sizeof(uint32_t)), "alloc tiered clock_hand");
             check_tiered_cuda(cudaMalloc(&cur_epoch, sizeof(uint32_t)), "alloc tiered cur_epoch");
+            check_tiered_cuda(cudaMalloc(&cache_bonus, sizeof(float)), "alloc tiered cache_bonus");
 
-            // Initialize mapping tables to -1 (0xFF bytes == -1 for int32_t) and counters to 0.
+            // Initialize mapping tables to -1 (0xFF bytes == -1 for int32_t) and counters/bonus to 0.
             check_tiered_cuda(cudaMemsetAsync(virt_to_gpu, 0xFF, v2g_bytes, stream), "init virt_to_gpu");
             check_tiered_cuda(cudaMemsetAsync(gpu_to_virt, 0xFF, g2v_bytes, stream), "init gpu_to_virt");
             check_tiered_cuda(cudaMemsetAsync(ref_bits, 0, ref_bytes, stream), "init ref_bits");
             check_tiered_cuda(cudaMemsetAsync(pin_epoch, 0, ep_bytes, stream), "init pin_epoch");
             check_tiered_cuda(cudaMemsetAsync(clock_hand, 0, sizeof(uint32_t), stream), "init clock_hand");
             check_tiered_cuda(cudaMemsetAsync(cur_epoch, 0, sizeof(uint32_t), stream), "init cur_epoch");
+            check_tiered_cuda(cudaMemsetAsync(cache_bonus, 0, sizeof(float), stream), "init cache_bonus");
 
             num_gpu_blocks = static_cast<int>(gpu_blocks);
             num_virt_blocks = static_cast<int>(virt_blocks);
-            gpu_bytes = 2 * plane_gpu_bytes + v2g_bytes + g2v_bytes + ref_bytes + ep_bytes + 2 * sizeof(uint32_t);
+            num_gpu_slots = static_cast<int>(g_slots_64);
+            num_virt_slots = static_cast<int>(v_slots_64);
+            block_size = static_cast<int>(blk_size);
+            slot_tokens = static_cast<int>(eff_st);
+            sub_per_block = static_cast<int>(spb);
+            slot_bytes = static_cast<uint32_t>(s_bytes);
+            target_promotes = promote_target;
+            gpu_bytes = 2 * plane_gpu_bytes + v2g_bytes + g2v_bytes + ref_bytes + ep_bytes +
+                        2 * sizeof(uint32_t) + sizeof(float);
             host_bytes = 2 * plane_host_bytes;
         } catch (...) {
             reset();
@@ -559,13 +824,14 @@ struct TieredKvLayer {
     TieredKvLayerView view() const {
         return TieredKvLayerView{
             gpu_k, gpu_v, host_k_dev, host_v_dev,
-            virt_to_gpu, gpu_to_virt, ref_bits, pin_epoch, clock_hand, cur_epoch,
-            num_gpu_blocks, num_virt_blocks
+            virt_to_gpu, gpu_to_virt, ref_bits, pin_epoch, clock_hand, cur_epoch, cache_bonus,
+            num_gpu_slots, num_virt_slots, block_size, slot_tokens, sub_per_block,
+            slot_bytes, target_promotes
         };
     }
 };
 
-// Launches Step A (promote plan) + Step B (coalesced uint4 H2D copy) on `stream`.
+// Launches Step A (sub-block promote plan + adaptive cache_bonus) + Step B (generic uint4 H2D copy).
 // 100% GPU-autonomous and CUDA Graph safe.
 inline void launch_promote_kv(
     cudaStream_t stream,
@@ -578,14 +844,18 @@ inline void launch_promote_kv(
     const int32_t* sel_counts,
     int T, int num_seqs, int max_blocks_per_seq,
     int num_kv_heads, int block_size, int cr, int block_topk,
-    bool use_qsa_sparse
+    bool use_qsa_sparse,
+    const uint32_t* score_scratch = nullptr,
+    int max_pools = 0,
+    int score_t_offset = 0
 ) {
-    const int max_promotes = std::min(scratch.capacity, view.num_gpu_blocks);
+    const int max_promotes = std::min(scratch.capacity, view.num_gpu_slots);
     if (use_qsa_sparse) {
         tiered_kv_promote_plan_kernel<true><<<1, 256, 0, stream>>>(
             view, query_starts, context_lens, block_tables, sel_blocks, sel_counts,
             scratch.d_list, scratch.d_count,
-            T, num_seqs, max_blocks_per_seq, block_size, cr, block_topk, max_promotes);
+            T, num_seqs, max_blocks_per_seq, block_size, cr, block_topk, max_promotes,
+            score_scratch, max_pools, score_t_offset);
     } else {
         tiered_kv_promote_plan_kernel<false><<<1, 256, 0, stream>>>(
             view, query_starts, context_lens, block_tables, nullptr, nullptr,
@@ -594,10 +864,15 @@ inline void launch_promote_kv(
     }
     check_tiered_cuda(cudaGetLastError(), "tiered_kv_promote_plan_kernel");
 
-    const int u4_per_plane = num_kv_heads * block_size *
-        static_cast<int>(sizeof(qwen4_kv::QuantTileD256) / sizeof(uint4));
+    const int eff_st = (view.slot_tokens > 0) ? view.slot_tokens : block_size;
+    const uint32_t eff_slot_bytes = (view.slot_bytes > 0u)
+        ? view.slot_bytes
+        : static_cast<uint32_t>(static_cast<size_t>(num_kv_heads) * static_cast<size_t>(eff_st) *
+                                sizeof(qwen4_kv::QuantTileD256));
+    const int u4_per_plane_slot = static_cast<int>(eff_slot_bytes / sizeof(uint4));
     tiered_kv_promote_copy_kernel<<<PROMOTE_COPY_GRID, 256, 0, stream>>>(
-        view, scratch.d_list, scratch.d_count, u4_per_plane);
+        view.host_k, view.gpu_k, view.host_v, view.gpu_v,
+        scratch.d_list, scratch.d_count, u4_per_plane_slot);
     check_tiered_cuda(cudaGetLastError(), "tiered_kv_promote_copy_kernel");
 }
 

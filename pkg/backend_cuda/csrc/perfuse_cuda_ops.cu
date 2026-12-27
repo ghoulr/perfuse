@@ -4329,9 +4329,10 @@ struct Qwen3CudaState {
                 constexpr size_t MIB = 1024ULL * 1024ULL;
                 std::fprintf(
                     stderr,
-                    "perfuse: tiered_kv: virt_blocks=%u, gpu_hot_blocks=%u, tiered_kv_gpu_mib=%llu, tiered_kv_host_mib=%llu\n",
+                    "perfuse: tiered_kv: virt_blocks=%u, gpu_hot_blocks=%u, slot_tokens=%u, tiered_kv_gpu_mib=%llu, tiered_kv_host_mib=%llu\n",
                     num_kv_blocks,
                     qwen4->tiered_kv_blocks,
+                    qwen4->tiered_slot_tokens(block_size),
                     static_cast<unsigned long long>((tiered_gpu_kv_total_bytes + MIB - 1) / MIB),
                     static_cast<unsigned long long>((tiered_host_kv_total_bytes + MIB - 1) / MIB));
             }

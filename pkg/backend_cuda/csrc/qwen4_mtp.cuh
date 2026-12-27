@@ -460,7 +460,8 @@ struct Engine {
             k_cache.reset();
             v_cache.reset();
             tiered_kv.init(num_kv_blocks, q4.tiered_kv_blocks,
-                           q4.model_cfg.num_key_value_heads, block_size, st.stream);
+                           q4.model_cfg.num_key_value_heads, block_size, st.stream,
+                           q4.tiered_slot_tokens(block_size));
         } else {
             tiered_kv.reset();
             size_t kv_bytes = q4.kv_layer_bytes(num_kv_blocks, block_size);

@@ -384,6 +384,7 @@ inline int qsa_chunk_tokens(bool tiered_active, size_t max_pools) {
 // unpacks int8 -> half2 in registers with zero shuffles, and multiplies by pooled_k_scales
 // once inside fold_4heads after ReLU head folding.
 // Graph-safe: reads query_starts and context_lens on device.
+template <bool WithCacheBonus = false>
 __global__ void qsa_score_pools_d128_h4_mma_kernel(
     const fp16* __restrict__ idx_q,             // [T, 4, 128]
     const uint8_t* __restrict__ pooled_k_data,  // [num_blocks * pools_per_blk, 128] FP8 E4M3
@@ -393,7 +394,11 @@ __global__ void qsa_score_pools_d128_h4_mma_kernel(
     const int32_t* __restrict__ block_tables,
     uint32_t* __restrict__ score_scratch,      // [ct, max_pools]
     int t_offset, int ct, int num_seqs, int max_blocks_per_seq, int max_pools,
-    int block_size, int cr, int block_topk
+    int block_size, int cr, int block_topk,
+    const int32_t* __restrict__ virt_to_gpu = nullptr,
+    const float* __restrict__ cache_bonus = nullptr,
+    int sub_per_block = 1,
+    int slot_tokens = 16
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int BM = 16;
@@ -421,9 +426,10 @@ __global__ void qsa_score_pools_d128_h4_mma_kernel(
     const int lt0 = lt_blk + wid * 4 + (g >> 2);
     const int lt1 = lt0 + 2;
 
-    // 8 KiB int8 K staging (2 stages x 32 pools x 8 uint4s) + 128 B FP16 scales.
+    // 8 KiB FP8 K staging (2 stages x 32 pools x 8 uint4s) + 128 B FP16 scales (+ 64 B hot flags if WithCacheBonus).
     __shared__ uint4 smem_k[2][BN][8];
     __shared__ fp16 smem_s[2][BN];
+    __shared__ uint8_t smem_hot[WithCacheBonus ? 2 : 1][WithCacheBonus ? BN : 1];
     const int pools_per_blk = block_size / cr;
     const int cp_row0 = tid >> 3; // 0..15 (16 rows per cp.async pass)
     const int cp_col = tid & 7;   // 0..7  (8 uint4 = 128 bytes per pool)
@@ -435,6 +441,10 @@ __global__ void qsa_score_pools_d128_h4_mma_kernel(
     const bool row_aligned = ((max_pools & 1) == 0) &&
                              ((reinterpret_cast<uintptr_t>(score_scratch) & 7u) == 0u);
     constexpr float scale = 0.08838834764831845f; // rsqrtf(128.0f)
+    float bonus = 0.0f;
+    if constexpr (WithCacheBonus) {
+        bonus = (cache_bonus != nullptr) ? *cache_bonus : 0.0f;
+    }
 
     bool used_smem = false;
     for (int s = s_first; s <= s_last; ++s) {
@@ -464,7 +474,7 @@ __global__ void qsa_score_pools_d128_h4_mma_kernel(
         const int nb_hi = (n1 > block_topk) ? n1 : 0;
 
         // Permute Q's 16-element k-slice to contiguous [4*tg..4*tg+3] so it matches
-        // direct int8x4 -> (half2, half2) unpack from ldmatrix_x4 with zero shuffles.
+        // direct fp8x4 -> (half2, half2) unpack from ldmatrix_x4 with zero shuffles.
         uint32_t q_reg[8][4] = {};
         auto load_q_half = [&](int lt, int nb, int r_lo, int r_hi) {
             if (!nb) return;
@@ -513,8 +523,22 @@ __global__ void qsa_score_pools_d128_h4_mma_kernel(
                         : (b % pools_per_blk);
                     const size_t pool_slot = static_cast<size_t>(phys_blk) * pools_per_blk + pool_off;
                     smem_s[stage][tid] = pooled_k_scales[pool_slot];
+                    if constexpr (WithCacheBonus) {
+                        uint8_t is_hot = 0u;
+                        if (bonus > 0.0f && virt_to_gpu != nullptr) {
+                            const size_t virt_sub = (slot_tokens == cr)
+                                ? pool_slot
+                                : (static_cast<size_t>(phys_blk) * static_cast<size_t>(sub_per_block) +
+                                   static_cast<size_t>((pool_off * cr) / slot_tokens));
+                            is_hot = (virt_to_gpu[virt_sub] >= 0) ? 1u : 0u;
+                        }
+                        smem_hot[stage][tid] = is_hot;
+                    }
                 } else {
                     smem_s[stage][tid] = __float2half_rn(0.0f);
+                    if constexpr (WithCacheBonus) {
+                        smem_hot[stage][tid] = 0u;
+                    }
                 }
             }
             qwen4::cp_async_commit();
@@ -557,10 +581,16 @@ __global__ void qsa_score_pools_d128_h4_mma_kernel(
 
             const float s_b0 = __half2float(smem_s[cur][my_b_off]);
             const float s_b1 = __half2float(smem_s[cur][my_b_off + 1]);
+            float add0 = 0.0f;
+            float add1 = 0.0f;
+            if constexpr (WithCacheBonus) {
+                add0 = smem_hot[cur][my_b_off] ? bonus : 0.0f;
+                add1 = smem_hot[cur][my_b_off + 1] ? bonus : 0.0f;
+            }
 
             // Fold the 4 ReLU heads across g%4 lanes so lane head==ni owns pool tile ni,
             // then scale once by pooled_k_scales * rsqrt(128).
-            auto fold_4heads = [&](float v0, float v1, float v2, float v3, float k_scale) {
+            auto fold_4heads = [&](float v0, float v1, float v2, float v3, float k_scale, float add_bonus) {
                 v0 = fmaxf(v0, 0.0f);
                 v1 = fmaxf(v1, 0.0f);
                 v2 = fmaxf(v2, 0.0f);
@@ -572,13 +602,16 @@ __global__ void qsa_score_pools_d128_h4_mma_kernel(
                 float p = __shfl_xor_sync(0xffffffffu, fold8_high ? s01 : s23, 8);
                 float tot = (fold8_high ? s23 : s01) + p;
                 float sc = tot * (k_scale * scale);
+                if constexpr (WithCacheBonus) {
+                    sc += add_bonus;
+                }
                 return (sc <= 0.0f) ? 0u : __float_as_uint(sc);
             };
 
-            const uint32_t u0 = fold_4heads(acc[0][0], acc[1][0], acc[2][0], acc[3][0], s_b0);
-            const uint32_t u1 = fold_4heads(acc[0][1], acc[1][1], acc[2][1], acc[3][1], s_b1);
-            const uint32_t u2 = fold_4heads(acc[0][2], acc[1][2], acc[2][2], acc[3][2], s_b0);
-            const uint32_t u3 = fold_4heads(acc[0][3], acc[1][3], acc[2][3], acc[3][3], s_b1);
+            const uint32_t u0 = fold_4heads(acc[0][0], acc[1][0], acc[2][0], acc[3][0], s_b0, add0);
+            const uint32_t u1 = fold_4heads(acc[0][1], acc[1][1], acc[2][1], acc[3][1], s_b1, add1);
+            const uint32_t u2 = fold_4heads(acc[0][2], acc[1][2], acc[2][2], acc[3][2], s_b0, add0);
+            const uint32_t u3 = fold_4heads(acc[0][3], acc[1][3], acc[2][3], acc[3][3], s_b1, add1);
 
             const int b0 = (tile_start + step) * BN + my_b_off;
             const int b1 = b0 + 1;
@@ -600,14 +633,16 @@ __global__ void qsa_score_pools_d128_h4_mma_kernel(
     (void)context_lens; (void)block_tables; (void)score_scratch; (void)t_offset;
     (void)ct; (void)num_seqs; (void)max_blocks_per_seq; (void)max_pools;
     (void)block_size; (void)cr; (void)block_topk;
+    (void)virt_to_gpu; (void)cache_bonus; (void)sub_per_block; (void)slot_tokens;
     __trap();
 #endif
 }
 
 // Fast Path 2: Parallel coalesced QSA pool scoring for DK=128, H_idx=4 (decode / small batch).
 // Grid: (score_splits, chunk_T), Block: 128 (8 half-warps, 1 half-warp per pool).
-// Each of 16 half-warp lanes loads 8 int8_t via uint2 (8 B instead of 16 B -> 2x HBM reduction).
+// Each of 16 half-warp lanes loads 8 FP8 E4M3 bytes via uint2 (8 B instead of 16 B -> 2x HBM reduction).
 // Graph-safe: reads sequence context_lens on device and partitions pools across gridDim.x.
+template <bool WithCacheBonus = false>
 __global__ void qsa_score_pools_d128_h4_kernel(
     const fp16* __restrict__ idx_q,            // [T, 4, 128]
     const uint8_t* __restrict__ pooled_k_data, // [num_blocks * pools_per_blk, 128] FP8 E4M3
@@ -617,7 +652,11 @@ __global__ void qsa_score_pools_d128_h4_kernel(
     const int32_t* __restrict__ block_tables,
     uint32_t* __restrict__ score_scratch,     // [chunk_T, max_pools]
     int t_offset, int num_seqs, int max_blocks_per_seq, int max_pools,
-    int block_size, int cr, int block_topk
+    int block_size, int cr, int block_topk,
+    const int32_t* __restrict__ virt_to_gpu = nullptr,
+    const float* __restrict__ cache_bonus = nullptr,
+    int sub_per_block = 1,
+    int slot_tokens = 16
 ) {
     int split = blockIdx.x;
     int lt = blockIdx.y;
@@ -661,6 +700,10 @@ __global__ void qsa_score_pools_d128_h4_kernel(
     const int32_t* bt = block_tables + static_cast<size_t>(s) * max_blocks_per_seq;
     const int pools_per_blk = block_size / cr;
     constexpr float scale = 0.08838834764831845f; // rsqrtf(128.0f)
+    float bonus = 0.0f;
+    if constexpr (WithCacheBonus) {
+        bonus = (cache_bonus != nullptr) ? *cache_bonus : 0.0f;
+    }
     uint32_t* scores = score_scratch + static_cast<size_t>(lt) * max_pools;
 
     for (int b = b_start + sw; b < b_end; b += 8) {
@@ -709,6 +752,17 @@ __global__ void qsa_score_pools_d128_h4_kernel(
             const float k_scale = __half2float(pooled_k_scales[pool_slot]);
             float total = h + h1 + h2 + h3;
             float sc = total * (k_scale * scale);
+            if constexpr (WithCacheBonus) {
+                if (bonus > 0.0f && virt_to_gpu != nullptr) {
+                    const size_t virt_sub = (slot_tokens == cr)
+                        ? pool_slot
+                        : (static_cast<size_t>(phys_blk) * static_cast<size_t>(sub_per_block) +
+                           static_cast<size_t>((pool_off * cr) / slot_tokens));
+                    if (virt_to_gpu[virt_sub] >= 0) {
+                        sc += bonus;
+                    }
+                }
+            }
             scores[b] = (sc <= 0.0f) ? 0u : __float_as_uint(sc);
         }
     }
@@ -745,9 +799,10 @@ __global__ void qsa_select_topk_kernel(
     if (tid == 0) sel_counts[t] = block_topk;
 }
 
-// Generic fallback: arbitrary DK / H_idx (H_idx * DK <= 1024) reading int8 + FP16 scales.
+// Generic fallback: arbitrary DK / H_idx (H_idx * DK <= 1024) reading FP8 E4M3 + FP16 scales.
 // Scores all visible complete pools and selects exact top-block_topk pools (score desc, index asc).
 // Grid: chunk_T, Block: 256.
+template <bool WithCacheBonus = false>
 __global__ void qsa_select_blocks_kernel(
     const fp16* __restrict__ idx_q,            // [T, H_idx, DK]
     const uint8_t* __restrict__ pooled_k_data, // [num_blocks * pools_per_blk, DK] FP8 E4M3
@@ -759,7 +814,11 @@ __global__ void qsa_select_blocks_kernel(
     int32_t* __restrict__ sel_blocks,         // [T, block_topk]
     int32_t* __restrict__ sel_counts,         // [T] (-1 = dense fallback)
     int t_offset, int num_seqs, int max_blocks_per_seq, int max_pools,
-    int block_size, int cr, int H_idx, int DK, int block_topk
+    int block_size, int cr, int H_idx, int DK, int block_topk,
+    const int32_t* __restrict__ virt_to_gpu = nullptr,
+    const float* __restrict__ cache_bonus = nullptr,
+    int sub_per_block = 1,
+    int slot_tokens = 16
 ) {
     int lt = blockIdx.x;
     int t = t_offset + lt;
@@ -788,11 +847,16 @@ __global__ void qsa_select_blocks_kernel(
     const int32_t* bt = block_tables + static_cast<size_t>(s) * max_blocks_per_seq;
     const int pools_per_blk = block_size / cr;
     const float scale = (DK == 128) ? 0.08838834764831845f : (1.0f / sqrtf(static_cast<float>(DK)));
+    float bonus = 0.0f;
+    if constexpr (WithCacheBonus) {
+        bonus = (cache_bonus != nullptr) ? *cache_bonus : 0.0f;
+    }
     uint32_t* scores = score_scratch + static_cast<size_t>(lt) * max_pools;
 
     for (int b = tid; b < nb_q; b += blockDim.x) {
         const int phys_blk = bt[b / pools_per_blk];
-        const size_t pool_slot = static_cast<size_t>(phys_blk) * pools_per_blk + (b % pools_per_blk);
+        const int pool_off = b % pools_per_blk;
+        const size_t pool_slot = static_cast<size_t>(phys_blk) * pools_per_blk + pool_off;
         const uint8_t* kp = pooled_k_data + pool_slot * DK;
         const float k_scale = __half2float(pooled_k_scales[pool_slot]);
         float total = 0.0f;
@@ -806,6 +870,17 @@ __global__ void qsa_select_blocks_kernel(
             if (dot > 0.0f) total += dot;
         }
         float sc = total * (k_scale * scale);
+        if constexpr (WithCacheBonus) {
+            if (bonus > 0.0f && virt_to_gpu != nullptr) {
+                const size_t virt_sub = (slot_tokens == cr)
+                    ? pool_slot
+                    : (static_cast<size_t>(phys_blk) * static_cast<size_t>(sub_per_block) +
+                       static_cast<size_t>((pool_off * cr) / slot_tokens));
+                if (virt_to_gpu[virt_sub] >= 0) {
+                    sc += bonus;
+                }
+            }
+        }
         scores[b] = (sc <= 0.0f) ? 0u : __float_as_uint(sc);
     }
     __syncthreads();
@@ -819,6 +894,73 @@ __global__ void qsa_select_blocks_kernel(
 // ============================================================================
 
 struct QsaIndexedSelector {
+    template <bool WithCacheBonus = false>
+    static inline void select_impl(
+        cudaStream_t stream,
+        const fp16* idx_q,
+        const SparseIndexView& index_view,
+        const uint32_t* query_starts,
+        const uint32_t* context_lens,
+        const int32_t* block_tables,
+        uint32_t* score_scratch,
+        int32_t* sel_blocks,
+        int32_t* sel_counts,
+        int T, int num_seqs, int max_blocks_stride,
+        int max_pools, int block_size, int cr,
+        int idx_h, int idx_dk, int block_topk,
+        int qsa_chunk, bool use_mma,
+        const int32_t* virt_to_gpu = nullptr,
+        const float* cache_bonus = nullptr,
+        int sub_per_block = 1,
+        int slot_tokens = 16
+    ) {
+        if (T <= 0) return;
+        for (int t0 = 0; t0 < T; t0 += qsa_chunk) {
+            const int ct = std::min(qsa_chunk, T - t0);
+            if (idx_dk == 128 && idx_h == 4) {
+                if (use_mma && ct >= 16) {
+                    const int m_blocks = (ct + 15) / 16;
+                    const int target_ctas = (max_pools > 16384) ? 512 : 256;
+                    const int splits = std::max(
+                        1, std::min({256, (target_ctas + m_blocks - 1) / m_blocks, (max_pools + 31) / 32}));
+                    qsa_score_pools_d128_h4_mma_kernel<WithCacheBonus><<<dim3(splits, m_blocks), 128, 0, stream>>>(
+                        idx_q, index_view.data, index_view.scales,
+                        query_starts, context_lens, block_tables,
+                        score_scratch, t0, ct, num_seqs, max_blocks_stride,
+                        max_pools, block_size, cr, block_topk,
+                        virt_to_gpu, cache_bonus, sub_per_block, slot_tokens);
+                    check_sparse_cuda(cudaGetLastError(), "qsa_score_pools_d128_h4_mma_kernel");
+                } else {
+                    // Keep the scoring grid populated without splitting a row into tiny slices.
+                    const int splits = std::max(
+                        1, std::min({512, (4096 + ct - 1) / ct, (max_pools + 31) / 32}));
+                    qsa_score_pools_d128_h4_kernel<WithCacheBonus><<<dim3(splits, ct), 128, 0, stream>>>(
+                        idx_q, index_view.data, index_view.scales,
+                        query_starts, context_lens, block_tables,
+                        score_scratch, t0, num_seqs, max_blocks_stride,
+                        max_pools, block_size, cr, block_topk,
+                        virt_to_gpu, cache_bonus, sub_per_block, slot_tokens);
+                    check_sparse_cuda(cudaGetLastError(), "qsa_score_pools_d128_h4_kernel");
+                }
+
+                qsa_select_topk_kernel<<<ct, 256, 0, stream>>>(
+                    query_starts, context_lens,
+                    score_scratch, sel_blocks, sel_counts,
+                    t0, num_seqs, max_pools, cr, block_topk);
+                check_sparse_cuda(cudaGetLastError(), "qsa_select_topk_kernel");
+            } else {
+                qsa_select_blocks_kernel<WithCacheBonus><<<ct, 256, 0, stream>>>(
+                    idx_q, index_view.data, index_view.scales,
+                    query_starts, context_lens, block_tables,
+                    score_scratch, sel_blocks, sel_counts,
+                    t0, num_seqs, max_blocks_stride,
+                    max_pools, block_size, cr, idx_h, idx_dk, block_topk,
+                    virt_to_gpu, cache_bonus, sub_per_block, slot_tokens);
+                check_sparse_cuda(cudaGetLastError(), "qsa_select_blocks_kernel");
+            }
+        }
+    }
+
     static inline void select(
         cudaStream_t stream,
         const fp16* idx_q,
@@ -834,47 +976,45 @@ struct QsaIndexedSelector {
         int idx_h, int idx_dk, int block_topk,
         int qsa_chunk, bool use_mma
     ) {
-        if (T <= 0) return;
-        for (int t0 = 0; t0 < T; t0 += qsa_chunk) {
-            const int ct = std::min(qsa_chunk, T - t0);
-            if (idx_dk == 128 && idx_h == 4) {
-                if (use_mma && ct >= 16) {
-                    const int m_blocks = (ct + 15) / 16;
-                    const int target_ctas = (max_pools > 16384) ? 512 : 256;
-                    const int splits = std::max(
-                        1, std::min({256, (target_ctas + m_blocks - 1) / m_blocks, (max_pools + 31) / 32}));
-                    qsa_score_pools_d128_h4_mma_kernel<<<dim3(splits, m_blocks), 128, 0, stream>>>(
-                        idx_q, index_view.data, index_view.scales,
-                        query_starts, context_lens, block_tables,
-                        score_scratch, t0, ct, num_seqs, max_blocks_stride,
-                        max_pools, block_size, cr, block_topk);
-                    check_sparse_cuda(cudaGetLastError(), "qsa_score_pools_d128_h4_mma_kernel");
-                } else {
-                    // Keep the scoring grid populated without splitting a row into tiny slices.
-                    const int splits = std::max(
-                        1, std::min({512, (4096 + ct - 1) / ct, (max_pools + 31) / 32}));
-                    qsa_score_pools_d128_h4_kernel<<<dim3(splits, ct), 128, 0, stream>>>(
-                        idx_q, index_view.data, index_view.scales,
-                        query_starts, context_lens, block_tables,
-                        score_scratch, t0, num_seqs, max_blocks_stride,
-                        max_pools, block_size, cr, block_topk);
-                    check_sparse_cuda(cudaGetLastError(), "qsa_score_pools_d128_h4_kernel");
-                }
+        select_impl<false>(
+            stream, idx_q, index_view, query_starts, context_lens, block_tables,
+            score_scratch, sel_blocks, sel_counts,
+            T, num_seqs, max_blocks_stride, max_pools, block_size, cr,
+            idx_h, idx_dk, block_topk, qsa_chunk, use_mma);
+    }
 
-                qsa_select_topk_kernel<<<ct, 256, 0, stream>>>(
-                    query_starts, context_lens,
-                    score_scratch, sel_blocks, sel_counts,
-                    t0, num_seqs, max_pools, cr, block_topk);
-                check_sparse_cuda(cudaGetLastError(), "qsa_select_topk_kernel");
-            } else {
-                qsa_select_blocks_kernel<<<ct, 256, 0, stream>>>(
-                    idx_q, index_view.data, index_view.scales,
-                    query_starts, context_lens, block_tables,
-                    score_scratch, sel_blocks, sel_counts,
-                    t0, num_seqs, max_blocks_stride,
-                    max_pools, block_size, cr, idx_h, idx_dk, block_topk);
-                check_sparse_cuda(cudaGetLastError(), "qsa_select_blocks_kernel");
-            }
+    static inline void select_with_bonus(
+        cudaStream_t stream,
+        const fp16* idx_q,
+        const SparseIndexView& index_view,
+        const uint32_t* query_starts,
+        const uint32_t* context_lens,
+        const int32_t* block_tables,
+        uint32_t* score_scratch,
+        int32_t* sel_blocks,
+        int32_t* sel_counts,
+        int T, int num_seqs, int max_blocks_stride,
+        int max_pools, int block_size, int cr,
+        int idx_h, int idx_dk, int block_topk,
+        int qsa_chunk, bool use_mma,
+        const int32_t* virt_to_gpu,
+        const float* cache_bonus,
+        int sub_per_block,
+        int slot_tokens
+    ) {
+        if (virt_to_gpu != nullptr && cache_bonus != nullptr) {
+            select_impl<true>(
+                stream, idx_q, index_view, query_starts, context_lens, block_tables,
+                score_scratch, sel_blocks, sel_counts,
+                T, num_seqs, max_blocks_stride, max_pools, block_size, cr,
+                idx_h, idx_dk, block_topk, qsa_chunk, use_mma,
+                virt_to_gpu, cache_bonus, sub_per_block, slot_tokens);
+        } else {
+            select_impl<false>(
+                stream, idx_q, index_view, query_starts, context_lens, block_tables,
+                score_scratch, sel_blocks, sel_counts,
+                T, num_seqs, max_blocks_stride, max_pools, block_size, cr,
+                idx_h, idx_dk, block_topk, qsa_chunk, use_mma);
         }
     }
 };
