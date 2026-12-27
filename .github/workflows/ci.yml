@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  blood:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Blood
+        env:
+          VERSION: 0.0.22
+          SHA256: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-linux-x86_64.tar.gz" -o blood.tar.gz
+          echo "$SHA256  blood.tar.gz" | sha256sum -c -
+          mkdir toolchain
+          tar -xzf blood.tar.gz -C toolchain
+          echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
+
+      - name: Check workspace
+        run: |
+          blood check
+          git diff --exit-code -- package.lock
+
+      - name: Run tests
+        env:
+          BLOOD_NO_VERDICT_CACHE: '1'
+        run: blood --frozen test --slowest 5
