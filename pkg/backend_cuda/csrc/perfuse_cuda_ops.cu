@@ -1819,6 +1819,7 @@ struct StepMetadata {
 #include "eagle.cuh"
 #include "qwen4_kv.cuh"
 #include "tiered_slot_cache.cuh"
+#include "qwen4_moe_cache.cuh"
 #include "qwen4_offload.cuh"
 #include "qwen4.cuh"
 #include "qwen4_mtp.cuh"

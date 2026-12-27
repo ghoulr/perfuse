@@ -1,5 +1,7 @@
 #pragma once
 
+#include "qwen4_moe_cache.cuh"
+
 namespace qwen4 {
 
 // Map the input embedding (one row per token), optionally whole vision blocks'
@@ -24,6 +26,7 @@ struct OffloadPool {
     PerfuseCudaMemoryInfo placement{};
     uint64_t remaining_bytes = 0;
     uint64_t remaining_vision_bytes = 0;
+    uint64_t dynamic_host_bytes = 0;
     uint32_t vocab_size = 0;
     uint32_t hidden_size = 0;
     uint32_t moe_intermediate = 0;
@@ -38,6 +41,8 @@ struct OffloadPool {
     struct Projection { uint32_t layer; bool down; };
     std::unordered_map<std::string, Projection> pending;
     std::vector<ExpertLayer> layers;
+    std::vector<uint32_t> expert_order;
+    std::vector<uint32_t> layer_cold_counts;
     DeviceBuf expert_staging;
     cudaEvent_t ready[2] = {};
 
@@ -250,6 +255,8 @@ struct OffloadPool {
 
         // Visit each layer's coldest expert, then its next coldest, and so on.
         // Bit-reversed order spreads the final partial round across depth.
+        expert_order.assign(expert_order_ptr, expert_order_ptr + total_experts);
+        layer_cold_counts.assign(num_layers, 0u);
         for (uint32_t rank = 0; rank < num_experts && remaining_bytes < target; ++rank) {
             for (uint32_t i = 0; i < 64 && remaining_bytes < target; ++i) {
                 uint32_t l = reverse6(i);
@@ -267,6 +274,7 @@ struct OffloadPool {
                 pending.emplace(prefix + "gate_proj.trellis", Projection{l, false});
                 pending.emplace(prefix + "up_proj.trellis", Projection{l, false});
                 pending.emplace(prefix + "down_proj.trellis", Projection{l, true});
+                ++layer_cold_counts[l];
                 ++placement.experts;
             }
         }
@@ -308,6 +316,27 @@ struct OffloadPool {
         Allocation view{slabs.back()->as<uint8_t>() + used, slab_device + used};
         used += aligned;
         remaining -= nbytes;
+        return view;
+    }
+
+    // Checks whether `additional_bytes` of mapped pinned host memory for dynamic
+    // hot-slot authoritative copies fits within the safe host RAM headroom.
+    bool can_pin_dynamic_host(uint64_t additional_bytes) const {
+        if (additional_bytes == 0) return true;
+        const uint64_t avail = tiered_cache::query_host_available_bytes();
+        if (avail == 0ULL) return true;
+        const uint64_t safe_budget = (avail / 100ULL) * 85ULL;
+        return additional_bytes <= safe_budget;
+    }
+
+    // Allocates mapped pinned host backing for an expert migrated from GPU VRAM
+    // into a layer's dynamic Clock-LRU pool during finalize.
+    Allocation allocate_dynamic_host(size_t nbytes, uint64_t& layer_remaining) {
+        if (nbytes == 0 || (nbytes % 16) != 0) {
+            throw std::runtime_error("dynamic expert weight must be non-zero and 16B-aligned");
+        }
+        Allocation view = allocate(nbytes, layer_remaining);
+        dynamic_host_bytes = checked_add_u64(dynamic_host_bytes, nbytes, "dynamic host byte sum overflow");
         return view;
     }
 
