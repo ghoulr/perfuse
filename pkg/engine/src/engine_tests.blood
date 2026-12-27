@@ -5577,3 +5577,507 @@ test "overlapped EOS, cancellation, and immediate admit termination preserve sin
         assert ch_bad.try_recv() is .Ok(.Failed { .. }) && ch_bad.try_recv() is .Err(.Closed)
     }
 }
+
+priv fn read_wakes(wc: std.sync.Shared<std.sync.Mutex<WakeCounter>>) -> u32 {
+    std.sync.Shared.with_mutex(wc, { c => c.wakes })
+}
+
+priv fn set_cancel_flag(cancel: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel, { a => a.store(true, std.sync.Ordering.Release) })
+}
+
+priv fn total_ckpt_hits(radix: kv.RadixStateCache) -> u32 {
+    let total = 0u32
+    let stack: Vec<u64> = [0u64]
+    while !stack.is_empty() {
+        let cur = try { stack.pop()? } catch { NotFound => break }
+        if radix.node_checkpoint(cur) is .Some(ck) {
+            total += ck.hit_count
+        }
+        for child in radix.node_children(cur) {
+            stack.push(child)
+        }
+    }
+    total
+}
+
+priv fn drain_ch_ok(
+    ch: std.sync.Channel<TokenEvent>,
+    mut toks: Vec<u32>,
+    mut fin: Option<core.FinishReason>,
+) {
+    while ch.try_recv() is .Ok(ev) {
+        match ev {
+            .Token { id, .. } => toks.push(id)
+            .Done { reason, .. } => { fin = .Some(reason) }
+            .Failed { .. } => assert false
+        }
+    }
+}
+
+priv fn setup_n2_blocked(
+    mut d: TestDriver,
+    model: core.LoadedModel,
+    cfg: EngineConfig,
+    ch_a: std.sync.Channel<TokenEvent>,
+    cancel_a: std.sync.Shared<std.sync.Atomic<bool>>,
+    ch_b: std.sync.Channel<TokenEvent>,
+    b_max_new: u32,
+    probe_steps: u32,
+) -> (Vec<u32>, u32) needs { core.ModelRunner, EngineNotifier } {
+    enqueue(EngineRequest.new([10u32], 6u32, core.SamplingParams.greedy(),
+        cancel_a.share(), ch_a.sink()), mut d.waiting, mut d.next_id)
+    for _ in 0u32..5u32 { let _ = d.step(model, cfg) }
+    assert d.running.len() == 1u64 && d.running[0].pending_events.len() == 2u64
+
+    enqueue(EngineRequest.new([11u32, 12u32, 13u32, 14u32], b_max_new, core.SamplingParams.greedy(),
+        std.sync.Shared.new_atomic<bool>(false), ch_b.sink()), mut d.waiting, mut d.next_id)
+    let b_toks: Vec<u32> = []
+    let b_submits = 0u32
+    for _ in 0u32..probe_steps {
+        let _ = d.step(model, cfg)
+        if !d.batch.token_ids.is_empty() { b_submits += 1u32 }
+        if ch_b.try_recv() is .Ok(.Token { id, .. }) { b_toks.push(id) }
+    }
+    (b_toks, b_submits)
+}
+
+priv fn setup_n3_preempted(
+    mut d: TestDriver,
+    model: core.LoadedModel,
+    cfg: EngineConfig,
+    ch_a: std.sync.Channel<TokenEvent>,
+    ch_b: std.sync.Channel<TokenEvent>,
+    cancel_b: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { core.ModelRunner, EngineNotifier } {
+    enqueue(EngineRequest.new([10u32], 5u32, core.SamplingParams.greedy(),
+        std.sync.Shared.new_atomic<bool>(false), ch_a.sink()), mut d.waiting, mut d.next_id)
+    enqueue(EngineRequest.new([11u32], 6u32, core.SamplingParams.greedy(),
+        cancel_b.share(), ch_b.sink()), mut d.waiting, mut d.next_id)
+    for _ in 0u32..10u32 { let _ = d.step(model, cfg) }
+    assert d.running.is_empty() && d.pending.is_none() && cache_num_free(d.cache) == 2u64
+    assert d.waiting.len() == 1u64 && d.waiting[0].pending_events.len() == 2u64
+}
+
+test "N2 regression: preempted replay stops when blocks cannot cross progress boundary and resumes on read or cancel" {
+    // Part 1: Backpressured A pins 1/2 blocks; B emits first token, stops replaying once it cannot
+    // cross n=5, healthy 1-block waiter C behind B still completes without HOL blocking, and
+    // resuming reads on A lets both A and B finish cleanly without duplicates.
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
+        let model = test_model(2u32, 4u32, 16u32)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig { prefix_caching: false, max_concurrent: 2u32, max_num_batched_tokens: 4u32 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let cancel_a = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel_a)
+        let ch_a = std.sync.Channel.new<TokenEvent>(1u64)
+        defer std.sync.Channel.release(move ch_a)
+        let ch_b = std.sync.Channel.new<TokenEvent>(1u64)
+        defer std.sync.Channel.release(move ch_b)
+        let (b_toks, b_submits) = setup_n2_blocked(mut d, model, cfg, ch_a, cancel_a, ch_b, 4u32, 12u32)
+        assert b_submits == 1u32 && b_toks == [15u32]
+        assert d.waiting.len() == 1u64 && d.waiting[0].seq_id == 2u64
+        assert d.pending.is_none() && d.batch.token_ids.is_empty()
+
+        // Healthy 1-block waiter C behind stalled B must not be permanently HOL-blocked while A stalls.
+        let ch_c = std.sync.Channel.new<TokenEvent>(4u64)
+        defer std.sync.Channel.release(move ch_c)
+        enqueue(EngineRequest.new([30u32], 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_c.sink()), mut d.waiting, mut d.next_id)
+        for _ in 0u32..4u32 { let _ = d.step(model, cfg) }
+        let c_toks: Vec<u32> = []
+        let c_fin: Option<core.FinishReason> = .None
+        drain_ch_ok(ch_c, mut c_toks, mut c_fin)
+        assert c_fin == .Some(.Length) && c_toks == [31u32]
+        assert d.waiting.len() == 1u64 && d.waiting[0].seq_id == 2u64 && d.pending.is_none()
+
+        // Resuming reads on A drains A and lets B cross its progress boundary and finish.
+        let a_toks: Vec<u32> = []
+        let a_fin: Option<core.FinishReason> = .None
+        let b_fin: Option<core.FinishReason> = .None
+        let guard = 0u32
+        while !d.idle() && guard < 40u32 {
+            drain_ch_ok(ch_a, mut a_toks, mut a_fin)
+            drain_ch_ok(ch_b, mut b_toks, mut b_fin)
+            let _ = d.step(model, cfg)
+            guard += 1u32
+        }
+        drain_ch_ok(ch_a, mut a_toks, mut a_fin)
+        drain_ch_ok(ch_b, mut b_toks, mut b_fin)
+        assert d.idle() && cache_num_free(d.cache) == 2u64
+        assert std.sync.Shared.with_mutex(st, { s => !s.busy[0] && !s.busy[1] })
+        assert a_fin == .Some(.Length) && a_toks == [11u32, 12u32, 13u32, 14u32, 15u32, 16u32]
+        assert b_fin == .Some(.Stop) && b_toks == [15u32, 16u32, 17u32]
+    }
+
+    // Part 2: Cancelling backpressured A also unblocks B immediately to completion.
+    let st2 = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st2)
+    provide { MockBatchRunner(st2), NoopNotifier } {
+        let model = test_model(2u32, 4u32, 16u32)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig { prefix_caching: false, max_concurrent: 2u32, max_num_batched_tokens: 4u32 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let cancel_a = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel_a)
+        let ch_a = std.sync.Channel.new<TokenEvent>(1u64)
+        defer std.sync.Channel.release(move ch_a)
+        let ch_b = std.sync.Channel.new<TokenEvent>(1u64)
+        defer std.sync.Channel.release(move ch_b)
+        let (b_toks, b_submits) = setup_n2_blocked(mut d, model, cfg, ch_a, cancel_a, ch_b, 4u32, 6u32)
+        assert b_submits == 1u32 && b_toks == [15u32] && d.waiting.len() == 1u64 && d.pending.is_none()
+
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel_a, { a => a.store(true, std.sync.Ordering.Release) })
+        let b_fin: Option<core.FinishReason> = .None
+        let guard = 0u32
+        while !d.idle() && guard < 20u32 {
+            let _ = d.step(model, cfg)
+            drain_ch_ok(ch_b, mut b_toks, mut b_fin)
+            guard += 1u32
+        }
+        assert d.idle() && cache_num_free(d.cache) == 2u64
+        assert std.sync.Shared.with_mutex(st2, { s => !s.busy[0] && !s.busy[1] })
+        assert b_fin == .Some(.Stop) && b_toks == [15u32, 16u32, 17u32]
+    }
+
+    // Part 3: With prefix caching + recurrent checkpoints, stalled B neither replays tokens nor
+    // mutates cache hit counts / restores checkpoints while blocked, then restores its cached
+    // checkpoint once A cancels and matches cold single-request output token-for-token.
+    let st3 = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
+    defer std.sync.Shared.release_mutex(move st3)
+    provide { StatePoolMockRunner(st3), NoopNotifier } {
+        let model = test_qwen4_model(2u32, 4u32, 16u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 2u32,
+            host_cache_tokens: 0u64,
+            max_num_batched_tokens: 4u32,
+        }
+        // Cold reference output for B.
+        let d_ref = TestDriver.new(model, EngineConfig { prefix_caching: false, max_concurrent: 1u32, max_num_batched_tokens: 4u32 })?
+        let ch_ref = std.sync.Channel.new<TokenEvent>(8u64)
+        enqueue(EngineRequest.new([11u32, 12u32, 13u32, 14u32], 3u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_ref.sink()), mut d_ref.waiting, mut d_ref.next_id)
+        while !d_ref.idle() { let _ = d_ref.step(model, EngineConfig { prefix_caching: false, max_concurrent: 1u32, max_num_batched_tokens: 4u32 }) }
+        let (ref_toks, ref_fin) = collect_events(move ch_ref)
+        TestDriver.close(move d_ref, model)
+        assert ref_fin == .Some(.Length) && ref_toks.len() == 3u64
+
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let cancel_a = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel_a)
+        let ch_a = std.sync.Channel.new<TokenEvent>(1u64)
+        defer std.sync.Channel.release(move ch_a)
+        let ch_b = std.sync.Channel.new<TokenEvent>(1u64)
+        defer std.sync.Channel.release(move ch_b)
+        let (b_toks, _) = setup_n2_blocked(mut d, model, cfg, ch_a, cancel_a, ch_b, 3u32, 3u32)
+        assert b_toks.len() == 1u64 && d.waiting.len() == 1u64 && d.pending.is_none()
+
+        let q_before = std.sync.Shared.with_mutex(st3, { s => s.total_query_tokens })
+        let r_before = std.sync.Shared.with_mutex(st3, { s => s.ckpt_restores })
+        let hits_before = total_ckpt_hits(d.cache.radix)
+        for _ in 0u32..6u32 {
+            assert !d.step(model, cfg)
+        }
+        assert std.sync.Shared.with_mutex(st3, { s => s.total_query_tokens == q_before && s.ckpt_restores == r_before })
+        assert total_ckpt_hits(d.cache.radix) == hits_before
+
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel_a, { a => a.store(true, std.sync.Ordering.Release) })
+        let b_fin: Option<core.FinishReason> = .None
+        let guard = 0u32
+        while !d.idle() && guard < 20u32 {
+            let _ = d.step(model, cfg)
+            drain_ch_ok(ch_b, mut b_toks, mut b_fin)
+            guard += 1u32
+        }
+        assert d.idle() && cache_num_free(d.cache) == 2u64
+        assert std.sync.Shared.with_mutex(st3, { s => s.ckpt_restores > r_before })
+        assert b_fin == .Some(.Length) && b_toks == ref_toks
+        assert d.cache.ledger.gpu_checkpoints_used == d.cache.radix.gpu_checkpoint_count()
+    }
+    assert std.sync.Shared.with_mutex(st3, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
+}
+
+test "N3 regression: waiting queue flushes backpressure without sampling past full channel and preserves throughput" {
+    // Part 1: Preempted backpressured B stays in waiting without extra sampling, does not HOL-block
+    // healthy waiter C, drains pending_events while waiting, respects backpressure if consumer pauses
+    // again right after the last flush, and finishes cleanly once reading resumes.
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
+        let model = test_model(2u32, 4u32, 16u32)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig { prefix_caching: false, max_concurrent: 2u32, max_num_batched_tokens: 4u32 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let ch_a = std.sync.Channel.new<TokenEvent>(16u64)
+        defer std.sync.Channel.release(move ch_a)
+        let ch_b = std.sync.Channel.new<TokenEvent>(1u64)
+        defer std.sync.Channel.release(move ch_b)
+        let cancel_b = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel_b)
+        setup_n3_preempted(mut d, model, cfg, ch_a, ch_b, cancel_b)
+
+        let a_toks: Vec<u32> = []
+        let a_fin: Option<core.FinishReason> = .None
+        drain_ch_ok(ch_a, mut a_toks, mut a_fin)
+        assert a_fin == .Some(.Length) && a_toks == [11u32, 12u32, 13u32, 14u32, 15u32]
+        assert !d.step(model, cfg) && d.waiting[0].pending_events.len() == 2u64 && d.batch.token_ids.is_empty()
+
+        // Healthy waiter C behind backpressured B must admit and finish without HOL blocking.
+        let ch_c = std.sync.Channel.new<TokenEvent>(8u64)
+        defer std.sync.Channel.release(move ch_c)
+        enqueue(EngineRequest.new([30u32, 31u32], 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_c.sink()), mut d.waiting, mut d.next_id)
+        for _ in 0u32..6u32 { let _ = d.step(model, cfg) }
+        let c_toks: Vec<u32> = []
+        let c_fin: Option<core.FinishReason> = .None
+        drain_ch_ok(ch_c, mut c_toks, mut c_fin)
+        assert c_fin == .Some(.Length) && c_toks == [32u32, 33u32]
+        assert d.running.is_empty() && d.waiting.len() == 1u64 && d.waiting[0].pending_events.len() == 2u64
+
+        // Reading 1 event flushes 1 waiting event without prematurely admitting/sampling B.
+        let b_toks: Vec<u32> = []
+        assert ch_b.try_recv() is .Ok(.Token { id: 12u32, .. })
+        b_toks.push(12u32)
+        assert d.step(model, cfg)
+        assert d.running.is_empty() && d.waiting.len() == 1u64 && d.waiting[0].pending_events.len() == 1u64
+
+        // Reading the 2nd event empties pending_events (refilling ch_b with 14). If the consumer
+        // stalls again right here, B re-admits and settles at the standard 1-step overlap backpressure
+        // bound (at most 2 buffered events: current sample + in-flight lookahead), then pauses.
+        assert ch_b.try_recv() is .Ok(.Token { id: 13u32, .. })
+        b_toks.push(13u32)
+        for _ in 0u32..4u32 { let _ = d.step(model, cfg) }
+        assert d.running.len() == 1u64 && d.pending.is_none() && d.running[0].pending_events.len() == 2u64
+        assert !d.step(model, cfg) && d.running[0].pending_events.len() == 2u64
+
+        // Resuming reads finishes all 6 tokens cleanly with zero duplicates or leaks.
+        let b_fin: Option<core.FinishReason> = .None
+        let guard = 0u32
+        while !d.idle() && guard < 30u32 {
+            drain_ch_ok(ch_b, mut b_toks, mut b_fin)
+            let _ = d.step(model, cfg)
+            guard += 1u32
+        }
+        drain_ch_ok(ch_b, mut b_toks, mut b_fin)
+        assert d.idle() && cache_num_free(d.cache) == 2u64
+        assert std.sync.Shared.with_mutex(st, { s => !s.busy[0] && !s.busy[1] })
+        assert b_fin == .Some(.Length) && b_toks == [12u32, 13u32, 14u32, 15u32, 16u32, 17u32]
+    }
+
+    // Part 2: Closing the channel or cancelling a backpressured waiting sequence drops it immediately.
+    let st2 = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st2)
+    provide { MockBatchRunner(st2), NoopNotifier } {
+        let model = test_model(2u32, 4u32, 16u32)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig { prefix_caching: false, max_concurrent: 2u32, max_num_batched_tokens: 4u32 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let ch_a1 = std.sync.Channel.new<TokenEvent>(16u64)
+        defer std.sync.Channel.release(move ch_a1)
+        let ch_b1 = std.sync.Channel.new<TokenEvent>(1u64)
+        defer std.sync.Channel.release(move ch_b1)
+        let cancel_b1 = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel_b1)
+        setup_n3_preempted(mut d, model, cfg, ch_a1, ch_b1, cancel_b1)
+        std.sync.Channel.close(ch_b1)
+        let _ = d.step(model, cfg)
+        assert d.idle() && cache_num_free(d.cache) == 2u64
+
+        let ch_a2 = std.sync.Channel.new<TokenEvent>(16u64)
+        defer std.sync.Channel.release(move ch_a2)
+        let ch_b2 = std.sync.Channel.new<TokenEvent>(1u64)
+        defer std.sync.Channel.release(move ch_b2)
+        let cancel_b2 = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel_b2)
+        setup_n3_preempted(mut d, model, cfg, ch_a2, ch_b2, cancel_b2)
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel_b2, { a => a.store(true, std.sync.Ordering.Release) })
+        let _ = d.step(model, cfg)
+        assert d.idle() && cache_num_free(d.cache) == 2u64
+    }
+
+    // Part 3: Unadmissible waiters (both backpressured and KV-insufficient without shared prefix)
+    // must not interrupt speculative decoding or 1-step overlap for a healthy running sequence.
+    let st3 = std.sync.Shared.new_mutex(SpecMockState { block_size: 16u32 })
+    defer std.sync.Shared.release_mutex(move st3)
+    provide { SpecMockRunner(st3), NoopNotifier } {
+        let model = test_qwen4_model(2u32, 16u32, 32u32, false, false, 3u32)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: false,
+            max_concurrent: 2u32,
+            max_num_batched_tokens: 32u32,
+            mtp_draft_steps: 3u32,
+            dynamic_draft: false,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Backpressured waiter + KV-insufficient 17-token waiter (needs 2 blocks while A holds 1/2).
+        let ch_bp = std.sync.Channel.new<TokenEvent>(1u64)
+        defer std.sync.Channel.release(move ch_bp)
+        let cancel_bp = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel_bp)
+        enqueue(EngineRequest.new([50u32], 4u32, core.SamplingParams.greedy(),
+            cancel_bp.share(), ch_bp.sink()), mut d.waiting, mut d.next_id)
+        prefill_ch(ch_bp, 51u32)
+        d.waiting[0].pending_events.push(TokenEvent.Token { id: 52u32, cached_tokens: 0u64 })
+
+        let ch_fast = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new([10u32, 11u32], 6u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_fast.sink()), mut d.waiting, mut d.next_id)
+        // Step 0 admits fast request A (holds 1 block).
+        let _ = d.step(model, cfg)
+        // Enqueue 17-token waiter B (needs 2 blocks, only 1 free).
+        let ch_big = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(make_prompt(100u32, 17u32), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_big.sink()), mut d.waiting, mut d.next_id)
+
+        // A must continue running speculative rounds despite both unadmissible waiters, then B finishes once A frees its block.
+        let _ = d.step(model, cfg)
+        assert std.sync.Shared.with_mutex(st3, { s => !s.drafts_seen.is_empty() })
+
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel_bp, { a => a.store(true, std.sync.Ordering.Release) })
+        let guard = 0u32
+        while !d.idle() && guard < 20u32 {
+            let _ = d.step(model, cfg)
+            guard += 1u32
+        }
+        let (fast_toks, fast_fin) = collect_events(move ch_fast)
+        let (big_toks, big_fin) = collect_events(move ch_big)
+        assert d.idle() && cache_num_free(d.cache) == 2u64
+        assert fast_fin == .Some(.Length) && fast_toks.len() == 6u64
+        assert big_fin == .Some(.Length) && big_toks.len() == 2u64
+    }
+
+    // Part 4: With prefix caching + state pool, a KV-insufficient waiter (both zero-prefix and
+    // partial-prefix diverging mid-block at index 17) must not break 1-step overlap or mutate hit counts.
+    let st4 = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
+    defer std.sync.Shared.release_mutex(move st4)
+    provide { StatePoolMockRunner(st4), NoopNotifier } {
+        let model = test_qwen4_model(4u32, 16u32, 64u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 2u32,
+            host_cache_tokens: 0u64,
+            max_num_batched_tokens: 64u32,
+            mtp_draft_steps: 0u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // A publishes a 32-token (2-block) prefix and enters block 3 decoding (holding 3/4 blocks, 1 free).
+        let p_a = make_prompt(10u32, 32u32)
+        let ch_a = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p_a.clone(), 5u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_a.sink()), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg) // Prefill 32 tokens (2 blocks) + stage publish.
+        let _ = d.step(model, cfg) // Commit 32-token prefix & checkpoint, overlap decode token 33 (block 3 -> 1 free block).
+        assert d.pending.is_some() && cache_num_free(d.cache) == 1u64
+
+        // B shares 0..16 with A but diverges at index 17 (33 tokens = 3 blocks total; shares only 1 block,
+        // so it still needs 2 free blocks > 1 available). Must NOT trigger eager drain or mutate hit counts.
+        let p_b = p_a.clone()
+        p_b[17u64] = 9999u32
+        p_b.push(8888u32)
+        let ch_b = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p_b, 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_b.sink()), mut d.waiting, mut d.next_id)
+
+        let hits_before = total_ckpt_hits(d.cache.radix)
+        let _ = d.step(model, cfg)
+        // True 1-step overlap relays the previous in-flight sample slot (`prev_sample_slots[0] >= 0`).
+        assert d.pending.is_some() && d.running.len() == 1u64 && d.waiting.len() == 1u64
+        assert !d.batch.prev_sample_slots.is_empty() && d.batch.prev_sample_slots[0] >= 0i32
+        assert total_ckpt_hits(d.cache.radix) == hits_before
+
+        let guard = 0u32
+        while !d.idle() && guard < 20u32 {
+            let _ = d.step(model, cfg)
+            guard += 1u32
+        }
+        let (ta, fa) = collect_events(move ch_a)
+        let (tb, fb) = collect_events(move ch_b)
+        assert d.idle() && cache_num_free(d.cache) == 4u64
+        assert fa == .Some(.Length) && ta.len() == 5u64
+        assert fb == .Some(.Length) && tb.len() == 2u64
+    }
+    assert std.sync.Shared.with_mutex(st4, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
+
+    // Part 5: run_engine_actor wakes and exits cleanly when only a backpressured waiter remains.
+    let st5 = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st5)
+    let wc = std.sync.Shared.new_mutex(WakeCounter {})
+    defer std.sync.Shared.release_mutex(move wc)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, MockBatchRunner(st5), CountingNotifier(wc) } {
+        let model = test_model(2u32, 4u32, 16u32)?
+        let cfg = EngineConfig { prefix_caching: false, max_concurrent: 2u32, max_num_batched_tokens: 4u32, idle_trim_timeout_us: 0u64 }
+        let cmd_ch = std.sync.Channel.new<EngineRequest>(4u64)
+        let cmd_tx = cmd_ch.sink()
+        defer std.sync.Sink.release(move cmd_tx)
+        let ch_a = std.sync.Channel.new<TokenEvent>(16u64)
+        defer std.sync.Channel.release(move ch_a)
+        let ch_b = std.sync.Channel.new<TokenEvent>(1u64)
+        defer std.sync.Channel.release(move ch_b)
+        let cancel_b = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel_b)
+        send_req(cmd_tx, EngineRequest.new([10u32], 5u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_a.sink()))
+        send_req(cmd_tx, EngineRequest.new([11u32], 6u32, core.SamplingParams.greedy(),
+            cancel_b.share(), ch_b.sink()))
+        scope {
+            let t_ctrl = fork {
+                let tx = cmd_tx.share()
+                defer std.sync.Sink.release(move tx)
+                let cb = cancel_b.share()
+                defer std.sync.Shared.release_atomic(move cb)
+                let wc_ref = wc.share()
+                defer std.sync.Shared.release_mutex(move wc_ref)
+                // Wait for A to finish so only backpressured B remains in waiting.
+                let a_done = false
+                while !a_done {
+                    let ev = try {
+                        Option<TokenEvent>.Some(ch_a.recv()?)
+                    } catch {
+                        std.sync.ChannelClosed { .. } => Option<TokenEvent>.None
+                    }
+                    match ev {
+                        .Some(.Done { .. }) => { a_done = true }
+                        .Some(.Token { .. }) => ()
+                        .Some(.Failed { .. }) => assert false
+                        .None => assert false
+                    }
+                }
+                // Let the actor run its idle-waiting backoff wake path at least once, then cancel B and close cmd_ch.
+                let wakes_before = read_wakes(wc_ref)
+                let saw_wait_wake = false
+                for _ in 0u64..200u64 {
+                    if read_wakes(wc_ref) > wakes_before {
+                        saw_wait_wake = true
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                }
+                assert saw_wait_wake
+                set_cancel_flag(cb)
+                std.sync.Sink.close(tx)
+            }
+            run_engine_actor(move model, move cmd_ch, cfg)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_ctrl)
+        }
+        assert std.sync.Shared.with_mutex(st5, { s => !s.busy[0] && !s.busy[1] })
+    }
+}
