@@ -55,9 +55,129 @@ pub enum Error {
     Internal { msg: str }
 }
 
-priv fn parse_stop_field(cur: std.json.Cursor) -> Vec<str> fails { std.json.Bad, Error } {
+@derive(Copy)
+priv struct JsonSpan {
+    start: u64
+    end: u64
+}
+
+priv fn keep_first_span(mut slot: Option<JsonSpan>, span: JsonSpan) {
+    if slot.is_none() {
+        slot = .Some(span)
+    }
+}
+
+priv fn span_cursor(src: [u8], opt: Option<JsonSpan>) -> Option<std.json.Cursor> {
+    match opt {
+        .None => .None
+        .Some(sp) => .Some(std.json.Cursor.new(src[sp.start..sp.end]))
+    }
+}
+
+priv fn require_span_cursor(src: [u8], opt: Option<JsonSpan>, key: str) -> std.json.Cursor fails { std.json.Bad } {
+    match opt {
+        .Some(sp) => std.json.Cursor.new(src[sp.start..sp.end])
+        .None => {
+            let at = if src.len() > 0u64 { src.len() - 1u64 } else { 0u64 }
+            fail std.json.Bad { at, field: .Some(key.clone()), expected: "field", found: .Missing }
+        }
+    }
+}
+
+priv fn opt_non_null_span(src: [u8], opt: Option<JsonSpan>) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    match opt {
+        .None => .None
+        .Some(sp) => {
+            let c = std.json.Cursor.new(src[sp.start..sp.end])
+            if c.kind()? is .Null { .None } else { .Some(c) }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct RequestFields {
+    model: Option<JsonSpan> = .None
+    prompt: Option<JsonSpan> = .None
+    messages: Option<JsonSpan> = .None
+    functions: Option<JsonSpan> = .None
+    function_call: Option<JsonSpan> = .None
+    parallel_tool_calls: Option<JsonSpan> = .None
+    response_format: Option<JsonSpan> = .None
+    tool_choice: Option<JsonSpan> = .None
+    tools: Option<JsonSpan> = .None
+    max_completion_tokens: Option<JsonSpan> = .None
+    max_tokens: Option<JsonSpan> = .None
+    temperature: Option<JsonSpan> = .None
+    top_p: Option<JsonSpan> = .None
+    top_k: Option<JsonSpan> = .None
+    seed: Option<JsonSpan> = .None
+    presence_penalty: Option<JsonSpan> = .None
+    frequency_penalty: Option<JsonSpan> = .None
+    repetition_penalty: Option<JsonSpan> = .None
+    stream: Option<JsonSpan> = .None
+    stream_options: Option<JsonSpan> = .None
+    stop: Option<JsonSpan> = .None
+    enable_thinking: Option<JsonSpan> = .None
+    reasoning_effort: Option<JsonSpan> = .None
+    preserve_thinking: Option<JsonSpan> = .None
+    chat_template_kwargs: Option<JsonSpan> = .None
+}
+
+priv fn scan_request_fields(body: [u8], invalid_msg: str) -> RequestFields fails { std.json.Bad, Error } {
+    let cur = std.json.Cursor.new(body)
+    if !(cur.kind()? is .Object) {
+        cur.skip_value()?
+        if !cur.at_end() {
+            fail Error.BadRequest { msg: "trailing garbage after JSON object" }
+        }
+        fail Error.BadRequest { msg: invalid_msg.clone() }
+    }
+    let fields = RequestFields {}
+    while true {
+        let opt = cur.next_field()?
+        let .Some(f) = opt else { break }
+        let key = f.key_str()?
+        let vlen = f.value.raw()?.len()
+        let end = cur.offset()
+        let span = JsonSpan { start: end - vlen, end }
+        match key {
+            "model" => keep_first_span(mut fields.model, span)
+            "messages" => keep_first_span(mut fields.messages, span)
+            "prompt" => keep_first_span(mut fields.prompt, span)
+            "max_completion_tokens" => keep_first_span(mut fields.max_completion_tokens, span)
+            "max_tokens" => keep_first_span(mut fields.max_tokens, span)
+            "temperature" => keep_first_span(mut fields.temperature, span)
+            "top_p" => keep_first_span(mut fields.top_p, span)
+            "top_k" => keep_first_span(mut fields.top_k, span)
+            "seed" => keep_first_span(mut fields.seed, span)
+            "presence_penalty" => keep_first_span(mut fields.presence_penalty, span)
+            "frequency_penalty" => keep_first_span(mut fields.frequency_penalty, span)
+            "repetition_penalty" => keep_first_span(mut fields.repetition_penalty, span)
+            "stream" => keep_first_span(mut fields.stream, span)
+            "stream_options" => keep_first_span(mut fields.stream_options, span)
+            "stop" => keep_first_span(mut fields.stop, span)
+            "tools" => keep_first_span(mut fields.tools, span)
+            "tool_choice" => keep_first_span(mut fields.tool_choice, span)
+            "response_format" => keep_first_span(mut fields.response_format, span)
+            "functions" => keep_first_span(mut fields.functions, span)
+            "function_call" => keep_first_span(mut fields.function_call, span)
+            "parallel_tool_calls" => keep_first_span(mut fields.parallel_tool_calls, span)
+            "enable_thinking" => keep_first_span(mut fields.enable_thinking, span)
+            "reasoning_effort" => keep_first_span(mut fields.reasoning_effort, span)
+            "preserve_thinking" => keep_first_span(mut fields.preserve_thinking, span)
+            "chat_template_kwargs" => keep_first_span(mut fields.chat_template_kwargs, span)
+            _ => ()
+        }
+    }
+    if !cur.at_end() {
+        fail Error.BadRequest { msg: "trailing garbage after JSON object" }
+    }
+    fields
+}
+
+priv fn parse_stop_value(stop_cur: Option<std.json.Cursor>) -> Vec<str> fails { std.json.Bad, Error } {
     let stops: Vec<str> = []
-    if cur.get_field("stop")? is .Some(sc) {
+    if stop_cur is .Some(sc) {
         let kind = sc.kind()?
         if kind is .Null {
             return stops
@@ -93,39 +213,39 @@ priv fn validate_u32_field(raw: u64, field: str) -> u32 fails { Error } {
     raw.to_u32()
 }
 
-priv fn parse_sampling(cur: std.json.Cursor, defaults: core.SamplingParams) -> core.SamplingParams fails { std.json.Bad, Error } {
+priv fn parse_sampling_fields(body: [u8], fields: RequestFields, defaults: core.SamplingParams) -> core.SamplingParams fails { std.json.Bad, Error } {
     let params = defaults
-    if cur.opt_field("temperature")? is .Some(c) {
+    if opt_non_null_span(body, fields.temperature)? is .Some(c) {
         let t = c.as_f64()?
         if !core.SamplingParams.valid_temperature(t, c.raw()?) {
             fail Error.BadRequest { msg: "'temperature' must be zero or a positive float up to 2" }
         }
         params.temperature = t.to_f32()
     }
-    if cur.opt_field("top_p")? is .Some(c) {
+    if opt_non_null_span(body, fields.top_p)? is .Some(c) {
         let p = c.as_f64()?
         if !core.SamplingParams.valid_top_p(p) {
             fail Error.BadRequest { msg: "'top_p' must be in (0, 1]" }
         }
         params.top_p = p.to_f32()
     }
-    if cur.opt_u64("top_k")? is .Some(k) { params.top_k = validate_u32_field(k, "top_k")? }
-    if cur.opt_u64("seed")? is .Some(seed) { params.seed = validate_u32_field(seed, "seed")? }
-    if cur.opt_field("presence_penalty")? is .Some(c) {
+    if opt_non_null_span(body, fields.top_k)? is .Some(c) { params.top_k = validate_u32_field(c.as_u64()?, "top_k")? }
+    if opt_non_null_span(body, fields.seed)? is .Some(c) { params.seed = validate_u32_field(c.as_u64()?, "seed")? }
+    if opt_non_null_span(body, fields.presence_penalty)? is .Some(c) {
         let v = c.as_f64()?
         if !core.SamplingParams.valid_penalty(v) {
             fail Error.BadRequest { msg: "'presence_penalty' must be in [-2, 2]" }
         }
         params.presence_penalty = v.to_f32()
     }
-    if cur.opt_field("frequency_penalty")? is .Some(c) {
+    if opt_non_null_span(body, fields.frequency_penalty)? is .Some(c) {
         let v = c.as_f64()?
         if !core.SamplingParams.valid_penalty(v) {
             fail Error.BadRequest { msg: "'frequency_penalty' must be in [-2, 2]" }
         }
         params.frequency_penalty = v.to_f32()
     }
-    if cur.opt_field("repetition_penalty")? is .Some(c) {
+    if opt_non_null_span(body, fields.repetition_penalty)? is .Some(c) {
         let v = c.as_f64()?
         if !core.SamplingParams.valid_repetition_penalty(v) {
             fail Error.BadRequest { msg: "'repetition_penalty' must be a positive finite float" }
@@ -135,18 +255,25 @@ priv fn parse_sampling(cur: std.json.Cursor, defaults: core.SamplingParams) -> c
     params
 }
 
-priv fn parse_max_tokens(cur: std.json.Cursor, fallback: u32) -> u32 fails { std.json.Bad, Error } {
-    if cur.opt_field("max_completion_tokens")? is .Some(c) {
+priv fn parse_max_tokens_fields(body: [u8], fields: RequestFields, fallback: u32) -> u32 fails { std.json.Bad, Error } {
+    if opt_non_null_span(body, fields.max_completion_tokens)? is .Some(c) {
         return validate_u32_field(c.as_u64()?, "max_completion_tokens")?
     }
-    if cur.opt_field("max_tokens")? is .Some(c) {
+    if opt_non_null_span(body, fields.max_tokens)? is .Some(c) {
         return validate_u32_field(c.as_u64()?, "max_tokens")?
     }
     fallback
 }
 
-priv fn parse_include_usage(cur: std.json.Cursor) -> bool fails { std.json.Bad } {
-    if cur.get_field("stream_options")? is .Some(so) {
+priv fn parse_stream_field(body: [u8], stream_span: Option<JsonSpan>) -> bool fails { std.json.Bad } {
+    match opt_non_null_span(body, stream_span)? {
+        .Some(c) => c.as_bool()?
+        .None => false
+    }
+}
+
+priv fn parse_include_usage_field(stream_options: Option<std.json.Cursor>) -> bool fails { std.json.Bad } {
+    if stream_options is .Some(so) {
         if so.kind()? is .Object {
             return so.bool_or("include_usage", false)?
         }
@@ -154,32 +281,39 @@ priv fn parse_include_usage(cur: std.json.Cursor) -> bool fails { std.json.Bad }
     false
 }
 
-priv fn ensure_single_json_doc(body: [u8]) fails { std.json.Bad, Error } {
-    let check = std.json.Cursor.new(body)
-    check.skip_value()?
-    if !check.at_end() {
-        fail Error.BadRequest { msg: "trailing garbage after JSON object" }
-    }
-}
-
-pub fn parse_chat_request(body: [u8], defaults: GenerationDefaults = GenerationDefaults {}) -> ChatRequest fails { Error } {
-    let cur = std.json.Cursor.new(body)
+priv fn parse_chat_request_for(
+    body: [u8],
+    defaults: GenerationDefaults,
+    target: MessageTarget,
+) -> ChatRequest fails { Error } {
     try {
-        ensure_single_json_doc(body)?
-        let model = cur.field("model")?.as_str()?
+        let fields = scan_request_fields(body, "invalid JSON in chat completion request")?
+        let model = require_span_cursor(body, fields.model, "model")?.as_str()?
         if model.is_empty() {
             fail Error.BadRequest { msg: "'model' must not be empty" }
         }
-        let parsed_msgs = parse_chat_messages(cur.field("messages")?)?
-        let structured = parse_structured_options_raw(cur)?
-        let tools = parse_tools_field_for_choice(cur, structured.tool_choice)?
+        let msgs_cur = require_span_cursor(body, fields.messages, "messages")?
+        let parsed_msgs = parse_chat_messages_for(msgs_cur, target)?
+        let structured = parse_structured_options_fields(
+            span_cursor(body, fields.functions),
+            span_cursor(body, fields.function_call),
+            span_cursor(body, fields.parallel_tool_calls),
+            span_cursor(body, fields.response_format),
+            span_cursor(body, fields.tool_choice),
+        )?
+        let tools = parse_tools_value_for_choice(span_cursor(body, fields.tools), structured.tool_choice)?
         validate_structured_options_for_tools(structured, tools.view_of())?
-        let max_tokens = parse_max_tokens(cur, defaults.max_tokens ?? DEFAULT_CHAT_MAX_TOKENS)?
-        let sampling = parse_sampling(cur, defaults.sampling)?
-        let stream = cur.bool_or("stream", false)?
-        let include_usage = parse_include_usage(cur)?
-        let stop = parse_stop_field(cur)?
-        let thinking = parse_thinking_controls(cur)?
+        let max_tokens = parse_max_tokens_fields(body, fields, defaults.max_tokens ?? DEFAULT_CHAT_MAX_TOKENS)?
+        let sampling = parse_sampling_fields(body, fields, defaults.sampling)?
+        let stream = parse_stream_field(body, fields.stream)?
+        let include_usage = parse_include_usage_field(span_cursor(body, fields.stream_options))?
+        let stop = parse_stop_value(span_cursor(body, fields.stop))?
+        let thinking = parse_thinking_controls_fields(
+            span_cursor(body, fields.enable_thinking),
+            span_cursor(body, fields.reasoning_effort),
+            span_cursor(body, fields.preserve_thinking),
+            span_cursor(body, fields.chat_template_kwargs),
+        )?
         ChatRequest {
             model,
             messages: parsed_msgs.messages,
@@ -204,23 +338,26 @@ pub fn parse_chat_request(body: [u8], defaults: GenerationDefaults = GenerationD
     }
 }
 
+pub fn parse_chat_request(body: [u8], defaults: GenerationDefaults = GenerationDefaults {}) -> ChatRequest fails { Error } {
+    parse_chat_request_for(body, defaults, .Both)?
+}
+
 pub fn parse_completion_request(body: [u8], defaults: GenerationDefaults = GenerationDefaults {}) -> CompletionRequest fails { Error } {
-    let cur = std.json.Cursor.new(body)
     try {
-        ensure_single_json_doc(body)?
-        let model = cur.field("model")?.as_str()?
+        let fields = scan_request_fields(body, "invalid JSON in completion request")?
+        let model = require_span_cursor(body, fields.model, "model")?.as_str()?
         if model.is_empty() {
             fail Error.BadRequest { msg: "'model' must not be empty" }
         }
-        let prompt = cur.field("prompt")?.as_str()?
+        let prompt = require_span_cursor(body, fields.prompt, "prompt")?.as_str()?
         if prompt.is_empty() {
             fail Error.BadRequest { msg: "'prompt' must be a non-empty string" }
         }
-        let max_tokens = parse_max_tokens(cur, defaults.max_tokens ?? DEFAULT_COMPLETION_MAX_TOKENS)?
-        let sampling = parse_sampling(cur, defaults.sampling)?
-        let stream = cur.bool_or("stream", false)?
-        let include_usage = parse_include_usage(cur)?
-        let stop = parse_stop_field(cur)?
+        let max_tokens = parse_max_tokens_fields(body, fields, defaults.max_tokens ?? DEFAULT_COMPLETION_MAX_TOKENS)?
+        let sampling = parse_sampling_fields(body, fields, defaults.sampling)?
+        let stream = parse_stream_field(body, fields.stream)?
+        let include_usage = parse_include_usage_field(span_cursor(body, fields.stream_options))?
+        let stop = parse_stop_value(span_cursor(body, fields.stop))?
         CompletionRequest { model, prompt, max_tokens, sampling, stream, include_usage, stop }
     } catch {
         std.json.Bad { .. } => fail Error.BadRequest { msg: "invalid JSON in completion request" }
@@ -301,27 +438,18 @@ pub fn encode_chat_response_json(
     completion_tokens: u64,
     cached_tokens: u64 = 0u64,
 ) -> str {
-    let w = std.json.Writer.with_capacity(256u64 + content.len())
-    w.begin_object()
-    w.field_str("id", req_id)
-    w.field_str("object", "chat.completion")
-    w.field_u64("created", created)
-    w.field_str("model", model_id)
-    w.key("choices")
-    w.begin_array()
-    w.begin_object()
-    w.field_u64("index", 0u64)
-    w.key("message")
-    w.begin_object()
-    w.field_str("role", "assistant")
-    w.field_str("content", content)
-    w.end_object()
-    w.field_str("finish_reason", finish_reason_str(finish_reason))
-    w.end_object()
-    w.end_array()
-    write_usage_object(mut w, prompt_tokens, completion_tokens, cached_tokens)
-    w.end_object()
-    w.finish()
+    encode_chat_response_full_json(
+        req_id,
+        created,
+        model_id,
+        content,
+        "",
+        [],
+        finish_reason_str(finish_reason),
+        prompt_tokens,
+        completion_tokens,
+        cached_tokens,
+    )
 }
 
 pub fn encode_chat_chunk_json(

@@ -22,16 +22,14 @@ pub struct ParsedStructuredOptions {
     pub constraint: StructuredConstraintSpec
 }
 
-priv fn parse_structured_options_raw(
-    cur: std.json.Cursor,
-) -> ParsedStructuredOptions fails { std.json.Bad, Error } {
-    if cur.get_field("functions")? is .Some(fc) && !(fc.kind()? is .Null) {
-        fail Error.BadRequest { msg: "deprecated 'functions' is not supported; use 'tools'" }
+priv fn check_deprecated_field(cur_opt: Option<std.json.Cursor>, msg: str) fails { std.json.Bad, Error } {
+    if cur_opt is .Some(fc) && !(fc.kind()? is .Null) {
+        fail Error.BadRequest { msg: msg.clone() }
     }
-    if cur.get_field("function_call")? is .Some(fc) && !(fc.kind()? is .Null) {
-        fail Error.BadRequest { msg: "deprecated 'function_call' is not supported; use 'tools' and 'tool_choice'" }
-    }
-    if cur.get_field("parallel_tool_calls")? is .Some(pc) {
+}
+
+priv fn check_parallel_tool_calls(parallel_cur: Option<std.json.Cursor>) fails { std.json.Bad, Error } {
+    if parallel_cur is .Some(pc) {
         let pk = pc.kind()?
         if !(pk is .Null) {
             if !(pk is .Bool) {
@@ -42,10 +40,12 @@ priv fn parse_structured_options_raw(
             }
         }
     }
+}
 
-    let response_format = parse_response_format(cur)?
-    let tool_choice = parse_tool_choice_value(cur)?
-
+priv fn build_parsed_structured_options(
+    move tool_choice: ToolChoice,
+    move response_format: ResponseFormat,
+) -> ParsedStructuredOptions {
     let constraint = match tool_choice {
         .Required => StructuredConstraintSpec.ToolRequired
         .Function { name } => StructuredConstraintSpec.ToolFunction { name: name.clone() }
@@ -60,8 +60,33 @@ priv fn parse_structured_options_raw(
             }
         }
     }
-
     ParsedStructuredOptions { tool_choice, response_format, constraint }
+}
+
+priv fn parse_structured_options_fields(
+    functions_cur: Option<std.json.Cursor>,
+    function_call_cur: Option<std.json.Cursor>,
+    parallel_cur: Option<std.json.Cursor>,
+    response_format_cur: Option<std.json.Cursor>,
+    tool_choice_cur: Option<std.json.Cursor>,
+) -> ParsedStructuredOptions fails { std.json.Bad, Error } {
+    check_deprecated_field(functions_cur, "deprecated 'functions' is not supported; use 'tools'")?
+    check_deprecated_field(function_call_cur, "deprecated 'function_call' is not supported; use 'tools' and 'tool_choice'")?
+    check_parallel_tool_calls(parallel_cur)?
+    let response_format = parse_response_format_value(response_format_cur)?
+    let tool_choice = parse_tool_choice_cursor(tool_choice_cur)?
+    build_parsed_structured_options(move tool_choice, move response_format)
+}
+
+priv fn parse_structured_options_raw(
+    cur: std.json.Cursor,
+) -> ParsedStructuredOptions fails { std.json.Bad, Error } {
+    check_deprecated_field(cur.get_field("functions")?, "deprecated 'functions' is not supported; use 'tools'")?
+    check_deprecated_field(cur.get_field("function_call")?, "deprecated 'function_call' is not supported; use 'tools' and 'tool_choice'")?
+    check_parallel_tool_calls(cur.get_field("parallel_tool_calls")?)?
+    let response_format = parse_response_format_value(cur.get_field("response_format")?)?
+    let tool_choice = parse_tool_choice_cursor(cur.get_field("tool_choice")?)?
+    build_parsed_structured_options(move tool_choice, move response_format)
 }
 
 priv fn validate_structured_options_for_tools(
@@ -111,8 +136,8 @@ pub fn parse_structured_options(
     parsed
 }
 
-priv fn parse_response_format(cur: std.json.Cursor) -> ResponseFormat fails { std.json.Bad, Error } {
-    let .Some(rf) = cur.get_field("response_format")? else { return .Text }
+priv fn parse_response_format_value(rf_opt: Option<std.json.Cursor>) -> ResponseFormat fails { std.json.Bad, Error } {
+    let .Some(rf) = rf_opt else { return .Text }
     let rk = rf.kind()?
     if rk is .Null { return .Text }
     if !(rk is .Object) {
@@ -175,8 +200,8 @@ priv fn parse_response_format(cur: std.json.Cursor) -> ResponseFormat fails { st
     }
 }
 
-priv fn parse_tool_choice_value(cur: std.json.Cursor) -> ToolChoice fails { std.json.Bad, Error } {
-    let .Some(tc) = cur.get_field("tool_choice")? else { return .Auto }
+priv fn parse_tool_choice_cursor(tc_opt: Option<std.json.Cursor>) -> ToolChoice fails { std.json.Bad, Error } {
+    let .Some(tc) = tc_opt else { return .Auto }
     let tk = tc.kind()?
     if tk is .Null { return .Auto }
     if tk is .Str {
