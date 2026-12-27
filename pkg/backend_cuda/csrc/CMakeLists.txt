@@ -56,6 +56,7 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/cublaslt_plan.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/logit_mask.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/philox.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/sampling.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/speculative.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/speculative_graph.cuh"
@@ -133,8 +134,8 @@ endfunction()
 add_perfuse_cuda_so_test(qwen4_kv
     qwen4_kv.cuh tiered_slot_cache.cuh qwen4_mma.cuh qwen4_attn.cuh qwen4_ngram.cuh speculative_graph.cuh)
 add_perfuse_cuda_so_test(speculative
-    sampling.cuh qwen4_ngram.cuh speculative_proposer.cuh perfuse_cuda_ops.h)
-add_perfuse_cuda_so_test(logit_mask logit_mask.cuh sampling.cuh)
+    philox.cuh sampling.cuh qwen4_ngram.cuh speculative_proposer.cuh perfuse_cuda_ops.h)
+add_perfuse_cuda_so_test(logit_mask logit_mask.cuh philox.cuh sampling.cuh)
 add_perfuse_cuda_so_test(state_cache
     kv_transfer.cuh state_cache.cuh qwen4_kv.cuh tiered_slot_cache.cuh perfuse_cuda_ops.h)
 add_perfuse_cuda_so_test(concurrent perfuse_cuda_ops.h)
@@ -149,6 +150,7 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}" -E touch "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_dflash2.stamp"
     DEPENDS "${DFLASH2_TEST}" "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_dflash2.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/cublaslt_plan.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/philox.cuh"
     VERBATIM
 )
 add_custom_target(test_cuda_dflash2 DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_dflash2.stamp")

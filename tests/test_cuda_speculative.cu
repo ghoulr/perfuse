@@ -6946,9 +6946,9 @@ static void test_mtp_device_metadata_reuse_regressions() {
             constexpr uint32_t k15bDfWide = 0u;
 #endif
             if (use_dflash2) {
-                model.build(false, true, k15bDfNgram, false, 128, 0, 256, 256, 64, 4, 40, 0, false, &df_cfg, k15bDfWide);
+                model.build(false, true, k15bDfNgram, false, 128, 0, 64, 256, 64, 4, 40, 0, false, &df_cfg, k15bDfWide);
             } else {
-                model.build(true, true, kDefaultSpecNgramSize, true, 256, 1, 256, 256, 64, 4, 40);
+                model.build(true, true, kDefaultSpecNgramSize, true, 256, 1, 64, 256, 64, 4, 40);
             }
             if (!model.has_vision) {
                 std::printf("[SKIP] Test 15b (%s): nvJPEG not enabled in build\n", use_dflash2 ? "DFlash2" : "MTP");
@@ -7018,7 +7018,7 @@ static void test_mtp_device_metadata_reuse_regressions() {
             uint32_t ttok0 = model.prefill_seq(sid_t, tprompt, bt_t, kGreedyParams, "15b pure-text");
             std::vector<uint32_t> tgot = {ttok0};
             uint32_t kv_t = T_PROMPT;
-            for (int r = 0; static_cast<int>(tgot.size()) < 10; ++r) {
+            while (static_cast<int>(tgot.size()) < 10) {
                 PerfuseCudaSpecSeq ss{sid_t, tgot.back(), kv_t, kv_t, 4u,
                                       PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0u, static_cast<uint32_t>(bt_t.size()), 0u, kGreedyParams};
                 uint32_t rslot = 0, cnt = 0, sfx = 0, out[5] = {};
@@ -7027,7 +7027,7 @@ static void test_mtp_device_metadata_reuse_regressions() {
                 require_api(perfuse_cuda_collect_speculative_round(
                     model.handle, rslot, out, 5, &cnt, 1, &sfx, 1), "15b tspec collect");
 #if CUDART_VERSION >= 12080
-                if (use_dflash2 && r == 0) {
+                if (use_dflash2 && kv_t == T_PROMPT) {
                     require(sfx == 1u, "15b DFlash2 round-0 pure-text lost suffix_ready (stale d_skip_mask[0]?)");
                 }
 #endif

@@ -3225,6 +3225,7 @@ struct VerifyCapture {
     float* saved_gdn_beta = nullptr;    // [num_gdn_layers, max_k, NV]
     float* saved_gdn_g = nullptr;       // [num_gdn_layers, max_k, NV]
     StepMetadata meta{};
+    bool positions_recorded = false;
 };
 
 struct Engine {
@@ -3456,13 +3457,13 @@ struct Engine {
         }
     }
 
-    void capture_dflash_tap(cudaStream_t stream, int T, int tap_slot) {
+    void capture_dflash_tap(cudaStream_t stream, int T, int tap_slot, const fp16* src = nullptr) {
         if (tap_slot < 0 || dflash_num_taps <= 0 || T <= 0) return;
         const int H = static_cast<int>(model_cfg.hidden_size);
         const size_t work = static_cast<size_t>(T) * static_cast<size_t>(H >> 3);
         const unsigned int blocks = static_cast<unsigned int>(std::max<size_t>(1, (work + 255) / 256));
         fp16_to_bf16_strided_pack_kernel<<<blocks, 256, 0, stream>>>(
-            sublayer_in.as<fp16>(), dflash_aux_hidden.as<__nv_bfloat16>(),
+            src ? src : sublayer_in.as<fp16>(), dflash_aux_hidden.as<__nv_bfloat16>(),
             T, H, dflash_num_taps, tap_slot);
         check_cuda(cudaGetLastError(), "fp16_to_bf16_strided_pack_kernel");
     }
@@ -5485,7 +5486,7 @@ struct Engine {
             check_cuda(cudaGetLastError(), "vision inject_streams");
         }
 
-        if (qsa_pos_cache.ptr) {
+        if (qsa_pos_cache.ptr && !(verify && verify->positions_recorded)) {
             qwen4_kv::qsa_record_positions_kernel<<<(T + 255) / 256, 256, 0, st.stream>>>(
                 qsa_pos_cache.as<QsaRopePos>(), meta.slots, meta.positions,
                 media ? media->grid : nullptr, T, static_cast<int>(cfg.indexer_compress_ratio));
@@ -5691,10 +5692,12 @@ struct Engine {
         if (export_layer_mask != 0) {
             exported_layer_hidden_rows = T;
         }
+        const bool reuse_final_mix = (dflash_final_tap_slot >= 0) && verify && (NS == T);
         if (dflash_final_tap_slot >= 0) {
+            fp16* mix_dst = reuse_final_mix ? st.sample_hidden_buf.template as<fp16>() : sublayer_in.as<fp16>();
             run_hc_mix(st, final_mixer, streams_buf.as<float>(), T,
-                       sublayer_in.as<fp16>(), nullptr, verify != nullptr);
-            capture_dflash_tap(st.stream, T, dflash_final_tap_slot);
+                       mix_dst, nullptr, verify != nullptr);
+            capture_dflash_tap(st.stream, T, dflash_final_tap_slot, mix_dst);
         }
         if (dflash_num_taps > 0) {
             dflash_aux_hidden_rows = T;
@@ -5711,16 +5714,18 @@ struct Engine {
         if (NS <= 0) return;
 
         // 3. Final hyper-connection collapse + LM head + sampling
-        const float* final_in = streams_buf.as<float>();
-        if (!verify) {
-            gather_streams_kernel<<<NS, 256, 0, st.stream>>>(
-                streams_buf.as<float>(), meta.indices, sample_streams.as<float>(), HC_H);
-            check_cuda(cudaGetLastError(), "gather_streams_kernel");
-            final_in = sample_streams.as<float>();
-        }
+        if (!reuse_final_mix) {
+            const float* final_in = streams_buf.as<float>();
+            if (!verify) {
+                gather_streams_kernel<<<NS, 256, 0, st.stream>>>(
+                    streams_buf.as<float>(), meta.indices, sample_streams.as<float>(), HC_H);
+                check_cuda(cudaGetLastError(), "gather_streams_kernel");
+                final_in = sample_streams.as<float>();
+            }
 
-        run_hc_mix(st, final_mixer, final_in, NS,
-                   st.sample_hidden_buf.template as<fp16>(), nullptr, verify != nullptr);
+            run_hc_mix(st, final_mixer, final_in, NS,
+                       st.sample_hidden_buf.template as<fp16>(), nullptr, verify != nullptr);
+        }
 
         if (verify && NS > HC_FAST_MAX_ROWS && st.lm_head.quantized.size() == 1) {
             project_rows(st, st.lm_head.quantized[0], NS, H, st.sample_hidden_buf.template as<fp16>(),
