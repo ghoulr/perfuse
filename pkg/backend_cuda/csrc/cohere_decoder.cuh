@@ -25,14 +25,6 @@ static_assert(kHeads % kKvHeads == 0, "GQA heads must be divisible by kv heads")
 static_assert(kFfnDim % 256 == 0, "SwiGLU grid assumes FFN dim divisible by 256");
 static_assert(kVocab % (kArgmaxBlocks * 256) == 0, "argmax assumes vocab divisible by block coverage");
 
-__device__ __forceinline__ float dec_warp_reduce_sum(float v) {
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_xor_sync(0xffffffffu, v, offset);
-    }
-    return v;
-}
-
 // Shared device implementation for Q5_K embedding row dequantization.
 __device__ __forceinline__ void dec_embed_q5k_impl(
     const q5_k::Block* __restrict__ blocks,
@@ -53,30 +45,7 @@ __device__ __forceinline__ void dec_embed_q5k_impl(
     }
 
     const q5_k::Block& blk = blocks[static_cast<size_t>(tok) * kBlocksPerRow + warp];
-    float d = 0.0f;
-    float dmin = 0.0f;
-    uint32_t s0 = 0;
-    uint32_t s1 = 0;
-    uint32_t s2 = 0;
-    q5_k::detail::load_block_header(blk, d, dmin, s0, s1, s2);
-
-    const uint8_t qh_byte = blk.qh[lane];
-
-    #pragma unroll
-    for (int c = 0; c < 4; ++c) {
-        float d0 = 0.0f, m0 = 0.0f, d1 = 0.0f, m1 = 0.0f;
-        q5_k::detail::decode_subblock_scale_min(2 * c, d, dmin, s0, s1, s2, d0, m0);
-        q5_k::detail::decode_subblock_scale_min(2 * c + 1, d, dmin, s0, s1, s2, d1, m1);
-
-        const uint8_t qs_byte = blk.qs[c * 32 + lane];
-        const int q0 = static_cast<int>(qs_byte & 0x0fu) |
-                       (static_cast<int>((qh_byte >> (2 * c)) & 1u) << 4);
-        const int q1 = static_cast<int>(qs_byte >> 4) |
-                       (static_cast<int>((qh_byte >> (2 * c + 1)) & 1u) << 4);
-
-        out[base + c * 64 + lane] = fmaf(d0, static_cast<float>(q0), -m0);
-        out[base + c * 64 + 32 + lane] = fmaf(d1, static_cast<float>(q1), -m1);
-    }
+    q5_k::detail::dequantize_block(blk, lane, out + base);
 }
 
 #if CUDART_VERSION >= 12040
@@ -129,7 +98,7 @@ __global__ void dec_rmsnorm_kernel(
         vals[i] = v;
         sum_sq = fmaf(v, v, sum_sq);
     }
-    sum_sq = dec_warp_reduce_sum(sum_sq);
+    sum_sq = q5_k::detail::warp_reduce_sum(sum_sq);
 
     __shared__ float warp_sums[8];
     if (lane == 0) {
@@ -162,7 +131,7 @@ __global__ void dec_head_rmsnorm_kernel(
     float* row = x + static_cast<size_t>(blockIdx.x) * kHeadDim;
 
     const float v = row[tid];
-    const float sum_sq = dec_warp_reduce_sum(v * v);
+    const float sum_sq = q5_k::detail::warp_reduce_sum(v * v);
 
     __shared__ float warp_sums[4];
     if (lane == 0) {
@@ -189,7 +158,7 @@ __device__ __forceinline__ void dec_qk_norm_rope_head(
 
     const float x0 = src[i];
     const float x1 = src[i + kHalf];
-    const float sum_sq = dec_warp_reduce_sum(fmaf(x0, x0, x1 * x1));
+    const float sum_sq = q5_k::detail::warp_reduce_sum(fmaf(x0, x0, x1 * x1));
 
     __shared__ float warp_sums[2];
     if (lane == 0) {
@@ -291,10 +260,10 @@ __device__ __forceinline__ void dec_attention_impl(
     float q2 = q_h[lane + 64];
     float q3 = q_h[lane + 96];
     if (q_norm != nullptr) {
-        const float s0 = dec_warp_reduce_sum(q0 * q0);
-        const float s1 = dec_warp_reduce_sum(q1 * q1);
-        const float s2 = dec_warp_reduce_sum(q2 * q2);
-        const float s3 = dec_warp_reduce_sum(q3 * q3);
+        const float s0 = q5_k::detail::warp_reduce_sum(q0 * q0);
+        const float s1 = q5_k::detail::warp_reduce_sum(q1 * q1);
+        const float s2 = q5_k::detail::warp_reduce_sum(q2 * q2);
+        const float s3 = q5_k::detail::warp_reduce_sum(q3 * q3);
         const float total = s0 + s1 + s2 + s3;
         const float inv_rms = rsqrtf(total * (1.0f / static_cast<float>(kHeadDim)) + kRmsEps);
         q0 = q0 * inv_rms * q_norm[lane];
@@ -315,7 +284,7 @@ __device__ __forceinline__ void dec_attention_impl(
         float dot = fmaf(q0, kt[lane],
                     fmaf(q1, kt[lane + 32],
                     fmaf(q2, kt[lane + 64], q3 * kt[lane + 96])));
-        dot = dec_warp_reduce_sum(dot) * scale;
+        dot = q5_k::detail::warp_reduce_sum(dot) * scale;
         if (lane == 0) {
             scores[t] = dot;
             local_max = fmaxf(local_max, dot);
@@ -338,7 +307,7 @@ __device__ __forceinline__ void dec_attention_impl(
         scores[t] = e;
         local_sum += e;
     }
-    local_sum = dec_warp_reduce_sum(local_sum);
+    local_sum = q5_k::detail::warp_reduce_sum(local_sum);
     if (lane == 0) {
         warp_sum[warp] = local_sum;
     }
@@ -714,8 +683,6 @@ struct Decoder {
     bool loaded = false;
 #if CUDART_VERSION >= 12040
     dec_detail::GraphHandle decode_graph;
-    int32_t* graph_ids = nullptr;
-    int graph_prompt_len = 0;
 #endif
 
     static constexpr size_t kScratchXOff = 0;
@@ -745,8 +712,6 @@ struct Decoder {
         cross_frames = 0;
 #if CUDART_VERSION >= 12040
         decode_graph.destroy();
-        graph_ids = nullptr;
-        graph_prompt_len = 0;
 #endif
 
         emb = w.q5("dec.emb.weight", dec_detail::kModelDim, dec_detail::kVocab);
@@ -1065,49 +1030,40 @@ struct Decoder {
 
     // Captures and instantiates a reusable conditional WHILE graph covering the
     // prompt prefix and full autoregressive decode loop up to EOS or max_pos.
-    void ensure_graph(cudaStream_t stream, int32_t* ids, int prompt_len) {
+    void ensure_graph(cudaStream_t stream, int32_t* ids) {
         if (!loaded) {
             throw std::runtime_error("cohere decoder ensure_graph called before load");
         }
-        if (ids == nullptr || prompt_len < 1 || prompt_len >= dec_detail::kMaxSeq) {
-            throw std::invalid_argument("cohere decoder ensure_graph: invalid ids or prompt_len");
-        }
-        if (decode_graph.exec && graph_ids == ids && graph_prompt_len == prompt_len) {
-            return;
-        }
         if (decode_graph.exec) {
-            check_cuda(cudaStreamSynchronize(stream), "cohere decoder drain old graph");
-            decode_graph.destroy();
-            graph_ids = nullptr;
-            graph_prompt_len = 0;
+            throw std::runtime_error("cohere decoder graph already captured");
+        }
+        if (ids == nullptr) {
+            throw std::invalid_argument("cohere decoder ensure_graph: null ids pointer");
         }
 
         dec_detail::GraphHandle built;
         dec_detail::CaptureAux aux;
         check_cuda(cudaGraphCreate(&built.graph, 0), "cohere decoder create graph");
 
-        cudaGraphNode_t prompt_node = nullptr;
-        if (prompt_len > 1) {
-            cudaGraphConditionalHandle prompt_cond{};
-            check_cuda(cudaGraphConditionalHandleCreate(
-                           &prompt_cond, built.graph, 1, cudaGraphCondAssignDefault),
-                       "cohere decoder create prompt condition");
-            cudaGraph_t prompt_body = nullptr;
-            prompt_node = dec_detail::add_while_node(built.graph, nullptr, 0, prompt_cond, &prompt_body);
-            dec_detail::capture_to_graph(stream, prompt_body, [&] {
-                launch_graph_trunk(stream, aux, ids);
-                dec_detail::dec_prompt_advance_kernel<<<1, 1, 0, stream>>>(state_ptr(), prompt_cond);
-                check_cuda(cudaGetLastError(), "cohere decoder graph prompt advance");
-            });
-        }
+        cudaGraphConditionalHandle prompt_cond{};
+        check_cuda(cudaGraphConditionalHandleCreate(
+                       &prompt_cond, built.graph, 1, cudaGraphCondAssignDefault),
+                   "cohere decoder create prompt condition");
+        cudaGraph_t prompt_body = nullptr;
+        cudaGraphNode_t prompt_node =
+            dec_detail::add_while_node(built.graph, nullptr, 0, prompt_cond, &prompt_body);
+        dec_detail::capture_to_graph(stream, prompt_body, [&] {
+            launch_graph_trunk(stream, aux, ids);
+            dec_detail::dec_prompt_advance_kernel<<<1, 1, 0, stream>>>(state_ptr(), prompt_cond);
+            check_cuda(cudaGetLastError(), "cohere decoder graph prompt advance");
+        });
 
         cudaGraphConditionalHandle decode_cond{};
         check_cuda(cudaGraphConditionalHandleCreate(
                        &decode_cond, built.graph, 1, cudaGraphCondAssignDefault),
                    "cohere decoder create decode condition");
         cudaGraph_t decode_body = nullptr;
-        dec_detail::add_while_node(
-            built.graph, prompt_node ? &prompt_node : nullptr, prompt_node ? 1 : 0, decode_cond, &decode_body);
+        dec_detail::add_while_node(built.graph, &prompt_node, 1, decode_cond, &decode_body);
 
         float* base = scratch.as<float>();
         float* x = base + kScratchXOff;
@@ -1132,25 +1088,22 @@ struct Decoder {
 
         check_cuda(cudaGraphInstantiate(&built.exec, built.graph, 0), "cohere decoder instantiate graph");
         decode_graph = std::move(built);
-        graph_ids = ids;
-        graph_prompt_len = prompt_len;
     }
 
     // Runs the full prompt prefix and greedy decode loop on GPU in one submission,
-    // writing generated tokens into ids[prompt_len .. prompt_len + limit - 1]
-    // until EOS (inclusive in ids) or limit tokens are produced.
-    void decode(cudaStream_t stream, int32_t* ids, int prompt_len, int limit, int32_t eos) {
-        if (!loaded) {
-            throw std::runtime_error("cohere decoder decode called before load");
+    // writing generated tokens into the graph-bound ids buffer at
+    // [prompt_len .. prompt_len + limit - 1] until EOS (inclusive) or limit tokens.
+    void decode(cudaStream_t stream, int prompt_len, int limit, int32_t eos) {
+        if (!loaded || !decode_graph.exec) {
+            throw std::runtime_error("cohere decoder decode called before graph capture");
         }
         if (cross_frames < 1 || cross_frames > dec_detail::kMaxFrames) {
             throw std::runtime_error("cohere decoder decode called before prepare");
         }
-        if (ids == nullptr || prompt_len < 1 || limit < 1 || prompt_len + limit > dec_detail::kMaxSeq ||
+        if (prompt_len < 2 || limit < 1 || prompt_len + limit > dec_detail::kMaxSeq ||
             eos < 0 || eos >= dec_detail::kVocab) {
             throw std::invalid_argument("cohere decoder decode: invalid sequence parameters");
         }
-        ensure_graph(stream, ids, prompt_len);
         dec_detail::dec_init_state_kernel<<<1, 1, 0, stream>>>(
             state_ptr(), cross_frames, prompt_len - 1, prompt_len - 1 + limit, eos);
         check_cuda(cudaGetLastError(), "cohere decoder init state");

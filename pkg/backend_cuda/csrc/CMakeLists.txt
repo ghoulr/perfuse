@@ -54,6 +54,7 @@ add_custom_command(
     DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cublaslt_plan.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/logit_mask.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/sampling.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/speculative.cuh"
@@ -183,6 +184,7 @@ add_custom_command(
         -o "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_dflash2"
     COMMAND "${CMAKE_COMMAND}" -E touch "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_dflash2.stamp"
     DEPENDS "${DFLASH2_TEST}" "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_dflash2.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cublaslt_plan.cuh"
     VERBATIM
 )
 add_custom_target(test_cuda_dflash2 DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_dflash2.stamp")
