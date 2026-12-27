@@ -134,6 +134,41 @@ inline void write_synthetic_ngram_file(const std::string& dir, int ngram_size, i
     }
     f.close();
 }
+
+inline void load_synthetic_exl3_weight(
+    uint64_t handle, std::mt19937& rng, const std::string& name,
+    int64_t in_dim, int64_t out_dim, int64_t words = 32
+) {
+    std::vector<int64_t> tshape = {in_dim / 16, out_dim / 16, words};
+    std::vector<uint16_t> trellis(static_cast<size_t>((in_dim / 16) * (out_dim / 16) * words));
+    for (auto& w : trellis) w = static_cast<uint16_t>(rng() & 0xFFFFu);
+    std::string tname = name + ".trellis";
+    require_api(perfuse_cuda_load_weight(
+        handle, reinterpret_cast<const uint8_t*>(tname.data()), tname.size(),
+        6u, tshape.data(), tshape.size(), reinterpret_cast<const uint8_t*>(trellis.data()), trellis.size() * 2),
+        "load_exl3 trellis " + name);
+
+    std::vector<uint16_t> suh(static_cast<size_t>(in_dim)), svh(static_cast<size_t>(out_dim));
+    for (auto& v : suh) v = half_to_bits(__float2half((rng() & 1) ? 0.25f : -0.25f));
+    for (auto& v : svh) v = half_to_bits(__float2half((rng() & 1) ? 0.15f : -0.15f));
+    int64_t in_s = in_dim, out_s = out_dim;
+    std::string suname = name + ".suh", svname = name + ".svh";
+    require_api(perfuse_cuda_load_weight(
+        handle, reinterpret_cast<const uint8_t*>(suname.data()), suname.size(),
+        1u, &in_s, 1, reinterpret_cast<const uint8_t*>(suh.data()), suh.size() * 2),
+        "load_exl3 suh " + name);
+    require_api(perfuse_cuda_load_weight(
+        handle, reinterpret_cast<const uint8_t*>(svname.data()), svname.size(),
+        1u, &out_s, 1, reinterpret_cast<const uint8_t*>(svh.data()), svh.size() * 2),
+        "load_exl3 svh " + name);
+
+    uint32_t marker = 0x83dcd12du;
+    std::string mname = name + ".mul1";
+    require_api(perfuse_cuda_load_weight(
+        handle, reinterpret_cast<const uint8_t*>(mname.data()), mname.size(),
+        8u, nullptr, 0, reinterpret_cast<const uint8_t*>(&marker), sizeof(marker)),
+        "load_exl3 mul1 " + name);
+}
 #endif
 
 } // namespace perfuse_test

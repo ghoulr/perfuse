@@ -1302,7 +1302,7 @@ void test_elastic_pool_grow_and_trim(cudaStream_t stream, cublasLtHandle_t lt) {
 // Test 2B: Partial (stride=4) & Wide-Suffix (stride=32) Verify KV Materialization
 // ============================================================================
 
-void test_verify_strides(cudaStream_t stream, cublasLtHandle_t lt) {
+DFlash2Config make_small_dflash2_cfg(int sliding_window = 64, int max_batch = 4) {
     DFlash2Config cfg{};
     cfg.hidden_size = 128;
     cfg.intermediate_size = 256;
@@ -1311,7 +1311,7 @@ void test_verify_strides(cudaStream_t stream, cublasLtHandle_t lt) {
     cfg.num_attention_heads = 4;
     cfg.num_key_value_heads = 2;
     cfg.head_dim = 128;
-    cfg.sliding_window = 64;
+    cfg.sliding_window = sliding_window;
     cfg.block_size = 8;
     cfg.mask_token_id = 255;
     cfg.num_context_features = 2;
@@ -1319,7 +1319,12 @@ void test_verify_strides(cudaStream_t stream, cublasLtHandle_t lt) {
     cfg.conv_group_size = 16;
     cfg.selector_rank = 32;
     cfg.selector_top_k = 16;
-    cfg.max_batch = 4;
+    cfg.max_batch = max_batch;
+    return cfg;
+}
+
+void test_verify_strides(cudaStream_t stream, cublasLtHandle_t lt) {
+    const DFlash2Config cfg = make_small_dflash2_cfg(64, 4);
 
     DFlash2Engine eng_v, eng_r;
     build_and_load_synthetic_engine(eng_v, cfg, stream, lt, 7777u);
@@ -1456,23 +1461,7 @@ void test_verify_strides(cudaStream_t stream, cublasLtHandle_t lt) {
 // ============================================================================
 
 void test_weight_alias_rejection(cudaStream_t stream, cublasLtHandle_t lt) {
-    DFlash2Config cfg{};
-    cfg.hidden_size = 128;
-    cfg.intermediate_size = 256;
-    cfg.num_hidden_layers = 2;
-    cfg.vocab_size = 256;
-    cfg.num_attention_heads = 4;
-    cfg.num_key_value_heads = 2;
-    cfg.head_dim = 128;
-    cfg.sliding_window = 32;
-    cfg.block_size = 8;
-    cfg.mask_token_id = 255;
-    cfg.num_context_features = 2;
-    cfg.conv_kernel_size = 2;
-    cfg.conv_group_size = 16;
-    cfg.selector_rank = 32;
-    cfg.selector_top_k = 16;
-    cfg.max_batch = 2;
+    const DFlash2Config cfg = make_small_dflash2_cfg(32, 2);
 
     DFlash2Engine eng;
     eng.init(cfg);
