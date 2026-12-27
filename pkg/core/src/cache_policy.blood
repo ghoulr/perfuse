@@ -54,14 +54,9 @@ pub struct PrefixCachePolicy {
     pub max_host_anchors: u32 = 0u32
 }
 
-/// Derives the prefix cache policy for `meta` and the configured `host_cache_tokens` budget.
-pub fn PrefixCachePolicy.for_model(meta: ModelMeta, host_cache_tokens: u64) -> PrefixCachePolicy {
-    if meta.qwen4 is .Some(q4) {
-        let tail_ctx = if q4.ple_layer_idx >= 0i32 && q4.ngram_size > 1u32 {
-            (q4.ngram_size - 1u32).to_u64()
-        } else {
-            0u64
-        }
+/// Derives the prefix cache policy from declarative `ArchSpec` traits and `host_cache_tokens`.
+pub fn PrefixCachePolicy.from_arch_spec(spec: ArchSpec, host_cache_tokens: u64) -> PrefixCachePolicy {
+    if spec.state_mode == .RecurrentAnchor {
         let max_host = if host_cache_tokens == 0u64 {
             0u32
         } else {
@@ -74,7 +69,7 @@ pub fn PrefixCachePolicy.for_model(meta: ModelMeta, host_cache_tokens: u64) -> P
         }
         return PrefixCachePolicy {
             mode: .RecurrentAnchor,
-            tail_context_tokens: tail_ctx,
+            tail_context_tokens: spec.tail_context_tokens,
             max_gpu_anchors: DEFAULT_MAX_GPU_ANCHORS,
             max_host_anchors: max_host,
         }
@@ -82,6 +77,11 @@ pub fn PrefixCachePolicy.for_model(meta: ModelMeta, host_cache_tokens: u64) -> P
     PrefixCachePolicy {
         mode: .PureKv,
     }
+}
+
+/// Derives the prefix cache policy for `meta` and the configured `host_cache_tokens` budget.
+pub fn PrefixCachePolicy.for_model(meta: ModelMeta, host_cache_tokens: u64) -> PrefixCachePolicy {
+    PrefixCachePolicy.from_arch_spec(meta.arch_spec(), host_cache_tokens)
 }
 
 pub fn PrefixCachePolicy.needs_state_anchor(p: PrefixCachePolicy) -> bool {

@@ -209,6 +209,19 @@ pub fn KvCacheDType.parse(name: str) -> KvCacheDType fails { EngineError } {
 pub const TIERED_KV_MIN_GPU_BLOCKS: u32 = 1024u32
 pub const TIERED_KV_AUTO_TRIGGER_BLOCKS: u32 = 16384u32
 pub const TIERED_KV_AUTO_GPU_BLOCKS: u32 = 4096u32
+pub const MAX_TIERED_ACTIVE_BLOCKS: u32 = 524288u32
+
+@derive(Copy, Eq, Show)
+pub enum KvCodecKind {
+    Fp16
+    Int4
+}
+
+@derive(Copy, Eq, Show)
+pub enum BlockSelectorKind {
+    Dense
+    QsaSparse
+}
 
 @derive(Copy, Eq, Show)
 pub enum ChatProtocolKind {
@@ -220,6 +233,25 @@ pub enum ChatProtocolKind {
 pub enum SpeculativeKind {
     None
     NativeMtp
+}
+
+/// Declarative, orthogonal architecture traits derived once from `ModelMeta`.
+@derive(Copy, Eq, Show)
+pub struct ArchSpec {
+    pub kv_codec: KvCodecKind
+    pub selector_kind: BlockSelectorKind
+    pub select_granularity: u32
+    pub index_bytes_per_token: u64
+    pub state_mode: PrefixStateMode
+    pub tail_context_tokens: u64
+    pub supports_int4_kv: bool
+    pub supports_tiered_kv: bool
+    pub supports_int8_prefill: bool
+    pub supports_weight_offload: bool
+    pub speculative: SpeculativeKind
+    pub has_aux_weights: bool
+    pub has_vision: bool
+    pub chat_protocol: ChatProtocolKind
 }
 
 @derive(Eq, Show)
@@ -251,62 +283,129 @@ pub struct ModelMeta {
     pub bos_token_id: u32
 }
 
-priv fn build_capabilities(m: ModelMeta, is_exl3: bool) -> ModelCapabilities {
-    let is_qwen4 = m.qwen4.is_some()
-    let has_vision = m.vision.is_some()
-    let default_model_id = if is_qwen4 {
-        "qwen4-35b-a3b"
-    } else if has_vision {
-        "qwen3-vl"
-    } else {
-        "qwen3"
+priv fn popcount_u64(v: u64) -> u64 {
+    let x = v
+    let n = 0u64
+    while x != 0u64 {
+        x &= x - 1u64
+        n += 1u64
     }
-    let chat_protocol = if is_qwen4 {
+    n
+}
+
+priv fn build_arch_spec(m: ModelMeta, is_exl3: bool) -> ArchSpec {
+    let has_vision = m.vision.is_some()
+    let has_hybrid = m.qwen4.is_some()
+    let supports_int4_kv = has_hybrid && m.config.head_dim == 256u32
+    let supports_exl3 = has_hybrid && is_exl3
+    let kv_codec = if m.kv_cache_dtype == .Int4 && supports_int4_kv {
+        KvCodecKind.Int4
+    } else {
+        KvCodecKind.Fp16
+    }
+
+    let selector_kind = BlockSelectorKind.Dense
+    let select_granularity = 0u32
+    let index_bytes_per_token = 0u64
+    let state_mode = PrefixStateMode.PureKv
+    let tail_context_tokens = 0u64
+
+    if m.qwen4 is .Some(q4) {
+        state_mode = PrefixStateMode.RecurrentAnchor
+        if q4.ple_layer_idx >= 0i32 && q4.ngram_size > 1u32 {
+            tail_context_tokens = (q4.ngram_size - 1u32).to_u64()
+        }
+        let full_layers = popcount_u64(q4.layer_is_full_mask)
+        if q4.indexer_compress_ratio > 0u32 && q4.indexer_head_dim > 0u32 &&
+            q4.indexer_kv_heads > 0u32 && full_layers > 0u64 {
+            selector_kind = BlockSelectorKind.QsaSparse
+            select_granularity = q4.indexer_compress_ratio
+            // 8-bit sparse index entry per compressed pool: kv_heads * (head_dim + 2-byte scale)
+            // across full-attention layers, rounded up to whole bytes per token (~325 B/tok for 10 full layers).
+            let pool_bytes = q4.indexer_kv_heads.to_u64() * (q4.indexer_head_dim.to_u64() + 2u64)
+            let cr = q4.indexer_compress_ratio.to_u64()
+            index_bytes_per_token = (full_layers * pool_bytes + cr - 1u64) / cr
+        }
+    }
+
+    let chat_protocol = if has_hybrid {
         ChatProtocolKind.Qwen4XmlTools
     } else {
         ChatProtocolKind.Qwen3ChatML
     }
-    let supports_int4_kv = is_qwen4 && m.config.head_dim == 256u32
-    let supports_exl3_qwen4 = is_qwen4 && is_exl3
-    let speculative = if is_qwen4 {
+    let speculative = if has_hybrid {
         SpeculativeKind.NativeMtp
     } else {
         SpeculativeKind.None
     }
-    ModelCapabilities {
-        default_model_id,
-        chat_protocol,
+
+    ArchSpec {
+        kv_codec,
+        selector_kind,
+        select_granularity,
+        index_bytes_per_token,
+        state_mode,
+        tail_context_tokens,
         supports_int4_kv,
         supports_tiered_kv: supports_int4_kv,
-        supports_int8_prefill: supports_exl3_qwen4,
-        supports_weight_offload: supports_exl3_qwen4,
+        supports_int8_prefill: supports_exl3,
+        supports_weight_offload: supports_exl3,
         speculative,
-        has_aux_weights: has_vision || is_qwen4,
+        has_aux_weights: has_vision || has_hybrid,
         has_vision,
-        requires_recurrent_state: is_qwen4,
+        chat_protocol,
+    }
+}
+
+/// Fallible declarative architecture specification derived from `ModelMeta`.
+pub fn ModelMeta.resolve_arch_spec(m: ModelMeta) -> ArchSpec fails { EngineError } {
+    let is_exl3 = if m.qwen4.is_some() {
+        is_exl3_quantization(m.quantization_config)?
+    } else {
+        false
+    }
+    build_arch_spec(m, is_exl3)
+}
+
+/// Infallible declarative architecture specification for already-validated models.
+pub fn ModelMeta.arch_spec(m: ModelMeta) -> ArchSpec {
+    let is_exl3 = if m.qwen4.is_some() {
+        (try is_exl3_quantization(m.quantization_config)).ok() ?? false
+    } else {
+        false
+    }
+    build_arch_spec(m, is_exl3)
+}
+
+priv fn build_capabilities(spec: ArchSpec) -> ModelCapabilities {
+    let default_model_id = match spec.chat_protocol {
+        .Qwen4XmlTools => "qwen4-35b-a3b"
+        .Qwen3ChatML => if spec.has_vision { "qwen3-vl" } else { "qwen3" }
+    }
+    ModelCapabilities {
+        default_model_id,
+        chat_protocol: spec.chat_protocol,
+        supports_int4_kv: spec.supports_int4_kv,
+        supports_tiered_kv: spec.supports_tiered_kv,
+        supports_int8_prefill: spec.supports_int8_prefill,
+        supports_weight_offload: spec.supports_weight_offload,
+        speculative: spec.speculative,
+        has_aux_weights: spec.has_aux_weights,
+        has_vision: spec.has_vision,
+        requires_recurrent_state: spec.state_mode == .RecurrentAnchor,
     }
 }
 
 /// Fallible capability resolution used during model loading so malformed
 /// `quantization_config` fails fast instead of degrading to unsupported-feature errors.
 pub fn ModelMeta.resolve_capabilities(m: ModelMeta) -> ModelCapabilities fails { EngineError } {
-    let is_exl3 = if m.qwen4.is_some() {
-        is_exl3_quantization(m.quantization_config)?
-    } else {
-        false
-    }
-    build_capabilities(m, is_exl3)
+    build_capabilities(m.resolve_arch_spec()?)
 }
 
 /// Single source of truth deriving model-family capabilities from `ModelMeta`
 /// (infallible convenience view for already-validated models).
 pub fn ModelMeta.capabilities(m: ModelMeta) -> ModelCapabilities {
-    let is_exl3 = if m.qwen4.is_some() {
-        (try is_exl3_quantization(m.quantization_config)).ok() ?? false
-    } else {
-        false
-    }
-    build_capabilities(m, is_exl3)
+    build_capabilities(m.arch_spec())
 }
 
 pub fn ModelMeta.validate_kv_cache_dtype(m: ModelMeta) fails { EngineError } {
@@ -373,6 +472,7 @@ pub fn ModelMeta.is_eos(m: ModelMeta, token_id: u32) -> bool {
 pub struct KvPoolRequest {
     pub kv_cache_tokens: u64 = 0u64      // 0 = auto
     pub gpu_kv_tokens: u64 = 0u64        // 0 = auto
+    pub active_kv_tokens: u64 = 0u64     // 0 = auto
     pub max_seq_len: u32 = 0u32          // 0 = auto
     pub prefix_caching: bool = true
 }
@@ -399,15 +499,16 @@ priv fn align_up_bs(tokens: u64, bs: u64, flag: str) -> u64 fails { EngineError 
     tokens + pad
 }
 
-/// Resolves unified KV pool settings (`--kv-cache-tokens`, `--gpu-kv-tokens`, `--max-seq-len`)
+/// Resolves unified KV pool settings (`--kv-cache-tokens`, `--gpu-kv-tokens`, `--active-kv-tokens`, `--max-seq-len`)
 /// into active KV blocks, tiered GPU hot blocks, and Host L2 prefix cache tokens without double allocation.
 pub fn ModelMeta.resolve_kv_pool_plan(m: ModelMeta, req: KvPoolRequest) -> KvPoolPlan fails { EngineError } {
-    let caps = m.resolve_capabilities()?
+    let spec = m.resolve_arch_spec()?
     m.validate_kv_cache_dtype()?
-    let can_tier = caps.supports_tiered_kv && m.kv_cache_dtype == .Int4
+    let can_tier = spec.supports_tiered_kv && m.kv_cache_dtype == .Int4
     let effective_prefix = req.prefix_caching && m.config.use_fp8 == 0u8
     let bs = KV_BLOCK_SIZE.to_u64()
     let max_active_tokens = MAX_KV_BLOCKS.to_u64() * bs
+    let max_tiered_active_tokens = MAX_TIERED_ACTIVE_BLOCKS.to_u64() * bs
     let max_total_tokens = 0xFFFFFFFFu64 * bs
     let auto_tier_trigger = TIERED_KV_AUTO_TRIGGER_BLOCKS.to_u64() * bs
     let auto_gpu_tokens = TIERED_KV_AUTO_GPU_BLOCKS.to_u64() * bs
@@ -485,38 +586,70 @@ pub fn ModelMeta.resolve_kv_pool_plan(m: ModelMeta, req: KvPoolRequest) -> KvPoo
     // Step 3: Split into (active_kv_blocks, gpu_kv_blocks_arg, host_l2_tokens).
     let seq_aligned = align_up_bs(max_seq_len.to_u64(), bs, "--max-seq-len")?
     let active_tokens = 0u64
-    let active_kv_blocks = 0u32
+    if req.active_kv_tokens > 0u64 {
+        let aligned_active = align_up_bs(req.active_kv_tokens, bs, "--active-kv-tokens")?
+        if aligned_active < seq_aligned {
+            fail EngineError.InvalidConfig {
+                msg: "--active-kv-tokens ($aligned_active) must be at least --max-seq-len ($max_seq_len)"
+            }
+        }
+        if aligned_active > total_kv_tokens {
+            fail EngineError.InvalidConfig {
+                msg: "--active-kv-tokens ($aligned_active) exceeds --kv-cache-tokens ($total_kv_tokens)"
+            }
+        }
+        if aligned_active > gpu_kv_tokens {
+            if !can_tier {
+                fail EngineError.InvalidConfig {
+                    msg: "--active-kv-tokens ($aligned_active) exceeds --gpu-kv-tokens ($gpu_kv_tokens); active KV pools larger than GPU KV require a tiered-KV-capable model with --kv-cache-dtype int4"
+                }
+            }
+            if aligned_active > max_tiered_active_tokens {
+                fail EngineError.InvalidConfig {
+                    msg: "--active-kv-tokens ($aligned_active) exceeds maximum tiered active KV capacity ($max_tiered_active_tokens)"
+                }
+            }
+        } else if aligned_active < gpu_kv_tokens {
+            if req.gpu_kv_tokens > 0u64 {
+                fail EngineError.InvalidConfig {
+                    msg: "--gpu-kv-tokens ($gpu_kv_tokens) exceeds --active-kv-tokens ($aligned_active)"
+                }
+            }
+            gpu_kv_tokens = aligned_active
+        }
+        active_tokens = aligned_active
+    } else if seq_aligned > gpu_kv_tokens {
+        // Tiered active KV pool: preserve active_tokens = seq_aligned when prefix caching is on;
+        // when --no-prefix-caching is set, use up to max_tiered_active_tokens instead of discarding extra tokens.
+        active_tokens = if !effective_prefix && total_kv_tokens > seq_aligned {
+            std.num.max(seq_aligned, std.num.min(total_kv_tokens, max_tiered_active_tokens))
+        } else {
+            seq_aligned
+        }
+    } else if !effective_prefix && can_tier && total_kv_tokens > gpu_kv_tokens && gpu_kv_tokens >= min_tiered_gpu {
+        active_tokens = std.num.max(seq_aligned, std.num.min(total_kv_tokens, max_tiered_active_tokens))
+    } else {
+        // Pure GPU active KV pool.
+        active_tokens = gpu_kv_tokens
+    }
+
+    let active_kv_blocks = (active_tokens / bs).to_u32()
     let gpu_kv_blocks_arg = 0u32
-    let host_l2_tokens = 0u64
-    if seq_aligned > gpu_kv_tokens {
+    if active_tokens > gpu_kv_tokens {
         // Tiered active KV pool (already validated can_tier == true).
         if gpu_kv_tokens < min_tiered_gpu {
             fail EngineError.InvalidConfig {
                 msg: "--gpu-kv-tokens must be at least $min_tiered_gpu tokens for tiered KV (got $gpu_kv_tokens)"
             }
         }
-        active_tokens = seq_aligned
-        active_kv_blocks = (active_tokens / bs).to_u32()
         gpu_kv_blocks_arg = (gpu_kv_tokens / bs).to_u32()
-        host_l2_tokens = if effective_prefix && total_kv_tokens > active_tokens {
-            total_kv_tokens - active_tokens
-        } else {
-            0u64
-        }
+    } else if can_tier && active_kv_blocks > TIERED_KV_AUTO_TRIGGER_BLOCKS {
+        gpu_kv_blocks_arg = active_kv_blocks
+    }
+    let host_l2_tokens = if effective_prefix && total_kv_tokens > active_tokens {
+        total_kv_tokens - active_tokens
     } else {
-        // Pure GPU active KV pool.
-        active_tokens = gpu_kv_tokens
-        active_kv_blocks = (active_tokens / bs).to_u32()
-        gpu_kv_blocks_arg = if can_tier && active_kv_blocks > TIERED_KV_AUTO_TRIGGER_BLOCKS {
-            active_kv_blocks
-        } else {
-            0u32
-        }
-        host_l2_tokens = if effective_prefix && total_kv_tokens > gpu_kv_tokens {
-            total_kv_tokens - gpu_kv_tokens
-        } else {
-            0u64
-        }
+        0u64
     }
 
     KvPoolPlan {

@@ -4847,6 +4847,23 @@ test "tiered KV model with host_cache_tokens=0 still enables Host GDN checkpoint
         std.sync.Shared.with_mutex(st, { s =>
             assert s.max_host_ckpts == 0u32
         })
+
+        // Decoupled 4M active tiered KV (262144 blocks, max_seq_len = 1M, gpu_kv_blocks = 8192)
+        // scales host anchor budget to 128 and initializes the full 262144-block virtual pool cleanly.
+        let wide_tiered = test_qwen4_model(262144u32, 16u32, 1048576u32, false)?
+        wide_tiered.meta.config.head_dim = 256u32
+        wide_tiered.meta.kv_cache_dtype = .Int4
+        wide_tiered.meta.gpu_kv_blocks = 8192u32
+        defer core.LoadedModel.close(move wide_tiered)
+        assert wide_tiered.is_tiered_kv() && wide_tiered.effective_gpu_kv_blocks() == 8192u32
+        let d_wide = TestDriver.new(wide_tiered, cfg)?
+        defer TestDriver.close(move d_wide, wide_tiered)
+        assert d_wide.cache.total_gpu_blocks == 262144u32
+        assert d_wide.cache.max_host_checkpoints == 128u32
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.host_kv_capacity == 0u32
+            assert s.max_host_ckpts == 128u32
+        })
     }
 }
 

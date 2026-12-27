@@ -226,7 +226,7 @@ priv fn host_anchor_backing_tokens(model: core.LoadedModel, cfg: EngineConfig) -
     } else {
         0u64
     }
-    cfg.host_cache_tokens + tiered_tokens
+    std.u64.saturating_add(cfg.host_cache_tokens, tiered_tokens)
 }
 
 pub fn configure_model_state_pool(

@@ -8,6 +8,7 @@ priv const HELP: str = r#"Usage: perfuse --model DIR [options]
   --max-seq-len SIZE         Per-request context limit, K/M suffix (default: auto from model/pool, or 4096)
   --kv-cache-tokens SIZE     Unified KV cache pool size (GPU + Host LRU), K/M suffix (default: max(8K, max-seq-len))
   --gpu-kv-tokens SIZE       GPU hot KV budget (auto: full GPU <=256K, else 64K), K/M suffix
+  --active-kv-tokens SIZE    Active tiered KV pool size (auto: max-seq-len, or up to 8M with --no-prefix-caching), K/M suffix
   --max-batched-tokens SIZE  Scheduler token budget per step, K/M suffix (default 2048)
   --kv-cache-dtype fp16|int4 KV format (default fp16; int4 for Qwen4)
   --no-prefix-caching        Disable cross-request prefix reuse
@@ -130,6 +131,8 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
             kv_pool_req.kv_cache_tokens = core.parse_optional_token_count(raw, "--kv-cache-tokens", false)?
         } else if core.take_flag_value(args, mut i, "--gpu-kv-tokens")? is .Some(raw) {
             kv_pool_req.gpu_kv_tokens = core.parse_optional_token_count(raw, "--gpu-kv-tokens", true)?
+        } else if core.take_flag_value(args, mut i, "--active-kv-tokens")? is .Some(raw) {
+            kv_pool_req.active_kv_tokens = core.parse_optional_token_count(raw, "--active-kv-tokens", true)?
         } else if core.take_flag_value(args, mut i, "--concurrent")? is .Some(raw) {
             explicit_concurrent = core.parse_concurrent_value(raw)?
         } else if core.take_flag_value(args, mut i, "--max-batched-tokens")? is .Some(raw) {
