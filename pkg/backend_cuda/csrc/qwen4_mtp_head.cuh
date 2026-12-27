@@ -42,12 +42,9 @@ __device__ __forceinline__ uint16_t float_to_ord16(float x) {
     return static_cast<uint16_t>(ord >> 16);
 }
 
-// Intra-block split-K EXL3 6-bit mul1 projection over per-row selected
-// 128-column blocks, with fused block-level FP16 argmax (no logits write).
-// Grid: dim3(active_blocks, num_rows), Block: 128 * WK.
-template<int WK>
-__global__ __launch_bounds__(128 * WK, WK == 4 ? 2 : 4)
-void mtp_subset_head_6bit_mul1_kernel(
+// Shared intra-block split-K EXL3 6-bit mul1 body over per-row selected 128-column blocks.
+template<int WK, bool WriteLogits>
+__device__ __forceinline__ void mtp_subset_head_6bit_mul1_body(
     const fp16* __restrict__ x,
     const fp16* __restrict__ suh,
     const uint32_t* __restrict__ trellis,
@@ -56,10 +53,11 @@ void mtp_subset_head_6bit_mul1_kernel(
     const int32_t* __restrict__ seq_slot_ptr,
     float* __restrict__ blk_max_val,
     uint32_t* __restrict__ blk_max_idx,
+    fp16* __restrict__ out_logits,
     int inputs,
     int outputs,
     int active_blocks,
-    bool single_seq_slot = true
+    bool single_seq_slot
 ) {
     constexpr int WN = 4;
     constexpr int NT = 2;
@@ -131,32 +129,66 @@ void mtp_subset_head_6bit_mul1_kernel(
         const int out_col = block_col128 * 128 + lane * 4;
         const auto sv = *reinterpret_cast<const exl3::Pack<fp16>*>(svh + out_col);
 
-        float best_v = -INFINITY;
-        uint32_t best_i = static_cast<uint32_t>(out_col);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float val = __half2float(fp16(v[i] * __half2float(sv.v[i])));
-            uint32_t idx = static_cast<uint32_t>(out_col + i);
-            if (val > best_v) {
-                best_v = val;
-                best_i = idx;
+        if constexpr (WriteLogits) {
+            exl3::Pack<fp16> y;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                y.v[i] = fp16(v[i] * __half2float(sv.v[i]));
             }
-        }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_down_sync(0xffffffff, best_v, off);
-            uint32_t oi = __shfl_down_sync(0xffffffff, best_i, off);
-            if (ov > best_v || (ov == best_v && oi < best_i)) {
-                best_v = ov;
-                best_i = oi;
+            *reinterpret_cast<exl3::Pack<fp16>*>(
+                out_logits + (static_cast<size_t>(row) * active_blocks + blockIdx.x) * 128 + lane * 4) = y;
+        } else {
+            float best_v = -INFINITY;
+            uint32_t best_i = static_cast<uint32_t>(out_col);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float val = __half2float(fp16(v[i] * __half2float(sv.v[i])));
+                uint32_t idx = static_cast<uint32_t>(out_col + i);
+                if (val > best_v) {
+                    best_v = val;
+                    best_i = idx;
+                }
             }
-        }
-        if (lane == 0) {
-            const size_t out_idx = static_cast<size_t>(row) * active_blocks + blockIdx.x;
-            blk_max_val[out_idx] = best_v;
-            blk_max_idx[out_idx] = best_i;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_down_sync(0xffffffff, best_v, off);
+                uint32_t oi = __shfl_down_sync(0xffffffff, best_i, off);
+                if (ov > best_v || (ov == best_v && oi < best_i)) {
+                    best_v = ov;
+                    best_i = oi;
+                }
+            }
+            if (lane == 0) {
+                const size_t out_idx = static_cast<size_t>(row) * active_blocks + blockIdx.x;
+                blk_max_val[out_idx] = best_v;
+                blk_max_idx[out_idx] = best_i;
+            }
         }
     }
+}
+
+// Intra-block split-K EXL3 6-bit mul1 projection over per-row selected
+// 128-column blocks, with fused block-level FP16 argmax (no logits write).
+// Grid: dim3(active_blocks, num_rows), Block: 128 * WK.
+template<int WK>
+__global__ __launch_bounds__(128 * WK, WK == 4 ? 2 : 4)
+void mtp_subset_head_6bit_mul1_kernel(
+    const fp16* __restrict__ x,
+    const fp16* __restrict__ suh,
+    const uint32_t* __restrict__ trellis,
+    const fp16* __restrict__ svh,
+    const uint16_t* __restrict__ active_blocks_pool,
+    const int32_t* __restrict__ seq_slot_ptr,
+    float* __restrict__ blk_max_val,
+    uint32_t* __restrict__ blk_max_idx,
+    int inputs,
+    int outputs,
+    int active_blocks,
+    bool single_seq_slot = true
+) {
+    mtp_subset_head_6bit_mul1_body<WK, false>(
+        x, suh, trellis, svh, active_blocks_pool, seq_slot_ptr,
+        blk_max_val, blk_max_idx, nullptr, inputs, outputs, active_blocks, single_seq_slot);
 }
 
 // Intra-block split-K EXL3 6-bit mul1 projection over per-row selected
@@ -178,83 +210,9 @@ void mtp_subset_head_6bit_mul1_logits_kernel(
     int active_blocks,
     bool single_seq_slot = true
 ) {
-    constexpr int WN = 4;
-    constexpr int NT = 2;
-    constexpr int STEP = 48; // 4 * rate2 (rate2 == 12)
-    constexpr int TOTAL_W = WN * WK;
-
-    const int warp_id = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int wn = warp_id & 3;
-    const int wk = warp_id >> 2;
-    const int col = (lane & 3) * 2;
-    const int row = blockIdx.y;
-
-    const fp16* x_row = x + static_cast<size_t>(row) * inputs;
-    const int seq_slot = seq_slot_ptr[single_seq_slot ? 0 : row];
-    const uint16_t* block_ids = active_blocks_pool + static_cast<size_t>(seq_slot) * active_blocks;
-    const int block_col128 = static_cast<int>(block_ids[blockIdx.x]);
-    const int first_col = block_col128 * 8 + wn * NT;
-    const int cols = outputs >> 4;
-    const int num_k128 = inputs >> 7;
-
-    alignas(16) __shared__ union {
-        fp16 x[HEAD_MAX_INPUTS];
-        float out[WK][128];
-    } smem;
-
-    for (int c = warp_id; c < num_k128; c += TOTAL_W) {
-        exl3::transform_to_smem(x_row + c * 128, suh + c * 128, smem.x + c * 128, lane);
-    }
-    __syncthreads();
-
-    const int k_tiles = inputs >> 4;
-    const int k_first = (k_tiles * wk) / WK;
-    const int k_last = (k_tiles * (wk + 1)) / WK;
-
-    float sum[NT][2][4] = {};
-    for (int k = k_first; k < k_last; ++k) {
-        const auto* p = reinterpret_cast<const uint32_t*>(smem.x + k * 16 + col);
-        uint32_t a[4] = {p[0], p[0], p[4], p[4]};
-        #pragma unroll
-        for (int n = 0; n < NT; ++n) {
-            uint32_t b[4];
-            const auto* tile = trellis + (static_cast<size_t>(k) * cols + first_col + n) * STEP;
-            exl3::fragment<12, 2>(tile, lane, 12, 2, b);
-            mma_m16n8k16<fp16>(sum[n][0], a, b[0], b[1]);
-            mma_m16n8k16<fp16>(sum[n][1], a, b[2], b[3]);
-        }
-    }
-
-    __syncthreads();
-    if (lane < 4) {
-        float* row_out = smem.out[wk] + wn * NT * 16 + col;
-        #pragma unroll
-        for (int n = 0; n < NT; ++n) {
-            *reinterpret_cast<float2*>(row_out + n * 16) = make_float2(sum[n][0][0], sum[n][0][1]);
-            *reinterpret_cast<float2*>(row_out + n * 16 + 8) = make_float2(sum[n][1][0], sum[n][1][1]);
-        }
-    }
-    __syncthreads();
-
-    if (warp_id == 0) {
-        float v[4] = {0.f, 0.f, 0.f, 0.f};
-        #pragma unroll
-        for (int w = 0; w < WK; ++w) {
-            auto p = *reinterpret_cast<const float4*>(smem.out[w] + lane * 4);
-            v[0] += p.x; v[1] += p.y; v[2] += p.z; v[3] += p.w;
-        }
-        exl3::had128(v, lane);
-        const int out_col = block_col128 * 128 + lane * 4;
-        const auto sv = *reinterpret_cast<const exl3::Pack<fp16>*>(svh + out_col);
-        exl3::Pack<fp16> y;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            y.v[i] = fp16(v[i] * __half2float(sv.v[i]));
-        }
-        *reinterpret_cast<exl3::Pack<fp16>*>(
-            out_logits + (static_cast<size_t>(row) * active_blocks + blockIdx.x) * 128 + lane * 4) = y;
-    }
+    mtp_subset_head_6bit_mul1_body<WK, true>(
+        x, suh, trellis, svh, active_blocks_pool, seq_slot_ptr,
+        nullptr, nullptr, out_logits, inputs, outputs, active_blocks, single_seq_slot);
 }
 
 __global__ void mtp_head_reduce_argmax_kernel(

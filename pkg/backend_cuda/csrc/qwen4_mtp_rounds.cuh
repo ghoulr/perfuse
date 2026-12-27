@@ -93,14 +93,7 @@ __global__ void gdn_conv_commit_kernel(
     int slot = seq_slot_ptr[0];
     fp16* st = conv_pools[g] + (static_cast<size_t>(slot) * CH + c) * state_len;
     const fp16* inp = saved_qkv_raw + static_cast<size_t>(g) * max_k * CH;
-
-    fp16 old_st[8];
-    for (int j = 0; j < state_len; ++j) old_st[j] = st[j];
-    for (int j = 0; j < state_len; ++j) {
-        int idx = A - state_len + j;
-        st[j] = (idx < 0) ? old_st[state_len + idx]
-                          : inp[static_cast<size_t>(idx) * CH + c];
-    }
+    qwen4_spec::roll_conv_state<8>(st, inp, A, CH, c, state_len);
 }
 
 // Advances PLE dilated conv1d state by A accepted tokens.
@@ -118,14 +111,7 @@ __global__ void ple_conv_commit_kernel(
     int A = static_cast<int>(result_buf[0]);
     int slot = seq_slot_ptr[0];
     fp16* st = conv_state + (static_cast<size_t>(slot) * CH + c) * state_len;
-
-    fp16 old_st[16];
-    for (int j = 0; j < state_len; ++j) old_st[j] = st[j];
-    for (int j = 0; j < state_len; ++j) {
-        int idx = A - state_len + j;
-        st[j] = (idx < 0) ? old_st[state_len + idx]
-                          : normed_conv[static_cast<size_t>(idx) * CH + c];
-    }
+    qwen4_spec::roll_conv_state<16>(st, normed_conv, A, CH, c, state_len);
 }
 
 // ============================================================================
@@ -276,11 +262,7 @@ struct RoundsEngine {
     DeviceBuf d_gdn_conv_ptrs;    // [num_gdn_layers] fp16*
 
     // Per-sequence committed KV length and suffix hint (indexed by active seq_slot).
-    struct Progress {
-        uint32_t length = 0;
-        uint32_t anchor = 0;
-        uint32_t period = 0;
-    };
+    using Progress = qwen4_spec::RoundProgress;
     std::vector<Progress> progress;
     // Keyed by seq_id (not seq_slot) so preemption can release compute state while preserving seeded draft RNG.
     std::unordered_map<uint64_t, uint64_t> draft_rng_steps;
@@ -375,18 +357,8 @@ struct RoundsEngine {
     bool pending_seeded_stochastic = false;
     uint64_t pending_rng_step_base = 0;
 
-    // General B >= 1 pending state.
-    struct PendingSeqMeta {
-        uint64_t seq_id = 0;
-        int seq_slot = -1;
-        uint32_t anchor = 0;
-        uint32_t kv_position = 0;
-        uint32_t drafts = 0;
-        uint32_t query_start = 0;
-        bool seeded_stochastic = false;
-        uint64_t rng_step_base = 0;
-    };
-    std::vector<PendingSeqMeta> pending_batch;
+    // General B >= 1 pending state (populated directly during submit; overwritten on next submit).
+    std::vector<qwen4_spec::ProposalSeqInfo> pending_seqs;
     uint32_t pending_total_rows = 0;
 
     void invalidate_seq(int slot) {
@@ -490,7 +462,6 @@ struct RoundsEngine {
         if (q4.mtp_target_hidden.ensure(rows * HC_H * sizeof(fp16))) {
             q4.invalidate_decode();
         }
-        mtp.ensure_scratchpads(st, q4, rows, rows, 1, static_cast<size_t>(st.graph_max_blocks));
         bool mtp_moved = false;
         mtp_moved |= mtp.out_hidden[0].ensure(HC_H * sizeof(fp16));
         mtp_moved |= mtp.out_hidden[1].ensure(HC_H * sizeof(fp16));
@@ -528,39 +499,11 @@ struct RoundsEngine {
     }
 
     void refresh_gdn_ptrs(const qwen4::Engine& q4, cudaStream_t stream) {
-        const size_t ngdn = static_cast<size_t>(q4.num_gdn_layers);
-        if (ngdn == 0) return;
-        auto** rec_ptrs = h_gdn_rec_ptrs.as<float*>();
-        auto** conv_ptrs = h_gdn_conv_ptrs.as<fp16*>();
-        for (size_t g = 0; g < ngdn; ++g) {
-            rec_ptrs[g] = q4.gdn_rec_states[g].as<float>();
-            conv_ptrs[g] = q4.gdn_conv_states[g].as<fp16>();
-        }
-        check_cuda(cudaMemcpyAsync(d_gdn_rec_ptrs.ptr, h_gdn_rec_ptrs.ptr, ngdn * sizeof(float*),
-                                   cudaMemcpyHostToDevice, stream), "upload round gdn rec ptrs");
-        check_cuda(cudaMemcpyAsync(d_gdn_conv_ptrs.ptr, h_gdn_conv_ptrs.ptr, ngdn * sizeof(fp16*),
-                                   cudaMemcpyHostToDevice, stream), "upload round gdn conv ptrs");
+        qwen4_spec::refresh_gdn_ptrs(q4, h_gdn_rec_ptrs, h_gdn_conv_ptrs, d_gdn_rec_ptrs, d_gdn_conv_ptrs, stream);
     }
 
     template <typename State>
-    void warm_cublas_plans(State& st, const qwen4::Engine& q4, int W) {
-        const int H = static_cast<int>(q4.model_cfg.hidden_size);
-        const int HC_H = static_cast<int>(q4.cfg.hc_count) * H;
-        const int RANK = static_cast<int>(q4.cfg.hc_lowrank);
-        const int K = W + 1;
-        for (int m : {1, W, K}) {
-            (void)st.get_or_create_plan(m, RANK, HC_H, false);
-            (void)st.get_or_create_plan(m, HC_H, RANK, false);
-        }
-        if (q4.has_ple) {
-            const int ple_dim = static_cast<int>(q4.cfg.ple_embed_dim);
-            (void)st.get_or_create_plan(1, HC_H, ple_dim, false);
-            (void)st.get_or_create_plan(1, H, ple_dim, false);
-        }
-    }
-
-    template <typename State>
-    void warm_cublas_plans_batch(State& st, const qwen4::Engine& q4, int B, int W) {
+    void warm_cublas_plans(State& st, const qwen4::Engine& q4, int B, int W) {
         const int H = static_cast<int>(q4.model_cfg.hidden_size);
         const int HC_H = static_cast<int>(q4.cfg.hc_count) * H;
         const int RANK = static_cast<int>(q4.cfg.hc_lowrank);
@@ -641,33 +584,9 @@ struct RoundsEngine {
         if (pending) {
             throw std::runtime_error("cannot call submit_step while a speculative round is pending");
         }
-        for (size_t s = 0; s < num_seqs; ++s) {
-            uint32_t qs = query_starts_ptr[s];
-            uint32_t qe = query_starts_ptr[s + 1];
-            uint32_t q_len = qe - qs;
-            uint32_t start_kv_pos = context_lens_ptr[s] - q_len;
-            const bool is_vis = (!vision_seqs.empty() && vision_seqs[s]) || q4.seq_has_vision(seq_ids_ptr[s]);
-            if (!is_vis) {
-                uint32_t start_pos = positions_ptr[qs];
-                for (uint32_t i = qs; i < qe; ++i) {
-                    if (positions_ptr[i] != start_pos + (i - qs)) {
-                        throw std::runtime_error("submit_step in MTP rounds mode requires contiguous token positions");
-                    }
-                }
-                if (context_lens_ptr[s] != start_pos + q_len) {
-                    throw std::runtime_error("submit_step in MTP rounds mode requires context_len == start_pos + q_len");
-                }
-            }
-            if (start_kv_pos > 0) {
-                int slot = q4.find_seq_slot(seq_ids_ptr[s]);
-                if (slot < 0 || static_cast<size_t>(slot) >= mtp.carry_valid.size() || !mtp.carry_valid[slot]) {
-                    throw std::runtime_error("submit_step in MTP rounds mode received unprimed sequence at position > 0");
-                }
-                if (static_cast<size_t>(slot) >= progress.size() || progress[slot].length != start_kv_pos) {
-                    throw std::runtime_error("submit_step in MTP rounds mode position does not match committed length");
-                }
-            }
-        }
+        qwen4_spec::validate_submit_step_common(
+            q4, progress, &mtp.carry_valid, "MTP",
+            positions_ptr, query_starts_ptr, context_lens_ptr, seq_ids_ptr, num_seqs, vision_seqs);
     }
 
     // Primes MTP KV cache, carry_hidden, n-gram history (marking image slots as INVALID_TOKEN),
@@ -831,7 +750,6 @@ struct RoundsEngine {
         if (q4.mtp_target_hidden.ensure(static_cast<size_t>(K) * HC_H * sizeof(fp16))) {
             q4.invalidate_decode();
         }
-        mtp.ensure_scratchpads(st, q4, K, K, 1, static_cast<size_t>(st.graph_max_blocks));
         bool mtp_moved = false;
         mtp_moved |= mtp.out_hidden[0].ensure(static_cast<size_t>(HC_H) * sizeof(fp16));
         mtp_moved |= mtp.out_hidden[1].ensure(static_cast<size_t>(HC_H) * sizeof(fp16));
@@ -927,7 +845,7 @@ struct RoundsEngine {
             ? stochastic_draft_graphs[w_idx][sparse ? 1 : 0][use_subset_draft ? 1 : 0]
             : draft_graphs[w_idx][sparse ? 1 : 0];
         if (!dgraph.exec) {
-            warm_cublas_plans(st, q4, static_cast<int>(drafts));
+            warm_cublas_plans(st, q4, 1, static_cast<int>(drafts));
             DraftHeadView head_view = draft_head.make_view(d_pod->seq_slot);
             const size_t draft_logit_stride = use_subset_draft
                 ? static_cast<size_t>(draft_head.active_blocks * 128)
@@ -1028,13 +946,14 @@ struct RoundsEngine {
             ? stochastic_verify_graphs[w_idx][sparse ? 1 : 0][use_subset_draft ? 1 : 0]
             : verify_graphs[w_idx][sparse ? 1 : 0];
         if (!vgraph.exec) {
-            warm_cublas_plans(st, q4, static_cast<int>(drafts));
+            warm_cublas_plans(st, q4, 1, static_cast<int>(drafts));
             vc.draft_tokens = mtp.d_draft_tokens.as<uint32_t>();
             vc.ple_packed = q4.has_ple ? d_ple_packed.as<uint16_t>() : nullptr;
             vc.ple_ready_event = ev_ple_ready;
             vc.seq_slots = d_pod->seq_slot;
             vc.seq_resets = d_pod->seq_reset;
             vc.meta = make_verify_meta(d_pod, d_bt);
+            vc.positions_recorded = true;
 
             StepMetadata rm = make_refill_meta(d_pod, d_bt);
             const int gdn_conv_state_len = static_cast<int>(q4.cfg.linear_conv_kernel_dim - 1);
@@ -1253,119 +1172,40 @@ struct RoundsEngine {
             }
         }
 
-        // General B >= 1 path validation.
+        // General B >= 1 path validation (populates persistent pending_seqs before GPU mutation).
         const size_t B = num_seqs;
-        std::vector<qwen4_spec::ProposalSeqInfo> infos(B);
+        const auto summary = qwen4_spec::validate_spec_batch(
+            st, q4, progress, qwen4_spec::SpecBatchRules{MAX_ROUND_DRAFTS, &mtp.carry_valid, false},
+            seqs_ptr, B, block_tables_ptr, block_tables_len, ext_drafts_ptr, ext_drafts_len,
+            pending_seqs);
+        auto& infos = pending_seqs;
+
         std::vector<int> mtp_order;
         std::vector<int> block_order;
-        uint32_t total_rows = 0;
-        uint32_t total_drafts = 0;
-        uint32_t max_blocks_per_seq = 0;
-        uint32_t max_ctx_len = 0;
-        uint32_t max_q_len = 0;
         uint32_t max_mtp_drafts = 0;
         bool any_mtp_stochastic = false;
         bool any_mtp_penalties = false;
-
         for (size_t s = 0; s < B; ++s) {
-            const auto& in = seqs_ptr[s];
-            st.validate_sampling_params(in.sampling);
-            for (size_t j = 0; j < s; ++j) {
-                if (seqs_ptr[j].seq_id == in.seq_id) {
-                    throw std::runtime_error("submit_speculative_round duplicate seq_id");
-                }
-            }
-            if (in.proposer_kind > PERFUSE_CUDA_SPEC_PROPOSER_BLOCK) {
-                throw std::runtime_error("submit_speculative_round invalid proposer_kind");
-            }
-            if (in.drafts == 0 || in.drafts > qwen4_spec::MAX_SPEC_DRAFTS) {
-                throw std::runtime_error("submit_speculative_round draft width must be in 1..32");
-            }
-            if (in.proposer_kind != PERFUSE_CUDA_SPEC_PROPOSER_BLOCK && in.drafts > MAX_ROUND_DRAFTS) {
-                throw std::runtime_error("submit_speculative_round MTP/AUTO draft width must be in 1..7");
-            }
-            if (in.anchor >= q4.model_cfg.vocab_size) {
-                throw std::runtime_error("submit_speculative_round anchor token id out of range");
-            }
-            if (in.kv_position == 0) {
-                throw std::runtime_error("submit_speculative_round requires kv_position >= 1");
-            }
-            if (static_cast<uint64_t>(in.rope_position) + in.drafts >= q4.model_cfg.max_seq_len) {
-                throw std::runtime_error("submit_speculative_round rope_position + drafts exceeds max_seq_len");
-            }
-            const int seq_slot = q4.find_seq_slot(in.seq_id);
-            if (seq_slot < 0) {
-                throw std::runtime_error("submit_speculative_round unknown sequence id");
-            }
-            if (static_cast<size_t>(seq_slot) >= mtp.carry_valid.size() || !mtp.carry_valid[seq_slot]) {
-                throw std::runtime_error("submit_speculative_round sequence lacks initialized MTP carry_hidden");
-            }
-            if (static_cast<size_t>(seq_slot) >= progress.size() || progress[seq_slot].length != in.kv_position) {
-                throw std::runtime_error("submit_speculative_round kv_position does not match committed length");
-            }
-            const uint32_t K = in.drafts + 1;
-            const uint64_t end_ctx = static_cast<uint64_t>(in.kv_position) + K;
-            if (end_ctx > q4.model_cfg.max_seq_len || end_ctx > static_cast<uint64_t>(st.total_kv_slots)) {
-                throw std::runtime_error("submit_speculative_round exceeds max_seq_len or KV pool");
-            }
-            const uint32_t needed_blocks = static_cast<uint32_t>((end_ctx + st.block_size - 1) / st.block_size);
-            if (!block_tables_ptr || in.block_count < needed_blocks ||
-                static_cast<size_t>(in.block_offset) + in.block_count > block_tables_len) {
-                throw std::runtime_error("submit_speculative_round block_tables out of bounds");
-            }
-            const int32_t* bt = block_tables_ptr + in.block_offset;
-            for (uint32_t b = 0; b < needed_blocks; ++b) {
-                if (bt[b] < 0 || static_cast<uint32_t>(bt[b]) >= st.num_kv_blocks) {
-                    throw std::runtime_error("submit_speculative_round invalid physical block id");
-                }
-            }
-            if (in.proposer_kind == PERFUSE_CUDA_SPEC_PROPOSER_BLOCK) {
-                if (!ext_drafts_ptr || static_cast<size_t>(in.proposal_offset) + in.drafts > ext_drafts_len) {
-                    throw std::runtime_error("submit_speculative_round external_draft_tokens out of bounds");
-                }
-                for (uint32_t k = 0; k < in.drafts; ++k) {
-                    if (ext_drafts_ptr[in.proposal_offset + k] >= q4.model_cfg.vocab_size) {
-                        throw std::runtime_error("submit_speculative_round external draft token out of range");
-                    }
-                }
+            const auto& info = infos[s];
+            if (info.proposer_kind == PERFUSE_CUDA_SPEC_PROPOSER_BLOCK) {
                 block_order.push_back(static_cast<int>(s));
             } else {
                 mtp_order.push_back(static_cast<int>(s));
-                if (in.drafts > max_mtp_drafts) max_mtp_drafts = in.drafts;
-                if (in.sampling.temperature > 0.0f) any_mtp_stochastic = true;
-                if (in.sampling.presence_penalty != 0.0f ||
-                    in.sampling.frequency_penalty != 0.0f ||
-                    in.sampling.repetition_penalty != 1.0f) {
+                if (info.drafts > max_mtp_drafts) max_mtp_drafts = info.drafts;
+                if (info.stochastic) any_mtp_stochastic = true;
+                if (info.raw_sampling.presence_penalty != 0.0f ||
+                    info.raw_sampling.frequency_penalty != 0.0f ||
+                    info.raw_sampling.repetition_penalty != 1.0f) {
                     any_mtp_penalties = true;
                 }
             }
-
-            auto& info = infos[s];
-            info.seq_id = in.seq_id;
-            info.seq_slot = seq_slot;
-            info.anchor = in.anchor;
-            info.kv_position = in.kv_position;
-            info.rope_position = in.rope_position;
-            info.drafts = in.drafts;
-            info.proposer_kind = in.proposer_kind;
-            info.block_offset = in.block_offset;
-            info.block_count = in.block_count;
-            info.proposal_offset = in.proposal_offset;
-            info.query_start = total_rows;
-            info.draft_offset = total_drafts;
-            info.raw_sampling = in.sampling;
-            info.stochastic = (in.sampling.temperature > 0.0f);
-
-            total_rows += K;
-            total_drafts += in.drafts;
-            if (in.block_count > max_blocks_per_seq) max_blocks_per_seq = in.block_count;
-            if (static_cast<uint32_t>(end_ctx) > max_ctx_len) max_ctx_len = static_cast<uint32_t>(end_ctx);
-            if (K > max_q_len) max_q_len = K;
         }
+        const uint32_t total_rows = summary.total_rows;
+        const uint32_t total_drafts = summary.total_drafts;
+        const uint32_t max_blocks_per_seq = summary.max_blocks_per_seq;
+        const uint32_t max_ctx_len = summary.max_ctx_len;
+        const uint32_t max_q_len = summary.max_q_len;
 
-        // Reuse pending_batch capacity before any GPU mutation; pending is guaranteed false here.
-        pending_batch.clear();
-        pending_batch.reserve(B);
         std::stable_sort(mtp_order.begin(), mtp_order.end(), [&](int a, int b) {
             return infos[a].drafts > infos[b].drafts;
         });
@@ -1385,21 +1225,15 @@ struct RoundsEngine {
         }
         const bool mtp_separate_tables = !mtp_order.empty() && !mtp_identity_order;
 
-        bool uniform_drafts = true;
-        for (size_t s = 1; s < B; ++s) {
-            if (infos[s].drafts != infos[0].drafts) { uniform_drafts = false; break; }
-        }
         const bool can_use_batch_graph = !disable_batch_graph &&
             B >= 2 && B <= BATCH_GRAPH_MAX_B &&
-            uniform_drafts && block_order.empty() && mtp_identity_order &&
+            summary.uniform_widths && block_order.empty() && mtp_identity_order &&
             max_blocks_per_seq <= static_cast<uint32_t>(st.graph_max_blocks);
         const uint32_t bt_stride = can_use_batch_graph
             ? static_cast<uint32_t>(st.graph_max_blocks)
             : max_blocks_per_seq;
 
         const int HC_H = static_cast<int>(q4.cfg.hc_count * q4.model_cfg.hidden_size);
-        const int NV = static_cast<int>(q4.cfg.linear_num_value_heads);
-        const int NK = static_cast<int>(q4.cfg.linear_num_key_heads);
         const int V = static_cast<int>(q4.model_cfg.vocab_size);
         const bool sparse = q4.qsa_active && max_ctx_len > static_cast<uint32_t>(q4.qsa_sparse_threshold);
 
@@ -1436,7 +1270,6 @@ struct RoundsEngine {
         if (q4.mtp_target_hidden.ensure(static_cast<size_t>(total_rows) * HC_H * sizeof(fp16))) {
             q4.invalidate_decode();
         }
-        mtp.ensure_scratchpads(st, q4, std::max<size_t>(total_drafts, B), B, B, padded_bt_elems);
         if (B_mtp > 0 && max_mtp_drafts > 0) {
             bool mtp_moved = false;
             mtp_moved |= mtp.out_hidden[0].ensure(B_mtp * HC_H * sizeof(fp16));
@@ -1534,30 +1367,9 @@ struct RoundsEngine {
         auto d_uv = qwen4_spec::BatchUploadView::bind(
             ws.d_upload_slab.ptr, layout, has_draft_params, has_mtp, mtp_separate_tables, has_ext, has_blk);
 
-        // Populate contiguous pinned upload slab on host.
+        // Populate contiguous pinned upload slab on host (draft_params filled in MtpProposer::stage_steps_host).
         if (has_ext) {
             std::memcpy(h_uv.ext_drafts, ext_drafts_ptr, ext_len * sizeof(uint32_t));
-        }
-        if (has_draft_params) {
-            for (size_t i = 0; i < total_mtp_slots; ++i) {
-                h_uv.draft_params[i] = {0ULL, 0ULL, 0.0f, 1.0f, 0U, 0.0f, 0.0f, 1.0f};
-            }
-            for (size_t rank = 0; rank < B_mtp; ++rank) {
-                const auto& info = infos[mtp_order[rank]];
-                if (!info.stochastic) continue;
-                for (uint32_t k = 0; k < info.drafts; ++k) {
-                    h_uv.draft_params[static_cast<size_t>(k) * B_mtp + rank] = {
-                        info.rng_seed ^ qwen4_spec::DRAFT_SEED_SALT,
-                        info.draft_rng_step_base + k,
-                        info.raw_sampling.temperature,
-                        info.raw_sampling.top_p,
-                        info.raw_sampling.top_k,
-                        info.raw_sampling.presence_penalty,
-                        info.raw_sampling.frequency_penalty,
-                        info.raw_sampling.repetition_penalty
-                    };
-                }
-            }
         }
 
         StepMetadata hv(h_uv.verify_meta, total_rows, total_rows, B);
@@ -1705,6 +1517,7 @@ struct RoundsEngine {
         vc.seq_slots = d_uv.seq_slots;
         vc.seq_resets = d_uv.seq_resets;
         vc.meta = dv;
+        vc.positions_recorded = true;
         const StopTokenSet stop_eos = st.effective_stop_eos(q4);
 
         auto launch_verify_stage = [&](bool capture) {
@@ -1789,32 +1602,10 @@ struct RoundsEngine {
                 check_cuda(cudaMemsetAsync(ws.d_next_periods.ptr, 0, B * sizeof(uint32_t), st.stream), "zero next periods");
             }
 
-            if (q4.num_gdn_layers > 0) {
-                const int gdn_conv_state_len = static_cast<int>(q4.cfg.linear_conv_kernel_dim - 1);
-                qwen4_spec::gdn_commit_replay_batch_d128_kernel
-                    <<<dim3(4, NV, static_cast<unsigned>(B * q4.num_gdn_layers)), dim3(32, 4), 0, st.stream>>>(
-                    vc.saved_gdn_qkv_conv, vc.saved_gdn_beta, vc.saved_gdn_g,
-                    d_gdn_rec_ptrs.as<float* const>(),
-                    dv.starts, d_uv.seq_slots, ws.d_out_counts.as<uint32_t>(),
-                    static_cast<int>(B), vc.max_k, NK, NV);
-                check_cuda(cudaGetLastError(), "gdn_commit_replay_batch_d128_kernel");
-
-                qwen4_spec::gdn_conv_commit_batch_kernel
-                    <<<dim3(static_cast<unsigned>(B * q4.num_gdn_layers), (q4.fdim_qkv + 255) / 256), 256, 0, st.stream>>>(
-                    vc.saved_gdn_qkv_raw, d_gdn_conv_ptrs.as<fp16* const>(),
-                    dv.starts, d_uv.seq_slots, ws.d_out_counts.as<uint32_t>(),
-                    static_cast<int>(B), vc.max_k, q4.fdim_qkv, gdn_conv_state_len);
-                check_cuda(cudaGetLastError(), "gdn_conv_commit_batch_kernel");
-            }
-
-            if (q4.has_ple) {
-                qwen4_spec::ple_conv_commit_batch_kernel
-                    <<<dim3(static_cast<unsigned>(B), (HC_H + 255) / 256), 256, 0, st.stream>>>(
-                    q4.ple_normed_conv.as<fp16>(), q4.ple_conv_state.as<fp16>(),
-                    dv.starts, d_uv.seq_slots, ws.d_out_counts.as<uint32_t>(),
-                    HC_H, q4.ple_conv_state_len);
-                check_cuda(cudaGetLastError(), "ple_conv_commit_batch_kernel");
-            }
+            qwen4_spec::launch_recurrent_commit_batch(
+                st.stream, q4, vc,
+                d_gdn_rec_ptrs.as<float* const>(), d_gdn_conv_ptrs.as<fp16* const>(),
+                dv.starts, d_uv.seq_slots, ws.d_out_counts.as<uint32_t>(), B);
 
             // KV-only MTP refill for all B sequences' draft positions [L_s + 1 .. L_s + W_s].
             mtp.run_layer_forward_explicit(
@@ -1856,7 +1647,7 @@ struct RoundsEngine {
         // --- Stage 1: Propose (Suffix + Block + MTP) ---
         if (bg_entry) {
             if (!bg_entry->draft.exec) {
-                warm_cublas_plans_batch(st, q4, static_cast<int>(B), static_cast<int>(infos[0].drafts));
+                warm_cublas_plans(st, q4, static_cast<int>(B), static_cast<int>(infos[0].drafts));
                 bg_entry->draft = GraphEntry::capture(st.stream, launch_draft_stage);
                 __atomic_fetch_add(&batch_graph_captures_total(), 1ULL, __ATOMIC_RELAXED);
             } else {
@@ -1870,40 +1661,16 @@ struct RoundsEngine {
 
         // --- Stage 2: Async PLE Host Gather (B >= 1) ---
         if (q4.has_ple) {
-            auto& pw = ws.ple_work;
-            pw.ngram = &q4.ngram;
-            pw.ple_hists = &q4.ple_hist_pool;
-            pw.h_drafts = ws.h_drafts_ple.as<uint32_t>();
-            pw.dst_packed = ws.h_ple_packed.as<uint16_t>();
-            pw.dst_bytes = ple_bytes;
-            pw.seq_slots.resize(B);
-            pw.anchors.resize(B);
-            pw.draft_offsets.resize(B);
-            pw.draft_widths.resize(B);
-            pw.query_starts.resize(B);
-            for (size_t s = 0; s < B; ++s) {
-                pw.seq_slots[s] = infos[s].seq_slot;
-                pw.anchors[s] = infos[s].anchor;
-                pw.draft_offsets[s] = infos[s].draft_offset;
-                pw.draft_widths[s] = infos[s].drafts;
-                pw.query_starts[s] = infos[s].query_start;
-            }
-            pw.failed = false;
-
-            check_cuda(cudaStreamWaitEvent(q4.ple_stream, ev_draft_done, 0), "ple wait batch draft");
-            check_cuda(cudaMemcpyAsync(ws.h_drafts_ple.ptr, d_batch_final_drafts.ptr,
-                                       total_drafts * sizeof(uint32_t),
-                                       cudaMemcpyDeviceToHost, q4.ple_stream), "download batch drafts for ple");
-            check_cuda(cudaLaunchHostFunc(q4.ple_stream, qwen4_spec::ple_batch_gather_cb, &pw), "launch batch ple gather");
-            check_cuda(cudaMemcpyAsync(ws.d_ple_packed.ptr, ws.h_ple_packed.ptr, ple_bytes,
-                                       cudaMemcpyHostToDevice, q4.ple_stream), "upload batch ple packed");
-            check_cuda(cudaEventRecord(ev_ple_ready, q4.ple_stream), "record batch ple ready");
+            qwen4_spec::stage_batch_ple_async(
+                q4, ws.ple_work, infos, d_batch_final_drafts.ptr, total_drafts,
+                ws.h_drafts_ple, ws.h_ple_packed, ws.d_ple_packed, ple_bytes,
+                ev_draft_done, ev_ple_ready);
         }
 
         // --- Stage 3 & 4: Target Verify + Lossless Sampler + Exact Batched State Commit ---
         if (bg_entry) {
             if (!bg_entry->verify.exec) {
-                warm_cublas_plans_batch(st, q4, static_cast<int>(B), static_cast<int>(infos[0].drafts));
+                warm_cublas_plans(st, q4, static_cast<int>(B), static_cast<int>(infos[0].drafts));
                 bg_entry->verify = GraphEntry::capture(st.stream, [&] { launch_verify_stage(true); });
                 bg_entry->saved_gdn_qkv_raw = vc.saved_gdn_qkv_raw;
                 __atomic_fetch_add(&batch_graph_captures_total(), 1ULL, __ATOMIC_RELAXED);
@@ -1944,15 +1711,6 @@ struct RoundsEngine {
         }
         check_cuda(cudaEventRecord(ev_copied, st.copy_stream), "record batch round copied");
 
-        pending_batch.resize(B);
-        for (size_t s = 0; s < B; ++s) {
-            pending_batch[s] = {
-                infos[s].seq_id, infos[s].seq_slot, infos[s].anchor,
-                infos[s].kv_position, infos[s].drafts, infos[s].query_start,
-                infos[s].stochastic && infos[s].raw_sampling.seed != 0,
-                infos[s].rng_step_base
-            };
-        }
         active_slot_id = next_slot_id;
         next_slot_id ^= 1U;
         pending_total_rows = total_rows;
@@ -1990,7 +1748,7 @@ struct RoundsEngine {
             return;
         }
 
-        const size_t B = pending_batch.size();
+        const size_t B = pending_seqs.size();
         const uint32_t total_rows = pending_total_rows;
         if (!out_tokens || !out_counts || out_tokens_len < total_rows || out_counts_len < B) {
             throw std::runtime_error("collect_speculative_round output buffer null or too small");
@@ -1999,12 +1757,7 @@ struct RoundsEngine {
             throw std::runtime_error("collect_speculative_round out_suffix_ready null or too small");
         }
 
-        // Clear pending_batch on exit without releasing its heap capacity so steady-state rounds do not allocate.
-        struct ClearGuard {
-            std::vector<PendingSeqMeta>& vec;
-            ~ClearGuard() { vec.clear(); }
-        } clear_pending{pending_batch};
-        const auto& metas = pending_batch;
+        const auto& metas = pending_seqs;
         pending = false;
         pending_general = false;
 
@@ -2050,25 +1803,14 @@ struct RoundsEngine {
             if (q4.find_seq_slot(m.seq_id) == m.seq_slot &&
                 static_cast<size_t>(m.seq_slot) < progress.size() &&
                 progress[m.seq_slot].length == m.kv_position) {
-                if (q4.has_ple) {
-                    auto& hist = q4.ple_hist_pool[m.seq_slot];
-                    const size_t ctx = hist.size();
-                    if (ctx > 0) {
-                        for (uint32_t step = 0; step < A; ++step) {
-                            const int64_t tok = (step == 0) ? static_cast<int64_t>(m.anchor)
-                                                            : static_cast<int64_t>(seq_toks[step - 1]);
-                            for (size_t i = 0; i + 1 < ctx; ++i) hist[i] = hist[i + 1];
-                            hist[ctx - 1] = tok;
-                        }
-                    }
-                }
+                qwen4_spec::advance_ple_host_history(q4, m.seq_slot, m.anchor, seq_toks, A);
                 const uint32_t next_len = m.kv_position + A;
                 progress[m.seq_slot] = {next_len, seq_toks[A - 1], period};
                 q4.set_committed_len(m.seq_id, next_len);
             }
             // Advance seeded target RNG step even if the sequence was preempted while pending
             // (preempt_seq preserves the sample_steps entry; release_seq erases it).
-            if (m.seeded_stochastic) {
+            if (m.seeded_stochastic()) {
                 auto step_it = st.sample_steps.find(m.seq_id);
                 if (step_it != st.sample_steps.end() && step_it->second < m.rng_step_base + A) {
                     step_it->second = m.rng_step_base + A;
@@ -2076,23 +1818,8 @@ struct RoundsEngine {
             }
         }
 
-        for (size_t s = 0; s < B; ++s) {
-            const auto& m = metas[s];
-            const uint32_t A = h_cnts[s];
-            const uint32_t width = m.drafts + 1;
-            std::memcpy(out_tokens + m.query_start, h_toks + m.query_start,
-                        static_cast<size_t>(A) * sizeof(uint32_t));
-            if (A < width) {
-                std::memset(out_tokens + m.query_start + A, 0,
-                            static_cast<size_t>(width - A) * sizeof(uint32_t));
-            }
-            out_counts[s] = A;
-        }
-        if (out_suffix_ready_len > 0) {
-            for (size_t s = 0; s < B; ++s) {
-                out_suffix_ready[s] = (h_pers && h_pers[s] != 0) ? 1u : 0u;
-            }
-        }
+        qwen4_spec::copy_round_outputs(
+            metas, h_toks, h_cnts, h_pers, out_tokens, out_counts, out_suffix_ready, out_suffix_ready_len);
     }
 
     template <typename State>
@@ -2154,18 +1881,7 @@ struct RoundsEngine {
         if (q4.find_seq_slot(seq_id) == seq_slot &&
             static_cast<size_t>(seq_slot) < progress.size() &&
             progress[seq_slot].length == start_pos) {
-            if (q4.has_ple) {
-                auto& hist = q4.ple_hist_pool[seq_slot];
-                const size_t ctx = hist.size();
-                if (ctx > 0) {
-                    for (uint32_t step = 0; step < A; ++step) {
-                        const int64_t tok = (step == 0) ? static_cast<int64_t>(anchor)
-                                                        : static_cast<int64_t>(out_toks[step - 1]);
-                        for (size_t i = 0; i + 1 < ctx; ++i) hist[i] = hist[i + 1];
-                        hist[ctx - 1] = tok;
-                    }
-                }
-            }
+            qwen4_spec::advance_ple_host_history(q4, seq_slot, anchor, out_toks, A);
             if (wide_suffix) period = res[max_out + 1];
             const uint32_t next_len = start_pos + A;
             progress[seq_slot] = {next_len, out_toks[A - 1], period};

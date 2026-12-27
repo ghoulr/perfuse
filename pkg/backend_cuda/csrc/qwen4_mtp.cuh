@@ -651,31 +651,13 @@ struct Engine {
             return;
         }
 
-        if (save_logits_dst) {
-            DeviceBuf logits_view = DeviceBuf::view(save_logits_dst, static_cast<size_t>(sample_count) * V * sizeof(fp16));
-            st.project(st.lm_head, sample_count, st.sample_hidden_buf, logits_view, false, false);
-            if (has_penalties) {
-                apply_penalties_kernel<fp16><<<dim3((V + 1023) / 1024, sample_count), 256, 0, st.stream>>>(
-                    save_logits_dst, meta.sampling,
-                    penalty_args->gen_counts_pool, penalty_args->prompt_seen_pool,
-                    penalty_args->row_seq_slots, penalty_args->inline_tokens,
-                    penalty_args->row_inline_offsets, penalty_args->row_inline_counts,
-                    nullptr,
-                    sample_count, V, V, penalty_args->mask_words,
-                    penalty_args->single_seq_slot, penalty_args->single_inline_count,
-                    penalty_args->inline_stride, 0);
-                check_cuda(cudaGetLastError(), "apply_penalties_kernel(mtp,save_logits)");
-            }
-            check_cuda(launch_sample_logits<fp16>(
-                st.stream, save_logits_dst, meta.sampling, sample_out_tokens_dev, sample_count, V,
-                sample_ws), "launch_sample_logits(mtp,save_logits)");
-            return;
-        }
-
-        st.project(st.lm_head, sample_count, st.sample_hidden_buf, st.logits_buf, false, false);
+        fp16* logits_ptr = save_logits_dst ? save_logits_dst : st.logits_buf.template as<fp16>();
+        DeviceBuf logits_view = DeviceBuf::view(logits_ptr, static_cast<size_t>(sample_count) * V * sizeof(fp16));
+        st.project(st.lm_head, sample_count, st.sample_hidden_buf,
+                   save_logits_dst ? logits_view : st.logits_buf, false, false);
         if (has_penalties) {
             apply_penalties_kernel<fp16><<<dim3((V + 1023) / 1024, sample_count), 256, 0, st.stream>>>(
-                st.logits_buf.template as<fp16>(), meta.sampling,
+                logits_ptr, meta.sampling,
                 penalty_args->gen_counts_pool, penalty_args->prompt_seen_pool,
                 penalty_args->row_seq_slots, penalty_args->inline_tokens,
                 penalty_args->row_inline_offsets, penalty_args->row_inline_counts,
@@ -686,7 +668,7 @@ struct Engine {
             check_cuda(cudaGetLastError(), "apply_penalties_kernel(mtp)");
         }
         check_cuda(launch_sample_logits<fp16>(
-            st.stream, st.logits_buf.template as<fp16>(), meta.sampling, sample_out_tokens_dev,
+            st.stream, logits_ptr, meta.sampling, sample_out_tokens_dev,
             sample_count, V, sample_ws), "launch_sample_logits(mtp)");
     }
 
