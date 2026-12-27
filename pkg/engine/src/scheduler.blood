@@ -1705,7 +1705,8 @@ priv fn admit_prefix_cache(
     mut s: SeqState,
     mut cache: EngineCache,
     model: core.LoadedModel,
-    reserved_blocks: u64 = 0u64,
+    prefill_limit: u64,
+    reserved_blocks: u64,
 ) -> u64 needs { core.ModelRunner } {
     s.fork_capture_target = .None
     s.last_anchor_len = 0u64
@@ -1722,7 +1723,20 @@ priv fn admit_prefix_cache(
     // Preempted sequences with already-generated tokens must skip partial-cache restore when
     // recurrent checkpoint cannot match an arbitrary generated offset; pure KV reuse still works.
     seq_sync_units(mut s, cache.image_token_id)
+    let last_page = core.align_down_block(s.prompt_len - 1u64, bs)
     let first_lease = cache.radix.match_prefix(s.cached_units.view_of(), need_anchor, false)
+    // A short overlap without a reusable checkpoint cannot form a fork anchor.
+    // Keep the newly computed KV separate: publishing would otherwise substitute
+    // pages rounded by another prefill shape midway through this request.
+    if need_anchor && s.sampling.temperature == 0.0f32 && s.generated_count == 0u32 &&
+        first_lease.matched_tokens == 0u64 && first_lease.pending_checkpoint_id.is_none() &&
+        first_lease.kv_lcp_tokens > 0u64 && first_lease.kv_lcp_tokens < std.num.min(cache.policy.min_fork_tokens, last_page) &&
+        s.cached_units[0] is .Text { token_id } {
+        cache.radix.release_lease(move first_lease)
+        let rows = plan_prefill_step_tokens(s, 0u64, 0u64, prefill_limit, cache).to_u32()
+        s.cached_units[0] = .ChunkStart { token_id, rows }
+        first_lease = cache.radix.match_prefix(s.cached_units.view_of(), true, false)
+    }
     let lease = if first_lease.matched_tokens == 0u64 && first_lease.pending_checkpoint_id.is_some() {
         let pending_cid = first_lease.pending_checkpoint_id
         cache.radix.release_lease(move first_lease)
@@ -1735,7 +1749,8 @@ priv fn admit_prefix_cache(
 
     let decision = cache.policy.resolve_hit(lease.kv_lcp_tokens, lease.matched_tokens, bs)
     if s.generated_count == 0u32 && decision.fork_capture_target is .Some(ft) {
-        if ft < s.prompt_len && ft > lease.matched_tokens {
+        // Matching all reusable pages of the same prompt is not evidence of a fork.
+        if ft < last_page || (s.sampling.temperature > 0.0f32 && ft < s.prompt_len) {
             s.fork_capture_target = .Some(ft)
         }
     }
@@ -2317,6 +2332,9 @@ priv fn should_defer_for_inflight_leader(
     if need_anchor {
         let a_prompt = running[best_leader_idx].prompt_len
         let a_comp = running[best_leader_idx].num_computed.to_u64()
+        // Identical prompts can wait for the normal chunk anchor without splitting the tail.
+        if running[best_leader_idx].sampling.temperature == 0.0f32 &&
+            best_aligned_shared >= core.align_down_block(a_prompt - 1u64, bs) { return true }
         if best_aligned_shared < a_prompt && best_aligned_shared > a_comp {
             running[best_leader_idx].fork_capture_target = match running[best_leader_idx].fork_capture_target {
                 .Some(cur) => .Some(std.num.min(cur, best_aligned_shared))
@@ -2438,8 +2456,9 @@ priv fn admit_waiting(
     mut budget: u64,
     capacity: u64,
     admit_limit: u64,
-    max_seqs: u64,
+    cfg: EngineConfig,
 ) -> bool needs { core.ModelRunner } {
+    let max_seqs = cfg.max_concurrent.to_u64()
     if waiting.is_empty() || live_running_count(running) >= admit_limit || running.len() >= max_seqs { return false }
     let sent = false
     let memory_blocked = false
@@ -2487,7 +2506,7 @@ priv fn admit_waiting(
                 return
             }
             let want_progress = cache.blocks_for_tokens(n)
-            let start = admit_prefix_cache(mut s, mut cache, model, reserved_blocks)
+            let start = admit_prefix_cache(mut s, mut cache, model, cfg.max_num_batched_tokens.to_u64(), reserved_blocks)
             s.num_computed = start.to_u32()
             s.prev_computed = start.to_u32()
             let max_take = std.num.min(n - start, budget)
@@ -2558,6 +2577,46 @@ priv fn mask_has_allowed_token(mask: [u32], vocab_size: u32) -> bool {
         if (mask[full_words] & tail_mask) != 0u32 { return true }
     }
     false
+}
+
+// Recurrent prefill reductions depend on the packed batch shape. Keep greedy
+// prompts on their standalone path, alternating long chunks with decode batches.
+priv fn isolate_greedy_prefill(
+    mut running: Vec<SeqState>,
+    mut cache: EngineCache,
+    model: core.LoadedModel,
+    prefill_limit: u64,
+) needs { core.ModelRunner } {
+    let first = running.len()
+    let greedy = false
+    let decode = false
+    for i in 0u64..running.len() {
+        if running[i].step_tokens == 0u32 { continue }
+        if running[i].sampling.temperature == 0.0f32 { greedy = true }
+        if decoding(running[i]) {
+            decode = true
+        } else if first == running.len() {
+            first = i
+        }
+    }
+    if !greedy || first == running.len() { return }
+    let decode_turn = decode && running[first].in_pending_ticket
+    if !decode_turn && running[first].images.is_empty() {
+        // A neighboring decode or queued prompt may have reduced the shared allowance.
+        let start = running[first].num_computed.to_u64()
+        let limit = std.num.min(prefill_limit, running[first].all_tokens.len() - start)
+        if running[first].step_tokens.to_u64() < limit {
+            let take = plan_prefill_step_tokens(running[first], start, running[first].cached_tokens, limit, cache)
+            if alloc_blocks_for_seq(mut running[first], start + take, mut cache, model) {
+                running[first].step_tokens = take.to_u32()
+            }
+        }
+    }
+    for i in 0u64..running.len() {
+        if (decode_turn && !decoding(running[i])) || (!decode_turn && i != first) {
+            running[i].step_tokens = 0u32
+        }
+    }
 }
 
 priv fn build_batch(mut running: Vec<SeqState>, bs: u32, mut batch: core.StepBatch, vocab_size: u32 = 0u32) {
@@ -2720,24 +2779,17 @@ priv fn plan_seq_publish_action(s: SeqState, cache: EngineCache) -> (u64, bool, 
     let eff_anchor = std.num.max(s.last_anchor_len, s.staged_anchor_len)
     let aligned_comp = core.align_down_block(comp, bs)
 
-    if comp < s.prompt_len && s.generated_count == 0u32 {
-        if need_anchor {
-            let hit_fork = s.fork_capture_target == .Some(comp)
-            let hit_hint = (comp % bs) == 0u64 && seq_matches_hint_boundary(s, comp, cache)
-            let hit_chunk = cache.policy.should_capture_chunk_anchor(comp, s.prompt_len, eff_anchor, bs)
-            if (comp % bs) == 0u64 && comp > eff_anchor && (hit_fork || hit_hint || hit_chunk) {
-                return (comp, true, true)
-            } else if aligned_comp > published {
-                return (aligned_comp, false, false)
-            }
-        } else if aligned_comp > published {
+    if comp <= s.prompt_len && s.generated_count == 0u32 {
+        // Publishing swaps duplicate pages for the cached KV. Only switch a recurrent
+        // sequence at an anchor, never partway through an unaligned prefill.
+        if !need_anchor && aligned_comp > published {
             return (aligned_comp, false, false)
         }
-    } else if comp == s.prompt_len && s.generated_count == 0u32 {
-        if need_anchor && (comp % bs) == 0u64 && comp > eff_anchor {
+        if need_anchor && aligned_comp == comp && comp > eff_anchor &&
+            (comp == s.prompt_len || s.fork_capture_target == .Some(comp) ||
+                seq_matches_hint_boundary(s, comp, cache) ||
+                cache.policy.should_capture_chunk_anchor(comp, s.prompt_len, eff_anchor, bs)) {
             return (comp, true, true)
-        } else if aligned_comp > published {
-            return (aligned_comp, false, false)
         }
     } else if comp > s.prompt_len {
         if need_anchor {
@@ -3843,13 +3895,16 @@ priv fn step_once(
     let admitted_sent = if adm.has {
         admit_waiting(
             mut waiting, mut running, mut cache, model, mut budget, capacity,
-            adm.limit, cfg.max_concurrent.to_u64(),
+            adm.limit, cfg,
         )
     } else {
         false
     }
     let sent = admitted_sent || flushed
 
+    if cache.policy.needs_state_anchor() && (running.len() > 1u64 || !waiting.is_empty()) {
+        isolate_greedy_prefill(mut running, mut cache, model, cfg.max_num_batched_tokens.to_u64())
+    }
     build_batch(mut running, cache.block_size, mut batch, model.meta.config.vocab_size)
     let submit_error: Option<str> = .None
     let current = if batch.token_ids.is_empty() {
