@@ -171,8 +171,9 @@ pub fn parse_chat_request(body: [u8], defaults: GenerationDefaults = GenerationD
             fail Error.BadRequest { msg: "'model' must not be empty" }
         }
         let parsed_msgs = parse_chat_messages(cur.field("messages")?)?
-        let tools = parse_tools_field(cur)?
-        let structured = parse_structured_options(cur, tools.view_of())?
+        let structured = parse_structured_options_raw(cur)?
+        let tools = parse_tools_field_for_choice(cur, structured.tool_choice)?
+        validate_structured_options_for_tools(structured, tools.view_of())?
         let max_tokens = parse_max_tokens(cur, defaults.max_tokens ?? DEFAULT_CHAT_MAX_TOKENS)?
         let sampling = parse_sampling(cur, defaults.sampling)?
         let stream = cur.bool_or("stream", false)?

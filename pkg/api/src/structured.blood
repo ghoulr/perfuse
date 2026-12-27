@@ -22,10 +22,8 @@ pub struct ParsedStructuredOptions {
     pub constraint: StructuredConstraintSpec
 }
 
-/// Parses OpenAI/vLLM `response_format` and `tool_choice` fields and validates their combination.
-pub fn parse_structured_options(
+priv fn parse_structured_options_raw(
     cur: std.json.Cursor,
-    tools: [ToolSchema],
 ) -> ParsedStructuredOptions fails { std.json.Bad, Error } {
     if cur.get_field("functions")? is .Some(fc) && !(fc.kind()? is .Null) {
         fail Error.BadRequest { msg: "deprecated 'functions' is not supported; use 'tools'" }
@@ -48,8 +46,29 @@ pub fn parse_structured_options(
     let response_format = parse_response_format(cur)?
     let tool_choice = parse_tool_choice_value(cur)?
 
-    // Validate tool_choice against declared tools.
-    match tool_choice {
+    let constraint = match tool_choice {
+        .Required => StructuredConstraintSpec.ToolRequired
+        .Function { name } => StructuredConstraintSpec.ToolFunction { name: name.clone() }
+        _ => {
+            match response_format {
+                .Text => StructuredConstraintSpec.None
+                .JsonObject => StructuredConstraintSpec.JsonObject
+                .JsonSchema { name, schema_json, .. } => StructuredConstraintSpec.JsonSchema {
+                    name: name.clone(),
+                    schema_json: schema_json.clone(),
+                }
+            }
+        }
+    }
+
+    ParsedStructuredOptions { tool_choice, response_format, constraint }
+}
+
+priv fn validate_structured_options_for_tools(
+    parsed: ParsedStructuredOptions,
+    tools: [ToolSchema],
+) fails { Error } {
+    match parsed.tool_choice {
         .Required => {
             if tools.is_empty() {
                 fail Error.BadRequest { msg: "'tool_choice': 'required' requires non-empty 'tools'" }
@@ -73,30 +92,23 @@ pub fn parse_structured_options(
         _ => ()
     }
 
-    let has_forced_tool = (tool_choice is .Required) || (tool_choice is .Function { .. })
-    let has_structured_rf = !(response_format is .Text)
+    let has_forced_tool = (parsed.tool_choice is .Required) || (parsed.tool_choice is .Function { .. })
+    let has_structured_rf = !(parsed.response_format is .Text)
     if has_forced_tool && has_structured_rf {
         fail Error.BadRequest {
             msg: "cannot combine forced 'tool_choice' with structured 'response_format'",
         }
     }
+}
 
-    let constraint = match tool_choice {
-        .Required => StructuredConstraintSpec.ToolRequired
-        .Function { name } => StructuredConstraintSpec.ToolFunction { name: name.clone() }
-        _ => {
-            match response_format {
-                .Text => StructuredConstraintSpec.None
-                .JsonObject => StructuredConstraintSpec.JsonObject
-                .JsonSchema { name, schema_json, .. } => StructuredConstraintSpec.JsonSchema {
-                    name: name.clone(),
-                    schema_json: schema_json.clone(),
-                }
-            }
-        }
-    }
-
-    ParsedStructuredOptions { tool_choice, response_format, constraint }
+/// Parses OpenAI/vLLM `response_format` and `tool_choice` fields and validates their combination.
+pub fn parse_structured_options(
+    cur: std.json.Cursor,
+    tools: [ToolSchema],
+) -> ParsedStructuredOptions fails { std.json.Bad, Error } {
+    let parsed = parse_structured_options_raw(cur)?
+    validate_structured_options_for_tools(parsed, tools)?
+    parsed
 }
 
 priv fn parse_response_format(cur: std.json.Cursor) -> ResponseFormat fails { std.json.Bad, Error } {
@@ -204,29 +216,37 @@ priv fn parse_tool_choice_value(cur: std.json.Cursor) -> ToolChoice fails { std.
     fail Error.BadRequest { msg: "invalid 'tool_choice'; expected 'auto', 'none', 'required', or function object" }
 }
 
-/// Extracts `grammar.ToolDef` entries from parsed `ToolSchema` items using their preserved JSON.
+priv fn extract_single_tool_def(t: ToolSchema) -> grammar.ToolDef fails { Error } {
+    if t.parameters_json is .Some(pj) {
+        return grammar.ToolDef { name: t.name.clone(), parameters_json: pj.clone() }
+    }
+    let raw: [u8] = t.schema_json
+    let params_json = try {
+        let root = std.json.Cursor.new(raw)
+        let fn_cur = root.field("function")?
+        if fn_cur.get_field("parameters")? is .Some(pc) && !(pc.kind()? is .Null) {
+            let pb = pc.raw()?
+            try {
+                std.text.from_utf8_slice(pb)?
+            } catch {
+                std.Malformed { .. } => fail Error.BadRequest { msg: "invalid UTF-8 in tool '${t.name}' parameters" }
+            }
+        } else {
+            ""
+        }
+    } catch {
+        std.json.Bad { .. } => fail Error.BadRequest { msg: "malformed tool schema JSON for '${t.name}'" }
+        _ => ?
+    }
+    grammar.ToolDef { name: t.name.clone(), parameters_json: params_json }
+}
+
+/// Extracts `grammar.ToolDef` entries from parsed `ToolSchema` items, preferring retained
+/// raw parameter slices to avoid round-trip parsing of display `schema_json`.
 pub fn extract_tool_defs(tools: [ToolSchema]) -> Vec<grammar.ToolDef> fails { Error } {
     let defs: Vec<grammar.ToolDef> = Vec.with_capacity(tools.len())
     for t in tools {
-        let raw: [u8] = t.schema_json
-        let params_json = try {
-            let root = std.json.Cursor.new(raw)
-            let fn_cur = root.field("function")?
-            if fn_cur.get_field("parameters")? is .Some(pc) && !(pc.kind()? is .Null) {
-                let pb = pc.raw()?
-                try {
-                    std.text.from_utf8_slice(pb)?
-                } catch {
-                    std.Malformed { .. } => fail Error.BadRequest { msg: "invalid UTF-8 in tool '${t.name}' parameters" }
-                }
-            } else {
-                ""
-            }
-        } catch {
-            std.json.Bad { .. } => fail Error.BadRequest { msg: "malformed tool schema JSON for '${t.name}'" }
-            _ => ?
-        }
-        defs.push(grammar.ToolDef { name: t.name.clone(), parameters_json: params_json })
+        defs.push(extract_single_tool_def(t)?)
     }
     defs
 }
@@ -291,7 +311,22 @@ pub fn compile_qwen4_tool_matcher(
     enable_thinking: bool,
 ) -> Option<grammar.Matcher> fails { Error } {
     let compiled_res: Result<grammar.CompiledGrammar, Error> = try {
-        let defs = extract_tool_defs(tools)?
+        let defs: Vec<grammar.ToolDef> = match forced_name {
+            .Some(target) => {
+                let one: Vec<grammar.ToolDef> = []
+                for t in tools {
+                    if t.name == target {
+                        one.push(extract_single_tool_def(t)?)
+                        break
+                    }
+                }
+                if one.is_empty() {
+                    fail Error.BadRequest { msg: "forced tool '$target' is not defined in 'tools'" }
+                }
+                one
+            }
+            .None => extract_tool_defs(tools)?
+        }
         let g = try {
             grammar.compile_qwen4_tool_call(defs.view_of(), forced_name, ctrl, enable_thinking)?
         } catch {

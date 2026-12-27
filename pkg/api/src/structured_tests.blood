@@ -163,6 +163,19 @@ test "regression: grammar forced tool output round-trips accurately through pars
     }
     assert m.can_stop()
 
+    // Incremental stream parser (live HTTP path) MUST round-trip identically!
+    let (_, _, stream_calls, _) = collect_stream_parser_chunks(tok, ctrl, req.tools.view_of(), seq.view_of(), 1u64, false, true)
+    assert stream_calls.len() == 1u64
+    assert stream_calls[0].name == "submit_record"
+    let sab: [u8] = stream_calls[0].arguments_json
+    let scur = std.json.Cursor.new(sab)
+    assert scur.field("ver")?.kind()? is .Str
+    assert scur.field("ver")?.as_str()? == "123"
+    assert scur.field("count")?.kind()? is .Null
+    assert scur.field("note")?.kind()? is .Null
+    assert scur.field("flex")?.as_u64()? == 7u64
+    assert scur.field("meta")?.field("tag")?.as_str()? == "ok"
+
     let .Some((fn_name, args_json)) = parse_qwen4_tool_call_body(xml_body, req.tools.view_of()) else {
         assert false
         return
@@ -253,7 +266,17 @@ test "regression round 2: anyOf const-string+null and root-ref function.paramete
     }
     assert !accepted_quoted
 
-    // API parser round-trip: code="123" (JSON string, NOT double-quoted!) and opt=null (JSON null!)
+    // Incremental stream parser (live HTTP path) round-trip: code="123" and opt=null!
+    let (_, _, stream_calls, _) = collect_stream_parser_chunks(tok, ctrl, req.tools.view_of(), seq.view_of(), 1u64, false, true)
+    assert stream_calls.len() == 1u64
+    assert stream_calls[0].name == "tag_item"
+    let sab: [u8] = stream_calls[0].arguments_json
+    let scur = std.json.Cursor.new(sab)
+    assert scur.field("code")?.kind()? is .Str
+    assert scur.field("code")?.as_str()? == "123"
+    assert scur.field("opt")?.kind()? is .Null
+
+    // API strict parser round-trip: code="123" (JSON string, NOT double-quoted!) and opt=null (JSON null!)
     let .Some((fn_name, args_json)) = parse_qwen4_tool_call_body(xml_body, req.tools.view_of()) else {
         assert false
         return
@@ -264,4 +287,288 @@ test "regression round 2: anyOf const-string+null and root-ref function.paramete
     assert cur.field("code")?.kind()? is .Str
     assert cur.field("code")?.as_str()? == "123"
     assert cur.field("opt")?.kind()? is .Null
+}
+
+priv fn run_forced_tool_mask_and_stream(
+    tok: tokenizer.Tokenizer,
+    ctrl: tokenizer.Qwen4ControlIds,
+    vocab: std.sync.Shared<grammar.VocabIndex>,
+    req_json: [u8],
+    xml_body: str,
+    chunk_size: u64 = 1u64,
+) -> (str, str) fails { Error, grammar.GrammarError } {
+    let req = parse_chat_request(req_json)?
+    let protocol = ChatProtocol.from_kind(.Qwen4XmlTools)
+    let mo = protocol.compile_structured_matcher(req.constraint, req.tools.view_of(), vocab.share(), tok, false)?
+    let .Some(m) = move mo else { fail Error.Internal { msg: "expected forced tool matcher" } }
+    defer grammar.Matcher.close(move m)
+
+    let seq: Vec<u32> = [ctrl.tool_call_open]
+    let xb: [u8] = xml_body
+    for b in xb { seq.push(b.to_u32()) }
+    seq.push(ctrl.tool_call_close)
+
+    let words = m.mask_words().to_u64()
+    let mask: Vec<u32> = Vec.with_capacity(words)
+    for _ in 0u64..words { mask.push(0u32) }
+    for tid in seq {
+        m.fill_mask(mut mask.items.slice_mut(0u64, words))
+        assert ((mask[(tid >> 5u32).to_u64()] >> (tid & 31u32)) & 1u32) != 0u32
+        m.advance(tid)?
+    }
+    assert m.can_stop()
+
+    let (_, _, calls, _) = collect_stream_parser_chunks(tok, ctrl, req.tools.view_of(), seq.view_of(), chunk_size, false, true)
+    assert calls.len() == 1u64
+    (calls[0].name.clone(), calls[0].arguments_json.clone())
+}
+
+priv fn forced_tool_mask_accepts(
+    tok: tokenizer.Tokenizer,
+    ctrl: tokenizer.Qwen4ControlIds,
+    vocab: std.sync.Shared<grammar.VocabIndex>,
+    req_json: [u8],
+    xml_body: str,
+) -> bool fails { Error } {
+    let req = parse_chat_request(req_json)?
+    let protocol = ChatProtocol.from_kind(.Qwen4XmlTools)
+    let mo = protocol.compile_structured_matcher(req.constraint, req.tools.view_of(), vocab.share(), tok, false)?
+    let .Some(m) = move mo else { return false }
+    defer grammar.Matcher.close(move m)
+
+    let seq: Vec<u32> = [ctrl.tool_call_open]
+    let xb: [u8] = xml_body
+    for b in xb { seq.push(b.to_u32()) }
+    seq.push(ctrl.tool_call_close)
+
+    let words = m.mask_words().to_u64()
+    let mask: Vec<u32> = Vec.with_capacity(words)
+    for _ in 0u64..words { mask.push(0u32) }
+    for tid in seq {
+        m.fill_mask(mut mask.items.slice_mut(0u64, words))
+        if ((mask[(tid >> 5u32).to_u64()] >> (tid & 31u32)) & 1u32) == 0u32 {
+            return false
+        }
+        let ok = try { m.advance(tid)?; true } catch { _ => false }
+        if !ok { return false }
+    }
+    m.can_stop()
+}
+
+priv fn forced_tool_compile_rejects_bad_request(
+    tok: tokenizer.Tokenizer,
+    vocab: std.sync.Shared<grammar.VocabIndex>,
+    req_json: [u8],
+) -> bool fails { Error } {
+    let req = parse_chat_request(req_json)?
+    let protocol = ChatProtocol.from_kind(.Qwen4XmlTools)
+    try {
+        let mo = protocol.compile_structured_matcher(req.constraint, req.tools.view_of(), vocab.share(), tok, false)?
+        if move mo is .Some(m) { grammar.Matcher.close(move m) }
+        false
+    } catch {
+        Error.BadRequest { .. } => true
+        _ => ?
+    }
+}
+
+test "regression A3: forced-tool mask + incremental parser fidelity for B2, B3, G1, G2, G3 and integer control" {
+    let tok = make_qwen4_api_test_tokenizer()?
+    let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+    let vocab = std.sync.Shared.new(grammar.VocabIndex.from_tokenizer(tok, 320u32, [301u32]))
+    defer std.sync.Shared.release(move vocab)
+
+    // Positive control: integer 7 round-trips cleanly.
+    let int_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}}],"tool_choice":"required"}"#
+    let (fn_int, args_int) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, int_req, "\n<function=f>\n<parameter=x>\n7\n</parameter>\n</function>\n")?
+    assert fn_int == "f" && args_int == "{\"x\":7}"
+
+    // B2: nullable boolean emits JSON null (not string "null") and booleans cleanly.
+    let b2_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"type":["boolean","null"]}},"required":["x"]}}}],"tool_choice":"required"}"#
+    let (_, b2_null) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, b2_req, "\n<function=f>\n<parameter=x>\nnull\n</parameter>\n</function>\n")?
+    assert b2_null == "{\"x\":null}"
+    let (_, b2_true) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, b2_req, "\n<function=f>\n<parameter=x>\ntrue\n</parameter>\n</function>\n")?
+    assert b2_true == "{\"x\":true}"
+    let b2_parsed = parse_chat_request(b2_req)?
+    assert parse_qwen4_tool_call_body("\n<function=f>\n<parameter=x>\nnull\n</parameter>\n</function>\n", b2_parsed.tools.view_of()) == .Some(("f", "{\"x\":null}"))
+
+    // B3: required param governed by schema additionalProperties rejects non-integer "abc" and accepts integer 7.
+    let b3_int_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","required":["x"],"additionalProperties":{"type":"integer"}}}}],"tool_choice":"required"}"#
+    assert !forced_tool_mask_accepts(tok, ctrl, vocab, b3_int_req, "\n<function=f>\n<parameter=x>\nabc\n</parameter>\n</function>\n")?
+    let (_, b3_ok) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, b3_int_req, "\n<function=f>\n<parameter=x>\n7\n</parameter>\n</function>\n")?
+    assert b3_ok == "{\"x\":7}"
+
+    // B3 string additionalProperties preserves "123" as a string in incremental decoding.
+    let b3_str_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","required":["x"],"additionalProperties":{"type":"string"}}}}],"tool_choice":"required"}"#
+    let (_, b3_str) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, b3_str_req, "\n<function=f>\n<parameter=x>\n123\n</parameter>\n</function>\n")?
+    assert b3_str == "{\"x\":\"123\"}"
+
+    // B3 unsupported schema inside additionalProperties fails fast at compile time.
+    let b3_unsup_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","required":["x"],"additionalProperties":{"type":"integer","minimum":0}}}}],"tool_choice":"required"}"#
+    assert forced_tool_compile_rejects_bad_request(tok, vocab, b3_unsup_req)?
+
+    // G1: root allOf / anyOf / minProperties / non-object root type rejected at compile time in forced mode,
+    // while tool_choice="auto" stays lenient and preserves template schema_json.
+    let g1_allof_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","allOf":[{"required":["x"]}]}}}],"tool_choice":"required"}"#
+    assert forced_tool_compile_rejects_bad_request(tok, vocab, g1_allof_req)?
+    let g1_anyof_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","anyOf":[{"required":["x"]}]}}}],"tool_choice":"required"}"#
+    assert forced_tool_compile_rejects_bad_request(tok, vocab, g1_anyof_req)?
+    let g1_minprops_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","minProperties":1}}}],"tool_choice":"required"}"#
+    assert forced_tool_compile_rejects_bad_request(tok, vocab, g1_minprops_req)?
+    let g1_nonobj_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"string"}}}],"tool_choice":"required"}"#
+    assert forced_tool_compile_rejects_bad_request(tok, vocab, g1_nonobj_req)?
+    let g1_auto_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","allOf":[{"required":["x"]}]}}}],"tool_choice":"auto"}"#
+    let auto_parsed = parse_chat_request(g1_auto_req)?
+    assert auto_parsed.tool_choice == .Auto && auto_parsed.tools.len() == 1u64
+    assert auto_parsed.tools[0].schema_json.contains("\"allOf\": [{\"required\": [\"x\"]}]")
+
+    // G2: string|null with enum:["null"] narrows nullability to false and preserves JSON string "null".
+    let g2_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"type":["string","null"],"enum":["null"]}},"required":["x"]}}}],"tool_choice":"required"}"#
+    let (_, g2_args) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, g2_req, "\n<function=f>\n<parameter=x>\nnull\n</parameter>\n</function>\n")?
+    assert g2_args == "{\"x\":\"null\"}"
+    let g2_parsed = parse_chat_request(g2_req)?
+    assert parse_qwen4_tool_call_body("\n<function=f>\n<parameter=x>\nnull\n</parameter>\n</function>\n", g2_parsed.tools.view_of()) == .Some(("f", "{\"x\":\"null\"}"))
+
+    // G2 mixed type + string const stays raw string in both grammar and decoder (no double-quoting).
+    let g2_mixed_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"type":["string","integer"],"const":"123"}},"required":["x"]}}}],"tool_choice":"required"}"#
+    let (_, g2_mixed) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, g2_mixed_req, "\n<function=f>\n<parameter=x>\n123\n</parameter>\n</function>\n")?
+    assert g2_mixed == "{\"x\":\"123\"}"
+
+    // G2 unrepresentable nullable string colliding with explicit "null" literal is explicitly rejected.
+    let g2_ambig_enum: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"type":["string","null"],"enum":["null",null]}},"required":["x"]}}}],"tool_choice":"required"}"#
+    assert forced_tool_compile_rejects_bad_request(tok, vocab, g2_ambig_enum)?
+    let g2_ambig_union: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"anyOf":[{"const":"null"},{"type":"null"}]}},"required":["x"]}}}],"tool_choice":"required"}"#
+    assert forced_tool_compile_rejects_bad_request(tok, vocab, g2_ambig_union)?
+
+    // G3: value-internal CRLF is preserved verbatim across single-byte and multi-byte token boundaries,
+    // while CRLF protocol framing stays compatible in both incremental and strict parsers.
+    let g3_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"const":"a\r\nb"}},"required":["x"]}}}],"tool_choice":"required"}"#
+    let g3_xml = "\n<function=f>\n<parameter=x>\na\r\nb\n</parameter>\n</function>\n"
+    let (_, g3_args) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, g3_req, g3_xml)?
+    assert g3_args == "{\"x\":\"a\\r\\nb\"}"
+    let g3_parsed = parse_chat_request(g3_req)?
+    assert parse_qwen4_tool_call_body(g3_xml, g3_parsed.tools.view_of()) == .Some(("f", "{\"x\":\"a\\r\\nb\"}"))
+
+    // G3 trailing CR under LF protocol framing stays verbatim.
+    let g3_cr_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"const":"a\r"}},"required":["x"]}}}],"tool_choice":"required"}"#
+    let (_, g3_cr_args) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, g3_cr_req, "\n<function=f>\n<parameter=x>\na\r\n</parameter>\n</function>\n")?
+    assert g3_cr_args == "{\"x\":\"a\\r\"}"
+
+    // G3 CRLF protocol framing with internal CRLF value across both single-byte and multi-byte split tokens.
+    let crlf_xml = "\r\n<function=f>\r\n<parameter=x>\r\na\r\nb\r\n</parameter>\r\n</function>\r\n"
+    let crlf_ids: Vec<u32> = [ctrl.tool_call_open]
+    let crlf_b: [u8] = crlf_xml
+    for b in crlf_b { crlf_ids.push(b.to_u32()) }
+    crlf_ids.push(ctrl.tool_call_close)
+    let (_, _, crlf_calls, _) = collect_stream_parser_chunks(tok, ctrl, g3_parsed.tools.view_of(), crlf_ids.view_of(), 1u64, false, true)
+    assert crlf_calls.len() == 1u64 && crlf_calls[0].arguments_json == "{\"x\":\"a\\r\\nb\"}"
+    assert parse_qwen4_tool_call_body(crlf_xml, g3_parsed.tools.view_of()) == .Some(("f", "{\"x\":\"a\\r\\nb\"}"))
+
+    let crlf_multi: Vec<(u64, str)> = [
+        (400u64, "\r\n<function=f>\r\n<parameter=x>"),
+        (401u64, "\r"),
+        (402u64, "\na\r"),
+        (403u64, "\nb\r\n</param"),
+        (404u64, "eter>\r\n</function>\r\n"),
+    ]
+    let tok_mb = make_split_boundary_tokenizer(crlf_multi.view_of())?
+    let .Some(ctrl_mb) = tok_mb.qwen4_control_ids() else { assert false; return }
+    let mb_ids: Vec<u32> = [ctrl_mb.tool_call_open, 400u32, 401u32, 402u32, 403u32, 404u32, ctrl_mb.tool_call_close]
+    let (_, _, mb_calls, _) = collect_stream_parser_chunks(tok_mb, ctrl_mb, g3_parsed.tools.view_of(), mb_ids.view_of(), 1u64, false, true)
+    assert mb_calls.len() == 1u64 && mb_calls[0].arguments_json == "{\"x\":\"a\\r\\nb\"}"
+
+    // Exact arbitrary-precision integer consts (1e20, 9007199254740993.0) never stringify or lose precision.
+    let exp_int_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"const":1e20}},"required":["x"]}}}],"tool_choice":"required"}"#
+    let (_, exp_int_args) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, exp_int_req, "\n<function=f>\n<parameter=x>\n1e20\n</parameter>\n</function>\n")?
+    assert exp_int_args == "{\"x\":1e20}"
+
+    let big_dec_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"const":9007199254740993.0}},"required":["x"]}}}],"tool_choice":"required"}"#
+    let (_, big_dec_args) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, big_dec_req, "\n<function=f>\n<parameter=x>\n9007199254740993.0\n</parameter>\n</function>\n")?
+    assert big_dec_args == "{\"x\":9007199254740993}"
+
+    // Outer type propagation into allOf/anyOf keeps implicit inner keywords consistent with compile_schema_cursor.
+    let comb_allof_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"type":["array","integer"],"allOf":[{"items":{"type":"integer"}}]}},"required":["x"]}}}],"tool_choice":"required"}"#
+    let (_, ca_int) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, comb_allof_req, "\n<function=f>\n<parameter=x>\n7\n</parameter>\n</function>\n")?
+    assert ca_int == "{\"x\":7}"
+    let (_, ca_arr) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, comb_allof_req, "\n<function=f>\n<parameter=x>\n[1,2]\n</parameter>\n</function>\n")?
+    assert ca_arr == "{\"x\":[1,2]}"
+
+    let comb_anyof_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"type":["array","integer"],"anyOf":[{"items":{"type":"integer"}}]}},"required":["x"]}}}],"tool_choice":"required"}"#
+    let (_, cy_int) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, comb_anyof_req, "\n<function=f>\n<parameter=x>\n7\n</parameter>\n</function>\n")?
+    assert cy_int == "{\"x\":7}"
+
+    // Deep (17-level) allOf narrowing ["string","null"] -> "string" stays consistent between mask and incremental parser.
+    let deep_schema = std.text.Builder.new()
+    deep_schema.push_str(r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"type":["string","null"],"allOf":["#)
+    for _ in 0u64..16u64 {
+        deep_schema.push_str(r#"{"allOf":["#)
+    }
+    deep_schema.push_str(r#"{"type":"string"}"#)
+    for _ in 0u64..16u64 {
+        deep_schema.push_str("]}")
+    }
+    deep_schema.push_str(r#"]}},"required":["x"]}}}],"tool_choice":"required"}"#)
+    let deep_str = deep_schema.finish()
+    let deep_req: [u8] = deep_str
+    let (_, deep_args) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, deep_req, "\n<function=f>\n<parameter=x>\nnull\n</parameter>\n</function>\n")?
+    assert deep_args == "{\"x\":\"null\"}"
+
+    // Nullable string preserves whitespace-padded " null " as string while exact "null" decodes to JSON null.
+    let pad_null_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"type":["string","null"],"allOf":[{"pattern":"^ null $"}]}},"required":["x"]}}}],"tool_choice":"required"}"#
+    let (_, pad_str) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, pad_null_req, "\n<function=f>\n<parameter=x>\n null \n</parameter>\n</function>\n")?
+    assert pad_str == "{\"x\":\" null \"}"
+    let (_, pad_nil) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, pad_null_req, "\n<function=f>\n<parameter=x>\nnull\n</parameter>\n</function>\n")?
+    assert pad_nil == "{\"x\":null}"
+
+    // Shared-$ref DAG (2^20 paths) hits analysis budget cleanly: forced mode rejects fast, auto mode completes fast.
+    let dag = std.text.Builder.new()
+    dag.push_str(r##"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"$defs":{"D0":{"type":"string"}"##)
+    for i in 1u64..21u64 {
+        let prev = i - 1u64
+        dag.push_str(",\"D$i\":{\"anyOf\":[{\"$$ref\":\"#/$$defs/D$prev\"},{\"$$ref\":\"#/$$defs/D$prev\"}]}")
+    }
+    let dag_prefix = dag.finish()
+    let dag_forced_str = "${dag_prefix}},\"type\":\"object\",\"properties\":{\"x\":{\"$$ref\":\"#/$$defs/D20\"}},\"required\":[\"x\"]}}}],\"tool_choice\":\"required\"}"
+    let dag_forced_req: [u8] = dag_forced_str
+    assert forced_tool_compile_rejects_bad_request(tok, vocab, dag_forced_req)?
+    let dag_auto_str = "${dag_prefix}},\"type\":\"object\",\"properties\":{\"x\":{\"$$ref\":\"#/$$defs/D20\"}},\"required\":[\"x\"]}}}],\"tool_choice\":\"auto\"}"
+    let dag_auto_req: [u8] = dag_auto_str
+    let dag_auto_parsed = parse_chat_request(dag_auto_req)?
+    assert dag_auto_parsed.tools.len() == 1u64
+
+    // Missing tools error priority is preserved even when response_format is also structured.
+    let no_tools_conflict: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tool_choice":"required","response_format":{"type":"json_object"}}"#
+    let err_msg = try {
+        let _ = parse_chat_request(no_tools_conflict)?
+        ""
+    } catch {
+        Error.BadRequest { msg } => msg
+        _ => ""
+    }
+    assert err_msg.contains("requires non-empty 'tools'")
+}
+
+test "regression A3: forced tool compilation avoids schema_json round-trip while auto mode skips retaining parameters_json" {
+    let tok = make_qwen4_api_test_tokenizer()?
+    let vocab = std.sync.Shared.new(grammar.VocabIndex.from_tokenizer(tok, 320u32, [301u32]))
+    defer std.sync.Shared.release(move vocab)
+    let protocol = ChatProtocol.from_kind(.Qwen4XmlTools)
+
+    // Auto mode does not retain raw parameters_json, yet extract_tool_defs fallback still works.
+    let auto_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"a","parameters":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}}],"tool_choice":"auto"}"#
+    let r_auto = parse_chat_request(auto_req)?
+    assert r_auto.tools[0].parameters_json.is_none()
+    let defs_fb = extract_tool_defs(r_auto.tools.view_of())?
+    assert defs_fb.len() == 1u64 && defs_fb[0].name == "a" && defs_fb[0].parameters_json.contains("\"integer\"")
+
+    // Forced function retains parameters_json only for the targeted tool and compiles without re-parsing schema_json.
+    let fn_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"a","parameters":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}},{"type":"function","function":{"name":"b","parameters":{"type":"object","allOf":[{"required":["y"]}]}}}],"tool_choice":{"type":"function","function":{"name":"a"}}}"#
+    let r_fn = parse_chat_request(fn_req)?
+    assert r_fn.tools[0].parameters_json.is_some()
+    assert r_fn.tools[1].parameters_json.is_none()
+    // Corrupt display schema_json to prove compilation reads retained parameters_json directly without round-tripping.
+    r_fn.tools[0].schema_json = "NOT_VALID_JSON"
+    let mo = protocol.compile_structured_matcher(r_fn.constraint, r_fn.tools.view_of(), vocab.share(), tok, false)?
+    assert mo.is_some()
+    if move mo is .Some(m) { grammar.Matcher.close(move m) }
 }
