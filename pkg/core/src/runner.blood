@@ -38,7 +38,6 @@ pub fn StepBatch.new() -> StepBatch {
         slot_mapping: [],
         query_starts: [],
         context_lens: [],
-        seq_ids: [],
         block_tables: [],
         max_blocks_per_seq: 0u32,
         sample_token_indices: [],
@@ -113,11 +112,7 @@ pub struct SpecRoundBatch {
 }
 
 pub fn SpecRoundBatch.new() -> SpecRoundBatch {
-    SpecRoundBatch {
-        seqs: [],
-        block_tables: [],
-        external_draft_tokens: [],
-    }
+    SpecRoundBatch {}
 }
 
 pub fn SpecRoundBatch.clear(mut b: SpecRoundBatch) {
@@ -383,12 +378,12 @@ pub fn LoadedModel.from_handle(
     LoadedModel { handle, meta, num_kv_blocks, block_size, mtp_rounds, dflash2_block_drafts }
 }
 
-pub fn LoadedModel.from_dir(
+pub fn LoadedModel.from_meta(
+    move base_meta: ModelMeta,
     model_dir: str,
     max_seq_len: u32,
     num_kv_blocks: u32 = 256u32,
     block_size: u32 = KV_BLOCK_SIZE,
-    use_fp8: bool = false,
     draft_model: str = "",
     kv_cache_dtype: KvCacheDType = .Fp16,
     offload_mib: u32 = 0u32,
@@ -401,10 +396,11 @@ pub fn LoadedModel.from_dir(
     if num_kv_blocks == 0u32 || block_size == 0u32 {
         fail EngineError.InvalidConfig { msg: "num_kv_blocks and block_size must be > 0" }
     }
-    let config_path = std.path.join(model_dir, "config.json")
-    let gen_config_path = std.path.join(model_dir, "generation_config.json")
-
-    let meta = load_config_json(config_path, max_seq_len, use_fp8, enable_vision)?
+    if enable_vision && base_meta.vision.is_none() {
+        fail EngineError.InvalidConfig { msg: "--vision requires vision metadata in ModelMeta" }
+    }
+    let meta = move base_meta
+    meta.config.max_seq_len = max_seq_len
     meta.model_dir = model_dir.clone()
     meta.kv_cache_dtype = kv_cache_dtype
     meta.gpu_kv_blocks = gpu_kv_blocks
@@ -418,12 +414,16 @@ pub fn LoadedModel.from_dir(
     if offload_mib > 0u32 && !caps.supports_weight_offload {
         fail EngineError.InvalidConfig { msg: "--offload-mib is only supported for Qwen4 EXL3 models" }
     }
-    if int8_prefill { meta.config.int8_prefill = 1u8 }
+    meta.config.int8_prefill = if int8_prefill { 1u8 } else { 0u8 }
     if offload_mib > 0u32 {
         meta.offload_mib = offload_mib
         let limit = if max_batched_tokens == 0u32 { max_seq_len } else { max_batched_tokens }
         meta.max_batched_tokens = std.num.min(limit.to_u64(), num_kv_blocks.to_u64() * block_size.to_u64()).to_u32()
+    } else {
+        meta.offload_mib = 0u32
+        meta.max_batched_tokens = 0u32
     }
+    let gen_config_path = std.path.join(model_dir, "generation_config.json")
     merge_generation_config(gen_config_path, mut meta)?
     let handle = ModelRunner.init_model(meta)?
     errdefer ModelRunner.destroy_model(handle)
@@ -444,16 +444,37 @@ pub fn LoadedModel.from_dir(
     } else if draft_model == "ngram" {
         ModelRunner.configure_draft(handle, 0u32)?
     } else if !draft_model.is_empty() {
-        if is_dflash2_draft_dir(draft_model)? {
-            let df_cfg = load_dflash2(handle, draft_model, meta, mtp_config)?
-            dflash2_block_drafts = df_cfg.block_size - 1u32
-        } else {
-            load_eagle3(handle, draft_model, meta)?
-        }
+        dflash2_block_drafts = load_draft_dir(handle, draft_model, meta, mtp_config)?
     }
     load_weights(handle, model_dir, caps.has_aux_weights, load_mtp_weights)?
     ModelRunner.finalize_model(handle, num_kv_blocks, block_size)?
     LoadedModel { handle, meta, num_kv_blocks, block_size, mtp_rounds, dflash2_block_drafts }
+}
+
+pub fn LoadedModel.from_dir(
+    model_dir: str,
+    max_seq_len: u32,
+    num_kv_blocks: u32 = 256u32,
+    block_size: u32 = KV_BLOCK_SIZE,
+    use_fp8: bool = false,
+    draft_model: str = "",
+    kv_cache_dtype: KvCacheDType = .Fp16,
+    offload_mib: u32 = 0u32,
+    enable_vision: bool = false,
+    mtp_config: MtpConfig = MtpConfig {},
+    max_batched_tokens: u32 = 0u32,
+    prefill: PrefillPrecision = .Native,
+    gpu_kv_blocks: u32 = 0u32,
+) -> LoadedModel needs { std.sys.Fs, ModelRunner } fails { EngineError } {
+    if num_kv_blocks == 0u32 || block_size == 0u32 {
+        fail EngineError.InvalidConfig { msg: "num_kv_blocks and block_size must be > 0" }
+    }
+    let meta = inspect_model_meta(model_dir, use_fp8, enable_vision)?
+    LoadedModel.from_meta(
+        move meta, model_dir, max_seq_len, num_kv_blocks, block_size,
+        draft_model, kv_cache_dtype, offload_mib, enable_vision,
+        mtp_config, max_batched_tokens, prefill, gpu_kv_blocks,
+    )?
 }
 
 pub fn LoadedModel.supports_images(m: LoadedModel) -> bool needs { ModelRunner } {

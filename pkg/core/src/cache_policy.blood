@@ -221,7 +221,6 @@ pub fn PrefixCachePolicy.next_decode_anchor_len(
         return .None
     }
     let stride = align_up_block(p.decode_anchor_stride, block_size)
-    if stride == 0u64 { return .None }
     let min_target = std.num.max(cur_len + 1u64, last_anchor + stride)
     .Some(align_up_block(min_target, stride))
 }

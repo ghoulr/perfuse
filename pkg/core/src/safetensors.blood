@@ -388,6 +388,26 @@ priv fn dimension(n: u64) -> u32 fails { EngineError } {
     n.to_u32()
 }
 
+priv fn token_id(raw: u64, vocab_size: u32, field: str) -> u32 fails { EngineError } {
+    if raw >= vocab_size.to_u64() {
+        fail EngineError.InvalidConfig { msg: "$field ($raw) out of range for vocab_size $vocab_size" }
+    }
+    raw.to_u32()
+}
+
+priv fn optional_token_id(
+    cur: std.json.Cursor,
+    field: str,
+    default: u32,
+    vocab_size: u32,
+) -> u32 fails { std.json.Bad, EngineError } {
+    if cur.opt_field(field)? is .Some(c) {
+        token_id(c.as_u64()?, vocab_size, field)?
+    } else {
+        default
+    }
+}
+
 /// Both the target and its draft use the same interleaved CUDA rotary layout.
 priv fn check_mrope(config: std.json.Cursor) fails { std.json.Bad, EngineError } {
     let .Some(rope) = config.opt_field("rope_scaling")? else { return }
@@ -429,22 +449,7 @@ priv fn eagle_vocab(text: str, target: ModelConfig) -> u32 fails { EngineError }
     }
 }
 
-priv fn load_eagle3(handle: u64, dir: str, target: ModelMeta) needs { std.sys.Fs, ModelRunner } fails { EngineError } {
-    if target.vision.is_none() {
-        fail EngineError.InvalidConfig { msg: "EAGLE3 requires a Qwen3-VL target" }
-    }
-    let vocab = eagle_vocab(read_json(std.path.join(dir, "config.json"))?, target.config)?
-    ModelRunner.configure_draft(handle, vocab)?
-    let file = SafetensorsFile.open(std.path.join(dir, "model.safetensors"))?
-    defer SafetensorsFile.close(move file)
-    for entry in file.tensors {
-        if entry.name == "t2d" { continue }
-        let name = "draft.${entry.name}"
-        ModelRunner.load_weight(handle, name, entry.dtype, entry.shape.view_of(), file.tensor_bytes(entry))?
-    }
-}
-
-priv fn has_dflash2_architecture(root: std.json.Cursor) -> bool fails { std.json.Bad, EngineError } {
+priv fn has_dflash2_architecture(root: std.json.Cursor) -> bool fails { std.json.Bad } {
     let .Some(arch_cur) = root.opt_field("architectures")? else { return false }
     while arch_cur.next_elem()? is .Some(elem) {
         if elem.as_str()? == "DFlash2DraftModel" { return true }
@@ -452,24 +457,24 @@ priv fn has_dflash2_architecture(root: std.json.Cursor) -> bool fails { std.json
     false
 }
 
-/// Checks whether `draft_dir/config.json` declares `DFlash2DraftModel` in `architectures`.
-pub fn is_dflash2_draft_dir(draft_dir: str) -> bool needs { std.sys.Fs } fails { EngineError } {
-    let path = std.path.join(draft_dir, "config.json")
-    let text = read_json(path)?
+priv fn parse_is_dflash2(text: str, path: str) -> bool fails { EngineError } {
     try {
         has_dflash2_architecture(std.json.Cursor.new(text))?
     } catch {
         std.json.Bad { .. } => fail EngineError.InvalidConfig { msg: "malformed config.json: $path" }
-        _ => ?
     }
 }
 
-/// Parses and validates a DFlash2 draft `config.json` against the target model metadata.
-pub fn load_dflash2_config_json(path: str, target: ModelMeta) -> DFlash2Config needs { std.sys.Fs } fails { EngineError } {
+/// Checks whether `draft_dir/config.json` declares `DFlash2DraftModel` in `architectures`.
+pub fn is_dflash2_draft_dir(draft_dir: str) -> bool needs { std.sys.Fs } fails { EngineError } {
+    let path = std.path.join(draft_dir, "config.json")
+    parse_is_dflash2(read_json(path)?, path)?
+}
+
+priv fn parse_dflash2_config(text: str, path: str, target: ModelMeta) -> DFlash2Config fails { EngineError } {
     if target.qwen4.is_none() {
         fail EngineError.InvalidConfig { msg: "DFlash2 draft requires a Qwen4 target" }
     }
-    let text = read_json(path)?
     try {
         let root = std.json.Cursor.new(text)
         if !has_dflash2_architecture(root)? {
@@ -496,6 +501,10 @@ pub fn load_dflash2_config_json(path: str, target: ModelMeta) -> DFlash2Config n
         if num_attention_heads % num_key_value_heads != 0u32 || head_dim != 128u32 {
             fail EngineError.InvalidConfig { msg: "unsupported DFlash2 attention geometry (require head_dim == 128)" }
         }
+        if (num_attention_heads.to_u64() + 2u64 * num_key_value_heads.to_u64()) * head_dim.to_u64() > 2147483647u64 ||
+            intermediate_size > 1073741823u32 {
+            fail EngineError.InvalidConfig { msg: "invalid DFlash2 projection dimensions in config.json" }
+        }
         let sliding_window = dimension(root.field("sliding_window")?.as_u64()?)?
         let top_theta = root.f64_or("rope_theta", 10000000.0)?
         let rope_theta = if root.opt_field("rope_parameters")? is .Some(rp) {
@@ -515,11 +524,7 @@ pub fn load_dflash2_config_json(path: str, target: ModelMeta) -> DFlash2Config n
         if sliding_window < block_size {
             fail EngineError.InvalidConfig { msg: "DFlash2 sliding_window ($sliding_window) must be >= block_size ($block_size)" }
         }
-        let raw_mask_id = df.field("mask_token_id")?.as_u64()?
-        if raw_mask_id >= vocab_size.to_u64() {
-            fail EngineError.InvalidConfig { msg: "DFlash2 mask_token_id out of range" }
-        }
-        let mask_token_id = raw_mask_id.to_u32()
+        let mask_token_id = token_id(df.field("mask_token_id")?.as_u64()?, vocab_size, "DFlash2 mask_token_id")?
         let conv_kernel_size = dimension(df.u64_or("conv_kernel_size", 2u64)?)?
         let conv_group_size = dimension(df.u64_or("conv_group_size", 16u64)?)?
         if conv_kernel_size != 2u32 || hidden_size % conv_group_size != 0u32 {
@@ -593,16 +598,41 @@ pub fn load_dflash2_config_json(path: str, target: ModelMeta) -> DFlash2Config n
     }
 }
 
-priv fn load_dflash2(
+/// Parses and validates a DFlash2 draft `config.json` against the target model metadata.
+pub fn load_dflash2_config_json(path: str, target: ModelMeta) -> DFlash2Config needs { std.sys.Fs } fails { EngineError } {
+    if target.qwen4.is_none() {
+        fail EngineError.InvalidConfig { msg: "DFlash2 draft requires a Qwen4 target" }
+    }
+    parse_dflash2_config(read_json(path)?, path, target)?
+}
+
+priv fn load_draft_dir(
     handle: u64,
     dir: str,
     target: ModelMeta,
     mtp_config: MtpConfig,
-) -> DFlash2Config needs { std.sys.Fs, ModelRunner } fails { EngineError } {
-    let df_cfg = load_dflash2_config_json(std.path.join(dir, "config.json"), target)?
-    ModelRunner.configure_dflash2(handle, df_cfg, mtp_config)?
-    load_weights_dir(handle, dir, .DFlash2)?
-    df_cfg
+) -> u32 needs { std.sys.Fs, ModelRunner } fails { EngineError } {
+    let path = std.path.join(dir, "config.json")
+    let text = read_json(path)?
+    if parse_is_dflash2(text, path)? {
+        let df_cfg = parse_dflash2_config(text, path, target)?
+        ModelRunner.configure_dflash2(handle, df_cfg, mtp_config)?
+        load_weights_dir(handle, dir, .DFlash2)?
+        return df_cfg.block_size - 1u32
+    }
+    if target.vision.is_none() {
+        fail EngineError.InvalidConfig { msg: "EAGLE3 requires a Qwen3-VL target" }
+    }
+    let vocab = eagle_vocab(text, target.config)?
+    ModelRunner.configure_draft(handle, vocab)?
+    let file = SafetensorsFile.open(std.path.join(dir, "model.safetensors"))?
+    defer SafetensorsFile.close(move file)
+    for entry in file.tensors {
+        if entry.name == "t2d" { continue }
+        let name = "draft.${entry.name}"
+        ModelRunner.load_weight(handle, name, entry.dtype, entry.shape.view_of(), file.tensor_bytes(entry))?
+    }
+    0u32
 }
 
 priv fn vision_config(
@@ -763,8 +793,15 @@ priv fn qwen4_config(cur: std.json.Cursor, hidden: u32, head_dim: u32, num_layer
     let ple_conv_kernel_size = dimension(cur.u64_or("ple_conv_kernel_size", 4u64)?)?
     let ngram_size = dimension(cur.u64_or("ngram_size", 3u64)?)?
     let heads_per_ngram = dimension(cur.u64_or("heads_per_ngram", 8u64)?)?
-    if ngram_size < 2u32 || ple_embed_dim % ((ngram_size - 1u32) * heads_per_ngram) != 0u32 {
+    if ngram_size < 2u32 {
         fail EngineError.InvalidConfig { msg: "invalid PLE n-gram dimensions" }
+    }
+    let ple_heads = (ngram_size - 1u32).to_u64() * heads_per_ngram.to_u64()
+    if ple_embed_dim.to_u64() % ple_heads != 0u64 {
+        fail EngineError.InvalidConfig { msg: "invalid PLE n-gram dimensions" }
+    }
+    if (ple_conv_kernel_size - 1u32).to_u64() * ngram_size.to_u64() > 2147483647u64 {
+        fail EngineError.InvalidConfig { msg: "invalid PLE convolution history length" }
     }
 
     let gate_type = cur.str_or("output_gate_type", "silu")?
@@ -858,9 +895,9 @@ priv fn load_config_json(
         let raw_max_pos = cur.u64_or("max_position_embeddings", 0u64)?
         let max_cap = MAX_KV_BLOCKS.to_u64() * KV_BLOCK_SIZE.to_u64()
         let max_position_embeddings = if raw_max_pos > max_cap { max_cap.to_u32() } else { raw_max_pos.to_u32() }
-        let eos_id = cur.u64_or("eos_token_id", 151645u64)?.to_u32()
+        let eos_id = optional_token_id(cur, "eos_token_id", 151645u32, vocab_size)?
         let eos_token_ids: Vec<u32> = [eos_id]
-        let bos_token_id = cur.u64_or("bos_token_id", 151643u64)?.to_u32()
+        let bos_token_id = optional_token_id(cur, "bos_token_id", 151643u32, vocab_size)?
         let qwen4 = if is_qwen4 {
             Option<Qwen4Config>.Some(qwen4_config(cur, hidden_size, head_dim, num_hidden_layers, eos_id)?)
         } else {
@@ -940,27 +977,28 @@ pub fn merge_generation_config(path: str, mut meta: ModelMeta) needs { std.sys.F
     let text = read_json(path)?
     let bytes: [u8] = text
     let cur = std.json.Cursor.new(bytes)
+    let extra: Vec<u32> = []
     try {
-        if cur.get_field("eos_token_id")? is .Some(eos_cur) {
+        if cur.opt_field("eos_token_id")? is .Some(eos_cur) {
             let kind = eos_cur.kind()?
             if kind is .Array {
                 let arr = eos_cur
-                while true {
-                    let opt = arr.next_elem()?
-                    let .Some(item) = opt else { break }
-                    let id = item.as_u64()?.to_u32()
-                    if !meta.is_eos(id) {
-                        meta.eos_token_ids.push(id)
-                    }
+                while arr.next_elem()? is .Some(item) {
+                    extra.push(token_id(item.as_u64()?, meta.config.vocab_size, "eos_token_id")?)
                 }
             } else if kind is .Number {
-                let id = eos_cur.as_u64()?.to_u32()
-                if !meta.is_eos(id) {
-                    meta.eos_token_ids.push(id)
-                }
+                extra.push(token_id(eos_cur.as_u64()?, meta.config.vocab_size, "eos_token_id")?)
+            } else {
+                fail EngineError.InvalidConfig { msg: "invalid eos_token_id in generation_config.json: $path" }
             }
         }
     } catch {
         std.json.Bad { .. } => fail EngineError.InvalidConfig { msg: "malformed generation_config.json: $path" }
+        _ => ?
+    }
+    for id in extra {
+        if !meta.is_eos(id) {
+            meta.eos_token_ids.push(id)
+        }
     }
 }

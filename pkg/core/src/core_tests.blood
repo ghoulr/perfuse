@@ -1,12 +1,6 @@
 namespace core
 
-priv struct FakeState {
-    slot0: Vec<u32>
-    slot1: Vec<u32>
-    next_slot: u32
-}
-
-priv layer FakeRunner(st: std.sync.Shared<std.sync.Mutex<FakeState>>): ModelRunner {
+priv layer FakeRunner: ModelRunner {
     fn init_model(meta: ModelMeta) -> u64 fails { EngineError } {
         if meta.config.vocab_size == 0u32 {
             fail EngineError.InvalidConfig { msg: "empty vocab" }
@@ -18,33 +12,12 @@ priv layer FakeRunner(st: std.sync.Shared<std.sync.Mutex<FakeState>>): ModelRunn
 
     fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { EngineError } {}
 
-    fn submit_step(_h: u64, batch: StepBatch) -> u32 fails { EngineError } {
-        std.sync.Shared.with_mutex(st, { mut s =>
-            let slot = s.next_slot
-            let out: Vec<u32> = []
-            for idx in batch.sample_token_indices {
-                let k = idx.to_u64()
-                let prev = if batch.prev_sample_slots.is_empty() { -1i32 } else { batch.prev_sample_slots[k] }
-                let id = if prev < 0i32 {
-                    batch.token_ids[k]
-                } else if slot == 0u32 {
-                    s.slot1[prev.to_u64()]
-                } else {
-                    s.slot0[prev.to_u64()]
-                }
-                out.push(if batch.positions[k] >= 5u32 { 999u32 } else { id + 1u32 })
-            }
-            if slot == 0u32 { s.slot0 = out } else { s.slot1 = out }
-            s.next_slot = 1u32 - slot
-            slot
-        })
+    fn submit_step(_h: u64, _batch: StepBatch) -> u32 fails { EngineError } {
+        fail EngineError.Backend { msg: "unused in FakeRunner" }
     }
 
-    fn collect_step(_h: u64, slot: u32, mut out_tokens: [u32]) fails { EngineError } {
-        std.sync.Shared.with_mutex(st, { s =>
-            let src = if slot == 0u32 { s.slot0 } else { s.slot1 }
-            for i in 0u64..src.len() { out_tokens[i] = src[i] }
-        })
+    fn collect_step(_h: u64, _slot: u32, mut _out_tokens: [u32]) fails { EngineError } {
+        fail EngineError.Backend { msg: "unused in FakeRunner" }
     }
 
     fn release_seq(_h: u64, _seq_id: u64) {}
@@ -73,9 +46,7 @@ priv fn write_shard(path: str, name: str) needs { std.sys.Fs } fails { std.sys.I
 }
 
 test "each indexed tensor must live in exactly the declared shard" {
-    let st = std.sync.Shared.new_mutex(FakeState { slot0: [], slot1: [], next_slot: 0u32 })
-    defer std.sync.Shared.release_mutex(move st)
-    provide { std.sys.Host, FakeRunner(st) } {
+    provide { std.sys.Host, FakeRunner } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let index = dir.join("model.safetensors.index.json")?
@@ -151,7 +122,6 @@ test "image budget follows Qwen smart resize and rejects malformed framing" {
     ]
     let prog_img = Image.from_bytes(move prog_jpeg)?
     assert prog_img.rows == 11u32 && prog_img.cols == 9u32
-    // Unknown format rejected
     assert (try Image.from_bytes([1u8, 2u8, 3u8, 4u8])).is_err()
     let images: Vec<Image> = [Image { bytes: [], rows, cols }]
     let ids: Vec<u32> = [1u32, 3u32, 2u32]
@@ -301,9 +271,7 @@ priv layer MtpCoreRunner(st: std.sync.Shared<std.sync.Mutex<MtpCoreState>>): Mod
 }
 
 test "default ModelRunner MTP methods fail without affecting existing runners" {
-    let st = std.sync.Shared.new_mutex(FakeState { slot0: [], slot1: [], next_slot: 0u32 })
-    defer std.sync.Shared.release_mutex(move st)
-    provide { FakeRunner(st) } {
+    provide { FakeRunner } {
         assert (try ModelRunner.configure_qwen4_mtp_rounds(42u64, MtpConfig {})).is_err()
         let blks: Vec<i32> = [0i32]
         assert (try ModelRunner.submit_mtp_round(42u64, 1u64, 10u32, 1u32, blks.view_of(), 2u32)).is_err()
@@ -447,6 +415,20 @@ test "from_dir configures Qwen4 MTP rounds before weight load, rejects non-Qwen4
     }
 }
 
+priv fn test_qwen4_config() -> Qwen4Config {
+    Qwen4Config {
+        layer_is_full_mask: 8u64, hc_count: 4u32, hc_lowrank: 256u32,
+        linear_conv_kernel_dim: 4u32, linear_num_key_heads: 16u32, linear_num_value_heads: 32u32,
+        linear_key_head_dim: 128u32, linear_value_head_dim: 128u32,
+        num_experts: 8u32, num_experts_per_tok: 2u32,
+        moe_intermediate_size: 512u32, shared_expert_intermediate_size: 512u32,
+        rotary_dim: 64u32, indexer_n_heads: 4u32, indexer_kv_heads: 1u32,
+        indexer_head_dim: 128u32, indexer_budget: 2048u32, indexer_compress_ratio: 4u32,
+        ple_layer_idx: -1i32, ple_embed_dim: 2048u32, ple_conv_kernel_size: 4u32,
+        ngram_size: 3u32, heads_per_ngram: 8u32, ple_eos_token_id: 1u32, output_gate_sigmoid: 1u8,
+    }
+}
+
 test "kv cache dtype rejects non-Qwen4, unsupported head_dim, and unknown names" {
     assert KvCacheDType.parse("fp16")? == .Fp16
     assert KvCacheDType.parse("int4")? == .Int4
@@ -463,17 +445,7 @@ test "kv cache dtype rejects non-Qwen4, unsupported head_dim, and unknown names"
     }
     assert (try non_q4.validate_kv_cache_dtype()).is_err()
 
-    let q4_cfg = Qwen4Config {
-        layer_is_full_mask: 8u64, hc_count: 4u32, hc_lowrank: 256u32,
-        linear_conv_kernel_dim: 4u32, linear_num_key_heads: 16u32, linear_num_value_heads: 32u32,
-        linear_key_head_dim: 128u32, linear_value_head_dim: 128u32,
-        num_experts: 8u32, num_experts_per_tok: 2u32,
-        moe_intermediate_size: 512u32, shared_expert_intermediate_size: 512u32,
-        rotary_dim: 64u32, indexer_n_heads: 4u32, indexer_kv_heads: 1u32,
-        indexer_head_dim: 128u32, indexer_budget: 2048u32, indexer_compress_ratio: 4u32,
-        ple_layer_idx: -1i32, ple_embed_dim: 2048u32, ple_conv_kernel_size: 4u32,
-        ngram_size: 3u32, heads_per_ngram: 8u32, ple_eos_token_id: 1u32, output_gate_sigmoid: 1u8,
-    }
+    let q4_cfg = test_qwen4_config()
     let q4_d256 = ModelMeta {
         qwen4: .Some(q4_cfg), config: base_cfg, kv_cache_dtype: .Int4,
         eos_token_ids: [1u32], bos_token_id: 1u32,
@@ -496,17 +468,7 @@ test "gpu_kv_blocks auto tiering policy and fast-fail validation" {
         head_dim: 256u32, max_seq_len: 1048576u32, rms_norm_eps: 1e-6f32, rope_theta: 10000000.0f32,
         tie_word_embeddings: 0u8,
     }
-    let q4_cfg = Qwen4Config {
-        layer_is_full_mask: 8u64, hc_count: 4u32, hc_lowrank: 256u32,
-        linear_conv_kernel_dim: 4u32, linear_num_key_heads: 16u32, linear_num_value_heads: 32u32,
-        linear_key_head_dim: 128u32, linear_value_head_dim: 128u32,
-        num_experts: 8u32, num_experts_per_tok: 2u32,
-        moe_intermediate_size: 512u32, shared_expert_intermediate_size: 512u32,
-        rotary_dim: 64u32, indexer_n_heads: 4u32, indexer_kv_heads: 1u32,
-        indexer_head_dim: 128u32, indexer_budget: 2048u32, indexer_compress_ratio: 4u32,
-        ple_layer_idx: -1i32, ple_embed_dim: 2048u32, ple_conv_kernel_size: 4u32,
-        ngram_size: 3u32, heads_per_ngram: 8u32, ple_eos_token_id: 1u32, output_gate_sigmoid: 1u8,
-    }
+    let q4_cfg = test_qwen4_config()
 
     // 1. Auto (gpu_kv_blocks == 0): non-tiered at <= 256K (16,384 blocks), auto-tiered (4096) above 16,384.
     let q4_int4 = ModelMeta {
@@ -559,10 +521,7 @@ test "gpu_kv_blocks auto tiering policy and fast-fail validation" {
     let model_full = LoadedModel.from_handle(3u64, move q4_int4, 16384u32, KV_BLOCK_SIZE)
     assert !model_full.is_tiered_kv()
     assert model_full.effective_gpu_kv_blocks() == 16384u32
-    // Close linear handles via FakeRunner
-    let st = std.sync.Shared.new_mutex(FakeState { slot0: [], slot1: [], next_slot: 0u32 })
-    defer std.sync.Shared.release_mutex(move st)
-    provide { FakeRunner(st) } {
+    provide { FakeRunner } {
         LoadedModel.close(move model)
         LoadedModel.close(move model_full)
     }
@@ -629,9 +588,7 @@ priv fn assert_qwen4_features_rejected(dir: str) needs { std.sys.Fs, ModelRunner
 }
 
 test "offload and INT8 prefill reject non-Qwen4 or non-EXL3 checkpoints" {
-    let st = std.sync.Shared.new_mutex(FakeState { slot0: [], slot1: [], next_slot: 0u32 })
-    defer std.sync.Shared.release_mutex(move st)
-    provide { std.sys.Host, FakeRunner(st) } {
+    provide { std.sys.Host, FakeRunner } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let cfg_path = dir.join("config.json")?
@@ -968,17 +925,7 @@ test "resolve_kv_pool_plan covers unified pool modes, tiering, host L2, and fast
         head_dim: 256u32, max_seq_len: 1u32, rms_norm_eps: 1e-6f32, rope_theta: 10000000.0f32,
         tie_word_embeddings: 0u8,
     }
-    let q4_cfg = Qwen4Config {
-        layer_is_full_mask: 8u64, hc_count: 4u32, hc_lowrank: 256u32,
-        linear_conv_kernel_dim: 4u32, linear_num_key_heads: 16u32, linear_num_value_heads: 32u32,
-        linear_key_head_dim: 128u32, linear_value_head_dim: 128u32,
-        num_experts: 8u32, num_experts_per_tok: 2u32,
-        moe_intermediate_size: 512u32, shared_expert_intermediate_size: 512u32,
-        rotary_dim: 64u32, indexer_n_heads: 4u32, indexer_kv_heads: 1u32,
-        indexer_head_dim: 128u32, indexer_budget: 2048u32, indexer_compress_ratio: 4u32,
-        ple_layer_idx: -1i32, ple_embed_dim: 2048u32, ple_conv_kernel_size: 4u32,
-        ngram_size: 3u32, heads_per_ngram: 8u32, ple_eos_token_id: 1u32, output_gate_sigmoid: 1u8,
-    }
+    let q4_cfg = test_qwen4_config()
     let q4_int4 = ModelMeta {
         qwen4: .Some(q4_cfg),
         kv_cache_dtype: .Int4,
@@ -1235,7 +1182,6 @@ test "parse_concurrent_value, parse_optional_token_count, and inspect_model_meta
         defer std.r#test.TempDir.close_quiet(move dir)
         let cfg_path = dir.join("config.json")?
 
-        // Qwen4 with max_position_embeddings = 1048576.
         std.sys.write_text(cfg_path, r#"{
             "model_type": "qwen4_moe",
             "text_config": {
@@ -1458,7 +1404,6 @@ test "DFlash2 config parsing validates real incoai/Qwen4-35B-A3B-DFlash2 schema 
         assert df.final_logit_softcapping == 0.0f32
         assert df.target_layer_ids == [19u32, 23u32, 27u32, 31u32, 35u32, 0u32, 0u32, 0u32]
 
-        // Non-Qwen4 target rejected.
         let non_q4 = ModelMeta {
             config: target.config,
             eos_token_ids: [248044u32],
@@ -1516,6 +1461,10 @@ test "DFlash2 config parsing validates real incoai/Qwen4-35B-A3B-DFlash2 schema 
         assert (try load_dflash2_config_json(bad_path, target)).is_err()
         std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""conv_kernel_size": 2"#, r#""conv_kernel_size": 4"#))?
         assert (try load_dflash2_config_json(bad_path, target)).is_err()
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""num_attention_heads": 16"#, r#""num_attention_heads": 16777216"#))?
+        assert (try load_dflash2_config_json(bad_path, target)) is .Err(.InvalidConfig { .. })
+        std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#""intermediate_size": 6144"#, r#""intermediate_size": 1073741824"#))?
+        assert (try load_dflash2_config_json(bad_path, target)) is .Err(.InvalidConfig { .. })
 
         // Missing rope_parameters falls back to top-level rope_theta.
         std.sys.write_text(bad_path, REAL_DFLASH2_CONFIG_JSON.replace(r#"  "rope_parameters": {
@@ -1600,9 +1549,7 @@ priv layer DFlash2CoreRunner(st: std.sync.Shared<std.sync.Mutex<DFlash2CoreState
 
 test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips target mtp.* weights, and keeps EAGLE3 fallback" {
     // Default ModelRunner DFlash2 methods fail fast on backends without DFlash2 support.
-    let fake_st = std.sync.Shared.new_mutex(FakeState { slot0: [], slot1: [], next_slot: 0u32 })
-    defer std.sync.Shared.release_mutex(move fake_st)
-    provide { FakeRunner(fake_st) } {
+    provide { FakeRunner } {
         assert (try ModelRunner.configure_dflash2(42u64, DFlash2Config {}, MtpConfig {})).is_err()
         let empty_shape: Vec<i64> = [1i64]
         let empty_data: Vec<u8> = [0u8, 0u8]
@@ -1648,7 +1595,6 @@ test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips 
         write_shard(target_dir.join("t2.safetensors")?, "model.visual.patch.weight")?
         write_shard(target_dir.join("t3.safetensors")?, "mtp.layers.0.self_attn.q_proj.weight")?
 
-        // DFlash2 draft directory with real config.json + draft safetensors weight.
         std.sys.write_text(draft_dir.join("config.json")?, REAL_DFLASH2_CONFIG_JSON)?
         write_shard(draft_dir.join("model.safetensors")?, "layers.0.self_attn.q_proj.weight")?
 
@@ -1759,5 +1705,141 @@ test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips 
             assert s.target_weights.contains("draft.fc.weight")
             assert s.target_weights.contains("model.layers.0.weight")
         })
+    }
+}
+
+test "model config rejects out-of-range EOS/BOS IDs and PLE n-gram multiplication overflow" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg_path = dir.join("config.json")?
+        let gen_path = dir.join("generation_config.json")?
+
+        // Valid boundary: vocab_size - 1 accepted.
+        let base_q3 = r#"{
+            "model_type": "qwen3",
+            "vocab_size": 1000,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "eos_token_id": 999,
+            "bos_token_id": 0
+        }"#
+        std.sys.write_text(cfg_path, base_q3)?
+        let meta = load_config_json(cfg_path, 64u32)?
+        assert meta.eos_token_ids == [999u32] && meta.bos_token_id == 0u32
+
+        // B9: u32-wrapping (4294967297 -> 1) and exact vocab_size boundary must fail with InvalidConfig.
+        for bad_eos in ["1000", "4294967297", "-1"] {
+            std.sys.write_text(cfg_path, base_q3.replace(r#""eos_token_id": 999"#, "\"eos_token_id\": $bad_eos"))?
+            assert (try load_config_json(cfg_path, 64u32)) is .Err(.InvalidConfig { .. })
+        }
+        for bad_bos in ["1000", "4294967297", "-1"] {
+            std.sys.write_text(cfg_path, base_q3.replace(r#""bos_token_id": 0"#, "\"bos_token_id\": $bad_bos"))?
+            assert (try load_config_json(cfg_path, 64u32)) is .Err(.InvalidConfig { .. })
+        }
+
+        // B9 in generation_config.json: reject out-of-range scalar/array/wrong-type without partial mutation.
+        for bad_gen in [
+            r#"{"eos_token_id": 4294967297}"#,
+            r#"{"eos_token_id": 1000}"#,
+            r#"{"eos_token_id": [42, 4294967297]}"#,
+            r#"{"eos_token_id": [42, 1000]}"#,
+            r#"{"eos_token_id": "999"}"#,
+        ] {
+            std.sys.write_text(gen_path, bad_gen)?
+            assert (try merge_generation_config(gen_path, mut meta)) is .Err(.InvalidConfig { .. })
+            assert meta.eos_token_ids == [999u32]
+        }
+        std.sys.write_text(gen_path, r#"{"eos_token_id": null}"#)?
+        merge_generation_config(gen_path, mut meta)?
+        assert meta.eos_token_ids == [999u32]
+        std.sys.write_text(gen_path, r#"{"eos_token_id": [999, 42, 42]}"#)?
+        merge_generation_config(gen_path, mut meta)?
+        assert meta.eos_token_ids == [999u32, 42u32]
+
+        // B10: (ngram_size - 1) * heads_per_ngram = 65536 * 65536 = 2^32 must fail with InvalidConfig, not abort.
+        std.sys.write_text(cfg_path, r#"{
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "vocab_size": 1000,
+                "hidden_size": 256,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "head_dim": 128,
+                "layer_types": ["full_attention"],
+                "num_experts": 2,
+                "num_experts_per_tok": 1,
+                "moe_intermediate_size": 128,
+                "ple_embed_dim": 256,
+                "ngram_size": 65537,
+                "heads_per_ngram": 65536,
+                "eos_token_id": 999,
+                "bos_token_id": 1
+            }
+        }"#)?
+        assert (try load_config_json(cfg_path, 64u32)) is .Err(.InvalidConfig { .. })
+
+        // PLE conv history overflow: (4 - 1) * 1431655766 = 2^32 + 2 must fail with InvalidConfig.
+        std.sys.write_text(cfg_path, r#"{
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "vocab_size": 1000,
+                "hidden_size": 256,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "head_dim": 128,
+                "layer_types": ["full_attention"],
+                "num_experts": 2,
+                "num_experts_per_tok": 1,
+                "moe_intermediate_size": 128,
+                "ple_embed_dim": 1431655765,
+                "ple_conv_kernel_size": 4,
+                "ngram_size": 1431655766,
+                "heads_per_ngram": 1,
+                "eos_token_id": 999,
+                "bos_token_id": 1
+            }
+        }"#)?
+        assert (try load_config_json(cfg_path, 64u32)) is .Err(.InvalidConfig { .. })
+    }
+}
+
+test "LoadedModel.from_meta reuses inspected metadata without re-reading config.json" {
+    provide { std.sys.Host, FakeRunner } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg_path = dir.join("config.json")?
+        std.sys.write_text(cfg_path, r#"{
+            "model_type": "qwen3",
+            "vocab_size": 1000,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "eos_token_id": 999,
+            "bos_token_id": 1
+        }"#)?
+        write_shard(dir.join("model.safetensors")?, "a")?
+        let probe = inspect_model_meta(dir.path())?
+        std.sys.Fs.remove(cfg_path)?
+
+        match try LoadedModel.from_meta(probe.clone(), dir.path(), 128u32, 8u32, 16u32, "", .Fp16, 0u32, true) {
+            .Ok(m) => { LoadedModel.close(move m); assert false }
+            .Err(.InvalidConfig { msg }) => assert msg.contains("vision metadata")
+            .Err(_) => assert false
+        }
+
+        let model = LoadedModel.from_meta(move probe, dir.path(), 128u32, 8u32, 16u32)?
+        defer LoadedModel.close(move model)
+        assert model.meta.config.max_seq_len == 128u32
+        assert model.meta.eos_token_ids == [999u32]
     }
 }

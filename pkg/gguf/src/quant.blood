@@ -78,7 +78,7 @@ pub fn tensor_num_elements(dims: [u64]) -> u64 fails { QuantError } {
 
 /// Computes exact storage byte length for `(dtype, dims)` with strict block-alignment and overflow checks.
 pub fn tensor_byte_size(dtype: QuantType, dims: [u64]) -> u64 fails { QuantError } {
-    let _ = tensor_num_elements(dims)?
+    let total = tensor_num_elements(dims)?
     let layout = dtype.layout()
     let ne0 = dims[0]
     if ne0 % layout.block_elems != 0u64 {
@@ -86,10 +86,7 @@ pub fn tensor_byte_size(dtype: QuantType, dims: [u64]) -> u64 fails { QuantError
             msg: "innermost dimension $ne0 is not divisible by block size ${layout.block_elems} for $dtype"
         }
     }
-    let blocks = ne0 / layout.block_elems
-    for i in 1u64..dims.len() {
-        blocks = quant_checked_mul(blocks, dims[i], "tensor block count overflow")?
-    }
+    let blocks = total / layout.block_elems
     quant_checked_mul(blocks, layout.block_bytes, "tensor byte size overflow")?
 }
 
