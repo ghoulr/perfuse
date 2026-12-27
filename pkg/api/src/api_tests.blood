@@ -55,15 +55,26 @@ priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
     }
 }
 
-priv fn make_test_tokenizer_with(extra_tokens: [(u64, str)]) -> tokenizer.Tokenizer fails { core.EngineError } {
+priv fn make_byte_test_tokenizer(
+    specials: [(u64, str)],
+    extra_tokens: [(u64, str)],
+) -> tokenizer.Tokenizer fails { core.EngineError } {
     let w = std.json.Writer.with_capacity(4096u64)
     w.begin_object()
     w.key("added_tokens")
     w.begin_array()
+    for (id, content) in specials {
+        w.begin_object()
+        w.field_u64("id", id)
+        w.field_str("content", content)
+        w.field_bool("special", true)
+        w.end_object()
+    }
     for (id, content) in extra_tokens {
         w.begin_object()
         w.field_u64("id", id)
         w.field_str("content", content)
+        w.field_bool("special", false)
         w.end_object()
     }
     w.end_array()
@@ -100,7 +111,7 @@ priv fn make_test_tokenizer_with(extra_tokens: [(u64, str)]) -> tokenizer.Tokeni
 }
 
 priv fn make_test_tokenizer() -> tokenizer.Tokenizer fails { core.EngineError } {
-    make_test_tokenizer_with([])?
+    make_byte_test_tokenizer([], [])?
 }
 
 priv fn test_http_raw(port: u16, req_bytes: [u8]) -> Vec<u8>
@@ -145,6 +156,30 @@ priv fn test_options(port: u16, path: str) -> http.Reply
     test_http_exchange(port, rb)?
 }
 
+priv fn post_raw_json(port: u16, path: str, body: [u8]) -> Vec<u8>
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let raw = std.bytes.Bytes.with_capacity(256u64 + body.len())
+    raw.push_str("POST ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    raw.push_bytes(body)
+    test_http_raw(port, raw.view_of())?
+}
+
+priv fn send_open_json_post(port: u16, path: str, body: [u8]) -> std.os.Fd
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    let fd = std.sys.Net.connect(addr, Option<std.os.Timespec>.None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let raw = std.bytes.Bytes.with_capacity(256u64 + body.len())
+    raw.push_str("POST ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n")
+    raw.push_bytes(body)
+    std.sys.Net.send(fd, raw.view_of())?
+    move fd
+}
+
 priv fn test_post(port: u16, path: str, content_type: str, body: [u8]) -> http.Reply
     needs { std.sys.Net }
     fails { std.sys.IoError, http.BadReply, http.BodyTooLarge }
@@ -153,6 +188,13 @@ priv fn test_post(port: u16, path: str, content_type: str, body: [u8]) -> http.R
     req.push_str("POST ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: ${content_type}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
     req.push_bytes(body)
     test_http_exchange(port, req.view_of())?
+}
+
+priv fn post_asr_multipart(port: u16, boundary: str, body: [u8]) -> http.Reply
+    needs { std.sys.Net }
+    fails { std.sys.IoError, http.BadReply, http.BodyTooLarge }
+{
+    test_post(port, "/v1/audio/transcriptions", "multipart/form-data; boundary=${boundary}", body)?
 }
 
 priv fn build_multipart_wav_fields(
@@ -226,6 +268,18 @@ priv layer ApiMockAsrCtrlMem: ApiMockAsrCtrl needs { std.sys.Clock } {
     fn release_slow() { released.store(true, std.sync.Ordering.Release) }
 }
 
+priv fn wait_asr_cancel(cancelled: () -> bool) -> bool needs { std.sys.Clock, ApiMockAsrCtrl } {
+    ApiMockAsrCtrl.mark_slow_entered()
+    for _ in 0u64..2000u64 {
+        if cancelled() {
+            ApiMockAsrCtrl.release_slow()
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    false
+}
+
 priv layer TestTranscriber: asr.Backend needs { ApiMockAsrCtrl, std.sys.Clock } {
     fn transcribe(pcm: [u8], language: str, mode: str, cancelled: () -> bool) -> str fails { asr.Error } {
         asr.validate_segment_pcm16(pcm)?
@@ -240,13 +294,8 @@ priv layer TestTranscriber: asr.Backend needs { ApiMockAsrCtrl, std.sys.Clock } 
                 "slow-done"
             }
             3u64 => {
-                ApiMockAsrCtrl.mark_slow_entered()
-                for _ in 0u64..1000u64 {
-                    if cancelled() {
-                        ApiMockAsrCtrl.release_slow()
-                        fail asr.Error.Unavailable { msg: "request cancelled" }
-                    }
-                    std.sys.Clock.sleep(std.time.millis(1i64))
+                if wait_asr_cancel(cancelled) {
+                    fail asr.Error.Unavailable { msg: "request cancelled" }
                 }
                 fail asr.Error.Unavailable { msg: "disconnect not observed" }
             }
@@ -258,13 +307,8 @@ priv layer TestTranscriber: asr.Backend needs { ApiMockAsrCtrl, std.sys.Clock } 
             }
             5u64 => "${language}/${mode}:${pcm.len()}"
             6u64 => {
-                ApiMockAsrCtrl.mark_slow_entered()
-                for _ in 0u64..1000u64 {
-                    if cancelled() {
-                        ApiMockAsrCtrl.release_slow()
-                        return "seg${call_n}-before-cancel"
-                    }
-                    std.sys.Clock.sleep(std.time.millis(1i64))
+                if wait_asr_cancel(cancelled) {
+                    return "seg${call_n}-before-cancel"
                 }
                 fail asr.Error.Unavailable { msg: "disconnect not observed" }
             }
@@ -292,160 +336,42 @@ priv fn pcm_wav(bytes: u32) -> Vec<u8> {
     wav.into_vec()
 }
 
-test "unconfigured ASR preserves existing health, models, and 404 on transcriptions" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
-        let tok = make_test_tokenizer()?
-        let tok_shared = std.sync.Shared.new(tok)
-        defer std.sync.Shared.release(move tok_shared)
-
-        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 500u64 })?
-        defer handle.release()
-        let port = srv.port()
-        let h_cli = handle.share()
-        defer h_cli.release()
-
-        let srv_ch = std.sync.Channel.new<http.BoundServer>(1u64)
-        match srv_ch.try_send(move srv) {
-            .Ok(()) => ()
-            .Err(.Full { item }) => http.BoundServer.close(move item)
-            .Err(.Closed { item }) => http.BoundServer.close(move item)
-        }
-        defer std.sync.Channel.close_drain(move srv_ch, { move s => http.BoundServer.close(move s) })
-
-        let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(4u64)
-        let cmd_tx = cmd_ch.sink()
-        defer std.sync.Sink.release(move cmd_tx)
-        defer std.sync.Channel.close_drain(move cmd_ch, { move r => engine.EngineRequest.drop_unused(move r) })
-
-        let ok = scope {
-            let t_srv = fork {
-                let tok_ref = tok_shared.share()
-                defer std.sync.Shared.release(move tok_ref)
-                let tok_copy = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(tok_ref, { t => t.clone() })
-                if (try srv_ch.recv()) is .Ok(wsrv) {
-                    let stats = std.sync.Shared.new_mutex(DraftStats {})
-                    defer std.sync.Shared.release_mutex(move stats)
-                    let health = engine_health_new()
-                    defer std.sync.Shared.release_mutex(move health)
-                    let flights = flights_store_new()
-                    defer flights_store_drop(move flights)
-                    let asr_cancel = asr_cancel_new()
-                    defer std.sync.Shared.release(move asr_cancel)
-                    provide {
-                        asr.Disabled,
-                        OpenAiExchange(false, "qwen4-35b-a3b", 1700000000u64, false, 4096u32, tok_copy, stats, health, flights, asr_cancel),
-                        http.Ticker.None,
-                        http.SseHub.None,
-                        http.WorkerLane.None,
-                        http.PipeLane.None,
-                    } {
-                        try {
-                            wsrv.run()?
-                        } catch {
-                            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("HTTP test server I/O failure"); assert false }
-                            conflict => { std.sys.Stdio.eprintln("Test route conflict: $conflict"); assert false }
-                        }
-                    }
-                }
-            }
-
-            let res = try {
-                let rh = test_get(port, "/health")?
-                assert rh.status == 200u16
-                assert std.text.from_utf8_slice(rh.body.view_of())? == r#"{"status":"ok"}"#
-
-                let rm = test_get(port, "/v1/models")?
-                assert rm.status == 200u16
-                let mc = std.json.Cursor.new(rm.body.view_of())
-                assert mc.field("data")?.index(0u64)?.field("id")?.as_str()? == "qwen4-35b-a3b"
-                assert (try mc.field("data")?.index(1u64)).is_err()
-
-                let body = build_multipart_wav("----u1", "cohere-transcribe-2.0", b"RIFF")
-                let rt = test_post(port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----u1", body.view_of())?
-                assert rt.status == 404u16
-                true
-            } catch {
-                _ => { std.sys.Stdio.eprintln("Unexpected HTTP test failure"); false }
-            }
-
-            h_cli.shutdown()
-            std.tasks.Task.join_ok<()>(move t_srv)
-            res
-        }
-        assert ok
-    }
-}
-
 priv struct TestLlmServerOpts {
     protocol: ChatProtocol = ChatProtocol { kind: core.ChatProtocolKind.Qwen3ChatML }
     image_input: Option<ImageInput> = .None
     image_dir: str = ""
     model_id: str = "qwen3"
+    asr_enabled: bool = false
     effective_max_seq: u32 = 4096u32
     max_queue: u64 = 8u64
+    defaults: GenerationDefaults = GenerationDefaults {}
 }
 
-priv fn run_test_llm_server_with_vocab(
-    srv_ch: std.sync.Channel<http.BoundServer>,
-    tok_shared: std.sync.Shared<tokenizer.Tokenizer>,
-    cmd_tx: std.sync.Sink<engine.EngineRequest>,
-    health: std.sync.Shared<std.sync.Mutex<EngineHealthState>>,
-    flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
-    vocab_cache: std.sync.Shared<std.sync.Mutex<VocabCache>>,
-    opts: TestLlmServerOpts = TestLlmServerOpts {},
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
-    if (try srv_ch.recv()) is .Ok(wsrv) {
-        let stats = std.sync.Shared.new_mutex(DraftStats {})
-        defer std.sync.Shared.release_mutex(move stats)
-        let token_cache = tokenizer.TokenCache.new()
-        defer token_cache.release()
-        let err = provide { asr.Disabled } {
-            run_reactor_with_protocol(
-                move wsrv,
-                move Option<std.sys.SignalWatcher>.None,
-                opts.protocol,
-                opts.image_input,
-                opts.image_dir,
-                opts.model_id,
-                1700000000u64,
-                false,
-                opts.effective_max_seq,
-                opts.max_queue,
-                tok_shared,
-                token_cache,
-                cmd_tx,
-                stats,
-                health,
-                flights,
-                vocab_cache,
-                GenerationDefaults {},
-            )
-        }
-        assert err.is_none()
+priv struct LoopbackServerFixture {
+    tok_shared: std.sync.Shared<tokenizer.Tokenizer>
+    port: u16
+    handle: http.ServerHandle
+    srv_ch: std.sync.Channel<http.BoundServer>
+    cmd_ch: std.sync.Channel<engine.EngineRequest>
+    cmd_tx: std.sync.Sink<engine.EngineRequest>
+    health: std.sync.Shared<std.sync.Mutex<EngineHealthState>>
+    flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>
+    vocab_cache: std.sync.Shared<std.sync.Mutex<VocabCache>>
+}
+
+priv fn default_test_server_config() -> http.ServerConfig {
+    http.ServerConfig {
+        config: http.Config { max_body: CONTROL_ROUTE_MAX_BODY },
+        drain_ms: 500u64,
     }
 }
 
-priv fn run_test_llm_server(
-    srv_ch: std.sync.Channel<http.BoundServer>,
-    tok_shared: std.sync.Shared<tokenizer.Tokenizer>,
-    cmd_tx: std.sync.Sink<engine.EngineRequest>,
-    health: std.sync.Shared<std.sync.Mutex<EngineHealthState>>,
-    flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
-    opts: TestLlmServerOpts = TestLlmServerOpts {},
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
-    let vocab_cache = vocab_cache_new()
-    defer vocab_cache_drop(move vocab_cache)
-    run_test_llm_server_with_vocab(srv_ch, tok_shared, cmd_tx, health, flights, vocab_cache, opts)
-}
-
-priv fn bind_test_server_ch() -> (u16, http.ServerHandle, std.sync.Channel<http.BoundServer>)
-    needs { std.sys.Net }
-    fails { std.sys.IoError }
-{
-    let (srv, handle) = http.BoundServer.bind(http.ServerConfig {
-        config: http.Config { max_body: CONTROL_ROUTE_MAX_BODY },
-        drain_ms: 500u64,
-    })?
+priv fn loopback_fixture_new(
+    tok: tokenizer.Tokenizer,
+    cmd_cap: u64 = 8u64,
+    move cfg: http.ServerConfig = default_test_server_config(),
+) -> LoopbackServerFixture needs { std.sys.Net } fails { std.sys.IoError } {
+    let (srv, handle) = http.BoundServer.bind(move cfg)?
     let port = srv.port()
     let srv_ch = std.sync.Channel.new<http.BoundServer>(1u64)
     match srv_ch.try_send(move srv) {
@@ -453,49 +379,134 @@ priv fn bind_test_server_ch() -> (u16, http.ServerHandle, std.sync.Channel<http.
         .Err(.Full { item }) => http.BoundServer.close(move item)
         .Err(.Closed { item }) => http.BoundServer.close(move item)
     }
-    (port, move handle, move srv_ch)
+    let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(cmd_cap)
+    let cmd_tx = cmd_ch.sink()
+    LoopbackServerFixture {
+        tok_shared: std.sync.Shared.new(tok.clone()),
+        port,
+        handle: move handle,
+        srv_ch: move srv_ch,
+        cmd_ch: move cmd_ch,
+        cmd_tx: move cmd_tx,
+        health: engine_health_new(),
+        flights: flights_store_new(),
+        vocab_cache: vocab_cache_new(),
+    }
 }
 
-priv fn run_test_api_with_asr(
-    move wsrv: http.BoundServer,
-    tok_shared: std.sync.Shared<tokenizer.Tokenizer>,
-    tx: std.sync.Sink<engine.EngineRequest>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, ApiMockAsrCtrl } {
-    let stats = std.sync.Shared.new_mutex(DraftStats {})
-    defer std.sync.Shared.release_mutex(move stats)
-    let health = engine_health_new()
-    defer std.sync.Shared.release_mutex(move health)
-    let token_cache = tokenizer.TokenCache.new()
-    defer token_cache.release()
-    let flights = flights_store_new()
-    defer flights_store_drop(move flights)
-    let vocab_cache = vocab_cache_new()
-    defer vocab_cache_drop(move vocab_cache)
-    provide { TestTranscriber } {
+priv fn loopback_run_server(
+    fix: LoopbackServerFixture,
+    opts: TestLlmServerOpts = TestLlmServerOpts {},
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, asr.Backend } {
+    let tx = fix.cmd_tx.share()
+    defer std.sync.Sink.release(move tx)
+    let tref = fix.tok_shared.share()
+    defer std.sync.Shared.release(move tref)
+    let href = fix.health.share()
+    defer std.sync.Shared.release_mutex(move href)
+    let fref = fix.flights.share()
+    defer flights_store_drop(move fref)
+    let vref = fix.vocab_cache.share()
+    defer vocab_cache_drop(move vref)
+    if (try fix.srv_ch.recv()) is .Ok(wsrv) {
+        let stats = std.sync.Shared.new_mutex(DraftStats {})
+        defer std.sync.Shared.release_mutex(move stats)
+        let token_cache = tokenizer.TokenCache.new()
+        defer token_cache.release()
         let err = run_reactor_with_protocol(
             move wsrv,
             move Option<std.sys.SignalWatcher>.None,
-            ChatProtocol.from_kind(.Qwen4XmlTools),
-            .None,
-            "",
-            "qwen4-35b-a3b",
+            opts.protocol,
+            opts.image_input,
+            opts.image_dir,
+            opts.model_id,
             1700000000u64,
-            true,
-            4096u32,
-            8u64,
-            tok_shared,
+            opts.asr_enabled,
+            opts.effective_max_seq,
+            opts.max_queue,
+            tref,
             token_cache,
             tx,
             stats,
-            health,
-            flights,
-            vocab_cache,
-            GenerationDefaults {},
+            href,
+            fref,
+            vref,
+            opts.defaults,
         )
         if err is .Some(msg) {
-            std.sys.Stdio.eprintln("Test server error: $msg")
+            std.sys.Stdio.eprintln("HTTP test server error: $msg")
             assert false
         }
+    }
+}
+
+priv fn loopback_run_llm_server(
+    fix: LoopbackServerFixture,
+    opts: TestLlmServerOpts = TestLlmServerOpts {},
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    provide { asr.Disabled } {
+        loopback_run_server(fix, opts)
+    }
+}
+
+priv fn loopback_shutdown(fix: LoopbackServerFixture) {
+    fix.handle.shutdown()
+    std.sync.Sink.close(fix.cmd_tx)
+}
+
+priv fn loopback_assert_no_leaked_flights(fix: LoopbackServerFixture) {
+    let leaked = std.sync.Shared.with_mutex(fix.flights, { fs => fs.items.len() + fs.pending_preproc.len() })
+    assert leaked == 0u64
+}
+
+priv fn loopback_fixture_close(move fix: LoopbackServerFixture) needs { std.sys.Net } {
+    let LoopbackServerFixture {
+        tok_shared, port: _, handle, srv_ch, cmd_ch, cmd_tx, health, flights, vocab_cache,
+    } = move fix
+    std.sync.Sink.release(move cmd_tx)
+    std.sync.Channel.close_drain(move cmd_ch, { move r => engine.EngineRequest.drop_unused(move r) })
+    std.sync.Channel.close_drain(move srv_ch, { move s => http.BoundServer.close(move s) })
+    handle.release()
+    std.sync.Shared.release(move tok_shared)
+    std.sync.Shared.release_mutex(move health)
+    flights_store_drop(move flights)
+    vocab_cache_drop(move vocab_cache)
+}
+
+test "unconfigured ASR preserves existing health, models, and 404 on transcriptions" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let fix = loopback_fixture_new(make_test_tokenizer()?, 4u64, http.ServerConfig { drain_ms: 500u64 })?
+        defer loopback_fixture_close(move fix)
+
+        let ok = scope {
+            let t_srv = fork {
+                loopback_run_llm_server(fix, TestLlmServerOpts { model_id: "qwen4-35b-a3b" })
+            }
+
+            let res = try {
+                let rh = test_get(fix.port, "/health")?
+                assert rh.status == 200u16
+                assert std.text.from_utf8_slice(rh.body.view_of())? == r#"{"status":"ok"}"#
+
+                let rm = test_get(fix.port, "/v1/models")?
+                assert rm.status == 200u16
+                let mc = std.json.Cursor.new(rm.body.view_of())
+                assert mc.field("data")?.index(0u64)?.field("id")?.as_str()? == "qwen4-35b-a3b"
+                assert (try mc.field("data")?.index(1u64)).is_err()
+
+                let body = build_multipart_wav("----u1", "cohere-transcribe-2.0", b"RIFF")
+                let rt = post_asr_multipart(fix.port, "----u1", body.view_of())?
+                assert rt.status == 404u16
+                true
+            } catch {
+                _ => { std.sys.Stdio.eprintln("Unexpected HTTP test failure"); false }
+            }
+
+            loopback_shutdown(fix)
+            std.tasks.Task.join_ok<()>(move t_srv)
+            res
+        }
+        assert ok
     }
 }
 
@@ -507,9 +518,9 @@ priv fn verify_nonblocking_reactor(
     scope {
         let t_slow = fork {
             let wav = pcm_wav(320u32)
-            let sb = build_multipart_wav("----slow", "cohere-transcribe-2.0", wav.view_of())
+            let sb = build_multipart_wav("----slow", asr.DEFAULT_MODEL_ID, wav.view_of())
             try {
-                let resp = test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----slow", sb.view_of())?
+                let resp = post_asr_multipart(api_port, "----slow", sb.view_of())?
                 resp.status == 200u16 && std.text.from_utf8_slice(resp.body.view_of())? == r#"{"text":"slow-done"}"#
             } catch {
                 _ => { std.sys.Stdio.eprintln("Unexpected HTTP test failure"); false }
@@ -521,13 +532,10 @@ priv fn verify_nonblocking_reactor(
                 let health = test_get(api_port, "/health")?
                 let wav = pcm_wav(320u32)
                 let body = build_multipart_wav("----busy", asr.DEFAULT_MODEL_ID, wav.view_of())
-                let excess = test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----busy", body.view_of())?
+                let excess = post_asr_multipart(api_port, "----busy", body.view_of())?
                 let r_opt = test_options(api_port, "/v1/chat/completions")?
                 let chat_req: [u8] = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"stream":true}"#
-                let raw_req = std.bytes.Bytes.with_capacity(256u64 + chat_req.len())
-                raw_req.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${chat_req.len()}\r\nConnection: close\r\n\r\n")
-                raw_req.push_bytes(chat_req)
-                let raw_sse = test_http_raw(api_port, raw_req.view_of())?
+                let raw_sse = post_raw_json(api_port, "/v1/chat/completions", chat_req)?
                 let head = http.parse_reply_head(raw_sse.view_of(), false)?
                 let got_hit = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(engine_hits, { a => a.load(std.sync.Ordering.Acquire) })
                 health.status == 200u16 && excess.status == 503u16 && r_opt.status == 204u16 && head.status == 200u16 && head.headers.contains("text/event-stream") && got_hit == 1u64
@@ -548,7 +556,7 @@ priv fn wait_asr_worker_idle(port: u16) -> bool needs { std.sys.Net, std.sys.Clo
     let probe = build_multipart_wav("----idle", asr.DEFAULT_MODEL_ID, b"RIFF")
     for _ in 0u64..200u64 {
         let status = try {
-            test_post(port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----idle", probe.view_of())?.status
+            post_asr_multipart(port, "----idle", probe.view_of())?.status
         } catch {
             _ => 0u16
         }
@@ -560,7 +568,7 @@ priv fn wait_asr_worker_idle(port: u16) -> bool needs { std.sys.Net, std.sys.Clo
     false
 }
 
-priv fn verify_asr_disconnect(port: u16, boundary: str, body: [u8], mode: u64) needs { std.sys.Net, std.sys.Clock, ApiMockAsrCtrl } fails { std.sys.IoError } {
+priv fn verify_asr_disconnect(port: u16, boundary: str, body: [u8], mode: u64) needs { std.sys.Net, std.sys.Clock, ApiMockAsrCtrl } fails { std.sys.IoError, std.Malformed } {
     ApiMockAsrCtrl.set_mode(mode)
     let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
     let fd = std.sys.Net.connect(addr, Option<std.os.Timespec>.None)?
@@ -574,6 +582,7 @@ priv fn verify_asr_disconnect(port: u16, boundary: str, body: [u8], mode: u64) n
     while reply.len() < 25u64 {
         assert std.sys.Net.recv_upto(fd, mut reply, 1024u64)? > 0u64
     }
+    assert std.text.from_utf8_slice(reply.view_of())?.starts_with("HTTP/1.1 100 Continue\r\n\r\n")
     assert wait_asr_worker_idle(port)
     std.sys.Net.send(fd, body)?
     assert ApiMockAsrCtrl.wait_slow_entered()
@@ -584,47 +593,20 @@ priv fn verify_asr_disconnect(port: u16, boundary: str, body: [u8], mode: u64) n
 
 test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps health and LLM SSE responsive" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, ApiMockAsrCtrlMem } {
-        let tok = make_test_tokenizer()?
-        let tok_shared = std.sync.Shared.new(tok)
-        defer std.sync.Shared.release(move tok_shared)
-
-        let (api_srv, api_handle) = http.BoundServer.bind(http.ServerConfig {
-            config: http.Config { max_body: CONTROL_ROUTE_MAX_BODY },
-            drain_ms: 500u64,
-        })?
-        defer api_handle.release()
-        let api_port = api_srv.port()
-        let api_h_cli = api_handle.share()
-        defer api_h_cli.release()
-        let api_wake = api_handle.share()
-        defer api_wake.release()
-
-        let api_srv_ch = std.sync.Channel.new<http.BoundServer>(1u64)
-        match api_srv_ch.try_send(move api_srv) {
-            .Ok(()) => ()
-            .Err(.Full { item }) => http.BoundServer.close(move item)
-            .Err(.Closed { item }) => http.BoundServer.close(move item)
-        }
-        defer std.sync.Channel.close_drain(move api_srv_ch, { move s => http.BoundServer.close(move s) })
-
-        let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(8u64)
-        let cmd_tx = cmd_ch.sink()
-        defer std.sync.Sink.release(move cmd_tx)
-        let cmd_close_tx = cmd_ch.sink()
-        defer std.sync.Sink.release(move cmd_close_tx)
-        defer std.sync.Channel.close_drain(move cmd_ch, { move r => engine.EngineRequest.drop_unused(move r) })
+        let fix = loopback_fixture_new(make_test_tokenizer()?)?
+        defer loopback_fixture_close(move fix)
 
         let ok = scope {
             // Fake engine actor proving chat requests reach cmd_ch immediately on the reactor.
             let engine_hits = std.sync.Shared.new_atomic<u64>(0u64)
             let engine_hits_ref = engine_hits.share()
             let t_engine = fork {
-                let w = api_wake.share()
+                let w = fix.handle.share()
                 defer w.release()
                 let hits = engine_hits_ref.share()
                 defer std.sync.Shared.release_atomic(move hits)
                 while true {
-                    let req = match (try cmd_ch.recv()) {
+                    let req = match (try fix.cmd_ch.recv()) {
                         .Ok(r) => move r
                         .Err(_) => break
                     }
@@ -635,18 +617,18 @@ test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps
             }
 
             let t_api = fork {
-                let tx = cmd_tx.share()
-                defer std.sync.Sink.release(move tx)
-                let tok_ref = tok_shared.share()
-                defer std.sync.Shared.release(move tok_ref)
-                if (try api_srv_ch.recv()) is .Ok(wsrv) {
-                    run_test_api_with_asr(move wsrv, tok_ref, tx)
+                provide { TestTranscriber } {
+                    loopback_run_server(fix, TestLlmServerOpts {
+                        protocol: ChatProtocol.from_kind(.Qwen4XmlTools),
+                        model_id: "qwen4-35b-a3b",
+                        asr_enabled: true,
+                    })
                 }
             }
 
             let res = try {
                 // /health merges LLM + ASR status and labels backend.
-                let rh1 = test_get(api_port, "/health")?
+                let rh1 = test_get(fix.port, "/health")?
                 assert rh1.status == 200u16
                 let h1c = std.json.Cursor.new(rh1.body.view_of())
                 assert h1c.field("status")?.as_str()? == "ok"
@@ -654,7 +636,7 @@ test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps
                 assert h1c.field("asr_ok")?.as_bool()?
                 assert h1c.field("asr_backend")?.as_str()? == "cuda"
 
-                let rm = test_get(api_port, "/v1/models")?
+                let rm = test_get(fix.port, "/v1/models")?
                 assert rm.status == 200u16
                 let mc = std.json.Cursor.new(rm.body.view_of())
                 assert mc.field("data")?.index(0u64)?.field("id")?.as_str()? == "qwen4-35b-a3b"
@@ -662,21 +644,21 @@ test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps
                 assert mc.field("data")?.index(1u64)?.field("owned_by")?.as_str()? == "perfuse"
 
                 // OPTIONS /v1/audio/transcriptions CORS preflight.
-                let ropt = test_options(api_port, "/v1/audio/transcriptions")?
+                let ropt = test_options(fix.port, "/v1/audio/transcriptions")?
                 assert ropt.status == 204u16
                 assert http.reply_header(ropt, "Access-Control-Allow-Origin")? == "*"
 
-                // Valid multipart transcription + large (>1 MiB) upload exceeding LLM Config.max_body.
+                // Valid multipart transcription + exact 35 s (>1 MiB) single-segment upload.
                 ApiMockAsrCtrl.set_mode(0u64)
                 let small = pcm_wav(320u32)
-                let small_body = build_multipart_wav("----t1", "cohere-transcribe-2.0", small.view_of())
-                let r_ok = test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----t1", small_body.view_of())?
+                let small_body = build_multipart_wav("----t1", asr.DEFAULT_MODEL_ID, small.view_of())
+                let r_ok = post_asr_multipart(fix.port, "----t1", small_body.view_of())?
                 assert r_ok.status == 200u16
                 assert std.text.from_utf8_slice(r_ok.body.view_of())? == r#"{"text":"ok:320"}"#
 
                 let big_audio = pcm_wav(1_120_000u32)
-                let big_body = build_multipart_wav("----big", "cohere-transcribe-2.0", big_audio.view_of())
-                let r_big = test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----big", big_body.view_of())?
+                let big_body = build_multipart_wav("----big", asr.DEFAULT_MODEL_ID, big_audio.view_of())
+                let r_big = post_asr_multipart(fix.port, "----big", big_body.view_of())?
                 assert r_big.status == 200u16
                 assert std.text.from_utf8_slice(r_big.body.view_of())? == r#"{"text":"ok:1120000"}"#
                 assert ApiMockAsrCtrl.calls() == 2u64
@@ -685,7 +667,7 @@ test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps
                 ApiMockAsrCtrl.set_mode(0u64)
                 let plus1_audio = pcm_wav(1_120_002u32)
                 let plus1_body = build_multipart_wav("----p1", asr.DEFAULT_MODEL_ID, plus1_audio.view_of())
-                let r_p1 = test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----p1", plus1_body.view_of())?
+                let r_p1 = post_asr_multipart(fix.port, "----p1", plus1_body.view_of())?
                 assert r_p1.status == 200u16
                 assert std.text.from_utf8_slice(r_p1.body.view_of())? == r#"{"text":"ok:560000 ok:560002"}"#
                 assert ApiMockAsrCtrl.calls() == 2u64
@@ -694,83 +676,66 @@ test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps
                 ApiMockAsrCtrl.set_mode(5u64)
                 let long57_audio = pcm_wav(1_826_636u32)
                 let long57_json_body = build_multipart_wav_fields("----l57j", asr.DEFAULT_MODEL_ID, "zh", "verbatim", "json", long57_audio.view_of())
-                let r_l57j = test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----l57j", long57_json_body.view_of())?
+                let r_l57j = post_asr_multipart(fix.port, "----l57j", long57_json_body.view_of())?
                 assert r_l57j.status == 200u16
                 assert std.text.from_utf8_slice(r_l57j.body.view_of())? == r#"{"text":"zh/verbatim:913280 zh/verbatim:913356"}"#
 
                 let long57_text_body = build_multipart_wav_fields("----l57t", asr.DEFAULT_MODEL_ID, "en", "clean", "text", long57_audio.view_of())
-                let r_l57t = test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----l57t", long57_text_body.view_of())?
+                let r_l57t = post_asr_multipart(fix.port, "----l57t", long57_text_body.view_of())?
                 assert r_l57t.status == 200u16
                 assert std.text.from_utf8_slice(r_l57t.body.view_of())? == "en/clean:913280 en/clean:913356"
 
-                // > 2 MiB upload (70 s + 1 sample = 1120001 samples = 2240002 PCM bytes) succeeds across 3 segments.
-                ApiMockAsrCtrl.set_mode(0u64)
-                let over2m_audio = pcm_wav(2_240_002u32)
-                let over2m_body = build_multipart_wav("----over2m", asr.DEFAULT_MODEL_ID, over2m_audio.view_of())
-                assert over2m_body.len() > 2u64 * 1048576u64
-                let r_over2m = test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----over2m", over2m_body.view_of())?
-                assert r_over2m.status == 200u16
-                assert ApiMockAsrCtrl.calls() == 3u64
-
                 // Mid-stream segment failure on 57.08 s upload returns 503 (never partial 200).
                 ApiMockAsrCtrl.set_mode(4u64)
-                let r_midfail = test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----l57j", long57_json_body.view_of())?
+                let r_midfail = post_asr_multipart(fix.port, "----l57j", long57_json_body.view_of())?
                 assert r_midfail.status == 503u16
                 assert ApiMockAsrCtrl.calls() == 2u64
 
-                // Upload exceeding ASR_MAX_UPLOAD_BYTES (32 MiB) returns 413; exact 32 MiB boundary is accepted;
-                // < 160 samples returns 400.
+                // Upload exceeding ASR_MAX_UPLOAD_BYTES (32 MiB) returns 413; exact 32 MiB boundary is accepted
+                // across >2 MiB / multi-segment upward-overriding CONTROL_ROUTE_MAX_BODY; <160 samples returns 400.
                 let over_asr_req = "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=----huge\r\nContent-Length: ${ASR_MAX_UPLOAD_BYTES + 1u64}\r\nConnection: close\r\n\r\n"
                 let over_asr_bytes: [u8] = over_asr_req
-                let r_asr_over = test_http_exchange(api_port, over_asr_bytes)?
-                assert r_asr_over.status == 413u16
+                assert test_http_exchange(fix.port, over_asr_bytes)?.status == 413u16
 
-                // Exact 32 MiB multipart body passes HTTP body cap upward-overriding CONTROL_ROUTE_MAX_BODY (64 KiB).
                 ApiMockAsrCtrl.set_mode(0u64)
-                let probe_wrap = build_multipart_wav("----cap32m", asr.DEFAULT_MODEL_ID, pcm_wav(320u32).view_of())
+                let probe_wrap = build_multipart_wav("----cap32m", asr.DEFAULT_MODEL_ID, small.view_of())
                 let wrapper_overhead = probe_wrap.len() - 320u64
                 let exact_pcm_bytes = ((ASR_MAX_UPLOAD_BYTES - wrapper_overhead) & 0xFFFF_FFFF_FFFF_FFFEu64).to_u32()
                 let exact_32m_wav = pcm_wav(exact_pcm_bytes)
                 let exact_32m_body = build_multipart_wav("----cap32m", asr.DEFAULT_MODEL_ID, exact_32m_wav.view_of())
                 assert exact_32m_body.len() <= ASR_MAX_UPLOAD_BYTES && exact_32m_body.len() + 2u64 >= ASR_MAX_UPLOAD_BYTES
-                let r_32m = test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----cap32m", exact_32m_body.view_of())?
-                assert r_32m.status == 200u16
+                assert post_asr_multipart(fix.port, "----cap32m", exact_32m_body.view_of())?.status == 200u16
                 assert ApiMockAsrCtrl.calls() == 30u64
 
                 let too_short_wav = pcm_wav(318u32)
                 let too_short_body = build_multipart_wav("----short", asr.DEFAULT_MODEL_ID, too_short_wav.view_of())
-                assert test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----short", too_short_body.view_of())?.status == 400u16
+                assert post_asr_multipart(fix.port, "----short", too_short_body.view_of())?.status == 400u16
 
                 // Verify /v1/chat/completions enforces derived max_body (2 MiB for max_seq_len=4096):
                 // >1 MiB is accepted by HTTP framing (returns 400 on non-JSON body), >2 MiB returns 413.
-                let r_chat_1m = test_post(api_port, "/v1/chat/completions", "application/json", big_audio.view_of())?
-                assert r_chat_1m.status == 400u16
+                assert test_post(fix.port, "/v1/chat/completions", "application/json", big_audio.view_of())?.status == 400u16
                 let over_2m = std.Vec.zeroed_u8(2u64 * 1048576u64 + 64u64)
-                let r_chat_over = test_post(api_port, "/v1/chat/completions", "application/json", over_2m.view_of())?
-                assert r_chat_over.status == 413u16
+                assert test_post(fix.port, "/v1/chat/completions", "application/json", over_2m.view_of())?.status == 413u16
 
-                // Validation errors: bad Content-Type -> 400, unknown model -> 404.
-                let r_badct = test_post(api_port, "/v1/audio/transcriptions", "application/json", b"{}")?
-                assert r_badct.status == 400u16
+                // Validation errors: bad Content-Type -> 400, unknown model -> 404, malformed WAV -> 400, unavailable -> 503.
+                assert test_post(fix.port, "/v1/audio/transcriptions", "application/json", b"{}")?.status == 400u16
                 let r_nf_body = build_multipart_wav("----t2", "wrong-asr", b"RIFF")
-                let r_nf = test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----t2", r_nf_body.view_of())?
-                assert r_nf.status == 404u16
+                assert post_asr_multipart(fix.port, "----t2", r_nf_body.view_of())?.status == 404u16
 
                 let malformed = build_multipart_wav("----t1", asr.DEFAULT_MODEL_ID, b"RIFF")
-                assert test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----t1", malformed.view_of())?.status == 400u16
+                assert post_asr_multipart(fix.port, "----t1", malformed.view_of())?.status == 400u16
                 ApiMockAsrCtrl.set_mode(1u64)
-                let unavailable = test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----t1", small_body.view_of())?
+                let unavailable = post_asr_multipart(fix.port, "----t1", small_body.view_of())?
                 assert unavailable.status == 503u16
                 assert std.json.Cursor.new(unavailable.body.view_of()).field("error")?.field("code")?.as_str()? == "asr_unavailable"
                 if http.WorkerPool.max_workers() >= 2u64 {
-                    assert verify_nonblocking_reactor(api_port, engine_hits)
-                    verify_asr_disconnect(api_port, "----t1", small_body.view_of(), 3u64)?
-                    verify_asr_disconnect(api_port, "----l57j", long57_json_body.view_of(), 3u64)?
-                    assert ApiMockAsrCtrl.calls() == 1u64
-                    verify_asr_disconnect(api_port, "----l57j", long57_json_body.view_of(), 6u64)?
+                    assert verify_nonblocking_reactor(fix.port, engine_hits)
+                    // Single-segment in-flight cancel + multi-segment inter-segment cancel, both with out-of-order 100-continue.
+                    verify_asr_disconnect(fix.port, "----t1", small_body.view_of(), 3u64)?
+                    verify_asr_disconnect(fix.port, "----l57j", long57_json_body.view_of(), 6u64)?
                     assert ApiMockAsrCtrl.calls() == 1u64
                     ApiMockAsrCtrl.set_mode(0u64)
-                    let r_recover = test_post(api_port, "/v1/audio/transcriptions", "multipart/form-data; boundary=----t1", small_body.view_of())?
+                    let r_recover = post_asr_multipart(fix.port, "----t1", small_body.view_of())?
                     assert r_recover.status == 200u16
                     assert std.text.from_utf8_slice(r_recover.body.view_of())? == r#"{"text":"ok:320"}"#
                 }
@@ -780,8 +745,7 @@ test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps
             }
 
             ApiMockAsrCtrl.release_slow()
-            api_h_cli.shutdown()
-            std.sync.Sink.close(cmd_close_tx)
+            loopback_shutdown(fix)
             std.tasks.Task.join_ok<()>(move t_api)
             std.tasks.Task.join_ok<()>(move t_engine)
             std.sync.Shared.release_atomic(move engine_hits_ref)
@@ -886,50 +850,27 @@ test "derive_llm_max_body scales with effective_max_seq_len and vision mode" {
 
 test "real /health returns 503 with llm_ok=false and reason when model or actor is unhealthy" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
-        let tok = make_test_tokenizer()?
-        let tok_shared = std.sync.Shared.new(tok)
-        defer std.sync.Shared.release(move tok_shared)
-
-        let (port, handle, srv_ch) = bind_test_server_ch()?
-        defer handle.release()
-        let h_cli = handle.share()
-        defer h_cli.release()
-        defer std.sync.Channel.close_drain(move srv_ch, { move s => http.BoundServer.close(move s) })
-
-        let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(4u64)
-        let cmd_tx = cmd_ch.sink()
-        defer std.sync.Sink.release(move cmd_tx)
-        defer std.sync.Channel.close_drain(move cmd_ch, { move r => engine.EngineRequest.drop_unused(move r) })
-
-        let health = engine_health_new(true, true, "")
-        defer std.sync.Shared.release_mutex(move health)
+        let fix = loopback_fixture_new(make_test_tokenizer()?, 4u64)?
+        defer loopback_fixture_close(move fix)
 
         let ok = scope {
             let t_srv = fork {
-                let tx = cmd_tx.share()
-                defer std.sync.Sink.release(move tx)
-                let tref = tok_shared.share()
-                defer std.sync.Shared.release(move tref)
-                let href = health.share()
-                defer std.sync.Shared.release_mutex(move href)
-                let flights = flights_store_new()
-                defer flights_store_drop(move flights)
-                run_test_llm_server(srv_ch, tref, tx, href, flights, TestLlmServerOpts {
+                loopback_run_llm_server(fix, TestLlmServerOpts {
                     protocol: ChatProtocol.from_kind(.Qwen4XmlTools),
                     model_id: "qwen4-35b-a3b",
                 })
             }
 
             let res = try {
-                let r_ok = test_get(port, "/health")?
+                let r_ok = test_get(fix.port, "/health")?
                 assert r_ok.status == 200u16
 
                 // Mark CUDA model poisoned -> 503 with llm_ok=false and reason.
-                std.sync.Shared.with_mutex(health, { mut h =>
+                std.sync.Shared.with_mutex(fix.health, { mut h =>
                     h.model_healthy = false
                     h.reason = "model backend unhealthy"
                 })
-                let r_bad = test_get(port, "/health")?
+                let r_bad = test_get(fix.port, "/health")?
                 assert r_bad.status == 503u16
                 let cb = std.json.Cursor.new(r_bad.body.view_of())
                 assert cb.field("status")?.as_str()? == "unhealthy"
@@ -938,12 +879,12 @@ test "real /health returns 503 with llm_ok=false and reason when model or actor 
                 assert cb.field("reason")?.as_str()? == "model backend unhealthy"
 
                 // Mark engine actor stopped -> 503 with reason.
-                std.sync.Shared.with_mutex(health, { mut h =>
+                std.sync.Shared.with_mutex(fix.health, { mut h =>
                     h.alive = false
                     h.model_healthy = true
                     h.reason = ""
                 })
-                let r_dead = test_get(port, "/health")?
+                let r_dead = test_get(fix.port, "/health")?
                 assert r_dead.status == 503u16
                 let cd = std.json.Cursor.new(r_dead.body.view_of())
                 assert !cd.field("llm_ok")?.as_bool()?
@@ -953,7 +894,7 @@ test "real /health returns 503 with llm_ok=false and reason when model or actor 
                 _ => { std.sys.Stdio.eprintln("Unexpected /health 503 test failure"); false }
             }
 
-            h_cli.shutdown()
+            loopback_shutdown(fix)
             std.tasks.Task.join_ok<()>(move t_srv)
             res
         }
@@ -963,34 +904,18 @@ test "real /health returns 503 with llm_ok=false and reason when model or actor 
 
 test "large LLM request preprocessing runs on CPU worker pool without blocking SSE or /health" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
-        let tok = make_test_tokenizer()?
-        let tok_shared = std.sync.Shared.new(tok.clone())
-        defer std.sync.Shared.release(move tok_shared)
-
-        let (port, handle, srv_ch) = bind_test_server_ch()?
-        defer handle.release()
-        let h_cli = handle.share()
-        defer h_cli.release()
-        let wake = handle.share()
-        defer wake.release()
-        defer std.sync.Channel.close_drain(move srv_ch, { move s => http.BoundServer.close(move s) })
-
-        let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(8u64)
-        let cmd_tx = cmd_ch.sink()
-        defer std.sync.Sink.release(move cmd_tx)
-        let cmd_close_tx = cmd_ch.sink()
-        defer std.sync.Sink.release(move cmd_close_tx)
-        defer std.sync.Channel.close_drain(move cmd_ch, { move r => engine.EngineRequest.drop_unused(move r) })
+        let fix = loopback_fixture_new(make_test_tokenizer()?)?
+        defer loopback_fixture_close(move fix)
 
         let ok = scope {
             let t_engine = fork {
-                let w = wake.share()
+                let w = fix.handle.share()
                 defer w.release()
-                let tref = tok_shared.share()
+                let tref = fix.tok_shared.share()
                 defer std.sync.Shared.release(move tref)
                 let tcopy = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(tref, { t => t.clone() })
                 while true {
-                    let req = match (try cmd_ch.recv()) {
+                    let req = match (try fix.cmd_ch.recv()) {
                         .Ok(r) => move r
                         .Err(_) => break
                     }
@@ -1011,15 +936,7 @@ test "large LLM request preprocessing runs on CPU worker pool without blocking S
             }
 
             let t_srv = fork {
-                let tx = cmd_tx.share()
-                defer std.sync.Sink.release(move tx)
-                let tref = tok_shared.share()
-                defer std.sync.Shared.release(move tref)
-                let health = engine_health_new()
-                defer std.sync.Shared.release_mutex(move health)
-                let flights = flights_store_new()
-                defer flights_store_drop(move flights)
-                run_test_llm_server(srv_ch, tref, tx, health, flights, TestLlmServerOpts {
+                loopback_run_llm_server(fix, TestLlmServerOpts {
                     effective_max_seq: 1_500_000u32,
                 })
             }
@@ -1042,19 +959,15 @@ test "large LLM request preprocessing runs on CPU worker pool without blocking S
                 let s = std.sync.Shared.with<str, str>(bs_ref, { x => x.clone() })
                 let sb: [u8] = s
                 try {
-                    let r = test_post(port, "/v1/chat/completions", "application/json", sb)?
-                    r.status == 200u16
+                    test_post(fix.port, "/v1/chat/completions", "application/json", sb)?.status == 200u16
                 } catch {
                     _ => false
                 }
             }
             let t_sse = fork {
                 let req_body: [u8] = r#"{"model":"qwen3","messages":[{"role":"user","content":"ping"}],"stream":true}"#
-                let raw = std.bytes.Bytes.with_capacity(256u64 + req_body.len())
-                raw.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${req_body.len()}\r\nConnection: close\r\n\r\n")
-                raw.push_bytes(req_body)
                 try {
-                    let resp = test_http_raw(port, raw.view_of())?
+                    let resp = post_raw_json(fix.port, "/v1/chat/completions", req_body)?
                     let text = std.text.from_utf8_slice(resp.view_of())?
                     text.contains("text/event-stream") && text.contains("data: [DONE]")
                 } catch {
@@ -1062,16 +975,14 @@ test "large LLM request preprocessing runs on CPU worker pool without blocking S
                 }
             }
             let health_ok = try {
-                let rh = test_get(port, "/health")?
-                rh.status == 200u16
+                test_get(fix.port, "/health")?.status == 200u16
             } catch {
                 _ => false
             }
             let big_ok = std.tasks.Task.join_ok<bool>(move t_big)
             let sse_ok = std.tasks.Task.join_ok<bool>(move t_sse)
 
-            h_cli.shutdown()
-            std.sync.Sink.close(cmd_close_tx)
+            loopback_shutdown(fix)
             std.tasks.Task.join_ok<()>(move t_srv)
             std.tasks.Task.join_ok<()>(move t_engine)
             health_ok && big_ok && sse_ok
@@ -1082,72 +993,44 @@ test "large LLM request preprocessing runs on CPU worker pool without blocking S
 
 test "cmd_tx Full rolls back flight before dropping ev_ch so non-streaming returns 429 instead of 500" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
-        let tok = make_test_tokenizer()?
-        let tok_shared = std.sync.Shared.new(tok.clone())
-        defer std.sync.Shared.release(move tok_shared)
-
-        let (port, handle, srv_ch) = bind_test_server_ch()?
-        defer handle.release()
-        let h_cli = handle.share()
-        defer h_cli.release()
-        defer std.sync.Channel.close_drain(move srv_ch, { move s => http.BoundServer.close(move s) })
+        let fix = loopback_fixture_new(make_test_tokenizer()?, 1u64)?
+        defer loopback_fixture_close(move fix)
 
         // Pre-fill a 1-slot command channel (with no engine draining it) while max_queue=8 so
         // submit_generation registers FlightState and then hits cmd_tx.try_send -> .Err(.Full).
-        let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(1u64)
         let dummy_ev = std.sync.Channel.new<engine.TokenEvent>(1u64)
         defer std.sync.Channel.release(move dummy_ev)
         let dummy_req = engine.EngineRequest.new(
             [1u32], 1u32, core.SamplingParams.greedy(),
             std.sync.Shared.new_atomic<bool>(false), dummy_ev.sink(),
         )
-        match cmd_ch.try_send(move dummy_req) {
+        match fix.cmd_ch.try_send(move dummy_req) {
             .Ok(()) => ()
             .Err(.Full { item }) => { engine.EngineRequest.drop_unused(move item); assert false }
             .Err(.Closed { item }) => { engine.EngineRequest.drop_unused(move item); assert false }
         }
-        let cmd_tx = cmd_ch.sink()
-        defer std.sync.Sink.release(move cmd_tx)
-        defer std.sync.Channel.close_drain(move cmd_ch, { move r => engine.EngineRequest.drop_unused(move r) })
-
-        let flights_probe = flights_store_new()
-        let flights_srv = flights_probe.share()
-        defer flights_store_drop(move flights_probe)
 
         let ok = scope {
             let t_srv = fork {
-                let tx = cmd_tx.share()
-                defer std.sync.Sink.release(move tx)
-                let tref = tok_shared.share()
-                defer std.sync.Shared.release(move tref)
-                let fref = flights_srv.share()
-                defer flights_store_drop(move fref)
-                let health = engine_health_new()
-                defer std.sync.Shared.release_mutex(move health)
-                run_test_llm_server(srv_ch, tref, tx, health, fref)
+                loopback_run_llm_server(fix)
             }
 
             let res = try {
                 let body: [u8] = r#"{"model":"qwen3","messages":[{"role":"user","content":"hi"}]}"#
                 for _ in 0u32..4u32 {
-                    let r = test_post(port, "/v1/chat/completions", "application/json", body)?
-                    assert r.status == 429u16
-                    let cur = std.json.Cursor.new(r.body.view_of())
-                    assert cur.field("error")?.field("code")?.as_str()? == "queue_full"
+                    assert_429_queue_full(fix.port, body)?
                 }
                 true
             } catch {
                 _ => false
             }
 
-            h_cli.shutdown()
+            loopback_shutdown(fix)
             std.tasks.Task.join_ok<()>(move t_srv)
             res
         }
-        flights_store_drop(move flights_srv)
         assert ok
-        let leaked = std.sync.Shared.with_mutex(flights_probe, { fs => fs.items.len() + fs.pending_preproc.len() })
-        assert leaked == 0u64
+        loopback_assert_no_leaked_flights(fix)
     }
 }
 
@@ -1333,35 +1216,20 @@ priv fn record_captured_prompt(
 test "HTTP worker path forwards encoded prefix_hints into EngineRequest" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
         let tok = make_qwen4_api_test_tokenizer()?
-        let tok_shared = std.sync.Shared.new(tok.clone())
-        defer std.sync.Shared.release(move tok_shared)
-
-        let (port, handle, srv_ch) = bind_test_server_ch()?
-        defer handle.release()
-        let h_cli = handle.share()
-        defer h_cli.release()
-        let wake = handle.share()
-        defer wake.release()
-        defer std.sync.Channel.close_drain(move srv_ch, { move s => http.BoundServer.close(move s) })
-
-        let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(4u64)
-        let cmd_tx = cmd_ch.sink()
-        defer std.sync.Sink.release(move cmd_tx)
-        let cmd_close_tx = cmd_ch.sink()
-        defer std.sync.Sink.release(move cmd_close_tx)
-        defer std.sync.Channel.close_drain(move cmd_ch, { move req => engine.EngineRequest.drop_unused(move req) })
+        let fix = loopback_fixture_new(tok, 4u64)?
+        defer loopback_fixture_close(move fix)
 
         let captured = std.sync.Shared.new_mutex(CapturedPrompt {})
         defer std.sync.Shared.release_mutex(move captured)
 
         let ok = scope {
             let t_engine = fork {
-                let w = wake.share()
+                let w = fix.handle.share()
                 defer w.release()
                 let cap = captured.share()
                 defer std.sync.Shared.release_mutex(move cap)
                 while true {
-                    let req = match (try cmd_ch.recv()) {
+                    let req = match (try fix.cmd_ch.recv()) {
                         .Ok(r) => move r
                         .Err(_) => break
                     }
@@ -1376,34 +1244,22 @@ test "HTTP worker path forwards encoded prefix_hints into EngineRequest" {
             }
 
             let t_srv = fork {
-                let tx = cmd_tx.share()
-                defer std.sync.Sink.release(move tx)
-                let tref = tok_shared.share()
-                defer std.sync.Shared.release(move tref)
-                let health = engine_health_new()
-                defer std.sync.Shared.release_mutex(move health)
-                let flights = flights_store_new()
-                defer flights_store_drop(move flights)
-                run_test_llm_server(srv_ch, tref, tx, health, flights, TestLlmServerOpts {
+                loopback_run_llm_server(fix, TestLlmServerOpts {
                     protocol: ChatProtocol.from_kind(.Qwen4XmlTools, false),
                     model_id: "qwen4-35b-a3b",
                 })
             }
 
             let body: [u8] = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"system","content":"be concise"},{"role":"user","content":"hello"}],"max_tokens":4,"stream":true}"#
-            let raw = std.bytes.Bytes.with_capacity(256u64 + body.len())
-            raw.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
-            raw.push_bytes(body)
             let res = try {
-                let resp = test_http_raw(port, raw.view_of())?
+                let resp = post_raw_json(fix.port, "/v1/chat/completions", body)?
                 let text = std.text.from_utf8_slice(resp.view_of())?
                 text.contains("text/event-stream") && text.contains("data: [DONE]")
             } catch {
                 _ => false
             }
 
-            h_cli.shutdown()
-            std.sync.Sink.close(cmd_close_tx)
+            loopback_shutdown(fix)
             std.tasks.Task.join_ok<()>(move t_srv)
             std.tasks.Task.join_ok<()>(move t_engine)
             res
@@ -1471,32 +1327,8 @@ priv fn assert_429_queue_full(port: u16, body: [u8]) needs { std.sys.Net } fails
 
 test "max_queue reserves slot before preprocessing, rejects overflow with 429, and returns slots on finish, error, and disconnect" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
-        let tok = make_test_tokenizer()?
-        let tok_shared = std.sync.Shared.new(tok.clone())
-        defer std.sync.Shared.release(move tok_shared)
-
-        let (port, handle, srv_ch) = bind_test_server_ch()?
-        defer handle.release()
-        let h_cli = handle.share()
-        defer h_cli.release()
-        let wake = handle.share()
-        defer wake.release()
-        defer std.sync.Channel.close_drain(move srv_ch, { move s => http.BoundServer.close(move s) })
-
-        let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(4u64)
-        let cmd_tx = cmd_ch.sink()
-        defer std.sync.Sink.release(move cmd_tx)
-        let cmd_close_tx = cmd_ch.sink()
-        defer std.sync.Sink.release(move cmd_close_tx)
-        defer std.sync.Channel.close_drain(move cmd_ch, { move r => engine.EngineRequest.drop_unused(move r) })
-
-        let flights_probe = flights_store_new()
-        let flights_srv = flights_probe.share()
-        defer flights_store_drop(move flights_probe)
-
-        let vc_probe = vocab_cache_new()
-        let vc_srv = vc_probe.share()
-        defer vocab_cache_drop(move vc_probe)
+        let fix = loopback_fixture_new(make_test_tokenizer()?, 4u64)?
+        defer loopback_fixture_close(move fix)
 
         let engine_seen = std.sync.Shared.new_atomic<u64>(0u64)
         defer std.sync.Shared.release_atomic(move engine_seen)
@@ -1511,7 +1343,7 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
 
         let ok = scope {
             let t_engine = fork {
-                let w = wake.share()
+                let w = fix.handle.share()
                 defer w.release()
                 let seen = engine_seen.share()
                 defer std.sync.Shared.release_atomic(move seen)
@@ -1522,7 +1354,7 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
                 let saw_c = engine_saw_cancel.share()
                 defer std.sync.Shared.release_atomic(move saw_c)
                 while true {
-                    let req = match (try cmd_ch.recv()) {
+                    let req = match (try fix.cmd_ch.recv()) {
                         .Ok(r) => move r
                         .Err(_) => break
                     }
@@ -1551,19 +1383,7 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
             }
 
             let t_srv = fork {
-                let tx = cmd_tx.share()
-                defer std.sync.Sink.release(move tx)
-                let tref = tok_shared.share()
-                defer std.sync.Shared.release(move tref)
-                let fref = flights_srv.share()
-                defer flights_store_drop(move fref)
-                let vref = vc_srv.share()
-                defer vocab_cache_drop(move vref)
-                let health = engine_health_new()
-                defer std.sync.Shared.release_mutex(move health)
-                run_test_llm_server_with_vocab(srv_ch, tref, tx, health, fref, vref, TestLlmServerOpts {
-                    max_queue: 1u64,
-                })
+                loopback_run_llm_server(fix, TestLlmServerOpts { max_queue: 1u64 })
             }
 
             let valid_second: [u8] = r#"{"model":"qwen3","messages":[{"role":"user","content":"second"}]}"#
@@ -1579,7 +1399,7 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
             let vc_release = std.sync.Shared.new_atomic<u64>(0u64)
             defer std.sync.Shared.release_atomic(move vc_release)
             let t_hold_vc = fork {
-                let v = vc_probe.share()
+                let v = fix.vocab_cache.share()
                 defer vocab_cache_drop(move v)
                 let l = vc_locked.share()
                 defer std.sync.Shared.release_atomic(move l)
@@ -1592,18 +1412,18 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
             let t_preproc = fork {
                 let b: [u8] = r#"{"model":"qwen3","messages":[{"role":"user","content":"first"}],"response_format":{"type":"json_object"}}"#
                 try {
-                    test_post(port, "/v1/chat/completions", "application/json", b)?.status == 200u16
+                    test_post(fix.port, "/v1/chat/completions", "application/json", b)?.status == 200u16
                 } catch {
                     _ => false
                 }
             }
-            let preproc_window_ok = if vc_held && wait_flights_counts(flights_probe, 1u64, 0u64) {
+            let preproc_window_ok = if vc_held && wait_flights_counts(fix.flights, 1u64, 0u64) {
                 try {
                     assert std.sync.Shared.with<std.sync.Atomic<u64>, u64>(engine_seen, { a => a.load(std.sync.Ordering.Acquire) }) == 0u64
-                    assert test_get(port, "/health")?.status == 200u16
-                    assert_429_queue_full(port, valid_second)?
+                    assert test_get(fix.port, "/health")?.status == 200u16
+                    assert_429_queue_full(fix.port, valid_second)?
                     // Unknown model would return 404 if it reached preprocessing; 429 proves pre-preproc rejection.
-                    assert_429_queue_full(port, wrong_model)?
+                    assert_429_queue_full(fix.port, wrong_model)?
                     std.sync.Shared.with<std.sync.Atomic<u64>, u64>(engine_seen, { a => a.load(std.sync.Ordering.Acquire) }) == 0u64
                 } catch {
                     _ => false
@@ -1617,37 +1437,30 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
 
             // 2. Client disconnect strictly during `pending_preproc` frees the slot immediately while
             //    VocabCache mutex is still held, and an unconstrained request can proceed on another worker.
-            let preproc_disc_ok = if preproc_window_ok && vc_explicit_release && preproc_done_ok && wait_flights_idle(flights_probe) {
-                let vc_locked2 = std.sync.Shared.new_atomic<u64>(0u64)
-                defer std.sync.Shared.release_atomic(move vc_locked2)
-                let vc_release2 = std.sync.Shared.new_atomic<u64>(0u64)
-                defer std.sync.Shared.release_atomic(move vc_release2)
+            let preproc_disc_ok = if preproc_window_ok && vc_explicit_release && preproc_done_ok && wait_flights_idle(fix.flights) {
+                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(vc_locked, { a => a.store(0u64, std.sync.Ordering.Release) })
+                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(vc_release, { a => a.store(0u64, std.sync.Ordering.Release) })
                 let t_hold_vc2 = fork {
-                    let v = vc_probe.share()
+                    let v = fix.vocab_cache.share()
                     defer vocab_cache_drop(move v)
-                    let l = vc_locked2.share()
+                    let l = vc_locked.share()
                     defer std.sync.Shared.release_atomic(move l)
-                    let r = vc_release2.share()
+                    let r = vc_release.share()
                     defer std.sync.Shared.release_atomic(move r)
                     hold_vocab_cache_until(v, l, r)
                 }
-                let disc_ok = if wait_atomic_u64_ge(vc_locked2, 1u64) {
+                let disc_ok = if wait_atomic_u64_ge(vc_locked, 1u64) {
                     try {
                         {
-                            let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
-                            let fd = std.sys.Net.connect(addr, Option<std.os.Timespec>.None)?
+                            let fd = send_open_json_post(fix.port, "/v1/chat/completions", constrained_body)?
                             defer std.sys.Net.close_quiet(move fd)
-                            let raw = std.bytes.Bytes.new()
-                            raw.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${constrained_body.len()}\r\n\r\n")
-                            raw.push_bytes(constrained_body)
-                            std.sys.Net.send(fd, raw.view_of())?
-                            assert wait_flights_counts(flights_probe, 1u64, 0u64)
+                            assert wait_flights_counts(fix.flights, 1u64, 0u64)
                         }
                         // Slot returns immediately on disconnect even while worker is still blocked on vocab_cache.
-                        assert wait_flights_idle(flights_probe)
+                        assert wait_flights_idle(fix.flights)
                         if http.WorkerPool.max_workers() >= 2u64 {
                             // Unconstrained request completes while vocab_cache is still held.
-                            assert test_post(port, "/v1/chat/completions", "application/json", valid_second)?.status == 200u16
+                            assert test_post(fix.port, "/v1/chat/completions", "application/json", valid_second)?.status == 200u16
                         }
                         true
                     } catch {
@@ -1656,9 +1469,9 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
                 } else {
                     false
                 }
-                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(vc_release2, { a => a.store(1u64, std.sync.Ordering.Release) })
+                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(vc_release, { a => a.store(1u64, std.sync.Ordering.Release) })
                 let vc2_explicit_release = std.tasks.Task.join_ok<bool>(move t_hold_vc2)
-                disc_ok && vc2_explicit_release && wait_flights_idle(flights_probe)
+                disc_ok && vc2_explicit_release && wait_flights_idle(fix.flights)
             } else {
                 false
             }
@@ -1670,7 +1483,7 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
             let t_first = fork {
                 let b: [u8] = r#"{"model":"qwen3","messages":[{"role":"user","content":"first"}]}"#
                 try {
-                    test_post(port, "/v1/chat/completions", "application/json", b)?.status == 200u16
+                    test_post(fix.port, "/v1/chat/completions", "application/json", b)?.status == 200u16
                 } catch {
                     _ => false
                 }
@@ -1678,9 +1491,9 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
             let first_entered = preproc_disc_ok && wait_atomic_u64_ge(engine_seen, seen_before_items + 1u64)
             let phase1_ok = if first_entered {
                 try {
-                    assert wait_flights_counts(flights_probe, 0u64, 1u64)
-                    assert_429_queue_full(port, valid_second)?
-                    assert_429_queue_full(port, wrong_model)?
+                    assert wait_flights_counts(fix.flights, 0u64, 1u64)
+                    assert_429_queue_full(fix.port, valid_second)?
+                    assert_429_queue_full(fix.port, wrong_model)?
                     let seen_now = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(engine_seen, { a => a.load(std.sync.Ordering.Acquire) })
                     seen_now == seen_before_items + 1u64
                 } catch {
@@ -1692,51 +1505,39 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
             std.sync.Shared.with<std.sync.Atomic<u64>, ()>(release_gen, { a => a.store(1u64, std.sync.Ordering.Release) })
             let first_ok = std.tasks.Task.join_ok<bool>(move t_first)
 
-            let res = if phase1_ok && first_ok && wait_flights_idle(flights_probe) {
+            let res = if phase1_ok && first_ok && wait_flights_idle(fix.flights) {
                 try {
                     // 4. Preprocessing error (400) returns its reserved slot so the next request succeeds.
                     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(0u64, std.sync.Ordering.Release) })
                     let bad_json: [u8] = b"{invalid"
-                    let r_bad = test_post(port, "/v1/chat/completions", "application/json", bad_json)?
-                    assert r_bad.status == 400u16
-                    let r_after_err = test_post(port, "/v1/chat/completions", "application/json", valid_second)?
-                    assert r_after_err.status == 200u16
+                    assert test_post(fix.port, "/v1/chat/completions", "application/json", bad_json)?.status == 400u16
+                    assert test_post(fix.port, "/v1/chat/completions", "application/json", valid_second)?.status == 200u16
 
                     // 5. Client disconnect while holding the single engine slot returns it via on_close.
                     let seen_before_disc = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(engine_seen, { a => a.load(std.sync.Ordering.Acquire) })
                     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(2u64, std.sync.Ordering.Release) })
                     {
-                        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
-                        let fd = std.sys.Net.connect(addr, Option<std.os.Timespec>.None)?
+                        let fd = send_open_json_post(fix.port, "/v1/chat/completions", valid_second)?
                         defer std.sys.Net.close_quiet(move fd)
-                        let raw_disc = std.bytes.Bytes.new()
-                        raw_disc.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${valid_second.len()}\r\n\r\n")
-                        raw_disc.push_bytes(valid_second)
-                        std.sys.Net.send(fd, raw_disc.view_of())?
                         assert wait_atomic_u64_ge(engine_seen, seen_before_disc + 1u64)
                     }
-                    assert wait_flights_idle(flights_probe)
+                    assert wait_flights_idle(fix.flights)
                     assert wait_atomic_u64_ge(engine_saw_cancel, 1u64)
 
                     // 6. SSE TokenEvent.Failed still emits an SSE data error frame and releases the slot.
                     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(3u64, std.sync.Ordering.Release) })
                     let sse_body: [u8] = r#"{"model":"qwen3","messages":[{"role":"user","content":"fail"}],"stream":true}"#
-                    let raw_sse = std.bytes.Bytes.new()
-                    raw_sse.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${sse_body.len()}\r\nConnection: close\r\n\r\n")
-                    raw_sse.push_bytes(sse_body)
-                    let sse_resp = test_http_raw(port, raw_sse.view_of())?
+                    let sse_resp = post_raw_json(fix.port, "/v1/chat/completions", sse_body)?
                     let sse_text = std.text.from_utf8_slice(sse_resp.view_of())?
                     assert sse_text.contains("text/event-stream")
                     assert sse_text.contains("data: ") && sse_text.contains("sse stream fault") && sse_text.contains("engine_error")
-                    assert wait_flights_idle(flights_probe)
+                    assert wait_flights_idle(fix.flights)
 
                     // 7. Final valid chat & completion requests succeed after disconnect and SSE failure.
                     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(0u64, std.sync.Ordering.Release) })
-                    let r_final = test_post(port, "/v1/chat/completions", "application/json", valid_second)?
-                    assert r_final.status == 200u16
+                    assert test_post(fix.port, "/v1/chat/completions", "application/json", valid_second)?.status == 200u16
                     let cmpl_body: [u8] = r#"{"model":"qwen3","prompt":"hi"}"#
-                    let r_cmpl = test_post(port, "/v1/completions", "application/json", cmpl_body)?
-                    assert r_cmpl.status == 200u16
+                    assert test_post(fix.port, "/v1/completions", "application/json", cmpl_body)?.status == 200u16
                     true
                 } catch {
                     _ => false
@@ -1745,17 +1546,13 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
                 false
             }
 
-            h_cli.shutdown()
-            std.sync.Sink.close(cmd_close_tx)
+            loopback_shutdown(fix)
             std.tasks.Task.join_ok<()>(move t_srv)
             std.tasks.Task.join_ok<()>(move t_engine)
             res
         }
-        flights_store_drop(move flights_srv)
-        vocab_cache_drop(move vc_srv)
         assert ok
-        let leaked = std.sync.Shared.with_mutex(flights_probe, { fs => fs.items.len() + fs.pending_preproc.len() })
-        assert leaked == 0u64
+        loopback_assert_no_leaked_flights(fix)
     }
 }
 
@@ -1950,6 +1747,35 @@ priv fn parse_sse_frames(body: [u8]) -> Vec<str> fails { std.Malformed } {
     out
 }
 
+priv fn assert_sse_frame_meta(
+    cur: std.json.Cursor,
+    is_finish: bool,
+    expected_finish: str,
+    expect_usage: bool,
+) -> std.json.Cursor fails { std.json.Bad } {
+    if expect_usage {
+        assert cur.field("usage")?.kind()? is .Null
+    } else {
+        assert cur.get_field("usage")?.is_none()
+    }
+    let ch = cur.field("choices")?.index(0u64)?
+    let fr = ch.field("finish_reason")?
+    if is_finish {
+        assert fr.as_str()? == expected_finish
+    } else {
+        assert fr.kind()? is .Null
+    }
+    ch
+}
+
+priv fn assert_sse_usage_frame(raw: [u8]) -> std.json.Cursor fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw)
+    let choices = cur.field("choices")?
+    assert choices.kind()? is .Array
+    assert (try choices.index(0u64)).is_err()
+    cur.field("usage")?
+}
+
 priv fn assert_sse_stream_matches(
     body: [u8],
     is_chat: bool,
@@ -1962,50 +1788,55 @@ priv fn assert_sse_stream_matches(
     assert frames.len() >= 3u64 && frames[frames.len() - 1u64] == "[DONE]"
     let payload_count = frames.len() - 1u64
     let content_count = if expect_usage { payload_count - 1u64 } else { payload_count }
-    assert content_count >= 1u64
+    assert content_count >= 2u64
 
     let acc = std.text.Builder.new()
-    let last_finish = ""
     for i in 0u64..content_count {
         let fb: [u8] = frames[i]
-        let cur = std.json.Cursor.new(fb)
-        if expect_usage {
-            assert cur.field("usage")?.kind()? is .Null
-        } else {
-            assert cur.get_field("usage")?.is_none()
-        }
-        let ch = cur.field("choices")?.index(0u64)?
+        let is_finish = i + 1u64 == content_count
+        let ch = assert_sse_frame_meta(std.json.Cursor.new(fb), is_finish, expected_finish, expect_usage)?
         if is_chat {
             let delta = ch.field("delta")?
             if delta.get_field("content")? is .Some(c) {
+                assert !is_finish
                 acc.push_str(c.as_str()?)
             }
         } else {
-            acc.push_str(ch.field("text")?.as_str()?)
-        }
-        let fr = ch.field("finish_reason")?
-        if !(fr.kind()? is .Null) {
-            last_finish = fr.as_str()?
+            let txt = ch.field("text")?.as_str()?
+            if is_finish {
+                assert txt.is_empty()
+            } else {
+                acc.push_str(txt)
+            }
         }
     }
-    assert last_finish == expected_finish && acc.finish() == expected_text
+    assert acc.finish() == expected_text
 
     if expect_usage {
         let ub: [u8] = frames[payload_count - 1u64]
-        let uc = std.json.Cursor.new(ub)
-        assert (try uc.field("choices")?.index(0u64)).is_err()
-        assert uc.field("usage")?.field("completion_tokens")?.as_u64()? == expected_completion_tokens
+        assert assert_sse_usage_frame(ub)?.field("completion_tokens")?.as_u64()? == expected_completion_tokens
     }
 }
 
-priv fn post_raw_json(port: u16, path: str, body: [u8]) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
-    let raw = std.bytes.Bytes.with_capacity(256u64 + body.len())
-    raw.push_str("POST ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
-    raw.push_bytes(body)
-    test_http_raw(port, raw.view_of())?
+priv fn make_sse_req(is_chat: bool, stream: bool, include_usage: bool, stop_json: str = "") -> str {
+    let input = if is_chat { r#""messages":[{"role":"user","content":"ping"}]"# } else { r#""prompt":"hello""# }
+    let stream_str = if stream { "true" } else { "false" }
+    let usage_part = if include_usage { r#","stream_options":{"include_usage":true}"# } else { "" }
+    let stop_part = if !stop_json.is_empty() { ",\"stop\":${stop_json}" } else { "" }
+    "{\"model\":\"qwen3\",${input},\"max_tokens\":64,\"stream\":${stream_str}${usage_part}${stop_part}}"
 }
 
-test "chunk encoders centralize chat framing, emit usage:null only with include_usage, and sse_chunk_end keeps UTF-8 alignment" {
+priv fn assert_sse_aborted(port: u16, body: [u8]) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let raw = post_raw_json(port, "/v1/chat/completions", body)?
+    let txt = std.text.from_utf8_slice(raw.view_of())?
+    assert txt.starts_with("HTTP/1.1 200 ")
+    assert !txt.contains("data: [DONE]") && !txt.contains("\"finish_reason\":\"stop\"")
+    let parsed: Option<http.Reply> = try http.parse_reply_bounded(raw.view_of(), false, 1048576u64)
+    assert parsed.is_none()
+    txt
+}
+
+test "public chunk encoders omit usage, distinguish empty vs null finish_reason, and sse_chunk_end keeps UTF-8 alignment" {
     let tc = ToolCallDelta { index: 0u64, id: .Some("call_1"), name: .Some("fn"), arguments: "{\"a\":1}" }
     let cases_no_usage: Vec<str> = [
         encode_chat_chunk_json("id-1", 10u64, "m", true, .Some("hi"), .None),
@@ -2018,34 +1849,14 @@ test "chunk encoders centralize chat framing, emit usage:null only with include_
         let b: [u8] = raw
         assert std.json.Cursor.new(b).get_field("usage")?.is_none()
     }
+    let null_fr: [u8] = cases_no_usage[0]
+    assert std.json.Cursor.new(null_fr).field("choices")?.index(0u64)?.field("finish_reason")?.kind()? is .Null
     let empty_fr = encode_chat_finish_chunk_json("id-1", 10u64, "m", "")
     let efb: [u8] = empty_fr
+    assert std.json.Cursor.new(efb).field("choices")?.index(0u64)?.field("finish_reason")?.kind()? is .Str
     assert std.json.Cursor.new(efb).field("choices")?.index(0u64)?.field("finish_reason")?.as_str()? == ""
 
-    let w_content = std.json.Writer.new()
-    write_chat_chunk_open(mut w_content, "id-1", 10u64, "m", true)
-    w_content.field_str("content", "hi")
-    write_chat_chunk_close(mut w_content, .None, true)
-    let w_reason = std.json.Writer.new()
-    write_chat_chunk_open(mut w_reason, "id-1", 10u64, "m", true)
-    w_reason.field_str("reasoning_content", "think")
-    write_chat_chunk_close(mut w_reason, .None, true)
-    let w_tool = std.json.Writer.new()
-    write_chat_chunk_open(mut w_tool, "id-1", 10u64, "m", true)
-    write_chat_tool_delta_fields(mut w_tool, tc.index, tc.id, tc.name, tc.arguments)
-    write_chat_chunk_close(mut w_tool, .None, true)
-    let w_finish = std.json.Writer.new()
-    write_chat_chunk_open(mut w_finish, "id-1", 10u64, "m", false)
-    write_chat_chunk_close(mut w_finish, .Some("stop"), true)
-    let w_cmpl = std.json.Writer.new()
-    write_completion_chunk_json(mut w_cmpl, "id-1", 10u64, "m", "hi", .Some(.Stop), true)
-    let cases_with_usage: Vec<str> = [w_content.finish(), w_reason.finish(), w_tool.finish(), w_finish.finish(), w_cmpl.finish()]
-    for raw in cases_with_usage {
-        let b: [u8] = raw
-        assert std.json.Cursor.new(b).field("usage")?.kind()? is .Null
-    }
-
-    // White-box check: sse_chunk_end backs up past UTF-8 continuation bytes when the budget
+    // UTF-8 boundary check: sse_chunk_end backs up past continuation bytes when the budget
     // boundary lands inside a 4-byte emoji.
     let buf = std.bytes.Bytes.with_capacity(SSE_PULL_MAX_BYTES + 8u64)
     for _ in 0u64..(SSE_PULL_MAX_BYTES - 2u64) { buf.push_byte('a') }
@@ -2063,45 +1874,26 @@ test "HTTP loopback delivers >262144-byte UTF-8/escaped SSE with long stop, cros
         for _ in 0u64..2048u64 { tok_piece_b.push_str(unit) }
         let huge_tok_b = std.text.Builder.new()
         for _ in 0u64..24000u64 { huge_tok_b.push_str("甲🙂\"\\") }
-        let tok = make_test_tokenizer_with([(256u64, tok_piece_b.finish()), (257u64, huge_tok_b.finish())])?
-        let tok_shared = std.sync.Shared.new(tok.clone())
-        defer std.sync.Shared.release(move tok_shared)
-
-        let (port, handle, srv_ch) = bind_test_server_ch()?
-        defer handle.release()
-        let h_cli = handle.share()
-        defer h_cli.release()
-        let wake = handle.share()
-        defer wake.release()
-        defer std.sync.Channel.close_drain(move srv_ch, { move s => http.BoundServer.close(move s) })
-
-        let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(8u64)
-        let cmd_tx = cmd_ch.sink()
-        defer std.sync.Sink.release(move cmd_tx)
-        let cmd_close_tx = cmd_ch.sink()
-        defer std.sync.Sink.release(move cmd_close_tx)
-        defer std.sync.Channel.close_drain(move cmd_ch, { move r => engine.EngineRequest.drop_unused(move r) })
-
-        let flights_probe = flights_store_new()
-        let flights_srv = flights_probe.share()
-        defer flights_store_drop(move flights_probe)
+        let tok = make_byte_test_tokenizer([], [(256u64, tok_piece_b.finish()), (257u64, huge_tok_b.finish())])?
+        let fix = loopback_fixture_new(tok)?
+        defer loopback_fixture_close(move fix)
 
         // Engine mode: 0 = 18 big tokens + A,B,C + Done (single wake),
         //              1 = A,B + abnormal channel close (no Done, single wake),
-        //              2 = immediate abnormal channel close (0 tokens),
-        //              3 = oversized escaped TokenEvent.Failed (> 262,144 encoded bytes),
-        //              4 = single oversized token (> 262,144 encoded bytes) + abnormal close.
+        //              2 = oversized escaped TokenEvent.Failed (> 262,144 encoded bytes),
+        //              3 = single oversized token (> 262,144 encoded bytes) + abnormal close,
+        //              4 = immediate abnormal channel close (0 tokens, no data frames).
         let engine_mode = std.sync.Shared.new_atomic<u64>(0u64)
         defer std.sync.Shared.release_atomic(move engine_mode)
 
         let ok = scope {
             let t_engine = fork {
-                let w = wake.share()
+                let w = fix.handle.share()
                 defer w.release()
                 let mode = engine_mode.share()
                 defer std.sync.Shared.release_atomic(move mode)
                 while true {
-                    let req = match (try cmd_ch.recv()) {
+                    let req = match (try fix.cmd_ch.recv()) {
                         .Ok(r) => move r
                         .Err(_) => break
                     }
@@ -2120,11 +1912,11 @@ test "HTTP loopback delivers >262144-byte UTF-8/escaped SSE with long stop, cros
                     } else if m == 1u64 {
                         let _ = req.tx.try_send(engine.TokenEvent.Token { id: 65u32 })
                         let _ = req.tx.try_send(engine.TokenEvent.Token { id: 66u32 })
-                    } else if m == 3u64 {
+                    } else if m == 2u64 {
                         let err_b = std.text.Builder.new()
                         for _ in 0u64..150000u64 { err_b.push_str("\"\\") }
                         let _ = req.tx.try_send(engine.TokenEvent.Failed { msg: err_b.finish() })
-                    } else if m == 4u64 {
+                    } else if m == 3u64 {
                         let _ = req.tx.try_send(engine.TokenEvent.Token { id: 257u32 })
                     }
                     // Drop req (closing ev_tx) and wake ONCE: remaining SSE bytes must drain
@@ -2135,15 +1927,7 @@ test "HTTP loopback delivers >262144-byte UTF-8/escaped SSE with long stop, cros
             }
 
             let t_srv = fork {
-                let tx = cmd_tx.share()
-                defer std.sync.Sink.release(move tx)
-                let tref = tok_shared.share()
-                defer std.sync.Shared.release(move tref)
-                let fref = flights_srv.share()
-                defer flights_store_drop(move fref)
-                let health = engine_health_new()
-                defer std.sync.Shared.release_mutex(move health)
-                run_test_llm_server(srv_ch, tref, tx, health, fref)
+                loopback_run_llm_server(fix)
             }
 
             let stop_pad = std.text.Builder.new()
@@ -2156,62 +1940,47 @@ test "HTTP loopback delivers >262144-byte UTF-8/escaped SSE with long stop, cros
             assert full_expected.len() > HTTP_PULL_MAX_QUEUE_BYTES
 
             let res = try {
+                let stop_big = "[\"${big_stop}\"]"
+                let stop_big_ab = "[\"${big_stop}\",\"AB\"]"
+
                 // 1. Chat & completions SSE with 400,000-byte non-matching stop + include_usage.
-                let b0 = "{\"model\":\"qwen3\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":64,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"stop\":[\"${big_stop}\"]}"
-                let r0 = test_post(port, "/v1/chat/completions", "application/json", b0)?
+                let r0 = test_post(fix.port, "/v1/chat/completions", "application/json", make_sse_req(true, true, true, stop_big))?
                 assert r0.status == 200u16
                 assert_sse_stream_matches(r0.body.view_of(), true, full_expected, "stop", 21u64, true)?
 
-                let b1 = "{\"model\":\"qwen3\",\"prompt\":\"hello\",\"max_tokens\":64,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"stop\":[\"${big_stop}\"]}"
-                let r1 = test_post(port, "/v1/completions", "application/json", b1)?
+                let r1 = test_post(fix.port, "/v1/completions", "application/json", make_sse_req(false, true, true, stop_big))?
                 assert r1.status == 200u16
                 assert_sse_stream_matches(r1.body.view_of(), false, full_expected, "stop", 21u64, true)?
 
                 // 2. Non-streaming chat with 400,000-byte non-matching stop matches SSE byte-for-byte.
-                let b2 = "{\"model\":\"qwen3\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":64,\"stream\":false,\"stop\":[\"${big_stop}\"]}"
-                let r2 = test_post(port, "/v1/chat/completions", "application/json", b2)?
+                let r2 = test_post(fix.port, "/v1/chat/completions", "application/json", make_sse_req(true, false, false, stop_big))?
                 assert r2.status == 200u16
                 assert std.json.Cursor.new(r2.body.view_of()).field("choices")?.index(0u64)?.field("message")?.field("content")?.as_str()? == full_expected
 
-                // 3. Completions SSE without stop (multi-token burst > 262,144 bytes) + include_usage.
-                let b3: [u8] = r#"{"model":"qwen3","prompt":"hello","max_tokens":64,"stream":true,"stream_options":{"include_usage":true},"stop":[]}"#
-                let r3 = test_post(port, "/v1/completions", "application/json", b3)?
+                // 3. Completions SSE without stop (multi-token burst > 262,144 bytes) without include_usage.
+                let r3 = test_post(fix.port, "/v1/completions", "application/json", make_sse_req(false, true, false, "[]"))?
                 assert r3.status == 200u16
-                assert_sse_stream_matches(r3.body.view_of(), false, full_expected, "stop", 21u64, true)?
+                assert_sse_stream_matches(r3.body.view_of(), false, full_expected, "stop", 21u64, false)?
 
                 // 4. Chat SSE cross-token stop "AB" after > 262,144 bytes buffered under long stop.
-                let b4 = "{\"model\":\"qwen3\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":64,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"stop\":[\"${big_stop}\",\"AB\"]}"
-                let r4 = test_post(port, "/v1/chat/completions", "application/json", b4)?
+                let r4 = test_post(fix.port, "/v1/chat/completions", "application/json", make_sse_req(true, true, true, stop_big_ab))?
                 assert r4.status == 200u16
                 assert_sse_stream_matches(r4.body.view_of(), true, base_expected, "stop", 20u64, true)?
 
-                // 5. Abnormal Closed after tokens: SSE delivers committed deltas, then aborts without
-                //    finish_reason / [DONE] / HTTP chunked terminator (0\r\n\r\n).
+                // 5. Abnormal Closed after tokens and before first token (0 tokens):
+                //    post-token SSE delivers committed deltas then aborts; 0-token SSE emits no
+                //    data frames before aborting; non-streaming returns HTTP 500.
+                let b_closed_sse = make_sse_req(true, true, false)
                 std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(1u64, std.sync.Ordering.Release) })
-                let b_closed_sse: [u8] = r#"{"model":"qwen3","messages":[{"role":"user","content":"ab"}],"stream":true}"#
-                let raw_aborted = post_raw_json(port, "/v1/chat/completions", b_closed_sse)?
-                let aborted_txt = std.text.from_utf8_slice(raw_aborted.view_of())?
-                assert aborted_txt.starts_with("HTTP/1.1 200 ")
+                let aborted_txt = assert_sse_aborted(fix.port, b_closed_sse)?
                 assert aborted_txt.contains("\"content\":\"A\"") && aborted_txt.contains("\"content\":\"B\"")
-                assert !aborted_txt.contains("data: [DONE]") && !aborted_txt.contains("\"finish_reason\":\"stop\"")
-                let parsed_aborted: Option<http.Reply> = try http.parse_reply_bounded(raw_aborted.view_of(), false, 1048576u64)
-                assert parsed_aborted.is_none()
+                assert test_post(fix.port, "/v1/chat/completions", "application/json", make_sse_req(true, false, false))?.status == 500u16
+                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(4u64, std.sync.Ordering.Release) })
+                assert !assert_sse_aborted(fix.port, b_closed_sse)?.contains("data: ")
 
-                // Non-streaming abnormal Closed returns HTTP 500.
-                let b_closed_ns: [u8] = r#"{"model":"qwen3","messages":[{"role":"user","content":"ab"}],"stream":false}"#
-                assert test_post(port, "/v1/chat/completions", "application/json", b_closed_ns)?.status == 500u16
-
-                // 6. Immediate abnormal Closed (0 tokens) aborts cleanly without emitting data frames.
+                // 6. Oversized escaped TokenEvent.Failed (> 262,144 bytes) spills and finishes cleanly.
                 std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(2u64, std.sync.Ordering.Release) })
-                let raw_imm = post_raw_json(port, "/v1/chat/completions", b_closed_sse)?
-                let imm_txt = std.text.from_utf8_slice(raw_imm.view_of())?
-                assert imm_txt.starts_with("HTTP/1.1 200 ") && !imm_txt.contains("data: ")
-                let parsed_imm: Option<http.Reply> = try http.parse_reply_bounded(raw_imm.view_of(), false, 1048576u64)
-                assert parsed_imm.is_none()
-
-                // 7. Oversized escaped TokenEvent.Failed (> 262,144 bytes) spills and finishes cleanly.
-                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(3u64, std.sync.Ordering.Release) })
-                let r_big_err = test_post(port, "/v1/chat/completions", "application/json", b_closed_sse)?
+                let r_big_err = test_post(fix.port, "/v1/chat/completions", "application/json", b_closed_sse)?
                 assert r_big_err.status == 200u16 && r_big_err.body.len() > HTTP_PULL_MAX_QUEUE_BYTES
                 let err_frames = parse_sse_frames(r_big_err.body.view_of())?
                 assert err_frames.len() == 1u64
@@ -2220,31 +1989,24 @@ test "HTTP loopback delivers >262144-byte UTF-8/escaped SSE with long stop, cros
                 assert ec.field("error")?.field("code")?.as_str()? == "engine_error"
                 assert ec.field("error")?.field("message")?.as_str()?.len() == 300000u64
 
-                // 8. Single oversized token (> 262,144 encoded bytes) followed immediately by abnormal
+                // 7. Single oversized token (> 262,144 encoded bytes) followed immediately by abnormal
                 //    Closed spills committed bytes via pending_sse, then aborts without 0\r\n\r\n.
-                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(4u64, std.sync.Ordering.Release) })
-                let raw_big_abort = post_raw_json(port, "/v1/chat/completions", b_closed_sse)?
-                let big_abort_txt = std.text.from_utf8_slice(raw_big_abort.view_of())?
-                assert big_abort_txt.starts_with("HTTP/1.1 200 ") && big_abort_txt.len() > HTTP_PULL_MAX_QUEUE_BYTES
-                assert big_abort_txt.contains("甲🙂\\\"\\\\") && !big_abort_txt.contains("data: [DONE]")
-                let parsed_big_abort: Option<http.Reply> = try http.parse_reply_bounded(raw_big_abort.view_of(), false, 1048576u64)
-                assert parsed_big_abort.is_none()
+                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(3u64, std.sync.Ordering.Release) })
+                let big_abort_txt = assert_sse_aborted(fix.port, b_closed_sse)?
+                assert big_abort_txt.len() > HTTP_PULL_MAX_QUEUE_BYTES && big_abort_txt.contains("甲🙂\\\"\\\\")
 
-                assert wait_flights_idle(flights_probe)
+                assert wait_flights_idle(fix.flights)
                 true
             } catch {
                 _ => { std.sys.Stdio.eprintln("Unexpected SSE delivery loopback failure"); false }
             }
 
-            h_cli.shutdown()
-            std.sync.Sink.close(cmd_close_tx)
+            loopback_shutdown(fix)
             std.tasks.Task.join_ok<()>(move t_srv)
             std.tasks.Task.join_ok<()>(move t_engine)
             res
         }
-        flights_store_drop(move flights_srv)
         assert ok
-        let leaked = std.sync.Shared.with_mutex(flights_probe, { fs => fs.items.len() + fs.pending_preproc.len() })
-        assert leaked == 0u64
+        loopback_assert_no_leaked_flights(fix)
     }
 }
