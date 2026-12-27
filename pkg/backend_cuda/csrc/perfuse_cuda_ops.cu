@@ -1821,6 +1821,9 @@ struct StepMetadata {
 #include "tiered_slot_cache.cuh"
 #include "qwen4_offload.cuh"
 #include "qwen4.cuh"
+#define PERFUSE_QWEN4_GROUPED_EXEC 1
+#include "qwen4_grouped_prefill.cuh"
+#undef PERFUSE_QWEN4_GROUPED_EXEC
 #include "qwen4_mtp.cuh"
 #include "qwen4_mtp_rounds.cuh"
 #include "qwen4_dflash2.cuh"
@@ -2030,6 +2033,7 @@ struct Qwen3CudaState {
     bool use_exl3 = false;
     std::unique_ptr<qwen4::OffloadPool> qwen4_offload;
     std::unique_ptr<qwen4::Engine> qwen4;
+    qwen4::grouped_prefill::GroupedPrefillState qwen4_grouped_prefill;
     std::unique_ptr<qwen4_mtp::Engine> qwen4_mtp;
     std::unique_ptr<qwen4_mtp::RoundsEngine> qwen4_mtp_rounds;
     std::unique_ptr<qwen4_dflash2::DFlash2Engine> qwen4_dflash2;
@@ -2189,6 +2193,7 @@ struct Qwen3CudaState {
         qwen4_dflash2.reset();
         qwen4_mtp_rounds.reset();
         qwen4_mtp.reset();
+        qwen4_grouped_prefill.destroy();
         qwen4.reset();
         embed_tokens.reset();
         raw_weights.clear();
@@ -3657,8 +3662,14 @@ struct Qwen3CudaState {
         const size_t blocks = (num_seqs - 1) * stride + max_blocks_per_seq;
         const size_t ensure_blocks = use_qwen4_decode_graph ? num_seqs * stride : blocks;
         const size_t bytes = StepMetadata::bytes(T, NS, num_seqs, blocks);
+        uint32_t grouped_micro_chunk = 0;
+        const bool use_grouped_prefill = qwen4 && !qwen4_mtp && !qwen4_dflash2 &&
+            qwen4_grouped_prefill.can_use(
+                *qwen4, qwen4_offload.get(), T, num_seqs, vision_len,
+                prev_sample_slots_ptr, prev_sample_slots_len, grouped_micro_chunk);
         if (qwen4) {
-            qwen4->ensure_scratchpads(*this, T, NS, num_seqs, ensure_blocks);
+            const size_t scratch_T = use_grouped_prefill ? static_cast<size_t>(grouped_micro_chunk) : T;
+            qwen4->ensure_scratchpads(*this, scratch_T, NS, num_seqs, ensure_blocks, nullptr, T);
             if (qwen4_mtp) {
                 const size_t hidden_bytes = T * qwen4->cfg.hc_count * cfg.hidden_size * sizeof(__half);
                 if (qwen4->mtp_target_hidden.ensure(hidden_bytes)) qwen4->invalidate_decode();
@@ -3828,9 +3839,16 @@ struct Qwen3CudaState {
                     }
                 }
             }
-            qwen4->forward(*this, next_slot, static_cast<int>(T), static_cast<int>(num_seqs),
-                           static_cast<int>(stride), static_cast<int>(NS), max_ctx_len, max_q_len, media,
-                           defer_sample);
+            if (use_grouped_prefill) {
+                qwen4::grouped_prefill::run_layer_grouped_prefill(
+                    qwen4_grouped_prefill, *qwen4, *this, next_slot,
+                    static_cast<int>(T), static_cast<int>(stride), static_cast<int>(NS),
+                    context_lens_ptr[0], sample_token_indices_ptr, defer_sample);
+            } else {
+                qwen4->forward(*this, next_slot, static_cast<int>(T), static_cast<int>(num_seqs),
+                               static_cast<int>(stride), static_cast<int>(NS), max_ctx_len, max_q_len, media,
+                               defer_sample);
+            }
             if (qwen4_mtp) qwen4->mtp_target_hidden_rows = static_cast<int>(T);
         } else if (graph) {
             prepare_step_penalties();
@@ -3919,6 +3937,15 @@ struct Qwen3CudaState {
         check_cuda(cudaEventRecord(slot.copied, copy_stream), "record copy");
         } catch (...) {
             if (q4_state_mutated && qwen4) {
+                if (qwen4->ple_stream) {
+                    (void)cudaStreamSynchronize(qwen4->ple_stream);
+                }
+                if (use_grouped_prefill) {
+                    (void)cudaStreamSynchronize(stream);
+                    (void)cudaStreamSynchronize(copy_stream);
+                    qwen4_grouped_prefill.on_step_collected(next_slot);
+                    qwen4_grouped_prefill.release_transient_vram();
+                }
                 for (size_t s = 0; s < num_seqs; ++s) {
                     const uint64_t sid = seq_ids_ptr[s];
                     qwen4->set_committed_len(sid, 0u);
@@ -3954,6 +3981,7 @@ struct Qwen3CudaState {
         StepSlot& slot = slots[index];
         slot.pending = false;
         cudaError_t sync_rc = cudaEventSynchronize(slot.copied);
+        if (qwen4) qwen4_grouped_prefill.on_step_collected(index);
         if (sync_rc != cudaSuccess) {
             if (qwen4_mtp_rounds && qwen4_mtp) qwen4_mtp->poisoned = true;
             if (qwen4_dflash2_rounds) qwen4_dflash2_rounds->poisoned = true;
@@ -4927,6 +4955,15 @@ int32_t perfuse_cuda_plan_qwen4_offload(
     }
 }
 
+int32_t perfuse_cuda_supports_grouped_prefill(uint64_t handle) {
+    if (!handle) return 0;
+    auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+    if (!state->finalized || !state->qwen4 || !state->qwen4_offload) return 0;
+    if (state->qwen4_mtp || state->qwen4_dflash2) return 0;
+    if (state->qwen4_offload->layers.empty() || !state->qwen4_offload->expert_staging.ptr) return 0;
+    return 1;
+}
+
 int32_t perfuse_cuda_configure_qwen4_mtp(uint64_t handle) {
     clear_error();
     if (!handle) { set_error("invalid model handle"); return -1; }
@@ -5562,6 +5599,7 @@ int32_t perfuse_cuda_trim_working_pool(uint64_t handle, uint32_t keep_slots, uin
         if (state->qwen4 && state->qwen4->ple_stream) {
             check_cuda(cudaStreamSynchronize(state->qwen4->ple_stream), "sync ple stream before trim working pool");
         }
+        state->qwen4_grouped_prefill.release_transient_vram();
         const size_t before_bytes = state->working_pool_allocated_bytes();
         const int keep = static_cast<int>(std::min<uint32_t>(keep_slots, static_cast<uint32_t>(INT_MAX)));
         bool trimmed = false;
@@ -6472,6 +6510,160 @@ int32_t perfuse_cuda_qwen4_test_copy_dflash_aux_hidden(
         check_cuda(cudaStreamSynchronize(state->stream), "sync stream before copy dflash aux hidden");
         check_cuda(cudaMemcpy(dst, q4.dflash_aux_hidden.ptr, need * sizeof(uint16_t),
                               cudaMemcpyDeviceToHost), "copy dflash aux hidden D2H");
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_qwen4_test_configure_grouped_prefill(
+    uint64_t handle,
+    uint32_t micro_chunk_override,
+    uint32_t macro_chunk_override,
+    uint64_t staging_budget_override,
+    int32_t force_mode
+) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        if (!state->qwen4) throw std::runtime_error("grouped prefill config requires Qwen4");
+        auto& cfg = state->qwen4_grouped_prefill.config;
+        cfg.micro_chunk_override = micro_chunk_override;
+        cfg.macro_chunk_override = macro_chunk_override;
+        cfg.staging_budget_override = staging_budget_override;
+        cfg.force_mode = force_mode;
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_qwen4_test_grouped_prefill_stats(
+    uint64_t handle,
+    uint64_t* out_grouped_calls,
+    uint64_t* out_grouped_expert_h2d_bytes,
+    uint64_t* out_standard_expert_h2d_bytes,
+    uint32_t* out_last_group_count,
+    uint32_t* out_last_micro_chunks
+) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        if (!state->qwen4) throw std::runtime_error("grouped prefill stats require Qwen4");
+        const auto& st_gp = state->qwen4_grouped_prefill.stats;
+        if (out_grouped_calls) *out_grouped_calls = st_gp.grouped_calls;
+        if (out_grouped_expert_h2d_bytes) *out_grouped_expert_h2d_bytes = st_gp.grouped_expert_h2d_bytes;
+        if (out_standard_expert_h2d_bytes) {
+            *out_standard_expert_h2d_bytes = state->qwen4_offload
+                ? state->qwen4_offload->standard_prefetch_h2d_bytes : 0ULL;
+        }
+        if (out_last_group_count) *out_last_group_count = st_gp.last_group_count;
+        if (out_last_micro_chunks) *out_last_micro_chunks = st_gp.last_micro_chunks;
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_qwen4_test_copy_logits(
+    uint64_t handle, uint16_t* dst, size_t dst_elems
+) {
+    clear_error();
+    if (!handle || !dst) { set_error("invalid handle or dst"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        check_cuda(cudaStreamSynchronize(state->stream), "sync before copy logits");
+        if (dst_elems * sizeof(uint16_t) > state->logits_buf.bytes) {
+            throw std::runtime_error("copy_logits request exceeds logits_buf");
+        }
+        check_cuda(cudaMemcpy(dst, state->logits_buf.ptr, dst_elems * sizeof(uint16_t),
+                              cudaMemcpyDeviceToHost), "copy logits D2H");
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_qwen4_test_copy_seq_state(
+    uint64_t handle,
+    uint64_t seq_id,
+    uint16_t* out_gdn_conv, size_t gdn_conv_elems,
+    float* out_gdn_rec, size_t gdn_rec_elems,
+    uint16_t* out_qsa_pooled_k, size_t qsa_pooled_elems,
+    uint8_t* out_kv_k, size_t kv_k_bytes,
+    uint8_t* out_kv_v, size_t kv_v_bytes
+) {
+    clear_error();
+    if (!handle) { set_error("invalid handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        if (!state->qwen4) throw std::runtime_error("copy_seq_state requires Qwen4");
+        auto& q4 = *state->qwen4;
+        const int slot = q4.find_seq_slot(seq_id);
+        if (slot < 0) throw std::runtime_error("seq_id not found");
+        check_cuda(cudaStreamSynchronize(state->stream), "sync before copy_seq_state");
+        if (out_gdn_conv && gdn_conv_elems > 0 && q4.num_gdn_layers > 0) {
+            const size_t slot_elems = q4.gdn_conv_slot_bytes() / sizeof(uint16_t);
+            if (gdn_conv_elems < static_cast<size_t>(q4.num_gdn_layers) * slot_elems) {
+                throw std::runtime_error("gdn_conv buffer too small");
+            }
+            for (int g = 0; g < q4.num_gdn_layers; ++g) {
+                check_cuda(cudaMemcpy(
+                    out_gdn_conv + static_cast<size_t>(g) * slot_elems,
+                    q4.gdn_conv_states[g].as<uint16_t>() + static_cast<size_t>(slot) * slot_elems,
+                    slot_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "copy gdn conv");
+            }
+        }
+        if (out_gdn_rec && gdn_rec_elems > 0 && q4.num_gdn_layers > 0) {
+            const size_t slot_elems = q4.gdn_rec_slot_bytes() / sizeof(float);
+            if (gdn_rec_elems < static_cast<size_t>(q4.num_gdn_layers) * slot_elems) {
+                throw std::runtime_error("gdn_rec buffer too small");
+            }
+            for (int g = 0; g < q4.num_gdn_layers; ++g) {
+                check_cuda(cudaMemcpy(
+                    out_gdn_rec + static_cast<size_t>(g) * slot_elems,
+                    q4.gdn_rec_states[g].as<float>() + static_cast<size_t>(slot) * slot_elems,
+                    slot_elems * sizeof(float), cudaMemcpyDeviceToHost), "copy gdn rec");
+            }
+        }
+        if (out_qsa_pooled_k && qsa_pooled_elems > 0 && q4.qsa_active && q4.num_full_layers > 0) {
+            const size_t layer_elems = q4.qsa_pooled_k_cache[0].bytes / sizeof(uint16_t);
+            if (qsa_pooled_elems < static_cast<size_t>(q4.num_full_layers) * layer_elems) {
+                throw std::runtime_error("qsa_pooled_k buffer too small");
+            }
+            for (int f = 0; f < q4.num_full_layers; ++f) {
+                check_cuda(cudaMemcpy(
+                    out_qsa_pooled_k + static_cast<size_t>(f) * layer_elems,
+                    q4.qsa_pooled_k_cache[f].ptr,
+                    layer_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "copy qsa pooled k");
+            }
+        }
+        if (out_kv_k && kv_k_bytes > 0 && !state->k_cache.empty()) {
+            const size_t layer_b = state->k_cache[0].bytes;
+            if (kv_k_bytes < static_cast<size_t>(q4.num_full_layers) * layer_b) {
+                throw std::runtime_error("kv_k buffer too small");
+            }
+            for (int f = 0; f < q4.num_full_layers; ++f) {
+                check_cuda(cudaMemcpy(out_kv_k + static_cast<size_t>(f) * layer_b,
+                                      state->k_cache[f].ptr, layer_b, cudaMemcpyDeviceToHost), "copy kv_k");
+            }
+        }
+        if (out_kv_v && kv_v_bytes > 0 && !state->v_cache.empty()) {
+            const size_t layer_b = state->v_cache[0].bytes;
+            if (kv_v_bytes < static_cast<size_t>(q4.num_full_layers) * layer_b) {
+                throw std::runtime_error("kv_v buffer too small");
+            }
+            for (int f = 0; f < q4.num_full_layers; ++f) {
+                check_cuda(cudaMemcpy(out_kv_v + static_cast<size_t>(f) * layer_b,
+                                      state->v_cache[f].ptr, layer_b, cudaMemcpyDeviceToHost), "copy kv_v");
+            }
+        }
         return 0;
     } catch (const std::exception& e) {
         set_error(e.what());

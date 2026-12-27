@@ -73,6 +73,7 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_kv.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/tiered_slot_cache.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_offload.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_grouped_prefill.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_hc_small.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_moe_small.cuh"
@@ -139,6 +140,7 @@ add_perfuse_cuda_so_test(logit_mask logit_mask.cuh philox.cuh sampling.cuh)
 add_perfuse_cuda_so_test(state_cache
     kv_transfer.cuh state_cache.cuh qwen4_kv.cuh tiered_slot_cache.cuh perfuse_cuda_ops.h)
 add_perfuse_cuda_so_test(concurrent perfuse_cuda_ops.h)
+add_perfuse_cuda_so_test(grouped_prefill qwen4_grouped_prefill.cuh qwen4_offload.cuh tiered_slot_cache.cuh perfuse_cuda_ops.h)
 
 set(DFLASH2_TEST "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test_cuda_dflash2.cu")
 add_custom_command(

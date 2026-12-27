@@ -3821,6 +3821,7 @@ struct Engine {
         std::vector<int32_t> r2(n), bk(n);
         tab.uniform = (n > 0);
         tab.all_resident = (n > 0);
+        bool all_single_part = (n > 0);
         if (n > 0) {
             tab.uniform_rate2 = mats[0].rate2;
             tab.uniform_book = mats[0].codebook;
@@ -3832,6 +3833,7 @@ struct Engine {
             r2[i] = mats[i].rate2;
             bk[i] = mats[i].codebook;
             if (r2[i] != tab.uniform_rate2 || bk[i] != tab.uniform_book) tab.uniform = false;
+            if (mats[i].parts() != 1) all_single_part = false;
             if (!mats[i].trellis.owned || mats[i].parts() != 1) tab.all_resident = false;
             if (mats[i].suh.bytes != 2048 * sizeof(fp16)) compute_suh_rms = false;
         }
@@ -3845,7 +3847,9 @@ struct Engine {
         check_cuda(cudaMemcpy(tab.svh.ptr, sv.data(), n * sizeof(const fp16*), cudaMemcpyHostToDevice), "upload expert svh ptrs");
         check_cuda(cudaMemcpy(tab.rate2.ptr, r2.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice), "upload expert rates");
         check_cuda(cudaMemcpy(tab.book.ptr, bk.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice), "upload expert books");
-        if (compute_suh_rms && moe_int8_compatible(tab)) {
+        const bool staged_resident = (stage != nullptr) && all_single_part;
+        const bool int8_shape_ok = tab.uniform && exl3::is_mul1_sub4(tab.uniform_rate2) && tab.uniform_book == 2;
+        if (compute_suh_rms && int8_shape_ok && (tab.all_resident || staged_resident)) {
             tab.suh_rms.ensure(n * sizeof(float));
             moe_int8_suh_rms_kernel<<<static_cast<unsigned>(n), 256, 0, stream>>>(
                 tab.suh.as<const fp16*>(), tab.suh_rms.as<float>(), 2048);
@@ -3870,8 +3874,11 @@ struct Engine {
         staged.svh = DeviceBuf::view(tab.svh.ptr, tab.svh.bytes);
         staged.rate2 = DeviceBuf::view(tab.rate2.ptr, tab.rate2.bytes);
         staged.book = DeviceBuf::view(tab.book.ptr, tab.book.bytes);
+        if (tab.suh_rms.ptr) {
+            staged.suh_rms = DeviceBuf::view(tab.suh_rms.ptr, tab.suh_rms.bytes);
+        }
         staged.uniform = tab.uniform;
-        staged.all_resident = false;
+        staged.all_resident = staged_resident;
         staged.uniform_rate2 = tab.uniform_rate2;
         staged.uniform_book = tab.uniform_book;
     }
@@ -4040,7 +4047,7 @@ struct Engine {
             ly.exp_up.push_back(st.load_exl3({ep + "up_proj", MOE_I}, static_cast<int>(H)));
             ly.exp_down.push_back(st.load_exl3({ep + "down_proj", H}, static_cast<int>(MOE_I)));
         }
-        const bool want_int8_rms = allow_int8 && moe_int8_supported && !stage &&
+        const bool want_int8_rms = allow_int8 && moe_int8_supported &&
             H == 2048 && MOE_I == 512 && cfg.num_experts_per_tok == 8;
         build_ptr_table(ly.exp_gate, ly.direct.gate, ly.staged.gate, stage, st.stream, want_int8_rms);
         build_ptr_table(ly.exp_up, ly.direct.up, ly.staged.up, stage, st.stream, want_int8_rms);
@@ -4331,7 +4338,8 @@ struct Engine {
 
     template <typename State>
     void ensure_scratchpads(State& st, size_t T, size_t NS, size_t num_seqs, size_t bt_elems,
-                            VerifyCapture* verify = nullptr) try {
+                            VerifyCapture* verify = nullptr, size_t full_T = 0) try {
+        const size_t meta_T = full_T > T ? full_T : T;
         const size_t H = model_cfg.hidden_size;
         const size_t HC = cfg.hc_count;
         const size_t HC_H = HC * H;
@@ -4376,7 +4384,7 @@ struct Engine {
         ensure_dflash_aux_capacity(static_cast<int>(T));
 
         if (has_ple) {
-            size_t ple_bytes = T * ngram.num_heads * ngram.row_words * sizeof(uint16_t);
+            size_t ple_bytes = meta_T * ngram.num_heads * ngram.row_words * sizeof(uint16_t);
             if (ple_stream && (ple_bytes > d_ple_packed[0].bytes || ple_bytes > d_ple_packed[1].bytes)) {
                 check_cuda(cudaStreamSynchronize(ple_stream), "sync ple before ple_packed grow");
             }
@@ -4449,7 +4457,7 @@ struct Engine {
         }
         moved |= d_seq_slots.ensure(num_seqs * sizeof(int32_t));
         moved |= d_seq_resets.ensure(num_seqs * sizeof(uint8_t));
-        moved |= st.d_meta_packed.ensure(StepMetadata::bytes(T, NS, num_seqs, bt_elems));
+        moved |= st.d_meta_packed.ensure(StepMetadata::bytes(meta_T, NS, num_seqs, bt_elems));
         if (moved) invalidate_decode();
     } catch (...) {
         // Target and MTP share buffers. A failed allocation can free a captured pointer.
@@ -5347,7 +5355,7 @@ struct Engine {
     void run_moe_sublayer(State& st, const Qwen4Layer& ly, float* streams, int T,
                           bool apply_prev = false, bool defer_apply = false, bool verify = false,
                           cudaEvent_t prefetched = nullptr, hc_prefill::ResidualLayout layout = {},
-                          bool int8 = false) {
+                          bool int8 = false, const RoutedExperts* routed_override = nullptr) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
         const int MOE_I = static_cast<int>(cfg.moe_intermediate_size);
@@ -5365,15 +5373,16 @@ struct Engine {
         const MoeView mv = moe_view(static_cast<size_t>(T), st.exl_scratch.partial.bytes, stage_scratch.ptr);
 
         const auto* x = sublayer_in.as<fp16>();
-        const auto fork = mv.separate_shared && !prefetched && (verify || T == 1)
+        const auto fork = mv.separate_shared && !prefetched && !routed_override && (verify || T == 1)
             ? GraphEntry::capture_tail(st.stream) : nullptr;
         run_moe_router(st, x, ly.router_gate.as<fp16>(), mv, T, H, E, K, verify);
 
         if (prefetched) {
             check_cuda(cudaStreamWaitEvent(st.stream, prefetched, 0), "wait for expert prefetch");
         }
+        const RoutedExperts& active_experts = routed_override ? *routed_override : (prefetched ? ly.staged : ly.direct);
         const bool independent = run_moe_routed_experts(
-            st, prefetched ? ly.staged : ly.direct, mv, T, H, MOE_I, E, K, verify, int8 && !prefetched);
+            st, active_experts, mv, T, H, MOE_I, E, K, verify, int8);
 
         GraphEntry::capture_sibling(st.stream, independent ? fork : nullptr, [&] {
             if (!exl3::project_pair(st.stream, ly.sh_gate_proj, ly.sh_up_proj, T, H, x, st.exl_scratch, mv.sh_act, nullptr, verify)) {
@@ -5428,6 +5437,149 @@ struct Engine {
         if (st.lm_head.quantized.empty()) {
             (void)st.get_or_create_plan(B, V, H, false);
         }
+    }
+
+    template <typename State>
+    void run_decoder_layer_attn_gdn(
+        State& st,
+        const Qwen4Layer& ly,
+        float* streams,
+        const StepMetadata& meta,
+        const int32_t* seq_slots_dev,
+        const uint8_t* seq_resets_dev,
+        int T,
+        int num_seqs,
+        int max_blocks_stride,
+        bool use_qsa_sparse,
+        uint32_t max_q_len,
+        bool capture,
+        const VerifyCapture* verify,
+        const vision::Batch* media,
+        bool pending_apply,
+        bool fuse_hc_apply,
+        bool int8,
+        bool compact,
+        bool decode_math,
+        int tap_slot
+    ) {
+        const int H = static_cast<int>(model_cfg.hidden_size);
+        const int NK = static_cast<int>(cfg.linear_num_key_heads);
+        const int NV = static_cast<int>(cfg.linear_num_value_heads);
+        const int DV = static_cast<int>(cfg.linear_value_head_dim);
+        const float eps = model_cfg.rms_norm_eps;
+
+        if (ly.is_full) {
+            const bool is_tiered = tiered_kv_active();
+            const auto tiered_view = is_tiered ? tiered_kv[ly.full_idx].view() : tiered_cache::TieredKvLayerView{};
+            run_full_attention_sublayer(
+                st, ly,
+                is_tiered ? static_cast<void*>(tiered_view.gpu_k) : st.k_cache[ly.full_idx].ptr,
+                is_tiered ? static_cast<void*>(tiered_view.gpu_v) : st.v_cache[ly.full_idx].ptr,
+                qsa_active ? qsa_raw_k_hist[ly.full_idx].as<fp16>() : nullptr,
+                qsa_hist_len,
+                qsa_active ? qsa_pooled_k_cache[ly.full_idx].as<fp16>() : nullptr,
+                streams, meta, seq_slots_dev, T, num_seqs, max_blocks_stride, use_qsa_sparse, max_q_len,
+                decode_math ? AttentionPass::Verify : AttentionPass::Target,
+                media ? media->grid : nullptr, qsa_pos_cache.as<QsaRopePos>(),
+                pending_apply, fuse_hc_apply, int8, compact,
+                is_tiered ? &tiered_view : nullptr, tap_slot);
+            return;
+        }
+
+        if (pending_apply) {
+            run_hc_apply_and_mix(st, ly.attn_hc, streams, sublayer_out.as<float>(),
+                                 T, sublayer_in.as<fp16>(), hc_post.as<float>(), {compact, compact});
+        } else {
+            run_hc_mix(st, ly.attn_hc, streams, T, sublayer_in.as<fp16>(), hc_post.as<float>(), decode_math);
+        }
+        if (tap_slot >= 0) {
+            capture_dflash_tap(st.stream, T, tap_slot);
+        }
+
+        const GdnView gdn = gdn_view(static_cast<size_t>(T), static_cast<size_t>(num_seqs), stage_scratch.ptr);
+
+        fp16* qkv_raw_dst = verify
+            ? (verify->saved_gdn_qkv_raw + static_cast<size_t>(ly.gdn_idx) * verify->max_k * fdim_qkv)
+            : gdn.qkv_raw;
+        fp16* qkv_conv_dst = verify
+            ? (verify->saved_gdn_qkv_conv + static_cast<size_t>(ly.gdn_idx) * verify->max_k * fdim_qkv)
+            : gdn.qkv_conv;
+        float* beta_dst = verify
+            ? (verify->saved_gdn_beta + static_cast<size_t>(ly.gdn_idx) * verify->max_k * NV)
+            : gdn.beta;
+        float* g_dst = verify
+            ? (verify->saved_gdn_g + static_cast<size_t>(ly.gdn_idx) * verify->max_k * NV)
+            : gdn.g;
+
+        project_rows(st, ly.gdn_qkv, T, H, sublayer_in.as<fp16>(), qkv_raw_dst, int8, decode_math);
+
+        const int gdn_ksize = static_cast<int>(cfg.linear_conv_kernel_dim);
+        const bool use_prefill_conv = !verify && !capture && T >= gdn_prefill::PREFILL_THRESHOLD &&
+            max_q_len >= 24 && gdn_ksize == 4 && (fdim_qkv & 3) == 0;
+        auto project_z = [&] {
+            project_rows(st, ly.gdn_z, T, H, sublayer_in.as<fp16>(), gdn.z, int8, decode_math);
+        };
+        auto convolve = [&] {
+            launch_gdn_ba_gate_conv1d(
+                st.stream, sublayer_in.as<fp16>(), ly.gdn_b.as<fp16>(), ly.gdn_a.as<fp16>(),
+                ly.gdn_dt_bias.as<fp16>(), ly.gdn_a_log.as<fp16>(), beta_dst, g_dst,
+                qkv_raw_dst, ly.gdn_conv1d.as<fp16>(), qkv_conv_dst,
+                gdn_conv_states[ly.gdn_idx].as<fp16>(),
+                meta.starts, seq_slots_dev, seq_resets_dev,
+                T, num_seqs, H, NV, fdim_qkv, gdn_ksize, !verify, use_prefill_conv);
+        };
+
+        if (verify) {
+            // Replay inputs live outside the stage workspace, so Z can run alongside the scan.
+            auto fork = GraphEntry::capture_tail(st.stream);
+            project_z();
+            GraphEntry::capture_sibling(st.stream, fork, [&] {
+                convolve();
+                gdn_recurrent_scan_d128_kernel<false><<<dim3(num_seqs, NV, 4), dim3(32, 4), 0, st.stream>>>(
+                    qkv_conv_dst, beta_dst, g_dst,
+                    gdn_rec_states[ly.gdn_idx].as<float>(), gdn.core_out,
+                    meta.starts, seq_slots_dev, seq_resets_dev, NK, NV);
+                check_cuda(cudaGetLastError(), "gdn_recurrent_scan_d128_kernel");
+            });
+        } else {
+            convolve();
+            // Image features amplify rounding in the FP16 chunk factors.
+            // Use the FP32 recurrence while a batch contains image rows.
+            if (!capture && !media && max_q_len >= gdn_prefill::CHUNK_SIZE &&
+                NK > 0 && (NV % NK) == 0) {
+                check_cuda(gdn_prefill::launch_chunk_scan_d128(
+                    st.stream, gdn.prefill,
+                    qkv_conv_dst, beta_dst, g_dst,
+                    gdn_rec_states[ly.gdn_idx].as<float>(), gdn.core_out,
+                    meta.starts, seq_slots_dev, seq_resets_dev,
+                    T, num_seqs, NK, NV), "gdn_prefill::launch_chunk_scan_d128");
+            } else {
+                gdn_recurrent_scan_d128_kernel<true><<<dim3(num_seqs, NV, 4), dim3(32, 4), 0, st.stream>>>(
+                    qkv_conv_dst, beta_dst, g_dst,
+                    gdn_rec_states[ly.gdn_idx].as<float>(), gdn.core_out,
+                    meta.starts, seq_slots_dev, seq_resets_dev, NK, NV);
+                check_cuda(cudaGetLastError(), "gdn_recurrent_scan_d128_kernel");
+            }
+            // Z reuses the convolution scratch after the scan.
+            project_z();
+        }
+
+        if (T >= 32 && DV == 128) {
+            const size_t total_heads = static_cast<size_t>(T) * static_cast<size_t>(NV);
+            const unsigned int blocks = static_cast<unsigned int>((total_heads + 3) / 4);
+            gdn_gated_rmsnorm_warp_d128_kernel<<<blocks, 128, 0, st.stream>>>(
+                gdn.core_out, gdn.z, ly.gdn_norm.as<fp16>(),
+                gdn.normed_out, total_heads, eps, cfg.output_gate_sigmoid != 0);
+            check_cuda(cudaGetLastError(), "gdn_gated_rmsnorm_warp_d128_kernel");
+        } else {
+            gdn_gated_rmsnorm_kernel<<<dim3(T, NV), DV, 0, st.stream>>>(
+                gdn.core_out, gdn.z, ly.gdn_norm.as<fp16>(),
+                gdn.normed_out, NV, DV, eps, cfg.output_gate_sigmoid != 0);
+            check_cuda(cudaGetLastError(), "gdn_gated_rmsnorm_kernel");
+        }
+
+        project_attention_output(st, ly.gdn_out, gdn.normed_out, streams,
+                                 T, v_dim, fuse_hc_apply, int8, decode_math);
     }
 
     template <typename State>
@@ -5557,117 +5709,11 @@ struct Engine {
             const int tap_slot = (dflash_num_taps > 0 && l < 64u) ? dflash_tap_slot[l] : -1;
 
             // --- Attention / GDN sublayer ---
-            if (ly.is_full) {
-                const bool is_tiered = tiered_kv_active();
-                const auto tiered_view = is_tiered ? tiered_kv[ly.full_idx].view() : tiered_cache::TieredKvLayerView{};
-                run_full_attention_sublayer(
-                    st, ly,
-                    is_tiered ? static_cast<void*>(tiered_view.gpu_k) : st.k_cache[ly.full_idx].ptr,
-                    is_tiered ? static_cast<void*>(tiered_view.gpu_v) : st.v_cache[ly.full_idx].ptr,
-                    qsa_active ? qsa_raw_k_hist[ly.full_idx].as<fp16>() : nullptr,
-                    qsa_hist_len,
-                    qsa_active ? qsa_pooled_k_cache[ly.full_idx].as<fp16>() : nullptr,
-                    streams_buf.as<float>(), meta, seq_slots_dev, T, num_seqs, max_blocks_stride, use_qsa_sparse, max_q_len,
-                    decode_math ? AttentionPass::Verify : AttentionPass::Target,
-                    media ? media->grid : nullptr, qsa_pos_cache.as<QsaRopePos>(),
-                    pending_apply, fuse_hc_apply, int8, compact,
-                    is_tiered ? &tiered_view : nullptr, tap_slot);
-            } else {
-                if (pending_apply) {
-                    run_hc_apply_and_mix(st, ly.attn_hc, streams_buf.as<float>(), sublayer_out.as<float>(),
-                                         T, sublayer_in.as<fp16>(), hc_post.as<float>(), {compact, compact});
-                } else {
-                    run_hc_mix(st, ly.attn_hc, streams_buf.as<float>(), T, sublayer_in.as<fp16>(), hc_post.as<float>(), decode_math);
-                }
-                if (tap_slot >= 0) {
-                    capture_dflash_tap(st.stream, T, tap_slot);
-                }
-
-                const GdnView gdn = gdn_view(static_cast<size_t>(T), static_cast<size_t>(num_seqs), stage_scratch.ptr);
-
-                fp16* qkv_raw_dst = verify
-                    ? (verify->saved_gdn_qkv_raw + static_cast<size_t>(ly.gdn_idx) * verify->max_k * fdim_qkv)
-                    : gdn.qkv_raw;
-                fp16* qkv_conv_dst = verify
-                    ? (verify->saved_gdn_qkv_conv + static_cast<size_t>(ly.gdn_idx) * verify->max_k * fdim_qkv)
-                    : gdn.qkv_conv;
-                float* beta_dst = verify
-                    ? (verify->saved_gdn_beta + static_cast<size_t>(ly.gdn_idx) * verify->max_k * NV)
-                    : gdn.beta;
-                float* g_dst = verify
-                    ? (verify->saved_gdn_g + static_cast<size_t>(ly.gdn_idx) * verify->max_k * NV)
-                    : gdn.g;
-
-                project_rows(st, ly.gdn_qkv, T, H, sublayer_in.as<fp16>(), qkv_raw_dst, int8, decode_math);
-
-                const int gdn_ksize = static_cast<int>(cfg.linear_conv_kernel_dim);
-                const bool use_prefill_conv = !verify && !capture && T >= gdn_prefill::PREFILL_THRESHOLD &&
-                    max_q_len >= 24 && gdn_ksize == 4 && (fdim_qkv & 3) == 0;
-                auto project_z = [&] {
-                    project_rows(st, ly.gdn_z, T, H, sublayer_in.as<fp16>(), gdn.z, int8, decode_math);
-                };
-                auto convolve = [&] {
-                    launch_gdn_ba_gate_conv1d(
-                        st.stream, sublayer_in.as<fp16>(), ly.gdn_b.as<fp16>(), ly.gdn_a.as<fp16>(),
-                        ly.gdn_dt_bias.as<fp16>(), ly.gdn_a_log.as<fp16>(), beta_dst, g_dst,
-                        qkv_raw_dst, ly.gdn_conv1d.as<fp16>(), qkv_conv_dst,
-                        gdn_conv_states[ly.gdn_idx].as<fp16>(),
-                        meta.starts, seq_slots_dev, seq_resets_dev,
-                        T, num_seqs, H, NV, fdim_qkv, gdn_ksize, !verify, use_prefill_conv);
-                };
-
-                if (verify) {
-                    // Replay inputs live outside the stage workspace, so Z can run alongside the scan.
-                    auto fork = GraphEntry::capture_tail(st.stream);
-                    project_z();
-                    GraphEntry::capture_sibling(st.stream, fork, [&] {
-                        convolve();
-                        gdn_recurrent_scan_d128_kernel<false><<<dim3(num_seqs, NV, 4), dim3(32, 4), 0, st.stream>>>(
-                            qkv_conv_dst, beta_dst, g_dst,
-                            gdn_rec_states[ly.gdn_idx].as<float>(), gdn.core_out,
-                            meta.starts, seq_slots_dev, seq_resets_dev, NK, NV);
-                        check_cuda(cudaGetLastError(), "gdn_recurrent_scan_d128_kernel");
-                    });
-                } else {
-                    convolve();
-                    // Image features amplify rounding in the FP16 chunk factors.
-                    // Use the FP32 recurrence while a batch contains image rows.
-                    if (!capture && !media && max_q_len >= gdn_prefill::CHUNK_SIZE &&
-                        NK > 0 && (NV % NK) == 0) {
-                        check_cuda(gdn_prefill::launch_chunk_scan_d128(
-                            st.stream, gdn.prefill,
-                            qkv_conv_dst, beta_dst, g_dst,
-                            gdn_rec_states[ly.gdn_idx].as<float>(), gdn.core_out,
-                            meta.starts, seq_slots_dev, seq_resets_dev,
-                            T, num_seqs, NK, NV), "gdn_prefill::launch_chunk_scan_d128");
-                    } else {
-                        gdn_recurrent_scan_d128_kernel<true><<<dim3(num_seqs, NV, 4), dim3(32, 4), 0, st.stream>>>(
-                            qkv_conv_dst, beta_dst, g_dst,
-                            gdn_rec_states[ly.gdn_idx].as<float>(), gdn.core_out,
-                            meta.starts, seq_slots_dev, seq_resets_dev, NK, NV);
-                        check_cuda(cudaGetLastError(), "gdn_recurrent_scan_d128_kernel");
-                    }
-                    // Z reuses the convolution scratch after the scan.
-                    project_z();
-                }
-
-                if (T >= 32 && DV == 128) {
-                    const size_t total_heads = static_cast<size_t>(T) * static_cast<size_t>(NV);
-                    const unsigned int blocks = static_cast<unsigned int>((total_heads + 3) / 4);
-                    gdn_gated_rmsnorm_warp_d128_kernel<<<blocks, 128, 0, st.stream>>>(
-                        gdn.core_out, gdn.z, ly.gdn_norm.as<fp16>(),
-                        gdn.normed_out, total_heads, eps, cfg.output_gate_sigmoid != 0);
-                    check_cuda(cudaGetLastError(), "gdn_gated_rmsnorm_warp_d128_kernel");
-                } else {
-                    gdn_gated_rmsnorm_kernel<<<dim3(T, NV), DV, 0, st.stream>>>(
-                        gdn.core_out, gdn.z, ly.gdn_norm.as<fp16>(),
-                        gdn.normed_out, NV, DV, eps, cfg.output_gate_sigmoid != 0);
-                    check_cuda(cudaGetLastError(), "gdn_gated_rmsnorm_kernel");
-                }
-
-                project_attention_output(st, ly.gdn_out, gdn.normed_out, streams_buf.as<float>(),
-                                         T, v_dim, fuse_hc_apply, int8, decode_math);
-            }
+            run_decoder_layer_attn_gdn(
+                st, ly, streams_buf.as<float>(), meta, seq_slots_dev, seq_resets_dev,
+                T, num_seqs, max_blocks_stride, use_qsa_sparse, max_q_len,
+                capture, verify, media, pending_apply, fuse_hc_apply,
+                int8, compact, decode_math, tap_slot);
 
             // --- MoE MLP sublayer ---
             const bool export_this_layer = (export_layer_mask != 0) && (((export_layer_mask >> l) & 1ULL) != 0);

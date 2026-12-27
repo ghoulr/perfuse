@@ -69,6 +69,8 @@ pub const VISION_PREFER_FREE_VRAM_BYTES: u64 = 1536u64 * 1048576u64
 
 priv const DEFAULT_MAX_VISION_CACHE_BYTES: u64 = 512u64 * 1048576u64
 priv const COALESCE_MIN_SHARED_TOKENS: u64 = 256u64
+priv const GROUPED_PREFILL_MACRO_TOKENS: u64 = 16384u64
+priv const GROUPED_PREFILL_MIN_MICRO_TOKENS: u64 = 1024u64
 
 @derive(Copy)
 pub struct EngineConfig {
@@ -2619,6 +2621,51 @@ priv fn isolate_greedy_prefill(
     }
 }
 
+// Expands a standalone pure-text offloaded Qwen4 prefill into a bounded macro-chunk
+// so the CUDA backend runs MFlashKV layer-grouped prefill (loading each layer's cold
+// experts once per macro-chunk instead of once per micro-chunk).
+priv fn maybe_expand_grouped_prefill(
+    mut running: Vec<SeqState>,
+    mut cache: EngineCache,
+    model: core.LoadedModel,
+    cfg: EngineConfig,
+    waiting_empty: bool,
+) needs { core.ModelRunner } {
+    if !model.grouped_prefill || model.speculative_rounds() { return }
+    let micro = cfg.max_num_batched_tokens.to_u64()
+    if micro < GROUPED_PREFILL_MIN_MICRO_TOKENS { return }
+    if live_running_count(running) != 1u64 { return }
+
+    let idx = running.len()
+    for i in 0u64..running.len() {
+        if !running[i].resources_released {
+            idx = i
+            break
+        }
+    }
+    if idx >= running.len() { return }
+    if running[idx].step_tokens == 0u32 || decoding(running[idx]) ||
+        running[idx].generated_count > 0u32 || !running[idx].images.is_empty() ||
+        running[idx].media_pending || running[idx].sample_slot >= 0i32 ||
+        running[idx].pending_finish || running[idx].pending_error.is_some() {
+        return
+    }
+    if !waiting_empty && running[idx].fork_capture_target.is_none() { return }
+
+    let start = running[idx].num_computed.to_u64()
+    if start >= running[idx].prompt_len { return }
+    let rem = running[idx].prompt_len - start
+    let cur = running[idx].step_tokens.to_u64()
+    if rem <= cur || rem <= micro { return }
+
+    let macro_cap = std.num.min(rem, GROUPED_PREFILL_MACRO_TOKENS)
+    let take = plan_prefill_step_tokens(running[idx], start, running[idx].cached_tokens, macro_cap, cache)
+    if take <= cur || take <= micro { return }
+    if alloc_blocks_for_seq(mut running[idx], start + take, mut cache, model) {
+        running[idx].step_tokens = take.to_u32()
+    }
+}
+
 priv fn build_batch(mut running: Vec<SeqState>, bs: u32, mut batch: core.StepBatch, vocab_size: u32 = 0u32) {
     batch.clear()
     let max_blocks = 0u64
@@ -3905,6 +3952,7 @@ priv fn step_once(
     if cache.policy.needs_state_anchor() && (running.len() > 1u64 || !waiting.is_empty()) {
         isolate_greedy_prefill(mut running, mut cache, model, cfg.max_num_batched_tokens.to_u64())
     }
+    maybe_expand_grouped_prefill(mut running, mut cache, model, cfg, waiting.is_empty())
     build_batch(mut running, cache.block_size, mut batch, model.meta.config.vocab_size)
     let submit_error: Option<str> = .None
     let current = if batch.token_ids.is_empty() {
