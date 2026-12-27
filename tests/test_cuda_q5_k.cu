@@ -6,6 +6,7 @@ Build and run from the repository root after configuring CMake:
   pkg/backend_cuda/csrc/build/test_cuda_q5_k [--gguf <model.gguf>] [--bench]
 */
 
+#include "cuda_test_common.cuh"
 #include "q5_k.cuh"
 
 #include <algorithm>
@@ -25,17 +26,8 @@ Build and run from the repository root after configuring CMake:
 
 namespace {
 
-void check_cuda(cudaError_t err, const char* what) {
-    if (err != cudaSuccess) {
-        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(err));
-    }
-}
-
-void require(bool cond, const std::string& msg) {
-    if (!cond) {
-        throw std::runtime_error("Assertion failed: " + msg);
-    }
-}
+using perfuse_test::check_cuda;
+using perfuse_test::require;
 
 float fp16_bits_to_float(uint16_t h) {
     uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
@@ -104,6 +96,16 @@ void reference_row(const void* src, float* dst, int64_t k) {
             }
         }
     }
+}
+
+std::vector<float> reference_matrix(const std::vector<q5_k::Block>& blocks, int inputs, int outputs) {
+    std::vector<float> w_ref(static_cast<size_t>(outputs) * inputs);
+    const size_t nb = static_cast<size_t>(inputs / q5_k::kBlockElements);
+    for (int n = 0; n < outputs; ++n) {
+        reference_row(blocks.data() + static_cast<size_t>(n) * nb,
+                      w_ref.data() + static_cast<size_t>(n) * inputs, inputs);
+    }
+    return w_ref;
 }
 
 struct ErrorStats {
@@ -378,11 +380,7 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
         check_cuda(mat.upload(stream, blocks.data(), blocks.size() * sizeof(q5_k::Block), inputs, outputs),
                    "upload synthetic");
 
-        std::vector<float> ref(static_cast<size_t>(outputs) * inputs);
-        for (int n = 0; n < outputs; ++n) {
-            reference_row(blocks.data() + static_cast<size_t>(n) * (inputs / 256),
-                          ref.data() + static_cast<size_t>(n) * inputs, inputs);
-        }
+        std::vector<float> ref = reference_matrix(blocks, inputs, outputs);
 
         float* d_out = nullptr;
         check_cuda(cudaMalloc(&d_out, ref.size() * sizeof(float)), "cudaMalloc d_out");
@@ -439,11 +437,7 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
         double worst_abs = 0.0;
         for (auto [inputs, outputs] : shape_cases) {
             auto blocks = make_synthetic_blocks(inputs, outputs, static_cast<uint32_t>(inputs * 31 + outputs));
-            std::vector<float> w_ref(static_cast<size_t>(outputs) * inputs);
-            for (int n = 0; n < outputs; ++n) {
-                reference_row(blocks.data() + static_cast<size_t>(n) * (inputs / 256),
-                              w_ref.data() + static_cast<size_t>(n) * inputs, inputs);
-            }
+            std::vector<float> w_ref = reference_matrix(blocks, inputs, outputs);
             q5_k::Matrix mat;
             check_cuda(mat.upload(stream, blocks.data(), blocks.size() * sizeof(q5_k::Block), inputs, outputs),
                        "upload boundary");
@@ -475,50 +469,16 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
             const int outputs = 255;
             const int rows = 17;
             auto blocks = make_synthetic_blocks(inputs, outputs, 2026);
-            std::vector<float> w_ref(static_cast<size_t>(outputs) * inputs);
-            for (int n = 0; n < outputs; ++n) {
-                reference_row(blocks.data() + static_cast<size_t>(n) * (inputs / 256),
-                              w_ref.data() + static_cast<size_t>(n) * inputs, inputs);
-            }
+            std::vector<float> w_ref = reference_matrix(blocks, inputs, outputs);
             q5_k::Matrix mat;
             check_cuda(mat.upload(stream, blocks.data(), blocks.size() * sizeof(q5_k::Block), inputs, outputs),
                        "upload partial ws");
-            std::vector<float> h_x(static_cast<size_t>(rows) * inputs);
-            std::mt19937 rng(4242);
-            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-            for (float& v : h_x) v = dist(rng);
-            std::vector<float> h_ref(static_cast<size_t>(rows) * outputs, 0.0f);
-            for (int r = 0; r < rows; ++r) {
-                for (int n = 0; n < outputs; ++n) {
-                    double acc = 0.0;
-                    for (int k = 0; k < inputs; ++k) {
-                        acc += static_cast<double>(h_x[static_cast<size_t>(r) * inputs + k]) *
-                               static_cast<double>(w_ref[static_cast<size_t>(n) * inputs + k]);
-                    }
-                    h_ref[static_cast<size_t>(r) * outputs + n] = static_cast<float>(acc);
-                }
-            }
-            float* d_x = nullptr;
-            float* d_y = nullptr;
-            check_cuda(cudaMalloc(&d_x, h_x.size() * sizeof(float)), "partial ws d_x");
-            check_cuda(cudaMalloc(&d_y, h_ref.size() * sizeof(float)), "partial ws d_y");
-            check_cuda(cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * sizeof(float),
-                                       cudaMemcpyHostToDevice, stream), "partial ws copy x");
             const size_t full_ws = q5_k::recommended_workspace_bytes(rows, inputs, outputs);
             const size_t two_split_ws = static_cast<size_t>(2) * rows * outputs * sizeof(float);
             require(full_ws > two_split_ws, "expected desired split_k > 2 for partial workspace test");
-            q5_k::Workspace ws;
-            check_cuda(ws.ensure(two_split_ws), "ensure partial ws");
-            q5_k::ProjectionOptions opts;
-            opts.workspace = ws.view();
-            check_cuda(q5_k::project<float>(stream, mat, rows, d_x, d_y, opts), "project partial ws");
-            std::vector<float> h_got(h_ref.size());
-            check_cuda(cudaMemcpyAsync(h_got.data(), d_y, h_got.size() * sizeof(float),
-                                       cudaMemcpyDeviceToHost, stream), "partial ws copy y");
-            check_cuda(cudaStreamSynchronize(stream), "sync partial ws");
-            cudaFree(d_y);
-            cudaFree(d_x);
-            ErrorStats st = compare_vectors(h_got, h_ref);
+            ErrorStats st = run_projection_check<float, float>(
+                stream, mat, w_ref, rows, 0, 0, false, false, true, 4242,
+                q5_k::ComputeMode::kExactF32, two_split_ws);
             require(st.rel_l2 < 1e-5 && st.cosine > 0.9999999, "partial workspace projection failed");
             std::printf("[PASS] Partial-capacity workspace clamping (ws=%zu/%zu B, rel_l2=%.3e)\n",
                         two_split_ws, full_ws, st.rel_l2);
@@ -530,11 +490,7 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
         const int inputs = 1280;
         const int outputs = 193;
         auto blocks = make_synthetic_blocks(inputs, outputs, 777);
-        std::vector<float> w_ref(static_cast<size_t>(outputs) * inputs);
-        for (int n = 0; n < outputs; ++n) {
-            reference_row(blocks.data() + static_cast<size_t>(n) * (inputs / 256),
-                          w_ref.data() + static_cast<size_t>(n) * inputs, inputs);
-        }
+        std::vector<float> w_ref = reference_matrix(blocks, inputs, outputs);
         q5_k::Matrix mat;
         check_cuda(mat.upload(stream, blocks.data(), blocks.size() * sizeof(q5_k::Block), inputs, outputs),
                    "upload dtype");
@@ -564,11 +520,7 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
         double min_cos = 1.0;
         for (auto [inputs, outputs] : tc_shapes) {
             auto blocks = make_synthetic_blocks(inputs, outputs, static_cast<uint32_t>(inputs * 53 + outputs));
-            std::vector<float> w_ref(static_cast<size_t>(outputs) * inputs);
-            for (int n = 0; n < outputs; ++n) {
-                reference_row(blocks.data() + static_cast<size_t>(n) * (inputs / 256),
-                              w_ref.data() + static_cast<size_t>(n) * inputs, inputs);
-            }
+            std::vector<float> w_ref = reference_matrix(blocks, inputs, outputs);
             q5_k::Matrix mat;
             check_cuda(mat.upload(stream, blocks.data(), blocks.size() * sizeof(q5_k::Block), inputs, outputs),
                        "upload tc boundary");
@@ -605,11 +557,7 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
             const int outputs = 193;
             const int rows = 38;
             auto blocks = make_synthetic_blocks(inputs, outputs, 909);
-            std::vector<float> w_ref(static_cast<size_t>(outputs) * inputs);
-            for (int n = 0; n < outputs; ++n) {
-                reference_row(blocks.data() + static_cast<size_t>(n) * (inputs / 256),
-                              w_ref.data() + static_cast<size_t>(n) * inputs, inputs);
-            }
+            std::vector<float> w_ref = reference_matrix(blocks, inputs, outputs);
             q5_k::Matrix mat;
             check_cuda(mat.upload(stream, blocks.data(), blocks.size() * sizeof(q5_k::Block), inputs, outputs),
                        "upload tc ws/align");
@@ -669,11 +617,7 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
         {
             const int inputs = 1280, outputs = 193;
             auto blocks = make_synthetic_blocks(inputs, outputs, 888);
-            std::vector<float> w_ref(static_cast<size_t>(outputs) * inputs);
-            for (int n = 0; n < outputs; ++n) {
-                reference_row(blocks.data() + static_cast<size_t>(n) * (inputs / 256),
-                              w_ref.data() + static_cast<size_t>(n) * inputs, inputs);
-            }
+            std::vector<float> w_ref = reference_matrix(blocks, inputs, outputs);
             q5_k::Matrix mat;
             check_cuda(mat.upload(stream, blocks.data(), blocks.size() * sizeof(q5_k::Block), inputs, outputs),
                        "upload tc dtype");
@@ -978,61 +922,41 @@ void test_real_gguf(
                 check_cuda(cudaMalloc(&d_y, static_cast<size_t>(rows) * outputs * sizeof(float)), "bench d_y");
                 check_cuda(cudaMemsetAsync(d_x, 0, static_cast<size_t>(rows) * inputs * sizeof(float), stream), "memset");
 
-                q5_k::Workspace ws;
-                const size_t ws_bytes = q5_k::recommended_workspace_bytes(rows, inputs, outputs);
-                check_cuda(ws.ensure(ws_bytes), "bench ws");
-                q5_k::ProjectionOptions opts;
-                opts.workspace = ws.view();
-
-                for (int w = 0; w < 5; ++w) {
-                    check_cuda(q5_k::project<float>(stream, mat, rows, d_x, d_y, opts), "warmup");
-                }
                 cudaEvent_t ev0 = nullptr, ev1 = nullptr;
                 check_cuda(cudaEventCreate(&ev0), "ev0");
                 check_cuda(cudaEventCreate(&ev1), "ev1");
                 const int iters = 30;
-                check_cuda(cudaEventRecord(ev0, stream), "rec0");
-                for (int it = 0; it < iters; ++it) {
-                    check_cuda(q5_k::project<float>(stream, mat, rows, d_x, d_y, opts), "bench");
-                }
-                check_cuda(cudaEventRecord(ev1, stream), "rec1");
-                check_cuda(cudaEventSynchronize(ev1), "sync ev1");
-                float ms = 0.0f;
-                check_cuda(cudaEventElapsedTime(&ms, ev0, ev1), "elapsed");
-                const double avg_ms = static_cast<double>(ms) / iters;
-                const double gflops = (2.0 * rows * inputs * outputs) / (avg_ms * 1e6);
-                const double bw_gbs = (static_cast<double>(nbytes) +
-                                       (static_cast<double>(rows) * (inputs + outputs) * sizeof(float))) /
-                                      (avg_ms * 1e6);
-                std::printf("  [BENCH] (%4d,%5d) M=%3d ws=%6.1f KiB  %7.3f ms  %6.1f GB/s  %6.2f TFLOPS\n",
-                            inputs, outputs, rows, static_cast<double>(ws_bytes) / 1024.0,
-                            avg_ms, bw_gbs, gflops / 1000.0);
-
-                if (tc_supported && rows > q5_k::kSmallBatchMaxRows) {
-                    q5_k::Workspace tc_ws;
-                    check_cuda(tc_ws.ensure(kCohereWsBytes), "bench tc_ws");
-                    q5_k::ProjectionOptions tc_opts;
-                    tc_opts.workspace = tc_ws.view();
-                    tc_opts.compute_mode = q5_k::ComputeMode::kTensorCore;
+                auto bench_mode = [&](const char* tag, size_t ws_bytes, q5_k::ComputeMode mode) {
+                    q5_k::Workspace ws;
+                    check_cuda(ws.ensure(ws_bytes), "bench ws");
+                    q5_k::ProjectionOptions opts;
+                    opts.workspace = ws.view();
+                    opts.compute_mode = mode;
                     for (int w = 0; w < 5; ++w) {
-                        check_cuda(q5_k::project<float>(stream, mat, rows, d_x, d_y, tc_opts), "tc warmup");
+                        check_cuda(q5_k::project<float>(stream, mat, rows, d_x, d_y, opts), "warmup");
                     }
-                    check_cuda(cudaEventRecord(ev0, stream), "tc rec0");
+                    check_cuda(cudaEventRecord(ev0, stream), "rec0");
                     for (int it = 0; it < iters; ++it) {
-                        check_cuda(q5_k::project<float>(stream, mat, rows, d_x, d_y, tc_opts), "tc bench");
+                        check_cuda(q5_k::project<float>(stream, mat, rows, d_x, d_y, opts), "bench");
                     }
-                    check_cuda(cudaEventRecord(ev1, stream), "tc rec1");
-                    check_cuda(cudaEventSynchronize(ev1), "tc sync ev1");
-                    float tc_ms = 0.0f;
-                    check_cuda(cudaEventElapsedTime(&tc_ms, ev0, ev1), "tc elapsed");
-                    const double tc_avg = static_cast<double>(tc_ms) / iters;
-                    const double tc_gflops = (2.0 * rows * inputs * outputs) / (tc_avg * 1e6);
-                    const double tc_bw = (static_cast<double>(nbytes) +
-                                          (static_cast<double>(rows) * (inputs + outputs) * sizeof(float))) /
-                                         (tc_avg * 1e6);
-                    std::printf("  [TC   ] (%4d,%5d) M=%3d ws=%6.1f KiB  %7.3f ms  %6.1f GB/s  %6.2f TFLOPS\n",
-                                inputs, outputs, rows, static_cast<double>(kCohereWsBytes) / 1024.0,
-                                tc_avg, tc_bw, tc_gflops / 1000.0);
+                    check_cuda(cudaEventRecord(ev1, stream), "rec1");
+                    check_cuda(cudaEventSynchronize(ev1), "sync ev1");
+                    float ms = 0.0f;
+                    check_cuda(cudaEventElapsedTime(&ms, ev0, ev1), "elapsed");
+                    const double avg_ms = static_cast<double>(ms) / iters;
+                    const double gflops = (2.0 * rows * inputs * outputs) / (avg_ms * 1e6);
+                    const double bw_gbs = (static_cast<double>(nbytes) +
+                                           (static_cast<double>(rows) * (inputs + outputs) * sizeof(float))) /
+                                          (avg_ms * 1e6);
+                    std::printf("  [%s] (%4d,%5d) M=%3d ws=%6.1f KiB  %7.3f ms  %6.1f GB/s  %6.2f TFLOPS\n",
+                                tag, inputs, outputs, rows, static_cast<double>(ws_bytes) / 1024.0,
+                                avg_ms, bw_gbs, gflops / 1000.0);
+                };
+
+                bench_mode("BENCH", q5_k::recommended_workspace_bytes(rows, inputs, outputs),
+                           q5_k::ComputeMode::kExactF32);
+                if (tc_supported && rows > q5_k::kSmallBatchMaxRows) {
+                    bench_mode("TC   ", kCohereWsBytes, q5_k::ComputeMode::kTensorCore);
                 }
                 cudaEventDestroy(ev1);
                 cudaEventDestroy(ev0);

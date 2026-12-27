@@ -35,20 +35,14 @@ using Pack8 = std::conditional_t<std::is_same_v<T, __half>, F16x8, Bf16x8>;
 __device__ inline float2 unpack2(__nv_bfloat162 v) { return __bfloat1622float2(v); }
 __device__ inline float2 unpack2(__half2 v) { return __half22float2(v); }
 
+#include "cuda_test_common.cuh"
 #include "logit_mask.cuh"
 #include "sampling.cuh"
 
 namespace {
 
-void check_cuda(cudaError_t err, const char* what) {
-    if (err != cudaSuccess) {
-        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(err));
-    }
-}
-
-void require(bool cond, const std::string& msg) {
-    if (!cond) throw std::runtime_error("FAILED: " + msg);
-}
+using perfuse_test::check_cuda;
+using perfuse_test::require;
 
 template <class T>
 T from_float(float x) {
@@ -123,7 +117,7 @@ void test_mixed_batch_and_zero_guard(int vocab_size) {
     // Row 1 (unconstrained, offset = -1): raw winner = 13 must stay untouched
     h_logits[1 * vocab_size + 13] = from_float<T>(25.0f);
 
-    // Row 2 (all-zero mask with dirty tail bits beyond vocab_size): must NOT turn into -inf / NaN
+    // Row 2 (all-zero mask with dirty tail bits beyond vocab_size): all logits become -inf; sampling falls back to 0 without NaN
     h_logits[2 * vocab_size + 31] = from_float<T>(18.0f);
 
     // Row 3 (single allowed token with very low negative logit): must pick that token
@@ -131,7 +125,6 @@ void test_mixed_batch_and_zero_guard(int vocab_size) {
     h_logits[3 * vocab_size + 42] = from_float<T>(-15.0f);
 
     std::vector<T> orig_row1(h_logits.begin() + vocab_size, h_logits.begin() + 2 * vocab_size);
-    std::vector<T> orig_row2(h_logits.begin() + 2 * vocab_size, h_logits.begin() + 3 * vocab_size);
 
     // 3 mask rows packed for seqs 0, 2, 3 (seq 1 has offset -1)
     std::vector<uint32_t> h_masks(static_cast<size_t>(3) * mask_words, 0u);

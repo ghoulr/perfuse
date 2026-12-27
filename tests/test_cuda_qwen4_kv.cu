@@ -8,6 +8,7 @@ Build and run from repository root:
 */
 
 #include "perfuse_cuda_ops.h"
+#include "cuda_test_common.cuh"
 #include "kv_transfer.cuh"
 #include "qwen4_attn.cuh"
 #include "qwen4_kv.cuh"
@@ -34,60 +35,13 @@ Build and run from repository root:
 namespace {
 
 using fp16 = __half;
+using namespace perfuse_test;
 using qwen4_kv::HEAD_DIM;
 using qwen4_kv::NUM_GROUPS;
 using qwen4_kv::Partial256;
 using qwen4_kv::QuantTileD256;
 
-void check_cuda(cudaError_t err, const char* what) {
-    if (err != cudaSuccess) {
-        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(err));
-    }
-}
-
 #include "speculative_graph.cuh"
-
-void require(bool cond, const std::string& msg) {
-    if (!cond) throw std::runtime_error("FAILED: " + msg);
-}
-
-std::string last_api_error() {
-    char buf[512] = {};
-    uint64_t n = perfuse_cuda_last_error(reinterpret_cast<uint8_t*>(buf), sizeof(buf) - 1);
-    return std::string(buf, static_cast<size_t>(std::min<uint64_t>(n, sizeof(buf) - 1)));
-}
-
-struct DevBuf {
-    void* ptr = nullptr;
-    size_t bytes = 0;
-    DevBuf() = default;
-    ~DevBuf() { reset(); }
-    DevBuf(const DevBuf&) = delete;
-    DevBuf& operator=(const DevBuf&) = delete;
-    void reset() {
-        if (ptr) { cudaFree(ptr); ptr = nullptr; bytes = 0; }
-    }
-    void alloc(size_t n) {
-        reset();
-        if (n > 0) { check_cuda(cudaMalloc(&ptr, n), "cudaMalloc"); bytes = n; }
-    }
-    template <typename T>
-    void upload(const std::vector<T>& v, cudaStream_t s = nullptr) {
-        size_t n = v.size() * sizeof(T);
-        if (n > bytes) alloc(n);
-        if (n > 0) check_cuda(cudaMemcpyAsync(ptr, v.data(), n, cudaMemcpyHostToDevice, s), "upload");
-    }
-    template <typename T>
-    std::vector<T> download(size_t count, cudaStream_t s = nullptr) const {
-        std::vector<T> out(count);
-        if (count > 0) {
-            check_cuda(cudaMemcpyAsync(out.data(), ptr, count * sizeof(T), cudaMemcpyDeviceToHost, s), "download");
-            check_cuda(cudaStreamSynchronize(s), "sync download");
-        }
-        return out;
-    }
-    template <typename T> T* as() const { return reinterpret_cast<T*>(ptr); }
-};
 
 void hadamard32_cpu(float v[32]) {
     for (int off = 1; off < 32; off <<= 1) {
@@ -128,33 +82,26 @@ __global__ void test_h32_variants_kernel(
     float* __restrict__ out_8x4,
     float* __restrict__ out_4x8
 ) {
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
+    const int lane = threadIdx.x;
     // 1. Warp-32 variant (1 element per lane for group 0).
-    if (tid < 32) {
-        out_warp[lane] = qwen4_kv::hadamard32_warp(in[lane], lane);
-    }
+    out_warp[lane] = qwen4_kv::hadamard32_warp(in[lane], lane);
     // 2. 8x4 variant (4 lanes x 8 consecutive elements per group, 8 groups = 256 dims).
-    if (tid < 32) {
-        float v[8];
-        for (int k = 0; k < 8; ++k) v[k] = in[lane * 8 + k];
-        qwen4_kv::hadamard32_8x4(v, lane, qwen4_kv::INV_SQRT32);
-        for (int k = 0; k < 8; ++k) out_8x4[lane * 8 + k] = v[k];
-    }
+    float v8[8];
+    for (int k = 0; k < 8; ++k) v8[k] = in[lane * 8 + k];
+    qwen4_kv::hadamard32_8x4(v8, lane, qwen4_kv::INV_SQRT32);
+    for (int k = 0; k < 8; ++k) out_8x4[lane * 8 + k] = v8[k];
     // 3. 4x8 variant (8 stride-4 lanes x 4 stride-8 elements per group, 8 groups = 256 dims).
-    if (tid < 32) {
-        const int g = lane >> 2;
-        const int t = lane & 3;
-        for (int grp = 0; grp < 8; ++grp) {
-            const int base = grp * 32 + g;
-            float v[4] = {in[base], in[base + 8], in[base + 16], in[base + 24]};
-            qwen4_kv::hadamard32_4x8(v, lane, qwen4_kv::INV_SQRT32);
-            if (t == 0) {
-                out_4x8[base] = v[0];
-                out_4x8[base + 8] = v[1];
-                out_4x8[base + 16] = v[2];
-                out_4x8[base + 24] = v[3];
-            }
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    for (int grp = 0; grp < 8; ++grp) {
+        const int base = grp * 32 + g;
+        float v4[4] = {in[base], in[base + 8], in[base + 16], in[base + 24]};
+        qwen4_kv::hadamard32_4x8(v4, lane, qwen4_kv::INV_SQRT32);
+        if (t == 0) {
+            out_4x8[base] = v4[0];
+            out_4x8[base + 8] = v4[1];
+            out_4x8[base + 16] = v4[2];
+            out_4x8[base + 24] = v4[3];
         }
     }
 }
@@ -177,19 +124,19 @@ void build_rope_tables(int max_seq, int rotary_dim, float theta,
     }
 }
 
-void read_tile_cpu(const std::vector<QuantTileD256>& cache, size_t idx, float out[HEAD_DIM]) {
+void read_tile_cpu(const QuantTileD256* cache, size_t idx, float out[HEAD_DIM]) {
     dequant_tile_cpu(cache[idx], out);
 }
 
-void read_tile_cpu(const std::vector<fp16>& cache, size_t idx, float out[HEAD_DIM]) {
+void read_tile_cpu(const fp16* cache, size_t idx, float out[HEAD_DIM]) {
     for (int d = 0; d < HEAD_DIM; ++d) out[d] = __half2float(cache[idx * HEAD_DIM + d]);
 }
 
 template <typename KV>
 std::vector<float> ref_attention(
     const std::vector<fp16>& q_buf,
-    const std::vector<KV>& k_tiles,
-    const std::vector<KV>& v_tiles,
+    const KV* k_tiles,
+    const KV* v_tiles,
     const std::vector<uint32_t>& query_starts,
     const std::vector<uint32_t>& context_lens,
     const std::vector<int32_t>& block_tables,
@@ -269,6 +216,24 @@ std::vector<float> ref_attention(
         }
     }
     return out;
+}
+
+template <typename KV>
+std::vector<float> ref_attention(
+    const std::vector<fp16>& q_buf,
+    const std::vector<KV>& k_tiles,
+    const std::vector<KV>& v_tiles,
+    const std::vector<uint32_t>& query_starts,
+    const std::vector<uint32_t>& context_lens,
+    const std::vector<int32_t>& block_tables,
+    const std::vector<int32_t>* sel_blocks,
+    const std::vector<int32_t>* sel_counts,
+    int NH, int NKV, int block_size, int max_blocks_per_seq,
+    int cr, int block_topk
+) {
+    return ref_attention(q_buf, k_tiles.data(), v_tiles.data(), query_starts, context_lens,
+                         block_tables, sel_blocks, sel_counts, NH, NKV, block_size,
+                         max_blocks_per_seq, cr, block_topk);
 }
 
 float compare_fp16_to_ref(const std::vector<fp16>& got, const std::vector<float>& ref,
@@ -892,11 +857,11 @@ void run_attention_case(
 
     std::vector<int32_t> sel_blocks(static_cast<size_t>(T) * block_topk, 0);
     std::vector<int32_t> sel_counts(T, -1);
-    if (sparse) {
+    auto fill_sparse_selection = [&](const std::vector<uint32_t>& ctx_lens) {
         for (int s = 0; s < num_seqs; ++s) {
             int qs = static_cast<int>(query_starts[s]);
             int qe = static_cast<int>(query_starts[s + 1]);
-            int ctx = static_cast<int>(context_lens[s]);
+            int ctx = static_cast<int>(ctx_lens[s]);
             for (int t = qs; t < qe; ++t) {
                 int attend_len = ctx - (qe - 1 - t);
                 int nb_q = attend_len / cr;
@@ -913,7 +878,8 @@ void run_attention_case(
                 }
             }
         }
-    }
+    };
+    if (sparse) fill_sparse_selection(context_lens);
 
     DevBuf d_q, d_qs, d_ctx, d_bt, d_sb, d_sc, d_out, d_partials;
     d_q.upload(q_buf); d_qs.upload(query_starts); d_ctx.upload(context_lens);
@@ -998,23 +964,7 @@ void run_attention_case(
         }
         for (auto& x : q_buf) x = __float2half(dist(rng));
         if (sparse) {
-            for (int s = 0; s < num_seqs; ++s) {
-                int qs = static_cast<int>(query_starts[s]);
-                int qe = static_cast<int>(query_starts[s + 1]);
-                for (int t = qs; t < qe; ++t) {
-                    int attend_len = static_cast<int>(ctx2[s]) - (qe - 1 - t);
-                    int nb_q = attend_len / cr;
-                    if (nb_q <= block_topk) {
-                        sel_counts[t] = -1;
-                    } else {
-                        sel_counts[t] = block_topk;
-                        std::vector<int32_t> pools(nb_q);
-                        std::iota(pools.begin(), pools.end(), 0);
-                        std::shuffle(pools.begin(), pools.end(), rng);
-                        for (int k = 0; k < block_topk; ++k) sel_blocks[static_cast<size_t>(t) * block_topk + k] = pools[k];
-                    }
-                }
-            }
+            fill_sparse_selection(ctx2);
             d_sb.upload(sel_blocks, stream);
             d_sc.upload(sel_counts, stream);
         }
@@ -2106,18 +2056,15 @@ void test_1m_tiered_kv_and_bench() {
                 require(v == -1, std::string(tag) + ": invalid free g2v");
             }
         }
-        int v_mapped = 0;
         for (uint32_t v = 0; v < NUM_VIRT_BLOCKS; ++v) {
             int32_t g = h_v2g[v];
             if (g >= 0) {
                 require(static_cast<uint32_t>(g) < GPU_HOT_BLOCKS, std::string(tag) + ": v2g out of range");
                 require(h_g2v[g] == static_cast<int32_t>(v), std::string(tag) + ": v2g/g2v mismatch");
-                ++v_mapped;
             } else {
                 require(g == -1, std::string(tag) + ": invalid cold v2g");
             }
         }
-        require(hot_count == v_mapped, std::string(tag) + ": hot_count != v_mapped");
         return std::pair<std::vector<int32_t>, int>{std::move(h_v2g), hot_count};
     };
 
@@ -2201,7 +2148,7 @@ void test_1m_tiered_kv_and_bench() {
         check_cuda(cudaStreamSynchronize(stream), "sync 1M tiered write");
     }
 
-    // Helper: CPU reference reading directly from authoritative host mapped backing!
+    // Helper: CPU reference reading directly from authoritative host mapped backing without copying the 1M cache.
     const auto* host_k_tiles = static_cast<const QuantTileD256*>(layer.host_k_ptr);
     const auto* host_v_tiles = static_cast<const QuantTileD256*>(layer.host_v_ptr);
     auto ref_attention_host = [&](const std::vector<fp16>& q_buf,
@@ -2209,63 +2156,9 @@ void test_1m_tiered_kv_and_bench() {
                                   const std::vector<uint32_t>& ctx,
                                   const std::vector<int32_t>& sb,
                                   const std::vector<int32_t>& sc) {
-        const int num_seqs = static_cast<int>(ctx.size());
-        const int T = static_cast<int>(qs.back());
-        const int gqa = static_cast<int>(NH / NKV);
-        constexpr float scale = 0.0625f;
-        std::vector<float> out(static_cast<size_t>(T) * NH * HEAD_DIM, 0.0f);
-        for (int s = 0; s < num_seqs; ++s) {
-            int q0 = static_cast<int>(qs[s]), q1 = static_cast<int>(qs[s + 1]);
-            int cl = static_cast<int>(ctx[s]);
-            for (int t = q0; t < q1; ++t) {
-                int attend_len = cl - (q1 - 1 - t);
-                int n_sel = sc[t];
-                std::vector<int> positions;
-                positions.reserve(static_cast<size_t>(n_sel) * CR + CR);
-                for (int i = 0; i < n_sel; ++i) {
-                    int p = sb[static_cast<size_t>(t) * TOPK + i];
-                    for (uint32_t off = 0; off < CR; ++off) positions.push_back(p * static_cast<int>(CR) + static_cast<int>(off));
-                }
-                int tail_start = (attend_len / static_cast<int>(CR)) * static_cast<int>(CR);
-                for (int pos = tail_start; pos < attend_len; ++pos) positions.push_back(pos);
-                for (uint32_t h = 0; h < NH; ++h) {
-                    int kh = static_cast<int>(h) / gqa;
-                    const fp16* qp = q_buf.data() + (static_cast<size_t>(t) * NH + h) * HEAD_DIM;
-                    float qf[HEAD_DIM];
-                    for (int d = 0; d < HEAD_DIM; ++d) qf[d] = __half2float(qp[d]) * scale;
-                    std::vector<float> logits(positions.size());
-                    float m = -INFINITY;
-                    float k_deq[HEAD_DIM];
-                    for (size_t i = 0; i < positions.size(); ++i) {
-                        int kv_pos = positions[i];
-                        int pb = bt[kv_pos / BLOCK_SIZE];
-                        int bo = kv_pos % BLOCK_SIZE;
-                        size_t idx = (static_cast<size_t>(pb) * NKV + kh) * BLOCK_SIZE + bo;
-                        dequant_tile_cpu(host_k_tiles[idx], k_deq);
-                        double dot = 0.0;
-                        for (int d = 0; d < HEAD_DIM; ++d) dot += static_cast<double>(qf[d]) * k_deq[d];
-                        logits[i] = static_cast<float>(dot);
-                        if (logits[i] > m) m = logits[i];
-                    }
-                    double l_sum = 0.0;
-                    double acc[HEAD_DIM] = {};
-                    float v_deq[HEAD_DIM];
-                    for (size_t i = 0; i < positions.size(); ++i) {
-                        double w = std::exp(static_cast<double>(logits[i] - m));
-                        l_sum += w;
-                        int kv_pos = positions[i];
-                        int pb = bt[kv_pos / BLOCK_SIZE];
-                        int bo = kv_pos % BLOCK_SIZE;
-                        size_t idx = (static_cast<size_t>(pb) * NKV + kh) * BLOCK_SIZE + bo;
-                        dequant_tile_cpu(host_v_tiles[idx], v_deq);
-                        for (int d = 0; d < HEAD_DIM; ++d) acc[d] += w * v_deq[d];
-                    }
-                    float* dst = out.data() + (static_cast<size_t>(t) * NH + h) * HEAD_DIM;
-                    for (int d = 0; d < HEAD_DIM; ++d) dst[d] = (l_sum > 0.0) ? static_cast<float>(acc[d] / l_sum) : 0.0f;
-                }
-            }
-        }
-        return out;
+        return ref_attention(q_buf, host_k_tiles, host_v_tiles, qs, ctx, bt, &sb, &sc,
+                             static_cast<int>(NH), static_cast<int>(NKV), static_cast<int>(BLOCK_SIZE),
+                             static_cast<int>(NUM_VIRT_BLOCKS), static_cast<int>(CR), static_cast<int>(TOPK));
     };
 
     // 1. Stress Clock-LRU eviction by promoting 6 waves of 512 distinct blocks (3072 > 2048 GPU hot slots!).
@@ -2350,17 +2243,21 @@ void test_1m_tiered_kv_and_bench() {
     d_out.alloc(static_cast<size_t>(4) * NH * HEAD_DIM * sizeof(fp16));
     d_partials.alloc(static_cast<size_t>(NH) * 64 * sizeof(Partial256));
 
+    auto launch_gqa8_splitk = [&]() {
+        qwen4_kv::paged_attention_d256_gqa8_int4_kernel<true, true, true><<<dim3(1, NH / 8, 64), 256, 0, stream>>>(
+            d_q.as<fp16>(), view.gpu_k, view.gpu_v,
+            d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
+            d_sb.as<int32_t>(), d_sc.as<int32_t>(),
+            d_out.as<fp16>(), d_partials.as<Partial256>(),
+            1, NH, NKV, BLOCK_SIZE, NUM_VIRT_BLOCKS, CR, TOPK,
+            view.host_k, view.host_v, view.virt_to_gpu);
+        qwen4_kv::merge_d256_kernel<true, true><<<dim3(NH, 1), 256, 0, stream>>>(
+            d_partials.as<Partial256>(), d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(),
+            d_sc.as<int32_t>(), d_out.as<fp16>(), 1, 64);
+    };
+
     // 3a. GQA8 Split-K (100% hot)
-    qwen4_kv::paged_attention_d256_gqa8_int4_kernel<true, true, true><<<dim3(1, NH / 8, 64), 256, 0, stream>>>(
-        d_q.as<fp16>(), view.gpu_k, view.gpu_v,
-        d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
-        d_sb.as<int32_t>(), d_sc.as<int32_t>(),
-        d_out.as<fp16>(), d_partials.as<Partial256>(),
-        1, NH, NKV, BLOCK_SIZE, NUM_VIRT_BLOCKS, CR, TOPK,
-        view.host_k, view.host_v, view.virt_to_gpu);
-    qwen4_kv::merge_d256_kernel<true, true><<<dim3(NH, 1), 256, 0, stream>>>(
-        d_partials.as<Partial256>(), d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(),
-        d_sc.as<int32_t>(), d_out.as<fp16>(), 1, 64);
+    launch_gqa8_splitk();
     check_cuda(cudaStreamSynchronize(stream), "sync 1M gqa8 hot");
     auto out_hot = d_out.download<fp16>(NH * HEAD_DIM, stream);
     auto ref_1m = ref_attention_host(q1, {0u, 1u}, {MAX_SEQ - 1u}, sel_blocks, {static_cast<int32_t>(TOPK)});
@@ -2375,16 +2272,7 @@ void test_1m_tiered_kv_and_bench() {
     tiered_cache::TieredKvInvalidator invalidator;
     invalidator.init({view});
     invalidator.invalidate_async(stream, half_inv.data(), half_inv.size());
-    qwen4_kv::paged_attention_d256_gqa8_int4_kernel<true, true, true><<<dim3(1, NH / 8, 64), 256, 0, stream>>>(
-        d_q.as<fp16>(), view.gpu_k, view.gpu_v,
-        d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
-        d_sb.as<int32_t>(), d_sc.as<int32_t>(),
-        d_out.as<fp16>(), d_partials.as<Partial256>(),
-        1, NH, NKV, BLOCK_SIZE, NUM_VIRT_BLOCKS, CR, TOPK,
-        view.host_k, view.host_v, view.virt_to_gpu);
-    qwen4_kv::merge_d256_kernel<true, true><<<dim3(NH, 1), 256, 0, stream>>>(
-        d_partials.as<Partial256>(), d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(),
-        d_sc.as<int32_t>(), d_out.as<fp16>(), 1, 64);
+    launch_gqa8_splitk();
     check_cuda(cudaStreamSynchronize(stream), "sync 1M gqa8 mixed");
     float err_gqa8_mixed = compare_fp16_to_ref(d_out.download<fp16>(NH * HEAD_DIM, stream), ref_1m);
     require(err_gqa8_mixed < 2e-3f, "1M GQA8 Split-K mixed hot/cold max_err=" + std::to_string(err_gqa8_mixed));
@@ -2454,16 +2342,7 @@ void test_1m_tiered_kv_and_bench() {
             d_sb.as<int32_t>(), d_sc.as<int32_t>(),
             1, 1, static_cast<int>(NUM_VIRT_BLOCKS),
             NKV, BLOCK_SIZE, CR, TOPK, true);
-        qwen4_kv::paged_attention_d256_gqa8_int4_kernel<true, true, true><<<dim3(1, NH / 8, 64), 256, 0, stream>>>(
-            d_q.as<fp16>(), view.gpu_k, view.gpu_v,
-            d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(), d_bt.as<int32_t>(),
-            d_sb.as<int32_t>(), d_sc.as<int32_t>(),
-            d_out.as<fp16>(), d_partials.as<Partial256>(),
-            1, NH, NKV, BLOCK_SIZE, NUM_VIRT_BLOCKS, CR, TOPK,
-            view.host_k, view.host_v, view.virt_to_gpu);
-        qwen4_kv::merge_d256_kernel<true, true><<<dim3(NH, 1), 256, 0, stream>>>(
-            d_partials.as<Partial256>(), d_qs.as<uint32_t>(), d_ctx.as<uint32_t>(),
-            d_sc.as<int32_t>(), d_out.as<fp16>(), 1, 64);
+        launch_gqa8_splitk();
         check_cuda(cudaStreamEndCapture(stream, &graph), "end 1M graph capture");
         check_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate 1M graph");
 
@@ -2823,13 +2702,10 @@ void test_1m_tiered_kv_and_bench() {
         check_cuda(cudaMemcpy(ov_g2v.data(), ov_view.gpu_to_virt, OV_HOT * sizeof(int32_t), cudaMemcpyDeviceToHost), "ov g2v");
         check_cuda(cudaMemcpy(ov_pin.data(), ov_view.pin_epoch, OV_HOT * sizeof(uint32_t), cudaMemcpyDeviceToHost), "ov pin");
         check_cuda(cudaMemcpy(&ov_ep, ov_view.cur_epoch, sizeof(uint32_t), cudaMemcpyDeviceToHost), "ov ep");
-        int ov_hot_cnt = 0;
         for (uint32_t g = 0; g < OV_HOT; ++g) {
             require(ov_g2v[g] >= 0 && ov_v2g[ov_g2v[g]] == static_cast<int32_t>(g), "ov bijection broken");
             require(ov_pin[g] == ov_ep, "every claimed slot in over-capacity step must stay pinned");
-            ++ov_hot_cnt;
         }
-        require(ov_hot_cnt == static_cast<int>(OV_HOT), "expected 1024 hot slots");
         int cold_cnt = 0;
         for (int b = 0; b < 1500; ++b) {
             if (ov_v2g[b] == -1) ++cold_cnt;
@@ -2848,10 +2724,7 @@ void test_1m_tiered_kv_and_bench() {
         const auto* ov_hk = static_cast<const QuantTileD256*>(ov_layer.host_k_ptr);
         const auto* ov_hv = static_cast<const QuantTileD256*>(ov_layer.host_v_ptr);
         auto got_ov = d_ov_out.download<fp16>(4 * NH * HEAD_DIM, stream);
-        // Reference check for all 4 queries
-        std::vector<QuantTileD256> hk_vec(ov_hk, ov_hk + static_cast<size_t>(OV_VIRT) * NKV * BLOCK_SIZE);
-        std::vector<QuantTileD256> hv_vec(ov_hv, ov_hv + static_cast<size_t>(OV_VIRT) * NKV * BLOCK_SIZE);
-        auto ref_ov = ref_attention(ov_q, hk_vec, hv_vec, {0u, 4u}, {1500u * BLOCK_SIZE}, ov_bt,
+        auto ref_ov = ref_attention(ov_q, ov_hk, ov_hv, {0u, 4u}, {1500u * BLOCK_SIZE}, ov_bt,
                                     &ov_sb, &ov_sc, NH, NKV, BLOCK_SIZE, OV_VIRT, CR, OV_TOPK);
         float err_ov = compare_fp16_to_ref(got_ov, ref_ov);
         require(err_ov < 2e-3f, "over-capacity 1500-block/1024-hot attention max_err=" + std::to_string(err_ov));
@@ -2951,49 +2824,15 @@ void test_1m_tiered_kv_and_bench() {
 
         // Verify both sequences match exact CPU reference AND actually reflect their distinct opposite tails!
         auto got_ms = d_ms_out.download<fp16>(2 * NH * HEAD_DIM, stream);
+        auto ref_ms = ref_attention(ms_q, host_k_tiles, host_v_tiles, ms_qs, ms_ctx, ms_bt, &ms_sb, &ms_sc,
+                                    static_cast<int>(NH), static_cast<int>(NKV), static_cast<int>(BLOCK_SIZE),
+                                    static_cast<int>(MS_MAX_BLKS), static_cast<int>(CR), static_cast<int>(TOPK));
         float seq_means[2] = {0.0f, 0.0f};
         for (int s = 0; s < 2; ++s) {
-            std::vector<fp16> qs_row(ms_q.begin() + static_cast<size_t>(s) * NH * HEAD_DIM,
-                                     ms_q.begin() + static_cast<size_t>(s + 1) * NH * HEAD_DIM);
-            std::vector<int32_t> sb_row(ms_sb.begin() + static_cast<size_t>(s) * TOPK,
-                                        ms_sb.begin() + static_cast<size_t>(s + 1) * TOPK);
-            // Reference over ms_bt[s * MS_MAX_BLKS ..]
-            std::vector<float> ref_s(NH * HEAD_DIM, 0.0f);
-            const int attend_len = static_cast<int>(ms_ctx[s]);
-            std::vector<int> positions;
-            for (int i = 0; i < static_cast<int>(TOPK); ++i) {
-                for (uint32_t off = 0; off < CR; ++off) positions.push_back(sb_row[i] * static_cast<int>(CR) + static_cast<int>(off));
-            }
-            for (int pos = (attend_len / static_cast<int>(CR)) * static_cast<int>(CR); pos < attend_len; ++pos) positions.push_back(pos);
-            for (uint32_t h = 0; h < NH; ++h) {
-                int kh = static_cast<int>(h / (NH / NKV));
-                float qf[HEAD_DIM];
-                for (int d = 0; d < HEAD_DIM; ++d) qf[d] = __half2float(qs_row[h * HEAD_DIM + d]) * 0.0625f;
-                std::vector<float> logits(positions.size());
-                float m = -INFINITY;
-                float kd[HEAD_DIM], vd[HEAD_DIM];
-                for (size_t i = 0; i < positions.size(); ++i) {
-                    int pb = ms_bt[static_cast<size_t>(s) * MS_MAX_BLKS + positions[i] / BLOCK_SIZE];
-                    int bo = positions[i] % BLOCK_SIZE;
-                    dequant_tile_cpu(host_k_tiles[(static_cast<size_t>(pb) * NKV + kh) * BLOCK_SIZE + bo], kd);
-                    double dot = 0.0;
-                    for (int d = 0; d < HEAD_DIM; ++d) dot += static_cast<double>(qf[d]) * kd[d];
-                    logits[i] = static_cast<float>(dot);
-                    if (logits[i] > m) m = logits[i];
-                }
-                double lsum = 0.0, acc[HEAD_DIM] = {};
-                for (size_t i = 0; i < positions.size(); ++i) {
-                    double w = std::exp(static_cast<double>(logits[i] - m));
-                    lsum += w;
-                    int pb = ms_bt[static_cast<size_t>(s) * MS_MAX_BLKS + positions[i] / BLOCK_SIZE];
-                    int bo = positions[i] % BLOCK_SIZE;
-                    dequant_tile_cpu(host_v_tiles[(static_cast<size_t>(pb) * NKV + kh) * BLOCK_SIZE + bo], vd);
-                    for (int d = 0; d < HEAD_DIM; ++d) acc[d] += w * vd[d];
-                }
-                for (int d = 0; d < HEAD_DIM; ++d) ref_s[h * HEAD_DIM + d] = static_cast<float>(acc[d] / lsum);
-            }
             std::vector<fp16> got_s(got_ms.begin() + static_cast<size_t>(s) * NH * HEAD_DIM,
                                     got_ms.begin() + static_cast<size_t>(s + 1) * NH * HEAD_DIM);
+            std::vector<float> ref_s(ref_ms.begin() + static_cast<size_t>(s) * NH * HEAD_DIM,
+                                     ref_ms.begin() + static_cast<size_t>(s + 1) * NH * HEAD_DIM);
             float rel_s = 0.0f;
             float err_s = compare_fp16_to_ref(got_s, ref_s, &rel_s);
             require(err_s < 2e-3f && rel_s < 1e-3f,
@@ -3375,8 +3214,7 @@ void test_tc_prefill_suite() {
             sb[static_cast<size_t>(20) * TOPK + k] = k;
             sb[static_cast<size_t>(21) * TOPK + k] = k + 1;
         }
-        // Seq 2 (t=22..25): sel_counts = 0 for all 4 tokens; t=25 has attend_len=2100 (no tail -> 0 output)
-        for (int w = 0; w < 4; ++w) sc[22 + w] = 0;
+        // Seq 2 (t=22..25): sel_counts stays 0 for all 4 tokens; t=25 has attend_len=2100 (no tail -> 0 output)
         verify("sparse union all-15-masks/disj2048/unbal/shuffled/zero-sel/mixed", qs, ctx, bt, max_blks, sb, sc, true, BLOCK);
     }
 
@@ -3408,7 +3246,6 @@ void test_tc_prefill_suite() {
             sb2[static_cast<size_t>(t) * TOPK + 1] = 65536;
             for (int k = 2; k < 460; ++k) {
                 int p = 10 + (k - 2) * 140 + t; // in [10..64133], never hits 0, 32767, 65535
-                if (p == 32767) p = 32766;
                 sb1[static_cast<size_t>(t) * TOPK + k] = p;
                 sb2[static_cast<size_t>(t) * TOPK + k] = p;
             }

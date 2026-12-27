@@ -107,13 +107,6 @@ std::vector<float> download_fp16_as_f32(const DFlash2Buf& buf, size_t n) {
     return out;
 }
 
-DFlash2Buf upload_bf16_vec(const std::vector<uint16_t>& v) {
-    DFlash2Buf b;
-    b.alloc_exact(v.size() * sizeof(uint16_t));
-    check_cuda(cudaMemcpy(b.ptr, v.data(), v.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "upload bf16");
-    return b;
-}
-
 template <typename T>
 DFlash2Buf upload_vec(const std::vector<T>& v) {
     DFlash2Buf b;
@@ -368,11 +361,11 @@ void test_conv_kernels(cudaStream_t stream) {
     auto res_in = random_bf16(rng, static_cast<size_t>(M) * H);
     auto norm_w = random_bf16(rng, H, 1.0f);
 
-    auto d_X = upload_bf16_vec(X);
-    auto d_C = upload_bf16_vec(C);
-    auto d_base = upload_bf16_vec(base);
-    auto d_res = upload_bf16_vec(res_in);
-    auto d_w = upload_bf16_vec(norm_w);
+    auto d_X = upload_vec(X);
+    auto d_C = upload_vec(C);
+    auto d_base = upload_vec(base);
+    auto d_res = upload_vec(res_in);
+    auto d_w = upload_vec(norm_w);
     DFlash2Buf d_Y, d_Y2;
     d_Y.alloc_exact(X.size() * 2);
     d_Y2.alloc_exact(X.size() * 2);
@@ -436,9 +429,9 @@ void test_qkv_norm_rope_and_swa_attn(cudaStream_t stream) {
     std::vector<int32_t> valid_start = {48, 0, 0};
     std::vector<int32_t> valid_end = {80, 12, 10};
 
-    auto d_qkv = upload_bf16_vec(qkv);
-    auto d_qn = upload_bf16_vec(q_nw);
-    auto d_kn = upload_bf16_vec(k_nw);
+    auto d_qkv = upload_vec(qkv);
+    auto d_qn = upload_vec(q_nw);
+    auto d_kn = upload_vec(k_nw);
     auto d_inv = upload_vec(inv_freq);
     auto d_ap = upload_vec(anchor_pos);
     DFlash2Buf d_q, d_k, d_v;
@@ -480,8 +473,8 @@ void test_qkv_norm_rope_and_swa_attn(cudaStream_t stream) {
 
     auto k_ring = random_bf16(rng, static_cast<size_t>(3) * W * KV_dim);
     auto v_ring = random_bf16(rng, static_cast<size_t>(3) * W * KV_dim);
-    auto d_kr = upload_bf16_vec(k_ring);
-    auto d_vr = upload_bf16_vec(v_ring);
+    auto d_kr = upload_vec(k_ring);
+    auto d_vr = upload_vec(v_ring);
     auto d_slots = upload_vec(seq_slots);
     auto d_vs = upload_vec(valid_start);
     auto d_ve = upload_vec(valid_end);
@@ -507,25 +500,7 @@ void test_qkv_norm_rope_and_swa_attn(cudaStream_t stream) {
                 st_o.max_abs, st_o.cos_sim);
 }
 
-void test_topk_candidates(cudaStream_t stream, cublasLtHandle_t lt) {
-    // Minimal finalized engine just for extract_topk_candidates scratch.
-    DFlash2Config cfg{};
-    cfg.hidden_size = 32;
-    cfg.intermediate_size = 64;
-    cfg.num_hidden_layers = 1;
-    cfg.vocab_size = 248320;
-    cfg.num_attention_heads = 2;
-    cfg.num_key_value_heads = 1;
-    cfg.head_dim = 16;
-    cfg.sliding_window = 16;
-    cfg.block_size = 8;
-    cfg.num_context_features = 1;
-    cfg.conv_kernel_size = 2;
-    cfg.conv_group_size = 16;
-    cfg.selector_rank = 16;
-    cfg.selector_top_k = 16;
-    cfg.max_batch = 2;
-
+void test_topk_candidates(cudaStream_t stream) {
     // Test topk kernels directly across V = 248320 (FP16 + softcap), V = 4100 (tail chunk < K, BF16), V = 64 (all -inf/NaN).
     std::mt19937 rng(1003);
     auto run_case = [&](int N_rows, int V, bool use_bf16, float mult, float softcap, bool inject_all_ninf) {
@@ -604,17 +579,15 @@ void test_topk_candidates(cudaStream_t stream, cublasLtHandle_t lt) {
         }
     };
 
-    (void)lt;
-    (void)cfg;
     run_case(7, 248320, false, 0.85f, 30.0f, false); // Full Qwen4 vocab, FP16, ties, NaNs, mult+softcap
     run_case(4, 4100, true, 1.0f, 0.0f, false);      // Tail chunk with only 4 cols < K=16, BF16
     run_case(2, 64, false, 1.0f, 0.0f, true);        // All -inf -> must return distinct 0..15
     std::printf("[PASS] Test 1A.3 extract_topk_candidates (V=248320 FP16+softcap, V=4100 tail BF16, all-ninf ties)\n");
 }
 
-void test_selector_score_and_walk(cudaStream_t stream, cublasLtHandle_t lt) {
+void test_selector_score_and_walk(cudaStream_t stream) {
     std::mt19937 rng(1004);
-    const int B = 4, S = 7, K = 16, R = 256, V = 512, H = 64;
+    const int B = 4, S = 7, K = 16, R = 256, V = 512;
 
     auto pred_cb = random_bf16(rng, static_cast<size_t>(V) * R, 0.2f);
     auto succ_cb = random_bf16(rng, static_cast<size_t>(V) * R, 0.2f);
@@ -629,9 +602,9 @@ void test_selector_score_and_walk(cudaStream_t stream, cublasLtHandle_t lt) {
         unary[i] = u_dist(rng);
     }
 
-    auto d_pred = upload_bf16_vec(pred_cb);
-    auto d_succ = upload_bf16_vec(succ_cb);
-    auto d_proj_h = upload_bf16_vec(proj_h);
+    auto d_pred = upload_vec(pred_cb);
+    auto d_succ = upload_vec(succ_cb);
+    auto d_proj_h = upload_vec(proj_h);
     auto d_anc = upload_vec(anchors);
     auto d_cands = upload_vec(cand_ids);
     auto d_unary = upload_vec(unary);
@@ -821,8 +794,6 @@ void test_selector_score_and_walk(cudaStream_t stream, cublasLtHandle_t lt) {
                 "tail rounding or tiny-T walk failed");
     }
 
-    (void)lt;
-    (void)H;
     std::printf("[PASS] Test 1A.4 selector_score_and_walk (score_err=%.2e, greedy+stoch+tail exact, philox_dist_err=%.4f)\n",
                 max_score_err, max_dist_err);
 }
@@ -1070,7 +1041,7 @@ void test_full_5layer_end_to_end_and_graph(cudaStream_t stream, cublasLtHandle_t
     for (int i = 0; i < n0; ++i) { h_pos[i] = i; h_slot[i] = 0; }
     for (int i = 0; i < n1; ++i) { h_pos[n0 + i] = i; h_slot[n0 + i] = 1; }
 
-    auto d_aux_all = upload_bf16_vec(aux_all);
+    auto d_aux_all = upload_vec(aux_all);
     eng.materialize_ctx_kv_ragged(lt, stream, d_aux_all.as<__nv_bfloat16>(), N_tot, h_pos.data(), h_slot.data());
     check_cuda(cudaStreamSynchronize(stream), "sync ragged");
 
@@ -1087,7 +1058,7 @@ void test_full_5layer_end_to_end_and_graph(cudaStream_t stream, cublasLtHandle_t
     auto embeds = random_bf16(rng, static_cast<size_t>(B * cfg.block_size) * H, 0.25f);
     std::vector<int32_t> slots = {0, 1};
     std::vector<int32_t> anchors = {50, 10};
-    auto d_emb = upload_bf16_vec(embeds);
+    auto d_emb = upload_vec(embeds);
     auto d_slots = upload_vec(slots);
     auto d_anchors = upload_vec(anchors);
     DFlash2Buf d_pred_bf16, d_pred_fp16, d_full_bf16;
@@ -1121,7 +1092,7 @@ void test_full_5layer_end_to_end_and_graph(cudaStream_t stream, cublasLtHandle_t
     // Step 3: Post-verify batched commit (GPU-resident, accept_counts = {5, 3}) + second forward_block!
     auto verify_aux = random_bf16(rng, static_cast<size_t>(B * cfg.block_size) * K_ctx * H, 0.2f);
     std::vector<uint32_t> acc_counts = {5u, 3u};
-    auto d_vaux = upload_bf16_vec(verify_aux);
+    auto d_vaux = upload_vec(verify_aux);
     auto d_acc = upload_vec(acc_counts);
     eng.materialize_ctx_kv_verify_batch(lt, stream, d_vaux.as<__nv_bfloat16>(), B,
                                         d_slots.as<int32_t>(), d_anchors.as<int32_t>(), d_acc.as<uint32_t>());
@@ -1158,7 +1129,7 @@ void test_full_5layer_end_to_end_and_graph(cudaStream_t stream, cublasLtHandle_t
 
     // Step 4: CUDA Graph capture & bit-exact replay of forward_block + topk + selector_score_and_walk!
     auto fake_logits = random_bf16(rng, static_cast<size_t>(B * cfg.pred_slots()) * cfg.vocab_size, 3.0f);
-    auto d_logits = upload_bf16_vec(fake_logits);
+    auto d_logits = upload_vec(fake_logits);
     std::vector<uint32_t> anc_toks = {17u, 42u};
     std::vector<float> temps = {0.0f, 0.75f};
     std::vector<uint8_t> gmask = {1, 0};
@@ -1262,11 +1233,11 @@ void test_elastic_pool_grow_and_trim(cudaStream_t stream, cublasLtHandle_t lt) {
     auto aux = random_bf16(rng, static_cast<size_t>(n_ctx) * cfg.num_context_features * cfg.hidden_size, 0.2f);
     std::vector<int32_t> pos(n_ctx), sl(n_ctx, 0);
     std::iota(pos.begin(), pos.end(), 0);
-    auto d_aux = upload_bf16_vec(aux);
+    auto d_aux = upload_vec(aux);
     eng.materialize_ctx_kv_ragged(lt, stream, d_aux.as<__nv_bfloat16>(), n_ctx, pos.data(), sl.data());
 
     auto emb = random_bf16(rng, static_cast<size_t>(cfg.block_size) * cfg.hidden_size, 0.2f);
-    auto d_emb = upload_bf16_vec(emb);
+    auto d_emb = upload_vec(emb);
     auto d_slot0 = upload_vec(std::vector<int32_t>{0});
     auto d_anc = upload_vec(std::vector<int32_t>{n_ctx});
     DFlash2Buf d_out_before, d_out_after_grow, d_out_after_trim;
@@ -1364,7 +1335,7 @@ void test_verify_strides(cudaStream_t stream, cublasLtHandle_t lt) {
     {
         constexpr int B = 2, STRIDE = 4;
         auto aux = random_bf16(rng, static_cast<size_t>(B * STRIDE) * row_e, 0.2f);
-        auto d_aux = upload_bf16_vec(aux);
+        auto d_aux = upload_vec(aux);
         eng_v.reset_slot(0, 0, stream); eng_v.reset_slot(1, 0, stream);
         eng_r.reset_slot(0, 0, stream); eng_r.reset_slot(1, 0, stream);
 
@@ -1395,7 +1366,7 @@ void test_verify_strides(cudaStream_t stream, cublasLtHandle_t lt) {
     {
         constexpr int STRIDE = 32, ACC = 20;
         auto aux = random_bf16(rng, static_cast<size_t>(STRIDE) * row_e, 0.2f);
-        auto d_aux = upload_bf16_vec(aux);
+        auto d_aux = upload_vec(aux);
         eng_v.reset_slot(0, 10, stream);
         eng_r.reset_slot(0, 10, stream);
         auto d_sl = upload_vec(std::vector<int32_t>{0});
@@ -1619,7 +1590,7 @@ void test_real_checkpoint(cudaStream_t stream, cublasLtHandle_t lt, const std::s
     const int K_ctx = cfg.num_context_features;
     const int chunk_n = 256;
     auto aux_chunk = random_bf16(rng, static_cast<size_t>(chunk_n) * K_ctx * H, 0.1f);
-    auto d_aux_chunk = upload_bf16_vec(aux_chunk);
+    auto d_aux_chunk = upload_vec(aux_chunk);
 
     auto fill_ctx = [&](int target_ctx) {
         for (int slot = 0; slot < 4; ++slot) {
@@ -1633,7 +1604,7 @@ void test_real_checkpoint(cudaStream_t stream, cublasLtHandle_t lt, const std::s
     };
 
     auto emb4 = random_bf16(rng, static_cast<size_t>(4 * cfg.block_size) * H, 0.1f);
-    auto d_emb4 = upload_bf16_vec(emb4);
+    auto d_emb4 = upload_vec(emb4);
     DFlash2Buf d_pred_b, d_pred_h, d_cids, d_uvals, d_dtoks, d_qrows;
     d_pred_b.alloc_exact(static_cast<size_t>(4 * cfg.pred_slots()) * H * 2);
     d_pred_h.alloc_exact(static_cast<size_t>(4 * cfg.pred_slots()) * H * 2);
@@ -1789,19 +1760,13 @@ int main(int argc, char** argv) {
         check_cuda(cudaStreamCreate(&stream), "cudaStreamCreate");
         check_cublas(cublasLtCreate(&lt), "cublasLtCreate");
 
-        {
-            test_conv_kernels(stream);
-            test_qkv_norm_rope_and_swa_attn(stream);
-            test_topk_candidates(stream, lt);
-            test_selector_score_and_walk(stream, lt);
-        }
-        {
-            test_full_5layer_end_to_end_and_graph(stream, lt);
-        }
-        {
-            test_elastic_pool_grow_and_trim(stream, lt);
-            test_verify_strides(stream, lt);
-        }
+        test_conv_kernels(stream);
+        test_qkv_norm_rope_and_swa_attn(stream);
+        test_topk_candidates(stream);
+        test_selector_score_and_walk(stream);
+        test_full_5layer_end_to_end_and_graph(stream, lt);
+        test_elastic_pool_grow_and_trim(stream, lt);
+        test_verify_strides(stream, lt);
         if (const char* model = std::getenv("DFLASH2_MODEL")) {
             test_real_checkpoint(stream, lt, model, argc == 2 && std::strcmp(argv[1], "--bench") == 0);
         } else {
