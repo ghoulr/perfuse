@@ -453,6 +453,8 @@ struct RoundsEngine {
                 }
             }
         }
+#else
+        wide_suffix = false;
 #endif
         const uint32_t rows = wide_suffix ? MAX_ROUND_VERIFY : MAX_ROUND_DRAFTS + 1;
 

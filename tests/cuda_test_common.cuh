@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -22,6 +23,11 @@ inline void check_cuda(cudaError_t err, const char* what) {
 inline void require(bool cond, const std::string& msg) {
     if (!cond) throw std::runtime_error("FAILED: " + msg);
 }
+
+inline uint16_t half_to_bits(__half h) { return static_cast<__half_raw>(h).x; }
+inline __half bits_to_half(uint16_t u) { return __half(__half_raw{u}); }
+inline uint16_t bf16_to_bits(__nv_bfloat16 b) { return static_cast<__nv_bfloat16_raw>(b).x; }
+inline __nv_bfloat16 bits_to_bf16(uint16_t u) { return __nv_bfloat16(__nv_bfloat16_raw{u}); }
 
 struct DevBuf {
     void* ptr = nullptr;
@@ -85,10 +91,10 @@ inline void write_synthetic_ngram_file(const std::string& dir, int ngram_size, i
     std::mt19937 rng(777);
     std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
     std::vector<uint16_t> head_bias(static_cast<size_t>(num_heads) * head_dim);
-    for (auto& b : head_bias) b = __half_as_ushort(__float2half(dist(rng)));
+    for (auto& b : head_bias) b = half_to_bits(__float2half(dist(rng)));
     std::vector<uint16_t> trellis(static_cast<size_t>(total_rows) * row_words);
     for (int r = 0; r < total_rows; ++r) {
-        trellis[static_cast<size_t>(r) * row_words + 0] = __half_as_ushort(__float2half(0.05f));
+        trellis[static_cast<size_t>(r) * row_words + 0] = half_to_bits(__float2half(0.05f));
         for (int w = 1; w < row_words; ++w) {
             trellis[static_cast<size_t>(r) * row_words + w] = static_cast<uint16_t>(rng() & 0xFFFFu);
         }

@@ -1757,7 +1757,7 @@ __global__ void qwen4_qk_norm_rope_cache_kernel(
     int t = blockIdx.x;
     int h = blockIdx.y; // 0..NH-1 -> Q/Gate, NH..NH+NKV-1 -> K/V
     int d = threadIdx.x;
-    if (d >= D) return;
+    const bool active = (d < D);
 
     int half_r = rotary_dim >> 1;
     uint32_t pos = positions[t];
@@ -1770,8 +1770,10 @@ __global__ void qwen4_qk_norm_rope_cache_kernel(
 
     if (h < NH) {
         size_t qg_base = (static_cast<size_t>(t) * NH + h) * (2 * D);
-        float qv = __half2float(qg_buf[qg_base + d]);
-        gate_out[(static_cast<size_t>(t) * NH + h) * D + d] = qg_buf[qg_base + D + d];
+        float qv = active ? __half2float(qg_buf[qg_base + d]) : 0.0f;
+        if (active) {
+            gate_out[(static_cast<size_t>(t) * NH + h) * D + d] = qg_buf[qg_base + D + d];
+        }
 
         float sq = warp_reduce_sum(qv * qv);
         if (lane == 0) sums[wid] = sq;
@@ -1783,25 +1785,30 @@ __global__ void qwen4_qk_norm_rope_cache_kernel(
         }
         __syncthreads();
 
-        float normed = qv * inv_rms * (1.0f + __half2float(q_norm[d]));
-        sh_x[d] = normed;
+        float normed = 0.0f;
+        if (active) {
+            normed = qv * inv_rms * (1.0f + __half2float(q_norm[d]));
+            sh_x[d] = normed;
+        }
         __syncthreads();
 
-        float out_v = normed;
-        if (d < rotary_dim) {
-            int j = d < half_r ? d : (d - half_r);
-            uint32_t rpos = image_grid ? qwen4_kv::mrope_pos(pos, hw, j, mrope_h, mrope_w) : pos;
-            float c = __half2float(cos_c[static_cast<size_t>(rpos) * half_r + j]);
-            float s = __half2float(sin_c[static_cast<size_t>(rpos) * half_r + j]);
-            float x0 = sh_x[j];
-            float x1 = sh_x[j + half_r];
-            out_v = (d < half_r) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+        if (active) {
+            float out_v = normed;
+            if (d < rotary_dim) {
+                int j = d < half_r ? d : (d - half_r);
+                uint32_t rpos = image_grid ? qwen4_kv::mrope_pos(pos, hw, j, mrope_h, mrope_w) : pos;
+                float c = __half2float(cos_c[static_cast<size_t>(rpos) * half_r + j]);
+                float s = __half2float(sin_c[static_cast<size_t>(rpos) * half_r + j]);
+                float x0 = sh_x[j];
+                float x1 = sh_x[j + half_r];
+                out_v = (d < half_r) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+            }
+            q_out[(static_cast<size_t>(t) * NH + h) * D + d] = __float2half(out_v);
         }
-        q_out[(static_cast<size_t>(t) * NH + h) * D + d] = __float2half(out_v);
     } else {
         int kh = h - NH;
         size_t kv_in = (static_cast<size_t>(t) * NKV + kh) * D + d;
-        float kv = __half2float(k_raw[kv_in]);
+        float kv = active ? __half2float(k_raw[kv_in]) : 0.0f;
         float sq = warp_reduce_sum(kv * kv);
         if (lane == 0) sums[wid] = sq;
         __syncthreads();
@@ -1812,27 +1819,32 @@ __global__ void qwen4_qk_norm_rope_cache_kernel(
         }
         __syncthreads();
 
-        float normed = kv * inv_rms * (1.0f + __half2float(k_norm[d]));
-        sh_x[d] = normed;
+        float normed = 0.0f;
+        if (active) {
+            normed = kv * inv_rms * (1.0f + __half2float(k_norm[d]));
+            sh_x[d] = normed;
+        }
         __syncthreads();
 
-        float out_k = normed;
-        if (d < rotary_dim) {
-            int j = d < half_r ? d : (d - half_r);
-            uint32_t rpos = image_grid ? qwen4_kv::mrope_pos(pos, hw, j, mrope_h, mrope_w) : pos;
-            float c = __half2float(cos_c[static_cast<size_t>(rpos) * half_r + j]);
-            float s = __half2float(sin_c[static_cast<size_t>(rpos) * half_r + j]);
-            float x0 = sh_x[j];
-            float x1 = sh_x[j + half_r];
-            out_k = (d < half_r) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
-        }
+        if (active) {
+            float out_k = normed;
+            if (d < rotary_dim) {
+                int j = d < half_r ? d : (d - half_r);
+                uint32_t rpos = image_grid ? qwen4_kv::mrope_pos(pos, hw, j, mrope_h, mrope_w) : pos;
+                float c = __half2float(cos_c[static_cast<size_t>(rpos) * half_r + j]);
+                float s = __half2float(sin_c[static_cast<size_t>(rpos) * half_r + j]);
+                float x0 = sh_x[j];
+                float x1 = sh_x[j + half_r];
+                out_k = (d < half_r) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+            }
 
-        int slot = slot_mapping[t];
-        int blk = slot / block_size;
-        int off = slot % block_size;
-        size_t dst = ((static_cast<size_t>(blk) * NKV + kh) * block_size + off) * D + d;
-        k_cache[dst] = __float2half(out_k);
-        v_cache[dst] = v_raw[kv_in];
+            int slot = slot_mapping[t];
+            int blk = slot / block_size;
+            int off = slot % block_size;
+            size_t dst = ((static_cast<size_t>(blk) * NKV + kh) * block_size + off) * D + d;
+            k_cache[dst] = __float2half(out_k);
+            v_cache[dst] = v_raw[kv_in];
+        }
     }
 }
 
@@ -4239,12 +4251,12 @@ struct Engine {
             inv_freq[j] = 1.0 / std::pow(static_cast<double>(model_cfg.rope_theta),
                                          static_cast<double>(2 * j) / static_cast<double>(cfg.rotary_dim));
         }
-        std::vector<uint16_t> host_cos(rope_elems), host_sin(rope_elems);
+        std::vector<fp16> host_cos(rope_elems), host_sin(rope_elems);
         for (uint32_t pos = 0; pos < model_cfg.max_seq_len; ++pos) {
             for (size_t j = 0; j < half_r; ++j) {
                 float angle = static_cast<float>(static_cast<double>(pos) * inv_freq[j]);
-                host_cos[static_cast<size_t>(pos) * half_r + j] = __half_as_ushort(__float2half(std::cos(angle)));
-                host_sin[static_cast<size_t>(pos) * half_r + j] = __half_as_ushort(__float2half(std::sin(angle)));
+                host_cos[static_cast<size_t>(pos) * half_r + j] = __float2half(std::cos(angle));
+                host_sin[static_cast<size_t>(pos) * half_r + j] = __float2half(std::sin(angle));
             }
         }
         st.cos_cache.ensure(rope_elems * sizeof(fp16));
@@ -4861,7 +4873,9 @@ struct Engine {
         } else {
             auto* k_fp16 = static_cast<fp16*>(layer_k_cache);
             auto* v_fp16 = static_cast<fp16*>(layer_v_cache);
-            qwen4_qk_norm_rope_cache_kernel<<<dim3(T, NH + NKV), D, 0, st.stream>>>(
+            // Round up to a whole warp count so every lane participates in warp_reduce_sum.
+            const int threads = (D + 31) & ~31;
+            qwen4_qk_norm_rope_cache_kernel<<<dim3(T, NH + NKV), threads, 0, st.stream>>>(
                 fa.qg, fa.k, fa.v,
                 fa.q_buf, fa.gate,
                 ly.q_norm.as<fp16>(), ly.k_norm.as<fp16>(),
