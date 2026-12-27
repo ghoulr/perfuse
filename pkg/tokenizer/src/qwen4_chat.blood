@@ -86,23 +86,23 @@ priv fn qwen4_is_ws(b: u8) -> bool {
     b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
 }
 
-priv fn lstrip_str(s: str) -> str {
+priv fn lstrip_offset(s: str) -> u64 {
     let bs: [u8] = s
     let i = 0u64
     let n = bs.len()
     while i < n && qwen4_is_ws(bs[i]) {
         i = i + 1u64
     }
-    if i == 0u64 { s.clone() } else { s[i..n].clone() }
+    i
 }
 
-priv fn rstrip_str(s: str) -> str {
+priv fn rstrip_offset(s: str) -> u64 {
     let bs: [u8] = s
     let n = bs.len()
     while n > 0u64 && qwen4_is_ws(bs[n - 1u64]) {
         n = n - 1u64
     }
-    if n == bs.len() { s.clone() } else { s[0u64..n].clone() }
+    n
 }
 
 priv fn normalize_role(role: str) -> str fails { core.EngineError } {
@@ -208,44 +208,53 @@ priv fn encode_content_parts(tok: Tokenizer, cache: Option<TokenCache>, parts: [
 }
 
 priv fn encode_assistant_content(tok: Tokenizer, cache: Option<TokenCache>, parts: [Qwen4ContentPart], mut out: Vec<u32>) {
-    let texts: Vec<Option<str>> = Vec.with_capacity(parts.len())
-    for p in parts {
-        match p {
-            .Text { text } => texts.push(.Some(text.clone()))
-            .Image => texts.push(.None)
-        }
-    }
     // Trim only outer data-text boundaries, stopping at the first image/control segment.
-    for idx in 0u64..texts.len() {
-        let cur = texts[idx].clone()
-        match cur {
-            .None => break
-            .Some(s) => {
-                if s.is_empty() { continue }
-                let trimmed = lstrip_str(s)
-                texts[idx] = .Some(trimmed.clone())
-                if !trimmed.is_empty() { break }
+    let n = parts.len()
+    let left_idx = 0u64
+    let left_start = 0u64
+    while left_idx < n {
+        match parts[left_idx] {
+            .Image => break
+            .Text { text } => {
+                let start = lstrip_offset(text)
+                if start < text.len() {
+                    left_start = start
+                    break
+                }
+                left_idx = left_idx + 1u64
             }
         }
     }
-    let ridx = texts.len()
-    while ridx > 0u64 {
-        ridx = ridx - 1u64
-        let cur = texts[ridx].clone()
-        match cur {
-            .None => break
-            .Some(s) => {
-                if s.is_empty() { continue }
-                let trimmed = rstrip_str(s)
-                texts[ridx] = .Some(trimmed.clone())
-                if !trimmed.is_empty() { break }
+
+    let right_end_idx = n
+    let right_end = 0u64
+    while right_end_idx > left_idx {
+        let idx = right_end_idx - 1u64
+        match parts[idx] {
+            .Image => break
+            .Text { text } => {
+                let end = rstrip_offset(text)
+                if end > 0u64 {
+                    right_end = end
+                    break
+                }
+                right_end_idx = idx
             }
         }
     }
-    for item in texts {
-        match item {
-            .Some(s) => encode_seg(tok, cache, s, false, mut out)
-            .None => tok.encode_segment(core.image_placeholder(), true, mut out)
+
+    for idx in left_idx..right_end_idx {
+        match parts[idx] {
+            .Image => tok.encode_segment(core.image_placeholder(), true, mut out)
+            .Text { text } => {
+                let start = if idx == left_idx { left_start } else { 0u64 }
+                let end = if idx + 1u64 == right_end_idx { right_end } else { text.len() }
+                if start == 0u64 && end == text.len() {
+                    encode_seg(tok, cache, text, false, mut out)
+                } else if start < end {
+                    encode_seg(tok, cache, text[start..end].clone(), false, mut out)
+                }
+            }
         }
     }
 }
@@ -371,7 +380,6 @@ priv fn encode_chat_qwen4_impl(
                 encode_content_parts(tok, cache, m.parts.view_of(), mut out)
                 tok.encode_segment("\n<|im_end|>\n", true, mut out)
             } else {
-                // assistant
                 tok.encode_segment("<|im_start|>assistant\n", true, mut out)
                 let drop_reasoning = if last_user is .Some(lu) { pos < lu } else { false }
                 let reasoning_text = if drop_reasoning { "" } else { m.reasoning.trim() }

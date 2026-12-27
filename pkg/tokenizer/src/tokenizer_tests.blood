@@ -4,24 +4,46 @@ test "byte-level decoding restores GPT-2 space and newline markers" {
     assert decode_byte_level_token("ĠhelloĊ")? == std.bytes.of_str(" hello\n")
 }
 
-test "pretokenize splits contractions digits spaces and cjk" {
-    let s = "It's 2026!  你好世界\n\n"
-    let spans = pretokenize_spans(s)
+priv fn pretokenize_pieces(s: str, include_marks: bool = false) -> Vec<str> {
+    let spans = pretokenize_spans(s, include_marks)
     let pieces: Vec<str> = []
     for sp in spans {
         pieces.push(s[sp.start..sp.end].clone())
     }
-    assert pieces[0] == "It"
-    assert pieces[1] == "'s"
-    assert pieces[2] == " "
-    assert pieces[3] == "2"
-    assert pieces[4] == "0"
-    assert pieces[5] == "2"
-    assert pieces[6] == "6"
-    assert pieces[7] == "!"
-    assert pieces[8] == " "
-    assert pieces[9] == " 你好世界"
-    assert pieces[10] == "\n\n"
+    pieces
+}
+
+test "pretokenize splits contractions digits spaces and cjk" {
+    let pieces = pretokenize_pieces("It's 2026!  你好世界\n\n")
+    assert pieces == ["It", "'s", " ", "2", "0", "2", "6", "!", " ", " 你好世界", "\n\n"]
+}
+
+test "pretokenize matches Unicode letter, number, and mark rules across Thai and multilingual text" {
+    // B7: Thai consonant 'ก' is \p{L} and Thai digits '๑', '๒' are \p{N}.
+    assert pretokenize_pieces("AกB๑๒") == ["AกB", "๑", "๒"]
+    assert pretokenize_pieces("AกB๑๒", true) == ["AกB", "๑", "๒"]
+
+    // Thai letters separate from ASCII punctuation; combining marks join letters only when include_marks=true (Qwen4).
+    assert pretokenize_pieces("ไทย!") == ["ไทย", "!"]
+    assert pretokenize_pieces("ไทย!", true) == ["ไทย", "!"]
+    assert pretokenize_pieces(" สวัสดี ไทย!") == [" สว", "ัสด", "ี", " ไทย", "!"]
+    assert pretokenize_pieces(" สวัสดี ไทย!", true) == [" สวัสดี", " ไทย", "!"]
+    assert pretokenize_pieces("ภาษาไทย ที่และ ครับ") == ["ภาษาไทย", " ท", "ี่", "และ", " คร", "ับ"]
+    assert pretokenize_pieces("ภาษาไทย ที่และ ครับ", true) == ["ภาษาไทย", " ที่และ", " ครับ"]
+
+    // Multilingual letters, marks, digits, and punctuation boundaries.
+    assert pretokenize_pieces("नमस्ते १२३") == ["नमस", "्त", "े", " ", "१", "२", "३"]
+    assert pretokenize_pieces("नमस्ते १२३", true) == ["नमस्ते", " ", "१", "२", "३"]
+    assert pretokenize_pieces("مرحبا ١٢٣") == ["مرحبا", " ", "١", "٢", "٣"]
+    assert pretokenize_pieces("こんにちは カタカナ 안녕하세요 Привет")
+        == ["こんにちは", " カタカナ", " 안녕하세요", " Привет"]
+    // U+037E Greek Question Mark is punctuation (Po), not a letter.
+    assert pretokenize_pieces("α\u{037E}β") == ["α", "\u{037E}β"]
+    // Lao, Myanmar, Bengali letters + native digits; astral CJK letters; non-decimal Unicode numbers.
+    assert pretokenize_pieces("ກ໑ ค2 က၁ ক১") == ["ກ", "໑", " ค", "2", " က", "၁", " ক", "১"]
+    assert pretokenize_pieces("𠀀𠀁²½Ⅳ") == ["𠀀𠀁", "²", "½", "Ⅳ"]
+    // Non-ASCII whitespace (NBSP and ideographic space).
+    assert pretokenize_pieces("a\u{00A0} b\u{3000}1") == ["a", "\u{00A0}", " b", "\u{3000}", "1"]
 }
 
 test "complete_utf8_prefix holds trailing incomplete multibyte char" {
@@ -42,19 +64,36 @@ priv fn push_utf8_cp_test(mut out: std.bytes.Bytes, cp: u32) {
     }
 }
 
-priv fn make_bpe_test_tokenizer() -> Tokenizer fails { core.EngineError } {
+priv fn encode_byte_level_bytes_test(bs: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bs.len() * 2u64)
+    for b in bs {
+        let cp: u32 = if (b >= 33u8 && b <= 126u8)
+            || (b >= 161u8 && b <= 172u8)
+            || (b >= 174u8 && b <= 255u8)
+        {
+            b.to_u32()
+        } else if b < 33u8 {
+            256u32 + b.to_u32()
+        } else if b < 161u8 {
+            289u32 + (b.to_u32() - 127u32)
+        } else {
+            323u32
+        }
+        push_utf8_cp_test(mut out, cp)
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn make_test_tokenizer(
+    specials: [(u64, str)],
+    extra_vocab: [(str, u64)],
+    merges: [str],
+    pre_tokenizer_regex: Option<str> = .None,
+) -> Tokenizer fails { core.EngineError } {
     let w = std.json.Writer.with_capacity(8192u64)
     w.begin_object()
     w.key("added_tokens")
     w.begin_array()
-    let specials: Vec<(u64, str)> = [
-        (300u64, "<|im_start|>"),
-        (301u64, "<|im_end|>"),
-        (302u64, "<think>"),
-        (303u64, "</think>"),
-        (304u64, "<tool_call>"),
-        (305u64, "</tool_call>"),
-    ]
     for sp in specials {
         w.begin_object()
         w.field_u64("id", sp.0)
@@ -63,6 +102,24 @@ priv fn make_bpe_test_tokenizer() -> Tokenizer fails { core.EngineError } {
         w.end_object()
     }
     w.end_array()
+    if pre_tokenizer_regex is .Some(rx) {
+        w.key("pre_tokenizer")
+        w.begin_object()
+        w.field_str("type", "Sequence")
+        w.key("pretokenizers")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("type", "Split")
+        w.key("pattern")
+        w.begin_object()
+        w.field_str("Regex", rx)
+        w.end_object()
+        w.field_str("behavior", "Isolated")
+        w.field_bool("invert", false)
+        w.end_object()
+        w.end_array()
+        w.end_object()
+    }
     w.key("model")
     w.begin_object()
     w.key("vocab")
@@ -84,28 +141,12 @@ priv fn make_bpe_test_tokenizer() -> Tokenizer fails { core.EngineError } {
         let k = (try kb.to_str()).ok() ?? ""
         w.field_u64(k, b)
     }
-    // Merged tokens exercising chain merges, repeated runs, and rank ordering.
-    w.field_u64("aa", 256u64)
-    w.field_u64("ab", 257u64)
-    w.field_u64("ba", 258u64)
-    w.field_u64("aaaa", 259u64)
-    w.field_u64("aab", 260u64)
-    w.field_u64("abab", 261u64)
-    w.field_u64("he", 262u64)
-    w.field_u64("ll", 263u64)
-    w.field_u64("hel", 264u64)
-    w.field_u64("hell", 265u64)
-    w.field_u64("hello", 266u64)
+    for entry in extra_vocab {
+        w.field_u64(entry.0, entry.1)
+    }
     w.end_object()
     w.key("merges")
     w.begin_array()
-    // Rank 0: a + a -> aa; Rank 1: a + b -> ab; Rank 2: b + a -> ba;
-    // Rank 3: aa + aa -> aaaa; Rank 4: aa + b -> aab; Rank 5: ab + ab -> abab;
-    // Rank 6..10: h+e -> he, l+l -> ll, he+l -> hel, he+ll -> hell, hell+o -> hello
-    let merges: Vec<str> = [
-        "a a", "a b", "b a", "aa aa", "aa b", "ab ab",
-        "h e", "l l", "he l", "he ll", "hell o",
-    ]
     for m in merges {
         w.str(m)
     }
@@ -115,6 +156,39 @@ priv fn make_bpe_test_tokenizer() -> Tokenizer fails { core.EngineError } {
     let raw = w.finish()
     let rb: [u8] = raw
     Tokenizer.from_json_bytes(rb)?
+}
+
+priv fn make_bpe_test_tokenizer() -> Tokenizer fails { core.EngineError } {
+    let specials: Vec<(u64, str)> = [
+        (300u64, "<|im_start|>"),
+        (301u64, "<|im_end|>"),
+        (302u64, "<think>"),
+        (303u64, "</think>"),
+        (304u64, "<tool_call>"),
+        (305u64, "</tool_call>"),
+    ]
+    // Merged tokens exercising chain merges, repeated runs, and rank ordering.
+    let extra_vocab: Vec<(str, u64)> = [
+        ("aa", 256u64),
+        ("ab", 257u64),
+        ("ba", 258u64),
+        ("aaaa", 259u64),
+        ("aab", 260u64),
+        ("abab", 261u64),
+        ("he", 262u64),
+        ("ll", 263u64),
+        ("hel", 264u64),
+        ("hell", 265u64),
+        ("hello", 266u64),
+    ]
+    // Rank 0: a + a -> aa; Rank 1: a + b -> ab; Rank 2: b + a -> ba;
+    // Rank 3: aa + aa -> aaaa; Rank 4: aa + b -> aab; Rank 5: ab + ab -> abab;
+    // Rank 6..10: h+e -> he, l+l -> ll, he+l -> hel, he+ll -> hell, hell+o -> hello
+    let merges: Vec<str> = [
+        "a a", "a b", "b a", "aa aa", "aa b", "ab ab",
+        "h e", "l l", "he l", "he ll", "hell o",
+    ]
+    make_test_tokenizer(specials.view_of(), extra_vocab.view_of(), merges.view_of())?
 }
 
 priv fn bpe_reference_quadratic(t: Tokenizer, piece: [u8]) -> Vec<u32> {
@@ -225,46 +299,8 @@ test "TokenCache speeds multi-turn Qwen4 chat identically and enforces byte/entr
 }
 
 priv fn make_non_topological_bpe_tokenizer() -> Tokenizer fails { core.EngineError } {
-    let w = std.json.Writer.with_capacity(4096u64)
-    w.begin_object()
-    w.key("added_tokens")
-    w.begin_array()
-    w.end_array()
-    w.key("model")
-    w.begin_object()
-    w.key("vocab")
-    w.begin_object()
-    let extra_cp = 256u32
-    for b in 0u64..256u64 {
-        let cp: u32 = if (b >= 33u64 && b <= 126u64)
-            || (b >= 161u64 && b <= 172u64)
-            || (b >= 174u64 && b <= 255u64)
-        {
-            b.to_u32()
-        } else {
-            let c = extra_cp
-            extra_cp += 1u32
-            c
-        }
-        let kb = std.bytes.Bytes.new()
-        push_utf8_cp_test(mut kb, cp)
-        let k = (try kb.to_str()).ok() ?? ""
-        w.field_u64(k, b)
-    }
-    w.field_u64("aa", 256u64)
-    w.field_u64("aaa", 257u64)
-    w.end_object()
-    w.key("merges")
-    w.begin_array()
     // Non-topological ranks: rank(aa, a) = 0 < rank(a, a) = 1.
-    w.str("aa a")
-    w.str("a a")
-    w.end_array()
-    w.end_object()
-    w.end_object()
-    let raw = w.finish()
-    let rb: [u8] = raw
-    Tokenizer.from_json_bytes(rb)?
+    make_test_tokenizer([], [("aa", 256u64), ("aaa", 257u64)], ["aa a", "a a"])?
 }
 
 test "heap BPE matches reference strictly on non-topological rank tables and TokenCache isolates distinct vocabs" {
@@ -339,4 +375,103 @@ test "encode_chat_qwen3_with_hints matches format_chat_qwen3 and emits exact pre
     assert tok.decode(enc_multi.token_ids.view_of()[0u64..h1], false)
         == "<|im_start|>system\n${sys_text}<|im_end|>\n<|im_start|>user\nhello first turn<|im_end|>\n<|im_start|>assistant\nhello answer one<|im_end|>\n"
     assert cache.stats().hits >= 1u64
+}
+
+test "Tokenizer respects pre_tokenizer mark rules on Thai BPE and real Qwen vocabs when configured" {
+    // Synthetic BPE vocab where AกB, กB, ๑, ๒, ๑๒, and " ท"+"ี"->" ที" can all merge if kept in one span.
+    let ko: [u8] = "ก"
+    let d1: [u8] = "๑"
+    let d2: [u8] = "๒"
+    let tho: [u8] = "ท"
+    let ii: [u8] = "ี"
+
+    let k_ko_1 = encode_byte_level_bytes_test(ko[0u64..1u64])
+    let k_ko_2 = encode_byte_level_bytes_test(ko[1u64..2u64])
+    let k_ko_12 = encode_byte_level_bytes_test(ko[0u64..2u64])
+    let k_ko_3 = encode_byte_level_bytes_test(ko[2u64..3u64])
+    let k_ko = encode_byte_level_bytes_test(ko)
+    let k_a_ko = encode_byte_level_bytes_test("Aก")
+    let k_a_ko_b = encode_byte_level_bytes_test("AกB")
+    let k_ko_b = encode_byte_level_bytes_test("กB")
+    let k_d1_1 = encode_byte_level_bytes_test(d1[0u64..1u64])
+    let k_d1_2 = encode_byte_level_bytes_test(d1[1u64..2u64])
+    let k_d1_12 = encode_byte_level_bytes_test(d1[0u64..2u64])
+    let k_d1_3 = encode_byte_level_bytes_test(d1[2u64..3u64])
+    let k_d1 = encode_byte_level_bytes_test(d1)
+    let k_d2_3 = encode_byte_level_bytes_test(d2[2u64..3u64])
+    let k_d2 = encode_byte_level_bytes_test(d2)
+    let k_d12 = encode_byte_level_bytes_test("๑๒")
+    let k_tho_12 = encode_byte_level_bytes_test(tho[0u64..2u64])
+    let k_tho_3 = encode_byte_level_bytes_test(tho[2u64..3u64])
+    let k_tho = encode_byte_level_bytes_test(tho)
+    let k_sp = encode_byte_level_bytes_test(" ")
+    let k_sp_tho = encode_byte_level_bytes_test(" ท")
+    let k_ii_3 = encode_byte_level_bytes_test(ii[2u64..3u64])
+    let k_ii = encode_byte_level_bytes_test(ii)
+    let k_sp_thii = encode_byte_level_bytes_test(" ที")
+
+    let extra: Vec<(str, u64)> = [
+        (k_ko_12.clone(), 256u64),
+        (k_ko.clone(), 257u64),
+        (k_a_ko.clone(), 258u64),
+        (k_a_ko_b.clone(), 259u64),
+        (k_ko_b.clone(), 260u64),
+        (k_d1_12.clone(), 261u64),
+        (k_d1.clone(), 262u64),
+        (k_d2.clone(), 263u64),
+        (k_d12.clone(), 264u64),
+        (k_tho.clone(), 265u64),
+        (k_sp_tho.clone(), 266u64),
+        (k_ii.clone(), 267u64),
+        (k_sp_thii.clone(), 268u64),
+    ]
+    let merges: Vec<str> = [
+        "${k_ko_1} ${k_ko_2}",
+        "${k_ko_12} ${k_ko_3}",
+        "A ${k_ko}",
+        "${k_a_ko} B",
+        "${k_ko} B",
+        "${k_d1_1} ${k_d1_2}",
+        "${k_d1_12} ${k_d1_3}",
+        "${k_d1_12} ${k_d2_3}",
+        "${k_d1} ${k_d2}",
+        "${k_tho_12} ${k_tho_3}",
+        "${k_sp} ${k_tho}",
+        "${k_ko_12} ${k_ii_3}",
+        "${k_sp_tho} ${k_ii}",
+    ]
+    let q3_rx = r#"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
+    let q4_rx = r#"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
+
+    let tok_q3 = make_test_tokenizer([], extra.view_of(), merges.view_of(), .Some(q3_rx))?
+    let tok_q4 = make_test_tokenizer([], extra.view_of(), merges.view_of(), .Some(q4_rx))?
+
+    // Both Qwen3 and Qwen4 encode AกB๑๒ as [AกB, ๑, ๒] (never splitting A / กB or merging ๑๒).
+    assert tok_q3.encode("AกB๑๒") == [259u32, 262u32, 263u32]
+    assert tok_q4.encode("AกB๑๒") == [259u32, 262u32, 263u32]
+
+    // " ที" (space + Thai letter + Thai combining vowel mark U+0E35):
+    // Qwen3 (\p{L}+) splits " ท" and "ี"; Qwen4 ([\p{L}\p{M}]+) keeps " ที" together as one token.
+    assert tok_q3.encode(" ที") == [266u32, 267u32]
+    assert tok_q4.encode(" ที") == [268u32]
+
+    // Optional real-vocab verification when PERFUSE_QWEN4_TOKENIZER or PERFUSE_QWEN3_TOKENIZER is set.
+    provide { std.sys.Host } {
+        if std.sys.Env.var("PERFUSE_QWEN4_TOKENIZER") is .Some(path) {
+            let real_q4 = Tokenizer.from_file(path)?
+            assert real_q4.decode(real_q4.encode("AกB๑๒").view_of(), false) == "AกB๑๒"
+            // Qwen4 merges " ที่" (149496), " สวัสดี" (245990), " ไทย" (181204), "!" (0) via [\p{L}\p{M}]+.
+            assert real_q4.encode(" ที่") == [149496u32]
+            assert real_q4.encode(" สวัสดี ไทย!") == [245990u32, 181204u32, 0u32]
+            assert real_q4.encode("ภาษาไทย ที่และ ครับ") == [229936u32, 149496u32, 149119u32, 217884u32]
+        }
+        if std.sys.Env.var("PERFUSE_QWEN3_TOKENIZER") is .Some(path) {
+            let real_q3 = Tokenizer.from_file(path)?
+            assert real_q3.decode(real_q3.encode("AกB๑๒").view_of(), false) == "AกB๑๒"
+            assert real_q3.decode(real_q3.encode(" สวัสดี ไทย!").view_of(), false) == " สวัสดี ไทย!"
+            // Qwen3 uses \p{L}+ without \p{M}, so " ที่" splits rather than merging into token 128477.
+            assert real_q3.encode(" ที่") == [220u32, 35884u32, 47171u32]
+            assert real_q3.encode("ไทย!") == [125451u32, 0u32]
+        }
+    }
 }

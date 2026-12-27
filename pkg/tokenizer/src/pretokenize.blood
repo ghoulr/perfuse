@@ -37,13 +37,17 @@ pub fn decode_byte_level_token(s: str) -> Vec<u8> fails { core.EngineError } {
     out
 }
 
-priv fn is_ascii_ws(cp: u32) -> bool {
-    cp == 32u32 || (cp >= 9u32 && cp <= 13u32)
+@derive(Copy, Eq)
+priv enum CharClass {
+    Letter
+    Number
+    Newline
+    Whitespace
+    Other
 }
 
-priv fn is_whitespace(cp: u32) -> bool {
-    is_ascii_ws(cp)
-        || cp == 0x0085u32
+priv fn is_non_ascii_ws(cp: u32) -> bool {
+    cp == 0x0085u32
         || cp == 0x00A0u32
         || cp == 0x1680u32
         || (cp >= 0x2000u32 && cp <= 0x200Au32)
@@ -54,52 +58,57 @@ priv fn is_whitespace(cp: u32) -> bool {
         || cp == 0x3000u32
 }
 
-priv fn is_newline(cp: u32) -> bool {
-    cp == 10u32 || cp == 13u32
+priv fn lookup_unicode_cat(cp: u32) -> u64 {
+    let lo = 0u64
+    let hi = UNICODE_CAT_RANGES.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let entry = UNICODE_CAT_RANGES[mid]
+        let start = (entry >> 32u64).to_u32()
+        if cp < start {
+            hi = mid
+        } else {
+            let end = ((entry >> 2u64) & 0x3FFFFFFFu64).to_u32()
+            if cp > end {
+                lo = mid + 1u64
+            } else {
+                return entry & 3u64
+            }
+        }
+    }
+    0u64
 }
 
-priv fn is_number(cp: u32) -> bool {
-    (cp >= 48u32 && cp <= 57u32)
-        || (cp >= 0xFF10u32 && cp <= 0xFF19u32)
-        || cp == 0x00B2u32
-        || cp == 0x00B3u32
-        || cp == 0x00B9u32
-        || (cp >= 0x00BCu32 && cp <= 0x00BEu32)
-        || (cp >= 0x0660u32 && cp <= 0x0669u32)
-        || (cp >= 0x06F0u32 && cp <= 0x06F9u32)
-        || (cp >= 0x0966u32 && cp <= 0x096Fu32)
-        || (cp >= 0x2150u32 && cp <= 0x2189u32)
-}
-
-priv fn is_letter(cp: u32) -> bool {
+priv fn classify_char(cp: u32, include_marks: bool) -> CharClass {
     if cp < 128u32 {
-        return (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32)
+        if (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32) {
+            return .Letter
+        }
+        if cp >= 48u32 && cp <= 57u32 {
+            return .Number
+        }
+        if cp == 10u32 || cp == 13u32 {
+            return .Newline
+        }
+        if cp == 32u32 || (cp >= 9u32 && cp <= 12u32) {
+            return .Whitespace
+        }
+        return .Other
     }
     if cp >= 0x4E00u32 && cp <= 0x9FFFu32 {
-        return true
+        return .Letter
     }
-    if cp >= 0x00C0u32 && cp <= 0x02AFu32 {
-        return cp != 0x00D7u32 && cp != 0x00F7u32
+    if is_non_ascii_ws(cp) {
+        return .Whitespace
     }
-    (cp >= 0x0370u32 && cp <= 0x052Fu32)
-        || (cp >= 0x0531u32 && cp <= 0x0556u32)
-        || (cp >= 0x0561u32 && cp <= 0x0587u32)
-        || (cp >= 0x05D0u32 && cp <= 0x05EAu32)
-        || (cp >= 0x0620u32 && cp <= 0x064Au32)
-        || (cp >= 0x066Eu32 && cp <= 0x06D3u32)
-        || (cp >= 0x0904u32 && cp <= 0x0939u32)
-        || (cp >= 0x1E00u32 && cp <= 0x1FFFu32)
-        || (cp >= 0x3041u32 && cp <= 0x3096u32)
-        || (cp >= 0x30A1u32 && cp <= 0x30FAu32)
-        || (cp >= 0x30FCu32 && cp <= 0x30FFu32)
-        || (cp >= 0x3105u32 && cp <= 0x312Fu32)
-        || (cp >= 0x3400u32 && cp <= 0x4DBFu32)
-        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
-        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
-        || (cp >= 0xFF21u32 && cp <= 0xFF3Au32)
-        || (cp >= 0xFF41u32 && cp <= 0xFF5Au32)
-        || (cp >= 0xFF66u32 && cp <= 0xFFDCu32)
-        || (cp >= 0x20000u32 && cp <= 0x2FA1Fu32)
+    let cat = lookup_unicode_cat(cp)
+    if cat == UNICODE_CAT_LETTER || (include_marks && cat == UNICODE_CAT_MARK) {
+        .Letter
+    } else if cat == UNICODE_CAT_NUMBER {
+        .Number
+    } else {
+        .Other
+    }
 }
 
 priv fn ascii_lower_byte(b: u8) -> u8 {
@@ -136,7 +145,8 @@ pub struct Span {
 
 /// Splits UTF-8 text into byte spans matching the Qwen2/Qwen3 pre-tokenizer regex:
 /// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-pub fn pretokenize_spans(s: str) -> Vec<Span> {
+/// When `include_marks` is true, matches the Qwen4 variant that groups Unicode marks (`\p{M}`) with letters (`[\p{L}\p{M}]+`).
+pub fn pretokenize_spans(s: str, include_marks: bool = false) -> Vec<Span> {
     let spans: Vec<Span> = []
     let bytes: [u8] = s
     let n = s.len()
@@ -153,13 +163,14 @@ pub fn pretokenize_spans(s: str) -> Vec<Span> {
 
         let d0 = std.text.decode_char(s, pos)
         let c0: u32 = d0.c
+        let cls0 = classify_char(c0, include_marks)
 
-        // Branch 2a: \p{L}+
-        if is_letter(c0) {
+        // Branch 2a: \p{L}+ (or [\p{L}\p{M}]+)
+        if cls0 is .Letter {
             let cur = pos + d0.len
             while cur < n {
                 let d = std.text.decode_char(s, cur)
-                if !is_letter(d.c) {
+                if !(classify_char(d.c, include_marks) is .Letter) {
                     break
                 }
                 cur = cur + d.len
@@ -169,14 +180,14 @@ pub fn pretokenize_spans(s: str) -> Vec<Span> {
             continue
         }
 
-        // Branch 2b: [^\r\n\p{L}\p{N}]\p{L}+
-        if !is_newline(c0) && !is_number(c0) && pos + d0.len < n {
+        // Branch 2b: [^\r\n\p{L}\p{N}]\p{L}+ (or [\p{L}\p{M}]+)
+        if !(cls0 is .Newline | .Number) && pos + d0.len < n {
             let d1 = std.text.decode_char(s, pos + d0.len)
-            if is_letter(d1.c) {
+            if classify_char(d1.c, include_marks) is .Letter {
                 let cur = pos + d0.len + d1.len
                 while cur < n {
                     let d = std.text.decode_char(s, cur)
-                    if !is_letter(d.c) {
+                    if !(classify_char(d.c, include_marks) is .Letter) {
                         break
                     }
                     cur = cur + d.len
@@ -188,25 +199,23 @@ pub fn pretokenize_spans(s: str) -> Vec<Span> {
         }
 
         // Branch 3: single \p{N}
-        if is_number(c0) {
+        if cls0 is .Number {
             spans.push(Span { start: pos, end: pos + d0.len })
             pos = pos + d0.len
             continue
         }
 
-        // Branch 4: ` ?[^\s\p{L}\p{N}]+[\r\n]*`
-        let is_punct_start = !is_whitespace(c0) && !is_letter(c0) && !is_number(c0)
+        // Branch 4: ` ?[^\s\p{L}\p{N}]+[\r\n]*` (or `[^\s\p{L}\p{M}\p{N}]+`)
+        let is_punct_start = cls0 is .Other
         let is_space_punct = c0 == 32u32 && pos + d0.len < n && {
             let d1 = std.text.decode_char(s, pos + d0.len)
-            let c1: u32 = d1.c
-            !is_whitespace(c1) && !is_letter(c1) && !is_number(c1)
+            classify_char(d1.c, include_marks) is .Other
         }
         if is_punct_start || is_space_punct {
             let cur = if is_space_punct { pos + d0.len } else { pos }
             while cur < n {
                 let d = std.text.decode_char(s, cur)
-                let c: u32 = d.c
-                if is_whitespace(c) || is_letter(c) || is_number(c) {
+                if !(classify_char(d.c, include_marks) is .Other) {
                     break
                 }
                 cur = cur + d.len
@@ -230,14 +239,14 @@ pub fn pretokenize_spans(s: str) -> Vec<Span> {
         let ws_count = 0u64
         while cur < n {
             let d = std.text.decode_char(s, cur)
-            let c: u32 = d.c
-            if !is_whitespace(c) {
+            let cls = classify_char(d.c, include_marks)
+            if !(cls is .Whitespace | .Newline) {
                 break
             }
             prev_ws_start = cur
             cur = cur + d.len
             ws_count = ws_count + 1u64
-            if is_newline(c) {
+            if cls is .Newline {
                 last_nl_end = cur
             }
         }
