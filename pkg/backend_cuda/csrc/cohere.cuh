@@ -202,7 +202,7 @@ struct Engine {
                    "create ASR stream");
         try {
 #if CUDART_VERSION >= 12040
-            decoder.ensure_graph(created, ids.as<int32_t>(), prompt_len);
+            decoder.ensure_graph(created, ids.as<int32_t>());
 #endif
         } catch (...) {
             cudaStreamDestroy(created);
@@ -249,7 +249,7 @@ struct Engine {
         encoder.run(stream, features.as<float>(), frames, bridge.as<float>(), workspace());
         decoder.prepare(stream, bridge.as<float>(), (frames + 7) / 8, workspace());
 #if CUDART_VERSION >= 12040
-        decoder.decode(stream, ids.as<int32_t>(), prompt_len, limit, eos);
+        decoder.decode(stream, prompt_len, limit, eos);
         publish_tokens<<<1, 128, 0, stream>>>(decoder.state_ptr(), ids.as<int32_t>(),
                                              static_cast<int32_t*>(mapped_result));
         check_cuda(cudaGetLastError(), "publish ASR tokens");

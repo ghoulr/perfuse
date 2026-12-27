@@ -54,14 +54,10 @@ __device__ __forceinline__ float load_windowed_sample(
 __global__ void stft_log_mel_kernel(
     const float* __restrict__ pcm,
     int samples,
-    int frames,
     const float* __restrict__ window,
     const float* __restrict__ mel_fb,
     float* __restrict__ mel) {
     const int t = static_cast<int>(blockIdx.x);
-    if (t >= frames) {
-        return;
-    }
 
     const int tid = static_cast<int>(threadIdx.x);
     __shared__ float s_re[kNFft];
@@ -153,9 +149,6 @@ __global__ void stft_log_mel_kernel(
 // normalization in-place over [frames, 128].
 __global__ void normalize_mel_kernel(float* __restrict__ mel, int frames) {
     const int m = static_cast<int>(blockIdx.x);
-    if (m >= kNMels) {
-        return;
-    }
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -217,9 +210,7 @@ __global__ void normalize_mel_kernel(float* __restrict__ mel, int frames) {
 }  // namespace mel_detail
 
 struct Mel {
-    static constexpr int kSampleRate = mel_detail::kSampleRate;
     static constexpr int kNMels = mel_detail::kNMels;
-    static constexpr int kNFft = mel_detail::kNFft;
     static constexpr int kFreqBins = mel_detail::kFreqBins;
     static constexpr int kHopLength = mel_detail::kHopLength;
     static constexpr int kWinLength = mel_detail::kWinLength;
@@ -248,7 +239,7 @@ struct Mel {
 
         const int frames = samples / kHopLength;
         mel_detail::stft_log_mel_kernel<<<frames, mel_detail::kHalfFft, 0, stream>>>(
-            pcm, samples, frames, window, mel_fb, mel);
+            pcm, samples, window, mel_fb, mel);
         check_cuda(cudaGetLastError(), "cohere::Mel stft_log_mel_kernel");
 
         mel_detail::normalize_mel_kernel<<<kNMels, 256, 0, stream>>>(mel, frames);

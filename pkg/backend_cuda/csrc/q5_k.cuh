@@ -1055,6 +1055,37 @@ __global__ void q5k_reduce_split_k_kernel(
 }
 
 template <typename OutT>
+__device__ __forceinline__ void dequantize_block(
+    const Block& blk,
+    int lane,
+    OutT* __restrict__ dst) {
+    float d = 0.0f;
+    float dmin = 0.0f;
+    uint32_t s0 = 0;
+    uint32_t s1 = 0;
+    uint32_t s2 = 0;
+    load_block_header(blk, d, dmin, s0, s1, s2);
+
+    const uint8_t qh_byte = blk.qh[lane];
+
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        float d0 = 0.0f, m0 = 0.0f, d1 = 0.0f, m1 = 0.0f;
+        decode_subblock_scale_min(2 * c, d, dmin, s0, s1, s2, d0, m0);
+        decode_subblock_scale_min(2 * c + 1, d, dmin, s0, s1, s2, d1, m1);
+
+        const uint8_t qs_byte = blk.qs[c * 32 + lane];
+        const int q0 = static_cast<int>(qs_byte & 0x0fu) |
+                       (static_cast<int>((qh_byte >> (2 * c)) & 1u) << 4);
+        const int q1 = static_cast<int>(qs_byte >> 4) |
+                       (static_cast<int>((qh_byte >> (2 * c + 1)) & 1u) << 4);
+
+        dst[c * 64 + lane] = from_float<OutT>(fmaf(d0, static_cast<float>(q0), -m0));
+        dst[c * 64 + 32 + lane] = from_float<OutT>(fmaf(d1, static_cast<float>(q1), -m1));
+    }
+}
+
+template <typename OutT>
 __global__ void q5k_dequantize_rows_kernel(
     const Block* __restrict__ blocks,
     int nb,
@@ -1073,32 +1104,8 @@ __global__ void q5k_dequantize_rows_kernel(
     const int local_row = static_cast<int>(block_linear / nb);
     const int b = static_cast<int>(block_linear % nb);
     const Block& blk = blocks[static_cast<size_t>(row_offset + local_row) * nb + b];
-
-    float d = 0.0f;
-    float dmin = 0.0f;
-    uint32_t s0 = 0;
-    uint32_t s1 = 0;
-    uint32_t s2 = 0;
-    load_block_header(blk, d, dmin, s0, s1, s2);
-
-    const uint8_t qh_byte = blk.qh[lane];
     OutT* dst = out + static_cast<size_t>(local_row) * out_stride + b * kBlockElements;
-
-    #pragma unroll
-    for (int c = 0; c < 4; ++c) {
-        float d0 = 0.0f, m0 = 0.0f, d1 = 0.0f, m1 = 0.0f;
-        decode_subblock_scale_min(2 * c, d, dmin, s0, s1, s2, d0, m0);
-        decode_subblock_scale_min(2 * c + 1, d, dmin, s0, s1, s2, d1, m1);
-
-        const uint8_t qs_byte = blk.qs[c * 32 + lane];
-        const int q0 = static_cast<int>(qs_byte & 0x0fu) |
-                       (static_cast<int>((qh_byte >> (2 * c)) & 1u) << 4);
-        const int q1 = static_cast<int>(qs_byte >> 4) |
-                       (static_cast<int>((qh_byte >> (2 * c + 1)) & 1u) << 4);
-
-        dst[c * 64 + lane] = from_float<OutT>(fmaf(d0, static_cast<float>(q0), -m0));
-        dst[c * 64 + 32 + lane] = from_float<OutT>(fmaf(d1, static_cast<float>(q1), -m1));
-    }
+    dequantize_block(blk, lane, dst);
 }
 
 template <typename InT, typename OutT, int BM>

@@ -39,13 +39,7 @@ __device__ __forceinline__ float enc_sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
-__device__ __forceinline__ float enc_warp_reduce_sum(float v) {
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_xor_sync(0xffffffffu, v, offset);
-    }
-    return v;
-}
+static_assert(kDModel % 128 == 0, "conv kernels assume kDModel divisible by 128");
 
 // Fused enc.pre.conv.0 (3x3 s2 p1, 1->256, bias + SiLU) and
 // enc.pre.conv.2 (depthwise 3x3 s2 p1, 256, bias, no activation).
@@ -247,16 +241,12 @@ __global__ void enc_pw_conv1x1_silu_kernel(
 __global__ void enc_pre_conv5_kernel(
     const float* __restrict__ in,
     int t2_len,
-    int t3_len,
     const float* __restrict__ w,
     const float* __restrict__ b,
     float* __restrict__ out) {
     const int c = threadIdx.x; // 0..255
     const int f3 = static_cast<int>(blockIdx.x); // 0..15
     const int t3 = static_cast<int>(blockIdx.y); // 0..t3_len-1
-    if (t3 >= t3_len) {
-        return;
-    }
     const float* wc = w + c * 9;
     float acc = b[c];
     const int t2_base = t3 * 2 - 1;
@@ -282,14 +272,10 @@ __global__ void enc_pre_conv5_kernel(
 __global__ void enc_rms_norm_kernel(
     const float* __restrict__ x,
     const float* __restrict__ w,
-    float* __restrict__ y,
-    int rows) {
+    float* __restrict__ y) {
     constexpr int kThreads = 256;
     constexpr int kElemsPerThread = kDModel / kThreads; // 5
     const int row = static_cast<int>(blockIdx.x);
-    if (row >= rows) {
-        return;
-    }
     const float* x_row = x + static_cast<size_t>(row) * kDModel;
     float* y_row = y + static_cast<size_t>(row) * kDModel;
 
@@ -303,7 +289,7 @@ __global__ void enc_rms_norm_kernel(
         sum_sq = fmaf(v, v, sum_sq);
     }
 
-    sum_sq = enc_warp_reduce_sum(sum_sq);
+    sum_sq = q5_k::detail::warp_reduce_sum(sum_sq);
     __shared__ float warp_sums[kThreads / 32];
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -315,7 +301,7 @@ __global__ void enc_rms_norm_kernel(
     float total = 0.0f;
     if (warp == 0) {
         total = lane < (kThreads / 32) ? warp_sums[lane] : 0.0f;
-        total = enc_warp_reduce_sum(total);
+        total = q5_k::detail::warp_reduce_sum(total);
         if (lane == 0) {
             warp_sums[0] = rsqrtf(total * (1.0f / static_cast<float>(kDModel)) + kRmsNormEps);
         }
@@ -360,21 +346,17 @@ __global__ void enc_qk_norm_rope_kernel(
     float* __restrict__ q,
     float* __restrict__ k,
     const float* __restrict__ q_norm_w,
-    const float* __restrict__ k_norm_w,
-    int t_len) {
+    const float* __restrict__ k_norm_w) {
     const int t = static_cast<int>(blockIdx.x);
     const int head = static_cast<int>(blockIdx.y);
     const bool is_k = blockIdx.z != 0;
     const int tid = threadIdx.x; // 0..159
-    if (t >= t_len) {
-        return;
-    }
 
     float* vec = (is_k ? k : q) + (static_cast<size_t>(t) * kNumHeads + head) * kHeadDim;
     const float* norm_w = is_k ? k_norm_w : q_norm_w;
 
     const float v = vec[tid];
-    float sq = enc_warp_reduce_sum(v * v);
+    float sq = q5_k::detail::warp_reduce_sum(v * v);
 
     __shared__ float warp_sums[kHeadDim / 32]; // 5 warps
     __shared__ float s_norm[kHeadDim];
@@ -387,7 +369,7 @@ __global__ void enc_qk_norm_rope_kernel(
 
     if (warp == 0) {
         float total = lane < (kHeadDim / 32) ? warp_sums[lane] : 0.0f;
-        total = enc_warp_reduce_sum(total);
+        total = q5_k::detail::warp_reduce_sum(total);
         if (lane == 0) {
             warp_sums[0] = rsqrtf(total * (1.0f / static_cast<float>(kHeadDim)) + kRmsNormEps);
         }
@@ -481,7 +463,7 @@ __global__ void enc_flash_attn_kernel(
                 for (int r = 0; r < kElemsPerLane; ++r) {
                     dot = fmaf(q_reg[r], sK[j][lane + r * 32], dot);
                 }
-                dot = enc_warp_reduce_sum(dot);
+                dot = q5_k::detail::warp_reduce_sum(dot);
                 if (lane == j) {
                     my_score = dot;
                 }
@@ -523,13 +505,9 @@ __global__ void enc_flash_attn_kernel(
 // Conv module GLU: out[t, c] = in[t, c] * sigmoid(in[t, c + 1280]).
 __global__ void enc_glu_kernel(
     const float* __restrict__ in,
-    float* __restrict__ out,
-    int t_len) {
+    float* __restrict__ out) {
     const int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int t = static_cast<int>(blockIdx.y);
-    if (t >= t_len || c >= kDModel) {
-        return;
-    }
     const float* row = in + static_cast<size_t>(t) * (kDModel * 2);
     out[static_cast<size_t>(t) * kDModel + c] = row[c] * enc_sigmoid(row[c + kDModel]);
 }
@@ -548,9 +526,6 @@ __global__ void enc_dw_conv1d_bn_silu_kernel(
     int t_len) {
     const int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int t = static_cast<int>(blockIdx.y);
-    if (t >= t_len || c >= kDModel) {
-        return;
-    }
     const float* wc = dw_w + static_cast<size_t>(c) * kConvKernel;
     float sum = dw_b[c];
     constexpr int kPad = kConvKernel / 2; // 4
@@ -738,7 +713,7 @@ private:
         q5_k::WorkspaceView workspace) {
         using namespace enc_detail;
 
-        enc_rms_norm_kernel<<<t_len, 256, 0, stream>>>(x, norm_w, norm_x, t_len);
+        enc_rms_norm_kernel<<<t_len, 256, 0, stream>>>(x, norm_w, norm_x);
         check_cuda(cudaGetLastError(), "cohere::Encoder ffn rms_norm");
 
         const auto gate_opts = projection(workspace, gate_b);
@@ -806,7 +781,7 @@ public:
 
             const dim3 grid5(16, t3);
             enc_pre_conv5_kernel<<<grid5, kSubChannels, 0, stream>>>(
-                buf_b, t2, t3, pre_conv5_w_, pre_conv5_b_, buf_a);
+                buf_b, t2, pre_conv5_w_, pre_conv5_b_, buf_a);
             check_cuda(cudaGetLastError(), "cohere::Encoder pre_conv5");
 
             const int rows3 = t3 * 16;
@@ -847,7 +822,7 @@ public:
 
             // 2b. Bidirectional multi-head self-attention (QK-Norm + NeoX RoPE).
             {
-                enc_rms_norm_kernel<<<t3, 256, 0, stream>>>(x, L.attn_norm, norm_x, t3);
+                enc_rms_norm_kernel<<<t3, 256, 0, stream>>>(x, L.attn_norm, norm_x);
                 check_cuda(cudaGetLastError(), "cohere::Encoder attn rms_norm");
 
                 float* q_buf = buf_b;
@@ -862,7 +837,7 @@ public:
 
                 const dim3 rope_grid(t3, kNumHeads, 2);
                 enc_qk_norm_rope_kernel<<<rope_grid, kHeadDim, 0, stream>>>(
-                    q_buf, k_buf, L.attn_q_norm, L.attn_k_norm, t3);
+                    q_buf, k_buf, L.attn_q_norm, L.attn_k_norm);
                 check_cuda(cudaGetLastError(), "cohere::Encoder qk_norm_rope");
 
                 const dim3 attn_grid(enc_ceil_div(t3, 4), kNumHeads);
@@ -875,7 +850,7 @@ public:
 
             // 2c. Conformer convolution module (pw1 -> GLU -> dw1d + BN + SiLU -> pw2).
             {
-                enc_rms_norm_kernel<<<t3, 256, 0, stream>>>(x, L.conv_norm, norm_x, t3);
+                enc_rms_norm_kernel<<<t3, 256, 0, stream>>>(x, L.conv_norm, norm_x);
                 check_cuda(cudaGetLastError(), "cohere::Encoder conv rms_norm");
 
                 float* pw1_buf = buf_b;
@@ -885,8 +860,8 @@ public:
                 const auto pw1_opts = projection(workspace, L.conv_pw1_b);
                 check_cuda(q5_k::project(stream, L.conv_pw1, t3, norm_x, pw1_buf, pw1_opts), "cohere::Encoder conv pw1");
 
-                const dim3 conv_grid(enc_ceil_div(kDModel, 128), t3);
-                enc_glu_kernel<<<conv_grid, 128, 0, stream>>>(pw1_buf, glu_buf, t3);
+                const dim3 conv_grid(kDModel / 128, t3);
+                enc_glu_kernel<<<conv_grid, 128, 0, stream>>>(pw1_buf, glu_buf);
                 check_cuda(cudaGetLastError(), "cohere::Encoder conv glu");
 
                 enc_dw_conv1d_bn_silu_kernel<<<conv_grid, 128, 0, stream>>>(
@@ -924,7 +899,7 @@ public:
         }
 
         // 3. Final output RMSNorm and bridge projection [T, 1280] -> [T, 1024].
-        enc_rms_norm_kernel<<<t3, 256, 0, stream>>>(x, out_norm_w_, norm_x, t3);
+        enc_rms_norm_kernel<<<t3, 256, 0, stream>>>(x, out_norm_w_, norm_x);
         check_cuda(cudaGetLastError(), "cohere::Encoder out_norm");
 
         const auto bridge_opts = projection(workspace);

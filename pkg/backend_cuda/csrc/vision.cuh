@@ -692,6 +692,20 @@ struct Encoder {
         unsigned width = 0, height = 0;
         std::unique_ptr<Scratch> fallback;
         uint8_t* gpu_rgb = nullptr;
+#if defined(PERFUSE_LIBPNG) || defined(PERFUSE_LIBWEBP)
+        auto upload_rgb = [&](size_t rgb_bytes, const char* record_what, const char* upload_what) {
+            if (rgb_bytes > scratch_bytes) {
+                fallback = std::make_unique<Scratch>(stream, rgb_bytes);
+                scratch = fallback->data;
+            }
+            gpu_rgb = static_cast<uint8_t*>(scratch);
+            auto copy_rc = cudaMemcpyAsync(gpu_rgb, slot.host_rgb.ptr, rgb_bytes, cudaMemcpyHostToDevice, stream);
+            record_error = cudaEventRecord(slot.done, stream);
+            check_cuda(record_error, record_what);
+            last_slot = idx;
+            check_cuda(copy_rc, upload_what);
+        };
+#endif
 
         if (is_png_bytes(bytes, length)) {
 #ifdef PERFUSE_LIBPNG
@@ -715,16 +729,7 @@ struct Encoder {
             if (!png_image_finish_read(&g.img, &bg, slot.host_rgb.ptr, 0, nullptr)) {
                 throw std::runtime_error(std::string("decode PNG: ") + g.img.message);
             }
-            if (rgb_bytes > scratch_bytes) {
-                fallback = std::make_unique<Scratch>(stream, rgb_bytes);
-                scratch = fallback->data;
-            }
-            gpu_rgb = static_cast<uint8_t*>(scratch);
-            auto copy_rc = cudaMemcpyAsync(gpu_rgb, slot.host_rgb.ptr, rgb_bytes, cudaMemcpyHostToDevice, stream);
-            record_error = cudaEventRecord(slot.done, stream);
-            check_cuda(record_error, "record PNG event");
-            last_slot = idx;
-            check_cuda(copy_rc, "upload PNG RGB");
+            upload_rgb(rgb_bytes, "record PNG event", "upload PNG RGB");
 #else
             throw std::runtime_error("CUDA backend built without libpng");
 #endif
@@ -742,16 +747,7 @@ struct Encoder {
             if (!WebPDecodeRGBInto(bytes, length, slot.host_rgb.as<uint8_t>(), rgb_bytes, w * 3)) {
                 throw std::runtime_error("decode WebP failed");
             }
-            if (rgb_bytes > scratch_bytes) {
-                fallback = std::make_unique<Scratch>(stream, rgb_bytes);
-                scratch = fallback->data;
-            }
-            gpu_rgb = static_cast<uint8_t*>(scratch);
-            auto copy_rc = cudaMemcpyAsync(gpu_rgb, slot.host_rgb.ptr, rgb_bytes, cudaMemcpyHostToDevice, stream);
-            record_error = cudaEventRecord(slot.done, stream);
-            check_cuda(record_error, "record WebP event");
-            last_slot = idx;
-            check_cuda(copy_rc, "upload WebP RGB");
+            upload_rgb(rgb_bytes, "record WebP event", "upload WebP RGB");
 #else
             throw std::runtime_error("CUDA backend built without libwebp");
 #endif
@@ -943,16 +939,9 @@ struct Encoder {
         if (it == graphs.end()) {
             // Destroying a graph does not cancel prior asynchronous launches.
             if (graphs.size() == 16) graphs.erase(graphs.begin());
-            GraphEntry entry;
-            check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin vision capture");
-            try {
+            auto entry = GraphEntry::capture(stream, [&] {
                 run_transformer(rows, cols, x, y, work, dst);
-            } catch (...) {
-                cudaStreamEndCapture(stream, &entry.graph);
-                throw;
-            }
-            check_cuda(cudaStreamEndCapture(stream, &entry.graph), "end vision capture");
-            check_cuda(cudaGraphInstantiate(&entry.exec, entry.graph, nullptr, nullptr, 0), "instantiate vision graph");
+            });
             it = graphs.emplace(key, std::move(entry)).first;
         }
         check_cuda(cudaGraphLaunch(it->second.exec, stream), "launch vision graph");

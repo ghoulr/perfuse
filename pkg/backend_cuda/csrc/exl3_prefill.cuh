@@ -115,19 +115,11 @@ __global__ void transform_rowmajor_kernel(const fp16* __restrict__ x,
                                           int width, int rows) {
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int col = blockIdx.x * 128 + lane * 4;
+    const int col_base = blockIdx.x * 128;
     const int row = blockIdx.y * 4 + wid;
     if (row >= rows) return;
-    const auto a = *reinterpret_cast<const Pack<fp16>*>(x + size_t(row) * width + col);
-    const auto w = *reinterpret_cast<const Pack<fp16>*>(suh + col);
-    float v[4];
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) v[j] = __half2float(__hmul(a.v[j], w.v[j]));
-    had128(v, lane);
-    Pack<fp16> res;
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) res.v[j] = __float2half(v[j]);
-    *reinterpret_cast<Pack<fp16>*>(y + size_t(row) * width + col) = res;
+    const size_t row_off = size_t(row) * width + col_base;
+    transform_to_smem(x + row_off, suh + col_base, y + row_off, lane);
 }
 
 // 4-warp coalesced split-K reduction + Hadamard + svh epilogue (bit-identical to exl3::finish).
@@ -204,7 +196,6 @@ void prefill_10_2_kernel(
     }
 
     const int block_m = block_my * BM;
-    if (block_m >= rows) return;
 
     const int cols = outputs >> 4;
     const int n_block_tile0 = block_n128 * 8;
@@ -212,7 +203,6 @@ void prefill_10_2_kernel(
     const int k16_first = SplitK ? (total_k16 * int(blockIdx.z)) / int(gridDim.z) : 0;
     const int k16_last  = SplitK ? (total_k16 * int(blockIdx.z + 1)) / int(gridDim.z) : total_k16;
     const int k16_count = k16_last - k16_first;
-    if (k16_count <= 0) return;
 
     const int n_quads = k16_count >> 2;
     const int rem_k16 = k16_count & 3;
@@ -230,16 +220,7 @@ void prefill_10_2_kernel(
         float c[32][C_STRIDE];          // 17,408 B (2 M-tiles per epilogue barrier)
     } smem;
 
-    float sum[MT][NT][2][4];
-    #pragma unroll
-    for (int m = 0; m < MT; ++m)
-        #pragma unroll
-        for (int n = 0; n < NT; ++n)
-            #pragma unroll
-            for (int j = 0; j < 2; ++j)
-                #pragma unroll
-                for (int q = 0; q < 4; ++q)
-                    sum[m][n][j][q] = 0.0f;
+    float sum[MT][NT][2][4] = {};
 
     // 128 threads loading BM=64 x BK=64 fp16 via 16B (8 fp16) cp.async:
     // 8 threads/row -> 16 rows/pass -> 4 passes.
@@ -471,7 +452,6 @@ void prefill_incta_splitk_kernel(
 
     const int block_n128 = blockIdx.x;
     const int block_m = blockIdx.y * BM;
-    if (block_m >= rows) return;
 
     const int cols = outputs >> 4;
     const int n_block_tile0 = block_n128 * 8;
