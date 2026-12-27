@@ -522,6 +522,7 @@ test "loopback HTTP serves Qwen4 non-streaming and streaming tool_calls, tool hi
                 assert s2.contains("\"tool_calls\":[{\"index\":0,")
                 assert s2.contains("\"name\":\"get_weather\"")
                 assert s2.contains("\"finish_reason\":\"tool_calls\"")
+                assert s2.contains("\"usage\":null")
                 assert s2.contains("\"usage\":{")
                 assert s2.contains("data: [DONE]")
 
@@ -802,6 +803,7 @@ test "HTTP decouples reasoning_content without tools, streams cached_tokens, and
                 let s2 = std.text.from_utf8_slice(raw2.view_of())?
                 assert s2.contains("\"reasoning_content\":\"")
                 assert s2.contains("\"content\":\"")
+                assert s2.contains("\"usage\":null")
                 assert s2.contains("\"prompt_tokens_details\":{\"cached_tokens\":12}")
                 assert s2.contains("data: [DONE]")
 

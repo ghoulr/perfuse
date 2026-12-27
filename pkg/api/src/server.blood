@@ -20,6 +20,14 @@ priv const CONTROL_ROUTE_MAX_BODY: u64 = 65_536u64
 priv const LLM_MIN_MAX_BODY: u64 = 2u64 * 1048576u64
 priv const VISION_EXTRA_MAX_BODY: u64 = 24u64 * 1048576u64
 priv const MAX_LLM_CPU_WORKERS: u64 = 4u64
+// Locked blood http v0.0.22 (server/exchange.blood:484-486,975, server/pipe.blood:17-18):
+//   EXCHANGE_PULL_HIGH_WATER      = 65_536
+//   EXCHANGE_PULL_MAX_QUEUE_BYTES = 262_144
+//   chunked framing + terminator ("<hex>\r\n...\r\n0\r\n\r\n") <= 32 bytes.
+priv const HTTP_PULL_HIGH_WATER: u64 = 65_536u64
+priv const HTTP_PULL_MAX_QUEUE_BYTES: u64 = 262_144u64
+priv const HTTP_PULL_CHUNK_OVERHEAD: u64 = 32u64
+priv const SSE_PULL_MAX_BYTES: u64 = HTTP_PULL_MAX_QUEUE_BYTES - HTTP_PULL_HIGH_WATER - HTTP_PULL_CHUNK_OVERHEAD
 
 /// Derives HTTP request body limit for LLM endpoints from effective context capacity and vision mode.
 pub fn derive_llm_max_body(effective_max_seq_len: u32, vision_enabled: bool) -> u64 {
@@ -135,6 +143,9 @@ priv linear struct FlightState {
     tool_calls: Vec<ParsedToolCall>
     completed_tool_calls: u64 = 0u64
     stream_parser: Option<AssistantStreamParser>
+    pending_sse: std.bytes.Bytes = std.bytes.Bytes.new()
+    pending_sse_offset: u64 = 0u64
+    pending_sse_finish: bool = false
     deferred_job: Option<http.OffloadJob<http.Outcome>> = .None
     cancel: std.sync.Shared<std.sync.Atomic<bool>>
     rx: std.sync.Channel<engine.TokenEvent>
@@ -151,7 +162,9 @@ priv fn flight_cancel_and_close(move f: FlightState) {
         id: _, req_id: _, created: _, stream: _, include_usage: _, is_chat: _, prompt_tokens: _,
         completion_tokens: _, cached_tokens: _, sent_role: _, stop: _, max_stop_len: _,
         decoder: _, hold_buf: _, reasoning_hold_buf: _, full_text: _, full_reasoning: _, tools: _,
-        tool_calls: _, completed_tool_calls: _, stream_parser: _, deferred_job, cancel, rx,
+        tool_calls: _, completed_tool_calls: _, stream_parser: _,
+        pending_sse: _, pending_sse_offset: _, pending_sse_finish: _,
+        deferred_job, cancel, rx,
     } = move f
     cancel_opt_job(move deferred_job)
     std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel, { a => a.store(true, std.sync.Ordering.Release) })
@@ -297,39 +310,102 @@ priv layer AsrWorkerHandler(asr_cancel: std.sync.Shared<AsrCancelState>): http.W
     }
 }
 
-priv fn push_sse_data(mut out: std.bytes.Bytes, json_payload: str) {
-    out.push_str("data: ")
-    out.push_str(json_payload)
+/// Returns an end offset in `(offset..=bytes.len()]` at most `SSE_PULL_MAX_BYTES` past `offset`,
+/// backing up past any UTF-8 continuation byte (`0x80..0xBF`) so HTTP chunks stay UTF-8 aligned.
+priv fn sse_chunk_end(bytes: [u8], offset: u64) -> u64 {
+    if bytes.len() - offset <= SSE_PULL_MAX_BYTES {
+        return bytes.len()
+    }
+    let end = offset + SSE_PULL_MAX_BYTES
+    while (bytes[end] & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    end
+}
+
+/// If `out` exceeds `SSE_PULL_MAX_BYTES`, moves `out` into `f.pending_sse`, writes the first
+/// budget-safe slice back into `out`, records `finish`, and returns `true` so the caller yields `More`.
+/// Normal outputs `<= SSE_PULL_MAX_BYTES` return `false` with zero extra copy.
+priv fn spill_sse_if_oversized(mut f: FlightState, mut out: std.bytes.Bytes, finish: bool) -> bool {
+    if out.len() <= SSE_PULL_MAX_BYTES {
+        return false
+    }
+    let full = std.mem.replace(mut out, std.bytes.Bytes.new())
+    let cut = sse_chunk_end(full.view_of(), 0u64)
+    out.push_bytes(full.view_range(0u64, cut))
+    f.pending_sse = move full
+    f.pending_sse_offset = cut
+    f.pending_sse_finish = finish
+    true
+}
+
+/// Drains the next budget-safe slice of `f.pending_sse` into `out`.
+/// Returns `.Some(More)` while bytes remain or `out` reached `HTTP_PULL_HIGH_WATER`,
+/// `.Some(Done)` once drained on a finished stream, or `.None` when caller may poll `f.rx`.
+priv fn drain_pending_sse(mut f: FlightState, mut out: std.bytes.Bytes) -> Option<http.PullStep> {
+    if f.pending_sse_offset >= f.pending_sse.len() {
+        return .None
+    }
+    let end = sse_chunk_end(f.pending_sse.view_of(), f.pending_sse_offset)
+    out.push_bytes(f.pending_sse.view_range(f.pending_sse_offset, end))
+    f.pending_sse_offset = end
+    if f.pending_sse_offset < f.pending_sse.len() {
+        return .Some(http.PullStep.More)
+    }
+    f.pending_sse = std.bytes.Bytes.new()
+    f.pending_sse_offset = 0u64
+    if f.pending_sse_finish {
+        f.pending_sse_finish = false
+        return .Some(http.PullStep.Done)
+    }
+    if out.len() >= HTTP_PULL_HIGH_WATER {
+        return .Some(http.PullStep.More)
+    }
+    .None
+}
+
+priv fn write_sse_frame(mut out: std.bytes.Bytes, body: |mut std.json.Writer| -> ()) {
+    let buf = std.mem.replace(mut out, std.bytes.Bytes.new())
+    buf.push_str("data: ")
+    let w = std.json.Writer.from_bytes(move buf)
+    body(mut w)
+    out = w.finish_bytes()
     out.push_str("\n\n")
 }
 
-priv fn emit_delta(mut f: FlightState, model_id: str, delta: str, mut out: std.bytes.Bytes) {
+priv fn emit_text_delta(mut f: FlightState, model_id: str, is_reasoning: bool, delta: str, mut out: std.bytes.Bytes) {
     if delta.is_empty() {
         return
     }
     if f.stream {
-        if f.is_chat {
+        let req_id = f.req_id
+        let created = f.created
+        let include_usage = f.include_usage
+        if is_reasoning {
             let include_role = !f.sent_role
             f.sent_role = true
-            push_sse_data(mut out, encode_chat_chunk_json(f.req_id, f.created, model_id, include_role, .Some(delta.clone()), .None))
+            write_sse_frame(mut out, { mut w =>
+                write_chat_chunk_open(mut w, req_id, created, model_id, include_role)
+                w.field_str("reasoning_content", delta)
+                write_chat_chunk_close(mut w, "", include_usage)
+            })
+        } else if f.is_chat {
+            let include_role = !f.sent_role
+            f.sent_role = true
+            write_sse_frame(mut out, { mut w =>
+                write_chat_chunk_open(mut w, req_id, created, model_id, include_role)
+                w.field_str("content", delta)
+                write_chat_chunk_close(mut w, "", include_usage)
+            })
         } else {
-            push_sse_data(mut out, encode_completion_chunk_json(f.req_id, f.created, model_id, delta, .None))
+            write_sse_frame(mut out, { mut w =>
+                write_completion_chunk_json(mut w, req_id, created, model_id, delta, .None, include_usage)
+            })
         }
+    } else if is_reasoning {
+        f.full_reasoning.push(delta)
     } else {
         f.full_text.push(delta)
-    }
-}
-
-priv fn emit_reasoning_delta(mut f: FlightState, model_id: str, delta: str, mut out: std.bytes.Bytes) {
-    if delta.is_empty() {
-        return
-    }
-    if f.stream {
-        let include_role = !f.sent_role
-        f.sent_role = true
-        push_sse_data(mut out, encode_chat_reasoning_chunk_json(f.req_id, f.created, model_id, include_role, delta))
-    } else {
-        f.full_reasoning.push(delta)
     }
 }
 
@@ -337,7 +413,14 @@ priv fn emit_tool_call_delta(mut f: FlightState, model_id: str, move tc: ToolCal
     if f.stream {
         let include_role = !f.sent_role
         f.sent_role = true
-        push_sse_data(mut out, encode_chat_tool_chunk_json(f.req_id, f.created, model_id, include_role, tc))
+        let req_id = f.req_id
+        let created = f.created
+        let include_usage = f.include_usage
+        write_sse_frame(mut out, { mut w =>
+            write_chat_chunk_open(mut w, req_id, created, model_id, include_role)
+            write_chat_tool_delta_fields(mut w, tc.index, tc.id, tc.name, tc.arguments)
+            write_chat_chunk_close(mut w, "", include_usage)
+        })
     } else {
         if tc.id is .Some(call_id) && tc.name is .Some(fn_name) {
             f.tool_calls.push(ParsedToolCall {
@@ -374,25 +457,35 @@ priv fn emit_final(
         finish_reason_str(reason)
     }
     if f.stream {
-        if f.is_chat {
+        let req_id = f.req_id
+        let created = f.created
+        let is_chat = f.is_chat
+        let include_usage = f.include_usage
+        if is_chat {
             if !f.sent_role {
                 f.sent_role = true
-                push_sse_data(mut out, encode_chat_chunk_json(f.req_id, f.created, model_id, true, .Some(""), .None))
+                write_sse_frame(mut out, { mut w =>
+                    write_chat_chunk_open(mut w, req_id, created, model_id, true)
+                    w.field_str("content", "")
+                    write_chat_chunk_close(mut w, "", include_usage)
+                })
             }
-            push_sse_data(mut out, encode_chat_finish_chunk_json(f.req_id, f.created, model_id, reason_str))
+            write_sse_frame(mut out, { mut w =>
+                write_chat_chunk_open(mut w, req_id, created, model_id, false)
+                write_chat_chunk_close(mut w, reason_str, include_usage)
+            })
         } else {
-            push_sse_data(mut out, encode_completion_chunk_json(f.req_id, f.created, model_id, "", .Some(reason)))
+            write_sse_frame(mut out, { mut w =>
+                write_completion_chunk_json(mut w, req_id, created, model_id, "", .Some(reason), include_usage)
+            })
         }
-        if f.include_usage {
-            push_sse_data(mut out, encode_usage_chunk_json(
-                f.req_id,
-                f.created,
-                model_id,
-                f.is_chat,
-                f.prompt_tokens,
-                f.completion_tokens,
-                f.cached_tokens,
-            ))
+        if include_usage {
+            let pt = f.prompt_tokens
+            let ct = f.completion_tokens
+            let cached = f.cached_tokens
+            write_sse_frame(mut out, { mut w =>
+                write_usage_chunk_json(mut w, req_id, created, model_id, is_chat, pt, ct, cached)
+            })
         }
         out.push_str("data: [DONE]\n\n")
     } else {
@@ -425,81 +518,61 @@ priv fn emit_final(
     }
 }
 
+priv fn push_stop_buffer(mut buf: str, stops: [str], max_stop_len: u64, text: str) -> (str, bool) {
+    buf.push(text)
+    if find_earliest_stop(buf, stops) is .Some(cut) {
+        let prefix = if cut > 0u64 { buf[0u64..cut].clone() } else { "" }
+        buf = ""
+        return (move prefix, true)
+    }
+    let keep = max_stop_len - 1u64
+    if buf.len() > keep {
+        let raw_split = buf.len() - keep
+        let split = buf.floor_char_boundary(raw_split)
+        if split > 0u64 {
+            let safe = buf[0u64..split].clone()
+            buf = buf[split..buf.len()].clone()
+            return (move safe, false)
+        }
+    }
+    ("", false)
+}
+
 /// Processes a decoded text chunk through optional stop-sequence buffering.
 /// Returns `true` if a stop sequence matched (caller should finish with `.Stop` and cancel engine).
-priv fn feed_text_with_stops(mut f: FlightState, model_id: str, text: str, mut out: std.bytes.Bytes) -> bool {
+priv fn feed_with_stops(
+    mut f: FlightState,
+    model_id: str,
+    is_reasoning: bool,
+    text: str,
+    mut out: std.bytes.Bytes,
+) -> bool {
     if text.is_empty() {
         return false
     }
     if f.max_stop_len == 0u64 {
-        emit_delta(mut f, model_id, text, mut out)
+        emit_text_delta(mut f, model_id, is_reasoning, text, mut out)
         return false
     }
-    f.hold_buf.push(text)
-    if find_earliest_stop(f.hold_buf, f.stop.view_of()) is .Some(cut) {
-        if cut > 0u64 {
-            let prefix = f.hold_buf[0u64..cut].clone()
-            emit_delta(mut f, model_id, prefix, mut out)
-        }
-        f.hold_buf = ""
-        return true
+    let (ready, matched) = if is_reasoning {
+        push_stop_buffer(mut f.reasoning_hold_buf, f.stop.view_of(), f.max_stop_len, text)
+    } else {
+        push_stop_buffer(mut f.hold_buf, f.stop.view_of(), f.max_stop_len, text)
     }
-    let keep = f.max_stop_len - 1u64
-    if f.hold_buf.len() > keep {
-        let raw_split = f.hold_buf.len() - keep
-        let split = f.hold_buf.floor_char_boundary(raw_split)
-        if split > 0u64 {
-            let safe = f.hold_buf[0u64..split].clone()
-            let rem = f.hold_buf[split..f.hold_buf.len()].clone()
-            f.hold_buf = rem
-            emit_delta(mut f, model_id, safe, mut out)
-        }
+    if !ready.is_empty() {
+        emit_text_delta(mut f, model_id, is_reasoning, ready, mut out)
     }
-    false
+    matched
 }
 
-priv fn feed_reasoning_with_stops(mut f: FlightState, model_id: str, text: str, mut out: std.bytes.Bytes) -> bool {
-    if text.is_empty() {
-        return false
+priv fn flush_stop_buffer(mut f: FlightState, model_id: str, is_reasoning: bool, mut out: std.bytes.Bytes) {
+    let rest = if is_reasoning {
+        std.mem.replace(mut f.reasoning_hold_buf, "")
+    } else {
+        std.mem.replace(mut f.hold_buf, "")
     }
-    if f.max_stop_len == 0u64 {
-        emit_reasoning_delta(mut f, model_id, text, mut out)
-        return false
-    }
-    f.reasoning_hold_buf.push(text)
-    if find_earliest_stop(f.reasoning_hold_buf, f.stop.view_of()) is .Some(cut) {
-        if cut > 0u64 {
-            let prefix = f.reasoning_hold_buf[0u64..cut].clone()
-            emit_reasoning_delta(mut f, model_id, prefix, mut out)
-        }
-        f.reasoning_hold_buf = ""
-        return true
-    }
-    let keep = f.max_stop_len - 1u64
-    if f.reasoning_hold_buf.len() > keep {
-        let raw_split = f.reasoning_hold_buf.len() - keep
-        let split = f.reasoning_hold_buf.floor_char_boundary(raw_split)
-        if split > 0u64 {
-            let safe = f.reasoning_hold_buf[0u64..split].clone()
-            let rem = f.reasoning_hold_buf[split..f.reasoning_hold_buf.len()].clone()
-            f.reasoning_hold_buf = rem
-            emit_reasoning_delta(mut f, model_id, safe, mut out)
-        }
-    }
-    false
-}
-
-priv fn flush_reasoning_hold_buf(mut f: FlightState, model_id: str, mut out: std.bytes.Bytes) {
-    if !f.reasoning_hold_buf.is_empty() {
-        let rest = std.mem.replace(mut f.reasoning_hold_buf, "")
-        emit_reasoning_delta(mut f, model_id, rest, mut out)
-    }
-}
-
-priv fn flush_hold_buf(mut f: FlightState, model_id: str, mut out: std.bytes.Bytes) {
-    if !f.hold_buf.is_empty() {
-        let rest = std.mem.replace(mut f.hold_buf, "")
-        emit_delta(mut f, model_id, rest, mut out)
+    if !rest.is_empty() {
+        emit_text_delta(mut f, model_id, is_reasoning, rest, mut out)
     }
 }
 
@@ -511,19 +584,19 @@ priv fn apply_stream_delta(
 ) -> bool {
     f.completed_tool_calls = f.completed_tool_calls + delta.completed_tool_calls
     if !delta.reasoning.is_empty() {
-        if feed_reasoning_with_stops(mut f, model_id, delta.reasoning, mut out) {
+        if feed_with_stops(mut f, model_id, true, delta.reasoning, mut out) {
             return true
         }
     }
     if !delta.content.is_empty() {
-        flush_reasoning_hold_buf(mut f, model_id, mut out)
-        if feed_text_with_stops(mut f, model_id, delta.content, mut out) {
+        flush_stop_buffer(mut f, model_id, true, mut out)
+        if feed_with_stops(mut f, model_id, false, delta.content, mut out) {
             return true
         }
     }
     if !delta.tool_calls.is_empty() {
-        flush_reasoning_hold_buf(mut f, model_id, mut out)
-        flush_hold_buf(mut f, model_id, mut out)
+        flush_stop_buffer(mut f, model_id, true, mut out)
+        flush_stop_buffer(mut f, model_id, false, mut out)
         for tc in move delta.tool_calls {
             emit_tool_call_delta(mut f, model_id, move tc, mut out)
         }
@@ -540,18 +613,18 @@ priv fn flush_remaining_text(mut f: FlightState, model_id: str, mut out: std.byt
         if apply_stream_delta(mut f, model_id, move tail, mut out) {
             return true
         }
-        flush_reasoning_hold_buf(mut f, model_id, mut out)
-        flush_hold_buf(mut f, model_id, mut out)
+        flush_stop_buffer(mut f, model_id, true, mut out)
+        flush_stop_buffer(mut f, model_id, false, mut out)
         return false
     }
     let tail = f.decoder.flush()
     if !tail.is_empty() {
-        if feed_text_with_stops(mut f, model_id, tail, mut out) {
+        if feed_with_stops(mut f, model_id, false, tail, mut out) {
             return true
         }
     }
-    flush_reasoning_hold_buf(mut f, model_id, mut out)
-    flush_hold_buf(mut f, model_id, mut out)
+    flush_stop_buffer(mut f, model_id, true, mut out)
+    flush_stop_buffer(mut f, model_id, false, mut out)
     false
 }
 
@@ -562,6 +635,7 @@ priv fn now_unix_secs() -> u64 needs { std.sys.Clock } {
 
 priv enum FlightDrainOutcome {
     Pending
+    More
     Finished
     Failed { msg: str }
     Closed
@@ -590,12 +664,15 @@ priv fn drain_flight_events(
                             apply_stream_delta(mut f, model_id, move delta, mut out)
                         } else {
                             let piece = f.decoder.push(tok, id)
-                            feed_text_with_stops(mut f, model_id, piece, mut out)
+                            feed_with_stops(mut f, model_id, false, piece, mut out)
                         }
                         if stopped {
                             std.sync.Shared.with<std.sync.Atomic<bool>, ()>(f.cancel, { a => a.store(true, std.sync.Ordering.Release) })
                             emit_final(mut f, model_id, .Stop, true, mut out)
                             return FlightDrainOutcome.Finished
+                        }
+                        if f.stream && out.len() >= HTTP_PULL_HIGH_WATER {
+                            return FlightDrainOutcome.More
                         }
                     }
                     .Done { reason, completion_tokens, cached_tokens } => {
@@ -624,17 +701,28 @@ priv fn pull_flight(
     model_id: str,
     mut out: std.bytes.Bytes,
 ) -> http.PullStep {
-    match drain_flight_events(mut f, tok, model_id, mut out) {
+    if drain_pending_sse(mut f, mut out) is .Some(step) {
+        return step
+    }
+    let step = match drain_flight_events(mut f, tok, model_id, mut out) {
         // Returning Wait still flushes bytes already written to `out` on this turn.
         .Pending => http.PullStep.Wait
+        .More => http.PullStep.More
         .Finished => http.PullStep.Done
         .Failed { msg } => {
-            push_sse_data(mut out, encode_error_json(msg, "server_error", "engine_error"))
+            write_sse_frame(mut out, { mut w => write_error_json(mut w, msg, "server_error", "engine_error") })
             http.PullStep.Done
         }
         // Channel closed before emitting Done (abnormal engine termination or slow-client eviction).
-        .Closed => http.PullStep.Abort
+        // Best-effort handoff of already-committed bytes from this turn via More; the next pull
+        // returns Abort without emitting finish/DONE/0\r\n\r\n. Note: locked http v0.0.22 closes
+        // immediately on Abort without draining queued tx bytes if a slow client has unsent data.
+        .Closed => if out.len() > 0u64 { http.PullStep.More } else { http.PullStep.Abort }
     }
+    if !(step is http.PullStep.Abort) && spill_sse_if_oversized(mut f, mut out, step is http.PullStep.Done) {
+        return http.PullStep.More
+    }
+    step
 }
 
 /// Advances a non-streaming deferred flight without blocking. Returns `.Some(Response)` once
@@ -646,7 +734,7 @@ priv fn poll_deferred_flight(
 ) -> Option<http.Response> {
     let body_buf = std.bytes.Bytes.new()
     match drain_flight_events(mut f, tok, model_id, mut body_buf) {
-        .Pending => .None
+        .Pending | .More => .None
         .Finished => {
             let body = (try body_buf.to_str()).ok() ?? "{}"
             .Some(json_reply(200u16, move body))

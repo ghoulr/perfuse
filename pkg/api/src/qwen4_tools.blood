@@ -1627,42 +1627,9 @@ pub fn encode_chat_tool_chunk_json(
     tc: ToolCallDelta,
 ) -> str {
     let w = std.json.Writer.with_capacity(256u64 + tc.arguments.len())
-    w.begin_object()
-    w.field_str("id", req_id)
-    w.field_str("object", "chat.completion.chunk")
-    w.field_u64("created", created)
-    w.field_str("model", model_id)
-    w.key("choices")
-    w.begin_array()
-    w.begin_object()
-    w.field_u64("index", 0u64)
-    w.key("delta")
-    w.begin_object()
-    if include_role {
-        w.field_str("role", "assistant")
-    }
-    w.key("tool_calls")
-    w.begin_array()
-    w.begin_object()
-    w.field_u64("index", tc.index)
-    if tc.id is .Some(call_id) {
-        w.field_str("id", call_id)
-        w.field_str("type", "function")
-    }
-    w.key("function")
-    w.begin_object()
-    if tc.name is .Some(fn_name) {
-        w.field_str("name", fn_name)
-    }
-    w.field_str("arguments", tc.arguments)
-    w.end_object()
-    w.end_object()
-    w.end_array()
-    w.end_object()
-    w.field_null("finish_reason")
-    w.end_object()
-    w.end_array()
-    w.end_object()
+    write_chat_chunk_open(mut w, req_id, created, model_id, include_role)
+    write_chat_tool_delta_fields(mut w, tc.index, tc.id, tc.name, tc.arguments)
+    write_chat_chunk_close(mut w, "", false)
     w.finish()
 }
 
@@ -1674,26 +1641,9 @@ pub fn encode_chat_reasoning_chunk_json(
     reasoning_delta: str,
 ) -> str {
     let w = std.json.Writer.with_capacity(256u64 + reasoning_delta.len())
-    w.begin_object()
-    w.field_str("id", req_id)
-    w.field_str("object", "chat.completion.chunk")
-    w.field_u64("created", created)
-    w.field_str("model", model_id)
-    w.key("choices")
-    w.begin_array()
-    w.begin_object()
-    w.field_u64("index", 0u64)
-    w.key("delta")
-    w.begin_object()
-    if include_role {
-        w.field_str("role", "assistant")
-    }
+    write_chat_chunk_open(mut w, req_id, created, model_id, include_role)
     w.field_str("reasoning_content", reasoning_delta)
-    w.end_object()
-    w.field_null("finish_reason")
-    w.end_object()
-    w.end_array()
-    w.end_object()
+    write_chat_chunk_close(mut w, "", false)
     w.finish()
 }
 
@@ -1704,21 +1654,7 @@ pub fn encode_chat_finish_chunk_json(
     finish_reason: str,
 ) -> str {
     let w = std.json.Writer.with_capacity(256u64)
-    w.begin_object()
-    w.field_str("id", req_id)
-    w.field_str("object", "chat.completion.chunk")
-    w.field_u64("created", created)
-    w.field_str("model", model_id)
-    w.key("choices")
-    w.begin_array()
-    w.begin_object()
-    w.field_u64("index", 0u64)
-    w.key("delta")
-    w.begin_object()
-    w.end_object()
-    w.field_str("finish_reason", finish_reason)
-    w.end_object()
-    w.end_array()
-    w.end_object()
+    write_chat_chunk_open(mut w, req_id, created, model_id, false)
+    write_chat_chunk_close(mut w, finish_reason, false)
     w.finish()
 }

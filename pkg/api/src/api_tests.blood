@@ -55,11 +55,17 @@ priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
     }
 }
 
-priv fn make_test_tokenizer() -> tokenizer.Tokenizer fails { core.EngineError } {
+priv fn make_test_tokenizer_with(extra_tokens: [(u64, str)]) -> tokenizer.Tokenizer fails { core.EngineError } {
     let w = std.json.Writer.with_capacity(4096u64)
     w.begin_object()
     w.key("added_tokens")
     w.begin_array()
+    for (id, content) in extra_tokens {
+        w.begin_object()
+        w.field_u64("id", id)
+        w.field_str("content", content)
+        w.end_object()
+    }
     w.end_array()
     w.key("model")
     w.begin_object()
@@ -91,6 +97,10 @@ priv fn make_test_tokenizer() -> tokenizer.Tokenizer fails { core.EngineError } 
     let raw = w.finish()
     let rb: [u8] = raw
     tokenizer.Tokenizer.from_json_bytes(rb)?
+}
+
+priv fn make_test_tokenizer() -> tokenizer.Tokenizer fails { core.EngineError } {
+    make_test_tokenizer_with([])?
 }
 
 priv fn test_http_raw(port: u16, req_bytes: [u8]) -> Vec<u8>
@@ -1918,4 +1928,320 @@ test "protocol-selected message parsing avoids dual construction and strips tool
     assert em.get_field("reasoning_content")?.is_none()
     assert em.get_field("tool_calls")?.is_none()
     assert ec.field("usage")?.field("prompt_tokens_details")?.field("cached_tokens")?.as_u64()? == 2u64
+}
+
+priv fn parse_sse_frames(body: [u8]) -> Vec<str> fails { std.Malformed } {
+    let text = std.text.from_utf8_slice(body)?
+    let out: Vec<str> = []
+    let pos = 0u64
+    let raw: [u8] = text
+    while pos < raw.len() {
+        let end = try {
+            pos + text[pos..text.len()].find("\n\n")?
+        } catch {
+            NotFound => raw.len()
+        }
+        let line = text[pos..end]
+        if line.starts_with("data: ") {
+            out.push(line[6u64..line.len()].clone())
+        }
+        pos = if end + 2u64 <= raw.len() { end + 2u64 } else { raw.len() }
+    }
+    out
+}
+
+priv fn assert_sse_stream_matches(
+    body: [u8],
+    is_chat: bool,
+    expected_text: str,
+    expected_finish: str,
+    expected_completion_tokens: u64,
+    expect_usage: bool,
+) fails { std.Malformed, std.json.Bad } {
+    let frames = parse_sse_frames(body)?
+    assert frames.len() >= 3u64 && frames[frames.len() - 1u64] == "[DONE]"
+    let payload_count = frames.len() - 1u64
+    let content_count = if expect_usage { payload_count - 1u64 } else { payload_count }
+    assert content_count >= 1u64
+
+    let acc = std.text.Builder.new()
+    let last_finish = ""
+    for i in 0u64..content_count {
+        let fb: [u8] = frames[i]
+        let cur = std.json.Cursor.new(fb)
+        if expect_usage {
+            assert cur.field("usage")?.kind()? is .Null
+        } else {
+            assert cur.get_field("usage")?.is_none()
+        }
+        let ch = cur.field("choices")?.index(0u64)?
+        if is_chat {
+            let delta = ch.field("delta")?
+            if delta.get_field("content")? is .Some(c) {
+                acc.push_str(c.as_str()?)
+            }
+        } else {
+            acc.push_str(ch.field("text")?.as_str()?)
+        }
+        let fr = ch.field("finish_reason")?
+        if !(fr.kind()? is .Null) {
+            last_finish = fr.as_str()?
+        }
+    }
+    assert last_finish == expected_finish && acc.finish() == expected_text
+
+    if expect_usage {
+        let ub: [u8] = frames[payload_count - 1u64]
+        let uc = std.json.Cursor.new(ub)
+        assert (try uc.field("choices")?.index(0u64)).is_err()
+        assert uc.field("usage")?.field("completion_tokens")?.as_u64()? == expected_completion_tokens
+    }
+}
+
+priv fn post_raw_json(port: u16, path: str, body: [u8]) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let raw = std.bytes.Bytes.with_capacity(256u64 + body.len())
+    raw.push_str("POST ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    raw.push_bytes(body)
+    test_http_raw(port, raw.view_of())?
+}
+
+test "chunk encoders centralize chat framing, emit usage:null only with include_usage, and sse_chunk_end keeps UTF-8 alignment" {
+    let tc = ToolCallDelta { index: 0u64, id: .Some("call_1"), name: .Some("fn"), arguments: "{\"a\":1}" }
+    let cases_no_usage: Vec<str> = [
+        encode_chat_chunk_json("id-1", 10u64, "m", true, .Some("hi"), .None),
+        encode_chat_reasoning_chunk_json("id-1", 10u64, "m", true, "think"),
+        encode_chat_tool_chunk_json("id-1", 10u64, "m", true, tc),
+        encode_chat_finish_chunk_json("id-1", 10u64, "m", "stop"),
+        encode_completion_chunk_json("id-1", 10u64, "m", "hi", .None),
+    ]
+    for raw in cases_no_usage {
+        let b: [u8] = raw
+        assert std.json.Cursor.new(b).get_field("usage")?.is_none()
+    }
+    let w_content = std.json.Writer.new()
+    write_chat_chunk_open(mut w_content, "id-1", 10u64, "m", true)
+    w_content.field_str("content", "hi")
+    write_chat_chunk_close(mut w_content, "", true)
+    let w_reason = std.json.Writer.new()
+    write_chat_chunk_open(mut w_reason, "id-1", 10u64, "m", true)
+    w_reason.field_str("reasoning_content", "think")
+    write_chat_chunk_close(mut w_reason, "", true)
+    let w_tool = std.json.Writer.new()
+    write_chat_chunk_open(mut w_tool, "id-1", 10u64, "m", true)
+    write_chat_tool_delta_fields(mut w_tool, tc.index, tc.id, tc.name, tc.arguments)
+    write_chat_chunk_close(mut w_tool, "", true)
+    let w_finish = std.json.Writer.new()
+    write_chat_chunk_open(mut w_finish, "id-1", 10u64, "m", false)
+    write_chat_chunk_close(mut w_finish, "stop", true)
+    let w_cmpl = std.json.Writer.new()
+    write_completion_chunk_json(mut w_cmpl, "id-1", 10u64, "m", "hi", .Some(.Stop), true)
+    let cases_with_usage: Vec<str> = [w_content.finish(), w_reason.finish(), w_tool.finish(), w_finish.finish(), w_cmpl.finish()]
+    for raw in cases_with_usage {
+        let b: [u8] = raw
+        assert std.json.Cursor.new(b).field("usage")?.kind()? is .Null
+    }
+
+    // White-box check: sse_chunk_end stays within the locked http v0.0.22 queue budget and
+    // backs up past UTF-8 continuation bytes when the budget boundary lands inside a 4-byte emoji.
+    assert SSE_PULL_MAX_BYTES + HTTP_PULL_HIGH_WATER + HTTP_PULL_CHUNK_OVERHEAD <= HTTP_PULL_MAX_QUEUE_BYTES
+    let buf = std.bytes.Bytes.with_capacity(SSE_PULL_MAX_BYTES + 8u64)
+    for _ in 0u64..(SSE_PULL_MAX_BYTES - 2u64) { buf.push_byte('a') }
+    buf.push_str("🙂z")
+    let cut = sse_chunk_end(buf.view_of(), 0u64)
+    assert cut == SSE_PULL_MAX_BYTES - 2u64
+    assert std.bytes.is_valid_utf8(buf.view_range(0u64, cut))
+    assert std.bytes.is_valid_utf8(buf.view_range(cut, buf.len()))
+}
+
+test "HTTP loopback delivers >262144-byte UTF-8/escaped SSE with long stop, cross-token stop, usage:null, and distinguishes abnormal Closed" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let unit = "甲🙂\"\\\n\x01"
+        let tok_piece_b = std.text.Builder.new()
+        for _ in 0u64..2048u64 { tok_piece_b.push_str(unit) }
+        let huge_tok_b = std.text.Builder.new()
+        for _ in 0u64..24000u64 { huge_tok_b.push_str("甲🙂\"\\") }
+        let tok = make_test_tokenizer_with([(256u64, tok_piece_b.finish()), (257u64, huge_tok_b.finish())])?
+        let tok_shared = std.sync.Shared.new(tok.clone())
+        defer std.sync.Shared.release(move tok_shared)
+
+        let (port, handle, srv_ch) = bind_test_server_ch()?
+        defer handle.release()
+        let h_cli = handle.share()
+        defer h_cli.release()
+        let wake = handle.share()
+        defer wake.release()
+        defer std.sync.Channel.close_drain(move srv_ch, { move s => http.BoundServer.close(move s) })
+
+        let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(8u64)
+        let cmd_tx = cmd_ch.sink()
+        defer std.sync.Sink.release(move cmd_tx)
+        let cmd_close_tx = cmd_ch.sink()
+        defer std.sync.Sink.release(move cmd_close_tx)
+        defer std.sync.Channel.close_drain(move cmd_ch, { move r => engine.EngineRequest.drop_unused(move r) })
+
+        let flights_probe = flights_store_new()
+        let flights_srv = flights_probe.share()
+        defer flights_store_drop(move flights_probe)
+
+        // Engine mode: 0 = 18 big tokens + A,B,C + Done (single wake),
+        //              1 = A,B + abnormal channel close (no Done, single wake),
+        //              2 = immediate abnormal channel close (0 tokens),
+        //              3 = oversized escaped TokenEvent.Failed (> 262,144 encoded bytes),
+        //              4 = single oversized token (> 262,144 encoded bytes) + abnormal close.
+        let engine_mode = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move engine_mode)
+
+        let ok = scope {
+            let t_engine = fork {
+                let w = wake.share()
+                defer w.release()
+                let mode = engine_mode.share()
+                defer std.sync.Shared.release_atomic(move mode)
+                while true {
+                    let req = match (try cmd_ch.recv()) {
+                        .Ok(r) => move r
+                        .Err(_) => break
+                    }
+                    let m = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(mode, { a => a.load(std.sync.Ordering.Acquire) })
+                    if m == 0u64 {
+                        for _ in 0u64..18u64 {
+                            let _ = req.tx.try_send(engine.TokenEvent.Token { id: 256u32 })
+                        }
+                        let _ = req.tx.try_send(engine.TokenEvent.Token { id: 65u32 })
+                        let _ = req.tx.try_send(engine.TokenEvent.Token { id: 66u32 })
+                        let _ = req.tx.try_send(engine.TokenEvent.Token { id: 67u32 })
+                        let _ = req.tx.try_send(engine.TokenEvent.Done {
+                            reason: core.FinishReason.Stop,
+                            completion_tokens: 21u64,
+                        })
+                    } else if m == 1u64 {
+                        let _ = req.tx.try_send(engine.TokenEvent.Token { id: 65u32 })
+                        let _ = req.tx.try_send(engine.TokenEvent.Token { id: 66u32 })
+                    } else if m == 3u64 {
+                        let err_b = std.text.Builder.new()
+                        for _ in 0u64..150000u64 { err_b.push_str("\"\\") }
+                        let _ = req.tx.try_send(engine.TokenEvent.Failed { msg: err_b.finish() })
+                    } else if m == 4u64 {
+                        let _ = req.tx.try_send(engine.TokenEvent.Token { id: 257u32 })
+                    }
+                    // Drop req (closing ev_tx) and wake ONCE: remaining SSE bytes must drain
+                    // across PullStep.More turns with zero subsequent token wakes.
+                    engine.EngineRequest.drop_unused(move req)
+                    w.wake()
+                }
+            }
+
+            let t_srv = fork {
+                let tx = cmd_tx.share()
+                defer std.sync.Sink.release(move tx)
+                let tref = tok_shared.share()
+                defer std.sync.Shared.release(move tref)
+                let fref = flights_srv.share()
+                defer flights_store_drop(move fref)
+                let health = engine_health_new()
+                defer std.sync.Shared.release_mutex(move health)
+                run_test_llm_server(srv_ch, tref, tx, health, fref)
+            }
+
+            let stop_pad = std.text.Builder.new()
+            for _ in 0u64..400000u64 { stop_pad.push_str("z") }
+            let big_stop = stop_pad.finish()
+            let base_expected_b = std.text.Builder.new()
+            for _ in 0u64..(2048u64 * 18u64) { base_expected_b.push_str(unit) }
+            let base_expected = base_expected_b.finish()
+            let full_expected = "${base_expected}ABC"
+            assert full_expected.len() > HTTP_PULL_MAX_QUEUE_BYTES
+
+            let res = try {
+                // 1. Chat & completions SSE with 400,000-byte non-matching stop + include_usage.
+                let b0 = "{\"model\":\"qwen3\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":64,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"stop\":[\"${big_stop}\"]}"
+                let r0 = test_post(port, "/v1/chat/completions", "application/json", b0)?
+                assert r0.status == 200u16
+                assert_sse_stream_matches(r0.body.view_of(), true, full_expected, "stop", 21u64, true)?
+
+                let b1 = "{\"model\":\"qwen3\",\"prompt\":\"hello\",\"max_tokens\":64,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"stop\":[\"${big_stop}\"]}"
+                let r1 = test_post(port, "/v1/completions", "application/json", b1)?
+                assert r1.status == 200u16
+                assert_sse_stream_matches(r1.body.view_of(), false, full_expected, "stop", 21u64, true)?
+
+                // 2. Non-streaming chat with 400,000-byte non-matching stop matches SSE byte-for-byte.
+                let b2 = "{\"model\":\"qwen3\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":64,\"stream\":false,\"stop\":[\"${big_stop}\"]}"
+                let r2 = test_post(port, "/v1/chat/completions", "application/json", b2)?
+                assert r2.status == 200u16
+                assert std.json.Cursor.new(r2.body.view_of()).field("choices")?.index(0u64)?.field("message")?.field("content")?.as_str()? == full_expected
+
+                // 3. Completions SSE without stop (multi-token burst > 262,144 bytes) + include_usage.
+                let b3: [u8] = r#"{"model":"qwen3","prompt":"hello","max_tokens":64,"stream":true,"stream_options":{"include_usage":true},"stop":[]}"#
+                let r3 = test_post(port, "/v1/completions", "application/json", b3)?
+                assert r3.status == 200u16
+                assert_sse_stream_matches(r3.body.view_of(), false, full_expected, "stop", 21u64, true)?
+
+                // 4. Chat SSE cross-token stop "AB" after > 262,144 bytes buffered under long stop.
+                let b4 = "{\"model\":\"qwen3\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":64,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"stop\":[\"${big_stop}\",\"AB\"]}"
+                let r4 = test_post(port, "/v1/chat/completions", "application/json", b4)?
+                assert r4.status == 200u16
+                assert_sse_stream_matches(r4.body.view_of(), true, base_expected, "stop", 20u64, true)?
+
+                // 5. Abnormal Closed after tokens: SSE delivers committed deltas, then aborts without
+                //    finish_reason / [DONE] / HTTP chunked terminator (0\r\n\r\n).
+                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(1u64, std.sync.Ordering.Release) })
+                let b_closed_sse: [u8] = r#"{"model":"qwen3","messages":[{"role":"user","content":"ab"}],"stream":true}"#
+                let raw_aborted = post_raw_json(port, "/v1/chat/completions", b_closed_sse)?
+                let aborted_txt = std.text.from_utf8_slice(raw_aborted.view_of())?
+                assert aborted_txt.starts_with("HTTP/1.1 200 ")
+                assert aborted_txt.contains("\"content\":\"A\"") && aborted_txt.contains("\"content\":\"B\"")
+                assert !aborted_txt.contains("data: [DONE]") && !aborted_txt.contains("\"finish_reason\":\"stop\"")
+                let parsed_aborted: Option<http.Reply> = try http.parse_reply_bounded(raw_aborted.view_of(), false, 1048576u64)
+                assert parsed_aborted.is_none()
+
+                // Non-streaming abnormal Closed returns HTTP 500.
+                let b_closed_ns: [u8] = r#"{"model":"qwen3","messages":[{"role":"user","content":"ab"}],"stream":false}"#
+                assert test_post(port, "/v1/chat/completions", "application/json", b_closed_ns)?.status == 500u16
+
+                // 6. Immediate abnormal Closed (0 tokens) aborts cleanly without emitting data frames.
+                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(2u64, std.sync.Ordering.Release) })
+                let raw_imm = post_raw_json(port, "/v1/chat/completions", b_closed_sse)?
+                let imm_txt = std.text.from_utf8_slice(raw_imm.view_of())?
+                assert imm_txt.starts_with("HTTP/1.1 200 ") && !imm_txt.contains("data: ")
+                let parsed_imm: Option<http.Reply> = try http.parse_reply_bounded(raw_imm.view_of(), false, 1048576u64)
+                assert parsed_imm.is_none()
+
+                // 7. Oversized escaped TokenEvent.Failed (> 262,144 bytes) spills and finishes cleanly.
+                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(3u64, std.sync.Ordering.Release) })
+                let r_big_err = test_post(port, "/v1/chat/completions", "application/json", b_closed_sse)?
+                assert r_big_err.status == 200u16 && r_big_err.body.len() > HTTP_PULL_MAX_QUEUE_BYTES
+                let err_frames = parse_sse_frames(r_big_err.body.view_of())?
+                assert err_frames.len() == 1u64
+                let efb: [u8] = err_frames[0]
+                let ec = std.json.Cursor.new(efb)
+                assert ec.field("error")?.field("code")?.as_str()? == "engine_error"
+                assert ec.field("error")?.field("message")?.as_str()?.len() == 300000u64
+
+                // 8. Single oversized token (> 262,144 encoded bytes) followed immediately by abnormal
+                //    Closed spills committed bytes via pending_sse, then aborts without 0\r\n\r\n.
+                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(engine_mode, { a => a.store(4u64, std.sync.Ordering.Release) })
+                let raw_big_abort = post_raw_json(port, "/v1/chat/completions", b_closed_sse)?
+                let big_abort_txt = std.text.from_utf8_slice(raw_big_abort.view_of())?
+                assert big_abort_txt.starts_with("HTTP/1.1 200 ") && big_abort_txt.len() > HTTP_PULL_MAX_QUEUE_BYTES
+                assert big_abort_txt.contains("甲🙂\\\"\\\\") && !big_abort_txt.contains("data: [DONE]")
+                let parsed_big_abort: Option<http.Reply> = try http.parse_reply_bounded(raw_big_abort.view_of(), false, 1048576u64)
+                assert parsed_big_abort.is_none()
+
+                assert wait_flights_idle(flights_probe)
+                true
+            } catch {
+                _ => { std.sys.Stdio.eprintln("Unexpected SSE delivery loopback failure"); false }
+            }
+
+            h_cli.shutdown()
+            std.sync.Sink.close(cmd_close_tx)
+            std.tasks.Task.join_ok<()>(move t_srv)
+            std.tasks.Task.join_ok<()>(move t_engine)
+            res
+        }
+        flights_store_drop(move flights_srv)
+        assert ok
+        let leaked = std.sync.Shared.with_mutex(flights_probe, { fs => fs.items.len() + fs.pending_preproc.len() })
+        assert leaked == 0u64
+    }
 }
