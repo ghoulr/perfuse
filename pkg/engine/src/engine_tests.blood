@@ -1480,11 +1480,14 @@ priv struct StatePoolMock {
     fail_next_encode_image: bool = false
     pending_ckpt_offload_mode: bool = false
     fail_ckpt_sync: bool = false
+    fail_next_ckpt_load_oom: bool = false
+    corrupt_next_ckpt_load: bool = false
     async_kv_polls_pending: u32 = 0u32
     preempt_calls: u32 = 0u32
     seq_rng_step: Map<u64, u32> = Map.new()
     load_op_ids: Set<u64> = Set.new()
     last_batch_positions: Vec<u32> = []
+    last_vision_slices: u64 = 0u64
     last_block_table: Vec<i32> = []
     last_cow_src: u32 = 0u32
     last_cow_dst: u32 = 0u32
@@ -1626,7 +1629,18 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
     }
 
     fn load_checkpoint_async(_h: u64, ckpt_id: u64) fails { core.EngineError } {
+        let oom = std.sync.Shared.with_mutex(st, { mut s =>
+            std.mem.replace(mut s.fail_next_ckpt_load_oom, false)
+        })
+        if oom {
+            // Entry remains intact in `host_ckpts` so `poll_checkpoint` reports ReadyHost.
+            fail core.EngineError.Backend { msg: "failed to allocate GPU checkpoint slot: out of memory" }
+        }
         std.sync.Shared.with_mutex(st, { mut s =>
+            if std.mem.replace(mut s.corrupt_next_ckpt_load, false) {
+                let _ = s.host_ckpts.remove(ckpt_id)
+                return
+            }
             if s.host_ckpts.remove(ckpt_id) is .Some(val) {
                 s.gpu_ckpts.insert(ckpt_id, val)
                 s.ckpt_loads += 1u32
@@ -1797,6 +1811,7 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
             let prev = 1u32 - slot
             assert !s.busy[slot.to_u64()]
             s.last_batch_positions = batch.positions.clone()
+            s.last_vision_slices = batch.vision.len()
             s.last_block_table = batch.block_tables.clone()
             s.total_query_tokens += batch.token_ids.len()
             for si in 0u64..batch.seq_ids.len() {
@@ -6080,4 +6095,388 @@ test "N3 regression: waiting queue flushes backpressure without sampling past fu
         }
         assert std.sync.Shared.with_mutex(st5, { s => !s.busy[0] && !s.busy[1] })
     }
+}
+
+test "K1: host checkpoint transient OOM preserves valid host subtree while corruption invalidates it" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(256u32, 16u32, 1024u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 1u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 512u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Populate 4 GPU checkpoint slots so the oldest (prompt_a) is offloaded to Host L2.
+        let prompt_a: Vec<u32> = []
+        for idx in 0u32..4u32 {
+            let p = make_prompt(200u32 + idx * 100u32, 32u32)
+            if idx == 0u32 { prompt_a = p.clone() }
+            let ch = std.sync.Channel.new<TokenEvent>(16u64)
+            enqueue(EngineRequest.new(p, 1u32, core.SamplingParams.greedy(),
+                std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+            while !d.idle() { let _ = d.step(model, cfg) }
+            let _ = collect_events(move ch)
+        }
+        // Finish the background offload of prompt_a to Host L2 via a real scheduler poll step.
+        let _ = d.step(model, cfg)
+        assert d.cache.radix.host_checkpoint_count() == 1u32
+
+        // 1. Transient GPU OOM on load_checkpoint_async (entry stays ReadyHost):
+        // Must fall back to cold prefill WITHOUT invalidating the valid Host subtree.
+        std.sync.Shared.with_mutex(st, { mut s => s.fail_next_ckpt_load_oom = true })
+        let prompt_a_ext = prompt_a.clone()
+        prompt_a_ext.push(777u32)
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(prompt_a_ext.clone(), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (t1, f1) = collect_events(move ch1)
+        assert f1 == .Some(.Length) && t1.len() == 1u64
+        let (loads_after_oom, trims_after_oom, host_cnt_oom) = std.sync.Shared.with_mutex(st, { s =>
+            (s.ckpt_loads, s.trim_ckpt_pool_calls, s.host_ckpts.len())
+        })
+        assert loads_after_oom == 0u32 && trims_after_oom >= 1u32 && host_cnt_oom >= 1u64
+        assert d.cache.radix.host_checkpoint_count() >= 1u32
+
+        // 2. Subsequent request once VRAM recovers must still promote and hit the preserved Host checkpoint.
+        let prompt_a_ext2 = prompt_a.clone()
+        prompt_a_ext2.push(778u32)
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(prompt_a_ext2, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let hit_cached = 0u64
+        while true {
+            match ch2.try_recv() {
+                .Ok(.Token { cached_tokens, .. }) => { hit_cached = cached_tokens }
+                .Ok(.Done { cached_tokens, .. }) => { hit_cached = cached_tokens }
+                .Ok(.Failed { .. }) => assert false
+                .Err(_) => break
+            }
+        }
+        std.sync.Channel.release(move ch2)
+        assert hit_cached >= 32u64
+        let loads_after_retry = std.sync.Shared.with_mutex(st, { s => s.ckpt_loads })
+        assert loads_after_retry == 1u32
+
+        // 3. Push a distinct prompt onto Host, then inject corruption on load -> must invalidate Host subtree.
+        let prompt_c = make_prompt(900u32, 32u32)
+        let ch_c = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(prompt_c.clone(), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_c.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let _ = collect_events(move ch_c)
+        // Drive 4 more distinct prompts so prompt_c is definitely offloaded to Host.
+        for idx in 0u32..4u32 {
+            let p = make_prompt(1100u32 + idx * 100u32, 32u32)
+            let ch = std.sync.Channel.new<TokenEvent>(16u64)
+            enqueue(EngineRequest.new(p, 1u32, core.SamplingParams.greedy(),
+                std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+            while !d.idle() { let _ = d.step(model, cfg) }
+            let _ = collect_events(move ch)
+        }
+        let _ = d.step(model, cfg)
+        let host_before_corrupt = d.cache.radix.host_checkpoint_count()
+        assert host_before_corrupt >= 1u32
+
+        let trims_before_corrupt = std.sync.Shared.with_mutex(st, { s => s.trim_ckpt_pool_calls })
+        std.sync.Shared.with_mutex(st, { mut s => s.corrupt_next_ckpt_load = true })
+        let prompt_c_ext = prompt_c.clone()
+        prompt_c_ext.push(888u32)
+        let ch_corrupt = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(prompt_c_ext, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_corrupt.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (tc, fc) = collect_events(move ch_corrupt)
+        assert fc == .Some(.Length) && tc.len() == 1u64
+        assert std.sync.Shared.with_mutex(st, { s => s.trim_ckpt_pool_calls > trims_before_corrupt })
+        // The corrupted node was invalidated; probing prompt_c units must no longer report a ready checkpoint.
+        let units_c = kv.encode_cache_units(prompt_c.view_of(), [], d.cache.image_token_id)
+        assert !d.cache.radix.has_exact_checkpoint_at_units(units_c.view_of())
+    }
+    assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
+}
+
+test "M1: disabled prefix caching skips image hashing while preserving MRoPE positions" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(64u32, 4u32, 256u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: false,
+            max_concurrent: 2u32,
+            max_num_batched_tokens: 32u32,
+            mtp_draft_steps: 0u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Two images: 2x3 (delta=3) at [1..7) and 3x4 (delta=8) at [8..20), total_mrope_delta=11.
+        let prompt: Vec<u32> = []
+        prompt.push(10u32)
+        for _ in 0u32..6u32 { prompt.push(3u32) }
+        prompt.push(11u32)
+        for _ in 0u32..12u32 { prompt.push(3u32) }
+        prompt.push(12u32)
+        let images: Vec<core.Image> = [
+            core.Image { bytes: [1u8, 2u8, 3u8, 4u8], rows: 2u32, cols: 3u32, start: 1u32 },
+            core.Image { bytes: [5u8, 6u8, 7u8, 8u8], rows: 3u32, cols: 4u32, start: 8u32 },
+        ]
+        let ch = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(prompt, 3u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch.sink(), images), mut d.waiting, mut d.next_id)
+
+        // Step 1: prefill submitted. Verify media_spans was never hashed and total_mrope_delta == 11.
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 1u64
+        assert d.running[0].media_spans.is_empty()
+        assert d.running[0].total_mrope_delta == 11u32
+        assert d.cache.img_cache.len() == 0u64
+
+        // Step 2: collect prefill, overlap decode pos=21 -> MRoPE position = 21 - 11 = 10.
+        let _ = d.step(model, cfg)
+        assert d.running[0].media_spans.is_empty()
+        let pos_step2 = std.sync.Shared.with_mutex(st, { s => s.last_batch_positions.clone() })
+        assert pos_step2 == [10u32]
+
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (toks, fin) = collect_events(move ch)
+        assert fin == .Some(.Length) && toks.len() == 3u64
+        assert std.sync.Shared.with_mutex(st, { s => s.active_image_ids.is_empty() })
+    }
+}
+
+test "M2: vision features release after last image ticket collects while preserving MRoPE and preemption recompute" {
+    // Part A: Multi-chunk prefill + 1-step overlap with temporary VisionLease (prefix disabled).
+    let st_a = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
+    defer std.sync.Shared.release_mutex(move st_a)
+    provide { StatePoolMockRunner(st_a), NoopNotifier } {
+        let model = test_qwen4_model(64u32, 4u32, 256u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: false,
+            max_concurrent: 2u32,
+            max_num_batched_tokens: 6u32,
+            mtp_draft_steps: 0u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Prompt len=12 with 2x3 image at [2..8) (delta=3, last_media_end=8).
+        // Chunk 1 covers [0..6) (image slice [2..6)), Chunk 2 covers [6..12) (image slice [6..8)).
+        let prompt: Vec<u32> = [10u32, 11u32, 3u32, 3u32, 3u32, 3u32,
+                                3u32, 3u32, 12u32, 13u32, 14u32, 15u32]
+        let images: Vec<core.Image> = [
+            core.Image { bytes: [9u8, 8u8, 7u8], rows: 2u32, cols: 3u32, start: 2u32 },
+        ]
+        let ch = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(prompt, 4u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch.sink(), images), mut d.waiting, mut d.next_id)
+
+        // Step 1: submit chunk 1 [0..6) -> image in flight, must NOT be released.
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 1u64 && d.running[0].num_computed == 6u32
+        assert std.sync.Shared.with_mutex(st_a, { s => s.active_image_ids.len() == 1u64 && s.last_vision_slices == 1u64 })
+
+        // Step 2: submit chunk 2 [6..12) (still uses image!) and collect chunk 1 [0..6).
+        // Collected progress is 6 < last_media_end(8): image MUST still be held!
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 1u64 && d.running[0].num_computed == 12u32
+        assert !d.running[0].leases.is_empty() && !d.running[0].active_vision_refs.is_empty()
+        assert std.sync.Shared.with_mutex(st_a, { s => s.active_image_ids.len() == 1u64 && s.last_vision_slices == 1u64 })
+
+        // Step 3: submit decode [12..13) (no VisionSlices) and collect chunk 2 [6..12).
+        // Collected progress is 12 >= 8: vision lease must now be released immediately!
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 1u64
+        assert d.running[0].leases.is_empty() && d.running[0].active_vision_refs.is_empty()
+        assert d.running[0].skipped_mrope_delta == 3u32
+        assert d.running[0].images.len() == 1u64
+        assert std.sync.Shared.with_mutex(st_a, { s => s.active_image_ids.is_empty() && s.last_vision_slices == 0u64 })
+
+        // Step 4: subsequent ordinary decode [13..14) preserves exact MRoPE pos = 13 - 3 = 10 with zero image refs.
+        let _ = d.step(model, cfg)
+        let pos4 = std.sync.Shared.with_mutex(st_a, { s => s.last_batch_positions.clone() })
+        assert pos4 == [10u32]
+
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (toks, fin) = collect_events(move ch)
+        assert fin == .Some(.Length) && toks.len() == 4u64
+        assert std.sync.Shared.with_mutex(st_a, { s => s.active_image_ids.is_empty() })
+    }
+
+    // Part B: Shared ImageFeatureCache drops pin refcount early after last image ticket collects
+    // (making the cached feature immediately evictable), yet preemption after eviction still
+    // recomputes cleanly from preserved `s.images` with exact MRoPE.
+    let st_b = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32 })
+    defer std.sync.Shared.release_mutex(move st_b)
+    provide { StatePoolMockRunner(st_b), NoopNotifier } {
+        let model = test_qwen4_model(6u32, 4u32, 256u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 2u32,
+            host_cache_tokens: 0u64,
+            max_num_batched_tokens: 32u32,
+            mtp_draft_steps: 0u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Seq A (text, 11 tokens = 3 blocks, max_new=8) and Seq B (vision, 12 tokens = 3 blocks, max_new=3).
+        // Total blocks = 6: both complete prefill in step 1, B collects its image ticket and releases
+        // its ImageFeatureLease early, then A needs block 4 during decode and preempts B.
+        let p_a = make_prompt(10u32, 11u32)
+        let p_b: Vec<u32> = [20u32, 21u32, 3u32, 3u32, 3u32, 3u32,
+                             3u32, 3u32, 22u32, 23u32, 24u32, 25u32]
+        let img_b: Vec<core.Image> = [
+            core.Image { bytes: [42u8, 43u8, 44u8], rows: 2u32, cols: 3u32, start: 2u32 },
+        ]
+        let ch_a = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_b = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p_a, 8u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_a.sink()), mut d.waiting, mut d.next_id)
+        enqueue(EngineRequest.new(p_b, 3u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_b.sink(), img_b), mut d.waiting, mut d.next_id)
+
+        let saw_b_early_release = false
+        let evicted_cached_img = false
+        let saw_b_preempted = false
+        let saw_b_recompute_mrope = false
+        let guard = 0u32
+        while !d.idle() && guard < 40u32 {
+            let _ = d.step(model, cfg)
+            if !saw_b_early_release {
+                for i in 0u64..d.running.len() {
+                    if !d.running[i].images.is_empty() && d.running[i].num_computed >= 12u32 &&
+                        d.running[i].feature_leases.is_empty() && d.running[i].active_vision_refs.is_empty() {
+                        assert d.running[i].skipped_mrope_delta == 3u32
+                        saw_b_early_release = true
+                        // Refcount dropped to 0 immediately: cached vision feature is now evictable.
+                        if d.cache.img_cache.evict_one() is .Some((ev_id, ev_bytes)) {
+                            model.release_image_id(ev_id)
+                            d.cache.ledger.release_vision(ev_bytes)
+                            evicted_cached_img = true
+                        }
+                    }
+                }
+            }
+            if !d.waiting.is_empty() && !d.waiting[0].images.is_empty() && d.waiting[0].generated_count > 0u32 {
+                saw_b_preempted = true
+            }
+            if saw_b_preempted && d.running.len() == 1u64 && !d.running[0].images.is_empty() &&
+                d.running[0].num_computed > 13u32 {
+                // Recomputed B decoding alone after A finished: verify MRoPE position = kv_pos - 3.
+                let expected_pos = d.running[0].num_computed - 1u32 - 3u32
+                let last_pos = std.sync.Shared.with_mutex(st_b, { s => s.last_batch_positions.clone() })
+                if last_pos.len() == 1u64 && last_pos[0] == expected_pos {
+                    saw_b_recompute_mrope = true
+                }
+            }
+            guard += 1u32
+        }
+        let (p_calls, enc_calls) = std.sync.Shared.with_mutex(st_b, { s => (s.preempt_calls, s.encode_image_calls) })
+        assert saw_b_early_release
+        assert evicted_cached_img
+        assert saw_b_preempted
+        assert saw_b_recompute_mrope
+        assert p_calls >= 1u32
+        assert enc_calls >= 2u32
+        let (ta, fa) = collect_events(move ch_a)
+        let (tb, fb) = collect_events(move ch_b)
+        assert fa == .Some(.Length) && ta.len() == 8u64
+        assert fb == .Some(.Length) && tb.len() == 3u64
+        assert cache_num_free(d.cache) == 6u64
+    }
+    assert std.sync.Shared.with_mutex(st_b, { s => s.active_image_ids.is_empty() })
+}
+
+test "capture_seq_checkpoint distinguishes existing anchor and rechecks after async offload failure" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 16u32,
+        pending_ckpt_offload_mode: true,
+        fail_ckpt_sync: true,
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(256u32, 16u32, 1024u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 1u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 512u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Commit 1 full block (len 16) with a GPU checkpoint.
+        let prompt = make_prompt(50u32, 16u32)
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(prompt.clone(), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let _ = collect_events(move ch1)
+        let saves_after_first = std.sync.Shared.with_mutex(st, { s => s.ckpt_saves })
+        assert saves_after_first == 1u32
+
+        // 1. Probing an existing ready checkpoint at len=16 returns AlreadyExists with zero extra saves.
+        let ch_probe = std.sync.Channel.new<TokenEvent>(4u64)
+        defer std.sync.Channel.release(move ch_probe)
+        let s_probe = SeqState {
+            seq_id: 99u64,
+            all_tokens: prompt.clone(),
+            prompt_len: 16u64,
+            num_computed: 16u32,
+            step_tokens: 0u32,
+            generated_count: 0u32,
+            max_new_tokens: 1u32,
+            sampling: core.SamplingParams.greedy(),
+            cancel: std.sync.Shared.new_atomic<bool>(false),
+            tx: ch_probe.sink(),
+        }
+        defer seq_drop(move s_probe, mut d.cache, model, false)
+        seq_sync_units(mut s_probe, d.cache.image_token_id)
+        let out1 = capture_seq_checkpoint(s_probe, 16u64, mut d.cache, model)
+        let was_existing = match move out1 {
+            .AlreadyExists => true
+            .Captured { lease } => { model.free_checkpoint(move lease); false }
+            .NotCaptured => false
+        }
+        assert was_existing
+        assert std.sync.Shared.with_mutex(st, { s => s.ckpt_saves == saves_after_first })
+
+        // 2. Mark that checkpoint as offload_pending with fail_ckpt_sync=true:
+        // capture_seq_checkpoint must sync the pending offload, recheck the tree (seeing it dropped),
+        // and capture a fresh replacement checkpoint rather than falsely reporting AlreadyExists.
+        let units = s_probe.cached_units.view_of()[0u64..16u64]
+        let v_opt = d.cache.radix.select_checkpoint_victim(.Gpu)
+        let .Some(v) = v_opt else { assert false; return }
+        assert d.cache.radix.mark_checkpoint_offload_pending(v.node_id)
+        assert core.ModelRunner.offload_checkpoint_async(1u64, v.ckpt_id)?
+        d.cache.inflight_ckpt_offloads.push(InflightCkptOffload { node_id: v.node_id, ckpt_id: v.ckpt_id })
+        std.sync.Shared.with_mutex(st, { mut s => s.seq_len.insert(99u64, 16u32) })
+
+        let out2 = capture_seq_checkpoint(s_probe, 16u64, mut d.cache, model)
+        let was_captured = match move out2 {
+            .Captured { lease } => {
+                model.free_checkpoint(move lease)
+                d.cache.ledger.release_checkpoint()
+                true
+            }
+            .AlreadyExists => false
+            .NotCaptured => false
+        }
+        assert was_captured
+        assert !d.cache.radix.has_exact_checkpoint_at_units(units)
+        assert std.sync.Shared.with_mutex(st, { s => s.ckpt_saves == saves_after_first + 1u32 && s.ckpt_syncs >= 1u32 })
+    }
+    assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
 }

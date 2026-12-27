@@ -39,19 +39,8 @@ priv fn be32(data: [u8], i: u64) -> u32 {
         | data[i + 3u64].to_u32()
 }
 
-priv fn le16(data: [u8], i: u64) -> u32 {
-    data[i].to_u32() | (data[i + 1u64].to_u32() << 8u32)
-}
-
 priv fn le24(data: [u8], i: u64) -> u32 {
     data[i].to_u32() | (data[i + 1u64].to_u32() << 8u32) | (data[i + 2u64].to_u32() << 16u32)
-}
-
-priv fn le32(data: [u8], i: u64) -> u32 {
-    data[i].to_u32()
-        | (data[i + 1u64].to_u32() << 8u32)
-        | (data[i + 2u64].to_u32() << 16u32)
-        | (data[i + 3u64].to_u32() << 24u32)
 }
 
 priv fn is_png(data: [u8]) -> bool {
@@ -93,7 +82,7 @@ priv fn webp_size(data: [u8]) -> (u32, u32) fails { EngineError } {
     let c1 = data[13]
     let c2 = data[14]
     let c3 = data[15]
-    let chunk_size = le32(data, 16u64)
+    let chunk_size = std.bytes.load_u32_le(data, 16u64)
     if c0 == 0x56u8 && c1 == 0x50u8 && c2 == 0x38u8 && c3 == 0x20u8 {
         // VP8 lossy bitstream
         if n < 30u64 || chunk_size < 10u32 || (data[20] & 1u8) != 0u8
@@ -101,8 +90,8 @@ priv fn webp_size(data: [u8]) -> (u32, u32) fails { EngineError } {
         {
             fail EngineError.InvalidConfig { msg: "invalid WebP VP8 header" }
         }
-        let w = le16(data, 26u64) & 0x3fffu32
-        let h = le16(data, 28u64) & 0x3fffu32
+        let w = std.bytes.load_u16_le(data, 26u64).to_u32() & 0x3fffu32
+        let h = std.bytes.load_u16_le(data, 28u64).to_u32() & 0x3fffu32
         if w == 0u32 || h == 0u32 {
             fail EngineError.InvalidConfig { msg: "invalid WebP VP8 dimensions" }
         }
@@ -113,7 +102,7 @@ priv fn webp_size(data: [u8]) -> (u32, u32) fails { EngineError } {
         if chunk_size < 5u32 || data[20] != 0x2fu8 {
             fail EngineError.InvalidConfig { msg: "invalid WebP VP8L header" }
         }
-        let bits = le32(data, 21u64)
+        let bits = std.bytes.load_u32_le(data, 21u64)
         let w = (bits & 0x3fffu32) + 1u32
         let h = ((bits >> 14u32) & 0x3fffu32) + 1u32
         return (h, w)
