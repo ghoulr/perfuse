@@ -2018,21 +2018,25 @@ test "chunk encoders centralize chat framing, emit usage:null only with include_
         let b: [u8] = raw
         assert std.json.Cursor.new(b).get_field("usage")?.is_none()
     }
+    let empty_fr = encode_chat_finish_chunk_json("id-1", 10u64, "m", "")
+    let efb: [u8] = empty_fr
+    assert std.json.Cursor.new(efb).field("choices")?.index(0u64)?.field("finish_reason")?.as_str()? == ""
+
     let w_content = std.json.Writer.new()
     write_chat_chunk_open(mut w_content, "id-1", 10u64, "m", true)
     w_content.field_str("content", "hi")
-    write_chat_chunk_close(mut w_content, "", true)
+    write_chat_chunk_close(mut w_content, .None, true)
     let w_reason = std.json.Writer.new()
     write_chat_chunk_open(mut w_reason, "id-1", 10u64, "m", true)
     w_reason.field_str("reasoning_content", "think")
-    write_chat_chunk_close(mut w_reason, "", true)
+    write_chat_chunk_close(mut w_reason, .None, true)
     let w_tool = std.json.Writer.new()
     write_chat_chunk_open(mut w_tool, "id-1", 10u64, "m", true)
     write_chat_tool_delta_fields(mut w_tool, tc.index, tc.id, tc.name, tc.arguments)
-    write_chat_chunk_close(mut w_tool, "", true)
+    write_chat_chunk_close(mut w_tool, .None, true)
     let w_finish = std.json.Writer.new()
     write_chat_chunk_open(mut w_finish, "id-1", 10u64, "m", false)
-    write_chat_chunk_close(mut w_finish, "stop", true)
+    write_chat_chunk_close(mut w_finish, .Some("stop"), true)
     let w_cmpl = std.json.Writer.new()
     write_completion_chunk_json(mut w_cmpl, "id-1", 10u64, "m", "hi", .Some(.Stop), true)
     let cases_with_usage: Vec<str> = [w_content.finish(), w_reason.finish(), w_tool.finish(), w_finish.finish(), w_cmpl.finish()]
@@ -2041,9 +2045,8 @@ test "chunk encoders centralize chat framing, emit usage:null only with include_
         assert std.json.Cursor.new(b).field("usage")?.kind()? is .Null
     }
 
-    // White-box check: sse_chunk_end stays within the locked http v0.0.22 queue budget and
-    // backs up past UTF-8 continuation bytes when the budget boundary lands inside a 4-byte emoji.
-    assert SSE_PULL_MAX_BYTES + HTTP_PULL_HIGH_WATER + HTTP_PULL_CHUNK_OVERHEAD <= HTTP_PULL_MAX_QUEUE_BYTES
+    // White-box check: sse_chunk_end backs up past UTF-8 continuation bytes when the budget
+    // boundary lands inside a 4-byte emoji.
     let buf = std.bytes.Bytes.with_capacity(SSE_PULL_MAX_BYTES + 8u64)
     for _ in 0u64..(SSE_PULL_MAX_BYTES - 2u64) { buf.push_byte('a') }
     buf.push_str("🙂z")

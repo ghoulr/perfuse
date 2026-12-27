@@ -481,14 +481,13 @@ priv fn write_chat_chunk_open(
 
 priv fn write_chat_chunk_close(
     mut w: std.json.Writer,
-    finish_reason: str,
+    finish_reason: Option<str>,
     include_usage: bool,
 ) {
     w.end_object()
-    if finish_reason.is_empty() {
-        w.field_null("finish_reason")
-    } else {
-        w.field_str("finish_reason", finish_reason)
+    match finish_reason {
+        .Some(fr) => w.field_str("finish_reason", fr)
+        .None => w.field_null("finish_reason")
     }
     w.end_object()
     w.end_array()
@@ -542,8 +541,8 @@ pub fn encode_chat_chunk_json(
         w.field_str("content", text)
     }
     let fr = match finish_reason {
-        .Some(r) => finish_reason_str(r)
-        .None => ""
+        .Some(r) => Option<str>.Some(finish_reason_str(r))
+        .None => Option<str>.None
     }
     write_chat_chunk_close(mut w, fr, false)
     w.finish()

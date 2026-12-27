@@ -1629,7 +1629,7 @@ pub fn encode_chat_tool_chunk_json(
     let w = std.json.Writer.with_capacity(256u64 + tc.arguments.len())
     write_chat_chunk_open(mut w, req_id, created, model_id, include_role)
     write_chat_tool_delta_fields(mut w, tc.index, tc.id, tc.name, tc.arguments)
-    write_chat_chunk_close(mut w, "", false)
+    write_chat_chunk_close(mut w, .None, false)
     w.finish()
 }
 
@@ -1643,7 +1643,7 @@ pub fn encode_chat_reasoning_chunk_json(
     let w = std.json.Writer.with_capacity(256u64 + reasoning_delta.len())
     write_chat_chunk_open(mut w, req_id, created, model_id, include_role)
     w.field_str("reasoning_content", reasoning_delta)
-    write_chat_chunk_close(mut w, "", false)
+    write_chat_chunk_close(mut w, .None, false)
     w.finish()
 }
 
@@ -1655,6 +1655,6 @@ pub fn encode_chat_finish_chunk_json(
 ) -> str {
     let w = std.json.Writer.with_capacity(256u64)
     write_chat_chunk_open(mut w, req_id, created, model_id, false)
-    write_chat_chunk_close(mut w, finish_reason, false)
+    write_chat_chunk_close(mut w, .Some(finish_reason.clone()), false)
     w.finish()
 }

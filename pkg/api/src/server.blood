@@ -387,7 +387,7 @@ priv fn emit_text_delta(mut f: FlightState, model_id: str, is_reasoning: bool, d
             write_sse_frame(mut out, { mut w =>
                 write_chat_chunk_open(mut w, req_id, created, model_id, include_role)
                 w.field_str("reasoning_content", delta)
-                write_chat_chunk_close(mut w, "", include_usage)
+                write_chat_chunk_close(mut w, .None, include_usage)
             })
         } else if f.is_chat {
             let include_role = !f.sent_role
@@ -395,7 +395,7 @@ priv fn emit_text_delta(mut f: FlightState, model_id: str, is_reasoning: bool, d
             write_sse_frame(mut out, { mut w =>
                 write_chat_chunk_open(mut w, req_id, created, model_id, include_role)
                 w.field_str("content", delta)
-                write_chat_chunk_close(mut w, "", include_usage)
+                write_chat_chunk_close(mut w, .None, include_usage)
             })
         } else {
             write_sse_frame(mut out, { mut w =>
@@ -419,7 +419,7 @@ priv fn emit_tool_call_delta(mut f: FlightState, model_id: str, move tc: ToolCal
         write_sse_frame(mut out, { mut w =>
             write_chat_chunk_open(mut w, req_id, created, model_id, include_role)
             write_chat_tool_delta_fields(mut w, tc.index, tc.id, tc.name, tc.arguments)
-            write_chat_chunk_close(mut w, "", include_usage)
+            write_chat_chunk_close(mut w, .None, include_usage)
         })
     } else {
         if tc.id is .Some(call_id) && tc.name is .Some(fn_name) {
@@ -467,12 +467,13 @@ priv fn emit_final(
                 write_sse_frame(mut out, { mut w =>
                     write_chat_chunk_open(mut w, req_id, created, model_id, true)
                     w.field_str("content", "")
-                    write_chat_chunk_close(mut w, "", include_usage)
+                    write_chat_chunk_close(mut w, .None, include_usage)
                 })
             }
+            let fr_opt = Option<str>.Some(move reason_str)
             write_sse_frame(mut out, { mut w =>
                 write_chat_chunk_open(mut w, req_id, created, model_id, false)
-                write_chat_chunk_close(mut w, reason_str, include_usage)
+                write_chat_chunk_close(mut w, fr_opt, include_usage)
             })
         } else {
             write_sse_frame(mut out, { mut w =>
