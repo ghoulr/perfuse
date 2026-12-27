@@ -221,7 +221,7 @@ ErrorStats run_projection_check(
             InT q = host_from_float<InT>(v);
             h_x[static_cast<size_t>(r) * x_stride + c] = q;
             if (c < inputs) {
-                h_x_f32[static_cast<size_t>(r) * inputs + c] = host_to_float(q);
+                h_x_f32[static_cast<size_t>(c) * rows + r] = host_to_float(q);
             }
         }
     }
@@ -246,17 +246,20 @@ ErrorStats run_projection_check(
 
     // Reference in FP64 on host using quantized-roundtrip activations.
     std::vector<float> h_ref(static_cast<size_t>(rows) * outputs, 0.0f);
-    for (int r = 0; r < rows; ++r) {
-        const float* xr = h_x_f32.data() + static_cast<size_t>(r) * inputs;
-        for (int n = 0; n < outputs; ++n) {
-            const float* wn = w_ref.data() + static_cast<size_t>(n) * inputs;
-            double acc = 0.0;
-            for (int k = 0; k < inputs; ++k) {
-                acc += static_cast<double>(xr[k]) * static_cast<double>(wn[k]);
-            }
-            if (use_bias) acc += static_cast<double>(h_bias[n]);
-            if (add_residual) acc += static_cast<double>(h_res_f32[static_cast<size_t>(r) * outputs + n]);
-            h_ref[static_cast<size_t>(r) * outputs + n] = host_to_float(host_from_float<OutT>(static_cast<float>(acc)));
+    // Accumulate independent rows together, preserving the reduction order for each dot product.
+    std::vector<double> acc(rows);
+    for (int n = 0; n < outputs; ++n) {
+        const float* wn = w_ref.data() + static_cast<size_t>(n) * inputs;
+        std::fill(acc.begin(), acc.end(), 0.0);
+        for (int k = 0; k < inputs; ++k) {
+            const float* x = h_x_f32.data() + static_cast<size_t>(k) * rows;
+            for (int r = 0; r < rows; ++r) acc[r] += static_cast<double>(x[r]) * wn[k];
+        }
+        for (int r = 0; r < rows; ++r) {
+            const size_t idx = static_cast<size_t>(r) * outputs + n;
+            if (use_bias) acc[r] += h_bias[n];
+            if (add_residual) acc[r] += h_res_f32[idx];
+            h_ref[idx] = host_to_float(host_from_float<OutT>(static_cast<float>(acc[r])));
         }
     }
 

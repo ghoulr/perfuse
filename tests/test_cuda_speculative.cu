@@ -6906,6 +6906,7 @@ void test_dflash2_end_to_end() {
 } // namespace
 
 int main(int argc, char** argv) {
+    bool run_bench = false;
     bool only_sparse_verify = false;
     bool only_dflash2_e2e = false;
     for (int i = 1; i < argc; ++i) {
@@ -6913,6 +6914,8 @@ int main(int argc, char** argv) {
             only_sparse_verify = true;
         } else if (std::strcmp(argv[i], "--only-dflash2-e2e") == 0) {
             only_dflash2_e2e = true;
+        } else if (std::strcmp(argv[i], "--bench") == 0) {
+            run_bench = true;
         }
     }
     try {
@@ -6942,7 +6945,7 @@ int main(int argc, char** argv) {
         test_sparse_verify_edge_cases();
         test_qwen4_dflash_taps();
         test_dflash2_end_to_end();
-        bench_sampling_and_verify_248k();
+        if (run_bench) bench_sampling_and_verify_248k();
         std::printf("ALL GENERAL SPECULATIVE DECODING TESTS PASSED\n");
         return 0;
     } catch (const std::exception& e) {

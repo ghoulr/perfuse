@@ -25,7 +25,6 @@ Build & run:
 
 #include "qwen4_dflash2.cuh"
 
-#include <sys/stat.h>
 
 #include <algorithm>
 #include <cmath>
@@ -1573,16 +1572,8 @@ std::vector<SafetensorEntry> parse_safetensors_header(const std::string& path, u
     return entries;
 }
 
-void test_real_checkpoint_and_benchmark(cudaStream_t stream, cublasLtHandle_t lt) {
-    const std::string ckpt_path =
-        "/home/zhourui/.cache/huggingface/hub/models--incoai--Qwen4-35B-A3B-DFlash2/"
-        "snapshots/c5a9152602aa9af9165e518f1df3aa09688217fe/model.safetensors";
-    struct stat st{};
-    if (stat(ckpt_path.c_str(), &st) != 0) {
-        std::printf("[SKIP] Test 3 real checkpoint not found at %s\n", ckpt_path.c_str());
-        return;
-    }
-
+void test_real_checkpoint(cudaStream_t stream, cublasLtHandle_t lt, const std::string& model_dir, bool run_bench) {
+    const std::string ckpt_path = model_dir + "/model.safetensors";
     size_t free_start = 0, total_vram = 0;
     check_cuda(cudaMemGetInfo(&free_start, &total_vram), "cudaMemGetInfo start");
 
@@ -1705,6 +1696,8 @@ void test_real_checkpoint_and_benchmark(cudaStream_t stream, cublasLtHandle_t lt
                 require(std::fabs(s - 1.0f) < 1e-4f, "q_row probs do not sum to 1");
             }
 
+            if (!run_bench) continue;
+
             // Benchmark eager forward_block.
             const int warmup = 5, iters = 30;
             for (int i = 0; i < warmup; ++i) {
@@ -1784,7 +1777,7 @@ void test_real_checkpoint_and_benchmark(cudaStream_t stream, cublasLtHandle_t lt
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
         cudaDeviceProp prop{};
         check_cuda(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties");
@@ -1809,8 +1802,10 @@ int main() {
             test_elastic_pool_grow_and_trim(stream, lt);
             test_verify_strides(stream, lt);
         }
-        {
-            test_real_checkpoint_and_benchmark(stream, lt);
+        if (const char* model = std::getenv("DFLASH2_MODEL")) {
+            test_real_checkpoint(stream, lt, model, argc == 2 && std::strcmp(argv[1], "--bench") == 0);
+        } else {
+            std::printf("[SKIP] Set DFLASH2_MODEL to verify a real checkpoint\n");
         }
 
         cublasLtDestroy(lt);

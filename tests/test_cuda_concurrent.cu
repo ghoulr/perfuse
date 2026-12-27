@@ -1680,8 +1680,10 @@ void test_working_pool_smooth_growth_and_idle_trim() {
 int main(int argc, char** argv) {
     try {
         bool only_trim = false;
+        bool run_bench = false;
         for (int i = 1; i < argc; ++i) {
             if (std::strcmp(argv[i], "--only-trim") == 0) only_trim = true;
+            if (std::strcmp(argv[i], "--bench") == 0) run_bench = true;
         }
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
@@ -1699,7 +1701,7 @@ int main(int argc, char** argv) {
         test_decode_graphs_h2048_geometry();
         test_mixed_prefill_qsa_mma_and_int8();
         test_working_pool_smooth_growth_and_idle_trim();
-        benchmark_decode_graphs();
+        if (run_bench) benchmark_decode_graphs();
 
         std::printf("\nALL CONCURRENT DECODE/PREFILL TESTS PASSED!\n");
         return 0;

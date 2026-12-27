@@ -1,12 +1,7 @@
 namespace tokenizer
 
-test "byte level round trip covers all 256 bytes" {
-    let sample = "ĠhelloĊ"
-    let decoded = decode_byte_level_token(sample)?
-    assert decoded.len() == 7u64
-    assert decoded[0] == 32u8
-    assert decoded[1] == 104u8
-    assert decoded[6] == 10u8
+test "byte-level decoding restores GPT-2 space and newline markers" {
+    assert decode_byte_level_token("ĠhelloĊ")? == std.bytes.of_str(" hello\n")
 }
 
 test "pretokenize splits contractions digits spaces and cjk" {
@@ -296,23 +291,6 @@ test "heap BPE matches reference strictly on non-topological rank tables and Tok
     assert ids_nt == tok_nt.encode(text)
     assert ids_other == tok_other.encode(text)
     assert ids_nt != ids_other
-}
-
-test "format_chat_for_protocol dispatches Qwen3ChatML and Qwen4XmlTools identically" {
-    let msgs: Vec<ChatMessage> = [
-        ChatMessage { role: "system", content: "You are concise." },
-        ChatMessage { role: "user", content: "hi" },
-    ]
-    assert format_chat_for_protocol(.Qwen3ChatML, msgs.view_of(), false, false)
-        == format_chat_qwen3(msgs.view_of(), false, false)
-    assert format_chat_for_protocol(.Qwen3ChatML, msgs.view_of(), false, true)
-        == format_chat_qwen3(msgs.view_of(), false, true)
-    assert format_chat_for_protocol(.Qwen3ChatML, msgs.view_of(), true, false)
-        == format_chat_qwen3(msgs.view_of(), true, false)
-    assert format_chat_for_protocol(.Qwen4XmlTools, msgs.view_of(), false, false)
-        == format_chat_qwen4(msgs.view_of(), false)
-    assert format_chat_for_protocol(.Qwen4XmlTools, msgs.view_of(), true, true)
-        == format_chat_qwen4(msgs.view_of(), true)
 }
 
 test "encode_chat_qwen3_with_hints matches format_chat_qwen3 and emits exact prefix_hints" {

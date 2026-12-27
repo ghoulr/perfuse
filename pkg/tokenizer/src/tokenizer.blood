@@ -871,37 +871,3 @@ pub fn encode_chat_qwen3_cached_with_hints(
     defer release_opt_cache(move opt)
     encode_chat_qwen3_impl(tok, opt, messages, enable_thinking, vl)
 }
-
-/// Formats messages with the Qwen4 ChatML template.
-pub fn format_chat_qwen4(messages: [ChatMessage], enable_thinking: bool) -> str {
-    let b = std.text.Builder.new()
-    let effort = if enable_thinking { "high" } else { "off" }
-    b.push_str("<|im_start|>system\nReasoning effort is set to ")
-    b.push_str(effort)
-    b.push_str(".<|im_end|>\n")
-    for msg in messages {
-        b.push_str("<|im_start|>")
-        b.push_str(msg.role)
-        b.push_str("\n")
-        b.push_str(msg.content)
-        b.push_str("<|im_end|>\n")
-    }
-    b.push_str("<|im_start|>assistant\n<think>")
-    if !enable_thinking {
-        b.push_str("</think>")
-    }
-    b.finish()
-}
-
-/// Formats chat messages according to the model's `ChatProtocolKind`.
-pub fn format_chat_for_protocol(
-    protocol: core.ChatProtocolKind,
-    messages: [ChatMessage],
-    enable_thinking: bool,
-    vl: bool = false,
-) -> str {
-    match protocol {
-        .Qwen3ChatML => format_chat_qwen3(messages, enable_thinking, vl)
-        .Qwen4XmlTools => format_chat_qwen4(messages, enable_thinking)
-    }
-}

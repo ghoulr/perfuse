@@ -310,54 +310,6 @@ pub fn compile_qwen4_tool_matcher(
     }
 }
 
-/// Legacy compatibility shim for existing unit tests; callers should use
-/// `ChatProtocol.compile_structured_matcher`.
-pub fn compile_structured_matcher(
-    spec: StructuredConstraintSpec,
-    tools: [ToolSchema],
-    move vocab: std.sync.Shared<grammar.VocabIndex>,
-    is_qwen4: bool,
-    enable_thinking: bool,
-    ctrl: Option<tokenizer.Qwen4ControlIds>,
-) -> Option<grammar.Matcher> fails { Error } {
-    match spec {
-        .None => {
-            std.sync.Shared.release(move vocab)
-            .None
-        }
-        .JsonObject | .JsonSchema { .. } => {
-            let allow_thinking = enable_thinking && ctrl.is_some()
-            let think_close_id = match ctrl {
-                .Some(c) => c.think_close
-                .None => 0u32
-            }
-            compile_json_structured_matcher(spec, move vocab, allow_thinking, think_close_id)?
-        }
-        .ToolRequired => {
-            if !is_qwen4 {
-                std.sync.Shared.release(move vocab)
-                fail Error.BadRequest { msg: "forced tool calls are only supported on Qwen4 models" }
-            }
-            let .Some(c) = ctrl else {
-                std.sync.Shared.release(move vocab)
-                fail Error.Internal { msg: "tokenizer is missing required Qwen4 tool-call control tokens" }
-            }
-            compile_qwen4_tool_matcher(tools, .None, move vocab, c, enable_thinking)?
-        }
-        .ToolFunction { name } => {
-            if !is_qwen4 {
-                std.sync.Shared.release(move vocab)
-                fail Error.BadRequest { msg: "forced tool calls are only supported on Qwen4 models" }
-            }
-            let .Some(c) = ctrl else {
-                std.sync.Shared.release(move vocab)
-                fail Error.Internal { msg: "tokenizer is missing required Qwen4 tool-call control tokens" }
-            }
-            compile_qwen4_tool_matcher(tools, .Some(name.clone()), move vocab, c, enable_thinking)?
-        }
-    }
-}
-
 /// Lazily initialized shared VocabIndex cache so unconstrained servers pay zero startup/memory cost.
 pub linear struct VocabCache {
     vocab_size: u32
