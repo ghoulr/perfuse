@@ -19,6 +19,7 @@ pub struct Tokenizer {
     priv merges: Map<u64, MergeRule>
     priv added_tokens: Vec<AddedToken>
     priv vocab_fingerprint: u64
+    priv pretokenize_marks: bool = false
 }
 
 @overflow(wrap)
@@ -49,13 +50,44 @@ priv fn close_map(move m: std.ReadMap) {
     assert closed.is_ok()
 }
 
+priv fn split_regex_includes_marks(node: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if !(node.kind()? is .Object) {
+        return false
+    }
+    let .Some(kind_cur) = node.get_field("type")? else { return false }
+    if !(kind_cur.kind()? is .Str) {
+        return false
+    }
+    let kind = kind_cur.as_str()?
+    if kind == "Split" {
+        if node.get_field("pattern")? is .Some(pat_cur) && pat_cur.kind()? is .Object {
+            if pat_cur.get_field("Regex")? is .Some(rx_cur) && rx_cur.kind()? is .Str {
+                return rx_cur.as_str()?.contains(r#"\p{M}"#)
+            }
+        }
+        return false
+    }
+    if kind == "Sequence" {
+        if node.get_field("pretokenizers")? is .Some(arr_cur) && arr_cur.kind()? is .Array {
+            let cur = arr_cur
+            while true {
+                let opt = cur.next_elem()?
+                let .Some(item) = opt else { break }
+                if split_regex_includes_marks(item)? {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn Tokenizer.from_json_bytes(raw: [u8]) -> Tokenizer fails { core.EngineError } {
     let root = std.json.Cursor.new(raw)
 
     let added_tokens: Vec<AddedToken> = []
     let max_id = 0u64
 
-    // 1. Parse added_tokens
     try {
         if root.get_field("added_tokens")? is .Some(arr_cur) {
             let cur = arr_cur
@@ -78,7 +110,6 @@ pub fn Tokenizer.from_json_bytes(raw: [u8]) -> Tokenizer fails { core.EngineErro
     // Sort added_tokens longest-first for greedy longest matching.
     added_tokens.sort_by { a, b => b.content.len().cmp(a.content.len()) }
 
-    // 2. Parse model.vocab
     let bytes_to_id: Map<Vec<u8>, u32> = Map.new()
     let vocab_entries: Vec<(u32, Vec<u8>)> = []
     let byte_to_id: Vec<u32> = Vec.with_capacity(256u64)
@@ -126,7 +157,7 @@ pub fn Tokenizer.from_json_bytes(raw: [u8]) -> Tokenizer fails { core.EngineErro
         }
     }
 
-    // 3. Build direct O(1) id -> bytes and id -> is_special tables
+    // Build direct O(1) id -> bytes and id -> is_special tables.
     let table_len = max_id + 1u64
     let id_to_bytes: Vec<Vec<u8>> = Vec.with_capacity(table_len)
     let is_special: Vec<bool> = Vec.with_capacity(table_len)
@@ -144,7 +175,7 @@ pub fn Tokenizer.from_json_bytes(raw: [u8]) -> Tokenizer fails { core.EngineErro
         is_special[idx] = tok.special
     }
 
-    // 4. Parse model.merges (supports both ["a", "b"] and "a b" formats)
+    // Parse model.merges (supports both ["a", "b"] and "a b" formats).
     let merges: Map<u64, MergeRule> = Map.new()
     try {
         let merges_cur = model_cur.field("merges")?
@@ -195,8 +226,18 @@ pub fn Tokenizer.from_json_bytes(raw: [u8]) -> Tokenizer fails { core.EngineErro
         _ => ?
     }
 
+    let pretokenize_marks = try {
+        if root.get_field("pre_tokenizer")? is .Some(pt_cur) {
+            split_regex_includes_marks(pt_cur)?
+        } else {
+            false
+        }
+    } catch {
+        std.json.Bad { .. } => fail core.EngineError.InvalidConfig { msg: "malformed pre_tokenizer in tokenizer.json" }
+    }
+
     let vocab_fingerprint = fnv1a_bytes(raw)
-    Tokenizer { id_to_bytes, is_special, byte_to_id, merges, added_tokens, vocab_fingerprint }
+    Tokenizer { id_to_bytes, is_special, byte_to_id, merges, added_tokens, vocab_fingerprint, pretokenize_marks }
 }
 
 pub fn Tokenizer.vocab_size(t: Tokenizer) -> u64 {
@@ -247,10 +288,6 @@ priv fn match_added_at(t: Tokenizer, bytes: [u8], pos: u64) -> Option<(u32, u64)
 priv const BPE_NONE: u32 = 0xFFFFFFFFu32
 priv const BPE_DELETED: u32 = 0xFFFFFFFEu32
 
-priv fn pack_heap_entry(rank: u32, idx: u32) -> u64 {
-    (rank.to_u64() << 32u64) | idx.to_u64()
-}
-
 priv fn bpe_heap_push(mut heap: Vec<u64>, val: u64) {
     heap.push(val)
     let i = heap.len() - 1u64
@@ -298,9 +335,6 @@ priv fn bpe_heap_pop(mut heap: Vec<u64>) -> u64 {
 
 priv fn bpe_encode_piece(t: Tokenizer, piece: [u8], mut out: Vec<u32>) {
     let n = piece.len()
-    if n == 0u64 {
-        return
-    }
     if n == 1u64 {
         out.push(t.byte_to_id[piece[0].to_u64()])
         return
@@ -332,7 +366,7 @@ priv fn bpe_encode_piece(t: Tokenizer, piece: [u8], mut out: Vec<u32>) {
     let heap: Vec<u64> = Vec.with_capacity(n)
     for i in 0u64..(n - 1u64) {
         if t.merges.get_view(pack_pair(tok[i], tok[i + 1u64])) is .Some(rule) {
-            bpe_heap_push(mut heap, pack_heap_entry(rule.rank, i.to_u32()))
+            bpe_heap_push(mut heap, pack_pair(rule.rank, i.to_u32()))
         }
     }
 
@@ -402,14 +436,14 @@ priv fn bpe_encode_piece(t: Tokenizer, piece: [u8], mut out: Vec<u32>) {
             if pl_u32 != BPE_NONE {
                 let pl = pl_u32.to_u64()
                 if t.merges.get_view(pack_pair(tok[pl], tok[ml])) is .Some(left_rule) {
-                    bpe_heap_push(mut heap, pack_heap_entry(left_rule.rank, pl_u32))
+                    bpe_heap_push(mut heap, pack_pair(left_rule.rank, pl_u32))
                 }
             }
             let nl_u32 = next[ml]
             if nl_u32 != BPE_NONE {
                 let nl = nl_u32.to_u64()
                 if t.merges.get_view(pack_pair(tok[ml], tok[nl])) is .Some(right_rule) {
-                    bpe_heap_push(mut heap, pack_heap_entry(right_rule.rank, ml_u32))
+                    bpe_heap_push(mut heap, pack_pair(right_rule.rank, ml_u32))
                 }
             }
         }
@@ -521,9 +555,6 @@ pub fn TokenCache.encode_segment(
     allow_special: bool,
     mut out: Vec<u32>,
 ) {
-    if text.is_empty() {
-        return
-    }
     if text.len() < TOKEN_CACHE_MIN_BYTES {
         t.encode_segment(text, allow_special, mut out)
         return
@@ -582,10 +613,7 @@ pub fn TokenCache.encode(c: TokenCache, t: Tokenizer, text: str) -> Vec<u32> {
 }
 
 priv fn encode_plain_segment(t: Tokenizer, seg: str, mut out: Vec<u32>) {
-    if seg.is_empty() {
-        return
-    }
-    let spans = pretokenize_spans(seg)
+    let spans = pretokenize_spans(seg, t.pretokenize_marks)
     let bytes: [u8] = seg
     for sp in spans {
         bpe_encode_piece(t, bytes[sp.start..sp.end], mut out)
@@ -839,10 +867,7 @@ priv fn encode_chat_qwen3_impl(
         turn.push_str(msg.content)
         turn.push_str("<|im_end|>\n")
         let turn_str = turn.finish()
-        match cache {
-            .Some(c) => c.encode_segment(tok, turn_str, true, mut token_ids)
-            .None => tok.encode_segment(turn_str, true, mut token_ids)
-        }
+        encode_seg(tok, cache, turn_str, true, mut token_ids)
         if is_system && in_leading_system {
             saw_leading_system = true
         } else if msg.role == "assistant" {
