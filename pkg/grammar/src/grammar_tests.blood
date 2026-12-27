@@ -3,12 +3,8 @@ namespace grammar
 priv fn test_push_utf8_cp(mut b: std.bytes.Bytes, cp: u32) {
     if cp < 0x80u32 {
         b.push_byte(cp.to_u8())
-    } else if cp < 0x800u32 {
-        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
-        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
     } else {
-        b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
-        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
         b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
     }
 }
@@ -39,19 +35,20 @@ priv fn make_test_tokenizer() -> tokenizer.Tokenizer fails { core.EngineError } 
     w.begin_object()
     w.key("added_tokens")
     w.begin_array()
-    let specials: Vec<(u64, str)> = [
-        (300u64, "<|im_start|>"),
-        (301u64, "<|im_end|>"),
-        (302u64, "<think>"),
-        (303u64, "</think>"),
-        (304u64, "<tool_call>"),
-        (305u64, "</tool_call>"),
+    let added: Vec<(u64, str, bool)> = [
+        (280u64, "added_ok", false),
+        (300u64, "<|im_start|>", true),
+        (301u64, "<|im_end|>", true),
+        (302u64, "<think>", true),
+        (303u64, "</think>", true),
+        (304u64, "<tool_call>", true),
+        (305u64, "</tool_call>", true),
     ]
-    for sp in specials {
+    for sp in added {
         w.begin_object()
         w.field_u64("id", sp.0)
         w.field_str("content", sp.1)
-        w.field_bool("special", true)
+        w.field_bool("special", sp.2)
         w.end_object()
     }
     w.end_array()
@@ -63,7 +60,12 @@ priv fn make_test_tokenizer() -> tokenizer.Tokenizer fails { core.EngineError } 
         let single: Vec<u8> = [b.to_u8()]
         w.field_u64(test_byte_to_gpt2_str(single.view_of()), b)
     }
-    // Add multi-byte merged tokens including partial UTF-8 Chinese prefix [0xE4, 0xB8] for "中" (E4 B8 AD)
+    let stars72: Vec<u8> = []
+    for _ in 0u64..72u64 { stars72.push(42u8) }
+    let boundary80: Vec<u8> = []
+    for _ in 0u64..79u64 { boundary80.push(42u8) }
+    boundary80.push(34u8)
+    // Add multi-byte tokens (266..279 and 281..299 remain unassigned empty gaps).
     let extras: Vec<(u64, Vec<u8>)> = [
         (256u64, [34u8, 58u8, 32u8]),             // '": '
         (257u64, [34u8, 44u8, 32u8, 34u8]),       // '", "'
@@ -72,6 +74,9 @@ priv fn make_test_tokenizer() -> tokenizer.Tokenizer fails { core.EngineError } 
         (260u64, [0xE4u8, 0xB8u8, 0xADu8]),       // full UTF-8 '中'
         (261u64, [10u8, 60u8, 47u8, 112u8, 97u8, 114u8, 97u8, 109u8, 101u8, 116u8, 101u8, 114u8, 62u8]), // '\n</parameter>'
         (262u64, [125u8, 120u8]),                 // '}x' (trailing garbage after close brace)
+        (263u64, move stars72),                   // 72 '*' (>64B main_trie)
+        (264u64, move boundary80),                // 79 '*' + '"' (>64B json_str_boundary_trie)
+        (265u64, [0xEFu8, 0xBFu8, 0xBDu8]),       // literal U+FFFD with empty merges
     ]
     for ex in extras {
         w.field_u64(test_byte_to_gpt2_str(ex.1.view_of()), ex.0)
@@ -413,7 +418,8 @@ test "checkpoint and rollback restore exact state across thinking boundary and n
 
 test "Qwen4-sized mask accepts multilingual JSON and high EOS token IDs" {
     provide { std.sys.Host } {
-        let tok = match std.sys.Env.var("PERFUSE_QWEN4_TOKENIZER") {
+        let real_path = std.sys.Env.var("PERFUSE_QWEN4_TOKENIZER")
+        let tok = match real_path {
             .Some(path) => tokenizer.Tokenizer.from_file(path)?
             .None => make_test_tokenizer()?
         }
@@ -438,6 +444,56 @@ test "Qwen4-sized mask accepts multilingual JSON and high EOS token IDs" {
         let sample_json = "{\"city\": \"北京市朝阳区\", \"temperature_c\": 23.5, \"conditions\": [\"sunny\", \"mild wind\", \"clear sky\"], \"recommended\": true}"
         let tokens = tok.encode(sample_json)
         assert verify_sequence(mut m, tokens.view_of(), 248046u32, true)
+
+        if real_path.is_some() {
+            let quote = tok.encode("\"")
+            assert quote.len() == 1u64
+
+            // B4: 72-byte asterisk token (ID 5421 in Qwen4) must match in both fill_mask and advance.
+            let g_long = compile_json_schema(r#"{"const":"************************************************************************"}"#)?
+            let m_long = Matcher.new(vocab.share(), move g_long)
+            defer Matcher.close(move m_long)
+            assert verify_sequence(mut m_long, [quote[0], 5421u32, quote[0]], 248046u32, true)
+
+            // Literal U+FFFD token (ID 5513 in Qwen4) must match in both fill_mask and advance.
+            let g_fffd = compile_json_schema("{\"const\":\"\u{FFFD}\"}")?
+            let m_fffd = Matcher.new(vocab.share(), move g_fffd)
+            defer Matcher.close(move m_fffd)
+            assert verify_sequence(mut m_fffd, [quote[0], 5513u32, quote[0]], 248046u32, true)
+
+            // B18 + invalid UTF-8 bytes / padding IDs on real Qwen4 vocab.
+            let g_str = compile_json_schema(r#"{"type":"string"}"#)?
+            let m_str = Matcher.new(vocab.share(), move g_str)
+            defer Matcher.close(move m_str)
+            m_str.advance(quote[0])?
+            let mask = alloc_mask(m_str)
+            let words = mask.len()
+            m_str.fill_mask(mut mask.items.slice_mut(0u64, 1u64))
+            m_str.fill_mask(mut mask.items.slice_mut(0u64, words))
+            assert bit_allowed(mask.view_of(), 5421u32)
+            assert bit_allowed(mask.view_of(), 5513u32)
+            // Invalid UTF-8 bytes (0xC0=124, 0xFF=187) and model padding slot (248319) stay forbidden.
+            for bad_id in [124u32, 187u32, 248319u32] {
+                assert !bit_allowed(mask.view_of(), bad_id)
+                assert (try m_str.advance(bad_id)).is_err()
+            }
+
+            // Thinking mode on real Qwen4 keeps invalid UTF-8 bytes excluded in both fill_mask and advance.
+            if tok.qwen4_control_ids() is .Some(ctrl) {
+                let g_think = compile_json_schema(r#"{"type":"string"}"#, true, ctrl.think_close)?
+                let m_think = Matcher.new(vocab.share(), move g_think)
+                defer Matcher.close(move m_think)
+                let th_mask = alloc_mask(m_think)
+                m_think.fill_mask(mut th_mask.items.slice_mut(0u64, words))
+                assert bit_allowed(th_mask.view_of(), 5421u32)
+                assert bit_allowed(th_mask.view_of(), 5513u32)
+                assert bit_allowed(th_mask.view_of(), ctrl.think_close)
+                for bad_id in [124u32, 125u32, 177u32, 187u32, 248046u32, 248319u32] {
+                    assert !bit_allowed(th_mask.view_of(), bad_id)
+                    assert (try m_think.advance(bad_id)).is_err()
+                }
+            }
+        }
     }
 }
 
@@ -814,4 +870,125 @@ test "regression round 3: deep const oneOf, type:[null] & contradictory null bra
     for tid in bytes_to_single_byte_tokens("\n<function=pick>\n<parameter=choice>\nopt_599\n</parameter>\n</function>\n") { seq_bx.push(tid) }
     seq_bx.push(ctrl.tool_call_close)
     assert verify_sequence(mut m_bx, seq_bx.view_of(), eos, true)
+}
+
+priv fn assert_mask_advance_parity(mut m: Matcher, mask: [u32], vocab_size: u32) {
+    let cp = m.checkpoint()
+    for tid in 0u32..vocab_size {
+        let mask_ok = bit_allowed(mask, tid)
+        let adv_ok = try { m.advance(tid)?; true } catch { _ => false }
+        assert mask_ok == adv_ok
+        m.rollback(cp)
+    }
+}
+
+test "regression: long tokens (>64B) match across main and boundary tries" {
+    let tok = make_test_tokenizer()?
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(tok, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+
+    let g_const72 = compile_json_schema(r#"{"const":"************************************************************************"}"#)?
+    let m_const72 = Matcher.new(vocab.share(), move g_const72)
+    defer Matcher.close(move m_const72)
+    assert verify_sequence(mut m_const72, [34u32, 263u32, 34u32], eos, true)
+
+    let g_str_long = compile_json_schema(r#"{"type":"string"}"#)?
+    let m_str_long = Matcher.new(vocab.share(), move g_str_long)
+    defer Matcher.close(move m_str_long)
+    assert verify_sequence(mut m_str_long, [34u32, 264u32], eos, true)
+}
+
+test "regression: partial fill_mask calls do not pollute cache" {
+    let tok = make_test_tokenizer()?
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(tok, 320u32, [301u32]))
+    defer std.sync.Shared.release(move vocab)
+
+    let m_short = Matcher.new(vocab.share(), compile_json_object())
+    defer Matcher.close(move m_short)
+    let m_fresh = Matcher.new(vocab.share(), compile_json_object())
+    defer Matcher.close(move m_fresh)
+    let mask_short = alloc_mask(m_short)
+    let mask_fresh = alloc_mask(m_fresh)
+    let words = mask_short.len()
+
+    m_short.fill_mask(mut mask_short.items.slice_mut(0u64, 0u64))
+    m_short.fill_mask(mut mask_short.items.slice_mut(0u64, 1u64))
+    m_short.fill_mask(mut mask_short.items.slice_mut(0u64, words))
+    m_fresh.fill_mask(mut mask_fresh.items.slice_mut(0u64, words))
+    for wi in 0u64..words { assert mask_short[wi] == mask_fresh[wi] }
+    assert bit_allowed(mask_short.view_of(), 123u32)
+
+    let mask_prefix: Vec<u32> = [0xFFFFFFFFu32]
+    m_short.fill_mask(mut mask_prefix.items.slice_mut(0u64, 1u64))
+    assert mask_prefix[0] == mask_fresh[0]
+}
+
+test "regression: raw vocab bytes preserve literal U+FFFD, gaps, special flags, and mask/advance parity" {
+    let tok = make_test_tokenizer()?
+    let fffd_bytes: Vec<u8> = [0xEFu8, 0xBFu8, 0xBDu8]
+    assert tok.token_bytes(265u32) == fffd_bytes.view_of()
+    assert tok.token_bytes(270u32).is_empty()
+    assert tok.token_bytes(999u32).is_empty()
+    assert !tok.is_special_token(265u32)
+    assert !tok.is_special_token(280u32)
+    assert tok.is_special_token(301u32)
+    assert !tok.is_special_token(999u32)
+
+    let eos = 301u32
+    let vocab_size = 320u32
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(tok, vocab_size, [eos]))
+    defer std.sync.Shared.release(move vocab)
+    let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+
+    // Literal U+FFFD (265) with empty merges works across JSON const, JSON string, and XML param.
+    let m_fffd_const = Matcher.new(vocab.share(), compile_json_schema("{\"const\":\"\u{FFFD}\"}")?)
+    defer Matcher.close(move m_fffd_const)
+    assert verify_sequence(mut m_fffd_const, [34u32, 265u32, 34u32], eos, true)
+
+    let m_fffd_str = Matcher.new(vocab.share(), compile_json_schema(r#"{"type":"string"}"#)?)
+    defer Matcher.close(move m_fffd_str)
+    assert verify_sequence(mut m_fffd_str, [34u32, 265u32, 259u32, 0xADu32, 280u32, 34u32], eos, true)
+
+    let xml_tools: Vec<ToolDef> = [
+        ToolDef {
+            name: "echo",
+            parameters_json: r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}"#,
+        },
+    ]
+    let m_xml = Matcher.new(vocab.share(), compile_qwen4_tool_call(xml_tools.view_of(), .Some("echo"), ctrl, false)?)
+    defer Matcher.close(move m_xml)
+    let xml_seq: Vec<u32> = [ctrl.tool_call_open]
+    for tid in bytes_to_single_byte_tokens("\n<function=echo>\n<parameter=text>\n") { xml_seq.push(tid) }
+    xml_seq.push(265u32)
+    for tid in bytes_to_single_byte_tokens("\n</parameter>\n</function>\n") { xml_seq.push(tid) }
+    xml_seq.push(ctrl.tool_call_close)
+    assert verify_sequence(mut m_xml, xml_seq.view_of(), eos, true)
+
+    // Full 0..vocab_size mask/advance parity in JSON string and thinking modes.
+    let m_json = Matcher.new(vocab.share(), compile_json_schema(r#"{"type":"string"}"#)?)
+    defer Matcher.close(move m_json)
+    m_json.advance(34u32)?
+    let jp_mask = alloc_mask(m_json)
+    let words = jp_mask.len()
+    m_json.fill_mask(mut jp_mask.items.slice_mut(0u64, words))
+    for ok_id in [263u32, 264u32, 265u32, 259u32, 280u32] { assert bit_allowed(jp_mask.view_of(), ok_id) }
+    for bad_id in [0xC0u32, 0xFFu32, 270u32, 300u32, 315u32] { assert !bit_allowed(jp_mask.view_of(), bad_id) }
+    assert_mask_advance_parity(mut m_json, jp_mask.view_of(), vocab_size)
+
+    let m_think = Matcher.new(vocab.share(), compile_json_schema(r#"{"type":"string"}"#, true, ctrl.think_close)?)
+    defer Matcher.close(move m_think)
+    let th_mask = alloc_mask(m_think)
+    m_think.fill_mask(mut th_mask.items.slice_mut(0u64, words))
+    for ok_id in [265u32, 259u32, 280u32, ctrl.think_close] { assert bit_allowed(th_mask.view_of(), ok_id) }
+    for bad_id in [0xC0u32, 0xC1u32, 0xF5u32, 0xFFu32, 270u32, 300u32, eos, 315u32] { assert !bit_allowed(th_mask.view_of(), bad_id) }
+    assert_mask_advance_parity(mut m_think, th_mask.view_of(), vocab_size)
+
+    // Custom raw-byte grammar matching 0xC0 stays consistent between fill_mask and advance.
+    let gb = GrammarBuilder.new()
+    let (r_raw, r_start, r_acc) = gb.new_rule()
+    gb.add_byte(r_start, 0xC0u8, r_acc)
+    let m_raw = Matcher.new(vocab.share(), gb.finalize(r_raw))
+    defer Matcher.close(move m_raw)
+    assert verify_sequence(mut m_raw, [0xC0u32], eos, true)
 }

@@ -34,7 +34,6 @@ pub fn ByteSet.single(b: u8) -> ByteSet {
 
 pub fn ByteSet.range(lo: u8, hi: u8) -> ByteSet {
     let s = ByteSet.empty()
-    if lo > hi { return s }
     let i = lo.to_u64()
     let end = hi.to_u64()
     while i <= end {
