@@ -170,10 +170,6 @@ pub fn ChatProtocol.compile_structured_matcher(
     tok: tokenizer.Tokenizer,
     enable_thinking: bool,
 ) -> Option<grammar.Matcher> fails { Error } {
-    if spec is .None {
-        std.sync.Shared.release(move vocab)
-        return .None
-    }
     match p.kind {
         .Qwen3ChatML => {
             compile_json_structured_matcher(spec, move vocab, false, 0u32)?
