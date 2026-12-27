@@ -863,14 +863,6 @@ priv fn api_is_ascii_ws(b: u8) -> bool {
     b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
 }
 
-priv fn is_all_ascii_ws(s: str) -> bool {
-    let bs: [u8] = s
-    for b in bs {
-        if !api_is_ascii_ws(b) { return false }
-    }
-    true
-}
-
 priv fn lookup_param_schema(tools: [ToolSchema], fn_name: str, key: str) -> (SchemaKind, bool) {
     for t in tools {
         if t.name == fn_name {
@@ -995,11 +987,6 @@ priv fn write_typed_json_value(mut w: std.json.Writer, raw: str, schema: SchemaK
     }
 }
 
-priv fn write_typed_param_value(mut w: std.json.Writer, key: str, raw: str, schema: SchemaKind, nullable: bool) {
-    w.key(key)
-    write_typed_json_value(mut w, raw, schema, nullable)
-}
-
 priv fn format_typed_param_json(raw: str, schema: SchemaKind, nullable: bool) -> str {
     let w = std.json.Writer.new()
     write_typed_json_value(mut w, raw, schema, nullable)
@@ -1016,120 +1003,6 @@ priv fn json_escape_inner(s: str) -> str {
     if s.is_empty() { return "" }
     let quoted = json_encode_string(s)
     quoted[1u64..quoted.len() - 1u64].clone()
-}
-
-/// Parses the text inside `<tool_call>...</tool_call>` into `(function_name, arguments_json)`.
-/// Strictly requires the outer newlines from `encoding_qwen4.py` / `qwen4_detector.py`
-/// (`\r?\n<function=...>...\r?\n</function>\r?\n`) while preserving CRLF inside parameter values.
-pub fn parse_qwen4_tool_call_body(raw_body: str, tools: [ToolSchema]) -> Option<(str, str)> {
-    let name_start = if raw_body.starts_with("\n<function=") {
-        11u64
-    } else if raw_body.starts_with("\r\n<function=") {
-        12u64
-    } else {
-        return .None
-    }
-    let gt_opt: Option<u64> = try {
-        Option<u64>.Some(raw_body.find_from(">", name_start)?)
-    } catch {
-        NotFound => .None
-    }
-    let .Some(gt_pos) = gt_opt else { return .None }
-    let raw_name = raw_body[name_start..gt_pos]
-    if raw_name.contains("\n") || raw_name.contains("\r") {
-        return .None
-    }
-    let fn_name = raw_name.trim()
-    if fn_name.is_empty() {
-        return .None
-    }
-
-    let rbytes: [u8] = raw_body
-    let body_start = if gt_pos + 1u64 < rbytes.len() && rbytes[gt_pos + 1u64] == 10u8 {
-        gt_pos + 2u64
-    } else if gt_pos + 2u64 < rbytes.len() && rbytes[gt_pos + 1u64] == 13u8 && rbytes[gt_pos + 2u64] == 10u8 {
-        gt_pos + 3u64
-    } else {
-        return .None
-    }
-
-    let rest = raw_body[body_start..raw_body.len()]
-    let params_body = if rest.ends_with("</function>\r\n") {
-        rest[0u64..rest.len() - 13u64]
-    } else if rest.ends_with("</function>\n") {
-        rest[0u64..rest.len() - 12u64]
-    } else {
-        return .None
-    }
-
-    let param_keys: Vec<str> = []
-    let param_vals: Map<str, str> = Map.new()
-    let pos = 0u64
-    let plen = params_body.len()
-    let pbytes: [u8] = params_body
-    let p_open = "<parameter="
-    while pos < plen {
-        if pbytes[pos] == 10u8 {
-            pos = pos + 1u64
-            continue
-        }
-        if pbytes[pos] == 13u8 && pos + 1u64 < plen && pbytes[pos + 1u64] == 10u8 {
-            pos = pos + 2u64
-            continue
-        }
-        let rem = params_body[pos..plen]
-        if is_all_ascii_ws(rem) {
-            break
-        }
-        if !rem.starts_with(p_open) {
-            return .None
-        }
-        let key_start = pos + p_open.len()
-        let key_end_opt: Option<u64> = try {
-            Option<u64>.Some(params_body.find_from(">", key_start)?)
-        } catch {
-            NotFound => .None
-        }
-        let .Some(key_end) = key_end_opt else { return .None }
-        let key = params_body[key_start..key_end].clone()
-        if key.is_empty() || key.contains("\n") || key.contains("\r") {
-            return .None
-        }
-        let val_start = 0u64
-        let param_crlf = false
-        if key_end + 1u64 < plen && pbytes[key_end + 1u64] == 10u8 {
-            val_start = key_end + 2u64
-        } else if key_end + 2u64 < plen && pbytes[key_end + 1u64] == 13u8 && pbytes[key_end + 2u64] == 10u8 {
-            val_start = key_end + 3u64
-            param_crlf = true
-        } else {
-            return .None
-        }
-        let .Some((rel_end, close_len)) = find_param_close(params_body[val_start..plen], param_crlf) else {
-            return .None
-        }
-        let val_end = val_start + rel_end
-        let val_raw = params_body[val_start..val_end].clone()
-        if !param_vals.contains(key) {
-            param_keys.push(key.clone())
-        }
-        param_vals.insert(key, val_raw)
-        pos = val_end + close_len
-        if pos < plen && pbytes[pos] == 13u8 && pos + 1u64 < plen && pbytes[pos + 1u64] == 10u8 {
-            pos = pos + 2u64
-        } else if pos < plen && pbytes[pos] == 10u8 {
-            pos = pos + 1u64
-        }
-    }
-    let w = std.json.Writer.new()
-    w.begin_object()
-    for key in param_keys {
-        let val_raw = param_vals.lookup(key) ?? ""
-        let (schema, nullable) = lookup_param_schema(tools, fn_name, key)
-        write_typed_param_value(mut w, key, val_raw, schema, nullable)
-    }
-    w.end_object()
-    .Some((fn_name, w.finish()))
 }
 
 // ---- Token-ID incremental streaming state machine -------------------------

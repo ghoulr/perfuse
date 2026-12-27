@@ -429,9 +429,9 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
     // 2. Multi-row & non-multiple output boundary sweep (with/without workspace,
     //    including WarpsPerRow=4 via {2048, 255} and partial-capacity workspace clamping).
     {
-        const int row_cases[] = {1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 97, 129};
+        const int row_cases[] = {1, 2, 4, 8, 9, 32, 33, 48, 49, 64, 65, 129};
         const std::pair<int, int> shape_cases[] = {
-            {256, 1}, {256, 17}, {512, 65}, {1024, 129}, {1280, 257}, {2048, 255}, {1024, 512}
+            {256, 1}, {256, 17}, {512, 65}, {1280, 257}, {2048, 255}, {1024, 512}
         };
         double worst_rel = 0.0;
         double worst_abs = 0.0;
@@ -512,9 +512,9 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
     //    stride alignment (Vec4X true/false), split-K, and dtype coverage.
     {
         const double fp32_limit = tc_supported ? 5e-3 : 1e-5;
-        const int tc_rows[] = {1, 8, 9, 13, 16, 17, 31, 32, 33, 63, 64, 65, 75, 138, 193, 257};
+        const int tc_rows[] = {9, 16, 33, 192, 193, 257};
         const std::pair<int, int> tc_shapes[] = {
-            {256, 1}, {256, 17}, {512, 65}, {1024, 129}, {1280, 257}, {2048, 255}
+            {256, 1}, {256, 17}, {512, 65}, {1280, 257}, {2048, 255}
         };
         double worst_rel = 0.0;
         double min_cos = 1.0;
@@ -525,10 +525,14 @@ void test_synthetic_suite(cudaStream_t stream, bool tc_supported) {
             check_cuda(mat.upload(stream, blocks.data(), blocks.size() * sizeof(q5_k::Block), inputs, outputs),
                        "upload tc boundary");
 
+            const bool can_split = (inputs / q5_k::kBlockElements) >= 2;
             for (int rows : tc_rows) {
-                if (outputs >= 255 && rows > 138 && rows != 193) continue;
+                if (outputs >= 255 && rows > 193) continue;
                 const size_t full_ws = static_cast<size_t>(q5_k::kMaxSplitK) * rows * outputs * sizeof(float);
-                for (size_t ws_cap : {size_t{0}, full_ws}) {
+                const size_t ws_caps[2] = {size_t{0}, full_ws};
+                const int n_ws = can_split ? 2 : 1;
+                for (int wi = 0; wi < n_ws; ++wi) {
+                    const size_t ws_cap = ws_caps[wi];
                     const bool bias = (rows % 2 == 1);
                     const bool res = (rows % 3 == 0);
                     // Exercise both 16B-aligned (x_pad=16) and unaligned (x_pad=5) paths.

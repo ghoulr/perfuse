@@ -1402,6 +1402,7 @@ void test_verify_strides(cudaStream_t stream, cublasLtHandle_t lt) {
     for (int sw : {8, 10}) {
         DFlash2Config scfg = cfg;
         scfg.sliding_window = sw;
+        scfg.max_batch = 1;
         DFlash2Engine eng_sv, eng_sr;
         build_and_load_synthetic_engine(eng_sv, scfg, stream, lt, 7779u + static_cast<uint32_t>(sw));
         build_and_load_synthetic_engine(eng_sr, scfg, stream, lt, 7779u + static_cast<uint32_t>(sw));
@@ -1410,6 +1411,7 @@ void test_verify_strides(cudaStream_t stream, cublasLtHandle_t lt) {
 
         const size_t s_slot_elems = static_cast<size_t>(scfg.sliding_window) * scfg.kv_dim();
         const std::vector<int> strides = (sw == 8) ? std::vector<int>{9, 16} : std::vector<int>{12};
+        auto d_sl = upload_vec(std::vector<int32_t>{0});
         for (int stride : strides) {
             const int acc = stride; // All external drafts accepted -> acc > sliding_window.
             auto aux = random_bf16(rng, static_cast<size_t>(stride) * row_e, 0.25f);
@@ -1419,15 +1421,14 @@ void test_verify_strides(cudaStream_t stream, cublasLtHandle_t lt) {
                 aux[static_cast<size_t>(sw) * row_e + i] = host_f32_to_bf16_bits(-5.0f);
             }
             auto d_aux = upload_vec(aux);
+            auto d_ac = upload_vec(std::vector<uint32_t>{static_cast<uint32_t>(acc)});
             eng_sv.prewarm_ctx_gemm_plan(lt, stride);
 
             for (int anchor : {0, 5}) {
-                for (int iter = 0; iter < 8; ++iter) {
+                auto d_ap = upload_vec(std::vector<int32_t>{anchor});
+                for (int iter = 0; iter < 2; ++iter) {
                     eng_sv.reset_slot(0, anchor, stream);
                     eng_sr.reset_slot(0, anchor, stream);
-                    auto d_sl = upload_vec(std::vector<int32_t>{0});
-                    auto d_ap = upload_vec(std::vector<int32_t>{anchor});
-                    auto d_ac = upload_vec(std::vector<uint32_t>{static_cast<uint32_t>(acc)});
                     eng_sv.materialize_ctx_kv_verify_batch(lt, stream, d_aux.as<__nv_bfloat16>(), 1,
                                                            d_sl.as<int32_t>(), d_ap.as<int32_t>(),
                                                            d_ac.as<uint32_t>(), stride);

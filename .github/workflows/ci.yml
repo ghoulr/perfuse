@@ -21,17 +21,32 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Cache Blood toolchain and package store
+        id: blood-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+            .blood
+          key: blood-0.0.22-${{ runner.os }}-${{ hashFiles('package.lock', 'workspace.blood') }}-${{ hashFiles('pkg/**/*.blood', 'app/**/*.blood') }}
+          restore-keys: |
+            blood-0.0.22-${{ runner.os }}-${{ hashFiles('package.lock', 'workspace.blood') }}-
+            blood-0.0.22-${{ runner.os }}-
+
       - name: Install Blood
         env:
           VERSION: 0.0.22
           SHA256: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
         working-directory: ${{ runner.temp }}
         run: |
-          curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-linux-x86_64.tar.gz" -o blood.tar.gz
-          echo "$SHA256  blood.tar.gz" | sha256sum -c -
-          mkdir toolchain
-          tar -xzf blood.tar.gz -C toolchain
-          echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
+          if [ ! -x "$HOME/.blood/bin/blood" ] || ! "$HOME/.blood/bin/blood" --version 2>/dev/null | grep -q "$VERSION"; then
+            curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-linux-x86_64.tar.gz" -o blood.tar.gz
+            echo "$SHA256  blood.tar.gz" | sha256sum -c -
+            mkdir -p "$HOME/.blood/bin"
+            tar -xzf blood.tar.gz -C "$HOME/.blood/bin"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Check workspace
         run: |
