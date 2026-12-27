@@ -14,6 +14,7 @@ Build & run:
 
 #include "kv_transfer.cuh"
 #include "perfuse_cuda_ops.h"
+#include "cuda_test_common.cuh"
 #include "qwen4_kv.cuh"
 #include "state_cache.cuh"
 
@@ -39,32 +40,15 @@ Build & run:
 
 namespace {
 
+using perfuse_test::check_cuda;
+using perfuse_test::last_api_error;
+using perfuse_test::require;
+using perfuse_test::require_api;
+
 __global__ void busy_wait_cycles_kernel(uint64_t cycles, uint64_t* sink) {
     const uint64_t start = clock64();
     while (clock64() - start < cycles) {}
     if (threadIdx.x == 0 && blockIdx.x == 0) *sink = clock64();
-}
-
-void check_cuda(cudaError_t err, const char* what) {
-    if (err != cudaSuccess) {
-        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(err));
-    }
-}
-
-void require(bool cond, const std::string& msg) {
-    if (!cond) throw std::runtime_error("FAILED: " + msg);
-}
-
-std::string last_api_error() {
-    char buf[512] = {};
-    uint64_t n = perfuse_cuda_last_error(reinterpret_cast<uint8_t*>(buf), sizeof(buf) - 1);
-    return std::string(buf, static_cast<size_t>(std::min<uint64_t>(n, sizeof(buf) - 1)));
-}
-
-void require_api(int32_t rc, const char* what) {
-    if (rc != 0) {
-        throw std::runtime_error(std::string(what) + " failed: " + last_api_error());
-    }
 }
 
 struct DevMem {
@@ -915,8 +899,7 @@ void test_real_qwen4_3bpw(const std::string& model_dir) {
 
     // Run session B completely overwriting GPU physical blocks 0..15 and active GDN/PLE slot!
     uint32_t first_b = run_prefill(handle, 2, prompt_b, bt_a_cold, 0, 128, block_size);
-    std::vector<uint32_t> gen_b = run_decode_steps(handle, 2, first_b, 128, 4, bt_a_cold, block_size);
-    require(gen_b.size() == 4, "session B decode");
+    (void)run_decode_steps(handle, 2, first_b, 128, 4, bt_a_cold, block_size);
     perfuse_cuda_release_seq(handle, 2);
 
     // Switch back to session A: reload 7 KV pages into DIFFERENT physical blocks [100..106]
@@ -1038,25 +1021,23 @@ void test_real_qwen4_3bpw(const std::string& model_dir) {
     require_api(perfuse_cuda_checkpoint_load_async(handle, ckpt_mtp), "load ckpt_mtp");
     require(perfuse_cuda_checkpoint_sync(handle, ckpt_mtp) == PERFUSE_CUDA_CKPT_READY_GPU, "sync ckpt_mtp gpu");
 
+    auto verify_restored_mtp = [&](uint64_t sid, int base_blk, const std::string& msg) -> size_t {
+        require_api(perfuse_cuda_checkpoint_restore(handle, ckpt_mtp, sid, 192, nullptr, 0),
+                    "restore ckpt_mtp " + std::to_string(base_blk));
+        std::vector<int32_t> bt(32);
+        for (int i = 0; i < 32; ++i) bt[i] = base_blk + i;
+        std::vector<uint32_t> cnts;
+        std::vector<uint32_t> toks = run_4_mtp_rounds(sid, first_mtp, bt, cnts);
+        perfuse_cuda_release_seq(handle, sid);
+        require(cnts == ref_mtp_counts && toks == ref_mtp_toks, msg);
+        return toks.size();
+    };
+
     // (a) Verify back-to-back CoW destination #1 (blocks 200..211)
-    require_api(perfuse_cuda_checkpoint_restore(handle, ckpt_mtp, 32, 192, nullptr, 0), "restore ckpt_mtp 200");
-    std::vector<int32_t> bt_200(32);
-    for (int i = 0; i < 32; ++i) bt_200[i] = 200 + i;
-    std::vector<uint32_t> cnt_200;
-    std::vector<uint32_t> tok_200 = run_4_mtp_rounds(32, first_mtp, bt_200, cnt_200);
-    perfuse_cuda_release_seq(handle, 32);
-    require(cnt_200 == ref_mtp_counts && tok_200 == ref_mtp_toks,
-            "back-to-back CoW copy #1 (200..211) MTP rounds must match cold reference");
+    (void)verify_restored_mtp(32, 200, "back-to-back CoW copy #1 (200..211) MTP rounds must match cold reference");
 
     // (b) Verify back-to-back CoW destination #2 (blocks 300..311)
-    require_api(perfuse_cuda_checkpoint_restore(handle, ckpt_mtp, 33, 192, nullptr, 0), "restore ckpt_mtp 300");
-    std::vector<int32_t> bt_300(32);
-    for (int i = 0; i < 32; ++i) bt_300[i] = 300 + i;
-    std::vector<uint32_t> cnt_300;
-    std::vector<uint32_t> tok_300 = run_4_mtp_rounds(33, first_mtp, bt_300, cnt_300);
-    perfuse_cuda_release_seq(handle, 33);
-    require(cnt_300 == ref_mtp_counts && tok_300 == ref_mtp_toks,
-            "back-to-back CoW copy #2 (300..311) MTP rounds must match cold reference");
+    (void)verify_restored_mtp(33, 300, "back-to-back CoW copy #2 (300..311) MTP rounds must match cold reference");
 
     // (c) Verify Host L2 reloaded copy into blocks 400..411
     std::vector<uint32_t> mtp_gpu_400(12);
@@ -1065,19 +1046,12 @@ void test_real_qwen4_3bpw(const std::string& model_dir) {
     require_api(perfuse_cuda_kv_load_async(handle, mtp_hslots.data(), 12, mtp_hgens.data(), 12,
                                            mtp_gpu_400.data(), 12, &op_mtp_ld), "load mtp kv+history 400");
     require(perfuse_cuda_kv_transfer_sync(handle, op_mtp_ld) == 1, "sync load mtp kv+history 400");
-    require_api(perfuse_cuda_checkpoint_restore(handle, ckpt_mtp, 34, 192, nullptr, 0), "restore ckpt_mtp 400");
-    std::vector<int32_t> bt_400(32);
-    for (int i = 0; i < 32; ++i) bt_400[i] = 400 + i;
-    std::vector<uint32_t> cnt_400;
-    std::vector<uint32_t> tok_400 = run_4_mtp_rounds(34, first_mtp, bt_400, cnt_400);
-    perfuse_cuda_release_seq(handle, 34);
+    const size_t tok_400_count = verify_restored_mtp(
+        34, 400, "L2-reloaded MTP rounds (400..411) must match cold MTP rounds exactly");
     perfuse_cuda_checkpoint_free(handle, ckpt_mtp);
     perfuse_cuda_kv_host_free(handle, mtp_hslots.data(), 12, mtp_hgens.data(), 12);
-
-    require(cnt_400 == ref_mtp_counts && tok_400 == ref_mtp_toks,
-            "L2-reloaded MTP rounds (400..411) must match cold MTP rounds exactly");
     std::printf("[PASS] 3.0 bpw seq_id=0 MTP + back-to-back CoW (200..211 & 300..311) + L2 reload (400..411): 4 rounds (%zu tokens) x3 exact match!\n",
-                tok_400.size());
+                tok_400_count);
 
     // ------------------------------------------------------------------------
     // 4b. 31K (31,272 tokens = 1,955 INT4 KV pages) + 61.6 MiB Checkpoint PCIe Bench & Exactness

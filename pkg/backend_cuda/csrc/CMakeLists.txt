@@ -99,12 +99,14 @@ add_custom_command(
 
 add_custom_target(perfuse_cuda_ops ALL DEPENDS "${OUT_SO}")
 
+set(CUDA_TEST_COMMON "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/cuda_test_common.cuh")
+
 set(Q5_TEST "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test_cuda_q5_k.cu")
 add_custom_command(
     OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_q5_k"
     COMMAND "${CLANGXX_BIN}" ${CUDA_FLAGS} -Wall -Wextra -x cuda "${Q5_TEST}"
         -x none ${CUDA_RUNTIME} -o "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_q5_k"
-    DEPENDS "${Q5_TEST}" "${CMAKE_CURRENT_SOURCE_DIR}/q5_k.cuh"
+    DEPENDS "${Q5_TEST}" "${CUDA_TEST_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/q5_k.cuh"
     VERBATIM
 )
 add_custom_target(check_q5_k DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_q5_k")
@@ -115,7 +117,7 @@ add_custom_command(
     COMMAND "${CLANGXX_BIN}" ${CUDA_FLAGS} -Wall -Wextra -x cuda "${QWEN4_KV_TEST}"
         -x none ${CUDA_RUNTIME} "${OUT_SO}" "-Wl,-rpath,${CMAKE_CURRENT_BINARY_DIR}"
         -o "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_qwen4_kv"
-    DEPENDS "${QWEN4_KV_TEST}" "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_kv.cuh"
+    DEPENDS "${QWEN4_KV_TEST}" "${CUDA_TEST_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_kv.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/tiered_slot_cache.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_attn.cuh" "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_ngram.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/speculative_graph.cuh" "${OUT_SO}"
@@ -129,7 +131,7 @@ add_custom_command(
     COMMAND "${CLANGXX_BIN}" ${CUDA_FLAGS} -Wall -Wextra -x cuda "${SPECULATIVE_TEST}"
         -x none ${CUDA_RUNTIME} "${OUT_SO}" "-Wl,-rpath,${CMAKE_CURRENT_BINARY_DIR}"
         -o "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_speculative"
-    DEPENDS "${SPECULATIVE_TEST}" "${CMAKE_CURRENT_SOURCE_DIR}/sampling.cuh"
+    DEPENDS "${SPECULATIVE_TEST}" "${CUDA_TEST_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/sampling.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_ngram.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/speculative_proposer.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.h" "${OUT_SO}"
@@ -143,7 +145,7 @@ add_custom_command(
     COMMAND "${CLANGXX_BIN}" ${CUDA_FLAGS} -Wall -Wextra -x cuda "${LOGIT_MASK_TEST}"
         -x none ${CUDA_RUNTIME} "${OUT_SO}" "-Wl,-rpath,${CMAKE_CURRENT_BINARY_DIR}"
         -o "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_logit_mask"
-    DEPENDS "${LOGIT_MASK_TEST}" "${CMAKE_CURRENT_SOURCE_DIR}/logit_mask.cuh"
+    DEPENDS "${LOGIT_MASK_TEST}" "${CUDA_TEST_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/logit_mask.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/sampling.cuh" "${OUT_SO}"
     VERBATIM
 )
@@ -155,7 +157,7 @@ add_custom_command(
     COMMAND "${CLANGXX_BIN}" ${CUDA_FLAGS} -Wall -Wextra -x cuda "${STATE_CACHE_TEST}"
         -x none ${CUDA_RUNTIME} "${OUT_SO}" "-Wl,-rpath,${CMAKE_CURRENT_BINARY_DIR}"
         -o "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_state_cache"
-    DEPENDS "${STATE_CACHE_TEST}" "${CMAKE_CURRENT_SOURCE_DIR}/kv_transfer.cuh"
+    DEPENDS "${STATE_CACHE_TEST}" "${CUDA_TEST_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/kv_transfer.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/state_cache.cuh" "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_kv.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/tiered_slot_cache.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.h" "${OUT_SO}"
@@ -169,7 +171,7 @@ add_custom_command(
     COMMAND "${CLANGXX_BIN}" ${CUDA_FLAGS} -Wall -Wextra -x cuda "${CONCURRENT_TEST}"
         -x none ${CUDA_RUNTIME} "${OUT_SO}" "-Wl,-rpath,${CMAKE_CURRENT_BINARY_DIR}"
         -o "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_concurrent"
-    DEPENDS "${CONCURRENT_TEST}" "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.h" "${OUT_SO}"
+    DEPENDS "${CONCURRENT_TEST}" "${CUDA_TEST_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.h" "${OUT_SO}"
     VERBATIM
 )
 add_custom_target(check_concurrent DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/test_cuda_concurrent")
