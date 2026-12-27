@@ -716,6 +716,9 @@ __global__ void qsa_score_pools_d128_h4_kernel(
         const size_t pool_slot = static_cast<size_t>(phys_blk) * pools_per_blk + pool_off;
         const uint2 kraw = reinterpret_cast<const uint2*>(
             pooled_k_data + pool_slot * 128)[slane];
+        // Hoist per-pool scale load ahead of FP8 unpack, 32 FMAs, and warp shuffles
+        // so its latency is fully hidden behind compute.
+        const float k_scale = (slane == 0) ? __half2float(pooled_k_scales[pool_slot]) : 0.0f;
 
         uint32_t h0, h1_u, h2_u, h3_u;
         unpack_fp8x4_to_f16x2(kraw.x, h0, h1_u);
@@ -749,7 +752,6 @@ __global__ void qsa_score_pools_d128_h4_kernel(
         const float h2 = __shfl_xor_sync(half_mask, h, 4);
         const float h3 = __shfl_xor_sync(half_mask, h, 12);
         if (slane == 0) {
-            const float k_scale = __half2float(pooled_k_scales[pool_slot]);
             float total = h + h1 + h2 + h3;
             float sc = total * (k_scale * scale);
             if constexpr (WithCacheBonus) {
@@ -918,7 +920,7 @@ struct QsaIndexedSelector {
         for (int t0 = 0; t0 < T; t0 += qsa_chunk) {
             const int ct = std::min(qsa_chunk, T - t0);
             if (idx_dk == 128 && idx_h == 4) {
-                if (use_mma && ct >= 16) {
+                if (use_mma && ct >= 4) {
                     const int m_blocks = (ct + 15) / 16;
                     const int target_ctas = (max_pools > 16384) ? 512 : 256;
                     const int splits = std::max(

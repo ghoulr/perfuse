@@ -5031,29 +5031,18 @@ struct Engine {
                 qsa_max_pools = static_cast<int>(std::max<size_t>(1, qsa_effective_cap / cr));
                 const int qsa_chunk = qsa_chunk_tokens();
                 qsa_score_t_offset = (T > 0) ? (((T - 1) / qsa_chunk) * qsa_chunk) : 0;
-                const bool use_qsa_mma = pass == AttentionPass::Target && attn_tc_prefill_ok &&
-                    max_q_len >= 128;
-                if (is_tiered && tiered->cache_bonus != nullptr && tiered->target_promotes > 0u) {
-                    sparse_index::QsaIndexedSelector::select_with_bonus(
-                        st.stream, fa.qsa_q, layer_qsa_pooled_k,
-                        meta.starts, meta.contexts, meta.tables,
-                        fa.qsa_score, fa.qsa_sel_blocks, fa.qsa_sel_counts,
-                        T, num_seqs, max_blocks_stride,
-                        qsa_max_pools, static_cast<int>(st.block_size), cr,
-                        idx_h, idx_dk, qsa_block_topk,
-                        qsa_chunk, use_qsa_mma,
-                        tiered->virt_to_gpu, tiered->cache_bonus,
-                        tiered->sub_per_block, tiered->slot_tokens);
-                } else {
-                    sparse_index::QsaIndexedSelector::select(
-                        st.stream, fa.qsa_q, layer_qsa_pooled_k,
-                        meta.starts, meta.contexts, meta.tables,
-                        fa.qsa_score, fa.qsa_sel_blocks, fa.qsa_sel_counts,
-                        T, num_seqs, max_blocks_stride,
-                        qsa_max_pools, static_cast<int>(st.block_size), cr,
-                        idx_h, idx_dk, qsa_block_topk,
-                        qsa_chunk, use_qsa_mma);
-                }
+                const bool use_qsa_mma = attn_tc_prefill_ok && max_q_len >= 4 && T >= 8;
+                // Formal attention always selects exact un-biased Top-K pools (WithCacheBonus=false).
+                // Adaptive cache_bonus throttling applies solely to cold-slot promotion in launch_promote_kv
+                // (and async prefetch in Phase 4), keeping attention 100% lossless via Mapped Host fallback.
+                sparse_index::QsaIndexedSelector::select(
+                    st.stream, fa.qsa_q, layer_qsa_pooled_k,
+                    meta.starts, meta.contexts, meta.tables,
+                    fa.qsa_score, fa.qsa_sel_blocks, fa.qsa_sel_counts,
+                    T, num_seqs, max_blocks_stride,
+                    qsa_max_pools, static_cast<int>(st.block_size), cr,
+                    idx_h, idx_dk, qsa_block_topk,
+                    qsa_chunk, use_qsa_mma);
             }
         }
 
