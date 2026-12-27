@@ -353,8 +353,6 @@ struct RoundsEngine {
     };
     std::unordered_map<BatchGraphKey, BatchGraphEntry, BatchGraphKeyHash> batch_graphs;
     bool disable_batch_graph = false;
-    uint64_t batch_graph_captures = 0;
-    uint64_t batch_graph_replays = 0;
 
     DraftHeadState draft_head;
     uint64_t captured_q4_gen = UINT64_MAX;
@@ -1234,33 +1232,6 @@ struct RoundsEngine {
         return active_slot_id;
     }
 
-    // Legacy single-sequence greedy entry point (delegates directly to the B == 1 fast path).
-    template <typename State>
-    uint32_t submit_round(
-        State& st,
-        qwen4::Engine& q4,
-        Engine& mtp,
-        bool any_step_pending,
-        uint64_t seq_id,
-        uint32_t anchor,
-        uint32_t position,
-        const int32_t* blocks,
-        size_t blocks_len,
-        uint32_t drafts,
-        bool& mutated_gpu,
-        int& mutated_seq_slot
-    ) {
-        if (q4.seq_has_vision(seq_id)) {
-            throw std::runtime_error(
-                "legacy submit_mtp_round is not supported with image inputs; "
-                "use submit_speculative_round with explicit kv_position and rope_position");
-        }
-        PerfuseCudaSamplingParams greedy{0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 1.0f};
-        return submit_single_fast_round(
-            st, q4, mtp, any_step_pending, seq_id, anchor, position, position,
-            blocks, blocks_len, drafts, greedy, mutated_gpu, mutated_seq_slot);
-    }
-
     // General B >= 1 Speculative Round Entry Point:
     // - Automatically routes eligible B == 1 AUTO rounds to the pure CUDA Graph fast path.
     // - Handles B >= 2 continuous batches, mixed T==0 / T>0 lossless rejection sampling,
@@ -1459,31 +1430,10 @@ struct RoundsEngine {
         const bool can_use_batch_graph = !disable_batch_graph &&
             B >= 2 && B <= BATCH_GRAPH_MAX_B &&
             uniform_drafts && block_order.empty() && mtp_identity_order &&
-            infos[0].drafts >= 1 && infos[0].drafts <= MAX_ROUND_DRAFTS &&
             max_blocks_per_seq <= static_cast<uint32_t>(st.graph_max_blocks);
         const uint32_t bt_stride = can_use_batch_graph
             ? static_cast<uint32_t>(st.graph_max_blocks)
             : max_blocks_per_seq;
-
-        // Assign deterministic Philox RNG bases for stochastic sequences.
-        for (size_t s = 0; s < B; ++s) {
-            auto& info = infos[s];
-            if (info.stochastic) {
-                info.rng_seed = info.raw_sampling.seed
-                    ? static_cast<uint64_t>(info.raw_sampling.seed)
-                    : st.random_seed;
-                if (info.raw_sampling.seed != 0) {
-                    info.rng_step_base = st.sample_steps[info.seq_id];
-                    info.draft_rng_step_base = draft_rng_steps[info.seq_id];
-                    draft_rng_steps[info.seq_id] = info.draft_rng_step_base + info.drafts;
-                } else {
-                    info.rng_step_base = st.unseeded_step;
-                    st.unseeded_step += (info.drafts + 1);
-                    info.draft_rng_step_base = unseeded_draft_step;
-                    unseeded_draft_step += info.drafts;
-                }
-            }
-        }
 
         const int HC_H = static_cast<int>(q4.cfg.hc_count * q4.model_cfg.hidden_size);
         const int NV = static_cast<int>(q4.cfg.linear_num_value_heads);
@@ -1589,6 +1539,27 @@ struct RoundsEngine {
             // Batch workspace growth only invalidates batch graphs; B == 1 graphs and GDN ptrs stay live.
             batch_graphs.clear();
             captured_batch_ws_gen = ws.buf_gen;
+        }
+
+        // Assign deterministic Philox RNG bases after all buffer allocations succeed so OOM
+        // cannot mutate RNG step maps before GPU submission begins.
+        for (size_t s = 0; s < B; ++s) {
+            auto& info = infos[s];
+            if (info.stochastic) {
+                info.rng_seed = info.raw_sampling.seed
+                    ? static_cast<uint64_t>(info.raw_sampling.seed)
+                    : st.random_seed;
+                if (info.raw_sampling.seed != 0) {
+                    info.rng_step_base = st.sample_steps[info.seq_id];
+                    info.draft_rng_step_base = draft_rng_steps[info.seq_id];
+                    draft_rng_steps[info.seq_id] = info.draft_rng_step_base + info.drafts;
+                } else {
+                    info.rng_step_base = st.unseeded_step;
+                    st.unseeded_step += (info.drafts + 1);
+                    info.draft_rng_step_base = unseeded_draft_step;
+                    unseeded_draft_step += info.drafts;
+                }
+            }
         }
 
         const bool has_draft_params = any_mtp_stochastic && total_mtp_slots > 0;
@@ -1925,10 +1896,8 @@ struct RoundsEngine {
             if (!bg_entry->draft.exec) {
                 warm_cublas_plans_batch(st, q4, static_cast<int>(B), static_cast<int>(infos[0].drafts));
                 bg_entry->draft = GraphEntry::capture(st.stream, launch_draft_stage);
-                ++batch_graph_captures;
                 __atomic_fetch_add(&batch_graph_captures_total(), 1ULL, __ATOMIC_RELAXED);
             } else {
-                ++batch_graph_replays;
                 __atomic_fetch_add(&batch_graph_replays_total(), 1ULL, __ATOMIC_RELAXED);
             }
             check_cuda(cudaGraphLaunch(bg_entry->draft.exec, st.stream), "launch batch draft graph");
@@ -1975,10 +1944,8 @@ struct RoundsEngine {
                 warm_cublas_plans_batch(st, q4, static_cast<int>(B), static_cast<int>(infos[0].drafts));
                 bg_entry->verify = GraphEntry::capture(st.stream, [&] { launch_verify_stage(true); });
                 bg_entry->saved_gdn_qkv_raw = vc.saved_gdn_qkv_raw;
-                ++batch_graph_captures;
                 __atomic_fetch_add(&batch_graph_captures_total(), 1ULL, __ATOMIC_RELAXED);
             } else {
-                ++batch_graph_replays;
                 __atomic_fetch_add(&batch_graph_replays_total(), 1ULL, __ATOMIC_RELAXED);
             }
             check_cuda(cudaGraphLaunch(bg_entry->verify.exec, st.stream), "launch batch verify graph");
@@ -2105,37 +2072,44 @@ struct RoundsEngine {
         const uint32_t* h_pers = wide_suffix ? batch_ws.h_next_periods.as<uint32_t>() : nullptr;
 
         for (size_t s = 0; s < B; ++s) {
-            const auto& m = metas[s];
             const uint32_t A = h_cnts[s];
-            if (A == 0 || A > m.drafts + 1) {
+            if (A == 0 || A > metas[s].drafts + 1) {
                 invalidate_all();
                 throw std::runtime_error("speculative round returned invalid accept count");
             }
+        }
+
+        for (size_t s = 0; s < B; ++s) {
+            const auto& m = metas[s];
+            const uint32_t A = h_cnts[s];
             const uint32_t* seq_toks = h_toks + m.query_start;
             uint32_t period = h_pers ? h_pers[s] : 0;
 
-            if (q4.find_seq_slot(m.seq_id) == m.seq_slot) {
-                const bool matches_progress = static_cast<size_t>(m.seq_slot) < progress.size() &&
-                                              progress[m.seq_slot].length == m.kv_position;
-                if (matches_progress) {
-                    if (q4.has_ple) {
-                        auto& hist = q4.ple_hist_pool[m.seq_slot];
-                        const size_t ctx = hist.size();
-                        if (ctx > 0) {
-                            for (uint32_t step = 0; step < A; ++step) {
-                                const int64_t tok = (step == 0) ? static_cast<int64_t>(m.anchor)
-                                                                : static_cast<int64_t>(seq_toks[step - 1]);
-                                for (size_t i = 0; i + 1 < ctx; ++i) hist[i] = hist[i + 1];
-                                hist[ctx - 1] = tok;
-                            }
+            if (q4.find_seq_slot(m.seq_id) == m.seq_slot &&
+                static_cast<size_t>(m.seq_slot) < progress.size() &&
+                progress[m.seq_slot].length == m.kv_position) {
+                if (q4.has_ple) {
+                    auto& hist = q4.ple_hist_pool[m.seq_slot];
+                    const size_t ctx = hist.size();
+                    if (ctx > 0) {
+                        for (uint32_t step = 0; step < A; ++step) {
+                            const int64_t tok = (step == 0) ? static_cast<int64_t>(m.anchor)
+                                                            : static_cast<int64_t>(seq_toks[step - 1]);
+                            for (size_t i = 0; i + 1 < ctx; ++i) hist[i] = hist[i + 1];
+                            hist[ctx - 1] = tok;
                         }
                     }
-                    const uint32_t next_len = m.kv_position + A;
-                    progress[m.seq_slot] = {next_len, seq_toks[A - 1], period};
-                    q4.set_committed_len(m.seq_id, next_len);
                 }
-                if (m.seeded_stochastic) {
-                    st.sample_steps[m.seq_id] = m.rng_step_base + A;
+                const uint32_t next_len = m.kv_position + A;
+                progress[m.seq_slot] = {next_len, seq_toks[A - 1], period};
+                q4.set_committed_len(m.seq_id, next_len);
+            }
+            // Advance seeded target RNG step even if the sequence was preempted while pending
+            // (preempt_seq preserves the sample_steps entry; release_seq erases it).
+            if (m.seeded_stochastic) {
+                auto step_it = st.sample_steps.find(m.seq_id);
+                if (step_it != st.sample_steps.end() && step_it->second < m.rng_step_base + A) {
+                    step_it->second = m.rng_step_base + A;
                 }
             }
         }
@@ -2215,29 +2189,32 @@ struct RoundsEngine {
         uint32_t period = 0;
 
         // Commit host n-gram history in-place (no heap allocation) and update committed length.
-        if (q4.find_seq_slot(seq_id) == seq_slot) {
-            const bool matches_progress = static_cast<size_t>(seq_slot) < progress.size() &&
-                                          progress[seq_slot].length == start_pos;
-            if (matches_progress) {
-                if (q4.has_ple) {
-                    auto& hist = q4.ple_hist_pool[seq_slot];
-                    const size_t ctx = hist.size();
-                    if (ctx > 0) {
-                        for (uint32_t step = 0; step < A; ++step) {
-                            const int64_t tok = (step == 0) ? static_cast<int64_t>(anchor)
-                                                            : static_cast<int64_t>(out_toks[step - 1]);
-                            for (size_t i = 0; i + 1 < ctx; ++i) hist[i] = hist[i + 1];
-                            hist[ctx - 1] = tok;
-                        }
+        if (q4.find_seq_slot(seq_id) == seq_slot &&
+            static_cast<size_t>(seq_slot) < progress.size() &&
+            progress[seq_slot].length == start_pos) {
+            if (q4.has_ple) {
+                auto& hist = q4.ple_hist_pool[seq_slot];
+                const size_t ctx = hist.size();
+                if (ctx > 0) {
+                    for (uint32_t step = 0; step < A; ++step) {
+                        const int64_t tok = (step == 0) ? static_cast<int64_t>(anchor)
+                                                        : static_cast<int64_t>(out_toks[step - 1]);
+                        for (size_t i = 0; i + 1 < ctx; ++i) hist[i] = hist[i + 1];
+                        hist[ctx - 1] = tok;
                     }
                 }
-                if (wide_suffix) period = res[max_out + 1];
-                const uint32_t next_len = start_pos + A;
-                progress[seq_slot] = {next_len, out_toks[A - 1], period};
-                q4.set_committed_len(seq_id, next_len);
             }
-            if (seeded_stochastic) {
-                st.sample_steps[seq_id] = rng_step_base + A;
+            if (wide_suffix) period = res[max_out + 1];
+            const uint32_t next_len = start_pos + A;
+            progress[seq_slot] = {next_len, out_toks[A - 1], period};
+            q4.set_committed_len(seq_id, next_len);
+        }
+        // Advance seeded target RNG step even if the sequence was preempted while pending
+        // (preempt_seq preserves the sample_steps entry; release_seq erases it).
+        if (seeded_stochastic) {
+            auto step_it = st.sample_steps.find(seq_id);
+            if (step_it != st.sample_steps.end() && step_it->second < rng_step_base + A) {
+                step_it->second = rng_step_base + A;
             }
         }
 
@@ -2247,20 +2224,6 @@ struct RoundsEngine {
         }
         *count = A;
         if (suffix_ready) *suffix_ready = period != 0;
-    }
-
-    template <typename State>
-    void collect_round(
-        State& st,
-        qwen4::Engine& q4,
-        Engine& mtp,
-        uint32_t slot,
-        uint32_t* tokens,
-        size_t tokens_len,
-        uint32_t* count,
-        uint32_t* suffix_ready
-    ) {
-        collect_single_round(st, q4, mtp, slot, tokens, tokens_len, count, suffix_ready);
     }
 };
 

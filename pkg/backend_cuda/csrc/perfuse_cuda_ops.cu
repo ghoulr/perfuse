@@ -6030,36 +6030,32 @@ int32_t perfuse_cuda_submit_mtp_round(
     clear_error();
     if (!handle) { set_error("invalid model handle"); return -1; }
     auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-    bool mutated_gpu = false;
-    int mutated_seq_slot = -1;
-    try {
-        if (!slot) throw std::runtime_error("null slot");
-        if (!state->finalized || !state->qwen4 || !state->qwen4_mtp || !state->qwen4_mtp_rounds) {
-            throw std::runtime_error("Qwen4 MTP rounds mode is not enabled and finalized");
-        }
-        *slot = state->qwen4_mtp_rounds->submit_round(
-            *state, *state->qwen4, *state->qwen4_mtp,
-            state->slots[0].pending || state->slots[1].pending,
-            seq_id, anchor, position, blocks, blocks_len, drafts,
-            mutated_gpu, mutated_seq_slot);
-        return 0;
-    } catch (const std::exception& e) {
-        if (mutated_gpu) {
-            state->recover_after_submit_failure();
-            if (state->qwen4 && mutated_seq_slot >= 0) {
-                state->qwen4->set_committed_len(seq_id, 0u);
-            }
-            if (state->qwen4_mtp && mutated_seq_slot >= 0) {
-                state->qwen4_mtp->invalidate_seq(mutated_seq_slot);
-            }
-            if (state->qwen4_mtp_rounds) {
-                if (mutated_seq_slot >= 0) state->qwen4_mtp_rounds->invalidate_seq(mutated_seq_slot);
-                state->qwen4_mtp_rounds->invalidate_graphs();
-            }
-        }
-        set_error(e.what());
+    if (!slot) { set_error("null slot"); return -1; }
+    if (!state->finalized || !state->qwen4 || !state->qwen4_mtp || !state->qwen4_mtp_rounds) {
+        set_error("Qwen4 MTP rounds mode is not enabled and finalized");
         return -1;
     }
+    if (state->qwen4->seq_has_vision(seq_id)) {
+        set_error("legacy submit_mtp_round is not supported with image inputs; "
+                  "use submit_speculative_round with explicit kv_position and rope_position");
+        return -1;
+    }
+    if (blocks_len > static_cast<size_t>(INT_MAX)) {
+        set_error("submit_mtp_round block table exceeds INT_MAX");
+        return -1;
+    }
+    PerfuseCudaSpecSeq seq{};
+    seq.seq_id = seq_id;
+    seq.anchor = anchor;
+    seq.kv_position = position;
+    seq.rope_position = position;
+    seq.drafts = drafts;
+    seq.proposer_kind = PERFUSE_CUDA_SPEC_PROPOSER_AUTO;
+    seq.block_offset = 0u;
+    seq.block_count = static_cast<uint32_t>(blocks_len);
+    seq.proposal_offset = 0u;
+    seq.sampling = {0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 1.0f};
+    return perfuse_cuda_submit_speculative_round(handle, &seq, 1, blocks, blocks_len, nullptr, 0, slot);
 }
 
 int32_t perfuse_cuda_collect_mtp_round(
@@ -6087,7 +6083,7 @@ int32_t perfuse_cuda_collect_mtp_round_info(
         if (!state->finalized || !state->qwen4 || !state->qwen4_mtp || !state->qwen4_mtp_rounds) {
             throw std::runtime_error("Qwen4 MTP rounds mode is not enabled and finalized");
         }
-        state->qwen4_mtp_rounds->collect_round(*state, *state->qwen4, *state->qwen4_mtp, slot, tokens, tokens_len, count, suffix_ready);
+        state->qwen4_mtp_rounds->collect_single_round(*state, *state->qwen4, *state->qwen4_mtp, slot, tokens, tokens_len, count, suffix_ready);
         return 0;
     } catch (const std::exception& e) {
         set_error(e.what());
