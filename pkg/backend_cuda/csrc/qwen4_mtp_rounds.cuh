@@ -266,10 +266,6 @@ struct RoundsEngine {
     DeviceBuf d_single_row_tokens;   // [MAX_ROUND_VERIFY] uint32
     DeviceBuf d_single_row_accepted; // [MAX_ROUND_VERIFY] uint8
 
-    // Double-buffered vision skip mask for overlapped submit_step history/head recording.
-    PinnedBuf h_step_skip_mask[2];
-    DeviceBuf d_step_skip_mask[2];
-
     // General B >= 1 workspace (lazily allocated on first general batch round).
     qwen4_spec::BatchWorkspace batch_ws;
     DeviceBuf d_batch_final_drafts;
@@ -682,46 +678,27 @@ struct RoundsEngine {
         qwen4::Engine& q4,
         Engine& mtp,
         uint32_t slot_idx,
-        const uint32_t* token_ids_ptr, size_t T,
-        const int32_t* prev_sample_slots_ptr, size_t prev_sample_slots_len,
+        size_t T,
         const uint32_t* prev_tokens_dev,
-        const uint32_t* positions_ptr,
-        const int32_t* slot_mapping_ptr,
         const uint32_t* query_starts_ptr,
         const uint32_t* context_lens_ptr,
-        const uint64_t* seq_ids_ptr, size_t num_seqs,
-        const int32_t* block_tables_ptr, size_t block_tables_len,
-        uint32_t max_blocks_per_seq,
+        size_t num_seqs,
+        size_t max_blocks_stride,
+        uint32_t max_ctx_len,
+        uint32_t max_q_len,
         const StepMetadata& target,
-        const PerfuseCudaVisionSlice* vision_ptr, size_t vision_len,
+        const uint8_t* skip_mask_dev,
         const vision::Batch* media
     ) {
         draft_head.ensure_capacity(q4.pool_capacity, st.stream);
+        const int32_t* seq_slots = q4.h_seq_slots[slot_idx & 1u].as<int32_t>();
 
-        const uint8_t* skip_mask_dev = nullptr;
-        if (vision_len > 0 && vision_ptr) {
-            const uint32_t bslot = slot_idx & 1u;
-            h_step_skip_mask[bslot].ensure(T);
-            d_step_skip_mask[bslot].ensure(T);
-            uint8_t* hmask = h_step_skip_mask[bslot].as<uint8_t>();
-            std::memset(hmask, 0, T);
-            for (size_t i = 0; i < vision_len; ++i) {
-                const auto& v = vision_ptr[i];
-                std::memset(hmask + v.batch_offset, 1, v.count);
-            }
-            check_cuda(cudaMemcpyAsync(d_step_skip_mask[bslot].ptr, hmask, T,
-                                       cudaMemcpyHostToDevice, st.stream), "upload vision skip mask");
-            skip_mask_dev = d_step_skip_mask[bslot].as<uint8_t>();
-        }
-
-        std::vector<int32_t> hidden_indices(T);
-        std::vector<int32_t> next_carry(num_seqs);
         for (size_t s = 0; s < num_seqs; ++s) {
-            uint32_t qs = query_starts_ptr[s];
-            uint32_t qe = query_starts_ptr[s + 1];
-            uint32_t q_len = qe - qs;
-            uint32_t start_kv_pos = context_lens_ptr[s] - q_len;
-            const int slot = q4.find_seq_slot(seq_ids_ptr[s]);
+            const uint32_t qs = query_starts_ptr[s];
+            const uint32_t qe = query_starts_ptr[s + 1];
+            const uint32_t q_len = qe - qs;
+            const uint32_t start_kv_pos = context_lens_ptr[s] - q_len;
+            const int slot = seq_slots[s];
             if (slot < 0) throw std::runtime_error("missing Qwen4 sequence for MTP priming");
 
             draft_head.record_prefill_tokens(
@@ -735,27 +712,13 @@ struct RoundsEngine {
                 check_cuda(cudaGetLastError(), "qwen4_ngram::record_step_history_kernel");
             }
 #endif
-            hidden_indices[qs] = (start_kv_pos == 0) ? -2 : -1;
-            for (uint32_t i = qs + 1; i < qe; ++i) {
-                hidden_indices[i] = static_cast<int32_t>(i - 1);
-            }
-            next_carry[s] = static_cast<int32_t>(qe - 1);
         }
 
         mtp.sync_from_target_step(
-            st, q4, slot_idx,
-            token_ids_ptr, T,
-            prev_sample_slots_ptr, prev_sample_slots_len,
-            prev_tokens_dev,
-            hidden_indices.data(),
-            positions_ptr,
-            slot_mapping_ptr,
-            query_starts_ptr,
-            context_lens_ptr,
-            seq_ids_ptr, num_seqs,
-            block_tables_ptr, block_tables_len,
-            max_blocks_per_seq,
-            next_carry.data(),
+            st, q4, slot_idx, T,
+            query_starts_ptr, context_lens_ptr, num_seqs,
+            max_blocks_stride, max_ctx_len, max_q_len,
+            target, prev_tokens_dev,
             (media && media->count > 0) ? media : nullptr
         );
 
@@ -763,10 +726,7 @@ struct RoundsEngine {
             progress.resize(static_cast<size_t>(q4.pool_capacity));
         }
         for (size_t s = 0; s < num_seqs; ++s) {
-            int slot = q4.find_seq_slot(seq_ids_ptr[s]);
-            if (slot >= 0) {
-                progress[slot] = {context_lens_ptr[s], 0, 0};
-            }
+            progress[seq_slots[s]] = {context_lens_ptr[s], 0, 0};
         }
     }
 

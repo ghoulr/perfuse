@@ -6766,6 +6766,286 @@ static void test_spec_round_boundaries_and_legacy_adapter() {
     }
 }
 
+static void test_mtp_device_metadata_reuse_regressions() {
+    // --- 15a: R4 multi-seq QSA-active chunked prefill (NS=0 -> NS=2) + decode graph stride
+    //          (max_blocks_per_seq=3 < graph_max_blocks, crossing sparse QSA threshold 19)
+    //          + overlapped prev_sample_slots relay + manual mtp_sync non-no-op proof ---
+    {
+        MiniQwen4Model model;
+        // indexer_budget=16 -> qsa_sparse_threshold=19; MTP draft at ctx 21..24 consumes sparse QSA.
+        model.build(true, false, kDefaultSpecNgramSize, true, 256, 1, 16, 256, 64, 4, 32);
+
+        const std::vector<uint32_t> p0 = {10, 21, 32, 43, 54, 65, 76, 87, 98, 109, 120, 131};
+        const std::vector<uint32_t> p1 = {15, 25, 35, 45, 55, 65, 75, 85, 95, 105, 115, 125};
+        // Disjoint physical blocks: wrong stride for seq 1 hits padded block 0 and corrupts QSA cache.
+        const std::vector<int32_t> bt0 = {0, 1, 2}, bt1 = {4, 5, 6}, bt_pair = {0, 1, 2, 4, 5, 6};
+        constexpr int GEN = 20;
+        const auto ref0 = model.run_ordinary_greedy(8000, p0, bt0, GEN);
+        const auto ref1 = model.run_ordinary_greedy(8001, p1, bt1, GEN);
+
+        const uint64_t sids[2] = {8010, 8011};
+        const PerfuseCudaSamplingParams sp2[2] = {kGreedyParams, kGreedyParams};
+        auto slot_of = [&](const std::vector<int32_t>& bt, uint32_t pos) -> int32_t {
+            return bt[pos / model.block_size] * static_cast<int32_t>(model.block_size) +
+                   static_cast<int32_t>(pos % model.block_size);
+        };
+        auto submit_chunk = [&](uint32_t off, uint32_t len, bool sample) -> uint32_t {
+            std::vector<uint32_t> tok, pos;
+            std::vector<int32_t> sl;
+            for (int s = 0; s < 2; ++s) {
+                const auto& pr = (s == 0) ? p0 : p1;
+                const auto& bt = (s == 0) ? bt0 : bt1;
+                for (uint32_t i = 0; i < len; ++i) {
+                    tok.push_back(pr[off + i]);
+                    pos.push_back(off + i);
+                    sl.push_back(slot_of(bt, off + i));
+                }
+            }
+            uint32_t qs[3] = {0u, len, 2u * len}, ctx[2] = {off + len, off + len}, si[2] = {len - 1u, 2u * len - 1u};
+            uint32_t ticket = 0;
+            require_api(perfuse_cuda_submit_step(
+                model.handle, tok.data(), tok.size(), nullptr, 0,
+                pos.data(), pos.size(), sl.data(), sl.size(),
+                qs, 3, ctx, 2, sids, 2, bt_pair.data(), bt_pair.size(), 3u,
+                sample ? si : nullptr, sample ? 2 : 0, sample ? sids : nullptr, sample ? 2 : 0,
+                sample ? sp2 : nullptr, sample ? 2 : 0, nullptr, 0, &ticket), "15a chunk");
+            return ticket;
+        };
+
+        // Submit chunk 0 (NS=0) and chunk 1 (NS=2) overlapped back-to-back.
+        uint32_t t_c0 = submit_chunk(0u, 6u, false);
+        uint32_t prev_ticket = submit_chunk(6u, 6u, true);
+        require_api(perfuse_cuda_collect_step(model.handle, t_c0, nullptr, 0), "15a collect chunk0");
+
+        // 8 overlapped multi-seq decode-graph steps (kv_p 12 -> 20, crossing QSA sparse threshold 19)
+        // using prev_sample_slots = {0, 1} and max_blocks_per_seq = 3 < graph_max_blocks.
+        std::vector<uint32_t> got0, got1;
+        uint32_t kv_p = 12u;
+        for (int step = 0; step < 8; ++step) {
+            uint32_t dummy[2] = {0u, 0u}, dpos[2] = {kv_p, kv_p}, dctx[2] = {kv_p + 1u, kv_p + 1u};
+            int32_t prev_slots[2] = {0, 1}, dsl[2] = {slot_of(bt0, kv_p), slot_of(bt1, kv_p)};
+            uint32_t dqs[3] = {0u, 1u, 2u}, dsi[2] = {0u, 1u}, cur_ticket = 0, prev_out[2] = {};
+            require_api(perfuse_cuda_submit_step(
+                model.handle, dummy, 2, prev_slots, 2, dpos, 2, dsl, 2,
+                dqs, 3, dctx, 2, sids, 2, bt_pair.data(), bt_pair.size(), 3u,
+                dsi, 2, sids, 2, sp2, 2, nullptr, 0, &cur_ticket), "15a decode graph step");
+            require_api(perfuse_cuda_collect_step(model.handle, prev_ticket, prev_out, 2), "15a collect prev");
+            got0.push_back(prev_out[0]);
+            got1.push_back(prev_out[1]);
+            prev_ticket = cur_ticket;
+            ++kv_p;
+        }
+        uint32_t last_out[2] = {};
+        require_api(perfuse_cuda_collect_step(model.handle, prev_ticket, last_out, 2), "15a collect last");
+        got0.push_back(last_out[0]);
+        got1.push_back(last_out[1]);
+
+        // 4 draft steps at ctx 21..24 (> sparse threshold 19) directly consume seq 1's MTP QSA cache.
+        uint32_t auto_drafts[4] = {};
+        {
+            uint32_t init_tok = got1.back(), init_pos = kv_p, init_ctx = kv_p + 1u;
+            require_api(perfuse_cuda_qwen4_mtp_draft(
+                model.handle, 4u, &init_tok, 1, nullptr, 0, &init_pos, 1, &init_ctx, 1,
+                &sids[1], 1, bt1.data(), bt1.size(), 3u, nullptr, 0, auto_drafts, 4), "15a auto mtp_draft");
+        }
+
+        uint32_t kv0 = kv_p, kv1 = kv_p;
+        while (static_cast<int>(got0.size()) < GEN || static_cast<int>(got1.size()) < GEN) {
+            PerfuseCudaSpecSeq specs[2] = {
+                {sids[0], got0.back(), kv0, kv0, 3u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0u, 3u, 0u, kGreedyParams},
+                {sids[1], got1.back(), kv1, kv1, 3u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 3u, 3u, 0u, kGreedyParams},
+            };
+            uint32_t rslot = 0, out_t[8] = {}, out_c[2] = {};
+            require_api(perfuse_cuda_submit_speculative_round(
+                model.handle, specs, 2, bt_pair.data(), bt_pair.size(), nullptr, 0, &rslot), "15a batch spec submit");
+            require_api(perfuse_cuda_collect_speculative_round(
+                model.handle, rslot, out_t, 8, out_c, 2, nullptr, 0), "15a batch spec collect");
+            for (uint32_t k = 0; k < out_c[0] && static_cast<int>(got0.size()) < GEN; ++k) got0.push_back(out_t[k]);
+            for (uint32_t k = 0; k < out_c[1] && static_cast<int>(got1.size()) < GEN; ++k) got1.push_back(out_t[4 + k]);
+            kv0 += out_c[0];
+            kv1 += out_c[1];
+        }
+        perfuse_cuda_release_seq(model.handle, sids[0]);
+        perfuse_cuda_release_seq(model.handle, sids[1]);
+        require(got0 == ref0, "15a seq0 chunked+graph+relay+spec diverged from ordinary greedy!");
+        require(got1 == ref1, "15a seq1 chunked+graph+relay+spec diverged from ordinary greedy!");
+
+        // Prove manual perfuse_cuda_qwen4_mtp_sync (T>0 & T==0) actively mutates KV/carry via its own
+        // buffers (non-no-op) and reproduces exact sparse-QSA drafts matching auto-primed seq 1.
+        {
+            const uint64_t sid_man = 8020;
+            const std::vector<int32_t> bt_m = {8, 9, 10};
+            uint32_t tok = model.prefill_seq(sid_man, p1, bt_m, kGreedyParams, "15a manual prefill");
+
+            const size_t P = p1.size();
+            std::vector<uint32_t> mpos(P), zero_toks(P, 0u);
+            std::vector<int32_t> msl(P), mhidx(P);
+            for (size_t i = 0; i < P; ++i) {
+                mpos[i] = static_cast<uint32_t>(i);
+                msl[i] = slot_of(bt_m, static_cast<uint32_t>(i));
+                mhidx[i] = (i == 0) ? -2 : static_cast<int32_t>(i - 1);
+            }
+            uint32_t mqs[2] = {0u, static_cast<uint32_t>(P)}, mctx[1] = {static_cast<uint32_t>(P)};
+            uint32_t d_pos12 = static_cast<uint32_t>(P), d_ctx12 = d_pos12 + 1u;
+            int32_t carry0 = 0, carry11 = static_cast<int32_t>(P - 1);
+            uint32_t poisoned_d[4] = {}, wrong_carry_d[4] = {}, restored_d[4] = {};
+
+            // 1) Overwrite MTP KV + carry with wrong tokens & row 0, then verify T>0 and T==0 each have effect.
+            require_api(perfuse_cuda_qwen4_mtp_sync(
+                model.handle, zero_toks.data(), P, mhidx.data(), P, mpos.data(), P, msl.data(), P,
+                mqs, 2, mctx, 1, &sid_man, 1, bt_m.data(), bt_m.size(), 3u, &carry0, 1), "15a poison sync");
+            require_api(perfuse_cuda_qwen4_mtp_draft(
+                model.handle, 4u, &tok, 1, nullptr, 0, &d_pos12, 1, &d_ctx12, 1,
+                &sid_man, 1, bt_m.data(), bt_m.size(), 3u, nullptr, 0, poisoned_d, 4), "15a poison draft");
+
+            require_api(perfuse_cuda_qwen4_mtp_sync(
+                model.handle, p1.data(), P, mhidx.data(), P, mpos.data(), P, msl.data(), P,
+                mqs, 2, mctx, 1, &sid_man, 1, bt_m.data(), bt_m.size(), 3u, &carry0, 1), "15a restore kv sync");
+            require_api(perfuse_cuda_qwen4_mtp_draft(
+                model.handle, 4u, &tok, 1, nullptr, 0, &d_pos12, 1, &d_ctx12, 1,
+                &sid_man, 1, bt_m.data(), bt_m.size(), 3u, nullptr, 0, wrong_carry_d, 4), "15a wrong carry draft");
+
+            require_api(perfuse_cuda_qwen4_mtp_sync(
+                model.handle, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0,
+                nullptr, 0, nullptr, 0, &sid_man, 1, nullptr, 0, 0u, &carry11, 1), "15a restore carry T==0");
+            require_api(perfuse_cuda_qwen4_mtp_draft(
+                model.handle, 4u, &tok, 1, nullptr, 0, &d_pos12, 1, &d_ctx12, 1,
+                &sid_man, 1, bt_m.data(), bt_m.size(), 3u, nullptr, 0, restored_d, 4), "15a restored draft");
+            require(std::memcmp(poisoned_d, wrong_carry_d, sizeof(poisoned_d)) != 0,
+                    "15a manual T>0 mtp_sync did not update MTP KV cache");
+            require(std::memcmp(wrong_carry_d, restored_d, sizeof(restored_d)) != 0,
+                    "15a manual T==0 mtp_sync did not update carry_hidden");
+
+            for (int step = 0; step < 8; ++step) {
+                tok = model.step_seq(sid_man, {tok}, static_cast<uint32_t>(P + step), bt_m, kGreedyParams, "15a manual decode");
+            }
+            uint32_t man_drafts[4] = {}, init_pos = kv_p, init_ctx = kv_p + 1u;
+            require_api(perfuse_cuda_qwen4_mtp_draft(
+                model.handle, 4u, &tok, 1, nullptr, 0, &init_pos, 1, &init_ctx, 1,
+                &sid_man, 1, bt_m.data(), bt_m.size(), 3u, nullptr, 0, man_drafts, 4), "15a manual mtp_draft");
+            perfuse_cuda_release_seq(model.handle, sid_man);
+            for (int k = 0; k < 4; ++k) {
+                require(man_drafts[k] == auto_drafts[k],
+                        "15a auto-primed sparse-QSA MTP draft diverged from manual sync at step " + std::to_string(k));
+            }
+        }
+        std::printf("[PASS] Test 15a: R4 MTP device metadata reuse (sparse QSA graph stride, NS=0/2, overlapped relay, manual sync)\n");
+    }
+
+    // --- 15b: R5 shared vision skip mask does not leak stale mask into subsequent pure-text steps
+    //          reusing the same double-buffer slot (MTP rounds & DFlash2 rounds) ---
+    {
+        auto run_vision_then_text = [&](bool use_dflash2) {
+            auto df_cfg = make_synth_dflash2_cfg(256, 128, 8, 64, 1);
+            MiniQwen4Model model;
+#if CUDART_VERSION >= 12080
+            constexpr uint32_t k15bDfNgram = 1u;
+            constexpr uint32_t k15bDfWide = 1u;
+#else
+            constexpr uint32_t k15bDfNgram = 0u;
+            constexpr uint32_t k15bDfWide = 0u;
+#endif
+            if (use_dflash2) {
+                model.build(false, true, k15bDfNgram, false, 128, 0, 256, 256, 64, 4, 40, 0, false, &df_cfg, k15bDfWide);
+            } else {
+                model.build(true, true, kDefaultSpecNgramSize, true, 256, 1, 256, 256, 64, 4, 40);
+            }
+            if (!model.has_vision) {
+                std::printf("[SKIP] Test 15b (%s): nvJPEG not enabled in build\n", use_dflash2 ? "DFlash2" : "MTP");
+                return;
+            }
+            auto jpeg = make_tiny_jpeg_32x32();
+            uint64_t img_id = 0;
+            constexpr uint32_t ROWS = 2, COLS = 3, IMG_TOKS = ROWS * COLS, T_PROMPT = 160;
+            require_api(perfuse_cuda_encode_image(
+                model.handle, jpeg.data(), jpeg.size(), ROWS, COLS, &img_id), "15b encode_image");
+
+            // Place 5 vision slices (6 tokens each, spaced every 30 tokens) inside a 160-token prompt:
+            // d_skip_mask[0] has length 160 (no OOB), and EVERY 31-token window in [0..159] hits a slice!
+            // Thus on the subsequent 160-token pure-text step reusing bslot=0, DFlash2 round-0 sfx==1 is
+            // mathematically impossible if any stale d_skip_mask[0] leaked.
+            const uint32_t slice_offs[5] = {25u, 55u, 85u, 115u, 145u};
+            PerfuseCudaVisionSlice vslices[5];
+            std::vector<uint32_t> vprompt(T_PROMPT, 40u), vpos(T_PROMPT);
+            uint32_t rpos = 0;
+            for (uint32_t i = 0, si = 0; i < T_PROMPT; ) {
+                if (si < 5u && i == slice_offs[si]) {
+                    vslices[si] = {img_id, i, 0u, IMG_TOKS, 0u};
+                    for (uint32_t k = 0; k < IMG_TOKS; ++k) {
+                        vprompt[i + k] = 120u;
+                        vpos[i + k] = rpos;
+                    }
+                    rpos += 3u;
+                    i += IMG_TOKS;
+                    ++si;
+                } else {
+                    vpos[i] = rpos++;
+                    ++i;
+                }
+            }
+            std::vector<uint32_t> tprompt(T_PROMPT);
+            for (uint32_t i = 0; i < T_PROMPT; ++i) tprompt[i] = i % 128u;
+            const std::vector<int32_t> bt_v = make_bt(0, 12), bt_t = make_bt(1, 12);
+            auto tref = model.run_ordinary_greedy(8101, tprompt, make_bt(2, 12), 10);
+
+            auto slot_of = [&](const std::vector<int32_t>& bt, uint32_t p) -> int32_t {
+                return bt[p / model.block_size] * static_cast<int32_t>(model.block_size) +
+                       static_cast<int32_t>(p % model.block_size);
+            };
+            const uint64_t sid_v = 8110, sid_t = 8111;
+
+            // Step A (slot 0): vision prefill populates penalty_state.d_skip_mask[0] (160 bytes).
+            std::vector<int32_t> vsl(T_PROMPT);
+            for (uint32_t i = 0; i < T_PROMPT; ++i) vsl[i] = slot_of(bt_v, i);
+            uint32_t vqs[2] = {0u, T_PROMPT}, vctx[1] = {T_PROMPT}, vsi[1] = {T_PROMPT - 1u}, tv = 0, vtok0 = 0;
+            require_api(perfuse_cuda_submit_step(
+                model.handle, vprompt.data(), T_PROMPT, nullptr, 0,
+                vpos.data(), T_PROMPT, vsl.data(), T_PROMPT,
+                vqs, 2, vctx, 1, &sid_v, 1, bt_v.data(), bt_v.size(), static_cast<uint32_t>(bt_v.size()),
+                vsi, 1, &sid_v, 1, &kGreedyParams, 1, vslices, 5, &tv), "15b vision prefill");
+            require_api(perfuse_cuda_collect_step(model.handle, tv, &vtok0, 1), "15b vision collect");
+
+            // Step B (slot 1): single post-vision MRoPE decode advances next_slot back to 0.
+            int32_t dv_sl = slot_of(bt_v, T_PROMPT);
+            uint32_t dv_qs[2] = {0u, 1u}, dv_ctx[1] = {T_PROMPT + 1u}, dv_si[1] = {0u}, tdv = 0, vtok1 = 0;
+            require_api(perfuse_cuda_submit_step(
+                model.handle, &vtok0, 1, nullptr, 0, &rpos, 1, &dv_sl, 1,
+                dv_qs, 2, dv_ctx, 1, &sid_v, 1, bt_v.data(), bt_v.size(), static_cast<uint32_t>(bt_v.size()),
+                dv_si, 1, &sid_v, 1, &kGreedyParams, 1, nullptr, 0, &tdv), "15b vision decode");
+            require_api(perfuse_cuda_collect_step(model.handle, tdv, &vtok1, 1), "15b vision decode collect");
+
+            // Step C (slot 0 again): pure-text prefill reusing bslot=0 must pass skip_mask_dev=nullptr.
+            uint32_t ttok0 = model.prefill_seq(sid_t, tprompt, bt_t, kGreedyParams, "15b pure-text");
+            std::vector<uint32_t> tgot = {ttok0};
+            uint32_t kv_t = T_PROMPT;
+            for (int r = 0; static_cast<int>(tgot.size()) < 10; ++r) {
+                PerfuseCudaSpecSeq ss{sid_t, tgot.back(), kv_t, kv_t, 4u,
+                                      PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0u, static_cast<uint32_t>(bt_t.size()), 0u, kGreedyParams};
+                uint32_t rslot = 0, cnt = 0, sfx = 0, out[5] = {};
+                require_api(perfuse_cuda_submit_speculative_round(
+                    model.handle, &ss, 1, bt_t.data(), bt_t.size(), nullptr, 0, &rslot), "15b tspec submit");
+                require_api(perfuse_cuda_collect_speculative_round(
+                    model.handle, rslot, out, 5, &cnt, 1, &sfx, 1), "15b tspec collect");
+#if CUDART_VERSION >= 12080
+                if (use_dflash2 && r == 0) {
+                    require(sfx == 1u, "15b DFlash2 round-0 pure-text lost suffix_ready (stale d_skip_mask[0]?)");
+                }
+#endif
+                for (uint32_t k = 0; k < cnt && static_cast<int>(tgot.size()) < 10; ++k) tgot.push_back(out[k]);
+                kv_t += cnt;
+            }
+            perfuse_cuda_release_seq(model.handle, sid_v);
+            perfuse_cuda_release_seq(model.handle, sid_t);
+            perfuse_cuda_release_image(model.handle, img_id);
+            require(tgot == tref, "15b pure-text speculative decode after vision diverged!");
+            std::printf("[PASS] Test 15b (%s): R5 shared vision skip mask + pure-text nullptr reset bit-exact\n",
+                        use_dflash2 ? "DFlash2" : "MTP");
+        };
+        run_vision_then_text(false);
+        run_vision_then_text(true);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -6809,6 +7089,7 @@ int main(int argc, char** argv) {
         test_qwen4_dflash_taps();
         test_dflash2_end_to_end();
         test_spec_round_boundaries_and_legacy_adapter();
+        test_mtp_device_metadata_reuse_regressions();
         if (run_bench) bench_sampling_and_verify_248k();
         std::printf("ALL GENERAL SPECULATIVE DECODING TESTS PASSED\n");
         return 0;
