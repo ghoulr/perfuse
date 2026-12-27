@@ -78,7 +78,8 @@ void run_strata_kv_roundtrip(bool use_int4, bool with_vision_pos, bool with_mtp)
 
     const uint32_t kv_page_bytes = static_cast<uint32_t>(
         qwen4_kv::kv_layer_bytes(1u, num_kv_heads, block_size, head_dim, use_int4));
-    const uint32_t qsa_page_bytes = (block_size / cr) * idx_dk * static_cast<uint32_t>(sizeof(__half));
+    const uint32_t qsa_data_bytes = sparse_index::SparseIndexStore::data_page_bytes(block_size / cr, idx_dk);
+    const uint32_t qsa_scale_bytes = sparse_index::SparseIndexStore::scales_page_bytes(block_size / cr);
     const uint32_t pos_page_bytes = (block_size / cr) * static_cast<uint32_t>(sizeof(qwen4_kv::QsaRopePos));
 
     std::vector<DevMem> buffers;
@@ -92,12 +93,16 @@ void run_strata_kv_roundtrip(bool use_int4, bool with_vision_pos, bool with_mtp)
 
     for (uint32_t i = 0; i < num_full_layers; ++i) add_plane(kv_page_bytes); // K
     for (uint32_t i = 0; i < num_full_layers; ++i) add_plane(kv_page_bytes); // V
-    for (uint32_t i = 0; i < num_full_layers; ++i) add_plane(qsa_page_bytes); // QSA pooled K
+    for (uint32_t i = 0; i < num_full_layers; ++i) {
+        add_plane(qsa_data_bytes);  // QSA pooled K int8 data
+        add_plane(qsa_scale_bytes); // QSA pooled K FP16 scales
+    }
     if (with_vision_pos) add_plane(pos_page_bytes); // QSA MRoPE pos
     if (with_mtp) {
-        add_plane(kv_page_bytes);  // MTP K
-        add_plane(kv_page_bytes);  // MTP V
-        add_plane(qsa_page_bytes); // MTP QSA pooled K
+        add_plane(kv_page_bytes);   // MTP K
+        add_plane(kv_page_bytes);   // MTP V
+        add_plane(qsa_data_bytes);  // MTP QSA pooled K int8 data
+        add_plane(qsa_scale_bytes); // MTP QSA pooled K FP16 scales
     }
 
     // Fill first 48 GPU blocks with deterministic pseudo-random bytes and keep host copies.

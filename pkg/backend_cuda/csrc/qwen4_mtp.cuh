@@ -290,7 +290,7 @@ struct Engine {
     DeviceBuf v_cache;
     tiered_cache::TieredKvLayer tiered_kv;
     DeviceBuf qsa_raw_k_hist;      // [carry_capacity, qsa_hist_len, qsa_idx_dk] fp16
-    DeviceBuf qsa_pooled_k_cache;
+    sparse_index::SparseIndexStore qsa_pooled_k;
     int qsa_hist_len = 0;
     int qsa_idx_dk = 0;
 
@@ -470,9 +470,9 @@ struct Engine {
         if (q4.qsa_active) {
             qsa_hist_len = qwen4::Engine::next_pow2_int(MAX_DRAFT_STEPS + static_cast<int>(q4.cfg.indexer_compress_ratio));
             qsa_idx_dk = static_cast<int>(q4.cfg.indexer_head_dim);
-            size_t pool_bytes = static_cast<size_t>(num_kv_blocks) *
-                (block_size / q4.cfg.indexer_compress_ratio) * q4.cfg.indexer_head_dim * sizeof(fp16);
-            qsa_pooled_k_cache.ensure(pool_bytes);
+            const size_t num_pools = static_cast<size_t>(num_kv_blocks) *
+                (block_size / q4.cfg.indexer_compress_ratio);
+            qsa_pooled_k.alloc(num_pools, qsa_idx_dk);
         }
 
         if (!h2d_done) {
@@ -580,13 +580,14 @@ struct Engine {
         const tiered_cache::TieredKvLayerView* tiered_ptr = is_tiered ? &tiered_view : nullptr;
 
         // Fast KV-only path when sampling is not requested (prefill priming / post-verify refill).
+        const auto qsa_view = q4.qsa_active ? qsa_pooled_k.view() : sparse_index::SparseIndexView{};
         if (sample_count <= 0) {
             q4.run_full_attention_kv_only(
                 st, layer,
                 layer_k_ptr, layer_v_ptr,
                 q4.qsa_active ? qsa_raw_k_hist.as<fp16>() : nullptr,
                 qsa_hist_len,
-                q4.qsa_active ? qsa_pooled_k_cache.as<fp16>() : nullptr,
+                qsa_view,
                 streams, meta, seq_slots_dev, T, num_seqs, max_blocks_stride, max_q_len,
                 image_grid, qsa_pos_ptr, tiered_ptr);
             return;
@@ -598,7 +599,7 @@ struct Engine {
             layer_k_ptr, layer_v_ptr,
             q4.qsa_active ? qsa_raw_k_hist.as<fp16>() : nullptr,
             qsa_hist_len,
-            q4.qsa_active ? qsa_pooled_k_cache.as<fp16>() : nullptr,
+            qsa_view,
             streams, meta, seq_slots_dev, T, num_seqs, max_blocks_stride,
             use_qsa_sparse, max_q_len, qwen4::Engine::AttentionPass::Draft,
             image_grid, qsa_pos_ptr, false, false, false, false, tiered_ptr);

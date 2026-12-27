@@ -4258,7 +4258,7 @@ struct Qwen3CudaState {
     // ========================================================================
 
     void init_state_pools() {
-        std::vector<std::pair<void*, uint32_t>> planes;
+        std::vector<sparse_index::KvPlaneSpec> plane_specs;
         std::vector<tiered_cache::TieredKvLayerView> tiered_views;
         tiered_gpu_kv_total_bytes = 0;
         size_t tiered_host_kv_total_bytes = 0;
@@ -4266,69 +4266,65 @@ struct Qwen3CudaState {
             const uint32_t kv_page = static_cast<uint32_t>(
                 qwen4->kv_layer_bytes(1u, block_size));
             const bool is_tiered = qwen4->tiered_kv_active();
-            size_t gpu_only_page_bytes = 0;
             if (is_tiered) {
                 for (int i = 0; i < qwen4->num_full_layers; ++i) {
-                    planes.emplace_back(qwen4->tiered_kv[i].host_k_dev, kv_page);
+                    plane_specs.push_back(sparse_index::KvPlaneSpec{qwen4->tiered_kv[i].host_k_dev, kv_page, false});
                     tiered_views.push_back(qwen4->tiered_kv[i].view());
                     tiered_gpu_kv_total_bytes += qwen4->tiered_kv[i].gpu_bytes;
                     tiered_host_kv_total_bytes += qwen4->tiered_kv[i].host_bytes;
                 }
                 for (int i = 0; i < qwen4->num_full_layers; ++i) {
-                    planes.emplace_back(qwen4->tiered_kv[i].host_v_dev, kv_page);
+                    plane_specs.push_back(sparse_index::KvPlaneSpec{qwen4->tiered_kv[i].host_v_dev, kv_page, false});
                 }
             } else {
                 for (int i = 0; i < qwen4->num_full_layers; ++i) {
-                    planes.emplace_back(k_cache[i].ptr, kv_page);
+                    plane_specs.push_back(sparse_index::KvPlaneSpec{k_cache[i].ptr, kv_page, true});
                 }
                 for (int i = 0; i < qwen4->num_full_layers; ++i) {
-                    planes.emplace_back(v_cache[i].ptr, kv_page);
+                    plane_specs.push_back(sparse_index::KvPlaneSpec{v_cache[i].ptr, kv_page, true});
                 }
             }
             if (qwen4->qsa_active) {
                 const uint32_t pools_per_blk = block_size / qwen4->cfg.indexer_compress_ratio;
-                const uint32_t qsa_page = pools_per_blk * qwen4->cfg.indexer_head_dim * static_cast<uint32_t>(sizeof(__half));
                 for (int i = 0; i < qwen4->num_full_layers; ++i) {
-                    planes.emplace_back(qwen4->qsa_pooled_k_cache[i].ptr, qsa_page);
-                    gpu_only_page_bytes += qsa_page;
+                    qwen4->qsa_pooled_k[i].append_planes(plane_specs, pools_per_blk);
                 }
                 if (qwen4->qsa_pos_cache.ptr) {
                     const uint32_t pos_page = pools_per_blk * static_cast<uint32_t>(sizeof(qwen4_kv::QsaRopePos));
-                    planes.emplace_back(qwen4->qsa_pos_cache.ptr, pos_page);
-                    gpu_only_page_bytes += pos_page;
+                    plane_specs.push_back(sparse_index::KvPlaneSpec{qwen4->qsa_pos_cache.ptr, pos_page, true});
                 }
             }
             if (qwen4_mtp && qwen4_mtp->initialized) {
                 if (is_tiered) {
-                    planes.emplace_back(qwen4_mtp->tiered_kv.host_k_dev, kv_page);
-                    planes.emplace_back(qwen4_mtp->tiered_kv.host_v_dev, kv_page);
+                    plane_specs.push_back(sparse_index::KvPlaneSpec{qwen4_mtp->tiered_kv.host_k_dev, kv_page, false});
+                    plane_specs.push_back(sparse_index::KvPlaneSpec{qwen4_mtp->tiered_kv.host_v_dev, kv_page, false});
                     tiered_views.push_back(qwen4_mtp->tiered_kv.view());
                     tiered_gpu_kv_total_bytes += qwen4_mtp->tiered_kv.gpu_bytes;
                     tiered_host_kv_total_bytes += qwen4_mtp->tiered_kv.host_bytes;
                 } else {
-                    planes.emplace_back(qwen4_mtp->k_cache.ptr, kv_page);
-                    planes.emplace_back(qwen4_mtp->v_cache.ptr, kv_page);
+                    plane_specs.push_back(sparse_index::KvPlaneSpec{qwen4_mtp->k_cache.ptr, kv_page, true});
+                    plane_specs.push_back(sparse_index::KvPlaneSpec{qwen4_mtp->v_cache.ptr, kv_page, true});
                 }
-                if (qwen4->qsa_active && qwen4_mtp->qsa_pooled_k_cache.ptr) {
+                if (qwen4->qsa_active && qwen4_mtp->qsa_pooled_k.valid()) {
                     const uint32_t pools_per_blk = block_size / qwen4->cfg.indexer_compress_ratio;
-                    const uint32_t qsa_page = pools_per_blk * qwen4->cfg.indexer_head_dim * static_cast<uint32_t>(sizeof(__half));
-                    planes.emplace_back(qwen4_mtp->qsa_pooled_k_cache.ptr, qsa_page);
-                    gpu_only_page_bytes += qsa_page;
+                    qwen4_mtp->qsa_pooled_k.append_planes(plane_specs, pools_per_blk);
                 }
             }
 #if CUDART_VERSION >= 12080
             if (qwen4_mtp_rounds && qwen4_mtp_rounds->initialized && qwen4_mtp_rounds->d_history.ptr) {
                 const uint32_t hist_page = block_size * static_cast<uint32_t>(sizeof(uint32_t));
-                planes.emplace_back(qwen4_mtp_rounds->d_history.ptr, hist_page);
-                gpu_only_page_bytes += hist_page;
+                plane_specs.push_back(sparse_index::KvPlaneSpec{qwen4_mtp_rounds->d_history.ptr, hist_page, true});
             }
             if (qwen4_dflash2_rounds && qwen4_dflash2_rounds->initialized && qwen4_dflash2_rounds->d_history.ptr) {
                 const uint32_t hist_page = block_size * static_cast<uint32_t>(sizeof(uint32_t));
-                planes.emplace_back(qwen4_dflash2_rounds->d_history.ptr, hist_page);
-                gpu_only_page_bytes += hist_page;
+                plane_specs.push_back(sparse_index::KvPlaneSpec{qwen4_dflash2_rounds->d_history.ptr, hist_page, true});
             }
 #endif
             if (is_tiered) {
+                size_t gpu_only_page_bytes = 0;
+                for (const auto& sp : plane_specs) {
+                    if (sp.gpu_resident) gpu_only_page_bytes += sp.page_bytes;
+                }
                 tiered_gpu_kv_total_bytes += gpu_only_page_bytes * static_cast<size_t>(num_kv_blocks);
                 constexpr size_t MIB = 1024ULL * 1024ULL;
                 std::fprintf(
@@ -4342,11 +4338,16 @@ struct Qwen3CudaState {
         } else {
             const uint32_t kv_page = cfg.num_key_value_heads * block_size * cfg.head_dim * static_cast<uint32_t>(sizeof(__nv_bfloat16));
             for (uint32_t i = 0; i < cfg.num_hidden_layers; ++i) {
-                planes.emplace_back(k_cache[i].ptr, kv_page);
+                plane_specs.push_back(sparse_index::KvPlaneSpec{k_cache[i].ptr, kv_page, true});
             }
             for (uint32_t i = 0; i < cfg.num_hidden_layers; ++i) {
-                planes.emplace_back(v_cache[i].ptr, kv_page);
+                plane_specs.push_back(sparse_index::KvPlaneSpec{v_cache[i].ptr, kv_page, true});
             }
+        }
+        std::vector<std::pair<void*, uint32_t>> planes;
+        planes.reserve(plane_specs.size());
+        for (const auto& sp : plane_specs) {
+            planes.emplace_back(sp.base, sp.page_bytes);
         }
         if (!tiered_views.empty()) {
             tiered_invalidator.init(tiered_views);
@@ -6646,15 +6647,32 @@ int32_t perfuse_cuda_qwen4_test_copy_seq_state(
             }
         }
         if (out_qsa_pooled_k && qsa_pooled_elems > 0 && q4.qsa_active && q4.num_full_layers > 0) {
-            const size_t layer_elems = q4.qsa_pooled_k_cache[0].bytes / sizeof(uint16_t);
+            const size_t num_pools = q4.qsa_pooled_k[0].num_pools;
+            const size_t head_dim = static_cast<size_t>(q4.qsa_pooled_k[0].dk);
+            const size_t layer_elems = num_pools * head_dim;
             if (qsa_pooled_elems < static_cast<size_t>(q4.num_full_layers) * layer_elems) {
                 throw std::runtime_error("qsa_pooled_k buffer too small");
             }
+            std::vector<uint8_t> h_data(layer_elems);
+            std::vector<uint16_t> h_scales(num_pools);
             for (int f = 0; f < q4.num_full_layers; ++f) {
                 check_cuda(cudaMemcpy(
-                    out_qsa_pooled_k + static_cast<size_t>(f) * layer_elems,
-                    q4.qsa_pooled_k_cache[f].ptr,
-                    layer_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "copy qsa pooled k");
+                    h_data.data(), q4.qsa_pooled_k[f].data,
+                    layer_elems * sizeof(uint8_t), cudaMemcpyDeviceToHost), "copy qsa pooled k data");
+                check_cuda(cudaMemcpy(
+                    h_scales.data(), q4.qsa_pooled_k[f].scales,
+                    num_pools * sizeof(uint16_t), cudaMemcpyDeviceToHost), "copy qsa pooled k scales");
+                uint16_t* dst = out_qsa_pooled_k + static_cast<size_t>(f) * layer_elems;
+                for (size_t p = 0; p < num_pools; ++p) {
+                    __half_raw sr;
+                    sr.x = h_scales[p];
+                    const float sc = __half2float(__half(sr));
+                    const size_t base = p * head_dim;
+                    for (size_t d = 0; d < head_dim; ++d) {
+                        const float v = __half2float(__half(__nv_cvt_fp8_to_halfraw(h_data[base + d], __NV_E4M3))) * sc;
+                        dst[base + d] = std::isfinite(v) ? __half_as_ushort(__float2half(v)) : 0u;
+                    }
+                }
             }
         }
         if (out_kv_k && kv_k_bytes > 0 && !state->k_cache.empty()) {

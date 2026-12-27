@@ -252,8 +252,10 @@ __global__ void tiered_kv_promote_plan_kernel(
                 const int capped_sel = min(n_sel, block_topk);
                 const int32_t* sb = sel_blocks + static_cast<size_t>(t) * block_topk;
                 for (int k = tid; k < capped_sel; k += blockDim.x) {
-                    const int kv_pos = sb[k] * cr;
-                    const int lb = (block_size == 16) ? (kv_pos >> 4) : (kv_pos / block_size);
+                    const int64_t kv_pos = static_cast<int64_t>(sb[k]) * cr;
+                    const int lb = (block_size == 16)
+                        ? static_cast<int>(kv_pos >> 4)
+                        : static_cast<int>(kv_pos / block_size);
                     if (lb >= 0 && lb < max_blocks_per_seq) {
                         touch_block(bt[lb]);
                     }
