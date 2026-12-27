@@ -713,27 +713,17 @@ priv fn parse_message_content_value(
                 _ => ()
             }
         }
-        let .Some(tc) = span_cursor(part_raw, part_type) else {
-            let _ = part.field("type")?
-            fail Error.BadRequest { msg: "expected a text or image_url content part" }
-        }
+        let tc = require_span_cursor(part_raw, part_type, "type")?
         match tc.as_str()? {
             "text" => {
-                let .Some(txt_cur) = span_cursor(part_raw, part_text) else {
-                    let _ = part.field("text")?
-                    fail Error.BadRequest { msg: "expected a text or image_url content part" }
-                }
-                let s = txt_cur.as_str()?
+                let s = require_span_cursor(part_raw, part_text, "text")?.as_str()?
                 if want_flat { text.push_str(s) }
                 if want_qwen4 && !s.is_empty() {
                     parts.push(tokenizer.Qwen4ContentPart.Text { text: move s })
                 }
             }
             "image_url" => {
-                let .Some(iu_cur) = span_cursor(part_raw, part_image_url) else {
-                    let _ = part.field("image_url")?
-                    fail Error.BadRequest { msg: "expected a text or image_url content part" }
-                }
+                let iu_cur = require_span_cursor(part_raw, part_image_url, "image_url")?
                 urls.push(iu_cur.field("url")?.as_str()?)
                 if want_flat { text.push_str(core.image_placeholder()) }
                 if want_qwen4 { parts.push(tokenizer.Qwen4ContentPart.Image) }
@@ -797,11 +787,7 @@ priv fn parse_chat_messages_for(
                 _ => ()
             }
         }
-        let .Some(rc) = span_cursor(item_raw, role_sp) else {
-            let _ = item.field("role")?
-            fail Error.BadRequest { msg: "each entry in 'messages' must have a 'role'" }
-        }
-        let role = rc.as_str()?
+        let role = require_span_cursor(item_raw, role_sp, "role")?.as_str()?
         if role != "system" && role != "developer" && role != "user" && role != "assistant" && role != "tool" {
             fail Error.BadRequest {
                 msg: "unsupported message role '$role'; expected system, developer, user, assistant, or tool",

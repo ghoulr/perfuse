@@ -74,6 +74,16 @@ priv fn span_cursor(src: [u8], opt: Option<JsonSpan>) -> Option<std.json.Cursor>
     }
 }
 
+priv fn require_span_cursor(src: [u8], opt: Option<JsonSpan>, key: str) -> std.json.Cursor fails { std.json.Bad } {
+    match opt {
+        .Some(sp) => std.json.Cursor.new(src[sp.start..sp.end])
+        .None => {
+            let at = if src.len() > 0u64 { src.len() - 1u64 } else { 0u64 }
+            fail std.json.Bad { at, field: .Some(key.clone()), expected: "field", found: .Missing }
+        }
+    }
+}
+
 priv fn opt_non_null_span(src: [u8], opt: Option<JsonSpan>) -> Option<std.json.Cursor> fails { std.json.Bad } {
     match opt {
         .None => .None
@@ -278,16 +288,11 @@ priv fn parse_chat_request_for(
 ) -> ChatRequest fails { Error } {
     try {
         let fields = scan_request_fields(body, "invalid JSON in chat completion request")?
-        let .Some(model_cur) = span_cursor(body, fields.model) else {
-            fail Error.BadRequest { msg: "invalid JSON in chat completion request" }
-        }
-        let model = model_cur.as_str()?
+        let model = require_span_cursor(body, fields.model, "model")?.as_str()?
         if model.is_empty() {
             fail Error.BadRequest { msg: "'model' must not be empty" }
         }
-        let .Some(msgs_cur) = span_cursor(body, fields.messages) else {
-            fail Error.BadRequest { msg: "invalid JSON in chat completion request" }
-        }
+        let msgs_cur = require_span_cursor(body, fields.messages, "messages")?
         let parsed_msgs = parse_chat_messages_for(msgs_cur, target)?
         let structured = parse_structured_options_fields(
             span_cursor(body, fields.functions),
@@ -340,17 +345,11 @@ pub fn parse_chat_request(body: [u8], defaults: GenerationDefaults = GenerationD
 pub fn parse_completion_request(body: [u8], defaults: GenerationDefaults = GenerationDefaults {}) -> CompletionRequest fails { Error } {
     try {
         let fields = scan_request_fields(body, "invalid JSON in completion request")?
-        let .Some(model_cur) = span_cursor(body, fields.model) else {
-            fail Error.BadRequest { msg: "invalid JSON in completion request" }
-        }
-        let model = model_cur.as_str()?
+        let model = require_span_cursor(body, fields.model, "model")?.as_str()?
         if model.is_empty() {
             fail Error.BadRequest { msg: "'model' must not be empty" }
         }
-        let .Some(prompt_cur) = span_cursor(body, fields.prompt) else {
-            fail Error.BadRequest { msg: "invalid JSON in completion request" }
-        }
-        let prompt = prompt_cur.as_str()?
+        let prompt = require_span_cursor(body, fields.prompt, "prompt")?.as_str()?
         if prompt.is_empty() {
             fail Error.BadRequest { msg: "'prompt' must be a non-empty string" }
         }
