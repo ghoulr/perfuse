@@ -4483,7 +4483,7 @@ struct Qwen3CudaState {
                     static_cast<int>(start_pos + dflash_tail_start),
                     static_cast<int>(dflash_keep_tail));
                 qwen4_dflash2_rounds->progress[static_cast<size_t>(slot_id)] = {end_ctx_len, 0, 0};
-                qwen4->dflash_aux_hidden_rows = static_cast<int>(dflash_keep_tail);
+                qwen4->dflash_aux_hidden_rows = 0;
             }
 
             // Restore normal KV pool slices and synchronize stream before returning sampled token.

@@ -5845,7 +5845,7 @@ struct Engine {
             export_layer_mask == 0;
         const auto* offload = !capture && !verify && T >= OffloadPool::PREFETCH_ROWS &&
             st.qwen4_offload && !st.qwen4_offload->layers.empty() ? st.qwen4_offload.get() : nullptr;
-        const bool use_l1_prefetch = !offload && moe_prefetch.active() &&
+        const bool use_l1_prefetch = allow_async_prefetch && !offload && moe_prefetch.active() &&
             T >= 1 && T <= moe_prefetch::MAX_PREFETCH_T;
         // Restrict adaptive tail cache bonus to pure autoregressive decode steps
         // (no multi-token causal prefill and no speculative verification drafts).

@@ -795,6 +795,23 @@ private:
                     (void)cudaMemsetAsync(ly.gpu_to_virt, 0xFF,
                                           static_cast<size_t>(ly.num_gpu_slots) * sizeof(int32_t), stream);
                 }
+                if (ly.ref_bits) {
+                    (void)cudaMemsetAsync(ly.ref_bits, 0,
+                                          static_cast<size_t>(ly.num_gpu_slots) * sizeof(uint32_t), stream);
+                }
+                if (ly.pin_epoch) {
+                    (void)cudaMemsetAsync(ly.pin_epoch, 0,
+                                          static_cast<size_t>(ly.num_gpu_slots) * sizeof(uint32_t), stream);
+                }
+                if (ly.clock_hand) {
+                    (void)cudaMemsetAsync(ly.clock_hand, 0, sizeof(uint32_t), stream);
+                }
+                if (ly.cur_epoch) {
+                    (void)cudaMemsetAsync(ly.cur_epoch, 0, sizeof(uint32_t), stream);
+                }
+                if (ly.cache_bonus) {
+                    (void)cudaMemsetAsync(ly.cache_bonus, 0, sizeof(float), stream);
+                }
             }
             if (stream) (void)cudaStreamSynchronize(stream);
             active_session = false;

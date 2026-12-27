@@ -896,7 +896,11 @@ def summarize_run(phase: str, run_idx: int, raw_results: list[dict[str, Any]]) -
     }
 
 
-def summarize_all_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
+def summarize_all_runs(
+    runs: list[dict[str, Any]],
+    *,
+    identical_prompts: bool = True,
+) -> dict[str, Any]:
     """Aggregate measured runs into top-level report summary metrics."""
     def med(key: str, digits: int = 3) -> float | None:
         vals = [float(r[key]) for r in runs if r.get(key) is not None]
@@ -961,7 +965,9 @@ def summarize_all_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
         "output_sha256_by_run": hashes_by_run,
         "output_sha256_unique": unique_hashes,
         "deterministic_across_runs": (
-            len({tuple(h) for h in hashes_by_run}) == 1 if len(runs) > 1 else None
+            len({tuple(h) for h in hashes_by_run}) == 1
+            if identical_prompts and len(runs) > 1
+            else None
         ),
     }
 
@@ -1220,7 +1226,7 @@ def main(argv: list[str]) -> int:
         if monitor is not None and resources is None:
             monitor.close()
 
-    summary = summarize_all_runs(measured)
+    summary = summarize_all_runs(measured, identical_prompts=args.shared_prefix)
     print_final_summary(summary, resources)
 
     report = {
