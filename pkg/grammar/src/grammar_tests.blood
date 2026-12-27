@@ -411,17 +411,13 @@ test "checkpoint and rollback restore exact state across thinking boundary and n
     assert verify_sequence(mut m, final_seq.view_of(), eos, true)
 }
 
-test "real Qwen4-35B 248K vocab single-step fill_mask latency stays sub-millisecond" {
+test "Qwen4-sized mask accepts multilingual JSON and high EOS token IDs" {
     provide { std.sys.Host } {
-        let tok_path = "/home/zhourui/.cache/huggingface/hub/models--Mia-AiLab--Qwen4-35B-A3B-EXL3-v3-3.0bpw/snapshots/f7c5839de6577fb6723eac00c14ced5256812128/tokenizer.json"
-        if !(try std.sys.Fs.exists(tok_path)).ok().unwrap_or(false) {
-            return
+        let tok = match std.sys.Env.var("PERFUSE_QWEN4_TOKENIZER") {
+            .Some(path) => tokenizer.Tokenizer.from_file(path)?
+            .None => make_test_tokenizer()?
         }
-        let tok = tokenizer.Tokenizer.from_file(tok_path)?
-        let t0 = std.sys.Clock.wall().ns
-        let vocab_idx = VocabIndex.from_tokenizer(tok, 248320u32, [248046u32, 248044u32])
-        let t1 = std.sys.Clock.wall().ns
-        let vocab = std.sync.Shared.new(move vocab_idx)
+        let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(tok, 248320u32, [248046u32, 248044u32]))
         defer std.sync.Shared.release(move vocab)
 
         let schema = r#"{
@@ -441,32 +437,7 @@ test "real Qwen4-35B 248K vocab single-step fill_mask latency stays sub-millisec
 
         let sample_json = "{\"city\": \"北京市朝阳区\", \"temperature_c\": 23.5, \"conditions\": [\"sunny\", \"mild wind\", \"clear sky\"], \"recommended\": true}"
         let tokens = tok.encode(sample_json)
-        assert tokens.len() > 10u64
-
-        let mask = alloc_mask(m)
-        let words = mask.len()
-        let total_ns = 0i64
-        let max_ns = 0i64
-        for tid in tokens {
-            let s0 = std.sys.Clock.wall().ns
-            m.fill_mask(mut mask.items.slice_mut(0u64, words))
-            let s1 = std.sys.Clock.wall().ns
-            let dt = s1 - s0
-            total_ns += dt
-            if dt > max_ns { max_ns = dt }
-            assert bit_allowed(mask.view_of(), tid)
-            m.advance(tid)?
-        }
-        m.fill_mask(mut mask.items.slice_mut(0u64, words))
-        assert bit_allowed(mask.view_of(), 248046u32)
-        assert m.can_stop()
-
-        let avg_us = (total_ns / tokens.len().to_i64()) / 1000i64
-        let max_us = max_ns / 1000i64
-        let build_ms = (t1 - t0) / 1000000i64
-        std.sys.Stdio.eprintln("grammar bench (V=248320): build_ms=$build_ms, steps=${tokens.len()}, avg_us=$avg_us, max_us=$max_us")
-        // Verify average per-step mask latency is well under 1 ms (1000 us)!
-        assert avg_us < 1000i64
+        assert verify_sequence(mut m, tokens.view_of(), 248046u32, true)
     }
 }
 

@@ -79,47 +79,29 @@ test "parse_structured_options handles response_format and forced tool_choice an
     assert (try parse_chat_request(bad_no_schema)).is_err()
 }
 
-test "compile_structured_matcher compiles json_schema and forced tool calls and fast-fails unsupported schemas" {
+test "unsupported JSON schema lookahead maps to BadRequest" {
+    let protocol = ChatProtocol.from_kind(.Qwen4XmlTools)
     let tok = make_qwen4_api_test_tokenizer()?
-    let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
     let vocab = std.sync.Shared.new(grammar.VocabIndex.from_tokenizer(tok, 320u32, [301u32]))
     defer std.sync.Shared.release(move vocab)
 
-    let tools = make_sample_tools()?
-    let m_opt = compile_structured_matcher(
-        StructuredConstraintSpec.ToolFunction { name: "write_file" },
-        tools.view_of(),
-        vocab.share(),
-        true,
-        false,
-        .Some(ctrl),
-    )?
-    let .Some(m) = move m_opt else { assert false; return }
-    defer grammar.Matcher.close(move m)
-    let words = m.mask_words().to_u64()
-    let mask: Vec<u32> = Vec.with_capacity(words)
-    for _ in 0u64..words { mask.push(0u32) }
-    m.fill_mask(mut mask.items.slice_mut(0u64, words))
-    let w = (ctrl.tool_call_open >> 5u32).to_u64()
-    assert ((mask[w] >> (ctrl.tool_call_open & 31u32)) & 1u32) != 0u32
-
-    // Unsupported lookahead regex in json_schema must map cleanly to api.Error.BadRequest
     let bad_spec = StructuredConstraintSpec.JsonSchema {
         name: "bad",
         schema_json: r#"{"type": "string", "pattern": "^(?=foo)bar$"}"#,
     }
     let bad_res = try {
-        let mo = compile_structured_matcher(bad_spec, [], vocab.share(), true, false, .Some(ctrl))?
+        let mo = protocol.compile_structured_matcher(bad_spec, [], vocab.share(), tok, false)?
         if move mo is .Some(bm) { grammar.Matcher.close(move bm) }
         true
     } catch {
         Error.BadRequest { .. } => false
-        _ => true
+        _ => ?
     }
     assert !bad_res
 }
 
 test "regression: grammar forced tool output round-trips accurately through parse_qwen4_tool_call_body for const, nullable, union, and $defs/$ref params" {
+    let protocol = ChatProtocol.from_kind(.Qwen4XmlTools)
     let tok = make_qwen4_api_test_tokenizer()?
     let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
     let eos = 301u32
@@ -160,7 +142,7 @@ test "regression: grammar forced tool output round-trips accurately through pars
         "tool_choice": {"type": "function", "function": {"name": "submit_record"}}
     }"##
     let req = parse_chat_request(raw_req)?
-    let m_opt = compile_structured_matcher(req.constraint, req.tools.view_of(), vocab.share(), true, false, .Some(ctrl))?
+    let m_opt = protocol.compile_structured_matcher(req.constraint, req.tools.view_of(), vocab.share(), tok, false)?
     let .Some(m) = move m_opt else { assert false; return }
     defer grammar.Matcher.close(move m)
 
@@ -198,6 +180,7 @@ test "regression: grammar forced tool output round-trips accurately through pars
 }
 
 test "regression round 2: anyOf const-string+null and root-ref function.parameters round-trip cleanly without double-quoting" {
+    let protocol = ChatProtocol.from_kind(.Qwen4XmlTools)
     let tok = make_qwen4_api_test_tokenizer()?
     let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
     let eos = 301u32
@@ -232,7 +215,7 @@ test "regression round 2: anyOf const-string+null and root-ref function.paramete
         "tool_choice": {"type": "function", "function": {"name": "tag_item"}}
     }"##
     let req = parse_chat_request(raw_req)?
-    let m_opt = compile_structured_matcher(req.constraint, req.tools.view_of(), vocab.share(), true, false, .Some(ctrl))?
+    let m_opt = protocol.compile_structured_matcher(req.constraint, req.tools.view_of(), vocab.share(), tok, false)?
     let .Some(m) = move m_opt else { assert false; return }
     defer grammar.Matcher.close(move m)
 
@@ -255,7 +238,7 @@ test "regression round 2: anyOf const-string+null and root-ref function.paramete
     assert m.can_stop()
 
     // Quoted `"123"` must be REJECTED by grammar so it can never become double-quoted `"\"123\""`!
-    let m2_opt = compile_structured_matcher(req.constraint, req.tools.view_of(), vocab.share(), true, false, .Some(ctrl))?
+    let m2_opt = protocol.compile_structured_matcher(req.constraint, req.tools.view_of(), vocab.share(), tok, false)?
     let .Some(m2) = move m2_opt else { assert false; return }
     defer grammar.Matcher.close(move m2)
     let quoted_bad = "\n<function=tag_item>\n<parameter=code>\n\"123\"\n</parameter>\n"

@@ -130,7 +130,7 @@ test "parse_chat_request parses tools, tool history, null content, and rejects u
     assert req.qwen4_messages[2].tool_calls[0].arguments[0].value_text == "foo.txt"
     assert req.qwen4_messages[3].tool_call_id == .Some("call_1")
 
-    // Unsupported options must fail cleanly with BadRequest.
+    // Forced choices require a non-empty tools list.
     let bad_required: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tool_choice":"required"}"#
     assert (try parse_chat_request(bad_required)).is_err()
 
@@ -543,7 +543,7 @@ test "loopback HTTP serves Qwen4 non-streaming and streaming tool_calls, tool hi
                 assert ch4.field("message")?.field("content")?.as_str()? == "Plain reply with <tool_call> text."
                 assert ch4.field("message")?.get_field("tool_calls")?.is_none()
 
-                // 5. Unsupported tool_choice returns 400 JSON error.
+                // 5. Required tool choice without tools returns 400.
                 let body5: [u8] = r#"{"model":"qwen4-35b-a3b","tool_choice":"required","messages":[{"role":"user","content":"hi"}]}"#
                 let r5 = test_post(port, "/v1/chat/completions", "application/json", body5)?
                 assert r5.status == 400u16

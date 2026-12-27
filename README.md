@@ -187,17 +187,20 @@ Blood 控制面与调度器测试：
 blood check && blood test
 ```
 
-原生 CUDA 数值与集成测试（按需构建并运行）：
+可设置 `PERFUSE_QWEN4_TOKENIZER` 指向真实的 Qwen4 词表文件，再运行 `BLOOD_NO_VERDICT_CACHE=1 blood test -k Qwen4-sized`。默认使用内置测试词表。
+
+原生 CUDA 数值与集成测试请串行运行，避免多个进程争用显存。设置 `DFLASH2_MODEL` 指向草稿模型目录可额外校验真实权重。并发、投机解码、DFlash2 和 Q5_K 的计时基准通过 `--bench` 开启。
 
 ```sh
 cmake --build pkg/backend_cuda/csrc/build --target \
-  check_qwen4_kv check_dflash2 check_speculative check_concurrent check_state_cache check_q5_k
+  check_qwen4_kv check_dflash2 check_speculative check_concurrent check_state_cache check_logit_mask check_q5_k
 
 pkg/backend_cuda/csrc/build/test_cuda_qwen4_kv
 pkg/backend_cuda/csrc/build/test_cuda_dflash2
 pkg/backend_cuda/csrc/build/test_cuda_speculative
 pkg/backend_cuda/csrc/build/test_cuda_concurrent
 pkg/backend_cuda/csrc/build/test_cuda_state_cache
+pkg/backend_cuda/csrc/build/test_cuda_logit_mask
 pkg/backend_cuda/csrc/build/test_cuda_q5_k --gguf "${ASR_MODEL:?请设置 GGUF 文件路径}"
 ```
 
