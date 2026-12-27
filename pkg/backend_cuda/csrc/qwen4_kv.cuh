@@ -244,7 +244,7 @@ __global__ void qsa_record_positions_kernel(
 __global__ void qsa_pool_update_kernel(
     const fp16* __restrict__ idx_qk,        // [T, (H_idx + 1) * DK]
     fp16* __restrict__ raw_k_hist,          // [pool_cap, hist_len, DK]
-    int8_t* __restrict__ pooled_k_data,     // [num_blocks * (block_size / cr), DK]
+    uint8_t* __restrict__ pooled_k_data,    // [num_blocks * (block_size / cr), DK] FP8 E4M3
     fp16* __restrict__ pooled_k_scales,     // [num_blocks * (block_size / cr)]
     const QsaRopePos* __restrict__ qsa_pos_cache, // optional [num_blocks * (block_size / cr)]
     const fp16* __restrict__ k_norm,        // [DK] (+1 bias)
@@ -328,7 +328,7 @@ __global__ void qsa_pool_update_kernel(
             out_k = (d < half_r) ? (x0 * c - x1 * sn) : (x1 * c + x0 * sn);
         }
 
-        // Symmetric per-pool int8 quantization with positive FP16 absmax/127 scale.
+        // Per-pool FP8 E4M3 quantization with positive FP16 absmax/448 scale.
         const float wmax = warp_max(fabsf(out_k));
         if (lane == 0) sums[wid] = wmax;
         __syncthreads();
@@ -341,7 +341,7 @@ __global__ void qsa_pool_update_kernel(
                     scale_h_sh = __float2half_rn(0.0f);
                     inv_scale = 0.0f;
                 } else {
-                    float raw_s = absmax * (1.0f / 127.0f);
+                    float raw_s = absmax * (1.0f / 448.0f);
                     if (raw_s > 65504.0f) raw_s = 65504.0f;
                     fp16 sh = __float2half_rn(raw_s);
                     if (__half2float(sh) == 0.0f) {
@@ -354,9 +354,9 @@ __global__ void qsa_pool_update_kernel(
         }
         __syncthreads();
 
-        int qi = __float2int_rn(out_k * inv_scale);
-        qi = max(-127, min(127, qi));
-        pooled_k_data[pool_slot * DK + d] = static_cast<int8_t>(qi);
+        const uint8_t q_fp8 = static_cast<uint8_t>(
+            __nv_cvt_float_to_fp8(out_k * inv_scale, __NV_SATFINITE, __NV_E4M3));
+        pooled_k_data[pool_slot * DK + d] = q_fp8;
         if (d == 0) {
             pooled_k_scales[pool_slot] = scale_h_sh;
         }

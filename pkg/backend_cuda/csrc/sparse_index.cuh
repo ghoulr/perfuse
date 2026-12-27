@@ -3,6 +3,7 @@
 #include "qwen4_mma.cuh"
 
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -92,12 +93,15 @@ struct LayerTopologyDesc {
 };
 
 // ============================================================================
-// Phase 1: Generalized 8-bit Symmetric Sparse Index Store (int8 + FP16 scales)
+// Phase 1: Generalized 8-bit FP8 E4M3 Sparse Index Store (uint8_t + FP16 scales)
 //
 // Exploits ReLU positive homogeneity:
 //   sum_h ReLU(q_h . (s_b * k_b)) = s_b * sum_h ReLU(q_h . k_b)   for s_b >= 0
 // so inner dot products and Tensor Core MMAs need ZERO per-element scale
 // multiplication — multiply by s_b * rsqrt(DK) once after ReLU head folding.
+// FP8 E4M3's 4-bit exponent preserves full mantissa precision on normal channels
+// even under 50x-200x RMSNorm channel outliers, while per-pool FP16 scale prevents
+// overflow for arbitrary weight magnitudes.
 // ============================================================================
 
 inline void check_sparse_cuda(cudaError_t err, const char* what) {
@@ -107,8 +111,8 @@ inline void check_sparse_cuda(cudaError_t err, const char* what) {
 }
 
 struct SparseIndexView {
-    int8_t* data = nullptr;   // [num_pools, dk], 16-byte aligned rows
-    fp16* scales = nullptr;   // [num_pools], non-negative FP16 per-pool absmax/127 scale
+    uint8_t* data = nullptr;  // [num_pools, dk] FP8 E4M3 bytes, 16-byte aligned rows
+    fp16* scales = nullptr;   // [num_pools], non-negative FP16 per-pool absmax/448 scale
     size_t num_pools = 0;
     int dk = 0;
 
@@ -118,7 +122,7 @@ struct SparseIndexView {
 };
 
 struct SparseIndexStore {
-    int8_t* data = nullptr;
+    uint8_t* data = nullptr;
     fp16* scales = nullptr;
     size_t num_pools = 0;
     int dk = 0;
@@ -174,7 +178,7 @@ struct SparseIndexStore {
         if (n_pools == 0 || head_dim <= 0 || (head_dim % 16) != 0) {
             throw std::runtime_error("SparseIndexStore: invalid geometry (require n_pools > 0 and 16-byte aligned dk)");
         }
-        const size_t d_bytes = n_pools * static_cast<size_t>(head_dim) * sizeof(int8_t);
+        const size_t d_bytes = n_pools * static_cast<size_t>(head_dim) * sizeof(uint8_t);
         const size_t s_bytes = n_pools * sizeof(fp16);
         check_sparse_cuda(cudaMalloc(&data, d_bytes), "alloc SparseIndexStore data");
         cudaError_t err = cudaMalloc(&scales, s_bytes);
@@ -197,7 +201,7 @@ struct SparseIndexStore {
     }
 
     static constexpr uint32_t data_page_bytes(uint32_t pools_per_blk, uint32_t head_dim) {
-        return pools_per_blk * head_dim * static_cast<uint32_t>(sizeof(int8_t));
+        return pools_per_blk * head_dim * static_cast<uint32_t>(sizeof(uint8_t));
     }
 
     static constexpr uint32_t scales_page_bytes(uint32_t pools_per_blk) {
@@ -212,33 +216,18 @@ struct SparseIndexStore {
 };
 
 // ============================================================================
-// Device Helpers: Fast Bit-Exact int8x4 -> (half2, half2) & Top-K Selection
+// Device Helpers: Fast FP8 E4M3x4 -> (half2, half2) & Top-K Selection
 // ============================================================================
 
-// Unpacks 4 signed int8_t bytes packed in `w` into two FP16x2 registers:
-//   h_lo = half2(int8(b0), int8(b1))
-//   h_hi = half2(int8(b2), int8(b3))
-// Uses IEEE-754 FP16 exponent 2^10 (1 ULP = 1.0): (0x6400 | (b ^ 0x80)) - 0x6480 = float(b)
-// which is 100% bit-exact for all 256 signed int8 values in [-128..127].
-__device__ __forceinline__ void unpack_i8x4_to_f16x2(uint32_t w, uint32_t& h_lo, uint32_t& h_hi) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    const uint32_t u = w ^ 0x80808080u;
-    constexpr uint32_t EXP_BIAS = 0x64006400u; // half2(1024.0, 1024.0)
-    constexpr uint32_t SUB_BIAS = 0x64806480u; // half2(1152.0, 1152.0)
-    const uint32_t lo_biased = __byte_perm(u, EXP_BIAS, 0x5150u);
-    const uint32_t hi_biased = __byte_perm(u, EXP_BIAS, 0x5352u);
-    asm("sub.f16x2 %0, %1, %2;" : "=r"(h_lo) : "r"(lo_biased), "r"(SUB_BIAS));
-    asm("sub.f16x2 %0, %1, %2;" : "=r"(h_hi) : "r"(hi_biased), "r"(SUB_BIAS));
-#else
-    const int8_t b0 = static_cast<int8_t>(w & 0xFFu);
-    const int8_t b1 = static_cast<int8_t>((w >> 8) & 0xFFu);
-    const int8_t b2 = static_cast<int8_t>((w >> 16) & 0xFFu);
-    const int8_t b3 = static_cast<int8_t>(w >> 24);
-    const __half2 lo = __floats2half2_rn(static_cast<float>(b0), static_cast<float>(b1));
-    const __half2 hi = __floats2half2_rn(static_cast<float>(b2), static_cast<float>(b3));
-    h_lo = *reinterpret_cast<const uint32_t*>(&lo);
-    h_hi = *reinterpret_cast<const uint32_t*>(&hi);
-#endif
+// Unpacks 4 FP8 E4M3 bytes packed in `w` into two FP16x2 registers:
+//   h_lo = half2(e4m3(b0), e4m3(b1))
+//   h_hi = half2(e4m3(b2), e4m3(b3))
+// On sm_89+, lowers directly to two hardware `cvt.rn.f16x2.e4m3x2` instructions.
+__device__ __forceinline__ void unpack_fp8x4_to_f16x2(uint32_t w, uint32_t& h_lo, uint32_t& h_hi) {
+    const __half2_raw r0 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w & 0xFFFFu), __NV_E4M3);
+    const __half2_raw r1 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w >> 16), __NV_E4M3);
+    h_lo = *reinterpret_cast<const uint32_t*>(&r0);
+    h_hi = *reinterpret_cast<const uint32_t*>(&r1);
 }
 
 // One 256-thread block. Emit scores above the cutoff first, then ties.
@@ -396,9 +385,9 @@ inline int qsa_chunk_tokens(bool tiered_active, size_t max_pools) {
 // once inside fold_4heads after ReLU head folding.
 // Graph-safe: reads query_starts and context_lens on device.
 __global__ void qsa_score_pools_d128_h4_mma_kernel(
-    const fp16* __restrict__ idx_q,            // [T, 4, 128]
-    const int8_t* __restrict__ pooled_k_data,  // [num_blocks * pools_per_blk, 128]
-    const fp16* __restrict__ pooled_k_scales,  // [num_blocks * pools_per_blk]
+    const fp16* __restrict__ idx_q,             // [T, 4, 128]
+    const uint8_t* __restrict__ pooled_k_data,  // [num_blocks * pools_per_blk, 128] FP8 E4M3
+    const fp16* __restrict__ pooled_k_scales,   // [num_blocks * pools_per_blk]
     const uint32_t* __restrict__ query_starts,
     const uint32_t* __restrict__ context_lens,
     const int32_t* __restrict__ block_tables,
@@ -548,19 +537,19 @@ __global__ void qsa_score_pools_d128_h4_mma_kernel(
                 uint32_t w0, w1, w2, w3;
                 qwen4::ldmatrix_x4(w0, w1, w2, w3, &smem_k[cur][lane][j ^ li]);
                 uint32_t b0, b1;
-                unpack_i8x4_to_f16x2(w0, b0, b1);
+                unpack_fp8x4_to_f16x2(w0, b0, b1);
                 qwen4::mma_m16n8k16_f16(
                     acc[0][0], acc[0][1], acc[0][2], acc[0][3],
                     q_reg[j][0], q_reg[j][1], q_reg[j][2], q_reg[j][3], b0, b1);
-                unpack_i8x4_to_f16x2(w1, b0, b1);
+                unpack_fp8x4_to_f16x2(w1, b0, b1);
                 qwen4::mma_m16n8k16_f16(
                     acc[1][0], acc[1][1], acc[1][2], acc[1][3],
                     q_reg[j][0], q_reg[j][1], q_reg[j][2], q_reg[j][3], b0, b1);
-                unpack_i8x4_to_f16x2(w2, b0, b1);
+                unpack_fp8x4_to_f16x2(w2, b0, b1);
                 qwen4::mma_m16n8k16_f16(
                     acc[2][0], acc[2][1], acc[2][2], acc[2][3],
                     q_reg[j][0], q_reg[j][1], q_reg[j][2], q_reg[j][3], b0, b1);
-                unpack_i8x4_to_f16x2(w3, b0, b1);
+                unpack_fp8x4_to_f16x2(w3, b0, b1);
                 qwen4::mma_m16n8k16_f16(
                     acc[3][0], acc[3][1], acc[3][2], acc[3][3],
                     q_reg[j][0], q_reg[j][1], q_reg[j][2], q_reg[j][3], b0, b1);
@@ -620,9 +609,9 @@ __global__ void qsa_score_pools_d128_h4_mma_kernel(
 // Each of 16 half-warp lanes loads 8 int8_t via uint2 (8 B instead of 16 B -> 2x HBM reduction).
 // Graph-safe: reads sequence context_lens on device and partitions pools across gridDim.x.
 __global__ void qsa_score_pools_d128_h4_kernel(
-    const fp16* __restrict__ idx_q,           // [T, 4, 128]
-    const int8_t* __restrict__ pooled_k_data, // [num_blocks * pools_per_blk, 128]
-    const fp16* __restrict__ pooled_k_scales, // [num_blocks * pools_per_blk]
+    const fp16* __restrict__ idx_q,            // [T, 4, 128]
+    const uint8_t* __restrict__ pooled_k_data, // [num_blocks * pools_per_blk, 128] FP8 E4M3
+    const fp16* __restrict__ pooled_k_scales,  // [num_blocks * pools_per_blk]
     const uint32_t* __restrict__ query_starts,
     const uint32_t* __restrict__ context_lens,
     const int32_t* __restrict__ block_tables,
@@ -685,15 +674,14 @@ __global__ void qsa_score_pools_d128_h4_kernel(
         const uint2 kraw = reinterpret_cast<const uint2*>(
             pooled_k_data + pool_slot * 128)[slane];
 
-        float kf[8];
-        kf[0] = static_cast<float>(static_cast<int8_t>(kraw.x & 0xFFu));
-        kf[1] = static_cast<float>(static_cast<int8_t>((kraw.x >> 8) & 0xFFu));
-        kf[2] = static_cast<float>(static_cast<int8_t>((kraw.x >> 16) & 0xFFu));
-        kf[3] = static_cast<float>(static_cast<int8_t>(kraw.x >> 24));
-        kf[4] = static_cast<float>(static_cast<int8_t>(kraw.y & 0xFFu));
-        kf[5] = static_cast<float>(static_cast<int8_t>((kraw.y >> 8) & 0xFFu));
-        kf[6] = static_cast<float>(static_cast<int8_t>((kraw.y >> 16) & 0xFFu));
-        kf[7] = static_cast<float>(static_cast<int8_t>(kraw.y >> 24));
+        uint32_t h0, h1_u, h2_u, h3_u;
+        unpack_fp8x4_to_f16x2(kraw.x, h0, h1_u);
+        unpack_fp8x4_to_f16x2(kraw.y, h2_u, h3_u);
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1_u));
+        const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&h2_u));
+        const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&h3_u));
+        float kf[8] = {f0.x, f0.y, f1.x, f1.y, f2.x, f2.y, f3.x, f3.y};
 
         float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
         #pragma unroll
@@ -761,9 +749,9 @@ __global__ void qsa_select_topk_kernel(
 // Scores all visible complete pools and selects exact top-block_topk pools (score desc, index asc).
 // Grid: chunk_T, Block: 256.
 __global__ void qsa_select_blocks_kernel(
-    const fp16* __restrict__ idx_q,           // [T, H_idx, DK]
-    const int8_t* __restrict__ pooled_k_data, // [num_blocks * pools_per_blk, DK]
-    const fp16* __restrict__ pooled_k_scales, // [num_blocks * pools_per_blk]
+    const fp16* __restrict__ idx_q,            // [T, H_idx, DK]
+    const uint8_t* __restrict__ pooled_k_data, // [num_blocks * pools_per_blk, DK] FP8 E4M3
+    const fp16* __restrict__ pooled_k_scales,  // [num_blocks * pools_per_blk]
     const uint32_t* __restrict__ query_starts,
     const uint32_t* __restrict__ context_lens,
     const int32_t* __restrict__ block_tables,
@@ -805,14 +793,15 @@ __global__ void qsa_select_blocks_kernel(
     for (int b = tid; b < nb_q; b += blockDim.x) {
         const int phys_blk = bt[b / pools_per_blk];
         const size_t pool_slot = static_cast<size_t>(phys_blk) * pools_per_blk + (b % pools_per_blk);
-        const int8_t* kp = pooled_k_data + pool_slot * DK;
+        const uint8_t* kp = pooled_k_data + pool_slot * DK;
         const float k_scale = __half2float(pooled_k_scales[pool_slot]);
         float total = 0.0f;
         for (int h = 0; h < H_idx; ++h) {
             float dot = 0.0f;
             const float* qh = sh_q + h * DK;
             for (int d = 0; d < DK; ++d) {
-                dot = fmaf(qh[d], static_cast<float>(kp[d]), dot);
+                const __half_raw hr = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(kp[d]), __NV_E4M3);
+                dot = fmaf(qh[d], __half2float(*reinterpret_cast<const __half*>(&hr)), dot);
             }
             if (dot > 0.0f) total += dot;
         }

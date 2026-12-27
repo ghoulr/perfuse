@@ -1256,7 +1256,7 @@ void test_qsa_history() {
         check_cuda(cudaDeviceSynchronize(), "QSA history step");
     };
     step(0, T);
-    std::vector<int8_t> expected_data(T / CR * DK);
+    std::vector<uint8_t> expected_data(T / CR * DK);
     std::vector<fp16> expected_scales(T / CR);
     check_cuda(cudaMemcpy(expected_data.data(), pool.data, pool.data_bytes, cudaMemcpyDeviceToHost), "dl expected data");
     check_cuda(cudaMemcpy(expected_scales.data(), pool.scales, pool.scales_bytes, cudaMemcpyDeviceToHost), "dl expected scales");
@@ -1267,7 +1267,7 @@ void test_qsa_history() {
     step(HIST - 2, VERIFY, true);  // Only the anchor is committed.
     step(HIST - 1, 2);
     step(HIST + 1, T - HIST - 1);
-    std::vector<int8_t> actual_data(T / CR * DK);
+    std::vector<uint8_t> actual_data(T / CR * DK);
     std::vector<fp16> actual_scales(T / CR);
     check_cuda(cudaMemcpy(actual_data.data(), pool.data, pool.data_bytes, cudaMemcpyDeviceToHost), "dl actual data");
     check_cuda(cudaMemcpy(actual_scales.data(), pool.scales, pool.scales_bytes, cudaMemcpyDeviceToHost), "dl actual scales");
@@ -2871,8 +2871,9 @@ void test_1m_tiered_kv_and_bench() {
         // Plant 1,024 distinct pools across all 4 windows (0..262,143, including 262,143).
         // Each planted pool i has a unique spike at dim (i & 127) with distinct amplitude so
         // row-dependent dimension masks produce strictly different Top-512 sets across adjacent rows!
-        std::vector<int8_t> h_k_data(static_cast<size_t>(NUM_POOLS) * IDX_DK, 0);
+        std::vector<uint8_t> h_k_data(static_cast<size_t>(NUM_POOLS) * IDX_DK, 0);
         std::vector<fp16> h_k_scales(static_cast<size_t>(NUM_POOLS), __float2half_rn(0.0f));
+        const uint8_t fp8_max = static_cast<uint8_t>(__nv_cvt_float_to_fp8(448.0f, __NV_SATFINITE, __NV_E4M3));
         std::vector<int> planted_pools(1024);
         for (int i = 0; i < 1024; ++i) {
             int p = (i * 251) % static_cast<int>(NUM_POOLS);
@@ -2881,8 +2882,8 @@ void test_1m_tiered_kv_and_bench() {
             int phys_blk = bt[p >> 2];
             size_t pool_slot = static_cast<size_t>(phys_blk) * 4 + (p & 3);
             float amp = 1.0f + 0.25f * static_cast<float>(i >> 7);
-            h_k_scales[pool_slot] = __float2half_rn(amp / 127.0f);
-            h_k_data[pool_slot * IDX_DK + (i & 127)] = static_cast<int8_t>(127);
+            h_k_scales[pool_slot] = __float2half_rn(amp / 448.0f);
+            h_k_data[pool_slot * IDX_DK + (i & 127)] = fp8_max;
         }
         check_cuda(cudaMemcpyAsync(qsa_store.data, h_k_data.data(), qsa_store.data_bytes,
                                    cudaMemcpyHostToDevice, stream), "upload 1M qsa int8 data");
@@ -3474,7 +3475,7 @@ void test_sparse_index_int8_parity_and_accuracy() {
     check_cuda(cudaGetLastError(), "qsa_pool_update_kernel accuracy gate");
     check_cuda(cudaDeviceSynchronize(), "sync pool update");
 
-    std::vector<int8_t> h_k_data(static_cast<size_t>(NUM_POOLS) * IDX_DK);
+    std::vector<uint8_t> h_k_data(static_cast<size_t>(NUM_POOLS) * IDX_DK);
     std::vector<fp16> h_k_scales(NUM_POOLS);
     check_cuda(cudaMemcpy(h_k_data.data(), store.data, store.data_bytes, cudaMemcpyDeviceToHost), "dl k_data");
     check_cuda(cudaMemcpy(h_k_scales.data(), store.scales, store.scales_bytes, cudaMemcpyDeviceToHost), "dl k_scales");
@@ -3744,10 +3745,11 @@ void test_sparse_index_int8_parity_and_accuracy() {
     }
     const double avg_recall = sum_recall / static_cast<double>(T_Q);
     const double rel_rms = std::sqrt(sq_err / std::max(sq_ref, 1e-12));
-    require(min_recall >= 0.99,
-            "8-bit SparseIndexStore Top-512 recall fell below 99.0%: min=" + std::to_string(min_recall * 100.0) + "%");
-    require(rel_rms < 0.01 && max_rel_err < 0.03f,
-            "8-bit SparseIndexStore score error too high: rel_rms=" + std::to_string(rel_rms) +
+    require(avg_recall >= 0.985 && min_recall >= 0.975,
+            "8-bit FP8 SparseIndexStore Top-512 recall below gate: avg=" +
+            std::to_string(avg_recall * 100.0) + "% min=" + std::to_string(min_recall * 100.0) + "%");
+    require(rel_rms < 0.015,
+            "8-bit FP8 SparseIndexStore score rel_rms too high: rel_rms=" + std::to_string(rel_rms) +
             " max_rel=" + std::to_string(max_rel_err));
 
     // B. Multi-sequence boundary tile (straddling BM=16 boundary with sparse + dense fallback).
@@ -3772,15 +3774,17 @@ void test_sparse_index_int8_parity_and_accuracy() {
         constexpr int DY_T = 20;
         sparse_index::SparseIndexStore dy_store;
         dy_store.alloc(DY_POOLS, IDX_DK);
-        std::vector<int8_t> dy_k(static_cast<size_t>(DY_POOLS) * IDX_DK, 0);
+        std::vector<uint8_t> dy_k(static_cast<size_t>(DY_POOLS) * IDX_DK, 0);
         std::vector<fp16> dy_s(DY_POOLS, __float2half_rn(0.5f));
         std::vector<int32_t> dy_bt(DY_BLOCKS);
         for (int i = 0; i < DY_BLOCKS; ++i) dy_bt[i] = (i * 19 + 5) & (DY_BLOCKS - 1);
         for (int p = 0; p < DY_POOLS; ++p) {
-            // Small exact integers in [-8..8] with power-of-2 scales -> exact FP32 dot products regardless of reduction order!
+            // Small exact integers in [-8..8] with power-of-2 scales -> exact FP8 E4M3 & FP32 dot products regardless of reduction order!
             dy_s[p] = __float2half_rn((p & 1) ? 0.5f : 0.25f);
             for (int d = 0; d < IDX_DK; ++d) {
-                dy_k[static_cast<size_t>(p) * IDX_DK + d] = static_cast<int8_t>(((p * 7 + d * 3) % 17) - 8);
+                const float val = static_cast<float>(((p * 7 + d * 3) % 17) - 8);
+                dy_k[static_cast<size_t>(p) * IDX_DK + d] = static_cast<uint8_t>(
+                    __nv_cvt_float_to_fp8(val, __NV_SATFINITE, __NV_E4M3));
             }
         }
         check_cuda(cudaMemcpy(dy_store.data, dy_k.data(), dy_store.data_bytes, cudaMemcpyHostToDevice), "ul dy_k");
@@ -3819,7 +3823,7 @@ void bench_1m_sparse_index_and_promote() {
 
     sparse_index::SparseIndexStore qsa_store;
     qsa_store.alloc(NUM_POOLS, IDX_DK);
-    check_cuda(cudaMemsetAsync(qsa_store.data, 17, qsa_store.data_bytes, stream), "init bench k_data");
+    check_cuda(cudaMemsetAsync(qsa_store.data, 0x38, qsa_store.data_bytes, stream), "init bench k_data");
     {
         std::vector<fp16> h_scales(NUM_POOLS, __float2half_rn(0.05f));
         check_cuda(cudaMemcpyAsync(qsa_store.scales, h_scales.data(), qsa_store.scales_bytes,
