@@ -74,6 +74,7 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_kv.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/sparse_index.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/tiered_slot_cache.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tiered_prefetch.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_moe_cache.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_offload.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_grouped_prefill.cuh"
@@ -136,7 +137,7 @@ function(add_perfuse_cuda_so_test name)
 endfunction()
 
 add_perfuse_cuda_so_test(qwen4_kv
-    sparse_index.cuh qwen4_kv.cuh tiered_slot_cache.cuh qwen4_mma.cuh qwen4_attn.cuh qwen4_ngram.cuh speculative_graph.cuh)
+    sparse_index.cuh qwen4_kv.cuh tiered_slot_cache.cuh tiered_prefetch.cuh qwen4_mma.cuh qwen4_attn.cuh qwen4_ngram.cuh speculative_graph.cuh)
 add_perfuse_cuda_so_test(moe_cache
     qwen4_moe_cache.cuh tiered_slot_cache.cuh qwen4_kv.cuh perfuse_cuda_ops.h)
 add_perfuse_cuda_so_test(moe_prefetch

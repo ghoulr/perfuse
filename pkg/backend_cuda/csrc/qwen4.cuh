@@ -2924,6 +2924,7 @@ struct Engine {
     uint32_t tiered_kv_blocks = 0;
     std::vector<tiered_cache::TieredKvLayer> tiered_kv; // [num_full_layers] when tiered_kv_active()
     tiered_cache::TieredPromoteScratch tiered_promote_scratch;
+    tiered_prefetch::TieredPrefetchEngine tiered_prefetch;
 
     bool tiered_kv_active() const {
         return use_int4_kv && tiered_kv_blocks > 0;
@@ -3005,7 +3006,8 @@ struct Engine {
     size_t recurrent_slot_bytes() const {
         return static_cast<size_t>(num_gdn_layers) * (gdn_conv_slot_bytes() + gdn_rec_slot_bytes())
              + ple_conv_slot_bytes()
-             + static_cast<size_t>(num_full_layers) * qsa_raw_k_slot_bytes();
+             + static_cast<size_t>(num_full_layers) * qsa_raw_k_slot_bytes()
+             + tiered_prefetch.pool_slot_bytes();
     }
 
     size_t grow_transient_bytes(int target_cap) const {
@@ -3020,6 +3022,9 @@ struct Engine {
         }
         if (qsa_active && num_full_layers > 0) {
             peak = std::max(peak, cap * qsa_raw_k_slot_bytes());
+        }
+        if (tiered_prefetch.active()) {
+            peak = std::max(peak, cap * tiered_prefetch.pool_slot_bytes());
         }
         return peak;
     }
@@ -3042,6 +3047,7 @@ struct Engine {
     }
 
     ~Engine() {
+        tiered_prefetch.destroy();
         if (ple_stream) {
             cudaStreamSynchronize(ple_stream);
             cudaStreamDestroy(ple_stream);
@@ -3705,6 +3711,9 @@ struct Engine {
         if (needed <= pool_capacity) return;
         invalidate_decode();
         if (ple_stream) check_cuda(cudaStreamSynchronize(ple_stream), "sync ple before pool grow");
+        if (tiered_prefetch.active()) {
+            check_cuda(cudaStreamSynchronize(tiered_prefetch.prefetch_stream), "sync prefetch before pool grow");
+        }
         int new_cap = next_pool_capacity(pool_capacity, needed);
         // Reserve full capacity upfront so slot pushes during growth and release_seq never allocate.
         free_slots.reserve(static_cast<size_t>(new_cap));
@@ -3759,6 +3768,9 @@ struct Engine {
                 qsa_raw_k_hist[i] = std::move(nq);
             }
         }
+        if (tiered_prefetch.active()) {
+            tiered_prefetch.grow_pool(new_cap, stream);
+        }
         for (int i = new_cap - 1; i >= pool_capacity; --i) {
             free_slots.push_back(i);
         }
@@ -3773,6 +3785,7 @@ struct Engine {
         for (auto& buf : gdn_rec_states) buf.reset();
         ple_conv_state.reset();
         for (auto& buf : qsa_raw_k_hist) buf.reset();
+        tiered_prefetch.reset_pool();
         ple_hist_pool.clear();
         free_slots.clear();
         pool_capacity = 0;
@@ -3782,6 +3795,9 @@ struct Engine {
         if (!seq_map.empty() || pool_capacity <= keep_slots) return;
         check_cuda(cudaStreamSynchronize(stream), "sync stream before recurrent pool trim");
         if (ple_stream) check_cuda(cudaStreamSynchronize(ple_stream), "sync ple stream before recurrent pool trim");
+        if (tiered_prefetch.active()) {
+            check_cuda(cudaStreamSynchronize(tiered_prefetch.prefetch_stream), "sync prefetch stream before recurrent pool trim");
+        }
         reset_recurrent_pool_if_idle();
         if (keep_slots > 0) {
             grow_recurrent_pool(keep_slots, stream);
@@ -3795,6 +3811,8 @@ struct Engine {
             grow_recurrent_pool(pool_capacity + 1, stream);
         }
         int slot = free_slots.back();
+        // Clear any stale predictor state before reusing a sequence slot (new seq, prefix or checkpoint restore).
+        tiered_prefetch.invalidate_slot(slot, stream);
         SeqRecurrentSlot s;
         s.slot_idx = slot;
         auto [inserted, _] = seq_map.emplace(seq_id, std::move(s));
@@ -4329,6 +4347,20 @@ struct Engine {
             }
         }
 
+        if (tiered_kv_active() && qsa_active) {
+            const uint32_t slot_tokens = tiered_slot_tokens(block_size);
+            const int max_gpu_slots = static_cast<int>(tiered_kv_blocks * (block_size / slot_tokens));
+            tiered_prefetch.init(
+                topology,
+                static_cast<int>(cfg.indexer_n_heads),
+                static_cast<int>(cfg.indexer_head_dim),
+                qsa_block_topk,
+                qsa_sparse_threshold,
+                max_gpu_slots);
+        } else {
+            tiered_prefetch.destroy();
+        }
+
         if (num_gdn_layers > 0) {
             check_cuda(gdn_prefill::configure_chunk_scan_d128(), "configure GDN chunk scan shared memory");
         }
@@ -4483,6 +4515,11 @@ struct Engine {
         moved |= d_seq_slots.ensure(num_seqs * sizeof(int32_t));
         moved |= d_seq_resets.ensure(num_seqs * sizeof(uint8_t));
         moved |= st.d_meta_packed.ensure(StepMetadata::bytes(meta_T, NS, num_seqs, bt_elems));
+        if (tiered_prefetch.active() && num_seqs > 0) {
+            const int max_pools = static_cast<int>(std::max<size_t>(1, qsa_effective_cap / cfg.indexer_compress_ratio));
+            const int pf_seqs = std::min<int>(static_cast<int>(num_seqs), tiered_prefetch::MAX_PREFETCH_TOKENS);
+            moved |= tiered_prefetch.ensure_step_scratch(pf_seqs, max_pools);
+        }
         if (moved) invalidate_decode();
     } catch (...) {
         // Target and MTP share buffers. A failed allocation can free a captured pointer.
@@ -4981,7 +5018,9 @@ struct Engine {
         bool int8 = false,
         bool compact = false,
         const tiered_cache::TieredKvLayerView* tiered = nullptr,
-        int dflash_tap_slot_idx = -1
+        int dflash_tap_slot_idx = -1,
+        bool async_prefetched = false,
+        int kv_layer_idx = -1
     ) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int NH = static_cast<int>(model_cfg.num_attention_heads);
@@ -5006,9 +5045,15 @@ struct Engine {
         project_rows(st, ly.q_proj, T, H, sublayer_in.as<fp16>(), fa.qg, int8, verify);
         project_kv(st, ly, fa, T, H, verify);
 
+        const bool is_tiered = use_int4_kv && tiered != nullptr && tiered->valid();
+        if (async_prefetched && kv_layer_idx >= 0) {
+            // Join cross-layer async prefetch before write_attention_cache reads virt_to_gpu
+            // and writes to gpu_k/gpu_v (zero hazard with prefetch_stream promotions).
+            tiered_prefetch.wait_ready(st.stream, kv_layer_idx);
+        }
+
         write_attention_cache(st, ly, meta, fa, layer_k_cache, layer_v_cache, T, NH, image_grid, tiered);
 
-        const bool is_tiered = use_int4_kv && tiered != nullptr && tiered->valid();
         int qsa_max_pools = 0;
         int qsa_score_t_offset = 0;
         if (qsa_active) {
@@ -5028,6 +5073,13 @@ struct Engine {
                     idx_h, idx_dk, static_cast<int>(cfg.rotary_dim), eps, image_grid, cfg.mrope_h, cfg.mrope_w);
                 check_cuda(cudaGetLastError(), "qsa_stage_rope_q_kernel");
 
+                if (kv_layer_idx >= 0 && tiered_prefetch.active()) {
+                    // Save each sequence's last-token roped indexer Q (including on prefill chunks)
+                    // so the very next step's L_trigger async prefetch has a valid Level-1 predictor.
+                    tiered_prefetch.save_prev_idx_q(
+                        st.stream, kv_layer_idx, fa.qsa_q, meta.starts, seq_slots_dev, num_seqs);
+                }
+
                 qsa_max_pools = static_cast<int>(std::max<size_t>(1, qsa_effective_cap / cr));
                 const int qsa_chunk = qsa_chunk_tokens();
                 qsa_score_t_offset = (T > 0) ? (((T - 1) / qsa_chunk) * qsa_chunk) : 0;
@@ -5046,7 +5098,7 @@ struct Engine {
             }
         }
 
-        if (is_tiered) {
+        if (is_tiered && !async_prefetched) {
             tiered_cache::launch_promote_kv(
                 st.stream, *tiered, tiered_promote_scratch,
                 meta.starts, meta.contexts, meta.tables,
@@ -5571,7 +5623,8 @@ struct Engine {
         bool int8,
         bool compact,
         bool decode_math,
-        int tap_slot
+        int tap_slot,
+        bool layer_async_prefetched = false
     ) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int NK = static_cast<int>(cfg.linear_num_key_heads);
@@ -5593,7 +5646,8 @@ struct Engine {
                 decode_math ? AttentionPass::Verify : AttentionPass::Target,
                 media ? media->grid : nullptr, qsa_pos_cache.as<QsaRopePos>(),
                 pending_apply, fuse_hc_apply, int8, compact,
-                is_tiered ? &tiered_view : nullptr, tap_slot);
+                is_tiered ? &tiered_view : nullptr, tap_slot,
+                layer_async_prefetched, ly.full_idx);
             return;
         }
 
@@ -5791,8 +5845,33 @@ struct Engine {
         };
         if (offload) prefetch_staged_layer(0);
 
+        if (tiered_prefetch.active()) {
+            tiered_prefetch.clear_reset_slots(st.stream, seq_slots_dev, seq_resets_dev, num_seqs);
+        }
+        const bool run_async_prefetch = tiered_prefetch.active() &&
+            tiered_prefetch::TieredPrefetchEngine::eligible_for_step(T, max_q_len, num_seqs, use_qsa_sparse);
+        const int prefetch_max_pools = run_async_prefetch
+            ? static_cast<int>(std::max<size_t>(1, qsa_effective_cap / cfg.indexer_compress_ratio))
+            : 0;
+
         for (uint32_t l = 0; l < model_cfg.num_hidden_layers; ++l) {
             if (offload) prefetch_staged_layer(l + 1);
+            if (run_async_prefetch) {
+                const int trig_kv = tiered_prefetch.trigger_kv_for_layer(static_cast<int>(l));
+                if (trig_kv >= 0) {
+                    const auto pf_tiered_view = tiered_kv[trig_kv].view();
+                    tiered_prefetch.trigger_async_prefetch(
+                        st.stream, trig_kv,
+                        pf_tiered_view, qsa_pooled_k[trig_kv].view(),
+                        meta.starts, meta.contexts, meta.tables,
+                        seq_slots_dev, seq_resets_dev,
+                        num_seqs, max_blocks_stride, prefetch_max_pools,
+                        static_cast<int>(model_cfg.num_key_value_heads),
+                        static_cast<int>(st.block_size),
+                        static_cast<int>(cfg.indexer_compress_ratio),
+                        attn_tc_prefill_ok);
+                }
+            }
             // PLE injection ahead of ple_layer_idx
             if (has_ple && static_cast<int32_t>(l) == cfg.ple_layer_idx) {
                 cudaEvent_t ready_ev = verify ? verify->ple_ready_event : ple_ready[slot_idx];
@@ -5840,11 +5919,13 @@ struct Engine {
             const int tap_slot = (dflash_num_taps > 0 && l < 64u) ? dflash_tap_slot[l] : -1;
 
             // --- Attention / GDN sublayer ---
+            const bool layer_async_prefetched =
+                run_async_prefetch && ly.is_full && tiered_prefetch.has_async_trigger_for_kv(ly.full_idx);
             run_decoder_layer_attn_gdn(
                 st, ly, streams_buf.as<float>(), meta, seq_slots_dev, seq_resets_dev,
                 T, num_seqs, max_blocks_stride, use_qsa_sparse, max_q_len,
                 capture, verify, media, pending_apply, fuse_hc_apply,
-                int8, compact, decode_math, tap_slot);
+                int8, compact, decode_math, tap_slot, layer_async_prefetched);
 
             // --- MoE MLP sublayer ---
             const bool export_this_layer = (export_layer_mask != 0) && (((export_layer_mask >> l) & 1ULL) != 0);

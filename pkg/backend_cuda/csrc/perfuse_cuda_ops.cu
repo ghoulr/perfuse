@@ -1819,6 +1819,7 @@ struct StepMetadata {
 #include "eagle.cuh"
 #include "qwen4_kv.cuh"
 #include "tiered_slot_cache.cuh"
+#include "tiered_prefetch.cuh"
 #include "qwen4_moe_cache.cuh"
 #include "qwen4_offload.cuh"
 #include "qwen4.cuh"
@@ -2096,6 +2097,7 @@ struct Qwen3CudaState {
             for (const auto& b : qwen4->gdn_rec_states) total += b.bytes;
             total += qwen4->ple_conv_state.bytes;
             for (const auto& b : qwen4->qsa_raw_k_hist) total += b.bytes;
+            total += qwen4->tiered_prefetch.pool_allocated_bytes();
             if (qwen4_mtp && qwen4_mtp->initialized) {
                 total += qwen4_mtp->carry_hidden.bytes;
                 total += qwen4_mtp->qsa_raw_k_hist.bytes;
@@ -2188,6 +2190,9 @@ struct Qwen3CudaState {
             cudaStreamDestroy(copy_stream);
         }
         if (qwen4 && qwen4->ple_stream) cudaStreamSynchronize(qwen4->ple_stream);
+        if (qwen4 && qwen4->tiered_prefetch.prefetch_stream) {
+            cudaStreamSynchronize(qwen4->tiered_prefetch.prefetch_stream);
+        }
         ckpt_pool.destroy();
         kv_pool.destroy();
         qwen4_dflash2_rounds.reset();
