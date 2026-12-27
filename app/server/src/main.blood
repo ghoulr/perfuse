@@ -1,6 +1,6 @@
 namespace server
 
-priv const HELP: str = r#"Usage: perfuse-server --model DIR [options]
+priv const HELP: str = r#"Usage: perfuse --model DIR [options]
   --model-id NAME            Override the served model name
   --host HOST --port PORT    Bind to localhost, 127.0.0.1 or 0.0.0.0 (default 127.0.0.1:8000)
   --concurrent auto|N        Optional concurrency cap (default auto: elastic VRAM/KV-driven)
@@ -285,7 +285,7 @@ priv fn run_server(
         } else {
             "mtp=${engine_cfg.mtp_draft_steps}"
         }
-        std.sys.Stdio.eprintln("perfuse-server: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, concurrent=$concurrent_label, kv=${cfg.kv_cache_dtype}, kv_cache_tokens=${plan.total_kv_tokens}, gpu_kv_tokens=${plan.gpu_kv_tokens}, active_kv_tokens=$active_kv_tokens, host_l2_tokens=${plan.host_l2_tokens}, tiered_kv=${model.is_tiered_kv()}, $spec_label, vision=${model.supports_images()}, fp8=${cfg.use_fp8}, prefill=${cfg.prefill}, offload_mib=${cfg.offload_mib})")
+        std.sys.Stdio.eprintln("perfuse: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, concurrent=$concurrent_label, kv=${cfg.kv_cache_dtype}, kv_cache_tokens=${plan.total_kv_tokens}, gpu_kv_tokens=${plan.gpu_kv_tokens}, active_kv_tokens=$active_kv_tokens, host_l2_tokens=${plan.host_l2_tokens}, tiered_kv=${model.is_tiered_kv()}, $spec_label, vision=${model.supports_images()}, fp8=${cfg.use_fp8}, prefill=${cfg.prefill}, offload_mib=${cfg.offload_mib})")
         (move model, tok, engine_cfg)
     } catch {
         e => {
@@ -347,11 +347,11 @@ pub fn main() -> u8 {
             0u8
         } catch {
             std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("perfuse-server: failed to write help")
+                std.sys.Stdio.eprintln("perfuse: failed to write help")
                 1u8
             }
             e => {
-                std.sys.Stdio.eprintln("perfuse-server error: $e")
+                std.sys.Stdio.eprintln("perfuse error: $e")
                 1u8
             }
         }

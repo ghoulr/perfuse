@@ -82,27 +82,6 @@ pub fn parse_optional_token_count(val: str, flag: str, allow_auto: bool) -> u64 
     tokens
 }
 
-/// Parses a token-count CLI flag into KV blocks (rounded up to `KV_BLOCK_SIZE`).
-/// When `allow_zero` is true, `0` and `auto` both resolve to `0` (automatic).
-pub fn parse_kv_blocks_from_tokens(val: str, flag: str, allow_zero: bool) -> u32 fails { EngineError } {
-    if allow_zero && val.trim() == "auto" {
-        return 0u32
-    }
-    let tokens = parse_token_count(val, flag)?
-    if tokens == 0u64 {
-        if allow_zero {
-            return 0u32
-        }
-        fail EngineError.InvalidConfig { msg: "$flag must be positive" }
-    }
-    let bs = KV_BLOCK_SIZE.to_u64()
-    let blocks = (tokens - 1u64) / bs + 1u64
-    if blocks > MAX_KV_BLOCKS.to_u64() {
-        fail EngineError.InvalidConfig { msg: "$flag exceeds maximum KV capacity: $val" }
-    }
-    blocks.to_u32()
-}
-
 /// Parses `--mtp` value (`auto`, `0`/`off`/`none`, or `1..MAX_MTP_DRAFTS`) into `(enabled, fixed_drafts)`.
 pub fn parse_mtp_value(val: str) -> (bool, u32) fails { EngineError } {
     let s = val.trim()

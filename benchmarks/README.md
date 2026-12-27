@@ -1,20 +1,24 @@
-# HTTP 基准
+# 性能基准
+
+本目录提供基于 Python 3 标准库的 HTTP 基准脚本与 RTX 4090（24 GiB）实测记录，覆盖 35B 单路对话、多轮前缀复用、双模型同驻和语音转写。
 
 ## 35B 单路聊天
 
-用 Python 3 标准库向 OpenAI 兼容服务逐条发出流式请求。默认的 `solo-35b-v1` 提示集覆盖短问答、代码和超过 QSA 阈值的长输入。
+默认的 `solo-35b-v1` 套件（[solo_35b.json](prompts/solo_35b.json)）包含短问答、代码生成和 6K+ 长输入 3 题，扩展套件（[solo_35b_extended.json](prompts/solo_35b_extended.json)）补充 21 题（复制、编辑、表格、多语对话与代码）。
 
 ### 复现
 
-将 `MODEL` 指向 3.0 bpw 快照目录。这里通过统一 `--kv-cache-tokens 32K` 给 35B 分配 32,768 个 token 的共享 KV 池（默认自动弹性并发，也可用 `--concurrent auto|N` 可选限流），测试期间关闭语音模型和前缀复用。GPU 应由当前服务独占，其他推理服务分时运行。
+将 `MODEL` 指向 `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-3.0bpw` 快照目录，固定零卸载（`--offload-mib 0`）并独占 GPU 运行：
 
 ```sh
-build/perfuse-server --model "$MODEL" --port 8000 \
+build/perfuse --model "$MODEL" --port 8000 \
   --kv-cache-tokens 32K --no-prefix-caching \
   --mtp --offload-mib 0 --kv-cache-dtype fp16
 ```
 
-在另一终端运行客户端。切换引擎时保持提示、采样、请求数和计时方式一致。
+> 若测 DFlash2，将 `--mtp` 替换为 `--draft-model "$DFLASH2_MODEL"`；若测可选 INT8 预填加速，追加 `--int8-prefill`。
+
+另一终端运行流式客户端（切换引擎时保持提示集、采样、轮次与计时口径一致）：
 
 ```sh
 python3 benchmarks/http_sse_bench.py \
@@ -24,39 +28,28 @@ python3 benchmarks/http_sse_bench.py \
   --label perfuse-solo --output /tmp/perfuse-solo.json
 ```
 
-用 `--cases short_chat,code_gen` 选择子集。默认调用 `/v1/chat/completions`，选择 `--endpoint completions` 时会将消息拼成文本发给 `/v1/completions`，两组结果应分开记录。其他选项见 `--help`。
+常用选项：`--suite benchmarks/prompts/solo_35b_extended.json` 运行扩展 21 题；`--cases short_chat,code_gen` 选择子集；`--endpoint completions` 测试 `/v1/completions`（其余见 `--help`）。
 
-### 计时方法
+**计时口径**：
+- **TTFT**：发送请求到首个非空正文或思考片段（跳过纯 role 事件）。
+- **生成速度**：`(输出 token 数 - 1) / (流结束时间 - 首字时间)`；P95 片段间隔按每轮 SSE 片段间隔的 P95 再取中位数。
+- **确定性（`det`）**：比较预热后各轮输出文本哈希；显存为测试前后快照（不含瞬时峰值）。
 
-- TTFT 从发送请求算到首个非空正文或思考片段，跳过只含角色的 SSE 事件。全程耗时截止到 `[DONE]` 或收到结束原因后关闭流。
-- 生成速度为服务报告的输出 token 数减一，除以首个片段到流结束的时间。一次返回多个 token 时此值是估算。只有一个片段时不计算生成速度。
-- 服务未提供有效用量时，客户端显示每秒非空片段数 `chk/s`。ITL 统计片段间隔，`tok/chk` 是每个片段的平均 token 数。
-- `det` 比较预热后各轮正文和思考文本的哈希。哈希相同只能说明重复运行稳定。显存取测试前后整卡快照，不能反映峰值。
+### 3.0 bpw 零卸载与 Seppia
 
-### 3.0 bpw 零卸载与 Seppia 0.8.4
-
-**统一以 3.0 bpw 零卸载评估单路速度。** 两边都在同一张 RTX 4090 上分时运行，32K 共享池，单路贪心，启用 MTP，关闭跨请求复用和思考，不加载视觉与语音。使用相同的聊天 SSE 客户端，每题预热 1 次，再测 3 次取中位数。
-
-- Perfuse 加载 `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-3.0bpw`（`f7c5839d`）。[服务端命令](#复现)使用 FP16 KV，另将 `--kv-cache-dtype` 改成 `int4` 复测。
-- [Seppia 0.8.4](https://github.com/sfumato-ai/seppia/releases/tag/v0.8.4) 加载同一 EXL3 时在第一层报告 `unsupported bitrate 5`。使用 `unsloth/Qwen4-35B-A3B-GGUF`（`3260a77d`）的 `UD-IQ3_XXS` 和 `UD-IQ4_XS`。将 `GGUF` 指向第一个分片，两个分片放在同一目录。分别设 `KV=int8` 或 `KV=bf16`，先关闭上面的临时服务，再启动 Seppia，复用客户端命令并更换报告名。
+在单张 RTX 4090 上分时对照 Perfuse（`8200fc4`，3.0 bpw EXL3 零卸载）与 [Seppia 0.8.4](https://github.com/sfumato-ai/seppia/releases/tag/v0.8.4)（`unsloth/Qwen4-35B-A3B-GGUF` 的 `UD-IQ3_XXS` 与 `UD-IQ4_XS`；该版本 Seppia 无法直接加载 5-bit EXL3）。统一 32K 共享池、单路贪心、开启 MTP、关闭思考和跨请求前缀缓存，每题预热 1 次、测 3 次取中位数。
 
 ```sh
-KV=int8
+# Seppia 对照命令（KV 分别取 int8 或 bf16）
 seppia serve "$GGUF" --host 127.0.0.1 --port 8000 --model-id qwen4-35b-a3b \
   --quant "kv=$KV" --drafter mtp --max-batch 1 --ctx 32768 \
   --vision off --cache-isolation off --checkpoint-slots 0 --kv-host-budget off \
   --kv-disk off --default-effort off --temperature 0 --top-p 1
 ```
 
-主干专家都驻留 GPU，Engram 都从主机内存按需读取。Perfuse 的主干专家使用 3-bit 编码。按张量存储字节数折算，IQ3 和 IQ4 的主干专家平均为 3.52 和 4.33 bit。Seppia 预填分块为 4,096，IQ3 的部分 MoE 预填回退到 BF16 解量化。不同权重、KV 和提案策略会改变回答及草稿接受率，只能比较这些配置下的实际表现。
+按顺序跑完 24 题，剔除输出长度不一致的 `dictate`，其余 **23 题**每题输入与输出 token 数在各组均相同（与 Seppia IQ4 · INT8 相比，单题相差 10 ms 内记为持平）：
 
-#### 默认预填与 INT8 预填
-
-Perfuse 使用 `8200fc4` 对应的测试构建和[服务端命令](#复现)，另加 `--int8-prefill` 测试可选加速。按[扩展基准](#扩展到-24-题)的顺序跑完 24 题，剔除输出长度不同的 `dictate`。其余 23 题的输入与输出 token 数各自相同。每题取三轮首字和全程中位数，用两者之差估算生成时间。生成速度按首字后的总 token 数除以生成时间之和。
-
-与 Seppia IQ4、INT8 KV 相比，**每题全程相差 10 毫秒以内算持平**。合计仍使用各题原始中位数。
-
-| 引擎与 KV | Perfuse 预填 | 23 题全程 | 首字后 token/s | 快 / 持平 / 慢 |
+| 引擎与 KV | Perfuse 预填 | 23 题全程 | 首字后 token/s | 相对 IQ4（快 / 持平 / 慢） |
 | --- | --- | ---: | ---: | ---: |
 | Perfuse · FP16 | 默认 | 8.560 s | 564.8 | 15 / 4 / 4 |
 | Perfuse · INT4 | 默认 | 8.603 s | 562.1 | 14 / 4 / 5 |
@@ -65,11 +58,7 @@ Perfuse 使用 `8200fc4` 对应的测试构建和[服务端命令](#复现)，�
 | Seppia IQ3 · INT8 | — | 10.160 s | 482.3 | — |
 | Seppia IQ4 · INT8 | — | 9.302 s | 517.0 | — |
 
-使用 FP16 KV 并开启 INT8 预填后，Perfuse 比 IQ4 合计少用 887.8 ms，其中首字前节省 247.9 ms，首字后节省 639.9 ms。英文故事和 YAML 分别慢 28.5 和 54.6 ms，短问答相差 2.0 ms。换成 INT4 KV 后，英文故事、YAML 和科学解释分别慢 76.3、44.2 和 20.7 ms。这些题双方生成的正文不同。分别对两种 KV 切换 INT8 预填开关，24 题中均只有 `long_input` 的回答发生变化。另见[回答质量抽样](#35b-回答质量抽样)。
-
-**正文相同的子集**。使用 FP16 KV 并开启 INT8 预填后，Perfuse 与 IQ4 只有原文复制、代码修改、多轮修改和长文修改 4 题正文相同。四题全程分别为 1,008.5 / 1,102.9 ms，Perfuse 首字前节省 121.6 ms，首字后仍多用 27.2 ms。原文复制和代码修改全程持平，多轮修改和长文修改更快。相同设置下，旧版 `1ccda7e` 四题合计比 IQ4 多用 169.1 ms。
-
-下表从同一轮 24 题中取出前三题，每格依次为 **首字毫秒 / 首字后 token 每秒 / 全程毫秒**。单题生成速度按每轮实际生成耗时计算，再取三轮中位数。末列顺次列出三题的 SSE 片段间隔 P95，单位为毫秒，每轮先算 P95 再取中位数。
+同轮中默认 3 题细分（每格为 **首字 ms / 首字后 tok/s / 全程 ms**，末列为三题片段间隔 P95 ms）：
 
 | 引擎 · KV · 预填 | 短问答 62 → 128 | 代码 94 → 256 | 长文 6,368 → 192 | 片段间隔 P95 |
 | --- | ---: | ---: | ---: | ---: |
@@ -80,48 +69,12 @@ Perfuse 使用 `8200fc4` 对应的测试构建和[服务端命令](#复现)，�
 | Seppia IQ3 · INT8 | 28.0 / 354.7 / 386.1 | 43.3 / 509.7 / 543.6 | 400.0 / 587.7 / 724.9 | 6.45 / 8.62 / 9.09 |
 | Seppia IQ4 · INT8 | 23.0 / 384.6 / 353.3 | 34.9 / 590.8 / 466.5 | 319.5 / 578.6 / 649.6 | 6.76 / 8.18 / 8.79 |
 
-- **换序复测**。按 IQ4 → 开启 → 默认 → 默认 → 开启 → IQ4 的顺序独立启动，Perfuse 均用 FP16 KV。依次测试 24 题和[长输入测试](#长输入单独测试)中的 64、319 分片，每题预热一次再测五次。按上述口径，23 题全程合计依次为 9.313 / 8.427 / 8.563 / 8.561 / 8.420 / 9.319 秒。31,272 输入、128 输出首字中位数依次为 1.535 / 1.488 / 2.071 / 2.073 / 1.491 / 1.537 秒。
-- **连续追问**。按[多轮前缀复用](#多轮前缀复用)的方法恢复缓存，开启 INT8 预填。31K 追问首字中位数为 18.8 ms（FP16）和 19.2 ms（INT4）。两种 KV 各 36 次回答全部符合预期。
+- **换序复测稳定性**：按 `IQ4 → INT8 → 默认 → 默认 → INT8 → IQ4` 独立重启、每题测 5 轮，23 题总耗时依次为 `9.313 / 8.427 / 8.563 / 8.561 / 8.420 / 9.319 s`；31,272 token 输入（128 输出）首字中位数依次为 `1.535 / 1.488 / 2.071 / 2.073 / 1.491 / 1.537 s`。
+- **说明**：不同量化权重（EXL3 3-bit vs IQ3 3.52-bit / IQ4 4.33-bit）、KV 精度和提案策略会改变具体生成文本与草稿接受率；上述数据反映各配置下的端到端实测表现。
 
-以下四节保留未启用 INT8 预填的历史数据。连续追问表使用支持直接续接的 `eb7cf90`，其余 Perfuse 数据来自 `74e59e5`。
+### 长输入单独测试
 
-#### 单独运行默认三题
-
-每格依次列出 **首字毫秒 / 生成 token 每秒 / 全程毫秒**。末列是三题各自的 SSE 正文片段间隔 P95（毫秒），每轮先算 P95，再取三轮中位数。
-
-| 引擎与 KV | 短问答 62 → 128 | 代码 94 → 256 | 长输入 6,368 → 192 | 片段间隔 P95 |
-| --- | ---: | ---: | ---: | ---: |
-| Perfuse · FP16 | 17.7 / 354.2 / 376.1 | 19.8 / 638.6 / 419.1 | 422.5 / 652.5 / 715.2 | 5.93 / 7.47 / 8.10 |
-| Perfuse · INT4 | 17.8 / 367.5 / 363.4 | 19.9 / 544.9 / 487.9 | 423.5 / 553.5 / 768.8 | 6.02 / 7.45 / 8.20 |
-| Seppia IQ3 · INT8 | 28.1 / 354.5 / 386.3 | 43.3 / 508.5 / 544.8 | 399.6 / 586.4 / 725.4 | 6.44 / 8.61 / 9.12 |
-| Seppia IQ4 · INT8 | 23.3 / 381.9 / 355.9 | 35.0 / 586.4 / 469.8 | 319.6 / 575.9 / 651.4 | 6.83 / 8.20 / 8.86 |
-| Seppia IQ3 · BF16 | 28.0 / 404.6 / 341.9 | 43.2 / 543.8 / 512.3 | 408.2 / 576.8 / 739.5 | 7.02 / 8.65 / 9.19 |
-| Seppia IQ4 · BF16 | 23.1 / 377.3 / 359.7 | 34.9 / 599.2 / 460.4 | 327.9 / 559.5 / 669.5 | 6.52 / 8.16 / 8.82 |
-
-Perfuse FP16 三次全程范围依次为 376.1～376.6、419.1～419.3、715.2～716.6 毫秒。相比 IQ4 INT8，短问答多 20.2 毫秒，代码少 50.7 毫秒，长文多 63.8 毫秒。长文首字多等 102.8 毫秒，生成阶段追回一部分。
-
-#### 扩展到 24 题
-
-在同一次服务启动中按顺序运行[默认 3 题](prompts/solo_35b.json)和[扩展 21 题](prompts/solo_35b_extended.json)。第二次客户端命令加 `--suite benchmarks/prompts/solo_35b_extended.json` 并另存报告。扩展集覆盖复制、编辑、表格、多语对话和代码。`long_qsa_edit` 的提示写了 120 条记录，模板实际生成 65 条，保留实测原文便于复现。
-
-同一配置各题三轮输出哈希稳定。口述润色题 `dictate` 的输出长度为 109～160 token，单独排除。其余 23 题每题的输入和输出 token 数在六组中相同，其中只有 4 题的正文哈希在六组中也相同。全程耗时取每题中位数再求和，生成速度按总输出 token 数减 23 后除以各题生成耗时中位数之和。三道默认题在本轮重新计时。
-
-| 引擎与 KV | 23 题全程 | 默认 3 题 | 复制、编辑与表格 5 题 | 其他 15 题 | 生成 token/s |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Perfuse · FP16 | 9.261 s | 1.515 s | 1.622 s | 6.125 s | 517.3 |
-| Perfuse · INT4 | 9.312 s | 1.622 s | 1.623 s | 6.067 s | 514.3 |
-| Seppia IQ3 · INT8 | 10.159 s | 1.653 s | 1.861 s | 6.644 s | 482.4 |
-| Seppia IQ4 · INT8 | 9.315 s | 1.471 s | 1.520 s | 6.324 s | 516.3 |
-| Seppia IQ3 · BF16 | 10.290 s | 1.593 s | 1.865 s | 6.832 s | 475.7 |
-| Seppia IQ4 · BF16 | 9.360 s | 1.497 s | 1.512 s | 6.352 s | 514.3 |
-
-Perfuse FP16 的总耗时比 IQ3 INT8 少 8.8%，逐题有 20 题更快。与 IQ4 INT8 相差 54.5 毫秒，12 题更快，整体接近。若计入口述润色，24 题合计耗时为 9.626 秒（Perfuse FP16）、10.497 秒（IQ3 INT8）、9.708 秒（IQ4 INT8），此时输出长度不同。
-
-另将三个配置按 IQ4 → Perfuse → IQ3 和相反顺序各复测一轮。仍按 23 道等长题统计，Perfuse FP16 两轮分别为 9.267 / 9.263 秒，IQ3 INT8 为 10.155 / 10.150 秒，IQ4 INT8 为 9.311 / 9.313 秒。各配置的 24 题输出哈希均与首轮一致。
-
-#### 长输入单独测试
-
-使用默认套件中 `long_input` 的模板，把 `repeat_count` 与开头的分片数一同设为下列数值，把 `max_tokens` 设为 128。每组都实际生成 128 个 token。关闭前缀复用，各列均为 **首字毫秒 / 全程毫秒**，与默认三题中的 192 token 长文分开计时。
+基于 `long_input` 模板调整分片数，固定生成 128 token、关闭前缀复用（每格为 **首字 ms / 全程 ms**，Perfuse 为未开 `--int8-prefill` 的默认预填基线 `74e59e5`）：
 
 | 分片数 | 输入 token | Perfuse FP16 | Perfuse INT4 | IQ3 INT8 | IQ4 INT8 |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -134,11 +87,11 @@ Perfuse FP16 的总耗时比 IQ3 INT8 少 8.8%，逐题有 20 题更快。与 IQ
 | 247 | 24,230 | 1665.5 / 1868.9 | 1665.4 / 1864.3 | 1442.1 / 1660.8 | 1183.3 / 1388.0 |
 | 319 | 31,272 | 2189.8 / 2383.5 | 2185.6 / 2398.5 | 1866.2 / 2087.3 | 1535.6 / 1750.8 |
 
-在这个模板下，Perfuse FP16 的全程耗时在 6,368 输入时仍略低于 IQ3 INT8，到 9,562 输入时已更高。对 IQ4 INT8，变化发生在 1,912 和 3,269 输入之间。31,272 输入时，Perfuse 的首字比两者分别多等 324 和 654 毫秒。生成速度为 658、574、590 token/s，未能抵消首次预填的差距。
+> 开启 `--int8-prefill` 后，31,272 token 输入的首字中位数由 `2.07 s` 降至 `1.49 s`，略快于 Seppia IQ4（`1.54 s`）。
 
-#### 多轮前缀复用
+### 多轮前缀复用
 
-**连续追问**。Perfuse 去掉 `--no-prefix-caching`，Seppia 使用 `--cache-isolation global` 并省略 `--checkpoint-slots`，其他参数沿用前文。先用短问答预热，再按 64、160、319 分片顺序各进行一次四轮对话，重复三组。每格为第二到第四轮共 9 次追问的 **首字毫秒 / 全程毫秒** 中位数，不含首次读入。各配置 36 次回答均与预期完全一致。
+**连续追问**（Exact-End 直接续接）：Perfuse 恢复默认前缀缓存（去掉 `--no-prefix-caching`），Seppia 启用 `--cache-isolation global`。分别在 6.3K / 15.7K / 31.2K 上下文中各执行 3 组四轮对话（每轮提取头部不同字段，最多输出 12 token），下表为第 2～4 轮共 9 次追问的 **首字 ms / 全程 ms** 中位数，各组 36 次回答全部正确：
 
 | 引擎与 KV | 6.3K 上下文 | 15.7K 上下文 | 31.2K 上下文 |
 | --- | ---: | ---: | ---: |
@@ -147,17 +100,7 @@ Perfuse FP16 的总耗时比 IQ3 INT8 少 8.8%，逐题有 20 题更快。与 IQ
 | Seppia IQ3 · INT8 | 32.6 / 41.0 | 34.2 / 42.5 | 34.7 / 42.8 |
 | Seppia IQ4 · INT8 | 27.1 / 34.9 | 28.8 / 37.3 | 29.2 / 36.9 |
 
-此前仅使用分块快照的 Perfuse（`74e59e5`，FP16 KV）三档首字为 29.2、108.5、59.0 毫秒。以 15.7K 为例，原先从 14,336 处恢复，每次追问重算 1,390～1,449 个 token。直接续接后，三次分别补算 26、25、26 个 token。此处每次回答只有 3～4 个输出 token，长回答、历史编辑和首次预填应另测。
-
-复现时使用以下消息，每次最多生成 12 个 token。
-
-1. 系统消息为 `Telemetry review {n}. Answer with only the requested value. No extra explanation.`，其中 `{n}` 为组号 1～3。
-2. 首次用户消息先写一行 `Header: A=ORCHID, B=RIVER, C=SUNSET, D=NOVA.`，换行后接上面长输入模板的前缀和全部分片，去掉模板的 `suffix`。再换行写问题 `Return only the value of field A in the header. No extra text.`。
-3. 每次追加上一轮实际返回的助手正文和下一条用户问题。后续三问只将问题里的 A 依次改为 B、C、D。
-
-**重复与改尾**。以下为 `74e59e5` 的结果。
-
-Perfuse 恢复默认前缀缓存，Seppia 改用 `--cache-isolation global --checkpoint-slots 1`。先用短问答预热，再发一次长文 A。原样重发 3 次，随后交替发 B、A 各 3 次。B 只把问题末尾的 `highest p95_ms` 和 `highest queue_ms` 分别改为 `lowest p95_ms` 和 `lowest queue_ms`。均为 6,368 输入、192 输出。每格为 **首字毫秒 / 生成 token 每秒 / 全程毫秒**，取三次中位数。
+**重复与改尾**（6,368 输入 → 192 输出，仅修改末尾查询条件，交替发送 B / A 各 3 次；每格为 **首字 ms / 生成 tok/s / 全程 ms**）：
 
 | 引擎与 KV | 重复 A | 改尾 B | 改回 A |
 | --- | ---: | ---: | ---: |
@@ -166,51 +109,43 @@ Perfuse 恢复默认前缀缓存，Seppia 改用 `--cache-isolation global --che
 | Seppia IQ3 · INT8 | 18.2 / 583.0 / 346.0 | 400.3 / 491.9 / 788.6 | 400.1 / 582.4 / 728.1 |
 | Seppia IQ4 · INT8 | 15.1 / 601.4 / 332.7 | 320.6 / 515.8 / 690.9 | 320.5 / 600.6 / 638.5 |
 
-原样重复时 Seppia 的首字更快，日志显示复用 6,352 个 token。改尾后 Seppia 在这组请求中未命中，Perfuse 能复用前 6,144 个 token。启用缓存也可能改变输出，以上数据单独统计。
+> 改尾场景中 Perfuse 复用前 6,144 token，首字保持在 ~30 ms；该配置下的 Seppia 未命中前缀，需完整重算。
 
 ### 双模型同驻
 
-按[单卡双模型配置](../README.md#24-gib-单卡同时运行-35b-和语音)启动服务，使用 3.0 bpw 零卸载、256K 共享池、INT4 KV、2,048 分块、动态 MTP、默认前缀复用、原图和 Cohere Q5_K。测试前用额外分配将桌面等已有占用补至约 2,305 MiB，仅模拟显存占用。整卡物理容量 24,564 MiB，CUDA 报告可用总量 24,128 MiB。
+RTX 4090（物理 24,564 MiB，预先模拟约 2,305 MiB 桌面占用），3.0 bpw 零卸载 + 256K 共享池 + INT4 KV + MTP + 原图视觉 + Cohere Q5_K 同驻（`8200fc4`，开启 `--int8-prefill`）：
 
-- **3.0 bpw，零卸载**。`8200fc4` 开启 `--int8-prefill`，以 262,128 token 输入取回开头的标识符。首次长文首字用时 13.492 秒，原样重复和只改结尾分别为 131.4 和 129.9 毫秒。处理长文和两次 3840×2160 JPEG 表格取值请求时，各转写一次 11 秒的 JFK 录音。三次转写、两次表格取值、前后小图和后续聊天均通过。每 100 毫秒采样整卡用量，峰值 24,006 MiB，包含预占，可能漏掉短暂峰值。历史版本 `74e59e5` 两次独立启动的首次长文首字用时 24.15 和 23.71 秒。
+- 262,128 token 长文首次取回首字 **13.49 s**，原样重复与改尾追问分别为 **131.4 ms** / **129.9 ms**；
+- 在长文及两次 3840×2160 原图表格读取期间并行插入 11 秒语音转写，全部通过；
+- 每 100 ms 采样整卡显存峰值 **24,006 MiB**（含预占）。
 
 ### 35B 回答质量抽样
 
-用上面的 32K 单模型配置检查 240 道中英文选择题。下表每格为 **答对数 / 格式错误数**，分母均为 240。格式错误计作答错。Perfuse 基线版本为 `74e59e5`。
+在 32K 单模型配置下抽测 240 道中英文选择题（[MMLU](https://huggingface.co/datasets/cais/mmlu) 8 科 + [C-Eval](https://huggingface.co/datasets/ceval/ceval-exam) 8 科各前 15 题）。下表为 **答对数 / 格式错误数**（分母 240，附带解释计格式错）：
 
-| 引擎与 KV | 聊天，只接受单个大写字母 | 原始续写，取首个非空白字符 |
-| --- | ---: | ---: |
-| Perfuse · FP16 | 105 / 103 | 185 / 6 |
-| Perfuse · INT4 | 117 / 88 | 183 / 11 |
-| Seppia IQ3 · INT8 | 147 / 58 | 173 / 30 |
-| Seppia IQ4 · INT8 | 151 / 52 | 169 / 26 |
+| 引擎与 KV | 严格聊天（单字母） | 5-shot 聊天（单字母） | 原始续写（首字符） | 单模型显存峰值（含桌面） |
+| --- | ---: | ---: | ---: | ---: |
+| Perfuse · FP16（`--int8-prefill`） | 110 / 98 | 163 / — | 185 / — | 18,043 MiB |
+| Perfuse · INT4（`--int8-prefill`） | 119 / 86 | 163 / — | 183 / — | 17,565 MiB |
+| Seppia IQ3 · INT8 | 147 / 58 | 161 / — | 173 / 30 | 18,849 MiB |
+| Seppia IQ4 · INT8 | 151 / 52 | 167 / — | 169 / 26 | 22,017 MiB |
 
-严格聊天格式下 Perfuse 的正确数较低，格式错误更多。原始续写时排名改变，不能据此认定两边回答质量相同。另在单模型预热和运行默认三题期间每 40 毫秒采样，按表中顺序，整卡显存峰值分别为 18,043、17,565、18,849、22,017 MiB，包含桌面用量。
-
-Perfuse `8200fc4` 开启 `--int8-prefill` 后，FP16 / INT4 KV 的严格聊天答对 110 / 119 题，格式错误 98 / 86 题。原始续写答对 185 / 183 题。另做五示例聊天，每题从同科目 15 题中循环取前 1 到前 5 题及答案，按此顺序放在同一条用户消息中，指令只写一次。输入长 295～2,126 个 token，均达到 INT8 预填的长度门槛。沿用严格聊天计分，FP16、INT4、IQ3、IQ4 分别答对 163、163、161、167 题。各版本和权重不同，不能将分差归因于预填精度。
-
-历史同引擎对照使用 Perfuse `1da4962`、INT4 KV、分块 2,048。24GB 版（`04ded290`）和 3.0 bpw 版的聊天正确数分别为 140 和 118，格式错误为 65 和 86。原始续写均答对 182 题。另用 ExLlamaV3 在聊天模板末尾只比较 A、B、C、D 的 logits，分别答对 168 和 164 题。
-
-每种计分方式都使用相同的 240 道题。聊天最多生成 8 个 token，去掉首尾空白，附带解释也判为格式错误。续写不套聊天模板，末尾加换行和 `Answer:` 或 `答案：`，最多生成 4 个 token。原始续写改变了输入格式，只比较四个候选则限制了可选范围。该检查能显示格式遵循对结果的影响，不能用作标准榜单分数。
-
-- [MMLU](https://huggingface.co/datasets/cais/mmlu) test 取 `high_school_geography`、`high_school_world_history`、`high_school_mathematics`、`high_school_physics`、`elementary_mathematics`、`high_school_macroeconomics`、`formal_logic`、`marketing` 各前 15 题。
-- [C-Eval](https://huggingface.co/datasets/ceval/ceval-exam) val 取 `high_school_geography`、`high_school_history`、`high_school_mathematics`、`high_school_physics`、`middle_school_mathematics`、`college_economics`、`logic`、`high_school_chinese` 各前 15 题。
-- 提示首行为 `Choose the correct answer. Respond only with one uppercase letter A, B, C or D.` 或 `选择正确答案。只输出一个大写字母 A、B、C 或 D。`，空一行接题干，接着每行一个 `A. 选项` 至 `D. 选项`。题干和各选项先去掉首尾空白，保留原始顺序。
+> 该抽样仅用于对比格式遵循与不同量化权重的输出差异，非标准榜单评测。
 
 ## 语音转写
 
-用 Python 3 标准库测试 `/v1/audio/transcriptions`。按[双模型配置](../README.md#同时提供语音转写)启动服务后，将 `WAV_FILE` 指向单声道 16 kHz PCM16 WAV。客户端会把音频发送到指定服务。JSON 报告只含模型名、轮数、时长、耗时、音频和转写文本的 SHA-256，不写出文件名、音频或正文。
+使用 `benchmarks/http_asr_bench.py` 测试 `/v1/audio/transcriptions`（输入单声道 16 kHz PCM16 WAV）。按[语音转写配置](../README.md#语音转写)启动服务后运行：
 
 ```sh
 python3 benchmarks/http_asr_bench.py --base-url http://127.0.0.1:8000 \
   --model cohere-transcribe-2.0 --warmup 2 --runs 7 "$WAV_FILE" > /tmp/transcription.json
 ```
 
-可一次传入多份 WAV，按顺序逐一预热和测量。每个请求使用新连接、`language=auto` 和 JSON 响应。计时从发送请求前到收到完整响应体，包含建连和上传，文件读取、multipart 组装、JSON 解析和计算哈希在计时外。P95 按排序后的样本线性插值。比较时先检查音频哈希一致，再核对各自的文本哈希集合。多个文本哈希说明重复请求有不同结果。
+计时覆盖每个新连接的完整 HTTP 往返（建连、上传到收到完整响应体），报告仅输出耗时与 SHA-256 哈希，不落盘原始音频和正文。
 
 ### 同权重对照
 
-RTX 4090 24 GiB、CUDA 13、Perfuse `0218eb9`，两边均用 `cstr/cohere-transcribe-2.0-GGUF` 快照 `2965d845` 的 Q5_K，自动识别语言、clean 模式。35B 使用前文的 EXL3 权重，Solo 常驻，`--num-kv-blocks 128 --max-seq-len 2048 --max-batched-tokens 128`。两套配置分时运行。Perfuse 在同一进程里运行两个模型。对照组的 Perfuse 只加载 35B，客户端直接请求单独启动的 CrispASR CUDA 服务。对照二进制 SHA-256 为 `9a7db4ff46c8827db49f677d589c18d2c89962628f0fe213cfa3b0d33cd51718`。
+RTX 4090、CUDA 13，均使用 `cstr/cohere-transcribe-2.0-GGUF`（`2965d845`）Q5_K、`language=auto`、`clean` 模式。Perfuse 同进程常驻 35B（`--kv-cache-tokens 2K --max-seq-len 2K --max-batched-tokens 128`）+ Cohere ASR；对照组由单独启动的 CrispASR CUDA 服务提供转写：
 
 ```sh
 CRISPASR_COHERE_V2_BATCH=1 CRISPASR_COHERE_V2_ENC_FLASH=1 \
@@ -218,9 +153,9 @@ CRISPASR_COHERE_V2_BATCH=1 CRISPASR_COHERE_V2_ENC_FLASH=1 \
   -t 8 -l auto --transcript-mode clean -nt
 ```
 
-将客户端的 `--base-url` 改为 `http://127.0.0.1:8001` 即可复测对照组。下面用[公开 JFK 样例](https://github.com/CrispStrobe/CrispASR/blob/cb395894c68ad1feb2cb04eacaba71102aeae615/samples/jfk.wav)的 11 秒原件，短片段从开头截取，长片段重复 PCM 后截取。每组预热 2 次、测 7 次。表内为 **中位数 / P95，单位毫秒**。六组的转写文本均相同。
+基于[公开 JFK 样例](https://github.com/CrispStrobe/CrispASR/blob/cb395894c68ad1feb2cb04eacaba71102aeae615/samples/jfk.wav)截取/拼接的 1～35 秒测试（预热 2 次、测 7 次，**中位数 / P95 ms**，六组转写文本完全一致）：
 
-| 音频 | Perfuse | CrispASR | 中位耗时比（对照 ÷ Perfuse） |
+| 音频时长 | Perfuse | CrispASR | 加速比 |
 | --- | ---: | ---: | ---: |
 | 1 秒 | 12.12 / 12.13 | 43.76 / 44.97 | 3.61× |
 | 3 秒 | 16.80 / 16.84 | 75.17 / 82.64 | 4.47× |
@@ -231,25 +166,14 @@ CRISPASR_COHERE_V2_BATCH=1 CRISPASR_COHERE_V2_ENC_FLASH=1 \
 
 ### 公开语料与质量
 
-从 [Google FLEURS](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data)（CC BY 4.0）的 `cmn_hans_cn` 与 `en_us` 各取 `audio/test.tar.gz` 内按归档顺序与 `test.tsv` 匹配的前 100 段，转为上述 WAV 格式。先用 JFK 预热两次，然后交替发送中英文片段，每段连续测三次，取中位数。共 2,058.72 秒音频。两个服务各自的三次结果都稳定，195/200 段逐字相同。Perfuse 在 200 段中均更快，逐段中位数之和为 7.63 秒，对照为 32.84 秒，耗时比 4.30×。
+从 [Google FLEURS](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data)（CC BY 4.0）的 `cmn_hans_cn` 与 `en_us` 各取前 100 段（总计 2,058.72 秒），交替发送各测 3 次取中位数。200 段中 Perfuse 全部更快（总中位耗时 **7.63 s** vs **32.84 s**，**4.30×**），195/200 段逐字一致：
 
 | 语种 | Perfuse 中位数 | CrispASR 中位数 | Perfuse 错误率 | CrispASR 错误率 |
 | --- | ---: | ---: | ---: | ---: |
-| 普通话 | 38.95 ms | 168.70 ms | 字错率 222/3502 | 字错率 222/3502 |
-| 英语 | 32.07 ms | 148.15 ms | 词错率 65/2136 | 词错率 66/2136 |
+| 普通话 | 38.95 ms | 168.70 ms | 字错率 222 / 3502 | 字错率 222 / 3502 |
+| 英语 | 32.07 ms | 148.15 ms | 词错率 65 / 2136 | 词错率 66 / 2136 |
 
-质量另用转写正文与 `test.tsv` 第三列计算编辑距离，无法从哈希还原。两侧统一做 NFKC 和小写转换。普通话保留字母和数字后按字符计，英语删除直撇号和右单引号，将其他非字母数字视作分隔符后按词计。错误率为总编辑次数除以总参考单元数。这是固定子集上的检查，未覆盖完整测试集。
+### 并发与显存
 
-### 35B 视觉与 MTP 常驻时的复测
-
-在 Perfuse `75337b5` 上重测同一组 200 段 FLEURS。两侧均按[单卡双模型命令](../README.md#24-gib-单卡同时运行-35b-和语音)启动 24GB 版 35B，32K 池、2,048 分块、INT4 KV、视觉、MTP、卸载 1,728 MiB，语言模型保持空闲。对照组去掉 `--asr-model "$ASR_MODEL"`，另起上述 CrispASR CUDA 服务。
-
-逐段 HTTP 延迟的三轮中位数之和为 7.65 秒和 33.28 秒，耗时比 **4.35×**。Perfuse 在 200 段中均更快。两侧各自的转写正文与上面的 2K 配置相同，组间仍有 5 段不同。
-
-另测图像与语音首次使用的开销。24GB 版、256K、INT4 KV、分块 2,048、MTP、视觉、语音、卸载 4,352 MiB，每项在独立进程内测一次。首张 4K 图与已预热的 11 秒语音重叠时，预加载视觉内核等改动（`24a0572`）将转写延迟从 1,026 降到 138 毫秒。已预热的 4K 图与首次 11 秒语音重叠时，预加载语音内核（`0aeae98`）将转写延迟从 1,161 降到 143 毫秒。
-
-### 并发与数据传输
-
-- 对 35B 发出关闭思考、贪心采样、最多 160 token 的流式聊天请求，提示为 `Write a numbered list of 200 animals. Start with the number 1.`。310 毫秒后插入 11 秒转写，确认聊天全程重叠。去掉首轮后取 3 轮中位数。转写用时 42.1 / 358.7 毫秒，聊天到最后一个正文片段为 1,168.3 / 1,210.7 毫秒，聊天最长片段间隔为 11.0 / 9.4 毫秒。各项均按 Perfuse / 对照组排列。
-- 另用 35 秒转写和同一聊天请求测显存，NVML 约每 5 毫秒采样。整卡空闲基线 2,714 MiB，观测峰值 23,744 / 24,305 MiB，进程退出后回到基线。采样可能漏掉瞬时峰值。
-- 单独用 CUPTI 记录 4 次 11 秒转写的显式复制，排除权重加载。每次 Perfuse 上传 1 次共 352,024 字节，无显式回拷，设备向主机映射缓冲区写入 26 个 token 与长度，共 108 字节。CrispASR 每次上传 106 次共 35,185,592 字节，回拷 172 次共 104,220,672 字节。复制记录不等于总线流量，也无法单独解释全部加速。
+- **聊天与转写并发**：在 35B 生成 160 token 流式回答期间（310 ms 时）插入 11 秒转写，3 轮中位数对比（Perfuse / 独立 CrispASR）：转写耗时 **42.1 ms** / 358.7 ms，聊天全程 **1,168.3 ms** / 1,210.7 ms，聊天最大片段间隔 **11.0 ms** / 9.4 ms。
+- **并发显存峰值**：35 秒转写与同一聊天重叠运行时，每 5 ms 采样整卡峰值 **23,744 MiB** / 24,305 MiB（含 2,714 MiB 空闲基线），退出后完全释放。

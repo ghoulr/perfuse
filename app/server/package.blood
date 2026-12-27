@@ -1,5 +1,5 @@
 Package {
-    name: "perfuse-server"
+    name: "perfuse"
     version: "0.1.0"
     entry: "server.main"
     deps: [

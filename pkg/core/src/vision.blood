@@ -294,15 +294,6 @@ pub fn LoadedModel.release_image_id(m: LoadedModel, id: u64) needs { ModelRunner
     ModelRunner.release_image(m.handle, id)
 }
 
-pub fn LoadedModel.encode_images(m: LoadedModel, images: [Image]) -> Vec<VisionLease> needs { ModelRunner } fails { EngineError } {
-    let leases = Vec.new_linear<VisionLease>()
-    errdefer m.release_images(move leases)
-    for image in images {
-        leases.push_linear(m.encode_image(image)?)
-    }
-    move leases
-}
-
 pub fn LoadedModel.release_images(m: LoadedModel, move leases: Vec<VisionLease>) needs { ModelRunner } {
     std.Vec.drain_with(move leases, { move lease =>
         let VisionLease { owner, id, .. } = move lease

@@ -1,154 +1,121 @@
 # Perfuse
 
-Perfuse 是面向单卡本地推理的 OpenAI 兼容服务。Blood 负责请求、分词、调度和资源所有权，原生 CUDA 后端执行模型、采样和 KV 缓存操作。
+Perfuse 是面向单卡本地部署的 OpenAI 兼容推理服务。控制面由 Blood 编写，负责 HTTP 服务、分词、连续批处理调度和资源生命周期管理；原生 CUDA 后端负责模型推理、采样、投机解码与 KV 缓存。
 
-目前在 RTX 4090 上验证了 Qwen4-35B-A3B EXL3、Qwen3-VL-4B BF16 和 EXL3 的文本与图像（JPEG / 渐进式 JPEG / PNG / WebP）输入。35B 支持量化 Engram、通用 MTP 投机解码（`--mtp`，`B >= 1`、`T >= 0` 无损拒绝采样、并发批量子集 `draft_head` 与 Batch CUDA Graph、带图后纯文本解码）、`B = 1..16` 并发纯解码分桶 CUDA Graph 与混批预填快路径、统一 KV 缓存池（`--kv-cache-tokens` + 可选 `--gpu-kv-tokens`，涵盖单序列 **1M 上下文 GPU 自主两级分层 INT4 KV** 与 GPU L1 / Host Pinned L2 统一 Radix Tree 多会话多模态前缀缓存，可用 `--no-prefix-caching` 关闭）、全 GPU 常驻采样惩罚。服务还可同时加载 Cohere Transcribe 2.0 Q5_K 做语音转写。
+## 核心特性
 
-## 构建
+- **单一可执行文件**：`perfuse` 提供完整的 OpenAI 兼容 API（`/v1/chat/completions`、`/v1/completions`、`/v1/audio/transcriptions`、`/v1/models`、`/health`）。
+- **已验证模型**：RTX 4090 上验证了 **Qwen4-35B-A3B**（推荐 EXL3-v3 3.0 bpw 零卸载，支持量化 Engram 与原图视觉）和 **Qwen3-VL-4B**（BF16 / EXL3），并支持同进程加载 **Cohere Transcribe 2.0 Q5_K** 语音转写。
+- **无损投机解码**：支持 **DFlash2** 块扩散草稿模型（`--draft-model`，推荐）和模型内置 **MTP**（`--mtp`），均支持贪心与随机采样的无损验收、历史匹配、CUDA Graph 和多路并发。
+- **统一 KV 池与 1M 上下文**：单参数 `--kv-cache-tokens` 统一管理 GPU 活跃池与 Host Pinned L2 前缀缓存；配合 Qwen4 INT4 KV 可在单张 24 GiB 显卡上支持单序列 1M 上下文及跨会话多模态前缀复用。
+- **自动弹性并发**：默认 `--concurrent auto`，根据可用显存与 KV 池容量动态接纳并发请求，空闲或执行视觉编码前自动回收工作池显存。
 
-在 Linux 上使用 Blood 0.0.22、CMake 3.20+、支持 CUDA 的 Clang、CUDA Toolkit 和 cuBLASLt。默认编译目标为 `sm_89`。设置 `CUDA_ROOT` 指向包含头文件和库的 CUDA 安装目录。若 nvJPEG 单独安装，另设 `NVJPEG_ROOT`。找不到 nvJPEG 时仅构建文本后端。
+## 快速开始
+
+### 构建
+
+环境要求：Linux、Blood 0.0.22、CMake 3.20+、支持 CUDA 的 Clang、CUDA Toolkit 与 cuBLASLt（默认编译目标 `sm_89`）。设置 `CUDA_ROOT` 指向 CUDA 安装目录；如需图像输入，另确保 `NVJPEG_ROOT`（默认跟随 `CUDA_ROOT`）及 `libpng`/`libwebp` 可用，否则构建纯文本后端。
 
 ```sh
 cmake -S pkg/backend_cuda/csrc -B pkg/backend_cuda/csrc/build \
   -DCUDA_ROOT="$CUDA_ROOT" -DNVJPEG_ROOT="${NVJPEG_ROOT:-$CUDA_ROOT}"
 cmake --build pkg/backend_cuda/csrc/build
 mkdir -p build
-blood check
-blood test
-blood build cli.main -o build/perfuse-cli
-blood build server.main -o build/perfuse-server
+blood check && blood test
+blood build server.main -o build/perfuse --release
 export LD_LIBRARY_PATH="$PWD/pkg/backend_cuda/csrc/build${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ```
 
-## 运行
+### 启动服务
 
-将 `MODEL` 设为完整的本地模型快照目录，包括独立的 Engram 数据。当前以 `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-3.0bpw`（零卸载，`--offload-mib 0`）作为主力开发与验收配置，全部主干专家驻留 GPU，量化 Engram 按设计独立映射。以下两条命令依次运行。
+将 `MODEL` 设为完整的本地模型快照目录（Qwen4 35B 需包含独立的 Engram 数据）。主力验收配置为 `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-3.0bpw` 零卸载（`--offload-mib 0`）。
 
-```sh
-build/perfuse-cli --model "$MODEL" --prompt "法国的首都是哪里？" --max-tokens 32
-build/perfuse-server --model "$MODEL" --port 8000
-```
-
-运行 `build/perfuse-server --help` 或 `build/perfuse-cli --help` 可直接查看启动参数和默认值。服务启动时会打印实际可用的单请求上下文上限、分块、队列上限和前缀复用设置。
-
-### 24 GiB 单卡同时运行 35B 和语音
-
-将 `MODEL` 设为 EXL3 v3 的 **3.0 bpw** 快照目录，`ASR_MODEL` 设为 Cohere Q5_K 的 GGUF 文件。下面的 32K 配置启用动态 MTP、原图输入和语音，并发默认按显存与 KV 自动弹性调度（也可用 `--concurrent auto|N` 可选限流）。构建时需启用 nvJPEG。
+最简启动：
 
 ```sh
-build/perfuse-server --model "$MODEL" --port 8000 \
-  --asr-model "$ASR_MODEL" --vision --mtp --temperature 0 \
-  --kv-cache-dtype int4 --kv-cache-tokens 32K --offload-mib 0
+build/perfuse --model "$MODEL" --port 8000
 ```
 
-**性能基准只用 3.0 bpw，固定零卸载**。指定 `--offload-mib 0` 时，输入词嵌入、视觉投影和全部 MoE 专家驻留 GPU。两套权重的量化 Engram（约 9.84 GiB）均独立映射到主机内存，按 token 读取。参见[与 Seppia 的单模型对照](benchmarks/README.md#30-bpw-零卸载与-seppia-084)和[回答质量抽样](benchmarks/README.md#35b-回答质量抽样)。
-
-**可选的长文本加速**。在 3.0 bpw 的服务或 CLI 命令中加 `--int8-prefill`，会改变预填精度，可能改变回答。默认关闭，与 `--fp8` 互斥。在单序列或含长预填的混合批次（总 token `>= 256`、`max_q_len > 1` 且无图像行）时启用以下优化，纯解码批次保持原精度不变。
-
-- 至少 256 个 token 时，采用 5-bit mul1 的注意力投影、GDN 投影以及共享专家的门控和上投影使用 INT8 乘法与 INT32 累加。每 128 行为一组，不足一组的尾部沿用原投影精度。
-- 同样从 256 个 token 起，SM 8.0 及以上设备上的常驻 3-bit mul1 路由专家可用 INT8 计算门控、上投影和下投影。要求隐藏维 2,048、专家中间维 512、每个 token 选择 8 个专家。分组计算时不足 128 个 token 的小块回到原精度。
-- 至少 512 个 token 且支持融合上投影时，层间的四路残差流用 FP16 暂存，残差相加和归一化仍用 FP32。合并四路时复用已舍入到 FP16 的归一化结果。在 Engram 注入和最终输出前恢复 FP32 存储。
-
-转换使用已有的 GPU 暂存区。加载时为符合条件的专家额外保存输入缩放向量的均方根，模型权重、解码、MTP 验收及 KV 格式不变。
-
-把上面的 `--kv-cache-tokens` 改为 `256K` 即可尝试 256K 共享池。[双模型同驻实测](benchmarks/README.md#双模型同驻)在 RTX 4090 上模拟已有占用 2,305 MiB，零卸载完成了长文取回、4K 原图读取和重叠转写，整卡采样峰值约 **24,006 MiB**。驱动也会预留显存，余量很小。建议先看加载日志中的 `free_mib`，再用实际长文和大图核对峰值。显存紧张时先缩短上下文或设置 `--image-max-pixels 2097152`。
-
-### 并发控制与投机解码
-
-服务采用单一统一连续批处理调度器，并发默认 `auto`（按显存与 KV 池状态自动弹性调度，也可用 `--concurrent auto|N` 可选设置硬上限），通过 `--max-queue` 限制在途请求总数（默认 `64`，超过上限返回 HTTP 429）。纯解码批次在 `B = 1..16`（覆盖 dense 与 QSA sparse）均自动命中分桶 CUDA Graph，混合预填与解码批次同样复用 QSA Tensor Core 评分与可选 INT8 预填快路径；开启 `--mtp` 时，`B == 1` 自动走单序列极速 Graph，`B ∈ [2, 8]` 自动对齐同批安全草稿宽度并命中按序列无损子集 `draft_head`、单次 Slab 上传与 Batch 投机 CUDA Graph。
-
-使用 35B 模型自带的 MTP 层时，可在默认自动并发或任意 `--concurrent N` 下用 `--mtp [N|auto]` 一键启用（支持贪心 `temperature: 0` 与 `temperature > 0` 的 GPU 无损拒绝采样，以及带图请求预填完成后的纯文本解码投机；`GET /health` 自动报告 `mtp_stats` 验证统计）：
+**24 GiB 单卡全功能推荐配置（RTX 4090）**——35B 零卸载 + DFlash2 投机解码 + 4M 统一 KV 池（128K GPU 热槽，支持单序列 1M 上下文）+ 原图视觉 + Cohere 语音同驻：
 
 ```sh
-# 自适应动态 MTP + 自动弹性并发（推荐：1-7 草稿，单路支持最多 31 个历史候选，多路自动对齐 Batch CUDA Graph）
-build/perfuse-server --model "$MODEL" --mtp --port 8000
-
-# 固定每轮 3 个草稿并可选限制最大 2 路并发
-build/perfuse-server --model "$MODEL" --concurrent 2 --mtp 3 --port 8000
+build/perfuse --model "$MODEL" --port 8000 \
+  --draft-model "$DFLASH2_MODEL" \
+  --kv-cache-dtype int4 --kv-cache-tokens 4M --gpu-kv-tokens 128K \
+  --offload-mib 0 --vision --asr-model "$ASR_MODEL"
 ```
 
-- `--mtp` / `--mtp auto`：自适应动态 MTP。每条序列从 3 个候选起步，根据接受率平滑在 2～7 之间调整（多路 `B ∈ [2, 8]` 自动对齐至批内最小安全宽度以命中 Batch CUDA Graph）；CUDA 12.8+ 在最近 32K 个 token 内自动做 24-token 历史匹配，3.0 bpw 单路零卸载下支持单轮验证最多 **31 个历史候选**；兼容的 6-bit 输出头自动使用 192 块（24,576 token）紧凑草稿子集并由主模型全词表无损验收。
-- `--mtp N`（`1`～`7`）：固定每轮草稿数为 `N`（需满足 `--max-batched-tokens > N`）。
-- `--draft-model DIR`（DFlash2 块扩散投机）：指向包含 `DFlash2DraftModel` 权重的本地目录（如 `incoai/Qwen4-35B-A3B-DFlash2`）时自动识别并替代原生 `--mtp`（不加载目标 `mtp.*` 权重与 MTP KV，显存占用与原生 MTP 相当），单步并行生成 7 个候选并经 16-sparse Sun et al. 2024 无损 Block Verification 验收，同时保留单路 31-token wide-suffix 混合加速、双阶段 CUDA Graph、多路并发、Vision 与 Prefix Cache 支持（不可与 `--mtp` 同时传入）。
-- 省略 `--mtp` / `--draft-model` 或传入 `--mtp 0` 即关闭投机解码；携带结构化输出约束（`response_format` / 强制 `tool_choice`）或预算不足时自动走普通解码。CLI 不接受 `--mtp` 或 DFlash2 `--draft-model`。
+运行 `build/perfuse --help` 可查看完整参数与默认值。服务启动时会在 stderr 打印实际规划的上下文上限、KV 池分配、投机模式和可用显存（`free_mib`）。
 
-### 生成参数
+### 验证请求
 
-服务和 CLI 都可在启动时设置以下参数。服务端按字段读取请求，省略或传 `null` 时沿用启动值。聊天或续写请求同时传入 `max_completion_tokens` 和 `max_tokens` 时，优先采用前者。参数值仍受上下文和 KV 容量限制。
-
-| 启动参数 | HTTP 字段 | 默认值与含义 |
-| --- | --- | --- |
-| `--temperature` | `temperature` | 服务为 1，CLI 为 0。取值 0～2，0 使用贪心解码 |
-| `--top-p` | `top_p` | 默认 1，须大于 0 且不超过 1 |
-| `--top-k` | `top_k` | 默认 0，即不限制候选数量 |
-| `--presence-penalty` | `presence_penalty` | 默认 0，取值 -2～2，对已生成 token 施加存在惩罚 |
-| `--frequency-penalty` | `frequency_penalty` | 默认 0，取值 -2～2，按生成频次施加线性惩罚 |
-| `--repetition-penalty` | `repetition_penalty` | 默认 1，任意有限正数（`> 0`），对提示词与已生成 token 缩放 logits |
-| `--seed` | `seed` | 默认 0，随机初始化。需要复现时显式指定非零种子 |
-| `--max-tokens` | `max_tokens`、`max_completion_tokens` | 聊天默认 512，续写 256，CLI 128 |
-
-双模型示例将服务温度设为 0。转写后润色若需要采样，可单独在聊天请求中传 `"temperature": 0.7, "top_p": 0.9`，同样支持 GPU 无损投机解码。
-
-### 多轮对话与前缀缓存
-
-服务默认启用统一 Radix Tree 状态缓存（文本与多模态内容指纹统一编址）及 GPU L1 + Host Pinned L2 分级缓存池，客户端照常发送完整历史：
-
-- **Exact-End + CoW 跨会话复用**：请求完成时自动提交精确末尾 KV 与混合模型递推 Checkpoint（GDN / PLE / MTP carry），支持多会话 A → B → A 切换与多轮追问，并在响应 `usage.prompt_tokens_details.cached_tokens` 中报告命中 token 数。
-- **统一 GPU L1 + Host Pinned L2 池（`--kv-cache-tokens` + 可选 `--gpu-kv-tokens`）**：由单一 `--kv-cache-tokens` 决定总 KV 容量，超出活跃池的余量自动作为 Host Pinned L2 前缀缓存（按需懒分配，空闲 0 字节驻留，零重复分配）。GPU KV 页满时自动将冷前缀异步下沉至主机页锁定内存，命中时校验完整性并回载。
-- **多模态前缀跳过**：多轮图文对话命中前缀时，自动跳过已缓存历史图片的 nvJPEG 与 ViT 编码并保持 MRoPE 位置偏移一致；未命中前缀但图像内容相同时复用共享图像特征缓存。
-
-要测完整预填时间或避免跨请求共享前缀，请使用 `--no-prefix-caching`。参见[多轮实测](benchmarks/README.md#多轮前缀复用)。
-
-### 请求示例
-
-服务默认只监听本机。用 `--model-id` 覆盖自动选择的模型名。以下示例使用 35B 的默认名称。
+服务默认仅监听 `127.0.0.1:8000`（可用 `--host 0.0.0.0` 对外监听，`--model-id` 自定义模型名）：
 
 ```sh
 curl -fsS http://127.0.0.1:8000/health
 curl -fsS http://127.0.0.1:8000/v1/models
 curl -N http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"法国的首都是哪里？"}],"temperature":0,"max_tokens":32,"stream":true,"chat_template_kwargs":{"enable_thinking":false}}'
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"法国的首都是哪里？"}],"temperature":0,"max_tokens":32,"stream":true}'
 ```
 
-`--kv-cache-tokens SIZE` 统一指定服务总 KV 缓存池容量（GPU 热槽 + Host Pinned L2 LRU，支持 `K`/`M` 后缀，内部按 16-token 页对齐；默认 `max(8K, max-seq-len)`）。`--gpu-kv-tokens SIZE` 可选限制 GPU 热槽预算（默认 `auto`：`<= 256K` 全驻留 GPU，超过则默认 `64K`）。`--max-seq-len SIZE` 控制单条序列上下文上限（默认随模型 `max_position_embeddings` 与池容量自动推导，未设池时服务端默认 `4096`，CLI 默认 `2048`）。启动日志会显示实际 `kv_cache_tokens`、`gpu_kv_tokens`、`active_kv_tokens` 与 `host_l2_tokens`。
+## 核心功能与配置
 
-### 35B 长上下文
+### 投机解码
 
-CLI 和服务端默认使用 `--kv-cache-dtype fp16`。Qwen4 的 256 维注意力头可选 `--kv-cache-dtype int4`，主模型和 MTP 共用这一设置。每 32 个元素经 H32 Walsh-Hadamard 旋转后存一组 FP16 缩放与对称中点 4-bit 量化码，单个 K 或 V 向量由 512 字节减到 144 字节。QSA 索引保持 FP16。量化可能改变生成内容，分块和混合批次也会影响浮点舍入。
+支持两种无损投机解码方案（互斥，不可同时传入），`GET /health` 会实时返回验收统计：
 
-下面的配置给 35B 文本推理分配 262,144 个 token 的全 GPU 共享池。10 层 K/V 共占 1,440 MiB，QSA 每 4 个 token 保留一个池化键，共占 160 MiB。开启 MTP 后，还需为草稿层分配 160 MiB。各序列只保留用于跨块计算和回滚的短历史。模型权重、临时工作区和其他状态另计。单个长请求可能占满池，第二条请求需等待空闲块。
+- **DFlash2（推荐）**：`--draft-model DIR` 指向本地 DFlash2 权重目录（如 `incoai/Qwen4-35B-A3B-DFlash2`）。加载时自动跳过主模型内置的 `mtp.*` 权重，并行生成 7 个草稿 token 并做无损验收，显存开销与内置 MTP 接近，代码和长文本解码吞吐更高。
+- **内置 MTP**：`--mtp`（等价 `--mtp auto`，根据接受率在 2～7 间自适应调整）或 `--mtp N`（固定 `1..7` 步），无需额外下载草稿模型。
+
+两种方案均支持：
+- 贪心（`temperature: 0`）与随机采样（`temperature > 0`）的 GPU 端无损验收；
+- 单路历史片段匹配（支持单轮最多 31 个历史候选）与 CUDA Graph 加速；
+- 多路并发、前缀缓存以及带图请求在预填完成后的纯文本解码阶段。
+
+携带结构化输出约束（`response_format` / 强制 `tool_choice`）或批处理预算不足时自动回退普通解码。传 `--mtp 0` 或省略相关参数即可关闭投机解码。
+
+### 统一 KV 缓存池与 1M 上下文
+
+KV 缓存与前缀复用由一组统一参数控制（均支持 `K`/`M` 后缀，内部按 16-token 页对齐）：
+
+| 参数 | 说明 |
+| --- | --- |
+| `--kv-cache-tokens SIZE` | 服务总 KV 缓存容量（GPU 热池 + Host Pinned L2 LRU），默认 `max(8K, max-seq-len)` |
+| `--gpu-kv-tokens SIZE` | 可选 GPU 热槽预算；默认 `auto`（总池 `<= 256K` 全驻留 GPU，超过则默认 `64K`） |
+| `--max-seq-len SIZE` | 单请求最大上下文长度；默认按模型上限与 KV 池自动推导（未设池时为 `4096`） |
+| `--kv-cache-dtype fp16\|int4` | KV 存储精度；默认 `fp16`，Qwen4 可选 `int4` 以大幅降低显存占用 |
+| `--no-prefix-caching` | 关闭跨请求 Radix Tree 前缀复用（测冷启动预填耗时时使用） |
+
+**前缀复用**：默认开启统一 Radix Tree 状态缓存。多轮对话或跨会话切换时，客户端照常发送完整历史即可自动命中精确末尾 KV 与循环状态（响应 `usage.prompt_tokens_details.cached_tokens` 报告命中数）；命中的历史图片会跳过解码与 ViT 编码。超出活跃池的 KV 容量会自动作为 Host Pinned L2 冷缓存按需分配。
+
+**256K 与 1M 上下文示例**：
 
 ```sh
-build/perfuse-server --model "$MODEL" --kv-cache-dtype int4 --kv-cache-tokens 256K
+# 256K 全 GPU 共享池（Qwen4 INT4 KV，约 1.6 GiB 显存）
+build/perfuse --model "$MODEL" --kv-cache-dtype int4 --kv-cache-tokens 256K
+
+# 1M 单序列上下文（自动启用 64K GPU 热槽 + Host Pinned 两级分层 KV）
+build/perfuse --model "$MODEL" --kv-cache-dtype int4 --kv-cache-tokens 1M --draft-model "$DFLASH2_MODEL"
+
+# 4M 统一池 + 128K GPU 热槽（1M 活跃分层池 + 3M Host L2 前缀缓存）
+build/perfuse --model "$MODEL" --kv-cache-dtype int4 --kv-cache-tokens 4M --gpu-kv-tokens 128K --draft-model "$DFLASH2_MODEL"
 ```
 
-**单序列 1M 上下文与统一 GPU + Host 分层池**。当 Qwen4 开启 `--kv-cache-dtype int4` 且 `--kv-cache-tokens` 超过 `256K`（如 `--kv-cache-tokens 1M` 或 `--kv-cache-tokens 4M --gpu-kv-tokens 128K`）时，服务自动根据模型 `max_position_embeddings` 规划活跃分层池与 Host L2 余量（零重复分配），CLI 也支持通过 `--max-seq-len 1M` 自动按 2,048 token 有界分块预填。`--gpu-kv-tokens SIZE` 可选配置 GPU 热槽容量（`0` 或 `auto` 为自动——`<=256K` 全驻留 GPU，超过则默认 `64K` GPU 热 tokens；支持 `K`/`M` 后缀，启用分层时对齐后至少 `16K`，设成与池相等则强制全 GPU）。全量 H32 INT4 KV 驻留页锁定主机内存（1M 10L+MTP 共约 `6.19 GiB` Host RAM，启动前自动检查可用内存并快失败），QSA 索引全驻留 GPU（`704 MiB`），每层按 GPU 端 Clock-LRU 零 CPU 同步合并换入热块、冷块透明回退 Mapped Host 读取。在 24 GiB RTX 4090 上与 3.0 bpw 零卸载 + MTP + 原图 Vision + Cohere ASR 全同驻时，1M 自动 64K 热槽仅占约 `1,110 MiB` KV+QSA 显存（加载后余 ~`2.86 GiB`），指定 `--gpu-kv-tokens 128K` 仍余 ~`2.46 GiB` 显存。
+> 启用 1M 分层 KV 时，全量 INT4 KV 驻留主机锁页内存（10 层约 5.6～6.2 GiB RAM，启动前会自动校验可用内存并快失败），QSA 索引常驻 GPU，热块由 GPU 自动按需换入。在 24 GiB 显卡上同时运行 35B + 视觉 + 语音时，建议观察启动日志中的 `free_mib`，显存紧张时可适当降低 `--gpu-kv-tokens` 或设置 `--image-max-pixels 2097152`。
+
+### 并发与可选加速
+
+- **弹性并发**：默认 `--concurrent auto`，调度器依据显存余量与 KV 池动态调节并发路数，并自动命中分桶解码 CUDA Graph；也可用 `--concurrent N` 显式设硬上限。`--max-queue N` 限制在途总请求数（默认 `64`，超限返回 HTTP 429）。
+- **近似 INT8 预填（可选）**：`--int8-prefill`（默认关闭，仅适用于 Qwen4 EXL3，与 `--fp8` 互斥）对长文本预填（`>= 256` token、无图像）启用 INT8 投影加速，可明显降低长输入 TTFT，但会轻微改变预填数值精度，纯解码与投机验收精度不变。
+- **权重卸载（实验性）**：默认 `--offload-mib 0`（零卸载，全部主干专家常驻 GPU，量化 Engram 独立映射至主机内存）。显存受限时可传入正数 `--offload-mib N` 将部分权重卸载到主机内存。
+
+### 图像输入
+
+35B 需传入 `--vision` 启用视觉编码器（约增加 950 MiB 常驻显存，要求构建时启用 nvJPEG）；4B 会自动加载可用的视觉权重。支持基线/渐进式 JPEG、PNG 和 WebP，图片可通过 `data:image/...;base64,...` 内联传入，或通过 `--image-dir` 指定本地白名单目录传文件名：
 
 ```sh
-# 单参数启用 1M 上下文（自动 64K GPU 热槽 + 1M 分层池）
-build/perfuse-server --model "$MODEL" --kv-cache-dtype int4 \
-  --kv-cache-tokens 1M --mtp --offload-mib 0
-
-# 4M 统一池 + 128K GPU 热槽（1M 活跃分层池 + 3M Host L2 前缀缓存，零重复分配）
-build/perfuse-server --model "$MODEL" --kv-cache-dtype int4 \
-  --kv-cache-tokens 4M --gpu-kv-tokens 128K --mtp --offload-mib 0
-```
-
-可用 `cmake --build pkg/backend_cuda/csrc/build --target check_qwen4_kv` 构建数值测试，再运行 `pkg/backend_cuda/csrc/build/test_cuda_qwen4_kv`。测试涵盖量化、MTP 回填、分页注意力、256K 与 1M 分层两级热槽的 CUDA Graph 重放、CoW/Strata 失效及超容量淘汰。
-
-### 35B 权重卸载（实验性，后续单列专项优化）
-
-当前主力验收固定使用 3.0 bpw 零卸载（`--offload-mib 0`）。`--offload-mib` 仍保留作为实验性显存节省选项，按输入词嵌入 → 视觉层 → MoE 专家顺序卸载至页锁定主机内存，计算留在 GPU。量化 Engram 使用独立的主机文件映射，与该开关无关。CLI 和服务端在模型加载完成后会将 CUDA 报告的可用/总显存（`free_mib` / `total_mib`）写到标准错误。
-
-### 图像输入（JPEG / PNG / WebP）
-
-35B 服务端通过 `--vision` 加载视觉编码器。该选项要求构建时启用 nvJPEG（同时链接 `libpng` 与 `libwebp`），在 4K 上下文下实测增加约 950 MiB 常驻显存。CLI 传入 `--image` 时自动启用。4B 仍默认加载可用的视觉编码器。带图请求预填完成后进入纯文本解码阶段同样支持 MTP 投机解码。
-
-支持基线/渐进式 JPEG、PNG（灰度/调色板/RGB/RGBA）与 WebP（有损/无损）。服务端接受 `data:image/{jpeg,jpg,png,webp};base64,...` 或 `--image-dir` 目录下的单个文件名。多张图片按消息内容中的顺序传入。把 `IMAGE_DIR` 指向含有 `photo.jpg` 的目录，再分别运行服务端和客户端命令。
-
-```sh
-build/perfuse-server --model "$MODEL" --vision --image-dir "$IMAGE_DIR" --port 8000
+build/perfuse --model "$MODEL" --vision --image-dir "$IMAGE_DIR" --port 8000
 
 curl -fsS http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
@@ -158,11 +125,15 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
   ]}],"temperature":0,"max_tokens":64}'
 ```
 
-显存紧张时，CLI 和服务端都可指定 `--image-max-pixels 2097152`，限制每张图送入视觉编码器的分辨率。默认 `0` 沿用模型上限，非零范围为 65,536～16,777,216。输入 JPEG 仍以原始尺寸解码，GPU 按 32 像素网格缩放后再编码。以 3840×2160 为例，默认占 8,160 个图像 token，设置上述上限后为 1,980 个。较小的网格可降低编码显存和耗时，也可能丢失小字细节。
+显存紧张时可用 `--image-max-pixels 2097152` 限制单张送入视觉编码器的分辨率（默认 `0` 表示沿用模型上限；以 4K 图为例，默认约 8,160 图像 token，设此上限后降至约 1,980 token）。
 
-### Qwen4 工具调用
+### 工具调用与结构化输出
 
-`/v1/chat/completions` 支持函数工具和多轮调用。使用 `tools` 提供定义，`tool_choice` 默认 `auto`，设为 `none` 可关闭本轮调用。
+`/v1/chat/completions` 支持：
+
+- **函数工具调用**：传入 `tools` 定义，支持 `tool_choice` 为 `auto`（默认）、`none`、`required` 或指定函数，支持流式增量 `delta.tool_calls` 与多轮工具回传（服务端不执行工具，请在收到 `finish_reason: "tool_calls"` 后执行并追加 `role: "tool"` 消息）。
+- **思考控制**：默认关闭思考；可通过 `reasoning_effort`（`off` / `low` / `high` / `xhigh`）或 `chat_template_kwargs.enable_thinking` 控制。
+- **结构化输出**：支持 `response_format` 的 `json_object` 与 `json_schema` 语法约束解码。
 
 ```sh
 curl -fsS http://127.0.0.1:8000/v1/chat/completions \
@@ -179,42 +150,55 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
   }'
 ```
 
-调用时，非流式响应在 `message.tool_calls` 中给出函数名、调用 ID 和 JSON 字符串参数，流式响应在 `delta.tool_calls` 中给出对应内容。客户端应等到 `finish_reason` 为 `tool_calls` 后再核对参数并执行工具，以免执行被截断的请求。随后将完整的 assistant 消息和带相同 `tool_call_id` 的 `role: "tool"` 结果追加到历史。服务端不会执行工具。
+### 语音转写
 
-默认关闭思考。可用 `reasoning_effort` 选择 `off`、`low`、`high` 或 `xhigh`。支持增量流式 `tool_calls`、强制工具调用（`tool_choice: "required"` 或指定函数）与结构化输出（`response_format: json_object | json_schema`）。
-
-## 同时提供语音转写
-
-`--asr-model` 指向本地 Cohere Transcribe 2.0 Q5_K 的 GGUF 文件。同一进程用原生 CUDA 执行音频特征提取、48 层编码器和 8 层解码器。启动时加载并验证两个模型，任一加载失败就退出。省略该参数时仅提供语言模型。
-
-可复用[上面的双模型服务](#24-gib-单卡同时运行-35b-和语音)，也可单独使用下面的 2K 配置。将 `ASR_MODEL` 指向 `cohere-transcribe-2-q5_k.gguf`，将 `WAV_FILE` 指向本地测试语音。
+传入 `--asr-model /path/to/cohere-transcribe-2-q5_k.gguf` 可在同一进程内同时提供 `/v1/audio/transcriptions` 语音转写服务（原生 CUDA 执行，任一模型加载失败立即退出）：
 
 ```sh
-build/perfuse-server --model "$MODEL" --port 8000 --asr-model "$ASR_MODEL" \
-  --kv-cache-tokens 2K --max-seq-len 2K --max-batched-tokens 128
-
 curl -fsS http://127.0.0.1:8000/v1/audio/transcriptions \
   -F model=cohere-transcribe-2.0 -F language=auto -F response_format=json \
   -F "file=@${WAV_FILE};type=audio/wav"
 ```
 
-- 上传单声道、16 kHz、16 位 PCM WAV。每段 10 毫秒到 35 秒，multipart 请求体最多 2 MiB。
-- 在针对 SM 8.0 及以上架构的构建中，编码器和交叉注意力的 KV 预计算对超过 8 行的 Q5_K 投影使用 Tensor Core。激活和解量化后的权重按 BF16 输入，使用 FP32 累加。较短的投影及逐 token 解码仍用 FP32。不同计算精度可能影响少数临界词的选择。
-- 默认 `language=auto`、`transcript_mode=clean`，也可传入 GGUF 词表支持的语言代码（如 `zh`、`en`）及 `verbatim`。返回格式支持 `json` 和 `text`。当前不使用客户端的 `prompt` 做词汇偏置。
-- 每次处理一条转写，繁忙时返回 503。聊天、模型列表和健康检查可同时使用。启用语音时，最大连接数为 `--max-queue` 加 16，默认 80。`/health` 报告服务已加载的后端，`/v1/models` 列出两个模型。
-- 用 CUDA Toolkit 12.4 及以上构建时，音频和提示词一次上传，CUDA Graph 在设备端循环解码，结束后仅写回有效 token 及其数量。客户端断开时，已提交的编码会执行完，解码可在 token 边界停止。更早的工具包每 8 个 token 检查一次结束条件。
+- **音频要求**：单声道、16 kHz、16 位 PCM WAV，时长 10 ms ～ 35 s，请求体不超过 2 MiB。
+- **参数支持**：`language` 默认 `auto`（也支持 `zh`、`en` 等词表语言），`transcript_mode` 支持 `clean`（默认）和 `verbatim`，`response_format` 支持 `json` 和 `text`（暂不使用 `prompt` 词汇偏置）。
+- **并发行为**：转写可与聊天/视觉并行执行；同一时刻处理 1 条转写请求，繁忙时返回 HTTP 503。
 
-使用 CUPTI 13.0.85 分析长转写时，建议用图级跟踪。逐个跟踪循环里的 kernel 可能耗尽默认图缓冲区并报显存访问错误。若需要逐个跟踪，可在分析器初始化 CUDA 前调大 `CUPTI_ACTIVITY_ATTR_DEVICE_BUFFER_SIZE_DEVICE_GRAPHS`。
+### 默认生成参数
 
-## 验证 GGUF 和 Q5_K
+以下参数均可在启动时设为服务默认值，单个 HTTP 请求传入对应字段时会覆盖启动值：
 
-`pkg/gguf` 通过只读映射解析 GGUF v3，支持 F32、F16 和 Q5_K。CUDA 投影直接读取压缩块。以下命令将合成数据和 Cohere Transcribe 2 的实际权重与独立的 CPU 参考实现对照。这个测试只覆盖权重和投影。完整转写可用上面的 HTTP 请求验证。
+| 启动参数 | HTTP 字段 | 默认值与范围 |
+| --- | --- | --- |
+| `--temperature` | `temperature` | `1.0`（范围 `0..2`，`0` 为贪心解码） |
+| `--top-p` | `top_p` | `1.0`（范围 `(0, 1]`） |
+| `--top-k` | `top_k` | `0`（不限制） |
+| `--presence-penalty` | `presence_penalty` | `0.0`（范围 `[-2, 2]`） |
+| `--frequency-penalty` | `frequency_penalty` | `0.0`（范围 `[-2, 2]`） |
+| `--repetition-penalty` | `repetition_penalty` | `1.0`（`> 0`） |
+| `--seed` | `seed` | `0`（随机；需复现时指定非零值） |
+| `--max-tokens` | `max_tokens`、`max_completion_tokens` | 聊天 `512`，续写 `256`（两者同传优先后者） |
+
+## 测试与基准
+
+Blood 控制面与调度器测试：
 
 ```sh
-cmake --build pkg/backend_cuda/csrc/build --target check_q5_k
+blood check && blood test
+```
+
+原生 CUDA 数值与集成测试（按需构建并运行）：
+
+```sh
+cmake --build pkg/backend_cuda/csrc/build --target \
+  check_qwen4_kv check_dflash2 check_speculative check_concurrent check_state_cache check_q5_k
+
+pkg/backend_cuda/csrc/build/test_cuda_qwen4_kv
+pkg/backend_cuda/csrc/build/test_cuda_dflash2
+pkg/backend_cuda/csrc/build/test_cuda_speculative
+pkg/backend_cuda/csrc/build/test_cuda_concurrent
+pkg/backend_cuda/csrc/build/test_cuda_state_cache
 pkg/backend_cuda/csrc/build/test_cuda_q5_k --gguf "${ASR_MODEL:?请设置 GGUF 文件路径}"
 ```
 
-## 性能对照
-
-[单路聊天](benchmarks/README.md)和[语音转写](benchmarks/README.md#语音转写)基准提供复现命令、计时方法和 RTX 4090 实测记录。
+完整的 HTTP 吞吐、延迟、前缀复用、回答质量与语音转写实测记录见 [benchmarks/README.md](benchmarks/README.md)。
