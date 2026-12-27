@@ -29,6 +29,9 @@ pub struct ToolSchema {
     pub schema_json: str
     pub param_types: Map<str, SchemaKind>
     pub param_nullable: Set<str> = Set.new()
+    priv additional_param_type: SchemaKind = .Any
+    priv additional_param_nullable: bool = false
+    priv parameters_json: Option<str> = .None
 }
 
 pub struct ParsedToolCall {
@@ -85,7 +88,7 @@ pub struct Qwen4ToolStreamParser {
     priv tool_dec: tokenizer.StreamDecoder
     priv tc_phase: ToolCallPhase
     priv tc_buf: str
-    priv pending_cr: bool
+    priv cur_param_crlf: bool = false
     priv emitted_header: bool
     priv cur_tool_index: u64
     priv cur_fn_name: str
@@ -125,7 +128,7 @@ pub fn Qwen4ToolStreamParser.new(
         tool_dec: tokenizer.StreamDecoder.new(false),
         tc_phase: ToolCallPhase.ExpectFunction,
         tc_buf: "",
-        pending_cr: false,
+        cur_param_crlf: false,
         emitted_header: false,
         cur_tool_index: 0u64,
         cur_fn_name: "",
@@ -252,178 +255,20 @@ priv fn compact_json_from_cursor(cur: std.json.Cursor) -> str fails { std.json.B
     w.finish()
 }
 
-priv fn schema_kind_from_name(name: str) -> SchemaKind {
-    if std.text.eq_ignore_ascii_case(name, "string") { return .String }
-    if std.text.eq_ignore_ascii_case(name, "integer") { return .Integer }
-    if std.text.eq_ignore_ascii_case(name, "number") { return .Number }
-    if std.text.eq_ignore_ascii_case(name, "boolean") { return .Boolean }
-    if std.text.eq_ignore_ascii_case(name, "object") { return .Object }
-    if std.text.eq_ignore_ascii_case(name, "array") { return .Array }
-    if std.text.eq_ignore_ascii_case(name, "null") { return .Null }
-    .Any
-}
-
-priv fn is_json_integer_literal(raw: [u8]) -> bool {
-    if raw.is_empty() { return false }
-    let i = 0u64
-    if raw[0] == 45u8 { i = 1u64 } // '-'
-    if i >= raw.len() { return false }
-    while i < raw.len() {
-        let b = raw[i]
-        if b < 48u8 || b > 57u8 { return false }
-        i = i + 1u64
+priv fn schema_info_from_type_mask(mask: u8) -> (SchemaKind, bool) {
+    let nullable = (mask & grammar.TYPE_NULL) != 0u8
+    let non_null = mask & ~grammar.TYPE_NULL
+    if non_null == 0u8 {
+        return if nullable { (.Null, true) } else { (.Any, false) }
     }
-    true
-}
-
-priv fn infer_const_kind(cur: std.json.Cursor) -> (SchemaKind, bool) fails { std.json.Bad } {
-    match cur.kind()? {
-        .Null => (.Null, true)
-        .Bool => (.Boolean, false)
-        .Str => (.String, false)
-        .Object => (.Object, false)
-        .Array => (.Array, false)
-        .Number => {
-            if is_json_integer_literal(cur.raw()?) { (.Integer, false) } else { (.Number, false) }
-        }
-    }
-}
-
-priv fn infer_enum_info(arr: std.json.Cursor) -> (SchemaKind, bool) fails { std.json.Bad } {
-    let seen_non_null = false
-    let saw_null = false
-    let all_str = true
-    let all_bool = true
-    let all_int = true
-    let all_num = true
-    let c = arr
-    while true {
-        let opt = c.next_elem()?
-        let .Some(el) = opt else { break }
-        let k = el.kind()?
-        if k is .Null { saw_null = true; continue }
-        seen_non_null = true
-        if !(k is .Str) { all_str = false }
-        if !(k is .Bool) { all_bool = false }
-        if k is .Number {
-            if !is_json_integer_literal(el.raw()?) {
-                all_int = false
-            }
-        } else {
-            all_int = false
-            all_num = false
-        }
-    }
-    if !seen_non_null { return (.Null, saw_null) }
-    if all_str { return (.String, saw_null) }
-    if all_bool { return (.Boolean, saw_null) }
-    if all_int { return (.Integer, saw_null) }
-    if all_num { return (.Number, saw_null) }
-    (.Any, saw_null)
-}
-
-priv fn collect_param_defs(params_cur: std.json.Cursor, mut defs: Map<str, Vec<u8>>) fails { std.json.Bad } {
-    let dkeys: Vec<str> = ["$$defs", "definitions"]
-    for dk in dkeys {
-        if params_cur.get_field(dk)? is .Some(dc) && (dc.kind()? is .Object) {
-            let obj = dc
-            while true {
-                let opt = obj.next_field()?
-                let .Some(f) = opt else { break }
-                let ptr = "#/$dk/${f.key_str()?}"
-                let r = f.value.raw()?
-                let cp: Vec<u8> = Vec.with_capacity(r.len())
-                for x in r { cp.push(x) }
-                defs.insert(ptr, move cp)
-            }
-        }
-    }
-}
-
-priv fn infer_schema_info(cur: std.json.Cursor, defs: Map<str, Vec<u8>>, depth: u64) -> (SchemaKind, bool) fails { std.json.Bad } {
-    if depth > 16u64 || !(cur.kind()? is .Object) {
-        return (.Any, false)
-    }
-    if cur.get_field("$$ref")? is .Some(rc) && (rc.kind()? is .Str) {
-        let ptr = rc.as_str()?
-        if defs.lookup(ptr) is .Some(target) {
-            let tcur = std.json.Cursor.new(target.view_of())
-            return infer_schema_info(tcur, defs, depth + 1u64)?
-        }
-        return (.Any, false)
-    }
-    if cur.get_field("const")? is .Some(cc) {
-        return infer_const_kind(cc)?
-    }
-    if cur.get_field("type")? is .Some(tc) {
-        let tk = tc.kind()?
-        if tk is .Str {
-            let k = schema_kind_from_name(tc.as_str()?)
-            return (k, k is .Null)
-        } else if tk is .Array {
-            let arr = tc
-            let saw_null = false
-            let single: Option<SchemaKind> = .None
-            let conflict = false
-            while true {
-                let opt = arr.next_elem()?
-                let .Some(item) = opt else { break }
-                if item.kind()? is .Str {
-                    let kind = schema_kind_from_name(item.as_str()?)
-                    if kind is .Null {
-                        saw_null = true
-                    } else if !(kind is .Any) {
-                        match single {
-                            .None => single = .Some(kind)
-                            .Some(prev) => if prev != kind { conflict = true }
-                        }
-                    }
-                }
-            }
-            if conflict { return (.Any, saw_null) }
-            if single is .Some(k) { return (k, saw_null) }
-            if saw_null { return (.Null, true) }
-        }
-    }
-    let union_keys: Vec<str> = ["anyOf", "oneOf"]
-    for uk in union_keys {
-        if cur.get_field(uk)? is .Some(uc) && uc.kind()? is .Array {
-            let arr = uc
-            let saw_null = false
-            let single: Option<SchemaKind> = .None
-            let conflict = false
-            while true {
-                let opt = arr.next_elem()?
-                let .Some(choice) = opt else { break }
-                let (kind, n) = infer_schema_info(choice, defs, depth + 1u64)?
-                if n || (kind is .Null) { saw_null = true }
-                if !(kind is .Any) && !(kind is .Null) {
-                    match single {
-                        .None => single = .Some(kind)
-                        .Some(prev) => if prev != kind { conflict = true }
-                    }
-                } else if kind is .Any {
-                    conflict = true
-                }
-            }
-            if conflict { return (.Any, saw_null) }
-            if single is .Some(k) { return (k, saw_null) }
-            if saw_null { return (.Null, true) }
-        }
-    }
-    if cur.get_field("properties")? is .Some(_) {
-        return (.Object, false)
-    }
-    if cur.get_field("items")? is .Some(_) {
-        return (.Array, false)
-    }
-    if cur.get_field("enum")? is .Some(ec) && ec.kind()? is .Array {
-        return infer_enum_info(ec)?
-    }
-    if cur.get_field("pattern")?.is_some() || cur.get_field("minLength")?.is_some() || cur.get_field("maxLength")?.is_some() {
-        return (.String, false)
-    }
-    (.Any, false)
+    let kind = if non_null == grammar.TYPE_STRING { SchemaKind.String }
+        else if non_null == grammar.TYPE_INT { SchemaKind.Integer }
+        else if non_null == grammar.TYPE_FLOAT || non_null == (grammar.TYPE_INT | grammar.TYPE_FLOAT) { SchemaKind.Number }
+        else if non_null == grammar.TYPE_BOOL { SchemaKind.Boolean }
+        else if non_null == grammar.TYPE_OBJECT { SchemaKind.Object }
+        else if non_null == grammar.TYPE_ARRAY { SchemaKind.Array }
+        else { SchemaKind.Any }
+    (kind, nullable)
 }
 
 // ---- Request parsing helpers ----------------------------------------------
@@ -521,6 +366,13 @@ pub fn parse_thinking_controls(cur: std.json.Cursor) -> ThinkingControls fails {
 }
 
 pub fn parse_tools_field(cur: std.json.Cursor) -> Vec<ToolSchema> fails { std.json.Bad, Error } {
+    parse_tools_field_for_choice(cur, .Required)?
+}
+
+priv fn parse_tools_field_for_choice(
+    cur: std.json.Cursor,
+    choice: ToolChoice,
+) -> Vec<ToolSchema> fails { std.json.Bad, Error } {
     let out: Vec<ToolSchema> = []
     let .Some(tc) = cur.get_field("tools")? else { return out }
     let tk = tc.kind()?
@@ -566,61 +418,62 @@ pub fn parse_tools_field(cur: std.json.Cursor) -> Vec<ToolSchema> fails { std.js
             }
         }
 
+        let keep_params = match choice {
+            .Auto | .None => false
+            .Required => true
+            .Function { name: target } => name == target
+        }
         let param_types: Map<str, SchemaKind> = Map.new()
         let param_nullable: Set<str> = Set.new()
+        let additional_param_type = SchemaKind.Any
+        let additional_param_nullable = false
+        let parameters_json: Option<str> = if keep_params { .Some("") } else { .None }
         if fn_cur.get_field("parameters")? is .Some(params_cur) {
             let pk = params_cur.kind()?
             if !(pk is .Null) {
                 if !(pk is .Object) {
                     fail Error.BadRequest { msg: "tool 'function.parameters' must be an object" }
                 }
-                let pdefs: Map<str, Vec<u8>> = Map.new()
-                collect_param_defs(params_cur, mut pdefs)?
-                // Follow optional root-level $ref on function.parameters (e.g. {"$defs":{"Args":{...}},"$ref":"#/$defs/Args"}).
-                let resolved_root_bytes: Vec<u8> = []
-                let has_resolved_root = false
-                let cur_raw = params_cur.raw()?
-                for byte_val in cur_raw { resolved_root_bytes.push(byte_val) }
-                for _ in 0u64..16u64 {
-                    let rc_try = std.json.Cursor.new(resolved_root_bytes.view_of())
-                    if rc_try.kind()? is .Object {
-                        if rc_try.get_field("$$ref")? is .Some(rf) && (rf.kind()? is .Str) {
-                            if pdefs.lookup(rf.as_str()?) is .Some(next_b) {
-                                resolved_root_bytes = move next_b
-                                has_resolved_root = true
-                                continue
-                            }
-                        }
-                    }
-                    break
+                let params_raw = params_cur.raw()?
+                let (prop_masks, extra_mask) = try {
+                    grammar.infer_qwen4_tool_param_masks(params_raw)?
+                } catch {
+                    ge => fail map_grammar_error(ge)
                 }
-                let root_params_cur = if has_resolved_root {
-                    std.json.Cursor.new(resolved_root_bytes.view_of())
-                } else {
-                    params_cur
-                }
-                if (root_params_cur.kind()? is .Object) && root_params_cur.get_field("properties")? is .Some(props_cur) {
-                    let prk = props_cur.kind()?
-                    if !(prk is .Null) {
-                        if !(prk is .Object) {
-                            fail Error.BadRequest { msg: "tool 'function.parameters.properties' must be an object" }
-                        }
-                        let pc = props_cur
-                        while true {
-                            let fopt = pc.next_field()?
-                            let .Some(pf) = fopt else { break }
-                            let pname = pf.key_str()?
-                            let (pkind, pnull) = infer_schema_info(pf.value, pdefs, 0u64)?
-                            if pnull { param_nullable.insert(pname.clone()) }
-                            param_types.insert(pname, pkind)
-                        }
+                for pair in prop_masks {
+                    let pname = pair.0.clone()
+                    let (pkind, pnull) = schema_info_from_type_mask(pair.1)
+                    if pnull {
+                        param_nullable.insert(pname.clone())
+                    } else {
+                        let _ = param_nullable.remove(pname)
                     }
+                    param_types.insert(pname, pkind)
+                }
+                let (add_kind, add_null) = schema_info_from_type_mask(extra_mask)
+                additional_param_type = add_kind
+                additional_param_nullable = add_null
+                if keep_params {
+                    let pj = try {
+                        std.text.from_utf8_slice(params_raw)?
+                    } catch {
+                        std.Malformed { .. } => fail Error.BadRequest { msg: "invalid UTF-8 in tool '$name' parameters" }
+                    }
+                    parameters_json = .Some(pj)
                 }
             }
         }
 
         let schema_json = py_json_from_cursor(item)?
-        out.push(ToolSchema { name, schema_json, param_types, param_nullable })
+        out.push(ToolSchema {
+            name,
+            schema_json,
+            param_types,
+            param_nullable,
+            additional_param_type,
+            additional_param_nullable,
+            parameters_json,
+        })
     }
     out
 }
@@ -910,18 +763,13 @@ priv fn is_all_ascii_ws(s: str) -> bool {
     true
 }
 
-priv fn find_param_end(body: str, val_start: u64) -> Option<u64> {
-    try {
-        Option<u64>.Some(body.find_from("\n</parameter>", val_start)?)
-    } catch {
-        NotFound => .None
-    }
-}
-
 priv fn lookup_param_schema(tools: [ToolSchema], fn_name: str, key: str) -> (SchemaKind, bool) {
     for t in tools {
         if t.name == fn_name {
-            return (t.param_types.lookup(key) ?? .Any, t.param_nullable.contains(key))
+            if t.param_types.lookup(key) is .Some(kind) {
+                return (kind, t.param_nullable.contains(key))
+            }
+            return (t.additional_param_type, t.additional_param_nullable)
         }
     }
     (.Any, false)
@@ -953,9 +801,26 @@ priv fn parse_strict_json_value(raw: str) -> Option<(std.json.Kind, str)> {
     }
 }
 
+priv fn normalize_exact_integral_decimal(compact: str) -> Option<i64> {
+    let cb: [u8] = compact
+    let dot_pos: Option<u64> = .None
+    for i in 0u64..cb.len() {
+        let b = cb[i]
+        if b == 101u8 || b == 69u8 { return .None } // Keep exponent notation verbatim.
+        if b == 46u8 { dot_pos = .Some(i) }
+    }
+    let .Some(dp) = dot_pos else { return .None }
+    let int_part = compact[0u64..dp]
+    try {
+        Option<i64>.Some(std.num.parse_i64(int_part)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
 priv fn write_typed_json_value(mut w: std.json.Writer, raw: str, schema: SchemaKind, nullable: bool) {
     if schema is .String {
-        if nullable && raw.trim() == "null" {
+        if nullable && raw == "null" {
             w.null()
         } else {
             w.str(raw)
@@ -964,6 +829,10 @@ priv fn write_typed_json_value(mut w: std.json.Writer, raw: str, schema: SchemaK
     }
     if schema is .Boolean {
         let trimmed = raw.trim()
+        if nullable && trimmed == "null" {
+            w.null()
+            return
+        }
         if std.text.eq_ignore_ascii_case(trimmed, "true") {
             w.bool(true)
             return
@@ -989,24 +858,13 @@ priv fn write_typed_json_value(mut w: std.json.Writer, raw: str, schema: SchemaK
         .Integer => {
             if kind is .Number {
                 let cb: [u8] = compact
-                if is_json_integer_literal(cb) {
+                if grammar.is_json_integer_value(cb) {
+                    if normalize_exact_integral_decimal(compact) is .Some(iv) {
+                        w.i64(iv)
+                        return
+                    }
                     true
                 } else {
-                    // Accept integral floats like "3.0" as integer 3 (matching qwen4_detector.py).
-                    let fopt: Option<f64> = try {
-                        Option<f64>.Some(std.num.parse_f64(compact)?)
-                    } catch {
-                        std.Malformed { .. } => .None
-                    }
-                    if fopt is .Some(fv) {
-                        if fv >= -9007199254740992.0 && fv <= 9007199254740992.0 {
-                            let iv = fv.to_i64()
-                            if iv.to_f64() == fv {
-                                w.i64(iv)
-                                return
-                            }
-                        }
-                    }
                     false
                 }
             } else {
@@ -1049,30 +907,28 @@ priv fn json_encode_string(s: str) -> str {
 priv fn json_escape_inner(s: str) -> str {
     if s.is_empty() { return "" }
     let quoted = json_encode_string(s)
-    if quoted.len() >= 2u64 {
-        quoted[1u64..quoted.len() - 1u64].clone()
-    } else {
-        ""
-    }
+    quoted[1u64..quoted.len() - 1u64].clone()
 }
 
 /// Parses the text inside `<tool_call>...</tool_call>` into `(function_name, arguments_json)`.
 /// Strictly requires the outer newlines from `encoding_qwen4.py` / `qwen4_detector.py`
-/// (`\r?\n<function=...>...\r?\n</function>\r?\n`) so malformed blocks are rejected.
+/// (`\r?\n<function=...>...\r?\n</function>\r?\n`) while preserving CRLF inside parameter values.
 pub fn parse_qwen4_tool_call_body(raw_body: str, tools: [ToolSchema]) -> Option<(str, str)> {
-    let norm = raw_body.replace("\r\n", "\n")
-    let open_prefix = "\n<function="
-    if !norm.starts_with(open_prefix) {
+    let name_start = if raw_body.starts_with("\n<function=") {
+        11u64
+    } else if raw_body.starts_with("\r\n<function=") {
+        12u64
+    } else {
         return .None
     }
-    let header_end: Option<u64> = try {
-        Option<u64>.Some(norm.find_from(">\n", open_prefix.len())?)
+    let gt_opt: Option<u64> = try {
+        Option<u64>.Some(raw_body.find_from(">", name_start)?)
     } catch {
         NotFound => .None
     }
-    let .Some(gt_pos) = header_end else { return .None }
-    let raw_name = norm[open_prefix.len()..gt_pos]
-    if raw_name.contains("\n") {
+    let .Some(gt_pos) = gt_opt else { return .None }
+    let raw_name = raw_body[name_start..gt_pos]
+    if raw_name.contains("\n") || raw_name.contains("\r") {
         return .None
     }
     let fn_name = raw_name.trim()
@@ -1080,24 +936,37 @@ pub fn parse_qwen4_tool_call_body(raw_body: str, tools: [ToolSchema]) -> Option<
         return .None
     }
 
-    let body_start = gt_pos + 2u64
-    let rest = norm[body_start..norm.len()]
-    let close_suffix = "</function>\n"
-    if !rest.ends_with(close_suffix) {
+    let rbytes: [u8] = raw_body
+    let body_start = if gt_pos + 1u64 < rbytes.len() && rbytes[gt_pos + 1u64] == 10u8 {
+        gt_pos + 2u64
+    } else if gt_pos + 2u64 < rbytes.len() && rbytes[gt_pos + 1u64] == 13u8 && rbytes[gt_pos + 2u64] == 10u8 {
+        gt_pos + 3u64
+    } else {
         return .None
     }
-    let params_body = rest[0u64..rest.len() - close_suffix.len()]
+
+    let rest = raw_body[body_start..raw_body.len()]
+    let params_body = if rest.ends_with("</function>\r\n") {
+        rest[0u64..rest.len() - 13u64]
+    } else if rest.ends_with("</function>\n") {
+        rest[0u64..rest.len() - 12u64]
+    } else {
+        return .None
+    }
 
     let param_keys: Vec<str> = []
     let param_vals: Map<str, str> = Map.new()
     let pos = 0u64
     let plen = params_body.len()
+    let pbytes: [u8] = params_body
     let p_open = "<parameter="
-    let p_close = "\n</parameter>"
     while pos < plen {
-        let pbytes: [u8] = params_body
         if pbytes[pos] == 10u8 {
             pos = pos + 1u64
+            continue
+        }
+        if pbytes[pos] == 13u8 && pos + 1u64 < plen && pbytes[pos + 1u64] == 10u8 {
+            pos = pos + 2u64
             continue
         }
         let rem = params_body[pos..plen]
@@ -1109,24 +978,38 @@ pub fn parse_qwen4_tool_call_body(raw_body: str, tools: [ToolSchema]) -> Option<
         }
         let key_start = pos + p_open.len()
         let key_end_opt: Option<u64> = try {
-            Option<u64>.Some(params_body.find_from(">\n", key_start)?)
+            Option<u64>.Some(params_body.find_from(">", key_start)?)
         } catch {
             NotFound => .None
         }
         let .Some(key_end) = key_end_opt else { return .None }
         let key = params_body[key_start..key_end].clone()
-        if key.is_empty() || key.contains("\n") {
+        if key.is_empty() || key.contains("\n") || key.contains("\r") {
             return .None
         }
-        let val_start = key_end + 2u64
-        let .Some(val_end) = find_param_end(params_body, val_start) else { return .None }
+        let val_start = 0u64
+        let param_crlf = false
+        if key_end + 1u64 < plen && pbytes[key_end + 1u64] == 10u8 {
+            val_start = key_end + 2u64
+        } else if key_end + 2u64 < plen && pbytes[key_end + 1u64] == 13u8 && pbytes[key_end + 2u64] == 10u8 {
+            val_start = key_end + 3u64
+            param_crlf = true
+        } else {
+            return .None
+        }
+        let .Some((rel_end, close_len)) = find_param_close(params_body[val_start..plen], param_crlf) else {
+            return .None
+        }
+        let val_end = val_start + rel_end
         let val_raw = params_body[val_start..val_end].clone()
         if !param_vals.contains(key) {
             param_keys.push(key.clone())
         }
         param_vals.insert(key, val_raw)
-        pos = val_end + p_close.len()
-        if pos < plen && pbytes[pos] == 10u8 {
+        pos = val_end + close_len
+        if pos < plen && pbytes[pos] == 13u8 && pos + 1u64 < plen && pbytes[pos + 1u64] == 10u8 {
+            pos = pos + 2u64
+        } else if pos < plen && pbytes[pos] == 10u8 {
             pos = pos + 1u64
         }
     }
@@ -1144,6 +1027,7 @@ pub fn parse_qwen4_tool_call_body(raw_body: str, tools: [ToolSchema]) -> Option<
 // ---- Token-ID incremental streaming state machine -------------------------
 
 priv const PARAM_CLOSE_MARKER: str = "\n</parameter>"
+priv const PARAM_CLOSE_MARKER_CRLF: str = "\r\n</parameter>"
 priv const FUNC_OPEN_PREFIX: str = "<function="
 priv const FUNC_CLOSE_MARKER: str = "</function>"
 priv const PARAM_OPEN_PREFIX: str = "<parameter="
@@ -1152,7 +1036,7 @@ priv fn reset_tool_call_state(mut p: Qwen4ToolStreamParser) {
     p.tool_dec = tokenizer.StreamDecoder.new(false)
     p.tc_phase = ToolCallPhase.ExpectFunction
     p.tc_buf = ""
-    p.pending_cr = false
+    p.cur_param_crlf = false
     p.emitted_header = false
     p.cur_fn_name = ""
     p.cur_param_schema = SchemaKind.Any
@@ -1161,42 +1045,27 @@ priv fn reset_tool_call_state(mut p: Qwen4ToolStreamParser) {
     p.closed_json = false
 }
 
-/// Appends `piece` into `p.tc_buf`, normalizing CRLF to LF even when split across tokens.
-priv fn append_normalized_tool_text(mut p: Qwen4ToolStreamParser, piece: str) {
-    if piece.is_empty() {
-        return
+priv fn find_param_close(buf: str, param_crlf: bool) -> Option<(u64, u64)> {
+    let pos = try {
+        buf.find(PARAM_CLOSE_MARKER)?
+    } catch {
+        NotFound => return .None
     }
-    let pb: [u8] = piece
-    let start = 0u64
-    if p.pending_cr {
-        p.pending_cr = false
-        if pb[0] == 10u8 {
-            p.tc_buf.push("\n")
-            start = 1u64
-        } else {
-            p.tc_buf.push("\r")
+    if param_crlf && pos > 0u64 {
+        let bs: [u8] = buf
+        if bs[pos - 1u64] == 13u8 {
+            return .Some((pos - 1u64, PARAM_CLOSE_MARKER_CRLF.len()))
         }
     }
-    if start >= pb.len() {
-        return
-    }
-    let sub = piece[start..pb.len()].clone()
-    let norm = sub.replace("\r\n", "\n")
-    let nb: [u8] = norm
-    if !nb.is_empty() && nb[nb.len() - 1u64] == 13u8 {
-        p.pending_cr = true
-        if nb.len() > 1u64 {
-            p.tc_buf.push(norm[0u64..nb.len() - 1u64])
-        }
-    } else {
-        p.tc_buf.push(norm)
-    }
+    .Some((pos, PARAM_CLOSE_MARKER.len()))
 }
 
-priv fn flush_pending_cr(mut p: Qwen4ToolStreamParser) {
-    if p.pending_cr {
-        p.pending_cr = false
-        p.tc_buf.push("\r")
+priv fn param_close_hold_len(buf: str, param_crlf: bool) -> u64 {
+    let h = suffix_prefix_hold_len(buf, PARAM_CLOSE_MARKER)
+    if param_crlf {
+        std.num.max(h, suffix_prefix_hold_len(buf, PARAM_CLOSE_MARKER_CRLF))
+    } else {
+        h
     }
 }
 
@@ -1285,13 +1154,13 @@ priv fn advance_tool_call_parser(
                     NotFound => .None
                 }
                 let .Some(gt) = gt_opt else {
-                    if p.tc_buf.contains("\n") {
+                    if p.tc_buf.contains("\n") || p.tc_buf.contains("\r") {
                         p.tc_phase = .Malformed
                     }
                     break
                 }
                 let raw_name = p.tc_buf[FUNC_OPEN_PREFIX.len()..gt]
-                if raw_name.contains("\n") {
+                if raw_name.contains("\n") || raw_name.contains("\r") {
                     p.tc_phase = .Malformed
                     break
                 }
@@ -1302,7 +1171,9 @@ priv fn advance_tool_call_parser(
                 }
                 let consume = gt + 1u64
                 let bs: [u8] = p.tc_buf
-                if consume < bs.len() && bs[consume] == 10u8 {
+                if consume < bs.len() && bs[consume] == 13u8 && consume + 1u64 < bs.len() && bs[consume + 1u64] == 10u8 {
+                    consume = consume + 2u64
+                } else if consume < bs.len() && bs[consume] == 10u8 {
                     consume = consume + 1u64
                 }
                 p.tc_buf = p.tc_buf[consume..p.tc_buf.len()].clone()
@@ -1349,24 +1220,36 @@ priv fn advance_tool_call_parser(
                         NotFound => .None
                     }
                     let .Some(gt) = gt_opt else {
-                        if p.tc_buf.contains("\n") {
+                        if p.tc_buf.contains("\n") || p.tc_buf.contains("\r") {
                             p.tc_phase = .Malformed
                         }
                         break
                     }
-                    // Wait one char past '>' so we consume the protocol newline after <parameter=k>.
-                    if gt + 1u64 == p.tc_buf.len() && !is_eof {
-                        break
-                    }
                     let key = p.tc_buf[PARAM_OPEN_PREFIX.len()..gt].clone()
-                    if key.is_empty() || key.contains("\n") {
+                    if key.is_empty() || key.contains("\n") || key.contains("\r") {
                         p.tc_phase = .Malformed
                         break
                     }
-                    let consume = gt + 1u64
+                    // Wait past '>' so we consume one protocol newline ('\n' or '\r\n') without altering value bytes.
                     let bs: [u8] = p.tc_buf
-                    if consume < bs.len() && bs[consume] == 10u8 {
-                        consume = consume + 1u64
+                    let after_gt = gt + 1u64
+                    if after_gt == bs.len() && !is_eof {
+                        break
+                    }
+                    let consume = after_gt
+                    let param_crlf = false
+                    if after_gt < bs.len() {
+                        if bs[after_gt] == 10u8 {
+                            consume = after_gt + 1u64
+                        } else if bs[after_gt] == 13u8 {
+                            if after_gt + 1u64 == bs.len() && !is_eof {
+                                break
+                            }
+                            if after_gt + 1u64 < bs.len() && bs[after_gt + 1u64] == 10u8 {
+                                consume = after_gt + 2u64
+                                param_crlf = true
+                            }
+                        }
                     }
                     p.tc_buf = p.tc_buf[consume..p.tc_buf.len()].clone()
 
@@ -1378,6 +1261,7 @@ priv fn advance_tool_call_parser(
                     p.opened_json = true
                     p.cur_param_schema = schema
                     p.cur_param_nullable = nullable
+                    p.cur_param_crlf = param_crlf
                     if (schema is .String) && !nullable {
                         prefix.push_str("\"")
                         push_arg_fragment(mut delta, p.cur_tool_index, prefix.finish())
@@ -1395,23 +1279,18 @@ priv fn advance_tool_call_parser(
                 break
             }
             .InStringParam => {
-                let end_opt: Option<u64> = try {
-                    Option<u64>.Some(p.tc_buf.find(PARAM_CLOSE_MARKER)?)
-                } catch {
-                    NotFound => .None
-                }
-                if end_opt is .Some(pos) {
+                if find_param_close(p.tc_buf, p.cur_param_crlf) is .Some((pos, close_len)) {
                     let frag = std.text.Builder.new()
                     if pos > 0u64 {
                         frag.push_str(json_escape_inner(p.tc_buf[0u64..pos]))
                     }
                     frag.push_str("\"")
                     push_arg_fragment(mut delta, p.cur_tool_index, frag.finish())
-                    p.tc_buf = p.tc_buf[pos + PARAM_CLOSE_MARKER.len()..p.tc_buf.len()].clone()
+                    p.tc_buf = p.tc_buf[pos + close_len..p.tc_buf.len()].clone()
                     p.tc_phase = .ExpectParamOrEnd
                     continue
                 }
-                let hold = suffix_prefix_hold_len(p.tc_buf, PARAM_CLOSE_MARKER)
+                let hold = param_close_hold_len(p.tc_buf, p.cur_param_crlf)
                 let raw_safe = p.tc_buf.len() - hold
                 let safe_end = p.tc_buf.floor_char_boundary(raw_safe)
                 if safe_end > 0u64 {
@@ -1422,16 +1301,11 @@ priv fn advance_tool_call_parser(
                 break
             }
             .InTypedParam => {
-                let end_opt: Option<u64> = try {
-                    Option<u64>.Some(p.tc_buf.find(PARAM_CLOSE_MARKER)?)
-                } catch {
-                    NotFound => .None
-                }
-                let .Some(pos) = end_opt else { break }
+                let .Some((pos, close_len)) = find_param_close(p.tc_buf, p.cur_param_crlf) else { break }
                 let val_raw = p.tc_buf[0u64..pos]
                 let formatted = format_typed_param_json(val_raw, p.cur_param_schema, p.cur_param_nullable)
                 push_arg_fragment(mut delta, p.cur_tool_index, formatted)
-                p.tc_buf = p.tc_buf[pos + PARAM_CLOSE_MARKER.len()..p.tc_buf.len()].clone()
+                p.tc_buf = p.tc_buf[pos + close_len..p.tc_buf.len()].clone()
                 p.tc_phase = .ExpectParamOrEnd
             }
             .DoneFunction => {
@@ -1492,8 +1366,7 @@ pub fn Qwen4ToolStreamParser.push_token(
         .InToolCall => {
             if id == p.ctrl.tool_call_close {
                 let tail = p.tool_dec.flush()
-                append_normalized_tool_text(mut p, tail)
-                flush_pending_cr(mut p)
+                p.tc_buf.push(tail)
                 advance_tool_call_parser(mut p, tools, true, mut delta)
                 // Only count a tool call as completed when `</function>` closed cleanly.
                 // Never fabricate `{}` / `}` for truncated or malformed blocks.
@@ -1513,7 +1386,7 @@ pub fn Qwen4ToolStreamParser.push_token(
                 reset_tool_call_state(mut p)
             } else {
                 let piece = p.tool_dec.push(tok, id)
-                append_normalized_tool_text(mut p, piece)
+                p.tc_buf.push(piece)
                 advance_tool_call_parser(mut p, tools, false, mut delta)
             }
         }
@@ -1538,23 +1411,34 @@ pub fn Qwen4ToolStreamParser.finish(mut p: Qwen4ToolStreamParser, tools: [ToolSc
             // silently discarding buffered progress, but mark unclosed calls incomplete
             // so finish_reason never falsely claims "tool_calls".
             let tail = p.tool_dec.flush()
-            append_normalized_tool_text(mut p, tail)
-            flush_pending_cr(mut p)
+            p.tc_buf.push(tail)
             advance_tool_call_parser(mut p, tools, true, mut delta)
             if p.emitted_header {
                 p.incomplete_tool_call = true
                 if !p.closed_json {
                     if p.tc_phase is .InStringParam && !p.tc_buf.is_empty() {
-                        let hold = suffix_prefix_hold_len(p.tc_buf, PARAM_CLOSE_MARKER)
+                        let hold = param_close_hold_len(p.tc_buf, p.cur_param_crlf)
                         let cut = p.tc_buf.floor_char_boundary(p.tc_buf.len() - hold)
-                        let emit_end = if cut > 0u64 { cut } else if !p.tc_buf.starts_with("\n<") { p.tc_buf.len() } else { 0u64 }
+                        let emit_end = if cut > 0u64 {
+                            cut
+                        } else if !p.tc_buf.starts_with("\n<") && !p.tc_buf.starts_with("\r\n<") {
+                            p.tc_buf.len()
+                        } else {
+                            0u64
+                        }
                         if emit_end > 0u64 {
                             push_arg_fragment(mut delta, p.cur_tool_index, json_escape_inner(p.tc_buf[0u64..emit_end]))
                         }
                     } else if p.tc_phase is .InTypedParam && !p.tc_buf.is_empty() {
-                        let hold = suffix_prefix_hold_len(p.tc_buf, PARAM_CLOSE_MARKER)
+                        let hold = param_close_hold_len(p.tc_buf, p.cur_param_crlf)
                         let cut = p.tc_buf.floor_char_boundary(p.tc_buf.len() - hold)
-                        let emit_end = if cut > 0u64 { cut } else if !p.tc_buf.starts_with("\n<") { p.tc_buf.len() } else { 0u64 }
+                        let emit_end = if cut > 0u64 {
+                            cut
+                        } else if !p.tc_buf.starts_with("\n<") && !p.tc_buf.starts_with("\r\n<") {
+                            p.tc_buf.len()
+                        } else {
+                            0u64
+                        }
                         if emit_end > 0u64 {
                             push_arg_fragment(mut delta, p.cur_tool_index, format_typed_param_json(p.tc_buf[0u64..emit_end], p.cur_param_schema, p.cur_param_nullable))
                         }

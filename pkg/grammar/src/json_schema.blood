@@ -1,6 +1,7 @@
 namespace grammar
 
 priv const MAX_SCHEMA_DEPTH: u64 = 48u64
+priv const MAX_MASK_STEPS: u64 = 1024u64
 priv const MAX_BOUNDED_REPEAT: u64 = 128u64
 priv const MAX_GRAMMAR_NODES: u64 = 16384u64
 priv const MAX_REGEX_COMPLEXITY: u64 = 4096u64
@@ -959,7 +960,7 @@ pub fn SchemaCompiler.from_root(prims: JsonPrimitives, root_bytes: [u8]) -> Sche
         let root = std.json.Cursor.new(root_bytes)
         let defs: Map<str, Vec<u8>> = Map.new()
         if root.kind()? is .Object {
-            collect_defs(root, mut defs)?
+            collect_defs(root, mut defs, true)?
         }
         let raw_copy: Vec<u8> = Vec.with_capacity(root_bytes.len())
         for byte_val in root_bytes { raw_copy.push(byte_val) }
@@ -1017,12 +1018,15 @@ pub fn is_unsupported_schema_keyword(k: str) -> bool {
         || k == "prefixItems"
 }
 
-priv fn collect_defs(root: std.json.Cursor, mut defs: Map<str, Vec<u8>>) fails { std.json.Bad, GrammarError } {
+priv fn collect_defs(root: std.json.Cursor, mut defs: Map<str, Vec<u8>>, strict: bool) fails { std.json.Bad, GrammarError } {
     let def_keys: Vec<str> = ["$$defs", "definitions"]
     for dk in def_keys {
         if root.get_field(dk)? is .Some(dc) {
             if !(dc.kind()? is .Object) {
-                fail GrammarError.InvalidSchema { msg: "'$dk' must be an object" }
+                if strict {
+                    fail GrammarError.InvalidSchema { msg: "'$dk' must be an object" }
+                }
+                continue
             }
             let obj = dc
             while true {
@@ -1058,14 +1062,31 @@ priv fn is_integer_json_bytes(raw: [u8]) -> bool {
     true
 }
 
+priv fn try_type_name_to_mask(tname: str, ignore_case: bool) -> Option<u8> {
+    if ignore_case {
+        if std.text.eq_ignore_ascii_case(tname, "null") { return .Some(TYPE_NULL) }
+        if std.text.eq_ignore_ascii_case(tname, "boolean") { return .Some(TYPE_BOOL) }
+        if std.text.eq_ignore_ascii_case(tname, "integer") { return .Some(TYPE_INT) }
+        if std.text.eq_ignore_ascii_case(tname, "number") { return .Some(TYPE_INT | TYPE_FLOAT) }
+        if std.text.eq_ignore_ascii_case(tname, "string") { return .Some(TYPE_STRING) }
+        if std.text.eq_ignore_ascii_case(tname, "array") { return .Some(TYPE_ARRAY) }
+        if std.text.eq_ignore_ascii_case(tname, "object") { return .Some(TYPE_OBJECT) }
+        return .None
+    }
+    if tname == "null" { return .Some(TYPE_NULL) }
+    if tname == "boolean" { return .Some(TYPE_BOOL) }
+    if tname == "integer" { return .Some(TYPE_INT) }
+    if tname == "number" { return .Some(TYPE_INT | TYPE_FLOAT) }
+    if tname == "string" { return .Some(TYPE_STRING) }
+    if tname == "array" { return .Some(TYPE_ARRAY) }
+    if tname == "object" { return .Some(TYPE_OBJECT) }
+    .None
+}
+
 priv fn type_name_to_mask(tname: str) -> u8 fails { GrammarError } {
-    if tname == "null" { return TYPE_NULL }
-    if tname == "boolean" { return TYPE_BOOL }
-    if tname == "integer" { return TYPE_INT }
-    if tname == "number" { return TYPE_INT | TYPE_FLOAT }
-    if tname == "string" { return TYPE_STRING }
-    if tname == "array" { return TYPE_ARRAY }
-    if tname == "object" { return TYPE_OBJECT }
+    if try_type_name_to_mask(tname, false) is .Some(m) {
+        return m
+    }
     fail GrammarError.InvalidSchema { msg: "unknown JSON Schema type '$tname'" }
 }
 
@@ -1164,6 +1185,18 @@ priv fn canonical_decimal_eq(a: CanonicalDecimal, b: CanonicalDecimal) -> bool {
     true
 }
 
+/// Exact arbitrary-precision check for whether a valid JSON number literal represents
+/// a mathematical integer (e.g. `7`, `-42`, `3.0`, `1e20`, `9007199254740993.0`).
+pub fn is_json_integer_value(raw: [u8]) -> bool {
+    if is_integer_json_bytes(raw) {
+        return true
+    }
+    if canonicalize_json_number(raw) is .Some(d) {
+        return d.digits.is_empty() || d.exp10 >= 0i64
+    }
+    false
+}
+
 priv fn json_literal_type_bit(cur: std.json.Cursor) -> u8 fails { std.json.Bad } {
     match cur.kind()? {
         .Null => TYPE_NULL
@@ -1172,14 +1205,7 @@ priv fn json_literal_type_bit(cur: std.json.Cursor) -> u8 fails { std.json.Bad }
         .Array => TYPE_ARRAY
         .Object => TYPE_OBJECT
         .Number => {
-            let raw_bytes = cur.raw()?
-            if is_integer_json_bytes(raw_bytes) {
-                TYPE_INT
-            } else if canonicalize_json_number(raw_bytes) is .Some(d) {
-                if d.digits.is_empty() || d.exp10 >= 0i64 { TYPE_INT } else { TYPE_FLOAT }
-            } else {
-                TYPE_FLOAT
-            }
+            if is_json_integer_value(cur.raw()?) { TYPE_INT } else { TYPE_FLOAT }
         }
     }
 }
@@ -1316,25 +1342,105 @@ priv fn follow_ref_raw(c: SchemaCompiler, raw: [u8], depth: u64) -> Vec<u8> fail
     out
 }
 
-/// Conservatively computes the bitmask of JSON value types a schema can match.
-priv fn infer_schema_type_mask(c: SchemaCompiler, raw: [u8], depth: u64) -> u8 fails { std.json.Bad, GrammarError } {
-    if depth > 16u64 { return TYPE_ALL }
-    let resolved = follow_ref_raw(c, raw, 0u64)?
-    let cur = std.json.Cursor.new(resolved.view_of())
+/// Computes the effective JSON type bitmask for a schema node, matching `compile_schema_cursor`'s
+/// `outer_types` propagation so implicit keyword narrowing never contradicts outer type constraints.
+/// - `strict = true`: enforces strict JSON Schema `type` names and `$ref` resolution.
+/// - `strict = false`: lenient fallback for `tool_choice: "auto"` (ignore-case type names, unknown `$ref` -> `outer_types`).
+/// - `narrow_implicit = true`: narrows untyped schemas with a single implicit structural/string keyword family
+///   only when `outer_types == TYPE_ALL` (matching `compile_schema_cursor` step 5).
+priv fn compute_schema_type_mask(
+    root_raw: [u8],
+    defs: Map<str, Vec<u8>>,
+    raw: [u8],
+    depth: u64,
+    outer_types: u8,
+    strict: bool,
+    narrow_implicit: bool,
+    mut steps: u64,
+) -> u8 fails { std.json.Bad, GrammarError } {
+    steps += 1u64
+    if steps > MAX_MASK_STEPS {
+        if strict {
+            fail GrammarError.UnsupportedSchema { msg: "JSON Schema type analysis complexity exceeds limit" }
+        }
+        return outer_types
+    }
+    if depth > MAX_SCHEMA_DEPTH {
+        if strict {
+            fail GrammarError.InvalidSchema { msg: "JSON Schema nesting depth exceeds limit" }
+        }
+        return outer_types
+    }
+    let cur = std.json.Cursor.new(raw)
     let kind = cur.kind()?
     if kind is .Bool {
-        return if cur.as_bool()? { TYPE_ALL } else { 0u8 }
+        return if cur.as_bool()? { outer_types } else { 0u8 }
     }
-    if !(kind is .Object) { return TYPE_ALL }
+    if !(kind is .Object) { return outer_types }
 
-    let mask = TYPE_ALL
-    if cur.get_field("type")? is .Some(tc) {
-        mask = mask & parse_type_field_mask(tc)?
+    if cur.get_field("$$ref")? is .Some(rc) && (rc.kind()? is .Str) {
+        let ptr = rc.as_str()?
+        if ptr == "#" {
+            return compute_schema_type_mask(root_raw, defs, root_raw, depth + 1u64, outer_types, strict, narrow_implicit, mut steps)?
+        }
+        if defs.lookup(ptr) is .Some(target) {
+            return compute_schema_type_mask(root_raw, defs, target.view_of(), depth + 1u64, outer_types, strict, narrow_implicit, mut steps)?
+        }
+        if strict {
+            if !ptr.starts_with("#/$$defs/") && !ptr.starts_with("#/definitions/") {
+                fail GrammarError.UnsupportedSchema {
+                    msg: "unsupported '$$ref' target '$ptr'; only local '#/$$defs/...', '#/definitions/...', or '#' are supported",
+                }
+            }
+            fail GrammarError.InvalidSchema { msg: "unresolved '$$ref': '$ptr'" }
+        }
+        return outer_types
     }
+
+    let active_types = outer_types
+    let narrowed = false
+
+    if cur.get_field("type")? is .Some(tc) {
+        if strict {
+            active_types = active_types & parse_type_field_mask(tc)?
+            narrowed = true
+        } else {
+            let tk = tc.kind()?
+            if tk is .Str {
+                if try_type_name_to_mask(tc.as_str()?, true) is .Some(tm) {
+                    active_types = active_types & tm
+                    narrowed = true
+                }
+            } else if tk is .Array {
+                let arr = tc
+                let tm = 0u8
+                let count = 0u64
+                while true {
+                    let opt = arr.next_elem()?
+                    let .Some(el) = opt else { break }
+                    if el.kind()? is .Str {
+                        if try_type_name_to_mask(el.as_str()?, true) is .Some(em) {
+                            tm = tm | em
+                            count += 1u64
+                        }
+                    }
+                }
+                if count > 0u64 {
+                    active_types = active_types & tm
+                    narrowed = true
+                }
+            }
+        }
+    }
+
+    let mask = active_types
+
     if cur.get_field("const")? is .Some(cc) {
         mask = mask & json_literal_type_bit(cc)?
+        narrowed = true
     }
-    if cur.get_field("enum")? is .Some(ec) && ec.kind()? is .Array {
+
+    if cur.get_field("enum")? is .Some(ec) && (ec.kind()? is .Array) {
         let em = 0u8
         let arr = ec
         while true {
@@ -1343,21 +1449,71 @@ priv fn infer_schema_type_mask(c: SchemaCompiler, raw: [u8], depth: u64) -> u8 f
             em = em | json_literal_type_bit(el)?
         }
         mask = mask & em
+        narrowed = true
     }
+
     let ukeys: Vec<str> = ["anyOf", "oneOf"]
     for uk in ukeys {
-        if cur.get_field(uk)? is .Some(uc) && uc.kind()? is .Array {
+        if cur.get_field(uk)? is .Some(uc) && (uc.kind()? is .Array) {
             let um = 0u8
+            let count = 0u64
             let arr = uc
             while true {
                 let opt = arr.next_elem()?
                 let .Some(el) = opt else { break }
-                um = um | infer_schema_type_mask(c, el.raw()?, depth + 1u64)?
+                um = um | compute_schema_type_mask(root_raw, defs, el.raw()?, depth + 1u64, active_types, strict, narrow_implicit, mut steps)?
+                count += 1u64
             }
-            mask = mask & um
+            if strict || count > 0u64 {
+                mask = mask & um
+                narrowed = true
+            }
         }
     }
+
+    if cur.get_field("allOf")? is .Some(ac) && (ac.kind()? is .Array) {
+        let am = active_types
+        let count = 0u64
+        let arr = ac
+        while true {
+            let opt = arr.next_elem()?
+            let .Some(el) = opt else { break }
+            am = am & compute_schema_type_mask(root_raw, defs, el.raw()?, depth + 1u64, active_types, strict, narrow_implicit, mut steps)?
+            count += 1u64
+        }
+        if count > 0u64 {
+            mask = mask & am
+            narrowed = true
+        }
+    }
+
+    if narrow_implicit && !narrowed && active_types == TYPE_ALL {
+        let has_obj = cur.get_field("properties")?.is_some()
+            || cur.get_field("required")?.is_some()
+            || cur.get_field("additionalProperties")?.is_some()
+        let has_arr = cur.get_field("items")?.is_some()
+            || cur.get_field("minItems")?.is_some()
+            || cur.get_field("maxItems")?.is_some()
+        let has_str = cur.get_field("pattern")?.is_some()
+            || cur.get_field("minLength")?.is_some()
+            || cur.get_field("maxLength")?.is_some()
+        let impl_count = (if has_obj { 1u64 } else { 0u64 })
+            + (if has_arr { 1u64 } else { 0u64 })
+            + (if has_str { 1u64 } else { 0u64 })
+        if impl_count == 1u64 {
+            if has_obj { mask = TYPE_OBJECT }
+            else if has_arr { mask = TYPE_ARRAY }
+            else { mask = TYPE_STRING }
+        }
+    }
+
     mask
+}
+
+/// Conservatively computes the bitmask of JSON value types a schema can match.
+priv fn infer_schema_type_mask(c: SchemaCompiler, raw: [u8], depth: u64) -> u8 fails { std.json.Bad, GrammarError } {
+    let steps = 0u64
+    compute_schema_type_mask(c.root_raw.view_of(), c.defs, raw, depth, TYPE_ALL, true, false, mut steps)?
 }
 
 /// Collects finite literal values if `cur` is a `const` or `enum` schema.
@@ -1515,13 +1671,7 @@ priv fn emit_json_literal_cursor(
                 let opt = arr.next_elem()?
                 let .Some(el) = opt else { break }
                 if !first {
-                    let w1 = b.add_node(false)
-                    let cm = b.add_node(false)
-                    let w2 = b.add_node(false)
-                    b.add_call(c, prims.ws, w1)
-                    b.add_byte(w1, 44u8, cm)
-                    b.add_call(cm, prims.ws, w2)
-                    c = w2
+                    c = emit_comma_ws(mut b, prims, c)
                 }
                 first = false
                 c = emit_json_literal_cursor(mut b, prims, el, c, depth + 1u64)?
@@ -1543,13 +1693,7 @@ priv fn emit_json_literal_cursor(
                 let opt = obj.next_field()?
                 let .Some(f) = opt else { break }
                 if !first {
-                    let w1 = b.add_node(false)
-                    let cm = b.add_node(false)
-                    let w2 = b.add_node(false)
-                    b.add_call(c, prims.ws, w1)
-                    b.add_byte(w1, 44u8, cm)
-                    b.add_call(cm, prims.ws, w2)
-                    c = w2
+                    c = emit_comma_ws(mut b, prims, c)
                 }
                 first = false
                 let kbytes = json_encoded_string_bytes(f.key_str()?)
@@ -1571,6 +1715,27 @@ priv fn emit_json_literal_cursor(
     }
 }
 
+priv fn parse_string_length_bounds(cur: std.json.Cursor) -> (u64, Option<u64>) fails { std.json.Bad, GrammarError } {
+    let min_len = if cur.get_field("minLength")? is .Some(mc) { mc.as_u64()? } else { 0u64 }
+    let max_len_opt: Option<u64> = if cur.get_field("maxLength")? is .Some(mc) {
+        .Some(mc.as_u64()?)
+    } else {
+        .None
+    }
+    if min_len > MAX_BOUNDED_REPEAT {
+        fail GrammarError.UnsupportedSchema { msg: "'minLength' exceeds supported bound ($MAX_BOUNDED_REPEAT)" }
+    }
+    if max_len_opt is .Some(mx) {
+        if mx < min_len {
+            fail GrammarError.InvalidSchema { msg: "'maxLength' is less than 'minLength'" }
+        }
+        if mx > MAX_BOUNDED_REPEAT {
+            fail GrammarError.UnsupportedSchema { msg: "'maxLength' exceeds supported bound ($MAX_BOUNDED_REPEAT)" }
+        }
+    }
+    (min_len, max_len_opt)
+}
+
 priv fn compile_string_schema(
     mut b: GrammarBuilder,
     prims: JsonPrimitives,
@@ -1590,29 +1755,10 @@ priv fn compile_string_schema(
         }
         return compile_json_string_pattern(mut b, prims, pc.as_str()?)?
     }
-    let min_len = 0u64
-    if cur.get_field("minLength")? is .Some(mc) {
-        min_len = mc.as_u64()?
-    }
-    let max_len_opt: Option<u64> = if cur.get_field("maxLength")? is .Some(mc) {
-        .Some(mc.as_u64()?)
-    } else {
-        .None
-    }
-    if !has_min && max_len_opt.is_none() {
+    if !has_min && !has_max {
         return prims.json_string
     }
-    if min_len > MAX_BOUNDED_REPEAT {
-        fail GrammarError.UnsupportedSchema { msg: "'minLength' exceeds supported bound ($MAX_BOUNDED_REPEAT)" }
-    }
-    if max_len_opt is .Some(mx) {
-        if mx < min_len {
-            fail GrammarError.InvalidSchema { msg: "'maxLength' is less than 'minLength'" }
-        }
-        if mx > MAX_BOUNDED_REPEAT {
-            fail GrammarError.UnsupportedSchema { msg: "'maxLength' exceeds supported bound ($MAX_BOUNDED_REPEAT)" }
-        }
-    }
+    let (min_len, max_len_opt) = parse_string_length_bounds(cur)?
     let (rule_id, rs, re) = b.new_rule()
     let cur_node = b.add_node(false)
     b.add_byte(rs, 34u8, cur_node) // '"'
@@ -1711,13 +1857,7 @@ priv fn compile_array_schema(
     let has_any = false
     for _ in 0u64..min_items {
         if has_any {
-            let w1 = b.add_node(false)
-            let cm = b.add_node(false)
-            let w2 = b.add_node(false)
-            b.add_call(cur_node, c.prims.ws, w1)
-            b.add_byte(w1, 44u8, cm)
-            b.add_call(cm, c.prims.ws, w2)
-            cur_node = w2
+            cur_node = emit_comma_ws(mut b, c.prims, cur_node)
         }
         let after = b.add_node(false)
         b.add_call(cur_node, item_rule, after)
@@ -1760,15 +1900,10 @@ priv fn compile_array_schema(
             let opt_node = cur_node
             let opt_has = has_any
             for _ in 0u64..extra {
-                let item_start = opt_node
-                if opt_has {
-                    let w1 = b.add_node(false)
-                    let cm = b.add_node(false)
-                    let w2 = b.add_node(false)
-                    b.add_call(opt_node, c.prims.ws, w1)
-                    b.add_byte(w1, 44u8, cm)
-                    b.add_call(cm, c.prims.ws, w2)
-                    item_start = w2
+                let item_start = if opt_has {
+                    emit_comma_ws(mut b, c.prims, opt_node)
+                } else {
+                    opt_node
                 }
                 let after = b.add_node(false)
                 b.add_call(item_start, item_rule, after)
@@ -1930,12 +2065,10 @@ priv fn compile_object_schema(
     for p in props {
         let next_before: Option<u32> = .None
         let next_after = b.add_node(false)
-        let has_next_after = false
 
         if before_first is .Some(bf) {
             let after_kv = emit_kv_pair(mut b, c.prims, bf, p.name, p.rule_id)
             b.add_eps(after_kv, next_after)
-            has_next_after = true
             if !p.required {
                 next_before = .Some(bf)
             }
@@ -1944,14 +2077,13 @@ priv fn compile_object_schema(
             let after_comma = emit_comma_ws(mut b, c.prims, af)
             let after_kv = emit_kv_pair(mut b, c.prims, after_comma, p.name, p.rule_id)
             b.add_eps(after_kv, next_after)
-            has_next_after = true
             if !p.required {
                 b.add_eps(af, next_after)
             }
         }
 
         before_first = next_before
-        after_first = if has_next_after { .Some(next_after) } else { .None }
+        after_first = .Some(next_after)
     }
 
     if !allow_extra {
@@ -2068,6 +2200,77 @@ priv fn compile_ref(
     rule_id
 }
 
+priv fn const_in_enum(cc: std.json.Cursor, ec: std.json.Cursor) -> bool fails { std.json.Bad, GrammarError } {
+    if !(ec.kind()? is .Array) { fail GrammarError.InvalidSchema { msg: "'enum' must be an array" } }
+    let arr = ec
+    while true {
+        let opt = arr.next_elem()?
+        let .Some(el) = opt else { break }
+        match json_literals_equal(cc, el, 0u64)? {
+            .None => fail GrammarError.InvalidSchema { msg: "JSON literal nesting depth exceeds limit" }
+            .Some(true) => return true
+            .Some(false) => ()
+        }
+    }
+    false
+}
+
+priv fn extract_single_all_of_branch(cur: std.json.Cursor) -> Vec<u8> fails { std.json.Bad, GrammarError } {
+    let .Some(ac) = cur.get_field("allOf")? else { fail GrammarError.InvalidSchema { msg: "missing 'allOf'" } }
+    if !(ac.kind()? is .Array) { fail GrammarError.InvalidSchema { msg: "'allOf' must be an array" } }
+    let arr_cnt = ac
+    let count = 0u64
+    while arr_cnt.next_elem()?.is_some() { count += 1u64 }
+    if count > 1u64 {
+        fail GrammarError.UnsupportedSchema { msg: "unsupported JSON Schema keyword 'allOf' with $count branches" }
+    }
+    let arr = ac
+    let .Some(first_branch) = arr.next_elem()? else {
+        fail GrammarError.InvalidSchema { msg: "'allOf' must not be empty" }
+    }
+    let r = first_branch.raw()?
+    let out: Vec<u8> = Vec.with_capacity(r.len())
+    for x in r { out.push(x) }
+    out
+}
+
+priv fn extract_union_branches(
+    c: SchemaCompiler,
+    cur: std.json.Cursor,
+    uk: str,
+    check_disjoint: bool,
+) -> Vec<Vec<u8>> fails { std.json.Bad, GrammarError } {
+    let .Some(uc) = cur.get_field(uk)? else { fail GrammarError.InvalidSchema { msg: "missing '$uk'" } }
+    if !(uc.kind()? is .Array) {
+        fail GrammarError.InvalidSchema { msg: "'$uk' must be a non-empty array" }
+    }
+    let branch_raws: Vec<Vec<u8>> = []
+    let arr = uc
+    while true {
+        let opt = arr.next_elem()?
+        let .Some(branch) = opt else { break }
+        let r = branch.raw()?
+        let cp: Vec<u8> = Vec.with_capacity(r.len())
+        for x in r { cp.push(x) }
+        branch_raws.push(move cp)
+    }
+    if branch_raws.is_empty() {
+        fail GrammarError.InvalidSchema { msg: "'$uk' must not be empty" }
+    }
+    if check_disjoint && branch_raws.len() > 1u64 {
+        for i in 0u64..branch_raws.len() {
+            for j in (i + 1u64)..branch_raws.len() {
+                if !schemas_are_disjoint(c, branch_raws[i].view_of(), branch_raws[j].view_of(), 0u64)? {
+                    fail GrammarError.UnsupportedSchema {
+                        msg: "'oneOf' branches $i and $j are not provably mutually exclusive; use 'anyOf' or add disjoint types/discriminators",
+                    }
+                }
+            }
+        }
+    }
+    branch_raws
+}
+
 pub fn compile_schema_cursor(
     mut c: SchemaCompiler,
     mut b: GrammarBuilder,
@@ -2163,25 +2366,11 @@ pub fn compile_schema_cursor(
         if has_const && has_enum {
             let .Some(cc) = cur.get_field("const")? else { fail GrammarError.InvalidSchema { msg: "missing 'const'" } }
             let .Some(ec) = cur.get_field("enum")? else { fail GrammarError.InvalidSchema { msg: "missing 'enum'" } }
-            if !(ec.kind()? is .Array) { fail GrammarError.InvalidSchema { msg: "'enum' must be an array" } }
             let tbit = json_literal_type_bit(cc)?
-            if (active_types & tbit) != 0u8 {
-                let in_enum = false
-                let arr = ec
-                while true {
-                    let opt = arr.next_elem()?
-                    let .Some(el) = opt else { break }
-                    match json_literals_equal(cc, el, 0u64)? {
-                        .None => fail GrammarError.InvalidSchema { msg: "JSON literal nesting depth exceeds limit" }
-                        .Some(true) => { in_enum = true; break }
-                        .Some(false) => ()
-                    }
-                }
-                if in_enum {
-                    let end = emit_json_literal_cursor(mut b, c.prims, cc, rs, 0u64)?
-                    b.add_eps(end, re)
-                    count = 1u64
-                }
+            if (active_types & tbit) != 0u8 && const_in_enum(cc, ec)? {
+                let end = emit_json_literal_cursor(mut b, c.prims, cc, rs, 0u64)?
+                b.add_eps(end, re)
+                count = 1u64
             }
         } else if has_const {
             let .Some(cc) = cur.get_field("const")? else { fail GrammarError.InvalidSchema { msg: "missing 'const'" } }
@@ -2260,54 +2449,13 @@ pub fn compile_schema_cursor(
             }
         }
         if has_all_of {
-            let .Some(ac) = cur.get_field("allOf")? else { fail GrammarError.InvalidSchema { msg: "missing 'allOf'" } }
-            if !(ac.kind()? is .Array) { fail GrammarError.InvalidSchema { msg: "'allOf' must be an array" } }
-            let arr_cnt = ac
-            let count = 0u64
-            while arr_cnt.next_elem()?.is_some() { count += 1u64 }
-            if count == 0u64 { fail GrammarError.InvalidSchema { msg: "'allOf' must not be empty" } }
-            if count > 1u64 {
-                fail GrammarError.UnsupportedSchema { msg: "unsupported JSON Schema keyword 'allOf' with $count branches" }
-            }
-            let arr = ac
-            let .Some(first_branch) = arr.next_elem()? else {
-                fail GrammarError.InvalidSchema { msg: "'allOf' must not be empty" }
-            }
+            let first_raw = extract_single_all_of_branch(cur)?
+            let first_branch = std.json.Cursor.new(first_raw.view_of())
             return compile_schema_cursor(mut c, mut b, first_branch, depth + 1u64, active_types)?
         }
 
         let uk = if has_one_of { "oneOf" } else { "anyOf" }
-        let .Some(uc) = cur.get_field(uk)? else { fail GrammarError.InvalidSchema { msg: "missing '$uk'" } }
-        if !(uc.kind()? is .Array) {
-            fail GrammarError.InvalidSchema { msg: "'$uk' must be a non-empty array" }
-        }
-        // Snapshot raw branch slices for oneOf disjointness check and type-narrowed compilation.
-        let branch_raws: Vec<Vec<u8>> = []
-        let arr = uc
-        while true {
-            let opt = arr.next_elem()?
-            let .Some(branch) = opt else { break }
-            let r = branch.raw()?
-            let cp: Vec<u8> = Vec.with_capacity(r.len())
-            for x in r { cp.push(x) }
-            branch_raws.push(move cp)
-        }
-        if branch_raws.is_empty() {
-            fail GrammarError.InvalidSchema { msg: "'$uk' must not be empty" }
-        }
-
-        // For oneOf, prove pairwise mutual exclusion across all branches (or fast-fail HTTP 400).
-        if has_one_of && branch_raws.len() > 1u64 {
-            for i in 0u64..branch_raws.len() {
-                for j in (i + 1u64)..branch_raws.len() {
-                    if !schemas_are_disjoint(c, branch_raws[i].view_of(), branch_raws[j].view_of(), 0u64)? {
-                        fail GrammarError.UnsupportedSchema {
-                            msg: "'oneOf' branches $i and $j are not provably mutually exclusive; use 'anyOf' or add disjoint types/discriminators",
-                        }
-                    }
-                }
-            }
-        }
+        let branch_raws = extract_union_branches(c, cur, uk, has_one_of)?
 
         let (rule_id, rs, re) = b.new_rule()
         let compiled_branches = 0u64
