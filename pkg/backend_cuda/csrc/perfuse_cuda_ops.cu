@@ -4711,6 +4711,10 @@ struct Qwen3CudaState {
             if (qwen4->ple_stream && cudaStreamSynchronize(qwen4->ple_stream) != cudaSuccess) {
                 sync_ok = false;
             }
+            if (qwen4->moe_prefetch.prefetch_stream &&
+                cudaStreamSynchronize(qwen4->moe_prefetch.prefetch_stream) != cudaSuccess) {
+                sync_ok = false;
+            }
             qwen4->invalidate_decode();
             qwen4->mtp_target_hidden_rows = 0;
             qwen4->exported_layer_hidden_rows = 0;
@@ -4962,7 +4966,15 @@ int32_t perfuse_cuda_supports_grouped_prefill(uint64_t handle) {
     if (!state->finalized || !state->qwen4 || !state->qwen4_offload) return 0;
     if (state->qwen4_mtp || state->qwen4_dflash2) return 0;
     if (state->qwen4_offload->layers.empty() || !state->qwen4_offload->expert_staging.ptr) return 0;
-    return 1;
+    if (state->qwen4_grouped_prefill.config.force_mode < 0) return 0;
+    if (state->qwen4_grouped_prefill.config.force_mode > 0) return 1;
+    const uint64_t total_experts =
+        static_cast<uint64_t>(state->cfg.num_hidden_layers) *
+        static_cast<uint64_t>(state->qwen4->cfg.num_experts);
+    return qwen4::grouped_prefill::should_auto_enable(
+        state->cfg.int8_prefill != 0,
+        state->qwen4_offload->placement.experts,
+        total_experts) ? 1 : 0;
 }
 
 int32_t perfuse_cuda_configure_qwen4_mtp(uint64_t handle) {

@@ -4225,8 +4225,13 @@ struct Engine {
                     static_cast<int>(E), static_cast<int>(target_h)) + scratch_vram;
                 if (slot_stride > 0 && budget_l > meta_bytes &&
                     st.qwen4_offload->can_pin_dynamic_host(budget_l)) {
-                    const uint32_t n_slots = std::min<uint32_t>(
-                        target_h, static_cast<uint32_t>((budget_l - meta_bytes) / slot_stride));
+                    // For uniform-bitrate layers (`budget_l >= target_h * slot_stride`), give
+                    // every migrated dynamic expert its own hot slot so prefill has zero
+                    // orphaned host-read experts (metadata overhead is only ~10 KiB/layer).
+                    const uint32_t raw_slots = static_cast<uint32_t>(budget_l / slot_stride);
+                    const uint32_t n_slots = (raw_slots >= target_h)
+                        ? target_h
+                        : std::min<uint32_t>(target_h, static_cast<uint32_t>((budget_l - meta_bytes) / slot_stride));
                     if (n_slots > 0) {
                         uint64_t rem_host = budget_l;
                         auto migrate_to_host = [&](exl3::Matrix& m) {
@@ -4247,7 +4252,11 @@ struct Engine {
                             }
                         }
                         dyn_num_slots = n_slots;
-                        dyn_budget_bytes = budget_l - scratch_vram;
+                        const size_t layer_meta = qwen4_moe_cache::MoeExpertCacheLayer::metadata_bytes(
+                            static_cast<int>(E), static_cast<int>(n_slots));
+                        dyn_budget_bytes = (raw_slots >= target_h)
+                            ? (static_cast<uint64_t>(n_slots) * slot_stride + layer_meta)
+                            : (budget_l - scratch_vram);
                     }
                 }
             }
@@ -4296,6 +4305,33 @@ struct Engine {
                 static_cast<size_t>(dyn_budget_bytes),
                 st.stream);
             moe_cache_scratch.ensure(qwen4_moe_cache::MAX_EXPERTS);
+
+            // Point column-major staged prefill tables (`ly.staged`) at T1's GPU hot slots
+            // for initial-hot dynamic experts so staged prefill never reads them over PCIe.
+            if (stage) {
+                auto rebind_staged = [&](const std::vector<exl3::Matrix>& mats,
+                                         ExpertPtrTable& staged_tab, size_t proj_idx) {
+                    std::vector<const uint32_t*> tr(static_cast<size_t>(E));
+                    for (int64_t e = 0; e < E; ++e) {
+                        if (mats[e].trellis.owned) {
+                            tr[e] = mats[e].trellis.as<uint32_t>();
+                        } else if (!is_staged_expert.empty() && is_staged_expert[e] != 0u) {
+                            const auto off = uintptr_t(mats[e].trellis.ptr) - uintptr_t(stage->base.device);
+                            tr[e] = reinterpret_cast<const uint32_t*>(stage->staged + off);
+                        } else if (ly.expert_cache.initial_slot_of(static_cast<int>(e)) >= 0) {
+                            tr[e] = ly.expert_cache.initial_slot_ptr(static_cast<int>(e), proj_idx);
+                        } else {
+                            tr[e] = mats[e].trellis.as<uint32_t>();
+                        }
+                    }
+                    check_cuda(cudaMemcpy(staged_tab.trellis.ptr, tr.data(), staged_tab.trellis.bytes,
+                                          cudaMemcpyHostToDevice),
+                               "rebind staged expert trellis ptrs to GPU hot slots");
+                };
+                rebind_staged(ly.exp_gate, ly.staged.gate, 0);
+                rebind_staged(ly.exp_up, ly.staged.up, 1);
+                rebind_staged(ly.exp_down, ly.staged.down, 2);
+            }
         }
     }
 
@@ -6040,10 +6076,25 @@ struct Engine {
         // Restrict adaptive tail cache bonus to pure autoregressive decode steps
         // (no multi-token causal prefill and no speculative verification drafts).
         const bool allow_bonus = !offload && !verify && (T == num_seqs) && moe_prefetch.bonus_enabled();
-        if (offload) offload->prefetch(0, st.stream, st.copy_stream);
+        auto prefetch_staged_layer = [&](size_t layer_idx) {
+            if (!offload || layer_idx >= offload->layers.size()) return;
+            const auto& ol = offload->layers[layer_idx];
+            cudaEvent_t ev = offload->ready[layer_idx % 2];
+            check_cuda(cudaEventRecord(ev, st.stream), "release expert staging buffer");
+            check_cuda(cudaStreamWaitEvent(st.copy_stream, ev, 0), "wait for expert staging buffer");
+            check_cuda(cudaMemcpyAsync(ol.staged, ol.base.host, ol.bytes,
+                                       cudaMemcpyHostToDevice, st.copy_stream),
+                       "prefetch Qwen4 experts");
+            if (layers[layer_idx].expert_cache.active()) {
+                layers[layer_idx].expert_cache.restore_initial_async(st.copy_stream, moe_cache_scratch);
+            }
+            check_cuda(cudaEventRecord(ev, st.copy_stream), "record expert prefetch");
+            offload->standard_prefetch_h2d_bytes += ol.bytes;
+        };
+        if (offload) prefetch_staged_layer(0);
 
         for (uint32_t l = 0; l < model_cfg.num_hidden_layers; ++l) {
-            if (offload) offload->prefetch(l + 1, st.stream, st.copy_stream);
+            if (offload) prefetch_staged_layer(l + 1);
             // PLE injection ahead of ple_layer_idx
             if (has_ple && static_cast<int32_t>(l) == cfg.ple_layer_idx) {
                 cudaEvent_t ready_ev = verify ? verify->ple_ready_event : ple_ready[slot_idx];

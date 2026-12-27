@@ -141,6 +141,16 @@ void test_layer_group_planner() {
         // Single group (all experts fit): always beneficial for >= 2 chunks.
         require(LayerGroupPlan::is_beneficial(4096, 2048, row_bytes, expert_3g, 1), "single group always beneficial");
     }
+
+    // 1d. Auto-enable overlap knee (`should_auto_enable`).
+    {
+        using qwen4::grouped_prefill::should_auto_enable;
+        require(!should_auto_enable(false, 0, 10240), "zero offloaded experts disabled");
+        require(!should_auto_enable(false, 2195, 10240), "light offload (21.4%) FP16 stays column-major");
+        require(should_auto_enable(true, 2195, 10240), "light offload (21.4%) INT8 enables grouped");
+        require(should_auto_enable(false, 3072, 10240), "30% offload FP16 enables grouped");
+        require(should_auto_enable(false, 5069, 10240), "heavy offload (49.5%) FP16 enables grouped");
+    }
     std::printf("  PASS: LayerGroupPlan planner\n");
 }
 

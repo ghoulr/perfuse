@@ -27,8 +27,22 @@ constexpr uint32_t DEFAULT_MACRO_CHUNK_TOKENS = 16384u;
 constexpr uint32_t MIN_MICRO_CHUNK_TOKENS = 1024u;
 constexpr uint32_t MAX_MICRO_CHUNK_TOKENS = 4096u;
 constexpr uint32_t TARGET_LAYERS_PER_GROUP = 8u;
+constexpr uint32_t FP16_AUTO_MIN_OFFLOAD_PCT = 30u;
 constexpr size_t MAX_DYNAMIC_STAGING_BYTES = 1024ULL * 1024ULL * 1024ULL;    // 1 GiB cap
 constexpr size_t DYNAMIC_STAGING_VRAM_RESERVE = 768ULL * 1024ULL * 1024ULL; // 768 MiB headroom
+
+// Auto-gating cost model:
+// - With --int8-prefill, layer grouping unlocks resident INT8 MoE prefill and shortens
+//   per-layer compute below column-major H2D latency, so it wins across all offload ratios.
+// - With default FP16 prefill, column-major double-buffered prefetch already hides light
+//   per-layer cold expert H2D behind layer compute without paying group-boundary FP32
+//   stream D2H/H2D round-trips; only auto-enable when the offloaded expert share crosses
+//   the PCIe overlap knee (>= FP16_AUTO_MIN_OFFLOAD_PCT).
+inline bool should_auto_enable(bool int8_prefill, uint64_t offloaded_experts, uint64_t total_experts) {
+    if (offloaded_experts == 0 || total_experts == 0) return false;
+    if (int8_prefill) return true;
+    return offloaded_experts * 100ULL >= total_experts * static_cast<uint64_t>(FP16_AUTO_MIN_OFFLOAD_PCT);
+}
 
 inline size_t align_up(size_t n, size_t align = ALIGN_BYTES) {
     if (n > SIZE_MAX - (align - 1)) {
@@ -544,6 +558,15 @@ struct GroupedPrefillState {
         if (num_seqs != 1 || vision_len != 0) return false;
         if (eng.capture_mtp_hidden || eng.dflash_num_taps > 0 || eng.export_layer_mask != 0) return false;
         if (!offload || offload->layers.empty() || !offload->expert_staging.ptr) return false;
+        if (config.force_mode == 0) {
+            const uint64_t total_experts =
+                static_cast<uint64_t>(eng.model_cfg.num_hidden_layers) *
+                static_cast<uint64_t>(eng.cfg.num_experts);
+            if (!should_auto_enable(eng.model_cfg.int8_prefill != 0,
+                                    offload->placement.experts, total_experts)) {
+                return false;
+            }
+        }
         for (size_t i = 0; i < prev_sample_slots_len; ++i) {
             if (prev_sample_slots_ptr[i] >= 0) return false;
         }
