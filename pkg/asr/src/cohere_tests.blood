@@ -55,6 +55,8 @@ priv struct CohereMetaOverrides {
     include_clean_mode: bool = true
     include_en_token: bool = true
     include_verbatim_token: bool = true
+    eos_language: bool = false
+    eos_mode: bool = false
     auto_lang_token: str = COHERE_AUTO_LANG_TOKEN
     short_prompt_template: bool = false
     swapped_prompt_template: bool = false
@@ -133,8 +135,14 @@ priv fn make_cohere_gguf(ov: CohereMetaOverrides) -> Vec<u8> {
     push_kv_f32(mut b, "cohere_transcribe_v2.audio.preemphasis", ov.preemphasis)
     push_kv_f32(mut b, "cohere_transcribe_v2.audio.dither", ov.dither)
 
-    push_kv_str_array(mut b, "cohere_transcribe_v2.supported_languages", ["en", "zh"])
-    if ov.include_clean_mode {
+    if ov.eos_language {
+        push_kv_str_array(mut b, "cohere_transcribe_v2.supported_languages", ["en", "endoftext"])
+    } else {
+        push_kv_str_array(mut b, "cohere_transcribe_v2.supported_languages", ["en", "zh"])
+    }
+    if ov.eos_mode {
+        push_kv_str_array(mut b, "cohere_transcribe_v2.transcript_modes", ["clean", "endoftext"])
+    } else if ov.include_clean_mode {
         push_kv_str_array(mut b, "cohere_transcribe_v2.transcript_modes", ["verbatim", "clean"])
     } else {
         push_kv_str_array(mut b, "cohere_transcribe_v2.transcript_modes", ["verbatim"])
@@ -301,6 +309,8 @@ test "Cohere.load rejects invalid architecture, quantization, params, prompt, an
     expect_load_unavailable(CohereMetaOverrides { include_clean_mode: false })
     expect_load_unavailable(CohereMetaOverrides { include_en_token: false })
     expect_load_unavailable(CohereMetaOverrides { include_verbatim_token: false })
+    expect_load_unavailable(CohereMetaOverrides { eos_language: true })
+    expect_load_unavailable(CohereMetaOverrides { eos_mode: true })
     expect_load_unavailable(CohereMetaOverrides { auto_lang_token: "<|clean|>" })
     expect_load_unavailable(CohereMetaOverrides { short_prompt_template: true })
     expect_load_unavailable(CohereMetaOverrides { swapped_prompt_template: true })
@@ -401,7 +411,7 @@ priv fn make_pcm_bytes(n_samples: u64) -> Vec<u8> {
     out
 }
 
-test "wav_pcm16 accepts valid single-segment bounds, extra chunks, odd chunk padding, and 18-byte PCM fmt" {
+test "wav_pcm16 accepts single-segment and multi-segment files while validate_segment_pcm16 enforces 160..560000" {
     // 1. Exact minimum boundary (160 samples) with odd-sized JUNK before fmt, LIST between fmt & data,
     //    empty chunk and odd-sized trailing INFO after data.
     let fmt = make_fmt_payload(1u16, 1u16, 16000u32, 32000u32, 2u16, 16u16, .None)
@@ -418,8 +428,9 @@ test "wav_pcm16 accepts valid single-segment bounds, extra chunks, odd chunk pad
     assert view_min.len() == 320u64
     assert view_min[0] == 0x34u8 && view_min[1] == 0x12u8
     assert view_min[318] == 0x78u8 && view_min[319] == 0x56u8
+    validate_segment_pcm16(view_min)?
 
-    // 2. Exact maximum boundary (560000 samples) with 18-byte PCM fmt (cbSize = 0).
+    // 2. Exact single-segment maximum (560000 samples) with 18-byte PCM fmt (cbSize = 0).
     let fmt18 = make_fmt_payload(1u16, 1u16, 16000u32, 32000u32, 2u16, 16u16, .Some(0u16))
     let pcm_max = make_pcm_bytes(560000u64)
     let chunks_max = std.bytes.Bytes.with_capacity(1120040u64)
@@ -429,6 +440,27 @@ test "wav_pcm16 accepts valid single-segment bounds, extra chunks, odd chunk pad
     let view_max = wav_pcm16(wav_max.view_of())?
     assert view_max.len() == 1120000u64
     assert view_max[0] == 0x34u8 && view_max[1119999] == 0x56u8
+    validate_segment_pcm16(view_max)?
+
+    // 3. Long WAV files (35s + 1 sample and 57.08s = 913318 samples) pass file validation,
+    //    while single-segment validation still enforces the CUDA 160..560000 boundary.
+    let pcm_plus1 = make_pcm_bytes(560001u64)
+    let ch_plus1 = std.bytes.Bytes.with_capacity(1120048u64)
+    push_wav_chunk(mut ch_plus1, b"fmt ", fmt.view_of(), true)
+    push_wav_chunk(mut ch_plus1, b"data", pcm_plus1.view_of(), true)
+    let wav_plus1 = wrap_riff_wave(ch_plus1.view_of())
+    let view_plus1 = wav_pcm16(wav_plus1.view_of())?
+    assert view_plus1.len() == 1120002u64
+    assert (try validate_segment_pcm16(view_plus1)) is .Err(Error.BadRequest { .. })
+
+    let pcm_57s = make_pcm_bytes(913318u64)
+    let ch_57s = std.bytes.Bytes.with_capacity(1826680u64)
+    push_wav_chunk(mut ch_57s, b"fmt ", fmt.view_of(), true)
+    push_wav_chunk(mut ch_57s, b"data", pcm_57s.view_of(), true)
+    let wav_57s = wrap_riff_wave(ch_57s.view_of())
+    let view_57s = wav_pcm16(wav_57s.view_of())?
+    assert view_57s.len() == 1826636u64
+    assert (try validate_segment_pcm16(view_57s)) is .Err(Error.BadRequest { .. })
 }
 
 test "wav_pcm16 strictly rejects malformed headers, formats, chunk boundaries, and sample limits" {
@@ -527,16 +559,12 @@ test "wav_pcm16 strictly rejects malformed headers, formats, chunk boundaries, a
     push_wav_chunk(mut odd_ch, b"data", odd_pcm.view_of(), true)
     assert (try wav_pcm16(wrap_riff_wave(odd_ch.view_of()).view_of())) is .Err(Error.BadRequest { .. })
 
-    // Sample counts outside 160..560000 (159 and 560001)
+    // Sample count below minimum 160 is rejected by both file and segment validators.
     let short_pcm = make_pcm_bytes(159u64)
     let short_ch = std.bytes.Bytes.new()
     push_wav_chunk(mut short_ch, b"fmt ", good_fmt.view_of(), true)
     push_wav_chunk(mut short_ch, b"data", short_pcm.view_of(), true)
     assert (try wav_pcm16(wrap_riff_wave(short_ch.view_of()).view_of())) is .Err(Error.BadRequest { .. })
-
-    let long_pcm = make_pcm_bytes(560001u64)
-    let long_ch = std.bytes.Bytes.with_capacity(1120040u64)
-    push_wav_chunk(mut long_ch, b"fmt ", good_fmt.view_of(), true)
-    push_wav_chunk(mut long_ch, b"data", long_pcm.view_of(), true)
-    assert (try wav_pcm16(wrap_riff_wave(long_ch.view_of()).view_of())) is .Err(Error.BadRequest { .. })
+    assert (try validate_segment_pcm16(short_pcm.view_of())) is .Err(Error.BadRequest { .. })
+    assert (try validate_segment_pcm16(odd_pcm.view_of())) is .Err(Error.BadRequest { .. })
 }

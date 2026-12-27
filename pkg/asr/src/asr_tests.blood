@@ -55,11 +55,14 @@ test "parse_multipart handles LF-only delimiters and rejects missing file, empty
     let s = parse_multipart("multipart/form-data; boundary=b1", lf_bytes)?
     assert s.has_file && s.file_len == 4u64 && s.model == ""
 
-    // Missing file field
+    let preamble_body = "ignored preamble\r\n--b0\r\nContent-Disposition: form-data; name=\"file\"; filename=\"p.wav\"\r\n\r\nWAVE\r\n--b0--\r\n"
+    let pre_bytes: [u8] = preamble_body
+    let sp = parse_multipart("multipart/form-data; boundary=b0", pre_bytes)?
+    assert sp.has_file && sp.file_len == 4u64 && sp.filename == "p.wav"
+
     let no_file = make_multipart("b2", "cohere-transcribe-2.0", "", b"", .None)
     assert (try parse_multipart("multipart/form-data; boundary=b2", no_file.view_of())).is_err()
 
-    // Empty file field
     let empty_file = make_multipart("b3", "cohere-transcribe-2.0", "empty.wav", b"", .None)
     assert (try parse_multipart("multipart/form-data; boundary=b3", empty_file.view_of())).is_err()
 
@@ -69,7 +72,6 @@ test "parse_multipart handles LF-only delimiters and rejects missing file, empty
     invalid.push_str("\r\n--b5\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nRIFF\r\n--b5--\r\n")
     assert (try parse_multipart("multipart/form-data; boundary=b5", invalid.view_of())) is .Err(Error.BadRequest { .. })
 
-    // Missing closing boundary
     let truncated = "--b4\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nRIFF\r\n"
     let tr_bytes: [u8] = truncated
     assert (try parse_multipart("multipart/form-data; boundary=b4", tr_bytes)).is_err()

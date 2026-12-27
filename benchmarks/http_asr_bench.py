@@ -13,6 +13,9 @@ from pathlib import Path
 
 from http_sse_bench import open_connection, percentile
 
+MAX_UPLOAD_BYTES = 32 * 1024 * 1024
+MIN_AUDIO_SAMPLES = 160
+
 
 def upload(wav: bytes, model: str) -> tuple[str, bytes]:
     digest = hashlib.sha256(wav).hexdigest()
@@ -55,11 +58,15 @@ def measure(base_url: str, model: str, path: Path, warmup: int, runs: int) -> di
     with wave.open(str(path), "rb") as audio:
         if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) != (1, 2, 16000):
             raise ValueError("Expected mono PCM16 WAV at 16 kHz")
-        seconds = audio.getnframes() / audio.getframerate()
-        if not 0.01 <= seconds <= 35:
-            raise ValueError("Expected 10 ms to 35 s of audio")
+        frames = audio.getnframes()
+        if frames < MIN_AUDIO_SAMPLES:
+            raise ValueError("Expected at least 10 ms (160 samples) of audio")
+        seconds = frames / audio.getframerate()
     wav = path.read_bytes()
-    payload = upload(wav, model)
+    content_type, body = upload(wav, model)
+    if len(body) > MAX_UPLOAD_BYTES:
+        raise ValueError(f"Upload body ({len(body)} bytes) exceeds {MAX_UPLOAD_BYTES}-byte server limit")
+    payload = (content_type, body)
     for _ in range(warmup):
         transcribe(base_url, *payload)
     latencies, digests = [], []

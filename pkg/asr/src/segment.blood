@@ -1,0 +1,158 @@
+namespace asr
+
+priv const PCM16_BYTES_PER_SAMPLE: u64 = 2u64
+priv const SEGMENT_FRAME_SAMPLES: u64 = 160u64
+priv const MIN_BALANCED_SEG_SAMPLES: u64 = 80000u64
+priv const SILENCE_HALF_FRAMES: u64 = 10u64
+priv const SILENCE_WIN_FRAMES: u64 = 20u64
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn frame_mean_abs(pcm: [u8], start_sample: u64) -> u64 {
+    let sum = 0u64
+    let byte_off = start_sample * PCM16_BYTES_PER_SAMPLE
+    for _ in 0u64..SEGMENT_FRAME_SAMPLES {
+        let raw = std.bytes.load_u16_le(pcm, byte_off)
+        let mag = if raw >= 32768u16 { 65536u64 - raw.to_u64() } else { raw.to_u64() }
+        sum += mag
+        byte_off += PCM16_BYTES_PER_SAMPLE
+    }
+    sum / SEGMENT_FRAME_SAMPLES
+}
+
+/// Finds the cut position in `[lo_f, hi_f]` whose centered 200 ms energy window is lowest,
+/// breaking equal-energy ties closest to `target_samples`.
+priv fn pick_cut_len(pcm: [u8], base_sample: u64, lo_f: u64, hi_f: u64, target_samples: u64) -> u64 {
+    let raw_target_f = target_samples / SEGMENT_FRAME_SAMPLES
+    let target_f = std.num.clamp(raw_target_f, lo_f, hi_f)
+
+    // Both `lo_f >= 500` and `hi_f + 10 <= rem / 160 - 490`, so `[lo_f - 10, hi_f + 10)` is always in bounds.
+    let scan_start_f = lo_f - SILENCE_HALF_FRAMES
+    let ring: [u64; 20] = [0u64; 20]
+    let win_sum = 0u64
+    for i in 0u64..SILENCE_WIN_FRAMES {
+        let e = frame_mean_abs(pcm, base_sample + (scan_start_f + i) * SEGMENT_FRAME_SAMPLES)
+        ring[i] = e
+        win_sum += e
+    }
+
+    let best_sum = win_sum
+    let best_cut_f = lo_f
+    let best_dist = abs_diff_u64(lo_f, target_f)
+
+    let steps = hi_f - lo_f
+    for step in 1u64..(steps + 1u64) {
+        let slot = (step - 1u64) % SILENCE_WIN_FRAMES
+        let next_f = scan_start_f + SILENCE_WIN_FRAMES + step - 1u64
+        let e = frame_mean_abs(pcm, base_sample + next_f * SEGMENT_FRAME_SAMPLES)
+        win_sum = win_sum - ring[slot] + e
+        ring[slot] = e
+        let cut_f = lo_f + step
+        let dist = abs_diff_u64(cut_f, target_f)
+        if win_sum < best_sum || (win_sum == best_sum && dist < best_dist) {
+            best_sum = win_sum
+            best_cut_f = cut_f
+            best_dist = dist
+        }
+    }
+
+    best_cut_f * SEGMENT_FRAME_SAMPLES
+}
+
+priv fn next_segment_end(pcm: [u8], start: u64, total: u64) -> u64 {
+    let rem = total - start
+    if rem <= COHERE_MAX_AUDIO_SAMPLES {
+        return total
+    }
+    let k = (rem + COHERE_MAX_AUDIO_SAMPLES - 1u64) / COHERE_MAX_AUDIO_SAMPLES
+    let target = rem / k
+    let min_for_cap = rem - (k - 1u64) * COHERE_MAX_AUDIO_SAMPLES
+    let lo = std.num.max(MIN_BALANCED_SEG_SAMPLES, min_for_cap)
+    let hi = std.num.min(COHERE_MAX_AUDIO_SAMPLES, rem - (k - 1u64) * MIN_BALANCED_SEG_SAMPLES)
+    let lo_f = (lo + SEGMENT_FRAME_SAMPLES - 1u64) / SEGMENT_FRAME_SAMPLES
+    let hi_f = hi / SEGMENT_FRAME_SAMPLES
+    let seg_len = if lo_f >= hi_f {
+        lo_f * SEGMENT_FRAME_SAMPLES
+    } else {
+        pick_cut_len(pcm, start, lo_f, hi_f, target)
+    }
+    start + seg_len
+}
+
+priv fn is_attaching_ascii_punct(cp: u32) -> bool {
+    cp == 0x2Cu32 || cp == 0x2Eu32 || cp == 0x21u32 || cp == 0x3Fu32 ||
+        cp == 0x3Bu32 || cp == 0x3Au32 || cp == 0x29u32 || cp == 0x5Du32 || cp == 0x7Du32
+}
+
+priv fn is_cjk_punct(cp: u32) -> bool {
+    (cp >= 0x3000u32 && cp <= 0x303Fu32) || (cp >= 0xFF01u32 && cp <= 0xFF60u32)
+}
+
+priv fn is_cjk_char(cp: u32) -> bool {
+    (cp >= 0x3040u32 && cp <= 0x30FFu32) ||
+        (cp >= 0x3400u32 && cp <= 0x4DBFu32) ||
+        (cp >= 0x4E00u32 && cp <= 0x9FFFu32) ||
+        (cp >= 0xF900u32 && cp <= 0xFAFFu32) ||
+        (cp >= 0x20000u32 && cp <= 0x2FA1Fu32)
+}
+
+priv fn needs_join_space(prev_cp: u32, next_cp: u32) -> bool {
+    if is_attaching_ascii_punct(next_cp) || is_cjk_punct(prev_cp) || is_cjk_punct(next_cp) {
+        return false
+    }
+    !(is_cjk_char(prev_cp) && is_cjk_char(next_cp))
+}
+
+/// Joins segment transcripts into one string, omitting redundant spaces across CJK or attaching punctuation boundaries.
+priv fn join_transcripts(parts: [str]) -> str {
+    let out = ""
+    let has_any = false
+    let last_cp = 0u32
+    for raw in parts {
+        let part = raw.trim()
+        if part.is_empty() {
+            continue
+        }
+        let first_cp: u32 = std.text.decode_char(part, 0u64).c
+        if has_any && needs_join_space(last_cp, first_cp) {
+            out.push(" ")
+        }
+        out.push(part)
+        let last_idx = part.floor_char_boundary(part.len() - 1u64)
+        let next_last_cp: u32 = std.text.decode_char(part, last_idx).c
+        last_cp = next_last_cp
+        has_any = true
+    }
+    out
+}
+
+/// Transcribes validated 16 kHz mono PCM16LE audio. Short clips (<= 35 s) go directly to the backend;
+/// longer recordings compute one cut at a time and run sequentially on the single-segment backend.
+pub fn transcribe_pcm16(
+    pcm: [u8],
+    language: str,
+    mode: str,
+    cancelled: () -> bool,
+) -> str needs { Backend } fails { Error } {
+    let total = pcm16_sample_count(pcm)?
+    if total <= COHERE_MAX_AUDIO_SAMPLES {
+        return Backend.transcribe(pcm, language, mode, cancelled)?
+    }
+
+    let est = (total + COHERE_MAX_AUDIO_SAMPLES - 1u64) / COHERE_MAX_AUDIO_SAMPLES
+    let parts: Vec<str> = Vec.with_capacity(est)
+    let start = 0u64
+    while start < total {
+        if cancelled() {
+            fail Error.Unavailable { msg: "ASR request cancelled" }
+        }
+        let end = next_segment_end(pcm, start, total)
+        let slice = pcm[start * PCM16_BYTES_PER_SAMPLE..end * PCM16_BYTES_PER_SAMPLE]
+        let text = Backend.transcribe(slice, language, mode, cancelled)?
+        parts.push(text)
+        start = end
+    }
+    join_transcripts(parts.view_of())
+}

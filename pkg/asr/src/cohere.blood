@@ -1,15 +1,8 @@
 namespace asr
 
-/// Expected GGUF architecture string for Cohere Transcribe 2.0.
 priv const COHERE_ARCH: str = "cohere-transcribe-v2"
-
-/// Expected GGUF file type for Q5_K Cohere Transcribe 2.0 weights.
 priv const COHERE_FILE_TYPE_Q5_K: u32 = 13u32
-
-/// Expected GGUF quantization version for Q5_K weights.
 priv const COHERE_QUANTIZATION_VERSION: u32 = 2u32
-
-/// Expected vocabulary size for Cohere Transcribe 2.0.
 priv const COHERE_VOCAB_SIZE: u32 = 16384u32
 
 /// Fixed Cohere Transcribe 2.0 encoder hyperparameters.
@@ -151,10 +144,15 @@ priv fn find_token_id(tokens: [str], piece: str) -> u32 fails { Error } {
     fail load_err("Cohere prompt token '$piece' not found in vocabulary")
 }
 
-priv fn prompt_ids(tokens: [str], items: [str]) -> Map<str, u32> fails { Error } {
+priv fn prompt_ids(tokens: [str], items: [str], eos: u32) -> Map<str, u32> fails { Error } {
     let ids: Map<str, u32> = Map.new()
     for item in items {
-        ids.insert(item.clone(), find_token_id(tokens, "<|$item|>")?)
+        let piece = "<|$item|>"
+        let id = find_token_id(tokens, piece)?
+        if id == eos {
+            fail load_err("Cohere prompt token '$piece' resolved to EOS token $eos")
+        }
+        ids.insert(item.clone(), id)
     }
     ids
 }
@@ -250,9 +248,9 @@ pub fn Cohere.load(file: gguf.File) -> Cohere fails { Error } {
     if langs.is_empty() {
         fail load_err("cohere_transcribe_v2.supported_languages must not be empty")
     }
-    let languages = prompt_ids(vocab.tokens.view_of(), langs.view_of())?
+    let languages = prompt_ids(vocab.tokens.view_of(), langs.view_of(), eos)?
     let mode_names = meta_str_array(file, "cohere_transcribe_v2.transcript_modes")?
-    let modes = prompt_ids(vocab.tokens.view_of(), mode_names.view_of())?
+    let modes = prompt_ids(vocab.tokens.view_of(), mode_names.view_of(), eos)?
     let .Some(default_mode) = modes.lookup(COHERE_DEFAULT_MODE) else {
         fail load_err("cohere_transcribe_v2.transcript_modes does not include '$COHERE_DEFAULT_MODE'")
     }
@@ -450,7 +448,30 @@ priv fn validate_wav_fmt(wav: [u8], start: u64, size: u64) fails { Error } {
     }
 }
 
-/// Validates a RIFF WAVE PCM16LE mono 16000 Hz single-segment clip (160..560000 samples)
+priv fn pcm16_sample_count(pcm: [u8]) -> u64 fails { Error } {
+    if pcm.len() % 2u64 != 0u64 {
+        fail Error.BadRequest { msg: "WAV PCM16 data byte length ${pcm.len()} is not even" }
+    }
+    let samples = pcm.len() / 2u64
+    if samples < COHERE_MIN_AUDIO_SAMPLES {
+        fail Error.BadRequest {
+            msg: "WAV sample count $samples is below minimum $COHERE_MIN_AUDIO_SAMPLES",
+        }
+    }
+    samples
+}
+
+/// Validates a single-segment PCM16LE mono 16000 Hz slice against the CUDA 160..560000 sample bounds.
+pub fn validate_segment_pcm16(pcm: [u8]) fails { Error } {
+    let samples = pcm16_sample_count(pcm)?
+    if samples > COHERE_MAX_AUDIO_SAMPLES {
+        fail Error.BadRequest {
+            msg: "WAV sample count $samples is outside supported single-segment range $COHERE_MIN_AUDIO_SAMPLES..$COHERE_MAX_AUDIO_SAMPLES",
+        }
+    }
+}
+
+/// Validates a RIFF WAVE PCM16LE mono 16000 Hz file (>= 160 samples)
 /// and returns a zero-copy view of its raw PCM16LE `data` payload.
 pub fn wav_pcm16(wav: [u8]) -> [u8] from { wav } fails { Error } {
     if wav.len() < 12u64 {
@@ -520,15 +541,7 @@ pub fn wav_pcm16(wav: [u8]) -> [u8] from { wav } fails { Error } {
         fail Error.BadRequest { msg: "WAV file is missing required data chunk" }
     }
 
-    let data_len = data_end - data_start
-    if data_len % 2u64 != 0u64 {
-        fail Error.BadRequest { msg: "WAV PCM16 data byte length $data_len is not even" }
-    }
-    let samples = data_len / 2u64
-    if samples < COHERE_MIN_AUDIO_SAMPLES || samples > COHERE_MAX_AUDIO_SAMPLES {
-        fail Error.BadRequest {
-            msg: "WAV sample count $samples is outside supported single-segment range $COHERE_MIN_AUDIO_SAMPLES..$COHERE_MAX_AUDIO_SAMPLES",
-        }
-    }
-    wav[data_start..data_end]
+    let pcm = wav[data_start..data_end]
+    let _ = pcm16_sample_count(pcm)?
+    pcm
 }
