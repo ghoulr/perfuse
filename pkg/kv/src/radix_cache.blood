@@ -64,15 +64,17 @@ pub enum CacheUnit {
     }
 }
 
-/// Encodes an expanded prompt token stream and its media spans into unified `CacheUnit`s.
-pub fn encode_cache_units(
+/// Appends `CacheUnit`s for `tokens[out.len()..tokens.len()]` while advancing `span_idx`
+/// incrementally so long-context multi-chunk prefill and decode stay O(delta).
+pub fn append_cache_units(
+    mut out: Vec<CacheUnit>,
+    mut span_idx: u64,
     tokens: [u32],
     media: [MediaSpan],
     image_token_id: u32,
-) -> Vec<CacheUnit> {
-    let out: Vec<CacheUnit> = Vec.with_capacity(tokens.len())
-    let span_idx = 0u64
-    for pos in 0u64..tokens.len() {
+) {
+    let start = out.len()
+    for pos in start..tokens.len() {
         while span_idx < media.len() && media[span_idx].end().to_u64() <= pos {
             span_idx += 1u64
         }
@@ -91,6 +93,17 @@ pub fn encode_cache_units(
         }
         out.push(CacheUnit.Text { token_id: tok })
     }
+}
+
+/// Encodes an expanded prompt token stream and its media spans into unified `CacheUnit`s.
+pub fn encode_cache_units(
+    tokens: [u32],
+    media: [MediaSpan],
+    image_token_id: u32,
+) -> Vec<CacheUnit> {
+    let out: Vec<CacheUnit> = Vec.with_capacity(tokens.len())
+    let span_idx = 0u64
+    append_cache_units(mut out, mut span_idx, tokens, media, image_token_id)
     out
 }
 

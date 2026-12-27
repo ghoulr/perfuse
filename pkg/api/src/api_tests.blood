@@ -1283,11 +1283,6 @@ test "remap_prefix_hints_for_images aligns offsets across single and multiple ex
         core.Image { bytes: [1u8], rows: 2u32, cols: 3u32 },
         core.Image { bytes: [2u8], rows: 3u32, cols: 3u32 },
     ]
-    let hints: Vec<u64> = [2u64, 3u64, 4u64, 6u64, 7u64, 8u64]
-    let remapped = remap_prefix_hints_for_images(hints.view_of(), orig.view_of(), imgs.view_of(), 99u32)
-    assert remapped == [2u64, 3u64, 9u64, 11u64, 20u64, 21u64]
-
-    // Verify exact consistency with core.expand_images on the same inputs.
     let exp_ids = orig.clone()
     let exp_imgs = imgs.clone()
     core.expand_images(mut exp_ids, mut exp_imgs, 99u32, 64u32)?
@@ -1295,8 +1290,16 @@ test "remap_prefix_hints_for_images aligns offsets across single and multiple ex
     assert exp_imgs[0].start == 3u32 && exp_imgs[1].start == 11u32
     assert exp_ids[9] == 13u32 && exp_ids[20] == 15u32 && exp_ids[21] == 16u32
 
+    let hints: Vec<u64> = [2u64, 3u64, 4u64, 6u64, 7u64, 8u64]
+    let remapped = remap_prefix_hints_for_images(hints.view_of(), orig.len(), exp_imgs.view_of())
+    assert remapped == [2u64, 3u64, 9u64, 11u64, 20u64, 21u64]
+
+    // Tail offsets at or beyond original length are excluded.
+    let tail_hints: Vec<u64> = [2u64, 4u64, 7u64, 9u64, 12u64]
+    assert remap_prefix_hints_for_images(tail_hints.view_of(), orig.len(), exp_imgs.view_of()) == [2u64, 9u64, 20u64]
+
     // Text-only (no images) returns hints unchanged.
-    assert remap_prefix_hints_for_images(hints.view_of(), orig.view_of(), [], 99u32) == hints
+    assert remap_prefix_hints_for_images(hints.view_of(), orig.len(), []) == hints
 }
 
 priv struct CapturedPrompt {
