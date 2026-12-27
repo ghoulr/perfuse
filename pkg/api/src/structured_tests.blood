@@ -190,7 +190,7 @@ priv fn forced_tool_compile_rejects_bad_request(
     }
 }
 
-test "regression: grammar forced tool output round-trips accurately through parse_qwen4_tool_call_body for const, nullable, union, and $defs/$ref params" {
+test "regression: grammar forced tool output round-trips accurately through Qwen4ToolStreamParser for const, nullable, union, and $defs/$ref params" {
     let tok = make_qwen4_api_test_tokenizer()?
     let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
     let vocab = std.sync.Shared.new(grammar.VocabIndex.from_tokenizer(tok, 320u32, [301u32]))
@@ -234,23 +234,14 @@ test "regression: grammar forced tool output round-trips accurately through pars
     // Incremental stream parser (live HTTP path) + grammar mask check.
     let (stream_fn, stream_args) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, raw_req, xml_body)?
     assert stream_fn == "submit_record"
-    // Public strict parser (distinct contract) must agree on every typed argument.
-    let req = parse_chat_request(raw_req)?
-    let .Some((strict_fn, strict_args)) = parse_qwen4_tool_call_body(xml_body, req.tools.view_of()) else {
-        assert false
-        return
-    }
-    assert strict_fn == "submit_record"
-    for aj in [stream_args, strict_args] {
-        let ab: [u8] = aj
-        let cur = std.json.Cursor.new(ab)
-        assert cur.field("ver")?.kind()? is .Str
-        assert cur.field("ver")?.as_str()? == "123"
-        assert cur.field("count")?.kind()? is .Null
-        assert cur.field("note")?.kind()? is .Null
-        assert cur.field("flex")?.as_u64()? == 7u64
-        assert cur.field("meta")?.field("tag")?.as_str()? == "ok"
-    }
+    let ab: [u8] = stream_args
+    let cur = std.json.Cursor.new(ab)
+    assert cur.field("ver")?.kind()? is .Str
+    assert cur.field("ver")?.as_str()? == "123"
+    assert cur.field("count")?.kind()? is .Null
+    assert cur.field("note")?.kind()? is .Null
+    assert cur.field("flex")?.as_u64()? == 7u64
+    assert cur.field("meta")?.field("tag")?.as_str()? == "ok"
 }
 
 test "regression round 2: anyOf const-string+null and root-ref function.parameters round-trip cleanly without double-quoting" {
@@ -296,20 +287,12 @@ test "regression round 2: anyOf const-string+null and root-ref function.paramete
         "\n<function=tag_item>\n<parameter=code>\n\"123\"\n</parameter>\n<parameter=opt>\nnull\n</parameter>\n</function>\n",
     )?
 
-    // Both incremental stream parser and public strict parser must yield code="123" and opt=null.
-    let req = parse_chat_request(raw_req)?
-    let .Some((strict_fn, strict_args)) = parse_qwen4_tool_call_body(xml_body, req.tools.view_of()) else {
-        assert false
-        return
-    }
-    assert strict_fn == "tag_item"
-    for aj in [stream_args, strict_args] {
-        let ab: [u8] = aj
-        let cur = std.json.Cursor.new(ab)
-        assert cur.field("code")?.kind()? is .Str
-        assert cur.field("code")?.as_str()? == "123"
-        assert cur.field("opt")?.kind()? is .Null
-    }
+    // Incremental stream parser must yield code="123" and opt=null.
+    let ab: [u8] = stream_args
+    let cur = std.json.Cursor.new(ab)
+    assert cur.field("code")?.kind()? is .Str
+    assert cur.field("code")?.as_str()? == "123"
+    assert cur.field("opt")?.kind()? is .Null
 }
 
 test "regression A3: forced-tool mask + incremental parser fidelity for B2, B3, G1, G2, G3 and integer control" {
@@ -329,8 +312,6 @@ test "regression A3: forced-tool mask + incremental parser fidelity for B2, B3, 
     assert b2_null == "{\"x\":null}"
     let (_, b2_true) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, b2_req, x_param_xml("true"))?
     assert b2_true == "{\"x\":true}"
-    let b2_parsed = parse_chat_request(b2_req)?
-    assert parse_qwen4_tool_call_body(x_param_xml("null"), b2_parsed.tools.view_of()) == .Some(("f", "{\"x\":null}"))
 
     // B3: required param governed by schema additionalProperties rejects non-integer "abc" and accepts integer 7.
     let b3_int_req = single_tool_req(r#"{"type":"object","required":["x"],"additionalProperties":{"type":"integer"}}"#)
@@ -366,8 +347,6 @@ test "regression A3: forced-tool mask + incremental parser fidelity for B2, B3, 
     let g2_req = single_x_tool_req(r#"{"type":["string","null"],"enum":["null"]}"#)
     let (_, g2_args) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, g2_req, x_param_xml("null"))?
     assert g2_args == "{\"x\":\"null\"}"
-    let g2_parsed = parse_chat_request(g2_req)?
-    assert parse_qwen4_tool_call_body(x_param_xml("null"), g2_parsed.tools.view_of()) == .Some(("f", "{\"x\":\"null\"}"))
 
     // G2 mixed type + string const stays raw string in both grammar and decoder (no double-quoting).
     let g2_mixed_req = single_x_tool_req(r#"{"type":["string","integer"],"const":"123"}"#)
@@ -385,7 +364,6 @@ test "regression A3: forced-tool mask + incremental parser fidelity for B2, B3, 
     let (_, g3_args) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, g3_req, g3_xml)?
     assert g3_args == "{\"x\":\"a\\r\\nb\"}"
     let g3_parsed = parse_chat_request(g3_req)?
-    assert parse_qwen4_tool_call_body(g3_xml, g3_parsed.tools.view_of()) == .Some(("f", "{\"x\":\"a\\r\\nb\"}"))
 
     // G3 trailing CR under LF protocol framing stays verbatim.
     let (_, g3_cr_args) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, single_x_tool_req(r#"{"const":"a\r"}"#), x_param_xml("a\r"))?
@@ -396,7 +374,6 @@ test "regression A3: forced-tool mask + incremental parser fidelity for B2, B3, 
     let crlf_ids = encode_tool_xml_bytes(ctrl, crlf_xml)
     let (_, _, crlf_calls) = collect_stream_parser(tok, ctrl, g3_parsed.tools.view_of(), crlf_ids.view_of(), false, true)
     assert crlf_calls.len() == 1u64 && crlf_calls[0].arguments_json == "{\"x\":\"a\\r\\nb\"}"
-    assert parse_qwen4_tool_call_body(crlf_xml, g3_parsed.tools.view_of()) == .Some(("f", "{\"x\":\"a\\r\\nb\"}"))
 
     let crlf_multi: Vec<(u64, str)> = [
         (400u64, "\r\n<function=f>\r\n<parameter=x>"),

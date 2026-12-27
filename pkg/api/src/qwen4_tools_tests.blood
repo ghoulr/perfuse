@@ -132,58 +132,6 @@ test "parse_chat_request parses tools, tool history, null content, and rejects u
     assert req_py.qwen4_messages[0].tool_calls[0].arguments[1].value_text == r#"{"a": 1, "b": 2}"#
 }
 
-test "parse_qwen4_tool_call_body handles schema types, empty/multiline values, no-arg calls, and rejects malformed markup" {
-    let tools = make_sample_tools()?
-
-    // String schema keeps "123" and "true" as strings; integer/boolean/array/object decode to JSON types.
-    let body = "\n<function=write_file>\n<parameter=path>\n123\n</parameter>\n<parameter=content>\nline 1\n\"true\"\nline 3\n</parameter>\n<parameter=lines>\n42\n</parameter>\n<parameter=overwrite>\ntrue\n</parameter>\n<parameter=tags>\n[\"a\",\"b\"]\n</parameter>\n<parameter=meta>\n{\"k\":1}\n</parameter>\n</function>\n"
-    let parsed = parse_qwen4_tool_call_body(body, tools.view_of())
-    assert parsed is .Some((name, args_json)) && name == "write_file"
-    let .Some((_, aj)) = parsed else { assert false; return }
-    let ab: [u8] = aj
-    let cur = std.json.Cursor.new(ab)
-    assert cur.field("path")?.as_str()? == "123"
-    assert cur.field("content")?.as_str()? == "line 1\n\"true\"\nline 3"
-    assert cur.field("lines")?.as_i64()? == 42i64
-    assert cur.field("overwrite")?.as_bool()?
-    assert cur.field("tags")?.index(1u64)?.as_str()? == "b"
-    assert cur.field("meta")?.field("k")?.as_i64()? == 1i64
-
-    // Empty string parameter value.
-    let empty_val = "\n<function=write_file>\n<parameter=path>\na.txt\n</parameter>\n<parameter=content>\n\n</parameter>\n</function>\n"
-    let ep = parse_qwen4_tool_call_body(empty_val, tools.view_of())
-    let .Some((ename, ejson)) = ep else { assert false; return }
-    assert ename == "write_file"
-    let eb: [u8] = ejson
-    let ec = std.json.Cursor.new(eb)
-    assert ec.field("content")?.as_str()? == ""
-
-    // Blank line between parameters must still parse as separate parameters.
-    let blank_sep = "\n<function=write_file>\n<parameter=path>\na.txt\n</parameter>\n\n<parameter=content>\nhello\n</parameter>\n</function>\n"
-    let bp = parse_qwen4_tool_call_body(blank_sep, tools.view_of())
-    let .Some((bname, bjson)) = bp else { assert false; return }
-    assert bname == "write_file"
-    let bb: [u8] = bjson
-    let bc = std.json.Cursor.new(bb)
-    assert bc.field("path")?.as_str()? == "a.txt"
-    assert bc.field("content")?.as_str()? == "hello"
-
-    // No-argument function call + CRLF line endings.
-    let no_arg = "\r\n<function=get_time>\r\n</function>\r\n"
-    let np = parse_qwen4_tool_call_body(no_arg, tools.view_of())
-    let .Some((nname, njson)) = np else { assert false; return }
-    assert nname == "get_time" && njson == "{}"
-
-    // Malformed bodies (including missing required outer newlines) must return .None.
-    assert parse_qwen4_tool_call_body("just plain text", tools.view_of()).is_none()
-    assert parse_qwen4_tool_call_body("<function=get_time>\n</function>\n", tools.view_of()).is_none()
-    assert parse_qwen4_tool_call_body("\n<function=get_time>\n</function>", tools.view_of()).is_none()
-    assert parse_qwen4_tool_call_body("<function=get_time>\n</function>", tools.view_of()).is_none()
-    assert parse_qwen4_tool_call_body("\n<function=get_time>\n</function>\nextra", tools.view_of()).is_none()
-    assert parse_qwen4_tool_call_body("\n<function=>\n</function>\n", tools.view_of()).is_none()
-    assert parse_qwen4_tool_call_body("\n<function=read>\n<parameter=path>\nunclosed\n</function>\n", tools.view_of()).is_none()
-}
-
 test "Qwen4ToolStreamParser distinguishes control tokens from literal text and handles thinking, multi-call, utf8, and truncation" {
     let tok = make_qwen4_api_test_tokenizer()?
     let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
@@ -450,24 +398,6 @@ test "loopback HTTP serves Qwen4 non-streaming and streaming tool_calls, tool hi
                 assert ch3.field("finish_reason")?.as_str()? == "stop"
                 assert ch3.field("message")?.field("content")?.as_str()? == "It is 22C and sunny in Tokyo."
                 assert ch3.field("message")?.get_field("tool_calls")?.is_none()
-
-                // 4. Plain chat without tools (thinking off): preserves standard behavior.
-                let body4: [u8] = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Explain tags"}]}"#
-                let r4 = test_post(fix.port, "/v1/chat/completions", "application/json", body4)?
-                assert r4.status == 200u16
-                let c4 = std.json.Cursor.new(r4.body.view_of())
-                let ch4 = c4.field("choices")?.index(0u64)?
-                assert ch4.field("finish_reason")?.as_str()? == "stop"
-                assert ch4.field("message")?.field("content")?.as_str()? == "Plain reply with <tool_call> text."
-                assert ch4.field("message")?.get_field("tool_calls")?.is_none()
-
-                // 5. Required tool choice without tools returns 400.
-                let body5: [u8] = r#"{"model":"qwen4-35b-a3b","tool_choice":"required","messages":[{"role":"user","content":"hi"}]}"#
-                let r5 = test_post(fix.port, "/v1/chat/completions", "application/json", body5)?
-                assert r5.status == 400u16
-                // Both endpoints pass the configured defaults through to the engine.
-                let text: [u8] = r#"{"model":"qwen4-35b-a3b","prompt":"Explain tags","temperature":null}"#
-                assert test_post(fix.port, "/v1/completions", "application/json", text)?.status == 200u16
                 true
             } catch {
                 _ => { std.sys.Stdio.eprintln("Unexpected Qwen4 tool HTTP test failure"); false }

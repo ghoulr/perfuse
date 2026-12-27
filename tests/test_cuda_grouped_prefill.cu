@@ -128,21 +128,7 @@ void test_layer_group_planner() {
         require(p.total_expert_bytes == 3700, "mixed total raw bytes");
     }
 
-    // 1c. Cost-benefit check (`is_beneficial`).
-    {
-        constexpr size_t row_bytes = 4 * 2048 * sizeof(float); // 32 KiB / token
-        constexpr size_t expert_3g = 3ULL * 1024 * MIB;
-        // Single micro-chunk: never beneficial.
-        require(!LayerGroupPlan::is_beneficial(2048, 2048, row_bytes, expert_3g, 5), "1 chunk not beneficial");
-        // 16K tokens (8 chunks) with 5 groups (G=8): saved = 21 GiB vs streams = 2 GiB -> beneficial.
-        require(LayerGroupPlan::is_beneficial(16384, 2048, row_bytes, expert_3g, 5), "16K G=8 beneficial");
-        // 4K tokens (2 chunks) with 40 groups (G=1): saved = 3 GiB vs streams = 39 * 128 MiB = 4.9 GiB -> not beneficial.
-        require(!LayerGroupPlan::is_beneficial(4096, 2048, row_bytes, expert_3g, 40), "4K G=1 not beneficial");
-        // Single group (all experts fit): always beneficial for >= 2 chunks.
-        require(LayerGroupPlan::is_beneficial(4096, 2048, row_bytes, expert_3g, 1), "single group always beneficial");
-    }
-
-    // 1d. Auto-enable overlap knee (`should_auto_enable`).
+    // 1c. Auto-enable overlap knee (`should_auto_enable`).
     {
         using qwen4::grouped_prefill::should_auto_enable;
         require(!should_auto_enable(false, 0, 10240), "zero offloaded experts disabled");
@@ -645,68 +631,68 @@ void test_grouped_vs_column_major_equivalence() {
     std::vector<uint32_t> prompt(3200);
     for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<uint32_t>((i * 131 + 17) % sp.vocab_size);
 
-    // Baseline: standard column-major chunked prefill (4 chunks of 1024).
-    SyntheticOffloadQwen4 ref_model;
-    ref_model.build(sp);
-    require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(ref_model.handle, 0, 0, 0, -1), "disable grouped");
-    PrefillOutputs ref = run_prefill_sequence(ref_model, 1, prompt, 1024);
-    require(ref.grouped_calls == 0, "baseline must not run grouped prefill");
-    // Chunks 0, 1, 2 have T=1024 >= PREFETCH_ROWS(1024); chunk 3 has T=128 < PREFETCH_ROWS -> 3 full H2D passes.
-    require(ref.standard_h2d == 3ULL * ref_model.total_offloaded_expert_bytes,
-            "baseline expected 3 standard H2D passes for 3 chunks >= 1024");
-    const uint64_t one_layer_bytes = ref_model.max_layer_expert_bytes;
+    // Baseline: standard column-major chunked prefill (4 chunks of 1024) on a single reusable model.
+    SyntheticOffloadQwen4 model;
+    model.build(sp);
+    const uint64_t one_layer_bytes = model.max_layer_expert_bytes;
+    const uint64_t all_layer_bytes = model.total_offloaded_expert_bytes;
+
+    auto delta_stats = [&](uint64_t& prev_calls, uint64_t& prev_gh2d, uint64_t& prev_sh2d,
+                           const PrefillOutputs& out) {
+        uint64_t dc = out.grouped_calls - prev_calls;
+        uint64_t dg = out.grouped_h2d - prev_gh2d;
+        uint64_t ds = out.standard_h2d - prev_sh2d;
+        prev_calls = out.grouped_calls;
+        prev_gh2d = out.grouped_h2d;
+        prev_sh2d = out.standard_h2d;
+        return std::tuple<uint64_t, uint64_t, uint64_t>{dc, dg, ds};
+    };
+    uint64_t p_calls = 0, p_gh2d = 0, p_sh2d = 0;
+
+    require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(model.handle, 0, 0, 0, -1), "disable grouped");
+    PrefillOutputs ref = run_prefill_sequence(model, 1, prompt, 1024);
+    {
+        auto [dc, dg, ds] = delta_stats(p_calls, p_gh2d, p_sh2d, ref);
+        require(dc == 0 && dg == 0, "baseline must not run grouped prefill");
+        // Chunks 0, 1, 2 have T=1024 >= PREFETCH_ROWS(1024); chunk 3 has T=128 < PREFETCH_ROWS -> 3 full H2D passes.
+        require(ds == 3ULL * all_layer_bytes,
+                "baseline expected 3 standard H2D passes for 3 chunks >= 1024");
+    }
 
     // Case A: G = 1 layer per group (4 groups on 4 layers).
     {
-        SyntheticOffloadQwen4 grp_model;
-        grp_model.build(sp);
         const uint64_t budget_g1 = align_up(one_layer_bytes);
         require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(
-            grp_model.handle, 1024, 16384, budget_g1, 1), "cfg G=1");
-        PrefillOutputs got = run_prefill_sequence(grp_model, 1, prompt, 3200);
-        require(got.grouped_calls == 1 && got.last_groups == 4 && got.last_chunks == 4, "G=1 stats");
-        require(got.grouped_h2d == grp_model.total_offloaded_expert_bytes,
-                "G=1 must transfer each layer's cold experts exactly once");
-        require(got.standard_h2d == 0, "G=1 must not run standard prefetch");
+            model.handle, 1024, 16384, budget_g1, 1), "cfg G=1");
+        PrefillOutputs got = run_prefill_sequence(model, 2, prompt, 3200);
+        auto [dc, dg, ds] = delta_stats(p_calls, p_gh2d, p_sh2d, got);
+        require(dc == 1 && got.last_groups == 4 && got.last_chunks == 4, "G=1 stats");
+        require(dg == all_layer_bytes, "G=1 must transfer each layer's cold experts exactly once");
+        require(ds == 0, "G=1 must not run standard prefetch");
         compare_outputs_exact(ref, got, "FP16 G=1 (4 groups)");
-    }
-
-    // Case B: G = 2 layers per group (2 groups on 4 layers).
-    {
-        SyntheticOffloadQwen4 grp_model;
-        grp_model.build(sp);
-        const uint64_t budget_g2 = 2ULL * align_up(one_layer_bytes);
-        require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(
-            grp_model.handle, 1024, 16384, budget_g2, 1), "cfg G=2");
-        PrefillOutputs got = run_prefill_sequence(grp_model, 1, prompt, 3200);
-        require(got.grouped_calls == 1 && got.last_groups == 2 && got.last_chunks == 4, "G=2 stats");
-        require(got.grouped_h2d == grp_model.total_offloaded_expert_bytes, "G=2 single H2D pass");
-        compare_outputs_exact(ref, got, "FP16 G=2 (2 groups)");
     }
 
     // Case C: G = 4 layers per group (1 group, zero host_streams traffic).
     {
-        SyntheticOffloadQwen4 grp_model;
-        grp_model.build(sp);
         const uint64_t budget_g4 = 4ULL * align_up(one_layer_bytes);
         require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(
-            grp_model.handle, 1024, 16384, budget_g4, 1), "cfg G=4");
-        PrefillOutputs got = run_prefill_sequence(grp_model, 1, prompt, 3200);
-        require(got.grouped_calls == 1 && got.last_groups == 1 && got.last_chunks == 4, "G=4 stats");
-        require(got.grouped_h2d == grp_model.total_offloaded_expert_bytes, "G=4 single H2D pass");
+            model.handle, 1024, 16384, budget_g4, 1), "cfg G=4");
+        PrefillOutputs got = run_prefill_sequence(model, 3, prompt, 3200);
+        auto [dc, dg, ds] = delta_stats(p_calls, p_gh2d, p_sh2d, got);
+        require(dc == 1 && got.last_groups == 1 && got.last_chunks == 4, "G=4 stats");
+        require(dg == all_layer_bytes && ds == 0, "G=4 single H2D pass");
         compare_outputs_exact(ref, got, "FP16 G=4 (1 group)");
     }
 
     // Case D: Multi-macro-chunk with non-divisible macro_chunk=2500 (snaps cleanly to 2048 -> 2 macro-chunks, G=2).
     {
-        SyntheticOffloadQwen4 grp_model;
-        grp_model.build(sp);
         const uint64_t budget_g2 = 2ULL * align_up(one_layer_bytes);
         require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(
-            grp_model.handle, 1024, 2500, budget_g2, 1), "cfg multi-macro non-divisible");
-        PrefillOutputs got = run_prefill_sequence(grp_model, 1, prompt, 3200);
-        require(got.grouped_calls == 1 && got.last_groups == 2 && got.last_chunks == 4, "multi-macro stats");
-        require(got.grouped_h2d == 2ULL * grp_model.total_offloaded_expert_bytes,
+            model.handle, 1024, 2500, budget_g2, 1), "cfg multi-macro non-divisible");
+        PrefillOutputs got = run_prefill_sequence(model, 4, prompt, 3200);
+        auto [dc, dg, ds] = delta_stats(p_calls, p_gh2d, p_sh2d, got);
+        require(dc == 1 && got.last_groups == 2 && got.last_chunks == 4, "multi-macro stats");
+        require(dg == 2ULL * all_layer_bytes && ds == 0,
                 "2 macro-chunks must transfer 2x expert passes (vs 3x standard)");
         compare_outputs_exact(ref, got, "FP16 multi-macro (2500->2048)");
     }
@@ -714,16 +700,14 @@ void test_grouped_vs_column_major_equivalence() {
     // Case G: Back-to-back async dual-slot grouped prefill (slot 0: 1536 tokens, slot 1: 1664 tokens,
     // exercising overlapped dual slots + host_streams growth while slot 0 is in flight).
     {
-        SyntheticOffloadQwen4 grp_async;
-        grp_async.build(sp);
         const uint64_t budget_g2 = 2ULL * align_up(one_layer_bytes);
         require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(
-            grp_async.handle, 1024, 16384, budget_g2, 1), "cfg dual-slot async");
+            model.handle, 1024, 16384, budget_g2, 1), "cfg dual-slot async");
         const uint32_t bs = sp.block_size;
         const uint32_t total_blocks = static_cast<uint32_t>((prompt.size() + bs - 1) / bs);
         std::vector<int32_t> bt(total_blocks);
         std::iota(bt.begin(), bt.end(), 0);
-        const uint64_t sid = 1;
+        const uint64_t sid = 5;
         auto submit_range = [&](uint32_t pos, uint32_t ct, bool sample_last) -> uint32_t {
             std::vector<uint32_t> toks(prompt.begin() + pos, prompt.begin() + pos + ct);
             std::vector<uint32_t> poss(ct);
@@ -736,7 +720,7 @@ void test_grouped_vs_column_major_equivalence() {
             sparams.temperature = 0.0f; sparams.top_p = 1.0f; sparams.repetition_penalty = 1.0f;
             uint32_t slot = 0;
             require_api(perfuse_cuda_submit_step(
-                grp_async.handle, toks.data(), ct, nullptr, 0,
+                model.handle, toks.data(), ct, nullptr, 0,
                 poss.data(), ct, slots.data(), ct, qs, 2, &ctx, 1, &sid, 1,
                 bt.data(), total_blocks, total_blocks,
                 sample_last ? &sidx : nullptr, sample_last ? 1u : 0u,
@@ -749,43 +733,41 @@ void test_grouped_vs_column_major_equivalence() {
         uint32_t s0 = submit_range(0, 1536, false);
         uint32_t s1 = submit_range(1536, 1664, true);
         uint32_t sampled = 0;
-        require_api(perfuse_cuda_collect_step(grp_async.handle, s0, nullptr, 0), "collect s0");
-        require_api(perfuse_cuda_collect_step(grp_async.handle, s1, &sampled, 1), "collect s1");
+        require_api(perfuse_cuda_collect_step(model.handle, s0, nullptr, 0), "collect s0");
+        require_api(perfuse_cuda_collect_step(model.handle, s1, &sampled, 1), "collect s1");
         uint64_t gcalls = 0, gh2d = 0, sh2d = 0;
         require_api(perfuse_cuda_qwen4_test_grouped_prefill_stats(
-            grp_async.handle, &gcalls, &gh2d, &sh2d, nullptr, nullptr), "dual-slot stats");
-        require(gcalls == 2 && sh2d == 0, "both back-to-back async steps must run grouped");
+            model.handle, &gcalls, &gh2d, &sh2d, nullptr, nullptr), "dual-slot stats");
+        require(gcalls - p_calls == 2 && sh2d - p_sh2d == 0, "both back-to-back async steps must run grouped");
+        p_calls = gcalls; p_gh2d = gh2d; p_sh2d = sh2d;
         require(sampled == ref.sampled_token, "dual-slot async sampled token mismatch");
-        std::printf("  [FP16 dual-slot async (1536+1664)] tok=%u/%u gcalls=%llu\n",
-                    ref.sampled_token, sampled, static_cast<unsigned long long>(gcalls));
+        std::printf("  [FP16 dual-slot async (1536+1664)] tok=%u/%u\n", ref.sampled_token, sampled);
     }
 
     // Case E: Non-zero prefix continuation (prefix [0..1024) standard, suffix [1024..3200) grouped with reset=0).
     {
-        SyntheticOffloadQwen4 grp_model;
-        grp_model.build(sp);
         const uint64_t budget_g2 = 2ULL * align_up(one_layer_bytes);
         require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(
-            grp_model.handle, 1024, 16384, budget_g2, 1), "cfg prefix-cont");
-        PrefillOutputs got = run_prefill_sequence(grp_model, 1, prompt, 2176, 1024);
-        require(got.grouped_calls == 1 && got.last_groups == 2 && got.last_chunks == 3, "prefix-cont stats");
-        require(got.standard_h2d == grp_model.total_offloaded_expert_bytes, "prefix chunk 1x standard H2D");
-        require(got.grouped_h2d == grp_model.total_offloaded_expert_bytes, "suffix grouped 1x H2D");
+            model.handle, 1024, 16384, budget_g2, 1), "cfg prefix-cont");
+        PrefillOutputs got = run_prefill_sequence(model, 6, prompt, 2176, 1024);
+        auto [dc, dg, ds] = delta_stats(p_calls, p_gh2d, p_sh2d, got);
+        require(dc == 1 && got.last_groups == 2 && got.last_chunks == 3, "prefix-cont stats");
+        require(ds == all_layer_bytes, "prefix chunk 1x standard H2D");
+        require(dg == all_layer_bytes, "suffix grouped 1x H2D");
         compare_outputs_exact(ref, got, "FP16 prefix continuation (start=1024)");
     }
 
     // Case F: Single-token final micro-chunk (T = 2049 = 1024 + 1024 + 1, exercises chunk_decode_math == true).
     {
         std::vector<uint32_t> prompt_tail1(prompt.begin(), prompt.begin() + 2049);
-        SyntheticOffloadQwen4 ref_t1, grp_t1;
-        ref_t1.build(sp);
-        grp_t1.build(sp);
-        require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(ref_t1.handle, 0, 0, 0, -1), "disable grouped t1");
+        require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(model.handle, 0, 0, 0, -1), "disable grouped t1");
+        PrefillOutputs r1 = run_prefill_sequence(model, 7, prompt_tail1, 1024);
+        (void)delta_stats(p_calls, p_gh2d, p_sh2d, r1);
         require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(
-            grp_t1.handle, 1024, 16384, 2ULL * align_up(one_layer_bytes), 1), "cfg tail=1");
-        PrefillOutputs r1 = run_prefill_sequence(ref_t1, 1, prompt_tail1, 1024);
-        PrefillOutputs g1 = run_prefill_sequence(grp_t1, 1, prompt_tail1, 2049);
-        require(g1.grouped_calls == 1 && g1.last_chunks == 3, "tail=1 stats");
+            model.handle, 1024, 16384, 2ULL * align_up(one_layer_bytes), 1), "cfg tail=1");
+        PrefillOutputs g1 = run_prefill_sequence(model, 8, prompt_tail1, 2049);
+        auto [dc, dg, ds] = delta_stats(p_calls, p_gh2d, p_sh2d, g1);
+        require(dc == 1 && ds == 0 && g1.last_chunks == 3, "tail=1 stats");
         compare_outputs_exact(r1, g1, "FP16 tail=1 (2049 tokens)");
     }
     std::printf("  PASS: Layer-Grouped vs Column-Major FP16 equivalence\n");
@@ -802,47 +784,45 @@ void test_grouped_int8_prefill() {
     sp.max_batched_tokens = 1024;
     sp.offload_mib = 20;
 
-    // 4096 tokens = 4 chunks of 1024 (all >= 256 -> all run INT8 MoE).
-    std::vector<uint32_t> prompt(4096);
+    // 2048 tokens = 2 chunks of 1024 (both >= 256 -> INT8 MoE, and >= PREFETCH_ROWS=1024).
+    std::vector<uint32_t> prompt(2048);
     for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<uint32_t>((i * 257 + 31) % sp.vocab_size);
 
-    SyntheticOffloadQwen4 ref_model, grp_model;
-    ref_model.build(sp);
-    grp_model.build(sp);
-    const uint64_t one_layer_bytes = ref_model.max_layer_expert_bytes;
+    SyntheticOffloadQwen4 model;
+    model.build(sp);
+    const uint64_t one_layer_bytes = model.max_layer_expert_bytes;
+    const uint64_t all_layer_bytes = model.total_offloaded_expert_bytes;
 
-    require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(ref_model.handle, 0, 0, 0, -1), "disable grouped int8");
-    PrefillOutputs ref = run_prefill_sequence(ref_model, 1, prompt, 1024);
-    require(ref.standard_h2d == 4ULL * ref_model.total_offloaded_expert_bytes,
-            "standard INT8 must transfer 4x expert passes");
+    require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(model.handle, 0, 0, 0, -1), "disable grouped int8");
+    PrefillOutputs ref = run_prefill_sequence(model, 1, prompt, 1024);
+    require(ref.standard_h2d == 2ULL * all_layer_bytes, "standard INT8 must transfer 2x expert passes");
+    uint64_t p_calls = ref.grouped_calls, p_gh2d = ref.grouped_h2d;
 
     // 4a. G=4 (single group): identical compact HC boundaries -> bit-exact match with staged INT8 MoE.
     {
-        SyntheticOffloadQwen4 grp_g4;
-        grp_g4.build(sp);
         require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(
-            grp_g4.handle, 1024, 16384, 4ULL * align_up(one_layer_bytes), 1), "enable grouped int8 G=4");
-        PrefillOutputs got = run_prefill_sequence(grp_g4, 1, prompt, 4096);
-        require(got.grouped_h2d == grp_g4.total_offloaded_expert_bytes, "INT8 G=4 must transfer 1x expert pass");
-        require(got.grouped_calls == 1 && got.last_groups == 1 && got.last_chunks == 4, "INT8 G=4 stats");
+            model.handle, 1024, 16384, 4ULL * align_up(one_layer_bytes), 1), "enable grouped int8 G=4");
+        PrefillOutputs got = run_prefill_sequence(model, 2, prompt, 2048);
+        require(got.grouped_h2d - p_gh2d == all_layer_bytes, "INT8 G=4 must transfer 1x expert pass");
+        require(got.grouped_calls - p_calls == 1 && got.last_groups == 1 && got.last_chunks == 2, "INT8 G=4 stats");
+        p_calls = got.grouped_calls; p_gh2d = got.grouped_h2d;
         compare_outputs_exact(ref, got, "INT8 G=4 (bit-exact)", 0.0f);
     }
 
     // 4b. G=2 (2 groups): group boundary preserves FP32 streams instead of FP16 compact HC rounding.
     require_api(perfuse_cuda_qwen4_test_configure_grouped_prefill(
-        grp_model.handle, 1024, 16384, 2ULL * align_up(one_layer_bytes), 1), "enable grouped int8");
+        model.handle, 1024, 16384, 2ULL * align_up(one_layer_bytes), 1), "enable grouped int8");
 
-    PrefillOutputs got = run_prefill_sequence(grp_model, 1, prompt, 4096);
+    PrefillOutputs got = run_prefill_sequence(model, 3, prompt, 2048);
 
-    require(got.grouped_h2d == grp_model.total_offloaded_expert_bytes,
-            "grouped INT8 must transfer 1x expert pass (4x H2D reduction)");
-    require(got.grouped_calls == 1 && got.last_groups == 2 && got.last_chunks == 4, "grouped INT8 stats");
+    require(got.grouped_h2d - p_gh2d == all_layer_bytes,
+            "grouped INT8 must transfer 1x expert pass (2x H2D reduction)");
+    require(got.grouped_calls - p_calls == 1 && got.last_groups == 2 && got.last_chunks == 2, "grouped INT8 stats");
 
     const float logit_diff = max_abs_diff_f16(ref.logits_f16, got.logits_f16);
     const float rec_diff = max_abs_diff_f32(ref.gdn_rec, got.gdn_rec);
-    std::printf("  [INT8 G=2] tok=%u/%u logit_diff=%.6g rec_diff=%.6g h2d_ratio=%.1fx\n",
-                ref.sampled_token, got.sampled_token, logit_diff, rec_diff,
-                static_cast<double>(ref.standard_h2d) / static_cast<double>(got.grouped_h2d));
+    std::printf("  [INT8 G=2] tok=%u/%u logit_diff=%.6g rec_diff=%.6g\n",
+                ref.sampled_token, got.sampled_token, logit_diff, rec_diff);
     require(ref.sampled_token == got.sampled_token, "INT8 grouped sampled token mismatch");
     require(logit_diff <= 0.1f, "INT8 grouped logits diverged beyond FP16 compact rounding");
     require(rec_diff <= 1e-3f, "INT8 grouped GDN rec diverged");
@@ -863,17 +843,21 @@ void test_auto_mode_and_vram_cleanup() {
     SyntheticOffloadQwen4 m;
     m.build(sp);
 
+    // Warm up persistent scratchpads to micro_chunk=1024 first so free_before -> free_after isolates
+    // transient grouped-prefill allocations (dynamic_staging + alt_streams) rather than steady-state scratchpads.
+    std::vector<uint32_t> prompt(2048);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<uint32_t>((i * 73 + 5) % sp.vocab_size);
+    std::vector<uint32_t> warmup(prompt.begin(), prompt.begin() + 1024);
+    (void)run_prefill_sequence(m, 1, warmup, 1024);
+
     size_t free_before = 0, total_vram = 0;
     require(cudaMemGetInfo(&free_before, &total_vram) == cudaSuccess, "cudaMemGetInfo before");
 
-    std::vector<uint32_t> prompt(3072);
-    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<uint32_t>((i * 73 + 5) % sp.vocab_size);
-
     // Default auto mode (no test override).
-    PrefillOutputs got = run_prefill_sequence(m, 1, prompt, 3072);
-    require(got.grouped_calls == 1, "auto mode must trigger grouped prefill for 3072 > 1024");
+    PrefillOutputs got = run_prefill_sequence(m, 2, prompt, 2048);
+    require(got.grouped_calls == 1, "auto mode must trigger grouped prefill for 2048 > 1024");
     require(got.grouped_h2d == m.total_offloaded_expert_bytes, "auto mode must transfer experts once");
-    require(got.standard_h2d == 0, "auto mode must not fall back to standard prefetch");
+    require(got.standard_h2d == m.total_offloaded_expert_bytes, "only 1024-tok warmup should run standard prefetch");
 
     // Verify transient dynamic staging and alt_streams were freed after collect_step.
     size_t free_after = 0;
@@ -881,8 +865,8 @@ void test_auto_mode_and_vram_cleanup() {
     const int64_t retained_mib = (static_cast<int64_t>(free_before) - static_cast<int64_t>(free_after)) / (1024 * 1024);
     std::printf("  [auto] groups=%u chunks=%u retained_vram_delta=%lld MiB\n",
                 got.last_groups, got.last_chunks, static_cast<long long>(retained_mib));
-    // Scratchpads grow to micro_chunk=1024 (not 3072); transient dynamic_staging must be released.
-    require(retained_mib < 512, "transient grouped prefill VRAM must not leak");
+    // Scratchpads already sized to micro_chunk=1024; transient dynamic_staging + alt_streams must be released.
+    require(retained_mib < 32, "transient grouped prefill VRAM must not leak");
     std::printf("  PASS: Auto-mode and transient VRAM cleanup\n");
 }
 

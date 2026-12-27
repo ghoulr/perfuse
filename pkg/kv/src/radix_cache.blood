@@ -120,18 +120,6 @@ pub fn host_cache_tokens_valid(tokens: u64, block_size: u32) -> bool {
     pages <= 0xFFFFFFFFu64
 }
 
-/// Converts a host token cache budget into page slots (overflow-safe ceil division).
-pub fn host_cache_pages_for_tokens(tokens: u64, block_size: u32) -> u32 {
-    if tokens == 0u64 || block_size == 0u32 {
-        return 0u32
-    }
-    let bs = block_size.to_u64()
-    let q = tokens / bs
-    let r = tokens % bs
-    let pages = if r == 0u64 { q } else { q + 1u64 }
-    if pages > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { pages.to_u32() }
-}
-
 /// Content-addressed key for a single Radix Tree edge block (full or exact-end partial leaf).
 @derive(Eq, Hash)
 pub struct RadixBlockKey {

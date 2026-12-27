@@ -113,31 +113,6 @@ struct LayerGroupPlan {
         }
         return plan;
     }
-
-    // Returns true when layer-grouped prefill saves more PCIe expert H2D traffic than
-    // the intermediate stream traffic across group boundaries.
-    static bool is_beneficial(
-        size_t total_tokens,
-        size_t micro_chunk_tokens,
-        size_t stream_row_bytes,
-        size_t total_expert_bytes,
-        size_t num_groups
-    ) {
-        if (total_tokens == 0 || micro_chunk_tokens == 0 || total_expert_bytes == 0 || num_groups == 0) {
-            return false;
-        }
-        const size_t num_chunks = (total_tokens + micro_chunk_tokens - 1) / micro_chunk_tokens;
-        if (num_chunks < 2) return false;
-        if (num_groups == 1) return true;
-
-        const uint64_t saved_expert_h2d =
-            static_cast<uint64_t>(num_chunks - 1) * static_cast<uint64_t>(total_expert_bytes);
-        const uint64_t streams_one_pass =
-            static_cast<uint64_t>(total_tokens) * static_cast<uint64_t>(stream_row_bytes);
-        const uint64_t boundary_streams =
-            static_cast<uint64_t>(num_groups - 1) * streams_one_pass;
-        return saved_expert_h2d > boundary_streams;
-    }
 };
 
 // Reusable pinned host buffer storing intermediate FP32 hyper-connection streams

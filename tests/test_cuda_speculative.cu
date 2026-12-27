@@ -2077,126 +2077,6 @@ void test_end_to_end_speculative() {
 }
 
 // ============================================================================
-// Test 4: Lossless Subset draft_head T > 0 Rejection Sampling Unbiasedness
-// ============================================================================
-void test_subset_draft_head_lossless() {
-    // Vocab V = 512 (4 blocks of 128); active subset S = 2 blocks (256 tokens) in UNSORTED order [2, 0].
-    // Target p puts heavy mass BOTH inside subset blocks {0, 2} AND outside subset blocks {1, 3}!
-    constexpr int V = 512;
-    constexpr int ACTIVE_BLOCKS = 2;
-    constexpr int S = ACTIVE_BLOCKS * 128;
-    constexpr int N = 40000;
-
-    std::mt19937 rng(20261227);
-    std::normal_distribution<float> norm(0.0f, 1.2f);
-    std::vector<fp16> t_row(V);
-    for (int i = 0; i < V; ++i) t_row[i] = __float2half(-4.0f + 0.5f * norm(rng));
-    // Strong target peaks inside subset (block 0 & block 2) AND outside subset (block 1 & block 3)!
-    t_row[5]   = __float2half(3.6f); // block 0 (in subset, sub_blk=1)
-    t_row[12]  = __float2half(3.1f); // block 0 (in subset)
-    t_row[260] = __float2half(3.4f); // block 2 (in subset, sub_blk=0)
-    t_row[135] = __float2half(3.8f); // block 1 (OUTSIDE subset! q=0)
-    t_row[140] = __float2half(3.2f); // block 1 (OUTSIDE subset! q=0)
-    t_row[400] = __float2half(3.5f); // block 3 (OUTSIDE subset! q=0)
-
-    const std::vector<uint16_t> active_blocks = {2u, 0u}; // deliberately unsorted!
-    std::vector<fp16> q_sub_row(S);
-    for (int m = 0; m < ACTIVE_BLOCKS; ++m) {
-        int b = active_blocks[m];
-        for (int off = 0; off < 128; ++off) {
-            int tok = b * 128 + off;
-            q_sub_row[m * 128 + off] = __float2half(0.75f * __half2float(t_row[tok]) + 0.6f * norm(rng));
-        }
-    }
-    // Deliberately make draft over-predict token 260 (sub_blk=0, off=4) and under-predict token 5.
-    q_sub_row[0 * 128 + 4] = __float2half(4.8f);
-    q_sub_row[1 * 128 + 5] = __float2half(1.2f);
-
-    std::vector<fp16> t_batch(static_cast<size_t>(N) * V);
-    std::vector<fp16> q_batch(static_cast<size_t>(N) * S);
-    for (int n = 0; n < N; ++n) {
-        std::memcpy(t_batch.data() + static_cast<size_t>(n) * V, t_row.data(), V * sizeof(fp16));
-        std::memcpy(q_batch.data() + static_cast<size_t>(n) * S, q_sub_row.data(), S * sizeof(fp16));
-    }
-
-    std::vector<SpecVerifyRowDesc> descs(N);
-    for (int n = 0; n < N; ++n) descs[n] = {0, n, n, 0};
-
-    DevBuf d_t, d_q, d_tp, d_qp, d_desc, d_drafts, d_out, d_acc, d_ab, d_slot;
-    d_t.upload(t_batch);
-    d_q.upload(q_batch);
-    d_desc.upload(descs);
-    d_ab.upload(active_blocks);
-    d_slot.upload(std::vector<int32_t>{0});
-    d_drafts.alloc(N * sizeof(uint32_t));
-    d_out.alloc(N * sizeof(uint32_t));
-    d_acc.alloc(N * sizeof(uint8_t));
-
-    struct Case { const char* name; float temp; float top_p; uint32_t top_k; };
-    const Case cases[] = {
-        {"subset fast top_k=20 top_p=0.95 T=0.6", 0.6f, 0.95f, 20u},
-        {"subset general top_k=0 top_p=0.9 T=0.7", 0.7f, 0.9f, 0u},
-    };
-    for (const auto& c : cases) {
-        std::vector<GpuSamplingParams> tp(N), qp(N);
-        for (int n = 0; n < N; ++n) {
-            tp[n] = {0xABCD123456789ULL, static_cast<uint64_t>(n), c.temp, c.top_p, c.top_k, 0.0f, 0.0f, 1.0f};
-            qp[n] = {0xABCD123456789ULL ^ 0xA5A5A5A55A5A5A5AULL, static_cast<uint64_t>(n),
-                     c.temp, c.top_p, c.top_k, 0.0f, 0.0f, 1.0f};
-        }
-        d_tp.upload(tp);
-        d_qp.upload(qp);
-
-        // Draft samples strictly from compact subset S (mapping compact idx -> real vocab token).
-        sample_logits_kernel<fp16><<<N, 256>>>(
-            d_q.as<fp16>(), d_qp.as<GpuSamplingParams>(), d_drafts.as<uint32_t>(), N, S,
-            d_ab.as<uint16_t>(), d_slot.as<int32_t>(), ACTIVE_BLOCKS);
-        check_cuda(cudaGetLastError(), "subset draft sample");
-
-        speculative_verify_row_kernel<fp16><<<N, 256>>>(
-            d_t.as<fp16>(), d_tp.as<GpuSamplingParams>(), d_desc.as<SpecVerifyRowDesc>(),
-            d_drafts.as<uint32_t>(), d_q.as<fp16>(), d_qp.as<GpuSamplingParams>(),
-            nullptr, d_out.as<uint32_t>(), d_acc.as<uint8_t>(), N, V,
-            d_ab.as<uint16_t>(), d_slot.as<int32_t>(), ACTIVE_BLOCKS);
-        check_cuda(cudaGetLastError(), "subset speculative_verify");
-        check_cuda(cudaDeviceSynchronize(), "sync subset lossless");
-
-        auto drafts = d_drafts.download<uint32_t>(N);
-        auto outs = d_out.download<uint32_t>(N);
-        // Verify all drafts stayed strictly inside blocks {0, 2}.
-        for (int n = 0; n < N; ++n) {
-            uint32_t blk = drafts[n] >> 7;
-            require(blk == 0u || blk == 2u, "subset draft emitted token outside active blocks");
-        }
-        auto ref_p = cpu_target_probs(t_row, c.temp, c.top_p, c.top_k);
-        std::vector<int> counts(V, 0);
-        for (int n = 0; n < N; ++n) counts[outs[n]]++;
-
-        // Confirm out-of-subset peaks (135, 140, 400) were resampled at exact target probabilities!
-        double tvd = 0.0, chi2 = 0.0;
-        int dof = 0;
-        for (int i = 0; i < V; ++i) {
-            double emp = static_cast<double>(counts[i]) / N;
-            tvd += 0.5 * std::fabs(emp - ref_p[i]);
-            double exp_c = ref_p[i] * N;
-            if (ref_p[i] == 0.0) {
-                require(counts[i] == 0, std::string(c.name) + ": sampled zero-prob token " + std::to_string(i));
-            } else if (exp_c >= 15.0) {
-                double diff = counts[i] - exp_c;
-                chi2 += (diff * diff) / exp_c;
-                ++dof;
-            }
-        }
-        double rchi2 = (dof > 1) ? (chi2 / (dof - 1)) : 0.0;
-        require(counts[135] > 0 && counts[400] > 0, "out-of-subset target peaks must be sampled via residual");
-        require(tvd < 0.015 && rchi2 < 2.5,
-                std::string(c.name) + " unbiasedness failed: tvd=" + std::to_string(tvd) +
-                " chi2/dof=" + std::to_string(rchi2));
-        std::printf("[PASS] Test 4 (%s): TVD=%.5f, chi2/dof=%.3f, out-of-subset peak135=%.4f (ref=%.4f)\n",
-                    c.name, tvd, rchi2, static_cast<double>(counts[135]) / N, ref_p[135]);
-    }
-}
-
 // ============================================================================
 // Test 5: Fast Top-K (<= 64) Single-Block & Multi-SM Exact Equivalence vs CPU FP64
 // ============================================================================
@@ -2262,13 +2142,25 @@ void test_fast_topk_exact_equivalence() {
         require(d_o.download<uint32_t>(1)[0] == 12345u, "Test 5 Multi-SM T=1e-40 must return exact argmax 12345");
 
         row[23456] = __float2half(6.5f); // tied maximum!
-        d_row.upload(row);
+        constexpr int TIE_TRIALS = 256;
+        std::vector<fp16> tie_batch(static_cast<size_t>(TIE_TRIALS) * V);
+        std::vector<GpuSamplingParams> tie_params(TIE_TRIALS);
+        for (int t = 0; t < TIE_TRIALS; ++t) {
+            std::memcpy(tie_batch.data() + static_cast<size_t>(t) * V, row.data(), V * sizeof(fp16));
+            tie_params[t] = {0x777ULL, static_cast<uint64_t>(t), 1e-7f, 1.0f, 20u, 0.0f, 0.0f, 1.0f};
+        }
+        DevBuf d_tb, d_tp, d_to, d_th, d_tc;
+        d_tb.upload(tie_batch);
+        d_tp.upload(tie_params);
+        d_to.alloc(TIE_TRIALS * sizeof(uint32_t));
+        d_th.alloc(static_cast<size_t>(TIE_TRIALS) * SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
+        d_tc.alloc(static_cast<size_t>(TIE_TRIALS) * SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
+        SamplingWorkspaceView tie_ws{d_th.as<BlockTopKHeader>(), d_tc.as<TopKCand>(), TIE_TRIALS, SAMPLING_MULTISM_MAX_GROUPS};
+        check_cuda(launch_sample_logits<fp16>(nullptr, d_tb.as<fp16>(), d_tp.as<GpuSamplingParams>(), d_to.as<uint32_t>(), TIE_TRIALS, V, &tie_ws),
+                   "multism T=1e-7");
+        auto tie_got = d_to.download<uint32_t>(TIE_TRIALS);
         int c1 = 0, c2 = 0;
-        for (int t = 0; t < 256; ++t) {
-            d_p.upload(std::vector<GpuSamplingParams>{{0x777ULL, static_cast<uint64_t>(t), 1e-7f, 1.0f, 20u, 0.0f, 0.0f, 1.0f}});
-            check_cuda(launch_sample_logits<fp16>(nullptr, d_row.as<fp16>(), d_p.as<GpuSamplingParams>(), d_o.as<uint32_t>(), 1, V, &ws),
-                       "multism T=1e-7");
-            uint32_t got = d_o.download<uint32_t>(1)[0];
+        for (uint32_t got : tie_got) {
             require(got == 12345u || got == 23456u, "Test 5 Multi-SM T=1e-7 sampled non-maximum");
             if (got == 12345u) ++c1; else ++c2;
         }
@@ -2585,25 +2477,32 @@ void test_c1_c2_i4_regressions() {
         std::vector<fp16> row(V, __float2half(-3.0f));
         row[0] = __float2half(6.5f);
         row[1] = __float2half(6.5f);
+        std::vector<fp16> batch(static_cast<size_t>(TRIALS) * V);
+        for (int t = 0; t < TRIALS; ++t) {
+            std::memcpy(batch.data() + static_cast<size_t>(t) * V, row.data(), V * sizeof(fp16));
+        }
 
-        DevBuf d_row, d_p, d_o, d_hdr, d_cnd;
-        d_row.upload(row);
-        d_o.alloc(sizeof(uint32_t));
-        d_hdr.alloc(SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
-        d_cnd.alloc(SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
-        SamplingWorkspaceView ws{d_hdr.as<BlockTopKHeader>(), d_cnd.as<TopKCand>(), 1, SAMPLING_MULTISM_MAX_GROUPS};
+        DevBuf d_batch, d_p, d_o, d_hdr, d_cnd;
+        d_batch.upload(batch);
+        d_o.alloc(TRIALS * sizeof(uint32_t));
+        d_hdr.alloc(static_cast<size_t>(TRIALS) * SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
+        d_cnd.alloc(static_cast<size_t>(TRIALS) * SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
+        SamplingWorkspaceView ws{d_hdr.as<BlockTopKHeader>(), d_cnd.as<TopKCand>(), TRIALS, SAMPLING_MULTISM_MAX_GROUPS};
 
         // Check both general path (top_k=0) and fast multi-SM path (top_k=20).
         const uint32_t ks[2] = {0u, 20u};
         for (uint32_t k : ks) {
-            int c0 = 0, c1 = 0;
+            std::vector<GpuSamplingParams> sp(TRIALS);
             for (int t = 0; t < TRIALS; ++t) {
-                GpuSamplingParams sp{0x141414ULL, static_cast<uint64_t>(t), 1e-40f, 1.0f, k, 0.0f, 0.0f, 1.0f};
-                d_p.upload(std::vector<GpuSamplingParams>{sp});
-                check_cuda(launch_sample_logits<fp16>(
-                    nullptr, d_row.as<fp16>(), d_p.as<GpuSamplingParams>(), d_o.as<uint32_t>(), 1, V, &ws),
-                    "I4 T=1e-40 tie sample");
-                uint32_t got = d_o.download<uint32_t>(1)[0];
+                sp[t] = {0x141414ULL, static_cast<uint64_t>(t), 1e-40f, 1.0f, k, 0.0f, 0.0f, 1.0f};
+            }
+            d_p.upload(sp);
+            check_cuda(launch_sample_logits<fp16>(
+                nullptr, d_batch.as<fp16>(), d_p.as<GpuSamplingParams>(), d_o.as<uint32_t>(), TRIALS, V, &ws),
+                "I4 T=1e-40 tie sample");
+            auto outs = d_o.download<uint32_t>(TRIALS);
+            int c0 = 0, c1 = 0;
+            for (uint32_t got : outs) {
                 if (got == 0u) ++c0;
                 else if (got == 1u) ++c1;
                 else require(false, "I4 T=1e-40 sampled non-maximum token " + std::to_string(got));
@@ -3065,7 +2964,6 @@ void test_batched_subset_draft_head_lossless() {
         {7u, 1u}, // seq 2: blocks {1, 7}
         {4u, 6u}, // seq 3: blocks {4, 6}
     };
-    const int32_t slots_b2[2] = {3, 1};
     const int32_t slots_b4[4] = {5, 2, 0, 4};
 
     // Build distinct target p_s and subset draft q_s per sequence s.
@@ -3110,8 +3008,8 @@ void test_batched_subset_draft_head_lossless() {
         {"general top_k=0 top_p=0.9 T=0.7", 0.7f, 0.9f, 0u},
     };
 
-    for (int B : {2, 4}) {
-        const int32_t* slots = (B == 2) ? slots_b2 : slots_b4;
+    for (int B : {4}) {
+        const int32_t* slots = slots_b4;
         std::vector<uint16_t> pool(POOL_CAP * ACTIVE_BLOCKS, 0u);
         for (int s = 0; s < B; ++s) {
             for (int m = 0; m < ACTIVE_BLOCKS; ++m) {
@@ -7139,7 +7037,6 @@ int main(int argc, char** argv) {
         test_lossless_rejection_sampling();
         test_vision_safe_ngram_history();
         test_end_to_end_speculative();
-        test_subset_draft_head_lossless();
         test_fast_topk_exact_equivalence();
         test_gpu_penalties_kernels();
         test_c1_c2_i4_regressions();

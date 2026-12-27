@@ -4,15 +4,6 @@ priv fn text_units(ids: [u32]) -> Vec<CacheUnit> {
     encode_cache_units(ids, [], 0xFFFFFFFFu32)
 }
 
-test "host_cache_pages_for_tokens computes overflow-safe ceiling page counts" {
-    assert host_cache_pages_for_tokens(0u64, 16u32) == 0u32
-    assert host_cache_pages_for_tokens(1u64, 16u32) == 1u32
-    assert host_cache_pages_for_tokens(4194304u64, 16u32) == 262144u32
-    // Overflow-safe ceiling division at u64::MAX boundary.
-    assert host_cache_pages_for_tokens(0xFFFFFFFFFFFFFFFFu64, 16u32) == 0xFFFFFFFFu32
-    assert host_cache_pages_for_tokens(0xFFFFFFFFFFFFFFFFu64, 1u32) == 0xFFFFFFFFu32
-}
-
 test "multimodal Token-is-Token prevents same-grid image_pad collisions and plans prefix skip" {
     let img_a_bytes: Vec<u8> = [0xFFu8, 0xD8u8, 0x01u8, 0x02u8, 0x03u8]
     let img_b_bytes: Vec<u8> = [0xFFu8, 0xD8u8, 0x09u8, 0x08u8, 0x07u8]
@@ -96,73 +87,6 @@ test "multimodal Token-is-Token prevents same-grid image_pad collisions and plan
     })
     assert skipped == 1u32 && reused == 1u32
     cache.release_lease(move lease_t2)
-}
-
-test "exact-end partial leaf supports zero-copy claim, CoW branching, and ancestor checkpoint recovery" {
-    let cache = RadixStateCache.new(RadixCacheConfig {
-        total_gpu_blocks: 16u32,
-        total_host_slots: 0u32,
-        block_size: 4u32,
-    })
-    let fx = EvictedResources {}
-
-    // Turn 1 ends at non-block-aligned length 6 (4 full + 2 partial).
-    let t1 = text_units([10u32, 11u32, 12u32, 13u32, 14u32, 15u32])
-    let l1 = cache.match_prefix(t1.view_of(), true)
-    let .Some(b1) = cache.alloc_gpu_blocks(2u64, mut fx) else {
-        cache.release_lease(move l1)
-        assert false
-        return
-    }
-    let (n_t1, _) = cache.commit_exact_end(move l1, t1.view_of(), b1.view_of(), .Some(10u64))
-    assert n_t1 != 0u64
-    // Attach an ancestor checkpoint at block 0 (len=4) so zero-copy in-place extension is permitted.
-    assert cache.attach_checkpoint_at_len(n_t1, 4u64, 5u64, true).is_none()
-
-    // Turn 2 continues from exact-end 6 -> 10 with exclusive claim (zero-copy in-place leaf extension).
-    let t2 = text_units([10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32, 17u32, 18u32, 19u32])
-    let l2 = cache.match_prefix(t2.view_of(), true)
-    assert l2.matched_tokens == 6u64
-    assert l2.checkpoint_id == .Some(10u64)
-    assert !l2.cow_tail
-    // Only 1 new GPU block is needed for tokens [8..10]; tokens [6..8] extend block 1 in place.
-    let .Some(b2) = cache.alloc_gpu_blocks(1u64, mut fx) else {
-        cache.release_lease(move l2)
-        assert false
-        return
-    }
-    let (_, commit_fx) = cache.commit_exact_end(move l2, t2.view_of(), b2.view_of(), .Some(20u64))
-    // Old partial-leaf checkpoint 10 was superseded/invalidated on in-place extension.
-    assert commit_fx.dropped_checkpoints.len() == 1u64 && commit_fx.dropped_checkpoints[0] == 10u64
-
-    // Now fork from length 10 (partial leaf [8..10]):
-    // Holder claims exclusive `tail_writer` on partial leaf [8..10] (`owns_tail_writer == true`),
-    // so concurrent `forker` MUST skip the locked partial leaf and fall back to the immutable
-    // full parent block (len=8) without ever racing on the in-place tail block (#2)!
-    let t3a = text_units([10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32, 17u32, 18u32, 19u32, 20u32, 21u32])
-    let t3b = text_units([10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32, 17u32, 18u32, 19u32, 99u32, 98u32])
-    let holder = cache.match_prefix(t3a.view_of(), true)
-    assert holder.matched_tokens == 10u64 && !holder.cow_tail && holder.owns_tail_writer
-    let forker = cache.match_prefix(t3b.view_of(), false)
-    assert forker.matched_tokens == 8u64 && !forker.owns_tail_writer
-
-    // Commit holder (extends [8..10] -> [8..12] in place) and forker (attaches [8..12] branch B).
-    let (_, _) = cache.commit_exact_end(move holder, t3a.view_of(), [], .Some(31u64))
-    let .Some(b_cow) = cache.alloc_gpu_blocks(1u64, mut fx) else {
-        cache.release_lease(move forker)
-        assert false
-        return
-    }
-    let (_, _) = cache.commit_exact_end(move forker, t3b.view_of(), b_cow.view_of(), .Some(30u64))
-
-    // Both branches (31 and 30) are cleanly indexed and intact!
-    let check_a = cache.match_prefix(t3a.view_of(), true)
-    assert check_a.matched_tokens == 12u64 && check_a.checkpoint_id == .Some(31u64)
-    cache.release_lease(move check_a)
-
-    let check_b = cache.match_prefix(t3b.view_of(), true)
-    assert check_b.matched_tokens == 12u64 && check_b.checkpoint_id == .Some(30u64)
-    cache.release_lease(move check_b)
 }
 
 test "Leaf-First eviction never cuts parents and SLRU protects repeated system prefixes" {

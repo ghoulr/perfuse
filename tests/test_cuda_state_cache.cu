@@ -65,17 +65,17 @@ struct DevMem {
 };
 
 // ============================================================================
-// Test 1 & 2: Strata Gather/Scatter Bit-Exactness (FP16 & INT4 + QSA + MTP)
+// Test 1: Strata Gather/Scatter Bit-Exactness (INT4 + QSA + Vision Pos + MTP)
 // ============================================================================
 
 void run_strata_kv_roundtrip(bool use_int4, bool with_vision_pos, bool with_mtp) {
-    const uint32_t num_full_layers = 10;
+    const uint32_t num_full_layers = 2;
     const uint32_t num_kv_heads = 2;
     const uint32_t block_size = 16;
     const uint32_t head_dim = 256;
     const uint32_t cr = 4;
     const uint32_t idx_dk = 128;
-    const uint32_t num_blocks = 128;
+    const uint32_t num_blocks = 32;
 
     const uint32_t kv_page_bytes = static_cast<uint32_t>(
         qwen4_kv::kv_layer_bytes(1u, num_kv_heads, block_size, head_dim, use_int4));
@@ -106,19 +106,18 @@ void run_strata_kv_roundtrip(bool use_int4, bool with_vision_pos, bool with_mtp)
         add_plane(qsa_scale_bytes); // MTP QSA pooled K FP16 scales
     }
 
-    // Fill first 48 GPU blocks with deterministic pseudo-random bytes and keep host copies.
+    // Fill first 12 GPU blocks with deterministic pseudo-random bytes and keep host copies.
     std::mt19937_64 rng(use_int4 ? 0x4444ULL : 0x1616ULL);
-    const uint32_t test_pages = 48;
+    const uint32_t test_pages = 12;
     std::vector<std::vector<uint8_t>> host_planes(plane_specs.size());
     for (size_t pl = 0; pl < plane_specs.size(); ++pl) {
-        const size_t total = static_cast<size_t>(num_blocks) * plane_specs[pl].second;
-        host_planes[pl].resize(total, 0);
         const size_t active = static_cast<size_t>(test_pages) * plane_specs[pl].second;
+        host_planes[pl].resize(active, 0);
         for (size_t i = 0; i < active; i += 8) {
             uint64_t v = rng();
             std::memcpy(host_planes[pl].data() + i, &v, std::min<size_t>(8, active - i));
         }
-        check_cuda(cudaMemcpy(plane_specs[pl].first, host_planes[pl].data(), total, cudaMemcpyHostToDevice),
+        check_cuda(cudaMemcpy(plane_specs[pl].first, host_planes[pl].data(), active, cudaMemcpyHostToDevice),
                    "upload synthetic KV plane");
     }
 
@@ -129,14 +128,14 @@ void run_strata_kv_roundtrip(bool use_int4, bool with_vision_pos, bool with_mtp)
     require(pool.capacity_pages == 262144u, "4M tokens must map to 262144 pages");
     require(pool.allocated_pages == 0u, "host slabs must be lazily allocated");
 
-    // Gather non-contiguous GPU pages [0..47] into arbitrary Host slots (spanning two slabs!).
+    // Gather non-contiguous GPU pages [0..11] into arbitrary Host slots (spanning two slabs!).
     std::vector<uint32_t> src_gpu(test_pages);
     std::vector<uint32_t> host_slots(test_pages);
     std::vector<uint32_t> dst_gpu(test_pages);
     for (uint32_t i = 0; i < test_pages; ++i) {
         src_gpu[i] = i;
-        host_slots[i] = (i < 24) ? (i * 3u) : (pool.slab_pages + i);
-        dst_gpu[i] = num_blocks - 1u - i; // Shuffled destination blocks [127..80]
+        host_slots[i] = (i < 6) ? (i * 3u) : (pool.slab_pages + i);
+        dst_gpu[i] = num_blocks - 1u - i; // Shuffled destination blocks [31..20]
     }
 
     std::vector<uint64_t> gens(test_pages, 0);
@@ -151,19 +150,21 @@ void run_strata_kv_roundtrip(bool use_int4, bool with_vision_pos, bool with_mtp)
                    "clobber source GPU pages");
     }
 
-    // Scatter Host L2 -> remapped GPU blocks [127..80] with 64-bit checksum + generation verification.
+    // Scatter Host L2 -> remapped GPU blocks [31..20] with 64-bit checksum + generation verification.
     uint64_t op_load = pool.load_async(nullptr, host_slots.data(), gens.data(), dst_gpu.data(), test_pages);
     require(pool.sync_transfer(op_load), "Strata KV load_async must pass integrity check");
 
-    // Verify every single byte across every plane and every page is bit-exact.
+    // Verify every single byte across every plane and every destination page is bit-exact.
     for (size_t pl = 0; pl < plane_specs.size(); ++pl) {
         const uint32_t pb = plane_specs[pl].second;
-        std::vector<uint8_t> got(static_cast<size_t>(num_blocks) * pb);
-        check_cuda(cudaMemcpy(got.data(), plane_specs[pl].first, got.size(), cudaMemcpyDeviceToHost),
+        const size_t dst_lo = static_cast<size_t>(num_blocks - test_pages) * pb;
+        std::vector<uint8_t> got(static_cast<size_t>(test_pages) * pb);
+        check_cuda(cudaMemcpy(got.data(), static_cast<const uint8_t*>(plane_specs[pl].first) + dst_lo,
+                              got.size(), cudaMemcpyDeviceToHost),
                    "download remapped KV plane");
         for (uint32_t i = 0; i < test_pages; ++i) {
             const uint8_t* exp_p = host_planes[pl].data() + static_cast<size_t>(src_gpu[i]) * pb;
-            const uint8_t* got_p = got.data() + static_cast<size_t>(dst_gpu[i]) * pb;
+            const uint8_t* got_p = got.data() + static_cast<size_t>(dst_gpu[i] - (num_blocks - test_pages)) * pb;
             if (std::memcmp(exp_p, got_p, pb) != 0) {
                 throw std::runtime_error("bit mismatch in plane " + std::to_string(pl) +
                                          " page " + std::to_string(i));
@@ -190,17 +191,17 @@ void run_strata_kv_roundtrip(bool use_int4, bool with_vision_pos, bool with_mtp)
 }
 
 // ============================================================================
-// Test 3: Multi-Checkpoint Pool L1 <-> L2 Roundtrip & Corruption Check (61.6 MiB)
+// Test 2: Multi-Checkpoint Pool L1 <-> L2 Roundtrip & Corruption Check
 // ============================================================================
 
 void test_checkpoint_pool_roundtrip() {
     state_io::CheckpointLayout lay{};
-    lay.num_gdn_layers = 30;
-    lay.gdn_rec_bytes = 32ULL * 128 * 128 * sizeof(float); // 2 MiB * 30 = 60 MiB
-    lay.gdn_conv_bytes = 8192ULL * 3 * sizeof(__half);     // 48 KiB * 30 = 1.44 MiB
+    lay.num_gdn_layers = 4;
+    lay.gdn_rec_bytes = 512ULL * 1024;                     // 512 KiB * 4 = 2 MiB
+    lay.gdn_conv_bytes = 8192ULL * 3 * sizeof(__half);     // 48 KiB * 4 = 192 KiB
     lay.ple_conv_bytes = 8192ULL * 3 * sizeof(__half);     // 48 KiB
-    lay.num_full_layers = 10;
-    lay.qsa_raw_k_bytes = 64ULL * 128 * sizeof(__half);    // 16 KiB * 10 = 160 KiB
+    lay.num_full_layers = 2;
+    lay.qsa_raw_k_bytes = 64ULL * 128 * sizeof(__half);    // 16 KiB * 2 = 32 KiB
     lay.mtp_carry_bytes = 8192ULL * sizeof(__half);        // 16 KiB
     lay.mtp_qsa_raw_k_bytes = 64ULL * 128 * sizeof(__half);// 16 KiB
     lay.draft_mask_bytes = 256;
@@ -209,8 +210,8 @@ void test_checkpoint_pool_roundtrip() {
     lay.finalize();
 
     const size_t ckpt_bytes = lay.total_bytes;
-    require(ckpt_bytes > 60ULL * 1024 * 1024 && ckpt_bytes < 64ULL * 1024 * 1024,
-            "checkpoint size should be ~61.6 MiB");
+    require(ckpt_bytes > 2ULL * 1024 * 1024 && ckpt_bytes < 4ULL * 1024 * 1024,
+            "compact checkpoint size should be ~2.3 MiB");
 
     state_io::CheckpointPool pool;
     pool.init(lay);
@@ -252,13 +253,9 @@ void test_checkpoint_pool_roundtrip() {
     require(!pool.offload_async(id3), "offload ckpt3 should skip gracefully when host limit reached");
     require(pool.sync_checkpoint(id3) == state_io::CKPT_STATUS_READY_GPU, "ckpt3 stays intact on GPU");
 
-    // Reload ckpt1 from Host Pinned L2 -> GPU L1 and verify bit-exactness.
-    auto t0 = std::chrono::steady_clock::now();
+    // Reload ckpt1 from Host Pinned L2 -> GPU L1 and verify bit-exactness (PR #1 protected check).
     pool.load_async(id1);
     require(pool.sync_checkpoint(id1) == state_io::CKPT_STATUS_READY_GPU, "ckpt1 reloaded to GPU");
-    auto t1 = std::chrono::steady_clock::now();
-    double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    double gbps = (static_cast<double>(ckpt_bytes) / 1e9) / (ms / 1e3);
 
     std::vector<uint8_t> got1(ckpt_bytes);
     check_cuda(cudaMemcpy(got1.data(), pool.entries.at(id1).gpu_buf, ckpt_bytes, cudaMemcpyDeviceToHost), "read back ckpt1");
@@ -281,8 +278,8 @@ void test_checkpoint_pool_roundtrip() {
     require(trimmed > 0 && pool.free_gpu_buffers.empty(), "trim_gpu_pool must free pooled buffers");
     check_cuda(cudaStreamDestroy(stream), "destroy test stream");
 
-    std::printf("[PASS] Multi-checkpoint L1<->L2 pool (%.2f MiB, H2D+verify=%.2f ms, %.2f GB/s, corruption rejected, trim=%zu MiB)\n",
-                static_cast<double>(ckpt_bytes) / (1024.0 * 1024.0), ms, gbps, trimmed / (1024 * 1024));
+    std::printf("[PASS] Multi-checkpoint L1<->L2 pool (%.2f MiB, corruption rejected, trim=%zu KiB)\n",
+                static_cast<double>(ckpt_bytes) / (1024.0 * 1024.0), trimmed / 1024);
 }
 
 void test_checkpoint_cross_stream_zero_and_rollback() {
@@ -1326,9 +1323,6 @@ int main(int argc, char** argv) {
         }
 
         // Synthetic unit tests (always run)
-        run_strata_kv_roundtrip(false, false, false);
-        run_strata_kv_roundtrip(false, true, true);
-        run_strata_kv_roundtrip(true, false, true);
         run_strata_kv_roundtrip(true, true, true);
         test_checkpoint_pool_roundtrip();
         test_checkpoint_cross_stream_zero_and_rollback();

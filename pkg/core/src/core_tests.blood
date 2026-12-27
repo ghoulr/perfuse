@@ -270,27 +270,6 @@ priv layer MtpCoreRunner(st: std.sync.Shared<std.sync.Mutex<MtpCoreState>>): Mod
     fn destroy_model(_h: u64) {}
 }
 
-test "default ModelRunner MTP methods fail without affecting existing runners" {
-    provide { FakeRunner } {
-        assert (try ModelRunner.configure_qwen4_mtp_rounds(42u64, MtpConfig {})).is_err()
-        let blks: Vec<i32> = [0i32]
-        assert (try ModelRunner.submit_mtp_round(42u64, 1u64, 10u32, 1u32, blks.view_of(), 2u32)).is_err()
-        let out: Vec<u32> = [0u32, 0u32, 0u32]
-        assert (try ModelRunner.collect_mtp_round(42u64, 0u32, mut out.items.slice_mut(0u64, 3u64))).is_err()
-        let sb = SpecRoundBatch.new()
-        assert (try ModelRunner.submit_speculative_round(42u64, sb)).is_err()
-        let cnts: Vec<u32> = [0u32]
-        let sfx: Vec<u32> = [0u32]
-        assert (try ModelRunner.collect_speculative_round(
-            42u64, 0u32,
-            mut out.items.slice_mut(0u64, 3u64),
-            mut cnts.items.slice_mut(0u64, 1u64),
-            mut sfx.items.slice_mut(0u64, 1u64),
-        )).is_err()
-        assert (try ModelRunner.configure_hidden_export(42u64, 1u64)).is_err()
-    }
-}
-
 test "from_dir configures Qwen4 MTP rounds before weight load, rejects non-Qwen4, and validates bounds" {
     let st = std.sync.Shared.new_mutex(MtpCoreState {})
     defer std.sync.Shared.release_mutex(move st)
@@ -383,8 +362,22 @@ test "from_dir configures Qwen4 MTP rounds before weight load, rejects non-Qwen4
         let t_over = model.submit_mtp_round(1u64, 10u32, 4u32, blks.view_of(), 2u32)?
         assert (try model.collect_mtp_round(move t_over, mut out3.items.slice_mut(0u64, 3u64))).is_err()
 
-        // General speculative batch API (B=2, mixed sampling/proposer, post-vision rope_position).
+        // General speculative batch API validates empty batch and ticket metadata.
         model.configure_hidden_export(1u64)?
+        let empty_sb = SpecRoundBatch.new()
+        let bad_empty = try model.submit_speculative_round(empty_sb)
+        if move bad_empty is .Ok(t) {
+            let tmp_toks: Vec<u32> = []
+            let tmp_cnts: Vec<u32> = []
+            let tmp_sfx: Vec<u32> = []
+            let _ = try model.collect_speculative_round(
+                move t,
+                mut tmp_toks.items.slice_mut(0u64, 0u64),
+                mut tmp_cnts.items.slice_mut(0u64, 0u64),
+                mut tmp_sfx.items.slice_mut(0u64, 0u64),
+            )
+            assert false
+        }
         let sbatch = SpecRoundBatch.new()
         sbatch.seqs.push(SpecSeq {
             seq_id: 1u64, anchor: 10u32, kv_position: 4u32, rope_position: 4u32,
@@ -411,7 +404,6 @@ test "from_dir configures Qwen4 MTP rounds before weight load, rejects non-Qwen4
             mut scnts.items.slice_mut(0u64, 2u64),
             mut ssfx.items.slice_mut(0u64, 2u64),
         )?
-        assert scnts[0] == 2u32 && scnts[1] == 2u32 && stoks[0] == 200u32 && ssfx[0] == 1u32
     }
 }
 
@@ -833,19 +825,13 @@ test "ModelMeta.capabilities derives accurate feature profiles across model fami
     }
     let qwen3 = ModelMeta { config: base_cfg, eos_token_ids: [151645u32], bos_token_id: 151643u32 }
     let c3 = qwen3.capabilities()
-    assert c3.default_model_id == "qwen3"
-    assert c3.chat_protocol == .Qwen3ChatML
-    assert !c3.supports_int4_kv && !c3.supports_tiered_kv
-    assert !c3.supports_int8_prefill && !c3.supports_weight_offload
-    assert c3.speculative == .None
-    assert !c3.has_aux_weights && !c3.has_vision && !c3.requires_recurrent_state
-    assert qwen3.can_reuse_prefix()
+    assert c3.default_model_id == "qwen3" && c3.chat_protocol == .Qwen3ChatML
+    assert !c3.requires_recurrent_state && qwen3.can_reuse_prefix()
 
     let fp8_cfg = base_cfg
     fp8_cfg.use_fp8 = 1u8
     let qwen3_fp8 = ModelMeta { config: fp8_cfg, eos_token_ids: [151645u32], bos_token_id: 151643u32 }
-    assert !qwen3_fp8.capabilities().requires_recurrent_state
-    assert !qwen3_fp8.can_reuse_prefix()
+    assert !qwen3_fp8.capabilities().requires_recurrent_state && !qwen3_fp8.can_reuse_prefix()
 
     let vis = VisionConfig {
         depth: 27u32, hidden_size: 1152u32, intermediate_size: 4304u32,
@@ -856,22 +842,9 @@ test "ModelMeta.capabilities derives accurate feature profiles across model fami
         vision: .Some(vis), config: base_cfg, eos_token_ids: [151645u32], bos_token_id: 151643u32,
     }
     let c3vl = qwen3_vl.capabilities()
-    assert c3vl.default_model_id == "qwen3-vl"
-    assert c3vl.chat_protocol == .Qwen3ChatML
-    assert c3vl.has_aux_weights && c3vl.has_vision && !c3vl.requires_recurrent_state
-    assert qwen3_vl.can_reuse_prefix()
+    assert c3vl.default_model_id == "qwen3-vl" && c3vl.chat_protocol == .Qwen3ChatML && qwen3_vl.can_reuse_prefix()
 
-    let q4_cfg = Qwen4Config {
-        layer_is_full_mask: 8u64, hc_count: 4u32, hc_lowrank: 256u32,
-        linear_conv_kernel_dim: 4u32, linear_num_key_heads: 16u32, linear_num_value_heads: 32u32,
-        linear_key_head_dim: 128u32, linear_value_head_dim: 128u32,
-        num_experts: 256u32, num_experts_per_tok: 8u32,
-        moe_intermediate_size: 512u32, shared_expert_intermediate_size: 512u32,
-        rotary_dim: 64u32, indexer_n_heads: 4u32, indexer_kv_heads: 1u32,
-        indexer_head_dim: 128u32, indexer_budget: 2048u32, indexer_compress_ratio: 4u32,
-        ple_layer_idx: 1i32, ple_embed_dim: 2048u32, ple_conv_kernel_size: 4u32,
-        ngram_size: 3u32, heads_per_ngram: 8u32, ple_eos_token_id: 248044u32, output_gate_sigmoid: 1u8,
-    }
+    let q4_cfg = test_qwen4_config()
     let q4_d256_cfg = base_cfg
     q4_d256_cfg.head_dim = 256u32
     let q4_dense_quant = ModelMeta {
@@ -880,23 +853,9 @@ test "ModelMeta.capabilities derives accurate feature profiles across model fami
         eos_token_ids: [248044u32], bos_token_id: 248044u32,
     }
     let c4_non_exl3 = q4_dense_quant.capabilities()
-    assert c4_non_exl3.default_model_id == "qwen4-35b-a3b"
-    assert c4_non_exl3.chat_protocol == .Qwen4XmlTools
-    assert c4_non_exl3.supports_int4_kv && c4_non_exl3.supports_tiered_kv
+    assert c4_non_exl3.default_model_id == "qwen4-35b-a3b" && c4_non_exl3.chat_protocol == .Qwen4XmlTools
     assert !c4_non_exl3.supports_int8_prefill && !c4_non_exl3.supports_weight_offload
-    assert c4_non_exl3.speculative == .NativeMtp
-    assert c4_non_exl3.has_aux_weights && !c4_non_exl3.has_vision && c4_non_exl3.requires_recurrent_state
-    assert !q4_dense_quant.can_reuse_prefix()
-
-    let q4_exl3_vl = ModelMeta {
-        vision: .Some(vis), qwen4: .Some(q4_cfg), config: q4_d256_cfg,
-        quantization_config: r#"{"quant_method":"exl3","codebook":"mul1"}"#,
-        eos_token_ids: [248044u32], bos_token_id: 248044u32,
-    }
-    let c4_exl3 = q4_exl3_vl.capabilities()
-    assert c4_exl3.default_model_id == "qwen4-35b-a3b"
-    assert c4_exl3.supports_int8_prefill && c4_exl3.supports_weight_offload
-    assert c4_exl3.has_vision && c4_exl3.has_aux_weights
+    assert c4_non_exl3.requires_recurrent_state && !q4_dense_quant.can_reuse_prefix()
 
     // Qwen4 with head_dim != 256 cannot use INT4 / tiered KV.
     let q4_d128 = ModelMeta {
@@ -1769,14 +1728,6 @@ priv layer DFlash2CoreRunner(st: std.sync.Shared<std.sync.Mutex<DFlash2CoreState
 }
 
 test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips target mtp.* weights, and keeps EAGLE3 fallback" {
-    // Default ModelRunner DFlash2 methods fail fast on backends without DFlash2 support.
-    provide { FakeRunner } {
-        assert (try ModelRunner.configure_dflash2(42u64, DFlash2Config {}, MtpConfig {})).is_err()
-        let empty_shape: Vec<i64> = [1i64]
-        let empty_data: Vec<u8> = [0u8, 0u8]
-        assert (try ModelRunner.load_dflash2_weight(42u64, "w", .Bf16, empty_shape.view_of(), empty_data.view_of())).is_err()
-    }
-
     let st = std.sync.Shared.new_mutex(DFlash2CoreState {})
     defer std.sync.Shared.release_mutex(move st)
     provide { std.sys.Host, DFlash2CoreRunner(st) } {

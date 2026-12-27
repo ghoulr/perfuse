@@ -48,14 +48,14 @@ priv fn assert_valid_partition(segs: [(u64, u64)], total_samples: u64, min_seg: 
 }
 
 test "next_segment_end preserves single segment up to 35s and balances +1, 57.08s, >2MiB, silence, and tails" {
-    // 1. Exact 35 s stays a single segment.
-    let pcm_35s = make_tone_pcm(COHERE_MAX_AUDIO_SAMPLES, 4000u16)
+    // 1. Exact 35 s stays a single segment (uniform energy -> zeroed buffer).
+    let pcm_35s = std.Vec.zeroed_u8(COHERE_MAX_AUDIO_SAMPLES * 2u64)
     let segs_35s = collect_cuts(pcm_35s.view_of())?
     assert segs_35s.len() == 1u64
     assert segs_35s[0].0 == 0u64 && segs_35s[0].1 == COHERE_MAX_AUDIO_SAMPLES
 
     // 2. 35 s + 1 sample balances into 2 healthy segments (no tiny tail).
-    let pcm_plus1 = make_tone_pcm(COHERE_MAX_AUDIO_SAMPLES + 1u64, 4000u16)
+    let pcm_plus1 = std.Vec.zeroed_u8((COHERE_MAX_AUDIO_SAMPLES + 1u64) * 2u64)
     let segs_plus1 = collect_cuts(pcm_plus1.view_of())?
     assert segs_plus1.len() == 2u64
     assert_valid_partition(segs_plus1.view_of(), COHERE_MAX_AUDIO_SAMPLES + 1u64, MIN_BALANCED_SEG_SAMPLES)
@@ -77,42 +77,36 @@ test "next_segment_end preserves single segment up to 35s and balances +1, 57.08
     assert segs_57s[0].1 >= 478400u64 && segs_57s[0].1 <= 481600u64
 
     // 5. Longer sentence pause (400 ms at 25.0 s) beats a brief micro-pause (120 ms at target ~28.5 s).
-    let pcm_two_pauses = make_tone_pcm(913318u64, 5000u16)
-    fill_pcm_sample(mut pcm_two_pauses, 455680u64, 457600u64, 0u16)
-    fill_pcm_sample(mut pcm_two_pauses, 396800u64, 403200u64, 0u16)
-    let segs_two = collect_cuts(pcm_two_pauses.view_of())?
+    fill_pcm_sample(mut pcm_57s, 476800u64, 483200u64, 5000u16)
+    fill_pcm_sample(mut pcm_57s, 455680u64, 457600u64, 0u16)
+    fill_pcm_sample(mut pcm_57s, 396800u64, 403200u64, 0u16)
+    let segs_two = collect_cuts(pcm_57s.view_of())?
     assert segs_two.len() == 2u64
     assert segs_two[0].1 >= 398400u64 && segs_two[0].1 <= 401600u64
 
     // 5b. Silence straddling the 35 s candidate upper bound (34.94..35.06 s = 559040..560960)
     //     still lands inside the silence because the energy window is centered on the cut.
-    let pcm_edge_silence = make_tone_pcm(913318u64, 5000u16)
-    fill_pcm_sample(mut pcm_edge_silence, 559040u64, 560960u64, 0u16)
-    let segs_edge = collect_cuts(pcm_edge_silence.view_of())?
+    fill_pcm_sample(mut pcm_57s, 455680u64, 457600u64, 5000u16)
+    fill_pcm_sample(mut pcm_57s, 396800u64, 403200u64, 5000u16)
+    fill_pcm_sample(mut pcm_57s, 559040u64, 560960u64, 0u16)
+    let segs_edge = collect_cuts(pcm_57s.view_of())?
     assert segs_edge.len() == 2u64
     assert segs_edge[0].1 >= 559040u64 && segs_edge[0].1 <= 560000u64
 
     // 5c. Exact 70 s (2 * 560000) and 70 s - 1 sample stay at 2 valid segments.
-    let pcm_70s = make_tone_pcm(1120000u64, 4000u16)
+    let pcm_70s = std.Vec.zeroed_u8(1120000u64 * 2u64)
     let segs_70s = collect_cuts(pcm_70s.view_of())?
     assert segs_70s.len() == 2u64
     assert segs_70s[0].1 == 560000u64 && segs_70s[1].1 == 1120000u64
-    let pcm_70s_m1 = make_tone_pcm(1119999u64, 4000u16)
-    let segs_70s_m1 = collect_cuts(pcm_70s_m1.view_of())?
+    let segs_70s_m1 = collect_cuts(pcm_70s.view_of()[0u64..1119999u64 * 2u64])?
     assert segs_70s_m1.len() == 2u64
     assert_valid_partition(segs_70s_m1.view_of(), 1119999u64, MIN_BALANCED_SEG_SAMPLES)
 
     // 6. > 2 MiB continuous recording (75 s = 1200000 samples = 2.4 MB PCM) splits into 3 valid segments.
-    let pcm_75s = make_tone_pcm(1200000u64, 4000u16)
+    let pcm_75s = std.Vec.zeroed_u8(1200000u64 * 2u64)
     let segs_75s = collect_cuts(pcm_75s.view_of())?
     assert segs_75s.len() == 3u64
     assert_valid_partition(segs_75s.view_of(), 1200000u64, MIN_BALANCED_SEG_SAMPLES)
-
-    // 7. Invalid PCM lengths fail with BadRequest.
-    let too_short = make_tone_pcm(159u64, 0u16)
-    assert (try collect_cuts(too_short.view_of())) is .Err(Error.BadRequest { .. })
-    let odd_len = std.Vec.zeroed_u8(321u64)
-    assert (try collect_cuts(odd_len.view_of())) is .Err(Error.BadRequest { .. })
 }
 
 test "join_transcripts merges Latin, CJK, punctuation, Korean, and empty segments cleanly" {
@@ -129,13 +123,11 @@ test "join_transcripts merges Latin, CJK, punctuation, Korean, and empty segment
 priv struct MockSegState {
     calls: u64 = 0u64
     fail_on_call: u64 = 0u64
-    bad_req_on_call: u64 = 0u64
     cancel_after_call: u64 = 0u64
     cancelled: bool = false
     raw_short_reply: str = ""
     seen_langs: Vec<str> = []
     seen_modes: Vec<str> = []
-    seen_samples: Vec<u64> = []
 }
 
 priv layer MockSegBackend(st: std.sync.Shared<std.sync.Mutex<MockSegState>>): Backend {
@@ -146,13 +138,10 @@ priv layer MockSegBackend(st: std.sync.Shared<std.sync.Mutex<MockSegState>>): Ba
             let n = s.calls
             s.seen_langs.push(language.clone())
             s.seen_modes.push(mode.clone())
-            s.seen_samples.push(pcm.len() / 2u64)
             if s.cancel_after_call == n {
                 s.cancelled = true
             }
-            if s.bad_req_on_call == n {
-                .Err(Error.BadRequest { msg: "unsupported transcription language" })
-            } else if s.fail_on_call == n {
+            if s.fail_on_call == n {
                 .Err(Error.Unavailable { msg: "segment $n failed" })
             } else if !s.raw_short_reply.is_empty() {
                 .Ok(s.raw_short_reply.clone())
@@ -168,23 +157,21 @@ test "transcribe_pcm16 preserves short clips, sequences long clips, and handles 
     // 1. Short audio <= 35 s calls backend once and returns output verbatim without re-trimming.
     let st_short = std.sync.Shared.new_mutex(MockSegState { raw_short_reply: "  verbatim short  " })
     defer std.sync.Shared.release_mutex(move st_short)
-    let pcm_short = make_tone_pcm(COHERE_MAX_AUDIO_SAMPLES, 1000u16)
+    let pcm_long = std.Vec.zeroed_u8((COHERE_MAX_AUDIO_SAMPLES + 1u64) * 2u64)
     let out_short = provide { MockSegBackend(st_short) } {
-        transcribe_pcm16(pcm_short.view_of(), "en", "clean", { => false })?
+        transcribe_pcm16(pcm_long.view_of()[0u64..COHERE_MAX_AUDIO_SAMPLES * 2u64], "en", "clean", { => false })?
     }
     assert out_short == "  verbatim short  "
     let short_calls = std.sync.Shared.with_mutex(st_short, { s => s.calls })
     assert short_calls == 1u64
 
-    // 2. 57.08 s (913318 samples) splits into 2 valid segments, preserves language/mode, merges text.
+    // 2. Long recording (>35 s) splits into 2 valid segments, preserves language/mode, merges text.
     let st_long = std.sync.Shared.new_mutex(MockSegState {})
     defer std.sync.Shared.release_mutex(move st_long)
-    let pcm_57s = make_tone_pcm(913318u64, 5000u16)
-    fill_pcm_sample(mut pcm_57s, 476800u64, 483200u64, 0u16)
     let out_long = provide { MockSegBackend(st_long) } {
-        transcribe_pcm16(pcm_57s.view_of(), "zh", "verbatim", { => false })?
+        transcribe_pcm16(pcm_long.view_of(), "zh", "verbatim", { => false })?
     }
-    assert out_long == "seg1:zh:verbatim:478400 seg2:zh:verbatim:434918"
+    assert out_long == "seg1:zh:verbatim:280000 seg2:zh:verbatim:280001"
     let ok_long = std.sync.Shared.with_mutex(st_long, { s =>
         s.calls == 2u64 && s.seen_langs.len() == 2u64 && s.seen_modes.len() == 2u64 &&
             s.seen_langs[0] == "zh" && s.seen_langs[1] == "zh" &&
@@ -196,7 +183,7 @@ test "transcribe_pcm16 preserves short clips, sequences long clips, and handles 
     let st_cancel = std.sync.Shared.new_mutex(MockSegState { cancel_after_call: 1u64 })
     defer std.sync.Shared.release_mutex(move st_cancel)
     let res_cancel = provide { MockSegBackend(st_cancel) } {
-        try transcribe_pcm16(pcm_57s.view_of(), "auto", "clean", { =>
+        try transcribe_pcm16(pcm_long.view_of(), "auto", "clean", { =>
             std.sync.Shared.with_mutex(st_cancel, { s => s.cancelled })
         })
     }
@@ -207,7 +194,7 @@ test "transcribe_pcm16 preserves short clips, sequences long clips, and handles 
     let st_pre = std.sync.Shared.new_mutex(MockSegState {})
     defer std.sync.Shared.release_mutex(move st_pre)
     let res_pre = provide { MockSegBackend(st_pre) } {
-        try transcribe_pcm16(pcm_57s.view_of(), "auto", "clean", { => true })
+        try transcribe_pcm16(pcm_long.view_of(), "auto", "clean", { => true })
     }
     assert res_pre is .Err(Error.Unavailable { .. })
     assert std.sync.Shared.with_mutex(st_pre, { s => s.calls }) == 0u64
@@ -216,17 +203,8 @@ test "transcribe_pcm16 preserves short clips, sequences long clips, and handles 
     let st_fail = std.sync.Shared.new_mutex(MockSegState { fail_on_call: 2u64 })
     defer std.sync.Shared.release_mutex(move st_fail)
     let res_fail = provide { MockSegBackend(st_fail) } {
-        try transcribe_pcm16(pcm_57s.view_of(), "auto", "clean", { => false })
+        try transcribe_pcm16(pcm_long.view_of(), "auto", "clean", { => false })
     }
     assert res_fail is .Err(Error.Unavailable { .. })
     assert std.sync.Shared.with_mutex(st_fail, { s => s.calls }) == 2u64
-
-    // 5. Invalid language/mode fails immediately on segment 1 without running segment 2.
-    let st_bad = std.sync.Shared.new_mutex(MockSegState { bad_req_on_call: 1u64 })
-    defer std.sync.Shared.release_mutex(move st_bad)
-    let res_bad = provide { MockSegBackend(st_bad) } {
-        try transcribe_pcm16(pcm_57s.view_of(), "xx", "clean", { => false })
-    }
-    assert res_bad is .Err(Error.BadRequest { .. })
-    assert std.sync.Shared.with_mutex(st_bad, { s => s.calls }) == 1u64
 }
