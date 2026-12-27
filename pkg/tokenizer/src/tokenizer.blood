@@ -203,6 +203,22 @@ pub fn Tokenizer.vocab_size(t: Tokenizer) -> u64 {
     t.id_to_bytes.len()
 }
 
+/// Returns the raw byte sequence for `id`, or an empty slice if unassigned or out of range.
+pub fn Tokenizer.token_bytes(t: Tokenizer, id: u32) -> [u8] {
+    let idx = id.to_u64()
+    if idx < t.id_to_bytes.len() {
+        t.id_to_bytes[idx].view_of()
+    } else {
+        b""
+    }
+}
+
+/// Returns whether `id` is marked as a special token.
+pub fn Tokenizer.is_special_token(t: Tokenizer, id: u32) -> bool {
+    let idx = id.to_u64()
+    idx < t.is_special.len() && t.is_special[idx]
+}
+
 priv fn match_added_at(t: Tokenizer, bytes: [u8], pos: u64) -> Option<(u32, u64)> {
     let rem = bytes.len() - pos
     for tok in t.added_tokens {
