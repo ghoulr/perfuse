@@ -3363,6 +3363,14 @@ priv fn batch_wants_speculation(
     true
 }
 
+priv fn seq_spec_anchor_target(s: SeqState, cache: EngineCache) -> Option<u64> {
+    if !cache.prefix_enabled {
+        return Option<u64>.None
+    }
+    let eff_anchor = std.num.max(s.last_anchor_len, s.staged_anchor_len)
+    cache.policy.next_decode_anchor_len(s.num_computed.to_u64(), eff_anchor, cache.block_size.to_u64())
+}
+
 /// Plans per-sequence draft widths once `pending` is empty. Returns empty Vec if any sequence
 /// is ineligible or KV space is insufficient.
 priv fn plan_speculative_widths(
@@ -3373,34 +3381,17 @@ priv fn plan_speculative_widths(
     dflash2_block_drafts: u32 = 0u32,
 ) -> Vec<u32> {
     let b = running.len()
-    if b == 0u64 { return [] }
+    if b == 0u64 || cfg.mtp_draft_steps == 0u32 { return [] }
     let per_seq_budget = cfg.max_num_batched_tokens.to_u64() / b
     if per_seq_budget < 2u64 { return [] }
     let bs = cache.block_size.to_u64()
-    let widths: Vec<u32> = Vec.with_capacity(b)
     let allow_wide = b == 1u64
+    let uniform_width = b >= 2u64 && (b <= 8u64 || dflash2_block_drafts > 0u32)
 
-    // Compute upper bound on extra GPU blocks needed so the common case stays O(1) without scanning Radix Tree.
+    // Verify eligibility and compute lower/upper bounds on extra GPU blocks needed so the
+    // free-block query stays O(1) in the common case without scanning the Radix Tree.
+    let min_extra_needed = 0u64
     let max_extra_needed = 0u64
-    for i in 0u64..b {
-        let s = running[i]
-        let pos = s.num_computed.to_u64()
-        let held = s.effective_block_count()
-        let max_w = if allow_wide && s.suffix_ready {
-            core.SUFFIX_DRAFTS.to_u64()
-        } else if dflash2_block_drafts > 0u32 {
-            std.num.min(dflash2_block_drafts, MAX_MTP_DRAFTS).to_u64()
-        } else {
-            cfg.mtp_draft_steps.to_u64()
-        }
-        let w_cap = std.num.min(max_w, per_seq_budget - 1u64)
-        let need_blks = cache.blocks_for_tokens(pos + w_cap + 1u64)
-        if need_blks > held {
-            max_extra_needed += need_blks - held
-        }
-    }
-    let free_blocks_rem = cache.radix.available_gpu_blocks_at_least(max_extra_needed)
-
     for i in 0u64..b {
         let s = running[i]
         if is_cancelled(s.cancel) || s.pending_error.is_some() ||
@@ -3413,42 +3404,87 @@ priv fn plan_speculative_widths(
             return []
         }
         let held = s.effective_block_count()
-        let avail_kv_tokens = (held + free_blocks_rem) * bs
-        let anchor_target = if cache.prefix_enabled {
-            let eff_anchor = std.num.max(s.last_anchor_len, s.staged_anchor_len)
-            cache.policy.next_decode_anchor_len(pos, eff_anchor, bs)
-        } else {
-            Option<u64>.None
+        let min_blks = cache.blocks_for_tokens(pos + 2u64)
+        if min_blks > held {
+            min_extra_needed += min_blks - held
         }
+        let max_w = if allow_wide && s.suffix_ready {
+            core.SUFFIX_DRAFTS.to_u64()
+        } else if dflash2_block_drafts > 0u32 {
+            std.num.min(dflash2_block_drafts, MAX_MTP_DRAFTS).to_u64()
+        } else {
+            std.num.min(cfg.mtp_draft_steps, MAX_MTP_DRAFTS).to_u64()
+        }
+        let w_cap = std.num.min(max_w, per_seq_budget - 1u64)
+        let need_blks = cache.blocks_for_tokens(pos + w_cap + 1u64)
+        if need_blks > held {
+            max_extra_needed += need_blks - held
+        }
+    }
+    let free_blocks = cache.radix.available_gpu_blocks_at_least(max_extra_needed)
+    if free_blocks < min_extra_needed {
+        return []
+    }
+
+    let widths: Vec<u32> = Vec.with_capacity(b)
+    // For batches requiring a uniform width (CUDA Graph B in [2, 8] and all DFlash2 B >= 2),
+    // choose one batch-wide width against total available blocks so sequence order never lets
+    // an earlier sequence consume pages needed by a later sequence.
+    if uniform_width {
+        let w_upper = MAX_MTP_DRAFTS
+        for i in 0u64..b {
+            let s = running[i]
+            let avail_kv_tokens = (s.effective_block_count() + free_blocks) * bs
+            let anchor_target = seq_spec_anchor_target(s, cache)
+            let w = seq_spec_draft_width(
+                s, per_seq_budget, avail_kv_tokens, capacity, cfg, false, anchor_target, dflash2_block_drafts,
+            )
+            if w == 0u32 { return [] }
+            if w < w_upper { w_upper = w }
+        }
+        // `free_blocks >= min_extra_needed` already guarantees `cand == 1` is feasible.
+        let cand = w_upper
+        while cand > 1u32 {
+            let total_extra = 0u64
+            for i in 0u64..b {
+                let pos = running[i].num_computed.to_u64()
+                let held = running[i].effective_block_count()
+                let need_blks = cache.blocks_for_tokens(pos + cand.to_u64() + 1u64)
+                if need_blks > held {
+                    total_extra += need_blks - held
+                }
+            }
+            if total_extra <= free_blocks {
+                break
+            }
+            cand -= 1u32
+        }
+        for _i in 0u64..b { widths.push(cand) }
+        return widths
+    }
+
+    // Single-sequence (including 31-token wide suffix) or non-uniform B > 8 MTP: reserve each
+    // sequence's 1-draft minimum upfront and distribute surplus blocks across sequences.
+    let surplus_blocks = free_blocks - min_extra_needed
+    for i in 0u64..b {
+        let s = running[i]
+        let pos = s.num_computed.to_u64()
+        let held = s.effective_block_count()
+        let min_blks = cache.blocks_for_tokens(pos + 2u64)
+        let min_extra = if min_blks > held { min_blks - held } else { 0u64 }
+        let avail_kv_tokens = (held + min_extra + surplus_blocks) * bs
+        let anchor_target = seq_spec_anchor_target(s, cache)
         let w = seq_spec_draft_width(
             s, per_seq_budget, avail_kv_tokens, capacity, cfg, allow_wide, anchor_target, dflash2_block_drafts,
         )
-        if w == 0u32 {
-            return []
-        }
+        if w == 0u32 { return [] }
         let need_blks = cache.blocks_for_tokens(pos + w.to_u64() + 1u64)
         let extra = if need_blks > held { need_blks - held } else { 0u64 }
-        if extra > free_blocks_rem {
-            return []
+        if extra > min_extra + surplus_blocks { return [] }
+        if extra > min_extra {
+            surplus_blocks -= extra - min_extra
         }
-        free_blocks_rem -= extra
         widths.push(w)
-    }
-    // Align draft widths within the Batch CUDA Graph range (B in [2, 8]) — and for all B >= 2
-    // under DFlash2 — to the minimum safe width across the batch so uniform rounds hit cached
-    // CUDA Graphs while strictly honoring every sequence's budget, capacity, and KV block limit.
-    if (b >= 2u64 && b <= 8u64) || (dflash2_block_drafts > 0u32 && b >= 2u64) {
-        let min_w = widths[0u64]
-        for i in 1u64..b {
-            if widths[i] < min_w {
-                min_w = widths[i]
-            }
-        }
-        let aligned: Vec<u32> = Vec.with_capacity(b)
-        for _i in 0u64..b {
-            aligned.push(min_w)
-        }
-        return aligned
     }
     widths
 }
@@ -3597,83 +3633,67 @@ priv fn run_speculative_round(
         s.in_pending_ticket = false
 
         let cur = Option<SeqState>.Some(move s)
-        let stopped_early = false
         for k in 0u64..count {
             let .Some(seq) = std.mem.replace(mut cur, Option<SeqState>.None) else { break }
+            let stop_reason: Option<core.FinishReason> = .None
+            let stop_now = false
             if is_cancelled(seq.cancel) {
-                let (kept, _) = finish_spec_seq(
-                    move seq, out_tokens.view_of(), qs, k, pos, count, Option<TokenEvent>.None, mut cache, model,
-                )
-                let prev = std.mem.replace(mut cur, move kept)
-                if move prev is .Some(extra) { seq_drop(move extra, mut cache, model, false) }
-                stopped_early = true
-                break
+                stop_now = true
+            } else {
+                let tok = out_tokens[qs + k]
+                seq.generated_count += 1u32
+                if model.meta.is_eos(tok) {
+                    stop_now = true
+                    stop_reason = .Some(.Stop)
+                } else {
+                    let (tok_outcome, tok_sent) = enqueue_or_send(
+                        mut seq,
+                        TokenEvent.Token { id: tok, cached_tokens: seq.cached_tokens },
+                    )
+                    if tok_sent { sent = true }
+                    if tok_outcome is .Closed {
+                        stop_now = true
+                    } else if seq.generated_count >= seq.max_new_tokens || (pos + k + 1u64) >= capacity {
+                        stop_now = true
+                        stop_reason = .Some(.Length)
+                    } else {
+                        seq.all_tokens.push(tok)
+                    }
+                }
             }
-            let tok = out_tokens[qs + k]
-            seq.generated_count += 1u32
-            if model.meta.is_eos(tok) {
-                let ev = TokenEvent.Done {
-                    reason: .Stop,
-                    completion_tokens: seq.generated_count.to_u64(),
-                    cached_tokens: seq.cached_tokens,
+            if stop_now {
+                let ev: Option<TokenEvent> = match stop_reason {
+                    .Some(reason) => .Some(TokenEvent.Done {
+                        reason,
+                        completion_tokens: seq.generated_count.to_u64(),
+                        cached_tokens: seq.cached_tokens,
+                    })
+                    .None => .None
                 }
                 let (kept, delivered) = finish_spec_seq(
-                    move seq, out_tokens.view_of(), qs, k, pos, count, Option<TokenEvent>.Some(move ev), mut cache, model,
+                    move seq, out_tokens.view_of(), qs, k, pos, count, move ev, mut cache, model,
                 )
                 if delivered { sent = true }
-                let prev = std.mem.replace(mut cur, move kept)
-                if move prev is .Some(extra) { seq_drop(move extra, mut cache, model, false) }
-                stopped_early = true
+                if move kept is .Some(k_seq) { running.push_linear(move k_seq) }
                 break
             }
-            let (tok_outcome, tok_sent) = enqueue_or_send(mut seq, TokenEvent.Token { id: tok, cached_tokens: seq.cached_tokens })
-            if tok_sent { sent = true }
-            if tok_outcome is .Closed {
-                let (kept, _) = finish_spec_seq(
-                    move seq, out_tokens.view_of(), qs, k, pos, count, Option<TokenEvent>.None, mut cache, model,
-                )
-                let prev = std.mem.replace(mut cur, move kept)
-                if move prev is .Some(extra) { seq_drop(move extra, mut cache, model, false) }
-                stopped_early = true
-                break
-            }
-            if seq.generated_count >= seq.max_new_tokens || (pos + k + 1u64) >= capacity {
-                let ev = TokenEvent.Done {
-                    reason: .Length,
-                    completion_tokens: seq.generated_count.to_u64(),
-                    cached_tokens: seq.cached_tokens,
-                }
-                let (kept, delivered) = finish_spec_seq(
-                    move seq, out_tokens.view_of(), qs, k, pos, count, Option<TokenEvent>.Some(move ev), mut cache, model,
-                )
-                if delivered { sent = true }
-                let prev = std.mem.replace(mut cur, move kept)
-                if move prev is .Some(extra) { seq_drop(move extra, mut cache, model, false) }
-                stopped_early = true
-                break
-            }
-            seq.all_tokens.push(tok)
             let prev = std.mem.replace(mut cur, Option<SeqState>.Some(move seq))
             if move prev is .Some(extra) { seq_drop(move extra, mut cache, model, false) }
         }
 
         if move cur is .Some(seq) {
-            if stopped_early || seq.pending_finish {
-                running.push_linear(move seq)
+            let accepted = if count > 0u64 { (count - 1u64).to_u32() } else { 0u32 }
+            seq.mtp_full_rounds = if accepted == drafts && drafts >= DEFAULT_MTP_DRAFTS {
+                seq.mtp_full_rounds + 1u32
             } else {
-                let accepted = if count > 0u64 { (count - 1u64).to_u32() } else { 0u32 }
-                seq.mtp_full_rounds = if accepted == drafts && drafts >= DEFAULT_MTP_DRAFTS {
-                    seq.mtp_full_rounds + 1u32
-                } else {
-                    0u32
-                }
-                seq.mtp_recent = seq.mtp_recent - (seq.mtp_recent + 4u32) / 8u32 + std.num.min(accepted, MAX_MTP_DRAFTS)
-                seq.suffix_ready = suffix_ok
-                seq.prev_computed = pos.to_u32()
-                seq.num_computed = (pos + count).to_u32()
-                trim_blocks_to(mut seq, seq.num_computed.to_u64(), mut cache)
-                running.push_linear(move seq)
+                0u32
             }
+            seq.mtp_recent = seq.mtp_recent - (seq.mtp_recent + 4u32) / 8u32 + std.num.min(accepted, MAX_MTP_DRAFTS)
+            seq.suffix_ready = suffix_ok
+            seq.prev_computed = pos.to_u32()
+            seq.num_computed = (pos + count).to_u32()
+            trim_blocks_to(mut seq, seq.num_computed.to_u64(), mut cache)
+            running.push_linear(move seq)
         }
     })
     publish_sync_anchors(mut running, mut cache, model)
@@ -3683,6 +3703,31 @@ priv fn run_speculative_round(
 // ============================================================================
 // Single Unified Step Driver & Engine Actor
 // ============================================================================
+
+@derive(Copy)
+priv struct WaiterAdmission {
+    first: u64
+    has: bool
+    limit: u64
+}
+
+priv fn refresh_waiter_admission(
+    mut waiting: Vec<SeqState>,
+    running: Vec<SeqState>,
+    mut cache: EngineCache,
+    model: core.LoadedModel,
+    capacity: u64,
+    cfg: EngineConfig,
+) -> WaiterAdmission needs { core.ModelRunner } {
+    let first = first_admissible_waiter(mut waiting, running, cache, capacity, cfg.max_concurrent)
+    let has = first < waiting.len()
+    let limit = if has {
+        effective_max_concurrent(running, model, cfg, mut cache, true)
+    } else {
+        cfg.max_concurrent.to_u64()
+    }
+    WaiterAdmission { first, has, limit }
+}
 
 /// Single unified step driver:
 /// - Non-blockingly polls in-flight L1->L2 KV & checkpoint offloads.
@@ -3711,16 +3756,10 @@ priv fn step_once(
     filter_cancelled(mut waiting, mut cache, model)
     let flushed = flush_waiting_pending(mut waiting, mut cache, model)
     if flush_running_pending(mut running, mut cache, model) { flushed = true }
-    let first_admissible = first_admissible_waiter(mut waiting, running, cache, capacity, cfg.max_concurrent)
-    let has_admissible = first_admissible < waiting.len()
-    let admit_limit = if !has_admissible {
-        cfg.max_concurrent.to_u64()
-    } else {
-        effective_max_concurrent(running, model, cfg, mut cache, true)
-    }
+    let adm = refresh_waiter_admission(mut waiting, running, mut cache, model, capacity, cfg)
 
     // Path 1: General Speculative Round (drain any pending ordinary ticket first).
-    if batch_wants_speculation(model, running, has_admissible, capacity, cfg, admit_limit) {
+    if batch_wants_speculation(model, running, adm.has, capacity, cfg, adm.limit) {
         let did_drain = false
         let drained_woke = false
         if pending.is_some() {
@@ -3748,30 +3787,20 @@ priv fn step_once(
         // If draining finished all sequences or made them ineligible, continue seamlessly to ordinary scheduling.
         if drained_woke { flushed = true }
         if did_drain {
-            first_admissible = first_admissible_waiter(mut waiting, running, cache, capacity, cfg.max_concurrent)
-            has_admissible = first_admissible < waiting.len()
-            if has_admissible {
-                admit_limit = effective_max_concurrent(running, model, cfg, mut cache, true)
-            }
+            adm = refresh_waiter_admission(mut waiting, running, mut cache, model, capacity, cfg)
         }
     }
 
     // Recurrent state restore, Host L2 transfer, and staged publish commits require an idle compute
     // stream before admitting waiters so newly verified prefixes are visible immediately.
-    if cache.prefix_enabled && pending.is_some() && has_admissible &&
-        can_admit_more(running, admit_limit, cfg.max_concurrent) &&
+    if cache.prefix_enabled && pending.is_some() && adm.has &&
+        can_admit_more(running, adm.limit, cfg.max_concurrent) &&
         (cache.policy.needs_state_anchor() || cache.state_pool_ok || !cache.pending_staged.is_empty()) {
         let (dw, had_err) = drain_pending_step(model, mut cache, mut running, mut out, mut pending, capacity)
         if had_err { return dw || flushed }
         if dw { flushed = true }
         if flush_running_pending(mut running, mut cache, model) { flushed = true }
-        first_admissible = first_admissible_waiter(mut waiting, running, cache, capacity, cfg.max_concurrent)
-        has_admissible = first_admissible < waiting.len()
-        admit_limit = if has_admissible {
-            effective_max_concurrent(running, model, cfg, mut cache, true)
-        } else {
-            cfg.max_concurrent.to_u64()
-        }
+        adm = refresh_waiter_admission(mut waiting, running, mut cache, model, capacity, cfg)
     }
 
     // Path 2: Ordinary continuous batching step with 1-step CPU/GPU overlap.
@@ -3779,19 +3808,19 @@ priv fn step_once(
     let prev_waiting_len = waiting.len()
     schedule_running(
         mut running, mut waiting, mut cache, model, mut budget, capacity,
-        pending.is_some(), cfg, admit_limit, first_admissible,
+        pending.is_some(), cfg, adm.limit, adm.first,
     )
     if waiting.len() != prev_waiting_len {
-        first_admissible = first_admissible_waiter(mut waiting, running, cache, capacity, cfg.max_concurrent)
-        let now_admissible = first_admissible < waiting.len()
-        if !has_admissible && now_admissible {
-            admit_limit = effective_max_concurrent(running, model, cfg, mut cache, true)
+        adm.first = first_admissible_waiter(mut waiting, running, cache, capacity, cfg.max_concurrent)
+        let now_admissible = adm.first < waiting.len()
+        if !adm.has && now_admissible {
+            adm.limit = effective_max_concurrent(running, model, cfg, mut cache, true)
         }
-        has_admissible = now_admissible
+        adm.has = now_admissible
     }
     // Reclaim idle GPU checkpoint buffers and oversized working pools before admitting any queued
     // image request while idle under tight VRAM headroom (or broken telemetry).
-    if running.is_empty() && pending.is_none() && has_admissible {
+    if running.is_empty() && pending.is_none() && adm.has {
         let any_waiting_image = for i in 0u64..waiting.len() {
             if !seq_backpressured(waiting[i]) && !waiting[i].images.is_empty() { break true }
         } else { false }
@@ -3807,14 +3836,14 @@ priv fn step_once(
                 if winfo.pool_capacity > 1u32 {
                     let _ = (try model.trim_working_pool(1u32)).ok()
                 }
-                admit_limit = effective_max_concurrent(running, model, cfg, mut cache, false)
+                adm.limit = effective_max_concurrent(running, model, cfg, mut cache, false)
             }
         }
     }
-    let admitted_sent = if has_admissible {
+    let admitted_sent = if adm.has {
         admit_waiting(
             mut waiting, mut running, mut cache, model, mut budget, capacity,
-            admit_limit, cfg.max_concurrent.to_u64(),
+            adm.limit, cfg.max_concurrent.to_u64(),
         )
     } else {
         false
