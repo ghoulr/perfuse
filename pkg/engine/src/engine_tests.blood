@@ -1494,6 +1494,7 @@ priv struct StatePoolMock {
     total_query_tokens: u64 = 0u64
     fail_collect: bool = false
     fail_submit: bool = false
+    force_sample_token: Option<u32> = .None
     submit_failures_injected: u32 = 0u32
     media_ready: bool = true
     spec_pending: bool = false
@@ -1839,7 +1840,11 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
                 } else {
                     0u64
                 }
-                out.push(((cur + rng_mix) % 800u64 + 10u64).to_u32())
+                let sampled = match s.force_sample_token {
+                    .Some(t) => t
+                    .None => ((cur + rng_mix) % 800u64 + 10u64).to_u32()
+                }
+                out.push(sampled)
             }
             s.slots[slot.to_u64()] = out
             s.busy[slot.to_u64()] = true
@@ -4133,6 +4138,7 @@ test "C1 regression: cancelling an in-flight non-final prefill chunk waits for c
         // cancel A, and inject collect_step failure -> Step 2 MUST NOT commit via flush_running_pending before
         // collect_step; collect failure must drop staged publish and leave RadixStateCache completely empty!
         d.running[0].pending_finish = true
+        d.running[0].commit_on_finish = true
         std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel_flag, { a => a.store(true, std.sync.Ordering.Release) })
         std.sync.Shared.with_mutex(st, { mut s => s.fail_collect = true })
         let _ = d.step(model, cfg)
@@ -5275,4 +5281,299 @@ test "DFlash2 scheduler clamps draft width cleanly at periodic decode anchor and
         assert cache_num_free(d.cache) == 64u64
     }
     assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
+}
+
+priv fn prefill_ch(ch: std.sync.Channel<TokenEvent>, id: u32) {
+    let tx = ch.sink()
+    defer std.sync.Sink.release(move tx)
+    assert tx.try_send(TokenEvent.Token { id, cached_tokens: 0u64 }) is .Ok(())
+}
+
+priv fn dead_matcher(vocab: std.sync.Shared<grammar.VocabIndex>) -> grammar.Matcher {
+    let gb = grammar.GrammarBuilder.new()
+    let (root, _, _) = gb.new_rule()
+    grammar.Matcher.new(vocab.share(), gb.finalize(root))
+}
+
+priv fn drain_ch_stepping(
+    ch: std.sync.Channel<TokenEvent>,
+    mut d: TestDriver,
+    model: core.LoadedModel,
+    cfg: EngineConfig,
+) -> (Vec<u32>, Option<core.FinishReason>, u32, u32) needs { core.ModelRunner, EngineNotifier } {
+    let toks: Vec<u32> = []
+    let fin: Option<core.FinishReason> = .None
+    let dones = 0u32
+    let faileds = 0u32
+    for _ in 0u32..8u32 {
+        match ch.try_recv() {
+            .Ok(.Token { id, .. }) => toks.push(id)
+            .Ok(.Done { reason, .. }) => {
+                fin = .Some(reason)
+                dones += 1u32
+            }
+            .Ok(.Failed { .. }) => faileds += 1u32
+            .Err(_) => break
+        }
+        let _ = d.step(model, cfg)
+    }
+    (toks, fin, dones, faileds)
+}
+
+test "B1/#62 regression: grammar deadlock and media error under full channel queue once without false progress" {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
+        let model = test_model(8u32, 4u32, 16u32)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig { prefix_caching: false, max_concurrent: 2u32, max_num_batched_tokens: 16u32 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let vocab = make_byte_vocab()?
+        defer std.sync.Shared.release(move vocab)
+
+        let ch_g = std.sync.Channel.new<TokenEvent>(1u64)
+        defer std.sync.Channel.release(move ch_g)
+        enqueue(EngineRequest.new([10u32], 4u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_g.sink(), [], .Some(dead_matcher(vocab))), mut d.waiting, mut d.next_id)
+        prefill_ch(ch_g, 1u32)
+        for _ in 0u32..6u32 {
+            assert !d.step(model, cfg)
+            assert d.running.len() == 1u64 && d.running[0].pending_finish && d.running[0].resources_released
+            assert d.running[0].pending_events.len() == 1u64 && cache_num_free(d.cache) == 8u64
+        }
+        assert ch_g.try_recv() is .Ok(.Token { id: 1u32, .. })
+        assert d.step(model, cfg)
+        match ch_g.try_recv() {
+            .Ok(.Failed { msg }) => assert msg.contains("grammar deadlock")
+            _ => assert false
+        }
+        assert d.idle() && ch_g.try_recv() is .Err(.Closed) && cache_num_free(d.cache) == 8u64
+
+        // Media error takes priority over dead grammar on the same request.
+        let ch_m = std.sync.Channel.new<TokenEvent>(1u64)
+        defer std.sync.Channel.release(move ch_m)
+        let bad_img: Vec<core.Image> = [core.Image { bytes: [], rows: 1u32, cols: 1u32 }]
+        enqueue(EngineRequest.new([3u32], 4u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_m.sink(), move bad_img, .Some(dead_matcher(vocab))), mut d.waiting, mut d.next_id)
+        prefill_ch(ch_m, 2u32)
+        for _ in 0u32..5u32 {
+            assert !d.step(model, cfg)
+            assert d.running.len() == 1u64 && d.running[0].pending_finish && d.running[0].resources_released
+            assert d.running[0].pending_events.len() == 1u64 && cache_num_free(d.cache) == 8u64
+        }
+        assert ch_m.try_recv() is .Ok(.Token { id: 2u32, .. })
+        assert d.step(model, cfg)
+        match ch_m.try_recv() {
+            .Ok(.Failed { msg }) => assert msg.contains("invalid test image")
+            _ => assert false
+        }
+        assert d.idle() && ch_m.try_recv() is .Err(.Closed) && cache_num_free(d.cache) == 8u64
+        assert std.sync.Shared.with_mutex(st, { s => s.active_images == 0u32 })
+
+        // Sibling media error recorded on the same step as a collect failure preserves its own reason.
+        let ch_a = std.sync.Channel.new<TokenEvent>(4u64)
+        let ch_b = std.sync.Channel.new<TokenEvent>(4u64)
+        defer std.sync.Channel.release(move ch_a)
+        defer std.sync.Channel.release(move ch_b)
+        enqueue(EngineRequest.new([10u32], 4u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_a.sink()), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg)
+        let bad_img2: Vec<core.Image> = [core.Image { bytes: [], rows: 1u32, cols: 1u32 }]
+        enqueue(EngineRequest.new([3u32], 4u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_b.sink(), move bad_img2), mut d.waiting, mut d.next_id)
+        std.sync.Shared.with_mutex(st, { mut s => s.fail_collect = true })
+        let _ = d.step(model, cfg)
+        match ch_a.try_recv() {
+            .Ok(.Failed { msg }) => assert msg.contains("collection failed")
+            _ => assert false
+        }
+        match ch_b.try_recv() {
+            .Ok(.Failed { msg }) => assert msg.contains("invalid test image")
+            _ => assert false
+        }
+        assert d.idle() && cache_num_free(d.cache) == 8u64
+    }
+}
+
+test "B6 regression: grammar rejection under full channel preserves Failed and never commits prefix" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32, force_sample_token: .Some(65u32) })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(8u32, 4u32, 32u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig { prefix_caching: true, max_concurrent: 2u32, host_cache_tokens: 0u64, max_num_batched_tokens: 16u32 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let vocab = make_byte_vocab()?
+        defer std.sync.Shared.release(move vocab)
+
+        // Check both unaligned (1 token) and block-aligned (4 tokens, staged before collect) prompts.
+        let prompts: Vec<Vec<u32>> = [[64u32], [64u32, 65u32, 66u32, 67u32]]
+        for p in prompts {
+            let ch = std.sync.Channel.new<TokenEvent>(1u64)
+            defer std.sync.Channel.release(move ch)
+            let units = kv.encode_cache_units(p.view_of(), [], 0xFFFFFFFFu32)
+            enqueue(EngineRequest.new(p.clone(), 1u32, core.SamplingParams.greedy(),
+                std.sync.Shared.new_atomic<bool>(false), ch.sink(), [],
+                .Some(grammar.Matcher.new(vocab.share(), grammar.compile_json_object()))), mut d.waiting, mut d.next_id)
+            prefill_ch(ch, 1u32)
+
+            let _ = d.step(model, cfg)
+            assert !d.step(model, cfg)
+            assert d.running.len() == 1u64 && d.running[0].pending_finish && d.running[0].resources_released
+            assert d.running[0].sample_slot == -1i32 && !d.running[0].in_pending_ticket
+            assert d.running[0].pending_events.len() == 1u64 && cache_num_free(d.cache) == 8u64
+            assert d.cache.radix.peek_matched_tokens(units.view_of(), false, true) == 0u64
+            assert d.cache.radix.gpu_checkpoint_count() == 0u32 && d.cache.held_staged_ckpts == 0u32
+            assert d.cache.ledger.gpu_checkpoints_used == 0u32
+
+            for _ in 0u32..4u32 {
+                assert !d.step(model, cfg)
+                assert d.running.len() == 1u64 && d.running[0].pending_events.len() == 1u64
+            }
+            assert ch.try_recv() is .Ok(.Token { id: 1u32, .. })
+            assert d.step(model, cfg)
+            match ch.try_recv() {
+                .Ok(.Failed { msg }) => assert msg.contains("grammar rejected sampled token 65")
+                _ => assert false
+            }
+            assert d.idle() && ch.try_recv() is .Err(.Closed) && cache_num_free(d.cache) == 8u64
+            assert d.cache.radix.peek_matched_tokens(units.view_of(), false, true) == 0u64
+        }
+    }
+    assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
+}
+
+test "N1 regression: failed lookahead never duplicates EOS terminal event or publishes prefix" {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
+        let model = test_model(8u32, 2u32, 16u32)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig { prefix_caching: false, max_concurrent: 2u32, max_num_batched_tokens: 16u32 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Prior EOS under full channel + lookahead submit failure -> Token then single Done(.Stop).
+        let ch = std.sync.Channel.new<TokenEvent>(1u64)
+        defer std.sync.Channel.release(move ch)
+        enqueue(EngineRequest.new([997u32], 6u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg)
+        let _ = d.step(model, cfg)
+        let sibling = std.sync.Channel.new<TokenEvent>(1u64)
+        defer std.sync.Channel.release(move sibling)
+        enqueue(EngineRequest.new([1000u32], 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), sibling.sink()), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg)
+        assert sibling.try_recv() is .Ok(.Failed { .. })
+        assert d.running.len() == 1u64 && d.running[0].pending_finish && d.running[0].resources_released
+        assert d.running[0].pending_events.len() == 1u64 && cache_num_free(d.cache) == 8u64
+        let (toks, fin, dones, faileds) = drain_ch_stepping(ch, mut d, model, cfg)
+        assert toks == [998u32] && fin == .Some(.Stop) && dones == 1u32 && faileds == 0u32
+        assert d.idle() && cache_num_free(d.cache) == 8u64
+
+        // Non-terminal prior token + lookahead submit failure under backpressure -> prior tokens then single Failed.
+        let ch2 = std.sync.Channel.new<TokenEvent>(1u64)
+        defer std.sync.Channel.release(move ch2)
+        enqueue(EngineRequest.new([10u32], 6u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg)
+        let _ = d.step(model, cfg)
+        let bad = std.sync.Channel.new<TokenEvent>(1u64)
+        defer std.sync.Channel.release(move bad)
+        enqueue(EngineRequest.new([1000u32], 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), bad.sink()), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg)
+        assert bad.try_recv() is .Ok(.Failed { .. })
+        assert d.running.len() == 1u64 && d.running[0].pending_finish && d.running[0].resources_released
+        assert cache_num_free(d.cache) == 8u64
+        let (toks2, _, dones2, faileds2) = drain_ch_stepping(ch2, mut d, model, cfg)
+        assert toks2 == [11u32, 12u32] && dones2 == 0u32 && faileds2 == 1u32
+        assert d.idle() && cache_num_free(d.cache) == 8u64
+    }
+
+    // Lookahead submit failure after prior EOS must not publish prefix or save a recurrent checkpoint.
+    let st_p = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4u32, force_sample_token: .Some(999u32) })
+    defer std.sync.Shared.release_mutex(move st_p)
+    provide { StatePoolMockRunner(st_p), NoopNotifier } {
+        let model = test_qwen4_model(8u32, 4u32, 32u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig { prefix_caching: true, max_concurrent: 2u32, host_cache_tokens: 0u64, max_num_batched_tokens: 16u32 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let prompt: Vec<u32> = [10u32, 11u32, 12u32]
+        let units = kv.encode_cache_units(prompt.view_of(), [], 0xFFFFFFFFu32)
+        let ch = std.sync.Channel.new<TokenEvent>(4u64)
+        defer std.sync.Channel.release(move ch)
+        enqueue(EngineRequest.new(prompt, 4u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg)
+        std.sync.Shared.with_mutex(st_p, { mut s => s.fail_submit = true })
+        let _ = d.step(model, cfg)
+        assert d.idle() && cache_num_free(d.cache) == 8u64
+        assert ch.try_recv() is .Ok(.Done { reason: .Stop, .. }) && ch.try_recv() is .Err(.Closed)
+        assert d.cache.radix.peek_matched_tokens(units.view_of(), false, true) == 0u64
+        assert d.cache.radix.gpu_checkpoint_count() == 0u32
+    }
+    assert std.sync.Shared.with_mutex(st_p, { s => s.ckpt_saves == 0u32 && s.gpu_ckpts.is_empty() })
+}
+
+test "overlapped EOS, cancellation, and immediate admit termination preserve single terminal event and zero leaks" {
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
+        let model = test_model(8u32, 2u32, 16u32)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig { prefix_caching: false, max_concurrent: 2u32, max_num_batched_tokens: 16u32 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Overlapped EOS under full channel retains GPU resources until lookahead completes, then frees immediately.
+        let ch_ov = std.sync.Channel.new<TokenEvent>(1u64)
+        defer std.sync.Channel.release(move ch_ov)
+        enqueue(EngineRequest.new([997u32], 6u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_ov.sink()), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg)
+        let _ = d.step(model, cfg)
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 1u64 && d.running[0].pending_finish
+        assert d.running[0].in_pending_ticket && !d.running[0].resources_released
+        assert d.running[0].pending_events.len() == 1u64
+
+        assert !d.step(model, cfg)
+        assert !d.running[0].in_pending_ticket && d.running[0].resources_released
+        assert d.running[0].pending_events.len() == 1u64 && cache_num_free(d.cache) == 8u64
+        assert !d.step(model, cfg) && d.running[0].pending_events.len() == 1u64
+        let (toks_ov, fin_ov, dones_ov, faileds_ov) = drain_ch_stepping(ch_ov, mut d, model, cfg)
+        assert toks_ov == [998u32] && fin_ov == .Some(.Stop) && dones_ov == 1u32 && faileds_ov == 0u32
+        assert d.idle() && cache_num_free(d.cache) == 8u64
+
+        // Cancelling a queued terminal event drops cleanly without emitting extra events.
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let ch_c = std.sync.Channel.new<TokenEvent>(1u64)
+        defer std.sync.Channel.release(move ch_c)
+        enqueue(EngineRequest.new([10u32], 0u32, core.SamplingParams.greedy(),
+            cancel.share(), ch_c.sink()), mut d.waiting, mut d.next_id)
+        prefill_ch(ch_c, 5u32)
+        assert !d.step(model, cfg)
+        assert d.running.len() == 1u64 && d.running[0].pending_finish && d.running[0].resources_released
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel, { a => a.store(true, std.sync.Ordering.Release) })
+        assert !d.step(model, cfg) && d.idle() && cache_num_free(d.cache) == 8u64
+        assert ch_c.try_recv() is .Ok(.Token { id: 5u32, .. }) && ch_c.try_recv() is .Err(.Closed)
+
+        // Immediate admit failure under full channel still delivers Failed once drained.
+        let ch_bad = std.sync.Channel.new<TokenEvent>(1u64)
+        defer std.sync.Channel.release(move ch_bad)
+        enqueue(EngineRequest.new([], 4u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_bad.sink()), mut d.waiting, mut d.next_id)
+        prefill_ch(ch_bad, 6u32)
+        assert !d.step(model, cfg)
+        assert d.running.len() == 1u64 && d.running[0].pending_finish && d.running[0].resources_released
+        assert ch_bad.try_recv() is .Ok(.Token { id: 6u32, .. })
+        assert d.step(model, cfg) && d.idle() && cache_num_free(d.cache) == 8u64
+        assert ch_bad.try_recv() is .Ok(.Failed { .. }) && ch_bad.try_recv() is .Err(.Closed)
+    }
 }

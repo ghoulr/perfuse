@@ -900,8 +900,7 @@ priv linear struct SeqState {
     encoding_bytes: u64 = 0u64
     encoding_reserved: bool = false
     media_pending: bool = false
-    media_error: Option<str> = .None
-    grammar_error: Option<str> = .None
+    pending_error: Option<str> = .None
     num_computed: u32
     step_tokens: u32
     sample_slot: i32 = -1i32
@@ -918,6 +917,7 @@ priv linear struct SeqState {
     cached_tokens: u64 = 0u64
     pending_events: Vec<TokenEvent> = []
     pending_finish: bool = false
+    commit_on_finish: bool = false
     resources_released: bool = false
     grammar: Option<grammar.Matcher> = .None
     prefix_hints: Vec<u64> = []
@@ -967,6 +967,16 @@ priv fn seq_sync_units(mut s: SeqState, image_token_id: u32) {
         s.cached_units.push(kv.CacheUnit.Text { token_id: tok })
     }
     s.cached_units_span_idx = span_idx
+}
+
+priv fn SeqState.gpu_idle(s: SeqState) -> bool {
+    !s.in_pending_ticket && s.sample_slot < 0i32 && s.next_slot < 0i32
+}
+
+priv fn SeqState.record_error(mut s: SeqState, msg: str) {
+    if s.pending_error.is_none() {
+        s.pending_error = .Some(msg.clone())
+    }
 }
 
 priv fn SeqState.effective_block_count(s: SeqState) -> u64 {
@@ -1094,13 +1104,6 @@ priv fn enqueue_or_send(mut s: SeqState, move ev: TokenEvent) -> (SendOutcome, b
             (.Full, false)
         }
         .Closed => (.Closed, false)
-    }
-}
-
-priv fn try_send_event(tx: std.sync.Sink<TokenEvent>, move ev: TokenEvent) -> bool {
-    match tx.try_send(move ev) {
-        .Ok(()) => true
-        .Err(_) => false
     }
 }
 
@@ -1267,63 +1270,71 @@ priv fn seq_drop(
     std.sync.Sink.release(move tx)
 }
 
-priv fn seq_fail_and_drop(
+/// Single terminal exit for a sequence. Guarantees at most one terminal event is emitted,
+/// preserves backpressured delivery without dropping or duplicating, releases GPU resources
+/// immediately once no GPU step is in flight, and only commits prefix cache when `commit_cache`
+/// is true. Returns `(kept_seq, sent_any)`.
+priv fn seq_finish_or_queue(
     move s: SeqState,
-    msg: str,
+    move ev: Option<TokenEvent>,
+    commit_cache: bool,
     mut cache: EngineCache,
     model: core.LoadedModel,
-) needs { core.ModelRunner } {
-    let _ = try_send_event(s.tx, TokenEvent.Failed { msg: msg.clone() })
-    seq_drop(move s, mut cache, model, false)
-}
+) -> (Option<SeqState>, bool) needs { core.ModelRunner } {
+    let idle_gpu = s.gpu_idle()
+    let sent_any = false
+    let keep_for_events = false
 
-/// Releases GPU resources immediately when no ticket is in flight, and queues `Failed` behind
-/// any backpressured `pending_events` so the client receives prior tokens and the exact error.
-priv fn seq_fail_or_queue(
-    move s: SeqState,
-    msg: str,
-    mut cache: EngineCache,
-    model: core.LoadedModel,
-) -> Option<SeqState> needs { core.ModelRunner } {
-    let idle_gpu = !s.in_pending_ticket && s.sample_slot < 0i32 && s.next_slot < 0i32
-    if idle_gpu {
-        seq_release_resources(mut s, mut cache, model, false)
-    }
-    let (outcome, _) = enqueue_or_send(mut s, TokenEvent.Failed { msg: msg.clone() })
-    match outcome {
-        .Full => {
-            s.pending_finish = true
-            Option<SeqState>.Some(move s)
+    if s.pending_finish {
+        if !commit_cache {
+            s.commit_on_finish = false
         }
-        .Sent | .Closed => {
-            if idle_gpu {
-                seq_drop(move s, mut cache, model, false)
-                Option<SeqState>.None
-            } else {
-                s.pending_finish = true
+        if is_cancelled(s.cancel) {
+            s.pending_events.clear()
+        } else {
+            let (outcome, flushed) = flush_pending_events(mut s)
+            sent_any = flushed
+            match outcome {
+                .Full => keep_for_events = true
+                .Closed => s.pending_events.clear()
+                .Sent => ()
+            }
+        }
+    } else {
+        s.pending_finish = true
+        s.commit_on_finish = commit_cache
+        match move ev {
+            .Some(terminal_ev) => {
+                let (outcome, delivered) = enqueue_or_send(mut s, move terminal_ev)
+                sent_any = delivered
+                match outcome {
+                    .Full => keep_for_events = true
+                    .Closed => s.pending_events.clear()
+                    .Sent => ()
+                }
+            }
+            .None => {
                 s.pending_events.clear()
-                Option<SeqState>.Some(move s)
             }
         }
     }
-}
 
-priv fn seq_done_and_drop(
-    move s: SeqState,
-    reason: core.FinishReason,
-    mut cache: EngineCache,
-    model: core.LoadedModel,
-) needs { core.ModelRunner } {
-    let _ = try_send_event(s.tx, TokenEvent.Done {
-        reason,
-        completion_tokens: s.generated_count.to_u64(),
-        cached_tokens: s.cached_tokens,
-    })
-    seq_drop(move s, mut cache, model, false)
+    if idle_gpu {
+        let do_commit = s.commit_on_finish && !s.resources_released
+        if keep_for_events {
+            seq_release_resources(mut s, mut cache, model, do_commit)
+            (Option<SeqState>.Some(move s), sent_any)
+        } else {
+            seq_drop(move s, mut cache, model, do_commit)
+            (Option<SeqState>.None, sent_any)
+        }
+    } else {
+        (Option<SeqState>.Some(move s), sent_any)
+    }
 }
 
 /// Flushes buffered backpressured events for running sequences. Drops any sequence whose
-/// channel closed or whose final Done event finished flushing (when no GPU ticket is in flight).
+/// channel closed or whose final terminal event finished flushing (when no GPU ticket is in flight).
 priv fn flush_running_pending(
     mut running: Vec<SeqState>,
     mut cache: EngineCache,
@@ -1338,40 +1349,33 @@ priv fn flush_running_pending(
     let sent_any = false
     let old = std.mem.replace(mut running, Vec.new_linear<SeqState>())
     std.Vec.drain_with(move old, { move s =>
-        let idle_gpu = !s.in_pending_ticket && s.sample_slot < 0i32
         if is_cancelled(s.cancel) {
-            if idle_gpu {
-                let commit = s.num_computed > 0u32 && !s.resources_released
-                seq_drop(move s, mut cache, model, commit)
+            let allow_commit = if s.pending_finish {
+                s.commit_on_finish
             } else {
-                s.pending_finish = true
-                s.pending_events.clear()
-                running.push_linear(move s)
+                s.pending_error.is_none() && s.num_computed > 0u32 && s.all_tokens.len() >= s.num_computed.to_u64()
             }
+            let (kept, _) = seq_finish_or_queue(move s, Option<TokenEvent>.None, allow_commit, mut cache, model)
+            if move kept is .Some(k) { running.push_linear(move k) }
+            return
+        }
+        if s.pending_finish {
+            let allow_commit = s.commit_on_finish
+            let (kept, flushed) = seq_finish_or_queue(move s, Option<TokenEvent>.None, allow_commit, mut cache, model)
+            if flushed { sent_any = true }
+            if move kept is .Some(k) { running.push_linear(move k) }
             return
         }
         let (outcome, flushed) = flush_pending_events(mut s)
         if flushed { sent_any = true }
         match outcome {
             .Closed => {
-                if idle_gpu {
-                    let commit = s.num_computed > 0u32 && !s.resources_released
-                    seq_drop(move s, mut cache, model, commit)
-                } else {
-                    s.pending_finish = true
-                    s.pending_events.clear()
-                    running.push_linear(move s)
-                }
+                let allow_commit = s.pending_error.is_none() && s.num_computed > 0u32 &&
+                    s.all_tokens.len() >= s.num_computed.to_u64()
+                let (kept, _) = seq_finish_or_queue(move s, Option<TokenEvent>.None, allow_commit, mut cache, model)
+                if move kept is .Some(k) { running.push_linear(move k) }
             }
-            .Sent => {
-                if s.pending_finish && idle_gpu {
-                    let commit = !s.resources_released
-                    seq_drop(move s, mut cache, model, commit)
-                } else {
-                    running.push_linear(move s)
-                }
-            }
-            .Full => {
+            .Sent | .Full => {
                 running.push_linear(move s)
             }
         }
@@ -1689,7 +1693,7 @@ priv fn media_ready(
             s.encoding_key = .None
             s.encoding_bytes = 0u64
             s.media_pending = false
-            s.media_error = .Some("$e")
+            s.record_error("$e")
             false
         }
     }
@@ -1946,7 +1950,7 @@ priv fn can_advance(s: SeqState, capacity: u64) -> bool {
     if s.grammar.is_some() && s.sample_slot >= 0i32 { return false }
     s.pending_events.is_empty() && !s.pending_finish &&
     s.num_computed.to_u64() < capacity && (s.sample_slot < 0i32 || s.generated_count + 1u32 < s.max_new_tokens) &&
-        !is_cancelled(s.cancel) && s.media_error.is_none() && s.grammar_error.is_none()
+        !is_cancelled(s.cancel) && s.pending_error.is_none()
 }
 
 priv fn live_running_count(running: Vec<SeqState>) -> u64 {
@@ -2030,7 +2034,7 @@ priv fn pop_preemptible_victim(mut running: Vec<SeqState>) -> Option<SeqState> {
             NotFound => Option<SeqState>.None
         }
         let .Some(s) = move top_opt else { break }
-        if !s.pending_finish && !s.resources_released {
+        if !s.pending_finish && !s.resources_released && s.pending_error.is_none() {
             restore_skipped(mut running, move skipped)
             return Option<SeqState>.Some(move s)
         }
@@ -2126,7 +2130,7 @@ priv fn should_defer_for_inflight_leader(
     for i in 0u64..running.len() {
         if is_cancelled(running[i].cancel) || running[i].pending_finish || running[i].resources_released ||
             running[i].generated_count > 0u32 || running[i].media_pending ||
-            running[i].media_error.is_some() || running[i].grammar_error.is_some() {
+            running[i].pending_error.is_some() {
             continue
         }
         let a_comp = running[i].num_computed.to_u64()
@@ -2322,11 +2326,24 @@ priv fn admit_waiting(
         if memory_blocked || live_running_count(running) >= admit_limit || running.len() >= max_seqs {
             waiting.push_linear(move s)
         } else if n == 0u64 || n > capacity {
-            seq_fail_and_drop(move s, "invalid prompt length $n for capacity $capacity", mut cache, model)
-            sent = true
+            let (kept, delivered) = seq_finish_or_queue(
+                move s,
+                Option<TokenEvent>.Some(TokenEvent.Failed { msg: "invalid prompt length $n for capacity $capacity" }),
+                false,
+                mut cache,
+                model,
+            )
+            if delivered { sent = true }
+            if move kept is .Some(rem) { running.push_linear(move rem) }
         } else if s.max_new_tokens == 0u32 {
-            seq_done_and_drop(move s, .Length, mut cache, model)
-            sent = true
+            let ev = TokenEvent.Done {
+                reason: .Length,
+                completion_tokens: s.generated_count.to_u64(),
+                cached_tokens: s.cached_tokens,
+            }
+            let (kept, delivered) = seq_finish_or_queue(move s, Option<TokenEvent>.Some(move ev), false, mut cache, model)
+            if delivered { sent = true }
+            if move kept is .Some(rem) { running.push_linear(move rem) }
         } else if should_defer_for_inflight_leader(mut s, mut running, mut cache, mut budget) {
             waiting.push_linear(move s)
         } else if budget == 0u64 {
@@ -2345,10 +2362,15 @@ priv fn admit_waiting(
                     e => Option<str>.Some("$e")
                 }
                 if seed_err is .Some(msg) {
-                    if seq_fail_or_queue(move s, "failed to seed penalty state: $msg", mut cache, model) is .Some(rem) {
-                        running.push_linear(move rem)
-                    }
-                    sent = true
+                    let (kept, delivered) = seq_finish_or_queue(
+                        move s,
+                        Option<TokenEvent>.Some(TokenEvent.Failed { msg: "failed to seed penalty state: $msg" }),
+                        false,
+                        mut cache,
+                        model,
+                    )
+                    if delivered { sent = true }
+                    if move kept is .Some(rem) { running.push_linear(move rem) }
                 } else {
                     if !s.admitted_recorded {
                         s.admitted_recorded = true
@@ -2433,7 +2455,7 @@ priv fn build_batch(mut running: Vec<SeqState>, bs: u32, mut batch: core.StepBat
                 if move prev_g is .Some(extra) { grammar.Matcher.close(move extra) }
                 if !mask_has_allowed_token(scratch_mask.view_of(), eff_vocab) {
                     s.step_tokens = 0u32
-                    s.grammar_error = .Some("grammar deadlock: no valid tokens permitted at current state")
+                    s.record_error("grammar deadlock: no valid tokens permitted at current state")
                     continue
                 }
                 seq_has_mask = true
@@ -2737,8 +2759,9 @@ priv fn stage_pending_publishes(
     }
 }
 
-/// Commits all staged publishes belonging to a just-collected (verified!) StepTicket.
-/// Any staged entry whose sequence already exited/preempted releases its checkpoint cleanly.
+/// Commits all staged publishes belonging to a just-collected (verified) StepTicket in a single
+/// pass, skipping any constrained sequence whose sampled token failed grammar validation.
+/// Any skipped or already-exited sequence releases its staged checkpoint cleanly.
 priv fn commit_staged_publishes(
     move staged: Vec<StagedPublish>,
     mut running: Vec<SeqState>,
@@ -2754,6 +2777,7 @@ priv fn commit_staged_publishes(
         let found_idx = running.len()
         for i in 0u64..running.len() {
             if running[i].seq_id == seq_id && !running[i].resources_released &&
+                !(running[i].sample_slot >= 0i32 && running[i].pending_error.is_some()) &&
                 running[i].num_computed.to_u64() >= target_len {
                 found_idx = i
                 break
@@ -2809,19 +2833,7 @@ priv fn publish_sync_anchors(
     }
 }
 
-/// Delivers one sampled/verified token. Validates against grammar BEFORE EOS, emission,
-/// or length termination (including the final token within `max_new_tokens`).
-/// Preserves lookahead-in-flight sequences (`has_lookahead == true`) until the dependent GPU
-/// step finishes before committing/releasing resources.
-priv fn deliver_token(
-    model: core.LoadedModel,
-    mut cache: EngineCache,
-    move s: SeqState,
-    id: u32,
-    computed: u64,
-    capacity: u64,
-    has_lookahead: bool,
-) -> Option<SeqState> needs { core.ModelRunner } {
+priv fn validate_seq_grammar(mut s: SeqState, id: u32) -> Option<str> {
     let gopt = std.mem.replace(mut s.grammar, Option<grammar.Matcher>.None)
     if move gopt is .Some(m) {
         let adv_err: Option<str> = try {
@@ -2832,64 +2844,70 @@ priv fn deliver_token(
         }
         let prev_g = std.mem.replace(mut s.grammar, Option<grammar.Matcher>.Some(move m))
         if move prev_g is .Some(extra) { grammar.Matcher.close(move extra) }
-        if adv_err is .Some(msg) {
-            seq_fail_and_drop(move s, msg, mut cache, model)
-            return Option<SeqState>.None
+        return adv_err
+    }
+    Option<str>.None
+}
+
+priv fn validate_sampled_grammars(mut running: Vec<SeqState>, out: [u32]) {
+    for s in mut running {
+        if !is_cancelled(s.cancel) && !s.pending_finish && s.sample_slot >= 0i32 && s.grammar.is_some() {
+            let id = out[s.sample_slot.to_u64()]
+            if validate_seq_grammar(mut s, id) is .Some(msg) {
+                s.record_error(msg)
+            }
         }
     }
+}
+
+/// Delivers one sampled/verified token after old ticket slots have been consumed, grammar
+/// validation has passed, and new in-flight GPU state has been installed on `s`. Routes all
+/// terminal outcomes through `seq_finish_or_queue` and returns `(kept_seq, sent_any)`.
+priv fn deliver_token(
+    model: core.LoadedModel,
+    mut cache: EngineCache,
+    move s: SeqState,
+    id: u32,
+    computed: u64,
+    capacity: u64,
+    allow_commit: bool,
+) -> (Option<SeqState>, bool) needs { core.ModelRunner } {
+    let has_lookahead = !s.gpu_idle()
     s.generated_count += 1u32
     if model.meta.is_eos(id) {
-        let (outcome, _) = enqueue_or_send(mut s, TokenEvent.Done {
-            reason: .Stop,
-            completion_tokens: s.generated_count.to_u64(),
-            cached_tokens: s.cached_tokens,
-        })
         if has_lookahead {
             // The lookahead step already submitted `id` (EOS) into GPU KV/recurrent state.
             s.all_tokens.push(id)
-            s.pending_finish = true
-            if outcome is .Closed { s.pending_events.clear() }
-            return Option<SeqState>.Some(move s)
         }
-        if outcome is .Full {
-            s.pending_finish = true
-            return Option<SeqState>.Some(move s)
+        let ev = TokenEvent.Done {
+            reason: .Stop,
+            completion_tokens: s.generated_count.to_u64(),
+            cached_tokens: s.cached_tokens,
         }
-        seq_drop(move s, mut cache, model, true)
-        return Option<SeqState>.None
+        return seq_finish_or_queue(move s, Option<TokenEvent>.Some(move ev), allow_commit, mut cache, model)
     }
-    let (tok_outcome, _) = enqueue_or_send(mut s, TokenEvent.Token { id, cached_tokens: s.cached_tokens })
+    let (tok_outcome, tok_sent) = enqueue_or_send(mut s, TokenEvent.Token { id, cached_tokens: s.cached_tokens })
     if tok_outcome is .Closed {
         if has_lookahead {
             s.all_tokens.push(id)
-            s.pending_finish = true
-            s.pending_events.clear()
-            return Option<SeqState>.Some(move s)
         }
-        seq_drop(move s, mut cache, model, true)
-        return Option<SeqState>.None
+        let (kept, fin_sent) = seq_finish_or_queue(move s, Option<TokenEvent>.None, allow_commit, mut cache, model)
+        return (move kept, tok_sent || fin_sent)
     }
     if s.generated_count >= s.max_new_tokens || computed >= capacity {
-        let (done_outcome, _) = enqueue_or_send(mut s, TokenEvent.Done {
+        if has_lookahead {
+            s.all_tokens.push(id)
+        }
+        let ev = TokenEvent.Done {
             reason: .Length,
             completion_tokens: s.generated_count.to_u64(),
             cached_tokens: s.cached_tokens,
-        })
-        if has_lookahead {
-            s.all_tokens.push(id)
-            s.pending_finish = true
-            if done_outcome is .Closed { s.pending_events.clear() }
-            return Option<SeqState>.Some(move s)
         }
-        if done_outcome is .Full {
-            s.pending_finish = true
-            return Option<SeqState>.Some(move s)
-        }
-        seq_drop(move s, mut cache, model, true)
-        return Option<SeqState>.None
+        let (kept, fin_sent) = seq_finish_or_queue(move s, Option<TokenEvent>.Some(move ev), allow_commit, mut cache, model)
+        return (move kept, tok_sent || fin_sent)
     }
     s.all_tokens.push(id)
-    Option<SeqState>.Some(move s)
+    (Option<SeqState>.Some(move s), tok_sent)
 }
 
 priv fn fail_all_running(
@@ -2897,140 +2915,134 @@ priv fn fail_all_running(
     msg: str,
     mut cache: EngineCache,
     model: core.LoadedModel,
-) needs { core.ModelRunner } {
+) -> bool needs { core.ModelRunner } {
+    let sent = false
     let failed = std.mem.replace(mut running, Vec.new_linear<SeqState>())
     std.Vec.drain_with(move failed, { move s =>
         s.step_tokens = 0u32
         s.sample_slot = -1i32
         s.next_slot = -1i32
         s.in_pending_ticket = false
-        if s.pending_finish {
-            seq_release_resources(mut s, mut cache, model, false)
-            running.push_linear(move s)
-        } else if seq_fail_or_queue(move s, msg.clone(), mut cache, model) is .Some(kept) {
-            running.push_linear(move kept)
+        let recorded_err = std.mem.replace(mut s.pending_error, Option<str>.None)
+        let ev = if s.pending_finish || is_cancelled(s.cancel) {
+            Option<TokenEvent>.None
+        } else {
+            let reason = match recorded_err {
+                .Some(e) => e
+                .None => msg.clone()
+            }
+            Option<TokenEvent>.Some(TokenEvent.Failed { msg: reason })
+        }
+        let (kept, delivered) = seq_finish_or_queue(move s, move ev, false, mut cache, model)
+        if delivered { sent = true }
+        if move kept is .Some(k) {
+            running.push_linear(move k)
         }
     })
+    sent
 }
 
 priv fn retire(
     model: core.LoadedModel,
     mut cache: EngineCache,
     mut running: Vec<SeqState>,
+    move prev_staged: Vec<StagedPublish>,
     out: [u32],
     capacity: u64,
     submit_error: Option<str>,
 ) -> bool needs { core.ModelRunner } {
+    // Validate constrained samples before committing staged prefixes in a single pass so
+    // grammar-rejected steps never publish prefixes or leak staged checkpoints.
+    validate_sampled_grammars(mut running, out)
+    commit_staged_publishes(move prev_staged, mut running, mut cache, model)
+
     let sent = false
     let old = std.mem.replace(mut running, Vec.new_linear<SeqState>())
     std.Vec.drain_with(move old, { move s =>
-        let submitted_cur = s.step_tokens > 0u32 && submit_error.is_none()
-        let eff_next_slot = if submit_error.is_none() { s.next_slot } else { -1i32 }
-        if is_cancelled(s.cancel) {
-            if eff_next_slot < 0i32 && !submitted_cur {
-                let had_failed_submit = submit_error.is_some()
-                s.step_tokens = 0u32
-                s.sample_slot = -1i32
-                s.next_slot = -1i32
-                s.in_pending_ticket = false
-                let commit = !had_failed_submit && s.num_computed > 0u32 && !s.resources_released
-                seq_drop(move s, mut cache, model, commit)
-                return
-            }
-            // Wait for any already-submitted GPU step (including non-sampling prefill chunks)
-            // to be verified by `collect_step` before releasing or committing blocks.
-            s.num_computed += s.step_tokens
-            s.step_tokens = 0u32
-            s.sample_slot = eff_next_slot
-            s.next_slot = -1i32
-            s.in_pending_ticket = true
-            s.pending_finish = true
-            s.pending_events.clear()
-            running.push_linear(move s)
-            return
-        }
-        if s.media_error is .Some(msg) {
-            let reason = msg.clone()
-            s.step_tokens = 0u32
-            s.sample_slot = eff_next_slot
-            s.next_slot = -1i32
-            s.in_pending_ticket = submitted_cur
-            if seq_fail_or_queue(move s, reason, mut cache, model) is .Some(kept) {
-                running.push_linear(move kept)
-            }
-            sent = true
-            return
-        }
-        if s.grammar_error is .Some(msg) {
-            let reason = msg.clone()
-            s.step_tokens = 0u32
-            s.sample_slot = eff_next_slot
-            s.next_slot = -1i32
-            s.in_pending_ticket = submitted_cur
-            if seq_fail_or_queue(move s, reason, mut cache, model) is .Some(kept) {
-                running.push_linear(move kept)
-            }
-            sent = true
-            return
-        }
-        if s.pending_finish {
-            let (outcome, flushed) = flush_pending_events(mut s)
-            if flushed { sent = true }
-            s.step_tokens = 0u32
-            s.sample_slot = eff_next_slot
-            s.next_slot = -1i32
-            s.in_pending_ticket = submitted_cur
-            if !s.in_pending_ticket && s.sample_slot < 0i32 {
-                if !(outcome is .Full) {
-                    let commit = submit_error.is_none() && !s.resources_released
-                    seq_drop(move s, mut cache, model, commit)
-                    return
-                }
-                let commit = submit_error.is_none() && !s.resources_released
-                seq_release_resources(mut s, mut cache, model, commit)
-            }
-            if outcome is .Closed {
-                s.pending_events.clear()
-            }
-            running.push_linear(move s)
-            return
-        }
-        if s.sample_slot >= 0i32 {
-            let id = out[s.sample_slot.to_u64()]
-            let computed = s.num_computed.to_u64()
-            let has_lookahead = submitted_cur || eff_next_slot >= 0i32
-            sent = true
-            let .Some(kept) = deliver_token(model, mut cache, move s, id, computed, capacity, has_lookahead) else {
-                return
-            }
-            s = move kept
-        }
-        if submit_error is .Some(msg) {
-            if s.step_tokens > 0u32 {
-                s.step_tokens = 0u32
-                s.sample_slot = -1i32
-                s.next_slot = -1i32
-                s.in_pending_ticket = false
-                if seq_fail_or_queue(move s, msg.clone(), mut cache, model) is .Some(kept) {
-                    running.push_linear(move kept)
-                }
-                sent = true
-                return
-            }
-        }
-        s.prev_computed = s.num_computed
-        s.num_computed += s.step_tokens
+        // 1. Consume the just-collected ticket and transition GPU in-flight state to the new step.
+        let old_sample_slot = s.sample_slot
+        let scheduled_tokens = s.step_tokens
+        let submitted_cur = scheduled_tokens > 0u32 && submit_error.is_none()
+        let new_sample_slot = if submit_error.is_none() { s.next_slot } else { -1i32 }
+        let failed_submit = scheduled_tokens > 0u32 && submit_error.is_some()
+        let pending_err = std.mem.replace(mut s.pending_error, Option<str>.None)
+
         s.step_tokens = 0u32
-        s.sample_slot = eff_next_slot
+        s.sample_slot = new_sample_slot
         s.next_slot = -1i32
         s.in_pending_ticket = submitted_cur
-        if s.pending_finish && !s.in_pending_ticket && s.sample_slot < 0i32 {
-            seq_release_resources(mut s, mut cache, model, true)
-            if s.pending_events.is_empty() {
-                seq_drop(move s, mut cache, model, false)
-                return
+
+        // 2. Cancellation takes precedence; wait for any newly submitted GPU step and never commit after failure.
+        if is_cancelled(s.cancel) {
+            if submitted_cur {
+                s.prev_computed = s.num_computed
+                s.num_computed += scheduled_tokens
             }
+            let allow_commit = if s.pending_finish {
+                s.commit_on_finish && submit_error.is_none()
+            } else {
+                submit_error.is_none() && pending_err.is_none() &&
+                    s.num_computed > 0u32 && s.all_tokens.len() >= s.num_computed.to_u64()
+            }
+            let (kept, delivered) = seq_finish_or_queue(move s, Option<TokenEvent>.None, allow_commit, mut cache, model)
+            if delivered { sent = true }
+            if move kept is .Some(k) { running.push_linear(move k) }
+            return
         }
+
+        // 3. Sequences already in terminal state only flush buffered events and release once GPU is idle.
+        if s.pending_finish {
+            let allow_commit = s.commit_on_finish && submit_error.is_none()
+            let (kept, delivered) = seq_finish_or_queue(move s, Option<TokenEvent>.None, allow_commit, mut cache, model)
+            if delivered { sent = true }
+            if move kept is .Some(k) { running.push_linear(move k) }
+            return
+        }
+
+        // 4. Deliver any valid sampled token from the just-collected ticket before next-step errors.
+        if old_sample_slot >= 0i32 && pending_err.is_none() {
+            let id = out[old_sample_slot.to_u64()]
+            let computed = s.num_computed.to_u64()
+            let allow_commit = submit_error.is_none()
+            let (kept_opt, delivered) = deliver_token(model, mut cache, move s, id, computed, capacity, allow_commit)
+            if delivered { sent = true }
+            let .Some(kept) = move kept_opt else { return }
+            s = move kept
+        }
+
+        // 5. Advance computed position for the newly submitted step (even if step 4 finished with lookahead).
+        if submitted_cur {
+            s.prev_computed = s.num_computed
+            s.num_computed += scheduled_tokens
+        }
+
+        // 6. Never append a second terminal event once step 4 has finalized the sequence.
+        if s.pending_finish {
+            running.push_linear(move s)
+            return
+        }
+
+        // 7. Single failure exit for media/grammar errors (media takes priority) and failed submit_step.
+        let fail_msg: Option<str> = if pending_err is .Some(msg) {
+            Option<str>.Some(msg)
+        } else if failed_submit {
+            submit_error.clone()
+        } else {
+            Option<str>.None
+        }
+        if fail_msg is .Some(msg) {
+            let (kept, delivered) = seq_finish_or_queue(
+                move s,
+                Option<TokenEvent>.Some(TokenEvent.Failed { msg }),
+                false,
+                mut cache,
+                model,
+            )
+            if delivered { sent = true }
+            if move kept is .Some(k) { running.push_linear(move k) }
+            return
+        }
+
         running.push_linear(move s)
     })
     sent
@@ -3059,11 +3071,10 @@ priv fn drain_pending_step(
     }
     if err is .Some(msg) {
         drop_staged_publishes(move prev_staged, mut cache, model)
-        fail_all_running(mut running, msg, mut cache, model)
-        return (true, true)
+        let sent = fail_all_running(mut running, msg, mut cache, model)
+        return (sent, true)
     }
-    commit_staged_publishes(move prev_staged, mut running, mut cache, model)
-    let retired = retire(model, mut cache, mut running, out.view_of(), capacity, .None)
+    let retired = retire(model, mut cache, mut running, move prev_staged, out.view_of(), capacity, .None)
     (retired, false)
 }
 
@@ -3162,7 +3173,7 @@ priv fn batch_wants_speculation(
     }
     for i in 0u64..b {
         let s = running[i]
-        if is_cancelled(s.cancel) || s.media_error.is_some() || s.grammar_error.is_some() ||
+        if is_cancelled(s.cancel) || s.pending_error.is_some() ||
             s.media_pending || s.grammar.is_some() || !s.pending_events.is_empty() || s.pending_finish {
             return false
         }
@@ -3223,7 +3234,7 @@ priv fn plan_speculative_widths(
 
     for i in 0u64..b {
         let s = running[i]
-        if is_cancelled(s.cancel) || s.media_error.is_some() || s.grammar_error.is_some() ||
+        if is_cancelled(s.cancel) || s.pending_error.is_some() ||
             s.media_pending || s.grammar.is_some() || !s.pending_events.is_empty() || s.pending_finish ||
             s.sample_slot >= 0i32 || s.generated_count == 0u32 {
             return []
@@ -3271,6 +3282,26 @@ priv fn plan_speculative_widths(
         return aligned
     }
     widths
+}
+
+priv fn finish_spec_seq(
+    move seq: SeqState,
+    out_tokens: [u32],
+    qs: u64,
+    k: u64,
+    pos: u64,
+    count: u64,
+    move ev: Option<TokenEvent>,
+    mut cache: EngineCache,
+    model: core.LoadedModel,
+) -> (Option<SeqState>, bool) needs { core.ModelRunner } {
+    // GPU committed anchor + `out_tokens[qs .. qs + count - 1]`. Match that exact length for cache.
+    let end_j = if count > 0u64 { count - 1u64 } else { 0u64 }
+    for j in k..end_j {
+        seq.all_tokens.push(out_tokens[qs + j])
+    }
+    seq.num_computed = (pos + count).to_u32()
+    seq_finish_or_queue(move seq, move ev, true, mut cache, model)
 }
 
 /// Executes one general speculative round (`B >= 1`, `T == 0` and `T > 0`, post-vision decode)
@@ -3343,8 +3374,7 @@ priv fn run_speculative_round(
         model.submit_speculative_round(spec_batch)?
     } catch {
         e => {
-            fail_all_running(mut running, "$e", mut cache, model)
-            return true
+            return fail_all_running(mut running, "$e", mut cache, model)
         }
     }
 
@@ -3369,8 +3399,7 @@ priv fn run_speculative_round(
         e => Option<str>.Some("$e")
     }
     if collect_err is .Some(msg) {
-        fail_all_running(mut running, msg, mut cache, model)
-        return true
+        return fail_all_running(mut running, msg, mut cache, model)
     }
 
     // Record verification counters even if delivery stops early at EOS or disconnect.
@@ -3396,74 +3425,61 @@ priv fn run_speculative_round(
         // Speculative round invalidates ordinary token relay slot.
         s.sample_slot = -1i32
         s.next_slot = -1i32
+        s.in_pending_ticket = false
 
         let cur = Option<SeqState>.Some(move s)
         let stopped_early = false
         for k in 0u64..count {
             let .Some(seq) = std.mem.replace(mut cur, Option<SeqState>.None) else { break }
             if is_cancelled(seq.cancel) {
-                // Commit GPU-computed tokens `[0..pos+count)` to cache before dropping.
-                for j in k..(if count > 0u64 { count - 1u64 } else { 0u64 }) {
-                    seq.all_tokens.push(out_tokens[qs + j])
-                }
-                seq.num_computed = (pos + count).to_u32()
-                seq_drop(move seq, mut cache, model, true)
+                let (kept, _) = finish_spec_seq(
+                    move seq, out_tokens.view_of(), qs, k, pos, count, Option<TokenEvent>.None, mut cache, model,
+                )
+                let prev = std.mem.replace(mut cur, move kept)
+                if move prev is .Some(extra) { seq_drop(move extra, mut cache, model, false) }
                 stopped_early = true
                 break
             }
-            sent = true
             let tok = out_tokens[qs + k]
             seq.generated_count += 1u32
             if model.meta.is_eos(tok) {
-                let (outcome, _) = enqueue_or_send(mut seq, TokenEvent.Done {
+                let ev = TokenEvent.Done {
                     reason: .Stop,
                     completion_tokens: seq.generated_count.to_u64(),
                     cached_tokens: seq.cached_tokens,
-                })
-                // GPU committed anchor + `out_tokens[qs .. qs + count - 1]`. Match that exact length for cache!
-                for j in k..(if count > 0u64 { count - 1u64 } else { 0u64 }) {
-                    seq.all_tokens.push(out_tokens[qs + j])
                 }
-                seq.num_computed = (pos + count).to_u32()
-                if outcome is .Full {
-                    seq.pending_finish = true
-                    seq_release_resources(mut seq, mut cache, model, true)
-                    let prev = std.mem.replace(mut cur, Option<SeqState>.Some(move seq))
-                    if move prev is .Some(extra) { seq_drop(move extra, mut cache, model, false) }
-                } else {
-                    seq_drop(move seq, mut cache, model, true)
-                }
+                let (kept, delivered) = finish_spec_seq(
+                    move seq, out_tokens.view_of(), qs, k, pos, count, Option<TokenEvent>.Some(move ev), mut cache, model,
+                )
+                if delivered { sent = true }
+                let prev = std.mem.replace(mut cur, move kept)
+                if move prev is .Some(extra) { seq_drop(move extra, mut cache, model, false) }
                 stopped_early = true
                 break
             }
-            let (tok_outcome, _) = enqueue_or_send(mut seq, TokenEvent.Token { id: tok, cached_tokens: seq.cached_tokens })
+            let (tok_outcome, tok_sent) = enqueue_or_send(mut seq, TokenEvent.Token { id: tok, cached_tokens: seq.cached_tokens })
+            if tok_sent { sent = true }
             if tok_outcome is .Closed {
-                for j in k..(if count > 0u64 { count - 1u64 } else { 0u64 }) {
-                    seq.all_tokens.push(out_tokens[qs + j])
-                }
-                seq.num_computed = (pos + count).to_u32()
-                seq_drop(move seq, mut cache, model, true)
+                let (kept, _) = finish_spec_seq(
+                    move seq, out_tokens.view_of(), qs, k, pos, count, Option<TokenEvent>.None, mut cache, model,
+                )
+                let prev = std.mem.replace(mut cur, move kept)
+                if move prev is .Some(extra) { seq_drop(move extra, mut cache, model, false) }
                 stopped_early = true
                 break
             }
             if seq.generated_count >= seq.max_new_tokens || (pos + k + 1u64) >= capacity {
-                let (done_outcome, _) = enqueue_or_send(mut seq, TokenEvent.Done {
+                let ev = TokenEvent.Done {
                     reason: .Length,
                     completion_tokens: seq.generated_count.to_u64(),
                     cached_tokens: seq.cached_tokens,
-                })
-                for j in k..(if count > 0u64 { count - 1u64 } else { 0u64 }) {
-                    seq.all_tokens.push(out_tokens[qs + j])
                 }
-                seq.num_computed = (pos + count).to_u32()
-                if done_outcome is .Full {
-                    seq.pending_finish = true
-                    seq_release_resources(mut seq, mut cache, model, true)
-                    let prev = std.mem.replace(mut cur, Option<SeqState>.Some(move seq))
-                    if move prev is .Some(extra) { seq_drop(move extra, mut cache, model, false) }
-                } else {
-                    seq_drop(move seq, mut cache, model, true)
-                }
+                let (kept, delivered) = finish_spec_seq(
+                    move seq, out_tokens.view_of(), qs, k, pos, count, Option<TokenEvent>.Some(move ev), mut cache, model,
+                )
+                if delivered { sent = true }
+                let prev = std.mem.replace(mut cur, move kept)
+                if move prev is .Some(extra) { seq_drop(move extra, mut cache, model, false) }
                 stopped_early = true
                 break
             }
@@ -3537,7 +3553,7 @@ priv fn step_once(
         if pending.is_some() {
             let (dw, had_err) = drain_pending_step(model, mut cache, mut running, mut out, mut pending, capacity)
             drained_woke = dw
-            if had_err { return true }
+            if had_err { return dw || flushed }
             let f2 = flush_running_pending(mut running, mut cache, model)
             flushed = flushed || f2
             // Wake HTTP reactor immediately so the first prefill token flushes while GPU runs round 1.
@@ -3570,7 +3586,7 @@ priv fn step_once(
         can_admit_more(running, admit_limit, cfg.max_concurrent) &&
         (cache.policy.needs_state_anchor() || cache.state_pool_ok || !cache.pending_staged.is_empty()) {
         let (dw, had_err) = drain_pending_step(model, mut cache, mut running, mut out, mut pending, capacity)
-        if had_err { return true }
+        if had_err { return dw || flushed }
         if dw { flushed = true }
         if flush_running_pending(mut running, mut cache, model) { flushed = true }
         admit_limit = effective_max_concurrent(running, model, cfg, mut cache, true)
@@ -3646,11 +3662,10 @@ priv fn step_once(
         drop_staged_publishes(move prev_staged, mut cache, model)
         let rem_staged = std.mem.replace(mut cache.pending_staged, Vec.new_linear<StagedPublish>())
         drop_staged_publishes(move rem_staged, mut cache, model)
-        fail_all_running(mut running, msg, mut cache, model)
-        return true
+        let failed_sent = fail_all_running(mut running, msg, mut cache, model)
+        return failed_sent || sent
     }
-    commit_staged_publishes(move prev_staged, mut running, mut cache, model)
-    let retired = retire(model, mut cache, mut running, out.view_of(), capacity, submit_error)
+    let retired = retire(model, mut cache, mut running, move prev_staged, out.view_of(), capacity, submit_error)
     if submit_error.is_none() && pending.is_some() {
         stage_pending_publishes(mut running, mut cache, model)
     }
