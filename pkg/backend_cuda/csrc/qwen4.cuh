@@ -461,12 +461,9 @@ __global__ void gather_streams_kernel(
     }
 }
 
-__device__ __forceinline__ float hc_dot_vec8_f32_f16(float4 x0, float4 x1, uint4 w) {
-    const __half2* hw = reinterpret_cast<const __half2*>(&w);
-    float2 f0 = __half22float2(hw[0]);
-    float2 f1 = __half22float2(hw[1]);
-    float2 f2 = __half22float2(hw[2]);
-    float2 f3 = __half22float2(hw[3]);
+__device__ __forceinline__ float hc_dot_vec8_unpacked(
+    float4 x0, float4 x1, float2 f0, float2 f1, float2 f2, float2 f3
+) {
     float acc = fmaf(x0.x, f0.x, 0.0f);
     acc = fmaf(x0.y, f0.y, acc);
     acc = fmaf(x0.z, f1.x, acc);
@@ -476,6 +473,14 @@ __device__ __forceinline__ float hc_dot_vec8_f32_f16(float4 x0, float4 x1, uint4
     acc = fmaf(x1.z, f3.x, acc);
     acc = fmaf(x1.w, f3.y, acc);
     return acc;
+}
+
+__device__ __forceinline__ float hc_dot_vec8_u4(float4 x0, float4 x1, uint4 w) {
+    const __half2* hw = reinterpret_cast<const __half2*>(&w);
+    return hc_dot_vec8_unpacked(
+        x0, x1,
+        __half22float2(hw[0]), __half22float2(hw[1]),
+        __half22float2(hw[2]), __half22float2(hw[3]));
 }
 
 // Grouped RMSNorm over [T, HC, H] with zero-init (1 + w) weight.
@@ -602,7 +607,7 @@ __global__ void gr_down_silu_inject_kernel(
             int t = t0 + m;
             if (MT == 1 || t < T) {
                 const float4* xf4 = reinterpret_cast<const float4*>(normed_f32 + static_cast<size_t>(t) * flat_dim);
-                acc[m] += hc_dot_vec8_f32_f16(xf4[i * 2], xf4[i * 2 + 1], wv);
+                acc[m] += hc_dot_vec8_u4(xf4[i * 2], xf4[i * 2 + 1], wv);
             }
         }
     }
@@ -679,10 +684,10 @@ __global__ void gr_up_collapse_r256_kernel(
             for (int m = 0; m < MT; ++m) {
                 int t = t0 + m;
                 if (MT == 1 || t < T) {
-                    float l0 = warp_reduce_sum(hc_dot_vec8_f32_f16(tv[m][0], tv[m][1], w0));
-                    float l1 = warp_reduce_sum(hc_dot_vec8_f32_f16(tv[m][0], tv[m][1], w1));
-                    float l2 = warp_reduce_sum(hc_dot_vec8_f32_f16(tv[m][0], tv[m][1], w2));
-                    float l3 = warp_reduce_sum(hc_dot_vec8_f32_f16(tv[m][0], tv[m][1], w3));
+                    float l0 = warp_reduce_sum(hc_dot_vec8_u4(tv[m][0], tv[m][1], w0));
+                    float l1 = warp_reduce_sum(hc_dot_vec8_u4(tv[m][0], tv[m][1], w1));
+                    float l2 = warp_reduce_sum(hc_dot_vec8_u4(tv[m][0], tv[m][1], w2));
+                    float l3 = warp_reduce_sum(hc_dot_vec8_u4(tv[m][0], tv[m][1], w3));
                     if (lane == 0) {
                         size_t base = static_cast<size_t>(t) * 4 * H + d;
                         float g0 = 1.0f / (1.0f + expf(-l0));
@@ -707,7 +712,7 @@ __global__ void gr_up_collapse_r256_kernel(
                 for (int m = 0; m < MT; ++m) {
                     int t = t0 + m;
                     if (MT == 1 || t < T) {
-                        float lh = warp_reduce_sum(hc_dot_vec8_f32_f16(tv[m][0], tv[m][1], wh));
+                        float lh = warp_reduce_sum(hc_dot_vec8_u4(tv[m][0], tv[m][1], wh));
                         if (lane == 0) {
                             float gh = 1.0f / (1.0f + expf(-lh));
                             acc[m] += gh * normed_f32[(static_cast<size_t>(t) * HC + h) * H + d];
@@ -786,25 +791,6 @@ __global__ void gr_inject_kernel(
     }
 }
 
-__global__ void gr_apply_kernel(
-    float* __restrict__ streams,   // [T, HC, H]
-    const float* __restrict__ y,   // [T, H]
-    const float* __restrict__ post,// [T, HC]
-    int T, int HC, int H
-) {
-    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    size_t total = static_cast<size_t>(T) * H;
-    if (idx >= total) return;
-    int t = static_cast<int>(idx / H);
-    int d = static_cast<int>(idx % H);
-    float yv = y[idx];
-    const float* pt = post + static_cast<size_t>(t) * HC;
-    float* st = streams + static_cast<size_t>(t) * HC * H + d;
-    for (int h = 0; h < HC; ++h) {
-        st[static_cast<size_t>(h) * H] += pt[h] * yv;
-    }
-}
-
 __device__ __forceinline__ float4 add_scaled(float4 v, float scale, float4 y) {
     return make_float4(fmaf(scale, y.x, v.x), fmaf(scale, y.y, v.y),
                        fmaf(scale, y.z, v.z), fmaf(scale, y.w, v.w));
@@ -865,7 +851,6 @@ __global__ void ple_dequant_kernel(
 ) {
     int row_idx = blockIdx.x; // 0 .. T * num_heads - 1
     int i = threadIdx.x;      // 0 .. head_dim - 1
-    if (i >= head_dim) return;
     int head = row_idx % num_heads;
     const uint16_t* r = packed + static_cast<size_t>(row_idx) * row_words;
     float scale = __half2float(__ushort_as_half(r[0]));
@@ -1669,7 +1654,6 @@ __global__ void gdn_gated_rmsnorm_kernel(
     int t = blockIdx.x;
     int hv = blockIdx.y;
     int d = threadIdx.x;
-    if (d >= DV) return;
     size_t idx = (static_cast<size_t>(t) * NV + hv) * DV + d;
     float x = core_out[idx];
     float sq = warp_reduce_sum(x * x);
@@ -1873,7 +1857,6 @@ __global__ void qsa_stage_rope_q_kernel(
     int t = blockIdx.x;
     int h = blockIdx.y; // 0..H_idx-1 -> Q
     int d = threadIdx.x;
-    if (d >= DK) return;
 
     const fp16* row = idx_qk + static_cast<size_t>(t) * (H_idx + 1) * DK;
     ushort2 hw = image_grid ? image_grid[t] : make_ushort2(0, 0);
@@ -2651,29 +2634,16 @@ __global__ void moe_router_logits_kernel(
     #pragma unroll
     for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
 
-    if ((H & 7) == 0) {
-        const int vec_h = H >> 3;
-        const uint4* wr4 = reinterpret_cast<const uint4*>(wr);
-        for (int i = tid; i < vec_h; i += BLOCK) {
-            uint4 wv = wr4[i];
-            #pragma unroll
-            for (int m = 0; m < MT; ++m) {
-                int t = t0 + m;
-                if (t < T) {
-                    uint4 xv = reinterpret_cast<const uint4*>(x + static_cast<size_t>(t) * H)[i];
-                    acc[m] += moe_dot_vec8(xv, wv);
-                }
-            }
-        }
-    } else {
-        for (int d = tid; d < H; d += BLOCK) {
-            float wv = __half2float(wr[d]);
-            #pragma unroll
-            for (int m = 0; m < MT; ++m) {
-                int t = t0 + m;
-                if (t < T) {
-                    acc[m] = fmaf(__half2float(x[static_cast<size_t>(t) * H + d]), wv, acc[m]);
-                }
+    const int vec_h = H >> 3;
+    const uint4* wr4 = reinterpret_cast<const uint4*>(wr);
+    for (int i = tid; i < vec_h; i += BLOCK) {
+        uint4 wv = wr4[i];
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            int t = t0 + m;
+            if (t < T) {
+                uint4 xv = reinterpret_cast<const uint4*>(x + static_cast<size_t>(t) * H)[i];
+                acc[m] += moe_dot_vec8(xv, wv);
             }
         }
     }
@@ -3424,7 +3394,6 @@ struct Engine {
     // into [T, dflash_num_taps * H] bf16; capture index == num_hidden_layers taps final_mixer,
     // matching SGLang Qwen4ExpModel.set_dflash_layers_to_capture). Zero overhead when disabled.
     static constexpr int MAX_DFLASH_TAPS = 8;
-    uint64_t dflash_tap_mask = 0;
     int dflash_num_taps = 0;
     int dflash_tap_slot[64];
     int dflash_final_tap_slot = -1;
@@ -3436,7 +3405,6 @@ struct Engine {
             throw std::runtime_error("dflash tap count must be in [0, MAX_DFLASH_TAPS]");
         }
         if (count == 0) {
-            dflash_tap_mask = 0;
             dflash_num_taps = 0;
             std::fill_n(dflash_tap_slot, 64, -1);
             dflash_final_tap_slot = -1;
@@ -3451,7 +3419,6 @@ struct Engine {
         if ((model_cfg.hidden_size & 7u) != 0u) {
             throw std::runtime_error("dflash taps require hidden_size % 8 == 0");
         }
-        uint64_t new_mask = 0;
         int new_slots[64];
         std::fill_n(new_slots, 64, -1);
         int new_final_slot = -1;
@@ -3467,13 +3434,11 @@ struct Engine {
             if (lid > model_cfg.num_hidden_layers || lid >= 64u) {
                 throw std::runtime_error("dflash tap layer_id out of range");
             }
-            if (((new_mask >> lid) & 1ULL) != 0) {
+            if (new_slots[lid] >= 0) {
                 throw std::runtime_error("duplicate layer_id in dflash taps");
             }
-            new_mask |= (1ULL << lid);
             new_slots[lid] = i;
         }
-        dflash_tap_mask = new_mask;
         dflash_num_taps = count;
         std::copy_n(new_slots, 64, dflash_tap_slot);
         dflash_final_tap_slot = new_final_slot;
@@ -3556,7 +3521,6 @@ struct Engine {
     int qsa_sparse_threshold = 0;
     uint32_t qsa_effective_cap = 0;
     int qsa_hist_len = 0;
-    static constexpr int QSA_CHUNK_TOKENS = qwen4_kv::QSA_CHUNK_TOKENS_DEFAULT;
     int qsa_chunk_tokens() const {
         const size_t max_pools = std::max<size_t>(1, qsa_effective_cap / cfg.indexer_compress_ratio);
         return qwen4_kv::qsa_chunk_tokens(tiered_kv_active(), max_pools);
@@ -3883,7 +3847,7 @@ struct Engine {
         if (compute_suh_rms && moe_int8_compatible(tab)) {
             tab.suh_rms.ensure(n * sizeof(float));
             moe_int8_suh_rms_kernel<<<static_cast<unsigned>(n), 256, 0, stream>>>(
-                tab.suh.as<const fp16*>(), tab.suh_rms.as<float>(), static_cast<int>(n), 2048);
+                tab.suh.as<const fp16*>(), tab.suh_rms.as<float>(), 2048);
             check_cuda(cudaGetLastError(), "moe_int8_suh_rms_kernel");
         }
 
@@ -4147,9 +4111,6 @@ struct Engine {
         }
 
         // Fast-fail host pinned RAM check before uploading weights or allocating any tiered layer.
-        if (tiered_kv_active() && tiered_kv_blocks >= num_kv_blocks) {
-            tiered_kv_blocks = 0;
-        }
         if (tiered_kv_active()) {
             size_t planned_full = 0;
             for (uint32_t l = 0; l < model_cfg.num_hidden_layers; ++l) {
@@ -4265,9 +4226,6 @@ struct Engine {
         check_cuda(cudaMemcpy(st.sin_cache.ptr, host_sin.data(), rope_elems * sizeof(fp16), cudaMemcpyHostToDevice), "upload qwen4 sin");
 
         // KV cache only for full_attention layers!
-        if (tiered_kv_active() && tiered_kv_blocks >= num_kv_blocks) {
-            tiered_kv_blocks = 0;
-        }
         if (tiered_kv_active()) {
             st.k_cache.clear();
             st.v_cache.clear();
@@ -4737,15 +4695,8 @@ struct Engine {
 
     void run_gr_apply(cudaStream_t stream, float* streams, const float* y, const float* post,
                       int T, int HC, int H, const char* tag) {
-        if ((H & 3) == 0 &&
-            (reinterpret_cast<uintptr_t>(streams) & 15) == 0 &&
-            (reinterpret_cast<uintptr_t>(y) & 15) == 0) {
-            size_t total = static_cast<size_t>(T) * HC * (H >> 2);
-            gr_apply_vec4_kernel<<<(total + 127) / 128, 128, 0, stream>>>(streams, y, post, T, HC, H);
-        } else {
-            size_t total = static_cast<size_t>(T) * H;
-            gr_apply_kernel<<<(total + 255) / 256, 256, 0, stream>>>(streams, y, post, T, HC, H);
-        }
+        size_t total = static_cast<size_t>(T) * HC * (H >> 2);
+        gr_apply_vec4_kernel<<<(total + 127) / 128, 128, 0, stream>>>(streams, y, post, T, HC, H);
         check_cuda(cudaGetLastError(), tag);
     }
 

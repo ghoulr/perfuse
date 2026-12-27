@@ -55,14 +55,6 @@ __device__ __forceinline__ void moe_small_stcg_f4(float* p, float4 v) {
                  : "memory");
 }
 
-__device__ __forceinline__ uint4 moe_small_ldcs_u4(const uint4* p) {
-    uint4 r;
-    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-                 : "l"(p));
-    return r;
-}
-
 __device__ __forceinline__ uint64_t moe_small_l2_evict_first() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint64_t policy;
@@ -635,7 +627,6 @@ void moe_small_t1_down_kernel(
     int32_t* __restrict__ counters,
     int K, int inputs, int outputs
 ) {
-    constexpr int WN = 8;
     constexpr int WK = 2;
     constexpr int step = 4 * Rate2;
     constexpr int step_u4 = step / 4;
@@ -857,7 +848,7 @@ void moe_small_batch_gate_up_kernel(
             trellis + (static_cast<size_t>(k0) * cols + first_col) * step) + lane;
 
         uint4 v;
-        if (Rate2 == 8 || lane < w_u4) v = moe_small_ldcs_u4(base_u4);
+        if (Rate2 == 8 || lane < w_u4) v = ld_global_cs_u4(base_u4);
 
         const uint64_t pk = (GROUP_MODE == 2) ? s_items_pk : items_pk;
         const int total_xf = 4 * cnt;
@@ -879,7 +870,7 @@ void moe_small_batch_gate_up_kernel(
         #pragma unroll 1
         for (int s = 0; s < 16; ++s) {
             uint4 v_nxt;
-            if (s + 1 < 16 && (Rate2 == 8 || lane < w_u4)) v_nxt = moe_small_ldcs_u4(base_u4 + static_cast<size_t>(s + 1) * k_stride_u4);
+            if (s + 1 < 16 && (Rate2 == 8 || lane < w_u4)) v_nxt = ld_global_cs_u4(base_u4 + static_cast<size_t>(s + 1) * k_stride_u4);
             const auto* p = reinterpret_cast<const uint32_t*>(smem.lp.x[s >> 3][is_up][r_idx] + (s & 7) * 16 + col);
             uint32_t a[4] = {p[0], p[0], p[4], p[4]};
             #pragma unroll
@@ -903,7 +894,7 @@ void moe_small_batch_gate_up_kernel(
             const uint4* base_u4 = reinterpret_cast<const uint4*>(
                 trellis + (static_cast<size_t>(k0) * cols + first_col) * step) + lane;
             uint4 v;
-            if (Rate2 == 8 || lane < w_u4) v = moe_small_ldcs_u4(base_u4);
+            if (Rate2 == 8 || lane < w_u4) v = ld_global_cs_u4(base_u4);
 
             const uint64_t pk = (GROUP_MODE == 2) ? s_items_pk : items_pk;
             for (int idx = warp_id; idx < 2 * cnt; idx += TOTAL_W) {
@@ -922,7 +913,7 @@ void moe_small_batch_gate_up_kernel(
             #pragma unroll 1
             for (int j = 0; j < 8; ++j) {
                 uint4 v_nxt;
-                if (j + 1 < 8 && (Rate2 == 8 || lane < w_u4)) v_nxt = moe_small_ldcs_u4(base_u4 + static_cast<size_t>(j + 1) * k_stride_u4);
+                if (j + 1 < 8 && (Rate2 == 8 || lane < w_u4)) v_nxt = ld_global_cs_u4(base_u4 + static_cast<size_t>(j + 1) * k_stride_u4);
                 const auto* p = reinterpret_cast<const uint32_t*>(sx + j * 16 + col);
                 uint32_t a[4] = {p[0], p[0], p[4], p[4]};
                 #pragma unroll
@@ -1247,7 +1238,7 @@ void moe_small_batch_down_kernel(
         cp_async_wait<1>();
         __syncthreads();
     } else {
-        if (lane < w_u4) v = moe_small_ldcs_u4(base_u4 + lane);
+        if (lane < w_u4) v = ld_global_cs_u4(base_u4 + lane);
         for (int r = 0; r < cnt; ++r) {
             const fp16* src = x_rot_d + static_cast<size_t>(moe_small_unpack_item(items_pk, r)) * inputs;
             for (int i = threadIdx.x * 4; i < inputs; i += blockDim.x * 4) {
@@ -1270,7 +1261,7 @@ void moe_small_batch_down_kernel(
         for (int i = 0; i < n_iters; ++i) {
             uint4 v_nxt;
             if (i + 1 < n_iters && lane < w_u4) {
-                v_nxt = moe_small_ldcs_u4(base_u4 + lane + static_cast<size_t>(i + 1) * k_stride_u4);
+                v_nxt = ld_global_cs_u4(base_u4 + lane + static_cast<size_t>(i + 1) * k_stride_u4);
             }
             const auto* p = reinterpret_cast<const uint32_t*>(sx + (k_first + i) * 16 + col);
             uint32_t a[4] = {p[0], p[0], p[4], p[4]};

@@ -131,7 +131,7 @@ function(add_perfuse_cuda_so_test name)
 endfunction()
 
 add_perfuse_cuda_so_test(qwen4_kv
-    qwen4_kv.cuh tiered_slot_cache.cuh qwen4_attn.cuh qwen4_ngram.cuh speculative_graph.cuh)
+    qwen4_kv.cuh tiered_slot_cache.cuh qwen4_mma.cuh qwen4_attn.cuh qwen4_ngram.cuh speculative_graph.cuh)
 add_perfuse_cuda_so_test(speculative
     sampling.cuh qwen4_ngram.cuh speculative_proposer.cuh perfuse_cuda_ops.h)
 add_perfuse_cuda_so_test(logit_mask logit_mask.cuh sampling.cuh)

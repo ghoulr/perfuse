@@ -8,36 +8,6 @@ namespace qwen4 {
 
 using fp16 = __half;
 
-__device__ __forceinline__ uint4 hc_ld_cs_u4(const uint4* p) {
-    uint4 v;
-    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(p));
-    return v;
-}
-
-__device__ __forceinline__ float hc_dot_vec8_unpacked(
-    float4 x0, float4 x1, float2 f0, float2 f1, float2 f2, float2 f3
-) {
-    float acc = fmaf(x0.x, f0.x, 0.0f);
-    acc = fmaf(x0.y, f0.y, acc);
-    acc = fmaf(x0.z, f1.x, acc);
-    acc = fmaf(x0.w, f1.y, acc);
-    acc = fmaf(x1.x, f2.x, acc);
-    acc = fmaf(x1.y, f2.y, acc);
-    acc = fmaf(x1.z, f3.x, acc);
-    acc = fmaf(x1.w, f3.y, acc);
-    return acc;
-}
-
-__device__ __forceinline__ float hc_dot_vec8_u4(float4 x0, float4 x1, uint4 w) {
-    const __half2* hw = reinterpret_cast<const __half2*>(&w);
-    return hc_dot_vec8_unpacked(
-        x0, x1,
-        __half22float2(hw[0]), __half22float2(hw[1]),
-        __half22float2(hw[2]), __half22float2(hw[3]));
-}
-
 __device__ __forceinline__ void hc_apply_norm_vec8(
     float4 v0, float4 v1, uint4 nw, float inv, float4& o0, float4& o1
 ) {
@@ -95,15 +65,15 @@ __global__ void gr_norm_down_t1_h2048_hc4_kernel(
 
         const uint4* wp = reinterpret_cast<const uint4*>(
             down_w + static_cast<size_t>(row) * 8192 + stream_off);
-        uint4 dwa = hc_ld_cs_u4(wp + h_tid);
-        uint4 dwb = hc_ld_cs_u4(wp + h_tid + 128);
+        uint4 dwa = ld_global_cs_u4(wp + h_tid);
+        uint4 dwb = ld_global_cs_u4(wp + h_tid + 128);
         uint4 iwa = make_uint4(0, 0, 0, 0);
         uint4 iwb = make_uint4(0, 0, 0, 0);
         if (do_inj) {
             const uint4* ip = reinterpret_cast<const uint4*>(
                 inject_w + static_cast<size_t>(row) * 8192 + stream_off);
-            iwa = hc_ld_cs_u4(ip + h_tid);
-            iwb = hc_ld_cs_u4(ip + h_tid + 128);
+            iwa = ld_global_cs_u4(ip + h_tid);
+            iwb = ld_global_cs_u4(ip + h_tid + 128);
         }
 
         const float4* sp = reinterpret_cast<const float4*>(streams + stream_off);
@@ -294,16 +264,16 @@ __global__ __launch_bounds__(512, FAST_1WAVE ? 1 : 2) void gr_norm_down_r8_h2048
         ? reinterpret_cast<const uint4*>(inject_w + static_cast<size_t>(row_blk) * 8192)
         : nullptr;
 
-    uint4 w0a = hc_ld_cs_u4(wp0 + ltid);
-    uint4 w0b = hc_ld_cs_u4(wp1 + ltid);
-    uint4 iw0 = do_inj ? hc_ld_cs_u4(injp + ltid) : make_uint4(0, 0, 0, 0);
+    uint4 w0a = ld_global_cs_u4(wp0 + ltid);
+    uint4 w0b = ld_global_cs_u4(wp1 + ltid);
+    uint4 iw0 = do_inj ? ld_global_cs_u4(injp + ltid) : make_uint4(0, 0, 0, 0);
     uint4 w1a = make_uint4(0, 0, 0, 0);
     uint4 w1b = make_uint4(0, 0, 0, 0);
     uint4 iw1 = make_uint4(0, 0, 0, 0);
     if constexpr (FAST_1WAVE) {
-        w1a = hc_ld_cs_u4(wp0 + 128 + ltid);
-        w1b = hc_ld_cs_u4(wp1 + 128 + ltid);
-        if (do_inj) iw1 = hc_ld_cs_u4(injp + 128 + ltid);
+        w1a = ld_global_cs_u4(wp0 + 128 + ltid);
+        w1b = ld_global_cs_u4(wp1 + 128 + ltid);
+        if (do_inj) iw1 = ld_global_cs_u4(injp + 128 + ltid);
     }
 
     // Exact 16-warp RMSNorm reduction matching gr_norm_vec4_kernel bitwise.
@@ -364,12 +334,12 @@ __global__ __launch_bounds__(512, FAST_1WAVE ? 1 : 2) void gr_norm_down_r8_h2048
         const int i = st * 128 + ltid;
         float4 y0 = s_normed[0][i];
         float4 y1 = s_normed[1][i];
-        uint4 wa = (st == 0) ? w0a : ((FAST_1WAVE && st == 1) ? w1a : hc_ld_cs_u4(wp0 + i));
-        uint4 wb = (st == 0) ? w0b : ((FAST_1WAVE && st == 1) ? w1b : hc_ld_cs_u4(wp1 + i));
+        uint4 wa = (st == 0) ? w0a : ((FAST_1WAVE && st == 1) ? w1a : ld_global_cs_u4(wp0 + i));
+        uint4 wb = (st == 0) ? w0b : ((FAST_1WAVE && st == 1) ? w1b : ld_global_cs_u4(wp1 + i));
         a0 += hc_dot_vec8_u4(y0, y1, wa);
         a1 += hc_dot_vec8_u4(y0, y1, wb);
         if (do_inj) {
-            uint4 iw = (st == 0) ? iw0 : ((FAST_1WAVE && st == 1) ? iw1 : hc_ld_cs_u4(injp + i));
+            uint4 iw = (st == 0) ? iw0 : ((FAST_1WAVE && st == 1) ? iw1 : ld_global_cs_u4(injp + i));
             ai += hc_dot_vec8_u4(y0, y1, iw);
         }
     }
@@ -413,9 +383,9 @@ __global__ __launch_bounds__(512, 2) void gr_down_rp8_h2048_hc4_kernel(
         const int i = st * 128 + ltid;
         float4 x0 = xf[i * 2];
         float4 x1 = xf[i * 2 + 1];
-        a0 += hc_dot_vec8_u4(x0, x1, hc_ld_cs_u4(wp0 + i));
-        a1 += hc_dot_vec8_u4(x0, x1, hc_ld_cs_u4(wp1 + i));
-        if (do_inj) ai += hc_dot_vec8_u4(x0, x1, hc_ld_cs_u4(injp + i));
+        a0 += hc_dot_vec8_u4(x0, x1, ld_global_cs_u4(wp0 + i));
+        a1 += hc_dot_vec8_u4(x0, x1, ld_global_cs_u4(wp1 + i));
+        if (do_inj) ai += hc_dot_vec8_u4(x0, x1, ld_global_cs_u4(injp + i));
     }
 
     hc_down_r8_epilogue(a0, a1, ai, row_blk, t, blk_inj, tmp_f32, post);
@@ -468,8 +438,8 @@ __global__ __launch_bounds__(128, 8) void gr_up_collapse_hw16_r256_hc4_kernel(
     #pragma unroll
     for (int h = 0; h < 4; ++h) {
         size_t ro = static_cast<size_t>(h * H + d) << 5;
-        uint4 wa = hc_ld_cs_u4(up4 + ro + hlane);
-        uint4 wb = hc_ld_cs_u4(up4 + ro + hlane + 16);
+        uint4 wa = ld_global_cs_u4(up4 + ro + hlane);
+        uint4 wb = ld_global_cs_u4(up4 + ro + hlane + 16);
         const __half2* ha = reinterpret_cast<const __half2*>(&wa);
         const __half2* hb = reinterpret_cast<const __half2*>(&wb);
         float2 a0 = __half22float2(ha[0]), a1 = __half22float2(ha[1]);
@@ -521,7 +491,7 @@ void gr_down_verify_h2048_hc4_kernel(
     for (int i = tid; i < 1024; i += 128) {
         uint4 v[4];
         #pragma unroll
-        for (int n = 0; n < 4; ++n) v[n] = hc_ld_cs_u4(weight + n * 1024 + i);
+        for (int n = 0; n < 4; ++n) v[n] = ld_global_cs_u4(weight + n * 1024 + i);
         #pragma unroll
         for (int t = 0; t < 4; ++t) {
             const auto* row = reinterpret_cast<const float4*>(x + (t + t0) * 8192 + i * 8);

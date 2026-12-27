@@ -86,11 +86,7 @@ __device__ __forceinline__ uint4 pack4_half2_to_uint4_coalesced(
     return out;
 }
 
-__device__ __forceinline__ int swiz128(int r, int c) {
-    return c ^ ((r & 7) << 3);
-}
-
-__device__ __forceinline__ int swiz64(int r, int c) {
+__device__ __forceinline__ int swiz_xor8(int r, int c) {
     return c ^ ((r & 7) << 3);
 }
 
@@ -218,8 +214,6 @@ __global__ void gdn_conv1d_update_state_kernel(
     const int slot = seq_slots[s];
     const bool reset = seq_resets[s] != 0;
     const int state_len = ksize - 1;
-
-    if (q_len == 0 && !reset) return;
 
     fp16* st = conv_state + (static_cast<size_t>(slot) * CH + c) * state_len;
     if (q_len >= state_len) {
@@ -377,7 +371,7 @@ __global__ void gdn_chunk_prep_d128_fp16_kernel(
         const int c8 = (idx & 15) * 8;
         const int src_bytes = (r < L) ? 16 : 0;
         const size_t off = (static_cast<size_t>(tok_start + (r < L ? r : 0)) * NK + hk) * HEAD_DIM + c8;
-        const int sc = swiz128(r, c8);
+        const int sc = swiz_xor8(r, c8);
         cp_async_cg_16_zfill(&buf0.H[r][sc], q_norm + off, src_bytes);
         cp_async_cg_16_zfill(&buf1.H[r][sc], k_norm + off, src_bytes);
     }
@@ -422,7 +416,7 @@ __global__ void gdn_chunk_prep_d128_fp16_kernel(
         #pragma unroll
         for (int kk = 0; kk < HEAD_DIM; kk += 16) {
             uint32_t qa0, qa1, qa2, qa3, ka0, ka1, ka2, ka3;
-            const int ac = swiz128(ar, kk + l_sub);
+            const int ac = swiz_xor8(ar, kk + l_sub);
             ldmatrix_x4(qa0, qa1, qa2, qa3, &buf0.H[ar][ac]);
             ldmatrix_x4(ka0, ka1, ka2, ka3, &buf1.H[ar][ac]);
             #pragma unroll
@@ -430,7 +424,7 @@ __global__ void gdn_chunk_prep_d128_fp16_kernel(
                 if (s < cnt) {
                     const int br = (nt0 + s) * 8 + (lane & 7);
                     uint32_t kb0, kb1;
-                    ldmatrix_x2(kb0, kb1, &buf1.H[br][swiz128(br, kk + b_sub)]);
+                    ldmatrix_x2(kb0, kb1, &buf1.H[br][swiz_xor8(br, kk + b_sub)]);
                     mma_m16n8k16_f16(acc_qk[s][0], acc_qk[s][1], acc_qk[s][2], acc_qk[s][3],
                                      qa0, qa1, qa2, qa3, kb0, kb1);
                     mma_m16n8k16_f16(acc_kk[s][0], acc_kk[s][1], acc_kk[s][2], acc_kk[s][3],
@@ -614,7 +608,7 @@ __global__ void gdn_chunk_prep_d128_fp16_kernel(
         const int src_bytes = (r < L) ? 16 : 0;
         const int r_safe = (r < L) ? r : 0;
         cp_async_cg_16_zfill(
-            &buf0.H[r][swiz128(r, c8)],
+            &buf0.H[r][swiz_xor8(r, c8)],
             qkv + static_cast<size_t>(tok_start + r_safe) * qkv_stride + 2 * k_dim + hv * HEAD_DIM + c8,
             src_bytes);
     }
@@ -654,7 +648,7 @@ __global__ void gdn_chunk_prep_d128_fp16_kernel(
         auto store_row = [&](int rr, float v) {
             float v_odd = __shfl_xor_sync(0xffffffff, v, 1);
             if ((c & 1) == 0) {
-                *reinterpret_cast<__half2*>(&sh_T16[rr][swiz64(rr, c)]) =
+                *reinterpret_cast<__half2*>(&sh_T16[rr][swiz_xor8(rr, c)]) =
                     pack_f32_to_fp16x2_finite(v, v_odd);
             }
         };
@@ -669,14 +663,14 @@ __global__ void gdn_chunk_prep_d128_fp16_kernel(
             const int c2 = (idx & 15) * 2;
             float tl0 = (c2 <= r) ? buf1.F[r][c2] : 0.0f;
             float tl1 = (c2 + 1 <= r) ? buf1.F[r][c2 + 1] : 0.0f;
-            *reinterpret_cast<__half2*>(&sh_T16[r][swiz64(r, c2)]) =
+            *reinterpret_cast<__half2*>(&sh_T16[r][swiz_xor8(r, c2)]) =
                 pack_f32_to_fp16x2_finite(tl0, tl1);
 
             const int br_r = 32 + r;
             const int br_c = 32 + c2;
             float br0 = (c2 <= r) ? buf1.F[br_r][br_c] : 0.0f;
             float br1 = (c2 + 1 <= r) ? buf1.F[br_r][br_c + 1] : 0.0f;
-            *reinterpret_cast<__half2*>(&sh_T16[br_r][swiz64(br_r, br_c)]) =
+            *reinterpret_cast<__half2*>(&sh_T16[br_r][swiz_xor8(br_r, br_c)]) =
                 pack_f32_to_fp16x2_finite(br0, br1);
         }
     }
@@ -702,7 +696,7 @@ __global__ void gdn_chunk_prep_d128_fp16_kernel(
         const int r = idx >> 4;
         const int c8 = (idx & 15) * 8;
         if (r < L) {
-            const int sc = swiz128(r, c8);
+            const int sc = swiz_xor8(r, c8);
             uint4 vv = *reinterpret_cast<const uint4*>(&buf0.H[r][sc]);
             *reinterpret_cast<uint4*>(&buf0.H[r][sc]) = scale_fp16x8_f32(vv, sh_beta[r]);
         }
@@ -713,7 +707,7 @@ __global__ void gdn_chunk_prep_d128_fp16_kernel(
         const int r = idx >> 4;
         const int c8 = (idx & 15) * 8;
         uint4 outp = (r < L) ? scale_fp16x8_f32(kv_reg[k], sh_beta[r] * sh_expG[r]) : make_uint4(0, 0, 0, 0);
-        *reinterpret_cast<uint4*>(&buf1.H[r][swiz128(r, c8)]) = outp;
+        *reinterpret_cast<uint4*>(&buf1.H[r][swiz_xor8(r, c8)]) = outp;
     }
     __syncthreads();
 
@@ -736,12 +730,12 @@ __global__ void gdn_chunk_prep_d128_fp16_kernel(
             for (int kk = 0; kk < k_limit; kk += 16) {
                 uint32_t a0, a1, a2, a3;
                 const int ar = rr + (lane & 15);
-                const int ac = swiz64(ar, kk + ((lane >> 4) * 8));
+                const int ac = swiz_xor8(ar, kk + ((lane >> 4) * 8));
                 ldmatrix_x4(a0, a1, a2, a3, &sh_T16[ar][ac]);
                 #pragma unroll
                 for (int nt2 = 0; nt2 < 4; ++nt2) {
                     const int br = kk + (lane & 15);
-                    const int bc = swiz128(br, d0 + nt2 * 16 + ((lane >> 4) * 8));
+                    const int bc = swiz_xor8(br, d0 + nt2 * 16 + ((lane >> 4) * 8));
                     uint32_t b0, b1, b2, b3;
                     ldmatrix_x4_trans(b0, b1, b2, b3, &B_mat[br][bc]);
                     mma_m16n8k16_f16(acc_t[nt2 * 2 + 0][0], acc_t[nt2 * 2 + 0][1],
@@ -825,19 +819,6 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
 
     float* st_base = state_pool + (static_cast<size_t>(slot) * NV + hv) * HEAD_DIM * HEAD_DIM;
 
-    // Idle slot (q_len == 0): only zero on the very first window (c_begin == 0) if reset is set.
-    if (seq_c0 == seq_c1) {
-        if (c_begin == 0 && seq_reset) {
-            for (int idx = tid; idx < HEAD_DIM * 16; idx += 256) {
-                int dk = idx >> 4;
-                int dv2 = (idx & 15) * 2;
-                *reinterpret_cast<float2*>(st_base + static_cast<size_t>(dk) * HEAD_DIM + dv_base + dv2) =
-                    make_float2(0.0f, 0.0f);
-            }
-        }
-        return;
-    }
-
     const int w_c0 = max(seq_c0, c_begin);
     const int w_c1 = min(seq_c1, c_end);
     if (w_c0 >= w_c1) return;
@@ -907,7 +888,7 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
             const int r = ld_r0 + k * 16;
             const int src_bytes = (r < L_ld) ? 16 : 0;
             const int r_safe = (r < L_ld) ? r : 0;
-            cp_async_cg_16_zfill(&sm.W[r][swiz128(r, ld_c8)],
+            cp_async_cg_16_zfill(&sm.W[r][swiz_xor8(r, ld_c8)],
                 w_src + static_cast<size_t>(r_safe) * HEAD_DIM + ld_c8, src_bytes);
         }
         {
@@ -921,7 +902,7 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
         for (int k = 0; k < 2; ++k) {
             const int r = l_r0 + k * 32;
             if (l_c8 < (((r >> 4) + 1) << 4)) {
-                cp_async_cg_16(&sm.Lmat[l_buf_idx][r][swiz64(r, l_c8)], l_src + r * 64 + l_c8);
+                cp_async_cg_16(&sm.Lmat[l_buf_idx][r][swiz_xor8(r, l_c8)], l_src + r * 64 + l_c8);
             }
         }
         cp_async_commit();
@@ -955,7 +936,7 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
         for (int k = 0; k < 4; ++k) {
             const int r = ld_r0 + k * 16;
             uint4 outp = (r < cm.len) ? scale_fp16x8_f32(q_reg[k], sc_q[k]) : make_uint4(0, 0, 0, 0);
-            *reinterpret_cast<uint4*>(&sm.Q[r][swiz128(r, ld_c8)]) = outp;
+            *reinterpret_cast<uint4*>(&sm.Q[r][swiz_xor8(r, ld_c8)]) = outp;
         }
     }
     cp_async_wait<0>();
@@ -985,7 +966,7 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
         for (int kk = 0; kk < HEAD_DIM; kk += 16) {
             uint32_t wa0, wa1, wa2, wa3, qa0, qa1, qa2, qa3, b0, b1, b2, b3;
             const int a_row = r0 + (lane & 15);
-            const int a_col = swiz128(a_row, kk + ((lane >> 4) * 8));
+            const int a_col = swiz_xor8(a_row, kk + ((lane >> 4) * 8));
             ldmatrix_x4(wa0, wa1, wa2, wa3, &sm.W[a_row][a_col]);
             ldmatrix_x4(qa0, qa1, qa2, qa3, &sm.Q[a_row][a_col]);
             const int s_row = kk + (lane & 15);
@@ -1023,7 +1004,7 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
         for (int k = 0; k < 4; ++k) {
             const int r = ld_r0 + k * 16;
             uint4 outp = (r < L) ? scale_fp16x8_f32(k_reg[k], sc_k[k]) : make_uint4(0, 0, 0, 0);
-            *reinterpret_cast<uint4*>(&sm.K[r][swiz128(r, ld_c8)]) = outp;
+            *reinterpret_cast<uint4*>(&sm.K[r][swiz_xor8(r, ld_c8)]) = outp;
         }
         __syncthreads();
 
@@ -1059,7 +1040,7 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
         for (int kk = 0; kk < k_limit; kk += 16) {
             uint32_t a0, a1, a2, a3, b0, b1, b2, b3;
             const int l_row = r0 + (lane & 15);
-            const int l_col = swiz64(l_row, kk + ((lane >> 4) * 8));
+            const int l_col = swiz_xor8(l_row, kk + ((lane >> 4) * 8));
             ldmatrix_x4(a0, a1, a2, a3, &sm.Lmat[l_cur][l_row][l_col]);
             const int d_row = kk + (lane & 15);
             const int d_col = swiz32(d_row, c_off + ((lane >> 4) * 8));
@@ -1099,7 +1080,7 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
         for (int t0 = 0; t0 < L; t0 += 16) {
             uint32_t a0, a1, a2, a3;
             const int k_row = t0 + ((lane >> 4) * 8) + (lane & 7);
-            const int k_col = swiz128(k_row, dk0 + (((lane >> 3) & 1) * 8));
+            const int k_col = swiz_xor8(k_row, dk0 + (((lane >> 3) & 1) * 8));
             ldmatrix_x4_trans(a0, a1, a2, a3, &sm.K[k_row][k_col]);
 
             const int d_row = t0 + (lane & 15);
@@ -1119,7 +1100,7 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
             for (int k = 0; k < 4; ++k) {
                 const int r = ld_r0 + k * 16;
                 uint4 outp = (r < cm_next.len) ? scale_fp16x8_f32(q_next[k], sc_q_next[k]) : make_uint4(0, 0, 0, 0);
-                *reinterpret_cast<uint4*>(&sm.Q[r][swiz128(r, ld_c8)]) = outp;
+                *reinterpret_cast<uint4*>(&sm.Q[r][swiz_xor8(r, ld_c8)]) = outp;
                 sc_k[k] = sc_k_next[k];
             }
             cm = cm_next;

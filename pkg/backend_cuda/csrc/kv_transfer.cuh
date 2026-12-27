@@ -228,37 +228,17 @@ inline uint64_t compute_layout_hash(const std::vector<KvPlaneDesc>& planes, uint
 struct HostKvSlab {
     void* host_ptr = nullptr;
     uint8_t* dev_ptr = nullptr;
-    size_t bytes = 0;
 
     HostKvSlab() = default;
     ~HostKvSlab() { reset(); }
     HostKvSlab(const HostKvSlab&) = delete;
     HostKvSlab& operator=(const HostKvSlab&) = delete;
-    HostKvSlab(HostKvSlab&& o) noexcept
-        : host_ptr(o.host_ptr), dev_ptr(o.dev_ptr), bytes(o.bytes) {
-        o.host_ptr = nullptr;
-        o.dev_ptr = nullptr;
-        o.bytes = 0;
-    }
-    HostKvSlab& operator=(HostKvSlab&& o) noexcept {
-        if (this != &o) {
-            reset();
-            host_ptr = o.host_ptr;
-            dev_ptr = o.dev_ptr;
-            bytes = o.bytes;
-            o.host_ptr = nullptr;
-            o.dev_ptr = nullptr;
-            o.bytes = 0;
-        }
-        return *this;
-    }
 
     void reset() {
         if (host_ptr) {
             cudaFreeHost(host_ptr);
             host_ptr = nullptr;
             dev_ptr = nullptr;
-            bytes = 0;
         }
     }
 
@@ -280,7 +260,6 @@ struct HostKvSlab {
             return false;
         }
         dev_ptr = static_cast<uint8_t*>(dp);
-        bytes = nbytes;
         return true;
     }
 };
@@ -439,7 +418,6 @@ struct CopyRingSlot {
 struct PendingKvTransfer {
     uint64_t op_id = 0;
     bool to_host = false;
-    bool failed_early = false;
     bool event_error = false;
     bool finalized = false;
     bool ok = false;
@@ -716,7 +694,6 @@ public:
         TransferStaging st = acquire_staging();
         if (!st.try_ensure(count)) {
             free_stagings.push_back(std::move(st));
-            op.failed_early = true;
             op.finalized = true;
             op.ok = false;
             const uint64_t id = op.op_id;
@@ -731,7 +708,6 @@ public:
             if (!host_dev) {
                 free_stagings.push_back(std::move(op.staging));
                 op.has_staging = false;
-                op.failed_early = true;
                 op.finalized = true;
                 op.ok = false;
                 const uint64_t id = op.op_id;
@@ -774,7 +750,6 @@ public:
             (void)cudaGetLastError();
             retire_staging_after_error(op.staging, enqueued);
             op.has_staging = false;
-            op.failed_early = true;
             op.finalized = true;
             op.ok = false;
         }
@@ -815,7 +790,6 @@ public:
             const HostSlotMeta& m = slot_meta[host_slots[i]];
             if (!m.valid || m.generation != expected_gens[i] ||
                 m.layout_hash != layout_hash || !host_slot_cpu_ptr(host_slots[i])) {
-                op.failed_early = true;
                 op.finalized = true;
                 op.ok = false;
                 const uint64_t id = op.op_id;
@@ -953,10 +927,6 @@ private:
 
     void finalize_op(PendingKvTransfer& op) {
         op.finalized = true;
-        if (op.failed_early || !op.has_staging) {
-            op.ok = false;
-            return;
-        }
         if (op.to_host) {
             bool all_current = true;
             for (size_t i = 0; i < op.count; ++i) {

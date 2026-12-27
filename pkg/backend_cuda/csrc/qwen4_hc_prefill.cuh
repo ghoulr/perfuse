@@ -505,7 +505,8 @@ inline cudaError_t launch_apply_norm_inject(
     ResidualLayout layout
 ) {
     if (rows <= 0) return cudaSuccess;
-    if (do_apply && do_inject) {
+    if (do_apply) {
+        if (!do_inject) return cudaErrorInvalidValue;
         auto kernel = layout.read_half
             ? (layout.write_half ? gr_apply_norm_inject_hc4_h2048_kernel<true, true, true, true>
                                  : gr_apply_norm_inject_hc4_h2048_kernel<true, true, true, false>)
@@ -513,10 +514,7 @@ inline cudaError_t launch_apply_norm_inject(
                                  : gr_apply_norm_inject_hc4_h2048_kernel<true, true>);
         kernel<<<rows, 256, 0, stream>>>(
             mut_streams, nullptr, prev_y, norm_w, inject_w, inv_rms_out, normed_f16, post, eps);
-    } else if (do_apply && !do_inject) {
-        gr_apply_norm_inject_hc4_h2048_kernel<true, false><<<rows, 256, 0, stream>>>(
-            mut_streams, nullptr, prev_y, norm_w, nullptr, inv_rms_out, normed_f16, post, eps);
-    } else if (!do_apply && do_inject) {
+    } else if (do_inject) {
         gr_apply_norm_inject_hc4_h2048_kernel<false, true><<<rows, 256, 0, stream>>>(
             nullptr, in_streams, nullptr, norm_w, inject_w, inv_rms_out, normed_f16, post, eps);
     } else {

@@ -12,10 +12,9 @@ constexpr float MOE_INT8_SCALE_EPS = 1e-30f;
 constexpr int MOE_INT8_MIN_TOKENS = 128;
 
 __global__ void moe_int8_tok_rms_kernel(
-    const fp16* __restrict__ x, float* __restrict__ tok_rms, int ct, int H
+    const fp16* __restrict__ x, float* __restrict__ tok_rms, int H
 ) {
     const int t = blockIdx.x;
-    if (t >= ct) return;
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int blocks = H >> 7;
@@ -43,10 +42,9 @@ __global__ void moe_int8_tok_rms_kernel(
 }
 
 __global__ void moe_int8_suh_rms_kernel(
-    const fp16* const* __restrict__ suhs, float* __restrict__ out_rms, int E, int width
+    const fp16* const* __restrict__ suhs, float* __restrict__ out_rms, int width
 ) {
     const int e = blockIdx.x;
-    if (e >= E) return;
     const fp16* s = suhs[e];
     float sq = 0.0f;
     for (int i = threadIdx.x; i < width; i += blockDim.x) {
@@ -642,17 +640,8 @@ __global__ void moe_grouped_down_int8_kernel(
             __syncthreads();
 
             const int valid = min(16, row_count - mh * 16);
-            for (int r = wid; r < valid; r += TOTAL_WARPS) {
-                float4 p = *reinterpret_cast<const float4*>(&smem.c[r][lane * 4]);
-                float v[4] = {p.x, p.y, p.z, p.w};
-                exl3::had128(v, lane);
-                const int local_row = mh * 16 + r;
-                const int route = sorted_m[row_start + local_row];
-                float* dst = down_out + static_cast<size_t>(route) * H_slice + local_out_col;
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) v[i] *= __half2float(svd.v[i]);
-                *reinterpret_cast<float4*>(dst) = make_float4(v[0], v[1], v[2], v[3]);
-            }
+            moe_down_epilogue_had128<TOTAL_WARPS>(
+                smem.c, sorted_m, down_out, svd, row_start + mh * 16, valid, H_slice, local_out_col, wid, lane);
         }
     }
 #endif
@@ -707,7 +696,7 @@ inline bool launch_moe_grouped_int8(
     float* tok_rms = reinterpret_cast<float*>(base + i8_bytes + sc_bytes);
 
     moe_int8_tok_rms_kernel<<<ct, 256, 0, stream>>>(
-        x + static_cast<size_t>(t_offset) * H, tok_rms, ct, H);
+        x + static_cast<size_t>(t_offset) * H, tok_rms, H);
     check_cuda(cudaGetLastError(), "moe_int8_tok_rms_kernel");
 
     moe_grouped_gate_up_int8_kernel<<<dim3(1, max_tiles), 512, 0, stream>>>(
