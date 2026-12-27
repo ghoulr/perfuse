@@ -30,7 +30,9 @@ struct OffloadPool {
     uint32_t vocab_size = 0;
     uint32_t hidden_size = 0;
     uint32_t moe_intermediate = 0;
+    uint32_t max_batch_tokens = 0;
     bool embed_loaded = false;
+    mutable uint64_t standard_prefetch_h2d_bytes = 0;
 
     struct Allocation { uint8_t* host; uint8_t* device; };
     struct ExpertLayer {
@@ -69,6 +71,7 @@ struct OffloadPool {
         check_cuda(cudaMemcpyAsync(l.staged, l.base.host, l.bytes, cudaMemcpyHostToDevice, copy),
                    "prefetch Qwen4 experts");
         check_cuda(cudaEventRecord(event, copy), "record expert prefetch");
+        standard_prefetch_h2d_bytes += l.bytes;
     }
 
     static uint64_t checked_mul_u64(uint64_t a, uint64_t b, const char* msg) {
@@ -116,6 +119,7 @@ struct OffloadPool {
         const uint32_t num_layers = mcfg.num_hidden_layers;
         const uint32_t num_experts = qcfg.num_experts;
         moe_intermediate = qcfg.moe_intermediate_size;
+        max_batch_tokens = max_batch;
 
         const uint64_t budget_bytes = static_cast<uint64_t>(offload_mib) * MIB;
         uint64_t emb_elems = static_cast<uint64_t>(vocab_size) * static_cast<uint64_t>(hidden_size);
