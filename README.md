@@ -63,15 +63,17 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 
 ### 投机解码
 
-支持两种无损投机解码方案（互斥，不可同时传入），`GET /health` 会实时返回验收统计：
+Qwen4 支持两种无损投机解码方案（互斥，不可同时传入），`GET /health` 会实时返回验收统计：
 
 - **DFlash2（推荐）**：`--draft-model DIR` 指向本地 DFlash2 权重目录（如 `incoai/Qwen4-35B-A3B-DFlash2`）。加载时自动跳过主模型内置的 `mtp.*` 权重，并行生成 7 个草稿 token 并做无损验收，显存开销与内置 MTP 接近，代码和长文本解码吞吐更高。
 - **内置 MTP**：`--mtp`（等价 `--mtp auto`，根据接受率在 2～7 间自适应调整）或 `--mtp N`（固定 `1..7` 步），无需额外下载草稿模型。
 
-两种方案均支持：
+两种 Qwen4 方案均支持：
 - 贪心（`temperature: 0`）与随机采样（`temperature > 0`）的 GPU 端无损验收；
 - 单路历史片段匹配（支持单轮最多 31 个历史候选）与 CUDA Graph 加速；
 - 多路并发、前缀缓存以及带图请求在预填完成后的纯文本解码阶段。
+
+此外，非 Qwen4 目标模型（如 Qwen3-VL，需 CUDA 12.8+、128 维注意力头、BF16/EXL3 且未启用 `--fp8`）保留了 `--draft-model ngram` 与 `--draft-model DIR`（匹配 Qwen3-VL 目标的 EAGLE3 草稿目录）入口。该路径**仅在整批全部采用贪心采样（`temperature: 0`）**、无惩罚参数（`presence_penalty`/`frequency_penalty` 为 `0`、`repetition_penalty` 为 `1.0`）、无结构化输出掩码、纯文本连续解码且并发路数不超过上限（`ngram` 限单路，EAGLE3 在 EXL3 下最多 8 路 / BF16 下最多 32 路）时触发投机解码；默认 `--temperature 1.0` 时仅维护历史并使用普通解码，其他不满足投机条件的步骤使用普通解码，EAGLE3 可能同时预热草稿缓存（该路径不汇报 `mtp_stats`）。
 
 携带结构化输出约束（`response_format` / 强制 `tool_choice`）或批处理预算不足时自动回退普通解码。传 `--mtp 0` 或省略相关参数即可关闭投机解码。
 
@@ -107,7 +109,7 @@ build/perfuse --model "$MODEL" --kv-cache-dtype int4 --kv-cache-tokens 4M --gpu-
 ### 并发与可选加速
 
 - **弹性并发**：默认 `--concurrent auto`，调度器依据显存余量与 KV 池动态调节并发路数，并自动命中分桶解码 CUDA Graph；也可用 `--concurrent N` 显式设硬上限。`--max-queue N` 限制在途总请求数（默认 `64`，超限返回 HTTP 429）。
-- **近似 INT8 预填（可选）**：`--int8-prefill`（默认关闭，仅适用于 Qwen4 EXL3，与 `--fp8` 互斥）对长文本预填（`>= 256` token、无图像）启用 INT8 投影加速，可明显降低长输入 TTFT，但会轻微改变预填数值精度，纯解码与投机验收精度不变。
+- **近似 INT8 预填（可选）**：`--int8-prefill`（默认关闭，仅适用于 Qwen4 EXL3，与 `--fp8` 互斥）按**本步整批总 token 数**触发：当单步总 token 数 `>= 256`、步内至少有一条序列处于预填（`q_len > 1`）、非投机验收且本步无图像输入时启用 INT8 投影加速（多条较短预填合批累计达到 256 token 也会触发；若将 `--max-batched-tokens` 设低于 256，单条长输入同样不会触发）。可明显降低长输入 TTFT，但会轻微改变预填数值精度，纯解码与投机验收精度不变。
 - **权重卸载（实验性）**：默认 `--offload-mib 0`（零卸载，全部主干专家常驻 GPU，量化 Engram 独立映射至主机内存）。显存受限时可传入正数 `--offload-mib N` 将部分权重卸载到主机内存。
 
 ### 图像输入

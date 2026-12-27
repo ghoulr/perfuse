@@ -3897,6 +3897,38 @@ priv fn step_once(
     retired || sent
 }
 
+/// Model paired with its initialized Radix/Strata state cache so servers can validate and
+/// configure the state pool once before binding sockets, then hand off to the engine actor.
+pub linear struct PreparedEngine {
+    priv model: core.LoadedModel
+    priv cache: EngineCache
+    priv cfg: EngineConfig
+}
+
+pub fn PreparedEngine.prepare(
+    move model: core.LoadedModel,
+    cfg: EngineConfig,
+) -> PreparedEngine needs { core.ModelRunner } fails { core.EngineError } {
+    errdefer core.LoadedModel.close(move model)
+    if cfg.max_concurrent == 0u32 || cfg.max_num_batched_tokens == 0u32 {
+        fail core.EngineError.InvalidConfig {
+            msg: "max_concurrent and max_num_batched_tokens must be positive"
+        }
+    }
+    let cache = cache_init(model, cfg)?
+    PreparedEngine { model, cache, cfg }
+}
+
+pub fn PreparedEngine.is_healthy(p: PreparedEngine) -> bool needs { core.ModelRunner } {
+    p.model.is_healthy()
+}
+
+pub fn PreparedEngine.close(move p: PreparedEngine) needs { core.ModelRunner } {
+    let PreparedEngine { model, cache, .. } = move p
+    cache_close(move cache, model)
+    core.LoadedModel.close(move model)
+}
+
 /// Dedicated single-owner Engine Actor running continuous batching, unified Radix State Cache
 /// (GPU L1 + Host Pinned L2), and general speculative decoding until `cmd_rx` closes.
 pub fn run_engine_actor(
@@ -3904,21 +3936,26 @@ pub fn run_engine_actor(
     move cmd_rx: std.sync.Channel<EngineRequest>,
     cfg: EngineConfig,
 ) needs { core.ModelRunner, EngineNotifier } {
-    defer EngineNotifier.health_changed(false, false, "engine actor stopped")
-    defer core.LoadedModel.close(move model)
-    defer std.sync.Channel.close_drain(move cmd_rx, { move req => EngineRequest.drop_unused(move req) })
-    if cfg.max_concurrent == 0u32 || cfg.max_num_batched_tokens == 0u32 {
-        return
-    }
-
-    let cache = try {
-        cache_init(model, cfg)?
+    let prepared = try {
+        PreparedEngine.prepare(move model, cfg)?
     } catch {
         e => {
-            EngineNotifier.health_changed(false, false, "cache init failed: $e")
+            std.sync.Channel.close_drain(move cmd_rx, { move req => EngineRequest.drop_unused(move req) })
+            EngineNotifier.health_changed(false, false, "engine init failed: $e")
             return
         }
     }
+    PreparedEngine.run(move prepared, move cmd_rx)
+}
+
+pub fn PreparedEngine.run(
+    move p: PreparedEngine,
+    move cmd_rx: std.sync.Channel<EngineRequest>,
+) needs { core.ModelRunner, EngineNotifier } {
+    let PreparedEngine { model, cache, cfg } = move p
+    defer EngineNotifier.health_changed(false, false, "engine actor stopped")
+    defer core.LoadedModel.close(move model)
+    defer std.sync.Channel.close_drain(move cmd_rx, { move req => EngineRequest.drop_unused(move req) })
     defer cache_close(move cache, model)
     let waiting = Vec.new_linear<SeqState>()
     let running = Vec.new_linear<SeqState>()

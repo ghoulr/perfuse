@@ -717,15 +717,17 @@ test "preemption skips pending_finish sequence at tail of running without re-que
 priv struct HealthTrack {
     alive: bool = true
     model_healthy: bool = true
+    reason: str = ""
     calls: u32 = 0u32
 }
 
 priv layer HealthTrackNotifier(tr: std.sync.Shared<std.sync.Mutex<HealthTrack>>): EngineNotifier {
     fn wake() {}
-    fn health_changed(alive: bool, model_healthy: bool, _reason: str) {
+    fn health_changed(alive: bool, model_healthy: bool, reason: str) {
         std.sync.Shared.with_mutex(tr, { mut t =>
             t.alive = alive
             t.model_healthy = model_healthy
+            t.reason = reason.clone()
             t.calls += 1u32
         })
     }
@@ -740,8 +742,68 @@ test "run_engine_actor marks health false even on early config-validation return
         let model = test_model(4u32, 2u32, 8u32)?
         let cmd_ch = std.sync.Channel.new<EngineRequest>(4u64)
         run_engine_actor(move model, move cmd_ch, EngineConfig { max_concurrent: 0u32 })
-        let (alive, mh, calls) = std.sync.Shared.with_mutex(tr, { t => (t.alive, t.model_healthy, t.calls) })
-        assert !alive && !mh && calls >= 1u32
+        let (alive, mh, reason, calls) = std.sync.Shared.with_mutex(tr, { t =>
+            (t.alive, t.model_healthy, t.reason.clone(), t.calls)
+        })
+        assert !alive && !mh && calls == 1u32
+        assert reason.starts_with("engine init failed:")
+        assert reason.contains("max_concurrent")
+    }
+}
+
+test "run_engine_actor preserves cache init failure reason in health notification" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32, fail_state_pool_config: true })
+    defer std.sync.Shared.release_mutex(move st)
+    let tr = std.sync.Shared.new_mutex(HealthTrack {})
+    defer std.sync.Shared.release_mutex(move tr)
+    provide { StatePoolMockRunner(st), HealthTrackNotifier(tr) } {
+        let model = test_qwen4_model(8u32, 16u32, 64u32, false)?
+        let cmd_ch = std.sync.Channel.new<EngineRequest>(4u64)
+        std.sync.Channel.close(cmd_ch)
+        run_engine_actor(move model, move cmd_ch, EngineConfig { prefix_caching: true, host_cache_tokens: 4096u64 })
+        let (alive, mh, reason, calls) = std.sync.Shared.with_mutex(tr, { t =>
+            (t.alive, t.model_healthy, t.reason.clone(), t.calls)
+        })
+        assert !alive && !mh && calls == 1u32
+        assert reason.starts_with("engine init failed:")
+        assert reason.contains("simulated state pool init failure")
+    }
+    assert std.sync.Shared.with_mutex(st, { s =>
+        s.configure_state_pool_calls == 1u32 && s.state_pool_info_calls == 0u32 && s.destroy_calls == 1u32
+    })
+}
+
+test "PreparedEngine configures state pool once across prepare and run while standalone actor stays self-contained" {
+    let cfg = EngineConfig { prefix_caching: true, host_cache_tokens: 4096u64 }
+    for use_prepared in [true, false] {
+        let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
+        defer std.sync.Shared.release_mutex(move st)
+        let tr = std.sync.Shared.new_mutex(HealthTrack {})
+        defer std.sync.Shared.release_mutex(move tr)
+        provide { StatePoolMockRunner(st), HealthTrackNotifier(tr) } {
+            let model = test_qwen4_model(8u32, 16u32, 64u32, false)?
+            if use_prepared {
+                let prepared = PreparedEngine.prepare(move model, cfg)?
+                assert prepared.is_healthy()
+                assert std.sync.Shared.with_mutex(st, { s =>
+                    s.configure_state_pool_calls == 1u32 && s.state_pool_info_calls == 1u32 && s.destroy_calls == 0u32
+                })
+                let cmd_ch = std.sync.Channel.new<EngineRequest>(4u64)
+                std.sync.Channel.close(cmd_ch)
+                PreparedEngine.run(move prepared, move cmd_ch)
+            } else {
+                let cmd_ch = std.sync.Channel.new<EngineRequest>(4u64)
+                std.sync.Channel.close(cmd_ch)
+                run_engine_actor(move model, move cmd_ch, cfg)
+            }
+            assert std.sync.Shared.with_mutex(st, { s =>
+                s.configure_state_pool_calls == 1u32 && s.state_pool_info_calls == 1u32 && s.destroy_calls == 1u32
+            })
+            let (alive, mh, reason, calls) = std.sync.Shared.with_mutex(tr, { t =>
+                (t.alive, t.model_healthy, t.reason.clone(), t.calls)
+            })
+            assert !alive && !mh && calls == 2u32 && reason == "engine actor stopped"
+        }
     }
 }
 
@@ -1495,6 +1557,9 @@ priv struct StatePoolMock {
     fail_trim_working: bool = false
     trim_ckpt_pool_calls: u32 = 0u32
     pooled_free_ckpt_bytes: u64 = 0u64
+    configure_state_pool_calls: u32 = 0u32
+    state_pool_info_calls: u32 = 0u32
+    destroy_calls: u32 = 0u32
 }
 
 priv struct PenaltySeedCall {
@@ -1542,7 +1607,10 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
     }
 
     fn configure_state_pool(_h: u64, cfg: core.StatePoolConfig) fails { core.EngineError } {
-        let should_fail = std.sync.Shared.with_mutex(st, { s => s.fail_state_pool_config })
+        let should_fail = std.sync.Shared.with_mutex(st, { mut s =>
+            s.configure_state_pool_calls += 1u32
+            s.fail_state_pool_config
+        })
         if should_fail {
             fail core.EngineError.Backend { msg: "simulated state pool init failure" }
         }
@@ -1554,7 +1622,8 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
     }
 
     fn state_pool_info(_h: u64) -> core.StatePoolInfo fails { core.EngineError } {
-        std.sync.Shared.with_mutex(st, { s =>
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.state_pool_info_calls += 1u32
             core.StatePoolInfo {
                 kv_page_bytes_gpu: 4096u64,
                 kv_page_bytes_host: 4096u64,
@@ -1932,7 +2001,9 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
             let _ = s.seq_rng_step.remove(seq_id)
         })
     }
-    fn destroy_model(_h: u64) {}
+    fn destroy_model(_h: u64) {
+        std.sync.Shared.with_mutex(st, { mut s => s.destroy_calls += 1u32 })
+    }
 }
 
 test "unified radix cache: A->B->A L1/L2 offload & reload, checksum fallback, and zero leaks" {
