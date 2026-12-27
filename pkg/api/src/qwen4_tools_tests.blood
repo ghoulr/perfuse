@@ -462,6 +462,8 @@ test "loopback HTTP serves Qwen4 non-streaming and streaming tool_calls, tool hi
                     defer token_cache.release()
                     let flights = flights_store_new()
                     defer flights_store_drop(move flights)
+                    let vocab_cache = vocab_cache_new()
+                    defer vocab_cache_drop(move vocab_cache)
                     let defaults = GenerationDefaults {
                         sampling: core.SamplingParams { temperature: 0.75f32 },
                         max_tokens: .Some(384u32),
@@ -484,6 +486,7 @@ test "loopback HTTP serves Qwen4 non-streaming and streaming tool_calls, tool hi
                             stats,
                             health,
                             flights,
+                            vocab_cache,
                             defaults,
                         )
                     }
@@ -754,6 +757,8 @@ test "HTTP decouples reasoning_content without tools, streams cached_tokens, and
                     defer token_cache.release()
                     let flights = flights_store_new()
                     defer flights_store_drop(move flights)
+                    let vocab_cache = vocab_cache_new()
+                    defer vocab_cache_drop(move vocab_cache)
                     let err = provide { asr.Disabled } {
                         run_reactor_with_protocol(
                             move wsrv,
@@ -772,6 +777,7 @@ test "HTTP decouples reasoning_content without tools, streams cached_tokens, and
                             stats,
                             health,
                             flights,
+                            vocab_cache,
                             GenerationDefaults {},
                         )
                     }
@@ -1058,6 +1064,8 @@ test "HTTP stop sequence halts thinking with cached_tokens and max_tokens=0 non-
                     defer token_cache.release()
                     let flights = flights_store_new()
                     defer flights_store_drop(move flights)
+                    let vocab_cache = vocab_cache_new()
+                    defer vocab_cache_drop(move vocab_cache)
                     let err = provide { asr.Disabled } {
                         run_reactor_with_protocol(
                             move wsrv,
@@ -1076,6 +1084,7 @@ test "HTTP stop sequence halts thinking with cached_tokens and max_tokens=0 non-
                             stats,
                             health,
                             flights,
+                            vocab_cache,
                             GenerationDefaults {},
                         )
                     }
