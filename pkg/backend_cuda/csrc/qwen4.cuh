@@ -3139,6 +3139,7 @@ struct Qwen4Layer {
     std::vector<exl3::Matrix> exp_up;
     std::vector<exl3::Matrix> exp_down;
     RoutedExperts direct, staged;
+    qwen4_moe_cache::MoeExpertCacheLayer expert_cache;
 };
 
 struct SeqRecurrentSlot {
@@ -3535,6 +3536,7 @@ struct Engine {
     static_assert(SUFFIX_ROWS == exl3::wide_verify::ROWS && SUFFIX_ROWS <= MOE_CHUNK_TOKENS);
     MoeGroupedScratch moe_grouped;
     MoeSmallScratch moe_small;
+    qwen4_moe_cache::MoeExpertCacheScratch moe_cache_scratch;
     bool moe_int8_supported = false;
 
     struct ScratchArena {
@@ -3814,7 +3816,8 @@ struct Engine {
 
     static void build_ptr_table(const std::vector<exl3::Matrix>& mats, ExpertPtrTable& tab,
                                 ExpertPtrTable& staged, const OffloadPool::ExpertLayer* stage,
-                                cudaStream_t stream, bool compute_suh_rms) {
+                                cudaStream_t stream, bool compute_suh_rms,
+                                const std::vector<uint8_t>* is_staged_expert = nullptr) {
         size_t n = mats.size();
         std::vector<const uint32_t*> tr(n);
         std::vector<const fp16*> su(n), sv(n);
@@ -3856,6 +3859,9 @@ struct Engine {
         // Only the trellis addresses differ. Borrow all other tables from direct.
         for (size_t i = 0; i < n; ++i) {
             if (!mats[i].trellis.owned) {
+                if (is_staged_expert && !is_staged_expert->empty() && (*is_staged_expert)[i] == 0u) {
+                    continue; // Dynamic hot-slot expert keeps its read-only mapped host pointer.
+                }
                 const auto off = uintptr_t(tr[i]) - uintptr_t(stage->base.device);
                 if (off > stage->bytes || mats[i].trellis.bytes > stage->bytes - off) {
                     throw std::runtime_error("expert outside its prefetch layer");
@@ -4020,7 +4026,8 @@ struct Engine {
 
     template <typename State>
     void load_moe_weights(State& st, const std::string& p, Qwen4Layer& ly,
-                          const OffloadPool::ExpertLayer* stage, bool allow_int8 = true) {
+                          const OffloadPool::ExpertLayer* stage, bool allow_int8 = true,
+                          int layer_idx = -1) {
         const int64_t H = model_cfg.hidden_size;
         const int64_t MOE_I = cfg.moe_intermediate_size;
         const int64_t SH_I = cfg.shared_expert_intermediate_size;
@@ -4040,17 +4047,133 @@ struct Engine {
             ly.exp_up.push_back(st.load_exl3({ep + "up_proj", MOE_I}, static_cast<int>(H)));
             ly.exp_down.push_back(st.load_exl3({ep + "down_proj", H}, static_cast<int>(MOE_I)));
         }
+
+        // If this layer has both offloaded cold experts and GPU-resident experts,
+        // carve a fixed-budget dynamic Clock-LRU hot-slot pool strictly from the
+        // coldest GPU-resident experts' VRAM budget.
+        uint32_t dyn_num_slots = 0;
+        uint64_t dyn_budget_bytes = 0;
+        std::vector<uint32_t> dyn_initial_hot;
+        std::vector<uint8_t> is_staged_expert;
+        if (layer_idx >= 0 && st.qwen4_offload &&
+            static_cast<size_t>(layer_idx) < st.qwen4_offload->layer_cold_counts.size()) {
+            const uint32_t c = st.qwen4_offload->layer_cold_counts[layer_idx];
+            const uint32_t r = static_cast<uint32_t>(E) - c;
+            const uint32_t* layer_order =
+                st.qwen4_offload->expert_order.data() + static_cast<size_t>(layer_idx) * static_cast<size_t>(E);
+            if (stage) {
+                is_staged_expert.assign(static_cast<size_t>(E), 0u);
+                for (uint32_t rank = 0; rank < c; ++rank) is_staged_expert[layer_order[rank]] = 1u;
+            }
+            if (c > 0 && r > 0) {
+                const uint32_t k_tok = cfg.num_experts_per_tok;
+                const uint32_t target_h = std::min<uint32_t>(
+                    r, std::min<uint32_t>(qwen4_moe_cache::MAX_DYNAMIC_HOT_SLOTS,
+                                          std::max<uint32_t>(k_tok, std::min<uint32_t>(c, r / 2u))));
+                uint64_t budget_l = 0;
+                size_t slot_stride = 0;
+                auto aligned_expert_slot = [&](uint32_t e) {
+                    return qwen4_moe_cache::align_up_256(ly.exp_gate[e].trellis.bytes) +
+                           qwen4_moe_cache::align_up_256(ly.exp_up[e].trellis.bytes) +
+                           qwen4_moe_cache::align_up_256(ly.exp_down[e].trellis.bytes);
+                };
+                for (uint32_t rank = 0; rank < c; ++rank) {
+                    slot_stride = std::max(slot_stride, aligned_expert_slot(layer_order[rank]));
+                }
+                for (uint32_t rank = c; rank < c + target_h; ++rank) {
+                    const uint32_t e = layer_order[rank];
+                    budget_l += ly.exp_gate[e].trellis.bytes +
+                                ly.exp_up[e].trellis.bytes +
+                                ly.exp_down[e].trellis.bytes;
+                    slot_stride = std::max(slot_stride, aligned_expert_slot(e));
+                }
+                const size_t scratch_vram = (moe_cache_scratch.capacity > 0) ? 0u : (
+                    static_cast<size_t>(qwen4_moe_cache::MAX_EXPERTS) *
+                        (sizeof(qwen4_moe_cache::ExpertPromoteDesc) + sizeof(uint32_t)) +
+                    sizeof(uint32_t));
+                const size_t meta_bytes = qwen4_moe_cache::MoeExpertCacheLayer::metadata_bytes(
+                    static_cast<int>(E), static_cast<int>(target_h)) + scratch_vram;
+                if (slot_stride > 0 && budget_l > meta_bytes &&
+                    st.qwen4_offload->can_pin_dynamic_host(budget_l)) {
+                    const uint32_t n_slots = std::min<uint32_t>(
+                        target_h, static_cast<uint32_t>((budget_l - meta_bytes) / slot_stride));
+                    if (n_slots > 0) {
+                        uint64_t rem_host = budget_l;
+                        auto migrate_to_host = [&](exl3::Matrix& m) {
+                            const size_t nb = m.trellis.bytes;
+                            auto alloc = st.qwen4_offload->allocate_dynamic_host(nb, rem_host);
+                            check_cuda(cudaMemcpy(alloc.host, m.trellis.ptr, nb, cudaMemcpyDeviceToHost),
+                                       "migrate dynamic MoE expert trellis to mapped host");
+                            m.trellis = DeviceBuf::view(alloc.device, nb);
+                        };
+                        dyn_initial_hot.reserve(n_slots);
+                        for (uint32_t rank = c; rank < c + target_h; ++rank) {
+                            const uint32_t e = layer_order[rank];
+                            migrate_to_host(ly.exp_gate[e]);
+                            migrate_to_host(ly.exp_up[e]);
+                            migrate_to_host(ly.exp_down[e]);
+                            if (rank >= c + target_h - n_slots) {
+                                dyn_initial_hot.push_back(e);
+                            }
+                        }
+                        dyn_num_slots = n_slots;
+                        dyn_budget_bytes = budget_l - scratch_vram;
+                    }
+                }
+            }
+        }
+
         const bool want_int8_rms = allow_int8 && moe_int8_supported && !stage &&
             H == 2048 && MOE_I == 512 && cfg.num_experts_per_tok == 8;
-        build_ptr_table(ly.exp_gate, ly.direct.gate, ly.staged.gate, stage, st.stream, want_int8_rms);
-        build_ptr_table(ly.exp_up, ly.direct.up, ly.staged.up, stage, st.stream, want_int8_rms);
-        build_ptr_table(ly.exp_down, ly.direct.down, ly.staged.down, stage, st.stream, false);
+        build_ptr_table(ly.exp_gate, ly.direct.gate, ly.staged.gate, stage, st.stream, want_int8_rms,
+                        stage ? &is_staged_expert : nullptr);
+        build_ptr_table(ly.exp_up, ly.direct.up, ly.staged.up, stage, st.stream, want_int8_rms,
+                        stage ? &is_staged_expert : nullptr);
+        build_ptr_table(ly.exp_down, ly.direct.down, ly.staged.down, stage, st.stream, false,
+                        stage ? &is_staged_expert : nullptr);
+
+        if (dyn_num_slots > 0) {
+            std::vector<const uint32_t*> h_gate(E, nullptr), h_up(E, nullptr), h_down(E, nullptr);
+            std::vector<uint32_t> g_bytes(E, 0), u_bytes(E, 0), d_bytes(E, 0);
+            for (int64_t e = 0; e < E; ++e) {
+                const bool is_dyn = !ly.exp_gate[e].trellis.owned;
+                if (!is_dyn) continue;
+                if (ly.exp_up[e].trellis.owned || ly.exp_down[e].trellis.owned) {
+                    throw std::runtime_error("inconsistent offload ownership across expert projections");
+                }
+                if (ly.exp_gate[e].trellis.bytes > UINT32_MAX ||
+                    ly.exp_up[e].trellis.bytes > UINT32_MAX ||
+                    ly.exp_down[e].trellis.bytes > UINT32_MAX) {
+                    throw std::runtime_error("expert trellis byte size exceeds uint32_t");
+                }
+                h_gate[e] = ly.exp_gate[e].trellis.as<uint32_t>();
+                h_up[e]   = ly.exp_up[e].trellis.as<uint32_t>();
+                h_down[e] = ly.exp_down[e].trellis.as<uint32_t>();
+                g_bytes[e] = static_cast<uint32_t>(ly.exp_gate[e].trellis.bytes);
+                u_bytes[e] = static_cast<uint32_t>(ly.exp_up[e].trellis.bytes);
+                d_bytes[e] = static_cast<uint32_t>(ly.exp_down[e].trellis.bytes);
+            }
+            // Ensure default-stream pointer table uploads from build_ptr_table have landed
+            // before warmfill mutates `ly.direct.*.trellis` on non-blocking `st.stream`.
+            check_cuda(cudaStreamSynchronize(0), "sync expert ptr tables before cache warmfill");
+            ly.expert_cache.init(
+                static_cast<int>(E), static_cast<int>(dyn_num_slots),
+                h_gate, h_up, h_down, g_bytes, u_bytes, d_bytes,
+                ly.direct.gate.trellis.as<const uint32_t*>(),
+                ly.direct.up.trellis.as<const uint32_t*>(),
+                ly.direct.down.trellis.as<const uint32_t*>(),
+                dyn_initial_hot,
+                static_cast<size_t>(dyn_budget_bytes),
+                st.stream);
+            moe_cache_scratch.ensure(qwen4_moe_cache::MAX_EXPERTS);
+        }
     }
 
     template <typename State>
     void load_full_layer_weights(State& st, const std::string& p, Qwen4Layer& ly, bool& saw_indexer,
                                  const OffloadPool::ExpertLayer* stage = nullptr,
-                                 bool allow_int8_moe = false) {
+                                 bool allow_int8_moe = false,
+                                 int layer_idx = -1) {
         const int64_t H = model_cfg.hidden_size;
         const int64_t HC = cfg.hc_count;
         const int64_t HC_H = HC * H;
@@ -4080,7 +4203,7 @@ struct Engine {
             saw_indexer = true;
         }
 
-        load_moe_weights(st, p, ly, stage, allow_int8_moe);
+        load_moe_weights(st, p, ly, stage, allow_int8_moe, layer_idx);
     }
 
     template <typename State>
@@ -4176,7 +4299,7 @@ struct Engine {
                 ? &st.qwen4_offload->layers[l] : nullptr;
             if (ly.is_full) {
                 ly.full_idx = num_full_layers++;
-                load_full_layer_weights(st, p, ly, has_qsa, stage, true);
+                load_full_layer_weights(st, p, ly, has_qsa, stage, true, static_cast<int>(l));
                 continue;
             }
 
@@ -4193,7 +4316,7 @@ struct Engine {
             ly.gdn_dt_bias = st.take_weight(p + "linear_attn.dt_bias", {NV});
             ly.gdn_norm = st.take_weight(p + "linear_attn.norm.weight", {DV});
 
-            load_moe_weights(st, p, ly, stage);
+            load_moe_weights(st, p, ly, stage, true, static_cast<int>(l));
         }
         check_cuda(cudaStreamSynchronize(st.stream), "finalize qwen4 weights");
         if (model_cfg.int8_prefill && std::none_of(layers.begin(), layers.end(), [&](const auto& ly) {
@@ -5371,6 +5494,9 @@ struct Engine {
 
         if (prefetched) {
             check_cuda(cudaStreamWaitEvent(st.stream, prefetched, 0), "wait for expert prefetch");
+        } else if (ly.expert_cache.active()) {
+            qwen4_moe_cache::launch_promote_experts(
+                st.stream, ly.expert_cache.view(), moe_cache_scratch, mv.topk_idx, T * K);
         }
         const bool independent = run_moe_routed_experts(
             st, prefetched ? ly.staged : ly.direct, mv, T, H, MOE_I, E, K, verify, int8 && !prefetched);
