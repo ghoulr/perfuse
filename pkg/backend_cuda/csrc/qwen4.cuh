@@ -8,6 +8,7 @@
 #include "qwen4_gdn_prefill.cuh"
 #include "qwen4_hc_prefill.cuh"
 #include "qwen4_int8_prefill.cuh"
+#include "qwen4_moe_prefetch.cuh"
 
 namespace qwen4 {
 
@@ -3535,6 +3536,7 @@ struct Engine {
     static_assert(SUFFIX_ROWS == exl3::wide_verify::ROWS && SUFFIX_ROWS <= MOE_CHUNK_TOKENS);
     MoeGroupedScratch moe_grouped;
     MoeSmallScratch moe_small;
+    moe_prefetch::DefaultPrefetchCoordinator moe_prefetch;
     bool moe_int8_supported = false;
 
     struct ScratchArena {
@@ -4196,6 +4198,37 @@ struct Engine {
             load_moe_weights(st, p, ly, stage);
         }
         check_cuda(cudaStreamSynchronize(st.stream), "finalize qwen4 weights");
+        if (st.qwen4_offload && st.qwen4_offload->placement.experts > 0) {
+            const int E_cnt = static_cast<int>(cfg.num_experts);
+            std::vector<moe_prefetch::LayerExpertSpec> specs(model_cfg.num_hidden_layers);
+            for (uint32_t l = 0; l < model_cfg.num_hidden_layers; ++l) {
+                const Qwen4Layer& ly = layers[l];
+                auto& sp = specs[l];
+                sp.base_gate_ptrs = ly.direct.gate.trellis.as<const uint32_t*>();
+                sp.base_up_ptrs = ly.direct.up.trellis.as<const uint32_t*>();
+                sp.base_down_ptrs = ly.direct.down.trellis.as<const uint32_t*>();
+                sp.static_resident.resize(static_cast<size_t>(E_cnt));
+                sp.gate_bytes.resize(static_cast<size_t>(E_cnt));
+                sp.up_bytes.resize(static_cast<size_t>(E_cnt));
+                sp.down_bytes.resize(static_cast<size_t>(E_cnt));
+                for (int e = 0; e < E_cnt; ++e) {
+                    const bool res = ly.exp_gate[e].trellis.owned &&
+                                     ly.exp_up[e].trellis.owned &&
+                                     ly.exp_down[e].trellis.owned;
+                    sp.static_resident[e] = res ? 1u : 0u;
+                    sp.gate_bytes[e] = static_cast<uint32_t>(ly.exp_gate[e].trellis.bytes);
+                    sp.up_bytes[e] = static_cast<uint32_t>(ly.exp_up[e].trellis.bytes);
+                    sp.down_bytes[e] = static_cast<uint32_t>(ly.exp_down[e].trellis.bytes);
+                }
+            }
+            moe_prefetch.init(
+                static_cast<int>(model_cfg.num_hidden_layers),
+                static_cast<int>(model_cfg.hidden_size),
+                E_cnt,
+                static_cast<int>(cfg.num_experts_per_tok),
+                specs, st.stream);
+            st.qwen4_offload->placement.staging_bytes += moe_prefetch.vram_bytes();
+        }
         if (model_cfg.int8_prefill && std::none_of(layers.begin(), layers.end(), [&](const auto& ly) {
                 return ly.is_full
                     ? int8_prefill::supported(ly.q_proj, H) || int8_prefill::supported(ly.o_proj, NH * D)
@@ -4704,7 +4737,10 @@ struct Engine {
 
     template <typename State>
     void run_moe_router(State& st, const fp16* x, const fp16* gate_w,
-                        const MoeView& mv, int T, int H, int E, int K, bool verify) {
+                        const MoeView& mv, int T, int H, int E, int K, bool verify,
+                        const uint8_t* bonus_resident = nullptr,
+                        float* layer_bonus = nullptr,
+                        const moe_prefetch::BonusConfig* bonus_cfg = nullptr) {
         const bool exact_h2048 = (H == 2048) &&
             ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(gate_w)) & 15) == 0;
         if (!verify && T >= 8 && (H & 7) == 0 && (E & 7) == 0) {
@@ -4746,14 +4782,19 @@ struct Engine {
                 x, gate_w, mv.router_logits, T, H, E);
             check_cuda(cudaGetLastError(), "moe_router_logits_kernel<8>");
         }
-        if (E <= 256 && K <= 8) {
+        if (bonus_cfg && bonus_cfg->enabled && bonus_resident && layer_bonus) {
+            moe_prefetch::launch_router_topk_softmax_bonus(
+                st.stream, mv.router_logits, bonus_resident, layer_bonus,
+                mv.topk_idx, mv.topk_w, T, E, K, *bonus_cfg);
+        } else if (E <= 256 && K <= 8) {
             moe_router_topk_softmax_kernel<true><<<T, 256, 0, st.stream>>>(
                 mv.router_logits, mv.topk_idx, mv.topk_w, E, K);
+            check_cuda(cudaGetLastError(), "moe_router_topk_softmax_kernel");
         } else {
             moe_router_topk_softmax_kernel<false><<<T, 256, 0, st.stream>>>(
                 mv.router_logits, mv.topk_idx, mv.topk_w, E, K);
+            check_cuda(cudaGetLastError(), "moe_router_topk_softmax_kernel");
         }
-        check_cuda(cudaGetLastError(), "moe_router_topk_softmax_kernel");
     }
 
     void launch_moe_product(cudaStream_t stream, const ExpertPtrTable& tab, const fp16* x_rot,
@@ -5347,7 +5388,8 @@ struct Engine {
     void run_moe_sublayer(State& st, const Qwen4Layer& ly, float* streams, int T,
                           bool apply_prev = false, bool defer_apply = false, bool verify = false,
                           cudaEvent_t prefetched = nullptr, hc_prefill::ResidualLayout layout = {},
-                          bool int8 = false) {
+                          bool int8 = false, int layer_idx = -1, bool use_l1_prefetch = false,
+                          bool allow_bonus = false) {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
         const int MOE_I = static_cast<int>(cfg.moe_intermediate_size);
@@ -5362,18 +5404,75 @@ struct Engine {
             run_hc_mix(st, ly.mlp_hc, streams, T, sublayer_in.as<fp16>(), hc_post.as<float>(), verify);
         }
 
-        const MoeView mv = moe_view(static_cast<size_t>(T), st.exl_scratch.partial.bytes, stage_scratch.ptr);
+        const bool valid_layer = layer_idx >= 0 && static_cast<size_t>(layer_idx) < layers.size();
+        const bool launch_next_l1 = use_l1_prefetch && valid_layer &&
+            static_cast<size_t>(layer_idx + 1) < layers.size() &&
+            moe_prefetch.layer_has_cold(layer_idx + 1);
+        const bool consume_l1 = use_l1_prefetch && valid_layer && layer_idx > 0 &&
+            moe_prefetch.layer_has_cold(layer_idx);
+        const bool use_bonus = allow_bonus && !prefetched && valid_layer &&
+            moe_prefetch.bonus_enabled() && moe_prefetch.layer_has_cold(layer_idx);
 
+        const MoeView mv = moe_view(static_cast<size_t>(T), st.exl_scratch.partial.bytes, stage_scratch.ptr);
         const auto* x = sublayer_in.as<fp16>();
+
+        if (launch_next_l1) {
+            moe_prefetch.enqueue_next_layer(
+                st.stream, layer_idx + 1, x,
+                layers[layer_idx + 1].router_gate.as<fp16>(), T);
+        }
+
         const auto fork = mv.separate_shared && !prefetched && (verify || T == 1)
             ? GraphEntry::capture_tail(st.stream) : nullptr;
-        run_moe_router(st, x, ly.router_gate.as<fp16>(), mv, T, H, E, K, verify);
+
+        if (consume_l1 && use_bonus) {
+            moe_prefetch.wait_layer_ready(st.stream, layer_idx);
+        }
+        const uint8_t* bonus_resident = nullptr;
+        float* layer_bonus_ptr = nullptr;
+        if (use_bonus) {
+            bonus_resident = consume_l1
+                ? moe_prefetch.effective_view(layer_idx).resident
+                : moe_prefetch.static_resident_ptr(layer_idx);
+            layer_bonus_ptr = moe_prefetch.layer_bonus_ptr(layer_idx);
+        }
+        run_moe_router(st, x, ly.router_gate.as<fp16>(), mv, T, H, E, K, verify,
+                       bonus_resident, layer_bonus_ptr,
+                       use_bonus ? &moe_prefetch.bonus_config() : nullptr);
 
         if (prefetched) {
             check_cuda(cudaStreamWaitEvent(st.stream, prefetched, 0), "wait for expert prefetch");
+        } else if (consume_l1 && !use_bonus) {
+            moe_prefetch.wait_layer_ready(st.stream, layer_idx);
+        }
+        if (consume_l1 && moe_prefetch.stats_enabled()) {
+            moe_prefetch.record_stats(st.stream, layer_idx, mv.topk_idx, T);
+        }
+
+        RoutedExperts l1_experts;
+        const RoutedExperts* active_experts = prefetched ? &ly.staged : &ly.direct;
+        if (consume_l1) {
+            const auto eff = moe_prefetch.effective_view(layer_idx);
+            auto bind_view = [](const ExpertPtrTable& src, const uint32_t* const* eff_tr) {
+                ExpertPtrTable dst;
+                dst.trellis = DeviceBuf::view(const_cast<uint32_t**>(eff_tr), src.trellis.bytes);
+                dst.suh = DeviceBuf::view(src.suh.ptr, src.suh.bytes);
+                dst.svh = DeviceBuf::view(src.svh.ptr, src.svh.bytes);
+                dst.rate2 = DeviceBuf::view(src.rate2.ptr, src.rate2.bytes);
+                dst.book = DeviceBuf::view(src.book.ptr, src.book.bytes);
+                dst.uniform = src.uniform;
+                dst.all_resident = false;
+                dst.uniform_rate2 = src.uniform_rate2;
+                dst.uniform_book = src.uniform_book;
+                return dst;
+            };
+            l1_experts.gate = bind_view(ly.direct.gate, eff.gate_ptrs);
+            l1_experts.up = bind_view(ly.direct.up, eff.up_ptrs);
+            l1_experts.down = bind_view(ly.direct.down, eff.down_ptrs);
+            active_experts = &l1_experts;
         }
         const bool independent = run_moe_routed_experts(
-            st, prefetched ? ly.staged : ly.direct, mv, T, H, MOE_I, E, K, verify, int8 && !prefetched);
+            st, *active_experts, mv, T, H, MOE_I, E, K, verify, int8 && !prefetched && !consume_l1);
 
         GraphEntry::capture_sibling(st.stream, independent ? fork : nullptr, [&] {
             if (!exl3::project_pair(st.stream, ly.sh_gate_proj, ly.sh_up_proj, T, H, x, st.exl_scratch, mv.sh_act, nullptr, verify)) {
@@ -5506,6 +5605,11 @@ struct Engine {
         size_t export_slot = 0;
         const auto* offload = !capture && !verify && T >= OffloadPool::PREFETCH_ROWS &&
             st.qwen4_offload && !st.qwen4_offload->layers.empty() ? st.qwen4_offload.get() : nullptr;
+        const bool use_l1_prefetch = !offload && moe_prefetch.active() &&
+            T >= 1 && T <= moe_prefetch::MAX_PREFETCH_T;
+        // Restrict adaptive tail cache bonus to pure autoregressive decode steps
+        // (no multi-token causal prefill and no speculative verification drafts).
+        const bool allow_bonus = !offload && !verify && (T == num_seqs) && moe_prefetch.bonus_enabled();
         if (offload) offload->prefetch(0, st.stream, st.copy_stream);
 
         for (uint32_t l = 0; l < model_cfg.num_hidden_layers; ++l) {
@@ -5678,7 +5782,8 @@ struct Engine {
             // the final mixer and MTP/layer export always consume FP32 streams.
             run_moe_sublayer(st, ly, streams_buf.as<float>(), T, fuse_hc_apply, defer_mlp_apply,
                              decode_math, offload ? offload->ready[l % 2] : nullptr,
-                             {compact && pending_apply, compact && defer_mlp_apply}, int8);
+                             {compact && pending_apply, compact && defer_mlp_apply}, int8,
+                             static_cast<int>(l), use_l1_prefetch, allow_bonus);
             pending_apply = defer_mlp_apply;
             if (export_this_layer) {
                 size_t n = static_cast<size_t>(T) * HC_H;
