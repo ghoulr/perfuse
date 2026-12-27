@@ -427,7 +427,7 @@ test "tail_writer lock prevents partial-leaf layout reinterpretation, and cold d
     assert holder_c.matched_tokens == 4u64 && holder_c.checkpoint_id == .Some(50u64)
     let p_full_nid = holder_c.checkpoint_node
     let gpu_ckpts_before = cache.gpu_checkpoint_count()
-    // When existing checkpoint 50 is NOT offloading, duplicate exact-end commit keeps 50 and drops redundant 55!
+    // When existing checkpoint 50 is NOT offloading, duplicate exact-end commit keeps 50 and drops redundant 54!
     let empty_keep = cache.match_prefix([], false)
     let .Some(b_dup_keep) = cache.alloc_gpu_blocks(1u64, mut fx) else {
         cache.release_lease(move holder_c); cache.release_lease(move empty_keep); assert false; return
@@ -862,12 +862,12 @@ test "reused superseded mid-checkpoint ranks after cold unshared leaf checkpoint
     assert v1.node_id == node_a1 && v1.ckpt_id == 1u64 && v1.superseded
     let _ = cache.drop_node_checkpoint(v1.node_id)
 
-    // Victim 2 MUST be oldest cold leaf node_a2 (rank 3), NOT hot reused superseded node_b1 (rank 4)!
+    // Victim 2 MUST be oldest cold leaf node_a2 (rank 2), NOT hot reused superseded node_b1 (rank 5)!
     let .Some(v2) = cache.select_checkpoint_victim(.Gpu) else { assert false; return }
     assert v2.node_id == node_a2 && v2.ckpt_id == 2u64
     let _ = cache.drop_node_checkpoint(v2.node_id)
 
-    // Victim 3 MUST be remaining cold leaf node_b2 (rank 3), still ahead of hot reused node_b1 (rank 4)!
+    // Victim 3 MUST be remaining cold leaf node_b2 (rank 2), still ahead of hot reused node_b1 (rank 5)!
     let .Some(v3) = cache.select_checkpoint_victim(.Gpu) else { assert false; return }
     assert v3.node_id == node_b2 && v3.ckpt_id == 4u64
     let _ = cache.drop_node_checkpoint(v3.node_id)
@@ -1287,4 +1287,158 @@ test "I1 regression: async offload completion on a retired checkpoint transition
     assert cache.gpu_checkpoint_count() == 1u32 && cache.host_checkpoint_count() == 0u32
     assert ledger.gpu_checkpoints_used == 1u32
     assert cache.has_exact_checkpoint_at_units(p4.view_of())
+}
+
+test "B5 regression: pending GPU offload is excluded from evictable leaves and fast-path available blocks" {
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 2u32,
+        total_host_slots: 1u32,
+        block_size: 2u32,
+    })
+    let fx = EvictedResources {}
+    let chain = text_units([1u32, 2u32, 3u32, 4u32])
+    let l0 = cache.match_prefix(chain.view_of(), false)
+    let .Some(b) = cache.alloc_gpu_blocks(2u64, mut fx) else { cache.release_lease(move l0); assert false; return }
+    let (node_c, _) = cache.commit_exact_end(move l0, chain.view_of(), b.view_of(), .None)
+
+    // Step 1: offload leaf C to the sole Host slot 0.
+    let ops_c = cache.plan_gpu_offloads(1u64, mut fx)
+    assert ops_c.len() == 1u64 && ops_c[0].node_id == node_c && ops_c[0].host_slot == 0u32
+    assert cache.complete_kv_offload(node_c, true).is_some()
+    assert cache.node_residency(node_c) == .Some(Residency.Host)
+
+    // Step 2: plan 1 offload for parent P. alloc_host_slot evicts Host child C (detaching C from P),
+    // which must NOT leave pending P in evictable GPU leaf queues or inflate fast-path availability.
+    let fx2 = EvictedResources {}
+    let ops_p = cache.plan_gpu_offloads(1u64, mut fx2)
+    assert ops_p.len() == 1u64
+    let node_p = ops_p[0].node_id
+    assert node_p != node_c && ops_p[0].host_slot == 0u32
+    assert cache.pending_kv_offload_count() == 1u64
+    assert cache.evictable_gpu_leaves() == 0u64
+    assert cache.available_gpu_blocks() == 1u64
+    assert cache.available_gpu_blocks_at_least(2u64) == 1u64
+
+    // Planning again while P is in flight must not re-select P.
+    let fx3 = EvictedResources {}
+    assert cache.plan_gpu_offloads(1u64, mut fx3).is_empty()
+
+    assert cache.complete_kv_offload(node_p, true).is_some()
+    assert cache.node_residency(node_c).is_none()
+    assert cache.node_residency(node_p) == .Some(Residency.Host)
+    assert cache.node_children(node_p).is_empty()
+    assert cache.available_gpu_blocks_at_least(2u64) == 2u64
+    assert cache.available_gpu_blocks() == 2u64
+
+    // Step 3: when Host L2 is full of pinned leaves, failed offload planning restores the GPU leaf's evictability.
+    let pin_host = cache.match_prefix(text_units([1u32, 2u32]).view_of(), false)
+    assert pin_host.host_kv_nodes.len() == 1u64
+    let other = text_units([9u32, 8u32])
+    let .Some(b_other) = cache.alloc_gpu_blocks(1u64, mut fx) else { cache.release_lease(move pin_host); assert false; return }
+    let (_, _) = cache.commit_exact_end(PrefixLease.empty(), other.view_of(), b_other.view_of(), .None)
+    assert cache.evictable_gpu_leaves() == 1u64
+    let fx_fail = EvictedResources {}
+    assert cache.plan_gpu_offloads(1u64, mut fx_fail).is_empty()
+    assert cache.pending_kv_offload_count() == 0u64
+    assert cache.evictable_gpu_leaves() == 1u64
+    assert cache.available_gpu_blocks_at_least(2u64) == 2u64
+    cache.release_lease(move pin_host)
+
+    // Step 4: mixed P(GPU) -> C(Host) -> G(GPU, pending): fast-path must not count GPU ancestor P.
+    let mixed = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 2u32,
+        total_host_slots: 2u32,
+        block_size: 2u32,
+    })
+    let mfx = EvictedResources {}
+    let pc = text_units([1u32, 2u32, 3u32, 4u32])
+    let .Some(b_pc) = mixed.alloc_gpu_blocks(2u64, mut mfx) else { assert false; return }
+    let (m_c, _) = mixed.commit_exact_end(PrefixLease.empty(), pc.view_of(), b_pc.view_of(), .None)
+    let m_ops_c = mixed.plan_gpu_offloads(1u64, mut mfx)
+    assert m_ops_c.len() == 1u64 && m_ops_c[0].node_id == m_c
+    assert mixed.complete_kv_offload(m_c, true, 1u64).is_some()
+
+    // Attach GPU child G under Host node C without promoting C -> P(GPU) -> C(Host) -> G(GPU).
+    let pcg = text_units([1u32, 2u32, 3u32, 4u32, 5u32, 6u32])
+    let l_pc = mixed.match_prefix(pcg.view_of(), false)
+    assert l_pc.matched_tokens == 4u64 && l_pc.host_kv_nodes.len() == 1u64
+    let .Some(b_g) = mixed.alloc_gpu_blocks(1u64, mut mfx) else { mixed.release_lease(move l_pc); assert false; return }
+    let (m_g, _) = mixed.commit_exact_end(move l_pc, pcg.view_of(), b_g.view_of(), .None)
+    assert mixed.free_gpu_count() == 0u64
+
+    // Offload probationary leaf G -> G is pending while protected ancestor P has gpu_children == 0.
+    let m_ops_g = mixed.plan_gpu_offloads(1u64, mut mfx)
+    assert m_ops_g.len() == 1u64 && m_ops_g[0].node_id == m_g
+    assert mixed.available_gpu_blocks() == 0u64
+    assert mixed.available_gpu_blocks_at_least(1u64) == 0u64
+    assert mixed.complete_kv_offload(m_g, true, 2u64).is_some()
+    assert mixed.available_gpu_blocks_at_least(2u64) == 2u64
+}
+
+test "B17 regression: over-budget single image never evicts cached images or checkpoints" {
+    let fp1 = ContentFingerprint.of_bytes([1u8, 2u8, 3u8])
+    let fp2 = ContentFingerprint.of_bytes([4u8, 5u8, 6u8])
+    let k1 = ImageCacheKey { fingerprint: fp1, rows: 2u32, cols: 2u32 }
+    let k2 = ImageCacheKey { fingerprint: fp2, rows: 2u32, cols: 2u32 }
+
+    // 1. Single image exceeds max_vision_cache_bytes (768 idle in 1024 cap, requesting 2048).
+    let ledger1 = VramBudgetLedger.new(4096u64, 0u64, 0u64, 512u64, 4u32, 1024u64)
+    let radix1 = RadixStateCache.new(RadixCacheConfig { total_gpu_blocks: 4u32, total_host_slots: 0u32, block_size: 2u32 })
+    let images1 = ImageFeatureCache.new()
+    assert ledger1.reserve_vision(768u64)
+    let (l_img1, dup1) = images1.insert(k1, 11u64, 768u64)
+    assert dup1.is_none()
+    images1.release(move l_img1)
+
+    let plan1 = plan_vram_for_vision(mut ledger1, mut radix1, mut images1, 2048u64, 0u64)
+    assert !plan1.satisfied
+    assert plan1.drop_image_ids.is_empty()
+    assert plan1.drop_checkpoints.is_empty() && plan1.offload_checkpoints.is_empty()
+    assert !plan1.need_trim_gpu_pool
+    assert images1.len() == 1u64 && images1.idle_count() == 1u64 && images1.total_bytes == 768u64
+    assert ledger1.vision_cache_bytes_used == 768u64
+
+    // Direct-fit check: 256 B fits immediately without evicting the 768 B idle image.
+    let plan1_direct = plan_vram_for_vision(mut ledger1, mut radix1, mut images1, 256u64, 0u64)
+    assert plan1_direct.satisfied && plan1_direct.drop_image_ids.is_empty() && !plan1_direct.need_trim_gpu_pool
+
+    // Positive check: a 512 B image fits after evicting the 768 B idle image.
+    let plan1_ok = plan_vram_for_vision(mut ledger1, mut radix1, mut images1, 512u64, 0u64)
+    assert plan1_ok.satisfied && plan1_ok.drop_image_ids.len() == 1u64 && plan1_ok.drop_image_ids[0] == 11u64
+    assert ledger1.vision_cache_bytes_used == 0u64
+
+    // 2. Single image exceeds total dynamic_budget_bytes (uncapped vision, 1024 dynamic budget, requesting 2048).
+    let ledger2 = VramBudgetLedger.new(1024u64, 0u64, 0u64, 256u64, 2u32, 0u64)
+    let radix2 = RadixStateCache.new(RadixCacheConfig { total_gpu_blocks: 4u32, total_host_slots: 4u32, block_size: 2u32 })
+    let images2 = ImageFeatureCache.new()
+    let fx2 = EvictedResources {}
+    assert ledger2.reserve_checkpoint()
+    let p2 = text_units([1u32, 2u32])
+    let .Some(b2) = radix2.alloc_gpu_blocks(1u64, mut fx2) else { assert false; return }
+    let (n2, _) = radix2.commit_exact_end(PrefixLease.empty(), p2.view_of(), b2.view_of(), .Some(101u64))
+    assert ledger2.reserve_vision(512u64)
+    let (l_img2, _) = images2.insert(k1, 21u64, 512u64)
+    images2.release(move l_img2)
+
+    let plan2 = plan_vram_for_vision(mut ledger2, mut radix2, mut images2, 2048u64, 2u64)
+    assert !plan2.satisfied
+    assert plan2.drop_image_ids.is_empty() && plan2.drop_checkpoints.is_empty() && plan2.offload_checkpoints.is_empty()
+    assert !plan2.need_trim_gpu_pool
+    assert radix2.node_checkpoint(n2).is_some()
+    assert images2.len() == 1u64 && ledger2.vision_cache_bytes_used == 512u64
+
+    // 3. Pinned image prevents fitting within max_vision_cache_bytes (512 pinned + 256 idle in 1024 cap, requesting 768).
+    let ledger3 = VramBudgetLedger.new(4096u64, 0u64, 0u64, 256u64, 2u32, 1024u64)
+    let radix3 = RadixStateCache.new(RadixCacheConfig { total_gpu_blocks: 4u32, total_host_slots: 0u32, block_size: 2u32 })
+    let images3 = ImageFeatureCache.new()
+    assert ledger3.reserve_vision(512u64)
+    let (pinned3, _) = images3.insert(k1, 31u64, 512u64)
+    assert ledger3.reserve_vision(256u64)
+    let (idle3, _) = images3.insert(k2, 32u64, 256u64)
+    images3.release(move idle3)
+
+    let plan3 = plan_vram_for_vision(mut ledger3, mut radix3, mut images3, 768u64, 0u64)
+    assert !plan3.satisfied && plan3.drop_image_ids.is_empty()
+    assert images3.idle_count() == 1u64 && ledger3.vision_cache_bytes_used == 768u64
+    images3.release(move pinned3)
 }
