@@ -1864,31 +1864,49 @@ void test_submit_and_checkpoint_failure_rollback() {
                         "baseline checkpoint_save before failed decode step");
             perfuse_cuda_checkpoint_free(model.handle, ck);
 
-            // Trigger an allocation failure during decode step after GPU state mutation starts (e.g. auto_prime_after_step).
+            // Steady-state single-seq decode allocates no heap memory; pair existing seq 40 with a fresh
+            // seq 41 so seq_map insertion triggers bad_alloc after q4_state_mutated = true.
             bool observed_invalidated = false;
+            const uint32_t pair_pos[2] = {1u, 0u};
+            const int32_t pair_slots[2] = {3 * 16 + 1, 2 * 16};
+            const uint32_t pair_qs[3] = {0u, 1u, 2u};
+            const uint32_t pair_ctx[2] = {2u, 1u};
+            const uint64_t pair_sids[2] = {40, 41};
+            const int32_t pair_bts[2] = {3, 2};
+            const uint32_t pair_si[2] = {0u, 1u};
+            const PerfuseCudaSamplingParams pair_sp[2] = {greedy, greedy};
             for (int k = 0; k < 24; ++k) {
+                const uint32_t pair_toks[2] = {a_fail, tok};
                 uint32_t slot = 99;
                 int32_t rc = 0;
                 bool fail_triggered = false;
                 {
                     ScopedNewFail fail(k);
-                    rc = submit_single_tok(model.handle, 40, a_fail, 1u, 3, slot);
+                    rc = perfuse_cuda_submit_step(
+                        model.handle, pair_toks, 2, nullptr, 0, pair_pos, 2, pair_slots, 2,
+                        pair_qs, 3, pair_ctx, 2, pair_sids, 2, pair_bts, 2, 1u,
+                        pair_si, 2, pair_sids, 2, pair_sp, 2, nullptr, 0, &slot);
                     fail_triggered = fail.triggered();
                 }
                 if (rc != 0) {
                     require(fail_triggered, "4c decode step failed without triggering fault injection");
                     require(perfuse_cuda_checkpoint_save(model.handle, 40, 1u, nullptr, 0, &ck) != 0,
                             "failed decode step must invalidate old committed_len");
+                    const std::string err = perfuse_test::last_api_error();
+                    require(err.find("committed sequence length") != std::string::npos,
+                            "4c expected committed_len mismatch error, got: " + err);
                     observed_invalidated = true;
                     break;
                 }
-                uint32_t out_t = 0;
-                require_api(perfuse_cuda_collect_step(model.handle, slot, &out_t, 1), "collect step 4c");
+                uint32_t out_t[2] = {};
+                require_api(perfuse_cuda_collect_step(model.handle, slot, out_t, 2), "collect step 4c");
+                perfuse_cuda_release_seq(model.handle, 41);
                 if (!fail_triggered) break;
                 perfuse_cuda_release_seq(model.handle, 40);
                 a_fail = prefill_one(40, 3);
             }
             require(observed_invalidated, "4c must hit at least one bad_alloc in decode step");
+            perfuse_cuda_release_seq(model.handle, 41);
             perfuse_cuda_release_seq(model.handle, 40);
         }
     }

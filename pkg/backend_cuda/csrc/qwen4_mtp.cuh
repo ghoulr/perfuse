@@ -213,19 +213,18 @@ __global__ void mtp_combine_streams_kernel(
     streams[idx] = __half2float(fc_hidden_out[idx]) + __half2float(fc_emb_out[static_cast<size_t>(t) * H + d]);
 }
 
-// Exports MTP pre-mixer stream stack in FP16 for autoregressive carry and optionally rounds
-// streams in-place to match FP16 handoff into the terminal mixer.
+// Rounds MTP pre-mixer stream stack in-place to FP16 for the terminal mixer
+// and optionally exports the FP16 stack for autoregressive carry.
 __global__ void mtp_export_stack_kernel(
     float* __restrict__ streams,
     fp16* __restrict__ out_hidden,
-    size_t n,
-    bool round_in_place
+    size_t n
 ) {
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
     fp16 hv = __float2half(streams[i]);
     if (out_hidden) out_hidden[i] = hv;
-    if (round_in_place) streams[i] = __half2float(hv);
+    streams[i] = __half2float(hv);
 }
 
 // Updates per-sequence carry_hidden slots from target_hidden rows exported by the trunk.
@@ -335,10 +334,8 @@ struct Engine {
     PinnedBuf h_carry_dst;
     PinnedBuf h_draft_tokens;
     // Double-buffered pinned staging for overlapped non-speculative submit_step priming.
-    PinnedBuf h_step_meta_packed[2];
     PinnedBuf h_step_hidden_src[2];
     PinnedBuf h_step_carry_src[2];
-    PinnedBuf h_step_carry_dst[2];
 
     bool initialized = false;
     uint64_t buf_gen = 0;
@@ -608,9 +605,9 @@ struct Engine {
 
         q4.run_moe_sublayer(st, layer, streams, T);
 
-        // 3. Export pre-mixer FP16 stream stack and round streams to FP16 for the terminal mixer.
+        // 3. Round pre-mixer stream stack to FP16 for the terminal mixer and export carry when needed.
         mtp_export_stack_kernel<<<(total_stream_elems + 255) / 256, 256, 0, st.stream>>>(
-            streams, out_hidden_dev, total_stream_elems, true);
+            streams, out_hidden_dev, total_stream_elems);
         check_cuda(cudaGetLastError(), "mtp_export_stack_kernel");
 
         // 4. Terminal MTP mixer collapse + shared target lm_head + GPU sampling
@@ -911,124 +908,95 @@ struct Engine {
         }
     }
 
-    // Overlapped non-speculative step priming: uses double-buffered pinned staging indexed by
-    // `slot_idx` (0 or 1) so consecutive submit_step calls never stall on host staging events.
-    // Supports GPU token relay (`prev_sample_slots` + `prev_tokens_dev`) and vision slices (`media`).
+    // Overlapped non-speculative step priming: reuses target StepMetadata and q4.d_seq_slots,
+    // double-buffering only hidden_src/carry_src pinned staging indexed by `slot_idx` (0 or 1).
+    // Supports GPU token relay (`prev_tokens_dev`) and vision slices (`media`).
     template <typename State>
     void sync_from_target_step(
         State& st,
         qwen4::Engine& q4,
         uint32_t slot_idx,
-        const uint32_t* token_ids_ptr, size_t T,
-        const int32_t* prev_sample_slots_ptr, size_t prev_sample_slots_len,
-        const uint32_t* prev_tokens_dev,
-        const int32_t* hidden_indices_ptr,
-        const uint32_t* positions_ptr,
-        const int32_t* slot_mapping_ptr,
+        size_t T,
         const uint32_t* query_starts_ptr,
         const uint32_t* context_lens_ptr,
-        const uint64_t* seq_ids_ptr, size_t num_seqs,
-        const int32_t* block_tables_ptr, size_t block_tables_len,
-        uint32_t max_blocks_per_seq,
-        const int32_t* next_carry_indices_ptr,
+        size_t num_seqs,
+        size_t max_blocks_stride,
+        uint32_t max_ctx_len,
+        uint32_t max_q_len,
+        const StepMetadata& target,
+        const uint32_t* prev_tokens_dev,
         const vision::Batch* media
     ) {
         if (!initialized) throw std::runtime_error("Qwen4 MTP engine is not finalized");
         if (poisoned) throw std::runtime_error("Qwen4 MTP engine is poisoned after a CUDA stream failure");
         const int H = static_cast<int>(q4.model_cfg.hidden_size);
         const int HC_H = static_cast<int>(q4.cfg.hc_count * q4.model_cfg.hidden_size);
-        const auto seq_slots = sequence_slots(q4, seq_ids_ptr, num_seqs);
-
-        uint32_t max_ctx_len = 0, max_q_len = 0;
-        std::vector<int32_t> hidden_src_host(T);
-        for (size_t s = 0; s < num_seqs; ++s) {
-            uint32_t qs = query_starts_ptr[s];
-            uint32_t qe = query_starts_ptr[s + 1];
-            uint32_t q_len = qe - qs;
-            if (context_lens_ptr[s] > max_ctx_len) max_ctx_len = context_lens_ptr[s];
-            if (q_len > max_q_len) max_q_len = q_len;
-            int slot = seq_slots[s];
-            for (uint32_t i = qs; i < qe; ++i) {
-                int32_t hi = hidden_indices_ptr[i];
-                if (hi == -2) {
-                    hidden_src_host[i] = -1;
-                } else if (hi == -1) {
-                    if (static_cast<size_t>(slot) >= carry_valid.size() || !carry_valid[slot]) {
-                        throw std::runtime_error("mtp_sync_step requested carry_hidden for uninitialized sequence");
-                    }
-                    hidden_src_host[i] = -(slot + 2);
-                } else {
-                    hidden_src_host[i] = hi;
-                }
-            }
-        }
+        const uint32_t buf_slot = slot_idx & 1u;
+        const int32_t* seq_slots = q4.h_seq_slots[buf_slot].as<int32_t>();
+        const int32_t* seq_slots_dev = q4.d_seq_slots.as<int32_t>();
 
         ensure_carry_capacity(q4.pool_capacity, HC_H, st.stream);
-        const uint32_t buf_slot = slot_idx & 1u;
 
-        // Upload seq_slots and next_carry_indices using double-buffered pinned staging (no wait_staging).
-        h_step_carry_dst[buf_slot].ensure(num_seqs * sizeof(int32_t));
+        // Stage hidden_src and carry_src directly into double-buffered pinned memory (no wait_staging).
         h_step_carry_src[buf_slot].ensure(num_seqs * sizeof(int32_t));
-        if (d_carry_dst.ensure(num_seqs * sizeof(int32_t))) ++buf_gen;
-        if (d_carry_src.ensure(num_seqs * sizeof(int32_t))) ++buf_gen;
-        std::memcpy(h_step_carry_dst[buf_slot].ptr, seq_slots.data(), num_seqs * sizeof(int32_t));
-        std::memcpy(h_step_carry_src[buf_slot].ptr, next_carry_indices_ptr, num_seqs * sizeof(int32_t));
-        check_cuda(cudaMemcpyAsync(d_carry_dst.ptr, h_step_carry_dst[buf_slot].ptr, num_seqs * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, st.stream), "upload mtp step seq slots");
-        check_cuda(cudaMemcpyAsync(d_carry_src.ptr, h_step_carry_src[buf_slot].ptr, num_seqs * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, st.stream), "upload mtp step carry src");
-
-        if (T > 0) {
-            size_t meta_bytes = StepMetadata::bytes(T, 0, num_seqs, block_tables_len);
-            ensure_scratchpads(st, q4, T, 0, num_seqs, block_tables_len);
-            h_step_meta_packed[buf_slot].ensure(meta_bytes);
-            h_step_hidden_src[buf_slot].ensure(T * sizeof(int32_t));
-            std::memcpy(h_step_hidden_src[buf_slot].ptr, hidden_src_host.data(), T * sizeof(int32_t));
-            StepMetadata hmeta(h_step_meta_packed[buf_slot].ptr, T, 0, num_seqs);
-            for (size_t i = 0; i < T; ++i) {
-                int32_t prev = prev_sample_slots_len ? prev_sample_slots_ptr[i] : -1;
-                hmeta.tokens[i] = prev < 0 ? token_ids_ptr[i] : static_cast<uint32_t>(~prev);
+        h_step_hidden_src[buf_slot].ensure(T * sizeof(int32_t));
+        int32_t* h_carry_src = h_step_carry_src[buf_slot].as<int32_t>();
+        int32_t* h_hidden_src = h_step_hidden_src[buf_slot].as<int32_t>();
+        for (size_t s = 0; s < num_seqs; ++s) {
+            const uint32_t qs = query_starts_ptr[s];
+            const uint32_t qe = query_starts_ptr[s + 1];
+            const uint32_t q_len = qe - qs;
+            const uint32_t start_kv_pos = context_lens_ptr[s] - q_len;
+            const int slot = seq_slots[s];
+            if (slot < 0 || static_cast<size_t>(slot) >= carry_valid.size()) {
+                throw std::runtime_error("mtp_sync_step sequence slot out of range");
             }
-            std::memcpy(hmeta.positions, positions_ptr, T * sizeof(uint32_t));
-            std::memcpy(hmeta.slots, slot_mapping_ptr, T * sizeof(int32_t));
-            std::memcpy(hmeta.contexts, context_lens_ptr, num_seqs * sizeof(uint32_t));
-            std::memcpy(hmeta.starts, query_starts_ptr, (num_seqs + 1) * sizeof(uint32_t));
-            std::memcpy(hmeta.tables, block_tables_ptr, block_tables_len * sizeof(int32_t));
-
-            check_cuda(cudaMemcpyAsync(d_meta_packed.ptr, h_step_meta_packed[buf_slot].ptr, meta_bytes,
-                                       cudaMemcpyHostToDevice, st.stream), "upload mtp step metadata");
-            check_cuda(cudaMemcpyAsync(d_hidden_src.ptr, h_step_hidden_src[buf_slot].ptr, T * sizeof(int32_t),
-                                       cudaMemcpyHostToDevice, st.stream), "upload mtp step hidden_src");
-
-            StepMetadata dmeta(d_meta_packed.ptr, T, 0, num_seqs);
-            const fp16* direct_emb = nullptr;
-            const ushort2* img_grid = nullptr;
-            if (media && media->count > 0) {
-                fp16* emb_buf = q4.sublayer_in.as<fp16>();
-                mtp_gather_embed_kernel<<<static_cast<uint32_t>(T), 256, 0, st.stream>>>(
-                    st.embed_tokens.template as<fp16>(), dmeta.tokens, prev_tokens_dev, emb_buf, H);
-                check_cuda(cudaGetLastError(), "mtp_gather_embed_kernel");
-                media->apply(st.stream, emb_buf, H, 0);
-                direct_emb = emb_buf;
-                img_grid = media->grid;
+            if (start_kv_pos == 0) {
+                h_hidden_src[qs] = -1;
+            } else {
+                if (!carry_valid[slot]) {
+                    throw std::runtime_error("mtp_sync_step requested carry_hidden for uninitialized sequence");
+                }
+                h_hidden_src[qs] = -(slot + 2);
             }
-            bool use_qsa_sparse = q4.qsa_active && max_ctx_len > static_cast<uint32_t>(q4.qsa_sparse_threshold);
-            run_layer_forward_explicit(
-                st, q4, dmeta, q4.qsa_active ? d_carry_dst.as<int32_t>() : nullptr,
-                static_cast<int>(T), static_cast<int>(num_seqs),
-                static_cast<int>(max_blocks_per_seq), use_qsa_sparse, max_q_len,
-                prev_tokens_dev, d_hidden_src.as<int32_t>(), nullptr, nullptr, 0, nullptr,
-                nullptr, direct_emb, img_grid, nullptr);
+            for (uint32_t i = qs + 1; i < qe; ++i) {
+                h_hidden_src[i] = static_cast<int32_t>(i - 1);
+            }
+            h_carry_src[s] = static_cast<int32_t>(qe - 1);
         }
 
+        if (d_carry_src.ensure(num_seqs * sizeof(int32_t))) ++buf_gen;
+        if (d_hidden_src.ensure(T * sizeof(int32_t))) ++buf_gen;
+        check_cuda(cudaMemcpyAsync(d_carry_src.ptr, h_carry_src, num_seqs * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, st.stream), "upload mtp step carry src");
+        check_cuda(cudaMemcpyAsync(d_hidden_src.ptr, h_hidden_src, T * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, st.stream), "upload mtp step hidden_src");
+
+        const fp16* direct_emb = nullptr;
+        const ushort2* img_grid = nullptr;
+        if (media && media->count > 0) {
+            fp16* emb_buf = q4.sublayer_in.as<fp16>();
+            mtp_gather_embed_kernel<<<static_cast<uint32_t>(T), 256, 0, st.stream>>>(
+                st.embed_tokens.template as<fp16>(), target.tokens, prev_tokens_dev, emb_buf, H);
+            check_cuda(cudaGetLastError(), "mtp_gather_embed_kernel");
+            media->apply(st.stream, emb_buf, H, 0);
+            direct_emb = emb_buf;
+            img_grid = media->grid;
+        }
+        bool use_qsa_sparse = q4.qsa_active && max_ctx_len > static_cast<uint32_t>(q4.qsa_sparse_threshold);
+        run_layer_forward_explicit(
+            st, q4, target, q4.qsa_active ? seq_slots_dev : nullptr,
+            static_cast<int>(T), static_cast<int>(num_seqs),
+            static_cast<int>(max_blocks_stride), use_qsa_sparse, max_q_len,
+            prev_tokens_dev, d_hidden_src.as<int32_t>(), nullptr, nullptr, 0, nullptr,
+            nullptr, direct_emb, img_grid, nullptr);
+
         mtp_copy_carry_kernel<<<static_cast<uint32_t>(num_seqs), 256, 0, st.stream>>>(
-            q4.mtp_target_hidden.as<fp16>(), d_carry_src.as<int32_t>(), d_carry_dst.as<int32_t>(),
+            q4.mtp_target_hidden.as<fp16>(), d_carry_src.as<int32_t>(), seq_slots_dev,
             carry_hidden.as<fp16>(), HC_H);
         check_cuda(cudaGetLastError(), "mtp_copy_carry_kernel(step)");
         for (size_t s = 0; s < num_seqs; ++s) {
-            if (next_carry_indices_ptr[s] >= 0) {
-                carry_valid[seq_slots[s]] = 1;
-            }
+            carry_valid[seq_slots[s]] = 1;
         }
     }
 

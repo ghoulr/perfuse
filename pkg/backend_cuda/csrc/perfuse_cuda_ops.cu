@@ -3744,11 +3744,11 @@ struct Qwen3CudaState {
         bool q4_state_mutated = false;
         const uint32_t bslot = next_slot & 1u;
         const uint32_t* step_prev_tokens = slots[next_slot ^ 1].snapshot.as<uint32_t>();
+        const uint8_t* step_skip_mask_dev = nullptr;
         auto prepare_step_penalties = [&]() {
             if (qwen4) {
                 penalty_state.ensure_capacity(qwen4->pool_capacity, stream);
             }
-            const uint8_t* skip_mask_dev = nullptr;
             if (vision_len > 0 && vision_ptr) {
                 penalty_state.h_skip_mask[bslot].ensure(T);
                 penalty_state.d_skip_mask[bslot].ensure(T);
@@ -3759,7 +3759,7 @@ struct Qwen3CudaState {
                 }
                 check_cuda(cudaMemcpyAsync(penalty_state.d_skip_mask[bslot].ptr, hm, T,
                                            cudaMemcpyHostToDevice, stream), "upload penalty skip mask");
-                skip_mask_dev = penalty_state.d_skip_mask[bslot].as<uint8_t>();
+                step_skip_mask_dev = penalty_state.d_skip_mask[bslot].as<uint8_t>();
             }
             StepMetadata dmeta(d_meta_packed.ptr, T, NS, num_seqs);
             const bool have_seq_ids = (seq_ids_ptr != nullptr && seq_ids_len == num_seqs);
@@ -3780,7 +3780,7 @@ struct Qwen3CudaState {
                     penalty_mark_prompt_kernel<<<(q_len + 255) / 256, 256, 0, stream>>>(
                         dmeta.tokens, qs, qe,
                         penalty_state.prompt_seen.as<uint32_t>() + static_cast<size_t>(pslot) * penalty_state.mask_words,
-                        static_cast<int>(cfg.vocab_size), step_prev_tokens, skip_mask_dev);
+                        static_cast<int>(cfg.vocab_size), step_prev_tokens, step_skip_mask_dev);
                     check_cuda(cudaGetLastError(), "penalty_mark_prompt_kernel");
                 }
             }
@@ -3895,21 +3895,20 @@ struct Qwen3CudaState {
         if (qwen4_mtp_rounds) {
             qwen4_mtp_rounds->auto_prime_after_step(
                 *this, *qwen4, *qwen4_mtp, next_slot,
-                token_ids_ptr, T, prev_sample_slots_ptr, prev_sample_slots_len, step_prev_tokens,
-                positions_ptr, slot_mapping_ptr,
-                query_starts_ptr, context_lens_ptr,
-                seq_ids_ptr, num_seqs, block_tables_ptr, block_tables_len, max_blocks_per_seq,
+                T, step_prev_tokens,
+                query_starts_ptr, context_lens_ptr, num_seqs,
+                stride, max_ctx_len, max_q_len,
                 StepMetadata(d_meta_packed.ptr, T, NS, num_seqs),
-                vision_ptr, vision_len, media.count ? &media : nullptr);
+                step_skip_mask_dev, media.count ? &media : nullptr);
         }
         if (qwen4_dflash2_rounds) {
             qwen4_dflash2_rounds->auto_prime_after_step(
-                *this, *qwen4, *qwen4_dflash2, next_slot,
-                T, step_prev_tokens,
+                *this, *qwen4, *qwen4_dflash2,
+                step_prev_tokens,
                 query_starts_ptr, context_lens_ptr,
                 seq_ids_ptr, num_seqs,
                 StepMetadata(d_meta_packed.ptr, T, NS, num_seqs),
-                vision_ptr, vision_len);
+                step_skip_mask_dev);
         }
         check_cuda(cudaEventRecord(slot.computed, stream), "record compute");
         check_cuda(cudaStreamWaitEvent(copy_stream, slot.computed, 0), "wait for samples");

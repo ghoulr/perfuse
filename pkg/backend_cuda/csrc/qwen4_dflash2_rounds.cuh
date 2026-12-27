@@ -173,7 +173,7 @@ struct DFlash2UploadLayout {
             cur += align16(bytes);
             return off;
         };
-        l.off_verify_meta = alloc(StepMetadata::bytes(total_rows, total_rows, B, B * bt_stride));
+        l.off_verify_meta = alloc(StepMetadata::bytes(total_rows, 0, B, B * bt_stride));
         l.off_seq_slots = alloc(B * sizeof(int32_t));
         l.off_seq_resets = alloc(B * sizeof(uint8_t));
         l.off_anchor_tokens = alloc(B * sizeof(uint32_t));
@@ -281,10 +281,6 @@ struct RoundsEngine {
     // Keyed by seq_id so preemption preserves seeded draft RNG stream continuity.
     std::unordered_map<uint64_t, uint64_t> draft_rng_steps;
     uint64_t unseeded_draft_step = 0;
-
-    // Double-buffered vision skip mask for overlapped submit_step history recording.
-    PinnedBuf h_step_skip_mask[2];
-    DeviceBuf d_step_skip_mask[2];
 
     // Contiguous pinned + device upload slab (ONE cudaMemcpyAsync per round).
     PinnedBuf h_upload_slab;
@@ -638,34 +634,15 @@ struct RoundsEngine {
         State& st,
         qwen4::Engine& q4,
         DFlash2Engine& dflash2,
-        uint32_t slot_idx,
-        size_t T,
         const uint32_t* prev_tokens_dev,
         const uint32_t* query_starts_ptr,
         const uint32_t* context_lens_ptr,
         const uint64_t* seq_ids_ptr,
         size_t num_seqs,
         const StepMetadata& target,
-        const PerfuseCudaVisionSlice* vision_ptr,
-        size_t vision_len
+        const uint8_t* skip_mask_dev
     ) {
         dflash2.ensure_pool_capacity(q4.pool_capacity, st.stream);
-
-        const uint8_t* skip_mask_dev = nullptr;
-        if (vision_len > 0 && vision_ptr) {
-            const uint32_t bslot = slot_idx & 1u;
-            h_step_skip_mask[bslot].ensure(T);
-            d_step_skip_mask[bslot].ensure(T);
-            uint8_t* hmask = h_step_skip_mask[bslot].as<uint8_t>();
-            std::memset(hmask, 0, T);
-            for (size_t i = 0; i < vision_len; ++i) {
-                const auto& v = vision_ptr[i];
-                std::memset(hmask + v.batch_offset, 1, v.count);
-            }
-            check_cuda(cudaMemcpyAsync(d_step_skip_mask[bslot].ptr, hmask, T,
-                                       cudaMemcpyHostToDevice, st.stream), "upload dflash2 vision skip mask");
-            skip_mask_dev = d_step_skip_mask[bslot].as<uint8_t>();
-        }
 
         if (progress.size() < static_cast<size_t>(q4.pool_capacity)) {
             progress.resize(static_cast<size_t>(q4.pool_capacity));
@@ -981,7 +958,7 @@ struct RoundsEngine {
         }
         h_uv.known_period[0] = wide_known_period;
 
-        StepMetadata hv(h_uv.verify_meta, total_rows, total_rows, B);
+        StepMetadata hv(h_uv.verify_meta, total_rows, 0, B);
         std::memset(hv.tables, 0, padded_bt_elems * sizeof(int32_t));
 
         for (size_t s = 0; s < B; ++s) {
@@ -1032,8 +1009,6 @@ struct RoundsEngine {
                 hv.tokens[r] = (i == 0u) ? info.anchor : static_cast<uint32_t>(~static_cast<int32_t>(d_off + i - 1u));
                 hv.positions[r] = rope_pos;
                 hv.slots[r] = phys_slot;
-                hv.indices[r] = r;
-                hv.sampling[r] = sp;
             }
         }
         hv.starts[B] = total_rows;
@@ -1042,7 +1017,7 @@ struct RoundsEngine {
         check_cuda(cudaMemcpyAsync(d_upload_slab.ptr, h_upload_slab.ptr, layout.total_bytes,
                                    cudaMemcpyHostToDevice, st.stream), "upload dflash2 round slab");
 
-        StepMetadata dv(d_uv.verify_meta, total_rows, total_rows, B);
+        StepMetadata dv(d_uv.verify_meta, total_rows, 0, B);
 
         // --- Stage 1 Closure: Draft Proposal ---
         auto launch_draft_stage = [&] {
