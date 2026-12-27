@@ -70,7 +70,6 @@ struct DFlash2Buf {
     void ensure(size_t n) {
         if (n <= bytes) return;
         reset();
-        if (n == 0) return;
         check_cuda(cudaMalloc(&ptr, n), "DFlash2Buf::ensure cudaMalloc");
         bytes = n;
     }
@@ -685,7 +684,6 @@ __global__ void update_ring_state_run_kernel(
     int end_pos,
     int sliding_window
 ) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
     int old_start = d_ring_valid_start[slot];
     int old_end = d_ring_valid_end[slot];
     int start = (old_end == orig_first_pos) ? old_start : kept_first_pos;
@@ -702,12 +700,12 @@ __global__ void reset_slot_kernel(
     int slot,
     int32_t start_pos
 ) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
     d_ring_valid_start[slot] = start_pos;
     d_ring_valid_end[slot] = start_pos;
 }
 
-// GPU-resident conditional verify-batch KV write: writes ONLY lanes j < d_accept_counts[b].
+// GPU-resident conditional verify-batch KV write: writes ONLY the newest surviving accepted lanes
+// [first_keep .. acc - 1] within the sliding window so acc > sliding_window never aliases a ring slot.
 // Grid: (num_kv_heads, B * verify_stride), Block: (32).
 __global__ void ctx_kv_write_verify_batch_kernel(
     const __nv_bfloat16* __restrict__ kv_proj_out,
@@ -733,7 +731,10 @@ __global__ void ctx_kv_write_verify_batch_kernel(
     if (slot < 0 || slot >= pool_capacity) return;
     uint32_t acc = d_accept_counts[b];
     if (acc > static_cast<uint32_t>(verify_stride)) acc = static_cast<uint32_t>(verify_stride);
-    if (static_cast<uint32_t>(j) >= acc) return;
+    const uint32_t sw = static_cast<uint32_t>(sliding_window);
+    const uint32_t first_keep = (acc > sw) ? (acc - sw) : 0u;
+    const uint32_t ju = static_cast<uint32_t>(j);
+    if (ju < first_keep || ju >= acc) return;
 
     const int kv_dim = num_kv_heads * head_dim;
     const int pos = d_anchor_positions[b] + j;
@@ -787,7 +788,6 @@ __global__ void extract_pred_rows_kernel(
     const __nv_bfloat16* __restrict__ final_hidden,
     __nv_bfloat16* __restrict__ out_bf16,
     __half* __restrict__ out_fp16,
-    int B,
     int block_size,
     int H
 ) {
@@ -795,7 +795,6 @@ __global__ void extract_pred_rows_kernel(
     const int dst_row = blockIdx.x;
     const int b = dst_row / slots;
     const int e = dst_row % slots;
-    if (b >= B) return;
     const int src_row = b * block_size + (e + 1);
     const __nv_bfloat16* src = final_hidden + static_cast<size_t>(src_row) * H;
     __nv_bfloat16* dst_b = out_bf16 ? (out_bf16 + static_cast<size_t>(dst_row) * H) : nullptr;
@@ -814,14 +813,12 @@ __global__ void gather_block_embeds_kernel(
     const uint32_t* __restrict__ d_anchor_tokens,
     uint32_t mask_token_id,
     __nv_bfloat16* __restrict__ out_embeds,
-    int B,
     int block_size,
     int H
 ) {
     const int row = blockIdx.x;
     const int b = row / block_size;
     const int j = row % block_size;
-    if (b >= B) return;
     const uint32_t tok = (j == 0) ? d_anchor_tokens[b] : mask_token_id;
     __nv_bfloat16* dst = out_embeds + static_cast<size_t>(row) * H;
     const T* src = embed_table + static_cast<size_t>(tok) * H;
@@ -932,7 +929,6 @@ __global__ void topk_stage1_kernel(
         uint32_t picked = sh_picked;
         if (best_e >= 0 && static_cast<uint32_t>(base_col + tid + best_e * TOPK_STAGE1_THREADS) == picked) {
             alive_mask &= static_cast<uint16_t>(~(1u << best_e));
-            rv[best_e] = -INFINITY;
         }
     }
 }
@@ -1006,7 +1002,6 @@ __global__ void topk_stage2_kernel(
         }
         __syncthreads();
         if (best_e >= 0 && ri[best_e] == sh_picked) {
-            rv[best_e] = -INFINITY;
             ri[best_e] = 0xFFFFFFFFu;
         }
     }
@@ -1498,8 +1493,8 @@ struct DFlash2Engine {
                 throw std::runtime_error("DFlash2 unknown weight: " + name);
             }
             const std::string idx_str = name.substr(7, dot2 - 7);
-            if (idx_str.empty()) {
-                throw std::runtime_error("DFlash2 empty layer index in weight: " + name);
+            if (idx_str.empty() || (idx_str.size() > 1 && idx_str[0] == '0')) {
+                throw std::runtime_error("DFlash2 invalid layer index in weight: " + name);
             }
             int layer_idx = 0;
             for (char ch : idx_str) {
@@ -2098,7 +2093,6 @@ struct DFlash2Engine {
             d_anchor_tokens,
             static_cast<uint32_t>(cfg.mask_token_id),
             d_out_block_embeds,
-            B,
             cfg.block_size,
             cfg.hidden_size
         );
@@ -2270,7 +2264,7 @@ struct DFlash2Engine {
             const __nv_bfloat16* final_h = d_out_full_bf16 ? d_out_full_bf16 : h;
             const int pred_rows = B * cfg.pred_slots();
             extract_pred_rows_kernel<<<pred_rows, 256, 0, stream>>>(
-                final_h, d_out_pred_bf16, d_out_pred_fp16, B, cfg.block_size, H
+                final_h, d_out_pred_bf16, d_out_pred_fp16, cfg.block_size, H
             );
             check_cuda(cudaGetLastError(), "dflash2 extract_pred_rows");
         }

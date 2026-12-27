@@ -852,10 +852,8 @@ struct RoundsEngine {
 
         const uint32_t W_uniform = uniform_widths ? infos[0].drafts : 0u;
         const bool can_use_graph = !disable_graph &&
-            B >= 1 && B <= GRAPH_MAX_B &&
+            B <= GRAPH_MAX_B &&
             uniform_widths && !any_block &&
-            ((!wide && W_uniform >= 1u && W_uniform <= S) ||
-             (wide && B == 1 && W_uniform == WIDE_DRAFTS)) &&
             max_blocks_per_seq <= static_cast<uint32_t>(st.graph_max_blocks);
         const uint32_t bt_stride = can_use_graph
             ? static_cast<uint32_t>(st.graph_max_blocks)
@@ -1497,12 +1495,16 @@ struct RoundsEngine {
         const uint32_t* h_pers = wide_suffix ? h_next_periods.as<uint32_t>() : nullptr;
 
         for (size_t s = 0; s < B; ++s) {
-            const auto& m = metas[s];
             const uint32_t A = h_cnts[s];
-            if (A == 0 || A > m.drafts + 1u) {
+            if (A == 0 || A > metas[s].drafts + 1u) {
                 invalidate_all();
                 throw std::runtime_error("DFlash2 speculative round returned invalid accept count");
             }
+        }
+
+        for (size_t s = 0; s < B; ++s) {
+            const auto& m = metas[s];
+            const uint32_t A = h_cnts[s];
             const uint32_t* seq_toks = h_toks + m.query_start;
             const uint32_t period = h_pers ? h_pers[s] : 0u;
 

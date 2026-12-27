@@ -1391,7 +1391,125 @@ void test_verify_strides(cudaStream_t stream, cublasLtHandle_t lt) {
             }
         }
     }
-    std::printf("[PASS] Test 2B verify_stride (partial=4 & wide=32 bit-exact vs materialize_ctx_kv_run)\n");
+    // 3. Short-window verify_stride > sliding_window (B13): acc > sliding_window must only
+    // write the newest sliding_window lanes so older lanes never race on the same ring slot.
+    // Cover both power-of-two (sw=8, stride=9/16) and non-power-of-two (sw=10, stride=12) windows.
+    for (int sw : {8, 10}) {
+        DFlash2Config scfg = cfg;
+        scfg.sliding_window = sw;
+        DFlash2Engine eng_sv, eng_sr;
+        build_and_load_synthetic_engine(eng_sv, scfg, stream, lt, 7779u + static_cast<uint32_t>(sw));
+        build_and_load_synthetic_engine(eng_sr, scfg, stream, lt, 7779u + static_cast<uint32_t>(sw));
+        eng_sv.ensure_pool_capacity(1, stream);
+        eng_sr.ensure_pool_capacity(1, stream);
+
+        const size_t s_slot_elems = static_cast<size_t>(scfg.sliding_window) * scfg.kv_dim();
+        const std::vector<int> strides = (sw == 8) ? std::vector<int>{9, 16} : std::vector<int>{12};
+        for (int stride : strides) {
+            const int acc = stride; // All external drafts accepted -> acc > sliding_window.
+            auto aux = random_bf16(rng, static_cast<size_t>(stride) * row_e, 0.25f);
+            // Make lane 0 strongly distinct from lane sw so any concurrent overwrite is immediately caught.
+            for (size_t i = 0; i < row_e; ++i) {
+                aux[i] = host_f32_to_bf16_bits(5.0f);
+                aux[static_cast<size_t>(sw) * row_e + i] = host_f32_to_bf16_bits(-5.0f);
+            }
+            auto d_aux = upload_vec(aux);
+            eng_sv.prewarm_ctx_gemm_plan(lt, stride);
+
+            for (int anchor : {0, 5}) {
+                for (int iter = 0; iter < 8; ++iter) {
+                    eng_sv.reset_slot(0, anchor, stream);
+                    eng_sr.reset_slot(0, anchor, stream);
+                    auto d_sl = upload_vec(std::vector<int32_t>{0});
+                    auto d_ap = upload_vec(std::vector<int32_t>{anchor});
+                    auto d_ac = upload_vec(std::vector<uint32_t>{static_cast<uint32_t>(acc)});
+                    eng_sv.materialize_ctx_kv_verify_batch(lt, stream, d_aux.as<__nv_bfloat16>(), 1,
+                                                           d_sl.as<int32_t>(), d_ap.as<int32_t>(),
+                                                           d_ac.as<uint32_t>(), stride);
+                    eng_sr.materialize_ctx_kv_run(lt, stream, d_aux.as<__nv_bfloat16>(), 0, anchor, acc);
+                    check_cuda(cudaStreamSynchronize(stream), "sync short-window verify_stride");
+
+                    const int exp_end = anchor + acc;
+                    const int exp_start = exp_end - scfg.sliding_window;
+                    require(download_vec<int32_t>(eng_sv.d_ring_valid_start, 1)[0] == exp_start &&
+                            download_vec<int32_t>(eng_sv.d_ring_valid_end, 1)[0] == exp_end,
+                            "short-window verify_stride ring bounds mismatch");
+                    for (int layer_i = 0; layer_i < scfg.num_hidden_layers; ++layer_i) {
+                        std::vector<uint16_t> kv_v(s_slot_elems), kv_r(s_slot_elems);
+                        std::vector<uint16_t> vv_v(s_slot_elems), vv_r(s_slot_elems);
+                        check_cuda(cudaMemcpy(kv_v.data(), eng_sv.k_ring[layer_i].ptr, s_slot_elems * 2, cudaMemcpyDeviceToHost), "dl sw kv_v");
+                        check_cuda(cudaMemcpy(kv_r.data(), eng_sr.k_ring[layer_i].ptr, s_slot_elems * 2, cudaMemcpyDeviceToHost), "dl sw kv_r");
+                        check_cuda(cudaMemcpy(vv_v.data(), eng_sv.v_ring[layer_i].ptr, s_slot_elems * 2, cudaMemcpyDeviceToHost), "dl sw vv_v");
+                        check_cuda(cudaMemcpy(vv_r.data(), eng_sr.v_ring[layer_i].ptr, s_slot_elems * 2, cudaMemcpyDeviceToHost), "dl sw vv_r");
+                        require(kv_v == kv_r, "short-window verify_stride K ring mismatch (concurrent overwrite)");
+                        require(vv_v == vv_r, "short-window verify_stride V ring mismatch (concurrent overwrite)");
+                    }
+                }
+            }
+        }
+    }
+    std::printf("[PASS] Test 2B verify_stride (partial=4, wide=32, & short-window=8/10 stride=9/16/12 bit-exact)\n");
+}
+
+// ============================================================================
+// Test 2C: Weight Alias & Duplicate Rejection (B12)
+// ============================================================================
+
+void test_weight_alias_rejection(cudaStream_t stream, cublasLtHandle_t lt) {
+    DFlash2Config cfg{};
+    cfg.hidden_size = 128;
+    cfg.intermediate_size = 256;
+    cfg.num_hidden_layers = 2;
+    cfg.vocab_size = 256;
+    cfg.num_attention_heads = 4;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 128;
+    cfg.sliding_window = 32;
+    cfg.block_size = 8;
+    cfg.mask_token_id = 255;
+    cfg.num_context_features = 2;
+    cfg.conv_kernel_size = 2;
+    cfg.conv_group_size = 16;
+    cfg.selector_rank = 32;
+    cfg.selector_top_k = 16;
+    cfg.max_batch = 2;
+
+    DFlash2Engine eng;
+    eng.init(cfg);
+
+    const std::vector<uint16_t> orig(static_cast<size_t>(cfg.hidden_size), host_f32_to_bf16_bits(1.25f));
+    const std::vector<uint16_t> evil(static_cast<size_t>(cfg.hidden_size), host_f32_to_bf16_bits(-7.5f));
+    auto expect_throw = [&](const std::string& wname, const std::vector<uint16_t>& vals, const char* msg) {
+        bool threw = false;
+        try {
+            eng.load_weight(wname, 0u, {cfg.hidden_size}, vals.data(), vals.size() * sizeof(uint16_t));
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        require(threw, msg);
+    };
+
+    // Leading-zero alias must be rejected even before the canonical weight is loaded.
+    expect_throw("layers.00.input_layernorm.weight", evil, "leading-zero layer alias must be rejected before canonical load");
+    expect_throw("model.layers.00.input_layernorm.weight", evil, "model-prefixed leading-zero alias must be rejected");
+    expect_throw("layers.01.input_layernorm.weight", evil, "leading-zero layer 01 alias must be rejected");
+
+    // Load canonical layer 0 weight, then verify aliases and model.-prefixed duplicate cannot overwrite it.
+    eng.load_weight("layers.0.input_layernorm.weight", 0u, {cfg.hidden_size}, orig.data(), orig.size() * sizeof(uint16_t));
+    expect_throw("layers.00.input_layernorm.weight", evil, "leading-zero alias must not overwrite layers.0");
+    expect_throw("model.layers.00.input_layernorm.weight", evil, "model-prefixed leading-zero alias must not overwrite layers.0");
+    expect_throw("model.layers.0.input_layernorm.weight", evil, "model.-prefixed duplicate must be rejected");
+
+    std::vector<uint16_t> got(static_cast<size_t>(cfg.hidden_size));
+    check_cuda(cudaMemcpy(got.data(), eng.layers[0].input_layernorm.ptr, got.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+               "dl layer0 input_layernorm");
+    require(got == orig, "rejected alias mutated canonical layers.0.input_layernorm weight!");
+
+    // Confirm a clean canonical load still finalizes normally.
+    DFlash2Engine clean;
+    build_and_load_synthetic_engine(clean, cfg, stream, lt, 7780u);
+    require(clean.finalized, "canonical DFlash2 engine failed to finalize");
+    std::printf("[PASS] Test 2C weight alias & duplicate rejection (B12)\n");
 }
 
 // ============================================================================
@@ -1767,6 +1885,7 @@ int main(int argc, char** argv) {
         test_full_5layer_end_to_end_and_graph(stream, lt);
         test_elastic_pool_grow_and_trim(stream, lt);
         test_verify_strides(stream, lt);
+        test_weight_alias_rejection(stream, lt);
         if (const char* model = std::getenv("DFLASH2_MODEL")) {
             test_real_checkpoint(stream, lt, model, argc == 2 && std::strcmp(argv[1], "--bench") == 0);
         } else {

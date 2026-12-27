@@ -6973,6 +6973,344 @@ void test_dflash2_end_to_end() {
     }
 }
 
+static void test_spec_round_boundaries_and_legacy_adapter() {
+    const PerfuseCudaSamplingParams greedy{0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 1.0f};
+
+    // --- 14a: R7 legacy adapter boundaries + collect mixing & committed_len progress ---
+    {
+        MiniQwen4Model model;
+        model.build(true, false, 4, false, 256, 0, 256, 256, 64, 4, 32);
+        require_api(perfuse_cuda_state_pool_configure(model.handle, 0, 4, 0), "14a state_pool_configure");
+
+        auto prefill_prompt = [&](uint64_t sid, const std::vector<uint32_t>& prompt, const std::vector<int32_t>& bt) -> uint32_t {
+            const size_t P = prompt.size();
+            std::vector<uint32_t> pos(P);
+            std::vector<int32_t> slots(P);
+            for (size_t i = 0; i < P; ++i) {
+                pos[i] = static_cast<uint32_t>(i);
+                slots[i] = bt[i / model.block_size] * static_cast<int32_t>(model.block_size) +
+                           static_cast<int32_t>(i % model.block_size);
+            }
+            uint32_t qs[2] = {0u, static_cast<uint32_t>(P)}, ctx[1] = {static_cast<uint32_t>(P)}, si[1] = {static_cast<uint32_t>(P - 1)};
+            uint32_t ticket = 0, tok0 = 0;
+            require_api(perfuse_cuda_submit_step(
+                model.handle, prompt.data(), P, nullptr, 0, pos.data(), P, slots.data(), P,
+                qs, 2, ctx, 1, &sid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+                si, 1, &sid, 1, &greedy, 1, nullptr, 0, &ticket), "14a prefill");
+            require_api(perfuse_cuda_collect_step(model.handle, ticket, &tok0, 1), "14a prefill collect");
+            return tok0;
+        };
+
+        const std::vector<uint32_t> pr = {10, 20, 30, 40};
+        const std::vector<int32_t> bt0 = {0, 1};
+        const std::vector<int32_t> bt1 = {2, 3};
+        const auto ref = model.run_ordinary_greedy(7000, pr, bt0, 10);
+
+        // 1) Reject blocks_len > INT_MAX before uint32_t truncation in legacy submit_mtp_round.
+        {
+            uint32_t a0 = prefill_prompt(7001, pr, bt0);
+            uint32_t rslot = 0;
+            const size_t huge_len = static_cast<size_t>(UINT32_MAX) + 2u;
+            require(perfuse_cuda_submit_mtp_round(
+                model.handle, 7001, a0, static_cast<uint32_t>(pr.size()), bt0.data(), huge_len, 3u, &rslot) != 0,
+                "14a legacy submit_mtp_round must reject blocks_len > INT_MAX before truncation");
+
+            // 2) Legacy submit_mtp_round -> general collect_speculative_round must succeed & update committed_len.
+            require_api(perfuse_cuda_submit_mtp_round(
+                model.handle, 7001, a0, static_cast<uint32_t>(pr.size()), bt0.data(), bt0.size(), 3u, &rslot),
+                "14a legacy submit");
+            uint32_t out[4] = {}, cnt = 0, sfx = 0;
+            require_api(perfuse_cuda_collect_speculative_round(
+                model.handle, rslot, out, 4, &cnt, 1, &sfx, 1), "14a mixed general collect");
+            require(cnt >= 1u && cnt <= 4u, "14a mixed general collect count out of range");
+            for (uint32_t k = 0; k < cnt; ++k) {
+                require(out[k] == ref[1 + k], "14a legacy submit + general collect token mismatch");
+            }
+            uint64_t ck = 0;
+            require(perfuse_cuda_checkpoint_save(model.handle, 7001, static_cast<uint32_t>(pr.size()), nullptr, 0, &ck) != 0,
+                    "14a stale length must be rejected after mixed general collect");
+            require_api(perfuse_cuda_checkpoint_save(model.handle, 7001, static_cast<uint32_t>(pr.size()) + cnt, nullptr, 0, &ck),
+                        "14a updated committed_len must be accepted after mixed general collect");
+            perfuse_cuda_checkpoint_free(model.handle, ck);
+            perfuse_cuda_release_seq(model.handle, 7001);
+        }
+
+        // 3) General B=1 AUTO submit_speculative_round -> legacy collect_mtp_round_info must succeed & update committed_len.
+        {
+            uint32_t a0 = prefill_prompt(7002, pr, bt0);
+            PerfuseCudaSpecSeq ss{7002, a0, static_cast<uint32_t>(pr.size()), static_cast<uint32_t>(pr.size()), 3u,
+                                  PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0u, static_cast<uint32_t>(bt0.size()), 0u, greedy};
+            uint32_t rslot = 0, out[4] = {}, cnt = 0, sfx = 0;
+            require_api(perfuse_cuda_submit_speculative_round(
+                model.handle, &ss, 1, bt0.data(), bt0.size(), nullptr, 0, &rslot), "14a general B=1 AUTO submit");
+            require_api(perfuse_cuda_collect_mtp_round_info(
+                model.handle, rslot, out, 4, &cnt, &sfx), "14a mixed legacy collect");
+            require(cnt >= 1u && cnt <= 4u, "14a mixed legacy collect count out of range");
+            for (uint32_t k = 0; k < cnt; ++k) {
+                require(out[k] == ref[1 + k], "14a general B=1 AUTO + legacy collect token mismatch");
+            }
+            uint64_t ck = 0;
+            require_api(perfuse_cuda_checkpoint_save(model.handle, 7002, static_cast<uint32_t>(pr.size()) + cnt, nullptr, 0, &ck),
+                        "14a updated committed_len must be accepted after mixed legacy collect");
+            perfuse_cuda_checkpoint_free(model.handle, ck);
+            perfuse_cuda_release_seq(model.handle, 7002);
+        }
+
+        // 4) General non-fast-path rounds (B=2 and B=1 BLOCK) must explicitly reject legacy collect
+        //    without consuming the pending round, so subsequent collect_speculative_round still succeeds.
+        {
+            uint32_t a0 = prefill_prompt(7003, pr, bt0);
+            uint32_t a1 = prefill_prompt(7004, pr, bt1);
+            std::vector<int32_t> bts = {bt0[0], bt0[1], bt1[0], bt1[1]};
+            PerfuseCudaSpecSeq specs[2] = {
+                {7003, a0, 4u, 4u, 2u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0u, 2u, 0u, greedy},
+                {7004, a1, 4u, 4u, 2u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 2u, 2u, 0u, greedy},
+            };
+            uint32_t rslot = 0, tmp[6] = {}, cnt = 0, cnts[2] = {};
+            require_api(perfuse_cuda_submit_speculative_round(
+                model.handle, specs, 2, bts.data(), bts.size(), nullptr, 0, &rslot), "14a general B=2 submit");
+            require(perfuse_cuda_collect_mtp_round(model.handle, rslot, tmp, 6, &cnt) != 0,
+                    "14a legacy collect must reject general B=2 round");
+            require_api(perfuse_cuda_collect_speculative_round(
+                model.handle, rslot, tmp, 6, cnts, 2, nullptr, 0),
+                "14a general collect must succeed after rejected legacy collect on B=2");
+            uint64_t ck0 = 0, ck1 = 0;
+            require_api(perfuse_cuda_checkpoint_save(model.handle, 7003, 4u + cnts[0], nullptr, 0, &ck0), "14a b2 ck0");
+            require_api(perfuse_cuda_checkpoint_save(model.handle, 7004, 4u + cnts[1], nullptr, 0, &ck1), "14a b2 ck1");
+            perfuse_cuda_checkpoint_free(model.handle, ck0);
+            perfuse_cuda_checkpoint_free(model.handle, ck1);
+            perfuse_cuda_release_seq(model.handle, 7003);
+            perfuse_cuda_release_seq(model.handle, 7004);
+
+            // Also B=1 BLOCK proposer (general path, pending_general = true).
+            uint32_t ab = prefill_prompt(7005, pr, bt0);
+            const uint32_t ext[2] = {ref[1], ref[2]};
+            PerfuseCudaSpecSeq sb{7005, ab, 4u, 4u, 2u, PERFUSE_CUDA_SPEC_PROPOSER_BLOCK, 0u, 2u, 0u, greedy};
+            require_api(perfuse_cuda_submit_speculative_round(
+                model.handle, &sb, 1, bt0.data(), bt0.size(), ext, 2, &rslot), "14a B=1 BLOCK submit");
+            require(perfuse_cuda_collect_mtp_round_info(model.handle, rslot, tmp, 3, &cnt, nullptr) != 0,
+                    "14a legacy collect must reject B=1 BLOCK round");
+            require_api(perfuse_cuda_collect_speculative_round(
+                model.handle, rslot, tmp, 3, &cnt, 1, nullptr, 0),
+                "14a general collect must succeed after rejected legacy collect on B=1 BLOCK");
+            require(cnt == 3u, "14a B=1 BLOCK exact drafts must accept all 3 tokens");
+            perfuse_cuda_release_seq(model.handle, 7005);
+        }
+
+        // --- 14b: B11 seeded preempt & release while MTP speculative round is pending (B=1 fast path & B=2 batch path) ---
+        {
+            const uint32_t SEED = 424242u;
+            const PerfuseCudaSamplingParams stoch{1.5f, 1.0f, 0u, SEED, 0.0f, 0.0f, 1.0f};
+            const std::vector<uint32_t> p1 = {17};
+
+            // Helper: greedy-prefill p1, then draw `n` seeded stochastic single-token steps from identical logits.
+            auto draw_seeded_steps = [&](uint64_t sid, const std::vector<int32_t>& bt, int n) -> std::vector<uint32_t> {
+                uint32_t cur = prefill_prompt(sid, p1, bt);
+                std::vector<uint32_t> out;
+                for (int i = 0; i < n; ++i) {
+                    uint32_t pos = static_cast<uint32_t>(i + 1);
+                    uint32_t ctx = pos + 1u;
+                    int32_t smap = bt[pos / model.block_size] * static_cast<int32_t>(model.block_size) +
+                                   static_cast<int32_t>(pos % model.block_size);
+                    uint32_t qs[2] = {0u, 1u}, si[1] = {0u}, ticket = 0, tok = 0;
+                    require_api(perfuse_cuda_submit_step(
+                        model.handle, &cur, 1, nullptr, 0, &pos, 1, &smap, 1,
+                        qs, 2, &ctx, 1, &sid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+                        si, 1, &sid, 1, &stoch, 1, nullptr, 0, &ticket), "14b draw submit");
+                    require_api(perfuse_cuda_collect_step(model.handle, ticket, &tok, 1), "14b draw collect");
+                    out.push_back(tok);
+                    cur = tok;
+                }
+                return out;
+            };
+
+            // Reference starting at step 0.
+            const auto ref_from_0 = draw_seeded_steps(7100, bt0, 8);
+            perfuse_cuda_release_seq(model.handle, 7100);
+
+            auto ref_from_step = [&](uint32_t skip_steps) -> std::vector<uint32_t> {
+                const uint64_t rsid = 7101;
+                (void)draw_seeded_steps(rsid, bt0, static_cast<int>(skip_steps));
+                perfuse_cuda_preempt_seq(model.handle, rsid);
+                auto res = draw_seeded_steps(rsid, bt0, 8);
+                perfuse_cuda_release_seq(model.handle, rsid);
+                return res;
+            };
+
+            // Test both B=1 fast path and B=2 batch path under in-flight preempt_seq and release_seq.
+            for (bool batch_path : {false, true}) {
+                for (bool use_preempt : {true, false}) {
+                    const uint64_t sid = 7200u + (batch_path ? 10u : 0u) + (use_preempt ? 1u : 2u);
+                    const uint64_t peer = sid + 100u;
+                    uint32_t a0 = prefill_prompt(sid, p1, bt0);
+                    uint32_t rslot = 0, accepted = 0;
+                    if (!batch_path) {
+                        PerfuseCudaSpecSeq ss{sid, a0, 1u, 1u, 4u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0u, 2u, 0u, stoch};
+                        require_api(perfuse_cuda_submit_speculative_round(
+                            model.handle, &ss, 1, bt0.data(), bt0.size(), nullptr, 0, &rslot), "14b b1 submit");
+                        if (use_preempt) perfuse_cuda_preempt_seq(model.handle, sid);
+                        else perfuse_cuda_release_seq(model.handle, sid);
+                        uint32_t out[5] = {};
+                        require_api(perfuse_cuda_collect_speculative_round(
+                            model.handle, rslot, out, 5, &accepted, 1, nullptr, 0), "14b b1 collect");
+                    } else {
+                        uint32_t a1 = prefill_prompt(peer, p1, bt1);
+                        std::vector<int32_t> bts = {bt0[0], bt0[1], bt1[0], bt1[1]};
+                        PerfuseCudaSpecSeq specs[2] = {
+                            {sid, a0, 1u, 1u, 4u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0u, 2u, 0u, stoch},
+                            {peer, a1, 1u, 1u, 4u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 2u, 2u, 0u, greedy},
+                        };
+                        require_api(perfuse_cuda_submit_speculative_round(
+                            model.handle, specs, 2, bts.data(), bts.size(), nullptr, 0, &rslot), "14b b2 submit");
+                        if (use_preempt) perfuse_cuda_preempt_seq(model.handle, sid);
+                        else perfuse_cuda_release_seq(model.handle, sid);
+                        uint32_t out[10] = {}, cnts[2] = {};
+                        require_api(perfuse_cuda_collect_speculative_round(
+                            model.handle, rslot, out, 10, cnts, 2, nullptr, 0), "14b b2 collect");
+                        accepted = cnts[0];
+                        perfuse_cuda_release_seq(model.handle, peer);
+                    }
+                    require(accepted >= 1u && accepted <= 5u, "14b accepted count out of range");
+
+                    const auto after_draws = draw_seeded_steps(sid, bt0, 8);
+                    perfuse_cuda_release_seq(model.handle, sid);
+                    if (use_preempt) {
+                        const auto expected = ref_from_step(accepted);
+                        require(after_draws == expected,
+                                "14b B11 preempted MTP sequence did not advance sample_steps by A!");
+                        require(after_draws != ref_from_0,
+                                "14b B11 preempted MTP sequence reused step-0 RNG stream!");
+                    } else {
+                        require(after_draws == ref_from_0,
+                                "14b B11 released MTP sequence resurrected sample_steps instead of restarting from 0!");
+                    }
+                }
+            }
+        }
+        std::printf("[PASS] Test 14a/14b: R7 legacy adapter, collect mixing, & B11 seeded preempt/release (B=1 & B=2)\n");
+    }
+
+    // --- 14c: B13 short-window DFlash2 E2E external BLOCK accept (sliding_window == block_size == 8, drafts == 8 -> acc == 9)
+    //          + legacy MTP API rejection on DFlash2 handles ---
+    {
+        auto df_cfg = make_synth_dflash2_cfg(256, 256, 8, 8, 1); // sliding_window = block_size = 8
+        MiniQwen4Model model;
+        model.build(false, false, 4, false, 256, 0, 256, 256, 64, 4, 32, 0, false, &df_cfg, 0);
+
+        const std::vector<uint32_t> pr = {11, 22, 33, 44};
+        const std::vector<int32_t> bt = {0, 1, 2, 3};
+        const auto ref = model.run_ordinary_greedy(7300, pr, bt, 20);
+
+        const uint64_t sid = 7301;
+        const size_t P = pr.size();
+        std::vector<uint32_t> pos = {0, 1, 2, 3};
+        std::vector<int32_t> slots = {0, 1, 2, 3};
+        uint32_t qs[2] = {0u, static_cast<uint32_t>(P)}, ctx[1] = {static_cast<uint32_t>(P)}, si[1] = {static_cast<uint32_t>(P - 1)};
+        uint32_t ticket = 0, tok0 = 0;
+        require_api(perfuse_cuda_submit_step(
+            model.handle, pr.data(), P, nullptr, 0, pos.data(), P, slots.data(), P,
+            qs, 2, ctx, 1, &sid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+            si, 1, &sid, 1, &greedy, 1, nullptr, 0, &ticket), "14c prefill");
+        require_api(perfuse_cuda_collect_step(model.handle, ticket, &tok0, 1), "14c prefill collect");
+        require(tok0 == ref[0], "14c tok0 mismatch");
+
+        // Legacy submit_mtp_round must reject DFlash2 handles cleanly.
+        uint32_t rslot = 0;
+        require(perfuse_cuda_submit_mtp_round(model.handle, sid, tok0, 4u, bt.data(), bt.size(), 4u, &rslot) != 0,
+                "14c legacy submit_mtp_round must reject DFlash2 handle");
+
+        // External BLOCK with 8 exact greedy drafts -> acc = 9 > sliding_window = 8.
+        std::vector<uint32_t> ext(ref.begin() + 1, ref.begin() + 9);
+        PerfuseCudaSpecSeq sb{sid, tok0, 4u, 4u, 8u, PERFUSE_CUDA_SPEC_PROPOSER_BLOCK, 0u, static_cast<uint32_t>(bt.size()), 0u, greedy};
+        require_api(perfuse_cuda_submit_speculative_round(
+            model.handle, &sb, 1, bt.data(), bt.size(), ext.data(), ext.size(), &rslot), "14c short-window BLOCK submit");
+
+        // Legacy collect_mtp_round_info must reject DFlash2 pending round without consuming it.
+        uint32_t out[9] = {}, cnt = 0, sfx = 0;
+        require(perfuse_cuda_collect_mtp_round_info(model.handle, rslot, out, 9, &cnt, &sfx) != 0,
+                "14c legacy collect must reject DFlash2 handle");
+        require_api(perfuse_cuda_collect_speculative_round(
+            model.handle, rslot, out, 9, &cnt, 1, &sfx, 1), "14c short-window BLOCK collect");
+        require(cnt == 9u, "14c all 8 external BLOCK drafts must be accepted (acc == 9 > sliding_window == 8)");
+
+        std::vector<uint32_t> got = {tok0};
+        for (uint32_t k = 0; k < cnt; ++k) got.push_back(out[k]);
+        uint32_t kv_p = 4u + cnt;
+
+        // Continue with DFlash2 AUTO rounds reading the ring KV written by the acc=9 commit.
+        while (static_cast<int>(got.size()) < 20) {
+            PerfuseCudaSpecSeq sa{sid, got.back(), kv_p, kv_p, 7u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
+                                  0u, static_cast<uint32_t>(bt.size()), 0u, greedy};
+            require_api(perfuse_cuda_submit_speculative_round(
+                model.handle, &sa, 1, bt.data(), bt.size(), nullptr, 0, &rslot), "14c followup AUTO submit");
+            require_api(perfuse_cuda_collect_speculative_round(
+                model.handle, rslot, out, 8, &cnt, 1, &sfx, 1), "14c followup AUTO collect");
+            for (uint32_t k = 0; k < cnt && static_cast<int>(got.size()) < 20; ++k) got.push_back(out[k]);
+            kv_p += cnt;
+        }
+        perfuse_cuda_release_seq(model.handle, sid);
+        require(got == ref, "14c short-window external BLOCK + follow-up AUTO diverged from ordinary decode!");
+
+        // DFlash2 B11 pending-release check: release_seq while pending must not resurrect sample_steps on collect.
+        {
+            const PerfuseCudaSamplingParams df_stoch{1.5f, 1.0f, 0u, 424242u, 0.0f, 0.0f, 1.0f};
+            auto draw_df_steps = [&](uint64_t dsid, int n) -> std::vector<uint32_t> {
+                uint32_t t0 = 0, p0 = 0, c0 = 1, q0[2] = {0u, 1u}, si0[1] = {0u}, tk = 0;
+                int32_t sm0 = 0;
+                uint32_t ptok = 17u;
+                require_api(perfuse_cuda_submit_step(
+                    model.handle, &ptok, 1, nullptr, 0, &p0, 1, &sm0, 1,
+                    q0, 2, &c0, 1, &dsid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+                    si0, 1, &dsid, 1, &greedy, 1, nullptr, 0, &tk), "14c df prefill");
+                require_api(perfuse_cuda_collect_step(model.handle, tk, &t0, 1), "14c df prefill collect");
+                std::vector<uint32_t> res;
+                uint32_t cur = t0;
+                for (int i = 0; i < n; ++i) {
+                    uint32_t p = static_cast<uint32_t>(i + 1), c = p + 1u;
+                    int32_t sm = bt[p / model.block_size] * static_cast<int32_t>(model.block_size) +
+                                 static_cast<int32_t>(p % model.block_size);
+                    uint32_t tok = 0;
+                    require_api(perfuse_cuda_submit_step(
+                        model.handle, &cur, 1, nullptr, 0, &p, 1, &sm, 1,
+                        q0, 2, &c, 1, &dsid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+                        si0, 1, &dsid, 1, &df_stoch, 1, nullptr, 0, &tk), "14c df draw");
+                    require_api(perfuse_cuda_collect_step(model.handle, tk, &tok, 1), "14c df draw collect");
+                    res.push_back(tok);
+                    cur = tok;
+                }
+                return res;
+            };
+
+            const auto df_ref_0 = draw_df_steps(7310, 8);
+            perfuse_cuda_release_seq(model.handle, 7310);
+
+            const uint64_t rsid = 7311;
+            uint32_t ptok = 17u, p0 = 0, c0 = 1, q0[2] = {0u, 1u}, si0[1] = {0u}, tk = 0, a0 = 0;
+            int32_t sm0 = 0;
+            require_api(perfuse_cuda_submit_step(
+                model.handle, &ptok, 1, nullptr, 0, &p0, 1, &sm0, 1,
+                q0, 2, &c0, 1, &rsid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+                si0, 1, &rsid, 1, &greedy, 1, nullptr, 0, &tk), "14c df rel prefill");
+            require_api(perfuse_cuda_collect_step(model.handle, tk, &a0, 1), "14c df rel collect");
+
+            PerfuseCudaSpecSeq sd{rsid, a0, 1u, 1u, 4u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
+                                  0u, static_cast<uint32_t>(bt.size()), 0u, df_stoch};
+            uint32_t ds = 0, dout[5] = {}, dcnt = 0;
+            require_api(perfuse_cuda_submit_speculative_round(
+                model.handle, &sd, 1, bt.data(), bt.size(), nullptr, 0, &ds), "14c df rel submit");
+            perfuse_cuda_release_seq(model.handle, rsid);
+            require_api(perfuse_cuda_collect_speculative_round(
+                model.handle, ds, dout, 5, &dcnt, 1, nullptr, 0), "14c df rel collect spec");
+
+            const auto after_rel = draw_df_steps(rsid, 8);
+            perfuse_cuda_release_seq(model.handle, rsid);
+            require(after_rel == df_ref_0,
+                    "14c B11 released DFlash2 sequence resurrected sample_steps instead of restarting from 0!");
+        }
+        std::printf("[PASS] Test 14c: B13 short-window DFlash2 E2E external BLOCK (acc=9 > window=8), B11 DFlash2 release, & legacy API rejection\n");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -7015,6 +7353,7 @@ int main(int argc, char** argv) {
         test_sparse_verify_edge_cases();
         test_qwen4_dflash_taps();
         test_dflash2_end_to_end();
+        test_spec_round_boundaries_and_legacy_adapter();
         if (run_bench) bench_sampling_and_verify_248k();
         std::printf("ALL GENERAL SPECULATIVE DECODING TESTS PASSED\n");
         return 0;

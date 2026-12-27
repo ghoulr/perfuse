@@ -582,8 +582,8 @@ struct Engine {
         void* layer_v_ptr = is_tiered ? static_cast<void*>(tiered_view.gpu_v) : v_cache.ptr;
         const tiered_cache::TieredKvLayerView* tiered_ptr = is_tiered ? &tiered_view : nullptr;
 
-        // Fast KV-only path when neither hidden export nor sampling is requested (prefill priming / post-verify refill).
-        if (!out_hidden_dev && sample_count <= 0) {
+        // Fast KV-only path when sampling is not requested (prefill priming / post-verify refill).
+        if (sample_count <= 0) {
             q4.run_full_attention_kv_only(
                 st, layer,
                 layer_k_ptr, layer_v_ptr,
@@ -608,24 +608,13 @@ struct Engine {
 
         q4.run_moe_sublayer(st, layer, streams, T);
 
-        // 3. Export pre-mixer FP16 stream stack (and round streams to FP16 when feeding mixer)
-        if (out_hidden_dev || sample_count > 0) {
-            mtp_export_stack_kernel<<<(total_stream_elems + 255) / 256, 256, 0, st.stream>>>(
-                streams, out_hidden_dev, total_stream_elems, sample_count > 0);
-            check_cuda(cudaGetLastError(), "mtp_export_stack_kernel");
-        }
-
-        if (sample_count <= 0) return;
+        // 3. Export pre-mixer FP16 stream stack and round streams to FP16 for the terminal mixer.
+        mtp_export_stack_kernel<<<(total_stream_elems + 255) / 256, 256, 0, st.stream>>>(
+            streams, out_hidden_dev, total_stream_elems, true);
+        check_cuda(cudaGetLastError(), "mtp_export_stack_kernel");
 
         // 4. Terminal MTP mixer collapse + shared target lm_head + GPU sampling
-        const float* mixer_in = streams;
-        if (sample_count != T) {
-            qwen4::gather_streams_kernel<<<sample_count, 256, 0, st.stream>>>(
-                streams, meta.indices, q4.sample_streams.as<float>(), HC_H);
-            check_cuda(cudaGetLastError(), "gather_streams_kernel(mtp)");
-            mixer_in = q4.sample_streams.as<float>();
-        }
-        q4.run_hc_mix(st, final_mixer, mixer_in, sample_count,
+        q4.run_hc_mix(st, final_mixer, streams, sample_count,
                       st.sample_hidden_buf.template as<fp16>(), nullptr);
 
         const bool has_penalties = (penalty_args && penalty_args->gen_counts_pool && penalty_args->prompt_seen_pool);
