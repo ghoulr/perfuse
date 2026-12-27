@@ -1,0 +1,122 @@
+namespace api
+
+priv struct StartupPoolMock {
+    fail_config: bool = false
+    configure_calls: u32 = 0u32
+    info_calls: u32 = 0u32
+    destroy_calls: u32 = 0u32
+}
+
+priv layer StartupPoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StartupPoolMock>>): core.ModelRunner {
+    fn init_model(_meta: core.ModelMeta) -> u64 fails { core.EngineError } { 1u64 }
+    fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
+    fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
+    fn supports_state_pool(_h: u64) -> bool { true }
+    fn configure_state_pool(_h: u64, _cfg: core.StatePoolConfig) fails { core.EngineError } {
+        let should_fail = std.sync.Shared.with_mutex(st, { mut s =>
+            s.configure_calls += 1u32
+            s.fail_config
+        })
+        if should_fail {
+            fail core.EngineError.Backend { msg: "simulated state pool init failure" }
+        }
+    }
+    fn state_pool_info(_h: u64) -> core.StatePoolInfo fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.info_calls += 1u32
+            core.StatePoolInfo {
+                kv_page_bytes_gpu: 4096u64,
+                kv_page_bytes_host: 4096u64,
+                checkpoint_bytes: 4096u64,
+                host_kv_capacity_pages: 16u32,
+            }
+        })
+    }
+    fn submit_step(_h: u64, _batch: core.StepBatch) -> u32 fails { core.EngineError } { 0u32 }
+    fn collect_step(_h: u64, _slot: u32, mut _out_tokens: [u32]) fails { core.EngineError } {}
+    fn release_seq(_h: u64, _seq_id: u64) {}
+    fn destroy_model(_h: u64) {
+        std.sync.Shared.with_mutex(st, { mut s => s.destroy_calls += 1u32 })
+    }
+}
+
+priv fn make_startup_test_model() -> core.LoadedModel {
+    let meta = core.ModelMeta {
+        config: core.ModelConfig {
+            hidden_size: 64u32,
+            intermediate_size: 128u32,
+            num_hidden_layers: 2u32,
+            num_attention_heads: 4u32,
+            num_key_value_heads: 2u32,
+            head_dim: 16u32,
+            vocab_size: 300u32,
+            max_seq_len: 128u32,
+            rms_norm_eps: 1e-6f32,
+            rope_theta: 10000.0f32,
+            tie_word_embeddings: 0u8,
+        },
+        eos_token_ids: [256u32],
+        bos_token_id: 1u32,
+    }
+    core.LoadedModel.from_handle(1u64, move meta, 8u32, 16u32)
+}
+
+test "serve_on_signals prepares state pool before bind and cleans up on pool or bind failure" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, asr.Disabled } {
+        let tok = make_test_tokenizer()?
+        // Occupy a loopback port directly so bind fails if reached.
+        let (occ_srv, occ_handle) = http.BoundServer.bind(http.ServerConfig {
+            config: http.Config { max_body: CONTROL_ROUTE_MAX_BODY },
+            drain_ms: 500u64,
+        })?
+        let occupied_port = occ_srv.port()
+        defer http.ServerHandle.release(move occ_handle)
+        defer http.BoundServer.close(move occ_srv)
+
+        // 1. State pool init failure MUST fail fast before bind (Backend error, not bind Io error).
+        let st_fail = std.sync.Shared.new_mutex(StartupPoolMock { fail_config: true })
+        defer std.sync.Shared.release_mutex(move st_fail)
+        provide { StartupPoolMockRunner(st_fail) } {
+            let signals = std.sys.Signals.open([std.sys.Signal.Usr1])?
+            let model = make_startup_test_model()
+            let got_backend = try {
+                serve_on_signals(move model, tok.clone(), move signals, ServerOptions {
+                    port: occupied_port,
+                    model_id: "test-model",
+                    engine_cfg: engine.EngineConfig { prefix_caching: true, host_cache_tokens: 4096u64 },
+                })?
+                false
+            } catch {
+                core.EngineError.Backend { msg } => msg == "simulated state pool init failure"
+                _ => false
+            }
+            assert got_backend
+        }
+        assert std.sync.Shared.with_mutex(st_fail, { s =>
+            s.configure_calls == 1u32 && s.info_calls == 0u32 && s.destroy_calls == 1u32
+        })
+
+        // 2. When state pool init succeeds and bind fails, pool is configured once and cleaned up.
+        let st_bind = std.sync.Shared.new_mutex(StartupPoolMock {})
+        defer std.sync.Shared.release_mutex(move st_bind)
+        provide { StartupPoolMockRunner(st_bind) } {
+            let signals = std.sys.Signals.open([std.sys.Signal.Usr1])?
+            let model = make_startup_test_model()
+            let got_bind_err = try {
+                serve_on_signals(move model, tok.clone(), move signals, ServerOptions {
+                    port: occupied_port,
+                    model_id: "test-model",
+                    engine_cfg: engine.EngineConfig { prefix_caching: true, host_cache_tokens: 4096u64 },
+                })?
+                false
+            } catch {
+                core.EngineError.Io { msg } => msg.starts_with("failed to bind port")
+                _ => false
+            }
+            assert got_bind_err
+        }
+        assert std.sync.Shared.with_mutex(st_bind, { s =>
+            s.configure_calls == 1u32 && s.info_calls == 1u32 && s.destroy_calls == 1u32
+        })
+    }
+}
