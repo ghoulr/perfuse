@@ -382,89 +382,14 @@ __global__ void rmsnorm_kernel(
     __nv_bfloat16* __restrict__ out,
     int rows,
     int hidden_size,
-    float eps
-) {
-    int row = blockIdx.x;
-    if (row >= rows) return;
-
-    const __nv_bfloat16* x_row = x + static_cast<size_t>(row) * hidden_size;
-    __nv_bfloat16* out_row = out + static_cast<size_t>(row) * hidden_size;
-
-    float sum_sq = 0.0f;
-    if ((hidden_size & 7) == 0) {
-        int vecs = hidden_size >> 3;
-        const Bf16x8* xv = reinterpret_cast<const Bf16x8*>(x_row);
-        for (int i = threadIdx.x; i < vecs; i += blockDim.x) {
-            Bf16x8 pack = xv[i];
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                float2 f = __bfloat1622float2(pack.v[k]);
-                sum_sq += f.x * f.x + f.y * f.y;
-            }
-        }
-    } else {
-        for (int d = threadIdx.x; d < hidden_size; d += blockDim.x) {
-            float v = __bfloat162float(x_row[d]);
-            sum_sq += v * v;
-        }
-    }
-
-    sum_sq = warp_reduce_sum(sum_sq);
-    __shared__ float warp_sums[32];
-    int lane = threadIdx.x & 31;
-    int wid = threadIdx.x >> 5;
-    if (lane == 0) warp_sums[wid] = sum_sq;
-    __syncthreads();
-
-    int num_warps = (blockDim.x + 31) >> 5;
-    float total = (threadIdx.x < num_warps) ? warp_sums[threadIdx.x] : 0.0f;
-    if (wid == 0) total = warp_reduce_sum(total);
-    __shared__ float inv_rms;
-    if (threadIdx.x == 0) {
-        inv_rms = rsqrtf(total / static_cast<float>(hidden_size) + eps);
-    }
-    __syncthreads();
-
-    float scale = inv_rms;
-    if ((hidden_size & 7) == 0) {
-        int vecs = hidden_size >> 3;
-        const Bf16x8* xv = reinterpret_cast<const Bf16x8*>(x_row);
-        const Bf16x8* wv = reinterpret_cast<const Bf16x8*>(weight);
-        Bf16x8* ov = reinterpret_cast<Bf16x8*>(out_row);
-        for (int i = threadIdx.x; i < vecs; i += blockDim.x) {
-            Bf16x8 xp = xv[i];
-            Bf16x8 wp = wv[i];
-            Bf16x8 op;
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                float2 f = __bfloat1622float2(xp.v[k]);
-                __nv_bfloat162 n2 = __floats2bfloat162_rn(f.x * scale, f.y * scale);
-                op.v[k] = __hmul2(n2, wp.v[k]);
-            }
-            ov[i] = op;
-        }
-    } else {
-        for (int d = threadIdx.x; d < hidden_size; d += blockDim.x) {
-            __nv_bfloat16 normed = __float2bfloat16(__bfloat162float(x_row[d]) * scale);
-            out_row[d] = __hmul(normed, weight[d]);
-        }
-    }
-}
-
-__global__ void gather_rmsnorm_kernel(
-    const __nv_bfloat16* __restrict__ hidden,
-    const uint32_t* __restrict__ sample_indices,
-    const __nv_bfloat16* __restrict__ weight,
-    __nv_bfloat16* __restrict__ out,
-    int num_samples,
-    int hidden_size,
-    float eps
+    float eps,
+    const uint32_t* __restrict__ sample_indices = nullptr
 ) {
     int s = blockIdx.x;
-    if (s >= num_samples) return;
-    int row = static_cast<int>(sample_indices[s]);
+    if (s >= rows) return;
+    int row = sample_indices ? static_cast<int>(sample_indices[s]) : s;
 
-    const __nv_bfloat16* x_row = hidden + static_cast<size_t>(row) * hidden_size;
+    const __nv_bfloat16* x_row = x + static_cast<size_t>(row) * hidden_size;
     __nv_bfloat16* out_row = out + static_cast<size_t>(s) * hidden_size;
 
     float sum_sq = 0.0f;
@@ -1417,11 +1342,6 @@ __global__ void quantize_act_fp8_1blk_kernel(
             amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
         }
     }
-    if (threadIdx.x == 0) {
-        for (int i = vecs << 3; i < active_elems; ++i) {
-            amax = fmaxf(amax, fabsf(__bfloat162float(src[i])));
-        }
-    }
     amax = warp_reduce_max(amax);
     __shared__ float sm[16];
     int wid = threadIdx.x >> 5;
@@ -2057,11 +1977,6 @@ struct PenaltyStatePool {
         // Always zero newly assigned slots so reused dense slots cannot inherit stale state.
         reset_slot_gpu(slot, stream);
         return slot;
-    }
-
-    int find_standalone_slot(uint64_t seq_id) const {
-        auto it = standalone_seq_map.find(seq_id);
-        return it == standalone_seq_map.end() ? -1 : it->second;
     }
 
     void release_seq(uint64_t seq_id, bool is_qwen4) {
@@ -2919,67 +2834,26 @@ struct Qwen3CudaState {
             // 2. Fused QK-Norm + RoPE + KV-Scatter + GQA PagedAttention
             uint32_t* attn_amax_ptr = (use_fp8_fast_amax && use_fused_gqa_d128) ? (amax_base + l) : nullptr;
             if (use_fused_gqa_d128) {
-                dim3 gqa_grid(B, NKV);
+                const bool small_b = (B <= 16);
                 const bool bs16 = (block_size == 16);
-                if (B <= 16) {
-                    if (gqa_ratio == 2) {
-                        if (bs16) fused_rope_gqa_decode_d128_kernel<16, 2, 4><<<gqa_grid, 256, 0, stream>>>(
-                            qkv_buf.as<__nv_bfloat16>(), lw.q_norm.as<__nv_bfloat16>(), lw.k_norm.as<__nv_bfloat16>(),
-                            cos_cache.as<__nv_bfloat16>(), sin_cache.as<__nv_bfloat16>(),
-                            p_positions, p_slot_mapping, p_context_lens, p_block_tables,
-                            k_cache[l].as<__nv_bfloat16>(), v_cache[l].as<__nv_bfloat16>(),
-                            attn_out_buf.as<__nv_bfloat16>(), NH, NKV, static_cast<int>(block_size), graph_max_blocks, cfg.rms_norm_eps, attn_amax_ptr);
-                        else fused_rope_gqa_decode_d128_kernel<16, 2, 0><<<gqa_grid, 256, 0, stream>>>(
-                            qkv_buf.as<__nv_bfloat16>(), lw.q_norm.as<__nv_bfloat16>(), lw.k_norm.as<__nv_bfloat16>(),
-                            cos_cache.as<__nv_bfloat16>(), sin_cache.as<__nv_bfloat16>(),
-                            p_positions, p_slot_mapping, p_context_lens, p_block_tables,
-                            k_cache[l].as<__nv_bfloat16>(), v_cache[l].as<__nv_bfloat16>(),
-                            attn_out_buf.as<__nv_bfloat16>(), NH, NKV, static_cast<int>(block_size), graph_max_blocks, cfg.rms_norm_eps, attn_amax_ptr);
-                    } else if (gqa_ratio == 1) {
-                        fused_rope_gqa_decode_d128_kernel<16, 1, 0><<<gqa_grid, 256, 0, stream>>>(
-                            qkv_buf.as<__nv_bfloat16>(), lw.q_norm.as<__nv_bfloat16>(), lw.k_norm.as<__nv_bfloat16>(),
-                            cos_cache.as<__nv_bfloat16>(), sin_cache.as<__nv_bfloat16>(),
-                            p_positions, p_slot_mapping, p_context_lens, p_block_tables,
-                            k_cache[l].as<__nv_bfloat16>(), v_cache[l].as<__nv_bfloat16>(),
-                            attn_out_buf.as<__nv_bfloat16>(), NH, NKV, static_cast<int>(block_size), graph_max_blocks, cfg.rms_norm_eps, attn_amax_ptr);
-                    } else {
-                        fused_rope_gqa_decode_d128_kernel<16, 4, 0><<<gqa_grid, 256, 0, stream>>>(
-                            qkv_buf.as<__nv_bfloat16>(), lw.q_norm.as<__nv_bfloat16>(), lw.k_norm.as<__nv_bfloat16>(),
-                            cos_cache.as<__nv_bfloat16>(), sin_cache.as<__nv_bfloat16>(),
-                            p_positions, p_slot_mapping, p_context_lens, p_block_tables,
-                            k_cache[l].as<__nv_bfloat16>(), v_cache[l].as<__nv_bfloat16>(),
-                            attn_out_buf.as<__nv_bfloat16>(), NH, NKV, static_cast<int>(block_size), graph_max_blocks, cfg.rms_norm_eps, attn_amax_ptr);
-                    }
-                } else {
-                    if (gqa_ratio == 2) {
-                        if (bs16) fused_rope_gqa_decode_d128_kernel<8, 2, 4><<<gqa_grid, 128, 0, stream>>>(
-                            qkv_buf.as<__nv_bfloat16>(), lw.q_norm.as<__nv_bfloat16>(), lw.k_norm.as<__nv_bfloat16>(),
-                            cos_cache.as<__nv_bfloat16>(), sin_cache.as<__nv_bfloat16>(),
-                            p_positions, p_slot_mapping, p_context_lens, p_block_tables,
-                            k_cache[l].as<__nv_bfloat16>(), v_cache[l].as<__nv_bfloat16>(),
-                            attn_out_buf.as<__nv_bfloat16>(), NH, NKV, static_cast<int>(block_size), graph_max_blocks, cfg.rms_norm_eps, attn_amax_ptr);
-                        else fused_rope_gqa_decode_d128_kernel<8, 2, 0><<<gqa_grid, 128, 0, stream>>>(
-                            qkv_buf.as<__nv_bfloat16>(), lw.q_norm.as<__nv_bfloat16>(), lw.k_norm.as<__nv_bfloat16>(),
-                            cos_cache.as<__nv_bfloat16>(), sin_cache.as<__nv_bfloat16>(),
-                            p_positions, p_slot_mapping, p_context_lens, p_block_tables,
-                            k_cache[l].as<__nv_bfloat16>(), v_cache[l].as<__nv_bfloat16>(),
-                            attn_out_buf.as<__nv_bfloat16>(), NH, NKV, static_cast<int>(block_size), graph_max_blocks, cfg.rms_norm_eps, attn_amax_ptr);
-                    } else if (gqa_ratio == 1) {
-                        fused_rope_gqa_decode_d128_kernel<8, 1, 0><<<gqa_grid, 128, 0, stream>>>(
-                            qkv_buf.as<__nv_bfloat16>(), lw.q_norm.as<__nv_bfloat16>(), lw.k_norm.as<__nv_bfloat16>(),
-                            cos_cache.as<__nv_bfloat16>(), sin_cache.as<__nv_bfloat16>(),
-                            p_positions, p_slot_mapping, p_context_lens, p_block_tables,
-                            k_cache[l].as<__nv_bfloat16>(), v_cache[l].as<__nv_bfloat16>(),
-                            attn_out_buf.as<__nv_bfloat16>(), NH, NKV, static_cast<int>(block_size), graph_max_blocks, cfg.rms_norm_eps, attn_amax_ptr);
-                    } else {
-                        fused_rope_gqa_decode_d128_kernel<8, 4, 0><<<gqa_grid, 128, 0, stream>>>(
-                            qkv_buf.as<__nv_bfloat16>(), lw.q_norm.as<__nv_bfloat16>(), lw.k_norm.as<__nv_bfloat16>(),
-                            cos_cache.as<__nv_bfloat16>(), sin_cache.as<__nv_bfloat16>(),
-                            p_positions, p_slot_mapping, p_context_lens, p_block_tables,
-                            k_cache[l].as<__nv_bfloat16>(), v_cache[l].as<__nv_bfloat16>(),
-                            attn_out_buf.as<__nv_bfloat16>(), NH, NKV, static_cast<int>(block_size), graph_max_blocks, cfg.rms_norm_eps, attn_amax_ptr);
-                    }
-                }
+                auto kernel = small_b
+                    ? (gqa_ratio == 2
+                        ? (bs16 ? fused_rope_gqa_decode_d128_kernel<16, 2, 4>
+                                : fused_rope_gqa_decode_d128_kernel<16, 2, 0>)
+                        : (gqa_ratio == 1 ? fused_rope_gqa_decode_d128_kernel<16, 1, 0>
+                                          : fused_rope_gqa_decode_d128_kernel<16, 4, 0>))
+                    : (gqa_ratio == 2
+                        ? (bs16 ? fused_rope_gqa_decode_d128_kernel<8, 2, 4>
+                                : fused_rope_gqa_decode_d128_kernel<8, 2, 0>)
+                        : (gqa_ratio == 1 ? fused_rope_gqa_decode_d128_kernel<8, 1, 0>
+                                          : fused_rope_gqa_decode_d128_kernel<8, 4, 0>));
+                kernel<<<dim3(B, NKV), small_b ? 256 : 128, 0, stream>>>(
+                    qkv_buf.as<__nv_bfloat16>(), lw.q_norm.as<__nv_bfloat16>(), lw.k_norm.as<__nv_bfloat16>(),
+                    cos_cache.as<__nv_bfloat16>(), sin_cache.as<__nv_bfloat16>(),
+                    p_positions, p_slot_mapping, p_context_lens, p_block_tables,
+                    k_cache[l].as<__nv_bfloat16>(), v_cache[l].as<__nv_bfloat16>(),
+                    attn_out_buf.as<__nv_bfloat16>(), NH, NKV, static_cast<int>(block_size),
+                    graph_max_blocks, cfg.rms_norm_eps, attn_amax_ptr);
                 check_cuda(cudaGetLastError(), "fused_rope_gqa_decode_d128_kernel");
             } else {
                 launch_attention<__nv_bfloat16>(l, meta, B, B, graph_max_blocks, nullptr, partitions);
@@ -3178,8 +3052,8 @@ struct Qwen3CudaState {
             exl3::normalize<<<NS, norm_threads, 0, stream>>>(
                 hidden, final_norm.as<Scalar>(), sample_hidden_buf.as<Scalar>(), H, cfg.rms_norm_eps, meta.indices);
         } else {
-            gather_rmsnorm_kernel<<<NS, 256, 0, stream>>>(hidden, meta.indices,
-                final_norm.as<Scalar>(), sample_hidden_buf.as<Scalar>(), NS, H, cfg.rms_norm_eps);
+            rmsnorm_kernel<<<NS, 256, 0, stream>>>(hidden,
+                final_norm.as<Scalar>(), sample_hidden_buf.as<Scalar>(), NS, H, cfg.rms_norm_eps, meta.indices);
         }
         check_cuda(cudaGetLastError(), "gather final norm");
 
@@ -3333,9 +3207,6 @@ struct Qwen3CudaState {
         if (n_blocks == 0 || blk_size == 0) {
             throw std::runtime_error("num_kv_blocks and block_size must be > 0");
         }
-        if (cfg.head_dim == 0 || cfg.head_dim > 512 || (cfg.head_dim & 1U) != 0) {
-            throw std::runtime_error("unsupported head_dim for CUDA backend: " + std::to_string(cfg.head_dim));
-        }
         uint64_t total_slots_u64 = static_cast<uint64_t>(n_blocks) * static_cast<uint64_t>(blk_size);
         if (total_slots_u64 > static_cast<uint64_t>(INT32_MAX)) {
             throw std::runtime_error("num_kv_blocks * block_size exceeds INT32_MAX");
@@ -3353,10 +3224,6 @@ struct Qwen3CudaState {
         if (requested_gpu_kv_blocks > 0) {
             if (!qwen4 || !qwen4->use_int4_kv) {
                 throw std::runtime_error("gpu_kv_blocks requires Qwen4 with INT4 KV cache");
-            }
-            if (requested_gpu_kv_blocks < tiered_cache::MIN_GPU_KV_BLOCKS) {
-                throw std::runtime_error("gpu_kv_blocks must be >= " +
-                                         std::to_string(tiered_cache::MIN_GPU_KV_BLOCKS));
             }
             if (requested_gpu_kv_blocks > n_blocks) {
                 throw std::runtime_error("gpu_kv_blocks (" + std::to_string(requested_gpu_kv_blocks) +
@@ -3477,7 +3344,9 @@ struct Qwen3CudaState {
         }
         std::vector<uint16_t> host_cos(rope_elems), host_sin(rope_elems);
         auto encode = [&](float x) {
-            return use_exl3 ? __half_as_ushort(__float2half(x)) : __bfloat16_as_ushort(__float2bfloat16(x));
+            return use_exl3
+                ? static_cast<__half_raw>(__float2half(x)).x
+                : static_cast<__nv_bfloat16_raw>(__float2bfloat16(x)).x;
         };
         for (uint32_t pos = 0; pos < cfg.max_seq_len; ++pos) {
             for (size_t j = 0; j < half; ++j) {
@@ -3908,13 +3777,11 @@ struct Qwen3CudaState {
                     if (context_lens_ptr[s] == q_len && !was_seeded) {
                         penalty_state.reset_slot_gpu(pslot, stream);
                     }
-                    if (q_len > 0) {
-                        penalty_mark_prompt_kernel<<<(q_len + 255) / 256, 256, 0, stream>>>(
-                            dmeta.tokens, qs, qe,
-                            penalty_state.prompt_seen.as<uint32_t>() + static_cast<size_t>(pslot) * penalty_state.mask_words,
-                            static_cast<int>(cfg.vocab_size), step_prev_tokens, skip_mask_dev);
-                        check_cuda(cudaGetLastError(), "penalty_mark_prompt_kernel");
-                    }
+                    penalty_mark_prompt_kernel<<<(q_len + 255) / 256, 256, 0, stream>>>(
+                        dmeta.tokens, qs, qe,
+                        penalty_state.prompt_seen.as<uint32_t>() + static_cast<size_t>(pslot) * penalty_state.mask_words,
+                        static_cast<int>(cfg.vocab_size), step_prev_tokens, skip_mask_dev);
+                    check_cuda(cudaGetLastError(), "penalty_mark_prompt_kernel");
                 }
             }
             if (NS > 0) {
@@ -3979,49 +3846,35 @@ struct Qwen3CudaState {
             StepMetadata real_meta(d_meta_packed.ptr, T, NS, num_seqs);
             const int V = static_cast<int>(cfg.vocab_size);
             const SamplingWorkspaceView sws = ensure_sampling_workspace(static_cast<int>(NS));
-            if (qwen4 || use_exl3) {
+            auto run_deferred_sample = [&](auto tag) {
+                using Scalar = decltype(tag);
+                constexpr bool is_fp16 = std::is_same_v<Scalar, __half>;
                 if (any_penalties) {
-                    apply_penalties_kernel<__half><<<dim3((V + 1023) / 1024, NS), 256, 0, stream>>>(
-                        logits_buf.as<__half>(), real_meta.sampling,
+                    apply_penalties_kernel<Scalar><<<dim3((V + 1023) / 1024, NS), 256, 0, stream>>>(
+                        logits_buf.as<Scalar>(), real_meta.sampling,
                         penalty_state.gen_counts.as<uint32_t>(),
                         penalty_state.prompt_seen.as<uint32_t>(),
                         penalty_state.d_sample_slots[bslot].as<int32_t>(),
                         nullptr, nullptr, nullptr, nullptr,
                         static_cast<int>(NS), V, V, penalty_state.mask_words,
                         false, 0, 1, 0);
-                    check_cuda(cudaGetLastError(), "apply_penalties_kernel(step fp16)");
+                    check_cuda(cudaGetLastError(),
+                               is_fp16 ? "apply_penalties_kernel(step fp16)" : "apply_penalties_kernel(step bf16)");
                 }
                 if (has_logit_mask) {
-                    perfuse_logit_mask::apply_logit_mask_kernel<__half><<<static_cast<int>(NS), 256, 0, stream>>>(
-                        logits_buf.as<__half>(), d_logit_masks.as<uint32_t>(),
+                    perfuse_logit_mask::apply_logit_mask_kernel<Scalar><<<static_cast<int>(NS), 256, 0, stream>>>(
+                        logits_buf.as<Scalar>(), d_logit_masks.as<uint32_t>(),
                         d_mask_offsets.as<int32_t>(), static_cast<int>(NS), V);
-                    check_cuda(cudaGetLastError(), "apply_logit_mask_kernel(fp16)");
+                    check_cuda(cudaGetLastError(),
+                               is_fp16 ? "apply_logit_mask_kernel(fp16)" : "apply_logit_mask_kernel(bf16)");
                 }
-                check_cuda(launch_sample_logits<__half>(
-                    stream, logits_buf.as<__half>(), real_meta.sampling, out_tokens_dev.as<uint32_t>(),
-                    static_cast<int>(NS), V, &sws), "launch_sample_logits(deferred fp16)");
-            } else {
-                if (any_penalties) {
-                    apply_penalties_kernel<__nv_bfloat16><<<dim3((V + 1023) / 1024, NS), 256, 0, stream>>>(
-                        logits_buf.as<__nv_bfloat16>(), real_meta.sampling,
-                        penalty_state.gen_counts.as<uint32_t>(),
-                        penalty_state.prompt_seen.as<uint32_t>(),
-                        penalty_state.d_sample_slots[bslot].as<int32_t>(),
-                        nullptr, nullptr, nullptr, nullptr,
-                        static_cast<int>(NS), V, V, penalty_state.mask_words,
-                        false, 0, 1, 0);
-                    check_cuda(cudaGetLastError(), "apply_penalties_kernel(step bf16)");
-                }
-                if (has_logit_mask) {
-                    perfuse_logit_mask::apply_logit_mask_kernel<__nv_bfloat16><<<static_cast<int>(NS), 256, 0, stream>>>(
-                        logits_buf.as<__nv_bfloat16>(), d_logit_masks.as<uint32_t>(),
-                        d_mask_offsets.as<int32_t>(), static_cast<int>(NS), V);
-                    check_cuda(cudaGetLastError(), "apply_logit_mask_kernel(bf16)");
-                }
-                check_cuda(launch_sample_logits<__nv_bfloat16>(
-                    stream, logits_buf.as<__nv_bfloat16>(), real_meta.sampling, out_tokens_dev.as<uint32_t>(),
-                    static_cast<int>(NS), V, &sws), "launch_sample_logits(deferred bf16)");
-            }
+                check_cuda(launch_sample_logits<Scalar>(
+                    stream, logits_buf.as<Scalar>(), real_meta.sampling, out_tokens_dev.as<uint32_t>(),
+                    static_cast<int>(NS), V, &sws),
+                    is_fp16 ? "launch_sample_logits(deferred fp16)" : "launch_sample_logits(deferred bf16)");
+            };
+            if (qwen4 || use_exl3) run_deferred_sample(__half{});
+            else run_deferred_sample(__nv_bfloat16{});
         }
 
         // Commit generated tokens into GPU-resident gen_counts (counted exactly once when sampled).
@@ -4670,7 +4523,11 @@ struct Qwen3CudaState {
                 const auto& pr = qwen4_mtp_rounds->progress[slot];
                 entry.mtp_progress_len = pr.length;
                 entry.mtp_progress_anchor = pr.anchor;
+#if CUDART_VERSION >= 12080
                 entry.mtp_progress_period = qwen4_mtp_rounds->d_history.ptr ? pr.period : 0u;
+#else
+                entry.mtp_progress_period = 0u;
+#endif
             }
         }
         if (qwen4_dflash2_rounds && qwen4_dflash2_rounds->initialized) {
@@ -4779,7 +4636,11 @@ struct Qwen3CudaState {
                 qwen4_mtp_rounds->progress[slot] = {
                     entry.mtp_progress_len ? entry.mtp_progress_len : prefix_len,
                     entry.mtp_progress_anchor,
+#if CUDART_VERSION >= 12080
                     qwen4_mtp_rounds->d_history.ptr ? entry.mtp_progress_period : 0u
+#else
+                    0u
+#endif
                 };
             }
             if (qwen4_dflash2 && qwen4_dflash2->finalized) {
@@ -5136,6 +4997,8 @@ int32_t perfuse_cuda_configure_qwen4_mtp_policy(uint64_t handle, uint32_t ngram_
         rounds.ngram_size = ngram_size == UINT32_MAX ? 24 : static_cast<int>(ngram_size);
         rounds.ngram_window = static_cast<int>(ngram_window);
         rounds.wide_suffix = wide_suffix != 0;
+#else
+        (void)wide_suffix;
 #endif
         rounds.require_subset_head = vocab_blocks != UINT32_MAX && vocab_blocks != 0;
         rounds.draft_head.active_blocks = vocab_blocks == UINT32_MAX
@@ -5564,9 +5427,7 @@ int32_t perfuse_cuda_load_weight(
             }
         }
         lw.shape = std::move(shape);
-        if (!state->raw_weights.emplace(name, std::move(lw)).second) {
-            throw std::runtime_error("duplicate weight: " + name);
-        }
+        state->raw_weights.emplace(std::move(name), std::move(lw));
         return 0;
     } catch (const std::exception& e) {
         set_error(e.what());
