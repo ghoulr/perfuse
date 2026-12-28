@@ -24,7 +24,7 @@ jobs:
           persist-credentials: false
 
       - name: Cache Blood toolchain
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.blood/bin
@@ -32,20 +32,23 @@ jobs:
           key: blood-toolchain-${{ env.VERSION }}-${{ runner.os }}-${{ runner.arch }}
 
       - name: Cache Blood dependencies
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/blood/v1/pkgs
           key: blood-pkgs-${{ env.VERSION }}-${{ hashFiles('package.lock') }}
           restore-keys: |
             blood-pkgs-${{ env.VERSION }}-
 
-      - name: Cache Blood objects
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      # A fresh checkout has a new filesystem identity. Give Blood a stable store.
+      - name: Cache Blood workspace and objects
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/blood/objs
-          key: blood-obj-${{ env.VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package.lock', 'workspace.blood', 'pkg/**/*.blood', 'app/**/*.blood') }}
+          path: |
+            ~/.cache/blood/objs
+            ${{ runner.temp }}/blood-db
+          key: blood-workspace-${{ env.VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package.lock', 'workspace.blood', 'pkg/**/*.blood', 'app/**/*.blood') }}
           restore-keys: |
-            blood-obj-${{ env.VERSION }}-${{ runner.os }}-${{ runner.arch }}-
+            blood-workspace-${{ env.VERSION }}-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install Blood
         env:
@@ -59,6 +62,7 @@ jobs:
             tar -xzf blood.tar.gz -C "$HOME/.blood/bin"
           fi
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_DB=$RUNNER_TEMP/blood-db" >> "$GITHUB_ENV"
 
       - name: Check workspace
         run: |
