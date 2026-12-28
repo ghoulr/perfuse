@@ -1,0 +1,46 @@
+namespace schema_suite
+
+priv fn matches_annotation(
+    actual: Vec<grammar.SchemaAnnotation>, assertion: std.json.Cursor,
+) -> bool fails { std.json.Bad, grammar.GrammarError } {
+    let location = assertion.field("location")?.as_str()?
+    let keyword = assertion.field("keyword")?.as_str()?
+    let expected = assertion.field("expected")?
+    let found: Set<str> = Set.new()
+    for entry in actual {
+        if entry.instance_location != location || entry.keyword != keyword { continue }
+        let .Some(value) = expected.get_field(entry.schema_location)? else { return false }
+        if !grammar.schema_equal(std.json.Cursor.new(entry.value), value)? { return false }
+        let _ = found.insert(entry.schema_location.clone())
+    }
+    let fields = expected
+    while fields.next_field()? is .Some(field) {
+        if !found.contains(field.key_str()?) { return false }
+    }
+    true
+}
+
+priv fn run_annotations(
+    mut counts: Counts, path: str, group: std.json.Cursor,
+) needs { std.sys.Stdio } fails { std.json.Bad, grammar.GrammarError } {
+    let description = group.field("description")?.as_str()?
+    let external = group.get_field("externalSchemas")? ?? std.json.Cursor.new("{}")
+    let registry = grammar.SchemaRegistry.parse(group.field("schema")?.raw()?, external.raw()?)?
+    let examples = group.field("tests")?
+    let index = 0u64
+    while examples.next_elem()? is .Some(example) {
+        index += 1u64
+        let actual = registry.annotate(example.field("instance")?.raw()?)?
+        let assertions = example.field("assertions")?
+        while assertions.next_elem()? is .Some(assertion) {
+            counts.total += 1u64
+            if matches_annotation(actual, assertion)? {
+                counts.passed += 1u64
+            } else {
+                let location = assertion.field("location")?.as_str()?
+                let keyword = assertion.field("keyword")?.as_str()?
+                std.sys.Stdio.eprintln("$path / $description / example $index: unexpected $keyword annotations at '$location'")
+            }
+        }
+    }
+}

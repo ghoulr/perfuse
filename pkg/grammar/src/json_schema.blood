@@ -929,6 +929,11 @@ priv fn compile_json_string_except(
 
 // ---- JSON Schema Compiler & Exact Disjointness Checker --------------------
 
+// Embedded rules cannot run an instance validator. Standalone JSON starts
+// with the grammar alone and may require a final semantic check.
+@derive(Copy, Eq)
+priv enum ValidationMode { Embedded, GrammarOnly, CheckInstance }
+
 pub struct SchemaCompiler {
     pub prims: JsonPrimitives
     pub root_raw: Vec<u8>
@@ -936,6 +941,7 @@ pub struct SchemaCompiler {
     pub ref_rules: Map<str, u32>
     pub resolving_refs: Vec<str>
     priv format_rules: Map<str, u32>
+    priv mode: ValidationMode = .Embedded
 }
 
 pub fn SchemaCompiler.from_root(prims: JsonPrimitives, root_bytes: [u8]) -> SchemaCompiler fails { GrammarError } {
@@ -945,11 +951,9 @@ pub fn SchemaCompiler.from_root(prims: JsonPrimitives, root_bytes: [u8]) -> Sche
         if root.kind()? is .Object {
             collect_defs(root, mut defs, true)?
         }
-        let raw_copy: Vec<u8> = Vec.with_capacity(root_bytes.len())
-        for byte_val in root_bytes { raw_copy.push(byte_val) }
         SchemaCompiler {
             prims,
-            root_raw: raw_copy,
+            root_raw: root_bytes.to_vec(),
             defs,
             ref_rules: Map.new(),
             resolving_refs: [],
@@ -962,6 +966,9 @@ pub fn SchemaCompiler.from_root(prims: JsonPrimitives, root_bytes: [u8]) -> Sche
 }
 
 pub fn SchemaCompiler.resolve_ref_bytes(c: SchemaCompiler, ref_str: str) -> Vec<u8> fails { GrammarError } {
+    if c.mode != .Embedded && (ref_str.contains("~") || ref_str.contains("%")) {
+        fail GrammarError.UnsupportedSchema { msg: "escaped reference requires resource lookup" }
+    }
     if ref_str != "#" && !ref_str.starts_with("#/$$defs/") && !ref_str.starts_with("#/definitions/") {
         fail GrammarError.UnsupportedSchema {
             msg: "unsupported '$$ref' target '$ref_str'; only local '#/$$defs/...', '#/definitions/...', or '#' are supported",
@@ -971,6 +978,9 @@ pub fn SchemaCompiler.resolve_ref_bytes(c: SchemaCompiler, ref_str: str) -> Vec<
         c.root_raw.clone()
     } else if c.defs.lookup(ref_str) is .Some(raw) {
         raw
+    } else if c.mode != .Embedded {
+        // The registry handles escaped pointer tokens and nested resources.
+        fail GrammarError.UnsupportedSchema { msg: "reference requires resource lookup" }
     } else {
         fail GrammarError.InvalidSchema { msg: "unresolved '$$ref': '$ref_str'" }
     }
@@ -1020,32 +1030,10 @@ priv fn collect_defs(root: std.json.Cursor, mut defs: Map<str, Vec<u8>>, strict:
                 let .Some(f) = opt else { break }
                 let name = f.key_str()?
                 let ptr = "#/$dk/$name"
-                let raw = f.value.raw()?
-                let copy: Vec<u8> = Vec.with_capacity(raw.len())
-                for byte_val in raw { copy.push(byte_val) }
-                defs.insert(ptr, move copy)
+                defs.insert(ptr, f.value.raw()?.to_vec())
             }
         }
     }
-}
-
-priv fn json_encoded_string_bytes(s: str) -> Vec<u8> {
-    let buf = std.bytes.Bytes.new()
-    std.json.push_str_with(mut buf, s, std.json.PutStrOptions {})
-    std.bytes.Bytes.into_vec(move buf)
-}
-
-priv fn is_integer_json_bytes(raw: [u8]) -> bool {
-    if raw.is_empty() { return false }
-    let i = 0u64
-    if raw[0] == 45u8 { i = 1u64 }
-    if i >= raw.len() { return false }
-    while i < raw.len() {
-        let b = raw[i]
-        if b < 48u8 || b > 57u8 { return false }
-        i += 1u64
-    }
-    true
 }
 
 priv fn try_type_name_to_mask(tname: str, ignore_case: bool) -> Option<u8> {
@@ -1100,87 +1088,6 @@ priv fn parse_type_field_mask(tc: std.json.Cursor) -> u8 fails { std.json.Bad, G
         return mask
     }
     fail GrammarError.InvalidSchema { msg: "'type' must be a string or array of strings" }
-}
-
-priv struct CanonicalDecimal {
-    neg: bool
-    digits: Vec<u8>
-    exp10: i64
-}
-
-/// Exact arbitrary-precision canonicalizer for JSON numbers (no lossy f64 conversion).
-priv fn canonicalize_json_number(raw: [u8]) -> Option<CanonicalDecimal> {
-    let n = raw.len()
-    if n == 0u64 { return .None }
-    let i = 0u64
-    let neg = false
-    if raw[i] == 45u8 { neg = true; i += 1u64 }
-    let digits: Vec<u8> = []
-    while i < n && raw[i] >= 48u8 && raw[i] <= 57u8 {
-        digits.push(raw[i])
-        i += 1u64
-    }
-    let exp10 = 0i64
-    if i < n && raw[i] == 46u8 {
-        i += 1u64
-        while i < n && raw[i] >= 48u8 && raw[i] <= 57u8 {
-            digits.push(raw[i])
-            exp10 -= 1i64
-            i += 1u64
-        }
-    }
-    if i < n && (raw[i] == 101u8 || raw[i] == 69u8) {
-        i += 1u64
-        let eneg = false
-        if i < n && (raw[i] == 43u8 || raw[i] == 45u8) {
-            eneg = raw[i] == 45u8
-            i += 1u64
-        }
-        let eval = 0i64
-        while i < n && raw[i] >= 48u8 && raw[i] <= 57u8 {
-            if eval > 1000000000i64 { return .None }
-            eval = eval * 10i64 + (raw[i] - 48u8).to_i64()
-            i += 1u64
-        }
-        if eneg { exp10 -= eval } else { exp10 += eval }
-    }
-    // Strip leading zeros
-    let lo = 0u64
-    while lo < digits.len() && digits[lo] == 48u8 { lo += 1u64 }
-    // Strip trailing zeros (incrementing exp10)
-    let hi = digits.len()
-    while hi > lo && digits[hi - 1u64] == 48u8 {
-        hi -= 1u64
-        exp10 += 1i64
-    }
-    if lo == hi {
-        return .Some(CanonicalDecimal { neg: false, digits: [], exp10: 0i64 })
-    }
-    let trimmed: Vec<u8> = Vec.with_capacity(hi - lo)
-    for k in lo..hi { trimmed.push(digits[k]) }
-    .Some(CanonicalDecimal { neg, digits: trimmed, exp10 })
-}
-
-priv fn canonical_decimal_eq(a: CanonicalDecimal, b: CanonicalDecimal) -> bool {
-    if a.neg != b.neg || a.exp10 != b.exp10 || a.digits.len() != b.digits.len() {
-        return false
-    }
-    for i in 0u64..a.digits.len() {
-        if a.digits[i] != b.digits[i] { return false }
-    }
-    true
-}
-
-/// Exact arbitrary-precision check for whether a valid JSON number literal represents
-/// a mathematical integer (e.g. `7`, `-42`, `3.0`, `1e20`, `9007199254740993.0`).
-pub fn is_json_integer_value(raw: [u8]) -> bool {
-    if is_integer_json_bytes(raw) {
-        return true
-    }
-    if canonicalize_json_number(raw) is .Some(d) {
-        return d.digits.is_empty() || d.exp10 >= 0i64
-    }
-    false
 }
 
 priv fn json_literal_type_bit(cur: std.json.Cursor) -> u8 fails { std.json.Bad } {
@@ -1256,89 +1163,14 @@ pub fn emit_byte_literals_trie(
     emit_key_trie(mut b, rs, re, trie.view_of())
 }
 
-priv fn json_literals_equal(a: std.json.Cursor, b: std.json.Cursor, depth: u64) -> Option<bool> fails { std.json.Bad } {
-    if depth > MAX_SCHEMA_DEPTH { return .None }
-    let ka = a.kind()?
-    let kb = b.kind()?
-    match ka {
-        .Null => .Some(kb is .Null)
-        .Bool => .Some(if kb is .Bool { a.as_bool()? == b.as_bool()? } else { false })
-        .Str => .Some(if kb is .Str { a.as_str()? == b.as_str()? } else { false })
-        .Number => {
-            if !(kb is .Number) { return .Some(false) }
-            let ra = a.raw()?
-            let rb = b.raw()?
-            if canonicalize_json_number(ra) is .Some(da) && canonicalize_json_number(rb) is .Some(db) {
-                return .Some(canonical_decimal_eq(da, db))
-            }
-            if ra.len() != rb.len() { return .Some(false) }
-            for i in 0u64..ra.len() {
-                if ra[i] != rb[i] { return .Some(false) }
-            }
-            .Some(true)
-        }
-        .Array => {
-            if !(kb is .Array) { return .Some(false) }
-            let aa = a
-            let bb = b
-            while true {
-                let oa = aa.next_elem()?
-                let ob = bb.next_elem()?
-                match oa {
-                    .None => return .Some(ob.is_none())
-                    .Some(ea) => {
-                        let .Some(eb) = ob else { return .Some(false) }
-                        match json_literals_equal(ea, eb, depth + 1u64)? {
-                            .None => return .None
-                            .Some(false) => return .Some(false)
-                            .Some(true) => ()
-                        }
-                    }
-                }
-            }
-            .Some(true)
-        }
-        .Object => {
-            if !(kb is .Object) { return .Some(false) }
-            let count_a = 0u64
-            let oa = a
-            while true {
-                let opt = oa.next_field()?
-                let .Some(fa) = opt else { break }
-                count_a += 1u64
-                let k = fa.key_str()?
-                let .Some(vb) = b.get_field(k)? else { return .Some(false) }
-                match json_literals_equal(fa.value, vb, depth + 1u64)? {
-                    .None => return .None
-                    .Some(false) => return .Some(false)
-                    .Some(true) => ()
-                }
-            }
-            let count_b = 0u64
-            let ob = b
-            while ob.next_field()?.is_some() { count_b += 1u64 }
-            .Some(count_a == count_b)
-        }
-    }
-}
-
 /// Resolves leading `$ref` hops for static analysis (disjointness / type inference).
 priv fn follow_ref_raw(c: SchemaCompiler, raw: [u8], depth: u64) -> Vec<u8> fails { std.json.Bad, GrammarError } {
-    if depth > 16u64 {
-        let out: Vec<u8> = Vec.with_capacity(raw.len())
-        for x in raw { out.push(x) }
-        return out
-    }
     let cur = std.json.Cursor.new(raw)
-    if cur.kind()? is .Object {
-        if cur.get_field("$$ref")? is .Some(rc) && rc.kind()? is .Str {
-            let next = c.resolve_ref_bytes(rc.as_str()?)?
-            return follow_ref_raw(c, next.view_of(), depth + 1u64)?
-        }
+    if depth <= 16u64 && cur.kind()? is .Object && cur.get_field("$$ref")? is .Some(rc) && rc.kind()? is .Str {
+        let next = c.resolve_ref_bytes(rc.as_str()?)?
+        return follow_ref_raw(c, next, depth + 1u64)?
     }
-    let out: Vec<u8> = Vec.with_capacity(raw.len())
-    for x in raw { out.push(x) }
-    out
+    raw.to_vec()
 }
 
 /// Computes the effective JSON type bitmask for a schema node, matching `compile_schema_cursor`'s
@@ -1515,34 +1347,9 @@ priv fn compute_schema_type_mask(
 }
 
 /// Conservatively computes the bitmask of JSON value types a schema can match.
-priv fn infer_schema_type_mask(c: SchemaCompiler, raw: [u8], depth: u64) -> u8 fails { std.json.Bad, GrammarError } {
+priv fn infer_schema_type_mask(c: SchemaCompiler, raw: [u8]) -> u8 fails { std.json.Bad, GrammarError } {
     let steps = 0u64
-    compute_schema_type_mask(c.root_raw.view_of(), c.defs, raw, depth, TYPE_ALL, true, false, mut steps)?
-}
-
-/// Collects finite literal values if `cur` is a `const` or `enum` schema.
-priv fn extract_finite_literals(cur: std.json.Cursor) -> Option<Vec<Vec<u8>>> fails { std.json.Bad } {
-    if !(cur.kind()? is .Object) { return .None }
-    if cur.get_field("const")? is .Some(cc) {
-        let r = cc.raw()?
-        let cp: Vec<u8> = Vec.with_capacity(r.len())
-        for x in r { cp.push(x) }
-        return .Some([move cp])
-    }
-    if cur.get_field("enum")? is .Some(ec) && ec.kind()? is .Array {
-        let out: Vec<Vec<u8>> = []
-        let arr = ec
-        while true {
-            let opt = arr.next_elem()?
-            let .Some(el) = opt else { break }
-            let r = el.raw()?
-            let cp: Vec<u8> = Vec.with_capacity(r.len())
-            for x in r { cp.push(x) }
-            out.push(move cp)
-        }
-        return .Some(out)
-    }
-    .None
+    compute_schema_type_mask(c.root_raw.view_of(), c.defs, raw, 0u64, TYPE_ALL, true, false, mut steps)?
 }
 
 priv fn object_required_set(cur: std.json.Cursor) -> Set<str> fails { std.json.Bad } {
@@ -1553,23 +1360,6 @@ priv fn object_required_set(cur: std.json.Cursor) -> Set<str> fails { std.json.B
             let opt = arr.next_elem()?
             let .Some(el) = opt else { break }
             if el.kind()? is .Str { out.insert(el.as_str()?) }
-        }
-    }
-    out
-}
-
-priv fn object_prop_raw_map(cur: std.json.Cursor) -> Map<str, Vec<u8>> fails { std.json.Bad } {
-    let out: Map<str, Vec<u8>> = Map.new()
-    if cur.get_field("properties")? is .Some(pc) && pc.kind()? is .Object {
-        let obj = pc
-        while true {
-            let opt = obj.next_field()?
-            let .Some(f) = opt else { break }
-            let k = f.key_str()?
-            let r = f.value.raw()?
-            let cp: Vec<u8> = Vec.with_capacity(r.len())
-            for x in r { cp.push(x) }
-            out.insert(k, move cp)
         }
     }
     out
@@ -1593,8 +1383,8 @@ pub fn schemas_are_disjoint(c: SchemaCompiler, raw_a: [u8], raw_b: [u8], depth: 
     let rb = follow_ref_raw(c, raw_b, 0u64)?
 
     // 1. Disjoint JSON type masks (note: integer=4 overlaps number=12 -> false!)
-    let ma = infer_schema_type_mask(c, ra.view_of(), 0u64)?
-    let mb = infer_schema_type_mask(c, rb.view_of(), 0u64)?
+    let ma = infer_schema_type_mask(c, ra.view_of())?
+    let mb = infer_schema_type_mask(c, rb.view_of())?
     if (ma & mb) == 0u8 {
         return true
     }
@@ -1602,33 +1392,30 @@ pub fn schemas_are_disjoint(c: SchemaCompiler, raw_a: [u8], raw_b: [u8], depth: 
     let ca = std.json.Cursor.new(ra.view_of())
     let cb = std.json.Cursor.new(rb.view_of())
 
-    // 2. Disjoint finite literal sets (const / enum); depth overflow conservatively treated as overlapping.
-    if extract_finite_literals(ca)? is .Some(la) && extract_finite_literals(cb)? is .Some(lb) {
-        let maybe_eq = false
-        for va in la {
-            for vb in lb {
-                match json_literals_equal(std.json.Cursor.new(va.view_of()), std.json.Cursor.new(vb.view_of()), 0u64)? {
-                    .Some(false) => ()
-                    .Some(true) | .None => { maybe_eq = true; break }
-                }
-            }
-            if maybe_eq { break }
+    if !(ca.kind()? is .Object && cb.kind()? is .Object) { return false }
+    if ca.get_field("const")? is .Some(a) && !matches_literals(cb, a)? { return true }
+    if cb.get_field("const")? is .Some(b) && !matches_literals(ca, b)? { return true }
+    if ca.get_field("enum")? is .Some(choices) && cb.get_field("enum")? is .Some(other) {
+        let values = choices
+        let disjoint = true
+        while values.next_elem()? is .Some(value) {
+            if enum_contains(other, value)? { disjoint = false; break }
         }
-        if !maybe_eq { return true }
+        if disjoint { return true }
     }
 
-    // 3. Disjoint object schemas (discriminated union or incompatible required/additionalProperties: false)
-    if ma == TYPE_OBJECT && mb == TYPE_OBJECT && (ca.kind()? is .Object) && (cb.kind()? is .Object) {
+    // A required discriminator or a forbidden property can separate objects.
+    if ma == TYPE_OBJECT && mb == TYPE_OBJECT {
         let req_a = object_required_set(ca)?
         let req_b = object_required_set(cb)?
-        let props_a = object_prop_raw_map(ca)?
-        let props_b = object_prop_raw_map(cb)?
+        let props_a = ca.get_field("properties")? ?? std.json.Cursor.new("{}")
+        let props_b = cb.get_field("properties")? ?? std.json.Cursor.new("{}")
 
         // Shared required discriminator property with disjoint sub-schemas
         for k in req_a.items_view() {
             if req_b.contains(k) {
-                if props_a.lookup(k) is .Some(pa) && props_b.lookup(k) is .Some(pb) {
-                    if schemas_are_disjoint(c, pa.view_of(), pb.view_of(), depth + 1u64)? {
+                if props_a.get_field(k)? is .Some(pa) && props_b.get_field(k)? is .Some(pb) {
+                    if schemas_are_disjoint(c, pa.raw()?, pb.raw()?, depth + 1u64)? {
                         return true
                     }
                 }
@@ -1637,12 +1424,12 @@ pub fn schemas_are_disjoint(c: SchemaCompiler, raw_a: [u8], raw_b: [u8], depth: 
         // Required property in B forbidden by A's additionalProperties: false (or vice versa)
         if object_disallows_extra(ca)? {
             for kb in req_b.items_view() {
-                if !props_a.contains(kb) { return true }
+                if props_a.get_field(kb)?.is_none() { return true }
             }
         }
         if object_disallows_extra(cb)? {
             for ka in req_a.items_view() {
-                if !props_b.contains(ka) { return true }
+                if props_b.get_field(ka)?.is_none() { return true }
             }
         }
     }
@@ -1656,7 +1443,7 @@ priv fn push_compact_json_literal(
     depth: u64,
 ) fails { std.json.Bad, GrammarError } {
     if depth > MAX_SCHEMA_DEPTH {
-        fail GrammarError.InvalidSchema { msg: "JSON literal nesting depth exceeds limit" }
+        fail GrammarError.UnsupportedSchema { msg: "JSON literal nesting depth exceeds limit" }
     }
     match cur.kind()? {
         .Null => out.push_str("null")
@@ -1697,21 +1484,6 @@ priv fn push_compact_json_literal(
             msg: "JSON literal exceeds safe grammar node limit ($MAX_GRAMMAR_NODES)",
         }
     }
-}
-
-// JSON Schema counts are mathematical integers, so 2.0 and 2e0 are valid.
-priv fn schema_count(cur: std.json.Cursor) -> u64 fails { std.json.Bad, GrammarError } {
-    if cur.kind()? is .Number && canonicalize_json_number(cur.raw()?) is .Some(d)
-        && !d.neg && d.exp10 >= 0i64 {
-        let count = 0u64
-        if d.digits.len() + d.exp10.to_u64() <= 19u64 {
-            for digit in d.digits { count = count * 10u64 + (digit - 48u8).to_u64() }
-            for _ in 0i64..d.exp10 { count *= 10u64 }
-            return count
-        }
-        fail GrammarError.UnsupportedSchema { msg: "schema count exceeds supported range" }
-    }
-    fail GrammarError.InvalidSchema { msg: "schema count must be a non-negative integer" }
 }
 
 priv fn parse_string_length_bounds(cur: std.json.Cursor) -> (u64, Option<u64>) fails { std.json.Bad, GrammarError } {
@@ -1911,8 +1683,7 @@ priv fn emit_kv_pair(
     key: str,
     val_rule: u32,
 ) -> u32 {
-    let kbytes = json_encoded_string_bytes(key)
-    let after_k = b.add_literal_bytes(from, kbytes.view_of())
+    let after_k = b.add_literal_str(from, std.json.encode(key))
     let col = b.add_node(false)
     let done = b.add_node(false)
     json_separator(mut b, after_k, 58u8, col)
@@ -2212,7 +1983,6 @@ priv fn compile_ref(
     depth: u64,
     outer_types: u8,
 ) -> u32 fails { std.json.Bad, GrammarError } {
-    let target_bytes = c.resolve_ref_bytes(ref_str)?
     for active in c.resolving_refs {
         if active == ref_str {
             fail GrammarError.InvalidSchema { msg: "direct zero-consuming cyclic '$$ref': '$ref_str'" }
@@ -2225,87 +1995,49 @@ priv fn compile_ref(
         }
     }
 
+    let target_bytes = c.resolve_ref_bytes(ref_str)?
     let (rule_id, rs, re) = b.new_rule()
     if outer_types == TYPE_ALL {
         c.ref_rules.insert(ref_str.clone(), rule_id)
     }
+    let saved = c.resolving_refs.len()
     c.resolving_refs.push(ref_str.clone())
+    defer c.resolving_refs.truncate(saved)
     let target_cur = std.json.Cursor.new(target_bytes.view_of())
     let compiled = compile_schema_cursor(mut c, mut b, target_cur, depth + 1u64, outer_types)?
-    let _ = try c.resolving_refs.pop()
     b.add_call(rs, compiled, re)
     rule_id
 }
 
-priv fn const_in_enum(cc: std.json.Cursor, ec: std.json.Cursor) -> bool fails { std.json.Bad, GrammarError } {
-    if !(ec.kind()? is .Array) { fail GrammarError.InvalidSchema { msg: "'enum' must be an array" } }
-    let arr = ec
-    while true {
-        let opt = arr.next_elem()?
-        let .Some(el) = opt else { break }
-        match json_literals_equal(cc, el, 0u64)? {
-            .None => fail GrammarError.InvalidSchema { msg: "JSON literal nesting depth exceeds limit" }
-            .Some(true) => return true
-            .Some(false) => ()
-        }
-    }
-    false
-}
-
-priv fn extract_single_all_of_branch(cur: std.json.Cursor) -> Vec<u8> fails { std.json.Bad, GrammarError } {
-    let .Some(ac) = cur.get_field("allOf")? else { fail GrammarError.InvalidSchema { msg: "missing 'allOf'" } }
-    if !(ac.kind()? is .Array) { fail GrammarError.InvalidSchema { msg: "'allOf' must be an array" } }
-    let arr_cnt = ac
-    let count = 0u64
-    while arr_cnt.next_elem()?.is_some() { count += 1u64 }
-    if count > 1u64 {
-        fail GrammarError.UnsupportedSchema { msg: "unsupported JSON Schema keyword 'allOf' with $count branches" }
-    }
-    let arr = ac
-    let .Some(first_branch) = arr.next_elem()? else {
+priv fn single_all_of_branch(cur: std.json.Cursor) -> std.json.Cursor from { cur } fails { std.json.Bad, GrammarError } {
+    let branches = cur
+    if branches.next_elem()?.is_none() {
         fail GrammarError.InvalidSchema { msg: "'allOf' must not be empty" }
     }
-    let r = first_branch.raw()?
-    let out: Vec<u8> = Vec.with_capacity(r.len())
-    for x in r { out.push(x) }
-    out
+    if branches.next_elem()?.is_some() {
+        fail GrammarError.UnsupportedSchema { msg: "multiple 'allOf' branches require semantic validation" }
+    }
+    cur.index(0u64)?
 }
 
-priv fn extract_union_branches(
-    c: SchemaCompiler,
-    cur: std.json.Cursor,
-    uk: str,
-    check_disjoint: bool,
-) -> Vec<Vec<u8>> fails { std.json.Bad, GrammarError } {
-    let .Some(uc) = cur.get_field(uk)? else { fail GrammarError.InvalidSchema { msg: "missing '$uk'" } }
-    if !(uc.kind()? is .Array) {
-        fail GrammarError.InvalidSchema { msg: "'$uk' must be a non-empty array" }
-    }
-    let branch_raws: Vec<Vec<u8>> = []
-    let arr = uc
-    while true {
-        let opt = arr.next_elem()?
-        let .Some(branch) = opt else { break }
-        let r = branch.raw()?
-        let cp: Vec<u8> = Vec.with_capacity(r.len())
-        for x in r { cp.push(x) }
-        branch_raws.push(move cp)
-    }
-    if branch_raws.is_empty() {
-        fail GrammarError.InvalidSchema { msg: "'$uk' must not be empty" }
-    }
-    if check_disjoint && branch_raws.len() > 1u64 {
-        for i in 0u64..branch_raws.len() {
-            for j in (i + 1u64)..branch_raws.len() {
-                if !schemas_are_disjoint(c, branch_raws[i].view_of(), branch_raws[j].view_of(), 0u64)? {
-                    fail GrammarError.UnsupportedSchema {
-                        msg: "'oneOf' branches $i and $j are not provably mutually exclusive; use 'anyOf' or add disjoint types/discriminators",
-                    }
+// Static-only consumers must prove exclusivity before treating oneOf as a union.
+// A cursor copy starts at the next branch and borrows the same JSON document.
+priv fn check_disjoint_branches(c: SchemaCompiler, branches: std.json.Cursor) fails { std.json.Bad, GrammarError } {
+    let left = branches
+    let i = 0u64
+    while left.next_elem()? is .Some(a) {
+        let right = left
+        let j = i + 1u64
+        while right.next_elem()? is .Some(b) {
+            if !schemas_are_disjoint(c, a.raw()?, b.raw()?, 0u64)? {
+                fail GrammarError.UnsupportedSchema {
+                    msg: "'oneOf' branches $i and $j are not provably mutually exclusive; use 'anyOf' or add disjoint types/discriminators",
                 }
             }
+            j += 1u64
         }
+        i += 1u64
     }
-    branch_raws
 }
 
 pub fn compile_schema_cursor(
@@ -2328,6 +2060,12 @@ pub fn compile_schema_cursor(
             } else {
                 compile_typed_mask_branches(mut c, mut b, cur, outer_types, depth)?
             }
+        }
+        if depth > 0u64 && c.mode != .Embedded {
+            // A false branch can be avoided by omitting an optional member
+            // or choosing another alternative.
+            c.mode = .CheckInstance
+            return c.prims.json_value
         }
         fail GrammarError.InvalidSchema { msg: "boolean 'false' schema is unsatisfiable" }
     }
@@ -2354,8 +2092,14 @@ pub fn compile_schema_cursor(
         let opt = scan.next_field()?
         let .Some(f) = opt else { break }
         let k = f.key_str()?
-        if is_unsupported_schema_keyword(k) {
-            fail GrammarError.UnsupportedSchema { msg: "unsupported JSON Schema keyword '$k'" }
+        if is_unsupported_schema_keyword(k) || k == "$$dynamicRef" {
+            if c.mode == .Embedded {
+                fail GrammarError.UnsupportedSchema { msg: "unsupported JSON Schema keyword '$k'" }
+            }
+            c.mode = .CheckInstance
+        }
+        if c.mode == .GrammarOnly && (k == "pattern" || k == "patternProperties" || k == "format" || (depth > 0 && k == "$$id")) {
+            c.mode = .CheckInstance
         }
         if k == "$$ref" { has_ref = true }
         else if k == "const" { has_const = true }
@@ -2419,7 +2163,7 @@ pub fn compile_schema_cursor(
             let ok = (active_types & json_literal_type_bit(cc)?) != 0u8
             if ok && has_enum {
                 let .Some(ec) = cur.get_field("enum")? else { fail GrammarError.InvalidSchema { msg: "missing 'enum'" } }
-                ok = const_in_enum(cc, ec)?
+                ok = enum_contains(ec, cc)?
             }
             if ok {
                 push_compact_json_literal(cc, mut buf, 0u64)?
@@ -2467,25 +2211,30 @@ pub fn compile_schema_cursor(
             }
         }
         if has_all_of {
-            let first_raw = extract_single_all_of_branch(cur)?
-            let first_branch = std.json.Cursor.new(first_raw.view_of())
+            let first_branch = single_all_of_branch(cur.field("allOf")?)?
             return compile_schema_cursor(mut c, mut b, first_branch, depth + 1u64, active_types)?
         }
 
         let uk = if has_one_of { "oneOf" } else { "anyOf" }
-        let branch_raws = extract_union_branches(c, cur, uk, has_one_of)?
+        // Compile a union for prefix filtering. Runtime validation counts
+        // successful alternatives, even when static disjointness is unknown.
+        let branches = cur.field(uk)?
+        if has_one_of {
+            if c.mode == .Embedded { check_disjoint_branches(c, branches)? }
+            else { c.mode = .CheckInstance }
+        }
 
         let (rule_id, rs, re) = b.new_rule()
         let compiled_branches = 0u64
-        for br_raw in branch_raws {
+        while branches.next_elem()? is .Some(bcur) {
             // If outer `type` narrows this branch out completely, skip only if unsatisfiable under active_types.
             if active_types != TYPE_ALL {
-                let bm = infer_schema_type_mask(c, br_raw.view_of(), 0u64)?
+                let bm = infer_schema_type_mask(c, bcur.raw()?)?
                 if (bm & active_types) == 0u8 {
                     continue
                 }
             }
-            let bcur = std.json.Cursor.new(br_raw.view_of())
+            if bcur.kind()? is .Bool && !bcur.as_bool()? { continue }
             let br_rule = compile_schema_cursor(mut c, mut b, bcur, depth + 1u64, active_types)?
             b.add_call(rs, br_rule, re)
             compiled_branches += 1u64
@@ -2511,13 +2260,8 @@ pub fn compile_json_schema_rule_into(
     schema_bytes: [u8],
 ) -> u32 fails { GrammarError } {
     try {
-        let check = std.json.Cursor.new(schema_bytes)
-        check.skip_value()?
-        if !check.at_end() {
-            fail GrammarError.InvalidSchema { msg: "trailing data after JSON Schema" }
-        }
+        let root = json_document(schema_bytes)?
         let compiler = SchemaCompiler.from_root(prims, schema_bytes)?
-        let root = std.json.Cursor.new(schema_bytes)
         compile_schema_cursor(mut compiler, mut b, root, 0u64, TYPE_ALL)?
     } catch {
         std.json.Bad { .. } => fail GrammarError.InvalidSchema { msg: "malformed JSON in schema" }
@@ -2530,11 +2274,39 @@ pub fn compile_json_schema(
     schema_json: str,
     allow_thinking: bool = false,
     think_close_id: u32 = 0u32,
+    remotes: [u8] = "{}",
 ) -> CompiledGrammar fails { GrammarError } {
-    let b = GrammarBuilder.new()
-    let prims = build_json_primitives(mut b)
-    let sb: [u8] = schema_json
-    let schema_rule = compile_json_schema_rule_into(mut b, prims, sb)?
-    let root = wrap_json_root(mut b, schema_rule, allow_thinking)
-    b.finalize(root, allow_thinking, think_close_id)
+    let registry = SchemaRegistry.parse(schema_json, remotes)?
+    try {
+        let b = GrammarBuilder.new()
+        let prims = build_json_primitives(mut b)
+        let schema = std.json.Cursor.new(schema_json)
+        let compiler = SchemaCompiler.from_root(prims, schema_json)?
+        compiler.mode = .GrammarOnly
+        let rule = compile_schema_cursor(mut compiler, mut b, schema, 0u64) catch {
+            GrammarError.UnsupportedSchema { .. } => {
+                // Discard partial rules. A type projection still constrains the
+                // prefix when a complete assertion needs the instance itself.
+                b = GrammarBuilder.new()
+                let fresh = build_json_primitives(mut b)
+                compiler = SchemaCompiler.from_root(fresh, "{}")?
+                compiler.mode = .CheckInstance
+                if schema.get_field("type")? is .Some(types) {
+                    compile_typed_mask_branches(mut compiler, mut b, std.json.Cursor.new("{}"), parse_type_field_mask(types)?, 0u64)?
+                } else {
+                    fresh.json_value
+                }
+            }
+            _ => ?
+        }
+        let root = wrap_json_root(mut b, rule, allow_thinking)
+        let grammar = b.finalize(root, allow_thinking, think_close_id)
+        if compiler.mode == .CheckInstance {
+            grammar.schema = .Some(move registry)
+        }
+        grammar
+    } catch {
+        std.json.Bad { .. } => fail GrammarError.InvalidSchema { msg: "malformed JSON in schema" }
+        _ => ?
+    }
 }

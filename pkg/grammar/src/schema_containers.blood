@@ -1,0 +1,258 @@
+namespace grammar
+
+priv fn schema_count_between(
+    s: std.json.Cursor, count: u64, min_key: str, max_key: str, minimum: u64 = 0u64,
+) -> bool fails { std.json.Bad, GrammarError } {
+    if s.get_field(min_key)? is .Some(bound) {
+        if schema_count_compare(count, bound)? is .Less { return false }
+    } else if count < minimum {
+        return false
+    }
+    if s.get_field(max_key)? is .Some(bound) {
+        return !(schema_count_compare(count, bound)? is .Greater)
+    }
+    true
+}
+
+priv fn schema_has_keys(value: std.json.Cursor, required: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let names = required
+    while names.next_elem()? is .Some(name) {
+        if value.get_field(name.as_str()?)?.is_none() { return false }
+    }
+    true
+}
+
+priv fn schema_dependencies(
+    scope: SchemaScope, s: std.json.Cursor, value: std.json.Cursor, depth: u64, mut result: Evaluation,
+) -> bool fails { std.json.Bad, GrammarError } {
+    if scope.validation && s.get_field("required")? is .Some(required) {
+        if !schema_has_keys(value, required)? { return false }
+    }
+    for key in ["dependentRequired", "dependentSchemas", "dependencies"] {
+        let legacy = key == "dependencies"
+        if legacy && !scope.draft7 && !scope.legacy_dependencies { continue }
+        if !legacy && scope.draft7 { continue }
+        if key == "dependentRequired" && !scope.validation { continue }
+        if key == "dependentSchemas" && !scope.applicator { continue }
+        let .Some(deps) = s.get_field(key)? else { continue }
+        let fields = deps
+        while fields.next_field()? is .Some(f) {
+            let property = f.key_str()?
+            if value.get_field(property)?.is_none() { continue }
+            if key == "dependentRequired" || (legacy && f.value.kind()? is .Array) {
+                if scope.validation && !schema_has_keys(value, f.value)? { return false }
+            } else if scope.applicator {
+                let branch = evaluate(scope, f.value, value, depth)?
+                if !branch.valid { return false }
+                merge_evaluation(mut result, branch, key, .Some(move property))
+            }
+        }
+    }
+    true
+}
+
+priv fn schema_keyword(s: std.json.Cursor, key: str, enabled: bool) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    if enabled { s.get_field(key)? } else { .None }
+}
+
+priv fn member_matches(
+    mut result: Evaluation, child: Evaluation, key: str, keyword: str, pattern: str = "",
+) -> bool ensures { valid => valid == child.valid } {
+    if child.valid && !child.annotations.is_empty() {
+        let index: Option<str> = match keyword {
+            "properties" => .Some(key.clone())
+            "patternProperties" => .Some(pattern.clone())
+            _ => .None
+        }
+        append_metadata(mut result, child, keyword, index, .Some(key.clone()))
+    }
+    child.valid
+}
+
+priv fn schema_object_matches(
+    scope: SchemaScope, s: std.json.Cursor, value: std.json.Cursor, depth: u64, mut result: Evaluation,
+) -> bool fails { std.json.Bad, GrammarError } {
+    if !schema_dependencies(scope, s, value, depth, mut result)? { return false }
+    let names = schema_keyword(s, "propertyNames", scope.applicator)?
+    let properties = schema_keyword(s, "properties", scope.applicator)?
+    let patterns = schema_keyword(s, "patternProperties", scope.applicator)?
+    let extra = schema_keyword(s, "additionalProperties", scope.applicator)?
+    let remaining = schema_keyword(s, "unevaluatedProperties", scope.unevaluated)?
+    let declared: Vec<str> = []
+    let matched: Vec<str> = []
+    let additional: Vec<str> = []
+    let unevaluated: Vec<str> = []
+    let members = value
+    let count = 0u64
+    while members.next_field()? is .Some(f) {
+        count += 1u64
+        let key = f.key_str()?
+        if names is .Some(rule) {
+            let encoded = std.json.encode(key)
+            if !evaluate(scope, rule, std.json.Cursor.new(encoded), depth)?.valid { return false }
+        }
+        // Only adjacent properties and patternProperties affect additionalProperties.
+        let covered = false
+        if properties is .Some(props) && props.get_field(key)? is .Some(rule) {
+            let child = evaluate(scope, rule, f.value, depth)?
+            if !member_matches(mut result, child, key, "properties") { return false }
+            if scope.collect_annotations { declared.push(key.clone()) }
+            covered = true
+        }
+        if patterns is .Some(pattern_map) {
+            let rules = pattern_map
+            let seen = false
+            while rules.next_field()? is .Some(pattern) {
+                let source = pattern.key_str()?
+                if schema_pattern(source, key)? {
+                    let child = evaluate(scope, pattern.value, f.value, depth)?
+                    if !member_matches(mut result, child, key, "patternProperties", source) { return false }
+                    seen = true
+                    covered = true
+                }
+            }
+            if scope.collect_annotations && seen { matched.push(key.clone()) }
+        }
+        if !covered && extra is .Some(rule) {
+            let child = evaluate(scope, rule, f.value, depth)?
+            if !member_matches(mut result, child, key, "additionalProperties") { return false }
+            if scope.collect_annotations { additional.push(key.clone()) }
+            covered = true
+        }
+        if !covered && !result.properties.contains(key) && remaining is .Some(rule) {
+            let child = evaluate(scope, rule, f.value, depth)?
+            if !member_matches(mut result, child, key, "unevaluatedProperties") { return false }
+            if scope.collect_annotations { unevaluated.push(key.clone()) }
+            covered = true
+        }
+        if covered { result.properties.insert(move key) }
+    }
+    if scope.collect_annotations {
+        if properties.is_some() { record_annotation(mut result, "properties", std.json.encode(declared)) }
+        if patterns.is_some() { record_annotation(mut result, "patternProperties", std.json.encode(matched)) }
+        if extra.is_some() { record_annotation(mut result, "additionalProperties", std.json.encode(additional)) }
+        if remaining.is_some() { record_annotation(mut result, "unevaluatedProperties", std.json.encode(unevaluated)) }
+    }
+    !scope.validation || schema_count_between(s, count, "minProperties", "maxProperties")?
+}
+
+priv fn item_matches(
+    mut result: Evaluation, child: Evaluation, index: u64, keyword: str, positional: bool = false,
+) -> bool ensures { valid => valid == child.valid } {
+    if child.valid && !child.annotations.is_empty() {
+        let segment: Option<str> = if positional { .Some("$index") } else { .None }
+        append_metadata(mut result, child, keyword, segment, .Some("$index"))
+    }
+    child.valid
+}
+
+priv fn schema_array_matches(
+    scope: SchemaScope, s: std.json.Cursor, value: std.json.Cursor, depth: u64, mut result: Evaluation,
+) -> bool fails { std.json.Bad, GrammarError } {
+    let legacy = scope.draft7 || scope.draft2019
+    let prefix = schema_keyword(s, "prefixItems", scope.applicator && !legacy)?
+    let items = schema_keyword(s, "items", scope.applicator)?
+    if legacy && items is .Some(tuple) && tuple.kind()? is .Array {
+        prefix = items
+        items = s.get_field("additionalItems")?
+    }
+    let contains = schema_keyword(s, "contains", scope.applicator)?
+    let remaining = schema_keyword(s, "unevaluatedItems", scope.unevaluated)?
+    let unique = scope.validation && s.bool_or("uniqueItems", false)?
+    let rules = prefix ?? std.json.Cursor.new("[]")
+    let elements = value
+    let count = 0u64
+    let matches = 0u64
+    let prefix_count = 0u64
+    let indices: Vec<u64> = []
+    let applied_remaining = false
+    while elements.next_elem()? is .Some(item) {
+        if unique {
+            let previous = value
+            for i in 0u64..count {
+                let .Some(other) = previous.next_elem()? else { break }
+                if schema_equal(other, item)? { return false }
+            }
+        }
+        let positional = rules.next_elem()?
+        let applicable = if positional.is_some() { positional } else { items }
+        if applicable is .Some(rule) {
+            let child = evaluate(scope, rule, item, depth)?
+            let keyword = if positional.is_some() {
+                if legacy { "items" } else { "prefixItems" }
+            } else if legacy && prefix.is_some() { "additionalItems" } else { "items" }
+            if !item_matches(mut result, child, count, keyword, positional.is_some()) { return false }
+            if positional.is_some() { prefix_count += 1u64 }
+            result.items.insert(count)
+        }
+        if contains is .Some(rule) {
+            let child = evaluate(scope, rule, item, depth)?
+            if item_matches(mut result, child, count, "contains") {
+                matches += 1u64
+                if scope.collect_annotations { indices.push(count) }
+                if !legacy { result.items.insert(count) }
+            }
+        }
+        if remaining is .Some(rule) && !result.items.contains(count) {
+            let child = evaluate(scope, rule, item, depth)?
+            if !item_matches(mut result, child, count, "unevaluatedItems") { return false }
+            applied_remaining = true
+            result.items.insert(count)
+        }
+        count += 1u64
+    }
+    if scope.collect_annotations && !legacy {
+        if prefix_count > 0 { record_annotation(mut result, "prefixItems", std.json.encode(prefix_count - 1u64)) }
+        if items.is_some() && count > prefix_count { record_annotation(mut result, "items", "true") }
+        if contains.is_some() { record_annotation(mut result, "contains", std.json.encode(indices)) }
+        if applied_remaining { record_annotation(mut result, "unevaluatedItems", "true") }
+    }
+    schema_array_counts(scope, s, count, contains.is_some(), matches)?
+}
+
+priv fn schema_array_counts(
+    scope: SchemaScope, s: std.json.Cursor, count: u64, has_contains: bool, matches: u64,
+) -> bool fails { std.json.Bad, GrammarError }
+    requires matches <= count && (has_contains || matches == 0u64)
+{
+    if scope.validation && !schema_count_between(s, count, "minItems", "maxItems")? { return false }
+    if !has_contains { return true }
+    if !scope.validation || scope.draft7 { return matches > 0u64 }
+    schema_count_between(s, matches, "minContains", "maxContains", 1u64)?
+}
+
+priv fn schema_container(
+    scope: SchemaScope, s: std.json.Cursor, value: std.json.Cursor, depth: u64, mut result: Evaluation,
+) fails { std.json.Bad, GrammarError }
+    requires result.valid
+{
+    match value.kind()? {
+        .Object => result.valid = schema_object_matches(scope, s, value, depth + 1u64, mut result)?
+        .Array => result.valid = schema_array_matches(scope, s, value, depth + 1u64, mut result)?
+        _ => ()
+    }
+}
+
+test "dependent schemas cover sibling members only for unevaluatedProperties" {
+    let data = r#"{"flag":null,"x":1}"#
+    let dependent = r#"{"properties":{"flag":true},"dependentSchemas":{"flag":{"properties":{"x":true}}},"unevaluatedProperties":false}"#
+    assert validate_json_schema(dependent, data)?
+    assert !validate_json_schema(dependent, r#"{"x":1}"#)?
+    let local = r#"{"properties":{"flag":true},"dependentSchemas":{"flag":{"properties":{"x":true}}},"additionalProperties":false}"#
+    assert !validate_json_schema(local, data)?
+}
+
+test "contains counts covered indices and exports all matches across branches" {
+    let schema = r#"{"prefixItems":[true],"allOf":[{"contains":{"type":"integer"},"minContains":2,"maxContains":2}],"unevaluatedItems":false}"#
+    assert validate_json_schema(schema, "[1,2.0]")?
+    assert !validate_json_schema(schema, "[1,2,3]")?
+    assert !validate_json_schema(schema, "[1,null,2]")?
+}
+
+test "legacy dependencies require opt-in in the 2020-12 dialect" {
+    let schema = r#"{"dependencies":{"x":["y"],"y":{"required":["z"]}}}"#
+    assert validate_json_schema(schema, r#"{"x":1}"#)?
+    assert !validate_json_schema(schema, r#"{"x":1}"#, "{}", .{ legacy_dependencies: true })?
+    assert !validate_json_schema(schema, r#"{"x":1,"y":null}"#, "{}", .{ legacy_dependencies: true })?
+    assert validate_json_schema(schema, r#"{"x":1,"y":null,"z":0}"#, "{}", .{ legacy_dependencies: true })?
+}

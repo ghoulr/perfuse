@@ -29,15 +29,15 @@ jobs:
             ~/.blood
             ~/.cache/blood
             .blood
-          key: blood-0.0.22-${{ runner.os }}-${{ hashFiles('package.lock', 'workspace.blood') }}-${{ hashFiles('pkg/**/*.blood', 'app/**/*.blood') }}
+          key: blood-0.0.25-${{ runner.os }}-${{ hashFiles('package.lock', 'workspace.blood') }}-${{ hashFiles('pkg/**/*.blood', 'app/**/*.blood') }}
           restore-keys: |
-            blood-0.0.22-${{ runner.os }}-${{ hashFiles('package.lock', 'workspace.blood') }}-
-            blood-0.0.22-${{ runner.os }}-
+            blood-0.0.25-${{ runner.os }}-${{ hashFiles('package.lock', 'workspace.blood') }}-
+            blood-0.0.25-${{ runner.os }}-
 
       - name: Install Blood
         env:
-          VERSION: 0.0.22
-          SHA256: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+          VERSION: 0.0.25
+          SHA256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
         working-directory: ${{ runner.temp }}
         run: |
           if [ ! -x "$HOME/.blood/bin/blood" ] || ! "$HOME/.blood/bin/blood" --version 2>/dev/null | grep -q "$VERSION"; then
@@ -58,3 +58,16 @@ jobs:
         env:
           BLOOD_NO_VERDICT_CACHE: '1'
         run: blood --frozen test --slowest 5
+
+      - name: Fetch JSON Schema Test Suite
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: json-schema-org/JSON-Schema-Test-Suite
+          ref: 5010d028b8ad1ae1cce4ee85e495730cd38f374a
+          path: schema-suite
+          persist-credentials: false
+
+      - name: Check Draft 2020-12
+        run: |
+          blood build schema_suite.main -o "$RUNNER_TEMP/schema-suite"
+          "$RUNNER_TEMP/schema-suite" schema-suite/validation/tests/*.json schema-suite/validation/tests/optional/*.json schema-suite/annotations/tests/*.json

@@ -1,0 +1,115 @@
+namespace grammar
+
+test "semantic masks recheck closing tokens across cached states, drafts and rollback" {
+    let tok = make_test_tokenizer()?
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(tok, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+    let g = compile_json_schema(r#"{"type":"array","contains":{"const":12}}"#)?
+    let m = Matcher.new(vocab.share(), move g)
+    defer Matcher.close(move m)
+    m.advance(91u32)?
+    m.advance(49u32)?
+    let cp = m.checkpoint()
+    let mask = alloc_mask(m)
+    let words = mask.len()
+    let close = 93u32
+    m.fill_mask(mut mask.items.slice_mut(0u64, words))
+    assert !bit_allowed(mask, close)
+    assert_mask_advance_parity(mut m, mask, 320u32)
+    assert (try m.advance(close)).is_err()
+    let rows: Vec<u32> = []
+    for _ in 0u64..(3u64 * words) { rows.push(0u32) }
+    assert m.draft_masks([50u32, close], mut rows.items.slice_mut(0u64, 3u64 * words)) == 3u32
+    assert bit_allowed(rows.view_of()[words..(2u64 * words)], close)
+    assert !m.can_stop()
+    assert (try m.advance(close)).is_err()
+    m.advance(50u32)?
+    m.advance(close)?
+    assert m.can_stop()
+    m.rollback(cp)
+    m.fill_mask(mut mask.items.slice_mut(0u64, words))
+    assert !bit_allowed(mask, close)
+    assert !m.can_stop()
+}
+
+test "a numeric prefix may grow to satisfy multipleOf after thinking" {
+    let tok = make_test_tokenizer()?
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(tok, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+    let g = compile_json_schema(r#"{"type":"number","multipleOf":3}"#, true, 303u32)?
+    let m = Matcher.new(vocab.share(), move g)
+    defer Matcher.close(move m)
+    assert verify_sequence(mut m, [65u32, 303u32, 10u32, 49u32], eos, false)
+    assert !m.can_stop()
+    let mask = alloc_mask(m)
+    let words = mask.len()
+    m.fill_mask(mut mask.items.slice_mut(0u64, words))
+    assert !bit_allowed(mask, eos)
+    assert_mask_advance_parity(mut m, mask, 320u32)
+    assert (try m.advance(eos)).is_err()
+    assert verify_sequence(mut m, [50u32], eos, true)
+}
+
+test "semantic validation inspects merged tokens that close a JSON string" {
+    let tok = make_test_tokenizer()?
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(tok, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+    let g = compile_json_schema(r#"{"type":"string","not":{"maxLength":79}}"#)?
+    let m = Matcher.new(vocab.share(), move g)
+    defer Matcher.close(move m)
+    m.advance(34u32)?
+    let mask = alloc_mask(m)
+    let words = mask.len()
+    // Token 264 contains 79 stars followed by a closing quote.
+    m.fill_mask(mut mask.items.slice_mut(0u64, words))
+    assert !bit_allowed(mask, 264u32)
+    assert_mask_advance_parity(mut m, mask, 320u32)
+    assert (try m.advance(264u32)).is_err()
+    assert verify_sequence(mut m, [42u32, 264u32], eos, true)
+}
+
+test "forced prefixes use the semantic mask even on cache hits" {
+    let tok = make_test_tokenizer()?
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(tok, 320u32, [301u32]))
+    defer std.sync.Shared.release(move vocab)
+    // The syntax permits both "a" and "ab". Only the latter is valid.
+    let b = GrammarBuilder.new()
+    let (rule, start, end) = b.new_rule()
+    let a = b.add_literal_str(start, "\"a")
+    b.add_byte(a, 34u8, end)
+    b.add_byte(b.add_literal_str(a, "b"), 34u8, end)
+    let g = b.finalize(rule)
+    g.schema = .Some(SchemaRegistry.parse(r#"{"minLength":2}"#)?)
+    let m = Matcher.new(vocab.share(), move g)
+    defer Matcher.close(move m)
+    let expected = bytes_to_single_byte_tokens("\"ab\"")
+    for _ in 0u64..2u64 {
+        let forced: Vec<u32> = []
+        m.forced_prefix(8u32, mut forced)
+        assert forced == expected
+    }
+    assert verify_sequence(mut m, expected, 301u32, true)
+}
+
+test "schema generation respects false alternatives and escaped reference targets" {
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(make_test_tokenizer()?, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+    let optional = r#"{"type":"object","properties":{"forbidden":false}}"#
+    assert schema_accepts(vocab, eos, optional, "{}")?
+    assert !schema_accepts(vocab, eos, optional, r#"{"forbidden":null}"#)?
+    let choice = r#"{"anyOf":[false,{"type":"string"}]}"#
+    assert schema_accepts(vocab, eos, choice, r#""a""#)?
+    assert !schema_accepts(vocab, eos, choice, "0")?
+    let escaped = r##"{"$defs":{"a/b":{"const":1},"a~1b":{"const":2}},"$ref":"#/$defs/a~1b"}"##
+    assert schema_accepts(vocab, eos, escaped, "1")?
+    assert !schema_accepts(vocab, eos, escaped, "2")?
+    let remote = r#"{"https://example.org/rule":{"type":"boolean"}}"#
+    let g = compile_json_schema(r#"{"$ref":"https://example.org/rule"}"#, false, 0u32, remote)?
+    let matcher = Matcher.new(vocab.share(), move g)
+    defer Matcher.close(move matcher)
+    assert verify_sequence(mut matcher, bytes_to_single_byte_tokens("true"), eos, true)
+}

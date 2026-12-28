@@ -13,10 +13,11 @@ priv struct DecimalBound {
 }
 
 priv fn decimal_bound(d: CanonicalDecimal, open: bool) -> DecimalBound fails { GrammarError } {
-    let point = d.digits.len().to_i64() + d.exp10
-    if point.unsigned_abs() > 512u64 || d.digits.len() > 512u64 {
+    let position = decimal_position(d)
+    if position.abs() > std.bigint.BigInt.from_u64(512u64) || d.digits.len() > 512u64 {
         fail GrammarError.UnsupportedSchema { msg: "numeric bound exceeds supported decimal precision" }
     }
+    let point = position.to_i64_wrapping()
     let whole: Vec<u8> = []
     let frac: Vec<u8> = []
     if point <= 0i64 {
@@ -70,12 +71,7 @@ priv fn magnitude_range(
     let hi = DecimalBound { whole: [], frac: [], open: false }
     for key in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
         let .Some(field) = cur.get_field(key)? else { continue }
-        if !(field.kind()? is .Number) {
-            fail GrammarError.InvalidSchema { msg: "'$key' must be a number" }
-        }
-        let .Some(d) = canonicalize_json_number(field.raw()?) else {
-            fail GrammarError.UnsupportedSchema { msg: "unsupported numeric bound '$key'" }
-        }
+        let d = schema_decimal(field)?
         let lower = (key == "minimum" || key == "exclusiveMinimum") != negative
         if d.neg != negative {
             if !lower { return .None }

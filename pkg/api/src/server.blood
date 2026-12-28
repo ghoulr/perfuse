@@ -21,7 +21,7 @@ priv const CONTROL_ROUTE_MAX_BODY: u64 = 65_536u64
 priv const LLM_MIN_MAX_BODY: u64 = 2u64 * 1048576u64
 priv const VISION_EXTRA_MAX_BODY: u64 = 24u64 * 1048576u64
 priv const MAX_LLM_CPU_WORKERS: u64 = 4u64
-// Locked blood http v0.0.22 (server/exchange.blood:484-486,975, server/pipe.blood:17-18):
+// Blood HTTP v0.0.25 (server/exchange.blood and server/pipe.blood):
 //   EXCHANGE_PULL_HIGH_WATER      = 65_536
 //   EXCHANGE_PULL_MAX_QUEUE_BYTES = 262_144
 //   chunked framing + terminator ("<hex>\r\n...\r\n0\r\n\r\n") <= 32 bytes.
@@ -718,6 +718,7 @@ priv fn pull_flight(
     mut f: FlightState,
     tok: tokenizer.Tokenizer,
     model_id: str,
+    llm_pool: LlmWorkerPool,
     mut out: std.bytes.Bytes,
 ) -> http.PullStep {
     if drain_pending_sse(mut f, mut out) is .Some(step) {
@@ -733,12 +734,16 @@ priv fn pull_flight(
             http.PullStep.Done
         }
         // Channel closed before emitting Done (abnormal engine termination or slow-client eviction).
-        // Best-effort handoff of already-committed bytes from this turn via More; the next pull
-        // returns Abort without emitting finish/DONE/0\r\n\r\n. Note: locked http v0.0.22 closes
-        // immediately on Abort without draining queued tx bytes if a slow client has unsent data.
-        .Closed => if out.len() > 0u64 { http.PullStep.More } else { http.PullStep.Abort }
+        // More can re-enter pull before io_uring submits the pending send. Yield for one
+        // reactor turn, then abort without a clean terminator. Poll needs an explicit wake
+        // when it sends synchronously and the engine has already closed the channel.
+        .Closed => {
+            if out.is_empty() { return http.PullStep.Abort }
+            llm_pool_wake(llm_pool)
+            http.PullStep.Wait
+        }
     }
-    if !(step is http.PullStep.Abort) && spill_sse_if_oversized(mut f, mut out, step is http.PullStep.Done) {
+    if spill_sse_if_oversized(mut f, mut out, step is http.PullStep.Done) {
         return http.PullStep.More
     }
     step
@@ -1857,6 +1862,7 @@ priv layer PerfuseWorkerLane(
 }
 
 priv layer OpenAiExchange(
+    llm_pool: LlmWorkerPool,
     vision_enabled: bool,
     model_id: str,
     model_created: u64,
@@ -1969,7 +1975,7 @@ priv layer OpenAiExchange(
             for i in 0u64..st.items.len() {
                 if st.items[i].id == fid {
                     found = true
-                    res = pull_flight(mut st.items[i], tok, model_id, mut out)
+                    res = pull_flight(mut st.items[i], tok, model_id, llm_pool, mut out)
                     break
                 }
             }
@@ -2103,7 +2109,7 @@ priv fn run_llm_reactor(
             llm_pool_run(lp_run, cfg_run, ts_run, tc_run, tx_run, fl_run, vc_run)
         }
         let run_err = provide {
-            OpenAiExchange(vision_enabled, model_id, model_created, asr_enabled, effective_max_seq, tok_copy, stats, health, flights, asr_cancel, live),
+            OpenAiExchange(llm_pool, vision_enabled, model_id, model_created, asr_enabled, effective_max_seq, tok_copy, stats, health, flights, asr_cancel, live),
             http.Ticker.None,
             PerfuseWorkerLane(llm_pool, asr_enabled, max_queue, flights, asr_cancel, tok_copy, model_id),
             http.PipeLane.None,

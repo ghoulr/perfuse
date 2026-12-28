@@ -1,0 +1,450 @@
+namespace grammar
+
+@derive(Copy)
+priv struct SchemaDialect {
+    validation: bool = true
+    applicator: bool = true
+    unevaluated: bool = true
+    format_assertion: bool = false
+    draft7: bool = false
+    draft2019: bool = false
+}
+
+priv struct SchemaAnchor {
+    location: str
+    dynamic: bool
+    schema: Vec<u8>
+}
+
+priv struct SchemaResource {
+    location: str
+    uri: str
+    schema: Vec<u8>
+    dialect: SchemaDialect
+    anchors: Map<str, SchemaAnchor>
+    links: Vec<str> = []
+}
+
+/// All references resolve inside this immutable registry. No network or filesystem effects.
+pub struct SchemaRegistry {
+    resources: Vec<SchemaResource>
+    by_uri: Map<str, u64>
+}
+
+pub struct SchemaScope {
+    registry: view SchemaRegistry
+    current: u64
+    path: Vec<u64>
+    pub validation: bool
+    pub applicator: bool
+    pub unevaluated: bool
+    pub format_assertion: bool
+    pub collect_annotations: bool = false
+    pub assert_formats: bool
+    pub legacy_dependencies: bool = false
+    pub draft7: bool
+    pub draft2019: bool
+}
+
+pub struct ResolvedSchema {
+    pub scope: SchemaScope
+    pub location: str
+    pub schema: std.json.Cursor
+}
+
+pub fn SchemaRegistry.scope(r: SchemaRegistry) -> SchemaScope from { r } {
+    r.at_resource(0, [], false)
+}
+
+priv fn SchemaRegistry.at_resource(r: SchemaRegistry, id: u64, previous: [u64], formats: bool) -> SchemaScope from { r }
+    requires id < r.resources.len()
+    ensures { scope => scope.current == id && scope.path.len() >= previous.len() && scope.path.len() <= previous.len() + 1 }
+{
+    let d = r.resources[id].dialect
+    let path = previous.to_vec()
+    // Only resources declaring anchors can affect a later dynamic lookup.
+    if !r.resources[id].anchors.is_empty() && !path.contains(id) { path.push(id) }
+    SchemaScope {
+        registry: r, current: id, path: move path, assert_formats: formats,
+        validation: d.validation, applicator: d.applicator, unevaluated: d.unevaluated,
+        draft7: d.draft7, draft2019: d.draft2019, format_assertion: d.format_assertion,
+    }
+}
+
+priv const VOCAB_ROOT: str = "https://json-schema.org/draft/2020-12/vocab/"
+
+priv fn schema_dialect(schema: std.json.Cursor, remotes: std.json.Cursor, inherited: SchemaDialect) -> SchemaDialect fails { std.json.Bad, GrammarError } {
+    if schema.kind()? != .Object { return inherited }
+    let .Some(dialect) = schema.get_field("$$schema")? else { return inherited }
+    let uri = dialect.as_str()?
+    if !schema_format("uri", uri)? { fail .InvalidSchema { msg: "invalid dialect URI '$uri'" } }
+    match uri {
+        "https://json-schema.org/draft/2020-12/schema" | "https://json-schema.org/draft/2020-12/schema#" => return SchemaDialect {},
+        "https://json-schema.org/draft/2019-09/schema" | "https://json-schema.org/draft/2019-09/schema#" => return SchemaDialect { draft2019: true },
+        "http://json-schema.org/draft-07/schema" | "http://json-schema.org/draft-07/schema#" => return SchemaDialect { draft7: true, unevaluated: false },
+        _ => ()
+    }
+    let .Some(meta) = remotes.get_field(uri)? else {
+        fail .UnsupportedSchema { msg: "unknown schema dialect '$uri'" }
+    }
+    let .Some(vocab) = meta.get_field("$$vocabulary")? else { return SchemaDialect {} }
+    let d = SchemaDialect { validation: false, applicator: false, unevaluated: false }
+    loop {
+        let .Some(field) = vocab.next_field()? else { break }
+        let key = field.key_str()?
+        let required = field.value.as_bool()?
+        if key == "${VOCAB_ROOT}validation" { d.validation = true }
+        else if key == "${VOCAB_ROOT}applicator" { d.applicator = true }
+        else if key == "${VOCAB_ROOT}unevaluated" { d.unevaluated = true }
+        else if key == "${VOCAB_ROOT}format-assertion" { d.format_assertion = true }
+        else if key != "${VOCAB_ROOT}core" && key != "${VOCAB_ROOT}format-annotation" &&
+                key != "${VOCAB_ROOT}meta-data" && key != "${VOCAB_ROOT}content" && required {
+            fail .UnsupportedSchema { msg: "unknown required vocabulary '$key'" }
+        }
+    }
+    d
+}
+
+pub fn SchemaRegistry.new(root: std.json.Cursor, remotes: std.json.Cursor) -> SchemaRegistry fails { std.json.Bad, GrammarError }
+    ensures { result => !result.resources.is_empty() }
+{
+    let r = SchemaRegistry { resources: [], by_uri: Map.new() }
+    r.add_resource(root, "", remotes, SchemaDialect {}, "#", true)?
+    let it = remotes
+    loop {
+        let .Some(field) = it.next_field()? else { break }
+        let uri = field.key_str()?
+        r.add_resource(field.value, uri, remotes, SchemaDialect {}, "$uri#", true)?
+    }
+    r.check_links(remotes)?
+    for resource in mut r.resources { resource.links = [] }
+    r
+}
+
+// Resolve forward links after indexing. A remote supplied only as a dialect
+// describes a vocabulary; its own external dependencies need not be loaded.
+priv fn SchemaRegistry.check_links(mut r: SchemaRegistry, remotes: std.json.Cursor) fails { std.json.Bad, GrammarError } {
+    if r.resources[0].links.is_empty() { return }
+    let seen: Set<u64> = Set.new()
+    let pending: Vec<u64> = [0]
+    while pending.try_pop() is .Some(id) {
+        if !seen.insert(id) { continue }
+        let links = std.mem.replace(mut r.resources[id].links, [])
+        for reference in links {
+            let (uri, _) = resolve_parts(r.resources[id].uri, reference)?
+            if !r.by_uri.contains(uri) && standard_schema(uri) is .Some(document) {
+                r.add_resource(std.json.Cursor.new(document), uri, remotes, SchemaDialect {}, "$uri#", true)?
+            }
+            let scope = r.at_resource(id, [], false)
+            let target = scope.resolve(reference, false)?
+            if !(target.schema.kind()? is .Bool | .Object) {
+                fail .InvalidSchema { msg: "reference '$reference' does not identify a schema" }
+            }
+            pending.push(target.scope.current)
+        }
+    }
+}
+
+priv fn SchemaRegistry.register(mut r: SchemaRegistry, uri: str, id: u64) fails { GrammarError } {
+    if r.by_uri.contains(uri) {
+        fail .InvalidSchema { msg: "duplicate schema resource '$uri'" }
+    }
+    r.by_uri.insert(uri.clone(), id)
+}
+
+priv fn uri_reference(value: std.json.Cursor) -> str fails { std.json.Bad, GrammarError } {
+    let name = value.as_str()?
+    if !schema_format("uri-reference", name)? { fail .InvalidSchema { msg: "invalid URI reference '$name'" } }
+    name
+}
+
+priv fn SchemaRegistry.add_resource(mut r: SchemaRegistry, schema: std.json.Cursor, base: str,
+    remotes: std.json.Cursor, inherited: SchemaDialect, location: str, document: bool) fails { std.json.Bad, GrammarError } {
+    let uri = base.clone()
+    if schema.kind()? == .Object {
+        if schema.get_field("$$id")? is .Some(name) { uri = schema_uri(base, uri_reference(name)?)? }
+    }
+    let id = r.resources.len()
+    r.register(uri, id)?
+    if document && base != "" && base != uri { r.register(base, id)? }
+    let dialect = schema_dialect(schema, remotes, inherited)?
+    r.resources.push(SchemaResource { uri: move uri, schema: schema.raw()?.to_vec(), dialect, anchors: Map.new(), location: location.clone() })
+    r.visit(schema, remotes, id, location)?
+}
+
+priv fn SchemaRegistry.child(mut r: SchemaRegistry, schema: std.json.Cursor, remotes: std.json.Cursor, id: u64, location: str) fails { std.json.Bad, GrammarError } {
+    if schema.kind()? == .Bool { return }
+    if schema.get_field("$$id")? is .Some(identifier) {
+        r.resources[id].links.push(identifier.as_str()?)
+        let base = r.resources[id].uri.clone()
+        let parent = r.resources[id].dialect
+        r.add_resource(schema, base, remotes, parent, location, false)?
+    } else {
+        r.visit(schema, remotes, id, location)?
+    }
+}
+
+// Only traverse schema-valued positions. An $id inside const, enum or an unknown
+// keyword is instance data and must never register a resource or an anchor.
+priv fn SchemaRegistry.visit(mut r: SchemaRegistry, schema: std.json.Cursor, remotes: std.json.Cursor, id: u64, location: str) fails { std.json.Bad, GrammarError } {
+    if schema.kind()? == .Bool { return }
+    let d = r.resources[id].dialect
+    if d.validation && d.applicator && !d.draft7 && !d.draft2019 { check_schema_keywords(schema)? }
+    let legacy = d.draft7 || d.draft2019
+    let it = schema
+    loop {
+        let .Some(f) = it.next_field()? else { break }
+        let k = f.key_str()?
+        let v = f.value
+        if k == "$$ref" || (k == "$$dynamicRef" && !legacy) {
+            r.resources[id].links.push(uri_reference(v)?)
+        } else if k == "format" && d.format_assertion && !schema_format_known(v.as_str()?) {
+            fail .UnsupportedSchema { msg: "unknown format in format-assertion vocabulary" }
+        } else if k == "$$anchor" || k == "$$dynamicAnchor" {
+            let name = v.as_str()?
+            if !valid_anchor(name) { fail .InvalidSchema { msg: "invalid schema anchor '$name'" } }
+            if r.resources[id].anchors.contains(name) { fail .InvalidSchema { msg: "duplicate anchor '$name'" } }
+            r.resources[id].anchors.insert(move name, SchemaAnchor {
+                location: location.clone(), schema: schema.raw()?.to_vec(), dynamic: k == "$$dynamicAnchor",
+            })
+        } else if k == "$$defs" || k == "definitions" || (legacy && k == "dependencies") ||
+            (d.applicator && (k == "properties" || k == "patternProperties" || (!d.draft7 && k == "dependentSchemas"))) {
+            loop {
+                let .Some(entry) = v.next_field()? else { break }
+                if k == "dependencies" && entry.value.kind()? == .Array { continue }
+                let token = schema_pointer_token(entry.key_str()?)
+                r.child(entry.value, remotes, id, "$location/$k/$token")?
+            }
+        } else if d.applicator && (k == "allOf" || k == "anyOf" || k == "oneOf" || (!legacy && k == "prefixItems") ||
+                   (legacy && k == "items" && v.kind()? == .Array)) {
+            let index = 0u64
+            while v.next_elem()? is .Some(sub) {
+                r.child(sub, remotes, id, "$location/$k/$index")?
+                index += 1
+            }
+        } else if (d.applicator && (k == "items" || (legacy && k == "additionalItems") || k == "contains" || k == "if" || k == "then" || k == "else" ||
+                   k == "not" || k == "additionalProperties" || k == "propertyNames")) ||
+                   (d.unevaluated && (k == "unevaluatedItems" || k == "unevaluatedProperties")) || k == "contentSchema" {
+            r.child(v, remotes, id, "$location/$k")?
+        }
+    }
+}
+
+priv fn valid_anchor(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' { continue }
+        if i == 0 || !((c >= '0' && c <= '9') || c == '-' || c == '.') { return false }
+    }
+    true
+}
+
+// RFC 3986 §5.2. Preserve scheme-specific and percent-encoded path segments.
+// Browser URL resolution would reject opaque bases and rewrite encoded dots.
+@derive(Copy)
+priv struct UriParts {
+    scheme: u64
+    path: u64
+    query: u64
+}
+
+priv fn uri_parts(uri: str) -> UriParts
+    ensures { p => p.scheme <= p.path && p.path <= p.query && p.query <= uri.len() }
+{
+    let query = std.text.find(uri, "?") ?? uri.len()
+    let colon = std.text.find(uri, ":") ?? uri.len()
+    let slash = std.text.find(uri, "/") ?? uri.len()
+    let scheme = if colon < slash && colon < query { colon + 1 } else { 0u64 }
+    let path = scheme
+    if query - scheme >= 2 && uri[scheme..scheme + 2] == "//" {
+        path = std.text.find_byte_in(uri, scheme + 2, query, '/')
+    }
+    UriParts { scheme, path, query }
+}
+
+priv fn normalized_path(path: str) -> str {
+    if !path.contains(".") { return path.clone() }
+    let parts: Vec<str> = []
+    let absolute = path.starts_with("/")
+    for segment in std.text.split(path, "/") {
+        if segment == "." { continue }
+        if segment == ".." {
+            if parts.len() > (if absolute { 1u64 } else { 0u64 }) {
+                parts.truncate(parts.len() - 1)
+            }
+        } else { parts.push(segment.clone()) }
+    }
+    if path.ends_with("/.") || path.ends_with("/..") { parts.push("") }
+    std.text.join(parts, "/")
+}
+
+priv fn schema_uri(base: str, name: str) -> str fails { GrammarError } {
+    let end = std.text.find(name, "#") ?? name.len()
+    if end + 1 < name.len() { fail .InvalidSchema { msg: "resource identifier has a fragment: '$name'" } }
+    if end == 0 { return base.clone() }
+    let ref = name[0..end]
+    let b = uri_parts(base)
+    let r = uri_parts(ref)
+    if r.query == 0 { return "${base[0..b.query]}$ref" }
+    let prefix = ""
+    let path = ""
+    if r.scheme > 0 || r.path > 0 {
+        if r.scheme == 0 { prefix.push(base[0..b.scheme]) }
+        prefix.push(ref[0..r.path])
+    } else {
+        prefix.push(base[0..b.path])
+        if !ref.starts_with("/") {
+            if b.path > b.scheme && b.query == b.path { path.push("/") }
+            else if (try std.text.rfind(base[b.path..b.query], "/")) is .Ok(slash) {
+                path.push(base[b.path..b.path + slash + 1])
+            }
+        }
+    }
+    path.push(ref[r.path..r.query])
+    "${prefix}${normalized_path(path)}${ref[r.query..end]}"
+}
+
+priv fn SchemaScope.at(s: SchemaScope, id: u64) -> SchemaScope from { s } {
+    let next = s.registry.at_resource(id, s.path, s.assert_formats)
+    next.collect_annotations = s.collect_annotations
+    next.legacy_dependencies = s.legacy_dependencies
+    next
+}
+
+priv fn SchemaRegistry.lookup(r: SchemaRegistry, uri: str) -> u64 fails { GrammarError }
+    ensures { id => id < r.resources.len() }
+{
+    let .Some(id) = r.by_uri.get_cloned(uri) else {
+        fail .InvalidSchema { msg: "unresolved schema resource '$uri'" }
+    }
+    id
+}
+
+pub fn SchemaScope.enter(s: SchemaScope, schema: std.json.Cursor) -> SchemaScope from { s } fails { std.json.Bad, GrammarError } {
+    if schema.kind()? != .Object { return s.at(s.current) }
+    let .Some(name) = schema.opt_str("$$id")? else { return s.at(s.current) }
+    let current = s.registry.resources[s.current]
+    // A reference can land on a resource root already in scope. Do not resolve
+    // its relative identifier against itself a second time.
+    if std.bytes.eq(schema.raw()?, current.schema.view_of()) { return s.at(s.current) }
+    s.at(s.registry.lookup(schema_uri(current.uri, name)?)?)
+}
+
+priv fn pointer_step(cursor: std.json.Cursor, move token: str) -> std.json.Cursor from { cursor } fails { std.json.Bad, GrammarError } {
+    if cursor.kind()? == .Object { return cursor.field(token)? }
+    if cursor.kind()? == .Array && token.len() > 0 && (token.len() == 1 || token.byte(0) != '0') {
+        if token.byte(0) < '0' || token.byte(0) > '9' { fail .InvalidSchema { msg: "invalid array index '$token'" } }
+        let parsed: Option<u64> = try std.text.parse_u64(token)
+        if parsed is .Some(index) { return cursor.index(index)? }
+    }
+    fail .InvalidSchema { msg: "invalid JSON pointer segment '$token'" }
+}
+
+priv fn SchemaScope.pointer(s: SchemaScope, id: u64, parts: [str]) -> (u64, u64, u64, str) fails { std.json.Bad, GrammarError } {
+    let cursor = std.json.Cursor.new(s.registry.resources[id].schema)
+    let current = id
+    let location = if s.collect_annotations { s.registry.resources[id].location.clone() } else { "" }
+    for part in parts {
+        for i in 0u64..part.len() {
+            if part.byte(i) == '~' && (i + 1 >= part.len() || (part.byte(i + 1) != '0' && part.byte(i + 1) != '1')) {
+                fail .InvalidSchema { msg: "invalid JSON pointer escape in '$part'" }
+            }
+        }
+        let key = std.text.replace(std.text.replace(part, "~1", "/"), "~0", "~")
+        if s.collect_annotations { location.push("/${schema_pointer_token(key)}") }
+        cursor = pointer_step(cursor, move key)?
+        if cursor.kind()? == .Object {
+            if cursor.get_field("$$id")? is .Some(field) {
+                if field.kind()? == .Str {
+                    let uri = schema_uri(s.registry.resources[current].uri, field.as_str()?)?
+                    current = s.registry.lookup(uri)?
+                }
+            }
+        }
+    }
+    let start = cursor.offset()
+    let end = start + cursor.raw()?.len()
+    (current, start, end, move location)
+}
+
+priv fn resolve_parts(base: str, reference: str) -> (str, str) fails { GrammarError } {
+    let hash = std.text.find(reference, "#") ?? reference.len()
+    let uri = schema_uri(base, reference[0..hash].clone())?
+    let fragment = ""
+    if hash < reference.len() {
+        std.url.decode_segment(reference[hash + 1..reference.len()].clone(), mut fragment) catch {
+            std.Malformed => fail GrammarError.InvalidSchema { msg: "invalid fragment in '$reference'" }
+        }
+    }
+    (move uri, move fragment)
+}
+
+pub fn SchemaScope.resolve(s: SchemaScope, reference: str, dynamic: bool) -> ResolvedSchema from { s } fails { std.json.Bad, GrammarError } {
+    let (uri, fragment) = resolve_parts(s.registry.resources[s.current].uri, reference)?
+    let id = s.registry.lookup(uri)?
+    if fragment == "" {
+        return ResolvedSchema { scope: s.at(id), location: s.registry.resources[id].location.clone(), schema: std.json.Cursor.new(s.registry.resources[id].schema) }
+    }
+    if fragment.starts_with("/") {
+        let parts = std.text.split(fragment, "/")
+        let (current, start, end, location) = s.pointer(id, parts[1..parts.len()])?
+        return ResolvedSchema { scope: s.at(current), location: move location, schema: std.json.Cursor.new(s.registry.resources[id].schema[start..end]) }
+    }
+    let .Some(target) = s.registry.resources[id].anchors.get_view_str(fragment) else {
+        fail .InvalidSchema { msg: "unresolved schema anchor '$uri#$fragment'" }
+    }
+    // Dynamic lookup only starts at a matching dynamic anchor. Search resources
+    // in evaluation order, which may differ from the lexical nesting of $defs.
+    if dynamic && target.dynamic {
+        for parent in s.path {
+            if s.registry.resources[parent].anchors.get_view_str(fragment) is .Some(candidate) {
+                if candidate.dynamic {
+                    return ResolvedSchema {
+                        scope: s.at(parent), location: candidate.location.clone(),
+                        schema: std.json.Cursor.new(candidate.schema),
+                    }
+                }
+            }
+        }
+    }
+    ResolvedSchema { scope: s.at(id), location: target.location.clone(), schema: std.json.Cursor.new(target.schema) }
+}
+
+test "schema resource URIs follow RFC 3986 section 5.4" {
+    let base = "http://a/b/c/d;p?q"
+    for (reference, target) in [
+        ("g:h", "g:h"), ("g", "http://a/b/c/g"), ("./g", "http://a/b/c/g"),
+        ("g/", "http://a/b/c/g/"), ("/g", "http://a/g"), ("//g", "http://g"),
+        ("?y", "http://a/b/c/d;p?y"), ("g?y", "http://a/b/c/g?y"),
+        ("", base.clone()), (".", "http://a/b/c/"), ("..", "http://a/b/"), ("../..", "http://a/"),
+        ("../../../g", "http://a/g"), ("/./g", "http://a/g"), ("g/../h", "http://a/b/c/h"),
+        ("g?y/../x", "http://a/b/c/g?y/../x"), ("http:g", "http:g"),
+        ("%2e/g", "http://a/b/c/%2e/g"),
+    ] {
+        assert schema_uri(base, reference)? == target
+    }
+    assert schema_uri("custom:dir/root", "next")? == "custom:dir/next"
+    assert schema_uri("relative/root", "child")? == "relative/child"
+}
+
+test "schema registry rejects invalid links and malformed unevaluated branches at registration" {
+    for schema in [
+        "null",
+        r#"{"$id":null}"#,
+        r#"{"$schema":null}"#,
+        r#"{"$id":"bad path"}"#,
+        r#"{"anyOf":[true,{"properties":{"x":0}}]}"#,
+        r##"{"$defs":{"unused":{"$ref":"#missing"}}}"##,
+        r##"{"items":{"$id":"inner","$dynamicRef":"#missing"}}"##,
+        r##"{"$defs":{"x~2":true},"$ref":"#/$defs/x~2"}"##,
+        r##"{"$ref":"#/description","description":"string"}"##,
+        r##"{"$ref":"#/prefixItems/00","prefixItems":[true]}"##,
+        r#"{"$anchor":"invalid/name"}"#,
+        r#"{"$anchor":"same","$defs":{"x":{"$dynamicAnchor":"same"}}}"#,
+    ] {
+        assert (try SchemaRegistry.parse(schema)).is_err()
+    }
+    let extension = r##"{"$anchor":"ok","custom":{"$anchor":"ok","$ref":"#missing"},"enum":[{"$id":"#bad"}]}"##
+    assert (try SchemaRegistry.parse(extension)).is_ok()
+}

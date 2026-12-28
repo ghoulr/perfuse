@@ -1,0 +1,228 @@
+namespace grammar
+
+// ECMA-262 defines ASCII word and digit classes even with the Unicode flag.
+// Expand complements as ranges so that, for example, [a\D] stays one class.
+priv fn js_class(code: u8) -> Option<str> {
+    match code {
+        'd' => .Some("0-9")
+        'D' => .Some(r"\x00-/:-\x{10ffff}")
+        'w' => .Some("a-zA-Z0-9_")
+        'W' => .Some(r"\x00-/:-@\x5b-\x5e\x60\x7b-\x{10ffff}")
+        's' => .Some(r"\x09-\x0d\p{Zs}\u2028\u2029\ufeff")
+        'S' => .Some(r"\x00-\x08\x0e-\x1f\x21-\x9f\xa1-\u167f\u1681-\u1fff\u200b-\u2027\u202a-\u202e\u2030-\u205e\u2060-\u2fff\u3001-\ufefe\uff00-\x{10ffff}")
+        _ => .None
+    }
+}
+
+priv fn js_category(property: str) -> str {
+    let name = if property.starts_with("General_Category=") { property[17..property.len()].clone() }
+        else if property.starts_with("gc=") { property[3..property.len()].clone() }
+        else { property.clone() }
+    match name {
+        "Letter" => "L"
+        "Lowercase_Letter" => "Ll"
+        "Uppercase_Letter" => "Lu"
+        "Titlecase_Letter" => "Lt"
+        "Modifier_Letter" => "Lm"
+        "Other_Letter" => "Lo"
+        "Number" => "N"
+        "Decimal_Number" | "digit" => "Nd"
+        "Letter_Number" => "Nl"
+        "Other_Number" => "No"
+        "Mark" => "M"
+        "Nonspacing_Mark" => "Mn"
+        "Spacing_Mark" => "Mc"
+        "Enclosing_Mark" => "Me"
+        "Punctuation" | "punct" => "P"
+        "Connector_Punctuation" => "Pc"
+        "Dash_Punctuation" => "Pd"
+        "Close_Punctuation" => "Pe"
+        "Final_Punctuation" => "Pf"
+        "Initial_Punctuation" => "Pi"
+        "Other_Punctuation" => "Po"
+        "Open_Punctuation" => "Ps"
+        "Symbol" => "S"
+        "Currency_Symbol" => "Sc"
+        "Modifier_Symbol" => "Sk"
+        "Math_Symbol" => "Sm"
+        "Other_Symbol" => "So"
+        "Line_Separator" => "Zl"
+        "Paragraph_Separator" => "Zp"
+        "Separator" => "Z"
+        "Space_Separator" => "Zs"
+        "Other" => "C"
+        "Control" | "cntrl" => "Cc"
+        "Format" => "Cf"
+        "Unassigned" => "Cn"
+        "Private_Use" => "Co"
+        "Surrogate" => "Cs"
+        _ => move name
+    }
+}
+
+priv fn js_unicode_escape(s: str, mut i: u64, mut out: std.text.Builder) -> bool
+    requires i >= 2 && i <= s.len()
+    ensures { ok => i <= s.len() && (!ok || s.is_char_boundary(i)) }
+{
+    let start = i - 2
+    if i < s.len() && s.byte(i) == '{' {
+        i += 1
+        while i < s.len() && std.text.is_ascii_hexdigit(s.byte(i)) { i += 1 }
+        if i == start + 3 || i == s.len() || s.byte(i) != '}' { return false }
+        i += 1
+    } else {
+        let .Some(hi) = std.json.decode_hex4(s, i) else { return false }
+        i += 4
+        if std.utf16.is_high_surrogate(hi.to_u16()) && i + 6 <= s.len() && s.byte(i) == '\\' && s.byte(i + 1) == 'u' {
+            if std.json.decode_hex4(s, i + 2) is .Some(lo) && std.utf16.is_low_surrogate(lo.to_u16()) {
+                let _ = out.push_scalar(std.utf16.surrogate_scalar(hi.to_u16(), lo.to_u16()))
+                i += 6
+                return true
+            }
+        }
+        if hi >= 0xd800 && hi <= 0xdfff {
+            out.push_str(r"\p{Cs}")
+            return true
+        }
+    }
+    out.push_str(s[start..i])
+    true
+}
+
+priv fn js_escape(s: str, mut i: u64, in_class: bool, mut out: std.text.Builder) -> bool
+    requires i > 0 && i <= s.len() && s.byte(i - 1) == '\\'
+    ensures { ok => i <= s.len() && (!ok || s.is_char_boundary(i)) }
+{
+    if i == s.len() { return false }
+    let code = s.byte(i)
+    i += 1
+    if js_class(code) is .Some(ranges) {
+        if !in_class { out.push_str("[") }
+        out.push_str(ranges)
+        if !in_class { out.push_str("]") }
+    } else if code == 'u' {
+        return js_unicode_escape(s, mut i, mut out)
+    } else if code == 'v' {
+        out.push_str(r"\x0b")
+    } else if code == 'b' && in_class {
+        out.push_str(r"\x08")
+    } else if code == 'b' || code == 'B' {
+        if in_class { return false }
+        let word = "[a-zA-Z0-9_]"
+        let boundary = "(?:(?<!$word)(?=$word)|(?<=$word)(?!$word))"
+        out.push_str(if code == 'b' { boundary.clone() } else { "(?!$boundary)" })
+    } else if code == 'p' || code == 'P' {
+        if i == s.len() || s.byte(i) != '{' { return false }
+        let end = std.text.find_byte_in(s, i + 1, s.len(), '}')
+        if end == s.len() { return false }
+        out.push_str(s[i - 2..i + 1])
+        out.push_str(js_category(s[i + 1..end].clone()))
+        out.push_str("}")
+        i = end + 1
+    } else {
+        if code == 'c' && (i == s.len() || !std.text.is_ascii_alpha(s.byte(i))) { return false }
+        if code == 'x' && (i == s.len() || !std.text.is_ascii_hexdigit(s.byte(i))) { return false }
+        if code == '0' && i < s.len() && std.text.is_ascii_digit(s.byte(i)) { return false }
+        if code >= 128 || !std.text.contains(r"^$\.*+?()[]{}|/cfnrtuxk0123456789", s[i - 1..i]) && !(in_class && code == '-') { return false }
+        out.push_str(s[i - 2..i])
+    }
+    true
+}
+
+// Translate only syntax, leaving Unicode matching, captures and the execution
+// budget to Blood's regex engine. Syntax checking does not require a bounded
+// lookbehind width, so check its contents as a lookahead in that mode.
+priv fn js_pattern(s: str, syntax_only: bool) -> Option<str> {
+    let out = std.text.Builder.new()
+    let in_class = false
+    let i = 0u64
+    while i < s.len() {
+        if out.len() > 1_048_576 { return .None }
+        let c = s.byte(i)
+        i += 1
+        if c == '\\' {
+            if !js_escape(s, mut i, in_class, mut out) { return .None }
+        } else if c == '[' && !in_class {
+            if i < s.len() && s.byte(i) == ']' {
+                out.push_str("(?!)")
+                i += 1
+            } else if i + 1 < s.len() && s.byte(i) == '^' && s.byte(i + 1) == ']' {
+                out.push_str("(?s:.)")
+                i += 2
+            } else {
+                in_class = true
+                out.push_str("[")
+            }
+        } else if c == ']' {
+            if !in_class { return .None }
+            in_class = false
+            out.push_str("]")
+        } else if !in_class && c == '{' {
+            let start = i - 1
+            while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+            if i == start + 1 { return .None }
+            if i < s.len() && s.byte(i) == ',' {
+                i += 1
+                while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+            }
+            if i == s.len() || s.byte(i) != '}' { return .None }
+            i += 1
+            if i < s.len() && s.byte(i) == '+' { return .None }
+            out.push_str(s[start..i])
+        } else if !in_class && c == '}' {
+            return .None
+        } else if !in_class && (c == '*' || c == '+' || c == '?') && i < s.len() && s.byte(i) == '+' {
+            return .None
+        } else if !in_class && c == '$' {
+            out.push_str(r"\z")
+        } else if !in_class && c == '.' {
+            out.push_str(r"[^\r\n\u2028\u2029]")
+        } else if !in_class && c == '(' && i < s.len() && s.byte(i) == '?' {
+            if i + 1 == s.len() { return .None }
+            let modifier = s.byte(i + 1)
+            if modifier != ':' && modifier != '=' && modifier != '!' && modifier != '<' { return .None }
+            // A leading positive lookbehind can consume its prefix for a
+            // boolean search, including prefixes of unbounded width.
+            if i == 1 && modifier == '<' && i + 2 < s.len() && s.byte(i + 2) == '=' {
+                out.push_str("(?:")
+                i += 3
+            } else if syntax_only && modifier == '<' && i + 2 < s.len() && (s.byte(i + 2) == '=' || s.byte(i + 2) == '!') {
+                out.push_str("(?")
+                i += 2
+            } else { out.push_str("(") }
+        } else {
+            let start = i - 1
+            while i < s.len() && !s.is_char_boundary(i) { i += 1 }
+            out.push_str(s[start..i])
+        }
+    }
+    .Some(std.text.Builder.finish(move out))
+}
+
+priv fn schema_pattern_valid(pattern: str) -> bool {
+    let .Some(source) = js_pattern(pattern, true) else { return false }
+    (try regex.compile_pcre(source)).is_ok()
+}
+
+priv fn schema_pattern(pattern: str, value: str) -> bool fails { GrammarError } {
+    let .Some(source) = js_pattern(pattern, false) else {
+        fail GrammarError.InvalidSchema { msg: "invalid ECMAScript pattern" }
+    }
+    try {
+        let matcher = regex.compile_pcre(source)?
+        matcher.try_is_match(value)?
+    } catch {
+        regex.Refused { why, .. } => fail GrammarError.InvalidSchema { msg: "invalid schema pattern: $why" }
+        regex.MatchLimitExceeded {} => fail GrammarError.UnsupportedSchema { msg: "regular expression evaluation budget exceeded" }
+    }
+}
+
+test "schema patterns search Unicode strings with ECMAScript semantics" {
+    assert schema_pattern(r"(?<=a)\p{Letter}", "aaé")?
+    assert schema_pattern(r"^.$", "🌊")?
+    assert schema_pattern(r"^\uD83D\uDE00$", "😀")?
+    assert schema_pattern(r"(?<=a+)b", "aab")?
+    assert !schema_pattern(r"(?<=a+)b", "cb")?
+    assert !schema_pattern(r"^abc$", "abc\n")?
+    assert !schema_pattern_valid("(?P<name>x)")
+}

@@ -1,0 +1,203 @@
+namespace grammar
+
+priv fn is_integer_json_bytes(raw: [u8]) -> bool {
+    if raw.is_empty() { return false }
+    let i = 0u64
+    if raw[0] == 45u8 { i = 1u64 }
+    if i >= raw.len() { return false }
+    while i < raw.len() {
+        let b = raw[i]
+        if b < 48u8 || b > 57u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+@derive(Eq)
+priv struct CanonicalDecimal {
+    neg: bool
+    digits: Vec<u8>
+    exp10: std.bigint.BigInt
+}
+
+/// Exact arbitrary-precision canonicalizer for JSON numbers (no lossy f64 conversion).
+priv fn canonicalize_json_number(raw: [u8]) -> Option<CanonicalDecimal> {
+    let n = raw.len()
+    if n == 0u64 { return .None }
+    let i = 0u64
+    let neg = false
+    if raw[i] == 45u8 { neg = true; i += 1u64 }
+    let digits: Vec<u8> = []
+    while i < n && raw[i] >= 48u8 && raw[i] <= 57u8 {
+        digits.push(raw[i])
+        i += 1u64
+    }
+    let exp10 = 0i64
+    if i < n && raw[i] == 46u8 {
+        i += 1u64
+        while i < n && raw[i] >= 48u8 && raw[i] <= 57u8 {
+            digits.push(raw[i])
+            exp10 -= 1i64
+            i += 1u64
+        }
+    }
+    // Strip leading zeros
+    let lo = 0u64
+    while lo < digits.len() && digits[lo] == 48u8 { lo += 1u64 }
+    // Strip trailing zeros (incrementing exp10)
+    let hi = digits.len()
+    while hi > lo && digits[hi - 1u64] == 48u8 {
+        hi -= 1u64
+        exp10 += 1i64
+    }
+    if lo == hi {
+        return .Some(CanonicalDecimal { neg: false, digits: [], exp10: std.bigint.BigInt.zero() })
+    }
+    let trimmed = digits.view_of()[lo..hi].to_vec()
+    let power = std.bigint.BigInt.from_i64(exp10)
+    if i < n && (raw[i] == 101u8 || raw[i] == 69u8) {
+        let exponent = try {
+            std.bigint.BigInt.parse(std.bytes.to_str_ascii(raw[i + 1u64..])?)?
+        } catch { std.Malformed { .. } => return .None }
+        power = power.add(exponent)
+    }
+    .Some(CanonicalDecimal { neg, digits: trimmed, exp10: power })
+}
+
+/// Exact arbitrary-precision check for whether a valid JSON number literal represents
+/// a mathematical integer (e.g. `7`, `-42`, `3.0`, `1e20`, `9007199254740993.0`).
+pub fn is_json_integer_value(raw: [u8]) -> bool {
+    if is_integer_json_bytes(raw) {
+        return true
+    }
+    if canonicalize_json_number(raw) is .Some(d) {
+        return d.digits.is_empty() || !d.exp10.is_neg()
+    }
+    false
+}
+
+priv fn schema_decimal(value: std.json.Cursor) -> CanonicalDecimal fails { std.json.Bad, GrammarError } {
+    if value.kind()? is .Number && canonicalize_json_number(value.raw()?) is .Some(d) { return d }
+    fail GrammarError.InvalidSchema { msg: "expected a JSON number" }
+}
+
+priv fn decimal_position(d: CanonicalDecimal) -> std.bigint.BigInt {
+    d.exp10.add(std.bigint.BigInt.from_u64(d.digits.len()))
+}
+
+// Compare the leading digit positions first, then the significant digits.
+// A proper prefix sorts first because neither coefficient has trailing zeros.
+priv fn decimal_magnitude(a: CanonicalDecimal, b: CanonicalDecimal) -> Ordering {
+    if a.digits.is_empty() || b.digits.is_empty() { return a.digits.len().cmp(b.digits.len()) }
+    let left = decimal_position(a)
+    let right = decimal_position(b)
+    if left != right { return left.cmp(right) }
+    std.bytes.cmp(a.digits, b.digits)
+}
+
+priv fn decimal_order(a: CanonicalDecimal, b: CanonicalDecimal) -> Ordering {
+    if a.neg != b.neg { return if a.neg { .Less } else { .Greater } }
+    if a.neg { decimal_magnitude(b, a) } else { decimal_magnitude(a, b) }
+}
+
+// Counts are mathematical integers, so 2.0 and 2e0 are valid.
+priv fn count_decimal(bound: std.json.Cursor) -> CanonicalDecimal fails { std.json.Bad, GrammarError } {
+    let limit = schema_decimal(bound)?
+    if limit.neg || limit.exp10.is_neg() {
+        fail GrammarError.InvalidSchema { msg: "schema count must be a non-negative integer" }
+    }
+    limit
+}
+
+// Static grammar construction needs a machine-sized count. Validation
+// compares the normalized decimal directly, even for larger bounds.
+priv fn schema_count(cur: std.json.Cursor) -> u64 fails { std.json.Bad, GrammarError } {
+    let d = count_decimal(cur)?
+    if decimal_position(d) > std.bigint.BigInt.from_u64(19u64) {
+        fail GrammarError.UnsupportedSchema { msg: "schema count exceeds supported range" }
+    }
+    let count = 0u64
+    for digit in d.digits { count = count * 10u64 + (digit - 48u8).to_u64() }
+    for _ in 0u64..d.exp10.to_u64_wrapping() { count *= 10u64 }
+    count
+}
+
+priv fn schema_count_compare(count: u64, bound: std.json.Cursor) -> Ordering fails { std.json.Bad, GrammarError } {
+    decimal_order(schema_decimal(std.json.Cursor.new("$count"))?, count_decimal(bound)?)
+}
+
+// For normalized coefficients a and b, b divides a * 10^k iff it
+// divides a * 10^min(k,bit_len(b)): only factors 2 and 5 can cancel.
+// Modular squaring keeps intermediates bounded even for enormous exponents.
+priv fn decimal_multiple(value: CanonicalDecimal, divisor: CanonicalDecimal) -> bool fails { GrammarError } {
+    if divisor.neg || divisor.digits.is_empty() {
+        fail GrammarError.InvalidSchema { msg: "'multipleOf' must be positive" }
+    }
+    if value.digits.is_empty() { return true }
+    if value.exp10 < divisor.exp10 { return false }
+    try {
+        let a = std.bigint.BigInt.parse(value.digits.to_str_ascii()?)?
+        let b = std.bigint.BigInt.parse(divisor.digits.to_str_ascii()?)?
+        let gap = value.exp10.sub(divisor.exp10)
+        let k = b.bit_len()
+        if gap < std.bigint.BigInt.from_u64(k) { k = gap.to_u64_wrapping() }
+        let r = a.rem(b)?
+        let power = std.bigint.BigInt.from_u64(10u64)
+        while k > 0u64 && !r.is_zero() {
+            if k % 2u64 != 0u64 { r = r.mul(power).rem(b)? }
+            k /= 2u64
+            if k > 0u64 { power = power.mul(power).rem(b)? }
+        }
+        r.is_zero()
+    } catch {
+        std.Malformed { .. } | std.DivByZero { .. } => fail GrammarError.InvalidSchema { msg: "invalid decimal coefficient" }
+    }
+}
+
+priv fn schema_numbers_match(s: std.json.Cursor, value: std.json.Cursor) -> bool fails { std.json.Bad, GrammarError } {
+    let number = schema_decimal(value)?
+    for key in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
+        let .Some(field) = s.get_field(key)? else { continue }
+        let order = decimal_order(number, schema_decimal(field)?)
+        if order is .Equal && key.starts_with("exclusive") { return false }
+        if order is .Less && (key == "minimum" || key == "exclusiveMinimum") { return false }
+        if order is .Greater && (key == "maximum" || key == "exclusiveMaximum") { return false }
+    }
+    if s.get_field("multipleOf")? is .Some(field) {
+        return decimal_multiple(number, schema_decimal(field)?)?
+    }
+    true
+}
+
+test "decimal scale remains exact beyond machine exponents" {
+    let huge = std.json.Cursor.new("1e100000000000000000000")
+    let same = std.json.Cursor.new("10e99999999999999999999")
+    assert schema_equal(huge, same)?
+    assert is_json_integer_value(huge.raw()?)
+    assert !is_json_integer_value("1e-100000000000000000000")
+    assert schema_count_compare(18446744073709551615u64, huge)? is .Less
+    assert schema_numbers_match(std.json.Cursor.new(r#"{"multipleOf":1048576}"#), huge)?
+    assert !schema_numbers_match(std.json.Cursor.new(r#"{"multipleOf":3}"#), huge)?
+}
+
+test "decimal multiples preserve low digits and compare negative bounds exactly" {
+    let s = std.json.Cursor.new(r#"{"multipleOf":0.03,"exclusiveMinimum":-9007199254740993.01}"#)
+    assert schema_numbers_match(s, std.json.Cursor.new("-9007199254740993.00"))?
+    assert !schema_numbers_match(s, std.json.Cursor.new("-9007199254740993.03"))?
+    assert !schema_numbers_match(s, std.json.Cursor.new("-9007199254740992.99"))?
+    assert schema_numbers_match(s, std.json.Cursor.new("-0.00"))?
+}
+
+test "decimal order and divisibility agree with scaled integer arithmetic" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let x = t.int_span(-1000000, 1000000)
+    let y = if t.bool() { t.int_span(1, 64) } else { t.int_span(1, 1000000) }
+    let e = t.int_span(-1000, 1000)
+    let gap = t.pick(12)
+    let a = schema_decimal(std.json.Cursor.new("${x}e${e + gap.to_i64()}"))?
+    let b = schema_decimal(std.json.Cursor.new("${y}e$e"))?
+    let scaled = x
+    for _ in 0u64..gap { scaled *= 10i64 }
+    assert decimal_order(a, b) == scaled.cmp(y)
+    assert decimal_multiple(a, b)? == (scaled % y == 0)
+}

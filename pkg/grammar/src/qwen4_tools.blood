@@ -181,9 +181,7 @@ priv fn resolve_param_ref(
             return resolve_param_ref(c, target.view_of(), depth + 1u64)?
         }
     }
-    let out: Vec<u8> = Vec.with_capacity(raw.len())
-    for x in raw { out.push(x) }
-    out
+    raw.to_vec()
 }
 
 priv fn validate_raw_xml_string_literal(val: str, overall_nullable: bool) fails { GrammarError } {
@@ -317,20 +315,13 @@ priv fn compile_qwen4_raw_string_cursor(
             }
         }
         let target = compiler.resolve_ref_bytes(ref_str)?
+        let saved = compiler.resolving_refs.len()
         compiler.resolving_refs.push(ref_str)
-        let rule = try {
-            compile_qwen4_raw_string_cursor(
-                mut compiler, mut b, xml_str_rule, xml_non_nl_char,
-                target.view_of(), active_types, overall_nullable, depth + 1u64,
-            )?
-        } catch {
-            e => {
-                let _ = try compiler.resolving_refs.pop()
-                fail e
-            }
-        }
-        let _ = try compiler.resolving_refs.pop()
-        return rule
+        defer compiler.resolving_refs.truncate(saved)
+        return compile_qwen4_raw_string_cursor(
+            mut compiler, mut b, xml_str_rule, xml_non_nl_char,
+            target.view_of(), active_types, overall_nullable, depth + 1u64,
+        )?
     }
 
     // 2. const / enum
@@ -350,7 +341,7 @@ priv fn compile_qwen4_raw_string_cursor(
                 let .Some(ec) = cur.get_field("enum")? else {
                     fail GrammarError.InvalidSchema { msg: "missing 'enum'" }
                 }
-                if !const_in_enum(cc, ec)? {
+                if !enum_contains(ec, cc)? {
                     fail GrammarError.InvalidSchema { msg: "unsatisfiable tool parameter: 'const' not in 'enum'" }
                 }
             }
@@ -419,27 +410,29 @@ priv fn compile_qwen4_raw_string_cursor(
             }
         }
         if has_all_of {
-            let first_raw = extract_single_all_of_branch(cur)?
+            let first = single_all_of_branch(cur.field("allOf")?)?
             return compile_qwen4_raw_string_cursor(
                 mut compiler, mut b, xml_str_rule, xml_non_nl_char,
-                first_raw.view_of(), active_types, overall_nullable, depth + 1u64,
+                first.raw()?, active_types, overall_nullable, depth + 1u64,
             )?
         }
 
         let uk = if has_one_of { "oneOf" } else { "anyOf" }
-        let branch_raws = extract_union_branches(compiler, cur, uk, has_one_of)?
+        let branches = cur.field(uk)?
+        if has_one_of { check_disjoint_branches(compiler, branches)? }
         let (rid, rs, re) = b.new_rule()
         let compiled_branches = 0u64
-        for br_raw in branch_raws {
+        while branches.next_elem()? is .Some(branch) {
+            let branch_bytes = branch.raw()?
             if active_types != TYPE_ALL {
-                let bm = infer_schema_type_mask(compiler, br_raw.view_of(), 0u64)?
+                let bm = infer_schema_type_mask(compiler, branch_bytes)?
                 if (bm & active_types) == 0u8 {
                     continue
                 }
             }
             let br_rule = compile_qwen4_raw_string_cursor(
                 mut compiler, mut b, xml_str_rule, xml_non_nl_char,
-                br_raw.view_of(), active_types, overall_nullable, depth + 1u64,
+                branch_bytes, active_types, overall_nullable, depth + 1u64,
             )?
             b.add_call(rs, br_rule, re)
             compiled_branches += 1u64

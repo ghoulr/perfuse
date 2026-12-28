@@ -19,9 +19,9 @@ priv fn time_body_pattern() -> str {
 }
 
 priv fn duration_body_pattern() -> str {
-    // RFC 3339 Appendix A duration (allowing skipped intermediate units such as P1Y2D / PT1H2S).
-    let dur_time = r"T(?:[0-9]+H(?:[0-9]+M)?(?:[0-9]+S)?|[0-9]+M(?:[0-9]+S)?|[0-9]+S)"
-    "P(?:(?:[0-9]+Y(?:[0-9]+M)?(?:[0-9]+D)?|[0-9]+M(?:[0-9]+D)?|[0-9]+D)(?:${dur_time})?|${dur_time}|[0-9]+W)"
+    // RFC 3339 Appendix A requires intermediate units within each component.
+    let dur_time = r"T(?:[0-9]+H(?:[0-9]+M(?:[0-9]+S)?)?|[0-9]+M(?:[0-9]+S)?|[0-9]+S)"
+    "P(?:(?:[0-9]+Y(?:[0-9]+M(?:[0-9]+D)?)?|[0-9]+M(?:[0-9]+D)?|[0-9]+D)(?:${dur_time})?|${dur_time}|[0-9]+W)"
 }
 
 priv fn ipv4_body_pattern() -> str {
@@ -65,7 +65,7 @@ priv fn uri_pattern(allow_relative: bool) -> str {
 
     let reg_name = "(?:[A-Za-z0-9._~!$$&'()*+,;=\\-]|${pct})*"
 
-    let ipvfuture = r"v[0-9A-Fa-f]+\.[A-Za-z0-9._~:!$&'()*+,;=\-]+"
+    let ipvfuture = r"[Vv][0-9A-Fa-f]+\.[A-Za-z0-9._~:!$&'()*+,;=\-]+"
     let ip_literal = "\\[(?:${ipv6_body_pattern()}|${ipvfuture})\\]"
 
     let authority = "(?:${userinfo}@)?(?:${ip_literal}|${reg_name})(?::[0-9]*)?"
@@ -98,7 +98,7 @@ priv fn uri_pattern(allow_relative: bool) -> str {
 
 priv fn uri_template_pattern() -> str {
     // RFC 6570 URI Template (ASCII literals + percent-encoded bytes + level 1-4 expressions; excludes non-ASCII ucschar/iprivate).
-    let lit = r"(?:[!#$&(-;=?-\[\]_a-z~]|%[0-9A-Fa-f]{2})"
+    let lit = r"(?:[!#$&'(-;=?-\[\]_a-z~]|%[0-9A-Fa-f]{2})"
     let varchar = r"(?:[A-Za-z0-9_]|%[0-9A-Fa-f]{2})"
     let varspec = "${varchar}+(?:\\.${varchar}+)*(?:\\*|:[1-9][0-9]{0,3})?"
 

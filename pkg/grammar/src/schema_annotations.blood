@@ -1,0 +1,134 @@
+namespace grammar
+
+priv fn pointer_token(key: str) -> str {
+    key.replace("~", "~0").replace("/", "~1")
+}
+
+priv fn schema_pointer_token(key: str) -> str {
+    let encoded = ""
+    std.url.encode_component(mut encoded, pointer_token(key))
+    encoded.replace("%24", "$$")
+}
+
+/// Annotation from a successful schema application, with its raw JSON value.
+pub struct SchemaAnnotation {
+    pub instance_location: str
+    pub schema_location: str
+    pub keyword: str
+    pub value: Vec<u8>
+}
+
+priv fn is_metadata(keyword: str, s: std.json.Cursor, value: std.json.Cursor) -> bool fails { std.json.Bad } {
+    match keyword {
+        "contentMediaType" | "contentEncoding" => value.kind()? == .Str
+        "contentSchema" => value.kind()? == .Str && s.get_field("contentMediaType")?.is_some()
+        "$$id" | "$$schema" | "$$ref" | "$$anchor" | "$$dynamicRef" | "$$dynamicAnchor" |
+        "$$vocabulary" | "$$comment" | "$$defs" | "definitions" | "dependencies" |
+        "allOf" | "anyOf" | "oneOf" | "not" | "if" | "then" | "else" | "dependentSchemas" |
+        "prefixItems" | "items" | "contains" | "properties" | "patternProperties" |
+        "additionalProperties" | "propertyNames" | "unevaluatedItems" | "unevaluatedProperties" |
+        "type" | "enum" | "const" | "multipleOf" | "maximum" | "exclusiveMaximum" |
+        "minimum" | "exclusiveMinimum" | "maxLength" | "minLength" | "pattern" |
+        "maxItems" | "minItems" | "uniqueItems" | "maxContains" | "minContains" |
+        "maxProperties" | "minProperties" | "required" | "dependentRequired" => false
+        // Unknown keywords are annotations under the default dialect.
+        _ => true
+    }
+}
+
+priv fn record_annotation(mut result: Evaluation, keyword: str, value: [u8]) {
+    result.annotations.push(SchemaAnnotation {
+        instance_location: "", schema_location: "", keyword: keyword.clone(), value: value.to_vec(),
+    })
+}
+
+priv fn record_metadata(mut result: Evaluation, s: std.json.Cursor, value: std.json.Cursor) fails { std.json.Bad } {
+    let fields = s
+    while fields.next_field()? is .Some(f) {
+        let keyword = f.key_str()?
+        if is_metadata(keyword, s, value)? {
+            record_annotation(mut result, keyword, f.value.raw()?)
+        }
+    }
+}
+
+// Successful child annotations flow up to the parent. Evaluated property/item sets
+// are merged separately, only when both schemas apply to the same instance.
+priv fn append_metadata(
+    mut result: Evaluation, child: Evaluation, keyword: str, index: Option<str> = .None,
+    instance: Option<str> = .None,
+) {
+    if child.annotations.is_empty() { return }
+    let schema_prefix = if keyword.contains("#") { keyword.clone() } else { "/$keyword" }
+    if index is .Some(key) { schema_prefix.push("/${schema_pointer_token(key)}") }
+    let prefix = if instance is .Some(key) { "/${pointer_token(key)}" } else { "" }
+    for annotation in child.annotations {
+        // Reference targets already use a document-relative URI fragment.
+        let path = annotation.schema_location
+        let location = if path.contains("#") { path.clone() } else { "$schema_prefix$path" }
+        result.annotations.push(SchemaAnnotation {
+            instance_location: "$prefix${annotation.instance_location}", schema_location: move location,
+            keyword: annotation.keyword.clone(), value: annotation.value.clone(),
+        })
+    }
+}
+
+/// Collect metadata, unknown keywords and applicator results. An invalid document
+/// contributes no annotations, including those from successful descendants.
+pub fn SchemaRegistry.annotate(
+    registry: SchemaRegistry, instance: [u8],
+) -> Vec<SchemaAnnotation> fails { GrammarError } {
+    let result = evaluate_document(registry, instance, SchemaValidationOptions {}, true)?
+    if !result.valid { return [] }
+    for i in 0u64..result.annotations.len() {
+        let path = result.annotations[i].schema_location
+        if !path.contains("#") { result.annotations[i].schema_location = "#$path" }
+    }
+    result.annotations
+}
+
+test "metadata discards failed branches and distinguishes pointer and fragment escaping" {
+    let schema = r#"{"anyOf":[{"properties":{"a/~ #":{"title":"discard"}},"maxProperties":0},{"properties":{"a/~ #":{"title":"keep"}}}]}"#
+    let registry = SchemaRegistry.parse(schema)?
+    let annotations = registry.annotate(r#"{"a/~ #":0}"#)?
+    let titles = annotations.filter { a => a.keyword == "title" }
+    assert titles.len() == 1u64
+    let entry = titles[0]
+    assert entry.instance_location == "/a~1~0 #"
+    assert entry.schema_location == "#/anyOf/1/properties/a~1~0%20%23"
+    assert std.json.Cursor.new(entry.value).as_str()? == "keep"
+}
+
+test "applicator annotations distinguish keyword matches from coverage unions" {
+    let schema = r#"{"properties":{"x":true},"patternProperties":{"x":true,"^x":true},"additionalProperties":true,"unevaluatedProperties":false}"#
+    let registry = SchemaRegistry.parse(schema)?
+    let entries = registry.annotate(r#"{"x":1,"y":2}"#)?
+    assert entries.len() == 4u64
+    for entry in entries {
+        let expected = match entry.keyword {
+            "properties" | "patternProperties" => r#"["x"]"#
+            "additionalProperties" => r#"["y"]"#
+            "unevaluatedProperties" => "[]"
+            _ => "null"
+        }
+        assert std.bytes.eq(entry.value, expected)
+    }
+}
+
+test "array annotations retain empty contains and report only applied subschemas" {
+    let schema = r#"{"prefixItems":[true],"contains":{"type":"number"},"minContains":0,"unevaluatedItems":true}"#
+    let registry = SchemaRegistry.parse(schema)?
+    let empty = registry.annotate("[]")?
+    assert empty.len() == 1u64 && empty[0].keyword == "contains" && std.bytes.eq(empty[0].value, "[]")
+    let entries = registry.annotate("[1,null,2]")?
+    assert entries.len() == 3u64
+    for entry in entries {
+        let expected = match entry.keyword {
+            "prefixItems" => "0"
+            "contains" => "[0,2]"
+            "unevaluatedItems" => "true"
+            _ => "null"
+        }
+        assert std.bytes.eq(entry.value, expected)
+    }
+}
