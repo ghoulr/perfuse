@@ -126,7 +126,7 @@ priv fn forced_tool_try_mask(
     vocab: std.sync.Shared<grammar.VocabIndex>,
     req_json: [u8],
     xml_body: str,
-) -> Option<(Vec<ToolSchema>, Vec<u32>)> fails { Error, grammar.GrammarError } {
+) -> Option<(Vec<ToolSchema>, Vec<u32>)> fails { Error, grammar.Error } {
     let req = parse_chat_request(req_json)?
     let protocol = ChatProtocol.from_kind(.Qwen4XmlTools)
     let mo = protocol.compile_structured_matcher(req.constraint, req.tools.view_of(), vocab.share(), tok, false)?
@@ -154,7 +154,7 @@ priv fn run_forced_tool_mask_and_stream(
     vocab: std.sync.Shared<grammar.VocabIndex>,
     req_json: [u8],
     xml_body: str,
-) -> (str, str) fails { Error, grammar.GrammarError } {
+) -> (str, str) fails { Error, grammar.Error } {
     let .Some((tools, seq)) = forced_tool_try_mask(tok, ctrl, vocab, req_json, xml_body)? else {
         fail Error.Internal { msg: "forced tool grammar rejected expected sequence" }
     }
@@ -169,7 +169,7 @@ priv fn forced_tool_mask_accepts(
     vocab: std.sync.Shared<grammar.VocabIndex>,
     req_json: [u8],
     xml_body: str,
-) -> bool fails { Error, grammar.GrammarError } {
+) -> bool fails { Error, grammar.Error } {
     forced_tool_try_mask(tok, ctrl, vocab, req_json, xml_body)?.is_some()
 }
 
@@ -444,13 +444,7 @@ test "regression A3: forced-tool mask + incremental parser fidelity for B2, B3, 
 
     // Missing tools error priority is preserved even when response_format is also structured.
     let no_tools_conflict: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tool_choice":"required","response_format":{"type":"json_object"}}"#
-    let err_msg = try {
-        let _ = parse_chat_request(no_tools_conflict)?
-        ""
-    } catch {
-        Error.BadRequest { msg } => msg
-        _ => ""
-    }
+    let err_msg = chat_bad_request_msg(no_tools_conflict)
     assert err_msg.contains("requires non-empty 'tools'")
 }
 
@@ -485,7 +479,7 @@ priv fn structured_matcher_accepts(
     req_json: [u8],
     enable_thinking: bool,
     seq: [u32],
-) -> bool fails { Error, grammar.GrammarError } {
+) -> bool fails { Error, grammar.Error } {
     let req = parse_chat_request(req_json)?
     let protocol = ChatProtocol.from_kind(.Qwen4XmlTools)
     let mo = protocol.compile_structured_matcher(req.constraint, req.tools.view_of(), vocab.share(), tok, enable_thinking)?

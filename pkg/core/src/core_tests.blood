@@ -290,7 +290,7 @@ test "from_dir configures Qwen4 MTP rounds before weight load, rejects non-Qwen4
             "head_dim": 32
         }"#)?
         write_shard(dir.join("model.safetensors")?, "a")?
-        let non_q4 = try LoadedModel.from_dir(dir.path(), 64u32, 8u32, 16u32, false, "mtp")
+        let non_q4 = try LoadedModel.from_dir(dir.path(), 64u32, 8u32, 16u32, ModelOptions {}, "mtp")
         if move non_q4 is .Ok(m) {
             LoadedModel.close(move m)
             assert false
@@ -317,7 +317,7 @@ test "from_dir configures Qwen4 MTP rounds before weight load, rejects non-Qwen4
             }
         }"#)?
         let mtp = MtpConfig { ngram_size: .Some(16u32), ngram_window: 8192u32, vocab_blocks: .Some(0u32) }
-        let model = LoadedModel.from_dir(dir.path(), 16u32, 4u32, 4u32, false, "mtp", .Fp16, 0u32, false, mtp)?
+        let model = LoadedModel.from_dir(dir.path(), 16u32, 4u32, 4u32, ModelOptions {}, "mtp", .Fp16, 0u32, mtp)?
         defer LoadedModel.close(move model)
         assert model.mtp_rounds
         assert std.sync.Shared.with_mutex(st, { s =>
@@ -395,11 +395,23 @@ test "from_dir configures Qwen4 MTP rounds before weight load, rejects non-Qwen4
         })
         sbatch.block_tables = [0i32, 1i32, 2i32, 3i32]
         sbatch.external_draft_tokens = [21u32, 22u32, 23u32]
-        let t_spec = model.submit_speculative_round(sbatch, mut proposals.items.slice_mut(0u64, 0u64))?
-        assert t_spec.is_spec_round && t_spec.num_seqs == 2u32 && t_spec.num_samples == 7u32
+        // A partial proposal buffer must fail before the backend starts GPU work.
+        let short: [u32; 4] = [0u32; 4]
         let stoks: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
         let scnts: Vec<u32> = [0u32, 0u32]
         let ssfx: Vec<u32> = [0u32, 0u32]
+        match try model.submit_speculative_round(sbatch, mut short) {
+            .Err(e) => assert e is .InvalidConfig { .. }
+            .Ok(t) => {
+                model.collect_speculative_round(
+                    move t, proposals.view_of(), mut stoks.items.slice_mut(0u64, 7u64),
+                    mut scnts.items.slice_mut(0u64, 2u64), mut ssfx.items.slice_mut(0u64, 2u64),
+                )?
+                assert false
+            }
+        }
+        let t_spec = model.submit_speculative_round(sbatch, mut proposals.items.slice_mut(0u64, 0u64))?
+        assert t_spec.num_seqs == 2u64 && t_spec.num_samples == 7u64
         model.collect_speculative_round(
             move t_spec, proposals.view_of(),
             mut stoks.items.slice_mut(0u64, 7u64),
@@ -439,9 +451,8 @@ test "kv cache dtype rejects non-Qwen4, unsupported head_dim, and unknown names"
     }
     assert (try non_q4.validate_kv_cache_dtype()).is_err()
 
-    let q4_cfg = test_qwen4_config()
     let q4_d256 = ModelMeta {
-        qwen4: .Some(q4_cfg), config: base_cfg, kv_cache_dtype: .Int4,
+        qwen4: .Some(test_qwen4_config()), config: base_cfg, kv_cache_dtype: .Int4,
         eos_token_ids: [1u32], bos_token_id: 1u32,
     }
     q4_d256.validate_kv_cache_dtype()?
@@ -449,7 +460,7 @@ test "kv cache dtype rejects non-Qwen4, unsupported head_dim, and unknown names"
     let bad_dim_cfg = base_cfg
     bad_dim_cfg.head_dim = 128u32
     let q4_d128 = ModelMeta {
-        qwen4: .Some(q4_cfg), config: bad_dim_cfg, kv_cache_dtype: .Int4,
+        qwen4: .Some(test_qwen4_config()), config: bad_dim_cfg, kv_cache_dtype: .Int4,
         eos_token_ids: [1u32], bos_token_id: 1u32,
     }
     assert (try q4_d128.validate_kv_cache_dtype()).is_err()
@@ -462,11 +473,10 @@ test "gpu_kv_blocks auto tiering policy and fast-fail validation" {
         head_dim: 256u32, max_seq_len: 1048576u32, rms_norm_eps: 1e-6f32, rope_theta: 10000000.0f32,
         tie_word_embeddings: 0u8,
     }
-    let q4_cfg = test_qwen4_config()
 
     // 1. Auto (gpu_kv_blocks == 0): non-tiered at <= 256K (16,384 blocks), auto-tiered (4096) above 16,384.
     let q4_int4 = ModelMeta {
-        qwen4: .Some(q4_cfg), config: base_cfg, kv_cache_dtype: .Int4,
+        qwen4: .Some(test_qwen4_config()), config: base_cfg, kv_cache_dtype: .Int4,
         eos_token_ids: [1u32], bos_token_id: 1u32,
     }
     assert q4_int4.resolve_gpu_kv_blocks(16384u32)? == 0u32
@@ -475,7 +485,7 @@ test "gpu_kv_blocks auto tiering policy and fast-fail validation" {
 
     // Non-Qwen4 and FP16 Qwen4 remain non-tiered under auto even at 65,536 blocks.
     let q4_fp16 = ModelMeta {
-        qwen4: .Some(q4_cfg), config: base_cfg, kv_cache_dtype: .Fp16,
+        qwen4: .Some(test_qwen4_config()), config: base_cfg, kv_cache_dtype: .Fp16,
         eos_token_ids: [1u32], bos_token_id: 1u32,
     }
     assert q4_fp16.resolve_gpu_kv_blocks(65536u32)? == 0u32
@@ -503,7 +513,7 @@ test "gpu_kv_blocks auto tiering policy and fast-fail validation" {
 
     // 3. Explicit valid values: N < num_kv_blocks activates tiered, N == num_kv_blocks stays non-tiered.
     let ok_tiered = ModelMeta {
-        qwen4: .Some(q4_cfg), config: base_cfg, kv_cache_dtype: .Int4,
+        qwen4: .Some(test_qwen4_config()), config: base_cfg, kv_cache_dtype: .Int4,
         gpu_kv_blocks: 2048u32, eos_token_ids: [1u32], bos_token_id: 1u32,
     }
     assert ok_tiered.resolve_gpu_kv_blocks(65536u32)? == 2048u32
@@ -521,59 +531,10 @@ test "gpu_kv_blocks auto tiering policy and fast-fail validation" {
     }
 }
 
-test "parse_token_count, parse_mtp_value, and take_flag_value" {
-    assert parse_token_count("0", "--test")? == 0u64
-    assert parse_token_count("4096", "--test")? == 4096u64
-    assert parse_token_count("64K", "--test")? == 65536u64
-    assert parse_token_count("256k", "--test")? == 262144u64
-    assert parse_token_count("1M", "--test")? == 1048576u64
-    assert parse_token_count("  4m  ", "--test")? == 4194304u64
-    assert (try parse_token_count("", "--test")).is_err()
-    assert (try parse_token_count("K", "--test")).is_err()
-    assert (try parse_token_count("M", "--test")).is_err()
-    assert (try parse_token_count("-1M", "--test")).is_err()
-    assert (try parse_token_count("1G", "--test")).is_err()
-    assert (try parse_token_count("12x3", "--test")).is_err()
-    assert (try parse_token_count("１M", "--test")).is_err()
-    assert (try parse_token_count("12３", "--test")).is_err()
-    assert (try parse_token_count("99999999999999999999M", "--test")).is_err()
-    assert (try parse_token_count("18446744073709551615K", "--test")).is_err()
-
-    assert parse_mtp_value("auto")? == (true, 0u32)
-    assert parse_mtp_value("0")? == (false, 0u32)
-    assert parse_mtp_value("off")? == (false, 0u32)
-    assert parse_mtp_value("3")? == (true, 3u32)
-    assert parse_mtp_value("7")? == (true, 7u32)
-    assert (try parse_mtp_value("")).is_err()
-    assert (try parse_mtp_value("8")).is_err()
-    assert (try parse_mtp_value("-1")).is_err()
-    assert (try parse_mtp_value("foo")).is_err()
-
-    // Separated --flag VAL must fail fast when value is missing or followed by another --flag.
-    let i0 = 0u64
-    assert (try take_flag_value(["--model-id"], mut i0, "--model-id")).is_err()
-    let i1 = 0u64
-    assert (try take_flag_value(["--model-id", "--mtp"], mut i1, "--model-id")).is_err()
-    let i2 = 0u64
-    assert (try take_flag_value(["--draft-model", "--mtp"], mut i2, "--draft-model")).is_err()
-    let i2b = 0u64
-    assert (try take_flag_value(["--prompt", "--mtp"], mut i2b, "--prompt")).is_err()
-    // Explicit --flag=VAL still permits arbitrary values, and normal --flag VAL advances by 2.
-    let i3 = 0u64
-    assert take_flag_value(["--model-id=--mtp"], mut i3, "--model-id")? == .Some("--mtp")
-    assert i3 == 1u64
-    let i4 = 0u64
-    assert take_flag_value(["--model-id", "my-model", "--mtp"], mut i4, "--model-id")? == .Some("my-model")
-    assert i4 == 2u64
-    let i5 = 0u64
-    assert take_flag_value(["--max-seq-len="], mut i5, "--max-seq-len")? == .Some("")
-    assert i5 == 1u64
-}
-
 priv fn assert_qwen4_features_rejected(dir: str) needs { std.sys.Fs, ModelRunner } {
     for prefill in [PrefillPrecision.Native, PrefillPrecision.Int8] {
         let mib = if prefill == .Native { 1024u32 } else { 0u32 }
-        match try LoadedModel.from_dir(dir, 64u32, 4u32, 16u32, false, "", .Fp16, mib, false, MtpConfig {}, 0u32, prefill) {
+        match try LoadedModel.from_dir(dir, 64u32, 4u32, 16u32, ModelOptions {}, "", .Fp16, mib, MtpConfig {}, 0u32, prefill) {
             .Ok(m) => { LoadedModel.close(move m); assert false }
             .Err(EngineError.InvalidConfig { msg }) => assert msg.contains("Qwen4 EXL3")
             .Err(_) => assert false
@@ -760,10 +721,10 @@ test "load_config_json gates Qwen4 vision behind enable_vision and validates MRo
             },
             "quantization_config": { "quant_method": "exl3", "codebook": "mul1" }
         }"#)?
-        let text_only = load_config_json(cfg_path, 4096u32, false, false)?
+        let text_only = load_config_json(cfg_path, 4096u32)?
         assert text_only.vision.is_none()
 
-        let multimodal = load_config_json(cfg_path, 4096u32, false, true)?
+        let multimodal = load_config_json(cfg_path, 4096u32, ModelOptions { enable_vision: true })?
         let .Some(v) = multimodal.vision else { assert false; return }
         assert v.depth == 27u32 && v.hidden_size == 1152u32 && v.intermediate_size == 4304u32
         assert v.num_heads == 16u32 && v.num_position_embeddings == 2304u32
@@ -775,7 +736,7 @@ test "load_config_json gates Qwen4 vision behind enable_vision and validates MRo
         let bad_mrope = dir.join("bad_mrope.json")?
         let raw = std.sys.Fs.read_text(cfg_path)?
         std.sys.write_text(bad_mrope, raw.replace("[11, 11, 10]", "[12, 12, 8]"))?
-        assert (try load_config_json(bad_mrope, 4096u32, false, true)).is_err()
+        assert (try load_config_json(bad_mrope, 4096u32, ModelOptions { enable_vision: true })).is_err()
 
         // Text-only checkpoint must reject enable_vision.
         let lm_only = dir.join("lm_only.json")?
@@ -789,32 +750,7 @@ test "load_config_json gates Qwen4 vision behind enable_vision and validates MRo
             "num_key_value_heads": 8,
             "head_dim": 128
         }"#)?
-        assert (try load_config_json(lm_only, 512u32, false, true)).is_err()
-    }
-}
-
-test "sampling penalty flags validate bounds and defaults" {
-    let p = SamplingParams.greedy()
-    assert p.presence_penalty == 0.0f32 && p.frequency_penalty == 0.0f32 && p.repetition_penalty == 1.0f32
-    assert SamplingParams.is_flag("--presence-penalty")
-    assert SamplingParams.is_flag("--frequency-penalty")
-    assert SamplingParams.is_flag("--repetition-penalty")
-
-    p.set_flag("--presence-penalty", "-2.0")?
-    p.set_flag("--frequency-penalty", "1.25")?
-    p.set_flag("--repetition-penalty", "1.15")?
-    assert p.presence_penalty == -2.0f32 && p.frequency_penalty == 1.25f32 && p.repetition_penalty == 1.15f32
-    p.set_flag("--presence-penalty", "2.0")?
-    p.set_flag("--frequency-penalty", "-2.0")?
-    p.set_flag("--repetition-penalty", "2.5")?
-    assert p.repetition_penalty == 2.5f32
-
-    for bad in ["-2.001", "2.001", "nan", "inf", "-inf", "abc"] {
-        assert (try p.set_flag("--presence-penalty", bad)).is_err()
-        assert (try p.set_flag("--frequency-penalty", bad)).is_err()
-    }
-    for bad in ["0", "-0.1", "1e-50", "1e39", "nan", "inf", "-inf", "abc"] {
-        assert (try p.set_flag("--repetition-penalty", bad)).is_err()
+        assert (try load_config_json(lm_only, 512u32, ModelOptions { enable_vision: true })).is_err()
     }
 }
 
@@ -846,11 +782,10 @@ test "ModelMeta.capabilities derives accurate feature profiles across model fami
     let c3vl = qwen3_vl.capabilities()
     assert c3vl.default_model_id == "qwen3-vl" && c3vl.chat_protocol == .Qwen3ChatML && qwen3_vl.can_reuse_prefix()
 
-    let q4_cfg = test_qwen4_config()
     let q4_d256_cfg = base_cfg
     q4_d256_cfg.head_dim = 256u32
     let q4_dense_quant = ModelMeta {
-        qwen4: .Some(q4_cfg), config: q4_d256_cfg,
+        qwen4: .Some(test_qwen4_config()), config: q4_d256_cfg,
         quantization_config: r#"{"quant_method":"awq"}"#,
         eos_token_ids: [248044u32], bos_token_id: 248044u32,
     }
@@ -861,7 +796,7 @@ test "ModelMeta.capabilities derives accurate feature profiles across model fami
 
     // Qwen4 with head_dim != 256 cannot use INT4 / tiered KV.
     let q4_d128 = ModelMeta {
-        qwen4: .Some(q4_cfg), config: base_cfg, eos_token_ids: [248044u32], bos_token_id: 248044u32,
+        qwen4: .Some(test_qwen4_config()), config: base_cfg, eos_token_ids: [248044u32], bos_token_id: 248044u32,
     }
     let c4_d128 = q4_d128.capabilities()
     assert !c4_d128.supports_int4_kv && !c4_d128.supports_tiered_kv
@@ -896,7 +831,7 @@ test "ModelMeta.arch_spec derives orthogonal traits and feeds capabilities and P
     let q4_d256_cfg = base_cfg
     q4_d256_cfg.head_dim = 256u32
     let q4_int4 = ModelMeta {
-        qwen4: .Some(q4_cfg),
+        qwen4: .Some(q4_cfg.clone()),
         kv_cache_dtype: .Int4,
         quantization_config: r#"{"quant_method":"exl3","codebook":"mul1"}"#,
         config: q4_d256_cfg,
@@ -919,7 +854,7 @@ test "ModelMeta.arch_spec derives orthogonal traits and feeds capabilities and P
     assert p_q4.max_gpu_anchors == DEFAULT_MAX_GPU_ANCHORS && p_q4.max_host_anchors == MAX_HOST_ANCHORS
 
     // 3. Hybrid without PLE has tail_context_tokens == 0, FP16 KV keeps kv_codec == .Fp16
-    let q4_no_ple = q4_cfg
+    let q4_no_ple = q4_cfg.clone()
     q4_no_ple.ple_layer_idx = -1i32
     let q4_fp16 = ModelMeta {
         qwen4: .Some(q4_no_ple),
@@ -962,9 +897,8 @@ test "resolve_kv_pool_plan covers unified pool modes, tiering, host L2, and fast
         head_dim: 256u32, max_seq_len: 1u32, rms_norm_eps: 1e-6f32, rope_theta: 10000000.0f32,
         tie_word_embeddings: 0u8,
     }
-    let q4_cfg = test_qwen4_config()
     let q4_int4 = ModelMeta {
-        qwen4: .Some(q4_cfg),
+        qwen4: .Some(test_qwen4_config()),
         kv_cache_dtype: .Int4,
         max_position_embeddings: 1048576u32,
         config: base_cfg,
@@ -1228,7 +1162,7 @@ test "resolve_kv_pool_plan covers unified pool modes, tiering, host L2, and fast
         active_kv_tokens: 65536u64,
     })).is_err()
     let q4_fp16 = ModelMeta {
-        qwen4: .Some(q4_cfg),
+        qwen4: .Some(test_qwen4_config()),
         kv_cache_dtype: .Fp16,
         max_position_embeddings: 1048576u32,
         config: base_cfg,
@@ -1257,7 +1191,7 @@ test "resolve_kv_pool_plan covers unified pool modes, tiering, host L2, and fast
 
     // 11. Edge max_position_embeddings: missing (0 -> 256K fallback), tiny (< 4096), and huge (clamped).
     let q4_no_pos = ModelMeta {
-        qwen4: .Some(q4_cfg),
+        qwen4: .Some(test_qwen4_config()),
         kv_cache_dtype: .Int4,
         max_position_embeddings: 0u32,
         config: base_cfg,
@@ -1284,7 +1218,7 @@ test "resolve_kv_pool_plan covers unified pool modes, tiering, host L2, and fast
     assert_plan_compatible(q3_tiny_pos, p_tiny)?
 
     let q4_huge_pos = ModelMeta {
-        qwen4: .Some(q4_cfg),
+        qwen4: .Some(test_qwen4_config()),
         kv_cache_dtype: .Int4,
         max_position_embeddings: 0xFFFFFFFFu32,
         config: base_cfg,
@@ -1323,7 +1257,7 @@ test "resolve_kv_pool_plan covers unified pool modes, tiering, host L2, and fast
     // 13. Malformed quantization_config on Qwen4 must fast-fail in resolve_kv_pool_plan.
     for bad_qcfg in ["{}", r#"{"quant_method":123}"#] {
         let bad_meta = ModelMeta {
-            qwen4: .Some(q4_cfg),
+            qwen4: .Some(test_qwen4_config()),
             kv_cache_dtype: .Int4,
             max_position_embeddings: 1048576u32,
             quantization_config: bad_qcfg.clone(),
@@ -1338,27 +1272,7 @@ test "resolve_kv_pool_plan covers unified pool modes, tiering, host L2, and fast
     }
 }
 
-test "parse_concurrent_value, parse_optional_token_count, and inspect_model_meta" {
-    assert parse_concurrent_value("auto")? == .None
-    assert parse_concurrent_value("  auto  ")? == .None
-    assert parse_concurrent_value("1")? == .Some(1u32)
-    assert parse_concurrent_value("4")? == .Some(4u32)
-    assert (try parse_concurrent_value("0")).is_err()
-    assert (try parse_concurrent_value("-1")).is_err()
-    assert (try parse_concurrent_value("abc")).is_err()
-    assert (try parse_concurrent_value("")).is_err()
-    assert (try parse_concurrent_value("4294967296")).is_err()
-
-    assert parse_optional_token_count("auto", "--gpu-kv-tokens", true)? == 0u64
-    assert parse_optional_token_count("0", "--gpu-kv-tokens", true)? == 0u64
-    assert parse_optional_token_count("128K", "--gpu-kv-tokens", true)? == 131072u64
-    assert parse_optional_token_count("auto", "--active-kv-tokens", true)? == 0u64
-    assert parse_optional_token_count("0", "--active-kv-tokens", true)? == 0u64
-    assert parse_optional_token_count("4M", "--active-kv-tokens", true)? == 4194304u64
-    assert parse_optional_token_count("4M", "--kv-cache-tokens", false)? == 4194304u64
-    assert (try parse_optional_token_count("auto", "--kv-cache-tokens", false)).is_err()
-    assert (try parse_optional_token_count("0", "--kv-cache-tokens", false)).is_err()
-
+test "inspect_model_meta reads and clamps model context bounds" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -1702,7 +1616,7 @@ priv layer DFlash2CoreRunner(st: std.sync.Shared<std.sync.Mutex<DFlash2CoreState
     fn configure_dflash2(_handle: u64, config: DFlash2Config, mtp_config: MtpConfig) fails { EngineError } {
         std.sync.Shared.with_mutex(st, { mut s =>
             s.events.push("configure_dflash2")
-            s.configured_df = .Some(config)
+            s.configured_df = .Some(config.clone())
             s.configured_wide_suffix = mtp_config.wide_suffix
         })
     }
@@ -1774,8 +1688,8 @@ test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips 
 
         // 1. DFlash2 auto-detection: init -> configure_dflash2 -> load_dflash2_weight -> load_weight (skipping mtp.*, keeping PLE+vision) -> finalize.
         let m_df = LoadedModel.from_dir(
-            target_dir.path(), 64u32, 8u32, 16u32, false, draft_dir.path(),
-            .Fp16, 0u32, false, MtpConfig { wide_suffix: true },
+            target_dir.path(), 64u32, 8u32, 16u32, ModelOptions {}, draft_dir.path(),
+            .Fp16, 0u32, MtpConfig { wide_suffix: true },
         )?
         defer LoadedModel.close(move m_df)
         assert m_df.is_dflash2() && !m_df.mtp_rounds && m_df.speculative_rounds()
@@ -1829,7 +1743,7 @@ test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips 
             s.events.clear()
             s.target_weights.clear()
         })
-        let m_mtp = LoadedModel.from_dir(target_dir.path(), 64u32, 8u32, 16u32, false, "mtp")?
+        let m_mtp = LoadedModel.from_dir(target_dir.path(), 64u32, 8u32, 16u32, ModelOptions {}, "mtp")?
         defer LoadedModel.close(move m_mtp)
         assert !m_mtp.is_dflash2() && m_mtp.mtp_rounds && m_mtp.speculative_rounds()
         std.sync.Shared.with_mutex(st, { s =>
@@ -1870,7 +1784,7 @@ test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips 
             s.target_weights.clear()
             s.draft_weights.clear()
         })
-        let m_eagle = LoadedModel.from_dir(vl_dir.path(), 64u32, 8u32, 16u32, false, eagle_dir.path())?
+        let m_eagle = LoadedModel.from_dir(vl_dir.path(), 64u32, 8u32, 16u32, ModelOptions {}, eagle_dir.path())?
         defer LoadedModel.close(move m_eagle)
         assert !m_eagle.is_dflash2() && !m_eagle.mtp_rounds && !m_eagle.speculative_rounds()
         std.sync.Shared.with_mutex(st, { s =>

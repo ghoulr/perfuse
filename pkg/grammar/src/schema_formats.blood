@@ -53,7 +53,7 @@ priv fn valid_date_time(value: str) -> bool {
     valid_time(value[11..value.len()], .Some(date))
 }
 
-priv fn valid_email(value: str, international: bool) -> bool fails { GrammarError } {
+priv fn valid_email(value: str, international: bool) -> bool fails { Error } {
     if !international && !std.text.is_ascii(value) { return false }
     let i = value.len()
     while i > 0 && value.byte(i - 1) != '@' { i -= 1 }
@@ -113,7 +113,7 @@ priv fn schema_format_known(name: str) -> bool {
     }
 }
 
-priv fn schema_format(name: str, value: str) -> bool fails { GrammarError } {
+priv fn schema_format(name: str, value: str) -> bool fails { Error } {
     match name {
         "date" => (try std.time.parse_date(value)).is_ok()
         "time" => valid_time(value, .None)

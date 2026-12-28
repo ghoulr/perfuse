@@ -211,7 +211,7 @@ priv shareable service ApiMockAsrCtrl {
     fn release_slow();
 }
 
-priv fn wait_asr_flag(flag: std.sync.Atomic<bool>) -> bool needs { std.sys.Clock } {
+priv fn wait_flag(flag: std.sync.Atomic<bool>) -> bool needs { std.sys.Clock } {
     for _ in 0u64..2000u64 {
         if flag.load(std.sync.Ordering.Acquire) { return true }
         std.sys.Clock.sleep(std.time.millis(1i64))
@@ -235,8 +235,8 @@ priv layer ApiMockAsrCtrlMem: ApiMockAsrCtrl needs { std.sys.Clock } {
     fn calls() -> u64 { r_calls.load(std.sync.Ordering.Acquire) }
     fn bump_calls() -> u64 { r_calls.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64 }
     fn mark_slow_entered() { entered.store(true, std.sync.Ordering.Release) }
-    fn wait_slow_entered() -> bool { wait_asr_flag(entered) }
-    fn wait_slow_release() -> bool { wait_asr_flag(released) }
+    fn wait_slow_entered() -> bool { wait_flag(entered) }
+    fn wait_slow_release() -> bool { wait_flag(released) }
     fn release_slow() { released.store(true, std.sync.Ordering.Release) }
 }
 
@@ -324,8 +324,8 @@ priv struct LoopbackServerFixture {
     port: u16
     handle: http.ServerHandle
     srv_ch: std.sync.Channel<http.BoundServer>
-    cmd_ch: std.sync.Channel<engine.EngineRequest>
-    cmd_tx: std.sync.Sink<engine.EngineRequest>
+    cmd_ch: std.sync.Channel<engine.Request>
+    cmd_tx: std.sync.Sink<engine.Request>
     health: std.sync.Shared<std.sync.Mutex<EngineHealthState>>
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>
     vocab_cache: std.sync.Shared<std.sync.Mutex<VocabCache>>
@@ -351,7 +351,7 @@ priv fn loopback_fixture_new(
         .Err(.Full { item }) => http.BoundServer.close(move item)
         .Err(.Closed { item }) => http.BoundServer.close(move item)
     }
-    let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(cmd_cap)
+    let cmd_ch = std.sync.Channel.new<engine.Request>(cmd_cap)
     let cmd_tx = cmd_ch.sink()
     LoopbackServerFixture {
         tok_shared: std.sync.Shared.new(tok.clone()),
@@ -436,7 +436,7 @@ priv fn loopback_fixture_close(move fix: LoopbackServerFixture) needs { std.sys.
         tok_shared, port: _, handle, srv_ch, cmd_ch, cmd_tx, health, flights, vocab_cache,
     } = move fix
     std.sync.Sink.release(move cmd_tx)
-    std.sync.Channel.close_drain(move cmd_ch, { move r => engine.EngineRequest.drop_unused(move r) })
+    std.sync.Channel.close_drain(move cmd_ch, { move r => engine.Request.drop_unused(move r) })
     std.sync.Channel.close_drain(move srv_ch, { move s => http.BoundServer.close(move s) })
     handle.release()
     std.sync.Shared.release(move tok_shared)
@@ -525,14 +525,10 @@ priv fn verify_nonblocking_reactor(
 }
 
 /// Waits until the single ASR worker slot is reclaimed by the reactor without invoking `TestTranscriber`.
-priv fn wait_asr_worker_idle(port: u16) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn wait_asr_worker_idle(port: u16) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, http.BadReply, http.BodyTooLarge } {
     let probe = build_multipart_wav("----idle", asr.DEFAULT_MODEL_ID, b"RIFF")
     for _ in 0u64..200u64 {
-        let status = try {
-            post_asr_multipart(port, "----idle", probe.view_of())?.status
-        } catch {
-            _ => 0u16
-        }
+        let status = post_asr_multipart(port, "----idle", probe.view_of())?.status
         if status == 400u16 {
             return true
         }
@@ -541,27 +537,28 @@ priv fn wait_asr_worker_idle(port: u16) -> bool needs { std.sys.Net, std.sys.Clo
     false
 }
 
-priv fn verify_asr_disconnect(port: u16, boundary: str, body: [u8], mode: u64) needs { std.sys.Net, std.sys.Clock, ApiMockAsrCtrl } fails { std.sys.IoError, std.Malformed } {
+priv fn verify_asr_disconnect(port: u16, boundary: str, body: [u8], mode: u64) needs { std.sys.Net, std.sys.Clock, ApiMockAsrCtrl } fails { std.sys.IoError, std.Malformed, http.BadReply, http.BodyTooLarge } {
     ApiMockAsrCtrl.set_mode(mode)
     let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
-    let fd = std.sys.Net.connect(addr, Option<std.os.Timespec>.None)?
-    errdefer std.sys.Net.close_quiet(move fd)
-    let req = std.bytes.Bytes.new()
-    // Pause before uploading body so a later-numbered request completes and closes first,
-    // verifying disconnect cancellation tracks the uniquely admitted ASR request (not monotonic IDs).
-    req.push_str("POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=${boundary}\r\nExpect: 100-continue\r\nContent-Length: ${body.len()}\r\n\r\n")
-    std.sys.Net.send(fd, req.view_of())?
-    let reply = std.bytes.Bytes.new()
-    while reply.len() < 25u64 {
-        assert std.sys.Net.recv_upto(fd, mut reply, 1024u64)? > 0u64
+    {
+        let fd = std.sys.Net.connect(addr, Option<std.os.Timespec>.None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let req = std.bytes.Bytes.new()
+        // Pause before uploading body so a later-numbered request completes and closes first,
+        // verifying disconnect cancellation tracks the uniquely admitted ASR request (not monotonic IDs).
+        req.push_str("POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=${boundary}\r\nExpect: 100-continue\r\nContent-Length: ${body.len()}\r\n\r\n")
+        std.sys.Net.send(fd, req.view_of())?
+        let reply = std.bytes.Bytes.new()
+        while reply.len() < 25u64 {
+            assert std.sys.Net.recv_upto(fd, mut reply, 1024u64)? > 0u64
+        }
+        assert std.text.from_utf8_slice(reply.view_of())?.starts_with("HTTP/1.1 100 Continue\r\n\r\n")
+        assert wait_asr_worker_idle(port)?
+        std.sys.Net.send(fd, body)?
+        assert ApiMockAsrCtrl.wait_slow_entered()
     }
-    assert std.text.from_utf8_slice(reply.view_of())?.starts_with("HTTP/1.1 100 Continue\r\n\r\n")
-    assert wait_asr_worker_idle(port)
-    std.sys.Net.send(fd, body)?
-    assert ApiMockAsrCtrl.wait_slow_entered()
-    std.sys.Net.close_quiet(move fd)
     assert ApiMockAsrCtrl.wait_slow_release()
-    assert wait_asr_worker_idle(port)
+    assert wait_asr_worker_idle(port)?
 }
 
 test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps health and LLM SSE responsive" {
@@ -584,7 +581,7 @@ test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps
                         .Err(_) => break
                     }
                     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(hits, { a => let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel) })
-                    engine.EngineRequest.drop_unused(move req)
+                    engine.Request.drop_unused(move req)
                     w.wake()
                 }
             }
@@ -851,14 +848,14 @@ test "cmd_tx Full rolls back flight before dropping ev_ch so non-streaming retur
         // submit_generation registers FlightState and then hits cmd_tx.try_send -> .Err(.Full).
         let dummy_ev = std.sync.Channel.new<engine.TokenEvent>(1u64)
         defer std.sync.Channel.release(move dummy_ev)
-        let dummy_req = engine.EngineRequest.new(
+        let dummy_req = engine.Request.new(
             [1u32], 1u32, core.SamplingParams.greedy(),
             std.sync.Shared.new_atomic<bool>(false), dummy_ev.sink(),
         )
         match fix.cmd_ch.try_send(move dummy_req) {
             .Ok(()) => ()
-            .Err(.Full { item }) => { engine.EngineRequest.drop_unused(move item); assert false }
-            .Err(.Closed { item }) => { engine.EngineRequest.drop_unused(move item); assert false }
+            .Err(.Full { item }) => { engine.Request.drop_unused(move item); assert false }
+            .Err(.Closed { item }) => { engine.Request.drop_unused(move item); assert false }
         }
 
         let ok = scope {
@@ -873,7 +870,7 @@ test "cmd_tx Full rolls back flight before dropping ev_ch so non-streaming retur
                 }
                 true
             } catch {
-                _ => false
+                _ => { std.sys.Stdio.eprintln("HTTP test failed during queue overflow"); false }
             }
 
             loopback_shutdown(fix)
@@ -937,11 +934,11 @@ test "ChatProtocol dispatches Qwen3ChatML and Qwen4XmlTools for encoding, stream
     assert tok_q4.decode(enc_q4.token_ids.view_of()[0u64..enc_q4.prefix_hints[1]], false).ends_with("<|im_start|>system\nBe crisp.<|im_end|>\n")
 
     // 2. prepare_stream_parser dispatch + AssistantStreamParser streaming + set_req_seq.
-    assert p_q3.prepare_stream_parser(tok_q4, true, false, [])?.is_none()
-    assert p_q4.prepare_stream_parser(tok_q4, false, false, [])?.is_none()
-    assert (try p_q4.prepare_stream_parser(tok_plain, true, false, [])).is_err()
+    assert p_q3.prepare_stream_parser(tok_q4, StreamOptions { enable_thinking: true, parse_tools: false })?.is_none()
+    assert p_q4.prepare_stream_parser(tok_q4, StreamOptions { enable_thinking: false, parse_tools: false })?.is_none()
+    assert (try p_q4.prepare_stream_parser(tok_plain, StreamOptions { enable_thinking: true, parse_tools: false })).is_err()
 
-    let sp_opt = p_q4.prepare_stream_parser(tok_q4, true, true, [])?
+    let sp_opt = p_q4.prepare_stream_parser(tok_q4, StreamOptions { enable_thinking: true, parse_tools: true })?
     let .Some(sp) = move sp_opt else { assert false; return }
     sp.set_req_seq(9u64)
     let .Some(ctrl) = tok_q4.qwen4_control_ids() else { assert false; return }
@@ -1028,7 +1025,7 @@ test "remap_prefix_hints_for_images aligns offsets across single and multiple ex
         core.Image { bytes: [2u8], rows: 3u32, cols: 3u32 },
     ]
     let exp_ids = orig.clone()
-    let exp_imgs = imgs.clone()
+    let exp_imgs = move imgs
     core.expand_images(mut exp_ids, mut exp_imgs, 99u32, 64u32)?
     assert exp_ids.len() == 22u64
     assert exp_imgs[0].start == 3u32 && exp_imgs[1].start == 11u32
@@ -1064,7 +1061,7 @@ priv fn record_captured_prompt(
     })
 }
 
-test "HTTP worker path forwards encoded prefix_hints into EngineRequest" {
+test "HTTP worker path forwards encoded prefix_hints into engine.Request" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
         let tok = make_qwen4_api_test_tokenizer()?
         let fix = loopback_fixture_new(tok, 4u64)?
@@ -1090,7 +1087,7 @@ test "HTTP worker path forwards encoded prefix_hints into EngineRequest" {
                         completion_tokens: 0u64,
                     })
                     w.wake()
-                    engine.EngineRequest.drop_unused(move req)
+                    engine.Request.drop_unused(move req)
                 }
             }
 
@@ -1107,7 +1104,7 @@ test "HTTP worker path forwards encoded prefix_hints into EngineRequest" {
                 let text = std.text.from_utf8_slice(resp.view_of())?
                 text.contains("text/event-stream") && text.contains("data: [DONE]")
             } catch {
-                _ => false
+                _ => { std.sys.Stdio.eprintln("HTTP test failed during prefix hints"); false }
             }
 
             loopback_shutdown(fix)
@@ -1138,12 +1135,7 @@ priv fn wait_atomic_u64_ge(flag: std.sync.Shared<std.sync.Atomic<u64>>, target: 
 }
 
 priv fn wait_flights_idle(flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>) -> bool needs { std.sys.Clock } {
-    for _ in 0u64..2000u64 {
-        let active = std.sync.Shared.with_mutex(flights, { st => st.items.len() + st.pending_preproc.len() })
-        if active == 0u64 { return true }
-        std.sys.Clock.sleep(std.time.millis(1i64))
-    }
-    false
+    wait_flights_counts(flights, 0, 0)
 }
 
 priv fn wait_flights_counts(
@@ -1215,13 +1207,8 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
                         let _ = wait_atomic_u64_ge(rel, 1u64)
                         let _ = req.tx.try_send(engine.TokenEvent.Done { reason: core.FinishReason.Stop, completion_tokens: 0u64 })
                     } else if m == 2u64 {
-                        for _ in 0u64..2000u64 {
-                            let cancelled = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(req.cancel, { a => a.load(std.sync.Ordering.Acquire) })
-                            if cancelled {
-                                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(saw_c, { a => let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel) })
-                                break
-                            }
-                            std.sys.Clock.sleep(std.time.millis(1i64))
+                        if std.sync.Shared.with<std.sync.Atomic<bool>, bool>(req.cancel, { a => wait_flag(a) }) {
+                            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(saw_c, { a => let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel) })
                         }
                     } else if m == 3u64 {
                         let _ = req.tx.try_send(engine.TokenEvent.Failed { msg: "sse stream fault" })
@@ -1229,7 +1216,7 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
                         let _ = req.tx.try_send(engine.TokenEvent.Done { reason: core.FinishReason.Stop, completion_tokens: 0u64 })
                     }
                     w.wake()
-                    engine.EngineRequest.drop_unused(move req)
+                    engine.Request.drop_unused(move req)
                 }
             }
 
@@ -1265,7 +1252,7 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
                 try {
                     test_post(fix.port, "/v1/chat/completions", "application/json", b)?.status == 200u16
                 } catch {
-                    _ => false
+                    _ => { std.sys.Stdio.eprintln("HTTP test failed during constrained request"); false }
                 }
             }
             let preproc_window_ok = if vc_held && wait_flights_counts(fix.flights, 1u64, 0u64) {
@@ -1277,7 +1264,7 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
                     assert_429_queue_full(fix.port, wrong_model)?
                     std.sync.Shared.with<std.sync.Atomic<u64>, u64>(engine_seen, { a => a.load(std.sync.Ordering.Acquire) }) == 0u64
                 } catch {
-                    _ => false
+                    _ => { std.sys.Stdio.eprintln("HTTP test failed during preprocessing overflow"); false }
                 }
             } else {
                 false
@@ -1315,7 +1302,7 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
                         }
                         true
                     } catch {
-                        _ => false
+                        _ => { std.sys.Stdio.eprintln("HTTP test failed during disconnected preprocessing"); false }
                     }
                 } else {
                     false
@@ -1336,7 +1323,7 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
                 try {
                     test_post(fix.port, "/v1/chat/completions", "application/json", b)?.status == 200u16
                 } catch {
-                    _ => false
+                    _ => { std.sys.Stdio.eprintln("HTTP test failed during first generation"); false }
                 }
             }
             let first_entered = preproc_disc_ok && wait_atomic_u64_ge(engine_seen, seen_before_items + 1u64)
@@ -1348,7 +1335,7 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
                     let seen_now = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(engine_seen, { a => a.load(std.sync.Ordering.Acquire) })
                     seen_now == seen_before_items + 1u64
                 } catch {
-                    _ => false
+                    _ => { std.sys.Stdio.eprintln("HTTP test failed during generation overflow"); false }
                 }
             } else {
                 false
@@ -1391,7 +1378,7 @@ test "max_queue reserves slot before preprocessing, rejects overflow with 429, a
                     assert test_post(fix.port, "/v1/completions", "application/json", cmpl_body)?.status == 200u16
                     true
                 } catch {
-                    _ => false
+                    _ => { std.sys.Stdio.eprintln("HTTP test failed during queue recovery"); false }
                 }
             } else {
                 false
@@ -1772,7 +1759,7 @@ test "HTTP loopback delivers >262144-byte UTF-8/escaped SSE with long stop, cros
                     }
                     // Drop req (closing ev_tx) and wake ONCE: remaining SSE bytes must drain
                     // across PullStep.More turns with zero subsequent token wakes.
-                    engine.EngineRequest.drop_unused(move req)
+                    engine.Request.drop_unused(move req)
                     w.wake()
                 }
             }

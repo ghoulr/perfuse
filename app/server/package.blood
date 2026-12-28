@@ -4,6 +4,7 @@ Package {
     entry: "server.main"
     deps: [
         Dep { name: "core" }
+        Dep { name: "cli" }
         Dep { name: "asr" }
         Dep { name: "engine" }
         Dep { name: "tokenizer" }

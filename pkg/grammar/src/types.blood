@@ -1,7 +1,7 @@
 namespace grammar
 
 @derive(Show)
-pub enum GrammarError {
+pub enum Error {
     InvalidSchema { msg: str }
     UnsupportedSchema { msg: str }
     InvalidGrammar { msg: str }
@@ -19,11 +19,6 @@ pub struct ByteSet {
 
 pub fn ByteSet.empty() -> ByteSet {
     ByteSet { w0: 0u64, w1: 0u64, w2: 0u64, w3: 0u64 }
-}
-
-pub fn ByteSet.all() -> ByteSet {
-    let f = 0xFFFFFFFFFFFFFFFFu64
-    ByteSet { w0: f, w1: f, w2: f, w3: f }
 }
 
 pub fn ByteSet.single(b: u8) -> ByteSet {
@@ -89,7 +84,7 @@ pub fn ByteSet.is_empty(s: ByteSet) -> bool {
     (s.w0 | s.w1 | s.w2 | s.w3) == 0u64
 }
 
-pub fn ByteSet.word(s: ByteSet, idx: u64) -> u64 {
+pub fn ByteSet.word(s: ByteSet, idx: u64) -> u64 requires idx < 4u64 {
     if idx == 0u64 { s.w0 }
     else if idx == 1u64 { s.w1 }
     else if idx == 2u64 { s.w2 }
@@ -139,45 +134,41 @@ pub struct CompiledGrammar {
     pub schema: Option<SchemaRegistry> = .None
 }
 
-pub struct GrammarBuilder {
+priv struct PendingNode {
+    edges: Vec<Edge>
+    is_accept: bool
+    fast_kind: FastRuleKind
+}
+
+pub struct Builder {
     priv rules: Vec<RuleDef>
-    priv node_edges: Vec<Vec<Edge>>
-    priv node_accept: Vec<bool>
-    priv node_fast: Vec<FastRuleKind>
+    priv nodes: Vec<PendingNode>
     priv byte_classes: Vec<ByteSet>
 }
 
-pub fn GrammarBuilder.new() -> GrammarBuilder {
-    GrammarBuilder {
+pub fn Builder.new() -> Builder {
+    Builder {
         rules: [],
-        node_edges: [],
-        node_accept: [],
-        node_fast: [],
+        nodes: [],
         byte_classes: [],
     }
 }
 
-pub fn GrammarBuilder.node_count(b: GrammarBuilder) -> u64 {
-    b.node_edges.len()
+pub fn Builder.node_count(b: Builder) -> u64 {
+    b.nodes.len()
 }
 
-pub fn GrammarBuilder.add_node(mut b: GrammarBuilder, is_accept: bool = false, fast_kind: FastRuleKind = .None) -> u32 {
-    let id = b.node_edges.len().to_u32()
-    b.node_edges.push([])
-    b.node_accept.push(is_accept)
-    b.node_fast.push(fast_kind)
+pub fn Builder.add_node(mut b: Builder, is_accept: bool = false, fast_kind: FastRuleKind = .None) -> u32 {
+    let id = b.nodes.len().to_u32()
+    b.nodes.push(PendingNode { edges: [], is_accept, fast_kind })
     id
 }
 
-pub fn GrammarBuilder.set_accept(mut b: GrammarBuilder, node: u32, is_accept: bool) {
-    b.node_accept[node.to_u64()] = is_accept
+pub fn Builder.set_fast_kind(mut b: Builder, node: u32, kind: FastRuleKind) {
+    b.nodes[node.to_u64()].fast_kind = kind
 }
 
-pub fn GrammarBuilder.set_fast_kind(mut b: GrammarBuilder, node: u32, kind: FastRuleKind) {
-    b.node_fast[node.to_u64()] = kind
-}
-
-pub fn GrammarBuilder.new_rule(mut b: GrammarBuilder) -> (u32, u32, u32) {
+pub fn Builder.new_rule(mut b: Builder) -> (u32, u32, u32) {
     let start = b.add_node(false)
     let accept = b.add_node(true)
     let rule_id = b.rules.len().to_u32()
@@ -185,11 +176,7 @@ pub fn GrammarBuilder.new_rule(mut b: GrammarBuilder) -> (u32, u32, u32) {
     (rule_id, start, accept)
 }
 
-pub fn GrammarBuilder.rule_def(b: GrammarBuilder, rule_id: u32) -> RuleDef {
-    b.rules[rule_id.to_u64()]
-}
-
-pub fn GrammarBuilder.intern_class(mut b: GrammarBuilder, bs: ByteSet) -> u32 {
+pub fn Builder.intern_class(mut b: Builder, bs: ByteSet) -> u32 {
     for i in 0u64..b.byte_classes.len() {
         if b.byte_classes[i] == bs {
             return i.to_u32()
@@ -200,29 +187,39 @@ pub fn GrammarBuilder.intern_class(mut b: GrammarBuilder, bs: ByteSet) -> u32 {
     idx
 }
 
-pub fn GrammarBuilder.add_eps(mut b: GrammarBuilder, from: u32, next: u32) {
-    b.node_edges[from.to_u64()].push(Edge.Eps { next })
+pub fn Builder.add_eps(mut b: Builder, from: u32, next: u32)
+    requires from.to_u64() < b.nodes.len() && next.to_u64() < b.nodes.len()
+{
+    b.nodes[from.to_u64()].edges.push(.Eps { next })
 }
 
-pub fn GrammarBuilder.add_byte(mut b: GrammarBuilder, from: u32, byte_val: u8, next: u32) {
-    b.node_edges[from.to_u64()].push(Edge.Byte { byte_val, next })
+pub fn Builder.add_byte(mut b: Builder, from: u32, byte_val: u8, next: u32)
+    requires from.to_u64() < b.nodes.len() && next.to_u64() < b.nodes.len()
+{
+    b.nodes[from.to_u64()].edges.push(.Byte { byte_val, next })
 }
 
-pub fn GrammarBuilder.add_byte_class(mut b: GrammarBuilder, from: u32, bs: ByteSet, next: u32) {
+pub fn Builder.add_byte_class(mut b: Builder, from: u32, bs: ByteSet, next: u32)
+    requires from.to_u64() < b.nodes.len() && next.to_u64() < b.nodes.len()
+{
     let class_idx = b.intern_class(bs)
-    b.node_edges[from.to_u64()].push(Edge.ByteClass { class_idx, next })
+    b.nodes[from.to_u64()].edges.push(.ByteClass { class_idx, next })
 }
 
-pub fn GrammarBuilder.add_call(mut b: GrammarBuilder, from: u32, rule_id: u32, ret_node: u32) {
-    b.node_edges[from.to_u64()].push(Edge.Call { rule_id, ret_node })
+pub fn Builder.add_call(mut b: Builder, from: u32, rule_id: u32, ret_node: u32)
+    requires from.to_u64() < b.nodes.len() && ret_node.to_u64() < b.nodes.len() && rule_id.to_u64() < b.rules.len()
+{
+    b.nodes[from.to_u64()].edges.push(.Call { rule_id, ret_node })
 }
 
-pub fn GrammarBuilder.add_token(mut b: GrammarBuilder, from: u32, token_id: u32, next: u32) {
-    b.node_edges[from.to_u64()].push(Edge.Token { token_id, next })
+pub fn Builder.add_token(mut b: Builder, from: u32, token_id: u32, next: u32)
+    requires from.to_u64() < b.nodes.len() && next.to_u64() < b.nodes.len()
+{
+    b.nodes[from.to_u64()].edges.push(.Token { token_id, next })
 }
 
 /// Appends a literal byte sequence starting at `from`, returning the final node.
-pub fn GrammarBuilder.add_literal_bytes(mut b: GrammarBuilder, from: u32, bytes: [u8]) -> u32 {
+pub fn Builder.add_literal_bytes(mut b: Builder, from: u32, bytes: [u8]) -> u32 {
     let cur = from
     for byte_val in bytes {
         let nxt = b.add_node(false)
@@ -232,36 +229,29 @@ pub fn GrammarBuilder.add_literal_bytes(mut b: GrammarBuilder, from: u32, bytes:
     cur
 }
 
-pub fn GrammarBuilder.add_literal_str(mut b: GrammarBuilder, from: u32, s: str) -> u32 {
+pub fn Builder.add_literal_str(mut b: Builder, from: u32, s: str) -> u32 {
     let bs: [u8] = s
     b.add_literal_bytes(from, bs)
 }
 
-pub fn GrammarBuilder.finalize(
-    move b: GrammarBuilder,
+pub fn Builder.finalize(
+    move b: Builder,
     root_rule: u32,
     allow_thinking: bool = false,
     think_close_id: u32 = 0u32,
-) -> CompiledGrammar {
-    let n = b.node_edges.len()
+) -> CompiledGrammar requires root_rule.to_u64() < b.rules.len() {
     let total_edges = 0u64
-    for i in 0u64..n {
-        total_edges += b.node_edges[i].len()
-    }
-    let nodes: Vec<NodeDef> = Vec.with_capacity(n)
+    for node in b.nodes { total_edges += node.edges.len() }
+    let nodes: Vec<NodeDef> = Vec.with_capacity(b.nodes.len())
     let edges: Vec<Edge> = Vec.with_capacity(total_edges)
-    for i in 0u64..n {
-        let off = edges.len().to_u32()
-        let len = b.node_edges[i].len().to_u32()
-        for e in b.node_edges[i] {
-            edges.push(e)
-        }
+    for node in b.nodes {
         nodes.push(NodeDef {
-            edge_off: off,
-            edge_len: len,
-            is_accept: b.node_accept[i],
-            fast_kind: b.node_fast[i],
+            edge_off: edges.len().to_u32(),
+            edge_len: node.edges.len().to_u32(),
+            is_accept: node.is_accept,
+            fast_kind: node.fast_kind,
         })
+        edges.append_copy(node.edges)
     }
     CompiledGrammar {
         rules: b.rules,

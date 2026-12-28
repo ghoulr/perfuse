@@ -329,25 +329,13 @@ priv fn is_control_piece(piece: str) -> bool {
     piece.len() >= 4u64 && piece.starts_with("<|") && piece.ends_with("|>")
 }
 
-priv fn hex_nibble(b: u8) -> Option<u8> {
-    if b >= 48u8 && b <= 57u8 {
-        .Some(b - 48u8)
-    } else if b >= 65u8 && b <= 70u8 {
-        .Some(b - 55u8)
-    } else if b >= 97u8 && b <= 102u8 {
-        .Some(b - 87u8)
-    } else {
-        .None
-    }
-}
-
 priv fn parse_byte_piece(piece: str) -> Option<u8> {
     let b: [u8] = piece
     if b.len() != 6u64 || b[0] != 60u8 || b[1] != 48u8 || b[2] != 120u8 || b[5] != 62u8 {
         return .None
     }
-    let .Some(hi) = hex_nibble(b[3]) else { return .None }
-    let .Some(lo) = hex_nibble(b[4]) else { return .None }
+    let .Some(hi) = std.enc.hex_nibble(b[3]) else { return .None }
+    let .Some(lo) = std.enc.hex_nibble(b[4]) else { return .None }
     .Some((hi << 4u8) | lo)
 }
 
@@ -490,9 +478,7 @@ pub fn wav_pcm16(wav: [u8]) -> [u8] from { wav } fails { Error } {
     let riff_end = 8u64 + riff_size
 
     let has_fmt = false
-    let has_data = false
-    let data_start = 0u64
-    let data_end = 0u64
+    let data: Option<(u64, u64)> = .None
     let pos = 12u64
 
     while pos < riff_end {
@@ -516,12 +502,10 @@ pub fn wav_pcm16(wav: [u8]) -> [u8] from { wav } fails { Error } {
             if !has_fmt {
                 fail Error.BadRequest { msg: "WAV data chunk appears before fmt chunk" }
             }
-            if has_data {
+            if data.is_some() {
                 fail Error.BadRequest { msg: "duplicate WAV data chunk" }
             }
-            data_start = payload_start
-            data_end = payload_end
-            has_data = true
+            data = .Some((payload_start, payload_end))
         }
 
         if (chunk_size & 1u64) != 0u64 {
@@ -537,7 +521,7 @@ pub fn wav_pcm16(wav: [u8]) -> [u8] from { wav } fails { Error } {
     if !has_fmt {
         fail Error.BadRequest { msg: "WAV file is missing required fmt chunk" }
     }
-    if !has_data {
+    let .Some((data_start, data_end)) = data else {
         fail Error.BadRequest { msg: "WAV file is missing required data chunk" }
     }
 

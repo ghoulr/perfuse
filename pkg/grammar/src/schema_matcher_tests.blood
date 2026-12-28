@@ -76,7 +76,7 @@ test "forced prefixes use the semantic mask even on cache hits" {
     let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(tok, 320u32, [301u32]))
     defer std.sync.Shared.release(move vocab)
     // The syntax permits both "a" and "ab". Only the latter is valid.
-    let b = GrammarBuilder.new()
+    let b = Builder.new()
     let (rule, start, end) = b.new_rule()
     let a = b.add_literal_str(start, "\"a")
     b.add_byte(a, 34u8, end)

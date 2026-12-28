@@ -1,7 +1,5 @@
 namespace tokenizer
 
-pub const QWEN4_IM_START: str = "<|im_start|>"
-pub const QWEN4_IM_END: str = "<|im_end|>"
 pub const QWEN4_THINK_OPEN: str = "<think>"
 pub const QWEN4_THINK_CLOSE: str = "</think>"
 pub const QWEN4_TOOL_CALL_OPEN: str = "<tool_call>"

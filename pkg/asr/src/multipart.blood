@@ -16,7 +16,7 @@ priv fn is_ascii_ws(b: u8) -> bool {
     b == 32u8 || b == 9u8
 }
 
-priv fn trim_bytes(data: [u8], start: u64, end: u64) -> (u64, u64) {
+priv fn trim_bytes(data: [u8], start: u64, end: u64) -> (u64, u64) requires start <= end && end <= data.len() {
     let lo = start
     let hi = end
     while lo < hi && is_ascii_ws(data[lo]) {
@@ -28,59 +28,11 @@ priv fn trim_bytes(data: [u8], start: u64, end: u64) -> (u64, u64) {
     (lo, hi)
 }
 
-priv fn bytes_eq_ignore_ascii_case(a: [u8], b: str) -> bool {
-    if a.len() != b.len() {
-        return false
-    }
-    let bb: [u8] = b
-    for i in 0u64..a.len() {
-        let ca = if a[i] >= 65u8 && a[i] <= 90u8 { a[i] + 32u8 } else { a[i] }
-        let cb = if bb[i] >= 65u8 && bb[i] <= 90u8 { bb[i] + 32u8 } else { bb[i] }
-        if ca != cb {
-            return false
-        }
-    }
-    true
-}
-
-priv fn find_subslice(haystack: [u8], from: u64, needle: [u8]) -> Option<u64> {
-    let nlen = needle.len()
-    let hlen = haystack.len()
-    if nlen == 0u64 || from > hlen || nlen > hlen - from {
-        return .None
-    }
-    let first = needle[0u64]
-    let limit = hlen - nlen
-    let i = from
-    while i <= limit {
-        if haystack[i] == first {
-            let matched = true
-            let j = 1u64
-            while j < nlen {
-                if haystack[i + j] != needle[j] {
-                    matched = false
-                    break
-                }
-                j += 1u64
-            }
-            if matched {
-                return .Some(i)
-            }
-        }
-        i += 1u64
-    }
-    .None
-}
-
 /// Extracts a named parameter (e.g. `boundary`, `name`, `filename`) from a semicolon-delimited
 /// HTTP header value such as `Content-Type` or `Content-Disposition`.
 priv fn parse_header_param(header_val: [u8], param_name: str) -> Option<str> {
     let n = header_val.len()
-    let i = 0u64
-    // Skip the leading value before the first ';'.
-    while i < n && header_val[i] != 59u8 {
-        i += 1u64
-    }
+    let i = std.bytes.find_byte(header_val, 0, n, 59)
     while i < n {
         if header_val[i] == 59u8 {
             i += 1u64
@@ -89,9 +41,7 @@ priv fn parse_header_param(header_val: [u8], param_name: str) -> Option<str> {
             i += 1u64
         }
         let kstart = i
-        while i < n && header_val[i] != 61u8 && header_val[i] != 59u8 {
-            i += 1u64
-        }
+        i = std.bytes.find_byte2(header_val, i, n, 61, 59)
         let (_, kend) = trim_bytes(header_val, kstart, i)
         if i >= n || header_val[i] != 61u8 {
             continue
@@ -100,7 +50,7 @@ priv fn parse_header_param(header_val: [u8], param_name: str) -> Option<str> {
         while i < n && is_ascii_ws(header_val[i]) {
             i += 1u64
         }
-        let matched_key = bytes_eq_ignore_ascii_case(header_val[kstart..kend], param_name)
+        let matched_key = std.bytes.eq_ignore_ascii_case(header_val, kstart, kend, param_name)
         if i < n && header_val[i] == 34u8 {
             // Quoted string value
             i += 1u64
@@ -130,14 +80,10 @@ priv fn parse_header_param(header_val: [u8], param_name: str) -> Option<str> {
                 }
                 return (try out.to_str()).ok()
             }
-            while i < n && header_val[i] != 59u8 {
-                i += 1u64
-            }
+            i = std.bytes.find_byte(header_val, i, n, 59)
         } else {
             let vstart = i
-            while i < n && header_val[i] != 59u8 {
-                i += 1u64
-            }
+            i = std.bytes.find_byte(header_val, i, n, 59)
             let (t0, t1) = trim_bytes(header_val, vstart, i)
             if matched_key {
                 return (try std.text.from_utf8_slice(header_val[t0..t1])).ok()
@@ -151,12 +97,9 @@ priv fn parse_header_param(header_val: [u8], param_name: str) -> Option<str> {
 pub fn extract_boundary(content_type: str) -> str fails { Error } {
     let raw: [u8] = content_type
     let n = raw.len()
-    let semi = 0u64
-    while semi < n && raw[semi] != 59u8 {
-        semi += 1u64
-    }
+    let semi = std.bytes.find_byte(raw, 0, n, 59)
     let (m0, m1) = trim_bytes(raw, 0u64, semi)
-    if !bytes_eq_ignore_ascii_case(raw[m0..m1], "multipart/form-data") {
+    if !std.bytes.eq_ignore_ascii_case(raw, m0, m1, "multipart/form-data") {
         fail Error.BadRequest { msg: "Content-Type must be multipart/form-data" }
     }
     let .Some(boundary) = parse_header_param(raw, "boundary") else {
@@ -177,32 +120,23 @@ pub fn extract_boundary(content_type: str) -> str fails { Error } {
 
 priv fn find_header_end(part: [u8]) -> Option<(u64, u64)> {
     // Returns (headers_end, body_start), supporting both CRLFCRLF and LFLF.
-    let crlf = find_subslice(part, 0u64, b"\r\n\r\n")
-    let lf = find_subslice(part, 0u64, b"\n\n")
-    match (crlf, lf) {
-        (.Some(a), .Some(b)) => if a <= b { .Some((a, a + 4u64)) } else { .Some((b, b + 2u64)) }
-        (.Some(a), .None) => .Some((a, a + 4u64))
-        (.None, .Some(b)) => .Some((b, b + 2u64))
-        (.None, .None) => .None
-    }
+    let crlf = std.bytes.find(part, 0, part.len(), b"\r\n\r\n")
+    let lf = std.bytes.find(part, 0, crlf, b"\n\n")
+    if lf < crlf { return .Some((lf, lf + 2)) }
+    if crlf < part.len() { return .Some((crlf, crlf + 4)) }
+    .None
 }
 
 priv fn extract_part_disposition(headers: [u8]) -> (str, str) {
     let n = headers.len()
     let at = 0u64
     while at < n {
-        let end = at
-        while end < n && headers[end] != 10u8 {
-            end += 1u64
-        }
+        let end = std.bytes.find_byte(headers, at, n, 10)
         let line_end = if end > at && headers[end - 1u64] == 13u8 { end - 1u64 } else { end }
-        let colon = at
-        while colon < line_end && headers[colon] != 58u8 {
-            colon += 1u64
-        }
+        let colon = std.bytes.find_byte(headers, at, line_end, 58)
         if colon < line_end {
             let (k0, k1) = trim_bytes(headers, at, colon)
-            if bytes_eq_ignore_ascii_case(headers[k0..k1], "content-disposition") {
+            if std.bytes.eq_ignore_ascii_case(headers, k0, k1, "content-disposition") {
                 let (v0, v1) = trim_bytes(headers, colon + 1u64, line_end)
                 let val = headers[v0..v1]
                 let field_name = parse_header_param(val, "name") ?? ""
@@ -220,13 +154,8 @@ priv fn extract_part_disposition(headers: [u8]) -> (str, str) {
 priv fn match_boundary_line(body: [u8], pos: u64, dash_boundary: [u8]) -> Option<(bool, u64)> {
     let dlen = dash_boundary.len()
     let blen = body.len()
-    if pos > blen || dlen > blen - pos {
+    if pos > blen || !std.bytes.starts_with(body[pos..], dash_boundary) {
         return .None
-    }
-    for i in 0u64..dlen {
-        if body[pos + i] != dash_boundary[i] {
-            return .None
-        }
     }
     let cur = pos + dlen
     if cur + 1u64 < blen && body[cur] == 45u8 && body[cur + 1u64] == 45u8 {
@@ -268,7 +197,8 @@ priv fn find_next_boundary(body: [u8], part_start: u64, dash_boundary: [u8]) -> 
     let search = part_start
     let blen = body.len()
     while search < blen {
-        let .Some(found) = find_subslice(body, search, dash_boundary) else { break }
+        let found = std.bytes.find(body, search, blen, dash_boundary)
+        if found == blen { break }
         if found > part_start && body[found - 1u64] == 10u8 {
             if match_boundary_line(body, found, dash_boundary) is .Some((is_closing, next_start)) {
                 let part_end = if found >= part_start + 2u64 && body[found - 2u64] == 13u8 {

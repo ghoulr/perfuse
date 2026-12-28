@@ -1,5 +1,6 @@
 namespace api
 
+@derive(Copy)
 priv struct StartupPoolMock {
     fail_config: bool = false
     configure_calls: u32 = 0u32
@@ -80,15 +81,15 @@ test "serve_on_signals prepares state pool before bind and cleans up on pool or 
             let signals = std.sys.Signals.open([std.sys.Signal.Usr1])?
             let model = make_startup_test_model()
             let got_backend = try {
-                serve_on_signals(move model, tok.clone(), move signals, ServerOptions {
+                serve_on_signals(move model, tok, move signals, ServerOptions {
                     port: occupied_port,
                     model_id: "test-model",
-                    engine_cfg: engine.EngineConfig { prefix_caching: true, host_cache_tokens: 4096u64 },
+                    engine_cfg: engine.Config { prefix_caching: true, host_cache_tokens: 4096u64 },
                 })?
                 false
             } catch {
                 core.EngineError.Backend { msg } => msg == "simulated state pool init failure"
-                _ => false
+                _ => ?
             }
             assert got_backend
         }
@@ -103,15 +104,15 @@ test "serve_on_signals prepares state pool before bind and cleans up on pool or 
             let signals = std.sys.Signals.open([std.sys.Signal.Usr1])?
             let model = make_startup_test_model()
             let got_bind_err = try {
-                serve_on_signals(move model, tok.clone(), move signals, ServerOptions {
+                serve_on_signals(move model, tok, move signals, ServerOptions {
                     port: occupied_port,
                     model_id: "test-model",
-                    engine_cfg: engine.EngineConfig { prefix_caching: true, host_cache_tokens: 4096u64 },
+                    engine_cfg: engine.Config { prefix_caching: true, host_cache_tokens: 4096u64 },
                 })?
                 false
             } catch {
                 core.EngineError.Io { msg } => msg.starts_with("failed to bind port")
-                _ => false
+                _ => ?
             }
             assert got_bind_err
         }

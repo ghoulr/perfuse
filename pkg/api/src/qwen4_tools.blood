@@ -111,18 +111,17 @@ pub fn Qwen4ToolStreamParser.set_req_seq(mut p: Qwen4ToolStreamParser, req_seq: 
 
 pub fn Qwen4ToolStreamParser.new(
     ctrl: tokenizer.Qwen4ControlIds,
-    expect_thinking: bool,
+    options: StreamOptions,
     req_seq: u64,
-    parse_tools: bool = true,
 ) -> Qwen4ToolStreamParser {
-    let state = if expect_thinking {
+    let state = if options.enable_thinking {
         Qwen4ParserState.InThinking
     } else {
         Qwen4ParserState.InContent
     }
     Qwen4ToolStreamParser {
         ctrl,
-        parse_tools,
+        parse_tools: options.parse_tools,
         state,
         text_dec: tokenizer.StreamDecoder.new(true),
         tool_dec: tokenizer.StreamDecoder.new(false),
@@ -142,117 +141,60 @@ pub fn Qwen4ToolStreamParser.new(
 
 // ---- JSON serialization & schema inference --------------------------------
 
-priv fn write_py_json_cursor(cur: std.json.Cursor, mut out: std.bytes.Bytes, depth: u64) fails { std.json.Bad, Error } {
+priv fn write_json_cursor(cur: std.json.Cursor, mut out: std.bytes.Bytes, depth: u64, spaced: bool) fails { std.json.Bad, Error } {
     if depth > 64u64 {
         fail Error.BadRequest { msg: "JSON nesting depth exceeds limit" }
     }
     match cur.kind()? {
         .Null => out.push_str("null")
         .Bool => out.push_str(if cur.as_bool()? { "true" } else { "false" })
-        .Number => {
-            let raw_bytes = cur.raw()?
-            let num_str = try {
-                std.text.from_utf8_slice(raw_bytes)?
-            } catch {
-                std.Malformed { .. } => fail Error.BadRequest { msg: "invalid UTF-8 in JSON number" }
-            }
-            out.push_str(num_str)
-        }
-        .Str => {
-            std.json.push_str_with(mut out, cur.as_str()?, std.json.PutStrOptions {})
-        }
+        .Number => out.push_bytes(cur.raw()?)
+        .Str => std.json.push_str_with(mut out, cur.as_str()?, std.json.PutStrOptions {})
         .Array => {
-            out.push_byte(91u8) // '['
+            out.push_byte('[')
             let arr = cur
             let first = true
             while true {
                 let opt = arr.next_elem()?
                 let .Some(el) = opt else { break }
                 if !first {
-                    out.push_str(", ")
+                    out.push_str(if spaced { ", " } else { "," })
                 }
                 first = false
-                write_py_json_cursor(el, mut out, depth + 1u64)?
+                write_json_cursor(el, mut out, depth + 1u64, spaced)?
             }
-            out.push_byte(93u8) // ']'
+            out.push_byte(']')
         }
         .Object => {
-            out.push_byte(123u8) // '{'
+            out.push_byte('{')
             let obj = cur
             let first = true
             while true {
                 let opt = obj.next_field()?
                 let .Some(f) = opt else { break }
                 if !first {
-                    out.push_str(", ")
+                    out.push_str(if spaced { ", " } else { "," })
                 }
                 first = false
                 std.json.push_str_with(mut out, f.key_str()?, std.json.PutStrOptions {})
-                out.push_str(": ")
-                write_py_json_cursor(f.value, mut out, depth + 1u64)?
+                out.push_str(if spaced { ": " } else { ":" })
+                write_json_cursor(f.value, mut out, depth + 1u64, spaced)?
             }
-            out.push_byte(125u8) // '}'
+            out.push_byte('}')
         }
     }
 }
 
-/// Serializes a JSON value with Python's default `json.dumps(..., ensure_ascii=False)` separators
-/// (`", "` and `": "`) so Qwen4 prompt tokens match `encoding_qwen4.py`.
-priv fn py_json_from_cursor(cur: std.json.Cursor) -> str fails { std.json.Bad, Error } {
+/// Preserve exact numeric lexemes and field order. Qwen4 prompts use Python's
+/// json.dumps(..., ensure_ascii=False) separators; OpenAI arguments use compact JSON.
+priv fn json_from_cursor(cur: std.json.Cursor, spaced: bool) -> str fails { std.json.Bad, Error } {
     let buf = std.bytes.Bytes.new()
-    write_py_json_cursor(cur, mut buf, 0u64)?
+    write_json_cursor(cur, mut buf, 0u64, spaced)?
     try {
         buf.to_str()?
     } catch {
         std.Malformed { .. } => fail Error.Internal { msg: "failed to encode UTF-8 JSON" }
     }
-}
-
-priv fn write_compact_json_cursor(cur: std.json.Cursor, mut w: std.json.Writer, depth: u64) fails { std.json.Bad, Error } {
-    if depth > 64u64 {
-        fail Error.BadRequest { msg: "JSON nesting depth exceeds limit" }
-    }
-    match cur.kind()? {
-        .Null => w.null()
-        .Bool => w.bool(cur.as_bool()?)
-        .Number => {
-            let raw_bytes = cur.raw()?
-            let num_str = try {
-                std.text.from_utf8_slice(raw_bytes)?
-            } catch {
-                std.Malformed { .. } => fail Error.BadRequest { msg: "invalid UTF-8 in JSON number" }
-            }
-            w.raw(num_str)?
-        }
-        .Str => w.str(cur.as_str()?)
-        .Array => {
-            w.begin_array()
-            let arr = cur
-            while true {
-                let opt = arr.next_elem()?
-                let .Some(el) = opt else { break }
-                write_compact_json_cursor(el, mut w, depth + 1u64)?
-            }
-            w.end_array()
-        }
-        .Object => {
-            w.begin_object()
-            let obj = cur
-            while true {
-                let opt = obj.next_field()?
-                let .Some(f) = opt else { break }
-                w.key(f.key_str()?)
-                write_compact_json_cursor(f.value, mut w, depth + 1u64)?
-            }
-            w.end_object()
-        }
-    }
-}
-
-priv fn compact_json_from_cursor(cur: std.json.Cursor) -> str fails { std.json.Bad, Error } {
-    let w = std.json.Writer.new()
-    write_compact_json_cursor(cur, mut w, 0u64)?
-    w.finish()
 }
 
 priv fn schema_info_from_type_mask(mask: u8) -> (SchemaKind, bool) {
@@ -385,10 +327,6 @@ pub fn parse_thinking_controls(cur: std.json.Cursor) -> ThinkingControls fails {
     resolve_thinking_controls(mut enable_opt, mut effort_opt, mut preserve_opt, cur.get_field("chat_template_kwargs")?)?
 }
 
-pub fn parse_tools_field(cur: std.json.Cursor) -> Vec<ToolSchema> fails { std.json.Bad, Error } {
-    parse_tools_value_for_choice(cur.get_field("tools")?, .Required)?
-}
-
 priv fn parse_tools_value_for_choice(
     tools_cur: Option<std.json.Cursor>,
     choice: ToolChoice,
@@ -484,7 +422,7 @@ priv fn parse_tools_value_for_choice(
             }
         }
 
-        let schema_json = py_json_from_cursor(item)?
+        let schema_json = json_from_cursor(item, true)?
         out.push(ToolSchema {
             name,
             schema_json,
@@ -498,10 +436,6 @@ priv fn parse_tools_value_for_choice(
     out
 }
 
-pub fn parse_tool_choice_and_options(cur: std.json.Cursor, tools: [ToolSchema] = []) -> ToolChoice fails { std.json.Bad, Error } {
-    parse_structured_options(cur, tools)?.tool_choice
-}
-
 priv fn parse_args_object_cursor(obj: std.json.Cursor) -> Vec<tokenizer.Qwen4ToolArg> fails { std.json.Bad, Error } {
     let args: Vec<tokenizer.Qwen4ToolArg> = []
     let cur = obj
@@ -512,7 +446,7 @@ priv fn parse_args_object_cursor(obj: std.json.Cursor) -> Vec<tokenizer.Qwen4Too
         let value_text = if f.value.kind()? is .Str {
             f.value.as_str()?
         } else {
-            py_json_from_cursor(f.value)?
+            json_from_cursor(f.value, true)?
         }
         args.push(tokenizer.Qwen4ToolArg { name, value_text })
     }
@@ -639,10 +573,10 @@ priv fn parse_message_reasoning_value(field_opt: Option<std.json.Cursor>) -> str
                         out.push_str(tc.as_str()?)
                     }
                 } else {
-                    out.push_str(compact_json_from_cursor(part)?)
+                    out.push_str(json_from_cursor(part, false)?)
                 }
             } else {
-                out.push_str(compact_json_from_cursor(part)?)
+                out.push_str(json_from_cursor(part, false)?)
             }
         }
         return out.finish()
@@ -853,10 +787,6 @@ priv fn parse_chat_messages_for(
     ParsedChatMessages { messages, qwen4_messages, image_urls, has_tool_history }
 }
 
-pub fn parse_chat_messages(msgs_cur: std.json.Cursor) -> ParsedChatMessages fails { std.json.Bad, Error } {
-    parse_chat_messages_for(msgs_cur, .Both)?
-}
-
 // ---- Qwen4 XML tool-call body parsing & schema-aware JSON encoding --------
 
 priv fn api_is_ascii_ws(b: u8) -> bool {
@@ -890,7 +820,7 @@ priv fn parse_strict_json_value(raw: str) -> Option<(std.json.Kind, str)> {
     let cur = std.json.Cursor.new(bs)
     try {
         let kind = cur.kind()?
-        let compact = compact_json_from_cursor(cur)?
+        let compact = json_from_cursor(cur, false)?
         .Some((kind, compact))
     } catch {
         std.json.Bad { .. } => .None
@@ -1041,7 +971,7 @@ priv fn find_param_close(buf: str, param_crlf: bool) -> Option<(u64, u64)> {
     .Some((pos, PARAM_CLOSE_MARKER.len()))
 }
 
-priv fn param_close_hold_len(buf: str, param_crlf: bool) -> u64 {
+priv fn param_close_hold_len(buf: str, param_crlf: bool) -> u64 ensures { r => r <= buf.len() } {
     let h = suffix_prefix_hold_len(buf, PARAM_CLOSE_MARKER)
     if param_crlf {
         std.num.max(h, suffix_prefix_hold_len(buf, PARAM_CLOSE_MARKER_CRLF))
@@ -1051,7 +981,7 @@ priv fn param_close_hold_len(buf: str, param_crlf: bool) -> u64 {
 }
 
 /// Longest suffix of `buf` that is a proper prefix of `marker` (for safe-end watermark).
-priv fn suffix_prefix_hold_len(buf: str, marker: str) -> u64 {
+priv fn suffix_prefix_hold_len(buf: str, marker: str) -> u64 requires marker.len() > 0 ensures { r => r <= buf.len() && r < marker.len() } {
     let b: [u8] = buf
     let m: [u8] = marker
     let n = b.len()
@@ -1062,13 +992,9 @@ priv fn suffix_prefix_hold_len(buf: str, marker: str) -> u64 {
     let k = max_k
     while k > 0u64 {
         let start = n - k
-        let matched = true
-        for i in 0u64..k {
-            if b[start + i] != m[i] {
-                matched = false
-                break
-            }
-        }
+        let matched = for i in 0u64..k {
+            if b[start + i] != m[i] { break false }
+        } else { true }
         if matched {
             return k
         }
@@ -1077,7 +1003,7 @@ priv fn suffix_prefix_hold_len(buf: str, marker: str) -> u64 {
     0u64
 }
 
-priv fn skip_leading_ascii_ws(s: str) -> u64 {
+priv fn skip_leading_ascii_ws(s: str) -> u64 ensures { r => r <= s.len() } {
     let bs: [u8] = s
     let i = 0u64
     let n = bs.len()
@@ -1396,33 +1322,19 @@ pub fn Qwen4ToolStreamParser.finish(mut p: Qwen4ToolStreamParser, tools: [ToolSc
             advance_tool_call_parser(mut p, tools, true, mut delta)
             if p.emitted_header {
                 p.incomplete_tool_call = true
-                if !p.closed_json {
-                    if p.tc_phase is .InStringParam && !p.tc_buf.is_empty() {
-                        let hold = param_close_hold_len(p.tc_buf, p.cur_param_crlf)
-                        let cut = p.tc_buf.floor_char_boundary(p.tc_buf.len() - hold)
-                        let emit_end = if cut > 0u64 {
-                            cut
-                        } else if !p.tc_buf.starts_with("\n<") && !p.tc_buf.starts_with("\r\n<") {
-                            p.tc_buf.len()
+                if !p.closed_json && !p.tc_buf.is_empty() && (p.tc_phase is .InStringParam || p.tc_phase is .InTypedParam) {
+                    let hold = param_close_hold_len(p.tc_buf, p.cur_param_crlf)
+                    let cut = p.tc_buf.floor_char_boundary(p.tc_buf.len() - hold)
+                    let end = if cut == 0 && !p.tc_buf.starts_with("\n<") && !p.tc_buf.starts_with("\r\n<") {
+                        p.tc_buf.len()
+                    } else { cut }
+                    if end > 0 {
+                        let fragment = if p.tc_phase is .InStringParam {
+                            json_escape_inner(p.tc_buf[0..end])
                         } else {
-                            0u64
+                            format_typed_param_json(p.tc_buf[0..end], p.cur_param_schema, p.cur_param_nullable)
                         }
-                        if emit_end > 0u64 {
-                            push_arg_fragment(mut delta, p.cur_tool_index, json_escape_inner(p.tc_buf[0u64..emit_end]))
-                        }
-                    } else if p.tc_phase is .InTypedParam && !p.tc_buf.is_empty() {
-                        let hold = param_close_hold_len(p.tc_buf, p.cur_param_crlf)
-                        let cut = p.tc_buf.floor_char_boundary(p.tc_buf.len() - hold)
-                        let emit_end = if cut > 0u64 {
-                            cut
-                        } else if !p.tc_buf.starts_with("\n<") && !p.tc_buf.starts_with("\r\n<") {
-                            p.tc_buf.len()
-                        } else {
-                            0u64
-                        }
-                        if emit_end > 0u64 {
-                            push_arg_fragment(mut delta, p.cur_tool_index, format_typed_param_json(p.tc_buf[0u64..emit_end], p.cur_param_schema, p.cur_param_nullable))
-                        }
+                        push_arg_fragment(mut delta, p.cur_tool_index, fragment)
                     }
                 }
             }
@@ -1447,13 +1359,7 @@ pub fn encode_chat_response_full_json(
     cached_tokens: u64 = 0u64,
 ) -> str {
     let w = std.json.Writer.with_capacity(256u64 + content.len() + reasoning.len())
-    w.begin_object()
-    w.field_str("id", req_id)
-    w.field_str("object", "chat.completion")
-    w.field_u64("created", created)
-    w.field_str("model", model_id)
-    w.key("choices")
-    w.begin_array()
+    begin_choices(mut w, req_id, created, model_id, "chat.completion")
     w.begin_object()
     w.field_u64("index", 0u64)
     w.key("message")

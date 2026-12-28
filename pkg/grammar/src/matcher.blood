@@ -271,12 +271,8 @@ priv fn step_byte_into(
 priv fn mark_trie_node_tokens(trie: ByteTrie, node: u32, mut out: [u32]) {
     let tid = trie.node_tok[node.to_u64()]
     while tid >= 0i32 {
-        let u = tid.to_u32()
-        let w = (u >> 5u32).to_u64()
-        if w < out.len() {
-            out[w] = out[w] | (1u32 << (u & 31u32))
-        }
-        tid = trie.next_same[u.to_u64()]
+        mask_set_bit(mut out, tid.to_u32())
+        tid = trie.next_same[tid.to_u64()]
     }
 }
 
@@ -327,7 +323,7 @@ priv fn dfs_trie_root(
     mut dfs_work: Vec<PdaThread>,
     mut terminals: Vec<u32>,
     mut out: [u32],
-) {
+) requires !dfs_bufs.is_empty() {
     let root_allowed = allowed_bytes_for_threads(g, start_threads)
     if root_allowed.is_empty() { return }
 
@@ -348,8 +344,7 @@ priv fn dfs_trie_root(
             let c_end = trie.edge_off[child.to_u64() + 1u64].to_u64()
             if c_start >= c_end && g.schema.is_none() { continue }
 
-            if dfs_bufs.is_empty() { dfs_bufs.push([]) }
-            let buf0 = std.mem.replace(mut dfs_bufs[0u64], [])
+            let buf0 = std.mem.take(mut dfs_bufs[0u64])
             let (matched, accepting) = step_byte_into(
                 g, mut arena, mut intern,
                 start_threads, b_idx.to_u8(),
@@ -390,7 +385,7 @@ priv fn dfs_trie_root(
 
                 let next_depth = depth + 1u64
                 if next_depth >= dfs_bufs.len() { dfs_bufs.push([]) }
-                let next_buf = std.mem.replace(mut dfs_bufs[next_depth], [])
+                let next_buf = std.mem.take(mut dfs_bufs[next_depth])
                 let (m2, accepting_next) = step_byte_into(
                     g, mut arena, mut intern,
                     dfs_bufs[depth].view_of(), b,
@@ -447,7 +442,7 @@ pub fn Matcher.new(move vocab: std.sync.Shared<VocabIndex>, move grammar: Compil
         threads,
         cache: [],
         cache_next: 0u64,
-        dfs_bufs: [],
+        dfs_bufs: [[], []],
         dfs_frames: [],
         dfs_raw: [],
         dfs_work,
@@ -495,10 +490,15 @@ pub fn Matcher.rollback(mut m: Matcher, cp: Checkpoint) {
 
 priv fn is_eos_token(m: Matcher, token_id: u32) -> bool {
     std.sync.Shared.with<VocabIndex, bool>(m.vocab, { v =>
+        v.eos_ids.contains(token_id)
+    })
+}
+
+priv fn mark_eos(m: Matcher, mut out: [u32]) {
+    std.sync.Shared.with<VocabIndex, ()>(m.vocab, { v =>
         for e in v.eos_ids {
-            if e == token_id { return true }
+            if e < v.vocab_size { mask_set_bit(mut out, e) }
         }
-        false
     })
 }
 
@@ -557,12 +557,7 @@ pub fn Matcher.fill_mask(mut m: Matcher, mut out: [u32]) {
 
     if m.finished {
         for i in 0u64..fill_n { out[i] = 0u32 }
-        std.sync.Shared.with<VocabIndex, ()>(m.vocab, { v =>
-            for e in v.eos_ids {
-                let w = (e >> 5u32).to_u64()
-                if w < fill_n { out[w] = out[w] | (1u32 << (e & 31u32)) }
-            }
-        })
+        mark_eos(m, mut out[0u64..fill_n])
         return
     }
 
@@ -572,8 +567,7 @@ pub fn Matcher.fill_mask(mut m: Matcher, mut out: [u32]) {
             for i in 0u64..fill_n {
                 out[i] = v.non_special_mask[i]
             }
-            let w = (tc >> 5u32).to_u64()
-            if w < fill_n { out[w] = out[w] | (1u32 << (tc & 31u32)) }
+            if tc < v.vocab_size { mask_set_bit(mut out[0u64..fill_n], tc) }
         })
         return
     }
@@ -591,15 +585,11 @@ pub fn Matcher.fill_mask(mut m: Matcher, mut out: [u32]) {
 
     // Mark EOS tokens if grammar is currently in an accepting state.
     if m.can_accept {
-        std.sync.Shared.with<VocabIndex, ()>(m.vocab, { v =>
-            for e in v.eos_ids {
-                let w = (e >> 5u32).to_u64()
-                if w < fill_n { out[w] = out[w] | (1u32 << (e & 31u32)) }
-            }
-        })
+        mark_eos(m, mut out[0u64..fill_n])
     }
 
     // Mark explicit control-token transitions (e.g. <tool_call>, </tool_call>).
+    let vocab_size = m.vocab_size()
     let fast_json = false
     let fast_xml = false
     for t in m.threads {
@@ -609,9 +599,8 @@ pub fn Matcher.fill_mask(mut m: Matcher, mut out: [u32]) {
         let start = nd.edge_off.to_u64()
         let end = start + nd.edge_len.to_u64()
         for ei in start..end {
-            if m.grammar.edges[ei] is .Token { token_id, .. } {
-                let w = (token_id >> 5u32).to_u64()
-                if w < fill_n { out[w] = out[w] | (1u32 << (token_id & 31u32)) }
+            if m.grammar.edges[ei] is .Token { token_id, .. } && token_id < vocab_size {
+                mask_set_bit(mut out[0u64..fill_n], token_id)
             }
         }
     }
@@ -674,12 +663,7 @@ pub fn Matcher.fill_mask(mut m: Matcher, mut out: [u32]) {
             m.cache[slot].can_accept = m.can_accept
             m.cache[slot].threads.clear()
             for t in m.threads { m.cache[slot].threads.push(t) }
-            if m.cache[slot].mask.len() == words {
-                for w in 0u64..words { m.cache[slot].mask[w] = out[w] }
-            } else {
-                m.cache[slot].mask.clear()
-                for w in 0u64..words { m.cache[slot].mask.push(out[w]) }
-            }
+            for w in 0u64..words { m.cache[slot].mask[w] = out[w] }
         }
     }
     filter_terminals(m.vocab, m.grammar.schema, mut m.instance, terminals.view_of(), mut out)
@@ -712,10 +696,7 @@ pub fn Matcher.draft_masks(mut m: Matcher, drafts: [u32], mut masks: [u32]) -> u
         if cp.is_none() {
             cp = .Some(m.checkpoint())
         }
-        let ok = (try m.advance(tok)).is_ok()
-        if !ok || m.finished {
-            break
-        }
+        if (try m.advance(tok)).is_err() || m.finished { break }
         let next_off = written * words
         m.fill_mask(mut masks[next_off..(next_off + words)])
         written += 1u64
@@ -736,7 +717,7 @@ pub fn Matcher.forced_prefix(mut m: Matcher, limit: u32, mut out: Vec<u32>) {
     if vocab_size == 0u32 || words == 0u64 { return }
 
     let cp: Option<Checkpoint> = .None
-    let scratch = std.mem.replace(mut m.scratch_mask, [])
+    let scratch = std.mem.take(mut m.scratch_mask)
 
     for _ in 0u32..limit {
         if m.finished || m.can_stop() { break }
@@ -762,8 +743,7 @@ pub fn Matcher.forced_prefix(mut m: Matcher, limit: u32, mut out: Vec<u32>) {
         if cp.is_none() {
             cp = .Some(m.checkpoint())
         }
-        let ok = (try m.advance(tid)).is_ok()
-        if !ok || m.finished { break }
+        if (try m.advance(tid)).is_err() || m.finished { break }
         out.push(tid)
     }
 
@@ -773,112 +753,99 @@ pub fn Matcher.forced_prefix(mut m: Matcher, limit: u32, mut out: Vec<u32>) {
     }
 }
 
-pub fn Matcher.advance(mut m: Matcher, token_id: u32) fails { GrammarError } {
-    if m.finished {
-        fail GrammarError.TokenRejected { token_id }
-    }
-
-    let is_eos = is_eos_token(m, token_id)
-
-    if m.in_thinking {
-        if token_id == m.grammar.think_close_id {
-            m.in_thinking = false
-            let root_start = m.grammar.rules[m.grammar.root_rule.to_u64()].start
-            let seeds: Vec<PdaThread> = [PdaThread { node: root_start, stack: 0u32 }]
-            m.can_accept = eps_close_into(
-                m.grammar, mut m.stack_arena, mut m.frame_intern,
-                seeds.view_of(), mut m.dfs_work, mut m.threads,
-            )
-            return
-        }
-        let allowed = std.sync.Shared.with<VocabIndex, bool>(m.vocab, { v =>
-            let w = (token_id >> 5u32).to_u64()
-            w < v.non_special_mask.len() && ((v.non_special_mask[w] >> (token_id & 31u32)) & 1u32) != 0u32
-        })
-        if !allowed {
-            fail GrammarError.TokenRejected { token_id }
-        }
-        return
-    }
-
-    if is_eos {
-        if m.can_accept {
-            m.finished = true
-            return
-        }
-        fail GrammarError.TokenRejected { token_id }
-    }
-
-    let is_spec = std.sync.Shared.with<VocabIndex, bool>(m.vocab, { v =>
-        token_id.to_u64() >= v.tok_count.to_u64() || v.is_special[token_id.to_u64()]
+pub fn Matcher.advance(mut m: Matcher, token_id: u32) fails { Error } {
+    if m.finished { fail Error.TokenRejected { token_id } }
+    let vocab = m.vocab.share()
+    defer std.sync.Shared.release(move vocab)
+    let result = std.sync.Shared.with<VocabIndex, Result<bool, Error>>(vocab, { v =>
+        try advance_token(mut m, v, token_id)
     })
+    match move result {
+        .Ok(true) => ()
+        .Ok(false) => fail Error.TokenRejected { token_id }
+        .Err(e) => fail e.clone()
+    }
+}
 
-    if is_spec {
-        m.dfs_raw.clear()
-        for t in m.threads {
-            let nd = m.grammar.nodes[t.node.to_u64()]
-            let start = nd.edge_off.to_u64()
-            let end = start + nd.edge_len.to_u64()
-            for ei in start..end {
-                if m.grammar.edges[ei] is .Token { token_id: expected, next } {
-                    if expected == token_id {
-                        m.dfs_raw.push(PdaThread { node: next, stack: t.stack })
-                    }
-                }
-            }
+priv fn advance_token(mut m: Matcher, v: VocabIndex, token_id: u32) -> bool fails { Error } {
+    if token_id >= v.vocab_size { return false }
+    if m.in_thinking {
+        if token_id != m.grammar.think_close_id {
+            let w = (token_id >> 5u32).to_u64()
+            return ((v.non_special_mask[w] >> (token_id & 31u32)) & 1u32) != 0u32
         }
-        if m.dfs_raw.is_empty() {
-            fail GrammarError.TokenRejected { token_id }
-        }
+        m.in_thinking = false
+        let root_start = m.grammar.rules[m.grammar.root_rule.to_u64()].start
         m.can_accept = eps_close_into(
             m.grammar, mut m.stack_arena, mut m.frame_intern,
-            m.dfs_raw.view_of(), mut m.dfs_work, mut m.threads,
+            [PdaThread { node: root_start, stack: 0u32 }], mut m.dfs_work, mut m.threads,
         )
-        return
+        return true
     }
-
-    // Normal byte token: step through each raw byte in order.
-    let raw_bytes: Vec<u8> = std.sync.Shared.with<VocabIndex, Vec<u8>>(m.vocab, { v =>
-        let bs = v.token_bytes(token_id)
-        let out: Vec<u8> = Vec.with_capacity(bs.len())
-        for b in bs { out.push(b) }
-        out
-    })
-    if raw_bytes.is_empty() {
-        fail GrammarError.TokenRejected { token_id }
+    if v.eos_ids.contains(token_id) {
+        m.finished = m.can_accept
+        return m.finished
     }
+    if token_id >= v.tok_count || v.is_special[token_id.to_u64()] {
+        return advance_special(mut m, token_id)
+    }
+    advance_bytes(mut m, v.token_bytes(token_id), token_id)?
+}
 
-    let cur = m.threads.clone()
-    let next: Vec<PdaThread> = []
-    let last_can_acc = m.can_accept
-    for b in raw_bytes {
-        let (matched, can_acc) = step_byte_into(
-            m.grammar, mut m.stack_arena, mut m.frame_intern,
-            cur.view_of(), b,
-            mut m.dfs_raw, mut m.dfs_work, mut next,
-        )
-        if !matched {
-            fail GrammarError.TokenRejected { token_id }
+priv fn advance_special(mut m: Matcher, token_id: u32) -> bool {
+    m.dfs_raw.clear()
+    for t in m.threads {
+        let nd = m.grammar.nodes[t.node.to_u64()]
+        let start = nd.edge_off.to_u64()
+        let end = start + nd.edge_len.to_u64()
+        for ei in start..end {
+            if m.grammar.edges[ei] is .Token { token_id: expected, next } && expected == token_id {
+                m.dfs_raw.push(PdaThread { node: next, stack: t.stack })
+            }
         }
-        last_can_acc = can_acc
-        let tmp = std.mem.replace(mut cur, move next)
-        next = move tmp
+    }
+    if m.dfs_raw.is_empty() { return false }
+    m.can_accept = eps_close_into(
+        m.grammar, mut m.stack_arena, mut m.frame_intern,
+        m.dfs_raw.view_of(), mut m.dfs_work, mut m.threads,
+    )
+    true
+}
+
+// Reuse trie scratch space and commit only once the entire token matches.
+priv fn advance_bytes(mut m: Matcher, bytes: [u8], token_id: u32) -> bool fails { Error } requires m.dfs_bufs.len() >= 2 {
+    if bytes.is_empty() { return false }
+    let cur = std.mem.take(mut m.dfs_bufs[0])
+    let next = std.mem.take(mut m.dfs_bufs[1])
+    defer m.dfs_bufs[0] = move cur
+    defer m.dfs_bufs[1] = move next
+    let can_accept = false
+    for i in 0u64..bytes.len() {
+        let src = if i == 0 { m.threads.view_of() } else { cur.view_of() }
+        let (matched, accepts) = step_byte_into(
+            m.grammar, mut m.stack_arena, mut m.frame_intern,
+            src, bytes[i], mut m.dfs_raw, mut m.dfs_work, mut next,
+        )
+        if !matched { return false }
+        can_accept = accepts
+        std.mem.swap(mut cur, mut next)
     }
     if m.grammar.schema is .Some(registry) {
         let len = m.instance.len()
         errdefer m.instance.truncate(len)
-        for b in raw_bytes { m.instance.push(b) }
-        if last_can_acc {
-            last_can_acc = registry.validate(m.instance.view_of(), .{ assert_formats: true })?
+        for b in bytes { m.instance.push(b) }
+        if can_accept {
+            can_accept = registry.validate(m.instance.view_of(), .{ assert_formats: true })?
             // A number can still grow into a valid value. In that case only
             // EOS is forbidden until a later digit satisfies the schema.
-            if !last_can_acc && cur.is_empty() {
-                fail GrammarError.TokenRejected { token_id }
+            if !can_accept && cur.is_empty() {
+                fail Error.TokenRejected { token_id }
             }
         }
     }
-    m.threads = move cur
-    m.can_accept = last_can_acc
+    std.mem.swap(mut m.threads, mut cur)
+    m.can_accept = can_accept
+    true
 }
 
 pub fn Matcher.close(move m: Matcher) {

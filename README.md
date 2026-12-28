@@ -21,7 +21,7 @@ cmake -S pkg/backend_cuda/csrc -B pkg/backend_cuda/csrc/build \
   -DCUDA_ROOT="$CUDA_ROOT" -DNVJPEG_ROOT="${NVJPEG_ROOT:-$CUDA_ROOT}"
 cmake --build pkg/backend_cuda/csrc/build
 mkdir -p build
-blood check && blood test
+blood check && blood lint && blood test
 blood build server.main -o build/perfuse --release
 export LD_LIBRARY_PATH="$PWD/pkg/backend_cuda/csrc/build${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ```
@@ -266,7 +266,7 @@ asyncio.run(main())
 Blood 控制面与调度器测试：
 
 ```sh
-blood check && blood test
+blood check && blood lint && blood test
 ```
 
 可设置 `PERFUSE_QWEN4_TOKENIZER` 指向真实的 Qwen4 词表文件，再运行 `BLOOD_NO_VERDICT_CACHE=1 blood test -k Qwen4-sized`。默认使用内置测试词表。

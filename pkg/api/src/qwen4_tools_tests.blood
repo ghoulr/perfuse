@@ -132,6 +132,13 @@ test "parse_chat_request parses tools, tool history, null content, and rejects u
     assert req_py.qwen4_messages[0].tool_calls[0].arguments[1].value_text == r#"{"a": 1, "b": 2}"#
 }
 
+test "prompt and compact tool JSON preserve exact numbers, Unicode, and escaped separators" {
+    let raw: [u8] = r#"{"k":[-0, 9007199254740993,1.20E+25,{"s":"雪, : \""}]}"#
+    let cur = std.json.Cursor.new(raw)
+    assert json_from_cursor(cur, true)? == r#"{"k": [-0, 9007199254740993, 1.20E+25, {"s": "雪, : \""}]}"#
+    assert json_from_cursor(cur, false)? == r#"{"k":[-0,9007199254740993,1.20E+25,{"s":"雪, : \""}]}"#
+}
+
 test "Qwen4ToolStreamParser distinguishes control tokens from literal text and handles thinking, multi-call, utf8, and truncation" {
     let tok = make_qwen4_api_test_tokenizer()?
     let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
@@ -141,7 +148,7 @@ test "Qwen4ToolStreamParser distinguishes control tokens from literal text and h
     //    encoded as ordinary BPE bytes (NOT control token IDs 304/305) MUST NOT be parsed as a tool call.
     let literal_ids: Vec<u32> = []
     tok.encode_segment("Use <tool_call>\n<function=get_time>\n</function>\n</tool_call> format.", false, mut literal_ids)
-    let p1 = Qwen4ToolStreamParser.new(ctrl, false, 1u64)
+    let p1 = Qwen4ToolStreamParser.new(ctrl, StreamOptions { enable_thinking: false, parse_tools: true }, 1u64)
     let text1 = ""
     let calls1 = 0u64
     for id in literal_ids {
@@ -167,7 +174,7 @@ test "Qwen4ToolStreamParser distinguishes control tokens from literal text and h
     tok.encode_segment("\n<function=get_time>\n</function>\n", false, mut stream_ids)
     stream_ids.push(ctrl.tool_call_close)
 
-    let p2 = Qwen4ToolStreamParser.new(ctrl, true, 7u64)
+    let p2 = Qwen4ToolStreamParser.new(ctrl, StreamOptions { enable_thinking: true, parse_tools: true }, 7u64)
     let r2 = ""
     let c2 = ""
     let tcs2: Vec<ParsedToolCall> = []
@@ -224,7 +231,7 @@ test "Qwen4ToolStreamParser distinguishes control tokens from literal text and h
     tok.encode_segment("\n<function=get_time>\n</function>\n", false, mut trailing_ids)
     trailing_ids.push(ctrl.tool_call_close)
     tok.encode_segment("STOP trailing noise", false, mut trailing_ids)
-    let p_trail = Qwen4ToolStreamParser.new(ctrl, false, 8u64)
+    let p_trail = Qwen4ToolStreamParser.new(ctrl, StreamOptions { enable_thinking: false, parse_tools: true }, 8u64)
     let c_trail = ""
     let n_trail = 0u64
     for id in trailing_ids {
@@ -242,7 +249,7 @@ test "Qwen4ToolStreamParser distinguishes control tokens from literal text and h
     //    the already-emitted function header and partial parameter content instead of dropping it.
     let trunc_ids: Vec<u32> = [ctrl.tool_call_open]
     tok.encode_segment("\n<function=write_file>\n<parameter=path>\npartial_dir/file.txt", false, mut trunc_ids)
-    let p3 = Qwen4ToolStreamParser.new(ctrl, false, 9u64)
+    let p3 = Qwen4ToolStreamParser.new(ctrl, StreamOptions { enable_thinking: false, parse_tools: true }, 9u64)
     let tcs3: Vec<ParsedToolCall> = []
     for id in trunc_ids {
         let d = p3.push_token(tok, id, tools.view_of())
@@ -320,7 +327,7 @@ test "loopback HTTP serves Qwen4 non-streaming and streaming tool_calls, tool hi
                         completion_tokens: count,
                     })
                     w.wake()
-                    engine.EngineRequest.drop_unused(move req)
+                    engine.Request.drop_unused(move req)
                 }
             }
 
@@ -436,7 +443,7 @@ priv fn collect_stream_parser(
     expect_thinking: bool,
     parse_tools: bool,
 ) -> (str, str, Vec<ParsedToolCall>) {
-    let p = Qwen4ToolStreamParser.new(ctrl, expect_thinking, 42u64, parse_tools)
+    let p = Qwen4ToolStreamParser.new(ctrl, StreamOptions { enable_thinking: expect_thinking, parse_tools: parse_tools }, 42u64)
     let r = ""
     let c = ""
     let calls: Vec<ParsedToolCall> = []
@@ -475,7 +482,7 @@ test "incremental tool_calls stream immediately with safe-end watermark" {
     )
     suffix_ids.push(ctrl.tool_call_close)
 
-    let p = Qwen4ToolStreamParser.new(ctrl, false, 42u64, true)
+    let p = Qwen4ToolStreamParser.new(ctrl, StreamOptions { enable_thinking: false, parse_tools: true }, 42u64)
     let r1 = ""
     let c1 = ""
     let calls1: Vec<ParsedToolCall> = []
@@ -543,7 +550,7 @@ test "HTTP decouples reasoning_content without tools, streams cached_tokens, and
                     if decoded.contains("TRIGGER_FAIL") {
                         let _ = req.tx.try_send(engine.TokenEvent.Failed { msg: "simulated cuda fault" })
                         w.wake()
-                        engine.EngineRequest.drop_unused(move req)
+                        engine.Request.drop_unused(move req)
                         continue
                     }
                     let out_ids: Vec<u32> = []
@@ -561,7 +568,7 @@ test "HTTP decouples reasoning_content without tools, streams cached_tokens, and
                         cached_tokens: 12u64,
                     })
                     w.wake()
-                    engine.EngineRequest.drop_unused(move req)
+                    engine.Request.drop_unused(move req)
                 }
             }
 
@@ -668,7 +675,7 @@ test "streaming tool_calls stays invariant across distinct BPE token boundaries 
     let bad_ids: Vec<u32> = [ctrl_a.tool_call_open]
     tok_a.encode_segment("\n<function=write_file>\n<parameter=path>\nfoo.txt", false, mut bad_ids)
     bad_ids.push(ctrl_a.tool_call_close)
-    let p_bad = Qwen4ToolStreamParser.new(ctrl_a, false, 11u64, true)
+    let p_bad = Qwen4ToolStreamParser.new(ctrl_a, StreamOptions { enable_thinking: false, parse_tools: true }, 11u64)
     let completed_bad = 0u64
     for id in bad_ids {
         let d = p_bad.push_token(tok_a, id, tools.view_of())
@@ -682,7 +689,7 @@ test "streaming tool_calls stays invariant across distinct BPE token boundaries 
     let garbage_ids: Vec<u32> = [ctrl_a.tool_call_open]
     tok_a.encode_segment("\n<function=write_file>\n<parameter=path>\na.txt\n</parameter>\n</function>\nTRAILING_GARBAGE", false, mut garbage_ids)
     garbage_ids.push(ctrl_a.tool_call_close)
-    let p_garbage = Qwen4ToolStreamParser.new(ctrl_a, false, 12u64, true)
+    let p_garbage = Qwen4ToolStreamParser.new(ctrl_a, StreamOptions { enable_thinking: false, parse_tools: true }, 12u64)
     let completed_garbage = 0u64
     for id in garbage_ids {
         let d = p_garbage.push_token(tok_a, id, tools.view_of())
@@ -698,7 +705,7 @@ test "streaming tool_calls stays invariant across distinct BPE token boundaries 
     missing_close_ids.push(ctrl_a.tool_call_open)
     tok_a.encode_segment("\n<function=write_file>\n<parameter=path>\nb.txt\n</parameter>\n</function>\n", false, mut missing_close_ids)
     missing_close_ids.push(ctrl_a.tool_call_close)
-    let p_missing = Qwen4ToolStreamParser.new(ctrl_a, false, 13u64, true)
+    let p_missing = Qwen4ToolStreamParser.new(ctrl_a, StreamOptions { enable_thinking: false, parse_tools: true }, 13u64)
     let completed_missing = 0u64
     for id in missing_close_ids {
         let d = p_missing.push_token(tok_a, id, tools.view_of())
@@ -712,7 +719,7 @@ test "streaming tool_calls stays invariant across distinct BPE token boundaries 
     let ws_ids: Vec<u32> = [ctrl_a.tool_call_open]
     tok_a.encode_segment("\n<function=write_file>\n<parameter=path>\nc.txt\n</parameter>\n</function>\n  \t\r\n", false, mut ws_ids)
     ws_ids.push(ctrl_a.tool_call_close)
-    let p_ws = Qwen4ToolStreamParser.new(ctrl_a, false, 14u64, true)
+    let p_ws = Qwen4ToolStreamParser.new(ctrl_a, StreamOptions { enable_thinking: false, parse_tools: true }, 14u64)
     let completed_ws = 0u64
     for id in ws_ids {
         let d = p_ws.push_token(tok_a, id, tools.view_of())
@@ -750,7 +757,7 @@ test "HTTP stop sequence halts thinking with cached_tokens and max_tokens=0 non-
                             cached_tokens: 5u64,
                         })
                         w.wake()
-                        engine.EngineRequest.drop_unused(move req)
+                        engine.Request.drop_unused(move req)
                         continue
                     }
                     let out_ids: Vec<u32> = []
@@ -767,7 +774,7 @@ test "HTTP stop sequence halts thinking with cached_tokens and max_tokens=0 non-
                         cached_tokens: 19u64,
                     })
                     w.wake()
-                    engine.EngineRequest.drop_unused(move req)
+                    engine.Request.drop_unused(move req)
                 }
             }
 

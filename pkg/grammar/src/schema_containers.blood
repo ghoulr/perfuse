@@ -2,7 +2,7 @@ namespace grammar
 
 priv fn schema_count_between(
     s: std.json.Cursor, count: u64, min_key: str, max_key: str, minimum: u64 = 0u64,
-) -> bool fails { std.json.Bad, GrammarError } {
+) -> bool fails { std.json.Bad, Error } {
     if s.get_field(min_key)? is .Some(bound) {
         if schema_count_compare(count, bound)? is .Less { return false }
     } else if count < minimum {
@@ -24,7 +24,7 @@ priv fn schema_has_keys(value: std.json.Cursor, required: std.json.Cursor) -> bo
 
 priv fn schema_dependencies(
     scope: SchemaScope, s: std.json.Cursor, value: std.json.Cursor, depth: u64, mut result: Evaluation,
-) -> bool fails { std.json.Bad, GrammarError } {
+) -> bool fails { std.json.Bad, Error } {
     if scope.validation && s.get_field("required")? is .Some(required) {
         if !schema_has_keys(value, required)? { return false }
     }
@@ -71,7 +71,7 @@ priv fn member_matches(
 
 priv fn schema_object_matches(
     scope: SchemaScope, s: std.json.Cursor, value: std.json.Cursor, depth: u64, mut result: Evaluation,
-) -> bool fails { std.json.Bad, GrammarError } {
+) -> bool fails { std.json.Bad, Error } {
     if !schema_dependencies(scope, s, value, depth, mut result)? { return false }
     let names = schema_keyword(s, "propertyNames", scope.applicator)?
     let properties = schema_keyword(s, "properties", scope.applicator)?
@@ -148,7 +148,7 @@ priv fn item_matches(
 
 priv fn schema_array_matches(
     scope: SchemaScope, s: std.json.Cursor, value: std.json.Cursor, depth: u64, mut result: Evaluation,
-) -> bool fails { std.json.Bad, GrammarError } {
+) -> bool fails { std.json.Bad, Error } {
     let legacy = scope.draft7 || scope.draft2019
     let prefix = schema_keyword(s, "prefixItems", scope.applicator && !legacy)?
     let items = schema_keyword(s, "items", scope.applicator)?
@@ -212,7 +212,7 @@ priv fn schema_array_matches(
 
 priv fn schema_array_counts(
     scope: SchemaScope, s: std.json.Cursor, count: u64, has_contains: bool, matches: u64,
-) -> bool fails { std.json.Bad, GrammarError }
+) -> bool fails { std.json.Bad, Error }
     requires matches <= count && (has_contains || matches == 0u64)
 {
     if scope.validation && !schema_count_between(s, count, "minItems", "maxItems")? { return false }
@@ -223,7 +223,7 @@ priv fn schema_array_counts(
 
 priv fn schema_container(
     scope: SchemaScope, s: std.json.Cursor, value: std.json.Cursor, depth: u64, mut result: Evaluation,
-) fails { std.json.Bad, GrammarError }
+) fails { std.json.Bad, Error }
     requires result.valid
 {
     match value.kind()? {

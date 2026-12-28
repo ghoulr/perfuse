@@ -99,10 +99,7 @@ priv fn bit_allowed(mask: [u32], id: u32) -> bool {
 }
 
 priv fn alloc_mask(m: Matcher) -> Vec<u32> {
-    let n = m.mask_words().to_u64()
-    let v: Vec<u32> = Vec.with_capacity(n)
-    for _ in 0u64..n { v.push(0u32) }
-    v
+    Vec.filled(m.mask_words().to_u64(), 0u32)
 }
 
 /// Verifies a full token sequence against a Matcher: every token MUST be allowed by `fill_mask`
@@ -115,7 +112,7 @@ priv fn verify_sequence(mut m: Matcher, tokens: [u32], eos_id: u32, expect_compl
         if !bit_allowed(mask.view_of(), tid) {
             return false
         }
-        let ok = try { m.advance(tid)?; true } catch { _ => false }
+        let ok = (try m.advance(tid)).is_ok()
         if !ok { return false }
     }
     m.fill_mask(mut mask.items.slice_mut(0u64, words))
@@ -123,7 +120,7 @@ priv fn verify_sequence(mut m: Matcher, tokens: [u32], eos_id: u32, expect_compl
         if !m.can_stop() || !bit_allowed(mask.view_of(), eos_id) {
             return false
         }
-        let ok = try { m.advance(eos_id)?; true } catch { _ => false }
+        let ok = (try m.advance(eos_id)).is_ok()
         ok && m.is_finished()
     } else {
         true
@@ -180,6 +177,33 @@ test "json_object accepts nested JSON, UTF-8, escapes, and rejects invalid struc
     assert !bit_allowed(mask.view_of(), 258u32) // '}\n' forbidden in compact JSON
     assert !bit_allowed(mask.view_of(), 262u32) // '}x' MUST be forbidden!
     assert !bit_allowed(mask.view_of(), eos)    // premature EOS inside '{' forbidden
+
+    // Rejecting the second byte of '}x' must not commit the first one.
+    assert (try m3.advance(262u32)).is_err()
+    assert !m3.can_stop()
+    assert verify_sequence(mut m3, [125u32], eos, true)
+}
+
+test "control tokens and EOS cannot set padding bits in the last vocabulary word" {
+    let tok = make_test_tokenizer()?
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(tok, 310u32, [301u32, 319u32]))
+    let b = Builder.new()
+    let (root, start, end) = b.new_rule()
+    b.add_token(start, 307u32, end)
+    b.add_token(start, 319u32, end)
+    let m = Matcher.new(move vocab, b.finalize(root))
+    defer Matcher.close(move m)
+    let mask = alloc_mask(m)
+    let words = mask.len()
+    m.fill_mask(mut mask.slice_mut(0, words))
+    assert !bit_allowed(mask.view_of(), 319u32)
+    assert (try m.advance(319u32)).is_err()
+    m.advance(307u32)?
+    m.fill_mask(mut mask.slice_mut(0, words))
+    assert !bit_allowed(mask.view_of(), 319u32)
+    assert (try m.advance(319u32)).is_err()
+    m.advance(301u32)?
+    assert m.is_finished()
 }
 
 test "json_schema covers properties, required, additionalProperties, arrays, enum, const, multi-type, anyOf/oneOf, pattern, and recursive $ref" {
@@ -635,13 +659,7 @@ test "regression: regex non-ASCII class, control byte escaping, nested quantifie
     let words = mask.len()
     m_str.fill_mask(mut mask.items.slice_mut(0u64, words))
     assert bit_allowed(mask.view_of(), 0x7Fu32) // RFC 8259 allows raw 0x7F
-    let cp = m_str.checkpoint()
-    for b in 0u32..256u32 {
-        let mask_ok = bit_allowed(mask.view_of(), b)
-        let adv_ok = try { m_str.advance(b)?; true } catch { _ => false }
-        assert mask_ok == adv_ok
-        m_str.rollback(cp)
-    }
+    assert_mask_advance_parity(mut m_str, mask.view_of(), 256u32)
 }
 
 test "regression: Qwen4 tool parameters share root $defs and enforce string pattern/length constraints" {
@@ -887,7 +905,7 @@ priv fn assert_mask_advance_parity(mut m: Matcher, mask: [u32], vocab_size: u32)
     let cp = m.checkpoint()
     for tid in 0u32..vocab_size {
         let mask_ok = bit_allowed(mask, tid)
-        let adv_ok = try { m.advance(tid)?; true } catch { _ => false }
+        let adv_ok = (try m.advance(tid)).is_ok()
         assert mask_ok == adv_ok
         m.rollback(cp)
     }
@@ -996,7 +1014,7 @@ test "regression: raw vocab bytes preserve literal U+FFFD, gaps, special flags, 
     assert_mask_advance_parity(mut m_think, th_mask.view_of(), vocab_size)
 
     // Custom raw-byte grammar matching 0xC0 stays consistent between fill_mask and advance.
-    let gb = GrammarBuilder.new()
+    let gb = Builder.new()
     let (r_raw, r_start, r_acc) = gb.new_rule()
     gb.add_byte(r_start, 0xC0u8, r_acc)
     let m_raw = Matcher.new(vocab.share(), gb.finalize(r_raw))
@@ -1004,7 +1022,7 @@ test "regression: raw vocab bytes preserve literal U+FFFD, gaps, special flags, 
     assert verify_sequence(mut m_raw, [0xC0u32], eos, true)
 }
 
-priv fn schema_accepts(vocab: std.sync.Shared<VocabIndex>, eos: u32, schema: str, input: str) -> bool fails { GrammarError } {
+priv fn schema_accepts(vocab: std.sync.Shared<VocabIndex>, eos: u32, schema: str, input: str) -> bool fails { Error } {
     let g = compile_json_schema(schema)?
     let m = Matcher.new(vocab.share(), move g)
     defer Matcher.close(move m)
@@ -1404,7 +1422,7 @@ test "forced_prefix only emits uniquely-allowed non-terminating tokens, preserve
     // 1. Exact literal grammar `"a": 1` with BPE ambiguity at `"` vs `": "` (token 256):
     // must force `"` and `a`, then STOP before the second `"` because both token 34 (`"`)
     // and token 256 (`": `) are legal!
-    let gb = GrammarBuilder.new()
+    let gb = Builder.new()
     let (r_ambig, s_ambig, a_ambig) = gb.new_rule()
     let end_ambig = gb.add_literal_str(s_ambig, "\"a\": 1")
     gb.add_eps(end_ambig, a_ambig)
@@ -1497,7 +1515,7 @@ test "forced_prefix only emits uniquely-allowed non-terminating tokens, preserve
     assert m_th.in_thinking()
 
     // 4. Cache eviction across > MAX_CACHE_ENTRIES distinct states stays bit-for-bit accurate.
-    let gb_long = GrammarBuilder.new()
+    let gb_long = Builder.new()
     let (r_long, s_long, a_long) = gb_long.new_rule()
     let cur_long = s_long
     let long_toks: Vec<u32> = []

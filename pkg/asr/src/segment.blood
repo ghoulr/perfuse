@@ -10,7 +10,10 @@ priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
     if a >= b { a - b } else { b - a }
 }
 
-priv fn frame_mean_abs(pcm: [u8], start_sample: u64) -> u64 {
+priv fn frame_mean_abs(pcm: [u8], start_sample: u64) -> u64
+    requires start_sample <= pcm.len() / PCM16_BYTES_PER_SAMPLE && pcm.len() / PCM16_BYTES_PER_SAMPLE - start_sample >= SEGMENT_FRAME_SAMPLES
+    ensures { energy => energy <= 32768 }
+{
     let sum = 0u64
     let byte_off = start_sample * PCM16_BYTES_PER_SAMPLE
     for _ in 0u64..SEGMENT_FRAME_SAMPLES {
@@ -61,7 +64,10 @@ priv fn pick_cut_len(pcm: [u8], base_sample: u64, lo_f: u64, hi_f: u64, target_s
     best_cut_f * SEGMENT_FRAME_SAMPLES
 }
 
-priv fn next_segment_end(pcm: [u8], start: u64, total: u64) -> u64 {
+priv fn next_segment_end(pcm: [u8], start: u64, total: u64) -> u64
+    requires start < total && total <= pcm.len() / PCM16_BYTES_PER_SAMPLE
+    ensures { end => start < end && end <= total && end - start <= COHERE_MAX_AUDIO_SAMPLES }
+{
     let rem = total - start
     if rem <= COHERE_MAX_AUDIO_SAMPLES {
         return total
@@ -137,12 +143,7 @@ pub fn transcribe_pcm16(
     cancelled: () -> bool,
 ) -> str needs { Backend } fails { Error } {
     let total = pcm16_sample_count(pcm)?
-    if total <= COHERE_MAX_AUDIO_SAMPLES {
-        return Backend.transcribe(pcm, language, mode, cancelled)?
-    }
-
-    let est = (total + COHERE_MAX_AUDIO_SAMPLES - 1u64) / COHERE_MAX_AUDIO_SAMPLES
-    let parts: Vec<str> = Vec.with_capacity(est)
+    let parts: Vec<str> = []
     let start = 0u64
     while start < total {
         if cancelled() {
@@ -151,6 +152,7 @@ pub fn transcribe_pcm16(
         let end = next_segment_end(pcm, start, total)
         let slice = pcm[start * PCM16_BYTES_PER_SAMPLE..end * PCM16_BYTES_PER_SAMPLE]
         let text = Backend.transcribe(slice, language, mode, cancelled)?
+        if start == 0 && end == total { return text }
         parts.push(text)
         start = end
     }

@@ -103,13 +103,9 @@ priv fn validate_structured_options_for_tools(
             if tools.is_empty() {
                 fail Error.BadRequest { msg: "'tool_choice' forced function '$name' requires non-empty 'tools'" }
             }
-            let found = false
-            for t in tools {
-                if t.name == name {
-                    found = true
-                    break
-                }
-            }
+            let found = for t in tools {
+                if t.name == name { break true }
+            } else { false }
             if !found {
                 fail Error.BadRequest { msg: "'tool_choice' references unknown function '$name'" }
             }
@@ -276,7 +272,7 @@ pub fn extract_tool_defs(tools: [ToolSchema]) -> Vec<grammar.ToolDef> fails { Er
     defs
 }
 
-priv fn map_grammar_error(err: grammar.GrammarError) -> Error {
+priv fn map_grammar_error(err: grammar.Error) -> Error {
     match err {
         .InvalidSchema { msg } => Error.BadRequest { msg: msg.clone() }
         .UnsupportedSchema { msg } => Error.BadRequest { msg: msg.clone() }
@@ -293,38 +289,31 @@ pub fn compile_json_structured_matcher(
     allow_thinking: bool,
     think_close_id: u32,
 ) -> Option<grammar.Matcher> fails { Error } {
-    let compiled_res: Result<grammar.CompiledGrammar, Error> = match spec {
+    errdefer std.sync.Shared.release(move vocab)
+    let compiled = match spec {
         .None => {
             std.sync.Shared.release(move vocab)
             return .None
         }
-        .JsonObject => {
-            Result<grammar.CompiledGrammar, Error>.Ok(
-                grammar.compile_json_object(allow_thinking, think_close_id)
-            )
+        .JsonObject => grammar.compile_json_object(allow_thinking, think_close_id)
+        .JsonSchema { schema_json, .. } => try {
+            grammar.compile_json_schema(schema_json, allow_thinking, think_close_id)?
+        } catch {
+            e => fail map_grammar_error(e)
         }
-        .JsonSchema { schema_json, .. } => {
-            try {
-                Result<grammar.CompiledGrammar, Error>.Ok(
-                    grammar.compile_json_schema(schema_json, allow_thinking, think_close_id)?
-                )
-            } catch {
-                e => Result<grammar.CompiledGrammar, Error>.Err(map_grammar_error(e))
-            }
-        }
-        .ToolRequired | .ToolFunction { .. } => {
-            Result<grammar.CompiledGrammar, Error>.Err(Error.BadRequest {
-                msg: "forced tool calls are only supported on Qwen4 models",
-            })
+        .ToolRequired | .ToolFunction { .. } => fail Error.BadRequest {
+            msg: "forced tool calls are only supported on Qwen4 models",
         }
     }
-    match move compiled_res {
-        .Ok(compiled) => Option<grammar.Matcher>.Some(grammar.Matcher.new(move vocab, move compiled))
-        .Err(err) => {
-            std.sync.Shared.release(move vocab)
-            fail err
-        }
+    .Some(grammar.Matcher.new(move vocab, move compiled))
+}
+
+priv fn selected_tool_defs(tools: [ToolSchema], forced_name: Option<str>) -> Vec<grammar.ToolDef> fails { Error } {
+    let .Some(target) = forced_name else { return extract_tool_defs(tools)? }
+    for t in tools {
+        if t.name == target { return [extract_single_tool_def(t)?] }
     }
+    fail Error.BadRequest { msg: "forced tool '$target' is not defined in 'tools'" }
 }
 
 /// Compiles Qwen4 forced tool-call grammar constraints into a `grammar.Matcher`.
@@ -335,39 +324,14 @@ pub fn compile_qwen4_tool_matcher(
     ctrl: tokenizer.Qwen4ControlIds,
     enable_thinking: bool,
 ) -> Option<grammar.Matcher> fails { Error } {
-    let compiled_res: Result<grammar.CompiledGrammar, Error> = try {
-        let defs: Vec<grammar.ToolDef> = match forced_name {
-            .Some(target) => {
-                let one: Vec<grammar.ToolDef> = []
-                for t in tools {
-                    if t.name == target {
-                        one.push(extract_single_tool_def(t)?)
-                        break
-                    }
-                }
-                if one.is_empty() {
-                    fail Error.BadRequest { msg: "forced tool '$target' is not defined in 'tools'" }
-                }
-                one
-            }
-            .None => extract_tool_defs(tools)?
-        }
-        let g = try {
-            grammar.compile_qwen4_tool_call(defs.view_of(), forced_name, ctrl, enable_thinking)?
-        } catch {
-            ge => fail map_grammar_error(ge)
-        }
-        Result<grammar.CompiledGrammar, Error>.Ok(move g)
+    errdefer std.sync.Shared.release(move vocab)
+    let defs = selected_tool_defs(tools, forced_name)?
+    let compiled = try {
+        grammar.compile_qwen4_tool_call(defs.view_of(), forced_name, ctrl, enable_thinking)?
     } catch {
-        e => Result<grammar.CompiledGrammar, Error>.Err(e)
+        e => fail map_grammar_error(e)
     }
-    match move compiled_res {
-        .Ok(compiled) => Option<grammar.Matcher>.Some(grammar.Matcher.new(move vocab, move compiled))
-        .Err(err) => {
-            std.sync.Shared.release(move vocab)
-            fail err
-        }
-    }
+    .Some(grammar.Matcher.new(move vocab, move compiled))
 }
 
 /// Lazily initialized shared VocabIndex cache so unconstrained servers pay zero startup/memory cost.
@@ -378,8 +342,7 @@ pub linear struct VocabCache {
 }
 
 pub fn VocabCache.new(vocab_size: u32 = 0u32, eos_ids: [u32] = []) -> VocabCache {
-    let eos: Vec<u32> = []
-    for e in eos_ids { eos.push(e) }
+    let eos = [e for e in eos_ids]
     VocabCache { vocab_size, eos_ids: eos, index: .None }
 }
 

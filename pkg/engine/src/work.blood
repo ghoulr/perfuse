@@ -29,9 +29,9 @@ priv fn next_work(
     cache: EngineCache,
     capacity: u64,
     has_pending: bool,
-) -> NextWork needs { EngineNotifier } {
+) -> NextWork needs { Notifier } {
     let w = NextWork {
-        speech: EngineNotifier.speech_active(),
+        speech: Notifier.speech_active(),
         vision_active: cache.vision_grid > 0u64,
         pending: has_pending,
     }
@@ -58,16 +58,16 @@ priv fn next_work(
             }
         }
     }
-    if adm.has {
-        let n = waiting[adm.first].all_tokens.len()
-        let tokens = waiter_work(mut waiting[adm.first], cache)
+    if adm.first is .Some(first) {
+        let n = waiting[first].all_tokens.len()
+        let tokens = waiter_work(mut waiting[first], cache)
         let start = n - tokens
-        let end = ready_prefill_end(waiting[adm.first], start, cache)
+        let end = ready_prefill_end(waiting[first], start, cache)
         if end > start {
-            if waiting[adm.first].sampling.temperature == 0.0f32 { w.isolated = true }
+            if waiting[first].sampling.temperature == 0.0f32 { w.isolated = true }
             w.add_prefill(start, end - start)
         }
-        if (end <= start && !waiting[adm.first].media_pending) || waiting[adm.first].pending_error.is_some() { w.retire = true }
+        if (end <= start && !waiting[first].media_pending) || waiting[first].pending_error.is_some() { w.retire = true }
     }
     w.isolated = w.isolated && cache.policy.needs_state_anchor()
     w
@@ -95,9 +95,9 @@ priv fn decode_due_after_chunk(wait_us: u64, w: NextWork, timing: core.StepTimeM
     wait_us + next_us >= limit
 }
 
-priv fn decode_wait_us(h: RoundHistory) -> u64 needs { EngineNotifier } {
+priv fn decode_wait_us(h: RoundHistory) -> u64 needs { Notifier } {
     if h.decode_wait_ns == 0u64 { return 0u64 }
-    elapsed_ns(h.decode_wait_ns, EngineNotifier.schedule_now_ns()) / 1000u64
+    elapsed_ns(h.decode_wait_ns, Notifier.schedule_now_ns()) / 1000u64
 }
 
 priv fn observe_round(mut h: RoundHistory, us: u64, switch_us: u64 = 0u64, contended: bool = false) {
@@ -174,7 +174,7 @@ priv fn prefer_round(w: NextWork, h: RoundHistory, timing: core.StepTimeModel, b
     h.spent_us < window && h.round_us <= window - h.spent_us
 }
 
-priv fn trace_choice(w: NextWork, mode: str, budget: u64, prediction: u64, actual: u64) needs { EngineNotifier } {
-    if !EngineNotifier.trace_plans() { return }
-    EngineNotifier.log_timing("perfuse: plan mode=$mode decode=${w.decode} kv=${w.decode_kv} prefill=${w.prefill} prefix=${w.prefill_kv} candidates=${w.candidates} speech=${w.speech} budget=$budget predicted_us=$prediction elapsed_us=$actual")
+priv fn trace_choice(w: NextWork, mode: str, budget: u64, prediction: u64, actual: u64) needs { Notifier } {
+    if !Notifier.trace_plans() { return }
+    Notifier.log_timing("perfuse: plan mode=$mode decode=${w.decode} kv=${w.decode_kv} prefill=${w.prefill} prefix=${w.prefill_kv} candidates=${w.candidates} speech=${w.speech} budget=$budget predicted_us=$prediction elapsed_us=$actual")
 }

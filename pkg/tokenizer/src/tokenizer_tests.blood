@@ -46,13 +46,17 @@ test "pretokenize matches Unicode letter, number, and mark rules across Thai and
     assert pretokenize_pieces("a\u{00A0} b\u{3000}1") == ["a", "\u{00A0}", " b", "\u{3000}", "1"]
 }
 
-test "complete_utf8_prefix holds trailing incomplete multibyte char" {
-    // '你' = E4 BD A0
-    let partial: Vec<u8> = [97u8, 0xE4u8, 0xBDu8]
-    assert complete_utf8_prefix(partial.view_of()) == 1u64
-
-    let full: Vec<u8> = [97u8, 0xE4u8, 0xBDu8, 0xA0u8]
-    assert complete_utf8_prefix(full.view_of()) == 4u64
+test "stream decoder buffers partial scalars and immediately emits invalid prefixes" {
+    let tok = make_test_tokenizer([], [], [])?
+    let d = StreamDecoder.new(false)
+    assert d.push(tok, 0xE4) == ""
+    assert d.push(tok, 0xBD) == ""
+    assert d.push(tok, 0xA0) == "你"
+    assert d.push(tok, 0xED) == ""
+    assert d.push(tok, 0xA0) == tok.decode([0xED, 0xA0], false)
+    assert d.flush() == ""
+    assert d.push(tok, 0xF0) == ""
+    assert d.flush() == tok.decode([0xF0], false)
 }
 
 priv fn push_utf8_cp_test(mut out: std.bytes.Bytes, cp: u32) {
@@ -156,6 +160,11 @@ priv fn make_test_tokenizer(
     let raw = w.finish()
     let rb: [u8] = raw
     Tokenizer.from_json_bytes(rb)?
+}
+
+test "token IDs outside u32 are rejected before building dense tables" {
+    assert (try make_test_tokenizer([(4294967296, "<special>")], [], [])).is_err()
+    assert (try make_test_tokenizer([], [("ab", 4294967296)], [])).is_err()
 }
 
 priv fn make_bpe_test_tokenizer() -> Tokenizer fails { core.EngineError } {
@@ -298,6 +307,27 @@ test "TokenCache speeds multi-turn Qwen4 chat identically and enforces byte/entr
     assert st3.entries <= 4u64 && st3.used_bytes <= 2048u64
 }
 
+test "TokenCache hits refresh LRU order across shared handles without replacing prior output" {
+    let tok = make_bpe_test_tokenizer()?
+    let cache = TokenCache.new(2, 2048)
+    defer cache.release()
+    let peer = cache.share()
+    defer peer.release()
+    let a = "first cacheable segment with hello"
+    let b = "second cacheable segment with hello"
+    let c = "third cacheable segment with hello"
+    let ids = cache.encode(tok, a)
+    let _ = cache.encode(tok, b)
+    let out: Vec<u32> = [42]
+    peer.encode_segment(tok, a, true, mut out)
+    assert out[0] == 42 && out.slice(1, out.len()) == ids
+    let _ = cache.encode(tok, c)
+    assert peer.encode(tok, a) == ids
+    let _ = peer.encode(tok, b)
+    let stats = cache.stats()
+    assert stats.hits == 2 && stats.misses == 4 && stats.entries == 2
+}
+
 priv fn make_non_topological_bpe_tokenizer() -> Tokenizer fails { core.EngineError } {
     // Non-topological ranks: rank(aa, a) = 0 < rank(a, a) = 1.
     make_test_tokenizer([], [("aa", 256u64), ("aaa", 257u64)], ["aa a", "a a"])?
@@ -338,8 +368,9 @@ test "encode_chat_qwen3_with_hints matches format_chat_qwen3 and emits exact pre
     let no_sys: Vec<ChatMessage> = [
         ChatMessage { role: "user", content: "hello aaaaabaa" },
     ]
-    let enc_no_sys = encode_chat_qwen3_with_hints(tok, no_sys.view_of(), false, false)
-    assert enc_no_sys.token_ids == tok.encode(format_chat_qwen3(no_sys.view_of(), false, false))
+    let plain = Qwen3EncodeOptions {}
+    let enc_no_sys = encode_chat_qwen3_with_hints(tok, no_sys.view_of(), plain)
+    assert enc_no_sys.token_ids == tok.encode(format_chat_qwen3(no_sys.view_of(), plain))
     assert enc_no_sys.prefix_hints.is_empty()
 
     // 2. System-only preamble -> 1 hint at exact end of leading system turn.
@@ -348,8 +379,8 @@ test "encode_chat_qwen3_with_hints matches format_chat_qwen3 and emits exact pre
         ChatMessage { role: "system", content: sys_text.clone() },
         ChatMessage { role: "user", content: "hello" },
     ]
-    let enc_sys = encode_chat_qwen3_cached_with_hints(cache, tok, with_sys.view_of(), false, false)
-    assert enc_sys.token_ids == tok.encode(format_chat_qwen3(with_sys.view_of(), false, false))
+    let enc_sys = encode_chat_qwen3_cached_with_hints(cache, tok, with_sys.view_of(), plain)
+    assert enc_sys.token_ids == tok.encode(format_chat_qwen3(with_sys.view_of(), plain))
     assert enc_sys.prefix_hints.len() == 1u64
     let h0 = enc_sys.prefix_hints[0]
     assert h0 > 0u64 && h0 < enc_sys.token_ids.len()
@@ -363,9 +394,10 @@ test "encode_chat_qwen3_with_hints matches format_chat_qwen3 and emits exact pre
         ChatMessage { role: "assistant", content: "hello answer one" },
         ChatMessage { role: "user", content: "second turn" },
     ]
-    let enc_multi = encode_chat_qwen3_cached_with_hints(cache, tok, multi.view_of(), true, true)
-    let enc_multi_uncached = encode_chat_qwen3_with_hints(tok, multi.view_of(), true, true)
-    assert enc_multi.token_ids == tok.encode(format_chat_qwen3(multi.view_of(), true, true))
+    let vision = Qwen3EncodeOptions { enable_thinking: true, vl: true }
+    let enc_multi = encode_chat_qwen3_cached_with_hints(cache, tok, multi.view_of(), vision)
+    let enc_multi_uncached = encode_chat_qwen3_with_hints(tok, multi.view_of(), vision)
+    assert enc_multi.token_ids == tok.encode(format_chat_qwen3(multi.view_of(), vision))
     assert enc_multi.token_ids == enc_multi_uncached.token_ids
     assert enc_multi.prefix_hints == enc_multi_uncached.prefix_hints
     assert enc_multi.prefix_hints.len() == 2u64

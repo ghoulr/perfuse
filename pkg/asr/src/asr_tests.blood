@@ -60,6 +60,11 @@ test "parse_multipart handles LF-only delimiters and rejects missing file, empty
     let sp = parse_multipart("multipart/form-data; boundary=b0", pre_bytes)?
     assert sp.has_file && sp.file_len == 4u64 && sp.filename == "p.wav"
 
+    // Embedded CRLF separators and near-delimiters belong to the LF-delimited file.
+    let mixed = b"--b1\nContent-Disposition: form-data; name=file\n\nWAVE\r\n\r\n--b1x\n--b1--"
+    let file = parse_multipart("multipart/form-data; boundary=b1", mixed)?
+    assert std.bytes.eq(mixed[file.file_offset..file.file_offset + file.file_len], b"WAVE\r\n\r\n--b1x")
+
     let no_file = make_multipart("b2", "cohere-transcribe-2.0", "", b"", .None)
     assert (try parse_multipart("multipart/form-data; boundary=b2", no_file.view_of())).is_err()
 

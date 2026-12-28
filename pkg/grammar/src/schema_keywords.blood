@@ -2,7 +2,7 @@ namespace grammar
 
 // Check keyword shapes independently of the instance, including branches
 // that evaluation can short-circuit. Unknown extensions are annotations.
-priv fn check_schema_keywords(s: std.json.Cursor) fails { std.json.Bad, GrammarError } {
+priv fn check_schema_keywords(s: std.json.Cursor) fails { std.json.Bad, Error } {
     let fields = s
     while fields.next_field()? is .Some(field) {
         let key = field.key_str()?
@@ -27,7 +27,7 @@ priv fn check_schema_keywords(s: std.json.Cursor) fails { std.json.Bad, GrammarE
             "dependentRequired" => {
                 let map = v
                 while map.next_field()? is .Some(entry) {
-                    if !unique_names(entry.value)? { fail GrammarError.InvalidSchema { msg: "invalid dependentRequired array" } }
+                    if !unique_names(entry.value)? { fail Error.InvalidSchema { msg: "invalid dependentRequired array" } }
                 }
                 true
             }
@@ -36,7 +36,7 @@ priv fn check_schema_keywords(s: std.json.Cursor) fails { std.json.Bad, GrammarE
                 let map = v
                 while map.next_field()? is .Some(entry) {
                     if !schema_pattern_valid(entry.key_str()?) {
-                        fail GrammarError.InvalidSchema { msg: "invalid patternProperties regular expression" }
+                        fail Error.InvalidSchema { msg: "invalid patternProperties regular expression" }
                     }
                 }
                 true
@@ -50,7 +50,7 @@ priv fn check_schema_keywords(s: std.json.Cursor) fails { std.json.Bad, GrammarE
             "$$ref" | "$$dynamicRef" | "$$comment" => v.kind()? is .Str
             _ => true
         }
-        if !ok { fail GrammarError.InvalidSchema { msg: "invalid value of schema keyword '$key'" } }
+        if !ok { fail Error.InvalidSchema { msg: "invalid value of schema keyword '$key'" } }
     }
 }
 

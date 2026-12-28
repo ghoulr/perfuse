@@ -190,9 +190,13 @@ test "transcribe_pcm16 preserves short clips, sequences long clips, and handles 
     assert res_cancel is .Err(Error.Unavailable { .. })
     assert std.sync.Shared.with_mutex(st_cancel, { s => s.calls }) == 1u64
 
-    // 3b. Pre-cancelled long recording exits immediately without invoking backend.
+    // 3b. Pre-cancelled recordings never reach the backend, even for a single segment.
     let st_pre = std.sync.Shared.new_mutex(MockSegState {})
     defer std.sync.Shared.release_mutex(move st_pre)
+    let short_pre = provide { MockSegBackend(st_pre) } {
+        try transcribe_pcm16(pcm_long.view_of()[..32000], "auto", "clean", { => true })
+    }
+    assert short_pre is .Err(Error.Unavailable { .. })
     let res_pre = provide { MockSegBackend(st_pre) } {
         try transcribe_pcm16(pcm_long.view_of(), "auto", "clean", { => true })
     }
