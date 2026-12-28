@@ -168,6 +168,10 @@ int32_t perfuse_cuda_configure_gpu_kv_blocks(uint64_t handle, uint32_t gpu_kv_bl
 int32_t perfuse_cuda_configure_eos_tokens(uint64_t handle, const uint32_t* eos_ids_ptr, size_t eos_ids_len);
 int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionConfig* config);
 int32_t perfuse_cuda_supports_images(uint64_t handle);
+uint64_t perfuse_cuda_vision_workspace_growth(uint64_t handle, uint32_t tokens);
+/* One in-flight encode per model. Check capacity before submitting. The input
+ * is copied before return. Poll ready (0 pending, 1 complete, -1 error) or
+ * consume directly in a forward pass. Releasing a pending lease never waits. */
 int32_t perfuse_cuda_can_encode_image(uint64_t handle);
 int32_t perfuse_cuda_encode_image(uint64_t handle, const uint8_t* data, size_t len,
                                   uint32_t rows, uint32_t cols, uint64_t* out_id);
@@ -282,6 +286,8 @@ int32_t perfuse_cuda_collect_step(
     uint32_t* out_tokens_ptr,
     size_t out_tokens_len
 );
+
+uint64_t perfuse_cuda_last_step_gpu_us(uint64_t handle);
 
 int32_t perfuse_cuda_execute_step(
     uint64_t handle,
@@ -504,9 +510,35 @@ int32_t perfuse_cuda_submit_speculative_round(
     uint32_t* out_slot
 );
 
+// Read back packed proposals while the target runs. Pass an empty span for unconstrained rounds.
+int32_t perfuse_cuda_submit_speculative_round_masked(
+    uint64_t handle,
+    const PerfuseCudaSpecSeq* seqs,
+    size_t num_seqs,
+    const int32_t* block_tables,
+    size_t block_tables_len,
+    const uint32_t* external_draft_tokens,
+    size_t external_draft_tokens_len,
+    uint32_t* out_drafts, size_t out_drafts_len,
+    uint32_t* out_slot
+);
+
 int32_t perfuse_cuda_collect_speculative_round(
     uint64_t handle,
     uint32_t slot,
+    uint32_t* out_tokens,
+    size_t out_tokens_len,
+    uint32_t* out_counts,
+    size_t out_counts_len,
+    uint32_t* out_suffix_ready,
+    size_t out_suffix_ready_len
+);
+
+// One packed vocabulary mask per verification row, including each sequence's bonus row.
+int32_t perfuse_cuda_collect_speculative_round_masked(
+    uint64_t handle,
+    uint32_t slot,
+    const uint32_t* masks, size_t masks_len,
     uint32_t* out_tokens,
     size_t out_tokens_len,
     uint32_t* out_counts,

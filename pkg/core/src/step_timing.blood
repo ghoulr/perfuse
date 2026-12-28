@@ -1,0 +1,230 @@
+namespace core
+
+/// Latency bounds (microseconds) for mixed decode+prefill steps on a single GPU.
+/// Chosen to keep decode ITL responsive without over-fragmenting fast models.
+pub const MIN_MIXED_STEP_TARGET_US: u64 = 120000u64
+pub const DEFAULT_MIXED_STEP_TARGET_US: u64 = 160000u64
+pub const MAX_MIXED_STEP_TARGET_US: u64 = 200000u64
+
+/// Minimum prefill token progress guaranteed when active decodes leave room under `hard_cap`.
+pub const MIN_ADAPTIVE_PREFILL_TOKENS: u64 = 512u64
+/// Conservative initial prefill probe when only pure-decode latency has been observed so far.
+pub const COLD_START_PREFILL_TOKENS: u64 = 256u64
+
+priv const MAX_OBSERVED_STEP_US: u64 = 60000000u64
+
+priv fn ewma_clamped(cur: u64, sample: u64) -> u64 {
+    if cur == 0u64 {
+        return sample
+    }
+    let cap = if cur > std.u64.MAX / 4u64 { std.u64.MAX } else { cur * 4u64 }
+    let bounded = std.num.min(sample, cap)
+    (cur * 3u64 + bounded + 2u64) / 4u64
+}
+
+priv fn us_to_ns_per_tok(us: u64, tokens: u64) -> u64 {
+    if us == 0u64 || tokens == 0u64 {
+        return 0u64
+    }
+    let ns = (us * 1000u64) / tokens
+    std.num.max(1u64, ns)
+}
+
+/// Learn two context scales per operation. Interpolate inside the observed
+/// range only: a noisy short sample must not extrapolate to a million tokens.
+@derive(Copy, Eq, Show)
+priv struct ContextCost {
+    low: u64 = 0u64
+    high: u64 = 0u64
+    low_cost: u64 = 0u64
+    high_cost: u64 = 0u64
+}
+
+priv fn ContextCost.record(mut c: ContextCost, kv: u64, cost: u64) {
+    if c.low_cost == 0u64 {
+        c.low = kv
+        c.low_cost = cost
+        return
+    }
+    if c.high_cost == 0u64 {
+        if kv == c.low {
+            c.low_cost = ewma_clamped(c.low_cost, cost)
+            return
+        }
+        if kv < c.low {
+            c.high = c.low
+            c.high_cost = c.low_cost
+            c.low = kv
+            c.low_cost = cost
+        } else {
+            c.high = kv
+            c.high_cost = cost
+        }
+    } else if kv <= (c.low + c.high) / 2u64 {
+        c.low = (3u64 * c.low + kv) / 4u64
+        c.low_cost = ewma_clamped(c.low_cost, cost)
+    } else {
+        c.high = (3u64 * c.high + kv + 3u64) / 4u64
+        c.high_cost = ewma_clamped(c.high_cost, cost)
+    }
+}
+
+priv fn ContextCost.estimate(c: ContextCost, kv: u64, fallback: u64) -> u64 {
+    if c.high_cost <= c.low_cost { return fallback }
+    if kv <= c.low { return c.low_cost }
+    if kv >= c.high { return c.high_cost }
+    let fraction = (kv - c.low).to_f64() / (c.high - c.low).to_f64()
+    c.low_cost + (fraction * (c.high_cost - c.low_cost).to_f64()).to_u64()
+}
+
+/// Online GPU execution-time estimator for ordinary continuous-batching steps.
+/// Separates fixed/decode step baseline cost from marginal per-token prefill cost
+/// using GPU event timings piggybacked on existing `collect_step` completions.
+@derive(Eq, Show)
+pub struct StepTimeModel {
+    priv decode_cost: ContextCost = ContextCost {}
+    priv prefill_cost: ContextCost = ContextCost {}
+    /// Smoothed pure-decode step latency in microseconds (0 = unobserved).
+    pub decode_us: u64 = 0u64
+    /// Decode batch size associated with `decode_us`.
+    pub decode_ref_seqs: u64 = 0u64
+    /// Smoothed marginal prefill latency in nanoseconds per token (0 = unobserved).
+    pub prefill_ns_per_tok: u64 = 0u64
+    /// Number of valid GPU timing observations recorded.
+    pub observations: u64 = 0u64
+}
+
+pub fn StepTimeModel.new() -> StepTimeModel {
+    StepTimeModel {}
+}
+
+/// Estimates the GPU cost (in microseconds) of running `decode_tokens` active decode
+/// sequences in an ordinary step.
+pub fn StepTimeModel.estimate_decode_us(m: StepTimeModel, decode_tokens: u64) -> u64 {
+    if decode_tokens == 0u64 {
+        return 0u64
+    }
+    if m.decode_us > 0u64 {
+        if m.decode_ref_seqs > 0u64 && decode_tokens > m.decode_ref_seqs && m.prefill_ns_per_tok > 0u64 {
+            let extra = decode_tokens - m.decode_ref_seqs
+            let extra_us = (extra * m.prefill_ns_per_tok + 999u64) / 1000u64
+            return std.u64.saturating_add(m.decode_us, extra_us)
+        }
+        return m.decode_us
+    }
+    if m.prefill_ns_per_tok > 0u64 {
+        return (decode_tokens * m.prefill_ns_per_tok + 999u64) / 1000u64
+    }
+    0u64
+}
+
+/// Estimates the marginal GPU cost (in microseconds) of `prefill_tokens` prefill tokens.
+pub fn StepTimeModel.estimate_prefill_us(m: StepTimeModel, prefill_tokens: u64) -> u64 {
+    if prefill_tokens == 0u64 || m.prefill_ns_per_tok == 0u64 {
+        return 0u64
+    }
+    (prefill_tokens * m.prefill_ns_per_tok + 999u64) / 1000u64
+}
+
+/// Estimates the total GPU duration (in microseconds) of an ordinary step with
+/// `decode_tokens` decode tokens and `prefill_tokens` prefill tokens.
+pub fn StepTimeModel.estimate_step_us(m: StepTimeModel, decode_tokens: u64, prefill_tokens: u64) -> u64 {
+    if decode_tokens == 0u64 && prefill_tokens == 0u64 {
+        return 0u64
+    }
+    if m.decode_us > 0u64 {
+        let base = m.estimate_decode_us(std.num.max(1u64, decode_tokens))
+        return std.u64.saturating_add(base, m.estimate_prefill_us(prefill_tokens))
+    }
+    m.estimate_prefill_us(decode_tokens + prefill_tokens)
+}
+
+/// Incorporates a measured GPU duration (in microseconds) for a completed ordinary step.
+/// Zero durations (e.g. mock backends without GPU timers) are ignored.
+pub fn StepTimeModel.observe(
+    mut m: StepTimeModel,
+    decode_tokens: u64,
+    prefill_tokens: u64,
+    gpu_us: u64,
+    decode_kv: u64 = 0u64,
+    prefill_kv: u64 = 0u64,
+) {
+    if gpu_us == 0u64 || (decode_tokens == 0u64 && prefill_tokens == 0u64) {
+        return
+    }
+    let sample_us = std.num.min(gpu_us, MAX_OBSERVED_STEP_US)
+    if prefill_tokens == 0u64 {
+        m.decode_us = ewma_clamped(m.decode_us, sample_us)
+        m.decode_ref_seqs = decode_tokens
+        m.decode_cost.record(decode_kv, sample_us)
+    } else if prefill_tokens < COLD_START_PREFILL_TOKENS && (m.decode_us == 0u64 || m.prefill_ns_per_tok > 0u64) {
+        // Launch and graph setup dominate tiny tails. Do not extrapolate them to a full chunk.
+    } else if m.decode_us > 0u64 {
+        let base_seqs = std.num.max(1u64, decode_tokens)
+        let base = m.at_context(decode_kv, prefill_kv).estimate_decode_us(base_seqs)
+        if sample_us > base {
+            let marginal_us = sample_us - base
+            let ns = us_to_ns_per_tok(marginal_us, prefill_tokens)
+            m.prefill_cost.record(prefill_kv, ns)
+            m.prefill_ns_per_tok = ewma_clamped(m.prefill_ns_per_tok, ns)
+        } else {
+            // Observed step finished faster than the stale decode baseline; relax baseline downward.
+            m.decode_us = ewma_clamped(m.decode_us, sample_us)
+            m.decode_ref_seqs = base_seqs
+            if m.prefill_ns_per_tok == 0u64 {
+                let ns = us_to_ns_per_tok(sample_us, decode_tokens + prefill_tokens)
+                m.prefill_ns_per_tok = ns
+            }
+        }
+    } else {
+        // No pure-decode baseline yet (e.g. speculative decode handles pure decode); track total slope.
+        let ns = us_to_ns_per_tok(sample_us, decode_tokens + prefill_tokens)
+        m.prefill_cost.record(prefill_kv, ns)
+        m.prefill_ns_per_tok = ewma_clamped(m.prefill_ns_per_tok, ns)
+    }
+    m.observations += 1u64
+}
+
+/// Computes the adaptive total token budget for an ordinary step, sharing one budget
+/// across active decodes, waiting admissions, and running prefills:
+/// - Idle or pure-prefill (`active_decodes == 0`): returns `hard_cap` (full throughput).
+/// - Unobserved (`observations == 0`): returns `hard_cap` (preserves default behavior).
+/// - Active decodes present: sizes the prefill share to keep mixed-step latency bounded,
+///   never exceeds `hard_cap`, and always guarantees forward prefill progress when room exists.
+pub fn StepTimeModel.adaptive_step_budget(
+    m: StepTimeModel,
+    active_decodes: u64,
+    hard_cap: u64,
+) -> u64 {
+    if hard_cap == 0u64 || active_decodes == 0u64 || m.observations == 0u64 || active_decodes >= hard_cap {
+        return hard_cap
+    }
+    let max_prefill = hard_cap - active_decodes
+    let min_prefill = std.num.min(MIN_ADAPTIVE_PREFILL_TOKENS, max_prefill)
+    if m.prefill_ns_per_tok == 0u64 {
+        let probe = std.num.clamp(COLD_START_PREFILL_TOKENS, min_prefill, max_prefill)
+        return active_decodes + probe
+    }
+    let slack_us = if m.decode_us > 0u64 {
+        let dec_us = m.estimate_decode_us(active_decodes)
+        let target_us = std.num.clamp(dec_us * 2u64, MIN_MIXED_STEP_TARGET_US, MAX_MIXED_STEP_TARGET_US)
+        if target_us > dec_us { target_us - dec_us } else { 0u64 }
+    } else {
+        let dec_est = m.estimate_decode_us(active_decodes)
+        if DEFAULT_MIXED_STEP_TARGET_US > dec_est { DEFAULT_MIXED_STEP_TARGET_US - dec_est } else { 0u64 }
+    }
+    let raw_prefill = (slack_us * 1000u64) / m.prefill_ns_per_tok
+    let prefill_tokens = std.num.clamp(raw_prefill, min_prefill, max_prefill)
+    active_decodes + prefill_tokens
+}
+
+
+/// Apply measured KV costs to the existing latency and progress bounds.
+pub fn StepTimeModel.at_context(m: StepTimeModel, decode_kv: u64, prefill_kv: u64) -> StepTimeModel {
+    StepTimeModel {
+        decode_us: m.decode_cost.estimate(decode_kv, m.decode_us),
+        decode_ref_seqs: m.decode_ref_seqs,
+        prefill_ns_per_tok: m.prefill_cost.estimate(prefill_kv, m.prefill_ns_per_tok),
+        observations: m.observations,
+    }
+}

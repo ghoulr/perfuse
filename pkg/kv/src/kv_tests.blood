@@ -506,6 +506,29 @@ test "VramBudgetLedger aligns pooled GPU checkpoint buffers, skips offload_pendi
     assert ledger.vision_cache_bytes_used == 96u64 * mib
 }
 
+test "encoder scratch can require checkpoint offload even when the feature fits" {
+    let ledger = VramBudgetLedger.new(1024u64, 0u64, 0u64, 256u64, 2u32, 128u64)
+    let radix = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 4u32, total_host_slots: 4u32, block_size: 2u32,
+    })
+    let images = ImageFeatureCache.new()
+    let fx = EvictedResources {}
+    let ids = text_units([1u32, 2u32])
+    let .Some(blocks) = radix.alloc_gpu_blocks(1u64, mut fx) else { assert false; return }
+    let (node, _) = radix.commit_exact_end(PrefixLease.empty(), ids.view_of(), blocks.view_of(), .Some(1u64))
+    assert ledger.reserve_checkpoint()
+    assert ledger.can_reserve_vision(64u64)
+    let plan = plan_vram_for_vision(mut ledger, mut radix, mut images, 64u64, 1u64, 192u64)
+    assert plan.satisfied && plan.need_trim_gpu_pool && plan.offload_checkpoints.len() == 1u64
+    assert finalize_checkpoint_offload(mut ledger, mut radix, node, 1u64, true)
+    // Even an insufficient pool should release its physical pages.
+    let partial = plan_vram_for_vision(mut ledger, mut radix, mut images, 64u64, 0u64, 300u64)
+    assert !partial.satisfied && partial.need_trim_gpu_pool
+    ledger.account_gpu_pool_trimmed(256u64)
+    assert ledger.reserve_vision(64u64)
+    assert ledger.dynamic_used_bytes() == 64u64
+}
+
 test "exact-end hit on partial leaf locks tail_writer so decode continuation attaches correct GPU pages" {
     let cache = RadixStateCache.new(RadixCacheConfig {
         total_gpu_blocks: 8u32,
@@ -1365,4 +1388,101 @@ test "B17 regression: over-budget single image never evicts cached images or che
     assert !plan3.satisfied && plan3.drop_image_ids.is_empty()
     assert images3.idle_count() == 1u64 && ledger3.vision_cache_bytes_used == 768u64
     images3.release(move pinned3)
+}
+
+test "full host checkpoint pool rotates cold state without touching a leased or protected prefix" {
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 64u32, total_host_slots: 64u32, block_size: 4u32, anchor_interval_tokens: 0u64,
+    })
+    let ledger = VramBudgetLedger.new(1024u64, 0u64, 128u64, 64u64, 1u32, 128u64)
+    let images = ImageFeatureCache.new()
+    let fx = EvictedResources {}
+    let short = text_units([1u32, 2u32, 3u32, 4u32])
+    let .Some(first) = cache.alloc_gpu_blocks(1u64, mut fx) else { assert false; return }
+    let (cold, _) = cache.commit_exact_end(PrefixLease.empty(), short.view_of(), first.view_of(), .Some(1u64))
+    assert cache.set_checkpoint_residency(cold, .Host)
+    assert cache.select_checkpoint_victim(.Host, 1u64).is_none()
+
+    let ids: Vec<u32> = []
+    for i in 10u32..90u32 { ids.push(i) }
+    let long = text_units(ids.view_of())
+    let .Some(blocks) = cache.alloc_gpu_blocks(20u64, mut fx) else { assert false; return }
+    let (lease, _, published) = cache.publish_full_blocks(PrefixLease.empty(), long.view_of(), blocks.view_of(), .Some(2u64), true)
+    assert published && ledger.reserve_checkpoint()
+    let tip = lease.leaf_node
+    cache.release_lease(move lease)
+
+    let plan = plan_vram_for_checkpoint(mut ledger, mut cache, mut images, 0u64, 0u64, true)
+    assert plan.drop_host_checkpoints.len() == 1u64 && plan.drop_host_checkpoints[0].node_id == cold
+    assert plan.offload_checkpoints.len() == 1u64 && plan.offload_checkpoints[0].node_id == tip
+    assert cache.host_checkpoint_count() == 0u32 && ledger.gpu_checkpoints_used == 1u32
+    assert cache.select_checkpoint_victim(.Gpu).is_none()
+    assert finalize_checkpoint_offload(mut ledger, mut cache, tip, 2u64, true)
+    assert cache.host_checkpoint_count() == 1u32 && ledger.gpu_checkpoints_used == 0u32
+
+    let hit = cache.match_prefix(long.view_of(), true)
+    assert hit.matched_tokens == 80u64 && hit.checkpoint_on_host
+    assert cache.select_checkpoint_victim(.Host).is_none()
+    cache.release_lease(move hit)
+    assert cache.select_checkpoint_victim(.Host).is_some()
+    let .Some(retry) = cache.alloc_gpu_blocks(1u64, mut fx) else { assert false; return }
+    let (_, _) = cache.commit_exact_end(PrefixLease.empty(), short.view_of(), retry.view_of(), .Some(3u64))
+    assert ledger.reserve_checkpoint()
+    let keep = plan_vram_for_checkpoint(mut ledger, mut cache, mut images, 0u64, 0u64, true)
+    assert keep.offload_checkpoints.is_empty() && keep.drop_host_checkpoints.is_empty()
+    assert cache.node_checkpoint(tip).is_some()
+}
+
+test "multi-slot vision reclaim saves the reused prefix when only one host slot remains" {
+    let ledger = VramBudgetLedger.new(256u64, 0u64, 0u64, 128u64, 2u32, 256u64)
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 4u32, total_host_slots: 4u32, block_size: 4u32, anchor_interval_tokens: 0u64,
+    })
+    let images = ImageFeatureCache.new()
+    let fx = EvictedResources {}
+    let hot = text_units([1u32, 2u32, 3u32, 4u32])
+    let cold = text_units([5u32, 6u32, 7u32, 8u32])
+    let .Some(first) = cache.alloc_gpu_blocks(1u64, mut fx) else { assert false; return }
+    let (tip, _) = cache.commit_exact_end(PrefixLease.empty(), hot.view_of(), first.view_of(), .Some(1u64))
+    assert ledger.reserve_checkpoint()
+    let lease = cache.match_prefix(hot.view_of(), true, true)
+    assert lease.checkpoint_id == .Some(1u64)
+    cache.release_lease(move lease)
+    let .Some(second) = cache.alloc_gpu_blocks(1u64, mut fx) else { assert false; return }
+    let (_, _) = cache.commit_exact_end(PrefixLease.empty(), cold.view_of(), second.view_of(), .Some(2u64))
+    assert ledger.reserve_checkpoint()
+    let plan = plan_vram_for_vision(mut ledger, mut cache, mut images, 256u64, 1u64)
+    assert plan.satisfied && plan.need_trim_gpu_pool
+    assert plan.drop_checkpoints.len() == 1u64 && plan.drop_checkpoints[0].ckpt_id == 2u64
+    assert plan.offload_checkpoints.len() == 1u64 && plan.offload_checkpoints[0].ckpt_id == 1u64
+    assert finalize_checkpoint_offload(mut ledger, mut cache, tip, 1u64, true)
+    assert ledger.gpu_checkpoints_used == 0u32 && cache.host_checkpoint_count() == 1u32
+}
+
+test "extending an exclusive tail keeps the new end without copying the obsolete checkpoint to Host" {
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 8u32, total_host_slots: 8u32, block_size: 4u32, anchor_interval_tokens: 0u64,
+    })
+    let ledger = VramBudgetLedger.new(256u64, 0u64, 0u64, 128u64, 2u32, 0u64)
+    let images = ImageFeatureCache.new()
+    let fx = EvictedResources {}
+    let prompt = text_units([1u32, 2u32, 3u32, 4u32, 5u32, 6u32])
+    let .Some(blocks) = cache.alloc_gpu_blocks(2u64, mut fx) else { assert false; return }
+    let (leaf, _) = cache.commit_exact_end(PrefixLease.empty(), prompt.view_of(), blocks.view_of(), .Some(10u64))
+    assert cache.select_checkpoint_victim(.Gpu, 0u64, true).is_none()
+    assert cache.attach_checkpoint_at_len(leaf, 4u64, 5u64, true).is_none()
+    assert ledger.reserve_checkpoint() && ledger.reserve_checkpoint()
+    let next = text_units([1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32])
+    let lease = cache.match_prefix(next.view_of(), true)
+    assert lease.owns_tail_writer && lease.checkpoint_id == .Some(10u64)
+    let plan = plan_vram_for_checkpoint(mut ledger, mut cache, mut images, 1u64)
+    assert plan.satisfied && plan.offload_checkpoints.is_empty()
+    assert plan.drop_checkpoints.len() == 1u64 && plan.drop_checkpoints[0].ckpt_id == 10u64
+    assert ledger.reserve_checkpoint()
+    let (_, released) = cache.commit_exact_end(move lease, next.view_of(), [], .Some(11u64))
+    assert released.dropped_checkpoints.is_empty()
+    let hit = cache.match_prefix(next.view_of(), true, true)
+    assert hit.matched_tokens == 7u64 && hit.checkpoint_id == .Some(11u64)
+    cache.release_lease(move hit)
+    assert cache.gpu_checkpoint_count() == ledger.gpu_checkpoints_used
 }

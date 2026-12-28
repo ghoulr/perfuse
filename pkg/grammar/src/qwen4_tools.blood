@@ -164,7 +164,7 @@ priv fn resolve_param_ref(
                 let opt = scan.next_field()?
                 let .Some(f) = opt else { break }
                 let k = f.key_str()?
-                if is_unsupported_schema_keyword(k) {
+                if is_unsupported_xml_keyword(k) {
                     fail GrammarError.UnsupportedSchema { msg: "unsupported JSON Schema keyword '$k' in tool parameter" }
                 }
                 if k == "type" || k == "const" || k == "enum" || k == "anyOf" || k == "oneOf" || k == "allOf"
@@ -268,7 +268,7 @@ priv fn compile_qwen4_raw_string_cursor(
         let opt = scan.next_field()?
         let .Some(f) = opt else { break }
         let k = f.key_str()?
-        if is_unsupported_schema_keyword(k) {
+        if is_unsupported_xml_keyword(k) {
             fail GrammarError.UnsupportedSchema { msg: "unsupported JSON Schema keyword '$k' in tool parameter" }
         }
         if k == "$$ref" { has_ref = true }
@@ -599,7 +599,7 @@ priv fn compile_single_qwen4_tool_rule(
                     let opt = scan.next_field()?
                     let .Some(f) = opt else { break }
                     let k = f.key_str()?
-                    if is_unsupported_schema_keyword(k) {
+                    if is_unsupported_xml_keyword(k) {
                         fail GrammarError.UnsupportedSchema {
                             msg: "unsupported JSON Schema keyword '$k' in tool '${tool.name}' parameters",
                         }

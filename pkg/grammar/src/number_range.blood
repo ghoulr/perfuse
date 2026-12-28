@@ -1,0 +1,252 @@
+namespace grammar
+
+// A digit above '9' leaves every fractional suffix below an integral
+// exclusive ceiling after its whole part has been decremented.
+priv const ANY_FRACTION: u8 = 58u8
+
+// Exact decimal magnitudes, split at the decimal point. An empty whole part
+// denotes an unbounded upper endpoint. Fractional digits have no trailing zeros.
+priv struct DecimalBound {
+    whole: Vec<u8>
+    frac: Vec<u8>
+    open: bool
+}
+
+priv fn decimal_bound(d: CanonicalDecimal, open: bool) -> DecimalBound fails { GrammarError } {
+    let point = d.digits.len().to_i64() + d.exp10
+    if point.unsigned_abs() > 512u64 || d.digits.len() > 512u64 {
+        fail GrammarError.UnsupportedSchema { msg: "numeric bound exceeds supported decimal precision" }
+    }
+    let whole: Vec<u8> = []
+    let frac: Vec<u8> = []
+    if point <= 0i64 {
+        whole.push(48u8)
+        for _ in 0u64..point.unsigned_abs() { frac.push(48u8) }
+    }
+    for i in 0u64..d.digits.len() {
+        if i.to_i64() < point { whole.push(d.digits[i]) } else { frac.push(d.digits[i]) }
+    }
+    while whole.len().to_i64() < point { whole.push(48u8) }
+    DecimalBound { whole, frac, open }
+}
+
+priv fn magnitude_less(a: DecimalBound, b: DecimalBound) -> bool {
+    if a.whole.len() != b.whole.len() { return a.whole.len() < b.whole.len() }
+    for i in 0u64..a.whole.len() {
+        if a.whole[i] != b.whole[i] { return a.whole[i] < b.whole[i] }
+    }
+    for i in 0u64..std.num.min(a.frac.len(), b.frac.len()) {
+        if a.frac[i] != b.frac[i] { return a.frac[i] < b.frac[i] }
+    }
+    a.frac.len() < b.frac.len()
+}
+
+priv fn shift_whole(mut digits: Vec<u8>, up: bool) {
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        let n = digits[i]
+        if up && n < 57u8 { digits[i] = n + 1u8; return }
+        if !up && n > 48u8 {
+            digits[i] = n - 1u8
+            if i == 0u64 && n == 49u8 && digits.len() > 1u64 {
+                digits.truncate(digits.len() - 1u64)
+                digits[0] = 57u8
+            }
+            return
+        }
+        digits[i] = if up { 48u8 } else { 57u8 }
+    }
+    digits[0] = 49u8
+    digits.push(48u8)
+}
+
+// Intersect the four keywords separately for each sign. In a negative
+// interval the maximum constrains the smallest magnitude and vice versa.
+priv fn magnitude_range(
+    cur: std.json.Cursor, negative: bool, integer: bool,
+) -> Option<(DecimalBound, DecimalBound)> fails { std.json.Bad, GrammarError } {
+    let lo = DecimalBound { whole: [48u8], frac: [], open: negative }
+    let hi = DecimalBound { whole: [], frac: [], open: false }
+    for key in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
+        let .Some(field) = cur.get_field(key)? else { continue }
+        if !(field.kind()? is .Number) {
+            fail GrammarError.InvalidSchema { msg: "'$key' must be a number" }
+        }
+        let .Some(d) = canonicalize_json_number(field.raw()?) else {
+            fail GrammarError.UnsupportedSchema { msg: "unsupported numeric bound '$key'" }
+        }
+        let lower = (key == "minimum" || key == "exclusiveMinimum") != negative
+        if d.neg != negative {
+            if !lower { return .None }
+            continue
+        }
+        let v = decimal_bound(d, key.starts_with("exclusive"))?
+        if lower {
+            if magnitude_less(lo, v) { lo = move v }
+            else if !magnitude_less(v, lo) { lo.open = lo.open || v.open }
+        } else {
+            if hi.whole.is_empty() || magnitude_less(v, hi) { hi = move v }
+            else if !magnitude_less(hi, v) { hi.open = hi.open || v.open }
+        }
+    }
+    if integer {
+        if lo.open || !lo.frac.is_empty() { shift_whole(mut lo.whole, true) }
+        lo.frac = []
+        lo.open = false
+        if !hi.frac.is_empty() { hi.open = false; hi.frac = [] }
+    }
+    // An exclusive integral ceiling excludes its entire decimal prefix.
+    if hi.open && hi.frac.is_empty() {
+        if hi.whole.len() == 1u64 && hi.whole[0] == 48u8 { return .None }
+        shift_whole(mut hi.whole, false)
+        hi.open = false
+        if !integer { hi.frac = [ANY_FRACTION] }
+    }
+    if !hi.whole.is_empty() && (magnitude_less(hi, lo) || ((lo.open || hi.open) && !magnitude_less(lo, hi))) {
+        return .None
+    }
+    .Some((move lo, move hi))
+}
+
+// Once a prefix is strictly inside the range, allow a binary64 round-trip
+// worth of extra digits. A free digit loop can otherwise consume the entire
+// output budget, even for an already complete value such as 0.000.
+priv const DECIMAL_TAIL_DIGITS: u64 = 17u64
+
+priv fn decimal_tail(mut b: GrammarBuilder, end: u32, digits: ByteSet) -> u32 {
+    let tail = end
+    for _ in 1u64..DECIMAL_TAIL_DIGITS {
+        let node = b.add_node(false)
+        b.add_eps(node, end)
+        b.add_byte_class(node, digits, tail)
+        tail = node
+    }
+    tail
+}
+
+priv struct DecimalRange {
+    lo: DecimalBound
+    hi: DecimalBound
+    integer: bool
+    end: u32
+    any_frac: u32
+    zeros: u32
+    tails: Vec<u32>
+}
+
+// Only digits on a boundary need a distinct state. All interior digits
+// immediately share the unrestricted suffix for the remaining width.
+priv fn emit_decimal(
+    mut b: GrammarBuilder, r: DecimalRange, from: u32, width: u64, pos: u64, at_lower: bool, at_upper: bool,
+) {
+    let fractional = pos >= width
+    let lower = at_lower
+    let upper = at_upper
+    let node = from
+    let first = 48u8
+    let last = 57u8
+    if fractional {
+        let i = pos - width
+        let at_min = lower && i >= r.lo.frac.len()
+        let at_max = upper && i >= r.hi.frac.len()
+        if !lower || (at_min && !r.lo.open) { b.add_eps(from, r.end) }
+        if r.integer { return }
+        if i == 0u64 {
+            node = b.add_node(false)
+            b.add_byte(from, 46u8, node)
+        }
+        if at_max {
+            b.add_byte(node, 48u8, r.zeros)
+            return
+        }
+        if lower && !at_min { first = r.lo.frac[i] }
+        if upper && r.hi.frac[i] == ANY_FRACTION { upper = false }
+        if upper { last = r.hi.frac[i] }
+        if at_min {
+            lower = r.lo.open
+            if lower && !upper {
+                // An open lower bound needs a nonzero digit before stopping.
+                for n in 0u64..DECIMAL_TAIL_DIGITS {
+                    b.add_byte_class(node, ByteSet.range(49u8, 57u8), r.any_frac)
+                    if n + 1u64 < DECIMAL_TAIL_DIGITS {
+                        let next = b.add_node(false)
+                        b.add_byte(node, 48u8, next)
+                        node = next
+                    }
+                }
+                return
+            }
+        }
+        if upper && r.hi.open && i + 1u64 == r.hi.frac.len() {
+            last -= 1u8
+            upper = false
+        }
+    } else {
+        if lower { first = r.lo.whole[pos] } else if pos == 0u64 { first = 49u8 }
+        if upper { last = r.hi.whole[pos] }
+    }
+    if lower {
+        let next = b.add_node(false)
+        b.add_byte(node, first, next)
+        emit_decimal(mut b, r, next, width, pos + 1u64, true, upper && first == last)
+    }
+    if upper && (!lower || first != last) {
+        let next = b.add_node(false)
+        b.add_byte(node, last, next)
+        emit_decimal(mut b, r, next, width, pos + 1u64, false, true)
+    }
+    let start = if lower { first + 1u8 } else { first }
+    let end = if upper { last - 1u8 } else { last }
+    if start <= end {
+        let to = if fractional { r.any_frac } else { r.tails[width - pos - 1u64] }
+        b.add_byte_class(node, ByteSet.range(start, end), to)
+    }
+}
+
+priv fn compile_number_range(mut b: GrammarBuilder, cur: std.json.Cursor, integer: bool) -> u32 fails { std.json.Bad, GrammarError } {
+    let (rule_id, rs, re) = b.new_rule()
+    let digits = ByteSet.range(48u8, 57u8)
+    let any_frac = re
+    let zeros = re
+    let whole_end = re
+    if !integer {
+        whole_end = b.add_node(false)
+        b.add_eps(whole_end, re)
+        let dot = b.add_node(false)
+        b.add_byte(whole_end, 46u8, dot)
+        any_frac = decimal_tail(mut b, re, digits)
+        zeros = decimal_tail(mut b, re, ByteSet.single(48u8))
+        b.add_byte_class(dot, digits, any_frac)
+    }
+    let viable = false
+    for negative in [false, true] {
+        let .Some((lo, hi)) = magnitude_range(cur, negative, integer)? else { continue }
+        viable = true
+        let from = rs
+        if negative {
+            from = b.add_node(false)
+            b.add_byte(rs, 45u8, from)
+        }
+        let widths = std.num.max(lo.whole.len(), hi.whole.len())
+        let tails: Vec<u32> = [whole_end]
+        for i in 1u64..widths {
+            let node = b.add_node(false)
+            b.add_byte_class(node, digits, tails[i - 1u64])
+            tails.push(node)
+        }
+        let r = DecimalRange { lo, hi, integer, end: re, any_frac, zeros, tails }
+        for w in r.lo.whole.len()..=widths {
+            emit_decimal(mut b, r, from, w, 0u64, w == r.lo.whole.len(), w == r.hi.whole.len())
+        }
+        if r.hi.whole.is_empty() {
+            let node = b.add_node(false)
+            b.add_byte_class(from, ByteSet.range(49u8, 57u8), node)
+            b.add_byte_class(node, digits, node)
+            b.add_byte_class(node, digits, r.tails[widths - 1u64])
+        }
+    }
+    if !viable { fail GrammarError.InvalidSchema { msg: "empty numeric range" } }
+    check_budget(b, 0u64)?
+    rule_id
+}

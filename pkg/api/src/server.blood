@@ -11,6 +11,7 @@ pub struct ServerOptions {
     pub drain_ms: u64 = 5000u64
     pub engine_cfg: engine.EngineConfig = engine.EngineConfig {}
     pub defaults: GenerationDefaults = GenerationDefaults {}
+    pub trace_timing: bool = false
 }
 
 // Up to ~17 minutes of 16 kHz mono PCM16 WAV, plus WAV and multipart headers.
@@ -58,7 +59,12 @@ priv layer HttpNotifier(
     handle: http.ServerHandle,
     stats: std.sync.Shared<std.sync.Mutex<DraftStats>>,
     health: std.sync.Shared<std.sync.Mutex<EngineHealthState>>,
-): engine.EngineNotifier {
+    trace_timing: bool,
+): engine.EngineNotifier needs { std.sys.Clock, std.sys.Stdio, asr.Backend } {
+    fn trace_plans() -> bool { trace_timing }
+    fn schedule_now_ns() -> u64 { std.sys.Clock.now() }
+    fn speech_active() -> bool { asr.Backend.segment_active() }
+
     fn wake() {
         handle.wake()
     }
@@ -78,6 +84,18 @@ priv layer HttpNotifier(
             h.model_healthy = model_healthy
             h.reason = reason.clone()
         })
+    }
+
+    fn timing_now_ns() -> u64 {
+        if !trace_timing { return 0u64 }
+        let now = std.sys.Clock.now()
+        if now == 0u64 { 1u64 } else { now }
+    }
+
+    fn log_timing(line: str) {
+        if trace_timing {
+            std.sys.Stdio.eprintln(line)
+        }
     }
 }
 
@@ -851,6 +869,7 @@ priv fn prepare_images(
 }
 
 priv struct LlmPreprocConfig {
+    trace_timing: bool = false
     protocol: ChatProtocol
     image_input: Option<ImageInput>
     image_dir: str
@@ -963,6 +982,7 @@ priv fn rollback_failed_enqueue(
 /// (with `deferred_job` for non-streaming) under one mutex critical section BEFORE `cmd_tx.try_send`,
 /// rolling back if enqueueing fails. Returns whether the reactor must be woken.
 priv fn submit_generation(
+    prepare_ns: u64,
     meta: http.RequestMeta,
     move prep: PreparedGeneration,
     cmd_tx: std.sync.Sink<engine.EngineRequest>,
@@ -998,6 +1018,10 @@ priv fn submit_generation(
         move prefix_hints,
     )
 
+    if prepare_ns > 0u64 {
+        eng_req.prepare_ns = prepare_ns
+        eng_req.ready_ns = std.sys.Clock.now()
+    }
     let created = now_unix_secs()
     let fid = meta.request_id
     let defer_non_stream = !stream
@@ -1661,6 +1685,7 @@ priv fn llm_worker_loop(
             continue
         }
         let body = req.body_bytes()
+        let prepare_ns = if cfg.trace_timing { std.sys.Clock.now() } else { 0u64 }
         let prep_res: Result<PreparedGeneration, Error> = try {
             let prep = if meta.route_id == 3u32 {
                 prepare_chat_request(body, cfg, tok, token_cache, vocab_cache)?
@@ -1681,7 +1706,7 @@ priv fn llm_worker_loop(
                 }
             }
             .Ok(prep) => {
-                if submit_generation(meta, move prep, cmd_tx, flights, move job) {
+                if submit_generation(prepare_ns, meta, move prep, cmd_tx, flights, move job) {
                     llm_pool_wake(pool)
                 }
             }
@@ -2114,6 +2139,7 @@ priv fn run_reactor_with_protocol(
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
     vocab_cache: std.sync.Shared<std.sync.Mutex<VocabCache>>,
     defaults: GenerationDefaults,
+    trace_timing: bool = false,
 ) -> Option<str> needs {
     std.sys.Fs,
     std.sys.Net,
@@ -2131,7 +2157,7 @@ priv fn run_reactor_with_protocol(
     defer llm_pool_release(move llm_pool)
 
     let preproc_cfg_shared = std.sync.Shared.new(LlmPreprocConfig {
-        protocol, image_input, image_dir: dir.clone(),
+        trace_timing, protocol, image_input, image_dir: dir.clone(),
         model_id: model_id.clone(), max_seq_len: effective_max_seq, defaults,
     })
     defer std.sync.Shared.release(move preproc_cfg_shared)
@@ -2241,6 +2267,7 @@ pub fn serve_on_signals(
 
     let bound_port = srv.port()
     let host_str = if opts.host_any { "0.0.0.0" } else { "127.0.0.1" }
+    let trace_timing = opts.trace_timing
     let max_queue = opts.max_queue
     let default_sampling = defaults.sampling
     let max_tok_str = if defaults.max_tokens is .Some(n) { "$n" } else { "${DEFAULT_CHAT_MAX_TOKENS}/${DEFAULT_COMPLETION_MAX_TOKENS}" }
@@ -2347,6 +2374,7 @@ pub fn serve_on_signals(
                                 flights,
                                 vocab_cache,
                                 defaults,
+                                trace_timing,
                             )
                         }
                     }
@@ -2356,7 +2384,7 @@ pub fn serve_on_signals(
             out_err
         }
         // Main thread owns PreparedEngine + CUDA context until HTTP reactor exits and closes cmd_tx.
-        provide { HttpNotifier(wake_handle, meter, health) } {
+        provide { HttpNotifier(wake_handle, meter, health, opts.trace_timing) } {
             engine.PreparedEngine.run(move prepared, move cmd_ch)
         }
         match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_http) {

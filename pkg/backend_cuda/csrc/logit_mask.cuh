@@ -33,7 +33,7 @@ __global__ void apply_logit_mask_kernel(
     const int s = blockIdx.x;
     if (s >= num_samples || vocab_size <= 0) return;
 
-    const int32_t off = seq_mask_offsets[s];
+    const int32_t off = seq_mask_offsets ? seq_mask_offsets[s] : s * ((vocab_size + 31) / 32);
     if (off < 0) return;
 
     const uint32_t* row_mask = masks + static_cast<size_t>(off);

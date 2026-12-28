@@ -1,0 +1,216 @@
+namespace engine
+
+priv fn grid_size(img: core.Image) -> u64 {
+    img.rows.to_u64() * img.cols.to_u64()
+}
+
+priv fn first_image_covered(s: SeqState, matched: u64) -> bool {
+    !s.images.is_empty() && s.images[0].start.to_u64() + grid_size(s.images[0]) <= matched
+}
+
+/// A pending feature blocks only the span beginning at its first placeholder.
+priv fn ready_end(s: SeqState) -> u64 {
+    let i = if s.media_pending { s.next_image_idx - 1u64 } else { s.next_image_idx }
+    if i < s.images.len() { s.images[i].start.to_u64() } else { s.all_tokens.len() }
+}
+
+/// Avoid splitting off a tiny recurrent prefix that cannot justify an anchor.
+priv fn ready_prefill_end(s: SeqState, start: u64, cache: EngineCache) -> u64 {
+    let end = ready_end(s)
+    if end < s.all_tokens.len() && cache.prefix_enabled && cache.policy.needs_state_anchor() &&
+        end < start + cache.policy.min_fork_tokens { return start }
+    end
+}
+
+priv fn vision_span_ready(s: SeqState, end: u64) -> bool {
+    !s.media_pending && (s.next_image_idx >= s.images.len() || s.images[s.next_image_idx].start.to_u64() >= end)
+}
+
+priv fn waiter_can_lookahead(
+    mut s: SeqState,
+    capacity: u64,
+    cache: EngineCache,
+    model: core.LoadedModel,
+) -> bool needs { core.ModelRunner } {
+    if !cache.vision_cache_enabled || s.images.is_empty() || s.pending_error.is_some() ||
+        s.media_pending || s.next_image_idx != 0u64 || is_cancelled(s.cancel) {
+        return false
+    }
+    let n = s.all_tokens.len()
+    if n == 0u64 || n > capacity || s.max_new_tokens == 0u32 { return false }
+    let work = waiter_work(mut s, cache)
+    if first_image_covered(s, n - work) { return false }
+    let grid = grid_size(s.images[0])
+    let info = model.working_pool_info()
+    let extra = grid * cache.vision_bytes_per_token + model.vision_workspace_growth(grid.to_u32())
+    info.telemetry_state == 1u32 && info.free_vram_bytes >= VRAM_CONCURRENCY_RESERVE_BYTES + extra
+}
+
+priv fn retire_encoding(mut s: SeqState, mut cache: EngineCache) {
+    if !s.media_pending { return }
+    cache.vision_grid -= grid_size(s.images[s.next_image_idx - 1u64])
+    if s.encoding_key is .Some(key) { let _ = cache.encoding.remove(key) }
+    s.media_pending = false
+}
+
+/// Claim an in-flight image encode once the worker finishes, without launching new work.
+priv fn claim_vision_pending(
+    mut s: SeqState,
+    mut cache: EngineCache,
+    model: core.LoadedModel,
+) -> bool needs { core.ModelRunner, EngineNotifier } {
+    if !s.media_pending { return true }
+    let ready = try {
+        let last_idx = s.leases.len() - 1u64
+        if !model.image_ready(s.leases[last_idx])? { return false }
+        retire_encoding(mut s, mut cache)
+        if cache.vision_cache_enabled && s.encoding_key.is_some() {
+            let was_reserved = s.encoding_reserved
+            s.encoding_reserved = false
+            let est_bytes = s.encoding_bytes
+            s.encoding_bytes = 0u64
+            if std.mem.replace(mut s.encoding_key, .None) is .Some(key) {
+                let lease_opt: Option<core.VisionLease> = try {
+                    Option<core.VisionLease>.Some(s.leases.pop_linear()?)
+                } catch {
+                    NotFound => Option<core.VisionLease>.None
+                }
+                if move lease_opt is .Some(vl) {
+                    let vref = vl.to_ref()
+                    let raw_id = vl.into_id()
+                    let (fl, dup_id) = cache.img_cache.insert(key, raw_id, est_bytes)
+                    if dup_id is .Some(old_id) {
+                        model.release_image_id(old_id)
+                        if was_reserved {
+                            cache.ledger.release_vision(est_bytes)
+                        }
+                    }
+                    s.active_vision_refs.push(core.VisionRef {
+                        id: fl.image_id,
+                        start: vref.start,
+                        rows: vref.rows,
+                        cols: vref.cols,
+                    })
+                    s.feature_leases.push_linear(move fl)
+                } else if was_reserved {
+                    cache.ledger.release_vision(est_bytes)
+                }
+            } else if was_reserved {
+                cache.ledger.release_vision(est_bytes)
+            }
+        } else {
+            if s.encoding_reserved {
+                cache.ledger.release_vision(s.encoding_bytes)
+                s.encoding_reserved = false
+            }
+            s.encoding_key = .None
+            s.encoding_bytes = 0u64
+            s.active_vision_refs.push(s.leases[last_idx].to_ref())
+        }
+        true
+    } catch {
+        e => {
+            abort_vision_encode(mut s, mut cache, "$e")
+            false
+        }
+    }
+    if ready && timing_in_vision(s.timing) {
+        timing_end_vision(mut s.timing, EngineNotifier.timing_now_ns())
+    }
+    ready
+}
+
+/// Attach already-cached shared features covering `[0, end)` without launching encoder work.
+priv fn reuse_cached_vision(
+    mut s: SeqState,
+    mut cache: EngineCache,
+    end: u64,
+) -> bool needs { EngineNotifier } {
+    if s.media_pending || s.pending_error.is_some() { return false }
+    let attached = false
+    if cache.vision_cache_enabled && !vision_span_ready(s, end) {
+        ensure_media_spans(mut s)
+        while s.next_image_idx < s.images.len() {
+            let i = s.next_image_idx
+            if s.images[i].start.to_u64() >= end || i >= s.media_spans.len() { break }
+            let sp = s.media_spans[i]
+            let .Some(fl) = cache.img_cache.acquire(sp.cache_key()) else { break }
+            s.active_vision_refs.push(core.VisionRef {
+                id: fl.image_id,
+                start: sp.start,
+                rows: sp.rows,
+                cols: sp.cols,
+            })
+            s.feature_leases.push_linear(move fl)
+            s.next_image_idx += 1u64
+            attached = true
+        }
+    }
+    if timing_in_vision(s.timing) && (vision_span_ready(s, end) ||
+        (attached && ready_prefill_end(s, s.num_computed.to_u64(), cache) > s.num_computed.to_u64())) {
+        timing_end_vision(mut s.timing, EngineNotifier.timing_now_ns())
+    }
+    attached
+}
+
+/// Advance only the authorized span. A synchronous backend may finish multiple
+/// images in one call. Async launches return at the first pending dependency.
+priv fn prepare_vision(
+    mut s: SeqState, mut cache: EngineCache, model: core.LoadedModel, end: u64,
+) -> bool needs { core.ModelRunner, EngineNotifier } {
+    if !claim_vision_pending(mut s, mut cache, model) { return false }
+    while !vision_span_ready(s, end) {
+        let _ = reuse_cached_vision(mut s, mut cache, end)
+        if vision_span_ready(s, end) { break }
+        if !launch_next_vision(mut s, mut cache, model) { return false }
+        if !claim_vision_pending(mut s, mut cache, model) { return false }
+    }
+    true
+}
+
+/// Retire the previous producer before choosing who gets the next image slot.
+/// A blocked sequence takes precedence over lookahead, including a new waiter.
+priv fn advance_vision(
+    mut running: Vec<SeqState>,
+    mut waiting: Vec<SeqState>,
+    adm: WaiterAdmission,
+    capacity: u64,
+    mut cache: EngineCache,
+    model: core.LoadedModel,
+) needs { core.ModelRunner, EngineNotifier } {
+    if cache.vision_grid > 0u64 {
+        for s in mut running {
+            if s.media_pending { let _ = claim_vision_pending(mut s, mut cache, model) }
+        }
+        // A bypassed waiter may still own the encoder.
+        for s in mut waiting {
+            if s.media_pending { let _ = claim_vision_pending(mut s, mut cache, model) }
+        }
+    }
+    for pass in 0u32..2u32 {
+        for s in mut running {
+            if s.media_pending || s.next_image_idx >= s.images.len() || s.pending_finish ||
+                s.pending_error.is_some() || is_cancelled(s.cancel) { continue }
+            let pos = s.num_computed.to_u64()
+            let blocked = !s.in_pending_ticket && ready_prefill_end(s, pos, cache) <= pos
+            if blocked != (pass == 0u32) { continue }
+            let end = ready_end(s) + 1u64
+            let _ = prepare_vision(mut s, mut cache, model, end)
+        }
+    }
+    if !adm.has || running.is_empty() || cache.vision_grid > 0u64 { return }
+    let i = adm.first
+    if !waiter_can_lookahead(mut waiting[i], capacity, cache, model) { return }
+    let end = waiting[i].images[0].start.to_u64() + 1u64
+    let _ = prepare_vision(mut waiting[i], mut cache, model, end)
+}
+
+priv fn ready_chunk(
+    mut s: SeqState, start: u64, take: u64, mut cache: EngineCache, model: core.LoadedModel,
+) -> u64 needs { core.ModelRunner, EngineNotifier } {
+    if s.pending_error.is_some() { return 0u64 }
+    if prepare_vision(mut s, mut cache, model, start + take) { return take }
+    let end = ready_prefill_end(s, start, cache)
+    if s.pending_error.is_some() || end <= start { return 0u64 }
+    plan_prefill_step_tokens(s, start, s.cached_tokens, std.num.min(take, end - start), cache)
+}

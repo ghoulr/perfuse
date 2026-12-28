@@ -9,13 +9,11 @@ struct Features {
     bf16* data = nullptr;
     int rows, cols;
     cudaStream_t stream;
-    cudaEvent_t ready = nullptr;
 
     Features(int rows, int cols, cudaStream_t stream) : rows(rows), cols(cols), stream(stream) {}
     Features(const Features&) = delete;
     ~Features() {
         if (data) cudaFreeAsync(data, stream);
-        if (ready) cudaEventDestroy(ready);
     }
 };
 
@@ -492,12 +490,15 @@ struct Encoder {
 
     nvjpegJpegDecoder_t decoder = nullptr;
     nvjpegDecodeParams_t params = nullptr;
-    std::unique_ptr<DecodeSlot> slots[2];
-    int last_slot = 1;
+    std::unique_ptr<DecodeSlot> decode_slot;
+    cudaEvent_t ready = nullptr;
+    cudaEvent_t started = nullptr;
+    const char* trace_path = nullptr;
+    uint64_t submitted_ns = 0;
     cudaError_t record_error = cudaSuccess;
     GemmCache plans;
     std::unique_ptr<Scratch> storage;
-    int high_water = 0;
+    std::atomic<int> high_water{0};
     size_t attn_headroom_smem = 0;
     std::unordered_map<uint64_t, GraphEntry> graphs;
 
@@ -510,7 +511,9 @@ struct Encoder {
         if (stream) cudaStreamSynchronize(stream);
         graphs.clear();
         plans.clear();
-        for (auto& slot : slots) slot.reset();
+        decode_slot.reset();
+        if (started) cudaEventDestroy(started);
+        if (ready) cudaEventDestroy(ready);
         if (params) nvjpegDecodeParamsDestroy(params);
         if (decoder) nvjpegDecoderDestroy(decoder);
         if (jpeg) nvjpegDestroy(jpeg);
@@ -548,10 +551,11 @@ struct Encoder {
         // Avoid synchronous reallocations when successive images vary in size.
         check_jpeg(nvjpegSetPinnedMemoryPadding(1UL << 20, jpeg), "reserve JPEG staging");
         check_jpeg(nvjpegSetDeviceMemoryPadding(4UL << 20, jpeg), "reserve JPEG device buffers");
-        for (auto& slot : slots) {
-            slot = std::make_unique<DecodeSlot>();
-            slot->init(jpeg, decoder);
-        }
+        if (trace_timing_enabled()) check_cuda(cudaEventCreate(&started), "create vision start event");
+        check_cuda(cudaEventCreateWithFlags(&ready, cudaEventBlockingSync | (started ? 0 : cudaEventDisableTiming)),
+                   "create vision event");
+        decode_slot = std::make_unique<DecodeSlot>();
+        decode_slot->init(jpeg, decoder);
 
         size_t max_staged_bytes = 0;
         const std::string root = "model.visual.";
@@ -640,38 +644,16 @@ struct Encoder {
         return (capped >= 2 && capped < base_blocks) ? dyn : 0;
     }
 
-    bool slot_ready(int idx) const {
-        auto rc = cudaEventQuery(slots[idx]->done);
-        if (rc == cudaErrorNotReady) return false;
-        check_cuda(rc, "query JPEG event");
-        return true;
-    }
-
-    // Prefer reusing slot 0 when idle so sequential large images do not grow both
-    // nvJPEG device buffers, while still allowing two pipelined decodes.
-    bool available() const {
+    DecodeSlot& acquire_decoder() {
+        // A failed encode may have queued a decode without reaching the final marker.
         check_cuda(record_error, "record JPEG event");
-        return slot_ready(0) || slot_ready(1);
-    }
-
-    int acquire_decoder() {
-        check_cuda(record_error, "record JPEG event");
-        int idx = 0;
-        if (!slot_ready(0)) {
-            idx = 1;
-            if (!slot_ready(1)) {
-                // Direct multi-image calls may have to wait for the older decode.
-                idx = last_slot ^ 1;
-                check_cuda(cudaEventSynchronize(slots[idx]->done), "wait for JPEG decoder");
-            }
-        }
-        auto& slot = slots[idx];
-        if (slot->failed) {
+        check_cuda(cudaEventSynchronize(decode_slot->done), "wait for image decoder");
+        if (decode_slot->failed) {
             auto replacement = std::make_unique<DecodeSlot>();
             replacement->init(jpeg, decoder);
-            slot = std::move(replacement);
+            decode_slot = std::move(replacement);
         }
-        return idx;
+        return *decode_slot;
     }
 
     static bool is_png_bytes(const uint8_t* bytes, size_t length) {
@@ -687,8 +669,7 @@ struct Encoder {
     // all patches as the input to the captured transformer.
     void decode_patches(const uint8_t* bytes, size_t length, int rows, int cols,
                         bf16* patches, void* scratch, size_t scratch_bytes, bf16* embedded = nullptr) {
-        int idx = acquire_decoder();
-        auto& slot = *slots[idx];
+        auto& slot = acquire_decoder();
         unsigned width = 0, height = 0;
         std::unique_ptr<Scratch> fallback;
         uint8_t* gpu_rgb = nullptr;
@@ -702,7 +683,6 @@ struct Encoder {
             auto copy_rc = cudaMemcpyAsync(gpu_rgb, slot.host_rgb.ptr, rgb_bytes, cudaMemcpyHostToDevice, stream);
             record_error = cudaEventRecord(slot.done, stream);
             check_cuda(record_error, record_what);
-            last_slot = idx;
             check_cuda(copy_rc, upload_what);
         };
 #endif
@@ -773,10 +753,9 @@ struct Encoder {
             auto rc = nvjpegDecodeJpeg(jpeg, decoder, slot.state, slot.input, &image, params, stream);
             slot.failed = rc != NVJPEG_STATUS_SUCCESS;
             // If the event cannot be recorded, its old value is unsafe. Retain
-            // both slots until teardown drains the stream in that case.
+            // the slot until teardown drains the stream in that case.
             record_error = cudaEventRecord(slot.done, stream);
             check_cuda(record_error, "record JPEG event");
-            last_slot = idx;
             check_jpeg(rc, "decode JPEG");
             gpu_rgb = image.channel[0];
         }
@@ -936,6 +915,7 @@ struct Encoder {
     void launch_graph(int rows, int cols, bf16* x, bf16* y, bf16* work, bf16* dst) {
         uint64_t key = (uint64_t(rows) << 32) | uint32_t(cols);
         auto it = graphs.find(key);
+        if (started) trace_path = it == graphs.end() ? "capture" : "replay";
         if (it == graphs.end()) {
             // Destroying a graph does not cancel prior asynchronous launches.
             if (graphs.size() == 16) graphs.erase(graphs.begin());
@@ -954,6 +934,18 @@ struct Encoder {
         const size_t mlp = (staging.bytes ? align128(size_t(intermediate) * hidden) : 0)
                          + tile + size_t(large_tile_rows) * intermediate;
         return std::max({size_t(large_tile_rows) * 1536, attn, mlp, 2 * tile});
+    }
+
+    // Additional stream allocations for the next transformer pass. JPEG decoder
+    // buffers and system allocations are covered separately by the device reserve.
+    size_t workspace_growth(int n) const {
+        if (n > 8192) return (size_t(n) * hidden + large_work_elems(n)) * sizeof(bf16);
+        if (n <= high_water) return 0;
+        return (small_workspace(n) + size_t(n / 4) * output * planes) * sizeof(bf16);
+    }
+
+    size_t small_workspace(int n) const {
+        return size_t(n) * (2 * hidden + std::max({1536, intermediate, 3 * hidden}));
     }
 
     void encode_large(const uint8_t* bytes, size_t length, Features& features, size_t outputs) {
@@ -980,7 +972,9 @@ struct Encoder {
             decode_patches(bytes, length, rows, cols, w, w + patches, (count - patches) * sizeof(bf16), x);
             add_position<<<n, 256, 0, stream>>>(x, positions.as<bf16>(), side, hidden, rows, cols);
             uint32_t level = 0;
+            LaunchWindow window;
             for (uint32_t i = 0; i < cfg.depth; ++i) {
+                window.advance(stream);
                 grouped_attention(blocks[i], n, cols, x, w);
                 chunked_mlp(blocks[i], n, x, w);
                 if (level < cfg.deepstack_count && i == cfg.deepstack[level]) {
@@ -996,25 +990,24 @@ struct Encoder {
     }
 
     std::unique_ptr<Features> encode(const uint8_t* bytes, size_t length, int rows, int cols) {
-        if (!bytes || !length || rows <= 0 || cols <= 0 || int64_t(rows)*cols > 16384) {
-            throw std::runtime_error("invalid image input");
+        if (started) {
+            trace_path = "large";
+            check_cuda(cudaEventRecord(started, stream), "record vision start");
         }
         auto features = std::make_unique<Features>(rows, cols, stream);
         int n = rows*cols*4;
         size_t outputs = size_t(rows) * cols * output * planes;
         size_t width = size_t(n)*hidden;
-        check_cuda(cudaEventCreateWithFlags(&features->ready, cudaEventDisableTiming), "create vision event");
 
         // Captured pointers stay valid across submissions. Replacement and
         // release are ordered after earlier launches on the media stream.
         if (plans.size() >= 256) plans.clear();
         if (n <= 8192) {
             check_cuda(cudaMallocAsync(&features->data, outputs*sizeof(bf16), stream), "allocate vision features");
-            size_t work = size_t(n)*std::max({1536, intermediate, 3*hidden});
-            size_t capacity = 2*width + work;
+            size_t capacity = small_workspace(n);
             if (n > high_water) {
                 graphs.clear();
-                storage = std::make_unique<Scratch>(stream, (capacity+outputs)*sizeof(bf16));
+                storage = std::make_unique<Scratch>(stream, workspace_growth(n));
                 high_water = n;
             }
             auto* x = storage->as<bf16>();
@@ -1029,8 +1022,112 @@ struct Encoder {
             encode_large(bytes, length, *features, outputs);
         }
         check_cuda(cudaGetLastError(), "encode vision features");
-        check_cuda(cudaEventRecord(features->ready, stream), "record vision event");
+        check_cuda(cudaEventRecord(ready, stream), "record vision event");
+        if (started) submitted_ns = trace_monotonic_now_ns();
+        check_cuda(cudaEventSynchronize(ready), "wait for vision features");
         return features;
+    }
+};
+
+// One producer per media stream. Only the engine thread owns lease IDs and
+// receives results. The worker never touches request state or the image cache.
+struct Worker {
+    using Result = std::unique_ptr<Features>;
+    using Task = std::packaged_task<Result()>;
+    Encoder& encoder;
+    uint64_t pending = 0;
+    std::future<Result> result;
+    std::atomic<bool> busy{false};
+    std::mutex mutex;
+    std::condition_variable wake;
+    Task task;
+    bool stopping = false;
+    std::thread thread;
+
+    explicit Worker(Encoder& encoder) : encoder(encoder), thread([this] { run(); }) {}
+
+    ~Worker() {
+        {
+            std::lock_guard lock(mutex);
+            stopping = true;
+        }
+        wake.notify_one();
+        thread.join();
+    }
+
+    void run() {
+#ifdef __linux__
+        pthread_setname_np(pthread_self(), "perfuse-vision");
+#endif
+        for (;;) {
+            {
+                std::unique_lock lock(mutex);
+                wake.wait(lock, [&] { return stopping || task.valid(); });
+                if (stopping) return;
+                Task work = std::move(task);
+                lock.unlock();
+                work();
+                // The exception is already in the future. Clear recoverable OOM
+                // on the CUDA thread that received it before starting another job.
+                if (cudaPeekAtLastError() == cudaErrorMemoryAllocation) (void)cudaGetLastError();
+            }
+            // A cancelled task must release its scratch and output before reuse.
+            busy = false;
+        }
+    }
+
+    bool available() const { return !pending && !busy; }
+
+    void submit(uint64_t id, const uint8_t* data, size_t len, uint32_t rows, uint32_t cols) {
+        if (!data || !len || !rows || !cols || uint64_t(rows) * cols > 16384)
+            throw std::runtime_error("invalid image input");
+        if (!available()) throw std::runtime_error("vision encoder busy");
+        int device;
+        check_cuda(cudaGetDevice(&device), "query vision device");
+        const auto queued = trace_timing_enabled() ? trace_monotonic_now_ns() : 0ULL;
+        Task work([this, id, device, rows, cols, queued, bytes = std::vector<uint8_t>(data, data + len)] {
+            const auto start = queued ? trace_monotonic_now_ns() : 0ULL;
+            check_cuda(cudaSetDevice(device), "set vision device");
+            auto output = encoder.encode(bytes.data(), bytes.size(), rows, cols);
+            if (queued) {
+                const auto done = trace_monotonic_now_ns();
+                const auto gpu = trace_event_elapsed_us(encoder.started, encoder.ready);
+                std::fprintf(stderr, "perfuse: vision id=%llu path=%s rows=%u cols=%u queue_us=%llu "
+                             "submit_us=%llu run_us=%llu gpu_us=%llu done_ns=%llu\n",
+                             (unsigned long long)id, encoder.trace_path, rows, cols,
+                             (unsigned long long)trace_elapsed_us(queued, start),
+                             (unsigned long long)trace_elapsed_us(start, encoder.submitted_ns),
+                             (unsigned long long)trace_elapsed_us(start, done),
+                             (unsigned long long)gpu, (unsigned long long)done);
+            }
+            return output;
+        });
+        {
+            std::lock_guard lock(mutex);
+            result = work.get_future();
+            pending = id;
+            busy = true;
+            task = std::move(work);
+        }
+        wake.notify_one();
+    }
+
+    Result take(uint64_t id, bool wait) {
+        if (!pending || id != pending) throw std::runtime_error("unknown image lease");
+        if (!wait && busy) return nullptr;
+        pending = 0;
+        auto output = result.get();
+        if (trace_timing_enabled()) {
+            std::fprintf(stderr, "perfuse: vision_claim id=%llu claim_ns=%llu\n",
+                         (unsigned long long)id, (unsigned long long)trace_monotonic_now_ns());
+        }
+        return output;
+    }
+
+    void release(uint64_t id) {
+        if (id != pending) return;
+        pending = 0;
+        result = {};
     }
 };
 #endif

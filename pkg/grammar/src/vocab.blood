@@ -93,6 +93,9 @@ priv fn is_utf8_substring(bs: [u8]) -> bool {
     false
 }
 
+// Keep the shared JSON mask usable inside length-bounded strings.
+priv const JSON_SAFE_TOKEN_BYTES: u64 = 32u64
+
 priv fn is_json_str_safe_bytes(bs: [u8]) -> bool {
     if bs.is_empty() || !is_complete_valid_utf8(bs) { return false }
     for b in bs {
@@ -276,7 +279,7 @@ pub fn VocabIndex.from_tokenizer(
                 mask_set_bit(mut non_special_mask.items.slice_mut(0u64, mask_words.to_u64()), tid)
             }
             main_ids.push(tid)
-            if is_json_str_safe_bytes(raw) {
+            if rlen <= JSON_SAFE_TOKEN_BYTES && is_json_str_safe_bytes(raw) {
                 mask_set_bit(mut json_str_safe_mask.items.slice_mut(0u64, mask_words.to_u64()), tid)
             } else {
                 json_boundary_ids.push(tid)

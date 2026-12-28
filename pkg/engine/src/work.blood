@@ -1,0 +1,126 @@
+namespace engine
+
+/// Snapshot for one decision only. The executor rechecks eligibility after
+/// collecting a ticket, since its samples can finish or cancel a sequence.
+@derive(Copy)
+priv struct NextWork {
+    decode: u64 = 0u64
+    decode_kv: u64 = 0u64
+    prefill: u64 = 0u64
+    prefill_kv: u64 = 0u64
+    candidates: u64 = 0u64
+    draft_gain_eighths: u64 = 0u64
+    speech: bool = false
+    retire: bool = false
+}
+
+priv fn NextWork.add_prefill(mut w: NextWork, start: u64, tokens: u64) {
+    if w.prefill == 0u64 { w.prefill_kv = start }
+    w.prefill += tokens
+}
+
+priv fn next_work(
+    running: Vec<SeqState>,
+    mut waiting: Vec<SeqState>,
+    adm: WaiterAdmission,
+    cache: EngineCache,
+    capacity: u64,
+) -> NextWork needs { EngineNotifier } {
+    let w = NextWork { speech: EngineNotifier.speech_active() }
+    for i in 0u64..running.len() {
+        let s = running[i]
+        let pos = s.num_computed.to_u64()
+        if s.pending_error.is_some() { w.retire = true }
+        if decoding(s) {
+            // A pending grammar sample prevents relay, but can be drained for verification.
+            let candidate = spec_candidate(s, capacity)
+            if !candidate && !can_advance(s, capacity) { continue }
+            w.decode += 1u64
+            w.decode_kv += pos
+            if candidate {
+                w.candidates += 1u64
+                w.draft_gain_eighths += s.mtp_recent.to_u64()
+            }
+        } else if can_advance(s, capacity) {
+            let end = ready_prefill_end(s, pos, cache)
+            if end > pos { w.add_prefill(pos, end - pos) }
+        }
+    }
+    if adm.has {
+        let n = waiting[adm.first].all_tokens.len()
+        let tokens = waiter_work(mut waiting[adm.first], cache)
+        let start = n - tokens
+        let end = ready_prefill_end(waiting[adm.first], start, cache)
+        if end > start { w.add_prefill(start, end - start) }
+        if (end <= start && !waiting[adm.first].media_pending) || waiting[adm.first].pending_error.is_some() { w.retire = true }
+    }
+    w
+}
+
+/// Wall time includes proposal, grammar, verification and delivery. Keep the
+/// overlap window bounded even when a backend provides no clock.
+@derive(Copy)
+priv struct RoundHistory {
+    round_us: u64 = 0u64
+    spent_us: u64 = 0u64
+    partial: bool = false
+    decode_wait_ns: u64 = 0u64
+}
+
+priv fn decode_overdue(h: RoundHistory) -> bool needs { EngineNotifier } {
+    h.decode_wait_ns > 0u64 && elapsed_ns(h.decode_wait_ns, EngineNotifier.schedule_now_ns()) >= core.MIN_MIXED_STEP_TARGET_US * 1000u64
+}
+
+priv fn observe_round(mut h: RoundHistory, us: u64) {
+    if us == 0u64 {
+        h.spent_us = core.MAX_MIXED_STEP_TARGET_US
+        return
+    }
+    h.spent_us = std.u64.saturating_add(h.spent_us, us)
+    h.round_us = if h.round_us == 0u64 { us } else { (3u64 * h.round_us + us) / 4u64 }
+}
+
+priv fn work_budget(w: NextWork, timing: core.StepTimeModel, cap: u64) -> u64 {
+    let tokens = timing.adaptive_step_budget(w.decode, cap)
+    // The latency target is a starting budget, not a reason to split ready
+    // input across extra passes through the model. Keep the hard limit.
+    if !w.speech {
+        let ready = std.u64.saturating_add(w.decode, w.prefill)
+        return std.num.min(cap, std.num.max(tokens, ready))
+    }
+    if w.decode >= tokens { return tokens }
+    // The speech worker owns its stream. Bound the next launch, never wait on its lock.
+    let share = if timing.prefill_ns_per_tok > 0u64 {
+        core.MIN_MIXED_STEP_TARGET_US * 1000u64 / timing.prefill_ns_per_tok
+    } else {
+        core.COLD_START_PREFILL_TOKENS
+    }
+    std.num.min(tokens, w.decode + std.num.max(1u64, share))
+}
+
+priv fn prefer_round(w: NextWork, h: RoundHistory, timing: core.StepTimeModel, budget: u64, decode_due: bool = false) -> bool {
+    if w.retire || w.candidates == 0u64 || h.partial { return false }
+    // Ordinary-only tails should finish at the next ordinary opportunity.
+    if w.candidates < w.decode && h.spent_us > 0u64 { return false }
+    if w.prefill == 0u64 || decode_due { return true }
+    let room = budget - std.num.min(w.decode, budget)
+    let chunk = std.num.min(w.prefill, room)
+    let prefill_us = timing.estimate_prefill_us(chunk)
+    if h.round_us == 0u64 || prefill_us == 0u64 {
+        return h.spent_us == 0u64 && w.prefill > room
+    }
+    // Interleave verification while it is cheaper than the next input chunk.
+    // Charge actual elapsed time so a continuous decode stream cannot monopolize the model.
+    let gain = w.draft_gain_eighths
+    // Discount extra verification time by the number of mixed-step intervals
+    // needed to drain ready input. A saturated prefill queue already carries decode.
+    let backlog = timing.estimate_prefill_us(w.prefill)
+    let pressure = std.num.max(1u64, (backlog + core.DEFAULT_MIXED_STEP_TARGET_US - 1u64) / core.DEFAULT_MIXED_STEP_TARGET_US)
+    let window = std.num.min(prefill_us, core.MIN_MIXED_STEP_TARGET_US) * gain / (gain + 8u64 * w.decode * pressure)
+    h.spent_us < window && h.round_us <= window - h.spent_us
+}
+
+priv fn trace_choice(w: NextWork, mode: str, budget: u64, prediction: u64, actual: u64) needs { EngineNotifier } {
+    if !EngineNotifier.trace_plans() { return }
+    EngineNotifier.log_timing("perfuse: plan mode=$mode decode=${w.decode} kv=${w.decode_kv} prefill=${w.prefill} prefix=${w.prefill_kv} candidates=${w.candidates} speech=${w.speech} budget=$budget predicted_us=$prediction elapsed_us=$actual")
+}

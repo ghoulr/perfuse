@@ -1,0 +1,155 @@
+namespace grammar
+
+priv fn anchor_pattern(body: str) -> str {
+    "^${body}$$"
+}
+
+priv fn date_body_pattern() -> str {
+    // RFC 3339 full-date with exact month lengths and proleptic Gregorian leap-year rules.
+    let leap_year = r"(?:[0-9]{2}(?:0[48]|[2468][048]|[13579][26])|(?:[02468][048]|[13579][26])00)"
+    let out = "(?:[0-9]{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12][0-9]|3[01])|(?:0[469]|11)-(?:0[1-9]|[12][0-9]|30)|02-(?:0[1-9]|1[0-9]|2[0-8]))|"
+    out.push("${leap_year}-02-29)")
+    out
+}
+
+priv fn time_body_pattern() -> str {
+    // RFC 3339 full-time: mandatory offset and UTC leap second 23:59:60 (non-zero offset leap-second conversion is not expanded).
+    let tz = r"(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+    "(?:(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\\.[0-9]+)?${tz}|23:59:60(?:\\.[0-9]+)?(?:[Zz]|[+-]00:00))"
+}
+
+priv fn duration_body_pattern() -> str {
+    // RFC 3339 Appendix A duration (allowing skipped intermediate units such as P1Y2D / PT1H2S).
+    let dur_time = r"T(?:[0-9]+H(?:[0-9]+M)?(?:[0-9]+S)?|[0-9]+M(?:[0-9]+S)?|[0-9]+S)"
+    "P(?:(?:[0-9]+Y(?:[0-9]+M)?(?:[0-9]+D)?|[0-9]+M(?:[0-9]+D)?|[0-9]+D)(?:${dur_time})?|${dur_time}|[0-9]+W)"
+}
+
+priv fn ipv4_body_pattern() -> str {
+    // RFC 3986 dotted-quad (0..255, no leading zeros).
+    let octet = r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]|[0-9])"
+    "(?:${octet}\\.){3}${octet}"
+}
+
+priv fn ipv6_body_pattern() -> str {
+    // RFC 4291 / RFC 3986 IPv6address (all 9 forms including :: compression and embedded IPv4, no zone ID).
+    let h16 = r"[0-9A-Fa-f]{1,4}"
+    let ls32 = "(?:${h16}:${h16}|${ipv4_body_pattern()})"
+
+    let out = "(?:(?:${h16}:){6}${ls32}|::(?:${h16}:){5}${ls32}|(?:${h16})?::(?:${h16}:){4}${ls32}"
+    out.push("|(?:(?:${h16}:)?${h16})?::(?:${h16}:){3}${ls32}|(?:(?:${h16}:){0,2}${h16})?::(?:${h16}:){2}${ls32}")
+    out.push("|(?:(?:${h16}:){0,3}${h16})?::${h16}:${ls32}|(?:(?:${h16}:){0,4}${h16})?::${ls32}|(?:(?:${h16}:){0,5}${h16})?::${h16}")
+    out.push("|(?:(?:${h16}:){0,6}${h16})?::)")
+    out
+}
+
+priv fn hostname_body_pattern() -> str {
+    // RFC 1123 hostname labels (1..63 chars per label, no leading/trailing hyphen; total <=253 bound requires lookahead).
+    let label = r"[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?"
+    "${label}(?:\\.${label})*"
+}
+
+priv fn email_body_pattern() -> str {
+    // RFC 5321/5322 dot-atom local-part + RFC 1123 domain (excludes quoted local-parts and IP literals).
+    let atext = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~\-]"
+    "${atext}+(?:\\.${atext}+)*@${hostname_body_pattern()}"
+}
+
+priv fn uri_pattern(allow_relative: bool) -> str {
+    // RFC 3986 URI / URI-reference with strict percent-encoding and embedded IP-literal (IPv6 / IPvFuture).
+    let scheme = r"[A-Za-z][A-Za-z0-9+.\-]*"
+    let pct = r"%[0-9A-Fa-f]{2}"
+
+    let pchar = "(?:[A-Za-z0-9._~:!$$&'()*+,;=@\\-]|${pct})"
+
+    let userinfo = "(?:[A-Za-z0-9._~:!$$&'()*+,;=\\-]|${pct})*"
+
+    let reg_name = "(?:[A-Za-z0-9._~!$$&'()*+,;=\\-]|${pct})*"
+
+    let ipvfuture = r"v[0-9A-Fa-f]+\.[A-Za-z0-9._~:!$&'()*+,;=\-]+"
+    let ip_literal = "\\[(?:${ipv6_body_pattern()}|${ipvfuture})\\]"
+
+    let authority = "(?:${userinfo}@)?(?:${ip_literal}|${reg_name})(?::[0-9]*)?"
+
+    let path_abempty = "(?:/${pchar}*)*"
+
+    let path_absolute = "/(?:${pchar}+${path_abempty})?"
+
+    let path_rootless = "${pchar}+${path_abempty}"
+
+    let qf_char = "(?:[A-Za-z0-9._~:!$$&'()*+,;=@/?\\-]|${pct})"
+
+    let query_frag = "(?:\\?${qf_char}*)?(?:#${qf_char}*)?"
+
+    if !allow_relative {
+        let out = "${scheme}:(?://${authority}${path_abempty}|${path_absolute}|${path_rootless})?${query_frag}"
+        return anchor_pattern(out)
+    }
+
+    let pchar_nc = "(?:[A-Za-z0-9._~!$$&'()*+,;=@\\-]|${pct})"
+
+    let path_noscheme = "${pchar_nc}+${path_abempty}"
+
+    let opt_scheme = "(?:${scheme}:)?"
+
+    let out = "(?:${opt_scheme}//${authority}${path_abempty}|${opt_scheme}${path_absolute}|${scheme}:${path_rootless}|${path_noscheme}"
+    out.push("|${opt_scheme})${query_frag}")
+    anchor_pattern(out)
+}
+
+priv fn uri_template_pattern() -> str {
+    // RFC 6570 URI Template (ASCII literals + percent-encoded bytes + level 1-4 expressions; excludes non-ASCII ucschar/iprivate).
+    let lit = r"(?:[!#$&(-;=?-\[\]_a-z~]|%[0-9A-Fa-f]{2})"
+    let varchar = r"(?:[A-Za-z0-9_]|%[0-9A-Fa-f]{2})"
+    let varspec = "${varchar}+(?:\\.${varchar}+)*(?:\\*|:[1-9][0-9]{0,3})?"
+
+    let expr = "\\{[+#./;?&=@,!|]?${varspec}(?:,${varspec})*\\}"
+
+    let out = "(?:${lit}|${expr})*"
+    anchor_pattern(out)
+}
+
+/// Maps vLLM/XGrammar `STRING_SUPPORTED_FORMATS` names to strict anchored regex patterns.
+priv fn json_string_format_pattern(format_name: str) -> Option<str> {
+    if format_name == "date" { return .Some(anchor_pattern(date_body_pattern())) }
+    if format_name == "time" { return .Some(anchor_pattern(time_body_pattern())) }
+    if format_name == "date-time" {
+        let out = "${date_body_pattern()}[Tt]${time_body_pattern()}"
+        return .Some(anchor_pattern(out))
+    }
+    if format_name == "duration" { return .Some(anchor_pattern(duration_body_pattern())) }
+    if format_name == "uuid" {
+        return .Some(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
+    }
+    if format_name == "ipv4" { return .Some(anchor_pattern(ipv4_body_pattern())) }
+    if format_name == "ipv6" { return .Some(anchor_pattern(ipv6_body_pattern())) }
+    if format_name == "hostname" { return .Some(anchor_pattern(hostname_body_pattern())) }
+    if format_name == "email" { return .Some(anchor_pattern(email_body_pattern())) }
+    if format_name == "uri" { return .Some(uri_pattern(false)) }
+    if format_name == "uri-reference" { return .Some(uri_pattern(true)) }
+    if format_name == "uri-template" { return .Some(uri_template_pattern()) }
+    if format_name == "json-pointer" { return .Some(r"^(?:/(?:[^/~]|~[01])*)*$") }
+    if format_name == "relative-json-pointer" {
+        return .Some(r"^(?:0|[1-9][0-9]*)(?:#|(?:/(?:[^/~]|~[01])*)*)$")
+    }
+    .None
+}
+
+/// Compiles a supported JSON Schema string `format` constraint into a reusable grammar rule
+/// using the existing bounded regex compiler. Unsupported formats fast-fail.
+priv fn compile_json_string_format(
+    mut c: SchemaCompiler,
+    mut b: GrammarBuilder,
+    format_name: str,
+) -> u32 fails { GrammarError } {
+    if c.format_rules.get_view(format_name) is .Some(existing) {
+        return existing.to_owned()
+    }
+    let .Some(pattern) = json_string_format_pattern(format_name) else {
+        fail GrammarError.UnsupportedSchema {
+            msg: "unsupported JSON Schema string 'format': '$format_name'",
+        }
+    }
+    let rule_id = compile_json_string_pattern(mut b, c.prims, pattern)?
+    c.format_rules.insert(format_name.clone(), rule_id)
+    rule_id
+}

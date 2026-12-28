@@ -1,0 +1,45 @@
+namespace engine
+
+test "equal concurrency changes plan with input work, observed round cost and yield" {
+    let model = core.StepTimeModel.new()
+    model.observe(0u64, 1000u64, 100000u64)
+    let w = NextWork { decode: 1u64, candidates: 1u64, draft_gain_eighths: 16u64, prefill: 20u64 }
+    let h = RoundHistory { round_us: 25000u64 }
+    assert !prefer_round(w, h, model, 1024u64)
+    w.prefill = 2000u64
+    assert prefer_round(w, h, model, 1024u64)
+    w.prefill = 20000u64
+    assert !prefer_round(w, h, model, 1024u64)
+    w.prefill = 2000u64
+    observe_round(mut h, 50000u64)
+    assert !prefer_round(w, h, model, 1024u64)
+    h.spent_us = 0u64
+    assert prefer_round(w, h, model, 1024u64)
+    w.draft_gain_eighths = 1u64
+    assert !prefer_round(w, h, model, 1024u64)
+    w.prefill = 0u64
+    assert prefer_round(w, h, model, 1024u64)
+}
+
+test "active speech bounds a large prefill without losing progress or exceeding the cap" {
+    let w = NextWork { speech: true, prefill: 25000u64 }
+    let timing = core.StepTimeModel.new()
+    timing.observe(0u64, 1000u64, 200000u64)
+    let share = work_budget(w, timing, 4096u64)
+    assert share > 0u64 && share < 4096u64
+    assert work_budget(w, timing, 20u64) == 20u64
+    w.speech = false
+    assert work_budget(w, timing, 4096u64) == 4096u64
+}
+
+test "mixed batches finish ready input within the hard cap without borrowing from speech" {
+    let timing = core.StepTimeModel.new()
+    timing.observe(4u64, 0u64, 30000u64)
+    timing.observe(4u64, 1000u64, 230000u64)
+    let w = NextWork { decode: 4u64, prefill: 1300u64 }
+    assert timing.adaptive_step_budget(w.decode, 2048u64) < 1304u64
+    assert work_budget(w, timing, 2048u64) == 1304u64
+    assert work_budget(w, timing, 1024u64) == 1024u64
+    w.speech = true
+    assert work_budget(w, timing, 2048u64) < 1304u64
+}

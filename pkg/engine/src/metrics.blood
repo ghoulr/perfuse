@@ -1,0 +1,113 @@
+namespace engine
+
+/// Per-request monotonic timing state (nanoseconds). `enqueued_ns == 0` disables tracing
+/// so disabled requests take a single branch with zero clock calls or allocations.
+@derive(Copy)
+priv struct RequestTiming {
+    enqueued_ns: u64 = 0u64
+    admitted_ns: u64 = 0u64
+    vision_start_ns: u64 = 0u64
+    vision_ns: u64 = 0u64
+    first_token_ns: u64 = 0u64
+    logged: bool = false
+}
+
+priv fn elapsed_ns(start: u64, end: u64) -> u64 {
+    if start > 0u64 && end > start { end - start } else { 0u64 }
+}
+
+priv fn timing_start(now_ns: u64) -> RequestTiming {
+    RequestTiming { enqueued_ns: now_ns }
+}
+
+priv fn timing_active(t: RequestTiming) -> bool {
+    t.enqueued_ns != 0u64 && !t.logged
+}
+
+priv fn timing_in_vision(t: RequestTiming) -> bool {
+    t.vision_start_ns != 0u64
+}
+
+priv fn timing_on_admit(mut t: RequestTiming, now_ns: u64) {
+    if timing_active(t) && t.admitted_ns == 0u64 && now_ns > 0u64 {
+        t.admitted_ns = now_ns
+    }
+}
+
+priv fn timing_begin_vision(mut t: RequestTiming, now_ns: u64) {
+    if timing_active(t) && t.vision_start_ns == 0u64 && now_ns > 0u64 {
+        t.vision_start_ns = now_ns
+    }
+}
+
+priv fn timing_end_vision(mut t: RequestTiming, now_ns: u64) {
+    if t.vision_start_ns != 0u64 {
+        t.vision_ns = std.u64.saturating_add(t.vision_ns, elapsed_ns(t.vision_start_ns, now_ns))
+        t.vision_start_ns = 0u64
+    }
+}
+
+priv fn timing_on_first_token(mut t: RequestTiming, now_ns: u64) {
+    if timing_active(t) && t.first_token_ns == 0u64 && now_ns > 0u64 {
+        t.first_token_ns = now_ns
+    }
+}
+
+priv fn timing_finish_line(
+    mut t: RequestTiming,
+    now_ns: u64,
+    seq_id: u64,
+    status: str,
+    prompt_tokens: u64,
+    cached_tokens: u64,
+    generated_tokens: u64,
+    images: u64,
+) -> Option<str> {
+    if !timing_active(t) {
+        return .None
+    }
+    timing_end_vision(mut t, now_ns)
+    t.logged = true
+    let queue_end = if t.admitted_ns > 0u64 { t.admitted_ns } else { now_ns }
+    let queue_us = elapsed_ns(t.enqueued_ns, queue_end) / 1000u64
+    let vision_us = t.vision_ns / 1000u64
+    let ttft_us = if t.first_token_ns > 0u64 {
+        elapsed_ns(t.enqueued_ns, t.first_token_ns) / 1000u64
+    } else {
+        0u64
+    }
+    let decode_us = if t.first_token_ns > 0u64 {
+        elapsed_ns(t.first_token_ns, now_ns) / 1000u64
+    } else {
+        0u64
+    }
+    let total_us = elapsed_ns(t.enqueued_ns, now_ns) / 1000u64
+    .Some("perfuse: timing seq=$seq_id status=$status prompt=$prompt_tokens cached=$cached_tokens gen=$generated_tokens images=$images queue_us=$queue_us vision_us=$vision_us ttft_us=$ttft_us decode_us=$decode_us total_us=$total_us")
+}
+
+priv fn timing_status_of_event(ev: Option<TokenEvent>, cancelled: bool) -> str {
+    match ev {
+        .Some(TokenEvent.Done { reason: .Stop, .. }) => "stop"
+        .Some(TokenEvent.Done { reason: .Length, .. }) => "length"
+        .Some(TokenEvent.Failed { .. }) => "failed"
+        .Some(TokenEvent.Token { .. }) => "done"
+        .None => if cancelled { "cancelled" } else { "closed" }
+    }
+}
+
+priv fn emit_seq_timing(mut s: SeqState, status: str) needs { EngineNotifier } {
+    if !timing_active(s.timing) { return }
+    let now_ns = EngineNotifier.timing_now_ns()
+    if timing_finish_line(
+        mut s.timing,
+        now_ns,
+        s.seq_id,
+        status,
+        s.prompt_len,
+        s.cached_tokens,
+        s.generated_count.to_u64(),
+        s.images.len(),
+    ) is .Some(line) {
+        EngineNotifier.log_timing(line)
+    }
+}

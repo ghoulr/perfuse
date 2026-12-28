@@ -235,6 +235,7 @@ priv fn run_server(
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
+    std.sys.Env,
     std.sys.Signals,
     std.sys.Stdio,
     std.tasks.Tasks,
@@ -306,6 +307,7 @@ priv fn run_server(
         drain_ms: 5000u64,
         engine_cfg,
         defaults: cfg.defaults,
+        trace_timing: std.sys.Env.var("PERFUSE_TRACE_TIMING") == .Some("1"),
     })?
 }
 
