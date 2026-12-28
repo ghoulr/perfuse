@@ -18,7 +18,7 @@ priv const HELP: str = r#"Usage: perfuse --model DIR [options]
   --image-max-pixels N       Per-image encoder pixel cap (default 0 uses the model limit)
   --image-dir DIR            Allow image filenames from DIR
   --asr-model FILE           Serve Cohere Transcribe 2 Q5_K GGUF in the same process
-  --offload-mib N            Qwen4 target VRAM savings in MiB (default 0)
+  --offload-mib auto|N       Qwen4 VRAM offload: auto (embedding-only when VRAM is tight) or target MiB (default 0)
   --fp8                      Enable online FP8 on supported dense models
   --int8-prefill             Use approximate INT8 projections in Qwen4 EXL3 prefill steps (>=256 batch tokens, no vision)
 
@@ -44,7 +44,7 @@ priv struct ServerArgs {
     max_queue: u64
     kv_pool_req: core.KvPoolRequest
     explicit_concurrent: Option<u32>
-    offload_mib: u32
+    offload: core.OffloadPolicy
     image_limit: core.ImageLimit
     engine_cfg: engine.Config
     mtp_config: core.MtpConfig
@@ -68,7 +68,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let max_queue = 64u64
     let kv_pool_req = core.KvPoolRequest {}
     let explicit_concurrent: Option<u32> = .None
-    let offload_mib = 0u32
+    let offload = core.OffloadPolicy.Fixed(0u32)
     let image_limit = core.ImageLimit.model_default()
     let defaults = api.GenerationDefaults.standard()
     let max_batched_tokens = 2048u32
@@ -150,7 +150,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         } else if cli.take_flag_value(args, mut i, "--image-max-pixels")? is .Some(raw) {
             image_limit = core.ImageLimit.from_pixels(cli.parse_u64_flag(raw, "--image-max-pixels")?)?
         } else if cli.take_flag_value(args, mut i, "--offload-mib")? is .Some(raw) {
-            offload_mib = cli.parse_u32_flag(raw, "--offload-mib")?
+            offload = cli.parse_offload_mib_value(raw)?
         } else if arg == "--int8-prefill" {
             prefill = .Int8
             i += 1u64
@@ -202,7 +202,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         dynamic_draft: !(mtp is .Fixed(_)),
         record_draft_stats: mtp != .Off,
     }
-    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_model, max_queue, kv_pool_req, explicit_concurrent, engine_cfg, mtp_config, defaults, use_fp8, prefill, draft_model, kv_cache_dtype, offload_mib, image_limit, enable_vision }
+    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_model, max_queue, kv_pool_req, explicit_concurrent, engine_cfg, mtp_config, defaults, use_fp8, prefill, draft_model, kv_cache_dtype, offload, image_limit, enable_vision }
 }
 
 priv fn run_server(
@@ -248,7 +248,7 @@ priv fn run_server(
                 errdefer std.tasks.Task.cancel(move pending)
                 core.LoadedModel.from_meta(
                     move probe, cfg.model_dir, plan.max_seq_len, plan.active_kv_blocks, core.KV_BLOCK_SIZE,
-                    cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, cfg.enable_vision, mtp_config, batch_limit, cfg.prefill,
+                    cfg.draft_model, cfg.kv_cache_dtype, cfg.offload, cfg.enable_vision, mtp_config, batch_limit, cfg.prefill,
                     plan.gpu_kv_blocks_arg,
                 )?
             }
@@ -276,7 +276,14 @@ priv fn run_server(
         } else {
             "mtp=${engine_cfg.mtp_draft_steps}"
         }
-        std.sys.Stdio.eprintln("perfuse: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, concurrent=$concurrent_label, kv=${cfg.kv_cache_dtype}, kv_cache_tokens=${plan.total_kv_tokens}, gpu_kv_tokens=${plan.gpu_kv_tokens}, active_kv_tokens=$active_kv_tokens, host_l2_tokens=${plan.host_l2_tokens}, tiered_kv=${model.is_tiered_kv()}, $spec_label, vision=${model.supports_images()}, fp8=${cfg.use_fp8}, prefill=${cfg.prefill}, offload_mib=${cfg.offload_mib})")
+        let offload_label = match cfg.offload {
+            .Fixed(n) => "$n"
+            .Auto => match model.offload_placement {
+                .EmbeddingOnly { embed_bytes } => "auto(embedding,${embed_bytes}B)"
+                _ => "auto(0)"
+            }
+        }
+        std.sys.Stdio.eprintln("perfuse: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, concurrent=$concurrent_label, kv=${cfg.kv_cache_dtype}, kv_cache_tokens=${plan.total_kv_tokens}, gpu_kv_tokens=${plan.gpu_kv_tokens}, active_kv_tokens=$active_kv_tokens, host_l2_tokens=${plan.host_l2_tokens}, tiered_kv=${model.is_tiered_kv()}, $spec_label, vision=${model.supports_images()}, fp8=${cfg.use_fp8}, prefill=${cfg.prefill}, offload_mib=$offload_label)")
         (move model, tok, engine_cfg)
     } catch {
         e => {

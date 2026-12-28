@@ -212,6 +212,7 @@ pub struct WorkingPoolInfo {
     pub grow_overhead_bytes: u64 = 0u64
     pub free_vram_bytes: u64 = 0u64
     pub total_vram_bytes: u64 = 0u64
+    pub grow_overlap_bytes: u64 = 0u64
 }
 
 /// Residency / async transfer state for a multi-tier checkpoint handle.
@@ -238,6 +239,10 @@ pub linear struct KvTransferTicket {
 
 pub service ModelRunner {
     fn init_model(meta: ModelMeta) -> u64 fails { EngineError }
+    fn device_free_vram(_handle: u64) -> Option<u64> fails { EngineError } { .None }
+    fn configure_qwen4_embed_offload(_handle: u64) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "--offload-mib auto requires the CUDA backend" }
+    }
     fn configure_draft(_handle: u64, _vocab_size: u32) fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "speculative decoding requires the CUDA backend" }
     }
@@ -408,6 +413,7 @@ pub linear struct LoadedModel {
     pub mtp_rounds: bool = false
     pub dflash2_block_drafts: u32 = 0u32
     pub grouped_prefill: bool = false
+    pub offload_placement: OffloadPlacement = .None
 }
 
 pub fn LoadedModel.is_dflash2(m: LoadedModel) -> bool {
@@ -444,7 +450,7 @@ pub fn LoadedModel.from_meta(
     block_size: u32 = KV_BLOCK_SIZE,
     draft_model: str = "",
     kv_cache_dtype: KvCacheDType = .Fp16,
-    offload_mib: u32 = 0u32,
+    offload: OffloadPolicy = .Fixed(0u32),
     enable_vision: bool = false,
     mtp_config: MtpConfig = MtpConfig {},
     max_batched_tokens: u32 = 0u32,
@@ -463,23 +469,33 @@ pub fn LoadedModel.from_meta(
     meta.kv_cache_dtype = kv_cache_dtype
     meta.gpu_kv_blocks = gpu_kv_blocks
     meta.validate_kv_cache_dtype()?
-    let _ = meta.resolve_gpu_kv_blocks(num_kv_blocks)?
+    let resolved_gpu_blocks = meta.resolve_gpu_kv_blocks(num_kv_blocks)?
     let caps = meta.resolve_capabilities()?
     let int8_prefill = prefill == .Int8
     if int8_prefill && !caps.supports_int8_prefill {
         fail EngineError.InvalidConfig { msg: "--int8-prefill is only supported for Qwen4 EXL3 models" }
     }
-    if offload_mib > 0u32 && !caps.supports_weight_offload {
-        fail EngineError.InvalidConfig { msg: "--offload-mib is only supported for Qwen4 EXL3 models" }
-    }
     meta.config.int8_prefill = if int8_prefill { 1u8 } else { 0u8 }
-    if offload_mib > 0u32 {
-        meta.offload_mib = offload_mib
-        let limit = if max_batched_tokens == 0u32 { max_seq_len } else { max_batched_tokens }
-        meta.max_batched_tokens = std.num.min(limit.to_u64(), num_kv_blocks.to_u64() * block_size.to_u64()).to_u32()
-    } else {
-        meta.offload_mib = 0u32
-        meta.max_batched_tokens = 0u32
+    let offload_placement = OffloadPlacement.None
+    match offload {
+        .Fixed(offload_mib) => {
+            if offload_mib > 0u32 && !caps.supports_weight_offload {
+                fail EngineError.InvalidConfig { msg: "--offload-mib is only supported for Qwen4 EXL3 models" }
+            }
+            if offload_mib > 0u32 {
+                meta.offload_mib = offload_mib
+                let limit = if max_batched_tokens == 0u32 { max_seq_len } else { max_batched_tokens }
+                meta.max_batched_tokens = std.num.min(limit.to_u64(), num_kv_blocks.to_u64() * block_size.to_u64()).to_u32()
+                offload_placement = .FixedMib { budget_mib: offload_mib }
+            } else {
+                meta.offload_mib = 0u32
+                meta.max_batched_tokens = 0u32
+            }
+        }
+        .Auto => {
+            meta.offload_mib = 0u32
+            meta.max_batched_tokens = 0u32
+        }
     }
     let gen_config_path = std.path.join(model_dir, "generation_config.json")
     merge_generation_config(gen_config_path, mut meta)?
@@ -504,10 +520,30 @@ pub fn LoadedModel.from_meta(
     } else if !draft_model.is_empty() {
         dflash2_block_drafts = load_draft_dir(handle, draft_model, meta, mtp_config)?
     }
+    if offload == .Auto && caps.supports_weight_offload {
+        if ModelRunner.device_free_vram(handle)? is .Some(free_vram) {
+            let embed_bytes = meta.qwen4_input_embedding_bytes()?
+            let weight_bytes = estimate_qwen4_target_weight_bytes(
+                model_dir, caps.has_aux_weights, load_mtp_weights, enable_vision,
+            )?
+            let eff_gpu_blocks = if resolved_gpu_blocks > 0u32 { resolved_gpu_blocks } else { num_kv_blocks }
+            let required_vram = estimate_qwen4_gpu_footprint_bytes(
+                meta, weight_bytes, num_kv_blocks, block_size, eff_gpu_blocks,
+                load_mtp_weights, mtp_rounds || dflash2_block_drafts > 0u32, enable_vision,
+            )
+            if should_auto_offload_qwen4_embedding(free_vram, required_vram) {
+                ModelRunner.configure_qwen4_embed_offload(handle)?
+                offload_placement = .EmbeddingOnly { embed_bytes }
+            }
+        }
+    }
     load_weights(handle, model_dir, caps.has_aux_weights, load_mtp_weights)?
     ModelRunner.finalize_model(handle, num_kv_blocks, block_size)?
     let grouped_prefill = ModelRunner.supports_grouped_prefill(handle)
-    LoadedModel { handle, meta, num_kv_blocks, block_size, mtp_rounds, dflash2_block_drafts, grouped_prefill }
+    LoadedModel {
+        handle, meta, num_kv_blocks, block_size, mtp_rounds,
+        dflash2_block_drafts, grouped_prefill, offload_placement,
+    }
 }
 
 pub fn LoadedModel.from_dir(
@@ -518,7 +554,7 @@ pub fn LoadedModel.from_dir(
     options: ModelOptions = ModelOptions {},
     draft_model: str = "",
     kv_cache_dtype: KvCacheDType = .Fp16,
-    offload_mib: u32 = 0u32,
+    offload: OffloadPolicy = .Fixed(0u32),
     mtp_config: MtpConfig = MtpConfig {},
     max_batched_tokens: u32 = 0u32,
     prefill: PrefillPrecision = .Native,
@@ -530,7 +566,7 @@ pub fn LoadedModel.from_dir(
     let meta = inspect_model_meta(model_dir, options)?
     LoadedModel.from_meta(
         move meta, model_dir, max_seq_len, num_kv_blocks, block_size,
-        draft_model, kv_cache_dtype, offload_mib, options.enable_vision,
+        draft_model, kv_cache_dtype, offload, options.enable_vision,
         mtp_config, max_batched_tokens, prefill, gpu_kv_blocks,
     )?
 }

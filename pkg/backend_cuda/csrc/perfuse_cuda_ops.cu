@@ -5600,6 +5600,30 @@ int32_t perfuse_cuda_plan_qwen4_offload(
     }
 }
 
+int32_t perfuse_cuda_plan_qwen4_embed_offload(uint64_t handle) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        if (state->finalized || !state->raw_weights.empty()) {
+            throw std::runtime_error("Qwen4 offload must be configured before loading weights");
+        }
+        if (!state->qwen4 || !state->use_exl3) {
+            throw std::runtime_error("--offload-mib is only supported for Qwen4 EXL3 models");
+        }
+        if (state->qwen4_offload) {
+            throw std::runtime_error("Qwen4 offload is already configured");
+        }
+        auto pool = std::make_unique<qwen4::OffloadPool>();
+        pool->init(state->cfg, state->qwen4->cfg, 0, 0, nullptr, 0, nullptr, 0, nullptr, /*embed_only=*/true);
+        state->qwen4_offload = std::move(pool);
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
 int32_t perfuse_cuda_supports_grouped_prefill(uint64_t handle) {
     if (!handle) return 0;
     auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
@@ -6165,8 +6189,8 @@ int32_t perfuse_cuda_is_healthy(uint64_t handle) {
 int32_t perfuse_cuda_memory_info(uint64_t handle, PerfuseCudaMemoryInfo* out) {
     clear_error();
     auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-    if (!state || !state->finalized || !out) {
-        set_error("memory info requires a finalized model and an output buffer");
+    if (!state || !out) {
+        set_error("memory info requires a valid model handle and an output buffer");
         return -1;
     }
     size_t free_bytes, total_bytes;
@@ -6181,7 +6205,7 @@ int32_t perfuse_cuda_memory_info(uint64_t handle, PerfuseCudaMemoryInfo* out) {
     return 0;
 }
 
-int32_t perfuse_cuda_working_pool_info(uint64_t handle, PerfuseCudaWorkingPoolInfo* out) {
+int32_t perfuse_cuda_working_pool_budget(uint64_t handle, PerfuseCudaWorkingPoolInfo* out) {
     clear_error();
     auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
     if (!state || !state->finalized || !out) {
@@ -6208,35 +6232,36 @@ int32_t perfuse_cuda_working_pool_info(uint64_t handle, PerfuseCudaWorkingPoolIn
     if (state->qwen4) {
         const auto& q4 = *state->qwen4;
         const int cur_cap = q4.pool_capacity;
-        const int next_cap = qwen4::Engine::next_pool_capacity(cur_cap, cur_cap + 1);
-        const int peak_cap = std::max(next_cap, qwen4::Engine::MAX_DECODE_GRAPH_BATCH);
-        const size_t mtp_slot = (state->qwen4_mtp && state->qwen4_mtp->initialized)
-            ? state->qwen4_mtp->carry_slot_bytes(static_cast<int>(q4.cfg.hc_count * state->cfg.hidden_size))
-            : 0;
-        const size_t dflash2_slot = (state->qwen4_dflash2 && state->qwen4_dflash2->finalized)
-            ? state->qwen4_dflash2->slot_bytes()
-            : 0;
-        const size_t dflash2_grow = (state->qwen4_dflash2 && state->qwen4_dflash2->finalized)
-            ? state->qwen4_dflash2->grow_transient_bytes(peak_cap)
-            : 0;
+        const auto* mtp = state->qwen4_mtp.get();
+        const auto* df = state->qwen4_dflash2.get();
+        const auto* rounds = state->qwen4_mtp_rounds.get();
+        const size_t mtp_slot = mtp && mtp->initialized
+            ? mtp->carry_slot_bytes(static_cast<int>(q4.cfg.hc_count * state->cfg.hidden_size)) : 0;
+        const size_t df_slot = df && df->finalized ? df->slot_bytes() : 0;
+        const size_t head_slot = rounds && rounds->initialized ? rounds->draft_head.slot_bytes() : 0;
         info.active_slots = static_cast<uint32_t>(q4.seq_map.size());
         info.pool_capacity = static_cast<uint32_t>(cur_cap);
         info.max_graph_batch = static_cast<uint32_t>(qwen4::Engine::MAX_DECODE_GRAPH_BATCH);
-        info.slot_bytes = static_cast<uint64_t>(q4.recurrent_slot_bytes() + mtp_slot + dflash2_slot + penalty_slot);
-        info.grow_overhead_bytes = static_cast<uint64_t>(
-            q4.grow_transient_bytes(peak_cap)
-            + dflash2_grow
-            + static_cast<size_t>(peak_cap) * (mtp_slot + penalty_slot)
-            + (64ULL << 20));
+        info.slot_bytes = q4.recurrent_slot_bytes() + mtp_slot + df_slot + penalty_slot + head_slot;
+
+        // Growth is sequential. Each replacement temporarily keeps its old buffer,
+        // but the scheduler already charges all new slots at their steady size.
+        info.grow_overlap_bytes = std::max({q4.grow_transient_bytes(1), mtp_slot, df_slot,
+                                           penalty_slot, head_slot});
+        // Some companion pools grow lazily after the recurrent pool. Cover any
+        // missing slots plus the existing graph/allocator scratch margin.
+        auto lag = [cur_cap](int cap) { return static_cast<size_t>(std::max(0, cur_cap - cap)); };
+        info.grow_overhead_bytes = (64ULL << 20) + lag(state->penalty_state.capacity) * penalty_slot;
+        if (mtp_slot) info.grow_overhead_bytes += lag(mtp->carry_capacity) * mtp_slot;
+        if (head_slot) info.grow_overhead_bytes += lag(rounds->draft_head.capacity) * head_slot;
+        if (df_slot) info.grow_overhead_bytes += lag(df->pool_capacity) * df_slot;
     } else {
         const int cur_cap = state->penalty_state.capacity;
-        const int next_cap = PenaltyStatePool::next_capacity(cur_cap, cur_cap + 1);
-        const int peak_cap = std::max(next_cap, Qwen3CudaState::GRAPH_MAX_BATCH);
         info.active_slots = static_cast<uint32_t>(state->penalty_state.standalone_seq_map.size());
         info.pool_capacity = static_cast<uint32_t>(cur_cap);
         info.max_graph_batch = static_cast<uint32_t>(Qwen3CudaState::GRAPH_MAX_BATCH);
         info.slot_bytes = static_cast<uint64_t>(penalty_slot);
-        info.grow_overhead_bytes = static_cast<uint64_t>(static_cast<size_t>(peak_cap) * penalty_slot);
+        info.grow_overlap_bytes = penalty_slot;
     }
     *out = info;
     return 0;

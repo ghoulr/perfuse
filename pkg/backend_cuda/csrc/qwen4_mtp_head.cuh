@@ -420,6 +420,13 @@ struct DraftHeadState {
         ensure_capacity(std::max(16, init_cap), st.stream);
     }
 
+    size_t slot_bytes() const {
+        if (!enabled) return 0;
+        return static_cast<size_t>(n128) * sizeof(float)
+             + static_cast<size_t>(mask_words) * sizeof(uint32_t)
+             + static_cast<size_t>(active_blocks) * sizeof(uint16_t);
+    }
+
     void reset_slot_gpu(int slot, cudaStream_t stream) {
         if (!enabled || slot < 0 || slot >= capacity) return;
         const size_t sc_bytes = static_cast<size_t>(n128) * sizeof(float);

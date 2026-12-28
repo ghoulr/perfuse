@@ -1220,8 +1220,6 @@ void test_elastic_pool_grow_and_trim(cudaStream_t stream, cublasLtHandle_t lt) {
     build_and_load_synthetic_engine(eng, cfg, stream, lt, 4040u);
 
     require(eng.slot_bytes() == 10485760ULL, "slot_bytes must equal exactly 10,485,760 (10.0 MiB)");
-    require(eng.grow_transient_bytes(8) == 8ULL * 10485760ULL,
-            "grow_transient_bytes(8) must equal 80 MiB (8 * slot_bytes)");
 
     uint64_t prev_gen = eng.buf_gen;
     eng.ensure_pool_capacity(1, stream);

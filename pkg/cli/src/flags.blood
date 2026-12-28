@@ -100,6 +100,15 @@ pub fn parse_mtp_value(val: str) -> MtpMode fails { core.EngineError } {
     .Fixed(n)
 }
 
+/// Parses `--offload-mib` (`auto` -> `Auto`, non-negative integer -> `Fixed(N)`).
+pub fn parse_offload_mib_value(val: str) -> core.OffloadPolicy fails { core.EngineError } {
+    let s = val.trim()
+    if s == "auto" {
+        return .Auto
+    }
+    .Fixed(parse_u32_flag(s, "--offload-mib")?)
+}
+
 /// Extracts the value for `--flag VAL` or `--flag=VAL`.
 /// In separated `--flag VAL` form, rejects a missing value or a subsequent `--...` flag so
 /// missing option values fail fast instead of silently swallowing the next switch.

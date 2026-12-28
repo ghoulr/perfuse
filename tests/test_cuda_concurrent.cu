@@ -1381,7 +1381,7 @@ void test_working_pool_smooth_growth_and_idle_trim() {
     // Verify invalid-handle error propagation on both working_pool_info and trim_working_pool.
     {
         PerfuseCudaWorkingPoolInfo bad_info{};
-        require(perfuse_cuda_working_pool_info(0, &bad_info) == -1 && bad_info.telemetry_state == 2,
+        require(perfuse_cuda_working_pool_budget(0, &bad_info) == -1 && bad_info.telemetry_state == 2,
                 "invalid handle working_pool_info must return -1 and set telemetry_state=2");
         uint64_t dummy_freed = 99;
         require(perfuse_cuda_trim_working_pool(0, 1, &dummy_freed) == -1 && dummy_freed == 0,
@@ -1403,14 +1403,17 @@ void test_working_pool_smooth_growth_and_idle_trim() {
         num_gdn * (gdn_conv_slot + gdn_rec_slot) + ple_conv_slot + num_full * qsa_slot + mtp_carry_slot + penalty_slot);
 
     PerfuseCudaWorkingPoolInfo info{};
-    require_api(perfuse_cuda_working_pool_info(model.handle, &info), "working_pool_info initial");
+    require_api(perfuse_cuda_working_pool_budget(model.handle, &info), "working_pool_info initial");
     require(info.active_slots == 0 && info.pool_capacity == 1, "initial pool capacity must be 1");
     require(info.max_graph_batch == 16 && info.telemetry_state == 1, "valid max_graph_batch and telemetry_state");
     require(info.slot_bytes == expected_slot_bytes,
             "slot_bytes mismatch (QSA raw_k_hist must be active): got " + std::to_string(info.slot_bytes) +
             ", expected " + std::to_string(expected_slot_bytes));
-    require(info.grow_overhead_bytes >= 16ULL * (gdn_conv_slot + gdn_rec_slot) + (64ULL << 20),
-            "grow_overhead_bytes must conservatively upper-bound peak transient up to MAX_DECODE_GRAPH_BATCH");
+    require(info.grow_overlap_bytes == gdn_conv_slot + gdn_rec_slot,
+            "growth must cover one old GDN layer at a time");
+    require(info.grow_overhead_bytes >= (64ULL << 20) &&
+            info.grow_overhead_bytes < (64ULL << 20) + 16ULL * info.grow_overlap_bytes,
+            "growth must reserve scratch without charging a full graph batch");
     require(info.free_vram_bytes > 0 && info.total_vram_bytes >= info.free_vram_bytes, "valid VRAM telemetry");
 
     auto make_stochastic = [](uint32_t seed) {
@@ -1478,7 +1481,7 @@ void test_working_pool_smooth_growth_and_idle_trim() {
         auto r = run_batch_step(model, alloc, v, {prompts[i]}, {greedy_sampling()}, false, -1);
         ref_first_tokens[i] = r.tokens[0];
 
-        require_api(perfuse_cuda_working_pool_info(model.handle, &info), "working_pool_info step");
+        require_api(perfuse_cuda_working_pool_budget(model.handle, &info), "working_pool_info step");
         require(info.active_slots == static_cast<uint32_t>(i + 1), "active_slots mismatch during growth");
         require(info.pool_capacity == expected_caps[i],
                 "smooth stepping mismatch at seq " + std::to_string(i + 1) +
@@ -1523,7 +1526,7 @@ void test_working_pool_smooth_growth_and_idle_trim() {
         perfuse_cuda_release_seq(model.handle, seqs[i].id);
     }
     PerfuseCudaWorkingPoolInfo before_trim{};
-    require_api(perfuse_cuda_working_pool_info(model.handle, &before_trim), "working_pool_info before trim");
+    require_api(perfuse_cuda_working_pool_budget(model.handle, &before_trim), "working_pool_info before trim");
     require(before_trim.active_slots == 0 && before_trim.pool_capacity == 16, "idle pool_capacity must be 16");
 
     uint64_t freed_16_to_2 = 0;
@@ -1531,7 +1534,7 @@ void test_working_pool_smooth_growth_and_idle_trim() {
     require(freed_16_to_2 > 0ULL, "trim 16 -> 2 must free > 0 bytes");
 
     PerfuseCudaWorkingPoolInfo after_trim2{};
-    require_api(perfuse_cuda_working_pool_info(model.handle, &after_trim2), "working_pool_info after trim 2");
+    require_api(perfuse_cuda_working_pool_budget(model.handle, &after_trim2), "working_pool_info after trim 2");
     require(after_trim2.active_slots == 0 && after_trim2.pool_capacity == 2, "pool_capacity must be 2 after trim");
     require(after_trim2.free_vram_bytes > before_trim.free_vram_bytes,
             "real GPU free VRAM must increase after trimming 16 -> 2");
@@ -1576,7 +1579,7 @@ void test_working_pool_smooth_growth_and_idle_trim() {
     require_api(perfuse_cuda_trim_working_pool(model.handle, 1, &freed_2_to_1), "trim 2 -> 1");
     require(freed_2_to_1 > 0ULL, "trim 2 -> 1 must free > 0 bytes");
     PerfuseCudaWorkingPoolInfo after_trim1{};
-    require_api(perfuse_cuda_working_pool_info(model.handle, &after_trim1), "working_pool_info after trim 1");
+    require_api(perfuse_cuda_working_pool_budget(model.handle, &after_trim1), "working_pool_info after trim 1");
     require(after_trim1.pool_capacity == 1, "pool_capacity must be 1 after trim(1)");
 
     std::vector<SeqState> regrow(4);
@@ -1615,7 +1618,7 @@ void test_working_pool_smooth_growth_and_idle_trim() {
     }
 
     PerfuseCudaWorkingPoolInfo after_regrow{};
-    require_api(perfuse_cuda_working_pool_info(model.handle, &after_regrow), "working_pool_info after regrow");
+    require_api(perfuse_cuda_working_pool_budget(model.handle, &after_regrow), "working_pool_info after regrow");
     require(after_regrow.active_slots == 4 && after_regrow.pool_capacity == 4, "regrow B=4 pool capacity must be 4");
     for (int i = 0; i < 4; ++i) perfuse_cuda_release_seq(model.handle, regrow[i].id);
 
@@ -1728,7 +1731,7 @@ void test_submit_and_checkpoint_failure_rollback() {
                             "retry 3rd seq after 2->4 pool growth failure at k=" + std::to_string(k));
                 require_api(perfuse_cuda_collect_step(c.model->handle, c.slot3, &out3, 1), "pool-grow retry collect");
                 PerfuseCudaWorkingPoolInfo winfo{};
-                require_api(perfuse_cuda_working_pool_info(c.model->handle, &winfo), "working_pool_info after retry");
+                require_api(perfuse_cuda_working_pool_budget(c.model->handle, &winfo), "working_pool_info after retry");
                 require(winfo.active_slots == 3u && winfo.pool_capacity >= 3u,
                         "pool capacity must cover all active slots after retry");
             });

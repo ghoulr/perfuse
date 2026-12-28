@@ -26,7 +26,24 @@ priv fn vision_span_ready(s: SeqState, end: u64) -> bool {
     !s.media_pending && (s.next_image_idx >= s.images.len() || s.images[s.next_image_idx].start.to_u64() >= end)
 }
 
+// A queued encode may not be reflected in cudaMemGetInfo until its worker runs.
+priv fn vision_admission_bytes(s: SeqState, cache: EngineCache, model: core.LoadedModel)
+    -> u64 needs { core.ModelRunner } {
+    let pending = cache.vision_grid
+    let active_work = if pending > 0u64 { model.vision_workspace_growth(pending.to_u32()) } else { 0u64 }
+    // Prefix restoration can skip any earlier image. Budget the largest possible
+    // next launch, sharing the serial encoder's workspace with the active image.
+    let peak = active_work
+    for i in s.next_image_idx..s.images.len() {
+        let grid = grid_size(s.images[i])
+        let work = model.vision_workspace_growth(grid.to_u32())
+        peak = std.num.max(peak, grid * cache.vision_bytes_per_token + std.num.max(active_work, work))
+    }
+    pending * cache.vision_bytes_per_token + peak
+}
+
 priv fn waiter_can_lookahead(
+    slot: u64,
     mut s: SeqState,
     capacity: u64,
     cache: EngineCache,
@@ -40,10 +57,11 @@ priv fn waiter_can_lookahead(
     if n == 0u64 || n > capacity || s.max_new_tokens == 0u32 { return false }
     let work = waiter_work(mut s, cache)
     if first_image_covered(s, n - work) { return false }
-    let grid = grid_size(s.images[0])
     let info = model.working_pool_info()
-    let extra = grid * cache.vision_bytes_per_token + model.vision_workspace_growth(grid.to_u32())
-    info.telemetry_state == 1u32 && info.free_vram_bytes >= VRAM_CONCURRENCY_RESERVE_BYTES + extra
+    let extra = vision_admission_bytes(s, cache, model)
+    let .Some(required) = slot_required_vram(slot, info, extra) else { return false }
+    info.telemetry_state == 1u32 &&
+        info.free_vram_bytes >= std.num.max(required, VRAM_CONCURRENCY_RESERVE_BYTES + extra)
 }
 
 priv fn retire_encoding(mut s: SeqState, mut cache: EngineCache) {
@@ -199,7 +217,7 @@ priv fn advance_vision(
     }
     if running.is_empty() || cache.vision_grid > 0 { return }
     let .Some(i) = adm.first else { return }
-    if !waiter_can_lookahead(mut waiting[i], capacity, cache, model) { return }
+    if !waiter_can_lookahead(live_running_count(running) + 1u64, mut waiting[i], capacity, cache, model) { return }
     let end = waiting[i].images[0].start.to_u64() + 1u64
     let _ = prepare_vision(mut waiting[i], mut cache, model, end)
 }

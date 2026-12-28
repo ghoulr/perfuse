@@ -348,6 +348,46 @@ pub fn scan_qwen4_offload_plan(
     Qwen4OffloadPlan { expert_bytes: sizes, expert_order: orders }
 }
 
+/// Estimates target-model GPU weight bytes from safetensors headers alone (no tensor data reads),
+/// skipping weights excluded by `load_mtp` / `enable_vision` and scalar codebook markers.
+priv fn estimate_qwen4_target_weight_bytes(
+    dir: str,
+    strip_lm_prefix: bool,
+    load_mtp: bool,
+    enable_vision: bool,
+) -> u64 needs { std.sys.Fs } fails { EngineError } {
+    let path = std.path.join(dir, "model.safetensors.index.json")
+    let shards = if file_exists(path)? { shard_names(weight_map(read_json(path)?)?) } else {
+        let single: Set<str> = Set.new()
+        let _ = single.insert("model.safetensors")
+        single
+    }
+    let total = 0u64
+    for shard in shards.items_view() {
+        let file = SafetensorsFile.open(std.path.join(dir, shard))?
+        defer SafetensorsFile.close(move file)
+        for entry in file.tensors {
+            if !load_mtp && entry.name.starts_with("mtp.") {
+                continue
+            }
+            let name = if strip_lm_prefix { normalize_qwen4_name(entry.name) } else { entry.name.clone() }
+            if !enable_vision && name.starts_with("model.visual.") {
+                continue
+            }
+            if entry.dtype == .I32 {
+                continue
+            }
+            let raw_bytes = entry.data_end - entry.data_start
+            let gpu_bytes = match entry.dtype {
+                .F32 => raw_bytes / 2u64
+                _ => raw_bytes
+            }
+            total = if gpu_bytes > std.u64.MAX - total { std.u64.MAX } else { total + gpu_bytes }
+        }
+    }
+    total
+}
+
 priv fn is_exl3_quantization(raw: str) -> bool fails { EngineError } {
     if raw.is_empty() { return false }
     try {

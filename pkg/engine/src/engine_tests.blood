@@ -1717,6 +1717,10 @@ priv struct StatePoolMock {
     fail_trim_working: bool = false
     trim_ckpt_pool_calls: u32 = 0u32
     pooled_free_ckpt_bytes: u64 = 0u64
+    pool_freed_ckpts: bool = false
+    fail_ckpt_offload: bool = false
+    defer_image_free_vram: bool = false
+    image_vram_by_id: Map<u64, u64> = Map.new()
     configure_state_pool_calls: u32 = 0u32
     state_pool_info_calls: u32 = 0u32
     destroy_calls: u32 = 0u32
@@ -1781,7 +1785,12 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
         std.sync.Shared.with_mutex(st, { s => s.media_ready })
     }
     fn release_image(_h: u64, id: u64) {
-        std.sync.Shared.with_mutex(st, { mut s => let _ = s.active_image_ids.remove(id) })
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let _ = s.active_image_ids.remove(id)
+            if s.image_vram_by_id.remove(id) is .Some(sz) && !s.defer_image_free_vram {
+                s.free_vram_bytes += sz
+            }
+        })
     }
 
     fn configure_state_pool(_h: u64, cfg: core.StatePoolConfig) fails { core.EngineError } {
@@ -1839,11 +1848,15 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
 
     fn offload_checkpoint_async(_h: u64, ckpt_id: u64) -> bool fails { core.EngineError } {
         std.sync.Shared.with_mutex(st, { mut s =>
+            if s.fail_ckpt_offload { return false }
             if s.gpu_ckpts.remove(ckpt_id) is .Some(val) {
                 if s.pending_ckpt_offload_mode {
                     s.pending_ckpt_offloads.insert(ckpt_id, val)
                 } else {
                     s.host_ckpts.insert(ckpt_id, val)
+                    if s.pool_freed_ckpts {
+                        s.pooled_free_ckpt_bytes += s.ckpt_bytes
+                    }
                 }
                 s.ckpt_offloads += 1u32
                 true
@@ -1865,6 +1878,15 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
                 return
             }
             if s.host_ckpts.remove(ckpt_id) is .Some(val) {
+                if s.pool_freed_ckpts {
+                    if s.pooled_free_ckpt_bytes >= s.ckpt_bytes {
+                        s.pooled_free_ckpt_bytes -= s.ckpt_bytes
+                    } else if s.free_vram_bytes >= s.ckpt_bytes {
+                        s.free_vram_bytes -= s.ckpt_bytes
+                    } else {
+                        s.free_vram_bytes = 0u64
+                    }
+                }
                 s.gpu_ckpts.insert(ckpt_id, val)
                 s.ckpt_loads += 1u32
             }
@@ -1898,9 +1920,12 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
 
     fn free_checkpoint(_h: u64, ckpt_id: u64) {
         std.sync.Shared.with_mutex(st, { mut s =>
-            let _ = s.gpu_ckpts.remove(ckpt_id)
+            let had_gpu = s.gpu_ckpts.remove(ckpt_id).is_some()
             let _ = s.host_ckpts.remove(ckpt_id)
-            let _ = s.pending_ckpt_offloads.remove(ckpt_id)
+            if s.pending_ckpt_offloads.remove(ckpt_id).is_some() { had_gpu = true }
+            if had_gpu && s.pool_freed_ckpts {
+                s.pooled_free_ckpt_bytes += s.ckpt_bytes
+            }
         })
     }
 
@@ -4732,6 +4757,7 @@ test "projected_pool_capacity and admissible_concurrency enforce smooth stepping
     assert projected_pool_capacity(1u32, 2u32) == 2u32
     assert projected_pool_capacity(2u32, 3u32) == 4u32
     assert projected_pool_capacity(2u32, 4u32) == 4u32
+    assert projected_pool_capacity(3u32, 4u32) == 6u32
     assert projected_pool_capacity(4u32, 5u32) == 6u32
     assert projected_pool_capacity(6u32, 7u32) == 8u32
     assert projected_pool_capacity(8u32, 9u32) == 10u32
@@ -4746,6 +4772,21 @@ test "projected_pool_capacity and admissible_concurrency enforce smooth stepping
     assert projected_pool_capacity(0xFFFFFFFEu32, 0xFFFFFFFFu32) == 0xFFFFFFFFu32
     assert projected_pool_capacity(0u32, 0xFFFFFFFFu32) == 0xFFFFFFFFu32
     assert projected_pool_capacity(0u32, 0xFFFFFFFEu32) == 0xFFFFFFFEu32
+
+    // Growth from 1 to 4 reserves 3 new slots and up to 3 old ring slots.
+    let ring = core.WorkingPoolInfo {
+        telemetry_state: 1u32, pool_capacity: 1u32, slot_bytes: 64u64 * mib,
+        grow_overhead_bytes: 64u64 * mib, grow_overlap_bytes: 10u64 * mib,
+        free_vram_bytes: 798u64 * mib,
+    }
+    assert admissible_concurrency(1u64, ring, 4u32) == 4u64
+    // Unreported image allocations and a growing slot must fit simultaneously.
+    assert admissible_concurrency(1u64, ring, 4u32, 148u64 * mib) == 2u64
+    assert admissible_concurrency(1u64, ring, 4u32, 148u64 * mib + 1u64) == 1u64
+    ring.free_vram_bytes -= 1u64
+    assert admissible_concurrency(1u64, ring, 4u32) == 2u64
+    ring.grow_overlap_bytes = std.u64.MAX
+    assert admissible_concurrency(1u64, ring, 4u32) == 1u64
 
     // Zero hard cap returns 0.
     assert admissible_concurrency(0u64, core.WorkingPoolInfo {}, 0u32) == 0u64
@@ -6548,6 +6589,9 @@ test "M1: disabled prefix caching skips image hashing while preserving MRoPE pos
         enqueue(Request.new(prompt, 3u32, core.SamplingParams.greedy(),
             std.sync.Shared.new_atomic<bool>(false), ch.sink(), images), mut d.waiting, mut d.next_id)
 
+        // Restoring the 2x3 image can make the 3x4 image the first actual launch.
+        assert vision_admission_bytes(d.waiting[0], d.cache, model) == 12u64 * d.cache.vision_bytes_per_token
+
         // Step 1: prefill submitted. Verify media_spans was never hashed and total_mrope_delta == 11.
         let _ = d.step(model, cfg)
         assert d.running.len() == 1u64
@@ -7456,7 +7500,17 @@ test "low VRAM reclaims idle vision features but never borrows bytes from an act
         let (idle, _) = d.cache.img_cache.insert(a, 1u64, 2048u64)
         let (active, _) = d.cache.img_cache.insert(b, 2u64, 2048u64)
         d.cache.img_cache.release(move idle)
-        let _ = effective_max_concurrent(d.running, model, cfg, mut d.cache, true)
+        // Shortfall (156 MiB) exceeds all idle features (2048 B): avoid pointless eviction.
+        assert effective_max_concurrent(d.running, model, cfg, mut d.cache, true) == 1u64
+        assert d.cache.img_cache.len() == 2u64
+        // Shortfall (4096 B) would only fit if active lease bytes were borrowed: still refuse eviction.
+        std.sync.Shared.with_mutex(st, { mut s => s.free_vram_bytes = VRAM_MIN_HEADROOM_BYTES - 4096u64 })
+        assert effective_max_concurrent(d.running, model, cfg, mut d.cache, true) == 1u64
+        assert d.cache.img_cache.len() == 2u64
+        // Shortfall (2048 B) fits unleased idle feature: reclaim idle, keep active lease,
+        // and keep limit at 1 until physical free VRAM is observed.
+        std.sync.Shared.with_mutex(st, { mut s => s.free_vram_bytes = VRAM_MIN_HEADROOM_BYTES - 2048u64 })
+        assert effective_max_concurrent(d.running, model, cfg, mut d.cache, true) == 1u64
         assert d.cache.img_cache.len() == 1u64 && d.cache.ledger.vision_cache_bytes_used == 2048u64
         d.cache.img_cache.release(move active)
         assert d.cache.img_cache.idle_count() == 1u64
@@ -7474,6 +7528,461 @@ test "low VRAM reclaims idle vision features but never borrows bytes from an act
         let (_, finish) = collect_events(move next)
         assert finish == .Some(.Length)
         assert d.cache.img_cache.len() == 1u64 && d.cache.ledger.vision_cache_bytes_used == 512u64
+    }
+}
+
+test "low VRAM admission reclaims idle images for growth shortfall above 256 MiB and admits only on observed VRAM" {
+    let mib = 1048576u64
+    // pool_capacity=2, slot=64 MiB, grow_overhead=64 MiB -> next slot (3->cap 4) needs 704 MiB.
+    // free_vram=600 MiB (> 256 MiB!) has a real 104 MiB shortfall.
+    let st = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 16u32,
+        pool_capacity: 2u32,
+        slot_bytes: 64u64 * mib,
+        grow_overhead_bytes: 64u64 * mib,
+        free_vram_bytes: 600u64 * mib,
+        total_vram_bytes: 16384u64 * mib,
+        defer_image_free_vram: true,
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+        let model = test_qwen4_model(128u32, 16u32, 512u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = Config { max_concurrent: 4u32, max_num_batched_tokens: 128u32 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let ch1 = std.sync.Channel.new<TokenEvent>(8u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(8u64)
+        enqueue(Request.new(make_prompt(10u32, 16u32), 4u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()), mut d.waiting, mut d.next_id)
+        enqueue(Request.new(make_prompt(40u32, 16u32), 4u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 2u64
+
+        // Insert two 128 MiB unleased images and one 128 MiB leased image.
+        let k1 = kv.ImageCacheKey { fingerprint: kv.ContentFingerprint.from_bytes([11u8]), rows: 4u32, cols: 4u32 }
+        let k2 = kv.ImageCacheKey { fingerprint: kv.ContentFingerprint.from_bytes([12u8]), rows: 4u32, cols: 4u32 }
+        let k3 = kv.ImageCacheKey { fingerprint: kv.ContentFingerprint.from_bytes([13u8]), rows: 4u32, cols: 4u32 }
+        assert d.cache.ledger.reserve_vision(384u64 * mib)
+        let (l1, _) = d.cache.img_cache.insert(k1, 101u64, 128u64 * mib)
+        let (l2, _) = d.cache.img_cache.insert(k2, 102u64, 128u64 * mib)
+        let (l3, _) = d.cache.img_cache.insert(k3, 103u64, 128u64 * mib)
+        d.cache.img_cache.release(move l1)
+        d.cache.img_cache.release(move l2)
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.image_vram_by_id.insert(101u64, 128u64 * mib)
+            s.image_vram_by_id.insert(102u64, 128u64 * mib)
+            s.image_vram_by_id.insert(103u64, 128u64 * mib)
+        })
+
+        // Async CUDA free not yet reflected in free_vram_bytes: evicts only one 128 MiB image
+        // to cover the 104 MiB shortfall, keeps k2 and leased k3, and does NOT prematurely admit.
+        assert effective_max_concurrent(d.running, model, cfg, mut d.cache, true) == 2u64
+        assert d.cache.img_cache.len() == 2u64 && d.cache.img_cache.idle_count() == 1u64
+
+        // When release_image immediately reflects in observed VRAM, evicting k2 raises free VRAM
+        // to 728 MiB >= 704 MiB and unlocks B=4 while preserving leased k3.
+        std.sync.Shared.with_mutex(st, { mut s => s.defer_image_free_vram = false })
+        assert effective_max_concurrent(d.running, model, cfg, mut d.cache, true) == 4u64
+        assert d.cache.img_cache.len() == 1u64 && d.cache.img_cache.idle_count() == 0u64
+        assert d.cache.ledger.vision_cache_bytes_used == 128u64 * mib
+
+        d.cache.img_cache.release(move l3)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let _ = collect_events(move ch1)
+        let _ = collect_events(move ch2)
+    }
+}
+
+test "low VRAM admission offloads idle GPU checkpoint asynchronously to L2, protects leased checkpoints, and admits once observed" {
+    let mib = 1048576u64
+    let ckpt_sz = 128u64 * mib
+    let st = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 16u32,
+        ckpt_bytes: ckpt_sz,
+        pool_capacity: 2u32,
+        slot_bytes: 64u64 * mib,
+        grow_overhead_bytes: 64u64 * mib,
+        free_vram_bytes: 1024u64 * mib,
+        total_vram_bytes: 16384u64 * mib,
+        pending_ckpt_offload_mode: true,
+        pool_freed_ckpts: true,
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+        let model = test_qwen4_model(256u32, 16u32, 512u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = Config {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 256u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Request 1 finishes and leaves an idle GPU checkpoint (refs == 0).
+        let ch_done = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(Request.new(make_prompt(10u32, 10u32), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_done.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let _ = collect_events(move ch_done)
+        assert d.cache.radix.idle_gpu_checkpoint_count() == 1u64
+
+        // Drop free VRAM to 600 MiB (104 MiB shortfall for 2->4 growth needing 704 MiB).
+        // Start 2 running requests (R2 hits a second prompt prefix and publishes/holds a leased GPU checkpoint)
+        // plus waiter R4 blocked on growth.
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.free_vram_bytes = 600u64 * mib
+            s.pool_capacity = 2u32
+        })
+        let ch2 = std.sync.Channel.new<TokenEvent>(32u64)
+        let ch3 = std.sync.Channel.new<TokenEvent>(32u64)
+        let ch4 = std.sync.Channel.new<TokenEvent>(32u64)
+        enqueue(Request.new(make_prompt(100u32, 32u32), 6u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()), mut d.waiting, mut d.next_id)
+        enqueue(Request.new(make_prompt(200u32, 32u32), 6u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch3.sink()), mut d.waiting, mut d.next_id)
+        enqueue(Request.new(make_prompt(300u32, 32u32), 4u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch4.sink()), mut d.waiting, mut d.next_id)
+
+        // Step 1: admits R2 and R3 into existing 2 slots; R4 remains queued.
+        let _ = d.step(model, cfg, false)
+        assert d.running.len() == 2u64 && d.waiting.len() == 1u64
+
+        // Step 2: R4 is blocked by 104 MiB growth shortfall -> starts non-blocking async L2 offload
+        // of R1's idle GPU checkpoint without syncing or prematurely admitting R4.
+        let _ = d.step(model, cfg, false)
+        assert d.running.len() == 2u64 && d.waiting.len() == 1u64
+        assert d.cache.inflight_ckpt_offloads.len() == 1u64
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.ckpt_offloads == 1u32 && s.ckpt_syncs == 0u32
+        })
+
+        // Step 3: while D2H is still pending, scheduler neither blocks nor starts duplicate offloads.
+        let _ = d.step(model, cfg, false)
+        assert d.running.len() == 2u64 && d.waiting.len() == 1u64
+        assert d.cache.inflight_ckpt_offloads.len() == 1u64
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.ckpt_offloads == 1u32 && s.ckpt_syncs == 0u32
+        })
+
+        // Complete the async D2H transfer into Host L2 and move its GPU buffer into the free pool.
+        let off_id = d.cache.inflight_ckpt_offloads[0].ckpt_id
+        std.sync.Shared.with_mutex(st, { mut s =>
+            if s.pending_ckpt_offloads.remove(off_id) is .Some(val) {
+                s.host_ckpts.insert(off_id, val)
+                s.pooled_free_ckpt_bytes += s.ckpt_bytes
+            }
+        })
+
+        // Step 4: non-blocking poll + trim observes +128 MiB -> 728 MiB >= 704 MiB -> admits R4!
+        let _ = d.step(model, cfg, false)
+        assert d.running.len() == 3u64 && d.waiting.is_empty()
+        assert d.cache.inflight_ckpt_offloads.is_empty()
+        assert d.cache.radix.host_checkpoint_count() == 1u32
+        std.sync.Shared.with_mutex(st, { s => assert s.ckpt_syncs == 0u32 })
+
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let (t2, f2) = collect_events(move ch2)
+        let (t3, f3) = collect_events(move ch3)
+        let (t4, f4) = collect_events(move ch4)
+        assert t2.len() == 6u64 && f2 == .Some(.Length)
+        assert t3.len() == 6u64 && f3 == .Some(.Length)
+        assert t4.len() == 4u64 && f4 == .Some(.Length)
+        assert d.cache.ledger.gpu_checkpoints_used == d.cache.radix.gpu_checkpoint_count()
+    }
+}
+
+test "low VRAM admission falls back to dropping idle GPU checkpoint on L2 failure and protects active leased checkpoint" {
+    let mib = 1048576u64
+    let ckpt_sz = 128u64 * mib
+    let st = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 16u32,
+        ckpt_bytes: ckpt_sz,
+        pool_capacity: 2u32,
+        slot_bytes: 64u64 * mib,
+        grow_overhead_bytes: 64u64 * mib,
+        free_vram_bytes: 1024u64 * mib,
+        total_vram_bytes: 16384u64 * mib,
+        pool_freed_ckpts: true,
+        fail_ckpt_offload: true,
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+        let model = test_qwen4_model(256u32, 16u32, 512u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = Config {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 256u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Create two single-checkpoint idle GPU entries via finished sub-block requests.
+        let ch_a = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(Request.new(make_prompt(10u32, 10u32), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_a.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let _ = collect_events(move ch_a)
+
+        let sampling_b = core.SamplingParams { temperature: 0.7f32, seed: 7u32 }
+        let prompt_b = make_prompt(60u32, 16u32)
+        let ch_b = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(Request.new(prompt_b.clone(), 1u32, sampling_b,
+            std.sync.Shared.new_atomic<bool>(false), ch_b.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let _ = collect_events(move ch_b)
+        assert d.cache.radix.idle_gpu_checkpoint_count() == 2u64
+
+        // R1 extends full-block prompt B (pinning B's full-block GPU checkpoint with refs == 1);
+        // R2 runs an unrelated prompt.
+        let prompt_r1 = prompt_b
+        prompt_r1.push(999u32)
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(Request.new(prompt_r1, 6u32, sampling_b,
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()), mut d.waiting, mut d.next_id)
+        enqueue(Request.new(make_prompt(140u32, 10u32), 6u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg, false)
+        assert d.running.len() == 2u64
+        assert d.cache.radix.idle_gpu_checkpoint_count() == 1u64
+
+        // Tight VRAM (600 MiB, shortfall 104 MiB for 2->4 growth):
+        // L2 offload fails -> cleanly falls back to dropping idle checkpoint A + trim (+128 MiB -> 728 MiB)
+        // and unlocks B=4 while preserving R1's leased checkpoint B!
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.free_vram_bytes = 600u64 * mib
+            s.pool_capacity = 2u32
+        })
+        assert effective_max_concurrent(d.running, model, cfg, mut d.cache, true) == 4u64
+        assert d.cache.radix.gpu_checkpoint_count() == 1u32
+        assert d.cache.radix.idle_gpu_checkpoint_count() == 0u64
+        assert d.cache.ledger.gpu_checkpoints_used == 1u32
+
+        // With only leased checkpoint B left on GPU, another 104 MiB shortfall refuses to evict it.
+        std.sync.Shared.with_mutex(st, { mut s => s.free_vram_bytes = 600u64 * mib })
+        assert effective_max_concurrent(d.running, model, cfg, mut d.cache, true) == 2u64
+        assert d.cache.radix.gpu_checkpoint_count() == 1u32
+
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let _ = collect_events(move ch1)
+        let _ = collect_events(move ch2)
+        assert d.cache.ledger.gpu_checkpoints_used == d.cache.radix.gpu_checkpoint_count()
+    }
+}
+
+test "low VRAM admission keeps Host checkpoint on L2 instead of reloading it into growth reserve, and skips reclaim when KV is full" {
+    let mib = 1048576u64
+    let ckpt_sz = 128u64 * mib
+    let st = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 16u32,
+        ckpt_bytes: ckpt_sz,
+        pool_capacity: 2u32,
+        slot_bytes: 64u64 * mib,
+        grow_overhead_bytes: 64u64 * mib,
+        free_vram_bytes: 1024u64 * mib,
+        total_vram_bytes: 16384u64 * mib,
+        pool_freed_ckpts: true,
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+        let model = test_qwen4_model(256u32, 16u32, 512u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = Config {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 256u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Part A: Request 1 publishes a full-block GPU checkpoint (128 MiB).
+        let sampling = core.SamplingParams { temperature: 0.7f32, seed: 11u32 }
+        let shared_prefix = make_prompt(10u32, 16u32)
+        let ch_seed = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(Request.new(shared_prefix.clone(), 1u32, sampling,
+            std.sync.Shared.new_atomic<bool>(false), ch_seed.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let _ = collect_events(move ch_seed)
+        assert d.cache.radix.idle_gpu_checkpoint_count() == 1u64
+
+        // Drop VRAM to 600 MiB (104 MiB shortfall for 2->4 growth needing 704 MiB).
+        // Start R2, R3 on 2 slots and queue R4 which matches Request 1's prefix.
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.free_vram_bytes = 600u64 * mib
+            s.pool_capacity = 2u32
+        })
+        let r4_prompt = shared_prefix.clone()
+        r4_prompt.push(777u32)
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch3 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch4 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(Request.new(make_prompt(100u32, 16u32), 6u32, sampling,
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()), mut d.waiting, mut d.next_id)
+        enqueue(Request.new(make_prompt(200u32, 16u32), 6u32, sampling,
+            std.sync.Shared.new_atomic<bool>(false), ch3.sink()), mut d.waiting, mut d.next_id)
+        enqueue(Request.new(r4_prompt, 4u32, sampling,
+            std.sync.Shared.new_atomic<bool>(false), ch4.sink()), mut d.waiting, mut d.next_id)
+
+        // Step 1 admits R2, R3; Step 2 offloads Request 1's checkpoint to Host L2 + trims (+128 MiB -> 728 MiB)
+        // and admits R4, but refuses to reload the Host checkpoint back onto GPU because 728 - 128 = 600 < 704!
+        let _ = d.step(model, cfg, false)
+        assert d.running.len() == 2u64 && d.waiting.len() == 1u64
+        let _ = d.step(model, cfg, false)
+        assert d.running.len() == 3u64 && d.waiting.is_empty()
+        assert d.cache.radix.host_checkpoint_count() == 1u32
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.ckpt_loads == 0u32
+            // Pool grew 2 -> 4 (-128 MiB from 728 MiB -> 600 MiB), keeping full >= 512 MiB reserve intact.
+            assert s.pool_capacity == 4u32
+            assert s.free_vram_bytes == 600u64 * mib
+            assert s.free_vram_bytes >= VRAM_CONCURRENCY_RESERVE_BYTES
+        })
+
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let (_, f2) = collect_events(move ch2)
+        let (_, f3) = collect_events(move ch3)
+        let (t4, f4, c4) = collect_events_with_cache(move ch4)
+        assert f2 == .Some(.Length) && f3 == .Some(.Length)
+        assert t4.len() == 4u64 && f4 == .Some(.Length) && c4 == 0u64
+
+        // Telemetry query failure (telemetry_state == 2) must conservatively refuse fresh GPU
+        // checkpoint promotion for slot > 1 instead of treating unknown VRAM as unlimited.
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.telemetry_state = 2u32
+            s.free_vram_bytes = 2048u64 * mib
+        })
+        assert !can_promote_host_checkpoint_for_slot(d.cache, model, 2u64)
+
+        // With ample VRAM (900 MiB -> 900 - 128 = 772 >= 704), a matching request reloads from Host L2 normally.
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.telemetry_state = 1u32
+            s.free_vram_bytes = 900u64 * mib
+            s.pool_capacity = 2u32
+        })
+        assert can_promote_host_checkpoint_for_slot(d.cache, model, 3u64, 68u64 * mib)
+        assert !can_promote_host_checkpoint_for_slot(d.cache, model, 3u64, 68u64 * mib + 1u64)
+        let r5_prompt = shared_prefix
+        r5_prompt.push(888u32)
+        let ch5 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(Request.new(r5_prompt, 2u32, sampling,
+            std.sync.Shared.new_atomic<bool>(false), ch5.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let (t5, f5, c5) = collect_events_with_cache(move ch5)
+        assert t5.len() == 2u64 && f5 == .Some(.Length) && c5 == 16u64
+        std.sync.Shared.with_mutex(st, { s => assert s.ckpt_loads >= 1u32 })
+    }
+
+    // Part B: When GPU KV blocks are full so no waiter is KV-admissible, refresh_waiter_admission
+    // must NOT trigger destructive reclaim of idle checkpoints or idle vision features.
+    let st_kv = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 16u32,
+        ckpt_bytes: ckpt_sz,
+        pool_capacity: 2u32,
+        slot_bytes: 64u64 * mib,
+        grow_overhead_bytes: 64u64 * mib,
+        free_vram_bytes: 1024u64 * mib,
+        total_vram_bytes: 16384u64 * mib,
+        pool_freed_ckpts: true,
+    })
+    defer std.sync.Shared.release_mutex(move st_kv)
+    provide { StatePoolMockRunner(st_kv), IgnoreTrim, NoopNotifier } {
+        // Tiny 4-block KV pool (64 tokens total).
+        let model = test_qwen4_model(4u32, 16u32, 64u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = Config {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 64u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Seed one idle GPU checkpoint and one unleased 128 MiB vision feature.
+        let ch_seed = std.sync.Channel.new<TokenEvent>(8u64)
+        enqueue(Request.new(make_prompt(10u32, 10u32), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_seed.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let _ = collect_events(move ch_seed)
+        assert d.cache.radix.idle_gpu_checkpoint_count() == 1u64
+
+        let k_img = kv.ImageCacheKey { fingerprint: kv.ContentFingerprint.from_bytes([91u8]), rows: 4u32, cols: 4u32 }
+        assert d.cache.ledger.reserve_vision(128u64 * mib)
+        let (il, _) = d.cache.img_cache.insert(k_img, 501u64, 128u64 * mib)
+        d.cache.img_cache.release(move il)
+
+        // Occupy all 4 KV blocks with 2 running sequences (2 blocks = 32 tokens each),
+        // then queue a waiter that needs 2 fresh blocks and cannot fit KV.
+        let ch_r1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_r2 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_w = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(Request.new(make_prompt(100u32, 32u32), 4u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_r1.sink()), mut d.waiting, mut d.next_id)
+        enqueue(Request.new(make_prompt(200u32, 32u32), 4u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_r2.sink()), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg, false)
+        assert d.running.len() == 2u64 && cache_num_free(d.cache) == 0u64
+
+        enqueue(Request.new(make_prompt(300u32, 32u32), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_w.sink()), mut d.waiting, mut d.next_id)
+        std.sync.Shared.with_mutex(st_kv, { mut s =>
+            s.free_vram_bytes = 600u64 * mib
+            s.pool_capacity = 2u32
+        })
+        let offloads_before = std.sync.Shared.with_mutex(st_kv, { s => s.ckpt_offloads })
+        let adm = refresh_waiter_admission(mut d.waiting, d.running, mut d.cache, model, 64u64, cfg)
+        assert adm.first.is_none()
+        assert d.cache.img_cache.idle_count() == 1u64
+        std.sync.Shared.with_mutex(st_kv, { s => assert s.ckpt_offloads == offloads_before })
+
+        // Also verify reserved_blocks for an in-flight chunked prefill blocks reclaim even when
+        // free KV blocks are non-zero (2 free blocks all reserved by running's uncomputed tail).
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let _ = collect_events(move ch_r1)
+        let _ = collect_events(move ch_r2)
+        let _ = collect_events(move ch_w)
+
+        let cfg_chunk = Config {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 16u32,
+        }
+        let ch_long = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_w2 = std.sync.Channel.new<TokenEvent>(16u64)
+        std.sync.Shared.with_mutex(st_kv, { mut s =>
+            s.free_vram_bytes = 1024u64 * mib
+            s.pool_capacity = 1u32
+        })
+        // 48-token prompt (3 blocks), chunked 16 tokens/step: step 1 holds 1 block and reserves 2 more.
+        // Remaining 1 block in 4-block pool cannot cover waiter's 2-block prompt once reserved=2 is accounted.
+        enqueue(Request.new(make_prompt(400u32, 48u32), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_long.sink()), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg_chunk, false)
+        assert d.running.len() == 1u64 && running_reserved_blocks(d.running, d.cache) == 2u64
+        enqueue(Request.new(make_prompt(500u32, 32u32), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_w2.sink()), mut d.waiting, mut d.next_id)
+        std.sync.Shared.with_mutex(st_kv, { mut s =>
+            s.free_vram_bytes = 600u64 * mib
+            s.pool_capacity = 1u32
+        })
+        let offloads_before2 = std.sync.Shared.with_mutex(st_kv, { s => s.ckpt_offloads })
+        let adm2 = refresh_waiter_admission(mut d.waiting, d.running, mut d.cache, model, 64u64, cfg_chunk)
+        assert adm2.first.is_none()
+        assert d.cache.img_cache.idle_count() == 1u64
+        std.sync.Shared.with_mutex(st_kv, { s => assert s.ckpt_offloads == offloads_before2 })
+
+        while !d.idle() { let _ = d.step(model, cfg_chunk, false) }
+        let _ = collect_events(move ch_long)
+        let _ = collect_events(move ch_w2)
     }
 }
 

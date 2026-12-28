@@ -1901,3 +1901,117 @@ test "partial anchor deduplication, host promotion with a reader, and conflictin
     let _ = cache.drain_deferred_evictions()
     assert cache.available_gpu_blocks() == 16u64 && cache.gpu_checkpoint_count() == 0u32
 }
+
+test "plan_vram_for_admission honors shortfall, protects leased/tail_writer/in-flight state, avoids pointless eviction, and prefers L2 offload" {
+    let mib = 1048576u64
+    let ckpt_sz = 128u64 * mib
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 16u32,
+        total_host_slots: 16u32,
+        block_size: 4u32,
+        anchor_interval_tokens: 0u64,
+    })
+    let ledger = VramBudgetLedger.new(1280u64 * mib, 0u64, 0u64, ckpt_sz, 5u32, 512u64 * mib)
+    let images = ImageFeatureCache.new()
+    let fx = EvictedResources {}
+
+    // 1. Leased GPU checkpoint (refs == 1): must be protected.
+    let p_leased = text_units([1u32, 2u32, 3u32, 4u32])
+    let .Some(b1) = cache.alloc_gpu_blocks(1u64, mut fx) else { assert false; return }
+    let (_, _) = cache.commit_exact_end(PrefixLease.empty(), p_leased.view_of(), b1.view_of(), .Some(10u64))
+    assert ledger.reserve_checkpoint()
+    let active_lease = cache.match_prefix(p_leased.view_of(), true, .ExactAllowed)
+    assert active_lease.checkpoint_id == .Some(10u64)
+
+    // 2. Exclusive tail_writer GPU checkpoint (with ancestor anchor so partial tail is writable): must be protected.
+    let p_tw = text_units([20u32, 21u32, 22u32, 23u32, 24u32])
+    let .Some(b2) = cache.alloc_gpu_blocks(2u64, mut fx) else { cache.release_lease(move active_lease); assert false; return }
+    let (tw_leaf, _) = cache.commit_exact_end(PrefixLease.empty(), p_tw.view_of(), b2.view_of(), .Some(20u64))
+    assert cache.attach_checkpoint_at_len(tw_leaf, 4u64, 19u64, true).is_none()
+    assert ledger.reserve_checkpoint() && ledger.reserve_checkpoint()
+    let p_tw_ext = text_units([20u32, 21u32, 22u32, 23u32, 24u32, 25u32])
+    let tw_lease = cache.match_prefix(p_tw_ext.view_of(), true)
+    assert tw_lease.owns_tail_writer
+
+    // 3. Two idle GPU checkpoints (refs == 0): idle_cold (30) and idle_hot (40, hit_count=1).
+    let p_idle1 = text_units([30u32, 31u32, 32u32, 33u32])
+    let .Some(b3) = cache.alloc_gpu_blocks(1u64, mut fx) else {
+        cache.release_lease(move active_lease)
+        cache.release_lease(move tw_lease)
+        assert false
+        return
+    }
+    let (n_idle1, _) = cache.commit_exact_end(PrefixLease.empty(), p_idle1.view_of(), b3.view_of(), .Some(30u64))
+    assert ledger.reserve_checkpoint()
+
+    let p_idle2 = text_units([40u32, 41u32, 42u32, 43u32])
+    let .Some(b4) = cache.alloc_gpu_blocks(1u64, mut fx) else {
+        cache.release_lease(move active_lease)
+        cache.release_lease(move tw_lease)
+        assert false
+        return
+    }
+    let (_, _) = cache.commit_exact_end(PrefixLease.empty(), p_idle2.view_of(), b4.view_of(), .Some(40u64))
+    assert ledger.reserve_checkpoint()
+    let tmp_hit = cache.match_prefix(p_idle2.view_of(), true, .ExactAllowed)
+    cache.release_lease(move tmp_hit)
+
+    // Two unleased images (64 MiB each) + one leased image (128 MiB).
+    let k1 = ImageCacheKey { fingerprint: ContentFingerprint.from_bytes([1u8]), rows: 2u32, cols: 2u32 }
+    let k2 = ImageCacheKey { fingerprint: ContentFingerprint.from_bytes([2u8]), rows: 2u32, cols: 2u32 }
+    let k3 = ImageCacheKey { fingerprint: ContentFingerprint.from_bytes([3u8]), rows: 2u32, cols: 2u32 }
+    assert ledger.reserve_vision(256u64 * mib)
+    let (il1, _) = images.insert(k1, 101u64, 64u64 * mib)
+    let (il2, _) = images.insert(k2, 102u64, 64u64 * mib)
+    let (il3, _) = images.insert(k3, 103u64, 128u64 * mib)
+    images.release(move il1)
+    images.release(move il2)
+
+    assert cache.idle_gpu_checkpoint_count() == 2u64
+    assert images.idle_bytes() == 128u64 * mib
+
+    // Pointless eviction guard: shortfall (512 MiB) exceeds all idle checkpoints (256 MiB) + idle images (128 MiB).
+    // Leased checkpoint (128 MiB) and leased image (128 MiB) must NOT count toward reclaimable bytes.
+    let pointless = plan_vram_for_admission(mut ledger, mut cache, mut images, 512u64 * mib, 2u64)
+    assert !pointless.satisfied
+    assert pointless.offload_checkpoints.is_empty() && pointless.drop_checkpoints.is_empty() && pointless.drop_image_ids.is_empty()
+    assert cache.idle_gpu_checkpoint_count() == 2u64 && images.idle_count() == 2u64
+
+    // In-flight L2 offload already covering shortfall: no new evictions or offloads.
+    let covered = plan_vram_for_admission(mut ledger, mut cache, mut images, 100u64 * mib, 2u64, 1u64)
+    assert covered.satisfied
+    assert covered.offload_checkpoints.is_empty() && covered.drop_checkpoints.is_empty() && covered.drop_image_ids.is_empty()
+
+    // With Host L2 available, shortfall 104 MiB offloads only the cheapest idle GPU checkpoint (30)
+    // without touching idle images or the hotter idle checkpoint (40).
+    let l2_plan = plan_vram_for_admission(mut ledger, mut cache, mut images, 104u64 * mib, 2u64)
+    assert l2_plan.satisfied && l2_plan.need_trim_gpu_pool
+    assert l2_plan.offload_checkpoints.len() == 1u64 && l2_plan.offload_checkpoints[0].ckpt_id == 30u64
+    assert l2_plan.drop_checkpoints.is_empty() && l2_plan.drop_image_ids.is_empty()
+    assert cache.idle_gpu_checkpoint_count() == 1u64
+
+    // While 30 is in-flight (128 MiB), shortfall 180 MiB only needs 52 MiB more.
+    // With Host L2 unavailable (avail_host=0), evicts one 64 MiB idle image and keeps the second image and ckpt 40.
+    let img_plan = plan_vram_for_admission(mut ledger, mut cache, mut images, 180u64 * mib, 0u64, 1u64)
+    assert img_plan.satisfied
+    assert img_plan.offload_checkpoints.is_empty() && img_plan.drop_checkpoints.is_empty()
+    assert img_plan.drop_image_ids == [101u64]
+    assert images.idle_count() == 1u64 && cache.idle_gpu_checkpoint_count() == 1u64
+
+    // When L2 is unavailable and shortfall (160 MiB) exceeds remaining idle image (64 MiB),
+    // evicts the idle image and drops only the remaining idle checkpoint (40); leased 10/20 and image 103 survive.
+    let drop_plan = plan_vram_for_admission(mut ledger, mut cache, mut images, 160u64 * mib, 0u64, 0u64)
+    assert drop_plan.satisfied && drop_plan.need_trim_gpu_pool
+    assert drop_plan.drop_image_ids == [102u64]
+    assert drop_plan.drop_checkpoints.len() == 1u64 && drop_plan.drop_checkpoints[0].ckpt_id == 40u64
+    assert cache.idle_gpu_checkpoint_count() == 0u64
+    assert images.len() == 1u64 && images.idle_count() == 0u64
+
+    // Finalize in-flight offload of 30 cleanly and release leases.
+    assert finalize_checkpoint_offload(mut ledger, mut cache, n_idle1, 30u64, true)
+    assert cache.gpu_checkpoint_count() == 3u32 && cache.host_checkpoint_count() == 1u32
+    assert ledger.gpu_checkpoints_used == 3u32
+    images.release(move il3)
+    cache.release_lease(move active_lease)
+    cache.release_lease(move tw_lease)
+}

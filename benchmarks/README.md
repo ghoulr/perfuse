@@ -11,7 +11,22 @@ python benchmarks/http_batch_bench.py requests.jsonl \
   --base-url http://127.0.0.1:8000 --output batch.json
 ```
 
-`wall_s` 从放行到最后一条 SSE 结束，`requests_per_s` 为整批请求数除以该时间。对照时核对输入摘要、每条用量、输出摘要和缓存冷热。检查 `last_start_s` 与 `first_end_s` 判断客户端是否在首条结束前已开始发送所有请求，实际到达引擎的时刻需看服务端追踪。批量超过服务的 `--max-queue` 或系统连接容量时，拒绝和失败都会使整轮无效，脚本不会重试。输出文件不存储提示词、媒体或回复正文。
+`wall_s` 从放行到最后一条 SSE 结束，`requests_per_s` 和 `output_tokens_per_s` 分别为整批请求数和输出 token 总数除以该时间。`last_first_token_s` 记录从放行到全部请求收到首字的时间。`peak_output_window_overlap` 统计客户端从首字到流结束的窗口最多有几条同时重叠，服务端每一步的批次成员需看引擎追踪。
+
+对照时核对输入摘要、每条用量、输出摘要和缓存冷热。检查 `last_start_s` 与 `first_end_s` 判断客户端是否在首条结束前已开始发送所有请求。批量超过服务的 `--max-queue` 或系统连接容量时，拒绝和失败都会使整轮无效，脚本不会重试。输出文件不存储提示词、媒体或回复正文。
+
+复现 [5070 Ti 验收](../docs/plan.md)的短请求对照时，将模型 ID 设为 `qwen4-35b-a3b`，按顺序取[固定请求](prompts/batch_35b.jsonl)的前 1、2、4 条，每条生成 128 token。各并发数的第 0 轮预热，后五轮分别取中位数。
+
+```sh
+mkdir -p build/batch
+for n in 1 2 4; do
+  head -n "$n" benchmarks/prompts/batch_35b.jsonl > "build/batch/$n.jsonl"
+  for i in 0 1 2 3 4 5; do
+    python3 benchmarks/http_batch_bench.py "build/batch/$n.jsonl" --expect-finish length \
+      --base-url http://127.0.0.1:38082 --output "build/batch/$n-$i.json" || exit 1
+  done
+done
+```
 
 ## 纯文本前缀压力测试
 
