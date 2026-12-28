@@ -1,0 +1,105 @@
+namespace asr
+
+test "live manual commit preserves signed samples and partial frames across appends" {
+    let a = LiveAudio.new()
+    let src = make_tone_pcm(242, 32768)
+    a.append(src.view_of()[..2])
+    a.append(src.view_of()[2..])
+    assert a.pending_bytes() == 484
+    let pcm = a.commit()
+    assert pcm.len() == 322
+    assert frame_mean_abs(pcm.view_of(), 0) == 32768
+    assert std.bytes.load_u16_le(pcm.view_of(), 320) == 32768
+    assert a.commit().is_empty()
+}
+
+test "live resampling attenuates frequencies above the output Nyquist limit" {
+    let src = std.bytes.Bytes.new()
+    for _ in 0u64..120u64 {
+        src.push_u16_le(12000)
+        src.push_u16_le(53536)
+    }
+    let a = LiveAudio.new()
+    a.append(src.view_of())
+    let pcm = a.commit()
+    assert frame_mean_abs(pcm.view_of(), 0) < 150
+}
+
+test "live VAD skips silence and drains multiple utterances with bounded prefix" {
+    let src = make_tone_pcm(2400, 0)
+    fill_pcm_sample(mut src, 960, 1200, 2000)
+    fill_pcm_sample(mut src, 1680, 1920, 60000)
+    let a = LiveAudio.new()
+    a.append(src.view_of()[..1918])
+    assert a.next(0.5, 20, 10) is .Waiting
+    assert a.pending_bytes() == 958
+    a.append(src.view_of()[1918..])
+    assert a.next(0.5, 20, 10) is .Started { start_ms: 30 }
+    let .Stopped { end_ms, pcm } = a.next(0.5, 20, 10) else { assert false; return }
+    assert end_ms == 70 && pcm.len() == 1280
+    assert frame_mean_abs(pcm.view_of(), 0) == 0
+    assert frame_mean_abs(pcm.view_of(), 160) == 2000
+    assert a.next(0.5, 20, 10) is .Started { start_ms: 70 }
+    assert a.next(0.5, 20, 10) is .Stopped { end_ms: 100, .. }
+    assert a.next(0.5, 20, 10) is .Waiting
+    assert a.pending_bytes() == 0
+}
+
+test "live VAD cuts continuous speech and commits the unframed tail" {
+    let src = make_tone_pcm(72252, 4000)
+    let a = LiveAudio.new()
+    a.append(src.view_of())
+    assert a.next(0.5, 100, 0) is .Started { start_ms: 0 }
+    assert a.next(0.5, 100, 0) is .Stopped { end_ms: 3000, .. }
+    assert a.next(0.5, 100, 0) is .Started { start_ms: 3000 }
+    assert a.next(0.5, 100, 0) is .Waiting
+    assert a.pending_bytes() == 504
+    assert a.commit().len() == 336
+    a.append(src.view_of()[..504])
+    assert a.next(0.5, 100, 0) is .Started { start_ms: 3010 }
+    a.clear()
+    a.append(src.view_of()[..480])
+    assert a.next(0.5, 100, 0) is .Started { start_ms: 3021 }
+}
+
+test "cumulative previews and final PCM match a single pass including quiet words and a partial tail" {
+    let raw = make_tone_pcm(24 * 7100 + 17, 4000)
+    fill_pcm_sample(mut raw, 24 * 2100, 24 * 2300, 40)
+    fill_pcm_sample(mut raw, 24 * 4000, 24 * 5200, 65300)
+    let full = LiveAudio.new()
+    full.append(raw.view_of())
+    let live = LiveAudio.new()
+    live.append(raw.view_of()[..144000])
+    let .Some(first) = live.preview() else { assert false; return }
+    assert first.len() == 3000 * 32
+    assert live.preview().is_none()
+    live.append(raw.view_of()[144000..])
+    let .Some(second) = live.preview() else { assert false; return }
+    assert second.len() == 7100 * 32
+    assert std.bytes.eq(second.view_range(0, first.len()), first.view_of())
+    assert live.pending_bytes() == raw.len()
+    assert std.bytes.eq(live.commit().view_of(), full.commit().view_of())
+    assert live.pending_bytes() == 0
+}
+
+test "preview intervals change at recording boundaries and reset on commit" {
+    let live = LiveAudio.new()
+    let block = make_tone_pcm(12000, 4000)
+    let count = 0u64
+    for tick in 1u64..127u64 {
+        live.append(block.view_of())
+        if live.preview() is .Some(snapshot) {
+            assert snapshot.len() == tick * 16000
+            count += 1
+        }
+        if tick == 5 { assert count == 0 }
+        if tick == 30 { assert count == 25 }
+        if tick == 60 { assert count == 40 }
+        if tick == 120 { assert count == 55 }
+        if tick == 125 { assert count == 55 }
+    }
+    assert count == 56
+    assert live.commit().len() == 63000 * 32
+    live.append(block.view_of())
+    assert live.preview().is_none()
+}

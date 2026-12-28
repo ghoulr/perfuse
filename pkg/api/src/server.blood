@@ -1842,6 +1842,7 @@ priv layer OpenAiExchange(
     health: std.sync.Shared<std.sync.Mutex<EngineHealthState>>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
     asr_cancel: std.sync.Shared<AsrCancelState>,
+    live: std.sync.Channel<LiveUpgrade>,
 ): http.Exchange needs { asr.Backend } {
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -1857,6 +1858,7 @@ priv layer OpenAiExchange(
                 },
             )?
             b.add(http.Method.Options, "/v1/audio/transcriptions", 9u32)?
+            b.add(http.Method.Get, "/v1/realtime", 10u32, http.RoutePolicy { max_body: .Some(0u64) })?
         }
         b.add(
             http.Method.Get,
@@ -1914,8 +1916,23 @@ priv layer OpenAiExchange(
             }
             2u32 => http.Outcome.Reply(json_reply(200u16, encode_models_json(model_id, model_created, asr_enabled)))
             3u32 | 4u32 => http.Outcome.Reply(error_reply(Error.Internal { msg: "generation worker lane is not active" }))
+            10u32 => live_upgrade(req) ?? http.Outcome.Abort
             5u32 | 6u32 | 7u32 | 9u32 => http.Outcome.Reply(http.Response.status(204u16))
             _ => http.Outcome.Reply(error_reply(Error.NotFound { msg: "endpoint not found" }))
+        }
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        match live.try_send(LiveUpgrade { conn: move detached, id: meta.request_id, beta: flight.raw() == LIVE_BETA_FLIGHT }) {
+            .Ok(()) => .None
+            .Err(err) => {
+                let upgrade = match move err {
+                    .Full { item } => move item
+                    .Closed { item } => move item
+                }
+                let LiveUpgrade { conn, .. } = move upgrade
+                .Some(move conn)
+            }
         }
     }
 
@@ -2034,6 +2051,15 @@ priv fn run_llm_reactor(
     asr.Backend,
 } {
     scope {
+        let live = std.sync.Channel.new<LiveUpgrade>(LIVE_MAX_PEERS)
+        defer std.sync.Channel.close_drain(move live, { move item =>
+            let LiveUpgrade { conn, .. } = move item
+            http.DetachedConn.close(move conn)
+        })
+        let jobs = std.sync.Channel.new<LiveJob>(LIVE_QUEUE_SIZE)
+        defer std.sync.Channel.close_drain(move jobs, { move job => live_drop_job(move job) })
+        let t_infer = fork { if asr_enabled { live_infer(jobs) } }
+        let t_live = fork { if asr_enabled { live_run(live, jobs) } }
         let t_llm = fork {
             let lp_run = llm_pool_share(llm_pool)
             defer llm_pool_release(move lp_run)
@@ -2052,13 +2078,17 @@ priv fn run_llm_reactor(
             llm_pool_run(lp_run, cfg_run, ts_run, tc_run, tx_run, fl_run, vc_run)
         }
         let run_err = provide {
-            OpenAiExchange(vision_enabled, model_id, model_created, asr_enabled, effective_max_seq, tok_copy, stats, health, flights, asr_cancel),
+            OpenAiExchange(vision_enabled, model_id, model_created, asr_enabled, effective_max_seq, tok_copy, stats, health, flights, asr_cancel, live),
             http.Ticker.None,
             PerfuseWorkerLane(llm_pool, asr_enabled, max_queue, flights, asr_cancel, tok_copy, model_id),
             http.PipeLane.None,
         } {
             run_bound_server(move worker_srv, move worker_sig)
         }
+        jobs.close()
+        live.close()
+        std.tasks.Task.join_ok<()>(move t_infer)
+        std.tasks.Task.join_ok<()>(move t_live)
         llm_pool_close(llm_pool)
         std.tasks.Task.join_ok<()>(move t_llm)
         run_err

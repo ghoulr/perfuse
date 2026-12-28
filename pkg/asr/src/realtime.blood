@@ -1,0 +1,134 @@
+namespace asr
+
+pub enum LiveStep {
+    Waiting
+    Started { start_ms: u64 }
+    Stopped { end_ms: u64, pcm: std.bytes.Bytes }
+}
+
+pub struct LiveAudio {
+    input: std.bytes.Bytes
+    pcm: std.bytes.Bytes
+    elapsed_samples: u64 = 0
+    turn_ms: u64 = 0
+    quiet_ms: u64 = 0
+}
+
+pub fn LiveAudio.new() -> LiveAudio {
+    LiveAudio { input: std.bytes.Bytes.new(), pcm: std.bytes.Bytes.new() }
+}
+
+pub fn LiveAudio.speaking(a: LiveAudio) -> bool { a.turn_ms > 0 }
+
+pub fn LiveAudio.append(mut a: LiveAudio, pcm24: [u8]) {
+    a.input.push_bytes(pcm24)
+}
+
+/// Outstanding bytes in the original 24 kHz format, including retained prefix.
+pub fn LiveAudio.pending_bytes(a: LiveAudio) -> u64 {
+    a.input.len() + a.pcm.len() / 2 * 3
+}
+
+pub fn LiveAudio.clear(mut a: LiveAudio) {
+    a.elapsed_samples += a.input.len() / 2
+    a.input.clear()
+    a.pcm.clear()
+    a.turn_ms = 0
+    a.quiet_ms = 0
+}
+
+// 6.72 kHz Hamming-windowed sinc, Q15. The two 3:2 phases are mirror images.
+priv fn resample_frame(src: [u8], mut dst: std.bytes.Bytes) {
+    let taps: [i64; 16] = [27, -308, 120, 1130, -1158, -2812, 6385, 17729,
+        13206, 335, -2849, 503, 782, -287, -132, 97]
+    let n = src.len() / 2
+    for i in 0u64..((n * 2 + 1) / 3) {
+        let phase = i % 2
+        let base = (i / 2 * 3 + phase).to_i64() - 7
+        let sum = 0i64
+        for j in 0u64..16u64 {
+            let k = std.num.clamp(base + j.to_i64(), 0i64, n.to_i64() - 1)
+            let raw = std.bytes.load_u16_le(src, k.to_u64() * 2).to_i64()
+            let sample = if raw >= 32768 { raw - 65536 } else { raw }
+            sum += sample * taps[if phase == 0 { j } else { 15u64 - j }]
+        }
+        let y = std.num.clamp((sum + 16384) >> 15, -32768i64, 32767i64)
+        dst.push_u16_le((y & 65535).to_u16())
+    }
+}
+
+priv fn LiveAudio.finish(mut a: LiveAudio) -> std.bytes.Bytes {
+    a.turn_ms = 0
+    a.quiet_ms = 0
+    std.mem.replace(mut a.pcm, std.bytes.Bytes.new())
+}
+
+priv fn LiveAudio.resample(mut a: LiveAudio, bytes: u64) {
+    let off = 0u64
+    while off < bytes {
+        let end = std.num.min(off + 480, bytes)
+        resample_frame(a.input.view_range(off, end), mut a.pcm)
+        off = end
+    }
+    a.elapsed_samples += off / 2
+    a.input.consume(off)
+}
+
+/// Decode the whole utterance, resampling only newly arrived complete frames.
+pub fn LiveAudio.preview(mut a: LiveAudio) -> Option<std.bytes.Bytes> {
+    // Schedule from the last snapshot, independent of network and inference timing.
+    let previous_ms = a.pcm.len() / 32
+    let interval_ms = if previous_ms == 0 { 3000u64 }
+        else if previous_ms < 15000 { 500u64 }
+        else if previous_ms < 30000 { 1000u64 }
+        else if previous_ms < 60000 { 2000u64 }
+        else { 3000u64 }
+    if a.input.len() < interval_ms * 48 { return .None }
+    a.resample(a.input.len() / 480 * 480)
+    let snapshot = std.bytes.Bytes.with_capacity(a.pcm.len())
+    snapshot.push_bytes(a.pcm.view_of())
+    .Some(snapshot)
+}
+
+pub fn LiveAudio.commit(mut a: LiveAudio) -> std.bytes.Bytes {
+    a.resample(a.input.len())
+    a.finish()
+}
+
+pub fn LiveAudio.next(mut a: LiveAudio, threshold: f64, silence_ms: u64, prefix_ms: u64) -> LiveStep {
+    let off = 0u64
+    if !a.speaking() {
+        while a.pcm.len() / 32 > prefix_ms { a.pcm.consume(320) }
+    }
+    while off + 480 <= a.input.len() {
+        let start = a.pcm.len() / 2
+        resample_frame(a.input.view_range(off, off + 480), mut a.pcm)
+        off += 480
+        a.elapsed_samples += 240
+        let now = a.elapsed_samples / 24
+        let energy = frame_mean_abs(a.pcm.view_of(), start)
+        // Map the default threshold of 0.5 to about -36 dBFS mean amplitude.
+        if energy.to_f64() > threshold * 1024.0 {
+            a.quiet_ms = 0
+            if !a.speaking() {
+                a.turn_ms = 10
+                a.input.consume(off)
+                return .Started { start_ms: now - a.pcm.len() / 32 }
+            }
+        } else if !a.speaking() {
+            if a.pcm.len() / 32 > prefix_ms {
+                a.pcm.consume(320)
+            }
+            continue
+        } else {
+            a.quiet_ms += 10
+        }
+        a.turn_ms += 10
+        if (a.quiet_ms > 0 && a.quiet_ms >= silence_ms) || a.turn_ms >= 3000 {
+            a.input.consume(off)
+            return .Stopped { end_ms: now, pcm: a.finish() }
+        }
+    }
+    a.input.consume(off)
+    .Waiting
+}

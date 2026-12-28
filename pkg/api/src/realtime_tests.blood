@@ -1,0 +1,150 @@
+namespace api
+
+priv fn live_read(fd: std.os.Fd, mut ws: http.WsClient, mut messages: Vec<str>, count: u64)
+    needs { std.sys.Net } fails { std.sys.IoError, http.WsError }
+{
+    while messages.len() < count {
+        let bytes = std.bytes.Bytes.new()
+        assert std.sys.Net.recv(fd, mut bytes)? > 0u64
+        let events: Vec<http.WsEvent> = []
+        ws.receive(bytes.view_of(), mut events)?
+        for event in events {
+            if event is .Message(.Text(text)) { messages.push(text.clone()) }
+        }
+    }
+}
+
+priv fn live_send(fd: std.os.Fd, mut ws: http.WsClient, text: str)
+    needs { std.sys.Net } fails { std.sys.IoError, http.WsError }
+{
+    ws.send_text(text, [1u8, 2u8, 3u8, 4u8])?
+    std.sys.Net.send(fd, ws.tx_view())?
+    ws.consume_tx(ws.tx_view().len())
+}
+
+priv fn verify_live_socket(port: u16) needs { std.sys.Net, ApiMockAsrCtrl } fails { std.sys.IoError, http.WsError, std.json.Bad } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let ws = http.WsClient.connect("localhost", "/v1/realtime?model=whisper-1&intent=transcription", [7u8; 16], [], .Some("realtime"), http.WsClientConfig {})?
+    std.sys.Net.send(fd, ws.tx_view())?
+    ws.consume_tx(ws.tx_view().len())
+    let messages: Vec<str> = []
+    live_read(fd, mut ws, mut messages, 1u64)?
+    assert std.json.Cursor.new(messages[0]).field("type")?.as_str()? == "session.created"
+    let pcm = std.bytes.Bytes.new()
+    for _ in 0u64..2400u64 { pcm.push_u16_le(4096u16) }
+    for _ in 0u64..12000u64 { pcm.push_u16_le(0u16) }
+    let audio = std.enc.base64_str(pcm.view_of(), .Standard)
+    let append = "{\"type\":\"input_audio_buffer.append\",\"audio\":\"$audio\"}"
+    live_send(fd, mut ws, append)?
+    live_read(fd, mut ws, mut messages, 6u64)?
+    let types = ["input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped", "input_audio_buffer.committed",
+        "conversation.item.input_audio_transcription.delta", "conversation.item.input_audio_transcription.completed"]
+    let id = std.json.Cursor.new(messages[1]).field("item_id")?.as_str()?
+    for i in 0u64..5u64 {
+        let e = std.json.Cursor.new(messages[i + 1u64])
+        assert e.field("type")?.as_str()? == types[i]
+        assert e.field("item_id")?.as_str()? == id
+    }
+    assert std.json.Cursor.new(messages[5]).field("transcript")?.as_str()? == "ok:19200"
+    // A final client commit can race with automatic VAD submission.
+    live_send(fd, mut ws, r#"{"type":"input_audio_buffer.commit"}"#)?
+    let final_ack: Vec<str> = []
+    live_read(fd, mut ws, mut final_ack, 1u64)?
+    assert std.json.Cursor.new(final_ack[0]).field("error")?.field("code")?.as_str()? == "input_audio_buffer_commit_empty"
+
+    let update = r#"{"type":"session.update","session":{"type":"transcription","audio":{"input":{"transcription":{"model":"gpt-live-transcribe","language":"zh"},"turn_detection":null}}}}"#
+    let commit = r#"{"type":"input_audio_buffer.commit"}"#
+    live_send(fd, mut ws, update)?
+    live_send(fd, mut ws, append)?
+    live_send(fd, mut ws, r#"{"type":"input_audio_buffer.clear"}"#)?
+    live_send(fd, mut ws, r#"{"type":"input_audio_buffer.append","event_id":"bad","audio":"!"}"#)?
+    live_send(fd, mut ws, commit)?
+    live_read(fd, mut ws, mut messages, 10u64)?
+    assert std.json.Cursor.new(messages[6]).field("type")?.as_str()? == "session.updated"
+    assert std.json.Cursor.new(messages[7]).field("type")?.as_str()? == "input_audio_buffer.cleared"
+    assert std.json.Cursor.new(messages[8]).field("error")?.field("event_id")?.as_str()? == "bad"
+    assert std.json.Cursor.new(messages[9]).field("type")?.as_str()? == "error"
+
+    ApiMockAsrCtrl.set_mode(5u64)
+    live_send(fd, mut ws, append)?
+    live_send(fd, mut ws, commit)?
+    live_read(fd, mut ws, mut messages, 13u64)?
+    assert std.json.Cursor.new(messages[10]).field("previous_item_id")?.as_str()? == id
+    assert std.json.Cursor.new(messages[12]).field("transcript")?.as_str()? == "zh/clean:19200"
+
+    ApiMockAsrCtrl.set_mode(1u64)
+    live_send(fd, mut ws, append)?
+    live_send(fd, mut ws, commit)?
+    live_read(fd, mut ws, mut messages, 15u64)?
+    let failed = std.json.Cursor.new(messages[14])
+    assert failed.field("type")?.as_str()? == "conversation.item.input_audio_transcription.failed"
+    assert failed.field("item_id")?.as_str()? == std.json.Cursor.new(messages[13]).field("item_id")?.as_str()?
+    assert failed.field("error")?.field("type")?.as_str()? == "server_error"
+
+    // Previews must not create extra committed items or append the full text twice.
+    ApiMockAsrCtrl.set_mode(0u64)
+    live_send(fd, mut ws, r#"{"type":"transcription_session.update","session":{"live_preview":true,"turn_detection":null}}"#)?
+    for _ in 0u64..5u64 { live_send(fd, mut ws, append)? }
+    let preview: Vec<str> = []
+    live_read(fd, mut ws, mut preview, 2u64)?
+    let first = std.json.Cursor.new(preview[1])
+    assert first.field("type")?.as_str()? == "conversation.item.input_audio_transcription.preview"
+    assert first.field("transcript")?.as_str()? == "ok:96000"
+    let preview_id = first.field("item_id")?.as_str()?
+    live_send(fd, mut ws, append)?
+    live_read(fd, mut ws, mut preview, 3u64)?
+    let second = std.json.Cursor.new(preview[2])
+    assert second.field("item_id")?.as_str()? == preview_id
+    assert second.field("transcript")?.as_str()? == "ok:115200"
+    live_send(fd, mut ws, commit)?
+    live_read(fd, mut ws, mut preview, 5u64)?
+    assert std.json.Cursor.new(preview[3]).field("item_id")?.as_str()? == preview_id
+    let final = std.json.Cursor.new(preview[4])
+    assert final.field("type")?.as_str()? == "conversation.item.input_audio_transcription.completed"
+    assert final.field("item_id")?.as_str()? == preview_id
+    assert final.field("transcript")?.as_str()? == "ok:115200"
+
+    // Clearing an in-flight preview must free the ASR worker without a disconnect.
+    ApiMockAsrCtrl.set_mode(3u64)
+    for _ in 0u64..5u64 { live_send(fd, mut ws, append)? }
+    assert ApiMockAsrCtrl.wait_slow_entered()
+    live_send(fd, mut ws, r#"{"type":"input_audio_buffer.clear"}"#)?
+    assert ApiMockAsrCtrl.wait_slow_release()
+    live_read(fd, mut ws, mut preview, 6u64)?
+    assert std.json.Cursor.new(preview[5]).field("type")?.as_str()? == "input_audio_buffer.cleared"
+
+    // A slow inference must not prevent acknowledgement or cancellation on disconnect.
+    ApiMockAsrCtrl.set_mode(3u64)
+    live_send(fd, mut ws, append)?
+    live_send(fd, mut ws, commit)?
+    live_read(fd, mut ws, mut messages, 16u64)?
+    assert ApiMockAsrCtrl.wait_slow_entered()
+    ws.close(http.WsClose.normal(), [2u8; 4])?
+    std.sys.Net.send(fd, ws.tx_view())?
+    assert ApiMockAsrCtrl.wait_slow_release()
+}
+
+test "realtime WebSocket upgrades and transcribes PCM on a pause" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, ApiMockAsrCtrlMem } {
+        let fix = loopback_fixture_new(make_test_tokenizer()?)?
+        defer loopback_fixture_close(move fix)
+        scope {
+            let srv = fork {
+                provide { TestTranscriber } {
+                    loopback_run_server(fix, TestLlmServerOpts { asr_enabled: true })
+                }
+            }
+            let result: Option<()> = try verify_live_socket(fix.port)
+            loopback_shutdown(fix)
+            std.tasks.Task.join_ok<()>(move srv)
+            assert result.is_some()
+        }
+    }
+}
+
+test "realtime upgrade requires an unambiguous transcription intent" {
+    assert live_transcription_query(b"intent=transcription&model=whisper-1")
+    assert !live_transcription_query(b"model=whisper-1")
+    assert !live_transcription_query(b"intent=transcription&intent=conversation")
+}

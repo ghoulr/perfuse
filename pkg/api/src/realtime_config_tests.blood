@@ -1,0 +1,88 @@
+namespace api
+
+test "live config preserves GA settings through partial beta updates" {
+    let ga = std.json.Cursor.new(r#"{"type":"session.update","session":{
+        "type":"transcription","audio":{"input":{
+            "format":{"type":"audio/pcm"},
+            "transcription":{"model":"gpt-live-transcribe","language":"zh"},
+            "turn_detection":{"type":"server_vad","threshold":0.75,"silence_duration_ms":800,"prefix_padding_ms":0}
+        }}
+    }}"#)
+    let cfg = live_config_update(LiveConfig {}, ga)?
+    assert cfg.model == "gpt-live-transcribe" && cfg.language == "zh"
+    assert cfg.vad && cfg.threshold == 0.75 && cfg.silence_ms == 800u64 && cfg.prefix_ms == 0u64
+    let beta = std.json.Cursor.new(r#"{"type":"transcription_session.update","session":{
+        "input_audio_format":"pcm16","input_audio_transcription":{"model":"whisper-1"},"turn_detection":null
+    }}"#)
+    let manual = live_config_update(cfg, beta)?
+    assert !manual.vad && manual.language == "zh" && manual.model == "whisper-1"
+    let raw = live_session_json(manual, "s\"1", true)
+    let session = std.json.Cursor.new(raw)
+    assert session.field("id")?.as_str()? == "s\"1"
+    assert session.field("input_audio_format")?.as_str()? == "pcm16"
+    assert session.field("input_audio_transcription")?.field("model")?.as_str()? == "whisper-1"
+    assert session.field("turn_detection")?.kind()? is .Null
+    let resume = std.json.Cursor.new(r#"{"session":{"turn_detection":{"type":"server_vad"}}}"#)
+    let resumed = live_config_update(manual, resume)?
+    assert resumed.vad && resumed.threshold == 0.75 && resumed.silence_ms == 800u64
+}
+
+test "live config GA session round trips defaults" {
+    let raw = live_session_json(LiveConfig {}, "s", false)
+    let event = "{\"type\":\"session.update\",\"session\":$raw}"
+    let cursor = std.json.Cursor.new(event)
+    let input = cursor.field("session")?.field("audio")?.field("input")?
+    assert input.field("format")?.field("rate")?.as_u64()? == 24000u64
+    assert input.field("transcription")?.field("model")?.as_str()? == asr.DEFAULT_MODEL_ID
+    assert input.field("turn_detection")?.field("threshold")?.as_f64()? == 0.5
+    let cfg = live_config_update(LiveConfig { language: "en", vad: false }, cursor)?
+    assert cfg.language == "auto" && cfg.vad && cfg.prefix_ms == 300u64 && cfg.silence_ms == 500u64
+}
+
+test "live config rejects incompatible sessions and invalid field types" {
+    for session in [
+        r#"{"type":"realtime"}"#,
+        r#"{"audio":{"input":{"format":{"type":"audio/pcm","rate":16000}}}}"#,
+        r#"{"audio":{"input":{"format":{"type":"audio/pcm","rate":null}}}}"#,
+        r#"{"input_audio_format":"g711_ulaw"}"#,
+        r#"{"input_audio_transcription":{"model":"unknown"}}"#,
+        r#"{"input_audio_transcription":{"language":"english"}}"#,
+        r#"{"input_audio_transcription":{"languages":["zh","en"]}}"#,
+        r#"{"input_audio_transcription":{"language":"en","languages":["zh"]}}"#,
+        r#"{"turn_detection":{"type":"semantic_vad"}}"#,
+        r#"{"turn_detection":{"threshold":1.1}}"#,
+        r#"{"turn_detection":{"threshold":null}}"#,
+        r#"{"turn_detection":{"prefix_padding_ms":-1}}"#,
+        r#"{"turn_detection":{"silence_duration_ms":10001}}"#,
+    ] {
+        let event = "{\"session\":$session}"
+        let rejected = try {
+            let _ = live_config_update(LiveConfig {}, std.json.Cursor.new(event))?
+            false
+        } catch {
+            Error.BadRequest { .. } => true
+            _ => ?
+        }
+        assert rejected
+    }
+}
+
+test "live config switches from committed to live transcription with a language hint" {
+    let committed = std.json.Cursor.new(r#"{"session":{"audio":{"input":{
+        "transcription":{"model":"gpt-transcribe"}
+    }}}}"#)
+    let cfg = live_config_update(LiveConfig {}, committed)?
+    assert cfg.vad
+    let defaults = live_session_json(cfg, "s", false)
+    let reset = "{\"session\":$defaults}"
+    assert live_config_update(LiveConfig { language: "zh" }, std.json.Cursor.new(reset))?.language == "auto"
+    let live = std.json.Cursor.new(r#"{"type":"session.update","session":{"type":"transcription","audio":{"input":{
+        "transcription":{"model":"gpt-live-transcribe","languages":["zh"]}
+    }}}}"#)
+    let updated = live_config_update(cfg, live)?
+    assert !updated.vad && updated.language == "zh"
+    let raw = live_session_json(updated, "s", false)
+    let input = std.json.Cursor.new(raw).field("audio")?.field("input")?
+    assert input.field("turn_detection")?.kind()? is .Null
+    assert input.field("transcription")?.field("languages")?.index(0u64)?.as_str()? == "zh"
+}
