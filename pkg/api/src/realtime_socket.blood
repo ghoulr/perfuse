@@ -1,0 +1,182 @@
+namespace api
+
+priv const LIVE_MAX_PEERS: u64 = 8u64
+priv const LIVE_BETA_FLIGHT: u64 = 2u64
+
+priv linear struct LiveUpgrade {
+    conn: http.DetachedConn
+    id: u64
+    beta: bool
+}
+
+priv fn live_header_has(req: http.Request, name: str, token: str) -> bool {
+    for part in (req.header(name) ?? "").split(",") {
+        if std.text.trim(part).eq_ignore_ascii_case(token) { return true }
+    }
+    false
+}
+
+priv fn live_transcription_query(query: [u8]) -> bool {
+    let raw = std.text.from_utf8_slice(query) ?? return false
+    let found = false
+    for field in raw.split("&") {
+        if field == "intent=transcription" { found = true }
+        else if field == "intent" || field.starts_with("intent=") { return false }
+    }
+    found
+}
+
+priv fn live_upgrade(req: http.Request) -> http.Outcome fails { http.InvalidHeader } {
+    if !live_transcription_query(req.query()) {
+        return http.Outcome.Reply(error_reply(.BadRequest { msg: "expected intent=transcription" }))
+    }
+    let accept = http.websocket_accept_key(req.header("Sec-WebSocket-Key") ?? "")
+    if !(req.method() is .Get) || accept.is_empty() || (req.header("Sec-WebSocket-Version") ?? "") != "13"
+        || !live_header_has(req, "Connection", "upgrade") || !live_header_has(req, "Upgrade", "websocket")
+    {
+        return http.Outcome.Reply(error_reply(.BadRequest { msg: "expected a WebSocket upgrade" }))
+    }
+    let head = http.ResponseHead.new(101u16)
+    head.headers.set("Connection", "Upgrade")?
+    head.headers.set("Upgrade", "websocket")?
+    head.headers.set("Sec-WebSocket-Accept", accept)?
+    if live_header_has(req, "Sec-WebSocket-Protocol", "realtime") {
+        head.headers.set("Sec-WebSocket-Protocol", "realtime")?
+    }
+    let beta = live_header_has(req, "OpenAI-Beta", "realtime=v1")
+    http.Outcome.Upgrade { head: move head, flight: http.FlightId.new(if beta { LIVE_BETA_FLIGHT } else { 1u64 }) }
+}
+
+priv linear struct LivePeer {
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+    fragments: std.bytes.Bytes
+    fragmented: bool = false
+    closing: bool = false
+    session: LiveSession
+    last_io: u64
+}
+
+priv fn LivePeer.open(move incoming: LiveUpgrade) -> LivePeer needs { std.sys.Clock } {
+    let LiveUpgrade { conn, id, beta } = move incoming
+    let (fd, rx) = http.DetachedConn.into_fd(move conn)
+    let session = LiveSession {
+        replies: std.sync.Shared.new(std.sync.Channel.new<LiveResult>(LIVE_QUEUE_SIZE)),
+        current: std.sync.Shared.new(std.sync.Atomic.new<u64>(0u64)),
+        id: "$id", beta, audio: asr.LiveAudio.new(), tx: std.bytes.Bytes.new(),
+    }
+    live_describe(mut session, "created")
+    LivePeer { fd: move fd, rx, fragments: std.bytes.Bytes.new(), session: move session, last_io: std.sys.Clock.now() }
+}
+
+priv fn LivePeer.close(move peer: LivePeer) needs { std.sys.Net } {
+    let LivePeer { fd, session, .. } = move peer
+    let LiveSession { replies, current, .. } = move session
+    std.sync.Shared.release_atomic(move current)
+    std.sync.Shared.with<std.sync.Channel<LiveResult>, ()>(replies, { ch => ch.close() })
+    live_release(move replies)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn LivePeer.stop(mut p: LivePeer, code: u16) {
+    let status = std.bytes.Bytes.new()
+    status.push_u16_be(code)
+    http.ws_encode_frame_into(mut p.session.tx, true, http.WS_OPCODE_CLOSE, status.view_of(), .None)
+    p.closing = true
+}
+
+priv fn LivePeer.frame(mut p: LivePeer, frame: http.WsFrame, jobs: std.sync.Channel<LiveJob>) {
+    if !frame.masked { p.stop(1002u16); return }
+    let data = frame.payload.view_of()
+    match frame.opcode {
+        http.WS_OPCODE_CLOSE => {
+            http.ws_encode_frame_into(mut p.session.tx, true, http.WS_OPCODE_CLOSE, data, .None)
+            p.closing = true
+        }
+        http.WS_OPCODE_PING => http.ws_encode_frame_into(mut p.session.tx, true, http.WS_OPCODE_PONG, data, .None)
+        http.WS_OPCODE_PONG => ()
+        http.WS_OPCODE_TEXT | http.WS_OPCODE_CONTINUATION => {
+            if p.fragmented != (frame.opcode == http.WS_OPCODE_CONTINUATION) { p.stop(1002u16); return }
+            if !p.fragmented && frame.fin {
+                live_message(mut p.session, data, jobs)
+                return
+            }
+            if p.fragments.len() + data.len() > LIVE_MAX_MESSAGE { p.stop(1009u16); return }
+            p.fragments.push_bytes(data)
+            p.fragmented = !frame.fin
+            if frame.fin {
+                if !std.bytes.is_valid_utf8(p.fragments.view_of()) { p.stop(1007u16); return }
+                live_message(mut p.session, p.fragments.view_of(), jobs)
+                p.fragments.clear()
+            }
+        }
+        _ => p.stop(1003u16)
+    }
+}
+
+priv fn LivePeer.step(mut p: LivePeer, jobs: std.sync.Channel<LiveJob>) -> bool
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+{
+    if std.sys.Clock.now() - p.last_io > 120_000_000_000u64 { return false }
+    if p.session.tx.len() > 0u64 {
+        let n = std.sys.Net.send_from(p.fd, p.session.tx, 0u64)?
+        p.session.tx.consume(n)
+        p.last_io = std.sys.Clock.now()
+        return !p.closing || p.session.tx.len() > 0u64
+    }
+    let reply = std.sync.Shared.with<std.sync.Channel<LiveResult>, Result<LiveResult, std.sync.TryRecvError>>(p.session.replies, { ch => ch.try_recv() })
+    if reply is .Err(.Closed) { p.stop(1013u16); return true }
+    if reply is .Ok(done) {
+        live_result(mut p.session, done)
+        return true
+    }
+    match http.ws_decode_frame(p.rx.view_of(), LIVE_MAX_MESSAGE) {
+        .Incomplete => {
+            if std.sys.Net.recv_upto(p.fd, mut p.rx, 65536u64)? == 0u64 { return false }
+            p.last_io = std.sys.Clock.now()
+        }
+        .Frame { frame, consumed } => {
+            p.rx.consume(consumed)
+            p.frame(frame, jobs)
+        }
+        .Malformed => p.stop(1002u16)
+        .TooLarge { .. } => p.stop(1009u16)
+    }
+    true
+}
+
+/// Detached sockets are nonblocking. Give each session one turn before revisiting a busy sender.
+priv fn live_run(inbox: std.sync.Channel<LiveUpgrade>, jobs: std.sync.Channel<LiveJob>) needs { std.sys.Net, std.sys.Clock } {
+    let peers = Vec.new_linear<LivePeer>()
+    while !inbox.is_closed() {
+        let idle = true
+        let i = 0u64
+        while i < peers.len_linear() {
+            let keep = match (try peers[i].step(jobs)) {
+                .Ok(alive) => { idle = false; alive }
+                .Err(err) => err.kind is .WouldBlock
+            }
+            if keep {
+                i += 1u64
+            } else if (try peers.swap_remove(i)) is .Ok(peer) {
+                LivePeer.close(move peer)
+            }
+        }
+        let wait = if peers.is_empty_linear() { 1_000_000_000u64 } else if idle { 5_000_000u64 } else { 0u64 }
+        match inbox.recv_timeout(wait) {
+            .Ok(incoming) => {
+                let peer = LivePeer.open(move incoming)
+                if peers.len_linear() >= LIVE_MAX_PEERS {
+                    // Best-effort 1013 (Try Again Later) before releasing the excess socket.
+                    std.sys.Net.send(peer.fd, b"\x88\x02\x03\xf5") ?? ()
+                    LivePeer.close(move peer)
+                } else {
+                    peers.push_linear(move peer)
+                }
+            }
+            .Err(.Closed) => break
+            .Err(.Timeout) => ()
+        }
+    }
+    for peer in move peers { LivePeer.close(move peer) }
+}

@@ -4,7 +4,7 @@ Perfuse 是面向单卡本地部署的 OpenAI 兼容推理服务。控制面由 
 
 ## 核心特性
 
-- **单一可执行文件**：`perfuse` 提供完整的 OpenAI 兼容 API（`/v1/chat/completions`、`/v1/completions`、`/v1/audio/transcriptions`、`/v1/models`、`/health`）。
+- **单一可执行文件**：`perfuse` 提供完整的 OpenAI 兼容 API（`/v1/chat/completions`、`/v1/completions`、`/v1/audio/transcriptions`、`/v1/realtime?intent=transcription`、`/v1/models`、`/health`）。
 - **已验证模型**：RTX 4090 上验证了 **Qwen4-35B-A3B**（推荐 EXL3-v3 3.0 bpw 零卸载，支持量化 Engram 与原图视觉）和 **Qwen3-VL-4B**（BF16 / EXL3），并支持同进程加载 **Cohere Transcribe 2.0 Q5_K** 语音转写。
 - **无损投机解码**：支持 **DFlash2** 块扩散草稿模型（`--draft-model`，推荐）和模型内置 **MTP**（`--mtp`），均支持贪心与随机采样的无损验收、历史匹配、CUDA Graph 和多路并发。
 - **统一 KV 池与 1M 上下文**：单参数 `--kv-cache-tokens` 统一管理 GPU 活跃池与 Host Pinned L2 前缀缓存；配合 Qwen4 INT4 KV 可在单张 24 GiB 显卡上支持单序列 1M 上下文及跨会话多模态前缀复用。
@@ -165,6 +165,53 @@ curl -fsS http://127.0.0.1:8000/v1/audio/transcriptions \
 - **音频要求**：单声道、16 kHz、16 位 PCM WAV，最短 10 ms（160 采样点），请求体不超过 32 MiB（约 17 分钟）。35 秒（560,000 采样点）及以内直传单段推理；更长录音自动优先在静音处分段并平衡尾段，顺序复用后端资源后合并文本。
 - **参数支持**：`language` 默认 `auto`（也支持 `zh`、`en` 等词表语言），`transcript_mode` 支持 `clean`（默认）和 `verbatim`，`response_format` 支持 `json` 和 `text`（暂不使用 `prompt` 词汇偏置）。
 - **并发行为**：转写可与聊天/视觉并行执行；同一时刻处理 1 条转写请求，繁忙时返回 HTTP 503。
+
+### 实时转写（WebSocket）
+
+启用 `--asr-model` 后，连接 `ws://127.0.0.1:8000/v1/realtime?intent=transcription`。支持 OpenAI 实时转写的 `session.update` 和旧版 `transcription_session.update`。音频为 **24 kHz 单声道小端 PCM16**，去掉 WAV 头后按块 Base64 编码。服务端重采样到 16 kHz，使用本地 Cohere 模型。兼容的模型名（如 `gpt-live-transcribe`、`gpt-4o-transcribe`、`whisper-1`）均映射到该模型。
+
+- 默认使用简单能量 VAD，保留 300 ms 前缀，静音 500 ms 后提交，连续讲话约每 3 秒切段。客户端应持续发送静音帧，停止采集时可用 `input_audio_buffer.commit` 提交尾音。通过 `session.update` 切换到 `gpt-live-transcribe` 时，省略 `turn_detection` 会进入手动模式，需要自动切段时请显式传入 `{"type":"server_vad"}`。
+- 未开启预览时，每段先收到 `input_audio_buffer.committed`，随后收到一次完整的 `conversation.item.input_audio_transcription.delta` 和 `.completed`。展示最终字幕时只取 `.completed.transcript`，用 `item_id` 和 `previous_item_id` 关联各段。转写失败返回 `.failed`，请求错误返回 `error`。
+- 设置 `audio.input.turn_detection` 为 `null` 可按客户端节奏手动提交，每段 10 ms 至 35 秒。`input_audio_buffer.clear` 丢弃未提交的音频。最多同时连接 8 路，120 秒无收发自动断开。推理与文件转写共用同一个 ASR 后端。
+
+**边说边预览，松手后定稿**。在 `session` 顶层设置 Perfuse 扩展 `"live_preview": true`，并将 `audio.input.turn_detection`（旧版为 `session.turn_detection`）设为 `null`。每次提交最多 120 秒。适用于支持用终稿替换临时文本的客户端。
+
+- 首次积累 3 秒音频后，从本次录音开头识别至当前，之后按上次预览覆盖的录音时长调整全文刷新间隔。未满 15 秒时每 0.5 秒刷新，15 至 30 秒每 1 秒刷新，30 至 60 秒每 2 秒刷新，满 60 秒后每 3 秒刷新。扩展事件 `conversation.item.input_audio_transcription.preview` 的 `transcript` 是当前完整草稿，按 `item_id` 替换显示，不能追加。短录音可能直接定稿。每个连接最多有一次预览在排队或执行，繁忙时跳过中间预览。
+- 停止录音时发送 `input_audio_buffer.commit`。服务端保留全部音频，提交后按文件转写流程重新识别，超过 35 秒时在低能量位置分段。收到 `.completed` 后，用 `transcript` **替换**该条目的全部预览，再送去润色。若发送 `input_audio_buffer.clear`，客户端也应清除对应预览。
+
+使用 OpenAI Python SDK（已验证 3.76.1）按 100 ms 分块发送一段不超过 35 秒的原始音频，手动提交并读取最终文本：
+
+```python
+import asyncio
+import base64
+from pathlib import Path
+from openai import AsyncOpenAI
+
+async def main():
+    pcm = Path("speech.pcm").read_bytes()
+    async with AsyncOpenAI(api_key="local", websocket_base_url="ws://127.0.0.1:8000/v1") as client:
+        async with client.realtime.connect(extra_query={"intent": "transcription"}) as ws:
+            await ws.session.update(session={
+                "type": "transcription",
+                "audio": {"input": {
+                    "format": {"type": "audio/pcm", "rate": 24000},
+                    "transcription": {"model": "cohere-transcribe-2.0", "language": "zh"},
+                    "turn_detection": None,
+                }},
+            })
+            for i in range(0, len(pcm), 4800):
+                chunk = base64.b64encode(pcm[i:i + 4800]).decode("ascii")
+                await ws.input_audio_buffer.append(audio=chunk)
+            await ws.input_audio_buffer.commit()
+            async for event in ws:
+                if event.type == "conversation.item.input_audio_transcription.completed":
+                    print(event.transcript)
+                    break
+                if event.type in ("error", "conversation.item.input_audio_transcription.failed"):
+                    raise RuntimeError(event.error.message)
+
+asyncio.run(main())
+```
 
 ### 默认生成参数
 

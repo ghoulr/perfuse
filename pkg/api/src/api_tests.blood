@@ -469,6 +469,7 @@ test "unconfigured ASR preserves existing health, models, and 404 on transcripti
                 let body = build_multipart_wav("----u1", "cohere-transcribe-2.0", b"RIFF")
                 let rt = post_asr_multipart(fix.port, "----u1", body.view_of())?
                 assert rt.status == 404u16
+                assert test_get(fix.port, "/v1/realtime?intent=transcription")?.status == 404u16
                 true
             } catch {
                 _ => { std.sys.Stdio.eprintln("Unexpected HTTP test failure"); false }

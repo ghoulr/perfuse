@@ -1,0 +1,121 @@
+namespace api
+
+priv struct LiveConfig {
+    language: str = "auto"
+    vad: bool = true
+    preview: bool = false
+    threshold: f64 = 0.5
+    silence_ms: u64 = 500u64
+    prefix_ms: u64 = 300u64
+    model: str = asr.DEFAULT_MODEL_ID
+}
+
+priv fn live_transcription(mut cfg: LiveConfig, tr: std.json.Cursor) fails { std.json.Bad, Error } {
+    if tr.get_field("model")? is .Some(value) {
+        let model = value.as_str()?
+        if model != asr.DEFAULT_MODEL_ID && model != "whisper-1" && model != "gpt-live-transcribe"
+            && model != "gpt-transcribe" && model != "gpt-realtime-whisper"
+            && model != "gpt-4o-transcribe" && model != "gpt-4o-mini-transcribe"
+            && model != "gpt-4o-mini-transcribe-2025-03-20" && model != "gpt-4o-mini-transcribe-2025-12-15" {
+            fail Error.BadRequest { msg: "unsupported transcription model" }
+        }
+        cfg.model = model
+    }
+    let language = tr.get_field("language")?
+    if tr.get_field("languages")? is .Some(values) {
+        if language.is_some() { fail Error.BadRequest { msg: "use either language or languages" } }
+        let arr = values
+        cfg.language = match arr.next_elem()? {
+            .Some(v) => v.as_str()?
+            .None => "auto"
+        }
+        if arr.next_elem()?.is_some() {
+            fail Error.BadRequest { msg: "only one transcription language is supported" }
+        }
+    } else if language is .Some(value) {
+        cfg.language = if value.kind()? is .Null { "auto" } else { value.as_str()? }
+    }
+    if cfg.language.is_empty() { cfg.language = "auto" }
+    if cfg.language != "auto" {
+        let code: [u8] = cfg.language
+        if code.len() != 2u64 || !std.text.is_ascii_lower(code[0]) || !std.text.is_ascii_lower(code[1]) {
+            fail Error.BadRequest { msg: "expected an ISO 639-1 language code or auto" }
+        }
+    }
+}
+
+priv fn live_turn_detection(mut cfg: LiveConfig, turn: std.json.Cursor) fails { std.json.Bad, Error } {
+    cfg.vad = !(turn.kind()? is .Null)
+    if !cfg.vad { return }
+    if turn.get_field("type")? is .Some(t) && t.as_str()? != "server_vad" {
+        fail Error.BadRequest { msg: "turn_detection must be server_vad or null" }
+    }
+    if turn.get_field("threshold")? is .Some(v) { cfg.threshold = v.as_f64()? }
+    if turn.get_field("silence_duration_ms")? is .Some(v) { cfg.silence_ms = v.as_u64()? }
+    if turn.get_field("prefix_padding_ms")? is .Some(v) { cfg.prefix_ms = v.as_u64()? }
+    if cfg.threshold < 0.0 || cfg.threshold > 1.0 {
+        fail Error.BadRequest { msg: "threshold must be between 0 and 1" }
+    }
+    if cfg.silence_ms > 10000u64 || cfg.prefix_ms > 5000u64 {
+        fail Error.BadRequest { msg: "silence_duration_ms must be <= 10000 and prefix_padding_ms <= 5000" }
+    }
+}
+
+priv fn live_config_update(cfg: LiveConfig, event: std.json.Cursor) -> LiveConfig fails { Error } {
+    try {
+        let session = event.field("session")?
+        if session.get_field("type")? is .Some(t) && t.as_str()? != "transcription" {
+            fail Error.BadRequest { msg: "expected a transcription session" }
+        }
+        let audio = session.get_field("audio")?
+        let input = match audio {
+            .Some(a) => a.field("input")?
+            .None => session
+        }
+        if audio.is_some() {
+            if input.get_field("format")? is .Some(fmt) {
+                if fmt.field("type")?.as_str()? != "audio/pcm"
+                    || (fmt.get_field("rate")? is .Some(rate) && rate.as_u64()? != 24000u64)
+                {
+                    fail Error.BadRequest { msg: "expected audio/pcm at 24000 Hz" }
+                }
+            }
+        } else if input.get_field("input_audio_format")? is .Some(fmt) && fmt.as_str()? != "pcm16" {
+            fail Error.BadRequest { msg: "expected input_audio_format pcm16" }
+        }
+        let next = cfg.clone()
+        let key = if audio.is_some() { "transcription" } else { "input_audio_transcription" }
+        if input.get_field(key)? is .Some(tr) { live_transcription(mut next, tr)? }
+        if input.get_field("turn_detection")? is .Some(turn) {
+            live_turn_detection(mut next, turn)?
+        } else if audio.is_some() && next.model == "gpt-live-transcribe" && cfg.model != next.model {
+            next.vad = false
+        }
+        if session.get_field("live_preview")? is .Some(v) { next.preview = v.as_bool()? }
+        if next.preview && next.vad {
+            fail Error.BadRequest { msg: "live_preview requires turn_detection: null" }
+        }
+        next
+    } catch {
+        std.json.Bad { .. } => fail Error.BadRequest { msg: "invalid transcription session configuration" }
+        _ => ?
+    }
+}
+
+priv fn live_session_json(cfg: LiveConfig, id: str, beta: bool) -> str {
+    let sid = std.json.encode(id)
+    let model = std.json.encode(cfg.model)
+    let language = std.json.encode(cfg.language)
+    let tr = if !beta && (cfg.model == "gpt-live-transcribe" || cfg.model == "gpt-transcribe") {
+        let languages = if cfg.language == "auto" { "[]" } else { "[$language]" }
+        "{\"model\":$model,\"languages\":$languages}"
+    } else { "{\"model\":$model,\"language\":$language}" }
+    let turn = if cfg.vad {
+        "{\"type\":\"server_vad\",\"threshold\":${cfg.threshold},\"silence_duration_ms\":${cfg.silence_ms},\"prefix_padding_ms\":${cfg.prefix_ms}}"
+    } else { "null" }
+    let extra = if cfg.preview { ",\"live_preview\":true" } else { "" }
+    if beta {
+        return "{\"id\":$sid$extra,\"object\":\"realtime.transcription_session\",\"input_audio_format\":\"pcm16\",\"input_audio_transcription\":$tr,\"turn_detection\":$turn}"
+    }
+    "{\"id\":$sid$extra,\"object\":\"realtime.session\",\"type\":\"transcription\",\"audio\":{\"input\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":24000},\"transcription\":$tr,\"turn_detection\":$turn}}}"
+}
