@@ -14,7 +14,7 @@ Perfuse 是面向单卡本地部署的 OpenAI 兼容推理服务。控制面由 
 
 ### 构建
 
-环境要求：Linux、Blood 0.0.22、CMake 3.20+、支持 CUDA 的 Clang、CUDA Toolkit 与 cuBLASLt（默认编译目标 `sm_89`）。设置 `CUDA_ROOT` 指向 CUDA 安装目录；如需图像输入，另确保 `NVJPEG_ROOT`（默认跟随 `CUDA_ROOT`）及 `libpng`/`libwebp` 可用，否则构建纯文本后端。
+环境要求：Linux、Blood 0.0.25、CMake 3.20+、支持 CUDA 的 Clang、CUDA Toolkit 与 cuBLASLt（默认编译目标 `sm_89`）。设置 `CUDA_ROOT` 指向 CUDA 安装目录；如需图像输入，另确保 `NVJPEG_ROOT`（默认跟随 `CUDA_ROOT`）及 `libpng`/`libwebp` 可用，否则构建纯文本后端。
 
 ```sh
 cmake -S pkg/backend_cuda/csrc -B pkg/backend_cuda/csrc/build \
@@ -165,20 +165,23 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
   }'
 ```
 
-#### JSON Schema 的生成范围
+#### JSON Schema 验证与结构化生成
 
-`json_object` 和 `json_schema` 在解码时生成单行 JSON。逗号和冒号后最多允许一个空格，字符串内容与转义保持原样。开启思考时，`</think>` 后可出现至多两个换行。流式和非流式接口都保留生成的文本，展示端可在接收完整结果后按需格式化。
+`grammar` 按 [Draft 2020-12](https://json-schema.org/draft/2020-12) 验证完整 JSON。支持布尔 schema、逻辑组合、条件、依赖、`$ref`、`$dynamicRef`、`unevaluatedProperties` 和 `unevaluatedItems`。数值比较与 `multipleOf` 使用精确十进制，`uniqueItems` 按 JSON 值比较，字符串长度按 Unicode 码点计数。省略 `type` 时，关键词只限制适用的值类型。例如只写 `minimum` 仍允许字符串。
 
-`response_format.json_schema.schema` 按 [Draft 2020-12](https://json-schema.org/draft/2020-12) 的关键词语义约束生成。省略 `type` 时，关键词仅限制适用的值类型。例如只写 `minimum` 仍允许字符串。需要数值时请显式指定 `integer` 或 `number`。
+```blood
+let registry = grammar.SchemaRegistry.parse(r#"{"type":"array","uniqueItems":true}"#)?
+assert registry.validate("[1,2]")?
+assert !registry.validate("[1,1.0]")?
+```
 
-| 类型 | 支持范围 |
-| --- | --- |
-| 数值 | `minimum`、`maximum`、`exclusiveMinimum`、`exclusiveMaximum`。边界按十进制精确比较，可用指数形式。有范围限制时生成普通十进制，整数只生成整数字面量。小数离开边界前缀后最多再生成 16 位，避免重复补零耗尽输出预算。 |
-| 字符串 | `minLength`、`maxLength` 按 Unicode 码点计数。也可单独使用 `pattern` 或 `format`，这两者不能相互组合或与长度约束组合。 |
-| 数组 | `prefixItems` 按位置指定类型，`items` 限制后续元素。固定长度元组还需设置 `minItems` 并禁止额外元素。 |
-| 对象 | 支持 `required`、`additionalProperties` 和 `minProperties` / `maxProperties`。按 `properties` 声明顺序生成，再生成额外键。没有声明字段和必填键时，可单独使用 `propertyNames`，或使用单个 `patternProperties` 并设置 `additionalProperties: false`。 |
+单次验证可用 `grammar.validate_json_schema(schema, instance)`。复用同一 schema 时，`SchemaRegistry.parse` 的第二个参数可传入以 URI 为键、schema 为值的 JSON 对象。引用从注册资源和内置的 Draft 2020-12 元 schema 中解析，不发起网络请求。`registry.annotate(instance)` 返回成功分支的注解及其来源和实例位置。默认将 `format` 作为注解，传入 `registry.validate(instance, .{ assert_formats: true })` 可开启 19 种标准格式的断言。仅在需要兼容旧版 `dependencies` 时启用 `legacy_dependencies`。
 
-`format` 采用与 vLLM 的 XGrammar 后端一致的 14 个名称，生成常见形式的日期时间、时长、UUID、IP、主机名、邮箱、URI 和 JSON Pointer。格式约束有词法限制，例如邮箱仅支持未加引号的常用写法。语法编译受节点数和嵌套深度限制，超出限制或使用不支持的约束（如 `multipleOf`、`uniqueItems`、多分支 `allOf`）会返回 HTTP 400。单分支 `allOf` 也不能与同级的 `items` 等类型专用约束组合。调用方仍应检查 `finish_reason`，达到输出上限时 JSON 可能尚未结束。
+`response_format.json_schema.schema` 使用相同的求值器检查静态文法无法表达的约束，沿用生成时的格式断言。服务端支持内置元 schema 和请求中内嵌的资源。能编译的约束会提前过滤 token，涉及完整实例的约束会在候选 token 结束 JSON 或允许 EOS 前检查。复杂组合可能进入没有合法后续的前缀，调用方仍应检查 `finish_reason`。Qwen4 工具调用的 XML 参数继续使用独立的静态文法。
+
+生成时，`json_object` 和 `json_schema` 使用单行 JSON，逗号和冒号后最多允许一个空格。开启思考时，`</think>` 后可出现至多两个换行。静态文法可能限定属性顺序、数值写法和格式的常用形式。完整实例验证不受这些输出样式限制。
+
+[官方测试套件与复现步骤](app/schema_suite/README.md)涵盖验证、可选格式和注解。求值受 Blood JSON 解析深度、递归深度和正则执行预算限制。正则使用 Blood 的 `regex` 包适配 ECMAScript Unicode 语义，部分无界后顾断言仍受底层引擎限制。日期时间的闰秒按 UTC 月末检查。
 
 ### 语音转写
 

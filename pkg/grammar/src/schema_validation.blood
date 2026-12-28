@@ -1,0 +1,218 @@
+namespace grammar
+
+// Annotations are local to one instance location. Only successful branches
+// contribute to the sets read by unevaluatedProperties and unevaluatedItems.
+priv struct Evaluation {
+    valid: bool
+    properties: Set<str>
+    items: Set<u64>
+    annotations: Vec<SchemaAnnotation> = []
+}
+
+priv fn Evaluation.new(valid: bool) -> Evaluation {
+    Evaluation { valid, properties: Set.new(), items: Set.new() }
+}
+
+priv fn merge_evaluation(mut result: Evaluation, other: Evaluation, keyword: str, index: Option<str> = .None) {
+    if !other.valid {
+        result.valid = false
+        return
+    }
+    append_metadata(mut result, other, keyword, index)
+    for name in other.properties.items_view() { let _ = result.properties.insert(name.clone()) }
+    for i in other.items.items_view() { let _ = result.items.insert(i) }
+}
+
+/// JSON value equality ignores object order and numeric spelling.
+pub fn schema_equal(a: std.json.Cursor, b: std.json.Cursor) -> bool fails { std.json.Bad, GrammarError } {
+    let kind = a.kind()?
+    if kind != b.kind()? { return false }
+    match kind {
+        .Null => true
+        .Bool => a.as_bool()? == b.as_bool()?
+        .Str => a.as_str()? == b.as_str()?
+        .Number => schema_decimal(a)? == schema_decimal(b)?
+        .Array => {
+            let left = a
+            let right = b
+            while left.next_elem()? is .Some(item) {
+                let .Some(other) = right.next_elem()? else { return false }
+                if !schema_equal(item, other)? { return false }
+            }
+            right.next_elem()?.is_none()
+        }
+        .Object => {
+            let left = a
+            let right = b
+            while left.next_field()? is .Some(field) {
+                let .Some(other) = b.get_field(field.key_str()?)? else { return false }
+                if !schema_equal(field.value, other)? || right.next_field()?.is_none() { return false }
+            }
+            right.next_field()?.is_none()
+        }
+    }
+}
+
+priv fn enum_contains(choices: std.json.Cursor, value: std.json.Cursor) -> bool fails { std.json.Bad, GrammarError } {
+    let entries = choices
+    while entries.next_elem()? is .Some(entry) {
+        if schema_equal(entry, value)? { return true }
+    }
+    false
+}
+
+priv fn matches_literals(s: std.json.Cursor, value: std.json.Cursor) -> bool fails { std.json.Bad, GrammarError } {
+    if s.get_field("const")? is .Some(literal) && !schema_equal(literal, value)? { return false }
+    if s.get_field("enum")? is .Some(choices) { return enum_contains(choices, value)? }
+    true
+}
+
+priv fn assertions_match(
+    s: std.json.Cursor, value: std.json.Cursor,
+) -> bool fails { std.json.Bad, GrammarError } {
+    if s.get_field("type")? is .Some(types) {
+        if (parse_type_field_mask(types)? & json_literal_type_bit(value)?) == 0u8 { return false }
+    }
+    if !matches_literals(s, value)? { return false }
+    match value.kind()? {
+        .Number => schema_numbers_match(s, value)?
+        .Str => {
+            let text = value.as_str()?
+            if !schema_count_between(s, std.text.char_count(text), "minLength", "maxLength")? { return false }
+            if s.get_field("pattern")? is .Some(pattern) {
+                return schema_pattern(pattern.as_str()?, text)?
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Junction { All, Any, One }
+
+priv fn Junction.keyword(j: Junction) -> str {
+    match j { .All => "allOf", .Any => "anyOf", .One => "oneOf" }
+}
+
+priv fn apply_logic(
+    scope: SchemaScope, s: std.json.Cursor, value: std.json.Cursor, depth: u64, mut result: Evaluation,
+) fails { std.json.Bad, GrammarError } {
+    if s.get_field("not")? is .Some(negated) {
+        if evaluate(scope, negated, value, depth)?.valid { result.valid = false; return }
+    }
+    if s.get_field("if")? is .Some(condition) {
+        let predicate = evaluate(scope, condition, value, depth)?
+        if predicate.valid { merge_evaluation(mut result, predicate, "if") }
+        let key = if predicate.valid { "then" } else { "else" }
+        if s.get_field(key)? is .Some(branch) {
+            merge_evaluation(mut result, evaluate(scope, branch, value, depth)?, key)
+            if !result.valid { return }
+        }
+    }
+    for j in [Junction.All, Junction.Any, Junction.One] {
+        let .Some(list) = s.get_field(j.keyword())? else { continue }
+        let branches = list
+        let matched = false
+        let index = 0u64
+        while branches.next_elem()? is .Some(branch) {
+            let child = evaluate(scope, branch, value, depth)?
+            if child.valid {
+                if j == .One && matched { result.valid = false; return }
+                matched = true
+                merge_evaluation(mut result, child, j.keyword(), if scope.collect_annotations { .Some("$index") } else { .None })
+            } else if j == .All {
+                result.valid = false
+                return
+            }
+            index += 1u64
+        }
+        if !matched { result.valid = false; return }
+    }
+}
+
+priv fn evaluate(
+    parent: SchemaScope, s: std.json.Cursor, value: std.json.Cursor, depth: u64,
+) -> Evaluation fails { std.json.Bad, GrammarError } {
+    if depth > 256u64 {
+        fail GrammarError.UnsupportedSchema { msg: "schema evaluation depth exceeded (possible reference cycle)" }
+    }
+    if s.kind()? is .Bool { return Evaluation.new(s.as_bool()?) }
+    let scope = parent.enter(s)?
+    let result = Evaluation.new(true)
+    for key in ["$$ref", "$$dynamicRef"] {
+        if key == "$$dynamicRef" && (scope.draft7 || scope.draft2019) { continue }
+        if s.get_field(key)? is .Some(reference) {
+            let target = scope.resolve(reference.as_str()?, key == "$$dynamicRef")?
+            merge_evaluation(mut result, evaluate(target.scope, target.schema, value, depth + 1u64)?, target.location)
+            if !result.valid || scope.draft7 { return result }
+        }
+    }
+    if scope.validation && !assertions_match(s, value)? { return Evaluation.new(false) }
+    if (scope.assert_formats || scope.format_assertion) && value.kind()? is .Str {
+        if s.get_field("format")? is .Some(format) {
+            if !schema_format(format.as_str()?, value.as_str()?)? { return Evaluation.new(false) }
+        }
+    }
+    if scope.applicator { apply_logic(scope, s, value, depth + 1u64, mut result)? }
+    if result.valid && (value.kind()? is .Array || value.kind()? is .Object) {
+        schema_container(scope, s, value, depth, mut result)?
+    }
+    if scope.collect_annotations && result.valid { record_metadata(mut result, s, value)? }
+    result
+}
+
+priv fn json_document(bytes: [u8]) -> std.json.Cursor from { bytes } fails { std.json.Bad, GrammarError } {
+    let check = std.json.Cursor.new(bytes)
+    check.skip_value()?
+    if !check.at_end() { fail GrammarError.InvalidSchema { msg: "trailing data after JSON document" } }
+    std.json.Cursor.new(bytes)
+}
+
+@derive(Copy)
+pub struct SchemaValidationOptions {
+    pub assert_formats: bool = false
+    pub legacy_dependencies: bool = false
+}
+
+/// Evaluate a Draft 2020-12 schema against one complete JSON document.
+/// Resources are supplied by URI in a JSON object. No network access occurs.
+pub fn validate_json_schema(
+    schema: [u8], instance: [u8], remotes: [u8] = "{}",
+    options: SchemaValidationOptions = SchemaValidationOptions {},
+) -> bool fails { GrammarError } {
+    let registry = SchemaRegistry.parse(schema, remotes)?
+    registry.validate(instance, options)?
+}
+
+pub fn SchemaRegistry.parse(schema: [u8], remotes: [u8] = "{}") -> SchemaRegistry fails { GrammarError } {
+    try {
+        SchemaRegistry.new(json_document(schema)?, json_document(remotes)?)?
+    } catch {
+        std.json.Bad { .. } => fail GrammarError.InvalidSchema { msg: "invalid JSON document or schema keyword value" }
+        _ => ?
+    }
+}
+
+pub fn SchemaRegistry.validate(
+    registry: SchemaRegistry, instance: [u8], options: SchemaValidationOptions = SchemaValidationOptions {},
+) -> bool fails { GrammarError } {
+    evaluate_document(registry, instance, options, false)?.valid
+}
+
+priv fn evaluate_document(
+    registry: SchemaRegistry, instance: [u8], options: SchemaValidationOptions, collect: bool,
+) -> Evaluation fails { GrammarError } {
+    try {
+        let root = std.json.Cursor.new(registry.resources[0].schema)
+        let value = json_document(instance)?
+        let scope = registry.scope()
+        scope.assert_formats = options.assert_formats
+        scope.legacy_dependencies = options.legacy_dependencies
+        scope.collect_annotations = collect
+        evaluate(scope, root, value, 0u64)?
+    } catch {
+        std.json.Bad { .. } => fail GrammarError.InvalidSchema { msg: "invalid JSON document or schema keyword value" }
+        _ => ?
+    }
+}

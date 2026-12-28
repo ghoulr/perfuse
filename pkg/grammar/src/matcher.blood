@@ -28,6 +28,7 @@ pub struct Checkpoint {
     priv in_thinking: bool
     priv finished: bool
     priv can_accept: bool
+    priv instance: Vec<u8>
     priv threads: Vec<PdaThread>
 }
 
@@ -35,6 +36,7 @@ priv struct CacheEntry {
     can_accept: bool
     threads: Vec<PdaThread>
     mask: Vec<u32>
+    terminals: Vec<u32>
 }
 
 /// Deterministic byte-level PDA grammar matcher with vocab trie bitmask generation.
@@ -46,6 +48,7 @@ pub linear struct Matcher {
     priv in_thinking: bool
     priv finished: bool
     priv can_accept: bool
+    priv instance: Vec<u8>
     priv threads: Vec<PdaThread>
     priv cache: Vec<CacheEntry>
     priv cache_next: u64
@@ -277,6 +280,41 @@ priv fn mark_trie_node_tokens(trie: ByteTrie, node: u32, mut out: [u32]) {
     }
 }
 
+// Cache syntactic transitions only. Equal PDA states may have different JSON
+// prefixes, so a token that finishes a document must be checked on every hit.
+priv fn collect_terminals(trie: ByteTrie, node: u32, mut terminals: Vec<u32>) {
+    let tid = trie.node_tok[node.to_u64()]
+    while tid >= 0i32 {
+        terminals.push(tid.to_u32())
+        tid = trie.next_same[tid.to_u64()]
+    }
+}
+
+priv fn filter_terminals(
+    vocab: std.sync.Shared<VocabIndex>,
+    schema: Option<SchemaRegistry>,
+    mut instance: Vec<u8>,
+    terminals: [u32],
+    mut out: [u32],
+) {
+    if terminals.is_empty() { return }
+    let .Some(registry) = schema else { return }
+    let len = instance.len()
+    std.sync.Shared.with<VocabIndex, ()>(vocab, { v =>
+        for id in terminals {
+            let w = (id >> 5u32).to_u64()
+            if w >= out.len() { continue }
+            for b in v.token_bytes(id) { instance.push(b) }
+            // Mask generation cannot raise errors. A failed evaluation never
+            // authorizes a token, and advance propagates the original error.
+            if !(registry.validate(instance.view_of(), .{ assert_formats: true }) ?? false) {
+                out[w] = out[w] & ~(1u32 << (id & 31u32))
+            }
+            instance.truncate(len)
+        }
+    })
+}
+
 priv fn dfs_trie_root(
     g: CompiledGrammar,
     trie: ByteTrie,
@@ -287,6 +325,7 @@ priv fn dfs_trie_root(
     mut dfs_frames: Vec<DfsFrame>,
     mut dfs_raw: Vec<PdaThread>,
     mut dfs_work: Vec<PdaThread>,
+    mut terminals: Vec<u32>,
     mut out: [u32],
 ) {
     let root_allowed = allowed_bytes_for_threads(g, start_threads)
@@ -307,15 +346,18 @@ priv fn dfs_trie_root(
 
             let c_start = trie.edge_off[child.to_u64()].to_u64()
             let c_end = trie.edge_off[child.to_u64() + 1u64].to_u64()
-            if c_start >= c_end { continue }
+            if c_start >= c_end && g.schema.is_none() { continue }
 
             if dfs_bufs.is_empty() { dfs_bufs.push([]) }
             let buf0 = std.mem.replace(mut dfs_bufs[0u64], [])
-            let (matched, _) = step_byte_into(
+            let (matched, accepting) = step_byte_into(
                 g, mut arena, mut intern,
                 start_threads, b_idx.to_u8(),
                 mut dfs_raw, mut dfs_work, mut buf0,
             )
+            if accepting && buf0.is_empty() && g.schema.is_some() {
+                collect_terminals(trie, child, mut terminals)
+            }
             let child_allowed = if matched && !buf0.is_empty() {
                 allowed_bytes_for_threads(g, buf0.view_of())
             } else {
@@ -344,16 +386,19 @@ priv fn dfs_trie_root(
 
                 let n_start = trie.edge_off[next_node.to_u64()].to_u64()
                 let n_end = trie.edge_off[next_node.to_u64() + 1u64].to_u64()
-                if n_start >= n_end { continue }
+                if n_start >= n_end && g.schema.is_none() { continue }
 
                 let next_depth = depth + 1u64
                 if next_depth >= dfs_bufs.len() { dfs_bufs.push([]) }
                 let next_buf = std.mem.replace(mut dfs_bufs[next_depth], [])
-                let (m2, _) = step_byte_into(
+                let (m2, accepting_next) = step_byte_into(
                     g, mut arena, mut intern,
                     dfs_bufs[depth].view_of(), b,
                     mut dfs_raw, mut dfs_work, mut next_buf,
                 )
+                if accepting_next && next_buf.is_empty() && g.schema.is_some() {
+                    collect_terminals(trie, next_node, mut terminals)
+                }
                 let next_allowed = if m2 && !next_buf.is_empty() {
                     allowed_bytes_for_threads(g, next_buf.view_of())
                 } else {
@@ -398,6 +443,7 @@ pub fn Matcher.new(move vocab: std.sync.Shared<VocabIndex>, move grammar: Compil
         in_thinking,
         finished: false,
         can_accept,
+        instance: [],
         threads,
         cache: [],
         cache_next: 0u64,
@@ -434,6 +480,7 @@ pub fn Matcher.checkpoint(m: Matcher) -> Checkpoint {
         in_thinking: m.in_thinking,
         finished: m.finished,
         can_accept: m.can_accept,
+        instance: m.instance.clone(),
         threads: m.threads.clone(),
     }
 }
@@ -442,6 +489,7 @@ pub fn Matcher.rollback(mut m: Matcher, cp: Checkpoint) {
     m.in_thinking = cp.in_thinking
     m.finished = cp.finished
     m.can_accept = cp.can_accept
+    m.instance = cp.instance.clone()
     m.threads = cp.threads.clone()
 }
 
@@ -535,6 +583,7 @@ pub fn Matcher.fill_mask(mut m: Matcher, mut out: [u32]) {
         for w in 0u64..fill_n {
             out[w] = m.cache[ci].mask[w]
         }
+        filter_terminals(m.vocab, m.grammar.schema, mut m.instance, m.cache[ci].terminals.view_of(), mut out)
         return
     }
 
@@ -567,6 +616,7 @@ pub fn Matcher.fill_mask(mut m: Matcher, mut out: [u32]) {
         }
     }
 
+    let terminals: Vec<u32> = []
     // Mark valid non-special byte tokens via fast safe-mask + complement trie OR main trie.
     if !m.threads.is_empty() {
         let vref = m.vocab.share()
@@ -581,7 +631,7 @@ pub fn Matcher.fill_mask(mut m: Matcher, mut out: [u32]) {
                     mut m.stack_arena, mut m.frame_intern,
                     m.threads.view_of(),
                     mut m.dfs_bufs, mut m.dfs_frames, mut m.dfs_raw, mut m.dfs_work,
-                    mut out,
+                    mut terminals, mut out,
                 )
             } else if fast_xml {
                 for w in 0u64..fill_n {
@@ -592,7 +642,7 @@ pub fn Matcher.fill_mask(mut m: Matcher, mut out: [u32]) {
                     mut m.stack_arena, mut m.frame_intern,
                     m.threads.view_of(),
                     mut m.dfs_bufs, mut m.dfs_frames, mut m.dfs_raw, mut m.dfs_work,
-                    mut out,
+                    mut terminals, mut out,
                 )
             } else {
                 dfs_trie_root(
@@ -600,7 +650,7 @@ pub fn Matcher.fill_mask(mut m: Matcher, mut out: [u32]) {
                     mut m.stack_arena, mut m.frame_intern,
                     m.threads.view_of(),
                     mut m.dfs_bufs, mut m.dfs_frames, mut m.dfs_raw, mut m.dfs_work,
-                    mut out,
+                    mut terminals, mut out,
                 )
             }
         })
@@ -615,10 +665,12 @@ pub fn Matcher.fill_mask(mut m: Matcher, mut out: [u32]) {
                 can_accept: m.can_accept,
                 threads: m.threads.clone(),
                 mask: move saved,
+                terminals: terminals.clone(),
             })
         } else {
             let slot = m.cache_next
             m.cache_next = (slot + 1u64) % MAX_CACHE_ENTRIES
+            m.cache[slot].terminals = terminals.clone()
             m.cache[slot].can_accept = m.can_accept
             m.cache[slot].threads.clear()
             for t in m.threads { m.cache[slot].threads.push(t) }
@@ -630,6 +682,7 @@ pub fn Matcher.fill_mask(mut m: Matcher, mut out: [u32]) {
             }
         }
     }
+    filter_terminals(m.vocab, m.grammar.schema, mut m.instance, terminals.view_of(), mut out)
 }
 
 /// Fills up to `drafts.len() + 1` contiguous bitmask rows into `masks` for speculative
@@ -693,7 +746,7 @@ pub fn Matcher.forced_prefix(mut m: Matcher, limit: u32, mut out: Vec<u32>) {
             std.sync.Shared.with<VocabIndex, Option<u32>>(m.vocab, { v =>
                 unique_allowed_token(v.non_special_mask.view_of(), vocab_size, .Some(tc))
             })
-        } else if find_cache_entry(m) is .Some(ci) {
+        } else if find_cache_entry(m) is .Some(ci) && m.cache[ci].terminals.is_empty() {
             unique_allowed_token(m.cache[ci].mask.view_of(), vocab_size)
         } else {
             if scratch.len() < words {
@@ -795,8 +848,7 @@ pub fn Matcher.advance(mut m: Matcher, token_id: u32) fails { GrammarError } {
         fail GrammarError.TokenRejected { token_id }
     }
 
-    let orig_threads = m.threads.clone()
-    let cur = std.mem.replace(mut m.threads, [])
+    let cur = m.threads.clone()
     let next: Vec<PdaThread> = []
     let last_can_acc = m.can_accept
     for b in raw_bytes {
@@ -806,13 +858,24 @@ pub fn Matcher.advance(mut m: Matcher, token_id: u32) fails { GrammarError } {
             mut m.dfs_raw, mut m.dfs_work, mut next,
         )
         if !matched {
-            // Keep matcher state completely unchanged on rejection.
-            m.threads = move orig_threads
             fail GrammarError.TokenRejected { token_id }
         }
         last_can_acc = can_acc
         let tmp = std.mem.replace(mut cur, move next)
         next = move tmp
+    }
+    if m.grammar.schema is .Some(registry) {
+        let len = m.instance.len()
+        errdefer m.instance.truncate(len)
+        for b in raw_bytes { m.instance.push(b) }
+        if last_can_acc {
+            last_can_acc = registry.validate(m.instance.view_of(), .{ assert_formats: true })?
+            // A number can still grow into a valid value. In that case only
+            // EOS is forbidden until a later digit satisfies the schema.
+            if !last_can_acc && cur.is_empty() {
+                fail GrammarError.TokenRejected { token_id }
+            }
+        }
     }
     m.threads = move cur
     m.can_accept = last_can_acc

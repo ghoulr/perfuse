@@ -135,6 +135,8 @@ pub struct CompiledGrammar {
     pub root_rule: u32
     pub allow_thinking: bool
     pub think_close_id: u32
+    /// Present when acceptance also depends on the complete JSON instance.
+    pub schema: Option<SchemaRegistry> = .None
 }
 
 pub struct GrammarBuilder {

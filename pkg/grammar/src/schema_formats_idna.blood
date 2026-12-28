@@ -1,0 +1,103 @@
+namespace grammar
+
+priv fn idna_properties(c: u32) -> u8 {
+    let lo = 0u64
+    let hi = IDNA_RANGES.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if (IDNA_RANGES[mid] >> 8) <= c { lo = mid } else { hi = mid }
+    }
+    (IDNA_RANGES[lo] & 255).to_u8()
+}
+
+priv fn joining_type(props: u8) -> u8 { (props >> 3) & 7 }
+
+priv fn joined(props: [u8], i: u64) -> bool requires i < props.len() {
+    let left = i
+    while left > 0 {
+        left -= 1
+        let jt = joining_type(props[left])
+        if jt == 4 || jt == 5 { continue }
+        if jt != 1 && jt != 2 { return false }
+        for j in i + 1..props.len() {
+            let next = joining_type(props[j])
+            if next != 4 && next != 5 { return next == 1 || next == 3 }
+        }
+        return false
+    }
+    false
+}
+
+// RFC 5892 Appendix A. Contextual rules are scoped to a single label.
+priv fn idna_context(chars: [u32], props: [u8]) -> bool requires chars.len() == props.len() {
+    let japanese = false
+    let katakana_dot = false
+    let arabic = false
+    let extended = false
+    for i in 0..chars.len() {
+        let c = chars[i]
+        if (props[i] >> 6) == 3 { japanese = true }
+        if c >= 0x0660 && c <= 0x0669 { arabic = true }
+        if c >= 0x06F0 && c <= 0x06F9 { extended = true }
+        match c {
+            0x200C | 0x200D => {
+                if i == 0 { return false }
+                if joining_type(props[i - 1]) < 5 && (c == 0x200D || !joined(props, i)) { return false }
+            }
+            0x00B7 => {
+                if i == 0 || i + 1 == chars.len() || chars[i - 1] != 108 || chars[i + 1] != 108 { return false }
+            }
+            0x0375 => {
+                if i + 1 == chars.len() || (props[i + 1] >> 6) != 1 { return false }
+            }
+            0x05F3 | 0x05F4 => {
+                if i == 0 || (props[i - 1] >> 6) != 2 { return false }
+            }
+            0x30FB => katakana_dot = true
+            _ => ()
+        }
+    }
+    !(extended && arabic) && (!katakana_dot || japanese)
+}
+
+// RFC 5893 section 2 applies to every label if any label contains R, AL or AN.
+priv fn idna_bidi(props: [u8]) -> bool requires !props.is_empty() {
+    let first = props[0] & 7
+    if first != 1 && first != 2 { return false }
+    let last = first
+    let european = false
+    let arabic = false
+    for p in props {
+        let kind = p & 7
+        if first == 1 && (kind == 2 || kind == 3) { return false }
+        if first == 2 && kind == 1 { return false }
+        if kind == 3 { arabic = true }
+        if kind == 4 { european = true }
+        if kind != 5 { last = kind }
+    }
+    last != 6 && !(european && arabic)
+}
+
+priv fn valid_hostname(value: str, international: bool) -> bool {
+    if !international && !std.text.is_ascii(value) { return false }
+    let options = std.url.IdnaOptions { use_std3_ascii_rules: true }
+    let domain = std.url.domain_to_unicode_with(value, options) catch { std.Malformed { .. } => return false }
+    if domain.ends_with(".") { return false }
+    if std.text.is_ascii(domain) { return true }
+    let bidi = false
+    let valid_directions = true
+    for label in domain.split(".") {
+        let chars: Vec<u32> = []
+        let props: Vec<u8> = []
+        for c: u32 in label.chars() {
+            let p = idna_properties(c)
+            if p == 0 { return false }
+            if (p & 7) == 2 || (p & 7) == 3 { bidi = true }
+            chars.push(c)
+            props.push(p)
+        }
+        if props.is_empty() || !idna_context(chars, props) { return false }
+        if !idna_bidi(props) { valid_directions = false }
+    }
+    !bidi || valid_directions
+}

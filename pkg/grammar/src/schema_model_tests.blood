@@ -1,0 +1,119 @@
+namespace grammar
+
+// One distinguished location suffices to observe membership in the annotation
+// union. The other location is always covered by an adjacent keyword.
+@derive(Copy, Eq, Hash)
+priv struct Outcome {
+    valid: bool
+    marks: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Branches {
+    a: Outcome
+    b: Outcome
+    c: Outcome
+}
+
+@derive(Copy)
+priv struct AnnotationModel {}
+
+priv fn Outcome.annotations(o: Outcome) -> u64 {
+    if o.valid && o.marks { 1 } else { 0 }
+}
+
+priv fn Outcome.branch(o: Outcome, array: bool) -> str {
+    let marker = if array {
+        r#"{"contains":{"const":1,"title":"marker"}}"#
+    } else {
+        r#"{"properties":{"y":{"title":"marker"}}}"#
+    }
+    let first = if o.marks { marker } else { "true" }
+    // The second conjunct can invalidate annotations already collected.
+    "{\"allOf\":[$first,${o.valid}]}"
+}
+
+priv fn marker_count(entries: [SchemaAnnotation], array: bool) -> u64 {
+    let location = if array { "/1" } else { "/y" }
+    let count = 0u64
+    for entry in entries {
+        if entry.keyword == "title" && entry.instance_location == location { count += 1 }
+    }
+    count
+}
+
+priv fn check_outcome(
+    array: bool, keywords: str, valid: bool, marks: u64, mut broken: Vec<verify.FailureId>,
+) {
+    let instance = if array { "[0,1]" } else { r#"{"x":0,"y":1}"# }
+    let guard = if array {
+        r#","prefixItems":[true],"unevaluatedItems":false"#
+    } else {
+        r#","properties":{"x":true},"unevaluatedProperties":false"#
+    }
+    for guarded in [false, true] {
+        let suffix = if guarded { guard } else { "" }
+        let schema = "{$keywords$suffix}"
+        let expected = valid && (!guarded || marks > 0)
+        let .Ok(registry) = try SchemaRegistry.parse(schema) else {
+            broken.push(verify.FailureId.invariant(schema, .Custom("rejected well-formed schema")))
+            return
+        }
+        let actual = try registry.validate(instance)
+        if !(actual is .Ok(value) && value == expected) {
+            broken.push(verify.FailureId.invariant(schema, .Custom("expected $expected for $instance, got $actual")))
+        }
+        let count = if expected { marks } else { 0u64 }
+        let metadata = try registry.annotate(instance)
+        if !(metadata is .Ok(entries) && marker_count(entries, array) == count) {
+            broken.push(verify.FailureId.invariant(schema, .Custom("expected $count markers for $instance")))
+        }
+    }
+}
+
+impl verify.Model<Branches, Outcome> for AnnotationModel {
+    fn init(_m: Self, mut out: Vec<Branches>) {
+        let empty = Outcome { valid: false, marks: false }
+        out.push(Branches { a: empty, b: empty, c: empty })
+    }
+
+    fn actions(_m: Self, _s: Branches, mut out: Vec<Outcome>) {
+        for valid in [false, true] {
+            for marks in [false, true] { out.push(Outcome { valid, marks }) }
+        }
+    }
+
+    fn step(_m: Self, s: Branches, next: Outcome) -> Option<Branches> {
+        // Three shifts reach any ordered triple of the four branch outcomes.
+        .Some(Branches { a: s.b, b: s.c, c: next })
+    }
+
+    fn check(_m: Self, s: Branches, mut broken: Vec<verify.FailureId>) {
+        let a = s.a
+        let b = s.b
+        let c = s.c
+        let marks = a.annotations() + b.annotations() + c.annotations()
+        let exactly_one = (a.valid && !b.valid && !c.valid)
+            || (!a.valid && b.valid && !c.valid) || (!a.valid && !b.valid && c.valid)
+        let selected = if a.valid { b } else { c }
+        for array in [false, true] {
+            let x = a.branch(array)
+            let y = b.branch(array)
+            let z = c.branch(array)
+            let list = "[$x,$y,$z]"
+            check_outcome(array, "\"allOf\":$list", a.valid && b.valid && c.valid, marks, mut broken)
+            check_outcome(array, "\"anyOf\":$list", a.valid || b.valid || c.valid, marks, mut broken)
+            check_outcome(array, "\"oneOf\":$list", exactly_one, marks, mut broken)
+            check_outcome(array, "\"not\":$x", !a.valid, 0, mut broken)
+            check_outcome(array, "\"if\":$x,\"then\":$y,\"else\":$z",
+                selected.valid, a.annotations() + selected.annotations(), mut broken)
+        }
+    }
+}
+
+test "applicator truth and annotation membership for every three-branch outcome" {
+    let model = verify.spec<AnnotationModel, Branches, Outcome>(AnnotationModel {})
+    let space = model.explore(.{ name: "schema annotations" })
+    assert space.states_len() == 64
+    assert space.generated_edges() == 256
+}

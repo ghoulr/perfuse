@@ -1,0 +1,6 @@
+Package {
+    name: "schema_suite"
+    version: "0.1.0"
+    entry: "schema_suite.main"
+    deps: [Dep { name: "grammar" }]
+}

@@ -1,0 +1,64 @@
+namespace grammar
+
+// Check keyword shapes independently of the instance, including branches
+// that evaluation can short-circuit. Unknown extensions are annotations.
+priv fn check_schema_keywords(s: std.json.Cursor) fails { std.json.Bad, GrammarError } {
+    let fields = s
+    while fields.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        let v = field.value
+        let ok = match key {
+            "type" => {
+                let _ = parse_type_field_mask(v)?
+                !(v.kind()? is .Array) || unique_names(v)?
+            }
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => v.kind()? is .Number
+            "multipleOf" => {
+                let divisor = schema_decimal(v)?
+                !divisor.neg && !divisor.digits.is_empty()
+            }
+            "minLength" | "maxLength" | "minProperties" | "maxProperties" |
+            "minItems" | "maxItems" | "minContains" | "maxContains" => {
+                let _ = count_decimal(v)?
+                true
+            }
+            "uniqueItems" | "deprecated" | "readOnly" | "writeOnly" => v.kind()? is .Bool
+            "required" => unique_names(v)?
+            "dependentRequired" => {
+                let map = v
+                while map.next_field()? is .Some(entry) {
+                    if !unique_names(entry.value)? { fail GrammarError.InvalidSchema { msg: "invalid dependentRequired array" } }
+                }
+                true
+            }
+            "pattern" => schema_pattern_valid(v.as_str()?)
+            "patternProperties" => {
+                let map = v
+                while map.next_field()? is .Some(entry) {
+                    if !schema_pattern_valid(entry.key_str()?) {
+                        fail GrammarError.InvalidSchema { msg: "invalid patternProperties regular expression" }
+                    }
+                }
+                true
+            }
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                let list = v
+                list.next_elem()?.is_some()
+            }
+            "enum" | "examples" => v.kind()? is .Array
+            "format" | "contentEncoding" | "contentMediaType" | "title" | "description" |
+            "$$ref" | "$$dynamicRef" | "$$comment" => v.kind()? is .Str
+            _ => true
+        }
+        if !ok { fail GrammarError.InvalidSchema { msg: "invalid value of schema keyword '$key'" } }
+    }
+}
+
+priv fn unique_names(list: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let names: Set<str> = Set.new()
+    let entries = list
+    while entries.next_elem()? is .Some(entry) {
+        if !names.insert(entry.as_str()?) { return false }
+    }
+    true
+}

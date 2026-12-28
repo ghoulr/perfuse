@@ -1,0 +1,137 @@
+namespace grammar
+
+// Parse fixed-width fields without accepting signs or Unicode digits.
+priv fn two_digits(s: str, at: u64) -> i64
+    requires at <= s.len() && s.len() - at >= 2
+    ensures { n => n >= 0 && n <= 100 }
+{
+    let a = s.byte(at)
+    let b = s.byte(at + 1)
+    if !std.text.is_ascii_digit(a) || !std.text.is_ascii_digit(b) { return 100 }
+    (a.to_i64() - 48) * 10 + b.to_i64() - 48
+}
+
+priv fn clock_minutes(s: str, at: u64) -> Option<i64>
+    requires at <= s.len() && s.len() - at >= 5
+{
+    let h = two_digits(s, at)
+    let m = two_digits(s, at + 3)
+    if h > 23 || m > 59 || s.byte(at + 2) != ':' { return .None }
+    .Some(h * 60 + m)
+}
+
+priv fn valid_time(s: str, date: Option<std.time.Date>) -> bool {
+    if s.len() < 9 || s.byte(5) != ':' { return false }
+    let .Some(minutes) = clock_minutes(s, 0) else { return false }
+    let seconds = two_digits(s, 6)
+    if seconds > 60 { return false }
+    let i = 8u64
+    if s.byte(i) == '.' {
+        i += 1
+        while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+        if i == 9 || i == s.len() { return false }
+    }
+    let utc = minutes
+    if s.byte(i) == '+' || s.byte(i) == '-' {
+        if s.len() - i != 6 { return false }
+        let .Some(offset) = clock_minutes(s, i + 1) else { return false }
+        utc += if s.byte(i) == '+' { -offset } else { offset }
+    } else if s.len() - i != 1 || std.text.ascii_lower(s.byte(i)) != 'z' { return false }
+    if seconds < 60 { return true }
+    // A leap second occurs at the end of a UTC month (RFC 3339 section 5.7).
+    if utc != -1 && utc != 1439 { return false }
+    if date is .Some(d) {
+        let today = if utc == -1 { std.time.add_days(d, -1) } else { d }
+        return today.month != std.time.add_days(today, 1).month
+    }
+    true
+}
+
+priv fn valid_date_time(value: str) -> bool {
+    if value.len() < 20 || std.text.ascii_lower(value.byte(10)) != 't' { return false }
+    let date = std.time.parse_date(value[0..10]) catch { std.Malformed { .. } => return false }
+    valid_time(value[11..value.len()], .Some(date))
+}
+
+priv fn valid_email(value: str, international: bool) -> bool fails { GrammarError } {
+    if !international && !std.text.is_ascii(value) { return false }
+    let i = value.len()
+    while i > 0 && value.byte(i - 1) != '@' { i -= 1 }
+    if i <= 1 || i == value.len() { return false }
+    let local = value[0..i - 1]
+    let domain = value[i..value.len()]
+    // RFC 5321 Mailbox, with RFC 6531 UTF-8 extensions for idn-email.
+    let atom = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~\-\u0080-\u{10FFFF}]+"
+    let quoted = r#""(?:[\x20-\x21\x23-\x5B\x5D-\x7E\u0080-\u{10FFFF}]|\\[\x20-\x7E])*""#
+    if !schema_pattern("^(?:${atom}(?:\\.${atom})*|${quoted})$$", local)? { return false }
+    if domain.starts_with("[") && domain.ends_with("]") {
+        let ip = domain[1..domain.len() - 1]
+        if ip.len() >= 5 && ip.byte(4) == ':' && std.text.eq_ignore_ascii_case(ip[0..4], "ipv6") {
+            return (try std.sys.Ipv6Addr.parse(ip[5..ip.len()])).is_ok()
+        }
+        return (try std.sys.Ipv4Addr.parse(ip)).is_ok()
+    }
+    valid_hostname(domain, international)
+}
+
+priv fn ucschar(c: u32) -> bool {
+    (c >= 0xA0 && c <= 0xD7FF) || (c >= 0xF900 && c <= 0xFDCF) || (c >= 0xFDF0 && c <= 0xFFEF)
+        || (c >= 0x10000 && (c < 0xE0000 || (c >= 0xE1000 && c <= 0xEFFFD)) && (c & 0xFFFF) < 0xFFFE)
+}
+
+priv fn iprivate(c: u32) -> bool {
+    (c >= 0xE000 && c <= 0xF8FF) || (c >= 0xF0000 && (c & 0xFFFF) < 0xFFFE)
+}
+
+// In RFC 3987 a ucschar is allowed wherever pct-encoded is allowed.
+// In RFC 6570 only literal text can contain raw non-ASCII scalars.
+priv fn international_uri(value: str, template: bool) -> Option<str> {
+    let out = ""
+    let query = false
+    let fragment = false
+    let expression = false
+    for c: u32 in value.chars() {
+        if c < 128 {
+            if c == 35 { fragment = true }
+            if c == 63 { query = true }
+            if c == 123 { expression = true }
+            if c == 125 { expression = false }
+            std.text.push_byte(mut out, c.to_u8())
+        } else {
+            if template && expression { return .None }
+            if !ucschar(c) && !((template || (query && !fragment)) && iprivate(c)) { return .None }
+            out.push("%00")
+        }
+    }
+    .Some(move out)
+}
+
+priv fn schema_format_known(name: str) -> bool {
+    match name {
+        "idn-hostname" | "idn-email" | "iri" | "iri-reference" | "regex" => true
+        _ => json_string_format_pattern(name).is_some()
+    }
+}
+
+priv fn schema_format(name: str, value: str) -> bool fails { GrammarError } {
+    match name {
+        "date" => (try std.time.parse_date(value)).is_ok()
+        "time" => valid_time(value, .None)
+        "date-time" => valid_date_time(value)
+        "ipv4" => (try std.sys.Ipv4Addr.parse(value)).is_ok()
+        "ipv6" => (try std.sys.Ipv6Addr.parse(value)).is_ok()
+        "regex" => schema_pattern_valid(value)
+        "hostname" | "idn-hostname" => valid_hostname(value, name == "idn-hostname")
+        "email" | "idn-email" => valid_email(value, name == "idn-email")?
+        "iri" | "iri-reference" | "uri-template" => {
+            let template = name == "uri-template"
+            let .Some(text) = international_uri(value, template) else { return false }
+            let pattern = if template { uri_template_pattern() } else { uri_pattern(name == "iri-reference") }
+            schema_pattern(pattern, text)?
+        }
+        _ => {
+            let .Some(pattern) = json_string_format_pattern(name) else { return true }
+            schema_pattern(pattern, value)?
+        }
+    }
+}

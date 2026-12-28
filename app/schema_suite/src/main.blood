@@ -1,0 +1,119 @@
+namespace schema_suite
+
+// Follow the ordered constraint algorithm in validation/README.md.
+priv fn compatible(constraints: str) -> bool fails { std.Malformed, std.Overflow } {
+    let applies = true
+    for term in constraints.split(",") {
+        let offset = if term.starts_with("<=") { 2u64 } else if term.starts_with("=") { 1u64 } else { 0u64 }
+        let version = std.num.parse_u64(term[offset..term.len()])?
+        applies = match offset {
+            0u64 => 2020u64 >= version
+            1u64 => 2020u64 == version
+            _ => 2020u64 <= version
+        }
+        if 2020u64 <= version { break }
+    }
+    applies
+}
+
+@derive(Copy)
+priv struct Counts {
+    passed: u64 = 0
+    total: u64 = 0
+}
+
+@derive(Copy)
+priv struct Suite {
+    required: Counts = Counts {}
+    optional: Counts = Counts {}
+    formats: Counts = Counts {}
+    annotations: Counts = Counts {}
+}
+
+priv fn run_case(
+    mut counts: Counts, path: str, group: std.json.Cursor, formats: bool,
+) needs { std.sys.Stdio } fails { std.json.Bad } {
+    let legacy_dependencies = path.ends_with("dependencies-compatibility.json")
+    let description = group.field("description")?.as_str()?
+    let schema = group.field("schema")?.raw()?
+    let external = group.get_field("externalSchemas")? ?? std.json.Cursor.new("{}")
+    let remotes = external.raw()?
+    let examples = group.field("tests")?
+    while examples.next_elem()? is .Some(example) {
+        counts.total += 1
+        let expected = example.field("valid")?.as_bool()?
+        let instance = example.field("data")?.raw()?
+        let name = example.field("description")?.as_str()?
+        let actual = grammar.validate_json_schema(schema, instance, remotes, .{ assert_formats: formats, legacy_dependencies }) catch {
+            err => {
+                std.sys.Stdio.eprintln("$path / $description / $name: $err")
+                continue
+            }
+        }
+        if expected == actual {
+            counts.passed += 1
+        } else {
+            std.sys.Stdio.eprintln("$path / $description / $name: expected $expected, got $actual")
+        }
+    }
+}
+
+priv fn run_file(mut suite: Suite, path: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad, std.Malformed, std.Overflow, grammar.GrammarError } {
+    let data = std.sys.Fs.read(path)?
+    let document = std.json.Cursor.new(data)
+    let annotations = document.get_field("suite")?.is_some()
+    let groups = document.field(if annotations { "suite" } else { "tests" })?
+    while groups.next_elem()? is .Some(group) {
+        if !compatible(group.str_or("compatibility", "3")?)? { continue }
+        if annotations {
+            run_annotations(mut suite.annotations, path, group)?
+            continue
+        }
+        let tags = group.get_field("tags")? ?? std.json.Cursor.new("[]")
+        let formats = false
+        while tags.next_elem()? is .Some(tag) {
+            if tag.as_str()? == "format-assertion" { formats = true }
+        }
+        if formats {
+            run_case(mut suite.formats, path, group, true)?
+        } else if path.contains("/optional/") || path.starts_with("optional/") {
+            run_case(mut suite.optional, path, group, false)?
+        } else {
+            run_case(mut suite.required, path, group, false)?
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let suite = Suite {}
+        for path in std.os.args() {
+            let error = try {
+                run_file(mut suite, path)?
+                ""
+            } catch {
+                std.sys.IoError { kind, .. } => "cannot read test file ($kind)"
+                std.json.Bad { at, expected, .. } => "expected $expected at byte $at"
+                std.Malformed { .. } | std.Overflow { .. } => "invalid compatibility constraint"
+                err => "$err"
+            }
+            if !error.is_empty() {
+                std.sys.Stdio.eprintln("$path: $error")
+                return 1u8
+            }
+        }
+        let total = 0u64
+        let passed = 0u64
+        for (label, count) in [("required", suite.required), ("optional", suite.optional), ("format-assertion", suite.formats), ("annotation assertions", suite.annotations)] {
+            std.sys.Stdio.eprintln("$label: ${count.passed}/${count.total}")
+            total += count.total
+            passed += count.passed
+        }
+        if total == 0 {
+            std.sys.Stdio.eprintln("No Draft 2020-12 examples found. Pass validation/tests/*.json and validation/tests/optional/*.json.")
+            return 1u8
+        }
+        if passed == total { 0u8 } else { 1u8 }
+    }
+}

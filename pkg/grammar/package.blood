@@ -3,6 +3,8 @@ Package {
     version: "0.1.0"
     deps: [
         Dep { name: "core" }
+        Dep { name: "regex", source: .Blood }
         Dep { name: "tokenizer" }
     ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }
