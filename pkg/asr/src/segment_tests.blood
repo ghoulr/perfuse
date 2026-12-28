@@ -131,7 +131,7 @@ priv struct MockSegState {
 }
 
 priv layer MockSegBackend(st: std.sync.Shared<std.sync.Mutex<MockSegState>>): Backend {
-    fn transcribe(pcm: [u8], language: str, mode: str, _cancelled: () -> bool) -> str fails { Error } {
+    fn transcribe(pcm: [u8], language: str, mode: str, _cancelled: () -> bool, _preview: bool) -> str fails { Error } {
         validate_segment_pcm16(pcm)?
         let res: Result<str, Error> = std.sync.Shared.with_mutex(st, { mut s =>
             s.calls += 1u64

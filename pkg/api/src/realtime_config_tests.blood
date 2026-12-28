@@ -86,3 +86,39 @@ test "live config switches from committed to live transcription with a language 
     assert input.field("turn_detection")?.kind()? is .Null
     assert input.field("transcription")?.field("languages")?.index(0u64)?.as_str()? == "zh"
 }
+
+test "live config model validation reflects active backend while keeping legacy and OpenAI aliases" {
+    let xasr_update = std.json.Cursor.new(r#"{"type":"session.update","session":{"audio":{"input":{
+        "transcription":{"model":"x-asr-zh-en"}
+    }}}}"#)
+    // Cohere backend rejects x-asr-zh-en.
+    assert (try live_config_update(LiveConfig {}, xasr_update, asr.DEFAULT_MODEL_ID)).is_err()
+
+    assert live_config_update(LiveConfig {}, xasr_update, asr.DEFAULT_MODEL_ID, asr.XASR_MODEL_ID)?.model == asr.XASR_MODEL_ID
+
+    // X-ASR backend defaults to x-asr-zh-en and accepts x-asr-zh-en, legacy Cohere, and OpenAI aliases.
+    let base = LiveConfig { model: asr.XASR_MODEL_ID }
+    let raw = live_session_json(base, "s", false)
+    assert std.json.Cursor.new(raw).field("audio")?.field("input")?.field("transcription")?.field("model")?.as_str()? == asr.XASR_MODEL_ID
+
+    let same = live_config_update(base, xasr_update, asr.XASR_MODEL_ID)?
+    assert same.model == asr.XASR_MODEL_ID
+    let vinput = std.json.Cursor.new(r#"{"session":{"audio":{"input":{"transcription":{"model":"cohere-transcribe-2.0"}}}}}"#)
+    assert live_config_update(base, vinput, asr.XASR_MODEL_ID)?.model == asr.DEFAULT_MODEL_ID
+    let alias = std.json.Cursor.new(r#"{"session":{"input_audio_transcription":{"model":"gpt-4o-transcribe"}}}"#)
+    assert live_config_update(base, alias, asr.XASR_MODEL_ID)?.model == "gpt-4o-transcribe"
+    let bad = std.json.Cursor.new(r#"{"session":{"input_audio_transcription":{"model":"unknown"}}}"#)
+    assert (try live_config_update(base, bad, asr.XASR_MODEL_ID)).is_err()
+    let french = std.json.Cursor.new(r#"{"session":{"input_audio_transcription":{"language":"fr"}}}"#)
+    assert (try live_config_update(base, french, asr.XASR_MODEL_ID)).is_err()
+    assert live_config_update(LiveConfig {}, french, asr.DEFAULT_MODEL_ID)?.language == "fr"
+}
+
+test "live language constraints follow preview and final routes independently" {
+    let french = std.json.Cursor.new(r#"{"session":{"input_audio_transcription":{"language":"fr"}}}"#)
+    let enable = std.json.Cursor.new(r#"{"session":{"live_preview":true,"turn_detection":null}}"#)
+    let cfg = live_config_update(LiveConfig {}, french, asr.XASR_MODEL_ID, asr.DEFAULT_MODEL_ID)?
+    assert cfg.language == "fr"
+    assert (try live_config_update(cfg, enable, asr.XASR_MODEL_ID, asr.DEFAULT_MODEL_ID)).is_err()
+    assert (try live_config_update(LiveConfig {}, french, asr.DEFAULT_MODEL_ID, asr.XASR_MODEL_ID)).is_err()
+}

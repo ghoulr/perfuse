@@ -31,6 +31,8 @@ priv fn verify_live_socket(port: u16) needs { std.sys.Net, ApiMockAsrCtrl } fail
     let messages: Vec<str> = []
     live_read(fd, mut ws, mut messages, 1u64)?
     assert std.json.Cursor.new(messages[0]).field("type")?.as_str()? == "session.created"
+    let input = std.json.Cursor.new(messages[0]).field("session")?.field("audio")?.field("input")?
+    assert input.field("transcription")?.field("model")?.as_str()? == asr.XASR_MODEL_ID
     let pcm = std.bytes.Bytes.new()
     for _ in 0u64..2400u64 { pcm.push_u16_le(4096u16) }
     for _ in 0u64..12000u64 { pcm.push_u16_le(0u16) }
@@ -90,13 +92,13 @@ priv fn verify_live_socket(port: u16) needs { std.sys.Net, ApiMockAsrCtrl } fail
     live_read(fd, mut ws, mut preview, 2u64)?
     let first = std.json.Cursor.new(preview[1])
     assert first.field("type")?.as_str()? == "conversation.item.input_audio_transcription.preview"
-    assert first.field("transcript")?.as_str()? == "ok:96000"
+    assert first.field("transcript")?.as_str()? == "draft:96000"
     let preview_id = first.field("item_id")?.as_str()?
     live_send(fd, mut ws, append)?
     live_read(fd, mut ws, mut preview, 3u64)?
     let second = std.json.Cursor.new(preview[2])
     assert second.field("item_id")?.as_str()? == preview_id
-    assert second.field("transcript")?.as_str()? == "ok:115200"
+    assert second.field("transcript")?.as_str()? == "draft:115200"
     live_send(fd, mut ws, commit)?
     live_read(fd, mut ws, mut preview, 5u64)?
     assert std.json.Cursor.new(preview[3]).field("item_id")?.as_str()? == preview_id
@@ -113,6 +115,40 @@ priv fn verify_live_socket(port: u16) needs { std.sys.Net, ApiMockAsrCtrl } fail
     assert ApiMockAsrCtrl.wait_slow_release()
     live_read(fd, mut ws, mut preview, 6u64)?
     assert std.json.Cursor.new(preview[5]).field("type")?.as_str()? == "input_audio_buffer.cleared"
+
+    // Streaming state is per item, and each preview consumes only new audio.
+    ApiMockAsrCtrl.set_mode(7u64)
+    live_send(fd, mut ws, update)?
+    let stream: Vec<str> = []
+    live_read(fd, mut ws, mut stream, 1u64)?
+    for count in 2u64..4u64 {
+        live_send(fd, mut ws, append)?
+        live_read(fd, mut ws, mut stream, count)?
+    }
+    assert std.json.Cursor.new(stream[1]).field("transcript")?.as_str()? == "stream:19200"
+    assert std.json.Cursor.new(stream[2]).field("transcript")?.as_str()? == "stream:38400"
+    live_send(fd, mut ws, r#"{"type":"input_audio_buffer.clear"}"#)?
+    live_send(fd, mut ws, append)?
+    live_read(fd, mut ws, mut stream, 5u64)?
+    assert std.json.Cursor.new(stream[4]).field("transcript")?.as_str()? == "stream:19200"
+    live_send(fd, mut ws, commit)?
+    live_read(fd, mut ws, mut stream, 7u64)?
+    assert std.json.Cursor.new(stream[6]).field("transcript")?.as_str()? == "ok:19200"
+
+    // A blocked final pass must still allow previews for the next item.
+    ApiMockAsrCtrl.set_mode(2u64)
+    let short = std.enc.base64_str(pcm.view_range(0, 4800), .Standard)
+    live_send(fd, mut ws, "{\"type\":\"input_audio_buffer.append\",\"audio\":\"$short\"}")?
+    live_send(fd, mut ws, commit)?
+    assert ApiMockAsrCtrl.wait_slow_entered()
+    live_send(fd, mut ws, append)?
+    live_read(fd, mut ws, mut stream, 9u64)?
+    assert std.json.Cursor.new(stream[8]).field("transcript")?.as_str()? == "stream:19200"
+    ApiMockAsrCtrl.release_slow()
+    live_read(fd, mut ws, mut stream, 10u64)?
+    assert std.json.Cursor.new(stream[9]).field("transcript")?.as_str()? == "slow-done"
+    live_send(fd, mut ws, r#"{"type":"input_audio_buffer.clear"}"#)?
+    live_read(fd, mut ws, mut stream, 11u64)?
 
     // A slow inference must not prevent acknowledgement or cancellation on disconnect.
     ApiMockAsrCtrl.set_mode(3u64)
@@ -131,7 +167,7 @@ test "realtime WebSocket upgrades and transcribes PCM on a pause" {
         defer loopback_fixture_close(move fix)
         scope {
             let srv = fork {
-                provide { TestTranscriber } {
+                provide { TestTranscriber(true) } {
                     loopback_run_server(fix, TestLlmServerOpts { asr_enabled: true })
                 }
             }
@@ -147,4 +183,90 @@ test "realtime upgrade requires an unambiguous transcription intent" {
     assert live_transcription_query(b"intent=transcription&model=whisper-1")
     assert !live_transcription_query(b"model=whisper-1")
     assert !live_transcription_query(b"intent=transcription&intent=conversation")
+}
+
+priv layer XasrTestTranscriber(files: bool): asr.Backend {
+    fn model_id() -> str { if files { asr.XASR_MODEL_ID } else { "" } }
+    fn live_model_id() -> str { asr.XASR_MODEL_ID }
+
+    fn transcribe(pcm: [u8], _language: str, _mode: str, _cancelled: () -> bool, _preview: bool) -> str fails { asr.Error } {
+        "xasr:${pcm.len()}"
+    }
+}
+
+priv fn verify_xasr_routes(port: u16, files: bool) needs { std.sys.Net } fails { std.sys.IoError, http.BadReply, http.BodyTooLarge, http.WsError, std.json.Bad, std.Malformed } {
+    let rh = test_get(port, "/health")?
+    assert rh.status == 200u16
+    let hc = std.json.Cursor.new(rh.body.view_of())
+    assert hc.field("asr_ok")?.as_bool()?
+    assert hc.field("asr_live_model")?.as_str()? == asr.XASR_MODEL_ID
+    if files {
+        assert hc.field("asr_backend")?.as_str()? == "cuda"
+        assert hc.field("asr_model")?.as_str()? == asr.XASR_MODEL_ID
+    } else {
+        assert hc.get_field("asr_model")?.is_none()
+    }
+
+    let rm = test_get(port, "/v1/models")?
+    assert rm.status == 200u16
+    let mc = std.json.Cursor.new(rm.body.view_of())
+    assert mc.field("data")?.index(1u64)?.field("id")?.as_str()? == asr.XASR_MODEL_ID
+    assert (try mc.field("data")?.index(2u64)).is_err()
+
+    if files {
+        let wav = pcm_wav(320u32)
+        for model in [asr.XASR_MODEL_ID, asr.DEFAULT_MODEL_ID, "whisper-1", ""] {
+            let body = build_multipart_wav("----x1", model, wav.view_of())
+            let resp = post_asr_multipart(port, "----x1", body.view_of())?
+            assert resp.status == 200u16
+            assert std.text.from_utf8_slice(resp.body.view_of())? == r#"{"text":"xasr:320"}"#
+        }
+        let bad_model = build_multipart_wav("----x2", "unknown-asr", wav.view_of())
+        assert post_asr_multipart(port, "----x2", bad_model.view_of())?.status == 404u16
+    } else {
+        assert test_options(port, "/v1/audio/transcriptions")?.status == 404u16
+        assert post_asr_multipart(port, "----live", b"")?.status == 404u16
+    }
+
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let ws = http.WsClient.connect("localhost", "/v1/realtime?intent=transcription", [9u8; 16], [], .Some("realtime"), http.WsClientConfig {})?
+    std.sys.Net.send(fd, ws.tx_view())?
+    ws.consume_tx(ws.tx_view().len())
+    let msgs: Vec<str> = []
+    live_read(fd, mut ws, mut msgs, 1u64)?
+    let created = std.json.Cursor.new(msgs[0])
+    assert created.field("type")?.as_str()? == "session.created"
+    assert created.field("session")?.field("audio")?.field("input")?.field("transcription")?.field("model")?.as_str()? == asr.XASR_MODEL_ID
+
+    // Preserves x-asr-zh-en when model is omitted, accepts legacy Cohere and OpenAI aliases, rejects unknown.
+    live_send(fd, mut ws, r#"{"type":"session.update","session":{"live_preview":true,"turn_detection":null}}"#)?
+    live_send(fd, mut ws, r#"{"type":"session.update","session":{"audio":{"input":{"transcription":{"model":"cohere-transcribe-2.0","language":"zh"}}}}}"#)?
+    live_send(fd, mut ws, r#"{"type":"session.update","session":{"audio":{"input":{"transcription":{"model":"x-asr-zh-en","language":"en"}}}}}"#)?
+    live_send(fd, mut ws, r#"{"type":"session.update","session":{"audio":{"input":{"transcription":{"model":"unknown"}}}}}"#)?
+    live_read(fd, mut ws, mut msgs, 5u64)?
+    assert std.json.Cursor.new(msgs[1]).field("session")?.field("audio")?.field("input")?.field("transcription")?.field("model")?.as_str()? == asr.XASR_MODEL_ID
+    assert std.json.Cursor.new(msgs[2]).field("session")?.field("audio")?.field("input")?.field("transcription")?.field("model")?.as_str()? == asr.DEFAULT_MODEL_ID
+    assert std.json.Cursor.new(msgs[3]).field("session")?.field("audio")?.field("input")?.field("transcription")?.field("model")?.as_str()? == asr.XASR_MODEL_ID
+    assert std.json.Cursor.new(msgs[4]).field("type")?.as_str()? == "error"
+}
+
+test "X-ASR backend model routing updates health, models, multipart, and realtime defaults" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        for files in [true, false] {
+            let fix = loopback_fixture_new(make_test_tokenizer()?)?
+            defer loopback_fixture_close(move fix)
+            scope {
+                let srv = fork {
+                    provide { XasrTestTranscriber(files) } {
+                        loopback_run_server(fix, TestLlmServerOpts { asr_enabled: true })
+                    }
+                }
+                let result: Option<()> = try verify_xasr_routes(fix.port, files)
+                loopback_shutdown(fix)
+                std.tasks.Task.join_ok<()>(move srv)
+                assert result.is_some()
+            }
+        }
+    }
 }

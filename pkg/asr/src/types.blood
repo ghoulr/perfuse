@@ -1,6 +1,12 @@
 namespace asr
 
 pub const DEFAULT_MODEL_ID: str = "cohere-transcribe-2.0"
+pub const XASR_MODEL_ID: str = "x-asr-zh-en"
+
+// Other models validate against their loaded language vocabulary during decode.
+pub fn supports_language(model: str, language: str) -> bool {
+    model != XASR_MODEL_ID || xasr_language(language)
+}
 
 @derive(Show)
 pub enum Error {
@@ -9,15 +15,28 @@ pub enum Error {
     Unavailable { msg: str }
 }
 
+@derive(Copy, Eq)
+pub enum PreviewMode {
+    Snapshot
+    Incremental { first_ms: u64, step_ms: u64 }
+}
+
 /// Decodes validated 16 kHz mono PCM16 on the ASR worker.
 pub shareable service Backend default Disabled {
-    fn transcribe(pcm: [u8], language: str, mode: str, cancelled: () -> bool) -> str fails { Error }
+    fn model_id() -> str { DEFAULT_MODEL_ID }
+    fn live_model_id() -> str { "" }
+    fn preview_mode() -> PreviewMode { .Snapshot }
+    fn cpu(live: bool) -> bool { false }
+    fn transcribe(pcm: [u8], language: str, mode: str, cancelled: () -> bool, preview: bool) -> str fails { Error }
     fn is_healthy() -> bool { true }
+    fn preview(mut state: PreviewState, pcm: [u8], cancelled: () -> bool) -> str fails { Error } {
+        fail Error.Unavailable { msg: "streaming preview is disabled" }
+    }
     fn segment_active() -> bool { false }
 }
 
 pub layer Disabled: Backend {
-    fn transcribe(_pcm: [u8], _language: str, _mode: str, _cancelled: () -> bool) -> str fails { Error } {
+    fn transcribe(_pcm: [u8], _language: str, _mode: str, _cancelled: () -> bool, preview: bool) -> str fails { Error } {
         fail Error.Unavailable { msg: "ASR is not enabled" }
     }
     fn is_healthy() -> bool { false }

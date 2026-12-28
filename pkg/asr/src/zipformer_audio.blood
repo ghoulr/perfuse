@@ -1,0 +1,190 @@
+namespace asr
+
+// Kaldi-compatible 25 ms Povey windows, 10 ms stride, 512-point radix-2 FFT.
+priv struct Filterbank {
+    window: Vec<f32>
+    cosine: Vec<f32>
+    sine: Vec<f32>
+    filters: Vec<MelBand>
+}
+
+priv struct MelBand {
+    start: u64
+    weights: Vec<f32>
+}
+
+priv fn mel(hz: f32) -> f32 { 1127.0f32 * (1.0f32 + hz / 700.0f32).ln() }
+
+priv fn make_filterbank() -> Filterbank {
+    let window = zeros(400)
+    let cosine = zeros(256)
+    let sine = zeros(256)
+    for i in 0u64..400u64 {
+        let angle = std.f64.TAU * i.to_f64() / 399.0
+        window[i] = (0.5 - 0.5 * angle.cos()).pow(0.85).to_f32()
+    }
+    for i in 0u64..256u64 {
+        let angle = -std.f64.TAU * i.to_f64() / 512.0
+        cosine[i] = angle.cos().to_f32()
+        sine[i] = angle.sin().to_f32()
+    }
+    let filters: Vec<MelBand> = []
+    let low = mel(20.0f32)
+    let step = (mel(7600.0f32) - low) / 81.0f32
+    for i in 0u64..80u64 {
+        let left = low + step * i.to_f32()
+        let center = low + step * (i + 1).to_f32()
+        let right = low + step * (i + 2).to_f32()
+        let band = MelBand { start: 0u64, weights: [] }
+        for k in 0u64..256u64 {
+            let freq = mel(k.to_f32() * 31.25f32)
+            if freq <= left || freq >= right { continue }
+            if band.weights.is_empty() { band.start = k }
+            band.weights.push(if freq <= center { (freq - left) / (center - left) } else { (right - freq) / (right - center) })
+        }
+        filters.push(move band)
+    }
+    Filterbank { window, cosine, sine, filters }
+}
+
+priv fn Filterbank.power(bank: Filterbank, samples: [f32], mut real: [f32]) {
+    let imag = [0.0f32; 512]
+    let mean = 0.0f32
+    for v in samples { mean += v }
+    mean /= 400.0f32
+    let prev = samples[0] - mean
+    let rev = 0u64
+    for i in 0u64..400u64 {
+        let v = samples[i] - mean
+        real[rev] = (v - 0.97f32 * prev) * bank.window[i]
+        prev = v
+        let bit = 256u64
+        while (rev & bit) != 0u64 {
+            rev ^= bit
+            bit >>= 1
+        }
+        rev ^= bit
+    }
+    let half = 1u64
+    while half < 512u64 {
+        for i in 0u64..256u64 {
+            let k = i % half
+            let a = i * 2 - k
+            let b = a + half
+            let tw = k * 256 / half
+            let re = real[b] * bank.cosine[tw] - imag[b] * bank.sine[tw]
+            let im = real[b] * bank.sine[tw] + imag[b] * bank.cosine[tw]
+            real[b] = real[a] - re
+            imag[b] = imag[a] - im
+            real[a] += re
+            imag[a] += im
+        }
+        half *= 2
+    }
+    for i in 0u64..256u64 { real[i] = real[i] * real[i] + imag[i] * imag[i] }
+}
+
+priv fn log_mel_frames(bank: Filterbank, pcm: [u8], first: bool) -> Vec<f32> {
+    let samples = zeros(4880)
+    for i in 0u64..4880u64 {
+        let pos = if !first { i } else if i < 120 { 119u64 - i } else { i - 120 }
+        let raw = std.bytes.load_u16_le(pcm, pos * 2).to_i32()
+        samples[i] = (if raw >= 32768 { raw - 65536 } else { raw }).to_f32() / 32768.0f32
+    }
+    let out = Vec.with_capacity<f32>(29u64 * 80)
+    for frame in 0u64..29u64 {
+        let power = [0.0f32; 512]
+        let start = frame * 160
+        bank.power(samples.view_of()[start..start + 400], mut power)
+        for band in bank.filters {
+            let energy = 0.0f32
+            for i in 0u64..band.weights.len() { energy += power[band.start + i] * band.weights[i] }
+            out.push(std.f32.max(energy, std.f32.EPSILON).ln())
+        }
+    }
+    out
+}
+
+// A 29-frame window becomes 11 frames after the three unpadded time convolutions.
+@overflow(wrap)
+priv fn subsample_conv(w: Weights, mut cursor: u64, x: [f32], width: u64, channels: u64, outputs: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let rows = x.len() / (width * channels)
+    let height = if channels == 8 { (rows - 1) / 2 } else { rows - 2 }
+    let cols = if channels == 1 { width } else { (width - 1) / 2 }
+    let patches = zeros(height * cols * channels * 9)
+    for t in 0u64..height {
+        let row = if channels == 8 { t * 2 } else { t }
+        for f in 0u64..cols {
+            for k in 0u64..9u64 {
+                let col = if channels == 1 { f + k % 3 } else { f * 2 + k % 3 + 1 }
+                if col == 0 || col > width { continue }
+                let src = ((row + k / 3) * width + col - 1) * channels
+                let dst = ((t * cols + f) * 9 + k) * channels
+                for c in 0u64..channels { patches[dst + c] = x[src + c] }
+            }
+        }
+    }
+    let y = project(w, projection(mut cursor, channels * 9, outputs), patches.view_of())
+    activate(mut y, false)
+    y
+}
+
+@overflow(wrap)
+priv fn embed_depthwise(w: Weights, mut cursor: u64, x: [f32], mut history: Vec<f32>) -> Vec<f32> {
+    let kernel = tensor(mut cursor, 128 * 49)
+    let bias = tensor(mut cursor, 128)
+    let joined = with_history(mut history, x, 3 * 2432, 8 * 2432)
+    let y = zeros(8 * 2432)
+    // Transpose once per chunk to stream across all channels of a frequency bin.
+    let weights = zeros(49 * 128)
+    for k in 0u64..49u64 {
+        for c in 0u64..128u64 { weights[k * 128 + c] = weight_at(w, kernel + c * 49 + k) }
+    }
+    for i in 0u64..152u64 {
+        for c in 0u64..128u64 { y[i * 128 + c] = weight_at(w, bias + c) }
+        for k in 0u64..49u64 {
+            let f = i % 19 + k % 7
+            if f < 3 || f >= 22 { continue }
+            let pos = ((i / 19 + k / 7) * 19 + f - 3) * 128
+            for c in 0u64..128u64 {
+                y[i * 128 + c] += joined[pos + c] * weights[k * 128 + c]
+            }
+        }
+    }
+    y
+}
+
+@overflow(wrap)
+priv fn embed_frames(w: Weights, mut cursor: u64, frames: [f32], mut history: Vec<f32>) -> Vec<f32> needs { std.tasks.Tasks } {
+    let first = subsample_conv(w, mut cursor, frames, 80, 1, 8)
+    let second = subsample_conv(w, mut cursor, first.view_of(), 80, 8, 32)
+    let residual = subsample_conv(w, mut cursor, second.view_of(), 39, 32, 128)
+    let depth = embed_depthwise(w, mut cursor, residual.view_of(), mut history)
+    let expanded = project(w, projection(mut cursor, 128, 384), depth.view_of())
+    activate(mut expanded, true)
+    let branch = project(w, projection(mut cursor, 384, 128), expanded.view_of())
+    let flat = zeros(8 * 2432)
+    for i in 0u64..flat.len() {
+        let j = i / 2432 * 2432 + i % 19 * 128 + i / 19 % 128
+        flat[i] = residual[j] + branch[j]
+    }
+    let out = project(w, projection(mut cursor, 2432, 192), flat.view_of())
+    let bias = tensor(mut cursor, 192)
+    let scale = tensor(mut cursor, 1)
+    bias_norm(w, bias, scale, mut out, 192)
+    out
+}
+
+test "X-ASR Fbank reflects only the first edge of a 4 kHz tone" {
+    let pcm = std.bytes.Bytes.new()
+    for _ in 0u64..1220u64 {
+        for sample in [0u16, 8192u16, 0u16, 57344u16] { pcm.push_u16_le(sample) }
+    }
+    let bank = make_filterbank()
+    let first = log_mel_frames(bank, pcm.view_of()[..9520], true)
+    let next = log_mel_frames(bank, pcm.view_of(), false)
+    // Reference log energies from a double-precision DFT and mel triangles.
+    assert (first[61] - 7.473227f32).abs() < 0.001f32
+    assert (next[61] - 7.611755f32).abs() < 0.001f32
+    for i in 0u64..(13u64 * 80) { assert first[16 * 80 + i] == next[i] }
+}

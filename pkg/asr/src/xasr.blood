@@ -1,0 +1,35 @@
+namespace asr
+
+pub fn xasr_language(language: str) -> bool {
+    language.is_empty() || language == "auto" || language == "zh" || language == "en"
+}
+
+priv fn xasr_cjk(c: u32) -> bool {
+    (c >= 0x3400 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff)
+        || (c >= 0x3000 && c <= 0x303f) || (c >= 0xff01 && c <= 0xff65)
+        || (c >= 0x2018 && c <= 0x201d)
+}
+
+/// X-ASR emits word boundaries before individual Chinese characters and punctuation.
+pub fn xasr_text(raw: str) -> str {
+    let text = ""
+    let space = false
+    let previous_cjk = false
+    for c: u32 in raw.chars() {
+        if c == 32 { space = true; continue }
+        let cjk = xasr_cjk(c)
+        if space && !text.is_empty() && !(previous_cjk && cjk)
+            && !(c < 128 && ",.!?;:%)]}".contains(std.text.from_scalar(c))) {
+            std.text.push(mut text, " ")
+        }
+        std.text.push_scalar(mut text, c)
+        previous_cjk = cjk
+        space = false
+    }
+    text
+}
+
+test "X-ASR normalizes token boundaries without merging English words" {
+    assert xasr_text(" 你 好 ， 世 界 。 Hello world ! ") == "你好，世界。 Hello world!"
+    assert xasr_text(" 用 OpenAI 做 ASR") == "用 OpenAI 做 ASR"
+}

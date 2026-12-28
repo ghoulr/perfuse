@@ -252,8 +252,19 @@ priv fn wait_asr_cancel(cancelled: () -> bool) -> bool needs { std.sys.Clock, Ap
     false
 }
 
-priv layer TestTranscriber: asr.Backend needs { ApiMockAsrCtrl, std.sys.Clock } {
-    fn transcribe(pcm: [u8], language: str, mode: str, cancelled: () -> bool) -> str fails { asr.Error } {
+priv layer TestTranscriber(enable_live: bool): asr.Backend needs { ApiMockAsrCtrl, std.sys.Clock } {
+    fn live_model_id() -> str { if enable_live { asr.XASR_MODEL_ID } else { "" } }
+    // An incremental backend need not run on the CPU.
+    fn preview_mode() -> asr.PreviewMode {
+        if ApiMockAsrCtrl.mode() == 7u64 { .Incremental { first_ms: 600, step_ms: 600 } } else { .Snapshot }
+    }
+
+    fn preview(mut state: asr.PreviewState, pcm: [u8], _cancelled: () -> bool) -> str fails { asr.Error } {
+        state.pcm.push_bytes(pcm)
+        "stream:${state.pcm.len()}"
+    }
+
+    fn transcribe(pcm: [u8], language: str, mode: str, cancelled: () -> bool, preview: bool) -> str fails { asr.Error } {
         asr.validate_segment_pcm16(pcm)?
         let call_n = ApiMockAsrCtrl.bump_calls()
         match ApiMockAsrCtrl.mode() {
@@ -284,7 +295,7 @@ priv layer TestTranscriber: asr.Backend needs { ApiMockAsrCtrl, std.sys.Clock } 
                 }
                 fail asr.Error.Unavailable { msg: "disconnect not observed" }
             }
-            _ => "ok:${pcm.len()}"
+            _ => if preview { "draft:${pcm.len()}" } else { "ok:${pcm.len()}" }
         }
     }
 }
@@ -587,7 +598,7 @@ test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps
             }
 
             let t_api = fork {
-                provide { TestTranscriber } {
+                provide { TestTranscriber(false) } {
                     loopback_run_server(fix, TestLlmServerOpts {
                         protocol: ChatProtocol.from_kind(.Qwen4XmlTools),
                         model_id: "qwen4-35b-a3b",
@@ -605,6 +616,9 @@ test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps
                 assert h1c.field("llm_ok")?.as_bool()?
                 assert h1c.field("asr_ok")?.as_bool()?
                 assert h1c.field("asr_backend")?.as_str()? == "cuda"
+                assert h1c.field("asr_model")?.as_str()? == asr.DEFAULT_MODEL_ID
+                assert h1c.get_field("asr_live_model")?.is_none()
+                assert test_get(fix.port, "/v1/realtime?intent=transcription")?.status == 404u16
 
                 let rm = test_get(fix.port, "/v1/models")?
                 assert rm.status == 200u16
@@ -618,13 +632,15 @@ test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps
                 assert ropt.status == 204u16
                 assert http.reply_header(ropt, "Access-Control-Allow-Origin")? == "*"
 
-                // Valid multipart transcription + multi-segment language/mode (json & text) + mid-stream 503.
+                // Valid multipart transcription + OpenAI alias + multi-segment language/mode (json & text) + mid-stream 503.
                 ApiMockAsrCtrl.set_mode(0u64)
                 let small = pcm_wav(320u32)
                 let small_body = build_multipart_wav("----t1", asr.DEFAULT_MODEL_ID, small.view_of())
                 let r_ok = post_asr_multipart(fix.port, "----t1", small_body.view_of())?
                 assert r_ok.status == 200u16
                 assert std.text.from_utf8_slice(r_ok.body.view_of())? == r#"{"text":"ok:320"}"#
+                let alias_body = build_multipart_wav("----a1", "whisper-1", small.view_of())
+                assert post_asr_multipart(fix.port, "----a1", alias_body.view_of())?.status == 200u16
 
                 // Single >1 MiB multi-segment WAV (35 s + 1 sample) covers >1 MiB body framing,
                 // language/mode forwarding, json/text formats, mid-stream 503, and inter-segment cancel.
@@ -666,6 +682,8 @@ test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps
                 assert test_post(fix.port, "/v1/audio/transcriptions", "application/json", b"{}")?.status == 400u16
                 let r_nf_body = build_multipart_wav("----t2", "wrong-asr", b"RIFF")
                 assert post_asr_multipart(fix.port, "----t2", r_nf_body.view_of())?.status == 404u16
+                let r_xasr_body = build_multipart_wav("----t3", asr.XASR_MODEL_ID, small.view_of())
+                assert post_asr_multipart(fix.port, "----t3", r_xasr_body.view_of())?.status == 404u16
 
                 let malformed = build_multipart_wav("----t1", asr.DEFAULT_MODEL_ID, b"RIFF")
                 assert post_asr_multipart(fix.port, "----t1", malformed.view_of())?.status == 400u16

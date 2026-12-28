@@ -389,15 +389,24 @@ pub fn encode_error_json(message: str, err_type: str, code: str) -> str {
     w.finish()
 }
 
-pub fn encode_models_json(model_id: str, created: u64, asr_enabled: bool = false) -> str {
+pub fn encode_models_json(
+    model_id: str,
+    created: u64,
+    asr_enabled: bool = false,
+    asr_model_id: str = asr.DEFAULT_MODEL_ID,
+    live_model_id: str = "",
+) -> str {
     let w = std.json.Writer.with_capacity(256u64)
     w.begin_object()
     w.field_str("object", "list")
     w.key("data")
     w.begin_array()
     append_model(mut w, model_id, created)
-    if asr_enabled {
-        append_model(mut w, asr.DEFAULT_MODEL_ID, created)
+    if asr_enabled && !asr_model_id.is_empty() {
+        append_model(mut w, asr_model_id, created)
+    }
+    if asr_enabled && !live_model_id.is_empty() && live_model_id != asr_model_id {
+        append_model(mut w, live_model_id, created)
     }
     w.end_array()
     w.end_object()

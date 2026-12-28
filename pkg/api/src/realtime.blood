@@ -16,10 +16,12 @@ priv struct LiveResult {
 priv linear struct LiveJob {
     item: u64
     pass: LivePass
+    incremental: bool
     pcm: std.bytes.Bytes
     language: str
     id: str
     replies: std.sync.Shared<std.sync.Channel<LiveResult>>
+    stream: std.sync.Shared<std.sync.Mutex<asr.PreviewState>>
     current: std.sync.Shared<std.sync.Atomic<u64>>
 }
 
@@ -28,7 +30,8 @@ priv fn live_release(move replies: std.sync.Shared<std.sync.Channel<LiveResult>>
 }
 
 priv fn live_drop_job(move job: LiveJob) {
-    let LiveJob { replies, current, .. } = move job
+    let LiveJob { replies, current, stream, .. } = move job
+    std.sync.Shared.release_mutex(move stream)
     std.sync.Shared.release_atomic(move current)
     live_release(move replies)
 }
@@ -39,18 +42,24 @@ priv fn LiveJob.stale(job: LiveJob) -> bool {
     })
 }
 
+priv fn live_decode(job: LiveJob, cancelled: () -> bool) -> Result<str, asr.Error> needs { asr.Backend } {
+    if cancelled() { return .Err(.Unavailable { msg: "ASR request cancelled" }) }
+    if job.incremental {
+        return std.sync.Shared.with_mutex(job.stream, { mut state =>
+            try asr.Backend.preview(mut state, job.pcm.view_of(), cancelled)
+        })
+    }
+    try asr.transcribe_pcm16(job.pcm.view_of(), job.language, "clean", cancelled, job.pass is .Preview)
+}
+
 priv fn live_infer(jobs: std.sync.Channel<LiveJob>) needs { asr.Backend } {
     while (try jobs.recv()) is .Ok(job) {
         defer live_drop_job(move job)
         std.sync.Shared.with<std.sync.Channel<LiveResult>, ()>(job.replies, { ch =>
             if !ch.is_closed() && !jobs.is_closed() {
-                let result: Result<str, asr.Error> = if job.stale() {
-                    .Err(.Unavailable { msg: "ASR request cancelled" })
-                } else {
-                    try asr.transcribe_pcm16(job.pcm.view_of(), job.language, "clean", { =>
-                        ch.is_closed() || jobs.is_closed() || std.tasks.scope_cancelled() || job.stale()
-                    })
-                }
+                let result = live_decode(job, { =>
+                    ch.is_closed() || jobs.is_closed() || std.tasks.scope_cancelled() || job.stale()
+                })
                 if ch.try_send(LiveResult { id: job.id.clone(), pass: job.pass, result }).is_err() { ch.close() }
             }
         })
@@ -59,6 +68,7 @@ priv fn live_infer(jobs: std.sync.Channel<LiveJob>) needs { asr.Backend } {
 
 priv linear struct LiveSession {
     replies: std.sync.Shared<std.sync.Channel<LiveResult>>
+    stream: std.sync.Shared<std.sync.Mutex<asr.PreviewState>>
     current: std.sync.Shared<std.sync.Atomic<u64>>
     id: str
     beta: bool
@@ -69,6 +79,8 @@ priv linear struct LiveSession {
     item: u64 = 0u64
     previous: str = ""
     preview_pending: bool = false
+    preview_mode: asr.PreviewMode = .Snapshot
+    last_preview: str = ""
 }
 
 priv fn LiveSession.emit(mut s: LiveSession, kind: str, fields: str = "") {
@@ -91,23 +103,31 @@ priv fn LiveSession.reject(mut s: LiveSession, msg: str, event_id: str, code: st
 priv fn LiveSession.item_id(s: LiveSession) -> str { "item_${s.id}_${s.item}" }
 
 priv fn LiveSession.advance_item(mut s: LiveSession) {
+    if s.preview_mode is .Incremental { .. } {
+        std.sync.Shared.release_mutex(std.mem.replace(mut s.stream, std.sync.Shared.new_mutex(asr.PreviewState.new())))
+        s.last_preview = ""
+    }
     s.item += 1u64
     let item = s.item
     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(s.current, { a => a.store(item, std.sync.Ordering.Release) })
 }
 
-priv fn LiveSession.transcribe(mut s: LiveSession, move pcm: std.bytes.Bytes, jobs: std.sync.Channel<LiveJob>) {
+priv fn LiveSession.transcribe(mut s: LiveSession, move pcm: std.bytes.Bytes, finals: std.sync.Channel<LiveJob>) {
     let id = s.item_id()
     let pass = if s.config.preview { LivePass.Final } else { LivePass.Standard }
     let prev = if s.previous.is_empty() { "null" } else { std.json.encode(s.previous) }
     s.emit("input_audio_buffer.committed", ",\"item_id\":\"$id\",\"previous_item_id\":$prev")
     s.previous = id.clone()
     s.advance_item()
-    s.submit(move pcm, jobs, id, pass)
+    s.submit(move pcm, finals, id, pass)
 }
 
 priv fn LiveSession.submit(mut s: LiveSession, move pcm: std.bytes.Bytes, jobs: std.sync.Channel<LiveJob>, id: str, pass: LivePass) {
-    match jobs.try_send(LiveJob { item: s.item, current: s.current.share(), pcm, pass, id: id.clone(), language: s.config.language.clone(), replies: s.replies.share() }) {
+    let incremental = s.preview_mode is .Incremental { .. } && pass is .Preview
+    match jobs.try_send(LiveJob {
+        incremental, stream: s.stream.share(), item: s.item, current: s.current.share(),
+        pcm, pass, id: id.clone(), language: s.config.language.clone(), replies: s.replies.share(),
+    }) {
         .Ok(()) => ()
         .Err(err) => {
             let job = match move err {
@@ -130,6 +150,10 @@ priv fn live_result(mut s: LiveSession, reply: LiveResult) {
     let kind = "conversation.item.input_audio_transcription"
     match reply.result {
         .Ok(text) => {
+            if reply.pass is .Preview && s.preview_mode is .Incremental { .. } {
+                if text.is_empty() || text == s.last_preview { return }
+                s.last_preview = text.clone()
+            }
             let encoded = std.json.encode(text)
             if reply.pass is .Preview {
                 s.emit("${kind}.preview", "$fields,\"transcript\":$encoded")
@@ -153,7 +177,16 @@ priv fn live_result(mut s: LiveSession, reply: LiveResult) {
     }
 }
 
-priv fn LiveSession.append(mut s: LiveSession, encoded: str, jobs: std.sync.Channel<LiveJob>) fails { Error } {
+priv fn live_try_preview(mut s: LiveSession, previews: std.sync.Channel<LiveJob>) {
+    if s.preview_pending { return }
+    if s.audio.preview(s.preview_mode) is .Some(snapshot) {
+        s.preview_pending = true
+        let id = s.item_id()
+        s.submit(move snapshot, previews, id, .Preview)
+    }
+}
+
+priv fn LiveSession.append(mut s: LiveSession, encoded: str, finals: std.sync.Channel<LiveJob>, previews: std.sync.Channel<LiveJob>) fails { Error } {
     let data = std.enc.base64_decode_vec(encoded, .Standard) ?? fail Error.BadRequest { msg: "invalid base64 audio" }
     if data.is_empty() || data.len() % 2u64 != 0u64 {
         fail Error.BadRequest { msg: "expected nonempty PCM16 samples" }
@@ -164,17 +197,11 @@ priv fn LiveSession.append(mut s: LiveSession, encoded: str, jobs: std.sync.Chan
     }
     s.audio.append(data.view_of())
     if s.config.preview {
-        if !s.preview_pending && jobs.len() < LIVE_QUEUE_SIZE / 2 {
-            if s.audio.preview() is .Some(snapshot) {
-                s.preview_pending = true
-                let id = s.item_id()
-                s.submit(move snapshot, jobs, id, .Preview)
-            }
-        }
+        live_try_preview(mut s, previews)
         return
     }
     if !s.config.vad { return }
-    while !jobs.is_closed() {
+    while !finals.is_closed() {
         match s.audio.next(s.config.threshold, s.config.silence_ms, s.config.prefix_ms) {
             .Waiting => break
             .Started { start_ms } => {
@@ -182,30 +209,35 @@ priv fn LiveSession.append(mut s: LiveSession, encoded: str, jobs: std.sync.Chan
             }
             .Stopped { end_ms, pcm } => {
                 s.emit("input_audio_buffer.speech_stopped", ",\"item_id\":\"${s.item_id()}\",\"audio_end_ms\":$end_ms")
-                s.transcribe(move pcm, jobs)
+                s.transcribe(move pcm, finals)
             }
         }
     }
 }
 
-priv fn LiveSession.handle(mut s: LiveSession, event: std.json.Cursor, jobs: std.sync.Channel<LiveJob>)
-    fails { Error, std.json.Bad }
+priv fn LiveSession.handle(mut s: LiveSession, event: std.json.Cursor, finals: std.sync.Channel<LiveJob>, previews: std.sync.Channel<LiveJob>)
+    needs { asr.Backend } fails { Error, std.json.Bad }
 {
     let kind = event.field("type")?.as_str()?
     match kind {
         "session.update" | "transcription_session.update" => {
-            let cfg = live_config_update(s.config, event)?
+            let cfg = live_config_update(s.config, event, asr.Backend.live_model_id(), asr.Backend.model_id())?
             if cfg.vad != s.config.vad || cfg.preview != s.config.preview {
                 if s.audio.speaking() || (!s.config.vad && s.audio.pending_bytes() > 0u64) {
                     fail Error.BadRequest { msg: "commit or clear audio before changing turn detection" }
                 }
                 s.audio.clear()
             }
+            let mode = if cfg.preview { asr.Backend.preview_mode() } else { asr.PreviewMode.Snapshot }
+            if mode != s.preview_mode && s.audio.pending_bytes() > 0u64 {
+                fail Error.BadRequest { msg: "commit or clear audio before changing preview backend" }
+            }
+            s.preview_mode = mode
             s.config = cfg
             s.beta = kind == "transcription_session.update"
             live_describe(mut s, "updated")
         }
-        "input_audio_buffer.append" => s.append(event.field("audio")?.as_str()?, jobs)?
+        "input_audio_buffer.append" => s.append(event.field("audio")?.as_str()?, finals, previews)?
         "input_audio_buffer.commit" => {
             // VAD keeps a silence prefix after committing a turn. A final client
             // commit must not turn that prefix into a second transcription.
@@ -214,7 +246,7 @@ priv fn LiveSession.handle(mut s: LiveSession, event: std.json.Cursor, jobs: std
                 return
             }
             let pcm = s.audio.commit()
-            s.transcribe(move pcm, jobs)
+            s.transcribe(move pcm, finals)
         }
         "input_audio_buffer.clear" => {
             if s.audio.speaking() || s.config.preview { s.advance_item() }
@@ -225,7 +257,7 @@ priv fn LiveSession.handle(mut s: LiveSession, event: std.json.Cursor, jobs: std
     }
 }
 
-priv fn live_message(mut s: LiveSession, bytes: [u8], jobs: std.sync.Channel<LiveJob>) {
+priv fn live_message(mut s: LiveSession, bytes: [u8], finals: std.sync.Channel<LiveJob>, previews: std.sync.Channel<LiveJob>) needs { asr.Backend } {
     let input = std.json.Cursor.new(bytes)
     if (try input.skip_value()).is_err() {
         s.reject("invalid JSON event", "")
@@ -237,7 +269,7 @@ priv fn live_message(mut s: LiveSession, bytes: [u8], jobs: std.sync.Channel<Liv
         s.reject("unexpected data after event", id)
         return
     }
-    s.handle(event, jobs) catch {
+    s.handle(event, finals, previews) catch {
         Error.BadRequest { msg } => s.reject(msg, id)
         std.json.Bad { .. } => s.reject("invalid realtime event", id)
         Error.NotFound { msg } => s.reject(msg, id)
