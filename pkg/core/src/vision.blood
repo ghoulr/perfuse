@@ -265,6 +265,10 @@ pub struct VisionSlice {
     pub _pad: u32 = 0u32
 }
 
+pub fn LoadedModel.vision_workspace_growth(m: LoadedModel, tokens: u32) -> u64 needs { ModelRunner } {
+    ModelRunner.vision_workspace_growth(m.handle, tokens)
+}
+
 pub fn LoadedModel.can_encode_image(m: LoadedModel) -> bool needs { ModelRunner } fails { EngineError } {
     ModelRunner.can_encode_image(m.handle)?
 }

@@ -5873,7 +5873,14 @@ struct Engine {
             ? static_cast<int>(std::max<size_t>(1, qsa_effective_cap / cfg.indexer_compress_ratio))
             : 0;
 
+        LaunchWindow window;
+        // Concurrent media kernels share the driver submission queue.
+        bool competing = false;
+#ifdef PERFUSE_NVJPEG
+        competing = st.text_priority;
+#endif
         for (uint32_t l = l_start; l < l_end; ++l) {
+            if (!capture && !decode_math && (competing || (T >= 256 && (l - l_start) % 4 == 0))) window.advance(st.stream);
             if (offload && l + 1 < l_end) prefetch_staged_layer(l + 1);
             if (run_async_prefetch) {
                 const int trig_kv = tiered_prefetch.trigger_kv_for_layer(static_cast<int>(l));

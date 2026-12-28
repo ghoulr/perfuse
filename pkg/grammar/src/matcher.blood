@@ -1,7 +1,7 @@
 namespace grammar
 
 priv const MAX_STACK_DEPTH: u16 = 64u16
-priv const MAX_CACHE_ENTRIES: u64 = 24u64
+priv const MAX_CACHE_ENTRIES: u64 = 48u64
 priv const MAX_EPS_VISITED: u64 = 4096u64
 
 @derive(Copy)
@@ -53,6 +53,7 @@ pub linear struct Matcher {
     priv dfs_frames: Vec<DfsFrame>
     priv dfs_raw: Vec<PdaThread>
     priv dfs_work: Vec<PdaThread>
+    priv scratch_mask: Vec<u32>
 }
 
 priv fn pack_frame_key(parent: u32, ret_node: u32) -> u64 {
@@ -404,6 +405,7 @@ pub fn Matcher.new(move vocab: std.sync.Shared<VocabIndex>, move grammar: Compil
         dfs_frames: [],
         dfs_raw: [],
         dfs_work,
+        scratch_mask: [],
     }
 }
 
@@ -443,13 +445,70 @@ pub fn Matcher.rollback(mut m: Matcher, cp: Checkpoint) {
     m.threads = cp.threads.clone()
 }
 
+priv fn is_eos_token(m: Matcher, token_id: u32) -> bool {
+    std.sync.Shared.with<VocabIndex, bool>(m.vocab, { v =>
+        for e in v.eos_ids {
+            if e == token_id { return true }
+        }
+        false
+    })
+}
+
+priv fn find_cache_entry(m: Matcher) -> Option<u64> {
+    for i in 0u64..m.cache.len() {
+        if m.cache[i].can_accept == m.can_accept && threads_equal(m.cache[i].threads.view_of(), m.threads.view_of()) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns `.Some(token_id)` iff `mask` (optionally ORed with `extra_tok`) allows
+/// exactly one token ID in `0..vocab_size`.
+priv fn unique_allowed_token(mask: [u32], vocab_size: u32, extra_tok: Option<u32> = .None) -> Option<u32> {
+    let words = mask.len()
+    let has_extra = extra_tok is .Some(_)
+    let extra_id = extra_tok ?? 0u32
+    let extra_valid = has_extra && extra_id < vocab_size
+    let extra_word = (extra_id >> 5u32).to_u64()
+    let extra_bit = 1u32 << (extra_id & 31u32)
+
+    let found = false
+    let found_id = 0u32
+    for wi in 0u64..words {
+        let base = wi * 32u64
+        if base >= vocab_size.to_u64() { break }
+        let w = mask[wi]
+        if extra_valid && wi == extra_word {
+            w = w | extra_bit
+        }
+        let rem = vocab_size.to_u64() - base
+        if rem < 32u64 {
+            w = w & ((1u32 << rem.to_u32()) - 1u32)
+        }
+        if w == 0u32 { continue }
+        if found || (w & (w - 1u32)) != 0u32 {
+            return .None
+        }
+        let bit = 0u32
+        let tmp = w
+        while (tmp & 1u32) == 0u32 {
+            tmp = tmp >> 1u32
+            bit += 1u32
+        }
+        found = true
+        found_id = base.to_u32() + bit
+    }
+    if found { .Some(found_id) } else { .None }
+}
+
 pub fn Matcher.fill_mask(mut m: Matcher, mut out: [u32]) {
     let words = m.mask_words().to_u64()
     let fill_n = std.num.min(out.len(), words)
     if fill_n == 0u64 { return }
-    for i in 0u64..fill_n { out[i] = 0u32 }
 
     if m.finished {
+        for i in 0u64..fill_n { out[i] = 0u32 }
         std.sync.Shared.with<VocabIndex, ()>(m.vocab, { v =>
             for e in v.eos_ids {
                 let w = (e >> 5u32).to_u64()
@@ -471,15 +530,15 @@ pub fn Matcher.fill_mask(mut m: Matcher, mut out: [u32]) {
         return
     }
 
-    // Check hot-state mask cache.
-    for i in 0u64..m.cache.len() {
-        if m.cache[i].can_accept == m.can_accept && threads_equal(m.cache[i].threads.view_of(), m.threads.view_of()) {
-            for w in 0u64..fill_n {
-                out[w] = m.cache[i].mask[w]
-            }
-            return
+    // Check hot-state mask cache before zeroing `out`.
+    if find_cache_entry(m) is .Some(ci) {
+        for w in 0u64..fill_n {
+            out[w] = m.cache[ci].mask[w]
         }
+        return
     }
+
+    for i in 0u64..fill_n { out[i] = 0u32 }
 
     // Mark EOS tokens if grammar is currently in an accepting state.
     if m.can_accept {
@@ -549,19 +608,115 @@ pub fn Matcher.fill_mask(mut m: Matcher, mut out: [u32]) {
 
     // Cache only complete bitmasks so partial-buffer calls never pollute the cache.
     if fill_n == words {
-        let saved: Vec<u32> = Vec.with_capacity(words)
-        for w in 0u64..words { saved.push(out[w]) }
-        let entry = CacheEntry {
-            can_accept: m.can_accept,
-            threads: m.threads.clone(),
-            mask: move saved,
-        }
         if m.cache.len() < MAX_CACHE_ENTRIES {
-            m.cache.push(move entry)
+            let saved: Vec<u32> = Vec.with_capacity(words)
+            for w in 0u64..words { saved.push(out[w]) }
+            m.cache.push(CacheEntry {
+                can_accept: m.can_accept,
+                threads: m.threads.clone(),
+                mask: move saved,
+            })
         } else {
-            m.cache[m.cache_next] = move entry
-            m.cache_next = (m.cache_next + 1u64) % MAX_CACHE_ENTRIES
+            let slot = m.cache_next
+            m.cache_next = (slot + 1u64) % MAX_CACHE_ENTRIES
+            m.cache[slot].can_accept = m.can_accept
+            m.cache[slot].threads.clear()
+            for t in m.threads { m.cache[slot].threads.push(t) }
+            if m.cache[slot].mask.len() == words {
+                for w in 0u64..words { m.cache[slot].mask[w] = out[w] }
+            } else {
+                m.cache[slot].mask.clear()
+                for w in 0u64..words { m.cache[slot].mask.push(out[w]) }
+            }
         }
+    }
+}
+
+/// Fills up to `drafts.len() + 1` contiguous bitmask rows into `masks` for speculative
+/// verification, advancing along `drafts` only while each draft is a valid prefix and
+/// stopping at the first invalid or terminating token. Always restores matcher state.
+pub fn Matcher.draft_masks(mut m: Matcher, drafts: [u32], mut masks: [u32]) -> u32 {
+    if m.finished { return 0u32 }
+    let words = m.mask_words().to_u64()
+    if words == 0u64 || masks.len() < words { return 0u32 }
+
+    let vocab_size = m.vocab_size()
+    let max_rows = std.num.min(drafts.len() + 1u64, masks.len() / words)
+
+    m.fill_mask(mut masks[0u64..words])
+    let written = 1u64
+    if max_rows <= 1u64 { return 1u32 }
+
+    let cp: Option<Checkpoint> = .None
+    for i in 0u64..drafts.len() {
+        if written >= max_rows { break }
+        let tok = drafts[i]
+        let row_off = i * words
+        let w = (tok >> 5u32).to_u64()
+        if tok >= vocab_size || w >= words || ((masks[row_off + w] >> (tok & 31u32)) & 1u32) == 0u32 {
+            break
+        }
+        if cp.is_none() {
+            cp = .Some(m.checkpoint())
+        }
+        let ok = (try m.advance(tok)).is_ok()
+        if !ok || m.finished {
+            break
+        }
+        let next_off = written * words
+        m.fill_mask(mut masks[next_off..(next_off + words)])
+        written += 1u64
+    }
+    if cp is .Some(saved) {
+        m.rollback(saved)
+    }
+    written.to_u32()
+}
+
+/// Appends up to `limit` deterministic, uniquely-allowed, non-terminating tokens from the
+/// current state without altering the constrained sampling distribution. Always restores
+/// matcher state.
+pub fn Matcher.forced_prefix(mut m: Matcher, limit: u32, mut out: Vec<u32>) {
+    if limit == 0u32 || m.finished || m.can_stop() { return }
+    let vocab_size = m.vocab_size()
+    let words = m.mask_words().to_u64()
+    if vocab_size == 0u32 || words == 0u64 { return }
+
+    let cp: Option<Checkpoint> = .None
+    let scratch = std.mem.replace(mut m.scratch_mask, [])
+
+    for _ in 0u32..limit {
+        if m.finished || m.can_stop() { break }
+
+        let next_tok: Option<u32> = if m.in_thinking {
+            let tc = m.grammar.think_close_id
+            std.sync.Shared.with<VocabIndex, Option<u32>>(m.vocab, { v =>
+                unique_allowed_token(v.non_special_mask.view_of(), vocab_size, .Some(tc))
+            })
+        } else if find_cache_entry(m) is .Some(ci) {
+            unique_allowed_token(m.cache[ci].mask.view_of(), vocab_size)
+        } else {
+            if scratch.len() < words {
+                scratch.clear()
+                for _ in 0u64..words { scratch.push(0u32) }
+            }
+            m.fill_mask(mut scratch.items.slice_mut(0u64, words))
+            unique_allowed_token(scratch.view_of()[0u64..words], vocab_size)
+        }
+
+        let .Some(tid) = next_tok else { break }
+        if is_eos_token(m, tid) { break }
+        if cp.is_none() {
+            cp = .Some(m.checkpoint())
+        }
+        let ok = (try m.advance(tid)).is_ok()
+        if !ok || m.finished { break }
+        out.push(tid)
+    }
+
+    m.scratch_mask = move scratch
+    if cp is .Some(saved) {
+        m.rollback(saved)
     }
 }
 
@@ -570,12 +725,7 @@ pub fn Matcher.advance(mut m: Matcher, token_id: u32) fails { GrammarError } {
         fail GrammarError.TokenRejected { token_id }
     }
 
-    let is_eos = std.sync.Shared.with<VocabIndex, bool>(m.vocab, { v =>
-        for e in v.eos_ids {
-            if e == token_id { return true }
-        }
-        false
-    })
+    let is_eos = is_eos_token(m, token_id)
 
     if m.in_thinking {
         if token_id == m.grammar.think_close_id {

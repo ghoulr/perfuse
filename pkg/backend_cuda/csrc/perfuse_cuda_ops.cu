@@ -9,6 +9,14 @@
 #include <cuda_runtime.h>
 #ifdef PERFUSE_NVJPEG
 #include <nvjpeg.h>
+#include <atomic>
+#include <condition_variable>
+#include <future>
+#include <mutex>
+#include <thread>
+#ifdef __linux__
+#include <pthread.h>
+#endif
 #ifdef PERFUSE_LIBPNG
 #include <png.h>
 #endif
@@ -18,10 +26,12 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <functional>
@@ -1766,6 +1776,90 @@ struct GraphEntry {
     }
 };
 
+// Long eager passes otherwise fill the CUDA launch queue and spin inside
+// kernel submission. Wait on the previous marker with a group of layers
+// still queued, so the device keeps working while the host sleeps.
+struct LaunchWindow {
+    cudaEvent_t marker = nullptr;
+
+    void advance(cudaStream_t stream) {
+        if (!marker) {
+            check_cuda(cudaEventCreateWithFlags(&marker, cudaEventDisableTiming | cudaEventBlockingSync),
+                       "create launch window");
+        } else {
+            check_cuda(cudaEventSynchronize(marker), "wait for launch window");
+        }
+        check_cuda(cudaEventRecord(marker, stream), "record launch window");
+    }
+
+    ~LaunchWindow() {
+        if (marker) cudaEventDestroy(marker);
+    }
+};
+
+// Optional low-overhead stderr tracing gated by PERFUSE_TRACE_TIMING=1.
+// Disabled runs skip all monotonic clocks, extra timing events, and formatting.
+inline bool trace_timing_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("PERFUSE_TRACE_TIMING");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return enabled;
+}
+
+inline uint64_t trace_monotonic_now_ns() {
+    const uint64_t ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    return ns ? ns : 1ULL;
+}
+
+inline uint64_t trace_elapsed_us(uint64_t start_ns, uint64_t end_ns) {
+    return (start_ns > 0 && end_ns > start_ns) ? ((end_ns - start_ns) / 1000ULL) : 0ULL;
+}
+
+inline uint64_t trace_event_elapsed_us(cudaEvent_t start, cudaEvent_t end) {
+    if (!start || !end) return 0ULL;
+    float ms = 0.0f;
+    check_cuda(cudaEventElapsedTime(&ms, start, end), "measure trace event time");
+    if (!std::isfinite(ms) || ms <= 0.0f) return 0ULL;
+    return static_cast<uint64_t>(ms * 1000.0f + 0.5f);
+}
+
+struct SpecRoundTrace {
+    uint64_t submit_start_ns = 0;
+    uint64_t submit_end_ns = 0;
+    const char* engine = "";
+    const char* path = "eager";
+    uint32_t batch = 0;
+    uint32_t rows = 0;
+    uint32_t drafts = 0;
+    uint8_t masked = 0;
+    uint8_t wide = 0;
+
+    void emit(uint64_t collect_start_ns, uint64_t collect_end_ns, uint32_t verified,
+              cudaEvent_t ev_started, cudaEvent_t ev_draft_done, cudaEvent_t ev_computed) const {
+        const uint64_t gpu_us = trace_event_elapsed_us(ev_started, ev_computed);
+        const uint64_t gpu_draft_us = trace_event_elapsed_us(ev_started, ev_draft_done);
+        const uint64_t gpu_verify_us = trace_event_elapsed_us(ev_draft_done, ev_computed);
+        const uint64_t submit_us = trace_elapsed_us(submit_start_ns, submit_end_ns);
+        const uint64_t collect_us = trace_elapsed_us(collect_start_ns, collect_end_ns);
+        const uint64_t host_us = trace_elapsed_us(submit_start_ns, collect_end_ns);
+        std::fprintf(stderr,
+            "perfuse: spec engine=%s path=%s b=%u rows=%u drafts=%u verified=%u masked=%u wide=%u "
+            "submit_us=%llu collect_us=%llu host_us=%llu gpu_us=%llu gpu_draft_us=%llu gpu_verify_us=%llu\n",
+            engine, path, batch, rows, drafts, verified,
+            static_cast<unsigned>(masked), static_cast<unsigned>(wide),
+            static_cast<unsigned long long>(submit_us),
+            static_cast<unsigned long long>(collect_us),
+            static_cast<unsigned long long>(host_us),
+            static_cast<unsigned long long>(gpu_us),
+            static_cast<unsigned long long>(gpu_draft_us),
+            static_cast<unsigned long long>(gpu_verify_us));
+    }
+};
+
 #include "vision.cuh"
 #include "logit_mask.cuh"
 
@@ -1776,16 +1870,20 @@ struct StepSlot {
     PinnedBuf logit_masks;
     PinnedBuf mask_offsets;
     DeviceBuf snapshot;
+    cudaEvent_t started = nullptr;
     cudaEvent_t computed = nullptr;
     cudaEvent_t copied = nullptr;
     size_t count = 0;
     bool pending = false;
 
     void init() {
-        check_cuda(cudaEventCreateWithFlags(&computed, cudaEventDisableTiming), "create computed event");
-        check_cuda(cudaEventCreateWithFlags(&copied, cudaEventDisableTiming), "create copied event");
+        check_cuda(cudaEventCreate(&started), "create started event");
+        check_cuda(cudaEventCreate(&computed), "create computed event");
+        check_cuda(cudaEventCreateWithFlags(&copied, cudaEventDisableTiming | cudaEventBlockingSync),
+                   "create copied event");
     }
     ~StepSlot() {
+        if (started) cudaEventDestroy(started);
         if (computed) cudaEventDestroy(computed);
         if (copied) cudaEventDestroy(copied);
     }
@@ -2014,15 +2112,28 @@ struct Qwen3CudaState {
 
 #ifdef PERFUSE_NVJPEG
     std::unique_ptr<vision::Encoder> encoder;
+    std::unique_ptr<vision::Worker> vision_worker;
     bool text_priority = false;
+
+    void init_vision() {
+        encoder->init(*this);
+        vision_worker = std::make_unique<vision::Worker>(*encoder);
+    }
+
+    bool receive_image(uint64_t id, bool wait) {
+        if (images.count(id)) return true;
+        if (!vision_worker) throw std::runtime_error("no vision encoder");
+        auto image = vision_worker->take(id, wait);
+        if (!image) return false;
+        image->stream = stream;
+        images.emplace(id, std::move(image));
+        return true;
+    }
 
     // Raise text priority only while competing with the vision transformer.
     // A permanent priority boost also slows standalone decode graphs.
     void update_text_priority() {
-        if (images.empty() && !text_priority) return;
-        auto rc = cudaStreamQuery(encoder->stream);
-        bool busy = rc == cudaErrorNotReady;
-        if (!busy) check_cuda(rc, "query media stream");
+        bool busy = vision_worker && vision_worker->busy;
         if (busy == text_priority) return;
         cudaStreamAttrValue attr{};
         attr.priority = busy ? -1 : 0;
@@ -2162,6 +2273,7 @@ struct Qwen3CudaState {
     cudaStream_t copy_stream = nullptr;
     uint32_t next_slot = 0;
     size_t last_count = 0;
+    uint64_t last_step_gpu_us = 0;
     std::unordered_map<uint64_t, uint64_t> sample_steps;
     uint64_t unseeded_step = 0;
     uint64_t random_seed = (static_cast<uint64_t>(std::random_device{}()) << 32) | std::random_device{}();
@@ -2183,6 +2295,7 @@ struct Qwen3CudaState {
         images.clear();
 #ifdef PERFUSE_NVJPEG
         // Drain and destroy the media stream before freeing pinned host vision weights.
+        vision_worker.reset();
         encoder.reset();
 #endif
         if (stream) cudaStreamSynchronize(stream);
@@ -3261,7 +3374,7 @@ struct Qwen3CudaState {
             qwen4->finalize(*this, n_blocks, blk_size, has_vision, bool(qwen4_mtp));
 #ifdef PERFUSE_NVJPEG
             if (encoder) {
-                encoder->init(*this);
+                init_vision();
             }
 #endif
             if (qwen4_offload) {
@@ -3341,7 +3454,7 @@ struct Qwen3CudaState {
         check_cuda(cudaStreamSynchronize(stream), "finalize projection weights");
 #ifdef PERFUSE_NVJPEG
         if (encoder) {
-            encoder->init(*this);
+            init_vision();
             image_grid.ensure(size_t(cfg.max_seq_len) * sizeof(ushort2));
         }
 #endif
@@ -3544,6 +3657,10 @@ struct Qwen3CudaState {
             check_cuda(cudaMemsetAsync(media.grid, 0, token_ids_len * sizeof(ushort2), stream), "clear image offsets");
             for (size_t i = 0; i < vision_len; ++i) {
                 const auto& s = vision_ptr[i];
+#ifdef PERFUSE_NVJPEG
+                // Direct native callers may consume a lease without polling.
+                receive_image(s.id, true);
+#endif
                 auto& image = *images.at(s.id);
                 if (!s.count || size_t(s.image_offset) + s.count > size_t(image.rows)*image.cols ||
                     size_t(s.batch_offset) + s.count > token_ids_len) {
@@ -3554,10 +3671,6 @@ struct Qwen3CudaState {
                     if (size_t(positions_ptr[s.batch_offset + k]) + span > cfg.max_seq_len) {
                         throw std::runtime_error("image rotary position exceeds max_seq_len");
                     }
-                }
-                if (image.stream != stream) {
-                    check_cuda(cudaStreamWaitEvent(stream, image.ready, 0), "wait for vision features");
-                    image.stream = stream;
                 }
             }
         }
@@ -3728,6 +3841,7 @@ struct Qwen3CudaState {
         }
         auto graph = speculate ? speculative_graph(max_blocks_per_seq, NS) :
                      is_canonical_decode && !prime ? decode_graph(T, max_blocks_per_seq) : nullptr;
+        check_cuda(cudaEventRecord(slot.started, stream), "record step start");
         check_cuda(cudaMemcpyAsync(d_meta_packed.ptr, slot.metadata.ptr, bytes, cudaMemcpyHostToDevice, stream), "upload step");
         if (has_logit_mask) {
             const size_t mask_bytes = vocab_masks_len * sizeof(uint32_t);
@@ -3984,6 +4098,7 @@ struct Qwen3CudaState {
     }
 
     void collect_step(uint32_t index, uint32_t* tokens, size_t count) {
+        last_step_gpu_us = 0;
         if (index >= 2 || !slots[index].pending) throw std::runtime_error("invalid or idle step slot");
         StepSlot& slot = slots[index];
         slot.pending = false;
@@ -3996,6 +4111,12 @@ struct Qwen3CudaState {
         }
         if (slot.count != count || (count && !tokens)) throw std::runtime_error("collect_step output length mismatch");
         if (count) std::memcpy(tokens, slot.tokens.ptr, count * sizeof(uint32_t));
+        float elapsed_ms = 0.0f;
+        check_cuda(cudaEventElapsedTime(&elapsed_ms, slot.started, slot.computed), "measure step time");
+        if (std::isfinite(elapsed_ms) && elapsed_ms > 0.0f) {
+            uint64_t us = static_cast<uint64_t>(elapsed_ms * 1000.0f + 0.5f);
+            last_step_gpu_us = us > 0 ? us : 1u;
+        }
     }
 
     int32_t try_grouped_prefill(
@@ -5846,12 +5967,22 @@ int32_t perfuse_cuda_supports_images(uint64_t handle) {
 #endif
 }
 
+uint64_t perfuse_cuda_vision_workspace_growth(uint64_t handle, uint32_t tokens) {
+#ifdef PERFUSE_NVJPEG
+    auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
+    if (state && state->finalized && state->encoder && tokens <= 16384) {
+        return state->encoder->workspace_growth(static_cast<int>(tokens * 4));
+    }
+#endif
+    return 0;
+}
+
 int32_t perfuse_cuda_can_encode_image(uint64_t handle) {
 #ifdef PERFUSE_NVJPEG
     auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
     try {
         if (!state || !state->finalized || !state->encoder) throw std::runtime_error("no vision encoder");
-        return state->encoder->available();
+        return state->vision_worker->available();
     } catch (const std::exception& e) {
         set_error(e.what());
         return -1;
@@ -5869,14 +6000,10 @@ int32_t perfuse_cuda_encode_image(uint64_t handle, const uint8_t* data, size_t l
     auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
     try {
         if (!state || !state->finalized || !state->encoder || !out_id) throw std::runtime_error("no vision encoder");
-        auto image = state->encoder->encode(data, len, rows, cols);
+        state->vision_worker->submit(state->next_image, data, len, rows, cols);
         *out_id = state->next_image++;
-        state->images.emplace(*out_id, std::move(image));
         return 0;
     } catch (const std::exception& e) {
-        if (cudaPeekAtLastError() == cudaErrorMemoryAllocation) {
-            (void)cudaGetLastError();
-        }
         set_error(e.what());
         return -1;
     }
@@ -5888,17 +6015,26 @@ int32_t perfuse_cuda_encode_image(uint64_t handle, const uint8_t* data, size_t l
 
 int32_t perfuse_cuda_image_ready(uint64_t handle, uint64_t id) {
     if (!handle) { set_error("invalid model handle"); return -1; }
-    auto& images = reinterpret_cast<Qwen3CudaState*>(handle)->images;
-    auto it = images.find(id);
-    if (it == images.end()) { set_error("unknown image lease"); return -1; }
-    auto rc = cudaEventQuery(it->second->ready);
-    if (rc == cudaErrorNotReady) return 0;
-    if (rc != cudaSuccess) { set_error(cudaGetErrorString(rc)); return -1; }
-    return 1;
+#ifdef PERFUSE_NVJPEG
+    try {
+        return reinterpret_cast<Qwen3CudaState*>(handle)->receive_image(id, false);
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+#else
+    set_error("CUDA backend built without nvJPEG");
+    return -1;
+#endif
 }
 
 void perfuse_cuda_release_image(uint64_t handle, uint64_t id) {
-    if (handle) reinterpret_cast<Qwen3CudaState*>(handle)->images.erase(id);
+    if (!handle) return;
+    auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
+#ifdef PERFUSE_NVJPEG
+    if (state->vision_worker) state->vision_worker->release(id);
+#endif
+    state->images.erase(id);
 }
 
 int32_t perfuse_cuda_load_weight(
@@ -6276,6 +6412,11 @@ int32_t perfuse_cuda_collect_step(uint64_t handle, uint32_t slot, uint32_t* toke
     }
 }
 
+uint64_t perfuse_cuda_last_step_gpu_us(uint64_t handle) {
+    if (!handle) return 0;
+    return reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle))->last_step_gpu_us;
+}
+
 int32_t perfuse_cuda_execute_step(
     uint64_t handle,
     const uint32_t* token_ids_ptr, size_t token_ids_len,
@@ -6622,6 +6763,22 @@ int32_t perfuse_cuda_submit_speculative_round(
     size_t external_draft_tokens_len,
     uint32_t* out_slot
 ) {
+    return perfuse_cuda_submit_speculative_round_masked(
+        handle, seqs, num_seqs, block_tables, block_tables_len,
+        external_draft_tokens, external_draft_tokens_len, nullptr, 0, out_slot);
+}
+
+int32_t perfuse_cuda_submit_speculative_round_masked(
+    uint64_t handle,
+    const PerfuseCudaSpecSeq* seqs,
+    size_t num_seqs,
+    const int32_t* block_tables,
+    size_t block_tables_len,
+    const uint32_t* external_draft_tokens,
+    size_t external_draft_tokens_len,
+    uint32_t* out_drafts, size_t out_drafts_len,
+    uint32_t* out_slot
+) {
     static_assert(sizeof(PerfuseCudaSamplingParams) == 28, "PerfuseCudaSamplingParams ABI layout must be 28 bytes");
     static_assert(sizeof(PerfuseCudaSpecSeq) == 72, "PerfuseCudaSpecSeq ABI layout must be 72 bytes");
     clear_error();
@@ -6644,14 +6801,14 @@ int32_t perfuse_cuda_submit_speculative_round(
                 *state, *state->qwen4, *state->qwen4_dflash2,
                 any_step_pending,
                 seqs, num_seqs, block_tables, block_tables_len,
-                external_draft_tokens, external_draft_tokens_len,
+                external_draft_tokens, external_draft_tokens_len, out_drafts, out_drafts_len,
                 mutated_gpu, mutated_seq_slots);
         } else if (state->qwen4_mtp && state->qwen4_mtp_rounds) {
             *out_slot = state->qwen4_mtp_rounds->submit_speculative_round(
                 *state, *state->qwen4, *state->qwen4_mtp,
                 any_step_pending,
                 seqs, num_seqs, block_tables, block_tables_len,
-                external_draft_tokens, external_draft_tokens_len,
+                external_draft_tokens, external_draft_tokens_len, out_drafts, out_drafts_len,
                 mutated_gpu, mutated_seq_slots);
         } else {
             throw std::runtime_error("Qwen4 speculative rounds mode is not enabled and finalized");
@@ -6692,6 +6849,22 @@ int32_t perfuse_cuda_collect_speculative_round(
     uint32_t* out_suffix_ready,
     size_t out_suffix_ready_len
 ) {
+    return perfuse_cuda_collect_speculative_round_masked(
+        handle, slot, nullptr, 0, out_tokens, out_tokens_len,
+        out_counts, out_counts_len, out_suffix_ready, out_suffix_ready_len);
+}
+
+int32_t perfuse_cuda_collect_speculative_round_masked(
+    uint64_t handle,
+    uint32_t slot,
+    const uint32_t* masks, size_t masks_len,
+    uint32_t* out_tokens,
+    size_t out_tokens_len,
+    uint32_t* out_counts,
+    size_t out_counts_len,
+    uint32_t* out_suffix_ready,
+    size_t out_suffix_ready_len
+) {
     clear_error();
     if (!handle) { set_error("invalid model handle"); return -1; }
     auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
@@ -6702,12 +6875,12 @@ int32_t perfuse_cuda_collect_speculative_round(
         if (state->qwen4_dflash2 && state->qwen4_dflash2_rounds) {
             state->qwen4_dflash2_rounds->collect_speculative_round(
                 *state, *state->qwen4, slot,
-                out_tokens, out_tokens_len, out_counts, out_counts_len,
+                masks, masks_len, out_tokens, out_tokens_len, out_counts, out_counts_len,
                 out_suffix_ready, out_suffix_ready_len);
         } else if (state->qwen4_mtp && state->qwen4_mtp_rounds) {
             state->qwen4_mtp_rounds->collect_speculative_round(
                 *state, *state->qwen4, *state->qwen4_mtp, slot,
-                out_tokens, out_tokens_len, out_counts, out_counts_len,
+                masks, masks_len, out_tokens, out_tokens_len, out_counts, out_counts_len,
                 out_suffix_ready, out_suffix_ready_len);
         } else {
             throw std::runtime_error("Qwen4 speculative rounds mode is not enabled and finalized");

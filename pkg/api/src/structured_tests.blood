@@ -324,8 +324,14 @@ test "regression A3: forced-tool mask + incremental parser fidelity for B2, B3, 
     let (_, b3_str) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, b3_str_req, x_param_xml("123"))?
     assert b3_str == "{\"x\":\"123\"}"
 
-    // B3 unsupported schema inside additionalProperties fails fast at compile time.
-    let b3_unsup_req = single_tool_req(r#"{"type":"object","required":["x"],"additionalProperties":{"type":"integer","minimum":0}}"#)
+    // B3 bounded integer additionalProperties enforces range; unsupported keyword still fails fast.
+    let b3_range_req = single_tool_req(r#"{"type":"object","required":["x"],"additionalProperties":{"type":"integer","minimum":0,"maximum":1000}}"#)
+    assert !forced_tool_mask_accepts(tok, ctrl, vocab, b3_range_req, x_param_xml("-1"))?
+    assert !forced_tool_mask_accepts(tok, ctrl, vocab, b3_range_req, x_param_xml("1001"))?
+    let (_, b3_rng) = run_forced_tool_mask_and_stream(tok, ctrl, vocab, b3_range_req, x_param_xml("1000"))?
+    assert b3_rng == "{\"x\":1000}"
+
+    let b3_unsup_req = single_tool_req(r#"{"type":"object","required":["x"],"additionalProperties":{"type":"integer","multipleOf":2}}"#)
     assert forced_tool_compile_rejects_bad_request(tok, vocab, b3_unsup_req)?
 
     // G1: root allOf / anyOf / minProperties / non-object root type rejected at compile time in forced mode,
@@ -471,4 +477,87 @@ test "regression A3: forced tool compilation avoids schema_json round-trip while
     let mo = protocol.compile_structured_matcher(r_fn.constraint, r_fn.tools.view_of(), vocab.share(), tok, false)?
     assert mo.is_some()
     if move mo is .Some(m) { grammar.Matcher.close(move m) }
+}
+
+priv fn structured_matcher_accepts(
+    tok: tokenizer.Tokenizer,
+    vocab: std.sync.Shared<grammar.VocabIndex>,
+    req_json: [u8],
+    enable_thinking: bool,
+    seq: [u32],
+) -> bool fails { Error, grammar.GrammarError } {
+    let req = parse_chat_request(req_json)?
+    let protocol = ChatProtocol.from_kind(.Qwen4XmlTools)
+    let mo = protocol.compile_structured_matcher(req.constraint, req.tools.view_of(), vocab.share(), tok, enable_thinking)?
+    let .Some(m) = move mo else { fail Error.Internal { msg: "expected structured matcher" } }
+    defer grammar.Matcher.close(move m)
+    let words = m.mask_words().to_u64()
+    let mask: Vec<u32> = Vec.with_capacity(words)
+    for _ in 0u64..words { mask.push(0u32) }
+    for tid in seq {
+        m.fill_mask(mut mask.items.slice_mut(0u64, words))
+        if ((mask[(tid >> 5u32).to_u64()] >> (tid & 31u32)) & 1u32) == 0u32 {
+            return false
+        }
+        m.advance(tid)?
+    }
+    m.fill_mask(mut mask.items.slice_mut(0u64, words))
+    m.can_stop() && ((mask[(301u32 >> 5u32).to_u64()] >> (301u32 & 31u32)) & 1u32) != 0u32
+}
+
+priv fn ascii_token_ids(s: str) -> Vec<u32> {
+    let bs: [u8] = s
+    let out: Vec<u32> = Vec.with_capacity(bs.len())
+    for b in bs { out.push(b.to_u32()) }
+    out
+}
+
+test "response_format json_object and json_schema decode compact JSON while preserving strings and thinking boundary" {
+    let tok = make_qwen4_api_test_tokenizer()?
+    let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+    let vocab = std.sync.Shared.new(grammar.VocabIndex.from_tokenizer(tok, 320u32, [301u32]))
+    defer std.sync.Shared.release(move vocab)
+
+    let obj_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}}"#
+    assert structured_matcher_accepts(tok, vocab, obj_req, false, ascii_token_ids("{\"a\":\"x  y\\n\",\"b\":[1,2]}").view_of())?
+    assert !structured_matcher_accepts(tok, vocab, obj_req, false, ascii_token_ids("{\"a\":  \"x  y\\n\",\"b\":[1,2]}").view_of())?
+    assert !structured_matcher_accepts(tok, vocab, obj_req, false, ascii_token_ids("{\"a\":\"x\"}\n").view_of())?
+
+    // Thinking mode keeps </think>\n\n boundary while enforcing compact JSON body.
+    let think_ok: Vec<u32> = ascii_token_ids("plan")
+    think_ok.push(ctrl.think_close)
+    for tid in ascii_token_ids("\n\n{\"a\":\"x y\"}") { think_ok.push(tid) }
+    assert structured_matcher_accepts(tok, vocab, obj_req, true, think_ok.view_of())?
+    let (reasoning, content, calls) = collect_stream_parser(tok, ctrl, [], think_ok.view_of(), true, false)
+    assert reasoning == "plan" && content == "\n\n{\"a\":\"x y\"}" && calls.is_empty()
+
+    let think_bad: Vec<u32> = ascii_token_ids("plan")
+    think_bad.push(ctrl.think_close)
+    for tid in ascii_token_ids("\n\n{\"a\":  \"x y\"}") { think_bad.push(tid) }
+    assert !structured_matcher_accepts(tok, vocab, obj_req, true, think_bad.view_of())?
+
+    // json_schema with properties, array, and nested const/enum objects/arrays emits compact JSON.
+    let schema_req: [u8] = r#"{
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "compact_test",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "tag": {"const": {"k": [1, 2], "s": "a b"}},
+                        "choice": {"enum": [{"x": 1}, {"x": 2}]}
+                    },
+                    "required": ["tag", "choice"],
+                    "additionalProperties": false
+                }
+            }
+        }
+    }"#
+    assert structured_matcher_accepts(tok, vocab, schema_req, false, ascii_token_ids("{\"tag\":{\"k\":[1,2],\"s\":\"a b\"},\"choice\":{\"x\":2}}").view_of())?
+    assert !structured_matcher_accepts(tok, vocab, schema_req, false, ascii_token_ids("{\"tag\":{\"k\":[1, 2],\"s\":\"a b\"},\"choice\":{\"x\":2}}").view_of())?
+    assert !structured_matcher_accepts(tok, vocab, schema_req, false, ascii_token_ids("{\"tag\":{\"k\":[1,2],\"s\":\"a b\"},\"choice\":{\"x\": 2}}").view_of())?
 }

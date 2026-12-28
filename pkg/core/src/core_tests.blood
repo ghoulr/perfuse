@@ -250,13 +250,14 @@ priv layer MtpCoreRunner(st: std.sync.Shared<std.sync.Mutex<MtpCoreState>>): Mod
         for i in 0u64..out_tokens.len() { out_tokens[i] = 100u32 + i.to_u32() }
         MtpResult { count: std.sync.Shared.with_mutex(st, { s => s.return_count }) }
     }
-    fn submit_speculative_round(_h: u64, batch: SpecRoundBatch) -> u32 fails { EngineError } {
+    fn submit_speculative_round(_h: u64, batch: SpecRoundBatch, mut _proposals: [u32]) -> u32 fails { EngineError } {
         assert !batch.seqs.is_empty()
         0u32
     }
     fn collect_speculative_round(
         _h: u64,
         _slot: u32,
+        _masks: [u32],
         mut out_tokens: [u32],
         mut out_counts: [u32],
         mut out_suffix_ready: [u32],
@@ -365,13 +366,14 @@ test "from_dir configures Qwen4 MTP rounds before weight load, rejects non-Qwen4
         // General speculative batch API validates empty batch and ticket metadata.
         model.configure_hidden_export(1u64)?
         let empty_sb = SpecRoundBatch.new()
-        let bad_empty = try model.submit_speculative_round(empty_sb)
+        let proposals: Vec<u32> = []
+        let bad_empty = try model.submit_speculative_round(empty_sb, mut proposals.items.slice_mut(0u64, 0u64))
         if move bad_empty is .Ok(t) {
             let tmp_toks: Vec<u32> = []
             let tmp_cnts: Vec<u32> = []
             let tmp_sfx: Vec<u32> = []
             let _ = try model.collect_speculative_round(
-                move t,
+                move t, proposals.view_of(),
                 mut tmp_toks.items.slice_mut(0u64, 0u64),
                 mut tmp_cnts.items.slice_mut(0u64, 0u64),
                 mut tmp_sfx.items.slice_mut(0u64, 0u64),
@@ -393,13 +395,13 @@ test "from_dir configures Qwen4 MTP rounds before weight load, rejects non-Qwen4
         })
         sbatch.block_tables = [0i32, 1i32, 2i32, 3i32]
         sbatch.external_draft_tokens = [21u32, 22u32, 23u32]
-        let t_spec = model.submit_speculative_round(sbatch)?
+        let t_spec = model.submit_speculative_round(sbatch, mut proposals.items.slice_mut(0u64, 0u64))?
         assert t_spec.is_spec_round && t_spec.num_seqs == 2u32 && t_spec.num_samples == 7u32
         let stoks: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
         let scnts: Vec<u32> = [0u32, 0u32]
         let ssfx: Vec<u32> = [0u32, 0u32]
         model.collect_speculative_round(
-            move t_spec,
+            move t_spec, proposals.view_of(),
             mut stoks.items.slice_mut(0u64, 7u64),
             mut scnts.items.slice_mut(0u64, 2u64),
             mut ssfx.items.slice_mut(0u64, 2u64),
@@ -2014,4 +2016,69 @@ test "LoadedModel.from_meta reuses inspected metadata without re-reading config.
         assert model.meta.config.max_seq_len == 128u32
         assert model.meta.eos_token_ids == [999u32]
     }
+}
+
+test "StepTimeModel estimates decode/prefill latency and bounds adaptive budgets" {
+    let tm = StepTimeModel.new()
+    // Unobserved model preserves hard_cap without perturbing mock/default behavior.
+    assert tm.adaptive_step_budget(2u64, 512u64) == 512u64
+    assert tm.adaptive_step_budget(0u64, 512u64) == 512u64
+    tm.observe(2u64, 128u64, 0u64)
+    assert tm.observations == 0u64
+
+    // Observe pure decode baseline (10 ms at B=2) and mixed step (10 ms + 200 us/tok * 100 = 30 ms).
+    tm.observe(2u64, 0u64, 10000u64)
+    assert tm.decode_us == 10000u64
+    assert tm.estimate_decode_us(2u64) == 10000u64
+    // Before observing prefill slope, active decode uses conservative cold-start probe capped by hard_cap.
+    assert tm.adaptive_step_budget(2u64, 2048u64) == 2u64 + MIN_ADAPTIVE_PREFILL_TOKENS
+    assert tm.adaptive_step_budget(2u64, 128u64) == 128u64
+
+    tm.observe(2u64, 100u64, 30000u64)
+    assert tm.prefill_ns_per_tok == 200000u64
+    assert tm.estimate_step_us(2u64, 100u64) == 30000u64
+    // Extra concurrent decodes add marginal cost on top of baseline.
+    assert tm.estimate_decode_us(6u64) > tm.estimate_decode_us(2u64)
+
+    // Idle or pure-prefill always uses full hard_cap.
+    assert tm.adaptive_step_budget(0u64, 2048u64) == 2048u64
+
+    // With 2 active decodes (10ms baseline, 120ms target -> 110ms slack / 200us = 550 prefill tokens).
+    assert tm.adaptive_step_budget(2u64, 2048u64) == 552u64
+    // Hard cap is always respected.
+    assert tm.adaptive_step_budget(2u64, 64u64) == 64u64
+    assert tm.adaptive_step_budget(10u64, 8u64) == 8u64
+
+    // Mixed-only observations (e.g. when pure decode runs on speculative path) still bound budget.
+    let mixed_only = StepTimeModel.new()
+    mixed_only.observe(2u64, 510u64, 128000u64) // 250 us/tok total
+    let b_mixed = mixed_only.adaptive_step_budget(2u64, 2048u64)
+    assert b_mixed > MIN_ADAPTIVE_PREFILL_TOKENS && b_mixed < 2048u64
+
+    // Very slow hardware still guarantees minimum prefill progress (no livelock).
+    let slow = StepTimeModel.new()
+    slow.observe(1u64, 0u64, 80000u64)
+    slow.observe(1u64, 16u64, 120000u64)
+    assert slow.adaptive_step_budget(2u64, 2048u64) == 2u64 + MIN_ADAPTIVE_PREFILL_TOKENS
+}
+
+test "logical single-token prefill and measured KV scale survive a batch reset" {
+    let b = StepBatch.new()
+    b.work.add(false, 63u64, 1u64)
+    b.work.add(false, 11u64, 3u64)
+    b.work.add(true, 1000u64, 1u64)
+    let submitted = b.work
+    b.clear()
+    assert submitted.prefill == 4u64 && submitted.prefill_kv() == 24u64
+    assert submitted.decode == 1u64 && submitted.decode_kv == 1000u64
+    assert b.work.prefill == 0u64 && b.work.decode == 0u64
+    let m = StepTimeModel.new()
+    m.observe(1u64, 0u64, 10000u64, 1000u64)
+    m.observe(1u64, 0u64, 30000u64, 100000u64)
+    m.observe(1u64, 1000u64, 90000u64, 1000u64, 0u64)
+    m.observe(1u64, 1000u64, 190000u64, 100000u64, 20000u64)
+    let small = m.at_context(1000u64, 0u64)
+    let large = m.at_context(100000u64, 20000u64)
+    assert large.estimate_step_us(1u64, 1000u64) > small.estimate_step_us(1u64, 1000u64)
+    assert large.adaptive_step_budget(1u64, 2048u64) < small.adaptive_step_budget(1u64, 2048u64)
 }

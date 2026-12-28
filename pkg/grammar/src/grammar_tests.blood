@@ -143,11 +143,11 @@ test "json_object accepts nested JSON, UTF-8, escapes, and rejects invalid struc
     let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(tok, 320u32, [eos]))
     defer std.sync.Shared.release(move vocab)
 
-    // Valid nested JSON object with escapes, numbers, booleans, null, arrays, Chinese UTF-8
+    // Valid compact nested JSON object with escapes, numbers, booleans, null, arrays, Chinese UTF-8
     let g1 = compile_json_object()
     let m1 = Matcher.new(vocab.share(), move g1)
     defer Matcher.close(move m1)
-    let valid_json = "{\"name\": \"北京\\n\\\"hi\\\" \\u4E2D\", \"n\": -12.34e+5, \"ok\": true, \"nil\": null, \"arr\": [1, {}, [false]]}\n"
+    let valid_json = "{\"name\":\"北京\\n\\\"hi\\\" \\u4E2D\",\"n\":-12.34e+5,\"ok\":true,\"nil\":null,\"arr\":[1,{},[false]]}"
     assert verify_sequence(mut m1, bytes_to_single_byte_tokens(valid_json).view_of(), eos, true)
 
     // Multi-byte token spanning partial UTF-8 '中' (token 259 = [0xE4, 0xB8], then token 0xAD = [0xAD])
@@ -155,13 +155,13 @@ test "json_object accepts nested JSON, UTF-8, escapes, and rejects invalid struc
     let m2 = Matcher.new(vocab.share(), move g2)
     defer Matcher.close(move m2)
     let split_utf8: Vec<u32> = [
-        123u32, 34u32, 97u32, 256u32, // {"a": 
-        34u32, 259u32, 0xADu32, 34u32, // "中" split across tokens!
-        258u32, // }\n
+        123u32, 34u32, 97u32, 34u32, 58u32, // {"a":
+        34u32, 259u32, 0xADu32, 34u32,      // "中" split across tokens!
+        125u32,                             // }
     ]
     assert verify_sequence(mut m2, split_utf8.view_of(), eos, true)
 
-    // Reject trailing garbage token 262 ('}x'), bare array '[1]', and premature EOS
+    // Reject trailing newline/garbage tokens ('}\n', '}x'), whitespace, bare array '[1]', and premature EOS
     let g3 = compile_json_object()
     let m3 = Matcher.new(vocab.share(), move g3)
     defer Matcher.close(move m3)
@@ -169,12 +169,15 @@ test "json_object accepts nested JSON, UTF-8, escapes, and rejects invalid struc
     let words = mask.len()
     m3.fill_mask(mut mask.items.slice_mut(0u64, words))
     assert bit_allowed(mask.view_of(), 123u32) // '{'
+    assert !bit_allowed(mask.view_of(), 32u32) // leading space forbidden
+    assert !bit_allowed(mask.view_of(), 10u32) // leading newline forbidden
     assert !bit_allowed(mask.view_of(), 91u32) // '[' forbidden for json_object
     assert !bit_allowed(mask.view_of(), eos)   // premature EOS forbidden
     m3.advance(123u32)?
     m3.fill_mask(mut mask.items.slice_mut(0u64, words))
     assert bit_allowed(mask.view_of(), 125u32)  // '}'
-    assert bit_allowed(mask.view_of(), 258u32)  // '}\n'
+    assert !bit_allowed(mask.view_of(), 32u32)  // space after '{' forbidden
+    assert !bit_allowed(mask.view_of(), 258u32) // '}\n' forbidden in compact JSON
     assert !bit_allowed(mask.view_of(), 262u32) // '}x' MUST be forbidden!
     assert !bit_allowed(mask.view_of(), eos)    // premature EOS inside '{' forbidden
 }
@@ -215,39 +218,39 @@ test "json_schema covers properties, required, additionalProperties, arrays, enu
         "additionalProperties": false
     }"##
 
-    // Valid instance matching branch B of anyOf + recursive tree of depth 2 + regex ISO date
+    // Valid compact instance matching branch B of anyOf + recursive tree of depth 2 + regex ISO date
     let g1 = compile_json_schema(schema)?
     let m1 = Matcher.new(vocab.share(), move g1)
     defer Matcher.close(move m1)
-    let ok_json = r#"{"version": 2, "status": "ok", "date": "2026-12-26", "payload": {"kind": "b", "msg": "你好"}, "tree": {"id": 1, "label": null, "children": [{"id": 2, "label": "leaf"}]}}"#
+    let ok_json = r#"{"version":2,"status":"ok","date":"2026-12-26","payload":{"kind":"b","msg":"你好"},"tree":{"id":1,"label":null,"children":[{"id":2,"label":"leaf"}]}}"#
     assert verify_sequence(mut m1, bytes_to_single_byte_tokens(ok_json).view_of(), eos, true)
 
     // Invalid enum value must fail
     let g2 = compile_json_schema(schema)?
     let m2 = Matcher.new(vocab.share(), move g2)
     defer Matcher.close(move m2)
-    let bad_enum = r#"{"version": 2, "status": "bad""#
+    let bad_enum = r#"{"version":2,"status":"bad""#
     assert !verify_sequence(mut m2, bytes_to_single_byte_tokens(bad_enum).view_of(), eos, false)
 
     // Invalid date pattern must fail
     let g3 = compile_json_schema(schema)?
     let m3 = Matcher.new(vocab.share(), move g3)
     defer Matcher.close(move m3)
-    let bad_date = r#"{"version": 2, "status": "ok", "date": "2026-1-1""#
+    let bad_date = r#"{"version":2,"status":"ok","date":"2026-1-1""#
     assert !verify_sequence(mut m3, bytes_to_single_byte_tokens(bad_date).view_of(), eos, false)
 
     // Extra property when additionalProperties: false must fail
     let g4 = compile_json_schema(schema)?
     let m4 = Matcher.new(vocab.share(), move g4)
     defer Matcher.close(move m4)
-    let bad_extra = r#"{"version": 2, "status": "ok", "date": "2026-12-26", "payload": {"kind": "a", "val": 7, "extra": 1}"#
+    let bad_extra = r#"{"version":2,"status":"ok","date":"2026-12-26","payload":{"kind":"a","val":7,"extra":1}"#
     assert !verify_sequence(mut m4, bytes_to_single_byte_tokens(bad_extra).view_of(), eos, false)
 
     // Exceeding maxItems: 2 in recursive children must fail
     let g5 = compile_json_schema(schema)?
     let m5 = Matcher.new(vocab.share(), move g5)
     defer Matcher.close(move m5)
-    let bad_items = r#"{"version": 2, "status": "ok", "date": "2026-12-26", "payload": {"kind": "a", "val": 1}, "tree": {"id": 1, "label": "r", "children": [{"id": 2, "label": "a"}, {"id": 3, "label": "b"}, {"id": 4, "label": "c"}]}}"#
+    let bad_items = r#"{"version":2,"status":"ok","date":"2026-12-26","payload":{"kind":"a","val":1},"tree":{"id":1,"label":"r","children":[{"id":2,"label":"a"},{"id":3,"label":"b"},{"id":4,"label":"c"}]}}"#
     assert !verify_sequence(mut m5, bytes_to_single_byte_tokens(bad_items).view_of(), eos, true)
 }
 
@@ -257,7 +260,14 @@ test "json_schema fast-fails on unsupported complex features instead of silently
         r#"{"type": "string", "pattern": "^(a)\\1$"}"#,
         r#"{"not": {"type": "string"}}"#,
         r#"{"if": {"type": "string"}, "then": {"minLength": 1}}"#,
-        r#"{"type": "integer", "minimum": 0}"#,
+        r#"{"type":"integer","minimum":1.1,"maximum":1.9}"#,
+        r#"{"type":"integer","maximum":0,"exclusiveMinimum":0}"#,
+        r#"{"type":"number","exclusiveMinimum":false}"#,
+        r#"{"type":"integer","minimum":"0"}"#,
+        r#"{"type":"string","maxLength":99999999}"#,
+        r#"{"type": "integer", "multipleOf": 2}"#,
+        r#"{"type":"object","minProperties":1,"additionalProperties":false}"#,
+        r#"{"type":"object","required":["a","b"],"maxProperties":1}"#,
         r#"{"type": "array", "uniqueItems": true}"#,
         r#"{"allOf": [{"type": "object"}, {"type": "object"}]}"#,
         r#"{"$ref": "https://example.com/schema.json"}"#,
@@ -441,7 +451,7 @@ test "Qwen4-sized mask accepts multilingual JSON and high EOS token IDs" {
         let m = Matcher.new(vocab.share(), move g)
         defer Matcher.close(move m)
 
-        let sample_json = "{\"city\": \"北京市朝阳区\", \"temperature_c\": 23.5, \"conditions\": [\"sunny\", \"mild wind\", \"clear sky\"], \"recommended\": true}"
+        let sample_json = "{\"city\":\"北京市朝阳区\",\"temperature_c\":23.5,\"conditions\":[\"sunny\",\"mild wind\",\"clear sky\"],\"recommended\":true}"
         let tokens = tok.encode(sample_json)
         assert verify_sequence(mut m, tokens.view_of(), 248046u32, true)
 
@@ -506,9 +516,9 @@ test "regression: additionalProperties excludes declared properties, prevents ty
     let schema = r#"{"type":"object","properties":{"age":{"type":"integer"}}}"#
     // Valid cases: declared int, extra key, prefix/extension of declared key
     for ok_s in [
-        r#"{"age": 25, "extra": "ok"}"#,
-        r#"{"extra": "ok"}"#,
-        r#"{"aged": "ok", "ag": "ok"}"#,
+        r#"{"age":25,"extra":"ok"}"#,
+        r#"{"extra":"ok"}"#,
+        r#"{"aged":"ok","ag":"ok"}"#,
         r#"{}"#,
     ] {
         let g = compile_json_schema(schema)?
@@ -519,9 +529,9 @@ test "regression: additionalProperties excludes declared properties, prevents ty
 
     // Bypass & duplicate key cases must ALL be rejected!
     for bad_s in [
-        r#"{"age": "invalid"}"#,
-        r#"{"age": 1, "age": "invalid"}"#,
-        r#"{"\u0061ge": "invalid"}"#,
+        r#"{"age":"invalid"}"#,
+        r#"{"age":1,"age":"invalid"}"#,
+        r#"{"\u0061ge":"invalid"}"#,
     ] {
         let g = compile_json_schema(schema)?
         let m = Matcher.new(vocab.share(), move g)
@@ -686,14 +696,14 @@ test "regression: Qwen4 tool parameters share root $defs and enforce string patt
     }
     assert !verify_sequence(mut m_bad, bad_seq.view_of(), eos, false)
 
-    // Unsupported string param combination (pattern + maxLength) must fast-fail!
-    let bad_tools: Vec<ToolDef> = [
-        ToolDef {
-            name: "bad_fn",
-            parameters_json: r#"{"type":"object","properties":{"x":{"type":"string","pattern":"^[a-z]+$","maxLength":3}}}"#,
-        },
-    ]
-    assert (try compile_qwen4_tool_call(bad_tools.view_of(), .Some("bad_fn"), ctrl, false)).is_err()
+    for params in [
+        r#"{"type":"object","properties":{"x":{"type":"string","pattern":"^[a-z]+$","maxLength":3}}}"#,
+        r#"{"type":"object","properties":{"x":{"type":"string","minLength":16384}}}"#,
+        r#"{"type":"object","properties":{"x":{"type":"string","maxLength":16384}}}"#,
+    ] {
+        let bad_tools: Vec<ToolDef> = [ToolDef { name: "bad_fn", parameters_json: params.clone() }]
+        assert (try compile_qwen4_tool_call(bad_tools.view_of(), .Some("bad_fn"), ctrl, false)).is_err()
+    }
 }
 
 test "regression round 2: untyped oneOf, exact int const/enum, unknown regex escapes, large trie enum, nullable const, and root $ref tools" {
@@ -991,4 +1001,531 @@ test "regression: raw vocab bytes preserve literal U+FFFD, gaps, special flags, 
     let m_raw = Matcher.new(vocab.share(), gb.finalize(r_raw))
     defer Matcher.close(move m_raw)
     assert verify_sequence(mut m_raw, [0xC0u32], eos, true)
+}
+
+priv fn schema_accepts(vocab: std.sync.Shared<VocabIndex>, eos: u32, schema: str, input: str) -> bool fails { GrammarError } {
+    let g = compile_json_schema(schema)?
+    let m = Matcher.new(vocab.share(), move g)
+    defer Matcher.close(move m)
+    verify_sequence(mut m, bytes_to_single_byte_tokens(input).view_of(), eos, true)
+}
+
+test "numeric bounds constrain decimal prefixes and round toward the integer interval" {
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(make_test_tokenizer()?, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+
+    let tight = r#"{"type":"integer","minimum":4.1,"exclusiveMaximum":13}"#
+    let m = Matcher.new(vocab.share(), compile_json_schema(tight)?)
+    defer Matcher.close(move m)
+    let mask = alloc_mask(m)
+    m.fill_mask(mut mask.items.slice_mut(0u64, mask.len()))
+    assert bit_allowed(mask.view_of(), 49u32)
+    assert !bit_allowed(mask.view_of(), 50u32)
+    for v in ["5", "9", "10", "12"] { assert schema_accepts(vocab, eos, tight, v)? }
+    for v in ["1", "4", "13", "05", "5.1"] { assert !schema_accepts(vocab, eos, tight, v)? }
+
+    let cross = r#"{"type":["number","null"],"minimum":-10,"exclusiveMinimum":-1.25,"maximum":3e-2}"#
+    for v in ["null", "-1.249", "-0.01", "0", "0.03", "0.0300"] { assert schema_accepts(vocab, eos, cross, v)? }
+    for v in ["-1.25", "-1.251", "0.0301", "1"] { assert !schema_accepts(vocab, eos, cross, v)? }
+
+    let narrow = r#"{"type":"number","exclusiveMinimum":-0.002,"maximum":0.0035}"#
+    assert schema_accepts(vocab, eos, narrow, "0.00001")?
+    assert !schema_accepts(vocab, eos, narrow, "0.00000000000000000000000000000000000000000000")?
+    let single = r#"{"type":"number","exclusiveMaximum":-10}"#
+    assert schema_accepts(vocab, eos, single, "-10.0001")?
+    assert !schema_accepts(vocab, eos, single, "-10")?
+    let large = r#"{"type":"integer","minimum":9223372036854775808}"#
+    assert schema_accepts(vocab, eos, large, "9223372036854775808")?
+    assert !schema_accepts(vocab, eos, large, "9223372036854775807")?
+}
+
+test "length limits count Unicode characters and check long tokens even on the fast path" {
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(make_test_tokenizer()?, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+    let one = r#"{"type":"string","maxLength":1}"#
+    assert schema_accepts(vocab, eos, one, r#""\uD83D\uDCA9""#)?
+    assert !schema_accepts(vocab, eos, one, r#""\uD83D\uDCA9!""#)?
+    let s = r#"{"type":"string","maxLength":160}"#
+    let value = ""
+    for _ in 0u64..160u64 { value.push("中") }
+    assert schema_accepts(vocab, eos, s, "\"$value\"")?
+    value.push("中")
+    assert !schema_accepts(vocab, eos, s, "\"$value\"")?
+
+    // Token 263 contains 72 stars. Token 264 ends with a closing quote.
+    let m = Matcher.new(vocab.share(), compile_json_schema(s)?)
+    defer Matcher.close(move m)
+    assert verify_sequence(mut m, [34u32, 263u32, 264u32], eos, true)
+    let short = Matcher.new(vocab.share(), compile_json_schema(r#"{"type":"string","maxLength":64}"#)?)
+    defer Matcher.close(move short)
+    short.advance(34u32)?
+    let mask = alloc_mask(short)
+    short.fill_mask(mut mask.items.slice_mut(0u64, mask.len()))
+    assert !bit_allowed(mask.view_of(), 263u32)
+    assert !bit_allowed(mask.view_of(), 264u32)
+}
+
+test "object property counts reserve required keys and count extra keys" {
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(make_test_tokenizer()?, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+    let closed = r#"{"type":"object","properties":{"a":true,"b":true,"c":true},"required":["b"],"additionalProperties":false,"minProperties":2,"maxProperties":2}"#
+    for v in [r#"{"a":1,"b":2}"#, r#"{"b":2,"c":3}"#] { assert schema_accepts(vocab, eos, closed, v)? }
+    for v in [r#"{"b":1}"#, r#"{"a":1,"c":3}"#, r#"{"a":1,"b":2,"c":3}"#] { assert !schema_accepts(vocab, eos, closed, v)? }
+    let open = r#"{"type":"object","required":["a"],"minProperties":2,"maxProperties":3}"#
+    assert schema_accepts(vocab, eos, open, r#"{"a":1,"d":4,"e":5}"#)?
+    assert !schema_accepts(vocab, eos, open, r#"{"a":1,"d":4,"e":5,"f":6}"#)?
+    assert !schema_accepts(vocab, eos, open, r#"{"a":1}"#)?
+    assert schema_accepts(vocab, eos, r#"{"minProperties":1}"#, r#"{"a":1,"b":2}"#)?
+    assert !schema_accepts(vocab, eos, r#"{"maxProperties":0}"#, r#"{"a":1}"#)?
+}
+
+test "tuple positions, key schemas, and the unconstrained instance types follow Draft 2020-12" {
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(make_test_tokenizer()?, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+    let tuple = r#"{"prefixItems":[{"type":"string"},{"type":"integer"}],"items":{"type":"boolean"},"minItems":1.0}"#
+    for v in [r#"["a"]"#, r#"["a",2,true,false]"#, "null"] { assert schema_accepts(vocab, eos, tuple, v)? }
+    for v in ["[]", "[2]", r#"["a",false]"#, r#"["a",2,3]"#] { assert !schema_accepts(vocab, eos, tuple, v)? }
+    assert !schema_accepts(vocab, eos, r#"{"prefixItems":[true,false]}"#, "[1,2]")?
+    assert schema_accepts(vocab, eos, r#"{"minimum":10}"#, "false")?
+
+    let keys = r#"{"propertyNames":{"pattern":"^[a-z]+$"},"maxProperties":1}"#
+    assert schema_accepts(vocab, eos, keys, r#"{"word":5}"#)?
+    assert !schema_accepts(vocab, eos, keys, r#"{"WORD":5}"#)?
+    let values = r#"{"patternProperties":{"^x_":{"type":"integer"}},"additionalProperties":false}"#
+    assert schema_accepts(vocab, eos, values, r#"{"x_a":2}"#)?
+    assert !schema_accepts(vocab, eos, values, r#"{"x_a":null}"#)?
+    assert !schema_accepts(vocab, eos, values, r#"{"y_a":2}"#)?
+}
+
+test "string formats mask invalid values and preserve nullable types" {
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(make_test_tokenizer()?, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+    for pair in [
+        ("date", "2024-02-29", "2025-02-29"),
+        ("time", "05:10:20Z", "24:10:20Z"),
+        ("date-time", "2026-01-01T23:59:59+01:00", "2026-01-01"),
+        ("duration", "PT2M", "PT"),
+        ("uuid", "550e8400-e29b-41d4-a716-446655440000", "bad-uuid"),
+        ("ipv4", "192.0.2.1", "192.0.2.256"),
+        ("ipv6", "2001:db8::1", "2001::db8::1"),
+        ("hostname", "example.org", "-example.org"),
+        ("email", "a+b@example.org", "a..b@example.org"),
+        ("uri", "https://example.org", "/relative"),
+        ("uri-reference", "/relative", "/bad%xx"),
+        ("uri-template", "/{item}", "/{item"),
+        ("json-pointer", "/a~1b", "/~2"),
+        ("relative-json-pointer", "1/name", "01/name"),
+    ] {
+        let schema = "{\"type\":[\"string\",\"null\"],\"format\":\"${pair.0}\"}"
+        assert schema_accepts(vocab, eos, schema, "\"${pair.1}\"")?
+        assert !schema_accepts(vocab, eos, schema, "\"${pair.2}\"")?
+        assert schema_accepts(vocab, eos, schema, "null")?
+    }
+}
+
+priv fn object_accepts(vocab: std.sync.Shared<VocabIndex>, eos: u32, input: str) -> bool {
+    let m = Matcher.new(vocab.share(), compile_json_object())
+    defer Matcher.close(move m)
+    verify_sequence(mut m, bytes_to_single_byte_tokens(input).view_of(), eos, true)
+}
+
+test "compact JSON limits structural whitespace, preserves strings/escapes, think boundary, const/enum literals, and tool XML" {
+    let tok = make_test_tokenizer()?
+    let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(tok, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+
+    // 1. json_object: accepts compact JSON with string spaces/escapes, rejects leading, trailing and repeated whitespace
+    assert object_accepts(vocab, eos, "{\"text\":\"a  b\\n\\t\\\"c\\\" \\u4E2D\",\"arr\":[1,2,{\"k\":true}],\"empty\":{}}")
+    for bad in [
+        " {}",
+        "\n{}",
+        "{ }",
+        "{\n}",
+        "{}\n",
+        "{} ",
+        "{\"a\":  1}",
+        "{\"a\" :1}",
+        "{\"a\":1,  \"b\":2}",
+        "{\"a\":1 }",
+        "{\"a\":[ 1,2]}",
+        "{\"a\":[1,  2]}",
+        "{\"a\":[1,2 ]}",
+    ] {
+        assert !object_accepts(vocab, eos, bad)
+    }
+
+    // Common merged tokens remain legal after a separator.
+    let m_tok = Matcher.new(vocab.share(), compile_json_object())
+    defer Matcher.close(move m_tok)
+    for tid in bytes_to_single_byte_tokens("{\"a") { m_tok.advance(tid)? }
+    let mask = alloc_mask(m_tok)
+    let words = mask.len()
+    m_tok.fill_mask(mut mask.items.slice_mut(0u64, words))
+    assert bit_allowed(mask.view_of(), 256u32) // '": ' allowed
+    for tid in bytes_to_single_byte_tokens("\":\"x") { m_tok.advance(tid)? }
+    m_tok.fill_mask(mut mask.items.slice_mut(0u64, words))
+    assert bit_allowed(mask.view_of(), 257u32) // '", "' allowed
+
+    // 2. json_schema: object (empty/properties/additionalProperties), array (empty/prefixItems/items)
+    let empty_obj = r#"{"type":"object","additionalProperties":false}"#
+    assert schema_accepts(vocab, eos, empty_obj, "{}")?
+    assert !schema_accepts(vocab, eos, empty_obj, "{ }")?
+    assert !schema_accepts(vocab, eos, empty_obj, "{}\n")?
+
+    let obj_schema = r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"array","prefixItems":[{"type":"integer"}],"items":{"type":"boolean"}}},"required":["a","b"],"additionalProperties":{"type":"integer"}}"#
+    assert schema_accepts(vocab, eos, obj_schema, "{\"a\":\"keep  spaces\\n\",\"b\":[1,true,false],\"x\":9}")?
+    for bad in [
+        "{\"a\":  \"keep  spaces\\n\",\"b\":[1,true,false]}",
+        "{\"a\":\"keep  spaces\\n\",  \"b\":[1,true,false]}",
+        "{\"a\":\"keep  spaces\\n\",\"b\":[1,  true,false]}",
+        "{\"a\":\"keep  spaces\\n\",\"b\":[1,true,false],\"x\":  9}",
+        "{\"a\":\"keep  spaces\\n\",\"b\":[1,true,false] }\n",
+    ] {
+        assert !schema_accepts(vocab, eos, obj_schema, bad)?
+    }
+
+    let empty_arr = r#"{"type":"array","maxItems":0}"#
+    assert schema_accepts(vocab, eos, empty_arr, "[]")?
+    assert !schema_accepts(vocab, eos, empty_arr, "[ ]")?
+
+    // 3. const / enum with embedded objects & arrays + semantic validator checks preserved
+    let const_nested = r#"{
+        "const": {
+            "k": [ 1, { "s": "a  b\n\"c\"" }, [ ] ],
+            "e": { }
+        }
+    }"#
+    assert schema_accepts(vocab, eos, const_nested, "{\"k\":[1,{\"s\":\"a  b\\n\\\"c\\\"\"},[]],\"e\":{}}")?
+    assert !schema_accepts(vocab, eos, const_nested, "{\"k\": [1,{\"s\":\"a  b\\n\\\"c\\\"\"},[]],\"e\":{}}")?
+    assert !schema_accepts(vocab, eos, const_nested, "{\"k\":[1,{\"s\":\"a  b\\n\\\"c\\\"\"},[]],\"e\":{ }}\n")?
+
+    let enum_nested = r#"{
+        "enum": [
+            { "a": 1, "b": [1, 2] },
+            { "a": 1, "b": [1, 3] },
+            { "msg": "hi  there" }
+        ]
+    }"#
+    assert schema_accepts(vocab, eos, enum_nested, r#"{"a":1,"b":[1,2]}"#)?
+    assert schema_accepts(vocab, eos, enum_nested, r#"{"a":1,"b":[1,3]}"#)?
+    assert schema_accepts(vocab, eos, enum_nested, r#"{"msg":"hi  there"}"#)?
+    assert !schema_accepts(vocab, eos, enum_nested, r#"{"a": 1, "b": [1, 2]}"#)?
+    assert !schema_accepts(vocab, eos, enum_nested, r#"{"a":1,"b":[1, 3]}"#)?
+
+    // const + enum key-order-insensitive intersection and oneOf overlap detection stay intact
+    let const_in_reordered_enum = r#"{"const":{"b": 2, "a": 1},"enum":[{"a": 1, "b": 2}]}"#
+    assert schema_accepts(vocab, eos, const_in_reordered_enum, r#"{"b":2,"a":1}"#)?
+    assert !schema_accepts(vocab, eos, const_in_reordered_enum, r#"{"b": 2, "a": 1}"#)?
+    assert (try compile_json_schema(r#"{"oneOf":[{"const":{"a":1,"b":2}},{"const":{"b":2,"a":1}}]}"#)).is_err()
+
+    // 4. Thinking boundary: </think> allows 0..2 newlines before compact JSON, rejects 3 newlines/spaces/trailing '\n'
+    let think_schema = r#"{"type":"object","properties":{"v":{"type":"string"}},"required":["v"],"additionalProperties":false}"#
+    for prefix in ["", "\n", "\n\n"] {
+        let mo = Matcher.new(vocab.share(), compile_json_object(true, ctrl.think_close))
+        defer Matcher.close(move mo)
+        let seq_o: Vec<u32> = [72u32, ctrl.think_close]
+        for tid in bytes_to_single_byte_tokens("${prefix}{\"v\":\"x y\"}") { seq_o.push(tid) }
+        assert verify_sequence(mut mo, seq_o.view_of(), eos, true)
+
+        let ms = Matcher.new(vocab.share(), compile_json_schema(think_schema, true, ctrl.think_close)?)
+        defer Matcher.close(move ms)
+        let seq_s: Vec<u32> = [72u32, ctrl.think_close]
+        for tid in bytes_to_single_byte_tokens("${prefix}{\"v\":\"x y\"}") { seq_s.push(tid) }
+        assert verify_sequence(mut ms, seq_s.view_of(), eos, true)
+    }
+    for bad_after_think in ["\n\n\n{\"v\":\"x\"}", " {\"v\":\"x\"}", "\n\n{\"v\":  \"x\"}", "\n\n{\"v\":\"x\"}\n"] {
+        let ms_bad = Matcher.new(vocab.share(), compile_json_schema(think_schema, true, ctrl.think_close)?)
+        defer Matcher.close(move ms_bad)
+        let seq_b: Vec<u32> = [72u32, ctrl.think_close]
+        for tid in bytes_to_single_byte_tokens(bad_after_think) { seq_b.push(tid) }
+        assert !verify_sequence(mut ms_bad, seq_b.view_of(), eos, true)
+    }
+
+    // 5. Qwen4 tool XML framing stays intact while object parameter values emit compact JSON
+    let tool_obj: Vec<ToolDef> = [
+        ToolDef {
+            name: "set_cfg",
+            parameters_json: r#"{"type":"object","properties":{"note":{"type":"string"},"cfg":{"type":"object","properties":{"k":{"type":"integer"}},"required":["k"],"additionalProperties":false}},"required":["note","cfg"],"additionalProperties":false}"#,
+        },
+    ]
+    let m_tool_ok = Matcher.new(vocab.share(), compile_qwen4_tool_call(tool_obj.view_of(), .Some("set_cfg"), ctrl, false)?)
+    defer Matcher.close(move m_tool_ok)
+    let seq_tool_ok: Vec<u32> = [ctrl.tool_call_open]
+    for tid in bytes_to_single_byte_tokens("\n<function=set_cfg>\n<parameter=note>\nhello  world\n</parameter>\n<parameter=cfg>\n{\"k\":1}\n</parameter>\n</function>\n") {
+        seq_tool_ok.push(tid)
+    }
+    seq_tool_ok.push(ctrl.tool_call_close)
+    assert verify_sequence(mut m_tool_ok, seq_tool_ok.view_of(), eos, true)
+
+    let m_tool_bad = Matcher.new(vocab.share(), compile_qwen4_tool_call(tool_obj.view_of(), .Some("set_cfg"), ctrl, false)?)
+    defer Matcher.close(move m_tool_bad)
+    let seq_tool_bad: Vec<u32> = [ctrl.tool_call_open]
+    for tid in bytes_to_single_byte_tokens("\n<function=set_cfg>\n<parameter=note>\nhello  world\n</parameter>\n<parameter=cfg>\n{\"k\":  1}\n</parameter>\n</function>\n") {
+        seq_tool_bad.push(tid)
+    }
+    seq_tool_bad.push(ctrl.tool_call_close)
+    assert !verify_sequence(mut m_tool_bad, seq_tool_bad.view_of(), eos, true)
+}
+
+priv fn alloc_dirty_masks(rows: u64, words: u64) -> Vec<u32> {
+    let total = rows * words
+    let out: Vec<u32> = Vec.with_capacity(total)
+    for _ in 0u64..total { out.push(0xFFFFFFFFu32) }
+    out
+}
+
+priv fn assert_row_eq(masks: [u32], row: u64, words: u64, expected: [u32]) {
+    let off = row * words
+    for w in 0u64..words {
+        assert masks[off + w] == expected[w]
+    }
+}
+
+test "draft_masks matches sequential fill_mask, stops on invalid or EOS, handles thinking, and restores state" {
+    let tok = make_test_tokenizer()?
+    let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(tok, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+
+    // 1. Full legal prefix with multi-byte + split UTF-8 tokens matches step-by-step fill_mask.
+    let m = Matcher.new(vocab.share(), compile_json_object())
+    defer Matcher.close(move m)
+    let m_ref = Matcher.new(vocab.share(), compile_json_object())
+    defer Matcher.close(move m_ref)
+    let words = m.mask_words().to_u64()
+
+    let drafts_ok: Vec<u32> = [
+        123u32, 34u32, 97u32, 256u32, // {"a":
+        34u32, 259u32, 0xADu32, 34u32, // "中"
+        125u32,                        // }
+    ]
+    let rows_buf = alloc_dirty_masks(drafts_ok.len() + 1u64, words)
+    let written = m.draft_masks(drafts_ok.view_of(), mut rows_buf.items.slice_mut(0u64, rows_buf.len()))
+    assert written == (drafts_ok.len() + 1u64).to_u32()
+
+    let exp = alloc_mask(m_ref)
+    for r in 0u64..written.to_u64() {
+        m_ref.fill_mask(mut exp.items.slice_mut(0u64, words))
+        assert_row_eq(rows_buf.view_of(), r, words, exp.view_of())
+        if r < drafts_ok.len() {
+            m_ref.advance(drafts_ok[r])?
+        }
+    }
+    // Real matcher state must remain untouched at start.
+    assert !m.can_stop()
+    assert !m.is_finished()
+    let m_now = alloc_mask(m)
+    m.fill_mask(mut m_now.items.slice_mut(0u64, words))
+    assert_row_eq(rows_buf.view_of(), 0u64, words, m_now.view_of())
+
+    // 2. Stops at illegal token (index 0, middle, out-of-range) and caps at buffer capacity.
+    let bad0 = alloc_dirty_masks(4u64, words)
+    assert m.draft_masks([91u32, 123u32, 125u32], mut bad0.items.slice_mut(0u64, bad0.len())) == 1u32
+    assert_row_eq(bad0.view_of(), 0u64, words, m_now.view_of())
+
+    let bad_mid = alloc_dirty_masks(5u64, words)
+    assert m.draft_masks([123u32, 262u32, 125u32], mut bad_mid.items.slice_mut(0u64, bad_mid.len())) == 2u32
+
+    let bad_oob = alloc_dirty_masks(4u64, words)
+    assert m.draft_masks([123u32, 999u32, 125u32], mut bad_oob.items.slice_mut(0u64, bad_oob.len())) == 2u32
+
+    let empty_buf = alloc_dirty_masks(1u64, words)
+    assert m.draft_masks([], mut empty_buf.items.slice_mut(0u64, empty_buf.len())) == 1u32
+    assert_row_eq(empty_buf.view_of(), 0u64, words, m_now.view_of())
+
+    let short_buf = alloc_dirty_masks(2u64, words)
+    assert m.draft_masks(drafts_ok.view_of(), mut short_buf.items.slice_mut(0u64, words - 1u64)) == 0u32
+    assert m.draft_masks(drafts_ok.view_of(), mut short_buf.items.slice_mut(0u64, 2u64 * words)) == 2u32
+
+    // 3. EOS handling: stops on legal EOS (mandatory or optional), never writes a row past EOS,
+    // and returns 0 once already finished.
+    let m_const = Matcher.new(vocab.share(), compile_json_schema(r#"{"const":"a"}"#)?)
+    defer Matcher.close(move m_const)
+    let const_buf = alloc_dirty_masks(6u64, words)
+    let n_const = m_const.draft_masks([34u32, 97u32, 34u32, eos, 97u32], mut const_buf.items.slice_mut(0u64, const_buf.len()))
+    assert n_const == 4u32
+    assert bit_allowed(const_buf.view_of()[3u64 * words..4u64 * words], eos)
+    assert !bit_allowed(const_buf.view_of()[3u64 * words..4u64 * words], 97u32)
+    assert !m_const.can_stop()
+    assert !m_const.is_finished()
+    assert verify_sequence(mut m_const, [34u32, 97u32, 34u32], eos, true)
+    assert m_const.draft_masks([eos], mut const_buf.items.slice_mut(0u64, const_buf.len())) == 0u32
+
+    // Only EOS can follow a complete top-level object.
+    m.advance(123u32)?
+    m.advance(125u32)?
+    assert m.can_stop()
+    let opt_buf = alloc_dirty_masks(4u64, words)
+    assert m.draft_masks([eos, 10u32], mut opt_buf.items.slice_mut(0u64, opt_buf.len())) == 1u32
+    assert m.draft_masks([10u32, eos, 32u32], mut opt_buf.items.slice_mut(0u64, opt_buf.len())) == 1u32
+    assert m.can_stop()
+    assert m.is_finished()
+
+    // 4. Thinking mode: crosses </think> into constrained grammar, rejects premature EOS,
+    // and restores in_thinking == true.
+    let m_think = Matcher.new(vocab.share(), compile_json_schema(r#"{"const":"a"}"#, true, ctrl.think_close)?)
+    defer Matcher.close(move m_think)
+    let th_buf = alloc_dirty_masks(8u64, words)
+    let n_th = m_think.draft_masks(
+        [72u32, 105u32, ctrl.think_close, 34u32, 97u32, 34u32, eos],
+        mut th_buf.items.slice_mut(0u64, th_buf.len()),
+    )
+    assert n_th == 7u32
+    assert bit_allowed(th_buf.view_of()[0u64..words], ctrl.think_close)
+    assert !bit_allowed(th_buf.view_of()[0u64..words], eos)
+    assert bit_allowed(th_buf.view_of()[3u64 * words..4u64 * words], 34u32)
+    assert !bit_allowed(th_buf.view_of()[3u64 * words..4u64 * words], 72u32)
+    assert bit_allowed(th_buf.view_of()[6u64 * words..7u64 * words], eos)
+    assert m_think.in_thinking()
+
+    let n_premature = m_think.draft_masks([72u32, eos, ctrl.think_close], mut th_buf.items.slice_mut(0u64, th_buf.len()))
+    assert n_premature == 2u32
+    assert m_think.in_thinking()
+    assert verify_sequence(mut m_think, [72u32, ctrl.think_close, 34u32, 97u32, 34u32], eos, true)
+}
+
+test "forced_prefix only emits uniquely-allowed non-terminating tokens, preserves BPE distribution, and restores state" {
+    let tok = make_test_tokenizer()?
+    let .Some(ctrl) = tok.qwen4_control_ids() else { assert false; return }
+    let eos = 301u32
+    let vocab = std.sync.Shared.new(VocabIndex.from_tokenizer(tok, 320u32, [eos]))
+    defer std.sync.Shared.release(move vocab)
+    let words = std.sync.Shared.with<VocabIndex, u64>(vocab, { v => v.mask_words.to_u64() })
+
+    // 1. Exact literal grammar `"a": 1` with BPE ambiguity at `"` vs `": "` (token 256):
+    // must force `"` and `a`, then STOP before the second `"` because both token 34 (`"`)
+    // and token 256 (`": `) are legal!
+    let gb = GrammarBuilder.new()
+    let (r_ambig, s_ambig, a_ambig) = gb.new_rule()
+    let end_ambig = gb.add_literal_str(s_ambig, "\"a\": 1")
+    gb.add_eps(end_ambig, a_ambig)
+    let m_ambig = Matcher.new(vocab.share(), gb.finalize(r_ambig))
+    defer Matcher.close(move m_ambig)
+
+    let before_mask = alloc_mask(m_ambig)
+    m_ambig.fill_mask(mut before_mask.items.slice_mut(0u64, words))
+
+    // Appends to existing `out` and obeys `limit`.
+    let out: Vec<u32> = [999u32]
+    m_ambig.forced_prefix(0u32, mut out)
+    assert out == [999u32]
+    m_ambig.forced_prefix(1u32, mut out)
+    assert out == [999u32, 34u32]
+
+    let full_forced: Vec<u32> = []
+    m_ambig.forced_prefix(16u32, mut full_forced)
+    assert full_forced == [34u32, 97u32]
+
+    // Matcher state must be completely restored.
+    let after_mask = alloc_mask(m_ambig)
+    m_ambig.fill_mask(mut after_mask.items.slice_mut(0u64, words))
+    for w in 0u64..words { assert before_mask[w] == after_mask[w] }
+
+    // Advance past `"` and `a`: now both token 34 (`"`) and token 256 (`": `) are legal -> 0 forced!
+    m_ambig.advance(34u32)?
+    m_ambig.advance(97u32)?
+    let at_ambig: Vec<u32> = []
+    m_ambig.forced_prefix(16u32, mut at_ambig)
+    assert at_ambig.is_empty()
+
+    // Advance past token 256 (`": `): only `'1'` (49) is uniquely allowed, then stops before EOS!
+    m_ambig.advance(256u32)?
+    let tail_forced: Vec<u32> = []
+    m_ambig.forced_prefix(16u32, mut tail_forced)
+    assert tail_forced == [49u32]
+    // Advance `'1'`: now ONLY EOS is allowed -> forced_prefix must emit 0 tokens (non-terminating).
+    m_ambig.advance(49u32)?
+    assert m_ambig.can_stop()
+    let at_eos: Vec<u32> = []
+    m_ambig.forced_prefix(16u32, mut at_eos)
+    assert at_eos.is_empty()
+    m_ambig.advance(eos)?
+    assert m_ambig.is_finished()
+    m_ambig.forced_prefix(16u32, mut at_eos)
+    assert at_eos.is_empty()
+
+    // 2. Qwen4 forced tool call: forces `<tool_call>\n<function=get_weather>\n<parameter=city>`
+    // and stops right before `\n` because both token 10 (`\n`) and token 261 (`\n</parameter>`)
+    // are legal there; also forces `</tool_call>` right before EOS.
+    let tools: Vec<ToolDef> = [
+        ToolDef {
+            name: "get_weather",
+            parameters_json: r#"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}"#,
+        },
+    ]
+    let m_tool = Matcher.new(vocab.share(), compile_qwen4_tool_call(tools.view_of(), .Some("get_weather"), ctrl, false)?)
+    defer Matcher.close(move m_tool)
+    let tool_prefix: Vec<u32> = []
+    m_tool.forced_prefix(64u32, mut tool_prefix)
+    let expected_prefix: Vec<u32> = [ctrl.tool_call_open]
+    for tid in bytes_to_single_byte_tokens("\n<function=get_weather>\n<parameter=city>") {
+        expected_prefix.push(tid)
+    }
+    assert tool_prefix == expected_prefix
+    // Verify state restored: advancing expected_prefix reaches the `\n` vs `\n</parameter>` split!
+    for tid in tool_prefix { m_tool.advance(tid)? }
+    let split_mask = alloc_mask(m_tool)
+    m_tool.fill_mask(mut split_mask.items.slice_mut(0u64, words))
+    assert bit_allowed(split_mask.view_of(), 10u32)
+    assert bit_allowed(split_mask.view_of(), 261u32)
+    for tid in bytes_to_single_byte_tokens("\nTokyo\n</parameter>\n</function>\n") { m_tool.advance(tid)? }
+    let close_forced: Vec<u32> = []
+    m_tool.forced_prefix(8u32, mut close_forced)
+    assert close_forced == [ctrl.tool_call_close]
+    assert !m_tool.can_stop()
+    m_tool.advance(ctrl.tool_call_close)?
+    assert m_tool.can_stop()
+    let after_close: Vec<u32> = []
+    m_tool.forced_prefix(8u32, mut after_close)
+    assert after_close.is_empty()
+
+    // 3. Thinking mode with normal vocab never forces tokens and preserves in_thinking.
+    let m_th = Matcher.new(vocab.share(), compile_qwen4_tool_call(tools.view_of(), .Some("get_weather"), ctrl, true)?)
+    defer Matcher.close(move m_th)
+    let th_forced: Vec<u32> = []
+    m_th.forced_prefix(8u32, mut th_forced)
+    assert th_forced.is_empty()
+    assert m_th.in_thinking()
+
+    // 4. Cache eviction across > MAX_CACHE_ENTRIES distinct states stays bit-for-bit accurate.
+    let gb_long = GrammarBuilder.new()
+    let (r_long, s_long, a_long) = gb_long.new_rule()
+    let cur_long = s_long
+    let long_toks: Vec<u32> = []
+    for i in 0u64..60u64 {
+        let b = (97u64 + (i % 26u64)).to_u8()
+        let nxt = gb_long.add_node(false)
+        gb_long.add_byte(cur_long, b, nxt)
+        cur_long = nxt
+        long_toks.push(b.to_u32())
+    }
+    gb_long.add_eps(cur_long, a_long)
+    let g_long = gb_long.finalize(r_long)
+    let m_cache = Matcher.new(vocab.share(), g_long.clone())
+    defer Matcher.close(move m_cache)
+    let m_fresh = Matcher.new(vocab.share(), move g_long)
+    defer Matcher.close(move m_fresh)
+
+    let long_masks = alloc_dirty_masks(long_toks.len() + 1u64, words)
+    assert m_cache.draft_masks(long_toks.view_of(), mut long_masks.items.slice_mut(0u64, long_masks.len())) == (long_toks.len() + 1u64).to_u32()
+    // Second pass hits/evicts cache again and must match fresh sequential fill_mask.
+    let long_masks2 = alloc_dirty_masks(long_toks.len() + 1u64, words)
+    assert m_cache.draft_masks(long_toks.view_of(), mut long_masks2.items.slice_mut(0u64, long_masks2.len())) == (long_toks.len() + 1u64).to_u32()
+    let exp_long = alloc_mask(m_fresh)
+    for r in 0u64..(long_toks.len() + 1u64) {
+        m_fresh.fill_mask(mut exp_long.items.slice_mut(0u64, words))
+        assert_row_eq(long_masks.view_of(), r, words, exp_long.view_of())
+        assert_row_eq(long_masks2.view_of(), r, words, exp_long.view_of())
+        if r < long_toks.len() {
+            m_fresh.advance(long_toks[r])?
+        }
+    }
 }

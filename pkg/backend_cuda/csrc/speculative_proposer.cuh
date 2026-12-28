@@ -6,6 +6,50 @@ namespace qwen4_spec {
 
 using fp16 = __half;
 
+// The host matcher needs only the proposals. Reuse the round's output staging
+// until the verifier has masks, then launch sampling and commit in stream order.
+struct MaskedVerify {
+    std::function<void()> finish;
+
+    template<class State>
+    void stage(State& st, cudaEvent_t proposed, cudaEvent_t ready, void* host, const void* device,
+               size_t drafts, size_t rows, int vocab) {
+        const size_t bytes = rows * ((vocab + 31) / 32) * sizeof(uint32_t);
+        st.slots[0].logit_masks.ensure(bytes);
+        st.d_logit_masks.ensure(bytes);
+        check_cuda(cudaStreamWaitEvent(st.copy_stream, proposed, 0), "wait for proposals");
+        check_cuda(cudaMemcpyAsync(host, device, drafts * sizeof(uint32_t), cudaMemcpyDeviceToHost,
+                                   st.copy_stream), "read proposals");
+        check_cuda(cudaEventRecord(ready, st.copy_stream), "record proposal copy");
+    }
+
+    template<class State>
+    void resume(State& st, const uint32_t* masks, size_t words, int rows, int vocab, bool& poisoned) {
+        if (!finish && !words) return;
+        if (!finish || !masks || words != static_cast<size_t>(rows) * ((vocab + 31) / 32)) {
+            throw std::runtime_error("speculative mask shape mismatch");
+        }
+        const size_t bytes = words * sizeof(uint32_t);
+        auto* host = st.slots[0].logit_masks.ptr;
+        std::memcpy(host, masks, bytes);
+        // Shape errors above can be retried. A partially launched verifier cannot.
+        try {
+            check_cuda(cudaMemcpyAsync(st.d_logit_masks.ptr, host, bytes, cudaMemcpyHostToDevice,
+                                       st.stream), "upload verification masks");
+            perfuse_logit_mask::apply_logit_mask_kernel<fp16><<<rows, 256, 0, st.stream>>>(
+                st.logits_buf.template as<fp16>(), st.d_logit_masks.template as<uint32_t>(),
+                nullptr, rows, vocab);
+            check_cuda(cudaGetLastError(), "mask verification rows");
+            finish();
+        } catch (...) {
+            finish = {};
+            poisoned = true;
+            throw;
+        }
+        finish = {};
+    }
+};
+
 static constexpr uint32_t MAX_MTP_DRAFTS = 7;
 static constexpr uint32_t MAX_SPEC_DRAFTS = 32;
 static constexpr uint64_t DRAFT_SEED_SALT = 0xA5A5A5A55A5A5A5AULL;

@@ -15,6 +15,7 @@ Build and run from repository root:
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1501,8 +1502,37 @@ void test_end_to_end_speculative() {
         // 2x3 merged visual grid = 6 image tokens; MRoPE advances by max(2, 3) = 3 -> delta = 6 - 3 = 3!
         constexpr uint32_t ROWS = 2, COLS = 3, IMG_TOKS = ROWS * COLS;
         constexpr uint32_t MROPE_DELTA = IMG_TOKS - 3; // 3
+        auto poll = [](auto query) {
+            auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (std::chrono::steady_clock::now() < end) {
+                int rc = query();
+                if (rc) return rc;
+                usleep(100);
+            }
+            throw std::runtime_error("vision worker timed out");
+        };
+        auto ready = [&] { return perfuse_cuda_image_ready(model.handle, img_id); };
+        auto available = [&] { return perfuse_cuda_can_encode_image(model.handle); };
+        require_api(perfuse_cuda_encode_image(
+            model.handle, jpeg.data(), 2, ROWS, COLS, &img_id), "3f submit truncated JPEG");
+        require(poll(ready) == -1 && last_api_error().find("JPEG") != std::string::npos,
+                "3f async decode error lost");
+        perfuse_cuda_release_image(model.handle, img_id);
+        require(available() == 1, "3f failed job blocked next image");
+
+        require_api(perfuse_cuda_encode_image(
+            model.handle, jpeg.data(), jpeg.size(), ROWS, COLS, &img_id), "3f submit cancelled image");
+        perfuse_cuda_release_image(model.handle, img_id);
+        require(ready() == -1, "3f released lease was still visible");
+        require(poll(available) == 1, "3f cancelled encoder did not recover");
+
         require_api(perfuse_cuda_encode_image(
             model.handle, jpeg.data(), jpeg.size(), ROWS, COLS, &img_id), "3f encode_image");
+
+        std::fill(jpeg.begin(), jpeg.end(), 0);
+        require(!available(), "3f unclaimed result lost backpressure");
+        require(poll(ready) == 1 && ready() == 1, "3f async image publication failed");
+        require(available() == 1, "3f completed image blocked next job");
 
         // Prompt: 3 text tokens + 6 image tokens (at offset 3..8) + 4 text tokens = 13 tokens total.
         std::vector<uint32_t> vprompt = {
@@ -6460,6 +6490,10 @@ static void test_spec_round_boundaries_and_legacy_adapter() {
                 model.handle, 7001, a0, static_cast<uint32_t>(pr.size()), bt0.data(), bt0.size(), 3u, &rslot),
                 "14a legacy submit");
             uint32_t out[4] = {}, cnt = 0, sfx = 0;
+            const uint32_t mask = 0;
+            require(perfuse_cuda_collect_speculative_round_masked(
+                model.handle, rslot, &mask, 1, out, 4, &cnt, 1, &sfx, 1) != 0,
+                "14a legacy submit must reject unexpected masks without consuming the round");
             require_api(perfuse_cuda_collect_speculative_round(
                 model.handle, rslot, out, 4, &cnt, 1, &sfx, 1), "14a mixed general collect");
             require(cnt >= 1u && cnt <= 4u, "14a mixed general collect count out of range");
@@ -7006,22 +7040,185 @@ static void test_mtp_device_metadata_reuse_regressions() {
     }
 }
 
+// ============================================================================
+// Test 16: Per-Position Masked Speculative Rounds C ABI (MTP + DFlash2)
+// ============================================================================
+void test_masked_speculative_rounds() {
+    const auto& prompts = default_spec_prompts();
+    const PerfuseCudaSamplingParams stoch_sp{1.2f, 0.95f, 32u, 777u, 0.0f, 0.0f, 1.0f};
+    auto run_backend = [&](bool use_dflash2) {
+        auto df_cfg = make_synth_dflash2_cfg(256, 256, 8, 64, 1);
+        MiniQwen4Model model;
+        model.build(!use_dflash2, false, kDefaultSpecNgramSize, false, 256, 0, 256, 256, 64, 4, 32,
+                    0, false, use_dflash2 ? &df_cfg : nullptr, 0);
+        // Synthetic proposals can contain zero, the fixture's default PLE EOS.
+        require_api(perfuse_cuda_configure_eos_tokens(model.handle, nullptr, 0), "16 disable EOS");
+        const uint32_t V = model.mcfg.vocab_size;
+        const size_t MW = (V + 31u) / 32u;
+        auto allow = [&](std::vector<uint32_t>& masks, size_t row, std::initializer_list<uint32_t> toks) {
+            std::fill_n(masks.data() + row * MW, MW, 0u);
+            for (uint32_t t : toks) masks[row * MW + (t >> 5)] |= (1u << (t & 31u));
+        };
+        auto masked_round = [&](const std::vector<PerfuseCudaSpecSeq>& seqs, const std::vector<int32_t>& bt,
+                                auto&& build_masks, std::vector<uint32_t>& d,
+                                std::vector<uint32_t>& out, std::vector<uint32_t>& cnt) {
+            size_t nd = 0, nr = 0;
+            for (const auto& s : seqs) { nd += s.drafts; nr += s.drafts + 1u; }
+            d.assign(nd, 0u);
+            out.assign(nr, 9u);
+            cnt.assign(seqs.size(), 0u);
+            std::vector<uint32_t> sfx(seqs.size(), 0u), masks(nr * MW, 0xFFFFFFFFu);
+            uint32_t slot = 0;
+            require_api(perfuse_cuda_submit_speculative_round_masked(
+                model.handle, seqs.data(), seqs.size(), bt.data(), bt.size(),
+                nullptr, 0, d.data(), d.size(), &slot), "16 submit");
+            for (uint32_t x : d) require(x < V, "16 draft out of range");
+            build_masks(d, masks);
+            require_api(perfuse_cuda_collect_speculative_round_masked(
+                model.handle, slot, masks.data(), masks.size(),
+                out.data(), out.size(), cnt.data(), cnt.size(), sfx.data(), sfx.size()), "16 collect");
+            size_t off = 0;
+            for (size_t i = 0; i < seqs.size(); ++i) {
+                require(cnt[i] >= 1u && cnt[i] <= seqs[i].drafts + 1u, "16 count");
+                for (uint32_t k = 0; k < cnt[i]; ++k) {
+                    const uint32_t t = out[off + k];
+                    require(t < V && ((masks[(off + k) * MW + (t >> 5)] >> (t & 31u)) & 1u), "16 forbidden token");
+                }
+                for (uint32_t k = cnt[i]; k <= seqs[i].drafts; ++k) require(out[off + k] == 0u, "16 tail");
+                off += seqs[i].drafts + 1u;
+            }
+        };
+
+        std::vector<uint32_t> d, out, cnt;
+        // 16a) B=1 greedy: forced accept -> reject (prefix rollback), then all-accept -> masked bonus.
+        {
+            const uint64_t sid = 1601u, sid_ref = 1602u;
+            const auto bt = make_bt(0, 4), bt_ref = make_bt(1, 4);
+            auto ref_feed = [&](std::initializer_list<uint32_t> ts, uint32_t p) {
+                uint32_t last = 0;
+                for (uint32_t t : ts) last = model.step_seq(sid_ref, {t}, p++, bt_ref, kGreedyParams, "16a ref");
+                return last;
+            };
+            uint32_t tok = model.prefill_seq(sid, prompts[0], bt, kGreedyParams, "16a prefill");
+            require(tok == model.prefill_seq(sid_ref, prompts[0], bt_ref, kGreedyParams, "16a ref"), "16a prefill");
+            uint32_t kv = static_cast<uint32_t>(prompts[0].size()), alt1 = 0, bonus = 0;
+
+            masked_round({{sid, tok, kv, kv, 3u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0u, 4u, 0u, kGreedyParams}}, bt,
+                [&](const auto& dr, auto& m) { alt1 = (dr[1] + 1u) % V; allow(m, 0, {dr[0]}); allow(m, 1, {alt1}); allow(m, 2, {(dr[2] + 1u) % V}); },
+                d, out, cnt);
+            require(cnt[0] == 2u && out[0] == d[0] && out[1] == alt1, "16a r1 accept+reject");
+            uint32_t next = model.step_seq(sid, {alt1}, kv + 2u, bt, kGreedyParams, "16a post-r1");
+            require(next == ref_feed({tok, d[0], alt1}, kv), "16a r1 prefix rollback diverged");
+            kv += 3u;
+            tok = next;
+
+            masked_round({{sid, tok, kv, kv, 2u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0u, 4u, 0u, kGreedyParams}}, bt,
+                [&](const auto& dr, auto& m) { bonus = (dr[1] + 17u) % V; allow(m, 0, {dr[0]}); allow(m, 1, {dr[1]}); allow(m, 2, {bonus}); },
+                d, out, cnt);
+            require(cnt[0] == 3u && out[0] == d[0] && out[1] == d[1] && out[2] == bonus, "16a r2 bonus");
+            require(model.step_seq(sid, {bonus}, kv + 3u, bt, kGreedyParams, "16a post-r2") ==
+                    ref_feed({tok, d[0], d[1], bonus}, kv), "16a r2 commit diverged");
+            perfuse_cuda_release_seq(model.handle, sid);
+            perfuse_cuda_release_seq(model.handle, sid_ref);
+        }
+
+        // 16b) Mixed batch & unsorted widths W={1,3,2} (stoch bonus, greedy reject, all-1s) + unmasked regression.
+        {
+            const uint32_t widths[3] = {1u, 3u, 2u};
+            const int GEN = 14;
+            auto ref2 = model.run_ordinary_greedy(1619u, prompts[2], make_bt(5, 4), GEN);
+            perfuse_cuda_release_seq(model.handle, 1619u);
+            std::vector<PerfuseCudaSpecSeq> seqs;
+            std::vector<int32_t> flat_bt;
+            uint32_t kv[3] = {}, anc[3] = {}, alt1 = 0;
+            for (int s = 0; s < 3; ++s) {
+                auto bt = make_bt(s, 4);
+                anc[s] = model.prefill_seq(1610u + s, prompts[s], bt, kGreedyParams, "16b prefill");
+                kv[s] = static_cast<uint32_t>(prompts[s].size());
+                seqs.push_back({1610u + s, anc[s], kv[s], kv[s], widths[s], PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
+                                static_cast<uint32_t>(flat_bt.size()), 4u, 0u, (s == 0 ? stoch_sp : kGreedyParams)});
+                flat_bt.insert(flat_bt.end(), bt.begin(), bt.end());
+            }
+            masked_round(seqs, flat_bt, [&](const auto& dr, auto& m) {
+                alt1 = (dr[2] + 3u) % V;
+                allow(m, 0, {dr[0]}); allow(m, 1, {(dr[0] + 9u) % V, (dr[0] + 41u) % V});
+                allow(m, 2, {dr[1]}); allow(m, 3, {alt1}); // rows 6..8 (seq 2) stay all-1s unconstrained
+            }, d, out, cnt);
+            require(cnt[0] == 2u && out[0] == d[0] && cnt[1] == 2u && out[2] == d[1] && out[3] == alt1, "16b mixed");
+
+            std::vector<uint32_t> got2 = {anc[2]};
+            for (uint32_t k = 0; k < cnt[2]; ++k) got2.push_back(out[6 + k]);
+            kv[2] += cnt[2];
+            const auto bt2 = make_bt(2, 4);
+            while (static_cast<int>(got2.size()) < GEN) {
+                PerfuseCudaSpecSeq s2{1612u, got2.back(), kv[2], kv[2], 3u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0u, 4u, 0u, kGreedyParams};
+                uint32_t slot = 0, uout[4] = {}, ucnt = 0, usfx = 0;
+                require_api(perfuse_cuda_submit_speculative_round(model.handle, &s2, 1, bt2.data(), bt2.size(), nullptr, 0, &slot), "16b unmasked submit");
+                require_api(perfuse_cuda_collect_speculative_round(model.handle, slot, uout, 4, &ucnt, 1, &usfx, 1), "16b unmasked collect");
+                for (uint32_t k = 0; k < ucnt && static_cast<int>(got2.size()) < GEN; ++k) got2.push_back(uout[k]);
+                kv[2] += ucnt;
+            }
+            require(got2 == ref2, "16b unconstrained + unmasked regression diverged");
+            for (int s = 0; s < 3; ++s) perfuse_cuda_release_seq(model.handle, 1610u + s);
+        }
+
+        // 16c) Stochastic (T>0): forced reject, forced bonus, and 2-token partial masks only sample allowed tokens.
+        {
+            const uint64_t sid = 1620u;
+            const auto bt = make_bt(0, 4);
+            uint32_t tok = model.prefill_seq(sid, prompts[3], bt, kGreedyParams, "16c prefill");
+            uint32_t kv = static_cast<uint32_t>(prompts[3].size());
+            for (uint32_t r = 0; r < 6u; ++r) {
+                masked_round({{sid, tok, kv, kv, 3u, PERFUSE_CUDA_SPEC_PROPOSER_AUTO, 0u, 4u, 0u, stoch_sp}}, bt,
+                    [&](const auto& dr, auto& m) {
+                        if (r % 3u == 0u) {
+                            allow(m, 0, {dr[0]}); allow(m, 1, {(dr[1] + 5u) % V, (dr[1] + 29u) % V});
+                            allow(m, 2, {(dr[2] + 7u) % V}); allow(m, 3, {11u, 22u});
+                        } else if (r % 3u == 1u) {
+                            for (uint32_t k = 0; k < 3u; ++k) allow(m, k, {dr[k]});
+                            allow(m, 3, {(dr[2] + 13u) % V, (dr[2] + 41u) % V});
+                        } else {
+                            for (uint32_t k = 0; k < 3u; ++k) allow(m, k, {dr[k], (dr[k] + 13u) % V});
+                            allow(m, 3, {(dr[0] + 19u) % V, (dr[1] + 37u) % V});
+                        }
+                    }, d, out, cnt);
+                if (r % 3u == 0u) require(cnt[0] == 2u && out[0] == d[0], "16c stoch accept+reject r=" + std::to_string(r) + " count=" + std::to_string(cnt[0]) + " draft=" + std::to_string(d[0]) + " token=" + std::to_string(out[0]));
+                if (r % 3u == 1u) require(cnt[0] == 4u, "16c stoch bonus");
+                kv += cnt[0];
+                tok = out[cnt[0] - 1u];
+            }
+            perfuse_cuda_release_seq(model.handle, sid);
+        }
+        std::printf("[PASS] Test 16 (%s): masked speculative rounds\n", use_dflash2 ? "DFlash2" : "MTP");
+    };
+    run_backend(false);
+    run_backend(true);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     bool run_bench = false;
     bool only_sparse_verify = false;
     bool only_dflash2_e2e = false;
+    bool only_masked_spec = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--only-sparse-verify") == 0) {
             only_sparse_verify = true;
         } else if (std::strcmp(argv[i], "--only-dflash2-e2e") == 0) {
             only_dflash2_e2e = true;
+        } else if (std::strcmp(argv[i], "--only-masked-spec") == 0) {
+            only_masked_spec = true;
         } else if (std::strcmp(argv[i], "--bench") == 0) {
             run_bench = true;
         }
     }
     try {
+        if (only_masked_spec) {
+            test_masked_speculative_rounds();
+            std::printf("ALL MASKED SPECULATIVE TESTS PASSED\n");
+            return 0;
+        }
         if (only_dflash2_e2e) {
             test_dflash2_end_to_end();
             std::printf("ALL DFLASH2 E2E TESTS PASSED\n");
@@ -7049,6 +7246,7 @@ int main(int argc, char** argv) {
         test_dflash2_end_to_end();
         test_spec_round_boundaries_and_legacy_adapter();
         test_mtp_device_metadata_reuse_regressions();
+        test_masked_speculative_rounds();
         if (run_bench) bench_sampling_and_verify_248k();
         std::printf("ALL GENERAL SPECULATIVE DECODING TESTS PASSED\n");
         return 0;

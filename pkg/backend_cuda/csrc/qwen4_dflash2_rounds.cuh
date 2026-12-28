@@ -250,6 +250,7 @@ struct DFlash2UploadView {
 // ============================================================================
 
 struct RoundsEngine {
+    qwen4_spec::MaskedVerify masked_verify;
     static constexpr uint32_t WIDE_VERIFY_ROWS = qwen4::Engine::SUFFIX_ROWS; // 32
     static constexpr uint32_t WIDE_DRAFTS = WIDE_VERIFY_ROWS - 1u;           // 31
     // Orthogonal Philox key salt for DFlash2 selector_walk_kernel so u_draft is
@@ -322,6 +323,7 @@ struct RoundsEngine {
     DeviceBuf d_ple_packed;
     qwen4_spec::BatchPleWorkItem ple_work;
 
+    cudaEvent_t ev_started = nullptr;
     cudaEvent_t ev_draft_done = nullptr;
     cudaEvent_t ev_ple_ready = nullptr;
     cudaEvent_t ev_computed = nullptr;
@@ -333,9 +335,10 @@ struct RoundsEngine {
         uint8_t drafts = 0;
         uint8_t sparse = 0;
         uint8_t wide = 0;
+        bool masked = false;
         bool operator==(const GraphKey& o) const {
             return batch_size == o.batch_size && drafts == o.drafts &&
-                   sparse == o.sparse && wide == o.wide;
+                   sparse == o.sparse && wide == o.wide && masked == o.masked;
         }
     };
     struct GraphKeyHash {
@@ -344,7 +347,7 @@ struct RoundsEngine {
                          (static_cast<uint64_t>(k.drafts) << 16) |
                          (static_cast<uint64_t>(k.sparse) << 24) |
                          (static_cast<uint64_t>(k.wide) << 25);
-            return std::hash<uint64_t>{}(v);
+            return std::hash<uint64_t>{}(v | (static_cast<uint64_t>(k.masked) << 28));
         }
     };
     struct RoundGraphEntry {
@@ -393,9 +396,11 @@ struct RoundsEngine {
     uint32_t active_slot_id = 0;
     uint32_t pending_total_rows = 0;
     std::vector<qwen4_spec::ProposalSeqInfo> pending_seqs;
+    SpecRoundTrace pending_trace;
 
     ~RoundsEngine() {
         invalidate_graphs();
+        if (ev_started) { cudaEventDestroy(ev_started); ev_started = nullptr; }
         if (ev_draft_done) { cudaEventDestroy(ev_draft_done); ev_draft_done = nullptr; }
         if (ev_ple_ready) { cudaEventDestroy(ev_ple_ready); ev_ple_ready = nullptr; }
         if (ev_computed) { cudaEventDestroy(ev_computed); ev_computed = nullptr; }
@@ -477,10 +482,15 @@ struct RoundsEngine {
         reserve.max_k = static_cast<int>(init_rows);
         q4.ensure_scratchpads(st, init_rows, init_rows, 1, static_cast<size_t>(st.graph_max_blocks), &reserve);
 
-        check_cuda(cudaEventCreateWithFlags(&ev_draft_done, cudaEventDisableTiming), "create dflash2 draft event");
+        const unsigned timing_flags = trace_timing_enabled() ? cudaEventDefault : cudaEventDisableTiming;
+        if (trace_timing_enabled()) {
+            check_cuda(cudaEventCreate(&ev_started), "create dflash2 start event");
+        }
+        check_cuda(cudaEventCreateWithFlags(&ev_draft_done, timing_flags), "create dflash2 draft event");
         check_cuda(cudaEventCreateWithFlags(&ev_ple_ready, cudaEventDisableTiming), "create dflash2 ple event");
-        check_cuda(cudaEventCreateWithFlags(&ev_computed, cudaEventDisableTiming), "create dflash2 computed event");
-        check_cuda(cudaEventCreateWithFlags(&ev_copied, cudaEventDisableTiming), "create dflash2 copied event");
+        check_cuda(cudaEventCreateWithFlags(&ev_computed, timing_flags), "create dflash2 computed event");
+        check_cuda(cudaEventCreateWithFlags(&ev_copied, cudaEventDisableTiming | cudaEventBlockingSync),
+                   "create dflash2 copied event");
 
         refresh_gdn_ptrs(q4, st.stream);
         progress.resize(static_cast<size_t>(std::max(1, q4.pool_capacity)));
@@ -622,6 +632,7 @@ struct RoundsEngine {
         size_t block_tables_len,
         const uint32_t* ext_drafts_ptr,
         size_t ext_drafts_len,
+        uint32_t* out_drafts, size_t out_drafts_len,
         bool& mutated_gpu,
         std::vector<int>& mutated_seq_slots
     ) {
@@ -637,6 +648,9 @@ struct RoundsEngine {
         if (!seqs_ptr || num_seqs == 0 || num_seqs > INT_MAX) {
             throw std::runtime_error("submit_speculative_round requires non-empty seqs");
         }
+
+        const bool trace = trace_timing_enabled();
+        const uint64_t submit_start_ns = trace ? trace_monotonic_now_ns() : 0ULL;
 
         const size_t B = num_seqs;
         const uint32_t S = static_cast<uint32_t>(dflash2.cfg.pred_slots());
@@ -654,6 +668,10 @@ struct RoundsEngine {
         const bool all_block = summary.block_seq_count == B;
         const uint32_t total_rows = summary.total_rows;
         const uint32_t total_drafts = summary.total_drafts;
+        const bool masked = out_drafts_len != 0;
+        if (masked && (!out_drafts || out_drafts_len != total_drafts)) {
+            throw std::runtime_error("speculative proposal buffer size mismatch");
+        }
         const uint32_t max_blocks_per_seq = summary.max_blocks_per_seq;
         const uint32_t max_ctx_len = summary.max_ctx_len;
         const uint32_t max_q_len = summary.max_q_len;
@@ -854,6 +872,9 @@ struct RoundsEngine {
         hv.starts[B] = total_rows;
 
         // Single contiguous H2D upload for ALL round metadata.
+        if (trace && ev_started) {
+            check_cuda(cudaEventRecord(ev_started, st.stream), "record dflash2 round start");
+        }
         check_cuda(cudaMemcpyAsync(d_upload_slab.ptr, h_upload_slab.ptr, layout.total_bytes,
                                    cudaMemcpyHostToDevice, st.stream), "upload dflash2 round slab");
 
@@ -960,10 +981,7 @@ struct RoundsEngine {
         vc.meta = dv;
         const StopTokenSet stop_eos = st.effective_stop_eos(q4);
 
-        auto launch_verify_stage = [&](bool capture) {
-            q4.launch(st, 0, static_cast<int>(total_rows), static_cast<int>(B),
-                      static_cast<int>(bt_stride), static_cast<int>(total_rows),
-                      sparse, max_q_len, capture, &vc);
+        auto sample_and_commit = [=, &st, &q4, &dflash2, &infos] {
 
             const uint32_t* cand_ids_ptr = (wide || all_block)
                 ? d_final_drafts.as<uint32_t>()
@@ -1088,6 +1106,13 @@ struct RoundsEngine {
             }
         };
 
+        auto launch_verify_stage = [&](bool capture) {
+            q4.launch(st, 0, static_cast<int>(total_rows), static_cast<int>(B),
+                      static_cast<int>(bt_stride), static_cast<int>(total_rows),
+                      sparse, max_q_len, capture, &vc);
+            if (!masked) sample_and_commit();
+        };
+
         // Lookup/validate two-stage CUDA Graph cache entry.
         RoundGraphEntry* g_entry = nullptr;
         if (can_use_graph) {
@@ -1095,7 +1120,7 @@ struct RoundsEngine {
                 static_cast<uint16_t>(B),
                 static_cast<uint8_t>(W_uniform),
                 static_cast<uint8_t>(sparse ? 1 : 0),
-                static_cast<uint8_t>(wide ? 1 : 0)
+                static_cast<uint8_t>(wide ? 1 : 0), masked
             };
             auto it = round_graphs.find(key);
             if (it == round_graphs.end()) {
@@ -1119,8 +1144,11 @@ struct RoundsEngine {
         }
 
         // --- Execute Stage 1: Draft ---
+        bool draft_captured = false;
+        bool verify_captured = false;
         if (g_entry) {
             if (!g_entry->draft.exec) {
+                draft_captured = true;
                 warm_cublas_plans(st, q4, dflash2, static_cast<int>(B), static_cast<int>(W_uniform), wide);
                 g_entry->draft = GraphEntry::capture(st.stream, launch_draft_stage);
                 g_entry->slab_ptr = d_upload_slab.ptr;
@@ -1134,6 +1162,11 @@ struct RoundsEngine {
         }
         check_cuda(cudaEventRecord(ev_draft_done, st.stream), "record dflash2 draft done");
 
+        if (masked) {
+            masked_verify.stage(st, ev_draft_done, ev_copied, h_out_tokens.ptr, d_final_drafts.ptr,
+                                total_drafts, total_rows, V);
+        }
+
         // --- Execute Stage 2: Async PLE Host Gather (overlapped on q4.ple_stream) ---
         if (q4.has_ple) {
             qwen4_spec::stage_batch_ple_async(
@@ -1145,6 +1178,7 @@ struct RoundsEngine {
         // --- Execute Stage 3-5: Target Verify + Sparse Verifier + Exact Commit ---
         if (g_entry) {
             if (!g_entry->verify.exec) {
+                verify_captured = true;
                 warm_cublas_plans(st, q4, dflash2, static_cast<int>(B), static_cast<int>(W_uniform), wide);
                 g_entry->verify = GraphEntry::capture(st.stream, [&] { launch_verify_stage(true); });
                 g_entry->saved_gdn_qkv_raw = vc.saved_gdn_qkv_raw;
@@ -1172,24 +1206,47 @@ struct RoundsEngine {
         st.last_count = 0;
 
         // --- Async D2H Download ---
-        check_cuda(cudaEventRecord(ev_computed, st.stream), "record dflash2 round computed");
-        check_cuda(cudaStreamWaitEvent(st.copy_stream, ev_computed, 0), "copy_stream wait dflash2 round");
-        check_cuda(cudaMemcpyAsync(h_out_tokens.ptr, d_out_tokens.ptr,
-                                   static_cast<size_t>(total_rows) * sizeof(uint32_t),
-                                   cudaMemcpyDeviceToHost, st.copy_stream), "download dflash2 round tokens");
-        check_cuda(cudaMemcpyAsync(h_out_counts.ptr, d_out_counts.ptr,
-                                   B * sizeof(uint32_t),
-                                   cudaMemcpyDeviceToHost, st.copy_stream), "download dflash2 round counts");
-        if (wide_suffix) {
-            check_cuda(cudaMemcpyAsync(h_next_periods.ptr, d_next_periods.ptr,
+        auto download = [=, &st] {
+            check_cuda(cudaEventRecord(ev_computed, st.stream), "record dflash2 round computed");
+            check_cuda(cudaStreamWaitEvent(st.copy_stream, ev_computed, 0), "copy_stream wait dflash2 round");
+            check_cuda(cudaMemcpyAsync(h_out_tokens.ptr, d_out_tokens.ptr,
+                                       static_cast<size_t>(total_rows) * sizeof(uint32_t),
+                                       cudaMemcpyDeviceToHost, st.copy_stream), "download dflash2 round tokens");
+            check_cuda(cudaMemcpyAsync(h_out_counts.ptr, d_out_counts.ptr,
                                        B * sizeof(uint32_t),
-                                       cudaMemcpyDeviceToHost, st.copy_stream), "download dflash2 round periods");
+                                       cudaMemcpyDeviceToHost, st.copy_stream), "download dflash2 round counts");
+            if (wide_suffix) {
+                check_cuda(cudaMemcpyAsync(h_next_periods.ptr, d_next_periods.ptr,
+                                           B * sizeof(uint32_t),
+                                           cudaMemcpyDeviceToHost, st.copy_stream), "download dflash2 round periods");
+            }
+            check_cuda(cudaEventRecord(ev_copied, st.copy_stream), "record dflash2 round copied");
+        };
+        if (masked) {
+            check_cuda(cudaEventSynchronize(ev_copied), "wait for draft IDs");
+            std::memcpy(out_drafts, h_out_tokens.ptr, total_drafts * sizeof(uint32_t));
+            masked_verify.finish = [sample_and_commit, download] {
+                sample_and_commit();
+                download();
+            };
+        } else {
+            download();
         }
-        check_cuda(cudaEventRecord(ev_copied, st.copy_stream), "record dflash2 round copied");
 
         active_slot_id = next_slot_id;
         next_slot_id ^= 1u;
         pending_total_rows = total_rows;
+        if (trace) {
+            pending_trace.submit_start_ns = submit_start_ns;
+            pending_trace.submit_end_ns = trace_monotonic_now_ns();
+            pending_trace.engine = "dflash2";
+            pending_trace.path = !g_entry ? "eager" : ((draft_captured || verify_captured) ? "capture" : "replay");
+            pending_trace.batch = static_cast<uint32_t>(B);
+            pending_trace.rows = total_rows;
+            pending_trace.drafts = total_drafts;
+            pending_trace.masked = masked ? 1u : 0u;
+            pending_trace.wide = wide ? 1u : 0u;
+        }
         pending = true;
         return active_slot_id;
     }
@@ -1199,6 +1256,7 @@ struct RoundsEngine {
         State& st,
         qwen4::Engine& q4,
         uint32_t slot,
+        const uint32_t* masks, size_t masks_len,
         uint32_t* out_tokens,
         size_t out_tokens_len,
         uint32_t* out_counts,
@@ -1218,6 +1276,10 @@ struct RoundsEngine {
             throw std::runtime_error("collect_speculative_round out_suffix_ready null or too small");
         }
 
+        const bool trace = trace_timing_enabled();
+        const uint64_t collect_start_ns = trace ? trace_monotonic_now_ns() : 0ULL;
+
+        masked_verify.resume(st, masks, masks_len, static_cast<int>(total_rows), q4.model_cfg.vocab_size, poisoned);
         const auto& metas = pending_seqs;
         pending = false;
 
@@ -1279,6 +1341,13 @@ struct RoundsEngine {
 
         qwen4_spec::copy_round_outputs(
             metas, h_toks, h_cnts, h_pers, out_tokens, out_counts, out_suffix_ready, out_suffix_ready_len);
+
+        if (trace) {
+            uint32_t output_count = 0;
+            for (size_t s = 0; s < B; ++s) output_count += h_cnts[s];
+            pending_trace.emit(collect_start_ns, trace_monotonic_now_ns(), output_count,
+                               ev_started, ev_draft_done, ev_computed);
+        }
     }
 };
 

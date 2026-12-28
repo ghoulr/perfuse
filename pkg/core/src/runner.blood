@@ -11,7 +11,33 @@ pub fn context_blocks(max_seq_len: u32) -> u32 fails { EngineError } {
     (max_seq_len - 1u32) / KV_BLOCK_SIZE + 1u32
 }
 
+/// Logical work travels with the ticket, independent of the physical query shape.
+@derive(Copy)
+pub struct StepWork {
+    pub decode: u64 = 0u64
+    pub decode_kv: u64 = 0u64
+    pub prefill: u64 = 0u64
+    priv prefill_history: u64 = 0u64
+}
+
+pub fn StepWork.new() -> StepWork { StepWork {} }
+
+pub fn StepWork.add(mut w: StepWork, decode: bool, start: u64, tokens: u64) {
+    if decode {
+        w.decode += tokens
+        w.decode_kv += start
+    } else {
+        w.prefill += tokens
+        w.prefill_history += tokens * start
+    }
+}
+
+pub fn StepWork.prefill_kv(w: StepWork) -> u64 {
+    w.prefill_history / std.num.max(w.prefill, 1u64)
+}
+
 pub struct StepBatch {
+    pub work: StepWork = StepWork {}
     pub vision: Vec<VisionSlice> = []
     pub token_ids: Vec<u32>
     pub prev_sample_slots: Vec<i32>
@@ -47,6 +73,7 @@ pub fn StepBatch.new() -> StepBatch {
 }
 
 pub fn StepBatch.clear(mut b: StepBatch) {
+    b.work = StepWork {}
     b.vision.clear()
     b.token_ids.clear()
     b.prev_sample_slots.clear()
@@ -66,9 +93,11 @@ pub fn StepBatch.clear(mut b: StepBatch) {
 }
 
 pub linear struct StepTicket {
+    pub submit_ns: u64 = 0u64
     priv owner: u64
     priv slot: u32
     pub num_samples: u32
+    pub work: StepWork = StepWork {}
     pub is_mtp_round: bool = false
     pub is_spec_round: bool = false
     pub num_seqs: u32 = 1u32
@@ -109,6 +138,8 @@ pub struct SpecRoundBatch {
     pub seqs: Vec<SpecSeq> = []
     pub block_tables: Vec<i32> = []
     pub external_draft_tokens: Vec<u32> = []
+    // Reusable scratch, only the active rows are passed to collect.
+    pub verification_masks: Vec<u32> = []
 }
 
 pub fn SpecRoundBatch.new() -> SpecRoundBatch {
@@ -213,6 +244,7 @@ pub service ModelRunner {
     fn supports_state_pool(_handle: u64) -> bool { false }
     fn supports_grouped_prefill(_handle: u64) -> bool { false }
     fn supports_images(_handle: u64) -> bool { false }
+    fn vision_workspace_growth(_handle: u64, _tokens: u32) -> u64 { 0u64 }
     fn can_encode_image(_handle: u64) -> bool fails { EngineError } { true }
     fn encode_image(_handle: u64, _image: Image) -> u64 fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "this backend does not support image input" }
@@ -221,6 +253,7 @@ pub service ModelRunner {
     fn release_image(_handle: u64, _id: u64) {}
     fn submit_step(handle: u64, batch: StepBatch) -> u32 fails { EngineError }
     fn collect_step(handle: u64, slot: u32, mut out_tokens: [u32]) fails { EngineError }
+    fn last_step_gpu_us(_handle: u64) -> u64 { 0u64 }
     fn try_grouped_prefill(
         _handle: u64,
         _seq_id: u64,
@@ -255,12 +288,14 @@ pub service ModelRunner {
     fn submit_speculative_round(
         _handle: u64,
         _batch: SpecRoundBatch,
+        mut _proposals: [u32],
     ) -> u32 fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "general speculative rounds require the CUDA backend" }
     }
     fn collect_speculative_round(
         _handle: u64,
         _slot: u32,
+        _masks: [u32],
         mut _out_tokens: [u32],
         mut _out_counts: [u32],
         mut _out_suffix_ready: [u32],
@@ -522,17 +557,23 @@ pub fn LoadedModel.submit_step(
     batch: StepBatch,
 ) -> StepTicket needs { ModelRunner } fails { EngineError } {
     let slot = ModelRunner.submit_step(m.handle, batch)?
-    StepTicket { owner: m.handle, slot, num_samples: batch.sample_token_indices.len().to_u32() }
+    StepTicket {
+        owner: m.handle,
+        slot,
+        num_samples: batch.sample_token_indices.len().to_u32(),
+        work: batch.work,
+    }
 }
 
 pub fn LoadedModel.collect_step(
     m: LoadedModel,
     move ticket: StepTicket,
     mut out_tokens: [u32],
-) needs { ModelRunner } fails { EngineError } {
+) -> u64 needs { ModelRunner } fails { EngineError } {
     let StepTicket { owner, slot, is_mtp_round, is_spec_round, .. } = move ticket
     assert owner == m.handle && !is_mtp_round && !is_spec_round
     ModelRunner.collect_step(m.handle, slot, mut out_tokens)?
+    ModelRunner.last_step_gpu_us(m.handle)
 }
 
 pub fn LoadedModel.try_grouped_prefill(
@@ -595,6 +636,7 @@ pub fn LoadedModel.collect_mtp_round(
 pub fn LoadedModel.submit_speculative_round(
     m: LoadedModel,
     batch: SpecRoundBatch,
+    mut proposals: [u32],
 ) -> StepTicket needs { ModelRunner } fails { EngineError } {
     if !m.speculative_rounds() {
         fail EngineError.InvalidConfig { msg: "speculative rounds are not configured on this model" }
@@ -615,7 +657,7 @@ pub fn LoadedModel.submit_speculative_round(
         }
         total_rows += s.drafts.to_u64() + 1u64
     }
-    let slot = ModelRunner.submit_speculative_round(m.handle, batch)?
+    let slot = ModelRunner.submit_speculative_round(m.handle, batch, mut proposals)?
     StepTicket {
         owner: m.handle,
         slot,
@@ -628,6 +670,7 @@ pub fn LoadedModel.submit_speculative_round(
 pub fn LoadedModel.collect_speculative_round(
     m: LoadedModel,
     move ticket: StepTicket,
+    masks: [u32],
     mut out_tokens: [u32],
     mut out_counts: [u32],
     mut out_suffix_ready: [u32],
@@ -636,7 +679,7 @@ pub fn LoadedModel.collect_speculative_round(
     assert owner == m.handle && is_spec_round
     assert out_tokens.len() >= num_samples.to_u64() && out_counts.len() == num_seqs.to_u64()
     assert out_suffix_ready.is_empty() || out_suffix_ready.len() == num_seqs.to_u64()
-    ModelRunner.collect_speculative_round(m.handle, slot, mut out_tokens, mut out_counts, mut out_suffix_ready)?
+    ModelRunner.collect_speculative_round(m.handle, slot, masks, mut out_tokens, mut out_counts, mut out_suffix_ready)?
 }
 
 pub fn LoadedModel.configure_hidden_export(

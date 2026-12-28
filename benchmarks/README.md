@@ -2,6 +2,29 @@
 
 本目录提供基于 Python 3 标准库的 HTTP 基准脚本与 RTX 4090（24 GiB）实测记录，覆盖 35B 单路对话、多轮前缀复用、双模型同驻和语音转写。
 
+## 同时提交一批任务
+
+使用 [http_batch_bench.py](http_batch_bench.py) 测量整批完成时间。输入为 JSONL 文件，每行包含一个完整的 Chat Completions 请求体。客户端提前序列化所有请求，每条使用独立连接，通过屏障同时放行。默认要求每条都正常停止、返回用量及 SSE 结束标记。带 `json_schema` 的请求还需要 Python `jsonschema` 包，逐条校验内容。固定输出长度的对照可用 `--expect-finish length`，此时每条都必须达到 `max_completion_tokens` 或 `max_tokens` 指定的输出长度。
+
+```sh
+python benchmarks/http_batch_bench.py requests.jsonl \
+  --base-url http://127.0.0.1:8000 --output batch.json
+```
+
+`wall_s` 从放行到最后一条 SSE 结束，`requests_per_s` 为整批请求数除以该时间。对照时核对输入摘要、每条用量、输出摘要和缓存冷热。检查 `last_start_s` 与 `first_end_s` 判断客户端是否在首条结束前已开始发送所有请求，实际到达引擎的时刻需看服务端追踪。批量超过服务的 `--max-queue` 或系统连接容量时，拒绝和失败都会使整轮无效，脚本不会重试。输出文件不存储提示词、媒体或回复正文。
+
+## 纯文本前缀压力测试
+
+在两次独立启动、相同预热的服务上分别运行以下命令。对照组跳过最初的 160 条短请求。两组随后都提交 12 条长系统提示、12 条无关输入，再更换用户问题并复用第一批系统提示。每条只生成一个 token，用于测量预填。
+
+```sh
+python benchmarks/prefix_pressure_bench.py --base-url http://127.0.0.1:8000 --control --output control.json
+# Restart the server with the same settings and warmup before the second run.
+python benchmarks/prefix_pressure_bench.py --base-url http://127.0.0.1:8000 --output pressure.json
+```
+
+对比 `probe` 的命中 token 和完成时间，同时检查 `seed`、`churn` 与 `probe` 合计耗时，避免只看命中率而忽略保存状态的成本。具体能否填满检查点池取决于模型与缓存配置。
+
 ## 35B 单路聊天
 
 默认的 `solo-35b-v1` 套件（[solo_35b.json](prompts/solo_35b.json)）包含短问答、代码生成和 6K+ 长输入 3 题，扩展套件（[solo_35b_extended.json](prompts/solo_35b_extended.json)）补充 21 题（复制、编辑、表格、多语对话与代码）。

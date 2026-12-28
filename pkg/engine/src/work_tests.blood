@@ -1,0 +1,137 @@
+namespace engine
+
+test "equal concurrency changes plan with input work, observed round cost and yield" {
+    let model = core.StepTimeModel.new()
+    model.observe(0u64, 1000u64, 100000u64)
+    let w = NextWork { decode: 1u64, candidates: 1u64, draft_gain_eighths: 16u64, prefill: 20u64 }
+    let h = RoundHistory { round_us: 25000u64 }
+    assert !prefer_round(w, h, model, 1024u64)
+    w.prefill = 2000u64
+    assert prefer_round(w, h, model, 1024u64)
+    w.prefill = 20000u64
+    assert !prefer_round(w, h, model, 1024u64)
+    w.prefill = 2000u64
+    observe_round(mut h, 50000u64)
+    assert !prefer_round(w, h, model, 1024u64)
+    h.spent_us = 0u64
+    assert prefer_round(w, h, model, 1024u64)
+    w.draft_gain_eighths = 1u64
+    assert !prefer_round(w, h, model, 1024u64)
+    w.prefill = 0u64
+    assert prefer_round(w, h, model, 1024u64)
+}
+
+test "active speech bounds a large prefill without losing progress or exceeding the cap" {
+    let w = NextWork { speech: true, prefill: 25000u64 }
+    let timing = core.StepTimeModel.new()
+    timing.observe(0u64, 1000u64, 200000u64)
+    let share = work_budget(w, timing, 4096u64)
+    assert share > 0u64 && share < 4096u64
+    assert work_budget(w, timing, 20u64) == 20u64
+    w.speech = false
+    assert work_budget(w, timing, 4096u64) == 4096u64
+}
+
+test "mixed batches finish ready input within the hard cap without borrowing from speech" {
+    let timing = core.StepTimeModel.new()
+    timing.observe(4u64, 0u64, 30000u64)
+    timing.observe(4u64, 1000u64, 230000u64)
+    let w = NextWork { decode: 4u64, prefill: 1300u64 }
+    assert timing.adaptive_step_budget(w.decode, 2048u64) < 1304u64
+    assert work_budget(w, timing, 2048u64) == 1304u64
+    assert work_budget(w, timing, 1024u64) == 1024u64
+    w.speech = true
+    assert work_budget(w, timing, 2048u64) < 1304u64
+}
+
+test "active vision and in-flight prefill relay suppress premature speculative switches" {
+    let model = core.StepTimeModel.new()
+    model.observe(0u64, 2048u64, 140000u64)
+    model.observe(4u64, 0u64, 6200u64)
+    let h = RoundHistory { round_us: 14000u64, switch_us: 25000u64 }
+    let w = NextWork {
+        decode: 4u64,
+        candidates: 4u64,
+        draft_gain_eighths: 72u64,
+        prefill: 6000u64,
+        vision_active: true,
+        pending: true,
+        isolated: true,
+    }
+    // Active vision with ready prefill keeps prefill overlapping vision even when decode is overdue.
+    assert !prefer_round(w, h, model, 2048u64, false)
+    assert !prefer_round(w, h, model, 2048u64, true)
+    // Packed batches still use the observed verification window with the same work.
+    w.isolated = false
+    assert prefer_round(w, h, model, 2048u64, false)
+    w.isolated = true
+    // Without ready prefill, speculative decode still overlaps active vision.
+    w.prefill = 0u64
+    assert prefer_round(w, h, model, 2048u64, false)
+    // Ready prefill finishing in one ordinary step is not interrupted before completion.
+    w.vision_active = false
+    w.pending = false
+    w.prefill = 1244u64
+    assert !prefer_round(w, h, model, 2048u64, false)
+    // Multi-chunk prefill with an active ordinary relay avoids mid-stream drains when not overdue.
+    w.prefill = 6000u64
+    w.pending = true
+    assert !prefer_round(w, h, model, 2048u64, false)
+    // When already drained (`!pending`), the observed cost window still governs continuation.
+    w.pending = false
+    assert prefer_round(w, h, model, 2048u64, false)
+}
+
+test "overdue decode compares measured switch-plus-round cost against overlapped ordinary decode" {
+    let model = core.StepTimeModel.new()
+    model.observe(0u64, 2048u64, 140000u64)
+    let w = NextWork {
+        decode: 4u64,
+        candidates: 4u64,
+        draft_gain_eighths: 72u64,
+        prefill: 8000u64,
+        pending: true,
+        isolated: true,
+    }
+    let h = RoundHistory { round_us: 14000u64, switch_us: 25000u64 }
+    // Live backend with unobserved ordinary decode calibrates ordinary decode at zero switch cost first.
+    assert !prefer_round(w, h, model, 2048u64, true)
+    // Once ordinary batch decode (6.2ms / 4 = 1.55ms/tok) is observed, paying 25ms+14ms for 13 tokens loses.
+    model.observe(4u64, 0u64, 6200u64)
+    assert !prefer_round(w, h, model, 2048u64, true)
+    // Single-stream high-yield decode beats paying the relay drain (37ms / 8 = 4.6ms/tok < 6.2ms/tok).
+    w.decode = 1u64
+    w.candidates = 1u64
+    w.draft_gain_eighths = 56u64
+    h.round_us = 12000u64
+    assert prefer_round(w, h, model, 2048u64, true)
+    // Without an in-flight ordinary relay (`!pending`), batch speculation beats ordinary decode.
+    w.decode = 4u64
+    w.candidates = 4u64
+    w.draft_gain_eighths = 72u64
+    w.pending = false
+    assert prefer_round(w, h, model, 2048u64, true)
+    h.round_us = 50000u64
+    assert !prefer_round(w, h, model, 2048u64, true)
+}
+
+test "decode wait bound scales with prefill step cost and round observation isolates contention" {
+    let model = core.StepTimeModel.new()
+    let w = NextWork { decode: 4u64, prefill: 6000u64, isolated: true }
+    assert !decode_due_after_chunk(0u64, w, model, 2048u64)
+    model.observe(0u64, 2048u64, 140000u64)
+    // The same wait leaves room for a short chunk but not another full chunk.
+    assert !decode_due_after_chunk(280000u64, w, model, 512u64)
+    assert decode_due_after_chunk(280000u64, w, model, 2048u64)
+    let slow = core.StepTimeModel.new()
+    slow.observe(0u64, 2048u64, 260000u64)
+    assert !decode_due_after_chunk(200000u64, w, slow, 2048u64)
+    assert decode_due_after_chunk(300000u64, w, slow, 2048u64)
+
+    let h = RoundHistory {}
+    observe_round(mut h, 14000u64, 26000u64, false)
+    assert h.round_us == 14000u64 && h.switch_us == 26000u64 && h.spent_us == 40000u64
+    // Vision/speech contention still charges elapsed budget without poisoning clean baselines.
+    observe_round(mut h, 100000u64, 50000u64, true)
+    assert h.round_us == 14000u64 && h.switch_us == 26000u64 && h.spent_us == 190000u64
+}
