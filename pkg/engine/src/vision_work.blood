@@ -125,10 +125,10 @@ priv fn reuse_cached_vision(
     mut s: SeqState,
     mut cache: EngineCache,
     end: u64,
-) -> bool needs { EngineNotifier } {
-    if s.media_pending || s.pending_error.is_some() { return false }
+) needs { EngineNotifier } {
+    if s.media_pending || s.pending_error.is_some() { return }
     let attached = false
-    if cache.vision_cache_enabled && !vision_span_ready(s, end) {
+    if cache.vision_cache_enabled {
         ensure_media_spans(mut s)
         while s.next_image_idx < s.images.len() {
             let i = s.next_image_idx
@@ -150,7 +150,6 @@ priv fn reuse_cached_vision(
         (attached && ready_prefill_end(s, s.num_computed.to_u64(), cache) > s.num_computed.to_u64())) {
         timing_end_vision(mut s.timing, EngineNotifier.timing_now_ns())
     }
-    attached
 }
 
 /// Advance only the authorized span. A synchronous backend may finish multiple
@@ -160,7 +159,7 @@ priv fn prepare_vision(
 ) -> bool needs { core.ModelRunner, EngineNotifier } {
     if !claim_vision_pending(mut s, mut cache, model) { return false }
     while !vision_span_ready(s, end) {
-        let _ = reuse_cached_vision(mut s, mut cache, end)
+        reuse_cached_vision(mut s, mut cache, end)
         if vision_span_ready(s, end) { break }
         if !launch_next_vision(mut s, mut cache, model) { return false }
         if !claim_vision_pending(mut s, mut cache, model) { return false }

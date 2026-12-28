@@ -8,7 +8,7 @@ pub const MAX_MIXED_STEP_TARGET_US: u64 = 200000u64
 
 /// Minimum prefill token progress guaranteed when active decodes leave room under `hard_cap`.
 pub const MIN_ADAPTIVE_PREFILL_TOKENS: u64 = 512u64
-/// Conservative initial prefill probe when only pure-decode latency has been observed so far.
+/// Small-tail cutoff for timing samples and initial prefill allowance alongside speech.
 pub const COLD_START_PREFILL_TOKENS: u64 = 256u64
 
 priv const MAX_OBSERVED_STEP_US: u64 = 60000000u64
@@ -202,8 +202,7 @@ pub fn StepTimeModel.adaptive_step_budget(
     let max_prefill = hard_cap - active_decodes
     let min_prefill = std.num.min(MIN_ADAPTIVE_PREFILL_TOKENS, max_prefill)
     if m.prefill_ns_per_tok == 0u64 {
-        let probe = std.num.clamp(COLD_START_PREFILL_TOKENS, min_prefill, max_prefill)
-        return active_decodes + probe
+        return active_decodes + min_prefill
     }
     let slack_us = if m.decode_us > 0u64 {
         let dec_us = m.estimate_decode_us(active_decodes)

@@ -11,6 +11,9 @@ priv struct NextWork {
     candidates: u64 = 0u64
     draft_gain_eighths: u64 = 0u64
     speech: bool = false
+    isolated: bool = false
+    vision_active: bool = false
+    pending: bool = false
     retire: bool = false
 }
 
@@ -25,8 +28,13 @@ priv fn next_work(
     adm: WaiterAdmission,
     cache: EngineCache,
     capacity: u64,
+    has_pending: bool,
 ) -> NextWork needs { EngineNotifier } {
-    let w = NextWork { speech: EngineNotifier.speech_active() }
+    let w = NextWork {
+        speech: EngineNotifier.speech_active(),
+        vision_active: cache.vision_grid > 0u64,
+        pending: has_pending,
+    }
     for i in 0u64..running.len() {
         let s = running[i]
         let pos = s.num_computed.to_u64()
@@ -35,6 +43,7 @@ priv fn next_work(
             // A pending grammar sample prevents relay, but can be drained for verification.
             let candidate = spec_candidate(s, capacity)
             if !candidate && !can_advance(s, capacity) { continue }
+            if s.sampling.temperature == 0.0f32 { w.isolated = true }
             w.decode += 1u64
             w.decode_kv += pos
             if candidate {
@@ -43,7 +52,10 @@ priv fn next_work(
             }
         } else if can_advance(s, capacity) {
             let end = ready_prefill_end(s, pos, cache)
-            if end > pos { w.add_prefill(pos, end - pos) }
+            if end > pos {
+                if s.sampling.temperature == 0.0f32 { w.isolated = true }
+                w.add_prefill(pos, end - pos)
+            }
         }
     }
     if adm.has {
@@ -51,9 +63,13 @@ priv fn next_work(
         let tokens = waiter_work(mut waiting[adm.first], cache)
         let start = n - tokens
         let end = ready_prefill_end(waiting[adm.first], start, cache)
-        if end > start { w.add_prefill(start, end - start) }
+        if end > start {
+            if waiting[adm.first].sampling.temperature == 0.0f32 { w.isolated = true }
+            w.add_prefill(start, end - start)
+        }
         if (end <= start && !waiting[adm.first].media_pending) || waiting[adm.first].pending_error.is_some() { w.retire = true }
     }
+    w.isolated = w.isolated && cache.policy.needs_state_anchor()
     w
 }
 
@@ -62,22 +78,40 @@ priv fn next_work(
 @derive(Copy)
 priv struct RoundHistory {
     round_us: u64 = 0u64
+    switch_us: u64 = 0u64
     spent_us: u64 = 0u64
     partial: bool = false
     decode_wait_ns: u64 = 0u64
 }
 
-priv fn decode_overdue(h: RoundHistory) -> bool needs { EngineNotifier } {
-    h.decode_wait_ns > 0u64 && elapsed_ns(h.decode_wait_ns, EngineNotifier.schedule_now_ns()) >= core.MIN_MIXED_STEP_TARGET_US * 1000u64
+// Compare projected wait after the next chunk with a budget of two typical
+// prefill steps. A submitted GPU step cannot be interrupted.
+priv fn decode_due_after_chunk(wait_us: u64, w: NextWork, timing: core.StepTimeModel, budget: u64) -> bool {
+    if !w.isolated { return wait_us >= core.MIN_MIXED_STEP_TARGET_US }
+    if wait_us == 0u64 { return false }
+    let room = budget - std.num.min(w.decode, budget)
+    let next_us = timing.estimate_prefill_us(std.num.min(w.prefill, room))
+    let limit = std.num.clamp(2u64 * next_us, 2u64 * core.MAX_MIXED_STEP_TARGET_US, 3u64 * core.MAX_MIXED_STEP_TARGET_US)
+    wait_us + next_us >= limit
 }
 
-priv fn observe_round(mut h: RoundHistory, us: u64) {
+priv fn decode_wait_us(h: RoundHistory) -> u64 needs { EngineNotifier } {
+    if h.decode_wait_ns == 0u64 { return 0u64 }
+    elapsed_ns(h.decode_wait_ns, EngineNotifier.schedule_now_ns()) / 1000u64
+}
+
+priv fn observe_round(mut h: RoundHistory, us: u64, switch_us: u64 = 0u64, contended: bool = false) {
     if us == 0u64 {
         h.spent_us = core.MAX_MIXED_STEP_TARGET_US
         return
     }
-    h.spent_us = std.u64.saturating_add(h.spent_us, us)
-    h.round_us = if h.round_us == 0u64 { us } else { (3u64 * h.round_us + us) / 4u64 }
+    h.spent_us = std.u64.saturating_add(h.spent_us, std.u64.saturating_add(us, switch_us))
+    if !contended {
+        h.round_us = if h.round_us == 0u64 { us } else { (3u64 * h.round_us + us) / 4u64 }
+        if switch_us > 0u64 {
+            h.switch_us = if h.switch_us == 0u64 { switch_us } else { (3u64 * h.switch_us + switch_us) / 4u64 }
+        }
+    }
 }
 
 priv fn work_budget(w: NextWork, timing: core.StepTimeModel, cap: u64) -> u64 {
@@ -98,14 +132,34 @@ priv fn work_budget(w: NextWork, timing: core.StepTimeModel, cap: u64) -> u64 {
     std.num.min(tokens, w.decode + std.num.max(1u64, share))
 }
 
+/// Compare draining an active ordinary relay for a speculative round against
+/// taking an overlapped ordinary decode step inside the same relay.
+priv fn spec_beats_ordinary_decode(w: NextWork, h: RoundHistory, timing: core.StepTimeModel) -> bool {
+    if timing.observations == 0u64 { return true }
+    // Calibrate ordinary decode latency at zero switch cost before breaking an active relay.
+    if timing.decode_us == 0u64 { return !w.pending }
+    if h.round_us == 0u64 { return true }
+    let dec_us = timing.estimate_decode_us(w.decode)
+    let spec_us = h.round_us + if w.pending { h.switch_us } else { 0u64 }
+    let spec_eighths = std.u64.saturating_add(8u64 * w.candidates, w.draft_gain_eighths)
+    // Spec wins per committed token iff (spec_us / (spec_eighths / 8)) < (dec_us / w.decode).
+    std.u64.saturating_mul(8u64 * w.decode, spec_us) < std.u64.saturating_mul(dec_us, spec_eighths)
+}
+
 priv fn prefer_round(w: NextWork, h: RoundHistory, timing: core.StepTimeModel, budget: u64, decode_due: bool = false) -> bool {
     if w.retire || w.candidates == 0u64 || h.partial { return false }
     // Ordinary-only tails should finish at the next ordinary opportunity.
     if w.candidates < w.decode && h.spent_us > 0u64 { return false }
-    if w.prefill == 0u64 || decode_due { return true }
+    if w.prefill == 0u64 { return true }
     let room = budget - std.num.min(w.decode, budget)
-    let chunk = std.num.min(w.prefill, room)
-    let prefill_us = timing.estimate_prefill_us(chunk)
+    // Only isolated prefill excludes decode. Packed steps can advance both
+    // and use the normal verification window even during vision execution.
+    if w.isolated {
+        if w.vision_active { return false }
+        if decode_due { return spec_beats_ordinary_decode(w, h, timing) }
+        if w.prefill <= room || w.pending { return false }
+    } else if decode_due { return true }
+    let prefill_us = timing.estimate_prefill_us(std.num.min(w.prefill, room))
     if h.round_us == 0u64 || prefill_us == 0u64 {
         return h.spent_us == 0u64 && w.prefill > room
     }

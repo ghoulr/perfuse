@@ -1813,6 +1813,7 @@ struct RoundsEngine {
             throw std::runtime_error("invalid or idle speculative round slot");
         }
         if (!pending_general) {
+            if (masks_len) throw std::runtime_error("unexpected masks for an unmasked MTP round");
             if (!out_tokens || !out_counts || out_tokens_len < pending_drafts + 1 || out_counts_len < 1) {
                 throw std::runtime_error("collect_speculative_round output buffer null or too small");
             }
@@ -1837,7 +1838,7 @@ struct RoundsEngine {
         const bool trace = trace_timing_enabled();
         const uint64_t collect_start_ns = trace ? trace_monotonic_now_ns() : 0ULL;
 
-        masked_verify.resume(st, masks, masks_len, static_cast<int>(total_rows), q4.model_cfg.vocab_size);
+        masked_verify.resume(st, masks, masks_len, static_cast<int>(total_rows), q4.model_cfg.vocab_size, mtp.poisoned);
         const auto& metas = pending_seqs;
         pending = false;
         pending_general = false;

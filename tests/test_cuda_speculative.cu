@@ -6490,6 +6490,10 @@ static void test_spec_round_boundaries_and_legacy_adapter() {
                 model.handle, 7001, a0, static_cast<uint32_t>(pr.size()), bt0.data(), bt0.size(), 3u, &rslot),
                 "14a legacy submit");
             uint32_t out[4] = {}, cnt = 0, sfx = 0;
+            const uint32_t mask = 0;
+            require(perfuse_cuda_collect_speculative_round_masked(
+                model.handle, rslot, &mask, 1, out, 4, &cnt, 1, &sfx, 1) != 0,
+                "14a legacy submit must reject unexpected masks without consuming the round");
             require_api(perfuse_cuda_collect_speculative_round(
                 model.handle, rslot, out, 4, &cnt, 1, &sfx, 1), "14a mixed general collect");
             require(cnt >= 1u && cnt <= 4u, "14a mixed general collect count out of range");

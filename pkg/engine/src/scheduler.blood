@@ -198,10 +198,12 @@ priv struct InflightCkptOffload {
 /// Staged prefix publish tied to an in-flight `pending` StepTicket so unverified GPU compute
 /// is never exposed in `RadixStateCache` before `collect_step` succeeds.
 priv linear struct StagedPublish {
+    waiter: u64 = 0u64
     seq_id: u64
     target_len: u64
     mark_anchor: bool
     ckpt: Option<core.CheckpointLease>
+    partial_block: Option<u32> = .None
 }
 
 priv linear struct EngineCache {
@@ -970,6 +972,7 @@ priv linear struct SeqState {
     cached_units: Vec<kv.CacheUnit> = []
     cached_units_span_idx: u64 = 0u64
     fork_capture_target: Option<u64> = .None
+    fork_waiter: u64 = 0u64
     last_anchor_len: u64 = 0u64
     staged_publish_len: u64 = 0u64
     staged_anchor_len: u64 = 0u64
@@ -1200,6 +1203,7 @@ priv fn seq_release_resources(
     if s.resources_released {
         return
     }
+    cache.radix.release_waiter(s.seq_id)
     let committed = s.num_computed.to_u64()
     let bs = cache.block_size.to_u64()
     let need_anchor = cache.policy.needs_state_anchor()
@@ -1547,6 +1551,26 @@ priv fn prepend_waiting(
     std.Vec.drain_with(move old, { move s => waiting.push_linear(move s) })
 }
 
+priv fn reset_chunk_start_unit(mut s: SeqState) {
+    if !s.cached_units.is_empty() {
+        s.cached_units[0] = canonical_first_unit(s.cached_units[0])
+    }
+}
+
+priv fn sync_chunk_start_rows(mut s: SeqState, rows: u32) {
+    if rows == 0u32 || s.cached_units.is_empty() { return }
+    if s.cached_units[0] is .ChunkStart { token_id, .. } {
+        s.cached_units[0] = .ChunkStart { token_id, rows }
+    }
+}
+
+priv fn canonical_first_unit(u: kv.CacheUnit) -> kv.CacheUnit {
+    match u {
+        .ChunkStart { token_id, .. } => .Text { token_id }
+        _ => u
+    }
+}
+
 priv fn reset_kv(mut s: SeqState, mut cache: EngineCache, model: core.LoadedModel) needs { core.ModelRunner } {
     if std.mem.replace(mut s.prefix_lease, Option<kv.PrefixLease>.None) is .Some(lease) {
         cache_release_prefix_lease(mut cache, move lease)
@@ -1559,9 +1583,11 @@ priv fn reset_kv(mut s: SeqState, mut cache: EngineCache, model: core.LoadedMode
     cache.apply_evictions(cache.radix.drain_deferred_evictions(), model)
     // Release vision handles and reset skipped MRoPE state while keeping `s.images` intact for cold re-admission.
     release_vision_handles(mut s, mut cache, model)
+    reset_chunk_start_unit(mut s)
     s.skipped_mrope_delta = 0u32
     s.next_image_idx = 0u64
     s.fork_capture_target = .None
+    s.fork_waiter = 0u64
     s.last_anchor_len = 0u64
     s.staged_publish_len = 0u64
     s.staged_anchor_len = 0u64
@@ -1731,6 +1757,100 @@ priv fn launch_next_vision(
 // Prefix Admission (Radix Match + L2->L1 Strata Reload + CoW Tail + Restore)
 // ============================================================================
 
+// A short template checkpoint changes the shape of a greedy prefill. Keep exact
+// partial tails, covered images, complete hits and useful fork boundaries.
+priv fn isolate_short_prefix(s: SeqState, cache: EngineCache, lcp: u64, matched: u64) -> bool {
+    if s.sampling.temperature != 0.0f32 || s.generated_count != 0u32 || s.prompt_len <= 1u64 ||
+        !(s.cached_units[0] is .Text) { return false }
+    let bs = cache.block_size.to_u64()
+    let last_page = core.align_down_block(s.prompt_len - 1u64, bs)
+    let limit = std.num.min(cache.policy.min_fork_tokens, last_page)
+    if matched == 0u64 { return lcp > 0u64 && lcp < limit }
+    if matched >= limit || matched % bs != 0u64 || first_image_covered(s, matched) { return false }
+    let decision = cache.policy.resolve_hit(lcp, matched, bs)
+    !(decision.fork_capture_target is .Some(ft) && ft < last_page)
+}
+
+// Conservative PCIe transfer rate (10 GB/s = 10,000 B/us) plus fixed sync/checksum overhead
+// used to weigh blocking on a deeper pending checkpoint offload against recomputing the gap.
+priv const PENDING_CKPT_IO_BYTES_PER_US: u64 = 10000u64
+priv const PENDING_CKPT_SYNC_OVERHEAD_US: u64 = 250u64
+
+priv fn estimate_pending_ckpt_sync_us(checkpoint_bytes: u64, ready_on_host: bool) -> u64 {
+    let one_way_us = (checkpoint_bytes + PENDING_CKPT_IO_BYTES_PER_US - 1u64) / PENDING_CKPT_IO_BYTES_PER_US
+    let trips = if ready_on_host { 1u64 } else { 2u64 }
+    std.u64.saturating_add(PENDING_CKPT_SYNC_OVERHEAD_US, std.u64.saturating_mul(one_way_us, trips))
+}
+
+/// Decides whether waiting for a deeper in-flight checkpoint offload beats using the ready
+/// checkpoint at `ready_len`. Always waits when no ready checkpoint exists; otherwise requires
+/// a meaningful token gain (`>= min_fork_tokens`) and, once prefill speed is observed, that the
+/// avoided prefill time exceeds the extra sync/reload I/O cost.
+priv fn should_sync_pending_ckpt(
+    ready_len: u64,
+    ready_on_host: bool,
+    pending_len: u64,
+    cache: EngineCache,
+    timing: core.StepTimeModel,
+) -> bool {
+    if pending_len <= ready_len { return false }
+    if ready_len == 0u64 { return true }
+    let gain = pending_len - ready_len
+    if gain < cache.policy.min_fork_tokens { return false }
+    let ctx_timing = timing.at_context(0u64, ready_len)
+    if ctx_timing.prefill_ns_per_tok == 0u64 { return true }
+    ctx_timing.estimate_prefill_us(gain) > estimate_pending_ckpt_sync_us(cache.ledger.checkpoint_slot_bytes, ready_on_host)
+}
+
+priv fn peek_reusable_prefix_tokens(s: SeqState, cache: EngineCache) -> u64 {
+    let units = s.cached_units.view_of()
+    if !cache.policy.needs_state_anchor() { return cache.radix.peek_matched_tokens(units, false, false) }
+    let probe = cache.radix.probe_checkpoint_prefix(units)
+    let direct = if isolate_short_prefix(s, cache, probe.kv_lcp_tokens, probe.matched_tokens) { 0u64 } else { probe.matched_tokens }
+    let min_req = std.num.max(cache.policy.min_fork_tokens, direct + 1u64)
+    let alt = cache.radix.probe_chunk_start_branch(units, min_req)
+    std.num.max(direct, alt.matched_tokens)
+}
+
+// Consult other first-chunk shapes only for strictly longer, checkpointed prefixes.
+// Keep the cold key until the selected lease has passed all restore checks.
+priv fn match_published_chunk_start(
+    mut s: SeqState,
+    move lease: kv.PrefixLease,
+    mut cache: EngineCache,
+    model: core.LoadedModel,
+    timing: core.StepTimeModel,
+) -> (kv.PrefixLease, u32) needs { core.ModelRunner } {
+    let original = s.cached_units[0]
+    let .Text { token_id } = canonical_first_unit(original) else { return (move lease, 0u32) }
+    let exclude = if original is .ChunkStart { rows, .. } { rows } else { 0u32 }
+    let min_req = std.num.max(cache.policy.min_fork_tokens, lease.matched_tokens + 1u64)
+    let probe = cache.radix.probe_chunk_start_branch(s.cached_units.view_of(), min_req, exclude)
+    if probe.pending_checkpoint_id is .Some(cid) {
+        let ready_len = std.num.max(lease.matched_tokens, probe.matched_tokens)
+        let ready_on_host = if probe.matched_tokens > lease.matched_tokens {
+            probe.checkpoint_on_host
+        } else {
+            lease.checkpoint_on_host
+        }
+        if should_sync_pending_ckpt(ready_len, ready_on_host, probe.pending_matched_tokens, cache, timing) {
+            let _ = cache.sync_ckpt_offload_by_id(cid, model)
+            probe = cache.radix.probe_chunk_start_branch(s.cached_units.view_of(), min_req, exclude)
+        }
+    }
+    let rows = probe.rows
+    if rows == 0u32 { return (move lease, 0u32) }
+    s.cached_units[0] = .ChunkStart { token_id, rows }
+    let alt = cache.radix.match_prefix(s.cached_units.view_of(), true, false)
+    s.cached_units[0] = original
+    if alt.matched_tokens < min_req {
+        cache.radix.release_lease(move alt)
+        return (move lease, 0u32)
+    }
+    cache.radix.release_lease(move lease)
+    (move alt, rows)
+}
+
 /// Matches `s` against `RadixStateCache`, promotes any `OnHost` KV pages & checkpoint back to
 /// GPU L1 with strict integrity verification (invalidating corrupted host subtrees on failure),
 /// executes CoW tail block copy when required, and restores hybrid recurrent state.
@@ -1741,8 +1861,10 @@ priv fn admit_prefix_cache(
     model: core.LoadedModel,
     prefill_limit: u64,
     reserved_blocks: u64,
+    timing: core.StepTimeModel,
 ) -> u64 needs { core.ModelRunner } {
     s.fork_capture_target = .None
+    s.fork_waiter = 0u64
     s.last_anchor_len = 0u64
     s.staged_publish_len = 0u64
     s.staged_anchor_len = 0u64
@@ -1758,27 +1880,36 @@ priv fn admit_prefix_cache(
     // recurrent checkpoint cannot match an arbitrary generated offset; pure KV reuse still works.
     seq_sync_units(mut s, cache.image_token_id)
     let last_page = core.align_down_block(s.prompt_len - 1u64, bs)
-    let first_lease = cache.radix.match_prefix(s.cached_units.view_of(), need_anchor, false)
-    // A short overlap without a reusable checkpoint cannot form a fork anchor.
-    // Keep the newly computed KV separate: publishing would otherwise substitute
-    // pages rounded by another prefill shape midway through this request.
-    if need_anchor && s.sampling.temperature == 0.0f32 && s.generated_count == 0u32 &&
-        first_lease.matched_tokens == 0u64 && first_lease.pending_checkpoint_id.is_none() &&
-        first_lease.kv_lcp_tokens > 0u64 && first_lease.kv_lcp_tokens < std.num.min(cache.policy.min_fork_tokens, last_page) &&
-        s.cached_units[0] is .Text { token_id } {
-        cache.radix.release_lease(move first_lease)
-        let rows = plan_prefill_step_tokens(s, 0u64, 0u64, prefill_limit, cache).to_u32()
-        s.cached_units[0] = .ChunkStart { token_id, rows }
-        first_lease = cache.radix.match_prefix(s.cached_units.view_of(), true, false)
+    if need_anchor && (!cache.inflight_ckpt_offloads.is_empty() ||
+        (s.sampling.temperature == 0.0f32 && s.generated_count == 0u32 && s.cached_units[0] is .Text { .. })) {
+        let probe = cache.radix.probe_checkpoint_prefix(s.cached_units.view_of())
+        if probe.pending_checkpoint_id is .Some(cid) &&
+            should_sync_pending_ckpt(
+                probe.matched_tokens, probe.checkpoint_on_host, probe.pending_matched_tokens, cache, timing,
+            ) {
+            let _ = cache.sync_ckpt_offload_by_id(cid, model)
+            probe = cache.radix.probe_checkpoint_prefix(s.cached_units.view_of())
+        }
+        if s.cached_units[0] is .Text { token_id } &&
+            isolate_short_prefix(s, cache, probe.kv_lcp_tokens, probe.matched_tokens) {
+            let rows = plan_prefill_step_tokens(s, 0u64, 0u64, prefill_limit, cache).to_u32()
+            s.cached_units[0] = .ChunkStart { token_id, rows }
+            let cs_probe = cache.radix.probe_checkpoint_prefix(s.cached_units.view_of())
+            if cs_probe.pending_checkpoint_id is .Some(cs_cid) &&
+                should_sync_pending_ckpt(
+                    cs_probe.matched_tokens, cs_probe.checkpoint_on_host, cs_probe.pending_matched_tokens, cache, timing,
+                ) {
+                let _ = cache.sync_ckpt_offload_by_id(cs_cid, model)
+            }
+        }
     }
-    let lease = if first_lease.matched_tokens == 0u64 && first_lease.pending_checkpoint_id.is_some() {
-        let pending_cid = first_lease.pending_checkpoint_id
-        cache.radix.release_lease(move first_lease)
-        let .Some(target_cid) = pending_cid else { return 0u64 }
-        let _ = cache.sync_ckpt_offload_by_id(target_cid, model)
-        cache.radix.match_prefix(s.cached_units.view_of(), need_anchor, false)
-    } else {
-        move first_lease
+    let lease = cache.radix.match_prefix(s.cached_units.view_of(), need_anchor, false)
+
+    let adopted_chunk_rows = 0u32
+    if need_anchor {
+        let (lease2, alt_rows) = match_published_chunk_start(mut s, move lease, mut cache, model, timing)
+        lease = move lease2
+        adopted_chunk_rows = alt_rows
     }
 
     let decision = cache.policy.resolve_hit(lease.kv_lcp_tokens, lease.matched_tokens, bs)
@@ -1786,6 +1917,31 @@ priv fn admit_prefix_cache(
         // Matching all reusable pages of the same prompt is not evidence of a fork.
         if ft < last_page || (s.sampling.temperature > 0.0f32 && ft < s.prompt_len) {
             s.fork_capture_target = .Some(ft)
+        }
+    }
+    // Historical Radix divergence right after an unaligned image end: capture the exact
+    // image boundary once so subsequent prompts with different instructions skip ViT.
+    if cache.state_pool_ok && s.generated_count == 0u32 && !s.images.is_empty() &&
+        lease.kv_lcp_tokens > 0u64 && (lease.kv_lcp_tokens % bs) == 0u64 {
+        let img_ft = exact_image_fork_target(s, lease.kv_lcp_tokens, s.prompt_len - 1u64, bs, false)
+        if img_ft > lease.kv_lcp_tokens && img_ft > lease.matched_tokens {
+            let (start_node, start_len) = if (lease.matched_tokens % bs) == 0u64 {
+                (lease.leaf_node, lease.matched_tokens)
+            } else {
+                (0u64, 0u64)
+            }
+            if cache.radix.has_diverging_partial_child(
+                start_node,
+                start_len,
+                s.cached_units.view_of(),
+                lease.kv_lcp_tokens,
+                img_ft,
+            ) {
+                s.fork_capture_target = match s.fork_capture_target {
+                    .Some(cur) if cur != lease.kv_lcp_tokens => .Some(std.num.min(cur, img_ft))
+                    _ => .Some(img_ft)
+                }
+            }
         }
     }
 
@@ -2006,6 +2162,10 @@ priv fn admit_prefix_cache(
         cache.apply_evictions(cache.radix.drain_deferred_evictions(), model)
     }
 
+    if adopted_chunk_rows != 0u32 && canonical_first_unit(s.cached_units[0]) is .Text { token_id } {
+        s.cached_units[0] = .ChunkStart { token_id, rows: adopted_chunk_rows }
+    }
+
     let prev = std.mem.replace(mut s.prefix_lease, Option<kv.PrefixLease>.Some(move lease))
     if move prev is .Some(old) { cache_release_prefix_lease(mut cache, move old) }
     s.prefix_blocks = prefix_blks
@@ -2055,11 +2215,7 @@ priv fn shared_pinned_blocks_upper(
     if max_leased > 0u64 {
         // Authoritative read-only radix lookup (O(matched blocks), zero hit_count mutation).
         seq_sync_units(mut s, cache.image_token_id)
-        let matched = cache.radix.peek_matched_tokens(
-            s.cached_units.view_of(),
-            cache.policy.needs_state_anchor(),
-            false,
-        )
+        let matched = peek_reusable_prefix_tokens(s, cache)
         best_tokens = std.num.min(matched, max_leased)
     }
     if max_staged > best_tokens {
@@ -2187,7 +2343,7 @@ priv fn waiter_work(mut s: SeqState, cache: EngineCache) -> u64 {
     let n = s.all_tokens.len()
     if !cache.prefix_enabled || n <= 1u64 { return n }
     seq_sync_units(mut s, cache.image_token_id)
-    let hit = cache.radix.peek_matched_tokens(s.cached_units.view_of(), cache.policy.needs_state_anchor(), false)
+    let hit = peek_reusable_prefix_tokens(s, cache)
     n - std.num.min(hit, n - 1u64)
 }
 
@@ -2294,10 +2450,66 @@ priv fn pop_preemptible_victim(mut running: Vec<SeqState>) -> Option<SeqState> {
     Option<SeqState>.None
 }
 
+/// Returns the exact end of an unaligned image span when `aligned_target` falls inside
+/// that image's final partial block, so a shared fork covers all image patches instead of
+/// stopping a few patches short and forcing ViT re-encoding.
+priv fn exact_image_fork_target(
+    s: SeqState,
+    aligned_target: u64,
+    max_shared: u64,
+    bs: u64,
+    require_prior_block: bool,
+) -> u64 {
+    if bs == 0u64 || s.images.is_empty() { return aligned_target }
+    let target = aligned_target
+    for img in s.images {
+        let start = img.start.to_u64()
+        let end = start + grid_size(img)
+        if end > max_shared || end >= s.prompt_len { break }
+        if (end % bs) != 0u64 && core.align_down_block(end, bs) == aligned_target {
+            if !require_prior_block || start < aligned_target {
+                target = end
+            }
+        }
+    }
+    target
+}
+
+priv fn seq_exact_image_fork_target(s: SeqState, cache: EngineCache) -> Option<u64> {
+    if !cache.prefix_enabled || !cache.state_pool_ok || s.generated_count > 0u32 || s.images.is_empty() {
+        return .None
+    }
+    let .Some(ft) = s.fork_capture_target else { return .None }
+    let bs = cache.block_size.to_u64()
+    if bs == 0u64 || ft >= s.prompt_len { return .None }
+    if (ft % bs) != 0u64 {
+        for img in s.images {
+            if img.start.to_u64() + grid_size(img) == ft {
+                return .Some(ft)
+            }
+        }
+        return .None
+    }
+    let promoted = exact_image_fork_target(s, ft, s.prompt_len - 1u64, bs, true)
+    if promoted != ft { .Some(promoted) } else { .None }
+}
+
+priv fn covers_uncached_image(s: SeqState, cached: u64, target: u64) -> bool {
+    for img in s.images {
+        let end = img.start.to_u64() + grid_size(img)
+        if end > cached && end <= target { return true }
+    }
+    false
+}
+
 priv fn seq_image_tail_boundary(s: SeqState, matched: u64, cache: EngineCache) -> Option<u64> {
     let bs = cache.block_size.to_u64()
     let media_end = s.last_media_end.to_u64()
     if bs == 0u64 || media_end == 0u64 {
+        return .None
+    }
+    let eff_anchor = std.num.max(matched, std.num.max(s.last_anchor_len, s.staged_anchor_len))
+    if eff_anchor >= media_end {
         return .None
     }
     // Align up to the first full block covering every image patch (`span.end() <= matched`)
@@ -2321,15 +2533,26 @@ priv fn plan_prefill_step_tokens(
     }
     let bs = cache.block_size.to_u64()
     let capped = std.num.min(max_take, s.prompt_len - start)
+    let exact_fork = seq_exact_image_fork_target(s, cache)
+    let policy_fork = if exact_fork.is_some() { Option<u64>.None } else { s.fork_capture_target }
     let best = cache.policy.plan_prefill_capture_target(
         start,
         s.prompt_len,
         matched,
         capped,
         s.prefix_hints.view_of(),
-        s.fork_capture_target,
+        policy_fork,
         bs,
     )
+    if exact_fork is .Some(ft) {
+        let end_limit = start + capped
+        if ft > matched && ft > start && ft < s.prompt_len && ft <= end_limit {
+            best = match best {
+                .Some(cur) => .Some(std.num.min(cur, ft))
+                .None => .Some(ft)
+            }
+        }
+    }
     if cache.policy.needs_state_anchor() {
         if seq_image_tail_boundary(s, matched, cache) is .Some(img_target) {
             let end_limit = start + capped
@@ -2369,15 +2592,22 @@ priv fn common_prefix_len(mut a: SeqState, mut b: SeqState, image_token_id: u32)
         }
         return i
     }
+    // An image inside the minimum shared prefix must match. Discard
+    // incompatible pairs before hashing media or expanding cache units.
+    if !a.images.is_empty() && !b.images.is_empty() &&
+        a.images[0].start.to_u64() < COALESCE_MIN_SHARED_TOKENS &&
+        (a.images[0].start != b.images[0].start || a.images[0].rows != b.images[0].rows ||
+            a.images[0].cols != b.images[0].cols || a.images[0].bytes.len() != b.images[0].bytes.len()) {
+        return 0u64
+    }
     seq_sync_units(mut a, image_token_id)
     seq_sync_units(mut b, image_token_id)
     // ChunkStart encodes a greedy execution shape selected only on admission.
     // For planning, compare its text token. Admission still checks the full key.
-    let i = 0u64
-    if a.cached_units[0] is .ChunkStart { token_id, .. } &&
-        b.cached_units[0] == (kv.CacheUnit.Text { token_id }) {
-        i = 1u64
+    if canonical_first_unit(a.cached_units[0]) != canonical_first_unit(b.cached_units[0]) {
+        return 0u64
     }
+    let i = 1u64
     while i < limit && a.cached_units[i] == b.cached_units[i] {
         i += 1u64
     }
@@ -2410,9 +2640,10 @@ priv fn should_defer_for_inflight_leader(
         return false
     }
     let need_anchor = cache.policy.needs_state_anchor()
-    if budget == 0u64 && !need_anchor { return false }
+    if budget == 0u64 && !need_anchor && (!cache.state_pool_ok || cand.images.is_empty()) { return false }
     let best_leader_idx = running.len()
-    let best_aligned_shared = 0u64
+    let best_target = 0u64
+    let best_shared = 0u64
 
     for i in 0u64..running.len() {
         if !can_advance(running[i], capacity) || running[i].resources_released ||
@@ -2433,7 +2664,12 @@ priv fn should_defer_for_inflight_leader(
         let shared = common_prefix_len(mut running[i], mut cand, cache.image_token_id)
         let max_reusable = std.num.min(shared, cand.prompt_len - 1u64)
         let aligned_shared = core.align_down_block(max_reusable, bs)
-        if aligned_shared < COALESCE_MIN_SHARED_TOKENS || a_comp >= aligned_shared {
+        let target = if cache.state_pool_ok {
+            exact_image_fork_target(running[i], aligned_shared, max_reusable, bs, false)
+        } else {
+            aligned_shared
+        }
+        if target < COALESCE_MIN_SHARED_TOKENS || a_comp >= target {
             continue
         }
         // A stalled image must not delay a peer that shares only the text before it.
@@ -2448,13 +2684,14 @@ priv fn should_defer_for_inflight_leader(
                 .Some(l) => l.matched_tokens
                 .None => 0u64
             }
-            std.num.max(leased, running[i].staged_publish_len)
+            std.num.max(leased, std.num.max(running[i].staged_publish_len, running[i].staged_anchor_len))
         }
-        if aligned_shared <= a_published {
+        if target <= a_published {
             continue
         }
-        if aligned_shared > best_aligned_shared {
-            best_aligned_shared = aligned_shared
+        if target > best_target {
+            best_target = target
+            best_shared = shared
             best_leader_idx = i
         }
     }
@@ -2464,31 +2701,34 @@ priv fn should_defer_for_inflight_leader(
     }
 
     seq_sync_units(mut cand, cache.image_token_id)
-    let cand_cached = cache.radix.peek_matched_tokens(
-        cand.cached_units.view_of()[0u64..cand.prompt_len],
-        need_anchor,
-        false,
-    )
-    if best_aligned_shared < cand_cached + COALESCE_MIN_SHARED_TOKENS {
+    let cand_cached = peek_reusable_prefix_tokens(cand, cache)
+    if best_target < cand_cached + COALESCE_MIN_SHARED_TOKENS &&
+        !covers_uncached_image(cand, cand_cached, best_target) {
         return false
     }
 
-    // For RecurrentAnchor, guide the leader to capture an immutable full-block anchor right at
-    // `best_aligned_shared` (and trim its unsubmitted chunk if needed) so `cand` hits next step.
-    if need_anchor {
+    // Guide the leader to capture an immutable anchor (full-block or exact image boundary)
+    // right at `best_target` (and trim its unsubmitted chunk if needed) so `cand` hits next step.
+    if need_anchor || (best_target % bs) != 0u64 {
         let a_prompt = running[best_leader_idx].prompt_len
         let a_comp = running[best_leader_idx].num_computed.to_u64()
         // Identical prompts can wait for the normal chunk anchor without splitting the tail.
         if running[best_leader_idx].sampling.temperature == 0.0f32 &&
-            best_aligned_shared >= core.align_down_block(a_prompt - 1u64, bs) { return true }
-        if best_aligned_shared < a_prompt && best_aligned_shared > a_comp {
+            best_target >= core.align_down_block(a_prompt - 1u64, bs) &&
+            ((best_target % bs) == 0u64 || best_shared >= a_prompt) { return true }
+        if best_target < a_prompt && best_target > a_comp {
             running[best_leader_idx].fork_capture_target = match running[best_leader_idx].fork_capture_target {
-                .Some(cur) => .Some(std.num.min(cur, best_aligned_shared))
-                .None => .Some(best_aligned_shared)
+                .Some(cur) if cur == core.align_down_block(best_target, bs) => .Some(best_target)
+                .Some(cur) => .Some(std.num.min(cur, best_target))
+                .None => .Some(best_target)
+            }
+            if running[best_leader_idx].fork_capture_target == .Some(best_target) {
+                running[best_leader_idx].fork_waiter = cand.seq_id
+                cache.radix.note_waiter(cand.seq_id)
             }
             let old_take = running[best_leader_idx].step_tokens.to_u64()
-            if old_take > 0u64 && a_comp + old_take > best_aligned_shared {
-                let new_take = best_aligned_shared - a_comp
+            if old_take > 0u64 && a_comp + old_take > best_target {
+                let new_take = best_target - a_comp
                 running[best_leader_idx].step_tokens = new_take.to_u32()
                 budget += old_take - new_take
                 trim_blocks_to(mut running[best_leader_idx], a_comp + new_take, mut cache)
@@ -2496,6 +2736,30 @@ priv fn should_defer_for_inflight_leader(
         }
     }
     true
+}
+
+// Stop once matching prompts fill one sequence capacity.
+// Unrelated requests should not hide a distant shared prefix.
+priv fn plan_waiting_forks(
+    mut running: Vec<SeqState>,
+    mut waiting: Vec<SeqState>,
+    mut cache: EngineCache,
+    capacity: u64,
+) {
+    if waiting.is_empty() || !cache.prefix_enabled || !cache.policy.needs_state_anchor() { return }
+    let active = for leader in running {
+        if leader.step_tokens > 0u32 && leader.generated_count == 0u32 && !decoding(leader) { break true }
+    } else { false }
+    if !active { return }
+    let demand = 0u64
+    for i in 0u64..waiting.len() {
+        if seq_backpressured(waiting[i]) || is_cancelled(waiting[i].cancel) { continue }
+        let unused = 0u64
+        if should_defer_for_inflight_leader(mut waiting[i], mut running, mut cache, mut unused, capacity) {
+            demand += waiting[i].prompt_len
+            if demand >= capacity { break }
+        }
+    }
 }
 
 priv fn schedule_running(
@@ -2611,6 +2875,7 @@ priv fn admit_waiting(
     capacity: u64,
     admit_limit: u64,
     cfg: EngineConfig,
+    timing: core.StepTimeModel = core.StepTimeModel.new(),
 ) -> bool needs { core.ModelRunner, EngineNotifier } {
     let max_seqs = cfg.max_concurrent.to_u64()
     if waiting.is_empty() || live_running_count(running) >= admit_limit || running.len() >= max_seqs { return false }
@@ -2672,7 +2937,7 @@ priv fn admit_waiting(
                 return
             }
             let want_progress = cache.blocks_for_tokens(n)
-            let start = admit_prefix_cache(mut s, mut cache, model, cfg.max_num_batched_tokens.to_u64(), reserved_blocks)
+            let start = admit_prefix_cache(mut s, mut cache, model, cfg.max_num_batched_tokens.to_u64(), reserved_blocks, timing)
             s.num_computed = start.to_u32()
             s.prev_computed = start.to_u32()
             let max_take = std.num.min(n - start, budget)
@@ -2722,12 +2987,14 @@ priv fn admit_waiting(
                         reserved_blocks += want_progress - after_have
                     }
                     stalled = false
+                    cache.radix.release_waiter(s.seq_id)
                     running.push_linear(move s)
                 }
             } else {
                 if start > 0u64 || s.prefix_lease.is_some() || s.effective_block_count() > 0u64 || s.next_image_idx > 0u64 {
                     reset_kv(mut s, mut cache, model)
                 } else {
+                    reset_chunk_start_unit(mut s)
                     s.num_computed = 0u32
                     s.prev_computed = 0u32
                     s.fork_capture_target = .None
@@ -2763,6 +3030,7 @@ priv fn isolate_greedy_prefill(
     prefill_limit: u64,
     drained_prefill_seq: u64,
     decode_due: bool,
+    wait_timed: bool,
 ) needs { core.ModelRunner } {
     let first = running.len()
     let greedy = false
@@ -2778,12 +3046,12 @@ priv fn isolate_greedy_prefill(
     }
     if !greedy || first == running.len() { return }
     let decode_turn = decode &&
-        (decode_due || running[first].in_pending_ticket ||
-            (drained_prefill_seq != 0u64 && running[first].seq_id == drained_prefill_seq))
-    if !decode_turn && running[first].images.is_empty() {
-        // A neighboring decode or queued prompt may have reduced the shared allowance.
+        (decode_due || (!wait_timed && (running[first].in_pending_ticket ||
+            (drained_prefill_seq != 0u64 && running[first].seq_id == drained_prefill_seq))))
+    if !decode_turn {
+        // Reclaim slots reserved for excluded rows, stopping before any unready image.
         let start = running[first].num_computed.to_u64()
-        let limit = std.num.min(prefill_limit, running[first].all_tokens.len() - start)
+        let limit = std.num.min(prefill_limit, ready_prefill_end(running[first], start, cache) - start)
         if running[first].step_tokens.to_u64() < limit {
             let take = plan_prefill_step_tokens(running[first], start, running[first].cached_tokens, limit, cache)
             if alloc_blocks_for_seq(mut running[first], start + take, mut cache, model) {
@@ -2897,6 +3165,7 @@ priv fn build_batch(mut running: Vec<SeqState>, bs: u32, mut batch: core.StepBat
             }
         }
 
+        if start == 0u64 { sync_chunk_start_rows(mut s, s.step_tokens) }
         s.suffix_ready = false
         for pos in start..end {
             batch.token_ids.push(if s.sample_slot >= 0i32 { 0u32 } else { s.all_tokens[pos] })
@@ -2997,7 +3266,10 @@ priv fn drop_staged_publishes(
     model: core.LoadedModel,
 ) needs { core.ModelRunner } {
     std.Vec.drain_with(move staged, { move sp =>
-        let StagedPublish { ckpt, .. } = move sp
+        let StagedPublish { ckpt, partial_block, .. } = move sp
+        if partial_block is .Some(pblk) {
+            cache.radix.return_free_gpu_block(pblk)
+        }
         if move ckpt is .Some(lease) {
             model.free_checkpoint(move lease)
             if cache.held_staged_ckpts > 0u32 { cache.held_staged_ckpts -= 1u32 }
@@ -3029,13 +3301,18 @@ priv fn plan_seq_publish_action(s: SeqState, cache: EngineCache) -> (u64, bool, 
     let aligned_comp = core.align_down_block(comp, bs)
 
     if comp <= s.prompt_len && s.generated_count == 0u32 {
+        let exact_fork = seq_exact_image_fork_target(s, cache)
+        if exact_fork == .Some(comp) && comp > std.num.max(published, eff_anchor) {
+            return (comp, need_anchor, true)
+        }
         // Publishing swaps duplicate pages for the cached KV. Only switch a recurrent
         // sequence at an anchor, never partway through an unaligned prefill.
         if !need_anchor && aligned_comp > published {
             return (aligned_comp, false, false)
         }
+        let eff_fork = if exact_fork.is_some() { exact_fork } else { s.fork_capture_target }
         if need_anchor && aligned_comp == comp && comp > eff_anchor {
-            if s.fork_capture_target == .Some(comp) || seq_matches_hint_boundary(s, comp, cache) {
+            if eff_fork == .Some(comp) || seq_matches_hint_boundary(s, comp, cache) {
                 return (comp, true, true)
             }
             if comp == s.prompt_len ||
@@ -3109,25 +3386,15 @@ priv fn capture_seq_checkpoint(
     .NotCaptured
 }
 
-priv fn publish_seq_full_blocks_with_ckpt(
+priv fn publish_full_prefix(
     mut s: SeqState,
     target_len: u64,
     mark_anchor: bool,
-    move pre_ckpt: Option<core.CheckpointLease>,
-    from_staged: bool,
+    ckpt_id_opt: Option<u64>,
     mut cache: EngineCache,
     model: core.LoadedModel,
+    waiter: u64,
 ) -> bool needs { core.ModelRunner } {
-    let ckpt_id_opt: Option<u64> = .None
-    if move pre_ckpt is .Some(lease) {
-        let cid = lease.id
-        if from_staged && cache.held_staged_ckpts > 0u32 {
-            cache.held_staged_ckpts -= 1u32
-        }
-        cache.checkpoints.push_linear(move lease)
-        ckpt_id_opt = .Some(cid)
-    }
-
     let bs = cache.block_size.to_u64()
     let existing_matched = match s.prefix_lease {
         .Some(l) => l.matched_tokens
@@ -3160,6 +3427,7 @@ priv fn publish_seq_full_blocks_with_ckpt(
         s.owned_blocks.view_of()[0u64..needed_owned],
         ckpt_id_opt,
         mark_anchor,
+        waiter,
     )
     if published {
         let new_prefix = new_lease.gpu_blocks.clone()
@@ -3183,16 +3451,94 @@ priv fn publish_seq_full_blocks_with_ckpt(
     published
 }
 
-/// Stages full-block publishes & stream-ordered checkpoint captures for the just-submitted
-/// `pending` step WITHOUT mutating `RadixStateCache` until `collect_step` confirms success.
+priv fn publish_seq_prefix(
+    mut s: SeqState,
+    target_len: u64,
+    mark_anchor: bool,
+    move pre_ckpt: Option<core.CheckpointLease>,
+    from_staged: bool,
+    mut cache: EngineCache,
+    model: core.LoadedModel,
+    partial_block: Option<u32> = .None,
+    waiter: u64 = 0u64,
+) -> bool needs { core.ModelRunner } {
+    let ckpt_id_opt: Option<u64> = .None
+    if move pre_ckpt is .Some(lease) {
+        ckpt_id_opt = .Some(lease.id)
+        cache.checkpoints.push_linear(move lease)
+    }
+    let staged = from_staged && ckpt_id_opt.is_some()
+    let .Some(pblk) = partial_block else {
+        if staged { cache.held_staged_ckpts -= 1u32 }
+        return publish_full_prefix(mut s, target_len, mark_anchor, ckpt_id_opt, mut cache, model, waiter)
+    }
+
+    // Publish complete pages once. The frozen tail is a sibling of the
+    // leader's private continuation and owns the recurrent checkpoint.
+    let bs = cache.block_size.to_u64()
+    let aligned = if bs > 0u64 { core.align_down_block(target_len, bs) } else { 0u64 }
+    let matched = match s.prefix_lease {
+        .Some(l) => l.matched_tokens
+        .None => 0u64
+    }
+    let failed = bs == 0u64 || aligned == target_len || target_len > s.all_tokens.len() || aligned < matched ||
+        (aligned > matched && !publish_full_prefix(mut s, aligned, false, .None, mut cache, model, 0u64))
+    // The tail checkpoint stays reserved while full-page eviction updates the ledger.
+    if staged { cache.held_staged_ckpts -= 1u32 }
+    if failed {
+        cache.radix.return_free_gpu_block(pblk)
+        if ckpt_id_opt is .Some(cid) {
+            cache.free_checkpoint_by_id(cid, model)
+            cache.sync_ledger_gpu_ckpts()
+        }
+        return false
+    }
+    seq_sync_units(mut s, cache.image_token_id)
+    let (pfx, ok) = match s.prefix_lease {
+        .Some(lease) => cache.radix.publish_partial_anchor(
+            lease,
+            s.cached_units.view_of()[0u64..target_len],
+            pblk,
+            ckpt_id_opt,
+            mark_anchor,
+            waiter,
+        )
+        .None => {
+            let empty_lease = kv.PrefixLease.empty()
+            let res = cache.radix.publish_partial_anchor(
+                empty_lease,
+                s.cached_units.view_of()[0u64..target_len],
+                pblk,
+                ckpt_id_opt,
+                mark_anchor,
+                waiter,
+            )
+            cache.radix.release_lease(move empty_lease)
+            res
+        }
+    }
+    cache.apply_evictions(pfx, model)
+    if ok {
+        s.last_anchor_len = std.num.max(s.last_anchor_len, target_len)
+        cache.bg_kv_offload_paused = false
+        cache.bg_ckpt_offload_dirty = true
+    }
+    ok
+}
+
+/// Stages full-block / exact partial-image publishes & stream-ordered checkpoint captures for
+/// the just-submitted `pending` step WITHOUT mutating `RadixStateCache` until `collect_step` confirms success.
 priv fn stage_pending_publishes(
     mut running: Vec<SeqState>,
     mut cache: EngineCache,
     model: core.LoadedModel,
 ) needs { core.ModelRunner } {
     if !cache.prefix_enabled { return }
+    let bs = cache.block_size.to_u64()
     let need_anchor = cache.policy.needs_state_anchor()
     for s in mut running {
+        let exact_fork = seq_exact_image_fork_target(s, cache)
+        let eff_fork = if exact_fork.is_some() { exact_fork } else { s.fork_capture_target }
         let (target_len, want_ckpt, mark_anchor) = plan_seq_publish_action(s, cache)
         if s.num_computed > s.prev_computed {
             s.prev_computed = s.num_computed
@@ -3200,11 +3546,15 @@ priv fn stage_pending_publishes(
         if target_len == 0u64 { continue }
 
         let comp = s.num_computed.to_u64()
-        if comp == s.prompt_len || s.fork_capture_target == .Some(target_len) {
+        let waiter = if eff_fork == .Some(target_len) { s.fork_waiter } else { 0u64 }
+        if comp == s.prompt_len || eff_fork == .Some(target_len) {
+            s.fork_waiter = 0u64
             s.fork_capture_target = .None
         }
         seq_sync_units(mut s, cache.image_token_id)
 
+        let is_partial = bs > 0u64 && (target_len % bs) != 0u64
+        let aligned_target = if bs > 0u64 { core.align_down_block(target_len, bs) } else { target_len }
         let (staged_ckpt, ckpt_exists) = if want_ckpt {
             match capture_seq_checkpoint(s, target_len, mut cache, model) {
                 .Captured { lease } => (Option<core.CheckpointLease>.Some(move lease), true)
@@ -3214,19 +3564,78 @@ priv fn stage_pending_publishes(
         } else {
             (Option<core.CheckpointLease>.None, false)
         }
-        let has_anchor = !need_anchor || ckpt_exists
         if staged_ckpt.is_some() {
             cache.held_staged_ckpts += 1u32
         }
-        s.staged_publish_len = std.num.max(s.staged_publish_len, target_len)
+
+        let partial_block: Option<u32> = .None
+        if is_partial {
+            let skip_partial = if need_anchor {
+                !ckpt_exists || staged_ckpt.is_none()
+            } else {
+                cache.radix.peek_matched_tokens(s.cached_units.view_of()[0u64..target_len], false, true) == target_len
+            }
+            if skip_partial {
+                if move staged_ckpt is .Some(lease) {
+                    model.free_checkpoint(move lease)
+                    if cache.held_staged_ckpts > 0u32 { cache.held_staged_ckpts -= 1u32 }
+                    cache.ledger.release_checkpoint()
+                    cache.sync_ledger_gpu_ckpts()
+                }
+                if !need_anchor || ckpt_exists {
+                    s.staged_anchor_len = std.num.max(s.staged_anchor_len, target_len)
+                }
+                continue
+            }
+            let partial_page = aligned_target / bs
+            let cloned_opt: Option<u32> = if partial_page >= s.prefix_blocks.len() {
+                let owned_idx = partial_page - s.prefix_blocks.len()
+                if owned_idx < s.owned_blocks.len() {
+                    let src_blk = s.owned_blocks[owned_idx]
+                    if cache.alloc_gpu_blocks(1u64, model) is .Some(dst_blks) {
+                        let dst_blk = dst_blks[0]
+                        let copied = (try model.copy_kv_blocks([src_blk], [dst_blk])).is_ok()
+                        if copied {
+                            s.owned_blocks[owned_idx] = dst_blk
+                            Option<u32>.Some(src_blk)
+                        } else {
+                            cache.radix.return_free_gpu_block(dst_blk)
+                            Option<u32>.None
+                        }
+                    } else {
+                        Option<u32>.None
+                    }
+                } else {
+                    Option<u32>.None
+                }
+            } else {
+                Option<u32>.None
+            }
+            if cloned_opt is .Some(frozen_blk) {
+                partial_block = .Some(frozen_blk)
+            } else {
+                if move staged_ckpt is .Some(lease) {
+                    model.free_checkpoint(move lease)
+                    if cache.held_staged_ckpts > 0u32 { cache.held_staged_ckpts -= 1u32 }
+                    cache.ledger.release_checkpoint()
+                    cache.sync_ledger_gpu_ckpts()
+                }
+                continue
+            }
+        }
+
+        let has_anchor = !need_anchor || ckpt_exists
+        s.staged_publish_len = std.num.max(s.staged_publish_len, aligned_target)
         if has_anchor {
             s.staged_anchor_len = std.num.max(s.staged_anchor_len, target_len)
         }
         cache.pending_staged.push_linear(StagedPublish {
+            waiter,
             seq_id: s.seq_id,
             target_len,
             mark_anchor,
             ckpt: move staged_ckpt,
+            partial_block,
         })
     }
 }
@@ -3241,7 +3650,7 @@ priv fn commit_staged_publishes(
     model: core.LoadedModel,
 ) needs { core.ModelRunner } {
     std.Vec.drain_with(move staged, { move sp =>
-        let StagedPublish { seq_id, target_len, mark_anchor, ckpt } = move sp
+        let StagedPublish { seq_id, target_len, mark_anchor, ckpt, partial_block, waiter } = move sp
         let found_idx = running.len()
         for i in 0u64..running.len() {
             if running[i].seq_id == seq_id && !running[i].resources_released &&
@@ -3252,7 +3661,7 @@ priv fn commit_staged_publishes(
             }
         }
         if found_idx < running.len() {
-            let _ = publish_seq_full_blocks_with_ckpt(
+            let _ = publish_seq_prefix(
                 mut running[found_idx],
                 target_len,
                 mark_anchor,
@@ -3260,11 +3669,18 @@ priv fn commit_staged_publishes(
                 true,
                 mut cache,
                 model,
+                partial_block,
+                waiter,
             )
-        } else if move ckpt is .Some(lease) {
-            model.free_checkpoint(move lease)
-            if cache.held_staged_ckpts > 0u32 { cache.held_staged_ckpts -= 1u32 }
-            cache.ledger.release_checkpoint()
+        } else {
+            if partial_block is .Some(pblk) {
+                cache.radix.return_free_gpu_block(pblk)
+            }
+            if move ckpt is .Some(lease) {
+                model.free_checkpoint(move lease)
+                if cache.held_staged_ckpts > 0u32 { cache.held_staged_ckpts -= 1u32 }
+                cache.ledger.release_checkpoint()
+            }
         }
     })
     cache.sync_ledger_gpu_ckpts()
@@ -3291,7 +3707,7 @@ priv fn publish_sync_anchor_seq(
     } else {
         Option<core.CheckpointLease>.None
     }
-    let _ = publish_seq_full_blocks_with_ckpt(
+    let _ = publish_seq_prefix(
         mut s,
         target_len,
         mark_anchor,
@@ -3300,18 +3716,6 @@ priv fn publish_sync_anchor_seq(
         mut cache,
         model,
     )
-}
-
-/// Synchronous anchor publish used ONLY after verified synchronous steps.
-priv fn publish_sync_anchors(
-    mut running: Vec<SeqState>,
-    mut cache: EngineCache,
-    model: core.LoadedModel,
-) needs { core.ModelRunner } {
-    if !cache.prefix_enabled { return }
-    for s in mut running {
-        publish_sync_anchor_seq(mut s, mut cache, model)
-    }
 }
 
 priv fn validate_seq_grammar(mut s: SeqState, id: u32) -> Option<str> {
@@ -3864,8 +4268,9 @@ priv fn finish_spec_seq(
 }
 
 // Build the target masks while the GPU verifies the proposed continuation.
-// Rows past the first rejected draft are unreachable. Mixed batches leave
-// unconstrained rows open, without changing the proposal distribution.
+// Zero only unwritten tail rows after an early stop (invalid draft or EOS) so
+// stale bits from prior rounds cannot leak into block verification after EOS.
+// Mixed batches leave unconstrained rows open, without changing the proposal distribution.
 priv fn build_verification_masks(
     mut running: Vec<SeqState>,
     members: [u64],
@@ -3883,7 +4288,11 @@ priv fn build_verification_masks(
         if running[idx].grammar.is_some() {
             let g = std.mem.replace(mut running[idx].grammar, Option<grammar.Matcher>.None)
             if move g is .Some(m) {
-                let _ = m.draft_masks(proposals[offset..offset + w], mut masks.items.slice_mut(row, end))
+                let written = m.draft_masks(proposals[offset..offset + w], mut masks.items.slice_mut(row, end)).to_u64()
+                let tail = row + written * words
+                if tail < end {
+                    std.slice.fill(mut masks.items.slice_mut(tail, end), 0u32)
+                }
                 let old = std.mem.replace(mut running[idx].grammar, Option<grammar.Matcher>.Some(move m))
                 if move old is .Some(extra) { grammar.Matcher.close(move extra) }
             }
@@ -4256,7 +4665,7 @@ priv fn try_run_grouped_prefill(
     let gpu_kv_tokens = model.effective_gpu_kv_blocks().to_u64() * bs.to_u64()
     let chunk_size = cfg.max_num_batched_tokens.to_u64()
     // For recurrent models with prefix caching enabled, stop grouped prefill at the last full-block
-    // boundary when prompt_len is unaligned so `publish_sync_anchors` captures the Radix checkpoint
+    // boundary when prompt_len is unaligned so `publish_sync_anchor_seq` captures the Radix checkpoint
     // covering ~100% of the prompt before the 1..bs-1 tail tokens run in a single fast step.
     let align_for_anchor = cache.prefix_enabled && cache.policy.needs_state_anchor()
     let eligible = {
@@ -4334,13 +4743,16 @@ priv fn try_run_grouped_prefill(
             .Skipped
         }
         .Ok(.Some(tok)) => {
+            if start == 0u64 {
+                sync_chunk_start_rows(mut running[0], std.num.min(grouped_end, cfg.max_num_batched_tokens.to_u64()).to_u32())
+            }
             running[0].step_tokens = 0u32
             running[0].sample_slot = -1i32
             running[0].next_slot = -1i32
             running[0].in_pending_ticket = false
             running[0].prev_computed = start.to_u32()
             running[0].num_computed = grouped_end.to_u32()
-            publish_sync_anchors(mut running, mut cache, model)
+            publish_sync_anchor_seq(mut running[0], mut cache, model)
             if !do_sample {
                 return .Done { sent: false }
             }
@@ -4390,16 +4802,17 @@ priv fn step_once(
     let adm = refresh_waiter_admission(mut waiting, running, mut cache, model, capacity, cfg)
 
     advance_vision(mut running, mut waiting, adm, capacity, mut cache, model)
-    let decode_due = decode_overdue(history)
     let had_pending = pending.is_some()
-    let work = next_work(running, mut waiting, adm, cache, capacity)
+    let work = next_work(running, mut waiting, adm, cache, capacity, had_pending)
     let estimate = timing.at_context(work.decode_kv, work.prefill_kv)
     let cap = cfg.max_num_batched_tokens.to_u64()
     let step_budget = work_budget(work, estimate, cap)
+    let wait_us = decode_wait_us(history)
+    let decode_due = decode_due_after_chunk(wait_us, work, estimate, step_budget)
     // Both modes use the main model. Drain only when switching to a round.
     if model.speculative_rounds() && cfg.mtp_draft_steps > 0u32 && cap >= 2u64 &&
         prefer_round(work, history, estimate, step_budget, decode_due) {
-        let switch_start = if EngineNotifier.trace_plans() { EngineNotifier.schedule_now_ns() } else { 0u64 }
+        let switch_start = if (work.isolated && had_pending) || EngineNotifier.trace_plans() { EngineNotifier.schedule_now_ns() } else { 0u64 }
         let drained_woke = false
         if pending.is_some() {
             let (dw, had_err) = drain_pending_step(model, mut cache, mut running, mut out, mut pending, mut timing, capacity)
@@ -4422,12 +4835,13 @@ priv fn step_once(
                 widths.view_of(), capacity, cfg.record_draft_stats,
             )
             let us = elapsed_ns(start, EngineNotifier.schedule_now_ns()) / 1000u64
-            if switch_start > 0u64 {
-                let switch_us = elapsed_ns(switch_start, start) / 1000u64
+            let switch_us = if switch_start > 0u64 { elapsed_ns(switch_start, start) / 1000u64 } else { 0u64 }
+            if EngineNotifier.trace_plans() {
                 EngineNotifier.log_timing("perfuse: switch pending=$had_pending switch_us=$switch_us")
                 trace_choice(work, "spec", step_budget, history.round_us, us)
             }
-            observe_round(mut history, us)
+            observe_round(mut history, us, if work.isolated && had_pending { switch_us } else { 0u64 },
+                work.isolated && (work.vision_active || work.speech))
             history.decode_wait_ns = 0u64
             history.partial = members.len() < work.decode
             if allow_bg_offload && !work.speech && waiting.is_empty() {
@@ -4463,9 +4877,11 @@ priv fn step_once(
 
     // Path 2: Ordinary continuous batching step with 1-step CPU/GPU overlap.
     if had_pending && pending.is_none() {
-        work = next_work(running, mut waiting, adm, cache, capacity)
+        work = next_work(running, mut waiting, adm, cache, capacity, false)
         estimate = timing.at_context(work.decode_kv, work.prefill_kv)
         step_budget = work_budget(work, estimate, cap)
+        wait_us = decode_wait_us(history)
+        decode_due = decode_due_after_chunk(wait_us, work, estimate, step_budget)
     }
     history.partial = false
     history.spent_us = 0u64
@@ -4505,12 +4921,13 @@ priv fn step_once(
     let admitted_sent = if adm.has {
         admit_waiting(
             mut waiting, mut running, mut cache, model, mut budget, capacity,
-            adm.limit, step_cfg,
+            adm.limit, step_cfg, timing,
         )
     } else {
         false
     }
     let sent = admitted_sent || flushed
+    plan_waiting_forks(mut running, mut waiting, mut cache, capacity)
 
     if pending.is_none() {
         match try_run_grouped_prefill(model, mut cache, mut running, cfg, capacity) {
@@ -4525,7 +4942,7 @@ priv fn step_once(
     }
 
     if cache.policy.needs_state_anchor() && (running.len() > 1u64 || !waiting.is_empty()) {
-        isolate_greedy_prefill(mut running, mut cache, model, step_budget, drained_prefill_seq, decode_due)
+        isolate_greedy_prefill(mut running, mut cache, model, step_budget, drained_prefill_seq, decode_due, wait_us > 0u64)
     }
     maybe_expand_grouped_prefill(mut running, mut cache, model, cfg, waiting.is_empty())
     build_batch(mut running, cache.block_size, mut batch, model.meta.config.vocab_size)

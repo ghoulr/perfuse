@@ -696,14 +696,14 @@ test "regression: Qwen4 tool parameters share root $defs and enforce string patt
     }
     assert !verify_sequence(mut m_bad, bad_seq.view_of(), eos, false)
 
-    // Unsupported string param combination (pattern + maxLength) must fast-fail!
-    let bad_tools: Vec<ToolDef> = [
-        ToolDef {
-            name: "bad_fn",
-            parameters_json: r#"{"type":"object","properties":{"x":{"type":"string","pattern":"^[a-z]+$","maxLength":3}}}"#,
-        },
-    ]
-    assert (try compile_qwen4_tool_call(bad_tools.view_of(), .Some("bad_fn"), ctrl, false)).is_err()
+    for params in [
+        r#"{"type":"object","properties":{"x":{"type":"string","pattern":"^[a-z]+$","maxLength":3}}}"#,
+        r#"{"type":"object","properties":{"x":{"type":"string","minLength":16384}}}"#,
+        r#"{"type":"object","properties":{"x":{"type":"string","maxLength":16384}}}"#,
+    ] {
+        let bad_tools: Vec<ToolDef> = [ToolDef { name: "bad_fn", parameters_json: params.clone() }]
+        assert (try compile_qwen4_tool_call(bad_tools.view_of(), .Some("bad_fn"), ctrl, false)).is_err()
+    }
 }
 
 test "regression round 2: untyped oneOf, exact int const/enum, unknown regex escapes, large trie enum, nullable const, and root $ref tools" {

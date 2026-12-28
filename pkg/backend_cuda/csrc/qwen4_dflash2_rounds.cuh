@@ -1279,7 +1279,7 @@ struct RoundsEngine {
         const bool trace = trace_timing_enabled();
         const uint64_t collect_start_ns = trace ? trace_monotonic_now_ns() : 0ULL;
 
-        masked_verify.resume(st, masks, masks_len, static_cast<int>(total_rows), q4.model_cfg.vocab_size);
+        masked_verify.resume(st, masks, masks_len, static_cast<int>(total_rows), q4.model_cfg.vocab_size, poisoned);
         const auto& metas = pending_seqs;
         pending = false;
 

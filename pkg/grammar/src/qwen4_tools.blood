@@ -480,6 +480,9 @@ priv fn compile_qwen4_raw_string_cursor(
         body_rule = compile_xml_string_pattern(mut b, compiler.prims, xml_non_nl_char, pc.as_str()?)?
     } else if has_min || has_max {
         let (min_len, max_len_opt) = parse_string_length_bounds(cur)?
+        if b.node_count() + 2u64 + (max_len_opt ?? min_len) > MAX_GRAMMAR_NODES {
+            fail GrammarError.UnsupportedSchema { msg: "tool string length exceeds grammar node limit ($MAX_GRAMMAR_NODES)" }
+        }
         let (rid, rs, re) = b.new_rule()
         let cur_n = rs
         for _ in 0u64..min_len {

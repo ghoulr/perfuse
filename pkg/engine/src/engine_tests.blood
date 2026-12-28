@@ -94,7 +94,28 @@ priv layer MockBatchRunner(st: std.sync.Shared<std.sync.Mutex<MockState>>): core
     fn destroy_model(_h: u64) {}
 }
 
-priv fn test_model(num_blocks: u32, block_size: u32, max_seq_len: u32) -> core.LoadedModel needs { core.ModelRunner } fails { core.EngineError } {
+priv fn test_vision(with_vision: bool) -> Option<core.VisionConfig> {
+    if with_vision {
+        Option<core.VisionConfig>.Some(core.VisionConfig {
+            depth: 2u32,
+            hidden_size: 64u32,
+            intermediate_size: 128u32,
+            num_heads: 2u32,
+            num_position_embeddings: 64u32,
+            patch_size: 16u32,
+            merge_size: 2u32,
+            image_token_id: 3u32,
+            deepstack0: 0u32,
+            deepstack1: 0u32,
+            deepstack2: 0u32,
+            deepstack_count: 0u32,
+        })
+    } else {
+        Option<core.VisionConfig>.None
+    }
+}
+
+priv fn test_model(num_blocks: u32, block_size: u32, max_seq_len: u32, with_vision: bool = false) -> core.LoadedModel needs { core.ModelRunner } fails { core.EngineError } {
     let cfg = core.ModelConfig {
         vocab_size: 1000u32,
         hidden_size: 64u32,
@@ -110,7 +131,7 @@ priv fn test_model(num_blocks: u32, block_size: u32, max_seq_len: u32) -> core.L
         use_fp8: 0u8,
         _pad: 0u8,
     }
-    let meta = core.ModelMeta { config: cfg, eos_token_ids: [999u32], bos_token_id: 1u32 }
+    let meta = core.ModelMeta { config: cfg, vision: test_vision(with_vision), eos_token_ids: [999u32], bos_token_id: 1u32 }
     let handle = core.ModelRunner.init_model(meta)?
     core.LoadedModel.from_handle(handle, meta, num_blocks, block_size)
 }
@@ -165,24 +186,7 @@ priv fn test_qwen4_model(
         ple_eos_token_id: 999u32,
         output_gate_sigmoid: 1u8,
     }
-    let vision = if with_vision {
-        Option<core.VisionConfig>.Some(core.VisionConfig {
-            depth: 2u32,
-            hidden_size: 64u32,
-            intermediate_size: 128u32,
-            num_heads: 2u32,
-            num_position_embeddings: 64u32,
-            patch_size: 16u32,
-            merge_size: 2u32,
-            image_token_id: 3u32,
-            deepstack0: 0u32,
-            deepstack1: 0u32,
-            deepstack2: 0u32,
-            deepstack_count: 0u32,
-        })
-    } else {
-        Option<core.VisionConfig>.None
-    }
+    let vision = test_vision(with_vision)
     let meta = core.ModelMeta { config: cfg, vision, qwen4: .Some(q4), eos_token_ids: [999u32], bos_token_id: 1u32 }
     let handle = core.ModelRunner.init_model(meta)?
     if mtp_rounds && dflash2_block_drafts == 0u32 {
@@ -3496,6 +3500,80 @@ test "greedy replay keeps the cold prefill tail and never swaps in an unrelated 
             assert cached == (if i == 2u64 { 128u64 } else { 0u64 })
         }
         assert cache_num_free(d.cache) == 64u64
+    }
+}
+
+priv fn TestDriver.cached_for_prompt(
+    mut d: TestDriver,
+    model: core.LoadedModel,
+    cfg: EngineConfig,
+    move prompt: Vec<u32>,
+    sampling: core.SamplingParams,
+    move images: Vec<core.Image> = [],
+) -> u64 needs { core.ModelRunner, EngineNotifier } {
+    let (_, cached) = d.run_single(model, cfg, move prompt, 1u32, move images, sampling)
+    cached
+}
+
+test "greedy short template isolation preserves complete, sampled, fork and image hits" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(256u32, 16u32, 2048u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig { prefix_caching: true, max_concurrent: 1u32, max_num_batched_tokens: 2048u32 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let greedy = core.SamplingParams.greedy()
+        assert d.cached_for_prompt(model, cfg, make_prompt(10u32, 16u32), greedy) == 0u64
+        assert d.cached_for_prompt(model, cfg, make_prompt(10u32, 48u32), greedy) == 0u64
+        let .Some(victim) = d.cache.radix.select_checkpoint_victim(.Gpu) else { assert false; return }
+        assert victim.hit_count == 0u32 && victim.short_cold
+        let complete = make_prompt(10u32, 24u32)
+        complete[16] = 777u32
+        assert d.cached_for_prompt(model, cfg, complete, greedy) == 16u64
+        let sampled = core.SamplingParams { temperature: 0.7f32, top_p: 0.9f32, top_k: 0u32, seed: 7u32 }
+        assert d.cached_for_prompt(model, cfg, make_prompt(10u32, 100u32), sampled) == 16u64
+        // All reusable KV pages match but the only ready checkpoint is still the template.
+        assert d.cached_for_prompt(model, cfg, make_prompt(10u32, 100u32), greedy) == 0u64
+
+        assert d.cached_for_prompt(model, cfg, make_prompt(200u32, 350u32), greedy) == 0u64
+        assert d.cached_for_prompt(model, cfg, make_prompt(200u32, 16u32), greedy) == 0u64
+        for i in 0u32..2u32 {
+            let branch = make_prompt(200u32, 350u32)
+            branch[320] = 900u32 + i
+            assert d.cached_for_prompt(model, cfg, branch, greedy) == (if i == 0u32 { 16u64 } else { 320u64 })
+        }
+        let img = core.Image { bytes: [31u8], rows: 4u32, cols: 4u32, start: 4u32 }
+        for n in [12u32, 42u32] {
+            let p = make_img_prompt(400u32, 4u32, 16u32, 450u32, n)
+            assert d.cached_for_prompt(model, cfg, p, greedy, [img.clone()]) == (if n == 12u32 { 0u64 } else { 32u64 })
+        }
+        assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == 1u32 })
+        assert cache_num_free(d.cache) == 256u64
+    }
+}
+
+test "pending short checkpoints isolate full templates and restore exact partial tails" {
+    for n in [16u32, 42u32] {
+        let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32, pending_ckpt_offload_mode: true })
+        defer std.sync.Shared.release_mutex(move st)
+        provide { StatePoolMockRunner(st), NoopNotifier } {
+            let model = test_qwen4_model(256u32, 16u32, 1024u32, false)?
+            defer core.LoadedModel.close(move model)
+            let cfg = EngineConfig { prefix_caching: true, max_concurrent: 1u32, host_cache_tokens: 4096u64 }
+            let d = TestDriver.new(model, cfg)?
+            defer TestDriver.close(move d, model)
+            let greedy = core.SamplingParams.greedy()
+            for i in 0u32..4u32 {
+                assert d.cached_for_prompt(model, cfg, make_prompt(10u32 + i * 60u32, n), greedy) == 0u64
+            }
+            let _ = d.step(model, cfg)
+            assert d.cache.inflight_ckpt_offloads.len() == 1u64
+            let cached = d.cached_for_prompt(model, cfg, make_prompt(10u32, 62u32), greedy)
+            assert cached == (if n == 16u32 { 0u64 } else { 42u64 })
+            assert std.sync.Shared.with_mutex(st, { s => s.ckpt_syncs > 0u32 && (s.ckpt_loads > 0u32) == (n == 42u32) })
+        }
     }
 }
 
@@ -8054,10 +8132,7 @@ test "image boundary restores all patches after feature eviction and keeps the e
         assert d.cache.radix.has_exact_checkpoint_at_units(u1.view_of()[0u64..288u64])
         assert !d.cache.radix.has_exact_checkpoint_at_units(u1.view_of()[0u64..272u64])
 
-        while d.cache.img_cache.evict_one() is .Some((img_id, img_bytes)) {
-            model.release_image_id(img_id)
-            d.cache.ledger.release_vision(img_bytes)
-        }
+        evict_vision_cache(mut d, model)
         assert d.cache.img_cache.len() == 0u64
 
         let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
@@ -8130,7 +8205,7 @@ test "pending media coalesces only peers sharing both text and the same image" {
 
         let _ = d.step(model, cfg)
         assert d.running.len() == 3u64 && d.waiting.len() == 1u64
-        assert d.running[0].media_pending && d.running[0].fork_capture_target == .Some(336u64)
+        assert d.running[0].media_pending && d.running[0].fork_capture_target == .Some(340u64)
 
         std.sync.Shared.with_mutex(st, { mut s => s.media_ready = true })
         while !d.idle() { let _ = d.step(model, cfg) }
@@ -8139,7 +8214,7 @@ test "pending media coalesces only peers sharing both text and the same image" {
         let (_, fc, cc) = collect_events_with_cache(move ch_c)
         let (_, fd, cd) = collect_events_with_cache(move ch_d)
         assert fa == .Some(.Length) && ca == 0u64
-        assert fb == .Some(.Length) && cb == 336u64
+        assert fb == .Some(.Length) && cb == 340u64
         assert fc == .Some(.Length) && cc == 0u64
         assert fd == .Some(.Length) && cd == 0u64
         assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == 2u32 })
@@ -8231,4 +8306,1424 @@ test "greedy expansion respects a shared fork beyond the exhausted prefill budge
         assert cache_num_free(d.cache) == 256u64
     }
     assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() && s.active_image_ids.is_empty() })
+}
+
+test "isolated greedy prefill recovers decode slots only up to ready image data" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(64u32, 16u32, 512u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig { prefix_caching: true, max_concurrent: 2u32, max_num_batched_tokens: 128u32 }
+        for ready in [false, true] {
+            std.sync.Shared.with_mutex(st, { mut s => s.media_ready = ready })
+            let d = TestDriver.new(model, cfg)?
+            defer TestDriver.close(move d, model)
+            let text = std.sync.Channel.new<TokenEvent>(16u64)
+            let image = std.sync.Channel.new<TokenEvent>(16u64)
+            enqueue(EngineRequest.new(make_prompt(10u32, 20u32), 4u32, core.SamplingParams.greedy(),
+                std.sync.Shared.new_atomic<bool>(false), text.sink()), mut d.waiting, mut d.next_id)
+            let _ = d.step(model, cfg)
+            let img = core.Image { bytes: [12u8], rows: 8u32, cols: 4u32, start: 96u32 }
+            enqueue(EngineRequest.new(make_img_prompt(200u32, 96u32, 32u32, 400u32, 32u32), 1u32,
+                core.SamplingParams.greedy(), std.sync.Shared.new_atomic<bool>(false), image.sink(), [img]),
+                mut d.waiting, mut d.next_id)
+            let _ = d.step(model, cfg)
+            assert d.running[1].num_computed == (if ready { 128u32 } else { 96u32 })
+            std.sync.Shared.with_mutex(st, { mut s => s.media_ready = true })
+            while !d.idle() { let _ = d.step(model, cfg) }
+            let (_, ft) = collect_events(move text)
+            let (_, fi) = collect_events(move image)
+            assert ft == .Some(.Length) && fi == .Some(.Length)
+        }
+    }
+}
+
+
+test "greedy prompts reuse the correct branch across changing prefill budgets" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(256u32, 16u32, 2048u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig { prefix_caching: true, max_concurrent: 1u32, host_cache_tokens: 4096u64 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let greedy = core.SamplingParams.greedy()
+        let seed = make_prompt(10u32, 16u32)
+        seed.push(999u32)
+        assert d.cached_for_prompt(model, cfg, seed, greedy) == 0u64
+        let a = make_prompt(10u32, 837u32)
+        let b = a.clone()
+        b[47] = 899u32
+        cfg.max_num_batched_tokens = 256u32
+        assert d.cached_for_prompt(model, cfg, a.clone(), greedy) == 0u64
+        cfg.max_num_batched_tokens = 192u32
+        assert d.cached_for_prompt(model, cfg, b.clone(), greedy) == 0u64
+        cfg.max_num_batched_tokens = 320u32
+        assert d.cached_for_prompt(model, cfg, a.clone(), greedy) == 768u64
+        cfg.max_num_batched_tokens = 144u32
+        assert d.cached_for_prompt(model, cfg, b, greedy) == 768u64
+        a.push(1212u32)
+        assert d.cached_for_prompt(model, cfg, a, greedy) == 837u64
+        assert cache_num_free(d.cache) == 256u64
+    }
+}
+
+test "ChunkStart cross-shape reuse handles pending/Host offload, evicted short Text, images, and shape sync" {
+    // Part A: Pending checkpoint offload + Host restore + evicted short Text branch.
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32, pending_ckpt_offload_mode: true })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(256u32, 16u32, 2048u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg_128 = EngineConfig { prefix_caching: true, max_concurrent: 2u32, host_cache_tokens: 8192u64, max_num_batched_tokens: 128u32 }
+        let cfg_256 = EngineConfig { prefix_caching: true, max_concurrent: 2u32, host_cache_tokens: 8192u64, max_num_batched_tokens: 256u32 }
+        let d = TestDriver.new(model, cfg_256)?
+        defer TestDriver.close(move d, model)
+
+        let short = make_prompt(10u32, 16u32)
+        short.push(9999u32)
+        let ch_s = std.sync.Channel.new<TokenEvent>(8u64)
+        enqueue(EngineRequest.new(short.clone(), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_s.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg_256) }
+        let _ = collect_events(move ch_s)
+
+        let prompt = make_prompt(10u32, 195u32)
+        let ch1 = std.sync.Channel.new<TokenEvent>(8u64)
+        enqueue(EngineRequest.new(prompt.clone(), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg_128) }
+        let (t1, f1, c1) = collect_events_with_cache(move ch1)
+        assert f1 == .Some(.Length) && c1 == 0u64
+
+        // Fill the remaining GPU checkpoint slot so `maybe_background_offload` naturally starts an
+        // async offload on the superseded 128-token ChunkStart(128) checkpoint (`offload_pending == true`).
+        let ch_fill = std.sync.Channel.new<TokenEvent>(8u64)
+        enqueue(EngineRequest.new(make_prompt(9000u32, 37u32), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_fill.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg_256) }
+        let _ = collect_events(move ch_fill)
+        assert d.cache.inflight_ckpt_offloads.len() == 1u64
+        let cs_u = kv.encode_cache_units(prompt.view_of()[0u64..128u64], [], 3u32)
+        cs_u[0] = .ChunkStart { token_id: 10u32, rows: 128u32 }
+        let (ckpt128_ready, ckpt128_pending) = d.cache.radix.probe_exact_checkpoint_at_units(cs_u.view_of())
+        assert !ckpt128_ready && ckpt128_pending.is_some()
+
+        // Evict/invalidate the short Text root so Text lookup returns kv_lcp == 0.
+        let short_u = kv.encode_cache_units(short.view_of()[0u64..16u64], [], 3u32)
+        let pin_s = d.cache.radix.match_prefix(short_u.view_of(), false, true)
+        let short_root = pin_s.leaf_node
+        d.cache.radix.release_lease(move pin_s)
+        let inv_fx = kv.EvictedResources {}
+        d.cache.radix.invalidate_host_subtree(short_root, mut inv_fx)
+        for cid in inv_fx.dropped_checkpoints {
+            let old = std.mem.replace(mut d.cache.checkpoints, Vec.new_linear<core.CheckpointLease>())
+            std.Vec.drain_with(move old, { move lease =>
+                if lease.id == cid {
+                    model.free_checkpoint(move lease)
+                    d.cache.ledger.release_checkpoint()
+                } else {
+                    d.cache.checkpoints.push_linear(move lease)
+                }
+            })
+        }
+
+        // Restore the pending checkpoint from the isolated branch after the text root was evicted.
+        let ch2 = std.sync.Channel.new<TokenEvent>(8u64)
+        enqueue(EngineRequest.new(prompt.clone(), 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg_256) }
+        let (t2, f2, c2) = collect_events_with_cache(move ch2)
+        assert f2 == .Some(.Length) && c2 == 128u64 && t2 == t1
+        assert std.sync.Shared.with_mutex(st, { s => s.ckpt_syncs >= 1u32 && s.ckpt_loads >= 1u32 })
+
+        // Part B: Multimodal image isolation across different chunk sizes.
+        let short_vl = make_prompt(700u32, 16u32)
+        short_vl.push(8888u32)
+        let greedy = core.SamplingParams.greedy()
+        assert d.cached_for_prompt(model, cfg_256, short_vl, greedy) == 0u64
+        let img_a = core.Image { bytes: [1u8, 2u8, 3u8, 4u8], rows: 4u32, cols: 4u32, start: 20u32 }
+        let img_b = core.Image { bytes: [9u8, 8u8, 7u8, 6u8], rows: 4u32, cols: 4u32, start: 20u32 }
+        let vl_p = make_img_prompt(700u32, 20u32, 16u32, 1200u32, 180u32)
+        assert d.cached_for_prompt(model, cfg_128, vl_p.clone(), greedy, [img_a.clone()]) == 0u64
+        assert d.cached_for_prompt(model, cfg_256, vl_p.clone(), greedy, [img_a]) == 128u64
+        assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == 1u32 })
+        assert d.cached_for_prompt(model, cfg_256, vl_p, greedy, [img_b]) == 0u64
+        assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == 2u32 })
+
+        let short_c = make_prompt(3000u32, 16u32)
+        short_c.push(4444u32)
+        assert d.cached_for_prompt(model, cfg_256, short_c, greedy) == 0u64
+
+        // Unready media limits the actual first chunk to 160 rows.
+        std.sync.Shared.with_mutex(st, { mut s => s.media_ready = false })
+        let img_c = core.Image { bytes: [42u8, 43u8, 44u8], rows: 2u32, cols: 2u32, start: 160u32 }
+        let p_c = make_img_prompt(3000u32, 160u32, 4u32, 3500u32, 56u32)
+        let ch_c = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p_c, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_c.sink(), [img_c]), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg_256)
+        assert d.running.len() == 1u64
+        assert d.batch.token_ids.len() == 160u64
+        assert d.running[0].cached_units[0] == (kv.CacheUnit.ChunkStart { token_id: 3000u32, rows: 160u32 })
+
+        // Drain step 1's pending ticket, simulate preemption via reset_kv, and verify ChunkStart
+        // resets back to Text so re-admission does not retain a stale ChunkStart key.
+        let (_, had_err) = drain_pending_step(model, mut d.cache, mut d.running, mut d.out, mut d.pending, mut d.timing, 2048u64)
+        assert !had_err && d.running.len() == 1u64
+        reset_kv(mut d.running[0], mut d.cache, model)
+        assert d.running[0].cached_units[0] == (kv.CacheUnit.Text { token_id: 3000u32 })
+        let preempted = std.mem.replace(mut d.running, Vec.new_linear<SeqState>())
+        prepend_waiting(mut d.waiting, move preempted, mut d.cache, model)
+        std.sync.Shared.with_mutex(st, { mut s => s.media_ready = true })
+        while !d.idle() { let _ = d.step(model, cfg_256) }
+        let (_, fc, _) = collect_events_with_cache(move ch_c)
+        assert fc == .Some(.Length)
+
+        assert cache_num_free(d.cache) == 256u64
+        assert d.cache.ledger.gpu_checkpoints_used == d.cache.radix.gpu_checkpoint_count()
+    }
+    assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() && s.active_image_ids.is_empty() })
+}
+
+test "queue-aware fork captures shared prefix with zero admission slots and survives Host churn until first hit" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(256u32, 16u32, 2048u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 1u32,
+            host_cache_tokens: 8192u64,
+            max_num_batched_tokens: 256u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        // Tight finite Host checkpoint capacity (2 slots) so noise requests churn Host repeatedly.
+        d.cache.max_host_checkpoints = 2u32
+        let sampled = core.SamplingParams { temperature: 0.7f32, top_p: 0.8f32, top_k: 20u32 }
+
+        // Leader L1 and waiter W1 share an image ending at 523 (seq_image_tail_boundary = 528),
+        // diverging right after the image at 523 -> aligned shared fork is 512 (< 528!).
+        let img = core.Image { bytes: [7u8, 8u8, 9u8, 10u8], rows: 15u32, cols: 21u32, start: 208u32 }
+        let p_l1 = make_img_prompt(10u32, 208u32, 315u32, 1000u32, 80u32)
+        let p_w1 = make_img_prompt(10u32, 208u32, 315u32, 2000u32, 80u32)
+
+        let ch_l1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_w1 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p_l1, 1u32, sampled,
+            std.sync.Shared.new_atomic<bool>(false), ch_l1.sink(), [img.clone()]), mut d.waiting, mut d.next_id)
+
+        // A remote follower behind unrelated work still needs the shared checkpoint.
+        let noise = 70u32
+        let noise_chs = Vec.new_linear<std.sync.Channel<TokenEvent>>()
+        for k in 0u32..noise {
+            let ch_n = std.sync.Channel.new<TokenEvent>(16u64)
+            let p_n = make_prompt(4000u32 + k * 500u32, 320u32)
+            enqueue(EngineRequest.new(p_n, 1u32, sampled,
+                std.sync.Shared.new_atomic<bool>(false), ch_n.sink()), mut d.waiting, mut d.next_id)
+            noise_chs.push_linear(move ch_n)
+        }
+        enqueue(EngineRequest.new(p_w1, 1u32, sampled,
+            std.sync.Shared.new_atomic<bool>(false), ch_w1.sink(), [img]), mut d.waiting, mut d.next_id)
+
+        // Step 1: L1 fills the sole concurrency slot (max_concurrent == 1, no admission slot for W1),
+        // yet queue-aware fork sync immediately marks L1's fork target at 523.
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 1u64 && d.waiting.len() == noise.to_u64() + 1u64
+        assert d.running[0].fork_capture_target == .Some(523u64)
+
+        while !d.idle() || !d.cache.inflight_kv_offloads.is_empty() || !d.cache.inflight_ckpt_offloads.is_empty() { let _ = d.step(model, cfg) }
+        let (_, fl1, cl1) = collect_events_with_cache(move ch_l1)
+        let (_, fw1, cw1) = collect_events_with_cache(move ch_w1)
+        std.Vec.drain_with(move noise_chs, { move ch =>
+            let (_, fn_, _) = collect_events_with_cache(move ch)
+            assert fn_ == .Some(core.FinishReason.Length)
+        })
+        assert fl1 == .Some(core.FinishReason.Length) && cl1 == 0u64
+        assert fw1 == .Some(core.FinishReason.Length) && cw1 == 523u64
+        assert cache_num_free(d.cache) == 256u64
+        assert d.cache.ledger.gpu_checkpoints_used == d.cache.radix.gpu_checkpoint_count()
+    }
+    assert std.sync.Shared.with_mutex(st, { s =>
+        s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() && s.active_image_ids.is_empty()
+    })
+}
+
+priv fn setup_shallow_and_pending_deep_tree(
+    st: std.sync.Shared<std.sync.Mutex<StatePoolMock>>,
+    mut d: TestDriver,
+    model: core.LoadedModel,
+    prompt: [u32],
+    shallow_len: u64,
+    deep_len: u64,
+    as_chunk_rows: u32 = 0u32,
+) needs { core.ModelRunner } fails { core.EngineError } {
+    let units = kv.encode_cache_units(prompt[0u64..deep_len], [], d.cache.image_token_id)
+    if as_chunk_rows != 0u32 {
+        units[0] = .ChunkStart { token_id: prompt[0], rows: as_chunk_rows }
+    }
+    let bs = d.cache.block_size.to_u64()
+    let shallow_blks = shallow_len / bs
+    let extra_blks = (deep_len - shallow_len) / bs
+
+    let fx = kv.EvictedResources {}
+    // Save shallow and deep checkpoints before acquiring leases so `?` cannot leak linear leases.
+    std.sync.Shared.with_mutex(st, { mut s =>
+        s.seq_len.insert(1u64, shallow_len.to_u32())
+        s.seq_state.insert(1u64, shallow_len)
+    })
+    let ck_s = model.save_checkpoint(1u64, shallow_len.to_u32(), [])?
+    let cid_s = ck_s.id
+    d.cache.checkpoints.push_linear(move ck_s)
+    let _ = d.cache.ledger.reserve_checkpoint()
+
+    std.sync.Shared.with_mutex(st, { mut s =>
+        s.seq_len.insert(1u64, deep_len.to_u32())
+        s.seq_state.insert(1u64, deep_len)
+    })
+    let ck_d = model.save_checkpoint(1u64, deep_len.to_u32(), [])?
+    let cid_d = ck_d.id
+    let ck_d_idx = d.cache.checkpoints.len()
+    d.cache.checkpoints.push_linear(move ck_d)
+    let _ = d.cache.ledger.reserve_checkpoint()
+
+    let .Some(bs1) = d.cache.radix.alloc_gpu_blocks(shallow_blks, mut fx) else {
+        fail core.EngineError.Backend { msg: "alloc shallow blocks failed" }
+    }
+    let .Some(bs2) = d.cache.radix.alloc_gpu_blocks(extra_blks, mut fx) else {
+        fail core.EngineError.Backend { msg: "alloc deep blocks failed" }
+    }
+    let (l1, _, ok1) = d.cache.radix.publish_full_blocks(
+        kv.PrefixLease.empty(), units.view_of()[0u64..shallow_len], bs1.view_of(), .Some(cid_s), true,
+    )
+    assert ok1
+    let (l2, _, ok2) = d.cache.radix.publish_full_blocks(
+        move l1, units.view_of()[0u64..deep_len], bs2.view_of(), .Some(cid_d), true,
+    )
+    assert ok2
+    let deep_nid = l2.leaf_node
+    d.cache.radix.release_lease(move l2)
+
+    assert d.cache.radix.mark_checkpoint_offload_pending(deep_nid)
+    assert model.offload_checkpoint_async(d.cache.checkpoints[ck_d_idx])?
+    d.cache.inflight_ckpt_offloads.push(InflightCkptOffload { node_id: deep_nid, ckpt_id: cid_d })
+}
+
+@derive(Copy)
+priv struct PendingHitCase {
+    ready: u64
+    pending: u64 = 128u64
+    chunk_rows: u32 = 0u32
+    greedy: bool = false
+    fast_prefill: bool = false
+    fail_sync: bool = false
+    expected: u64
+}
+
+test "admission waits for profitable checkpoints and falls back to the ready branch on failure" {
+    for c in [
+        PendingHitCase { ready: 16u64, expected: 128u64 },
+        PendingHitCase { ready: 16u64, greedy: true, expected: 128u64 },
+        PendingHitCase { ready: 112u64, expected: 112u64 },
+        PendingHitCase { ready: 64u64, fast_prefill: true, expected: 64u64 },
+        PendingHitCase { ready: 16u64, fail_sync: true, expected: 16u64 },
+        PendingHitCase { ready: 64u64, pending: 160u64, chunk_rows: 64u32, expected: 160u64 },
+        PendingHitCase { ready: 64u64, pending: 160u64, chunk_rows: 64u32, fail_sync: true, expected: 64u64 },
+    ] {
+        let st = std.sync.Shared.new_mutex(StatePoolMock {
+            block_size: 16u32,
+            pending_ckpt_offload_mode: true,
+            fail_ckpt_sync: c.fail_sync,
+        })
+        defer std.sync.Shared.release_mutex(move st)
+        provide { StatePoolMockRunner(st), NoopNotifier } {
+            let model = test_qwen4_model(256u32, 16u32, 2048u32, false, true)?
+            defer core.LoadedModel.close(move model)
+            let cfg = EngineConfig { prefix_caching: true, max_concurrent: 2u32, host_cache_tokens: 8192u64, max_num_batched_tokens: 256u32 }
+            let d = TestDriver.new(model, cfg)?
+            defer TestDriver.close(move d, model)
+            let prompt = make_prompt(10u32, if c.chunk_rows == 0u32 { 140u32 } else { 180u32 })
+            setup_shallow_and_pending_deep_tree(st, mut d, model, prompt.view_of(), c.ready, c.pending, c.chunk_rows)?
+            let sampling = if c.greedy { core.SamplingParams.greedy() } else { core.SamplingParams { temperature: 0.7f32 } }
+            let ch = std.sync.Channel.new<TokenEvent>(16u64)
+            enqueue(EngineRequest.new(prompt, 1u32, sampling, std.sync.Shared.new_atomic<bool>(false), ch.sink()),
+                mut d.waiting, mut d.next_id)
+            if c.fast_prefill {
+                // Recomputing 64 tokens at 50 us/token costs less than the checkpoint round trip.
+                d.timing.observe(0u64, 1000u64, 50000u64)
+                let budget = 256u64
+                let _ = admit_waiting(mut d.waiting, mut d.running, mut d.cache, model, mut budget, 2048u64, 2u64, cfg, d.timing)
+                assert d.running.len() == 1u64 && d.running[0].cached_tokens == c.expected
+                assert std.sync.Shared.with_mutex(st, { s => s.ckpt_syncs == 0u32 && s.ckpt_loads == 0u32 })
+            }
+            while !d.idle() { let _ = d.step(model, cfg, false) }
+            let (toks, fin, cached) = collect_events_with_cache(move ch)
+            assert fin == .Some(.Length) && toks.len() == 1u64 && cached == c.expected
+            assert std.sync.Shared.with_mutex(st, { s =>
+                (s.ckpt_loads > 0u32) == (c.expected == c.pending) &&
+                    (c.fast_prefill || (s.ckpt_syncs > 0u32) == (c.fail_sync || c.expected == c.pending))
+            })
+        }
+    }
+}
+
+priv fn release_test_running(move running: Vec<SeqState>) {
+    std.Vec.drain_with(move running, { move s =>
+        let SeqState { grammar: g, leases, feature_leases, prefix_lease, cancel, tx, .. } = move s
+        if move g is .Some(gm) { grammar.Matcher.close(move gm) }
+        std.Vec.drain_with(move leases, { move _l => assert false })
+        std.Vec.drain_with(move feature_leases, { move _fl => assert false })
+        if move prefix_lease is .Some(l) {
+            let dummy = kv.RadixStateCache.new(kv.RadixCacheConfig { total_gpu_blocks: 1u32 })
+            dummy.release_lease(move l)
+        }
+        std.sync.Shared.release_atomic(move cancel)
+        std.sync.Sink.release(move tx)
+    })
+}
+
+test "verification masks clear stale rows after EOS and invalid drafts, preserving adjacent sequences" {
+    let vocab = make_byte_vocab(300u32)?
+    defer std.sync.Shared.release(move vocab)
+    let words = 10u64
+    let w = 3u64
+    let eos = 256u32
+
+    let m = grammar.Matcher.new(vocab.share(), grammar.compile_json_object())
+    assert (try m.advance(123u32)).is_ok() // '{'
+    let ch0 = std.sync.Channel.new<TokenEvent>(8u64)
+    let ch1 = std.sync.Channel.new<TokenEvent>(8u64)
+    let running: Vec<SeqState> = Vec.new_linear<SeqState>()
+    let next_id = 1u64
+    provide { NoopNotifier } {
+        enqueue(EngineRequest.new([1u32], 8u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch0.sink(), [], .Some(move m)), mut running, mut next_id)
+        enqueue(EngineRequest.new([2u32], 8u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink()), mut running, mut next_id)
+    }
+
+    for proposals in [[125u32, eos, 65u32], [65u32, 125u32, eos]] {
+        let tokens: Vec<u32> = [proposals[0], proposals[1], proposals[2], 1u32, 2u32, 3u32]
+        let masks = Vec.filled(words * 9u64, 0xDEADBEEFu32)
+        build_verification_masks(mut running, [0u64, 1u64], tokens.view_of(), [w.to_u32(), w.to_u32()], words, mut masks)
+        let written = if proposals[0] == 125u32 { 2u64 } else { 1u64 }
+        assert (masks[3] & (1u32 << 29u32)) != 0u32
+        if written == 2u64 { assert (masks[words + 8u64] & 1u32) != 0u32 }
+        for j in (written * words)..(4u64 * words) { assert masks[j] == 0u32 }
+        for j in (4u64 * words)..(8u64 * words) { assert masks[j] == std.u32.MAX }
+        for j in (8u64 * words)..masks.len() { assert masks[j] == 0xDEADBEEFu32 }
+    }
+    release_test_running(move running)
+    std.sync.Channel.release(move ch0)
+    std.sync.Channel.release(move ch1)
+}
+
+// Physical page and recurrent state checks for exact image boundaries.
+priv struct SavedCkpt {
+    state: u64
+    prefix_len: u32
+    tail: Vec<u32>
+}
+
+priv struct BoundaryMock {
+    block_size: u32 = 16u32
+    host_kv_capacity: u32 = 0u32
+    ckpt_bytes: u64 = 67108864u64
+    next_ckpt_id: u64 = 1u64
+    next_op_id: u64 = 1u64
+    next_img_id: u64 = 100u64
+    gpu_ckpts: Map<u64, SavedCkpt> = Map.new()
+    host_ckpts: Map<u64, SavedCkpt> = Map.new()
+    gpu_kv_pages: Map<u32, Vec<u64>> = Map.new()
+    host_kv_pages: Map<u32, Vec<u64>> = Map.new()
+    host_kv_gens: Map<u32, u64> = Map.new()
+    img_fp_by_id: Map<u64, u64> = Map.new()
+    next_gen: u64 = 1u64
+    seq_state: Map<u64, u64> = Map.new()
+    seq_len: Map<u64, u32> = Map.new()
+    slots: Vec<Vec<u32>> = [[], []]
+    busy: Vec<bool> = [false, false]
+    next_slot: u32 = 0u32
+    is_hybrid: bool = true
+    ckpt_offloads: u32 = 0u32
+    ckpt_loads: u32 = 0u32
+    kv_offloads: u32 = 0u32
+    kv_loads: u32 = 0u32
+    kv_copies: u32 = 0u32
+    encode_image_calls: u32 = 0u32
+    last_batch_positions: Vec<u32> = []
+    last_vision_slices: u64 = 0u64
+    fail_collect: bool = false
+    fail_next_copy: bool = false
+}
+
+priv fn boundary_mix(acc: u64, tok: u32, pos: u32, vis_fp: u64) -> u64 {
+    (acc * 131u64 + tok.to_u64() * 17u64 + pos.to_u64() * 31u64 + vis_fp * 53u64 + 7u64) % 900007u64
+}
+
+priv fn boundary_slot_val(tok: u32, pos: u32, vis_fp: u64) -> u64 {
+    (tok.to_u64() * 1009u64 + pos.to_u64() * 257u64 + vis_fp * 97u64 + 13u64) % 1000003u64
+}
+
+priv fn boundary_image_tag(img: core.Image) -> u64 {
+    let fp = kv.ContentFingerprint.of_bytes(img.bytes.view_of())
+    (fp.lo % 100003u64) * 31u64 + img.rows.to_u64() * 13u64 + img.cols.to_u64() * 7u64
+}
+
+priv fn zero_page(bs: u32) -> Vec<u64> {
+    Vec.filled(bs.to_u64(), 0u64)
+}
+
+priv fn BoundaryMock.checkpoint_status(s: BoundaryMock, ckpt_id: u64) -> core.TransferStatus {
+    if s.gpu_ckpts.contains(ckpt_id) { .ReadyGpu }
+    else if s.host_ckpts.contains(ckpt_id) { .ReadyHost }
+    else { .Failed }
+}
+
+priv layer BoundaryMockRunner(st: std.sync.Shared<std.sync.Mutex<BoundaryMock>>): core.ModelRunner {
+    fn init_model(meta: core.ModelMeta) -> u64 fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s => s.is_hybrid = meta.qwen4.is_some() })
+        1u64
+    }
+    fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
+    fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
+    fn supports_state_pool(_h: u64) -> bool { true }
+    fn supports_images(_h: u64) -> bool { true }
+    fn encode_image(_h: u64, image: core.Image) -> u64 fails { core.EngineError } {
+        let tag = boundary_image_tag(image)
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.encode_image_calls += 1u32
+            let id = s.next_img_id
+            s.next_img_id += 1u64
+            s.img_fp_by_id.insert(id, tag)
+            id
+        })
+    }
+    fn release_image(_h: u64, id: u64) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let _ = s.img_fp_by_id.remove(id)
+        })
+    }
+    fn configure_state_pool(_h: u64, cfg: core.StatePoolConfig) fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.host_kv_capacity = mock_host_pages(cfg.host_kv_tokens, s.block_size)
+        })
+    }
+    fn state_pool_info(_h: u64) -> core.StatePoolInfo fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { s =>
+            core.StatePoolInfo {
+                kv_page_bytes_gpu: 4096u64,
+                kv_page_bytes_host: 4096u64,
+                checkpoint_bytes: s.ckpt_bytes,
+                host_kv_capacity_pages: s.host_kv_capacity,
+                host_kv_allocated_pages: s.host_kv_gens.len().to_u32(),
+                gpu_checkpoints_used: s.gpu_ckpts.len().to_u32(),
+                host_checkpoints_used: s.host_ckpts.len().to_u32(),
+            }
+        })
+    }
+    fn save_checkpoint(_h: u64, seq_id: u64, prefix_len: u32, tail: [u32]) -> u64 fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            assert (s.seq_len.lookup(seq_id) ?? 0u32) == prefix_len
+            let val = s.seq_state.lookup(seq_id) ?? 0u64
+            let id = s.next_ckpt_id
+            s.next_ckpt_id += 1u64
+            s.gpu_ckpts.insert(id, SavedCkpt { state: val, prefix_len, tail: tail.to_vec() })
+            id
+        })
+    }
+    fn restore_checkpoint(_h: u64, ckpt_id: u64, seq_id: u64, prefix_len: u32, tail: [u32]) fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            assert !s.busy[0] && !s.busy[1]
+            let .Some(ck) = s.gpu_ckpts.lookup(ckpt_id) else { assert false; return }
+            assert ck.prefix_len == prefix_len && ck.tail == tail.to_vec()
+            s.seq_state.insert(seq_id, ck.state)
+            s.seq_len.insert(seq_id, prefix_len)
+        })
+    }
+    fn offload_checkpoint_async(_h: u64, ckpt_id: u64) -> bool fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            if s.gpu_ckpts.remove(ckpt_id) is .Some(ck) {
+                s.host_ckpts.insert(ckpt_id, ck)
+                s.ckpt_offloads += 1u32
+                true
+            } else { false }
+        })
+    }
+    fn load_checkpoint_async(_h: u64, ckpt_id: u64) fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            if s.host_ckpts.remove(ckpt_id) is .Some(ck) {
+                s.gpu_ckpts.insert(ckpt_id, ck)
+                s.ckpt_loads += 1u32
+            }
+        })
+    }
+    fn poll_checkpoint(_h: u64, ckpt_id: u64) -> core.TransferStatus fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { s => s.checkpoint_status(ckpt_id) })
+    }
+    fn sync_checkpoint(_h: u64, ckpt_id: u64) -> core.TransferStatus fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { s => s.checkpoint_status(ckpt_id) })
+    }
+    fn free_checkpoint(_h: u64, ckpt_id: u64) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let _ = s.gpu_ckpts.remove(ckpt_id)
+            let _ = s.host_ckpts.remove(ckpt_id)
+        })
+    }
+    fn copy_kv_blocks(_h: u64, src_blocks: [u32], dst_blocks: [u32]) fails { core.EngineError } {
+        assert src_blocks.len() == dst_blocks.len()
+        let fail_copy = std.sync.Shared.with_mutex(st, { mut s =>
+            std.mem.replace(mut s.fail_next_copy, false)
+        })
+        if fail_copy {
+            fail core.EngineError.Backend { msg: "simulated copy_kv_blocks failure" }
+        }
+        std.sync.Shared.with_mutex(st, { mut s =>
+            for i in 0u64..src_blocks.len() {
+                let page = s.gpu_kv_pages.lookup(src_blocks[i]) ?? zero_page(s.block_size)
+                s.gpu_kv_pages.insert(dst_blocks[i], page)
+            }
+            s.kv_copies += src_blocks.len().to_u32()
+        })
+    }
+    fn offload_kv_pages_async(_h: u64, gpu_blocks: [u32], host_slots: [u32], mut out_gens: [u64]) -> u64 fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            for i in 0u64..host_slots.len() {
+                let g = s.next_gen
+                s.next_gen += 1u64
+                s.host_kv_gens.insert(host_slots[i], g)
+                out_gens[i] = g
+                let page = s.gpu_kv_pages.lookup(gpu_blocks[i]) ?? zero_page(s.block_size)
+                s.host_kv_pages.insert(host_slots[i], page)
+            }
+            s.kv_offloads += gpu_blocks.len().to_u32()
+            let id = s.next_op_id
+            s.next_op_id += 1u64
+            id
+        })
+    }
+    fn load_kv_pages_async(_h: u64, host_slots: [u32], expected_gens: [u64], gpu_blocks: [u32]) -> u64 fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            for i in 0u64..host_slots.len() {
+                assert (s.host_kv_gens.lookup(host_slots[i]) ?? 0u64) == expected_gens[i]
+                let page = s.host_kv_pages.lookup(host_slots[i]) ?? zero_page(s.block_size)
+                s.gpu_kv_pages.insert(gpu_blocks[i], page)
+            }
+            s.kv_loads += host_slots.len().to_u32()
+            let id = s.next_op_id
+            s.next_op_id += 1u64
+            id
+        })
+    }
+    fn poll_kv_transfer(_h: u64, _op_id: u64) -> i32 fails { core.EngineError } { 1i32 }
+    fn sync_kv_transfer(_h: u64, _op_id: u64) -> bool fails { core.EngineError } { true }
+    fn free_host_kv_slots(_h: u64, host_slots: [u32], _expected_gens: [u64]) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            for hs in host_slots {
+                let _ = s.host_kv_gens.remove(hs)
+                let _ = s.host_kv_pages.remove(hs)
+            }
+        })
+    }
+    fn submit_step(_h: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let slot = s.next_slot
+            let prev = 1u32 - slot
+            assert !s.busy[slot.to_u64()]
+            s.last_batch_positions = batch.positions.clone()
+            s.last_vision_slices = batch.vision.len()
+            let bs = s.block_size
+            let bsu = bs.to_u64()
+
+            let token_vis = Vec.filled(batch.token_ids.len(), 0u64)
+            for vs in batch.vision {
+                let .Some(tag) = s.img_fp_by_id.lookup(vs.id) else { assert false; continue }
+                for k in 0u32..vs.count {
+                    let bpos = (vs.batch_offset + k).to_u64()
+                    token_vis[bpos] = tag + (vs.image_offset + k).to_u64() * 3u64
+                }
+            }
+
+            let seq_ctx: Map<u64, (u32, u64)> = Map.new()
+            for si in 0u64..batch.seq_ids.len() {
+                let sid = batch.seq_ids[si]
+                let qs = batch.query_starts[si].to_u64()
+                let qe = batch.query_starts[si + 1u64].to_u64()
+                let ctx_len = batch.context_lens[si]
+                let q_len = (qe - qs).to_u32()
+                let cur = if ctx_len == q_len { 0u64 } else {
+                    if s.is_hybrid {
+                        assert (s.seq_len.lookup(sid) ?? 999999u32) == ctx_len - q_len
+                    }
+                    s.seq_state.lookup(sid) ?? 0u64
+                }
+                for ti in qs..qe {
+                    let rel = batch.prev_sample_slots[ti]
+                    let tok = if rel >= 0i32 { s.slots[prev.to_u64()][rel.to_u64()] } else { batch.token_ids[ti] }
+                    let pos = batch.positions[ti]
+                    let vis = token_vis[ti]
+                    cur = boundary_mix(cur, tok, pos, vis)
+                    let sm = batch.slot_mapping[ti].to_u64()
+                    let pblk = (sm / bsu).to_u32()
+                    let poff = sm % bsu
+                    let page = s.gpu_kv_pages.lookup(pblk) ?? zero_page(bs)
+                    page[poff] = boundary_slot_val(tok, pos, vis)
+                    s.gpu_kv_pages.insert(pblk, page)
+                }
+                s.seq_state.insert(sid, cur)
+                s.seq_len.insert(sid, ctx_len)
+                seq_ctx.insert(sid, (ctx_len, si))
+            }
+
+            let out: Vec<u32> = []
+            for idx in 0u64..batch.sample_seq_ids.len() {
+                let sid = batch.sample_seq_ids[idx]
+                let (ctx_len, si) = seq_ctx.lookup(sid) ?? (0u32, 0u64)
+                // Hash the full physical KV history across block_table[0..ctx_len) so any CoW/Host/slot corruption diverges!
+                let kv_hash = 0u64
+                let bt_base = si * batch.max_blocks_per_seq.to_u64()
+                for p in 0u64..ctx_len.to_u64() {
+                    let pblk = batch.block_tables[bt_base + (p / bsu)].to_u32()
+                    let page = s.gpu_kv_pages.lookup(pblk) ?? zero_page(bs)
+                    kv_hash = (kv_hash * 37u64 + page[p % bsu] + 1u64) % 900007u64
+                }
+                let rec = if s.is_hybrid { s.seq_state.lookup(sid) ?? 0u64 } else { 0u64 }
+                out.push(((kv_hash + rec * 11u64) % 500u64 + 10u64).to_u32())
+            }
+            s.slots[slot.to_u64()] = out
+            s.busy[slot.to_u64()] = true
+            s.next_slot = prev
+            slot
+        })
+    }
+    fn collect_step(_h: u64, slot: u32, mut out_tokens: [u32]) fails { core.EngineError } {
+        let should_fail = std.sync.Shared.with_mutex(st, { mut s =>
+            assert s.busy[slot.to_u64()]
+            s.busy[slot.to_u64()] = false
+            s.fail_collect
+        })
+        if should_fail {
+            fail core.EngineError.Backend { msg: "simulated collect_step failure" }
+        }
+        std.sync.Shared.with_mutex(st, { s =>
+            let src = s.slots[slot.to_u64()]
+            assert src.len() == out_tokens.len()
+            for i in 0u64..src.len() { out_tokens[i] = src[i] }
+        })
+    }
+    fn release_seq(_h: u64, seq_id: u64) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let _ = s.seq_state.remove(seq_id)
+            let _ = s.seq_len.remove(seq_id)
+        })
+    }
+    fn destroy_model(_h: u64) {}
+}
+
+priv fn TestDriver.run_single(
+    mut d: TestDriver,
+    model: core.LoadedModel,
+    cfg: EngineConfig,
+    move prompt: Vec<u32>,
+    max_new: u32,
+    move images: Vec<core.Image> = [],
+    sampling: core.SamplingParams = core.SamplingParams.greedy(),
+) -> (Vec<u32>, u64) needs { core.ModelRunner, EngineNotifier } {
+    let ch = std.sync.Channel.new<TokenEvent>(32u64)
+    enqueue(EngineRequest.new(move prompt, max_new, sampling,
+        std.sync.Shared.new_atomic<bool>(false), ch.sink(), move images), mut d.waiting, mut d.next_id)
+    while !d.idle() { let _ = d.step(model, cfg, false) }
+    let (toks, fin, cached) = collect_events_with_cache(move ch)
+    assert fin == .Some(.Length)
+    (toks, cached)
+}
+
+priv fn evict_vision_cache(mut d: TestDriver, model: core.LoadedModel) needs { core.ModelRunner } {
+    while d.cache.img_cache.evict_one() is .Some((img_id, img_bytes)) {
+        model.release_image_id(img_id)
+        d.cache.ledger.release_vision(img_bytes)
+    }
+}
+
+priv fn cold_reference_tokens(
+    model: core.LoadedModel,
+    cfg: EngineConfig,
+    move prompt: Vec<u32>,
+    max_new: u32,
+    move images: Vec<core.Image>,
+) -> Vec<u32> needs { core.ModelRunner, EngineNotifier } fails { core.EngineError } {
+    let cold_cfg = cfg
+    cold_cfg.prefix_caching = false
+    let d = TestDriver.new(model, cold_cfg)?
+    defer TestDriver.close(move d, model)
+    let (toks, cached) = d.run_single(model, cold_cfg, move prompt, max_new, move images)
+    assert cached == 0u64
+    toks
+}
+
+test "exact image boundary reuses full unaligned image across different instructions after feature eviction with bit-exact KV, MRoPE, and state" {
+    let st = std.sync.Shared.new_mutex(BoundaryMock {})
+    defer std.sync.Shared.release_mutex(move st)
+    provide { BoundaryMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(256u32, 16u32, 2048u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 2048u32,
+        }
+
+        // Image spans [20..340): 16x20 = 320 patches, MRoPE delta = 320 - 20 = 300, 340 % 16 == 4.
+        let img = core.Image { bytes: [11u8, 22u8, 33u8, 44u8], rows: 16u32, cols: 20u32, start: 20u32 }
+        let p1 = make_img_prompt(10u32, 20u32, 320u32, 1000u32, 48u32)
+        let p2 = make_img_prompt(10u32, 20u32, 320u32, 2000u32, 48u32)
+        let p3 = make_img_prompt(10u32, 20u32, 320u32, 3000u32, 48u32)
+
+        let ref_t1 = cold_reference_tokens(model, cfg, p1.clone(), 3u32, [img.clone()])?
+        let ref_t2 = cold_reference_tokens(model, cfg, p2.clone(), 3u32, [img.clone()])?
+        let ref_t3 = cold_reference_tokens(model, cfg, p3.clone(), 3u32, [img.clone()])?
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.encode_image_calls = 0u32
+            s.kv_copies = 0u32
+        })
+
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p1.clone(), 3u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink(), [img.clone()]), mut d.waiting, mut d.next_id)
+        enqueue(EngineRequest.new(p2.clone(), 3u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink(), [img.clone()]), mut d.waiting, mut d.next_id)
+
+        // Step 1 submits p1[0..340) and stages exact partial boundary 340 while deferring p2.
+        let _ = d.step(model, cfg, false)
+        assert d.running.len() == 1u64 && d.waiting.len() == 1u64
+        assert d.running[0].num_computed == 340u32 && d.cache.pending_staged.len() == 1u64
+
+        let (_, had_err) = drain_pending_step(model, mut d.cache, mut d.running, mut d.out, mut d.pending, mut d.timing, 2048u64)
+        assert !had_err
+        let span = kv.MediaSpan {
+            start: img.start, rows: img.rows, cols: img.cols,
+            fingerprint: kv.ContentFingerprint.of_bytes(img.bytes.view_of()),
+        }
+        let u1 = kv.encode_cache_units(p1.view_of(), [span], 3u32)
+        assert d.cache.radix.has_exact_checkpoint_at_units(u1.view_of()[0u64..340u64])
+        assert !d.cache.radix.has_exact_checkpoint_at_units(u1.view_of()[0u64..336u64])
+
+        // Evict all cached vision features before p2 admits so any uncovered patch would force ViT.
+        evict_vision_cache(mut d, model)
+        assert d.cache.img_cache.len() == 0u64
+
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let (t1, f1, c1) = collect_events_with_cache(move ch1)
+        let (t2, f2, c2) = collect_events_with_cache(move ch2)
+        assert f1 == .Some(.Length) && c1 == 0u64 && t1 == ref_t1
+        assert f2 == .Some(.Length) && c2 == 340u64 && t2 == ref_t2
+        // p1 must not cut a redundant boundary at 352 once 340 covers the image.
+        assert !d.cache.radix.has_exact_checkpoint_at_units(u1.view_of()[0u64..352u64])
+        assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == 1u32 })
+
+        // Third prompt with a third distinct instruction still hits immutable partial anchor 340 with exact MRoPE.
+        let ch3 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p3, 3u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch3.sink(), [img.clone()]), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg, false)
+        assert std.sync.Shared.with_mutex(st, { s =>
+            s.last_vision_slices == 0u64 && !s.last_batch_positions.is_empty() && s.last_batch_positions[0] == 40u32
+        })
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let (t3, f3, c3) = collect_events_with_cache(move ch3)
+        assert f3 == .Some(.Length) && c3 == 340u64 && t3 == ref_t3
+        assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == 1u32 })
+
+        // Follow-up matching p1's instruction still reaches p1's deeper conversation end (not shadowed by 340).
+        let p1_turn2 = p1.clone()
+        for tok in t1 { p1_turn2.push(tok) }
+        p1_turn2.push(888u32)
+        let (_, c_t2) = d.run_single(model, cfg, p1_turn2, 1u32, [img])
+        assert c_t2 == p1.len() + 2u64
+        assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == 1u32 })
+
+        assert cache_num_free(d.cache) == 256u64
+        assert d.cache.ledger.gpu_checkpoints_used == d.cache.radix.gpu_checkpoint_count()
+    }
+    assert std.sync.Shared.with_mutex(st, { s =>
+        s.img_fp_by_id.is_empty() && s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty()
+    })
+}
+
+test "non-forking images do not split at partial end, aligned/shared-tail forks stay full-block, and historical Radix divergence captures exact end" {
+    let st = std.sync.Shared.new_mutex(BoundaryMock {})
+    defer std.sync.Shared.release_mutex(move st)
+    provide { BoundaryMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(256u32, 16u32, 2048u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 2048u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Part A: Solo unaligned image request with NO fork signal must NOT split at 340 or CoW-copy.
+        let img = core.Image { bytes: [1u8, 2u8, 3u8, 4u8], rows: 16u32, cols: 20u32, start: 20u32 }
+        let p_solo = make_img_prompt(10u32, 20u32, 320u32, 1000u32, 48u32)
+        let (_, c_solo) = d.run_single(model, cfg, p_solo.clone(), 1u32, [img.clone()])
+        assert c_solo == 0u64
+        let span = kv.MediaSpan {
+            start: img.start, rows: img.rows, cols: img.cols,
+            fingerprint: kv.ContentFingerprint.of_bytes(img.bytes.view_of()),
+        }
+        let u_solo = kv.encode_cache_units(p_solo.view_of(), [span], 3u32)
+        assert !d.cache.radix.has_exact_checkpoint_at_units(u_solo.view_of()[0u64..340u64])
+        assert d.cache.radix.has_exact_checkpoint_at_units(u_solo.view_of()[0u64..352u64])
+        assert std.sync.Shared.with_mutex(st, { s => s.kv_copies == 0u32 && s.encode_image_calls == 1u32 })
+
+        // Part B: Sequential historical Radix divergence captures exact 340 on request #2 so request #3 hits 340 with zero ViT.
+        let p_div1 = make_img_prompt(10u32, 20u32, 320u32, 2000u32, 48u32)
+        let p_div2 = make_img_prompt(10u32, 20u32, 320u32, 3000u32, 48u32)
+        let ref_div2 = cold_reference_tokens(model, cfg, p_div2.clone(), 2u32, [img.clone()])?
+        let (_, c_div1) = d.run_single(model, cfg, p_div1, 1u32, [img.clone()])
+        assert c_div1 == 0u64
+        assert d.cache.radix.has_exact_checkpoint_at_units(u_solo.view_of()[0u64..340u64])
+        evict_vision_cache(mut d, model)
+        let enc_before = std.sync.Shared.with_mutex(st, { s => s.encode_image_calls })
+        let (t_div2, c_div2) = d.run_single(model, cfg, p_div2, 2u32, [img])
+        assert c_div2 == 340u64 && t_div2 == ref_div2
+        assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == enc_before })
+
+        // Part C: Concurrent peers sharing past the full block (352 > 340) fork cleanly at 352 without partial CoW.
+        let img_shared = core.Image { bytes: [5u8, 6u8, 7u8, 8u8], rows: 16u32, cols: 20u32, start: 20u32 }
+        let base_shared = make_img_prompt(500u32, 20u32, 320u32, 600u32, 20u32)
+        let ps1 = base_shared.clone()
+        let ps2 = base_shared.clone()
+        for k in 0u32..32u32 { ps1.push(400u32 + k); ps2.push(450u32 + k) }
+        let copies_before = std.sync.Shared.with_mutex(st, { s => s.kv_copies })
+        let ch_s1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_s2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(ps1, 1u32, core.SamplingParams.greedy(), std.sync.Shared.new_atomic<bool>(false),
+            ch_s1.sink(), [img_shared.clone()]), mut d.waiting, mut d.next_id)
+        enqueue(EngineRequest.new(ps2, 1u32, core.SamplingParams.greedy(), std.sync.Shared.new_atomic<bool>(false),
+            ch_s2.sink(), [img_shared]), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let (_, fs1, cs1) = collect_events_with_cache(move ch_s1)
+        let (_, fs2, cs2) = collect_events_with_cache(move ch_s2)
+        assert fs1 == .Some(.Length) && cs1 == 0u64 && fs2 == .Some(.Length) && cs2 == 352u64
+        assert std.sync.Shared.with_mutex(st, { s => s.kv_copies == copies_before })
+
+        // Part D: Block-aligned image end (16 + 256 = 272) forks cleanly at full block 272 without CoW.
+        let img_aligned = core.Image { bytes: [9u8, 10u8], rows: 16u32, cols: 16u32, start: 16u32 }
+        let pa1 = make_img_prompt(700u32, 16u32, 256u32, 100u32, 32u32)
+        let pa2 = make_img_prompt(700u32, 16u32, 256u32, 200u32, 32u32)
+        let ch_a1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_a2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(pa1, 1u32, core.SamplingParams.greedy(), std.sync.Shared.new_atomic<bool>(false),
+            ch_a1.sink(), [img_aligned.clone()]), mut d.waiting, mut d.next_id)
+        enqueue(EngineRequest.new(pa2, 1u32, core.SamplingParams.greedy(), std.sync.Shared.new_atomic<bool>(false),
+            ch_a2.sink(), [img_aligned]), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let (_, fa1, ca1) = collect_events_with_cache(move ch_a1)
+        let (_, fa2, ca2) = collect_events_with_cache(move ch_a2)
+        assert fa1 == .Some(.Length) && ca1 == 0u64 && fa2 == .Some(.Length) && ca2 == 272u64
+        assert std.sync.Shared.with_mutex(st, { s => s.kv_copies == copies_before })
+
+        assert cache_num_free(d.cache) == 256u64
+        assert d.cache.ledger.gpu_checkpoints_used == d.cache.radix.gpu_checkpoint_count()
+    }
+    assert std.sync.Shared.with_mutex(st, { s =>
+        s.img_fp_by_id.is_empty() && s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty()
+    })
+}
+
+test "different images or grids never falsely hit, and external aligned fork targets promote to exact image end" {
+    let st = std.sync.Shared.new_mutex(BoundaryMock {})
+    defer std.sync.Shared.release_mutex(move st)
+    provide { BoundaryMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(256u32, 16u32, 2048u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg_chunk = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 2u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 256u32,
+        }
+        let cfg_full = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 2u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 2048u32,
+        }
+        let d = TestDriver.new(model, cfg_full)?
+        defer TestDriver.close(move d, model)
+
+        // Part A: External queue-fork signal setting aligned target 336 promotes to exact 340 during chunked prefill.
+        let img_ext = core.Image { bytes: [71u8, 72u8, 73u8], rows: 16u32, cols: 20u32, start: 20u32 }
+        let p_ext1 = make_img_prompt(80u32, 20u32, 320u32, 110u32, 48u32)
+        let p_ext2 = make_img_prompt(80u32, 20u32, 320u32, 220u32, 48u32)
+        let ref_ext2 = cold_reference_tokens(model, cfg_full, p_ext2.clone(), 2u32, [img_ext.clone()])?
+        let ch_e1 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p_ext1, 1u32, core.SamplingParams.greedy(), std.sync.Shared.new_atomic<bool>(false),
+            ch_e1.sink(), [img_ext.clone()]), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg_chunk, false)
+        assert d.running.len() == 1u64 && d.running[0].num_computed == 256u32
+        d.running[0].fork_capture_target = .Some(336u64)
+        while !d.idle() { let _ = d.step(model, cfg_chunk, false) }
+        let (_, fe1, ce1) = collect_events_with_cache(move ch_e1)
+        assert fe1 == .Some(.Length) && ce1 == 0u64
+
+        evict_vision_cache(mut d, model)
+        let encodes_after_e1 = std.sync.Shared.with_mutex(st, { s => s.encode_image_calls })
+        let (t_ext2, c_ext2) = d.run_single(model, cfg_full, p_ext2.clone(), 2u32, [img_ext])
+        assert c_ext2 == 340u64 && t_ext2 == ref_ext2
+        assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == encodes_after_e1 })
+
+        // Part B: Different image bytes at [20..340) must NOT hit 340 and MUST run ViT.
+        let img_diff_bytes = core.Image { bytes: [99u8, 98u8, 97u8], rows: 16u32, cols: 20u32, start: 20u32 }
+        let ref_diff_bytes = cold_reference_tokens(model, cfg_full, p_ext2.clone(), 2u32, [img_diff_bytes.clone()])?
+        let enc_b = std.sync.Shared.with_mutex(st, { s => s.encode_image_calls })
+        let (tb, cb) = d.run_single(model, cfg_full, p_ext2.clone(), 2u32, [img_diff_bytes])
+        assert cb < 20u64 && tb == ref_diff_bytes
+        assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == enc_b + 1u32 })
+
+        // Part C: Same bytes with different grid shape (20x16 vs 16x20, identical token count 320)
+        // must NOT reuse 340 and MUST run ViT to preserve exact patch layout and MRoPE.
+        let img_diff_grid = core.Image { bytes: [71u8, 72u8, 73u8], rows: 20u32, cols: 16u32, start: 20u32 }
+        let ref_diff_grid = cold_reference_tokens(model, cfg_full, p_ext2.clone(), 2u32, [img_diff_grid.clone()])?
+        let enc_g = std.sync.Shared.with_mutex(st, { s => s.encode_image_calls })
+        let (tg, cg) = d.run_single(model, cfg_full, p_ext2, 2u32, [img_diff_grid])
+        assert cg < 20u64 && tg == ref_diff_grid
+        assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == enc_g + 1u32 })
+
+        assert cache_num_free(d.cache) == 256u64
+        assert d.cache.ledger.gpu_checkpoints_used == d.cache.radix.gpu_checkpoint_count()
+    }
+    assert std.sync.Shared.with_mutex(st, { s =>
+        s.img_fp_by_id.is_empty() && s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty()
+    })
+}
+
+test "Host L2 offload/reload of exact partial image anchor, multi-image boundaries, and PureKv CoW reuse" {
+    // Part A: RecurrentAnchor Host L2 offload/reload + multi-image exact boundaries with bit-exact KV/MRoPE.
+    let st = std.sync.Shared.new_mutex(BoundaryMock {})
+    defer std.sync.Shared.release_mutex(move st)
+    provide { BoundaryMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(80u32, 16u32, 2048u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 2u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 2048u32,
+        }
+
+        let img1 = core.Image { bytes: [21u8, 22u8, 23u8], rows: 16u32, cols: 20u32, start: 20u32 } // [20..340), delta=300
+        let img2 = core.Image { bytes: [31u8, 32u8, 33u8], rows: 17u32, cols: 17u32, start: 360u32 } // [360..649), delta=272
+        let img2_alt = core.Image { bytes: [41u8, 42u8, 43u8], rows: 17u32, cols: 17u32, start: 360u32 }
+
+        let p_m1 = make_img_prompt(10u32, 20u32, 320u32, 50u32, 20u32)
+        for _ in 0u32..289u32 { p_m1.push(3u32) }
+        for k in 0u32..32u32 { p_m1.push(150u32 + k) }
+
+        let p_m2_same_both = make_img_prompt(10u32, 20u32, 320u32, 50u32, 20u32)
+        for _ in 0u32..289u32 { p_m2_same_both.push(3u32) }
+        for k in 0u32..32u32 { p_m2_same_both.push(250u32 + k) }
+
+        let p_m3_diff_img2 = make_img_prompt(10u32, 20u32, 320u32, 60u32, 20u32)
+        for _ in 0u32..289u32 { p_m3_diff_img2.push(3u32) }
+        for k in 0u32..32u32 { p_m3_diff_img2.push(350u32 + k) }
+
+        let p_m4_host = make_img_prompt(10u32, 20u32, 320u32, 50u32, 20u32)
+        for _ in 0u32..289u32 { p_m4_host.push(3u32) }
+        for k in 0u32..32u32 { p_m4_host.push(450u32 + k) }
+
+        let p_m5_img1_only = make_img_prompt(10u32, 20u32, 320u32, 70u32, 20u32)
+
+        let ref_both = cold_reference_tokens(model, cfg, p_m2_same_both.clone(), 2u32, [img1.clone(), img2.clone()])?
+        let ref_host = cold_reference_tokens(model, cfg, p_m4_host.clone(), 2u32, [img1.clone(), img2.clone()])?
+        let ref_diff2 = cold_reference_tokens(model, cfg, p_m3_diff_img2.clone(), 2u32, [img1.clone(), img2_alt.clone()])?
+        let ref_m5 = cold_reference_tokens(model, cfg, p_m5_img1_only.clone(), 2u32, [img1.clone()])?
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.encode_image_calls = 0u32
+            s.kv_loads = 0u32
+            s.ckpt_loads = 0u32
+        })
+
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Coalesce p_m1 and p_m2_same_both -> captures exact boundary 649 (after img2).
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p_m1, 2u32, core.SamplingParams.greedy(), std.sync.Shared.new_atomic<bool>(false),
+            ch1.sink(), [img1.clone(), img2.clone()]), mut d.waiting, mut d.next_id)
+        enqueue(EngineRequest.new(p_m2_same_both, 2u32, core.SamplingParams.greedy(), std.sync.Shared.new_atomic<bool>(false),
+            ch2.sink(), [img1.clone(), img2.clone()]), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let (_, f1, c1) = collect_events_with_cache(move ch1)
+        let (t2, f2, c2) = collect_events_with_cache(move ch2)
+        assert f1 == .Some(.Length) && c1 == 0u64
+        assert f2 == .Some(.Length) && c2 == 649u64 && t2 == ref_both
+        assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == 2u32 })
+
+        // Force both the partial KV page and GPU checkpoint at 649 to offload to Host L2 via hot Rank-6 anchors.
+        for i in 0u32..4u32 {
+            let np = make_prompt(200u32 + i * 70u32, 560u32)
+            for k in 0u32..3u32 {
+                let p_run = np.clone()
+                p_run.push(900u32 + k)
+                let ch_n = std.sync.Channel.new<TokenEvent>(8u64)
+                enqueue(EngineRequest.new(p_run, 1u32, core.SamplingParams.greedy(),
+                    std.sync.Shared.new_atomic<bool>(false), ch_n.sink(), [], .None, [256u64]), mut d.waiting, mut d.next_id)
+                while !d.idle() { let _ = d.step(model, cfg, false) }
+                let (_, fn_, _) = collect_events_with_cache(move ch_n)
+                assert fn_ == .Some(.Length)
+            }
+        }
+        evict_vision_cache(mut d, model)
+        assert std.sync.Shared.with_mutex(st, { s => s.kv_offloads > 0u32 && s.ckpt_offloads > 0u32 })
+
+        // Reload exact partial 649 (both KV page and checkpoint) from Host L2 with ZERO ViT and bit-exact output!
+        let enc_before_host = std.sync.Shared.with_mutex(st, { s => s.encode_image_calls })
+        let (t4, c4) = d.run_single(model, cfg, p_m4_host, 2u32, [img1.clone(), img2])
+        assert c4 == 649u64 && t4 == ref_host
+        assert std.sync.Shared.with_mutex(st, { s =>
+            s.encode_image_calls == enc_before_host && s.kv_loads > 0u32 && s.ckpt_loads > 0u32
+        })
+
+        // Multi-image fork right after img1 (340) with a different img2 skips img1 for peer p_m5.
+        let ch_d1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_d2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p_m3_diff_img2, 2u32, core.SamplingParams.greedy(), std.sync.Shared.new_atomic<bool>(false),
+            ch_d1.sink(), [img1.clone(), img2_alt]), mut d.waiting, mut d.next_id)
+        enqueue(EngineRequest.new(p_m5_img1_only, 2u32, core.SamplingParams.greedy(), std.sync.Shared.new_atomic<bool>(false),
+            ch_d2.sink(), [img1]), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let (td1, fd1, _) = collect_events_with_cache(move ch_d1)
+        let (td2, fd2, cd2) = collect_events_with_cache(move ch_d2)
+        assert fd1 == .Some(.Length) && td1 == ref_diff2
+        assert fd2 == .Some(.Length) && cd2 == 340u64 && td2 == ref_m5
+
+        assert cache_num_free(d.cache) == 80u64
+        assert d.cache.ledger.gpu_checkpoints_used == d.cache.radix.gpu_checkpoint_count()
+    }
+    assert std.sync.Shared.with_mutex(st, { s =>
+        s.img_fp_by_id.is_empty() && s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty()
+    })
+
+    // Part B: PureKv vision model with state_pool_ok reuses exact unaligned image boundary via CoW.
+    let st2 = std.sync.Shared.new_mutex(BoundaryMock {})
+    defer std.sync.Shared.release_mutex(move st2)
+    provide { BoundaryMockRunner(st2), NoopNotifier } {
+        let model = test_model(128u32, 16u32, 2048u32, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 2048u32,
+        }
+        let img = core.Image { bytes: [51u8, 52u8, 53u8], rows: 16u32, cols: 20u32, start: 20u32 }
+        let p1 = make_img_prompt(10u32, 20u32, 320u32, 100u32, 32u32)
+        let p2 = make_img_prompt(10u32, 20u32, 320u32, 200u32, 32u32)
+        let p3 = make_img_prompt(10u32, 20u32, 320u32, 300u32, 32u32)
+        let ref_p2 = cold_reference_tokens(model, cfg, p2.clone(), 2u32, [img.clone()])?
+        let ref_p3 = cold_reference_tokens(model, cfg, p3.clone(), 2u32, [img.clone()])?
+        std.sync.Shared.with_mutex(st2, { mut s => s.encode_image_calls = 0u32 })
+
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        assert !d.cache.policy.needs_state_anchor() && d.cache.state_pool_ok
+
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p1, 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink(), [img.clone()]), mut d.waiting, mut d.next_id)
+        enqueue(EngineRequest.new(p2, 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink(), [img.clone()]), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg, false)
+        let (_, had_err) = drain_pending_step(model, mut d.cache, mut d.running, mut d.out, mut d.pending, mut d.timing, 2048u64)
+        assert !had_err
+        evict_vision_cache(mut d, model)
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let (_, f1, c1) = collect_events_with_cache(move ch1)
+        let (t2, f2, c2) = collect_events_with_cache(move ch2)
+        assert f1 == .Some(.Length) && c1 == 0u64
+        assert f2 == .Some(.Length) && c2 == 340u64 && t2 == ref_p2
+        assert std.sync.Shared.with_mutex(st2, { s => s.encode_image_calls == 1u32 })
+
+        // Third PureKv prompt confirms partial anchor remains CoW-protected across repeated hits.
+        let (t3, c3) = d.run_single(model, cfg, p3, 2u32, [img])
+        assert c3 == 340u64 && t3 == ref_p3
+        assert std.sync.Shared.with_mutex(st2, { s => s.encode_image_calls == 1u32 })
+        assert cache_num_free(d.cache) == 128u64
+    }
+    assert std.sync.Shared.with_mutex(st2, { s => s.img_fp_by_id.is_empty() })
+}
+
+test "exact image boundary handles cancellation, step failure, and tight-KV/copy CoW fallback" {
+    // Part A: Cancellation while exact partial StagedPublish is in flight frees all resources and preserves peer hit.
+    let st = std.sync.Shared.new_mutex(BoundaryMock {})
+    defer std.sync.Shared.release_mutex(move st)
+    provide { BoundaryMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(64u32, 16u32, 1024u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 2u32,
+            host_cache_tokens: 0u64,
+            max_num_batched_tokens: 1024u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let img = core.Image { bytes: [81u8, 82u8], rows: 16u32, cols: 20u32, start: 20u32 }
+        let p1 = make_img_prompt(10u32, 20u32, 320u32, 100u32, 32u32)
+        let p2 = make_img_prompt(10u32, 20u32, 320u32, 200u32, 32u32)
+        let c1_flag = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move c1_flag)
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p1, 2u32, core.SamplingParams.greedy(),
+            c1_flag.share(), ch1.sink(), [img.clone()]), mut d.waiting, mut d.next_id)
+        enqueue(EngineRequest.new(p2, 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink(), [img]), mut d.waiting, mut d.next_id)
+
+        let _ = d.step(model, cfg, false)
+        assert d.cache.pending_staged.len() == 1u64
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(c1_flag, { a => a.store(true, std.sync.Ordering.Release) })
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        std.sync.Channel.release(move ch1)
+        let (_, f2, c2) = collect_events_with_cache(move ch2)
+        assert f2 == .Some(.Length) && c2 == 340u64
+        assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == 1u32 })
+        assert cache_num_free(d.cache) == 64u64
+        assert d.cache.ledger.gpu_checkpoints_used == d.cache.radix.gpu_checkpoint_count()
+    }
+    assert std.sync.Shared.with_mutex(st, { s =>
+        s.img_fp_by_id.is_empty() && s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty()
+    })
+
+    // Part B: collect_step failure drops staged partial_block and checkpoint with zero leaks.
+    let st_fail = std.sync.Shared.new_mutex(BoundaryMock {})
+    defer std.sync.Shared.release_mutex(move st_fail)
+    provide { BoundaryMockRunner(st_fail), NoopNotifier } {
+        let model = test_qwen4_model(64u32, 16u32, 1024u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 2u32,
+            host_cache_tokens: 0u64,
+            max_num_batched_tokens: 1024u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let img = core.Image { bytes: [83u8, 84u8], rows: 16u32, cols: 20u32, start: 20u32 }
+        let p1 = make_img_prompt(10u32, 20u32, 320u32, 100u32, 32u32)
+        let p2 = make_img_prompt(10u32, 20u32, 320u32, 200u32, 32u32)
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p1, 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch1.sink(), [img.clone()]), mut d.waiting, mut d.next_id)
+        enqueue(EngineRequest.new(p2, 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch2.sink(), [img]), mut d.waiting, mut d.next_id)
+
+        let _ = d.step(model, cfg, false)
+        assert d.cache.pending_staged.len() == 1u64
+        std.sync.Shared.with_mutex(st_fail, { mut s => s.fail_collect = true })
+        let _ = d.step(model, cfg, false)
+        std.sync.Shared.with_mutex(st_fail, { mut s => s.fail_collect = false })
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let _ = collect_events_with_cache(move ch1)
+        let (_, f2, c2) = collect_events_with_cache(move ch2)
+        assert f2 == .Some(.Length) && c2 == 0u64
+        assert cache_num_free(d.cache) == 64u64
+        assert d.cache.held_staged_ckpts == 0u32
+        assert d.cache.ledger.gpu_checkpoints_used == d.cache.radix.gpu_checkpoint_count()
+    }
+    assert std.sync.Shared.with_mutex(st_fail, { s =>
+        s.img_fp_by_id.is_empty() && s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty()
+    })
+
+    // Part C: Tight KV pool (0 free blocks for CoW clone) AND copy_kv_blocks failure both fall back
+    // cleanly without leaking checkpoints, GPU blocks, or stalling requests.
+    for inject_copy_fail in [false, true] {
+        let num_blocks = if inject_copy_fail { 64u32 } else { 22u32 }
+        let st_fb = std.sync.Shared.new_mutex(BoundaryMock { fail_next_copy: inject_copy_fail })
+        defer std.sync.Shared.release_mutex(move st_fb)
+        provide { BoundaryMockRunner(st_fb), NoopNotifier } {
+            let model = test_qwen4_model(num_blocks, 16u32, 1024u32, false, true)?
+            defer core.LoadedModel.close(move model)
+            let cfg = EngineConfig {
+                prefix_caching: true,
+                max_concurrent: 2u32,
+                host_cache_tokens: 0u64,
+                max_num_batched_tokens: 1024u32,
+            }
+            let d = TestDriver.new(model, cfg)?
+            defer TestDriver.close(move d, model)
+
+            let img = core.Image { bytes: [85u8, 86u8], rows: 16u32, cols: 20u32, start: 20u32 }
+            let p1 = make_img_prompt(10u32, 20u32, 320u32, 100u32, 10u32) // 350 tokens = 22 blocks
+            let p2 = make_img_prompt(10u32, 20u32, 320u32, 200u32, 10u32)
+            let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+            let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+            enqueue(EngineRequest.new(p1, 1u32, core.SamplingParams.greedy(),
+                std.sync.Shared.new_atomic<bool>(false), ch1.sink(), [img.clone()]), mut d.waiting, mut d.next_id)
+            enqueue(EngineRequest.new(p2, 1u32, core.SamplingParams.greedy(),
+                std.sync.Shared.new_atomic<bool>(false), ch2.sink(), [img]), mut d.waiting, mut d.next_id)
+
+            while !d.idle() { let _ = d.step(model, cfg, false) }
+            let (_, f1, _) = collect_events_with_cache(move ch1)
+            let (_, f2, _) = collect_events_with_cache(move ch2)
+            assert f1 == .Some(.Length) && f2 == .Some(.Length)
+            assert cache_num_free(d.cache) == num_blocks.to_u64()
+            assert d.cache.ledger.gpu_checkpoints_used == d.cache.radix.gpu_checkpoint_count()
+        }
+        assert std.sync.Shared.with_mutex(st_fb, { s =>
+            !s.fail_next_copy && s.img_fp_by_id.is_empty() && s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty()
+        })
+    }
+}
+
+test "ChunkStart cross-shape reuse, overlapped Step-2 pipeline isolation, and already-checkpointed aligned LCP upgrade to exact image end" {
+    let st = std.sync.Shared.new_mutex(BoundaryMock {})
+    defer std.sync.Shared.release_mutex(move st)
+    provide { BoundaryMockRunner(st), NoopNotifier } {
+        let model = test_qwen4_model(256u32, 16u32, 2048u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg_256 = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 2u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 256u32,
+        }
+        let cfg_2048 = EngineConfig {
+            prefix_caching: true,
+            max_concurrent: 2u32,
+            host_cache_tokens: 4096u64,
+            max_num_batched_tokens: 2048u32,
+        }
+
+        // Part A: Short greedy template forces `ChunkStart` isolation; peer with different instruction and
+        // different prefill budget still hits exact image boundary 340 via cross-shape probe with ZERO ViT.
+        let img_cs = core.Image { bytes: [61u8, 62u8, 63u8], rows: 16u32, cols: 20u32, start: 20u32 }
+        let p_cs1 = make_img_prompt(10u32, 20u32, 320u32, 100u32, 48u32)
+        let p_cs2 = make_img_prompt(10u32, 20u32, 320u32, 200u32, 48u32)
+        let ref_cs1 = cold_reference_tokens(model, cfg_2048, p_cs1.clone(), 2u32, [img_cs.clone()])?
+        let ref_cs2 = cold_reference_tokens(model, cfg_2048, p_cs2.clone(), 2u32, [img_cs.clone()])?
+        std.sync.Shared.with_mutex(st, { mut s => s.encode_image_calls = 0u32 })
+
+        let d = TestDriver.new(model, cfg_2048)?
+        defer TestDriver.close(move d, model)
+
+        // Seed a short 17-token greedy template sharing [0..16) so p_cs1 isolates under ChunkStart.
+        let short_tpl = make_prompt(10u32, 16u32)
+        short_tpl.push(995u32)
+        let (_, c_tpl) = d.run_single(model, cfg_2048, short_tpl, 1u32)
+        assert c_tpl == 0u64
+
+        let ch_cs1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_cs2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p_cs1, 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_cs1.sink(), [img_cs.clone()]), mut d.waiting, mut d.next_id)
+        enqueue(EngineRequest.new(p_cs2.clone(), 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_cs2.sink(), [img_cs.clone()]), mut d.waiting, mut d.next_id)
+        // Run p_cs1 under 256-token budget so its ChunkStart has rows=256 and reaches 340 on chunk 2.
+        let _ = d.step(model, cfg_256, false)
+        assert d.running.len() == 1u64 && d.running[0].cached_units[0] is .ChunkStart
+        let _ = d.step(model, cfg_256, false)
+        assert d.running[0].num_computed == 340u32
+        let (_, err_cs) = drain_pending_step(model, mut d.cache, mut d.running, mut d.out, mut d.pending, mut d.timing, 2048u64)
+        assert !err_cs
+        evict_vision_cache(mut d, model)
+        // Finish p_cs1 and admit p_cs2 under a DIFFERENT budget (2048) -> cross-shape probe finds 340!
+        while !d.idle() { let _ = d.step(model, cfg_2048, false) }
+        let (t_cs1, f_cs1, c_cs1) = collect_events_with_cache(move ch_cs1)
+        let (t_cs2, f_cs2, c_cs2) = collect_events_with_cache(move ch_cs2)
+        assert f_cs1 == .Some(.Length) && c_cs1 == 0u64 && t_cs1 == ref_cs1
+        assert f_cs2 == .Some(.Length) && c_cs2 == 340u64 && t_cs2 == ref_cs2
+        assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == 1u32 })
+
+        // Part B: Overlapped 1-step pipeline with full concurrency (`running` stays full, Step 2 of leader
+        // runs [340..388) BEFORE Step 1 collects): private CoW block prevents Step 2 from corrupting frozen [336..340).
+        let img_ov = core.Image { bytes: [64u8, 65u8, 66u8], rows: 16u32, cols: 20u32, start: 20u32 }
+        let p_ov1 = make_img_prompt(300u32, 20u32, 320u32, 110u32, 48u32)
+        let p_ov2 = make_img_prompt(300u32, 20u32, 320u32, 220u32, 48u32)
+        let ref_ov1 = cold_reference_tokens(model, cfg_2048, p_ov1.clone(), 2u32, [img_ov.clone()])?
+        let ref_ov2 = cold_reference_tokens(model, cfg_2048, p_ov2.clone(), 2u32, [img_ov.clone()])?
+        let enc_ov_start = std.sync.Shared.with_mutex(st, { s => s.encode_image_calls })
+
+        let ch_bg = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_ov1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_ov2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(make_prompt(500u32, 32u32), 6u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_bg.sink()), mut d.waiting, mut d.next_id)
+        enqueue(EngineRequest.new(p_ov1, 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_ov1.sink(), [img_ov.clone()]), mut d.waiting, mut d.next_id)
+        enqueue(EngineRequest.new(p_ov2, 2u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_ov2.sink(), [img_ov]), mut d.waiting, mut d.next_id)
+
+        // Step 1 admits bg + ov1 (filling max_concurrent=2); inject fork target 336 on ov1 to test overlapped Step 2.
+        let _ = d.step(model, cfg_256, false)
+        assert d.running.len() == 2u64 && d.waiting.len() == 1u64
+        d.running[1].fork_capture_target = .Some(336u64)
+        // Drive until ov1 reaches 340 with pending still in flight, then step again WITHOUT draining!
+        while d.running.len() == 2u64 && d.running[1].num_computed < 340u32 {
+            let _ = d.step(model, cfg_256, false)
+        }
+        assert d.running.len() == 2u64 && d.running[1].num_computed == 340u32 && d.pending.is_some()
+        // Overlapped step: running is full (2/2), so step_once does NOT drain pending before submitting ov1[340..388)!
+        let _ = d.step(model, cfg_2048, false)
+        evict_vision_cache(mut d, model)
+        while !d.idle() { let _ = d.step(model, cfg_2048, false) }
+        let _ = collect_events_with_cache(move ch_bg)
+        let (t_ov1, f_ov1, c_ov1) = collect_events_with_cache(move ch_ov1)
+        let (t_ov2, f_ov2, c_ov2) = collect_events_with_cache(move ch_ov2)
+        assert f_ov1 == .Some(.Length) && c_ov1 == 0u64 && t_ov1 == ref_ov1
+        assert f_ov2 == .Some(.Length) && c_ov2 == 340u64 && t_ov2 == ref_ov2
+        assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == enc_ov_start + 1u32 })
+
+        // Part C: Even when an aligned checkpoint at 336 ALREADY exists (so matched == kv_lcp == 336 and
+        // gap 340 - 336 = 4 < min_fork_tokens), historical Radix divergence upgrades to exact 340 on request #2
+        // so request #3 hits 340 with ZERO ViT after feature eviction.
+        let img_al = core.Image { bytes: [67u8, 68u8, 69u8], rows: 16u32, cols: 20u32, start: 20u32 }
+        let p_al1 = make_img_prompt(600u32, 20u32, 320u32, 110u32, 48u32)
+        let p_al2 = make_img_prompt(600u32, 20u32, 320u32, 220u32, 48u32)
+        let p_al3 = make_img_prompt(600u32, 20u32, 320u32, 330u32, 48u32)
+        let ref_al3 = cold_reference_tokens(model, cfg_2048, p_al3.clone(), 2u32, [img_al.clone()])?
+
+        // p_al1 captures an aligned checkpoint at 336 via explicit prefix_hints: [336].
+        let ch_al1 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(EngineRequest.new(p_al1, 1u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch_al1.sink(), [img_al.clone()], .None, [336u64]),
+            mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg_2048, false) }
+        let (_, f_al1, c_al1) = collect_events_with_cache(move ch_al1)
+        assert f_al1 == .Some(.Length) && c_al1 == 0u64
+
+        // p_al2 hits 336 (missing 4 patches), detects diverging child at 336, and publishes exact partial 340!
+        let (_, c_al2) = d.run_single(model, cfg_2048, p_al2, 1u32, [img_al.clone()])
+        assert c_al2 == 336u64
+        evict_vision_cache(mut d, model)
+        let enc_before_al3 = std.sync.Shared.with_mutex(st, { s => s.encode_image_calls })
+        let (t_al3, c_al3) = d.run_single(model, cfg_2048, p_al3, 2u32, [img_al])
+        assert c_al3 == 340u64 && t_al3 == ref_al3
+        assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == enc_before_al3 })
+
+        assert cache_num_free(d.cache) == 256u64
+        assert d.cache.ledger.gpu_checkpoints_used == d.cache.radix.gpu_checkpoint_count()
+    }
+    assert std.sync.Shared.with_mutex(st, { s =>
+        s.img_fp_by_id.is_empty() && s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty()
+    })
 }

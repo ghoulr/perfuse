@@ -24,7 +24,7 @@ struct MaskedVerify {
     }
 
     template<class State>
-    void resume(State& st, const uint32_t* masks, size_t words, int rows, int vocab) {
+    void resume(State& st, const uint32_t* masks, size_t words, int rows, int vocab, bool& poisoned) {
         if (!finish && !words) return;
         if (!finish || !masks || words != static_cast<size_t>(rows) * ((vocab + 31) / 32)) {
             throw std::runtime_error("speculative mask shape mismatch");
@@ -32,13 +32,20 @@ struct MaskedVerify {
         const size_t bytes = words * sizeof(uint32_t);
         auto* host = st.slots[0].logit_masks.ptr;
         std::memcpy(host, masks, bytes);
-        check_cuda(cudaMemcpyAsync(st.d_logit_masks.ptr, host, bytes, cudaMemcpyHostToDevice,
-                                   st.stream), "upload verification masks");
-        perfuse_logit_mask::apply_logit_mask_kernel<fp16><<<rows, 256, 0, st.stream>>>(
-            st.logits_buf.template as<fp16>(), st.d_logit_masks.template as<uint32_t>(),
-            nullptr, rows, vocab);
-        check_cuda(cudaGetLastError(), "mask verification rows");
-        finish();
+        // Shape errors above can be retried. A partially launched verifier cannot.
+        try {
+            check_cuda(cudaMemcpyAsync(st.d_logit_masks.ptr, host, bytes, cudaMemcpyHostToDevice,
+                                       st.stream), "upload verification masks");
+            perfuse_logit_mask::apply_logit_mask_kernel<fp16><<<rows, 256, 0, st.stream>>>(
+                st.logits_buf.template as<fp16>(), st.d_logit_masks.template as<uint32_t>(),
+                nullptr, rows, vocab);
+            check_cuda(cudaGetLastError(), "mask verification rows");
+            finish();
+        } catch (...) {
+            finish = {};
+            poisoned = true;
+            throw;
+        }
         finish = {};
     }
 };

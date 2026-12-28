@@ -5970,7 +5970,7 @@ int32_t perfuse_cuda_supports_images(uint64_t handle) {
 uint64_t perfuse_cuda_vision_workspace_growth(uint64_t handle, uint32_t tokens) {
 #ifdef PERFUSE_NVJPEG
     auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
-    if (state && state->encoder && tokens <= 16384) {
+    if (state && state->finalized && state->encoder && tokens <= 16384) {
         return state->encoder->workspace_growth(static_cast<int>(tokens * 4));
     }
 #endif
