@@ -59,7 +59,7 @@ priv fn run_case(
 }
 
 priv fn run_file(mut suite: Suite, path: str) needs { std.sys.Fs, std.sys.Stdio }
-    fails { std.sys.IoError, std.json.Bad, std.Malformed, std.Overflow, grammar.GrammarError } {
+    fails { std.sys.IoError, std.json.Bad, std.Malformed, std.Overflow, grammar.Error } {
     let data = std.sys.Fs.read(path)?
     let document = std.json.Cursor.new(data)
     let annotations = document.get_field("suite")?.is_some()

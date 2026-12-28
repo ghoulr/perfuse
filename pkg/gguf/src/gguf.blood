@@ -77,30 +77,6 @@ pub fn ValueType.from_u32(id: u32) -> ValueType fails { Error } {
     }
 }
 
-pub fn ValueType.code(t: ValueType) -> u32 {
-    match t {
-        .UInt8 => 0u32
-        .Int8 => 1u32
-        .UInt16 => 2u32
-        .Int16 => 3u32
-        .UInt32 => 4u32
-        .Int32 => 5u32
-        .Float32 => 6u32
-        .Bool => 7u32
-        .String => 8u32
-        .Array => 9u32
-        .UInt64 => 10u32
-        .Int64 => 11u32
-        .Float64 => 12u32
-    }
-}
-
-@derive(Copy, Eq, Show)
-pub struct ArrayInfo {
-    pub elem_type: ValueType
-    pub len: u64
-}
-
 pub struct MetadataEntry {
     pub key: str
     pub value_type: ValueType
@@ -175,17 +151,11 @@ priv struct TensorSpan {
 }
 
 priv fn checked_add(a: u64, b: u64, ctx: str) -> u64 fails { Error } {
-    if b > std.u64.MAX - a {
-        fail Error.Overflow { msg: ctx.clone() }
-    }
-    a + b
+    a.checked_add(b) catch { std.Overflow { .. } => fail Error.Overflow { msg: ctx.clone() } }
 }
 
 priv fn checked_mul(a: u64, b: u64, ctx: str) -> u64 fails { Error } {
-    if b != 0u64 && a > std.u64.MAX / b {
-        fail Error.Overflow { msg: ctx.clone() }
-    }
-    a * b
+    a.checked_mul(b) catch { std.Overflow { .. } => fail Error.Overflow { msg: ctx.clone() } }
 }
 
 priv fn align_up(value: u64, alignment: u64) -> u64 fails { Error } {
@@ -367,8 +337,7 @@ priv fn validate_value(mut r: std.bytes.Reader, vt: ValueType) fails { Error } {
 priv fn map_quant_dims(dtype_id: u32, dims: [u64]) -> (QuantType, u64, u64) fails { Error } {
     try {
         let dtype = QuantType.from_ggml_id(dtype_id)?
-        let n_elems = tensor_num_elements(dims)?
-        let byte_size = tensor_byte_size(dtype, dims)?
+        let (n_elems, byte_size) = tensor_sizes(dtype, dims)?
         (dtype, n_elems, byte_size)
     } catch {
         err => fail Error.Quant { err }
@@ -578,49 +547,24 @@ pub fn File.close(move f: File) {
 pub fn File.version(f: File) -> u32 { f.version }
 pub fn File.alignment(f: File) -> u64 { f.alignment }
 pub fn File.data_offset(f: File) -> u64 { f.data_offset }
-pub fn File.file_len(f: File) -> u64 { f.map.len() }
 pub fn File.metadata_count(f: File) -> u64 { f.metadata.len() }
 pub fn File.tensor_count(f: File) -> u64 { f.tensors.len() }
-pub fn File.metadata_entries(f: File) -> [MetadataEntry] from { f } { f.metadata.view_of() }
 pub fn File.tensors(f: File) -> [TensorInfo] from { f } { f.tensors.view_of() }
 
 priv fn find_meta_idx(f: File, key: str) -> Option<u64> {
-    let lo = 0u64
-    let hi = f.meta_order.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
-        let idx = f.meta_order[mid]
-        match f.metadata[idx].key.cmp(key) {
-            .Less => lo = mid + 1u64
-            .Greater => hi = mid
-            .Equal => return .Some(idx)
-        }
-    }
-    .None
+    let order = f.meta_order.view_of()
+    let pos = order.binary_search_by { idx => f.metadata[idx].key.cmp(key) } ?? return .None
+    .Some(order[pos])
 }
 
 priv fn find_tensor_idx(f: File, name: str) -> Option<u64> {
-    let lo = 0u64
-    let hi = f.tensor_order.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
-        let idx = f.tensor_order[mid]
-        match f.tensors[idx].name.cmp(name) {
-            .Less => lo = mid + 1u64
-            .Greater => hi = mid
-            .Equal => return .Some(idx)
-        }
-    }
-    .None
+    let order = f.tensor_order.view_of()
+    let pos = order.binary_search_by { idx => f.tensors[idx].name.cmp(name) } ?? return .None
+    .Some(order[pos])
 }
 
 pub fn File.has_meta(f: File, key: str) -> bool {
     find_meta_idx(f, key).is_some()
-}
-
-pub fn File.find_meta(f: File, key: str) -> Option<view MetadataEntry> from { f } {
-    let .Some(idx) = find_meta_idx(f, key) else { return .None }
-    .Some(f.metadata[idx])
 }
 
 priv fn require_meta(f: File, key: str, expected: ValueType) -> view MetadataEntry from { f } fails { Error } {
@@ -709,14 +653,6 @@ pub fn File.meta_str(f: File, key: str) -> str fails { Error } {
     } catch {
         std.Malformed { .. } => fail Error.InvalidUtf8 { msg: "metadata string $key" }
     }
-}
-
-pub fn File.meta_array_info(f: File, key: str) -> ArrayInfo fails { Error } {
-    let e = require_meta(f, key, .Array)?
-    let raw = f.map.view_of()
-    let elem_type = ValueType.from_u32(std.bytes.load_u32_le(raw, e.data_start))?
-    let len = std.bytes.load_u64_le(raw, e.data_start + 4u64)
-    ArrayInfo { elem_type, len }
 }
 
 priv fn require_typed_array(f: File, key: str, expected_elem: ValueType) -> (u64, u64, u64) fails { Error } {
@@ -855,27 +791,11 @@ pub fn File.read_vocab(f: File) -> TokenizerVocab fails { Error } {
     }
 }
 
-pub fn File.has_tensor(f: File, name: str) -> bool {
-    find_tensor_idx(f, name).is_some()
-}
-
-pub fn File.find_tensor(f: File, name: str) -> Option<view TensorInfo> from { f } {
-    let .Some(idx) = find_tensor_idx(f, name) else { return .None }
-    .Some(f.tensors[idx])
-}
-
 pub fn File.tensor(f: File, name: str) -> view TensorInfo from { f } fails { Error } {
     let .Some(idx) = find_tensor_idx(f, name) else {
         fail Error.MissingTensor { name: name.clone() }
     }
     f.tensors[idx]
-}
-
-pub fn File.tensor_at(f: File, index: u64) -> view TensorInfo from { f } fails { Error } {
-    if index >= f.tensors.len() {
-        fail Error.OutOfBounds { msg: "tensor index $index out of range ${f.tensors.len()}" }
-    }
-    f.tensors[index]
 }
 
 priv fn tensor_byte_range(f: File, info: TensorInfo) -> (u64, u64) fails { Error } {

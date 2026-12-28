@@ -77,7 +77,7 @@ priv fn append_metadata(
 /// contributes no annotations, including those from successful descendants.
 pub fn SchemaRegistry.annotate(
     registry: SchemaRegistry, instance: [u8],
-) -> Vec<SchemaAnnotation> fails { GrammarError } {
+) -> Vec<SchemaAnnotation> fails { Error } {
     let result = evaluate_document(registry, instance, SchemaValidationOptions {}, true)?
     if !result.valid { return [] }
     for i in 0u64..result.annotations.len() {

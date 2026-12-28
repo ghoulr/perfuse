@@ -55,14 +55,11 @@ pub fn QuantType.is_quantized(t: QuantType) -> bool {
 }
 
 priv fn quant_checked_mul(a: u64, b: u64, ctx: str) -> u64 fails { QuantError } {
-    if b != 0u64 && a > std.u64.MAX / b {
-        fail QuantError.Overflow { msg: ctx.clone() }
-    }
-    a * b
+    a.checked_mul(b) catch { std.Overflow { .. } => fail QuantError.Overflow { msg: ctx.clone() } }
 }
 
 /// Validates tensor dimensions and returns total element count without overflow.
-pub fn tensor_num_elements(dims: [u64]) -> u64 fails { QuantError } {
+pub fn tensor_num_elements(dims: [u64]) -> u64 fails { QuantError } ensures { n => n > 0 } {
     if dims.len() == 0u64 || dims.len() > MAX_TENSOR_DIMS {
         fail QuantError.InvalidShape { msg: "tensor rank must be between 1 and 4, got ${dims.len()}" }
     }
@@ -78,6 +75,11 @@ pub fn tensor_num_elements(dims: [u64]) -> u64 fails { QuantError } {
 
 /// Computes exact storage byte length for `(dtype, dims)` with strict block-alignment and overflow checks.
 pub fn tensor_byte_size(dtype: QuantType, dims: [u64]) -> u64 fails { QuantError } {
+    let (_, bytes) = tensor_sizes(dtype, dims)?
+    bytes
+}
+
+priv fn tensor_sizes(dtype: QuantType, dims: [u64]) -> (u64, u64) fails { QuantError } {
     let total = tensor_num_elements(dims)?
     let layout = dtype.layout()
     let ne0 = dims[0]
@@ -87,11 +89,11 @@ pub fn tensor_byte_size(dtype: QuantType, dims: [u64]) -> u64 fails { QuantError
         }
     }
     let blocks = total / layout.block_elems
-    quant_checked_mul(blocks, layout.block_bytes, "tensor byte size overflow")?
+    (total, quant_checked_mul(blocks, layout.block_bytes, "tensor byte size overflow")?)
 }
 
 /// Decodes one 6-bit scale and one 6-bit min from the 12-byte packed K-quant scale block.
-priv fn q5_k_scale_min(sub: u64, scales: [u8]) -> (u8, u8) {
+priv fn q5_k_scale_min(sub: u64, scales: [u8]) -> (u8, u8) requires sub < 8 && scales.len() == 12 {
     if sub < 4u64 {
         let sc = scales[sub] & 63u8
         let mn = scales[sub + 4u64] & 63u8
@@ -147,17 +149,26 @@ pub fn dequantize_q5_k_block(block: [u8], mut out: [f32]) fails { QuantError } {
     }
 }
 
-/// Decodes raw tensor bytes into caller-supplied f32 buffer for F32, F16, or Q5_K.
-pub fn dequantize_into(dtype: QuantType, src: [u8], dims: [u64], mut out: [f32]) fails { QuantError } {
-    let expected_bytes = tensor_byte_size(dtype, dims)?
+priv fn validated_elements(dtype: QuantType, src: [u8], dims: [u64]) -> u64 fails { QuantError } {
+    let (n_elems, expected_bytes) = tensor_sizes(dtype, dims)?
     if src.len() != expected_bytes {
         fail QuantError.InvalidBufferLength { expected: expected_bytes, actual: src.len() }
     }
-    let n_elems = tensor_num_elements(dims)?
+    n_elems
+}
+
+/// Decodes raw tensor bytes into caller-supplied f32 buffer for F32, F16, or Q5_K.
+pub fn dequantize_into(dtype: QuantType, src: [u8], dims: [u64], mut out: [f32]) fails { QuantError } {
+    let n_elems = validated_elements(dtype, src, dims)?
     if out.len() != n_elems {
         fail QuantError.InvalidBufferLength { expected: n_elems, actual: out.len() }
     }
 
+    decode_elements(dtype, src, mut out)?
+}
+
+priv fn decode_elements(dtype: QuantType, src: [u8], mut out: [f32]) fails { QuantError } {
+    let n_elems = out.len()
     match dtype {
         .F32 => {
             for i in 0u64..n_elems {
@@ -185,15 +196,8 @@ pub fn dequantize_into(dtype: QuantType, src: [u8], dims: [u64], mut out: [f32])
 
 /// Convenience wrapper returning an owned f32 vector for a decoded tensor.
 pub fn dequantize_to_f32(dtype: QuantType, src: [u8], dims: [u64]) -> Vec<f32> fails { QuantError } {
-    let expected_bytes = tensor_byte_size(dtype, dims)?
-    if src.len() != expected_bytes {
-        fail QuantError.InvalidBufferLength { expected: expected_bytes, actual: src.len() }
-    }
-    let n_elems = tensor_num_elements(dims)?
-    let out: Vec<f32> = Vec.with_capacity(n_elems)
-    for _ in 0u64..n_elems {
-        out.push(0.0f32)
-    }
-    dequantize_into(dtype, src, dims, mut out.view_of_mut())?
+    let n_elems = validated_elements(dtype, src, dims)?
+    let out = Vec.filled(n_elems, 0.0f32)
+    decode_elements(dtype, src, mut out.view_of_mut())?
     out
 }

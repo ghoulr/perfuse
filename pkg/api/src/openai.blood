@@ -42,9 +42,9 @@ pub fn GenerationDefaults.standard() -> GenerationDefaults { GenerationDefaults 
 
 pub fn GenerationDefaults.set_flag(mut defaults: GenerationDefaults, flag: str, value: str) fails { core.EngineError } {
     if flag == "--max-tokens" {
-        defaults.max_tokens = .Some(core.parse_u32_flag(value, flag)?)
+        defaults.max_tokens = .Some(cli.parse_u32_flag(value, flag)?)
     } else {
-        defaults.sampling.set_flag(flag, value)?
+        cli.set_sampling_flag(mut defaults.sampling, flag, value)?
     }
 }
 
@@ -94,7 +94,6 @@ priv fn opt_non_null_span(src: [u8], opt: Option<JsonSpan>) -> Option<std.json.C
     }
 }
 
-@derive(Copy)
 priv struct RequestFields {
     model: Option<JsonSpan> = .None
     prompt: Option<JsonSpan> = .None
@@ -175,7 +174,13 @@ priv fn scan_request_fields(body: [u8], invalid_msg: str) -> RequestFields fails
     fields
 }
 
-priv fn parse_stop_value(stop_cur: Option<std.json.Cursor>) -> Vec<str> fails { std.json.Bad, Error } {
+priv fn parse_model_field(body: [u8], span: Option<JsonSpan>) -> str fails { std.json.Bad, Error } {
+    let model = require_span_cursor(body, span, "model")?.as_str()?
+    if model.is_empty() { fail Error.BadRequest { msg: "'model' must not be empty" } }
+    model
+}
+
+priv fn parse_stop_value(stop_cur: Option<std.json.Cursor>) -> Vec<str> fails { std.json.Bad, Error } ensures { r => r.len() <= 4 } {
     let stops: Vec<str> = []
     if stop_cur is .Some(sc) {
         let kind = sc.kind()?
@@ -193,11 +198,11 @@ priv fn parse_stop_value(stop_cur: Option<std.json.Cursor>) -> Vec<str> fails { 
                 let .Some(item) = opt else { break }
                 let s = item.as_str()?
                 if !s.is_empty() {
+                    if stops.len() == 4 {
+                        fail Error.BadRequest { msg: "'stop' accepts at most 4 sequences" }
+                    }
                     stops.push(s)
                 }
-            }
-            if stops.len() > 4u64 {
-                fail Error.BadRequest { msg: "'stop' accepts at most 4 sequences" }
             }
         } else {
             fail Error.BadRequest { msg: "'stop' must be a string or array of strings" }
@@ -288,10 +293,7 @@ priv fn parse_chat_request_for(
 ) -> ChatRequest fails { Error } {
     try {
         let fields = scan_request_fields(body, "invalid JSON in chat completion request")?
-        let model = require_span_cursor(body, fields.model, "model")?.as_str()?
-        if model.is_empty() {
-            fail Error.BadRequest { msg: "'model' must not be empty" }
-        }
+        let model = parse_model_field(body, fields.model)?
         let msgs_cur = require_span_cursor(body, fields.messages, "messages")?
         let parsed_msgs = parse_chat_messages_for(msgs_cur, target)?
         let structured = parse_structured_options_fields(
@@ -345,10 +347,7 @@ pub fn parse_chat_request(body: [u8], defaults: GenerationDefaults = GenerationD
 pub fn parse_completion_request(body: [u8], defaults: GenerationDefaults = GenerationDefaults {}) -> CompletionRequest fails { Error } {
     try {
         let fields = scan_request_fields(body, "invalid JSON in completion request")?
-        let model = require_span_cursor(body, fields.model, "model")?.as_str()?
-        if model.is_empty() {
-            fail Error.BadRequest { msg: "'model' must not be empty" }
-        }
+        let model = parse_model_field(body, fields.model)?
         let prompt = require_span_cursor(body, fields.prompt, "prompt")?.as_str()?
         if prompt.is_empty() {
             fail Error.BadRequest { msg: "'prompt' must be a non-empty string" }
@@ -414,6 +413,16 @@ priv fn append_model(mut w: std.json.Writer, id: str, created: u64) {
     w.end_object()
 }
 
+priv fn begin_choices(mut w: std.json.Writer, req_id: str, created: u64, model_id: str, object: str) {
+    w.begin_object()
+    w.field_str("id", req_id)
+    w.field_str("object", object)
+    w.field_u64("created", created)
+    w.field_str("model", model_id)
+    w.key("choices")
+    w.begin_array()
+}
+
 priv fn write_usage_object(
     mut w: std.json.Writer,
     prompt_tokens: u64,
@@ -463,13 +472,7 @@ priv fn write_chat_chunk_open(
     model_id: str,
     include_role: bool,
 ) {
-    w.begin_object()
-    w.field_str("id", req_id)
-    w.field_str("object", "chat.completion.chunk")
-    w.field_u64("created", created)
-    w.field_str("model", model_id)
-    w.key("choices")
-    w.begin_array()
+    begin_choices(mut w, req_id, created, model_id, "chat.completion.chunk")
     w.begin_object()
     w.field_u64("index", 0u64)
     w.key("delta")
@@ -559,13 +562,7 @@ pub fn encode_completion_response_json(
     cached_tokens: u64 = 0u64,
 ) -> str {
     let w = std.json.Writer.with_capacity(256u64 + text.len())
-    w.begin_object()
-    w.field_str("id", req_id)
-    w.field_str("object", "text_completion")
-    w.field_u64("created", created)
-    w.field_str("model", model_id)
-    w.key("choices")
-    w.begin_array()
+    begin_choices(mut w, req_id, created, model_id, "text_completion")
     w.begin_object()
     w.field_str("text", text)
     w.field_u64("index", 0u64)
@@ -587,13 +584,7 @@ priv fn write_completion_chunk_json(
     finish_reason: Option<core.FinishReason>,
     include_usage: bool,
 ) {
-    w.begin_object()
-    w.field_str("id", req_id)
-    w.field_str("object", "text_completion")
-    w.field_u64("created", created)
-    w.field_str("model", model_id)
-    w.key("choices")
-    w.begin_array()
+    begin_choices(mut w, req_id, created, model_id, "text_completion")
     w.begin_object()
     w.field_str("text", delta_text)
     w.field_u64("index", 0u64)
@@ -632,28 +623,8 @@ priv fn write_usage_chunk_json(
     completion_tokens: u64,
     cached_tokens: u64,
 ) {
-    w.begin_object()
-    w.field_str("id", req_id)
-    w.field_str("object", if is_chat { "chat.completion.chunk" } else { "text_completion" })
-    w.field_u64("created", created)
-    w.field_str("model", model_id)
-    w.key("choices")
-    w.begin_array()
+    begin_choices(mut w, req_id, created, model_id, if is_chat { "chat.completion.chunk" } else { "text_completion" })
     w.end_array()
     write_usage_object(mut w, prompt_tokens, completion_tokens, cached_tokens)
     w.end_object()
-}
-
-pub fn encode_usage_chunk_json(
-    req_id: str,
-    created: u64,
-    model_id: str,
-    is_chat: bool,
-    prompt_tokens: u64,
-    completion_tokens: u64,
-    cached_tokens: u64 = 0u64,
-) -> str {
-    let w = std.json.Writer.with_capacity(256u64)
-    write_usage_chunk_json(mut w, req_id, created, model_id, is_chat, prompt_tokens, completion_tokens, cached_tokens)
-    w.finish()
 }

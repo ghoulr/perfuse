@@ -69,30 +69,37 @@ priv fn LivePeer.open(move incoming: LiveUpgrade) -> LivePeer needs { std.sys.Cl
     LivePeer { fd: move fd, rx, fragments: std.bytes.Bytes.new(), session: move session, last_io: std.sys.Clock.now() }
 }
 
+priv fn LivePeer.cancel(peer: LivePeer) {
+    std.sync.Shared.with<std.sync.Channel<LiveResult>, ()>(peer.session.replies, { ch => ch.close() })
+}
+
 priv fn LivePeer.close(move peer: LivePeer) needs { std.sys.Net } {
+    if !peer.closing { peer.cancel() }
     let LivePeer { fd, session, .. } = move peer
     let LiveSession { replies, current, .. } = move session
     std.sync.Shared.release_atomic(move current)
-    std.sync.Shared.with<std.sync.Channel<LiveResult>, ()>(replies, { ch => ch.close() })
     live_release(move replies)
     std.sys.Net.close_quiet(move fd)
+}
+
+priv fn LivePeer.begin_close(mut p: LivePeer, payload: [u8]) {
+    // Cancel inference immediately, even if the peer stalls the close handshake.
+    p.cancel()
+    p.closing = true
+    http.ws_encode_frame_into(mut p.session.tx, true, http.WS_OPCODE_CLOSE, payload, .None)
 }
 
 priv fn LivePeer.stop(mut p: LivePeer, code: u16) {
     let status = std.bytes.Bytes.new()
     status.push_u16_be(code)
-    http.ws_encode_frame_into(mut p.session.tx, true, http.WS_OPCODE_CLOSE, status.view_of(), .None)
-    p.closing = true
+    p.begin_close(status.view_of())
 }
 
 priv fn LivePeer.frame(mut p: LivePeer, frame: http.WsFrame, jobs: std.sync.Channel<LiveJob>) {
     if !frame.masked { p.stop(1002u16); return }
     let data = frame.payload.view_of()
     match frame.opcode {
-        http.WS_OPCODE_CLOSE => {
-            http.ws_encode_frame_into(mut p.session.tx, true, http.WS_OPCODE_CLOSE, data, .None)
-            p.closing = true
-        }
+        http.WS_OPCODE_CLOSE => p.begin_close(data)
         http.WS_OPCODE_PING => http.ws_encode_frame_into(mut p.session.tx, true, http.WS_OPCODE_PONG, data, .None)
         http.WS_OPCODE_PONG => ()
         http.WS_OPCODE_TEXT | http.WS_OPCODE_CONTINUATION => {

@@ -46,7 +46,7 @@ priv struct ServerArgs {
     explicit_concurrent: Option<u32>
     offload_mib: u32
     image_limit: core.ImageLimit
-    engine_cfg: engine.EngineConfig
+    engine_cfg: engine.Config
     mtp_config: core.MtpConfig
     defaults: api.GenerationDefaults
     use_fp8: bool
@@ -55,20 +55,10 @@ priv struct ServerArgs {
     enable_vision: bool
 }
 
-priv fn parse_u64_flag(val: str, flag: str) -> u64 fails { core.EngineError } {
-    try {
-        std.num.parse_u64(val)?
-    } catch {
-        std.Malformed { .. } => fail core.EngineError.InvalidConfig { msg: "invalid $flag: $val" }
-        std.Overflow { .. } => fail core.EngineError.InvalidConfig { msg: "overflow $flag: $val" }
-    }
-}
-
 priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let model_dir = ""
     let draft_model = ""
-    let mtp_enabled = false
-    let mtp_draft_tokens = 0u32
+    let mtp = cli.MtpMode.Off
     let mtp_config = core.MtpConfig {}
     let image_dir = ""
     let model_id = ""
@@ -90,13 +80,13 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let i = 0u64
     while i < args.len() {
         let arg = args[i]
-        if core.take_flag_value(args, mut i, "--model")? is .Some(v) {
+        if cli.take_flag_value(args, mut i, "--model")? is .Some(v) {
             model_dir = v.clone()
-        } else if core.take_flag_value(args, mut i, "--image-dir")? is .Some(v) {
+        } else if cli.take_flag_value(args, mut i, "--image-dir")? is .Some(v) {
             image_dir = v.clone()
-        } else if core.take_flag_value(args, mut i, "--model-id")? is .Some(v) {
+        } else if cli.take_flag_value(args, mut i, "--model-id")? is .Some(v) {
             model_id = v.clone()
-        } else if core.take_flag_value(args, mut i, "--host")? is .Some(h) {
+        } else if cli.take_flag_value(args, mut i, "--host")? is .Some(h) {
             if h == "0.0.0.0" {
                 host_any = true
             } else if h == "127.0.0.1" || h == "localhost" {
@@ -104,39 +94,39 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
             } else {
                 fail core.EngineError.InvalidConfig { msg: "unsupported --host (use 127.0.0.1 or 0.0.0.0): $h" }
             }
-        } else if core.take_flag_value(args, mut i, "--port")? is .Some(raw) {
-            let p = parse_u64_flag(raw, "--port")?
+        } else if cli.take_flag_value(args, mut i, "--port")? is .Some(raw) {
+            let p = cli.parse_u64_flag(raw, "--port")?
             if p > 65535u64 {
                 fail core.EngineError.InvalidConfig { msg: "--port out of range: $p" }
             }
             port = p.to_u16()
-        } else if core.take_flag_value(args, mut i, "--asr-model")? is .Some(v) {
+        } else if cli.take_flag_value(args, mut i, "--asr-model")? is .Some(v) {
             asr_model = v.clone()
             if asr_model.is_empty() {
                 fail core.EngineError.InvalidConfig { msg: "empty --asr-model" }
             }
-        } else if core.take_flag_value(args, mut i, "--max-seq-len")? is .Some(raw) {
-            let v = core.parse_optional_token_count(raw, "--max-seq-len", false)?
+        } else if cli.take_flag_value(args, mut i, "--max-seq-len")? is .Some(raw) {
+            let v = cli.parse_optional_token_count(raw, "--max-seq-len", false)?
             if v > 0xFFFFFFFFu64 {
                 fail core.EngineError.InvalidConfig { msg: "invalid --max-seq-len: $raw" }
             }
             let _ = core.context_blocks(v.to_u32())?
             kv_pool_req.max_seq_len = v.to_u32()
-        } else if core.take_flag_value(args, mut i, "--max-queue")? is .Some(raw) {
-            max_queue = parse_u64_flag(raw, "--max-queue")?
+        } else if cli.take_flag_value(args, mut i, "--max-queue")? is .Some(raw) {
+            max_queue = cli.parse_u64_flag(raw, "--max-queue")?
             if max_queue == 0u64 {
                 fail core.EngineError.InvalidConfig { msg: "--max-queue must be positive" }
             }
-        } else if core.take_flag_value(args, mut i, "--kv-cache-tokens")? is .Some(raw) {
-            kv_pool_req.kv_cache_tokens = core.parse_optional_token_count(raw, "--kv-cache-tokens", false)?
-        } else if core.take_flag_value(args, mut i, "--gpu-kv-tokens")? is .Some(raw) {
-            kv_pool_req.gpu_kv_tokens = core.parse_optional_token_count(raw, "--gpu-kv-tokens", true)?
-        } else if core.take_flag_value(args, mut i, "--active-kv-tokens")? is .Some(raw) {
-            kv_pool_req.active_kv_tokens = core.parse_optional_token_count(raw, "--active-kv-tokens", true)?
-        } else if core.take_flag_value(args, mut i, "--concurrent")? is .Some(raw) {
-            explicit_concurrent = core.parse_concurrent_value(raw)?
-        } else if core.take_flag_value(args, mut i, "--max-batched-tokens")? is .Some(raw) {
-            let v = core.parse_token_count(raw, "--max-batched-tokens")?
+        } else if cli.take_flag_value(args, mut i, "--kv-cache-tokens")? is .Some(raw) {
+            kv_pool_req.kv_cache_tokens = cli.parse_optional_token_count(raw, "--kv-cache-tokens", false)?
+        } else if cli.take_flag_value(args, mut i, "--gpu-kv-tokens")? is .Some(raw) {
+            kv_pool_req.gpu_kv_tokens = cli.parse_optional_token_count(raw, "--gpu-kv-tokens", true)?
+        } else if cli.take_flag_value(args, mut i, "--active-kv-tokens")? is .Some(raw) {
+            kv_pool_req.active_kv_tokens = cli.parse_optional_token_count(raw, "--active-kv-tokens", true)?
+        } else if cli.take_flag_value(args, mut i, "--concurrent")? is .Some(raw) {
+            explicit_concurrent = cli.parse_concurrent_value(raw)?
+        } else if cli.take_flag_value(args, mut i, "--max-batched-tokens")? is .Some(raw) {
+            let v = cli.parse_token_count(raw, "--max-batched-tokens")?
             if v == 0u64 || v > 0xFFFFFFFFu64 {
                 fail core.EngineError.InvalidConfig { msg: "invalid --max-batched-tokens: $raw" }
             }
@@ -144,23 +134,12 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         } else if arg == "--no-prefix-caching" {
             kv_pool_req.prefix_caching = false
             i += 1u64
-        } else if arg == "--mtp" || arg.starts_with("--mtp=") {
-            if arg.starts_with("--mtp=") {
-                let (en, n) = core.parse_mtp_value(arg[6u64..arg.len()])?
-                mtp_enabled = en
-                mtp_draft_tokens = n
-                i += 1u64
-            } else if i + 1u64 < args.len() && !args[i + 1u64].starts_with("-") {
-                let (en, n) = core.parse_mtp_value(args[i + 1u64])?
-                mtp_enabled = en
-                mtp_draft_tokens = n
-                i += 2u64
-            } else {
-                mtp_enabled = true
-                mtp_draft_tokens = 0u32
-                i += 1u64
-            }
-        } else if core.take_flag_value(args, mut i, "--draft-model")? is .Some(v) {
+        } else if arg == "--mtp" && (i + 1u64 == args.len() || args[i + 1u64].starts_with("-")) {
+            mtp = .Auto
+            i += 1u64
+        } else if cli.take_flag_value(args, mut i, "--mtp")? is .Some(raw) {
+            mtp = cli.parse_mtp_value(raw)?
+        } else if cli.take_flag_value(args, mut i, "--draft-model")? is .Some(v) {
             draft_model = v.clone()
             if draft_model.is_empty() {
                 fail core.EngineError.InvalidConfig { msg: "empty --draft-model (use ngram, DFlash2 directory, or EAGLE3 directory)" }
@@ -168,23 +147,19 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
             if draft_model == "mtp" {
                 fail core.EngineError.InvalidConfig { msg: "use --mtp [N|auto] instead of --draft-model mtp" }
             }
-        } else if core.take_flag_value(args, mut i, "--image-max-pixels")? is .Some(raw) {
-            image_limit = core.ImageLimit.from_pixels(parse_u64_flag(raw, "--image-max-pixels")?)?
-        } else if core.take_flag_value(args, mut i, "--offload-mib")? is .Some(raw) {
-            let v = parse_u64_flag(raw, "--offload-mib")?
-            if v > 0xFFFFFFFFu64 {
-                fail core.EngineError.InvalidConfig { msg: "invalid --offload-mib: $v" }
-            }
-            offload_mib = v.to_u32()
+        } else if cli.take_flag_value(args, mut i, "--image-max-pixels")? is .Some(raw) {
+            image_limit = core.ImageLimit.from_pixels(cli.parse_u64_flag(raw, "--image-max-pixels")?)?
+        } else if cli.take_flag_value(args, mut i, "--offload-mib")? is .Some(raw) {
+            offload_mib = cli.parse_u32_flag(raw, "--offload-mib")?
         } else if arg == "--int8-prefill" {
             prefill = .Int8
             i += 1u64
         } else if arg == "--fp8" {
             use_fp8 = true
             i += 1u64
-        } else if core.take_flag_value(args, mut i, "--kv-cache-dtype")? is .Some(v) {
+        } else if cli.take_flag_value(args, mut i, "--kv-cache-dtype")? is .Some(v) {
             kv_cache_dtype = core.KvCacheDType.parse(v)?
-        } else if arg == "--max-tokens" || core.SamplingParams.is_flag(arg) {
+        } else if arg == "--max-tokens" || cli.is_sampling_flag(arg) {
             if i + 1u64 >= args.len() {
                 fail core.EngineError.InvalidConfig { msg: "missing value for $arg" }
             }
@@ -204,25 +179,28 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     if !asr_model.is_empty() && model_id == asr.DEFAULT_MODEL_ID {
         fail core.EngineError.InvalidConfig { msg: "--model-id conflicts with the ASR model id" }
     }
-    if mtp_enabled && !draft_model.is_empty() {
-        fail core.EngineError.InvalidConfig { msg: "--mtp conflicts with --draft-model" }
-    }
-    if mtp_enabled {
+    if mtp != .Off {
+        if !draft_model.is_empty() {
+            fail core.EngineError.InvalidConfig { msg: "--mtp conflicts with --draft-model" }
+        }
         draft_model = "mtp"
     }
-    if mtp_enabled && mtp_draft_tokens > 0u32 && mtp_draft_tokens >= max_batched_tokens {
-        fail core.EngineError.InvalidConfig { msg: "--mtp $mtp_draft_tokens requires --max-batched-tokens greater than $mtp_draft_tokens" }
-    }
-    mtp_config.wide_suffix = mtp_enabled && mtp_draft_tokens == 0u32 && max_batched_tokens > core.SUFFIX_DRAFTS
+    let draft_steps = if mtp is .Fixed(n) {
+        if n >= max_batched_tokens {
+            fail core.EngineError.InvalidConfig { msg: "--mtp $n requires --max-batched-tokens greater than $n" }
+        }
+        n
+    } else { engine.MAX_MTP_DRAFTS }
+    mtp_config.wide_suffix = mtp == .Auto && max_batched_tokens > core.SUFFIX_DRAFTS
     let max_concurrent = explicit_concurrent ?? engine.DEFAULT_CONCURRENT
-    let engine_cfg = engine.EngineConfig {
+    let engine_cfg = engine.Config {
         max_concurrent,
         host_cache_tokens: 0u64,
         prefix_caching: kv_pool_req.prefix_caching,
         max_num_batched_tokens: max_batched_tokens,
-        mtp_draft_steps: if mtp_draft_tokens == 0u32 { engine.MAX_MTP_DRAFTS } else { mtp_draft_tokens },
-        dynamic_draft: mtp_draft_tokens == 0u32,
-        record_draft_stats: mtp_enabled,
+        mtp_draft_steps: draft_steps,
+        dynamic_draft: !(mtp is .Fixed(_)),
+        record_draft_stats: mtp != .Off,
     }
     ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_model, max_queue, kv_pool_req, explicit_concurrent, engine_cfg, mtp_config, defaults, use_fp8, prefill, draft_model, kv_cache_dtype, offload_mib, image_limit, enable_vision }
 }
@@ -243,18 +221,12 @@ priv fn run_server(
     asr.Backend,
 } fails { core.EngineError } {
     let loaded = try {
-        let probe = core.inspect_model_meta(cfg.model_dir, cfg.use_fp8, cfg.enable_vision)?
+        let probe = core.inspect_model_meta(cfg.model_dir, core.ModelOptions { use_fp8: cfg.use_fp8, enable_vision: cfg.enable_vision })?
         probe.kv_cache_dtype = cfg.kv_cache_dtype
         let plan = probe.resolve_kv_pool_plan(cfg.kv_pool_req)?
         let engine_cfg = cfg.engine_cfg
         engine_cfg.host_cache_tokens = plan.host_l2_tokens
 
-        let tok_path = std.path.join(cfg.model_dir, "tokenizer.json")
-        let t0 = std.perf.now_ns()
-        let tok = tokenizer.Tokenizer.from_file(tok_path)?
-        let tok_ms = (std.perf.now_ns() - t0) / 1000000u64
-
-        let t1 = std.perf.now_ns()
         let active_kv_tokens = plan.active_kv_blocks.to_u64() * core.KV_BLOCK_SIZE.to_u64()
         let seq_cap = plan.max_seq_len.to_u64() * engine_cfg.max_concurrent.to_u64()
         let pool_limit = std.num.min(active_kv_tokens, seq_cap)
@@ -263,17 +235,36 @@ priv fn run_server(
         if !cfg.draft_model.is_empty() && cfg.draft_model != "mtp" && cfg.draft_model != "ngram" {
             mtp_config.wide_suffix = engine_cfg.max_num_batched_tokens > core.SUFFIX_DRAFTS
         }
-        let model = core.LoadedModel.from_meta(
-            move probe, cfg.model_dir, plan.max_seq_len, plan.active_kv_blocks, core.KV_BLOCK_SIZE,
-            cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, cfg.enable_vision, mtp_config, batch_limit, cfg.prefill,
-            plan.gpu_kv_blocks_arg,
-        )?
-        errdefer core.LoadedModel.close(move model)
+        // Keep the GPU runner on its owning thread while the pool parses the tokenizer.
+        let tok_path = std.path.join(cfg.model_dir, "tokenizer.json")
+        let (model, tok, model_ms, tok_ms) = scope {
+            let pending = fork {
+                let start = std.perf.now_ns()
+                let result = try tokenizer.Tokenizer.from_file(tok_path)
+                (result, (std.perf.now_ns() - start) / 1000000u64)
+            }
+            let start = std.perf.now_ns()
+            let model = {
+                errdefer std.tasks.Task.cancel(move pending)
+                core.LoadedModel.from_meta(
+                    move probe, cfg.model_dir, plan.max_seq_len, plan.active_kv_blocks, core.KV_BLOCK_SIZE,
+                    cfg.draft_model, cfg.kv_cache_dtype, cfg.offload_mib, cfg.enable_vision, mtp_config, batch_limit, cfg.prefill,
+                    plan.gpu_kv_blocks_arg,
+                )?
+            }
+            errdefer core.LoadedModel.close(move model)
+            let model_ms = (std.perf.now_ns() - start) / 1000000u64
+            let (result, tok_ms) = std.tasks.Task.join_ok(move pending)
+            let tok = match move result {
+                .Ok(value) => move value
+                .Err(e) => fail e
+            }
+            (move model, move tok, model_ms, tok_ms)
+        }
         if model.is_dflash2() {
             engine_cfg.record_draft_stats = true
             engine_cfg.mtp_draft_steps = model.dflash2_block_drafts
         }
-        let model_ms = (std.perf.now_ns() - t1) / 1000000u64
 
         let concurrent_label = if cfg.explicit_concurrent is .Some(n) { "$n" } else { "auto(cap=${engine_cfg.max_concurrent})" }
         let spec_label = if model.is_dflash2() {

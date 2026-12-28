@@ -2,7 +2,7 @@ namespace schema_suite
 
 priv fn matches_annotation(
     actual: Vec<grammar.SchemaAnnotation>, assertion: std.json.Cursor,
-) -> bool fails { std.json.Bad, grammar.GrammarError } {
+) -> bool fails { std.json.Bad, grammar.Error } {
     let location = assertion.field("location")?.as_str()?
     let keyword = assertion.field("keyword")?.as_str()?
     let expected = assertion.field("expected")?
@@ -22,7 +22,7 @@ priv fn matches_annotation(
 
 priv fn run_annotations(
     mut counts: Counts, path: str, group: std.json.Cursor,
-) needs { std.sys.Stdio } fails { std.json.Bad, grammar.GrammarError } {
+) needs { std.sys.Stdio } fails { std.json.Bad, grammar.Error } {
     let description = group.field("description")?.as_str()?
     let external = group.get_field("externalSchemas")? ?? std.json.Cursor.new("{}")
     let registry = grammar.SchemaRegistry.parse(group.field("schema")?.raw()?, external.raw()?)?

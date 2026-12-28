@@ -73,7 +73,7 @@ priv fn SchemaRegistry.at_resource(r: SchemaRegistry, id: u64, previous: [u64], 
 
 priv const VOCAB_ROOT: str = "https://json-schema.org/draft/2020-12/vocab/"
 
-priv fn schema_dialect(schema: std.json.Cursor, remotes: std.json.Cursor, inherited: SchemaDialect) -> SchemaDialect fails { std.json.Bad, GrammarError } {
+priv fn schema_dialect(schema: std.json.Cursor, remotes: std.json.Cursor, inherited: SchemaDialect) -> SchemaDialect fails { std.json.Bad, Error } {
     if schema.kind()? != .Object { return inherited }
     let .Some(dialect) = schema.get_field("$$schema")? else { return inherited }
     let uri = dialect.as_str()?
@@ -105,7 +105,7 @@ priv fn schema_dialect(schema: std.json.Cursor, remotes: std.json.Cursor, inheri
     d
 }
 
-pub fn SchemaRegistry.new(root: std.json.Cursor, remotes: std.json.Cursor) -> SchemaRegistry fails { std.json.Bad, GrammarError }
+pub fn SchemaRegistry.new(root: std.json.Cursor, remotes: std.json.Cursor) -> SchemaRegistry fails { std.json.Bad, Error }
     ensures { result => !result.resources.is_empty() }
 {
     let r = SchemaRegistry { resources: [], by_uri: Map.new() }
@@ -123,7 +123,7 @@ pub fn SchemaRegistry.new(root: std.json.Cursor, remotes: std.json.Cursor) -> Sc
 
 // Resolve forward links after indexing. A remote supplied only as a dialect
 // describes a vocabulary; its own external dependencies need not be loaded.
-priv fn SchemaRegistry.check_links(mut r: SchemaRegistry, remotes: std.json.Cursor) fails { std.json.Bad, GrammarError } {
+priv fn SchemaRegistry.check_links(mut r: SchemaRegistry, remotes: std.json.Cursor) fails { std.json.Bad, Error } {
     if r.resources[0].links.is_empty() { return }
     let seen: Set<u64> = Set.new()
     let pending: Vec<u64> = [0]
@@ -145,21 +145,21 @@ priv fn SchemaRegistry.check_links(mut r: SchemaRegistry, remotes: std.json.Curs
     }
 }
 
-priv fn SchemaRegistry.register(mut r: SchemaRegistry, uri: str, id: u64) fails { GrammarError } {
+priv fn SchemaRegistry.register(mut r: SchemaRegistry, uri: str, id: u64) fails { Error } {
     if r.by_uri.contains(uri) {
         fail .InvalidSchema { msg: "duplicate schema resource '$uri'" }
     }
     r.by_uri.insert(uri.clone(), id)
 }
 
-priv fn uri_reference(value: std.json.Cursor) -> str fails { std.json.Bad, GrammarError } {
+priv fn uri_reference(value: std.json.Cursor) -> str fails { std.json.Bad, Error } {
     let name = value.as_str()?
     if !schema_format("uri-reference", name)? { fail .InvalidSchema { msg: "invalid URI reference '$name'" } }
     name
 }
 
 priv fn SchemaRegistry.add_resource(mut r: SchemaRegistry, schema: std.json.Cursor, base: str,
-    remotes: std.json.Cursor, inherited: SchemaDialect, location: str, document: bool) fails { std.json.Bad, GrammarError } {
+    remotes: std.json.Cursor, inherited: SchemaDialect, location: str, document: bool) fails { std.json.Bad, Error } {
     let uri = base.clone()
     if schema.kind()? == .Object {
         if schema.get_field("$$id")? is .Some(name) { uri = schema_uri(base, uri_reference(name)?)? }
@@ -172,7 +172,7 @@ priv fn SchemaRegistry.add_resource(mut r: SchemaRegistry, schema: std.json.Curs
     r.visit(schema, remotes, id, location)?
 }
 
-priv fn SchemaRegistry.child(mut r: SchemaRegistry, schema: std.json.Cursor, remotes: std.json.Cursor, id: u64, location: str) fails { std.json.Bad, GrammarError } {
+priv fn SchemaRegistry.child(mut r: SchemaRegistry, schema: std.json.Cursor, remotes: std.json.Cursor, id: u64, location: str) fails { std.json.Bad, Error } {
     if schema.kind()? == .Bool { return }
     if schema.get_field("$$id")? is .Some(identifier) {
         r.resources[id].links.push(identifier.as_str()?)
@@ -186,7 +186,7 @@ priv fn SchemaRegistry.child(mut r: SchemaRegistry, schema: std.json.Cursor, rem
 
 // Only traverse schema-valued positions. An $id inside const, enum or an unknown
 // keyword is instance data and must never register a resource or an anchor.
-priv fn SchemaRegistry.visit(mut r: SchemaRegistry, schema: std.json.Cursor, remotes: std.json.Cursor, id: u64, location: str) fails { std.json.Bad, GrammarError } {
+priv fn SchemaRegistry.visit(mut r: SchemaRegistry, schema: std.json.Cursor, remotes: std.json.Cursor, id: u64, location: str) fails { std.json.Bad, Error } {
     if schema.kind()? == .Bool { return }
     let d = r.resources[id].dialect
     if d.validation && d.applicator && !d.draft7 && !d.draft2019 { check_schema_keywords(schema)? }
@@ -279,7 +279,7 @@ priv fn normalized_path(path: str) -> str {
     std.text.join(parts, "/")
 }
 
-priv fn schema_uri(base: str, name: str) -> str fails { GrammarError } {
+priv fn schema_uri(base: str, name: str) -> str fails { Error } {
     let end = std.text.find(name, "#") ?? name.len()
     if end + 1 < name.len() { fail .InvalidSchema { msg: "resource identifier has a fragment: '$name'" } }
     if end == 0 { return base.clone() }
@@ -312,7 +312,7 @@ priv fn SchemaScope.at(s: SchemaScope, id: u64) -> SchemaScope from { s } {
     next
 }
 
-priv fn SchemaRegistry.lookup(r: SchemaRegistry, uri: str) -> u64 fails { GrammarError }
+priv fn SchemaRegistry.lookup(r: SchemaRegistry, uri: str) -> u64 fails { Error }
     ensures { id => id < r.resources.len() }
 {
     let .Some(id) = r.by_uri.get_cloned(uri) else {
@@ -321,7 +321,7 @@ priv fn SchemaRegistry.lookup(r: SchemaRegistry, uri: str) -> u64 fails { Gramma
     id
 }
 
-pub fn SchemaScope.enter(s: SchemaScope, schema: std.json.Cursor) -> SchemaScope from { s } fails { std.json.Bad, GrammarError } {
+pub fn SchemaScope.enter(s: SchemaScope, schema: std.json.Cursor) -> SchemaScope from { s } fails { std.json.Bad, Error } {
     if schema.kind()? != .Object { return s.at(s.current) }
     let .Some(name) = schema.opt_str("$$id")? else { return s.at(s.current) }
     let current = s.registry.resources[s.current]
@@ -331,7 +331,7 @@ pub fn SchemaScope.enter(s: SchemaScope, schema: std.json.Cursor) -> SchemaScope
     s.at(s.registry.lookup(schema_uri(current.uri, name)?)?)
 }
 
-priv fn pointer_step(cursor: std.json.Cursor, move token: str) -> std.json.Cursor from { cursor } fails { std.json.Bad, GrammarError } {
+priv fn pointer_step(cursor: std.json.Cursor, move token: str) -> std.json.Cursor from { cursor } fails { std.json.Bad, Error } {
     if cursor.kind()? == .Object { return cursor.field(token)? }
     if cursor.kind()? == .Array && token.len() > 0 && (token.len() == 1 || token.byte(0) != '0') {
         if token.byte(0) < '0' || token.byte(0) > '9' { fail .InvalidSchema { msg: "invalid array index '$token'" } }
@@ -341,7 +341,7 @@ priv fn pointer_step(cursor: std.json.Cursor, move token: str) -> std.json.Curso
     fail .InvalidSchema { msg: "invalid JSON pointer segment '$token'" }
 }
 
-priv fn SchemaScope.pointer(s: SchemaScope, id: u64, parts: [str]) -> (u64, u64, u64, str) fails { std.json.Bad, GrammarError } {
+priv fn SchemaScope.pointer(s: SchemaScope, id: u64, parts: [str]) -> (u64, u64, u64, str) fails { std.json.Bad, Error } {
     let cursor = std.json.Cursor.new(s.registry.resources[id].schema)
     let current = id
     let location = if s.collect_annotations { s.registry.resources[id].location.clone() } else { "" }
@@ -368,19 +368,19 @@ priv fn SchemaScope.pointer(s: SchemaScope, id: u64, parts: [str]) -> (u64, u64,
     (current, start, end, move location)
 }
 
-priv fn resolve_parts(base: str, reference: str) -> (str, str) fails { GrammarError } {
+priv fn resolve_parts(base: str, reference: str) -> (str, str) fails { Error } {
     let hash = std.text.find(reference, "#") ?? reference.len()
     let uri = schema_uri(base, reference[0..hash].clone())?
     let fragment = ""
     if hash < reference.len() {
         std.url.decode_segment(reference[hash + 1..reference.len()].clone(), mut fragment) catch {
-            std.Malformed => fail GrammarError.InvalidSchema { msg: "invalid fragment in '$reference'" }
+            std.Malformed => fail Error.InvalidSchema { msg: "invalid fragment in '$reference'" }
         }
     }
     (move uri, move fragment)
 }
 
-pub fn SchemaScope.resolve(s: SchemaScope, reference: str, dynamic: bool) -> ResolvedSchema from { s } fails { std.json.Bad, GrammarError } {
+pub fn SchemaScope.resolve(s: SchemaScope, reference: str, dynamic: bool) -> ResolvedSchema from { s } fails { std.json.Bad, Error } {
     let (uri, fragment) = resolve_parts(s.registry.resources[s.current].uri, reference)?
     let id = s.registry.lookup(uri)?
     if fragment == "" {

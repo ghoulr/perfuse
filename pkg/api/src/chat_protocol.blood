@@ -37,8 +37,7 @@ priv fn encode_chat_with_tools_json(
                 token_cache,
                 tok,
                 chat_req.messages.view_of(),
-                chat_req.enable_thinking,
-                p.vl,
+                tokenizer.Qwen3EncodeOptions { enable_thinking: chat_req.enable_thinking, vl: p.vl },
             )
         }
         .Qwen4XmlTools => {
@@ -171,18 +170,22 @@ pub fn AssistantStreamParser.finish(
     }
 }
 
+@derive(Copy)
+pub struct StreamOptions {
+    pub enable_thinking: bool = false
+    pub parse_tools: bool = false
+}
+
 pub fn ChatProtocol.prepare_stream_parser(
     p: ChatProtocol,
     tok: tokenizer.Tokenizer,
-    enable_thinking: bool,
-    active_tools: bool,
-    _stop: [str] = [],
+    options: StreamOptions,
     req_seq: u64 = 0u64,
 ) -> Option<AssistantStreamParser> fails { Error } {
     match p.kind {
         .Qwen3ChatML => .None
         .Qwen4XmlTools => {
-            if !active_tools && !enable_thinking {
+            if !options.parse_tools && !options.enable_thinking {
                 return .None
             }
             let .Some(ctrl) = tok.qwen4_control_ids() else {
@@ -191,7 +194,7 @@ pub fn ChatProtocol.prepare_stream_parser(
                 }
             }
             .Some(AssistantStreamParser.Qwen4 {
-                parser: Qwen4ToolStreamParser.new(ctrl, enable_thinking, req_seq, active_tools),
+                parser: Qwen4ToolStreamParser.new(ctrl, options, req_seq),
             })
         }
     }

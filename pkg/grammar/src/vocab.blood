@@ -87,7 +87,7 @@ priv fn is_utf8_substring(bs: [u8]) -> bool {
             let c1 = if b0 == 0xE0u8 { 0xA0u8 } else if b0 == 0xF0u8 { 0x90u8 } else { 0x80u8 }
             cand.push(c1)
         }
-        while cand.len() < need { cand.push(0x80u8) }
+        cand.resize_u8(need, 0x80u8)
         if is_complete_valid_utf8(cand.view_of()) { return true }
     }
     false
@@ -158,10 +158,8 @@ priv fn build_byte_trie(
     tok_len: [u16],
     tok_count: u64,
 ) -> ByteTrie {
-    let root_child: Vec<i32> = Vec.with_capacity(256u64)
-    for _ in 0u64..256u64 { root_child.push(-1i32) }
-    let next_same: Vec<i32> = Vec.with_capacity(tok_count)
-    for _ in 0u64..tok_count { next_same.push(-1i32) }
+    let root_child = Vec.filled(256u64, -1i32)
+    let next_same = Vec.filled(tok_count, -1i32)
 
     ids.sort_by { a, b => cmp_token_bytes(a, b, pool, tok_off, tok_len) }
 
@@ -242,17 +240,10 @@ pub fn VocabIndex.from_tokenizer(
     let tok_off: Vec<u32> = Vec.with_capacity(tok_count_u64)
     let tok_len: Vec<u16> = Vec.with_capacity(tok_count_u64)
 
-    let json_str_safe_mask: Vec<u32> = Vec.with_capacity(mask_words.to_u64())
-    let xml_param_safe_mask: Vec<u32> = Vec.with_capacity(mask_words.to_u64())
-    let non_special_mask: Vec<u32> = Vec.with_capacity(mask_words.to_u64())
-    for _ in 0u64..mask_words.to_u64() {
-        json_str_safe_mask.push(0u32)
-        xml_param_safe_mask.push(0u32)
-        non_special_mask.push(0u32)
-    }
-
-    let eos_copy: Vec<u32> = []
-    for e in eos_ids { eos_copy.push(e) }
+    let json_str_safe_mask = Vec.filled(mask_words.to_u64(), 0u32)
+    let xml_param_safe_mask = Vec.filled(mask_words.to_u64(), 0u32)
+    let non_special_mask = Vec.filled(mask_words.to_u64(), 0u32)
+    let eos_copy = [e for e in eos_ids]
 
     let main_ids: Vec<u32> = []
     let json_boundary_ids: Vec<u32> = []
@@ -270,11 +261,7 @@ pub fn VocabIndex.from_tokenizer(
         tok_off.push(off)
         tok_len.push(rlen.to_u16())
 
-        let is_eos_tok = false
-        for e in eos_copy {
-            if e == tid { is_eos_tok = true; break }
-        }
-        if !spec && !is_eos_tok && rlen > 0u64 {
+        if !spec && !eos_copy.contains(tid) && rlen > 0u64 {
             if is_utf8_substring(raw) {
                 mask_set_bit(mut non_special_mask.items.slice_mut(0u64, mask_words.to_u64()), tid)
             }

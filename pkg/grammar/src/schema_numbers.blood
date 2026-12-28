@@ -76,9 +76,9 @@ pub fn is_json_integer_value(raw: [u8]) -> bool {
     false
 }
 
-priv fn schema_decimal(value: std.json.Cursor) -> CanonicalDecimal fails { std.json.Bad, GrammarError } {
+priv fn schema_decimal(value: std.json.Cursor) -> CanonicalDecimal fails { std.json.Bad, Error } {
     if value.kind()? is .Number && canonicalize_json_number(value.raw()?) is .Some(d) { return d }
-    fail GrammarError.InvalidSchema { msg: "expected a JSON number" }
+    fail Error.InvalidSchema { msg: "expected a JSON number" }
 }
 
 priv fn decimal_position(d: CanonicalDecimal) -> std.bigint.BigInt {
@@ -101,20 +101,20 @@ priv fn decimal_order(a: CanonicalDecimal, b: CanonicalDecimal) -> Ordering {
 }
 
 // Counts are mathematical integers, so 2.0 and 2e0 are valid.
-priv fn count_decimal(bound: std.json.Cursor) -> CanonicalDecimal fails { std.json.Bad, GrammarError } {
+priv fn count_decimal(bound: std.json.Cursor) -> CanonicalDecimal fails { std.json.Bad, Error } {
     let limit = schema_decimal(bound)?
     if limit.neg || limit.exp10.is_neg() {
-        fail GrammarError.InvalidSchema { msg: "schema count must be a non-negative integer" }
+        fail Error.InvalidSchema { msg: "schema count must be a non-negative integer" }
     }
     limit
 }
 
 // Static grammar construction needs a machine-sized count. Validation
 // compares the normalized decimal directly, even for larger bounds.
-priv fn schema_count(cur: std.json.Cursor) -> u64 fails { std.json.Bad, GrammarError } {
+priv fn schema_count(cur: std.json.Cursor) -> u64 fails { std.json.Bad, Error } {
     let d = count_decimal(cur)?
     if decimal_position(d) > std.bigint.BigInt.from_u64(19u64) {
-        fail GrammarError.UnsupportedSchema { msg: "schema count exceeds supported range" }
+        fail Error.UnsupportedSchema { msg: "schema count exceeds supported range" }
     }
     let count = 0u64
     for digit in d.digits { count = count * 10u64 + (digit - 48u8).to_u64() }
@@ -122,16 +122,16 @@ priv fn schema_count(cur: std.json.Cursor) -> u64 fails { std.json.Bad, GrammarE
     count
 }
 
-priv fn schema_count_compare(count: u64, bound: std.json.Cursor) -> Ordering fails { std.json.Bad, GrammarError } {
+priv fn schema_count_compare(count: u64, bound: std.json.Cursor) -> Ordering fails { std.json.Bad, Error } {
     decimal_order(schema_decimal(std.json.Cursor.new("$count"))?, count_decimal(bound)?)
 }
 
 // For normalized coefficients a and b, b divides a * 10^k iff it
 // divides a * 10^min(k,bit_len(b)): only factors 2 and 5 can cancel.
 // Modular squaring keeps intermediates bounded even for enormous exponents.
-priv fn decimal_multiple(value: CanonicalDecimal, divisor: CanonicalDecimal) -> bool fails { GrammarError } {
+priv fn decimal_multiple(value: CanonicalDecimal, divisor: CanonicalDecimal) -> bool fails { Error } {
     if divisor.neg || divisor.digits.is_empty() {
-        fail GrammarError.InvalidSchema { msg: "'multipleOf' must be positive" }
+        fail Error.InvalidSchema { msg: "'multipleOf' must be positive" }
     }
     if value.digits.is_empty() { return true }
     if value.exp10 < divisor.exp10 { return false }
@@ -150,11 +150,11 @@ priv fn decimal_multiple(value: CanonicalDecimal, divisor: CanonicalDecimal) -> 
         }
         r.is_zero()
     } catch {
-        std.Malformed { .. } | std.DivByZero { .. } => fail GrammarError.InvalidSchema { msg: "invalid decimal coefficient" }
+        std.Malformed { .. } | std.DivByZero { .. } => fail Error.InvalidSchema { msg: "invalid decimal coefficient" }
     }
 }
 
-priv fn schema_numbers_match(s: std.json.Cursor, value: std.json.Cursor) -> bool fails { std.json.Bad, GrammarError } {
+priv fn schema_numbers_match(s: std.json.Cursor, value: std.json.Cursor) -> bool fails { std.json.Bad, Error } {
     let number = schema_decimal(value)?
     for key in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
         let .Some(field) = s.get_field(key)? else { continue }

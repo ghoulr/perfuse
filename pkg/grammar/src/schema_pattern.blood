@@ -204,16 +204,16 @@ priv fn schema_pattern_valid(pattern: str) -> bool {
     (try regex.compile_pcre(source)).is_ok()
 }
 
-priv fn schema_pattern(pattern: str, value: str) -> bool fails { GrammarError } {
+priv fn schema_pattern(pattern: str, value: str) -> bool fails { Error } {
     let .Some(source) = js_pattern(pattern, false) else {
-        fail GrammarError.InvalidSchema { msg: "invalid ECMAScript pattern" }
+        fail Error.InvalidSchema { msg: "invalid ECMAScript pattern" }
     }
     try {
         let matcher = regex.compile_pcre(source)?
         matcher.try_is_match(value)?
     } catch {
-        regex.Refused { why, .. } => fail GrammarError.InvalidSchema { msg: "invalid schema pattern: $why" }
-        regex.MatchLimitExceeded {} => fail GrammarError.UnsupportedSchema { msg: "regular expression evaluation budget exceeded" }
+        regex.Refused { why, .. } => fail Error.InvalidSchema { msg: "invalid schema pattern: $why" }
+        regex.MatchLimitExceeded {} => fail Error.UnsupportedSchema { msg: "regular expression evaluation budget exceeded" }
     }
 }
 

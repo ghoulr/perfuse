@@ -278,8 +278,8 @@ pub fn LoadedModel.encode_image(m: LoadedModel, image: Image) -> VisionLease nee
     VisionLease { owner: m.handle, id, start: image.start, rows: image.rows, cols: image.cols }
 }
 
-pub fn LoadedModel.image_ready(m: LoadedModel, lease: VisionLease) -> bool needs { ModelRunner } fails { EngineError } {
-    assert lease.owner == m.handle
+pub fn LoadedModel.image_ready(m: LoadedModel, lease: VisionLease) -> bool needs { ModelRunner } fails { EngineError }
+requires lease.owner == m.handle {
     ModelRunner.image_ready(m.handle, lease.id)?
 }
 

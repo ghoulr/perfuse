@@ -117,7 +117,7 @@ pub struct VisionConfig {
     pub deepstack_count: u32 = 3u32
 }
 
-@repr(C) @derive(Copy)
+@repr(C)
 pub struct Qwen4Config {
     pub layer_is_full_mask: u64
     pub hc_count: u32
@@ -151,7 +151,7 @@ pub struct Qwen4Config {
 
 pub const MAX_DFLASH2_TARGET_LAYERS: u32 = 8u32
 
-@repr(C) @derive(Copy, Eq, Show)
+@repr(C) @derive(Eq, Show)
 pub struct DFlash2Config {
     pub hidden_size: u32 = 0u32
     pub intermediate_size: u32 = 0u32
@@ -484,7 +484,7 @@ pub struct KvPoolPlan {
     pub gpu_kv_tokens: u64               // GPU L1 hot KV capacity
     pub active_kv_blocks: u32            // passed to LoadedModel.from_dir num_kv_blocks
     pub gpu_kv_blocks_arg: u32           // passed to LoadedModel.from_dir gpu_kv_blocks
-    pub host_l2_tokens: u64              // passed to EngineConfig.host_cache_tokens
+    pub host_l2_tokens: u64              // passed to engine.Config.host_cache_tokens
 }
 
 priv fn align_up_bs(tokens: u64, bs: u64, flag: str) -> u64 fails { EngineError } {

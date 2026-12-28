@@ -95,9 +95,9 @@ priv fn timing_status_of_event(ev: Option<TokenEvent>, cancelled: bool) -> str {
     }
 }
 
-priv fn emit_seq_timing(mut s: SeqState, status: str) needs { EngineNotifier } {
+priv fn emit_seq_timing(mut s: SeqState, status: str) needs { Notifier } {
     if !timing_active(s.timing) { return }
-    let now_ns = EngineNotifier.timing_now_ns()
+    let now_ns = Notifier.timing_now_ns()
     if timing_finish_line(
         mut s.timing,
         now_ns,
@@ -108,6 +108,6 @@ priv fn emit_seq_timing(mut s: SeqState, status: str) needs { EngineNotifier } {
         s.generated_count.to_u64(),
         s.images.len(),
     ) is .Some(line) {
-        EngineNotifier.log_timing(line)
+        Notifier.log_timing(line)
     }
 }

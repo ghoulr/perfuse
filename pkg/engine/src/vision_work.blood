@@ -58,7 +58,7 @@ priv fn claim_vision_pending(
     mut s: SeqState,
     mut cache: EngineCache,
     model: core.LoadedModel,
-) -> bool needs { core.ModelRunner, EngineNotifier } {
+) -> bool needs { core.ModelRunner, Notifier } {
     if !s.media_pending { return true }
     let ready = try {
         let last_idx = s.leases.len() - 1u64
@@ -115,7 +115,7 @@ priv fn claim_vision_pending(
         }
     }
     if ready && timing_in_vision(s.timing) {
-        timing_end_vision(mut s.timing, EngineNotifier.timing_now_ns())
+        timing_end_vision(mut s.timing, Notifier.timing_now_ns())
     }
     ready
 }
@@ -125,7 +125,7 @@ priv fn reuse_cached_vision(
     mut s: SeqState,
     mut cache: EngineCache,
     end: u64,
-) needs { EngineNotifier } {
+) needs { Notifier } {
     if s.media_pending || s.pending_error.is_some() { return }
     let attached = false
     if cache.vision_cache_enabled {
@@ -148,7 +148,7 @@ priv fn reuse_cached_vision(
     }
     if timing_in_vision(s.timing) && (vision_span_ready(s, end) ||
         (attached && ready_prefill_end(s, s.num_computed.to_u64(), cache) > s.num_computed.to_u64())) {
-        timing_end_vision(mut s.timing, EngineNotifier.timing_now_ns())
+        timing_end_vision(mut s.timing, Notifier.timing_now_ns())
     }
 }
 
@@ -156,7 +156,7 @@ priv fn reuse_cached_vision(
 /// images in one call. Async launches return at the first pending dependency.
 priv fn prepare_vision(
     mut s: SeqState, mut cache: EngineCache, model: core.LoadedModel, end: u64,
-) -> bool needs { core.ModelRunner, EngineNotifier } {
+) -> bool needs { core.ModelRunner, Notifier } {
     if !claim_vision_pending(mut s, mut cache, model) { return false }
     while !vision_span_ready(s, end) {
         reuse_cached_vision(mut s, mut cache, end)
@@ -176,7 +176,7 @@ priv fn advance_vision(
     capacity: u64,
     mut cache: EngineCache,
     model: core.LoadedModel,
-) needs { core.ModelRunner, EngineNotifier } {
+) needs { core.ModelRunner, Notifier } {
     if cache.vision_grid > 0u64 {
         for s in mut running {
             if s.media_pending { let _ = claim_vision_pending(mut s, mut cache, model) }
@@ -197,8 +197,8 @@ priv fn advance_vision(
             let _ = prepare_vision(mut s, mut cache, model, end)
         }
     }
-    if !adm.has || running.is_empty() || cache.vision_grid > 0u64 { return }
-    let i = adm.first
+    if running.is_empty() || cache.vision_grid > 0 { return }
+    let .Some(i) = adm.first else { return }
     if !waiter_can_lookahead(mut waiting[i], capacity, cache, model) { return }
     let end = waiting[i].images[0].start.to_u64() + 1u64
     let _ = prepare_vision(mut waiting[i], mut cache, model, end)
@@ -206,7 +206,7 @@ priv fn advance_vision(
 
 priv fn ready_chunk(
     mut s: SeqState, start: u64, take: u64, mut cache: EngineCache, model: core.LoadedModel,
-) -> u64 needs { core.ModelRunner, EngineNotifier } {
+) -> u64 needs { core.ModelRunner, Notifier } {
     if s.pending_error.is_some() { return 0u64 }
     if prepare_vision(mut s, mut cache, model, start + take) { return take }
     let end = ready_prefill_end(s, start, cache)

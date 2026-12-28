@@ -1,0 +1,97 @@
+namespace cli
+
+test "parse_token_count, parse_mtp_value, and take_flag_value" {
+    assert parse_token_count("0", "--test")? == 0u64
+    assert parse_token_count("4096", "--test")? == 4096u64
+    assert parse_token_count("64K", "--test")? == 65536u64
+    assert parse_token_count("256k", "--test")? == 262144u64
+    assert parse_token_count("1M", "--test")? == 1048576u64
+    assert parse_token_count("  4m  ", "--test")? == 4194304u64
+    assert (try parse_token_count("", "--test")).is_err()
+    assert (try parse_token_count("K", "--test")).is_err()
+    assert (try parse_token_count("M", "--test")).is_err()
+    assert (try parse_token_count("-1M", "--test")).is_err()
+    assert (try parse_token_count("1G", "--test")).is_err()
+    assert (try parse_token_count("12x3", "--test")).is_err()
+    assert (try parse_token_count("１M", "--test")).is_err()
+    assert (try parse_token_count("12３", "--test")).is_err()
+    assert (try parse_token_count("99999999999999999999M", "--test")).is_err()
+    assert (try parse_token_count("18446744073709551615K", "--test")).is_err()
+
+    assert parse_mtp_value("auto")? == .Auto
+    assert parse_mtp_value("0")? == .Off
+    assert parse_mtp_value("off")? == .Off
+    assert parse_mtp_value("3")? == .Fixed(3)
+    assert parse_mtp_value("7")? == .Fixed(7)
+    assert (try parse_mtp_value("")).is_err()
+    assert (try parse_mtp_value("8")).is_err()
+    assert (try parse_mtp_value("-1")).is_err()
+    assert (try parse_mtp_value("foo")).is_err()
+
+    // Separated --flag VAL must fail fast when value is missing or followed by another --flag.
+    let i0 = 0u64
+    assert (try take_flag_value(["--model-id"], mut i0, "--model-id")).is_err()
+    let i1 = 0u64
+    assert (try take_flag_value(["--model-id", "--mtp"], mut i1, "--model-id")).is_err()
+    let i2 = 0u64
+    assert (try take_flag_value(["--draft-model", "--mtp"], mut i2, "--draft-model")).is_err()
+    let i2b = 0u64
+    assert (try take_flag_value(["--prompt", "--mtp"], mut i2b, "--prompt")).is_err()
+    // Explicit --flag=VAL still permits arbitrary values, and normal --flag VAL advances by 2.
+    let i3 = 0u64
+    assert take_flag_value(["--model-id=--mtp"], mut i3, "--model-id")? == .Some("--mtp")
+    assert i3 == 1u64
+    let i4 = 0u64
+    assert take_flag_value(["--model-id", "my-model", "--mtp"], mut i4, "--model-id")? == .Some("my-model")
+    assert i4 == 2u64
+    let i5 = 0u64
+    assert take_flag_value(["--max-seq-len="], mut i5, "--max-seq-len")? == .Some("")
+    assert i5 == 1u64
+}
+
+test "sampling penalty flags validate bounds and defaults" {
+    let p = core.SamplingParams.greedy()
+    assert p.presence_penalty == 0.0f32 && p.frequency_penalty == 0.0f32 && p.repetition_penalty == 1.0f32
+    assert is_sampling_flag("--presence-penalty")
+    assert is_sampling_flag("--frequency-penalty")
+    assert is_sampling_flag("--repetition-penalty")
+
+    set_sampling_flag(mut p, "--presence-penalty", "-2.0")?
+    set_sampling_flag(mut p, "--frequency-penalty", "1.25")?
+    set_sampling_flag(mut p, "--repetition-penalty", "1.15")?
+    assert p.presence_penalty == -2.0f32 && p.frequency_penalty == 1.25f32 && p.repetition_penalty == 1.15f32
+    set_sampling_flag(mut p, "--presence-penalty", "2.0")?
+    set_sampling_flag(mut p, "--frequency-penalty", "-2.0")?
+    set_sampling_flag(mut p, "--repetition-penalty", "2.5")?
+    assert p.repetition_penalty == 2.5f32
+
+    for bad in ["-2.001", "2.001", "nan", "inf", "-inf", "abc"] {
+        assert (try set_sampling_flag(mut p, "--presence-penalty", bad)).is_err()
+        assert (try set_sampling_flag(mut p, "--frequency-penalty", bad)).is_err()
+    }
+    for bad in ["0", "-0.1", "1e-50", "1e39", "nan", "inf", "-inf", "abc"] {
+        assert (try set_sampling_flag(mut p, "--repetition-penalty", bad)).is_err()
+    }
+}
+
+test "parse_concurrent_value, parse_optional_token_count" {
+    assert parse_concurrent_value("auto")? == .None
+    assert parse_concurrent_value("  auto  ")? == .None
+    assert parse_concurrent_value("1")? == .Some(1u32)
+    assert parse_concurrent_value("4")? == .Some(4u32)
+    assert (try parse_concurrent_value("0")).is_err()
+    assert (try parse_concurrent_value("-1")).is_err()
+    assert (try parse_concurrent_value("abc")).is_err()
+    assert (try parse_concurrent_value("")).is_err()
+    assert (try parse_concurrent_value("4294967296")).is_err()
+
+    assert parse_optional_token_count("auto", "--gpu-kv-tokens", true)? == 0u64
+    assert parse_optional_token_count("0", "--gpu-kv-tokens", true)? == 0u64
+    assert parse_optional_token_count("128K", "--gpu-kv-tokens", true)? == 131072u64
+    assert parse_optional_token_count("auto", "--active-kv-tokens", true)? == 0u64
+    assert parse_optional_token_count("0", "--active-kv-tokens", true)? == 0u64
+    assert parse_optional_token_count("4M", "--active-kv-tokens", true)? == 4194304u64
+    assert parse_optional_token_count("4M", "--kv-cache-tokens", false)? == 4194304u64
+    assert (try parse_optional_token_count("auto", "--kv-cache-tokens", false)).is_err()
+    assert (try parse_optional_token_count("0", "--kv-cache-tokens", false)).is_err()
+}

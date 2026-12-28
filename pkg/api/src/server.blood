@@ -9,7 +9,7 @@ pub struct ServerOptions {
     pub asr_enabled: bool = false
     pub max_queue: u64 = 64u64
     pub drain_ms: u64 = 5000u64
-    pub engine_cfg: engine.EngineConfig = engine.EngineConfig {}
+    pub engine_cfg: engine.Config = engine.Config {}
     pub defaults: GenerationDefaults = GenerationDefaults {}
     pub trace_timing: bool = false
 }
@@ -21,7 +21,7 @@ priv const CONTROL_ROUTE_MAX_BODY: u64 = 65_536u64
 priv const LLM_MIN_MAX_BODY: u64 = 2u64 * 1048576u64
 priv const VISION_EXTRA_MAX_BODY: u64 = 24u64 * 1048576u64
 priv const MAX_LLM_CPU_WORKERS: u64 = 4u64
-// Blood HTTP v0.0.25 (server/exchange.blood and server/pipe.blood):
+// Keep in sync with the private pull limits in http/server/exchange.blood:
 //   EXCHANGE_PULL_HIGH_WATER      = 65_536
 //   EXCHANGE_PULL_MAX_QUEUE_BYTES = 262_144
 //   chunked framing + terminator ("<hex>\r\n...\r\n0\r\n\r\n") <= 32 bytes.
@@ -60,7 +60,7 @@ priv layer HttpNotifier(
     stats: std.sync.Shared<std.sync.Mutex<DraftStats>>,
     health: std.sync.Shared<std.sync.Mutex<EngineHealthState>>,
     trace_timing: bool,
-): engine.EngineNotifier needs { std.sys.Clock, std.sys.Stdio, asr.Backend } {
+): engine.Notifier needs { std.sys.Clock, std.sys.Stdio, asr.Backend } {
     fn trace_plans() -> bool { trace_timing }
     fn schedule_now_ns() -> u64 { std.sys.Clock.now() }
     fn speech_active() -> bool { asr.Backend.segment_active() }
@@ -164,6 +164,7 @@ priv linear struct FlightState {
     pending_sse: std.bytes.Bytes = std.bytes.Bytes.new()
     pending_sse_offset: u64 = 0u64
     pending_sse_finish: bool = false
+    abort_pending: bool = false
     deferred_job: Option<http.OffloadJob<http.Outcome>> = .None
     cancel: std.sync.Shared<std.sync.Atomic<bool>>
     rx: std.sync.Channel<engine.TokenEvent>
@@ -176,14 +177,7 @@ priv fn cancel_opt_job(move opt: Option<http.OffloadJob<http.Outcome>>) {
 }
 
 priv fn flight_cancel_and_close(move f: FlightState) {
-    let FlightState {
-        id: _, req_id: _, created: _, stream: _, include_usage: _, is_chat: _, prompt_tokens: _,
-        completion_tokens: _, cached_tokens: _, sent_role: _, stop: _, max_stop_len: _,
-        decoder: _, hold_buf: _, reasoning_hold_buf: _, full_text: _, full_reasoning: _, tools: _,
-        tool_calls: _, completed_tool_calls: _, stream_parser: _,
-        pending_sse: _, pending_sse_offset: _, pending_sse_finish: _,
-        deferred_job, cancel, rx,
-    } = move f
+    let FlightState { deferred_job, cancel, rx, .. } = move f
     cancel_opt_job(move deferred_job)
     std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel, { a => a.store(true, std.sync.Ordering.Release) })
     std.sync.Shared.release_atomic(move cancel)
@@ -330,7 +324,10 @@ priv layer AsrWorkerHandler(asr_cancel: std.sync.Shared<AsrCancelState>): http.W
 
 /// Returns an end offset in `(offset..=bytes.len()]` at most `SSE_PULL_MAX_BYTES` past `offset`,
 /// backing up past any UTF-8 continuation byte (`0x80..0xBF`) so HTTP chunks stay UTF-8 aligned.
-priv fn sse_chunk_end(bytes: [u8], offset: u64) -> u64 {
+priv fn sse_chunk_end(bytes: [u8], offset: u64) -> u64
+    requires offset < bytes.len()
+    ensures { end => end > offset && end <= bytes.len() && end - offset <= SSE_PULL_MAX_BYTES }
+{
     if bytes.len() - offset <= SSE_PULL_MAX_BYTES {
         return bytes.len()
     }
@@ -533,7 +530,7 @@ priv fn emit_final(
                 f.cached_tokens,
             )
         }
-        out.push_str(body)
+        out = std.text.into_bytes(move body)
     }
 }
 
@@ -718,9 +715,9 @@ priv fn pull_flight(
     mut f: FlightState,
     tok: tokenizer.Tokenizer,
     model_id: str,
-    llm_pool: LlmWorkerPool,
     mut out: std.bytes.Bytes,
 ) -> http.PullStep {
+    if f.abort_pending { return .Abort }
     if drain_pending_sse(mut f, mut out) is .Some(step) {
         return step
     }
@@ -733,14 +730,12 @@ priv fn pull_flight(
             write_sse_frame(mut out, { mut w => write_error_json(mut w, msg, "server_error", "engine_error") })
             http.PullStep.Done
         }
-        // Channel closed before emitting Done (abnormal engine termination or slow-client eviction).
-        // More can re-enter pull before io_uring submits the pending send. Yield for one
-        // reactor turn, then abort without a clean terminator. Poll needs an explicit wake
-        // when it sends synchronously and the engine has already closed the channel.
+        // io_uring can batch More and Abort in the same turn, discarding an
+        // unsubmitted SEND. Yield before aborting and schedule the final pull
+        // ourselves because a closed token channel will never wake us again.
         .Closed => {
-            if out.is_empty() { return http.PullStep.Abort }
-            llm_pool_wake(llm_pool)
-            http.PullStep.Wait
+            f.abort_pending = true
+            return .Wait
         }
     }
     if spill_sse_if_oversized(mut f, mut out, step is http.PullStep.Done) {
@@ -759,10 +754,7 @@ priv fn poll_deferred_flight(
     let body_buf = std.bytes.Bytes.new()
     match drain_flight_events(mut f, tok, model_id, mut body_buf) {
         .Pending | .More => .None
-        .Finished => {
-            let body = (try body_buf.to_str()).ok() ?? "{}"
-            .Some(json_reply(200u16, move body))
-        }
+        .Finished => .Some(http.Response.bytes(200u16, body_buf.into_vec()).with_content_type("application/json"))
         .Failed { msg } => {
             .Some(json_reply(500u16, encode_error_json(msg, "server_error", "engine_error")))
         }
@@ -915,69 +907,43 @@ priv fn validate_prompt_ids(prompt_ids: [u32], max_seq_len: u32) fails { Error }
     }
 }
 
-/// Removes flight `fid` from `items` without rebuilding the vector on a miss.
-/// When `reclaim_job` is true, detaches and returns `f.deferred_job` instead of cancelling it.
-priv fn remove_flight_item(
-    mut items: Vec<FlightState>,
-    fid: u64,
-    reclaim_job: bool,
-) -> (bool, Option<http.OffloadJob<http.Outcome>>) {
-    let hit = for i in 0u64..items.len() {
-        if items[i].id == fid { break true }
-    } else { false }
-    if !hit {
-        return (false, Option<http.OffloadJob<http.Outcome>>.None)
-    }
-    let reclaimed = Option<http.OffloadJob<http.Outcome>>.None
-    let old = std.mem.replace(mut items, Vec.new_linear<FlightState>())
-    std.Vec.drain_with(move old, { move f =>
-        if f.id == fid {
-            if reclaim_job {
-                let job_opt = std.mem.replace(mut f.deferred_job, Option<http.OffloadJob<http.Outcome>>.None)
-                let prev = std.mem.replace(mut reclaimed, move job_opt)
-                cancel_opt_job(move prev)
-            }
-            flight_cancel_and_close(move f)
-        } else {
-            items.push_linear(move f)
-        }
-    })
-    (true, move reclaimed)
-}
-
-/// Removes a freshly registered flight after `cmd_tx.try_send` failed, returning whether
-/// the flight was still present (client still connected) along with its reclaimed `deferred_job`.
-priv fn rollback_flight(
-    flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
-    fid: u64,
-) -> (bool, Option<http.OffloadJob<http.Outcome>>) {
+/// Flight IDs are unique and ordering is immaterial. Detach under the lock and
+/// release the channel and offload job outside it.
+priv fn take_flight(flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>, fid: u64) -> Option<FlightState> {
     std.sync.Shared.with_mutex(flights, { mut st =>
-        remove_flight_item(mut st.items, fid, true)
+        if st.pending_preproc.remove(fid) { return Option<FlightState>.None }
+        for i in 0u64..st.items.len() {
+            if st.items[i].id == fid {
+                return (try st.items.swap_remove(i)).ok()
+            }
+        }
+        Option<FlightState>.None
     })
 }
 
 priv fn rollback_failed_enqueue(
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
     fid: u64,
-    defer_non_stream: bool,
-    move item: engine.EngineRequest,
+    move item: engine.Request,
     move sse_job: Option<http.OffloadJob<http.Outcome>>,
     err: Error,
 ) {
     // Roll back FlightState BEFORE dropping item (which closes ev_ch) so the reactor
     // cannot observe ChannelClosed and return 500 before we answer 429/500.
-    let (still_there, reclaimed) = rollback_flight(flights, fid)
-    engine.EngineRequest.drop_unused(move item)
-    let reply_job = if defer_non_stream {
+    let detached = take_flight(flights, fid)
+    engine.Request.drop_unused(move item)
+    let .Some(f) = move detached else {
         cancel_opt_job(move sse_job)
-        move reclaimed
+        return
+    }
+    let reply_job = if !f.stream {
+        cancel_opt_job(move sse_job)
+        std.mem.replace(mut f.deferred_job, Option<http.OffloadJob<http.Outcome>>.None)
     } else {
-        cancel_opt_job(move reclaimed)
         move sse_job
     }
-    if !still_there {
-        cancel_opt_job(move reply_job)
-    } else if move reply_job is .Some(j) {
+    flight_cancel_and_close(move f)
+    if move reply_job is .Some(j) {
         let _ = j.complete(http.Outcome.Reply(error_reply(err)))
     }
 }
@@ -990,7 +956,7 @@ priv fn submit_generation(
     prepare_ns: u64,
     meta: http.RequestMeta,
     move prep: PreparedGeneration,
-    cmd_tx: std.sync.Sink<engine.EngineRequest>,
+    cmd_tx: std.sync.Sink<engine.Request>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
     move job: http.OffloadJob<http.Outcome>,
 ) -> bool needs { std.sys.Clock } {
@@ -1012,7 +978,7 @@ priv fn submit_generation(
     let cancel_b = cancel_a.share()
     let prompt_tokens = prompt_ids.len()
 
-    let eng_req = engine.EngineRequest.new(
+    let eng_req = engine.Request.new(
         move prompt_ids,
         max_new_tokens,
         sampling,
@@ -1108,7 +1074,7 @@ priv fn submit_generation(
     cancel_opt_job(move job_slot)
 
     if !registered {
-        engine.EngineRequest.drop_unused(move eng_req)
+        engine.Request.drop_unused(move eng_req)
         cancel_opt_job(move sse_job)
         return false
     }
@@ -1117,14 +1083,14 @@ priv fn submit_generation(
         .Ok(()) => ()
         .Err(.Full { item }) => {
             rollback_failed_enqueue(
-                flights, fid, defer_non_stream, move item, move sse_job,
+                flights, fid, move item, move sse_job,
                 Error.TooManyRequests { msg: "inference queue is full" },
             )
             return false
         }
         .Err(.Closed { item }) => {
             rollback_failed_enqueue(
-                flights, fid, defer_non_stream, move item, move sse_job,
+                flights, fid, move item, move sse_job,
                 Error.Internal { msg: "inference engine stopped" },
             )
             return false
@@ -1166,7 +1132,10 @@ priv fn prepare_chat_request(
         }
     }
     let active_tools = has_active_tools(cfg.protocol, chat_req)
-    let stream_parser = cfg.protocol.prepare_stream_parser(tok, chat_req.enable_thinking, active_tools, chat_req.stop.view_of())?
+    let stream_parser = cfg.protocol.prepare_stream_parser(tok, StreamOptions {
+        enable_thinking: chat_req.enable_thinking,
+        parse_tools: active_tools,
+    })?
     let matcher: Option<grammar.Matcher> = if !(chat_req.constraint is .None) {
         let vocab = std.sync.Shared.with_mutex(vocab_cache, { mut vc =>
             vc.get_or_init(tok)
@@ -1257,11 +1226,9 @@ priv fn prepare_completion_request(
 }
 
 priv fn remove_flight(flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>, fid: u64) {
-    std.sync.Shared.with_mutex(flights, { mut st =>
-        let _ = st.pending_preproc.remove(fid)
-        let (_, job) = remove_flight_item(mut st.items, fid, false)
-        cancel_opt_job(move job)
-    })
+    if take_flight(flights, fid) is .Some(f) {
+        flight_cancel_and_close(move f)
+    }
 }
 
 priv fn poll_deferred_non_stream_flights(
@@ -1272,33 +1239,27 @@ priv fn poll_deferred_non_stream_flights(
 ) -> u64 {
     let completed = 0u64
     std.sync.Shared.with_mutex(flights, { mut st =>
-        let any_done = false
-        for i in 0u64..st.items.len() {
+        let i = 0u64
+        while i < st.items.len() {
             if st.items[i].deferred_job.is_none() {
+                i += 1u64
                 continue
             }
-            if poll_deferred_flight(mut st.items[i], tok, model_id) is .Some(resp) {
-                let job_opt = std.mem.replace(mut st.items[i].deferred_job, Option<http.OffloadJob<http.Outcome>>.None)
-                if move job_opt is .Some(job) {
-                    let conn = job.conn()
-                    job.cancel()
-                    out.push(http.OffloadResult<http.Outcome> { conn, value: http.Outcome.Reply(move resp) })
-                    completed += 1u64
-                }
-                any_done = true
+            let .Some(resp) = poll_deferred_flight(mut st.items[i], tok, model_id) else {
+                i += 1u64
+                continue
             }
-        }
-        if !any_done {
-            return
-        }
-        let old = std.mem.replace(mut st.items, Vec.new_linear<FlightState>())
-        std.Vec.drain_with(move old, { move f =>
-            if !f.stream && f.deferred_job.is_none() {
-                flight_cancel_and_close(move f)
-            } else {
-                st.items.push_linear(move f)
+            // The last flight moves into this slot and still needs a turn.
+            let .Ok(f) = try st.items.swap_remove(i) else { assert false; break }
+            let job_opt = std.mem.replace(mut f.deferred_job, Option<http.OffloadJob<http.Outcome>>.None)
+            if move job_opt is .Some(job) {
+                let conn = job.conn()
+                job.cancel()
+                out.push(http.OffloadResult<http.Outcome> { conn, value: http.Outcome.Reply(move resp) })
+                completed += 1u64
             }
-        })
+            flight_cancel_and_close(move f)
+        }
     })
     completed
 }
@@ -1376,18 +1337,29 @@ priv fn llm_cleanup_drained(
     llm_release_opt_wake(move old_w)
 }
 
-priv fn llm_state_close(
+@derive(Copy)
+priv enum LlmDrain { Close, ReleaseReactor(u64) }
+
+priv fn llm_state_drain(
+    action: LlmDrain,
     state: std.sync.Mutex<LlmPoolState>,
     work_ch: std.sync.Channel<LlmWork>,
 ) -> (Option<http.OffloadQueue<http.Outcome>>, Option<http.OffloadWake>, Vec<LlmWork>) {
     std.sync.Mutex.with<LlmPoolState, (Option<http.OffloadQueue<http.Outcome>>, Option<http.OffloadWake>, Vec<LlmWork>)>(state, { mut st =>
-        st.closed = true
+        match action {
+            .Close => { st.closed = true }
+            .ReleaseReactor(rid) => {
+                if st.reactor_id != .Some(rid) {
+                    return (Option<http.OffloadQueue<http.Outcome>>.None, Option<http.OffloadWake>.None, Vec.new_linear<LlmWork>())
+                }
+            }
+        }
         st.reactor_id = .None
         st.immediate = []
         if st.queue is .Some(q) { q.close() }
         let old_q = std.mem.replace(mut st.queue, Option<http.OffloadQueue<http.Outcome>>.None)
         let old_w = std.mem.replace(mut st.wake, Option<http.OffloadWake>.None)
-        work_ch.close()
+        if action is .Close { work_ch.close() }
         let items = Vec.new_linear<LlmWork>()
         while true {
             match work_ch.try_recv() {
@@ -1399,10 +1371,10 @@ priv fn llm_state_close(
     })
 }
 
-priv fn llm_pool_close(p: LlmWorkerPool) {
+priv fn llm_pool_drain(p: LlmWorkerPool, action: LlmDrain) {
     let (old_q, old_w, drained): (Option<http.OffloadQueue<http.Outcome>>, Option<http.OffloadWake>, Vec<LlmWork>) =
         std.sync.Shared.with<LlmPoolInner, (Option<http.OffloadQueue<http.Outcome>>, Option<http.OffloadWake>, Vec<LlmWork>)>(p.inner, { inn =>
-            llm_state_close(inn.state, inn.work_ch)
+            llm_state_drain(action, inn.state, inn.work_ch)
         })
     llm_cleanup_drained(move old_q, move old_w, move drained)
 }
@@ -1473,39 +1445,6 @@ priv fn llm_pool_wake(p: LlmWorkerPool) {
         w.signal()
         w.release()
     }
-}
-
-priv fn llm_state_release_reactor(
-    state: std.sync.Mutex<LlmPoolState>,
-    work_ch: std.sync.Channel<LlmWork>,
-    rid: u64,
-) -> (Option<http.OffloadQueue<http.Outcome>>, Option<http.OffloadWake>, Vec<LlmWork>) {
-    std.sync.Mutex.with<LlmPoolState, (Option<http.OffloadQueue<http.Outcome>>, Option<http.OffloadWake>, Vec<LlmWork>)>(state, { mut st =>
-        if st.reactor_id != Option<u64>.Some(rid) {
-            return (Option<http.OffloadQueue<http.Outcome>>.None, Option<http.OffloadWake>.None, Vec.new_linear<LlmWork>())
-        }
-        st.reactor_id = .None
-        st.immediate = []
-        if st.queue is .Some(q) { q.close() }
-        let old_q = std.mem.replace(mut st.queue, Option<http.OffloadQueue<http.Outcome>>.None)
-        let old_w = std.mem.replace(mut st.wake, Option<http.OffloadWake>.None)
-        let items = Vec.new_linear<LlmWork>()
-        while true {
-            match work_ch.try_recv() {
-                .Ok(w) => items.push_linear(move w)
-                .Err(_) => break
-            }
-        }
-        (move old_q, move old_w, move items)
-    })
-}
-
-priv fn llm_pool_release_reactor(p: LlmWorkerPool, rid: u64) {
-    let (old_q, old_w, drained): (Option<http.OffloadQueue<http.Outcome>>, Option<http.OffloadWake>, Vec<LlmWork>) =
-        std.sync.Shared.with<LlmPoolInner, (Option<http.OffloadQueue<http.Outcome>>, Option<http.OffloadWake>, Vec<LlmWork>)>(p.inner, { inn =>
-            llm_state_release_reactor(inn.state, inn.work_ch, rid)
-        })
-    llm_cleanup_drained(move old_q, move old_w, move drained)
 }
 
 priv fn llm_state_enqueue_immediate(
@@ -1676,7 +1615,7 @@ priv fn llm_worker_loop(
     cfg: LlmPreprocConfig,
     tok: tokenizer.Tokenizer,
     token_cache: tokenizer.TokenCache,
-    cmd_tx: std.sync.Sink<engine.EngineRequest>,
+    cmd_tx: std.sync.Sink<engine.Request>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
     vocab_cache: std.sync.Shared<std.sync.Mutex<VocabCache>>,
 ) needs { std.sys.Clock, std.sys.Fs } {
@@ -1724,7 +1663,7 @@ priv fn llm_pool_run(
     cfg_shared: std.sync.Shared<LlmPreprocConfig>,
     tok_shared: std.sync.Shared<tokenizer.Tokenizer>,
     token_cache: tokenizer.TokenCache,
-    cmd_tx: std.sync.Sink<engine.EngineRequest>,
+    cmd_tx: std.sync.Sink<engine.Request>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
     vocab_cache: std.sync.Shared<std.sync.Mutex<VocabCache>>,
 ) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
@@ -1757,7 +1696,7 @@ priv fn llm_pool_run(
             std.tasks.Task.join_ok<()>(move t)
         }
     }
-    llm_pool_close(pool)
+    llm_pool_drain(pool, .Close)
 }
 
 /// Composite WorkerLane isolating LLM CPU preprocessing (and deferred non-streaming replies)
@@ -1799,7 +1738,7 @@ priv layer PerfuseWorkerLane(
     }
 
     fn release_reactor(reactor_id: u64) {
-        llm_pool_release_reactor(llm_pool, reactor_id)
+        llm_pool_drain(llm_pool, .ReleaseReactor(reactor_id))
         if asr_enabled {
             http.WorkerLane.release_reactor(reactor_id)
         }
@@ -1927,9 +1866,9 @@ priv layer OpenAiExchange(
     }
 
     fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
-        let _ = try head.headers.set("Access-Control-Allow-Origin", "*")
-        let _ = try head.headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-        let _ = try head.headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        assert (try head.headers.set("Access-Control-Allow-Origin", "*")).is_ok()
+        assert (try head.headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type")).is_ok()
+        assert (try head.headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")).is_ok()
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -1969,22 +1908,22 @@ priv layer OpenAiExchange(
 
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
         let fid = flight.raw()
-        std.sync.Shared.with_mutex(flights, { mut st =>
-            let found = false
-            let res = http.PullStep.Done
+        let wake = false
+        let (step, detached) = std.sync.Shared.with_mutex(flights, { mut st =>
             for i in 0u64..st.items.len() {
-                if st.items[i].id == fid {
-                    found = true
-                    res = pull_flight(mut st.items[i], tok, model_id, llm_pool, mut out)
-                    break
+                if st.items[i].id != fid { continue }
+                let step = pull_flight(mut st.items[i], tok, model_id, mut out)
+                if step is .Done || step is .Abort {
+                    return (step, (try st.items.swap_remove(i)).ok())
                 }
+                wake = st.items[i].abort_pending
+                return (step, Option<FlightState>.None)
             }
-            if found && (res is http.PullStep.Done || res is http.PullStep.Abort) {
-                let (_, job) = remove_flight_item(mut st.items, fid, false)
-                cancel_opt_job(move job)
-            }
-            res
+            (http.PullStep.Abort, Option<FlightState>.None)
         })
+        if wake { llm_pool_wake(llm_pool) }
+        if move detached is .Some(f) { flight_cancel_and_close(move f) }
+        step
     }
 
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
@@ -2064,7 +2003,7 @@ priv fn run_llm_reactor(
     tok_shared: std.sync.Shared<tokenizer.Tokenizer>,
     tok_copy: tokenizer.Tokenizer,
     token_cache: tokenizer.TokenCache,
-    tx: std.sync.Sink<engine.EngineRequest>,
+    tx: std.sync.Sink<engine.Request>,
     stats: std.sync.Shared<std.sync.Mutex<DraftStats>>,
     health: std.sync.Shared<std.sync.Mutex<EngineHealthState>>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
@@ -2120,7 +2059,7 @@ priv fn run_llm_reactor(
         live.close()
         std.tasks.Task.join_ok<()>(move t_infer)
         std.tasks.Task.join_ok<()>(move t_live)
-        llm_pool_close(llm_pool)
+        llm_pool_drain(llm_pool, .Close)
         std.tasks.Task.join_ok<()>(move t_llm)
         run_err
     }
@@ -2139,7 +2078,7 @@ priv fn run_reactor_with_protocol(
     max_queue: u64,
     tok_shared: std.sync.Shared<tokenizer.Tokenizer>,
     token_cache: tokenizer.TokenCache,
-    tx: std.sync.Sink<engine.EngineRequest>,
+    tx: std.sync.Sink<engine.Request>,
     stats: std.sync.Shared<std.sync.Mutex<DraftStats>>,
     health: std.sync.Shared<std.sync.Mutex<EngineHealthState>>,
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
@@ -2217,7 +2156,7 @@ pub fn serve_on_signals(
     move model: core.LoadedModel,
     tok: tokenizer.Tokenizer,
     move signals: std.sys.SignalWatcher,
-    opts: ServerOptions,
+    options: ServerOptions,
 ) needs {
     std.sys.Fs,
     std.sys.Net,
@@ -2229,56 +2168,56 @@ pub fn serve_on_signals(
     core.ModelRunner,
     asr.Backend,
 } fails { core.EngineError } {
-    let defaults = opts.defaults
-    let asr_enabled = opts.asr_enabled
+    let defaults = options.defaults
+    let asr_enabled = options.asr_enabled
     let protocol = ChatProtocol.from_meta(model.meta)
     let image_input = if model.supports_images() && model.meta.vision is .Some(v) {
-        Option<ImageInput>.Some(ImageInput { token: v.image_token_id, limit: opts.image_limit })
+        Option<ImageInput>.Some(ImageInput { token: v.image_token_id, limit: options.image_limit })
     } else { Option<ImageInput>.None }
     let kv_cap = model.num_kv_blocks.to_u64() * model.block_size.to_u64()
     let effective_max_seq = std.num.min(model.meta.config.max_seq_len.to_u64(), kv_cap).to_u32()
-    let prefix = engine.prefix_caching_enabled(model, opts.engine_cfg)
+    let prefix = engine.prefix_caching_enabled(model, options.engine_cfg)
     let model_vocab_size = model.meta.config.vocab_size
     let model_eos = model.meta.eos_token_ids.clone()
     // Configure and validate the unified state pool once before binding the HTTP socket.
     let prepared = try {
-        engine.PreparedEngine.prepare(move model, opts.engine_cfg)?
+        engine.PreparedEngine.prepare(move model, options.engine_cfg)?
     } catch {
         e => {
             std.sys.Signals.close(move signals) ?? ()
             fail e
         }
     }
-    let image_dir = std.sync.Shared.new(opts.image_dir.clone())
+    let image_dir = std.sync.Shared.new(options.image_dir.clone())
     defer std.sync.Shared.release(move image_dir)
     let model_created = now_unix_secs()
-    let addr = if opts.host_any { http.ANY_ADDR } else { http.LOOPBACK }
+    let addr = if options.host_any { http.ANY_ADDR } else { http.LOOPBACK }
     let (srv, handle) = try {
         http.BoundServer.bind(http.ServerConfig {
             addr,
-            port: opts.port,
+            port: options.port,
             // Multipart bodies are buffered before worker admission. Bound the uploading connections too.
-            max_conns: if asr_enabled { std.u64.saturating_add(opts.max_queue, ASR_EXTRA_CONNECTIONS) } else { 0u64 },
+            max_conns: if asr_enabled { std.u64.saturating_add(options.max_queue, ASR_EXTRA_CONNECTIONS) } else { 0u64 },
             config: http.Config { max_body: CONTROL_ROUTE_MAX_BODY },
-            drain_ms: opts.drain_ms,
+            drain_ms: options.drain_ms,
         })?
     } catch {
         std.sys.IoError { .. } => {
             engine.PreparedEngine.close(move prepared)
             std.sys.Signals.close(move signals) ?? ()
-            fail core.EngineError.Io { msg: "failed to bind port ${opts.port}" }
+            fail core.EngineError.Io { msg: "failed to bind port ${options.port}" }
         }
     }
     defer http.ServerHandle.release(move handle)
 
     let bound_port = srv.port()
-    let host_str = if opts.host_any { "0.0.0.0" } else { "127.0.0.1" }
-    let trace_timing = opts.trace_timing
-    let max_queue = opts.max_queue
+    let host_str = if options.host_any { "0.0.0.0" } else { "127.0.0.1" }
+    let trace_timing = options.trace_timing
+    let max_queue = options.max_queue
     let default_sampling = defaults.sampling
     let max_tok_str = if defaults.max_tokens is .Some(n) { "$n" } else { "${DEFAULT_CHAT_MAX_TOKENS}/${DEFAULT_COMPLETION_MAX_TOKENS}" }
-    std.sys.Stdio.eprintln("perfuse: listening on http://${host_str}:${bound_port} (model=${opts.model_id}, max_seq_len=${effective_max_seq}, active_kv_tokens=${kv_cap}, max_concurrent=${opts.engine_cfg.max_concurrent}, asr=${asr_enabled}, max_batched_tokens=${opts.engine_cfg.max_num_batched_tokens}, max_queue=${max_queue}, prefix_caching=$prefix, host_l2_tokens=${opts.engine_cfg.host_cache_tokens}, temperature=${default_sampling.temperature}, top_p=${default_sampling.top_p}, top_k=${default_sampling.top_k}, seed=${default_sampling.seed}, max_tokens=$max_tok_str)")
-    let cmd_ch = std.sync.Channel.new<engine.EngineRequest>(max_queue)
+    std.sys.Stdio.eprintln("perfuse: listening on http://${host_str}:${bound_port} (model=${options.model_id}, max_seq_len=${effective_max_seq}, active_kv_tokens=${kv_cap}, max_concurrent=${options.engine_cfg.max_concurrent}, asr=${asr_enabled}, max_batched_tokens=${options.engine_cfg.max_num_batched_tokens}, max_queue=${max_queue}, prefix_caching=$prefix, host_l2_tokens=${options.engine_cfg.host_cache_tokens}, temperature=${default_sampling.temperature}, top_p=${default_sampling.top_p}, top_k=${default_sampling.top_k}, seed=${default_sampling.seed}, max_tokens=$max_tok_str)")
+    let cmd_ch = std.sync.Channel.new<engine.Request>(max_queue)
     let cmd_tx = cmd_ch.sink()
     defer std.sync.Sink.release(move cmd_tx)
     let wake_handle = handle.share()
@@ -2300,7 +2239,7 @@ pub fn serve_on_signals(
     }
     defer std.sync.Channel.close_drain(move sig_ch, { move w => std.sys.Signals.close(move w) ?? () })
 
-    let model_id_shared = std.sync.Shared.new(opts.model_id.clone())
+    let model_id_shared = std.sync.Shared.new(options.model_id.clone())
     defer std.sync.Shared.release(move model_id_shared)
     let tok_shared = std.sync.Shared.new(tok.clone())
     defer std.sync.Shared.release(move tok_shared)
@@ -2309,7 +2248,7 @@ pub fn serve_on_signals(
     let model_eos_shared = std.sync.Shared.new(model_eos)
     defer std.sync.Shared.release(move model_eos_shared)
 
-    let meter = std.sync.Shared.new_mutex(DraftStats { enabled: opts.engine_cfg.record_draft_stats })
+    let meter = std.sync.Shared.new_mutex(DraftStats { enabled: options.engine_cfg.record_draft_stats })
     defer std.sync.Shared.release_mutex(move meter)
     let health = engine_health_new(true, prepared.is_healthy(), "")
     defer std.sync.Shared.release_mutex(move health)
@@ -2390,7 +2329,7 @@ pub fn serve_on_signals(
             out_err
         }
         // Main thread owns PreparedEngine + CUDA context until HTTP reactor exits and closes cmd_tx.
-        provide { HttpNotifier(wake_handle, meter, health, opts.trace_timing) } {
+        provide { HttpNotifier(wake_handle, meter, health, options.trace_timing) } {
             engine.PreparedEngine.run(move prepared, move cmd_ch)
         }
         match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_http) {

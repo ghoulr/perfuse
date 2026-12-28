@@ -21,7 +21,7 @@ shareable extern service CudaFfi {
     fn asr_poll(handle: u64, mut tokens: [u32], mut count: u32) -> i32 = "perfuse_cuda_asr_poll"
     fn asr_cancel(handle: u64) -> i32 = "perfuse_cuda_asr_cancel"
     fn asr_destroy(handle: u64) = "perfuse_cuda_asr_destroy"
-    fn create(cfg: core.ModelConfig, mut out_handle: u64) -> i32 = "perfuse_cuda_create"
+    fn create(config: core.ModelConfig, mut out_handle: u64) -> i32 = "perfuse_cuda_create"
     fn configure_draft(handle: u64, vocab_size: u32) -> i32 = "perfuse_cuda_configure_draft"
     fn configure_exl3(handle: u64) -> i32 = "perfuse_cuda_configure_exl3"
     fn configure_qwen4(handle: u64, config: core.Qwen4Config, model_dir: [u8]) -> i32 = "perfuse_cuda_configure_qwen4"
@@ -156,18 +156,6 @@ shareable extern service CudaFfi {
         handle: u64,
         layer_mask: u64,
     ) -> i32 = "perfuse_cuda_configure_qwen4_hidden_export"
-    fn save_prefix_snapshot(
-        handle: u64,
-        seq_id: u64,
-        prefix_len: u32,
-        tail_tokens: [u32],
-    ) -> i32 = "perfuse_cuda_qwen4_save_prefix_snapshot"
-    fn restore_prefix_snapshot(
-        handle: u64,
-        seq_id: u64,
-        prefix_len: u32,
-    ) -> i32 = "perfuse_cuda_qwen4_restore_prefix_snapshot"
-    fn clear_prefix_snapshot(handle: u64) = "perfuse_cuda_qwen4_clear_prefix_snapshot"
     fn state_pool_configure(
         handle: u64,
         host_kv_tokens: u64,
@@ -233,17 +221,23 @@ shareable extern service CudaFfi {
 }
 
 priv fn fetch_last_error() -> str needs { CudaFfi } {
-    let buf: Vec<u8> = Vec.with_capacity(512u64)
-    for _ in 0u64..512u64 {
-        buf.push(0u8)
-    }
-    let n = CudaFfi.last_error(mut buf.items.slice_mut(0u64, 512u64))
-    let clamped = std.num.min(n, 512u64)
+    let buf: [u8; 512] = [0u8; 512]
+    let n = CudaFfi.last_error(mut buf)
     try {
-        std.text.from_utf8_slice(buf.view_of()[0u64..clamped])?
+        std.text.from_utf8_slice(buf[0u64..n])?
     } catch {
         std.Malformed { .. } => "cuda backend error (non-utf8 message)"
     }
+}
+
+priv fn check_cuda(code: i32) needs { CudaFfi } fails { core.EngineError } {
+    if code != 0i32 { fail core.EngineError.Backend { msg: fetch_last_error() } }
+}
+
+// Polling and optional operations also return non-negative status values.
+priv fn cuda_status(code: i32) -> i32 needs { CudaFfi } fails { core.EngineError } {
+    if code < 0i32 { fail core.EngineError.Backend { msg: fetch_last_error() } }
+    code
 }
 
 priv fn check_quantization(raw: str, fp8: u8) fails { core.EngineError } {
@@ -274,9 +268,7 @@ priv fn decode_transfer_status(code: i32) -> core.TransferStatus {
 
 priv fn report_memory(handle: u64) needs { CudaFfi, std.sys.Stdio } fails { core.EngineError } {
     let info = MemoryInfo {}
-    if CudaFfi.memory_info(handle, mut info) != 0i32 {
-        fail core.EngineError.Backend { msg: fetch_last_error() }
-    }
+    check_cuda(CudaFfi.memory_info(handle, mut info))?
     let mib = 1048576u64
     std.sys.Stdio.eprintln("perfuse: GPU after loading: free_mib=${info.free_bytes / mib}, total_mib=${info.total_bytes / mib}")
     if info.embed_bytes > 0u64 {
@@ -289,10 +281,7 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
     fn init_model(meta: core.ModelMeta) -> u64 fails { core.EngineError } {
         check_quantization(meta.quantization_config, meta.config.use_fp8)?
         let handle = 0u64
-        let rc = CudaFfi.create(meta.config, mut handle)
-        if rc != 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
+        check_cuda(CudaFfi.create(meta.config, mut handle))?
         errdefer CudaFfi.destroy(handle)
         if !meta.quantization_config.is_empty() && CudaFfi.configure_exl3(handle) != 0i32 {
             fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
@@ -371,10 +360,7 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
     }
 
     fn load_dflash2_weight(handle: u64, name: [u8], dtype: core.DType, shape: [i64], data: [u8]) fails { core.EngineError } {
-        let rc = CudaFfi.load_dflash2_weight(handle, name, dtype.code(), shape, data)
-        if rc != 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
+        check_cuda(CudaFfi.load_dflash2_weight(handle, name, dtype.code(), shape, data))?
     }
 
     fn supports_images(handle: u64) -> bool { CudaFfi.supports_images(handle) != 0i32 }
@@ -382,39 +368,27 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
     fn vision_workspace_growth(handle: u64, tokens: u32) -> u64 { CudaFfi.vision_workspace_growth(handle, tokens) }
 
     fn can_encode_image(handle: u64) -> bool fails { core.EngineError } {
-        let rc = CudaFfi.can_encode_image(handle)
-        if rc < 0i32 { fail core.EngineError.Backend { msg: fetch_last_error() } }
-        rc != 0i32
+        cuda_status(CudaFfi.can_encode_image(handle))? != 0i32
     }
 
     fn encode_image(handle: u64, image: core.Image) -> u64 fails { core.EngineError } {
         let id = 0u64
-        if CudaFfi.encode_image(handle, image.bytes.view_of(), image.rows, image.cols, mut id) != 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
+        check_cuda(CudaFfi.encode_image(handle, image.bytes.view_of(), image.rows, image.cols, mut id))?
         id
     }
 
     fn image_ready(handle: u64, id: u64) -> bool fails { core.EngineError } {
-        let rc = CudaFfi.image_ready(handle, id)
-        if rc < 0i32 { fail core.EngineError.Backend { msg: fetch_last_error() } }
-        rc != 0i32
+        cuda_status(CudaFfi.image_ready(handle, id))? != 0i32
     }
 
     fn release_image(handle: u64, id: u64) { CudaFfi.release_image(handle, id) }
 
     fn load_weight(handle: u64, name: [u8], dtype: core.DType, shape: [i64], data: [u8]) fails { core.EngineError } {
-        let rc = CudaFfi.load_weight(handle, name, dtype.code(), shape, data)
-        if rc != 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
+        check_cuda(CudaFfi.load_weight(handle, name, dtype.code(), shape, data))?
     }
 
     fn finalize_model(handle: u64, num_kv_blocks: u32, block_size: u32) fails { core.EngineError } {
-        let rc = CudaFfi.finalize(handle, num_kv_blocks, block_size)
-        if rc != 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
+        check_cuda(CudaFfi.finalize(handle, num_kv_blocks, block_size))?
         report_memory(handle)?
     }
 
@@ -450,17 +424,12 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
             batch.mask_seq_offsets.view_of(),
             mut slot,
         )
-        if rc != 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
+        check_cuda(rc)?
         slot
     }
 
     fn collect_step(handle: u64, slot: u32, mut out_tokens: [u32]) fails { core.EngineError } {
-        let rc = CudaFfi.collect_step(handle, slot, mut out_tokens)
-        if rc != 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
+        check_cuda(CudaFfi.collect_step(handle, slot, mut out_tokens))?
     }
 
     fn last_step_gpu_us(handle: u64) -> u64 {
@@ -511,10 +480,7 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
         drafts: u32,
     ) -> u32 fails { core.EngineError } {
         let slot = 0u32
-        let rc = CudaFfi.submit_mtp_round(handle, seq_id, anchor, position, blocks, drafts, mut slot)
-        if rc != 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
+        check_cuda(CudaFfi.submit_mtp_round(handle, seq_id, anchor, position, blocks, drafts, mut slot))?
         slot
     }
 
@@ -525,10 +491,7 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
     ) -> core.MtpResult fails { core.EngineError } {
         let count = 0u32
         let ready = 0u32
-        let rc = CudaFfi.collect_mtp_round(handle, slot, mut out_tokens, mut count, mut ready)
-        if rc != 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
+        check_cuda(CudaFfi.collect_mtp_round(handle, slot, mut out_tokens, mut count, mut ready))?
         core.MtpResult { count, suffix_ready: ready != 0u32 }
     }
 
@@ -546,9 +509,7 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
             mut proposals,
             mut slot,
         )
-        if rc != 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
+        check_cuda(rc)?
         slot
     }
 
@@ -563,9 +524,7 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
         let rc = CudaFfi.collect_speculative_round(
             handle, slot, masks, mut out_tokens, mut out_counts, mut out_suffix_ready,
         )
-        if rc != 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
+        check_cuda(rc)?
     }
 
     fn configure_hidden_export(handle: u64, layer_mask: u64) fails { core.EngineError } {
@@ -588,57 +547,23 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
         let rc = CudaFfi.seed_penalty_state(
             handle, seq_id, seen_tokens, gen_tokens, if reset_first { 1u8 } else { 0u8 },
         )
-        if rc != 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
+        check_cuda(rc)?
     }
 
     fn release_seq(handle: u64, seq_id: u64) {
         CudaFfi.release_seq(handle, seq_id)
     }
 
-    fn save_prefix_snapshot(
-        handle: u64,
-        seq_id: u64,
-        prefix_len: u32,
-        tail_tokens: [u32],
-    ) -> bool fails { core.EngineError } {
-        let rc = CudaFfi.save_prefix_snapshot(handle, seq_id, prefix_len, tail_tokens)
-        if rc < 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
-        rc != 0i32
-    }
-
-    fn restore_prefix_snapshot(
-        handle: u64,
-        seq_id: u64,
-        prefix_len: u32,
-    ) fails { core.EngineError } {
-        let rc = CudaFfi.restore_prefix_snapshot(handle, seq_id, prefix_len)
-        if rc != 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
-    }
-
-    fn clear_prefix_snapshot(handle: u64) {
-        CudaFfi.clear_prefix_snapshot(handle)
-    }
-
     fn configure_state_pool(handle: u64, config: core.StatePoolConfig) fails { core.EngineError } {
         let rc = CudaFfi.state_pool_configure(
             handle, config.host_kv_tokens, config.max_gpu_checkpoints, config.max_host_checkpoints
         )
-        if rc != 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
+        check_cuda(rc)?
     }
 
     fn state_pool_info(handle: u64) -> core.StatePoolInfo fails { core.EngineError } {
         let info = core.StatePoolInfo {}
-        if CudaFfi.state_pool_info(handle, mut info) != 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
+        check_cuda(CudaFfi.state_pool_info(handle, mut info))?
         info
     }
 
@@ -649,9 +574,7 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
         tail_tokens: [u32],
     ) -> u64 fails { core.EngineError } {
         let ckpt_id = 0u64
-        if CudaFfi.checkpoint_save(handle, seq_id, prefix_len, tail_tokens, mut ckpt_id) != 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
+        check_cuda(CudaFfi.checkpoint_save(handle, seq_id, prefix_len, tail_tokens, mut ckpt_id))?
         ckpt_id
     }
 
@@ -662,39 +585,23 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
         prefix_len: u32,
         tail_tokens: [u32],
     ) fails { core.EngineError } {
-        if CudaFfi.checkpoint_restore(handle, ckpt_id, seq_id, prefix_len, tail_tokens) != 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
+        check_cuda(CudaFfi.checkpoint_restore(handle, ckpt_id, seq_id, prefix_len, tail_tokens))?
     }
 
     fn offload_checkpoint_async(handle: u64, ckpt_id: u64) -> bool fails { core.EngineError } {
-        let rc = CudaFfi.checkpoint_offload_async(handle, ckpt_id)
-        if rc < 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
-        rc != 0i32
+        cuda_status(CudaFfi.checkpoint_offload_async(handle, ckpt_id))? != 0i32
     }
 
     fn load_checkpoint_async(handle: u64, ckpt_id: u64) fails { core.EngineError } {
-        if CudaFfi.checkpoint_load_async(handle, ckpt_id) != 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
+        check_cuda(CudaFfi.checkpoint_load_async(handle, ckpt_id))?
     }
 
     fn poll_checkpoint(handle: u64, ckpt_id: u64) -> core.TransferStatus fails { core.EngineError } {
-        let rc = CudaFfi.checkpoint_poll(handle, ckpt_id)
-        if rc < 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
-        decode_transfer_status(rc)
+        decode_transfer_status(cuda_status(CudaFfi.checkpoint_poll(handle, ckpt_id))?)
     }
 
     fn sync_checkpoint(handle: u64, ckpt_id: u64) -> core.TransferStatus fails { core.EngineError } {
-        let rc = CudaFfi.checkpoint_sync(handle, ckpt_id)
-        if rc < 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
-        decode_transfer_status(rc)
+        decode_transfer_status(cuda_status(CudaFfi.checkpoint_sync(handle, ckpt_id))?)
     }
 
     fn free_checkpoint(handle: u64, ckpt_id: u64) {
@@ -715,9 +622,7 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
 
     fn trim_working_pool(handle: u64, keep_slots: u32) -> u64 fails { core.EngineError } {
         let freed = 0u64
-        if CudaFfi.trim_working_pool(handle, keep_slots, mut freed) != 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
+        check_cuda(CudaFfi.trim_working_pool(handle, keep_slots, mut freed))?
         freed
     }
 
@@ -726,9 +631,7 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
         src_blocks: [u32],
         dst_blocks: [u32],
     ) fails { core.EngineError } {
-        if CudaFfi.kv_copy_blocks(handle, src_blocks, dst_blocks) != 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
+        check_cuda(CudaFfi.kv_copy_blocks(handle, src_blocks, dst_blocks))?
     }
 
     fn offload_kv_pages_async(
@@ -738,9 +641,7 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
         mut out_gens: [u64],
     ) -> u64 fails { core.EngineError } {
         let op_id = 0u64
-        if CudaFfi.kv_offload_async(handle, gpu_blocks, host_slots, mut out_gens, mut op_id) != 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
+        check_cuda(CudaFfi.kv_offload_async(handle, gpu_blocks, host_slots, mut out_gens, mut op_id))?
         op_id
     }
 
@@ -751,26 +652,16 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
         gpu_blocks: [u32],
     ) -> u64 fails { core.EngineError } {
         let op_id = 0u64
-        if CudaFfi.kv_load_async(handle, host_slots, expected_gens, gpu_blocks, mut op_id) != 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
+        check_cuda(CudaFfi.kv_load_async(handle, host_slots, expected_gens, gpu_blocks, mut op_id))?
         op_id
     }
 
     fn poll_kv_transfer(handle: u64, op_id: u64) -> i32 fails { core.EngineError } {
-        let rc = CudaFfi.kv_transfer_poll(handle, op_id)
-        if rc < 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
-        rc
+        cuda_status(CudaFfi.kv_transfer_poll(handle, op_id))?
     }
 
     fn sync_kv_transfer(handle: u64, op_id: u64) -> bool fails { core.EngineError } {
-        let rc = CudaFfi.kv_transfer_sync(handle, op_id)
-        if rc < 0i32 {
-            fail core.EngineError.Backend { msg: fetch_last_error() }
-        }
-        rc != 0i32
+        cuda_status(CudaFfi.kv_transfer_sync(handle, op_id))? != 0i32
     }
 
     fn free_host_kv_slots(handle: u64, host_slots: [u32], expected_gens: [u64]) {

@@ -1,7 +1,7 @@
 namespace engine
 
 /// Decoupled wake callback so `pkg/engine` has zero dependency on `pkg/http`.
-pub service EngineNotifier {
+pub service Notifier {
     fn wake()
     fn draft_round(_drafted: u32, _accepted: u32) {}
     fn health_changed(_alive: bool, _model_healthy: bool, _reason: str) {}
@@ -12,7 +12,7 @@ pub service EngineNotifier {
     fn log_timing(_line: str) {}
 }
 
-pub layer NoopNotifier: EngineNotifier {
+pub layer NoopNotifier: Notifier {
     fn wake() {}
 }
 
@@ -22,7 +22,7 @@ pub enum TokenEvent {
     Failed { msg: str }
 }
 
-pub linear struct EngineRequest {
+pub linear struct Request {
     pub prepare_ns: u64 = 0u64
     pub ready_ns: u64 = 0u64
     pub prompt_ids: Vec<u32>
@@ -35,7 +35,7 @@ pub linear struct EngineRequest {
     pub tx: std.sync.Sink<TokenEvent>
 }
 
-pub fn EngineRequest.new(
+pub fn Request.new(
     move prompt_ids: Vec<u32>,
     max_new_tokens: u32,
     sampling: core.SamplingParams,
@@ -44,8 +44,8 @@ pub fn EngineRequest.new(
     move images: Vec<core.Image> = [],
     move grammar: Option<grammar.Matcher> = .None,
     move prefix_hints: Vec<u64> = [],
-) -> EngineRequest {
-    EngineRequest {
+) -> Request {
+    Request {
         prompt_ids,
         images,
         prefix_hints,
@@ -57,8 +57,8 @@ pub fn EngineRequest.new(
     }
 }
 
-pub fn EngineRequest.drop_unused(move req: EngineRequest) {
-    let EngineRequest { grammar: g, cancel, tx, .. } = move req
+pub fn Request.drop_unused(move req: Request) {
+    let Request { grammar: g, cancel, tx, .. } = move req
     if move g is .Some(m) { grammar.Matcher.close(move m) }
     std.sync.Shared.release_atomic(move cancel)
     std.sync.Sink.release(move tx)
@@ -80,7 +80,7 @@ priv const GROUPED_PREFILL_MACRO_TOKENS: u64 = 16384u64
 priv const GROUPED_PREFILL_MIN_MICRO_TOKENS: u64 = 1024u64
 
 @derive(Copy)
-pub struct EngineConfig {
+pub struct Config {
     pub prefix_caching: bool = true
     pub max_concurrent: u32 = DEFAULT_CONCURRENT
     pub host_cache_tokens: u64 = DEFAULT_HOST_CACHE_TOKENS
@@ -95,7 +95,8 @@ pub struct EngineConfig {
 
 /// Computes the final pool capacity reached by sequential 1-slot-at-a-time growth
 /// (`0->1->2->4`, then `+2` per step) matching `qwen4::Engine::get_or_alloc_seq`.
-pub fn projected_pool_capacity(cur: u32, needed: u32) -> u32 {
+pub fn projected_pool_capacity(cur: u32, needed: u32) -> u32
+ensures { capacity => capacity >= cur && capacity >= needed } {
     if needed <= cur {
         return cur
     }
@@ -133,25 +134,18 @@ pub fn admissible_concurrency(
     live_running: u64,
     info: core.WorkingPoolInfo,
     max_concurrent: u32,
-) -> u64 {
+) -> u64
+ensures { limit => limit <= max_concurrent.to_u64() && (max_concurrent == 0 || limit > 0) } {
     let hard_cap = max_concurrent.to_u64()
-    if hard_cap == 0u64 {
-        return 0u64
-    }
-    if info.telemetry_state == 0u32 {
+    if live_running >= hard_cap || info.telemetry_state == 0 {
         return hard_cap
     }
-    let floor = std.num.min(hard_cap, std.num.max(1u64, live_running))
+    let floor = std.num.max(1u64, live_running)
     if info.telemetry_state != 1u32 {
         return floor
     }
     let allowed = floor
-    let start = std.num.max(2u64, live_running + 1u64)
-    if start > hard_cap {
-        return allowed
-    }
-    let s = start
-    while s <= hard_cap {
+    for s in floor + 1..=hard_cap {
         if s <= info.pool_capacity.to_u64() {
             if info.free_vram_bytes < VRAM_MIN_HEADROOM_BYTES {
                 break
@@ -170,13 +164,12 @@ pub fn admissible_concurrency(
             }
         }
         allowed = s
-        s += 1u64
     }
     allowed
 }
 
-pub fn prefix_caching_enabled(model: core.LoadedModel, cfg: EngineConfig) -> bool {
-    cfg.prefix_caching && model.meta.config.use_fp8 == 0u8
+pub fn prefix_caching_enabled(model: core.LoadedModel, config: Config) -> bool {
+    config.prefix_caching && model.meta.config.use_fp8 == 0u8
 }
 
 // ============================================================================
@@ -185,7 +178,7 @@ pub fn prefix_caching_enabled(model: core.LoadedModel, cfg: EngineConfig) -> boo
 
 priv linear struct InflightKvOffload {
     ticket: core.KvTransferTicket
-    ops: Vec<kv.KvOffloadOp>
+    ops: Vec<kv.OffloadOp>
     gens: Vec<u64>
 }
 
@@ -231,7 +224,7 @@ priv linear struct EngineCache {
     vision_bytes_per_token: u64
 }
 
-priv fn host_anchor_backing_tokens(model: core.LoadedModel, cfg: EngineConfig) -> u64 {
+priv fn host_anchor_backing_tokens(model: core.LoadedModel, cfg: Config) -> u64 {
     let tiered_tokens = if model.is_tiered_kv() {
         model.num_kv_blocks.to_u64() * model.block_size.to_u64()
     } else {
@@ -242,23 +235,23 @@ priv fn host_anchor_backing_tokens(model: core.LoadedModel, cfg: EngineConfig) -
 
 pub fn configure_model_state_pool(
     model: core.LoadedModel,
-    cfg: EngineConfig,
+    config: Config,
 ) -> core.StatePoolInfo needs { core.ModelRunner } fails { core.EngineError } {
-    if !prefix_caching_enabled(model, cfg) {
+    if !prefix_caching_enabled(model, config) {
         return core.StatePoolInfo {}
     }
-    if !kv.host_cache_tokens_valid(cfg.host_cache_tokens, model.block_size) {
+    if !kv.host_cache_tokens_valid(config.host_cache_tokens, model.block_size) {
         fail core.EngineError.InvalidConfig {
-            msg: "host_cache_tokens ${cfg.host_cache_tokens} exceeds uint32 page limit for block_size ${model.block_size}"
+            msg: "host_cache_tokens ${config.host_cache_tokens} exceeds uint32 page limit for block_size ${model.block_size}"
         }
     }
     if !model.supports_state_pool() {
         return core.StatePoolInfo {}
     }
-    let host_backing_tokens = host_anchor_backing_tokens(model, cfg)
+    let host_backing_tokens = host_anchor_backing_tokens(model, config)
     let policy = core.PrefixCachePolicy.for_model(model.meta, host_backing_tokens)
     let pool_cfg = core.StatePoolConfig {
-        host_kv_tokens: cfg.host_cache_tokens,
+        host_kv_tokens: config.host_cache_tokens,
         max_gpu_checkpoints: policy.max_gpu_anchors,
         max_host_checkpoints: policy.max_host_anchors,
     }
@@ -276,7 +269,7 @@ pub fn compute_kv_l1_vram_bytes(info: core.StatePoolInfo, num_kv_blocks: u32) ->
     info.kv_page_bytes_gpu * num_kv_blocks.to_u64()
 }
 
-priv fn cache_init(model: core.LoadedModel, cfg: EngineConfig) -> EngineCache needs { core.ModelRunner } fails { core.EngineError } {
+priv fn cache_init(model: core.LoadedModel, cfg: Config) -> EngineCache needs { core.ModelRunner } fails { core.EngineError } {
     let has_state_pool = model.supports_state_pool()
     let prefix_enabled = prefix_caching_enabled(model, cfg)
     let host_backing_tokens = if prefix_enabled { host_anchor_backing_tokens(model, cfg) } else { 0u64 }
@@ -431,11 +424,7 @@ priv fn EngineCache.poll_ckpt_offloads(mut cache: EngineCache, model: core.Loade
         for i in 0u64..cache.checkpoints.len() {
             if cache.checkpoints[i].id == item.ckpt_id {
                 found = true
-                status = try {
-                    model.poll_checkpoint(cache.checkpoints[i])?
-                } catch {
-                    _ => core.TransferStatus.Failed
-                }
+                status = model.poll_checkpoint(cache.checkpoints[i]) ?? core.TransferStatus.Failed
                 break
             }
         }
@@ -453,25 +442,27 @@ priv fn EngineCache.finish_kv_offload(
     move item: InflightKvOffload,
     model: core.LoadedModel,
 ) -> bool needs { core.ModelRunner } {
+    let ok = retire_kv_offload(mut cache.radix, move item, model)
+    if !ok { cache.bg_kv_offload_paused = true }
+    ok
+}
+
+priv fn retire_kv_offload(
+    mut radix: kv.RadixStateCache,
+    move item: InflightKvOffload,
+    model: core.LoadedModel,
+) -> bool needs { core.ModelRunner } {
     let InflightKvOffload { ticket, ops, gens } = move item
-    let ok: bool = try {
-        model.sync_kv_transfer(move ticket)?
-    } catch {
-        _ => false
-    }
-    if !ok {
-        cache.bg_kv_offload_paused = true
-    }
-    for i in 0u64..ops.len() {
-        let g = if ok && i < gens.len() { gens[i] } else { 0u64 }
-        let _ = cache.radix.complete_kv_offload(ops[i].node_id, ok, g)
+    let ok = model.sync_kv_transfer(move ticket) ?? false
+    for i in 0..ops.len() {
+        let _ = radix.complete_kv_offload(ops[i].node_id, ok, if ok { gens[i] } else { 0 })
     }
     ok
 }
 
 priv fn EngineCache.start_kv_offload(
     mut cache: EngineCache,
-    move ops: Vec<kv.KvOffloadOp>,
+    move ops: Vec<kv.OffloadOp>,
     model: core.LoadedModel,
 ) -> bool needs { core.ModelRunner } {
     let gpu_blks: Vec<u32> = Vec.with_capacity(ops.len())
@@ -482,18 +473,12 @@ priv fn EngineCache.start_kv_offload(
         host_slots.push(op.host_slot)
         out_gens.push(0u64)
     }
-    let ticket_opt: Option<core.KvTransferTicket> = try {
-        Option<core.KvTransferTicket>.Some(
-            model.offload_kv_pages_async(
-                gpu_blks.view_of(),
-                host_slots.view_of(),
-                mut out_gens.items.slice_mut(0u64, ops.len()),
-            )?
-        )
-    } catch {
-        _ => Option<core.KvTransferTicket>.None
-    }
-    if move ticket_opt is .Some(ticket) {
+    let transfer = try model.offload_kv_pages_async(
+        gpu_blks.view_of(),
+        host_slots.view_of(),
+        mut out_gens.items.slice_mut(0, ops.len()),
+    )
+    if move transfer is .Ok(ticket) {
         cache.inflight_kv_offloads.push_linear(InflightKvOffload {
             ticket: move ticket,
             ops,
@@ -517,11 +502,7 @@ priv fn EngineCache.start_ckpt_offload(
     let started = false
     for i in 0u64..cache.checkpoints.len() {
         if cache.checkpoints[i].id == ckpt_id {
-            started = try {
-                model.offload_checkpoint_async(cache.checkpoints[i])?
-            } catch {
-                _ => false
-            }
+            started = model.offload_checkpoint_async(cache.checkpoints[i]) ?? false
             break
         }
     }
@@ -550,12 +531,8 @@ priv fn EngineCache.poll_async_transfers(mut cache: EngineCache, model: core.Loa
     if !cache.inflight_kv_offloads.is_empty() {
         let old = std.mem.replace(mut cache.inflight_kv_offloads, Vec.new_linear<InflightKvOffload>())
         std.Vec.drain_with(move old, { move item =>
-            let status: i32 = try {
-                model.poll_kv_transfer(item.ticket)?
-            } catch {
-                _ => 2i32
-            }
-            if status == 0i32 {
+            // A poll failure still requires synchronizing the owned ticket.
+            if (try model.poll_kv_transfer(item.ticket)) is .Ok(0) {
                 cache.inflight_kv_offloads.push_linear(move item)
             } else {
                 let _ = cache.finish_kv_offload(move item, model)
@@ -569,21 +546,11 @@ priv fn EngineCache.poll_async_transfers(mut cache: EngineCache, model: core.Loa
     cache.apply_evictions(deferred, model)
 }
 
-priv fn EngineCache.sync_one_kv_offload(mut cache: EngineCache, model: core.LoadedModel) -> (bool, bool) needs { core.ModelRunner } {
-    if cache.inflight_kv_offloads.is_empty() { return (false, false) }
-    let old = std.mem.replace(mut cache.inflight_kv_offloads, Vec.new_linear<InflightKvOffload>())
-    let done = false
-    let sync_ok = false
-    std.Vec.drain_with(move old, { move item =>
-        if !done {
-            done = true
-            sync_ok = cache.finish_kv_offload(move item, model)
-        } else {
-            cache.inflight_kv_offloads.push_linear(move item)
-        }
-    })
+priv fn EngineCache.sync_one_kv_offload(mut cache: EngineCache, model: core.LoadedModel) -> bool needs { core.ModelRunner } {
+    let .Some(item) = cache.inflight_kv_offloads.try_remove(0) else { return false }
+    let ok = cache.finish_kv_offload(move item, model)
     cache.apply_evictions(cache.radix.drain_deferred_evictions(), model)
-    (done, sync_ok)
+    ok
 }
 
 /// Proactively initiates non-blocking L1->L2 KV and checkpoint offloads below low-watermark
@@ -637,11 +604,7 @@ priv fn EngineCache.finish_synced_ckpt_offload(
     for i in 0u64..cache.checkpoints.len() {
         if cache.checkpoints[i].id == item.ckpt_id {
             found = true
-            status = try {
-                model.sync_checkpoint(cache.checkpoints[i])?
-            } catch {
-                _ => core.TransferStatus.Failed
-            }
+            status = model.sync_checkpoint(cache.checkpoints[i]) ?? core.TransferStatus.Failed
             break
         }
     }
@@ -650,12 +613,7 @@ priv fn EngineCache.finish_synced_ckpt_offload(
 }
 
 priv fn EngineCache.sync_one_ckpt_offload(mut cache: EngineCache, model: core.LoadedModel) -> bool needs { core.ModelRunner } {
-    if cache.inflight_ckpt_offloads.is_empty() { return false }
-    let old = std.mem.replace(mut cache.inflight_ckpt_offloads, [])
-    let item = old[0]
-    for i in 1u64..old.len() {
-        cache.inflight_ckpt_offloads.push(old[i])
-    }
+    let .Some(item) = cache.inflight_ckpt_offloads.try_remove(0) else { return false }
     cache.finish_synced_ckpt_offload(item, model)
     true
 }
@@ -665,19 +623,13 @@ priv fn EngineCache.sync_ckpt_offload_by_id(
     target_ckpt_id: u64,
     model: core.LoadedModel,
 ) -> bool needs { core.ModelRunner } {
-    if cache.inflight_ckpt_offloads.is_empty() { return false }
-    let old = std.mem.replace(mut cache.inflight_ckpt_offloads, [])
-    let target: Option<InflightCkptOffload> = .None
-    for item in old {
-        if target.is_none() && item.ckpt_id == target_ckpt_id {
-            target = .Some(item)
-        } else {
-            cache.inflight_ckpt_offloads.push(item)
-        }
+    for i in 0..cache.inflight_ckpt_offloads.len() {
+        if cache.inflight_ckpt_offloads[i].ckpt_id != target_ckpt_id { continue }
+        let .Some(item) = cache.inflight_ckpt_offloads.try_remove(i) else { return false }
+        cache.finish_synced_ckpt_offload(item, model)
+        return true
     }
-    let .Some(item) = target else { return false }
-    cache.finish_synced_ckpt_offload(item, model)
-    true
+    false
 }
 
 priv fn EngineCache.has_available_gpu_blocks(
@@ -722,7 +674,7 @@ priv fn EngineCache.alloc_gpu_blocks(
         while cache.radix.free_gpu_count() < need {
             if !cache.inflight_kv_offloads.is_empty() {
                 let before = cache.radix.free_gpu_count()
-                let (_, ok) = cache.sync_one_kv_offload(model)
+                let ok = cache.sync_one_kv_offload(model)
                 if ok && cache.radix.free_gpu_count() > before {
                     continue
                 }
@@ -756,7 +708,7 @@ priv fn EngineCache.alloc_gpu_blocks(
             }
             if cache.start_kv_offload(move ops, model) {
                 let before = cache.radix.free_gpu_count()
-                let (_, ok) = cache.sync_one_kv_offload(model)
+                let ok = cache.sync_one_kv_offload(model)
                 if !ok || cache.radix.free_gpu_count() <= before {
                     l2_write_failed = true
                     if !cache.drop_one_evictable_gpu_leaf(model) {
@@ -854,14 +806,14 @@ priv fn EngineCache.reclaim_idle_images(
     released
 }
 
-priv fn EngineCache.prepare_vram_for_vision(mut cache: EngineCache, bytes: u64, model: core.LoadedModel, workspace: u64) -> bool needs { core.ModelRunner, EngineNotifier } {
+priv fn EngineCache.prepare_vram_for_vision(mut cache: EngineCache, bytes: u64, model: core.LoadedModel, workspace: u64) -> bool needs { core.ModelRunner, Notifier } {
     if !cache.vision_cache_enabled { return false }
     cache.poll_async_transfers(model)
     // The feature ledger excludes transient media scratch and decoder workspaces.
     // Even an already admitted sequence can start a new image under pressure.
     let info = model.working_pool_info()
-    if EngineNotifier.trace_plans() {
-        EngineNotifier.log_timing("perfuse: media_mem free=${info.free_vram_bytes} workspace=$workspace output=$bytes slots=${info.pool_capacity} ckpt=${cache.ledger.gpu_checkpoints_used} idle_ckpt=${cache.ledger.pooled_free_gpu_checkpoints}")
+    if Notifier.trace_plans() {
+        Notifier.log_timing("perfuse: media_mem free=${info.free_vram_bytes} workspace=$workspace output=$bytes slots=${info.pool_capacity} ckpt=${cache.ledger.gpu_checkpoints_used} idle_ckpt=${cache.ledger.pooled_free_gpu_checkpoints}")
     }
     let reclaim = 0u64
     let target = VRAM_CONCURRENCY_RESERVE_BYTES + bytes + workspace
@@ -888,6 +840,8 @@ priv fn EngineCache.prepare_vram_for_vision(mut cache: EngineCache, bytes: u64, 
 }
 
 priv fn cache_close(move cache: EngineCache, model: core.LoadedModel) needs { core.ModelRunner } {
+    // Retire transfers through the same completion paths as normal operation.
+    while cache.sync_one_ckpt_offload(model) {}
     let EngineCache {
         radix,
         img_cache,
@@ -904,8 +858,7 @@ priv fn cache_close(move cache: EngineCache, model: core.LoadedModel) needs { co
         }
     })
     std.Vec.drain_with(move inflight_kv_offloads, { move item =>
-        let InflightKvOffload { ticket, .. } = move item
-        let _ = try model.sync_kv_transfer(move ticket)
+        let _ = retire_kv_offload(mut radix, move item, model)
     })
     std.Vec.drain_with(move checkpoints, { move lease =>
         model.free_checkpoint(move lease)
@@ -963,7 +916,7 @@ priv linear struct SeqState {
     timing: RequestTiming = RequestTiming {}
     bypass_skips: u32 = 0u32
     cached_tokens: u64 = 0u64
-    pending_events: Vec<TokenEvent> = []
+    pending_events: std.VecDeque<TokenEvent> = std.VecDeque.new()
     pending_finish: bool = false
     commit_on_finish: bool = false
     resources_released: bool = false
@@ -993,7 +946,7 @@ priv fn ensure_media_spans(mut s: SeqState) {
             start: img.start,
             rows: img.rows,
             cols: img.cols,
-            fingerprint: kv.ContentFingerprint.of_bytes(img.bytes.view_of()),
+            fingerprint: kv.ContentFingerprint.from_bytes(img.bytes.view_of()),
         })
     }
 }
@@ -1068,42 +1021,17 @@ priv fn is_cancelled(cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
     std.sync.Shared.with<std.sync.Atomic<bool>, bool>(cancel, { a => a.load(std.sync.Ordering.Acquire) })
 }
 
-priv fn try_send_event_checked(tx: std.sync.Sink<TokenEvent>, move ev: TokenEvent) -> (SendOutcome, Option<TokenEvent>) {
-    match tx.try_send(move ev) {
-        .Ok(()) => (.Sent, .None)
-        .Err(.Full { item }) => (.Full, .Some(item))
-        .Err(.Closed { item: _ }) => (.Closed, .None)
-    }
-}
-
 priv fn flush_pending_events(mut s: SeqState) -> (SendOutcome, bool) {
-    if s.pending_events.is_empty() {
-        return (.Sent, false)
-    }
-    let old = std.mem.replace(mut s.pending_events, [])
     let sent_any = false
-    let n = old.len()
-    let i = 0u64
-    while i < n {
-        let ev = old[i].clone()
-        let (outcome, back) = try_send_event_checked(s.tx, move ev)
-        match outcome {
-            .Sent => {
-                sent_any = true
-                i += 1u64
-            }
-            .Full => {
-                if back is .Some(item) {
-                    s.pending_events.push(move item)
-                }
-                i += 1u64
-                while i < n {
-                    s.pending_events.push(old[i].clone())
-                    i += 1u64
-                }
+    while s.pending_events.pop_front() is .Some(ev) {
+        match s.tx.try_send(move ev) {
+            .Ok(()) => sent_any = true
+            .Err(.Full { item }) => {
+                s.pending_events.push_front(move item)
                 return (.Full, sent_any)
             }
-            .Closed => {
+            .Err(.Closed { .. }) => {
+                s.pending_events.clear()
                 return (.Closed, sent_any)
             }
         }
@@ -1113,38 +1041,16 @@ priv fn flush_pending_events(mut s: SeqState) -> (SendOutcome, bool) {
 
 priv fn enqueue_or_send(mut s: SeqState, move ev: TokenEvent) -> (SendOutcome, bool) {
     if !s.pending_events.is_empty() {
-        let (flushed, sent_any) = flush_pending_events(mut s)
-        match flushed {
-            .Closed => return (.Closed, sent_any)
-            .Full => {
-                s.pending_events.push(move ev)
-                return (.Full, sent_any)
-            }
-            .Sent => {
-                let (outcome, back) = try_send_event_checked(s.tx, move ev)
-                match outcome {
-                    .Sent => return (.Sent, true)
-                    .Full => {
-                        if back is .Some(item) {
-                            s.pending_events.push(move item)
-                        }
-                        return (.Full, sent_any)
-                    }
-                    .Closed => return (.Closed, sent_any)
-                }
-            }
-        }
+        s.pending_events.push_back(move ev)
+        return flush_pending_events(mut s)
     }
-    let (outcome, back) = try_send_event_checked(s.tx, move ev)
-    match outcome {
-        .Sent => (.Sent, true)
-        .Full => {
-            if back is .Some(item) {
-                s.pending_events.push(move item)
-            }
+    match s.tx.try_send(move ev) {
+        .Ok(()) => (.Sent, true)
+        .Err(.Full { item }) => {
+            s.pending_events.push_back(move item)
             (.Full, false)
         }
-        .Closed => (.Closed, false)
+        .Err(.Closed { .. }) => (.Closed, false)
     }
 }
 
@@ -1302,7 +1208,7 @@ priv fn seq_finish_or_queue(
     commit_cache: bool,
     mut cache: EngineCache,
     model: core.LoadedModel,
-) -> (Option<SeqState>, bool) needs { core.ModelRunner, EngineNotifier } {
+) -> (Option<SeqState>, bool) needs { core.ModelRunner, Notifier } {
     let idle_gpu = s.gpu_idle()
     let sent_any = false
     let keep_for_events = false
@@ -1325,7 +1231,7 @@ priv fn seq_finish_or_queue(
     } else {
         if timing_active(s.timing) {
             if ev is .Some(TokenEvent.Failed { msg }) {
-                EngineNotifier.log_timing("perfuse: failed seq=${s.seq_id} pos=${s.num_computed} error=$msg")
+                Notifier.log_timing("perfuse: failed seq=${s.seq_id} pos=${s.num_computed} error=$msg")
             }
             emit_seq_timing(mut s, timing_status_of_event(ev, is_cancelled(s.cancel)))
         }
@@ -1367,7 +1273,7 @@ priv fn flush_waiting_pending(
     mut waiting: Vec<SeqState>,
     mut cache: EngineCache,
     model: core.LoadedModel,
-) -> bool needs { core.ModelRunner, EngineNotifier } {
+) -> bool needs { core.ModelRunner, Notifier } {
     let has_pending = for i in 0u64..waiting.len() {
         if !waiting[i].pending_events.is_empty() { break true }
     } else { false }
@@ -1402,7 +1308,7 @@ priv fn flush_running_pending(
     mut running: Vec<SeqState>,
     mut cache: EngineCache,
     model: core.LoadedModel,
-) -> bool needs { core.ModelRunner, EngineNotifier } {
+) -> bool needs { core.ModelRunner, Notifier } {
     let has_pending = for i in 0u64..running.len() {
         if !running[i].pending_events.is_empty() || running[i].pending_finish ||
             (running[i].gpu_idle() && is_cancelled(running[i].cancel)) { break true }
@@ -1447,13 +1353,13 @@ priv fn flush_running_pending(
     sent_any
 }
 
-priv fn enqueue(move request: EngineRequest, mut waiting: Vec<SeqState>, mut seq_id: u64) needs { EngineNotifier } {
-    let EngineRequest { prepare_ns, ready_ns, prompt_ids, images, prefix_hints, max_new_tokens, sampling, grammar, cancel, tx } = move request
+priv fn enqueue(move request: Request, mut waiting: Vec<SeqState>, mut seq_id: u64) needs { Notifier } {
+    let Request { prepare_ns, ready_ns, prompt_ids, images, prefix_hints, max_new_tokens, sampling, grammar, cancel, tx } = move request
     let prompt_len = prompt_ids.len()
     let (total_mrope_delta, last_media_end) = compute_image_mrope_bounds(images.view_of())
-    let timing = timing_start(EngineNotifier.timing_now_ns())
+    let timing = timing_start(Notifier.timing_now_ns())
     if timing.enqueued_ns > 0u64 && ready_ns > 0u64 {
-        EngineNotifier.log_timing("perfuse: ingress seq=$seq_id prepare_ns=$prepare_ns ready_ns=$ready_ns enqueue_ns=${timing.enqueued_ns}")
+        Notifier.log_timing("perfuse: ingress seq=$seq_id prepare_ns=$prepare_ns ready_ns=$ready_ns enqueue_ns=${timing.enqueued_ns}")
     }
     waiting.push_linear(SeqState {
         seq_id,
@@ -1477,11 +1383,11 @@ priv fn enqueue(move request: EngineRequest, mut waiting: Vec<SeqState>, mut seq
 }
 
 priv fn drain_new_requests(
-    cmd_rx: std.sync.Channel<EngineRequest>,
+    cmd_rx: std.sync.Channel<Request>,
     mut waiting: Vec<SeqState>,
     mut next_seq_id: u64,
     block_wait: bool,
-) -> bool needs { EngineNotifier } {
+) -> bool needs { Notifier } {
     if block_wait {
         let req = try {
             cmd_rx.recv()?
@@ -1490,7 +1396,9 @@ priv fn drain_new_requests(
         }
         enqueue(move req, mut waiting, mut next_seq_id)
     }
-    while true {
+    // Probe once past the snapshot for channel closure. Continuous producers
+    // must yield to GPU retirement even when every freed slot is refilled.
+    for _ in 0..=cmd_rx.len() {
         match cmd_rx.try_recv() {
             .Ok(req) => enqueue(move req, mut waiting, mut next_seq_id)
             .Err(.Empty) => break
@@ -1504,7 +1412,7 @@ priv fn filter_cancelled(
     mut queue: Vec<SeqState>,
     mut cache: EngineCache,
     model: core.LoadedModel,
-) needs { core.ModelRunner, EngineNotifier } {
+) needs { core.ModelRunner, Notifier } {
     if queue.is_empty() {
         return
     }
@@ -1678,7 +1586,7 @@ priv fn apply_multimodal_plan(mut s: SeqState, matched_tokens: u64, mut cache: E
     s.next_image_idx = first_unready
 }
 
-priv fn abort_vision_encode(mut s: SeqState, mut cache: EngineCache, msg: str) needs { EngineNotifier } {
+priv fn abort_vision_encode(mut s: SeqState, mut cache: EngineCache, msg: str) needs { Notifier } {
     retire_encoding(mut s, mut cache)
     if s.encoding_reserved {
         cache.ledger.release_vision(s.encoding_bytes)
@@ -1688,7 +1596,7 @@ priv fn abort_vision_encode(mut s: SeqState, mut cache: EngineCache, msg: str) n
     s.encoding_bytes = 0u64
     s.record_error(msg)
     if timing_in_vision(s.timing) {
-        timing_end_vision(mut s.timing, EngineNotifier.timing_now_ns())
+        timing_end_vision(mut s.timing, Notifier.timing_now_ns())
     }
 }
 
@@ -1698,12 +1606,12 @@ priv fn launch_next_vision(
     mut s: SeqState,
     mut cache: EngineCache,
     model: core.LoadedModel,
-) -> bool needs { core.ModelRunner, EngineNotifier } {
+) -> bool needs { core.ModelRunner, Notifier } {
     if s.media_pending || s.pending_error.is_some() || s.next_image_idx >= s.images.len() {
         return false
     }
     if timing_active(s.timing) && !timing_in_vision(s.timing) {
-        timing_begin_vision(mut s.timing, EngineNotifier.timing_now_ns())
+        timing_begin_vision(mut s.timing, Notifier.timing_now_ns())
     }
     let i = s.next_image_idx
     if cache.vision_cache_enabled {
@@ -1804,7 +1712,7 @@ priv fn should_sync_pending_ckpt(
 
 priv fn peek_reusable_prefix_tokens(s: SeqState, cache: EngineCache) -> u64 {
     let units = s.cached_units.view_of()
-    if !cache.policy.needs_state_anchor() { return cache.radix.peek_matched_tokens(units, false, false) }
+    if !cache.policy.needs_state_anchor() { return cache.radix.peek_matched_tokens(units, false, .StrictPrefix) }
     let probe = cache.radix.probe_checkpoint_prefix(units)
     let direct = if isolate_short_prefix(s, cache, probe.kv_lcp_tokens, probe.matched_tokens) { 0u64 } else { probe.matched_tokens }
     let min_req = std.num.max(cache.policy.min_fork_tokens, direct + 1u64)
@@ -1841,7 +1749,7 @@ priv fn match_published_chunk_start(
     let rows = probe.rows
     if rows == 0u32 { return (move lease, 0u32) }
     s.cached_units[0] = .ChunkStart { token_id, rows }
-    let alt = cache.radix.match_prefix(s.cached_units.view_of(), true, false)
+    let alt = cache.radix.match_prefix(s.cached_units.view_of(), true, .StrictPrefix)
     s.cached_units[0] = original
     if alt.matched_tokens < min_req {
         cache.radix.release_lease(move alt)
@@ -1903,7 +1811,7 @@ priv fn admit_prefix_cache(
             }
         }
     }
-    let lease = cache.radix.match_prefix(s.cached_units.view_of(), need_anchor, false)
+    let lease = cache.radix.match_prefix(s.cached_units.view_of(), need_anchor, .StrictPrefix)
 
     let adopted_chunk_rows = 0u32
     if need_anchor {
@@ -1999,17 +1907,15 @@ priv fn admit_prefix_cache(
             host_slots.push(item.1)
             expected_gens.push(item.2)
         }
-        let load_ok: bool = try {
+        let load = try {
             let ticket = model.load_kv_pages_async(
                 host_slots.view_of(),
                 expected_gens.view_of(),
                 dst_blks.view_of(),
             )?
             model.sync_kv_transfer(move ticket)?
-        } catch {
-            _ => false
         }
-        if !load_ok {
+        if !(load is .Ok(true)) {
             for b in dst_blks { cache.radix.return_free_gpu_block(b) }
             let bad_node = lease.host_kv_nodes[0].0
             let fx = kv.EvictedResources {}
@@ -2054,26 +1960,12 @@ priv fn admit_prefix_cache(
         let status = core.TransferStatus.Failed
         for i in 0u64..cache.checkpoints.len() {
             if cache.checkpoints[i].id == cid {
-                let load_err = try {
-                    model.load_checkpoint_async(cache.checkpoints[i])?
-                    false
-                } catch {
-                    _ => true
-                }
-                if load_err {
+                if (try model.load_checkpoint_async(cache.checkpoints[i])).is_err() {
                     // Distinguish transient GPU memory/slot exhaustion (entry stays ReadyHost)
                     // from corrupt/incompatible host state (entry transitions to Failed).
-                    status = try {
-                        model.poll_checkpoint(cache.checkpoints[i])?
-                    } catch {
-                        _ => core.TransferStatus.Failed
-                    }
+                    status = model.poll_checkpoint(cache.checkpoints[i]) ?? core.TransferStatus.Failed
                 } else {
-                    status = try {
-                        model.sync_checkpoint(cache.checkpoints[i])?
-                    } catch {
-                        _ => core.TransferStatus.Failed
-                    }
+                    status = model.sync_checkpoint(cache.checkpoints[i]) ?? core.TransferStatus.Failed
                 }
                 break
             }
@@ -2111,13 +2003,7 @@ priv fn admit_prefix_cache(
         }
         let old_tail = prefix_blks[prefix_blks.len() - 1u64]
         let new_tail = new_blks[0]
-        let copied: bool = try {
-            model.copy_kv_blocks([old_tail], [new_tail])?
-            true
-        } catch {
-            _ => false
-        }
-        if !copied {
+        if (try model.copy_kv_blocks([old_tail], [new_tail])).is_err() {
             cache.radix.return_free_gpu_block(new_tail)
             s.fork_capture_target = .None
             cache.radix.release_lease(move lease)
@@ -2139,12 +2025,7 @@ priv fn admit_prefix_cache(
         let restored = false
         for i in 0u64..cache.checkpoints.len() {
             if cache.checkpoints[i].id == cid {
-                restored = try {
-                    model.restore_checkpoint(cache.checkpoints[i], s.seq_id, tail.view_of())?
-                    true
-                } catch {
-                    _ => false
-                }
+                restored = (try model.restore_checkpoint(cache.checkpoints[i], s.seq_id, tail.view_of())).is_ok()
                 break
             }
         }
@@ -2260,26 +2141,22 @@ priv fn waiter_may_admit(
     avail >= min_needed
 }
 
-/// Returns the index of the first waiter that may currently be admitted, or `waiting.len()` if none.
+/// Returns the first eligible waiter, allowing bypass only when running work is stalled.
 priv fn first_admissible_waiter(
     mut waiting: Vec<SeqState>,
     running: Vec<SeqState>,
     cache: EngineCache,
     capacity: u64,
-    max_concurrent: u32,
-) -> u64 {
-    if waiting.is_empty() || running.len() >= max_concurrent.to_u64() {
-        return waiting.len()
-    }
+) -> Option<u64> {
     let stalled = running_all_stalled(running, capacity, cache)
     for i in 0u64..waiting.len() {
         if seq_backpressured(waiting[i]) { continue }
         if waiter_may_admit(mut waiting[i], running, cache, capacity) {
-            return i
+            return .Some(i)
         }
-        if !stalled { return waiting.len() }
+        if !stalled { return .None }
     }
-    waiting.len()
+    .None
 }
 
 priv fn decoding(s: SeqState) -> bool {
@@ -2310,7 +2187,7 @@ priv fn can_admit_more(running: Vec<SeqState>, admit_limit: u64, max_concurrent:
 priv fn effective_max_concurrent(
     running: Vec<SeqState>,
     model: core.LoadedModel,
-    cfg: EngineConfig,
+    cfg: Config,
     mut cache: EngineCache,
     try_trim_ckpt: bool,
 ) -> u64 needs { core.ModelRunner } {
@@ -2351,9 +2228,9 @@ priv fn waiter_work(mut s: SeqState, cache: EngineCache) -> u64 {
 priv fn prefill_budget(
     running: Vec<SeqState>,
     mut waiting: Vec<SeqState>,
-    first: u64,
+    first_admissible: Option<u64>,
     capacity: u64,
-    cfg: EngineConfig,
+    cfg: Config,
     admit_limit: u64,
     budget: u64,
     cache: EngineCache,
@@ -2363,7 +2240,8 @@ priv fn prefill_budget(
         if available == 0u64 { return 0u64 }
         if decoding(running[i]) && can_advance(running[i], capacity) { available -= 1u64 }
     }
-    if first >= waiting.len() || !can_admit_more(running, admit_limit, cfg.max_concurrent) {
+    let .Some(first) = first_admissible else { return available }
+    if !can_admit_more(running, admit_limit, cfg.max_concurrent) {
         return available
     }
     let slots = std.num.min(admit_limit - live_running_count(running), cfg.max_concurrent.to_u64() - running.len())
@@ -2527,7 +2405,8 @@ priv fn plan_prefill_step_tokens(
     matched: u64,
     max_take: u64,
     cache: EngineCache,
-) -> u64 {
+) -> u64
+ensures { take => take <= max_take && (max_take == 0 || take > 0) } {
     if !cache.prefix_enabled || s.generated_count > 0u32 || start >= s.prompt_len || max_take == 0u64 {
         return max_take
     }
@@ -2770,10 +2649,10 @@ priv fn schedule_running(
     mut budget: u64,
     capacity: u64,
     in_flight: bool,
-    cfg: EngineConfig,
+    cfg: Config,
     admit_limit: u64,
-    first_admissible: u64,
-) needs { core.ModelRunner, EngineNotifier } {
+    first_admissible: Option<u64>,
+) needs { core.ModelRunner, Notifier } {
     let victims = Vec.new_linear<SeqState>()
     let prefill = prefill_budget(running, mut waiting, first_admissible, capacity, cfg, admit_limit, budget, cache)
     let i = 0u64
@@ -2810,7 +2689,7 @@ priv fn schedule_running(
         } else {
             if pop_preemptible_victim(mut running) is .Some(victim) {
                 if timing_in_vision(victim.timing) {
-                    timing_end_vision(mut victim.timing, EngineNotifier.timing_now_ns())
+                    timing_end_vision(mut victim.timing, Notifier.timing_now_ns())
                 }
                 reset_kv(mut victim, mut cache, model)
                 victims.push_linear(move victim)
@@ -2828,15 +2707,11 @@ priv fn non_media_prefix_tokens(all_tokens: [u32], len: u64, spans: [kv.MediaSpa
     }
     let out: Vec<u32> = Vec.with_capacity(len)
     for pos in 0u64..len {
-        let in_media = false
-        for sp in spans {
+        let in_media = for sp in spans {
             let s0 = sp.start.to_u64()
             let s1 = s0 + (sp.rows * sp.cols).to_u64()
-            if pos >= s0 && pos < s1 {
-                in_media = true
-                break
-            }
-        }
+            if pos >= s0 && pos < s1 { break true }
+        } else { false }
         if !in_media {
             out.push(all_tokens[pos])
         }
@@ -2874,9 +2749,9 @@ priv fn admit_waiting(
     mut budget: u64,
     capacity: u64,
     admit_limit: u64,
-    cfg: EngineConfig,
+    cfg: Config,
     timing: core.StepTimeModel = core.StepTimeModel.new(),
-) -> bool needs { core.ModelRunner, EngineNotifier } {
+) -> bool needs { core.ModelRunner, Notifier } {
     let max_seqs = cfg.max_concurrent.to_u64()
     if waiting.is_empty() || live_running_count(running) >= admit_limit || running.len() >= max_seqs { return false }
     let sent = false
@@ -2976,7 +2851,7 @@ priv fn admit_waiting(
                         s.admitted_recorded = true
                         s.cached_tokens = std.num.min(start, n)
                         if timing_active(s.timing) {
-                            timing_on_admit(mut s.timing, EngineNotifier.timing_now_ns())
+                            timing_on_admit(mut s.timing, Notifier.timing_now_ns())
                         }
                     }
                     s.step_tokens = take.to_u32()
@@ -3073,7 +2948,7 @@ priv fn maybe_expand_grouped_prefill(
     mut running: Vec<SeqState>,
     mut cache: EngineCache,
     model: core.LoadedModel,
-    cfg: EngineConfig,
+    cfg: Config,
     waiting_empty: bool,
 ) needs { core.ModelRunner } {
     if !model.grouped_prefill || model.speculative_rounds() { return }
@@ -3231,19 +3106,19 @@ priv fn collect_and_observe(
     move pending: Option<core.StepTicket>,
     mut out: Vec<u32>,
     mut timing: core.StepTimeModel,
-) needs { core.ModelRunner, EngineNotifier } fails { core.EngineError } {
+) needs { core.ModelRunner, Notifier } fails { core.EngineError } {
     let .Some(ticket) = move pending else { return }
     let id = ticket.submit_ns
-    let start = if id > 0u64 { EngineNotifier.schedule_now_ns() } else { 0u64 }
+    let start = if id > 0u64 { Notifier.schedule_now_ns() } else { 0u64 }
     let (work, us) = collect(model, Option<core.StepTicket>.Some(move ticket), mut out)?
     if id > 0u64 {
-        let end = EngineNotifier.schedule_now_ns()
-        EngineNotifier.log_timing("perfuse: collect id=$id start_ns=$start end_ns=$end gpu_us=$us")
+        let end = Notifier.schedule_now_ns()
+        Notifier.log_timing("perfuse: collect id=$id start_ns=$start end_ns=$end gpu_us=$us")
     }
     if us == 0u64 { return }
     timing.observe(work.decode, work.prefill, us, work.decode_kv, work.prefill_kv())
-    if EngineNotifier.timing_now_ns() > 0u64 {
-        EngineNotifier.log_timing("perfuse: step d=${work.decode} p=${work.prefill} us=$us dkv=${work.decode_kv} pkv=${work.prefill_kv()}")
+    if Notifier.timing_now_ns() > 0u64 {
+        Notifier.log_timing("perfuse: step d=${work.decode} p=${work.prefill} us=$us dkv=${work.decode_kv} pkv=${work.prefill_kv()}")
     }
 }
 
@@ -3368,21 +3243,12 @@ priv fn capture_seq_checkpoint(
         return .NotCaptured
     }
     let tail = cache.policy.extract_state_context(s.all_tokens.view_of(), target_len)
-    let saved: Option<core.CheckpointLease> = try {
-        Option<core.CheckpointLease>.Some(
-            model.save_checkpoint(s.seq_id, target_len.to_u32(), tail.view_of())?
-        )
-    } catch {
-        _ => {
-            let freed = model.trim_checkpoint_gpu_pool(0u32)
-            cache.ledger.account_gpu_pool_trimmed(freed)
-            Option<core.CheckpointLease>.None
-        }
-    }
-    if move saved is .Some(lease) {
+    let saved = try model.save_checkpoint(s.seq_id, target_len.to_u32(), tail.view_of())
+    if move saved is .Ok(lease) {
         let _ = cache.ledger.reserve_checkpoint()
         return .Captured { lease: move lease }
     }
+    cache.ledger.account_gpu_pool_trimmed(model.trim_checkpoint_gpu_pool(0))
     .NotCaptured
 }
 
@@ -3573,7 +3439,7 @@ priv fn stage_pending_publishes(
             let skip_partial = if need_anchor {
                 !ckpt_exists || staged_ckpt.is_none()
             } else {
-                cache.radix.peek_matched_tokens(s.cached_units.view_of()[0u64..target_len], false, true) == target_len
+                cache.radix.peek_matched_tokens(s.cached_units.view_of()[0u64..target_len], false, .ExactAllowed) == target_len
             }
             if skip_partial {
                 if move staged_ckpt is .Some(lease) {
@@ -3756,11 +3622,11 @@ priv fn deliver_token(
     computed: u64,
     capacity: u64,
     allow_commit: bool,
-) -> (Option<SeqState>, bool) needs { core.ModelRunner, EngineNotifier } {
+) -> (Option<SeqState>, bool) needs { core.ModelRunner, Notifier } {
     let has_lookahead = !s.gpu_idle()
     s.generated_count += 1u32
     if timing_active(s.timing) && s.timing.first_token_ns == 0u64 {
-        timing_on_first_token(mut s.timing, EngineNotifier.timing_now_ns())
+        timing_on_first_token(mut s.timing, Notifier.timing_now_ns())
     }
     if model.meta.is_eos(id) {
         if has_lookahead {
@@ -3804,7 +3670,7 @@ priv fn fail_running(
     mut cache: EngineCache,
     model: core.LoadedModel,
     members: [u64],
-) -> bool needs { core.ModelRunner, EngineNotifier } {
+) -> bool needs { core.ModelRunner, Notifier } {
     let sent = false
     let failed = std.mem.replace(mut running, Vec.new_linear<SeqState>())
     let index = 0u64
@@ -3848,7 +3714,7 @@ priv fn retire(
     out: [u32],
     capacity: u64,
     submit_error: Option<str>,
-) -> bool needs { core.ModelRunner, EngineNotifier } {
+) -> bool needs { core.ModelRunner, Notifier } {
     // Validate constrained samples before committing staged prefixes in a single pass so
     // grammar-rejected steps never publish prefixes or leak staged checkpoints.
     validate_sampled_grammars(mut running, out)
@@ -3961,7 +3827,7 @@ priv fn drain_pending_step(
     mut pending: Option<core.StepTicket>,
     mut timing: core.StepTimeModel,
     capacity: u64,
-) -> (bool, bool) needs { core.ModelRunner, EngineNotifier } {
+) -> (bool, bool) needs { core.ModelRunner, Notifier } {
     let .Some(ticket) = std.mem.replace(mut pending, Option<core.StepTicket>.None) else {
         return (false, false)
     }
@@ -3997,7 +3863,7 @@ priv fn seq_spec_draft_width(
     per_seq_budget: u64,
     avail_kv_tokens: u64,
     capacity: u64,
-    cfg: EngineConfig,
+    cfg: Config,
     allow_wide_suffix: bool,
     anchor_target: Option<u64> = .None,
     dflash2_block_drafts: u32 = 0u32,
@@ -4085,7 +3951,7 @@ priv fn select_speculative_members(
     running: Vec<SeqState>,
     cache: EngineCache,
     capacity: u64,
-    cfg: EngineConfig,
+    cfg: Config,
 ) -> Vec<u64> {
     if cfg.mtp_draft_steps == 0u32 || cfg.max_num_batched_tokens < 2u32 {
         return []
@@ -4128,7 +3994,7 @@ priv fn plan_speculative_widths(
     members: [u64],
     cache: EngineCache,
     capacity: u64,
-    cfg: EngineConfig,
+    cfg: Config,
     dflash2_block_drafts: u32 = 0u32,
 ) -> Vec<u32> {
     let b = members.len()
@@ -4255,7 +4121,7 @@ priv fn finish_spec_seq(
     allow_commit: bool,
     mut cache: EngineCache,
     model: core.LoadedModel,
-) -> (Option<SeqState>, bool) needs { core.ModelRunner, EngineNotifier } {
+) -> (Option<SeqState>, bool) needs { core.ModelRunner, Notifier } {
     // GPU committed anchor + `out_tokens[qs .. qs + count - 1]`. Match that exact length for cache.
     if allow_commit {
         let end_j = if count > 0u64 { count - 1u64 } else { 0u64 }
@@ -4318,7 +4184,7 @@ priv fn run_speculative_round(
     widths: [u32],
     capacity: u64,
     record_stats: bool,
-) -> bool needs { core.ModelRunner, EngineNotifier } {
+) -> bool needs { core.ModelRunner, Notifier } {
     let b = members.len()
     assert b == widths.len() && b > 0u64
     for i in 0u64..b {
@@ -4398,7 +4264,7 @@ priv fn run_speculative_round(
     let proposal_count = if masked { total_rows - b } else { 0u64 }
     out_tokens.clear()
     for _ in 0u64..total_rows { out_tokens.push(0u32) }
-    let ticket: core.StepTicket = try {
+    let ticket = try {
         model.submit_speculative_round(spec_batch, mut out_tokens.items.slice_mut(0u64, proposal_count))?
     } catch {
         e => {
@@ -4464,7 +4330,7 @@ priv fn run_speculative_round(
             if running[members[i]].pending_error.is_some() { continue }
             let cnt = out_counts[i]
             let acc = if cnt > 0u32 { cnt - 1u32 } else { 0u32 }
-            EngineNotifier.draft_round(widths[i], acc)
+            Notifier.draft_round(widths[i], acc)
         }
     }
 
@@ -4581,10 +4447,10 @@ priv fn run_speculative_round(
             running.push_linear(move seq)
         }
     })
-    if EngineNotifier.trace_plans() {
+    if Notifier.trace_plans() {
         let ids = ""
         for member in spec_batch.seqs { ids.push("${member.seq_id},") }
-        EngineNotifier.log_timing("perfuse: verified members=$ids rows=$total_rows committed=$committed")
+        Notifier.log_timing("perfuse: verified members=$ids rows=$total_rows committed=$committed")
     }
     sent
 }
@@ -4595,8 +4461,7 @@ priv fn run_speculative_round(
 
 @derive(Copy)
 priv struct WaiterAdmission {
-    first: u64
-    has: bool
+    first: Option<u64>
     limit: u64
 }
 
@@ -4613,18 +4478,18 @@ priv fn refresh_waiter_admission(
     mut cache: EngineCache,
     model: core.LoadedModel,
     capacity: u64,
-    cfg: EngineConfig,
+    cfg: Config,
 ) -> WaiterAdmission needs { core.ModelRunner } {
     let hard_cap = cfg.max_concurrent.to_u64()
     if waiting.is_empty() || running.len() >= hard_cap || !has_unbackpressured_waiter(waiting) {
-        return WaiterAdmission { first: waiting.len(), has: false, limit: hard_cap }
+        return WaiterAdmission { first: .None, limit: hard_cap }
     }
     let limit = effective_max_concurrent(running, model, cfg, mut cache, true)
     if !can_admit_more(running, limit, cfg.max_concurrent) {
-        return WaiterAdmission { first: waiting.len(), has: false, limit }
+        return WaiterAdmission { first: .None, limit }
     }
-    let first = first_admissible_waiter(mut waiting, running, cache, capacity, cfg.max_concurrent)
-    WaiterAdmission { first, has: first < waiting.len(), limit }
+    let first = first_admissible_waiter(mut waiting, running, cache, capacity)
+    WaiterAdmission { first, limit }
 }
 
 @derive(Copy, Eq)
@@ -4655,9 +4520,9 @@ priv fn try_run_grouped_prefill(
     model: core.LoadedModel,
     mut cache: EngineCache,
     mut running: Vec<SeqState>,
-    cfg: EngineConfig,
+    cfg: Config,
     capacity: u64,
-) -> GroupedPrefillOutcome needs { core.ModelRunner, EngineNotifier } {
+) -> GroupedPrefillOutcome needs { core.ModelRunner, Notifier } {
     if running.len() != 1u64 || !model.is_tiered_kv() {
         return .Skipped
     }
@@ -4719,7 +4584,6 @@ priv fn try_run_grouped_prefill(
     let res: Result<Option<u32>, core.EngineError> = try {
         Result<Option<u32>, core.EngineError>.Ok(model.try_grouped_prefill(
             seq_id,
-            start == 0u64,
             running[0].all_tokens.view_of()[start..grouped_end],
             start.to_u32(),
             slot_mapping.view_of(),
@@ -4778,7 +4642,7 @@ priv fn try_run_grouped_prefill(
 priv fn step_once(
     model: core.LoadedModel,
     mut cache: EngineCache,
-    cfg: EngineConfig,
+    cfg: Config,
     mut waiting: Vec<SeqState>,
     mut running: Vec<SeqState>,
     mut batch: core.StepBatch,
@@ -4790,7 +4654,7 @@ priv fn step_once(
     mut timing: core.StepTimeModel,
     mut history: RoundHistory,
     allow_bg_offload: bool = true,
-) -> bool needs { core.ModelRunner, EngineNotifier } {
+) -> bool needs { core.ModelRunner, Notifier } {
     let capacity = std.num.min(
         model.meta.config.max_seq_len.to_u64(),
         cache.total_gpu_blocks.to_u64() * cache.block_size.to_u64(),
@@ -4812,7 +4676,7 @@ priv fn step_once(
     // Both modes use the main model. Drain only when switching to a round.
     if model.speculative_rounds() && cfg.mtp_draft_steps > 0u32 && cap >= 2u64 &&
         prefer_round(work, history, estimate, step_budget, decode_due) {
-        let switch_start = if (work.isolated && had_pending) || EngineNotifier.trace_plans() { EngineNotifier.schedule_now_ns() } else { 0u64 }
+        let switch_start = if (work.isolated && had_pending) || Notifier.trace_plans() { Notifier.schedule_now_ns() } else { 0u64 }
         let drained_woke = false
         if pending.is_some() {
             let (dw, had_err) = drain_pending_step(model, mut cache, mut running, mut out, mut pending, mut timing, capacity)
@@ -4823,21 +4687,21 @@ priv fn step_once(
             let f2 = flush_running_pending(mut running, mut cache, model)
             flushed = flushed || f2
             // Wake HTTP reactor immediately so the first prefill token flushes while GPU runs round 1.
-            if drained_woke || flushed { EngineNotifier.wake() }
+            if drained_woke || flushed { Notifier.wake() }
         }
         let members = select_speculative_members(running, cache, capacity, cfg)
         let widths = plan_speculative_widths(running, members.view_of(), cache, capacity, cfg, model.dflash2_block_drafts)
         if !widths.is_empty() {
-            let start = EngineNotifier.schedule_now_ns()
+            let start = Notifier.schedule_now_ns()
             let ran = run_speculative_round(
                 model, mut cache, mut running, members.view_of(), mut spec_batch,
                 mut out, mut spec_counts, mut spec_suffix,
                 widths.view_of(), capacity, cfg.record_draft_stats,
             )
-            let us = elapsed_ns(start, EngineNotifier.schedule_now_ns()) / 1000u64
+            let us = elapsed_ns(start, Notifier.schedule_now_ns()) / 1000u64
             let switch_us = if switch_start > 0u64 { elapsed_ns(switch_start, start) / 1000u64 } else { 0u64 }
-            if EngineNotifier.trace_plans() {
-                EngineNotifier.log_timing("perfuse: switch pending=$had_pending switch_us=$switch_us")
+            if Notifier.trace_plans() {
+                Notifier.log_timing("perfuse: switch pending=$had_pending switch_us=$switch_us")
                 trace_choice(work, "spec", step_budget, history.round_us, us)
             }
             observe_round(mut history, us, if work.isolated && had_pending { switch_us } else { 0u64 },
@@ -4859,7 +4723,7 @@ priv fn step_once(
     // Recurrent state restore, Host L2 transfer, and staged publish commits require an idle compute
     // stream before admitting waiters so newly verified prefixes are visible immediately.
     let drained_prefill_seq = 0u64
-    if cache.prefix_enabled && pending.is_some() && adm.has &&
+    if cache.prefix_enabled && pending.is_some() && adm.first.is_some() &&
         can_admit_more(running, adm.limit, cfg.max_concurrent) &&
         (cache.policy.needs_state_anchor() || cache.state_pool_ok || !cache.pending_staged.is_empty()) {
         for i in 0u64..running.len() {
@@ -4898,7 +4762,7 @@ priv fn step_once(
     }
     // Reclaim idle GPU checkpoint buffers and oversized working pools before admitting any queued
     // image request while idle under tight VRAM headroom (or broken telemetry).
-    if running.is_empty() && pending.is_none() && adm.has {
+    if running.is_empty() && pending.is_none() && adm.first.is_some() {
         let any_waiting_image = for i in 0u64..waiting.len() {
             if !seq_backpressured(waiting[i]) && !waiting[i].images.is_empty() { break true }
         } else { false }
@@ -4918,7 +4782,7 @@ priv fn step_once(
             }
         }
     }
-    let admitted_sent = if adm.has {
+    let admitted_sent = if adm.first.is_some() {
         admit_waiting(
             mut waiting, mut running, mut cache, model, mut budget, capacity,
             adm.limit, step_cfg, timing,
@@ -4951,9 +4815,9 @@ priv fn step_once(
     if work.decode == 0u64 || batch.work.decode > 0u64 {
         history.decode_wait_ns = 0u64
     } else if history.decode_wait_ns == 0u64 {
-        history.decode_wait_ns = EngineNotifier.schedule_now_ns()
+        history.decode_wait_ns = Notifier.schedule_now_ns()
     }
-    if EngineNotifier.trace_plans() && !batch.token_ids.is_empty() {
+    if Notifier.trace_plans() && !batch.token_ids.is_empty() {
         let predicted = estimate.estimate_step_us(batch.work.decode, batch.work.prefill)
         trace_choice(work, "ordinary", step_budget, predicted, 0u64)
     }
@@ -4962,14 +4826,14 @@ priv fn step_once(
         Option<core.StepTicket>.None
     } else {
         try {
-            let start = if EngineNotifier.trace_plans() { EngineNotifier.schedule_now_ns() } else { 0u64 }
+            let start = if Notifier.trace_plans() { Notifier.schedule_now_ns() } else { 0u64 }
             let ticket = model.submit_step(batch)?
             if start > 0u64 {
-                let end = EngineNotifier.schedule_now_ns()
+                let end = Notifier.schedule_now_ns()
                 ticket.submit_ns = start
                 let ids = ""
                 for id in batch.seq_ids { ids.push("$id,") }
-                EngineNotifier.log_timing("perfuse: submit id=$start end_ns=$end members=$ids")
+                Notifier.log_timing("perfuse: submit id=$start end_ns=$end members=$ids")
             }
             Option<core.StepTicket>.Some(move ticket)
         } catch {
@@ -5017,21 +4881,21 @@ priv fn step_once(
 pub linear struct PreparedEngine {
     priv model: core.LoadedModel
     priv cache: EngineCache
-    priv cfg: EngineConfig
+    priv cfg: Config
 }
 
 pub fn PreparedEngine.prepare(
     move model: core.LoadedModel,
-    cfg: EngineConfig,
+    config: Config,
 ) -> PreparedEngine needs { core.ModelRunner } fails { core.EngineError } {
     errdefer core.LoadedModel.close(move model)
-    if cfg.max_concurrent == 0u32 || cfg.max_num_batched_tokens == 0u32 {
+    if config.max_concurrent == 0u32 || config.max_num_batched_tokens == 0u32 {
         fail core.EngineError.InvalidConfig {
             msg: "max_concurrent and max_num_batched_tokens must be positive"
         }
     }
-    let cache = cache_init(model, cfg)?
-    PreparedEngine { model, cache, cfg }
+    let cache = cache_init(model, config)?
+    PreparedEngine { model, cache, cfg: config }
 }
 
 pub fn PreparedEngine.is_healthy(p: PreparedEngine) -> bool needs { core.ModelRunner } {
@@ -5048,15 +4912,15 @@ pub fn PreparedEngine.close(move p: PreparedEngine) needs { core.ModelRunner } {
 /// (GPU L1 + Host Pinned L2), and general speculative decoding until `cmd_rx` closes.
 pub fn run_engine_actor(
     move model: core.LoadedModel,
-    move cmd_rx: std.sync.Channel<EngineRequest>,
-    cfg: EngineConfig,
-) needs { core.ModelRunner, EngineNotifier } {
+    move cmd_rx: std.sync.Channel<Request>,
+    config: Config,
+) needs { core.ModelRunner, Notifier } {
     let prepared = try {
-        PreparedEngine.prepare(move model, cfg)?
+        PreparedEngine.prepare(move model, config)?
     } catch {
         e => {
-            std.sync.Channel.close_drain(move cmd_rx, { move req => EngineRequest.drop_unused(move req) })
-            EngineNotifier.health_changed(false, false, "engine init failed: $e")
+            std.sync.Channel.close_drain(move cmd_rx, { move req => Request.drop_unused(move req) })
+            Notifier.health_changed(false, false, "engine init failed: $e")
             return
         }
     }
@@ -5065,12 +4929,12 @@ pub fn run_engine_actor(
 
 pub fn PreparedEngine.run(
     move p: PreparedEngine,
-    move cmd_rx: std.sync.Channel<EngineRequest>,
-) needs { core.ModelRunner, EngineNotifier } {
+    move cmd_rx: std.sync.Channel<Request>,
+) needs { core.ModelRunner, Notifier } {
     let PreparedEngine { model, cache, cfg } = move p
-    defer EngineNotifier.health_changed(false, false, "engine actor stopped")
+    defer Notifier.health_changed(false, false, "engine actor stopped")
     defer core.LoadedModel.close(move model)
-    defer std.sync.Channel.close_drain(move cmd_rx, { move req => EngineRequest.drop_unused(move req) })
+    defer std.sync.Channel.close_drain(move cmd_rx, { move req => Request.drop_unused(move req) })
     defer cache_close(move cache, model)
     let waiting = Vec.new_linear<SeqState>()
     let running = Vec.new_linear<SeqState>()
@@ -5085,7 +4949,7 @@ pub fn PreparedEngine.run(
     let history = RoundHistory {}
 
     let init_healthy = model.is_healthy()
-    EngineNotifier.health_changed(true, init_healthy, if init_healthy { "" } else { "model backend unhealthy" })
+    Notifier.health_changed(true, init_healthy, if init_healthy { "" } else { "model backend unhealthy" })
     let last_healthy = init_healthy
     let cmd_closed = false
     let idle_trim_attempted = false
@@ -5101,11 +4965,7 @@ pub fn PreparedEngine.run(
             if need_block && cfg.idle_trim_timeout_us > 0u64 && !idle_trim_attempted {
                 let winfo = model.working_pool_info()
                 if winfo.pool_capacity > IDLE_KEEP_SLOTS {
-                    let timeout_ns = if cfg.idle_trim_timeout_us > 0xFFFFFFFFFFFFFFFFu64 / 1000u64 {
-                        0xFFFFFFFFFFFFFFFFu64
-                    } else {
-                        cfg.idle_trim_timeout_us * 1000u64
-                    }
+                    let timeout_ns = std.u64.saturating_mul(cfg.idle_trim_timeout_us, 1000)
                     match cmd_rx.recv_timeout(timeout_ns) {
                         .Ok(req) => {
                             enqueue(move req, mut waiting, mut next_seq_id)
@@ -5123,7 +4983,7 @@ pub fn PreparedEngine.run(
                                 let now_healthy = model.is_healthy()
                                 if now_healthy != last_healthy {
                                     last_healthy = now_healthy
-                                    EngineNotifier.health_changed(
+                                    Notifier.health_changed(
                                         true,
                                         now_healthy,
                                         if now_healthy { "" } else { "model backend unhealthy" },
@@ -5162,10 +5022,10 @@ pub fn PreparedEngine.run(
         let now_healthy = model.is_healthy()
         if now_healthy != last_healthy {
             last_healthy = now_healthy
-            EngineNotifier.health_changed(true, now_healthy, if now_healthy { "" } else { "model backend unhealthy" })
+            Notifier.health_changed(true, now_healthy, if now_healthy { "" } else { "model backend unhealthy" })
         }
         if woke {
-            EngineNotifier.wake()
+            Notifier.wake()
         } else if pending.is_none() && (!running.is_empty() || !waiting.is_empty() ||
             !cache.inflight_kv_offloads.is_empty() || !cache.inflight_ckpt_offloads.is_empty()) {
             let backpressured = for i in 0u64..running.len() {
@@ -5177,7 +5037,7 @@ pub fn PreparedEngine.run(
                 } else { false }
             }
             if backpressured {
-                EngineNotifier.wake()
+                Notifier.wake()
             }
             if !cmd_closed {
                 if cmd_rx.recv_timeout(100000u64) is .Ok(req) {

@@ -4,7 +4,8 @@ pub const KV_BLOCK_SIZE: u32 = 16u32
 // Slot mappings use signed 32-bit indices.
 pub const MAX_KV_BLOCKS: u32 = 0x7FFFFFFFu32 / KV_BLOCK_SIZE
 
-pub fn context_blocks(max_seq_len: u32) -> u32 fails { EngineError } {
+pub fn context_blocks(max_seq_len: u32) -> u32 fails { EngineError }
+ensures { blocks => blocks > 0u32 && blocks <= MAX_KV_BLOCKS } {
     if max_seq_len == 0u32 || max_seq_len > MAX_KV_BLOCKS * KV_BLOCK_SIZE {
         fail EngineError.InvalidConfig { msg: "invalid --max-seq-len: $max_seq_len" }
     }
@@ -98,9 +99,20 @@ pub linear struct StepTicket {
     priv slot: u32
     pub num_samples: u32
     pub work: StepWork = StepWork {}
-    pub is_mtp_round: bool = false
-    pub is_spec_round: bool = false
-    pub num_seqs: u32 = 1u32
+}
+
+// Each asynchronous operation must be consumed by its matching collector.
+pub linear struct MtpTicket {
+    priv owner: u64
+    priv slot: u32
+    priv num_samples: u32
+}
+
+pub linear struct SpecRoundTicket {
+    priv owner: u64
+    priv slot: u32
+    priv num_samples: u64
+    priv num_seqs: u64
 }
 
 pub const MAX_SPEC_DRAFTS: u32 = 32u32
@@ -120,7 +132,7 @@ pub fn SpecProposerKind.code(k: SpecProposerKind) -> u32 {
     }
 }
 
-@repr(C) @derive(Copy)
+@repr(C)
 pub struct SpecSeq {
     pub seq_id: u64
     pub anchor: u32
@@ -221,7 +233,7 @@ pub linear struct CheckpointLease {
 /// Zero-leak linear ticket for an asynchronous Strata GPU<->Host KV page batch transfer.
 pub linear struct KvTransferTicket {
     priv owner: u64
-    pub op_id: u64
+    priv op_id: u64
 }
 
 pub service ModelRunner {
@@ -305,18 +317,6 @@ pub service ModelRunner {
     fn configure_hidden_export(_handle: u64, _layer_mask: u64) fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "hidden export requires the CUDA backend" }
     }
-    fn save_prefix_snapshot(
-        _handle: u64,
-        _seq_id: u64,
-        _prefix_len: u32,
-        _tail_tokens: [u32],
-    ) -> bool fails { EngineError } {
-        false
-    }
-    fn restore_prefix_snapshot(_handle: u64, _seq_id: u64, _prefix_len: u32) fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "prefix snapshots require the CUDA backend" }
-    }
-    fn clear_prefix_snapshot(_handle: u64) {}
     fn configure_state_pool(_handle: u64, _config: StatePoolConfig) fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "unified state cache pool requires the CUDA backend" }
     }
@@ -418,6 +418,12 @@ pub fn LoadedModel.speculative_rounds(m: LoadedModel) -> bool {
     m.mtp_rounds || m.dflash2_block_drafts > 0u32
 }
 
+@derive(Copy, Eq)
+pub enum PrefillMode {
+    Standard
+    Grouped
+}
+
 pub fn LoadedModel.from_handle(
     handle: u64,
     move meta: ModelMeta,
@@ -425,9 +431,9 @@ pub fn LoadedModel.from_handle(
     block_size: u32,
     mtp_rounds: bool = false,
     dflash2_block_drafts: u32 = 0u32,
-    grouped_prefill: bool = false,
+    prefill: PrefillMode = .Standard,
 ) -> LoadedModel {
-    LoadedModel { handle, meta, num_kv_blocks, block_size, mtp_rounds, dflash2_block_drafts, grouped_prefill }
+    LoadedModel { handle, meta, num_kv_blocks, block_size, mtp_rounds, dflash2_block_drafts, grouped_prefill: prefill == .Grouped }
 }
 
 pub fn LoadedModel.from_meta(
@@ -509,11 +515,10 @@ pub fn LoadedModel.from_dir(
     max_seq_len: u32,
     num_kv_blocks: u32 = 256u32,
     block_size: u32 = KV_BLOCK_SIZE,
-    use_fp8: bool = false,
+    options: ModelOptions = ModelOptions {},
     draft_model: str = "",
     kv_cache_dtype: KvCacheDType = .Fp16,
     offload_mib: u32 = 0u32,
-    enable_vision: bool = false,
     mtp_config: MtpConfig = MtpConfig {},
     max_batched_tokens: u32 = 0u32,
     prefill: PrefillPrecision = .Native,
@@ -522,10 +527,10 @@ pub fn LoadedModel.from_dir(
     if num_kv_blocks == 0u32 || block_size == 0u32 {
         fail EngineError.InvalidConfig { msg: "num_kv_blocks and block_size must be > 0" }
     }
-    let meta = inspect_model_meta(model_dir, use_fp8, enable_vision)?
+    let meta = inspect_model_meta(model_dir, options)?
     LoadedModel.from_meta(
         move meta, model_dir, max_seq_len, num_kv_blocks, block_size,
-        draft_model, kv_cache_dtype, offload_mib, enable_vision,
+        draft_model, kv_cache_dtype, offload_mib, options.enable_vision,
         mtp_config, max_batched_tokens, prefill, gpu_kv_blocks,
     )?
 }
@@ -569,9 +574,9 @@ pub fn LoadedModel.collect_step(
     m: LoadedModel,
     move ticket: StepTicket,
     mut out_tokens: [u32],
-) -> u64 needs { ModelRunner } fails { EngineError } {
-    let StepTicket { owner, slot, is_mtp_round, is_spec_round, .. } = move ticket
-    assert owner == m.handle && !is_mtp_round && !is_spec_round
+) -> u64 needs { ModelRunner } fails { EngineError }
+requires ticket.owner == m.handle && out_tokens.len() == ticket.num_samples.to_u64() {
+    let StepTicket { slot, .. } = move ticket
     ModelRunner.collect_step(m.handle, slot, mut out_tokens)?
     ModelRunner.last_step_gpu_us(m.handle)
 }
@@ -579,7 +584,6 @@ pub fn LoadedModel.collect_step(
 pub fn LoadedModel.try_grouped_prefill(
     m: LoadedModel,
     seq_id: u64,
-    seq_reset: bool,
     token_ids: [u32],
     start_pos: u32,
     slot_mapping: [i32],
@@ -589,7 +593,7 @@ pub fn LoadedModel.try_grouped_prefill(
     sampling: SamplingParams,
 ) -> Option<u32> needs { ModelRunner } fails { EngineError } {
     ModelRunner.try_grouped_prefill(
-        m.handle, seq_id, seq_reset, token_ids, start_pos,
+        m.handle, seq_id, start_pos == 0u32, token_ids, start_pos,
         slot_mapping, block_table, chunk_size, do_sample, sampling,
     )?
 }
@@ -604,7 +608,7 @@ pub fn LoadedModel.submit_mtp_round(
     position: u32,
     blocks: [i32],
     drafts: u32,
-) -> StepTicket needs { ModelRunner } fails { EngineError } {
+) -> MtpTicket needs { ModelRunner } fails { EngineError } {
     if !m.mtp_rounds {
         fail EngineError.InvalidConfig { msg: "MTP rounds are not configured on this model" }
     }
@@ -615,16 +619,16 @@ pub fn LoadedModel.submit_mtp_round(
         fail EngineError.InvalidConfig { msg: "MTP round exceeds max_seq_len ${m.meta.config.max_seq_len}" }
     }
     let slot = ModelRunner.submit_mtp_round(m.handle, seq_id, anchor, position, blocks, drafts)?
-    StepTicket { owner: m.handle, slot, num_samples: drafts + 1u32, is_mtp_round: true }
+    MtpTicket { owner: m.handle, slot, num_samples: drafts + 1u32 }
 }
 
 pub fn LoadedModel.collect_mtp_round(
     m: LoadedModel,
-    move ticket: StepTicket,
+    move ticket: MtpTicket,
     mut out_tokens: [u32],
-) -> MtpResult needs { ModelRunner } fails { EngineError } {
-    let StepTicket { owner, slot, num_samples, is_mtp_round, is_spec_round, .. } = move ticket
-    assert owner == m.handle && is_mtp_round && !is_spec_round && out_tokens.len() == num_samples.to_u64()
+) -> MtpResult needs { ModelRunner } fails { EngineError }
+requires ticket.owner == m.handle && out_tokens.len() == ticket.num_samples.to_u64() {
+    let MtpTicket { slot, num_samples, .. } = move ticket
     let result = ModelRunner.collect_mtp_round(m.handle, slot, mut out_tokens)?
     let count = result.count
     if count == 0u32 || count > num_samples {
@@ -637,7 +641,7 @@ pub fn LoadedModel.submit_speculative_round(
     m: LoadedModel,
     batch: SpecRoundBatch,
     mut proposals: [u32],
-) -> StepTicket needs { ModelRunner } fails { EngineError } {
+) -> SpecRoundTicket needs { ModelRunner } fails { EngineError } {
     if !m.speculative_rounds() {
         fail EngineError.InvalidConfig { msg: "speculative rounds are not configured on this model" }
     }
@@ -657,28 +661,30 @@ pub fn LoadedModel.submit_speculative_round(
         }
         total_rows += s.drafts.to_u64() + 1u64
     }
+    if !proposals.is_empty() && proposals.len() != total_rows - batch.seqs.len() {
+        fail EngineError.InvalidConfig { msg: "masked speculative round needs one proposal per draft" }
+    }
     let slot = ModelRunner.submit_speculative_round(m.handle, batch, mut proposals)?
-    StepTicket {
+    SpecRoundTicket {
         owner: m.handle,
         slot,
-        num_samples: total_rows.to_u32(),
-        is_spec_round: true,
-        num_seqs: batch.seqs.len().to_u32(),
+        num_samples: total_rows,
+        num_seqs: batch.seqs.len(),
     }
 }
 
 pub fn LoadedModel.collect_speculative_round(
     m: LoadedModel,
-    move ticket: StepTicket,
+    move ticket: SpecRoundTicket,
     masks: [u32],
     mut out_tokens: [u32],
     mut out_counts: [u32],
     mut out_suffix_ready: [u32],
-) needs { ModelRunner } fails { EngineError } {
-    let StepTicket { owner, slot, num_samples, is_spec_round, num_seqs, .. } = move ticket
-    assert owner == m.handle && is_spec_round
-    assert out_tokens.len() >= num_samples.to_u64() && out_counts.len() == num_seqs.to_u64()
-    assert out_suffix_ready.is_empty() || out_suffix_ready.len() == num_seqs.to_u64()
+) needs { ModelRunner } fails { EngineError }
+requires ticket.owner == m.handle && out_tokens.len() >= ticket.num_samples
+    && out_counts.len() == ticket.num_seqs
+    && (out_suffix_ready.is_empty() || out_suffix_ready.len() == ticket.num_seqs) {
+    let SpecRoundTicket { slot, .. } = move ticket
     ModelRunner.collect_speculative_round(m.handle, slot, masks, mut out_tokens, mut out_counts, mut out_suffix_ready)?
 }
 
@@ -695,27 +701,6 @@ pub fn LoadedModel.preempt_seq(m: LoadedModel, seq_id: u64) needs { ModelRunner 
 
 pub fn LoadedModel.release_seq(m: LoadedModel, seq_id: u64) needs { ModelRunner } {
     ModelRunner.release_seq(m.handle, seq_id)
-}
-
-pub fn LoadedModel.save_prefix_snapshot(
-    m: LoadedModel,
-    seq_id: u64,
-    prefix_len: u32,
-    tail_tokens: [u32],
-) -> bool needs { ModelRunner } fails { EngineError } {
-    ModelRunner.save_prefix_snapshot(m.handle, seq_id, prefix_len, tail_tokens)?
-}
-
-pub fn LoadedModel.restore_prefix_snapshot(
-    m: LoadedModel,
-    seq_id: u64,
-    prefix_len: u32,
-) needs { ModelRunner } fails { EngineError } {
-    ModelRunner.restore_prefix_snapshot(m.handle, seq_id, prefix_len)?
-}
-
-pub fn LoadedModel.clear_prefix_snapshot(m: LoadedModel) needs { ModelRunner } {
-    ModelRunner.clear_prefix_snapshot(m.handle)
 }
 
 pub fn LoadedModel.configure_state_pool(
@@ -754,46 +739,46 @@ pub fn LoadedModel.restore_checkpoint(
     lease: CheckpointLease,
     dst_seq_id: u64,
     tail_tokens: [u32],
-) needs { ModelRunner } fails { EngineError } {
-    assert lease.owner == m.handle
+) needs { ModelRunner } fails { EngineError }
+requires lease.owner == m.handle {
     ModelRunner.restore_checkpoint(m.handle, lease.id, dst_seq_id, lease.prefix_len, tail_tokens)?
 }
 
 pub fn LoadedModel.offload_checkpoint_async(
     m: LoadedModel,
     lease: CheckpointLease,
-) -> bool needs { ModelRunner } fails { EngineError } {
-    assert lease.owner == m.handle
+) -> bool needs { ModelRunner } fails { EngineError }
+requires lease.owner == m.handle {
     ModelRunner.offload_checkpoint_async(m.handle, lease.id)?
 }
 
 pub fn LoadedModel.load_checkpoint_async(
     m: LoadedModel,
     lease: CheckpointLease,
-) needs { ModelRunner } fails { EngineError } {
-    assert lease.owner == m.handle
+) needs { ModelRunner } fails { EngineError }
+requires lease.owner == m.handle {
     ModelRunner.load_checkpoint_async(m.handle, lease.id)?
 }
 
 pub fn LoadedModel.poll_checkpoint(
     m: LoadedModel,
     lease: CheckpointLease,
-) -> TransferStatus needs { ModelRunner } fails { EngineError } {
-    assert lease.owner == m.handle
+) -> TransferStatus needs { ModelRunner } fails { EngineError }
+requires lease.owner == m.handle {
     ModelRunner.poll_checkpoint(m.handle, lease.id)?
 }
 
 pub fn LoadedModel.sync_checkpoint(
     m: LoadedModel,
     lease: CheckpointLease,
-) -> TransferStatus needs { ModelRunner } fails { EngineError } {
-    assert lease.owner == m.handle
+) -> TransferStatus needs { ModelRunner } fails { EngineError }
+requires lease.owner == m.handle {
     ModelRunner.sync_checkpoint(m.handle, lease.id)?
 }
 
-pub fn LoadedModel.free_checkpoint(m: LoadedModel, move lease: CheckpointLease) needs { ModelRunner } {
-    let CheckpointLease { owner, id, .. } = move lease
-    assert owner == m.handle
+pub fn LoadedModel.free_checkpoint(m: LoadedModel, move lease: CheckpointLease) needs { ModelRunner }
+requires lease.owner == m.handle {
+    let CheckpointLease { id, .. } = move lease
     ModelRunner.free_checkpoint(m.handle, id)
 }
 
@@ -840,17 +825,17 @@ pub fn LoadedModel.load_kv_pages_async(
 pub fn LoadedModel.poll_kv_transfer(
     m: LoadedModel,
     ticket: KvTransferTicket,
-) -> i32 needs { ModelRunner } fails { EngineError } {
-    assert ticket.owner == m.handle
+) -> i32 needs { ModelRunner } fails { EngineError }
+requires ticket.owner == m.handle {
     ModelRunner.poll_kv_transfer(m.handle, ticket.op_id)?
 }
 
 pub fn LoadedModel.sync_kv_transfer(
     m: LoadedModel,
     move ticket: KvTransferTicket,
-) -> bool needs { ModelRunner } fails { EngineError } {
-    let KvTransferTicket { owner, op_id } = move ticket
-    assert owner == m.handle
+) -> bool needs { ModelRunner } fails { EngineError }
+requires ticket.owner == m.handle {
+    let KvTransferTicket { op_id, .. } = move ticket
     ModelRunner.sync_kv_transfer(m.handle, op_id)?
 }
 

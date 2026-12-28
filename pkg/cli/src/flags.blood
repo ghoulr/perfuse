@@ -1,0 +1,159 @@
+namespace cli
+
+pub fn parse_u64_flag(val: str, flag: str) -> u64 fails { core.EngineError } {
+    try {
+        std.num.parse_u64(val)?
+    } catch {
+        std.Malformed { .. } => fail core.EngineError.InvalidConfig { msg: "invalid $flag: $val" }
+        std.Overflow { .. } => fail core.EngineError.InvalidConfig { msg: "overflow $flag: $val" }
+    }
+}
+
+pub fn parse_u32_flag(val: str, flag: str) -> u32 fails { core.EngineError } {
+    let v = parse_u64_flag(val, flag)?
+    if v > 0xFFFFFFFFu64 {
+        fail core.EngineError.InvalidConfig { msg: "$flag exceeds u32" }
+    }
+    v.to_u32()
+}
+
+/// Parses a token-count CLI value: decimal integer or binary `K`/`M` suffix (e.g. `256K`, `1M`).
+pub fn parse_token_count(val: str, flag: str) -> u64 fails { core.EngineError } {
+    let s = val.trim()
+    if s.is_empty() {
+        fail core.EngineError.InvalidConfig { msg: "invalid $flag (use integer or K/M suffix): $val" }
+    }
+    let n = s.len()
+    let last = s.byte(n - 1u64)
+    let mult = 1u64
+    let digits = s
+    if last == 'k' || last == 'K' {
+        mult = 1024u64
+        digits = s[0u64..(n - 1u64)]
+    } else if last == 'm' || last == 'M' {
+        mult = 1048576u64
+        digits = s[0u64..(n - 1u64)]
+    }
+    if digits.is_empty() {
+        fail core.EngineError.InvalidConfig { msg: "invalid $flag (use integer or K/M suffix): $val" }
+    }
+    for i in 0u64..digits.len() {
+        let ch = digits.byte(i)
+        if ch < '0' || ch > '9' {
+            fail core.EngineError.InvalidConfig { msg: "invalid $flag (use integer or K/M suffix): $val" }
+        }
+    }
+    let base = parse_u64_flag(digits, flag)?
+    if base > 0xFFFFFFFFFFFFFFFFu64 / mult {
+        fail core.EngineError.InvalidConfig { msg: "overflow $flag: $val" }
+    }
+    base * mult
+}
+
+/// Parses `--concurrent` (`auto` -> `None`, positive u32 -> `Some(N)`).
+pub fn parse_concurrent_value(val: str) -> Option<u32> fails { core.EngineError } {
+    let s = val.trim()
+    if s == "auto" {
+        return .None
+    }
+    let v = parse_u32_flag(s, "--concurrent")?
+    if v == 0u32 {
+        fail core.EngineError.InvalidConfig { msg: "invalid --concurrent (use auto or >= 1): $val" }
+    }
+    .Some(v)
+}
+
+/// Parses an optional token-count CLI flag (`auto`/`0` -> `0` when `allow_auto` is true).
+pub fn parse_optional_token_count(val: str, flag: str, allow_auto: bool) -> u64 fails { core.EngineError }
+    ensures { n => allow_auto || n > 0 }
+{
+    let s = val.trim()
+    if allow_auto && (s == "auto" || s == "0") {
+        return 0u64
+    }
+    let tokens = parse_token_count(val, flag)?
+    if tokens == 0u64 && !allow_auto {
+        fail core.EngineError.InvalidConfig { msg: "$flag must be positive" }
+    }
+    tokens
+}
+
+@derive(Copy, Eq)
+pub enum MtpMode {
+    Off
+    Auto
+    Fixed(u32)
+}
+
+pub fn parse_mtp_value(val: str) -> MtpMode fails { core.EngineError } {
+    let s = val.trim()
+    if s == "auto" {
+        return .Auto
+    }
+    if s == "0" || s == "off" || s == "none" {
+        return .Off
+    }
+    let n = parse_u32_flag(s, "--mtp")?
+    if n == 0u32 || n > core.MAX_MTP_DRAFTS {
+        fail core.EngineError.InvalidConfig { msg: "--mtp must be auto, 0, or 1..${core.MAX_MTP_DRAFTS} (got $val)" }
+    }
+    .Fixed(n)
+}
+
+/// Extracts the value for `--flag VAL` or `--flag=VAL`.
+/// In separated `--flag VAL` form, rejects a missing value or a subsequent `--...` flag so
+/// missing option values fail fast instead of silently swallowing the next switch.
+pub fn take_flag_value(args: Vec<str>, mut i: u64, flag: str) -> Option<str> fails { core.EngineError }
+    requires i < args.len()
+{
+    let arg = args[i]
+    if arg == flag {
+        if i + 1u64 >= args.len() || args[i + 1u64].starts_with("--") {
+            fail core.EngineError.InvalidConfig { msg: "missing value for $flag" }
+        }
+        let v = args[i + 1u64].clone()
+        i += 2u64
+        return .Some(v)
+    }
+    if arg.len() > flag.len() && arg.byte(flag.len()) == '=' && arg.starts_with(flag) {
+        let v = arg[(flag.len() + 1u64)..arg.len()].clone()
+        i += 1u64
+        return .Some(v)
+    }
+    .None
+}
+
+pub fn is_sampling_flag(flag: str) -> bool {
+    flag == "--temperature"
+        || flag == "--top-p"
+        || flag == "--top-k"
+        || flag == "--seed"
+        || flag == "--presence-penalty"
+        || flag == "--frequency-penalty"
+        || flag == "--repetition-penalty"
+}
+
+pub fn set_sampling_flag(mut params: core.SamplingParams, flag: str, value: str) fails { core.EngineError } {
+    if flag == "--top-k" {
+        params.top_k = parse_u32_flag(value, flag)?
+    } else if flag == "--seed" {
+        params.seed = parse_u32_flag(value, flag)?
+    } else {
+        let v = try { std.num.parse_f64(value)? } catch {
+            std.Malformed { .. } => fail core.EngineError.InvalidConfig { msg: "invalid $flag: $value" }
+        }
+        if flag == "--temperature" && core.SamplingParams.valid_temperature(v, value) {
+            params.temperature = v.to_f32()
+        } else if flag == "--top-p" && core.SamplingParams.valid_top_p(v) {
+            params.top_p = v.to_f32()
+        } else if flag == "--presence-penalty" && core.SamplingParams.valid_penalty(v) {
+            params.presence_penalty = v.to_f32()
+        } else if flag == "--frequency-penalty" && core.SamplingParams.valid_penalty(v) {
+            params.frequency_penalty = v.to_f32()
+        } else if flag == "--repetition-penalty" && core.SamplingParams.valid_repetition_penalty(v) {
+            params.repetition_penalty = v.to_f32()
+        } else {
+            fail core.EngineError.InvalidConfig { msg: "invalid $flag: $value" }
+        }
+    }
+}
