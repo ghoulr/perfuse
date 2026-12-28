@@ -44,6 +44,7 @@ shareable extern service CudaFfi {
         expert_bytes: [u64],
         expert_order: [u32],
     ) -> i32 = "perfuse_cuda_plan_qwen4_offload"
+    fn configure_qwen4_embed_offload(handle: u64) -> i32 = "perfuse_cuda_plan_qwen4_embed_offload"
     fn supports_grouped_prefill(handle: u64) -> i32 = "perfuse_cuda_supports_grouped_prefill"
     fn configure_vision(handle: u64, config: core.VisionConfig) -> i32 = "perfuse_cuda_configure_vision"
     fn supports_images(handle: u64) -> i32 = "perfuse_cuda_supports_images"
@@ -62,7 +63,7 @@ shareable extern service CudaFfi {
     fn finalize(handle: u64, num_kv_blocks: u32, block_size: u32) -> i32 = "perfuse_cuda_finalize"
     fn is_healthy(handle: u64) -> i32 = "perfuse_cuda_is_healthy"
     fn memory_info(handle: u64, mut info: MemoryInfo) -> i32 = "perfuse_cuda_memory_info"
-    fn working_pool_info(handle: u64, mut out_info: core.WorkingPoolInfo) -> i32 = "perfuse_cuda_working_pool_info"
+    fn working_pool_info(handle: u64, mut out_info: core.WorkingPoolInfo) -> i32 = "perfuse_cuda_working_pool_budget"
     fn trim_working_pool(handle: u64, keep_slots: u32, mut out_freed_bytes: u64) -> i32 = "perfuse_cuda_trim_working_pool"
     fn submit_step(
         handle: u64,
@@ -334,6 +335,18 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
             }
         }
         handle
+    }
+
+    fn device_free_vram(handle: u64) -> Option<u64> fails { core.EngineError } {
+        let info = MemoryInfo {}
+        check_cuda(CudaFfi.memory_info(handle, mut info))?
+        .Some(info.free_bytes)
+    }
+
+    fn configure_qwen4_embed_offload(handle: u64) fails { core.EngineError } {
+        if CudaFfi.configure_qwen4_embed_offload(handle) != 0i32 {
+            fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
+        }
     }
 
     fn configure_draft(handle: u64, vocab_size: u32) fails { core.EngineError } {

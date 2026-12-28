@@ -1,7 +1,7 @@
 #pragma once
 
-// A 32-row suffix must use the same split boundaries, warp sums and rounding
-// as eight-row decode. The ordinary prefill kernels use a different order.
+// Multi-row verification (up to 32 rows) must use the same split boundaries,
+// warp sums and rounding as eight-row decode. Ordinary prefill uses another order.
 namespace wide_verify {
 
 constexpr int ROWS = 32;
@@ -17,14 +17,16 @@ __device__ __forceinline__ void copy_trellis(void* dst, const uint32_t* src) {
 #endif
 }
 
-// Four warps process 32 x 128 outputs, overlapping the next 64 input
-// columns with the current multiply. The vocabulary head has a single
+// Four warps process up to MaxRows (16 or 32) x 128 outputs, overlapping the next
+// 64 input columns with the current multiply. The vocabulary head has a single
 // partition, so it can reuse the staging buffer for the output transform.
-template<int Rate, int Splits, class Out>
+template<int Rate, int Splits, int MaxRows, class Out>
 __global__ __launch_bounds__(128, 4)
 void project_large(const fp16* __restrict__ rotated, const uint32_t* __restrict__ trellis,
                    const fp16* __restrict__ svh, Out* __restrict__ dst,
-                   float* __restrict__ partial, int inputs, int outputs) {
+                   float* __restrict__ partial, int rows, int inputs, int outputs) {
+    static_assert(MaxRows == 16 || MaxRows == 32);
+    constexpr int MT = MaxRows / 16;
     constexpr int STEP = 4 * Rate;
     constexpr int WORDS = 8 * STEP;
     const int tid = threadIdx.x;
@@ -35,17 +37,19 @@ void project_large(const fp16* __restrict__ rotated, const uint32_t* __restrict_
     const int stride = (outputs / 16) * STEP;
     alignas(16) __shared__ union {
         struct {
-            fp16 a[2][ROWS][64];
+            fp16 a[2][MaxRows][64];
             uint32_t tr[2][4][WORDS];
         } pipe;
-        float c[Splits == 1 ? ROWS : 1][136];
+        float c[Splits == 1 ? MaxRows : 1][136];
     } smem;
 
     auto load = [&](int stage, int kt) __attribute__((always_inline)) {
         #pragma unroll
-        for (int r = tid >> 3; r < ROWS; r += 16) {
+        for (int r = tid >> 3; r < MaxRows; r += 16) {
+            const int src_r = r < rows ? r : (rows - 1);
             prefill::cp_async_cg_16(&smem.pipe.a[stage][r][swizzle_a64(r, tid & 7)],
-                                    rotated + r * inputs + kt * 16 + (tid & 7) * 8, true);
+                                    rotated + size_t(src_r) * inputs + kt * 16 + (tid & 7) * 8,
+                                    r < rows);
         }
         const auto* tr = trellis + size_t(kt) * stride + blockIdx.x * WORDS;
         #pragma unroll
@@ -57,7 +61,7 @@ void project_large(const fp16* __restrict__ rotated, const uint32_t* __restrict_
         prefill::cp_async_commit();
     };
 
-    float sum[2][2][2][4] = {};
+    float sum[MT][2][2][4] = {};
     load(0, first);
     prefill::cp_async_wait<0>();
     __syncthreads();
@@ -67,9 +71,9 @@ void project_large(const fp16* __restrict__ rotated, const uint32_t* __restrict_
         if (step + 1 < steps) load(cur ^ 1, first + (step + 1) * 4);
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            uint32_t a[2][4];
+            uint32_t a[MT][4];
             #pragma unroll
-            for (int m = 0; m < 2; ++m) {
+            for (int m = 0; m < MT; ++m) {
                 const int r = m * 16 + (lane & 15);
                 const int col = swizzle_a64(r, k * 2 + (lane >> 4));
                 ldmatrix_x4(a[m][0], a[m][1], a[m][2], a[m][3], &smem.pipe.a[cur][r][col]);
@@ -80,7 +84,7 @@ void project_large(const fp16* __restrict__ rotated, const uint32_t* __restrict_
                 uint32_t b[4];
                 decode_mul1_dense_smem<Rate>(tr, lane, b);
                 #pragma unroll
-                for (int m = 0; m < 2; ++m) {
+                for (int m = 0; m < MT; ++m) {
                     mma_m16n8k16<fp16>(sum[m][n][0], a[m], b[0], b[1]);
                     mma_m16n8k16<fp16>(sum[m][n][1], a[m], b[2], b[3]);
                 }
@@ -94,7 +98,7 @@ void project_large(const fp16* __restrict__ rotated, const uint32_t* __restrict_
 
     if constexpr (Splits == 1) __syncthreads();
     #pragma unroll
-    for (int m = 0; m < 2; ++m) {
+    for (int m = 0; m < MT; ++m) {
         #pragma unroll
         for (int n = 0; n < 2; ++n) {
             #pragma unroll
@@ -102,12 +106,13 @@ void project_large(const fp16* __restrict__ rotated, const uint32_t* __restrict_
                 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
                     const int r = m * 16 + (lane >> 2) + h * 8;
+                    if (r >= rows) continue;
                     const int c = (warp * 2 + n) * 16 + (lane & 3) * 2 + j * 8;
                     const auto& s = sum[m][n][j];
                     if constexpr (Splits == 1) {
                         *reinterpret_cast<float2*>(&smem.c[r][c]) = make_float2(s[h * 2], s[h * 2 + 1]);
                     } else {
-                        const int off = ((blockIdx.x * ROWS + r) * Splits + blockIdx.z) * 128 + c;
+                        const size_t off = ((size_t(blockIdx.x) * rows + r) * Splits + blockIdx.z) * 128 + c;
                         __stcg(reinterpret_cast<float2*>(partial + off),
                                make_float2(0.0f + s[h * 2], 0.0f + s[h * 2 + 1]));
                     }
@@ -119,20 +124,23 @@ void project_large(const fp16* __restrict__ rotated, const uint32_t* __restrict_
         __syncthreads();
         const int col = blockIdx.x * 128 + lane * 4;
         const auto w = *reinterpret_cast<const Pack<fp16>*>(svh + col);
-        for (int r = warp; r < ROWS; r += 4) {
+        for (int r = warp; r < rows; r += 4) {
             const auto p = *reinterpret_cast<const float4*>(&smem.c[r][lane * 4]);
             float v[4] = {p.x, p.y, p.z, p.w};
-            finish_column_group(v, w, dst + r * outputs + col, lane, false);
+            finish_column_group(v, w, dst + size_t(r) * outputs + col, lane, false);
         }
     }
 }
 
 // Small projections assign four warps to consecutive pairs of K16 tiles
 // in each K128 partition. Warp group zero sums the four results in order.
-template<int Rate, int Splits>
+template<int Rate, int Splits, int MaxRows>
 __global__ __launch_bounds__(256, 3)
 void project_small(const fp16* __restrict__ x, const fp16* __restrict__ suh,
-                   const uint32_t* __restrict__ trellis, float* __restrict__ partial, int outputs) {
+                   const uint32_t* __restrict__ trellis, float* __restrict__ partial,
+                   int rows, int outputs) {
+    static_assert(MaxRows == 16 || MaxRows == 32);
+    constexpr int MT = MaxRows / 16;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int wn = warp & 1;
@@ -140,8 +148,8 @@ void project_small(const fp16* __restrict__ x, const fp16* __restrict__ suh,
     const int tile = blockIdx.x * 2 + wn;
     const int k = blockIdx.z;
     alignas(16) __shared__ union {
-        fp16 x[ROWS][128];
-        float c[3][ROWS][40];
+        fp16 x[MaxRows][128];
+        float c[3][MaxRows][40];
     } smem;
 
     RawWords3 raw[2];
@@ -152,26 +160,29 @@ void project_small(const fp16* __restrict__ x, const fp16* __restrict__ suh,
     }
     const int offset = k * 128 + lane * 4;
     const auto scale = *reinterpret_cast<const Pack<fp16>*>(suh + offset);
-    for (int r = warp; r < ROWS; r += 8) {
-        auto a = *reinterpret_cast<const Pack<fp16>*>(x + r * (128 * Splits) + offset);
-        float v[4];
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) v[j] = __half2float(__hmul(a.v[j], scale.v[j]));
-        had128(v, lane);
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) a.v[j] = fp16(v[j]);
+    for (int r = warp; r < MaxRows; r += 8) {
+        Pack<fp16> a{};
+        if (r < rows) {
+            a = *reinterpret_cast<const Pack<fp16>*>(x + size_t(r) * (128 * Splits) + offset);
+            float v[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) v[j] = __half2float(__hmul(a.v[j], scale.v[j]));
+            had128(v, lane);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) a.v[j] = fp16(v[j]);
+        }
         const int col = swizzle_a64(r, lane >> 1) + (lane & 1) * 4;
         *reinterpret_cast<Pack<fp16>*>(&smem.x[r][col]) = a;
     }
     __syncthreads();
 
-    float sum[2][2][4] = {};
+    float sum[MT][2][4] = {};
     #pragma unroll
     for (int j = 0; j < 2; ++j) {
         uint32_t b[4];
         decode_raw3<Rate>(raw[j], lane, b);
         #pragma unroll
-        for (int m = 0; m < 2; ++m) {
+        for (int m = 0; m < MT; ++m) {
             uint32_t a[4];
             const int r = m * 16 + (lane & 15);
             const int col = swizzle_a64(r, wk * 4 + j * 2 + (lane >> 4));
@@ -183,9 +194,10 @@ void project_small(const fp16* __restrict__ x, const fp16* __restrict__ suh,
     __syncthreads();
     auto store_fragments = [&] {
         #pragma unroll
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < MT * 4; ++i) {
             const int m = i >> 2, j = (i >> 1) & 1, h = i & 1;
             const int r = m * 16 + (lane >> 2) + h * 8;
+            if (r >= rows) continue;
             const int c = wn * 16 + (lane & 3) * 2 + j * 8;
             float2 v = make_float2(sum[m][j][2 * h], sum[m][j][2 * h + 1]);
             if (wk) {
@@ -200,7 +212,7 @@ void project_small(const fp16* __restrict__ x, const fp16* __restrict__ suh,
                     v.y += p.y;
                 }
                 const int col = blockIdx.x * 32 + c;
-                const int off = (((col / 128) * ROWS + r) * Splits + k) * 128 + col % 128;
+                const size_t off = ((size_t(col / 128) * rows + r) * Splits + k) * 128 + col % 128;
                 __stcg(reinterpret_cast<float2*>(partial + off), v);
             }
         }
@@ -210,23 +222,33 @@ void project_small(const fp16* __restrict__ x, const fp16* __restrict__ suh,
     if (!wk) store_fragments();
 }
 
-template<int Rate, int Splits, bool Small, class Out>
-inline void project32(cudaStream_t stream, const Matrix& m, int inputs, const fp16* x, Out* y,
-                      const Workspace& ws) {
+template<int Rate, int Splits, bool Small, int MaxRows, class Out>
+inline void project_exact_block(cudaStream_t stream, const Matrix& m, int rows, int inputs,
+                                const fp16* x, Out* y, const Workspace& ws) {
     const int n128 = m.outputs / 128;
     auto* partial = ws.partial.as<float>();
     if constexpr (Small) {
-        project_small<Rate, Splits><<<dim3(m.outputs / 32, 1, Splits), 256, 0, stream>>>(
-            x, m.suh.as<fp16>(), m.trellis.as<uint32_t>(), partial, m.outputs);
+        project_small<Rate, Splits, MaxRows><<<dim3(m.outputs / 32, 1, Splits), 256, 0, stream>>>(
+            x, m.suh.as<fp16>(), m.trellis.as<uint32_t>(), partial, rows, m.outputs);
     } else {
         auto* rotated = ws.input.as<fp16>();
-        prefill::transform_rowmajor_kernel<<<dim3(inputs / 128, ROWS / 4), 128, 0, stream>>>(
-            x, m.suh.as<fp16>(), rotated, inputs, ROWS);
-        project_large<Rate, Splits><<<dim3(n128, 1, Splits), 128, 0, stream>>>(
-            rotated, m.trellis.as<uint32_t>(), m.svh.as<fp16>(), y, partial, inputs, m.outputs);
+        prefill::transform_rowmajor_kernel<<<dim3(inputs / 128, (rows + 3) / 4), 128, 0, stream>>>(
+            x, m.suh.as<fp16>(), rotated, inputs, rows);
+        project_large<Rate, Splits, MaxRows><<<dim3(n128, 1, Splits), 128, 0, stream>>>(
+            rotated, m.trellis.as<uint32_t>(), m.svh.as<fp16>(), y, partial, rows, inputs, m.outputs);
     }
     if constexpr (Splits > 1) {
-        finish_splitk<Splits><<<dim3(n128, ROWS), 32, 0, stream>>>(partial, m.svh.as<fp16>(), y, m.outputs, false);
+        finish_splitk<Splits><<<dim3(n128, rows), 32, 0, stream>>>(partial, m.svh.as<fp16>(), y, m.outputs, false);
+    }
+}
+
+template<int Rate, int Splits, bool Small, class Out>
+inline void project_exact(cudaStream_t stream, const Matrix& m, int rows, int inputs,
+                          const fp16* x, Out* y, const Workspace& ws) {
+    if (rows <= 16) {
+        project_exact_block<Rate, Splits, Small, 16>(stream, m, rows, inputs, x, y, ws);
+    } else {
+        project_exact_block<Rate, Splits, Small, 32>(stream, m, rows, inputs, x, y, ws);
     }
 }
 
@@ -235,28 +257,60 @@ inline void project32(cudaStream_t stream, const Matrix& m, int inputs, const fp
 template<class Out>
 inline void project_wide_exact(cudaStream_t stream, const Matrix& m, int rows, int inputs,
                                const fp16* x, Out* y, const Workspace& ws) {
-    using wide_verify::project32;
+    using wide_verify::project_exact;
     static_assert(extra_partials >= wide_verify::ROWS * 65536);
-    if (rows == wide_verify::ROWS && m.parts() == 1 && m.codebook == 2 && (m.rate2 == 10 || m.rate2 == 12)) {
-        auto dispatch = [&](auto rate_tag) -> bool {
-            constexpr int Rate = decltype(rate_tag)::value;
-            if (inputs == 2048 && m.outputs == 8192) { project32<Rate, 8, false>(stream, m, inputs, x, y, ws); return true; }
-            if (inputs == 2048 && m.outputs == 4096) { project32<Rate, 16, false>(stream, m, inputs, x, y, ws); return true; }
-            if (inputs == 4096 && m.outputs == 2048) { project32<Rate, 32, false>(stream, m, inputs, x, y, ws); return true; }
-            if (inputs == 512 && m.outputs == 2048)  { project32<Rate, 4, true>(stream, m, inputs, x, y, ws); return true; }
-            if (inputs == 2048 && m.outputs == 640)  { project32<Rate, 16, true>(stream, m, inputs, x, y, ws); return true; }
+#ifdef PERFUSE_SM120
+    const bool supported = rows > 8 && rows <= wide_verify::ROWS && is_mul1_dense(m.rate2);
+#else
+    const bool supported = rows == wide_verify::ROWS && (m.rate2 == 10 || m.rate2 == 12);
+#endif
+    if (supported && m.parts() == 1 && m.codebook == 2) {
+        if (m.rate2 == 8) {
             if (inputs == 2048 && m.outputs >= 128 * kMaxCounterGroups && m.outputs % 128 == 0) {
-                project32<Rate, 1, false>(stream, m, inputs, x, y, ws);
-                return true;
+                project_exact<8, 1, false>(stream, m, rows, inputs, x, y, ws);
+                return;
             }
-            return false;
-        };
-        if (m.rate2 == 10 ? dispatch(std::integral_constant<int, 10>{})
-                          : dispatch(std::integral_constant<int, 12>{})) {
-            return;
+            if (inputs == 4096 && m.outputs == 2048) {
+                project_exact<8, 32, false>(stream, m, rows, inputs, x, y, ws);
+                return;
+            }
+            if (inputs == 2048 && m.outputs == 640) {
+                project_exact<8, 32, false>(stream, m, rows, inputs, x, y, ws);
+                return;
+            }
+            if (inputs == 2048 && (m.outputs == 8192 || m.outputs == 4096)) {
+                // Both split geometries need 131072 partial floats per row.
+                const int chunk = size_t(rows) * 131072 * sizeof(float) <= ws.partial.bytes ? rows : 16;
+                for (int i = 0; i < rows; i += chunk) {
+                    const int n = std::min(rows - i, chunk);
+                    const auto* src = x + size_t(i) * inputs;
+                    auto* dst = y + size_t(i) * m.outputs;
+                    if (m.outputs == 8192) project_exact<8, 16, false>(stream, m, n, inputs, src, dst, ws);
+                    else project_exact<8, 32, false>(stream, m, n, inputs, src, dst, ws);
+                }
+                return;
+            }
+        } else {
+            auto dispatch = [&](auto rate_tag) -> bool {
+                constexpr int Rate = decltype(rate_tag)::value;
+                if (inputs == 2048 && m.outputs == 8192) { project_exact<Rate, 8, false>(stream, m, rows, inputs, x, y, ws); return true; }
+                if (inputs == 2048 && m.outputs == 4096) { project_exact<Rate, 16, false>(stream, m, rows, inputs, x, y, ws); return true; }
+                if (inputs == 4096 && m.outputs == 2048) { project_exact<Rate, 32, false>(stream, m, rows, inputs, x, y, ws); return true; }
+                if (inputs == 512 && m.outputs == 2048)  { project_exact<Rate, 4, true>(stream, m, rows, inputs, x, y, ws); return true; }
+                if (inputs == 2048 && m.outputs == 640)  { project_exact<Rate, 16, true>(stream, m, rows, inputs, x, y, ws); return true; }
+                if (inputs == 2048 && m.outputs >= 128 * kMaxCounterGroups && m.outputs % 128 == 0) {
+                    project_exact<Rate, 1, false>(stream, m, rows, inputs, x, y, ws);
+                    return true;
+                }
+                return false;
+            };
+            if (m.rate2 == 10 ? dispatch(std::integral_constant<int, 10>{})
+                              : dispatch(std::integral_constant<int, 12>{})) {
+                return;
+            }
         }
     }
     for (int i = 0; i < rows; i += 8) {
-        project(stream, m, std::min(rows - i, 8), inputs, m.outputs, x + i * inputs, y + i * m.outputs, ws, false);
+        project(stream, m, std::min(rows - i, 8), inputs, m.outputs, x + size_t(i) * inputs, y + size_t(i) * m.outputs, ws, false);
     }
 }

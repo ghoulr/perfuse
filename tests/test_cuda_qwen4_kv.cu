@@ -1599,6 +1599,38 @@ void test_c_api_validation() {
                     "embed-only offload without expert order");
             perfuse_cuda_destroy(h);
         }
+        // Dedicated embed-only offload handles non-MiB-aligned embeddings without touching experts,
+        // and pre-finalize memory_info reports live free VRAM + exact embed_bytes.
+        {
+            auto unaligned_cfg = cfg;
+            unaligned_cfg.vocab_size = 1536;
+            unaligned_cfg.hidden_size = 512; // 1.5 MiB (not MiB-aligned)
+            uint64_t h = 0;
+            require(perfuse_cuda_create(&unaligned_cfg, &h) == 0, "create unaligned embed offload test");
+            require(perfuse_cuda_configure_exl3(h) == 0, "configure exl3 unaligned embed test");
+            require(perfuse_cuda_configure_qwen4(h, &q4, nullptr, 0) == 0, "configure qwen4 unaligned embed test");
+            PerfuseCudaMemoryInfo pre{};
+            require(perfuse_cuda_memory_info(h, &pre) == 0, "pre-finalize memory_info must succeed");
+            require(pre.total_bytes > 0 && pre.embed_bytes == 0, "pre-plan memory_info reports device VRAM");
+            require(perfuse_cuda_plan_qwen4_embed_offload(h) == 0, "plan unaligned embed-only offload");
+            PerfuseCudaMemoryInfo planned{};
+            require(perfuse_cuda_memory_info(h, &planned) == 0, "post-plan memory_info");
+            require(planned.embed_bytes == 1536ULL * 512ULL * 2ULL, "exact unaligned embed_bytes");
+            require(planned.vision_layers == 0 && planned.vision_bytes == 0 &&
+                    planned.experts == 0 && planned.expert_bytes == 0 && planned.staging_bytes == 0,
+                    "embed-only offload must not touch vision or experts");
+            int64_t bad_shape[1] = {4};
+            uint16_t dummy[4] = {};
+            require(perfuse_cuda_load_weight(h, reinterpret_cast<const uint8_t*>("model.embed_tokens.weight"),
+                    std::strlen("model.embed_tokens.weight"),
+                    1u, bad_shape, 1, reinterpret_cast<const uint8_t*>(dummy), sizeof(dummy)) != 0,
+                    "embed_tokens must be planned offloaded");
+            require(perfuse_cuda_load_weight(h, reinterpret_cast<const uint8_t*>("model.layers.0.mlp.experts.0.gate_proj.trellis"),
+                    std::strlen("model.layers.0.mlp.experts.0.gate_proj.trellis"),
+                    6u, bad_shape, 1, reinterpret_cast<const uint8_t*>(dummy), sizeof(dummy)) == 0,
+                    "experts must stay on GPU under embed-only offload");
+            perfuse_cuda_destroy(h);
+        }
         // Expert offload without order must fail fast.
         {
             uint64_t h = make_ready();

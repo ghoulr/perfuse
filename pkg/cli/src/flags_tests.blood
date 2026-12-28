@@ -94,4 +94,15 @@ test "parse_concurrent_value, parse_optional_token_count" {
     assert parse_optional_token_count("4M", "--kv-cache-tokens", false)? == 4194304u64
     assert (try parse_optional_token_count("auto", "--kv-cache-tokens", false)).is_err()
     assert (try parse_optional_token_count("0", "--kv-cache-tokens", false)).is_err()
+
+    assert parse_offload_mib_value("auto")? == .Auto
+    assert parse_offload_mib_value("  auto  ")? == .Auto
+    assert parse_offload_mib_value("0")? == .Fixed(0u32)
+    assert parse_offload_mib_value("970")? == .Fixed(970u32)
+    assert parse_offload_mib_value("4096")? == .Fixed(4096u32)
+    assert (try parse_offload_mib_value("")).is_err()
+    assert (try parse_offload_mib_value("-1")).is_err()
+    assert (try parse_offload_mib_value("AUTO")).is_err()
+    assert (try parse_offload_mib_value("embedding")).is_err()
+    assert (try parse_offload_mib_value("4294967296")).is_err()
 }

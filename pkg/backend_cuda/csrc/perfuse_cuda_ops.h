@@ -134,6 +134,9 @@ int32_t perfuse_cuda_plan_qwen4_offload(
     uint64_t handle, uint32_t offload_mib, uint32_t max_batched_tokens,
     const uint64_t* expert_bytes_ptr, size_t expert_bytes_len,
     const uint32_t* expert_order_ptr, size_t expert_order_len);
+/* Offloads only model.embed_tokens.weight into mapped pinned host memory
+ * (exact vocab_size * hidden_size * 2 bytes, without touching vision or experts). */
+int32_t perfuse_cuda_plan_qwen4_embed_offload(uint64_t handle);
 /* Returns 1 if finalized Qwen4 model has staged offloaded experts eligible for
  * layer-grouped macro-chunk prefill (and no incompatible speculative drafter), 0 otherwise. */
 int32_t perfuse_cuda_supports_grouped_prefill(uint64_t handle);
@@ -211,8 +214,10 @@ typedef struct PerfuseCudaWorkingPoolInfo {
     uint64_t grow_overhead_bytes;
     uint64_t free_vram_bytes;
     uint64_t total_vram_bytes;
+    // Upper bound on old storage per slot while replacing one sub-pool.
+    uint64_t grow_overlap_bytes;
 } PerfuseCudaWorkingPoolInfo;
-int32_t perfuse_cuda_working_pool_info(uint64_t handle, PerfuseCudaWorkingPoolInfo* out);
+int32_t perfuse_cuda_working_pool_budget(uint64_t handle, PerfuseCudaWorkingPoolInfo* out);
 int32_t perfuse_cuda_trim_working_pool(uint64_t handle, uint32_t keep_slots, uint64_t* out_freed_bytes);
 
 int32_t perfuse_cuda_submit_step(

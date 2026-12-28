@@ -42,11 +42,14 @@ endif()
 set(OUT_SO "${CMAKE_CURRENT_BINARY_DIR}/libperfuse_cuda_ops.so")
 set(CUDA_FLAGS -std=c++17 -O3 "--cuda-gpu-arch=${CUDA_ARCH}" "--cuda-path=${CUDA_ROOT}"
     "-I${CMAKE_CURRENT_SOURCE_DIR}" "-I${CUDA_ROOT}/include")
+if(CUDA_ARCH STREQUAL "sm_120")
+    list(APPEND CUDA_FLAGS -DPERFUSE_SM120)
+endif()
 set(CUDA_RUNTIME "${PERFUSE_CUDART_LIB}" "-Wl,-rpath,${CUDA_ROOT}/lib:${CUDA_ROOT}/lib64")
 
 add_custom_command(
     OUTPUT "${OUT_SO}"
-    COMMAND "${CLANGXX_BIN}" ${CUDA_FLAGS} -fPIC -shared
+    COMMAND "${CLANGXX_BIN}" ${CUDA_FLAGS} -fPIC -shared -Wl,-soname,libperfuse_cuda_ops.so
         ${VISION_FLAGS}
         -x cuda "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.cu"
         -x none ${CUDA_RUNTIME} "${PERFUSE_CUBLASLT_LIB}" ${VISION_LIBS}

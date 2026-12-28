@@ -104,7 +104,8 @@ ensures { capacity => capacity >= cur && capacity >= needed } {
         return needed
     }
     if needed <= 4u32 {
-        return 4u32
+        // A trim can leave three slots. CUDA doubles capacities below four.
+        return if cur == 3u32 { 6u32 } else { 4u32 }
     }
     let base = if cur < 4u32 { 4u32 } else { cur }
     let delta = needed - base
@@ -115,25 +116,35 @@ ensures { capacity => capacity >= cur && capacity >= needed } {
     base + steps_of_two * 2u32
 }
 
-priv fn vram_fits_growth(
-    free_vram: u64,
-    reserve: u64,
-    extra_slots: u64,
-    slot_bytes: u64,
-    grow_overhead: u64,
-) -> bool {
-    if free_vram < reserve { return false }
-    let rem = free_vram - reserve
-    if rem < grow_overhead { return false }
-    let rem2 = rem - grow_overhead
-    if extra_slots == 0u64 || slot_bytes == 0u64 { return true }
-    extra_slots <= rem2 / slot_bytes
+priv fn slot_required_vram(slot: u64, info: core.WorkingPoolInfo, vision_bytes: u64 = 0u64) -> Option<u64> {
+    if slot <= info.pool_capacity.to_u64() {
+        return .Some(std.u64.saturating_add(VRAM_MIN_HEADROOM_BYTES, vision_bytes))
+    }
+    let target_cap = projected_pool_capacity(info.pool_capacity, slot.to_u32())
+    let extra = (target_cap - info.pool_capacity).to_u64()
+    if extra > 0u64 && info.slot_bytes > 0u64 && extra > std.u64.MAX / info.slot_bytes {
+        return .None
+    }
+    let extra_bytes = extra * info.slot_bytes
+    if info.grow_overhead_bytes > std.u64.MAX - VRAM_CONCURRENCY_RESERVE_BYTES {
+        return .None
+    }
+    let base = std.u64.saturating_add(VRAM_CONCURRENCY_RESERVE_BYTES + info.grow_overhead_bytes, vision_bytes)
+    if extra_bytes > std.u64.MAX - base { return .None }
+    let steady = base + extra_bytes
+    // At the final growth step the previous pool has at most target_cap - 1 slots.
+    let old_slots = target_cap.to_u64() - 1u64
+    if old_slots > 0u64 && info.grow_overlap_bytes > (std.u64.MAX - steady) / old_slots {
+        return .None
+    }
+    .Some(steady + old_slots * info.grow_overlap_bytes)
 }
 
 pub fn admissible_concurrency(
     live_running: u64,
     info: core.WorkingPoolInfo,
     max_concurrent: u32,
+    vision_bytes: u64 = 0u64,
 ) -> u64
 ensures { limit => limit <= max_concurrent.to_u64() && (max_concurrent == 0 || limit > 0) } {
     let hard_cap = max_concurrent.to_u64()
@@ -146,23 +157,8 @@ ensures { limit => limit <= max_concurrent.to_u64() && (max_concurrent == 0 || l
     }
     let allowed = floor
     for s in floor + 1..=hard_cap {
-        if s <= info.pool_capacity.to_u64() {
-            if info.free_vram_bytes < VRAM_MIN_HEADROOM_BYTES {
-                break
-            }
-        } else {
-            let target_cap = projected_pool_capacity(info.pool_capacity, s.to_u32())
-            let extra = (target_cap - info.pool_capacity).to_u64()
-            if !vram_fits_growth(
-                info.free_vram_bytes,
-                VRAM_CONCURRENCY_RESERVE_BYTES,
-                extra,
-                info.slot_bytes,
-                info.grow_overhead_bytes,
-            ) {
-                break
-            }
-        }
+        let .Some(req) = slot_required_vram(s, info, vision_bytes) else { break }
+        if info.free_vram_bytes < req { break }
         allowed = s
     }
     allowed
@@ -735,6 +731,7 @@ priv fn EngineCache.execute_budget_plan(
     mut cache: EngineCache,
     plan: kv.BudgetEvictionPlan,
     model: core.LoadedModel,
+    sync_offloads: bool = true,
 ) needs { core.ModelRunner } {
     for img_id in plan.drop_image_ids {
         model.release_image_id(img_id)
@@ -744,6 +741,7 @@ priv fn EngineCache.execute_budget_plan(
     for v in plan.drop_host_checkpoints {
         cache.free_checkpoint_by_id(v.ckpt_id, model)
     }
+    let need_trim = !plan.drop_checkpoints.is_empty()
     for v in plan.drop_checkpoints {
         cache.free_checkpoint_by_id(v.ckpt_id, model)
     }
@@ -754,14 +752,31 @@ priv fn EngineCache.execute_budget_plan(
                 cache.free_checkpoint_by_id(cid, model)
             }
             cache.ledger.release_checkpoint()
+            need_trim = true
         }
     }
     if plan.need_trim_gpu_pool {
-        while !cache.inflight_ckpt_offloads.is_empty() {
-            let _ = cache.sync_one_ckpt_offload(model)
+        if sync_offloads {
+            while !cache.inflight_ckpt_offloads.is_empty() {
+                let _ = cache.sync_one_ckpt_offload(model)
+            }
+            let freed = model.trim_checkpoint_gpu_pool(0u32)
+            cache.ledger.account_gpu_pool_trimmed(freed)
+        } else {
+            if !cache.inflight_ckpt_offloads.is_empty() {
+                let before = cache.inflight_ckpt_offloads.len()
+                cache.poll_ckpt_offloads(model)
+                if cache.inflight_ckpt_offloads.len() < before {
+                    need_trim = true
+                }
+            }
+            if need_trim {
+                let freed = model.trim_checkpoint_gpu_pool(0u32)
+                if freed > 0u64 {
+                    cache.ledger.account_gpu_pool_trimmed(freed)
+                }
+            }
         }
-        let freed = model.trim_checkpoint_gpu_pool(0u32)
-        cache.ledger.account_gpu_pool_trimmed(freed)
     }
     cache.sync_ledger_gpu_ckpts()
 }
@@ -1759,6 +1774,24 @@ priv fn match_published_chunk_start(
     (move alt, rows)
 }
 
+priv fn can_promote_host_checkpoint_for_slot(
+    cache: EngineCache,
+    model: core.LoadedModel,
+    admitting_slot: u64,
+    vision_bytes: u64 = 0u64,
+) -> bool needs { core.ModelRunner } {
+    if admitting_slot <= 1u64 || cache.ledger.pooled_free_gpu_checkpoints > 0u32 {
+        return true
+    }
+    let ckpt_bytes = cache.ledger.checkpoint_slot_bytes
+    if ckpt_bytes == 0u64 { return true }
+    let info = model.working_pool_info()
+    if info.telemetry_state == 0u32 { return true }
+    if info.telemetry_state != 1u32 { return false }
+    let .Some(req) = slot_required_vram(admitting_slot, info, vision_bytes) else { return false }
+    info.free_vram_bytes >= ckpt_bytes && info.free_vram_bytes - ckpt_bytes >= req
+}
+
 /// Matches `s` against `RadixStateCache`, promotes any `OnHost` KV pages & checkpoint back to
 /// GPU L1 with strict integrity verification (invalidating corrupted host subtrees on failure),
 /// executes CoW tail block copy when required, and restores hybrid recurrent state.
@@ -1770,6 +1803,8 @@ priv fn admit_prefix_cache(
     prefill_limit: u64,
     reserved_blocks: u64,
     timing: core.StepTimeModel,
+    admitting_slot: u64,
+    vision_bytes: u64,
 ) -> u64 needs { core.ModelRunner } {
     s.fork_capture_target = .None
     s.fork_waiter = 0u64
@@ -1892,6 +1927,15 @@ priv fn admit_prefix_cache(
         }
     }
 
+    // Avoid promoting Host KV pages or allocating a fresh GPU checkpoint buffer when doing so
+    // would erode the VRAM headroom required to admit/grow `admitting_slot`.
+    if need_anchor && lease.checkpoint_on_host && cache.ledger.can_reserve_checkpoint() &&
+        !can_promote_host_checkpoint_for_slot(cache, model, admitting_slot, vision_bytes) {
+        s.fork_capture_target = .None
+        cache.radix.release_lease(move lease)
+        return 0u64
+    }
+
     // 1. Promote any OnHost KV pages from L2 Host Pinned -> GPU L1 with checksum verification.
     if !lease.host_kv_nodes.is_empty() {
         let host_count = lease.host_kv_nodes.len()
@@ -1952,7 +1996,8 @@ priv fn admit_prefix_cache(
             cache.radix.release_lease(move lease)
             return 0u64
         }
-        if !cache.prepare_vram_for_checkpoint(model, cid) {
+        if !cache.prepare_vram_for_checkpoint(model, cid) ||
+            !can_promote_host_checkpoint_for_slot(cache, model, admitting_slot, vision_bytes) {
             s.fork_capture_target = .None
             cache.radix.release_lease(move lease)
             return 0u64
@@ -2141,17 +2186,30 @@ priv fn waiter_may_admit(
     avail >= min_needed
 }
 
+priv fn running_reserved_blocks(running: Vec<SeqState>, cache: EngineCache) -> u64 {
+    let reserved = 0u64
+    for i in 0u64..running.len() {
+        let s = running[i]
+        if s.resources_released || decoding(s) || s.pending_finish || s.pending_error.is_some() { continue }
+        let need = cache.blocks_for_tokens(s.all_tokens.len())
+        let held = s.effective_block_count()
+        if need > held { reserved += need - held }
+    }
+    reserved
+}
+
 /// Returns the first eligible waiter, allowing bypass only when running work is stalled.
 priv fn first_admissible_waiter(
     mut waiting: Vec<SeqState>,
     running: Vec<SeqState>,
     cache: EngineCache,
     capacity: u64,
+    reserved_blocks: u64 = 0u64,
 ) -> Option<u64> {
     let stalled = running_all_stalled(running, capacity, cache)
     for i in 0u64..waiting.len() {
         if seq_backpressured(waiting[i]) { continue }
-        if waiter_may_admit(mut waiting[i], running, cache, capacity) {
+        if waiter_may_admit(mut waiting[i], running, cache, capacity, reserved_blocks) {
             return .Some(i)
         }
         if !stalled { return .None }
@@ -2190,23 +2248,51 @@ priv fn effective_max_concurrent(
     cfg: Config,
     mut cache: EngineCache,
     try_trim_ckpt: bool,
+    vision_bytes: u64 = 0u64,
 ) -> u64 needs { core.ModelRunner } {
     let live = live_running_count(running)
     let info = model.working_pool_info()
-    let limit = admissible_concurrency(live, info, cfg.max_concurrent)
-    if try_trim_ckpt && limit <= live && live < cfg.max_concurrent.to_u64() {
-        let freed = model.trim_checkpoint_gpu_pool(0u32)
-        if freed > 0u64 { cache.ledger.account_gpu_pool_trimmed(freed) }
-        // Idle image embeddings must not block the next request. Leased
-        // features are excluded from the LRU until their last ticket retires.
-        if info.telemetry_state == 1u32 && info.free_vram_bytes + freed < VRAM_MIN_HEADROOM_BYTES {
-            let target = VRAM_CONCURRENCY_RESERVE_BYTES - info.free_vram_bytes
-            freed += cache.reclaim_idle_images(model, target - freed)
+    let limit = admissible_concurrency(live, info, cfg.max_concurrent, vision_bytes)
+    if !try_trim_ckpt || limit > live || live >= cfg.max_concurrent.to_u64() || info.telemetry_state != 1u32 {
+        return limit
+    }
+    if !cache.inflight_ckpt_offloads.is_empty() {
+        cache.poll_ckpt_offloads(model)
+    }
+    let trimmed = model.trim_checkpoint_gpu_pool(0u32)
+    if trimmed > 0u64 {
+        cache.ledger.account_gpu_pool_trimmed(trimmed)
+        info = model.working_pool_info()
+        limit = admissible_concurrency(live, info, cfg.max_concurrent, vision_bytes)
+        if limit > live || info.telemetry_state != 1u32 {
+            return limit
         }
-        // CUDA releases are asynchronous. Only observed free memory counts.
-        if freed > 0u64 {
-            limit = admissible_concurrency(live, model.working_pool_info(), cfg.max_concurrent)
-        }
+    }
+    let next_slot = std.num.max(1u64, live) + 1u64
+    let .Some(need_vram) = slot_required_vram(next_slot, info, vision_bytes) else {
+        return limit
+    }
+    if info.free_vram_bytes >= need_vram {
+        return limit
+    }
+    let shortfall = need_vram - info.free_vram_bytes
+    let plan = kv.plan_vram_for_admission(
+        mut cache.ledger,
+        mut cache.radix,
+        mut cache.img_cache,
+        shortfall,
+        cache.avail_host_ckpt_slots(),
+        cache.inflight_ckpt_offloads.len(),
+        cache.can_evict_host_ckpt_for_offload(),
+    )
+    let did_work = !plan.drop_image_ids.is_empty() ||
+        !plan.drop_checkpoints.is_empty() ||
+        !plan.drop_host_checkpoints.is_empty() ||
+        !plan.offload_checkpoints.is_empty()
+    if did_work {
+        cache.execute_budget_plan(plan, model, false)
+        // CUDA frees and L2 offloads are asynchronous; only observed free memory counts.
+        limit = admissible_concurrency(live, model.working_pool_info(), cfg.max_concurrent, vision_bytes)
     }
     limit
 }
@@ -2753,18 +2839,16 @@ priv fn admit_waiting(
     timing: core.StepTimeModel = core.StepTimeModel.new(),
 ) -> bool needs { core.ModelRunner, Notifier } {
     let max_seqs = cfg.max_concurrent.to_u64()
-    if waiting.is_empty() || live_running_count(running) >= admit_limit || running.len() >= max_seqs { return false }
+    let cur_limit = admit_limit
+    if waiting.is_empty() || live_running_count(running) >= cur_limit || running.len() >= max_seqs { return false }
     let sent = false
     let memory_blocked = false
     let stalled = running_all_stalled(running, capacity, cache)
     let active_prefill = false
-    let reserved_blocks = 0u64
+    let reserved_blocks = running_reserved_blocks(running, cache)
     for i in 0u64..running.len() {
         let s = running[i]
         if s.resources_released || decoding(s) || s.pending_finish || s.pending_error.is_some() { continue }
-        let need = cache.blocks_for_tokens(s.all_tokens.len())
-        let held = s.effective_block_count()
-        if need > held { reserved_blocks += need - held }
         if s.step_tokens > 0u32 && s.generated_count == 0u32 { active_prefill = true }
     }
     let old = std.mem.replace(mut waiting, Vec.new_linear<SeqState>())
@@ -2774,7 +2858,7 @@ priv fn admit_waiting(
             // Backpressured waiters must drain pending_events before re-admission so they neither
             // sample past backpressure nor head-of-line block healthy waiters behind them.
             waiting.push_linear(move s)
-        } else if memory_blocked || live_running_count(running) >= admit_limit || running.len() >= max_seqs {
+        } else if memory_blocked || live_running_count(running) >= cur_limit || running.len() >= max_seqs {
             waiting.push_linear(move s)
         } else if n == 0u64 || n > capacity {
             let (kept, delivered) = seq_finish_or_queue(
@@ -2812,7 +2896,22 @@ priv fn admit_waiting(
                 return
             }
             let want_progress = cache.blocks_for_tokens(n)
-            let start = admit_prefix_cache(mut s, mut cache, model, cfg.max_num_batched_tokens.to_u64(), reserved_blocks, timing)
+            let admitting_slot = live_running_count(running) + 1u64
+            let vision_bytes = if admitting_slot > 1u64 { vision_admission_bytes(s, cache, model) } else { 0u64 }
+            if vision_bytes > 0u64 &&
+                effective_max_concurrent(running, model, cfg, mut cache, true, vision_bytes) < admitting_slot {
+                waiting.push_linear(move s)
+                return
+            }
+            let host_ckpts_before = cache.radix.host_checkpoint_count()
+            let start = admit_prefix_cache(
+                mut s, mut cache, model, cfg.max_num_batched_tokens.to_u64(),
+                reserved_blocks, timing, admitting_slot, vision_bytes,
+            )
+            if cache.radix.host_checkpoint_count() < host_ckpts_before {
+                let refreshed = effective_max_concurrent(running, model, cfg, mut cache, false)
+                if refreshed < cur_limit { cur_limit = refreshed }
+            }
             s.num_computed = start.to_u32()
             s.prev_computed = start.to_u32()
             let max_take = std.num.min(n - start, budget)
@@ -4484,9 +4583,18 @@ priv fn refresh_waiter_admission(
     if waiting.is_empty() || running.len() >= hard_cap || !has_unbackpressured_waiter(waiting) {
         return WaiterAdmission { first: .None, limit: hard_cap }
     }
-    let limit = effective_max_concurrent(running, model, cfg, mut cache, true)
+    let limit = effective_max_concurrent(running, model, cfg, mut cache, false)
     if !can_admit_more(running, limit, cfg.max_concurrent) {
-        return WaiterAdmission { first: .None, limit }
+        let reserved = running_reserved_blocks(running, cache)
+        let first = first_admissible_waiter(mut waiting, running, cache, capacity, reserved)
+        if first.is_none() {
+            return WaiterAdmission { first: .None, limit }
+        }
+        limit = effective_max_concurrent(running, model, cfg, mut cache, true)
+        if !can_admit_more(running, limit, cfg.max_concurrent) {
+            return WaiterAdmission { first: .None, limit }
+        }
+        return WaiterAdmission { first, limit }
     }
     let first = first_admissible_waiter(mut waiting, running, cache, capacity)
     WaiterAdmission { first, limit }

@@ -6381,8 +6381,8 @@ void test_dflash2_end_to_end() {
         m_df.build(false, false, kDefaultSpecNgramSize, false, 256, 0, 256, 256, 64, 4, 32, 0, false, &df_cfg, 0);
 
         PerfuseCudaWorkingPoolInfo info_plain{}, info_df{};
-        require_api(perfuse_cuda_working_pool_info(m_plain.handle, &info_plain), "13f plain pool info");
-        require_api(perfuse_cuda_working_pool_info(m_df.handle, &info_df), "13f df pool info");
+        require_api(perfuse_cuda_working_pool_budget(m_plain.handle, &info_plain), "13f plain pool info");
+        require_api(perfuse_cuda_working_pool_budget(m_df.handle, &info_df), "13f df pool info");
         const uint64_t expected_df_slot =
             static_cast<uint64_t>(df_cfg.num_hidden_layers) * 2ULL *
             static_cast<uint64_t>(df_cfg.sliding_window) *
@@ -6390,8 +6390,9 @@ void test_dflash2_end_to_end() {
             static_cast<uint64_t>(df_cfg.head_dim) * 2ULL;
         require(info_df.slot_bytes == info_plain.slot_bytes + expected_df_slot,
                 "13f working_pool_info slot_bytes did not include exact DFlash2 ring KV slot bytes!");
-        require(info_df.grow_overhead_bytes > info_plain.grow_overhead_bytes,
-                "13f working_pool_info grow_overhead_bytes must reflect DFlash2 ring growth!");
+        require(info_df.grow_overlap_bytes >= expected_df_slot &&
+                info_df.grow_overlap_bytes >= info_plain.grow_overlap_bytes,
+                "13f working_pool_info grow_overlap_bytes must reflect DFlash2 ring growth!");
 
         // Grow pool to 6 active concurrent sequences, run a speculative round (captures graphs).
         const PerfuseCudaSamplingParams greedy = kGreedyParams;
@@ -6414,7 +6415,7 @@ void test_dflash2_end_to_end() {
             require_api(perfuse_cuda_collect_speculative_round(
                 m_df.handle, rslot, out.data(), 8, &cnt, 1, &sfx, 1), "13f pre-trim collect");
         }
-        require_api(perfuse_cuda_working_pool_info(m_df.handle, &info_df), "13f grown info");
+        require_api(perfuse_cuda_working_pool_budget(m_df.handle, &info_df), "13f grown info");
         require(info_df.active_slots == 6u && info_df.pool_capacity >= 6u, "13f pool did not grow to 6");
         const uint32_t grown_cap = info_df.pool_capacity;
 
@@ -6425,7 +6426,7 @@ void test_dflash2_end_to_end() {
         require(freed_bytes >= static_cast<uint64_t>(grown_cap - 1u) * expected_df_slot,
                 "13f trim_working_pool did not reclaim DFlash2 ring KV bytes!");
 
-        require_api(perfuse_cuda_working_pool_info(m_df.handle, &info_df), "13f trimmed info");
+        require_api(perfuse_cuda_working_pool_budget(m_df.handle, &info_df), "13f trimmed info");
         require(info_df.active_slots == 0u && info_df.pool_capacity == 1u, "13f pool_capacity != 1 after trim");
 
         // Post-trim prefill + DFlash2 speculative rounds must recapture cleanly and match ordinary greedy bit-exact!

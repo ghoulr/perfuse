@@ -96,8 +96,8 @@ struct OffloadPool {
     bool init(const PerfuseCudaModelConfig& mcfg, const PerfuseCudaQwen4Config& qcfg,
               uint32_t offload_mib, uint32_t max_batch, const uint64_t* expert_bytes_ptr, size_t expert_bytes_len,
               const uint32_t* expert_order_ptr = nullptr, size_t expert_order_len = 0,
-              const PerfuseCudaVisionConfig* vcfg = nullptr) {
-        if (offload_mib == 0) {
+              const PerfuseCudaVisionConfig* vcfg = nullptr, bool embed_only = false) {
+        if (!embed_only && offload_mib == 0) {
             throw std::runtime_error("offload_mib must be > 0 when initializing OffloadPool");
         }
         int dev = 0, can_map = 0;
@@ -121,7 +121,6 @@ struct OffloadPool {
         moe_intermediate = qcfg.moe_intermediate_size;
         max_batch_tokens = max_batch;
 
-        const uint64_t budget_bytes = static_cast<uint64_t>(offload_mib) * MIB;
         uint64_t emb_elems = static_cast<uint64_t>(vocab_size) * static_cast<uint64_t>(hidden_size);
         if (emb_elems > UINT64_MAX / sizeof(__half)) {
             throw std::runtime_error("embed_tokens byte size overflow");
@@ -129,6 +128,9 @@ struct OffloadPool {
         const uint64_t embed_bytes = emb_elems * sizeof(__half);
         placement.embed_bytes = embed_bytes;
 
+        if (embed_only) return true;
+
+        const uint64_t budget_bytes = static_cast<uint64_t>(offload_mib) * MIB;
         if (budget_bytes < embed_bytes) {
             uint64_t min_mib = (embed_bytes + MIB - 1) / MIB;
             throw std::runtime_error(

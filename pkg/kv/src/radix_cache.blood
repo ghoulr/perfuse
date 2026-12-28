@@ -2474,17 +2474,38 @@ priv fn should_replace_host_checkpoint(cand: CheckpointVictim, host_victim: Chec
     cheaper_checkpoint(host_victim, cand, .Host)
 }
 
-pub fn RadixStateCache.select_checkpoint_victim(
+priv fn is_idle_gpu_checkpoint(node: RadixNode) -> bool {
+    if node.invalidated || node.refs > 0u32 || node.tail_writer { return false }
+    if node.checkpoint is .Some(ck) {
+        ck.residency == .Gpu && !ck.offload_pending
+    } else {
+        false
+    }
+}
+
+pub fn RadixStateCache.idle_gpu_checkpoint_count(c: RadixStateCache) -> u64 {
+    let count = 0u64
+    for nid in c.checkpoint_nodes.items_view() {
+        if c.nodes.get_view(nid) is .Some(node) && is_idle_gpu_checkpoint(node) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn select_checkpoint_victim_filtered(
     c: RadixStateCache,
     tier: Residency,
-    protected_ckpt_id: u64 = 0u64,
-    background: bool = false,
+    protected_ckpt_id: u64,
+    background: bool,
+    idle_only: bool,
 ) -> Option<CheckpointVictim> {
     let best: Option<CheckpointVictim> = .None
     for nid in c.checkpoint_nodes.items_view() {
         let .Some(node) = c.nodes.get_view(nid) else { continue }
         if node.invalidated { continue }
-        if tier == .Host && node.refs > 0u32 { continue }
+        if (tier == .Host || idle_only) && node.refs > 0u32 { continue }
+        if idle_only && node.tail_writer { continue }
         let .Some(ck) = node.checkpoint else { continue }
         if ck.residency != tier || ck.offload_pending || (protected_ckpt_id != 0u64 && ck.ckpt_id == protected_ckpt_id) {
             continue
@@ -2512,6 +2533,15 @@ pub fn RadixStateCache.select_checkpoint_victim(
         if c.nodes.get_view(v.node_id) is .Some(n) && n.tail_writer { return .None }
     }
     best
+}
+
+pub fn RadixStateCache.select_checkpoint_victim(
+    c: RadixStateCache,
+    tier: Residency,
+    protected_ckpt_id: u64 = 0u64,
+    background: bool = false,
+) -> Option<CheckpointVictim> {
+    select_checkpoint_victim_filtered(c, tier, protected_ckpt_id, background, false)
 }
 
 pub fn RadixStateCache.mark_checkpoint_offload_pending(mut c: RadixStateCache, node_id: u64) -> bool {
@@ -2806,7 +2836,7 @@ pub fn ImageFeatureCache.idle_count(c: ImageFeatureCache) -> u64 {
     c.idle_lru.len()
 }
 
-priv fn ImageFeatureCache.idle_bytes(c: ImageFeatureCache) -> u64 {
+pub fn ImageFeatureCache.idle_bytes(c: ImageFeatureCache) -> u64 {
     let sum = 0u64
     let n = c.idle_lru.len()
     for i in 0u64..n {
@@ -3068,6 +3098,81 @@ pub fn plan_vram_for_vision(
             plan.drop_checkpoints.push(v)
         }
     }
+    plan
+}
+
+/// Plans non-blocking VRAM reclamation to cover `shortfall_bytes` for admitting the next slot.
+/// Protects leased (`refs > 0`), tail-writer, and in-flight checkpoints as well as leased images.
+/// Avoids pointless eviction when total reclaimable idle caches cannot reach `shortfall_bytes`.
+pub fn plan_vram_for_admission(
+    mut ledger: VramBudgetLedger,
+    mut radix: RadixStateCache,
+    mut images: ImageFeatureCache,
+    shortfall_bytes: u64,
+    avail_host_ckpt_slots: u64,
+    inflight_ckpt_offloads: u64 = 0u64,
+    allow_host_evict: bool = false,
+) -> BudgetEvictionPlan {
+    let plan = BudgetEvictionPlan {}
+    if shortfall_bytes == 0u64 {
+        plan.satisfied = true
+        return plan
+    }
+
+    let ckpt_bytes = ledger.checkpoint_slot_bytes
+    let inflight_bytes = if ckpt_bytes > 0u64 {
+        std.u64.saturating_mul(inflight_ckpt_offloads, ckpt_bytes)
+    } else {
+        0u64
+    }
+    if inflight_bytes >= shortfall_bytes {
+        plan.satisfied = true
+        return plan
+    }
+    let need = shortfall_bytes - inflight_bytes
+
+    let idle_ckpts = radix.idle_gpu_checkpoint_count()
+    let idle_ckpt_bytes = if ckpt_bytes > 0u64 {
+        std.u64.saturating_mul(idle_ckpts, ckpt_bytes)
+    } else {
+        0u64
+    }
+    let idle_img_bytes = images.idle_bytes()
+    if std.u64.saturating_add(idle_ckpt_bytes, idle_img_bytes) < need {
+        return plan
+    }
+
+    let planned = 0u64
+    let host_rem = avail_host_ckpt_slots
+    // 1. Prefer lossless async L2 offload for idle GPU checkpoints when Host L2 can accept them.
+    if ckpt_bytes > 0u64 && (host_rem > 0u64 || allow_host_evict) {
+        while planned < need {
+            let .Some(v) = select_checkpoint_victim_filtered(radix, .Gpu, 0u64, false, true) else { break }
+            if !claim_host_slot(mut radix, v, mut host_rem, allow_host_evict, 0u64, mut plan) {
+                break
+            }
+            let _ = radix.mark_checkpoint_offload_pending(v.node_id)
+            planned = std.u64.saturating_add(planned, ckpt_bytes)
+            plan.need_trim_gpu_pool = true
+        }
+    }
+    // 2. Evict only unleased idle vision features (LRU order) for any remaining shortfall.
+    while planned < need {
+        let .Some((img_id, img_bytes)) = images.evict_one() else { break }
+        ledger.release_vision(img_bytes)
+        plan.drop_image_ids.push(img_id)
+        planned = std.u64.saturating_add(planned, img_bytes)
+    }
+    // 3. Drop remaining idle GPU checkpoints when L2 is unavailable or cannot take more entries.
+    while planned < need && ckpt_bytes > 0u64 {
+        let .Some(v) = select_checkpoint_victim_filtered(radix, .Gpu, 0u64, false, true) else { break }
+        let _ = radix.drop_node_checkpoint(v.node_id)
+        ledger.release_checkpoint()
+        plan.drop_checkpoints.push(v)
+        plan.need_trim_gpu_pool = true
+        planned = std.u64.saturating_add(planned, ckpt_bytes)
+    }
+    plan.satisfied = planned >= need
     plan
 }
 

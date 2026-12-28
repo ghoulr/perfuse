@@ -1695,12 +1695,6 @@ struct DFlash2Engine {
         return static_cast<size_t>(cfg.num_hidden_layers) * 2ULL * layer_kv_half_slot_bytes();
     }
 
-    // Peak transient allocation above existing capacity during atomic pool growth.
-    size_t grow_transient_bytes(int target_cap) const {
-        if (target_cap <= 0 || cfg.num_hidden_layers <= 0) return 0;
-        return static_cast<size_t>(target_cap) * slot_bytes();
-    }
-
     void allocate_pool_exact(int target_cap, cudaStream_t stream) {
         if (target_cap <= 0) return;
         const size_t half_slot = layer_kv_half_slot_bytes();

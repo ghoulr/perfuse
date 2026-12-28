@@ -123,7 +123,7 @@ build/perfuse --model "$MODEL" --kv-cache-dtype int4 --kv-cache-tokens 4M --gpu-
 
 - **弹性并发**：默认 `--concurrent auto`，调度器依据显存余量与 KV 池动态调节并发路数，并自动命中分桶解码 CUDA Graph；也可用 `--concurrent N` 显式设硬上限。`--max-queue N` 限制在途总请求数（默认 `64`，超限返回 HTTP 429）。
 - **近似 INT8 预填（可选）**：`--int8-prefill`（默认关闭，仅适用于 Qwen4 EXL3，与 `--fp8` 互斥）按**本步整批总 token 数**触发：当单步总 token 数 `>= 256`、步内至少有一条序列处于预填（`q_len > 1`）、非投机验收且本步无图像输入时启用 INT8 投影加速（多条较短预填合批累计达到 256 token 也会触发；若将 `--max-batched-tokens` 设低于 256，单条长输入同样不会触发）。可明显降低长输入 TTFT，但会轻微改变预填数值精度，纯解码与投机验收精度不变。
-- **权重卸载（实验性）**：默认 `--offload-mib 0`（零卸载，全部主干专家常驻 GPU，量化 Engram 独立映射至主机内存）。显存受限时可传入正数 `--offload-mib N` 将部分权重卸载到主机内存。
+- **权重卸载（实验性）**。默认 `--offload-mib 0`，量化 Engram 仍独立映射到主机内存。Qwen4 EXL3 使用 `--offload-mib auto` 时，加载器根据权重头、KV 池、运行工作区估计值和可用显存决定是否将输入词嵌入映射到主机，视觉与专家仍在 GPU。其他模型使用 `auto` 时保持零卸载。自动估算无法保证任意负载都能装下。指定正数 `--offload-mib N` 可按 MiB 设置卸载目标，此时也可能卸载视觉或专家权重。
 
 ### 图像输入
 
@@ -285,5 +285,29 @@ pkg/backend_cuda/csrc/build/test_cuda_state_cache
 pkg/backend_cuda/csrc/build/test_cuda_logit_mask
 pkg/backend_cuda/csrc/build/test_cuda_q5_k --gguf "${ASR_MODEL:?请设置 GGUF 文件路径}"
 ```
+
+### RTX 5070 Ti（SM120）远程验证
+
+在本机用 Docker 构建，远端仅需 CUDA 12.8 运行库、PNG/WebP 运行库、rsync 和兼容的 NVIDIA 驱动。先把 DFlash2 快照放在远端 `~/perfuse-sm120/draft/`。脚本会更新该目录旁的 `bin/`，关闭 PTX JIT 并串行运行九组 CUDA 测试，不启动常驻服务。
+
+```sh
+# Build the image once on the development host.
+docker build -t perfuse-sm120:verified -f tests/Dockerfile.sm120 tests
+tests/sm120.sh 5070
+```
+
+实测 CUDA 12.8 的 ptxas 在 SM120 上未通过大量并列分数的 Top-K 一致性测试。使用 ptxas 13.2 组装内核、链接 CUDA 12.8 运行库后通过。更换工具链时使用新的构建目录，避免复用旧的 CUDA 产物。
+
+在远端用 Qwen4-35B-A3B EXL3-v3 2.5 bpw（16GB 版）测试时，将完整快照放到 `~/perfuse-sm120/model/`。以下配置保留视觉和 MTP，监听本机回环地址，不加载 ASR。
+
+```sh
+cd ~/perfuse-sm120
+LD_LIBRARY_PATH="$PWD/bin:/usr/local/cuda/lib64" CUDA_DISABLE_PTX_JIT=1 \
+  bin/perfuse --model "$PWD/model" --model-id qwen4-35b-a3b --host 127.0.0.1 --port 38082 \
+  --vision --mtp --offload-mib auto --concurrent 4 \
+  --kv-cache-dtype int4 --kv-cache-tokens 32K --max-batched-tokens 512
+```
+
+改用 DFlash2 时，将 `--mtp` 替换为 `--draft-model "$PWD/draft"`。该快照在 5070 Ti 上启动时应看到 `embedding_mib=970, vision_layers=0` 和 `experts=0`。长前缀反复复用时，可将 KV 参数改为 `--kv-cache-tokens 128K --gpu-kv-tokens 32K --max-seq-len 32K`，用主机内存多保留 96K 冷缓存。详见[实机记录](docs/plan.md)。
 
 完整的 HTTP 吞吐、延迟、前缀复用、回答质量与语音转写实测记录见 [benchmarks/README.md](benchmarks/README.md)。
