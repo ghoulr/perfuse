@@ -1,0 +1,251 @@
+namespace bench
+
+@derive(std.Show)
+priv struct Invalid { reason: str }
+
+priv fn sha256(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+priv struct Config {
+    root: str = "benchmark"
+    url: str = "http://127.0.0.1:8000"
+    model: str = "qwen4-35b-a3b"
+    label: str = ""
+    output: str = ""
+    datasets: Vec<str> = []
+    lanes: Vec<u64> = []
+    tokens: u64 = 128
+    runs: u64 = 3
+    records: u64 = 0
+    warmup: u64 = 1
+    files: Vec<str> = []
+    finish: str = "stop"
+    seed: u64 = 42
+    control: bool = false
+    suite: str = "benchmarks/prompts/solo_35b.json"
+    cases: Vec<str> = []
+    prompt_tokens: u64 = 32768
+    shared: bool = false
+    needle: bool = true
+    depth: str = "0.5"
+    calibrate: bool = false
+    chars_per_token: f64 = 4.0
+    temperature: f64 = 0.0
+    top_p: f64 = 1.0
+    endpoint: str = "chat"
+    thinking: str = "off"
+    cache: str = "omit"
+    extra: str = "{}"
+    resources: bool = false
+    gpu: u64 = 0
+    interval: i64 = 500
+}
+
+priv fn allowed(command: str, flag: str) -> bool {
+    if command == "download" { return flag == "--data-dir" || flag == "--dataset" }
+    if flag == "--record-resources" || flag == "--record-vram" || flag == "--gpu-index" || flag == "--sample-ms" { return true }
+    if flag == "--model" || flag == "--base-url" || flag == "--output" { return true }
+    match command {
+        "run" => flag == "--label" || flag == "--dataset" || flag == "--data-dir" || flag == "--concurrency" || flag == "--tokens"
+        "mtp" => flag == "--records" || flag == "--runs" || flag == "--concurrency" || flag == "--tokens"
+        "prefix" => flag == "--seed" || flag == "--control"
+        "asr" => flag == "--runs" || flag == "--warmup"
+        "batch" => flag == "--expect-finish"
+        "solo" | "long" => match flag {
+            "--runs" | "--warmup" | "--temperature" | "--top-p" | "--seed" | "--tokens" | "--max-tokens" |
+            "--endpoint" | "--thinking-mode" | "--cache-prompt" | "--extra-body" => true
+            "--suite" | "--cases" | "--label" => command == "solo"
+            "--prompt-tokens" | "--concurrency" | "--shared-prefix" | "--calibrate" | "--no-needle" |
+            "--needle-depth" | "--chars-per-token" => command == "long"
+            _ => false
+        }
+        _ => false
+    }
+}
+
+priv fn parse(args: Vec<str>) -> Config fails { Invalid, std.Malformed, std.Overflow } {
+    let cfg = Config {}
+    if args[0] == "asr" {
+        cfg.model = "cohere-transcribe-2.0"
+        cfg.runs = 10
+        cfg.warmup = 2
+    }
+    if args[0] == "solo" { cfg.tokens = 0 }
+    if args[0] == "prefix" { cfg.seed = 2026 }
+    if args[0] == "long" {
+        cfg.runs = 1
+        cfg.warmup = 0
+    }
+    let i = 1u64
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1
+        if !flag.starts_with("--") && (args[0] == "asr" || args[0] == "batch") {
+            cfg.files.push(move flag)
+            continue
+        }
+        if !allowed(args[0], flag) { fail Invalid { reason: "Unexpected option for ${args[0]}: $flag" } }
+        if flag == "--record-resources" || flag == "--record-vram" {
+            cfg.resources = true
+            continue
+        }
+        if flag == "--control" {
+            cfg.control = true
+            continue
+        }
+        if flag == "--shared-prefix" {
+            cfg.shared = true
+            continue
+        }
+        if flag == "--no-needle" {
+            cfg.needle = false
+            continue
+        }
+        if flag == "--calibrate" {
+            cfg.calibrate = true
+            continue
+        }
+        if i == args.len() || args[i].starts_with("--") { fail Invalid { reason: "Missing value for $flag" } }
+        if flag == "--dataset" || flag == "--concurrency" {
+            while i < args.len() && !args[i].starts_with("--") {
+                if flag == "--dataset" {
+                    let _ = source(args[i])?
+                    if cfg.datasets.contains(args[i]) { fail Invalid { reason: "Duplicate dataset" } }
+                    cfg.datasets.push(args[i].clone())
+                } else {
+                    let n = std.num.parse_u64(args[i])?
+                    if n == 0 || n > 64 || cfg.lanes.contains(n) { fail Invalid { reason: "Use distinct concurrency levels from 1 to 64" } }
+                    if args[0] == "run" && (n > 16 || 64 % n != 0) { fail Invalid { reason: "Use concurrency 1, 2, 4, 8 or 16" } }
+                    cfg.lanes.push(n)
+                }
+                i += 1
+            }
+            continue
+        }
+        let value = args[i].clone()
+        match flag {
+            "--gpu-index" => cfg.gpu = std.num.parse_u64(value)?
+            "--sample-ms" => cfg.interval = std.num.parse_i64(value)?
+            "--data-dir" => cfg.root = value
+            "--base-url" => cfg.url = if value.ends_with("/") { value[0..value.len() - 1].clone() } else { value.clone() }
+            "--endpoint" => cfg.endpoint = value
+            "--thinking-mode" => cfg.thinking = value
+            "--cache-prompt" => cfg.cache = value
+            "--extra-body" => cfg.extra = value
+            "--model" => cfg.model = value
+            "--label" => cfg.label = value
+            "--output" => cfg.output = value
+            "--expect-finish" => cfg.finish = value
+            "--seed" => cfg.seed = std.num.parse_u64(value)?
+            "--warmup" => cfg.warmup = std.num.parse_u64(value)?
+            "--suite" => cfg.suite = value
+            "--cases" => cfg.cases = value.split(",")
+            "--prompt-tokens" => cfg.prompt_tokens = std.num.parse_u64(value)?
+            "--chars-per-token" => cfg.chars_per_token = std.num.parse_f64(value)?
+            "--needle-depth" => cfg.depth = value
+            "--temperature" => cfg.temperature = std.num.parse_f64(value)?
+            "--top-p" => cfg.top_p = std.num.parse_f64(value)?
+            "--tokens" | "--max-tokens" => cfg.tokens = std.num.parse_u64(value)?
+            "--records" => cfg.records = std.num.parse_u64(value)?
+            "--runs" => cfg.runs = std.num.parse_u64(value)?
+            _ => fail Invalid { reason: "Unknown flag: $flag" }
+        }
+        i += 1
+    }
+    if cfg.endpoint != "chat" && cfg.endpoint != "completions" { fail Invalid { reason: "Invalid endpoint" } }
+    if cfg.thinking != "off" && cfg.thinking != "on" && cfg.thinking != "omit" { fail Invalid { reason: "Invalid thinking mode" } }
+    if cfg.cache != "true" && cfg.cache != "false" && cfg.cache != "omit" { fail Invalid { reason: "Invalid cache mode" } }
+    if !cfg.url.starts_with("http://") { fail Invalid { reason: "Use a trusted HTTP endpoint" } }
+    if cfg.datasets.is_empty() { cfg.datasets = ["sharegpt", "wikitext2", "agent"] }
+    if cfg.lanes.is_empty() { cfg.lanes = if args[0] == "mtp" { [1, 4, 8, 16] } else if args[0] == "long" { [1] } else { [4] } }
+    if (cfg.tokens < 2 && (args[0] == "mtp" || args[0] == "run")) || cfg.runs == 0 { fail Invalid { reason: "Need at least two tokens and one run" } }
+    if args[0] == "run" && (cfg.label.is_empty() || cfg.lanes.len() != 1) {
+        fail Invalid { reason: "Provide --label and one concurrency level" }
+    }
+    if args[0] != "download" && args[0] != "run" && args[0] != "asr" && cfg.output.is_empty() { fail Invalid { reason: "Provide --output FILE" } }
+    if cfg.output.is_empty() && args[0] == "run" { cfg.output = "${cfg.root}/${cfg.label}.json" }
+    if cfg.resources && (cfg.output.is_empty() || cfg.interval <= 0) { fail Invalid { reason: "Resource sampling requires output and a positive interval" } }
+    cfg
+}
+
+priv fn execute(args: Vec<str>)
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process }
+    fails { Invalid, std.sys.IoError, std.sys.Nonzero, std.Malformed, std.Overflow, std.json.Bad, zip.Error, asr.Error, http.ClientError, http.InvalidHeader } {
+    if args.is_empty() || args.contains("--help") {
+        std.sys.Stdio.eprintln(r#"Run from the Perfuse root. Default server: http://127.0.0.1:8000
+bench download [--data-dir DIR] [--dataset sharegpt wikitext2 agent]
+bench run --label NAME [--dataset NAME ...] [--concurrency 1|2|4|8|16] [--tokens 128] [--data-dir DIR]
+bench compare BASE.json CANDIDATE.json
+bench mtp --output FILE [--concurrency 1 4 8 16] [--records 0] [--runs 3] [--tokens 128]
+bench batch REQUESTS.jsonl --output FILE [--expect-finish stop|length|either]
+bench prefix --output FILE [--control] [--seed 2026]
+bench solo --output FILE [--label NAME] [--suite PATH] [--cases ID,ID]
+bench long --output FILE [--concurrency N] [--prompt-tokens N] [--chars-per-token N] [--calibrate] [--shared-prefix] [--needle-depth spread|0.5] [--no-needle]
+bench asr WAV ... [--warmup 2] [--runs 10]
+HTTP options: --base-url URL, --model ID, --output FILE, BENCH_API_KEY (environment)
+Optional Linux GPU sampling: --record-resources --gpu-index 0 --sample-ms 500
+Solo and long: --runs N --warmup N --tokens N --temperature N --top-p N --seed N --endpoint chat|completions --thinking-mode off|on|omit --cache-prompt true|false|omit --extra-body JSON"#)
+        return
+    }
+    if args[0] == "compare" {
+        if args.len() != 3 { fail Invalid { reason: "Expected two public-v1 reports" } }
+        compare(read_report(args[1])?, read_report(args[2])?)?
+        return
+    }
+    let cfg = parse(args)?
+    if !cfg.resources {
+        dispatch(args[0], cfg)?
+        return
+    }
+    let done = std.sync.Atomic.new(false)
+    scope {
+        let sampler = fork {
+            monitor(cfg, done) catch {
+                Invalid { reason } => fail Invalid { reason }
+                std.sys.IoError { kind, .. } => fail Invalid { reason: "Resource monitor I/O: $kind" }
+                std.sys.Nonzero { .. } => fail Invalid { reason: "nvidia-smi failed" }
+                std.tasks.Cancelled { .. } => fail Invalid { reason: "Resource monitor cancelled" }
+                _ => fail Invalid { reason: "Invalid resource counters" }
+            }
+        }
+        dispatch(args[0], cfg) catch {
+            err => {
+                done.store(true, .Release)
+                std.tasks.Task.cancel(move sampler)
+                fail err
+            }
+        }
+        done.store(true, .Release)
+        std.tasks.Task.join(move sampler)?
+    }
+}
+
+priv fn dispatch(command: str, cfg: Config)
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process }
+    fails { Invalid, std.sys.IoError, std.sys.Nonzero, std.Malformed, std.json.Bad, zip.Error, asr.Error, http.ClientError, http.InvalidHeader } {
+    match command {
+        "download" => { for name in cfg.datasets { download(cfg.root, name)? } }
+        "run" => run(cfg)?
+        "mtp" => mtp(cfg)?
+        "batch" => batch_file(cfg)?
+        "prefix" => prefix(cfg)?
+        "asr" => audio(cfg)?
+        "solo" => solo(cfg)?
+        "long" => long_context(cfg)?
+        _ => fail Invalid { reason: "Unknown command: $command" }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.Overflow, std.json.Bad, zip.Error, asr.Error, http.ClientError, http.InvalidHeader } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        execute(std.os.args()) catch {
+            Invalid { reason } => {
+                std.sys.Stdio.eprintln(reason)
+                return 1u8
+            }
+            err => fail err
+        }
+        0u8
+    }
+}

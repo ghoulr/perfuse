@@ -1,0 +1,70 @@
+namespace bench
+
+priv fn job_from_json(raw: std.json.Cursor, finish: str) -> Job fails { std.json.Bad, std.Malformed, Invalid } {
+    let fields = raw.decode<Map<str, std.json.Value>>()?
+    let limit = raw.opt_u64("max_completion_tokens")? ?? raw.u64_or("max_tokens", 0)?
+    if limit == 0 { fail Invalid { reason: "Set a positive token limit in each request" } }
+    let schema = ""
+    if raw.opt_field("response_format")? is .Some(fmt) {
+        if fmt.str_or("type", "")? == "json_schema" {
+            schema = std.text.from_utf8_slice(fmt.field("json_schema")?.field("schema")?.raw()?)?
+        }
+    }
+    let options = Map.new<str, std.json.Value>()
+    if raw.opt_field("stream_options")? is .Some(opts) { options = opts.decode<Map<str, std.json.Value>>()? }
+    options.insert("include_usage", .Bool { value: true })
+    fields.insert("stream", .Bool { value: true })
+    fields.insert("stream_options", std.json.Value.parse(std.json.encode(options))?)
+    Job { body: std.json.encode(fields), limit, finish: finish.clone(), schema }
+}
+
+priv fn batch_file(cfg: Config)
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { Invalid, std.sys.IoError, std.json.Bad, http.InvalidHeader, std.Malformed } {
+    if cfg.files.len() != 1 { fail Invalid { reason: "Expected one requests.jsonl file" } }
+    if cfg.finish != "stop" && cfg.finish != "either" && cfg.finish != "length" { fail Invalid { reason: "Invalid --expect-finish" } }
+    let raw = std.sys.Fs.read(cfg.files[0])?
+    let docs = std.json.Cursor.new(raw)
+    let jobs: Vec<Job> = []
+    while docs.next_doc()? is .Some(doc) { jobs.push(job_from_json(doc, cfg.finish)?) }
+    let result = batch(sha256(raw), burst(cfg.url, jobs)?)
+    std.sys.Stdio.eprintln("${result.requests} requests, ${rounded(result.output_tokens_per_s)} tok/s")
+    std.sys.write_text(cfg.output, std.json.encode_pretty(result))?
+}
+
+priv fn prefix_batch(cfg: Config, stage: str, key_group: str, count: u64, copies: u64) -> Batch
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Stdio }
+    fails { Invalid, std.json.Bad, http.InvalidHeader } {
+    let turns: Vec<Vec<Turn>> = []
+    let suffix = std.text.repeat(" Study the operating procedures and follow the instructions carefully.", copies)
+    for i in 0..count {
+        let key = sha256("${cfg.seed}-$key_group-$i")
+        turns.push([
+            Turn { role: "system", content: "${key[0..16]} $suffix" },
+            Turn { role: "user", content: "$stage Suggest a color for a new bike." },
+        ])
+    }
+    let result = measure(cfg, turns, 1, true)?
+    let cached = 0u64
+    let prompt = 0u64
+    for row in result.rows {
+        let .Some(n) = row.cached_tokens else { fail Invalid { reason: "Missing cached token count" } }
+        cached += n
+        prompt += row.prompt_tokens
+    }
+    std.sys.Stdio.eprintln("$stage ${rounded(result.wall_s)} s, cached $cached/$prompt")
+    result
+}
+
+priv fn prefix(cfg: Config)
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { Invalid, std.sys.IoError, std.json.Bad, http.InvalidHeader } {
+    let report = Map.new<str, Batch>()
+    if !cfg.control {
+        for i in 0..5u64 { report.insert("fill$i", prefix_batch(cfg, "Request", "fill$i", 32, 1)?) }
+    }
+    report.insert("seed", prefix_batch(cfg, "Seed", "seed", 12, 260)?)
+    report.insert("churn", prefix_batch(cfg, "Churn", "churn", 12, 263)?)
+    report.insert("probe", prefix_batch(cfg, "Followup", "seed", 12, 260)?)
+    std.sys.write_text(cfg.output, std.json.encode_pretty(report))?
+}

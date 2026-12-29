@@ -1,0 +1,103 @@
+namespace bench
+
+// The public-v1 batch digest uses sorted keys, ASCII escapes and no transport fields.
+@derive(std.Json)
+priv struct Turn { content: str, role: str }
+
+@derive(std.Json)
+priv struct Request {
+    enable_thinking: bool = false
+    max_tokens: u64
+    messages: Vec<Turn>
+    model: str
+}
+
+priv fn measure(cfg: Config, turns: [Vec<Turn>], tokens: u64, exact: bool) -> Batch
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock }
+    fails { Invalid, http.InvalidHeader, std.json.Bad } {
+    let requests: Vec<Request> = []
+    let jobs: Vec<Job> = []
+    for messages in turns {
+        let req = Request { model: cfg.model.clone(), messages: messages.clone(), max_tokens: tokens }
+        let json = std.json.encode(req)
+        let body = "${json[0..json.len() - 1]},\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
+        jobs.push(Job { body, limit: tokens, finish: if exact { "length" } else { "either" } })
+        requests.push(move req)
+    }
+    let digest = sha256(spaced(std.json.encode(requests), true)?.replace("\x7f", "\\u007f"))
+    let rows = burst(cfg.url, jobs)?
+    batch(digest, move rows)
+}
+
+priv fn synthetic(lanes: u64, iteration: u64, records: u64) -> Vec<Vec<Turn>> {
+    let tasks: Vec<str> = [
+        "Explain how a relational database executes a join. Write a detailed tutorial with ten worked examples.",
+        "Implement a Python LRU cache from scratch. Include type hints, documentation and a comprehensive test suite.",
+        "请写一篇两千字的科普文章，解释潮汐的成因、周期和各地差异，给出五个具体例子。",
+        "Derive the least squares estimator step by step, then solve three numerical examples and discuss residuals.",
+    ]
+    let context = ""
+    for i in 0..records { context.push("Sensor $i measured ${i * 37 % 101} units.\n") }
+    let turns: Vec<Vec<Turn>> = []
+    for lane in 0..lanes {
+        let task = if records == 0 { tasks[lane % tasks.len()].clone() }
+            else { "List all readings in reverse order as a JSON array of sensor and value pairs." }
+        turns.push([Turn { role: "user", content: "Case $records-$lanes-$iteration-$lane\n$context$task" }])
+    }
+    turns
+}
+
+priv fn inputs(root: str, name: str) -> Vec<Vec<Turn>>
+    needs { std.sys.Fs } fails { Invalid, std.sys.IoError, std.json.Bad } {
+    let raw = std.sys.Fs.read("$root/$name.jsonl")?
+    if sha256(raw) != source(name)?.inputs_sha256 {
+        fail Invalid { reason: "Unexpected public-v1 inputs for $name. Run bench download" }
+    }
+    let docs = std.json.Cursor.new(raw)
+    let turns: Vec<Vec<Turn>> = []
+    while docs.next_doc()? is .Some(doc) { turns.push(doc.decode<Vec<Turn>>()?) }
+    if turns.len() != 64 { fail Invalid { reason: "Expected 64 prompts" } }
+    turns
+}
+
+priv fn run(cfg: Config)
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { Invalid, std.sys.IoError, std.json.Bad, http.InvalidHeader } {
+    let n = cfg.lanes[0]
+    let report = Report { label: cfg.label.clone(), model: cfg.model.clone(), concurrency: n, max_tokens: cfg.tokens }
+    let workloads: Vec<Vec<Vec<Turn>>> = []
+    for name in cfg.datasets { workloads.push(inputs(cfg.root, name)?) }
+    let _ = measure(cfg, synthetic(n, 0, 0), 8, false)?
+    for i in 0..workloads.len() {
+        let name = cfg.datasets[i].clone()
+        let batches: Vec<Batch> = []
+        for j in 0..(64 / n) {
+            batches.push(measure(cfg, workloads[i][j * n..(j + 1) * n], cfg.tokens, false)?)
+        }
+        let summary = summarize(batches)
+        std.sys.Stdio.eprintln("$name ${std.json.encode(summary)}")
+        let data = Dataset { inputs_sha256: source(name)?.inputs_sha256, summary, batches }
+        report.datasets.insert(move name, move data)
+    }
+    std.sys.write_text(cfg.output, std.json.encode_pretty(report))?
+}
+
+@derive(std.Json)
+priv struct Trial { summary: Summary, warmup: Batch, runs: Vec<Batch> }
+
+priv fn mtp(cfg: Config)
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { Invalid, std.sys.IoError, std.json.Bad, http.InvalidHeader } {
+    let report = Map.new<str, Trial>()
+    for n in cfg.lanes {
+        let warmup = measure(cfg, synthetic(n, 0, cfg.records), cfg.tokens, true)?
+        let runs: Vec<Batch> = []
+        for i in 1u64..=cfg.runs {
+            runs.push(measure(cfg, synthetic(n, i, cfg.records), cfg.tokens, true)?)
+        }
+        let summary = summarize(runs)
+        std.sys.Stdio.eprintln("$n ${std.json.encode(summary)}")
+        report.insert("$n", Trial { summary, warmup, runs })
+        std.sys.write_text(cfg.output, std.json.encode_pretty(report))?
+    }
+}

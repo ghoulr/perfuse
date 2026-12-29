@@ -1,0 +1,72 @@
+namespace bench
+
+@derive(std.Json)
+priv struct AudioResult {
+    seconds: f64
+    audio_sha256: str
+    text_sha256: Vec<str>
+    latency_ms: Vec<f64>
+    median_ms: f64
+    p95_ms: f64
+}
+
+@derive(std.Json)
+priv struct AudioReport { model: str, warmup: u64, runs: u64, results: Vec<AudioResult> }
+
+priv fn upload(cfg: Config, wav: [u8], digest: str) -> http.ClientRequest
+    needs { std.sys.Env } fails { http.InvalidHeader, Invalid } {
+    let boundary = "perfuse-${digest[0..24]}"
+    let body = std.bytes.Bytes.new()
+    for (key, value) in [("model", cfg.model.clone()), ("language", "auto"), ("response_format", "json")] {
+        body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"$key\"\r\n\r\n$value\r\n")
+    }
+    body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+    body.push_bytes(wav)
+    body.push_str("\r\n--$boundary--\r\n")
+    if body.len() > 32 * 1024 * 1024 { fail Invalid { reason: "Audio upload exceeds 32 MiB" } }
+    let req = http.ClientRequest.post("${cfg.url}/v1/audio/transcriptions")
+        .with_bytes_body(std.bytes.Bytes.into_vec(move body))
+        .with_header("Content-Type", "multipart/form-data; boundary=$boundary")?
+        .with_timeout(.{ headers_ms: 120000, total_ms: 120000, idle_ms: 120000 })
+    if std.sys.Env.var("BENCH_API_KEY") is .Some(key) { req = req.with_bearer(key)? }
+    req
+}
+
+priv fn transcribe(cfg: Config, wav: [u8]) -> AudioResult
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock }
+    fails { asr.Error, Invalid, http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let seconds = asr.wav_pcm16(wav)?.len().to_f64() / 32000.0
+    let digest = sha256(wav)
+    let req = upload(cfg, wav, digest)?
+    let times: Vec<f64> = []
+    let hashes: Vec<str> = []
+    provide { http.DnsLookup, http.TlsNone } {
+        for i in 0..(cfg.runs + cfg.warmup) {
+            let start = std.perf.now_ns()
+            let stream = http.HttpStream.open(req, .{ allow_http: true, allow_private_ips: true })?
+            defer http.HttpStream.close(move stream)
+            if stream.status() != 200 { fail Invalid { reason: "HTTP ${stream.status()}" } }
+            let data = stream.read_all_bytes()?
+            let ms = rounded((std.perf.now_ns() - start).to_f64() / 1e6)
+            let hash = sha256(std.json.Cursor.new(data).field("text")?.as_str()?)
+            if i >= cfg.warmup {
+                times.push(ms)
+                if !hashes.contains(hash) { hashes.push(move hash) }
+            }
+        }
+    }
+    let sorted = times.clone()
+    let (median, p95) = percentiles(mut sorted)
+    hashes.sort()
+    AudioResult { seconds, audio_sha256: digest, text_sha256: hashes, latency_ms: times, median_ms: median, p95_ms: p95 }
+}
+
+priv fn audio(cfg: Config)
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { asr.Error, Invalid, http.ClientError, http.InvalidHeader, std.json.Bad, std.sys.IoError } {
+    if cfg.files.is_empty() { fail Invalid { reason: "Expected a mono PCM16 WAV file at 16 kHz" } }
+    let results: Vec<AudioResult> = []
+    for path in cfg.files { results.push(transcribe(cfg, std.sys.Fs.read(path)?)?) }
+    let json = std.json.encode_pretty(AudioReport { model: cfg.model.clone(), runs: cfg.runs, warmup: cfg.warmup, results })
+    if cfg.output.is_empty() { std.sys.Stdio.write_out("$json\n")? } else { std.sys.write_text(cfg.output, json)? }
+}

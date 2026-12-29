@@ -1,0 +1,127 @@
+namespace bench
+
+@derive(std.Json)
+priv struct Batch {
+    batch_sha256: str
+    requests: u64
+    completion_tokens: u64 = 0
+    wall_s: f64 = 0.0
+    requests_per_s: f64 = 0.0
+    output_tokens_per_s: f64 = 0.0
+    last_start_s: f64 = 0.0
+    last_first_token_s: f64 = 0.0
+    first_end_s: f64
+    peak_output_window_overlap: u64 = 0
+    rows: Vec<Row>
+}
+
+priv fn batch(digest: str, move rows: Vec<Row>) -> Batch {
+    let b = Batch { batch_sha256: digest.clone(), requests: rows.len(), first_end_s: rows[0].end_s, rows }
+    for row in b.rows {
+        b.completion_tokens += row.completion_tokens
+        b.wall_s = std.num.max(b.wall_s, row.end_s)
+        b.last_start_s = std.num.max(b.last_start_s, row.start_s)
+        b.last_first_token_s = std.num.max(b.last_first_token_s, row.first_token_s)
+        b.first_end_s = std.num.min(b.first_end_s, row.end_s)
+        // The maximum overlap of half-open windows occurs at a start.
+        let active = 0u64
+        for other in b.rows {
+            if other.first_token_s <= row.first_token_s && row.first_token_s < other.end_s { active += 1 }
+        }
+        b.peak_output_window_overlap = std.num.max(b.peak_output_window_overlap, active)
+    }
+    b.requests_per_s = b.requests.to_f64() / b.wall_s
+    b.output_tokens_per_s = b.completion_tokens.to_f64() / b.wall_s
+    b
+}
+
+@derive(std.Json)
+priv struct Summary {
+    prompt_tokens: u64 = 0
+    cached_tokens: Option<u64> = .Some(0)
+    output_tokens: u64 = 0
+    early_stops: u64 = 0
+    overlap_min: u64
+    wall_s: f64 = 0.0
+    requests_per_s: f64 = 0.0
+    total_output_tok_s: f64 = 0.0
+    output_tok_s: f64 = 0.0
+    ttft_p50_ms: f64 = 0.0
+    ttft_p95_ms: f64 = 0.0
+    e2e_p50_ms: f64 = 0.0
+    e2e_p95_ms: f64 = 0.0
+    tpot_p50_ms: Option<f64> = .None
+    tpot_p95_ms: Option<f64> = .None
+}
+
+priv fn rounded(x: f64) -> f64 { std.f64.round(x * 1000.0) / 1000.0 }
+
+priv fn percentiles(mut values: Vec<f64>) -> (f64, f64) {
+    values.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    (percentile(values, 0.50), percentile(values, 0.95))
+}
+
+priv fn percentile(sorted: Vec<f64>, p: f64) -> f64 {
+    let at = (sorted.len() - 1).to_f64() * p
+    let lo = at.to_u64()
+    let hi = std.num.min(lo + 1, sorted.len() - 1)
+    rounded(sorted[lo] + (sorted[hi] - sorted[lo]) * (at - lo.to_f64()))
+}
+
+priv fn summarize(batches: Vec<Batch>) -> Summary {
+    let s = Summary { overlap_min: batches[0].requests }
+    let rates: Vec<f64> = []
+    let ttft: Vec<f64> = []
+    let e2e: Vec<f64> = []
+    let tpot: Vec<f64> = []
+    for b in batches {
+        rates.push(b.output_tokens_per_s)
+        s.overlap_min = std.num.min(s.overlap_min, b.peak_output_window_overlap)
+        s.wall_s += b.wall_s
+        s.output_tokens += b.completion_tokens
+        for row in b.rows {
+            s.prompt_tokens += row.prompt_tokens
+            if row.finish_reason == "stop" { s.early_stops += 1 }
+            if row.cached_tokens is .Some(n) {
+                if s.cached_tokens is .Some(total) { s.cached_tokens = .Some(total + n) }
+            } else { s.cached_tokens = .None }
+            ttft.push(row.ttft_ms)
+            e2e.push(row.total_ms)
+            if row.completion_tokens > 1 { tpot.push(row.decode_ms / (row.completion_tokens - 1).to_f64()) }
+        }
+    }
+    s.total_output_tok_s = rounded(s.output_tokens.to_f64() / s.wall_s)
+    s.requests_per_s = rounded(ttft.len().to_f64() / s.wall_s)
+    s.wall_s = rounded(s.wall_s)
+    let (rate, _) = percentiles(mut rates)
+    s.output_tok_s = rate
+    let (first, first_tail) = percentiles(mut ttft)
+    s.ttft_p50_ms = first
+    s.ttft_p95_ms = first_tail
+    let (end, end_tail) = percentiles(mut e2e)
+    s.e2e_p50_ms = end
+    s.e2e_p95_ms = end_tail
+    if !tpot.is_empty() {
+        let (token, token_tail) = percentiles(mut tpot)
+        s.tpot_p50_ms = .Some(token)
+        s.tpot_p95_ms = .Some(token_tail)
+    }
+    s
+}
+
+@derive(std.Json)
+priv struct Dataset {
+    inputs_sha256: str
+    summary: Summary
+    batches: Vec<Batch>
+}
+
+@derive(std.Json)
+priv struct Report {
+    protocol: str = "public-v1"
+    label: str
+    model: str
+    concurrency: u64
+    max_tokens: u64
+    datasets: Map<str, Dataset> = Map.new()
+}

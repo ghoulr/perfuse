@@ -1,0 +1,113 @@
+namespace bench
+
+priv fn pad(n: u64, width: u64) -> str {
+    let value = "$n"
+    if value.len() >= width { return value }
+    "${std.text.repeat("0", width - value.len())}$value"
+}
+
+priv fn telemetry(spec: std.json.Cursor) -> str fails { std.json.Bad } {
+    let regions: Vec<str> = ["us-west-1", "us-east-1", "eu-central-1", "ap-northeast-1"]
+    let text = spec.str_or("prefix", "")?
+    let entry = spec.field("entry")?.as_str()?
+    for i in 1u64..=spec.field("repeat_count")?.as_u64()? {
+        let p50 = 18 + i * 17 % 35
+        let p95 = match i { 19 => 248u64, 43 => 231u64, 58 => 219u64, _ => p50 + 25 + i * 31 % 90 }
+        let queue = match i { 31 => 84u64, 52 => 71u64, _ => 2 + i * 13 % 24 }
+        let kv = if i == 19 || i == 43 || i == 58 { 91 + i % 6 } else { 42 + i * 7 % 53 }
+        text.push(entry.replace("{idx:02d}", pad(i, 2)).replace("{idx:03d}", pad(i, 3))
+            .replace("{region}", regions[(i - 1) % 4]).replace("{batch}", if i % 3 == 0 { "2" } else { "1" })
+            .replace("{chunk}", if i % 2 == 0 { "4096" } else { "2048" })
+            .replace("{p50}", "$p50").replace("{p95}", "$p95").replace("{queue}", "$queue")
+            .replace("{kv_util}", "$kv").replace("{retries}", "${i * 3 % 5}").replace("{pool}", "p${(i - 1) % 8}")
+            .replace("{reqs}", "${120 + i * 19 % 200}").replace("{stalls}", "${i * 5 % 11}").replace("{evictions}", "${i * 2 % 9}"))
+    }
+    text.push(spec.str_or("suffix", "")?)
+    text
+}
+
+priv fn materialize(item: std.json.Cursor) -> Vec<Turn> fails { std.json.Bad } {
+    let messages = item.field("messages")?
+    let turns: Vec<Turn> = []
+    while messages.next_elem()? is .Some(message) {
+        let content = if message.opt_field("template")? is .Some(spec) { telemetry(spec)? }
+            else { message.field("content")?.as_str()? }
+        turns.push(Turn { role: message.field("role")?.as_str()?, content })
+    }
+    turns
+}
+
+priv fn sampled(cfg: Config, messages: Vec<Turn>, limit: u64, needle: str) -> Job fails { std.json.Bad } {
+    let fields = Map.new<str, std.json.Value>()
+    fields.insert("model", .Str { value: cfg.model.clone() })
+    fields.insert("max_tokens", std.json.Value.from_u64(limit))
+    fields.insert("seed", std.json.Value.from_u64(cfg.seed))
+    fields.insert("temperature", std.json.Value.from_f64(cfg.temperature))
+    fields.insert("top_p", std.json.Value.from_f64(cfg.top_p))
+    let completions = cfg.endpoint == "completions"
+    if completions {
+        let lines: Vec<str> = []
+        for m in messages { lines.push("${m.role}: ${m.content}") }
+        fields.insert("prompt", .Str { value: std.text.join(lines, "\n\n") })
+    } else {
+        fields.insert("messages", std.json.Value.parse(std.json.encode(messages))?)
+    }
+    if cfg.thinking != "omit" {
+        let enabled = cfg.thinking == "on"
+        fields.insert("enable_thinking", .Bool { value: enabled })
+        fields.insert("chat_template_kwargs", std.json.Value.parse("{\"enable_thinking\":$enabled}")?)
+    }
+    if cfg.cache != "omit" { fields.insert("cache_prompt", .Bool { value: cfg.cache == "true" }) }
+    let extra = std.json.decode<Map<str, std.json.Value>>(cfg.extra)?
+    extra.for_each { key, value => fields.insert(key.clone(), value.clone()) }
+    fields.insert("stream", .Bool { value: true })
+    fields.insert("stream_options", std.json.Value.parse(r#"{"include_usage":true}"#)?)
+    let body = std.json.encode(fields)
+    let tokens = std.json.Cursor.new(body).field("max_tokens")?.as_u64()?
+    Job { body, limit: tokens, needle: needle.clone(), completions, allow_reasoning: true }
+}
+
+@derive(std.Json)
+priv struct Series { summary: Summary, runs: Vec<Batch> }
+
+@derive(std.Json)
+priv struct SoloReport { label: str, endpoint: str, warmup: u64, cases: Map<str, Series> }
+
+priv fn timed(cfg: Config, jobs: Vec<Job>) -> Batch
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock }
+    fails { Invalid, http.InvalidHeader } {
+    let hash = std.crypto.Sha256.new()
+    for job in jobs { hash.update(job.body) }
+    batch(std.enc.hex_32(hash.finish()), burst(cfg.url, jobs)?)
+}
+
+priv fn solo(cfg: Config)
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { Invalid, std.sys.IoError, std.json.Bad, http.InvalidHeader } {
+    let raw = std.sys.Fs.read(cfg.suite)?
+    let cases = std.json.Cursor.new(raw).field("cases")?
+    let report = Map.new<str, Series>()
+    while cases.next_elem()? is .Some(item) {
+        let id = item.field("id")?.as_str()?
+        if !cfg.cases.is_empty() && !cfg.cases.contains(id) { continue }
+        let limit = if cfg.tokens != 0 { cfg.tokens } else { item.u64_or("max_tokens", 128)? }
+        let jobs: Vec<Job> = [sampled(cfg, materialize(item)?, limit, "")?]
+        let runs: Vec<Batch> = []
+        for i in 0..(cfg.warmup + cfg.runs) {
+            let b = timed(cfg, jobs)?
+            if i >= cfg.warmup { runs.push(move b) }
+        }
+        let summary = summarize(runs)
+        std.sys.Stdio.eprintln("$id ${std.json.encode(summary)}")
+        report.insert(move id, Series { summary, runs })
+    }
+    if report.len() == 0 || (!cfg.cases.is_empty() && report.len() != cfg.cases.len()) {
+        fail Invalid { reason: "Unknown or empty suite selection" }
+    }
+    let body = if cfg.label.is_empty() { std.json.encode_pretty(report) } else {
+        std.json.encode_pretty(SoloReport {
+            label: cfg.label.clone(), endpoint: cfg.endpoint.clone(), warmup: cfg.warmup, cases: report
+        })
+    }
+    std.sys.write_text(cfg.output, body)?
+}

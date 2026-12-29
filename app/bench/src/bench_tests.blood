@@ -1,0 +1,59 @@
+namespace bench
+
+test "stream usage can arrive after finish and empty deltas do not start the timer" {
+    let reply = Reply {}
+    consume(mut reply, r#"{"choices":[{"delta":{"role":"assistant"}}]}"#, 105)?
+    consume(mut reply, r#"{"choices":[{"delta":{"content":"hey"},"finish_reason":"stop"}]}"#, 110)?
+    let job = Job { body: "", limit: 5 }
+    assert (try completed(reply, job, 100, 102, 130)).is_err()
+    consume(mut reply, r#"{"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":12}}}"#, 120)?
+    let row = completed(reply, job, 100, 102, 130)?
+    assert row.ttft_ms == 0.000008
+    assert row.cached_tokens == .Some(12)
+    assert row.decode_tok_s.is_none()
+    let rows: Vec<Row> = [row]
+    let batches: Vec<Batch> = [batch("", move rows)]
+    assert summarize(batches).tpot_p95_ms.is_none()
+    reply.finish = "length"
+    assert (try completed(reply, job, 100, 102, 130)).is_err()
+}
+
+test "batch overlap excludes touching endpoints and throughput uses the last finish" {
+    let job = Job { body: "", limit: 4 }
+    let reply = Reply { prompt: 10, generated: 4, chunks: 1, first: 1000000, finish: "length", content: "ok" }
+    let first = completed(reply, job, 0, 0, 2000000)?
+    reply.first = 2000000
+    let second = completed(reply, job, 0, 0, 4000000)?
+    let rows: Vec<Row> = [first, second]
+    let b = batch("", move rows)
+    assert b.peak_output_window_overlap == 1
+    assert b.output_tokens_per_s == 2000.0
+    let batches: Vec<Batch> = [b]
+    let s = summarize(batches)
+    assert s.ttft_p95_ms == 1.95
+    assert s.tpot_p50_ms == .Some(0.5)
+    assert s.cached_tokens.is_none()
+}
+
+test "agent prefixes retain tool results, merge roles and omit thinking blocks" {
+    let raw = r#"
+{"type":"assistant","message":{"content":"skip"}}
+{"type":"user","message":{"content":"你好"}}
+{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"skip"},{"type":"tool_use","name":"foo","input":{"a":1}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","content":[{"type":"text","text":"x"}]}]}}
+{"type":"user","message":{"content":"next"}}
+{"type":"assistant","message":{"content":"skip"}}
+"#
+    let samples = prefixes(raw)?
+    assert samples.len() == 1
+    let turns = std.json.decode<Vec<Turn>>(samples[0])?
+    assert turns.len() == 3
+    assert turns[0].content == "你好"
+    assert turns[1].content == r#"{"name": "foo", "input": {"a": 1}}"#
+    assert turns[2].content == "Tool result: x\nnext"
+}
+
+test "passkey recall requires standalone text" {
+    assert !recalled("AA-PK-ABCD-1234 or PK-ABCD-12345", "PK-ABCD-1234")
+    assert recalled("PK-ABCD-1234X, PK-ABCD-1234.", "PK-ABCD-1234")
+}

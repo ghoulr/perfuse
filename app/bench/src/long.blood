@@ -1,0 +1,106 @@
+namespace bench
+
+priv fn key_char(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '-' }
+
+priv fn recalled(text: str, key: str) -> bool {
+    let offset = 0u64
+    while offset < text.len() {
+        let found = text.find_from(key, offset) ?? text.len()
+        if found == text.len() { return false }
+        offset = found + key.len()
+        if (found == 0 || !key_char(text.byte(found - 1))) &&
+            (offset == text.len() || !key_char(text.byte(offset))) { return true }
+    }
+    false
+}
+
+priv fn filler(blocks: Vec<str>, size: u64, tag: u64) -> str {
+    let text = ""
+    let i = 0u64
+    while text.len() < size {
+        text.push("[Section ${pad(i + 1, 5)}] ${blocks[(i + tag) % blocks.len()]}\n\n")
+        i += 1
+    }
+    if text.len() == size { return text }
+    let cut = text[0..size].rfind(" ") ?? size
+    text[0..if cut < size / 2 { size } else { cut }].trim_end()
+}
+
+priv fn insert_needle(text: str, line: str, depth: f64) -> str {
+    if line.is_empty() { return text.clone() }
+    if text.is_empty() { return line.clone() }
+    let offset = std.f64.round_ties_even(text.len().to_f64() * depth).to_u64()
+    if offset == 0 { return "$line\n\n$text" }
+    if offset == text.len() { return "$text\n\n$line" }
+    let para = text.find_from("\n\n", offset) ?? text.len()
+    if para < text.len() && para - offset <= 256 {
+        return "${text[0..para + 2]}$line\n\n${text[para + 2..text.len()]}"
+    }
+    let space = text.find_from(" ", offset) ?? text.len()
+    let at = if space < text.len() { space + 1 } else { offset }
+    "${text[0..at]}\n\n$line\n\n${text[at..text.len()]}"
+}
+
+priv fn long_prompt(cfg: Config, blocks: Vec<str>, size: u64, phase: str, run_id: u64, lane: u64, depth: f64) -> (Vec<Turn>, str) {
+    let system = "You are a precise technical analyst. Follow the user instructions exactly, stay concise, and answer in plain text without unnecessary preamble."
+    let salt = if cfg.shared { "shared" } else { "$phase:$run_id:$lane" }
+    let hash = sha256("salt:${cfg.seed}:$salt")
+    let header = if cfg.shared { "[Archive Corpus: shared-prefix benchmark document]\n\n" }
+        else { "[Session Salt: phase=$phase run=$run_id req=$lane id=${hash[0..16]}]\n\n" }
+    let tag = if cfg.shared { cfg.seed } else { cfg.seed + run_id * 131 + lane * 17 }
+    let suffix = "\n\nTask (Request #${lane + 1}):\n"
+    let key = ""
+    let line = ""
+    if cfg.needle {
+        let code = sha256("passkey:${cfg.seed}:$salt").upper()
+        key = "PK-${code[0..4]}-${code[4..8]}"
+        line = "[ARCHIVAL RECORD] The secret verification passkey for this document is: $key. Remember this exact passkey."
+        suffix.push("1. On the first line, output the exact verification passkey embedded in the document above (format: PK-XXXX-XXXX).\n2. Then write a short technical continuation summarizing the main operational themes of the document.")
+    } else {
+        suffix.push("Write a concise technical continuation summarizing the key operational themes covered in the document above.")
+    }
+    let fixed = system.len() + header.len() + line.len() + suffix.len() + 64
+    let text = filler(blocks, std.num.max(size, fixed) - fixed, tag & 65535)
+    let user = "$header${insert_needle(text, line, depth)}$suffix"
+    let turns: Vec<Turn> = [Turn { role: "system", content: system }, Turn { role: "user", content: user }]
+    (turns, key)
+}
+
+priv fn long_context(cfg: Config)
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { Invalid, std.sys.IoError, std.Malformed, std.json.Bad, http.InvalidHeader } {
+    let blocks = std.sys.Fs.read_text("benchmarks/prompts/long.txt")?.trim().lines()
+    let n = cfg.lanes[0]
+    let depth = if cfg.depth == "spread" { 0.5 } else { std.num.parse_f64(cfg.depth)? }
+    if !(depth >= 0.0 && depth <= 1.0) || cfg.lanes.len() != 1 || cfg.tokens == 0 ||
+        cfg.prompt_tokens == 0 || !(cfg.chars_per_token > 0.0) {
+        fail Invalid { reason: "Expected one concurrency, positive lengths and depth in [0,1] or spread" }
+    }
+    let scale = cfg.chars_per_token
+    if cfg.calibrate {
+        let size = std.num.clamp(cfg.prompt_tokens, 256, 2048).to_f64() * scale
+        let (turns, _) = long_prompt(cfg, blocks, std.f64.round(size).to_u64(), "calibrate", 0, 0, 0.5)
+        let jobs: Vec<Job> = [sampled(cfg, turns, 1, "")?]
+        let probe = timed(cfg, jobs)?
+        scale = (turns[0].content.len() + turns[1].content.len()).to_f64() / probe.rows[0].prompt_tokens.to_f64()
+    }
+    let size = std.f64.round(cfg.prompt_tokens.to_f64() * scale).to_u64()
+    let runs: Vec<Batch> = []
+    for i in 0..(cfg.warmup + cfg.runs) {
+        let jobs: Vec<Job> = []
+        let phase = if i < cfg.warmup { "warmup" } else { "run" }
+        let iteration = if i < cfg.warmup { i } else { i - cfg.warmup }
+        for lane in 0..n {
+            let point = if cfg.depth == "spread" && !cfg.shared && n > 1 {
+                0.1 + 0.8 * lane.to_f64() / (n - 1).to_f64()
+            } else { depth }
+            let (turns, key) = long_prompt(cfg, blocks, size, phase, iteration + 1, lane, point)
+            jobs.push(sampled(cfg, turns, cfg.tokens, key)?)
+        }
+        let b = timed(cfg, jobs)?
+        if i >= cfg.warmup { runs.push(move b) }
+    }
+    let summary = summarize(runs)
+    std.sys.Stdio.eprintln(std.json.encode(summary))
+    std.sys.write_text(cfg.output, std.json.encode_pretty(Series { summary, runs }))?
+}

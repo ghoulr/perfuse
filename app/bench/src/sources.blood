@@ -1,0 +1,55 @@
+namespace bench
+
+priv struct Source {
+    repo: str
+    revision: str
+    inputs_sha256: str
+    files: Vec<(str, str)>
+}
+
+priv fn source(name: str) -> Source fails { Invalid } {
+    match name {
+        "sharegpt" => Source {
+            repo: "anon8231489123/ShareGPT_Vicuna_unfiltered"
+            revision: "192ab2185289094fc556ec8ce5ce1e8e587154ca"
+            inputs_sha256: "b588576a77f558a18adf4efca787e162cee9419d18d506bccb235c50363af044"
+            files: [
+                ("ShareGPT_V3_unfiltered_cleaned_split.json", "35f0e213ce091ed9b9af2a1f0755e9d39f9ccec34ab281cd4ca60d70f6479ba4"),
+            ]
+        }
+        "wikitext2" => Source {
+            repo: "ggml-org/ci"
+            revision: "927b3642933080f1b0e811e2f916e14c292992f9"
+            inputs_sha256: "c373ea058ecc908586ea2a2607271ca33ab8b7e1df6ec73c2b9bcd8afd551a02"
+            files: [
+                ("wikitext-2-raw-v1.zip", "ef7edb566e3e2b2d31b29c1fdb0c89a4cc683597484c3dc2517919c615435a11"),
+            ]
+        }
+        "agent" => Source {
+            repo: "AlinCiocan/fable-5-claude-code-traces"
+            revision: "e33ebbca230ae258b2c28aeee9fe3429e7fbeab6"
+            inputs_sha256: "ebd5f885cc75b964bccee5db95169568619a81a872e7d78262a135338af42184"
+            files: [
+                ("20664aa5-fbac-4a4e-8b6d-9a05bdeb346b.jsonl", "17f95795d8f9570b46bec5f0ebfa05b902522a6a30515a4e75e2be0072674ab7"),
+                ("60037c71-cb21-404b-a99d-f449fd3a6e3b.jsonl", "ee0bb282c0723e35507f32c49d50f9979418e6e09bbd70609135899a6c1c90cb"),
+                ("676a8563-4198-4a20-968d-d12417b72f50.jsonl", "79bf32ebf4d0258a18641179412fc00200002db65960c5a42bad22d93de63ee7"),
+                ("6c4cd720-adba-4ad9-8581-223cd052c320.jsonl", "97d80420ac7431926e5dda01e563a68d2cf6c4e2fd6be47aaacb2344046ed3e3"),
+                ("77208e92-a8fb-4d62-bdf4-042517063012.jsonl", "8cc14d5292db5a0f5d86ee5aeeed649fd026c8fe1c4f403b0a50618a1b8e9d9b"),
+                ("a16a183a-b8f7-4ae9-bfcf-a9ddbc0c40fc.jsonl", "ac752502930eca96ad968f7e69a6a50b4064ebc5dd827ace05dc0d9d8f9ab690"),
+                ("b2011ec3-cd42-4edd-93d6-23d7dcc51e9d.jsonl", "50ef903761f65ea6a80a64fb028ee397b05a972eebaa1352ad713c4879e70176"),
+                ("b4476361-5816-4bc8-a7bb-44c076dc0fcf.jsonl", "90873a500594ac2e531022ac0ff2387aa628beccc8ea46c51c5835124a05a32e"),
+                ("b8b9ad57-db35-44af-a88c-27d428c9af4a.jsonl", "31e0a15236c2d02fc4de09f37d3f4ebcc128da251f7b2bad3e58c2b92313f24d"),
+                ("bfc7ce05-f861-4e38-bb7e-55615260cf58.jsonl", "305948b42e4087e2e8b8284806667f5fcbbd65ffc65084c383044e9fe2c25e33"),
+                ("c060ab18-7eac-4c01-8942-9a8384f47470.jsonl", "98dd4b9a3c14329f1e49a2f6d25b93575259936014b0f5f3eb72bbfbbfde17ee"),
+                ("c0c96318-227f-440f-a120-becb155d2194.jsonl", "3c77830a20e079957eac9d685731d5123ec932432d28954ddec292ba2248233a"),
+                ("c4317468-2141-460d-984c-86e576826c24.jsonl", "ddea7111000a90b9bdaaba54be1ed21816451bff6d2ebac1444c98ece87fb276"),
+                ("c51d2ee8-4c61-414f-a5bc-36d210ab1667.jsonl", "1dd19a507bcb2b03cb9d2c710ada3a5bdfaf3e12715847e4be50b6f494050e5a"),
+                ("cd346856-89a8-45f0-8768-f1f0103f1553.jsonl", "11111014c7dd716738cac5a70907cd4be70ccff4a8fb7e659008a4bfcba3d674"),
+                ("d6160187-2670-4b55-abe8-37e71c67fcdb.jsonl", "d1d1b3a07ff0785720845cda6a979786becca9d35dcb072d84b843a6361f5f4b"),
+                ("effd1989-fe68-4223-b938-bff80d1181d2.jsonl", "a5381f3a23ff98ee033af9d6fcd0a07cb06af2935777d838a26a2b5a55562a4d"),
+                ("f58f23f9-69bf-41d9-b52b-53a4c5b4b55b.jsonl", "0532dc3863c48ffc6cbc7007bc126102ae6b88b188c1073f42fa842134f816da"),
+            ]
+        }
+        _ => fail Invalid { reason: "Unknown dataset: $name" }
+    }
+}
