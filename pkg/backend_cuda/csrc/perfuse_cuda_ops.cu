@@ -1762,7 +1762,7 @@ struct GraphEntry {
     }
 
     template<class Launch>
-    static GraphEntry capture(cudaStream_t stream, Launch launch) {
+    static GraphEntry capture(cudaStream_t stream, Launch launch, bool allow_oom = false) {
         GraphEntry entry;
         check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "BeginCapture");
         try {
@@ -1774,7 +1774,12 @@ struct GraphEntry {
             throw;
         }
         check_cuda(cudaStreamEndCapture(stream, &entry.graph), "EndCapture");
-        check_cuda(cudaGraphInstantiate(&entry.exec, entry.graph, nullptr, nullptr, 0), "GraphInstantiate");
+        const auto rc = cudaGraphInstantiate(&entry.exec, entry.graph, nullptr, nullptr, 0);
+        if (allow_oom && rc == cudaErrorMemoryAllocation) {
+            if (cudaPeekAtLastError() == rc) (void)cudaGetLastError();
+            return {};
+        }
+        check_cuda(rc, "GraphInstantiate");
         return entry;
     }
 

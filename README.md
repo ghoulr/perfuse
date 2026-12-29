@@ -5,8 +5,8 @@ Perfuse 是面向单卡本地部署的 OpenAI 兼容推理服务。控制面由 
 ## 核心特性
 
 - **单一可执行文件**：`perfuse` 提供完整的 OpenAI 兼容 API（`/v1/chat/completions`、`/v1/completions`、`/v1/audio/transcriptions`、`/v1/realtime?intent=transcription`、`/v1/models`、`/health`）。
-- **已验证模型**：RTX 4090 上验证了 **Qwen4-35B-A3B**（EXL3-v3 3.0 bpw 零卸载）和 **Qwen3-VL-4B**（BF16 / EXL3），RTX 5070 Ti 上验证了 **Qwen4-35B-A3B** 的 [FITQ 2.0](#qwen4-fitq-20) 1.75 和 2.75 bpw 快照。支持同进程加载 **Cohere Transcribe 2.0 Q5_K** 或 **X-ASR-zh-en** 语音转写。
-- **无损投机解码**：支持 **DFlash2** 块扩散草稿模型（`--draft-model`，推荐）和模型内置 **MTP**（`--mtp`），均支持贪心与随机采样的无损验收、历史匹配、CUDA Graph 和多路并发。
+- **已验证模型**：RTX 4090 上验证了 **Qwen4-35B-A3B**（推荐 EXL3-v3 3.0 bpw 零卸载，支持量化 Engram 与原图视觉）和 **Qwen3-VL-4B**（BF16 / EXL3），RTX 5070 Ti 上验证了 **Qwen4-35B-A3B** 的 [FITQ 2.0](#qwen4-fitq-20) 1.75 和 2.75 bpw 快照。支持同进程加载 **Cohere Transcribe 2.0 Q5_K** 或 **X-ASR-zh-en** 语音转写。
+- **无损投机解码**：Qwen4 默认使用内置 **MTP**（`--mtp auto`），可选 **DFlash2** 块扩散草稿模型（`--draft-model`），均支持贪心与随机采样的无损验收、历史匹配、CUDA Graph 和多路并发。
 - **统一 KV 池与 1M 上下文**：单参数 `--kv-cache-tokens` 统一管理 GPU 活跃池与 Host Pinned L2 前缀缓存；配合 Qwen4 INT4 KV 可在单张 24 GiB 显卡上支持单序列 1M 上下文及跨会话多模态前缀复用。
 - **自动弹性并发**：默认 `--concurrent auto`，根据可用显存与 KV 池容量动态接纳并发请求，空闲或执行视觉编码前自动回收工作池显存。
 
@@ -36,14 +36,13 @@ export LD_LIBRARY_PATH="$PWD/pkg/backend_cuda/csrc/build${LD_LIBRARY_PATH:+:$LD_
 build/perfuse --model "$MODEL" --port 8000
 ```
 
-**24 GiB 单卡全功能推荐配置（RTX 4090）**——35B 零卸载 + DFlash2 投机解码 + 4M 统一 KV 池（128K GPU 热槽，支持单序列 1M 上下文）+ 原图视觉 + X-ASR CPU 预览 + Cohere GPU 定稿（语音权重准备见下文）：
+**24 GiB 单卡推荐配置（RTX 4090）**。35B 零卸载，自适应 MTP，4M 统一 KV 池，128K GPU 热槽，支持单序列 1M 上下文和原图视觉。服务默认不加载 ASR。需要语音时可按[语音转写](#语音转写)单独启用。
 
 ```sh
 build/perfuse --model "$MODEL" --port 8000 \
-  --draft-model "$DFLASH2_MODEL" \
+  --mtp auto \
   --kv-cache-dtype int4 --kv-cache-tokens 4M --gpu-kv-tokens 128K \
-  --offload-mib 0 --vision --asr-model "$ASR_MODEL" \
-  --asr-live-model "$HOME/.cache/perfuse/xasr-160-fp16"
+  --offload-mib 0 --vision
 ```
 
 运行 `build/perfuse --help` 可查看完整参数与默认值。服务启动时会在 stderr 打印实际规划的上下文上限、KV 池分配、投机模式和可用显存（`free_mib`）。
@@ -87,8 +86,8 @@ build/perfuse --model "$MODEL" --model-id qwen4-35b-a3b \
 
 Qwen4 支持两种无损投机解码方案（互斥，不可同时传入），`GET /health` 会实时返回验收统计：
 
-- **DFlash2（推荐）**：`--draft-model DIR` 指向本地 DFlash2 权重目录（如 `incoai/Qwen4-35B-A3B-DFlash2`）。加载时自动跳过主模型内置的 `mtp.*` 权重，并行生成 7 个草稿 token 并做无损验收，显存开销与内置 MTP 接近，代码和长文本解码吞吐更高。
-- **内置 MTP**：`--mtp`（等价 `--mtp auto`，根据接受率在 2～7 间自适应调整）或 `--mtp N`（固定 `1..7` 步），无需额外下载草稿模型。
+- **内置 MTP（默认）**。省略投机参数时自动使用模型内置的 MTP 权重，等价于 `--mtp auto`。引擎根据接受率选择 2～7 步，再按批量和可用预算缩短，16 路同时投机时每路生成 1 个草稿 token。用 `--mtp N` 指定 1～7 步，或用 `--mtp 0` 关闭。若 Qwen4 快照不含 MTP 权重，请显式关闭或指定外部草稿模型。
+- **DFlash2（可选）**。单独传入 `--draft-model DIR` 指向本地 DFlash2 权重目录（如 `incoai/Qwen4-35B-A3B-DFlash2`）。加载时自动跳过内置的 `mtp.*` 权重，使用外部模型并行生成草稿。
 
 两种 Qwen4 方案均支持：
 - 贪心（`temperature: 0`）与随机采样（`temperature > 0`）的 GPU 端无损验收；
@@ -97,7 +96,7 @@ Qwen4 支持两种无损投机解码方案（互斥，不可同时传入），`G
 
 此外，非 Qwen4 目标模型（如 Qwen3-VL，需 CUDA 12.8+、128 维注意力头、BF16/EXL3 且未启用 `--fp8`）保留了 `--draft-model ngram` 与 `--draft-model DIR`（匹配 Qwen3-VL 目标的 EAGLE3 草稿目录）入口。该路径**仅在整批全部采用贪心采样（`temperature: 0`）**、无惩罚参数（`presence_penalty`/`frequency_penalty` 为 `0`、`repetition_penalty` 为 `1.0`）、无结构化输出掩码、纯文本连续解码且并发路数不超过上限（`ngram` 限单路，EAGLE3 在 EXL3 下最多 8 路 / BF16 下最多 32 路）时触发投机解码；默认 `--temperature 1.0` 时仅维护历史并使用普通解码，其他不满足投机条件的步骤使用普通解码，EAGLE3 可能同时预热草稿缓存（该路径不汇报 `mtp_stats`）。
 
-Qwen4 的 MTP 和 DFlash2 支持 `response_format`、强制 `tool_choice`，也允许有约束与无约束的请求混批。引擎沿草稿逐位置生成文法掩码，约束主模型的验收分布。单路遇到唯一合法的完整草稿时可以跳过草稿模型。带约束请求不使用 31 个 token 的历史长草稿。投机轮只选择已就绪且有足够生成余量和 KV 空间的序列。等图、客户端背压或对齐检查点的序列可以暂时留在批外。普通步和投机轮仍然共用主模型，切换前先收取在途结果。传 `--mtp 0` 或省略相关参数即可关闭投机解码。
+Qwen4 的 MTP 和 DFlash2 支持 `response_format`、强制 `tool_choice`，也允许有约束与无约束的请求混批。引擎沿草稿逐位置生成文法掩码，约束主模型的验收分布。单路遇到唯一合法的完整草稿时可以跳过草稿模型。带约束请求不使用 31 个 token 的历史长草稿。投机轮只选择已就绪且有足够生成余量和 KV 空间的序列。等图、客户端背压或对齐检查点的序列可以暂时留在批外。普通步和投机轮仍然共用主模型，切换前先收取在途结果。
 
 ### 统一 KV 缓存池与 1M 上下文
 
@@ -113,6 +112,14 @@ KV 缓存与前缀复用由一组统一参数控制（均支持 `K`/`M` 后缀�
 
 **前缀复用**：默认开启统一 Radix Tree 状态缓存。多轮对话或跨会话切换时，客户端照常发送完整历史即可自动命中精确末尾 KV 与循环状态（响应 `usage.prompt_tokens_details.cached_tokens` 报告命中数）；命中的历史图片会跳过解码与 ViT 编码。超出活跃池的 KV 容量会自动作为 Host Pinned L2 冷缓存按需分配。
 
+Qwen4 续聊时保留系统和工具定义的缓存边界，在最新输入结束、生成提示开始前按整页保存循环状态，避免为每条历史回复拆开预填。调度器用预填耗时和循环状态大小估算重算与保存的成本，跳过离已有检查点、下一处提示边界或输入末尾过近的可选检查点。明确的共享分叉仍优先保存。主机缓存满时，同级且尚未命中的检查点会同时考虑闲置时间和从上一检查点重算的 token 数，越久未用、重算越少的越先淘汰。
+
+Qwen4 的 GPU 检查点池按需分配。基础上限为 4 份。有主机缓存且服务并发上限超过 4 路时，可按并发上限增加共享槽位，增量受主机检查点容量限制。默认 16 路最多 20 份。新保存的状态只在请求已复用至少 64 个 token，或检查点位置达到单步预填上限时才尝试扩容。从主机回载已有状态时也可以扩容。
+
+扩容前先为满并发工作池和视觉编码预留显存。余量不足或读不到显存信息时，复用已有缓冲。换出时，优先保留还没被复用且有请求等待的检查点，其次是其余新锚点和多次命中的前缀。
+
+图片按完整内容匹配，调度器跳过图片内部的可选检查点。最后一张图后还有文本时，如果预估的重算量超过一次混合调度的预填预算，且足以抵消状态保存和恢复成本，调度器会尝试在图末精确保存状态。图前内容和图片相同、图后指令变化时，命中该检查点即可跳过视觉编码，即使视觉特征已被淘汰。
+
 **256K 与 1M 上下文示例**：
 
 ```sh
@@ -120,10 +127,10 @@ KV 缓存与前缀复用由一组统一参数控制（均支持 `K`/`M` 后缀�
 build/perfuse --model "$MODEL" --kv-cache-dtype int4 --kv-cache-tokens 256K
 
 # 1M 单序列上下文（自动启用 64K GPU 热槽 + Host Pinned 两级分层 KV）
-build/perfuse --model "$MODEL" --kv-cache-dtype int4 --kv-cache-tokens 1M --draft-model "$DFLASH2_MODEL"
+build/perfuse --model "$MODEL" --kv-cache-dtype int4 --kv-cache-tokens 1M --mtp auto
 
 # 4M 统一池 + 128K GPU 热槽（1M 活跃分层池 + 3M Host L2 前缀缓存）
-build/perfuse --model "$MODEL" --kv-cache-dtype int4 --kv-cache-tokens 4M --gpu-kv-tokens 128K --draft-model "$DFLASH2_MODEL"
+build/perfuse --model "$MODEL" --kv-cache-dtype int4 --kv-cache-tokens 4M --gpu-kv-tokens 128K --mtp auto
 ```
 
 > 启用 1M 分层 KV 时，全量 INT4 KV 驻留主机锁页内存（10 层约 5.6～6.2 GiB RAM，启动前会自动校验可用内存并快失败），QSA 索引常驻 GPU，热块由 GPU 自动按需换入。在 24 GiB 显卡上同时运行 35B + 视觉 + 语音时，建议观察启动日志中的 `free_mib`，显存紧张时可适当降低 `--gpu-kv-tokens` 或设置 `--image-max-pixels 2097152`。
@@ -132,7 +139,7 @@ build/perfuse --model "$MODEL" --kv-cache-dtype int4 --kv-cache-tokens 4M --gpu-
 
 混合负载中，调度器根据已就绪的输入长度、解码行的历史 KV 总量、近期投机验收收益和耗时选择下一步。普通步先为能继续解码的请求保留位置，再根据 CUDA 事件测得的耗时和上下文长度估算预填预算。默认优先整批完成时间。在没有语音段执行时，调度器会把预算扩到当前可推进的输入量，减少仅因延迟目标而拆开的预填步。待处理输入越多，留给额外投机轮的时间越少。语音段实际执行时，调度器会限制预填预算并暂停主动后台写回。仅加载 ASR 模型不会触发这项限制。`--max-batched-tokens` 仍是硬上限。短文本按扣除可复用前缀后的工作量参与分块，最多占剩余预算的一半。队首请求最多被后来的短请求超越 4 次。
 
-启用视觉后，每个模型有一个独立的 `perfuse-vision` 线程，负责图片解码、提交 ViT 计算和等待 GPU 完成。每次只处理一张新图，特征保留在 GPU 上。调度器先领取已完成的编码，优先满足被图片阻塞的请求，再为可继续处理文本的请求或队首等待者提前启动编码，并将图前文本推进到尚未就绪的图片边界。循环状态模型会避免为过短的前缀单独切块。等待首张图片的请求无需预先分配整段 KV。启用图像特征缓存时，同一缓存键的在途编码可供其他请求等待复用。显存估算包含新增视觉工作区。空间紧张时先释放闲置特征，再按实际缺口回收检查点缓冲区或将检查点移出 GPU。若首字变快但长回复完成变慢，可固定客户端负载，用 `--concurrent 8` 与自动并发对照。Qwen4 的批量投机 CUDA Graph 最多覆盖 8 个序列，更大的批次仍能执行投机验收。
+启用视觉后，每个模型有一个独立的 `perfuse-vision` 线程，负责图片解码、提交 ViT 计算和等待 GPU 完成。每次只处理一张新图，特征保留在 GPU 上。调度器先领取已完成的编码，优先满足被图片阻塞的请求，再为可继续处理文本的请求或队首等待者提前启动编码，并将图前文本推进到尚未就绪的图片边界。循环状态模型会避免为过短的前缀单独切块。等待首张图片的请求无需预先分配整段 KV。启用图像特征缓存时，同一缓存键的在途编码可供其他请求等待复用。显存估算包含新增视觉工作区。空间紧张时先释放闲置特征，再按实际缺口回收检查点缓冲区或将检查点移出 GPU。若首字变快但长回复完成变慢，可固定客户端负载，用 `--concurrent 8` 与自动并发对照。Qwen4 的批量投机 CUDA Graph 支持最多 8 路，MTP 在各路草稿等宽、总验收行数不超过 32 时可覆盖至多 16 路。超出图的适用范围时仍可执行投机验收。
 
 设置 `PERFUSE_TRACE_TIMING=1` 可在标准错误中查看调度选择、普通步统计和请求耗时。带 `_us` 的耗时单位为微秒，带 `_ns` 的时刻来自主机单调时钟。
 
@@ -374,6 +381,8 @@ python3 benchmarks/verify.py --model qwen4-35b-a3b --baseline build/reference.js
 要比较量化或内核改动造成的数值差异，可用[离线评分工具](app/score/README.md)逐位置输入同一串 token，在完整词表上比较 KL 散度和首选 token 的一致率。运行 `python3 -m unittest discover -s benchmarks` 可在无 GPU 环境下验证两套工具能否识别注入的故障。
 
 ### 性能与回归测试
+
+[公开数据性能基线 public-v1](benchmarks/README.md#公开数据性能基线-public-v1) 使用独占 GPU 的无 ASR 服务，分别报告 ShareGPT、WikiText-2 和公开 Agent 对话。语音转写和业务回放属于独立测试。
 
 [单卡批量推理优化计划](docs/plan.md)记录整批完成时间、与 ExLlamaV3 镜像的对照，以及预填分块和尾部调度的实验设计。
 

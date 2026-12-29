@@ -85,6 +85,12 @@ pub enum MtpMode {
     Fixed(u32)
 }
 
+pub fn resolve_draft_model(mtp: Option<MtpMode>, draft: str, kind: core.SpeculativeKind) -> str {
+    if !draft.is_empty() { return draft.clone() }
+    let default_mode = if kind == .NativeMtp { MtpMode.Auto } else { MtpMode.Off }
+    if (mtp ?? default_mode) == .Off { "" } else { "mtp" }
+}
+
 pub fn parse_mtp_value(val: str) -> MtpMode fails { core.EngineError } {
     let s = val.trim()
     if s == "auto" {

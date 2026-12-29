@@ -257,7 +257,6 @@ struct RoundsEngine {
     // 100% statistically independent from launch_sparse_draft_verify's u_accept/u_final.
     static constexpr uint64_t DRAFT_SEED_SALT = 0x44464C3253454C31ULL;
     static constexpr size_t GRAPH_MAX_B = 8;
-    static constexpr size_t GRAPH_MAX_ENTRIES = 64;
 
     bool use_block_verification = true;
     bool wide_suffix = false;
@@ -353,6 +352,7 @@ struct RoundsEngine {
     struct RoundGraphEntry {
         GraphEntry draft;
         GraphEntry verify;
+        uint64_t last_use = 0;
         const __half* saved_gdn_qkv_raw = nullptr;
         const __half* saved_gdn_qkv_conv = nullptr;
         const float* saved_gdn_beta = nullptr;
@@ -378,7 +378,8 @@ struct RoundsEngine {
             p_ws_max_groups = 0;
         }
     };
-    std::unordered_map<GraphKey, RoundGraphEntry, GraphKeyHash> round_graphs;
+    qwen4_spec::RoundGraphCache<GraphKey, RoundGraphEntry, GraphKeyHash> round_graphs{
+        dflash2_graph_captures_total(), dflash2_graph_replays_total()};
     uint64_t ws_buf_gen = 0;
     uint64_t captured_q4_gen = UINT64_MAX;
     uint64_t captured_dflash2_gen = UINT64_MAX;
@@ -1138,12 +1139,7 @@ struct RoundsEngine {
                 static_cast<uint8_t>(sparse ? 1 : 0),
                 static_cast<uint8_t>(wide ? 1 : 0), masked
             };
-            auto it = round_graphs.find(key);
-            if (it == round_graphs.end()) {
-                if (round_graphs.size() >= GRAPH_MAX_ENTRIES) round_graphs.clear();
-                it = round_graphs.emplace(key, RoundGraphEntry{}).first;
-            }
-            g_entry = &it->second;
+            g_entry = round_graphs.get(key);
             if ((g_entry->draft.exec || g_entry->verify.exec) &&
                 (g_entry->saved_gdn_qkv_raw != vc.saved_gdn_qkv_raw ||
                  g_entry->saved_gdn_qkv_conv != vc.saved_gdn_qkv_conv ||
@@ -1160,18 +1156,11 @@ struct RoundsEngine {
         }
 
         // --- Execute Stage 1: Draft ---
-        bool draft_captured = false;
-        bool verify_captured = false;
+        auto warm = [&] { warm_cublas_plans(st, q4, dflash2, static_cast<int>(B), static_cast<int>(W_uniform), wide); };
+        const bool draft_captured = g_entry &&
+            round_graphs.prepare(g_entry, g_entry->draft, st.stream, warm, launch_draft_stage);
         if (g_entry) {
-            if (!g_entry->draft.exec) {
-                draft_captured = true;
-                warm_cublas_plans(st, q4, dflash2, static_cast<int>(B), static_cast<int>(W_uniform), wide);
-                g_entry->draft = GraphEntry::capture(st.stream, launch_draft_stage);
-                g_entry->slab_ptr = d_upload_slab.ptr;
-                __atomic_fetch_add(&dflash2_graph_captures_total(), 1ULL, __ATOMIC_RELAXED);
-            } else {
-                __atomic_fetch_add(&dflash2_graph_replays_total(), 1ULL, __ATOMIC_RELAXED);
-            }
+            if (draft_captured) g_entry->slab_ptr = d_upload_slab.ptr;
             check_cuda(cudaGraphLaunch(g_entry->draft.exec, st.stream), "launch dflash2 draft graph");
         } else {
             launch_draft_stage();
@@ -1192,11 +1181,10 @@ struct RoundsEngine {
         }
 
         // --- Execute Stage 3-5: Target Verify + Sparse Verifier + Exact Commit ---
+        const bool verify_captured = g_entry &&
+            round_graphs.prepare(g_entry, g_entry->verify, st.stream, warm, [&] { launch_verify_stage(true); });
         if (g_entry) {
-            if (!g_entry->verify.exec) {
-                verify_captured = true;
-                warm_cublas_plans(st, q4, dflash2, static_cast<int>(B), static_cast<int>(W_uniform), wide);
-                g_entry->verify = GraphEntry::capture(st.stream, [&] { launch_verify_stage(true); });
+            if (verify_captured) {
                 g_entry->saved_gdn_qkv_raw = vc.saved_gdn_qkv_raw;
                 g_entry->saved_gdn_qkv_conv = vc.saved_gdn_qkv_conv;
                 g_entry->saved_gdn_beta = vc.saved_gdn_beta;
@@ -1207,9 +1195,6 @@ struct RoundsEngine {
                 g_entry->p_ws_cands = p_ws.cands;
                 g_entry->p_ws_max_rows = p_ws.max_rows;
                 g_entry->p_ws_max_groups = p_ws.max_groups;
-                __atomic_fetch_add(&dflash2_graph_captures_total(), 1ULL, __ATOMIC_RELAXED);
-            } else {
-                __atomic_fetch_add(&dflash2_graph_replays_total(), 1ULL, __ATOMIC_RELAXED);
             }
             check_cuda(cudaGraphLaunch(g_entry->verify.exec, st.stream), "launch dflash2 verify graph");
         } else {
@@ -1256,7 +1241,8 @@ struct RoundsEngine {
             pending_trace.submit_start_ns = submit_start_ns;
             pending_trace.submit_end_ns = trace_monotonic_now_ns();
             pending_trace.engine = "dflash2";
-            pending_trace.path = !g_entry ? "eager" : ((draft_captured || verify_captured) ? "capture" : "replay");
+            pending_trace.path = !can_use_graph ? "eager" : !g_entry ? "oom_fallback"
+                : (draft_captured || verify_captured) ? "capture" : "replay";
             pending_trace.batch = static_cast<uint32_t>(B);
             pending_trace.rows = total_rows;
             pending_trace.drafts = total_drafts;

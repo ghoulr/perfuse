@@ -295,8 +295,9 @@ struct RoundsEngine {
     GraphEntry stochastic_verify_graphs[MAX_ROUND_DRAFTS + 1][2][2];
 
     // Lazily captured B > 1 uniform-shape CUDA graphs (split into draft + PLE + verify like B == 1).
-    static constexpr size_t BATCH_GRAPH_MAX_B = 8;
-    static constexpr size_t BATCH_GRAPH_MAX_ENTRIES = 64;
+    // Keep the existing wide graphs for small batches. Larger batches reuse narrow
+    // graphs only within the automatic MTP verification budget.
+    static constexpr size_t BATCH_GRAPH_MAX_ROWS = 32;
     struct BatchGraphKey {
         uint16_t batch_size = 0;
         uint8_t drafts = 0;
@@ -325,6 +326,7 @@ struct RoundsEngine {
     struct BatchGraphEntry {
         GraphEntry draft;
         GraphEntry verify;
+        uint64_t last_use = 0;
         const fp16* saved_gdn_qkv_raw = nullptr;
         void destroy() {
             draft.destroy();
@@ -332,7 +334,8 @@ struct RoundsEngine {
             saved_gdn_qkv_raw = nullptr;
         }
     };
-    std::unordered_map<BatchGraphKey, BatchGraphEntry, BatchGraphKeyHash> batch_graphs;
+    qwen4_spec::RoundGraphCache<BatchGraphKey, BatchGraphEntry, BatchGraphKeyHash> batch_graphs{
+        batch_graph_captures_total(), batch_graph_replays_total()};
     bool disable_batch_graph = false;
 
     DraftHeadState draft_head;
@@ -1269,7 +1272,7 @@ struct RoundsEngine {
         const bool mtp_separate_tables = !mtp_order.empty() && !mtp_identity_order;
 
         const bool can_use_batch_graph = !disable_batch_graph &&
-            B >= 2 && B <= BATCH_GRAPH_MAX_B &&
+            B >= 2 && (B <= 8 || total_rows <= BATCH_GRAPH_MAX_ROWS) &&
             summary.uniform_widths && block_order.empty() && mtp_identity_order &&
             max_blocks_per_seq <= static_cast<uint32_t>(st.graph_max_blocks);
         const uint32_t bt_stride = can_use_batch_graph
@@ -1683,29 +1686,17 @@ struct RoundsEngine {
                 static_cast<uint8_t>(use_subset_batch ? 1 : 0),
                 static_cast<uint8_t>(any_mtp_penalties ? 1 : 0), masked
             };
-            auto it = batch_graphs.find(key);
-            if (it == batch_graphs.end()) {
-                if (batch_graphs.size() >= BATCH_GRAPH_MAX_ENTRIES) batch_graphs.clear();
-                it = batch_graphs.emplace(key, BatchGraphEntry{}).first;
-            }
-            bg_entry = &it->second;
+            bg_entry = batch_graphs.get(key);
             if (bg_entry->verify.exec && bg_entry->saved_gdn_qkv_raw != vc.saved_gdn_qkv_raw) {
                 bg_entry->destroy();
             }
         }
 
         // --- Stage 1: Propose (Suffix + Block + MTP) ---
-        bool draft_captured = false;
-        bool verify_captured = false;
+        auto warm = [&] { warm_cublas_plans(st, q4, mtp, static_cast<int>(B), static_cast<int>(infos[0].drafts)); };
+        const bool draft_captured = bg_entry &&
+            batch_graphs.prepare(bg_entry, bg_entry->draft, st.stream, warm, launch_draft_stage);
         if (bg_entry) {
-            if (!bg_entry->draft.exec) {
-                draft_captured = true;
-                warm_cublas_plans(st, q4, mtp, static_cast<int>(B), static_cast<int>(infos[0].drafts));
-                bg_entry->draft = GraphEntry::capture(st.stream, launch_draft_stage);
-                __atomic_fetch_add(&batch_graph_captures_total(), 1ULL, __ATOMIC_RELAXED);
-            } else {
-                __atomic_fetch_add(&batch_graph_replays_total(), 1ULL, __ATOMIC_RELAXED);
-            }
             check_cuda(cudaGraphLaunch(bg_entry->draft.exec, st.stream), "launch batch draft graph");
         } else {
             launch_draft_stage();
@@ -1726,16 +1717,10 @@ struct RoundsEngine {
         }
 
         // --- Stage 3 & 4: Target Verify + Lossless Sampler + Exact Batched State Commit ---
+        const bool verify_captured = bg_entry &&
+            batch_graphs.prepare(bg_entry, bg_entry->verify, st.stream, warm, [&] { launch_verify_stage(true); });
         if (bg_entry) {
-            if (!bg_entry->verify.exec) {
-                verify_captured = true;
-                warm_cublas_plans(st, q4, mtp, static_cast<int>(B), static_cast<int>(infos[0].drafts));
-                bg_entry->verify = GraphEntry::capture(st.stream, [&] { launch_verify_stage(true); });
-                bg_entry->saved_gdn_qkv_raw = vc.saved_gdn_qkv_raw;
-                __atomic_fetch_add(&batch_graph_captures_total(), 1ULL, __ATOMIC_RELAXED);
-            } else {
-                __atomic_fetch_add(&batch_graph_replays_total(), 1ULL, __ATOMIC_RELAXED);
-            }
+            if (verify_captured) bg_entry->saved_gdn_qkv_raw = vc.saved_gdn_qkv_raw;
             check_cuda(cudaGraphLaunch(bg_entry->verify.exec, st.stream), "launch batch verify graph");
         } else {
             launch_verify_stage(false);
@@ -1789,7 +1774,8 @@ struct RoundsEngine {
             pending_trace.submit_start_ns = submit_start_ns;
             pending_trace.submit_end_ns = trace_monotonic_now_ns();
             pending_trace.engine = "mtp";
-            pending_trace.path = !bg_entry ? "eager" : ((draft_captured || verify_captured) ? "capture" : "replay");
+            pending_trace.path = !can_use_batch_graph ? "eager" : !bg_entry ? "oom_fallback"
+                : (draft_captured || verify_captured) ? "capture" : "replay";
             pending_trace.batch = static_cast<uint32_t>(B);
             pending_trace.rows = total_rows;
             pending_trace.drafts = total_drafts;

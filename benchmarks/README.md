@@ -2,17 +2,28 @@
 
 [Blood 客户端](../app/bench/src/main.blood) 提供统一的性能测试入口。本目录记录 RTX 4090（24 GiB）和 RTX 5070 Ti（16 GiB）实测结果，覆盖 35B 单路对话、多轮前缀复用、双模型同驻和语音转写。
 
-[Qwen4 MTP 通用基线](mtp.md) 覆盖跨引擎并发、长输入和全词表数值对齐。
+[Qwen4 MTP 专项对照](mtp.md) 覆盖跨引擎并发、长输入和全词表数值对齐。
 
 ## 公开数据性能基线 public-v1
 
-在同一模型的不同量化方案之间，固定输入、请求顺序、并发数和生成上限。仅测 HTTP 性能，三个数据集独立报告。在项目根目录运行。首次下载需要系统 `curl`，其余步骤由 Blood 完成。推理服务使用可信网络内的 HTTP 地址，默认 `http://127.0.0.1:8000`。
+通用推理性能统一使用无 ASR 的 `public-v1`。独占 GPU，保留视觉和前缀缓存。省略 `--asr-model` 与 `--asr-live-model`，确认启动日志为 `asr=false`。即使没有语音请求，已加载的 GPU 语音权重也会占用显存。语音和业务回放单独记录。
+
+在项目根目录按[构建说明](../README.md#构建)准备服务。RTX 4090 上使用以下 35B 配置，`MODEL` 指向待测权重目录。
+
+```sh
+build/perfuse --model "$MODEL" --model-id qwen4-35b-a3b --port 8000 \
+  --mtp auto --vision --offload-mib 0 --kv-cache-dtype int4 \
+  --kv-cache-tokens 4M --gpu-kv-tokens 128K --max-batched-tokens 2048 \
+  --temperature 1 --top-p 0.95 --top-k 20
+```
+
+在另一终端运行客户端。不同量化方案之间固定输入、请求顺序、并发数和生成上限。仅测 HTTP 性能，三个数据集独立报告。首次下载需要系统 `curl`，其余步骤由 Blood 完成。推理服务使用可信网络内的 HTTP 地址，默认 `http://127.0.0.1:8000`。
 
 ```sh
 mkdir -p build
 blood build bench.main --release -o build/perfuse-bench
 build/perfuse-bench download
-build/perfuse-bench run --base-url http://127.0.0.1:38082 \
+build/perfuse-bench run --base-url http://127.0.0.1:8000 \
   --model qwen4-35b-a3b --label exl3-v3-3.0bpw-mtp-auto \
   --concurrency 4 --output benchmark/exl3-c4-1.json
 ```

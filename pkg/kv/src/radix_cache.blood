@@ -130,6 +130,7 @@ pub struct CheckpointMeta {
     pub ckpt_id: u64
     pub residency: Residency
     pub exact_len: u32
+    pub replay_tokens: u32 = 0u32
     pub superseded: bool = false
     pub is_anchor: bool = false
     pub offload_pending: bool = false
@@ -223,9 +224,12 @@ pub struct CheckpointVictim {
     pub superseded: bool
     pub is_anchor: bool
     pub rank: u32 = 0u32
+    pub waiting: bool = false
     pub hit_count: u32 = 0u32
     pub last_touch: u64 = 0u64
     pub short_cold: bool = false
+    pub redundant: bool = false
+    pub age_per_token: f64 = 0.0f64
 }
 
 /// Side effects returned when evicted or invalidated nodes release backing resources.
@@ -1768,6 +1772,7 @@ priv fn RadixNode.publish_checkpoint(
     waiter: u64,
     now: u64,
     interval: u64,
+    previous: u64,
     mut effects: EvictedResources,
 ) -> bool {
     if tip.checkpoint is .Some(existing) {
@@ -1787,6 +1792,7 @@ priv fn RadixNode.publish_checkpoint(
         ckpt_id: cid,
         residency: .Gpu,
         exact_len: tip.token_end.to_u32(),
+        replay_tokens: (tip.token_end - previous).to_u32(),
         is_anchor: mark_anchor || (interval > 0u64 && tip.token_end % interval == 0u64),
         last_touch: now,
     })
@@ -1890,6 +1896,7 @@ pub fn RadixStateCache.publish_full_blocks(
     let now = c.tick
     let PrefixLease {
         nodes: old_nodes,
+        checkpoint_len: previous,
         leaf_node: old_leaf,
         owns_tail_writer: old_owns_tw,
         ..
@@ -2015,7 +2022,7 @@ pub fn RadixStateCache.publish_full_blocks(
     if checkpoint_id is .Some(cid) {
         if parent != 0u64 && cur_offset == units.len() &&
             c.nodes.lookup(parent) is .Some(tip) && !tip.invalidated {
-            let added = tip.publish_checkpoint(cid, mark_anchor, waiter, now, c.config.anchor_interval_tokens, mut side_effects)
+            let added = tip.publish_checkpoint(cid, mark_anchor, waiter, now, c.config.anchor_interval_tokens, previous, mut side_effects)
             let tip_parent = tip.parent
             c.nodes.insert(parent, tip)
             if added {
@@ -2161,7 +2168,7 @@ pub fn RadixStateCache.publish_partial_anchor(
         }
         let tip_parent = tip.parent
         let added_ckpt = match checkpoint_id {
-            .Some(cid) => tip.publish_checkpoint(cid, mark_anchor, waiter, now, 0u64, mut side_effects)
+            .Some(cid) => tip.publish_checkpoint(cid, mark_anchor, waiter, now, 0u64, lease.checkpoint_len, mut side_effects)
             .None => false
         }
         let has_ready_ckpt = match tip.checkpoint {
@@ -2395,6 +2402,7 @@ pub fn RadixStateCache.commit_exact_end(
                             ckpt_id: cid,
                             residency: .Gpu,
                             exact_len: tip.token_end.to_u32(),
+                            replay_tokens: (tip.token_end - lease.checkpoint_len).to_u32(),
                             superseded: false,
                             is_anchor,
                             offload_pending: false,
@@ -2452,7 +2460,16 @@ priv fn checkpoint_eviction_rank(children_len: u64, ck: CheckpointMeta) -> u32 {
 // Never displace a useful prefix for a short cold leaf. Compare the same
 // ordering for selecting a victim and deciding whether to replace it.
 priv fn host_rank(v: CheckpointVictim) -> u32 {
+    if v.waiting { return 5 }
     if v.short_cold { std.num.min(v.rank, 2u32) } else { v.rank }
+}
+
+// One use of an interior checkpoint already counts as two hits. Keep a new
+// anchor through that first reuse, alongside genuinely repeated prefixes.
+priv fn gpu_rank(v: CheckpointVictim) -> u32 {
+    if v.waiting { return 8 }
+    if (v.is_anchor && v.hit_count == 0) || v.hit_count > 2 { return 7 }
+    v.rank
 }
 
 priv fn cheaper_checkpoint(a: CheckpointVictim, b: CheckpointVictim, tier: Residency) -> bool {
@@ -2462,9 +2479,15 @@ priv fn cheaper_checkpoint(a: CheckpointVictim, b: CheckpointVictim, tier: Resid
         if ar != br { return ar < br }
         if a.short_cold != b.short_cold { return a.short_cold }
         if (a.hit_count == 0u32) != (b.hit_count == 0u32) { return a.hit_count == 0u32 }
-    } else if a.rank != b.rank {
-        return a.rank < b.rank
+        // Only permanent eviction trades recency for avoided replay. GPU
+        // demotion can still recover the checkpoint from Host.
+        if a.hit_count == 0u32 && a.age_per_token != b.age_per_token {
+            return a.age_per_token > b.age_per_token
+        }
+    } else if gpu_rank(a) != gpu_rank(b) {
+        return gpu_rank(a) < gpu_rank(b)
     }
+    if a.redundant != b.redundant { return a.redundant }
     a.last_touch < b.last_touch
 }
 
@@ -2519,9 +2542,15 @@ priv fn select_checkpoint_victim_filtered(
             residency: ck.residency,
             superseded: ck.superseded,
             is_anchor: ck.is_anchor,
-            rank: if wanted { 5u32 } else { checkpoint_eviction_rank(children, ck) },
+            rank: checkpoint_eviction_rank(children, ck),
+            waiting: wanted,
             hit_count: ck.hit_count,
             last_touch: ck.last_touch,
+            age_per_token: (c.tick - ck.last_touch + 1u64).to_f64() /
+                std.num.max(c.config.block_size, ck.replay_tokens).to_f64(),
+            // Prefer a cold interior point only one page from a recoverable parent.
+            redundant: !wanted && ck.hit_count == 0u32 && children == 1u64 &&
+                c.node_checkpoint(node.parent).is_some(),
             short_cold: !wanted && ck.hit_count == 0u32 && children <= 1u64 && ck.exact_len.to_u64() < c.config.block_size.to_u64() * 16u64,
         }
         if best is .Some(prev) && !cheaper_checkpoint(candidate, prev, tier) { continue }

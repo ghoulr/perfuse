@@ -6,6 +6,55 @@ namespace qwen4_spec {
 
 using fp16 = __half;
 
+// Batch graphs consume device memory outside the working pool. Replace cold
+// shapes individually and fall back only for stages that have not launched.
+template<class Key, class Entry, class Hash>
+struct RoundGraphCache {
+    uint64_t& captures;
+    uint64_t& replays;
+    std::unordered_map<Key, Entry, Hash> entries{};
+    uint64_t clock = 0;
+
+    void clear() { entries.clear(); }
+
+    Entry* get(const Key& key) {
+        auto it = entries.find(key);
+        if (it == entries.end()) {
+            constexpr size_t reserve = 512ULL << 20;
+            size_t free_bytes, total_bytes;
+            check_cuda(cudaMemGetInfo(&free_bytes, &total_bytes), "query VRAM for speculative graph");
+            if (entries.size() >= 64 || (free_bytes < reserve && !entries.empty())) {
+                auto oldest = std::min_element(entries.begin(), entries.end(),
+                    [](const auto& a, const auto& b) { return a.second.last_use < b.second.last_use; });
+                entries.erase(oldest);
+            }
+            it = entries.try_emplace(key).first;
+        }
+        it->second.last_use = ++clock;
+        return &it->second;
+    }
+
+    template<class Warm, class Launch>
+    bool prepare(Entry*& entry, GraphEntry& stage, cudaStream_t stream, Warm warm, Launch launch) {
+        if (stage.exec) {
+            __atomic_fetch_add(&replays, 1ULL, __ATOMIC_RELAXED);
+            return false;
+        }
+        warm();
+        stage = GraphEntry::capture(stream, launch, /*allow_oom=*/true);
+        if (!stage.exec) {
+            // Never leave an empty shape for the next low-memory replacement.
+            auto it = std::find_if(entries.begin(), entries.end(),
+                [entry](const auto& item) { return &item.second == entry; });
+            entries.erase(it);
+            entry = nullptr;
+            return false;
+        }
+        __atomic_fetch_add(&captures, 1ULL, __ATOMIC_RELAXED);
+        return true;
+    }
+};
+
 // The host matcher needs only the proposals. Reuse the round's output staging
 // until the verifier has masks, then launch sampling and commit in stream order.
 struct MaskedVerify {

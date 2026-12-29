@@ -12,7 +12,7 @@ priv const HELP: str = r#"Usage: perfuse --model DIR [options]
   --max-batched-tokens SIZE  Scheduler token budget per step, K/M suffix (default 2048)
   --kv-cache-dtype fp16|int4 KV format (default fp16; int4 for Qwen4)
   --no-prefix-caching        Disable cross-request prefix reuse
-  --mtp [N|auto]             Enable Qwen4 MTP speculative decoding (omit/auto=adaptive, 1-7=fixed drafts, 0=off)
+  --mtp [N|auto]             Qwen4 defaults to adaptive MTP unless --draft-model is set (1-7=fixed drafts, 0=off)
   --draft-model ngram|DIR    Draft model (Qwen4 DFlash2 dir; Qwen3-VL EAGLE3 dir or Qwen3 ngram, greedy-only)
   --vision                   Enable Qwen4 image input
   --image-max-pixels N       Per-image encoder pixel cap (default 0 uses the model limit)
@@ -49,7 +49,7 @@ priv struct ServerArgs {
     offload: core.OffloadPolicy
     image_limit: core.ImageLimit
     engine_cfg: engine.Config
-    mtp_config: core.MtpConfig
+    mtp: Option<cli.MtpMode>
     defaults: api.GenerationDefaults
     use_fp8: bool
     prefill: core.PrefillPrecision
@@ -60,8 +60,7 @@ priv struct ServerArgs {
 priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let model_dir = ""
     let draft_model = ""
-    let mtp = cli.MtpMode.Off
-    let mtp_config = core.MtpConfig {}
+    let mtp: Option<cli.MtpMode> = .None
     let image_dir = ""
     let model_id = ""
     let host_any = false
@@ -141,10 +140,10 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
             kv_pool_req.prefix_caching = false
             i += 1u64
         } else if arg == "--mtp" && (i + 1u64 == args.len() || args[i + 1u64].starts_with("-")) {
-            mtp = .Auto
+            mtp = .Some(.Auto)
             i += 1u64
         } else if cli.take_flag_value(args, mut i, "--mtp")? is .Some(raw) {
-            mtp = cli.parse_mtp_value(raw)?
+            mtp = .Some(cli.parse_mtp_value(raw)?)
         } else if cli.take_flag_value(args, mut i, "--draft-model")? is .Some(v) {
             draft_model = v.clone()
             if draft_model.is_empty() {
@@ -182,19 +181,16 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     if model_dir.is_empty() {
         fail core.EngineError.InvalidConfig { msg: "missing required --model <dir>" }
     }
-    if mtp != .Off {
-        if !draft_model.is_empty() {
-            fail core.EngineError.InvalidConfig { msg: "--mtp conflicts with --draft-model" }
-        }
-        draft_model = "mtp"
+    let mode = mtp ?? cli.MtpMode.Off
+    if mode != .Off && !draft_model.is_empty() {
+        fail core.EngineError.InvalidConfig { msg: "--mtp conflicts with --draft-model" }
     }
-    let draft_steps = if mtp is .Fixed(n) {
+    let draft_steps = if mode is .Fixed(n) {
         if n >= max_batched_tokens {
             fail core.EngineError.InvalidConfig { msg: "--mtp $n requires --max-batched-tokens greater than $n" }
         }
         n
     } else { core.MAX_SPEC_DRAFTS }
-    mtp_config.wide_suffix = !(mtp is .Fixed(_)) && max_batched_tokens > core.SUFFIX_DRAFTS
     let max_concurrent = explicit_concurrent ?? engine.DEFAULT_CONCURRENT
     let engine_cfg = engine.Config {
         max_concurrent,
@@ -202,9 +198,9 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         prefix_caching: kv_pool_req.prefix_caching,
         max_num_batched_tokens: max_batched_tokens,
         draft_steps,
-        dynamic_draft: !(mtp is .Fixed(_)),
+        dynamic_draft: !(mode is .Fixed(_)),
     }
-    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_model, asr_live_model, max_queue, kv_pool_req, explicit_concurrent, engine_cfg, mtp_config, defaults, use_fp8, prefill, draft_model, kv_cache_dtype, offload, image_limit, enable_vision }
+    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_model, asr_live_model, max_queue, kv_pool_req, explicit_concurrent, engine_cfg, mtp, defaults, use_fp8, prefill, draft_model, kv_cache_dtype, offload, image_limit, enable_vision }
 }
 
 priv fn run_server(
@@ -233,6 +229,10 @@ priv fn run_server(
         let seq_cap = plan.max_seq_len.to_u64() * engine_cfg.max_concurrent.to_u64()
         let pool_limit = std.num.min(active_kv_tokens, seq_cap)
         let batch_limit = std.num.min(engine_cfg.max_num_batched_tokens.to_u64(), pool_limit).to_u32()
+        let draft_model = cli.resolve_draft_model(cfg.mtp, cfg.draft_model, probe.capabilities().speculative)
+        let mtp_config = core.MtpConfig {
+            wide_suffix: engine_cfg.dynamic_draft && engine_cfg.max_num_batched_tokens > core.SUFFIX_DRAFTS,
+        }
         // Keep the GPU runner on its owning thread while the pool parses the tokenizer.
         let tok_dir = cfg.model_dir.clone()
         let (model, tok, model_ms, tok_ms) = scope {
@@ -246,7 +246,7 @@ priv fn run_server(
                 errdefer std.tasks.Task.cancel(move pending)
                 core.LoadedModel.from_meta(
                     move probe, cfg.model_dir, plan.max_seq_len, plan.active_kv_blocks, core.KV_BLOCK_SIZE,
-                    cfg.draft_model, cfg.kv_cache_dtype, cfg.offload, cfg.enable_vision, cfg.mtp_config, batch_limit, cfg.prefill,
+                    draft_model, cfg.kv_cache_dtype, cfg.offload, cfg.enable_vision, mtp_config, batch_limit, cfg.prefill,
                     plan.gpu_kv_blocks_arg,
                 )?
             }
