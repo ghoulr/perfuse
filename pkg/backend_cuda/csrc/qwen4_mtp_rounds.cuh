@@ -388,13 +388,14 @@ struct RoundsEngine {
         if (ev_copied) { cudaEventDestroy(ev_copied); ev_copied = nullptr; }
     }
 
-    void invalidate_graphs() {
-        for (auto& row : draft_graphs) {
-            for (auto& g : row) g.destroy();
-        }
-        for (auto& row : verify_graphs) {
-            for (auto& g : row) g.destroy();
-        }
+    template <typename OnFree>
+    static void ensure_buf_safe(DeviceBuf& buf, size_t need_bytes, OnFree&& on_free) {
+        if (buf.owned && need_bytes <= buf.bytes) return;
+        if (buf.ptr != nullptr) on_free();
+        buf.ensure(need_bytes);
+    }
+
+    void invalidate_single_stochastic_graphs() {
         for (auto& row : stochastic_draft_graphs) {
             for (auto& sp : row) {
                 for (auto& g : sp) g.destroy();
@@ -405,6 +406,22 @@ struct RoundsEngine {
                 for (auto& g : sp) g.destroy();
             }
         }
+    }
+
+    void invalidate_full_draft_logits_graphs() {
+        batch_graphs.erase_if([](const BatchGraphKey& k, const BatchGraphEntry&) {
+            return k.stochastic != 0 && k.use_subset == 0;
+        });
+    }
+
+    void invalidate_graphs() {
+        for (auto& row : draft_graphs) {
+            for (auto& g : row) g.destroy();
+        }
+        for (auto& row : verify_graphs) {
+            for (auto& g : row) g.destroy();
+        }
+        invalidate_single_stochastic_graphs();
         batch_graphs.clear();
     }
 
@@ -762,27 +779,38 @@ struct RoundsEngine {
         mtp.wait_staging();
         mtp.ensure_carry_capacity(q4.pool_capacity, HC_H, st.stream);
         draft_head.ensure_capacity(q4.pool_capacity, st.stream);
+        draft_head.ensure_rows(static_cast<int>(K));
         st.penalty_state.ensure_capacity(q4.pool_capacity, st.stream);
         const SamplingWorkspaceView p_ws = st.ensure_sampling_workspace(static_cast<int>(K));
-        const SamplingWorkspaceView q_ws = st.ensure_draft_sampling_workspace(static_cast<int>(std::max(1u, drafts)));
+        const SamplingWorkspaceView q_ws = st.ensure_draft_sampling_workspace(
+            static_cast<int>((!wide && use_logits_draft) ? std::max(1u, drafts) : 1u));
         qwen4::VerifyCapture vc;
         vc.max_k = static_cast<int>(K);
         q4.ensure_scratchpads(st, K, K, 1, static_cast<size_t>(st.graph_max_blocks), &vc);
-        if (q4.mtp_target_hidden.ensure(static_cast<size_t>(K) * HC_H * sizeof(fp16))) {
+        const size_t mtp_hidden_bytes = static_cast<size_t>(K) * HC_H * sizeof(fp16);
+        if (!(q4.mtp_target_hidden.owned && mtp_hidden_bytes <= q4.mtp_target_hidden.bytes)) {
             q4.invalidate_decode();
+            q4.mtp_target_hidden.ensure(mtp_hidden_bytes);
         }
-        bool mtp_moved = false;
-        mtp_moved |= mtp.out_hidden[0].ensure(static_cast<size_t>(HC_H) * sizeof(fp16));
-        mtp_moved |= mtp.out_hidden[1].ensure(static_cast<size_t>(HC_H) * sizeof(fp16));
-        mtp_moved |= mtp.d_draft_tokens.ensure(drafts * sizeof(uint32_t));
+        auto bump_mtp = [&] { ++mtp.buf_gen; };
+        ensure_buf_safe(mtp.out_hidden[0], static_cast<size_t>(HC_H) * sizeof(fp16), bump_mtp);
+        ensure_buf_safe(mtp.out_hidden[1], static_cast<size_t>(HC_H) * sizeof(fp16), bump_mtp);
+        ensure_buf_safe(mtp.d_draft_tokens, drafts * sizeof(uint32_t), bump_mtp);
+
+        // Single-sequence stochastic buffers are never touched by batch or greedy single graphs;
+        // first-time lazy allocation cannot invalidate any existing captured pointer, and freeing
+        // a live pointer invalidates single stochastic graphs before cudaFree.
+        auto clear_single_stoch = [&] { invalidate_single_stochastic_graphs(); };
         if (use_logits_draft && !wide) {
-            mtp_moved |= d_single_draft_logits.ensure(static_cast<size_t>(MAX_ROUND_DRAFTS) * V * sizeof(fp16));
+            ensure_buf_safe(d_single_draft_logits,
+                            static_cast<size_t>(MAX_ROUND_DRAFTS) * V * sizeof(fp16), clear_single_stoch);
         }
         if (stochastic) {
-            mtp_moved |= d_single_row_tokens.ensure(static_cast<size_t>(MAX_ROUND_VERIFY) * sizeof(uint32_t));
-            mtp_moved |= d_single_row_accepted.ensure(static_cast<size_t>(MAX_ROUND_VERIFY) * sizeof(uint8_t));
+            ensure_buf_safe(d_single_row_tokens,
+                            static_cast<size_t>(MAX_ROUND_VERIFY) * sizeof(uint32_t), clear_single_stoch);
+            ensure_buf_safe(d_single_row_accepted,
+                            static_cast<size_t>(MAX_ROUND_VERIFY) * sizeof(uint8_t), clear_single_stoch);
         }
-        if (mtp_moved) ++mtp.buf_gen;
 
         if (captured_q4_gen != q4.graph_gen || captured_mtp_gen != mtp.buf_gen ||
             captured_head_gen != draft_head.buf_gen ||
@@ -795,6 +823,7 @@ struct RoundsEngine {
             captured_head_gen = draft_head.buf_gen;
             captured_penalty_gen = st.penalty_state.buf_gen;
             captured_sample_ws_gen = st.sample_ws_gen;
+            captured_batch_ws_gen = batch_ws.buf_gen;
         }
 
         auto* d_bt = d_block_table.as<int32_t>();
@@ -1307,21 +1336,22 @@ struct RoundsEngine {
         const size_t B_mtp = mtp_order.size();
         const size_t total_mtp_slots = static_cast<size_t>(max_mtp_drafts) * B_mtp;
         const SamplingWorkspaceView q_ws = st.ensure_draft_sampling_workspace(
-            static_cast<int>(std::max<size_t>(1, total_mtp_slots)));
+            static_cast<int>(any_mtp_stochastic ? std::max<size_t>(1, total_mtp_slots) : 1));
 
         qwen4::VerifyCapture vc;
         vc.max_k = static_cast<int>(total_rows);
         const size_t padded_bt_elems = B * static_cast<size_t>(bt_stride);
         q4.ensure_scratchpads(st, total_rows, total_rows, B, padded_bt_elems, &vc);
-        if (q4.mtp_target_hidden.ensure(static_cast<size_t>(total_rows) * HC_H * sizeof(fp16))) {
+        const size_t mtp_hidden_bytes = static_cast<size_t>(total_rows) * HC_H * sizeof(fp16);
+        if (!(q4.mtp_target_hidden.owned && mtp_hidden_bytes <= q4.mtp_target_hidden.bytes)) {
             q4.invalidate_decode();
+            q4.mtp_target_hidden.ensure(mtp_hidden_bytes);
         }
         if (B_mtp > 0 && max_mtp_drafts > 0) {
-            bool mtp_moved = false;
-            mtp_moved |= mtp.out_hidden[0].ensure(B_mtp * HC_H * sizeof(fp16));
-            mtp_moved |= mtp.out_hidden[1].ensure(B_mtp * HC_H * sizeof(fp16));
-            mtp_moved |= mtp.d_draft_tokens.ensure(total_mtp_slots * sizeof(uint32_t));
-            if (mtp_moved) ++mtp.buf_gen;
+            auto bump_mtp = [&] { ++mtp.buf_gen; };
+            ensure_buf_safe(mtp.out_hidden[0], B_mtp * HC_H * sizeof(fp16), bump_mtp);
+            ensure_buf_safe(mtp.out_hidden[1], B_mtp * HC_H * sizeof(fp16), bump_mtp);
+            ensure_buf_safe(mtp.d_draft_tokens, total_mtp_slots * sizeof(uint32_t), bump_mtp);
         }
 
         auto& ws = batch_ws;
@@ -1331,25 +1361,37 @@ struct RoundsEngine {
             B_mtp, max_mtp_drafts, total_mtp_slots,
             any_mtp_stochastic, mtp_separate_tables, ext_len, block_order.size());
 
-        bool ws_moved = false;
+        auto bump_ws = [&] { ++ws.buf_gen; };
+        auto clear_full_logits = [&] { invalidate_full_draft_logits_graphs(); };
         ws.h_upload_slab.ensure(layout.total_bytes);
-        ws_moved |= ws.d_upload_slab.ensure(layout.total_bytes);
-        ws_moved |= ws.d_suffix_drafts.ensure(total_drafts * sizeof(uint32_t));
-        ws_moved |= ws.d_seq_used_suffix.ensure(B * sizeof(uint8_t));
-        ws_moved |= ws.d_seq_onehot_flags.ensure(B * sizeof(uint8_t));
-        ws_moved |= d_batch_final_drafts.ensure(total_drafts * sizeof(uint32_t));
+        ensure_buf_safe(ws.d_upload_slab, layout.total_bytes, bump_ws);
+        ensure_buf_safe(ws.d_suffix_drafts, total_drafts * sizeof(uint32_t), bump_ws);
+        ensure_buf_safe(ws.d_seq_used_suffix, B * sizeof(uint8_t), bump_ws);
+        ensure_buf_safe(ws.d_seq_onehot_flags, B * sizeof(uint8_t), bump_ws);
+        ensure_buf_safe(d_batch_final_drafts, total_drafts * sizeof(uint32_t), bump_ws);
+        const bool use_separate_full_logits = draft_head.enabled && !use_subset_batch;
         if (any_mtp_stochastic && total_mtp_slots > 0) {
-            const size_t draft_stride = use_subset_batch
-                ? static_cast<size_t>(draft_head.active_blocks * 128)
-                : static_cast<size_t>(V);
-            ws_moved |= ws.d_draft_logits.ensure(total_mtp_slots * draft_stride * sizeof(fp16));
+            if (use_separate_full_logits) {
+                // Cold full-vocab draft logits reallocation only affects (stochastic=1, use_subset=0)
+                // batch graphs; warm subset and greedy graphs stay live.
+                ensure_buf_safe(ws.d_full_draft_logits,
+                                total_mtp_slots * static_cast<size_t>(V) * sizeof(fp16), clear_full_logits);
+            } else {
+                const size_t draft_stride = use_subset_batch
+                    ? static_cast<size_t>(draft_head.active_blocks * 128)
+                    : static_cast<size_t>(V);
+                ensure_buf_safe(ws.d_draft_logits, total_mtp_slots * draft_stride * sizeof(fp16), bump_ws);
+            }
         }
-        ws_moved |= ws.d_row_tokens.ensure(total_rows * sizeof(uint32_t));
-        ws_moved |= ws.d_row_accepted.ensure(total_rows * sizeof(uint8_t));
-        ws_moved |= ws.d_out_tokens.ensure(total_rows * sizeof(uint32_t));
-        ws_moved |= ws.d_out_counts.ensure(B * sizeof(uint32_t));
-        ws_moved |= ws.d_carry_src.ensure(B * sizeof(int32_t));
-        ws_moved |= ws.d_next_periods.ensure(B * sizeof(uint32_t));
+        fp16* draft_logits_dev = any_mtp_stochastic
+            ? (use_separate_full_logits ? ws.d_full_draft_logits.as<fp16>() : ws.d_draft_logits.as<fp16>())
+            : nullptr;
+        ensure_buf_safe(ws.d_row_tokens, total_rows * sizeof(uint32_t), bump_ws);
+        ensure_buf_safe(ws.d_row_accepted, total_rows * sizeof(uint8_t), bump_ws);
+        ensure_buf_safe(ws.d_out_tokens, total_rows * sizeof(uint32_t), bump_ws);
+        ensure_buf_safe(ws.d_out_counts, B * sizeof(uint32_t), bump_ws);
+        ensure_buf_safe(ws.d_carry_src, B * sizeof(int32_t), bump_ws);
+        ensure_buf_safe(ws.d_next_periods, B * sizeof(uint32_t), bump_ws);
         ws.h_out_tokens.ensure(total_rows * sizeof(uint32_t));
         ws.h_out_counts.ensure(B * sizeof(uint32_t));
         ws.h_next_periods.ensure(B * sizeof(uint32_t));
@@ -1360,9 +1402,8 @@ struct RoundsEngine {
                         q4.ngram.row_words * sizeof(uint16_t);
             ws.h_drafts_ple.ensure(total_drafts * sizeof(uint32_t));
             ws.h_ple_packed.ensure(ple_bytes);
-            ws_moved |= ws.d_ple_packed.ensure(ple_bytes);
+            ensure_buf_safe(ws.d_ple_packed, ple_bytes, bump_ws);
         }
-        if (ws_moved) ++ws.buf_gen;
 
         if (captured_q4_gen != q4.graph_gen || captured_mtp_gen != mtp.buf_gen ||
             captured_head_gen != draft_head.buf_gen ||
@@ -1542,7 +1583,7 @@ struct RoundsEngine {
                 qwen4_spec::MtpProposer::propose_batch(
                     st, q4, mtp, ws, d_uv, layout, infos, mtp_order, mtp_tables_dev,
                     bt_stride, max_mtp_drafts, any_mtp_stochastic, any_mtp_penalties,
-                    sparse, head_view_ptr, p_ws);
+                    sparse, head_view_ptr, p_ws, draft_logits_dev);
             }
             qwen4_spec::select_batch_proposals_kernel<<<static_cast<uint32_t>(B), 64, 0, st.stream>>>(
                 d_uv.proposer_kinds,
@@ -1595,7 +1636,7 @@ struct RoundsEngine {
                 dv.sampling,
                 d_uv.row_descs,
                 d_batch_final_drafts.as<uint32_t>(),
-                any_mtp_stochastic ? ws.d_draft_logits.as<fp16>() : nullptr,
+                draft_logits_dev,
                 has_draft_params ? d_uv.draft_params : nullptr,
                 ws.d_seq_onehot_flags.as<uint8_t>(),
                 ws.d_row_tokens.as<uint32_t>(),

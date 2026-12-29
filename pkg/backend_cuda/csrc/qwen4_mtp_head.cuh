@@ -491,10 +491,14 @@ struct DraftHeadState {
     void ensure_rows(int rows) {
         if (!enabled || rows <= 0) return;
         const size_t needed = static_cast<size_t>(rows) * n128;
-        bool moved = false;
-        moved |= blk_max_val.ensure(needed * sizeof(float));
-        moved |= blk_max_idx.ensure(needed * sizeof(uint32_t));
-        if (moved) ++buf_gen;
+        const size_t val_bytes = needed * sizeof(float);
+        const size_t idx_bytes = needed * sizeof(uint32_t);
+        if (!(blk_max_val.owned && val_bytes <= blk_max_val.bytes) ||
+            !(blk_max_idx.owned && idx_bytes <= blk_max_idx.bytes)) {
+            ++buf_gen;
+            blk_max_val.ensure(val_bytes);
+            blk_max_idx.ensure(idx_bytes);
+        }
     }
 
     DraftHeadView make_view(const int32_t* seq_slot_ptr, bool single_seq_slot = true) const {

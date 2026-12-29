@@ -114,7 +114,13 @@ struct DeviceBuf {
         if (owned && need_bytes <= bytes) return false;
         reset();
         if (need_bytes > 0) {
-            check_cuda(cudaMalloc(&ptr, need_bytes), "cudaMalloc");
+            const cudaError_t rc = cudaMalloc(&ptr, need_bytes);
+            // Clear non-sticky OOM from thread-local CUDA error state before throwing so
+            // post-failure health checks and subsequent smaller rounds do not fail on a stale OOM.
+            if (rc == cudaErrorMemoryAllocation && cudaPeekAtLastError() == rc) {
+                (void)cudaGetLastError();
+            }
+            check_cuda(rc, "cudaMalloc");
             bytes = need_bytes;
             owned = true;
         }
@@ -2259,12 +2265,14 @@ struct Qwen3CudaState {
 
     SamplingWorkspaceView ensure_sampling_workspace(int rows) {
         if (rows > sample_ws_max_rows) {
-            int cap = std::max(rows, std::max(32, sample_ws_max_rows * 2));
-            bool moved = false;
-            moved |= sample_ws_headers.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
-            moved |= sample_ws_cands.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
+            const int cap = std::max(rows, std::max(32, sample_ws_max_rows * 2));
+            // Invalidate before DeviceBuf::ensure frees live pointers so OOM cannot leave stale
+            // graphs or a non-zero max_rows masking a null headers/cands buffer on smaller batches.
+            ++sample_ws_gen;
+            sample_ws_max_rows = 0;
+            sample_ws_headers.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
+            sample_ws_cands.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
             sample_ws_max_rows = cap;
-            if (moved) ++sample_ws_gen;
         }
         return {sample_ws_headers.as<BlockTopKHeader>(), sample_ws_cands.as<TopKCand>(),
                 sample_ws_max_rows, SAMPLING_MULTISM_MAX_GROUPS};
@@ -2272,12 +2280,12 @@ struct Qwen3CudaState {
 
     SamplingWorkspaceView ensure_draft_sampling_workspace(int rows) {
         if (rows > draft_sample_ws_max_rows) {
-            int cap = std::max(rows, std::max(8, draft_sample_ws_max_rows * 2));
-            bool moved = false;
-            moved |= draft_sample_ws_headers.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
-            moved |= draft_sample_ws_cands.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
+            const int cap = std::max(rows, std::max(8, draft_sample_ws_max_rows * 2));
+            ++sample_ws_gen;
+            draft_sample_ws_max_rows = 0;
+            draft_sample_ws_headers.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
+            draft_sample_ws_cands.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
             draft_sample_ws_max_rows = cap;
-            if (moved) ++sample_ws_gen;
         }
         return {draft_sample_ws_headers.as<BlockTopKHeader>(), draft_sample_ws_cands.as<TopKCand>(),
                 draft_sample_ws_max_rows, SAMPLING_MULTISM_MAX_GROUPS};

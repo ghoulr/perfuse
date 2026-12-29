@@ -373,6 +373,8 @@ struct Engine {
     PinnedBuf h_step_carry_src[2];
 
     bool initialized = false;
+    // Bumped when graph-referenced MTP buffers (carry_hidden, qsa_raw_k_hist,
+    // out_hidden, d_draft_tokens) reallocate.
     uint64_t buf_gen = 0;
 
     ~Engine() {
@@ -527,16 +529,12 @@ struct Engine {
     }
 
     template <typename State>
-    void ensure_scratchpads(State& st, qwen4::Engine& q4, size_t T, size_t NS, size_t num_seqs, size_t bt_elems) try {
+    void ensure_scratchpads(State& st, qwen4::Engine& q4, size_t T, size_t NS, size_t num_seqs, size_t bt_elems) {
         q4.ensure_scratchpads(st, std::max<size_t>(T, 1), NS, num_seqs, bt_elems);
-
-        bool moved = false;
-        moved |= d_hidden_src.ensure(std::max<size_t>(T, 1) * sizeof(int32_t));
-        moved |= d_meta_packed.ensure(StepMetadata::bytes(std::max<size_t>(T, 1), NS, num_seqs, bt_elems));
-        if (moved) ++buf_gen;
-    } catch (...) {
-        ++buf_gen;
-        throw;
+        // d_hidden_src and d_meta_packed are eager-only staging buffers (sync_from_target / draft_steps)
+        // and are never referenced by captured CUDA graphs.
+        d_hidden_src.ensure(std::max<size_t>(T, 1) * sizeof(int32_t));
+        d_meta_packed.ensure(StepMetadata::bytes(std::max<size_t>(T, 1), NS, num_seqs, bt_elems));
     }
 
     struct DraftPenaltyArgs {
@@ -879,7 +877,7 @@ struct Engine {
         }
         if ((T > 0 && q4.qsa_active) || any_carry) {
             h_carry_dst.ensure(num_seqs * sizeof(int32_t));
-            if (d_carry_dst.ensure(num_seqs * sizeof(int32_t))) ++buf_gen;
+            d_carry_dst.ensure(num_seqs * sizeof(int32_t));
             std::memcpy(h_carry_dst.ptr, seq_slots.data(), num_seqs * sizeof(int32_t));
             staging_guard.arm();
             check_cuda(cudaMemcpyAsync(d_carry_dst.ptr, h_carry_dst.ptr, num_seqs * sizeof(int32_t),
@@ -918,7 +916,7 @@ struct Engine {
         // Update carry_hidden AFTER any T > 0 sync has consumed the previous carry_hidden.
         if (any_carry) {
             h_carry_src.ensure(num_seqs * sizeof(int32_t));
-            if (d_carry_src.ensure(num_seqs * sizeof(int32_t))) ++buf_gen;
+            d_carry_src.ensure(num_seqs * sizeof(int32_t));
             std::memcpy(h_carry_src.ptr, next_carry_indices_ptr, num_seqs * sizeof(int32_t));
             staging_guard.arm();
             check_cuda(cudaMemcpyAsync(d_carry_src.ptr, h_carry_src.ptr, num_seqs * sizeof(int32_t),
@@ -997,8 +995,8 @@ struct Engine {
             h_carry_src[s] = static_cast<int32_t>(qe - 1);
         }
 
-        if (d_carry_src.ensure(num_seqs * sizeof(int32_t))) ++buf_gen;
-        if (d_hidden_src.ensure(T * sizeof(int32_t))) ++buf_gen;
+        d_carry_src.ensure(num_seqs * sizeof(int32_t));
+        d_hidden_src.ensure(T * sizeof(int32_t));
         check_cuda(cudaMemcpyAsync(d_carry_src.ptr, h_carry_src, num_seqs * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, st.stream), "upload mtp step carry src");
         check_cuda(cudaMemcpyAsync(d_hidden_src.ptr, h_hidden_src, T * sizeof(int32_t),
@@ -1127,11 +1125,14 @@ struct Engine {
         size_t meta_bytes = StepMetadata::bytes(B, B, B, block_tables_len);
         size_t meta_stride = (meta_bytes + 15) & ~static_cast<size_t>(15);
         ensure_scratchpads(st, q4, B, B, B, block_tables_len);
-        bool draft_moved = false;
-        draft_moved |= out_hidden[0].ensure(B * HC_H * sizeof(fp16));
-        draft_moved |= out_hidden[1].ensure(B * HC_H * sizeof(fp16));
-        draft_moved |= d_draft_tokens.ensure(static_cast<size_t>(num_steps) * B * sizeof(uint32_t));
-        if (draft_moved) ++buf_gen;
+        auto ensure_graph_buf = [&](DeviceBuf& buf, size_t n) {
+            if (buf.owned && n <= buf.bytes) return;
+            if (buf.ptr != nullptr) ++buf_gen;
+            buf.ensure(n);
+        };
+        ensure_graph_buf(out_hidden[0], B * HC_H * sizeof(fp16));
+        ensure_graph_buf(out_hidden[1], B * HC_H * sizeof(fp16));
+        ensure_graph_buf(d_draft_tokens, static_cast<size_t>(num_steps) * B * sizeof(uint32_t));
         h_meta_packed.ensure(static_cast<size_t>(num_steps) * meta_stride);
         h_hidden_src.ensure(B * sizeof(int32_t));
 
@@ -1141,7 +1142,7 @@ struct Engine {
         }
         if (q4.qsa_active) {
             h_carry_dst.ensure(B * sizeof(int32_t));
-            if (d_carry_dst.ensure(B * sizeof(int32_t))) ++buf_gen;
+            d_carry_dst.ensure(B * sizeof(int32_t));
             std::memcpy(h_carry_dst.ptr, seq_slots.data(), B * sizeof(int32_t));
         }
         StagingGuard staging_guard{*this, st.stream};
