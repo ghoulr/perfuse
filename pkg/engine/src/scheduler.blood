@@ -2220,6 +2220,12 @@ priv fn shared_pinned_blocks_upper(
     cache.blocks_for_tokens(best_tokens)
 }
 
+priv fn waiter_block_demand(mut s: SeqState, running: Vec<SeqState>, cache: EngineCache) -> u64 {
+    let want = cache.blocks_for_tokens(s.all_tokens.len())
+    let shared = shared_pinned_blocks_upper(mut s, running, cache)
+    if want > shared { want - shared } else { 0u64 }
+}
+
 /// Pure read-only admission feasibility check (never mutates cache hit counts or leases).
 /// Returns false only when `s` is backpressured or provably cannot cross `all_tokens.len()`
 /// with current GPU blocks (even assuming full free sharing of any pinned running prefixes).
@@ -2238,8 +2244,7 @@ priv fn waiter_may_admit(
     let avail = cache.radix.available_gpu_blocks_at_least(need_direct)
     if avail >= need_direct { return true }
     if !cache.inflight_kv_offloads.is_empty() { return true }
-    let shared = shared_pinned_blocks_upper(mut s, running, cache)
-    let min_needed = (if want > shared { want - shared } else { 0u64 }) + reserved_blocks
+    let min_needed = waiter_block_demand(mut s, running, cache) + reserved_blocks
     // When `avail < need_direct`, `available_gpu_blocks_at_least` already returned the exact total.
     avail >= min_needed
 }
@@ -2406,15 +2411,17 @@ priv fn prefill_budget(
     } else {
         available / 2u64
     }
+    let reserved = running_reserved_blocks(running, cache)
     let next = first
-    for i in first..std.num.min(first + SHORT_BYPASS_WINDOW, waiting.len()) {
+    let end_idx = std.num.min(first + SHORT_BYPASS_WINDOW, waiting.len())
+    for i in first..end_idx {
         if share == 0u64 || next - first >= slots { break }
         if seq_backpressured(waiting[i]) { continue }
         let n = waiting[i].all_tokens.len()
         if n == 0u64 || n > capacity || waiting[i].max_new_tokens == 0u32 { break }
         if waiting[i].images.is_empty() && waiting[i].generated_count == 0u32 {
             let cost = waiter_work(mut waiting[i], cache)
-            if cost <= share && waiter_may_admit(mut waiting[i], running, cache, capacity) {
+            if cost <= share && waiter_may_admit(mut waiting[i], running, cache, capacity, reserved) {
                 let j = i
                 let reached_limit = false
                 while j > next {
@@ -2428,7 +2435,8 @@ priv fn prefill_budget(
                 next += 1u64
                 share -= cost
                 available -= cost
-                if reached_limit { break }
+                if reached_limit || share == 0u64 || next - first >= slots || i + 1u64 >= end_idx { break }
+                reserved += waiter_block_demand(mut waiting[next - 1u64], running, cache)
                 continue
             }
         }
@@ -2966,11 +2974,20 @@ priv fn admit_waiting(
         } else if budget == 0u64 {
             if active_prefill {
                 let _ = should_defer_for_inflight_leader(mut s, mut running, mut cache, mut budget, capacity)
+                if budget > 0u64 {
+                    reserved_blocks = running_reserved_blocks(running, cache)
+                }
             }
             waiting.push_linear(move s)
-        } else if should_defer_for_inflight_leader(mut s, mut running, mut cache, mut budget, capacity) {
-            waiting.push_linear(move s)
         } else {
+            let budget_before_defer = budget
+            if should_defer_for_inflight_leader(mut s, mut running, mut cache, mut budget, capacity) {
+                if budget > budget_before_defer {
+                    reserved_blocks = running_reserved_blocks(running, cache)
+                }
+                waiting.push_linear(move s)
+                return
+            }
             if !waiter_may_admit(mut s, running, cache, capacity, reserved_blocks) {
                 // Keep FIFO memory ordering while any running sequence is actively making progress,
                 // but allow healthy waiters that fit into remaining blocks to proceed when all
@@ -4667,9 +4684,9 @@ priv fn refresh_waiter_admission(
     if waiting.is_empty() || running.len() >= hard_cap || !has_unbackpressured_waiter(waiting) {
         return WaiterAdmission { first: .None, limit: hard_cap }
     }
+    let reserved = running_reserved_blocks(running, cache)
     let limit = effective_max_concurrent(running, model, cfg, mut cache, false)
     if !can_admit_more(running, limit, cfg.max_concurrent) {
-        let reserved = running_reserved_blocks(running, cache)
         let first = first_admissible_waiter(mut waiting, running, cache, capacity, reserved)
         if first.is_none() {
             return WaiterAdmission { first: .None, limit }
@@ -4680,7 +4697,7 @@ priv fn refresh_waiter_admission(
         }
         return WaiterAdmission { first, limit }
     }
-    let first = first_admissible_waiter(mut waiting, running, cache, capacity)
+    let first = first_admissible_waiter(mut waiting, running, cache, capacity, reserved)
     WaiterAdmission { first, limit }
 }
 

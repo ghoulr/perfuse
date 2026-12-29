@@ -10470,3 +10470,118 @@ test "ChunkStart cross-shape reuse, overlapped Step-2 pipeline isolation, and al
         s.img_fp_by_id.is_empty() && s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty()
     })
 }
+
+test "tight KV admission respects running_reserved_blocks across refresh, prefill_budget, and fork trim" {
+    let stochastic = core.SamplingParams { temperature: 0.7f32, top_p: 0.95f32, top_k: 20u32, seed: 3u32 }
+    // Part A: Tight KV (10 blocks = 160 tok). Running 144-tok prefiller holds 4 blocks and reserves 5 (free = 6).
+    // Two 32-tok (2-block) waiters cannot admit (2 + 5 > 6): refresh_waiter_admission must return None,
+    // and prefill_budget must not steal step budget from the running prefiller.
+    let st = std.sync.Shared.new_mutex(MockState { slots: [[], []], busy: [false, false] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockBatchRunner(st), NoopNotifier } {
+        let model = test_model(10u32, 16u32, 160u32)?
+        defer core.LoadedModel.close(move model)
+        let cfg = Config { prefix_caching: false, max_concurrent: 4u32, max_num_batched_tokens: 64u32 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let ch_r = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_w1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_w2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(Request.new(make_prompt(10u32, 144u32), 1u32, stochastic,
+            std.sync.Shared.new_atomic<bool>(false), ch_r.sink()), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 1u64 && cache_num_free(d.cache) == 6u64 && running_reserved_blocks(d.running, d.cache) == 5u64
+
+        enqueue(Request.new(make_prompt(300u32, 32u32), 1u32, stochastic,
+            std.sync.Shared.new_atomic<bool>(false), ch_w1.sink()), mut d.waiting, mut d.next_id)
+        enqueue(Request.new(make_prompt(500u32, 32u32), 1u32, stochastic,
+            std.sync.Shared.new_atomic<bool>(false), ch_w2.sink()), mut d.waiting, mut d.next_id)
+
+        let adm = refresh_waiter_admission(mut d.waiting, d.running, mut d.cache, model, 160u64, cfg)
+        assert adm.first.is_none()
+        let pb = prefill_budget(d.running, mut d.waiting, .Some(0u64), 160u64, cfg, 4u64, 128u64, d.cache)
+        assert pb == 128u64 && d.waiting[0].bypass_skips == 0u32
+
+        // End-to-end Step 2: running prefiller gets the full 64-token budget (64 -> 128), zero budget theft.
+        let _ = d.step(model, cfg)
+        assert d.running.len() == 1u64 && d.running[0].num_computed == 128u32
+
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (_, fr) = collect_events(move ch_r)
+        let (_, fw1) = collect_events(move ch_w1)
+        let (_, fw2) = collect_events(move ch_w2)
+        assert fr == .Some(.Stop) && fw1 == .Some(.Stop) && fw2 == .Some(.Stop)
+        assert cache_num_free(d.cache) == 10u64
+
+        // Multi-waiter accumulation in prefill_budget: 128-tok running prefiller reserves 4 blocks (free = 6).
+        // First 32-tok (2-block) waiter fits (4 + 2 <= 6); second 16-tok (1-block) waiter must be rejected (4 + 2 + 1 > 6).
+        let ch_r2 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_a = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch_b = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(Request.new(make_prompt(10u32, 128u32), 1u32, stochastic,
+            std.sync.Shared.new_atomic<bool>(false), ch_r2.sink()), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg)
+        enqueue(Request.new(make_prompt(300u32, 32u32), 1u32, stochastic,
+            std.sync.Shared.new_atomic<bool>(false), ch_a.sink()), mut d.waiting, mut d.next_id)
+        enqueue(Request.new(make_prompt(500u32, 16u32), 1u32, stochastic,
+            std.sync.Shared.new_atomic<bool>(false), ch_b.sink()), mut d.waiting, mut d.next_id)
+        let pb_acc = prefill_budget(d.running, mut d.waiting, .Some(0u64), 160u64, cfg, 4u64, 128u64, d.cache)
+        assert pb_acc == 96u64
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let _ = collect_events(move ch_r2)
+        let _ = collect_events(move ch_a)
+        let _ = collect_events(move ch_b)
+        assert cache_num_free(d.cache) == 10u64
+    }
+
+    // Part B: Fork trim frees blocks on an active leader (both budget > 0 and budget == 0 paths)
+    // -> admit_waiting refreshes reserved_blocks so an independent 520-tok waiter cannot overcommit
+    // the 64-block KV pool (50 + 33 > 64) and trigger forced preemption + 520-token recompute.
+    for step_cap in [1024u32, 800u32] {
+        let st2 = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
+        defer std.sync.Shared.release_mutex(move st2)
+        provide { StatePoolMockRunner(st2), IgnoreTrim, NoopNotifier } {
+            let model = test_qwen4_model(64u32, 16u32, 1024u32, false)?
+            defer core.LoadedModel.close(move model)
+            let cfg = Config { prefix_caching: true, max_concurrent: 4u32, host_cache_tokens: 0u64, max_num_batched_tokens: step_cap }
+            let d = TestDriver.new(model, cfg)?
+            defer TestDriver.close(move d, model)
+
+            let shared = make_prompt(10u32, 256u32)
+            let p_leader = shared.clone()
+            for k in 0u32..544u32 { p_leader.push(1000u32 + k) } // 800 tokens = 50 blocks
+            let p_peer = shared.clone()
+            for k in 0u32..264u32 { p_peer.push(3000u32 + k) }   // 520 tokens (> 512), shares 256
+            let p_indep = make_prompt(5000u32, 520u32)           // 520 tokens = 33 blocks; 50 + 33 = 83 > 64
+
+            let ch_l = std.sync.Channel.new<TokenEvent>(16u64)
+            let ch_p = std.sync.Channel.new<TokenEvent>(16u64)
+            let ch_i = std.sync.Channel.new<TokenEvent>(16u64)
+            enqueue(Request.new(p_leader, 4u32, stochastic,
+                std.sync.Shared.new_atomic<bool>(false), ch_l.sink()), mut d.waiting, mut d.next_id)
+            enqueue(Request.new(p_peer, 4u32, stochastic,
+                std.sync.Shared.new_atomic<bool>(false), ch_p.sink()), mut d.waiting, mut d.next_id)
+            enqueue(Request.new(p_indep, 4u32, stochastic,
+                std.sync.Shared.new_atomic<bool>(false), ch_i.sink()), mut d.waiting, mut d.next_id)
+
+            let _ = d.step(model, cfg)
+            assert d.running.len() == 1u64 && d.running[0].num_computed == 256u32 && d.waiting.len() == 2u64
+
+            let preempted = false
+            while !d.idle() {
+                let _ = d.step(model, cfg)
+                for w in d.waiting {
+                    if w.generated_count > 0u32 { preempted = true }
+                }
+            }
+            let total_q = std.sync.Shared.with_mutex(st2, { s => s.total_query_tokens })
+            let (_, fl) = collect_events(move ch_l)
+            let (_, fp, cp) = collect_events_with_cache(move ch_p)
+            let (_, fi) = collect_events(move ch_i)
+            assert !preempted && total_q == 1593u64
+            assert fl == .Some(.Length) && fp == .Some(.Length) && cp == 256u64 && fi == .Some(.Length)
+            assert cache_num_free(d.cache) == 64u64
+        }
+    }
+}
