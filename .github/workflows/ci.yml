@@ -76,6 +76,9 @@ jobs:
           BLOOD_NO_VERDICT_CACHE: '1'
         run: blood --self-profile --frozen test --slowest 5
 
+      - name: Check inference verification tools
+        run: python3 -m unittest discover -s benchmarks
+
       - name: Fetch JSON Schema Test Suite
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:

@@ -1155,7 +1155,7 @@ priv layer SpecMockRunner(st: std.sync.Shared<std.sync.Mutex<SpecMockState>>): c
         assert dir == "memory://counter"
         let meta = dense_meta(1u32, false)
         meta.architecture = .Some(core.ArchSpec {
-            default_model_id: "counter", chat_protocol: .Qwen3ChatML, supports_int4_kv: true,
+            default_model_id: "counter", supports_int4_kv: true,
         })
         meta
     }

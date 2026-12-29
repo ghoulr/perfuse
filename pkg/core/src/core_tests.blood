@@ -783,7 +783,7 @@ test "ModelMeta.capabilities derives accurate feature profiles across model fami
     }
     let qwen3 = ModelMeta { config: base_cfg, eos_token_ids: [151645u32], bos_token_id: 151643u32 }
     let c3 = qwen3.capabilities()
-    assert c3.default_model_id == "qwen3" && c3.chat_protocol == .Qwen3ChatML
+    assert c3.default_model_id == "qwen3" && c3.chat_protocol == .Some(.Qwen3ChatML)
     assert !c3.requires_recurrent_state && qwen3.can_reuse_prefix()
 
     let fp8_cfg = base_cfg
@@ -800,7 +800,7 @@ test "ModelMeta.capabilities derives accurate feature profiles across model fami
         vision: .Some(vis), config: base_cfg, eos_token_ids: [151645u32], bos_token_id: 151643u32,
     }
     let c3vl = qwen3_vl.capabilities()
-    assert c3vl.default_model_id == "qwen3-vl" && c3vl.chat_protocol == .Qwen3ChatML && qwen3_vl.can_reuse_prefix()
+    assert c3vl.default_model_id == "qwen3-vl" && c3vl.chat_protocol == .Some(.Qwen3ChatML) && qwen3_vl.can_reuse_prefix()
 
     let q4_d256_cfg = base_cfg
     q4_d256_cfg.head_dim = 256u32
@@ -810,7 +810,7 @@ test "ModelMeta.capabilities derives accurate feature profiles across model fami
         eos_token_ids: [248044u32], bos_token_id: 248044u32,
     }
     let c4_non_exl3 = q4_dense_quant.capabilities()
-    assert c4_non_exl3.default_model_id == "qwen4-35b-a3b" && c4_non_exl3.chat_protocol == .Qwen4XmlTools
+    assert c4_non_exl3.default_model_id == "qwen4-35b-a3b" && c4_non_exl3.chat_protocol == .Some(.Qwen4XmlTools)
     assert !c4_non_exl3.supports_int8_prefill && !c4_non_exl3.supports_weight_offload
     assert c4_non_exl3.requires_recurrent_state && !q4_dense_quant.can_reuse_prefix()
 

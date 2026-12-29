@@ -328,7 +328,31 @@ asyncio.run(main())
 | `--seed` | `seed` | `0`（随机；需复现时指定非零值） |
 | `--max-tokens` | `max_tokens`、`max_completion_tokens` | 聊天 `512`，续写 `256`（两者同传优先后者） |
 
+## 接入其他模型
+
+默认的 `perfuse` 可执行文件使用 CUDA 和内置 Qwen 协议。要接入其他架构，可以在自己的 Blood 入口装配以下服务，继续使用现有 HTTP、调度和缓存实现。
+
+1. 实现 [`core.ModelRunner`](pkg/core/src/runner.blood)。`inspect_model` 返回模型元数据，在 `ModelMeta.architecture` 声明 `ArchSpec`，供加载前规划 KV 池。`load_model` 按 `LoadRequest` 装载权重，失败时释放已创建的资源，成功时交出 `LoadedModel`。普通批次通过 `submit_step` 提交、`collect_step` 领取，序列和模型分别由 `release_seq`、`destroy_model` 释放。
+2. 如果支持投机轮，在加载结果中设置 `Speculation`，声明常规草稿上限、历史匹配宽度和需要统一宽度的批次范围。默认关闭。[引擎测试](pkg/engine/src/engine_tests.blood)里的内存后端示范了如何在无权重文件和 GPU 的情况下接入并验证调度。
+3. 模型没有内置聊天协议时，省略 `ArchSpec.chat_protocol`，在 `api.serve_with_adapters` 外用 `provide` 装配分词器、对话模板和输出解析器。只读 `Vocabulary` 供解码器和文法索引共用，ID 必须和模型及编码器一致。普通文本输出可直接使用 `OutputCodec.Text`。详见[文本协议接入示例](pkg/api/README.md)。
+
 ## 测试与基准
+
+### 推理正确性验收
+
+在刚启动的服务上运行 [HTTP 验收工具](benchmarks/README.md#推理正确性验收)。比较两个版本时，分别用相同的模型、词表和服务参数启动，保留首次通过的报告作为基准。
+
+```sh
+python3 benchmarks/verify.py --model qwen4-35b-a3b --output build/reference.json
+# Restart the server with the candidate build and an empty prefix cache.
+python3 benchmarks/verify.py --model qwen4-35b-a3b --baseline build/reference.json --output build/candidate.json
+```
+
+非流式聊天和续写请求可设置 `"return_token_ids": true`。响应的 `choices[0].token_ids` 按顺序记录引擎送到 HTTP 层的生成 token，包含解码时被过滤的特殊标记以及触发 `stop` 的 token，不包含输入和引擎截留的 EOS。因此数组长度可能比 `usage.completion_tokens` 少一。默认省略该字段，与 `stream: true` 同时启用会返回 400。
+
+要比较量化或内核改动造成的数值差异，可用[离线评分工具](app/score/README.md)逐位置输入同一串 token，在完整词表上比较 KL 散度和首选 token 的一致率。运行 `python3 -m unittest discover -s benchmarks` 可在无 GPU 环境下验证两套工具能否识别注入的故障。
+
+### 性能与回归测试
 
 [单卡批量推理优化计划](docs/plan.md)记录整批完成时间、与 ExLlamaV3 镜像的对照，以及预填分块和尾部调度的实验设计。
 

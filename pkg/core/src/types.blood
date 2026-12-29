@@ -267,13 +267,14 @@ pub struct ArchSpec {
     pub speculative: SpeculativeKind = .None
     pub has_aux_weights: bool = false
     pub has_vision: bool = false
-    pub chat_protocol: ChatProtocolKind
+    /// Leave unset when providing language adapters at the service entry point.
+    pub chat_protocol: Option<ChatProtocolKind> = .None
 }
 
 @derive(Eq, Show)
 pub struct ModelCapabilities {
     pub default_model_id: str
-    pub chat_protocol: ChatProtocolKind
+    pub chat_protocol: Option<ChatProtocolKind>
     pub supports_int4_kv: bool
     pub supports_tiered_kv: bool
     pub supports_int8_prefill: bool

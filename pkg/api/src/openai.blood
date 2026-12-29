@@ -13,6 +13,7 @@ pub struct ChatRequest {
     pub sampling: core.SamplingParams
     pub stream: bool
     pub include_usage: bool
+    pub return_token_ids: bool = false
     pub stop: Vec<str>
     pub enable_thinking: bool
     pub reasoning_effort: tokenizer.ThinkingEffort
@@ -26,6 +27,7 @@ pub struct CompletionRequest {
     pub sampling: core.SamplingParams
     pub stream: bool
     pub include_usage: bool
+    pub return_token_ids: bool = false
     pub stop: Vec<str>
 }
 
@@ -114,6 +116,7 @@ priv struct RequestFields {
     frequency_penalty: Option<JsonSpan> = .None
     repetition_penalty: Option<JsonSpan> = .None
     stream: Option<JsonSpan> = .None
+    return_token_ids: Option<JsonSpan> = .None
     stream_options: Option<JsonSpan> = .None
     stop: Option<JsonSpan> = .None
     enable_thinking: Option<JsonSpan> = .None
@@ -153,6 +156,7 @@ priv fn scan_request_fields(body: [u8], invalid_msg: str) -> RequestFields fails
             "frequency_penalty" => keep_first_span(mut fields.frequency_penalty, span)
             "repetition_penalty" => keep_first_span(mut fields.repetition_penalty, span)
             "stream" => keep_first_span(mut fields.stream, span)
+            "return_token_ids" => keep_first_span(mut fields.return_token_ids, span)
             "stream_options" => keep_first_span(mut fields.stream_options, span)
             "stop" => keep_first_span(mut fields.stop, span)
             "tools" => keep_first_span(mut fields.tools, span)
@@ -270,11 +274,20 @@ priv fn parse_max_tokens_fields(body: [u8], fields: RequestFields, fallback: u32
     fallback
 }
 
-priv fn parse_stream_field(body: [u8], stream_span: Option<JsonSpan>) -> bool fails { std.json.Bad } {
-    match opt_non_null_span(body, stream_span)? {
+priv fn parse_bool_field(body: [u8], span: Option<JsonSpan>) -> bool fails { std.json.Bad } {
+    match opt_non_null_span(body, span)? {
         .Some(c) => c.as_bool()?
         .None => false
     }
+}
+
+priv fn parse_output_flags(body: [u8], fields: RequestFields) -> (bool, bool) fails { std.json.Bad, Error } {
+    let stream = parse_bool_field(body, fields.stream)?
+    let return_token_ids = parse_bool_field(body, fields.return_token_ids)?
+    if stream && return_token_ids {
+        fail Error.BadRequest { msg: "'return_token_ids' requires a non-streaming request" }
+    }
+    (stream, return_token_ids)
 }
 
 priv fn parse_include_usage_field(stream_options: Option<std.json.Cursor>) -> bool fails { std.json.Bad } {
@@ -307,7 +320,7 @@ priv fn parse_chat_request_for(
         validate_structured_options_for_tools(structured, tools.view_of())?
         let max_tokens = parse_max_tokens_fields(body, fields, defaults.max_tokens ?? DEFAULT_CHAT_MAX_TOKENS)?
         let sampling = parse_sampling_fields(body, fields, defaults.sampling)?
-        let stream = parse_stream_field(body, fields.stream)?
+        let (stream, return_token_ids) = parse_output_flags(body, fields)?
         let include_usage = parse_include_usage_field(span_cursor(body, fields.stream_options))?
         let stop = parse_stop_value(span_cursor(body, fields.stop))?
         let thinking = parse_thinking_controls_fields(
@@ -329,6 +342,7 @@ priv fn parse_chat_request_for(
             sampling,
             stream,
             include_usage,
+            return_token_ids,
             stop,
             enable_thinking: thinking.enable_thinking,
             reasoning_effort: thinking.effort,
@@ -354,10 +368,10 @@ pub fn parse_completion_request(body: [u8], defaults: GenerationDefaults = Gener
         }
         let max_tokens = parse_max_tokens_fields(body, fields, defaults.max_tokens ?? DEFAULT_COMPLETION_MAX_TOKENS)?
         let sampling = parse_sampling_fields(body, fields, defaults.sampling)?
-        let stream = parse_stream_field(body, fields.stream)?
+        let (stream, return_token_ids) = parse_output_flags(body, fields)?
         let include_usage = parse_include_usage_field(span_cursor(body, fields.stream_options))?
         let stop = parse_stop_value(span_cursor(body, fields.stop))?
-        CompletionRequest { model, prompt, max_tokens, sampling, stream, include_usage, stop }
+        CompletionRequest { model, prompt, max_tokens, sampling, stream, include_usage, return_token_ids, stop }
     } catch {
         std.json.Bad { .. } => fail Error.BadRequest { msg: "invalid JSON in completion request" }
         _ => ?
@@ -569,11 +583,13 @@ pub fn encode_completion_response_json(
     prompt_tokens: u64,
     completion_tokens: u64,
     cached_tokens: u64 = 0u64,
+    token_ids: Option<Vec<u32>> = .None,
 ) -> str {
     let w = std.json.Writer.with_capacity(256u64 + text.len())
     begin_choices(mut w, req_id, created, model_id, "text_completion")
     w.begin_object()
     w.field_str("text", text)
+    w.field_opt("token_ids", token_ids)
     w.field_u64("index", 0u64)
     w.field_null("logprobs")
     w.field_str("finish_reason", finish_reason_str(finish_reason))

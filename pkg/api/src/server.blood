@@ -154,6 +154,7 @@ priv linear struct FlightState {
     created: u64
     stream: bool
     include_usage: bool
+    token_ids: Option<Vec<u32>>
     is_chat: bool
     prompt_tokens: u64
     completion_tokens: u64
@@ -522,6 +523,7 @@ priv fn emit_final(
                 f.prompt_tokens,
                 f.completion_tokens,
                 f.cached_tokens,
+                f.token_ids,
             )
         } else {
             encode_completion_response_json(
@@ -533,6 +535,7 @@ priv fn emit_final(
                 f.prompt_tokens,
                 f.completion_tokens,
                 f.cached_tokens,
+                f.token_ids,
             )
         }
         out = std.text.into_bytes(move body)
@@ -661,6 +664,12 @@ priv fn drain_flight_events(
                             f.cached_tokens = cached_tokens
                         }
                         f.completion_tokens = f.completion_tokens + 1u64
+                        // Capture engine events before special-token decoding and stop filtering.
+                        let trace = f.token_ids.take()
+                        if move trace is .Some(ids) {
+                            ids.push(id)
+                            f.token_ids = .Some(move ids)
+                        }
                         let delta = OutputCodec.push(mut f.output, tok, id, f.tools.view_of())
                         let stopped = apply_stream_delta(mut f, model_id, move delta, mut out)
                         if stopped {
@@ -863,6 +872,7 @@ priv linear struct PreparedGeneration {
     sampling: core.SamplingParams
     stream: bool
     include_usage: bool
+    return_token_ids: bool
     is_chat: bool
     stop: Vec<str>
     tools: Vec<ToolSchema>
@@ -942,7 +952,7 @@ priv fn submit_generation(
 ) -> bool needs { std.sys.Clock } {
     let PreparedGeneration {
         prompt_ids, images, prefix_hints, max_new_tokens, sampling,
-        stream, include_usage, is_chat, stop, tools, output, matcher,
+        stream, include_usage, return_token_ids, is_chat, stop, tools, output, matcher,
     } = move prep
 
     let max_stop_len = 0u64
@@ -1017,6 +1027,7 @@ priv fn submit_generation(
             created,
             stream,
             include_usage,
+            token_ids: if return_token_ids { .Some([]) } else { .None },
             is_chat,
             prompt_tokens,
             completion_tokens: 0u64,
@@ -1154,6 +1165,7 @@ priv fn prepare_chat_request(
         sampling: chat_req.sampling,
         stream: chat_req.stream,
         include_usage: chat_req.include_usage,
+        return_token_ids: chat_req.return_token_ids,
         is_chat: true,
         stop: move chat_req.stop,
         tools: move flight_tools,
@@ -1184,6 +1196,7 @@ priv fn prepare_completion_request(
         sampling: cmpl_req.sampling,
         stream: cmpl_req.stream,
         include_usage: cmpl_req.include_usage,
+        return_token_ids: cmpl_req.return_token_ids,
         is_chat: false,
         stop: move cmpl_req.stop,
         tools: [],
@@ -2140,10 +2153,15 @@ pub fn serve_on_signals(
     asr.Backend,
 } fails { core.EngineError } {
     let caps = model.meta.capabilities()
+    let .Some(protocol) = caps.chat_protocol else {
+        core.LoadedModel.close(move model)
+        std.sys.Signals.close(move signals) ?? ()
+        fail core.EngineError.InvalidConfig { msg: "model requires explicit language adapters via serve_with_adapters" }
+    }
     let cache = tokenizer.TokenCache.new()
     defer cache.release()
     provide { tokenizer.Encoding.CachedBpe(tok, cache) } {
-        match caps.chat_protocol {
+        match protocol {
             .Qwen3ChatML => provide { PromptFormatter.Qwen3(caps.has_vision), OutputCodec.Text } {
                 serve_with_adapters(move model, tok.vocab, move signals, options)?
             }

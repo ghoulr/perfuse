@@ -1803,7 +1803,26 @@ test "HTTP loopback delivers >262144-byte UTF-8/escaped SSE with long stop, cros
                 // 2. Non-streaming chat with 400,000-byte non-matching stop matches SSE byte-for-byte.
                 let r2 = test_post(fix.port, "/v1/chat/completions", "application/json", make_sse_req(true, false, false, stop_big))?
                 assert r2.status == 200u16
-                assert std.json.Cursor.new(r2.body.view_of()).field("choices")?.index(0u64)?.field("message")?.field("content")?.as_str()? == full_expected
+                let choice = std.json.Cursor.new(r2.body.view_of()).field("choices")?.index(0u64)?
+                assert choice.field("message")?.field("content")?.as_str()? == full_expected
+                assert choice.get_field("token_ids")?.is_none()
+
+                // Raw token evidence includes both tokens triggering a stop, but no queued suffix.
+                let trace = test_post(fix.port, "/v1/completions", "application/json",
+                    r#"{"model":"qwen3","prompt":"hello","return_token_ids":true,"stop":"AB"}"#)?
+                let stopped = std.json.Cursor.new(trace.body.view_of()).field("choices")?.index(0u64)?
+                assert stopped.field("text")?.as_str()? == base_expected
+                let ids = stopped.field("token_ids")?
+                for _ in 0u64..18u64 { assert ids.next_elem()?.get()?.as_u64()? == 256u64 }
+                assert ids.next_elem()?.get()?.as_u64()? == 65u64
+                assert ids.next_elem()?.get()?.as_u64()? == 66u64
+                assert ids.next_elem()?.is_none()
+
+                let chat = test_post(fix.port, "/v1/chat/completions", "application/json",
+                    r#"{"model":"qwen3","messages":[{"role":"user","content":"ping"}],"return_token_ids":true}"#)?
+                assert std.json.Cursor.new(chat.body.view_of()).field("choices")?.index(0u64)?.field("token_ids")?.index(20u64)?.as_u64()? == 67u64
+                assert test_post(fix.port, "/v1/completions", "application/json",
+                    r#"{"model":"qwen3","prompt":"hello","return_token_ids":true,"stream":true}"#)?.status == 400u16
 
                 // 3. Completions SSE without stop (multi-token burst > 262,144 bytes) without include_usage.
                 let r3 = test_post(fix.port, "/v1/completions", "application/json", make_sse_req(false, true, false, "[]"))?
