@@ -58,6 +58,7 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/xasr_native.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/xasr_fbank.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/xasr_encoder.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/xasr_stream.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/xasr_decoder.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.h"

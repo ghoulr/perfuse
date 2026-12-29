@@ -1,6 +1,6 @@
 namespace api
 
-priv const LIVE_MAX_PEERS: u64 = 8u64
+priv const LIVE_MAX_PEERS: u64 = asr.MAX_PREVIEW_STREAMS
 priv const LIVE_BETA_FLIGHT: u64 = 2u64
 
 priv linear struct LiveUpgrade {
@@ -57,12 +57,13 @@ priv linear struct LivePeer {
     last_io: u64
 }
 
-priv fn LivePeer.open(move incoming: LiveUpgrade) -> LivePeer needs { asr.Backend, std.sys.Clock } {
+priv fn LivePeer.open(move incoming: LiveUpgrade, slot: u64) -> LivePeer needs { asr.Backend, std.sys.Clock } {
     let LiveUpgrade { conn, id, beta } = move incoming
     let (fd, rx) = http.DetachedConn.into_fd(move conn)
     let session = LiveSession {
+        slot,
         replies: std.sync.Shared.new(std.sync.Channel.new<LiveResult>(LIVE_QUEUE_SIZE)),
-        stream: std.sync.Shared.new_mutex(asr.PreviewState.new()),
+        stream: std.sync.Shared.new_mutex(asr.PreviewState.new(slot)),
         current: std.sync.Shared.new(std.sync.Atomic.new<u64>(0u64)),
         id: "$id", beta, config: LiveConfig { model: asr.Backend.live_model_id() },
         audio: asr.LiveAudio.new(), tx: std.bytes.Bytes.new(),
@@ -160,6 +161,7 @@ priv fn LivePeer.step(mut p: LivePeer, finals: std.sync.Channel<LiveJob>, previe
 /// Detached sockets are nonblocking. Give each session one turn before revisiting a busy sender.
 priv fn live_run(inbox: std.sync.Channel<LiveUpgrade>, finals: std.sync.Channel<LiveJob>, previews: std.sync.Channel<LiveJob>) needs { asr.Backend, std.sys.Net, std.sys.Clock } {
     let peers = Vec.new_linear<LivePeer>()
+    let occupied = Vec.filled<bool>(LIVE_MAX_PEERS, false)
     while !inbox.is_closed() {
         let idle = true
         let i = 0u64
@@ -171,18 +173,23 @@ priv fn live_run(inbox: std.sync.Channel<LiveUpgrade>, finals: std.sync.Channel<
             if keep {
                 i += 1u64
             } else if (try peers.swap_remove(i)) is .Ok(peer) {
+                occupied[peer.session.slot] = false
                 LivePeer.close(move peer)
             }
         }
         let wait = if peers.is_empty_linear() { 1_000_000_000u64 } else if idle { 5_000_000u64 } else { 0u64 }
         match inbox.recv_timeout(wait) {
             .Ok(incoming) => {
-                let peer = LivePeer.open(move incoming)
+                // Vector positions change on removal. Keep the backend slot stable until close.
+                let slot = 0u64
+                while slot < LIVE_MAX_PEERS && occupied[slot] { slot += 1 }
+                let peer = LivePeer.open(move incoming, slot)
                 if peers.len_linear() >= LIVE_MAX_PEERS {
                     // Best-effort 1013 (Try Again Later) before releasing the excess socket.
                     std.sys.Net.send(peer.fd, b"\x88\x02\x03\xf5") ?? ()
                     LivePeer.close(move peer)
                 } else {
+                    occupied[slot] = true
                     peers.push_linear(move peer)
                 }
             }

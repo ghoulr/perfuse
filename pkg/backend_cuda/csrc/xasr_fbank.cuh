@@ -72,7 +72,7 @@ __device__ __forceinline__ float povey_window(int j) {
 static __global__ void kaldi_fbank_kernel(
     const int16_t* __restrict__ pcm,
     int samples,
-    float* __restrict__ features) {
+    float* __restrict__ features, int offset) {
     const int t = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -87,7 +87,7 @@ static __global__ void kaldi_fbank_kernel(
     __shared__ float s_mean;
 
     // 1. Load 400 samples with leading reflection and zero padding past `samples`.
-    const int64_t frame_start = static_cast<int64_t>(t) * kFrameShift + kStartOffset;
+    const int64_t frame_start = static_cast<int64_t>(t) * kFrameShift + kStartOffset + offset;
     const float x0 = load_pcm_sample(pcm, samples, frame_start + tid);
     s_wave[tid] = x0;
 
@@ -219,9 +219,9 @@ static __global__ void kaldi_fbank_kernel(
 
 }  // namespace fbank_detail
 
-inline void fbank(cudaStream_t stream, const int16_t* pcm, int samples, float* features, int frames) {
+inline void fbank(cudaStream_t stream, const int16_t* pcm, int samples, float* features, int frames, int offset = 0) {
     fbank_detail::kaldi_fbank_kernel<<<frames, fbank_detail::kHalfFft, 0, stream>>>(
-        pcm, samples, features);
+        pcm, samples, features, offset);
 }
 
 }  // namespace xasr

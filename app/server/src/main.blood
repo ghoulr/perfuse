@@ -18,7 +18,7 @@ priv const HELP: str = r#"Usage: perfuse --model DIR [options]
   --image-max-pixels N       Per-image encoder pixel cap (default 0 uses the model limit)
   --image-dir DIR            Allow image filenames from DIR
   --asr-model PATH           File transcription and realtime final (Cohere GGUF or packed X-ASR dir)
-  --asr-live-model PATH      Enable realtime with this preview model (160 ms X-ASR dir for CPU)
+  --asr-live-model PATH      Enable realtime preview (Cohere GGUF or packed X-ASR dir for CPU or CUDA)
   --offload-mib auto|N       Qwen4 VRAM offload: auto (embedding-only when VRAM is tight) or target MiB (default 0)
   --fp8                      Enable online FP8 on supported dense models
   --int8-prefill             Use approximate INT8 projections in Qwen4 EXL3 prefill steps (>=256 batch tokens, no vision)

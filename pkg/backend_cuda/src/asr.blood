@@ -2,7 +2,7 @@ namespace backend_cuda
 
 priv enum SpeechEngine {
     Cohere { handle: u64, model: asr.Cohere }
-    Xasr { model: u64 }
+    Xasr { model: u64, streaming: bool }
     Cpu { model: std.sync.Shared<asr.Zipformer> }
 }
 
@@ -60,13 +60,13 @@ priv fn load_cohere(path: str) -> SpeechEngine needs { std.sys.Fs, CudaFfi } fai
 priv fn load_engine(path: str) -> SpeechEngine needs { std.sys.Fs, CudaFfi } fails { core.EngineError } {
     let info = std.sys.Fs.stat(path) ?? fail core.EngineError.Io { msg: "failed to inspect ASR model $path" }
     if info.kind == .File { return load_cohere(path)? }
-    let (half, full, cuda) = try {
+    let (half, full, cuda, streaming) = try {
         (std.sys.Fs.exists("$path/zipformer-160.fp16")?, std.sys.Fs.exists("$path/zipformer-160.fp32")?,
-            std.sys.Fs.exists("$path/zipformer.fp32")?)
+            std.sys.Fs.exists("$path/zipformer.fp32")?, std.sys.Fs.exists("$path/zipformer-160.fp8")?)
     } catch {
         std.sys.IoError { .. } => fail core.EngineError.Io { msg: "failed to inspect ASR model $path" }
     }
-    if (half && full) || ((half || full) && cuda) { fail core.EngineError.InvalidConfig { msg: "ambiguous X-ASR model directory: $path" } }
+    if (half && full) || (cuda && streaming) || ((half || full) && (cuda || streaming)) { fail core.EngineError.InvalidConfig { msg: "ambiguous X-ASR model directory: $path" } }
     if half || full {
         let model = try {
             asr.Zipformer.load(path, half)?
@@ -75,10 +75,10 @@ priv fn load_engine(path: str) -> SpeechEngine needs { std.sys.Fs, CudaFfi } fai
         }
         return SpeechEngine.Cpu { model: std.sync.Shared.new(move model) }
     }
-    if cuda {
+    if cuda || streaming {
         let model = 0u64
         check_cuda(CudaFfi.xasr_load_cuda(path, mut model))?
-        return SpeechEngine.Xasr { model }
+        return SpeechEngine.Xasr { model, streaming }
     }
     fail core.EngineError.InvalidConfig { msg: "no packed X-ASR weights in $path" }
 }
@@ -117,6 +117,7 @@ pub fn NativeAsr.load(file: str, live_model: str) -> NativeAsr needs { std.sys.F
     let (live_cpu, preview_mode) = std.sync.Shared.with_mutex(live, { speech =>
         match speech {
             .Cpu { .. } => (true, asr.zipformer_preview())
+            .Xasr { streaming: true, .. } => (false, asr.zipformer_preview())
             _ => (false, asr.PreviewMode.Snapshot)
         }
     })
@@ -143,7 +144,7 @@ priv fn destroy_engine(move engine: SpeechEngine) needs { CudaFfi } {
         .Cohere { handle, .. } => {
             if handle != 0u64 { CudaFfi.asr_destroy(handle) }
         }
-        .Xasr { model } => {
+        .Xasr { model, .. } => {
             if model != 0u64 { CudaFfi.xasr_destroy_cuda(model) }
         }
     }
@@ -230,11 +231,19 @@ priv fn transcribe_xasr(
     cancelled: () -> bool,
 ) -> str needs { CudaFfi, std.sys.Clock } fails { asr.Error } {
     validate_xasr_request(language, mode)?
-    let text: [u8; 16384] = [0u8; 16384]
-    let written = 0i32
     if CudaFfi.xasr_submit(model, pcm) != 0i32 {
         fail speech_failure(model, true, healthy, fetch_last_error())
     }
+    xasr_result(model, healthy, cancelled)?
+}
+
+priv fn xasr_result(
+    model: u64,
+    healthy: std.sync.Shared<std.sync.Atomic<bool>>,
+    cancelled: () -> bool,
+) -> str needs { CudaFfi, std.sys.Clock } fails { asr.Error } {
+    let text: [u8; 16384] = [0u8; 16384]
+    let written = 0i32
     loop {
         if cancelled() {
             fail speech_failure(model, true, healthy, "ASR request cancelled")
@@ -245,6 +254,28 @@ priv fn transcribe_xasr(
         std.sys.Clock.sleep(std.time.nanos(500000u64))
     }
     decode_xasr_text(text, written)?
+}
+
+priv fn stream_xasr(
+    model: u64,
+    healthy: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut state: asr.PreviewState,
+    pcm: [u8],
+    cancelled: () -> bool,
+) -> str needs { CudaFfi, std.sys.Clock } fails { asr.Error } {
+    state.pcm.push_bytes(pcm)
+    let text = ""
+    while state.pcm.len() >= state.window_bytes() {
+        if cancelled() { fail asr.Error.Unavailable { msg: "ASR request cancelled" } }
+        let first = if state.first() { 1u32 } else { 0u32 }
+        let block = state.pcm.view_range(0, state.window_bytes())
+        if CudaFfi.xasr_chunk(model, block, state.slot, first) != 0i32 {
+            fail speech_failure(model, true, healthy, fetch_last_error())
+        }
+        text = xasr_result(model, healthy, cancelled)?
+        state.advance()
+    }
+    text
 }
 
 // Borrow immutable weights without holding the engine lock during CPU inference.
@@ -274,7 +305,14 @@ priv fn transcribe_speech(
     match speech {
         .Cpu { .. } => fail asr.Error.Unavailable { msg: "ASR backend is unhealthy" }
         .Cohere { handle, model } => transcribe_cohere(handle, model, healthy, pcm, language, mode, cancelled)?
-        .Xasr { model } => transcribe_xasr(model, healthy, pcm, language, mode, cancelled)?
+        .Xasr { model, streaming } => {
+            if !streaming { return transcribe_xasr(model, healthy, pcm, language, mode, cancelled)? }
+            validate_xasr_request(language, mode)?
+            let state = asr.PreviewState.new()
+            let _ = stream_xasr(model, healthy, mut state, pcm, cancelled)?
+            let padding = Vec.filled<u8>(51200u64, 0u8)
+            stream_xasr(model, healthy, mut state, padding.view_of(), cancelled)?
+        }
     }
 }
 
@@ -319,7 +357,14 @@ pub layer SpeechBackend(native: SpeechState): asr.Backend needs { CudaFfi, std.s
 
     fn preview(mut state: asr.PreviewState, pcm: [u8], cancelled: () -> bool) -> str fails { asr.Error } {
         if !speech_flag(native.healthy) { fail asr.Error.Unavailable { msg: "ASR backend is unhealthy" } }
-        cpu_transcribe(native.live, mut state, pcm, cancelled, true)?
+        if native.live_cpu { return cpu_transcribe(native.live, mut state, pcm, cancelled, true)? }
+        let res: Result<str, asr.Error> = std.sync.Shared.with_mutex(native.live, { speech =>
+            match speech {
+                .Xasr { model, streaming: true } => try stream_xasr(model, native.healthy, mut state, pcm, cancelled)
+                _ => .Err(.Unavailable { msg: "streaming preview is unavailable" })
+            }
+        })
+        res?
     }
 
     fn segment_active() -> bool {

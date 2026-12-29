@@ -67,6 +67,7 @@ priv fn live_infer(jobs: std.sync.Channel<LiveJob>) needs { asr.Backend } {
 }
 
 priv linear struct LiveSession {
+    slot: u64
     replies: std.sync.Shared<std.sync.Channel<LiveResult>>
     stream: std.sync.Shared<std.sync.Mutex<asr.PreviewState>>
     current: std.sync.Shared<std.sync.Atomic<u64>>
@@ -104,7 +105,7 @@ priv fn LiveSession.item_id(s: LiveSession) -> str { "item_${s.id}_${s.item}" }
 
 priv fn LiveSession.advance_item(mut s: LiveSession) {
     if s.preview_mode is .Incremental { .. } {
-        std.sync.Shared.release_mutex(std.mem.replace(mut s.stream, std.sync.Shared.new_mutex(asr.PreviewState.new())))
+        std.sync.Shared.release_mutex(std.mem.replace(mut s.stream, std.sync.Shared.new_mutex(asr.PreviewState.new(s.slot))))
         s.last_preview = ""
     }
     s.item += 1u64

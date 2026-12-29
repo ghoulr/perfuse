@@ -19,10 +19,13 @@ constexpr Shape stages[] = {
 struct Linear {
     const float *weight, *bias;
     int in, out;
+    const float* scale = nullptr;
+    bool residual = false, activate = false;
 };
 
 struct Weights {
     const float *next, *end;
+    bool streaming;
 
     const float* take(int size) {
         int padded = (size + 15) & ~15;
@@ -33,9 +36,20 @@ struct Weights {
     }
 
     Linear linear(int in, int out) {
+        if (streaming && in * out >= 65536) {
+            auto q = take(in * out / 4);
+            auto scales = take(out);
+            return {q, take(out), in, out, scales};
+        }
         return {take(in * out), take(out), in, out};
     }
 };
+
+} // namespace xasr
+
+#include "xasr_stream.cuh"
+
+namespace xasr {
 
 struct Gemm {
     cublasLtHandle_t handle = nullptr;
@@ -47,6 +61,10 @@ struct Gemm {
     }
 
     void project(Linear w, int rows, const float* x, float* y) {
+        if (w.scale) {
+            project_fp8(stream, w, rows, x, y);
+            return;
+        }
         const float one = 1, zero = 0;
         auto key = (uint64_t(rows) << 32) | (w.in << 16) | w.out;
         auto& p = plans[key];
@@ -134,12 +152,12 @@ __global__ void patches(const float* x, float* cols, int size) {
     cols[i] = v;
 }
 
-__global__ void embed_depthwise(const float* x, float* out, const float* w, const float* b) {
+__global__ void embed_depthwise(const float* x, float* out, const float* w, const float* b, bool streaming) {
     int c = threadIdx.x, t = blockIdx.x / 19, f = blockIdx.x % 19;
     float v = b[c];
     for (int r = -3; r <= 3; ++r)
         for (int j = -3; j <= 3; ++j)
-            if (t + r >= 0 && f + j >= 0 && f + j < 19)
+            if ((streaming || t + r >= 0) && f + j >= 0 && f + j < 19)
                 v += x[((t + r) * 19 + f + j) * 128 + c] * w[c * 49 + (r + 3) * 7 + j + 3];
     out[blockIdx.x * 128 + c] = v;
 }
@@ -171,7 +189,8 @@ __global__ void upsample(float* output, const float* x, const float* scale, int 
 }
 
 __global__ void attention_weights(const float* qkp, const float* position, float* weights,
-                                  int heads, int chunk, int left) {
+                                  int heads, int chunk, int left, const int* index) {
+    int history = index ? *index * chunk : 0;
     int t = blockIdx.x / heads, head = blockIdx.x % heads;
     int start = t / chunk * chunk - left;
     int width = left + chunk;
@@ -182,7 +201,7 @@ __global__ void attention_weights(const float* qkp, const float* position, float
     for (int j = 0; j < 2; ++j) {
         int k = threadIdx.x + j * 256;
         int time = start + k;
-        if (k >= width || time < 0) continue;
+        if (k >= width || time < -history) continue;
         auto* key = qkp + time * stride + (heads + head) * 32;
         auto* pos = position + ((width - 1 + time - t) * heads + head) * 4;
         float v = 0;
@@ -208,7 +227,7 @@ __global__ void nonlinear_gate(float* x, int d) {
 
 template<bool nonlinear>
 __global__ void attend(const float* weights, const float* values, float* out,
-                       int heads, int chunk, int left, int d) {
+                       int heads, int chunk, int left, int d, bool streaming) {
     int t = blockIdx.x, c = threadIdx.x;
     if (c >= d) return;
     int start = t / chunk * chunk - left;
@@ -218,7 +237,7 @@ __global__ void attend(const float* weights, const float* values, float* out,
     const float* a = weights + (t * heads + h) * width;
     float sum = 0;
     #pragma unroll 8
-    for (int k = max(0, -start); k < width; ++k) sum += a[k] * values[(start + k) * stride + c];
+    for (int k = streaming ? 0 : max(0, -start); k < width; ++k) sum += a[k] * values[(start + k) * stride + c];
     out[t * d + c] = nonlinear ? sum * values[t * stride + 2 * d + c] : sum;
 }
 
@@ -231,12 +250,12 @@ struct Depthwise {
     const float *causal, *causal_bias, *local, *local_bias, *scale;
 };
 
-__global__ void convolve(const float* x, float* y, Depthwise w, int chunk, int d, int radius) {
+__global__ void convolve(const float* x, float* y, Depthwise w, int chunk, int d, int radius, bool streaming) {
     int t = blockIdx.x, c = threadIdx.x;
     int offset = t % chunk;
     float past = w.causal_bias[c], local = w.local_bias[c];
     for (int j = -radius; j <= radius; ++j) {
-        if (j + t < 0 || j + offset >= chunk) continue;
+        if ((!streaming && j + t < 0) || j + offset >= chunk) continue;
         float v = x[(t + j) * 2 * d + c];
         if (j <= 0) past += v * w.causal[c * (radius + 1) + radius + j];
         if (j + offset >= 0) local += v * w.local[c * (2 * radius + 1) + radius + j];
@@ -255,7 +274,7 @@ struct Layer {
     const float *bypass, *mid, *bias, *scale;
 
     Layer(Weights& w, Shape s) {
-        int d = s.dim, chunk = 96 / s.stride;
+        int d = s.dim, chunk = (w.streaming ? 8 : 96) / s.stride;
         auto pair = [&](int inner, int reduce = 1) {
             return Pair{w.linear(d, inner), w.linear(inner / reduce, d)};
         };
@@ -265,7 +284,7 @@ struct Layer {
                          w.take(d), w.take(chunk * d)}, w.linear(d, d)};
         };
         qkp = w.linear(d, s.heads * 68);
-        position = w.take((448 / s.stride - 1) * s.heads * 4);
+        position = w.take(((w.streaming ? 112 : 448) / s.stride - 1) * s.heads * 4);
         ff1 = pair(3 * s.ff);
         nonlinear = pair(d * 9 / 4, 3);
         attn1 = pair(s.heads * 12);
@@ -293,7 +312,10 @@ struct Encoder : Gemm {
     DeviceBuf work;
     float *a, *b, *residual, *sequence, *x, *skip, *attn;
 
+    StreamCache history;
+
     void init(Weights& w) {
+        if (w.streaming) history.allocate();
         check_cublas(cublasLtCreate(&handle), "X-ASR cuBLASLt");
         conv0 = w.linear(9, 8);
         conv1 = w.linear(72, 32);
@@ -315,16 +337,17 @@ struct Encoder : Gemm {
         down = w.take(2);
         output = w.linear(768, 512);
         // The large front-end buffers are reused for all 19 encoder layers.
-        constexpr int tiles = (max_steps + 3) * 19;
-        static_assert(max_steps * (192 * 2 + 352 * 4) <= tiles * 128);
-        work.ensure((tiles * (384 + 288 + 128) + max_steps * 768) * sizeof(float));
+        int limit = w.streaming ? 8 : max_steps;
+        int tiles = (limit + 3) * 19;
+        static_assert(max_steps * (192 * 2 + 352 * 4) <= (max_steps + 3) * 19 * 128);
+        work.ensure((tiles * (384 + 288 + 128) + limit * 768) * sizeof(float));
         a = work.as<float>();
         b = a + tiles * 384;
         residual = b + tiles * 288;
         sequence = residual + tiles * 128;
         x = residual;
-        skip = x + max_steps * 192;
-        attn = skip + max_steps * 192;
+        skip = x + limit * 192;
+        attn = skip + limit * 192;
     }
 
     void subsample(const float* features, int steps) {
@@ -341,7 +364,7 @@ struct Encoder : Gemm {
         // SwooshR before the residual and ConvNeXt branches split.
         activate<<<blocks(n), 256, 0, stream>>>(residual, n, false);
         n = steps * 19;
-        embed_depthwise<<<n, 128, 0, stream>>>(residual, b, depth, depth_bias);
+        embed_depthwise<<<n, 128, 0, stream>>>(history.slide(residual, 3, steps + 3, 2432, 8, stream), b, depth, depth_bias, history.enabled());
         project(expand, n, b, a);
         activate<<<blocks(n * 384), 256, 0, stream>>>(a, n * 384);
         project(shrink, n, a, b);
@@ -351,38 +374,48 @@ struct Encoder : Gemm {
     }
 
     void layer(const Layer& l, Shape s, int rows) {
-        int d = s.dim, chunk = 96 / s.stride, left = 256 / s.stride;
+        bool live = history.enabled();
+        int d = s.dim, chunk = (live ? 8 : 96) / s.stride, left = (live ? 96 : 256) / s.stride;
+        auto cached = [&](float* v, int width, int past) {
+            return history.slide(v, past, rows, width, rows, stream);
+        };
         int size = rows * d;
         check_cuda(cudaMemcpyAsync(skip, x, size * sizeof(float), cudaMemcpyDeviceToDevice, stream), "X-ASR bypass");
         project(l.qkp, rows, x, a);
-        attention_weights<<<rows * s.heads, 256, 0, stream>>>(a, l.position, attn, s.heads, chunk, left);
+        attention_weights<<<rows * s.heads, 256, 0, stream>>>(cached(a, s.heads * 68, left), l.position, attn, s.heads, chunk, left, history.index());
         auto apply = [&](Linear out, float* y) {
+            if (out.scale) {
+                out.residual = true;
+                project(out, rows, y, x);
+                return;
+            }
             project(out, rows, y, y == a ? b : a);
             add<<<blocks(size), 256, 0, stream>>>(x, y == a ? b : a, size);
         };
         auto ff = [&](Pair p) {
+            p.in.activate = true;
             project(p.in, rows, x, a);
             int n = rows * p.in.out;
-            activate<<<blocks(n), 256, 0, stream>>>(a, n);
+            if (!p.in.scale) activate<<<blocks(n), 256, 0, stream>>>(a, n);
             apply(p.out, a);
         };
         auto attention = [&](Pair p) {
             project(p.in, rows, x, a);
             int width = p.out.in;
-            attend<false><<<rows, width, 0, stream>>>(attn, a, b, s.heads, chunk, left, width);
+            attend<false><<<rows, width, 0, stream>>>(attn, cached(a, width, left), b, s.heads, chunk, left, width, live);
             apply(p.out, b);
         };
         auto convolution = [&](Conv c) {
             project(c.in, rows, x, a);
             glu<<<rows, d, 0, stream>>>(a, d);
-            convolve<<<rows, d, 0, stream>>>(a, b, c.dw, chunk, d, s.kernel / 2);
+            convolve<<<rows, d, 0, stream>>>(cached(a, 2 * d, s.kernel / 2), b, c.dw, chunk, d, s.kernel / 2, live);
             apply(c.out, b);
         };
         ff(l.ff1);
         project(l.nonlinear.in, rows, x, a);
         int width = l.nonlinear.out.in;
         nonlinear_gate<<<rows, width, 0, stream>>>(a, width);
-        attend<true><<<rows, width, 0, stream>>>(attn, a, b, s.heads, chunk, left, width);
+        attend<true><<<rows, width, 0, stream>>>(attn, cached(a, 3 * width, left), b, s.heads, chunk, left, width, live);
         apply(l.nonlinear.out, b);
         attention(l.attn1);
         convolution(l.conv1);
@@ -396,6 +429,7 @@ struct Encoder : Gemm {
     }
 
     void encode(const float* features, int steps, float* out) {
+        history.used = 0;
         subsample(features, steps);
         check_cuda(cudaMemsetAsync(sequence, 0, steps * 768 * sizeof(float), stream), "X-ASR channels");
         for (int i = 0; i < 6; ++i) {

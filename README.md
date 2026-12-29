@@ -214,8 +214,8 @@ curl -fsS http://127.0.0.1:8000/v1/audio/transcriptions \
 
 **边说边预览，松手后定稿**。在 `session` 顶层设置 Perfuse 扩展 `"live_preview": true`，并将 `audio.input.turn_detection`（旧版为 `session.turn_detection`）设为 `null`。每次提交最多 120 秒。适用于支持用终稿替换临时文本的客户端。
 
-- 推荐用 CPU 上的 X-ASR 160 ms 做增量预览，首轮需要约 300 ms 音频，随后按 160 ms 分块解码。首字还需要等待语音和模型上下文。若连续两帧的首词候选一致且分数足够高，服务会先显示候选，后续预览可能修正它。候选不参与解码历史和定稿。每条录音都有独立缓存，清空或提交后重置。
-- 如果实时模型是 Cohere 或 CUDA X-ASR，首次积累 3 秒音频后生成全文预览，之后根据录音长度每 0.5 至 3 秒刷新。
+- X-ASR 160 ms 在 CPU 和 CUDA 上都支持增量预览，首轮需要约 300 ms 音频，随后按 160 ms 分块解码。首字还需要等待语音和模型上下文。若连续两帧的首词候选一致且分数足够高，服务会先显示候选，后续预览可能修正它。候选不参与解码历史和定稿。每条录音都有独立缓存，清空或提交后重置。
+- 如果实时模型是 Cohere 或 X-ASR 1920 ms，首次积累 3 秒音频后生成全文预览，之后根据录音长度每 0.5 至 3 秒刷新。
 - `conversation.item.input_audio_transcription.preview` 的 `transcript` 是当前完整草稿，请按 `item_id` 替换显示。短录音可能直接定稿。每个连接最多有一次预览在排队或执行。
 - 停止录音时发送 `input_audio_buffer.commit`。服务端保留全部音频，提交后按文件转写流程重新识别，超过 35 秒时在低能量位置分段。收到 `.completed` 后，用 `transcript` **替换**该条目的全部预览，再送去润色。若发送 `input_audio_buffer.clear`，客户端也应清除对应预览。
 
@@ -223,7 +223,11 @@ curl -fsS http://127.0.0.1:8000/v1/audio/transcriptions \
 
 [官方 X-ASR-zh-en](https://huggingface.co/GilgameshWind/X-ASR-zh-en/tree/main/deployment/models) 的 160 ms 和 1920 ms 导出使用相同的 FP32 权重，区别在于编码器分块和上下文。1920 ms 是这里使用的最长分块，仍按流式模型解码。
 
-X-ASR 支持 `auto`、`zh`、`en` 和 `clean` 模式，模型 ID 为 `x-asr-zh-en`。CPU 版用纯 Blood 执行 Fbank、Zipformer 编码和 RNN-T 贪心解码。较大的矩阵按输出通道分为四份，在现有任务池内并行计算。权重支持 FP16 和 FP32 两种存储格式，累加均使用 FP32。CUDA 版在 GPU 上并行处理 1920 ms 分块并解码。两者都只在首次准备模型时使用 Python，从指定版本的官方 ONNX 文件离线提取和重排权重。推理无需 Python、ONNX Runtime 或 sherpa-onnx。
+X-ASR 支持 `auto`、`zh`、`en` 和 `clean` 模式，模型 ID 为 `x-asr-zh-en`。首次准备模型时使用 Python 从官方 ONNX 文件离线提取和重排权重。推理无需 Python、ONNX Runtime 或 sherpa-onnx。服务根据目录中的权重格式选择后端。
+
+- CPU 160 ms 用纯 Blood 执行 Fbank、Zipformer 编码和 RNN-T 贪心解码。较大的矩阵按输出通道分为四份，在现有任务池内并行计算。权重支持 FP16 和 FP32 两种存储格式，累加均使用 FP32。
+- CUDA 160 ms 用 FP8 存储编码器的大矩阵权重，按矩阵形状选择 Tensor Core（FP16 乘法、FP32 累加）或 warp 点积。各连接共享权重，分别保存解码历史。
+- CUDA 1920 ms 使用 FP32 权重，在 GPU 上并行处理长分块并解码。
 
 **推荐组合**。将 `ASR_MODEL` 设为 Cohere GGUF 文件路径，准备 160 ms 权重并启动服务。
 
@@ -246,6 +250,15 @@ build/perfuse --model "$MODEL" --asr-model "$ASR_MODEL" \
 
 `--fp16` 只用于离线打包。需要保留原始 FP32 精度时，去掉该选项并将输出写入另一个目录，例如 `$cache/xasr-160-blood`，再把相应路径传给 `--asr-live-model`。每个目录只存放一种权重。
 
+**可选的 CUDA 增量预览**。复用上面下载的 160 ms 文件，定稿继续使用 Cohere。这里只给打包脚本传入 `--fp8`，服务端的同名选项控制大语言模型。
+
+```sh
+uv run --no-project --python 3.13 --with onnx --with numpy python pkg/backend_cuda/csrc/pack_xasr.py \
+  --chunk-ms 160 --fp8 "$cache/xasr-160" "$cache/xasr-160-fp8"
+build/perfuse --model "$MODEL" --asr-model "$ASR_MODEL" \
+  --asr-live-model "$cache/xasr-160-fp8"
+```
+
 **可选的原生 CUDA 定稿**。使用同一构建和上面的下载函数。请将两个版本存入不同目录。
 
 ```sh
@@ -261,6 +274,7 @@ build/perfuse --model "$MODEL" --asr-model "$cache/xasr-1920-native" \
 ```sh
 cmake --build pkg/backend_cuda/csrc/build --target check_xasr
 pkg/backend_cuda/csrc/build/test_cuda_xasr "$cache/xasr-1920-native" "$PCM_FILE" "$EXPECTED_TEXT"
+pkg/backend_cuda/csrc/build/test_cuda_xasr "$cache/xasr-160-fp8" "$PCM_FILE" "$EXPECTED_STREAM_TEXT" --stream
 ```
 
 #### 实时转写示例

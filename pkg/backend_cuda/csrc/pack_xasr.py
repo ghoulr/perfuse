@@ -47,7 +47,7 @@ def pack_layer(bias, matrices, position, chunk, left):
     yield from (bias[0], bias[1], bias[28], np.exp(bias[27]))
 
 
-def weights(src, ms):
+def encoder_weights(src, ms):
     graph = onnx.load(src / f"encoder-{ms}ms.onnx").graph
     w = [to_array(v) for v in graph.initializer]
     position = to_array(graph.node[178].attribute[0].t)
@@ -70,12 +70,43 @@ def weights(src, ms):
             yield w[b]
             b += 1
     yield from (w[996], w[997].T, w[571])
+
+
+def decoder_weights(src, ms):
     for name in ("decoder", "joiner"):
         for tensor in onnx.load(src / f"{name}-{ms}ms.onnx").graph.initializer:
             yield to_array(tensor)
 
 
-def main(src, dest, ms, fp16):
+def fp8_projection(weight):
+    # Nearest-even E4M3FN with one scale per output channel.
+    m, k = weight.shape
+    peak = np.max(np.abs(weight), axis=1)
+    scales = np.where(peak > 0, peak / 448, np.float32(1))
+    v = weight / scales[:, None]
+    mag = np.abs(v)
+    exponent = np.where(mag == 0, -6, np.maximum(np.frexp(mag)[1] - 1, -6))
+    code = ((exponent + 6) * 8 + np.rint(np.ldexp(mag, 3 - exponent))).astype("u1")
+    code |= np.signbit(v).astype("u1") << 7
+    if k <= 256 and k % 32 == 0 and m % 16 == 0:
+        # Two m16n8k16 Tensor Core tiles per uint4. Each lane receives eight packed pairs.
+        code = code.reshape(m // 16, 2, 8, k // 32, 2, 2, 4, 2).transpose(0, 3, 2, 6, 4, 5, 1, 7)
+    return code, scales
+
+
+def packed_tensors(src, ms, fp16, fp8):
+    dtype = "<f2" if fp16 else "<f4"
+    for tensor in encoder_weights(src, ms):
+        if fp8 and tensor.ndim == 2 and tensor.size >= 65536:
+            yield from fp8_projection(tensor)
+        else:
+            yield tensor.astype(dtype, copy=False)
+    for tensor in decoder_weights(src, ms):
+        half = fp16 or (fp8 and tensor.ndim == 2)
+        yield tensor.astype("<f2" if half else "<f4", copy=False)
+
+
+def main(src, dest, ms, fp16, fp8):
     files = {"encoder-{ms}ms.onnx": ENCODERS[ms], **SHARED}
     for pattern, digest in files.items():
         name = pattern.format(ms=ms)
@@ -83,18 +114,20 @@ def main(src, dest, ms, fp16):
             if hashlib.file_digest(f, "sha256").hexdigest() != digest:
                 raise ValueError(f"Unsupported X-ASR checkpoint: {name}")
     dest.mkdir(exist_ok=True, parents=True)
-    dtype = np.dtype("<f2" if fp16 else "<f4")
     if ms == 1920:
         filename, magic = "zipformer.fp32", b"XASR1921"
+    elif fp8:
+        filename, magic = "zipformer-160.fp8", b"XASR160Q"
     elif fp16:
         filename, magic = "zipformer-160.fp16", b"XASR160H"
     else:
         filename, magic = "zipformer-160.fp32", b"XASR1601"
     with (dest / filename).open("wb") as out:
         out.write(magic)
-        for tensor in weights(src, ms):
-            np.ascontiguousarray(tensor, dtype=dtype).tofile(out)
-            out.write(bytes((-tensor.size % 16) * dtype.itemsize))
+        for tensor in packed_tensors(src, ms, fp16, fp8):
+            np.ascontiguousarray(tensor).tofile(out)
+            align = 64 if fp8 else 16 * tensor.itemsize
+            out.write(bytes(-tensor.nbytes % align))
     (dest / "tokens.txt").write_bytes((src / "tokens.txt").read_bytes())
 
 
@@ -103,8 +136,10 @@ if __name__ == "__main__":
     parser.add_argument("src", type=Path)
     parser.add_argument("dest", type=Path)
     parser.add_argument("--chunk-ms", choices=(160, 1920), type=int, default=1920)
-    parser.add_argument("--fp16", action="store_true", help="Store CPU weights in FP16 with FP32 accumulation")
+    precision = parser.add_mutually_exclusive_group()
+    precision.add_argument("--fp8", action="store_true", help="Store mixed FP8 weights for CUDA streaming")
+    precision.add_argument("--fp16", action="store_true", help="Store CPU weights in FP16 with FP32 accumulation")
     args = parser.parse_args()
-    if args.fp16 and args.chunk_ms != 160:
-        parser.error("--fp16 is only supported for 160 ms CPU models")
-    main(args.src, args.dest, args.chunk_ms, args.fp16)
+    if (args.fp16 or args.fp8) and args.chunk_ms != 160:
+        parser.error("--fp16 and --fp8 require --chunk-ms 160")
+    main(args.src, args.dest, args.chunk_ms, args.fp16, args.fp8)

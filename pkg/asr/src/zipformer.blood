@@ -187,7 +187,10 @@ priv fn bias_norm(w: Weights, bias: u64, scale: u64, mut x: Vec<f32>, dim: u64) 
     }
 }
 
+pub const MAX_PREVIEW_STREAMS: u64 = 8
+
 pub struct PreviewState {
+    pub slot: u64
     pub pcm: std.bytes.Bytes
     embed: Vec<f32> = []
     layers: Vec<LayerHistory> = []
@@ -198,7 +201,17 @@ pub struct PreviewState {
     tentative: str = ""
 }
 
-pub fn PreviewState.new() -> PreviewState { PreviewState { pcm: std.bytes.Bytes.new() } }
+pub fn PreviewState.new(slot: u64 = MAX_PREVIEW_STREAMS) -> PreviewState {
+    PreviewState { slot, pcm: std.bytes.Bytes.new() }
+}
+
+pub fn PreviewState.first(s: PreviewState) -> bool { s.chunks == 0 }
+pub fn PreviewState.window_bytes(s: PreviewState) -> u64 { if s.first() { 9520 } else { 9760 } }
+
+pub fn PreviewState.advance(mut s: PreviewState) {
+    s.pcm.consume(if s.first() { 4880u64 } else { 5120u64 })
+    s.chunks += 1
+}
 
 @overflow(wrap)
 priv fn predict(w: Weights, embedding: u64, conv: u64, p: Projection, previous: u64, token: u64) -> Vec<f32> needs { std.tasks.Tasks } {
@@ -289,14 +302,13 @@ pub fn Zipformer.transcribe(model: Zipformer, pcm: [u8], cancelled: () -> bool) 
 pub fn Zipformer.feed(model: Zipformer, mut state: PreviewState, pcm: [u8], cancelled: () -> bool, preview: bool = false) -> str needs { std.tasks.Tasks } fails { Error } {
     state.pcm.push_bytes(pcm)
     let w = model.weights
-    while state.pcm.len() >= (if state.chunks == 0 { 9520u64 } else { 9760u64 }) {
+    while state.pcm.len() >= state.window_bytes() {
         if cancelled() { fail Error.Unavailable { msg: "ASR request cancelled" } }
         let frames = log_mel_frames(model.bank, state.pcm.view_of(), state.chunks == 0)
-        state.pcm.consume(if state.chunks == 0 { 4880u64 } else { 5120u64 })
         let cursor = 0u64
         let encoded = encode_chunk(w, mut cursor, frames.view_of(), mut state)
         decode_chunk(w, mut cursor, encoded.view_of(), model.tokens.view_of(), mut state, preview)
-        state.chunks += 1
+        state.advance()
     }
     if preview && state.text.is_empty() { return state.tentative.clone() }
     xasr_text(state.text)

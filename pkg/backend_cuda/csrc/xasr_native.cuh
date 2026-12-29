@@ -9,28 +9,44 @@ namespace xasr {
 
 struct Engine {
     static constexpr int max_samples = 35 * 16000;
-    static constexpr int token_bytes = (max_steps / 2 + 1) * sizeof(int);
+    static constexpr int max_live_chunks = 120 * 1000 / 160;
+    static constexpr int token_bytes = (max_live_chunks * 4 + 1) * sizeof(int);
+    static constexpr unsigned final_slot = 8;
+    // CUDA Graph uses stable pointers. Park history on-device only when a peer
+    // is interleaved with another stream. Weights and scratch are shared.
+    struct History {
+        DeviceBuf saved;
+        int chunks = 0;
+    } sessions[final_slot + 1];
+    unsigned current = final_slot;
+    DeviceBuf scratch, candidates, lexical;
+    cudaGraphExec_t graph = nullptr;
+    bool preview = false;
     DeviceBuf weights, pcm, features, encoded, tokens;
     PinnedBuf audio, result;
     Encoder encoder;
-    Decoder decoder;
+    Decoder<float> decoder;
+    Decoder<half> live_decoder;
     std::vector<std::string> vocabulary;
     bool active = false;
 
     ~Engine() {
         if (encoder.stream) {
             cudaStreamSynchronize(encoder.stream);
+            if (graph) cudaGraphExecDestroy(graph);
             cudaStreamDestroy(encoder.stream);
         }
     }
 
     void load(const std::string& dir) {
-        std::ifstream file(dir + "/zipformer.fp32", std::ios::binary | std::ios::ate);
-        constexpr size_t bytes = 612347200;
+        std::ifstream file(dir + "/zipformer-160.fp8", std::ios::binary | std::ios::ate);
+        const bool live = file.is_open();
+        if (!live) file.open(dir + "/zipformer.fp32", std::ios::binary | std::ios::ate);
+        size_t bytes = live ? 166499904 : 612347200;
         char magic[8];
         if (file.tellg() != bytes + sizeof(magic) || !file.seekg(0).read(magic, sizeof(magic)) ||
-            std::memcmp(magic, "XASR1921", 8))
-            throw std::runtime_error("expected packed X-ASR 1920 ms weights in " + dir);
+            std::memcmp(magic, live ? "XASR160Q" : "XASR1921", 8))
+            throw std::runtime_error("invalid packed CUDA X-ASR weights in " + dir);
         std::ifstream vocab(dir + "/tokens.txt");
         std::string token;
         int id;
@@ -48,21 +64,109 @@ struct Engine {
             if (!file.read(buf.data(), len)) throw std::runtime_error("failed to read X-ASR weights");
             check_cuda(cudaMemcpy(weights.as<char>() + off, buf.data(), len, cudaMemcpyHostToDevice), "X-ASR weights");
         }
-        Weights w{weights.as<float>(), weights.as<float>() + bytes / sizeof(float)};
+        Weights w{weights.as<float>(), weights.as<float>() + bytes / sizeof(float), live};
         encoder.init(w);
-        decoder = {w.take(5000 * 512), w.take(512 * 8), w.take(512 * 512), w.take(512),
+        if (live) {
+            auto matrix = [&](int n) { return reinterpret_cast<const half*>(w.take(n / 2)); };
+            live_decoder = {matrix(5000 * 512), w.take(512 * 8), matrix(512 * 512), w.take(512),
+                            matrix(5000 * 512), w.take(5000)};
+        } else decoder = {w.take(5000 * 512), w.take(512 * 8), w.take(512 * 512), w.take(512),
                    w.take(5000 * 512), w.take(5000)};
         if (w.next != w.end) throw std::runtime_error("unexpected Zipformer weight layout");
-        pcm.ensure(max_samples * 2);
-        audio.ensure(max_samples * 2);
-        features.ensure((max_steps * 2 + 13) * 80 * sizeof(float));
-        encoded.ensure(max_steps / 2 * 512 * sizeof(float));
+        int samples = live ? 4880 : max_samples;
+        int limit = live ? 8 : max_steps;
+        pcm.ensure(samples * 2);
+        audio.ensure(samples * 2 + sizeof(int));
+        features.ensure((limit * 2 + 13) * 80 * sizeof(float));
+        encoded.ensure(limit / 2 * 512 * sizeof(float));
         tokens.ensure(token_bytes);
         result.ensure(token_bytes);
+        if (live) prepare_stream();
+    }
+
+    void prepare_stream() {
+        std::vector<uint8_t> mask;
+        for (const auto& token : vocabulary) {
+            size_t i = token.find_first_not_of(' ');
+            mask.push_back(i != std::string::npos && ((token[i] > 0 && std::isalnum(static_cast<unsigned char>(token[i]))) ||
+                (token.compare(i, 3, u8"\u3400") >= 0 && token.compare(i, 3, u8"\u9fff") <= 0)));
+        }
+        lexical.ensure(mask.size());
+        check_cuda(cudaMemcpy(lexical.ptr, mask.data(), mask.size(), cudaMemcpyHostToDevice), "X-ASR lexical mask");
+        scratch.ensure(8192);
+        candidates.ensure(2 * decoder_detail::kVocab * sizeof(float));
+        // Initialize the library plans before capture. Warm the decoder as well.
+        uint8_t silence[9520] = {};
+        chunk(silence, sizeof(silence), final_slot, true);
+        auto stream = encoder.stream;
+        check_cuda(cudaStreamSynchronize(stream), "X-ASR warmup");
+        cudaGraph_t captured = nullptr;
+        check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "X-ASR capture");
+        try {
+            encoder.encode(features.as<float>(), 8, encoded.as<float>());
+        } catch (...) {
+            cudaStreamEndCapture(stream, &captured);
+            if (captured) cudaGraphDestroy(captured);
+            throw;
+        }
+        check_cuda(cudaStreamEndCapture(stream, &captured), "X-ASR capture");
+        auto rc = cudaGraphInstantiate(&graph, captured, 0);
+        cudaGraphDestroy(captured);
+        check_cuda(rc, "X-ASR instantiate");
+        active = false;
+        chunk(silence, sizeof(silence), final_slot, true);
+        check_cuda(cudaStreamSynchronize(stream), "X-ASR graph warmup");
+        sessions[final_slot].chunks = 0;
+        active = false;
+    }
+
+    void transfer(History& session, bool save) {
+        auto& cache = encoder.history.data;
+        session.saved.ensure(cache.bytes + scratch.bytes + tokens.bytes);
+        auto* p = session.saved.as<char>();
+        for (auto* part : {&cache, &scratch, &tokens}) {
+            check_cuda(cudaMemcpyAsync(save ? p : part->ptr, save ? part->ptr : p,
+                part->bytes, cudaMemcpyDeviceToDevice, encoder.stream), "X-ASR switch session");
+            p += part->bytes;
+        }
+    }
+
+    void chunk(const uint8_t* src, size_t bytes, uint64_t slot, bool first) {
+        if (active || !encoder.history.enabled() || !src || slot > final_slot ||
+            bytes != (first ? 9520u : 9760u))
+            throw std::invalid_argument("invalid streaming X-ASR chunk");
+        auto& state = sessions[slot];
+        if (!first && (!state.chunks || state.chunks >= max_live_chunks))
+            throw std::invalid_argument("invalid X-ASR history");
+        active = true;
+        auto stream = encoder.stream;
+        if (slot != current) {
+            if (current != final_slot && sessions[current].chunks) transfer(sessions[current], true);
+            if (!first) transfer(state, false);
+            current = slot;
+        }
+        if (first) {
+            state.chunks = 0;
+            auto& cache = encoder.history.data;
+            check_cuda(cudaMemsetAsync(cache.ptr, 0, cache.bytes, stream), "X-ASR reset");
+        }
+        preview = slot != final_slot;
+        std::memcpy(audio.ptr, src, bytes);
+        auto* index = audio.as<int>() + 2440;
+        *index = state.chunks++;
+        check_cuda(cudaMemcpyAsync(pcm.ptr, audio.ptr, bytes, cudaMemcpyHostToDevice, stream), "X-ASR PCM");
+        check_cuda(cudaMemcpyAsync(encoder.history.index(), index, sizeof(int), cudaMemcpyHostToDevice, stream), "X-ASR step");
+        fbank(stream, pcm.as<int16_t>(), bytes / 2, features.as<float>(), 29, first ? 0 : 120);
+        if (graph) check_cuda(cudaGraphLaunch(graph, stream), "X-ASR replay");
+        else encoder.encode(features.as<float>(), 8, encoded.as<float>());
+        decode(stream, live_decoder, encoded.as<float>(), 4, tokens.as<int>(), scratch.as<float>(), first,
+               preview ? candidates.as<float>() : nullptr, lexical.as<uint8_t>());
+        check_cuda(cudaGetLastError(), "X-ASR streaming decode");
+        check_cuda(cudaMemcpyAsync(result.ptr, tokens.ptr, token_bytes, cudaMemcpyDeviceToHost, stream), "X-ASR tokens");
     }
 
     void submit(const uint8_t* src, size_t bytes) {
-        if (active || !src || bytes < 320 || bytes > max_samples * 2 || bytes % 2)
+        if (active || encoder.history.enabled() || !src || bytes < 320 || bytes > max_samples * 2 || bytes % 2)
             throw std::invalid_argument("invalid X-ASR submission");
         active = true;
         auto stream = encoder.stream;
@@ -85,9 +189,11 @@ struct Engine {
         if (status == cudaErrorNotReady) return 1;
         check_cuda(status, "X-ASR completion");
         auto* ids = result.as<int>();
-        if (ids[0] < 0 || ids[0] > max_steps / 2) throw std::runtime_error("invalid X-ASR token count");
+        if (ids[0] < 0 || ids[0] > (encoder.history.enabled() ? max_live_chunks * 4 : max_steps / 2)) throw std::runtime_error("invalid X-ASR token count");
         size_t n = 0;
-        for (int i = 1; i <= ids[0]; ++i) {
+        int count = ids[0];
+        if (preview && !count && ids[1]) count = 1;
+        for (int i = 1; i <= count; ++i) {
             const auto& token = vocabulary.at(ids[i]);
             if (token.size() > capacity - n) throw std::runtime_error("X-ASR transcript too long");
             std::memcpy(out + n, token.data(), token.size());
@@ -123,6 +229,13 @@ extern "C" void perfuse_cuda_xasr_destroy_cuda(uint64_t handle) {
 extern "C" int32_t perfuse_cuda_xasr_submit(uint64_t handle, const uint8_t* pcm, size_t bytes) {
     return cohere::call([&] {
         xasr::engine(handle).submit(pcm, bytes);
+        return 0;
+    });
+}
+
+extern "C" int32_t perfuse_cuda_xasr_chunk(uint64_t handle, const uint8_t* pcm, size_t bytes, uint64_t slot, uint32_t first) {
+    return cohere::call([&] {
+        xasr::engine(handle).chunk(pcm, bytes, slot, first != 0);
         return 0;
     });
 }
