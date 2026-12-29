@@ -1,0 +1,270 @@
+namespace asr
+
+priv struct LayerHistory {
+    keys: Vec<f32> = []
+    nonlinear: Vec<f32> = []
+    values1: Vec<f32> = []
+    values2: Vec<f32> = []
+    conv1: Vec<f32> = []
+    conv2: Vec<f32> = []
+}
+
+@overflow(wrap)
+priv fn with_history(mut history: Vec<f32>, chunk: [f32], keep: u64, advance: u64) -> Vec<f32> {
+    if history.is_empty() { history = zeros(keep) }
+    let joined = std.mem.replace(mut history, Vec.new<f32>())
+    joined.reserve(chunk.len())
+    for v in chunk { joined.push(v) }
+    history = joined.slice(advance, advance + keep)
+    joined
+}
+
+@derive(Copy)
+priv struct Stage {
+    layers: u64
+    stride: u64
+    dim: u64
+    heads: u64
+    ff: u64
+    kernel: u64
+}
+
+priv fn softmax(mut scores: Vec<f32>, start: u64, end: u64) {
+    let peak = scores[start]
+    for k in start..end { peak = std.f32.max(peak, scores[k]) }
+    let sum = 0.0f32
+    for k in start..end {
+        scores[k] = (scores[k] - peak).exp()
+        sum += scores[k]
+    }
+    for k in start..end { scores[k] /= sum }
+}
+
+// The attention matrix is shared by the nonlinear branch and both value projections.
+@overflow(wrap)
+priv fn attention_weights(
+    w: Weights, mut cursor: u64, s: Stage, x: [f32], mut history: Vec<f32>, chunks: u64,
+) -> Vec<f32> needs { std.tasks.Tasks } {
+    let rows = 8u64 / s.stride
+    let left = rows * 12
+    let width = rows + left
+    let stride = s.heads * 68
+    let qkp = project(w, projection(mut cursor, s.dim, stride), x)
+    let pos = tensor(mut cursor, (width + rows - 1) * s.heads * 4)
+    let all = with_history(mut history, qkp.view_of(), left * stride, qkp.len())
+    let scores = zeros(rows * s.heads * width)
+    let first = left - std.num.min(chunks, 12u64) * rows
+    for t in 0u64..rows {
+        for h in 0u64..s.heads {
+            let base = (t * s.heads + h) * width
+            let q = t * stride + h * 32
+            let qp = t * stride + s.heads * 64 + h * 4
+            for k in first..width {
+                let key = k * stride + (s.heads + h) * 32
+                let rel = pos + ((rows - 1 + k - t) * s.heads + h) * 4
+                let sum = 0.0f32
+                for c in 0u64..32u64 { sum += qkp[q + c] * all[key + c] }
+                for c in 0u64..4u64 { sum += qkp[qp + c] * weight_at(w, rel + c) }
+                scores[base + k] = sum
+            }
+            softmax(mut scores, base + first, base + width)
+        }
+    }
+    scores
+}
+
+@derive(Copy)
+priv struct Branch { input: Projection, output: Projection }
+
+priv fn branch(mut cursor: u64, dim: u64, hidden: u64, groups: u64 = 1) -> Branch {
+    let input = projection(mut cursor, dim, hidden * groups)
+    let output = projection(mut cursor, hidden, dim)
+    Branch { input, output }
+}
+
+@overflow(wrap)
+priv fn residual(w: Weights, p: Projection, y: [f32], mut x: Vec<f32>) needs { std.tasks.Tasks } {
+    let delta = project(w, p, y)
+    for i in 0u64..x.len() { x[i] += delta[i] }
+}
+
+priv fn feed_forward(w: Weights, p: Branch, mut x: Vec<f32>) needs { std.tasks.Tasks } {
+    let y = project(w, p.input, x.view_of())
+    activate(mut y, true)
+    residual(w, p.output, y.view_of(), mut x)
+}
+
+@overflow(wrap)
+priv fn attend(w: Weights, p: Branch, s: Stage, mut x: Vec<f32>, scores: [f32], mut history: Vec<f32>) needs { std.tasks.Tasks } {
+    let rows = 8u64 / s.stride
+    let d = p.output.inputs
+    let width = rows * 13
+    let nonlinear = p.input.outputs != d
+    let v = project(w, p.input, x.view_of())
+    if nonlinear {
+        for t in 0u64..rows {
+            for i in 0u64..d {
+                let j = t * d * 3 + i
+                v[j] = v[j].tanh() * v[j + d]
+            }
+        }
+    }
+    let values = with_history(mut history, v.view_of(), v.len() * 12, v.len())
+    let out = zeros(rows * d)
+    for t in 0u64..rows {
+        let span = if nonlinear { d } else { 12u64 }
+        for h in 0u64..(d / span) {
+            let base = (t * s.heads + h) * width
+            for k in 0u64..width {
+                let score = scores[base + k]
+                if score == 0.0f32 { continue }
+                for c in (h * span)..((h + 1) * span) {
+                    out[t * d + c] += score * values[k * p.input.outputs + c]
+                }
+            }
+        }
+        if nonlinear {
+            for c in 0u64..d { out[t * d + c] *= v[(t * 3 + 2) * d + c] }
+        }
+    }
+    residual(w, p.output, out.view_of(), mut x)
+}
+
+priv struct Convolution {
+    input: Projection
+    causal: u64
+    causal_bias: u64
+    local: u64
+    local_bias: u64
+    scale: u64
+    output: Projection
+}
+
+priv fn convolution(mut cursor: u64, s: Stage) -> Convolution {
+    let d = s.dim
+    Convolution {
+        input: projection(mut cursor, d, 2 * d),
+        causal: tensor(mut cursor, d * (s.kernel / 2 + 1)),
+        causal_bias: tensor(mut cursor, d),
+        local: tensor(mut cursor, d * s.kernel),
+        local_bias: tensor(mut cursor, d),
+        scale: tensor(mut cursor, 8 / s.stride * d),
+        output: projection(mut cursor, d, d),
+    }
+}
+
+@overflow(wrap)
+priv fn convolve(w: Weights, p: Convolution, s: Stage, mut x: Vec<f32>, mut history: Vec<f32>) needs { std.tasks.Tasks } {
+    let d = s.dim
+    let rows = 8u64 / s.stride
+    let radius = s.kernel / 2
+    let v = project(w, p.input, x.view_of())
+    for t in 0u64..rows {
+        for c in 0u64..d {
+            let i = t * 2 * d + c
+            v[i] /= 1.0f32 + (-v[i + d]).exp()
+        }
+    }
+    let joined = with_history(mut history, v.view_of(), radius * 2 * d, v.len())
+    let out = zeros(rows * d)
+    for t in 0u64..rows {
+        for c in 0u64..d {
+            let past = weight_at(w, p.causal_bias + c)
+            let local = weight_at(w, p.local_bias + c)
+            for k in 0u64..std.num.min(s.kernel, radius + rows - t) {
+                let value = joined[(t + k) * 2 * d + c]
+                if k <= radius { past += value * weight_at(w, p.causal + c * (radius + 1) + k) }
+                if t + k >= radius { local += value * weight_at(w, p.local + c * s.kernel + k) }
+            }
+            let dst = t * d + c
+            out[dst] = swoosh(past + local * weight_at(w, p.scale + dst), false)
+        }
+    }
+    residual(w, p.output, out.view_of(), mut x)
+}
+
+@overflow(wrap)
+priv fn combine(w: Weights, scale: u64, dim: u64, skip: [f32], mut x: Vec<f32>) {
+    for i in 0u64..x.len() {
+        x[i] = skip[i] + (x[i] - skip[i]) * weight_at(w, scale + i % dim)
+    }
+}
+
+priv fn encode_layer(w: Weights, mut cursor: u64, s: Stage, mut x: Vec<f32>, mut h: LayerHistory, chunks: u64) needs { std.tasks.Tasks } {
+    let d = s.dim
+    let skip = x.clone()
+    let scores = attention_weights(w, mut cursor, s, x.view_of(), mut h.keys, chunks)
+    let ff1 = branch(mut cursor, d, 3 * s.ff)
+    let nonlinear = branch(mut cursor, d, d * 3 / 4, 3)
+    let attn1 = branch(mut cursor, d, s.heads * 12)
+    let ff2 = branch(mut cursor, d, 4 * s.ff)
+    let attn2 = branch(mut cursor, d, s.heads * 12)
+    let ff3 = branch(mut cursor, d, 5 * s.ff)
+    let conv1 = convolution(mut cursor, s)
+    let conv2 = convolution(mut cursor, s)
+    let bypass = tensor(mut cursor, d)
+    let mid = tensor(mut cursor, d)
+    let bias = tensor(mut cursor, d)
+    let scale = tensor(mut cursor, 1)
+    feed_forward(w, ff1, mut x)
+    attend(w, nonlinear, s, mut x, scores.view_of(), mut h.nonlinear)
+    attend(w, attn1, s, mut x, scores.view_of(), mut h.values1)
+    convolve(w, conv1, s, mut x, mut h.conv1)
+    feed_forward(w, ff2, mut x)
+    combine(w, mid, d, skip.view_of(), mut x)
+    attend(w, attn2, s, mut x, scores.view_of(), mut h.values2)
+    convolve(w, conv2, s, mut x, mut h.conv2)
+    feed_forward(w, ff3, mut x)
+    bias_norm(w, bias, scale, mut x, d)
+    combine(w, bypass, d, skip.view_of(), mut x)
+}
+
+@overflow(wrap)
+priv fn downsample(w: Weights, mut cursor: u64, sequence: [f32], stride: u64, d: u64) -> Vec<f32> {
+    let coeff = tensor(mut cursor, stride)
+    let x = zeros(8 / stride * d)
+    for t in 0u64..(8u64 / stride) {
+        for k in 0u64..stride {
+            let gain = weight_at(w, coeff + k)
+            for c in 0u64..d { x[t * d + c] += gain * sequence[(t * stride + k) * 768 + c] }
+        }
+    }
+    x
+}
+
+@overflow(wrap)
+priv fn encode_chunk(w: Weights, mut cursor: u64, frames: [f32], mut state: PreviewState) -> Vec<f32> needs { std.tasks.Tasks } {
+    let stages = [
+        Stage { layers: 2, stride: 1, dim: 192, heads: 4, ff: 128, kernel: 31 },
+        Stage { layers: 2, stride: 2, dim: 256, heads: 4, ff: 192, kernel: 31 },
+        Stage { layers: 4, stride: 4, dim: 512, heads: 4, ff: 384, kernel: 15 },
+        Stage { layers: 5, stride: 8, dim: 768, heads: 8, ff: 512, kernel: 15 },
+        Stage { layers: 4, stride: 4, dim: 512, heads: 4, ff: 384, kernel: 15 },
+        Stage { layers: 2, stride: 2, dim: 256, heads: 4, ff: 192, kernel: 31 },
+    ]
+    let sequence = zeros(8 * 768)
+    let index = 0u64
+    for s in stages {
+        let x = if s.stride == 1 {
+            embed_frames(w, mut cursor, frames, mut state.embed)
+        } else {
+            downsample(w, mut cursor, sequence.view_of(), s.stride, s.dim)
+        }
+        for _ in 0u64..s.layers {
+            if state.chunks == 0 { state.layers.push(LayerHistory {}) }
+            encode_layer(w, mut cursor, s, mut x, mut state.layers[index], state.chunks)
+            index += 1
+        }
+        let scale = if s.stride == 1 { 0u64 } else { tensor(mut cursor, s.dim) }
+        for t in 0u64..8u64 {
+            for c in 0u64..s.dim {
+                let v = x[t / s.stride * s.dim + c]
+                let dst = t * 768 + c
+                let skip = sequence[dst]
+                sequence[dst] = if s.stride == 1 { v } else { skip + (v - skip) * weight_at(w, scale + c) }
+            }
+        }
+    }
+    let pooled = downsample(w, mut cursor, sequence.view_of(), 2, 768)
+    project(w, projection(mut cursor, 768, 512), pooled.view_of())
+}

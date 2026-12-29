@@ -5394,6 +5394,8 @@ bool validate_config(const PerfuseCudaModelConfig* cfg) {
 
 } // namespace
 
+#include "xasr_native.cuh"
+
 extern "C" {
 
 uint64_t perfuse_cuda_last_error(uint8_t* out_buf, size_t out_cap) {

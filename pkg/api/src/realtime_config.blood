@@ -10,13 +10,23 @@ priv struct LiveConfig {
     model: str = asr.DEFAULT_MODEL_ID
 }
 
-priv fn live_transcription(mut cfg: LiveConfig, tr: std.json.Cursor) fails { std.json.Bad, Error } {
+priv fn is_openai_asr_alias(model: str) -> bool {
+    model == "whisper-1" || model == "gpt-live-transcribe"
+        || model == "gpt-transcribe" || model == "gpt-realtime-whisper"
+        || model == "gpt-4o-transcribe" || model == "gpt-4o-mini-transcribe"
+        || model == "gpt-4o-mini-transcribe-2025-03-20" || model == "gpt-4o-mini-transcribe-2025-12-15"
+}
+
+// Accept the active ASR model, OpenAI-compatible aliases, and the legacy Cohere model ID
+// hardcoded by existing vinput clients.
+priv fn is_supported_asr_model(model: str, active_model: str) -> bool {
+    model == active_model || model == asr.DEFAULT_MODEL_ID || is_openai_asr_alias(model)
+}
+
+priv fn live_transcription(mut cfg: LiveConfig, tr: std.json.Cursor, active_model: str, final_model: str) fails { std.json.Bad, Error } {
     if tr.get_field("model")? is .Some(value) {
         let model = value.as_str()?
-        if model != asr.DEFAULT_MODEL_ID && model != "whisper-1" && model != "gpt-live-transcribe"
-            && model != "gpt-transcribe" && model != "gpt-realtime-whisper"
-            && model != "gpt-4o-transcribe" && model != "gpt-4o-mini-transcribe"
-            && model != "gpt-4o-mini-transcribe-2025-03-20" && model != "gpt-4o-mini-transcribe-2025-12-15" {
+        if !is_supported_asr_model(model, active_model) && (final_model.is_empty() || model != final_model) {
             fail Error.BadRequest { msg: "unsupported transcription model" }
         }
         cfg.model = model
@@ -61,7 +71,12 @@ priv fn live_turn_detection(mut cfg: LiveConfig, turn: std.json.Cursor) fails { 
     }
 }
 
-priv fn live_config_update(cfg: LiveConfig, event: std.json.Cursor) -> LiveConfig fails { Error } {
+priv fn live_config_update(
+    cfg: LiveConfig,
+    event: std.json.Cursor,
+    active_model: str = asr.DEFAULT_MODEL_ID,
+    final_model: str = "",
+) -> LiveConfig fails { Error } {
     try {
         let session = event.field("session")?
         if session.get_field("type")? is .Some(t) && t.as_str()? != "transcription" {
@@ -85,7 +100,7 @@ priv fn live_config_update(cfg: LiveConfig, event: std.json.Cursor) -> LiveConfi
         }
         let next = cfg.clone()
         let key = if audio.is_some() { "transcription" } else { "input_audio_transcription" }
-        if input.get_field(key)? is .Some(tr) { live_transcription(mut next, tr)? }
+        if input.get_field(key)? is .Some(tr) { live_transcription(mut next, tr, active_model, final_model)? }
         if input.get_field("turn_detection")? is .Some(turn) {
             live_turn_detection(mut next, turn)?
         } else if audio.is_some() && next.model == "gpt-live-transcribe" && cfg.model != next.model {
@@ -94,6 +109,12 @@ priv fn live_config_update(cfg: LiveConfig, event: std.json.Cursor) -> LiveConfi
         if session.get_field("live_preview")? is .Some(v) { next.preview = v.as_bool()? }
         if next.preview && next.vad {
             fail Error.BadRequest { msg: "live_preview requires turn_detection: null" }
+        }
+        // Validate the effective routes, even if this update only toggles previews.
+        let final_id = if final_model.is_empty() { active_model } else { final_model }
+        if !asr.supports_language(final_id, next.language)
+            || (next.preview && !asr.supports_language(active_model, next.language)) {
+            fail Error.BadRequest { msg: "unsupported transcription language" }
         }
         next
     } catch {

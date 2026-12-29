@@ -74,19 +74,23 @@ priv fn LiveAudio.resample(mut a: LiveAudio, bytes: u64) {
     a.input.consume(off)
 }
 
-/// Decode the whole utterance, resampling only newly arrived complete frames.
-pub fn LiveAudio.preview(mut a: LiveAudio) -> Option<std.bytes.Bytes> {
+/// Retain the whole utterance for commit, optionally returning just the new frames.
+pub fn LiveAudio.preview(mut a: LiveAudio, mode: PreviewMode = .Snapshot) -> Option<std.bytes.Bytes> {
     // Schedule from the last snapshot, independent of network and inference timing.
     let previous_ms = a.pcm.len() / 32
-    let interval_ms = if previous_ms == 0 { 3000u64 }
+    // Align subsequent wakes to the encoder, even for e.g. 100 ms network packets.
+    let interval_ms = if mode is .Incremental { first_ms, step_ms } {
+        if previous_ms < first_ms { first_ms - previous_ms } else { step_ms - (previous_ms - first_ms) % step_ms }
+    } else if previous_ms == 0 { 3000u64 }
         else if previous_ms < 15000 { 500u64 }
         else if previous_ms < 30000 { 1000u64 }
         else if previous_ms < 60000 { 2000u64 }
         else { 3000u64 }
     if a.input.len() < interval_ms * 48 { return .None }
     a.resample(a.input.len() / 480 * 480)
-    let snapshot = std.bytes.Bytes.with_capacity(a.pcm.len())
-    snapshot.push_bytes(a.pcm.view_of())
+    let start = if mode is .Incremental { .. } { previous_ms * 32 } else { 0u64 }
+    let snapshot = std.bytes.Bytes.with_capacity(a.pcm.len() - start)
+    snapshot.push_bytes(a.pcm.view_range(start, a.pcm.len()))
     .Some(snapshot)
 }
 

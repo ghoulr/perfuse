@@ -99,7 +99,7 @@ priv layer HttpNotifier(
     }
 }
 
-priv fn health_reply(asr_enabled: bool, h: EngineHealthState, asr_ok: bool, stats: DraftStats) -> http.Response {
+priv fn health_reply(asr_enabled: bool, h: EngineHealthState, asr_ok: bool, stats: DraftStats) -> http.Response needs { asr.Backend } {
     let llm_ok = h.alive && h.model_healthy
     let overall_ok = llm_ok && (!asr_enabled || asr_ok)
     let w = std.json.Writer.new()
@@ -111,7 +111,16 @@ priv fn health_reply(asr_enabled: bool, h: EngineHealthState, asr_ok: bool, stat
     }
     if asr_enabled {
         w.field_bool("asr_ok", asr_ok)
-        w.field_str("asr_backend", "cuda")
+        let file = asr.Backend.model_id()
+        let live = asr.Backend.live_model_id()
+        if !file.is_empty() {
+            w.field_str("asr_backend", if asr.Backend.cpu(false) { "cpu" } else { "cuda" })
+            w.field_str("asr_model", file)
+        }
+        if !live.is_empty() {
+            w.field_str("asr_live_backend", if asr.Backend.cpu(true) { "cpu" } else { "cuda" })
+            w.field_str("asr_live_model", live)
+        }
     }
     if !overall_ok {
         let reason = if !h.reason.is_empty() {
@@ -262,7 +271,7 @@ priv fn transcribe(req: http.Request, cancelled: () -> bool) -> http.Response ne
     }
     let body = req.body_bytes()
     let fields = asr.parse_multipart(req.header("Content-Type") ?? "", body)?
-    if !fields.model.is_empty() && fields.model != asr.DEFAULT_MODEL_ID {
+    if !fields.model.is_empty() && !is_supported_asr_model(fields.model, asr.Backend.model_id()) {
         fail asr.Error.NotFound { msg: "unknown transcription model" }
     }
     let format = fields.response_format
@@ -1817,7 +1826,7 @@ priv layer OpenAiExchange(
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let llm_max_body = derive_llm_max_body(max_seq_len, vision_enabled)
-        if asr_enabled {
+        if asr_enabled && !asr.Backend.model_id().is_empty() {
             b.add(
                 http.Method.Post,
                 "/v1/audio/transcriptions",
@@ -1828,6 +1837,8 @@ priv layer OpenAiExchange(
                 },
             )?
             b.add(http.Method.Options, "/v1/audio/transcriptions", 9u32)?
+        }
+        if asr_enabled && !asr.Backend.live_model_id().is_empty() {
             b.add(http.Method.Get, "/v1/realtime", 10u32, http.RoutePolicy { max_body: .Some(0u64) })?
         }
         b.add(
@@ -1884,7 +1895,7 @@ priv layer OpenAiExchange(
                 let asr_ok = if asr_enabled { asr.Backend.is_healthy() } else { true }
                 http.Outcome.Reply(health_reply(asr_enabled, h, asr_ok, snapshot))
             }
-            2u32 => http.Outcome.Reply(json_reply(200u16, encode_models_json(model_id, model_created, asr_enabled)))
+            2u32 => http.Outcome.Reply(json_reply(200u16, encode_models_json(model_id, model_created, asr_enabled, asr.Backend.model_id(), asr.Backend.live_model_id())))
             3u32 | 4u32 => http.Outcome.Reply(error_reply(Error.Internal { msg: "generation worker lane is not active" }))
             10u32 => live_upgrade(req) ?? http.Outcome.Abort
             5u32 | 6u32 | 7u32 | 9u32 => http.Outcome.Reply(http.Response.status(204u16))
@@ -2026,10 +2037,15 @@ priv fn run_llm_reactor(
             let LiveUpgrade { conn, .. } = move item
             http.DetachedConn.close(move conn)
         })
-        let jobs = std.sync.Channel.new<LiveJob>(LIVE_QUEUE_SIZE)
-        defer std.sync.Channel.close_drain(move jobs, { move job => live_drop_job(move job) })
-        let t_infer = fork { if asr_enabled { live_infer(jobs) } }
-        let t_live = fork { if asr_enabled { live_run(live, jobs) } }
+        // A long final pass must not hold up incremental previews for the next item.
+        let finals = std.sync.Channel.new<LiveJob>(LIVE_QUEUE_SIZE)
+        defer std.sync.Channel.close_drain(move finals, { move job => live_drop_job(move job) })
+        let previews = std.sync.Channel.new<LiveJob>(LIVE_MAX_PEERS)
+        defer std.sync.Channel.close_drain(move previews, { move job => live_drop_job(move job) })
+        let live_enabled = asr_enabled && !asr.Backend.live_model_id().is_empty()
+        let t_infer = fork { if live_enabled { live_infer(finals) } }
+        let t_preview = fork { if live_enabled { live_infer(previews) } }
+        let t_live = fork { if live_enabled { live_run(live, finals, previews) } }
         let t_llm = fork {
             let lp_run = llm_pool_share(llm_pool)
             defer llm_pool_release(move lp_run)
@@ -2050,14 +2066,16 @@ priv fn run_llm_reactor(
         let run_err = provide {
             OpenAiExchange(llm_pool, vision_enabled, model_id, model_created, asr_enabled, effective_max_seq, tok_copy, stats, health, flights, asr_cancel, live),
             http.Ticker.None,
-            PerfuseWorkerLane(llm_pool, asr_enabled, max_queue, flights, asr_cancel, tok_copy, model_id),
+            PerfuseWorkerLane(llm_pool, asr_enabled && !asr.Backend.model_id().is_empty(), max_queue, flights, asr_cancel, tok_copy, model_id),
             http.PipeLane.None,
         } {
             run_bound_server(move worker_srv, move worker_sig)
         }
-        jobs.close()
+        previews.close()
+        finals.close()
         live.close()
         std.tasks.Task.join_ok<()>(move t_infer)
+        std.tasks.Task.join_ok<()>(move t_preview)
         std.tasks.Task.join_ok<()>(move t_live)
         llm_pool_drain(llm_pool, .Close)
         std.tasks.Task.join_ok<()>(move t_llm)
@@ -2098,7 +2116,8 @@ priv fn run_reactor_with_protocol(
     // `max_queue` gates live in-flight requests in `PerfuseWorkerLane.try_submit`; +8 is internal
     // offload headroom for recently-disconnected or failed jobs not yet drained from the pool.
     let llm_cap = std.u64.saturating_add(max_queue, 8u64)
-    let llm_pool = llm_pool_new(llm_cap, llm_worker_count(asr_enabled))
+    let file_enabled = asr_enabled && !asr.Backend.model_id().is_empty()
+    let llm_pool = llm_pool_new(llm_cap, llm_worker_count(file_enabled))
     defer llm_pool_release(move llm_pool)
 
     let preproc_cfg_shared = std.sync.Shared.new(LlmPreprocConfig {
@@ -2110,7 +2129,7 @@ priv fn run_reactor_with_protocol(
     let asr_cancel = asr_cancel_new()
     defer std.sync.Shared.release(move asr_cancel)
 
-    if asr_enabled {
+    if file_enabled {
         let asr_pool = match (try http.WorkerPool.new(asr_worker_config())) {
             .Err(_) => {
                 http.BoundServer.close(move worker_srv)
@@ -2141,7 +2160,7 @@ priv fn run_reactor_with_protocol(
         provide { http.SseHub.None, http.WorkerLane.None } {
             run_llm_reactor(
                 move worker_srv, move worker_sig, image_input.is_some(),
-                model_id, model_created, false, effective_max_seq, max_queue,
+                model_id, model_created, asr_enabled, effective_max_seq, max_queue,
                 llm_pool, preproc_cfg_shared, tok_shared, tok_copy, token_cache,
                 tx, stats, health, flights, vocab_cache, asr_cancel,
             )

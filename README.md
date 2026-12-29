@@ -5,7 +5,7 @@ Perfuse 是面向单卡本地部署的 OpenAI 兼容推理服务。控制面由 
 ## 核心特性
 
 - **单一可执行文件**：`perfuse` 提供完整的 OpenAI 兼容 API（`/v1/chat/completions`、`/v1/completions`、`/v1/audio/transcriptions`、`/v1/realtime?intent=transcription`、`/v1/models`、`/health`）。
-- **已验证模型**：RTX 4090 上验证了 **Qwen4-35B-A3B**（推荐 EXL3-v3 3.0 bpw 零卸载，支持量化 Engram 与原图视觉）和 **Qwen3-VL-4B**（BF16 / EXL3），并支持同进程加载 **Cohere Transcribe 2.0 Q5_K** 语音转写。
+- **已验证模型**：RTX 4090 上验证了 **Qwen4-35B-A3B**（推荐 EXL3-v3 3.0 bpw 零卸载，支持量化 Engram 与原图视觉）和 **Qwen3-VL-4B**（BF16 / EXL3），并支持同进程加载 **Cohere Transcribe 2.0 Q5_K** 或 **X-ASR-zh-en** 语音转写。
 - **无损投机解码**：支持 **DFlash2** 块扩散草稿模型（`--draft-model`，推荐）和模型内置 **MTP**（`--mtp`），均支持贪心与随机采样的无损验收、历史匹配、CUDA Graph 和多路并发。
 - **统一 KV 池与 1M 上下文**：单参数 `--kv-cache-tokens` 统一管理 GPU 活跃池与 Host Pinned L2 前缀缓存；配合 Qwen4 INT4 KV 可在单张 24 GiB 显卡上支持单序列 1M 上下文及跨会话多模态前缀复用。
 - **自动弹性并发**：默认 `--concurrent auto`，根据可用显存与 KV 池容量动态接纳并发请求，空闲或执行视觉编码前自动回收工作池显存。
@@ -36,13 +36,14 @@ export LD_LIBRARY_PATH="$PWD/pkg/backend_cuda/csrc/build${LD_LIBRARY_PATH:+:$LD_
 build/perfuse --model "$MODEL" --port 8000
 ```
 
-**24 GiB 单卡全功能推荐配置（RTX 4090）**——35B 零卸载 + DFlash2 投机解码 + 4M 统一 KV 池（128K GPU 热槽，支持单序列 1M 上下文）+ 原图视觉 + Cohere 语音同驻：
+**24 GiB 单卡全功能推荐配置（RTX 4090）**——35B 零卸载 + DFlash2 投机解码 + 4M 统一 KV 池（128K GPU 热槽，支持单序列 1M 上下文）+ 原图视觉 + X-ASR CPU 预览 + Cohere GPU 定稿（语音权重准备见下文）：
 
 ```sh
 build/perfuse --model "$MODEL" --port 8000 \
   --draft-model "$DFLASH2_MODEL" \
   --kv-cache-dtype int4 --kv-cache-tokens 4M --gpu-kv-tokens 128K \
-  --offload-mib 0 --vision --asr-model "$ASR_MODEL"
+  --offload-mib 0 --vision --asr-model "$ASR_MODEL" \
+  --asr-live-model "$HOME/.cache/perfuse/xasr-160-fp16"
 ```
 
 运行 `build/perfuse --help` 可查看完整参数与默认值。服务启动时会在 stderr 打印实际规划的上下文上限、KV 池分配、投机模式和可用显存（`free_mib`）。
@@ -194,21 +195,89 @@ curl -fsS http://127.0.0.1:8000/v1/audio/transcriptions \
 ```
 
 - **音频要求**：单声道、16 kHz、16 位 PCM WAV，最短 10 ms（160 采样点），请求体不超过 32 MiB（约 17 分钟）。35 秒（560,000 采样点）及以内直传单段推理；更长录音自动优先在静音处分段并平衡尾段，顺序复用后端资源后合并文本。
-- **参数支持**：`language` 默认 `auto`（也支持 `zh`、`en` 等词表语言），`transcript_mode` 支持 `clean`（默认）和 `verbatim`，`response_format` 支持 `json` 和 `text`（暂不使用 `prompt` 词汇偏置）。
+- **Cohere 参数**：`language` 默认 `auto`（也支持 `zh`、`en` 等词表语言），`transcript_mode` 支持 `clean`（默认）和 `verbatim`，`response_format` 支持 `json` 和 `text`（暂不使用 `prompt` 词汇偏置）。
 - **并发行为**：转写可与聊天/视觉并行执行；同一时刻处理 1 条转写请求，繁忙时返回 HTTP 503。
 
 ### 实时转写（WebSocket）
 
-启用 `--asr-model` 后，连接 `ws://127.0.0.1:8000/v1/realtime?intent=transcription`。支持 OpenAI 实时转写的 `session.update` 和旧版 `transcription_session.update`。音频为 **24 kHz 单声道小端 PCM16**，去掉 WAV 头后按块 Base64 编码。服务端重采样到 16 kHz，使用本地 Cohere 模型。兼容的模型名（如 `gpt-live-transcribe`、`gpt-4o-transcribe`、`whisper-1`）均映射到该模型。
+分别通过两个参数指定语音模型。路径可以是 Cohere GGUF 文件或下文生成的 X-ASR 权重目录。
+
+- `--asr-model PATH` 负责文件转写和实时提交后的定稿。仅提供该参数时，`/v1/realtime` 返回 404。
+- `--asr-live-model PATH` 启用 `/v1/realtime?intent=transcription`，并指定预览模型。仅提供该参数时，实时提交也使用该模型，文件转写接口关闭。
+- 两个参数传入相同路径时只加载一次。可在 `/health` 查看 `asr_model`、`asr_backend`、`asr_live_model` 和 `asr_live_backend`。`/v1/models` 按模型 ID 去重。
+
+连接 `ws://127.0.0.1:8000/v1/realtime?intent=transcription`。支持 OpenAI 实时转写的 `session.update` 和旧版 `transcription_session.update`。音频为 **24 kHz 单声道小端 PCM16**，去掉 WAV 头后按块 Base64 编码。服务端重采样到 16 kHz。兼容 `gpt-live-transcribe`、`gpt-4o-transcribe`、`whisper-1` 和旧客户端的 `cohere-transcribe-2.0` 等别名，客户端传入的别名不改变后端选择。
 
 - 默认使用简单能量 VAD，保留 300 ms 前缀，静音 500 ms 后提交，连续讲话约每 3 秒切段。客户端应持续发送静音帧，停止采集时可用 `input_audio_buffer.commit` 提交尾音。通过 `session.update` 切换到 `gpt-live-transcribe` 时，省略 `turn_detection` 会进入手动模式，需要自动切段时请显式传入 `{"type":"server_vad"}`。
 - 未开启预览时，每段先收到 `input_audio_buffer.committed`，随后收到一次完整的 `conversation.item.input_audio_transcription.delta` 和 `.completed`。展示最终字幕时只取 `.completed.transcript`，用 `item_id` 和 `previous_item_id` 关联各段。转写失败返回 `.failed`，请求错误返回 `error`。
-- 设置 `audio.input.turn_detection` 为 `null` 可按客户端节奏手动提交，每段 10 ms 至 35 秒。`input_audio_buffer.clear` 丢弃未提交的音频。最多同时连接 8 路，120 秒无收发自动断开。推理与文件转写共用同一个 ASR 后端。
+- 设置 `audio.input.turn_detection` 为 `null` 可按客户端节奏手动提交，每段 10 ms 至 35 秒。`input_audio_buffer.clear` 丢弃未提交的音频。最多同时连接 8 路，120 秒无收发自动断开。
 
 **边说边预览，松手后定稿**。在 `session` 顶层设置 Perfuse 扩展 `"live_preview": true`，并将 `audio.input.turn_detection`（旧版为 `session.turn_detection`）设为 `null`。每次提交最多 120 秒。适用于支持用终稿替换临时文本的客户端。
 
-- 首次积累 3 秒音频后，从本次录音开头识别至当前，之后按上次预览覆盖的录音时长调整全文刷新间隔。未满 15 秒时每 0.5 秒刷新，15 至 30 秒每 1 秒刷新，30 至 60 秒每 2 秒刷新，满 60 秒后每 3 秒刷新。扩展事件 `conversation.item.input_audio_transcription.preview` 的 `transcript` 是当前完整草稿，按 `item_id` 替换显示，不能追加。短录音可能直接定稿。每个连接最多有一次预览在排队或执行，繁忙时跳过中间预览。
+- X-ASR 160 ms 在 CPU 和 CUDA 上都支持增量预览，首轮需要约 300 ms 音频，随后按 160 ms 分块解码。首字还需要等待语音和模型上下文。若连续两帧的首词候选一致且分数足够高，服务会先显示候选，后续预览可能修正它。候选不参与解码历史和定稿。每条录音都有独立缓存，清空或提交后重置。
+- 如果实时模型是 Cohere 或 X-ASR 1920 ms，首次积累 3 秒音频后生成全文预览，之后根据录音长度每 0.5 至 3 秒刷新。
+- `conversation.item.input_audio_transcription.preview` 的 `transcript` 是当前完整草稿，请按 `item_id` 替换显示。短录音可能直接定稿。每个连接最多有一次预览在排队或执行。
 - 停止录音时发送 `input_audio_buffer.commit`。服务端保留全部音频，提交后按文件转写流程重新识别，超过 35 秒时在低能量位置分段。收到 `.completed` 后，用 `transcript` **替换**该条目的全部预览，再送去润色。若发送 `input_audio_buffer.clear`，客户端也应清除对应预览。
+
+#### X-ASR 中英文流式预览与 CUDA 定稿
+
+[官方 X-ASR-zh-en](https://huggingface.co/GilgameshWind/X-ASR-zh-en/tree/main/deployment/models) 的 160 ms 和 1920 ms 导出使用相同的 FP32 权重，区别在于编码器分块和上下文。1920 ms 是这里使用的最长分块，仍按流式模型解码。
+
+X-ASR 支持 `auto`、`zh`、`en` 和 `clean` 模式，模型 ID 为 `x-asr-zh-en`。首次准备模型时使用 Python 从官方 ONNX 文件离线提取和重排权重。推理无需 Python、ONNX Runtime 或 sherpa-onnx。服务根据目录中的权重格式选择后端。
+
+- CPU 160 ms 用纯 Blood 执行 Fbank、Zipformer 编码和 RNN-T 贪心解码。较大的矩阵按输出通道分为四份，在现有任务池内并行计算。权重支持 FP16 和 FP32 两种存储格式，累加均使用 FP32。
+- CUDA 160 ms 用 FP8 存储编码器的大矩阵权重，按矩阵形状选择 Tensor Core（FP16 乘法、FP32 累加）或 warp 点积。各连接共享权重，分别保存解码历史。
+- CUDA 1920 ms 使用 FP32 权重，在 GPU 上并行处理长分块并解码。
+
+**推荐组合**。将 `ASR_MODEL` 设为 Cohere GGUF 文件路径，准备 160 ms 权重并启动服务。
+
+```sh
+cache="$HOME/.cache/perfuse"
+download_xasr() {
+  ms="$1"
+  mkdir -p "$cache/xasr-$ms"
+  for file in "encoder-${ms}ms.onnx" "decoder-${ms}ms.onnx" "joiner-${ms}ms.onnx" tokens.txt; do
+    curl -fL "https://huggingface.co/GilgameshWind/X-ASR-zh-en/resolve/main/deployment/models/chunk-${ms}ms-model/$file" \
+      -o "$cache/xasr-$ms/$file" || return 1
+  done
+}
+download_xasr 160
+uv run --no-project --python 3.13 --with onnx --with numpy python pkg/backend_cuda/csrc/pack_xasr.py \
+  --chunk-ms 160 --fp16 "$cache/xasr-160" "$cache/xasr-160-fp16"
+build/perfuse --model "$MODEL" --asr-model "$ASR_MODEL" \
+  --asr-live-model "$cache/xasr-160-fp16"
+```
+
+`--fp16` 只用于离线打包。需要保留原始 FP32 精度时，去掉该选项并将输出写入另一个目录，例如 `$cache/xasr-160-blood`，再把相应路径传给 `--asr-live-model`。每个目录只存放一种权重。
+
+**可选的 CUDA 增量预览**。复用上面下载的 160 ms 文件，定稿继续使用 Cohere。这里只给打包脚本传入 `--fp8`，服务端的同名选项控制大语言模型。
+
+```sh
+uv run --no-project --python 3.13 --with onnx --with numpy python pkg/backend_cuda/csrc/pack_xasr.py \
+  --chunk-ms 160 --fp8 "$cache/xasr-160" "$cache/xasr-160-fp8"
+build/perfuse --model "$MODEL" --asr-model "$ASR_MODEL" \
+  --asr-live-model "$cache/xasr-160-fp8"
+```
+
+**可选的原生 CUDA 定稿**。使用同一构建和上面的下载函数。请将两个版本存入不同目录。
+
+```sh
+download_xasr 1920
+uv run --no-project --python 3.13 --with onnx --with numpy python pkg/backend_cuda/csrc/pack_xasr.py \
+  --chunk-ms 1920 "$cache/xasr-1920" "$cache/xasr-1920-native"
+build/perfuse --model "$MODEL" --asr-model "$cache/xasr-1920-native" \
+  --asr-live-model "$cache/xasr-160-fp16"
+```
+
+运行原生 CUDA 回归检查时，提供一段 10 ms 至 35 秒的单声道 16 kHz PCM16LE 录音，以及该模型的已知转写文本（忽略空格）。检查覆盖取消后复用、语音结果、最短和最长静音输入。
+
+```sh
+cmake --build pkg/backend_cuda/csrc/build --target check_xasr
+pkg/backend_cuda/csrc/build/test_cuda_xasr "$cache/xasr-1920-native" "$PCM_FILE" "$EXPECTED_TEXT"
+pkg/backend_cuda/csrc/build/test_cuda_xasr "$cache/xasr-160-fp8" "$PCM_FILE" "$EXPECTED_STREAM_TEXT" --stream
+```
+
+#### 实时转写示例
 
 使用 OpenAI Python SDK（已验证 3.76.1）按 100 ms 分块发送一段不超过 35 秒的原始音频，手动提交并读取最终文本：
 

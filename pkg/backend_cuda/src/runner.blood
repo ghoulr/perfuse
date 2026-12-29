@@ -14,6 +14,12 @@ priv struct MemoryInfo {
 
 shareable extern service CudaFfi {
     fn last_error(mut out_buf: [u8]) -> u64 = "perfuse_cuda_last_error"
+    fn xasr_load_cuda(path: [u8], mut model: u64) -> i32 = "perfuse_cuda_xasr_load_cuda"
+    fn xasr_destroy_cuda(model: u64) = "perfuse_cuda_xasr_destroy_cuda"
+    fn xasr_chunk(model: u64, pcm: [u8], slot: u64, first: u32) -> i32 = "perfuse_cuda_xasr_chunk"
+    fn xasr_submit(model: u64, pcm: [u8]) -> i32 = "perfuse_cuda_xasr_submit"
+    fn xasr_poll(model: u64, mut text: [u8], mut written: i32) -> i32 = "perfuse_cuda_xasr_poll"
+    fn xasr_cancel(model: u64) -> i32 = "perfuse_cuda_xasr_cancel"
     fn asr_create(mut handle: u64) -> i32 = "perfuse_cuda_asr_create"
     fn asr_load(handle: u64, name: [u8], dtype: u32, shape: [u64], bytes: [u8]) -> i32 = "perfuse_cuda_asr_load"
     fn asr_finalize(handle: u64, prompt: [u32], eos: u32) -> i32 = "perfuse_cuda_asr_finalize"

@@ -17,7 +17,8 @@ priv const HELP: str = r#"Usage: perfuse --model DIR [options]
   --vision                   Enable Qwen4 image input
   --image-max-pixels N       Per-image encoder pixel cap (default 0 uses the model limit)
   --image-dir DIR            Allow image filenames from DIR
-  --asr-model FILE           Serve Cohere Transcribe 2 Q5_K GGUF in the same process
+  --asr-model PATH           File transcription and realtime final (Cohere GGUF or packed X-ASR dir)
+  --asr-live-model PATH      Enable realtime preview (Cohere GGUF or packed X-ASR dir for CPU or CUDA)
   --offload-mib auto|N       Qwen4 VRAM offload: auto (embedding-only when VRAM is tight) or target MiB (default 0)
   --fp8                      Enable online FP8 on supported dense models
   --int8-prefill             Use approximate INT8 projections in Qwen4 EXL3 prefill steps (>=256 batch tokens, no vision)
@@ -40,6 +41,7 @@ priv struct ServerArgs {
     model_id: str
     host_any: bool
     port: u16
+    asr_live_model: str
     asr_model: str
     max_queue: u64
     kv_pool_req: core.KvPoolRequest
@@ -64,6 +66,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let model_id = ""
     let host_any = false
     let port = 8000u16
+    let asr_live_model = ""
     let asr_model = ""
     let max_queue = 64u64
     let kv_pool_req = core.KvPoolRequest {}
@@ -100,6 +103,9 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
                 fail core.EngineError.InvalidConfig { msg: "--port out of range: $p" }
             }
             port = p.to_u16()
+        } else if cli.take_flag_value(args, mut i, "--asr-live-model")? is .Some(v) {
+            if v.is_empty() { fail core.EngineError.InvalidConfig { msg: "empty --asr-live-model" } }
+            asr_live_model = v.clone()
         } else if cli.take_flag_value(args, mut i, "--asr-model")? is .Some(v) {
             asr_model = v.clone()
             if asr_model.is_empty() {
@@ -176,9 +182,6 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     if model_dir.is_empty() {
         fail core.EngineError.InvalidConfig { msg: "missing required --model <dir>" }
     }
-    if !asr_model.is_empty() && model_id == asr.DEFAULT_MODEL_ID {
-        fail core.EngineError.InvalidConfig { msg: "--model-id conflicts with the ASR model id" }
-    }
     if mtp != .Off {
         if !draft_model.is_empty() {
             fail core.EngineError.InvalidConfig { msg: "--mtp conflicts with --draft-model" }
@@ -202,7 +205,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         dynamic_draft: !(mtp is .Fixed(_)),
         record_draft_stats: mtp != .Off,
     }
-    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_model, max_queue, kv_pool_req, explicit_concurrent, engine_cfg, mtp_config, defaults, use_fp8, prefill, draft_model, kv_cache_dtype, offload, image_limit, enable_vision }
+    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_model, asr_live_model, max_queue, kv_pool_req, explicit_concurrent, engine_cfg, mtp_config, defaults, use_fp8, prefill, draft_model, kv_cache_dtype, offload, image_limit, enable_vision }
 }
 
 priv fn run_server(
@@ -299,7 +302,7 @@ priv fn run_server(
         image_dir: cfg.image_dir.clone(),
         image_limit: cfg.image_limit,
         port: cfg.port,
-        asr_enabled: !cfg.asr_model.is_empty(),
+        asr_enabled: !cfg.asr_model.is_empty() || !cfg.asr_live_model.is_empty(),
         model_id,
         max_queue: cfg.max_queue,
         drain_ms: 5000u64,
@@ -327,11 +330,11 @@ pub fn main() -> u8 {
             }
             provide { std.tasks.Tasks = std.tasks.PoolTasks } {
                 provide { backend_cuda.Live, backend_cuda.CudaFfi } {
-                    if cfg.asr_model.is_empty() {
+                    if cfg.asr_model.is_empty() && cfg.asr_live_model.is_empty() {
                         provide { asr.Disabled } { run_server(cfg, move signals)? }
                     } else {
                         let native = try {
-                            backend_cuda.NativeAsr.load(cfg.asr_model)?
+                            backend_cuda.NativeAsr.load(cfg.asr_model, cfg.asr_live_model)?
                         } catch {
                             e => {
                                 std.sys.Signals.close(move signals) ?? ()
@@ -339,7 +342,13 @@ pub fn main() -> u8 {
                             }
                         }
                         defer backend_cuda.NativeAsr.close(move native)
-                        provide { backend_cuda.CohereBackend(native.state) } { run_server(cfg, move signals)? }
+                        provide { backend_cuda.SpeechBackend(native.state) } {
+                            if !cfg.model_id.is_empty() && (cfg.model_id == asr.Backend.model_id() || cfg.model_id == asr.Backend.live_model_id()) {
+                                std.sys.Signals.close(move signals) ?? ()
+                                fail core.EngineError.InvalidConfig { msg: "--model-id conflicts with the ASR model id" }
+                            }
+                            run_server(cfg, move signals)?
+                        }
                     }
                 }
             }

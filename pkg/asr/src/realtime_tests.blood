@@ -103,3 +103,40 @@ test "preview intervals change at recording boundaries and reset on commit" {
     live.append(block.view_of())
     assert live.preview().is_none()
 }
+
+test "streaming previews send each complete frame once and preserve the final tail" {
+    let raw = make_tone_pcm(24 * 510 + 17, 4000)
+    fill_pcm_sample(mut raw, 24 * 160, 24 * 400, 60000)
+    let live = LiveAudio.new()
+    live.append(raw.view_of()[..14398])
+    assert live.preview(zipformer_preview()).is_none()
+    live.append(raw.view_of()[14398..14520])
+    let .Some(first) = live.preview(zipformer_preview()) else { assert false; return }
+    assert first.len() == 300 * 32
+    live.append(raw.view_of()[14520..])
+    let .Some(second) = live.preview(zipformer_preview()) else { assert false; return }
+    assert second.len() == 210 * 32
+    assert live.preview(zipformer_preview()).is_none()
+    let full = LiveAudio.new()
+    full.append(raw.view_of())
+    let expected = full.commit()
+    assert std.bytes.eq(expected.view_range(0, first.len()), first.view_of())
+    assert std.bytes.eq(expected.view_range(first.len(), 510 * 32), second.view_of())
+    assert std.bytes.eq(expected.view_of(), live.commit().view_of())
+}
+
+test "incremental previews follow the encoder clock across 100 ms network packets" {
+    let live = LiveAudio.new()
+    let pcm = make_tone_pcm(2400, 1000)
+    let seen = 0u64
+    for tick in 1u64..11u64 {
+        live.append(pcm.view_of())
+        if live.preview(zipformer_preview()) is .Some(delta) {
+            assert tick == 3 || tick == 5 || tick == 7 || tick == 8 || tick == 10
+            seen += delta.len()
+            assert seen == tick * 3200
+        }
+    }
+    assert seen == 32000
+    assert live.commit().len() == seen
+}

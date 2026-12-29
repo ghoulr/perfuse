@@ -7,6 +7,18 @@
 extern "C" {
 #endif
 
+// Native CUDA X-ASR 1920 ms transcription or 160 ms streaming. Submit mono PCM16LE at 16 kHz.
+// Poll returns 1 (pending), 0 (done, UTF-8 byte count in *written), or < 0 (error).
+// Cancel any abandoned or failed submission before reuse.
+int32_t perfuse_cuda_xasr_load_cuda(const uint8_t* path, size_t len, uint64_t* out);
+void perfuse_cuda_xasr_destroy_cuda(uint64_t model);
+int32_t perfuse_cuda_xasr_submit(uint64_t model, const uint8_t* pcm, size_t bytes);
+// Streaming slots 0..7 are independent peers. Slot 8 is reserved for final transcription.
+// Each chunk has 9520 bytes initially and 9760 thereafter, with a 5120-byte stride.
+int32_t perfuse_cuda_xasr_chunk(uint64_t model, const uint8_t* pcm, size_t bytes, uint64_t slot, uint32_t first);
+int32_t perfuse_cuda_xasr_poll(uint64_t model, uint8_t* text, size_t capacity, int32_t* written);
+int32_t perfuse_cuda_xasr_cancel(uint64_t model);
+
 // Single-owner Cohere Transcribe 2.0 engine. Upload GGUF tensors, then finalize once.
 int32_t perfuse_cuda_asr_create(uint64_t* out);
 int32_t perfuse_cuda_asr_load(uint64_t handle, const uint8_t* name, size_t len, uint32_t type,

@@ -55,6 +55,11 @@ add_custom_command(
         -x none ${CUDA_RUNTIME} "${PERFUSE_CUBLASLT_LIB}" ${VISION_LIBS}
         -o "${OUT_SO}"
     DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/xasr_native.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/xasr_fbank.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/xasr_encoder.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/xasr_stream.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/xasr_decoder.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/perfuse_cuda_ops.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/cublaslt_plan.cuh"
@@ -151,6 +156,7 @@ add_perfuse_cuda_so_test(speculative
 add_perfuse_cuda_so_test(logit_mask logit_mask.cuh philox.cuh sampling.cuh)
 add_perfuse_cuda_so_test(state_cache
     kv_transfer.cuh state_cache.cuh sparse_index.cuh qwen4_kv.cuh tiered_slot_cache.cuh perfuse_cuda_ops.h)
+add_perfuse_cuda_so_test(xasr perfuse_cuda_ops.h)
 add_perfuse_cuda_so_test(concurrent perfuse_cuda_ops.h)
 add_perfuse_cuda_so_test(grouped_prefill qwen4_grouped_prefill.cuh qwen4_offload.cuh tiered_slot_cache.cuh perfuse_cuda_ops.h)
 

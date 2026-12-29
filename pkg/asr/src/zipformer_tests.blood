@@ -1,0 +1,42 @@
+namespace asr
+
+test "Zipformer SIMD activations agree with scalar Swoosh on both branches" {
+    for left in [false, true] {
+        let x = zeros(8192)
+        for i in 0u64..x.len() { x[i] = i.to_f32() / 128.0f32 - 32.0f32 }
+        activate(mut x, left)
+        for i in 0u64..x.len() {
+            let expected = swoosh(i.to_f32() / 128.0f32 - 32.0f32, left)
+            assert (x[i] - expected).abs() < 0.000005f32
+        }
+    }
+}
+
+test "Zipformer parallel projections keep channels and partial frame tiles ordered for both formats" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let x = zeros(5 * 256)
+        for i in 0u64..x.len() { x[i] = i.to_f32() }
+        for half in [false, true] {
+            let buf = std.bytes.Bytes.new()
+            buf.push_bytes(b"00000000")
+            for i in 0u64..65792u64 {
+                let v = if i >= 65536 { (i - 65536).to_f32() }
+                    else if i % 257 == 0 { 0.5f32 } else { 0.0f32 }
+                if half { buf.push_u16_le(std.f16.to_bits(v.to_f16())) }
+                else { buf.push_u32_le(std.f32.to_bits(v)) }
+            }
+            let weights = Weights { data: std.bytes.Bytes.into_vec(move buf), half }
+            let cursor = 0u64
+            let y = project(weights, projection(mut cursor, 256, 256), x.view_of())
+            assert y.len() == x.len()
+            for i in 0u64..x.len() { assert y[i] == x[i] * 0.5f32 + (i % 256).to_f32() }
+        }
+    }
+}
+
+test "Zipformer keeps uncertain and nonlexical tokens out of early previews" {
+    assert first_candidate([10.0f32, 0.0f32, 6.0f32, 5.0f32]) == 0
+    assert first_candidate([10.0f32, 0.0f32, 2.0f32, 6.0f32]) == 3
+    assert !lexical_token(" ") && !lexical_token(" ，") && !lexical_token("<unk>")
+    assert lexical_token(" 你") && lexical_token(" Audio")
+}

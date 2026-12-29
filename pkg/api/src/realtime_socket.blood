@@ -1,6 +1,6 @@
 namespace api
 
-priv const LIVE_MAX_PEERS: u64 = 8u64
+priv const LIVE_MAX_PEERS: u64 = asr.MAX_PREVIEW_STREAMS
 priv const LIVE_BETA_FLIGHT: u64 = 2u64
 
 priv linear struct LiveUpgrade {
@@ -57,13 +57,16 @@ priv linear struct LivePeer {
     last_io: u64
 }
 
-priv fn LivePeer.open(move incoming: LiveUpgrade) -> LivePeer needs { std.sys.Clock } {
+priv fn LivePeer.open(move incoming: LiveUpgrade, slot: u64) -> LivePeer needs { asr.Backend, std.sys.Clock } {
     let LiveUpgrade { conn, id, beta } = move incoming
     let (fd, rx) = http.DetachedConn.into_fd(move conn)
     let session = LiveSession {
+        slot,
         replies: std.sync.Shared.new(std.sync.Channel.new<LiveResult>(LIVE_QUEUE_SIZE)),
+        stream: std.sync.Shared.new_mutex(asr.PreviewState.new(slot)),
         current: std.sync.Shared.new(std.sync.Atomic.new<u64>(0u64)),
-        id: "$id", beta, audio: asr.LiveAudio.new(), tx: std.bytes.Bytes.new(),
+        id: "$id", beta, config: LiveConfig { model: asr.Backend.live_model_id() },
+        audio: asr.LiveAudio.new(), tx: std.bytes.Bytes.new(),
     }
     live_describe(mut session, "created")
     LivePeer { fd: move fd, rx, fragments: std.bytes.Bytes.new(), session: move session, last_io: std.sys.Clock.now() }
@@ -76,7 +79,8 @@ priv fn LivePeer.cancel(peer: LivePeer) {
 priv fn LivePeer.close(move peer: LivePeer) needs { std.sys.Net } {
     if !peer.closing { peer.cancel() }
     let LivePeer { fd, session, .. } = move peer
-    let LiveSession { replies, current, .. } = move session
+    let LiveSession { replies, current, stream, .. } = move session
+    std.sync.Shared.release_mutex(move stream)
     std.sync.Shared.release_atomic(move current)
     live_release(move replies)
     std.sys.Net.close_quiet(move fd)
@@ -95,7 +99,7 @@ priv fn LivePeer.stop(mut p: LivePeer, code: u16) {
     p.begin_close(status.view_of())
 }
 
-priv fn LivePeer.frame(mut p: LivePeer, frame: http.WsFrame, jobs: std.sync.Channel<LiveJob>) {
+priv fn LivePeer.frame(mut p: LivePeer, frame: http.WsFrame, finals: std.sync.Channel<LiveJob>, previews: std.sync.Channel<LiveJob>) needs { asr.Backend } {
     if !frame.masked { p.stop(1002u16); return }
     let data = frame.payload.view_of()
     match frame.opcode {
@@ -105,7 +109,7 @@ priv fn LivePeer.frame(mut p: LivePeer, frame: http.WsFrame, jobs: std.sync.Chan
         http.WS_OPCODE_TEXT | http.WS_OPCODE_CONTINUATION => {
             if p.fragmented != (frame.opcode == http.WS_OPCODE_CONTINUATION) { p.stop(1002u16); return }
             if !p.fragmented && frame.fin {
-                live_message(mut p.session, data, jobs)
+                live_message(mut p.session, data, finals, previews)
                 return
             }
             if p.fragments.len() + data.len() > LIVE_MAX_MESSAGE { p.stop(1009u16); return }
@@ -113,7 +117,7 @@ priv fn LivePeer.frame(mut p: LivePeer, frame: http.WsFrame, jobs: std.sync.Chan
             p.fragmented = !frame.fin
             if frame.fin {
                 if !std.bytes.is_valid_utf8(p.fragments.view_of()) { p.stop(1007u16); return }
-                live_message(mut p.session, p.fragments.view_of(), jobs)
+                live_message(mut p.session, p.fragments.view_of(), finals, previews)
                 p.fragments.clear()
             }
         }
@@ -121,8 +125,8 @@ priv fn LivePeer.frame(mut p: LivePeer, frame: http.WsFrame, jobs: std.sync.Chan
     }
 }
 
-priv fn LivePeer.step(mut p: LivePeer, jobs: std.sync.Channel<LiveJob>) -> bool
-    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+priv fn LivePeer.step(mut p: LivePeer, finals: std.sync.Channel<LiveJob>, previews: std.sync.Channel<LiveJob>) -> bool
+    needs { asr.Backend, std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
 {
     if std.sys.Clock.now() - p.last_io > 120_000_000_000u64 { return false }
     if p.session.tx.len() > 0u64 {
@@ -135,6 +139,8 @@ priv fn LivePeer.step(mut p: LivePeer, jobs: std.sync.Channel<LiveJob>) -> bool
     if reply is .Err(.Closed) { p.stop(1013u16); return true }
     if reply is .Ok(done) {
         live_result(mut p.session, done)
+        // Audio may have accumulated while this preview was in flight.
+        if done.pass is .Preview && p.session.preview_mode is .Incremental { .. } { live_try_preview(mut p.session, previews) }
         return true
     }
     match http.ws_decode_frame(p.rx.view_of(), LIVE_MAX_MESSAGE) {
@@ -144,7 +150,7 @@ priv fn LivePeer.step(mut p: LivePeer, jobs: std.sync.Channel<LiveJob>) -> bool
         }
         .Frame { frame, consumed } => {
             p.rx.consume(consumed)
-            p.frame(frame, jobs)
+            p.frame(frame, finals, previews)
         }
         .Malformed => p.stop(1002u16)
         .TooLarge { .. } => p.stop(1009u16)
@@ -153,31 +159,37 @@ priv fn LivePeer.step(mut p: LivePeer, jobs: std.sync.Channel<LiveJob>) -> bool
 }
 
 /// Detached sockets are nonblocking. Give each session one turn before revisiting a busy sender.
-priv fn live_run(inbox: std.sync.Channel<LiveUpgrade>, jobs: std.sync.Channel<LiveJob>) needs { std.sys.Net, std.sys.Clock } {
+priv fn live_run(inbox: std.sync.Channel<LiveUpgrade>, finals: std.sync.Channel<LiveJob>, previews: std.sync.Channel<LiveJob>) needs { asr.Backend, std.sys.Net, std.sys.Clock } {
     let peers = Vec.new_linear<LivePeer>()
+    let occupied = Vec.filled<bool>(LIVE_MAX_PEERS, false)
     while !inbox.is_closed() {
         let idle = true
         let i = 0u64
         while i < peers.len_linear() {
-            let keep = match (try peers[i].step(jobs)) {
+            let keep = match (try peers[i].step(finals, previews)) {
                 .Ok(alive) => { idle = false; alive }
                 .Err(err) => err.kind is .WouldBlock
             }
             if keep {
                 i += 1u64
             } else if (try peers.swap_remove(i)) is .Ok(peer) {
+                occupied[peer.session.slot] = false
                 LivePeer.close(move peer)
             }
         }
         let wait = if peers.is_empty_linear() { 1_000_000_000u64 } else if idle { 5_000_000u64 } else { 0u64 }
         match inbox.recv_timeout(wait) {
             .Ok(incoming) => {
-                let peer = LivePeer.open(move incoming)
+                // Vector positions change on removal. Keep the backend slot stable until close.
+                let slot = 0u64
+                while slot < LIVE_MAX_PEERS && occupied[slot] { slot += 1 }
+                let peer = LivePeer.open(move incoming, slot)
                 if peers.len_linear() >= LIVE_MAX_PEERS {
                     // Best-effort 1013 (Try Again Later) before releasing the excess socket.
                     std.sys.Net.send(peer.fd, b"\x88\x02\x03\xf5") ?? ()
                     LivePeer.close(move peer)
                 } else {
+                    occupied[slot] = true
                     peers.push_linear(move peer)
                 }
             }
