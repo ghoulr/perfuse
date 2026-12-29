@@ -1,6 +1,6 @@
 namespace core
 
-priv layer FakeRunner: ModelRunner {
+priv layer FakeRunnerWeights: QwenLoader {
     fn init_model(meta: ModelMeta) -> u64 fails { EngineError } {
         if meta.config.vocab_size == 0u32 {
             fail EngineError.InvalidConfig { msg: "empty vocab" }
@@ -12,6 +12,16 @@ priv layer FakeRunner: ModelRunner {
 
     fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { EngineError } {}
 
+    fn destroy_model(_h: u64) {}
+}
+
+priv layer FakeRunner: ModelRunner needs { QwenLoader, std.sys.Fs } {
+    fn inspect_model(dir: str, options: ModelOptions) -> ModelMeta fails { EngineError } {
+        inspect_model_meta(dir, options)?
+    }
+    fn load_model(move meta: ModelMeta, req: LoadRequest) -> LoadedModel fails { EngineError } {
+        load_qwen_model(move meta, req)?
+    }
     fn submit_step(_h: u64, _batch: StepBatch) -> u32 fails { EngineError } {
         fail EngineError.Backend { msg: "unused in FakeRunner" }
     }
@@ -46,7 +56,7 @@ priv fn write_shard(path: str, name: str) needs { std.sys.Fs } fails { std.sys.I
 }
 
 test "each indexed tensor must live in exactly the declared shard" {
-    provide { std.sys.Host, FakeRunner } {
+    provide { std.sys.Host, FakeRunnerWeights, FakeRunner } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let index = dir.join("model.safetensors.index.json")?
@@ -227,7 +237,7 @@ priv struct MtpCoreState {
     return_count: u32 = 2u32
 }
 
-priv layer MtpCoreRunner(st: std.sync.Shared<std.sync.Mutex<MtpCoreState>>): ModelRunner {
+priv layer MtpCoreRunnerWeights(st: std.sync.Shared<std.sync.Mutex<MtpCoreState>>): QwenLoader {
     fn init_model(_meta: ModelMeta) -> u64 fails { EngineError } {
         std.sync.Shared.with_mutex(st, { mut s => s.events.push("init") })
         77u64
@@ -242,6 +252,16 @@ priv layer MtpCoreRunner(st: std.sync.Shared<std.sync.Mutex<MtpCoreState>>): Mod
     }
     fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { EngineError } {
         std.sync.Shared.with_mutex(st, { mut s => s.events.push("finalize") })
+    }
+    fn destroy_model(_h: u64) {}
+}
+
+priv layer MtpCoreRunner(st: std.sync.Shared<std.sync.Mutex<MtpCoreState>>): ModelRunner needs { QwenLoader, std.sys.Fs } {
+    fn inspect_model(dir: str, options: ModelOptions) -> ModelMeta fails { EngineError } {
+        inspect_model_meta(dir, options)?
+    }
+    fn load_model(move meta: ModelMeta, req: LoadRequest) -> LoadedModel fails { EngineError } {
+        load_qwen_model(move meta, req)?
     }
     fn submit_step(_h: u64, _batch: StepBatch) -> u32 fails { EngineError } { 0u32 }
     fn collect_step(_h: u64, _slot: u32, mut _out_tokens: [u32]) fails { EngineError } {}
@@ -274,7 +294,7 @@ priv layer MtpCoreRunner(st: std.sync.Shared<std.sync.Mutex<MtpCoreState>>): Mod
 test "from_dir configures Qwen4 MTP rounds before weight load, rejects non-Qwen4, and validates bounds" {
     let st = std.sync.Shared.new_mutex(MtpCoreState {})
     defer std.sync.Shared.release_mutex(move st)
-    provide { std.sys.Host, MtpCoreRunner(st) } {
+    provide { std.sys.Host, MtpCoreRunnerWeights(st), MtpCoreRunner(st) } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
 
@@ -525,13 +545,13 @@ test "gpu_kv_blocks auto tiering policy and fast-fail validation" {
     let model_full = LoadedModel.from_handle(3u64, move q4_int4, 16384u32, KV_BLOCK_SIZE)
     assert !model_full.is_tiered_kv()
     assert model_full.effective_gpu_kv_blocks() == 16384u32
-    provide { FakeRunner } {
+    provide { std.sys.Host, FakeRunnerWeights, FakeRunner } {
         LoadedModel.close(move model)
         LoadedModel.close(move model_full)
     }
 }
 
-priv fn assert_qwen4_features_rejected(dir: str) needs { std.sys.Fs, ModelRunner } {
+priv fn assert_qwen4_features_rejected(dir: str) needs { ModelRunner } {
     for prefill in [PrefillPrecision.Native, PrefillPrecision.Int8] {
         let offload = if prefill == .Native { OffloadPolicy.Fixed(1024u32) } else { OffloadPolicy.Fixed(0u32) }
         match try LoadedModel.from_dir(dir, 64u32, 4u32, 16u32, ModelOptions {}, "", .Fp16, offload, MtpConfig {}, 0u32, prefill) {
@@ -543,7 +563,7 @@ priv fn assert_qwen4_features_rejected(dir: str) needs { std.sys.Fs, ModelRunner
 }
 
 test "offload and INT8 prefill reject non-Qwen4 or non-EXL3 checkpoints" {
-    provide { std.sys.Host, FakeRunner } {
+    provide { std.sys.Host, FakeRunnerWeights, FakeRunner } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let cfg_path = dir.join("config.json")?
@@ -1602,7 +1622,7 @@ priv struct DFlash2CoreState {
     configured_wide_suffix: bool = false
 }
 
-priv layer DFlash2CoreRunner(st: std.sync.Shared<std.sync.Mutex<DFlash2CoreState>>): ModelRunner {
+priv layer DFlash2CoreRunnerWeights(st: std.sync.Shared<std.sync.Mutex<DFlash2CoreState>>): QwenLoader {
     fn init_model(_meta: ModelMeta) -> u64 fails { EngineError } {
         std.sync.Shared.with_mutex(st, { mut s => s.events.push("init") })
         88u64
@@ -1637,16 +1657,13 @@ priv layer DFlash2CoreRunner(st: std.sync.Shared<std.sync.Mutex<DFlash2CoreState
     fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { EngineError } {
         std.sync.Shared.with_mutex(st, { mut s => s.events.push("finalize") })
     }
-    fn submit_step(_h: u64, _batch: StepBatch) -> u32 fails { EngineError } { 0u32 }
-    fn collect_step(_h: u64, _slot: u32, mut _out_tokens: [u32]) fails { EngineError } {}
-    fn release_seq(_h: u64, _seq_id: u64) {}
     fn destroy_model(_h: u64) {}
 }
 
 test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips target mtp.* weights, and keeps EAGLE3 fallback" {
     let st = std.sync.Shared.new_mutex(DFlash2CoreState {})
     defer std.sync.Shared.release_mutex(move st)
-    provide { std.sys.Host, DFlash2CoreRunner(st) } {
+    provide { std.sys.Host, DFlash2CoreRunnerWeights(st), FakeRunner } {
         let target_dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move target_dir)
         let draft_dir = std.r#test.TempDir.new()?
@@ -1692,8 +1709,8 @@ test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips 
             .Fp16, .Fixed(0u32), MtpConfig { wide_suffix: true },
         )?
         defer LoadedModel.close(move m_df)
-        assert m_df.is_dflash2() && !m_df.mtp_rounds && m_df.speculative_rounds()
-        assert m_df.dflash2_block_drafts == 7u32
+        assert m_df.speculation.full_width_single && !m_df.mtp_rounds && m_df.speculative_rounds()
+        assert m_df.speculation.max_drafts == 7u32
         std.sync.Shared.with_mutex(st, { s =>
             assert s.events.len() == 7u64
             assert s.events[0] == "init"
@@ -1730,7 +1747,7 @@ test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips 
         })
         let m_plain = LoadedModel.from_dir(target_dir.path(), 64u32, 8u32, 16u32)?
         defer LoadedModel.close(move m_plain)
-        assert !m_plain.is_dflash2() && !m_plain.mtp_rounds && !m_plain.speculative_rounds()
+        assert !m_plain.mtp_rounds && !m_plain.speculative_rounds()
         std.sync.Shared.with_mutex(st, { s =>
             assert s.target_weights.contains("model.layers.0.weight")
             assert s.target_weights.contains("model.layers.1.ple_embed.weight")
@@ -1745,7 +1762,7 @@ test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips 
         })
         let m_mtp = LoadedModel.from_dir(target_dir.path(), 64u32, 8u32, 16u32, ModelOptions {}, "mtp")?
         defer LoadedModel.close(move m_mtp)
-        assert !m_mtp.is_dflash2() && m_mtp.mtp_rounds && m_mtp.speculative_rounds()
+        assert m_mtp.mtp_rounds && m_mtp.speculative_rounds()
         std.sync.Shared.with_mutex(st, { s =>
             assert s.target_weights.contains("mtp.layers.0.self_attn.q_proj.weight")
         })
@@ -1786,7 +1803,7 @@ test "from_dir auto-detects DFlash2, loads draft weights before finalize, skips 
         })
         let m_eagle = LoadedModel.from_dir(vl_dir.path(), 64u32, 8u32, 16u32, ModelOptions {}, eagle_dir.path())?
         defer LoadedModel.close(move m_eagle)
-        assert !m_eagle.is_dflash2() && !m_eagle.mtp_rounds && !m_eagle.speculative_rounds()
+        assert !m_eagle.mtp_rounds && !m_eagle.speculative_rounds()
         std.sync.Shared.with_mutex(st, { s =>
             assert s.events.contains("configure_eagle3")
             assert !s.events.contains("configure_dflash2")
@@ -1899,7 +1916,7 @@ test "model config rejects out-of-range EOS/BOS IDs and PLE n-gram multiplicatio
 }
 
 test "LoadedModel.from_meta reuses inspected metadata without re-reading config.json" {
-    provide { std.sys.Host, FakeRunner } {
+    provide { std.sys.Host, FakeRunnerWeights, FakeRunner } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let cfg_path = dir.join("config.json")?
@@ -2003,7 +2020,7 @@ priv struct AutoOffloadState {
     init_offload_mib: u32 = 0u32
 }
 
-priv layer AutoOffloadRunner(st: std.sync.Shared<std.sync.Mutex<AutoOffloadState>>): ModelRunner {
+priv layer AutoOffloadRunnerWeights(st: std.sync.Shared<std.sync.Mutex<AutoOffloadState>>): QwenLoader {
     fn init_model(meta: ModelMeta) -> u64 fails { EngineError } {
         std.sync.Shared.with_mutex(st, { mut s =>
             s.init_offload_mib = meta.offload_mib
@@ -2026,9 +2043,6 @@ priv layer AutoOffloadRunner(st: std.sync.Shared<std.sync.Mutex<AutoOffloadState
     fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { EngineError } {
         std.sync.Shared.with_mutex(st, { mut s => s.events.push("finalize") })
     }
-    fn submit_step(_h: u64, _batch: StepBatch) -> u32 fails { EngineError } { 0u32 }
-    fn collect_step(_h: u64, _slot: u32, mut _out_tokens: [u32]) fails { EngineError } {}
-    fn release_seq(_h: u64, _seq_id: u64) {}
     fn destroy_model(_h: u64) {}
 }
 
@@ -2169,7 +2183,7 @@ test "LoadedModel auto offload invokes embed-only hook on tight VRAM and preserv
         // 1. Tight VRAM + Auto -> configures embed-only offload after MTP and BEFORE load_weight.
         let st_tight = std.sync.Shared.new_mutex(AutoOffloadState { free_vram: .Some(512u64 * MIB_BYTES) })
         defer std.sync.Shared.release_mutex(move st_tight)
-        provide { AutoOffloadRunner(st_tight) } {
+        provide { AutoOffloadRunnerWeights(st_tight), FakeRunner } {
             let m = LoadedModel.from_dir(dir.path(), 64u32, 4u32, 16u32, ModelOptions {}, "mtp", .Int4, .Auto)?
             defer LoadedModel.close(move m)
             assert m.offload_placement == .EmbeddingOnly { embed_bytes: 1536u64 * 256u64 * 2u64 }
@@ -2183,7 +2197,7 @@ test "LoadedModel auto offload invokes embed-only hook on tight VRAM and preserv
         // 2. Ample VRAM + Auto -> stays zero-offload without calling embed-only hook.
         let st_ample = std.sync.Shared.new_mutex(AutoOffloadState { free_vram: .Some(16384u64 * MIB_BYTES) })
         defer std.sync.Shared.release_mutex(move st_ample)
-        provide { AutoOffloadRunner(st_ample) } {
+        provide { AutoOffloadRunnerWeights(st_ample), FakeRunner } {
             let m = LoadedModel.from_dir(dir.path(), 64u32, 4u32, 16u32, ModelOptions {}, "", .Int4, .Auto)?
             defer LoadedModel.close(move m)
             assert m.offload_placement == .None
@@ -2195,7 +2209,7 @@ test "LoadedModel auto offload invokes embed-only hook on tight VRAM and preserv
         // 3. Explicit Fixed(N) preserves numeric budget semantics and records FixedMib.
         let st_fixed = std.sync.Shared.new_mutex(AutoOffloadState { free_vram: .Some(512u64 * MIB_BYTES) })
         defer std.sync.Shared.release_mutex(move st_fixed)
-        provide { AutoOffloadRunner(st_fixed) } {
+        provide { AutoOffloadRunnerWeights(st_fixed), FakeRunner } {
             let m = LoadedModel.from_dir(dir.path(), 64u32, 4u32, 16u32, ModelOptions {}, "", .Int4, .Fixed(1024u32))?
             defer LoadedModel.close(move m)
             assert m.offload_placement == .FixedMib { budget_mib: 1024u32 }
@@ -2221,7 +2235,7 @@ test "LoadedModel auto offload invokes embed-only hook on tight VRAM and preserv
         }"#)?
         let st_q3 = std.sync.Shared.new_mutex(AutoOffloadState { free_vram: .Some(1u64 * MIB_BYTES) })
         defer std.sync.Shared.release_mutex(move st_q3)
-        provide { AutoOffloadRunner(st_q3) } {
+        provide { AutoOffloadRunnerWeights(st_q3), FakeRunner } {
             let m = LoadedModel.from_dir(dir.path(), 64u32, 4u32, 16u32, ModelOptions {}, "", .Fp16, .Auto)?
             defer LoadedModel.close(move m)
             assert m.offload_placement == .None

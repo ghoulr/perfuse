@@ -66,8 +66,7 @@ pub fn Request.drop_unused(move req: Request) {
 
 pub const DEFAULT_CONCURRENT: u32 = 16u32
 pub const DEFAULT_HOST_CACHE_TOKENS: u64 = 4194304u64
-pub const DEFAULT_MTP_DRAFTS: u32 = 3u32
-pub const MAX_MTP_DRAFTS: u32 = core.MAX_MTP_DRAFTS
+pub const DEFAULT_DRAFTS: u32 = 3u32
 pub const DEFAULT_IDLE_TRIM_TIMEOUT_US: u64 = 30000000u64
 pub const IDLE_KEEP_SLOTS: u32 = 2u32
 pub const VRAM_CONCURRENCY_RESERVE_BYTES: u64 = 512u64 * 1048576u64
@@ -86,7 +85,7 @@ pub struct Config {
     pub host_cache_tokens: u64 = DEFAULT_HOST_CACHE_TOKENS
     pub max_num_batched_tokens: u32 = 512u32
     /// Speculative draft limit. Zero disables drafting. A confirmed suffix on B == 1 may use a wider round.
-    pub mtp_draft_steps: u32 = MAX_MTP_DRAFTS
+    pub draft_steps: u32 = core.MAX_SPEC_DRAFTS
     pub dynamic_draft: bool = true
     pub record_draft_stats: bool = false
     /// Microseconds of full idle before trimming working pools down to IDLE_KEEP_SLOTS (0 disables).
@@ -922,8 +921,8 @@ priv linear struct SeqState {
     in_pending_ticket: bool = false
     generated_count: u32
     // Accepted drafts per round, in eighths of a token. Start at 1.5 drafts.
-    mtp_recent: u32 = 12u32
-    mtp_full_rounds: u32 = 0u32
+    recent_drafts: u32 = 12u32
+    full_rounds: u32 = 0u32
     suffix_ready: bool = false
     max_new_tokens: u32
     sampling: core.SamplingParams
@@ -3952,11 +3951,6 @@ priv fn drain_pending_step(
 
 /// Computes draft width for a single eligible decoding sequence, capping draft width
 /// near periodic decode anchors so speculative steps deterministically land on aligned anchors.
-/// Single-stream DFlash2 (`dflash2_block_drafts > 0 && allow_wide_suffix`) proposes the full
-/// parallel block width immediately (with 31-token wide suffix override when `suffix_ready`) since
-/// all block slots are generated in one pass and `T <= 8` stays memory-bandwidth-bound; concurrent
-/// DFlash2 (`!allow_wide_suffix`) reuses `dynamic_draft` acceptance adaptation so batch verify rows
-/// `B * (W + 1)` scale with observed yield.
 priv fn seq_spec_draft_width(
     s: SeqState,
     per_seq_budget: u64,
@@ -3964,10 +3958,10 @@ priv fn seq_spec_draft_width(
     capacity: u64,
     cfg: Config,
     allow_wide_suffix: bool,
-    anchor_target: Option<u64> = .None,
-    dflash2_block_drafts: u32 = 0u32,
+    anchor_target: Option<u64>,
+    spec: core.Speculation,
 ) -> u32 {
-    if cfg.mtp_draft_steps == 0u32 || per_seq_budget < 2u64 {
+    if cfg.draft_steps == 0u32 || per_seq_budget < 2u64 {
         return 0u32
     }
     if s.max_new_tokens <= s.generated_count {
@@ -3986,34 +3980,28 @@ priv fn seq_spec_draft_width(
         return 0u32
     }
     let available = std.num.min(rem_gen, std.num.min(capacity - pos, std.num.min(avail_kv_tokens - pos, per_seq_budget)))
-    // Apply periodic decode anchor budget BEFORE wide-suffix eligibility so dynamic speculation
-    // never clamps SUFFIX_DRAFTS (31) into unsupported CUDA AUTO widths 8..30.
+    // History matches use an exact width. Check the anchor budget before selecting one.
     if anchor_target is .Some(target) {
         available = std.num.min(available, target - pos)
     }
     if available < 2u64 {
         return 0u32
     }
-    let ceiling = if dflash2_block_drafts > 0u32 {
-        std.num.min(dflash2_block_drafts, MAX_MTP_DRAFTS)
-    } else {
-        std.num.min(cfg.mtp_draft_steps, MAX_MTP_DRAFTS)
-    }
+    let ceiling = std.num.min(cfg.draft_steps, spec.max_drafts)
     if allow_wide_suffix && cfg.dynamic_draft && s.suffix_ready &&
-        (dflash2_block_drafts > 0u32 || ceiling == MAX_MTP_DRAFTS) &&
-        available > core.SUFFIX_DRAFTS.to_u64() {
-        return core.SUFFIX_DRAFTS
+        ceiling == spec.max_drafts && spec.suffix_drafts > 0u32 && available > spec.suffix_drafts.to_u64() {
+        return spec.suffix_drafts
     }
     let limit = std.num.min(ceiling.to_u64(), available - 1u64)
     if limit == 0u64 { return 0u32 }
-    if !cfg.dynamic_draft || (dflash2_block_drafts > 0u32 && allow_wide_suffix) {
+    if !cfg.dynamic_draft || (spec.full_width_single && allow_wide_suffix) {
         return limit.to_u32()
     }
     // Keep common widths for short tails. Widen on sustained yield or a burst of full matches.
-    let width = if (s.mtp_recent >= 20u32 || s.mtp_full_rounds >= 2u32) && limit == ceiling.to_u64() { ceiling }
-        else if s.mtp_recent > 12u32 { 4u32 }
-        else if s.mtp_recent < 6u32 { 2u32 }
-        else { DEFAULT_MTP_DRAFTS }
+    let width = if (s.recent_drafts >= 20u32 || s.full_rounds >= 2u32) && limit == ceiling.to_u64() { ceiling }
+        else if s.recent_drafts > 12u32 { 4u32 }
+        else if s.recent_drafts < 6u32 { 2u32 }
+        else { DEFAULT_DRAFTS }
     std.num.min(width.to_u64(), limit).to_u32()
 }
 
@@ -4052,7 +4040,7 @@ priv fn select_speculative_members(
     capacity: u64,
     cfg: Config,
 ) -> Vec<u64> {
-    if cfg.mtp_draft_steps == 0u32 || cfg.max_num_batched_tokens < 2u32 {
+    if cfg.draft_steps == 0u32 || cfg.max_num_batched_tokens < 2u32 {
         return []
     }
     let max_members = cfg.max_num_batched_tokens.to_u64() / 2u64
@@ -4094,16 +4082,16 @@ priv fn plan_speculative_widths(
     cache: EngineCache,
     capacity: u64,
     cfg: Config,
-    dflash2_block_drafts: u32 = 0u32,
+    spec: core.Speculation,
 ) -> Vec<u32> {
     let b = members.len()
-    if b == 0u64 || cfg.mtp_draft_steps == 0u32 { return [] }
+    if b == 0u64 || cfg.draft_steps == 0u32 { return [] }
     let per_seq_budget = cfg.max_num_batched_tokens.to_u64() / b
     if per_seq_budget < 2u64 { return [] }
     let bs = cache.block_size.to_u64()
     if members[0] >= running.len() { return [] }
     let allow_wide = b == 1u64 && running[members[0]].grammar.is_none()
-    let uniform_width = b >= 2u64 && (b <= 8u64 || dflash2_block_drafts > 0u32)
+    let uniform_width = b >= 2u64 && b <= spec.uniform_through.to_u64()
 
     // Verify eligibility and compute lower/upper bounds on extra GPU blocks needed so the
     // free-block query stays O(1) in the common case without scanning the Radix Tree.
@@ -4127,12 +4115,9 @@ priv fn plan_speculative_widths(
         if min_blks > held {
             min_extra_needed += min_blks - held
         }
-        let max_w = if allow_wide && s.suffix_ready {
-            core.SUFFIX_DRAFTS.to_u64()
-        } else if dflash2_block_drafts > 0u32 {
-            std.num.min(dflash2_block_drafts, MAX_MTP_DRAFTS).to_u64()
-        } else {
-            std.num.min(cfg.mtp_draft_steps, MAX_MTP_DRAFTS).to_u64()
+        let max_w = std.num.min(cfg.draft_steps, spec.max_drafts).to_u64()
+        if allow_wide && s.suffix_ready {
+            max_w = std.num.max(max_w, spec.suffix_drafts.to_u64())
         }
         let w_cap = std.num.min(max_w, per_seq_budget - 1u64)
         let need_blks = cache.blocks_for_tokens(pos + w_cap + 1u64)
@@ -4146,17 +4131,16 @@ priv fn plan_speculative_widths(
     }
 
     let widths: Vec<u32> = Vec.with_capacity(b)
-    // For batches requiring a uniform width (CUDA Graph B in [2, 8] and all DFlash2 B >= 2),
-    // choose one batch-wide width against total available blocks so sequence order never lets
+    // Choose one batch-wide width against total available blocks so sequence order never lets
     // an earlier sequence consume pages needed by a later sequence.
     if uniform_width {
-        let w_upper = MAX_MTP_DRAFTS
+        let w_upper = spec.max_drafts
         for i in 0u64..b {
             let s = running[members[i]]
             let avail_kv_tokens = (s.effective_block_count() + free_blocks) * bs
             let anchor_target = seq_spec_anchor_target(s, cache)
             let w = seq_spec_draft_width(
-                s, per_seq_budget, avail_kv_tokens, capacity, cfg, false, anchor_target, dflash2_block_drafts,
+                s, per_seq_budget, avail_kv_tokens, capacity, cfg, false, anchor_target, spec,
             )
             if w == 0u32 { return [] }
             if w < w_upper { w_upper = w }
@@ -4183,8 +4167,7 @@ priv fn plan_speculative_widths(
         return widths
     }
 
-    // Single-sequence (including 31-token wide suffix) or non-uniform B > 8 MTP: reserve each
-    // member's 1-draft minimum upfront and distribute surplus blocks across members.
+    // Reserve one draft per member before distributing surplus blocks.
     let surplus_blocks = free_blocks - min_extra_needed
     for i in 0u64..b {
         let s = running[members[i]]
@@ -4195,7 +4178,7 @@ priv fn plan_speculative_widths(
         let avail_kv_tokens = (held + min_extra + surplus_blocks) * bs
         let anchor_target = seq_spec_anchor_target(s, cache)
         let w = seq_spec_draft_width(
-            s, per_seq_budget, avail_kv_tokens, capacity, cfg, allow_wide, anchor_target, dflash2_block_drafts,
+            s, per_seq_budget, avail_kv_tokens, capacity, cfg, allow_wide, anchor_target, spec,
         )
         if w == 0u32 { return [] }
         let need_blks = cache.blocks_for_tokens(pos + w.to_u64() + 1u64)
@@ -4307,9 +4290,8 @@ priv fn run_speculative_round(
         }
     }
 
-    // An all-external round skips the neural proposer. Avoid breaking CUDA
-    // graph replay for a mixed batch containing just one forced continuation.
-    if b == 1u64 && running[members[0]].grammar.is_some() {
+    // Only skip the proposer when every draft in the round is forced.
+    if model.speculation.external_proposals && b == 1u64 && running[members[0]].grammar.is_some() {
         let idx = members[0]
         let g = std.mem.replace(mut running[idx].grammar, Option<grammar.Matcher>.None)
         if move g is .Some(m) {
@@ -4532,12 +4514,12 @@ priv fn run_speculative_round(
 
         if move cur is .Some(seq) {
             let accepted = if count > 0u64 { (count - 1u64).to_u32() } else { 0u32 }
-            seq.mtp_full_rounds = if accepted == drafts && drafts >= DEFAULT_MTP_DRAFTS {
-                seq.mtp_full_rounds + 1u32
+            seq.full_rounds = if accepted == drafts && drafts >= DEFAULT_DRAFTS {
+                seq.full_rounds + 1u32
             } else {
                 0u32
             }
-            seq.mtp_recent = seq.mtp_recent - (seq.mtp_recent + 4u32) / 8u32 + std.num.min(accepted, MAX_MTP_DRAFTS)
+            seq.recent_drafts = seq.recent_drafts - (seq.recent_drafts + 4u32) / 8u32 + std.num.min(accepted, model.speculation.max_drafts)
             seq.suffix_ready = suffix_ok
             seq.prev_computed = pos.to_u32()
             seq.num_computed = (pos + count).to_u32()
@@ -4782,7 +4764,7 @@ priv fn step_once(
     let wait_us = decode_wait_us(history)
     let decode_due = decode_due_after_chunk(wait_us, work, estimate, step_budget)
     // Both modes use the main model. Drain only when switching to a round.
-    if model.speculative_rounds() && cfg.mtp_draft_steps > 0u32 && cap >= 2u64 &&
+    if model.speculative_rounds() && cfg.draft_steps > 0u32 && cap >= 2u64 &&
         prefer_round(work, history, estimate, step_budget, decode_due) {
         let switch_start = if (work.isolated && had_pending) || Notifier.trace_plans() { Notifier.schedule_now_ns() } else { 0u64 }
         let drained_woke = false
@@ -4798,7 +4780,7 @@ priv fn step_once(
             if drained_woke || flushed { Notifier.wake() }
         }
         let members = select_speculative_members(running, cache, capacity, cfg)
-        let widths = plan_speculative_widths(running, members.view_of(), cache, capacity, cfg, model.dflash2_block_drafts)
+        let widths = plan_speculative_widths(running, members.view_of(), cache, capacity, cfg, model.speculation)
         if !widths.is_empty() {
             let start = Notifier.schedule_now_ns()
             let ran = run_speculative_round(

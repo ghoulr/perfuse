@@ -48,7 +48,7 @@ priv fn next_work(
             w.decode_kv += pos
             if candidate {
                 w.candidates += 1u64
-                w.draft_gain_eighths += s.mtp_recent.to_u64()
+                w.draft_gain_eighths += s.recent_drafts.to_u64()
             }
         } else if can_advance(s, capacity) {
             let end = ready_prefill_end(s, pos, cache)

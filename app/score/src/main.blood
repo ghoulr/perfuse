@@ -39,7 +39,7 @@ priv fn score(model: core.LoadedModel, tokens: Vec<u32>)
 }
 
 priv fn run(args: Vec<str>)
-    needs { std.sys.Fs, std.sys.Stdio, core.ModelRunner, backend_cuda.ScoreFfi, backend_cuda.CudaFfi }
+    needs { std.sys.Stdio, core.ModelRunner, backend_cuda.ScoreFfi, backend_cuda.CudaFfi }
     fails { core.EngineError, std.json.Bad, std.sys.IoError } {
     if args.len() != 2 {
         fail core.EngineError.InvalidConfig { msg: "usage: score MODEL_DIR '[token_id,...]' > logits.bin" }

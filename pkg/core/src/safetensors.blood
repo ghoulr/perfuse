@@ -187,7 +187,7 @@ priv fn load_shard(
     indexed: bool,
     mut names: Map<str, str>,
     mode: WeightLoadMode,
-) needs { std.sys.Fs, ModelRunner } fails { EngineError } {
+) needs { std.sys.Fs, QwenLoader } fails { EngineError } {
     let file = SafetensorsFile.open(std.path.join(dir, shard))?
     defer SafetensorsFile.close(move file)
     for entry in file.tensors {
@@ -207,13 +207,13 @@ priv fn load_shard(
                 let prefix = "model.language_model."
                 if strip_lm_prefix && entry.name.starts_with(prefix) {
                     let name = "model.${entry.name[prefix.len()..entry.name.len()]}"
-                    ModelRunner.load_weight(handle, name, entry.dtype, entry.shape.view_of(), file.tensor_bytes(entry))?
+                    QwenLoader.load_weight(handle, name, entry.dtype, entry.shape.view_of(), file.tensor_bytes(entry))?
                 } else {
-                    ModelRunner.load_weight(handle, entry.name, entry.dtype, entry.shape.view_of(), file.tensor_bytes(entry))?
+                    QwenLoader.load_weight(handle, entry.name, entry.dtype, entry.shape.view_of(), file.tensor_bytes(entry))?
                 }
             }
             .DFlash2 => {
-                ModelRunner.load_dflash2_weight(handle, entry.name, entry.dtype, entry.shape.view_of(), file.tensor_bytes(entry))?
+                QwenLoader.load_dflash2_weight(handle, entry.name, entry.dtype, entry.shape.view_of(), file.tensor_bytes(entry))?
             }
         }
     }
@@ -397,7 +397,7 @@ priv fn is_exl3_quantization(raw: str) -> bool fails { EngineError } {
     }
 }
 
-priv fn load_weights_dir(handle: u64, dir: str, mode: WeightLoadMode) needs { std.sys.Fs, ModelRunner } fails { EngineError } {
+priv fn load_weights_dir(handle: u64, dir: str, mode: WeightLoadMode) needs { std.sys.Fs, QwenLoader } fails { EngineError } {
     let path = std.path.join(dir, "model.safetensors.index.json")
     let names: Map<str, str> = Map.new()
     if !file_exists(path)? {
@@ -418,7 +418,7 @@ priv fn load_weights(
     dir: str,
     vl: bool,
     load_mtp_weights: bool = true,
-) needs { std.sys.Fs, ModelRunner } fails { EngineError } {
+) needs { std.sys.Fs, QwenLoader } fails { EngineError } {
     load_weights_dir(handle, dir, .Target { strip_lm_prefix: vl, load_mtp: load_mtp_weights })?
 }
 
@@ -652,12 +652,12 @@ priv fn load_draft_dir(
     dir: str,
     target: ModelMeta,
     mtp_config: MtpConfig,
-) -> u32 needs { std.sys.Fs, ModelRunner } fails { EngineError } {
+) -> u32 needs { std.sys.Fs, QwenLoader } fails { EngineError } {
     let path = std.path.join(dir, "config.json")
     let text = read_json(path)?
     if parse_is_dflash2(text, path)? {
         let df_cfg = parse_dflash2_config(text, path, target)?
-        ModelRunner.configure_dflash2(handle, df_cfg, mtp_config)?
+        QwenLoader.configure_dflash2(handle, df_cfg, mtp_config)?
         load_weights_dir(handle, dir, .DFlash2)?
         return df_cfg.block_size - 1u32
     }
@@ -665,13 +665,13 @@ priv fn load_draft_dir(
         fail EngineError.InvalidConfig { msg: "EAGLE3 requires a Qwen3-VL target" }
     }
     let vocab = eagle_vocab(text, target.config)?
-    ModelRunner.configure_draft(handle, vocab)?
+    QwenLoader.configure_draft(handle, vocab)?
     let file = SafetensorsFile.open(std.path.join(dir, "model.safetensors"))?
     defer SafetensorsFile.close(move file)
     for entry in file.tensors {
         if entry.name == "t2d" { continue }
         let name = "draft.${entry.name}"
-        ModelRunner.load_weight(handle, name, entry.dtype, entry.shape.view_of(), file.tensor_bytes(entry))?
+        QwenLoader.load_weight(handle, name, entry.dtype, entry.shape.view_of(), file.tensor_bytes(entry))?
     }
     0u32
 }
@@ -1010,7 +1010,9 @@ pub fn inspect_model_meta(
     model_dir: str,
     options: ModelOptions = ModelOptions {},
 ) -> ModelMeta needs { std.sys.Fs } fails { EngineError } {
-    load_config_json(std.path.join(model_dir, "config.json"), 1u32, options)?
+    let meta = load_config_json(std.path.join(model_dir, "config.json"), 1u32, options)?
+    meta.architecture = .Some(meta.resolve_arch_spec()?)
+    meta
 }
 
 /// Appends any additional `eos_token_id` entries from `generation_config.json` (int or array).

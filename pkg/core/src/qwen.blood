@@ -1,0 +1,179 @@
+namespace core
+
+/// Tensor sink for the Qwen safetensors adapter. Other runners never need these operations.
+pub service QwenLoader {
+    fn init_model(meta: ModelMeta) -> u64 fails { EngineError }
+    fn device_free_vram(_handle: u64) -> Option<u64> fails { EngineError } { .None }
+    fn configure_qwen4_embed_offload(_handle: u64) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "--offload-mib auto requires the CUDA backend" }
+    }
+    fn configure_draft(_handle: u64, _vocab_size: u32) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "speculative decoding requires the CUDA backend" }
+    }
+    fn configure_qwen4_mtp_rounds(_handle: u64, _config: MtpConfig) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "Qwen4 MTP rounds require the CUDA backend" }
+    }
+    fn configure_dflash2(_handle: u64, _config: DFlash2Config, _mtp_config: MtpConfig) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "DFlash2 speculative decoding requires the CUDA backend" }
+    }
+    fn load_dflash2_weight(_handle: u64, _name: [u8], _dtype: DType, _shape: [i64], _data: [u8]) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "DFlash2 speculative decoding requires the CUDA backend" }
+    }
+    fn load_weight(handle: u64, name: [u8], dtype: DType, shape: [i64], data: [u8]) fails { EngineError }
+    fn finalize_model(handle: u64, num_kv_blocks: u32, block_size: u32) fails { EngineError }
+    fn supports_images(_handle: u64) -> bool { false }
+    fn supports_grouped_prefill(_handle: u64) -> bool { false }
+    fn destroy_model(handle: u64)
+}
+
+pub fn load_qwen_model(
+    move base_meta: ModelMeta,
+    request: LoadRequest,
+) -> LoadedModel needs { std.sys.Fs, QwenLoader } fails { EngineError } {
+    let meta = move base_meta
+    let caps = meta.resolve_capabilities()?
+    let offload_placement = prepare_qwen_options(mut meta, caps, request)?
+    let gen_config_path = std.path.join(meta.model_dir, "generation_config.json")
+    merge_generation_config(gen_config_path, mut meta)?
+    let handle = QwenLoader.init_model(meta)?
+    errdefer QwenLoader.destroy_model(handle)
+    if request.enable_vision && !QwenLoader.supports_images(handle) {
+        fail EngineError.InvalidConfig { msg: "--vision requires a CUDA backend built with nvJPEG" }
+    }
+
+    let mtp = request.draft_model == "mtp"
+    let block_drafts = 0u32
+    if mtp {
+        if caps.speculative != .NativeMtp {
+            fail EngineError.InvalidConfig { msg: "--mtp requires a model with native MTP support" }
+        }
+        QwenLoader.configure_qwen4_mtp_rounds(handle, request.draft_config)?
+    } else if request.draft_model == "ngram" {
+        QwenLoader.configure_draft(handle, 0u32)?
+    } else if !request.draft_model.is_empty() {
+        block_drafts = load_draft_dir(handle, request.draft_model, meta, request.draft_config)?
+    }
+    let speculation = qwen_speculation(mtp, block_drafts, request.draft_config)
+    if request.offload == .Auto && caps.supports_weight_offload {
+        offload_placement = auto_offload(handle, meta, request, caps.has_aux_weights, mtp, speculation.max_drafts > 0u32)?
+    }
+    load_weights(handle, meta.model_dir, caps.has_aux_weights, mtp)?
+    QwenLoader.finalize_model(handle, request.num_kv_blocks, request.block_size)?
+    LoadedModel {
+        handle, meta, num_kv_blocks: request.num_kv_blocks, block_size: request.block_size,
+        mtp_rounds: mtp, speculation, offload_placement,
+        draft_label: if block_drafts > 0u32 { "spec=dflash2(block=${block_drafts + 1u32})" } else { "" },
+        grouped_prefill: QwenLoader.supports_grouped_prefill(handle),
+    }
+}
+
+priv fn prepare_qwen_options(
+    mut meta: ModelMeta, caps: ModelCapabilities, request: LoadRequest,
+) -> OffloadPlacement fails { EngineError } {
+    let int8_prefill = request.prefill == .Int8
+    if int8_prefill && !caps.supports_int8_prefill {
+        fail EngineError.InvalidConfig { msg: "--int8-prefill is only supported for Qwen4 EXL3 models" }
+    }
+    meta.config.int8_prefill = if int8_prefill { 1u8 } else { 0u8 }
+    meta.offload_mib = 0u32
+    meta.max_batched_tokens = 0u32
+    let .Fixed(budget_mib) = request.offload else { return .None }
+    if budget_mib == 0u32 { return .None }
+    if !caps.supports_weight_offload {
+        fail EngineError.InvalidConfig { msg: "--offload-mib is only supported for Qwen4 EXL3 models" }
+    }
+    meta.offload_mib = budget_mib
+    let limit = if request.max_batched_tokens == 0u32 { meta.config.max_seq_len } else { request.max_batched_tokens }
+    let capacity = request.num_kv_blocks.to_u64() * request.block_size.to_u64()
+    meta.max_batched_tokens = std.num.min(limit.to_u64(), capacity).to_u32()
+    .FixedMib { budget_mib }
+}
+
+priv fn auto_offload(
+    handle: u64, meta: ModelMeta, request: LoadRequest, has_aux_weights: bool, mtp: bool, speculative: bool,
+) -> OffloadPlacement needs { std.sys.Fs, QwenLoader } fails { EngineError } {
+    let .Some(free_vram) = QwenLoader.device_free_vram(handle)? else { return .None }
+    let embed_bytes = meta.qwen4_input_embedding_bytes()?
+    let weight_bytes = estimate_qwen4_target_weight_bytes(meta.model_dir, has_aux_weights, mtp, request.enable_vision)?
+    let gpu_blocks = meta.resolve_gpu_kv_blocks(request.num_kv_blocks)?
+    let required_vram = estimate_qwen4_gpu_footprint_bytes(
+        meta, weight_bytes, request.num_kv_blocks, request.block_size,
+        if gpu_blocks > 0u32 { gpu_blocks } else { request.num_kv_blocks },
+        mtp, speculative, request.enable_vision,
+    )
+    if !should_auto_offload_qwen4_embedding(free_vram, required_vram) { return .None }
+    QwenLoader.configure_qwen4_embed_offload(handle)?
+    .EmbeddingOnly { embed_bytes }
+}
+
+/// CUDA can replay equal-width native batches up to eight lanes. Block proposals
+/// require a common width for all batches and fill a single sequence in one pass.
+pub fn qwen_speculation(mtp: bool, block_drafts: u32, config: MtpConfig) -> Speculation {
+    if !mtp && block_drafts == 0u32 { return Speculation {} }
+    Speculation {
+        max_drafts: if mtp { MAX_MTP_DRAFTS } else { block_drafts },
+        suffix_drafts: if config.wide_suffix { SUFFIX_DRAFTS } else { 0u32 },
+        full_width_single: !mtp,
+        uniform_through: if mtp { 8u32 } else { std.u32.MAX },
+        external_proposals: true,
+    }
+}
+
+priv fn qwen_arch_spec(m: ModelMeta, is_exl3: bool) -> ArchSpec {
+    let has_vision = m.vision.is_some()
+    let has_hybrid = m.qwen4.is_some()
+    let supports_int4_kv = has_hybrid && m.config.head_dim == 256u32
+    let supports_exl3 = has_hybrid && is_exl3
+
+    let selector_kind = BlockSelectorKind.Dense
+    let select_granularity = 0u32
+    let index_bytes_per_token = 0u64
+    let state_mode = PrefixStateMode.PureKv
+    let tail_context_tokens = 0u64
+
+    if m.qwen4 is .Some(q4) {
+        state_mode = PrefixStateMode.RecurrentAnchor
+        if q4.ple_layer_idx >= 0i32 && q4.ngram_size > 1u32 {
+            tail_context_tokens = (q4.ngram_size - 1u32).to_u64()
+        }
+        let full_layers = popcount_u64(q4.layer_is_full_mask)
+        if q4.indexer_compress_ratio > 0u32 && q4.indexer_head_dim > 0u32 &&
+            q4.indexer_kv_heads > 0u32 && full_layers > 0u64 {
+            selector_kind = BlockSelectorKind.QsaSparse
+            select_granularity = q4.indexer_compress_ratio
+            // 8-bit sparse index entry per compressed pool: kv_heads * (head_dim + 2-byte scale)
+            // across full-attention layers, rounded up to whole bytes per token (~325 B/tok for 10 full layers).
+            let pool_bytes = q4.indexer_kv_heads.to_u64() * (q4.indexer_head_dim.to_u64() + 2u64)
+            let cr = q4.indexer_compress_ratio.to_u64()
+            index_bytes_per_token = (full_layers * pool_bytes + cr - 1u64) / cr
+        }
+    }
+
+    let chat_protocol = if has_hybrid {
+        ChatProtocolKind.Qwen4XmlTools
+    } else {
+        ChatProtocolKind.Qwen3ChatML
+    }
+    let speculative = if has_hybrid {
+        SpeculativeKind.NativeMtp
+    } else {
+        SpeculativeKind.None
+    }
+
+    ArchSpec {
+        default_model_id: if has_hybrid { "qwen4-35b-a3b" } else if has_vision { "qwen3-vl" } else { "qwen3" },
+        selector_kind,
+        select_granularity,
+        index_bytes_per_token,
+        state_mode,
+        tail_context_tokens,
+        supports_int4_kv,
+        supports_tiered_kv: supports_int4_kv,
+        supports_int8_prefill: supports_exl3,
+        supports_weight_offload: supports_exl3,
+        speculative,
+        has_aux_weights: has_vision || has_hybrid,
+        has_vision,
+        chat_protocol,
+    }
+}

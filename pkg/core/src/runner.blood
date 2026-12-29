@@ -237,29 +237,40 @@ pub linear struct KvTransferTicket {
     priv op_id: u64
 }
 
+/// Resolved limits of the active proposer. A zero maximum disables explicit rounds.
+@derive(Copy, Eq)
+pub struct Speculation {
+    pub max_drafts: u32 = 0u32
+    /// Exact, optional history-match width for one unconstrained sequence.
+    pub suffix_drafts: u32 = 0u32
+    pub full_width_single: bool = false
+    /// Batches of 2 through this size share a width. Use u32.MAX for all batches.
+    pub uniform_through: u32 = 0u32
+    pub external_proposals: bool = false
+}
+
+pub struct LoadRequest {
+    pub num_kv_blocks: u32
+    pub block_size: u32
+    pub draft_model: str = ""
+    pub offload: OffloadPolicy = .Fixed(0u32)
+    pub enable_vision: bool = false
+    pub draft_config: MtpConfig = MtpConfig {}
+    pub max_batched_tokens: u32 = 0u32
+    pub prefill: PrefillPrecision = .Native
+}
+
 pub service ModelRunner {
-    fn init_model(meta: ModelMeta) -> u64 fails { EngineError }
-    fn device_free_vram(_handle: u64) -> Option<u64> fails { EngineError } { .None }
-    fn configure_qwen4_embed_offload(_handle: u64) fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "--offload-mib auto requires the CUDA backend" }
+    /// Inspect before sizing the KV pool. The runner owns the model format and all file I/O.
+    fn inspect_model(_dir: str, _options: ModelOptions) -> ModelMeta fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "this backend does not support model inspection" }
     }
-    fn configure_draft(_handle: u64, _vocab_size: u32) fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "speculative decoding requires the CUDA backend" }
+    /// Transfer a fully initialized model to the caller, cleaning up on any failure.
+    fn load_model(move _meta: ModelMeta, _request: LoadRequest) -> LoadedModel fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "this backend does not support model loading" }
     }
-    fn configure_qwen4_mtp_rounds(_handle: u64, _config: MtpConfig) fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "Qwen4 MTP rounds require the CUDA backend" }
-    }
-    fn configure_dflash2(_handle: u64, _config: DFlash2Config, _mtp_config: MtpConfig) fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "DFlash2 speculative decoding requires the CUDA backend" }
-    }
-    fn load_dflash2_weight(_handle: u64, _name: [u8], _dtype: DType, _shape: [i64], _data: [u8]) fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "DFlash2 speculative decoding requires the CUDA backend" }
-    }
-    fn load_weight(handle: u64, name: [u8], dtype: DType, shape: [i64], data: [u8]) fails { EngineError }
-    fn finalize_model(handle: u64, num_kv_blocks: u32, block_size: u32) fails { EngineError }
     fn is_healthy(_handle: u64) -> bool { true }
     fn supports_state_pool(_handle: u64) -> bool { false }
-    fn supports_grouped_prefill(_handle: u64) -> bool { false }
     fn supports_images(_handle: u64) -> bool { false }
     fn vision_workspace_growth(_handle: u64, _tokens: u32) -> u64 { 0u64 }
     fn can_encode_image(_handle: u64) -> bool fails { EngineError } { true }
@@ -293,21 +304,21 @@ pub service ModelRunner {
         _blocks: [i32],
         _drafts: u32,
     ) -> u32 fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "Qwen4 MTP rounds require the CUDA backend" }
+        fail EngineError.InvalidConfig { msg: "this backend does not support native MTP rounds" }
     }
     fn collect_mtp_round(
         _handle: u64,
         _slot: u32,
         mut _out_tokens: [u32],
     ) -> MtpResult fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "Qwen4 MTP rounds require the CUDA backend" }
+        fail EngineError.InvalidConfig { msg: "this backend does not support native MTP rounds" }
     }
     fn submit_speculative_round(
         _handle: u64,
         _batch: SpecRoundBatch,
         mut _proposals: [u32],
     ) -> u32 fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "general speculative rounds require the CUDA backend" }
+        fail EngineError.InvalidConfig { msg: "general speculative rounds are unsupported by this backend" }
     }
     fn collect_speculative_round(
         _handle: u64,
@@ -317,16 +328,16 @@ pub service ModelRunner {
         mut _out_counts: [u32],
         mut _out_suffix_ready: [u32],
     ) fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "general speculative rounds require the CUDA backend" }
+        fail EngineError.InvalidConfig { msg: "general speculative rounds are unsupported by this backend" }
     }
     fn configure_hidden_export(_handle: u64, _layer_mask: u64) fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "hidden export requires the CUDA backend" }
+        fail EngineError.InvalidConfig { msg: "hidden export is unsupported by this backend" }
     }
     fn configure_state_pool(_handle: u64, _config: StatePoolConfig) fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "unified state cache pool requires the CUDA backend" }
+        fail EngineError.InvalidConfig { msg: "unified state cache pool is unsupported by this backend" }
     }
     fn state_pool_info(_handle: u64) -> StatePoolInfo fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "unified state cache pool requires the CUDA backend" }
+        fail EngineError.InvalidConfig { msg: "unified state cache pool is unsupported by this backend" }
     }
     fn save_checkpoint(
         _handle: u64,
@@ -334,7 +345,7 @@ pub service ModelRunner {
         _prefix_len: u32,
         _tail_tokens: [u32],
     ) -> u64 fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "multi-checkpoint state cache requires the CUDA backend" }
+        fail EngineError.InvalidConfig { msg: "multi-checkpoint state cache is unsupported by this backend" }
     }
     fn restore_checkpoint(
         _handle: u64,
@@ -343,19 +354,19 @@ pub service ModelRunner {
         _prefix_len: u32,
         _tail_tokens: [u32],
     ) fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "multi-checkpoint state cache requires the CUDA backend" }
+        fail EngineError.InvalidConfig { msg: "multi-checkpoint state cache is unsupported by this backend" }
     }
     fn offload_checkpoint_async(_handle: u64, _ckpt_id: u64) -> bool fails { EngineError } {
         false
     }
     fn load_checkpoint_async(_handle: u64, _ckpt_id: u64) fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "multi-checkpoint state cache requires the CUDA backend" }
+        fail EngineError.InvalidConfig { msg: "multi-checkpoint state cache is unsupported by this backend" }
     }
     fn poll_checkpoint(_handle: u64, _ckpt_id: u64) -> TransferStatus fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "multi-checkpoint state cache requires the CUDA backend" }
+        fail EngineError.InvalidConfig { msg: "multi-checkpoint state cache is unsupported by this backend" }
     }
     fn sync_checkpoint(_handle: u64, _ckpt_id: u64) -> TransferStatus fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "multi-checkpoint state cache requires the CUDA backend" }
+        fail EngineError.InvalidConfig { msg: "multi-checkpoint state cache is unsupported by this backend" }
     }
     fn free_checkpoint(_handle: u64, _ckpt_id: u64) {}
     fn trim_checkpoint_gpu_pool(_handle: u64, _keep_free: u32) -> u64 { 0u64 }
@@ -366,7 +377,7 @@ pub service ModelRunner {
         _src_blocks: [u32],
         _dst_blocks: [u32],
     ) fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "KV CoW block copy requires the CUDA backend" }
+        fail EngineError.InvalidConfig { msg: "KV CoW block copy is unsupported by this backend" }
     }
     fn offload_kv_pages_async(
         _handle: u64,
@@ -374,7 +385,7 @@ pub service ModelRunner {
         _host_slots: [u32],
         mut _out_gens: [u64],
     ) -> u64 fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "Strata KV transfer requires the CUDA backend" }
+        fail EngineError.InvalidConfig { msg: "Strata KV transfer is unsupported by this backend" }
     }
     fn load_kv_pages_async(
         _handle: u64,
@@ -382,13 +393,13 @@ pub service ModelRunner {
         _expected_gens: [u64],
         _gpu_blocks: [u32],
     ) -> u64 fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "Strata KV transfer requires the CUDA backend" }
+        fail EngineError.InvalidConfig { msg: "Strata KV transfer is unsupported by this backend" }
     }
     fn poll_kv_transfer(_handle: u64, _op_id: u64) -> i32 fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "Strata KV transfer requires the CUDA backend" }
+        fail EngineError.InvalidConfig { msg: "Strata KV transfer is unsupported by this backend" }
     }
     fn sync_kv_transfer(_handle: u64, _op_id: u64) -> bool fails { EngineError } {
-        fail EngineError.InvalidConfig { msg: "Strata KV transfer requires the CUDA backend" }
+        fail EngineError.InvalidConfig { msg: "Strata KV transfer is unsupported by this backend" }
     }
     fn free_host_kv_slots(_handle: u64, _host_slots: [u32], _expected_gens: [u64]) {}
     fn preempt_seq(handle: u64, seq_id: u64) {
@@ -411,17 +422,14 @@ pub linear struct LoadedModel {
     pub num_kv_blocks: u32
     pub block_size: u32
     pub mtp_rounds: bool = false
-    pub dflash2_block_drafts: u32 = 0u32
+    pub speculation: Speculation = Speculation {}
+    pub draft_label: str = ""
     pub grouped_prefill: bool = false
     pub offload_placement: OffloadPlacement = .None
 }
 
-pub fn LoadedModel.is_dflash2(m: LoadedModel) -> bool {
-    m.dflash2_block_drafts > 0u32
-}
-
 pub fn LoadedModel.speculative_rounds(m: LoadedModel) -> bool {
-    m.mtp_rounds || m.dflash2_block_drafts > 0u32
+    m.speculation.max_drafts > 0u32
 }
 
 @derive(Copy, Eq)
@@ -435,11 +443,10 @@ pub fn LoadedModel.from_handle(
     move meta: ModelMeta,
     num_kv_blocks: u32,
     block_size: u32,
-    mtp_rounds: bool = false,
-    dflash2_block_drafts: u32 = 0u32,
+    speculation: Speculation = Speculation {},
     prefill: PrefillMode = .Standard,
 ) -> LoadedModel {
-    LoadedModel { handle, meta, num_kv_blocks, block_size, mtp_rounds, dflash2_block_drafts, grouped_prefill: prefill == .Grouped }
+    LoadedModel { handle, meta, num_kv_blocks, block_size, speculation, grouped_prefill: prefill == .Grouped }
 }
 
 pub fn LoadedModel.from_meta(
@@ -456,7 +463,7 @@ pub fn LoadedModel.from_meta(
     max_batched_tokens: u32 = 0u32,
     prefill: PrefillPrecision = .Native,
     gpu_kv_blocks: u32 = 0u32,
-) -> LoadedModel needs { std.sys.Fs, ModelRunner } fails { EngineError } {
+) -> LoadedModel needs { ModelRunner } fails { EngineError } {
     if num_kv_blocks == 0u32 || block_size == 0u32 {
         fail EngineError.InvalidConfig { msg: "num_kv_blocks and block_size must be > 0" }
     }
@@ -469,81 +476,16 @@ pub fn LoadedModel.from_meta(
     meta.kv_cache_dtype = kv_cache_dtype
     meta.gpu_kv_blocks = gpu_kv_blocks
     meta.validate_kv_cache_dtype()?
-    let resolved_gpu_blocks = meta.resolve_gpu_kv_blocks(num_kv_blocks)?
-    let caps = meta.resolve_capabilities()?
-    let int8_prefill = prefill == .Int8
-    if int8_prefill && !caps.supports_int8_prefill {
-        fail EngineError.InvalidConfig { msg: "--int8-prefill is only supported for Qwen4 EXL3 models" }
+    let _ = meta.resolve_gpu_kv_blocks(num_kv_blocks)?
+    let model = ModelRunner.load_model(move meta, LoadRequest {
+        num_kv_blocks, block_size, draft_model: draft_model.clone(), offload, enable_vision,
+        draft_config: mtp_config, max_batched_tokens, prefill,
+    })?
+    if model.speculation.max_drafts > MAX_SPEC_DRAFTS || model.speculation.suffix_drafts > MAX_SPEC_DRAFTS {
+        LoadedModel.close(move model)
+        fail EngineError.InvalidConfig { msg: "backend draft width exceeds $MAX_SPEC_DRAFTS" }
     }
-    meta.config.int8_prefill = if int8_prefill { 1u8 } else { 0u8 }
-    let offload_placement = OffloadPlacement.None
-    match offload {
-        .Fixed(offload_mib) => {
-            if offload_mib > 0u32 && !caps.supports_weight_offload {
-                fail EngineError.InvalidConfig { msg: "--offload-mib is only supported for Qwen4 EXL3 models" }
-            }
-            if offload_mib > 0u32 {
-                meta.offload_mib = offload_mib
-                let limit = if max_batched_tokens == 0u32 { max_seq_len } else { max_batched_tokens }
-                meta.max_batched_tokens = std.num.min(limit.to_u64(), num_kv_blocks.to_u64() * block_size.to_u64()).to_u32()
-                offload_placement = .FixedMib { budget_mib: offload_mib }
-            } else {
-                meta.offload_mib = 0u32
-                meta.max_batched_tokens = 0u32
-            }
-        }
-        .Auto => {
-            meta.offload_mib = 0u32
-            meta.max_batched_tokens = 0u32
-        }
-    }
-    let gen_config_path = std.path.join(model_dir, "generation_config.json")
-    merge_generation_config(gen_config_path, mut meta)?
-    let handle = ModelRunner.init_model(meta)?
-    errdefer ModelRunner.destroy_model(handle)
-    if enable_vision && !ModelRunner.supports_images(handle) {
-        fail EngineError.InvalidConfig { msg: "--vision requires a CUDA backend built with nvJPEG" }
-    }
-
-    let mtp_rounds = false
-    let dflash2_block_drafts = 0u32
-    let load_mtp_weights = false
-    if draft_model == "mtp" {
-        if caps.speculative != .NativeMtp {
-            fail EngineError.InvalidConfig { msg: "--mtp requires a model with native MTP support" }
-        }
-        ModelRunner.configure_qwen4_mtp_rounds(handle, mtp_config)?
-        mtp_rounds = true
-        load_mtp_weights = true
-    } else if draft_model == "ngram" {
-        ModelRunner.configure_draft(handle, 0u32)?
-    } else if !draft_model.is_empty() {
-        dflash2_block_drafts = load_draft_dir(handle, draft_model, meta, mtp_config)?
-    }
-    if offload == .Auto && caps.supports_weight_offload {
-        if ModelRunner.device_free_vram(handle)? is .Some(free_vram) {
-            let embed_bytes = meta.qwen4_input_embedding_bytes()?
-            let weight_bytes = estimate_qwen4_target_weight_bytes(
-                model_dir, caps.has_aux_weights, load_mtp_weights, enable_vision,
-            )?
-            let eff_gpu_blocks = if resolved_gpu_blocks > 0u32 { resolved_gpu_blocks } else { num_kv_blocks }
-            let required_vram = estimate_qwen4_gpu_footprint_bytes(
-                meta, weight_bytes, num_kv_blocks, block_size, eff_gpu_blocks,
-                load_mtp_weights, mtp_rounds || dflash2_block_drafts > 0u32, enable_vision,
-            )
-            if should_auto_offload_qwen4_embedding(free_vram, required_vram) {
-                ModelRunner.configure_qwen4_embed_offload(handle)?
-                offload_placement = .EmbeddingOnly { embed_bytes }
-            }
-        }
-    }
-    load_weights(handle, model_dir, caps.has_aux_weights, load_mtp_weights)?
-    ModelRunner.finalize_model(handle, num_kv_blocks, block_size)?
-    let grouped_prefill = ModelRunner.supports_grouped_prefill(handle)
-    LoadedModel {
-        handle, meta, num_kv_blocks, block_size, mtp_rounds,
-        dflash2_block_drafts, grouped_prefill, offload_placement,
-    }
+    move model
 }
 
 pub fn LoadedModel.from_dir(
@@ -559,11 +501,11 @@ pub fn LoadedModel.from_dir(
     max_batched_tokens: u32 = 0u32,
     prefill: PrefillPrecision = .Native,
     gpu_kv_blocks: u32 = 0u32,
-) -> LoadedModel needs { std.sys.Fs, ModelRunner } fails { EngineError } {
+) -> LoadedModel needs { ModelRunner } fails { EngineError } {
     if num_kv_blocks == 0u32 || block_size == 0u32 {
         fail EngineError.InvalidConfig { msg: "num_kv_blocks and block_size must be > 0" }
     }
-    let meta = inspect_model_meta(model_dir, options)?
+    let meta = ModelRunner.inspect_model(model_dir, options)?
     LoadedModel.from_meta(
         move meta, model_dir, max_seq_len, num_kv_blocks, block_size,
         draft_model, kv_cache_dtype, offload, options.enable_vision,
