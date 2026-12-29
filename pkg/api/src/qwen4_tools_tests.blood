@@ -83,14 +83,14 @@ test "parse_chat_request parses tools, tool history, null content, and rejects u
     assert req.tools[0].name == "read"
     assert req.tool_choice == .Auto
     assert req.has_tool_history
-    assert req.qwen4_messages.len() == 4u64
-    assert req.qwen4_messages[2].tool_calls.len() == 1u64
-    assert req.qwen4_messages[2].tool_calls[0].id == "call_1"
-    assert req.qwen4_messages[2].tool_calls[0].name == "read"
-    assert req.qwen4_messages[2].tool_calls[0].arguments.len() == 1u64
-    assert req.qwen4_messages[2].tool_calls[0].arguments[0].name == "path"
-    assert req.qwen4_messages[2].tool_calls[0].arguments[0].value_text == "foo.txt"
-    assert req.qwen4_messages[3].tool_call_id == .Some("call_1")
+    assert req.part_messages.len() == 4u64
+    assert req.part_messages[2].tool_calls.len() == 1u64
+    assert req.part_messages[2].tool_calls[0].id == "call_1"
+    assert req.part_messages[2].tool_calls[0].name == "read"
+    assert req.part_messages[2].tool_calls[0].arguments.len() == 1u64
+    assert req.part_messages[2].tool_calls[0].arguments[0].name == "path"
+    assert req.part_messages[2].tool_calls[0].arguments[0].value_text == "foo.txt"
+    assert req.part_messages[3].tool_call_id == .Some("call_1")
 
     // Forced choices require a non-empty tools list.
     let bad_required: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tool_choice":"required"}"#
@@ -128,8 +128,8 @@ test "parse_chat_request parses tools, tool history, null content, and rejects u
 
     let py_sep_args: [u8] = r#"{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{\"nums\":[1,2],\"obj\":{\"a\":1,\"b\":2}}"}}]}]}"#
     let req_py = parse_chat_request(py_sep_args)?
-    assert req_py.qwen4_messages[0].tool_calls[0].arguments[0].value_text == "[1, 2]"
-    assert req_py.qwen4_messages[0].tool_calls[0].arguments[1].value_text == r#"{"a": 1, "b": 2}"#
+    assert req_py.part_messages[0].tool_calls[0].arguments[0].value_text == "[1, 2]"
+    assert req_py.part_messages[0].tool_calls[0].arguments[1].value_text == r#"{"a": 1, "b": 2}"#
 }
 
 test "prompt and compact tool JSON preserve exact numbers, Unicode, and escaped separators" {
@@ -333,7 +333,7 @@ test "loopback HTTP serves Qwen4 non-streaming and streaming tool_calls, tool hi
 
             let t_srv = fork {
                 loopback_run_llm_server(fix, TestLlmServerOpts {
-                    protocol: ChatProtocol.from_kind(.Qwen4XmlTools, false),
+                    protocol: .Qwen4XmlTools,
                     model_id: "qwen4-35b-a3b",
                     defaults: GenerationDefaults {
                         sampling: core.SamplingParams { temperature: 0.75f32 },
@@ -574,7 +574,7 @@ test "HTTP decouples reasoning_content without tools, streams cached_tokens, and
 
             let t_srv = fork {
                 loopback_run_llm_server(fix, TestLlmServerOpts {
-                    protocol: ChatProtocol.from_kind(.Qwen4XmlTools, false),
+                    protocol: .Qwen4XmlTools,
                     model_id: "qwen4-35b-a3b",
                 })
             }
@@ -780,7 +780,7 @@ test "HTTP stop sequence halts thinking with cached_tokens and max_tokens=0 non-
 
             let t_srv = fork {
                 loopback_run_llm_server(fix, TestLlmServerOpts {
-                    protocol: ChatProtocol.from_kind(.Qwen4XmlTools, false),
+                    protocol: .Qwen4XmlTools,
                     model_id: "qwen4-35b-a3b",
                 })
             }

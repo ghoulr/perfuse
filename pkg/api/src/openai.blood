@@ -3,7 +3,7 @@ namespace api
 pub struct ChatRequest {
     pub model: str
     pub messages: Vec<tokenizer.ChatMessage>
-    pub qwen4_messages: Vec<tokenizer.Qwen4Message>
+    pub part_messages: Vec<tokenizer.PartMessage>
     pub image_urls: Vec<str>
     pub tools: Vec<ToolSchema>
     pub tool_choice: ToolChoice
@@ -15,7 +15,7 @@ pub struct ChatRequest {
     pub include_usage: bool
     pub stop: Vec<str>
     pub enable_thinking: bool
-    pub reasoning_effort: tokenizer.Qwen4ThinkingEffort
+    pub reasoning_effort: tokenizer.ThinkingEffort
     pub preserve_thinking: bool
 }
 
@@ -319,7 +319,7 @@ priv fn parse_chat_request_for(
         ChatRequest {
             model,
             messages: parsed_msgs.messages,
-            qwen4_messages: parsed_msgs.qwen4_messages,
+            part_messages: parsed_msgs.part_messages,
             image_urls: parsed_msgs.image_urls,
             tools,
             tool_choice: structured.tool_choice,
