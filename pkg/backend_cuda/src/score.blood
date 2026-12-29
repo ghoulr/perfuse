@@ -1,0 +1,36 @@
+namespace backend_cuda
+
+extern service ScoreFfi {
+    fn copy_logits(handle: u64, mut logits: [u16]) -> i32 = "perfuse_cuda_qwen4_test_copy_logits"
+}
+
+// The single-row buffer is shared by all ordinary decode paths, despite the hook's name.
+pub fn logits_dtype(meta: core.ModelMeta) -> str {
+    if meta.qwen4.is_some() || !meta.quantization_config.is_empty() { "fp16" } else { "bf16" }
+}
+
+// Only the offline scorer installs this layer, with one sample and one step in flight.
+priv layer CaptureLogits(position: u32, vocab: u32): core.ModelRunner
+    needs { core.ModelRunner, ScoreFfi, CudaFfi, std.sys.Stdio } {
+    fn collect_step(handle: u64, slot: u32, mut out_tokens: [u32]) fails { core.EngineError } {
+        core.ModelRunner.collect_step(handle, slot, mut out_tokens)?
+        let logits = Vec.filled(vocab.to_u64(), 0u16)
+        check_cuda(ScoreFfi.copy_logits(handle, mut logits.items.slice_mut(0, logits.len())))?
+        let row = std.bytes.Bytes.with_capacity(8 + 2 * logits.len())
+        row.push_u32_le(position)
+        row.push_u32_le(out_tokens[0])
+        for bits in logits { row.push_u16_le(bits) }
+        std.sys.Stdio.write_out(row) catch {
+            std.sys.IoError { .. } => fail core.EngineError.Io { msg: "failed to write logits" }
+        }
+    }
+    ..
+}
+
+pub fn collect_logits(model: core.LoadedModel, move ticket: core.StepTicket, position: u32)
+    needs { core.ModelRunner, ScoreFfi, CudaFfi, std.sys.Stdio } fails { core.EngineError } {
+    let sampled = [0u32; 1]
+    provide { CaptureLogits(position, model.meta.config.vocab_size) } {
+        let _ = model.collect_step(move ticket, mut sampled)?
+    }
+}
