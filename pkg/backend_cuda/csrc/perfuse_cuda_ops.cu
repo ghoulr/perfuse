@@ -10,7 +10,6 @@
 #ifdef PERFUSE_NVJPEG
 #include <nvjpeg.h>
 #include <condition_variable>
-#include <future>
 #include <mutex>
 #ifdef __linux__
 #include <pthread.h>
@@ -33,12 +32,14 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <future>
 #include <initializer_list>
 #include <memory>
 #include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>

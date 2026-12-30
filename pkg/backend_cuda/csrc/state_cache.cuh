@@ -5,16 +5,21 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <memory>
+#include <new>
 #ifdef __linux__
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <vector>
 
@@ -87,23 +92,53 @@ struct HostBufferDeleter {
 
 using HostBuffer = std::unique_ptr<void, HostBufferDeleter>;
 
-inline HostBuffer allocate_host_buffer(size_t bytes) {
-    void* ptr = nullptr;
+struct HostFreeDeleter {
+    void operator()(void* ptr) const noexcept { std::free(ptr); }
+};
+
+using UnpinnedHostBuf = std::unique_ptr<void, HostFreeDeleter>;
+
+#ifdef __linux__
+inline UnpinnedHostBuf alloc_aligned_host_pages(size_t bytes, size_t* out_alloc_bytes = nullptr) noexcept {
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0 || bytes < static_cast<size_t>(page) ||
+        bytes > SIZE_MAX - static_cast<size_t>(page - 1)) {
+        return nullptr;
+    }
+    const size_t align = static_cast<size_t>(page);
+    const size_t alloc_bytes = (bytes + align - 1) / align * align;
+    void* raw = nullptr;
+    if (posix_memalign(&raw, align, alloc_bytes) != 0 || !raw) return nullptr;
+    if (out_alloc_bytes) *out_alloc_bytes = alloc_bytes;
+    return UnpinnedHostBuf(raw);
+}
+
+#ifdef MADV_POPULATE_WRITE
+constexpr size_t HOST_PRETOUCH_MIN_BYTES = 4ULL * 1024 * 1024;
+
+inline UnpinnedHostBuf pretouch_host_pages(size_t bytes) noexcept {
+    size_t alloc_bytes = 0;
+    UnpinnedHostBuf buf = alloc_aligned_host_pages(bytes, &alloc_bytes);
+    if (!buf || madvise(buf.get(), alloc_bytes, MADV_POPULATE_WRITE) != 0) return nullptr;
+    return buf;
+}
+#endif
+#endif
+
+inline HostBuffer allocate_host_buffer(size_t bytes, UnpinnedHostBuf preallocated = nullptr) {
 #ifdef __linux__
     // Register page-aligned storage lazily. First-use cudaHostAlloc for large
     // recurrent states can stall the scheduler longer than the transfer.
-    const long page = sysconf(_SC_PAGESIZE);
-    if (page > 0 && bytes >= static_cast<size_t>(page) &&
-        bytes <= SIZE_MAX - (page - 1) &&
-        posix_memalign(&ptr, page, (bytes + page - 1) / page * page) == 0) {
-        if (cudaHostRegister(ptr, bytes, cudaHostRegisterDefault) == cudaSuccess) {
-            return HostBuffer(ptr, HostBufferDeleter{true});
+    if (!preallocated) preallocated = alloc_aligned_host_pages(bytes);
+    if (preallocated) {
+        if (cudaHostRegister(preallocated.get(), bytes, cudaHostRegisterDefault) == cudaSuccess) {
+            return HostBuffer(preallocated.release(), HostBufferDeleter{true});
         }
         (void)cudaGetLastError();
-        std::free(ptr);
-        ptr = nullptr;
     }
 #endif
+    preallocated.reset();
+    void* ptr = nullptr;
     if (cudaHostAlloc(&ptr, bytes, cudaHostAllocDefault) != cudaSuccess) {
         (void)cudaGetLastError();
         return nullptr;
@@ -217,6 +252,7 @@ public:
     std::vector<void*> free_gpu_buffers;
     std::vector<HostBuffer> free_host_buffers;
     std::vector<std::unique_ptr<CheckpointChecksum>> free_checksums;
+    std::future<UnpinnedHostBuf> next_host_buf;
 
     cudaStream_t io_stream = nullptr;
     bool owns_io_stream = false;
@@ -226,7 +262,12 @@ public:
     CheckpointPool(const CheckpointPool&) = delete;
     CheckpointPool& operator=(const CheckpointPool&) = delete;
 
+    size_t allocated_host_buffers() const noexcept {
+        return static_cast<size_t>(host_used) + free_host_buffers.size();
+    }
+
     void destroy() {
+        next_host_buf = {};
         if (io_stream) cudaStreamSynchronize(io_stream);
         for (auto& kv : entries) {
             if (kv.second.has_last_use && kv.second.last_use_done) {
@@ -265,10 +306,16 @@ public:
     }
 
     void configure_limits(uint32_t max_gpu, uint32_t max_host) {
+        const uint32_t prev_max_host = max_host_checkpoints;
         max_gpu_checkpoints = max_gpu;
         max_host_checkpoints = max_host;
         trim_gpu_pool(max_gpu_checkpoints);
-        while (free_host_buffers.size() > max_host_checkpoints) {
+        if (max_host_checkpoints < prev_max_host ||
+            allocated_host_buffers() + 1 > static_cast<size_t>(max_host_checkpoints)) {
+            next_host_buf = {};
+        }
+        while (!free_host_buffers.empty() &&
+               allocated_host_buffers() > static_cast<size_t>(max_host_checkpoints)) {
             free_host_buffers.pop_back();
         }
     }
@@ -337,22 +384,44 @@ public:
         if (layout.total_bytes == 0 || host_used >= max_host_checkpoints) {
             return nullptr;
         }
-        HostBuffer ptr;
         if (!free_host_buffers.empty()) {
-            ptr = std::move(free_host_buffers.back());
+            HostBuffer ptr = std::move(free_host_buffers.back());
             free_host_buffers.pop_back();
-        } else {
-            const size_t need = std::min<size_t>(max_host_checkpoints, static_cast<size_t>(host_used) + 1);
-            if (free_host_buffers.capacity() < need) {
-                try {
-                    free_host_buffers.reserve(need);
-                } catch (...) {
-                    return nullptr;
-                }
-            }
-            ptr = allocate_host_buffer(layout.total_bytes);
-            if (!ptr) return nullptr;
+            ++host_used;
+            return ptr;
         }
+        const size_t need = std::min<size_t>(max_host_checkpoints, static_cast<size_t>(host_used) + 1);
+        if (free_host_buffers.capacity() < need) {
+            try {
+                free_host_buffers.reserve(need);
+            } catch (...) {
+                return nullptr;
+            }
+        }
+        UnpinnedHostBuf pretouched;
+        if (next_host_buf.valid() &&
+            (next_host_buf.wait_for(std::chrono::seconds(0)) == std::future_status::ready ||
+             allocated_host_buffers() + 1 >= static_cast<size_t>(max_host_checkpoints))) {
+            pretouched = next_host_buf.get();
+        }
+        HostBuffer ptr = allocate_host_buffer(layout.total_bytes, std::move(pretouched));
+        if (!ptr) return nullptr;
+#if defined(__linux__) && defined(MADV_POPULATE_WRITE)
+        // Launch one-shot CPU first-touch only when >=2 free budget slots remain after this buffer.
+        if (ptr.get_deleter().registered && !next_host_buf.valid() &&
+            layout.total_bytes >= HOST_PRETOUCH_MIN_BYTES &&
+            allocated_host_buffers() + 3 <= static_cast<size_t>(max_host_checkpoints)) {
+            try {
+                next_host_buf = std::async(std::launch::async, pretouch_host_pages, layout.total_bytes);
+            } catch (const std::system_error& e) {
+                if (e.code() != std::errc::resource_unavailable_try_again &&
+                    e.code() != std::errc::not_enough_memory) {
+                    throw;
+                }
+            } catch (const std::bad_alloc&) {
+            }
+        }
+#endif
         ++host_used;
         return ptr;
     }
@@ -360,7 +429,7 @@ public:
     void release_host_buffer(HostBuffer& ptr) noexcept {
         if (!ptr) return;
         if (host_used > 0) --host_used;
-        if (free_host_buffers.size() < max_host_checkpoints &&
+        if (allocated_host_buffers() < static_cast<size_t>(max_host_checkpoints) &&
             free_host_buffers.size() < free_host_buffers.capacity()) {
             free_host_buffers.push_back(std::move(ptr));
         } else {
