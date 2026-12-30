@@ -1,0 +1,169 @@
+namespace bench
+
+priv struct Job {
+    body: str
+    limit: u64
+    finish: str = "either"
+    schema: str = ""
+    needle: str = ""
+    completions: bool = false
+    allow_reasoning: bool = false
+}
+
+@derive(std.Json)
+priv struct Row {
+    prompt_tokens: u64
+    completion_tokens: u64
+    cached_tokens: Option<u64>
+    finish_reason: str
+    output_sha256: str
+    token_chunks: u64
+    itl_p95_ms: Option<f64> = .None
+    decode_tok_s: Option<f64> = .None
+    needle_recalled: Option<bool> = .None
+    start_s: f64
+    first_token_s: f64
+    end_s: f64
+    ttft_ms: f64
+    decode_ms: f64
+    total_ms: f64
+}
+
+priv struct Reply {
+    prompt: u64 = 0
+    generated: u64 = 0
+    cached: Option<u64> = .None
+    finish: str = ""
+    content: str = ""
+    chunks: u64 = 0
+    first: u64 = 0
+    last: u64 = 0
+    intervals: Vec<f64> = []
+    reasoning: str = ""
+}
+
+priv fn consume(mut reply: Reply, data: str, now: u64) fails { std.json.Bad, Invalid } {
+    let event = std.json.Cursor.new(data)
+    if event.opt_field("error")?.is_some() { fail Invalid { reason: "SSE error payload" } }
+    if event.opt_field("usage")? is .Some(usage) {
+        reply.prompt = usage.field("prompt_tokens")?.as_u64()?
+        reply.generated = usage.field("completion_tokens")?.as_u64()?
+        reply.cached = usage.opt_u64("cached_tokens")?
+        if reply.cached.is_none() { reply.cached = usage.opt_u64("prompt_cache_hit_tokens")? }
+        if usage.opt_field("prompt_tokens_details")? is .Some(details) {
+            if details.opt_u64("cached_tokens")? is .Some(n) { reply.cached = .Some(n) }
+        }
+    }
+    let .Some(choices) = event.opt_field("choices")? else { return }
+    let .Some(choice) = choices.next_elem()? else { return }
+    if choice.opt_str("finish_reason")? is .Some(reason) { reply.finish = reason }
+    let piece = choice.opt_str("text")? ?? ""
+    let reasoning = ""
+    if choice.opt_field("delta")? is .Some(delta) {
+        piece = delta.opt_str("content")? ?? ""
+        reasoning = delta.opt_str("reasoning_content")? ?? delta.opt_str("reasoning")? ?? ""
+    }
+    if !piece.is_empty() || !reasoning.is_empty() {
+        if reply.chunks == 0 { reply.first = now }
+        else { reply.intervals.push((now - reply.last).to_f64() / 1e6) }
+        reply.last = now
+        reply.reasoning.push(reasoning)
+        reply.chunks += 1
+        reply.content.push(piece)
+    }
+}
+
+priv fn completed(reply: Reply, job: Job, release: u64, start: u64, end: u64) -> Row fails { Invalid } {
+    if !job.allow_reasoning && !reply.reasoning.is_empty() {
+        fail Invalid { reason: "Expected a non-thinking reply" }
+    }
+    if reply.chunks == 0 || reply.prompt == 0 || reply.generated == 0 || reply.generated > job.limit {
+        fail Invalid { reason: "Missing content or invalid usage" }
+    }
+    if (job.finish != "either" && reply.finish != job.finish) ||
+        !(reply.finish == "stop" || (reply.finish == "length" && reply.generated == job.limit)) {
+        fail Invalid { reason: "Unexpected finish or length: ${reply.finish} (${reply.generated}/${job.limit})" }
+    }
+    if !job.schema.is_empty() {
+        let valid = grammar.validate_json_schema(job.schema, reply.content) catch {
+            err => fail Invalid { reason: "Schema validation failed: $err" }
+        }
+        if !valid { fail Invalid { reason: "Reply does not match the requested schema" } }
+    }
+    let itl: Option<f64> = .None
+    if !reply.intervals.is_empty() {
+        let gaps = reply.intervals.clone()
+        let (_, p95) = percentiles(mut gaps)
+        itl = .Some(p95)
+    }
+    let rate: Option<f64> = .None
+    if reply.generated > 1 && end > reply.first {
+        rate = .Some(rounded((reply.generated - 1).to_f64() * 1e9 / (end - reply.first).to_f64()))
+    }
+    Row {
+        itl_p95_ms: itl, decode_tok_s: rate
+        needle_recalled: if job.needle.is_empty() { .None } else { .Some(recalled(reply.content, job.needle)) }
+        prompt_tokens: reply.prompt, completion_tokens: reply.generated, cached_tokens: reply.cached
+        finish_reason: reply.finish.clone(), output_sha256: sha256("${reply.reasoning}${reply.content}"), token_chunks: reply.chunks
+        start_s: (start - release).to_f64() / 1e9
+        first_token_s: (reply.first - release).to_f64() / 1e9
+        end_s: (end - release).to_f64() / 1e9
+        ttft_ms: (reply.first - start).to_f64() / 1e6
+        decode_ms: (end - reply.first).to_f64() / 1e6
+        total_ms: (end - start).to_f64() / 1e6
+    }
+}
+
+priv fn send(req: http.ClientRequest, job: Job, release: u64) -> Row
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock }
+    fails { std.json.Bad, http.ClientError, Invalid } {
+    provide { http.DnsLookup, http.TlsNone } {
+        let start = std.perf.now_ns()
+        let stream = http.HttpStream.open(req, .{ allow_http: true, allow_private_ips: true })?
+        defer http.HttpStream.close(move stream)
+        if stream.status() != 200 { fail Invalid { reason: "HTTP ${stream.status()}" } }
+        let parser = http.SseParser.new()
+        let reply = Reply {}
+        while stream.next_sse(mut parser)? is .Some(event) {
+            let now = std.perf.now_ns()
+            if event.event == "error" { fail Invalid { reason: "SSE error event" } }
+            if event.data == "[DONE]" { return completed(reply, job, release, start, now)? }
+            if !event.data.is_empty() { consume(mut reply, event.data, now)? }
+        }
+        fail Invalid { reason: "SSE ended without [DONE]" }
+    }
+}
+
+priv fn burst(url: str, jobs: Vec<Job>) -> Vec<Row>
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock }
+    fails { http.InvalidHeader, Invalid } {
+    if jobs.is_empty() || jobs.len() > 64 || jobs.len() > std.tasks.Tasks.carrier_limit() {
+        fail Invalid { reason: "Batch must fit the runtime carrier limit and have 1 to 64 lanes" }
+    }
+    let requests: Vec<http.ClientRequest> = []
+    for job in jobs {
+        let path = if job.completions { "completions" } else { "chat/completions" }
+        let req = http.ClientRequest.post("$url/v1/$path")
+            .with_json_body(job.body)
+            .with_timeout(.{ total_ms: 600000, headers_ms: 600000, idle_ms: 600000 })
+        if std.sys.Env.var("BENCH_API_KEY") is .Some(key) { req = req.with_bearer(key)? }
+        requests.push(move req)
+    }
+    let gate = std.sync.Barrier.new(requests.len())
+    let release = std.sync.Atomic.new<u64>(0)
+    let results = std.tasks.for_n_bounded(requests.len(), requests.len()) { i =>
+        if gate.wait() { release.store(std.perf.now_ns(), .Release) }
+        let _ = gate.wait()
+        let result: Result<Row, Invalid> = try {
+            .Ok(send(requests[i], jobs[i], release.load(.Acquire))?)
+        } catch {
+            Invalid { reason } => .Err(Invalid { reason })
+            std.json.Bad { at, expected, .. } => .Err(Invalid { reason: "SSE expected $expected at byte $at" })
+            err => .Err(Invalid { reason: "$err" })
+        }
+        result
+    }
+    let rows: Vec<Row> = []
+    for result in results { rows.push(result.clone()?) }
+    rows
+}

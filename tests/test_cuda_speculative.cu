@@ -21,6 +21,7 @@ Build and run from repository root:
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fstream>
 #include <numeric>
 #include <random>
@@ -31,6 +32,44 @@ Build and run from repository root:
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+
+// Exercise graph cache pressure without exhausting the device.
+static thread_local bool low_vram = false;
+extern "C" cudaError_t CUDARTAPI cudaMemGetInfo(size_t* available, size_t* total) {
+    static auto real = reinterpret_cast<decltype(&cudaMemGetInfo)>(dlsym(RTLD_NEXT, "cudaMemGetInfo"));
+    const auto status = real(available, total);
+    if (low_vram && status == cudaSuccess) *available = 384ULL << 20;
+    return status;
+}
+
+// Fail one selected graph instantiation without exhausting the device.
+static thread_local int graph_oom_countdown = 0;
+extern "C" cudaError_t CUDARTAPI cudaGraphInstantiate(cudaGraphExec_t* exec, cudaGraph_t graph, unsigned long long flags) {
+    if (graph_oom_countdown > 0 && --graph_oom_countdown == 0) return cudaErrorMemoryAllocation;
+    return cudaGraphInstantiateWithFlags(exec, graph, flags);
+}
+
+// Fail one selected device allocation without exhausting the device, and optionally
+// count exact-size allocations to verify post-OOM buffer restoration.
+static thread_local int malloc_oom_countdown = 0;
+static thread_local size_t malloc_watch_bytes = 0;
+static thread_local int malloc_watch_hits = 0;
+extern "C" cudaError_t CUDARTAPI cudaMalloc(void** devPtr, size_t size) {
+    using CudaMallocFn = cudaError_t (CUDARTAPI *)(void**, size_t);
+    static auto real = reinterpret_cast<CudaMallocFn>(dlsym(RTLD_NEXT, "cudaMalloc"));
+    if (malloc_oom_countdown > 0 && --malloc_oom_countdown == 0) {
+        // Ask the real CUDA runtime for an impossible 1 PiB allocation so cudaMalloc
+        // returns cudaErrorMemoryAllocation and sets the real thread-local CUDA error state
+        // without exhausting device memory.
+        if (devPtr) *devPtr = nullptr;
+        return real(devPtr, size_t(1) << 50);
+    }
+    const cudaError_t rc = real(devPtr, size);
+    if (rc == cudaSuccess && malloc_watch_bytes != 0 && size == malloc_watch_bytes) {
+        ++malloc_watch_hits;
+    }
+    return rc;
+}
 
 // Minimal Pack8/unpack2 helpers matching perfuse_cuda_ops.cu for standalone sampling.cuh inclusion.
 struct alignas(16) Bf16x8 { __nv_bfloat162 v[4]; };
@@ -3538,8 +3577,8 @@ void test_batched_subset_and_graphs_end_to_end() {
             std::vector<std::vector<int32_t>> bts(B);
             for (int s = 0; s < B; ++s) {
                 bts[s] = make_bt(s);
-                res.tokens[s].push_back(prefill_seq(m, sid_base + s, prompts[s], bts[s], sps[s]));
-                kv_pos[s] = static_cast<uint32_t>(prompts[s].size());
+                res.tokens[s].push_back(prefill_seq(m, sid_base + s, prompts[s % 4], bts[s], sps[s]));
+                kv_pos[s] = static_cast<uint32_t>(prompts[s % 4].size());
             }
             while (true) {
                 bool done = true;
@@ -3589,6 +3628,41 @@ void test_batched_subset_and_graphs_end_to_end() {
             perfuse_cuda_qwen4_batch_graph_stats(&cap, &rep);
             return {cap, rep};
         };
+
+        // Warm two shapes, touch the first, then force replacement on the third.
+        {
+            MiniQwen4Model pressure;
+            pressure.build(true, false, kDefaultSpecNgramSize, true, 512, 2, 16);
+            const std::vector<PerfuseCudaSamplingParams> greedy(2, modes[0].base);
+            auto check_shape = [&](uint32_t width, bool capture, int fail_stage = 0) {
+                auto [c0, r0] = read_stats();
+                graph_oom_countdown = fail_stage;
+                auto got = run_batch_case(pressure, 2, width, 2, 4800, greedy);
+                auto [c1, r1] = read_stats();
+                const int expected = fail_stage ? fail_stage - 1 : (capture ? 2 : 0);
+                require(graph_oom_countdown == 0 && c1 - c0 == static_cast<uint64_t>(expected) &&
+                        r1 - r0 == (capture ? 0u : 2u),
+                        "11b unexpected graph replacement under memory pressure");
+                auto ref = run_batch_case(model_eager, 2, width, 2, 4800, greedy);
+                require(got.tokens == ref.tokens && got.counts == ref.counts, "11b graph replacement changed output");
+            };
+            check_shape(3, true);
+            check_shape(2, true);
+            low_vram = true;
+            check_shape(3, false);
+            check_shape(1, true);
+            check_shape(3, false);
+            check_shape(2, true);
+            check_shape(1, true, 1);
+            // A failed shape must not displace a live graph from the victim search.
+            check_shape(2, false);
+            check_shape(3, true);
+            check_shape(2, true);
+            check_shape(1, true, 2);
+            check_shape(1, true);
+            check_shape(1, false);
+            low_vram = false;
+        }
 
         constexpr int GEN = 28; // crosses qsa_sparse_threshold=19 on all sequences!
         for (int B : {2, 4}) {
@@ -3875,73 +3949,315 @@ void test_batched_subset_and_graphs_end_to_end() {
                     " (got " + std::to_string(rg.counts[target_s][target_rd]) + ")!");
         }
 
-        // I4.6: B = 8, W = 7 (T = 64) boundary batch (max graph batch & max MTP draft width).
+        // I4.6: Wide small batch and narrow large batch at the graph boundaries.
         {
             unsetenv("PERFUSE_DISABLE_BATCH_SPEC_GRAPH");
-            MiniQwen4Model mg8;
-            mg8.build(true, false, kDefaultSpecNgramSize, true, 512, 2, 16, 256, 64, 4, 64);
+            MiniQwen4Model graph_model;
+            graph_model.build(true, false, kDefaultSpecNgramSize, true, 512, 2, 16, 256, 64, 4, 128);
 
             setenv("PERFUSE_DISABLE_BATCH_SPEC_GRAPH", "1", 1);
-            MiniQwen4Model me8;
-            me8.build(true, false, kDefaultSpecNgramSize, true, 512, 2, 16, 256, 64, 4, 64);
+            MiniQwen4Model eager_model;
+            eager_model.build(true, false, kDefaultSpecNgramSize, true, 512, 2, 16, 256, 64, 4, 128);
             unsetenv("PERFUSE_DISABLE_BATCH_SPEC_GRAPH");
 
-            auto run_b8 = [&](MiniQwen4Model& m, uint64_t sid_base, bool stoch) -> RunRes {
-                constexpr int B8 = 8;
-                constexpr uint32_t W7 = 7u;
-                RunRes res;
-                res.tokens.resize(B8);
-                res.counts.resize(B8);
-                std::vector<uint32_t> kv_pos(B8);
-                std::vector<std::vector<int32_t>> bts(B8);
-                std::vector<PerfuseCudaSamplingParams> sps(B8);
-                for (int s = 0; s < B8; ++s) {
-                    bts[s] = make_bt(s);
-                    sps[s] = stoch
-                        ? PerfuseCudaSamplingParams{0.7f, 0.9f, 20u, 8000u + static_cast<uint32_t>(s), 0.0f, 0.0f, 1.0f}
-                        : PerfuseCudaSamplingParams{0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 1.0f};
-                    const auto& pr = prompts[s & 3];
-                    res.tokens[s].push_back(prefill_seq(m, sid_base + s, pr, bts[s], sps[s]));
-                    kv_pos[s] = static_cast<uint32_t>(pr.size());
+            for (auto [B, W] : {std::pair{8, 7u}, std::pair{9, 2u}, std::pair{16, 1u}}) {
+                for (bool stoch : {false, true}) {
+                    std::vector<PerfuseCudaSamplingParams> sps(B, modes[stoch ? 2 : 0].base);
+                    for (int i = 0; stoch && i < B; ++i) sps[i].seed += i;
+                    const uint64_t sid = stoch ? 7200ULL : 7100ULL;
+                    auto [c0, r0] = read_stats();
+                    auto rg = run_batch_case(graph_model, B, W, GEN, sid, sps);
+                    auto [c1, r1] = read_stats();
+                    require(c1 > c0 && r1 > r0, "11b boundary batch must capture and replay graphs");
+                    auto re = run_batch_case(eager_model, B, W, GEN, sid, sps);
+                    require(rg.tokens == re.tokens && rg.counts == re.counts,
+                            "11b boundary batch graph vs eager mismatch");
                 }
-                for (int rd = 0; rd < 4; ++rd) {
-                    std::vector<PerfuseCudaSpecSeq> seqs(B8);
-                    std::vector<int32_t> flat_bt;
-                    for (int s = 0; s < B8; ++s) {
-                        seqs[s] = {sid_base + s, res.tokens[s].back(), kv_pos[s], kv_pos[s], W7,
-                                   (s & 1) ? PERFUSE_CUDA_SPEC_PROPOSER_MTP : PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
-                                   static_cast<uint32_t>(flat_bt.size()), static_cast<uint32_t>(bts[s].size()), 0u, sps[s]};
-                        flat_bt.insert(flat_bt.end(), bts[s].begin(), bts[s].end());
-                    }
-                    uint32_t rslot = 0;
-                    std::vector<uint32_t> out_t(B8 * (W7 + 1)), out_c(B8), out_s(B8);
-                    require_api(perfuse_cuda_submit_speculative_round(
-                        m.handle, seqs.data(), B8, flat_bt.data(), flat_bt.size(), nullptr, 0, &rslot), "11b B8 submit");
-                    require_api(perfuse_cuda_collect_speculative_round(
-                        m.handle, rslot, out_t.data(), out_t.size(), out_c.data(), B8, out_s.data(), B8), "11b B8 collect");
-                    for (int s = 0; s < B8; ++s) {
-                        uint32_t A = out_c[s];
-                        require(A >= 1 && A <= W7 + 1, "11b B8 invalid A");
-                        res.counts[s].push_back(A);
-                        for (uint32_t k = 0; k < A; ++k) res.tokens[s].push_back(out_t[s * (W7 + 1) + k]);
-                        kv_pos[s] += A;
-                    }
-                }
-                for (int s = 0; s < B8; ++s) perfuse_cuda_release_seq(m.handle, sid_base + s);
-                return res;
-            };
-
-            for (bool stoch : {false, true}) {
-                auto [c0, r0] = read_stats();
-                auto rg = run_b8(mg8, stoch ? 7200ULL : 7100ULL, stoch);
-                auto [c1, r1] = read_stats();
-                require(c1 > c0 && r1 > r0, "11b B=8 W=7 must capture and replay batch graphs");
-                auto re = run_b8(me8, stoch ? 7200ULL : 7100ULL, stoch);
-                require(rg.tokens == re.tokens && rg.counts == re.counts,
-                        "11b B=8 W=7 (T=64) Graph vs Eager mismatch!");
             }
         }
-        std::printf("[PASS] Test 11b: B=2/4/8 batched CUDA Graph capture/replay == eager bit-exact (permuted slots, partial pen, mixed T, S->V->S, sparse straddle, EOS trunc, pending fast-fail, B=8 W=7)\n");
+        // I4.7: Deterministic invalidation isolation (B==1 lazy alloc, eager prefill staging,
+        // d_full_draft_logits selective erase_if across cold/warm/masked/greedy), real workspace
+        // growth invalidation, and cudaMalloc OOM recovery (draft_head / p_ws / q_ws).
+        {
+            unsetenv("PERFUSE_DISABLE_BATCH_SPEC_GRAPH");
+            MiniQwen4Model gmod;
+            gmod.build(true, false, kDefaultSpecNgramSize, true, 512, 2, 16, 256, 64, 4, 128);
+
+            setenv("PERFUSE_DISABLE_BATCH_SPEC_GRAPH", "1", 1);
+            MiniQwen4Model emod;
+            emod.build(true, false, kDefaultSpecNgramSize, true, 512, 2, 16, 256, 64, 4, 128);
+            unsetenv("PERFUSE_DISABLE_BATCH_SPEC_GRAPH");
+
+            const std::vector<uint32_t> short_p = {10, 21, 32, 43};
+            const PerfuseCudaSamplingParams sp_stoch{0.7f, 0.9f, 20u, 7300u, 0.0f, 0.0f, 1.0f};
+            const PerfuseCudaSamplingParams sp_greedy{0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 1.0f};
+
+            auto warm_pool = [&](MiniQwen4Model& m, int slots, uint64_t sid0) {
+                for (int s = 0; s < slots; ++s) (void)prefill_seq(m, sid0 + s, short_p, make_bt(s), sp_greedy);
+                for (int s = 0; s < slots; ++s) perfuse_cuda_release_seq(m.handle, sid0 + s);
+            };
+            warm_pool(gmod, 4, 7300ULL);
+            warm_pool(emod, 4, 7300ULL);
+
+            auto step_one = [&](MiniQwen4Model& m, const std::vector<uint64_t>& sids,
+                                std::vector<uint32_t>& anchors, std::vector<uint32_t>& kv_pos,
+                                const std::vector<std::vector<int32_t>>& bts, uint32_t W,
+                                const std::vector<PerfuseCudaSamplingParams>& sps,
+                                bool masked_round = false) {
+                const size_t B = sids.size();
+                std::vector<PerfuseCudaSpecSeq> seqs(B);
+                std::vector<int32_t> fbt;
+                for (size_t s = 0; s < B; ++s) {
+                    seqs[s] = {sids[s], anchors[s], kv_pos[s], kv_pos[s], W,
+                               PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
+                               static_cast<uint32_t>(fbt.size()), static_cast<uint32_t>(bts[s].size()), 0u, sps[s]};
+                    fbt.insert(fbt.end(), bts[s].begin(), bts[s].end());
+                }
+                const size_t total_rows = B * (W + 1u), total_drafts = B * W;
+                uint32_t rslot = 0;
+                std::vector<uint32_t> out_t(total_rows), out_c(B), out_s(B);
+                if (masked_round) {
+                    std::vector<uint32_t> prop(total_drafts);
+                    require_api(perfuse_cuda_submit_speculative_round_masked(
+                        m.handle, seqs.data(), B, fbt.data(), fbt.size(), nullptr, 0,
+                        prop.data(), prop.size(), &rslot), "I4.7 masked submit");
+                    const size_t mw = (m.mcfg.vocab_size + 31u) / 32u;
+                    std::vector<uint32_t> all_ok(total_rows * mw, 0xFFFFFFFFu);
+                    require_api(perfuse_cuda_collect_speculative_round_masked(
+                        m.handle, rslot, all_ok.data(), all_ok.size(),
+                        out_t.data(), total_rows, out_c.data(), B, out_s.data(), B), "I4.7 masked collect");
+                } else {
+                    require_api(perfuse_cuda_submit_speculative_round(
+                        m.handle, seqs.data(), B, fbt.data(), fbt.size(), nullptr, 0, &rslot), "I4.7 submit");
+                    require_api(perfuse_cuda_collect_speculative_round(
+                        m.handle, rslot, out_t.data(), total_rows, out_c.data(), B, out_s.data(), B), "I4.7 collect");
+                }
+                for (size_t s = 0; s < B; ++s) {
+                    require(out_c[s] >= 1u && out_c[s] <= W + 1u, "I4.7 invalid A");
+                    anchors[s] = out_t[s * (W + 1u) + out_c[s] - 1u];
+                    kv_pos[s] += out_c[s];
+                }
+                return std::make_pair(out_t, out_c);
+            };
+
+            std::vector<PerfuseCudaSamplingParams> sps2_greedy(2, sp_greedy);
+            std::vector<PerfuseCudaSamplingParams> sps2_stoch = {sp_stoch, sp_stoch};
+            sps2_stoch[1].seed += 1;
+            std::vector<std::vector<int32_t>> bts2 = {make_bt(0), make_bt(1)};
+            std::vector<uint64_t> sids2 = {7400ULL, 7401ULL};
+            std::vector<uint32_t> ga2, ea2, gkp2, ekp2;
+            auto reset_pair = [&](uint64_t base_id) {
+                for (uint64_t id : sids2) {
+                    perfuse_cuda_release_seq(gmod.handle, id);
+                    perfuse_cuda_release_seq(emod.handle, id);
+                }
+                sids2 = {base_id, base_id + 1};
+                ga2 = {prefill_seq(gmod, sids2[0], short_p, bts2[0], sps2_stoch[0]),
+                       prefill_seq(gmod, sids2[1], short_p, bts2[1], sps2_stoch[1])};
+                ea2 = {prefill_seq(emod, sids2[0], short_p, bts2[0], sps2_stoch[0]),
+                       prefill_seq(emod, sids2[1], short_p, bts2[1], sps2_stoch[1])};
+                gkp2 = ekp2 = {4u, 4u};
+            };
+            auto check_step2 = [&](uint32_t W, const std::vector<PerfuseCudaSamplingParams>& sps_use,
+                                   bool masked_rd, uint64_t exp_cap, uint64_t exp_rep, const char* label) {
+                auto [c0, r0] = read_stats();
+                auto rg = step_one(gmod, sids2, ga2, gkp2, bts2, W, sps_use, masked_rd);
+                auto [c1, r1] = read_stats();
+                auto re = step_one(emod, sids2, ea2, ekp2, bts2, W, sps_use, masked_rd);
+                require(rg == re && c1 - c0 == exp_cap && r1 - r0 == exp_rep,
+                        std::string("I4.7 mismatch at ") + label +
+                        " cap=" + std::to_string(c1 - c0) + " rep=" + std::to_string(r1 - r0));
+            };
+
+            // Warm greedy B=2 W=3 (sub=0, sub=1) -> sizes batch metadata for drafts<=6 with logits unallocated.
+            reset_pair(7400ULL);
+            check_step2(3u, sps2_greedy, false, 2u, 0u, "greedy W=3 sub=0");
+            check_step2(3u, sps2_greedy, false, 2u, 0u, "greedy W=3 sub=1");
+
+            // Warm cold sub=0 + warm sub=1 + masked sub=1; verify greedy stays live after lazy logits alloc.
+            reset_pair(7410ULL);
+            check_step2(1u, sps2_stoch, false, 2u, 0u, "W=1 sub=0");
+            check_step2(1u, sps2_stoch, false, 2u, 0u, "W=1 sub=1");
+            check_step2(1u, sps2_stoch, true,  2u, 0u, "W=1 masked sub=1");
+            check_step2(3u, sps2_greedy, false, 0u, 2u, "greedy live after lazy logits");
+
+            // B==1 lazy stochastic alloc + eager prefill staging grow (T=4 -> 8) must NOT invalidate batch graphs.
+            {
+                auto bt2 = make_bt(2);
+                std::vector<uint32_t> ga1 = {prefill_seq(gmod, 7450ULL, short_p, bt2, sp_stoch)};
+                std::vector<uint32_t> ea1 = {prefill_seq(emod, 7450ULL, short_p, bt2, sp_stoch)};
+                std::vector<uint32_t> gkp1 = {4u}, ekp1 = {4u};
+                require(step_one(gmod, {7450ULL}, ga1, gkp1, {bt2}, 2u, {sp_stoch}) ==
+                        step_one(emod, {7450ULL}, ea1, ekp1, {bt2}, 2u, {sp_stoch}), "I4.7 B==1 mismatch");
+                perfuse_cuda_release_seq(gmod.handle, 7450ULL);
+                perfuse_cuda_release_seq(emod.handle, 7450ULL);
+
+                const std::vector<uint32_t> med_p = {10, 21, 32, 43, 54, 65, 76, 87};
+                (void)prefill_seq(gmod, 7455ULL, med_p, bt2, sp_greedy);
+                (void)prefill_seq(emod, 7455ULL, med_p, bt2, sp_greedy);
+                perfuse_cuda_release_seq(gmod.handle, 7455ULL);
+                perfuse_cuda_release_seq(emod.handle, 7455ULL);
+            }
+            check_step2(1u, sps2_stoch, false, 0u, 2u, "post B==1 & staging grow");
+
+            // Grow d_full_draft_logits (cold B=2 W=2 sub=0): erases ONLY sub=0 (unmasked + masked),
+            // leaving warm sub=1, masked sub=1, and greedy live.
+            auto run_cold_pair = [&](uint64_t bid, uint32_t W, bool mrd, uint64_t exp_cap, const char* lbl) {
+                std::vector<uint64_t> ids = {bid, bid + 1};
+                std::vector<std::vector<int32_t>> bts = {make_bt(2), make_bt(3)};
+                std::vector<uint32_t> ga = {prefill_seq(gmod, ids[0], short_p, bts[0], sps2_stoch[0]),
+                                            prefill_seq(gmod, ids[1], short_p, bts[1], sps2_stoch[1])};
+                std::vector<uint32_t> ea = {prefill_seq(emod, ids[0], short_p, bts[0], sps2_stoch[0]),
+                                            prefill_seq(emod, ids[1], short_p, bts[1], sps2_stoch[1])};
+                std::vector<uint32_t> gkp = {4u, 4u}, ekp = {4u, 4u};
+                auto [c0, r0] = read_stats();
+                auto rg = step_one(gmod, ids, ga, gkp, bts, W, sps2_stoch, mrd);
+                auto [c1, r1] = read_stats();
+                auto re = step_one(emod, ids, ea, ekp, bts, W, sps2_stoch, mrd);
+                require(rg == re && c1 - c0 == exp_cap && r1 - r0 == 0u, std::string("I4.7 ") + lbl);
+                for (uint64_t id : ids) {
+                    perfuse_cuda_release_seq(gmod.handle, id);
+                    perfuse_cuda_release_seq(emod.handle, id);
+                }
+            };
+            run_cold_pair(7460ULL, 1u, true,  2u, "masked sub=0 capture");
+            run_cold_pair(7470ULL, 2u, false, 2u, "cold W=2 d_full_draft_logits grow");
+            check_step2(1u, sps2_stoch, false, 0u, 2u, "sub=1 live post full-logits grow");
+            check_step2(1u, sps2_stoch, true,  0u, 2u, "masked sub=1 live post full-logits grow");
+            check_step2(3u, sps2_greedy, false, 0u, 2u, "greedy live post full-logits grow");
+            run_cold_pair(7480ULL, 1u, false, 2u, "unmasked sub=0 erased & recaptured");
+            run_cold_pair(7484ULL, 1u, true,  2u, "masked sub=0 erased & recaptured");
+
+            // Real workspace growth (B=4 W=3) must safely invalidate & recapture batch graphs.
+            for (uint64_t id : sids2) {
+                perfuse_cuda_release_seq(gmod.handle, id);
+                perfuse_cuda_release_seq(emod.handle, id);
+            }
+            {
+                std::vector<PerfuseCudaSamplingParams> sps4(4, sp_stoch);
+                for (int i = 0; i < 4; ++i) sps4[i].seed += static_cast<uint64_t>(200 + i);
+                auto rg4 = run_batch_case(gmod, 4, 3u, 8, 7700ULL, sps4);
+                auto re4 = run_batch_case(emod, 4, 3u, 8, 7700ULL, sps4);
+                require(rg4.tokens == re4.tokens && rg4.counts == re4.counts, "I4.7 B=4 growth mismatch");
+                auto [c0, r0] = read_stats();
+                auto rg_after = run_batch_case(gmod, 2, 1u, 6, 7750ULL, sps2_stoch);
+                auto [c1, r1] = read_stats();
+                auto re_after = run_batch_case(emod, 2, 1u, 6, 7750ULL, sps2_stoch);
+                require(c1 > c0 && rg_after.tokens == re_after.tokens && rg_after.counts == re_after.counts,
+                        "I4.7 post-growth recapture mismatch");
+            }
+
+            // Mock cudaMalloc OOM recovery boundaries with V=8192 (Gp>1 & Gq>1 exercise p_ws/q_ws inside graphs):
+            // 1) draft_head.ensure_rows OOM -> switch to B==1 recovers blk_max_val/idx cleanly.
+            // 2) ensure_draft_sampling_workspace cands OOM -> fallback to B=2 W=3 invalidates & restores q_ws.
+            // 3) ensure_sampling_workspace cands OOM (subset=false) -> fallback to B=2 W=3 invalidates & restores p_ws.
+            auto try_oom_submit = [&](MiniQwen4Model& m, int B, uint32_t W, uint64_t sid0,
+                                      const std::vector<PerfuseCudaSamplingParams>& sps, int fail_nth) {
+                std::vector<PerfuseCudaSpecSeq> seqs(B);
+                std::vector<int32_t> fbt;
+                for (int s = 0; s < B; ++s) {
+                    auto bt = make_bt(s);
+                    uint32_t anc = prefill_seq(m, sid0 + s, short_p, bt, sps[s]);
+                    seqs[s] = {sid0 + s, anc, 4u, 4u, W, PERFUSE_CUDA_SPEC_PROPOSER_AUTO,
+                               static_cast<uint32_t>(fbt.size()), static_cast<uint32_t>(bt.size()), 0u, sps[s]};
+                    fbt.insert(fbt.end(), bt.begin(), bt.end());
+                }
+                uint32_t rslot = 0;
+                malloc_oom_countdown = fail_nth;
+                int32_t rc = perfuse_cuda_submit_speculative_round(
+                    m.handle, seqs.data(), B, fbt.data(), fbt.size(), nullptr, 0, &rslot);
+                int rem = malloc_oom_countdown;
+                malloc_oom_countdown = 0;
+                require(rc != 0 && rem == 0, "I4.7 expected injected cudaMalloc OOM");
+                require(perfuse_cuda_is_healthy(m.handle) == 1,
+                        "I4.7 model must stay healthy after recoverable cudaMalloc OOM");
+                for (int s = 0; s < B; ++s) perfuse_cuda_release_seq(m.handle, sid0 + s);
+            };
+            {
+                // V=8320 (65 blocks), vocab_blocks=64 (S=8192): both Gp>1 and Gq>1 are active in graphs.
+                MiniQwen4Model om_g, om_e;
+                om_g.build(true, false, kDefaultSpecNgramSize, true, 8320, 64, 16, 256, 64, 2, 128);
+                setenv("PERFUSE_DISABLE_BATCH_SPEC_GRAPH", "1", 1);
+                om_e.build(true, false, kDefaultSpecNgramSize, true, 8320, 64, 16, 256, 64, 2, 128);
+                unsetenv("PERFUSE_DISABLE_BATCH_SPEC_GRAPH");
+                warm_pool(om_g, 4, 8000ULL);
+                warm_pool(om_e, 4, 8000ULL);
+
+                // Warm B==1 W=3 stochastic graph + B=2 W=3 stochastic batch graph (rows=8, drafts=6<=8).
+                auto run_b1 = [&](MiniQwen4Model& m, uint64_t sid) {
+                    auto bt = make_bt(0);
+                    std::vector<uint32_t> a = {prefill_seq(m, sid, short_p, bt, sp_stoch)}, kp = {4u};
+                    auto r = step_one(m, {sid}, a, kp, {bt}, 3u, {sp_stoch});
+                    perfuse_cuda_release_seq(m.handle, sid);
+                    return r;
+                };
+                require(run_b1(om_g, 8010ULL) == run_b1(om_e, 8010ULL), "I4.7 OOM-1 warm B==1 mismatch");
+                auto g_w2 = run_batch_case(om_g, 2, 3u, 6, 8020ULL, sps2_stoch);
+                auto e_w2 = run_batch_case(om_e, 2, 3u, 6, 8020ULL, sps2_stoch);
+                require(g_w2.tokens == e_w2.tokens && g_w2.counts == e_w2.counts, "I4.7 OOM-1 warm B=2 mismatch");
+
+                // OOM-1: fail blk_max_idx inside draft_head.ensure_rows(16), then switch back to B==1.
+                std::vector<PerfuseCudaSamplingParams> sps4_g(4, sp_greedy);
+                std::vector<PerfuseCudaSamplingParams> sps4_s(4, sp_stoch);
+                for (int i = 0; i < 4; ++i) sps4_s[i].seed += static_cast<uint64_t>(10 + i);
+                try_oom_submit(om_g, 4, 3u, 8030ULL, sps4_g, 2);
+                require(run_b1(om_g, 8040ULL) == run_b1(om_e, 8040ULL), "I4.7 OOM-1 B==1 recovery mismatch");
+
+                // OOM-2: warm B=4 W=3 greedy (grows draft_head to 16 while q_ws stays 8), re-warm B=2 W=3 stoch,
+                // then fail draft_sample_ws_cands (2nd alloc in ensure_draft_sampling_workspace(12))!
+                (void)run_batch_case(om_g, 4, 3u, 6, 8050ULL, sps4_g);
+                (void)run_batch_case(om_g, 2, 3u, 6, 8060ULL, sps2_stoch);
+                try_oom_submit(om_g, 4, 3u, 8070ULL, sps4_s, 2);
+                // Next B=2 W=3 stoch (drafts=6 <= old 8) MUST invalidate stale graph, reallocate
+                // draft_sample_ws_cands (not stay stuck at nullptr), and match eager!
+                const size_t q_cands_bytes =
+                    8u * static_cast<size_t>(SAMPLING_MULTISM_MAX_GROUPS) * FAST_TOPK_MAX * sizeof(TopKCand);
+                malloc_watch_bytes = q_cands_bytes;
+                malloc_watch_hits = 0;
+                auto [qc0, qr0] = read_stats();
+                auto qrg = run_batch_case(om_g, 2, 3u, 6, 8080ULL, sps2_stoch);
+                auto [qc1, qr1] = read_stats();
+                const int q_hits = malloc_watch_hits;
+                malloc_watch_bytes = 0;
+                auto qre = run_batch_case(om_e, 2, 3u, 6, 8080ULL, sps2_stoch);
+                require(qc1 > qc0 && q_hits >= 1 && qrg.tokens == qre.tokens && qrg.counts == qre.counts,
+                        "I4.7 OOM-2 ensure_draft_sampling_workspace must invalidate & restore q_ws cands (hits=" +
+                        std::to_string(q_hits) + ")");
+            }
+            {
+                // OOM-3: disable draft_head so ensure_sampling_workspace(40) is the very first alloc in B=8 W=4.
+                MiniQwen4Model om_g, om_e;
+                om_g.build(true, false, kDefaultSpecNgramSize, false, 8192, 0, 16, 256, 64, 2, 128);
+                setenv("PERFUSE_DISABLE_BATCH_SPEC_GRAPH", "1", 1);
+                om_e.build(true, false, kDefaultSpecNgramSize, false, 8192, 0, 16, 256, 64, 2, 128);
+                unsetenv("PERFUSE_DISABLE_BATCH_SPEC_GRAPH");
+                warm_pool(om_g, 8, 8100ULL);
+                warm_pool(om_e, 8, 8100ULL);
+                auto g_w2 = run_batch_case(om_g, 2, 3u, 6, 8120ULL, sps2_stoch);
+                auto e_w2 = run_batch_case(om_e, 2, 3u, 6, 8120ULL, sps2_stoch);
+                require(g_w2.tokens == e_w2.tokens && g_w2.counts == e_w2.counts, "I4.7 OOM-3 warm B=2 mismatch");
+
+                // Fail sample_ws_cands (2nd alloc in ensure_sampling_workspace(40) for B=8 W=4 rows=40 > 32).
+                std::vector<PerfuseCudaSamplingParams> sps8_g(8, sp_greedy);
+                try_oom_submit(om_g, 8, 4u, 8130ULL, sps8_g, 2);
+                // Next B=2 W=3 stoch (rows=8 <= old 32) MUST invalidate stale graph, reallocate
+                // sample_ws_cands (not stay stuck at nullptr), and match eager!
+                const size_t p_cands_bytes =
+                    32u * static_cast<size_t>(SAMPLING_MULTISM_MAX_GROUPS) * FAST_TOPK_MAX * sizeof(TopKCand);
+                malloc_watch_bytes = p_cands_bytes;
+                malloc_watch_hits = 0;
+                auto [pc0, pr0] = read_stats();
+                auto prg = run_batch_case(om_g, 2, 3u, 6, 8150ULL, sps2_stoch);
+                auto [pc1, pr1] = read_stats();
+                const int p_hits = malloc_watch_hits;
+                malloc_watch_bytes = 0;
+                auto pre = run_batch_case(om_e, 2, 3u, 6, 8150ULL, sps2_stoch);
+                require(pc1 > pc0 && p_hits >= 1 && prg.tokens == pre.tokens && prg.counts == pre.counts,
+                        "I4.7 OOM-3 ensure_sampling_workspace must invalidate & restore p_ws cands (hits=" +
+                        std::to_string(p_hits) + ")");
+            }
+        }
+        std::printf("[PASS] Test 11b: B=2/4/8/9/16 batched CUDA Graph capture/replay == eager bit-exact (permuted slots, partial pen, mixed T, S->V->S, sparse straddle, EOS trunc, pending fast-fail, B=8 W=7, G2b deterministic & OOM recovery)\n");
     }
 
     // --- 11c (C1): Production HC Geometry (H=2048, HC=4, RANK=256, B=4, W=3 => T=16) Graph vs Eager ---
@@ -5796,7 +6112,7 @@ void test_dflash2_end_to_end() {
 
     // --- 13c: Stochastic (T>0) + Penalties + Block Verification + CUDA Graph == Eager Bit-Exact ---
     {
-        auto run_stochastic_suite = [&](uint8_t use_bv, const char* label) {
+        auto run_stochastic_suite = [&](uint8_t use_bv, const char* label, int fail_stage = 0) {
             auto df_cfg = make_synth_dflash2_cfg(256, 256, 8, 64, use_bv);
 
             setenv("PERFUSE_DISABLE_DFLASH2_GRAPH", "1", 1);
@@ -5872,6 +6188,7 @@ void test_dflash2_end_to_end() {
                         seqs[s] = {prefill_one(3100 + s, prompts[s], bts[s], sps[s])};
                         kv_p[s] = static_cast<uint32_t>(prompts[s].size());
                     }
+                    if (check_aux_rows) graph_oom_countdown = fail_stage;
                     for (int r = 0; r < 4; ++r) {
                         std::vector<PerfuseCudaSpecSeq> spec_seqs(4);
                         std::vector<int32_t> flat_bt;
@@ -5917,17 +6234,31 @@ void test_dflash2_end_to_end() {
             perfuse_cuda_qwen4_dflash2_graph_stats(&cap1, &rep1);
             require(cap1 == cap0 && rep1 == rep0, "13c eager run must not capture/replay graphs");
 
+            low_vram = !use_bv;
             auto graph_res = run_pair(m_graph, true);
             uint64_t cap2 = 0, rep2 = 0;
             perfuse_cuda_qwen4_dflash2_graph_stats(&cap2, &rep2);
             require(cap2 >= cap1 + 4, "13c graph run must capture Draft+Verify for B=1 and B=4");
-            require(rep2 >= rep1 + 12, "13c graph run must replay Draft+Verify across rounds");
+            require(graph_oom_countdown == 0, "13c did not reach the selected graph stage");
+            // After an OOM, the next round must capture again before replaying.
+            require(rep2 == rep1 + (fail_stage ? 10 : 12), "13c unexpected Draft+Verify replay count");
             require(eager_res == graph_res,
                     std::string("13c CUDA Graph != Eager bit-exact for ") + label);
+            if (low_vram) {
+                // Each new shape replaces the other, but repeated rounds still replay.
+                auto again = run_pair(m_graph, true);
+                uint64_t cap3, rep3;
+                perfuse_cuda_qwen4_dflash2_graph_stats(&cap3, &rep3);
+                require(cap3 == cap2 + 4 && rep3 == rep2 + 12 && again == eager_res,
+                        "13c DFlash2 graph replacement under pressure");
+                low_vram = false;
+            }
         };
 
         run_stochastic_suite(1, "block_verification=1");
         run_stochastic_suite(0, "block_verification=0");
+        run_stochastic_suite(1, "draft graph OOM", 1);
+        run_stochastic_suite(1, "verify graph OOM", 2);
 
         // 13c-2: Pending-round preempt_seq advances seeded verifier RNG step on collect (no RNG reuse),
         //        while pending-round release_seq erases RNG state cleanly without resurrection!

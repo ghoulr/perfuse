@@ -7,11 +7,46 @@ import json
 import re
 import time
 from contextlib import closing
-from http.client import HTTPException
+from http.client import HTTPException, HTTPConnection, HTTPSConnection
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from http_long_concurrent_bench import build_synthetic_prompt, verify_needle_recall
-from http_sse_bench import load_suite, open_connection
+
+PROMPTS = Path(__file__).with_name("prompts")
+
+
+def long_case(min_tokens):
+    # Keep the original seed-42 verification fixture independent of the benchmark client.
+    system = 'You are a precise technical analyst. Follow the user instructions exactly, stay concise, and answer in plain text without unnecessary preamble.'
+    header = '[Session Salt: phase=verify run=0 req=0 id=326a2dd33e2159bf]\n\n'
+    key = 'PK-9DB3-9139'
+    needle = f'[ARCHIVAL RECORD] The secret verification passkey for this document is: {key}. Remember this exact passkey.'
+    suffix = ('\n\nTask (Request #1):\n1. On the first line, output the exact verification passkey embedded in the document above (format: PK-XXXX-XXXX).\n'
+              '2. Then write a short technical continuation summarizing the main operational themes of the document.')
+    size = max(0, min_tokens * 6 - len(system + header + needle + suffix) - 64)
+    blocks = (PROMPTS / "long.txt").read_text(encoding="utf-8").splitlines()
+    parts = []
+    length = 0
+    while length < size:
+        i = len(parts)
+        part = f"[Section {i + 1:05d}] {blocks[(i + 42) % len(blocks)]}\n\n"
+        parts.append(part)
+        length += len(part)
+    text = "".join(parts)
+    if len(text) > size:
+        cut = text.rfind(" ", 0, size)
+        text = text[:size if cut < size // 2 else cut].rstrip()
+    mid = round(len(text) / 2)
+    para = text.find("\n\n", mid, mid + 258)
+    if not text:
+        body = needle
+    elif para >= 0:
+        body = text[:para + 2] + needle + "\n\n" + text[para + 2:]
+    else:
+        pos = text.find(" ", mid) + 1 or mid
+        body = text[:pos] + "\n\n" + needle + "\n\n" + text[pos:]
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": header + body + suffix}]
+    return {"request": {"messages": messages, "max_tokens": 96}, "needle": key, "cache": True}
 
 
 def require(condition, error):
@@ -24,17 +59,14 @@ def digest(value):
 
 
 def builtin_cases(min_tokens):
-    _, (chat,) = load_suite(Path(__file__).with_name("prompts") / "solo_35b.json", ["short_chat"])
-    long = build_synthetic_prompt(min_tokens, 6, 42, "verify", 0, 0, False, True, 0.5)
+    suite = json.loads((PROMPTS / "solo_35b.json").read_text(encoding="utf-8"))
+    chat, = (case for case in suite["cases"] if case["id"] == "short_chat")
     schema = {
         "type": "object", "properties": {"city": {"type": "string", "enum": ["Tokyo", "Paris"]}},
         "required": ["city"], "additionalProperties": False,
     }
     return {
-        "long": {
-            "request": {"messages": long["messages"], "max_tokens": 96},
-            "needle": long["needle_passkey"], "cache": True,
-        },
+        "long": long_case(min_tokens),
         "completion": {"request": {"prompt": "France: Paris\nJapan: Tokyo\nItaly:", "max_tokens": 16}},
         "chat": {"request": {"messages": chat["messages"], "max_tokens": chat["max_tokens"]}},
         "structured": {
@@ -75,8 +107,11 @@ def custom_cases(path):
 
 def post(args, body):
     endpoint = "chat/completions" if "messages" in body else "completions"
-    conn, prefix = open_connection(args.base_url, args.timeout)
-    with closing(conn):
+    url = urlsplit(args.base_url)
+    require(url.scheme in ("http", "https") and url.hostname, "Invalid base URL")
+    connect = HTTPSConnection if url.scheme == "https" else HTTPConnection
+    prefix = url.path.rstrip("/")
+    with closing(connect(url.hostname, url.port, timeout=args.timeout)) as conn:
         conn.request("POST", f"{prefix}/v1/{endpoint}", json.dumps(body).encode(),
                      {"Content-Type": "application/json"})
         response = conn.getresponse()
@@ -147,7 +182,8 @@ def exercise(args, case, body, run):
         require(answer["content"].strip() == case["tool_result"], "Wrong tool result")
     elif "needle" in case:
         require(run[0]["signature"]["prompt_tokens"] >= args.long_min_tokens, "Long prompt too short")
-        require(verify_needle_recall(case["needle"], text), "Passkey not recalled")
+        key = re.escape(case["needle"])
+        require(re.search(rf"(?<![A-Za-z0-9-]){key}(?![A-Za-z0-9-])", text), "Passkey not recalled")
     elif "json" in case:
         require(json.loads(text) == case["json"], "Wrong structured response")
     elif "expected_text" in case:

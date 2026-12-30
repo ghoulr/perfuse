@@ -27,7 +27,7 @@ priv fn vision_span_ready(s: SeqState, end: u64) -> bool {
 }
 
 // A queued encode may not be reflected in cudaMemGetInfo until its worker runs.
-priv fn vision_admission_bytes(s: SeqState, cache: EngineCache, model: core.LoadedModel)
+priv fn vision_admission_bytes(s: SeqState, cache: EngineCache, model: core.LoadedModel, matched: u64 = 0u64)
     -> u64 needs { core.ModelRunner } {
     let pending = cache.vision_grid
     let active_work = if pending > 0u64 { model.vision_workspace_growth(pending.to_u32()) } else { 0u64 }
@@ -36,6 +36,7 @@ priv fn vision_admission_bytes(s: SeqState, cache: EngineCache, model: core.Load
     let peak = active_work
     for i in s.next_image_idx..s.images.len() {
         let grid = grid_size(s.images[i])
+        if s.images[i].start.to_u64() + grid <= matched { continue }
         let work = model.vision_workspace_growth(grid.to_u32())
         peak = std.num.max(peak, grid * cache.vision_bytes_per_token + std.num.max(active_work, work))
     }

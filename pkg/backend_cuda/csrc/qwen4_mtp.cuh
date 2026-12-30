@@ -261,6 +261,33 @@ __global__ void mtp_export_stack_kernel(
     streams[i] = __half2float(hv);
 }
 
+// Builds per-token hidden_src and per-sequence carry_src on device directly from
+// target StepMetadata and sequence slots, avoiding host staging and H2D copies.
+__global__ void mtp_build_step_src_kernel(
+    const uint32_t* __restrict__ query_starts,
+    const uint32_t* __restrict__ context_lens,
+    const int32_t* __restrict__ seq_slots,
+    int32_t* __restrict__ hidden_src,
+    int32_t* __restrict__ carry_src
+) {
+    const int s = blockIdx.x;
+    const uint32_t qs = query_starts[s];
+    const uint32_t qe = query_starts[s + 1];
+    if (qe <= qs) {
+        if (threadIdx.x == 0) carry_src[s] = -1;
+        return;
+    }
+    const uint32_t q_len = qe - qs;
+    if (threadIdx.x == 0) {
+        const uint32_t start_kv_pos = context_lens[s] - q_len;
+        hidden_src[qs] = (start_kv_pos == 0) ? -1 : -(seq_slots[s] + 2);
+        carry_src[s] = static_cast<int32_t>(qe - 1);
+    }
+    for (uint32_t i = qs + 1 + threadIdx.x; i < qe; i += blockDim.x) {
+        hidden_src[i] = static_cast<int32_t>(i - 1);
+    }
+}
+
 // Updates per-sequence carry_hidden slots from target_hidden rows exported by the trunk.
 __global__ void mtp_copy_carry_kernel(
     const fp16* __restrict__ target_hidden,
@@ -368,11 +395,10 @@ struct Engine {
     PinnedBuf h_carry_src;
     PinnedBuf h_carry_dst;
     PinnedBuf h_draft_tokens;
-    // Double-buffered pinned staging for overlapped non-speculative submit_step priming.
-    PinnedBuf h_step_hidden_src[2];
-    PinnedBuf h_step_carry_src[2];
 
     bool initialized = false;
+    // Bumped when graph-referenced MTP buffers (carry_hidden, qsa_raw_k_hist,
+    // out_hidden, d_draft_tokens) reallocate.
     uint64_t buf_gen = 0;
 
     ~Engine() {
@@ -527,16 +553,19 @@ struct Engine {
     }
 
     template <typename State>
-    void ensure_scratchpads(State& st, qwen4::Engine& q4, size_t T, size_t NS, size_t num_seqs, size_t bt_elems) try {
+    void ensure_scratchpads(State& st, qwen4::Engine& q4, size_t T, size_t NS, size_t num_seqs, size_t bt_elems) {
         q4.ensure_scratchpads(st, std::max<size_t>(T, 1), NS, num_seqs, bt_elems);
+        // d_hidden_src and d_meta_packed are eager-only staging buffers (sync_from_target / draft_steps)
+        // and are never referenced by captured CUDA graphs.
+        d_hidden_src.ensure(std::max<size_t>(T, 1) * sizeof(int32_t));
+        d_meta_packed.ensure(StepMetadata::bytes(std::max<size_t>(T, 1), NS, num_seqs, bt_elems));
+    }
 
-        bool moved = false;
-        moved |= d_hidden_src.ensure(std::max<size_t>(T, 1) * sizeof(int32_t));
-        moved |= d_meta_packed.ensure(StepMetadata::bytes(std::max<size_t>(T, 1), NS, num_seqs, bt_elems));
-        if (moved) ++buf_gen;
-    } catch (...) {
-        ++buf_gen;
-        throw;
+    // Pre-reserves device index buffers used by sync_from_target_step so post-forward
+    // priming avoids synchronous DeviceBuf reallocation after trunk launch.
+    void ensure_step_scratch(size_t T, size_t num_seqs) {
+        d_carry_src.ensure(num_seqs * sizeof(int32_t));
+        d_hidden_src.ensure(T * sizeof(int32_t));
     }
 
     struct DraftPenaltyArgs {
@@ -879,7 +908,7 @@ struct Engine {
         }
         if ((T > 0 && q4.qsa_active) || any_carry) {
             h_carry_dst.ensure(num_seqs * sizeof(int32_t));
-            if (d_carry_dst.ensure(num_seqs * sizeof(int32_t))) ++buf_gen;
+            d_carry_dst.ensure(num_seqs * sizeof(int32_t));
             std::memcpy(h_carry_dst.ptr, seq_slots.data(), num_seqs * sizeof(int32_t));
             staging_guard.arm();
             check_cuda(cudaMemcpyAsync(d_carry_dst.ptr, h_carry_dst.ptr, num_seqs * sizeof(int32_t),
@@ -918,7 +947,7 @@ struct Engine {
         // Update carry_hidden AFTER any T > 0 sync has consumed the previous carry_hidden.
         if (any_carry) {
             h_carry_src.ensure(num_seqs * sizeof(int32_t));
-            if (d_carry_src.ensure(num_seqs * sizeof(int32_t))) ++buf_gen;
+            d_carry_src.ensure(num_seqs * sizeof(int32_t));
             std::memcpy(h_carry_src.ptr, next_carry_indices_ptr, num_seqs * sizeof(int32_t));
             staging_guard.arm();
             check_cuda(cudaMemcpyAsync(d_carry_src.ptr, h_carry_src.ptr, num_seqs * sizeof(int32_t),
@@ -941,7 +970,7 @@ struct Engine {
     }
 
     // Overlapped non-speculative step priming: reuses target StepMetadata and q4.d_seq_slots,
-    // double-buffering only hidden_src/carry_src pinned staging indexed by `slot_idx` (0 or 1).
+    // building hidden_src/carry_src directly on device without host staging or H2D copies.
     // Supports GPU token relay (`prev_tokens_dev`) and vision slices (`media`).
     template <typename State>
     void sync_from_target_step(
@@ -961,6 +990,7 @@ struct Engine {
     ) {
         if (!initialized) throw std::runtime_error("Qwen4 MTP engine is not finalized");
         if (poisoned) throw std::runtime_error("Qwen4 MTP engine is poisoned after a CUDA stream failure");
+        if (num_seqs == 0) return;
         const int H = static_cast<int>(q4.model_cfg.hidden_size);
         const int HC_H = static_cast<int>(q4.cfg.hc_count * q4.model_cfg.hidden_size);
         const uint32_t buf_slot = slot_idx & 1u;
@@ -969,40 +999,31 @@ struct Engine {
 
         ensure_carry_capacity(q4.pool_capacity, HC_H, st.stream);
 
-        // Stage hidden_src and carry_src directly into double-buffered pinned memory (no wait_staging).
-        h_step_carry_src[buf_slot].ensure(num_seqs * sizeof(int32_t));
-        h_step_hidden_src[buf_slot].ensure(T * sizeof(int32_t));
-        int32_t* h_carry_src = h_step_carry_src[buf_slot].as<int32_t>();
-        int32_t* h_hidden_src = h_step_hidden_src[buf_slot].as<int32_t>();
         for (size_t s = 0; s < num_seqs; ++s) {
             const uint32_t qs = query_starts_ptr[s];
             const uint32_t qe = query_starts_ptr[s + 1];
+            if (qe <= qs || qe > T) {
+                throw std::runtime_error("mtp_sync_step invalid query_starts range");
+            }
             const uint32_t q_len = qe - qs;
+            if (context_lens_ptr[s] < q_len) {
+                throw std::runtime_error("mtp_sync_step invalid context_len");
+            }
             const uint32_t start_kv_pos = context_lens_ptr[s] - q_len;
             const int slot = seq_slots[s];
             if (slot < 0 || static_cast<size_t>(slot) >= carry_valid.size()) {
                 throw std::runtime_error("mtp_sync_step sequence slot out of range");
             }
-            if (start_kv_pos == 0) {
-                h_hidden_src[qs] = -1;
-            } else {
-                if (!carry_valid[slot]) {
-                    throw std::runtime_error("mtp_sync_step requested carry_hidden for uninitialized sequence");
-                }
-                h_hidden_src[qs] = -(slot + 2);
+            if (start_kv_pos > 0 && !carry_valid[slot]) {
+                throw std::runtime_error("mtp_sync_step requested carry_hidden for uninitialized sequence");
             }
-            for (uint32_t i = qs + 1; i < qe; ++i) {
-                h_hidden_src[i] = static_cast<int32_t>(i - 1);
-            }
-            h_carry_src[s] = static_cast<int32_t>(qe - 1);
         }
 
-        if (d_carry_src.ensure(num_seqs * sizeof(int32_t))) ++buf_gen;
-        if (d_hidden_src.ensure(T * sizeof(int32_t))) ++buf_gen;
-        check_cuda(cudaMemcpyAsync(d_carry_src.ptr, h_carry_src, num_seqs * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, st.stream), "upload mtp step carry src");
-        check_cuda(cudaMemcpyAsync(d_hidden_src.ptr, h_hidden_src, T * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, st.stream), "upload mtp step hidden_src");
+        ensure_step_scratch(T, num_seqs);
+        mtp_build_step_src_kernel<<<static_cast<uint32_t>(num_seqs), 256, 0, st.stream>>>(
+            target.starts, target.contexts, seq_slots_dev,
+            d_hidden_src.as<int32_t>(), d_carry_src.as<int32_t>());
+        check_cuda(cudaGetLastError(), "mtp_build_step_src_kernel");
 
         const fp16* direct_emb = nullptr;
         const ushort2* img_grid = nullptr;
@@ -1127,11 +1148,14 @@ struct Engine {
         size_t meta_bytes = StepMetadata::bytes(B, B, B, block_tables_len);
         size_t meta_stride = (meta_bytes + 15) & ~static_cast<size_t>(15);
         ensure_scratchpads(st, q4, B, B, B, block_tables_len);
-        bool draft_moved = false;
-        draft_moved |= out_hidden[0].ensure(B * HC_H * sizeof(fp16));
-        draft_moved |= out_hidden[1].ensure(B * HC_H * sizeof(fp16));
-        draft_moved |= d_draft_tokens.ensure(static_cast<size_t>(num_steps) * B * sizeof(uint32_t));
-        if (draft_moved) ++buf_gen;
+        auto ensure_graph_buf = [&](DeviceBuf& buf, size_t n) {
+            if (buf.owned && n <= buf.bytes) return;
+            if (buf.ptr != nullptr) ++buf_gen;
+            buf.ensure(n);
+        };
+        ensure_graph_buf(out_hidden[0], B * HC_H * sizeof(fp16));
+        ensure_graph_buf(out_hidden[1], B * HC_H * sizeof(fp16));
+        ensure_graph_buf(d_draft_tokens, static_cast<size_t>(num_steps) * B * sizeof(uint32_t));
         h_meta_packed.ensure(static_cast<size_t>(num_steps) * meta_stride);
         h_hidden_src.ensure(B * sizeof(int32_t));
 
@@ -1141,7 +1165,7 @@ struct Engine {
         }
         if (q4.qsa_active) {
             h_carry_dst.ensure(B * sizeof(int32_t));
-            if (d_carry_dst.ensure(B * sizeof(int32_t))) ++buf_gen;
+            d_carry_dst.ensure(B * sizeof(int32_t));
             std::memcpy(h_carry_dst.ptr, seq_slots.data(), B * sizeof(int32_t));
         }
         StagingGuard staging_guard{*this, st.stream};

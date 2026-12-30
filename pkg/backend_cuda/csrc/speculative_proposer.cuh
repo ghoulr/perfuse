@@ -6,6 +6,66 @@ namespace qwen4_spec {
 
 using fp16 = __half;
 
+// Batch graphs consume device memory outside the working pool. Replace cold
+// shapes individually and fall back only for stages that have not launched.
+template<class Key, class Entry, class Hash>
+struct RoundGraphCache {
+    uint64_t& captures;
+    uint64_t& replays;
+    std::unordered_map<Key, Entry, Hash> entries{};
+    uint64_t clock = 0;
+
+    void clear() { entries.clear(); }
+
+    template<class Pred>
+    void erase_if(Pred pred) {
+        for (auto it = entries.begin(); it != entries.end(); ) {
+            if (pred(it->first, it->second)) {
+                it = entries.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    Entry* get(const Key& key) {
+        auto it = entries.find(key);
+        if (it == entries.end()) {
+            constexpr size_t reserve = 512ULL << 20;
+            size_t free_bytes, total_bytes;
+            check_cuda(cudaMemGetInfo(&free_bytes, &total_bytes), "query VRAM for speculative graph");
+            if (entries.size() >= 64 || (free_bytes < reserve && !entries.empty())) {
+                auto oldest = std::min_element(entries.begin(), entries.end(),
+                    [](const auto& a, const auto& b) { return a.second.last_use < b.second.last_use; });
+                entries.erase(oldest);
+            }
+            it = entries.try_emplace(key).first;
+        }
+        it->second.last_use = ++clock;
+        return &it->second;
+    }
+
+    template<class Warm, class Launch>
+    bool prepare(Entry*& entry, GraphEntry& stage, cudaStream_t stream, Warm warm, Launch launch) {
+        if (stage.exec) {
+            __atomic_fetch_add(&replays, 1ULL, __ATOMIC_RELAXED);
+            return false;
+        }
+        warm();
+        stage = GraphEntry::capture(stream, launch, /*allow_oom=*/true);
+        if (!stage.exec) {
+            // Never leave an empty shape for the next low-memory replacement.
+            auto it = std::find_if(entries.begin(), entries.end(),
+                [entry](const auto& item) { return &item.second == entry; });
+            entries.erase(it);
+            entry = nullptr;
+            return false;
+        }
+        __atomic_fetch_add(&captures, 1ULL, __ATOMIC_RELAXED);
+        return true;
+    }
+};
+
 // The host matcher needs only the proposals. Reuse the round's output staging
 // until the verifier has masks, then launch sampling and commit in stream order.
 struct MaskedVerify {
@@ -806,7 +866,10 @@ struct BatchWorkspace {
 
     // Lazy-allocated stochastic draft logits ([total_mtp_draft_slots, S or V] fp16).
     // Never allocated when temperature <= 0 (zero VRAM overhead for greedy).
+    // When draft_head is enabled, cold full-vocab rounds use d_full_draft_logits so
+    // growing it never invalidates warm subset graphs.
     DeviceBuf d_draft_logits;
+    DeviceBuf d_full_draft_logits;
 
     // Verification & output buffers.
     DeviceBuf d_row_tokens;
@@ -1030,7 +1093,8 @@ struct MtpProposer {
         bool any_mtp_penalties,
         bool sparse,
         const qwen4_mtp::DraftHeadView* draft_head,
-        const SamplingWorkspaceView& sample_ws
+        const SamplingWorkspaceView& sample_ws,
+        fp16* draft_logits_dev = nullptr
     ) {
         const size_t B_mtp = mtp_order.size();
         if (B_mtp == 0 || max_mtp_drafts == 0) return;
@@ -1038,6 +1102,7 @@ struct MtpProposer {
         const size_t logit_stride = (draft_head && draft_head->active_blocks > 0)
             ? static_cast<size_t>(draft_head->active_blocks * 128)
             : static_cast<size_t>(V);
+        fp16* draft_logits_base = draft_logits_dev ? draft_logits_dev : ws.d_draft_logits.as<fp16>();
 
         for (uint32_t k = 0; k < max_mtp_drafts; ++k) {
             size_t Bk = 0;
@@ -1052,7 +1117,7 @@ struct MtpProposer {
             fp16* next_out = (k + 1 < max_mtp_drafts) ? mtp.out_hidden[k & 1].as<fp16>() : nullptr;
             uint32_t* step_tok_out = mtp.d_draft_tokens.as<uint32_t>() + static_cast<size_t>(k) * B_mtp;
             fp16* step_logits_out = any_mtp_stochastic
-                ? (ws.d_draft_logits.as<fp16>() + static_cast<size_t>(k) * B_mtp * logit_stride)
+                ? (draft_logits_base + static_cast<size_t>(k) * B_mtp * logit_stride)
                 : nullptr;
 
             qwen4_mtp::Engine::DraftPenaltyArgs pen_args{};

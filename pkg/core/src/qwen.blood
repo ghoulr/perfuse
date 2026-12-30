@@ -166,6 +166,7 @@ pub fn qwen_speculation(mtp: bool, block_drafts: u32, config: MtpConfig) -> Spec
         suffix_drafts: if config.wide_suffix { SUFFIX_DRAFTS } else { 0u32 },
         full_width_single: !mtp,
         uniform_through: if mtp { 8u32 } else { std.u32.MAX },
+        ragged_verify_budget: if mtp { 32u32 } else { 0u32 },
         external_proposals: true,
     }
 }

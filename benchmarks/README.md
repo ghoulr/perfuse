@@ -1,6 +1,57 @@
 # 性能基准
 
-本目录提供基于 Python 3 标准库的 HTTP 基准脚本与 RTX 4090（24 GiB）、RTX 5070 Ti（16 GiB）实测记录，覆盖 35B 单路与并发对话、多轮前缀复用、双模型同驻和语音转写。
+[Blood 客户端](../app/bench/src/main.blood) 提供统一的性能测试入口。本目录记录 RTX 4090（24 GiB）和 RTX 5070 Ti（16 GiB）实测结果，覆盖 35B 单路对话、多轮前缀复用、双模型同驻和语音转写。
+
+[Qwen4 MTP 专项对照](mtp.md) 覆盖跨引擎并发、长输入和全词表数值对齐。
+
+## 公开数据性能基线 public-v1
+
+通用推理性能统一使用无 ASR 的 `public-v1`。独占 GPU，保留视觉和前缀缓存。省略 `--asr-model` 与 `--asr-live-model`，确认启动日志为 `asr=false`。即使没有语音请求，已加载的 GPU 语音权重也会占用显存。语音和业务回放单独记录。
+
+在项目根目录按[构建说明](../README.md#构建)准备服务。RTX 4090 上使用以下 35B 配置，`MODEL` 指向待测权重目录。
+
+```sh
+build/perfuse --model "$MODEL" --model-id qwen4-35b-a3b --port 8000 \
+  --mtp auto --vision --offload-mib 0 --kv-cache-dtype int4 \
+  --kv-cache-tokens 4M --gpu-kv-tokens 128K --max-batched-tokens 2048 \
+  --temperature 1 --top-p 0.95 --top-k 20
+```
+
+在另一终端运行客户端。不同量化方案之间固定输入、请求顺序、并发数和生成上限。仅测 HTTP 性能，三个数据集独立报告。首次下载需要系统 `curl`，其余步骤由 Blood 完成。推理服务使用可信网络内的 HTTP 地址，默认 `http://127.0.0.1:8000`。
+
+```sh
+mkdir -p build
+blood build bench.main --release -o build/perfuse-bench
+build/perfuse-bench download
+build/perfuse-bench run --base-url http://127.0.0.1:8000 \
+  --model qwen4-35b-a3b --label exl3-v3-3.0bpw-mtp-auto \
+  --concurrency 4 --output benchmark/exl3-c4-1.json
+```
+
+也可以运行 `blood run bench.main -- download` 等命令。用 `build/perfuse-bench --help` 查看所有入口。数值对齐工具仍使用 PyTorch 和 NumPy。
+
+[公开源清单](../app/bench/src/sources.blood) 固定 Hugging Face 提交、20 个文件的 SHA-256 和三份抽样摘要。`download` 会重用已验证的源文件，损坏时重新下载并校验后替换，支持离线重建抽样。`download` 和 `run` 可用 `--dataset sharegpt wikitext2 agent` 选子集，用 `--data-dir` 更改默认的 `benchmark/`。该目录约 694 MiB，原始文件、抽样和报告均由 Git 忽略。公开语料可能残留敏感内容，建议使用本地服务。
+
+| 数据与来源 | 固定输入，每组 64 条 | 观察重点 |
+|---|---|---|
+| [ShareGPT Vicuna](https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered) | 取英文清洗版首轮用户问题，保留 32–8192 字符，去重后按 SHA-256 排序取前 64 条 | 长短混合、自然停止、尾延迟 |
+| [WikiText-2 raw](https://huggingface.co/datasets/ggml-org/ci) | 将测试集等分为 64 段，各取开头 4096 个字符，加统一续写指令 | 连续文本预填和生成。固定的是字符数，按用量报告实际 token 数 |
+| [AlinCiocan 的 Fable 5 Claude Code Traces](https://huggingface.co/datasets/AlinCiocan/fable-5-claude-code-traces)（CC BY 4.0） | 按文件名选前 16 个合格公开会话，按轮次交错回放每个会话的 4 个递增历史前缀 | 多轮长输入、前缀缓存与工具上下文 |
+
+Agent 输入仅保留用户和助手文本，把工具调用及结果转成普通文本，跳过隐藏推理、图片和附件。每个事件最多保留 4096 个字符，每段会话累计至 32768 个字符，在完整用户轮次的四分位点取样。后续请求使用固定历史，不拼接模型实际回复，不执行工具。数据作者已做脱敏。
+
+### 同配置对照
+
+1. 固定 GPU、引擎版本、基座、tokenizer、对话模板、采样、MTP、KV 类型与容量、前缀策略、卸载、分块大小和其他常驻模型。用 `--label` 标明量化格式、位宽和运行配置。服务端控制采样，客户端关闭思考。MTP 能力不同的实现可先统一关闭 MTP，原生最优配置另列。
+2. 用独立进程或清空的 KV 池逐个测 1、2、4、8、16 路，每档重复三次，记录 Engram 文件驻留状态并区分冷、热运行。每次执行 [性能客户端](../app/bench/src/workload.blood) 只测一个并发档位。先以同并发预热一批 8 token 的独立请求，再按固定顺序分批同时放行，整批结束后再放下一批。Agent 组保留同一轮测试内的前缀复用。这是有限批次测试，不模拟持续到达。
+3. 输入摘要不匹配时客户端在请求前报错。对照报告先核对 `protocol`、`inputs_sha256`、模型模板、逐条输入长度、并发和 `max_tokens`。默认每条最多生成 128 token，允许自然停止，检查 `early_stops` 和总输出量。需要鉴权时用 `BENCH_API_KEY`。报告不包含消息、回答正文或密钥。
+4. 主指标 `total_output_tok_s` 为实际总输出 token 除以各批耗时之和。三次独立运行取中位数。`output_tok_s` 为单次运行内各批吞吐的中位数。同步比较请求数每秒、首字延迟 TTFT、首字后每 token 用时 TPOT、端到端延迟 E2E 的 P50/P95、缓存命中 token 和峰值输出窗口重叠数。只有一个输出 token 时不计入 TPOT。短输出或缓存差异较大时单列原因。
+
+省略 `--output` 时，`run` 将报告写入 `benchmark/<label>.json`。对照接受文件名或默认目录下的标签，兼容早期 Python 生成的 public-v1 报告。它检查协议、并发、输出上限、样本摘要、批次数和逐条输入长度，模型 ID 一致时也核对批次摘要。不同模型 ID 可能使用不同模板，需另行确认服务配置。
+
+```sh
+build/perfuse-bench compare benchmark/exl3-c4-1.json benchmark/exl3-c4-2.json
+```
 
 ## 推理正确性验收
 
@@ -16,7 +67,7 @@ python3 benchmarks/verify.py --baseline reference.json --output candidate.json
 
 | 用例 | 额外判定 |
 | --- | --- |
-| `long` | 首先跑长文检索，复用 [长文基准](http_long_concurrent_bench.py) 在中部嵌入校验码。两次都要找回校验码，实际输入至少达到 `--long-min-tokens`（默认 4096）。首次缓存命中必须为零，第二次至少命中输入的一半。 |
+| `long` | 首先跑长文检索，复用 [长文基准](../app/bench/src/long.blood) 在中部嵌入校验码。两次都要找回校验码，实际输入至少达到 `--long-min-tokens`（默认 4096）。首次缓存命中必须为零，第二次至少命中输入的一半。 |
 | `completion`、`chat` | 分别覆盖原始续写与 [固定短问答](prompts/solo_35b.json)。检查确定性和退化，未给开放式生成打语义分。 |
 | `structured` | 强制 JSON Schema，解析后精确匹配预期对象。 |
 | `tools` | 强制一次函数调用，检查函数及参数，带原始调用 ID 回传模拟工具结果，再检查第二轮答案。 |
@@ -41,10 +92,10 @@ python3 -I benchmarks/test_verify.py
 
 ## 同时提交一批任务
 
-使用 [http_batch_bench.py](http_batch_bench.py) 测量整批完成时间。输入为 JSONL 文件，每行包含一个完整的 Chat Completions 请求体。客户端提前序列化所有请求，每条使用独立连接，通过屏障同时放行。默认要求每条都正常停止、返回用量及 SSE 结束标记。带 `json_schema` 的请求还需要 Python `jsonschema` 包，逐条校验内容。固定输出长度的对照可用 `--expect-finish length`，此时每条都必须达到 `max_completion_tokens` 或 `max_tokens` 指定的输出长度。
+使用 [batch](../app/bench/src/batch.blood) 测量整批完成时间。输入为 JSONL 文件，每行包含一个完整的 Chat Completions 请求体。客户端提前序列化所有请求，每条使用独立连接，通过屏障同时放行。默认要求每条都正常停止、返回用量及 SSE 结束标记。带 `json_schema` 的请求调用项目的 Draft 2020-12 校验器。每条请求需指定输出上限，单批最多 64 路，批次摘要覆盖原始 JSONL 文件。固定输出长度的对照可用 `--expect-finish length`，此时每条都必须达到 `max_completion_tokens` 或 `max_tokens` 指定的输出长度。
 
 ```sh
-python benchmarks/http_batch_bench.py requests.jsonl \
+build/perfuse-bench batch requests.jsonl \
   --base-url http://127.0.0.1:8000 --output batch.json
 ```
 
@@ -59,7 +110,7 @@ mkdir -p build/batch
 for n in 1 2 4; do
   head -n "$n" benchmarks/prompts/batch_35b.jsonl > "build/batch/$n.jsonl"
   for i in 0 1 2 3 4 5; do
-    python3 benchmarks/http_batch_bench.py "build/batch/$n.jsonl" --expect-finish length \
+    build/perfuse-bench batch "build/batch/$n.jsonl" --expect-finish length \
       --base-url http://127.0.0.1:38082 --output "build/batch/$n-$i.json" || exit 1
   done
 done
@@ -70,12 +121,12 @@ done
 在两次独立启动、相同预热的服务上分别运行以下命令。对照组跳过最初的 160 条短请求。两组随后都提交 12 条长系统提示、12 条无关输入，再更换用户问题并复用第一批系统提示。每条只生成一个 token，用于测量预填。
 
 ```sh
-python benchmarks/prefix_pressure_bench.py --base-url http://127.0.0.1:8000 --control --output control.json
+build/perfuse-bench prefix --base-url http://127.0.0.1:8000 --control --output control.json
 # Restart the server with the same settings and warmup before the second run.
-python benchmarks/prefix_pressure_bench.py --base-url http://127.0.0.1:8000 --output pressure.json
+build/perfuse-bench prefix --base-url http://127.0.0.1:8000 --output pressure.json
 ```
 
-对比 `probe` 的命中 token 和完成时间，同时检查 `seed`、`churn` 与 `probe` 合计耗时，避免只看命中率而忽略保存状态的成本。具体能否填满检查点池取决于模型与缓存配置。
+前缀标识由种子和序号的 SHA-256 生成，与历史脚本的随机标识不同。用同一版客户端对比 `probe` 的命中 token 和完成时间，同时检查 `seed`、`churn` 与 `probe` 合计耗时，避免只看命中率而忽略保存状态的成本。具体能否填满检查点池取决于模型与缓存配置。
 
 ## Qwen4 的 FITQ 与 EXL3 同卡对照
 
@@ -108,14 +159,14 @@ DFlash2 下两档 FITQ 单路汇总较快，四路由 EXL3 领先。自动 MTP �
 ```sh
 build/perfuse --model "$MODEL" --model-id qwen4-35b-a3b --port 38082 \
   --offload-mib 0 --concurrent 4 --kv-cache-dtype int4 --kv-cache-tokens 8K \
-  --max-batched-tokens 512 --no-prefix-caching
+  --max-batched-tokens 512 --no-prefix-caching --mtp 0
 ```
 
-上面是普通解码。测内置 MTP 时在服务命令末尾加 `--mtp auto`，测 DFlash2 时加 `--draft-model "$DFLASH2_MODEL"`。每次切换权重或模式后重启服务，另开终端给该组合设一个唯一的 `LABEL`，例如 `fitq275-mtp`。
+上面是普通解码。测内置 MTP 时将 `--mtp 0` 替换为 `--mtp auto`，测 DFlash2 时替换为 `--draft-model "$DFLASH2_MODEL"`。每次切换权重或模式后重启服务，另开终端给该组合设一个唯一的 `LABEL`，例如 `fitq275-mtp`。
 
 ```sh
 for suite in solo_35b solo_35b_extended; do
-  python3 benchmarks/http_sse_bench.py --base-url http://127.0.0.1:38082 \
+  build/perfuse-bench solo --base-url http://127.0.0.1:38082 \
     --suite "benchmarks/prompts/$suite.json" --model qwen4-35b-a3b \
     --warmup 2 --runs 3 --temperature 0 --top-p 1 --seed 42 --thinking-mode off \
     --record-vram --gpu-index 0 --label "${LABEL:?}" --output "build/$LABEL-$suite.json" || exit 1
@@ -125,8 +176,10 @@ done
 三份权重依次测完同一模式后，用 [compare_sse.py](compare_sse.py) 合并同一标签下的两套题。以普通解码为例，三个标签分别为 `exl3-none`、`fitq275-none`、`fitq175-none`。
 
 ```sh
-python3 benchmarks/compare_sse.py build/exl3-none-solo_35b*.json \
-  build/fitq275-none-solo_35b*.json build/fitq175-none-solo_35b*.json
+python3 benchmarks/compare_sse.py \
+  build/exl3-none-solo_35b.json build/exl3-none-solo_35b_extended.json \
+  build/fitq275-none-solo_35b.json build/fitq275-none-solo_35b_extended.json \
+  build/fitq175-none-solo_35b.json build/fitq175-none-solo_35b_extended.json
 ```
 
 脚本检查请求摘要、轮次、缓存命中和每题的输出稳定性。它单列长度不一致的题，分别汇总输入输出等长的题和输出文本也相同的题。每题取三轮解码时间中位数，再用各题首字后的 token 总数除以这些时间之和。相同权重的贪心输出应在三种模式下一致。另报 `long_input` 首字时间和[固定批量请求](#同时提交一批任务)的整批吞吐。本表每种并发度均预热两轮，随后测五轮取中位数。投机速度还受草稿接受率影响，可通过 `/health` 的 `mtp_stats` 记录每轮请求前后的计数差。
@@ -150,19 +203,22 @@ build/perfuse --model "$MODEL" --port 8000 \
 另一终端运行流式客户端（切换引擎时保持提示集、采样、轮次与计时口径一致）：
 
 ```sh
-python3 benchmarks/http_sse_bench.py \
+build/perfuse-bench solo \
   --base-url http://127.0.0.1:8000 --model qwen4-35b-a3b \
   --warmup 1 --runs 3 --temperature 0 --top-p 1 --seed 42 \
-  --thinking-mode off --record-vram --gpu-index 0 \
-  --label perfuse-solo --output /tmp/perfuse-solo.json
+  --thinking-mode off --output /tmp/perfuse-solo.json
 ```
 
-常用选项：默认连接 `http://127.0.0.1:8000`；`--suite benchmarks/prompts/solo_35b_extended.json` 运行扩展 21 题；`--cases short_chat,code_gen` 选择子集；`--endpoint completions` 测试 `/v1/completions`；传入 `--extra-body` 覆盖模型、采样、thinking 或 `cache_prompt` 等参数时，控制台首行摘要与 JSON 报告中的对应参数按合并后的实际请求记录（其余见 `--help`）。
+用 `--suite benchmarks/prompts/solo_35b_extended.json` 运行扩展 21 题，`--cases short_chat,code_gen` 选择子集。`solo` 和 `long` 可使用 `--endpoint completions`、`--thinking-mode on|off|omit`、`--cache-prompt true|false|omit` 和 `--extra-body`。默认温度 0、top-p 1、种子 42、关闭思考。报告只保存摘要和指标。TTFT 从发送到首个正文或思考片段，`decode_tok_s` 使用首字后的输出，`itl_p95_ms` 为非空片段的间隔 P95。确定性可对照各轮 `output_sha256`。可选 `--record-resources`（或 `--record-vram`）在 Linux 上通过 `nvidia-smi` 和 `/proc/meminfo` 采集整卡显存和主机可用内存，写入 `<output>.resources.json`。默认 GPU 0，每 500 ms 采样，可用 `--gpu-index` 和 `--sample-ms` 调整。该选项只观测客户端所在机器，采样间隔内的瞬时峰值可能遗漏。
 
-**计时口径**：
-- **TTFT**：发送请求到首个非空正文或思考片段（跳过纯 role 事件）。
-- **生成速度**：`(输出 token 数 - 1) / (流结束时间 - 首字时间)`；P95 片段间隔按每轮 SSE 片段间隔的 P95 再取中位数。
-- **确定性（`det`）**：比较预热后各轮输出文本哈希；显存为测试前后快照（不含瞬时峰值）。
+### 长上下文并发
+
+```sh
+build/perfuse-bench long --concurrency 4 --prompt-tokens 32768 --calibrate \
+  --needle-depth spread --runs 3 --output benchmark/long.json
+```
+
+使用固定技术语料生成长提示。`--calibrate` 用一条短请求估计字符与 token 的比率，精确长度见每路 `prompt_tokens`。`--shared-prefix` 让多路共用文档，`--no-needle` 关闭标记回忆，默认在正文中间插入，结果见 `needle_recalled`。该专项独立于 public-v1。
 
 ### 3.0 bpw 零卸载与 Seppia
 
@@ -263,10 +319,10 @@ RTX 4090（物理 24,564 MiB，预先模拟约 2,305 MiB 桌面占用），3.0 b
 
 ## 语音转写
 
-使用 `benchmarks/http_asr_bench.py` 测试 `/v1/audio/transcriptions`（输入单声道 16 kHz PCM16 WAV）。按[语音转写配置](../README.md#语音转写)启动服务后运行：
+使用 `build/perfuse-bench asr` 测试 `/v1/audio/transcriptions`（输入单声道 16 kHz PCM16 WAV）。按[语音转写配置](../README.md#语音转写)启动服务后运行：
 
 ```sh
-python3 benchmarks/http_asr_bench.py --base-url http://127.0.0.1:8000 \
+build/perfuse-bench asr --base-url http://127.0.0.1:8000 \
   --model cohere-transcribe-2.0 --warmup 2 --runs 7 "$WAV_FILE" > /tmp/transcription.json
 ```
 

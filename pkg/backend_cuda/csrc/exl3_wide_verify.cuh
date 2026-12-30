@@ -134,12 +134,15 @@ void project_large(const fp16* __restrict__ rotated, const uint32_t* __restrict_
 
 // Small projections assign four warps to consecutive pairs of K16 tiles
 // in each K128 partition. Warp group zero sums the four results in order.
-template<int Rate, int Splits, int MaxRows>
+template<int Rate, int Splits, int MaxRows, class Product = SplitProduct>
 __global__ __launch_bounds__(256, 3)
-void project_small(const fp16* __restrict__ x, const fp16* __restrict__ suh,
-                   const uint32_t* __restrict__ trellis, float* __restrict__ partial,
+void project_small(const fp16* __restrict__ x, Product product,
                    int rows, int outputs) {
     static_assert(MaxRows == 16 || MaxRows == 32);
+    const auto prod = product.select();
+    const fp16* __restrict__ suh = prod.suh;
+    const uint32_t* __restrict__ trellis = prod.trellis;
+    float* __restrict__ partial = prod.partial;
     constexpr int MT = MaxRows / 16;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -229,7 +232,7 @@ inline void project_exact_block(cudaStream_t stream, const Matrix& m, int rows, 
     auto* partial = ws.partial.as<float>();
     if constexpr (Small) {
         project_small<Rate, Splits, MaxRows><<<dim3(m.outputs / 32, 1, Splits), 256, 0, stream>>>(
-            x, m.suh.as<fp16>(), m.trellis.as<uint32_t>(), partial, rows, m.outputs);
+            x, SplitProduct{m, partial}, rows, m.outputs);
     } else {
         auto* rotated = ws.input.as<fp16>();
         prefill::transform_rowmajor_kernel<<<dim3(inputs / 128, (rows + 3) / 4), 128, 0, stream>>>(
@@ -252,6 +255,30 @@ inline void project_exact(cudaStream_t stream, const Matrix& m, int rows, int in
     }
 }
 
+template<int Rate>
+inline void project_pair_512(cudaStream_t stream, const Matrix& a, const Matrix& b,
+                             int rows, const fp16* x, float* partial) {
+    SplitPair pair{{a, partial}, {b, partial + size_t(rows) * 512 * 16}};
+    auto kernel = rows <= 16 ? project_small<Rate, 16, 16, SplitPair>
+                             : project_small<Rate, 16, 32, SplitPair>;
+    kernel<<<dim3(16, 2, 16), 256, 0, stream>>>(x, pair, rows, 512);
+}
+
+inline void project_4096_2048_partial(cudaStream_t stream, const Matrix& m, int rows,
+                                      const fp16* x, const Workspace& ws) {
+    auto* rotated = ws.input.as<fp16>();
+    auto* partial = ws.partial.as<float>();
+    prefill::transform_rowmajor_kernel<<<dim3(4096 / 128, (rows + 3) / 4), 128, 0, stream>>>(
+        x, m.suh.as<fp16>(), rotated, 4096, rows);
+    dispatch_mul1_dense(m.rate2, [&](auto rate_tag) {
+        constexpr int Rate = decltype(rate_tag)::value;
+        auto kernel = rows <= 16 ? project_large<Rate, 32, 16, float>
+                                 : project_large<Rate, 32, 32, float>;
+        kernel<<<dim3(16, 1, 32), 128, 0, stream>>>(
+            rotated, m.trellis.as<uint32_t>(), m.svh.as<fp16>(), nullptr, partial, rows, 4096, 2048);
+    });
+}
+
 } // namespace wide_verify
 
 template<class Out>
@@ -268,58 +295,60 @@ inline void project_wide_exact(cudaStream_t stream, const Matrix& m, int rows, i
     }
     using wide_verify::project_exact;
     static_assert(extra_partials >= wide_verify::ROWS * 65536);
-#ifdef PERFUSE_SM120
-    const bool supported = rows > 8 && rows <= wide_verify::ROWS && is_mul1_dense(m.rate2);
-#else
-    const bool supported = rows == wide_verify::ROWS && (m.rate2 == 10 || m.rate2 == 12);
-#endif
-    if (supported && m.parts() == 1 && m.codebook == 2) {
+    auto dispatch_one = [&](int n, const fp16* src, Out* dst) -> bool {
         if (m.rate2 == 8) {
             if (inputs == 2048 && m.outputs >= 128 * kMaxCounterGroups && m.outputs % 128 == 0) {
-                project_exact<8, 1, false>(stream, m, rows, inputs, x, y, ws);
-                return;
+                project_exact<8, 1, false>(stream, m, n, inputs, src, dst, ws);
+                return true;
             }
             if (inputs == 4096 && m.outputs == 2048) {
-                project_exact<8, 32, false>(stream, m, rows, inputs, x, y, ws);
-                return;
+                project_exact<8, 32, false>(stream, m, n, inputs, src, dst, ws);
+                return true;
             }
             if (inputs == 2048 && m.outputs == 640) {
-                project_exact<8, 32, false>(stream, m, rows, inputs, x, y, ws);
-                return;
+                project_exact<8, 32, false>(stream, m, n, inputs, src, dst, ws);
+                return true;
             }
             if (inputs == 2048 && (m.outputs == 8192 || m.outputs == 4096)) {
                 // Both split geometries need 131072 partial floats per row.
-                const int chunk = size_t(rows) * 131072 * sizeof(float) <= ws.partial.bytes ? rows : 16;
-                for (int i = 0; i < rows; i += chunk) {
-                    const int n = std::min(rows - i, chunk);
-                    const auto* src = x + size_t(i) * inputs;
-                    auto* dst = y + size_t(i) * m.outputs;
-                    if (m.outputs == 8192) project_exact<8, 16, false>(stream, m, n, inputs, src, dst, ws);
-                    else project_exact<8, 32, false>(stream, m, n, inputs, src, dst, ws);
+                const int chunk = size_t(n) * 131072 * sizeof(float) <= ws.partial.bytes ? n : 16;
+                for (int i = 0; i < n; i += chunk) {
+                    const int cur = std::min(n - i, chunk);
+                    const auto* s = src + size_t(i) * inputs;
+                    auto* d = dst + size_t(i) * m.outputs;
+                    if (m.outputs == 8192) project_exact<8, 16, false>(stream, m, cur, inputs, s, d, ws);
+                    else project_exact<8, 32, false>(stream, m, cur, inputs, s, d, ws);
                 }
-                return;
+                return true;
             }
-        } else {
-            auto dispatch = [&](auto rate_tag) -> bool {
-                constexpr int Rate = decltype(rate_tag)::value;
-                if (inputs == 2048 && m.outputs == 8192) { project_exact<Rate, 8, false>(stream, m, rows, inputs, x, y, ws); return true; }
-                if (inputs == 2048 && m.outputs == 4096) { project_exact<Rate, 16, false>(stream, m, rows, inputs, x, y, ws); return true; }
-                if (inputs == 4096 && m.outputs == 2048) { project_exact<Rate, 32, false>(stream, m, rows, inputs, x, y, ws); return true; }
-                if (inputs == 512 && m.outputs == 2048)  { project_exact<Rate, 4, true>(stream, m, rows, inputs, x, y, ws); return true; }
-                if (inputs == 2048 && m.outputs == 640)  { project_exact<Rate, 16, true>(stream, m, rows, inputs, x, y, ws); return true; }
-                if (inputs == 2048 && m.outputs >= 128 * kMaxCounterGroups && m.outputs % 128 == 0) {
-                    project_exact<Rate, 1, false>(stream, m, rows, inputs, x, y, ws);
-                    return true;
-                }
-                return false;
-            };
-            if (m.rate2 == 10 ? dispatch(std::integral_constant<int, 10>{})
-                              : dispatch(std::integral_constant<int, 12>{})) {
-                return;
-            }
+            return false;
         }
-    }
-    for (int i = 0; i < rows; i += 8) {
-        project(stream, m, std::min(rows - i, 8), inputs, m.outputs, x + size_t(i) * inputs, y + size_t(i) * m.outputs, ws, false);
+        auto dispatch = [&](auto rate_tag) -> bool {
+            constexpr int Rate = decltype(rate_tag)::value;
+            if (inputs == 2048 && m.outputs == 8192) { project_exact<Rate, 8, false>(stream, m, n, inputs, src, dst, ws); return true; }
+            if (inputs == 2048 && m.outputs == 4096) { project_exact<Rate, 16, false>(stream, m, n, inputs, src, dst, ws); return true; }
+            if (inputs == 4096 && m.outputs == 2048) { project_exact<Rate, 32, false>(stream, m, n, inputs, src, dst, ws); return true; }
+            if (inputs == 512 && m.outputs == 2048)  { project_exact<Rate, 4, true>(stream, m, n, inputs, src, dst, ws); return true; }
+            if (inputs == 2048 && m.outputs == 640)  { project_exact<Rate, 16, true>(stream, m, n, inputs, src, dst, ws); return true; }
+            if (inputs == 2048 && m.outputs >= 128 * kMaxCounterGroups && m.outputs % 128 == 0) {
+                project_exact<Rate, 1, false>(stream, m, n, inputs, src, dst, ws);
+                return true;
+            }
+            return false;
+        };
+        return m.rate2 == 10 ? dispatch(std::integral_constant<int, 10>{})
+                             : dispatch(std::integral_constant<int, 12>{});
+    };
+    static_assert(wide_verify::ROWS % 8 == 0);
+    const bool eligible = rows > 8 && m.parts() == 1 && m.codebook == 2 && is_mul1_dense(m.rate2);
+    for (int i = 0; i < rows; i += wide_verify::ROWS) {
+        const int n = std::min(rows - i, wide_verify::ROWS);
+        const auto* src = x + size_t(i) * inputs;
+        auto* dst = y + size_t(i) * m.outputs;
+        if (eligible && n > 8 && dispatch_one(n, src, dst)) continue;
+        for (int j = 0; j < n; j += 8) {
+            project(stream, m, std::min(n - j, 8), inputs, m.outputs,
+                    src + size_t(j) * inputs, dst + size_t(j) * m.outputs, ws, false);
+        }
     }
 }

@@ -1148,44 +1148,6 @@ __global__ void finish_pair(const float* partial, const fp16* svh0, const fp16* 
     }
 }
 
-// Pass only one destination for the shared expert's gated activation.
-inline bool project_pair(cudaStream_t stream, const Matrix& a, const Matrix& b, int rows, int inputs,
-                         const fp16* x, const Workspace& scratch, fp16* dst0, fp16* dst1 = nullptr,
-                         bool verify = false) {
-    if (a.fitq.data || b.fitq.data) {
-        if (!a.fitq.data || !b.fitq.data) return false;
-        if (a.fitq.inputs != inputs || b.fitq.inputs != inputs ||
-            a.fitq.outputs != a.outputs || b.fitq.outputs != b.outputs) return false;
-        return fitq::project_pair(stream, a.fitq, b.fitq, rows, a.outputs, x, dst0, dst1,
-                                  scratch.input.ptr, scratch.input.bytes,
-                                  scratch.partial.ptr, scratch.partial.bytes);
-    }
-    if (rows < 1 || (rows > 8 && !verify) || inputs != 2048 || a.outputs != 512 || b.outputs != 512 ||
-        a.parts() != 1 || b.parts() != 1 || a.codebook != 2 || b.codebook != 2 ||
-        a.rate2 != b.rate2 || !is_mul1_dense(a.rate2)) return false;
-    static_assert(extra_partials >= 8 * 512 * 2 * 32);
-    const int sp = a.rate2 == 8 ? 32 : 16;
-    float* p = scratch.partial.as<float>();
-    auto reduce = sp == 16 ? finish_pair<16> : finish_pair<32>;
-    for (int i = 0; i < rows; i += 8) {
-        const int n = std::min(rows - i, 8);
-        SplitPair pair{{a, p}, {b, p + n * 512 * sp}};
-        const auto* src = x + i * inputs;
-        if (a.rate2 == 8) {
-            project_mul1_4bit<4, false><<<dim3(4, 2, sp), 256, 0, stream>>>(src, pair, n, inputs);
-        } else if (a.rate2 == 10) {
-            fused_splitk_product<10, false, 2, 4, 1, fp16, 1, 16, true>
-                <<<dim3(16, 2, sp), 256, 0, stream>>>(src, pair, nullptr, nullptr, n, inputs, 512, 512, false, nullptr);
-        } else {
-            fused_splitk_product<12, false, 2, 4, 1, fp16, 1, 16, true>
-                <<<dim3(16, 2, sp), 256, 0, stream>>>(src, pair, nullptr, nullptr, n, inputs, 512, 512, false, nullptr);
-        }
-        reduce<<<dim3(4, n, dst1 ? 2 : 1), 32, 0, stream>>>(
-            p, a.svh.as<fp16>(), b.svh.as<fp16>(), dst0 + i * 512, dst1 ? dst1 + i * 512 : nullptr);
-    }
-    return true;
-}
-
 #include "exl3_prefill.cuh"
 
 template<class Output>
@@ -1267,5 +1229,52 @@ void project(cudaStream_t stream, const Matrix& m, int total, int inputs, int st
     }
 }
 #include "exl3_wide_verify.cuh"
+
+// Pass only one destination for the shared expert's gated activation.
+inline bool project_pair(cudaStream_t stream, const Matrix& a, const Matrix& b, int rows, int inputs,
+                         const fp16* x, const Workspace& scratch, fp16* dst0, fp16* dst1 = nullptr,
+                         bool verify = false) {
+    if (a.fitq.data || b.fitq.data) {
+        if (!a.fitq.data || !b.fitq.data) return false;
+        if (a.fitq.inputs != inputs || b.fitq.inputs != inputs ||
+            a.fitq.outputs != a.outputs || b.fitq.outputs != b.outputs) return false;
+        return fitq::project_pair(stream, a.fitq, b.fitq, rows, a.outputs, x, dst0, dst1,
+                                  scratch.input.ptr, scratch.input.bytes,
+                                  scratch.partial.ptr, scratch.partial.bytes);
+    }
+    if (rows < 1 || (rows > 8 && !verify) || inputs != 2048 || a.outputs != 512 || b.outputs != 512 ||
+        a.parts() != 1 || b.parts() != 1 || a.codebook != 2 || b.codebook != 2 ||
+        a.rate2 != b.rate2 || !is_mul1_dense(a.rate2)) return false;
+    static_assert(extra_partials >= 8 * 512 * 2 * 32);
+    static_assert(extra_partials >= wide_verify::ROWS * 512 * 2 * 16);
+    const int sp = a.rate2 == 8 ? 32 : 16;
+    const bool wide = verify && rows > 8 && (a.rate2 == 10 || a.rate2 == 12);
+    const int step = wide ? wide_verify::ROWS : 8;
+    float* p = scratch.partial.as<float>();
+    auto reduce = sp == 16 ? finish_pair<16> : finish_pair<32>;
+    for (int i = 0; i < rows; i += step) {
+        const int n = std::min(rows - i, step);
+        const auto* src = x + size_t(i) * inputs;
+        if (wide && n > 8) {
+            if (a.rate2 == 10) wide_verify::project_pair_512<10>(stream, a, b, n, src, p);
+            else wide_verify::project_pair_512<12>(stream, a, b, n, src, p);
+        } else {
+            SplitPair pair{{a, p}, {b, p + size_t(n) * 512 * sp}};
+            if (a.rate2 == 8) {
+                project_mul1_4bit<4, false><<<dim3(4, 2, sp), 256, 0, stream>>>(src, pair, n, inputs);
+            } else if (a.rate2 == 10) {
+                fused_splitk_product<10, false, 2, 4, 1, fp16, 1, 16, true>
+                    <<<dim3(16, 2, sp), 256, 0, stream>>>(src, pair, nullptr, nullptr, n, inputs, 512, 512, false, nullptr);
+            } else {
+                fused_splitk_product<12, false, 2, 4, 1, fp16, 1, 16, true>
+                    <<<dim3(16, 2, sp), 256, 0, stream>>>(src, pair, nullptr, nullptr, n, inputs, 512, 512, false, nullptr);
+            }
+        }
+        reduce<<<dim3(4, n, dst1 ? 2 : 1), 32, 0, stream>>>(
+            p, a.svh.as<fp16>(), b.svh.as<fp16>(),
+            dst0 + size_t(i) * 512, dst1 ? dst1 + size_t(i) * 512 : nullptr);
+    }
+    return true;
+}
 
 } // namespace exl3

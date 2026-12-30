@@ -381,7 +381,9 @@ pub fn format_qwen4(
                 }
                 Encoding.append("<|im_end|>", true, mut out)
                 Encoding.append("\n", true, mut out)
-                push_prefix_hint(mut prefix_hints, out.len())
+                if !options.add_generation_prompt {
+                    push_prefix_hint(mut prefix_hints, out.len())
+                }
             }
         }
     }
@@ -390,6 +392,11 @@ pub fn format_qwen4(
     }
 
     if options.add_generation_prompt {
+        // For continuing chats, checkpoint the input the next turn will replay.
+        // Splitting at every old reply crowds out recent recurrent states.
+        if roles.contains("assistant") {
+            push_prefix_hint(mut prefix_hints, out.len())
+        }
         Encoding.append("<|im_start|>assistant\n", true, mut out)
         Encoding.append("<think>", true, mut out)
         if options.effort is .Off {

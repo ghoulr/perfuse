@@ -1,0 +1,38 @@
+namespace bench
+
+priv fn fetch(path: str, url: str, digest: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, Invalid } {
+    if std.sys.Fs.exists(path)? && sha256(std.sys.Fs.read(path)?) == digest { return }
+    let part = "$path.part"
+    std.sys.Stdio.eprintln("Downloading $path")
+    let cmd = std.sys.command("curl")
+    cmd.stderr = .Inherit
+    cmd.args = ["-q", "-fsSL", "--proto", "=https", "--retry", "3", "--connect-timeout", "30", "-o", part.clone(), url.clone()]
+    let _ = std.sys.Process.run(cmd)?
+    if sha256(std.sys.Fs.read(part)?) != digest { fail Invalid { reason: "Checksum mismatch: $path" } }
+    std.sys.Fs.rename(part, path)?
+}
+
+priv fn download(root: str, name: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Invalid, std.sys.IoError, std.sys.Nonzero, std.Malformed, std.json.Bad, zip.Error } {
+    let pin = source(name)?
+    let dir = "$root/$name"
+    std.sys.Fs.make_dir_all(dir)?
+    let paths: Vec<str> = []
+    for (file, digest) in pin.files {
+        let path = "$dir/$file"
+        fetch(path, "https://huggingface.co/datasets/${pin.repo}/resolve/${pin.revision}/$file", digest)?
+        paths.push(move path)
+    }
+    let samples = match name {
+        "sharegpt" => sharegpt(std.sys.Fs.read(paths[0])?)?
+        "wikitext2" => wikitext(std.sys.Fs.read(paths[0])?)?
+        _ => agent(paths)?
+    }
+    let payload = std.text.join(samples, "\n")
+    payload.push("\n")
+    let hash = sha256(payload)
+    std.sys.Stdio.eprintln("$name: ${samples.len()} samples, sha256=$hash")
+    if hash != pin.inputs_sha256 { fail Invalid { reason: "Unexpected public-v1 inputs: $name" } }
+    std.sys.write_text("$root/$name.jsonl", payload)?
+}

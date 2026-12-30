@@ -1,0 +1,48 @@
+namespace bench
+
+priv fn read_report(arg: str) -> Report needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = if arg.ends_with(".json") { arg.clone() } else { "benchmark/$arg.json" }
+    std.json.decode<Report>(std.sys.Fs.read_text(path)?)?
+}
+
+priv fn validate_pair(a: Report, b: Report) fails { Invalid } {
+    if a.protocol != "public-v1" || a.protocol != b.protocol || a.concurrency != b.concurrency ||
+        a.max_tokens != b.max_tokens || a.datasets.len() == 0 || a.datasets.len() != b.datasets.len() {
+        fail Invalid { reason: "Different protocols, concurrency, token limits or dataset counts" }
+    }
+    for name in a.datasets.keys_view() {
+        let .Some(left) = a.datasets.get_view(name) else { fail Invalid { reason: "Missing dataset: $name" } }
+        let .Some(right) = b.datasets.get_view(name) else { fail Invalid { reason: "Missing dataset: $name" } }
+        if left.inputs_sha256 != source(name)?.inputs_sha256 || left.inputs_sha256 != right.inputs_sha256 ||
+            left.batches.len() != right.batches.len() || left.batches.len() * a.concurrency != 64 {
+            fail Invalid { reason: "$name: unexpected inputs or batch count" }
+        }
+        for i in 0..left.batches.len() {
+            let x = left.batches[i]
+            let y = right.batches[i]
+            if x.rows.len() != a.concurrency || y.rows.len() != a.concurrency ||
+                (a.model == b.model && x.batch_sha256 != y.batch_sha256) {
+                fail Invalid { reason: "$name batch $i: request mismatch" }
+            }
+            for j in 0..a.concurrency {
+                if x.rows[j].prompt_tokens != y.rows[j].prompt_tokens {
+                    fail Invalid { reason: "$name batch $i lane $j: prompt token mismatch" }
+                }
+            }
+        }
+    }
+}
+
+priv fn compare(a: Report, b: Report) needs { std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    validate_pair(a, b)?
+    std.sys.Stdio.write_out("${a.label} (${a.model}) -> ${b.label} (${b.model}), c=${a.concurrency}, max_tokens=${a.max_tokens}\n")?
+    for name in a.datasets.keys_view() {
+        let .Some(left) = a.datasets.get_view(name) else { fail Invalid { reason: "Missing dataset: $name" } }
+        let .Some(right) = b.datasets.get_view(name) else { fail Invalid { reason: "Missing dataset: $name" } }
+        let x = left.summary
+        let y = right.summary
+        let pct = rounded((y.total_output_tok_s / x.total_output_tok_s - 1.0) * 100.0)
+        std.sys.Stdio.write_out("$name: ${x.total_output_tok_s} -> ${y.total_output_tok_s} tok/s ($pct%), TTFT p95 ${x.ttft_p95_ms} -> ${y.ttft_p95_ms} ms, E2E p95 ${x.e2e_p95_ms} -> ${y.e2e_p95_ms} ms, cached ${std.json.encode(x.cached_tokens)} -> ${std.json.encode(y.cached_tokens)}, output ${x.output_tokens} -> ${y.output_tokens}\n")?
+    }
+}

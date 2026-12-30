@@ -1,5 +1,15 @@
 namespace cli
 
+test "native MTP defaults respect the model and explicit draft options" {
+    assert resolve_draft_model(.None, "", .NativeMtp) == "mtp"
+    assert resolve_draft_model(.None, "", .None).is_empty()
+    assert resolve_draft_model(.Some(.Off), "", .NativeMtp).is_empty()
+    assert resolve_draft_model(.None, "dflash2", .NativeMtp) == "dflash2"
+    assert resolve_draft_model(.None, "ngram", .None) == "ngram"
+    // The model loader must see explicit requests to reject unsupported MTP.
+    assert resolve_draft_model(.Some(.Auto), "", .None) == "mtp"
+}
+
 test "parse_token_count, parse_mtp_value, and take_flag_value" {
     assert parse_token_count("0", "--test")? == 0u64
     assert parse_token_count("4096", "--test")? == 4096u64

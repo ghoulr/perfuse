@@ -9,11 +9,8 @@
 #include <cuda_runtime.h>
 #ifdef PERFUSE_NVJPEG
 #include <nvjpeg.h>
-#include <atomic>
 #include <condition_variable>
-#include <future>
 #include <mutex>
-#include <thread>
 #ifdef __linux__
 #include <pthread.h>
 #endif
@@ -35,16 +32,25 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <future>
 #include <initializer_list>
 #include <memory>
 #include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <atomic>
+#include <cerrno>
+#include <thread>
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -68,16 +74,19 @@ void check_cublas(cublasStatus_t st, const char* what) {
 struct DeviceBuf {
     void* ptr = nullptr;
     size_t bytes = 0;
-    bool owned = true;
+    bool owned = true;   // GPU-resident backing (false for non-resident / borrowed views)
+    bool pooled = false; // Sub-allocated from WeightArena (freed with its owning slab)
 
     DeviceBuf() = default;
     ~DeviceBuf() { reset(); }
     DeviceBuf(const DeviceBuf&) = delete;
     DeviceBuf& operator=(const DeviceBuf&) = delete;
-    DeviceBuf(DeviceBuf&& o) noexcept : ptr(o.ptr), bytes(o.bytes), owned(o.owned) {
+    DeviceBuf(DeviceBuf&& o) noexcept
+        : ptr(o.ptr), bytes(o.bytes), owned(o.owned), pooled(o.pooled) {
         o.ptr = nullptr;
         o.bytes = 0;
         o.owned = true;
+        o.pooled = false;
     }
     DeviceBuf& operator=(DeviceBuf&& o) noexcept {
         if (this != &o) {
@@ -85,9 +94,11 @@ struct DeviceBuf {
             ptr = o.ptr;
             bytes = o.bytes;
             owned = o.owned;
+            pooled = o.pooled;
             o.ptr = nullptr;
             o.bytes = 0;
             o.owned = true;
+            o.pooled = false;
         }
         return *this;
     }
@@ -97,32 +108,102 @@ struct DeviceBuf {
         b.ptr = dev_ptr;
         b.bytes = nbytes;
         b.owned = false;
+        b.pooled = false;
+        return b;
+    }
+
+    static DeviceBuf pooled_view(void* dev_ptr, size_t nbytes) {
+        DeviceBuf b;
+        b.ptr = dev_ptr;
+        b.bytes = nbytes;
+        b.owned = true;
+        b.pooled = true;
         return b;
     }
 
     void reset() {
         if (ptr != nullptr) {
-            if (owned) cudaFree(ptr);
+            if (owned && !pooled) cudaFree(ptr);
             ptr = nullptr;
             bytes = 0;
             owned = true;
+            pooled = false;
         }
     }
 
     // Returns true if underlying pointer was reallocated (invalidating captured CUDA graphs).
     bool ensure(size_t need_bytes) {
-        if (owned && need_bytes <= bytes) return false;
+        if (owned && !pooled && need_bytes <= bytes) return false;
         reset();
         if (need_bytes > 0) {
-            check_cuda(cudaMalloc(&ptr, need_bytes), "cudaMalloc");
+            const cudaError_t rc = cudaMalloc(&ptr, need_bytes);
+            // Clear non-sticky OOM from thread-local CUDA error state before throwing so
+            // post-failure health checks and subsequent smaller rounds do not fail on a stale OOM.
+            if (rc == cudaErrorMemoryAllocation && cudaPeekAtLastError() == rc) {
+                (void)cudaGetLastError();
+            }
+            check_cuda(rc, "cudaMalloc");
             bytes = need_bytes;
             owned = true;
+            pooled = false;
         }
         return true;
     }
 
     template <typename T>
     T* as() const { return reinterpret_cast<T*>(ptr); }
+};
+
+// Contiguous GPU slab pool for permanent Qwen4 model weights, avoiding tens of
+// thousands of small cudaMalloc calls and sub-allocator VRAM fragmentation.
+struct WeightArena {
+    static constexpr size_t ALIGN = 256;
+    static constexpr size_t MIN_SLAB_BYTES = 4ULL << 20;
+    static constexpr size_t MAX_SLAB_BYTES = 32ULL << 20;
+    static constexpr size_t MAX_TENSOR_BYTES = 8ULL << 20;
+
+    std::vector<DeviceBuf> slabs;
+    uint8_t* cur_base = nullptr;
+    size_t cur_cap = 0;
+    size_t cur_used = 0;
+
+    bool can_alloc(size_t bytes) const noexcept {
+        return bytes > 0 && bytes <= MAX_TENSOR_BYTES;
+    }
+
+    DeviceBuf try_alloc(size_t bytes) {
+        const size_t aligned = (bytes + ALIGN - 1) & ~(ALIGN - 1);
+        if (!cur_base || cur_cap - cur_used < aligned) {
+            const size_t grow_cap = std::min<size_t>(
+                MAX_SLAB_BYTES,
+                MIN_SLAB_BYTES << std::min<size_t>(slabs.size(), 3));
+            const size_t slab_bytes = std::max(grow_cap, aligned);
+            void* slab_ptr = nullptr;
+            const cudaError_t rc = cudaMalloc(&slab_ptr, slab_bytes);
+            if (rc == cudaErrorMemoryAllocation) {
+                (void)cudaGetLastError();
+                return DeviceBuf{};
+            }
+            check_cuda(rc, "cudaMalloc weight slab");
+            DeviceBuf slab;
+            slab.ptr = slab_ptr;
+            slab.bytes = slab_bytes;
+            slabs.push_back(std::move(slab));
+            cur_base = slabs.back().as<uint8_t>();
+            cur_cap = slab_bytes;
+            cur_used = 0;
+        }
+        uint8_t* dst = cur_base + cur_used;
+        cur_used += aligned;
+        return DeviceBuf::pooled_view(dst, bytes);
+    }
+
+    void reset() noexcept {
+        slabs.clear();
+        cur_base = nullptr;
+        cur_cap = 0;
+        cur_used = 0;
+    }
 };
 
 struct PinnedBuf {
@@ -1762,7 +1843,7 @@ struct GraphEntry {
     }
 
     template<class Launch>
-    static GraphEntry capture(cudaStream_t stream, Launch launch) {
+    static GraphEntry capture(cudaStream_t stream, Launch launch, bool allow_oom = false) {
         GraphEntry entry;
         check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "BeginCapture");
         try {
@@ -1774,7 +1855,12 @@ struct GraphEntry {
             throw;
         }
         check_cuda(cudaStreamEndCapture(stream, &entry.graph), "EndCapture");
-        check_cuda(cudaGraphInstantiate(&entry.exec, entry.graph, nullptr, nullptr, 0), "GraphInstantiate");
+        const auto rc = cudaGraphInstantiate(&entry.exec, entry.graph, nullptr, nullptr, 0);
+        if (allow_oom && rc == cudaErrorMemoryAllocation) {
+            if (cudaPeekAtLastError() == rc) (void)cudaGetLastError();
+            return {};
+        }
+        check_cuda(rc, "GraphInstantiate");
         return entry;
     }
 
@@ -2116,6 +2202,7 @@ struct Qwen3CudaState {
     GemmCache gemm_cache;
     std::unordered_map<int, GraphEntry> decode_graphs;
 
+    WeightArena weight_arena;
     std::unordered_map<std::string, LoadedWeight> raw_weights;
 
 #ifdef PERFUSE_NVJPEG
@@ -2254,12 +2341,14 @@ struct Qwen3CudaState {
 
     SamplingWorkspaceView ensure_sampling_workspace(int rows) {
         if (rows > sample_ws_max_rows) {
-            int cap = std::max(rows, std::max(32, sample_ws_max_rows * 2));
-            bool moved = false;
-            moved |= sample_ws_headers.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
-            moved |= sample_ws_cands.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
+            const int cap = std::max(rows, std::max(32, sample_ws_max_rows * 2));
+            // Invalidate before DeviceBuf::ensure frees live pointers so OOM cannot leave stale
+            // graphs or a non-zero max_rows masking a null headers/cands buffer on smaller batches.
+            ++sample_ws_gen;
+            sample_ws_max_rows = 0;
+            sample_ws_headers.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
+            sample_ws_cands.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
             sample_ws_max_rows = cap;
-            if (moved) ++sample_ws_gen;
         }
         return {sample_ws_headers.as<BlockTopKHeader>(), sample_ws_cands.as<TopKCand>(),
                 sample_ws_max_rows, SAMPLING_MULTISM_MAX_GROUPS};
@@ -2267,12 +2356,12 @@ struct Qwen3CudaState {
 
     SamplingWorkspaceView ensure_draft_sampling_workspace(int rows) {
         if (rows > draft_sample_ws_max_rows) {
-            int cap = std::max(rows, std::max(8, draft_sample_ws_max_rows * 2));
-            bool moved = false;
-            moved |= draft_sample_ws_headers.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
-            moved |= draft_sample_ws_cands.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
+            const int cap = std::max(rows, std::max(8, draft_sample_ws_max_rows * 2));
+            ++sample_ws_gen;
+            draft_sample_ws_max_rows = 0;
+            draft_sample_ws_headers.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * sizeof(BlockTopKHeader));
+            draft_sample_ws_cands.ensure(static_cast<size_t>(cap) * SAMPLING_MULTISM_MAX_GROUPS * FAST_TOPK_MAX * sizeof(TopKCand));
             draft_sample_ws_max_rows = cap;
-            if (moved) ++sample_ws_gen;
         }
         return {draft_sample_ws_headers.as<BlockTopKHeader>(), draft_sample_ws_cands.as<TopKCand>(),
                 draft_sample_ws_max_rows, SAMPLING_MULTISM_MAX_GROUPS};
@@ -2330,8 +2419,11 @@ struct Qwen3CudaState {
         embed_tokens.reset();
         embed_tokens_q.reset();
         embed_tokens_scales.reset();
+        final_norm.reset();
         lm_head = {};
+        layers.clear();
         raw_weights.clear();
+        weight_arena.reset();
         decode_graphs.clear();
         gemm_cache.clear();
         fitq_store.clear_all();
@@ -3635,6 +3727,10 @@ struct Qwen3CudaState {
         if (!finalized) throw std::runtime_error("model is not finalized");
         StepSlot& slot = slots[next_slot];
         if (slot.pending) throw std::runtime_error("step slot still pending");
+        if ((qwen4_mtp_rounds && qwen4_mtp_rounds->pending) ||
+            (qwen4_dflash2_rounds && qwen4_dflash2_rounds->pending)) {
+            throw std::runtime_error("cannot call submit_step while a speculative round is pending");
+        }
         if (!token_ids_len || token_ids_len > INT_MAX || sample_token_indices_len > INT_MAX ||
             max_blocks_per_seq > INT_MAX) throw std::runtime_error("invalid batch dimensions");
         if (prev_sample_slots_len && prev_sample_slots_len != token_ids_len) {
@@ -3725,15 +3821,9 @@ struct Qwen3CudaState {
                 throw std::runtime_error("kv slot out of range: " + std::to_string(slot_mapping_ptr[i]));
             }
         }
-#ifdef PERFUSE_NVJPEG
-        update_text_priority();
-#endif
         vision::Batch media{vision_ptr, vision_len, images};
         if (vision_len) {
             if (!vision_ptr) throw std::runtime_error("null vision_ptr for non-empty vision slices");
-            image_grid.ensure(token_ids_len * sizeof(ushort2));
-            media.grid = image_grid.as<ushort2>();
-            check_cuda(cudaMemsetAsync(media.grid, 0, token_ids_len * sizeof(ushort2), stream), "clear image offsets");
             for (size_t i = 0; i < vision_len; ++i) {
                 const auto& s = vision_ptr[i];
 #ifdef PERFUSE_NVJPEG
@@ -3868,12 +3958,25 @@ struct Qwen3CudaState {
             qwen4_grouped_prefill.can_use(
                 *qwen4, qwen4_offload.get(), T, num_seqs, vision_len,
                 prev_sample_slots_ptr, prev_sample_slots_len, grouped_micro_chunk);
+
+        // Reject invalid batches before recovery can clear the preceding step's exports.
+        bool q4_state_mutated = false;
+        try {
+#ifdef PERFUSE_NVJPEG
+        update_text_priority();
+#endif
+        if (vision_len) {
+            image_grid.ensure(token_ids_len * sizeof(ushort2));
+            media.grid = image_grid.as<ushort2>();
+            check_cuda(cudaMemsetAsync(media.grid, 0, token_ids_len * sizeof(ushort2), stream), "clear image offsets");
+        }
         if (qwen4) {
             const size_t scratch_T = use_grouped_prefill ? static_cast<size_t>(grouped_micro_chunk) : T;
             qwen4->ensure_scratchpads(*this, scratch_T, NS, num_seqs, ensure_blocks, nullptr, T);
             if (qwen4_mtp) {
                 const size_t hidden_bytes = T * qwen4->cfg.hc_count * cfg.hidden_size * sizeof(__half);
                 if (qwen4->mtp_target_hidden.ensure(hidden_bytes)) qwen4->invalidate_decode();
+                if (qwen4_mtp_rounds) qwen4_mtp->ensure_step_scratch(T, num_seqs);
             }
         } else {
             ensure_scratchpads(T, NS, num_seqs, blocks);
@@ -3922,6 +4025,9 @@ struct Qwen3CudaState {
         }
         auto graph = speculate ? speculative_graph(max_blocks_per_seq, NS) :
                      is_canonical_decode && !prime ? decode_graph(T, max_blocks_per_seq) : nullptr;
+        const uint32_t bslot = next_slot & 1u;
+        const uint32_t* step_prev_tokens = slots[next_slot ^ 1].snapshot.as<uint32_t>();
+        const uint8_t* step_skip_mask_dev = nullptr;
         check_cuda(cudaEventRecord(slot.started, stream), "record step start");
         check_cuda(cudaMemcpyAsync(d_meta_packed.ptr, slot.metadata.ptr, bytes, cudaMemcpyHostToDevice, stream), "upload step");
         if (has_logit_mask) {
@@ -3954,10 +4060,6 @@ struct Qwen3CudaState {
                 draft->owners[i] = {sample_seq_ids_ptr[i], context_lens_ptr[i], positions_ptr[sample_token_indices_ptr[i]]};
             }
         }
-        bool q4_state_mutated = false;
-        const uint32_t bslot = next_slot & 1u;
-        const uint32_t* step_prev_tokens = slots[next_slot ^ 1].snapshot.as<uint32_t>();
-        const uint8_t* step_skip_mask_dev = nullptr;
         auto prepare_step_penalties = [&]() {
             if (qwen4) {
                 penalty_state.ensure_capacity(qwen4->pool_capacity, stream);
@@ -4011,7 +4113,6 @@ struct Qwen3CudaState {
                            "upload penalty sample slots");
             }
         };
-        try {
         if (qwen4) {
             StepSlot& prev_slot = slots[next_slot ^ 1];
             q4_state_mutated = true;
@@ -4021,6 +4122,9 @@ struct Qwen3CudaState {
                                      seq_ids_ptr, num_seqs, vision_seqs, stream);
             prepare_step_penalties();
             if (qwen4_mtp) {
+                if (qwen4_mtp_rounds) {
+                    qwen4_mtp_rounds->ensure_auto_prime_scratch(*qwen4, *qwen4_mtp, T, num_seqs, stream);
+                }
                 for (size_t s = 0; s < num_seqs; ++s) {
                     uint32_t q_len = query_starts_ptr[s + 1] - query_starts_ptr[s];
                     if (context_lens_ptr[s] == q_len) {
@@ -4137,14 +4241,24 @@ struct Qwen3CudaState {
                                        cudaMemcpyDeviceToHost, copy_stream), "download samples");
         }
         check_cuda(cudaEventRecord(slot.copied, copy_stream), "record copy");
+        if (prime) {
+            StepMetadata real(d_meta_packed.ptr, T, NS, num_seqs);
+            if (use_exl3) eagle->prefill<__half>(*this, real, T, media.grid, NS);
+            else eagle->prefill<__nv_bfloat16>(*this, real, T, media.grid, NS);
+        }
         } catch (...) {
+            if (draft) draft->active = 0;
+            recover_after_submit_failure();
+            // Sampling can overwrite the preceding ticket before priming fails.
+            // Invalidate the relay if even its saved copy cannot be restored.
+            if (last_count &&
+                (cudaMemcpyAsync(out_tokens_dev.ptr, slots[next_slot ^ 1].snapshot.ptr,
+                                 last_count * sizeof(uint32_t), cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+                 cudaStreamSynchronize(stream) != cudaSuccess)) {
+                last_count = 0;
+            }
             if (q4_state_mutated && qwen4) {
-                if (qwen4->ple_stream) {
-                    (void)cudaStreamSynchronize(qwen4->ple_stream);
-                }
                 if (use_grouped_prefill) {
-                    (void)cudaStreamSynchronize(stream);
-                    (void)cudaStreamSynchronize(copy_stream);
                     qwen4_grouped_prefill.on_step_collected(next_slot);
                     qwen4_grouped_prefill.release_transient_vram();
                 }
@@ -4160,11 +4274,6 @@ struct Qwen3CudaState {
                 }
             }
             throw;
-        }
-        if (prime) {
-            StepMetadata real(d_meta_packed.ptr, T, NS, num_seqs);
-            if (use_exl3) eagle->prefill<__half>(*this, real, T, media.grid, NS);
-            else eagle->prefill<__nv_bfloat16>(*this, real, T, media.grid, NS);
         }
         if (qwen4) {
             for (size_t s = 0; s < num_seqs; ++s) {
@@ -4291,56 +4400,10 @@ struct Qwen3CudaState {
         const uint32_t slot_tokens = qwen4->tiered_slot_tokens(block_size);
         const int single_layer_gpu_slots = static_cast<int>(qwen4->tiered_kv_blocks * (block_size / slot_tokens));
         const uint32_t total_tokens = static_cast<uint32_t>(token_ids_len);
-        const auto plan = grouped_prefill::GroupedPrefillPlanner::plan(
-            qwen4->topology,
-            qwen4->tiered_kv_active(),
-            qwen4->qsa_active,
-            start_pos,
-            total_tokens,
-            chunk_size,
-            single_layer_gpu_slots,
-            static_cast<int>(slot_tokens));
-        if (!plan.eligible) {
-            return 1;
-        }
-
-        const size_t H = cfg.hidden_size;
-        const size_t HC = qwen4->cfg.hc_count;
-        const size_t HC_H = HC * H;
+        // The failure path drains outstanding copies before staging goes out of scope.
         grouped_prefill::HostResidualStaging staging;
-        if (!staging.try_init(token_ids_len, HC_H, chunk_size, plan.staging_mode)) {
-            return 1;
-        }
-
-        // All eligibility & host RAM checks passed; allocate scratchpads and run grouped prefill.
-        const size_t max_meta_bytes = StepMetadata::bytes(chunk_size, 1, 1, block_table_len);
-        qwen4->ensure_scratchpads(*this, chunk_size, 1, 1, block_table_len);
-        if (qwen4_mtp) {
-            const size_t hidden_bytes = static_cast<size_t>(chunk_size) * HC_H * sizeof(__half);
-            if (qwen4->mtp_target_hidden.ensure(hidden_bytes)) qwen4->invalidate_decode();
-        }
-        slots[0].metadata.ensure(max_meta_bytes);
-        slots[1].metadata.ensure(max_meta_bytes);
-        slots[0].tokens.ensure(sizeof(uint32_t));
-        slots[0].snapshot.ensure(sizeof(uint32_t));
-        qwen4->h_seq_slots[0].ensure(sizeof(int32_t));
-        qwen4->h_seq_slots[1].ensure(sizeof(int32_t));
-        qwen4->h_seq_resets[0].ensure(sizeof(uint8_t));
-        qwen4->h_seq_resets[1].ensure(sizeof(uint8_t));
-        if (qwen4->has_ple) {
-            const size_t max_ple_bytes = static_cast<size_t>(chunk_size) *
-                static_cast<size_t>(qwen4->ngram.num_heads) *
-                static_cast<size_t>(qwen4->ngram.row_words) * sizeof(uint16_t);
-            qwen4->h_ple_packed[0].ensure(max_ple_bytes);
-            qwen4->h_ple_packed[1].ensure(max_ple_bytes);
-        }
-
+        DeviceBuf dflash_tail_aux;
         DeviceBuf d_block_table;
-        d_block_table.ensure(block_table_len * sizeof(int32_t));
-        check_cuda(cudaMemcpyAsync(d_block_table.ptr, block_table_ptr,
-                                   block_table_len * sizeof(int32_t), cudaMemcpyHostToDevice, stream),
-                   "upload grouped block_table");
-
         struct LocalEvents {
             cudaEvent_t ev[2] = {nullptr, nullptr};
             bool pending[2] = {false, false};
@@ -4362,12 +4425,59 @@ struct Qwen3CudaState {
                 }
             }
         } meta_ev;
+        bool q4_state_mutated = false;
+        int slot_id = -1;
+        try {
+        const auto plan = grouped_prefill::GroupedPrefillPlanner::plan(
+            qwen4->topology,
+            qwen4->tiered_kv_active(),
+            qwen4->qsa_active,
+            start_pos,
+            total_tokens,
+            chunk_size,
+            single_layer_gpu_slots,
+            static_cast<int>(slot_tokens));
+        if (!plan.eligible) {
+            return 1;
+        }
+
+        const size_t H = cfg.hidden_size;
+        const size_t HC = qwen4->cfg.hc_count;
+        const size_t HC_H = HC * H;
+        if (!staging.try_init(token_ids_len, HC_H, chunk_size, plan.staging_mode)) {
+            return 1;
+        }
+
+        // All eligibility & host RAM checks passed; allocate scratchpads and run grouped prefill.
+        const size_t max_meta_bytes = StepMetadata::bytes(chunk_size, 1, 1, block_table_len);
+        qwen4->ensure_scratchpads(*this, chunk_size, 1, 1, block_table_len);
+        if (qwen4_mtp) {
+            const size_t hidden_bytes = static_cast<size_t>(chunk_size) * HC_H * sizeof(__half);
+            if (qwen4->mtp_target_hidden.ensure(hidden_bytes)) qwen4->invalidate_decode();
+            if (qwen4_mtp_rounds) qwen4_mtp->ensure_step_scratch(chunk_size, 1);
+        }
+        slots[0].metadata.ensure(max_meta_bytes);
+        slots[1].metadata.ensure(max_meta_bytes);
+        slots[0].tokens.ensure(sizeof(uint32_t));
+        slots[0].snapshot.ensure(sizeof(uint32_t));
+        qwen4->h_seq_slots[0].ensure(sizeof(int32_t));
+        qwen4->h_seq_slots[1].ensure(sizeof(int32_t));
+        qwen4->h_seq_resets[0].ensure(sizeof(uint8_t));
+        qwen4->h_seq_resets[1].ensure(sizeof(uint8_t));
+        if (qwen4->has_ple) {
+            const size_t max_ple_bytes = static_cast<size_t>(chunk_size) *
+                static_cast<size_t>(qwen4->ngram.num_heads) *
+                static_cast<size_t>(qwen4->ngram.row_words) * sizeof(uint16_t);
+            qwen4->h_ple_packed[0].ensure(max_ple_bytes);
+            qwen4->h_ple_packed[1].ensure(max_ple_bytes);
+        }
+
+        d_block_table.ensure(block_table_len * sizeof(int32_t));
         meta_ev.init();
 
         const bool use_dflash_tail = (qwen4_dflash2 != nullptr && qwen4->dflash_num_taps > 0);
         uint32_t dflash_keep_tail = 0u;
         uint32_t dflash_tail_start = total_tokens;
-        DeviceBuf dflash_tail_aux;
         if (use_dflash_tail) {
             dflash_keep_tail = std::min<uint32_t>(total_tokens, static_cast<uint32_t>(qwen4_dflash2->cfg.sliding_window));
             dflash_tail_start = total_tokens - dflash_keep_tail;
@@ -4376,9 +4486,9 @@ struct Qwen3CudaState {
             dflash_tail_aux.ensure(aux_bytes);
         }
 
-        bool q4_state_mutated = false;
-        int slot_id = -1;
-        try {
+            check_cuda(cudaMemcpyAsync(d_block_table.ptr, block_table_ptr,
+                                       block_table_len * sizeof(int32_t), cudaMemcpyHostToDevice, stream),
+                       "upload grouped block_table");
             qwen4::SeqRecurrentSlot& rec = qwen4->get_or_alloc_seq(seq_id, stream);
             slot_id = rec.slot_idx;
             rec.has_vision = false;
@@ -4395,9 +4505,14 @@ struct Qwen3CudaState {
             if (start_pos == 0u && !was_seeded) {
                 penalty_state.reset_slot_gpu(slot_id, stream);
             }
-            if (qwen4_mtp && start_pos == 0u) {
-                qwen4_mtp->invalidate_seq(slot_id);
-                if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot_id);
+            if (qwen4_mtp) {
+                if (qwen4_mtp_rounds) {
+                    qwen4_mtp_rounds->ensure_auto_prime_scratch(*qwen4, *qwen4_mtp, chunk_size, 1, stream);
+                }
+                if (start_pos == 0u) {
+                    qwen4_mtp->invalidate_seq(slot_id);
+                    if (qwen4_mtp_rounds) qwen4_mtp_rounds->invalidate_seq(slot_id);
+                }
             }
             if (qwen4_dflash2) {
                 qwen4_dflash2->ensure_pool_capacity(qwen4->pool_capacity, stream);
@@ -4700,6 +4815,8 @@ struct Qwen3CudaState {
             qwen4->set_committed_len(seq_id, end_ctx_len);
             return 0;
         } catch (...) {
+            recover_after_submit_failure();
+            last_count = 0;
             if (q4_state_mutated && qwen4) {
                 qwen4->set_committed_len(seq_id, 0u);
                 if (slot_id >= 0) {
@@ -5425,7 +5542,7 @@ struct Qwen3CudaState {
     // Shared GPU recovery after a failed step or speculative submission: independently syncs
     // all active streams without short-circuiting, clears exported hidden row counts, and
     // poisons speculative engines if any stream sync fails.
-    void recover_after_submit_failure() {
+    void recover_after_submit_failure() noexcept {
         bool sync_ok = true;
         if (stream && cudaStreamSynchronize(stream) != cudaSuccess) sync_ok = false;
         if (copy_stream && cudaStreamSynchronize(copy_stream) != cudaSuccess) sync_ok = false;
@@ -5437,11 +5554,17 @@ struct Qwen3CudaState {
                 cudaStreamSynchronize(qwen4->moe_prefetch.prefetch_stream) != cudaSuccess) {
                 sync_ok = false;
             }
+            if (qwen4->tiered_prefetch.prefetch_stream &&
+                cudaStreamSynchronize(qwen4->tiered_prefetch.prefetch_stream) != cudaSuccess) {
+                sync_ok = false;
+            }
             qwen4->invalidate_decode();
             qwen4->mtp_target_hidden_rows = 0;
             qwen4->exported_layer_hidden_rows = 0;
             qwen4->dflash_aux_hidden_rows = 0;
         }
+        // Scratch growth can fail after replacing some captured pointers.
+        decode_graphs.clear();
         if (!sync_ok && qwen4_mtp) {
             qwen4_mtp->poisoned = true;
         }
@@ -5472,6 +5595,24 @@ bool validate_config(const PerfuseCudaModelConfig* cfg) {
         return false;
     }
     return true;
+}
+
+// In-place 16-bit weight conversion, bit-exact with host float round-trip across all 65,536 values.
+template <bool Bf16ToFp16>
+__global__ void convert_16bit_weight_inplace_kernel(uint16_t* data, size_t n) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (; i < n; i += stride) {
+        if constexpr (Bf16ToFp16) {
+            __nv_bfloat16_raw raw{data[i]};
+            const __half h = __float2half_rn(__bfloat162float(__nv_bfloat16(raw)));
+            data[i] = __half_raw(h).x;
+        } else {
+            __half_raw raw{data[i]};
+            const __nv_bfloat16 b = __float2bfloat16_rn(__half2float(__half(raw)));
+            data[i] = __nv_bfloat16_raw(b).x;
+        }
+    }
 }
 
 } // namespace
@@ -6311,13 +6452,34 @@ int32_t perfuse_cuda_load_weight(
             // Loaded directly into mapped pinned host memory; no VRAM allocation needed.
         } else {
             size_t bytes = size_t(numel) * 2;
-            lw.buf.ensure(bytes);
+            const bool arena_eligible =
+                !state->use_fitq && state->qwen4 != nullptr &&
+                !state->qwen4_offload &&
+                !(dtype_code == 6 && shape_len != 3) &&
+                state->weight_arena.can_alloc(bytes);
+            if (arena_eligible) {
+                lw.buf = state->weight_arena.try_alloc(bytes);
+            }
+            if (!lw.buf.ptr && bytes > 0) {
+                lw.buf.ensure(bytes);
+            }
             const uint32_t native_dtype = text_fp16 ? 1 : 0;
+            constexpr uint64_t GPU_CONVERT_MIN_ELEMS = 16384;
             if (dtype_code == 6 || dtype_code == native_dtype) {
                 lw.dtype = dtype_code == 6 ? 6 : 0;
-                if (bytes > 0) {
-                    check_cuda(cudaMemcpy(lw.buf.ptr, data_ptr, bytes, cudaMemcpyHostToDevice), "upload weight");
+                if (bytes > 0) check_cuda(cudaMemcpy(lw.buf.ptr, data_ptr, bytes, cudaMemcpyHostToDevice), "upload weight");
+            } else if (dtype_code != 2 && numel >= GPU_CONVERT_MIN_ELEMS) {
+                check_cuda(cudaMemcpy(lw.buf.ptr, data_ptr, bytes, cudaMemcpyHostToDevice), "upload weight");
+                const int blocks = static_cast<int>(std::min<uint64_t>((numel + 255) / 256, 4096));
+                if (text_fp16) {
+                    convert_16bit_weight_inplace_kernel<true><<<blocks, 256, 0, 0>>>(
+                        lw.buf.as<uint16_t>(), static_cast<size_t>(numel));
+                } else {
+                    convert_16bit_weight_inplace_kernel<false><<<blocks, 256, 0, 0>>>(
+                        lw.buf.as<uint16_t>(), static_cast<size_t>(numel));
                 }
+                check_cuda(cudaGetLastError(), "convert weight dtype");
+                check_cuda(cudaStreamSynchronize(0), "sync converted weight");
             } else {
                 auto convert = [&](auto* src, auto dst) {
                     std::vector<decltype(dst)> tmp(numel);
@@ -6538,8 +6700,6 @@ int32_t perfuse_cuda_submit_batch(
     clear_error();
     if (handle == 0) { set_error("invalid model handle"); return -1; }
     auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
-    const bool round_pending = (state->qwen4_mtp_rounds && state->qwen4_mtp_rounds->pending) ||
-                               (state->qwen4_dflash2_rounds && state->qwen4_dflash2_rounds->pending);
     try {
         if (!out_slot) throw std::runtime_error("null out_slot");
         *out_slot = state->submit_step(
@@ -6560,14 +6720,10 @@ int32_t perfuse_cuda_submit_batch(
         );
         return 0;
     } catch (const std::exception& e) {
-        if (!round_pending) {
-            // A partially queued copy must finish before this pinned slot can be reused.
-            if (state->draft) state->draft->active = 0;
-            state->recover_after_submit_failure();
-            // Scratch growth can fail after replacing some of the captured pointers.
-            state->decode_graphs.clear();
-        }
         set_error(e.what());
+        return -1;
+    } catch (...) {
+        set_error("unknown exception in submit_step");
         return -1;
     }
 }
@@ -6665,8 +6821,9 @@ int32_t perfuse_cuda_try_grouped_prefill(
 ) {
     clear_error();
     if (!handle) { set_error("invalid model handle"); return -1; }
+    auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
     try {
-        return reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle))->try_grouped_prefill(
+        return state->try_grouped_prefill(
             seq_id, seq_reset,
             token_ids_ptr, token_ids_len, start_pos,
             slot_mapping_ptr, slot_mapping_len,
@@ -6674,6 +6831,9 @@ int32_t perfuse_cuda_try_grouped_prefill(
             chunk_size, do_sample, sampling_params, out_sampled_token);
     } catch (const std::exception& e) {
         set_error(e.what());
+        return -1;
+    } catch (...) {
+        set_error("unknown exception in try_grouped_prefill");
         return -1;
     }
 }
@@ -6993,6 +7153,28 @@ int32_t perfuse_cuda_submit_speculative_round_masked(
     bool mutated_gpu = false;
     auto& mutated_seq_slots = state->spec_mutated_seq_slots;
     mutated_seq_slots.clear();
+    auto recover = [&]() noexcept {
+        if (mutated_gpu) {
+            state->recover_after_submit_failure();
+            state->last_count = 0;
+            if (state->qwen4 && !mutated_seq_slots.empty()) {
+                for (size_t i = 0; i < num_seqs; ++i) {
+                    state->qwen4->set_committed_len(seqs[i].seq_id, 0u);
+                }
+            }
+            if (state->qwen4_mtp) {
+                for (int sl : mutated_seq_slots) state->qwen4_mtp->invalidate_seq(sl);
+            }
+            if (state->qwen4_mtp_rounds) {
+                for (int sl : mutated_seq_slots) state->qwen4_mtp_rounds->invalidate_seq(sl);
+                state->qwen4_mtp_rounds->invalidate_graphs();
+            }
+            if (state->qwen4_dflash2_rounds) {
+                for (int sl : mutated_seq_slots) state->qwen4_dflash2_rounds->invalidate_seq(sl);
+                state->qwen4_dflash2_rounds->invalidate_graphs();
+            }
+        }
+    };
     try {
         if (!out_slot) throw std::runtime_error("null out_slot");
         if (!state->finalized || !state->qwen4) {
@@ -7021,26 +7203,12 @@ int32_t perfuse_cuda_submit_speculative_round_masked(
         }
         return 0;
     } catch (const std::exception& e) {
-        if (mutated_gpu) {
-            state->recover_after_submit_failure();
-            if (state->qwen4 && !mutated_seq_slots.empty()) {
-                for (size_t i = 0; i < num_seqs; ++i) {
-                    state->qwen4->set_committed_len(seqs[i].seq_id, 0u);
-                }
-            }
-            if (state->qwen4_mtp) {
-                for (int sl : mutated_seq_slots) state->qwen4_mtp->invalidate_seq(sl);
-            }
-            if (state->qwen4_mtp_rounds) {
-                for (int sl : mutated_seq_slots) state->qwen4_mtp_rounds->invalidate_seq(sl);
-                state->qwen4_mtp_rounds->invalidate_graphs();
-            }
-            if (state->qwen4_dflash2_rounds) {
-                for (int sl : mutated_seq_slots) state->qwen4_dflash2_rounds->invalidate_seq(sl);
-                state->qwen4_dflash2_rounds->invalidate_graphs();
-            }
-        }
+        recover();
         set_error(e.what());
+        return -1;
+    } catch (...) {
+        recover();
+        set_error("unknown exception in submit_speculative_round");
         return -1;
     }
 }

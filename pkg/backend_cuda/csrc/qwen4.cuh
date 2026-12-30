@@ -448,12 +448,12 @@ __global__ void finish_attention_apply(
     const int t = blockIdx.y;
     const int lane = threadIdx.x;
     const int col = blockIdx.x * 128 + lane * 4;
-    auto* dst = reinterpret_cast<float4*>(streams) + t * 2048 + col / 4;
+    auto* dst = reinterpret_cast<float4*>(streams) + size_t(t) * 2048 + col / 4;
     float4 prev[4];
     #pragma unroll
     for (int h = 0; h < 4; ++h) prev[h] = dst[h * 512];
     const auto w = *reinterpret_cast<const exl3::Pack<fp16>*>(scale + col);
-    const float* part = partial + (blockIdx.x * gridDim.y + t) * 32 * 128 + lane * 4;
+    const float* part = partial + (size_t(blockIdx.x) * gridDim.y + t) * 32 * 128 + lane * 4;
     float v[4] = {};
     exl3::reduce_ordered_f4<32, false>(part, 32, v);
     exl3::Pack<float> y;
@@ -4708,19 +4708,24 @@ struct Engine {
         const int H = static_cast<int>(model_cfg.hidden_size);
         const int HC = static_cast<int>(cfg.hc_count);
         // 4/5/6-bit 4096 -> 2048 projections all split into 32 consecutive 128-element products.
-        if (!defer_apply && T <= HC_FAST_MAX_ROWS && HC == 4 && inputs == 4096 && H == 2048 &&
+        if (!defer_apply && (T <= HC_FAST_MAX_ROWS || (verify && T <= exl3::wide_verify::ROWS)) &&
+            HC == 4 && inputs == 4096 && H == 2048 &&
             m.codebook == 2 && m.parts() == 1 && exl3::is_mul1_dense(m.rate2)) {
-            static_assert(exl3::extra_partials >= HC_FAST_MAX_ROWS * 2048 * 32);
+            static_assert(exl3::extra_partials >= exl3::wide_verify::ROWS * 2048 * 32);
             float* p = st.exl_scratch.partial.template as<float>();
-            dim3 grid(16, 1, 32);
-            if (m.rate2 == 8) {
-                exl3::project_mul1_4bit<8, false><<<grid, 256, 0, st.stream>>>(x, {m, p}, T, inputs);
-            } else if (m.rate2 == 10) {
-                exl3::fused_splitk_product<10, false, 4, 1, 2, float, 1, 32, true>
-                    <<<grid, 128, 0, st.stream>>>(x, {m, p}, nullptr, nullptr, T, inputs, H, H, false, nullptr);
+            if (T > HC_FAST_MAX_ROWS) {
+                exl3::wide_verify::project_4096_2048_partial(st.stream, m, T, x, st.exl_scratch);
             } else {
-                exl3::fused_splitk_product<12, false, 4, 1, 2, float, 1, 32, true>
-                    <<<grid, 128, 0, st.stream>>>(x, {m, p}, nullptr, nullptr, T, inputs, H, H, false, nullptr);
+                dim3 grid(16, 1, 32);
+                if (m.rate2 == 8) {
+                    exl3::project_mul1_4bit<8, false><<<grid, 256, 0, st.stream>>>(x, {m, p}, T, inputs);
+                } else if (m.rate2 == 10) {
+                    exl3::fused_splitk_product<10, false, 4, 1, 2, float, 1, 32, true>
+                        <<<grid, 128, 0, st.stream>>>(x, {m, p}, nullptr, nullptr, T, inputs, H, H, false, nullptr);
+                } else {
+                    exl3::fused_splitk_product<12, false, 4, 1, 2, float, 1, 32, true>
+                        <<<grid, 128, 0, st.stream>>>(x, {m, p}, nullptr, nullptr, T, inputs, H, H, false, nullptr);
+                }
             }
             finish_attention_apply<<<dim3(16, T), 32, 0, st.stream>>>(p, m.svh.as<fp16>(), streams, hc_post.as<float>());
         } else {

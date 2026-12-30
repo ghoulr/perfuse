@@ -1,0 +1,42 @@
+namespace bench
+
+@derive(std.Json, Copy)
+priv struct Sample {
+    elapsed_ms: f64
+    gpu_used_mib: u64
+    gpu_free_mib: u64
+    host_available_kib: u64
+}
+
+priv fn host_available() -> u64 needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, Invalid } {
+    for line in std.sys.Fs.read_text("/proc/meminfo")?.lines() {
+        if line.starts_with("MemAvailable:") {
+            let fields = line.split_whitespace()
+            if fields.len() >= 2 { return std.num.parse_u64(fields[1])? }
+        }
+    }
+    fail Invalid { reason: "Missing MemAvailable in /proc/meminfo" }
+}
+
+priv fn monitor(cfg: Config, done: std.sync.Atomic<bool>)
+    needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.Overflow, Invalid, std.tasks.Cancelled } {
+    let cmd = std.sys.command("nvidia-smi")
+    cmd.args = ["--id=${cfg.gpu}", "--query-gpu=memory.used,memory.free", "--format=csv,noheader,nounits"]
+    let start = std.perf.now_ns()
+    let samples: Vec<Sample> = []
+    loop {
+        let fields = std.sys.Process.run(cmd)?.stdout.trim().split(",")
+        if fields.len() != 2 { fail Invalid { reason: "Unexpected nvidia-smi output" } }
+        samples.push(Sample {
+            elapsed_ms: rounded((std.perf.now_ns() - start).to_f64() / 1e6)
+            gpu_used_mib: std.num.parse_u64(fields[0].trim())?
+            gpu_free_mib: std.num.parse_u64(fields[1].trim())?
+            host_available_kib: host_available()?
+        })
+        if done.load(.Acquire) { break }
+        std.tasks.sleep(std.time.millis(cfg.interval))?
+    }
+    std.sys.write_text("${cfg.output}.resources.json", std.json.encode_pretty(samples))?
+}

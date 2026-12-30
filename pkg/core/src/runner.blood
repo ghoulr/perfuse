@@ -246,6 +246,8 @@ pub struct Speculation {
     pub full_width_single: bool = false
     /// Batches of 2 through this size share a width. Use u32.MAX for all batches.
     pub uniform_through: u32 = 0u32
+    /// Soft verification row budget for adaptive, non-uniform batches. Zero disables it.
+    pub ragged_verify_budget: u32 = 0u32
     pub external_proposals: bool = false
 }
 

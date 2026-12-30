@@ -269,6 +269,16 @@ void test_checkpoint_pool_roundtrip() {
     pool.load_async(id2);
     require(pool.sync_checkpoint(id2) == state_io::CKPT_STATUS_FAILED, "corrupted ckpt2 must fail checksum verification");
 
+    // A recycled checksum must describe the new payload, even after a failed reload.
+    const uint64_t id4 = make_entry(0x44, 768, ref3);
+    require(pool.offload_async(id4), "offload replacement checkpoint");
+    require(pool.sync_checkpoint(id4) == state_io::CKPT_STATUS_READY_HOST, "replacement checkpoint on host");
+    pool.load_async(id4);
+    require(pool.sync_checkpoint(id4) == state_io::CKPT_STATUS_READY_GPU, "verify replacement checksum");
+    check_cuda(cudaMemcpy(got1.data(), pool.entries.at(id4).gpu_buf, ckpt_bytes, cudaMemcpyDeviceToHost),
+               "read back replacement checkpoint");
+    require(got1 == ref3, "recycled checkpoint must preserve the new payload");
+    pool.free_checkpoint(id4);
     pool.free_checkpoint(id1);
     pool.free_checkpoint(id2);
     require(pool.gpu_used == 0u && pool.host_used == 0u, "all checkpoint slots released cleanly");
@@ -369,7 +379,12 @@ void test_checkpoint_cross_stream_zero_and_rollback() {
     require(polled == state_io::CKPT_STATUS_PENDING || polled == state_io::CKPT_STATUS_READY_GPU,
             "poll_checkpoint must return PENDING or READY_GPU");
     require(pool.sync_checkpoint(id2) == state_io::CKPT_STATUS_READY_GPU, "sync_checkpoint must reach READY_GPU");
+    // Retiring a completed checkpoint must not drain later, unrelated GPU work.
+    busy_wait_cycles_kernel<<<1, 1, 0, nb_stream>>>(200000000ULL, d_sink);
+    check_cuda(cudaGetLastError(), "launch unrelated work after checkpoint save");
     pool.free_checkpoint(id2);
+    require(cudaStreamQuery(nb_stream) == cudaErrorNotReady, "checkpoint retirement synchronized unrelated work");
+    check_cuda(cudaStreamSynchronize(nb_stream), "finish unrelated work");
     require(pool.gpu_used == 0u && pool.entries.empty(), "final pool cleanup");
 
     cudaFreeHost(h_pattern);

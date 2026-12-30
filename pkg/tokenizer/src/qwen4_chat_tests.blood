@@ -191,8 +191,7 @@ test "encode_chat_qwen4_cached_with_hints records exact prefix_hints for no-syst
     let both_prefix = tok.decode(r_both.token_ids.view_of()[0u64..h_both_sys], false)
     assert both_prefix.ends_with("<|im_start|>system\nAlways use tools when helpful.<|im_end|>\n")
 
-    // 5. Multi-turn with system + tools + completed assistant turns -> strictly increasing hints,
-    //    cached matches uncached identically.
+    // 5. Keep the preamble and one replay boundary regardless of history depth.
     let multi: Vec<PartMessage> = [
         PartMessage { role: "system", parts: [ContentPart.Text { text: "Always use tools when helpful." }] },
         PartMessage { role: "user", parts: [ContentPart.Text { text: "Turn 1?" }] },
@@ -205,16 +204,20 @@ test "encode_chat_qwen4_cached_with_hints records exact prefix_hints for no-syst
     let r_multi_uncached = encode_chat_qwen4_with_hints(tok, multi.view_of(), tools.view_of(), opts)?
     assert r_multi.token_ids == r_multi_uncached.token_ids
     assert r_multi.prefix_hints == r_multi_uncached.prefix_hints
-    assert r_multi.prefix_hints.len() == 4u64
+    assert r_multi.prefix_hints.len() == 3u64
     assert r_multi.prefix_hints[0] == h_tools
     assert r_multi.prefix_hints[1] == h_both_sys
-    let h_turn1 = r_multi.prefix_hints[2]
-    let h_turn2 = r_multi.prefix_hints[3]
-    assert h_both_sys < h_turn1 && h_turn1 < h_turn2 && h_turn2 < r_multi.token_ids.len()
-    assert tok.decode(r_multi.token_ids.view_of()[0u64..h_turn1], false)
-        .ends_with("<|im_start|>assistant\n<think></think>Reply 1.<|im_end|>\n")
-    assert tok.decode(r_multi.token_ids.view_of()[0u64..h_turn2], false)
-        .ends_with("<|im_start|>assistant\n<think></think>Reply 2.<|im_end|>\n")
+    let replay = r_multi.prefix_hints[2]
+    assert h_both_sys < replay && replay < r_multi.token_ids.len()
+    assert tok.decode(r_multi.token_ids.view_of()[0u64..replay], false)
+        .ends_with("<|im_start|>user\nTurn 3?<|im_end|>\n")
+    multi.push(PartMessage { role: "assistant", parts: [ContentPart.Text { text: "Reply 3." }] })
+    multi.push(PartMessage { role: "tool", parts: [ContentPart.Text { text: "Result." }] })
+    let next = encode_chat_qwen4_with_hints(tok, multi.view_of(), tools.view_of(), opts)?
+    assert next.token_ids.slice(0u64, replay) == r_multi.token_ids.slice(0u64, replay)
+    assert next.prefix_hints.len() == 3u64
+    assert tok.decode(next.token_ids.view_of()[0u64..next.prefix_hints[2]], false)
+        .ends_with("<|im_start|>tool\nResult.\n<|im_end|>\n")
 
     // 6. add_generation_prompt=false must never emit hints >= token_ids.len().
     let no_gen = Qwen4EncodeOptions { effort: .Off, add_generation_prompt: false }

@@ -6,20 +6,20 @@ import statistics
 from pathlib import Path
 
 
-def measure(case):
-    runs = case["runs"]
+def measure(key, runs, *, blood):
     for run in runs:
-        if not run["saw_done"] or run["finish_reason"] not in ("length", "stop"):
+        if (not blood and not run["saw_done"]) or run["finish_reason"] not in ("length", "stop"):
             raise ValueError("Incomplete SSE response")
-        if run["token_count_source"] != "usage" or run["prompt_tokens"] is None or run["completion_tokens"] < 2:
+        if (not blood and run["token_count_source"] != "usage") or run["prompt_tokens"] is None or run["completion_tokens"] < 2:
             raise ValueError("Need server token counts and at least two generated tokens")
-        if run["post_ttft_tok_s"] is None or run["decode_ms"] <= 0:
+        if (run["token_chunks"] < 2 if blood else run["post_ttft_tok_s"] is None) or run["decode_ms"] <= 0:
             raise ValueError("Need at least two non-empty SSE chunks and a positive decode duration")
-        if run["usage"]["prompt_tokens_details"]["cached_tokens"] != 0:
+        cached = run["cached_tokens"] if blood else run["usage"]["prompt_tokens_details"]["cached_tokens"]
+        if cached != 0:
             raise ValueError("Prefix cache hit during an uncached comparison")
     outputs = {(r["prompt_tokens"], r["completion_tokens"], r["output_sha256"]) for r in runs}
     if len(outputs) != 1:
-        raise ValueError(f'Unstable output for {case["case_id"]}')
+        raise ValueError(f'Unstable output for {key}')
     prompt, count, digest = outputs.pop()
     return prompt, count, digest, statistics.median(r["decode_ms"] for r in runs)
 
@@ -32,14 +32,25 @@ def compare(paths):
         if not label:
             raise ValueError(f"Missing --label in {path}")
         group = groups.setdefault(label, {})
-        for case in report["cases"]:
-            key = case["case_id"]
+        blood = isinstance(report["cases"], dict)
+        cases = report["cases"].items() if blood else ((c["case_id"], c) for c in report["cases"])
+        for key, case in cases:
             if key in group:
                 raise ValueError(f"Duplicate case {key} for {label}")
-            if not case.get("request_sha256"):
-                raise ValueError(f"Missing request digest in {path}. Rerun http_sse_bench.py")
-            signature = (report["endpoint"], case["request_sha256"], len(case["warmups"]), len(case["runs"]))
-            group[key] = signature, measure(case)
+            runs = case["runs"]
+            if blood:
+                # The Blood client requires [DONE] and server usage before writing a row.
+                digests = {batch["batch_sha256"] for batch in runs}
+                if len(digests) != 1 or any(len(batch["rows"]) != 1 for batch in runs):
+                    raise ValueError(f"Expected repeated solo requests for {key}")
+                digest, warmup = digests.pop(), report["warmup"]
+                runs = [batch["rows"][0] for batch in runs]
+            else:
+                digest, warmup = case.get("request_sha256"), len(case["warmups"])
+            if not digest:
+                raise ValueError(f"Missing request digest in {path}. Rerun perfuse-bench solo")
+            signature = (report["endpoint"], digest, warmup, len(runs))
+            group[key] = signature, measure(key, runs, blood=blood)
 
     if len(groups) < 2:
         raise ValueError("Provide reports for at least two distinct labels")
@@ -75,5 +86,5 @@ def compare(paths):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("reports", type=Path, nargs="+", help="Labeled http_sse_bench.py JSON files")
+    parser.add_argument("reports", type=Path, nargs="+", help="Labeled solo JSON reports")
     compare(parser.parse_args().reports)

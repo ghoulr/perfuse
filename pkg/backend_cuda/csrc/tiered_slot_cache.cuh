@@ -14,6 +14,13 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef __linux__
+#include <atomic>
+#include <cerrno>
+#include <sys/mman.h>
+#include <thread>
+#include <unistd.h>
+#endif
 
 namespace tiered_cache {
 
@@ -156,18 +163,35 @@ __device__ __forceinline__ int clock_claim_slot(
 
 constexpr int PROMOTE_MAX_COLD_QUEUE = 8192;
 constexpr int PROMOTE_MAX_QUERY_ROWS = 32;
+constexpr int PROMOTE_PLAN_THREADS = 512;
+constexpr int PROMOTE_PLAN_WARPS = PROMOTE_PLAN_THREADS / 32;
 constexpr int PROMOTE_COPY_GRID = 64;
 
-// Step A: Parallel hit-pinning + sub-block Clock-LRU eviction planning + adaptive cache_bonus
+template <typename T>
+__device__ __forceinline__ T ld_relaxed_cta(const T* p) {
+    static_assert(sizeof(T) == 4, "ld_relaxed_cta expects a 32-bit word");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint32_t raw;
+    asm volatile("ld.relaxed.cta.u32 %0, [%1];" : "=r"(raw) : "l"(p));
+    return static_cast<T>(raw);
+#else
+    return *p;
+#endif
+}
+
+// Step A: Parallel hit-pinning + vectorized Clock-LRU eviction planning + adaptive cache_bonus
 // closed-loop controller for one KV layer.
-// Grid: 1, Block: 256.
+// Grid: 1, Block: PROMOTE_PLAN_THREADS (512).
 // - Marks all already-resident selected/tail sub-slots hot (`ref_bits = 1`, `pin_epoch = cur_epoch`)
-//   in parallel across all 256 threads.
-// - Collects cold misses (`virt_to_gpu[virt_sub] < 0`) into shared memory, prioritizing active tail
-//   sub-slots first. When `*view.cache_bonus > 0.0f` and `score_scratch` is supplied, skips
-//   enqueueing cold QSA sub-slots whose score does not exceed `row_hot_floor + *view.cache_bonus`
-//   (unpromoted cold sub-slots still attend with exact accuracy via zero-copy Mapped Host reads).
-// - Deduplicates and binds victim GPU slots via Clock-LRU in thread 0, then updates `*view.cache_bonus`.
+//   in parallel across all 512 threads, skipping redundant global RMW atomics on already-marked slots.
+// - Collects unique cold misses (`virt_to_gpu[virt_sub] == -1`) into shared memory using in-place
+//   `-1 -> -2` atomicCAS deduplication, prioritizing active tail sub-slots first. When
+//   `*view.cache_bonus > 0.0f` and `score_scratch` is supplied, skips enqueueing cold QSA sub-slots
+//   whose score does not exceed `row_hot_floor + *view.cache_bonus` (unpromoted cold sub-slots
+//   still attend with exact accuracy via zero-copy Mapped Host reads).
+// - Allocates victim GPU slots in parallel across 512 coalesced Clock-LRU lanes per sweep step
+//   (exact Clock-LRU second-chance & hand advancement semantics, restoring `-1` on any unpromoted
+//   entries), then updates `*view.cache_bonus`.
 // - Emits `(virt_sub, gpu_slot)` copy descriptors into `d_promote_list[0..*d_promote_count)`.
 template <bool Sparse>
 __global__ void tiered_kv_promote_plan_kernel(
@@ -186,15 +210,28 @@ __global__ void tiered_kv_promote_plan_kernel(
     int score_t_offset = 0
 ) {
     const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
     __shared__ uint32_t s_epoch;
     __shared__ uint32_t s_wrapped;
     __shared__ uint32_t s_cold_cnt;
     __shared__ uint32_t s_raw_cold_cnt;
     __shared__ uint32_t s_has_sparse_row;
     __shared__ float s_cur_bonus;
-    __shared__ float s_warp_min[8];
+    __shared__ float s_warp_min[PROMOTE_PLAN_WARPS];
+    __shared__ int s_warp_cnt[PROMOTE_PLAN_WARPS];
     __shared__ uint32_t s_row_has_hot;
     __shared__ float s_row_hot_floor;
+    __shared__ uint32_t s_hand;
+    __shared__ int s_claimed;
+    __shared__ int s_last_claimed_slot;
+    __shared__ int s_pass0_second_chance;
+    __shared__ int s_batch_tot;
+    __shared__ int s_visited;
+    __shared__ int s_row_t[PROMOTE_MAX_QUERY_ROWS];
+    __shared__ int s_row_s[PROMOTE_MAX_QUERY_ROWS];
+    __shared__ int s_row_attend[PROMOTE_MAX_QUERY_ROWS];
+    __shared__ int s_row_nsel[PROMOTE_MAX_QUERY_ROWS];
     __shared__ int32_t s_cold_queue[PROMOTE_MAX_COLD_QUEUE];
 
     if (tid == 0) {
@@ -218,7 +255,7 @@ __global__ void tiered_kv_promote_plan_kernel(
     __syncthreads();
     if (s_wrapped != 0u) {
         for (int g = tid; g < view.num_gpu_slots; g += blockDim.x) {
-            view.pin_epoch[g] = 0u;
+            __stcg(&view.pin_epoch[g], 0u);
         }
         __syncthreads();
     }
@@ -230,19 +267,31 @@ __global__ void tiered_kv_promote_plan_kernel(
     const int spb = (view.sub_per_block > 0) ? view.sub_per_block : (block_size / eff_st);
     const float cur_bonus = s_cur_bonus;
 
-    auto touch_slot = [&](int32_t vs) {
-        if (vs < 0 || vs >= n_virt) return;
-        const int32_t g = view.virt_to_gpu[vs];
-        if (g >= 0) {
-            // Atomic hit updates avoid concurrent non-atomic stores when multiple pools/rows hit the same sub-slot.
-            atomicExch(&view.ref_bits[g], 1u);
-            atomicExch(&view.pin_epoch[g], epoch);
-        } else {
-            atomicAdd(&s_raw_cold_cnt, 1u);
+    auto mark_hot = [&](int32_t g) {
+        if (ld_relaxed_cta(&view.ref_bits[g]) == 0u) atomicExch(&view.ref_bits[g], 1u);
+        if (ld_relaxed_cta(&view.pin_epoch[g]) != epoch) atomicExch(&view.pin_epoch[g], epoch);
+    };
+
+    auto try_enqueue_cold = [&](int32_t vs) {
+        if (ld_relaxed_cta(&s_cold_cnt) >= static_cast<uint32_t>(PROMOTE_MAX_COLD_QUEUE)) return;
+        if (atomicCAS(&view.virt_to_gpu[vs], -1, -2) == -1) {
             const uint32_t idx = atomicAdd(&s_cold_cnt, 1u);
             if (idx < static_cast<uint32_t>(PROMOTE_MAX_COLD_QUEUE)) {
                 s_cold_queue[idx] = vs;
+            } else {
+                atomicExch(&view.virt_to_gpu[vs], -1);
             }
+        }
+    };
+
+    auto touch_slot = [&](int32_t vs) {
+        if (vs < 0 || vs >= n_virt) return;
+        const int32_t g = ld_relaxed_cta(&view.virt_to_gpu[vs]);
+        if (g >= 0) {
+            mark_hot(g);
+        } else {
+            atomicAdd(&s_raw_cold_cnt, 1u);
+            if (g == -1) try_enqueue_cold(vs);
         }
     };
 
@@ -258,9 +307,16 @@ __global__ void tiered_kv_promote_plan_kernel(
         }
     };
 
+    // Map multi-sequence loops across warps (16 warps = 16 concurrent sequences) and
+    // single-sequence loops across all 512 threads to avoid idle lanes without staging smem.
+    const int seq_start = (num_seqs > 1) ? wid : 0;
+    const int seq_stride = (num_seqs > 1) ? PROMOTE_PLAN_WARPS : 1;
+    const int sub_start = (num_seqs > 1) ? lane : tid;
+    const int sub_stride = (num_seqs > 1) ? 32 : blockDim.x;
+
     // 1. Always prioritize newly written / active tail sub-slots for every sequence so
     //    recent decode/verify tokens remain GPU-hot for write-through and tail attention.
-    for (int s = 0; s < num_seqs; ++s) {
+    for (int s = seq_start; s < num_seqs; s += seq_stride) {
         const int q_start = static_cast<int>(query_starts[s]);
         const int q_end = static_cast<int>(query_starts[s + 1]);
         const int q_len = q_end - q_start;
@@ -272,7 +328,7 @@ __global__ void tiered_kv_promote_plan_kernel(
         const int sub_hi = (eff_st == 4) ? ((ctx_len - 1) >> 2) : ((ctx_len - 1) / eff_st);
         // Cap tail scan per sequence for huge prefill chunks so cold queue retains room for QSA pools.
         const int tail_start = max(sub_lo, sub_hi - 63);
-        for (int ls = tail_start + tid; ls <= sub_hi; ls += blockDim.x) {
+        for (int ls = tail_start + sub_start; ls <= sub_hi; ls += sub_stride) {
             touch_logical_sub(bt, ls);
         }
     }
@@ -280,14 +336,28 @@ __global__ void tiered_kv_promote_plan_kernel(
 
     // 2. Scan dense history or QSA-selected pools across active query rows.
     if constexpr (!Sparse) {
-        for (int s = 0; s < num_seqs; ++s) {
+        const int max_subs = max_blocks_per_seq * spb;
+        for (int s = seq_start; s < num_seqs; s += seq_stride) {
             const int ctx_len = static_cast<int>(context_lens[s]);
             if (ctx_len <= 0) continue;
-            const int max_subs = max_blocks_per_seq * spb;
             const int num_subs = min(max_subs, (ctx_len + eff_st - 1) / eff_st);
             const int32_t* bt = block_tables + static_cast<size_t>(s) * max_blocks_per_seq;
-            for (int ls = tid; ls < num_subs; ls += blockDim.x) {
-                touch_logical_sub(bt, ls);
+            if (spb == 4) {
+                const int num_blks = (num_subs + 3) >> 2;
+                for (int lb = sub_start; lb < num_blks; lb += sub_stride) {
+                    const int32_t pb = bt[lb];
+                    if (pb < 0 || pb > (n_virt >> 2)) continue;
+                    const int valid = min(4, num_subs - (lb << 2));
+                    const int32_t vs0 = pb << 2;
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        if (k < valid) touch_slot(vs0 + k);
+                    }
+                }
+            } else {
+                for (int ls = sub_start; ls < num_subs; ls += sub_stride) {
+                    touch_logical_sub(bt, ls);
+                }
             }
         }
     } else {
@@ -324,16 +394,27 @@ __global__ void tiered_kv_promote_plan_kernel(
         // unpromoted cold sub-slots read seamlessly from mapped host memory.
         const int row_count = min(T, PROMOTE_MAX_QUERY_ROWS);
         const int row_stride = (T <= PROMOTE_MAX_QUERY_ROWS) ? 1 : max(1, T / PROMOTE_MAX_QUERY_ROWS);
-        for (int r = 0; r < row_count; ++r) {
-            const int t = (r == row_count - 1) ? (T - 1) : (r * row_stride);
+        if (tid < row_count) {
+            const int t = (tid == row_count - 1) ? (T - 1) : (tid * row_stride);
             int s = 0;
             while (s + 1 < num_seqs && static_cast<int>(query_starts[s + 1]) <= t) ++s;
             const int q_end = static_cast<int>(query_starts[s + 1]);
             const int ctx_len = static_cast<int>(context_lens[s]);
             const int attend_len = ctx_len - (q_end - 1 - t);
+            s_row_t[tid] = t;
+            s_row_s[tid] = s;
+            s_row_attend[tid] = attend_len;
+            s_row_nsel[tid] = (attend_len > 0) ? sel_counts[t] : 0;
+        }
+        __syncthreads();
+
+        for (int r = 0; r < row_count; ++r) {
+            const int attend_len = s_row_attend[r];
             if (attend_len <= 0) continue;
+            const int t = s_row_t[r];
+            const int s = s_row_s[r];
             const int32_t* bt = block_tables + static_cast<size_t>(s) * max_blocks_per_seq;
-            const int n_sel = sel_counts[t];
+            const int n_sel = s_row_nsel[r];
             if (n_sel < 0) {
                 // Dense fallback below QSA sparse threshold.
                 const int max_subs = max_blocks_per_seq * spb;
@@ -370,10 +451,9 @@ __global__ void tiered_kv_promote_plan_kernel(
                         for (int d = 0; d < subs_per_pool; ++d) {
                             const int32_t vs = vs0 + d;
                             if (vs >= n_virt) { all_hot = false; break; }
-                            const int32_t g = view.virt_to_gpu[vs];
+                            const int32_t g = ld_relaxed_cta(&view.virt_to_gpu[vs]);
                             if (g >= 0) {
-                                atomicExch(&view.ref_bits[g], 1u);
-                                atomicExch(&view.pin_epoch[g], epoch);
+                                mark_hot(g);
                             } else {
                                 all_hot = false;
                             }
@@ -386,14 +466,12 @@ __global__ void tiered_kv_promote_plan_kernel(
                     for (int off = 16; off > 0; off >>= 1) {
                         my_min = fminf(my_min, __shfl_xor_sync(0xffffffffu, my_min, off));
                     }
-                    const int lane = tid & 31;
-                    const int wid = tid >> 5;
                     if (lane == 0) s_warp_min[wid] = my_min;
                     __syncthreads();
                     if (wid == 0) {
-                        float wmin = (lane < 8) ? s_warp_min[lane] : INFINITY;
+                        float wmin = (lane < PROMOTE_PLAN_WARPS) ? s_warp_min[lane] : INFINITY;
                         #pragma unroll
-                        for (int off = 4; off > 0; off >>= 1) {
+                        for (int off = PROMOTE_PLAN_WARPS >> 1; off > 0; off >>= 1) {
                             wmin = fminf(wmin, __shfl_xor_sync(0xffffffffu, wmin, off));
                         }
                         if (lane == 0) {
@@ -417,13 +495,11 @@ __global__ void tiered_kv_promote_plan_kernel(
                         for (int d = 0; d < subs_per_pool; ++d) {
                             const int32_t vs = vs0 + d;
                             if (vs >= n_virt) break;
-                            if (view.virt_to_gpu[vs] < 0) {
+                            const int32_t g = ld_relaxed_cta(&view.virt_to_gpu[vs]);
+                            if (g < 0) {
                                 atomicAdd(&s_raw_cold_cnt, 1u);
-                                if (admit) {
-                                    const uint32_t idx = atomicAdd(&s_cold_cnt, 1u);
-                                    if (idx < static_cast<uint32_t>(PROMOTE_MAX_COLD_QUEUE)) {
-                                        s_cold_queue[idx] = vs;
-                                    }
+                                if (admit && g == -1) {
+                                    try_enqueue_cold(vs);
                                 }
                             }
                         }
@@ -435,23 +511,136 @@ __global__ void tiered_kv_promote_plan_kernel(
     }
     __syncthreads();
 
-    // 3. Single-thread Clock-LRU victim allocation, O(1) deduplication & closed-loop cache_bonus update.
-    if (tid == 0) {
-        const uint32_t cold_n = min(s_cold_cnt, static_cast<uint32_t>(PROMOTE_MAX_COLD_QUEUE));
-        const int cap = min(max_promotes, n_gpu);
-        const TieredSlotTableView tab = view.table();
-        uint32_t hand = *view.clock_hand;
-        int num_promotes = 0;
+    // 3. Parallel 512-wide coalesced Clock-LRU victim allocation & closed-loop cache_bonus update.
+    // Every `s_cold_queue[0..cold_n)` entry is guaranteed pairwise distinct with `virt_to_gpu[vs] == -2`.
+    const uint32_t cold_n = min(s_cold_cnt, static_cast<uint32_t>(PROMOTE_MAX_COLD_QUEUE));
+    const int cap = max(0, min(max_promotes, n_gpu));
+    const int need = min(static_cast<int>(cold_n), cap);
 
-        for (uint32_t i = 0; i < cold_n && num_promotes < cap; ++i) {
-            const int32_t vs = s_cold_queue[i];
-            // Deduplicate: an earlier occurrence in s_cold_queue may have already promoted `vs`.
-            if (view.virt_to_gpu[vs] >= 0) continue;
-            const int slot = clock_claim_slot(tab, vs, epoch, hand);
-            if (slot < 0) break; // All GPU slots are pinned for this step; fallback to mapped host.
-            d_promote_list[num_promotes++] = PromotePair{vs, slot};
+    if (tid == 0) {
+        const uint32_t h = *view.clock_hand;
+        s_hand = (n_gpu > 0 && h < static_cast<uint32_t>(n_gpu)) ? h : 0u;
+        s_claimed = 0;
+        s_last_claimed_slot = 0;
+        s_pass0_second_chance = 0;
+    }
+    __syncthreads();
+
+    if (need > 0 && n_gpu > 0) {
+        for (int pass = 0; pass < 2 && s_claimed < need; ++pass) {
+            int scanned = 0;
+            while (scanned < n_gpu && s_claimed < need) {
+                const int batch_len = min(static_cast<int>(blockDim.x), n_gpu - scanned);
+                const uint32_t cur_hand = s_hand;
+                const int prev_claimed = s_claimed;
+                const int rem = need - prev_claimed;
+
+                int slot = 0;
+                int32_t cur_v = -1;
+                bool unpinned = false;
+                bool claimable = false;
+                bool second_chance = false;
+
+                if (tid < batch_len) {
+                    const uint32_t raw_pos = cur_hand + static_cast<uint32_t>(tid);
+                    slot = (raw_pos < static_cast<uint32_t>(n_gpu))
+                        ? static_cast<int>(raw_pos)
+                        : static_cast<int>(raw_pos - static_cast<uint32_t>(n_gpu));
+                    const uint32_t pe = __ldcg(&view.pin_epoch[slot]);
+                    unpinned = (pe != epoch);
+                    if (unpinned) {
+                        cur_v = __ldcg(&view.gpu_to_virt[slot]);
+                        if (cur_v < 0) {
+                            claimable = true;
+                        } else {
+                            const uint32_t rb = __ldcg(&view.ref_bits[slot]);
+                            claimable = (rb == 0u);
+                            second_chance = !claimable;
+                        }
+                    }
+                }
+
+                const unsigned mask = __ballot_sync(0xffffffffu, claimable);
+                const int lane_rank = __popc(mask & ((1u << lane) - 1u));
+                if (lane == 0) s_warp_cnt[wid] = __popc(mask);
+                if (pass == 0 && __any_sync(0xffffffffu, second_chance) && lane == 0) {
+                    atomicExch(&s_pass0_second_chance, 1);
+                }
+                __syncthreads();
+
+                if (wid == 0) {
+                    const int w = (lane < PROMOTE_PLAN_WARPS) ? s_warp_cnt[lane] : 0;
+                    int inc = w;
+                    #pragma unroll
+                    for (int off = 1; off < PROMOTE_PLAN_WARPS; off <<= 1) {
+                        const int up = __shfl_up_sync(0xffffffffu, inc, off);
+                        if (lane >= off) inc += up;
+                    }
+                    if (lane < PROMOTE_PLAN_WARPS) s_warp_cnt[lane] = inc - w;
+                    if (lane == PROMOTE_PLAN_WARPS - 1) s_batch_tot = inc;
+                }
+                __syncthreads();
+
+                const int batch_tot = s_batch_tot;
+                const int take = min(batch_tot, rem);
+                const int rank = s_warp_cnt[wid] + lane_rank;
+                const bool i_claim = claimable && (rank < rem);
+                if (batch_tot < rem) {
+                    if (tid == 0) s_visited = batch_len;
+                } else if (i_claim && rank == rem - 1) {
+                    s_visited = tid + 1;
+                }
+                if (i_claim && rank == take - 1) {
+                    s_last_claimed_slot = slot;
+                }
+                __syncthreads();
+
+                const int visited = s_visited;
+                if (i_claim) {
+                    const int out_idx = prev_claimed + rank;
+                    const int32_t vs = s_cold_queue[out_idx];
+                    if (cur_v >= 0) {
+                        __stcg(&view.virt_to_gpu[cur_v], -1);
+                    }
+                    __stcg(&view.virt_to_gpu[vs], slot);
+                    __stcg(&view.gpu_to_virt[slot], vs);
+                    __stcg(&view.ref_bits[slot], 1u);
+                    __stcg(&view.pin_epoch[slot], epoch);
+                    d_promote_list[out_idx] = PromotePair{vs, slot};
+                } else if (second_chance && tid < visited) {
+                    __stcg(&view.ref_bits[slot], 0u);
+                }
+
+                if (tid == 0) {
+                    s_claimed = prev_claimed + take;
+                    const uint32_t next_h = cur_hand + static_cast<uint32_t>(visited);
+                    s_hand = (next_h < static_cast<uint32_t>(n_gpu))
+                        ? next_h
+                        : (next_h - static_cast<uint32_t>(n_gpu));
+                }
+                scanned += batch_len;
+                __syncthreads();
+            }
+
+            if (pass == 0 && s_pass0_second_chance == 0) break;
         }
-        *view.clock_hand = hand;
+        // Match clock_claim_slot's 2*n_gpu+1 failed probe hand advancement when GPU slots are exhausted.
+        if (s_claimed < need && tid == 0) {
+            const uint32_t base = (s_claimed > 0)
+                ? (static_cast<uint32_t>(s_last_claimed_slot) + 2u)
+                : (s_hand + 1u);
+            s_hand = base % static_cast<uint32_t>(n_gpu);
+        }
+    }
+
+    // Restore `-1` for any queued cold virtual slots that were not promoted (cap hit or all slots pinned).
+    const int num_promotes = s_claimed;
+    for (uint32_t i = static_cast<uint32_t>(num_promotes) + tid; i < cold_n; i += blockDim.x) {
+        __stcg(&view.virt_to_gpu[s_cold_queue[i]], -1);
+    }
+
+    if (tid == 0) {
+        *view.clock_hand = s_hand;
         *d_promote_count = static_cast<uint32_t>(num_promotes);
 
         if constexpr (Sparse) {
@@ -628,9 +817,132 @@ struct TieredPromoteScratch {
     }
 };
 
+constexpr size_t TIERED_PARALLEL_HOST_MIN_BYTES = 16ULL << 20;
+constexpr unsigned TIERED_PARALLEL_HOST_MAX_THREADS = 4u;
+
+inline void free_tiered_host_mapped(void*& ptr, size_t& mmap_bytes) noexcept {
+    if (!ptr) {
+        mmap_bytes = 0;
+        return;
+    }
+    if (mmap_bytes > 0) {
+#if defined(__linux__) && defined(MADV_POPULATE_WRITE)
+        // Only munmap once the CUDA driver confirms the range is no longer pinned for DMA.
+        const cudaError_t unreg = cudaHostUnregister(ptr);
+        if (unreg == cudaSuccess || unreg == cudaErrorHostMemoryNotRegistered) {
+            munmap(ptr, mmap_bytes);
+        }
+        if (unreg != cudaSuccess) (void)cudaGetLastError();
+#endif
+    } else {
+        const cudaError_t ferr = cudaFreeHost(ptr);
+        if (ferr != cudaSuccess) (void)cudaGetLastError();
+    }
+    ptr = nullptr;
+    mmap_bytes = 0;
+}
+
+inline void alloc_tiered_host_mapped(
+    void*& out_ptr,
+    qwen4_kv::QuantTileD256*& out_dev,
+    size_t& out_mmap_bytes,
+    size_t bytes,
+    const char* alloc_what,
+    const char* map_what
+) {
+    out_ptr = nullptr;
+    out_dev = nullptr;
+    out_mmap_bytes = 0;
+#if defined(__linux__) && defined(MADV_POPULATE_WRITE)
+    const long page_raw = sysconf(_SC_PAGESIZE);
+    if (page_raw > 0 && bytes >= TIERED_PARALLEL_HOST_MIN_BYTES) {
+        const size_t page = static_cast<size_t>(page_raw);
+        if (bytes <= SIZE_MAX - (page - 1)) {
+            const size_t map_bytes = ((bytes + page - 1) / page) * page;
+            void* p = mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p != MAP_FAILED) {
+                const size_t total_pages = map_bytes / page;
+                const unsigned hw = std::thread::hardware_concurrency();
+                const unsigned n_threads = std::max(1u, std::min({
+                    TIERED_PARALLEL_HOST_MAX_THREADS,
+                    (hw > 0u) ? hw : 1u,
+                    static_cast<unsigned>(std::min<size_t>(total_pages, TIERED_PARALLEL_HOST_MAX_THREADS))
+                }));
+                std::atomic<int> madv_err{0};
+                auto populate_shard = [&](unsigned tid) noexcept {
+                    const size_t p_begin = (total_pages * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
+                    const size_t p_end = (total_pages * static_cast<size_t>(tid + 1u)) / static_cast<size_t>(n_threads);
+                    if (p_end <= p_begin) return;
+                    uint8_t* addr = static_cast<uint8_t*>(p) + p_begin * page;
+                    const size_t len = (p_end - p_begin) * page;
+                    if (madvise(addr, len, MADV_POPULATE_WRITE) != 0) {
+                        int e = errno;
+                        int expected = 0;
+                        madv_err.compare_exchange_strong(expected, e, std::memory_order_relaxed);
+                    }
+                };
+
+                std::thread workers[TIERED_PARALLEL_HOST_MAX_THREADS - 1u];
+                unsigned spawned = 0u;
+                for (unsigned tid = 1u; tid < n_threads; ++tid) {
+                    try {
+                        workers[spawned] = std::thread([&, tid]() { populate_shard(tid); });
+                        ++spawned;
+                    } catch (...) {
+                        break;
+                    }
+                }
+                populate_shard(0u);
+                for (unsigned tid = 1u + spawned; tid < n_threads; ++tid) {
+                    populate_shard(tid);
+                }
+                for (unsigned i = 0u; i < spawned; ++i) {
+                    workers[i].join();
+                }
+
+                if (madv_err.load(std::memory_order_relaxed) == 0) {
+                    const cudaError_t reg_err = cudaHostRegister(p, map_bytes, cudaHostRegisterMapped);
+                    if (reg_err == cudaSuccess) {
+                        void* dp = nullptr;
+                        const cudaError_t map_err = cudaHostGetDevicePointer(&dp, p, 0);
+                        if (map_err == cudaSuccess) {
+                            out_ptr = p;
+                            out_dev = static_cast<qwen4_kv::QuantTileD256*>(dp);
+                            out_mmap_bytes = map_bytes;
+                            return;
+                        }
+                        (void)cudaGetLastError();
+                        size_t tmp_bytes = map_bytes;
+                        free_tiered_host_mapped(p, tmp_bytes);
+                    } else {
+                        (void)cudaGetLastError();
+                    }
+                }
+                if (p) munmap(p, map_bytes);
+            }
+        }
+    }
+#endif
+    void* p = nullptr;
+    check_tiered_cuda(cudaHostAlloc(&p, bytes, cudaHostAllocMapped), alloc_what);
+    void* dp = nullptr;
+    const cudaError_t map_err = cudaHostGetDevicePointer(&dp, p, 0);
+    if (map_err != cudaSuccess) {
+        (void)cudaGetLastError();
+        (void)cudaFreeHost(p);
+        check_tiered_cuda(map_err, map_what);
+    }
+    out_ptr = p;
+    out_dev = static_cast<qwen4_kv::QuantTileD256*>(dp);
+    out_mmap_bytes = 0;
+}
+
 struct TieredKvLayer {
     void* host_k_ptr = nullptr;
     void* host_v_ptr = nullptr;
+    size_t host_k_mmap_bytes = 0;
+    size_t host_v_mmap_bytes = 0;
     qwen4_kv::QuantTileD256* host_k_dev = nullptr;
     qwen4_kv::QuantTileD256* host_v_dev = nullptr;
     qwen4_kv::QuantTileD256* gpu_k = nullptr;
@@ -661,6 +973,7 @@ struct TieredKvLayer {
     TieredKvLayer& operator=(const TieredKvLayer&) = delete;
     TieredKvLayer(TieredKvLayer&& o) noexcept
         : host_k_ptr(o.host_k_ptr), host_v_ptr(o.host_v_ptr),
+          host_k_mmap_bytes(o.host_k_mmap_bytes), host_v_mmap_bytes(o.host_v_mmap_bytes),
           host_k_dev(o.host_k_dev), host_v_dev(o.host_v_dev),
           gpu_k(o.gpu_k), gpu_v(o.gpu_v),
           virt_to_gpu(o.virt_to_gpu), gpu_to_virt(o.gpu_to_virt),
@@ -676,6 +989,8 @@ struct TieredKvLayer {
           gpu_bytes(o.gpu_bytes), host_bytes(o.host_bytes) {
         o.host_k_ptr = nullptr;
         o.host_v_ptr = nullptr;
+        o.host_k_mmap_bytes = 0;
+        o.host_v_mmap_bytes = 0;
         o.host_k_dev = nullptr;
         o.host_v_dev = nullptr;
         o.gpu_k = nullptr;
@@ -709,8 +1024,8 @@ struct TieredKvLayer {
     }
 
     void reset() {
-        if (host_k_ptr) { cudaFreeHost(host_k_ptr); host_k_ptr = nullptr; }
-        if (host_v_ptr) { cudaFreeHost(host_v_ptr); host_v_ptr = nullptr; }
+        free_tiered_host_mapped(host_k_ptr, host_k_mmap_bytes);
+        free_tiered_host_mapped(host_v_ptr, host_v_mmap_bytes);
         host_k_dev = nullptr;
         host_v_dev = nullptr;
         if (owns_gpu_kv) {
@@ -778,18 +1093,10 @@ struct TieredKvLayer {
             const size_t plane_host_bytes = qwen4_kv::kv_layer_bytes(virt_blocks, nkv, blk_size, qwen4_kv::HEAD_DIM, true);
             const size_t plane_gpu_bytes = qwen4_kv::kv_layer_bytes(gpu_blocks, nkv, blk_size, qwen4_kv::HEAD_DIM, true);
 
-            check_tiered_cuda(cudaHostAlloc(&host_k_ptr, plane_host_bytes, cudaHostAllocMapped),
-                              "alloc tiered KV host_k");
-            check_tiered_cuda(cudaHostAlloc(&host_v_ptr, plane_host_bytes, cudaHostAllocMapped),
-                              "alloc tiered KV host_v");
-            void* hk_dp = nullptr;
-            void* hv_dp = nullptr;
-            check_tiered_cuda(cudaHostGetDevicePointer(&hk_dp, host_k_ptr, 0),
-                              "map tiered KV host_k device pointer");
-            check_tiered_cuda(cudaHostGetDevicePointer(&hv_dp, host_v_ptr, 0),
-                              "map tiered KV host_v device pointer");
-            host_k_dev = static_cast<qwen4_kv::QuantTileD256*>(hk_dp);
-            host_v_dev = static_cast<qwen4_kv::QuantTileD256*>(hv_dp);
+            alloc_tiered_host_mapped(host_k_ptr, host_k_dev, host_k_mmap_bytes, plane_host_bytes,
+                                     "alloc tiered KV host_k", "map tiered KV host_k device pointer");
+            alloc_tiered_host_mapped(host_v_ptr, host_v_dev, host_v_mmap_bytes, plane_host_bytes,
+                                     "alloc tiered KV host_v", "map tiered KV host_v device pointer");
 
             if (ext_gpu_k != nullptr) {
                 gpu_k = ext_gpu_k;
@@ -991,13 +1298,13 @@ inline void launch_promote_kv(
 ) {
     const int max_promotes = std::min(scratch.capacity, view.num_gpu_slots);
     if (use_qsa_sparse) {
-        tiered_kv_promote_plan_kernel<true><<<1, 256, 0, stream>>>(
+        tiered_kv_promote_plan_kernel<true><<<1, PROMOTE_PLAN_THREADS, 0, stream>>>(
             view, query_starts, context_lens, block_tables, sel_blocks, sel_counts,
             scratch.d_list, scratch.d_count,
             T, num_seqs, max_blocks_per_seq, block_size, cr, block_topk, max_promotes,
             score_scratch, max_pools, score_t_offset);
     } else {
-        tiered_kv_promote_plan_kernel<false><<<1, 256, 0, stream>>>(
+        tiered_kv_promote_plan_kernel<false><<<1, PROMOTE_PLAN_THREADS, 0, stream>>>(
             view, query_starts, context_lens, block_tables, nullptr, nullptr,
             scratch.d_list, scratch.d_count,
             T, num_seqs, max_blocks_per_seq, block_size, cr, block_topk, max_promotes);
