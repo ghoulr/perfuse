@@ -15,7 +15,7 @@ priv fn job_from_json(raw: std.json.Cursor, finish: str) -> Job fails { std.json
     options.insert("include_usage", .Bool { value: true })
     fields.insert("stream", .Bool { value: true })
     fields.insert("stream_options", std.json.Value.parse(std.json.encode(options))?)
-    Job { body: std.json.encode(fields), limit, finish: finish.clone(), schema }
+    Job { body: std.json.encode(fields), limit, finish: finish.clone(), schema, allow_reasoning: true }
 }
 
 priv fn batch_file(cfg: Config)

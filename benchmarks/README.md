@@ -159,10 +159,10 @@ DFlash2 下两档 FITQ 单路汇总较快，四路由 EXL3 领先。自动 MTP �
 ```sh
 build/perfuse --model "$MODEL" --model-id qwen4-35b-a3b --port 38082 \
   --offload-mib 0 --concurrent 4 --kv-cache-dtype int4 --kv-cache-tokens 8K \
-  --max-batched-tokens 512 --no-prefix-caching
+  --max-batched-tokens 512 --no-prefix-caching --mtp 0
 ```
 
-上面是普通解码。测内置 MTP 时在服务命令末尾加 `--mtp auto`，测 DFlash2 时加 `--draft-model "$DFLASH2_MODEL"`。每次切换权重或模式后重启服务，另开终端给该组合设一个唯一的 `LABEL`，例如 `fitq275-mtp`。
+上面是普通解码。测内置 MTP 时将 `--mtp 0` 替换为 `--mtp auto`，测 DFlash2 时替换为 `--draft-model "$DFLASH2_MODEL"`。每次切换权重或模式后重启服务，另开终端给该组合设一个唯一的 `LABEL`，例如 `fitq275-mtp`。
 
 ```sh
 for suite in solo_35b solo_35b_extended; do
@@ -176,8 +176,10 @@ done
 三份权重依次测完同一模式后，用 [compare_sse.py](compare_sse.py) 合并同一标签下的两套题。以普通解码为例，三个标签分别为 `exl3-none`、`fitq275-none`、`fitq175-none`。
 
 ```sh
-python3 benchmarks/compare_sse.py build/exl3-none-solo_35b*.json \
-  build/fitq275-none-solo_35b*.json build/fitq175-none-solo_35b*.json
+python3 benchmarks/compare_sse.py \
+  build/exl3-none-solo_35b.json build/exl3-none-solo_35b_extended.json \
+  build/fitq275-none-solo_35b.json build/fitq275-none-solo_35b_extended.json \
+  build/fitq175-none-solo_35b.json build/fitq175-none-solo_35b_extended.json
 ```
 
 脚本检查请求摘要、轮次、缓存命中和每题的输出稳定性。它单列长度不一致的题，分别汇总输入输出等长的题和输出文本也相同的题。每题取三轮解码时间中位数，再用各题首字后的 token 总数除以这些时间之和。相同权重的贪心输出应在三种模式下一致。另报 `long_input` 首字时间和[固定批量请求](#同时提交一批任务)的整批吞吐。本表每种并发度均预热两轮，随后测五轮取中位数。投机速度还受草稿接受率影响，可通过 `/health` 的 `mtp_stats` 记录每轮请求前后的计数差。
