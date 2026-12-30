@@ -183,6 +183,8 @@ pub linear struct PrefixLease {
     pub checkpoint_len: u64
     pub checkpoint_on_host: bool
     pub pending_checkpoint_id: Option<u64>
+    priv detached_partial_leaf: u64 = 0u64
+    priv detached_partial_ckpt: u64 = 0u64
 }
 
 pub fn PrefixLease.empty(kv_lcp_tokens: u64 = 0u64, pending_checkpoint_id: Option<u64> = .None) -> PrefixLease {
@@ -227,7 +229,6 @@ pub struct CheckpointVictim {
     pub waiting: bool = false
     pub hit_count: u32 = 0u32
     pub last_touch: u64 = 0u64
-    pub short_cold: bool = false
     pub redundant: bool = false
     pub age_per_token: f64 = 0.0f64
 }
@@ -1723,6 +1724,10 @@ pub fn RadixStateCache.detach_cow_tail(mut c: RadixStateCache, mut lease: Prefix
     lease.owns_tail_writer = false
     lease.exact_end_hit = false
     if lease.checkpoint_node == old_leaf {
+        if lease.checkpoint_id is .Some(cid) {
+            lease.detached_partial_leaf = old_leaf
+            lease.detached_partial_ckpt = cid
+        }
         lease.checkpoint_node = 0u64
         lease.checkpoint_id = .None
         lease.checkpoint_len = 0u64
@@ -1896,11 +1901,25 @@ pub fn RadixStateCache.publish_full_blocks(
     let now = c.tick
     let PrefixLease {
         nodes: old_nodes,
+        checkpoint_node: old_ckpt_node,
+        checkpoint_id: old_ckpt_id,
         checkpoint_len: previous,
         leaf_node: old_leaf,
         owns_tail_writer: old_owns_tw,
+        detached_partial_leaf: prev_detached_partial,
+        detached_partial_ckpt: prev_detached_ckpt,
         ..
     } = move lease
+    let (cow_superseded, cow_ckpt) = if prev_detached_partial != 0u64 {
+        (prev_detached_partial, prev_detached_ckpt)
+    } else if has_partial && !old_owns_tw && old_ckpt_node == old_leaf {
+        match old_ckpt_id {
+            .Some(cid) => (old_leaf, cid)
+            .None => (0u64, 0u64)
+        }
+    } else {
+        (0u64, 0u64)
+    }
 
     let total_pages = units.len() / bs
     let out_nodes: Vec<u64> = Vec.with_capacity(total_pages)
@@ -2034,6 +2053,13 @@ pub fn RadixStateCache.publish_full_blocks(
             side_effects.dropped_checkpoints.push(cid)
         }
     }
+    if cow_superseded != 0u64 && parent != 0u64 && cur_offset == units.len() &&
+        c.nodes.get_view(parent) is .Some(tip) && !tip.invalidated &&
+        tip.checkpoint is .Some(ck) && !ck.offload_pending && ck.exact_len == tip.token_end.to_u32() {
+        c.mark_superseded_partial_leaf(cow_superseded, cow_ckpt, parent, units.len())
+        cow_superseded = 0u64
+        cow_ckpt = 0u64
+    }
 
     let ckpt_node = 0u64
     let ckpt_id: Option<u64> = .None
@@ -2075,6 +2101,8 @@ pub fn RadixStateCache.publish_full_blocks(
         checkpoint_len: ckpt_len,
         checkpoint_on_host: ckpt_on_host,
         pending_checkpoint_id: .None,
+        detached_partial_leaf: cow_superseded,
+        detached_partial_ckpt: cow_ckpt,
     }
     (move refreshed, side_effects, true)
 }
@@ -2182,11 +2210,36 @@ pub fn RadixStateCache.publish_partial_anchor(
             c.gpu_checkpoint_count += 1u32
             c.mark_superseded_ancestors(tip_parent)
         }
+        if has_ready_ckpt {
+            c.mark_superseded_partial_leaf(lease.detached_partial_leaf, lease.detached_partial_ckpt, target_nid, units.len())
+        }
         c.refresh_evict_eligibility(target_nid)
     } else if checkpoint_id is .Some(cid) {
         side_effects.dropped_checkpoints.push(cid)
     }
     (side_effects, ok)
+}
+
+// Mirror `mark_superseded_ancestors` for a single linear CoW partial-tail
+// predecessor when a deeper checkpoint supersedes it.
+priv fn RadixStateCache.mark_superseded_partial_leaf(
+    mut c: RadixStateCache,
+    partial_nid: u64,
+    expected_ckpt_id: u64,
+    new_tip_nid: u64,
+    new_tip_len: u64,
+) {
+    if partial_nid == 0u64 || expected_ckpt_id == 0u64 || partial_nid == new_tip_nid { return }
+    let .Some(node) = c.nodes.lookup(partial_nid) else { return }
+    if node.invalidated || new_tip_len <= node.token_end { return }
+    if node.checkpoint is .Some(ck) {
+        if ck.ckpt_id == expected_ckpt_id && !ck.is_anchor && !ck.superseded && ck.hit_count <= 1u32 {
+            let updated = ck
+            updated.superseded = true
+            node.checkpoint = .Some(updated)
+            c.nodes.insert(partial_nid, node)
+        }
+    }
 }
 
 priv fn RadixStateCache.mark_superseded_ancestors(mut c: RadixStateCache, start_parent: u64) {
@@ -2252,6 +2305,17 @@ pub fn RadixStateCache.commit_exact_end(
     let parent = lease.leaf_node
     let offset = lease.matched_tokens
     let blk_cursor = 0u64
+    let (cow_superseded, cow_ckpt) = if lease.detached_partial_leaf != 0u64 {
+        (lease.detached_partial_leaf, lease.detached_partial_ckpt)
+    } else if parent != 0u64 && offset < units.len() && !lease.owns_tail_writer &&
+        bs > 0u64 && (offset % bs) != 0u64 && lease.checkpoint_node == parent {
+        match lease.checkpoint_id {
+            .Some(cid) => (parent, cid)
+            .None => (0u64, 0u64)
+        }
+    } else {
+        (0u64, 0u64)
+    }
 
     // Validate the entire lease and page layout before publishing any block.
     let reject_commit = for nid in lease.nodes {
@@ -2423,6 +2487,11 @@ pub fn RadixStateCache.commit_exact_end(
             side_effects.dropped_checkpoints.push(cid)
         }
     }
+    if cow_superseded != 0u64 && parent != 0u64 && offset == units.len() &&
+        c.nodes.get_view(parent) is .Some(tip) && !tip.invalidated &&
+        tip.checkpoint is .Some(ck) && !ck.offload_pending && ck.exact_len == tip.token_end.to_u32() {
+        c.mark_superseded_partial_leaf(cow_superseded, cow_ckpt, parent, units.len())
+    }
 
     c.release_lease(move lease)
     (parent, side_effects)
@@ -2457,11 +2526,18 @@ priv fn checkpoint_eviction_rank(children_len: u64, ck: CheckpointMeta) -> u32 {
     }
 }
 
-// Never displace a useful prefix for a short cold leaf. Compare the same
-// ordering for selecting a victim and deciding whether to replace it.
-priv fn host_rank(v: CheckpointVictim) -> u32 {
-    if v.waiting { return 5 }
-    if v.short_cold { std.num.min(v.rank, 2u32) } else { v.rank }
+// Host eviction uses three tiers: cold superseded predecessors (0), active
+// checkpoints scored by recency vs. preserved recompute cost with bounded
+// reuse credit (1), and checkpoints with an active queued waiter (2).
+priv fn host_tier(v: CheckpointVictim) -> u32 {
+    if v.waiting { return 2u32 }
+    if v.rank == 0u32 { return 0u32 }
+    1u32
+}
+
+priv fn host_evict_score(v: CheckpointVictim) -> f64 {
+    let reuse = (1u32 + std.num.min(v.hit_count, 3u32)).to_f64()
+    v.age_per_token / reuse
 }
 
 // One use of an interior checkpoint already counts as two hits. Keep a new
@@ -2474,16 +2550,15 @@ priv fn gpu_rank(v: CheckpointVictim) -> u32 {
 
 priv fn cheaper_checkpoint(a: CheckpointVictim, b: CheckpointVictim, tier: Residency) -> bool {
     if tier == .Host {
-        let ar = host_rank(a)
-        let br = host_rank(b)
-        if ar != br { return ar < br }
-        if a.short_cold != b.short_cold { return a.short_cold }
-        if (a.hit_count == 0u32) != (b.hit_count == 0u32) { return a.hit_count == 0u32 }
+        let at = host_tier(a)
+        let bt = host_tier(b)
+        if at != bt { return at < bt }
         // Only permanent eviction trades recency for avoided replay. GPU
         // demotion can still recover the checkpoint from Host.
-        if a.hit_count == 0u32 && a.age_per_token != b.age_per_token {
-            return a.age_per_token > b.age_per_token
-        }
+        let ascore = host_evict_score(a)
+        let bscore = host_evict_score(b)
+        if ascore != bscore { return ascore > bscore }
+        if a.hit_count != b.hit_count { return a.hit_count < b.hit_count }
     } else if gpu_rank(a) != gpu_rank(b) {
         return gpu_rank(a) < gpu_rank(b)
     }
@@ -2492,9 +2567,8 @@ priv fn cheaper_checkpoint(a: CheckpointVictim, b: CheckpointVictim, tier: Resid
 }
 
 priv fn should_replace_host_checkpoint(cand: CheckpointVictim, host_victim: CheckpointVictim) -> bool {
-    if cand.residency != .Gpu || host_victim.residency != .Host { return false }
-    if host_rank(cand) == host_rank(host_victim) && cand.short_cold { return false }
-    cheaper_checkpoint(host_victim, cand, .Host)
+    cand.residency == .Gpu && host_victim.residency == .Host &&
+        cheaper_checkpoint(host_victim, cand, .Host)
 }
 
 priv fn is_idle_gpu_checkpoint(node: RadixNode) -> bool {
@@ -2535,7 +2609,8 @@ priv fn select_checkpoint_victim_filtered(
         }
 
         let children = node.children.len()
-        let wanted = ck.hit_count == 0u32 && ck.waiter != 0u64 && c.waiters.contains(ck.waiter)
+        let wanted = ck.waiter != 0u64 && c.waiters.contains(ck.waiter)
+        let denom = std.num.max(1u32, std.num.max(c.config.block_size, ck.replay_tokens))
         let candidate = CheckpointVictim {
             node_id: nid,
             ckpt_id: ck.ckpt_id,
@@ -2546,12 +2621,10 @@ priv fn select_checkpoint_victim_filtered(
             waiting: wanted,
             hit_count: ck.hit_count,
             last_touch: ck.last_touch,
-            age_per_token: (c.tick - ck.last_touch + 1u64).to_f64() /
-                std.num.max(c.config.block_size, ck.replay_tokens).to_f64(),
+            age_per_token: (c.tick - ck.last_touch + 1u64).to_f64() / denom.to_f64(),
             // Prefer a cold interior point only one page from a recoverable parent.
             redundant: !wanted && ck.hit_count == 0u32 && children == 1u64 &&
                 c.node_checkpoint(node.parent).is_some(),
-            short_cold: !wanted && ck.hit_count == 0u32 && children <= 1u64 && ck.exact_len.to_u64() < c.config.block_size.to_u64() * 16u64,
         }
         if best is .Some(prev) && !cheaper_checkpoint(candidate, prev, tier) { continue }
         best = .Some(candidate)

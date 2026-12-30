@@ -3685,7 +3685,7 @@ test "greedy short template isolation preserves complete, sampled, fork and imag
         assert d.cached_for_prompt(model, cfg, make_prompt(10u32, 16u32), greedy) == 0u64
         assert d.cached_for_prompt(model, cfg, make_prompt(10u32, 48u32), greedy) == 0u64
         let .Some(victim) = d.cache.radix.select_checkpoint_victim(.Gpu) else { assert false; return }
-        assert victim.hit_count == 0u32 && victim.short_cold
+        assert victim.hit_count == 0u32 && !victim.waiting
         let complete = make_prompt(10u32, 24u32)
         complete[16] = 777u32
         assert d.cached_for_prompt(model, cfg, complete, greedy) == 16u64
@@ -10715,4 +10715,58 @@ test "same-step checkpoint staging contention grows within VRAM headroom and deg
         assert d.cache.held_staged_ckpts == 0u32 && cache_num_free(d.cache) == 256u64
     }
     assert std.sync.Shared.with_mutex(st_low, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
+}
+
+test "saturated Host checkpoint pool preserves multi-turn returns across short and medium cohorts" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+        let model = test_qwen4_model(512u32, 16u32, 2048u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = Config {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 16384u64,
+            max_num_batched_tokens: 2048u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        d.cache.max_host_checkpoints = 12u32
+        let greedy = core.SamplingParams.greedy()
+
+        let base_lens: Vec<u32> = [78u32, 158u32, 251u32]
+        for ci in 0u64..base_lens.len() {
+            let blen = base_lens[ci]
+            for phase in 0u32..3u32 {
+                let plen = blen + phase * 21u32
+                for batch in 0u32..2u32 {
+                    let chs = Vec.new_linear<std.sync.Channel<TokenEvent>>()
+                    for j in 0u32..4u32 {
+                        let sid = batch * 4u32 + j
+                        let p = make_prompt(10000u32 + ci.to_u32() * 10000u32 + sid * 1000u32, plen)
+                        let ch = std.sync.Channel.new<TokenEvent>(16u64)
+                        enqueue(Request.new(p, 1u32, greedy,
+                            std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+                        chs.push_linear(move ch)
+                    }
+                    while !d.idle() || !d.cache.inflight_kv_offloads.is_empty() || !d.cache.inflight_ckpt_offloads.is_empty() {
+                        let _ = d.step(model, cfg)
+                    }
+                    let expected_prev = if phase > 0u32 { (blen + (phase - 1u32) * 21u32).to_u64() } else { 0u64 }
+                    std.Vec.drain_with(move chs, { move ch =>
+                        let (_, reason, cached) = collect_events_with_cache(move ch)
+                        assert reason == .Some(core.FinishReason.Length)
+                        if phase > 0u32 {
+                            assert cached >= expected_prev
+                        }
+                    })
+                }
+            }
+        }
+        assert cache_num_free(d.cache) == 512u64
+        assert d.cache.ledger.gpu_checkpoints_used == d.cache.radix.gpu_checkpoint_count()
+    }
+    assert std.sync.Shared.with_mutex(st, { s =>
+        s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty()
+    })
 }
