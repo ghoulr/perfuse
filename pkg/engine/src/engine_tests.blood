@@ -10585,3 +10585,134 @@ test "tight KV admission respects running_reserved_blocks across refresh, prefil
         }
     }
 }
+
+test "same-step checkpoint staging contention grows within VRAM headroom and degrades cleanly under pressure" {
+    let stochastic = core.SamplingParams { temperature: 0.7f32, top_p: 0.95f32, top_k: 20u32, seed: 3u32 }
+    let cfg = Config {
+        prefix_caching: true, max_concurrent: 16u32, host_cache_tokens: 4096u64, max_num_batched_tokens: 2048u32,
+    }
+    let slot = 64u64 * 1048576u64
+    let threshold = VRAM_CONCURRENCY_RESERVE_BYTES + (VISION_PREFER_FREE_VRAM_BYTES - VRAM_MIN_HEADROOM_BYTES) + 17u64 * slot
+
+    let st = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 16u32, slot_bytes: slot, grow_overhead_bytes: slot, ckpt_bytes: slot,
+        free_vram_bytes: threshold, telemetry_state: 1u32,
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st), IgnoreTrim, NoopNotifier } {
+        let model = test_qwen4_model(256u32, 16u32, 4096u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        // Base pool holds <= 4 concurrent captures and rejects cross-step cancel growth.
+        let ch_b0 = std.sync.Channel.new<TokenEvent>(1u64)
+        let cancel_b0 = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel_b0)
+        enqueue(Request.new(make_prompt(50u32, 288u32), 4u32, stochastic,
+            cancel_b0.share(), ch_b0.sink()), mut d.waiting, mut d.next_id)
+        for _ in 0u32..4u32 { let _ = d.step(model, cfg, false) }
+        assert d.running.len() == 1u64 && !d.running[0].in_pending_ticket &&
+            d.running[0].sample_slot < 0i32 && d.running[0].next_slot < 0i32 &&
+            !d.running[0].pending_events.is_empty() && d.running[0].num_computed > 288u32
+
+        let chs_base: Vec<std.sync.Channel<TokenEvent>> = Vec.new_linear<std.sync.Channel<TokenEvent>>()
+        for k in 1u32..5u32 {
+            let ch = std.sync.Channel.new<TokenEvent>(16u64)
+            enqueue(Request.new(make_prompt(k * 1000u32 + 50u32, 302u32), 2u32, stochastic,
+                std.sync.Shared.new_atomic<bool>(false), ch.sink(), [], .None, [272u64]), mut d.waiting, mut d.next_id)
+            chs_base.push_linear(move ch)
+        }
+        let _ = d.step(model, cfg, false)
+        assert d.cache.held_staged_ckpts == 4u32
+        assert d.cache.ledger.gpu_checkpoints_used + d.cache.ledger.pooled_free_gpu_checkpoints == 4u32
+        set_cancel_flag(cancel_b0)
+        let _ = d.step(model, cfg, false)
+        assert d.cache.ledger.gpu_checkpoints_used + d.cache.ledger.pooled_free_gpu_checkpoints == 4u32
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let _ = collect_events(move ch_b0)
+        std.Vec.drain_with(move chs_base, { move ch =>
+            let (_, fk) = collect_events(move ch)
+            assert fk == .Some(.Length)
+        })
+        assert d.cache.ledger.gpu_checkpoints_used + d.cache.ledger.pooled_free_gpu_checkpoints == 4u32
+
+        // Same-step contention (7 independent hints after 1 seeded anchor) grows strictly to 7 and all 8 hit on revisit.
+        let prompts: Vec<Vec<u32>> = []
+        for k in 0u32..8u32 { prompts.push(make_prompt(10000u32 + k * 1000u32, 302u32)) }
+        let chs: Vec<std.sync.Channel<TokenEvent>> = Vec.new_linear<std.sync.Channel<TokenEvent>>()
+        for k in 0u64..8u64 {
+            let ch = std.sync.Channel.new<TokenEvent>(16u64)
+            enqueue(Request.new(prompts[k].clone(), 2u32, stochastic,
+                std.sync.Shared.new_atomic<bool>(false), ch.sink(), [], .None, [272u64]), mut d.waiting, mut d.next_id)
+            chs.push_linear(move ch)
+            if k == 0u64 {
+                let _ = d.step(model, cfg, false)
+                assert d.cache.held_staged_ckpts == 1u32
+            }
+        }
+        let _ = d.step(model, cfg, false)
+        assert d.cache.held_staged_ckpts == 7u32 && d.cache.pending_staged.len() == 7u64
+        assert d.cache.ledger.gpu_checkpoints_used == 7u32 && d.cache.ledger.pooled_free_gpu_checkpoints == 0u32
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        std.Vec.drain_with(move chs, { move ch =>
+            let (_, fk) = collect_events(move ch)
+            assert fk == .Some(.Length)
+        })
+        assert d.cache.held_staged_ckpts == 0u32
+
+        for k in 0u64..8u64 {
+            let follow = prompts[k][0u64..272u64].to_vec()
+            for j in 0u32..26u32 { follow.push(90000u32 + k.to_u32() * 100u32 + j) }
+            assert d.cached_for_prompt(model, cfg, move follow, stochastic) == 272u64
+        }
+        assert cache_num_free(d.cache) == 256u64
+    }
+    assert std.sync.Shared.with_mutex(st, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
+
+    // Insufficient VRAM headroom and broken telemetry both cap growth at the 4-slot base pool.
+    let st_low = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 16u32, slot_bytes: slot, grow_overhead_bytes: slot, ckpt_bytes: slot,
+        free_vram_bytes: threshold - 1u64, telemetry_state: 1u32,
+    })
+    defer std.sync.Shared.release_mutex(move st_low)
+    provide { StatePoolMockRunner(st_low), IgnoreTrim, NoopNotifier } {
+        let model = test_qwen4_model(256u32, 16u32, 4096u32, false, true)?
+        defer core.LoadedModel.close(move model)
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+
+        let chs_low: Vec<std.sync.Channel<TokenEvent>> = Vec.new_linear<std.sync.Channel<TokenEvent>>()
+        for k in 0u32..7u32 {
+            let ch = std.sync.Channel.new<TokenEvent>(16u64)
+            enqueue(Request.new(make_prompt(20000u32 + k * 1000u32, 302u32), 2u32, stochastic,
+                std.sync.Shared.new_atomic<bool>(false), ch.sink(), [], .None, [272u64]), mut d.waiting, mut d.next_id)
+            chs_low.push_linear(move ch)
+        }
+        let _ = d.step(model, cfg, false)
+        assert d.cache.held_staged_ckpts == 4u32 && d.cache.ledger.gpu_checkpoints_used == 4u32
+        assert d.cache.ledger.pooled_free_gpu_checkpoints == 0u32
+
+        std.sync.Shared.with_mutex(st_low, { mut s =>
+            s.free_vram_bytes = threshold + 4u64 * slot
+            s.telemetry_state = 2u32
+        })
+        assert d.running[4].in_pending_ticket
+        let broken_out = capture_seq_checkpoint(d.running[4], 272u64, mut d.cache, model)
+        let broken_ok = match move broken_out {
+            .NotCaptured => true
+            .AlreadyExists => false
+            .Captured { lease } => { model.free_checkpoint(move lease); false }
+        }
+        assert broken_ok && d.cache.ledger.gpu_checkpoints_used == 4u32
+        std.sync.Shared.with_mutex(st_low, { mut s => s.telemetry_state = 1u32 })
+
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        std.Vec.drain_with(move chs_low, { move ch =>
+            let (_, fk) = collect_events(move ch)
+            assert fk == .Some(.Length)
+        })
+        assert d.cache.held_staged_ckpts == 0u32 && cache_num_free(d.cache) == 256u64
+    }
+    assert std.sync.Shared.with_mutex(st_low, { s => s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty() })
+}

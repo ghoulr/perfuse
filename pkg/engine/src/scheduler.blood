@@ -789,13 +789,17 @@ priv fn EngineCache.execute_budget_plan(
     cache.sync_ledger_gpu_ckpts()
 }
 
+priv fn EngineCache.checkpoint_pool_slots(cache: EngineCache) -> u32 {
+    let allocated = cache.ledger.gpu_checkpoints_used + cache.ledger.pooled_free_gpu_checkpoints
+    std.num.max(cache.policy.max_gpu_anchors, allocated)
+}
+
 // Beyond the base pool, preserve full batch growth and workspace headroom.
 // Under pressure, reuse an existing buffer via the normal victim selection.
 priv fn EngineCache.checkpoint_slot_limit(
     cache: EngineCache, model: core.LoadedModel, vision_bytes: u64, allow_growth: bool,
 ) -> u32 needs { core.ModelRunner } {
-    let allocated = cache.ledger.gpu_checkpoints_used + cache.ledger.pooled_free_gpu_checkpoints
-    let current = std.num.max(cache.policy.max_gpu_anchors, allocated)
+    let current = cache.checkpoint_pool_slots()
     let limit = checkpoint_limit(cache.policy, cache.config.max_concurrent)
     // Check headroom as the last reusable slot fills, before the next save has to wait.
     if !allow_growth || current >= limit || cache.ledger.gpu_checkpoints_used + 1u32 < current {
@@ -3448,8 +3452,11 @@ priv fn capture_seq_checkpoint(
         }
     }
     // Keep short, unrelated requests in the base pool. Grow for proven
-    // reuse or a prefix that would cost at least one full prefill step.
-    let grow = s.cached_tokens >= cache.policy.min_fork_tokens || target_len >= cache.config.max_num_batched_tokens.to_u64()
+    // reuse, a prefix that would cost at least one full prefill step, or
+    // when this step's staged checkpoints already occupy every pool slot.
+    let grow = s.cached_tokens >= cache.policy.min_fork_tokens ||
+        target_len >= cache.config.max_num_batched_tokens.to_u64() ||
+        (s.in_pending_ticket && cache.held_staged_ckpts > 0u32 && cache.held_staged_ckpts >= cache.checkpoint_pool_slots())
     let pending_vision = vision_admission_bytes(s, cache, model, target_len)
     if !cache.prepare_vram_for_checkpoint(model, 0u64, pending_vision, grow) {
         return .NotCaptured
