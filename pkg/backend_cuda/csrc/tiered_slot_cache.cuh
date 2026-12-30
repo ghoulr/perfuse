@@ -14,6 +14,13 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef __linux__
+#include <atomic>
+#include <cerrno>
+#include <sys/mman.h>
+#include <thread>
+#include <unistd.h>
+#endif
 
 namespace tiered_cache {
 
@@ -628,9 +635,132 @@ struct TieredPromoteScratch {
     }
 };
 
+constexpr size_t TIERED_PARALLEL_HOST_MIN_BYTES = 16ULL << 20;
+constexpr unsigned TIERED_PARALLEL_HOST_MAX_THREADS = 4u;
+
+inline void free_tiered_host_mapped(void*& ptr, size_t& mmap_bytes) noexcept {
+    if (!ptr) {
+        mmap_bytes = 0;
+        return;
+    }
+    if (mmap_bytes > 0) {
+#if defined(__linux__) && defined(MADV_POPULATE_WRITE)
+        // Only munmap once the CUDA driver confirms the range is no longer pinned for DMA.
+        const cudaError_t unreg = cudaHostUnregister(ptr);
+        if (unreg == cudaSuccess || unreg == cudaErrorHostMemoryNotRegistered) {
+            munmap(ptr, mmap_bytes);
+        }
+        if (unreg != cudaSuccess) (void)cudaGetLastError();
+#endif
+    } else {
+        const cudaError_t ferr = cudaFreeHost(ptr);
+        if (ferr != cudaSuccess) (void)cudaGetLastError();
+    }
+    ptr = nullptr;
+    mmap_bytes = 0;
+}
+
+inline void alloc_tiered_host_mapped(
+    void*& out_ptr,
+    qwen4_kv::QuantTileD256*& out_dev,
+    size_t& out_mmap_bytes,
+    size_t bytes,
+    const char* alloc_what,
+    const char* map_what
+) {
+    out_ptr = nullptr;
+    out_dev = nullptr;
+    out_mmap_bytes = 0;
+#if defined(__linux__) && defined(MADV_POPULATE_WRITE)
+    const long page_raw = sysconf(_SC_PAGESIZE);
+    if (page_raw > 0 && bytes >= TIERED_PARALLEL_HOST_MIN_BYTES) {
+        const size_t page = static_cast<size_t>(page_raw);
+        if (bytes <= SIZE_MAX - (page - 1)) {
+            const size_t map_bytes = ((bytes + page - 1) / page) * page;
+            void* p = mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p != MAP_FAILED) {
+                const size_t total_pages = map_bytes / page;
+                const unsigned hw = std::thread::hardware_concurrency();
+                const unsigned n_threads = std::max(1u, std::min({
+                    TIERED_PARALLEL_HOST_MAX_THREADS,
+                    (hw > 0u) ? hw : 1u,
+                    static_cast<unsigned>(std::min<size_t>(total_pages, TIERED_PARALLEL_HOST_MAX_THREADS))
+                }));
+                std::atomic<int> madv_err{0};
+                auto populate_shard = [&](unsigned tid) noexcept {
+                    const size_t p_begin = (total_pages * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
+                    const size_t p_end = (total_pages * static_cast<size_t>(tid + 1u)) / static_cast<size_t>(n_threads);
+                    if (p_end <= p_begin) return;
+                    uint8_t* addr = static_cast<uint8_t*>(p) + p_begin * page;
+                    const size_t len = (p_end - p_begin) * page;
+                    if (madvise(addr, len, MADV_POPULATE_WRITE) != 0) {
+                        int e = errno;
+                        int expected = 0;
+                        madv_err.compare_exchange_strong(expected, e, std::memory_order_relaxed);
+                    }
+                };
+
+                std::thread workers[TIERED_PARALLEL_HOST_MAX_THREADS - 1u];
+                unsigned spawned = 0u;
+                for (unsigned tid = 1u; tid < n_threads; ++tid) {
+                    try {
+                        workers[spawned] = std::thread([&, tid]() { populate_shard(tid); });
+                        ++spawned;
+                    } catch (...) {
+                        break;
+                    }
+                }
+                populate_shard(0u);
+                for (unsigned tid = 1u + spawned; tid < n_threads; ++tid) {
+                    populate_shard(tid);
+                }
+                for (unsigned i = 0u; i < spawned; ++i) {
+                    workers[i].join();
+                }
+
+                if (madv_err.load(std::memory_order_relaxed) == 0) {
+                    const cudaError_t reg_err = cudaHostRegister(p, map_bytes, cudaHostRegisterMapped);
+                    if (reg_err == cudaSuccess) {
+                        void* dp = nullptr;
+                        const cudaError_t map_err = cudaHostGetDevicePointer(&dp, p, 0);
+                        if (map_err == cudaSuccess) {
+                            out_ptr = p;
+                            out_dev = static_cast<qwen4_kv::QuantTileD256*>(dp);
+                            out_mmap_bytes = map_bytes;
+                            return;
+                        }
+                        (void)cudaGetLastError();
+                        size_t tmp_bytes = map_bytes;
+                        free_tiered_host_mapped(p, tmp_bytes);
+                    } else {
+                        (void)cudaGetLastError();
+                    }
+                }
+                if (p) munmap(p, map_bytes);
+            }
+        }
+    }
+#endif
+    void* p = nullptr;
+    check_tiered_cuda(cudaHostAlloc(&p, bytes, cudaHostAllocMapped), alloc_what);
+    void* dp = nullptr;
+    const cudaError_t map_err = cudaHostGetDevicePointer(&dp, p, 0);
+    if (map_err != cudaSuccess) {
+        (void)cudaGetLastError();
+        (void)cudaFreeHost(p);
+        check_tiered_cuda(map_err, map_what);
+    }
+    out_ptr = p;
+    out_dev = static_cast<qwen4_kv::QuantTileD256*>(dp);
+    out_mmap_bytes = 0;
+}
+
 struct TieredKvLayer {
     void* host_k_ptr = nullptr;
     void* host_v_ptr = nullptr;
+    size_t host_k_mmap_bytes = 0;
+    size_t host_v_mmap_bytes = 0;
     qwen4_kv::QuantTileD256* host_k_dev = nullptr;
     qwen4_kv::QuantTileD256* host_v_dev = nullptr;
     qwen4_kv::QuantTileD256* gpu_k = nullptr;
@@ -661,6 +791,7 @@ struct TieredKvLayer {
     TieredKvLayer& operator=(const TieredKvLayer&) = delete;
     TieredKvLayer(TieredKvLayer&& o) noexcept
         : host_k_ptr(o.host_k_ptr), host_v_ptr(o.host_v_ptr),
+          host_k_mmap_bytes(o.host_k_mmap_bytes), host_v_mmap_bytes(o.host_v_mmap_bytes),
           host_k_dev(o.host_k_dev), host_v_dev(o.host_v_dev),
           gpu_k(o.gpu_k), gpu_v(o.gpu_v),
           virt_to_gpu(o.virt_to_gpu), gpu_to_virt(o.gpu_to_virt),
@@ -676,6 +807,8 @@ struct TieredKvLayer {
           gpu_bytes(o.gpu_bytes), host_bytes(o.host_bytes) {
         o.host_k_ptr = nullptr;
         o.host_v_ptr = nullptr;
+        o.host_k_mmap_bytes = 0;
+        o.host_v_mmap_bytes = 0;
         o.host_k_dev = nullptr;
         o.host_v_dev = nullptr;
         o.gpu_k = nullptr;
@@ -709,8 +842,8 @@ struct TieredKvLayer {
     }
 
     void reset() {
-        if (host_k_ptr) { cudaFreeHost(host_k_ptr); host_k_ptr = nullptr; }
-        if (host_v_ptr) { cudaFreeHost(host_v_ptr); host_v_ptr = nullptr; }
+        free_tiered_host_mapped(host_k_ptr, host_k_mmap_bytes);
+        free_tiered_host_mapped(host_v_ptr, host_v_mmap_bytes);
         host_k_dev = nullptr;
         host_v_dev = nullptr;
         if (owns_gpu_kv) {
@@ -778,18 +911,10 @@ struct TieredKvLayer {
             const size_t plane_host_bytes = qwen4_kv::kv_layer_bytes(virt_blocks, nkv, blk_size, qwen4_kv::HEAD_DIM, true);
             const size_t plane_gpu_bytes = qwen4_kv::kv_layer_bytes(gpu_blocks, nkv, blk_size, qwen4_kv::HEAD_DIM, true);
 
-            check_tiered_cuda(cudaHostAlloc(&host_k_ptr, plane_host_bytes, cudaHostAllocMapped),
-                              "alloc tiered KV host_k");
-            check_tiered_cuda(cudaHostAlloc(&host_v_ptr, plane_host_bytes, cudaHostAllocMapped),
-                              "alloc tiered KV host_v");
-            void* hk_dp = nullptr;
-            void* hv_dp = nullptr;
-            check_tiered_cuda(cudaHostGetDevicePointer(&hk_dp, host_k_ptr, 0),
-                              "map tiered KV host_k device pointer");
-            check_tiered_cuda(cudaHostGetDevicePointer(&hv_dp, host_v_ptr, 0),
-                              "map tiered KV host_v device pointer");
-            host_k_dev = static_cast<qwen4_kv::QuantTileD256*>(hk_dp);
-            host_v_dev = static_cast<qwen4_kv::QuantTileD256*>(hv_dp);
+            alloc_tiered_host_mapped(host_k_ptr, host_k_dev, host_k_mmap_bytes, plane_host_bytes,
+                                     "alloc tiered KV host_k", "map tiered KV host_k device pointer");
+            alloc_tiered_host_mapped(host_v_ptr, host_v_dev, host_v_mmap_bytes, plane_host_bytes,
+                                     "alloc tiered KV host_v", "map tiered KV host_v device pointer");
 
             if (ext_gpu_k != nullptr) {
                 gpu_k = ext_gpu_k;

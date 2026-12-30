@@ -9,11 +9,9 @@
 #include <cuda_runtime.h>
 #ifdef PERFUSE_NVJPEG
 #include <nvjpeg.h>
-#include <atomic>
 #include <condition_variable>
 #include <future>
 #include <mutex>
-#include <thread>
 #ifdef __linux__
 #include <pthread.h>
 #endif
@@ -45,6 +43,13 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <atomic>
+#include <cerrno>
+#include <thread>
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -68,16 +73,19 @@ void check_cublas(cublasStatus_t st, const char* what) {
 struct DeviceBuf {
     void* ptr = nullptr;
     size_t bytes = 0;
-    bool owned = true;
+    bool owned = true;   // GPU-resident backing (false for non-resident / borrowed views)
+    bool pooled = false; // Sub-allocated from WeightArena (freed with its owning slab)
 
     DeviceBuf() = default;
     ~DeviceBuf() { reset(); }
     DeviceBuf(const DeviceBuf&) = delete;
     DeviceBuf& operator=(const DeviceBuf&) = delete;
-    DeviceBuf(DeviceBuf&& o) noexcept : ptr(o.ptr), bytes(o.bytes), owned(o.owned) {
+    DeviceBuf(DeviceBuf&& o) noexcept
+        : ptr(o.ptr), bytes(o.bytes), owned(o.owned), pooled(o.pooled) {
         o.ptr = nullptr;
         o.bytes = 0;
         o.owned = true;
+        o.pooled = false;
     }
     DeviceBuf& operator=(DeviceBuf&& o) noexcept {
         if (this != &o) {
@@ -85,9 +93,11 @@ struct DeviceBuf {
             ptr = o.ptr;
             bytes = o.bytes;
             owned = o.owned;
+            pooled = o.pooled;
             o.ptr = nullptr;
             o.bytes = 0;
             o.owned = true;
+            o.pooled = false;
         }
         return *this;
     }
@@ -97,21 +107,32 @@ struct DeviceBuf {
         b.ptr = dev_ptr;
         b.bytes = nbytes;
         b.owned = false;
+        b.pooled = false;
+        return b;
+    }
+
+    static DeviceBuf pooled_view(void* dev_ptr, size_t nbytes) {
+        DeviceBuf b;
+        b.ptr = dev_ptr;
+        b.bytes = nbytes;
+        b.owned = true;
+        b.pooled = true;
         return b;
     }
 
     void reset() {
         if (ptr != nullptr) {
-            if (owned) cudaFree(ptr);
+            if (owned && !pooled) cudaFree(ptr);
             ptr = nullptr;
             bytes = 0;
             owned = true;
+            pooled = false;
         }
     }
 
     // Returns true if underlying pointer was reallocated (invalidating captured CUDA graphs).
     bool ensure(size_t need_bytes) {
-        if (owned && need_bytes <= bytes) return false;
+        if (owned && !pooled && need_bytes <= bytes) return false;
         reset();
         if (need_bytes > 0) {
             const cudaError_t rc = cudaMalloc(&ptr, need_bytes);
@@ -123,12 +144,65 @@ struct DeviceBuf {
             check_cuda(rc, "cudaMalloc");
             bytes = need_bytes;
             owned = true;
+            pooled = false;
         }
         return true;
     }
 
     template <typename T>
     T* as() const { return reinterpret_cast<T*>(ptr); }
+};
+
+// Contiguous GPU slab pool for permanent Qwen4 model weights, avoiding tens of
+// thousands of small cudaMalloc calls and sub-allocator VRAM fragmentation.
+struct WeightArena {
+    static constexpr size_t ALIGN = 256;
+    static constexpr size_t MIN_SLAB_BYTES = 4ULL << 20;
+    static constexpr size_t MAX_SLAB_BYTES = 32ULL << 20;
+    static constexpr size_t MAX_TENSOR_BYTES = 8ULL << 20;
+
+    std::vector<DeviceBuf> slabs;
+    uint8_t* cur_base = nullptr;
+    size_t cur_cap = 0;
+    size_t cur_used = 0;
+
+    bool can_alloc(size_t bytes) const noexcept {
+        return bytes > 0 && bytes <= MAX_TENSOR_BYTES;
+    }
+
+    DeviceBuf try_alloc(size_t bytes) {
+        const size_t aligned = (bytes + ALIGN - 1) & ~(ALIGN - 1);
+        if (!cur_base || cur_cap - cur_used < aligned) {
+            const size_t grow_cap = std::min<size_t>(
+                MAX_SLAB_BYTES,
+                MIN_SLAB_BYTES << std::min<size_t>(slabs.size(), 3));
+            const size_t slab_bytes = std::max(grow_cap, aligned);
+            void* slab_ptr = nullptr;
+            const cudaError_t rc = cudaMalloc(&slab_ptr, slab_bytes);
+            if (rc == cudaErrorMemoryAllocation) {
+                (void)cudaGetLastError();
+                return DeviceBuf{};
+            }
+            check_cuda(rc, "cudaMalloc weight slab");
+            DeviceBuf slab;
+            slab.ptr = slab_ptr;
+            slab.bytes = slab_bytes;
+            slabs.push_back(std::move(slab));
+            cur_base = slabs.back().as<uint8_t>();
+            cur_cap = slab_bytes;
+            cur_used = 0;
+        }
+        uint8_t* dst = cur_base + cur_used;
+        cur_used += aligned;
+        return DeviceBuf::pooled_view(dst, bytes);
+    }
+
+    void reset() noexcept {
+        slabs.clear();
+        cur_base = nullptr;
+        cur_cap = 0;
+        cur_used = 0;
+    }
 };
 
 struct PinnedBuf {
@@ -2127,6 +2201,7 @@ struct Qwen3CudaState {
     GemmCache gemm_cache;
     std::unordered_map<int, GraphEntry> decode_graphs;
 
+    WeightArena weight_arena;
     std::unordered_map<std::string, LoadedWeight> raw_weights;
 
 #ifdef PERFUSE_NVJPEG
@@ -2343,8 +2418,11 @@ struct Qwen3CudaState {
         embed_tokens.reset();
         embed_tokens_q.reset();
         embed_tokens_scales.reset();
+        final_norm.reset();
         lm_head = {};
+        layers.clear();
         raw_weights.clear();
+        weight_arena.reset();
         decode_graphs.clear();
         gemm_cache.clear();
         fitq_store.clear_all();
@@ -5487,6 +5565,24 @@ bool validate_config(const PerfuseCudaModelConfig* cfg) {
     return true;
 }
 
+// In-place 16-bit weight conversion, bit-exact with host float round-trip across all 65,536 values.
+template <bool Bf16ToFp16>
+__global__ void convert_16bit_weight_inplace_kernel(uint16_t* data, size_t n) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (; i < n; i += stride) {
+        if constexpr (Bf16ToFp16) {
+            __nv_bfloat16_raw raw{data[i]};
+            const __half h = __float2half_rn(__bfloat162float(__nv_bfloat16(raw)));
+            data[i] = __half_raw(h).x;
+        } else {
+            __half_raw raw{data[i]};
+            const __nv_bfloat16 b = __float2bfloat16_rn(__half2float(__half(raw)));
+            data[i] = __nv_bfloat16_raw(b).x;
+        }
+    }
+}
+
 } // namespace
 
 #include "xasr_native.cuh"
@@ -6324,13 +6420,34 @@ int32_t perfuse_cuda_load_weight(
             // Loaded directly into mapped pinned host memory; no VRAM allocation needed.
         } else {
             size_t bytes = size_t(numel) * 2;
-            lw.buf.ensure(bytes);
+            const bool arena_eligible =
+                !state->use_fitq && state->qwen4 != nullptr &&
+                !state->qwen4_offload &&
+                !(dtype_code == 6 && shape_len != 3) &&
+                state->weight_arena.can_alloc(bytes);
+            if (arena_eligible) {
+                lw.buf = state->weight_arena.try_alloc(bytes);
+            }
+            if (!lw.buf.ptr && bytes > 0) {
+                lw.buf.ensure(bytes);
+            }
             const uint32_t native_dtype = text_fp16 ? 1 : 0;
+            constexpr uint64_t GPU_CONVERT_MIN_ELEMS = 16384;
             if (dtype_code == 6 || dtype_code == native_dtype) {
                 lw.dtype = dtype_code == 6 ? 6 : 0;
-                if (bytes > 0) {
-                    check_cuda(cudaMemcpy(lw.buf.ptr, data_ptr, bytes, cudaMemcpyHostToDevice), "upload weight");
+                if (bytes > 0) check_cuda(cudaMemcpy(lw.buf.ptr, data_ptr, bytes, cudaMemcpyHostToDevice), "upload weight");
+            } else if (dtype_code != 2 && numel >= GPU_CONVERT_MIN_ELEMS) {
+                check_cuda(cudaMemcpy(lw.buf.ptr, data_ptr, bytes, cudaMemcpyHostToDevice), "upload weight");
+                const int blocks = static_cast<int>(std::min<uint64_t>((numel + 255) / 256, 4096));
+                if (text_fp16) {
+                    convert_16bit_weight_inplace_kernel<true><<<blocks, 256, 0, 0>>>(
+                        lw.buf.as<uint16_t>(), static_cast<size_t>(numel));
+                } else {
+                    convert_16bit_weight_inplace_kernel<false><<<blocks, 256, 0, 0>>>(
+                        lw.buf.as<uint16_t>(), static_cast<size_t>(numel));
                 }
+                check_cuda(cudaGetLastError(), "convert weight dtype");
+                check_cuda(cudaStreamSynchronize(0), "sync converted weight");
             } else {
                 auto convert = [&](auto* src, auto dst) {
                     std::vector<decltype(dst)> tmp(numel);
