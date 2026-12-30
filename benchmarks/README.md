@@ -2,6 +2,43 @@
 
 本目录提供基于 Python 3 标准库的 HTTP 基准脚本与 RTX 4090（24 GiB）实测记录，覆盖 35B 单路对话、多轮前缀复用、双模型同驻和语音转写。
 
+## 推理正确性验收
+
+[verify.py](verify.py) 只用 Python 3.10+ 标准库。先启动支持 `return_token_ids` 的 Perfuse，保留默认前缀缓存，给 Qwen4 至少 8K 上下文。首次运行前保持服务缓存为空。切换引擎配置后，在新启动的服务上用同一模型 ID、词表与输入做第二次验收。
+
+```sh
+python3 benchmarks/verify.py --base-url http://127.0.0.1:8000 --model qwen4-35b-a3b --output reference.json
+# Restart the service with the candidate configuration.
+python3 benchmarks/verify.py --baseline reference.json --output candidate.json
+```
+
+每题串行跑两遍，固定 `temperature=0`、`seed=42`、`stream=false` 和 `return_token_ids=true`。逐轮比较实际生成的 token ID 序列摘要、正文与思考及工具函数摘要、结束原因和输入输出用量。动态工具调用 ID 不参与比较。EOS 可能只计入用量。空回答、替换字符、异常控制字符或连续重复同一段 1～64 字符至少八次都会失败。重复检测属于启发式检查，刻意重复的答案也可能触发。
+
+| 用例 | 额外判定 |
+| --- | --- |
+| `long` | 首先跑长文检索，复用 [长文基准](http_long_concurrent_bench.py) 在中部嵌入校验码。两次都要找回校验码，实际输入至少达到 `--long-min-tokens`（默认 4096）。首次缓存命中必须为零，第二次至少命中输入的一半。 |
+| `completion`、`chat` | 分别覆盖原始续写与 [固定短问答](prompts/solo_35b.json)。检查确定性和退化，未给开放式生成打语义分。 |
+| `structured` | 强制 JSON Schema，解析后精确匹配预期对象。 |
+| `tools` | 强制一次函数调用，检查函数及参数，带原始调用 ID 回传模拟工具结果，再检查第二轮答案。 |
+
+用 `--cases completion,chat` 选择子集。关闭缓存或复用已有服务时可传 `--skip-cache` 跳过冷热命中要求，仍比较两轮输出。长文按最少 token 数的六倍字符数构造，实际用量取决于词表和模板，扩大规模时要给上下文留余量。
+
+出现 `Greedy mismatch` 时，先核对两轮的 `cached_tokens` 和输出签名。同一模型在不同预填分块形状下也可能产生数值偏差，改变贪心选择。可用 `--no-prefix-caching` 重启服务并加 `--skip-cache` 复跑同一题，再对照 `PERFUSE_TRACE_TIMING=1` 的预填记录。任何输出差异仍按失败处理。
+
+省略 `--output` 时 JSON 报告写入标准输出。`results` 按题记录状态、每轮各请求的用量、缓存命中、耗时和摘要。`--baseline` 要求参考报告整体通过，每个选中用例均已通过且请求摘要及输出签名相同。未选择的用例、未运行的缓存或基准检查标为 `skipped`。任一选中用例失败返回非零退出码，报告中的 `error` 给出原因。
+
+也可用 `--suite cases.jsonl` 替换内置题，每行写唯一 `id`、含 `messages` 或 `prompt` 的 `request` 及 `expected_text`。请求可包含图片等服务支持的字段。模型和上述固定参数由 CLI 覆盖。要求正常停止，去掉两端空白后精确匹配答案。可加 `"cache":true` 对该题执行同样的冷热检查，注意避免和前题共享前缀。
+
+```jsonl
+{"id":"grounded","request":{"messages":[{"role":"user","content":"库位 A 的库存为 17，库位 B 为 29。只输出库位 B 的库存数字。"}],"max_tokens":16},"expected_text":"29"}
+```
+
+独立故障注入自测只在回环地址临时启动模拟服务，无需模型或 GPU。
+
+```sh
+python3 -I benchmarks/test_verify.py
+```
+
 ## 同时提交一批任务
 
 使用 [http_batch_bench.py](http_batch_bench.py) 测量整批完成时间。输入为 JSONL 文件，每行包含一个完整的 Chat Completions 请求体。客户端提前序列化所有请求，每条使用独立连接，通过屏障同时放行。默认要求每条都正常停止、返回用量及 SSE 结束标记。带 `json_schema` 的请求还需要 Python `jsonschema` 包，逐条校验内容。固定输出长度的对照可用 `--expect-finish length`，此时每条都必须达到 `max_completion_tokens` 或 `max_tokens` 指定的输出长度。

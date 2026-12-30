@@ -16,6 +16,10 @@ pub struct Qwen4ControlIds {
 /// Resolves Qwen4 control token IDs from the tokenizer's added tokens.
 /// Returns `.None` if any required control token is missing or non-distinct.
 pub fn Tokenizer.qwen4_control_ids(t: Tokenizer) -> Option<Qwen4ControlIds> {
+    t.vocab.qwen4_control_ids()
+}
+
+pub fn Vocabulary.qwen4_control_ids(t: Vocabulary) -> Option<Qwen4ControlIds> {
     let .Some(think_open) = t.added_token_id(QWEN4_THINK_OPEN) else { return .None }
     let .Some(think_close) = t.added_token_id(QWEN4_THINK_CLOSE) else { return .None }
     let .Some(tool_call_open) = t.added_token_id(QWEN4_TOOL_CALL_OPEN) else { return .None }
@@ -33,14 +37,14 @@ pub fn Tokenizer.qwen4_control_ids(t: Tokenizer) -> Option<Qwen4ControlIds> {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Qwen4ThinkingEffort {
+pub enum ThinkingEffort {
     Off
     Low
     High
     XHigh
 }
 
-pub fn Qwen4ThinkingEffort.as_str(e: Qwen4ThinkingEffort) -> str {
+pub fn ThinkingEffort.as_str(e: ThinkingEffort) -> str {
     match e {
         .Off => "off"
         .Low => "low"
@@ -49,33 +53,33 @@ pub fn Qwen4ThinkingEffort.as_str(e: Qwen4ThinkingEffort) -> str {
     }
 }
 
-pub enum Qwen4ContentPart {
+pub enum ContentPart {
     Text { text: str }
     Image
 }
 
-pub struct Qwen4ToolArg {
+pub struct ToolArg {
     pub name: str
     pub value_text: str
 }
 
-pub struct Qwen4ToolCall {
+pub struct ToolCall {
     pub id: str
     pub name: str
-    pub arguments: Vec<Qwen4ToolArg>
+    pub arguments: Vec<ToolArg>
 }
 
-pub struct Qwen4Message {
+pub struct PartMessage {
     pub role: str
-    pub parts: Vec<Qwen4ContentPart>
+    pub parts: Vec<ContentPart>
     pub reasoning: str = ""
-    pub tool_calls: Vec<Qwen4ToolCall> = []
+    pub tool_calls: Vec<ToolCall> = []
     pub tool_call_id: Option<str> = .None
 }
 
 @derive(Copy)
 pub struct Qwen4EncodeOptions {
-    pub effort: Qwen4ThinkingEffort = .Off
+    pub effort: ThinkingEffort = .Off
     pub preserve_thinking: bool = true
     pub add_generation_prompt: bool = true
 }
@@ -115,7 +119,7 @@ priv fn normalize_role(role: str) -> str fails { core.EngineError } {
     }
 }
 
-priv fn has_non_text_part(parts: [Qwen4ContentPart]) -> bool {
+priv fn has_non_text_part(parts: [ContentPart]) -> bool {
     for p in parts {
         if !(p is .Text { .. }) {
             return true
@@ -127,7 +131,7 @@ priv fn has_non_text_part(parts: [Qwen4ContentPart]) -> bool {
 /// Computes message emission order matching `encoding_qwen4.py`:
 /// reorders each consecutive run of text-only `tool` messages to match the preceding
 /// assistant's `tool_calls[].id` order when every message in the run resolves.
-priv fn compute_message_order(messages: [Qwen4Message], roles: [str]) -> Vec<u64> {
+priv fn compute_message_order(messages: [PartMessage], roles: [str]) -> Vec<u64> {
     let n = messages.len()
     let order: Vec<u64> = Vec.with_capacity(n)
     let id_pos: Map<str, u64> = Map.new()
@@ -189,23 +193,16 @@ priv fn compute_message_order(messages: [Qwen4Message], roles: [str]) -> Vec<u64
     order
 }
 
-priv fn encode_seg(tok: Tokenizer, cache: Option<TokenCache>, text: str, allow_special: bool, mut out: Vec<u32>) {
-    match cache {
-        .Some(c) => c.encode_segment(tok, text, allow_special, mut out)
-        .None => tok.encode_segment(text, allow_special, mut out)
-    }
-}
-
-priv fn encode_content_parts(tok: Tokenizer, cache: Option<TokenCache>, parts: [Qwen4ContentPart], mut out: Vec<u32>) {
+priv fn encode_content_parts(parts: [ContentPart], mut out: Vec<u32>) needs { Encoding } {
     for p in parts {
         match p {
-            .Text { text } => encode_seg(tok, cache, text, false, mut out)
-            .Image => tok.encode_segment(core.image_placeholder(), true, mut out)
+            .Text { text } => Encoding.append(text, false, mut out)
+            .Image => Encoding.append(core.image_placeholder(), true, mut out)
         }
     }
 }
 
-priv fn encode_assistant_content(tok: Tokenizer, cache: Option<TokenCache>, parts: [Qwen4ContentPart], mut out: Vec<u32>) {
+priv fn encode_assistant_content(parts: [ContentPart], mut out: Vec<u32>) needs { Encoding } {
     // Trim only outer data-text boundaries, stopping at the first image/control segment.
     let n = parts.len()
     let left_idx = 0u64
@@ -243,51 +240,45 @@ priv fn encode_assistant_content(tok: Tokenizer, cache: Option<TokenCache>, part
 
     for idx in left_idx..right_end_idx {
         match parts[idx] {
-            .Image => tok.encode_segment(core.image_placeholder(), true, mut out)
+            .Image => Encoding.append(core.image_placeholder(), true, mut out)
             .Text { text } => {
                 let start = if idx == left_idx { left_start } else { 0u64 }
                 let end = if idx + 1u64 == right_end_idx { right_end } else { text.len() }
                 if start == 0u64 && end == text.len() {
-                    encode_seg(tok, cache, text, false, mut out)
+                    Encoding.append(text, false, mut out)
                 } else if start < end {
-                    encode_seg(tok, cache, text[start..end].clone(), false, mut out)
+                    Encoding.append(text[start..end].clone(), false, mut out)
                 }
             }
         }
     }
 }
 
-priv fn encode_tools_block(tok: Tokenizer, cache: Option<TokenCache>, tools_json: [str], mut out: Vec<u32>) {
-    encode_seg(
-        tok,
-        cache,
+priv fn encode_tools_block(tools_json: [str], mut out: Vec<u32>) needs { Encoding } {
+    Encoding.append(
         "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
         true,
         mut out,
     )
     for schema in tools_json {
-        encode_seg(tok, cache, schema, false, mut out)
-        tok.encode_segment("\n", true, mut out)
+        Encoding.append(schema, false, mut out)
+        Encoding.append("\n", true, mut out)
     }
-    encode_seg(
-        tok,
-        cache,
+    Encoding.append(
         "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
         true,
         mut out,
     )
-    tok.encode_segment("<tool_call>\n", true, mut out)
-    encode_seg(
-        tok,
-        cache,
+    Encoding.append("<tool_call>\n", true, mut out)
+    Encoding.append(
         "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
         false,
         mut out,
     )
-    tok.encode_segment("</tool_call>", true, mut out)
+    Encoding.append("</tool_call>", true, mut out)
 }
 
-priv fn encode_tool_call(tok: Tokenizer, cache: Option<TokenCache>, tc: Qwen4ToolCall, mut out: Vec<u32>) {
+priv fn encode_tool_call(tc: ToolCall, mut out: Vec<u32>) needs { Encoding } {
     let body = std.text.Builder.new()
     body.push_str("<function=")
     body.push_str(tc.name)
@@ -304,18 +295,16 @@ priv fn encode_tool_call(tok: Tokenizer, cache: Option<TokenCache>, tc: Qwen4Too
 
     // Keep <tool_call> / </tool_call> as control tokens and the full XML body in one
     // plain data segment so BPE boundaries match encoding_qwen4.py exactly.
-    tok.encode_segment("<tool_call>\n", true, mut out)
-    encode_seg(tok, cache, body_str, false, mut out)
-    tok.encode_segment("</tool_call>", true, mut out)
+    Encoding.append("<tool_call>\n", true, mut out)
+    Encoding.append(body_str, false, mut out)
+    Encoding.append("</tool_call>", true, mut out)
 }
 
-priv fn encode_chat_qwen4_impl(
-    tok: Tokenizer,
-    cache: Option<TokenCache>,
-    messages: [Qwen4Message],
+pub fn format_qwen4(
+    messages: [PartMessage],
     tools_json: [str],
     options: Qwen4EncodeOptions,
-) -> EncodedChat fails { core.EngineError } {
+) -> EncodedChat needs { Encoding } fails { core.EngineError } {
     let roles: Vec<str> = Vec.with_capacity(messages.len())
     for m in messages {
         roles.push(normalize_role(m.role)?)
@@ -337,14 +326,14 @@ priv fn encode_chat_qwen4_impl(
     let prefix_hints: Vec<u64> = []
 
     // Leading synthetic system turn carrying reasoning effort and optional tool definitions.
-    tok.encode_segment("<|im_start|>system\n", true, mut out)
+    Encoding.append("<|im_start|>system\n", true, mut out)
     let effort_text = "Reasoning effort is set to ${options.effort.as_str()}."
-    encode_seg(tok, cache, effort_text, false, mut out)
+    Encoding.append(effort_text, false, mut out)
     if !tools_json.is_empty() {
-        tok.encode_segment("\n\n", true, mut out)
-        encode_tools_block(tok, cache, tools_json, mut out)
+        Encoding.append("\n\n", true, mut out)
+        encode_tools_block(tools_json, mut out)
     }
-    tok.encode_segment("<|im_end|>\n", true, mut out)
+    Encoding.append("<|im_end|>\n", true, mut out)
     if !tools_json.is_empty() {
         push_prefix_hint(mut prefix_hints, out.len())
     }
@@ -356,9 +345,9 @@ priv fn encode_chat_qwen4_impl(
         let m = messages[idx]
         let role = roles[idx]
         if role == "system" {
-            tok.encode_segment("<|im_start|>system\n", true, mut out)
-            encode_content_parts(tok, cache, m.parts.view_of(), mut out)
-            tok.encode_segment("<|im_end|>\n", true, mut out)
+            Encoding.append("<|im_start|>system\n", true, mut out)
+            encode_content_parts(m.parts.view_of(), mut out)
+            Encoding.append("<|im_end|>\n", true, mut out)
             if in_leading_system {
                 saw_leading_system = true
             }
@@ -370,28 +359,28 @@ priv fn encode_chat_qwen4_impl(
                 }
             }
             if role == "user" {
-                tok.encode_segment("<|im_start|>user\n", true, mut out)
-                encode_content_parts(tok, cache, m.parts.view_of(), mut out)
-                tok.encode_segment("<|im_end|>\n", true, mut out)
+                Encoding.append("<|im_start|>user\n", true, mut out)
+                encode_content_parts(m.parts.view_of(), mut out)
+                Encoding.append("<|im_end|>\n", true, mut out)
             } else if role == "tool" {
-                tok.encode_segment("<|im_start|>tool\n", true, mut out)
-                encode_content_parts(tok, cache, m.parts.view_of(), mut out)
-                tok.encode_segment("\n<|im_end|>\n", true, mut out)
+                Encoding.append("<|im_start|>tool\n", true, mut out)
+                encode_content_parts(m.parts.view_of(), mut out)
+                Encoding.append("\n<|im_end|>\n", true, mut out)
             } else {
-                tok.encode_segment("<|im_start|>assistant\n", true, mut out)
+                Encoding.append("<|im_start|>assistant\n", true, mut out)
                 let drop_reasoning = if last_user is .Some(lu) { pos < lu } else { false }
                 let reasoning_text = if drop_reasoning { "" } else { m.reasoning.trim() }
-                tok.encode_segment("<think>", true, mut out)
+                Encoding.append("<think>", true, mut out)
                 if !reasoning_text.is_empty() {
-                    encode_seg(tok, cache, reasoning_text, false, mut out)
+                    Encoding.append(reasoning_text, false, mut out)
                 }
-                tok.encode_segment("</think>", true, mut out)
-                encode_assistant_content(tok, cache, m.parts.view_of(), mut out)
+                Encoding.append("</think>", true, mut out)
+                encode_assistant_content(m.parts.view_of(), mut out)
                 for tc in m.tool_calls {
-                    encode_tool_call(tok, cache, tc, mut out)
+                    encode_tool_call(tc, mut out)
                 }
-                tok.encode_segment("<|im_end|>", true, mut out)
-                tok.encode_segment("\n", true, mut out)
+                Encoding.append("<|im_end|>", true, mut out)
+                Encoding.append("\n", true, mut out)
                 push_prefix_hint(mut prefix_hints, out.len())
             }
         }
@@ -401,32 +390,24 @@ priv fn encode_chat_qwen4_impl(
     }
 
     if options.add_generation_prompt {
-        tok.encode_segment("<|im_start|>assistant\n", true, mut out)
-        tok.encode_segment("<think>", true, mut out)
+        Encoding.append("<|im_start|>assistant\n", true, mut out)
+        Encoding.append("<think>", true, mut out)
         if options.effort is .Off {
-            tok.encode_segment("</think>", true, mut out)
+            Encoding.append("</think>", true, mut out)
         }
     }
     trim_terminal_prefix_hints(mut prefix_hints, out.len())
     EncodedChat { token_ids: move out, prefix_hints: move prefix_hints }
 }
 
-priv fn release_opt_cache(move opt: Option<TokenCache>) {
-    if move opt is .Some(c) {
-        c.release()
-    }
-}
-
 /// Encodes a Qwen4 conversation into token IDs and stable prefix boundary offsets.
 pub fn encode_chat_qwen4_with_hints(
     tok: Tokenizer,
-    messages: [Qwen4Message],
+    messages: [PartMessage],
     tools_json: [str],
     options: Qwen4EncodeOptions,
 ) -> EncodedChat fails { core.EngineError } {
-    let none = Option<TokenCache>.None
-    defer release_opt_cache(move none)
-    encode_chat_qwen4_impl(tok, none, messages, tools_json, options)?
+    provide { Encoding.Bpe(tok) } { format_qwen4(messages, tools_json, options)? }
 }
 
 /// Encodes a Qwen4 conversation while reusing cached segment tokenizations from `cache`,
@@ -434,20 +415,18 @@ pub fn encode_chat_qwen4_with_hints(
 pub fn encode_chat_qwen4_cached_with_hints(
     cache: TokenCache,
     tok: Tokenizer,
-    messages: [Qwen4Message],
+    messages: [PartMessage],
     tools_json: [str],
     options: Qwen4EncodeOptions,
 ) -> EncodedChat fails { core.EngineError } {
-    let opt = Option<TokenCache>.Some(cache.share())
-    defer release_opt_cache(move opt)
-    encode_chat_qwen4_impl(tok, opt, messages, tools_json, options)?
+    provide { Encoding.CachedBpe(tok, cache) } { format_qwen4(messages, tools_json, options)? }
 }
 
 /// Encodes a Qwen4 conversation into token IDs using segmented control-token anti-injection
 /// matching `encoding_qwen4.py` and `chat_template.jinja`.
 pub fn encode_chat_qwen4(
     tok: Tokenizer,
-    messages: [Qwen4Message],
+    messages: [PartMessage],
     tools_json: [str],
     options: Qwen4EncodeOptions,
 ) -> Vec<u32> fails { core.EngineError } {
@@ -458,7 +437,7 @@ pub fn encode_chat_qwen4(
 pub fn encode_chat_qwen4_cached(
     cache: TokenCache,
     tok: Tokenizer,
-    messages: [Qwen4Message],
+    messages: [PartMessage],
     tools_json: [str],
     options: Qwen4EncodeOptions,
 ) -> Vec<u32> fails { core.EngineError } {

@@ -12,12 +12,33 @@ pub struct AddedToken {
     pub special: bool
 }
 
-pub struct Tokenizer {
+/// Immutable token pieces shared by streaming decoders and grammar indices.
+pub struct Vocabulary {
     priv id_to_bytes: Vec<Vec<u8>>
     priv is_special: Vec<bool>
+    priv added_tokens: Vec<AddedToken>
+}
+
+/// Each piece is the raw byte sequence for its token ID, including partial UTF-8.
+pub fn Vocabulary.from_pieces(
+    move pieces: Vec<Vec<u8>>,
+    move added: Vec<AddedToken> = [],
+) -> Vocabulary fails { core.EngineError } {
+    let special = Vec.filled(pieces.len(), false)
+    for token in added {
+        let i = token.id.to_u64()
+        if i >= pieces.len() || pieces[i] != std.bytes.of_str(token.content) {
+            fail core.EngineError.InvalidConfig { msg: "added token ${token.id} does not match its vocabulary piece" }
+        }
+        special[i] = token.special
+    }
+    Vocabulary { id_to_bytes: move pieces, is_special: move special, added_tokens: move added }
+}
+
+pub struct Tokenizer {
+    pub vocab: Vocabulary
     priv byte_to_id: Vec<u32>
     priv merges: Map<u64, MergeRule>
-    priv added_tokens: Vec<AddedToken>
     priv vocab_fingerprint: u64
     priv pretokenize_marks: bool = false
 }
@@ -236,15 +257,24 @@ pub fn Tokenizer.from_json_bytes(raw: [u8]) -> Tokenizer fails { core.EngineErro
     }
 
     let vocab_fingerprint = fnv1a_bytes(raw)
-    Tokenizer { id_to_bytes, is_special, byte_to_id, merges, added_tokens, vocab_fingerprint, pretokenize_marks }
+    let vocab = Vocabulary { id_to_bytes, is_special, added_tokens }
+    Tokenizer { vocab, byte_to_id, merges, vocab_fingerprint, pretokenize_marks }
 }
 
 pub fn Tokenizer.vocab_size(t: Tokenizer) -> u64 {
+    t.vocab.vocab_size()
+}
+
+pub fn Vocabulary.vocab_size(t: Vocabulary) -> u64 {
     t.id_to_bytes.len()
 }
 
 /// Returns the raw byte sequence for `id`, or an empty slice if unassigned or out of range.
 pub fn Tokenizer.token_bytes(t: Tokenizer, id: u32) -> [u8] {
+    t.vocab.token_bytes(id)
+}
+
+pub fn Vocabulary.token_bytes(t: Vocabulary, id: u32) -> [u8] {
     let idx = id.to_u64()
     if idx < t.id_to_bytes.len() {
         t.id_to_bytes[idx].view_of()
@@ -255,6 +285,10 @@ pub fn Tokenizer.token_bytes(t: Tokenizer, id: u32) -> [u8] {
 
 /// Returns whether `id` is marked as a special token.
 pub fn Tokenizer.is_special_token(t: Tokenizer, id: u32) -> bool {
+    t.vocab.is_special_token(id)
+}
+
+pub fn Vocabulary.is_special_token(t: Vocabulary, id: u32) -> bool {
     let idx = id.to_u64()
     idx < t.is_special.len() && t.is_special[idx]
 }
@@ -263,7 +297,7 @@ priv fn match_added_at(t: Tokenizer, bytes: [u8], pos: u64) -> Option<(u32, u64)
     requires pos < bytes.len()
 {
     let rest = bytes[pos..bytes.len()]
-    for tok in t.added_tokens {
+    for tok in t.vocab.added_tokens {
         if !tok.content.is_empty() && tok.content.byte(0) == rest[0] && std.bytes.starts_with(rest, tok.content) {
             return .Some((tok.id, tok.content.len()))
         }
@@ -544,6 +578,10 @@ priv fn encode_plain_segment(t: Tokenizer, seg: str, mut out: Vec<u32>) {
 
 /// Looks up an added/special token ID by its exact content string.
 pub fn Tokenizer.added_token_id(t: Tokenizer, content: str) -> Option<u32> {
+    t.vocab.added_token_id(content)
+}
+
+pub fn Vocabulary.added_token_id(t: Vocabulary, content: str) -> Option<u32> {
     for tok in t.added_tokens {
         if tok.content == content {
             return .Some(tok.id)
@@ -617,6 +655,10 @@ pub fn StreamDecoder.new(skip_special: bool) -> StreamDecoder {
 }
 
 pub fn StreamDecoder.push(mut d: StreamDecoder, t: Tokenizer, id: u32) -> str {
+    d.push_piece(t.vocab, id)
+}
+
+pub fn StreamDecoder.push_piece(mut d: StreamDecoder, t: Vocabulary, id: u32) -> str {
     if !d.skip_special || !t.is_special_token(id) {
         d.pending.push_bytes(t.token_bytes(id))
     }
@@ -707,12 +749,27 @@ pub fn format_chat_qwen3(messages: [ChatMessage], options: Qwen3EncodeOptions) -
     b.finish()
 }
 
-priv fn encode_chat_qwen3_impl(
-    tok: Tokenizer,
-    cache: Option<TokenCache>,
+/// Appends token IDs to the caller's buffer. Data segments must not match control tokens.
+pub shareable service Encoding {
+    fn append(text: str, allow_special: bool, mut out: Vec<u32>);
+}
+
+pub layer Encoding.Bpe(tok: Tokenizer): Encoding {
+    fn append(text: str, allow_special: bool, mut out: Vec<u32>) {
+        tok.encode_segment(text, allow_special, mut out)
+    }
+}
+
+pub layer Encoding.CachedBpe(tok: Tokenizer, cache: TokenCache): Encoding {
+    fn append(text: str, allow_special: bool, mut out: Vec<u32>) {
+        cache.encode_segment(tok, text, allow_special, mut out)
+    }
+}
+
+pub fn format_qwen3(
     messages: [ChatMessage],
     options: Qwen3EncodeOptions,
-) -> EncodedChat {
+) -> EncodedChat needs { Encoding } {
     let token_ids: Vec<u32> = []
     let prefix_hints: Vec<u64> = []
     let in_leading_system = true
@@ -729,7 +786,7 @@ priv fn encode_chat_qwen3_impl(
         let turn = std.text.Builder.new()
         append_qwen3_turn(mut turn, msg)
         let turn_str = turn.finish()
-        encode_seg(tok, cache, turn_str, true, mut token_ids)
+        Encoding.append(turn_str, true, mut token_ids)
         if is_system && in_leading_system {
             saw_leading_system = true
         } else if msg.role == "assistant" {
@@ -740,7 +797,7 @@ priv fn encode_chat_qwen3_impl(
         push_prefix_hint(mut prefix_hints, token_ids.len())
     }
 
-    tok.encode_segment(qwen3_generation_prompt(options), true, mut token_ids)
+    Encoding.append(qwen3_generation_prompt(options), true, mut token_ids)
     trim_terminal_prefix_hints(mut prefix_hints, token_ids.len())
     EncodedChat { token_ids, prefix_hints }
 }
@@ -751,9 +808,7 @@ pub fn encode_chat_qwen3_with_hints(
     messages: [ChatMessage],
     options: Qwen3EncodeOptions,
 ) -> EncodedChat {
-    let none = Option<TokenCache>.None
-    defer release_opt_cache(move none)
-    encode_chat_qwen3_impl(tok, none, messages, options)
+    provide { Encoding.Bpe(tok) } { format_qwen3(messages, options) }
 }
 
 /// Encodes a Qwen3 ChatML conversation using `cache` and records stable prefix boundary offsets.
@@ -763,7 +818,5 @@ pub fn encode_chat_qwen3_cached_with_hints(
     messages: [ChatMessage],
     options: Qwen3EncodeOptions,
 ) -> EncodedChat {
-    let opt = Option<TokenCache>.Some(cache.share())
-    defer release_opt_cache(move opt)
-    encode_chat_qwen3_impl(tok, opt, messages, options)
+    provide { Encoding.CachedBpe(tok, cache) } { format_qwen3(messages, options) }
 }

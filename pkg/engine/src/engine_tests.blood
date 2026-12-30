@@ -36,9 +36,9 @@ priv struct MockState {
 }
 
 priv layer MockBatchRunner(st: std.sync.Shared<std.sync.Mutex<MockState>>): core.ModelRunner {
-    fn init_model(_meta: core.ModelMeta) -> u64 fails { core.EngineError } { 1u64 }
-    fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
-    fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
+    fn load_model(move meta: core.ModelMeta, req: core.LoadRequest) -> core.LoadedModel {
+        core.LoadedModel.from_handle(1u64, move meta, req.num_kv_blocks, req.block_size)
+    }
     fn can_encode_image(_h: u64) -> bool fails { core.EngineError } {
         std.sync.Shared.with_mutex(st, { s => !s.media_full && (!s.single_encoder || s.active_images == 0u32 || s.media_ready) })
     }
@@ -116,6 +116,11 @@ priv fn test_vision(with_vision: bool) -> Option<core.VisionConfig> {
 }
 
 priv fn test_model(num_blocks: u32, block_size: u32, max_seq_len: u32, with_vision: bool = false) -> core.LoadedModel needs { core.ModelRunner } fails { core.EngineError } {
+    let meta = dense_meta(max_seq_len, with_vision)
+    core.ModelRunner.load_model(move meta, core.LoadRequest { num_kv_blocks: num_blocks, block_size })?
+}
+
+priv fn dense_meta(max_seq_len: u32, with_vision: bool) -> core.ModelMeta {
     let cfg = core.ModelConfig {
         vocab_size: 1000u32,
         hidden_size: 64u32,
@@ -131,9 +136,7 @@ priv fn test_model(num_blocks: u32, block_size: u32, max_seq_len: u32, with_visi
         use_fp8: 0u8,
         _pad: 0u8,
     }
-    let meta = core.ModelMeta { config: cfg, vision: test_vision(with_vision), eos_token_ids: [999u32], bos_token_id: 1u32 }
-    let handle = core.ModelRunner.init_model(meta)?
-    core.LoadedModel.from_handle(handle, meta, num_blocks, block_size)
+    core.ModelMeta { config: cfg, vision: test_vision(with_vision), eos_token_ids: [999u32], bos_token_id: 1u32 }
 }
 
 priv fn test_qwen4_model(
@@ -188,11 +191,9 @@ priv fn test_qwen4_model(
     }
     let vision = test_vision(with_vision)
     let meta = core.ModelMeta { config: cfg, vision, qwen4: .Some(q4), eos_token_ids: [999u32], bos_token_id: 1u32 }
-    let handle = core.ModelRunner.init_model(meta)?
-    if mtp_rounds && dflash2_block_drafts == 0u32 {
-        core.ModelRunner.configure_qwen4_mtp_rounds(handle, core.MtpConfig {})?
-    }
-    core.LoadedModel.from_handle(handle, meta, num_blocks, block_size, mtp_rounds, dflash2_block_drafts)
+    let model = core.ModelRunner.load_model(move meta, core.LoadRequest { num_kv_blocks: num_blocks, block_size })?
+    model.speculation = core.qwen_speculation(mtp_rounds, dflash2_block_drafts, .{ wide_suffix: true })
+    move model
 }
 
 priv fn make_prompt(base: u32, len: u32) -> Vec<u32> {
@@ -933,9 +934,9 @@ priv fn first_allowed_in_mask(mask: [u32], off: i32, words: u32, prefer: u32) ->
 }
 
 priv layer MaskedMockRunner(st: std.sync.Shared<std.sync.Mutex<MaskedMockState>>): core.ModelRunner {
-    fn init_model(_meta: core.ModelMeta) -> u64 fails { core.EngineError } { 1u64 }
-    fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
-    fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
+    fn load_model(move meta: core.ModelMeta, req: core.LoadRequest) -> core.LoadedModel {
+        core.LoadedModel.from_handle(1u64, move meta, req.num_kv_blocks, req.block_size)
+    }
     fn submit_step(_h: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
         std.sync.Shared.with_mutex(st, { mut s =>
             let slot = s.next
@@ -996,8 +997,7 @@ test "scheduler runs mixed constrained and unconstrained sequences with zero KV 
             rope_theta: 1000000.0f32, tie_word_embeddings: 1u8, use_fp8: 0u8, _pad: 0u8,
         }
         let meta = core.ModelMeta { config: cfg_m, eos_token_ids: [256u32], bos_token_id: 1u32 }
-        let handle = core.ModelRunner.init_model(meta)?
-        let model = core.LoadedModel.from_handle(handle, meta, 16u32, 4u32)
+        let model = core.ModelRunner.load_model(move meta, core.LoadRequest { num_kv_blocks: 16u32, block_size: 4u32 })?
         defer core.LoadedModel.close(move model)
 
         let cfg = Config { prefix_caching: false, max_concurrent: 4u32, max_num_batched_tokens: 16u32 }
@@ -1037,9 +1037,9 @@ priv struct RogueRunnerState {
 }
 
 priv layer RogueMockRunner(st: std.sync.Shared<std.sync.Mutex<RogueRunnerState>>): core.ModelRunner {
-    fn init_model(_meta: core.ModelMeta) -> u64 fails { core.EngineError } { 1u64 }
-    fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
-    fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
+    fn load_model(move meta: core.ModelMeta, req: core.LoadRequest) -> core.LoadedModel {
+        core.LoadedModel.from_handle(1u64, move meta, req.num_kv_blocks, req.block_size)
+    }
     fn submit_step(_h: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
         std.sync.Shared.with_mutex(st, { mut s =>
             let slot = s.next
@@ -1076,8 +1076,7 @@ test "scheduler validates sampled token against grammar before emitting and fail
             rope_theta: 1000000.0f32, tie_word_embeddings: 1u8, use_fp8: 0u8, _pad: 0u8,
         }
         let meta = core.ModelMeta { config: cfg_m, eos_token_ids: [256u32], bos_token_id: 1u32 }
-        let handle = core.ModelRunner.init_model(meta)?
-        let model = core.LoadedModel.from_handle(handle, meta, 8u32, 4u32)
+        let model = core.ModelRunner.load_model(move meta, core.LoadRequest { num_kv_blocks: 8u32, block_size: 4u32 })?
         defer core.LoadedModel.close(move model)
 
         let cfg = Config { prefix_caching: false, max_concurrent: 4u32, max_num_batched_tokens: 16u32 }
@@ -1152,10 +1151,22 @@ priv fn spec_next_tok(pos: u32, tok: u32, eos_pos: u32) -> u32 {
 }
 
 priv layer SpecMockRunner(st: std.sync.Shared<std.sync.Mutex<SpecMockState>>): core.ModelRunner {
-    fn init_model(_meta: core.ModelMeta) -> u64 fails { core.EngineError } { 1u64 }
-    fn configure_qwen4_mtp_rounds(_h: u64, _config: core.MtpConfig) fails { core.EngineError } {}
-    fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
-    fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
+    fn inspect_model(dir: str, _options: core.ModelOptions) -> core.ModelMeta {
+        assert dir == "memory://counter"
+        let meta = dense_meta(1u32, false)
+        meta.architecture = .Some(core.ArchSpec {
+            default_model_id: "counter", supports_int4_kv: true,
+        })
+        meta
+    }
+    fn load_model(move meta: core.ModelMeta, req: core.LoadRequest) -> core.LoadedModel {
+        let spec = core.Speculation {}
+        if req.draft_model == "lookahead" {
+            assert meta.model_dir == "memory://counter" && meta.kv_cache_dtype == .Int4
+            spec = core.Speculation { max_drafts: 9u32, suffix_drafts: 13u32, full_width_single: true }
+        }
+        core.LoadedModel.from_handle(1u64, move meta, req.num_kv_blocks, req.block_size, spec)
+    }
     fn supports_images(_h: u64) -> bool { true }
     fn can_encode_image(_h: u64) -> bool fails { core.EngineError } { true }
     fn encode_image(_h: u64, _image: core.Image) -> u64 fails { core.EngineError } {
@@ -1331,6 +1342,39 @@ priv layer SpecMockRunner(st: std.sync.Shared<std.sync.Mutex<SpecMockState>>): c
     fn destroy_model(_h: u64) {}
 }
 
+test "in-memory counter backend loads without files and drives custom speculative widths" {
+    let st = std.sync.Shared.new_mutex(SpecMockState { suffix_ready: true, accept_pattern: [10u32, 14u32] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { SpecMockRunner(st), NoopNotifier } {
+        let model = core.LoadedModel.from_dir("memory://counter", 128u32, 32u32, 4u32, .{}, "lookahead", .Int4)?
+        defer core.LoadedModel.close(move model)
+        assert model.meta.capabilities().default_model_id == "counter" && model.meta.arch_spec().kv_codec == .Int4
+        let cfg = Config { prefix_caching: false, max_num_batched_tokens: 32u32 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let ch = std.sync.Channel.new<TokenEvent>(32u64)
+        enqueue(Request.new([10u32], 25u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), ch.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (tokens, finish) = collect_events(move ch)
+        assert finish == .Some(core.FinishReason.Length) && tokens == make_prompt(11u32, 25u32)
+        assert std.sync.Shared.with_mutex(st, { s => s.drafts_seen == [9u32, 13u32] && !s.spec_pending })
+
+        // This backend allows independent widths even for a two-sequence batch.
+        let x = std.sync.Channel.new<TokenEvent>(8u64)
+        let y = std.sync.Channel.new<TokenEvent>(8u64)
+        enqueue(Request.new([20u32], 5u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), x.sink()), mut d.waiting, mut d.next_id)
+        enqueue(Request.new([30u32], 3u32, core.SamplingParams.greedy(),
+            std.sync.Shared.new_atomic<bool>(false), y.sink()), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg) }
+        let (a, fa) = collect_events(move x)
+        let (b, fb) = collect_events(move y)
+        assert fa == .Some(.Length) && fb == fa && a.len() == 5u64 && b.len() == 3u64
+        assert std.sync.Shared.with_mutex(st, { s => s.max_batch_seen == 2u64 && s.drafts_seen == [9u32, 13u32, 3u32, 1u32] })
+    }
+}
+
 test "mixed speculative verification advances grammar through accepted drafts and bonus" {
     let st = std.sync.Shared.new_mutex(SpecMockState {})
     defer std.sync.Shared.release_mutex(move st)
@@ -1477,7 +1521,7 @@ test "general speculation: B > 1 batch verify, T > 0 stochastic, post-vision MRo
             s.saw_vision_mrope_spec && s.last_kv_pos - s.last_rope_pos == 3u32 && s.active_images == 0u32
         })
 
-        // 3. Long chunked prefill keeps 1-step CPU/GPU overlap even when model.mtp_rounds is enabled!
+        // 3. Long chunked prefill keeps 1-step CPU/GPU overlap even when speculation is enabled.
         std.sync.Shared.with_mutex(st, { mut s => s.overlapped_steps = false })
         let ch_p = std.sync.Channel.new<TokenEvent>(32u64)
         enqueue(Request.new(make_prompt(10u32, 40u32), 2u32, core.SamplingParams.greedy(),
@@ -1544,10 +1588,9 @@ priv layer CancelSpecMockRunner(
     st: std.sync.Shared<std.sync.Mutex<SpecMockState>>,
     cancel_flag: std.sync.Shared<std.sync.Atomic<bool>>,
 ): core.ModelRunner {
-    fn init_model(_meta: core.ModelMeta) -> u64 fails { core.EngineError } { 1u64 }
-    fn configure_qwen4_mtp_rounds(_h: u64, _config: core.MtpConfig) fails { core.EngineError } {}
-    fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
-    fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
+    fn load_model(move meta: core.ModelMeta, req: core.LoadRequest) -> core.LoadedModel {
+        core.LoadedModel.from_handle(1u64, move meta, req.num_kv_blocks, req.block_size)
+    }
     fn supports_images(_h: u64) -> bool { true }
     fn can_encode_image(_h: u64) -> bool fails { core.EngineError } { true }
     fn encode_image(_h: u64, _image: core.Image) -> u64 fails { core.EngineError } {
@@ -1756,12 +1799,10 @@ priv layer ObserveTrim(events: std.sync.Channel<u64>): TrimEvents {
 }
 
 priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>>): core.ModelRunner needs { TrimEvents } {
-    fn init_model(meta: core.ModelMeta) -> u64 fails { core.EngineError } {
-        std.sync.Shared.with_mutex(st, { mut s => s.is_hybrid = meta.qwen4.is_some() })
-        1u64
+    fn load_model(move meta: core.ModelMeta, req: core.LoadRequest) -> core.LoadedModel {
+        std.sync.Shared.with_mutex(st, { mut s => s.is_hybrid = meta.capabilities().requires_recurrent_state })
+        core.LoadedModel.from_handle(1u64, move meta, req.num_kv_blocks, req.block_size)
     }
-    fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
-    fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
     fn supports_state_pool(_h: u64) -> bool { true }
     fn supports_images(_h: u64) -> bool { true }
     fn can_encode_image(_h: u64) -> bool fails { core.EngineError } { true }
@@ -1780,7 +1821,6 @@ priv layer StatePoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StatePoolMock>
             id
         })
     }
-    fn configure_qwen4_mtp_rounds(_h: u64, _config: core.MtpConfig) fails { core.EngineError } {}
     fn image_ready(_h: u64, _id: u64) -> bool fails { core.EngineError } {
         std.sync.Shared.with_mutex(st, { s => s.media_ready })
     }
@@ -3226,8 +3266,7 @@ test "admit_waiting seeds penalty state on dense prefix hit with media filter, h
             image_token_id: 900u32, deepstack0: 0u32, deepstack1: 0u32, deepstack2: 0u32, deepstack_count: 0u32,
         }
         let meta = core.ModelMeta { vision: .Some(vis), config: cfg_m, eos_token_ids: [999u32], bos_token_id: 1u32 }
-        let handle = core.ModelRunner.init_model(meta)?
-        let model = core.LoadedModel.from_handle(handle, meta, 16u32, 4u32)
+        let model = core.ModelRunner.load_model(move meta, core.LoadRequest { num_kv_blocks: 16u32, block_size: 4u32 })?
         defer core.LoadedModel.close(move model)
 
         let cfg = Config {
@@ -3362,7 +3401,7 @@ test "batch speculative dynamic_draft aligns B in [2, 8] to uniform min safe wid
             prefix_caching: false,
             max_concurrent: 2u32,
             max_num_batched_tokens: 64u32,
-            mtp_draft_steps: 7u32,
+            draft_steps: 7u32,
             dynamic_draft: true,
         }
         let d = TestDriver.new(model, cfg)?
@@ -4300,7 +4339,7 @@ test "Important #6 regression: fixed-width speculative decode caps drafts near p
             max_concurrent: 1u32,
             host_cache_tokens: 4096u64,
             max_num_batched_tokens: 256u32,
-            mtp_draft_steps: 3u32,
+            draft_steps: 3u32,
             dynamic_draft: false, // Fixed 3 drafts (+4 tokens/round): starting at 65 stays 1 mod 4 forever without capping!
         }
         let d = TestDriver.new(model, cfg)?
@@ -4476,7 +4515,7 @@ test "C2 regression: dynamic MTP with suffix_ready near periodic anchor falls ba
         let model = test_qwen4_model(64u32, 16u32, 4096u32, true)?
         defer core.LoadedModel.close(move model)
         let cfg = Config {
-            mtp_draft_steps: MAX_MTP_DRAFTS,
+            draft_steps: core.MAX_MTP_DRAFTS,
             dynamic_draft: true,
         }
         let d = TestDriver.new(model, cfg)?
@@ -4497,21 +4536,21 @@ test "C2 regression: dynamic MTP with suffix_ready near periodic anchor falls ba
             tx: ch.sink(),
         }
         // At pos=2032 with anchor target=2048 (16 tokens left): MUST NOT clamp 31 to 15! Must fall back to valid 1..7!
-        let w_near = seq_spec_draft_width(seq, 256u64, 4096u64, 4096u64, cfg, true, .Some(2048u64))
-        assert w_near >= 1u32 && w_near <= MAX_MTP_DRAFTS
+        let w_near = seq_spec_draft_width(seq, 256u64, 4096u64, 4096u64, cfg, true, .Some(2048u64), model.speculation)
+        assert w_near >= 1u32 && w_near <= core.MAX_MTP_DRAFTS
 
         // At pos=2040 with anchor target=2048 (8 tokens left): valid width <= 7 (never > 7).
         seq.num_computed = 2040u32
-        let w_8 = seq_spec_draft_width(seq, 256u64, 4096u64, 4096u64, cfg, true, .Some(2048u64))
+        let w_8 = seq_spec_draft_width(seq, 256u64, 4096u64, 4096u64, cfg, true, .Some(2048u64), model.speculation)
         assert w_8 >= 1u32 && w_8 <= 7u32 && 2040u64 + 1u64 + w_8.to_u64() <= 2048u64
 
         // At pos=2047 with anchor target=2048 (1 token left): 0 drafts so ordinary decode hits 2048 exactly.
         seq.num_computed = 2047u32
-        assert seq_spec_draft_width(seq, 256u64, 4096u64, 4096u64, cfg, true, .Some(2048u64)) == 0u32
+        assert seq_spec_draft_width(seq, 256u64, 4096u64, 4096u64, cfg, true, .Some(2048u64), model.speculation) == 0u32
 
         // At pos=2000 with anchor target=2048 (48 tokens left > 31): full SUFFIX_DRAFTS (31) is allowed!
         seq.num_computed = 2000u32
-        assert seq_spec_draft_width(seq, 256u64, 4096u64, 4096u64, cfg, true, .Some(2048u64)) == core.SUFFIX_DRAFTS
+        assert seq_spec_draft_width(seq, 256u64, 4096u64, 4096u64, cfg, true, .Some(2048u64), model.speculation) == core.SUFFIX_DRAFTS
 
         seq_drop(move seq, mut d.cache, model, false)
         std.sync.Channel.release(move ch)
@@ -4570,9 +4609,9 @@ priv layer CancelOnFailSubmitRunner(
     st: std.sync.Shared<std.sync.Mutex<StatePoolMock>>,
     cancel_flag: std.sync.Shared<std.sync.Atomic<bool>>,
 ): core.ModelRunner {
-    fn init_model(_meta: core.ModelMeta) -> u64 fails { core.EngineError } { 1u64 }
-    fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
-    fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
+    fn load_model(move meta: core.ModelMeta, req: core.LoadRequest) -> core.LoadedModel {
+        core.LoadedModel.from_handle(1u64, move meta, req.num_kv_blocks, req.block_size)
+    }
     fn supports_state_pool(_h: u64) -> bool { true }
     fn configure_state_pool(_h: u64, cfg: core.StatePoolConfig) fails { core.EngineError } {
         std.sync.Shared.with_mutex(st, { mut s =>
@@ -4904,7 +4943,7 @@ test "VRAM concurrency cap queues extra waiters while keeping MTP speculation ac
             prefix_caching: false,
             max_concurrent: 16u32,
             max_num_batched_tokens: 256u32,
-            mtp_draft_steps: 3u32,
+            draft_steps: 3u32,
         }
         let d = TestDriver.new(model, cfg)?
         defer TestDriver.close(move d, model)
@@ -5308,13 +5347,13 @@ test "DFlash2 scheduler proposes full block width from round 1, switches to 31-t
     provide { SpecMockRunner(st), CountingNotifier(wc) } {
         let model = test_qwen4_model(64u32, 4u32, 256u32, false, false, 7u32)?
         defer core.LoadedModel.close(move model)
-        assert !model.mtp_rounds && model.is_dflash2() && model.speculative_rounds() && model.dflash2_block_drafts == 7u32
+        assert model.speculation.full_width_single && model.speculative_rounds() && model.speculation.max_drafts == 7u32
 
         let cfg = Config {
             prefix_caching: false,
             max_concurrent: 2u32,
             max_num_batched_tokens: 64u32,
-            mtp_draft_steps: 7u32,
+            draft_steps: 7u32,
             dynamic_draft: true,
             record_draft_stats: true,
         }
@@ -5322,7 +5361,7 @@ test "DFlash2 scheduler proposes full block width from round 1, switches to 31-t
         defer TestDriver.close(move d, model)
 
         // 1. Direct boundary checks on seq_spec_draft_width for DFlash2 (dflash2_block_drafts = 7):
-        //    - Full width 7 from round 1 (low mtp_recent, 0 full rounds)
+        //    - Full width 7 from round 1 (low recent_drafts, 0 full rounds)
         //    - Wide suffix 31 on B==1 when suffix_ready && available > 31
         //    - Clamps at max_new_tokens, capacity, per_seq_budget - 1, and periodic decode anchor
         let ch_u = std.sync.Channel.new<TokenEvent>(8u64)
@@ -5333,45 +5372,45 @@ test "DFlash2 scheduler proposes full block width from round 1, switches to 31-t
             num_computed: 2000u32,
             step_tokens: 0u32,
             generated_count: 1900u32,
-            mtp_recent: 2u32,
-            mtp_full_rounds: 0u32,
+            recent_drafts: 2u32,
+            full_rounds: 0u32,
             suffix_ready: false,
             max_new_tokens: 4096u32,
             sampling: core.SamplingParams.greedy(),
             cancel: std.sync.Shared.new_atomic<bool>(false),
             tx: ch_u.sink(),
         }
-        // Full width 7 despite low mtp_recent (no serial 2->3->4 ramp).
-        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .None, 7u32) == 7u32
+        // Full width 7 despite low recent_drafts (no serial 2->3->4 ramp).
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .None, model.speculation) == 7u32
         // Wide suffix 31 at B==1 when suffix_ready; at B>=2 (allow_wide_suffix == false),
-        // reuses dynamic_draft adaptation (mtp_recent=2 -> 2, mtp_recent=20 -> 7; never 31).
+        // reuses dynamic_draft adaptation (recent_drafts=2 -> 2, recent_drafts=20 -> 7; never 31).
         seq.suffix_ready = true
-        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .None, 7u32) == core.SUFFIX_DRAFTS
-        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, false, .None, 7u32) == 2u32
-        seq.mtp_recent = 20u32
-        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, false, .None, 7u32) == 7u32
-        seq.mtp_recent = 2u32
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .None, model.speculation) == core.SUFFIX_DRAFTS
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, false, .None, model.speculation) == 2u32
+        seq.recent_drafts = 20u32
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, false, .None, model.speculation) == 7u32
+        seq.recent_drafts = 2u32
         // Clamps at per_seq_budget - 1.
         seq.suffix_ready = false
-        assert seq_spec_draft_width(seq, 4u64, 4096u64, 4096u64, cfg, true, .None, 7u32) == 3u32
-        assert seq_spec_draft_width(seq, 1u64, 4096u64, 4096u64, cfg, true, .None, 7u32) == 0u32
+        assert seq_spec_draft_width(seq, 4u64, 4096u64, 4096u64, cfg, true, .None, model.speculation) == 3u32
+        assert seq_spec_draft_width(seq, 1u64, 4096u64, 4096u64, cfg, true, .None, model.speculation) == 0u32
         // Clamps at capacity.
-        assert seq_spec_draft_width(seq, 64u64, 4096u64, 2006u64, cfg, true, .None, 7u32) == 5u32
-        assert seq_spec_draft_width(seq, 64u64, 4096u64, 2001u64, cfg, true, .None, 7u32) == 0u32
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 2006u64, cfg, true, .None, model.speculation) == 5u32
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 2001u64, cfg, true, .None, model.speculation) == 0u32
         // Clamps at max_new_tokens.
         seq.max_new_tokens = 1905u32
-        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .None, 7u32) == 4u32
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .None, model.speculation) == 4u32
         seq.max_new_tokens = 1901u32
-        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .None, 7u32) == 0u32
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .None, model.speculation) == 0u32
         // Clamps at periodic decode anchor without ever emitting widths 8..30.
         seq.max_new_tokens = 4096u32
         seq.suffix_ready = true
         seq.num_computed = 2032u32
-        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .Some(2048u64), 7u32) == 7u32
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .Some(2048u64), model.speculation) == 7u32
         seq.num_computed = 2044u32
-        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .Some(2048u64), 7u32) == 3u32
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .Some(2048u64), model.speculation) == 3u32
         seq.num_computed = 2047u32
-        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .Some(2048u64), 7u32) == 0u32
+        assert seq_spec_draft_width(seq, 64u64, 4096u64, 4096u64, cfg, true, .Some(2048u64), model.speculation) == 0u32
         seq_drop(move seq, mut d.cache, model, false)
         std.sync.Channel.release(move ch_u)
 
@@ -5432,7 +5471,7 @@ test "DFlash2 scheduler proposes full block width from round 1, switches to 31-t
                     let w0 = s.drafts_seen[prev]
                     let w1 = s.drafts_seen[prev + 1u64]
                     assert w0 == w1 && w0 <= 7u32
-                    if checked_b2_rounds == 0u64 && w0 == DEFAULT_MTP_DRAFTS { saw_first_b2_dyn = true }
+                    if checked_b2_rounds == 0u64 && w0 == DEFAULT_DRAFTS { saw_first_b2_dyn = true }
                 })
                 checked_b2_rounds += 1u64
             }
@@ -5455,12 +5494,12 @@ test "DFlash2 scheduler aligns B >= 9 concurrent batch to uniform minimum safe w
     provide { SpecMockRunner(st), NoopNotifier } {
         let model = test_qwen4_model(128u32, 4u32, 256u32, false, false, 7u32)?
         defer core.LoadedModel.close(move model)
-        assert !model.mtp_rounds && model.is_dflash2() && model.speculative_rounds()
+        assert model.speculation.full_width_single && model.speculative_rounds()
         let cfg = Config {
             prefix_caching: false,
             max_concurrent: 9u32,
             max_num_batched_tokens: 128u32,
-            mtp_draft_steps: 7u32,
+            draft_steps: 7u32,
             dynamic_draft: true,
         }
         let d = TestDriver.new(model, cfg)?
@@ -6095,7 +6134,7 @@ test "N3 regression: waiting queue flushes backpressure without sampling past fu
             prefix_caching: false,
             max_concurrent: 2u32,
             max_num_batched_tokens: 32u32,
-            mtp_draft_steps: 3u32,
+            draft_steps: 3u32,
             dynamic_draft: false,
         }
         let d = TestDriver.new(model, cfg)?
@@ -6145,7 +6184,7 @@ test "N3 regression: waiting queue flushes backpressure without sampling past fu
             max_concurrent: 2u32,
             host_cache_tokens: 0u64,
             max_num_batched_tokens: 64u32,
-            mtp_draft_steps: 0u32,
+            draft_steps: 0u32,
         }
         let d = TestDriver.new(model, cfg)?
         defer TestDriver.close(move d, model)
@@ -6287,7 +6326,7 @@ test "H11 regression: batch speculative width planning is order-independent unde
                 prefix_caching: false,
                 max_concurrent: 2u32,
                 max_num_batched_tokens: 32u32,
-                mtp_draft_steps: 7u32,
+                draft_steps: 7u32,
                 dynamic_draft: false,
             }
             let d = TestDriver.new(model, cfg)?
@@ -6327,9 +6366,10 @@ test "H11 regression: batch speculative width planning is order-independent unde
             prefix_caching: false,
             max_concurrent: 2u32,
             max_num_batched_tokens: 64u32,
-            mtp_draft_steps: 7u32,
+            draft_steps: 7u32,
             dynamic_draft: true,
         }
+        let parallel = core.qwen_speculation(false, 7u32, .{ wide_suffix: true })
         let d_tight = TestDriver.new(model_tight, cfg_tight)?
         defer TestDriver.close(move d_tight, model_tight)
 
@@ -6347,19 +6387,19 @@ test "H11 regression: batch speculative width planning is order-independent unde
                     prefix_caching: false,
                     max_concurrent: 2u32,
                     max_num_batched_tokens: 32u32,
-                    mtp_draft_steps: fixed_w,
+                    draft_steps: fixed_w,
                     dynamic_draft: false,
                 }
                 let want = std.num.min(fixed_w, 2u32)
-                assert plan_speculative_widths(running, pair_m.view_of(), d_tight.cache, 48u64, c_fix, 0u32) == [want, want]
+                assert plan_speculative_widths(running, pair_m.view_of(), d_tight.cache, 48u64, c_fix, model_tight.speculation) == [want, want]
             }
             running[1].max_new_tokens = 3u32
-            assert plan_speculative_widths(running, pair_m.view_of(), d_tight.cache, 48u64, cfg_tight, 7u32) == [1u32, 1u32]
+            assert plan_speculative_widths(running, pair_m.view_of(), d_tight.cache, 48u64, cfg_tight, parallel) == [1u32, 1u32]
             running[1].max_new_tokens = 2u32
-            assert plan_speculative_widths(running, pair_m.view_of(), d_tight.cache, 48u64, cfg_tight, 7u32).is_empty()
+            assert plan_speculative_widths(running, pair_m.view_of(), d_tight.cache, 48u64, cfg_tight, parallel).is_empty()
             let sub = select_speculative_members(running, d_tight.cache, 48u64, cfg_tight)
             assert sub == [0u64]
-            assert !plan_speculative_widths(running, sub.view_of(), d_tight.cache, 48u64, cfg_tight, 7u32).is_empty()
+            assert !plan_speculative_widths(running, sub.view_of(), d_tight.cache, 48u64, cfg_tight, parallel).is_empty()
             std.Vec.drain_with(move running, { move s => seq_drop(move s, mut d_tight.cache, model_tight, false) })
         }
 
@@ -6369,10 +6409,10 @@ test "H11 regression: batch speculative width planning is order-independent unde
         let solo = Vec.new_linear<SeqState>()
         let solo_m: Vec<u64> = [0u64]
         solo.push_linear(make_spec_decoding_seq(10u64, 13u32, 64u32, true, mut d_tight.cache, model_tight, ch_s.sink()))
-        assert plan_speculative_widths(solo, solo_m.view_of(), d_tight.cache, 64u64, cfg_tight, 7u32) == [core.SUFFIX_DRAFTS]
+        assert plan_speculative_widths(solo, solo_m.view_of(), d_tight.cache, 64u64, cfg_tight, parallel) == [core.SUFFIX_DRAFTS]
         let fx_pin = kv.EvictedResources {}
         let .Some(pin_blk) = d_tight.cache.radix.alloc_gpu_blocks(1u64, mut fx_pin) else { assert false; return }
-        assert plan_speculative_widths(solo, solo_m.view_of(), d_tight.cache, 64u64, cfg_tight, 7u32) == [7u32]
+        assert plan_speculative_widths(solo, solo_m.view_of(), d_tight.cache, 64u64, cfg_tight, parallel) == [7u32]
         d_tight.cache.radix.return_free_gpu_block(pin_blk[0])
         std.Vec.drain_with(move solo, { move s => seq_drop(move s, mut d_tight.cache, model_tight, false) })
         assert cache_num_free(d_tight.cache) == 3u64
@@ -6384,7 +6424,7 @@ test "H11 regression: batch speculative width planning is order-independent unde
             prefix_caching: false,
             max_concurrent: 9u32,
             max_num_batched_tokens: 144u32,
-            mtp_draft_steps: 7u32,
+            draft_steps: 7u32,
             dynamic_draft: false,
         }
         let d_b9 = TestDriver.new(model_b9, cfg_b9)?
@@ -6399,7 +6439,7 @@ test "H11 regression: batch speculative width planning is order-independent unde
             b9_chs.push_linear(move ch)
             b9_m.push(i.to_u64())
         }
-        assert plan_speculative_widths(b9_run, b9_m.view_of(), d_b9.cache, 48u64, cfg_b9, 0u32) == [2u32, 2u32, 2u32, 2u32, 2u32, 2u32, 2u32, 2u32, 7u32]
+        assert plan_speculative_widths(b9_run, b9_m.view_of(), d_b9.cache, 48u64, cfg_b9, model_b9.speculation) == [2u32, 2u32, 2u32, 2u32, 2u32, 2u32, 2u32, 2u32, 7u32]
         std.Vec.drain_with(move b9_run, { move s => seq_drop(move s, mut d_b9.cache, model_b9, false) })
         std.Vec.drain_with(move b9_chs, { move ch => std.sync.Channel.release(move ch) })
         assert cache_num_free(d_b9.cache) == 10u64
@@ -6415,7 +6455,7 @@ test "H11 regression: batch speculative width planning is order-independent unde
             prefix_caching: true,
             max_concurrent: 2u32,
             max_num_batched_tokens: 64u32,
-            mtp_draft_steps: 7u32,
+            draft_steps: 7u32,
             dynamic_draft: true,
         }
         let d = TestDriver.new(model, cfg)?
@@ -6429,24 +6469,24 @@ test "H11 regression: batch speculative width planning is order-independent unde
         let pair_m: Vec<u64> = [0u64, 1u64]
         running.push_linear(make_spec_decoding_seq(40u64, 12u32, 32u32, true, mut d.cache, model, ch1.sink()))
         running.push_linear(make_spec_decoding_seq(41u64, 13u32, 32u32, true, mut d.cache, model, ch2.sink()))
-        assert plan_speculative_widths(running, pair_m.view_of(), d.cache, 128u64, cfg, 7u32) == [2u32, 2u32]
+        assert plan_speculative_widths(running, pair_m.view_of(), d.cache, 128u64, cfg, model.speculation) == [2u32, 2u32]
         running[1].all_tokens.push(888u32)
         running[1].all_tokens.push(889u32)
         running[1].num_computed = 15u32
-        assert plan_speculative_widths(running, pair_m.view_of(), d.cache, 128u64, cfg, 7u32).is_empty()
+        assert plan_speculative_widths(running, pair_m.view_of(), d.cache, 128u64, cfg, model.speculation).is_empty()
         let sub_anchor = select_speculative_members(running, d.cache, 128u64, cfg)
         assert sub_anchor == [0u64]
-        assert plan_speculative_widths(running, sub_anchor.view_of(), d.cache, 128u64, cfg, 7u32) == [3u32]
+        assert plan_speculative_widths(running, sub_anchor.view_of(), d.cache, 128u64, cfg, model.speculation) == [3u32]
         d.cache.prefix_enabled = false
         for fixed_w in 1u32..8u32 {
             let c_fix = Config {
                 prefix_caching: false,
                 max_concurrent: 2u32,
                 max_num_batched_tokens: 64u32,
-                mtp_draft_steps: fixed_w,
+                draft_steps: fixed_w,
                 dynamic_draft: false,
             }
-            assert plan_speculative_widths(running, pair_m.view_of(), d.cache, 128u64, c_fix, 0u32) == [fixed_w, fixed_w]
+            assert plan_speculative_widths(running, pair_m.view_of(), d.cache, 128u64, c_fix, core.qwen_speculation(true, 0u32, .{ wide_suffix: true })) == [fixed_w, fixed_w]
         }
         std.Vec.drain_with(move running, { move s => seq_drop(move s, mut d.cache, model, false) })
         assert cache_num_free(d.cache) == 8u64
@@ -6569,7 +6609,7 @@ test "M1: disabled prefix caching skips image hashing while preserving MRoPE pos
             prefix_caching: false,
             max_concurrent: 2u32,
             max_num_batched_tokens: 32u32,
-            mtp_draft_steps: 0u32,
+            draft_steps: 0u32,
         }
         let d = TestDriver.new(model, cfg)?
         defer TestDriver.close(move d, model)
@@ -6623,7 +6663,7 @@ test "M2: vision features release after last image ticket collects while preserv
             prefix_caching: false,
             max_concurrent: 2u32,
             max_num_batched_tokens: 6u32,
-            mtp_draft_steps: 0u32,
+            draft_steps: 0u32,
         }
         let d = TestDriver.new(model, cfg)?
         defer TestDriver.close(move d, model)
@@ -6684,7 +6724,7 @@ test "M2: vision features release after last image ticket collects while preserv
             max_concurrent: 2u32,
             host_cache_tokens: 0u64,
             max_num_batched_tokens: 32u32,
-            mtp_draft_steps: 0u32,
+            draft_steps: 0u32,
         }
         let d = TestDriver.new(model, cfg)?
         defer TestDriver.close(move d, model)
@@ -6847,7 +6887,7 @@ test "maybe_expand_grouped_prefill expands solo offloaded pure-text prefill and 
         let base_model = test_qwen4_model(2048u32, 16u32, 32768u32, false)?
         let meta = base_model.meta.clone()
         core.LoadedModel.close(move base_model)
-        let model = core.LoadedModel.from_handle(1u64, move meta, 2048u32, 16u32, false, 0u32, .Grouped)
+        let model = core.LoadedModel.from_handle(1u64, move meta, 2048u32, 16u32, core.Speculation {}, .Grouped)
         defer core.LoadedModel.close(move model)
 
         let cfg = Config {
@@ -8321,7 +8361,7 @@ test "sub-batch speculation isolates synchronous anchor publish to committed mem
             prefix_caching: true,
             max_concurrent: 2u32,
             max_num_batched_tokens: 64u32,
-            mtp_draft_steps: 3u32,
+            draft_steps: 3u32,
             dynamic_draft: false,
         }
         let d = TestDriver.new(model, cfg)?
@@ -8359,7 +8399,7 @@ test "sub-batch speculation isolates synchronous anchor publish to committed mem
 
         let members = select_speculative_members(d.running, d.cache, 256u64, cfg)
         assert members == [0u64]
-        let widths = plan_speculative_widths(d.running, members.view_of(), d.cache, 256u64, cfg, 0u32)
+        let widths = plan_speculative_widths(d.running, members.view_of(), d.cache, 256u64, cfg, model.speculation)
         assert widths == [2u32]
         let ran = run_speculative_round(
             model, mut d.cache, mut d.running, members.view_of(), mut d.spec_batch,
@@ -8533,7 +8573,7 @@ test "sub-batch speculation: tight KV zero-extra fallback and continuous short g
             prefix_caching: false,
             max_concurrent: 3u32,
             max_num_batched_tokens: 64u32,
-            mtp_draft_steps: 7u32,
+            draft_steps: 7u32,
             dynamic_draft: false,
         }
         let d = TestDriver.new(model, cfg)?
@@ -8558,7 +8598,7 @@ test "sub-batch speculation: tight KV zero-extra fallback and continuous short g
             assert cache_num_free(d.cache) == 1u64
             let members = select_speculative_members(running, d.cache, 64u64, cfg)
             assert members == [want_idx]
-            let widths = plan_speculative_widths(running, members.view_of(), d.cache, 64u64, cfg, 0u32)
+            let widths = plan_speculative_widths(running, members.view_of(), d.cache, 64u64, cfg, model.speculation)
             assert widths == [7u32]
             std.Vec.drain_with(move running, { move s => seq_drop(move s, mut d.cache, model, false) })
             assert cache_num_free(d.cache) == 4u64
@@ -9303,12 +9343,10 @@ priv fn BoundaryMock.checkpoint_status(s: BoundaryMock, ckpt_id: u64) -> core.Tr
 }
 
 priv layer BoundaryMockRunner(st: std.sync.Shared<std.sync.Mutex<BoundaryMock>>): core.ModelRunner {
-    fn init_model(meta: core.ModelMeta) -> u64 fails { core.EngineError } {
-        std.sync.Shared.with_mutex(st, { mut s => s.is_hybrid = meta.qwen4.is_some() })
-        1u64
+    fn load_model(move meta: core.ModelMeta, req: core.LoadRequest) -> core.LoadedModel {
+        std.sync.Shared.with_mutex(st, { mut s => s.is_hybrid = meta.capabilities().requires_recurrent_state })
+        core.LoadedModel.from_handle(1u64, move meta, req.num_kv_blocks, req.block_size)
     }
-    fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
-    fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
     fn supports_state_pool(_h: u64) -> bool { true }
     fn supports_images(_h: u64) -> bool { true }
     fn encode_image(_h: u64, image: core.Image) -> u64 fails { core.EngineError } {

@@ -320,7 +320,7 @@ priv fn pcm_wav(bytes: u32) -> Vec<u8> {
 }
 
 priv struct TestLlmServerOpts {
-    protocol: ChatProtocol = ChatProtocol { kind: core.ChatProtocolKind.Qwen3ChatML }
+    protocol: core.ChatProtocolKind = .Qwen3ChatML
     image_input: Option<ImageInput> = .None
     image_dir: str = ""
     model_id: str = "qwen3"
@@ -381,9 +381,29 @@ priv fn loopback_run_server(
     fix: LoopbackServerFixture,
     opts: TestLlmServerOpts = TestLlmServerOpts {},
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, asr.Backend } {
+    let tok = std.sync.Shared.with<tokenizer.Tokenizer, tokenizer.Tokenizer>(fix.tok_shared, { t => t.clone() })
+    let cache = tokenizer.TokenCache.new()
+    defer cache.release()
+    provide { tokenizer.Encoding.CachedBpe(tok, cache) } {
+        match opts.protocol {
+            .Qwen3ChatML => provide { PromptFormatter.Qwen3(opts.image_input.is_some()), OutputCodec.Text } {
+                loopback_run_with_adapters(fix, opts, tok.vocab)
+            }
+            .Qwen4XmlTools => provide { PromptFormatter.Qwen4, OutputCodec.Qwen4 } {
+                loopback_run_with_adapters(fix, opts, tok.vocab)
+            }
+        }
+    }
+}
+
+priv fn loopback_run_with_adapters(
+    fix: LoopbackServerFixture,
+    opts: TestLlmServerOpts,
+    vocab: tokenizer.Vocabulary,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, asr.Backend, Language } {
     let tx = fix.cmd_tx.share()
     defer std.sync.Sink.release(move tx)
-    let tref = fix.tok_shared.share()
+    let tref = std.sync.Shared.new(vocab.clone())
     defer std.sync.Shared.release(move tref)
     let href = fix.health.share()
     defer std.sync.Shared.release_mutex(move href)
@@ -394,12 +414,9 @@ priv fn loopback_run_server(
     if (try fix.srv_ch.recv()) is .Ok(wsrv) {
         let stats = std.sync.Shared.new_mutex(DraftStats {})
         defer std.sync.Shared.release_mutex(move stats)
-        let token_cache = tokenizer.TokenCache.new()
-        defer token_cache.release()
         let err = run_reactor_with_protocol(
             move wsrv,
             move Option<std.sys.SignalWatcher>.None,
-            opts.protocol,
             opts.image_input,
             opts.image_dir,
             opts.model_id,
@@ -408,7 +425,6 @@ priv fn loopback_run_server(
             opts.effective_max_seq,
             opts.max_queue,
             tref,
-            token_cache,
             tx,
             stats,
             href,
@@ -600,7 +616,7 @@ test "native ASR validates WAV, sheds overload, cancels on disconnect, and keeps
             let t_api = fork {
                 provide { TestTranscriber(false) } {
                     loopback_run_server(fix, TestLlmServerOpts {
-                        protocol: ChatProtocol.from_kind(.Qwen4XmlTools),
+                        protocol: .Qwen4XmlTools,
                         model_id: "qwen4-35b-a3b",
                         asr_enabled: true,
                     })
@@ -811,7 +827,7 @@ test "real /health returns 503 with llm_ok=false and reason when model or actor 
         let ok = scope {
             let t_srv = fork {
                 loopback_run_llm_server(fix, TestLlmServerOpts {
-                    protocol: ChatProtocol.from_kind(.Qwen4XmlTools),
+                    protocol: .Qwen4XmlTools,
                     model_id: "qwen4-35b-a3b",
                 })
             }
@@ -900,37 +916,7 @@ test "cmd_tx Full rolls back flight before dropping ev_ch so non-streaming retur
     }
 }
 
-test "ChatProtocol dispatches Qwen3ChatML and Qwen4XmlTools for encoding, stream parsing, and structured matchers" {
-    let base_cfg = core.ModelConfig {
-        vocab_size: 320u32, hidden_size: 64u32, intermediate_size: 128u32,
-        num_hidden_layers: 1u32, num_attention_heads: 2u32, num_key_value_heads: 2u32,
-        head_dim: 32u32, max_seq_len: 512u32, rms_norm_eps: 1e-6f32, rope_theta: 1000000.0f32,
-        tie_word_embeddings: 1u8,
-    }
-    let vis = core.VisionConfig {
-        depth: 1u32, hidden_size: 64u32, intermediate_size: 128u32,
-        num_heads: 2u32, num_position_embeddings: 16u32, patch_size: 16u32,
-        merge_size: 2u32, image_token_id: 307u32, deepstack0: 0u32, deepstack1: 0u32, deepstack2: 0u32,
-        deepstack_count: 0u32,
-    }
-    let q4_cfg = core.Qwen4Config {
-        layer_is_full_mask: 1u64, hc_count: 4u32, hc_lowrank: 64u32,
-        linear_conv_kernel_dim: 4u32, linear_num_key_heads: 2u32, linear_num_value_heads: 2u32,
-        linear_key_head_dim: 16u32, linear_value_head_dim: 16u32,
-        num_experts: 2u32, num_experts_per_tok: 1u32,
-        moe_intermediate_size: 64u32, shared_expert_intermediate_size: 64u32,
-        rotary_dim: 16u32, indexer_n_heads: 1u32, indexer_kv_heads: 1u32,
-        indexer_head_dim: 16u32, indexer_budget: 64u32, indexer_compress_ratio: 2u32,
-        ple_layer_idx: -1i32, ple_embed_dim: 64u32, ple_conv_kernel_size: 4u32,
-        ngram_size: 3u32, heads_per_ngram: 2u32, ple_eos_token_id: 301u32, output_gate_sigmoid: 1u8,
-    }
-    let p_q3 = ChatProtocol.from_meta(core.ModelMeta { config: base_cfg, eos_token_ids: [301u32], bos_token_id: 300u32 })
-    let p_q3vl = ChatProtocol.from_meta(core.ModelMeta { vision: .Some(vis), config: base_cfg, eos_token_ids: [301u32], bos_token_id: 300u32 })
-    let p_q4 = ChatProtocol.from_meta(core.ModelMeta { qwen4: .Some(q4_cfg), config: base_cfg, eos_token_ids: [301u32], bos_token_id: 300u32 })
-    assert p_q3.kind == .Qwen3ChatML && !p_q3.vl && !p_q3.supports_tools()
-    assert p_q3vl.kind == .Qwen3ChatML && p_q3vl.vl && !p_q3vl.supports_tools()
-    assert p_q4.kind == .Qwen4XmlTools && !p_q4.vl && p_q4.supports_tools()
-
+test "Qwen adapters preserve chat boundaries, stream parsing and structured matchers" {
     let tok_q4 = make_qwen4_api_test_tokenizer()?
     let tok_plain = make_test_tokenizer()?
     let cache = tokenizer.TokenCache.new(32u64, 32768u64)
@@ -939,94 +925,99 @@ test "ChatProtocol dispatches Qwen3ChatML and Qwen4XmlTools for encoding, stream
     // 1. encode_chat dispatch + prefix_hints for both Qwen3ChatML and Qwen4XmlTools.
     let q3_raw: [u8] = r#"{"model":"qwen3","messages":[{"role":"system","content":"Be crisp."},{"role":"user","content":"hi"}]}"#
     let q3_req = parse_chat_request(q3_raw)?
-    let enc_q3 = p_q3.encode_chat(tok_q4, cache, q3_req)?
+    let enc_q3 = provide { tokenizer.Encoding.CachedBpe(tok_q4, cache), PromptFormatter.Qwen3(false) } {
+        PromptFormatter.format(q3_req, [])?
+    }
     assert enc_q3.prefix_hints.len() == 1u64
     assert tok_q4.decode(enc_q3.token_ids.view_of()[0u64..enc_q3.prefix_hints[0]], false)
         == "<|im_start|>system\nBe crisp.<|im_end|>\n"
 
     let q4_raw: [u8] = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"system","content":"Be crisp."},{"role":"user","content":"weather?"}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"tool_choice":{"type":"function","function":{"name":"get_weather"}}}"#
     let q4_req = parse_chat_request(q4_raw)?
-    let enc_q4 = p_q4.encode_chat(tok_q4, cache, q4_req)?
+    let enc_q4 = provide { tokenizer.Encoding.CachedBpe(tok_q4, cache), PromptFormatter.Qwen4 } {
+        PromptFormatter.format(q4_req, [q4_req.tools[0].schema_json.clone()])?
+    }
     assert enc_q4.prefix_hints.len() == 2u64
     assert tok_q4.decode(enc_q4.token_ids.view_of()[0u64..enc_q4.prefix_hints[0]], false).ends_with("</tool_call><|im_end|>\n")
     assert tok_q4.decode(enc_q4.token_ids.view_of()[0u64..enc_q4.prefix_hints[1]], false).ends_with("<|im_start|>system\nBe crisp.<|im_end|>\n")
 
-    // 2. prepare_stream_parser dispatch + AssistantStreamParser streaming + set_req_seq.
-    assert p_q3.prepare_stream_parser(tok_q4, StreamOptions { enable_thinking: true, parse_tools: false })?.is_none()
-    assert p_q4.prepare_stream_parser(tok_q4, StreamOptions { enable_thinking: false, parse_tools: false })?.is_none()
-    assert (try p_q4.prepare_stream_parser(tok_plain, StreamOptions { enable_thinking: true, parse_tools: false })).is_err()
-
-    let sp_opt = p_q4.prepare_stream_parser(tok_q4, StreamOptions { enable_thinking: true, parse_tools: true })?
-    let .Some(sp) = move sp_opt else { assert false; return }
-    sp.set_req_seq(9u64)
-    let .Some(ctrl) = tok_q4.qwen4_control_ids() else { assert false; return }
-    let stream_ids: Vec<u32> = []
-    tok_q4.encode_segment("check", false, mut stream_ids)
-    stream_ids.push(ctrl.think_close)
-    stream_ids.push(ctrl.tool_call_open)
-    tok_q4.encode_segment("\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n", false, mut stream_ids)
-    stream_ids.push(ctrl.tool_call_close)
-    let reasoning_acc = ""
-    let call_id = ""
-    let args_acc = ""
-    let completed = 0u64
-    for tid in stream_ids {
-        let d = sp.push_token(tok_q4, tid, q4_req.tools.view_of())
-        reasoning_acc.push(d.reasoning)
-        completed += d.completed_tool_calls
-        for td in move d.tool_calls {
-            if td.id is .Some(cid) { call_id = cid }
-            args_acc.push(td.arguments)
+    // Qwen4 needs control tokens only when parsing reasoning or tools.
+    provide { OutputCodec.Qwen4 } {
+        let _ = OutputCodec.start(tok_plain.vocab, StreamOptions {})?
+        assert (try OutputCodec.start(tok_plain.vocab, StreamOptions { enable_thinking: true })).is_err()
+        let sp = OutputCodec.start(tok_q4.vocab, StreamOptions { enable_thinking: true, parse_tools: true })?
+        sp.req_seq = 9u64
+        let .Some(ctrl) = tok_q4.qwen4_control_ids() else { assert false; return }
+        let stream_ids: Vec<u32> = []
+        tok_q4.encode_segment("check", false, mut stream_ids)
+        stream_ids.push(ctrl.think_close)
+        stream_ids.push(ctrl.tool_call_open)
+        tok_q4.encode_segment("\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n", false, mut stream_ids)
+        stream_ids.push(ctrl.tool_call_close)
+        let reasoning_acc = ""
+        let call_id = ""
+        let args_acc = ""
+        let completed = 0u64
+        for tid in stream_ids {
+            let d = OutputCodec.push(mut sp, tok_q4.vocab, tid, q4_req.tools.view_of())
+            reasoning_acc.push(d.reasoning)
+            completed += d.completed_tool_calls
+            for td in move d.tool_calls {
+                if td.id is .Some(cid) { call_id = cid }
+                args_acc.push(td.arguments)
+            }
         }
+        let tail = OutputCodec.finish(mut sp, q4_req.tools.view_of())
+        completed += tail.completed_tool_calls
+        assert reasoning_acc == "check"
+        assert call_id == "call_9_0"
+        assert args_acc == r#"{"city":"Paris"}"#
+        assert completed == 1u64
+        assert !sp.incomplete_tool_call
+
+        // 3. compile_structured_matcher dispatch across Qwen3ChatML & Qwen4XmlTools.
+        let vocab = std.sync.Shared.new(grammar.VocabIndex.from_tokenizer(tok_q4, 320u32, [301u32]))
+        defer std.sync.Shared.release(move vocab)
+
+        // Qwen3 supports JSON constraints, rejects forced tool calls.
+        provide { OutputCodec.Text } {
+            let m_q3_json = OutputCodec.compile(StructuredConstraintSpec.JsonObject, [], vocab.share(), tok_q4.vocab, false)?
+            let .Some(mq3) = move m_q3_json else { assert false; return }
+            grammar.Matcher.close(move mq3)
+
+            let q3_tool_err = try {
+                let mo = OutputCodec.compile(StructuredConstraintSpec.ToolRequired, q4_req.tools.view_of(), vocab.share(), tok_q4.vocab, false)?
+                if move mo is .Some(bm) { grammar.Matcher.close(move bm) }
+                false
+            } catch {
+                Error.BadRequest { .. } => true
+                _ => ?
+            }
+            assert q3_tool_err
+        }
+
+        // Qwen4 compiles forced tool call matcher and allows <tool_call> as opening token.
+        let m_q4_tool = OutputCodec.compile(q4_req.constraint, q4_req.tools.view_of(), vocab.share(), tok_q4.vocab, false)?
+        let .Some(mq4) = move m_q4_tool else { assert false; return }
+        defer grammar.Matcher.close(move mq4)
+        let words = mq4.mask_words().to_u64()
+        let mask: Vec<u32> = Vec.with_capacity(words)
+        for _ in 0u64..words { mask.push(0u32) }
+        mq4.fill_mask(mut mask.items.slice_mut(0u64, words))
+        let word_idx = (ctrl.tool_call_open >> 5u32).to_u64()
+        assert ((mask[word_idx] >> (ctrl.tool_call_open & 31u32)) & 1u32) != 0u32
+
+        // Qwen4 with thinking + json_schema compiles with thinking enabled.
+        let m_q4_think_json = OutputCodec.compile(
+            StructuredConstraintSpec.JsonSchema { name: "ok", schema_json: r#"{"type":"object"}"# },
+            [],
+            vocab.share(),
+            tok_q4.vocab,
+            true,
+        )?
+        let .Some(mq4t) = move m_q4_think_json else { assert false; return }
+        grammar.Matcher.close(move mq4t)
     }
-    let tail = sp.finish(q4_req.tools.view_of())
-    completed += tail.completed_tool_calls
-    assert reasoning_acc == "check"
-    assert call_id == "call_9_0"
-    assert args_acc == r#"{"city":"Paris"}"#
-    assert completed == 1u64
-    assert !sp.has_incomplete_tool_call()
-
-    // 3. compile_structured_matcher dispatch across Qwen3ChatML & Qwen4XmlTools.
-    let vocab = std.sync.Shared.new(grammar.VocabIndex.from_tokenizer(tok_q4, 320u32, [301u32]))
-    defer std.sync.Shared.release(move vocab)
-
-    // Qwen3 supports JSON constraints, rejects forced tool calls.
-    let m_q3_json = p_q3.compile_structured_matcher(StructuredConstraintSpec.JsonObject, [], vocab.share(), tok_q4, false)?
-    let .Some(mq3) = move m_q3_json else { assert false; return }
-    grammar.Matcher.close(move mq3)
-
-    let q3_tool_err = try {
-        let mo = p_q3.compile_structured_matcher(StructuredConstraintSpec.ToolRequired, q4_req.tools.view_of(), vocab.share(), tok_q4, false)?
-        if move mo is .Some(bm) { grammar.Matcher.close(move bm) }
-        false
-    } catch {
-        Error.BadRequest { .. } => true
-        _ => ?
-    }
-    assert q3_tool_err
-
-    // Qwen4 compiles forced tool call matcher and allows <tool_call> as opening token.
-    let m_q4_tool = p_q4.compile_structured_matcher(q4_req.constraint, q4_req.tools.view_of(), vocab.share(), tok_q4, false)?
-    let .Some(mq4) = move m_q4_tool else { assert false; return }
-    defer grammar.Matcher.close(move mq4)
-    let words = mq4.mask_words().to_u64()
-    let mask: Vec<u32> = Vec.with_capacity(words)
-    for _ in 0u64..words { mask.push(0u32) }
-    mq4.fill_mask(mut mask.items.slice_mut(0u64, words))
-    let word_idx = (ctrl.tool_call_open >> 5u32).to_u64()
-    assert ((mask[word_idx] >> (ctrl.tool_call_open & 31u32)) & 1u32) != 0u32
-
-    // Qwen4 with thinking + json_schema compiles with thinking enabled.
-    let m_q4_think_json = p_q4.compile_structured_matcher(
-        StructuredConstraintSpec.JsonSchema { name: "ok", schema_json: r#"{"type":"object"}"# },
-        [],
-        vocab.share(),
-        tok_q4,
-        true,
-    )?
-    let .Some(mq4t) = move m_q4_think_json else { assert false; return }
-    grammar.Matcher.close(move mq4t)
 }
 
 test "remap_prefix_hints_for_images aligns offsets across single and multiple expanded image spans" {
@@ -1111,7 +1102,7 @@ test "HTTP worker path forwards encoded prefix_hints into engine.Request" {
 
             let t_srv = fork {
                 loopback_run_llm_server(fix, TestLlmServerOpts {
-                    protocol: ChatProtocol.from_kind(.Qwen4XmlTools, false),
+                    protocol: .Qwen4XmlTools,
                     model_id: "qwen4-35b-a3b",
                 })
             }
@@ -1460,7 +1451,7 @@ test "single-pass request parsing preserves duplicate-key priority, trailing gar
     assert req.model == "first-model"
     assert req.messages.len() == 1u64 && req.messages[0].role == "user"
     assert req.messages[0].content == "<|vision_start|><|image_pad|><|vision_end|>hi"
-    assert req.qwen4_messages.len() == 1u64 && req.qwen4_messages[0].reasoning.is_empty()
+    assert req.part_messages.len() == 1u64 && req.part_messages[0].reasoning.is_empty()
     assert req.image_urls == ["img1.jpg"]
     assert req.sampling.temperature == 0.6f32
     assert req.max_tokens == 16u32
@@ -1517,37 +1508,39 @@ test "protocol-selected message parsing avoids dual construction and strips tool
     let cache = tokenizer.TokenCache.new(32u64, 32768u64)
     defer cache.release()
 
-    // Multi-turn + image request: FlatOnly skips qwen4_messages, Qwen4Only skips messages, public keeps both.
+    // Multi-turn + image request: FlatOnly skips part_messages, PartsOnly skips messages, public keeps both.
     let raw_img: [u8] = r#"{"model":"m","messages":[{"role":"system","content":"sys"},{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"pic.jpg"}}]}]}"#
     let both = parse_chat_request(raw_img)?
     let flat = parse_chat_request_for(raw_img, GenerationDefaults {}, .FlatOnly)?
-    let q4 = parse_chat_request_for(raw_img, GenerationDefaults {}, .Qwen4Only)?
-    assert both.messages.len() == 2u64 && both.qwen4_messages.len() == 2u64
-    assert flat.messages.len() == 2u64 && flat.qwen4_messages.is_empty()
-    assert q4.messages.is_empty() && q4.qwen4_messages.len() == 2u64
+    let q4 = parse_chat_request_for(raw_img, GenerationDefaults {}, .PartsOnly)?
+    assert both.messages.len() == 2u64 && both.part_messages.len() == 2u64
+    assert flat.messages.len() == 2u64 && flat.part_messages.is_empty()
+    assert q4.messages.is_empty() && q4.part_messages.len() == 2u64
     assert flat.image_urls == ["pic.jpg"] && q4.image_urls == ["pic.jpg"]
 
-    let p_q3 = ChatProtocol.from_kind(.Qwen3ChatML, true)
-    let p_q4 = ChatProtocol.from_kind(.Qwen4XmlTools, true)
-    assert p_q3.encode_chat(tok, cache, flat)?.token_ids == p_q3.encode_chat(tok, cache, both)?.token_ids
-    assert p_q4.encode_chat(tok, cache, q4)?.token_ids == p_q4.encode_chat(tok, cache, both)?.token_ids
+    provide { tokenizer.Encoding.CachedBpe(tok, cache), PromptFormatter.Qwen3(true) } {
+        assert PromptFormatter.format(flat, [])?.token_ids == PromptFormatter.format(both, [])?.token_ids
+    }
+    provide { tokenizer.Encoding.CachedBpe(tok, cache), PromptFormatter.Qwen4 } {
+        assert PromptFormatter.format(q4, [])?.token_ids == PromptFormatter.format(both, [])?.token_ids
+    }
 
     // prepare_chat_request strips tool schema_json and parameters_json while preserving runtime parameter decoding.
     let tool_body: [u8] = r#"{"model":"qwen4","messages":[{"role":"user","content":"weather?"}],"tools":[{"type":"function","function":{"name":"get_weather","description":"Long tool description that must not stay resident on flights","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"},"flag":{"type":["boolean","null"]}},"required":["city"]}}}],"tool_choice":"required"}"#
     let vocab_cache = vocab_cache_new(320u32, [301u32])
     defer vocab_cache_drop(move vocab_cache)
     let cfg = LlmPreprocConfig {
-        protocol: ChatProtocol.from_kind(.Qwen4XmlTools, false),
         image_input: .None,
         image_dir: "",
         model_id: "qwen4",
         max_seq_len: 4096u32,
         defaults: GenerationDefaults {},
     }
-    let expected_tool_enc = p_q4.encode_chat(tok, cache, parse_chat_request(tool_body)?)?
-    provide { std.sys.Host } {
-        let prep = prepare_chat_request(tool_body, cfg, tok, cache, vocab_cache)?
-        let PreparedGeneration { prompt_ids, prefix_hints, tools, stream_parser, matcher, .. } = move prep
+    provide { std.sys.Host, tokenizer.Encoding.CachedBpe(tok, cache), PromptFormatter.Qwen4, OutputCodec.Qwen4 } {
+        let parsed = parse_chat_request(tool_body)?
+        let expected_tool_enc = PromptFormatter.format(parsed, [parsed.tools[0].schema_json.clone()])?
+        let prep = prepare_chat_request(tool_body, cfg, tok.vocab, vocab_cache)?
+        let PreparedGeneration { prompt_ids, prefix_hints, tools, output, matcher, .. } = move prep
         defer close_opt_matcher(move matcher)
         assert prompt_ids == expected_tool_enc.token_ids
         assert prefix_hints == expected_tool_enc.prefix_hints
@@ -1557,17 +1550,16 @@ test "protocol-selected message parsing avoids dual construction and strips tool
         assert tools[0].parameters_json.is_none()
 
         // Stream parser still decodes typed arguments (string, integer, nullable bool) with stripped tools.
-        let .Some(sp) = move stream_parser else { assert false; return }
-        sp.set_req_seq(3u64)
+        output.req_seq = 3u64
         let seq: Vec<u32> = [ctrl.tool_call_open]
         tok.encode_segment("\n<function=get_weather>\n<parameter=city>\n123\n</parameter>\n<parameter=days>\n5\n</parameter>\n<parameter=flag>\nnull\n</parameter>\n</function>\n", false, mut seq)
         seq.push(ctrl.tool_call_close)
         let args = ""
         for id in seq {
-            let d = sp.push_token(tok, id, tools.view_of())
+            let d = OutputCodec.push(mut output, tok.vocab, id, tools.view_of())
             for td in move d.tool_calls { args.push(td.arguments) }
         }
-        let _ = sp.finish(tools.view_of())
+        let _ = OutputCodec.finish(mut output, tools.view_of())
         assert args == r#"{"city":"123","days":5,"flag":null}"#
     }
 
@@ -1811,7 +1803,26 @@ test "HTTP loopback delivers >262144-byte UTF-8/escaped SSE with long stop, cros
                 // 2. Non-streaming chat with 400,000-byte non-matching stop matches SSE byte-for-byte.
                 let r2 = test_post(fix.port, "/v1/chat/completions", "application/json", make_sse_req(true, false, false, stop_big))?
                 assert r2.status == 200u16
-                assert std.json.Cursor.new(r2.body.view_of()).field("choices")?.index(0u64)?.field("message")?.field("content")?.as_str()? == full_expected
+                let choice = std.json.Cursor.new(r2.body.view_of()).field("choices")?.index(0u64)?
+                assert choice.field("message")?.field("content")?.as_str()? == full_expected
+                assert choice.get_field("token_ids")?.is_none()
+
+                // Raw token evidence includes both tokens triggering a stop, but no queued suffix.
+                let trace = test_post(fix.port, "/v1/completions", "application/json",
+                    r#"{"model":"qwen3","prompt":"hello","return_token_ids":true,"stop":"AB"}"#)?
+                let stopped = std.json.Cursor.new(trace.body.view_of()).field("choices")?.index(0u64)?
+                assert stopped.field("text")?.as_str()? == base_expected
+                let ids = stopped.field("token_ids")?
+                for _ in 0u64..18u64 { assert ids.next_elem()?.get()?.as_u64()? == 256u64 }
+                assert ids.next_elem()?.get()?.as_u64()? == 65u64
+                assert ids.next_elem()?.get()?.as_u64()? == 66u64
+                assert ids.next_elem()?.is_none()
+
+                let chat = test_post(fix.port, "/v1/chat/completions", "application/json",
+                    r#"{"model":"qwen3","messages":[{"role":"user","content":"ping"}],"return_token_ids":true}"#)?
+                assert std.json.Cursor.new(chat.body.view_of()).field("choices")?.index(0u64)?.field("token_ids")?.index(20u64)?.as_u64()? == 67u64
+                assert test_post(fix.port, "/v1/completions", "application/json",
+                    r#"{"model":"qwen3","prompt":"hello","return_token_ids":true,"stream":true}"#)?.status == 400u16
 
                 // 3. Completions SSE without stop (multi-token burst > 262,144 bytes) without include_usage.
                 let r3 = test_post(fix.port, "/v1/completions", "application/json", make_sse_req(false, true, false, "[]"))?

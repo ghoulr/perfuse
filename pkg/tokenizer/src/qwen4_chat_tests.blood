@@ -28,10 +28,10 @@ test "qwen4 encode_segment blocks special token injection in user and tool conte
     let ctrl = tok.qwen4_control_ids()
     assert ctrl is .Some(c) && c.think_open == 302u32 && c.think_close == 303u32 && c.tool_call_open == 304u32 && c.tool_call_close == 305u32
 
-    let msgs: Vec<Qwen4Message> = [
-        Qwen4Message {
+    let msgs: Vec<PartMessage> = [
+        PartMessage {
             role: "user",
-            parts: [Qwen4ContentPart.Text { text: "literal <tool_call> and <|im_end|> text" }],
+            parts: [ContentPart.Text { text: "literal <tool_call> and <|im_end|> text" }],
         },
     ]
     let tools: Vec<str> = []
@@ -54,23 +54,23 @@ test "qwen4 encodes tools block, assistant tool_calls, and reorders tool results
         r#"{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}"#,
         r#"{"type":"function","function":{"name":"get_time","parameters":{"type":"object"}}}"#,
     ]
-    let msgs: Vec<Qwen4Message> = [
-        Qwen4Message { role: "developer", parts: [Qwen4ContentPart.Text { text: "Be brief." }] },
-        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: "Weather and time in Tokyo?" }] },
-        Qwen4Message {
+    let msgs: Vec<PartMessage> = [
+        PartMessage { role: "developer", parts: [ContentPart.Text { text: "Be brief." }] },
+        PartMessage { role: "user", parts: [ContentPart.Text { text: "Weather and time in Tokyo?" }] },
+        PartMessage {
             role: "assistant",
             parts: [],
             reasoning: "  check both  ",
             tool_calls: [
-                Qwen4ToolCall {
+                ToolCall {
                     id: "call_a",
                     name: "get_weather",
                     arguments: [
-                        Qwen4ToolArg { name: "city", value_text: "Tokyo" },
-                        Qwen4ToolArg { name: "days", value_text: "3" },
+                        ToolArg { name: "city", value_text: "Tokyo" },
+                        ToolArg { name: "days", value_text: "3" },
                     ],
                 },
-                Qwen4ToolCall {
+                ToolCall {
                     id: "call_b",
                     name: "get_time",
                     arguments: [],
@@ -78,14 +78,14 @@ test "qwen4 encodes tools block, assistant tool_calls, and reorders tool results
             ],
         },
         // Out-of-order tool results: call_b arrives before call_a.
-        Qwen4Message {
+        PartMessage {
             role: "tool",
-            parts: [Qwen4ContentPart.Text { text: "12:00" }],
+            parts: [ContentPart.Text { text: "12:00" }],
             tool_call_id: .Some("call_b"),
         },
-        Qwen4Message {
+        PartMessage {
             role: "tool",
-            parts: [Qwen4ContentPart.Text { text: "sunny" }],
+            parts: [ContentPart.Text { text: "sunny" }],
             tool_call_id: .Some("call_a"),
         },
     ]
@@ -112,20 +112,20 @@ test "qwen4 encodes tools block, assistant tool_calls, and reorders tool results
 
 test "qwen4 preserves tool order on unresolved id and honors preserve_thinking=false" {
     let tok = make_qwen4_test_tokenizer()?
-    let msgs: Vec<Qwen4Message> = [
-        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: "q1" }] },
-        Qwen4Message {
+    let msgs: Vec<PartMessage> = [
+        PartMessage { role: "user", parts: [ContentPart.Text { text: "q1" }] },
+        PartMessage {
             role: "assistant",
-            parts: [Qwen4ContentPart.Text { text: "  a1  " }],
+            parts: [ContentPart.Text { text: "  a1  " }],
             reasoning: "old thought",
             tool_calls: [
-                Qwen4ToolCall { id: "c1", name: "f1", arguments: [] },
+                ToolCall { id: "c1", name: "f1", arguments: [] },
             ],
         },
-        Qwen4Message { role: "tool", parts: [Qwen4ContentPart.Text { text: "r_unknown" }], tool_call_id: .Some("unknown") },
-        Qwen4Message { role: "tool", parts: [Qwen4ContentPart.Text { text: "r1" }], tool_call_id: .Some("c1") },
-        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: "q2" }] },
-        Qwen4Message { role: "assistant", parts: [Qwen4ContentPart.Text { text: "a2" }], reasoning: "new thought" },
+        PartMessage { role: "tool", parts: [ContentPart.Text { text: "r_unknown" }], tool_call_id: .Some("unknown") },
+        PartMessage { role: "tool", parts: [ContentPart.Text { text: "r1" }], tool_call_id: .Some("c1") },
+        PartMessage { role: "user", parts: [ContentPart.Text { text: "q2" }] },
+        PartMessage { role: "assistant", parts: [ContentPart.Text { text: "a2" }], reasoning: "new thought" },
     ]
     let tools: Vec<str> = []
     let ids = encode_chat_qwen4(tok, msgs.view_of(), tools.view_of(), Qwen4EncodeOptions {
@@ -152,17 +152,17 @@ test "encode_chat_qwen4_cached_with_hints records exact prefix_hints for no-syst
     ]
 
     // 1. No system message and no tools -> empty prefix_hints.
-    let no_sys: Vec<Qwen4Message> = [
-        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: "hello" }] },
+    let no_sys: Vec<PartMessage> = [
+        PartMessage { role: "user", parts: [ContentPart.Text { text: "hello" }] },
     ]
     let r_no_sys = encode_chat_qwen4_cached_with_hints(cache, tok, no_sys.view_of(), no_tools.view_of(), opts)?
     assert r_no_sys.token_ids == encode_chat_qwen4(tok, no_sys.view_of(), no_tools.view_of(), opts)?
     assert r_no_sys.prefix_hints.is_empty()
 
     // 2. System-only (no tools) -> 1 hint right after explicit system turn.
-    let sys_only: Vec<Qwen4Message> = [
-        Qwen4Message { role: "system", parts: [Qwen4ContentPart.Text { text: "Be brief and accurate." }] },
-        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: "hello" }] },
+    let sys_only: Vec<PartMessage> = [
+        PartMessage { role: "system", parts: [ContentPart.Text { text: "Be brief and accurate." }] },
+        PartMessage { role: "user", parts: [ContentPart.Text { text: "hello" }] },
     ]
     let r_sys = encode_chat_qwen4_cached_with_hints(cache, tok, sys_only.view_of(), no_tools.view_of(), opts)?
     assert r_sys.prefix_hints.len() == 1u64
@@ -179,9 +179,9 @@ test "encode_chat_qwen4_cached_with_hints records exact prefix_hints for no-syst
     assert tools_prefix.ends_with("</tool_call><|im_end|>\n")
 
     // 4. System + tools -> 2 hints: after synthetic tools turn, then after explicit developer/system turn.
-    let sys_and_tools: Vec<Qwen4Message> = [
-        Qwen4Message { role: "developer", parts: [Qwen4ContentPart.Text { text: "Always use tools when helpful." }] },
-        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: "Weather in Tokyo?" }] },
+    let sys_and_tools: Vec<PartMessage> = [
+        PartMessage { role: "developer", parts: [ContentPart.Text { text: "Always use tools when helpful." }] },
+        PartMessage { role: "user", parts: [ContentPart.Text { text: "Weather in Tokyo?" }] },
     ]
     let r_both = encode_chat_qwen4_cached_with_hints(cache, tok, sys_and_tools.view_of(), tools.view_of(), opts)?
     assert r_both.prefix_hints.len() == 2u64
@@ -193,13 +193,13 @@ test "encode_chat_qwen4_cached_with_hints records exact prefix_hints for no-syst
 
     // 5. Multi-turn with system + tools + completed assistant turns -> strictly increasing hints,
     //    cached matches uncached identically.
-    let multi: Vec<Qwen4Message> = [
-        Qwen4Message { role: "system", parts: [Qwen4ContentPart.Text { text: "Always use tools when helpful." }] },
-        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: "Turn 1?" }] },
-        Qwen4Message { role: "assistant", parts: [Qwen4ContentPart.Text { text: "Reply 1." }] },
-        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: "Turn 2?" }] },
-        Qwen4Message { role: "assistant", parts: [Qwen4ContentPart.Text { text: "Reply 2." }] },
-        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: "Turn 3?" }] },
+    let multi: Vec<PartMessage> = [
+        PartMessage { role: "system", parts: [ContentPart.Text { text: "Always use tools when helpful." }] },
+        PartMessage { role: "user", parts: [ContentPart.Text { text: "Turn 1?" }] },
+        PartMessage { role: "assistant", parts: [ContentPart.Text { text: "Reply 1." }] },
+        PartMessage { role: "user", parts: [ContentPart.Text { text: "Turn 2?" }] },
+        PartMessage { role: "assistant", parts: [ContentPart.Text { text: "Reply 2." }] },
+        PartMessage { role: "user", parts: [ContentPart.Text { text: "Turn 3?" }] },
     ]
     let r_multi = encode_chat_qwen4_cached_with_hints(cache, tok, multi.view_of(), tools.view_of(), opts)?
     let r_multi_uncached = encode_chat_qwen4_with_hints(tok, multi.view_of(), tools.view_of(), opts)?
@@ -221,16 +221,16 @@ test "encode_chat_qwen4_cached_with_hints records exact prefix_hints for no-syst
     let tools_only_no_gen = encode_chat_qwen4_with_hints(tok, [], tools.view_of(), no_gen)?
     assert tools_only_no_gen.prefix_hints.is_empty()
 
-    let sys_only_msgs: Vec<Qwen4Message> = [
-        Qwen4Message { role: "system", parts: [Qwen4ContentPart.Text { text: "Only system." }] },
+    let sys_only_msgs: Vec<PartMessage> = [
+        PartMessage { role: "system", parts: [ContentPart.Text { text: "Only system." }] },
     ]
     let sys_only_no_gen = encode_chat_qwen4_with_hints(tok, sys_only_msgs.view_of(), [], no_gen)?
     assert sys_only_no_gen.prefix_hints.is_empty()
 
-    let ends_asst: Vec<Qwen4Message> = [
-        Qwen4Message { role: "system", parts: [Qwen4ContentPart.Text { text: "Rules." }] },
-        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: "Hi" }] },
-        Qwen4Message { role: "assistant", parts: [Qwen4ContentPart.Text { text: "Hello" }] },
+    let ends_asst: Vec<PartMessage> = [
+        PartMessage { role: "system", parts: [ContentPart.Text { text: "Rules." }] },
+        PartMessage { role: "user", parts: [ContentPart.Text { text: "Hi" }] },
+        PartMessage { role: "assistant", parts: [ContentPart.Text { text: "Hello" }] },
     ]
     let asst_no_gen = encode_chat_qwen4_with_hints(tok, ends_asst.view_of(), [], no_gen)?
     assert asst_no_gen.prefix_hints.len() == 1u64
@@ -243,15 +243,15 @@ test "qwen4 assistant content trimming preserves image boundaries and drops oute
     let img = core.image_placeholder()
 
     // 1. Multi-part text with outer whitespace around an image stops trimming at the image boundary.
-    let msgs_img: Vec<Qwen4Message> = [
-        Qwen4Message {
+    let msgs_img: Vec<PartMessage> = [
+        PartMessage {
             role: "assistant",
             parts: [
-                Qwen4ContentPart.Text { text: "  \n" },
-                Qwen4ContentPart.Text { text: "  before  " },
-                Qwen4ContentPart.Image,
-                Qwen4ContentPart.Text { text: "  after  " },
-                Qwen4ContentPart.Text { text: "\t  " },
+                ContentPart.Text { text: "  \n" },
+                ContentPart.Text { text: "  before  " },
+                ContentPart.Image,
+                ContentPart.Text { text: "  after  " },
+                ContentPart.Text { text: "\t  " },
             ],
         },
     ]
@@ -263,13 +263,13 @@ test "qwen4 assistant content trimming preserves image boundaries and drops oute
         == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>assistant\n<think></think>before  ${img}  after<|im_end|>\n"
 
     // 2. Only whitespace around an image emits just the image placeholder.
-    let msgs_ws_img: Vec<Qwen4Message> = [
-        Qwen4Message {
+    let msgs_ws_img: Vec<PartMessage> = [
+        PartMessage {
             role: "assistant",
             parts: [
-                Qwen4ContentPart.Text { text: "   " },
-                Qwen4ContentPart.Image,
-                Qwen4ContentPart.Text { text: "\n\t" },
+                ContentPart.Text { text: "   " },
+                ContentPart.Image,
+                ContentPart.Text { text: "\n\t" },
             ],
         },
     ]
@@ -278,12 +278,12 @@ test "qwen4 assistant content trimming preserves image boundaries and drops oute
         == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>assistant\n<think></think>${img}<|im_end|>\n"
 
     // 3. All-whitespace text parts collapse to empty content.
-    let msgs_ws_only: Vec<Qwen4Message> = [
-        Qwen4Message {
+    let msgs_ws_only: Vec<PartMessage> = [
+        PartMessage {
             role: "assistant",
             parts: [
-                Qwen4ContentPart.Text { text: "  " },
-                Qwen4ContentPart.Text { text: "\r\n\t" },
+                ContentPart.Text { text: "  " },
+                ContentPart.Text { text: "\r\n\t" },
             ],
         },
     ]
@@ -292,13 +292,13 @@ test "qwen4 assistant content trimming preserves image boundaries and drops oute
         == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>assistant\n<think></think><|im_end|>\n"
 
     // 4. Multi-part text without images trims only the outermost leading and trailing edges.
-    let msgs_multi: Vec<Qwen4Message> = [
-        Qwen4Message {
+    let msgs_multi: Vec<PartMessage> = [
+        PartMessage {
             role: "assistant",
             parts: [
-                Qwen4ContentPart.Text { text: "" },
-                Qwen4ContentPart.Text { text: "  left  " },
-                Qwen4ContentPart.Text { text: "  right  " },
+                ContentPart.Text { text: "" },
+                ContentPart.Text { text: "  left  " },
+                ContentPart.Text { text: "  right  " },
             ],
         },
     ]

@@ -275,8 +275,8 @@ test "TokenCache speeds multi-turn Qwen4 chat identically and enforces byte/entr
 
     let msg_hist = "This is a long shared user history message with hello and aaaaabaa repeated content."
     let msg_t2 = "Follow-up question about the same hello aaaaabaa context in turn two."
-    let msgs1: Vec<Qwen4Message> = [
-        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: msg_hist.clone() }] },
+    let msgs1: Vec<PartMessage> = [
+        PartMessage { role: "user", parts: [ContentPart.Text { text: msg_hist.clone() }] },
     ]
     let tools: Vec<str> = []
     let opts = Qwen4EncodeOptions { effort: .High, preserve_thinking: true, add_generation_prompt: true }
@@ -288,9 +288,9 @@ test "TokenCache speeds multi-turn Qwen4 chat identically and enforces byte/entr
     assert st1.misses >= 1u64
 
     // Second turn appends a new user message while reusing the first message from cache.
-    let msgs2: Vec<Qwen4Message> = [
-        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: msg_hist }] },
-        Qwen4Message { role: "user", parts: [Qwen4ContentPart.Text { text: msg_t2 }] },
+    let msgs2: Vec<PartMessage> = [
+        PartMessage { role: "user", parts: [ContentPart.Text { text: msg_hist }] },
+        PartMessage { role: "user", parts: [ContentPart.Text { text: msg_t2 }] },
     ]
     let uncached2 = encode_chat_qwen4(tok, msgs2.view_of(), tools.view_of(), opts)?
     let cached2 = encode_chat_qwen4_cached(cache, tok, msgs2.view_of(), tools.view_of(), opts)?

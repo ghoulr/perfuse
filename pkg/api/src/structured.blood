@@ -302,7 +302,7 @@ pub fn compile_json_structured_matcher(
             e => fail map_grammar_error(e)
         }
         .ToolRequired | .ToolFunction { .. } => fail Error.BadRequest {
-            msg: "forced tool calls are only supported on Qwen4 models",
+            msg: "the selected output codec does not support forced tool calls",
         }
     }
     .Some(grammar.Matcher.new(move vocab, move compiled))
@@ -355,12 +355,12 @@ pub fn VocabCache.close(move st: VocabCache) {
 
 pub fn VocabCache.get_or_init(
     mut st: VocabCache,
-    tok: tokenizer.Tokenizer,
+    tok: tokenizer.Vocabulary,
 ) -> std.sync.Shared<grammar.VocabIndex> {
     if st.index is .Some(v) {
         return v.share()
     }
-    let built = grammar.VocabIndex.from_tokenizer(tok, st.vocab_size, st.eos_ids.view_of())
+    let built = grammar.VocabIndex.from_vocabulary(tok, st.vocab_size, st.eos_ids.view_of())
     let shared = std.sync.Shared.new(move built)
     let out = shared.share()
     let prev = std.mem.replace(mut st.index, Option<std.sync.Shared<grammar.VocabIndex>>.Some(move shared))

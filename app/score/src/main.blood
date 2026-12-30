@@ -1,0 +1,69 @@
+namespace score
+
+priv fn score(model: core.LoadedModel, tokens: Vec<u32>)
+    needs { core.ModelRunner, backend_cuda.ScoreFfi, backend_cuda.CudaFfi, std.sys.Stdio }
+    fails { core.EngineError, std.sys.IoError } {
+    let vocab = model.meta.config.vocab_size
+    let limit = model.meta.max_position_embeddings
+    if limit > 0 && tokens.len() - 1 > limit.to_u64() {
+        fail core.EngineError.InvalidConfig { msg: "prefix exceeds model context of $limit tokens" }
+    }
+    for token in tokens {
+        if token >= vocab {
+            fail core.EngineError.InvalidConfig { msg: "token $token outside vocabulary of size $vocab" }
+        }
+    }
+    let dtype = backend_cuda.logits_dtype(model.meta)
+    std.sys.Stdio.write_out("{\"tokens\":${std.json.encode(tokens)},\"vocab_size\":$vocab,\"dtype\":\"$dtype\"}\n")?
+
+    let batch = core.StepBatch {
+        token_ids: [0], prev_sample_slots: [-1], positions: [0], slot_mapping: [0],
+        query_starts: [0, 1], context_lens: [0], seq_ids: [1],
+        block_tables: [], max_blocks_per_seq: 0,
+        sample_token_indices: [0], sample_seq_ids: [1], sampling: [core.SamplingParams.greedy()],
+    }
+    for i in 0..tokens.len() - 1 {
+        let pos = i.to_u32()
+        if pos % model.block_size == 0 {
+            batch.block_tables.push(batch.max_blocks_per_seq.to_i32())
+            batch.max_blocks_per_seq += 1
+        }
+        // Never relay the previous greedy sample, even after EOS.
+        batch.token_ids[0] = tokens[i]
+        batch.positions[0] = pos
+        batch.slot_mapping[0] = pos.to_i32()
+        batch.context_lens[0] = pos + 1
+        let ticket = model.submit_step(batch)?
+        backend_cuda.collect_logits(model, move ticket, pos + 1)?
+    }
+}
+
+priv fn run(args: Vec<str>)
+    needs { std.sys.Stdio, core.ModelRunner, backend_cuda.ScoreFfi, backend_cuda.CudaFfi }
+    fails { core.EngineError, std.json.Bad, std.sys.IoError } {
+    if args.len() != 2 {
+        fail core.EngineError.InvalidConfig { msg: "usage: score MODEL_DIR '[token_id,...]' > logits.bin" }
+    }
+    let tokens = std.json.decode<Vec<u32>>(args[1])?
+    if tokens.len() < 2 {
+        fail core.EngineError.InvalidConfig { msg: "expected at least two token IDs" }
+    }
+    let n = (tokens.len() - 1).to_u32()
+    let model = core.LoadedModel.from_dir(args[0], n, core.context_blocks(n)?)?
+    defer core.LoadedModel.close(move model)
+    score(model, tokens)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, backend_cuda.Live, backend_cuda.CudaFfi, backend_cuda.ScoreFfi } {
+        try {
+            run(std.os.args())?
+            return 0u8
+        } catch {
+            std.json.Bad { .. } => std.sys.Stdio.eprintln("score: expected a JSON array of unsigned token IDs")
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("score: failed to write header")
+            e => std.sys.Stdio.eprintln("score: $e")
+        }
+        1u8
+    }
+}

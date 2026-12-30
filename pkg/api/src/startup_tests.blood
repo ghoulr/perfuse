@@ -9,9 +9,6 @@ priv struct StartupPoolMock {
 }
 
 priv layer StartupPoolMockRunner(st: std.sync.Shared<std.sync.Mutex<StartupPoolMock>>): core.ModelRunner {
-    fn init_model(_meta: core.ModelMeta) -> u64 fails { core.EngineError } { 1u64 }
-    fn load_weight(_h: u64, _name: [u8], _dt: core.DType, _shape: [i64], _data: [u8]) fails { core.EngineError } {}
-    fn finalize_model(_h: u64, _num_blocks: u32, _block_size: u32) fails { core.EngineError } {}
     fn supports_state_pool(_h: u64) -> bool { true }
     fn configure_state_pool(_h: u64, _cfg: core.StatePoolConfig) fails { core.EngineError } {
         let should_fail = std.sync.Shared.with_mutex(st, { mut s =>

@@ -225,6 +225,14 @@ pub fn VocabIndex.from_tokenizer(
     model_vocab_size: u32,
     eos_ids: [u32],
 ) -> VocabIndex {
+    VocabIndex.from_vocabulary(tok.vocab, model_vocab_size, eos_ids)
+}
+
+pub fn VocabIndex.from_vocabulary(
+    tok: tokenizer.Vocabulary,
+    model_vocab_size: u32,
+    eos_ids: [u32],
+) -> VocabIndex {
     let tok_count_u64 = tok.vocab_size()
     let vocab_size_u64 = std.num.max(model_vocab_size.to_u64(), tok_count_u64)
     let vocab_size = vocab_size_u64.to_u32()

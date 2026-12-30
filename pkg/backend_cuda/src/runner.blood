@@ -88,7 +88,7 @@ shareable extern service CudaFfi {
         vision: [core.VisionSlice],
         mut out_slot: u32,
     ) -> i32 = "perfuse_cuda_submit_step"
-    fn submit_step_masked(
+    fn submit_batch(
         handle: u64,
         token_ids: [u32],
         prev_sample_slots: [i32],
@@ -106,8 +106,9 @@ shareable extern service CudaFfi {
         vocab_masks: [u32],
         vocab_mask_words: u32,
         mask_seq_offsets: [i32],
+        has_prefill: u32,
         mut out_slot: u32,
-    ) -> i32 = "perfuse_cuda_submit_step_masked"
+    ) -> i32 = "perfuse_cuda_submit_batch"
     fn collect_step(
         handle: u64,
         slot: u32,
@@ -284,7 +285,7 @@ priv fn report_memory(handle: u64) needs { CudaFfi, std.sys.Stdio } fails { core
     }
 }
 
-pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
+priv layer QwenWeights: core.QwenLoader needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
     fn init_model(meta: core.ModelMeta) -> u64 fails { core.EngineError } {
         check_quantization(meta.quantization_config, meta.config.use_fp8)?
         let handle = 0u64
@@ -382,6 +383,32 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
         check_cuda(CudaFfi.load_dflash2_weight(handle, name, dtype.code(), shape, data))?
     }
 
+    fn load_weight(handle: u64, name: [u8], dtype: core.DType, shape: [i64], data: [u8]) fails { core.EngineError } {
+        check_cuda(CudaFfi.load_weight(handle, name, dtype.code(), shape, data))?
+    }
+
+    fn finalize_model(handle: u64, num_kv_blocks: u32, block_size: u32) fails { core.EngineError } {
+        check_cuda(CudaFfi.finalize(handle, num_kv_blocks, block_size))?
+        report_memory(handle)?
+    }
+
+    fn supports_grouped_prefill(handle: u64) -> bool {
+        CudaFfi.supports_grouped_prefill(handle) != 0i32
+    }
+
+    fn supports_images(handle: u64) -> bool { CudaFfi.supports_images(handle) != 0i32 }
+    fn destroy_model(handle: u64) { CudaFfi.destroy(handle) }
+}
+
+pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
+    fn inspect_model(dir: str, options: core.ModelOptions) -> core.ModelMeta fails { core.EngineError } {
+        core.inspect_model_meta(dir, options)?
+    }
+
+    fn load_model(move meta: core.ModelMeta, request: core.LoadRequest) -> core.LoadedModel fails { core.EngineError } {
+        provide { QwenWeights } { core.load_qwen_model(move meta, request)? }
+    }
+
     fn supports_images(handle: u64) -> bool { CudaFfi.supports_images(handle) != 0i32 }
 
     fn vision_workspace_growth(handle: u64, tokens: u32) -> u64 { CudaFfi.vision_workspace_growth(handle, tokens) }
@@ -402,28 +429,15 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
 
     fn release_image(handle: u64, id: u64) { CudaFfi.release_image(handle, id) }
 
-    fn load_weight(handle: u64, name: [u8], dtype: core.DType, shape: [i64], data: [u8]) fails { core.EngineError } {
-        check_cuda(CudaFfi.load_weight(handle, name, dtype.code(), shape, data))?
-    }
-
-    fn finalize_model(handle: u64, num_kv_blocks: u32, block_size: u32) fails { core.EngineError } {
-        check_cuda(CudaFfi.finalize(handle, num_kv_blocks, block_size))?
-        report_memory(handle)?
-    }
-
     fn is_healthy(handle: u64) -> bool {
         CudaFfi.is_healthy(handle) != 0i32
     }
 
     fn supports_state_pool(_handle: u64) -> bool { true }
 
-    fn supports_grouped_prefill(handle: u64) -> bool {
-        CudaFfi.supports_grouped_prefill(handle) != 0i32
-    }
-
     fn submit_step(handle: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
         let slot = 0u32
-        let rc = CudaFfi.submit_step_masked(
+        let rc = CudaFfi.submit_batch(
             handle,
             batch.token_ids.view_of(),
             batch.prev_sample_slots.view_of(),
@@ -441,6 +455,7 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
             batch.vocab_masks.view_of(),
             batch.vocab_mask_words,
             batch.mask_seq_offsets.view_of(),
+            if batch.work.prefill > 0 { 1u32 } else { 0u32 },
             mut slot,
         )
         check_cuda(rc)?

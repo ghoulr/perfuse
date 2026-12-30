@@ -51,13 +51,6 @@ pub struct ToolCallDelta {
     pub arguments: str = ""
 }
 
-pub struct Qwen4StreamDelta {
-    pub reasoning: str = ""
-    pub content: str = ""
-    pub tool_calls: Vec<ToolCallDelta> = []
-    pub completed_tool_calls: u64 = 0u64
-}
-
 @derive(Copy, Eq)
 priv enum Qwen4ParserState {
     InThinking
@@ -215,7 +208,7 @@ priv fn schema_info_from_type_mask(mask: u8) -> (SchemaKind, bool) {
 
 // ---- Request parsing helpers ----------------------------------------------
 
-priv fn parse_thinking_effort_str(s: str) -> tokenizer.Qwen4ThinkingEffort fails { Error } {
+priv fn parse_thinking_effort_str(s: str) -> tokenizer.ThinkingEffort fails { Error } {
     if s == "off" { return .Off }
     if s == "low" { return .Low }
     if s == "high" { return .High }
@@ -235,7 +228,7 @@ priv fn read_opt_bool_strict_val(fc_opt: Option<std.json.Cursor>, key: str) -> O
     .None
 }
 
-priv fn read_opt_effort_strict_val(fc_opt: Option<std.json.Cursor>, key: str) -> Option<tokenizer.Qwen4ThinkingEffort> fails { std.json.Bad, Error } {
+priv fn read_opt_effort_strict_val(fc_opt: Option<std.json.Cursor>, key: str) -> Option<tokenizer.ThinkingEffort> fails { std.json.Bad, Error } {
     if fc_opt is .Some(fc) {
         let k = fc.kind()?
         if k is .Null { return .None }
@@ -248,13 +241,13 @@ priv fn read_opt_effort_strict_val(fc_opt: Option<std.json.Cursor>, key: str) ->
 @derive(Copy)
 pub struct ThinkingControls {
     pub enable_thinking: bool
-    pub effort: tokenizer.Qwen4ThinkingEffort
+    pub effort: tokenizer.ThinkingEffort
     pub preserve_thinking: bool
 }
 
 priv fn resolve_thinking_controls(
     mut enable_opt: Option<bool>,
-    mut effort_opt: Option<tokenizer.Qwen4ThinkingEffort>,
+    mut effort_opt: Option<tokenizer.ThinkingEffort>,
     mut preserve_opt: Option<bool>,
     kwargs_cur: Option<std.json.Cursor>,
 ) -> ThinkingControls fails { std.json.Bad, Error } {
@@ -283,12 +276,12 @@ priv fn resolve_thinking_controls(
                     msg: "conflicting thinking settings: enable_thinking=true with reasoning_effort='off'",
                 }
                 .Some(e) => e
-                .None => tokenizer.Qwen4ThinkingEffort.High
+                .None => tokenizer.ThinkingEffort.High
             }
         }
         .Some(false) => {
             match effort_opt {
-                .Some(.Off) | .None => tokenizer.Qwen4ThinkingEffort.Off
+                .Some(.Off) | .None => tokenizer.ThinkingEffort.Off
                 .Some(e) => fail Error.BadRequest {
                     msg: "conflicting thinking settings: enable_thinking=false with reasoning_effort='${e.as_str()}'",
                 }
@@ -298,7 +291,7 @@ priv fn resolve_thinking_controls(
             // Preserve existing Perfuse default: thinking off unless explicitly requested.
             match effort_opt {
                 .Some(e) => e
-                .None => tokenizer.Qwen4ThinkingEffort.Off
+                .None => tokenizer.ThinkingEffort.Off
             }
         }
     }
@@ -436,8 +429,8 @@ priv fn parse_tools_value_for_choice(
     out
 }
 
-priv fn parse_args_object_cursor(obj: std.json.Cursor) -> Vec<tokenizer.Qwen4ToolArg> fails { std.json.Bad, Error } {
-    let args: Vec<tokenizer.Qwen4ToolArg> = []
+priv fn parse_args_object_cursor(obj: std.json.Cursor) -> Vec<tokenizer.ToolArg> fails { std.json.Bad, Error } {
+    let args: Vec<tokenizer.ToolArg> = []
     let cur = obj
     while true {
         let opt = cur.next_field()?
@@ -448,12 +441,12 @@ priv fn parse_args_object_cursor(obj: std.json.Cursor) -> Vec<tokenizer.Qwen4Too
         } else {
             json_from_cursor(f.value, true)?
         }
-        args.push(tokenizer.Qwen4ToolArg { name, value_text })
+        args.push(tokenizer.ToolArg { name, value_text })
     }
     args
 }
 
-priv fn parse_tool_arguments(cur: std.json.Cursor) -> Vec<tokenizer.Qwen4ToolArg> fails { std.json.Bad, Error } {
+priv fn parse_tool_arguments(cur: std.json.Cursor) -> Vec<tokenizer.ToolArg> fails { std.json.Bad, Error } {
     let k = cur.kind()?
     if k is .Null {
         return []
@@ -487,14 +480,14 @@ priv fn parse_tool_arguments(cur: std.json.Cursor) -> Vec<tokenizer.Qwen4ToolArg
 }
 
 @derive(Copy, Eq)
-priv enum MessageTarget {
+pub enum MessageTarget {
     Both
     FlatOnly
-    Qwen4Only
+    PartsOnly
 }
 
-priv fn parse_message_tool_calls_value(tcc_opt: Option<std.json.Cursor>, role: str) -> Vec<tokenizer.Qwen4ToolCall> fails { std.json.Bad, Error } {
-    let out: Vec<tokenizer.Qwen4ToolCall> = []
+priv fn parse_message_tool_calls_value(tcc_opt: Option<std.json.Cursor>, role: str) -> Vec<tokenizer.ToolCall> fails { std.json.Bad, Error } {
+    let out: Vec<tokenizer.ToolCall> = []
     let .Some(tcc) = tcc_opt else { return out }
     let tk = tcc.kind()?
     if tk is .Null { return out }
@@ -539,12 +532,12 @@ priv fn parse_message_tool_calls_value(tcc_opt: Option<std.json.Cursor>, role: s
         if name.is_empty() {
             fail Error.BadRequest { msg: "tool call 'function.name' must not be empty" }
         }
-        let arguments: Vec<tokenizer.Qwen4ToolArg> = if fn_cur.get_field("arguments")? is .Some(ac) {
+        let arguments: Vec<tokenizer.ToolArg> = if fn_cur.get_field("arguments")? is .Some(ac) {
             parse_tool_arguments(ac)?
         } else {
             []
         }
-        out.push(tokenizer.Qwen4ToolCall { id, name, arguments })
+        out.push(tokenizer.ToolCall { id, name, arguments })
     }
     out
 }
@@ -588,8 +581,8 @@ priv fn parse_message_content_value(
     content_opt: Option<std.json.Cursor>,
     target: MessageTarget,
     mut urls: Vec<str>,
-) -> (str, Vec<tokenizer.Qwen4ContentPart>) fails { std.json.Bad, Error } {
-    let parts: Vec<tokenizer.Qwen4ContentPart> = []
+) -> (str, Vec<tokenizer.ContentPart>) fails { std.json.Bad, Error } {
+    let parts: Vec<tokenizer.ContentPart> = []
     let .Some(content) = content_opt else { return ("", parts) }
     let ck = content.kind()?
     if ck is .Null { return ("", parts) }
@@ -597,15 +590,15 @@ priv fn parse_message_content_value(
         let s = content.as_str()?
         match target {
             .FlatOnly => return (move s, parts)
-            .Qwen4Only => {
+            .PartsOnly => {
                 if !s.is_empty() {
-                    parts.push(tokenizer.Qwen4ContentPart.Text { text: move s })
+                    parts.push(tokenizer.ContentPart.Text { text: move s })
                 }
                 return ("", parts)
             }
             .Both => {
                 if !s.is_empty() {
-                    parts.push(tokenizer.Qwen4ContentPart.Text { text: s.clone() })
+                    parts.push(tokenizer.ContentPart.Text { text: s.clone() })
                 }
                 return (move s, parts)
             }
@@ -614,8 +607,8 @@ priv fn parse_message_content_value(
     if !(ck is .Array) {
         fail Error.BadRequest { msg: "message 'content' must be a string, array, or null" }
     }
-    let want_flat = !(target is .Qwen4Only)
-    let want_qwen4 = !(target is .FlatOnly)
+    let want_flat = !(target is .PartsOnly)
+    let want_parts = !(target is .FlatOnly)
     let text = std.text.Builder.new()
     let arr = content
     while true {
@@ -623,8 +616,8 @@ priv fn parse_message_content_value(
         if part.kind()? is .Str {
             let s = part.as_str()?
             if want_flat { text.push_str(s) }
-            if want_qwen4 && !s.is_empty() {
-                parts.push(tokenizer.Qwen4ContentPart.Text { text: move s })
+            if want_parts && !s.is_empty() {
+                parts.push(tokenizer.ContentPart.Text { text: move s })
             }
             continue
         }
@@ -652,15 +645,15 @@ priv fn parse_message_content_value(
             "text" => {
                 let s = require_span_cursor(part_raw, part_text, "text")?.as_str()?
                 if want_flat { text.push_str(s) }
-                if want_qwen4 && !s.is_empty() {
-                    parts.push(tokenizer.Qwen4ContentPart.Text { text: move s })
+                if want_parts && !s.is_empty() {
+                    parts.push(tokenizer.ContentPart.Text { text: move s })
                 }
             }
             "image_url" => {
                 let iu_cur = require_span_cursor(part_raw, part_image_url, "image_url")?
                 urls.push(iu_cur.field("url")?.as_str()?)
                 if want_flat { text.push_str(core.image_placeholder()) }
-                if want_qwen4 { parts.push(tokenizer.Qwen4ContentPart.Image) }
+                if want_parts { parts.push(tokenizer.ContentPart.Image) }
             }
             _ => fail Error.BadRequest { msg: "expected a text or image_url content part" }
         }
@@ -670,7 +663,7 @@ priv fn parse_message_content_value(
 
 pub struct ParsedChatMessages {
     pub messages: Vec<tokenizer.ChatMessage>
-    pub qwen4_messages: Vec<tokenizer.Qwen4Message>
+    pub part_messages: Vec<tokenizer.PartMessage>
     pub image_urls: Vec<str>
     pub has_tool_history: bool
 }
@@ -683,7 +676,7 @@ priv fn parse_chat_messages_for(
         fail Error.BadRequest { msg: "'messages' must be an array" }
     }
     let messages: Vec<tokenizer.ChatMessage> = []
-    let qwen4_messages: Vec<tokenizer.Qwen4Message> = []
+    let part_messages: Vec<tokenizer.PartMessage> = []
     let image_urls: Vec<str> = []
     let has_tool_history = false
 
@@ -759,7 +752,7 @@ priv fn parse_chat_messages_for(
         match target {
             .Both => {
                 messages.push(tokenizer.ChatMessage { role: role.clone(), content: flat_content })
-                qwen4_messages.push(tokenizer.Qwen4Message {
+                part_messages.push(tokenizer.PartMessage {
                     role,
                     parts,
                     reasoning,
@@ -770,8 +763,8 @@ priv fn parse_chat_messages_for(
             .FlatOnly => {
                 messages.push(tokenizer.ChatMessage { role, content: flat_content })
             }
-            .Qwen4Only => {
-                qwen4_messages.push(tokenizer.Qwen4Message {
+            .PartsOnly => {
+                part_messages.push(tokenizer.PartMessage {
                     role,
                     parts,
                     reasoning,
@@ -781,10 +774,10 @@ priv fn parse_chat_messages_for(
             }
         }
     }
-    if messages.is_empty() && qwen4_messages.is_empty() {
+    if messages.is_empty() && part_messages.is_empty() {
         fail Error.BadRequest { msg: "'messages' must be a non-empty array" }
     }
-    ParsedChatMessages { messages, qwen4_messages, image_urls, has_tool_history }
+    ParsedChatMessages { messages, part_messages, image_urls, has_tool_history }
 }
 
 // ---- Qwen4 XML tool-call body parsing & schema-aware JSON encoding --------
@@ -1013,7 +1006,7 @@ priv fn skip_leading_ascii_ws(s: str) -> u64 ensures { r => r <= s.len() } {
     i
 }
 
-priv fn push_arg_fragment(mut delta: Qwen4StreamDelta, index: u64, frag: str) {
+priv fn push_arg_fragment(mut delta: AssistantStreamDelta, index: u64, frag: str) {
     if frag.is_empty() {
         return
     }
@@ -1032,7 +1025,7 @@ priv fn advance_tool_call_parser(
     mut p: Qwen4ToolStreamParser,
     tools: [ToolSchema],
     is_eof: bool,
-    mut delta: Qwen4StreamDelta,
+    mut delta: AssistantStreamDelta,
 ) {
     while true {
         match p.tc_phase {
@@ -1241,15 +1234,24 @@ pub fn Qwen4ToolStreamParser.push_token(
     tok: tokenizer.Tokenizer,
     id: u32,
     tools: [ToolSchema],
-) -> Qwen4StreamDelta {
-    let delta = Qwen4StreamDelta {}
+) -> AssistantStreamDelta {
+    p.push_piece(tok.vocab, id, tools)
+}
+
+pub fn Qwen4ToolStreamParser.push_piece(
+    mut p: Qwen4ToolStreamParser,
+    tok: tokenizer.Vocabulary,
+    id: u32,
+    tools: [ToolSchema],
+) -> AssistantStreamDelta {
+    let delta = AssistantStreamDelta {}
     match p.state {
         .InThinking => {
             if id == p.ctrl.think_close {
                 delta.reasoning = p.text_dec.flush()
                 p.state = .InContent
             } else {
-                delta.reasoning = p.text_dec.push(tok, id)
+                delta.reasoning = p.text_dec.push_piece(tok, id)
             }
         }
         .InContent => {
@@ -1258,7 +1260,7 @@ pub fn Qwen4ToolStreamParser.push_token(
                 reset_tool_call_state(mut p)
                 p.state = .InToolCall
             } else {
-                delta.content = p.text_dec.push(tok, id)
+                delta.content = p.text_dec.push_piece(tok, id)
             }
         }
         .AfterToolCall => {
@@ -1292,7 +1294,7 @@ pub fn Qwen4ToolStreamParser.push_token(
                 }
                 reset_tool_call_state(mut p)
             } else {
-                let piece = p.tool_dec.push(tok, id)
+                let piece = p.tool_dec.push_piece(tok, id)
                 p.tc_buf.push(piece)
                 advance_tool_call_parser(mut p, tools, false, mut delta)
             }
@@ -1301,8 +1303,8 @@ pub fn Qwen4ToolStreamParser.push_token(
     delta
 }
 
-pub fn Qwen4ToolStreamParser.finish(mut p: Qwen4ToolStreamParser, tools: [ToolSchema]) -> Qwen4StreamDelta {
-    let delta = Qwen4StreamDelta {}
+pub fn Qwen4ToolStreamParser.finish(mut p: Qwen4ToolStreamParser, tools: [ToolSchema]) -> AssistantStreamDelta {
+    let delta = AssistantStreamDelta {}
     match p.state {
         .InThinking => {
             delta.reasoning = p.text_dec.flush()
@@ -1357,6 +1359,7 @@ pub fn encode_chat_response_full_json(
     prompt_tokens: u64,
     completion_tokens: u64,
     cached_tokens: u64 = 0u64,
+    token_ids: Option<Vec<u32>> = .None,
 ) -> str {
     let w = std.json.Writer.with_capacity(256u64 + content.len() + reasoning.len())
     begin_choices(mut w, req_id, created, model_id, "chat.completion")
@@ -1390,6 +1393,7 @@ pub fn encode_chat_response_full_json(
         w.end_array()
     }
     w.end_object()
+    w.field_opt("token_ids", token_ids)
     w.field_str("finish_reason", finish_reason)
     w.end_object()
     w.end_array()

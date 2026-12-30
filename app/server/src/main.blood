@@ -193,17 +193,16 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
             fail core.EngineError.InvalidConfig { msg: "--mtp $n requires --max-batched-tokens greater than $n" }
         }
         n
-    } else { engine.MAX_MTP_DRAFTS }
-    mtp_config.wide_suffix = mtp == .Auto && max_batched_tokens > core.SUFFIX_DRAFTS
+    } else { core.MAX_SPEC_DRAFTS }
+    mtp_config.wide_suffix = !(mtp is .Fixed(_)) && max_batched_tokens > core.SUFFIX_DRAFTS
     let max_concurrent = explicit_concurrent ?? engine.DEFAULT_CONCURRENT
     let engine_cfg = engine.Config {
         max_concurrent,
         host_cache_tokens: 0u64,
         prefix_caching: kv_pool_req.prefix_caching,
         max_num_batched_tokens: max_batched_tokens,
-        mtp_draft_steps: draft_steps,
+        draft_steps,
         dynamic_draft: !(mtp is .Fixed(_)),
-        record_draft_stats: mtp != .Off,
     }
     ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_model, asr_live_model, max_queue, kv_pool_req, explicit_concurrent, engine_cfg, mtp_config, defaults, use_fp8, prefill, draft_model, kv_cache_dtype, offload, image_limit, enable_vision }
 }
@@ -224,7 +223,7 @@ priv fn run_server(
     asr.Backend,
 } fails { core.EngineError } {
     let loaded = try {
-        let probe = core.inspect_model_meta(cfg.model_dir, core.ModelOptions { use_fp8: cfg.use_fp8, enable_vision: cfg.enable_vision })?
+        let probe = core.ModelRunner.inspect_model(cfg.model_dir, core.ModelOptions { use_fp8: cfg.use_fp8, enable_vision: cfg.enable_vision })?
         probe.kv_cache_dtype = cfg.kv_cache_dtype
         let plan = probe.resolve_kv_pool_plan(cfg.kv_pool_req)?
         let engine_cfg = cfg.engine_cfg
@@ -234,10 +233,6 @@ priv fn run_server(
         let seq_cap = plan.max_seq_len.to_u64() * engine_cfg.max_concurrent.to_u64()
         let pool_limit = std.num.min(active_kv_tokens, seq_cap)
         let batch_limit = std.num.min(engine_cfg.max_num_batched_tokens.to_u64(), pool_limit).to_u32()
-        let mtp_config = cfg.mtp_config
-        if !cfg.draft_model.is_empty() && cfg.draft_model != "mtp" && cfg.draft_model != "ngram" {
-            mtp_config.wide_suffix = engine_cfg.max_num_batched_tokens > core.SUFFIX_DRAFTS
-        }
         // Keep the GPU runner on its owning thread while the pool parses the tokenizer.
         let tok_path = std.path.join(cfg.model_dir, "tokenizer.json")
         let (model, tok, model_ms, tok_ms) = scope {
@@ -251,7 +246,7 @@ priv fn run_server(
                 errdefer std.tasks.Task.cancel(move pending)
                 core.LoadedModel.from_meta(
                     move probe, cfg.model_dir, plan.max_seq_len, plan.active_kv_blocks, core.KV_BLOCK_SIZE,
-                    cfg.draft_model, cfg.kv_cache_dtype, cfg.offload, cfg.enable_vision, mtp_config, batch_limit, cfg.prefill,
+                    cfg.draft_model, cfg.kv_cache_dtype, cfg.offload, cfg.enable_vision, cfg.mtp_config, batch_limit, cfg.prefill,
                     plan.gpu_kv_blocks_arg,
                 )?
             }
@@ -264,20 +259,17 @@ priv fn run_server(
             }
             (move model, move tok, model_ms, tok_ms)
         }
-        if model.is_dflash2() {
-            engine_cfg.record_draft_stats = true
-            engine_cfg.mtp_draft_steps = model.dflash2_block_drafts
-        }
+        engine_cfg.record_draft_stats = model.speculative_rounds()
 
         let concurrent_label = if cfg.explicit_concurrent is .Some(n) { "$n" } else { "auto(cap=${engine_cfg.max_concurrent})" }
-        let spec_label = if model.is_dflash2() {
-            "spec=dflash2(block=${model.dflash2_block_drafts + 1u32})"
+        let spec_label = if !model.draft_label.is_empty() {
+            model.draft_label.clone()
         } else if !model.speculative_rounds() {
             "mtp=off"
         } else if engine_cfg.dynamic_draft {
             "mtp=auto"
         } else {
-            "mtp=${engine_cfg.mtp_draft_steps}"
+            "mtp=${engine_cfg.draft_steps}"
         }
         let offload_label = match cfg.offload {
             .Fixed(n) => "$n"

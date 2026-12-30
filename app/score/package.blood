@@ -1,0 +1,9 @@
+Package {
+    name: "score"
+    version: "0.1.0"
+    entry: "score.main"
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "backend_cuda", allow_ffi: true }
+    ]
+}

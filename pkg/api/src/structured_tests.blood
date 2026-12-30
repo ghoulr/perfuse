@@ -80,7 +80,6 @@ test "parse_structured_options handles response_format and forced tool_choice an
 }
 
 test "malformed JSON schema lookahead maps to BadRequest" {
-    let protocol = ChatProtocol.from_kind(.Qwen4XmlTools)
     let tok = make_qwen4_api_test_tokenizer()?
     let vocab = std.sync.Shared.new(grammar.VocabIndex.from_tokenizer(tok, 320u32, [301u32]))
     defer std.sync.Shared.release(move vocab)
@@ -90,7 +89,7 @@ test "malformed JSON schema lookahead maps to BadRequest" {
         schema_json: r#"{"type": "string", "pattern": "^(?=foo"}"#,
     }
     let bad_res = try {
-        let mo = protocol.compile_structured_matcher(bad_spec, [], vocab.share(), tok, false)?
+        let mo = provide { OutputCodec.Qwen4 } { OutputCodec.compile(bad_spec, [], vocab.share(), tok.vocab, false)? }
         if move mo is .Some(bm) { grammar.Matcher.close(move bm) }
         true
     } catch {
@@ -128,8 +127,7 @@ priv fn forced_tool_try_mask(
     xml_body: str,
 ) -> Option<(Vec<ToolSchema>, Vec<u32>)> fails { Error, grammar.Error } {
     let req = parse_chat_request(req_json)?
-    let protocol = ChatProtocol.from_kind(.Qwen4XmlTools)
-    let mo = protocol.compile_structured_matcher(req.constraint, req.tools.view_of(), vocab.share(), tok, false)?
+    let mo = provide { OutputCodec.Qwen4 } { OutputCodec.compile(req.constraint, req.tools.view_of(), vocab.share(), tok.vocab, false)? }
     let .Some(m) = move mo else { fail Error.Internal { msg: "expected forced tool matcher" } }
     defer grammar.Matcher.close(move m)
 
@@ -179,9 +177,8 @@ priv fn forced_tool_compile_rejects_bad_request(
     req_json: [u8],
 ) -> bool fails { Error } {
     let req = parse_chat_request(req_json)?
-    let protocol = ChatProtocol.from_kind(.Qwen4XmlTools)
     try {
-        let mo = protocol.compile_structured_matcher(req.constraint, req.tools.view_of(), vocab.share(), tok, false)?
+        let mo = provide { OutputCodec.Qwen4 } { OutputCodec.compile(req.constraint, req.tools.view_of(), vocab.share(), tok.vocab, false)? }
         if move mo is .Some(m) { grammar.Matcher.close(move m) }
         false
     } catch {
@@ -452,7 +449,6 @@ test "regression A3: forced tool compilation avoids schema_json round-trip while
     let tok = make_qwen4_api_test_tokenizer()?
     let vocab = std.sync.Shared.new(grammar.VocabIndex.from_tokenizer(tok, 320u32, [301u32]))
     defer std.sync.Shared.release(move vocab)
-    let protocol = ChatProtocol.from_kind(.Qwen4XmlTools)
 
     // Auto mode does not retain raw parameters_json, yet extract_tool_defs fallback still works.
     let auto_req: [u8] = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"a","parameters":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}}],"tool_choice":"auto"}"#
@@ -468,7 +464,7 @@ test "regression A3: forced tool compilation avoids schema_json round-trip while
     assert r_fn.tools[1].parameters_json.is_none()
     // Corrupt display schema_json to prove compilation reads retained parameters_json directly without round-tripping.
     r_fn.tools[0].schema_json = "NOT_VALID_JSON"
-    let mo = protocol.compile_structured_matcher(r_fn.constraint, r_fn.tools.view_of(), vocab.share(), tok, false)?
+    let mo = provide { OutputCodec.Qwen4 } { OutputCodec.compile(r_fn.constraint, r_fn.tools.view_of(), vocab.share(), tok.vocab, false)? }
     assert mo.is_some()
     if move mo is .Some(m) { grammar.Matcher.close(move m) }
 }
@@ -481,8 +477,7 @@ priv fn structured_matcher_accepts(
     seq: [u32],
 ) -> bool fails { Error, grammar.Error } {
     let req = parse_chat_request(req_json)?
-    let protocol = ChatProtocol.from_kind(.Qwen4XmlTools)
-    let mo = protocol.compile_structured_matcher(req.constraint, req.tools.view_of(), vocab.share(), tok, enable_thinking)?
+    let mo = provide { OutputCodec.Qwen4 } { OutputCodec.compile(req.constraint, req.tools.view_of(), vocab.share(), tok.vocab, enable_thinking)? }
     let .Some(m) = move mo else { fail Error.Internal { msg: "expected structured matcher" } }
     defer grammar.Matcher.close(move m)
     let words = m.mask_words().to_u64()

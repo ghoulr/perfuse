@@ -1,0 +1,104 @@
+namespace api
+
+// A byte alphabet in reverse order so neither encoding nor decoding can
+// accidentally use the loopback fixture's ByteLevel tokenizer.
+priv layer ReverseBytes: tokenizer.Encoding {
+    fn append(text: str, allow_special: bool, mut out: Vec<u32>) {
+        let bytes: [u8] = text
+        for byte in bytes { out.push(255u32 - byte.to_u32()) }
+    }
+}
+
+priv layer RoleLines: PromptFormatter needs { tokenizer.Encoding } {
+    fn messages() -> MessageTarget { .FlatOnly }
+    fn format(request: ChatRequest, tools_json: [str]) -> tokenizer.EncodedChat {
+        let ids: Vec<u32> = []
+        let hints: Vec<u64> = []
+        for msg in request.messages {
+            tokenizer.Encoding.append("${msg.role}: ${msg.content}\n", false, mut ids)
+            hints.push(ids.len())
+        }
+        tokenizer.Encoding.append("assistant: ", false, mut ids)
+        tokenizer.EncodedChat { token_ids: move ids, prefix_hints: move hints }
+    }
+}
+
+// Separate reasoning at a literal pipe. Raw completions preserve the pipe.
+priv layer PipeReasoning: OutputCodec {
+    fn start(vocab: tokenizer.Vocabulary, options: StreamOptions) -> OutputState {
+        let state = OutputState.new()
+        if options.is_chat && options.enable_thinking { state.phase = 1u32 }
+        state
+    }
+    fn push(mut state: OutputState, vocab: tokenizer.Vocabulary, id: u32, tools: [ToolSchema]) -> AssistantStreamDelta {
+        let piece = state.decoder.push_piece(vocab, id)
+        if state.phase == 0u32 { return AssistantStreamDelta { content: move piece } }
+        if piece == "|" {
+            state.phase = 0u32
+            return AssistantStreamDelta {}
+        }
+        AssistantStreamDelta { reasoning: move piece }
+    }
+}
+
+test "independent language adapters serve chat SSE and raw completions through the HTTP worker pool" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, asr.Disabled } {
+        let fix = loopback_fixture_new(make_test_tokenizer()?)?
+        defer loopback_fixture_close(move fix)
+        let ok = scope {
+            let server = fork {
+                let pieces: Vec<Vec<u8>> = []
+                for i in 0u32..256u32 { pieces.push([(255u32 - i).to_u8()]) }
+                let vocab = tokenizer.Vocabulary.from_pieces(move pieces)?
+                provide { ReverseBytes, RoleLines, PipeReasoning } {
+                    loopback_run_with_adapters(fix, TestLlmServerOpts { model_id: "lines" }, vocab)
+                }
+            }
+            let actor = fork {
+                let wake = fix.handle.share()
+                defer wake.release()
+                let count = 0u64
+                while true {
+                    let .Ok(req) = try fix.cmd_ch.recv() else { break }
+                    let text = std.bytes.Bytes.new()
+                    for id in req.prompt_ids { text.push_byte((255u32 - id).to_u8()) }
+                    let expected: [u8] = if count == 0u64 { b"user: hi\nassistant: " } else { b"raw" }
+                    assert text.view_of() == expected
+                    if count == 0u64 {
+                        assert req.prefix_hints == [9u64]
+                    } else {
+                        assert req.prefix_hints.is_empty()
+                    }
+                    let reply: [u8] = "x|好"
+                    for b in reply {
+                        let _ = req.tx.try_send(engine.TokenEvent.Token { id: 255u32 - b.to_u32() })
+                    }
+                    let _ = req.tx.try_send(engine.TokenEvent.Done { reason: .Stop, completion_tokens: reply.len() })
+                    engine.Request.drop_unused(move req)
+                    wake.wake()
+                    count += 1u64
+                }
+                count
+            }
+            let result = try {
+                let chat: [u8] = r#"{"model":"lines","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high","stream":true}"#
+                let stream = test_post(fix.port, "/v1/chat/completions", "application/json", chat)?
+                let frames = parse_sse_frames(stream.body.view_of())?
+                assert frames[0].contains(r#""reasoning_content":"x""#)
+                assert frames[1].contains(r#""content":"好""#)
+                assert frames[frames.len() - 1u64] == "[DONE]"
+                let raw: [u8] = r#"{"model":"lines","prompt":"raw"}"#
+                let resp = test_post(fix.port, "/v1/completions", "application/json", raw)?
+                std.json.Cursor.new(resp.body.view_of()).field("choices")?.index(0u64)?.field("text")?.as_str()? == "x|好"
+            } catch {
+                _ => { std.sys.Stdio.eprintln("HTTP adapter test failed"); false }
+            }
+            loopback_shutdown(fix)
+            let served = std.tasks.Task.join(move server)
+            let count = std.tasks.Task.join_ok<u64>(move actor)
+            result && served.is_ok() && count == 2u64
+        }
+        assert ok
+        loopback_assert_no_leaked_flights(fix)
+    }
+}

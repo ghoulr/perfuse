@@ -1,107 +1,59 @@
 namespace api
 
-/// Model-agnostic chat protocol adapter bridging OpenAI wire requests, tokenizer
-/// formatting, structured output grammars, and incremental assistant output parsing.
-@derive(Copy, Eq, Show)
-pub struct ChatProtocol {
-    pub kind: core.ChatProtocolKind
-    pub vl: bool = false
+pub bundle Language = { tokenizer.Encoding, PromptFormatter, OutputCodec }
+
+/// The formatter chooses the message representation before parsing the HTTP body.
+/// Use tokenizer.Encoding.append for each data or control segment.
+pub shareable service PromptFormatter {
+    fn messages() -> MessageTarget { .PartsOnly }
+    fn supports_tools() -> bool { false }
+    fn format(request: ChatRequest, tools_json: [str]) -> tokenizer.EncodedChat fails { Error }
 }
 
-pub fn ChatProtocol.from_meta(meta: core.ModelMeta) -> ChatProtocol {
-    let caps = meta.capabilities()
-    ChatProtocol { kind: caps.chat_protocol, vl: caps.has_vision }
-}
-
-pub fn ChatProtocol.from_kind(kind: core.ChatProtocolKind, vl: bool = false) -> ChatProtocol {
-    ChatProtocol { kind, vl }
-}
-
-pub fn ChatProtocol.supports_tools(p: ChatProtocol) -> bool {
-    match p.kind {
-        .Qwen3ChatML => false
-        .Qwen4XmlTools => true
+pub layer PromptFormatter.Qwen3(vl: bool): PromptFormatter needs { tokenizer.Encoding } {
+    fn messages() -> MessageTarget { .FlatOnly }
+    fn format(request: ChatRequest, tools_json: [str]) -> tokenizer.EncodedChat {
+        tokenizer.format_qwen3(request.messages.view_of(), .{ enable_thinking: request.enable_thinking, vl })
     }
 }
 
-priv fn encode_chat_with_tools_json(
-    p: ChatProtocol,
-    tok: tokenizer.Tokenizer,
-    token_cache: tokenizer.TokenCache,
-    chat_req: ChatRequest,
-    tools_json: [str],
-) -> tokenizer.EncodedChat fails { Error } {
-    match p.kind {
-        .Qwen3ChatML => {
-            tokenizer.encode_chat_qwen3_cached_with_hints(
-                token_cache,
-                tok,
-                chat_req.messages.view_of(),
-                tokenizer.Qwen3EncodeOptions { enable_thinking: chat_req.enable_thinking, vl: p.vl },
-            )
-        }
-        .Qwen4XmlTools => {
-            try {
-                tokenizer.encode_chat_qwen4_cached_with_hints(
-                    token_cache,
-                    tok,
-                    chat_req.qwen4_messages.view_of(),
-                    tools_json,
-                    tokenizer.Qwen4EncodeOptions {
-                        effort: chat_req.reasoning_effort,
-                        preserve_thinking: chat_req.preserve_thinking,
-                        add_generation_prompt: true,
-                    },
-                )?
-            } catch {
-                e => fail Error.BadRequest { msg: "$e" }
-            }
+pub layer PromptFormatter.Qwen4: PromptFormatter needs { tokenizer.Encoding } {
+    fn supports_tools() -> bool { true }
+    fn format(request: ChatRequest, tools_json: [str]) -> tokenizer.EncodedChat fails { Error } {
+        try {
+            tokenizer.format_qwen4(request.part_messages.view_of(), tools_json, .{
+                effort: request.reasoning_effort,
+                preserve_thinking: request.preserve_thinking,
+            })?
+        } catch {
+            e => fail Error.BadRequest { msg: "$e" }
         }
     }
 }
 
-priv fn has_active_tools(p: ChatProtocol, chat_req: ChatRequest) -> bool {
-    p.supports_tools() && !chat_req.tools.is_empty() && chat_req.tool_choice.enables_tools()
-}
-
-pub fn ChatProtocol.encode_chat(
-    p: ChatProtocol,
-    tok: tokenizer.Tokenizer,
-    token_cache: tokenizer.TokenCache,
-    chat_req: ChatRequest,
-) -> tokenizer.EncodedChat fails { Error } {
-    let tools_json: Vec<str> = []
-    if has_active_tools(p, chat_req) {
-        tools_json = Vec.with_capacity(chat_req.tools.len())
-        for t in chat_req.tools {
-            tools_json.push(t.schema_json.clone())
-        }
-    }
-    encode_chat_with_tools_json(p, tok, token_cache, chat_req, tools_json.view_of())?
-}
-
-/// Encodes `chat_req` while moving display `schema_json` out into a transient buffer and
-/// clearing retained `parameters_json` so in-flight requests do not retain prompt/schema strings.
-priv fn encode_chat_releasing_tools(
-    p: ChatProtocol,
-    tok: tokenizer.Tokenizer,
-    token_cache: tokenizer.TokenCache,
-    mut chat_req: ChatRequest,
-) -> tokenizer.EncodedChat fails { Error } {
-    let active_tools = has_active_tools(p, chat_req)
-    let tools_json: Vec<str> = if active_tools { Vec.with_capacity(chat_req.tools.len()) } else { [] }
-    for t in mut chat_req.tools {
+/// Move display schemas into the formatter and keep only runtime argument types on flights.
+priv fn encode_chat_releasing_tools(mut request: ChatRequest, active: bool) -> tokenizer.EncodedChat
+    needs { PromptFormatter } fails { Error }
+{
+    let tools_json: Vec<str> = if active { Vec.with_capacity(request.tools.len()) } else { [] }
+    for t in mut request.tools {
         t.parameters_json = .None
-        if active_tools {
+        if active {
             tools_json.push(std.mem.replace(mut t.schema_json, ""))
         } else {
             t.schema_json = ""
         }
     }
-    encode_chat_with_tools_json(p, tok, token_cache, chat_req, tools_json.view_of())?
+    PromptFormatter.format(request, tools_json.view_of())?
 }
 
-/// Incremental assistant output delta emitted by protocol-specific stream parsers.
+@derive(Copy)
+pub struct StreamOptions {
+    pub is_chat: bool = true
+    pub enable_thinking: bool = false
+    pub parse_tools: bool = false
+}
+
 pub struct AssistantStreamDelta {
     pub reasoning: str = ""
     pub content: str = ""
@@ -109,147 +61,99 @@ pub struct AssistantStreamDelta {
     pub completed_tool_calls: u64 = 0u64
 }
 
-/// Protocol-specific incremental assistant stream parser.
-pub enum AssistantStreamParser {
-    Qwen4 { parser: Qwen4ToolStreamParser }
+/// Owned by one flight, including during cancellation and deferred replies.
+pub struct OutputState {
+    pub decoder: tokenizer.StreamDecoder = tokenizer.StreamDecoder.new(true)
+    pub req_seq: u64 = 0u64
+    pub incomplete_tool_call: bool = false
+    pub buffer: str = ""
+    pub phase: u32 = 0u32
+    priv xml: Option<Qwen4ToolStreamParser> = .None
 }
 
-priv fn assistant_delta_from_qwen4(move d: Qwen4StreamDelta) -> AssistantStreamDelta {
-    let Qwen4StreamDelta { reasoning, content, tool_calls, completed_tool_calls } = move d
-    AssistantStreamDelta {
-        reasoning: move reasoning,
-        content: move content,
-        tool_calls: move tool_calls,
-        completed_tool_calls,
+pub fn OutputState.new() -> OutputState { OutputState {} }
+
+/// The codec owns both sides of the output language: constrained generation
+/// and token-by-token parsing. Defaults implement plain UTF-8 and JSON.
+pub shareable service OutputCodec {
+    fn supports_tools() -> bool { false }
+    fn start(vocab: tokenizer.Vocabulary, options: StreamOptions) -> OutputState fails { Error } {
+        OutputState {}
+    }
+    fn push(mut state: OutputState, vocab: tokenizer.Vocabulary, id: u32, tools: [ToolSchema]) -> AssistantStreamDelta {
+        AssistantStreamDelta { content: state.decoder.push_piece(vocab, id) }
+    }
+    fn finish(mut state: OutputState, tools: [ToolSchema]) -> AssistantStreamDelta {
+        AssistantStreamDelta { content: state.decoder.flush() }
+    }
+    fn compile(
+        spec: StructuredConstraintSpec,
+        tools: [ToolSchema],
+        move index: std.sync.Shared<grammar.VocabIndex>,
+        vocab: tokenizer.Vocabulary,
+        enable_thinking: bool,
+    ) -> Option<grammar.Matcher> fails { Error } {
+        compile_json_structured_matcher(spec, move index, false, 0u32)?
     }
 }
 
-pub fn AssistantStreamParser.set_req_seq(mut p: AssistantStreamParser, req_seq: u64) {
-    match move p {
-        .Qwen4 { parser } => {
-            let inner = move parser
-            inner.set_req_seq(req_seq)
-            p = AssistantStreamParser.Qwen4 { parser: move inner }
+pub layer OutputCodec.Text: OutputCodec {}
+
+priv fn qwen4_controls(vocab: tokenizer.Vocabulary) -> tokenizer.Qwen4ControlIds fails { Error } {
+    let .Some(ctrl) = vocab.qwen4_control_ids() else {
+        fail Error.Internal { msg: "tokenizer is missing required Qwen4 control tokens" }
+    }
+    ctrl
+}
+
+pub layer OutputCodec.Qwen4: OutputCodec {
+    fn supports_tools() -> bool { true }
+
+    fn start(vocab: tokenizer.Vocabulary, options: StreamOptions) -> OutputState fails { Error } {
+        if !options.parse_tools && !options.enable_thinking { return OutputState {} }
+        OutputState { xml: .Some(Qwen4ToolStreamParser.new(qwen4_controls(vocab)?, options, 0u64)) }
+    }
+
+    fn push(mut state: OutputState, vocab: tokenizer.Vocabulary, id: u32, tools: [ToolSchema]) -> AssistantStreamDelta {
+        let .Some(parser) = std.mem.replace(mut state.xml, .None) else {
+            return AssistantStreamDelta { content: state.decoder.push_piece(vocab, id) }
         }
+        parser.set_req_seq(state.req_seq)
+        let delta = parser.push_piece(vocab, id, tools)
+        state.incomplete_tool_call = parser.has_incomplete_tool_call()
+        state.xml = .Some(move parser)
+        delta
     }
-}
 
-pub fn AssistantStreamParser.has_incomplete_tool_call(p: AssistantStreamParser) -> bool {
-    match p {
-        .Qwen4 { parser } => parser.has_incomplete_tool_call()
-    }
-}
-
-pub fn AssistantStreamParser.push_token(
-    mut p: AssistantStreamParser,
-    tok: tokenizer.Tokenizer,
-    id: u32,
-    tools: [ToolSchema],
-) -> AssistantStreamDelta {
-    match move p {
-        .Qwen4 { parser } => {
-            let inner = move parser
-            let delta = assistant_delta_from_qwen4(inner.push_token(tok, id, tools))
-            p = AssistantStreamParser.Qwen4 { parser: move inner }
-            delta
+    fn finish(mut state: OutputState, tools: [ToolSchema]) -> AssistantStreamDelta {
+        let .Some(parser) = std.mem.replace(mut state.xml, .None) else {
+            return AssistantStreamDelta { content: state.decoder.flush() }
         }
+        let delta = parser.finish(tools)
+        state.incomplete_tool_call = parser.has_incomplete_tool_call()
+        delta
     }
-}
 
-pub fn AssistantStreamParser.finish(
-    mut p: AssistantStreamParser,
-    tools: [ToolSchema],
-) -> AssistantStreamDelta {
-    match move p {
-        .Qwen4 { parser } => {
-            let inner = move parser
-            let delta = assistant_delta_from_qwen4(inner.finish(tools))
-            p = AssistantStreamParser.Qwen4 { parser: move inner }
-            delta
+    fn compile(
+        spec: StructuredConstraintSpec,
+        tools: [ToolSchema],
+        move index: std.sync.Shared<grammar.VocabIndex>,
+        vocab: tokenizer.Vocabulary,
+        enable_thinking: bool,
+    ) -> Option<grammar.Matcher> fails { Error } {
+        if spec is .None || (!enable_thinking && (spec is .JsonObject | .JsonSchema { .. })) {
+            return compile_json_structured_matcher(spec, move index, false, 0u32)?
         }
-    }
-}
-
-@derive(Copy)
-pub struct StreamOptions {
-    pub enable_thinking: bool = false
-    pub parse_tools: bool = false
-}
-
-pub fn ChatProtocol.prepare_stream_parser(
-    p: ChatProtocol,
-    tok: tokenizer.Tokenizer,
-    options: StreamOptions,
-    req_seq: u64 = 0u64,
-) -> Option<AssistantStreamParser> fails { Error } {
-    match p.kind {
-        .Qwen3ChatML => .None
-        .Qwen4XmlTools => {
-            if !options.parse_tools && !options.enable_thinking {
-                return .None
+        let ctrl = try { qwen4_controls(vocab)? } catch {
+            err => {
+                std.sync.Shared.release(move index)
+                fail err
             }
-            let .Some(ctrl) = tok.qwen4_control_ids() else {
-                fail Error.Internal {
-                    msg: "tokenizer is missing required Qwen4 control tokens",
-                }
-            }
-            .Some(AssistantStreamParser.Qwen4 {
-                parser: Qwen4ToolStreamParser.new(ctrl, options, req_seq),
-            })
         }
-    }
-}
-
-pub fn ChatProtocol.compile_structured_matcher(
-    p: ChatProtocol,
-    spec: StructuredConstraintSpec,
-    tools: [ToolSchema],
-    move vocab: std.sync.Shared<grammar.VocabIndex>,
-    tok: tokenizer.Tokenizer,
-    enable_thinking: bool,
-) -> Option<grammar.Matcher> fails { Error } {
-    match p.kind {
-        .Qwen3ChatML => {
-            compile_json_structured_matcher(spec, move vocab, false, 0u32)?
-        }
-        .Qwen4XmlTools => {
-            match spec {
-                .None => {
-                    std.sync.Shared.release(move vocab)
-                    .None
-                }
-                .JsonObject | .JsonSchema { .. } => {
-                    if enable_thinking {
-                        let .Some(ctrl) = tok.qwen4_control_ids() else {
-                            std.sync.Shared.release(move vocab)
-                            fail Error.Internal {
-                                msg: "tokenizer is missing required Qwen4 control tokens",
-                            }
-                        }
-                        compile_json_structured_matcher(spec, move vocab, true, ctrl.think_close)?
-                    } else {
-                        compile_json_structured_matcher(spec, move vocab, false, 0u32)?
-                    }
-                }
-                .ToolRequired => {
-                    let .Some(ctrl) = tok.qwen4_control_ids() else {
-                        std.sync.Shared.release(move vocab)
-                        fail Error.Internal {
-                            msg: "tokenizer is missing required Qwen4 tool-call control tokens",
-                        }
-                    }
-                    compile_qwen4_tool_matcher(tools, .None, move vocab, ctrl, enable_thinking)?
-                }
-                .ToolFunction { name } => {
-                    let .Some(ctrl) = tok.qwen4_control_ids() else {
-                        std.sync.Shared.release(move vocab)
-                        fail Error.Internal {
-                            msg: "tokenizer is missing required Qwen4 tool-call control tokens",
-                        }
-                    }
-                    compile_qwen4_tool_matcher(tools, .Some(name.clone()), move vocab, ctrl, enable_thinking)?
-                }
-            }
+        match spec {
+            .ToolRequired => compile_qwen4_tool_matcher(tools, .None, move index, ctrl, enable_thinking)?
+            .ToolFunction { name } => compile_qwen4_tool_matcher(tools, .Some(name.clone()), move index, ctrl, enable_thinking)?
+            _ => compile_json_structured_matcher(spec, move index, true, ctrl.think_close)?
         }
     }
 }
