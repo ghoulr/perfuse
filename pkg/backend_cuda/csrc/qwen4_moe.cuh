@@ -9,7 +9,7 @@
 namespace qwen4 {
 
 constexpr int MOE_GROUPED_BM = 32;
-constexpr int MOE_GROUPED_MIN_TOKENS = 16;
+constexpr int MOE_GROUPED_MIN_TOKENS = 6;
 constexpr int MOE_GROUPED_MAX_CHUNK_TOKENS = 4096;
 constexpr size_t MOE_GROUPED_DOWN_LIMIT = 32ULL * 1024 * 1024;
 constexpr int MOE_GROUPED_DOWN_SLICE = 512;
