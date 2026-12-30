@@ -257,6 +257,15 @@ inline void project_exact(cudaStream_t stream, const Matrix& m, int rows, int in
 template<class Out>
 inline void project_wide_exact(cudaStream_t stream, const Matrix& m, int rows, int inputs,
                                const fp16* x, Out* y, const Workspace& ws) {
+    if (m.fitq.data) {
+        if (m.fitq.inputs != inputs || m.fitq.outputs != m.outputs) {
+            throw std::runtime_error("FITQ wide projection dimension mismatch");
+        }
+        fitq::project(stream, m.fitq, rows, m.outputs, x, y,
+                      ws.input.ptr, ws.input.bytes, false,
+                      ws.partial.ptr, ws.partial.bytes);
+        return;
+    }
     using wide_verify::project_exact;
     static_assert(extra_partials >= wide_verify::ROWS * 65536);
 #ifdef PERFUSE_SM120

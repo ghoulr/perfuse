@@ -788,7 +788,8 @@ __global__ void gather_block_embeds_kernel(
     uint32_t mask_token_id,
     __nv_bfloat16* __restrict__ out_embeds,
     int block_size,
-    int H
+    int H,
+    const __half* __restrict__ embed_scales = nullptr
 ) {
     const int row = blockIdx.x;
     const int b = row / block_size;
@@ -796,9 +797,17 @@ __global__ void gather_block_embeds_kernel(
     const uint32_t tok = (j == 0) ? d_anchor_tokens[b] : mask_token_id;
     __nv_bfloat16* dst = out_embeds + static_cast<size_t>(row) * H;
     const T* src = embed_table + static_cast<size_t>(tok) * H;
+    float s = 0.0f;
+    if constexpr (std::is_same_v<T, uint8_t>) {
+        s = __half2float(embed_scales[tok]);
+    }
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
         if constexpr (std::is_same_v<T, __nv_bfloat16>) {
             dst[i] = src[i];
+        } else if constexpr (std::is_same_v<T, uint8_t>) {
+            // Round through FP16 to match materialized FP16 embed_tokens bit-for-bit.
+            const __half h = __float2half(s * static_cast<float>(static_cast<int>(src[i]) - 128));
+            dst[i] = __float2bfloat16(__half2float(h));
         } else {
             dst[i] = __float2bfloat16(__half2float(src[i]));
         }
@@ -2045,14 +2054,15 @@ struct DFlash2Engine {
     // ========================================================================
 
     // Convenience helper to build [B * block_size, H] BF16 embeddings for [anchor, MASK, ..., MASK]
-    // from target embed_tokens (FP16 or BF16).
+    // from target embed_tokens (FP16, BF16, or FITQ int8row U8 + FP16 scales).
     template <typename T>
     void gather_block_embeds(
         cudaStream_t stream,
         const T* d_embed_table,
         const uint32_t* d_anchor_tokens,
         int B,
-        __nv_bfloat16* d_out_block_embeds
+        __nv_bfloat16* d_out_block_embeds,
+        const __half* d_embed_scales = nullptr
     ) const {
         if (B <= 0) return;
         const int M = B * cfg.block_size;
@@ -2062,7 +2072,8 @@ struct DFlash2Engine {
             static_cast<uint32_t>(cfg.mask_token_id),
             d_out_block_embeds,
             cfg.block_size,
-            cfg.hidden_size
+            cfg.hidden_size,
+            d_embed_scales
         );
         check_cuda(cudaGetLastError(), "gather_block_embeds_kernel");
     }

@@ -31,6 +31,19 @@ shareable extern service CudaFfi {
     fn configure_draft(handle: u64, vocab_size: u32) -> i32 = "perfuse_cuda_configure_draft"
     fn configure_exl3(handle: u64) -> i32 = "perfuse_cuda_configure_exl3"
     fn configure_qwen4(handle: u64, config: core.Qwen4Config, model_dir: [u8]) -> i32 = "perfuse_cuda_configure_qwen4"
+    fn configure_fitq(handle: u64) -> i32 = "perfuse_cuda_configure_fitq"
+    fn fitq_matrix(
+        handle: u64,
+        name: [u8],
+        sign: [u8],
+        inputs: u32,
+        outputs: u32,
+        words: u32,
+        rot_in: u32,
+        rot_out: u32,
+        unit: f32,
+    ) -> i32 = "perfuse_cuda_fitq_matrix"
+    fn fitq_table(handle: u64, path: [u8]) -> i32 = "perfuse_cuda_fitq_table"
     fn configure_qwen4_mtp_policy(handle: u64, ngram_size: u32, ngram_window: u32, vocab_blocks: u32, wide_suffix: u32) -> i32 = "perfuse_cuda_configure_qwen4_mtp_policy"
     fn configure_dflash2(handle: u64, config: core.DFlash2Config, ngram_size: u32, ngram_window: u32, wide_suffix: u32) -> i32 = "perfuse_cuda_configure_dflash2"
     fn load_dflash2_weight(
@@ -248,20 +261,15 @@ priv fn cuda_status(code: i32) -> i32 needs { CudaFfi } fails { core.EngineError
     code
 }
 
-priv fn check_quantization(raw: str, fp8: u8) fails { core.EngineError } {
-    if raw.is_empty() { return }
+priv fn check_quantization(raw: str, fp8: u8) -> core.QuantizationKind fails { core.EngineError } {
+    if raw.is_empty() { return .None }
     if fp8 != 0u8 {
         fail core.EngineError.InvalidConfig { msg: "--fp8 cannot be combined with prequantized weights" }
     }
-    try {
-        let q = std.json.Cursor.new(raw)
-        let method = q.field("quant_method")?.as_str()?
-        if method != "exl3" {
-            fail core.EngineError.InvalidConfig { msg: "unsupported quantization method: $method" }
-        }
-    } catch {
-        std.json.Bad { .. } => fail core.EngineError.InvalidConfig { msg: "invalid quantization_config" }
-        _ => ?
+    let kind = core.parse_quantization_config(raw)?
+    match kind {
+        .None | .Exl3 | .Fitq(_) => kind
+        .Other(method) => fail core.EngineError.InvalidConfig { msg: "unsupported quantization method: $method" }
     }
 }
 
@@ -287,17 +295,23 @@ priv fn report_memory(handle: u64) needs { CudaFfi, std.sys.Stdio } fails { core
 
 priv layer QwenWeights: core.QwenLoader needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
     fn init_model(meta: core.ModelMeta) -> u64 fails { core.EngineError } {
-        check_quantization(meta.quantization_config, meta.config.use_fp8)?
+        let quant = check_quantization(meta.quantization_config, meta.config.use_fp8)?
+        if quant is .Fitq(_) && meta.qwen4.is_none() {
+            fail core.EngineError.InvalidConfig { msg: "FITQ quantization requires a Qwen4 model" }
+        }
         let handle = 0u64
         check_cuda(CudaFfi.create(meta.config, mut handle))?
         errdefer CudaFfi.destroy(handle)
-        if !meta.quantization_config.is_empty() && CudaFfi.configure_exl3(handle) != 0i32 {
+        if quant is .Exl3 && CudaFfi.configure_exl3(handle) != 0i32 {
             fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
         }
         if meta.qwen4 is .Some(q4) {
             if CudaFfi.configure_qwen4(handle, q4, meta.model_dir) != 0i32 {
                 fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
             }
+        }
+        if quant is .Fitq(_) && CudaFfi.configure_fitq(handle) != 0i32 {
+            fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
         }
         if meta.kv_cache_dtype != .Fp16 {
             if CudaFfi.configure_kv_cache_dtype(handle, meta.kv_cache_dtype.code()) != 0i32 {
@@ -381,6 +395,28 @@ priv layer QwenWeights: core.QwenLoader needs { CudaFfi, std.sys.Stdio, std.sys.
 
     fn load_dflash2_weight(handle: u64, name: [u8], dtype: core.DType, shape: [i64], data: [u8]) fails { core.EngineError } {
         check_cuda(CudaFfi.load_dflash2_weight(handle, name, dtype.code(), shape, data))?
+    }
+
+    fn fitq_matrix(
+        handle: u64,
+        name: [u8],
+        sign: [u8],
+        inputs: u32,
+        outputs: u32,
+        words: u32,
+        rot_in: u32,
+        rot_out: u32,
+        unit: f32,
+    ) fails { core.EngineError } {
+        if CudaFfi.fitq_matrix(handle, name, sign, inputs, outputs, words, rot_in, rot_out, unit) != 0i32 {
+            fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
+        }
+    }
+
+    fn fitq_table(handle: u64, path: [u8]) fails { core.EngineError } {
+        if CudaFfi.fitq_table(handle, path) != 0i32 {
+            fail core.EngineError.InvalidConfig { msg: fetch_last_error() }
+        }
     }
 
     fn load_weight(handle: u64, name: [u8], dtype: core.DType, shape: [i64], data: [u8]) fails { core.EngineError } {

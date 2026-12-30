@@ -39,21 +39,55 @@ pub struct Tokenizer {
     pub vocab: Vocabulary
     priv byte_to_id: Vec<u32>
     priv merges: Map<u64, MergeRule>
+    priv tiktoken_ranks: Map<Vec<u8>, u32>
+    priv max_rank_len: u64 = 0u64
     priv vocab_fingerprint: u64
     priv pretokenize_marks: bool = false
 }
 
 @overflow(wrap)
-priv fn fnv1a_bytes(bs: [u8]) -> u64 {
-    let h = 14695981039346656037u64
+priv fn fnv1a_update(seed: u64, bs: [u8]) -> u64 {
+    let h = seed
     for b in bs {
         h = (h ^ b.to_u64()) * 1099511628211u64
     }
     h
 }
 
+priv fn fnv1a_bytes(bs: [u8]) -> u64 {
+    fnv1a_update(14695981039346656037u64, bs)
+}
+
 priv fn pack_pair(a: u32, b: u32) -> u64 {
     (a.to_u64() << 32u64) | b.to_u64()
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } fails { core.EngineError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail core.EngineError.Io { msg: "failed to check $path: $e" }
+    }
+}
+
+/// Loads a tokenizer from `dir`, preferring `tokenizer.json` and falling back
+/// to `tiktoken.model` + `tokenizer_config.json` when `tokenizer.json` is absent.
+pub fn Tokenizer.from_dir(dir: str) -> Tokenizer needs { std.sys.Fs } fails { core.EngineError } {
+    let json_path = std.path.join(dir, "tokenizer.json")
+    if file_exists(json_path)? {
+        return Tokenizer.from_file(json_path)?
+    }
+    let tiktoken_path = std.path.join(dir, "tiktoken.model")
+    let config_path = std.path.join(dir, "tokenizer_config.json")
+    let has_tiktoken = file_exists(tiktoken_path)?
+    let has_config = file_exists(config_path)?
+    if has_tiktoken && has_config {
+        return load_qwen4_tiktoken_files(tiktoken_path, config_path)?
+    }
+    if has_tiktoken {
+        fail core.EngineError.Io { msg: "missing tokenizer_config.json alongside tiktoken.model in $dir" }
+    }
+    fail core.EngineError.Io { msg: "missing tokenizer.json (or tiktoken.model + tokenizer_config.json) in $dir" }
 }
 
 pub fn Tokenizer.from_file(path: str) -> Tokenizer needs { std.sys.Fs } fails { core.EngineError } {
@@ -258,7 +292,7 @@ pub fn Tokenizer.from_json_bytes(raw: [u8]) -> Tokenizer fails { core.EngineErro
 
     let vocab_fingerprint = fnv1a_bytes(raw)
     let vocab = Vocabulary { id_to_bytes, is_special, added_tokens }
-    Tokenizer { vocab, byte_to_id, merges, vocab_fingerprint, pretokenize_marks }
+    Tokenizer { vocab, byte_to_id, merges, tiktoken_ranks: Map.new(), vocab_fingerprint, pretokenize_marks }
 }
 
 pub fn Tokenizer.vocab_size(t: Tokenizer) -> u64 {
@@ -311,6 +345,10 @@ priv const BPE_DELETED: u32 = 0xFFFFFFFEu32
 priv fn bpe_encode_piece(t: Tokenizer, piece: [u8], mut out: Vec<u32>)
     requires piece.len() > 0 && piece.len() <= BPE_DELETED.to_u64()
 {
+    if !t.tiktoken_ranks.is_empty() {
+        bpe_encode_tiktoken_piece(t, piece, mut out)
+        return
+    }
     let n = piece.len()
     if n == 1u64 {
         out.push(t.byte_to_id[piece[0].to_u64()])

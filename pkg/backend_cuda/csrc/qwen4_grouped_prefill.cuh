@@ -839,7 +839,8 @@ inline void run_layer_grouped_prefill(
                     }
                     expand_streams_kernel<<<ct, 256, 0, st.stream>>>(
                         st.embed_tokens.template as<fp16>(), chunk_meta.tokens, prev_tokens_dev,
-                        cur_streams, HC, H);
+                        cur_streams, HC, H,
+                        st.embed_tokens_q.template as<uint8_t>(), st.embed_tokens_scales.template as<fp16>());
                     check_grouped_cuda(cudaGetLastError(), "expand_streams_kernel(grouped)");
                     if (eng.qsa_pos_cache.ptr) {
                         qwen4_kv::qsa_record_positions_kernel<<<(ct + 255) / 256, 256, 0, st.stream>>>(
@@ -912,10 +913,7 @@ inline void run_layer_grouped_prefill(
                         const uint16_t* ple_in = eng.d_ple_packed[slot_idx].template as<uint16_t>() +
                             static_cast<size_t>(global_t0) * ple_row_u16;
                         const auto ple = eng.ple_view(static_cast<size_t>(ct), eng.stage_scratch.ptr);
-                        ple_dequant_kernel<<<ct * eng.ngram.num_heads, eng.ngram.head_dim, 0, st.stream>>>(
-                            ple_in, eng.ngram.head_bias.template as<fp16>(), ple.emb,
-                            eng.ngram.num_heads, eng.ngram.head_dim, eng.ngram.row_words, eng.ngram.bits_k);
-                        check_grouped_cuda(cudaGetLastError(), "ple_dequant_kernel(grouped)");
+                        qwen4::launch_ple_decode(st.stream, ple_in, eng.ngram, ple.emb, ct);
 
                         eng.run_ple_projections(st, ple, ct, chunk_decode_math);
 

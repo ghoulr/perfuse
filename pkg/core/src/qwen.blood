@@ -19,6 +19,22 @@ pub service QwenLoader {
     fn load_dflash2_weight(_handle: u64, _name: [u8], _dtype: DType, _shape: [i64], _data: [u8]) fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "DFlash2 speculative decoding requires the CUDA backend" }
     }
+    fn fitq_matrix(
+        _handle: u64,
+        _name: [u8],
+        _sign: [u8],
+        _inputs: u32,
+        _outputs: u32,
+        _words: u32,
+        _rot_in: u32,
+        _rot_out: u32,
+        _unit: f32,
+    ) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "FITQ models require the CUDA backend" }
+    }
+    fn fitq_table(_handle: u64, _path: [u8]) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "FITQ models require the CUDA backend" }
+    }
     fn load_weight(handle: u64, name: [u8], dtype: DType, shape: [i64], data: [u8]) fails { EngineError }
     fn finalize_model(handle: u64, num_kv_blocks: u32, block_size: u32) fails { EngineError }
     fn supports_images(_handle: u64) -> bool { false }
@@ -35,10 +51,33 @@ pub fn load_qwen_model(
     let offload_placement = prepare_qwen_options(mut meta, caps, request)?
     let gen_config_path = std.path.join(meta.model_dir, "generation_config.json")
     merge_generation_config(gen_config_path, mut meta)?
+    let fitq_plan = match parse_quantization_config(meta.quantization_config)? {
+        .Fitq(fq) => {
+            if meta.qwen4.is_none() {
+                fail EngineError.InvalidConfig { msg: "FITQ quantization requires a Qwen4 model" }
+            }
+            if meta.config.use_fp8 != 0u8 {
+                fail EngineError.InvalidConfig { msg: "--fp8 cannot be combined with prequantized weights" }
+            }
+            Option<FitqPlan>.Some(load_fitq_plan(meta.model_dir, fq, "qwen4_moe", caps.has_aux_weights)?)
+        }
+        _ => Option<FitqPlan>.None
+    }
     let handle = QwenLoader.init_model(meta)?
     errdefer QwenLoader.destroy_model(handle)
     if request.enable_vision && !QwenLoader.supports_images(handle) {
         fail EngineError.InvalidConfig { msg: "--vision requires a CUDA backend built with nvJPEG" }
+    }
+
+    if fitq_plan is .Some(plan) {
+        for m in plan.matrices {
+            QwenLoader.fitq_matrix(
+                handle, m.name, m.sign, m.inputs, m.outputs, m.words, m.rot_in, m.rot_out, m.unit,
+            )?
+        }
+        for table_path in plan.table_shards {
+            QwenLoader.fitq_table(handle, table_path)?
+        }
     }
 
     let mtp = request.draft_model == "mtp"
@@ -57,7 +96,19 @@ pub fn load_qwen_model(
     if request.offload == .Auto && caps.supports_weight_offload {
         offload_placement = auto_offload(handle, meta, request, caps.has_aux_weights, mtp, speculation.max_drafts > 0u32)?
     }
-    load_weights(handle, meta.model_dir, caps.has_aux_weights, mtp)?
+    match move fitq_plan {
+        .Some(plan) => load_indexed_weights(
+            handle, meta.model_dir, move plan.weight_map,
+            .Target {
+                strip_lm_prefix: caps.has_aux_weights,
+                load_mtp: mtp,
+                load_vision: meta.vision.is_some() && QwenLoader.supports_images(handle),
+                fitq: true,
+            },
+            plan.shard_sha256,
+        )?
+        .None => load_weights(handle, meta.model_dir, caps.has_aux_weights, mtp)?
+    }
     QwenLoader.finalize_model(handle, request.num_kv_blocks, request.block_size)?
     LoadedModel {
         handle, meta, num_kv_blocks: request.num_kv_blocks, block_size: request.block_size,

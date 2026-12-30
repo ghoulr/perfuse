@@ -387,6 +387,7 @@ struct RoundsEngine {
     uint64_t captured_ws_gen = UINT64_MAX;
     const void* captured_logits_ptr = nullptr;
     const void* captured_embed_ptr = nullptr;
+    const void* captured_embed_scales_ptr = nullptr;
     const void* captured_aux_ptr = nullptr;
     const void* captured_ple_conv_ptr = nullptr;
     const void* captured_history_ptr = nullptr;
@@ -514,7 +515,8 @@ struct RoundsEngine {
         captured_sample_ws_gen = st.sample_ws_gen;
         captured_ws_gen = ws_buf_gen;
         captured_logits_ptr = st.logits_buf.ptr;
-        captured_embed_ptr = st.embed_tokens.ptr;
+        captured_embed_ptr = st.embed_tokens_scales.ptr ? st.embed_tokens_q.ptr : st.embed_tokens.ptr;
+        captured_embed_scales_ptr = st.embed_tokens_scales.ptr;
         captured_aux_ptr = q4.dflash_aux_hidden.ptr;
         captured_ple_conv_ptr = q4.ple_normed_conv.ptr;
 #if CUDART_VERSION >= 12080
@@ -762,13 +764,16 @@ struct RoundsEngine {
 #else
             nullptr;
 #endif
+        const void* cur_embed_ptr = st.embed_tokens_scales.ptr ? st.embed_tokens_q.ptr : st.embed_tokens.ptr;
+        const void* cur_embed_scales_ptr = st.embed_tokens_scales.ptr;
         if (captured_q4_gen != q4.graph_gen ||
             captured_dflash2_gen != dflash2.buf_gen ||
             captured_penalty_gen != st.penalty_state.buf_gen ||
             captured_sample_ws_gen != st.sample_ws_gen ||
             captured_ws_gen != ws_buf_gen ||
             captured_logits_ptr != st.logits_buf.ptr ||
-            captured_embed_ptr != st.embed_tokens.ptr ||
+            captured_embed_ptr != cur_embed_ptr ||
+            captured_embed_scales_ptr != cur_embed_scales_ptr ||
             captured_aux_ptr != q4.dflash_aux_hidden.ptr ||
             captured_ple_conv_ptr != q4.ple_normed_conv.ptr ||
             captured_history_ptr != cur_hist_ptr) {
@@ -782,7 +787,8 @@ struct RoundsEngine {
             captured_sample_ws_gen = st.sample_ws_gen;
             captured_ws_gen = ws_buf_gen;
             captured_logits_ptr = st.logits_buf.ptr;
-            captured_embed_ptr = st.embed_tokens.ptr;
+            captured_embed_ptr = cur_embed_ptr;
+            captured_embed_scales_ptr = cur_embed_scales_ptr;
             captured_aux_ptr = q4.dflash_aux_hidden.ptr;
             captured_ple_conv_ptr = q4.ple_normed_conv.ptr;
             captured_history_ptr = cur_hist_ptr;
@@ -917,12 +923,22 @@ struct RoundsEngine {
                 // Chunk by dflash2.cfg.max_batch so arbitrary concurrency B > max_batch works seamlessly.
                 for (int b0 = 0; b0 < static_cast<int>(B); b0 += max_b) {
                     const int cb = std::min(max_b, static_cast<int>(B) - b0);
-                    dflash2.gather_block_embeds<__half>(
-                        st.stream,
-                        st.embed_tokens.template as<__half>(),
-                        d_uv.anchor_tokens + b0,
-                        cb,
-                        d_block_embeds.as<__nv_bfloat16>());
+                    if (st.embed_tokens_scales.ptr) {
+                        dflash2.gather_block_embeds<uint8_t>(
+                            st.stream,
+                            st.embed_tokens_q.template as<uint8_t>(),
+                            d_uv.anchor_tokens + b0,
+                            cb,
+                            d_block_embeds.as<__nv_bfloat16>(),
+                            st.embed_tokens_scales.template as<__half>());
+                    } else {
+                        dflash2.gather_block_embeds<__half>(
+                            st.stream,
+                            st.embed_tokens.template as<__half>(),
+                            d_uv.anchor_tokens + b0,
+                            cb,
+                            d_block_embeds.as<__nv_bfloat16>());
+                    }
                     dflash2.forward_block(
                         st.lt_handle, st.stream, cb,
                         d_block_embeds.as<__nv_bfloat16>(),

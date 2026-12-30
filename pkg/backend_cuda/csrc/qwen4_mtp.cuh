@@ -10,6 +10,16 @@ using fp16 = __half;
 // Qwen4 Single-Layer MTP Input / Export Kernels
 // ============================================================================
 
+__device__ __forceinline__ float mtp_finish_inv_rms(float sq, int dim, float eps) {
+    sq = warp_reduce_sum(sq);
+    __shared__ float sums[8];
+    int lane = threadIdx.x & 31;
+    if (lane == 0) sums[threadIdx.x >> 5] = sq;
+    __syncthreads();
+    float total = warp_reduce_sum(lane < 8 ? sums[lane] : 0.0f);
+    return rsqrtf(total / static_cast<float>(dim) + eps);
+}
+
 // Preserve the original 256-thread FP32 reduction order for every input shape.
 template<int Width = 0>
 __device__ __forceinline__ float mtp_inv_rms(
@@ -26,13 +36,7 @@ __device__ __forceinline__ float mtp_inv_rms(
         float x = __half2float(src[i]);
         sq += x * x;
     }
-    sq = warp_reduce_sum(sq);
-    __shared__ float sums[8];
-    int lane = tid & 31;
-    if (lane == 0) sums[tid >> 5] = sq;
-    __syncthreads();
-    float total = warp_reduce_sum(lane < 8 ? sums[lane] : 0.0f);
-    return rsqrtf(total / static_cast<float>(dim) + eps);
+    return mtp_finish_inv_rms(sq, dim, eps);
 }
 
 // Stage vector loads in the original row order for the stride-256 reduction.
@@ -78,13 +82,23 @@ __global__ void mtp_gather_embed_kernel(
     const uint32_t* __restrict__ tokens,
     const uint32_t* __restrict__ prev_tokens,
     fp16* __restrict__ out,
-    int H
+    int H,
+    const uint8_t* __restrict__ embed_q = nullptr,
+    const fp16* __restrict__ embed_scales = nullptr
 ) {
     const int t = blockIdx.x;
     int32_t id = static_cast<int32_t>(tokens[t]);
     uint32_t token = (id < 0 && prev_tokens) ? prev_tokens[~id] : static_cast<uint32_t>(id);
-    const fp16* src = embed_table + static_cast<size_t>(token) * H;
     fp16* dst = out + static_cast<size_t>(t) * H;
+    if (embed_scales) {
+        const uint8_t* src_q = embed_q + static_cast<size_t>(token) * H;
+        const float s = __half2float(embed_scales[token]);
+        for (int i = threadIdx.x; i < H; i += blockDim.x) {
+            dst[i] = fitq::dequant_int8row(src_q[i], s);
+        }
+        return;
+    }
+    const fp16* src = embed_table + static_cast<size_t>(token) * H;
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
         dst[i] = src[i];
     }
@@ -108,10 +122,30 @@ __global__ void mtp_norm_inputs_kernel(
     const fp16* __restrict__ embed_suh,
     fp16* __restrict__ out_hidden,
     fp16* __restrict__ out_emb,
-    int flat_dim, int H, float eps
+    int flat_dim, int H, float eps,
+    const uint8_t* __restrict__ embed_q = nullptr,
+    const fp16* __restrict__ embed_scales = nullptr
 ) {
     const int t = blockIdx.x >> 1;
     const bool emb = blockIdx.x & 1;
+    if (emb && !direct_emb && embed_scales) {
+        int32_t id = static_cast<int32_t>(tokens[t]);
+        uint32_t token = id < 0 ? prev_tokens[~id] : static_cast<uint32_t>(id);
+        const uint8_t* src_q = embed_q + static_cast<size_t>(token) * H;
+        const float s = __half2float(embed_scales[token]);
+        float sq = 0.0f;
+        for (int i = threadIdx.x; i < H; i += 256) {
+            float x = __half2float(fitq::dequant_int8row(src_q[i], s));
+            sq += x * x;
+        }
+        const float inv = mtp_finish_inv_rms(sq, H, eps);
+        fp16* dst = out_emb + static_cast<size_t>(t) * H;
+        for (int i = threadIdx.x; i < H; i += blockDim.x) {
+            float x = __half2float(fitq::dequant_int8row(src_q[i], s));
+            dst[i] = fp16(x * inv * (1.0f + float(embed_w[i])));
+        }
+        return;
+    }
     const fp16* src = nullptr;
     if (emb) {
         if (direct_emb) {
@@ -279,6 +313,7 @@ __global__ void mtp_copy_carry_kernel(
 struct Engine {
     DeviceBuf pre_fc_norm_hidden;    // [HC * H] fp16
     DeviceBuf pre_fc_norm_embedding; // [H] fp16
+    DeviceBuf fc_hidden_dense;       // [H, H] fp16 (exact FITQ weight)
     exl3::Matrix fc_hidden;          // H -> H (applied per stream)
     exl3::Matrix fc_embedding;       // H -> H
     qwen4::Qwen4Layer layer;         // mtp.layers.0 (full_attention + MoE)
@@ -443,7 +478,13 @@ struct Engine {
 
         pre_fc_norm_hidden = st.take_weight("mtp.pre_fc_norm_hidden.weight", {HC_H});
         pre_fc_norm_embedding = st.take_weight("mtp.pre_fc_norm_embedding.weight", {H});
-        fc_hidden = st.load_exl3({"mtp.fc_hidden", H}, static_cast<int>(H));
+        fc_hidden_dense.reset();
+        fc_hidden = exl3::Matrix{};
+        if (st.use_fitq && st.raw_weights.count("mtp.fc_hidden.weight")) {
+            fc_hidden_dense = st.take_weight("mtp.fc_hidden.weight", {H, H});
+        } else {
+            fc_hidden = st.load_exl3({"mtp.fc_hidden", H}, static_cast<int>(H));
+        }
         fc_embedding = st.load_exl3({"mtp.fc_embedding", H}, static_cast<int>(H));
 
         bool saw_indexer = false;
@@ -544,7 +585,8 @@ struct Engine {
         const auto in_view = q4.mtp_input_view(static_cast<size_t>(T), q4.stage_scratch.ptr);
 
         const size_t total_stream_elems = static_cast<size_t>(T) * HC_H;
-        const bool fused_4bit = can_project_mtp_4bit(fc_hidden, fc_embedding, T, HC, H, st.exl_scratch);
+        const bool fused_4bit = !fc_hidden_dense.ptr && !st.embed_tokens_scales.ptr &&
+            can_project_mtp_4bit(fc_hidden, fc_embedding, T, HC, H, st.exl_scratch);
 
         // Both normalized (or pre-transformed) FP16 inputs fit in the idle FP32 stream stack.
         // The projections finish reading them before the combine overwrites the stack.
@@ -557,14 +599,20 @@ struct Engine {
             pre_fc_norm_hidden.as<fp16>(), pre_fc_norm_embedding.as<fp16>(),
             fused_4bit ? fc_hidden.suh.as<fp16>() : nullptr,
             fused_4bit ? fc_embedding.suh.as<fp16>() : nullptr,
-            normed_hidden, normed_emb, HC_H, H, eps);
+            normed_hidden, normed_emb, HC_H, H, eps,
+            st.embed_tokens_q.template as<uint8_t>(), st.embed_tokens_scales.template as<fp16>());
         check_cuda(cudaGetLastError(), "mtp_norm_inputs_kernel");
 
         if (fused_4bit) {
             project_mtp_4bit(st.stream, fc_hidden, fc_embedding, T, H, normed_hidden, streams, st.exl_scratch);
         } else {
-            exl3::project(st.stream, fc_hidden, T * HC, H, H, normed_hidden,
-                          in_view.fc_hidden_out, st.exl_scratch, false);
+            if (fc_hidden_dense.ptr) {
+                st.run_cublas_gemm(T * HC, H, H, normed_hidden, fc_hidden_dense.ptr,
+                                   in_view.fc_hidden_out, false);
+            } else {
+                exl3::project(st.stream, fc_hidden, T * HC, H, H, normed_hidden,
+                              in_view.fc_hidden_out, st.exl_scratch, false);
+            }
             exl3::project(st.stream, fc_embedding, T, H, H, normed_emb,
                           in_view.fc_emb_out, st.exl_scratch, false);
 
@@ -961,7 +1009,8 @@ struct Engine {
         if (media && media->count > 0) {
             fp16* emb_buf = q4.sublayer_in.as<fp16>();
             mtp_gather_embed_kernel<<<static_cast<uint32_t>(T), 256, 0, st.stream>>>(
-                st.embed_tokens.template as<fp16>(), target.tokens, prev_tokens_dev, emb_buf, H);
+                st.embed_tokens.template as<fp16>(), target.tokens, prev_tokens_dev, emb_buf, H,
+                st.embed_tokens_q.template as<uint8_t>(), st.embed_tokens_scales.template as<fp16>());
             check_cuda(cudaGetLastError(), "mtp_gather_embed_kernel");
             media->apply(st.stream, emb_buf, H, 0);
             direct_emb = emb_buf;

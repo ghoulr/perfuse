@@ -175,8 +175,15 @@ priv fn weight_map(index: str) -> Map<str, str> fails { EngineError } {
 
 @derive(Copy)
 priv enum WeightLoadMode {
-    Target { strip_lm_prefix: bool, load_mtp: bool }
+    Target { strip_lm_prefix: bool, load_mtp: bool, load_vision: bool, fitq: bool }
     DFlash2
+}
+
+priv fn should_skip_fitq_tensor(name: str, load_mtp: bool, load_vision: bool) -> bool {
+    is_fitq_pad_name(name) ||
+        name.contains(".ple.ple_embedding.") ||
+        (!load_mtp && (name.starts_with("mtp.") || name.starts_with("MTP."))) ||
+        (!load_vision && (name.starts_with("model.visual.") || name.starts_with("VISION.")))
 }
 
 /// Map only one shard at a time. The backend must own its copy before load_weight returns.
@@ -187,10 +194,18 @@ priv fn load_shard(
     indexed: bool,
     mut names: Map<str, str>,
     mode: WeightLoadMode,
+    expected_sha256: Option<str> = .None,
 ) needs { std.sys.Fs, QwenLoader } fails { EngineError } {
     let file = SafetensorsFile.open(std.path.join(dir, shard))?
     defer SafetensorsFile.close(move file)
+    if expected_sha256 is .Some(want_sha) {
+        verify_bytes_sha256(file.map.view_of(), want_sha, "FITQ shard $shard")?
+    }
     for entry in file.tensors {
+        if mode is .Target { load_mtp, load_vision, fitq: true, .. } &&
+            should_skip_fitq_tensor(entry.name, load_mtp, load_vision) {
+            continue
+        }
         if indexed {
             let .Some(expected) = names.remove(entry.name) else {
                 fail EngineError.InvalidWeights { msg: "unindexed tensor ${entry.name} in $shard" }
@@ -200,8 +215,8 @@ priv fn load_shard(
             }
         }
         match mode {
-            .Target { strip_lm_prefix, load_mtp } => {
-                if !load_mtp && entry.name.starts_with("mtp.") {
+            .Target { strip_lm_prefix, load_mtp, fitq, .. } => {
+                if !fitq && !load_mtp && entry.name.starts_with("mtp.") {
                     continue
                 }
                 let prefix = "model.language_model."
@@ -389,28 +404,50 @@ priv fn estimate_qwen4_target_weight_bytes(
 }
 
 priv fn is_exl3_quantization(raw: str) -> bool fails { EngineError } {
-    if raw.is_empty() { return false }
-    try {
-        std.json.Cursor.new(raw).field("quant_method")?.as_str()? == "exl3"
-    } catch {
-        std.json.Bad { .. } => fail EngineError.InvalidConfig { msg: "invalid quantization_config" }
+    parse_quantization_config(raw)? is .Exl3
+}
+
+priv fn load_indexed_weights(
+    handle: u64,
+    dir: str,
+    move names: Map<str, str>,
+    mode: WeightLoadMode,
+    shard_sha256: Map<str, str>,
+) needs { std.sys.Fs, QwenLoader } fails { EngineError } {
+    let is_fitq = mode is .Target { fitq: true, .. }
+    if mode is .Target { load_mtp, load_vision, fitq: true, .. } {
+        let drop_keys: Vec<str> = []
+        for k in names.keys_view() {
+            if should_skip_fitq_tensor(k, load_mtp, load_vision) {
+                drop_keys.push(k.clone())
+            }
+        }
+        for k in drop_keys { let _ = names.remove(k) }
+    }
+    for file in shard_names(names).items_view() {
+        let want_sha = if is_fitq {
+            let .Some(s) = shard_sha256.lookup(file) else {
+                fail EngineError.InvalidWeights { msg: "FITQ shard $file missing sha256" }
+            }
+            Option<str>.Some(s)
+        } else {
+            Option<str>.None
+        }
+        load_shard(handle, dir, file, true, mut names, mode, want_sha)?
+    }
+    if !names.is_empty() {
+        fail EngineError.InvalidWeights { msg: "missing indexed tensor: ${names.keys_view()[0]}" }
     }
 }
 
 priv fn load_weights_dir(handle: u64, dir: str, mode: WeightLoadMode) needs { std.sys.Fs, QwenLoader } fails { EngineError } {
     let path = std.path.join(dir, "model.safetensors.index.json")
-    let names: Map<str, str> = Map.new()
     if !file_exists(path)? {
+        let names: Map<str, str> = Map.new()
         load_shard(handle, dir, "model.safetensors", false, mut names, mode)?
         return
     }
-    names = weight_map(read_json(path)?)?
-    for file in shard_names(names).items_view() {
-        load_shard(handle, dir, file, true, mut names, mode)?
-    }
-    if !names.is_empty() {
-        fail EngineError.InvalidWeights { msg: "missing indexed tensor: ${names.keys_view()[0]}" }
-    }
+    load_indexed_weights(handle, dir, move weight_map(read_json(path)?)?, mode, Map.new())?
 }
 
 priv fn load_weights(
@@ -419,7 +456,7 @@ priv fn load_weights(
     vl: bool,
     load_mtp_weights: bool = true,
 ) needs { std.sys.Fs, QwenLoader } fails { EngineError } {
-    load_weights_dir(handle, dir, .Target { strip_lm_prefix: vl, load_mtp: load_mtp_weights })?
+    load_weights_dir(handle, dir, .Target { strip_lm_prefix: vl, load_mtp: load_mtp_weights, load_vision: true, fitq: false })?
 }
 
 priv fn dimension(n: u64) -> u32 fails { EngineError } {
@@ -924,6 +961,14 @@ priv fn load_config_json(
         let quantization_config = if root.opt_field("quantization_config")? is .Some(q) {
             std.text.from_utf8_slice(q.raw()?)?
         } else { "" }
+        if parse_quantization_config(quantization_config)? is .Fitq(_) {
+            if !is_qwen4 {
+                fail EngineError.InvalidConfig { msg: "FITQ quantization requires a Qwen4 model" }
+            }
+            if options.use_fp8 {
+                fail EngineError.InvalidConfig { msg: "--fp8 cannot be combined with prequantized weights" }
+            }
+        }
         let rms_norm_eps = cur.f64_or("rms_norm_eps", 1e-6)?.to_f32()
         let default_theta = if is_qwen4 { 10000000.0 } else { 1000000.0 }
         let rope_theta = if cur.opt_field("rope_parameters")? is .Some(rp) {
