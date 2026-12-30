@@ -473,53 +473,86 @@ __global__ __launch_bounds__(128, 8) void gr_up_collapse_hw16_r256_hc4_kernel(
     }
 }
 
-// Four input rows share four weight vectors. The warp and CTA reductions
-// match gr_down_rp8_h2048_hc4_kernel, including the four injection scores.
-__global__ __launch_bounds__(128, 5)
+// Up to four input rows share eight weight vectors (four for the injection block).
+// Halves input L2 traffic relative to 4-column blocks and covers any rows > 8,
+// preserving the exact warp and CTA reduction order of gr_down_rp8_h2048_hc4_kernel.
+__global__ __launch_bounds__(128, 4)
 void gr_down_verify_h2048_hc4_kernel(
     const float* __restrict__ x, const fp16* __restrict__ w, const fp16* __restrict__ inj,
-    float* __restrict__ tmp, float* __restrict__ post
+    float* __restrict__ tmp, float* __restrict__ post, int rows
 ) {
     const int t0 = blockIdx.x * 4;
-    const int n0 = blockIdx.y * 4;
+    const int n0 = blockIdx.y * 8;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const bool apply = n0 == 256;
-    const auto* weight = reinterpret_cast<const uint4*>(apply ? inj : w + n0 * 8192);
-    float sums[4][4] = {};
-    #pragma unroll 1
-    for (int i = tid; i < 1024; i += 128) {
-        uint4 v[4];
-        #pragma unroll
-        for (int n = 0; n < 4; ++n) v[n] = ld_global_cs_u4(weight + n * 1024 + i);
-        #pragma unroll
-        for (int t = 0; t < 4; ++t) {
-            const auto* row = reinterpret_cast<const float4*>(x + (t + t0) * 8192 + i * 8);
+    const auto* weight = reinterpret_cast<const uint4*>(
+        apply ? inj : w + static_cast<size_t>(n0) * 8192);
+    const int active_t = min(4, rows - t0);
+    float sums[4][8] = {};
+
+    auto accumulate = [&](auto apply_tag, auto full_tag) __attribute__((always_inline)) {
+        constexpr int kCols = decltype(apply_tag)::value ? 4 : 8;
+        constexpr bool kFull = decltype(full_tag)::value;
+        #pragma unroll 1
+        for (int i = tid; i < 1024; i += 128) {
+            float4 x0[4], x1[4];
             #pragma unroll
-            for (int n = 0; n < 4; ++n) sums[t][n] += hc_dot_vec8_u4(row[0], row[1], v[n]);
+            for (int t = 0; t < 4; ++t) {
+                if (kFull || t < active_t) {
+                    const auto* row = reinterpret_cast<const float4*>(
+                        x + static_cast<size_t>(t + t0) * 8192 + i * 8);
+                    x0[t] = row[0];
+                    x1[t] = row[1];
+                }
+            }
+            #pragma unroll
+            for (int n = 0; n < kCols; ++n) {
+                const uint4 wv = __ldg(weight + n * 1024 + i);
+                const __half2* hw = reinterpret_cast<const __half2*>(&wv);
+                const float2 f0 = __half22float2(hw[0]);
+                const float2 f1 = __half22float2(hw[1]);
+                const float2 f2 = __half22float2(hw[2]);
+                const float2 f3 = __half22float2(hw[3]);
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    if (kFull || t < active_t) {
+                        sums[t][n] += hc_dot_vec8_unpacked(x0[t], x1[t], f0, f1, f2, f3);
+                    }
+                }
+            }
         }
+    };
+
+    if (!apply && active_t == 4) {
+        accumulate(std::false_type{}, std::true_type{});
+    } else if (apply) {
+        accumulate(std::true_type{}, std::false_type{});
+    } else {
+        accumulate(std::false_type{}, std::false_type{});
     }
-    __shared__ float ws[16][4];
+
+    __shared__ float ws[32][4];
     #pragma unroll
     for (int t = 0; t < 4; ++t) {
         #pragma unroll
-        for (int n = 0; n < 4; ++n) {
+        for (int n = 0; n < 8; ++n) {
             float v = warp_reduce_sum(sums[t][n]);
-            if (lane == 0) ws[t * 4 + n][tid >> 5] = v;
+            if (lane == 0) ws[t * 8 + n][tid >> 5] = v;
         }
     }
     __syncthreads();
-    if (tid < 64) {
-        const int o = tid / 4;
-        float a = ws[o][lane & 3];
-        a += __shfl_xor_sync(0xffffffffu, a, 2);
-        a += __shfl_xor_sync(0xffffffffu, a, 1);
-        if ((lane & 3) == 0) {
+    const int o = tid >> 2;
+    const int col = o & 7;
+    float a = ws[o][lane & 3];
+    a += __shfl_xor_sync(0xffffffffu, a, 2);
+    a += __shfl_xor_sync(0xffffffffu, a, 1);
+    if ((lane & 3) == 0 && (!apply || col < 4)) {
+        const int t = t0 + (o >> 3);
+        if (t < rows) {
             const float b = a * 0.25f;
-            const int t = t0 + o / 4;
-            const int col = o % 4;
-            if (apply) post[t * 4 + col] = 2.f / (1.f + expf(-b));
-            else tmp[t * 256 + n0 + col] = b / (1.f + expf(-b));
+            if (apply) post[static_cast<size_t>(t) * 4 + col] = 2.f / (1.f + expf(-b));
+            else tmp[static_cast<size_t>(t) * 256 + n0 + col] = b / (1.f + expf(-b));
         }
     }
 }
@@ -561,9 +594,9 @@ inline void launch_hc_small_h2048_hc4_r256(
             in_streams, norm_w, normed_f32, HC, H, eps);
         check_cuda(cudaGetLastError(), "gr_norm_vec4_kernel");
 
-        if (rows > 8 && rows % 4 == 0) {
-            gr_down_verify_h2048_hc4_kernel<<<dim3(rows / 4, do_inject ? 65 : 64), 128, 0, stream>>>(
-                normed_f32, down_w, inj_w, tmp_f32, post_ptr);
+        if (rows > 8) {
+            gr_down_verify_h2048_hc4_kernel<<<dim3((rows + 3) / 4, do_inject ? 33 : 32), 128, 0, stream>>>(
+                normed_f32, down_w, inj_w, tmp_f32, post_ptr, rows);
         } else {
             gr_down_rp8_h2048_hc4_kernel<<<dim3(32, rows), 512, 0, stream>>>(
                 normed_f32, down_w, inj_w, tmp_f32, post_ptr);
