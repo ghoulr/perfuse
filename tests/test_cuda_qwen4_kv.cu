@@ -5642,6 +5642,132 @@ void test_adaptive_grouped_prefill() {
 }
 
 // ============================================================================
+// Test 12: Parallel Clock-LRU Promote Plan Boundary Regression
+// ============================================================================
+void test_promote_plan_parallel_clock_lru() {
+    constexpr int BLOCK = 16;
+    constexpr int CR = 4;
+    constexpr int TOPK = 512;
+
+    cudaStream_t stream = nullptr;
+    check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "t12 stream");
+
+    auto check_table_clean = [&](const tiered_cache::TieredKvLayerView& v, const char* tag) {
+        std::vector<int32_t> hv(static_cast<size_t>(v.num_virt_slots));
+        std::vector<int32_t> hg(static_cast<size_t>(v.num_gpu_slots));
+        check_cuda(cudaMemcpy(hv.data(), v.virt_to_gpu, hv.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "t12 hv");
+        check_cuda(cudaMemcpy(hg.data(), v.gpu_to_virt, hg.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "t12 hg");
+        for (int vs = 0; vs < v.num_virt_slots; ++vs) {
+            require(hv[vs] >= -1 && hv[vs] < v.num_gpu_slots,
+                    std::string(tag) + ": stale or OOB virt_to_gpu sentinel");
+            if (hv[vs] >= 0) require(hg[hv[vs]] == vs, std::string(tag) + ": v2g/g2v mismatch");
+        }
+        for (int g = 0; g < v.num_gpu_slots; ++g) {
+            require(hg[g] >= -1 && hg[g] < v.num_virt_slots, std::string(tag) + ": invalid g2v");
+            if (hg[g] >= 0) require(hv[hg[g]] == g, std::string(tag) + ": g2v/v2g mismatch");
+        }
+    };
+
+    // 1. All-GPU-pinned + epoch UINT32_MAX wraparound -> 0 promotes, hand advances 1, zero -2 left.
+    tiered_cache::TieredKvLayer sm_kv;
+    sm_kv.init(16u, 4u, 2u, BLOCK, stream, 4u);
+    tiered_cache::TieredPromoteScratch sm_sc;
+    sm_sc.ensure(16);
+    auto sv = sm_kv.view();
+    std::vector<int32_t> bt16(16);
+    std::iota(bt16.begin(), bt16.end(), 0);
+    DevBuf d_bt16, d_qs1, d_ctx1;
+    d_bt16.upload(bt16, stream);
+    d_qs1.upload(std::vector<uint32_t>{0u, 2u}, stream);
+
+    std::vector<int32_t> init_v2g(64, -1), init_g2v(16, -1);
+    for (int g = 0; g < 16; ++g) { init_v2g[g] = g; init_g2v[g] = g; }
+    std::vector<uint32_t> init_ref(16, 1u), init_pin(16, 1u);
+    const uint32_t init_hand = 13u, init_ep = UINT32_MAX;
+    check_cuda(cudaMemcpyAsync(sv.virt_to_gpu, init_v2g.data(), 64 * 4, cudaMemcpyHostToDevice, stream), "t12 v2g");
+    check_cuda(cudaMemcpyAsync(sv.gpu_to_virt, init_g2v.data(), 16 * 4, cudaMemcpyHostToDevice, stream), "t12 g2v");
+    check_cuda(cudaMemcpyAsync(sv.ref_bits, init_ref.data(), 16 * 4, cudaMemcpyHostToDevice, stream), "t12 ref");
+    check_cuda(cudaMemcpyAsync(sv.pin_epoch, init_pin.data(), 16 * 4, cudaMemcpyHostToDevice, stream), "t12 pin");
+    check_cuda(cudaMemcpyAsync(sv.clock_hand, &init_hand, 4, cudaMemcpyHostToDevice, stream), "t12 hand");
+    check_cuda(cudaMemcpyAsync(sv.cur_epoch, &init_ep, 4, cudaMemcpyHostToDevice, stream), "t12 ep");
+
+    d_ctx1.upload(std::vector<uint32_t>{104u}, stream);
+    tiered_cache::launch_promote_kv(
+        stream, sv, sm_sc, d_qs1.as<uint32_t>(), d_ctx1.as<uint32_t>(), d_bt16.as<int32_t>(),
+        nullptr, nullptr, 2, 1, 16, 2, BLOCK, CR, TOPK, false);
+    check_cuda(cudaStreamSynchronize(stream), "t12 all-pinned");
+    uint32_t cnt = 99u, hand_after = 99u;
+    check_cuda(cudaMemcpy(&cnt, sm_sc.d_count, 4, cudaMemcpyDeviceToHost), "t12 cnt");
+    check_cuda(cudaMemcpy(&hand_after, sv.clock_hand, 4, cudaMemcpyDeviceToHost), "t12 hand_after");
+    require(cnt == 0u && hand_after == 14u, "t12 all-pinned must promote 0 and advance hand by 1");
+    check_table_clean(sv, "t12 all-pinned-epoch-wrap");
+
+    // 2. 2-pass second-chance wrap-around from hand=14 on 8 cold sub-slots (blocks 8..9).
+    DevBuf d_bt_cold;
+    d_bt_cold.upload(std::vector<int32_t>{8, 9}, stream);
+    d_ctx1.upload(std::vector<uint32_t>{32u}, stream);
+    tiered_cache::launch_promote_kv(
+        stream, sv, sm_sc, d_qs1.as<uint32_t>(), d_ctx1.as<uint32_t>(), d_bt_cold.as<int32_t>(),
+        nullptr, nullptr, 2, 1, 2, 2, BLOCK, CR, TOPK, false);
+    check_cuda(cudaStreamSynchronize(stream), "t12 2pass");
+    check_cuda(cudaMemcpy(&cnt, sm_sc.d_count, 4, cudaMemcpyDeviceToHost), "t12 cnt2");
+    require(cnt == 8u, "t12 2-pass wrap must promote all 8 cold slots");
+    check_table_clean(sv, "t12 2pass-wrap");
+
+    // 3. Partial promotion then exhaustion (n_gpu=4, hand=0, only slot 1 unpinned -> promotes 1, hand=3).
+    tiered_cache::TieredKvLayer ex_kv;
+    ex_kv.init(8u, 1u, 2u, BLOCK, stream, 4u);
+    tiered_cache::TieredPromoteScratch ex_sc;
+    ex_sc.ensure(4);
+    auto ev = ex_kv.view();
+    std::vector<int32_t> ex_v2g(32, -1), ex_g2v = {0, 20, 2, 3};
+    ex_v2g[0] = 0; ex_v2g[20] = 1; ex_v2g[2] = 2; ex_v2g[3] = 3;
+    std::vector<uint32_t> ex_ref(4, 0u), ex_pin(4, 1u);
+    const uint32_t ex_hand0 = 0u, ex_ep0 = 5u;
+    check_cuda(cudaMemcpyAsync(ev.virt_to_gpu, ex_v2g.data(), 32 * 4, cudaMemcpyHostToDevice, stream), "t12 ex v2g");
+    check_cuda(cudaMemcpyAsync(ev.gpu_to_virt, ex_g2v.data(), 4 * 4, cudaMemcpyHostToDevice, stream), "t12 ex g2v");
+    check_cuda(cudaMemcpyAsync(ev.ref_bits, ex_ref.data(), 4 * 4, cudaMemcpyHostToDevice, stream), "t12 ex ref");
+    check_cuda(cudaMemcpyAsync(ev.pin_epoch, ex_pin.data(), 4 * 4, cudaMemcpyHostToDevice, stream), "t12 ex pin");
+    check_cuda(cudaMemcpyAsync(ev.clock_hand, &ex_hand0, 4, cudaMemcpyHostToDevice, stream), "t12 ex hand");
+    check_cuda(cudaMemcpyAsync(ev.cur_epoch, &ex_ep0, 4, cudaMemcpyHostToDevice, stream), "t12 ex ep");
+    std::vector<int32_t> bt8(8);
+    std::iota(bt8.begin(), bt8.end(), 0);
+    DevBuf d_bt8, d_qs_ex, d_ctx_ex;
+    d_bt8.upload(bt8, stream);
+    d_qs_ex.upload(std::vector<uint32_t>{0u, 1u}, stream);
+    d_ctx_ex.upload(std::vector<uint32_t>{20u}, stream);
+    tiered_cache::launch_promote_kv(
+        stream, ev, ex_sc, d_qs_ex.as<uint32_t>(), d_ctx_ex.as<uint32_t>(), d_bt8.as<int32_t>(),
+        nullptr, nullptr, 1, 1, 8, 2, BLOCK, CR, TOPK, false);
+    check_cuda(cudaStreamSynchronize(stream), "t12 ex sync");
+    check_cuda(cudaMemcpy(&cnt, ex_sc.d_count, 4, cudaMemcpyDeviceToHost), "t12 ex cnt");
+    check_cuda(cudaMemcpy(&hand_after, ev.clock_hand, 4, cudaMemcpyDeviceToHost), "t12 ex hand");
+    require(cnt == 1u && hand_after == 3u, "t12 partial-then-exhaust must promote 1 and advance hand to 3");
+    check_table_clean(ev, "t12 partial-then-exhaust");
+
+    // 4. Cold queue overflow (> PROMOTE_MAX_COLD_QUEUE) -> caps at 8192 and restores all unpromoted -2 to -1.
+    tiered_cache::TieredKvLayer ov_kv;
+    ov_kv.init(2500u, 2048u, 2u, BLOCK, stream, 4u);
+    tiered_cache::TieredPromoteScratch ov_sc;
+    ov_sc.ensure(tiered_cache::PROMOTE_MAX_COLD_QUEUE);
+    std::vector<int32_t> bt_ov(2500);
+    std::iota(bt_ov.begin(), bt_ov.end(), 0);
+    DevBuf d_bt_ov, d_ctx_ov;
+    d_bt_ov.upload(bt_ov, stream);
+    d_ctx_ov.upload(std::vector<uint32_t>{2500u * static_cast<uint32_t>(BLOCK)}, stream);
+    tiered_cache::launch_promote_kv(
+        stream, ov_kv.view(), ov_sc, d_qs1.as<uint32_t>(), d_ctx_ov.as<uint32_t>(), d_bt_ov.as<int32_t>(),
+        nullptr, nullptr, 2, 1, 2500, 2, BLOCK, CR, TOPK, false);
+    check_cuda(cudaStreamSynchronize(stream), "t12 overflow");
+    check_cuda(cudaMemcpy(&cnt, ov_sc.d_count, 4, cudaMemcpyDeviceToHost), "t12 ov cnt");
+    require(cnt == 8192u, "t12 overflow must promote exact cold queue cap 8192");
+    check_table_clean(ov_kv.view(), "t12 cold-queue-overflow");
+
+    cudaStreamDestroy(stream);
+    std::printf("[PASS] Test 12: Parallel Clock-LRU Promote Plan Boundaries (Wrap, Exhaustion, Overflow)\n");
+}
+
+// ============================================================================
 // Standalone --bench Microbenchmark: 1M-Pool 8-bit QSA Scoring + Tiered Promote
 // ============================================================================
 void bench_1m_sparse_index_and_promote() {
@@ -5824,6 +5950,7 @@ int main(int argc, char** argv) {
         test_fusion_point1_and_point2();
         test_async_cross_layer_prefetch();
         test_adaptive_grouped_prefill();
+        test_promote_plan_parallel_clock_lru();
         test_tc_prefill_suite<true>();
         test_tc_prefill_suite<false>();
         test_c_api_validation();
