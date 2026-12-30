@@ -43,6 +43,7 @@ __device__ inline float2 unpack2(__nv_bfloat162 v) { return __bfloat1622float2(v
 #include "qwen4_ngram.cuh"
 
 extern "C" void perfuse_cuda_qwen4_batch_graph_stats(uint64_t* captures, uint64_t* replays);
+extern "C" int32_t perfuse_cuda_qwen4_test_copy_logits(uint64_t handle, uint16_t* dst, size_t dst_elems);
 extern "C" void perfuse_cuda_qwen4_dflash2_graph_stats(uint64_t* captures, uint64_t* replays);
 extern "C" int32_t perfuse_cuda_qwen4_test_configure_dflash_taps(uint64_t handle, const uint32_t* layer_ids, int count);
 extern "C" int32_t perfuse_cuda_qwen4_test_copy_dflash_aux_hidden(
@@ -2648,15 +2649,16 @@ void test_c1_c2_i4_regressions() {
 // ============================================================================
 // Test 9: Dense Qwen3 Penalty Slot Reuse (C3), Pure KV Hit Seeding (C3), & Preemption gen_counts (I1)
 // ============================================================================
-void test_dense_penalty_slot_and_seeding() {
+void test_dense_prefill_and_penalties(uint32_t head_dim) {
     PerfuseCudaModelConfig cfg{};
     cfg.vocab_size = 256;
-    cfg.hidden_size = 64;
-    cfg.intermediate_size = 128;
+    // Include full-size BF16 projections: tiny matrices can miss the GEMV dispatch.
+    cfg.hidden_size = head_dim == 128 ? 1024 : 64;
+    cfg.intermediate_size = head_dim == 128 ? 3072 : 128;
     cfg.num_hidden_layers = 1;
-    cfg.num_attention_heads = 2;
-    cfg.num_key_value_heads = 2;
-    cfg.head_dim = 32;
+    cfg.num_attention_heads = head_dim == 128 ? 16 : 2;
+    cfg.num_key_value_heads = head_dim == 128 ? 8 : 2;
+    cfg.head_dim = head_dim;
     cfg.max_seq_len = 128;
     cfg.rms_norm_eps = 1e-6f;
     cfg.rope_theta = 100000.0f;
@@ -2706,7 +2708,7 @@ void test_dense_penalty_slot_and_seeding() {
     require_api(perfuse_cuda_finalize(handle, NUM_BLOCKS, BLOCK_SIZE), "dense finalize");
 
     auto run_step = [&](uint64_t sid, const std::vector<uint32_t>& toks, uint32_t start_pos,
-                        const std::vector<int32_t>& bt, PerfuseCudaSamplingParams sp) -> uint32_t {
+                        const std::vector<int32_t>& bt, PerfuseCudaSamplingParams sp, bool prefill = false) -> uint32_t {
         const size_t T = toks.size();
         std::vector<uint32_t> pos(T);
         std::vector<int32_t> slots(T);
@@ -2719,16 +2721,33 @@ void test_dense_penalty_slot_and_seeding() {
         uint32_t ctx[1] = {start_pos + static_cast<uint32_t>(T)};
         uint32_t si[1] = {static_cast<uint32_t>(T - 1)};
         uint32_t ticket = 0, tok = 0;
-        require_api(perfuse_cuda_submit_step(
+        require_api(perfuse_cuda_submit_batch(
             handle, toks.data(), T, nullptr, 0, pos.data(), T, slots.data(), T,
             qs, 2, ctx, 1, &sid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
-            si, 1, &sid, 1, &sp, 1, nullptr, 0, &ticket), "dense submit_step");
+            si, 1, &sid, 1, &sp, 1, nullptr, 0, nullptr, 0, 0, nullptr, 0,
+            prefill || T > 1, &ticket), "dense submit_batch");
         require_api(perfuse_cuda_collect_step(handle, ticket, &tok, 1), "dense collect_step");
         return tok;
     };
 
     const std::vector<int32_t> bt0 = {0, 1, 2, 3};
     const std::vector<int32_t> bt1 = {4, 5, 6, 7};
+    // Compare the entire distribution: small rounding changes can flip a later greedy choice.
+    for (uint32_t tail : {1u, 4u, 16u}) {
+        constexpr uint32_t prefix = 2 * BLOCK_SIZE;
+        std::vector<uint32_t> tokens(prefix + tail);
+        std::iota(tokens.begin(), tokens.end(), 1u);
+        auto logits = [&](uint32_t start) {
+            const PerfuseCudaSamplingParams greedy{0.f, 1.f, 0, 0, 0.f, 0.f, 1.f};
+            run_step(6, {tokens.begin() + start, tokens.end()}, start, bt0, greedy, true);
+            std::vector<uint16_t> row(V);
+            require_api(perfuse_cuda_qwen4_test_copy_logits(handle, row.data(), row.size()), "dense logits");
+            perfuse_cuda_release_seq(handle, 6);
+            return row;
+        };
+        const auto cold = logits(0);
+        require(logits(prefix) == cold, "dense cached prefill logits diverged from cold baseline");
+    }
     const std::vector<uint32_t> prompt = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180};
     const PerfuseCudaSamplingParams pen{0.0f, 1.0f, 0u, 0u, 1.2f, 0.9f, 2.8f};
 
@@ -2798,7 +2817,7 @@ void test_dense_penalty_slot_and_seeding() {
         perfuse_cuda_release_seq(handle, 5);
         require(resumed == base, "I1 Dense preempted re-entry lost gen_counts and diverged from uninterrupted baseline!");
     }
-    std::printf("[PASS] Test 9 (C3+I1): Dense slot reuse reset, pure KV hit penalty seeding & preemption gen_counts exact\n");
+    std::printf("[PASS] Test 9 (D=%u): Dense prefix logits, penalty seeding & preemption gen_counts exact\n", head_dim);
 }
 
 // ============================================================================
@@ -7238,7 +7257,8 @@ int main(int argc, char** argv) {
         test_fast_topk_exact_equivalence();
         test_gpu_penalties_kernels();
         test_c1_c2_i4_regressions();
-        test_dense_penalty_slot_and_seeding();
+        test_dense_prefill_and_penalties(32);
+        test_dense_prefill_and_penalties(128);
         test_batched_subset_draft_head_lossless();
         test_batched_subset_and_graphs_end_to_end();
         test_sparse_verify_lossless_proof();

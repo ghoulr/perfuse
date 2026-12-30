@@ -262,7 +262,7 @@ int32_t perfuse_cuda_submit_step(
     uint32_t* out_slot
 );
 
-int32_t perfuse_cuda_submit_step_masked(
+int32_t perfuse_cuda_submit_batch(
     uint64_t handle,
     const uint32_t* token_ids_ptr,
     size_t token_ids_len,
@@ -294,6 +294,7 @@ int32_t perfuse_cuda_submit_step_masked(
     uint32_t vocab_mask_words,
     const int32_t* mask_seq_offsets_ptr,
     size_t mask_seq_offsets_len,
+    uint32_t has_prefill,
     uint32_t* out_slot
 );
 

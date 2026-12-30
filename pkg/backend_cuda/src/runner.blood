@@ -88,7 +88,7 @@ shareable extern service CudaFfi {
         vision: [core.VisionSlice],
         mut out_slot: u32,
     ) -> i32 = "perfuse_cuda_submit_step"
-    fn submit_step_masked(
+    fn submit_batch(
         handle: u64,
         token_ids: [u32],
         prev_sample_slots: [i32],
@@ -106,8 +106,9 @@ shareable extern service CudaFfi {
         vocab_masks: [u32],
         vocab_mask_words: u32,
         mask_seq_offsets: [i32],
+        has_prefill: u32,
         mut out_slot: u32,
-    ) -> i32 = "perfuse_cuda_submit_step_masked"
+    ) -> i32 = "perfuse_cuda_submit_batch"
     fn collect_step(
         handle: u64,
         slot: u32,
@@ -436,7 +437,7 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
 
     fn submit_step(handle: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
         let slot = 0u32
-        let rc = CudaFfi.submit_step_masked(
+        let rc = CudaFfi.submit_batch(
             handle,
             batch.token_ids.view_of(),
             batch.prev_sample_slots.view_of(),
@@ -454,6 +455,7 @@ pub layer Live: core.ModelRunner needs { CudaFfi, std.sys.Stdio, std.sys.Fs } {
             batch.vocab_masks.view_of(),
             batch.vocab_mask_words,
             batch.mask_seq_offsets.view_of(),
+            if batch.work.prefill > 0 { 1u32 } else { 0u32 },
             mut slot,
         )
         check_cuda(rc)?

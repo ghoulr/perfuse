@@ -466,7 +466,7 @@ StepResult run_batch_step(
 
     uint32_t slot = 0;
     if (vocab_masks && mask_offsets) {
-        require_api(perfuse_cuda_submit_step_masked(
+        require_api(perfuse_cuda_submit_batch(
             model.handle,
             tokens.data(), tokens.size(),
             nullptr, 0,
@@ -482,7 +482,7 @@ StepResult run_batch_step(
             nullptr, 0,
             vocab_masks->data(), vocab_masks->size(), mask_words,
             mask_offsets->data(), mask_offsets->size(),
-            &slot), "submit_step_masked");
+            tokens.size() > num_seqs, &slot), "submit_batch");
     } else {
         require_api(perfuse_cuda_submit_step(
             model.handle,

@@ -162,7 +162,7 @@ struct GemmKey {
     int n;
     int k;
     int accum;
-    enum Kind { Dense, Fp8, Bias, GeluBias, FloatOutput, Int8, Int8SplitK } kind;
+    enum Kind { Dense, Prefill, Fp8, Bias, GeluBias, FloatOutput, Int8, Int8SplitK } kind;
 
     bool operator==(const GemmKey& o) const {
         return m == o.m && n == o.n && k == o.k && accum == o.accum && kind == o.kind;
@@ -231,6 +231,12 @@ const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspa
         guard(pref, cublasLtMatmulPreferenceDestroy);
     check_cublas(cublasLtMatmulPreferenceSetAttribute(
         pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace, sizeof(workspace)), "PrefWorkspace");
+    if (key.kind == GemmKey::Prefill) {
+        // Split-K changes the reduction order when prefix reuse changes the row count.
+        const uint32_t mask = CUBLASLT_REDUCTION_SCHEME_NONE;
+        check_cublas(cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &mask, sizeof(mask)), "PrefReduction");
+    }
     cublasLtMatmulHeuristicResult_t best{};
     int returned = 0;
     check_cublas(cublasLtMatmulAlgoGetHeuristic(
@@ -2477,9 +2483,9 @@ struct Qwen3CudaState {
         }
     }
 
-    const GemmPlan& get_or_create_plan(int M, int N, int K, bool accumulate) {
+    const GemmPlan& get_or_create_plan(int M, int N, int K, bool accumulate, GemmKey::Kind kind = GemmKey::Dense) {
         return dense_plan(gemm_cache, lt_handle, WORKSPACE_BYTES, use_exl3 ? CUDA_R_16F : CUDA_R_16BF,
-                          {M, N, K, accumulate, GemmKey::Dense});
+                          {M, N, K, accumulate, kind});
     }
 
     void run_cublas_gemm(
@@ -2487,9 +2493,9 @@ struct Qwen3CudaState {
         const void* X,
         const void* W,
         void* Y,
-        bool accumulate
+        bool accumulate, GemmKey::Kind kind = GemmKey::Dense
     ) {
-        const GemmPlan& plan = get_or_create_plan(M, N, K, accumulate);
+        const GemmPlan& plan = get_or_create_plan(M, N, K, accumulate, kind);
         const float alpha = 1.0f;
         const float beta = accumulate ? 1.0f : 0.0f;
         check_cublas(cublasLtMatmul(
@@ -2822,7 +2828,7 @@ struct Qwen3CudaState {
     template<class Scalar>
     void launch_attention(int l, const StepMetadata& meta, int T, int num_seqs, int max_blocks_stride,
                           const ushort2* image_grid_ptr, int partitions,
-                          const attention::TreePath* paths = nullptr) {
+                          const attention::TreePath* paths = nullptr, bool prefill = false) {
         const auto& lw = layers[l];
         const int NH = cfg.num_attention_heads, NKV = cfg.num_key_value_heads, D = cfg.head_dim;
         dim3 qk_grid(T, NH + NKV);
@@ -2860,7 +2866,8 @@ struct Qwen3CudaState {
                 num_seqs, NH, NKV, block_size, max_blocks_stride, partials);
             attention::merge<<<dim3(NH, T), 128, 0, stream>>>(
                 partials, meta.contexts, attn_out_buf.as<Scalar>(), partitions);
-        } else if (D == 128 && block_size == 16 && T >= 32 && T / num_seqs >= 4) {
+        } else if (D == 128 && block_size == 16 &&
+                   ((prefill && max_blocks_stride <= 8) || (T >= 32 && T / num_seqs >= 4))) {
             // A single warp is cheaper for short prompts. Large tiles use
             // grid.y for the query dimension, which is limited to 65535.
             int tiles = int((size_t(T) + size_t(num_seqs)*63) / 64);
@@ -3101,7 +3108,7 @@ struct Qwen3CudaState {
     template<class Scalar>
     void launch_general_forward(int T, int num_seqs, int max_blocks_stride, int NS,
                                 const vision::Batch& media, int partitions = 1, Pass pass = Pass::Normal,
-                                bool skip_sample = false) {
+                                bool skip_sample = false, bool prefill = false) {
         const int H = static_cast<int>(cfg.hidden_size);
         const int I = static_cast<int>(cfg.intermediate_size);
         const int V = static_cast<int>(cfg.vocab_size);
@@ -3134,18 +3141,27 @@ struct Qwen3CudaState {
                 launch_rmsnorm(hidden, weight.as<Scalar>(), normed_buf.as<Scalar>(), T);
             }
         };
+        auto project_layer = [&](const Linear& op, const DeviceBuf& input, DeviceBuf& output, bool residual = false) {
+            if (prefill) {
+                // A single row lets cuBLASLt pick GEMV. Scratch rows are padded to 16.
+                run_cublas_gemm(std::max(T, 2), op.outputs, op.inputs, input.ptr, op.dense,
+                                output.ptr, residual, GemmKey::Prefill);
+            } else {
+                project(op, T, input, output, residual);
+            }
+        };
         media.apply(stream, hidden, H, 0);
         for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
             const CudaLayerWeights& lw = layers[l];
 
             normalize(lw.input_layernorm);
 
-            project(lw.qkv, T, normed_buf, qkv_buf);
+            project_layer(lw.qkv, normed_buf, qkv_buf);
 
             launch_attention<Scalar>(l, meta, T, num_seqs, max_blocks_stride, media.grid, partitions,
-                                     pass == Pass::Tree ? draft->paths.as<attention::TreePath>() : nullptr);
+                                     pass == Pass::Tree ? draft->paths.as<attention::TreePath>() : nullptr, prefill);
 
-            project(lw.o, T, attn_out_buf, hidden_buf, true);
+            project_layer(lw.o, attn_out_buf, hidden_buf, true);
 
             normalize(lw.post_attention_layernorm);
 
@@ -3155,7 +3171,7 @@ struct Qwen3CudaState {
                               true, &lw.gate_up.quantized.front());
                 check_cuda(cudaGetLastError(), "EXL3 MLP");
             } else {
-                project(lw.gate_up, T, normed_buf, gate_up_buf);
+                project_layer(lw.gate_up, normed_buf, gate_up_buf);
 
                 int silu_work = ((I & 7) == 0) ? (I >> 3) : I;
                 dim3 silu_grid(T, (silu_work + 255) / 256);
@@ -3163,7 +3179,7 @@ struct Qwen3CudaState {
                     gate_up_buf.as<Scalar>(), mlp_act_buf.as<Scalar>(), T, I);
                 check_cuda(cudaGetLastError(), "fused_gate_up_silu_kernel");
 
-                project(lw.down, T, mlp_act_buf, hidden_buf, true);
+                project_layer(lw.down, mlp_act_buf, hidden_buf, true);
             }
             if (l < 3) media.apply(stream, hidden, H, l + 1);
             if (eagle && pass != Pass::Normal) {
@@ -3549,9 +3565,8 @@ struct Qwen3CudaState {
         const uint64_t* sample_seq_ids_ptr, size_t sample_seq_ids_len,
         const PerfuseCudaSamplingParams* sampling_ptr, size_t sampling_len,
         const PerfuseCudaVisionSlice* vision_ptr, size_t vision_len,
-        const uint32_t* vocab_masks_ptr = nullptr, size_t vocab_masks_len = 0,
-        uint32_t vocab_mask_words = 0,
-        const int32_t* mask_seq_offsets_ptr = nullptr, size_t mask_seq_offsets_len = 0
+        const uint32_t* vocab_masks_ptr, size_t vocab_masks_len, uint32_t vocab_mask_words,
+        const int32_t* mask_seq_offsets_ptr, size_t mask_seq_offsets_len, uint32_t has_prefill
     ) {
         if (!finalized) throw std::runtime_error("model is not finalized");
         StepSlot& slot = slots[next_slot];
@@ -3684,7 +3699,9 @@ struct Qwen3CudaState {
             }
         }
         const bool defer_sample = has_logit_mask || any_penalties;
-        bool is_canonical_decode = !qwen4 && !vision_len && !defer_sample && (token_ids_len == num_seqs)
+        // A cached prompt can have just one token left. Keep it on the prefill path.
+        const bool bf16_prefill = !qwen4 && !use_exl3 && !cfg.use_fp8 && has_prefill;
+        bool is_canonical_decode = !bf16_prefill && !qwen4 && !vision_len && !defer_sample && (token_ids_len == num_seqs)
             && (sample_token_indices_len == num_seqs)
             && (num_seqs <= static_cast<size_t>(GRAPH_MAX_BATCH))
             && (static_cast<int>(max_blocks_per_seq) <= graph_max_blocks);
@@ -3978,7 +3995,7 @@ struct Qwen3CudaState {
             prepare_step_penalties();
             auto pass = prime ? Pass::Prime : Pass::Normal;
             if (use_exl3) launch_general_forward<__half>(T, num_seqs, stride, NS, media, 1, pass, defer_sample);
-            else launch_general_forward<__nv_bfloat16>(T, num_seqs, stride, NS, media, 1, pass, defer_sample);
+            else launch_general_forward<__nv_bfloat16>(T, num_seqs, stride, NS, media, 1, pass, defer_sample, bf16_prefill);
         }
 
         if (defer_sample && NS > 0) {
@@ -6336,7 +6353,7 @@ int32_t perfuse_cuda_trim_working_pool(uint64_t handle, uint32_t keep_slots, uin
     }
 }
 
-int32_t perfuse_cuda_submit_step_masked(
+int32_t perfuse_cuda_submit_batch(
     uint64_t handle,
     const uint32_t* token_ids_ptr, size_t token_ids_len,
     const int32_t* prev_sample_slots_ptr, size_t prev_sample_slots_len,
@@ -6354,7 +6371,7 @@ int32_t perfuse_cuda_submit_step_masked(
     const uint32_t* vocab_masks_ptr, size_t vocab_masks_len,
     uint32_t vocab_mask_words,
     const int32_t* mask_seq_offsets_ptr, size_t mask_seq_offsets_len,
-    uint32_t* out_slot
+    uint32_t has_prefill, uint32_t* out_slot
 ) {
     clear_error();
     if (handle == 0) { set_error("invalid model handle"); return -1; }
@@ -6377,7 +6394,7 @@ int32_t perfuse_cuda_submit_step_masked(
             sample_seq_ids_ptr, sample_seq_ids_len,
             sampling_ptr, sampling_len, vision_ptr, vision_len,
             vocab_masks_ptr, vocab_masks_len, vocab_mask_words,
-            mask_seq_offsets_ptr, mask_seq_offsets_len
+            mask_seq_offsets_ptr, mask_seq_offsets_len, has_prefill
         );
         return 0;
     } catch (const std::exception& e) {
@@ -6410,7 +6427,7 @@ int32_t perfuse_cuda_submit_step(
     const PerfuseCudaVisionSlice* vision_ptr, size_t vision_len,
     uint32_t* out_slot
 ) {
-    return perfuse_cuda_submit_step_masked(
+    return perfuse_cuda_submit_batch(
         handle, token_ids_ptr, token_ids_len,
         prev_sample_slots_ptr, prev_sample_slots_len,
         positions_ptr, positions_len,
@@ -6424,7 +6441,7 @@ int32_t perfuse_cuda_submit_step(
         sample_seq_ids_ptr, sample_seq_ids_len,
         sampling_ptr, sampling_len,
         vision_ptr, vision_len,
-        nullptr, 0, 0, nullptr, 0, out_slot);
+        nullptr, 0, 0, nullptr, 0, token_ids_len > context_lens_len, out_slot);
 }
 
 int32_t perfuse_cuda_collect_step(uint64_t handle, uint32_t slot, uint32_t* tokens, size_t count) {
