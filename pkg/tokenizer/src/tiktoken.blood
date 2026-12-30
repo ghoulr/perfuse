@@ -1,0 +1,366 @@
+namespace tokenizer
+
+priv const QWEN4_BASE_VOCAB_SIZE: u32 = 248044u32
+priv const QWEN4_RESERVED_SPECIAL_TOKENS: u32 = 276u32
+priv const QWEN4_PRETOKENIZE_REGEX: str =
+    r#"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
+
+priv fn parse_strict_u32_bytes(bs: [u8], max_val: u64) -> Option<u32> {
+    if bs.is_empty() {
+        return .None
+    }
+    let val = 0u64
+    for b in bs {
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        val = val * 10u64 + (b - 48u8).to_u64()
+        if val > max_val {
+            return .None
+        }
+    }
+    .Some(val.to_u32())
+}
+
+priv fn parse_qwen4_tiktoken_config(config_raw: [u8]) -> Vec<AddedToken> fails { core.EngineError } {
+    let root = std.json.Cursor.new(config_raw)
+    let added_tokens: Vec<AddedToken> = []
+
+    try {
+        if !(root.kind()? is .Object) {
+            fail core.EngineError.InvalidConfig { msg: "tokenizer_config.json root must be a JSON object" }
+        }
+
+        let .Some(cls_cur) = root.get_field("tokenizer_class")? else {
+            fail core.EngineError.InvalidConfig { msg: "missing tokenizer_class in tokenizer_config.json" }
+        }
+        let cls = cls_cur.as_str()?
+        if cls != "Qwen4Tokenizer" {
+            fail core.EngineError.InvalidConfig {
+                msg: "unsupported tiktoken tokenizer_class '$cls' (expected Qwen4Tokenizer)",
+            }
+        }
+
+        if root.get_field("pretokenize_regex")? is .Some(rx_cur) && !(rx_cur.kind()? is .Null) {
+            if rx_cur.as_str()? != QWEN4_PRETOKENIZE_REGEX {
+                fail core.EngineError.InvalidConfig {
+                    msg: "unsupported pretokenize_regex in Qwen4 tokenizer_config.json",
+                }
+            }
+        }
+
+        let .Some(atd_cur) = root.get_field("added_tokens_decoder")? else {
+            fail core.EngineError.InvalidConfig { msg: "missing added_tokens_decoder in tokenizer_config.json" }
+        }
+        if !(atd_cur.kind()? is .Object) {
+            fail core.EngineError.InvalidConfig { msg: "added_tokens_decoder must be an object in tokenizer_config.json" }
+        }
+
+        let seen_ids: Set<u32> = Set.new()
+        let cur = atd_cur
+        while cur.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            let key_bytes: [u8] = key
+            let .Some(id) = parse_strict_u32_bytes(key_bytes, std.u32.MAX.to_u64()) else {
+                fail core.EngineError.InvalidConfig { msg: "invalid token ID '$key' in added_tokens_decoder" }
+            }
+            if !seen_ids.insert(id) {
+                fail core.EngineError.InvalidConfig { msg: "duplicate token ID $id in added_tokens_decoder" }
+            }
+            let item = field.value
+            if !(item.kind()? is .Object) {
+                fail core.EngineError.InvalidConfig { msg: "added_tokens_decoder entry $id must be an object" }
+            }
+            let content = item.field("content")?.as_str()?
+            if content.is_empty() {
+                fail core.EngineError.InvalidConfig { msg: "empty content for token ID $id in added_tokens_decoder" }
+            }
+            let special = item.bool_or("special", false)?
+            added_tokens.push(AddedToken { id, content, special })
+        }
+    } catch {
+        std.json.Bad { .. } => fail core.EngineError.InvalidConfig { msg: "malformed tokenizer_config.json" }
+        _ => ?
+    }
+
+    added_tokens
+}
+
+priv fn parse_qwen4_tiktoken_bytes(
+    model_raw: [u8],
+    config_raw: [u8],
+    base_vocab: u32 = QWEN4_BASE_VOCAB_SIZE,
+    reserved_slots: u32 = QWEN4_RESERVED_SPECIAL_TOKENS,
+) -> Tokenizer fails { core.EngineError }
+    requires base_vocab >= 256u32 && base_vocab < BPE_DELETED
+        && base_vocab.to_u64() + reserved_slots.to_u64() <= std.u32.MAX.to_u64()
+{
+    let added_tokens = parse_qwen4_tiktoken_config(config_raw)?
+    let base_u64 = base_vocab.to_u64()
+    let final_vocab_u64 = base_u64 + reserved_slots.to_u64()
+
+    let id_to_bytes: Vec<Vec<u8>> = Vec.with_capacity(final_vocab_u64)
+    let is_special: Vec<bool> = Vec.with_capacity(final_vocab_u64)
+    for _ in 0u64..final_vocab_u64 {
+        id_to_bytes.push([])
+        is_special.push(false)
+    }
+
+    let tiktoken_ranks: Map<Vec<u8>, u32> = Map.with_capacity(base_u64)
+    let byte_to_id = Vec.filled(256u64, 0u32)
+    let byte_seen = Vec.filled(256u64, false)
+    let max_tok_len = 0u64
+    let count = 0u64
+
+    let n = model_raw.len()
+    let pos = 0u64
+    let line_no = 0u64
+
+    while pos < n {
+        line_no += 1u64
+        let line_start = pos
+        while pos < n && model_raw[pos] != 10u8 {
+            pos += 1u64
+        }
+        let line_end = pos
+        if pos < n {
+            pos += 1u64
+        }
+        if line_end > line_start && model_raw[line_end - 1u64] == 13u8 {
+            line_end -= 1u64
+        }
+        if line_start == line_end {
+            continue
+        }
+
+        let line = model_raw[line_start..line_end]
+        let sep = 0u64
+        while sep < line.len() && line[sep] != 32u8 {
+            sep += 1u64
+        }
+        if sep == 0u64 || sep + 1u64 >= line.len() {
+            fail core.EngineError.InvalidConfig { msg: "malformed tiktoken.model entry at line $line_no" }
+        }
+        let b64_slice = line[0u64..sep]
+        let rank_slice = line[(sep + 1u64)..line.len()]
+        let .Some(rank) = parse_strict_u32_bytes(rank_slice, base_u64 - 1u64) else {
+            fail core.EngineError.InvalidConfig { msg: "invalid or out-of-range rank in tiktoken.model at line $line_no" }
+        }
+        let raw_bytes = try {
+            std.enc.base64_decode_vec(b64_slice, .Standard)?
+        } catch {
+            std.Malformed { .. } => fail core.EngineError.InvalidConfig { msg: "malformed base64 in tiktoken.model at line $line_no" }
+        }
+        if raw_bytes.is_empty() {
+            fail core.EngineError.InvalidConfig { msg: "empty token in tiktoken.model at line $line_no" }
+        }
+
+        let idx = rank.to_u64()
+        if !id_to_bytes[idx].is_empty() {
+            fail core.EngineError.InvalidConfig { msg: "duplicate rank $rank in tiktoken.model at line $line_no" }
+        }
+        if tiktoken_ranks.contains(raw_bytes) {
+            fail core.EngineError.InvalidConfig { msg: "duplicate token bytes in tiktoken.model at line $line_no" }
+        }
+        if raw_bytes.len() == 1u64 {
+            let b_idx = raw_bytes[0].to_u64()
+            byte_to_id[b_idx] = rank
+            byte_seen[b_idx] = true
+        }
+        if raw_bytes.len() > max_tok_len {
+            max_tok_len = raw_bytes.len()
+        }
+        tiktoken_ranks.insert(raw_bytes.clone(), rank)
+        id_to_bytes[idx] = move raw_bytes
+        count += 1u64
+    }
+
+    if count != base_u64 {
+        fail core.EngineError.InvalidConfig {
+            msg: "unexpected Qwen4 tiktoken base vocabulary size: got $count, expected $base_vocab",
+        }
+    }
+    for b in 0u64..256u64 {
+        if !byte_seen[b] {
+            fail core.EngineError.InvalidConfig { msg: "tiktoken.model missing single byte $b" }
+        }
+    }
+
+    // Populate known added/special tokens from tokenizer_config.json and pad any remaining
+    // reserved slots up to `base_vocab + reserved_slots` (248320 for Qwen4).
+    let seen_contents: Set<str> = Set.new()
+    for tok in added_tokens {
+        let idx = tok.id.to_u64()
+        if idx < base_u64 || idx >= final_vocab_u64 {
+            fail core.EngineError.InvalidConfig {
+                msg: "added token ID ${tok.id} outside Qwen4 special range ${base_vocab}..${final_vocab_u64}",
+            }
+        }
+        if !seen_contents.insert(tok.content.clone()) {
+            fail core.EngineError.InvalidConfig {
+                msg: "duplicate added token content '${tok.content}' in tokenizer_config.json",
+            }
+        }
+        id_to_bytes[idx] = std.bytes.of_str(tok.content)
+        is_special[idx] = tok.special
+    }
+
+    for idx in base_u64..final_vocab_u64 {
+        if id_to_bytes[idx].is_empty() {
+            let id = idx.to_u32()
+            let content = "<|reserved_token_$id|>"
+            if !seen_contents.insert(content.clone()) {
+                fail core.EngineError.InvalidConfig {
+                    msg: "reserved token '$content' collides with tokenizer_config.json entry",
+                }
+            }
+            id_to_bytes[idx] = std.bytes.of_str(content)
+            is_special[idx] = true
+            added_tokens.push(AddedToken { id, content, special: true })
+        }
+    }
+
+    added_tokens.sort_by { a, b =>
+        let c = b.content.len().cmp(a.content.len())
+        if c is .Equal { a.id.cmp(b.id) } else { c }
+    }
+
+    let h = fnv1a_bytes(b"qwen4-tiktoken\0")
+    h = fnv1a_update(h, model_raw)
+    h = fnv1a_update(h, b"\0")
+    let vocab_fingerprint = fnv1a_update(h, config_raw)
+
+    Tokenizer {
+        vocab: Vocabulary { id_to_bytes, is_special, added_tokens },
+        byte_to_id,
+        merges: Map.new(),
+        tiktoken_ranks,
+        max_rank_len: max_tok_len,
+        vocab_fingerprint,
+        pretokenize_marks: true,
+    }
+}
+
+priv fn load_qwen4_tiktoken_files(model_path: str, config_path: str) -> Tokenizer needs { std.sys.Fs } fails { core.EngineError } {
+    let model_raw = try {
+        std.sys.Fs.read(model_path)?
+    } catch {
+        std.sys.IoError { .. } => fail core.EngineError.Io { msg: "failed to read tiktoken.model: $model_path" }
+    }
+    let config_raw = try {
+        std.sys.Fs.read(config_path)?
+    } catch {
+        std.sys.IoError { .. } => fail core.EngineError.Io { msg: "failed to read tokenizer_config.json: $config_path" }
+    }
+    parse_qwen4_tiktoken_bytes(model_raw.view_of(), config_raw.view_of())?
+}
+
+priv fn lookup_tiktoken_rank(t: Tokenizer, piece: [u8]) -> Option<u32> {
+    if piece.len() > t.max_rank_len {
+        return .None
+    }
+    if t.tiktoken_ranks.index_of_slice_opt(piece) is .Some(idx) {
+        .Some(t.tiktoken_ranks.values_view()[idx])
+    } else {
+        .None
+    }
+}
+
+/// Encodes one pre-tokenized byte span using tiktoken's byte-pair-merge semantics.
+/// Kept distinct from `tokenizer.json` pair-merges for two verified Qwen4 differences:
+/// 1) Direct whole-piece lookup matches the 201 unmerged multi-byte vocab tokens (e.g. 104328).
+/// 2) Merging one leftmost minimum-rank pair at a time before updating neighbors matches
+///    tiktoken on the 27 non-topological Qwen4 ranks (e.g. 206716 < 247989 on repeated Japanese).
+priv fn bpe_encode_tiktoken_piece(t: Tokenizer, piece: [u8], mut out: Vec<u32>)
+    requires piece.len() > 0 && piece.len() <= BPE_DELETED.to_u64()
+{
+    let n = piece.len()
+    if n == 1u64 {
+        out.push(t.byte_to_id[piece[0].to_u64()])
+        return
+    }
+    if lookup_tiktoken_rank(t, piece) is .Some(id) {
+        out.push(id)
+        return
+    }
+    if n == 2u64 {
+        out.push(t.byte_to_id[piece[0].to_u64()])
+        out.push(t.byte_to_id[piece[1].to_u64()])
+        return
+    }
+
+    let tok: Vec<u32> = Vec.with_capacity(n)
+    let prev: Vec<u32> = Vec.with_capacity(n)
+    let next: Vec<u32> = Vec.with_capacity(n)
+    let pair_rank = Vec.filled(n, BPE_NONE)
+    for i in 0u64..n {
+        tok.push(t.byte_to_id[piece[i].to_u64()])
+        prev.push(if i == 0u64 { BPE_NONE } else { (i - 1u64).to_u32() })
+        next.push(if i + 1u64 < n { (i + 1u64).to_u32() } else { BPE_NONE })
+    }
+
+    let heap = std.BinaryHeap.with_capacity<std.Reverse<u64>>(n)
+    for i in 0u64..(n - 1u64) {
+        if lookup_tiktoken_rank(t, piece[i..(i + 2u64)]) is .Some(r) {
+            pair_rank[i] = r
+            heap.push(std.Reverse.new(pack_pair(r, i.to_u32())))
+        }
+    }
+
+    while heap.pop() is .Some(top) {
+        let entry = top.value
+        let best_rank = (entry >> 32u64).to_u32()
+        let l = entry & 0xFFFFFFFFu64
+        if pair_rank[l] != best_rank {
+            continue
+        }
+        let r_u32 = next[l]
+        if r_u32 == BPE_NONE || r_u32 == BPE_DELETED {
+            continue
+        }
+        let r = r_u32.to_u64()
+
+        tok[l] = best_rank
+        let rr_u32 = next[r]
+        next[l] = rr_u32
+        if rr_u32 != BPE_NONE {
+            prev[rr_u32.to_u64()] = l.to_u32()
+        }
+        next[r] = BPE_DELETED
+        prev[r] = BPE_DELETED
+        pair_rank[r] = BPE_NONE
+
+        if rr_u32 != BPE_NONE {
+            let rr = rr_u32.to_u64()
+            let rr_next = next[rr]
+            let rr_end = if rr_next == BPE_NONE { n } else { rr_next.to_u64() }
+            if lookup_tiktoken_rank(t, piece[l..rr_end]) is .Some(nr) {
+                pair_rank[l] = nr
+                heap.push(std.Reverse.new(pack_pair(nr, l.to_u32())))
+            } else {
+                pair_rank[l] = BPE_NONE
+            }
+        } else {
+            pair_rank[l] = BPE_NONE
+        }
+
+        let pl_u32 = prev[l]
+        if pl_u32 != BPE_NONE {
+            let pl = pl_u32.to_u64()
+            let l_end = if rr_u32 == BPE_NONE { n } else { rr_u32.to_u64() }
+            if lookup_tiktoken_rank(t, piece[pl..l_end]) is .Some(nr) {
+                pair_rank[pl] = nr
+                heap.push(std.Reverse.new(pack_pair(nr, pl_u32)))
+            } else {
+                pair_rank[pl] = BPE_NONE
+            }
+        }
+    }
+
+    let cur = 0u32
+    while cur != BPE_NONE {
+        let idx = cur.to_u64()
+        out.push(tok[idx])
+        cur = next[idx]
+    }
+}

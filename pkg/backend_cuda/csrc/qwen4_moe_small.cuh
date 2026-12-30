@@ -1,7 +1,7 @@
 #pragma once
 
 #include <type_traits>
-#include "qwen4_mma.cuh"
+#include "qwen4_moe_common.cuh"
 
 // Fused small-batch EXL3 routed-expert kernels for Qwen4 MoE (T=1 and T=2..8),
 // supporting uniform 2.0..4.0-bit (Rate2=4..8) mul1 (Book=2) weights.
@@ -40,52 +40,6 @@ struct MoeSmallScratch {
         return moved;
     }
 };
-
-__device__ __forceinline__ float4 moe_small_ldcg_f4(const float* p) {
-    float4 r;
-    asm volatile("ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];"
-                 : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
-                 : "l"(p));
-    return r;
-}
-
-__device__ __forceinline__ void moe_small_stcg_f4(float* p, float4 v) {
-    asm volatile("st.global.cg.v4.f32 [%0], {%1,%2,%3,%4};"
-                 :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
-                 : "memory");
-}
-
-__device__ __forceinline__ uint64_t moe_small_l2_evict_first() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint64_t policy;
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
-    return policy;
-#else
-    return 0ull;
-#endif
-}
-
-__device__ __forceinline__ void moe_small_cp_async_cg_16_evict(
-    void* smem_ptr, const void* gmem_ptr, uint64_t policy
-) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
-                 :: "r"(saddr), "l"(gmem_ptr), "l"(policy) : "memory");
-#else
-    (void)policy;
-    cp_async_cg_16(smem_ptr, gmem_ptr);
-#endif
-}
-
-__device__ __forceinline__ int32_t moe_small_atomic_inc_acq_rel(int32_t* p) {
-    int32_t prev;
-    asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], 1;"
-                 : "=r"(prev)
-                 : "l"(p)
-                 : "memory");
-    return prev;
-}
 
 template<int Rate2>
 __device__ __forceinline__ void moe_small_decode_mul1_mma(
@@ -291,10 +245,6 @@ struct MoeSmallGroupSmem {
     uint64_t pk;
 };
 
-__device__ __forceinline__ int moe_small_unpack_item(uint64_t pk, int idx) {
-    return static_cast<int>((pk >> (idx * 7)) & 127u);
-}
-
 template<int GROUP_MODE, int MAX_CNT = MOE_SMALL_MAX_T>
 __device__ __forceinline__ bool moe_small_inline_group(
     const int32_t* __restrict__ topk_idx,
@@ -303,55 +253,8 @@ __device__ __forceinline__ bool moe_small_inline_group(
     int& out_e, int& out_cnt, uint64_t& out_items_pk, int& out_total_groups
 ) {
     if constexpr (GROUP_MODE < 2) {
-        // Each lane covers one item per 32-item segment. Within each
-        // expert, start a new group every MAX_CNT occurrences.
-        const uint32_t lower = (1u << lane) - 1u;
-        const int e0 = lane < M ? topk_idx[lane] : -1;
-        const uint32_t mask0 = __match_any_sync(0xffffffffu, e0);
-        const bool head0 = lane < M && __popc(mask0 & lower) % MAX_CNT == 0;
-        const uint32_t heads0 = __ballot_sync(0xffffffffu, head0);
-        const int n0 = __popc(heads0);
-        int e1 = -1;
-        uint32_t heads1 = 0;
-        if constexpr (GROUP_MODE == 1) {
-            e1 = lane + 32 < M ? topk_idx[lane + 32] : -1;
-            const uint32_t mask1 = __match_any_sync(0xffffffffu, e1);
-            // Qwen4 validates at most 512 experts. Intersect the nine
-            // bit planes to find e1's matches in the first segment.
-            uint32_t cross = 0xffffffffu;
-            #pragma unroll
-            for (int bit = 1; bit < 512; bit <<= 1) {
-                uint32_t plane = __ballot_sync(0xffffffffu, e0 & bit);
-                cross &= (e1 & bit) ? plane : ~plane;
-            }
-            int occ = __popc(cross) + __popc(mask1 & lower);
-            heads1 = __ballot_sync(0xffffffffu, lane + 32 < M && occ % MAX_CNT == 0);
-        }
-        out_total_groups = n0 + __popc(heads1);
-        if (g >= out_total_groups) return false;
-        const bool upper = g >= n0;
-        const uint32_t heads = upper ? heads1 : heads0;
-        const int rank = upper ? g - n0 : g;
-        const bool selected = ((heads >> lane) & 1u) && __popc(heads & lower) == rank;
-        const int first = __ffs(__ballot_sync(0xffffffffu, selected)) - 1;
-        out_e = __shfl_sync(0xffffffffu, upper ? e1 : e0, first);
-        uint64_t mask = __ballot_sync(0xffffffffu, e0 == out_e);
-        if constexpr (GROUP_MODE == 1) {
-            mask |= static_cast<uint64_t>(__ballot_sync(0xffffffffu, e1 == out_e)) << 32;
-        }
-        mask &= ~0ull << (first + (upper ? 32 : 0));
-        int cnt = 0;
-        uint64_t pk = 0;
-        #pragma unroll
-        for (int i = 0; i < MAX_CNT; ++i) {
-            if (!mask) break;
-            pk |= static_cast<uint64_t>(__ffsll(mask) - 1) << (i * 7);
-            ++cnt;
-            mask &= mask - 1;
-        }
-        out_cnt = cnt;
-        out_items_pk = pk;
-        return true;
+        return moe_small_group_warp<GROUP_MODE, MAX_CNT>(
+            topk_idx, M, g, lane, out_e, out_cnt, out_items_pk, out_total_groups);
     } else {
         if (tid < M) gs->exp[tid] = topk_idx[tid];
         __syncthreads();

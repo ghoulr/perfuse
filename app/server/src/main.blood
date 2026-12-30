@@ -19,7 +19,7 @@ priv const HELP: str = r#"Usage: perfuse --model DIR [options]
   --image-dir DIR            Allow image filenames from DIR
   --asr-model PATH           File transcription and realtime final (Cohere GGUF or packed X-ASR dir)
   --asr-live-model PATH      Enable realtime preview (Cohere GGUF or packed X-ASR dir for CPU or CUDA)
-  --offload-mib auto|N       Qwen4 VRAM offload: auto (embedding-only when VRAM is tight) or target MiB (default 0)
+  --offload-mib auto|N       Qwen4 EXL3 offload: auto (embedding-only when VRAM is tight) or target MiB (default 0)
   --fp8                      Enable online FP8 on supported dense models
   --int8-prefill             Use approximate INT8 projections in Qwen4 EXL3 prefill steps (>=256 batch tokens, no vision)
 
@@ -234,11 +234,11 @@ priv fn run_server(
         let pool_limit = std.num.min(active_kv_tokens, seq_cap)
         let batch_limit = std.num.min(engine_cfg.max_num_batched_tokens.to_u64(), pool_limit).to_u32()
         // Keep the GPU runner on its owning thread while the pool parses the tokenizer.
-        let tok_path = std.path.join(cfg.model_dir, "tokenizer.json")
+        let tok_dir = cfg.model_dir.clone()
         let (model, tok, model_ms, tok_ms) = scope {
             let pending = fork {
                 let start = std.perf.now_ns()
-                let result = try tokenizer.Tokenizer.from_file(tok_path)
+                let result = try tokenizer.Tokenizer.from_dir(tok_dir)
                 (result, (std.perf.now_ns() - start) / 1000000u64)
             }
             let start = std.perf.now_ns()

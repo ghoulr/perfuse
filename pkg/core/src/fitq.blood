@@ -1,0 +1,1327 @@
+namespace core
+
+priv const FITQ_ALIGN_BYTES: u64 = 256u64
+priv const FITQ_SHARD_ALIGN_BYTES: u64 = 16384u64
+priv const FITQ_PLAIN8_WORDS: u32 = 64u32
+
+@derive(Eq, Show)
+pub struct FitqQuantConfig {
+    pub version: str
+    pub tile_order: str
+    pub manifest: str
+}
+
+@derive(Eq, Show)
+pub enum QuantizationKind {
+    None
+    Exl3
+    Fitq(FitqQuantConfig)
+    Other(str)
+}
+
+@derive(Show)
+priv struct FitqMatrixDesc {
+    name: str
+    sign: str
+    inputs: u32
+    outputs: u32
+    words: u32
+    rot_in: u32
+    rot_out: u32
+    unit: f32
+}
+
+priv struct FitqPlan {
+    table_shards: Vec<str>
+    matrices: Vec<FitqMatrixDesc>
+    weight_map: Map<str, str>
+    shard_sha256: Map<str, str>
+}
+
+priv struct FitqShardMeta {
+    file: str
+    bytes: u64
+    data_offset: u64
+    sha256: str
+}
+
+priv struct FitqExpectedPart {
+    shard: u64
+    dtype: str
+    shape: Vec<u64>
+    bytes: u64
+}
+
+priv enum FitqRecordKind {
+    Matrix {
+        code: Option<str>
+        effort: str
+        words: u32
+        rot_in: u64
+        rot_out: u64
+        sign_in: Option<str>
+        unit: f32
+    }
+    Int8Row
+    Exact { dtype: str }
+    Signs { n: u64, block: u64 }
+}
+
+priv struct FitqRecord {
+    layer: i64
+    role: str
+    shape: Vec<u64>
+    shard: u64
+    kind: FitqRecordKind
+}
+
+priv struct FitqMeta {
+    snapshot: str
+    a8_block_size: Option<u64>
+    model_type: Option<str>
+    shards: Vec<FitqShardMeta>
+    tensor_sha256: Map<str, str>
+    weights_sha256: str
+    signature: str
+    sig_start: u64
+    sig_end: u64
+    config_file: Option<(u64, str)>
+}
+
+priv struct ParsedFitqManifest {
+    meta: FitqMeta
+    tensors: Map<str, FitqRecord>
+    sorted_names: Vec<str>
+}
+
+priv fn is_plain_filename(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+            b == '_' || b == '.' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_pow2_u64(v: u64) -> bool { v >= 1u64 && (v & (v - 1u64)) == 0u64 }
+
+priv fn is_fitq_snapshot(version: str) -> bool { version == "2.0" || version == "2.0-dev" }
+
+priv fn is_fitq_pad_name(name: str) -> bool {
+    name == "__fitq_shard_pad" || name.starts_with("__fitq_pad_")
+}
+
+priv fn is_fitq_aligned_suffix(name: str) -> bool {
+    name.ends_with(".streams") || name.ends_with(".q") || name.ends_with(".s_row") || name.ends_with(".scales")
+}
+
+priv fn check_hex64(s: str, ctx: str) fails { EngineError } {
+    if s.len() != 64u64 || !std.enc.is_lower_hex(s) {
+        fail EngineError.InvalidWeights { msg: "$ctx must be 64 lowercase hex digits" }
+    }
+}
+
+priv fn fitq_code_words(code: str) -> u32 fails { EngineError } {
+    match code {
+        "fq0p5" => 4u32
+        "fq0p75" => 6u32
+        "fq1" => 8u32
+        "fq1p25" => 10u32
+        "fq1p5" => 12u32
+        "fq1p75" => 14u32
+        "fq2" => 16u32
+        "fq2p5" => 20u32
+        "fq3" => 24u32
+        "fq3p5" => 28u32
+        "fq4" => 32u32
+        "fq4p5" => 36u32
+        "fq5" => 40u32
+        "fq5p5" => 44u32
+        "fq6" => 48u32
+        "t2" | "t2p5" | "t3" | "t3p5" | "t4" | "t5" | "t6" => fail EngineError.InvalidWeights {
+            msg: "legacy FITQ 1.0 code is illegal in FITQ 2.0: $code"
+        }
+        _ => fail EngineError.InvalidWeights { msg: "unsupported FITQ 2.0 code: $code" }
+    }
+}
+
+priv fn fitq_dtype_itemsize(dtype: str) -> u64 fails { EngineError } {
+    match dtype {
+        "BOOL" | "U8" | "I8" | "F8_E4M3" | "F8_E5M2" => 1u64
+        "U16" | "I16" | "F16" | "BF16" => 2u64
+        "U32" | "I32" | "F32" => 4u64
+        "U64" | "I64" | "F64" => 8u64
+        _ => fail EngineError.InvalidWeights { msg: "unsupported FITQ exact dtype: $dtype" }
+    }
+}
+
+priv fn checked_mul_u64(a: u64, b: u64, ctx: str) -> u64 fails { EngineError } {
+    if a != 0u64 && b > std.u64.MAX / a {
+        fail EngineError.InvalidWeights { msg: "size overflow in $ctx" }
+    }
+    a * b
+}
+
+priv fn json_exact_u64(cur: std.json.Cursor, ctx: str) -> u64 fails { std.json.Bad, EngineError } {
+    let raw = cur.raw()?
+    if raw.is_empty() { fail EngineError.InvalidWeights { msg: "$ctx must be a non-negative integer" } }
+    for i in 0u64..raw.len() {
+        if raw[i] < '0' || raw[i] > '9' {
+            fail EngineError.InvalidWeights { msg: "$ctx must be a non-negative integer" }
+        }
+    }
+    cur.as_u64()?
+}
+
+priv fn json_exact_i64(cur: std.json.Cursor, ctx: str) -> i64 fails { std.json.Bad, EngineError } {
+    let raw = cur.raw()?
+    let start = if !raw.is_empty() && raw[0] == '-' { 1u64 } else { 0u64 }
+    if start >= raw.len() { fail EngineError.InvalidWeights { msg: "$ctx must be an integer" } }
+    for i in start..raw.len() {
+        if raw[i] < '0' || raw[i] > '9' {
+            fail EngineError.InvalidWeights { msg: "$ctx must be an integer" }
+        }
+    }
+    cur.as_i64()?
+}
+
+priv fn json_exact_f32_unit(cur: std.json.Cursor, ctx: str) -> f32 fails { std.json.Bad, EngineError } {
+    if cur.kind()? != .Number {
+        fail EngineError.InvalidWeights { msg: "$ctx must be a finite positive fp32 number" }
+    }
+    let raw = cur.raw()?
+    let has_float = for i in 0u64..raw.len() {
+        if raw[i] == '.' || raw[i] == 'e' || raw[i] == 'E' { break true }
+    } else { false }
+    if !has_float {
+        fail EngineError.InvalidWeights { msg: "$ctx must be a JSON floating-point number" }
+    }
+    let v64 = cur.as_f64()?
+    let v32 = v64.to_f32()
+    if !std.f64.is_finite(v64) || v64 <= 0.0 || !std.f32.is_finite(v32) || v32 <= 0.0f32 || v32.to_f64() != v64 {
+        fail EngineError.InvalidWeights { msg: "$ctx must be an exact finite positive fp32 value" }
+    }
+    v32
+}
+
+/// Parses and validates `config.json`'s `quantization_config` object.
+pub fn parse_quantization_config(raw: str) -> QuantizationKind fails { EngineError } {
+    if raw.is_empty() { return .None }
+    let cur = std.json.Cursor.new(raw)
+    try {
+        if cur.kind()? != .Object { fail EngineError.InvalidConfig { msg: "invalid quantization_config" } }
+        let seen: Set<str> = Set.new()
+        let method = Option<str>.None
+        let version = Option<str>.None
+        let tile_order = Option<str>.None
+        let manifest = Option<str>.None
+        let bad_field = Option<str>.None
+        let obj = cur
+        while obj.next_field()? is .Some(field) {
+            let k = field.key_str()?
+            if !seen.insert(k.clone()) { fail EngineError.InvalidConfig { msg: "invalid quantization_config" } }
+            match k {
+                "quant_method" => method = .Some(field.value.as_str()?)
+                "version" => {
+                    if field.value.kind()? == .Str { version = .Some(field.value.as_str()?) }
+                    else { bad_field = .Some("version") }
+                }
+                "tile_order" => {
+                    if field.value.kind()? == .Str { tile_order = .Some(field.value.as_str()?) }
+                    else { bad_field = .Some("tile_order") }
+                }
+                "manifest" => {
+                    if field.value.kind()? == .Str { manifest = .Some(field.value.as_str()?) }
+                    else { bad_field = .Some("manifest") }
+                }
+                _ => bad_field = .Some(k)
+            }
+        }
+        if !obj.at_end() { fail EngineError.InvalidConfig { msg: "invalid quantization_config" } }
+        let .Some(m) = method else { fail EngineError.InvalidConfig { msg: "invalid quantization_config" } }
+        if m == "exl3" { return .Exl3 }
+        if m != "fitq" { return .Other(m) }
+        if bad_field is .Some(bf) {
+            fail EngineError.InvalidConfig { msg: "invalid FITQ quantization_config field: $bf" }
+        }
+        let .Some(ver) = version else { fail EngineError.InvalidConfig { msg: "FITQ quantization_config missing version" } }
+        if !is_fitq_snapshot(ver) {
+            fail EngineError.InvalidConfig { msg: "unsupported FITQ version: $ver (expected 2.0 or 2.0-dev)" }
+        }
+        let .Some(order) = tile_order else { fail EngineError.InvalidConfig { msg: "FITQ quantization_config missing tile_order" } }
+        if order != "input_major" {
+            fail EngineError.InvalidConfig { msg: "unsupported FITQ tile_order: $order (expected input_major)" }
+        }
+        let .Some(man) = manifest else { fail EngineError.InvalidConfig { msg: "FITQ quantization_config missing manifest" } }
+        if !is_plain_filename(man) || !man.ends_with(".json") || man.ends_with(".safetensors.index.json") {
+            fail EngineError.InvalidConfig { msg: "invalid FITQ manifest filename: $man" }
+        }
+        .Fitq(FitqQuantConfig { version: ver, tile_order: order, manifest: man })
+    } catch {
+        std.json.Bad { .. } => fail EngineError.InvalidConfig { msg: "invalid quantization_config" }
+        _ => ?
+    }
+}
+
+priv fn verify_manifest_signature(raw: [u8], meta: FitqMeta) fails { EngineError } {
+    let a = meta.sig_start
+    let b = meta.sig_end
+    if b < a + 66u64 || b - a != 66u64 || raw[a] != '"' || raw[b - 1u64] != '"' {
+        fail EngineError.InvalidWeights { msg: "FITQ manifest meta.signature must be a 64-hex JSON string" }
+    }
+    let zeros: [u8; 64] = ['0'; 64]
+    let h = std.crypto.Sha256.new()
+    h.update(raw[0u64..a + 1u64])
+    h.update(zeros)
+    h.update(raw[b - 1u64..raw.len()])
+    if std.enc.hex_32(h.finish()) != meta.signature {
+        fail EngineError.InvalidWeights { msg: "FITQ manifest meta.signature mismatch" }
+    }
+}
+
+priv fn parse_fitq_names(cur: std.json.Cursor) fails { std.json.Bad, EngineError } {
+    if cur.kind()? != .Object { fail EngineError.InvalidWeights { msg: "FITQ meta.names must be an object" } }
+    let seen: Set<str> = Set.new()
+    let obj = cur
+    while obj.next_field()? is .Some(field) {
+        let k = field.key_str()?
+        if !seen.insert(k.clone()) || (k != "embedding" && k != "experts" && k != "head" && k != "layers") {
+            fail EngineError.InvalidWeights { msg: "invalid key in FITQ meta.names: $k" }
+        }
+        if field.value.as_str()?.is_empty() {
+            fail EngineError.InvalidWeights { msg: "FITQ meta.names.$k must be non-empty" }
+        }
+    }
+    if seen.len() != 4u64 {
+        fail EngineError.InvalidWeights { msg: "FITQ meta.names must define embedding, experts, head, and layers" }
+    }
+}
+
+priv fn parse_fitq_required_features(cur: std.json.Cursor) fails { std.json.Bad, EngineError } {
+    if cur.kind()? != .Array { fail EngineError.InvalidWeights { msg: "FITQ meta.required_features must be an array" } }
+    let arr = cur
+    let prev = Option<str>.None
+    let first = Option<str>.None
+    while arr.next_elem()? is .Some(elem) {
+        let feat = elem.as_str()?
+        if feat.is_empty() { fail EngineError.InvalidWeights { msg: "FITQ meta.required_features entry must be non-empty" } }
+        if prev is .Some(p) && feat.cmp(p) != .Greater {
+            fail EngineError.InvalidWeights { msg: "FITQ meta.required_features must be sorted and distinct" }
+        }
+        if first.is_none() { first = .Some(feat.clone()) }
+        prev = .Some(feat)
+    }
+    if first is .Some(f) {
+        fail EngineError.InvalidConfig { msg: "unsupported FITQ required feature: $f" }
+    }
+}
+
+priv fn parse_fitq_shards(cur: std.json.Cursor) -> Vec<FitqShardMeta> fails { std.json.Bad, EngineError } {
+    if cur.kind()? != .Array { fail EngineError.InvalidWeights { msg: "FITQ meta.shards must be an array" } }
+    let shards: Vec<FitqShardMeta> = []
+    let seen_files: Set<str> = Set.new()
+    let arr = cur
+    let idx = 0u64
+    while arr.next_elem()? is .Some(elem) {
+        if elem.kind()? != .Object { fail EngineError.InvalidWeights { msg: "FITQ meta.shards[$idx] must be an object" } }
+        let keys: Set<str> = Set.new()
+        let file = Option<str>.None
+        let bytes = Option<u64>.None
+        let data_offset = Option<u64>.None
+        let sha256 = Option<str>.None
+        let obj = elem
+        while obj.next_field()? is .Some(field) {
+            let k = field.key_str()?
+            if !keys.insert(k.clone()) { fail EngineError.InvalidWeights { msg: "duplicate key in FITQ meta.shards[$idx]: $k" } }
+            match k {
+                "file" => {
+                    let f = field.value.as_str()?
+                    if !is_plain_filename(f) || !f.ends_with(".safetensors") || !seen_files.insert(f.clone()) {
+                        fail EngineError.InvalidWeights { msg: "invalid or duplicate FITQ shard filename: $f" }
+                    }
+                    file = .Some(f)
+                }
+                "bytes" => {
+                    let nb = json_exact_u64(field.value, "FITQ meta.shards[$idx].bytes")?
+                    if nb == 0u64 || nb % FITQ_SHARD_ALIGN_BYTES != 0u64 {
+                        fail EngineError.InvalidWeights { msg: "FITQ shard bytes ($nb) must be a positive multiple of $FITQ_SHARD_ALIGN_BYTES" }
+                    }
+                    bytes = .Some(nb)
+                }
+                "data_offset" => {
+                    let off = json_exact_u64(field.value, "FITQ meta.shards[$idx].data_offset")?
+                    if off == 0u64 || off % FITQ_ALIGN_BYTES != 0u64 {
+                        fail EngineError.InvalidWeights { msg: "FITQ shard data_offset ($off) must be positive and 256-byte aligned" }
+                    }
+                    data_offset = .Some(off)
+                }
+                "sha256" => {
+                    let s = field.value.as_str()?
+                    check_hex64(s, "FITQ meta.shards[$idx].sha256")?
+                    sha256 = .Some(s)
+                }
+                "group" => {
+                    if field.value.kind()? != .Null && field.value.as_str()?.is_empty() {
+                        fail EngineError.InvalidWeights { msg: "FITQ meta.shards[$idx].group must be non-empty" }
+                    }
+                }
+                _ => fail EngineError.InvalidWeights { msg: "unknown key in FITQ meta.shards[$idx]: $k" }
+            }
+        }
+        let .Some(f) = file else { fail EngineError.InvalidWeights { msg: "FITQ meta.shards[$idx] missing file" } }
+        let .Some(nb) = bytes else { fail EngineError.InvalidWeights { msg: "FITQ meta.shards[$idx] missing bytes" } }
+        let .Some(off) = data_offset else { fail EngineError.InvalidWeights { msg: "FITQ meta.shards[$idx] missing data_offset" } }
+        let .Some(sh) = sha256 else { fail EngineError.InvalidWeights { msg: "FITQ meta.shards[$idx] missing sha256" } }
+        if off >= nb {
+            fail EngineError.InvalidWeights { msg: "invalid FITQ meta.shards[$idx] data_offset" }
+        }
+        shards.push(FitqShardMeta { file: f, bytes: nb, data_offset: off, sha256: sh })
+        idx += 1u64
+    }
+    if shards.is_empty() { fail EngineError.InvalidWeights { msg: "FITQ meta.shards must not be empty" } }
+    shards
+}
+
+priv fn parse_fitq_source_files(
+    cur: std.json.Cursor,
+    manifest_name: str,
+) -> Option<(u64, str)> fails { std.json.Bad, EngineError } {
+    if cur.kind()? == .Null { return .None }
+    if cur.kind()? != .Object { fail EngineError.InvalidWeights { msg: "FITQ meta.source_files must be an object" } }
+    let seen: Set<str> = Set.new()
+    let cfg_entry = Option<(u64, str)>.None
+    let obj = cur
+    while obj.next_field()? is .Some(field) {
+        let fn_name = field.key_str()?
+        if !seen.insert(fn_name.clone()) || !is_plain_filename(fn_name) ||
+            fn_name == "fitq_manifest.json" || fn_name == manifest_name ||
+            fn_name.ends_with(".fitq") || fn_name.ends_with(".fitq.shard") ||
+            fn_name.ends_with(".safetensors") || fn_name.ends_with(".safetensors.index.json") {
+            fail EngineError.InvalidWeights { msg: "invalid FITQ meta.source_files filename: $fn_name" }
+        }
+        if field.value.kind()? != .Object {
+            fail EngineError.InvalidWeights { msg: "FITQ meta.source_files[$fn_name] must be an object" }
+        }
+        let ek_seen: Set<str> = Set.new()
+        let ent_bytes = Option<u64>.None
+        let ent_sha = Option<str>.None
+        let ent = field.value
+        while ent.next_field()? is .Some(ef) {
+            let ek = ef.key_str()?
+            if !ek_seen.insert(ek.clone()) { fail EngineError.InvalidWeights { msg: "duplicate key in source_files[$fn_name]" } }
+            match ek {
+                "bytes" => ent_bytes = .Some(json_exact_u64(ef.value, "source_files[$fn_name].bytes")?)
+                "sha256" => {
+                    let s = ef.value.as_str()?
+                    check_hex64(s, "source_files[$fn_name].sha256")?
+                    ent_sha = .Some(s)
+                }
+                _ => fail EngineError.InvalidWeights { msg: "unexpected key $ek in source_files[$fn_name]" }
+            }
+        }
+        let .Some(nb) = ent_bytes else { fail EngineError.InvalidWeights { msg: "source_files[$fn_name] missing bytes" } }
+        let .Some(sh) = ent_sha else { fail EngineError.InvalidWeights { msg: "source_files[$fn_name] missing sha256" } }
+        if fn_name == "config.json" { cfg_entry = .Some((nb, sh)) }
+    }
+    cfg_entry
+}
+
+priv fn parse_fitq_meta(
+    meta_bytes: [u8],
+    meta_offset: u64,
+    qcfg: FitqQuantConfig,
+) -> FitqMeta fails { std.json.Bad, EngineError } {
+    let obj = std.json.Cursor.new(meta_bytes)
+    if obj.kind()? != .Object { fail EngineError.InvalidWeights { msg: "FITQ manifest meta must be an object" } }
+    let seen: Set<str> = Set.new()
+    let snapshot = "2.0"
+    let has_names = false
+    let has_partial = false
+    let a8_block_size: Option<u64> = .Some(128u64)
+    let model_type = Option<str>.None
+    let shards = Option<Vec<FitqShardMeta>>.None
+    let tensor_sha256 = Option<Map<str, str>>.None
+    let weights_sha256 = Option<str>.None
+    let signature = Option<str>.None
+    let sig_start = 0u64
+    let sig_end = 0u64
+    let config_file = Option<(u64, str)>.None
+
+    while obj.next_field()? is .Some(field) {
+        let k = field.key_str()?
+        if !seen.insert(k.clone()) { fail EngineError.InvalidWeights { msg: "duplicate key in FITQ meta: $k" } }
+        match k {
+            "sizes" | "stats" => fail EngineError.InvalidWeights { msg: "forbidden key meta.$k in FITQ 2.0 manifest" }
+            "snapshot" => {
+                let s = field.value.as_str()?
+                if !is_fitq_snapshot(s) { fail EngineError.InvalidConfig { msg: "unsupported FITQ meta.snapshot: $s" } }
+                snapshot = s
+            }
+            "names" => {
+                parse_fitq_names(field.value)?
+                has_names = true
+            }
+            "partial" => {
+                if field.value.kind()? != .Null {
+                    fail EngineError.InvalidConfig { msg: "partial FITQ checkpoints are not supported" }
+                }
+                has_partial = true
+            }
+            "trim" => {
+                if field.value.kind()? != .Null {
+                    fail EngineError.InvalidConfig { msg: "trimmed FITQ checkpoints are not supported" }
+                }
+            }
+            "a8_block_size" => {
+                if field.value.kind()? == .Null {
+                    a8_block_size = .None
+                } else {
+                    let b = json_exact_u64(field.value, "FITQ meta.a8_block_size")?
+                    if b < 16u64 || !is_pow2_u64(b) {
+                        fail EngineError.InvalidConfig { msg: "invalid FITQ meta.a8_block_size: $b" }
+                    }
+                    a8_block_size = .Some(b)
+                }
+            }
+            "required_features" => parse_fitq_required_features(field.value)?
+            "optional_extensions" => {
+                if field.value.kind()? != .Object {
+                    fail EngineError.InvalidWeights { msg: "FITQ meta.optional_extensions must be an object" }
+                }
+            }
+            "model" => {
+                if field.value.kind()? != .Object { fail EngineError.InvalidWeights { msg: "FITQ meta.model must be an object" } }
+                if field.value.opt_field("model_type")? is .Some(mt) && mt.kind()? != .Null {
+                    model_type = .Some(mt.as_str()?)
+                }
+            }
+            "shards" => shards = .Some(parse_fitq_shards(field.value)?)
+            "tensor_sha256" => {
+                if field.value.kind()? != .Object { fail EngineError.InvalidWeights { msg: "FITQ meta.tensor_sha256 must be an object" } }
+                let ts: Map<str, str> = Map.new()
+                let tcur = field.value
+                while tcur.next_field()? is .Some(tf) {
+                    let tn = tf.key_str()?
+                    if ts.contains(tn) { fail EngineError.InvalidWeights { msg: "duplicate key in meta.tensor_sha256: $tn" } }
+                    let digest = tf.value.as_str()?
+                    check_hex64(digest, "meta.tensor_sha256[$tn]")?
+                    ts.insert(tn, digest)
+                }
+                tensor_sha256 = .Some(ts)
+            }
+            "weights_sha256" => {
+                let ws = field.value.as_str()?
+                check_hex64(ws, "FITQ meta.weights_sha256")?
+                weights_sha256 = .Some(ws)
+            }
+            "signature" => {
+                let vlen = field.value.raw()?.len()
+                sig_end = meta_offset + obj.offset()
+                sig_start = sig_end - vlen
+                let sig = field.value.as_str()?
+                check_hex64(sig, "FITQ meta.signature")?
+                signature = .Some(sig)
+            }
+            "source_files" => config_file = parse_fitq_source_files(field.value, qcfg.manifest)?
+            _ => ()
+        }
+    }
+
+    if snapshot != qcfg.version {
+        fail EngineError.InvalidConfig { msg: "FITQ version mismatch: config has ${qcfg.version}, manifest has $snapshot" }
+    }
+    if !has_names || !has_partial {
+        fail EngineError.InvalidWeights { msg: "FITQ manifest missing required meta.names or meta.partial" }
+    }
+    let .Some(sh) = shards else { fail EngineError.InvalidWeights { msg: "FITQ manifest missing meta.shards" } }
+    let .Some(ts) = tensor_sha256 else { fail EngineError.InvalidWeights { msg: "FITQ manifest missing meta.tensor_sha256" } }
+    let .Some(ws) = weights_sha256 else { fail EngineError.InvalidWeights { msg: "FITQ manifest missing meta.weights_sha256" } }
+    let .Some(sig) = signature else { fail EngineError.InvalidWeights { msg: "FITQ manifest missing meta.signature" } }
+    FitqMeta { snapshot, a8_block_size, model_type, shards: sh, tensor_sha256: ts, weights_sha256: ws, signature: sig, sig_start, sig_end, config_file }
+}
+
+priv fn parse_u64_shape(cur: std.json.Cursor, ctx: str) -> Vec<u64> fails { std.json.Bad, EngineError } {
+    if cur.kind()? != .Array { fail EngineError.InvalidWeights { msg: "$ctx.shape must be an array" } }
+    let out: Vec<u64> = []
+    let arr = cur
+    while arr.next_elem()? is .Some(elem) { out.push(json_exact_u64(elem, "$ctx.shape")?) }
+    out
+}
+
+priv fn parse_parts_map(cur: std.json.Cursor, ctx: str) -> Map<str, str> fails { std.json.Bad, EngineError } {
+    if cur.kind()? != .Object { fail EngineError.InvalidWeights { msg: "$ctx.parts must be an object" } }
+    let parts: Map<str, str> = Map.new()
+    let obj = cur
+    while obj.next_field()? is .Some(field) {
+        let pn = field.key_str()?
+        let st_name = field.value.as_str()?
+        if parts.contains(pn) || st_name.is_empty() || st_name == "__metadata__" || is_fitq_pad_name(st_name) {
+            fail EngineError.InvalidWeights { msg: "invalid or duplicate part $pn in $ctx" }
+        }
+        parts.insert(pn, st_name)
+    }
+    parts
+}
+
+priv fn check_part(parts: Map<str, str>, key: str, want: str, ctx: str) fails { EngineError } {
+    let .Some(got) = parts.lookup(key) else { fail EngineError.InvalidWeights { msg: "$ctx missing part $key" } }
+    if got != want { fail EngineError.InvalidWeights { msg: "$ctx.parts.$key ($got) != $want" } }
+}
+
+priv fn parse_fitq_tensor_record(
+    name: str,
+    cur: std.json.Cursor,
+    num_shards: u64,
+) -> FitqRecord fails { std.json.Bad, EngineError } {
+    if cur.kind()? != .Object { fail EngineError.InvalidWeights { msg: "FITQ tensor $name must be an object" } }
+    let seen: Set<str> = Set.new()
+    let kind_str = Option<str>.None
+    let layer = Option<i64>.None
+    let role = Option<str>.None
+    let shape = Option<Vec<u64>>.None
+    let parts = Option<Map<str, str>>.None
+    let shard = Option<u64>.None
+    let code = Option<str>.None
+    let effort = Option<str>.None
+    let rot_in = Option<u64>.None
+    let rot_out = Option<u64>.None
+    let has_sign_in = false
+    let sign_in = Option<str>.None
+    let tile_order = Option<str>.None
+    let unit = Option<f32>.None
+    let dtype = Option<str>.None
+    let sign_n = Option<u64>.None
+    let sign_block = Option<u64>.None
+
+    let obj = cur
+    while obj.next_field()? is .Some(field) {
+        let k = field.key_str()?
+        if !seen.insert(k.clone()) { fail EngineError.InvalidWeights { msg: "duplicate key $k in FITQ tensor $name" } }
+        match k {
+            "kind" => kind_str = .Some(field.value.as_str()?)
+            "layer" => layer = .Some(json_exact_i64(field.value, "FITQ tensor $name.layer")?)
+            "role" => role = .Some(field.value.as_str()?)
+            "shape" => shape = .Some(parse_u64_shape(field.value, "FITQ tensor $name")?)
+            "parts" => parts = .Some(parse_parts_map(field.value, "FITQ tensor $name")?)
+            "shard" => {
+                let si = json_exact_u64(field.value, "FITQ tensor $name.shard")?
+                if si >= num_shards { fail EngineError.InvalidWeights { msg: "FITQ tensor $name.shard out of range" } }
+                shard = .Some(si)
+            }
+            "code" => code = .Some(field.value.as_str()?)
+            "effort" => effort = .Some(field.value.as_str()?)
+            "rot_in" => rot_in = .Some(json_exact_u64(field.value, "FITQ tensor $name.rot_in")?)
+            "rot_out" => rot_out = .Some(json_exact_u64(field.value, "FITQ tensor $name.rot_out")?)
+            "sign_in" => {
+                has_sign_in = true
+                if field.value.kind()? == .Null {
+                    sign_in = .None
+                } else {
+                    let s = field.value.as_str()?
+                    if s.is_empty() { fail EngineError.InvalidWeights { msg: "FITQ tensor $name.sign_in must be non-empty or null" } }
+                    sign_in = .Some(s)
+                }
+            }
+            "tile_order" => tile_order = .Some(field.value.as_str()?)
+            "unit" => unit = .Some(json_exact_f32_unit(field.value, "FITQ tensor $name.unit")?)
+            "dtype" => dtype = .Some(field.value.as_str()?)
+            "n" => sign_n = .Some(json_exact_u64(field.value, "FITQ tensor $name.n")?)
+            "block" => sign_block = .Some(json_exact_u64(field.value, "FITQ tensor $name.block")?)
+            _ => fail EngineError.InvalidWeights { msg: "unexpected key $k in FITQ tensor $name" }
+        }
+    }
+
+    let .Some(ks) = kind_str else { fail EngineError.InvalidWeights { msg: "FITQ tensor $name missing kind" } }
+    let .Some(ly) = layer else { fail EngineError.InvalidWeights { msg: "FITQ tensor $name missing layer" } }
+    let .Some(rl) = role else { fail EngineError.InvalidWeights { msg: "FITQ tensor $name missing role" } }
+    let .Some(sh) = shape else { fail EngineError.InvalidWeights { msg: "FITQ tensor $name missing shape" } }
+    let .Some(pm) = parts else { fail EngineError.InvalidWeights { msg: "FITQ tensor $name missing parts" } }
+    let .Some(si) = shard else { fail EngineError.InvalidWeights { msg: "FITQ tensor $name missing shard" } }
+
+    let kind = match ks {
+        "packed" | "plain8" => {
+            let is_packed = ks == "packed"
+            if seen.len() != (if is_packed { 13u64 } else { 9u64 }) || !has_sign_in {
+                fail EngineError.InvalidWeights { msg: "FITQ $ks tensor $name has invalid keys" }
+            }
+            let .Some(ri) = rot_in else { fail EngineError.InvalidWeights { msg: "FITQ $ks tensor $name missing rot_in" } }
+            let .Some(ro) = rot_out else { fail EngineError.InvalidWeights { msg: "FITQ $ks tensor $name missing rot_out" } }
+            if sh.len() != 2u64 || sh[0] < 16u64 || sh[1] < 16u64 || sh[0] % 16u64 != 0u64 || sh[1] % 16u64 != 0u64 ||
+                sh[0] > 2147483647u64 || sh[1] > 2147483647u64 {
+                fail EngineError.InvalidWeights { msg: "FITQ matrix $name shape must be [N, K] positive multiples of 16" }
+            }
+            if !is_pow2_u64(ri) || sh[1] % ri != 0u64 || !is_pow2_u64(ro) || sh[0] % ro != 0u64 ||
+                sign_in.is_none() != (ri == 1u64) {
+                fail EngineError.InvalidWeights { msg: "FITQ matrix $name invalid rotation or sign_in" }
+            }
+            if pm.len() != (if ro > 1u64 { 3u64 } else { 2u64 }) {
+                fail EngineError.InvalidWeights { msg: "FITQ matrix $name unexpected parts count" }
+            }
+            check_part(pm, "s_row", "${name}.s_row", "FITQ tensor $name")?
+            if ro > 1u64 { check_part(pm, "out_signs", "${name}.out_signs", "FITQ tensor $name")? }
+            if is_packed {
+                let .Some(c) = code else { fail EngineError.InvalidWeights { msg: "FITQ packed $name missing code" } }
+                let words = fitq_code_words(c)?
+                let .Some(ef) = effort else { fail EngineError.InvalidWeights { msg: "FITQ packed $name missing effort" } }
+                if tile_order != .Some("input_major") {
+                    fail EngineError.InvalidWeights { msg: "FITQ packed $name tile_order != input_major" }
+                }
+                let .Some(u) = unit else { fail EngineError.InvalidWeights { msg: "FITQ packed $name missing unit" } }
+                check_part(pm, "streams", "${name}.streams", "FITQ tensor $name")?
+                FitqRecordKind.Matrix { code: .Some(c), effort: ef, words, rot_in: ri, rot_out: ro, sign_in, unit: u }
+            } else {
+                check_part(pm, "u8", "${name}.q", "FITQ tensor $name")?
+                FitqRecordKind.Matrix { code: .None, effort: "", words: FITQ_PLAIN8_WORDS, rot_in: ri, rot_out: ro, sign_in, unit: 1.0f32 }
+            }
+        }
+        "int8row" => {
+            if seen.len() != 6u64 || sh.len() != 2u64 || sh[0] == 0u64 || sh[1] == 0u64 || pm.len() != 2u64 {
+                fail EngineError.InvalidWeights { msg: "FITQ int8row tensor $name has invalid schema or shape" }
+            }
+            check_part(pm, "u8", "${name}.q", "FITQ tensor $name")?
+            check_part(pm, "scale", "${name}.scales", "FITQ tensor $name")?
+            FitqRecordKind.Int8Row
+        }
+        "exact" => {
+            if seen.len() != 7u64 || pm.len() != 1u64 {
+                fail EngineError.InvalidWeights { msg: "FITQ exact tensor $name has invalid keys or parts" }
+            }
+            let .Some(dt) = dtype else { fail EngineError.InvalidWeights { msg: "FITQ exact $name missing dtype" } }
+            let _ = fitq_dtype_itemsize(dt)?
+            let numel = 1u64
+            for dim in sh {
+                if dim == 0u64 { fail EngineError.InvalidWeights { msg: "FITQ exact $name must have non-zero elements" } }
+                numel = checked_mul_u64(numel, dim, "FITQ tensor $name")?
+            }
+            check_part(pm, "data", name, "FITQ tensor $name")?
+            FitqRecordKind.Exact { dtype: dt }
+        }
+        "signs" => {
+            if seen.len() != 8u64 || pm.len() != 1u64 {
+                fail EngineError.InvalidWeights { msg: "FITQ signs tensor $name has invalid keys or parts" }
+            }
+            let .Some(n) = sign_n else { fail EngineError.InvalidWeights { msg: "FITQ signs $name missing n" } }
+            let .Some(blk) = sign_block else { fail EngineError.InvalidWeights { msg: "FITQ signs $name missing block" } }
+            if sh.len() != 1u64 || n == 0u64 || sh[0] != n || !is_pow2_u64(blk) || n % blk != 0u64 {
+                fail EngineError.InvalidWeights { msg: "FITQ signs $name invalid n=$n block=$blk" }
+            }
+            check_part(pm, "bits", "${name}.signs", "FITQ tensor $name")?
+            FitqRecordKind.Signs { n, block: blk }
+        }
+        _ => fail EngineError.InvalidConfig { msg: "unsupported FITQ 2.0 tensor kind $ks for $name" }
+    }
+    let is_ple_table = name.contains(".ple.ple_embedding.")
+    match rl {
+        "table" => match kind {
+            .Exact { dtype } if is_ple_table && dtype == "BF16" => ()
+            _ => fail EngineError.InvalidConfig { msg: "unsupported FITQ table tensor $name (expected exact BF16 PLE table)" }
+        }
+        "table_const" => match kind {
+            .Exact { dtype } if is_ple_table && dtype == "I64" => ()
+            _ => fail EngineError.InvalidConfig { msg: "unsupported FITQ table_const tensor $name (expected exact I64 PLE metadata)" }
+        }
+        _ => if is_ple_table {
+            fail EngineError.InvalidConfig { msg: "FITQ PLE table tensor $name has unexpected role $rl" }
+        }
+    }
+    FitqRecord { layer: ly, role: rl, shape: sh, shard: si, kind }
+}
+
+priv fn push_canon_str(mut buf: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut buf, s, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+}
+
+priv fn push_canon_shape(mut buf: std.bytes.Bytes, shape: Vec<u64>) {
+    buf.push_byte('[')
+    for i in 0u64..shape.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        buf.push_u64(shape[i])
+    }
+    buf.push_byte(']')
+}
+
+priv fn compute_v2_weights_sha256(
+    sorted_names: Vec<str>,
+    tensor_sha256: Map<str, str>,
+    tensors: Map<str, FitqRecord>,
+) -> str fails { EngineError } {
+    let h = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    buf.push_str(r#"{"tensor_sha256":{"#)
+    for i in 0u64..sorted_names.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let name = sorted_names[i]
+        let .Some(digest) = tensor_sha256.get_view(name) else {
+            fail EngineError.InvalidWeights { msg: "FITQ meta.tensor_sha256 missing $name" }
+        }
+        push_canon_str(mut buf, name)
+        buf.push_byte(':')
+        push_canon_str(mut buf, digest)
+        if buf.len() >= 3584u64 { h.update(buf.view_of()); buf.clear() }
+    }
+    buf.push_str(r#"},"tensors":{"#)
+    for i in 0u64..sorted_names.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let name = sorted_names[i]
+        let .Some(rec) = tensors.get_view(name) else {
+            fail EngineError.InvalidWeights { msg: "internal: missing FITQ tensor $name" }
+        }
+        push_canon_str(mut buf, name)
+        buf.push_str(":{")
+        match rec.kind {
+            .Matrix { code, effort, rot_in, rot_out, sign_in, unit, .. } => {
+                if code is .Some(c) {
+                    buf.push_str(r#""code":"#)
+                    push_canon_str(mut buf, c)
+                    buf.push_str(r#","effort":"#)
+                    push_canon_str(mut buf, effort)
+                    buf.push_str(r#","kind":"packed","layer":"#)
+                } else {
+                    buf.push_str(r#""kind":"plain8","layer":"#)
+                }
+                buf.push_i64(rec.layer)
+                buf.push_str(r#","role":"#)
+                push_canon_str(mut buf, rec.role)
+                buf.push_str(r#","rot_in":"#)
+                buf.push_u64(rot_in)
+                buf.push_str(r#","rot_out":"#)
+                buf.push_u64(rot_out)
+                buf.push_str(r#","shape":"#)
+                push_canon_shape(mut buf, rec.shape)
+                buf.push_str(r#","sign_in":"#)
+                match sign_in {
+                    .Some(s) => push_canon_str(mut buf, s)
+                    .None => buf.push_str("null")
+                }
+                if code.is_some() {
+                    buf.push_str(r#","tile_order":"input_major","unit":""#)
+                    buf.push_hex(std.f32.to_bits(unit).to_u64(), 8u64, std.enc.Case.Lower)
+                    buf.push_byte('"')
+                }
+            }
+            .Int8Row => {
+                buf.push_str(r#""kind":"int8row","layer":"#)
+                buf.push_i64(rec.layer)
+                buf.push_str(r#","role":"#)
+                push_canon_str(mut buf, rec.role)
+                buf.push_str(r#","shape":"#)
+                push_canon_shape(mut buf, rec.shape)
+            }
+            .Exact { dtype } => {
+                buf.push_str(r#""dtype":"#)
+                push_canon_str(mut buf, dtype)
+                buf.push_str(r#","kind":"exact","layer":"#)
+                buf.push_i64(rec.layer)
+                buf.push_str(r#","role":"#)
+                push_canon_str(mut buf, rec.role)
+                buf.push_str(r#","shape":"#)
+                push_canon_shape(mut buf, rec.shape)
+            }
+            .Signs { n, block } => {
+                buf.push_str(r#""block":"#)
+                buf.push_u64(block)
+                buf.push_str(r#","kind":"signs","layer":"#)
+                buf.push_i64(rec.layer)
+                buf.push_str(r#","n":"#)
+                buf.push_u64(n)
+                buf.push_str(r#","role":"#)
+                push_canon_str(mut buf, rec.role)
+                buf.push_str(r#","shape":"#)
+                push_canon_shape(mut buf, rec.shape)
+            }
+        }
+        buf.push_byte('}')
+        if buf.len() >= 3584u64 { h.update(buf.view_of()); buf.clear() }
+    }
+    buf.push_str("}}")
+    h.update(buf.view_of())
+    std.enc.hex_32(h.finish())
+}
+
+priv fn validate_sign_pairing(
+    sorted_names: Vec<str>,
+    tensors: Map<str, FitqRecord>,
+    a8_block_size: Option<u64>,
+) fails { EngineError } {
+    let has_rotated = false
+    for tname in sorted_names {
+        let .Some(rec) = tensors.get_view(tname) else { continue }
+        let .Matrix { rot_in, sign_in, .. } = rec.kind else { continue }
+        if rot_in == 1u64 { continue }
+        has_rotated = true
+        let .Some(sn) = sign_in else {
+            fail EngineError.InvalidWeights { msg: "FITQ matrix $tname missing sign_in for rot_in=$rot_in" }
+        }
+        let .Some(srec) = tensors.get_view(sn) else {
+            fail EngineError.InvalidWeights { msg: "FITQ matrix $tname references missing sign_in $sn" }
+        }
+        match srec.kind {
+            .Signs { n, block } if n == rec.shape[1] && block == rot_in => ()
+            _ => fail EngineError.InvalidWeights { msg: "FITQ matrix $tname sign_in $sn shape/block mismatch" }
+        }
+    }
+    if has_rotated && a8_block_size != .Some(128u64) {
+        fail EngineError.InvalidConfig { msg: "FITQ runtime requires meta.a8_block_size == 128 for rotated matrices" }
+    }
+}
+
+priv fn parse_and_validate_fitq_manifest(
+    raw: [u8],
+    qcfg: FitqQuantConfig,
+    expected_model_type: str,
+) -> ParsedFitqManifest fails { EngineError } {
+    let obj = std.json.Cursor.new(raw)
+    try {
+        if obj.kind()? != .Object { fail EngineError.InvalidWeights { msg: "FITQ manifest root must be an object" } }
+        let seen: Set<str> = Set.new()
+        let format_ok = false
+        let version_ok = false
+        let order_ok = false
+        let meta_span = Option<(u64, u64)>.None
+        let tensors_cur = Option<std.json.Cursor>.None
+        while obj.next_field()? is .Some(field) {
+            let k = field.key_str()?
+            if !seen.insert(k.clone()) { fail EngineError.InvalidWeights { msg: "duplicate top-level key in FITQ manifest: $k" } }
+            match k {
+                "format" => {
+                    if field.value.as_str()? != "FITQ" { fail EngineError.InvalidWeights { msg: "invalid FITQ manifest format" } }
+                    format_ok = true
+                }
+                "version" => {
+                    if json_exact_u64(field.value, "FITQ manifest version")? != 2u64 {
+                        fail EngineError.InvalidConfig { msg: "unsupported FITQ container version (expected 2)" }
+                    }
+                    version_ok = true
+                }
+                "tile_order" => {
+                    if field.value.as_str()? != "input_major" {
+                        fail EngineError.InvalidConfig { msg: "unsupported FITQ manifest tile_order" }
+                    }
+                    order_ok = true
+                }
+                "meta" => {
+                    let vlen = field.value.raw()?.len()
+                    let end = obj.offset()
+                    meta_span = .Some((end - vlen, end))
+                }
+                "tensors" => tensors_cur = .Some(field.value)
+                _ => fail EngineError.InvalidWeights { msg: "unexpected top-level key in FITQ manifest: $k" }
+            }
+        }
+        if !obj.at_end() || !format_ok || !version_ok || !order_ok {
+            fail EngineError.InvalidWeights { msg: "FITQ manifest malformed or missing required top-level keys" }
+        }
+        let .Some((ms, me)) = meta_span else { fail EngineError.InvalidWeights { msg: "FITQ manifest missing meta" } }
+        let .Some(tc) = tensors_cur else { fail EngineError.InvalidWeights { msg: "FITQ manifest missing tensors" } }
+
+        let meta = parse_fitq_meta(raw[ms..me], ms, qcfg)?
+        if !expected_model_type.is_empty() && meta.model_type is .Some(mt) && mt != expected_model_type {
+            fail EngineError.InvalidConfig { msg: "FITQ manifest model_type ($mt) != $expected_model_type" }
+        }
+        verify_manifest_signature(raw, meta)?
+
+        if tc.kind()? != .Object { fail EngineError.InvalidWeights { msg: "FITQ manifest tensors must be an object" } }
+        let tensors: Map<str, FitqRecord> = Map.new()
+        let sorted_names: Vec<str> = []
+        let shard_counts = Vec.filled<u64>(meta.shards.len(), 0u64)
+        let t_obj = tc
+        while t_obj.next_field()? is .Some(field) {
+            let tname = field.key_str()?
+            if tensors.contains(tname) { fail EngineError.InvalidWeights { msg: "duplicate tensor in FITQ manifest: $tname" } }
+            let rec = parse_fitq_tensor_record(tname, field.value, meta.shards.len())?
+            shard_counts[rec.shard] += 1u64
+            sorted_names.push(tname.clone())
+            tensors.insert(tname, move rec)
+        }
+        if tensors.is_empty() { fail EngineError.InvalidWeights { msg: "FITQ manifest tensors must not be empty" } }
+        for si in 0u64..shard_counts.len() {
+            if shard_counts[si] == 0u64 {
+                fail EngineError.InvalidWeights { msg: "FITQ shard ${meta.shards[si].file} has zero assigned tensors" }
+            }
+        }
+        if meta.tensor_sha256.len() != tensors.len() {
+            fail EngineError.InvalidWeights { msg: "FITQ meta.tensor_sha256 keys do not match tensors" }
+        }
+        for tname in sorted_names {
+            if !meta.tensor_sha256.contains(tname) {
+                fail EngineError.InvalidWeights { msg: "FITQ meta.tensor_sha256 missing tensor $tname" }
+            }
+        }
+        validate_sign_pairing(sorted_names, tensors, meta.a8_block_size)?
+        sorted_names.sort()
+        if compute_v2_weights_sha256(sorted_names, meta.tensor_sha256, tensors)? != meta.weights_sha256 {
+            fail EngineError.InvalidWeights { msg: "FITQ manifest meta.weights_sha256 mismatch" }
+        }
+        ParsedFitqManifest { meta, tensors, sorted_names }
+    } catch {
+        std.json.Bad { .. } => fail EngineError.InvalidWeights { msg: "malformed FITQ manifest JSON" }
+        _ => ?
+    }
+}
+
+priv fn insert_expected_part(
+    mut expected: Map<str, FitqExpectedPart>,
+    move st_name: str,
+    shard: u64,
+    move dtype: str,
+    move shape: Vec<u64>,
+    bytes: u64,
+) fails { EngineError } {
+    if expected.contains(st_name) {
+        fail EngineError.InvalidWeights { msg: "duplicate FITQ safetensors part name: $st_name" }
+    }
+    expected.insert(move st_name, FitqExpectedPart { shard, dtype: move dtype, shape: move shape, bytes })
+}
+
+priv fn build_expected_parts(
+    manifest: ParsedFitqManifest,
+) -> (Map<str, FitqExpectedPart>, Vec<u64>) fails { EngineError } {
+    let expected: Map<str, FitqExpectedPart> = Map.new()
+    let per_shard = Vec.filled<u64>(manifest.meta.shards.len(), 0u64)
+    for name in manifest.sorted_names {
+        let .Some(rec) = manifest.tensors.get_view(name) else { continue }
+        let si = rec.shard
+        match rec.kind {
+            .Matrix { code, words, rot_out, .. } => {
+                let n = rec.shape[0]
+                let k = rec.shape[1]
+                if code.is_some() {
+                    let w = words.to_u64()
+                    let tk = k / 16u64
+                    let tn = n / 16u64
+                    let sb = checked_mul_u64(checked_mul_u64(tk, tn, name)?, checked_mul_u64(w, 4u64, name)?, name)?
+                    insert_expected_part(mut expected, move "${name}.streams", si, move "U32", move [tk, tn, w], sb)?
+                } else {
+                    insert_expected_part(mut expected, move "${name}.q", si, move "U8", move [n, k], checked_mul_u64(n, k, name)?)?
+                }
+                insert_expected_part(mut expected, move "${name}.s_row", si, move "F32", move [n], checked_mul_u64(n, 4u64, name)?)?
+                per_shard[si] += 2u64
+                if rot_out > 1u64 {
+                    let nw = (n + 31u64) / 32u64
+                    insert_expected_part(mut expected, move "${name}.out_signs", si, move "U32", move [nw], checked_mul_u64(nw, 4u64, name)?)?
+                    per_shard[si] += 1u64
+                }
+            }
+            .Int8Row => {
+                let r = rec.shape[0]
+                let d = rec.shape[1]
+                insert_expected_part(mut expected, move "${name}.q", si, move "U8", move [r, d], checked_mul_u64(r, d, name)?)?
+                insert_expected_part(mut expected, move "${name}.scales", si, move "F16", move [r], checked_mul_u64(r, 2u64, name)?)?
+                per_shard[si] += 2u64
+            }
+            .Exact { dtype } => {
+                let bytes = fitq_dtype_itemsize(dtype)?
+                for dim in rec.shape { bytes = checked_mul_u64(bytes, dim, name)? }
+                insert_expected_part(mut expected, name.clone(), si, dtype.clone(), rec.shape.clone(), bytes)?
+                per_shard[si] += 1u64
+            }
+            .Signs { n, .. } => {
+                let nw = (n + 31u64) / 32u64
+                insert_expected_part(mut expected, move "${name}.signs", si, move "U32", move [nw], checked_mul_u64(nw, 4u64, name)?)?
+                per_shard[si] += 1u64
+            }
+        }
+    }
+    (expected, per_shard)
+}
+
+priv fn validate_fitq_index(
+    index_path: str,
+    shards: Vec<FitqShardMeta>,
+    expected: Map<str, FitqExpectedPart>,
+) -> Map<str, str> needs { std.sys.Fs } fails { EngineError } {
+    let text = read_json(index_path)?
+    let obj = std.json.Cursor.new(text)
+    let wm: Map<str, str> = Map.new()
+    try {
+        if obj.kind()? != .Object { fail EngineError.InvalidWeights { msg: "invalid FITQ safetensors index: $index_path" } }
+        let seen: Set<str> = Set.new()
+        let wm_cur = Option<std.json.Cursor>.None
+        while obj.next_field()? is .Some(field) {
+            let k = field.key_str()?
+            if !seen.insert(k.clone()) { fail EngineError.InvalidWeights { msg: "duplicate key in FITQ index: $k" } }
+            if k == "weight_map" { wm_cur = .Some(field.value) }
+            else if k == "metadata" && field.value.kind()? != .Object {
+                fail EngineError.InvalidWeights { msg: "FITQ index metadata must be an object" }
+            }
+        }
+        if !obj.at_end() { fail EngineError.InvalidWeights { msg: "trailing data in FITQ index: $index_path" } }
+        let .Some(wmc) = wm_cur else { fail EngineError.InvalidWeights { msg: "FITQ index missing weight_map" } }
+        if wmc.kind()? != .Object { fail EngineError.InvalidWeights { msg: "FITQ index weight_map must be an object" } }
+        let wobj = wmc
+        while wobj.next_field()? is .Some(field) {
+            let st_name = field.key_str()?
+            let shard_file = field.value.as_str()?
+            if wm.contains(st_name) { fail EngineError.InvalidWeights { msg: "duplicate weight_map tensor: $st_name" } }
+            let .Some(part) = expected.get_view(st_name) else {
+                fail EngineError.InvalidWeights { msg: "FITQ index has unexpected tensor: $st_name" }
+            }
+            if shards[part.shard].file != shard_file {
+                fail EngineError.InvalidWeights { msg: "FITQ index maps $st_name to $shard_file, manifest declares ${shards[part.shard].file}" }
+            }
+            wm.insert(st_name, shard_file)
+        }
+    } catch {
+        std.json.Bad { .. } => fail EngineError.InvalidWeights { msg: "malformed FITQ safetensors index: $index_path" }
+        _ => ?
+    }
+    if wm.len() != expected.len() {
+        fail EngineError.InvalidWeights { msg: "FITQ index weight_map count (${wm.len()}) != manifest part count (${expected.len()})" }
+    }
+    wm
+}
+
+@derive(Copy)
+priv struct ShardSpan {
+    start: u64
+    end: u64
+}
+
+priv fn validate_fitq_shard_metadata(cur: std.json.Cursor, snapshot: str, shard_file: str) fails { std.json.Bad, EngineError } {
+    if cur.kind()? != .Object { fail EngineError.InvalidWeights { msg: "FITQ shard $shard_file __metadata__ must be an object" } }
+    let seen: Set<str> = Set.new()
+    let has_format = false
+    let has_order = false
+    let obj = cur
+    while obj.next_field()? is .Some(field) {
+        let k = field.key_str()?
+        if !seen.insert(k.clone()) { fail EngineError.InvalidWeights { msg: "duplicate key in FITQ shard $shard_file __metadata__" } }
+        match k {
+            "format" => {
+                if field.value.as_str()? != "fitq" { fail EngineError.InvalidWeights { msg: "FITQ shard $shard_file __metadata__.format != fitq" } }
+                has_format = true
+            }
+            "tile_order" => {
+                if field.value.as_str()? != "input_major" { fail EngineError.InvalidWeights { msg: "FITQ shard $shard_file __metadata__.tile_order != input_major" } }
+                has_order = true
+            }
+            "version" => {
+                if field.value.as_str()? != snapshot {
+                    fail EngineError.InvalidWeights { msg: "FITQ shard $shard_file __metadata__.version != $snapshot" }
+                }
+            }
+            _ => ()
+        }
+    }
+    if !has_format || !has_order {
+        fail EngineError.InvalidWeights { msg: "FITQ shard $shard_file missing __metadata__ format/tile_order" }
+    }
+}
+
+priv fn parse_shard_entry(
+    cur: std.json.Cursor,
+    payload_len: u64,
+    ctx: str,
+) -> (str, Vec<u64>, u64, u64) fails { std.json.Bad, EngineError } {
+    if cur.kind()? != .Object { fail EngineError.InvalidWeights { msg: "malformed header entry $ctx" } }
+    let keys: Set<str> = Set.new()
+    let dtype = Option<str>.None
+    let shape = Option<Vec<u64>>.None
+    let offs = Option<(u64, u64)>.None
+    let obj = cur
+    while obj.next_field()? is .Some(ef) {
+        let ek = ef.key_str()?
+        if !keys.insert(ek.clone()) { fail EngineError.InvalidWeights { msg: "duplicate field $ek in $ctx" } }
+        match ek {
+            "dtype" => dtype = .Some(ef.value.as_str()?)
+            "shape" => shape = .Some(parse_u64_shape(ef.value, ctx)?)
+            "data_offsets" => {
+                if ef.value.kind()? != .Array { fail EngineError.InvalidWeights { msg: "invalid data_offsets in $ctx" } }
+                let oa = ef.value
+                let .Some(c0) = oa.next_elem()? else { fail EngineError.InvalidWeights { msg: "invalid data_offsets in $ctx" } }
+                let .Some(c1) = oa.next_elem()? else { fail EngineError.InvalidWeights { msg: "invalid data_offsets in $ctx" } }
+                if oa.next_elem()?.is_some() { fail EngineError.InvalidWeights { msg: "invalid data_offsets in $ctx" } }
+                offs = .Some((json_exact_u64(c0, "data_offsets[0]")?, json_exact_u64(c1, "data_offsets[1]")?))
+            }
+            _ => fail EngineError.InvalidWeights { msg: "unexpected field $ek in $ctx" }
+        }
+    }
+    let .Some(dt) = dtype else { fail EngineError.InvalidWeights { msg: "missing dtype in $ctx" } }
+    let .Some(sh) = shape else { fail EngineError.InvalidWeights { msg: "missing shape in $ctx" } }
+    let .Some((s0, s1)) = offs else { fail EngineError.InvalidWeights { msg: "missing data_offsets in $ctx" } }
+    let want_bytes = fitq_dtype_itemsize(dt)?
+    for dim in sh { want_bytes = checked_mul_u64(want_bytes, dim, ctx)? }
+    if s1 < s0 || s1 > payload_len || s1 - s0 != want_bytes {
+        fail EngineError.InvalidWeights { msg: "invalid data_offsets in $ctx" }
+    }
+    (dt, sh, s0, s1)
+}
+
+priv fn validate_fitq_shard(
+    dir: str,
+    shard_idx: u64,
+    sm: FitqShardMeta,
+    snapshot: str,
+    expected: Map<str, FitqExpectedPart>,
+    expected_count: u64,
+) needs { std.sys.Fs } fails { EngineError } {
+    let path = std.path.join(dir, sm.file)
+    let map = try {
+        std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { .. } => fail EngineError.Io { msg: "failed to mmap FITQ shard: $path" }
+    }
+    defer close_map(move map)
+
+    if map.len() != sm.bytes || map.len() < 8u64 {
+        fail EngineError.InvalidWeights { msg: "FITQ shard ${sm.file} size (${map.len()}) != manifest (${sm.bytes})" }
+    }
+    let header_len = map.read_le(0u64, 8u64)
+    if header_len == 0u64 || header_len > map.len() - 8u64 || 8u64 + header_len != sm.data_offset {
+        fail EngineError.InvalidWeights { msg: "FITQ shard ${sm.file} data_offset mismatch" }
+    }
+    let data_offset = sm.data_offset
+    let raw = map.view_of()
+    let payload_len = map.len() - data_offset
+    let spans: Vec<ShardSpan> = []
+    let seen_names: Set<str> = Set.new()
+    let matched = 0u64
+    let has_meta = false
+    let obj = std.json.Cursor.new(raw[8u64..data_offset])
+    try {
+        if obj.kind()? != .Object { fail EngineError.InvalidWeights { msg: "FITQ shard ${sm.file} header must be an object" } }
+        while obj.next_field()? is .Some(field) {
+            let name = field.key_str()?
+            if !seen_names.insert(name.clone()) { fail EngineError.InvalidWeights { msg: "duplicate tensor $name in ${sm.file}" } }
+            if name == "__metadata__" {
+                validate_fitq_shard_metadata(field.value, snapshot, sm.file)?
+                has_meta = true
+                continue
+            }
+            let (dt, sh, s0, s1) = parse_shard_entry(field.value, payload_len, "${sm.file}:$name")?
+            let nb = s1 - s0
+            if is_fitq_pad_name(name) {
+                if dt != "U8" || sh.len() != 1u64 {
+                    fail EngineError.InvalidWeights { msg: "FITQ pad tensor $name in ${sm.file} must be 1D U8" }
+                }
+                let pad_slice = raw[data_offset + s0..data_offset + s1]
+                for i in 0u64..pad_slice.len() {
+                    if pad_slice[i] != 0u8 {
+                        fail EngineError.InvalidWeights { msg: "non-zero padding byte in FITQ shard ${sm.file} ($name)" }
+                    }
+                }
+            } else {
+                if (nb >= FITQ_ALIGN_BYTES || is_fitq_aligned_suffix(name)) && s0 % FITQ_ALIGN_BYTES != 0u64 {
+                    fail EngineError.InvalidWeights { msg: "FITQ tensor $name in ${sm.file} offset $s0 not 256-byte aligned" }
+                }
+                let .Some(want) = expected.get_view(name) else {
+                    fail EngineError.InvalidWeights { msg: "unlisted tensor $name in FITQ shard ${sm.file}" }
+                }
+                if want.shard != shard_idx || dt != want.dtype || sh != want.shape || nb != want.bytes {
+                    fail EngineError.InvalidWeights { msg: "FITQ tensor $name in ${sm.file} mismatches manifest" }
+                }
+                matched += 1u64
+            }
+            spans.push(ShardSpan { start: s0, end: s1 })
+        }
+        if !obj.at_end() { fail EngineError.InvalidWeights { msg: "trailing data in FITQ shard ${sm.file} header" } }
+    } catch {
+        std.json.Bad { .. } => fail EngineError.InvalidWeights { msg: "malformed header JSON in FITQ shard ${sm.file}" }
+        _ => ?
+    }
+    if !has_meta || matched != expected_count {
+        fail EngineError.InvalidWeights { msg: "FITQ shard ${sm.file} missing __metadata__ or tensor count mismatch" }
+    }
+    spans.sort_by { a, b =>
+        if a.start == b.start { a.end.cmp(b.end) } else { a.start.cmp(b.start) }
+    }
+    let pos = 0u64
+    for sp in spans {
+        if sp.start != pos { fail EngineError.InvalidWeights { msg: "overlapping or missing tensor data in ${sm.file}" } }
+        pos = sp.end
+    }
+    if pos != payload_len { fail EngineError.InvalidWeights { msg: "unclaimed payload bytes in ${sm.file}" } }
+}
+
+priv fn verify_bytes_sha256(raw: [u8], want_sha: str, ctx: str) fails { EngineError } {
+    let h = std.crypto.Sha256.new()
+    let chunk = 16777216u64
+    let off = 0u64
+    while off < raw.len() {
+        let end = std.num.min(off + chunk, raw.len())
+        h.update(raw[off..end])
+        off = end
+    }
+    if std.enc.hex_32(h.finish()) != want_sha {
+        fail EngineError.InvalidWeights { msg: "$ctx sha256 mismatch" }
+    }
+}
+
+priv fn verify_fitq_config_source_file(dir: str, config_file: Option<(u64, str)>) needs { std.sys.Fs } fails { EngineError } {
+    let .Some((want_bytes, want_sha)) = config_file else { return }
+    let cfg_path = std.path.join(dir, "config.json")
+    let raw = try {
+        std.sys.Fs.read(cfg_path)?
+    } catch {
+        std.sys.IoError { .. } => fail EngineError.Io { msg: "failed to read $cfg_path" }
+    }
+    if raw.len() != want_bytes {
+        fail EngineError.InvalidWeights { msg: "config.json does not match FITQ meta.source_files" }
+    }
+    verify_bytes_sha256(raw.view_of(), want_sha, "config.json")?
+}
+
+/// Validates a FITQ 2.0/2.0-dev checkpoint directory (manifest, signature, layout-invariant
+/// `weights_sha256`, `config.json` source hash when listed, `model.safetensors.index.json`,
+/// and all shard headers/alignment/padding/part descriptors) and returns the registration plan.
+priv fn load_fitq_plan(
+    dir: str,
+    qcfg: FitqQuantConfig,
+    expected_model_type: str = "",
+    strip_lm_prefix: bool = true,
+) -> FitqPlan needs { std.sys.Fs } fails { EngineError } {
+    let manifest_path = std.path.join(dir, qcfg.manifest)
+    let raw = try {
+        std.sys.Fs.read(manifest_path)?
+    } catch {
+        std.sys.IoError { .. } => fail EngineError.Io { msg: "failed to read FITQ manifest: $manifest_path" }
+    }
+    let parsed = parse_and_validate_fitq_manifest(raw.view_of(), qcfg, expected_model_type)?
+    verify_fitq_config_source_file(dir, parsed.meta.config_file)?
+
+    let (expected_parts, per_shard_counts) = build_expected_parts(parsed)?
+    let index_path = std.path.join(dir, "model.safetensors.index.json")
+    let wm = validate_fitq_index(index_path, parsed.meta.shards, expected_parts)?
+
+    for si in 0u64..parsed.meta.shards.len() {
+        validate_fitq_shard(dir, si, parsed.meta.shards[si], parsed.meta.snapshot, expected_parts, per_shard_counts[si])?
+    }
+
+    let has_table = Vec.filled<bool>(parsed.meta.shards.len(), false)
+    let matrices: Vec<FitqMatrixDesc> = []
+    for raw_name in parsed.sorted_names {
+        let .Some(rec) = parsed.tensors.get_view(raw_name) else { continue }
+        if rec.role == "table" || rec.role == "table_const" {
+            has_table[rec.shard] = true
+        }
+        let .Matrix { words, rot_in, rot_out, sign_in, unit, .. } = rec.kind else { continue }
+        let norm_name = if strip_lm_prefix { normalize_qwen4_name(raw_name) } else { raw_name.clone() }
+        let sign_name = if sign_in is .Some(sn) {
+            let s = "${sn}.signs"
+            if strip_lm_prefix { normalize_qwen4_name(s) } else { s }
+        } else { "" }
+        matrices.push(FitqMatrixDesc {
+            name: norm_name,
+            sign: sign_name,
+            inputs: rec.shape[1].to_u32(),
+            outputs: rec.shape[0].to_u32(),
+            words,
+            rot_in: rot_in.to_u32(),
+            rot_out: rot_out.to_u32(),
+            unit,
+        })
+    }
+    let table_shards: Vec<str> = []
+    let shard_sha256: Map<str, str> = Map.new()
+    let si = 0u64
+    for sm in move parsed.meta.shards {
+        if has_table[si] {
+            table_shards.push(std.path.join(dir, sm.file))
+        }
+        shard_sha256.insert(move sm.file, move sm.sha256)
+        si += 1u64
+    }
+    FitqPlan { table_shards, matrices, weight_map: wm, shard_sha256 }
+}

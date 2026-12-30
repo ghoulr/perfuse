@@ -1,6 +1,6 @@
 # 性能基准
 
-本目录提供基于 Python 3 标准库的 HTTP 基准脚本与 RTX 4090（24 GiB）实测记录，覆盖 35B 单路对话、多轮前缀复用、双模型同驻和语音转写。
+本目录提供基于 Python 3 标准库的 HTTP 基准脚本与 RTX 4090（24 GiB）、RTX 5070 Ti（16 GiB）实测记录，覆盖 35B 单路与并发对话、多轮前缀复用、双模型同驻和语音转写。
 
 ## 推理正确性验收
 
@@ -76,6 +76,60 @@ python benchmarks/prefix_pressure_bench.py --base-url http://127.0.0.1:8000 --ou
 ```
 
 对比 `probe` 的命中 token 和完成时间，同时检查 `seed`、`churn` 与 `probe` 合计耗时，避免只看命中率而忽略保存状态的成本。具体能否填满检查点池取决于模型与缓存配置。
+
+## Qwen4 的 FITQ 与 EXL3 同卡对照
+
+### RTX 5070 Ti 实测
+
+2026-12-30，驱动 595.84，同一份 SM120 发布程序与 CUDA 库。EXL3-v3 的 16 GB 版标称 2.5 bpw，配置记录均值 2.61 bpw。两档 [FITQ](../README.md#qwen4-fitq-20) 均为 `2.0-dev` 快照。三份权重的位宽和输出有差异，以下比较速度和显存，未评估回答质量。
+
+| 模式 | 权重 | 单路 23 题 | 同文本 5 题 | 长文首字 ms | 四路吞吐 | 加载后 MiB | 草稿接受率 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 普通 | EXL3 2.5 | 205.4 | 202.6 | 745 | 546.0 | 13,738 | — |
+| 普通 | FITQ 2.75 | 209.6 | 211.2 | 656 | 542.3 | 13,246 | — |
+| 普通 | FITQ 1.75 | 224.4 | 221.9 | 615 | 592.6 | 8,952 | — |
+| 自动 MTP | EXL3 2.5 | 427.6 | 956.9 | 755 | 649.6 | 14,258 | 56.2% |
+| 自动 MTP | FITQ 2.75 | 350.3 | 596.5 | 664 | 511.8 | 14,164 | 48.0% |
+| 自动 MTP | FITQ 1.75 | 381.2 | 624.5 | 621 | 588.7 | 9,862 | 48.0% |
+| DFlash2 | EXL3 2.5 | 349.1 | 976.5 | 753 | 568.8 | 14,576 | 34.3% |
+| DFlash2 | FITQ 2.75 | 357.8 | 968.7 | 663 | 484.9 | 14,082 | 35.4% |
+| DFlash2 | FITQ 1.75 | 377.4 | 1015.5 | 621 | 549.7 | 9,790 | 34.9% |
+
+速度单位为 token/s。两套题共 24 题，`dictate` 输出 113、113、155 个 token，单独报告。其余 23 题输入输出等长，其中 5 题的文本也完全一致，主要是复制和编辑，投机解码容易命中历史。接受率按 23 题接受与提出的草稿总数计算。长文输入 6,368 个 token。四路并发各生成 128 个 token，吞吐计入预填和排队。显存取服务就绪时整卡用量，含空载 36 MiB。
+
+普通解码下 FITQ 2.75 和 EXL3 表现接近。重新启动服务复跑两套题，二者的 23 题汇总分别为 207.4 和 207.5 token/s。FITQ 1.75 的单路和四路速度最高。
+
+DFlash2 下两档 FITQ 单路汇总较快，四路由 EXL3 领先。自动 MTP 下 EXL3 领先，5 道同文本题共需 108 轮验证，FITQ 2.75 和 1.75 分别需要 193 和 208 轮。固定 `--mtp 3` 后，同一组题分别需要 306、341 和 348 轮。
+
+### 复测同卡对照
+
+用同一个发布版程序和 CUDA 库，依次将 `MODEL` 指向各自的 Qwen4-35B-A3B 完整快照。以下配置适用于 RTX 5070 Ti 16 GiB 上的 FITQ 1.75、2.75 bpw 和 EXL3-v3 2.5 bpw。每次只运行一个服务，保持相同的分块、并发上限和 INT4 KV 池，关闭卸载和跨请求前缀复用。
+
+```sh
+build/perfuse --model "$MODEL" --model-id qwen4-35b-a3b --port 38082 \
+  --offload-mib 0 --concurrent 4 --kv-cache-dtype int4 --kv-cache-tokens 8K \
+  --max-batched-tokens 512 --no-prefix-caching
+```
+
+上面是普通解码。测内置 MTP 时在服务命令末尾加 `--mtp auto`，测 DFlash2 时加 `--draft-model "$DFLASH2_MODEL"`。每次切换权重或模式后重启服务，另开终端给该组合设一个唯一的 `LABEL`，例如 `fitq275-mtp`。
+
+```sh
+for suite in solo_35b solo_35b_extended; do
+  python3 benchmarks/http_sse_bench.py --base-url http://127.0.0.1:38082 \
+    --suite "benchmarks/prompts/$suite.json" --model qwen4-35b-a3b \
+    --warmup 2 --runs 3 --temperature 0 --top-p 1 --seed 42 --thinking-mode off \
+    --record-vram --gpu-index 0 --label "${LABEL:?}" --output "build/$LABEL-$suite.json" || exit 1
+done
+```
+
+三份权重依次测完同一模式后，用 [compare_sse.py](compare_sse.py) 合并同一标签下的两套题。以普通解码为例，三个标签分别为 `exl3-none`、`fitq275-none`、`fitq175-none`。
+
+```sh
+python3 benchmarks/compare_sse.py build/exl3-none-solo_35b*.json \
+  build/fitq275-none-solo_35b*.json build/fitq175-none-solo_35b*.json
+```
+
+脚本检查请求摘要、轮次、缓存命中和每题的输出稳定性。它单列长度不一致的题，分别汇总输入输出等长的题和输出文本也相同的题。每题取三轮解码时间中位数，再用各题首字后的 token 总数除以这些时间之和。相同权重的贪心输出应在三种模式下一致。另报 `long_input` 首字时间和[固定批量请求](#同时提交一批任务)的整批吞吐。本表每种并发度均预热两轮，随后测五轮取中位数。投机速度还受草稿接受率影响，可通过 `/health` 的 `mtp_stats` 记录每轮请求前后的计数差。
 
 ## 35B 单路聊天
 

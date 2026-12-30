@@ -1,386 +1,16 @@
 #pragma once
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include "qwen4_gdn_prefill.cuh"
 #include "qwen4_hc_prefill.cuh"
 #include "qwen4_int8_prefill.cuh"
 #include "qwen4_moe_prefetch.cuh"
+#include "qwen4_ple_table.cuh"
 
 namespace qwen4 {
 
 using fp16 = __half;
 using qwen4_kv::QsaRopePos;
 
-// ============================================================================
-// Host-side on-demand reader for quantized ngram_embedding.safetensors
-// ============================================================================
-
-struct NgramShard {
-    int index = 0;
-    size_t file_offset = 0;
-    int64_t num_rows = 0;
-    int64_t row_words = 0;
-};
-
-struct NgramTable {
-    int fd = -1;
-    const uint8_t* mapped = nullptr;
-    size_t file_size = 0;
-
-    int ngram_size = 0;
-    int heads_per_ngram = 0;
-    int num_heads = 0;
-    int head_dim = 0;
-    int row_words = 0;
-    int bits_k = 0;
-    int64_t eos_token_id = 0;
-    int64_t total_rows = 0;
-
-    std::vector<int64_t> head_offsets;
-    std::vector<int64_t> head_vocab_sizes;
-    std::vector<int64_t> multipliers;
-    std::vector<NgramShard> shards;
-    std::vector<int64_t> shard_row_starts;
-    DeviceBuf head_bias; // [num_heads, head_dim] fp16
-
-    ~NgramTable() { close(); }
-
-    void close() {
-        if (mapped && mapped != MAP_FAILED) {
-            munmap(const_cast<uint8_t*>(mapped), file_size);
-        }
-        mapped = nullptr;
-        file_size = 0;
-        if (fd >= 0) {
-            ::close(fd);
-            fd = -1;
-        }
-    }
-
-    static bool ends_with(const std::string& s, const char* suf) {
-        size_t n = std::strlen(suf);
-        return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
-    }
-
-    static void skip_ws(const char* s, size_t len, size_t& i) {
-        while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i;
-    }
-
-    static std::string parse_json_str(const char* s, size_t len, size_t& i) {
-        skip_ws(s, len, i);
-        if (i >= len || s[i] != '"') throw std::runtime_error("ngram safetensors: expected string");
-        ++i;
-        std::string out;
-        while (i < len && s[i] != '"') {
-            if (s[i] == '\\' && i + 1 < len) {
-                ++i;
-                out.push_back(s[i++]);
-            } else {
-                out.push_back(s[i++]);
-            }
-        }
-        if (i >= len || s[i] != '"') throw std::runtime_error("ngram safetensors: unterminated string");
-        ++i;
-        return out;
-    }
-
-    static int64_t parse_json_i64(const char* s, size_t len, size_t& i) {
-        skip_ws(s, len, i);
-        bool neg = false;
-        if (i < len && s[i] == '-') { neg = true; ++i; }
-        if (i >= len || s[i] < '0' || s[i] > '9') throw std::runtime_error("ngram safetensors: expected int");
-        int64_t v = 0;
-        while (i < len && s[i] >= '0' && s[i] <= '9') {
-            v = v * 10 + (s[i] - '0');
-            ++i;
-        }
-        return neg ? -v : v;
-    }
-
-    static void skip_json_value(const char* s, size_t len, size_t& i) {
-        skip_ws(s, len, i);
-        if (i >= len) throw std::runtime_error("ngram safetensors: unexpected EOF");
-        if (s[i] == '"') { (void)parse_json_str(s, len, i); return; }
-        if (s[i] == '{') {
-            ++i;
-            skip_ws(s, len, i);
-            if (i < len && s[i] == '}') { ++i; return; }
-            while (i < len) {
-                (void)parse_json_str(s, len, i);
-                skip_ws(s, len, i);
-                if (i < len && s[i] == ':') ++i;
-                skip_json_value(s, len, i);
-                skip_ws(s, len, i);
-                if (i < len && s[i] == ',') { ++i; continue; }
-                if (i < len && s[i] == '}') { ++i; return; }
-                throw std::runtime_error("ngram safetensors: malformed object");
-            }
-        }
-        if (s[i] == '[') {
-            ++i;
-            skip_ws(s, len, i);
-            if (i < len && s[i] == ']') { ++i; return; }
-            while (i < len) {
-                skip_json_value(s, len, i);
-                skip_ws(s, len, i);
-                if (i < len && s[i] == ',') { ++i; continue; }
-                if (i < len && s[i] == ']') { ++i; return; }
-                throw std::runtime_error("ngram safetensors: malformed array");
-            }
-        }
-        while (i < len && s[i] != ',' && s[i] != '}' && s[i] != ']' &&
-               s[i] != ' ' && s[i] != '\n' && s[i] != '\r' && s[i] != '\t') ++i;
-    }
-
-    void open(const std::string& path, int n_size, int h_per_ngram, int ple_dim, int64_t eos_id) {
-        close();
-        ngram_size = n_size;
-        heads_per_ngram = h_per_ngram;
-        num_heads = (n_size - 1) * h_per_ngram;
-        head_dim = ple_dim / num_heads;
-        eos_token_id = eos_id;
-
-        fd = ::open(path.c_str(), O_RDONLY);
-        if (fd < 0) throw std::runtime_error("failed to open ngram_embedding.safetensors: " + path);
-        struct stat st{};
-        if (fstat(fd, &st) != 0 || st.st_size < 16) {
-            close();
-            throw std::runtime_error("invalid ngram_embedding.safetensors size: " + path);
-        }
-        file_size = static_cast<size_t>(st.st_size);
-        void* p = mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
-        if (p == MAP_FAILED) {
-            close();
-            throw std::runtime_error("mmap failed for ngram_embedding.safetensors");
-        }
-        mapped = static_cast<const uint8_t*>(p);
-
-        uint64_t header_len = 0;
-        std::memcpy(&header_len, mapped, sizeof(header_len));
-        if (header_len == 0 || 8ULL + header_len > file_size) {
-            close();
-            throw std::runtime_error("invalid header length in ngram_embedding.safetensors");
-        }
-        const size_t data_offset = 8 + static_cast<size_t>(header_len);
-        const char* hdr = reinterpret_cast<const char*>(mapped + 8);
-        const size_t hlen = static_cast<size_t>(header_len);
-
-        struct Meta {
-            std::string dtype;
-            std::vector<int64_t> shape;
-            size_t start = 0;
-            size_t end = 0;
-        };
-        std::unordered_map<std::string, Meta> metas;
-
-        size_t i = 0;
-        skip_ws(hdr, hlen, i);
-        if (i >= hlen || hdr[i] != '{') throw std::runtime_error("ngram header must start with {");
-        ++i;
-        while (i < hlen) {
-            skip_ws(hdr, hlen, i);
-            if (i < hlen && hdr[i] == '}') { ++i; break; }
-            std::string key = parse_json_str(hdr, hlen, i);
-            skip_ws(hdr, hlen, i);
-            if (i >= hlen || hdr[i] != ':') throw std::runtime_error("ngram header expected :");
-            ++i;
-            if (key == "__metadata__") {
-                skip_json_value(hdr, hlen, i);
-            } else {
-                skip_ws(hdr, hlen, i);
-                if (i >= hlen || hdr[i] != '{') throw std::runtime_error("ngram entry expected {");
-                ++i;
-                Meta m;
-                while (i < hlen) {
-                    skip_ws(hdr, hlen, i);
-                    if (i < hlen && hdr[i] == '}') { ++i; break; }
-                    std::string f = parse_json_str(hdr, hlen, i);
-                    skip_ws(hdr, hlen, i);
-                    if (i >= hlen || hdr[i] != ':') throw std::runtime_error("ngram field expected :");
-                    ++i;
-                    if (f == "dtype") {
-                        m.dtype = parse_json_str(hdr, hlen, i);
-                    } else if (f == "shape") {
-                        skip_ws(hdr, hlen, i);
-                        if (i >= hlen || hdr[i] != '[') throw std::runtime_error("ngram shape expected [");
-                        ++i;
-                        while (i < hlen) {
-                            skip_ws(hdr, hlen, i);
-                            if (i < hlen && hdr[i] == ']') { ++i; break; }
-                            m.shape.push_back(parse_json_i64(hdr, hlen, i));
-                            skip_ws(hdr, hlen, i);
-                            if (i < hlen && hdr[i] == ',') ++i;
-                        }
-                    } else if (f == "data_offsets") {
-                        skip_ws(hdr, hlen, i);
-                        if (i >= hlen || hdr[i] != '[') throw std::runtime_error("ngram offsets expected [");
-                        ++i;
-                        m.start = static_cast<size_t>(parse_json_i64(hdr, hlen, i));
-                        skip_ws(hdr, hlen, i);
-                        if (i < hlen && hdr[i] == ',') ++i;
-                        m.end = static_cast<size_t>(parse_json_i64(hdr, hlen, i));
-                        skip_ws(hdr, hlen, i);
-                        if (i >= hlen || hdr[i] != ']') throw std::runtime_error("ngram offsets expected ]");
-                        ++i;
-                    } else {
-                        skip_json_value(hdr, hlen, i);
-                    }
-                    skip_ws(hdr, hlen, i);
-                    if (i < hlen && hdr[i] == ',') ++i;
-                }
-                if (m.end < m.start || data_offset + m.end > file_size) {
-                    throw std::runtime_error("ngram tensor offset out of range: " + key);
-                }
-                metas.emplace(std::move(key), std::move(m));
-            }
-            skip_ws(hdr, hlen, i);
-            if (i < hlen && hdr[i] == ',') ++i;
-        }
-
-        auto check_nbytes = [](const std::string& name, size_t actual, const std::vector<int64_t>& shape, size_t elem_bytes) {
-            uint64_t numel = 1;
-            for (int64_t d : shape) {
-                if (d < 0) throw std::runtime_error("negative shape in ngram tensor: " + name);
-                uint64_t ud = static_cast<uint64_t>(d);
-                if (ud != 0 && numel > UINT64_MAX / ud) {
-                    throw std::runtime_error("shape overflow in ngram tensor: " + name);
-                }
-                numel *= ud;
-            }
-            if (numel > UINT64_MAX / elem_bytes || numel * elem_bytes != actual) {
-                throw std::runtime_error("byte size mismatch in ngram tensor: " + name);
-            }
-        };
-
-        shards.clear();
-        for (const auto& kv : metas) {
-            const std::string& k = kv.first;
-            const Meta& m = kv.second;
-            const uint8_t* ptr = mapped + data_offset + m.start;
-            size_t nbytes = m.end - m.start;
-            if (ends_with(k, ".head_offsets")) {
-                if (m.dtype != "I64" || m.shape.size() != 1 || m.shape[0] != num_heads)
-                    throw std::runtime_error("invalid ngram head_offsets");
-                check_nbytes(k, nbytes, m.shape, sizeof(int64_t));
-                head_offsets.resize(num_heads);
-                std::memcpy(head_offsets.data(), ptr, nbytes);
-            } else if (ends_with(k, ".head_vocab_sizes")) {
-                if (m.dtype != "I64" || m.shape.size() != 1 || m.shape[0] != num_heads)
-                    throw std::runtime_error("invalid ngram head_vocab_sizes");
-                check_nbytes(k, nbytes, m.shape, sizeof(int64_t));
-                head_vocab_sizes.resize(num_heads);
-                std::memcpy(head_vocab_sizes.data(), ptr, nbytes);
-                for (int64_t sz : head_vocab_sizes) {
-                    if (sz <= 0) throw std::runtime_error("non-positive ngram head_vocab_size");
-                }
-            } else if (ends_with(k, ".layer_multipliers")) {
-                if (m.dtype != "I64" || m.shape.size() != 1 || m.shape[0] != ngram_size)
-                    throw std::runtime_error("invalid ngram layer_multipliers");
-                check_nbytes(k, nbytes, m.shape, sizeof(int64_t));
-                multipliers.resize(ngram_size);
-                std::memcpy(multipliers.data(), ptr, nbytes);
-            } else if (ends_with(k, ".head_bias")) {
-                if (m.dtype != "F16" || m.shape.size() != 2 ||
-                    m.shape[0] != num_heads || m.shape[1] != head_dim)
-                    throw std::runtime_error("invalid ngram head_bias");
-                check_nbytes(k, nbytes, m.shape, sizeof(fp16));
-                head_bias.ensure(nbytes);
-                check_cuda(cudaMemcpy(head_bias.ptr, ptr, nbytes, cudaMemcpyHostToDevice), "upload ngram head_bias");
-            } else if (ends_with(k, ".trellis")) {
-                auto pos = k.rfind(".shard_");
-                int sidx = 0;
-                if (pos != std::string::npos) {
-                    size_t pnum = pos + 7;
-                    size_t pend = k.find('.', pnum);
-                    sidx = std::stoi(k.substr(pnum, pend - pnum));
-                }
-                if (m.dtype != "I16" || m.shape.size() != 2 || m.shape[0] <= 0 || m.shape[1] <= 1)
-                    throw std::runtime_error("invalid ngram shard trellis: " + k);
-                check_nbytes(k, nbytes, m.shape, sizeof(uint16_t));
-                shards.push_back(NgramShard{sidx, data_offset + m.start, m.shape[0], m.shape[1]});
-            }
-        }
-        if (head_offsets.empty() || head_vocab_sizes.empty() || multipliers.empty() ||
-            !head_bias.ptr || shards.empty()) {
-            throw std::runtime_error("incomplete ngram_embedding.safetensors");
-        }
-        std::sort(shards.begin(), shards.end(), [](const NgramShard& a, const NgramShard& b) {
-            return a.index < b.index;
-        });
-        row_words = static_cast<int>(shards[0].row_words);
-        bits_k = (row_words - 1) * 16 / head_dim;
-        if (bits_k <= 0 || bits_k > 8 || (row_words - 1) * 16 != head_dim * bits_k) {
-            throw std::runtime_error("unsupported ngram trellis packing");
-        }
-        shard_row_starts.clear();
-        shard_row_starts.push_back(0);
-        total_rows = 0;
-        for (const auto& sh : shards) {
-            if (sh.row_words != row_words) throw std::runtime_error("inconsistent ngram shard row_words");
-            total_rows += sh.num_rows;
-            shard_row_starts.push_back(total_rows);
-        }
-        for (int h = 0; h < num_heads; ++h) {
-            if (head_offsets[h] < 0 || head_offsets[h] > total_rows - head_vocab_sizes[h]) {
-                throw std::runtime_error("ngram head_offsets/head_vocab_sizes exceed total_rows");
-            }
-        }
-    }
-
-    void gather_row(int64_t row_id, uint16_t* dst) const {
-        if (row_id < 0 || row_id >= total_rows) {
-            throw std::runtime_error("ngram row id out of range: " + std::to_string(row_id));
-        }
-        auto it = std::upper_bound(shard_row_starts.begin(), shard_row_starts.end(), row_id);
-        size_t sidx = static_cast<size_t>(it - shard_row_starts.begin()) - 1;
-        int64_t local_row = row_id - shard_row_starts[sidx];
-        const size_t row_bytes = static_cast<size_t>(row_words) * sizeof(uint16_t);
-        const uint8_t* src = mapped + shards[sidx].file_offset + static_cast<size_t>(local_row) * row_bytes;
-        std::memcpy(dst, src, row_bytes);
-    }
-
-    // Hashes [hist | seq_tokens] and writes T * num_heads packed rows into dst_packed.
-    // Updates hist to hold the trailing (ngram_size - 1) tokens of the sequence.
-    void hash_and_gather_seq(
-        const uint32_t* seq_tokens,
-        int q_len,
-        std::vector<int64_t>& hist,
-        uint16_t* dst_packed
-    ) const {
-        const int ctx = ngram_size - 1;
-        std::vector<int64_t> buf(static_cast<size_t>(ctx + q_len));
-        for (int i = 0; i < ctx; ++i) buf[i] = hist[i];
-        for (int i = 0; i < q_len; ++i) buf[ctx + i] = static_cast<int64_t>(seq_tokens[i]);
-
-        int prev_eos = -1;
-        for (int p = 0; p < ctx + q_len; ++p) {
-            if (p > 0 && buf[p - 1] == eos_token_id) prev_eos = p - 1;
-            if (p >= ctx) {
-                const int t_rel = p - ctx;
-                const int seg_start = prev_eos + 1;
-                uint64_t mixed = static_cast<uint64_t>(buf[p]) * static_cast<uint64_t>(multipliers[0]);
-                for (int s = 1; s < ngram_size; ++s) {
-                    int64_t src = (p - s >= seg_start && p - s >= 0) ? buf[p - s] : eos_token_id;
-                    mixed ^= static_cast<uint64_t>(src) * static_cast<uint64_t>(multipliers[s]);
-                    int lo = (s - 1) * heads_per_ngram;
-                    for (int h = lo; h < lo + heads_per_ngram; ++h) {
-                        int64_t m = static_cast<int64_t>(mixed) % head_vocab_sizes[h];
-                        if (m < 0) m += head_vocab_sizes[h];
-                        int64_t row_id = m + head_offsets[h];
-                        gather_row(row_id, dst_packed + (static_cast<size_t>(t_rel) * num_heads + h) * row_words);
-                    }
-                }
-            }
-        }
-        for (int i = 0; i < ctx; ++i) {
-            hist[i] = buf[q_len + i];
-        }
-    }
-};
 
 // ============================================================================
 // HyperConnection (GatedResidual) kernels
@@ -391,13 +21,26 @@ __global__ void expand_streams_kernel(
     const uint32_t* __restrict__ token_ids,
     const uint32_t* __restrict__ prev_tokens,
     float* __restrict__ streams, // [T, HC, H]
-    int HC, int H
+    int HC, int H,
+    const uint8_t* __restrict__ embed_q = nullptr,
+    const fp16* __restrict__ embed_scales = nullptr
 ) {
     int t = blockIdx.x;
     int32_t id = static_cast<int32_t>(token_ids[t]);
     uint32_t tid = id < 0 ? prev_tokens[~id] : static_cast<uint32_t>(id);
-    const fp16* src = embed_table + static_cast<size_t>(tid) * H;
     float* dst = streams + static_cast<size_t>(t) * HC * H;
+    if (embed_scales) {
+        const uint8_t* src_q = embed_q + static_cast<size_t>(tid) * H;
+        const float s = __half2float(embed_scales[tid]);
+        for (int d = threadIdx.x; d < H; d += blockDim.x) {
+            float v = __half2float(fitq::dequant_int8row(src_q[d], s));
+            for (int h = 0; h < HC; ++h) {
+                dst[static_cast<size_t>(h) * H + d] = v;
+            }
+        }
+        return;
+    }
+    const fp16* src = embed_table + static_cast<size_t>(tid) * H;
     for (int d = threadIdx.x; d < H; d += blockDim.x) {
         float v = __half2float(src[d]);
         for (int h = 0; h < HC; ++h) {
@@ -879,6 +522,25 @@ __global__ void ple_dequant_kernel(
     float decoded = __half2float(exl3::decode(static_cast<uint16_t>(state), 2));
     float val = decoded * scale + __half2float(head_bias[static_cast<size_t>(head) * head_dim + i]);
     out_emb[static_cast<size_t>(row_idx) * head_dim + i] = __float2half(val);
+}
+
+inline void launch_ple_decode(
+    cudaStream_t stream,
+    const uint16_t* ple_in,
+    const NgramTable& ngram,
+    fp16* out_emb,
+    int T
+) {
+    if (T <= 0) return;
+    if (ngram.is_bf16) {
+        launch_ple_bf16_to_fp16(stream, ple_in, out_emb,
+                                static_cast<size_t>(T) * ngram.num_heads * ngram.head_dim);
+        return;
+    }
+    ple_dequant_kernel<<<T * ngram.num_heads, ngram.head_dim, 0, stream>>>(
+        ple_in, ngram.head_bias.as<fp16>(), out_emb,
+        ngram.num_heads, ngram.head_dim, ngram.row_words, ngram.bits_k);
+    check_cuda(cudaGetLastError(), "ple_dequant_kernel");
 }
 
 // Read each weight row once for the whole verification round. A half-warp
@@ -2511,6 +2173,8 @@ struct ExpertPtrTable {
 #include "qwen4_moe_small.cuh"
 #include "qwen4_moe_wide.cuh"
 #include "qwen4_hc_small.cuh"
+#include "fitq_grouped.cuh"
+#include "fitq_routed_small.cuh"
 namespace qwen4 {
 
 __global__ void moe_exl3_transform_kernel(
@@ -2663,6 +2327,22 @@ __global__ void silu_mul_2buf_fp16_kernel(
     if (i >= n) return;
     float gv = __half2float(g[i]);
     out[i] = __float2half((gv / (1.0f + expf(-gv))) * __half2float(u[i]));
+}
+
+// Fused SiLU(gate) * up on contiguous [rows, 2 * inter] FP32 rows -> [rows, inter] FP16.
+__global__ void silu_mul_halves_f32_to_fp16_kernel(
+    const float* __restrict__ gate_up,
+    fp16* __restrict__ act,
+    int rows, int inter
+) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(inter);
+    if (idx >= total) return;
+    const size_t row = idx / static_cast<size_t>(inter);
+    const size_t col = idx % static_cast<size_t>(inter);
+    const size_t base = row * (static_cast<size_t>(inter) * 2u);
+    const float g = gate_up[base + col];
+    act[idx] = __float2half((g / (1.0f + expf(-g))) * gate_up[base + inter + col]);
 }
 
 // out[t, d] += sigmoid(dot(x[t], gate_w)) * sh_out[t, d]
@@ -2821,6 +2501,11 @@ struct Qwen4Layer {
     std::vector<exl3::Matrix> exp_down;
     RoutedExperts direct, staged;
     qwen4_moe_cache::MoeExpertCacheLayer expert_cache;
+    DeviceBuf fitq_gate_up; // fitq::View[E]
+    DeviceBuf fitq_down;    // fitq::View[E]
+    const uint32_t* fitq_gu_uniform_in_signs = nullptr;
+    uint32_t fitq_gu_w_mask = 0;
+    uint32_t fitq_dn_w_mask = 0;
 };
 
 struct SeqRecurrentSlot {
@@ -3550,6 +3235,7 @@ struct Engine {
         float* topk_w = nullptr;          // [T, K]
         float* router_logits = nullptr;   // [T, E] (dead after router)
         float* down_out_grouped = nullptr;// H13 sliced grouped output
+        size_t down_out_grouped_bytes = 0;
         fp16* x_rot_g = nullptr;          // [chunk_m, max(H, MOE_I)]
         fp16* x_rot_u = nullptr;          // [chunk_m, H]
         float* partial_g = nullptr;       // [max_part_elems]
@@ -3588,8 +3274,9 @@ struct Engine {
         v.router_logits = a_router.alloc<float>(T * E);
 
         ScratchArena a_grp = a_routed;
+        v.down_out_grouped_bytes = moe_grouped_down_bytes(grouped_t * K, H);
         v.down_out_grouped = reinterpret_cast<float*>(
-            a_grp.alloc<uint8_t>(moe_grouped_down_bytes(grouped_t * K, H)));
+            a_grp.alloc<uint8_t>(v.down_out_grouped_bytes));
 
         ScratchArena a_ungrp = a_routed;
         v.x_rot_g = a_ungrp.alloc<fp16>(chunk_m * std::max(H, MOE_I));
@@ -3876,6 +3563,37 @@ struct Engine {
         ly.sh_up_proj = st.load_exl3({p + "mlp.shared_expert.up_proj", SH_I}, static_cast<int>(H));
         ly.sh_down_proj = st.load_exl3({p + "mlp.shared_expert.down_proj", H}, static_cast<int>(SH_I));
 
+        if (st.use_fitq) {
+            if (stage != nullptr) {
+                throw std::runtime_error("FITQ routed MoE does not support staged expert offload");
+            }
+            std::vector<fitq::View> gu(static_cast<size_t>(E)), dn(static_cast<size_t>(E));
+            ly.fitq_gu_w_mask = ly.fitq_dn_w_mask = 0;
+            for (int64_t e = 0; e < E; ++e) {
+                std::string ep = p + "mlp.experts." + std::to_string(e) + ".";
+                gu[e] = st.load_exl3({ep + "gate_up", 2 * MOE_I}, static_cast<int>(H)).fitq;
+                dn[e] = st.load_exl3({ep + "down", H}, static_cast<int>(MOE_I)).fitq;
+                if (!gu[e].data || !dn[e].data ||
+                    gu[e].rot_in != 128 || gu[e].rot_out != 128 ||
+                    dn[e].rot_in != 128 || dn[e].rot_out != 128) {
+                    throw std::runtime_error("FITQ routed expert requires rot_in=rot_out=128: " + ep);
+                }
+                ly.fitq_gu_w_mask |= fitq::grouped::code_bit(gu[e].words);
+                ly.fitq_dn_w_mask |= fitq::grouped::code_bit(dn[e].words);
+                if (e == 0) ly.fitq_gu_uniform_in_signs = gu[e].in_signs;
+                else if (gu[e].in_signs != gu[0].in_signs) ly.fitq_gu_uniform_in_signs = nullptr;
+            }
+            const size_t bytes = static_cast<size_t>(E) * sizeof(fitq::View);
+            ly.fitq_gate_up.ensure(bytes);
+            ly.fitq_down.ensure(bytes);
+            check_cuda(cudaMemcpyAsync(ly.fitq_gate_up.ptr, gu.data(), bytes, cudaMemcpyHostToDevice, st.stream),
+                       "upload FITQ gate_up expert views");
+            check_cuda(cudaMemcpyAsync(ly.fitq_down.ptr, dn.data(), bytes, cudaMemcpyHostToDevice, st.stream),
+                       "upload FITQ down expert views");
+            check_cuda(cudaStreamSynchronize(st.stream), "sync FITQ expert views");
+            return;
+        }
+
         ly.exp_gate.reserve(E);
         ly.exp_up.reserve(E);
         ly.exp_down.reserve(E);
@@ -4066,7 +3784,8 @@ struct Engine {
         ly.v_proj = st.load_exl3({p + "self_attn.v_proj", NKV * D}, static_cast<int>(H));
         ly.o_proj = st.load_exl3({p + "self_attn.o_proj", H}, static_cast<int>(NH * D));
         std::string ip = p + "self_attn.indexer.";
-        if (st.raw_weights.count(ip + "index_qk_proj.trellis")) {
+        if (st.use_fitq ? st.has_fitq_matrix(ip + "index_qk_proj.weight")
+                        : (st.raw_weights.count(ip + "index_qk_proj.trellis") != 0)) {
             int64_t idx_dk = cfg.indexer_head_dim;
             int64_t idx_out = (static_cast<int64_t>(cfg.indexer_n_heads) + cfg.indexer_kv_heads) * idx_dk;
             ly.idx_qk_proj = st.load_exl3({ip + "index_qk_proj", idx_out}, static_cast<int>(H));
@@ -4083,8 +3802,8 @@ struct Engine {
     void finalize(State& st, uint32_t num_kv_blocks, uint32_t block_size,
                   bool enable_vision, bool has_mtp = false) {
         model_cfg = st.cfg;
-        if (!st.use_exl3) {
-            throw std::runtime_error("Qwen4-35B-A3B currently requires an EXL3 quantized checkpoint");
+        if (!st.use_exl3 && !st.use_fitq) {
+            throw std::runtime_error("Qwen4-35B-A3B currently requires an EXL3 or FITQ quantized checkpoint");
         }
         if (cfg.linear_key_head_dim != 128 || cfg.linear_value_head_dim != 128) {
             throw std::runtime_error("Qwen4 GDN requires 128-dim linear attention heads");
@@ -4134,7 +3853,7 @@ struct Engine {
         fdim_qkv = static_cast<int>(2 * NK * DK + NV * DV);
         v_dim = static_cast<int>(NV * DV);
 
-        st.embed_tokens = st.take_weight("model.embed_tokens.weight", {V, H});
+        st.load_qwen4_embed_tokens(V, H);
         st.lm_head = st.load_linear(H, {{"lm_head", V}}, nullptr);
 
         final_mixer = load_hc_weights(st, "model.hyper_connection_mixer", false, HC, HC_H, RANK);
@@ -4149,14 +3868,24 @@ struct Engine {
             ple_w.conv1d = st.take_weight(ple_pfx + ".conv1d.weight", {HC_H, 1, static_cast<int64_t>(cfg.ple_conv_kernel_size)});
             ple_conv_state_len = static_cast<int>((cfg.ple_conv_kernel_size - 1) * cfg.ngram_size);
 
-            std::string ngram_path = model_dir + "/ngram_embedding.safetensors";
-            ngram.open(ngram_path, static_cast<int>(cfg.ngram_size), static_cast<int>(cfg.heads_per_ngram),
-                       static_cast<int>(cfg.ple_embed_dim), static_cast<int64_t>(cfg.ple_eos_token_id));
+            if (st.use_fitq) {
+                ngram.open_fitq(static_cast<int>(cfg.ple_layer_idx),
+                                static_cast<int>(cfg.ngram_size),
+                                static_cast<int>(cfg.heads_per_ngram),
+                                static_cast<int>(cfg.ple_embed_dim),
+                                static_cast<int64_t>(cfg.ple_eos_token_id));
+            } else {
+                std::string ngram_path = model_dir + "/ngram_embedding.safetensors";
+                ngram.open(ngram_path, static_cast<int>(cfg.ngram_size), static_cast<int>(cfg.heads_per_ngram),
+                           static_cast<int>(cfg.ple_embed_dim), static_cast<int64_t>(cfg.ple_eos_token_id));
+            }
             check_cuda(cudaStreamCreateWithFlags(&ple_stream, cudaStreamNonBlocking), "create ple stream");
             for (int i = 0; i < 2; ++i) {
                 check_cuda(cudaEventCreateWithFlags(&ple_ready[i], cudaEventDisableTiming), "create ple ready event");
             }
             has_ple = true;
+        } else if (st.use_fitq && ngram.has_fitq_files()) {
+            throw std::runtime_error("FITQ ngram table files registered for model without PLE layer");
         }
 
         num_full_layers = 0;
@@ -4196,7 +3925,7 @@ struct Engine {
             load_moe_weights(st, p, ly, stage, true, static_cast<int>(l));
         }
         check_cuda(cudaStreamSynchronize(st.stream), "finalize qwen4 weights");
-        if (st.qwen4_offload && st.qwen4_offload->placement.experts > 0) {
+        if (!st.use_fitq && st.qwen4_offload && st.qwen4_offload->placement.experts > 0) {
             const int E_cnt = static_cast<int>(cfg.num_experts);
             std::vector<moe_prefetch::LayerExpertSpec> specs(model_cfg.num_hidden_layers);
             for (uint32_t l = 0; l < model_cfg.num_hidden_layers; ++l) {
@@ -5313,6 +5042,104 @@ struct Engine {
     }
 
     template <typename State>
+    bool run_moe_fitq(State& st, const Qwen4Layer& ly, const MoeView& mv,
+                      int T, int H, int MOE_I, int E, int K, bool verify) {
+        if (T <= 0) return false;
+        const auto* gu_views = ly.fitq_gate_up.as<fitq::View>();
+        const auto* dn_views = ly.fitq_down.as<fitq::View>();
+        const auto* x = sublayer_in.as<fp16>();
+        const size_t scratch_bytes = static_cast<size_t>(MOE_CHUNK_TOKENS) * K *
+            std::max(H, MOE_I) * sizeof(fp16);
+        int t0 = 0;
+        bool used_grouped = false;
+        // Short verification batches can overlap their shared expert with the routed kernels.
+        const int group_threshold = verify ? 24 : fitq::grouped::kMinTokens;
+        if (T >= group_threshold && (H & 127) == 0 && (MOE_I & 127) == 0 &&
+            st.exl_scratch.partial.ptr && mv.down_out_grouped) {
+            const int grouped_cap = moe_grouped_chunk_tokens(T, K, MOE_I, st.exl_scratch.partial.bytes);
+            const int cap = fitq::grouped::max_chunk_tokens(
+                T, K, H, MOE_I, ly.fitq_gu_uniform_in_signs != nullptr,
+                st.exl_scratch.partial.bytes, mv.down_out_grouped_bytes,
+                grouped_cap);
+            if (cap >= fitq::grouped::kMinTokens) {
+                const fitq::grouped::TileView tiles{
+                    moe_grouped.sorted_m.as<int32_t>(),
+                    moe_grouped.tile_expert.as<int32_t>(),
+                    moe_grouped.tile_start.as<int32_t>(),
+                    moe_grouped.tile_count.as<int32_t>(),
+                    moe_grouped.num_tiles.as<int32_t>(),
+                };
+                while (T - t0 >= fitq::grouped::kMinTokens) {
+                    const int ct = std::min(cap, T - t0);
+                    const int cm = ct * K;
+                    const int m_off = t0 * K;
+                    const int max_tiles = moe_grouped_max_tiles(cm, E);
+                    launch_moe_buckets(st.stream, moe_grouped, mv.topk_idx, cm, m_off, E);
+                    fitq::grouped::launch_gate_up_silu_a8(
+                        st.stream, x + static_cast<size_t>(t0) * H, mv.topk_idx + m_off,
+                        tiles, gu_views, dn_views,
+                        mv.down_out_grouped, mv.down_out_grouped_bytes,
+                        st.exl_scratch.partial.ptr, st.exl_scratch.partial.bytes,
+                        max_tiles, ct, H, MOE_I, K, ly.fitq_gu_uniform_in_signs,
+                        ly.fitq_gu_w_mask);
+                    launch_moe_grouped_down_reduce_loop(
+                        st.stream, mv.down_out_grouped, mv.topk_w, sublayer_out.as<float>(),
+                        ct, t0, K, H,
+                        [&](int h0, int hs) {
+                            fitq::grouped::launch_down_slice(
+                                st.stream, st.exl_scratch.partial.ptr, tiles, dn_views,
+                                mv.down_out_grouped, max_tiles, cm, MOE_I, H, h0 >> 7, hs,
+                                ly.fitq_dn_w_mask);
+                        });
+                    t0 += ct;
+                    used_grouped = true;
+                }
+            }
+        }
+        // Keep the shared expert's projection scratch independent during graph verification.
+        const bool trellis_only = !((ly.fitq_gu_w_mask | ly.fitq_dn_w_mask) & fitq::grouped::code_bit(64));
+        while (trellis_only && t0 < T) {
+            const int ct = std::min(fitq::routed_small::kMaxT, T - t0);
+            if (!fitq::routed_small::try_run_moe(
+                    st.stream, x + t0 * H, mv.topk_idx + t0 * K, mv.topk_w + t0 * K, gu_views, dn_views,
+                    mv.partial_g, mv.partial_g_bytes, mv.x_rot_g, scratch_bytes,
+                    mv.down_out_ungrouped, sublayer_out.as<float>() + t0 * H,
+                    moe_small.gu_counters.as<int32_t>(), moe_small.gu_counters.bytes,
+                    moe_small.down_counters.as<int32_t>(), moe_small.down_counters.bytes,
+                    ct, H, MOE_I, K, ly.fitq_gu_uniform_in_signs)) break;
+            t0 += ct;
+        }
+        if (t0 < T) {
+            const int max_ct = std::min(
+                MOE_CHUNK_TOKENS,
+                static_cast<int>(mv.partial_g_bytes / (static_cast<size_t>(K) * 2 * MOE_I * sizeof(float))));
+            if (max_ct < 1) {
+                throw std::runtime_error("FITQ routed MoE scratch too small for one token");
+            }
+            for (; t0 < T; t0 += max_ct) {
+                const int ct = std::min(max_ct, T - t0);
+                const int cm = ct * K;
+                const int m_off = t0 * K;
+                fitq::project_routed<float>(
+                    st.stream, gu_views, mv.topk_idx + m_off, cm, K, H, 2 * MOE_I,
+                    x + static_cast<size_t>(t0) * H, mv.partial_g, mv.x_rot_g, scratch_bytes);
+                const size_t act_n = static_cast<size_t>(cm) * MOE_I;
+                silu_mul_halves_f32_to_fp16_kernel<<<(act_n + 255) / 256, 256, 0, st.stream>>>(
+                    mv.partial_g, mv.act, cm, MOE_I);
+                check_cuda(cudaGetLastError(), "silu_mul_halves_f32_to_fp16_kernel");
+                fitq::project_routed<float>(
+                    st.stream, dn_views, mv.topk_idx + m_off, cm, 1, MOE_I, H,
+                    mv.act, mv.down_out_ungrouped, mv.x_rot_g, scratch_bytes);
+                const size_t red_n = static_cast<size_t>(ct) * H;
+                moe_weighted_reduce_kernel<<<(red_n + 255) / 256, 256, 0, st.stream>>>(
+                    mv.down_out_ungrouped, mv.topk_w, sublayer_out.as<float>(), ct, t0, K, H);
+                check_cuda(cudaGetLastError(), "moe_weighted_reduce_kernel");
+            }
+        }
+        return !used_grouped && mv.separate_shared;
+    }
+
+    template <typename State>
     void run_moe_ungrouped(State& st, const RoutedExperts& experts, const MoeView& mv,
                            int cm, int m_off, int H, int MOE_I, int K) {
         moe_exl3_transform_kernel<<<dim3(H / 128, cm), 32, 0, st.stream>>>(
@@ -5571,8 +5398,10 @@ struct Engine {
             l1_experts.down = bind_view(ly.direct.down, eff.down_ptrs);
             active_experts = &l1_experts;
         }
-        const bool independent = run_moe_routed_experts(
-            st, *active_experts, mv, T, H, MOE_I, E, K, verify, int8 && !consume_l1);
+        const bool independent = ly.fitq_gate_up.ptr
+            ? run_moe_fitq(st, ly, mv, T, H, MOE_I, E, K, verify)
+            : run_moe_routed_experts(
+                  st, *active_experts, mv, T, H, MOE_I, E, K, verify, int8 && !consume_l1);
 
         GraphEntry::capture_sibling(st.stream, independent ? fork : nullptr, [&] {
             if (!exl3::project_pair(st.stream, ly.sh_gate_proj, ly.sh_up_proj, T, H, x, st.exl_scratch, mv.sh_act, nullptr, verify)) {
@@ -5910,10 +5739,7 @@ struct Engine {
                 // A replay must wait for this step's host gather, not the record at capture time.
                 check_cuda(cudaStreamWaitEvent(st.stream, ready_ev, capture ? cudaEventWaitExternal : 0),
                            "wait ple ready");
-                ple_dequant_kernel<<<T * ngram.num_heads, ngram.head_dim, 0, st.stream>>>(
-                    ple_in, ngram.head_bias.as<fp16>(), ple.emb,
-                    ngram.num_heads, ngram.head_dim, ngram.row_words, ngram.bits_k);
-                check_cuda(cudaGetLastError(), "ple_dequant_kernel");
+                launch_ple_decode(st.stream, ple_in, ngram, ple.emb, T);
 
                 run_ple_projections(st, ple, T, decode_math);
 
@@ -6027,7 +5853,8 @@ struct Engine {
         // 1. Token embedding -> expand into HC FP32 streams (and replace image placeholders)
         expand_streams_kernel<<<T, 256, 0, st.stream>>>(
             st.embed_tokens.template as<fp16>(), meta.tokens, prev_tokens_dev,
-            streams_buf.as<float>(), HC, H);
+            streams_buf.as<float>(), HC, H,
+            st.embed_tokens_q.template as<uint8_t>(), st.embed_tokens_scales.template as<fp16>());
         check_cuda(cudaGetLastError(), "expand_streams_kernel");
         if (media) {
             media->apply_streams(st.stream, streams_buf.as<float>(), HC, H);

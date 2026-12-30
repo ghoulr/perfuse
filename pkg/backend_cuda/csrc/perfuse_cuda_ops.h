@@ -140,6 +140,12 @@ int32_t perfuse_cuda_configure_draft(uint64_t handle, uint32_t vocab_size);
 int32_t perfuse_cuda_configure_exl3(uint64_t handle);
 int32_t perfuse_cuda_configure_qwen4(uint64_t handle, const PerfuseCudaQwen4Config* config,
                                      const uint8_t* model_dir_ptr, size_t model_dir_len);
+int32_t perfuse_cuda_configure_fitq(uint64_t handle);
+int32_t perfuse_cuda_fitq_matrix(uint64_t handle, const uint8_t* name, size_t name_len,
+                                 const uint8_t* sign, size_t sign_len,
+                                 uint32_t inputs, uint32_t outputs, uint32_t words,
+                                 uint32_t rot_in, uint32_t rot_out, float unit);
+int32_t perfuse_cuda_fitq_table(uint64_t handle, const uint8_t* path, size_t path_len);
 /* Pass empty slices first. Returns 1 (state unchanged) when per-expert
  * trellis sizes and cold-to-hot order are needed, 0 on success, -1 on error. */
 int32_t perfuse_cuda_plan_qwen4_offload(

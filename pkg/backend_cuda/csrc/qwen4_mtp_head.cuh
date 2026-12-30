@@ -1,17 +1,19 @@
 #pragma once
 
+#include "fitq_mtp_head.cuh"
+
 namespace qwen4_mtp {
 
 using fp16 = __half;
 
 // ============================================================================
-// Dynamic Vocab-Block EXL3 4/5/6-bit Draft Head (MTP Rounds Only)
+// Dynamic Vocab-Block EXL3 / FITQ Draft Head (MTP Rounds Only)
 // ============================================================================
 //
 // Accelerates autoregressive MTP draft candidate generation by evaluating only
-// a dynamically selected subset of 128-token EXL3 output blocks (`M` of `N128`)
+// a dynamically selected subset of 128-token output blocks (`M` of `N128`)
 // ranked per sequence on GPU from recent exact target verification logits and
-// prompt token blocks.
+// prompt token blocks. Supports EXL3 4/5/6-bit mul1 and FITQ 2.0 heads.
 //
 // Target verification always runs full-vocab `lm_head` and exact greedy
 // acceptance, preserving token-for-token identical greedy output. Standalone
@@ -401,11 +403,16 @@ struct DraftHeadState {
         vocab_size = st.lm_head.outputs;
         n128 = vocab_size >> 7;
         mask_words = (n128 + 31) >> 5;
-        enabled = !st.lm_head.quantized.empty()
+        const bool exl3_ok = !st.lm_head.quantized.empty()
             && st.lm_head.quantized.size() == 1
             && st.lm_head.quantized[0].parts() == 1
             && st.lm_head.quantized[0].codebook == 2
-            && exl3::is_mul1_dense(st.lm_head.quantized[0].rate2)
+            && exl3::is_mul1_dense(st.lm_head.quantized[0].rate2);
+        const bool fitq_ok = !st.lm_head.quantized.empty()
+            && st.lm_head.quantized.size() == 1
+            && fitq_mtp_head::is_supported_head(
+                st.lm_head.quantized[0].fitq, st.lm_head.inputs, vocab_size);
+        enabled = (exl3_ok || fitq_ok)
             && st.lm_head.inputs > 0 && st.lm_head.inputs <= HEAD_MAX_INPUTS
             && (st.lm_head.inputs & 127) == 0
             && vocab_size > 0 && (vocab_size & 127) == 0
@@ -593,13 +600,22 @@ struct DraftHeadState {
         int num_rows = 1
     ) {
         const int M = view.active_blocks;
-        exl3::dispatch_mul1_dense(lm_head.rate2, [&](auto rate_tag) {
-            mtp_subset_head_mul1_kernel<decltype(rate_tag)::value, 4><<<dim3(M, num_rows), 512, 0, stream>>>(
-                hidden, lm_head.suh.as<fp16>(), lm_head.trellis.as<uint32_t>(),
-                lm_head.svh.as<fp16>(), view.active_blocks_pool, view.seq_slot_ptr,
-                view.blk_max_val, view.blk_max_idx, inputs, lm_head.outputs, M, view.single_seq_slot);
-        });
-        check_cuda(cudaGetLastError(), "mtp_subset_head_mul1_kernel");
+        if (lm_head.fitq.data) {
+            fitq_mtp_head::launch_subset_head_argmax(
+                stream, lm_head.fitq, hidden,
+                view.active_blocks_pool, view.seq_slot_ptr,
+                view.blk_max_val, view.blk_max_idx,
+                M, num_rows, view.single_seq_slot);
+            check_cuda(cudaGetLastError(), "fitq_subset_head_kernel");
+        } else {
+            exl3::dispatch_mul1_dense(lm_head.rate2, [&](auto rate_tag) {
+                mtp_subset_head_mul1_kernel<decltype(rate_tag)::value, 4><<<dim3(M, num_rows), 512, 0, stream>>>(
+                    hidden, lm_head.suh.as<fp16>(), lm_head.trellis.as<uint32_t>(),
+                    lm_head.svh.as<fp16>(), view.active_blocks_pool, view.seq_slot_ptr,
+                    view.blk_max_val, view.blk_max_idx, inputs, lm_head.outputs, M, view.single_seq_slot);
+            });
+            check_cuda(cudaGetLastError(), "mtp_subset_head_mul1_kernel");
+        }
 
         mtp_head_reduce_argmax_kernel<<<num_rows, 256, 0, stream>>>(
             view.blk_max_val, view.blk_max_idx, out_token, M);
@@ -616,6 +632,14 @@ struct DraftHeadState {
         int num_rows = 1
     ) {
         const int M = view.active_blocks;
+        if (lm_head.fitq.data) {
+            fitq_mtp_head::launch_subset_head_logits(
+                stream, lm_head.fitq, hidden,
+                view.active_blocks_pool, view.seq_slot_ptr,
+                out_logits, M, num_rows, view.single_seq_slot);
+            check_cuda(cudaGetLastError(), "fitq_subset_head_kernel(logits)");
+            return;
+        }
         exl3::dispatch_mul1_dense(lm_head.rate2, [&](auto rate_tag) {
             mtp_subset_head_mul1_logits_kernel<decltype(rate_tag)::value, 4><<<dim3(M, num_rows), 512, 0, stream>>>(
                 hidden, lm_head.suh.as<fp16>(), lm_head.trellis.as<uint32_t>(),

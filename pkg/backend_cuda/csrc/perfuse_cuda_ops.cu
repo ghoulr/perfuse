@@ -1699,6 +1699,8 @@ __global__ void fp8_w8a16_generic_gemm_kernel(
 
 #include "exl3.cuh"
 #include "linear.cuh"
+#include "fitq_materialize.cuh"
+#include "fitq_load.cuh"
 
 struct GraphEntry {
     cudaGraph_t graph = nullptr;
@@ -2151,6 +2153,8 @@ struct Qwen3CudaState {
     std::unordered_map<uint64_t, std::unique_ptr<vision::Features>> images;
     DeviceBuf image_grid;
     bool use_exl3 = false;
+    bool use_fitq = false;
+    fitq_load::Store fitq_store;
     std::unique_ptr<qwen4::OffloadPool> qwen4_offload;
     std::unique_ptr<qwen4::Engine> qwen4;
     qwen4::grouped_prefill::GroupedPrefillState qwen4_grouped_prefill;
@@ -2162,6 +2166,8 @@ struct Qwen3CudaState {
     exl3::Workspace exl_scratch;
     size_t exl_inputs = 0, exl_outputs = 0;
     DeviceBuf embed_tokens;
+    DeviceBuf embed_tokens_q;      // FITQ int8row U8 [V, H], dequantized on the fly
+    DeviceBuf embed_tokens_scales; // FITQ int8row F16 [V]
     DeviceBuf final_norm;
     Linear lm_head;
     std::vector<CudaLayerWeights> layers;
@@ -2322,28 +2328,68 @@ struct Qwen3CudaState {
         qwen4_grouped_prefill.destroy();
         qwen4.reset();
         embed_tokens.reset();
+        embed_tokens_q.reset();
+        embed_tokens_scales.reset();
+        lm_head = {};
         raw_weights.clear();
         decode_graphs.clear();
         gemm_cache.clear();
+        fitq_store.clear_all();
         qwen4_offload.reset();
         if (lt_handle) cublasLtDestroy(lt_handle);
         if (stream) cudaStreamDestroy(stream);
     }
 
+    bool has_fitq_matrix(const std::string& key) const {
+        return use_fitq && fitq_store.has_matrix(key);
+    }
+
     DeviceBuf take_weight(const std::string& key, std::initializer_list<int64_t> expected_shape,
                           uint32_t expected_dtype = 0) {
-        auto it = raw_weights.find(key);
-        if (it == raw_weights.end()) {
-            throw std::runtime_error("missing required weight: " + key);
-        }
         std::vector<int64_t> want(expected_shape);
-        if (it->second.shape != want) {
-            throw std::runtime_error("unexpected shape for weight: " + key);
+        auto it = raw_weights.find(key);
+        if (it != raw_weights.end()) {
+            if (use_fitq && expected_dtype == 0 && fitq_store.has_matrix(key)) {
+                throw std::runtime_error("ambiguous exact and FITQ weight: " + key);
+            }
+            if (it->second.shape != want) {
+                throw std::runtime_error("unexpected shape for weight: " + key);
+            }
+            if (it->second.dtype != expected_dtype) throw std::runtime_error("unexpected dtype for weight: " + key);
+            DeviceBuf buf = std::move(it->second.buf);
+            raw_weights.erase(it);
+            return buf;
         }
-        if (it->second.dtype != expected_dtype) throw std::runtime_error("unexpected dtype for weight: " + key);
-        DeviceBuf buf = std::move(it->second.buf);
-        raw_weights.erase(it);
-        return buf;
+        if (use_fitq && expected_dtype == 0 && want.size() == 2 &&
+            want[0] > 0 && want[0] <= INT_MAX && want[1] > 0 && want[1] <= INT_MAX &&
+            fitq_store.has_matrix(key)) {
+            const bool as_bf16 = key.rfind("model.visual.", 0) == 0;
+            return fitq_store.materialize_matrix(
+                *this, key, static_cast<int>(want[0]), static_cast<int>(want[1]), as_bf16);
+        }
+        throw std::runtime_error("missing required weight: " + key);
+    }
+
+    void load_qwen4_embed_tokens(int64_t V, int64_t H) {
+        const std::string key = "model.embed_tokens.weight";
+        const bool has_exact = raw_weights.count(key) != 0;
+        const bool has_int8row = use_fitq &&
+            (raw_weights.count(key + ".q") != 0 || raw_weights.count(key + ".scales") != 0);
+        if (has_exact && has_int8row) {
+            throw std::runtime_error("ambiguous exact and FITQ weight: " + key);
+        }
+        if (has_int8row) {
+            if (fitq_store.has_matrix(key)) {
+                throw std::runtime_error("ambiguous FITQ int8row and matrix embedding: " + key);
+            }
+            embed_tokens.reset();
+            embed_tokens_q = take_weight(key + ".q", {V, H}, 5u);
+            embed_tokens_scales = take_weight(key + ".scales", {V}, 1u);
+            return;
+        }
+        embed_tokens_q.reset();
+        embed_tokens_scales.reset();
+        embed_tokens = take_weight(key, {V, H});
     }
 
     bool take_offloaded_vision_weight(const std::string& key, int64_t out, int64_t in,
@@ -2368,6 +2414,9 @@ struct Qwen3CudaState {
     }
 
     exl3::Matrix load_exl3(const Projection& part, int inputs) {
+        if (use_fitq) {
+            return fitq_store.load_matrix(*this, part, inputs);
+        }
         const auto& name = part.name;
         auto it = raw_weights.find(name + ".trellis");
         if (it == raw_weights.end() || it->second.shape.size() != 3 ||
@@ -2437,6 +2486,20 @@ struct Qwen3CudaState {
 
     Linear load_linear(int64_t inputs, std::initializer_list<Projection> group,
                        const __nv_bfloat16* tied = nullptr) {
+        if (use_fitq) {
+            if (group.size() == 1 && group.begin()->name == "lm_head" &&
+                !fitq_store.has_matrix("lm_head.weight")) {
+                for (const auto& entry : raw_weights) {
+                    if (entry.first.rfind("lm_head.weight.", 0) == 0) {
+                        throw std::runtime_error("incomplete FITQ output head: missing descriptor for lm_head.weight");
+                    }
+                }
+                return load_dense(inputs, group, tied);
+            }
+            Linear result = projection(inputs, group);
+            for (const auto& part : group) result.quantized.push_back(load_exl3(part, result.inputs));
+            return result;
+        }
         if (use_exl3 && (group.size() != 1 || group.begin()->name != "lm_head" ||
                          raw_weights.count("lm_head.trellis"))) {
             Linear result = projection(inputs, group);
@@ -2466,12 +2529,12 @@ struct Qwen3CudaState {
                 else run(output.as<__half>());
                 offset += part.outputs;
             }
-            check_cuda(cudaGetLastError(), "EXL3 projection");
+            check_cuda(cudaGetLastError(), use_fitq ? "FITQ projection" : "EXL3 projection");
             return;
         }
         auto* x = input.as<__nv_bfloat16>();
         auto* y = output.as<__nv_bfloat16>();
-        if (use_exl3) {
+        if (use_exl3 || use_fitq) {
             // Optional unquantized/tied FP16 output head.
             run_cublas_gemm(rows, op.outputs, op.inputs, x, op.dense, y, false);
             return;
@@ -2484,7 +2547,7 @@ struct Qwen3CudaState {
     }
 
     const GemmPlan& get_or_create_plan(int M, int N, int K, bool accumulate, GemmKey::Kind kind = GemmKey::Dense) {
-        return dense_plan(gemm_cache, lt_handle, WORKSPACE_BYTES, use_exl3 ? CUDA_R_16F : CUDA_R_16BF,
+        return dense_plan(gemm_cache, lt_handle, WORKSPACE_BYTES, (use_exl3 || use_fitq) ? CUDA_R_16F : CUDA_R_16BF,
                           {M, N, K, accumulate, kind});
     }
 
@@ -3421,6 +3484,7 @@ struct Qwen3CudaState {
             }
             init_state_pools();
             raw_weights.clear();
+            fitq_store.clear_staging();
             finalized = true;
             return;
         }
@@ -4497,7 +4561,8 @@ struct Qwen3CudaState {
                     if (is_first_group) {
                         qwen4::expand_streams_kernel<<<ct, 256, 0, stream>>>(
                             embed_tokens.as<__half>(), dmeta.tokens, nullptr,
-                            qwen4->streams_buf.as<float>(), static_cast<int>(HC), static_cast<int>(H));
+                            qwen4->streams_buf.as<float>(), static_cast<int>(HC), static_cast<int>(H),
+                            embed_tokens_q.as<uint8_t>(), embed_tokens_scales.as<__half>());
                         check_cuda(cudaGetLastError(), "expand_streams_kernel(grouped)");
                         if (qwen4->qsa_pos_cache.ptr) {
                             qwen4_kv::qsa_record_positions_kernel<<<(ct + 255u) / 256u, 256, 0, stream>>>(
@@ -5547,9 +5612,11 @@ int32_t perfuse_cuda_configure_draft(uint64_t handle, uint32_t vocab_size) {
 }
 
 int32_t perfuse_cuda_configure_exl3(uint64_t handle) {
+    clear_error();
     auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
-    if (!state || state->cfg.use_fp8 || state->finalized || !state->raw_weights.empty()) {
-        set_error("EXL3 requires an empty model without --fp8");
+    if (!state || state->cfg.use_fp8 || state->finalized ||
+        state->use_fitq || !state->raw_weights.empty()) {
+        set_error("EXL3 requires an empty model without --fp8 or FITQ");
         return -1;
     }
     state->use_exl3 = true;
@@ -5577,6 +5644,83 @@ int32_t perfuse_cuda_configure_qwen4(uint64_t handle, const PerfuseCudaQwen4Conf
             eng->model_dir.assign(reinterpret_cast<const char*>(model_dir_ptr), model_dir_len);
         }
         state->qwen4 = std::move(eng);
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_configure_fitq(uint64_t handle) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        if (!state->qwen4) {
+            throw std::runtime_error("FITQ must be configured after Qwen4");
+        }
+        if (state->finalized || !state->raw_weights.empty() ||
+            state->use_exl3 || state->use_fitq || state->qwen4_offload) {
+            throw std::runtime_error("FITQ requires an empty unfinalized Qwen4 model without EXL3 or offload");
+        }
+        if (state->cfg.use_fp8) {
+            throw std::runtime_error("--fp8 is not supported with FITQ");
+        }
+        if (state->cfg.int8_prefill) {
+            throw std::runtime_error("--int8-prefill is not supported with FITQ");
+        }
+        state->use_fitq = true;
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_fitq_matrix(
+    uint64_t handle,
+    const uint8_t* name, size_t name_len,
+    const uint8_t* sign, size_t sign_len,
+    uint32_t inputs, uint32_t outputs,
+    uint32_t words, uint32_t rot_in, uint32_t rot_out,
+    float unit
+) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    if (!name || name_len == 0) { set_error("empty FITQ matrix name"); return -1; }
+    if (sign_len > 0 && !sign) { set_error("null FITQ sign pointer"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        if (!state->use_fitq || state->finalized) {
+            throw std::runtime_error("FITQ matrix registration requires an unfinalized FITQ model");
+        }
+        std::string mat_name(reinterpret_cast<const char*>(name), name_len);
+        std::string sign_name = sign_len > 0
+            ? std::string(reinterpret_cast<const char*>(sign), sign_len)
+            : std::string();
+        state->fitq_store.register_matrix(
+            mat_name, sign_name, inputs, outputs, words, rot_in, rot_out, unit);
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    }
+}
+
+int32_t perfuse_cuda_fitq_table(uint64_t handle, const uint8_t* path, size_t path_len) {
+    clear_error();
+    if (!handle) { set_error("invalid model handle"); return -1; }
+    if (!path || path_len == 0) { set_error("empty FITQ table path"); return -1; }
+    try {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(static_cast<uintptr_t>(handle));
+        if (!state->use_fitq || !state->qwen4 || state->finalized) {
+            throw std::runtime_error("FITQ table registration requires an unfinalized Qwen4 FITQ model");
+        }
+        std::string file_path(reinterpret_cast<const char*>(path), path_len);
+        if (file_path.find('\0') != std::string::npos) {
+            throw std::runtime_error("FITQ table path contains NUL byte");
+        }
+        state->qwen4->ngram.add_fitq_file(file_path);
         return 0;
     } catch (const std::exception& e) {
         set_error(e.what());
@@ -6099,9 +6243,14 @@ int32_t perfuse_cuda_load_weight(
         }
         std::string name(reinterpret_cast<const char*>(name_ptr), name_len);
         const bool visual = name.rfind("model.visual.", 0) == 0;
-        if (visual && !perfuse_cuda_supports_images(handle)) return 0;
-        if (state->qwen4 && !state->qwen4_mtp && name.rfind("mtp.", 0) == 0) return 0;
+        const bool fitq_visual_sign = state->use_fitq && name.rfind("VISION.", 0) == 0;
+        if ((visual || fitq_visual_sign) && !perfuse_cuda_supports_images(handle)) return 0;
+        if (state->qwen4 && !state->qwen4_mtp &&
+            (name.rfind("mtp.", 0) == 0 || (state->use_fitq && name.rfind("MTP.", 0) == 0))) {
+            return 0;
+        }
         const bool exl = state->use_exl3 && !visual;
+        const bool text_fp16 = (state->use_exl3 || state->use_fitq) && !visual;
 
         uint64_t numel = 1;
         std::vector<int64_t> shape(shape_len);
@@ -6126,11 +6275,14 @@ int32_t perfuse_cuda_load_weight(
             return 0;
         }
         size_t elem_bytes = 0;
-        if (dtype_code == 0 || dtype_code == 1) elem_bytes = 2; // BF16 or F16
-        else if (dtype_code == 2) elem_bytes = 4;               // F32
-        else if (exl && dtype_code == 6) elem_bytes = 2;        // packed I16
-        else if (exl && dtype_code == 8) elem_bytes = 4;        // codebook tag
-        else throw std::runtime_error("unsupported weight dtype_code: " + std::to_string(dtype_code));
+        const bool raw_fitq = state->use_fitq && fitq_load::classify_raw_part(name, dtype_code, elem_bytes);
+        if (!raw_fitq) {
+            if (dtype_code == 0 || dtype_code == 1) elem_bytes = 2; // BF16 or F16
+            else if (dtype_code == 2) elem_bytes = 4;               // F32
+            else if (exl && dtype_code == 6) elem_bytes = 2;        // packed I16
+            else if (exl && dtype_code == 8) elem_bytes = 4;        // codebook tag
+            else throw std::runtime_error("unsupported weight dtype_code: " + std::to_string(dtype_code));
+        }
 
         if (numel > (UINT64_MAX / elem_bytes)) {
             throw std::runtime_error("byte size overflow in weight: " + name);
@@ -6144,7 +6296,13 @@ int32_t perfuse_cuda_load_weight(
         }
 
         LoadedWeight lw;
-        if (dtype_code == 8) {
+        if (raw_fitq) {
+            lw.dtype = dtype_code;
+            lw.buf.ensure(data_len);
+            if (data_len > 0) {
+                check_cuda(cudaMemcpy(lw.buf.ptr, data_ptr, data_len, cudaMemcpyHostToDevice), "upload FITQ weight");
+            }
+        } else if (dtype_code == 8) {
             if (shape_len) throw std::runtime_error("expected scalar codebook marker: " + name);
             lw.dtype = 8;
             std::memcpy(&lw.marker, data_ptr, sizeof(lw.marker));
@@ -6154,17 +6312,21 @@ int32_t perfuse_cuda_load_weight(
         } else {
             size_t bytes = size_t(numel) * 2;
             lw.buf.ensure(bytes);
-            const uint32_t native_dtype = exl ? 1 : 0;
+            const uint32_t native_dtype = text_fp16 ? 1 : 0;
             if (dtype_code == 6 || dtype_code == native_dtype) {
                 lw.dtype = dtype_code == 6 ? 6 : 0;
-                check_cuda(cudaMemcpy(lw.buf.ptr, data_ptr, bytes, cudaMemcpyHostToDevice), "upload weight");
+                if (bytes > 0) {
+                    check_cuda(cudaMemcpy(lw.buf.ptr, data_ptr, bytes, cudaMemcpyHostToDevice), "upload weight");
+                }
             } else {
                 auto convert = [&](auto* src, auto dst) {
                     std::vector<decltype(dst)> tmp(numel);
                     for (size_t i = 0; i < numel; ++i) tmp[i] = decltype(dst)(float(src[i]));
-                    check_cuda(cudaMemcpy(lw.buf.ptr, tmp.data(), bytes, cudaMemcpyHostToDevice), "upload converted weight");
+                    if (bytes > 0) {
+                        check_cuda(cudaMemcpy(lw.buf.ptr, tmp.data(), bytes, cudaMemcpyHostToDevice), "upload converted weight");
+                    }
                 };
-                if (exl) {
+                if (text_fp16) {
                     if (dtype_code == 2) convert(reinterpret_cast<const float*>(data_ptr), __half{});
                     else convert(reinterpret_cast<const __nv_bfloat16*>(data_ptr), __half{});
                 } else {

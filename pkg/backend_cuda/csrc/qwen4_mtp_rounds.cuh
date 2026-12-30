@@ -420,6 +420,7 @@ struct RoundsEngine {
             q4.cfg.num_experts == 256 && !st.qwen4_offload && st.lm_head.quantized.size() == 1;
         if (wide_suffix) {
             for (const auto& ly : q4.layers) {
+                if (ly.fitq_gate_up.ptr && ly.fitq_down.ptr) continue;
                 if (!qwen4::wide_experts_supported(ly.direct.gate, ly.direct.up, ly.direct.down)) {
                     wide_suffix = false;
                     break;
@@ -486,7 +487,7 @@ struct RoundsEngine {
         refresh_gdn_ptrs(q4, st.stream);
         draft_head.finalize(st, static_cast<int>(rows), std::max(1, q4.pool_capacity));
         if (require_subset_head && !draft_head.enabled) {
-            throw std::runtime_error("--mtp-vocab-blocks requires a compatible 4/5/6-bit mul1 output head");
+            throw std::runtime_error("--mtp-vocab-blocks requires a compatible 4/5/6-bit mul1 or FITQ output head");
         }
         progress.resize(static_cast<size_t>(std::max(1, q4.pool_capacity)));
 #if CUDART_VERSION >= 12080
@@ -513,15 +514,20 @@ struct RoundsEngine {
     }
 
     template <typename State>
-    void warm_cublas_plans(State& st, const qwen4::Engine& q4, int B, int W) {
+    void warm_cublas_plans(State& st, const qwen4::Engine& q4, const Engine& mtp, int B, int W) {
         const int H = static_cast<int>(q4.model_cfg.hidden_size);
-        const int HC_H = static_cast<int>(q4.cfg.hc_count) * H;
+        const int HC = static_cast<int>(q4.cfg.hc_count);
+        const int HC_H = HC * H;
         const int RANK = static_cast<int>(q4.cfg.hc_lowrank);
         const int E = static_cast<int>(q4.cfg.num_experts);
         const int V = static_cast<int>(q4.model_cfg.vocab_size);
         for (int m : {B, B * W, B * (W + 1)}) {
             (void)st.get_or_create_plan(m, RANK, HC_H, false);
             (void)st.get_or_create_plan(m, HC_H, RANK, false);
+        }
+        if (mtp.fc_hidden_dense.ptr) {
+            (void)st.get_or_create_plan(B * HC, H, H, false);
+            (void)st.get_or_create_plan(B * W * HC, H, H, false);
         }
         if (q4.has_ple) {
             const int ple_dim = static_cast<int>(q4.cfg.ple_embed_dim);
@@ -863,7 +869,7 @@ struct RoundsEngine {
         bool verify_captured = false;
         if (!dgraph.exec) {
             draft_captured = true;
-            warm_cublas_plans(st, q4, 1, static_cast<int>(drafts));
+            warm_cublas_plans(st, q4, mtp, 1, static_cast<int>(drafts));
             DraftHeadView head_view = draft_head.make_view(d_pod->seq_slot);
             const size_t draft_logit_stride = use_subset_draft
                 ? static_cast<size_t>(draft_head.active_blocks * 128)
@@ -965,7 +971,7 @@ struct RoundsEngine {
             : verify_graphs[w_idx][sparse ? 1 : 0];
         if (!vgraph.exec) {
             verify_captured = true;
-            warm_cublas_plans(st, q4, 1, static_cast<int>(drafts));
+            warm_cublas_plans(st, q4, mtp, 1, static_cast<int>(drafts));
             vc.draft_tokens = mtp.d_draft_tokens.as<uint32_t>();
             vc.ple_packed = q4.has_ple ? d_ple_packed.as<uint16_t>() : nullptr;
             vc.ple_ready_event = ev_ple_ready;
@@ -1694,7 +1700,7 @@ struct RoundsEngine {
         if (bg_entry) {
             if (!bg_entry->draft.exec) {
                 draft_captured = true;
-                warm_cublas_plans(st, q4, static_cast<int>(B), static_cast<int>(infos[0].drafts));
+                warm_cublas_plans(st, q4, mtp, static_cast<int>(B), static_cast<int>(infos[0].drafts));
                 bg_entry->draft = GraphEntry::capture(st.stream, launch_draft_stage);
                 __atomic_fetch_add(&batch_graph_captures_total(), 1ULL, __ATOMIC_RELAXED);
             } else {
@@ -1723,7 +1729,7 @@ struct RoundsEngine {
         if (bg_entry) {
             if (!bg_entry->verify.exec) {
                 verify_captured = true;
-                warm_cublas_plans(st, q4, static_cast<int>(B), static_cast<int>(infos[0].drafts));
+                warm_cublas_plans(st, q4, mtp, static_cast<int>(B), static_cast<int>(infos[0].drafts));
                 bg_entry->verify = GraphEntry::capture(st.stream, [&] { launch_verify_stage(true); });
                 bg_entry->saved_gdn_qkv_raw = vc.saved_gdn_qkv_raw;
                 __atomic_fetch_add(&batch_graph_captures_total(), 1ULL, __ATOMIC_RELAXED);

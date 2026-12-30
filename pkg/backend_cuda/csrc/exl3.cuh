@@ -3,6 +3,8 @@
 // Format reference: ExLlamaV3 (MIT, Copyright (c) 2025 Turboderp).
 // See LICENSE.exllamav3 for the upstream attribution and terms.
 
+#include "fitq.cuh"
+
 // EXL3 stores a cyclic bitstream per 16x16 tensor-core tile. The bitstream
 // stays packed in VRAM. Each warp expands just the fragments it consumes.
 namespace exl3 {
@@ -59,8 +61,9 @@ __global__ void unpack_signs(const uint16_t* packed, fp16* scale, int width) {
 
 struct Matrix {
     DeviceBuf trellis, suh, svh;
-    int outputs, rate2, codebook;
+    int outputs = 0, rate2 = 0, codebook = -1;
     int first_end = INT_MAX, second_end = INT_MAX;
+    fitq::View fitq{};
 
     int parts() const { return 1 + (first_end < outputs) + (second_end < outputs); }
 };
@@ -70,8 +73,9 @@ struct Matrix {
 inline void combine(cudaStream_t stream, std::vector<Matrix>& source, int inputs, int outputs) {
     if (source.size() < 2 || source.size() > 3) return;
     const auto& first = source.front();
+    if (first.fitq.data != nullptr) return;
     for (const auto& m : source) {
-        if (m.codebook != first.codebook || m.rate2 != first.rate2) return;
+        if (m.fitq.data != nullptr || m.codebook != first.codebook || m.rate2 != first.rate2) return;
     }
     Matrix packed;
     packed.outputs = outputs;
@@ -1148,6 +1152,14 @@ __global__ void finish_pair(const float* partial, const fp16* svh0, const fp16* 
 inline bool project_pair(cudaStream_t stream, const Matrix& a, const Matrix& b, int rows, int inputs,
                          const fp16* x, const Workspace& scratch, fp16* dst0, fp16* dst1 = nullptr,
                          bool verify = false) {
+    if (a.fitq.data || b.fitq.data) {
+        if (!a.fitq.data || !b.fitq.data) return false;
+        if (a.fitq.inputs != inputs || b.fitq.inputs != inputs ||
+            a.fitq.outputs != a.outputs || b.fitq.outputs != b.outputs) return false;
+        return fitq::project_pair(stream, a.fitq, b.fitq, rows, a.outputs, x, dst0, dst1,
+                                  scratch.input.ptr, scratch.input.bytes,
+                                  scratch.partial.ptr, scratch.partial.bytes);
+    }
     if (rows < 1 || (rows > 8 && !verify) || inputs != 2048 || a.outputs != 512 || b.outputs != 512 ||
         a.parts() != 1 || b.parts() != 1 || a.codebook != 2 || b.codebook != 2 ||
         a.rate2 != b.rate2 || !is_mul1_dense(a.rate2)) return false;
@@ -1179,6 +1191,18 @@ inline bool project_pair(cudaStream_t stream, const Matrix& a, const Matrix& b, 
 template<class Output>
 void project(cudaStream_t stream, const Matrix& m, int total, int inputs, int stride, const fp16* x,
              Output* y, const Workspace& scratch, bool residual, const Matrix* gate = nullptr) {
+    if (m.fitq.data) {
+        if (gate) {
+            throw std::runtime_error("FITQ projection does not support fused EXL3 gate");
+        }
+        if (m.fitq.inputs != inputs || m.fitq.outputs != m.outputs) {
+            throw std::runtime_error("FITQ projection dimension mismatch");
+        }
+        fitq::project(stream, m.fitq, total, stride, x, y,
+                      scratch.input.ptr, scratch.input.bytes, residual,
+                      scratch.partial.ptr, scratch.partial.bytes);
+        return;
+    }
     fp16* transformed = scratch.input.as<fp16>();
     float* partial = scratch.partial.as<float>();
     const bool mul1 = !gate && m.parts() == 1 && m.codebook == 2 &&

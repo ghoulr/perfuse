@@ -5,7 +5,7 @@ Perfuse 是面向单卡本地部署的 OpenAI 兼容推理服务。控制面由 
 ## 核心特性
 
 - **单一可执行文件**：`perfuse` 提供完整的 OpenAI 兼容 API（`/v1/chat/completions`、`/v1/completions`、`/v1/audio/transcriptions`、`/v1/realtime?intent=transcription`、`/v1/models`、`/health`）。
-- **已验证模型**：RTX 4090 上验证了 **Qwen4-35B-A3B**（推荐 EXL3-v3 3.0 bpw 零卸载，支持量化 Engram 与原图视觉）和 **Qwen3-VL-4B**（BF16 / EXL3），并支持同进程加载 **Cohere Transcribe 2.0 Q5_K** 或 **X-ASR-zh-en** 语音转写。
+- **已验证模型**：RTX 4090 上验证了 **Qwen4-35B-A3B**（EXL3-v3 3.0 bpw 零卸载）和 **Qwen3-VL-4B**（BF16 / EXL3），RTX 5070 Ti 上验证了 **Qwen4-35B-A3B** 的 [FITQ 2.0](#qwen4-fitq-20) 1.75 和 2.75 bpw 快照。支持同进程加载 **Cohere Transcribe 2.0 Q5_K** 或 **X-ASR-zh-en** 语音转写。
 - **无损投机解码**：支持 **DFlash2** 块扩散草稿模型（`--draft-model`，推荐）和模型内置 **MTP**（`--mtp`），均支持贪心与随机采样的无损验收、历史匹配、CUDA Graph 和多路并发。
 - **统一 KV 池与 1M 上下文**：单参数 `--kv-cache-tokens` 统一管理 GPU 活跃池与 Host Pinned L2 前缀缓存；配合 Qwen4 INT4 KV 可在单张 24 GiB 显卡上支持单序列 1M 上下文及跨会话多模态前缀复用。
 - **自动弹性并发**：默认 `--concurrent auto`，根据可用显存与 KV 池容量动态接纳并发请求，空闲或执行视觉编码前自动回收工作池显存。
@@ -28,7 +28,7 @@ export LD_LIBRARY_PATH="$PWD/pkg/backend_cuda/csrc/build${LD_LIBRARY_PATH:+:$LD_
 
 ### 启动服务
 
-将 `MODEL` 设为完整的本地模型快照目录（Qwen4 35B 需包含独立的 Engram 数据）。主力验收配置为 `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-3.0bpw` 零卸载（`--offload-mib 0`）。
+将 `MODEL` 设为完整的本地模型快照目录。Qwen4 35B 支持 EXL3 和 [FITQ 2.0](#qwen4-fitq-20)。EXL3 快照需带独立的 `ngram_embedding.safetensors`，主力验收配置为 `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-3.0bpw` 零卸载（`--offload-mib 0`）。
 
 最简启动：
 
@@ -61,6 +61,27 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 ## 核心功能与配置
+
+### Qwen4 FITQ 2.0
+
+将 `MODEL` 指向 Morrowmake 发布的 [2.75 bpw](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-FITQ2-2.75bpw) 或 [1.75 bpw](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-FITQ2-1.75bpw) 完整快照。Perfuse 通过 `config.json` 的 `quantization_config` 自动识别格式。缺少 `tokenizer.json` 时，内置分词器会读取快照自带的 `tiktoken.model` 和 `tokenizer_config.json`，无需执行模型目录中的 Python 代码。
+
+```sh
+build/perfuse --model "$MODEL" --model-id qwen4-35b-a3b \
+  --kv-cache-dtype int4 --kv-cache-tokens 8K --concurrent 2 --max-batched-tokens 256
+```
+
+在 RTX 5070 Ti 上按上述配置启动，1.75 和 2.75 bpw 快照加载后的整卡显存占用分别约为 8.7 和 12.9 GiB。可加 `--mtp 3` 或 `--draft-model "$DFLASH2_MODEL"` 启用投机解码。两种方式均可配合 `--vision --image-max-pixels 262144`。在 16 GiB 显卡上同时启用 2.75 bpw、视觉和投机解码时，实测处理请求后仅剩约 0.4 GiB 显存，提高图片分辨率或并发数前请检查余量。
+
+2.75 bpw 快照有 17 个分片，约 50.9 GiB。1.75 bpw 快照有 16 个分片，约 46.9 GiB。两者均包含约 38.2 GiB 的原始 BF16 Engram 表，通过主机文件映射按需读取行，建议放在本地 SSD。
+
+注意力、共享与路由专家和输出头在显存中保持压缩，CUDA 内核直接解码，激活按 128 个值一组动态量化。小批次融合专家投影与激活，长输入按专家分组执行。`int8row` 词嵌入在 GPU 上按 token 解码。HC 混合器、PLE 投影和启用的视觉层在加载时由 GPU 还原。复测方法见 [FITQ 与 EXL3 同卡对照](benchmarks/README.md#qwen4-的-fitq-与-exl3-同卡对照)。
+
+加载时会检查 `fitq_manifest.json` 的签名和逻辑权重摘要、`model.safetensors.index.json` 和所有分片头，并对需要上传权重的分片逐文件校验 SHA-256。若要连同按需映射的表和未启用的分片一起校验，可先用上游工具执行 `fitq verify "$MODEL"`。
+
+支持 [FITQ 2.0 规范](https://github.com/Morrowmake/fitq/blob/main/FORMAT.md) 中的 `2.0` 和 `2.0-dev` Qwen4-35B-A3B 完整快照，使用 `input_major` 排列、15 种 `fq0p5` 至 `fq6` 码本、`plain8`、`int8row` 词嵌入和原始 BF16 Engram。旧版 `.fitq`、`packedrow` 表、部分层快照、正值 `--offload-mib`、`--fp8` 和 `--int8-prefill` 不受支持。
+
+格式与数值测试参考 [FITQ by Morrowmake](https://github.com/Morrowmake/fitq)（Copyright 2026 Morrowmake，参考实现 Apache-2.0，规范与测试向量 CC BY 4.0）。
 
 ### 投机解码
 
@@ -364,12 +385,19 @@ blood check && blood lint && blood test
 
 可设置 `PERFUSE_QWEN4_TOKENIZER` 指向真实的 Qwen4 词表文件，再运行 `BLOOD_NO_VERDICT_CACHE=1 blood test -k Qwen4-sized`。默认使用内置测试词表。
 
+有完整 Qwen4 FITQ 快照时，可同时验证真实分片头、清单和原始词表。
+
+```sh
+PERFUSE_FITQ_MODEL="$MODEL" PERFUSE_QWEN4_TIKTOKEN_DIR="$MODEL" BLOOD_NO_VERDICT_CACHE=1 blood test
+```
+
 原生 CUDA 数值与集成测试请串行运行，避免多个进程争用显存。设置 `DFLASH2_MODEL` 指向草稿模型目录可额外校验真实权重。并发、投机解码、DFlash2 和 Q5_K 的计时基准通过 `--bench` 开启。
 
 ```sh
 cmake --build pkg/backend_cuda/csrc/build --target \
-  check_qwen4_kv check_dflash2 check_speculative check_concurrent check_state_cache check_logit_mask check_q5_k
+  check_fitq check_qwen4_kv check_dflash2 check_speculative check_concurrent check_state_cache check_logit_mask check_q5_k
 
+pkg/backend_cuda/csrc/build/test_cuda_fitq
 pkg/backend_cuda/csrc/build/test_cuda_qwen4_kv
 pkg/backend_cuda/csrc/build/test_cuda_dflash2
 pkg/backend_cuda/csrc/build/test_cuda_speculative
@@ -381,7 +409,7 @@ pkg/backend_cuda/csrc/build/test_cuda_q5_k --gguf "${ASR_MODEL:?请设置 GGUF �
 
 ### RTX 5070 Ti（SM120）远程验证
 
-在本机用 Docker 构建，远端仅需 CUDA 12.8 运行库、PNG/WebP 运行库、rsync 和兼容的 NVIDIA 驱动。先把 DFlash2 快照放在远端 `~/perfuse-sm120/draft/`。脚本会更新该目录旁的 `bin/`，关闭 PTX JIT 并串行运行九组 CUDA 测试，不启动常驻服务。
+在本机用 Docker 构建，远端仅需 CUDA 12.8 运行库、PNG/WebP 运行库、rsync 和兼容的 NVIDIA 驱动。先把 DFlash2 快照放在远端 `~/perfuse-sm120/draft/`。脚本会更新该目录旁的 `bin/`，关闭 PTX JIT 并串行运行包括 FITQ 在内的十组 CUDA 测试，不启动常驻服务。
 
 ```sh
 # Build the image once on the development host.

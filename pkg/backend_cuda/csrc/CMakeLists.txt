@@ -71,6 +71,16 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/draft_linear.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/eagle.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/linear.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/fitq_codec.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/fitq.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/fitq_small.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/fitq_prefill.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/fitq_routed_small.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/fitq_grouped.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/fitq_head.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/fitq_mtp_head.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/fitq_materialize.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/fitq_load.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/exl3.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/exl3_prefill.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/exl3_wide_verify.cuh"
@@ -87,8 +97,10 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_moe_cache.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_offload.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_grouped_prefill.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_ple_table.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_hc_small.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_moe_common.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_moe_small.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_moe_wide.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_mma.cuh"
@@ -145,6 +157,9 @@ function(add_perfuse_cuda_so_test name)
     add_custom_target("check_${name}" DEPENDS "${bin}")
 endfunction()
 
+add_perfuse_cuda_so_test(fitq
+    fitq_codec.cuh fitq.cuh fitq_small.cuh fitq_prefill.cuh fitq_grouped.cuh fitq_routed_small.cuh
+    fitq_head.cuh fitq_mtp_head.cuh fitq_materialize.cuh qwen4_moe_common.cuh qwen4_mma.cuh qwen4_ple_table.cuh perfuse_cuda_ops.h)
 add_perfuse_cuda_so_test(qwen4_kv
     sparse_index.cuh qwen4_kv.cuh tiered_slot_cache.cuh tiered_prefetch.cuh grouped_prefill.cuh qwen4_mma.cuh qwen4_attn.cuh qwen4_ngram.cuh speculative_graph.cuh)
 add_perfuse_cuda_so_test(moe_cache

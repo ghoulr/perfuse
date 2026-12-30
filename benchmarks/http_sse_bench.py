@@ -678,6 +678,7 @@ def main(argv: list[str]) -> int:
             {
                 "case_id": case_id,
                 "category": case.get("category"),
+                "request_sha256": hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest(),
                 "request_params": {
                     "max_tokens": (
                         body["max_completion_tokens"]
