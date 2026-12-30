@@ -3161,18 +3161,13 @@ test "regression ckpt-hit-3: stale failed poll keeps replacement checkpoint and 
             d.cache.radix.release_lease(move pin); assert false; return
         }
 
-        // Start async offload for old_cid, then replace node_id's checkpoint with new_cid via dedup commit.
+        // A second lease on the same physical pages can replace a pending
+        // checkpoint. A cold recomputation would create a separate path.
+        let writer = d.cache.radix.match_prefix(units.view_of(), true)
+        assert writer.leaf_node == node_id
         assert d.cache.radix.mark_checkpoint_offload_pending(node_id)
         d.cache.inflight_ckpt_offloads.push(InflightCkptOffload { node_id, ckpt_id: old_cid })
-        let empty_l = d.cache.radix.match_prefix([], false)
-        let fx_alloc = kv.EvictedResources {}
-        let .Some(dup_blks) = d.cache.radix.alloc_gpu_blocks(1u64, mut fx_alloc) else {
-            d.cache.radix.release_lease(move empty_l)
-            d.cache.radix.release_lease(move pin)
-            assert false
-            return
-        }
-        let (_, commit_fx) = d.cache.radix.commit_exact_end(move empty_l, units.view_of(), dup_blks.view_of(), .Some(new_cid))
+        let (_, commit_fx) = d.cache.radix.commit_exact_end(move writer, units.view_of(), [], .Some(new_cid))
         // old_cid is pinned by `pin`, so it was retired rather than dropped immediately.
         assert commit_fx.dropped_checkpoints.is_empty()
 
@@ -10698,6 +10693,8 @@ test "same-step checkpoint staging contention grows within VRAM headroom and deg
             s.telemetry_state = 2u32
         })
         assert d.running[4].in_pending_ticket
+        assert d.running[4].staged_publish_len == 0u64
+        assert d.cache.pending_staged.len() == 4u64
         let broken_out = capture_seq_checkpoint(d.running[4], 272u64, mut d.cache, model)
         let broken_ok = match move broken_out {
             .NotCaptured => true

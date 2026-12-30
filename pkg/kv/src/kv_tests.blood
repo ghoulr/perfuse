@@ -2272,3 +2272,79 @@ test "CoW partial-tail continuation marks linear predecessor superseded without 
     let .Some(ck78_e) = cache.node_checkpoint(n78_e) else { assert false; return }
     assert ck78_e.superseded
 }
+
+test "recurrent checkpoints retain their own pages across cold collisions and Host offload" {
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 8u32, block_size: 4u32, total_host_slots: 2u32, requires_checkpoint: true,
+    })
+    let fx = EvictedResources {}
+    let a = text_units([1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32])
+    let b = a.clone()
+    b[7] = .Text { token_id: 9u32 }
+    let .Some(first) = cache.alloc_gpu_blocks(2u64, mut fx) else { assert false; return }
+    let (_, _) = cache.commit_exact_end(PrefixLease.empty(), a.view_of(), first.view_of(), .Some(1u64))
+    for gen in 1u64..=2u64 {
+        let ops = cache.plan_gpu_offloads(1u64, mut fx)
+        assert ops.len() == 1u64 && cache.complete_kv_offload(ops[0].node_id, true, gen).is_some()
+    }
+
+    // The writer computed the same first four tokens in a different batch.
+    let .Some(second) = cache.alloc_gpu_blocks(2u64, mut fx) else { assert false; return }
+    let (live, used, ok) = cache.publish_full_blocks(
+        PrefixLease.empty(), b.view_of(), second.view_of(), .Some(2u64),
+    )
+    assert ok && live.gpu_blocks == second && used.freed_host_slots.is_empty()
+    cache.release_lease(move live)
+    let old = cache.match_prefix(a.view_of(), true, .ExactAllowed)
+    assert old.checkpoint_id == .Some(1u64) && old.host_kv_nodes.len() == 2u64
+    cache.release_lease(move old)
+    let hit = cache.match_prefix(b.view_of(), true, .ExactAllowed)
+    assert hit.checkpoint_id == .Some(2u64) && hit.gpu_blocks == second
+    cache.release_lease(move hit)
+
+    // A staged duplicate loses the race. It keeps ownership until final release.
+    let .Some(late) = cache.alloc_gpu_blocks(2u64, mut fx) else { assert false; return }
+    let (private, rejected, published) = cache.publish_full_blocks(
+        PrefixLease.empty(), b.view_of(), late.view_of(), .Some(3u64),
+    )
+    assert !published && private.matched_tokens == 0u64 && rejected.freed_gpu_blocks.is_empty()
+    assert rejected.dropped_checkpoints == [3u64]
+    let (tip, dropped) = cache.commit_exact_end(move private, b.view_of(), late.view_of(), .Some(4u64))
+    assert tip == 0u64 && dropped.freed_gpu_blocks == late && dropped.dropped_checkpoints == [4u64]
+    assert cache.free_gpu_count() == 6u64 && cache.gpu_checkpoint_count() == 2u32
+}
+
+test "recurrent partial copy detaches the tip and reuses only the restored ancestor" {
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 8u32, block_size: 4u32, requires_checkpoint: true,
+    })
+    let fx = EvictedResources {}
+    let u = text_units([1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32])
+    let .Some(pages) = cache.alloc_gpu_blocks(5u64, mut fx) else { assert false; return }
+    let (parent, _, _) = cache.publish_full_blocks(
+        PrefixLease.empty(), u.view_of()[0u64..4u64], [pages[0]], .Some(10u64),
+    )
+    let (_, ok) = cache.publish_partial_anchor(parent, u.view_of()[0u64..6u64], pages[1], .Some(11u64))
+    assert ok
+    let (unused, duplicate) = cache.publish_partial_anchor(parent, u.view_of()[0u64..6u64], pages[2], .Some(12u64))
+    assert !duplicate && unused.freed_gpu_blocks == [pages[2]] && unused.dropped_checkpoints == [12u64]
+    let copy = cache.match_prefix(u.view_of(), true)
+    assert copy.cow_tail && copy.checkpoint_id == .Some(11u64)
+    cache.detach_cow_tail(mut copy)
+    assert copy.checkpoint_id == .Some(10u64) && copy.checkpoint_len == 4u64
+    let (other, _, _) = cache.publish_full_blocks(move parent, u.view_of()[0u64..8u64], [pages[3]], .None)
+    cache.release_lease(move other)
+    let (writer, _, saved) = cache.publish_full_blocks(move copy, u.view_of()[0u64..8u64], [pages[4]], .Some(13u64))
+    assert saved && writer.gpu_blocks == [pages[0], pages[4]]
+    let .Some(ck) = cache.node_checkpoint(writer.leaf_node) else {
+        cache.release_lease(move writer)
+        assert false
+        return
+    }
+    assert ck.replay_tokens == 4u32
+    cache.release_lease(move writer)
+    let hit = cache.match_prefix(u.view_of(), true)
+    assert hit.gpu_blocks == [pages[0], pages[4]] && hit.checkpoint_id == .Some(13u64)
+    cache.release_lease(move hit)
+    assert cache.available_gpu_blocks() == 8u64
+}

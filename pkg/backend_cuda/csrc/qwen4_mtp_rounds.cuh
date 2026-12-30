@@ -625,6 +625,21 @@ struct RoundsEngine {
             positions_ptr, query_starts_ptr, context_lens_ptr, seq_ids_ptr, num_seqs, vision_seqs);
     }
 
+    // Pre-reserves device buffers touched by auto_prime_after_step before trunk
+    // forward launches so post-forward priming avoids synchronous reallocations.
+    void ensure_auto_prime_scratch(
+        const qwen4::Engine& q4,
+        Engine& mtp,
+        size_t T,
+        size_t num_seqs,
+        cudaStream_t stream
+    ) {
+        const int flat_dim = static_cast<int>(q4.cfg.hc_count * q4.model_cfg.hidden_size);
+        mtp.ensure_step_scratch(T, num_seqs);
+        mtp.ensure_carry_capacity(q4.pool_capacity, flat_dim, stream);
+        draft_head.ensure_capacity(q4.pool_capacity, stream);
+    }
+
     // Primes MTP KV cache, carry_hidden, n-gram history (marking image slots as INVALID_TOKEN),
     // and draft-head prompt mask for ALL sequences (both text and vision) with zero host stall.
     template <typename State>

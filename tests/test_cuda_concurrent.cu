@@ -1664,10 +1664,10 @@ void test_submit_and_checkpoint_failure_rollback() {
     const uint32_t tok = 7, qs[2] = {0, 1}, sidx = 0;
 
     auto submit_single_tok = [&](uint64_t handle, uint64_t sid, uint32_t t, uint32_t p, int32_t blk,
-                                 uint32_t& out_slot) -> int32_t {
+                                 uint32_t& out_slot, const int32_t* prev = nullptr) -> int32_t {
         int32_t smap = blk * 16 + static_cast<int32_t>(p % 16);
         uint32_t ctx_len = p + 1u;
-        return perfuse_cuda_submit_step(handle, &t, 1, nullptr, 0, &p, 1, &smap, 1,
+        return perfuse_cuda_submit_step(handle, &t, 1, prev, prev ? 1 : 0, &p, 1, &smap, 1,
             qs, 2, &ctx_len, 1, &sid, 1, &blk, 1, 1, &sidx, 1, &sid, 1, &greedy, 1, nullptr, 0, &out_slot);
     };
     auto prefill_single_tok = [&](uint64_t handle, uint64_t sid, int32_t blk, const char* what) -> uint32_t {
@@ -1704,6 +1704,64 @@ void test_submit_and_checkpoint_failure_rollback() {
                 perfuse_cuda_release_seq(model.handle, c.sid);
             });
         perfuse_cuda_release_seq(model.handle, warm_sid);
+    }
+
+    // Rejecting an unprimed sequence or a third ticket must preserve the last live export.
+    for (uint32_t pending : {1u, 2u}) {
+        SyntheticQwen4 model;
+        model.build(sp);
+        const auto h = model.handle;
+        require_api(perfuse_cuda_configure_qwen4_hidden_export(h, 1), "enable ticket export");
+        uint32_t slots[2], rejected, token, rows = 0;
+        for (uint32_t i = 0; i < pending; ++i) {
+            require_api(submit_single_tok(h, i + 1, tok, 0, i, slots[i]), "submit pending step");
+        }
+        require(submit_single_tok(h, 3, tok, pending == 1 ? 1 : 0, 2, rejected) != 0, "expected rejection");
+        for (uint32_t i = 0; i < pending; ++i) {
+            require_api(perfuse_cuda_collect_step(h, slots[i], &token, 1), "collect pending step");
+        }
+        std::vector<uint16_t> hidden(sp.hc_count * sp.hidden_size);
+        require_api(perfuse_cuda_qwen4_copy_exported_hidden(h, 0, hidden.data(), hidden.size(), &rows), "read ticket export");
+        require(rows == 1, "rejected submit cleared the live step's hidden state");
+    }
+
+    // A failed sibling can sample before MTP priming fails. Relaying the
+    // preceding ticket must still match feeding its collected token explicitly.
+    {
+        auto next_token = [&](uint64_t h, uint32_t value, const int32_t* prev) {
+            uint32_t slot, result;
+            require_api(submit_single_tok(h, 1, value, 1, 0, slot, prev), "relay continuation");
+            require_api(perfuse_cuda_collect_step(h, slot, &result, 1), "relay collect");
+            return result;
+        };
+        SyntheticQwen4 ref;
+        ref.build(sp);
+        auto first = prefill_single_tok(ref.handle, 1, 0, "relay reference");
+        auto expected = next_token(ref.handle, first, nullptr);
+        struct Pair { std::unique_ptr<SyntheticQwen4> model; uint32_t a, b; };
+        run_alloc_fault_sweep(
+            32, "pipelined submit",
+            [&](int) {
+                Pair pair{std::make_unique<SyntheticQwen4>(), 0, 0};
+                pair.model->build(sp);
+                require_api(submit_single_tok(pair.model->handle, 1, tok, 0, 0, pair.a), "relay submit");
+                return pair;
+            },
+            [&](int, Pair& pair) { return submit_single_tok(pair.model->handle, 2, 19, 0, 1, pair.b); },
+            [&](int, Pair& pair) {
+                uint32_t a, b;
+                require_api(perfuse_cuda_collect_step(pair.model->handle, pair.a, &a, 1), "first ticket");
+                require_api(perfuse_cuda_collect_step(pair.model->handle, pair.b, &b, 1), "second ticket");
+                require(a == first && b != a, "relay scenario must distinguish sampled tokens");
+            },
+            [&](int, Pair& pair) {
+                uint32_t a;
+                require_api(perfuse_cuda_collect_step(pair.model->handle, pair.a, &a, 1), "surviving ticket");
+                const int32_t prev = 0;
+                require(a == first, "surviving ticket changed");
+                require(next_token(pair.model->handle, 0, &prev) == expected,
+                        "failed submit overwrote the previous ticket's sampled token");
+            });
     }
 
     // 1b. Recurrent pool 2->4 growth fault injection: failed growth must never leave OOB free slots.

@@ -305,6 +305,7 @@ priv fn cache_init(model: core.LoadedModel, cfg: Config) -> EngineCache needs { 
     EngineCache {
         radix: kv.RadixStateCache.new(kv.RadixCacheConfig {
             total_gpu_blocks: model.num_kv_blocks,
+            requires_checkpoint: policy.needs_state_anchor(),
             total_host_slots,
             block_size: model.block_size,
         }),
@@ -1187,7 +1188,6 @@ priv fn seq_release_resources(
             trim_blocks_to(mut s, commit_len, mut cache)
 
             seq_sync_units(mut s, cache.image_token_id)
-            let already_has_ckpt = false
             let ckpt_id_opt: Option<u64> = .None
             if need_anchor && commit_len == committed {
                 match capture_seq_checkpoint(s, commit_len, mut cache, model) {
@@ -1196,12 +1196,11 @@ priv fn seq_release_resources(
                         cache.checkpoints.push_linear(move lease)
                         ckpt_id_opt = .Some(cid)
                     }
-                    .AlreadyExists => already_has_ckpt = true
-                    .NotCaptured => ()
+                    .AlreadyExists | .NotCaptured => ()
                 }
             }
 
-            let should_commit = !need_anchor || ckpt_id_opt.is_some() || already_has_ckpt
+            let should_commit = !need_anchor || ckpt_id_opt.is_some()
             if should_commit {
                 let lease = match std.mem.replace(mut s.prefix_lease, Option<kv.PrefixLease>.None) {
                     .Some(l) => move l
@@ -3552,6 +3551,11 @@ priv fn publish_seq_prefix(
         ckpt_id_opt = .Some(lease.id)
         cache.checkpoints.push_linear(move lease)
     }
+    // A duplicate or failed capture must not replace the running sequence's KV.
+    if cache.policy.needs_state_anchor() && ckpt_id_opt.is_none() {
+        if partial_block is .Some(b) { cache.radix.return_free_gpu_block(b) }
+        return false
+    }
     let staged = from_staged && ckpt_id_opt.is_some()
     let .Some(pblk) = partial_block else {
         if staged { cache.held_staged_ckpts -= 1u32 }
@@ -3640,38 +3644,27 @@ priv fn stage_pending_publishes(
 
         let is_partial = bs > 0u64 && (target_len % bs) != 0u64
         let aligned_target = if bs > 0u64 { core.align_down_block(target_len, bs) } else { target_len }
-        let (staged_ckpt, ckpt_exists) = if want_ckpt {
+        if is_partial && !need_anchor &&
+            cache.radix.peek_matched_tokens(s.cached_units.view_of()[0u64..target_len], false, .ExactAllowed) == target_len {
+            s.staged_anchor_len = std.num.max(s.staged_anchor_len, target_len)
+            continue
+        }
+        let staged_ckpt: Option<core.CheckpointLease> = if want_ckpt {
             match capture_seq_checkpoint(s, target_len, mut cache, model) {
-                .Captured { lease } => (Option<core.CheckpointLease>.Some(move lease), true)
-                .AlreadyExists => (Option<core.CheckpointLease>.None, true)
-                .NotCaptured => (Option<core.CheckpointLease>.None, false)
+                .Captured { lease } => {
+                    cache.held_staged_ckpts += 1u32
+                    .Some(move lease)
+                }
+                .AlreadyExists => {
+                    s.staged_anchor_len = std.num.max(s.staged_anchor_len, target_len)
+                    continue
+                }
+                .NotCaptured => continue
             }
-        } else {
-            (Option<core.CheckpointLease>.None, false)
-        }
-        if staged_ckpt.is_some() {
-            cache.held_staged_ckpts += 1u32
-        }
+        } else { .None }
 
         let partial_block: Option<u32> = .None
         if is_partial {
-            let skip_partial = if need_anchor {
-                !ckpt_exists || staged_ckpt.is_none()
-            } else {
-                cache.radix.peek_matched_tokens(s.cached_units.view_of()[0u64..target_len], false, .ExactAllowed) == target_len
-            }
-            if skip_partial {
-                if move staged_ckpt is .Some(lease) {
-                    model.free_checkpoint(move lease)
-                    if cache.held_staged_ckpts > 0u32 { cache.held_staged_ckpts -= 1u32 }
-                    cache.ledger.release_checkpoint()
-                    cache.sync_ledger_gpu_ckpts()
-                }
-                if !need_anchor || ckpt_exists {
-                    s.staged_anchor_len = std.num.max(s.staged_anchor_len, target_len)
-                }
-                continue
-            }
             let partial_page = aligned_target / bs
             let cloned_opt: Option<u32> = if partial_page >= s.prefix_blocks.len() {
                 let owned_idx = partial_page - s.prefix_blocks.len()
@@ -3709,11 +3702,8 @@ priv fn stage_pending_publishes(
             }
         }
 
-        let has_anchor = !need_anchor || ckpt_exists
         s.staged_publish_len = std.num.max(s.staged_publish_len, aligned_target)
-        if has_anchor {
-            s.staged_anchor_len = std.num.max(s.staged_anchor_len, target_len)
-        }
+        s.staged_anchor_len = std.num.max(s.staged_anchor_len, target_len)
         cache.pending_staged.push_linear(StagedPublish {
             waiter,
             seq_id: s.seq_id,
