@@ -861,6 +861,18 @@ inline bool moe_int8_compatible(const ExpertPtrTable& tab) {
     return tab.all_resident && tab.uniform && exl3::is_mul1_sub4(tab.uniform_rate2) && tab.uniform_book == 2;
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+inline size_t moe_int8_prepack_bytes(const ExpertPtrTable& tab, int E, int inputs, int outputs) {
+    return moe_int8_compatible(tab)
+        ? (static_cast<size_t>(E) * static_cast<size_t>(inputs) * static_cast<size_t>(outputs))
+        : 0;
+}
+
+inline void prepack_moe_int8_table(cudaStream_t stream, ExpertPtrTable& tab, int E, int inputs, int outputs) {
+    (void)stream; (void)tab; (void)E; (void)inputs; (void)outputs;
+}
+#endif
+
 inline bool launch_moe_grouped_int8(
     cudaStream_t stream,
     const fp16* x,

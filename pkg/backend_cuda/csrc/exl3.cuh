@@ -63,6 +63,9 @@ __global__ void unpack_signs(const uint16_t* packed, fp16* scale, int width) {
 
 struct Matrix {
     DeviceBuf trellis, suh, svh;
+#if defined(__HIP_PLATFORM_AMD__)
+    DeviceBuf int8_dual; // optional pre-expanded [outputs, inputs] int8_t for --int8-prefill
+#endif
     int outputs = 0, rate2 = 0, codebook = -1;
     int first_end = INT_MAX, second_end = INT_MAX;
     fitq::View fitq{};

@@ -2158,6 +2158,9 @@ struct ExpertPtrTable {
     DeviceBuf suh;     // const fp16*[E]
     DeviceBuf svh;     // const fp16*[E]
     DeviceBuf suh_rms; // float[E] (opt-in INT8 gate/up prefill)
+#if defined(__HIP_PLATFORM_AMD__)
+    DeviceBuf int8_wmma; // optional pre-packed [E, k16, n16, 16, 16] int8_t for --int8-prefill
+#endif
     DeviceBuf rate2;   // int32_t[E]
     DeviceBuf book;    // int32_t[E]
     bool uniform = false;
@@ -4129,6 +4132,75 @@ struct Engine {
             slot.snapshot.ensure(st.out_tokens_dev.bytes);
             slot.tokens.ensure(st.out_tokens_dev.bytes);
         }
+#if defined(__HIP_PLATFORM_AMD__)
+        if (model_cfg.int8_prefill && !st.use_fitq) {
+            const int H_i = static_cast<int>(H);
+            const int Q_in = static_cast<int>(NH * D);
+            const int SH_in = static_cast<int>(cfg.shared_expert_intermediate_size);
+            auto for_each_dense = [&](auto&& fn) {
+                for (auto& ly : layers) {
+                    if (ly.is_full) {
+                        fn(ly.q_proj, H_i);
+                        fn(ly.k_proj, H_i);
+                        fn(ly.v_proj, H_i);
+                        fn(ly.o_proj, Q_in);
+                    } else {
+                        fn(ly.gdn_qkv, H_i);
+                        fn(ly.gdn_z, H_i);
+                        fn(ly.gdn_out, v_dim);
+                    }
+                    fn(ly.sh_gate_proj, H_i);
+                    fn(ly.sh_up_proj, H_i);
+                    fn(ly.sh_down_proj, SH_in);
+                }
+            };
+            size_t free_b = 0, total_b = 0;
+            check_cuda(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo(AMD INT8 DualView)");
+            size_t dense_need = 0;
+            for_each_dense([&](exl3::Matrix& m, int in_dim) {
+                dense_need += int8_prefill::prepack_dense_bytes(m, in_dim);
+            });
+            constexpr size_t kDenseHeadroom = 4ULL << 30;
+            if (dense_need > 0 && free_b >= dense_need + kDenseHeadroom) {
+                for_each_dense([&](exl3::Matrix& m, int in_dim) {
+                    int8_prefill::prepack_dense_matrix(st.stream, m, in_dim);
+                });
+                free_b -= dense_need;
+            }
+            const bool has_offload = st.qwen4_offload && st.qwen4_offload->placement.experts > 0;
+            const int E_i = static_cast<int>(cfg.num_experts);
+            const int MOE_I_i = static_cast<int>(cfg.moe_intermediate_size);
+            const int K_i = static_cast<int>(cfg.num_experts_per_tok);
+            if (moe_int8_supported && !has_offload && H_i == 2048 && MOE_I_i == 512 && K_i == 8) {
+                size_t moe_need = 0;
+                for (auto& ly : layers) {
+                    if (moe_int8_compatible(ly.direct.gate) &&
+                        moe_int8_compatible(ly.direct.up) &&
+                        moe_int8_compatible(ly.direct.down) &&
+                        ly.direct.gate.uniform_rate2 == ly.direct.up.uniform_rate2 &&
+                        ly.direct.gate.suh_rms.ptr && ly.direct.up.suh_rms.ptr) {
+                        moe_need += moe_int8_prepack_bytes(ly.direct.gate, E_i, H_i, MOE_I_i);
+                        moe_need += moe_int8_prepack_bytes(ly.direct.up, E_i, H_i, MOE_I_i);
+                        moe_need += moe_int8_prepack_bytes(ly.direct.down, E_i, MOE_I_i, H_i);
+                    }
+                }
+                constexpr size_t kMoeHeadroom = 8ULL << 30;
+                if (moe_need > 0 && free_b >= moe_need + kMoeHeadroom) {
+                    for (auto& ly : layers) {
+                        if (moe_int8_compatible(ly.direct.gate) &&
+                            moe_int8_compatible(ly.direct.up) &&
+                            moe_int8_compatible(ly.direct.down) &&
+                            ly.direct.gate.uniform_rate2 == ly.direct.up.uniform_rate2 &&
+                            ly.direct.gate.suh_rms.ptr && ly.direct.up.suh_rms.ptr) {
+                            prepack_moe_int8_table(st.stream, ly.direct.gate, E_i, H_i, MOE_I_i);
+                            prepack_moe_int8_table(st.stream, ly.direct.up, E_i, H_i, MOE_I_i);
+                            prepack_moe_int8_table(st.stream, ly.direct.down, E_i, MOE_I_i, H_i);
+                        }
+                    }
+                }
+            }
+        }
+#endif
         check_cuda(cudaStreamSynchronize(st.stream), "sync qwen4 init");
     }
 

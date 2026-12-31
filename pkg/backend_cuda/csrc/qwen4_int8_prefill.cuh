@@ -124,6 +124,16 @@ inline bool supported(const exl3::Matrix& w, int inputs) {
          (inputs == 4096 && w.outputs == 2048));
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+inline size_t prepack_dense_bytes(const exl3::Matrix& w, int inputs) {
+    return supported(w, inputs) ? (static_cast<size_t>(w.outputs) * static_cast<size_t>(inputs)) : 0;
+}
+
+inline void prepack_dense_matrix(cudaStream_t stream, exl3::Matrix& w, int inputs) {
+    (void)stream; (void)w; (void)inputs;
+}
+#endif
+
 template<class State, class T>
 void project(State& st, const exl3::Matrix& w, int total, int inputs, const fp16* x, T* dst, bool enabled) {
     const int n = w.outputs;
