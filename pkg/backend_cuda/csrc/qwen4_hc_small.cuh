@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gpu_compat.cuh"
+
 // Small-batch Qwen4 HyperConnection (HC=4, H=2048, rank=256, 1..8 rows).
 // Preserve the FP32 accumulation and reduction order across draft widths so
 // single-token decoding and batched verification agree bit for bit.

@@ -1,10 +1,7 @@
 #pragma once
 
+#include "gpu_compat.cuh"
 #include "qwen4_mma.cuh"
-
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -400,7 +397,7 @@ __global__ void qsa_score_pools_d128_h4_mma_kernel(
     int sub_per_block = 1,
     int slot_tokens = 16
 ) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIP_PLATFORM_AMD__) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
     constexpr int BM = 16;
     constexpr int BN = 32;
 

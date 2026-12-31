@@ -1,7 +1,6 @@
 #pragma once
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include "gpu_compat.cuh"
 #include <algorithm>
 #include <cstdint>
 
@@ -770,6 +769,20 @@ __global__ void gdn_chunk_prep_d128_fp16_kernel(
     }
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+struct StateScanSmem {
+    alignas(16) fp16 S[128][32];       //  8,192 B (swiz32)
+    alignas(16) fp16 Delta[64][32];    //  4,096 B (swiz32)
+    alignas(16) fp16 U[64][32];        //  4,096 B (swiz32)
+    union {
+        alignas(16) fp16 W[64][128];   // 16,384 B (swiz128) - Phase A
+        alignas(16) fp16 K[64][128];   // 16,384 B (swiz128) - Phase B
+    };
+    alignas(16) fp16 Q[64][128];       // 16,384 B (swiz128)
+    alignas(16) fp16 Lmat[1][64][64];  //  8,192 B (swiz64, single buffer; cp_async is sync)
+};
+static_assert(sizeof(StateScanSmem) <= 65536, "HIP StateScanSmem must fit in 64 KiB LDS");
+#else
 struct StateScanSmem {
     alignas(16) fp16 S[128][32];       //  8,192 B (swiz32)
     alignas(16) fp16 Delta[64][32];    //  4,096 B (swiz32)
@@ -779,6 +792,7 @@ struct StateScanSmem {
     alignas(16) fp16 K[64][128];       // 16,384 B (swiz128)
     alignas(16) fp16 Lmat[2][64][64];  // 16,384 B (swiz64, ping-pong)
 };
+#endif
 
 // Stage 2 (Fused, 8 warps = 256 threads, L2-windowed, 2-barrier pipeline):
 // Processes chunks of sequence s intersecting [c_begin, c_end).
@@ -945,7 +959,11 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
     for (int ci = w_c0; ci < w_c1; ++ci) {
         const int tok_start = cm.tok_start;
         const int L = cm.len;
+#if defined(__HIP_PLATFORM_AMD__)
+        const int l_cur = 0;
+#else
         const int l_cur = (ci - w_c0) & 1;
+#endif
 
         // Prefetch raw k_norm(ci) into registers while computing W * S and Q * S (zero smem contention).
         uint4 k_reg[4];
@@ -1000,6 +1018,10 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
                 *reinterpret_cast<__half2*>(&sm.Delta[rb][scb]) = db;
             }
         }
+#if defined(__HIP_PLATFORM_AMD__)
+        // sm.K aliases sm.W on HIP to fit in 64 KiB LDS; finish all Phase A sm.W reads first.
+        __syncthreads();
+#endif
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const int r = ld_r0 + k * 16;
@@ -1019,7 +1041,9 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
         if (has_next) {
             cm_next = chunk_meta[ci + 1];
             const float* gs_next = g_scale_win + (static_cast<size_t>(ci + 1 - c_begin) * NV + hv) * G_SCALE_STRIDE;
+#if !defined(__HIP_PLATFORM_AMD__)
             async_load_WUL(ci + 1, l_cur ^ 1);
+#endif
             decay_next = gs_next[128];
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
@@ -1095,6 +1119,11 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
         }
 
         if (has_next) {
+#if defined(__HIP_PLATFORM_AMD__)
+            // Wait for all Phase B reads of sm.K and sm.Lmat[0] before loading next chunk's W/U/L.
+            __syncthreads();
+            async_load_WUL(ci + 1, 0);
+#endif
             spill_S();
             #pragma unroll
             for (int k = 0; k < 4; ++k) {

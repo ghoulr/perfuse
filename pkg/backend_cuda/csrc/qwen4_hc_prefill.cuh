@@ -1,7 +1,6 @@
 #pragma once
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include "gpu_compat.cuh"
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -565,7 +564,7 @@ void gr_fused_up_collapse_hc4_h2048_r256_kernel(
     fp16* __restrict__ mixed,            // [rows, 2048]
     int rows
 ) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIP_PLATFORM_AMD__) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
     constexpr bool normalized = std::is_same_v<T, fp16>;
     constexpr int BM = FUSED_UP_BM;
     constexpr int BN = FUSED_UP_BN;
@@ -787,6 +786,13 @@ inline cudaError_t configure_fused_up_collapse(bool& supported) {
     cudaFuncAttributes attr{};
     auto err = cudaFuncGetAttributes(&attr, gr_fused_up_collapse_hc4_h2048_r256_kernel<float>);
     if (err != cudaSuccess) return err;
+#if defined(__HIP_PLATFORM_AMD__)
+    cudaFuncAttributes attr_fp16{};
+    err = cudaFuncGetAttributes(&attr_fp16, gr_fused_up_collapse_hc4_h2048_r256_kernel<fp16>);
+    if (err != cudaSuccess) return err;
+    supported = true;
+    return cudaSuccess;
+#else
     supported = (attr.ptxVersion ? attr.ptxVersion : attr.binaryVersion) >= 80;
     if (!supported) return cudaSuccess;
     // Allow two blocks on each SM.
@@ -797,6 +803,7 @@ inline cudaError_t configure_fused_up_collapse(bool& supported) {
     return cudaFuncSetAttribute(gr_fused_up_collapse_hc4_h2048_r256_kernel<fp16>,
                                 cudaFuncAttributePreferredSharedMemoryCarveout,
                                 cudaSharedmemCarveoutMaxShared);
+#endif
 }
 
 inline cudaError_t launch_fused_up_collapse(

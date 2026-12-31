@@ -1,8 +1,7 @@
 #pragma once
 
+#include "gpu_compat.cuh"
 #include "qwen4_kv.cuh"
-
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <climits>
@@ -170,13 +169,7 @@ constexpr int PROMOTE_COPY_GRID = 64;
 template <typename T>
 __device__ __forceinline__ T ld_relaxed_cta(const T* p) {
     static_assert(sizeof(T) == 4, "ld_relaxed_cta expects a 32-bit word");
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    uint32_t raw;
-    asm volatile("ld.relaxed.cta.u32 %0, [%1];" : "=r"(raw) : "l"(p));
-    return static_cast<T>(raw);
-#else
-    return *p;
-#endif
+    return static_cast<T>(perfuse_ld_relaxed_cta_u32(reinterpret_cast<const uint32_t*>(p)));
 }
 
 // Step A: Parallel hit-pinning + vectorized Clock-LRU eviction planning + adaptive cache_bonus

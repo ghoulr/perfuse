@@ -41,7 +41,18 @@ __device__ __forceinline__ void cp_async_wait() {
 }
 
 __device__ __forceinline__ uint32_t movmatrix_trans(uint32_t v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIP_PLATFORM_AMD__)
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int src_even = (2 * t) * 4 + (g >> 1);
+    const int src_odd = src_even + 4;
+    const uint32_t w_even = __shfl(v, src_even, 32);
+    const uint32_t w_odd = __shfl(v, src_odd, 32);
+    const uint32_t lo = (g & 1) ? (w_even >> 16) : (w_even & 0xFFFFu);
+    const uint32_t hi = (g & 1) ? (w_odd >> 16) : (w_odd & 0xFFFFu);
+    return lo | (hi << 16);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint32_t r;
     asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(r) : "r"(v));
     return r;
@@ -469,7 +480,7 @@ __device__ __forceinline__ Int4HalfPrefetch<BK / 32> prefetch_int4_half128(
     static_assert(BK == 32 || BK == 64);
     constexpr int Steps = BK / 32;
     Int4HalfPrefetch<Steps> out;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIP_PLATFORM_AMD__) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
     const int g = tid & 3;
     const int u4_off = half_idx * 4 + g;
     #pragma unroll
@@ -483,12 +494,8 @@ __device__ __forceinline__ Int4HalfPrefetch<BK / 32> prefetch_int4_half128(
             const qwen4_kv::QuantTileD256* tile = base + static_cast<size_t>(slot);
             const uint4* wp = reinterpret_cast<const uint4*>(tile->packed) + u4_off;
             const uint16_t* sp = reinterpret_cast<const uint16_t*>(tile->scales) + u4_off;
-            asm volatile("ld.global.ca.v4.u32 {%0, %1, %2, %3}, [%4];\n"
-                         : "=r"(out.w[s].x), "=r"(out.w[s].y), "=r"(out.w[s].z), "=r"(out.w[s].w)
-                         : "l"(wp));
-            asm volatile("ld.global.ca.u16 %0, [%1];\n"
-                         : "=h"(out.sc[s])
-                         : "l"(sp));
+            out.w[s] = perfuse_ld_global_ca_u4(wp);
+            out.sc[s] = perfuse_ld_global_ca_u16(sp);
         } else {
             out.w[s] = make_uint4(0u, 0u, 0u, 0u);
             out.sc[s] = 0u;
@@ -510,7 +517,35 @@ __device__ __forceinline__ Int4HalfPrefetch<BK / 32> prefetch_int4_half128(
 //   (64.0 + 2*q/16) - 64.9375 = (2*q - 15) / 16 = (q - 7.5) / 8 (exact FP16 for q in [0..15]),
 // then multiplies directly by the raw FP16 scale to preserve subnormal precision and odd symmetry.
 __device__ __forceinline__ uint4 dequant_u4x8_to_fp16x8(uint32_t w, uint32_t scale2) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr uint32_t MAGIC = 0x54005400u;     // __half2(64.0, 64.0); 1 ULP = 1/16
+    constexpr uint32_t MAGIC_SUB = 0x540F540Fu; // __half2(64.9375, 64.9375) = 64 + 15/16
+    auto u32_to_h2 = [](uint32_t x) -> __half2 {
+        __half2 h;
+        __builtin_memcpy(&h, &x, sizeof(h));
+        return h;
+    };
+    auto h2_to_u32 = [](__half2 h) -> uint32_t {
+        uint32_t x;
+        __builtin_memcpy(&x, &h, sizeof(x));
+        return x;
+    };
+    const __half2 sub_h2 = u32_to_h2(MAGIC_SUB);
+    const __half2 sc_h2 = u32_to_h2(scale2);
+    auto cvt = [&](uint32_t u) -> uint32_t {
+        return h2_to_u32(__hmul2(__hsub2(u32_to_h2(u), sub_h2), sc_h2));
+    };
+    const uint32_t r04 = cvt(((w << 1) & 0x001E001Eu) | MAGIC);
+    const uint32_t r15 = cvt(((w >> 3) & 0x001E001Eu) | MAGIC);
+    const uint32_t r26 = cvt(((w >> 7) & 0x001E001Eu) | MAGIC);
+    const uint32_t r37 = cvt(((w >> 11) & 0x001E001Eu) | MAGIC);
+    return make_uint4(
+        (r04 & 0xFFFFu) | (r15 << 16),
+        (r26 & 0xFFFFu) | (r37 << 16),
+        (r04 >> 16) | (r15 & 0xFFFF0000u),
+        (r26 >> 16) | (r37 & 0xFFFF0000u)
+    );
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr uint32_t MAGIC = 0x54005400u;     // __half2(64.0, 64.0); 1 ULP = 1/16
     constexpr uint32_t MAGIC_SUB = 0x540F540Fu; // __half2(64.9375, 64.9375) = 64 + 15/16
     auto cvt = [&](uint32_t u) -> uint32_t {
@@ -909,7 +944,7 @@ __device__ __forceinline__ void repack_sparse_union_bk64(
     int u_total,
     int tid, int wid, int lane
 ) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIP_PLATFORM_AMD__) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
     const int w_chunk = (u_total + 3) >> 2;
     const int w_start = wid * w_chunk;
     const int w_end = min(u_total, w_start + w_chunk);
@@ -1842,10 +1877,17 @@ inline cudaError_t query_tc_prefill_supported_impl(bool& supported) noexcept {
     if (err != cudaSuccess) return err;
     err = cudaFuncGetAttributes(&attr_s, qwen4_prefill_d256_gqa8_sparse_kernel<Int4KV, Tiered, SubPerBlock>);
     if (err != cudaSuccess) return err;
+#if defined(__HIP_PLATFORM_AMD__)
+    (void)attr_d;
+    (void)attr_u;
+    (void)attr_s;
+    supported = true;
+#else
     auto ok_fn = [](const cudaFuncAttributes& a) {
         return (a.ptxVersion >= 80) || (a.ptxVersion == 0 && a.binaryVersion >= 80);
     };
     supported = ok_fn(attr_d) && ok_fn(attr_u) && ok_fn(attr_s);
+#endif
     return cudaSuccess;
 }
 
