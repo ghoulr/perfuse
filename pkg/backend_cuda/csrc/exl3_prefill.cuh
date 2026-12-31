@@ -219,10 +219,15 @@ void prefill_mul1_kernel(
     const int n_quads = k16_count >> 2;
     const int rem_k16 = k16_count & 3;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr int PIPE_STAGES = 1;
+#else
+    constexpr int PIPE_STAGES = 2;
+#endif
     alignas(16) __shared__ union {
         struct {
-            fp16 a[2][BM][64];            // 16,384 B (XOR-swizzled)
-            uint32_t tr[2][4][8 * STEP];  // 8..12 KB (4 k16 x 8 N-tiles x 4*STEP B)
+            fp16 a[PIPE_STAGES][BM][64];            // 16,384 B (8,192 B on HIP single-stage, XOR-swizzled)
+            uint32_t tr[PIPE_STAGES][4][8 * STEP];  // 8..12 KB (4..6 KB on HIP)
         } pipe;
         float c[32][C_STRIDE];            // 17,408 B (2 M-tiles per epilogue barrier)
     } smem;
@@ -258,12 +263,22 @@ void prefill_mul1_kernel(
     };
 
     if (n_quads > 0) {
+#if !defined(__HIP_PLATFORM_AMD__)
         issue_load_quad(0, k16_first);
         cp_async_wait<0>();
         __syncthreads();
+#endif
 
         #pragma unroll 1
         for (int step = 0; step < n_quads; ++step) {
+#if defined(__HIP_PLATFORM_AMD__)
+            const int cur = 0;
+            const bool has_next = (step + 1 < n_quads);
+            issue_load_quad(0, k16_first + step * 4);
+            __syncthreads();
+
+            #pragma unroll 1
+#else
             const int cur = step & 1;
             const int nxt = cur ^ 1;
             const bool has_next = (step + 1 < n_quads);
@@ -272,6 +287,7 @@ void prefill_mul1_kernel(
             }
 
             #pragma unroll
+#endif
             for (int ks = 0; ks < 4; ++ks) {
                 uint32_t a[MT][4];
                 #pragma unroll
@@ -303,7 +319,9 @@ void prefill_mul1_kernel(
             }
 
             if (has_next) {
+#if !defined(__HIP_PLATFORM_AMD__)
                 cp_async_wait<0>();
+#endif
                 __syncthreads();
             }
         }
@@ -337,6 +355,9 @@ void prefill_mul1_kernel(
             cp_async_wait<0>();
             __syncthreads();
 
+#if defined(__HIP_PLATFORM_AMD__)
+            #pragma unroll 1
+#endif
             for (int ks = 0; ks < rem_k16; ++ks) {
                 uint32_t a[MT][4];
                 #pragma unroll
@@ -348,6 +369,22 @@ void prefill_mul1_kernel(
                 }
                 const uint32_t* st0 = &smem.pipe.tr[0][ks][wid * 2 * STEP];
                 const uint32_t* st1 = st0 + STEP;
+#if defined(__HIP_PLATFORM_AMD__)
+                uint32_t b0[4];
+                decode_mul1_dense_smem<Rate>(st0, lane, b0);
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    mma_m16n8k16<fp16>(sum[m][0][0], a[m], b0[0], b0[1]);
+                    mma_m16n8k16<fp16>(sum[m][0][1], a[m], b0[2], b0[3]);
+                }
+                uint32_t b1[4];
+                decode_mul1_dense_smem<Rate>(st1, lane, b1);
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    mma_m16n8k16<fp16>(sum[m][1][0], a[m], b1[0], b1[1]);
+                    mma_m16n8k16<fp16>(sum[m][1][1], a[m], b1[2], b1[3]);
+                }
+#else
                 uint32_t b0[4], b1[4];
                 decode_mul1_dense_smem<Rate>(st0, lane, b0);
                 decode_mul1_dense_smem<Rate>(st1, lane, b1);
@@ -358,6 +395,7 @@ void prefill_mul1_kernel(
                     mma_m16n8k16<fp16>(sum[m][1][0], a[m], b1[0], b1[1]);
                     mma_m16n8k16<fp16>(sum[m][1][1], a[m], b1[2], b1[3]);
                 }
+#endif
             }
         }
     }
@@ -462,10 +500,15 @@ void prefill_incta_splitk_kernel(
     const int k16_first = k16_per_split * wk;
     const int n_steps = k16_per_split / BK_TILES;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr int PIPE_STAGES = 1;
+#else
+    constexpr int PIPE_STAGES = 2;
+#endif
     alignas(16) __shared__ union {
         struct {
-            fp16 a[2][WK][BM][BK];
-            uint32_t tr[2][WK][BK_TILES][8 * STEP];
+            fp16 a[PIPE_STAGES][WK][BM][BK];
+            uint32_t tr[PIPE_STAGES][WK][BK_TILES][8 * STEP];
         } pipe;
         float c[WK][EPI_ROWS][C_STRIDE];
     } smem;
@@ -523,18 +566,29 @@ void prefill_incta_splitk_kernel(
         cp_async_commit();
     };
 
+#if !defined(__HIP_PLATFORM_AMD__)
     issue_load_grp(0, k16_first);
     cp_async_wait<0>();
     sync_wk();
+#endif
 
     #pragma unroll 1
     for (int step = 0; step < n_steps; ++step) {
+#if defined(__HIP_PLATFORM_AMD__)
+        const int cur = 0;
+        const bool has_next = (step + 1 < n_steps);
+        issue_load_grp(0, k16_first + step * BK_TILES);
+        sync_wk();
+
+        #pragma unroll 1
+#else
         const int cur = step & 1;
         const int nxt = cur ^ 1;
         const bool has_next = (step + 1 < n_steps);
         if (has_next) issue_load_grp(nxt, k16_first + (step + 1) * BK_TILES);
 
         #pragma unroll
+#endif
         for (int ks = 0; ks < BK_TILES; ++ks) {
             uint32_t a[MT][4];
             #pragma unroll
@@ -558,7 +612,9 @@ void prefill_incta_splitk_kernel(
             }
         }
         if (has_next) {
+#if !defined(__HIP_PLATFORM_AMD__)
             cp_async_wait<0>();
+#endif
             sync_wk();
         }
     }

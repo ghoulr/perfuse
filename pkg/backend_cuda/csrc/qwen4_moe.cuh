@@ -322,7 +322,11 @@ __global__ void moe_grouped_gate_up_kernel(
         const uint32_t* au2 = reinterpret_cast<const uint32_t*>(&smem.a.au[16 + group][0]);
         const uint32_t* au3 = reinterpret_cast<const uint32_t*>(&smem.a.au[24 + group][0]);
 
+#if defined(__HIP_PLATFORM_AMD__)
+        #pragma unroll 1
+#else
         #pragma unroll
+#endif
         for (int ks = 0; ks < 8; ++ks) {
             const int k_tile = kb * 8 + ks;
             const int c0 = ks * 8 + tid;
@@ -531,7 +535,11 @@ __global__ void moe_grouped_down_kernel(
         const uint32_t* a2 = reinterpret_cast<const uint32_t*>(&smem.a[16 + group][0]);
         const uint32_t* a3 = reinterpret_cast<const uint32_t*>(&smem.a[24 + group][0]);
 
+#if defined(__HIP_PLATFORM_AMD__)
+        #pragma unroll 1
+#else
         #pragma unroll
+#endif
         for (int ks = 0; ks < 4; ++ks) {
             const int k_tile = kb * 4 + ks;
             const int c0 = ks * 8 + tid;
@@ -850,7 +858,11 @@ __global__ void moe_grouped_gate_up_mul1_kernel(
             for (int kb = 0; kb < k_blocks; ++kb) {
                 xform_stage(kb);
                 __syncthreads();
+#if defined(__HIP_PLATFORM_AMD__)
+                #pragma unroll 1
+#else
                 #pragma unroll
+#endif
                 for (int ks = 0; ks < 8; ++ks) {
                     mma_ks(0, ks, (ks < 7) || (kb + 1 < k_blocks));
                 }
@@ -864,8 +876,12 @@ __global__ void moe_grouped_gate_up_mul1_kernel(
         if (has_m1) run_k_loop(std::true_type{}, stream_weights);
         else run_k_loop(std::false_type{}, stream_weights);
     };
+#if defined(__HIP_PLATFORM_AMD__)
+    run_rows(std::true_type{});
+#else
     if (UseCS || tile_id >= num_tiles[1]) run_rows(std::true_type{});
     else run_rows(std::false_type{});
+#endif
 
     const int group = lane >> 2;
     const int tid = lane & 3;
@@ -972,9 +988,14 @@ __global__ void moe_grouped_down_mul1_kernel(
 
     constexpr int A_STRIDE = 72;  // 64 + 8 fp16 (36 banks -> conflict-free for ldmatrix.x4)
     constexpr int C_STRIDE = 132; // 128 + 4 float (16B-aligned row stride)
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr int A_STAGES = 1;
+#else
+    constexpr int A_STAGES = 2;
+#endif
 
     __shared__ alignas(16) union {
-        fp16 a[2][32][A_STRIDE];
+        fp16 a[A_STAGES][32][A_STRIDE];
         float c[16][C_STRIDE];
     } smem;
 
@@ -1019,19 +1040,32 @@ __global__ void moe_grouped_down_mul1_kernel(
         };
 
         const int k_blocks = I >> 6;
+#if !defined(__HIP_PLATFORM_AMD__)
         load_a_stage(0, 0);
         __syncthreads();
+#endif
 
         const uint32_t* tile_ptr = tr_d + static_cast<size_t>(n_tile_base) * step + moe_grouped_word<Rate>(lane);
         uint32_t w0 = load_w(tile_ptr);
         uint32_t w1 = load_w(tile_ptr + step);
 
+#if defined(__HIP_PLATFORM_AMD__)
+        #pragma unroll 1
+#endif
         for (int kb = 0; kb < k_blocks; ++kb) {
+#if defined(__HIP_PLATFORM_AMD__)
+            const int cur = 0;
+            load_a_stage(0, kb);
+            __syncthreads();
+
+            #pragma unroll 1
+#else
             const int cur = kb & 1;
             const int nxt = cur ^ 1;
             if (kb + 1 < k_blocks) load_a_stage(nxt, kb + 1);
 
             #pragma unroll
+#endif
             for (int ks = 0; ks < 4; ++ks) {
                 const bool has_next = (ks < 3) || (kb + 1 < k_blocks);
                 if (has_next) tile_ptr += k_stride;
@@ -1064,6 +1098,14 @@ __global__ void moe_grouped_down_mul1_kernel(
         }
     };
 
+#if defined(__HIP_PLATFORM_AMD__)
+    (void)use_cs;
+    if (has_m1) {
+        run_k_loop(std::true_type{}, std::true_type{});
+    } else {
+        run_k_loop(std::false_type{}, std::true_type{});
+    }
+#else
     if constexpr (ForceCS) {
         if (has_m1) {
             run_k_loop(std::true_type{}, std::true_type{});
@@ -1079,6 +1121,7 @@ __global__ void moe_grouped_down_mul1_kernel(
             else run_k_loop(std::false_type{}, std::false_type{});
         }
     }
+#endif
 
     const int out_col = n_block * 128 + lane * 4;
     const int local_out_col = n_block_local * 128 + lane * 4;
@@ -1182,6 +1225,11 @@ inline void launch_moe_grouped_gate_up(
         };
         auto launch = [&](auto rate_tag) {
             constexpr int Rate = decltype(rate_tag)::value;
+#if defined(__HIP_PLATFORM_AMD__)
+            (void)cm;
+            (void)E;
+            call_mul1(moe_grouped_gate_up_mul1_kernel<Rate, 1, true, false, 3>, 1);
+#else
             if (I % 256 == 0 && cm > E * (Rate <= 6 ? 12 : 5)) {
                 static const bool carveout_set = []() {
                     check_cuda(
@@ -1197,6 +1245,7 @@ inline void launch_moe_grouped_gate_up(
             } else {
                 call_mul1(moe_grouped_gate_up_mul1_kernel<Rate, 1, true, false, 3>, 1);
             }
+#endif
         };
         exl3::dispatch_mul1_sub4(rate, launch);
         check_cuda(cudaGetLastError(), "moe_grouped_gate_up_mul1_kernel");
