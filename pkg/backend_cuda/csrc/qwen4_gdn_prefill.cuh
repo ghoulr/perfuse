@@ -93,6 +93,55 @@ __device__ __forceinline__ int swiz32(int r, int c) {
     return c ^ (((r >> 1) & 3) << 3);
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// Bank-conflict-free swizzle for transposed [128][64] FP16 LDS tiles:
+// - Coalesced global loads scatter-stored across (sub_c=0..7, sub_r=0..3) hit 32 distinct banks.
+// - Native WMMA load_f16 across (d=d0 + (lane & 15), kk) hits 8 distinct 16B bank groups.
+__device__ __forceinline__ int swiz_t64(int d, int t) {
+    return t ^ (((d & 7) ^ ((d >> 3) & 7)) << 3);
+}
+
+__device__ __forceinline__ void store_fp16x8_transposed_64(
+    fp16 (*dst)[64], int d_base, int r, uint4 v
+) {
+    auto put2 = [&](int j, uint32_t w) {
+        const uint16_t lo = static_cast<uint16_t>(w & 0xFFFFu);
+        const uint16_t hi = static_cast<uint16_t>(w >> 16);
+        const int d0 = d_base + j;
+        const int d1 = d0 + 1;
+        *reinterpret_cast<uint16_t*>(&dst[d0][swiz_t64(d0, r)]) = lo;
+        *reinterpret_cast<uint16_t*>(&dst[d1][swiz_t64(d1, r)]) = hi;
+    };
+    put2(0, v.x);
+    put2(2, v.y);
+    put2(4, v.z);
+    put2(6, v.w);
+}
+
+// Store a wave32 WMMA F32x8 accumulator tile [16x16] transposed as FP16 into dst_T[n][k],
+// where lane holds col = n_base + (lane & 15) and rows = k_base + 2*i + (lane >> 4).
+template <int COLS>
+__device__ __forceinline__ void store_f32x8_transposed_16x16(
+    fp16 (*dst_T)[COLS], int n_base, int k_base, const amd_wmma::F32x8& v, int lane
+) {
+    const int dv = n_base + (lane & 15);
+    const bool hi_half = (lane >= 16);
+    const int k_off = k_base + (hi_half ? 8 : 0);
+    __half2 h[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float mine = hi_half ? v[j] : v[4 + j];
+        const float peer = __shfl_xor(mine, 16, 32);
+        const float ev = hi_half ? peer : v[j];
+        const float od = hi_half ? v[4 + j] : peer;
+        h[j] = pack_f32_to_fp16x2_finite(ev, od);
+    }
+    uint4 pack;
+    __builtin_memcpy(&pack, h, sizeof(pack));
+    *reinterpret_cast<uint4*>(&dst_T[dv][swiz_xor8(dv, k_off)]) = pack;
+}
+#endif
+
 // ============================================================================
 // 1. Time-tiled vectorized causal Conv1D + SiLU (bit-exact with scalar path)
 // ============================================================================
@@ -345,15 +394,23 @@ __global__ void gdn_chunk_prep_d128_fp16_kernel(
     const int tid = threadIdx.x;
     const int wid = tid >> 5;   // 0..7
     const int lane = tid & 31;
+#if !defined(__HIP_PLATFORM_AMD__)
     const int gid = lane >> 2;
     const int tid4 = lane & 3;
+#endif
 
     alignas(16) __shared__ union {
         fp16  H[64][128]; // 16,384 B (swiz128): Q in step 1-2, V in step 3c2..5
+#if defined(__HIP_PLATFORM_AMD__)
+        fp16  H_T[128][64]; // 16,384 B (swiz_t64): V_scaled^T in step 4a..5b
+#endif
         float F[64][65];  // 16,640 B (padded stride 65): A in step 2..3c1
     } buf0;
     alignas(16) __shared__ union {
         fp16  H[64][128]; // 16,384 B (swiz128): K in step 1-2, K_scaled in step 4..5
+#if defined(__HIP_PLATFORM_AMD__)
+        fp16  H_T[128][64]; // 16,384 B (swiz_t64): K_scaled^T in step 4a..5b
+#endif
         float F[64][65];  // 16,640 B (padded stride 65): T in step 3
     } buf1;
     alignas(16) __shared__ fp16 sh_T16[64][64]; // 8,192 B (swiz64)
@@ -397,7 +454,61 @@ __global__ void gdn_chunk_prep_d128_fp16_kernel(
     __syncthreads();
 
     // 2. Fused L = tril(Q * K^T) * exp(G_i - G_j) and A = strict_tril(K * K^T) * beta_i * exp(G_i - G_j)
-    // across all 8 warps, sharing K^T ldmatrix and expf(G_i - G_j) (halving expf and K^T loads).
+    // across all 8 warps, sharing K^T loads and expf(G_i - G_j) (halving expf and K^T loads).
+#if defined(__HIP_PLATFORM_AMD__)
+    // 10 lower-triangular 16x16 tiles distributed across 8 waves (at most 2 tiles/wave, sharing m-row).
+    static constexpr int8_t kTileM[8]   = {3, 3, 2, 2, 2, 1, 1, 0};
+    static constexpr int8_t kTileN0[8]  = {0, 2, 0, 1, 2, 0, 1, 0};
+    static constexpr int8_t kTileCnt[8] = {2, 2, 1, 1, 1, 1, 1, 1};
+    const int m = kTileM[wid];
+    const int nt0 = kTileN0[wid];
+    const int cnt = kTileCnt[wid];
+
+    amd_wmma::F32x8 acc_qk[2] = {};
+    amd_wmma::F32x8 acc_kk[2] = {};
+    {
+        const int ar = m * 16 + (lane & 15);
+        for (int kk = 0; kk < HEAD_DIM; kk += 16) {
+            const amd_wmma::F16x16 qa = amd_wmma::load_f16(
+                &buf0.H[ar][swiz_xor8(ar, kk)],
+                &buf0.H[ar][swiz_xor8(ar, kk + 8)]);
+            const amd_wmma::F16x16 ka = amd_wmma::load_f16(
+                &buf1.H[ar][swiz_xor8(ar, kk)],
+                &buf1.H[ar][swiz_xor8(ar, kk + 8)]);
+            #pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                if (s < cnt) {
+                    const int br = (nt0 + s) * 16 + (lane & 15);
+                    const amd_wmma::F16x16 kb = amd_wmma::load_f16(
+                        &buf1.H[br][swiz_xor8(br, kk)],
+                        &buf1.H[br][swiz_xor8(br, kk + 8)]);
+                    acc_qk[s] = amd_wmma::mma_exact(qa, kb, acc_qk[s]);
+                    acc_kk[s] = amd_wmma::mma_exact(ka, kb, acc_kk[s]);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // Write lower-tri 16x16 tiles of L -> l_win and strict lower A -> buf0.F using shared expf.
+    {
+        fp16* l_dst = l_win + (static_cast<size_t>(lci) * NV + hv) * 64 * 64;
+        #pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            if (s < cnt) {
+                const int col = (nt0 + s) * 16 + amd_wmma::acc_col(lane);
+                const float g_col = sh_G[col];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int row = m * 16 + amd_wmma::acc_row(lane, i);
+                    const float e = (row < L && col <= row) ? expf(sh_G[row] - g_col) : 0.0f;
+                    l_dst[row * 64 + col] = __float2half_rn(e * acc_qk[s][i]);
+                    buf0.F[row][col] = (col < row) ? (sh_beta[row] * e * acc_kk[s][i]) : 0.0f;
+                }
+            }
+        }
+    }
+#else
     // The 20 lower-triangular 16x8 tiles are grouped by m-row across 8 warps (2 or 3 tiles/warp).
     static constexpr int8_t kTileM[8]   = {3, 3, 3, 2, 2, 1, 1, 0};
     static constexpr int8_t kTileN0[8]  = {0, 3, 6, 0, 3, 0, 2, 0};
@@ -469,6 +580,7 @@ __global__ void gdn_chunk_prep_d128_fp16_kernel(
             }
         }
     }
+#endif
     __syncthreads();
 
     // 3. Exact FP32 block inversion of unit lower-triangular (I + A) in buf0.F -> T in buf1.F / sh_T16.
@@ -597,6 +709,7 @@ __global__ void gdn_chunk_prep_d128_fp16_kernel(
     }
     __syncthreads();
 
+#if !defined(__HIP_PLATFORM_AMD__)
     // buf0.F is now dead! Prefetch raw V[L, 128] from qkv -> buf0.H asynchronously
     // so cold qkv latency overlaps completely with 3c pass 2 and T->FP16 conversion.
     #pragma unroll
@@ -612,6 +725,7 @@ __global__ void gdn_chunk_prep_d128_fp16_kernel(
             src_bytes);
     }
     cp_async_commit();
+#endif
 
     // 3c pass 2 + fused FP32->FP16 conversion into swizzled sh_T16. Fused 4-row loop cuts M shared loads by 4x.
     {
@@ -645,11 +759,15 @@ __global__ void gdn_chunk_prep_d128_fp16_kernel(
         }
 
         auto store_row = [&](int rr, float v) {
+#if defined(__HIP_PLATFORM_AMD__)
+            sh_T16[rr][swiz_xor8(rr, c)] = __float2half_rn(clamp_fp16_finite(v));
+#else
             float v_odd = __shfl_xor_sync(0xffffffff, v, 1);
             if ((c & 1) == 0) {
                 *reinterpret_cast<__half2*>(&sh_T16[rr][swiz_xor8(rr, c)]) =
                     pack_f32_to_fp16x2_finite(v, v_odd);
             }
+#endif
         };
         store_row(32 + ra0, -sa0);
         store_row(32 + ra1, -sa1);
@@ -675,6 +793,78 @@ __global__ void gdn_chunk_prep_d128_fp16_kernel(
     }
     __syncthreads();
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // 4a+5a: buf0 and buf1 are dead. Load V and K directly, scale, and store transposed
+    // into buf0.H_T / buf1.H_T [128][64] so WMMA B loads need no transpose in 4b+5b.
+    {
+        const int sub_r = lane >> 3;
+        const int sub_c = lane & 7;
+        const int wid_r = wid >> 1;
+        const int d_base = (wid & 1) * 64 + sub_c * 8;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int r = k * 16 + (wid_r >> 1) * 8 + sub_r * 2 + (wid_r & 1);
+            uint4 vp = make_uint4(0u, 0u, 0u, 0u);
+            uint4 kp = make_uint4(0u, 0u, 0u, 0u);
+            if (r < L) {
+                const float beta_r = sh_beta[r];
+                const uint4 v_raw = *reinterpret_cast<const uint4*>(
+                    qkv + static_cast<size_t>(tok_start + r) * qkv_stride + 2 * k_dim + hv * HEAD_DIM + d_base);
+                const uint4 k_raw = *reinterpret_cast<const uint4*>(
+                    k_norm + (static_cast<size_t>(tok_start + r) * NK + hk) * HEAD_DIM + d_base);
+                vp = scale_fp16x8_f32(v_raw, beta_r);
+                kp = scale_fp16x8_f32(k_raw, beta_r * sh_expG[r]);
+            }
+            store_fp16x8_transposed_64(buf0.H_T, d_base, r, vp);
+            store_fp16x8_transposed_64(buf1.H_T, d_base, r, kp);
+        }
+    }
+    __syncthreads();
+
+    // 4b+5b: Compute W = T * K_scaled (waves 0..3) and U = T * V_scaled (waves 4..7) in parallel.
+    // Triangle-folded: each wave handles {r_lo, 48 - r_lo} -> exactly 5 kk-steps per wave.
+    {
+        const bool is_u = (wid >= 4);
+        const int sw2 = wid & 3;
+        const int d0 = (sw2 >> 1) * 64;
+        const int r_lo = (sw2 & 1) * 16;
+        const int r_hi = 48 - r_lo;
+        const fp16 (*B_T)[64] = is_u ? buf0.H_T : buf1.H_T;
+        fp16* dst = (is_u ? u_win : w_win) + (static_cast<size_t>(lci) * NV + hv) * 64 * HEAD_DIM;
+
+        auto run_tile = [&](int rr) {
+            const int k_limit = rr + 16;
+            amd_wmma::F32x8 acc_t[4] = {};
+            const int ar = rr + (lane & 15);
+            for (int kk = 0; kk < k_limit; kk += 16) {
+                const amd_wmma::F16x16 a = amd_wmma::load_f16(
+                    &sh_T16[ar][swiz_xor8(ar, kk)],
+                    &sh_T16[ar][swiz_xor8(ar, kk + 8)]);
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int bd = d0 + nt * 16 + (lane & 15);
+                    const amd_wmma::F16x16 b = amd_wmma::load_f16(
+                        &B_T[bd][swiz_t64(bd, kk)],
+                        &B_T[bd][swiz_t64(bd, kk + 8)]);
+                    acc_t[nt] = amd_wmma::mma_exact(a, b, acc_t[nt]);
+                }
+            }
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int col = d0 + nt * 16 + amd_wmma::acc_col(lane);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int row = rr + amd_wmma::acc_row(lane, i);
+                    if (row < L) {
+                        dst[row * HEAD_DIM + col] = __float2half_rn(clamp_fp16_finite(acc_t[nt][i]));
+                    }
+                }
+            }
+        };
+        run_tile(r_lo);
+        run_tile(r_hi);
+    }
+#else
     // 4a+5a: buf1.F is dead. Issue k_norm loads into registers before scaling prefetched V in buf0.H
     // so global k_norm latency overlaps with V scaling, then scale K using precomputed sh_expG -> buf1.H.
     uint4 kv_reg[4];
@@ -767,19 +957,20 @@ __global__ void gdn_chunk_prep_d128_fp16_kernel(
         run_tile(r_lo);
         run_tile(r_hi);
     }
+#endif
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
 struct StateScanSmem {
-    alignas(16) fp16 S[128][32];       //  8,192 B (swiz32)
-    alignas(16) fp16 Delta[64][32];    //  4,096 B (swiz32)
+    alignas(16) fp16 S_T[32][128];     //  8,192 B (swiz_xor8): transposed [dv][dk] for WMMA B
+    alignas(16) fp16 Delta_T[32][64];  //  4,096 B (swiz_xor8): transposed [dv][t] for WMMA B
     alignas(16) fp16 U[64][32];        //  4,096 B (swiz32)
     union {
-        alignas(16) fp16 W[64][128];   // 16,384 B (swiz128) - Phase A
-        alignas(16) fp16 K[64][128];   // 16,384 B (swiz128) - Phase B
+        alignas(16) fp16 W[64][128];   // 16,384 B (swiz_xor8) - Phase A
+        alignas(16) fp16 K_T[128][64]; // 16,384 B (swiz_t64)  - Phase B: transposed [dk][t] for WMMA A
     };
-    alignas(16) fp16 Q[64][128];       // 16,384 B (swiz128)
-    alignas(16) fp16 Lmat[1][64][64];  //  8,192 B (swiz64, single buffer; cp_async is sync)
+    alignas(16) fp16 Q[64][128];       // 16,384 B (swiz_xor8)
+    alignas(16) fp16 Lmat[1][64][64];  //  8,192 B (swiz_xor8, single buffer; cp_async is sync)
 };
 static_assert(sizeof(StateScanSmem) <= 65536, "HIP StateScanSmem must fit in 64 KiB LDS");
 #else
@@ -823,8 +1014,10 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
     const int tid = threadIdx.x;
     const int wid = tid >> 5; // 0..7
     const int lane = tid & 31;
+#if !defined(__HIP_PLATFORM_AMD__)
     const int gid = lane >> 2;
     const int tid4 = lane & 3;
+#endif
 
     const int slot = seq_slots[s];
     const bool seq_reset = seq_resets[s] != 0;
@@ -840,6 +1033,218 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
     // Reset state only when processing the first chunk of this sequence.
     const bool reset_now = seq_reset && (w_c0 == seq_c0);
 
+    const int wm = wid >> 1;      // 0..3 (row tile of 16)
+    const int wn = wid & 1;       // 0..1 (col tile of 16)
+    const int r0 = wm * 16;
+    const int c_off = wn * 16;
+
+    // Per-thread row/col mapping for 64x128 (4 uint4s), 64x64 (2 uint4s), and 64x32 (1 uint4).
+    const int ld_r0 = tid >> 4;          // 0..15
+    const int ld_c8 = (tid & 15) * 8;    // 0, 8, .., 120
+    const int l_r0  = tid >> 3;          // 0..31
+    const int l_c8  = (tid & 7) * 8;     // 0, 8, .., 56
+    const int u_r   = tid >> 2;          // 0..63
+    const int u_c8  = (tid & 3) * 8;     // 0, 8, 16, 24
+
+    extern __shared__ __align__(16) uint8_t dyn_smem[];
+    StateScanSmem& sm = *reinterpret_cast<StateScanSmem*>(dyn_smem);
+
+#if defined(__HIP_PLATFORM_AMD__)
+    // Load FP32 state S[128, 32]: wave wid owns dk in [wid*16 .. wid*16+15], dv in [0..31] (2 WMMA tiles).
+    amd_wmma::F32x8 st[2] = {};
+    if (!reset_now) {
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const int dv = dv_base + n * 16 + amd_wmma::acc_col(lane);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int dk = wid * 16 + amd_wmma::acc_row(lane, i);
+                st[n][i] = st_base[static_cast<size_t>(dk) * HEAD_DIM + dv];
+            }
+        }
+    }
+
+    auto spill_S = [&]() {
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            store_f32x8_transposed_16x16(sm.S_T, n * 16, wid * 16, st[n], lane);
+        }
+    };
+
+    auto load_WULQ = [&](int ci_load, const ChunkMeta& cm_ld, const float* gs_ld) {
+        const int lci_ld = ci_load - c_begin;
+        const int L_ld = cm_ld.len;
+        const size_t chv_ld = static_cast<size_t>(lci_ld) * NV + hv;
+        const fp16* w_src = w_win + chv_ld * 64 * HEAD_DIM;
+        const fp16* u_src = u_win + chv_ld * 64 * HEAD_DIM + dv_base;
+        const fp16* l_src = l_win + chv_ld * 64 * 64;
+        #pragma unroll 1
+        for (int k = 0; k < 4; ++k) {
+            const int r = ld_r0 + k * 16;
+            const int sc = swiz_xor8(r, ld_c8);
+            if (r < L_ld) {
+                *reinterpret_cast<uint4*>(&sm.W[r][sc]) =
+                    *reinterpret_cast<const uint4*>(w_src + static_cast<size_t>(r) * HEAD_DIM + ld_c8);
+                const uint4 qv = *reinterpret_cast<const uint4*>(
+                    q_norm + (static_cast<size_t>(cm_ld.tok_start + r) * NK + hk) * HEAD_DIM + ld_c8);
+                *reinterpret_cast<uint4*>(&sm.Q[r][sc]) = scale_fp16x8_f32(qv, gs_ld[r]);
+            } else {
+                *reinterpret_cast<uint4*>(&sm.W[r][sc]) = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&sm.Q[r][sc]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        {
+            const int sc_u = swiz32(u_r, u_c8);
+            *reinterpret_cast<uint4*>(&sm.U[u_r][sc_u]) = (u_r < L_ld)
+                ? *reinterpret_cast<const uint4*>(u_src + static_cast<size_t>(u_r) * HEAD_DIM + u_c8)
+                : make_uint4(0u, 0u, 0u, 0u);
+        }
+        // Skip strictly upper-triangular 12 tiles of Lmat (never read by L * Delta).
+        #pragma unroll 1
+        for (int k = 0; k < 2; ++k) {
+            const int r = l_r0 + k * 32;
+            if (l_c8 < (((r >> 4) + 1) << 4)) {
+                *reinterpret_cast<uint4*>(&sm.Lmat[0][r][swiz_xor8(r, l_c8)]) =
+                    *reinterpret_cast<const uint4*>(l_src + r * 64 + l_c8);
+            }
+        }
+    };
+
+    for (int ci = w_c0; ci < w_c1; ++ci) {
+        const ChunkMeta cm = chunk_meta[ci];
+        const float* gs_cur = g_scale_win + (static_cast<size_t>(ci - c_begin) * NV + hv) * G_SCALE_STRIDE;
+        const int tok_start = cm.tok_start;
+        const int L = cm.len;
+        const float chunk_decay = gs_cur[128];
+
+        spill_S();
+        load_WULQ(ci, cm, gs_cur);
+        __syncthreads();
+
+        // Phase A: Fused W * S and Q_scaled * S (sharing one S_T B-fragment load), then Delta_T = (U - W * S)^T.
+        amd_wmma::F32x8 acc_ws = {};
+        amd_wmma::F32x8 acc_o  = {};
+        {
+            const int a_row = r0 + (lane & 15);
+            const int s_row = c_off + (lane & 15);
+            #pragma unroll 1
+            for (int kk = 0; kk < HEAD_DIM; kk += 16) {
+                const amd_wmma::F16x16 b_s = amd_wmma::load_f16(
+                    &sm.S_T[s_row][swiz_xor8(s_row, kk)],
+                    &sm.S_T[s_row][swiz_xor8(s_row, kk + 8)]);
+                const amd_wmma::F16x16 a_w = amd_wmma::load_f16(
+                    &sm.W[a_row][swiz_xor8(a_row, kk)],
+                    &sm.W[a_row][swiz_xor8(a_row, kk + 8)]);
+                acc_ws = amd_wmma::mma_exact(a_w, b_s, acc_ws);
+                const amd_wmma::F16x16 a_q = amd_wmma::load_f16(
+                    &sm.Q[a_row][swiz_xor8(a_row, kk)],
+                    &sm.Q[a_row][swiz_xor8(a_row, kk + 8)]);
+                acc_o = amd_wmma::mma_exact(a_q, b_s, acc_o);
+            }
+        }
+        {
+            const int dv_local = c_off + amd_wmma::acc_col(lane);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int row = r0 + amd_wmma::acc_row(lane, i);
+                if (row < L) {
+                    const float u_val = __half2float(sm.U[row][swiz32(row, dv_local)]);
+                    acc_ws[i] = u_val - acc_ws[i];
+                } else {
+                    acc_ws[i] = 0.0f;
+                }
+            }
+            store_f32x8_transposed_16x16(sm.Delta_T, c_off, r0, acc_ws, lane);
+        }
+
+        // sm.K_T aliases sm.W on HIP to fit in 64 KiB LDS; finish all Phase A sm.W reads first.
+        __syncthreads();
+        {
+            const int sub_r = lane >> 3;
+            const int sub_c = lane & 7;
+            const int wid_r = wid >> 1;
+            const int d_base = (wid & 1) * 64 + sub_c * 8;
+            #pragma unroll 1
+            for (int k = 0; k < 4; ++k) {
+                const int r = k * 16 + (wid_r >> 1) * 8 + sub_r * 2 + (wid_r & 1);
+                uint4 kp = make_uint4(0u, 0u, 0u, 0u);
+                if (r < L) {
+                    const uint4 k_raw = *reinterpret_cast<const uint4*>(
+                        k_norm + (static_cast<size_t>(tok_start + r) * NK + hk) * HEAD_DIM + d_base);
+                    kp = scale_fp16x8_f32(k_raw, gs_cur[64 + r]);
+                }
+                store_fp16x8_transposed_64(sm.K_T, d_base, r, kp);
+            }
+        }
+        __syncthreads();
+
+        // Phase B: O += L * Delta -> core_out, then S = exp(g_last) * S + K_scaled^T * Delta.
+        {
+            const int k_limit = min(64, r0 + 16);
+            const int l_row = r0 + (lane & 15);
+            const int d_row = c_off + (lane & 15);
+            #pragma unroll 1
+            for (int kk = 0; kk < k_limit; kk += 16) {
+                const amd_wmma::F16x16 a_l = amd_wmma::load_f16(
+                    &sm.Lmat[0][l_row][swiz_xor8(l_row, kk)],
+                    &sm.Lmat[0][l_row][swiz_xor8(l_row, kk + 8)]);
+                const amd_wmma::F16x16 b_d = amd_wmma::load_f16(
+                    &sm.Delta_T[d_row][swiz_xor8(d_row, kk)],
+                    &sm.Delta_T[d_row][swiz_xor8(d_row, kk + 8)]);
+                acc_o = amd_wmma::mma_exact(a_l, b_d, acc_o);
+            }
+            const int gc = dv_base + c_off + amd_wmma::acc_col(lane);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int row = r0 + amd_wmma::acc_row(lane, i);
+                if (row < L) {
+                    core_out[(static_cast<size_t>(tok_start + row) * NV + hv) * HEAD_DIM + gc] = acc_o[i];
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                st[n][i] *= chunk_decay;
+            }
+        }
+        {
+            const int k_row = wid * 16 + (lane & 15);
+            #pragma unroll 1
+            for (int t0 = 0; t0 < L; t0 += 16) {
+                const amd_wmma::F16x16 a_k = amd_wmma::load_f16(
+                    &sm.K_T[k_row][swiz_t64(k_row, t0)],
+                    &sm.K_T[k_row][swiz_t64(k_row, t0 + 8)]);
+                #pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    const int d_row = n * 16 + (lane & 15);
+                    const amd_wmma::F16x16 b_d = amd_wmma::load_f16(
+                        &sm.Delta_T[d_row][swiz_xor8(d_row, t0)],
+                        &sm.Delta_T[d_row][swiz_xor8(d_row, t0 + 8)]);
+                    st[n] = amd_wmma::mma_exact(a_k, b_d, st[n]);
+                }
+            }
+        }
+
+        if (ci + 1 < w_c1) {
+            // Wait for all Phase B reads of sm.K_T, sm.Lmat[0], and sm.Delta_T before loading next chunk.
+            __syncthreads();
+        }
+    }
+
+    // Write final FP32 state S back to state_pool
+    #pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        const int dv = dv_base + n * 16 + amd_wmma::acc_col(lane);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int dk = wid * 16 + amd_wmma::acc_row(lane, i);
+            st_base[static_cast<size_t>(dk) * HEAD_DIM + dv] = st[n][i];
+        }
+    }
+#else
     // Load FP32 state S[128, 32]: warp wid owns dk in [wid*16 .. wid*16+15], dv in [0..31] (4 n-tiles).
     float st[4][4];
     const int s_dk0 = wid * 16 + gid;
@@ -861,22 +1266,6 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
             st[n][3] = v1.y;
         }
     }
-
-    const int wm = wid >> 1;      // 0..3 (row tile of 16)
-    const int wn = wid & 1;       // 0..1 (col tile of 16)
-    const int r0 = wm * 16;
-    const int c_off = wn * 16;
-
-    // Per-thread row/col mapping for 64x128 (4 uint4s), 64x64 (2 uint4s), and 64x32 (1 uint4).
-    const int ld_r0 = tid >> 4;          // 0..15
-    const int ld_c8 = (tid & 15) * 8;    // 0, 8, .., 120
-    const int l_r0  = tid >> 3;          // 0..31
-    const int l_c8  = (tid & 7) * 8;     // 0, 8, .., 56
-    const int u_r   = tid >> 2;          // 0..63
-    const int u_c8  = (tid & 3) * 8;     // 0, 8, 16, 24
-
-    extern __shared__ __align__(16) uint8_t dyn_smem[];
-    StateScanSmem& sm = *reinterpret_cast<StateScanSmem*>(dyn_smem);
 
     auto spill_S = [&]() {
         #pragma unroll
@@ -959,11 +1348,7 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
     for (int ci = w_c0; ci < w_c1; ++ci) {
         const int tok_start = cm.tok_start;
         const int L = cm.len;
-#if defined(__HIP_PLATFORM_AMD__)
-        const int l_cur = 0;
-#else
         const int l_cur = (ci - w_c0) & 1;
-#endif
 
         // Prefetch raw k_norm(ci) into registers while computing W * S and Q * S (zero smem contention).
         uint4 k_reg[4];
@@ -1018,10 +1403,6 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
                 *reinterpret_cast<__half2*>(&sm.Delta[rb][scb]) = db;
             }
         }
-#if defined(__HIP_PLATFORM_AMD__)
-        // sm.K aliases sm.W on HIP to fit in 64 KiB LDS; finish all Phase A sm.W reads first.
-        __syncthreads();
-#endif
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const int r = ld_r0 + k * 16;
@@ -1041,9 +1422,7 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
         if (has_next) {
             cm_next = chunk_meta[ci + 1];
             const float* gs_next = g_scale_win + (static_cast<size_t>(ci + 1 - c_begin) * NV + hv) * G_SCALE_STRIDE;
-#if !defined(__HIP_PLATFORM_AMD__)
             async_load_WUL(ci + 1, l_cur ^ 1);
-#endif
             decay_next = gs_next[128];
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
@@ -1119,11 +1498,6 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
         }
 
         if (has_next) {
-#if defined(__HIP_PLATFORM_AMD__)
-            // Wait for all Phase B reads of sm.K and sm.Lmat[0] before loading next chunk's W/U/L.
-            __syncthreads();
-            async_load_WUL(ci + 1, 0);
-#endif
             spill_S();
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
@@ -1148,6 +1522,7 @@ __global__ void gdn_chunk_state_scan_fused_d128_v32_w8_kernel(
         *reinterpret_cast<float2*>(st_base + static_cast<size_t>(s_dk1) * HEAD_DIM + dv) =
             make_float2(st[n][2], st[n][3]);
     }
+#endif
 }
 
 // ============================================================================
