@@ -859,7 +859,7 @@ __global__ void gdn_ba_gate_mma_kernel(
     float* __restrict__ out_g,        // [T, NV]
     int T, int H, int NV
 ) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIP_PLATFORM_AMD__) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
     constexpr int BM = MT_TILES * 16;
     constexpr int NH_TILE = 8;
     constexpr int KW = 8;
@@ -1694,9 +1694,9 @@ __global__ void qwen4_paged_attention_d256_gqa8_kernel(
         int cur = tile & 1;
         if (tile + 1 < num_tiles) {
             load_tile(tile + 1, cur ^ 1);
-            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            cp_async_wait<1>();
         } else {
-            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            cp_async_wait<0>();
         }
         __syncthreads();
 
@@ -4409,9 +4409,15 @@ struct Engine {
             return;
         }
 
+#if defined(__HIP_PLATFORM_AMD__)
+        if (!verify && hc_prefill::can_use(rows, HC_FAST_MAX_ROWS, HC, H, RANK,
+                                           in_streams, hc.hc_norm.as<fp16>(), hcv.work,
+                                           out_mixed, hcv.tmp)) {
+#else
         if (hc_prefill::can_use(rows, HC_FAST_MAX_ROWS, HC, H, RANK,
                                 in_streams, hc.hc_norm.as<fp16>(), hcv.work,
                                 out_mixed, hcv.tmp)) {
+#endif
             const bool do_apply = (prev_y != nullptr);
             const bool do_inject = (out_post != nullptr) && (hc.inject.ptr != nullptr);
             check_cuda(hc_prefill::launch_apply_norm_inject(
@@ -4471,19 +4477,31 @@ struct Engine {
             check_cuda(cudaGetLastError(), "gr_inject_kernel");
         }
 
+#if defined(__HIP_PLATFORM_AMD__)
+        // Batched hipBLASLt plans can round differently from a single decode.
+        const int step = verify ? 1 : rows;
+#else
+        const int step = rows;
+#endif
         // down: [rows, HC_H] @ [RANK, HC_H]^T -> [rows, RANK]
-        st.run_cublas_gemm(rows, RANK, HC_H,
-                           reinterpret_cast<const __nv_bfloat16*>(hcv.work), hc.down.as<__nv_bfloat16>(),
-                           reinterpret_cast<__nv_bfloat16*>(hcv.tmp), false);
+        for (int t = 0; t < rows; t += step) {
+            st.run_cublas_gemm(step, RANK, HC_H,
+                               reinterpret_cast<const __nv_bfloat16*>(hcv.work + static_cast<size_t>(t) * HC_H),
+                               hc.down.as<__nv_bfloat16>(),
+                               reinterpret_cast<__nv_bfloat16*>(hcv.tmp + static_cast<size_t>(t) * RANK), false);
+        }
         int tmp_n = rows * RANK;
         gr_silu_div_kernel<<<(tmp_n + 255) / 256, 256, 0, st.stream>>>(
             hcv.tmp, tmp_n, 1.0f / static_cast<float>(HC));
         check_cuda(cudaGetLastError(), "gr_silu_div_kernel");
 
         // up: [rows, RANK] @ [HC_H, RANK]^T -> [rows, HC_H] (reuses hcv.work)
-        st.run_cublas_gemm(rows, HC_H, RANK,
-                           reinterpret_cast<const __nv_bfloat16*>(hcv.tmp), hc.up.as<__nv_bfloat16>(),
-                           reinterpret_cast<__nv_bfloat16*>(hcv.work), false);
+        for (int t = 0; t < rows; t += step) {
+            st.run_cublas_gemm(step, HC_H, RANK,
+                               reinterpret_cast<const __nv_bfloat16*>(hcv.tmp + static_cast<size_t>(t) * RANK),
+                               hc.up.as<__nv_bfloat16>(),
+                               reinterpret_cast<__nv_bfloat16*>(hcv.work + static_cast<size_t>(t) * HC_H), false);
+        }
 
         size_t total = static_cast<size_t>(rows) * H;
         gr_collapse_kernel<<<(total + 255) / 256, 256, 0, st.stream>>>(
@@ -5445,6 +5463,12 @@ struct Engine {
             if (!(B == 1 && embed == 2048 && H == 2048 && HC_H == 8192)) {
                 (void)st.get_or_create_plan(B, HC_H, embed, false);
                 (void)st.get_or_create_plan(B, H, embed, false);
+#if defined(__HIP_PLATFORM_AMD__)
+                if (B != 1 && !(embed == 2048 && H == 2048 && HC_H == 8192)) {
+                    (void)st.get_or_create_plan(1, HC_H, embed, false);
+                    (void)st.get_or_create_plan(1, H, embed, false);
+                }
+#endif
             }
         }
         const bool fast_hc = (B <= HC_FAST_MAX_ROWS) && HC > 0 && H > 0 && RANK == 256 &&
@@ -5452,6 +5476,12 @@ struct Engine {
         if (!fast_hc) {
             (void)st.get_or_create_plan(B, RANK, HC_H, false);
             (void)st.get_or_create_plan(B, HC_H, RANK, false);
+#if defined(__HIP_PLATFORM_AMD__)
+            if (B != 1) {
+                (void)st.get_or_create_plan(1, RANK, HC_H, false);
+                (void)st.get_or_create_plan(1, HC_H, RANK, false);
+            }
+#endif
         }
         if (B >= 8 && (H & 7) == 0 && (E & 7) == 0) {
             (void)dense_plan(st.gemm_cache, st.lt_handle, st.WORKSPACE_BYTES, CUDA_R_16F,
@@ -5674,8 +5704,16 @@ struct Engine {
             T, HC_FAST_MAX_ROWS, HC, H, static_cast<int>(cfg.hc_lowrank),
             streams_buf.as<float>(), nullptr, hcv_check.work,
             sublayer_in.as<fp16>(), hcv_check.tmp);
+#if defined(__HIP_PLATFORM_AMD__)
+        // Keep full FP32 deferred residuals on ROCm: without hardware cp.async,
+        // 3-stage FP16 compact HC has no pipeline advantage over the 2-stage FP32
+        // fused-up kernel, while FP32 residuals avoid INT8 quantization/QSA drift
+        // across layer-group boundaries.
+        const bool compact = false;
+#else
         const bool compact = int8 && fuse_hc_apply && hc_fused_up_ok && T >= hc_prefill::FUSED_UP_MIN_ROWS &&
             export_layer_mask == 0;
+#endif
         const auto* offload = !capture && !verify && T >= OffloadPool::PREFETCH_ROWS &&
             st.qwen4_offload && !st.qwen4_offload->layers.empty() ? st.qwen4_offload.get() : nullptr;
         const bool use_l1_prefetch = allow_async_prefetch && !offload && moe_prefetch.active() &&
@@ -5709,7 +5747,7 @@ struct Engine {
         LaunchWindow window;
         // Concurrent media kernels share the driver submission queue.
         bool competing = false;
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
         competing = st.text_priority;
 #endif
         for (uint32_t l = l_start; l < l_end; ++l) {

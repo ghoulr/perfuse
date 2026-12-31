@@ -18,9 +18,6 @@ Build and run from repository root:
 #include "tiered_prefetch.cuh"
 #include "grouped_prefill.cuh"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

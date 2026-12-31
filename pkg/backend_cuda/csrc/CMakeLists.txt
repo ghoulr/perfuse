@@ -36,7 +36,7 @@ if(PERFUSE_ROCM)
 
     set(GPU_LANG_FLAG -x hip)
     set(GPU_FLAGS -std=c++17 -O3 "--offload-arch=${ROCM_ARCH}"
-        -D__HIP_PLATFORM_AMD__ -DPERFUSE_ROCM
+        -D__HIP_PLATFORM_AMD__ -DPERFUSE_ROCM -Wno-unused-value
         "-I${CMAKE_CURRENT_SOURCE_DIR}")
     set(GPU_ARCH_LABEL "${ROCM_ARCH}")
     get_filename_component(HIP_LIB_DIR "${PERFUSE_HIP_LIB}" DIRECTORY)

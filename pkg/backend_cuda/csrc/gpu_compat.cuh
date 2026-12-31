@@ -42,6 +42,8 @@ using cudaDataType_t = hipDataType;
 using cudaDataType = hipDataType;
 
 #define cudaSuccess hipSuccess
+#define CUDART_VERSION 0
+#define CUDART_CB
 #define cudaErrorInvalidValue hipErrorInvalidValue
 #define cudaErrorMemoryAllocation hipErrorMemoryAllocation
 #define cudaErrorNotReady hipErrorNotReady
@@ -143,9 +145,32 @@ inline hipError_t cudaFuncGetAttributes(hipFuncAttributes* attr, T func) {
 #define cudaStreamDestroy hipStreamDestroy
 #define cudaStreamSynchronize hipStreamSynchronize
 #define cudaStreamQuery hipStreamQuery
-#define cudaStreamWaitEvent hipStreamWaitEvent
 #define cudaStreamSetAttribute hipStreamSetAttribute
 #define cudaLaunchHostFunc hipLaunchHostFunc
+
+// ROCm 7.1 hipStreamWaitEvent(..., hipEventWaitExternal) segfaults inside
+// hipStreamEndCapture. During active stream capture, add an explicit graph
+// event-wait node and advance capture dependencies instead.
+inline hipError_t cudaStreamWaitEvent(
+    hipStream_t stream, hipEvent_t event, unsigned int flags = 0) {
+    if ((flags & hipEventWaitExternal) != 0u) {
+        hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+        hipGraph_t graph = nullptr;
+        const hipGraphNode_t* deps = nullptr;
+        size_t num_deps = 0;
+        hipError_t rc = hipStreamGetCaptureInfo_v2(
+            stream, &status, nullptr, &graph, &deps, &num_deps);
+        if (rc != hipSuccess) return rc;
+        if (status == hipStreamCaptureStatusActive && graph != nullptr) {
+            hipGraphNode_t wait_node = nullptr;
+            rc = hipGraphAddEventWaitNode(&wait_node, graph, deps, num_deps, event);
+            if (rc != hipSuccess) return rc;
+            return hipStreamUpdateCaptureDependencies(
+                stream, &wait_node, 1, hipStreamSetCaptureDependencies);
+        }
+    }
+    return hipStreamWaitEvent(stream, event, flags);
+}
 
 #define cudaEventCreate hipEventCreate
 #define cudaEventCreateWithFlags hipEventCreateWithFlags

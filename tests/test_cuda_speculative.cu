@@ -10,10 +10,6 @@ Build and run from repository root:
 #include "perfuse_cuda_ops.h"
 #include "cuda_test_common.cuh"
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -35,6 +31,51 @@ Build and run from repository root:
 
 // Exercise graph cache pressure without exhausting the device.
 static thread_local bool low_vram = false;
+// Fail one selected graph instantiation without exhausting the device.
+static thread_local int graph_oom_countdown = 0;
+// Fail one selected device allocation without exhausting the device, and optionally
+// count exact-size allocations to verify post-OOM buffer restoration.
+static thread_local int malloc_oom_countdown = 0;
+static thread_local size_t malloc_watch_bytes = 0;
+static thread_local int malloc_watch_hits = 0;
+
+#if defined(__HIP_PLATFORM_AMD__)
+extern "C" hipError_t hipMemGetInfo(size_t* available, size_t* total) {
+    static auto real = reinterpret_cast<decltype(&hipMemGetInfo)>(dlsym(RTLD_NEXT, "hipMemGetInfo"));
+    const auto status = real(available, total);
+    if (low_vram && status == hipSuccess) *available = 384ULL << 20;
+    return status;
+}
+
+extern "C" hipError_t hipGraphInstantiate(
+    hipGraphExec_t* exec, hipGraph_t graph, hipGraphNode_t* errorNode, char* logBuffer, size_t bufferSize) {
+    static auto real = reinterpret_cast<decltype(&hipGraphInstantiate)>(dlsym(RTLD_NEXT, "hipGraphInstantiate"));
+    if (graph_oom_countdown > 0 && --graph_oom_countdown == 0) return hipErrorMemoryAllocation;
+    return real(exec, graph, errorNode, logBuffer, bufferSize);
+}
+
+extern "C" hipError_t hipGraphInstantiateWithFlags(
+    hipGraphExec_t* exec, hipGraph_t graph, unsigned long long flags) {
+    static auto real = reinterpret_cast<decltype(&hipGraphInstantiateWithFlags)>(
+        dlsym(RTLD_NEXT, "hipGraphInstantiateWithFlags"));
+    if (graph_oom_countdown > 0 && --graph_oom_countdown == 0) return hipErrorMemoryAllocation;
+    return real(exec, graph, flags);
+}
+
+extern "C" hipError_t hipMalloc(void** devPtr, size_t size) {
+    using HipMallocFn = hipError_t (*)(void**, size_t);
+    static auto real = reinterpret_cast<HipMallocFn>(dlsym(RTLD_NEXT, "hipMalloc"));
+    if (malloc_oom_countdown > 0 && --malloc_oom_countdown == 0) {
+        if (devPtr) *devPtr = nullptr;
+        return real(devPtr, size_t(1) << 50);
+    }
+    const hipError_t rc = real(devPtr, size);
+    if (rc == hipSuccess && malloc_watch_bytes != 0 && size == malloc_watch_bytes) {
+        ++malloc_watch_hits;
+    }
+    return rc;
+}
+#else
 extern "C" cudaError_t CUDARTAPI cudaMemGetInfo(size_t* available, size_t* total) {
     static auto real = reinterpret_cast<decltype(&cudaMemGetInfo)>(dlsym(RTLD_NEXT, "cudaMemGetInfo"));
     const auto status = real(available, total);
@@ -42,18 +83,11 @@ extern "C" cudaError_t CUDARTAPI cudaMemGetInfo(size_t* available, size_t* total
     return status;
 }
 
-// Fail one selected graph instantiation without exhausting the device.
-static thread_local int graph_oom_countdown = 0;
 extern "C" cudaError_t CUDARTAPI cudaGraphInstantiate(cudaGraphExec_t* exec, cudaGraph_t graph, unsigned long long flags) {
     if (graph_oom_countdown > 0 && --graph_oom_countdown == 0) return cudaErrorMemoryAllocation;
     return cudaGraphInstantiateWithFlags(exec, graph, flags);
 }
 
-// Fail one selected device allocation without exhausting the device, and optionally
-// count exact-size allocations to verify post-OOM buffer restoration.
-static thread_local int malloc_oom_countdown = 0;
-static thread_local size_t malloc_watch_bytes = 0;
-static thread_local int malloc_watch_hits = 0;
 extern "C" cudaError_t CUDARTAPI cudaMalloc(void** devPtr, size_t size) {
     using CudaMallocFn = cudaError_t (CUDARTAPI *)(void**, size_t);
     static auto real = reinterpret_cast<CudaMallocFn>(dlsym(RTLD_NEXT, "cudaMalloc"));
@@ -70,6 +104,7 @@ extern "C" cudaError_t CUDARTAPI cudaMalloc(void** devPtr, size_t size) {
     }
     return rc;
 }
+#endif
 
 // Minimal Pack8/unpack2 helpers matching perfuse_cuda_ops.cu for standalone sampling.cuh inclusion.
 struct alignas(16) Bf16x8 { __nv_bfloat162 v[4]; };

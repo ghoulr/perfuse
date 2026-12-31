@@ -12,15 +12,13 @@ Build & run:
   flock /tmp/perfuse-gpu.lock pkg/backend_cuda/csrc/build/test_cuda_state_cache [--model "$MODEL"]
 */
 
-#include "kv_transfer.cuh"
 #include "perfuse_cuda_ops.h"
 #include "cuda_safetensors.cuh"
+#include "kv_transfer.cuh"
 #include "qwen4_kv.cuh"
 #include "state_cache.cuh"
 #include "tiered_slot_cache.cuh"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>

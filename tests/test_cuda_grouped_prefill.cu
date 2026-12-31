@@ -10,8 +10,6 @@ Build and run from repository root:
 #include "cuda_synthetic_qwen4.cuh"
 #include "qwen4_grouped_prefill.cuh"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
 #include <unistd.h>
 
 #include <algorithm>

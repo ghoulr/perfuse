@@ -1,14 +1,15 @@
 #include "perfuse_cuda_ops.h"
+#include "gpu_compat.cuh"
 #include "q5_k.cuh"
-
-#include <cublasLt.h>
 #include "cublaslt_plan.cuh"
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
 #ifdef PERFUSE_NVJPEG
 #include <nvjpeg.h>
+#endif
+#ifdef PERFUSE_LIBJPEG
+#include <csetjmp>
+#include <jpeglib.h>
+#endif
 #include <condition_variable>
 #include <mutex>
 #ifdef __linux__
@@ -325,9 +326,11 @@ const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspa
         pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace, sizeof(workspace)), "PrefWorkspace");
     if (key.kind == GemmKey::Prefill) {
         // Split-K changes the reduction order when prefix reuse changes the row count.
+#if !defined(__HIP_PLATFORM_AMD__)
         const uint32_t mask = CUBLASLT_REDUCTION_SCHEME_NONE;
         check_cublas(cublasLtMatmulPreferenceSetAttribute(
             pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &mask, sizeof(mask)), "PrefReduction");
+#endif
     }
     cublasLtMatmulHeuristicResult_t best{};
     int returned = 0;
@@ -370,20 +373,14 @@ __device__ __forceinline__ uint32_t pair_bits(T a, T b) {
     }
 }
 
+#include "qwen4_mma.cuh"
+
 template<class T>
 __device__ __forceinline__ void mma_m16n8k16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
     if constexpr (std::is_same_v<T, __half>) {
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-            : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+        qwen4::mma_m16n8k16_f16(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
     } else {
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-            : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+        qwen4::mma_m16n8k16_bf16(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
     }
 }
 
@@ -2246,7 +2243,7 @@ struct Qwen3CudaState {
     WeightArena weight_arena;
     std::unordered_map<std::string, LoadedWeight> raw_weights;
 
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
     std::unique_ptr<vision::Encoder> encoder;
     std::unique_ptr<vision::Worker> vision_worker;
     bool text_priority = false;
@@ -2271,9 +2268,11 @@ struct Qwen3CudaState {
     void update_text_priority() {
         bool busy = vision_worker && vision_worker->busy;
         if (busy == text_priority) return;
+#if !defined(__HIP_PLATFORM_AMD__)
         cudaStreamAttrValue attr{};
         attr.priority = busy ? -1 : 0;
         check_cuda(cudaStreamSetAttribute(stream, cudaStreamAttributePriority, &attr), "set compute priority");
+#endif
         text_priority = busy;
     }
 #endif
@@ -2436,7 +2435,7 @@ struct Qwen3CudaState {
 
     ~Qwen3CudaState() {
         images.clear();
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
         // Drain and destroy the media stream before freeing pinned host vision weights.
         vision_worker.reset();
         encoder.reset();
@@ -2761,12 +2760,14 @@ struct Qwen3CudaState {
             check_cublas(cublasLtMatmulDescCreate(&plan.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F), "Fp8MatmulDescCreate");
             cublasOperation_t trans_a = CUBLAS_OP_T;
             cublasOperation_t trans_b = CUBLAS_OP_N;
-            int8_t fast_accum = 1;
             const float* scale_b_ptr = d_act_scale.as<float>();
             const float* init_scale_a = tune_W ? tune_W->scale.as<float>() : scale_b_ptr;
             check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)), "Fp8TransA");
             check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b)), "Fp8TransB");
+#if !defined(__HIP_PLATFORM_AMD__)
+            int8_t fast_accum = 1;
             check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum)), "Fp8FastAccum");
+#endif
             check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &init_scale_a, sizeof(init_scale_a)), "Fp8ScaleA");
             check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &scale_b_ptr, sizeof(scale_b_ptr)), "Fp8ScaleB");
 
@@ -3581,11 +3582,11 @@ struct Qwen3CudaState {
                 qwen4_offload->finalize_and_verify();
             }
             bool has_vision = false;
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
             has_vision = bool(encoder);
 #endif
             qwen4->finalize(*this, n_blocks, blk_size, has_vision, bool(qwen4_mtp));
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
             if (encoder) {
                 init_vision();
             }
@@ -3666,7 +3667,7 @@ struct Qwen3CudaState {
             }
         }
         check_cuda(cudaStreamSynchronize(stream), "finalize projection weights");
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
         if (encoder) {
             init_vision();
             image_grid.ensure(size_t(cfg.max_seq_len) * sizeof(ushort2));
@@ -3871,7 +3872,7 @@ struct Qwen3CudaState {
             if (!vision_ptr) throw std::runtime_error("null vision_ptr for non-empty vision slices");
             for (size_t i = 0; i < vision_len; ++i) {
                 const auto& s = vision_ptr[i];
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
                 // Direct native callers may consume a lease without polling.
                 receive_image(s.id, true);
 #endif
@@ -3934,7 +3935,7 @@ struct Qwen3CudaState {
                     throw std::runtime_error("invalid physical block id");
                 }
             }
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
             if (qwen4 && encoder) {
                 // Image rotary positions can repeat. A sequence resets at its physical origin.
                 if (ctx_len != q_len && qwen4->seq_has_vision(seq_ids_ptr[s])) {
@@ -4007,7 +4008,7 @@ struct Qwen3CudaState {
         // Reject invalid batches before recovery can clear the preceding step's exports.
         bool q4_state_mutated = false;
         try {
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
         update_text_priority();
 #endif
         if (vision_len) {
@@ -5353,13 +5354,11 @@ __global__ void convert_16bit_weight_inplace_kernel(uint16_t* data, size_t n) {
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
     for (; i < n; i += stride) {
         if constexpr (Bf16ToFp16) {
-            __nv_bfloat16_raw raw{data[i]};
-            const __half h = __float2half_rn(__bfloat162float(__nv_bfloat16(raw)));
-            data[i] = __half_raw(h).x;
+            const __half h = __float2half_rn(__bfloat162float(__ushort_as_bfloat16(data[i])));
+            data[i] = __half_as_ushort(h);
         } else {
-            __half_raw raw{data[i]};
-            const __nv_bfloat16 b = __float2bfloat16_rn(__half2float(__half(raw)));
-            data[i] = __nv_bfloat16_raw(b).x;
+            const __nv_bfloat16 b = __float2bfloat16_rn(__half2float(__ushort_as_half(data[i])));
+            data[i] = __bfloat16_as_ushort(b);
         }
     }
 }
@@ -5451,6 +5450,9 @@ int32_t perfuse_cuda_create(const PerfuseCudaModelConfig* cfg, uint64_t* out_han
             throw std::runtime_error("no CUDA device available");
         }
         if (cfg->use_fp8 != 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+            throw std::runtime_error("--fp8 online FP8 GEMM is not supported on ROCm/HIP");
+#else
             int dev = 0, major = 0, minor = 0;
             check_cuda(cudaGetDevice(&dev), "cudaGetDevice");
             check_cuda(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc major");
@@ -5458,6 +5460,7 @@ int32_t perfuse_cuda_create(const PerfuseCudaModelConfig* cfg, uint64_t* out_han
             if (major < 8 || (major == 8 && minor < 9)) {
                 throw std::runtime_error("--fp8 requires an NVIDIA SM 8.9+ GPU (got SM " + std::to_string(major) + "." + std::to_string(minor) + ")");
             }
+#endif
         }
         auto state = std::make_unique<Qwen3CudaState>();
         state->cfg = *cfg;
@@ -5613,7 +5616,7 @@ int32_t perfuse_cuda_plan_qwen4_offload(
         }
         auto pool = std::make_unique<qwen4::OffloadPool>();
         const PerfuseCudaVisionConfig* vision_cfg = nullptr;
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
         if (state->encoder) vision_cfg = &state->encoder->cfg;
 #endif
         if (!pool->init(state->cfg, state->qwen4->cfg, offload_mib, max_batched_tokens,
@@ -5960,7 +5963,7 @@ int32_t perfuse_cuda_configure_eos_tokens(uint64_t handle, const uint32_t* eos_i
 
 int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionConfig* config) {
     if (!handle || !config) { set_error("invalid vision configuration"); return -1; }
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
     try {
         auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
         if (state->finalized || !state->raw_weights.empty()) throw std::runtime_error("vision must be configured before weights");
@@ -5977,7 +5980,7 @@ int32_t perfuse_cuda_configure_vision(uint64_t handle, const PerfuseCudaVisionCo
 }
 
 int32_t perfuse_cuda_supports_images(uint64_t handle) {
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
     return handle && reinterpret_cast<Qwen3CudaState*>(handle)->encoder;
 #else
     return 0;
@@ -5985,7 +5988,7 @@ int32_t perfuse_cuda_supports_images(uint64_t handle) {
 }
 
 uint64_t perfuse_cuda_vision_workspace_growth(uint64_t handle, uint32_t tokens) {
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
     auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
     if (state && state->finalized && state->encoder && tokens <= 16384) {
         return state->encoder->workspace_growth(static_cast<int>(tokens * 4));
@@ -5995,7 +5998,7 @@ uint64_t perfuse_cuda_vision_workspace_growth(uint64_t handle, uint32_t tokens) 
 }
 
 int32_t perfuse_cuda_can_encode_image(uint64_t handle) {
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
     auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
     try {
         if (!state || !state->finalized || !state->encoder) throw std::runtime_error("no vision encoder");
@@ -6013,7 +6016,7 @@ int32_t perfuse_cuda_can_encode_image(uint64_t handle) {
 int32_t perfuse_cuda_encode_image(uint64_t handle, const uint8_t* data, size_t len,
                                   uint32_t rows, uint32_t cols, uint64_t* out_id) {
     clear_error();
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
     auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
     try {
         if (!state || !state->finalized || !state->encoder || !out_id) throw std::runtime_error("no vision encoder");
@@ -6032,7 +6035,7 @@ int32_t perfuse_cuda_encode_image(uint64_t handle, const uint8_t* data, size_t l
 
 int32_t perfuse_cuda_image_ready(uint64_t handle, uint64_t id) {
     if (!handle) { set_error("invalid model handle"); return -1; }
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
     try {
         return reinterpret_cast<Qwen3CudaState*>(handle)->receive_image(id, false);
     } catch (const std::exception& e) {
@@ -6048,7 +6051,7 @@ int32_t perfuse_cuda_image_ready(uint64_t handle, uint64_t id) {
 void perfuse_cuda_release_image(uint64_t handle, uint64_t id) {
     if (!handle) return;
     auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
-#ifdef PERFUSE_NVJPEG
+#if defined(PERFUSE_NVJPEG) || defined(PERFUSE_LIBJPEG)
     if (state->vision_worker) state->vision_worker->release(id);
 #endif
     state->images.erase(id);

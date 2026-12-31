@@ -186,14 +186,19 @@ __device__ __forceinline__ void ldmatrix_x2(
 #endif
 }
 
-__device__ __forceinline__ void mma_m16n8k16_f16(
+#if defined(__HIP_PLATFORM_AMD__)
+namespace detail {
+
+template <bool IsBf16>
+__device__ __forceinline__ void mma_m16n8k16_amd(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1
 ) {
-#if defined(__HIP_PLATFORM_AMD__)
     using half16 = _Float16 __attribute__((ext_vector_type(16)));
+    using short16 = short __attribute__((ext_vector_type(16)));
     using float8 = float __attribute__((ext_vector_type(8)));
+    using Frag = std::conditional_t<IsBf16, short16, half16>;
 
     const int lane = static_cast<int>(threadIdx.x & 31u);
     const int r16 = lane & 15;
@@ -211,7 +216,7 @@ __device__ __forceinline__ void mma_m16n8k16_f16(
         a_words[t]     = hi_row ? lo1 : lo0;
         a_words[t + 4] = hi_row ? hi1 : hi0;
     }
-    half16 a_frag;
+    Frag a_frag;
     __builtin_memcpy(&a_frag, a_words, sizeof(a_frag));
 
     uint32_t b_words[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
@@ -225,11 +230,16 @@ __device__ __forceinline__ void mma_m16n8k16_f16(
             b_words[t + 4] = v1;
         }
     }
-    half16 b_frag;
+    Frag b_frag;
     __builtin_memcpy(&b_frag, b_words, sizeof(b_frag));
 
     const float8 zero_c = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    const float8 out = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, zero_c);
+    float8 out;
+    if constexpr (IsBf16) {
+        out = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_frag, b_frag, zero_c);
+    } else {
+        out = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, zero_c);
+    }
 
     const int grp = lane >> 2;
     const int tid = lane & 3;
@@ -256,9 +266,43 @@ __device__ __forceinline__ void mma_m16n8k16_f16(
     d1 += s_lo1;
     d2 += s_hi0;
     d3 += s_hi1;
+}
+
+} // namespace detail
+#endif
+
+__device__ __forceinline__ void mma_m16n8k16_f16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+#if defined(__HIP_PLATFORM_AMD__)
+    detail::mma_m16n8k16_amd<false>(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3;
+    (void)b0; (void)b1;
+    __trap();
+#endif
+}
+
+__device__ __forceinline__ void mma_m16n8k16_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+#if defined(__HIP_PLATFORM_AMD__)
+    detail::mma_m16n8k16_amd<true>(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
