@@ -49,8 +49,6 @@ pub fn load_qwen_model(
     let meta = move base_meta
     let caps = meta.resolve_capabilities()?
     let offload_placement = prepare_qwen_options(mut meta, caps, request)?
-    let gen_config_path = std.path.join(meta.model_dir, "generation_config.json")
-    merge_generation_config(gen_config_path, mut meta)?
     let fitq_plan = match parse_quantization_config(meta.quantization_config)? {
         .Fitq(fq) => {
             if meta.qwen4.is_none() {
