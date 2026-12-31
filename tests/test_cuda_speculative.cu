@@ -2868,44 +2868,35 @@ void test_dense_prefill_and_penalties(uint32_t head_dim, bool ngram = false, boo
             auto y = run({0, 1, 2}, prefill);
             require(y[0] != y[1] && y[0] != y[2] && y[1] != y[2], "LoRA factors must affect logits");
             require(run({2, 0, 1}, prefill) == std::vector<uint32_t>{y[2], y[0], y[1]}, "LoRA row identity");
-            if (fp8) {
-                // Online FP8 uses a batch-wide activation scale, so check uniformity across base rows.
-                auto base = run({}, prefill);
-                require(base[0] == base[1] && base[0] == base[2], "FP8 LoRA base reset uniformity");
-                require(run({0, 0, 0}, prefill) == base, "FP8 LoRA empty matches zero");
-            } else {
-                require(run({}, prefill) == std::vector<uint32_t>(3, y[0]), "LoRA base reset");
-            }
+            require(run({}, prefill) == std::vector<uint32_t>(3, y[0]), "LoRA base reset");
         }
-        if (head_dim == 128 && !fp8) {
-            // A prefill in the first row moves both LoRA decode rows in the packed batch.
-            // Compare the entire distributions, including logits far from the greedy winner.
-            auto logits = [&] {
-                std::vector<uint16_t> values(3 * V);
-                require_api(perfuse_cuda_qwen4_test_copy_logits(handle, values.data(), values.size()), "LoRA logits");
-                return values;
-            };
-            run({0, 1, 2}, false);
-            auto decode = logits();
-            uint32_t input[18], pos[18]{}, qs[] = {0, 16, 17, 18}, ctx[] = {16, 1, 1};
-            uint32_t si[] = {15, 16, 17}, ids[] = {0, 1, 2}, ticket = 0, out[3];
-            int32_t blocks[] = {0, 1, 2}, slots[18];
-            std::fill_n(input, 18, 7u);
-            std::iota(pos, pos + 16, 0u);
-            std::iota(slots, slots + 17, 0);
-            slots[17] = 32;
+        auto logits = [&](int rows) {
+            std::vector<uint16_t> values(rows * V);
+            require_api(perfuse_cuda_qwen4_test_copy_logits(handle, values.data(), values.size()), "LoRA logits");
+            return values;
+        };
+        if (head_dim == 128) {
+            // Surround a long prompt with singletons to cover a mixed first tile,
+            // shared interior tiles and a partial tail. Compare each first token.
+            run({1, 2, 1}, false);
+            auto decode = logits(3);
+            uint32_t input[34], pos[34]{}, qs[] = {0, 1, 33, 34}, ctx[] = {1, 32, 1};
+            uint32_t si[] = {0, 1, 33}, ids[] = {1, 2, 1}, ticket = 0, out[3];
+            int32_t blocks[] = {0, 0, 1, 2, 3, 0}, slots[34]{};
+            std::fill_n(input, 34, 7u);
+            std::iota(pos + 1, pos + 33, 0u);
+            std::iota(slots + 1, slots + 34, 16);
             uint64_t seq[] = {1, 2, 3};
             PerfuseCudaSamplingParams params[] = {kGreedyParams, kGreedyParams, kGreedyParams};
-            require_api(perfuse_cuda_submit_batch(handle, input, 18, nullptr, 0, pos, 18, slots, 18,
-                qs, 4, ctx, 3, seq, 3, blocks, 3, 1, si, 3, seq, 3, params, 3, nullptr, 0,
-                nullptr, 0, 0, nullptr, 0, 1, ids, 3, 0, &ticket), "mixed BF16 LoRA prefill");
-            require_api(perfuse_cuda_collect_step(handle, ticket, out, 3), "collect mixed BF16 LoRA prefill");
-            auto mixed = logits();
-            require(std::equal(decode.begin() + V, decode.end(), mixed.begin() + V), "mixed LoRA decode drift");
+            require_api(perfuse_cuda_submit_batch(handle, input, 34, nullptr, 0, pos, 34, slots, 34,
+                qs, 4, ctx, 3, seq, 3, blocks, 6, 2, si, 3, seq, 3, params, 3, nullptr, 0,
+                nullptr, 0, 0, nullptr, 0, 1, ids, 3, 0, &ticket), "mixed LoRA prefill");
+            require_api(perfuse_cuda_collect_step(handle, ticket, out, 3), "collect mixed LoRA prefill");
+            require(decode == logits(3), "mixed LoRA logits drift");
             for (auto sid : seq) perfuse_cuda_release_seq(handle, sid);
         }
         if (fp8) {
-            // Exercise eager multi-token prefill (T > num_seqs) and B=1 W8A16 GEMV decode graph.
+            // Exercise eager multi-token prefill (T > num_seqs) and the single-row decode graph.
             auto run_prefill = [&](std::vector<uint32_t> ids) {
                 uint32_t input[] = {7, 11, 7, 11, 7, 11}, pos[] = {0, 1, 0, 1, 0, 1};
                 uint32_t qs[] = {0, 2, 4, 6}, ctx[] = {2, 2, 2}, si[] = {1, 3, 5};
@@ -2941,10 +2932,16 @@ void test_dense_prefill_and_penalties(uint32_t head_dim, bool ngram = false, boo
                 perfuse_cuda_release_seq(handle, 1);
                 return out;
             };
-            uint32_t s0 = run_one({0}), s1 = run_one({1}), s2 = run_one({2});
-            require(s0 != s1 && s0 != s2 && s1 != s2, "FP8 LoRA B=1 GEMV factors must affect logits");
-            require(run_one({}) == s0, "FP8 LoRA B=1 base reset");
-            std::printf("[PASS] Test 9 (D=%u, fp8+lora): mixed-batch FP8+LoRA graph, prefill & B=1 GEMV\n", head_dim);
+            auto mixed = run({0, 1, 2}, false);
+            auto reference = logits(3);
+            for (uint32_t id = 0; id < 3; ++id) {
+                require(run_one({id}) == mixed[id], "FP8 LoRA singleton drift");
+                auto single = logits(1);
+                require(std::equal(single.begin(), single.end(), reference.begin() + id * V),
+                        "FP8 logits depend on neighboring adapters");
+            }
+            require(run_one({}) == mixed[0], "FP8 LoRA B=1 base reset");
+            std::printf("[PASS] Test 9 (D=%u, fp8+lora): mixed-batch FP8+LoRA graph, prefill & singleton decode\n", head_dim);
         }
         return;
     }
@@ -7811,6 +7808,7 @@ int main(int argc, char** argv) {
         test_dense_prefill_and_penalties(32, false, true, true);
         test_dense_prefill_and_penalties(128);
         test_dense_prefill_and_penalties(128, false, true);
+        test_dense_prefill_and_penalties(128, false, true, true);
 #if CUDART_VERSION >= 12080
         test_dense_prefill_and_penalties(128, true);
 #endif

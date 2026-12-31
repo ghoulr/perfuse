@@ -1445,14 +1445,24 @@ __global__ void quantize_bf16_to_fp8_pad_kernel(
     }
 }
 
-// Ultra-fast 1-block dynamic per-tensor activation quantizer for decode (M_pad * K <= 131072).
+// One block per scale. Decode uses one tensor, multi-LoRA uses one scale per token.
 __global__ void quantize_act_fp8_1blk_kernel(
     const __nv_bfloat16* __restrict__ src,
     uint8_t* __restrict__ dst,
     float* __restrict__ scale_out,
     int active_elems,
-    int padded_elems
+    int padded_elems,
+    int rows = 1
 ) {
+    const size_t offset = size_t(blockIdx.x) * padded_elems;
+    if (blockIdx.x >= rows) {
+        auto* pad = reinterpret_cast<uint2*>(dst + offset);
+        for (int i = threadIdx.x; i < padded_elems / 8; i += blockDim.x) pad[i] = make_uint2(0, 0);
+        return;
+    }
+    src += offset;
+    dst += offset;
+    scale_out += blockIdx.x;
     float amax = 0.0f;
     int vecs = active_elems >> 3;
     const Bf16x8* sv = reinterpret_cast<const Bf16x8*>(src);
@@ -1501,6 +1511,25 @@ __global__ void quantize_act_fp8_1blk_kernel(
             dv[i] = make_uint2(0u, 0u);
         }
     }
+}
+
+// In-place for ordinary projections, out-of-place when adding a residual.
+__global__ void restore_fp8_rows(const Bf16x8* raw, const float* scales, Bf16x8* y,
+                                 int width, bool residual) {
+    const int col = blockIdx.y * blockDim.x + threadIdx.x;
+    if (col >= width) return;
+    const size_t i = size_t(blockIdx.x) * width + col;
+    const float s = scales[blockIdx.x];
+    const Bf16x8 value = raw[i];
+    Bf16x8 out;
+    if (residual) out = y[i];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 v = __bfloat1622float2(value.v[j]);
+        float2 add = residual ? __bfloat1622float2(out.v[j]) : make_float2(0, 0);
+        out.v[j] = __floats2bfloat162_rn(fmaf(v.x, s, add.x), fmaf(v.y, s, add.y));
+    }
+    y[i] = out;
 }
 
 // Fused 1-block RMSNorm + dynamic per-tensor FP8 quantizer for H == 1024, B <= 32!
@@ -2369,6 +2398,7 @@ struct Qwen3CudaState {
     DeviceBuf gate_up_buf;
     DeviceBuf mlp_act_buf;
     DeviceBuf act_fp8_buf; // E4M3 quantized activations for SM 8.9 cuBLASLt FP8
+    DeviceBuf fp8_row_scales;
     DeviceBuf d_act_scale; // [1] float dynamic activation scale
     DeviceBuf d_amax_scratch; // [1024] float per-block absmax scratchpad
     DeviceBuf d_amax_slots;   // [2 * num_layers] uint32 per-layer fused absmax slots
@@ -2725,9 +2755,13 @@ struct Qwen3CudaState {
         }
         if (op.dense) {
             run_gemm(rows, op.outputs, op.inputs, x, op.dense, y, residual, allow_gemv);
+        } else if (adapters.max_rank && ((op.outputs | op.inputs) & 15) == 0) {
+            return project_fp8_rows(op, rows, x, y, residual);
         } else {
             run_fp8_linear(rows, op.outputs, op.inputs, x, op.fp8, y, residual);
         }
+        if (!op.adapters.empty())
+            adapters.apply(stream, op.adapters, rows, op.inputs, op.outputs, input, output);
     }
 
     const GemmPlan& get_or_create_plan(int M, int N, int K, bool accumulate, GemmKey::Kind kind = GemmKey::Dense) {
@@ -2811,7 +2845,7 @@ struct Qwen3CudaState {
             check_cublas(cublasLtMatmulDescCreate(&plan.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F), "Fp8MatmulDescCreate");
             cublasOperation_t trans_a = CUBLAS_OP_T;
             cublasOperation_t trans_b = CUBLAS_OP_N;
-            int8_t fast_accum = 1;
+            int8_t fast_accum = adapters.max_rank ? 0 : 1;
             const float* scale_b_ptr = d_act_scale.as<float>();
             const float* init_scale_a = tune_W ? tune_W->scale.as<float>() : scale_b_ptr;
             check_cublas(cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)), "Fp8TransA");
@@ -2830,6 +2864,12 @@ struct Qwen3CudaState {
                 pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)
             ), "Fp8PrefWorkspace");
 
+            if (adapters.max_rank) {
+                // Keep the reduction order independent of the other LoRA requests.
+                const uint32_t mask = CUBLASLT_REDUCTION_SCHEME_NONE;
+                check_cublas(cublasLtMatmulPreferenceSetAttribute(pref,
+                    CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &mask, sizeof(mask)), "Fp8PrefReduction");
+            }
             constexpr int MAX_HEURS = 16;
             cublasLtMatmulHeuristicResult_t heurs[MAX_HEURS]{};
             int returned = 0;
@@ -2844,7 +2884,24 @@ struct Qwen3CudaState {
             }
 
             plan.algo = heurs[0].algo;
-            if (returned > 1 && tune_X != nullptr && tune_W != nullptr && tune_Y != nullptr) {
+            if (adapters.max_rank && M_pad <= 64 && K >= 3 * N &&
+                N == int(cfg.hidden_size) && K == int(cfg.intermediate_size)) {
+                // A 128x128 tile leaves most SMs idle on narrow down projections.
+                // Keep the same non-split reduction and validate the smaller tile before use.
+                auto candidate = plan.algo;
+                const uint32_t tile = CUBLASLT_MATMUL_TILE_64x32;
+                const uint32_t stages = CUBLASLT_MATMUL_STAGES_64x5;
+                cublasLtMatmulHeuristicResult_t result{};
+                if (cublasLtMatmulAlgoConfigSetAttribute(&candidate, CUBLASLT_ALGO_CONFIG_TILE_ID,
+                                                        &tile, sizeof(tile)) == CUBLAS_STATUS_SUCCESS &&
+                    cublasLtMatmulAlgoConfigSetAttribute(&candidate, CUBLASLT_ALGO_CONFIG_STAGES_ID,
+                                                        &stages, sizeof(stages)) == CUBLAS_STATUS_SUCCESS &&
+                    cublasLtMatmulAlgoCheck(lt_handle, plan.op_desc, plan.a_desc, plan.b_desc,
+                                            plan.c_desc, plan.c_desc, &candidate, &result) == CUBLAS_STATUS_SUCCESS &&
+                    result.state == CUBLAS_STATUS_SUCCESS && result.workspaceSize <= ws)
+                    plan.algo = candidate;
+            }
+            if (!adapters.max_rank && returned > 1 && tune_X != nullptr && tune_W != nullptr && tune_Y != nullptr) {
                 cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
                 if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
                     const float alpha = 1.0f;
@@ -2966,6 +3023,31 @@ struct Qwen3CudaState {
         ), "cublasLtMatmul(fp8)");
     }
 
+    void project_fp8_rows(const Linear& op, int M, const __nv_bfloat16* X, __nv_bfloat16* Y, bool accumulate) {
+        const int N = op.outputs, K = op.inputs;
+        // Use the same FP8 path for singleton decode and mixed prefill. cuBLASLt
+        // on SM89 uses a scalar activation scale, so apply row scales afterwards.
+        const auto& group = op.adapters;
+        // Shrink and the base projection read the same input and write disjoint buffers.
+        auto fork = group.empty() ? nullptr : GraphEntry::capture_tail(stream);
+        const int padded = (M + 15) & ~15;
+        auto* scales = fp8_row_scales.as<float>();
+        quantize_act_fp8_1blk_kernel<<<padded, 256, 0, stream>>>(
+            X, act_fp8_buf.as<uint8_t>(), scales, K, K, M);
+        check_cuda(cudaGetLastError(), "quantize FP8 rows");
+        // The residual projections (O and down) no longer need the normalized input.
+        auto* raw = accumulate ? normed_buf.as<__nv_bfloat16>() : Y;
+        run_cublas_fp8_prequant(padded, N, K, op.fp8, raw, false);
+        if (!group.empty()) {
+            GraphEntry::capture_sibling(stream, fork, [&] { adapters.shrink(stream, group, M, K, X); });
+            adapters.restore_expand(stream, group, M, N, raw, scales, Y, accumulate);
+            return;
+        }
+        restore_fp8_rows<<<dim3(M, (N + 1023) / 1024), 128, 0, stream>>>(
+            reinterpret_cast<const Bf16x8*>(raw), scales, reinterpret_cast<Bf16x8*>(Y), N / 8, accumulate);
+        check_cuda(cudaGetLastError(), "restore FP8 rows");
+    }
+
     void run_fp8_linear(
         int M, int N, int K,
         const __nv_bfloat16* X,
@@ -3035,7 +3117,7 @@ struct Qwen3CudaState {
         if (adapters.max_rank) {
             moved |= adapters.ids.ensure(T_pad * sizeof(uint32_t));
             moved |= adapters.low.ensure(T_pad * adapters.max_rank * sizeof(float));
-            if (bf16_lora() && cfg.head_dim == 128 && block_size == 16)
+            if (cfg.head_dim == 128 && block_size == 16)
                 moved |= attn_partials.ensure(num_seqs * LORA_SPLITS * cfg.num_attention_heads * sizeof(attention::Partial));
         }
         if (eagle) moved |= eagle->features.ensure(T_pad*3*H*sizeof(__nv_bfloat16));
@@ -3055,6 +3137,8 @@ struct Qwen3CudaState {
         moved |= mlp_act_buf.ensure(T_pad * I * sizeof(__nv_bfloat16));
         if (cfg.use_fp8 != 0) {
             moved |= act_fp8_buf.ensure(std::max<size_t>(T_pad, NS_pad) * max_act_k);
+            if (adapters.max_rank)
+                moved |= fp8_row_scales.ensure(std::max(T_pad, NS_pad) * sizeof(float));
             moved |= d_act_scale.ensure(sizeof(float));
             moved |= d_amax_scratch.ensure(1024 * sizeof(float));
             moved |= d_amax_slots.ensure(static_cast<size_t>(cfg.num_hidden_layers) * 2 * sizeof(uint32_t));
@@ -3081,7 +3165,7 @@ struct Qwen3CudaState {
     template<class Scalar>
     void launch_attention(int l, const StepMetadata& meta, int T, int num_seqs, int max_blocks_stride,
                           const ushort2* image_grid_ptr, int partitions,
-                          const attention::TreePath* paths = nullptr, bool prefill = false) {
+                          const attention::TreePath* paths = nullptr, bool prefill = false, bool has_single_row = true) {
         const auto& lw = layers[l];
         const int NH = cfg.num_attention_heads, NKV = cfg.num_key_value_heads, D = cfg.head_dim;
         dim3 qk_grid(T, NH + NKV);
@@ -3097,20 +3181,22 @@ struct Qwen3CudaState {
         dim3 attn_grid(T, NH);
         // Keep single-token rows on the same reduction tree even in a mixed prefill.
         const size_t tiles64 = (size_t(T) + size_t(num_seqs)*63) / 64;
-        if (bf16_lora() && D == 128 && block_size == 16 && tiles64 <= 65535) {
+        if (adapters.max_rank && D == 128 && block_size == 16 && tiles64 <= 65535) {
             if (T > num_seqs) {
                 attention::paged_prefill<Scalar, 64, 1, true><<<dim3(NH, tiles64), 128, 0, stream>>>(
                     q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
                     meta.starts, meta.contexts, meta.tables, attn_out_buf.as<Scalar>(),
                     num_seqs, NKV, max_blocks_stride);
             }
-            auto* partials = attn_partials.as<attention::Partial>();
-            paged_attention_d128_kernel<Scalar, true><<<dim3(num_seqs, NH, LORA_SPLITS), 128, 0, stream>>>(
-                q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
-                meta.starts, meta.contexts, meta.tables, attn_out_buf.as<Scalar>(),
-                num_seqs, NH, NKV, block_size, max_blocks_stride, partials);
-            attention::merge<<<dim3(NH, num_seqs), 128, 0, stream>>>(
-                partials, meta.contexts, attn_out_buf.as<Scalar>(), LORA_SPLITS, 1, meta.starts);
+            if (has_single_row) {
+                auto* partials = attn_partials.as<attention::Partial>();
+                paged_attention_d128_kernel<Scalar, true><<<dim3(num_seqs, NH, LORA_SPLITS), 128, 0, stream>>>(
+                    q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
+                    meta.starts, meta.contexts, meta.tables, attn_out_buf.as<Scalar>(),
+                    num_seqs, NH, NKV, block_size, max_blocks_stride, partials);
+                attention::merge<<<dim3(NH, num_seqs), 128, 0, stream>>>(
+                    partials, meta.contexts, attn_out_buf.as<Scalar>(), LORA_SPLITS, 1, meta.starts);
+            }
         } else if (paths && partitions > 1) {
             auto* partials = attn_partials.as<attention::Partial>();
             int width = T / num_seqs, ratio = NH / NKV;
@@ -3377,7 +3463,7 @@ struct Qwen3CudaState {
     template<class Scalar>
     void launch_general_forward(int T, int num_seqs, int max_blocks_stride, int NS,
                                 const vision::Batch& media, int partitions = 1, Pass pass = Pass::Normal,
-                                bool skip_sample = false, bool prefill = false) {
+                                bool skip_sample = false, bool prefill = false, bool has_single_row = true) {
         const int H = static_cast<int>(cfg.hidden_size);
         const int I = static_cast<int>(cfg.intermediate_size);
         const int V = static_cast<int>(cfg.vocab_size);
@@ -3415,11 +3501,11 @@ struct Qwen3CudaState {
                 // A single row lets cuBLASLt pick GEMV. Scratch rows are padded to 16.
                 run_cublas_gemm(std::max(T, bf16_lora() ? 16 : 2), op.outputs, op.inputs, input.ptr, op.dense,
                                 output.ptr, residual, adapters.max_rank ? GemmKey::Stable : GemmKey::Prefill);
+                if (!op.adapters.empty())
+                    adapters.apply(stream, op.adapters, T, op.inputs, op.outputs, input, output);
             } else {
                 project(op, T, input, output, residual);
             }
-            if (!op.adapters.empty())
-                adapters.apply(stream, op.adapters, T, op.inputs, op.outputs, input, output);
         };
         media.apply(stream, hidden, H, 0);
         for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
@@ -3430,7 +3516,7 @@ struct Qwen3CudaState {
             project_layer(lw.qkv, normed_buf, qkv_buf);
 
             launch_attention<Scalar>(l, meta, T, num_seqs, max_blocks_stride, media.grid, partitions,
-                                     pass == Pass::Tree ? draft->paths.as<attention::TreePath>() : nullptr, prefill);
+                                     pass == Pass::Tree ? draft->paths.as<attention::TreePath>() : nullptr, prefill, has_single_row);
 
             project_layer(lw.o, attn_out_buf, hidden_buf, true);
 
@@ -3486,7 +3572,7 @@ struct Qwen3CudaState {
     // At most one warp of partitions per head across the batch. For short
     // contexts and larger batches there is already enough parallel work.
     int decode_partitions(int batch, int pages) const {
-        if (bf16_lora() || cfg.head_dim != 128 || block_size != 16 || batch > 8 || pages <= (batch <= 4 ? 8 : 16)) return 1;
+        if (adapters.max_rank || cfg.head_dim != 128 || block_size != 16 || batch > 8 || pages <= (batch <= 4 ? 8 : 16)) return 1;
         return 32 / batch;
     }
 
@@ -3592,13 +3678,13 @@ struct Qwen3CudaState {
                 warm(lw.gate_up, false);
                 warm(lw.down, true);
             }
-        } else if (B >= 3 && !layers.empty()) {
+        } else if ((B >= 3 || adapters.max_rank) && !layers.empty()) {
             const int B_pad = (B + 15) & ~15;
             const CudaLayerWeights& lw = layers[0];
             const uint8_t* tx = act_fp8_buf.as<uint8_t>();
             auto warm_fp8 = [&](const Linear& op, bool residual, __nv_bfloat16* ty) {
                 if ((op.outputs & 15) == 0 && (op.inputs & 15) == 0) {
-                    (void)get_or_create_fp8_plan(B_pad, op.outputs, op.inputs, residual, tx, &op.fp8, ty);
+                    (void)get_or_create_fp8_plan(B_pad, op.outputs, op.inputs, residual && !adapters.max_rank, tx, &op.fp8, ty);
                 }
             };
             // All B in 3..16 share M_pad=16; B in 17..32 share M_pad=32 -> auto-tunes ONLY twice total!
@@ -4006,6 +4092,7 @@ struct Qwen3CudaState {
 
         std::vector<uint8_t> vision_seqs;
         uint32_t max_ctx_len = 0, max_q_len = 0;
+        bool has_single_seq = false;
         for (size_t s = 0; s < num_seqs; ++s) {
             uint32_t qs = query_starts_ptr[s];
             uint32_t qe = query_starts_ptr[s + 1];
@@ -4013,6 +4100,7 @@ struct Qwen3CudaState {
             if (qe <= qs || qe > token_ids_len) {
                 throw std::runtime_error("invalid query_starts range");
             }
+            has_single_seq |= (q_len == 1);
             uint32_t ctx_len = context_lens_ptr[s];
             if (ctx_len < q_len || ctx_len > cfg.max_seq_len || ctx_len > total_kv_slots) {
                 throw std::runtime_error("invalid context_len");
@@ -4312,7 +4400,7 @@ struct Qwen3CudaState {
             prepare_step_penalties();
             auto pass = prime ? Pass::Prime : Pass::Normal;
             if (use_exl3) launch_general_forward<__half>(T, num_seqs, stride, NS, media, 1, pass, defer_sample);
-            else launch_general_forward<__nv_bfloat16>(T, num_seqs, stride, NS, media, 1, pass, defer_sample, bf16_prefill);
+            else launch_general_forward<__nv_bfloat16>(T, num_seqs, stride, NS, media, 1, pass, defer_sample, bf16_prefill, has_single_seq);
         }
 
         if (defer_sample && NS > 0) {

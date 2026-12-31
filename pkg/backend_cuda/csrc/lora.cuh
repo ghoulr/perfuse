@@ -55,48 +55,158 @@ struct Slice {
 struct Group {
     Slice slices[3]{};
     int count = 0, pitch = 0, width = 0, rank = 0;
+    bool aligned = true;
     bool empty() const { return !count; }
 };
 
-__global__ void shrink(Group group, const uint32_t* ids, const BF* x, float* low, int in) {
-    int row = blockIdx.x;
+__global__ void shrink_small(Group group, const uint32_t* __restrict__ ids,
+                             const BF* __restrict__ x, float* __restrict__ low, int in) {
+    const int row = blockIdx.x;
     const Slice s = group.slices[blockIdx.z];
     const Factors f = s.weights[ids[row]];
-    x += size_t(row) * in;
+    const BF* __restrict__ xr = x + size_t(row) * in;
     for (int r = blockIdx.y; r < f.rank; r += gridDim.y) {
-        const BF* a = f.a + r * in;
-        float sum = 0;
+        const BF* __restrict__ a = f.a + size_t(r) * in;
+        float sum = 0.0f;
         int j = threadIdx.x;
         // Issue independent loads in groups without changing the FP32 reduction order.
         for (; j + 7 * 32 < in; j += 8 * 32) {
+            float xv[8], av[8];
             #pragma unroll
-            for (int k = 0; k < 8; ++k)
-                sum = fmaf(float(x[j + k * 32]), float(a[j + k * 32]), sum);
+            for (int k = 0; k < 8; ++k) {
+                xv[k] = float(__ldg(xr + j + k * 32));
+                av[k] = float(__ldg(a + j + k * 32));
+            }
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) sum = fmaf(xv[k], av[k], sum);
         }
-        for (; j < in; j += 32) sum = fmaf(float(x[j]), float(a[j]), sum);
+        for (; j < in; j += 32) sum = fmaf(float(__ldg(xr + j)), float(__ldg(a + j)), sum);
         sum = warp_reduce_sum(sum);
         if (!threadIdx.x) low[size_t(row) * group.pitch + s.first + r] = sum;
     }
 }
 
-__global__ void expand(Group group, const uint32_t* ids, const float* low, BF* y, int stride) {
-    int row = blockIdx.x;
-    int col = blockIdx.y * blockDim.x + threadIdx.x;
+// Reuse each input across four ranks and each factor across four prompt rows.
+// The tile is local to one adapter. Mixed tiles use the same reduction per row.
+template<int Rows, int Ranks>
+__device__ __forceinline__ void shrink_tile(const BF* x, const BF* a, float* low, int in, int pitch) {
+    float sums[Rows][Ranks] = {};
+    auto accumulate = [&](int j) {
+        #pragma unroll
+        for (int m = 0; m < Rows; ++m) {
+            const float v = float(x[size_t(m) * in + j]);
+            #pragma unroll
+            for (int r = 0; r < Ranks; ++r)
+                sums[m][r] = fmaf(v, float(a[r * in + j]), sums[m][r]);
+        }
+    };
+    int j = threadIdx.x;
+    for (; j + 3 * 32 < in; j += 4 * 32) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) accumulate(j + k * 32);
+    }
+    for (; j < in; j += 32) accumulate(j);
+    #pragma unroll
+    for (int m = 0; m < Rows; ++m) {
+        #pragma unroll
+        for (int r = 0; r < Ranks; ++r) {
+            float sum = warp_reduce_sum(sums[m][r]);
+            if (!threadIdx.x) low[size_t(m) * pitch + r] = sum;
+        }
+    }
+}
+
+__global__ void shrink_tiled(Group g, const uint32_t* ids, const BF* __restrict__ x,
+                             float* __restrict__ low, int rows, int in) {
+    const Slice s = g.slices[blockIdx.z];
+    const int row = blockIdx.x, first = row & ~3;
+    const int r = (blockIdx.y * blockDim.y + threadIdx.y) * 4;
+    const Factors f = s.weights[ids[row]];
+    if (r >= f.rank) return;
+    const BF* src = x + size_t(row) * in;
+    float* dst = low + size_t(row) * g.pitch + s.first + r;
+    const BF* a = f.a + size_t(r) * in;
+    // Only the first row computes a shared tile. Mixed rows run independently
+    // so a single adapter boundary cannot serialize the end of the grid.
+    if (r + 4 > f.rank) {
+        for (int k = 0; k < f.rank - r; ++k)
+            shrink_tile<1, 1>(src, a + k * in, dst + k, in, g.pitch);
+    } else if (first + 4 <= rows && ids[first] == ids[first+1] &&
+               ids[first] == ids[first+2] && ids[first] == ids[first+3]) {
+        if (row == first) shrink_tile<4, 4>(src, a, dst, in, g.pitch);
+    } else {
+        shrink_tile<1, 4>(src, a, dst, in, g.pitch);
+    }
+}
+
+template<int Width>
+struct alignas(Width * sizeof(BF)) Pack {
+    BF values[Width];
+};
+
+template<int Width>
+__device__ __forceinline__ void apply_delta(Pack<Width>& result, const Factors& f,
+                                            const float* __restrict__ low, int width, int col) {
+    float sum[Width] = {};
+    auto accumulate = [&](int r) {
+        const auto b = *reinterpret_cast<const Pack<Width>*>(f.bt + size_t(r) * width + col);
+        #pragma unroll
+        for (int k = 0; k < Width; ++k) sum[k] = fmaf(low[r], float(b.values[k]), sum[k]);
+    };
+    int r = 0;
+    for (; r + 7 < f.rank; r += 8) {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) accumulate(r + k);
+    }
+    for (; r < f.rank; ++r) accumulate(r);
+    #pragma unroll
+    for (int k = 0; k < Width; ++k)
+        result.values[k] = BF(fmaf(sum[k], f.scale, float(result.values[k])));
+}
+
+template<int Width>
+__global__ void expand(Group group, const uint32_t* __restrict__ ids, const float* __restrict__ low,
+                       BF* __restrict__ y, int stride) {
+    const int row = blockIdx.x;
+    const int col = (blockIdx.y * blockDim.x + threadIdx.x) * Width;
     const Slice s = group.slices[blockIdx.z];
     if (col >= s.width) return;
     const Factors f = s.weights[ids[row]];
     if (!f.rank) return;
-    low += size_t(row) * group.pitch + s.first;
-    float sum = 0;
-    int r = 0;
-    for (; r + 7 < f.rank; r += 8) {
-        #pragma unroll
-        for (int k = 0; k < 8; ++k)
-            sum = fmaf(low[r+k], float(f.bt[(r+k)*s.width + col]), sum);
+    auto* dst = reinterpret_cast<Pack<Width>*>(y + size_t(row) * stride + s.offset + col);
+    Pack<Width> result = *dst;
+    apply_delta<Width>(result, f, low + size_t(row) * group.pitch + s.first, s.width, col);
+    *dst = result;
+}
+
+// Fuses FP8 row-scale restore, optional residual add, and LoRA expand across
+// the full output width while keeping the intermediate BF16 rounding unchanged.
+template<int Width, bool Residual>
+__global__ void restore_expand_kernel(Group group, const uint32_t* __restrict__ ids,
+                                      const float* __restrict__ low, const BF* raw,
+                                      const float* __restrict__ scales, BF* y, int out) {
+    const int row = blockIdx.x;
+    const int col = (blockIdx.y * blockDim.x + threadIdx.x) * Width;
+    if (col >= out) return;
+    const size_t idx = size_t(row) * out + col;
+    Pack<Width> result = *reinterpret_cast<const Pack<Width>*>(raw + idx);
+    const float scale = scales[row];
+    Pack<Width> add{};
+    if constexpr (Residual) add = *reinterpret_cast<const Pack<Width>*>(y + idx);
+    #pragma unroll
+    for (int k = 0; k < Width; ++k)
+        result.values[k] = BF(fmaf(float(result.values[k]), scale, float(add.values[k])));
+
+    for (int i = 0; i < group.count; ++i) {
+        const Slice s = group.slices[i];
+        if (col < s.offset || col >= s.offset + s.width) continue;
+        const Factors f = s.weights[ids[row]];
+        if (f.rank)
+            apply_delta<Width>(result, f, low + size_t(row) * group.pitch + s.first,
+                               s.width, col - s.offset);
+        break;
     }
-    for (; r < f.rank; ++r) sum = fmaf(low[r], float(f.bt[r*s.width + col]), sum);
-    BF& dst = y[size_t(row) * stride + s.offset + col];
-    dst = BF(fmaf(sum, f.scale, float(dst)));
+    *reinterpret_cast<Pack<Width>*>(y + idx) = result;
 }
 
 struct Adapters {
@@ -193,15 +303,42 @@ struct Adapters {
         group.slices[group.count++] = {factors.back().as<Factors>(), offset, out, group.pitch};
         group.pitch += pitch;
         group.width = std::max(group.width, out);
+        group.aligned &= (out | offset) % 8 == 0;
         group.rank = std::max(group.rank, pitch);
         max_rank = std::max(max_rank, group.pitch);
     }
 
+    void shrink(cudaStream_t stream, const Group& g, int rows, int in, const BF* x) const {
+        if (rows > 32 && g.rank >= 4 && g.rank <= 65535 * 8) {
+            shrink_tiled<<<dim3(rows, (g.rank+7)/8, g.count), dim3(32, 2), 0, stream>>>(
+                g, ids.as<uint32_t>(), x, low.as<float>(), rows, in);
+        } else {
+            shrink_small<<<dim3(rows, std::min(g.rank, 65535), g.count), 32, 0, stream>>>(
+                g, ids.as<uint32_t>(), x, low.as<float>(), in);
+        }
+        check_cuda(cudaGetLastError(), "LoRA shrink");
+    }
+
+    void restore_expand(cudaStream_t stream, const Group& g, int rows, int out,
+                        const BF* raw, const float* scales, BF* y, bool residual) const {
+        const bool packed = g.aligned && out % 8 == 0;
+        const int threads = rows <= 16 ? 32 : 128;
+        const int tile = threads * (packed ? 8 : 1);
+        const dim3 grid(rows, (out + tile - 1) / tile);
+        auto kernel = residual ? (packed ? restore_expand_kernel<8, true> : restore_expand_kernel<1, true>)
+                               : (packed ? restore_expand_kernel<8, false> : restore_expand_kernel<1, false>);
+        kernel<<<grid, threads, 0, stream>>>(g, ids.as<uint32_t>(), low.as<float>(), raw, scales, y, out);
+        check_cuda(cudaGetLastError(), "FP8 LoRA restore/expand");
+    }
+
     void apply(cudaStream_t stream, const Group& g, int rows, int in, int out,
                const DeviceBuf& x, DeviceBuf& y) const {
-        shrink<<<dim3(rows, std::min(g.rank, 65535), g.count), 32, 0, stream>>>(
-            g, ids.as<uint32_t>(), x.as<BF>(), low.as<float>(), in);
-        expand<<<dim3(rows, (g.width+255)/256, g.count), 256, 0, stream>>>(
+        shrink(stream, g, rows, in, x.as<BF>());
+        const bool packed = g.aligned && out % 8 == 0;
+        const int threads = rows <= 16 ? 32 : 128;
+        const int tile = threads * (packed ? 8 : 1);
+        auto kernel = packed ? expand<8> : expand<1>;
+        kernel<<<dim3(rows, (g.width+tile-1)/tile, g.count), threads, 0, stream>>>(
             g, ids.as<uint32_t>(), low.as<float>(), y.as<BF>(), out);
         check_cuda(cudaGetLastError(), "LoRA projection");
     }

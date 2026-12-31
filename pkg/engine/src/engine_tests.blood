@@ -10994,3 +10994,44 @@ test "LoRA sequences bypass speculative rounds and grouped prefill, and submit_s
         }
     }
 }
+
+test "mixed LoRA prefill keeps the text before an image intact across a batch boundary" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32, media_ready: false })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
+        let model = test_model(64u32, 16u32, 256u32, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = Config { prefix_caching: false, max_concurrent: 3u32, max_num_batched_tokens: 8u32 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let a = std.sync.Channel.new<TokenEvent>(8u64)
+        let b = std.sync.Channel.new<TokenEvent>(8u64)
+        let c = std.sync.Channel.new<TokenEvent>(8u64)
+        let greedy = core.SamplingParams.greedy()
+        let img = core.Image { bytes: [1u8], rows: 1u32, cols: 1u32, start: 4u32 }
+        enqueue(Request.new(make_prompt(10u32, 6u32), 1u32, greedy, std.sync.Shared.new_atomic<bool>(false),
+            a.sink()), mut d.waiting, mut d.next_id)
+        enqueue(Request.new(make_prompt(30u32, 6u32), 1u32, greedy, std.sync.Shared.new_atomic<bool>(false),
+            b.sink(), [img], .None, [], 1u32), mut d.waiting, mut d.next_id)
+
+        let other = core.Image { bytes: [2u8], rows: 1u32, cols: 1u32, start: 5u32 }
+        enqueue(Request.new(make_prompt(50u32, 6u32), 1u32, greedy, std.sync.Shared.new_atomic<bool>(false),
+            c.sink(), [other], .None, [], 2u32), mut d.waiting, mut d.next_id)
+
+        // Two tokens remain on admission. On the next step, the first prefix
+        // fits but there is only room for four of the next five tokens.
+        let _ = d.step(model, cfg, false)
+        assert d.running.len() == 3u64 && d.running[1].num_computed == 0u32 && d.running[2].num_computed == 0u32
+        let _ = d.step(model, cfg, false)
+        assert d.running[d.running.len() - 2u64].num_computed == 4u32
+        assert d.running[d.running.len() - 1u64].num_computed == 0u32
+        let _ = d.step(model, cfg, false)
+        assert d.running[d.running.len() - 1u64].num_computed == 5u32
+        std.sync.Shared.with_mutex(st, { mut s => s.media_ready = true })
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let _ = collect_events(move a)
+        let _ = collect_events(move b)
+        let _ = collect_events(move c)
+        assert cache_num_free(d.cache) == 64u64
+    }
+}

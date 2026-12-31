@@ -505,6 +505,7 @@ struct Encoder {
     std::atomic<int> high_water{0};
     size_t attn_headroom_smem = 0;
     std::unordered_map<uint64_t, GraphEntry> graphs;
+    std::unordered_set<uint64_t> seen_shapes;
 
     static constexpr int large_tile_rows = 4096;
     static constexpr int attn_head_group = 4;
@@ -953,17 +954,14 @@ struct Encoder {
         }
     }
 
-    void launch_graph(int rows, int cols, bf16* x, bf16* y, bf16* work, bf16* dst) {
-        // Worker::submit bounds each grid dimension to 16384.
-        uint64_t key = (uint64_t(active_adapter) << 32) | (uint64_t(rows) << 16) | uint32_t(cols);
+    template<class Run>
+    void launch_graph(uint64_t key, Run&& run) {
         auto it = graphs.find(key);
         if (started) trace_path = it == graphs.end() ? "capture" : "replay";
         if (it == graphs.end()) {
             // Destroying a graph does not cancel prior asynchronous launches.
             if (graphs.size() == 16) graphs.erase(graphs.begin());
-            auto entry = GraphEntry::capture(stream, [&] {
-                run_transformer(rows, cols, x, y, work, dst);
-            });
+            auto entry = GraphEntry::capture(stream, run);
             it = graphs.emplace(key, std::move(entry)).first;
         }
         check_cuda(cudaGraphLaunch(it->second.exec, stream), "launch vision graph");
@@ -981,13 +979,42 @@ struct Encoder {
     // Additional stream allocations for the next transformer pass. JPEG decoder
     // buffers and system allocations are covered separately by the device reserve.
     size_t workspace_growth(int n) const {
-        if (n > 8192) return (size_t(n) * hidden + large_work_elems(n)) * sizeof(bf16);
-        if (n <= high_water) return 0;
-        return (small_workspace(n) + size_t(n / 4) * output * planes) * sizeof(bf16);
+        const int capacity = high_water;
+        if (n > 8192)
+            return fits_large(n, capacity) ? 0 : (size_t(n) * hidden + large_work_elems(n)) * sizeof(bf16);
+        return n <= capacity ? 0 : storage_elems(n) * sizeof(bf16);
     }
 
     size_t small_workspace(int n) const {
         return size_t(n) * (2 * hidden + std::max({1536, intermediate, 3 * hidden}));
+    }
+
+    size_t storage_elems(int n) const {
+        return small_workspace(n) + size_t(n / 4) * output * planes;
+    }
+
+    // Keep the original large-image tiling and reuse captured addresses only
+    // when image, workspace and output all fit in the existing allocation.
+    bool fits_large(int n, int capacity) const {
+        return !staging.bytes && align128(size_t(n) * hidden) + large_work_elems(n)
+             + size_t(n / 4) * output * planes <= storage_elems(capacity);
+    }
+
+    void large_layers(int rows, int cols, bf16* x, bf16* w, bf16* dst, bool throttle) {
+        const int n = rows * cols * 4;
+        constexpr int tile = large_tile_rows;
+        const size_t tile_elems = size_t(tile) * hidden;
+        add_position<<<n, 256, 0, stream>>>(x, positions.as<bf16>(), side, hidden, rows, cols);
+        uint32_t level = 0;
+        LaunchWindow window;
+        for (uint32_t i = 0; i < cfg.depth; ++i) {
+            if (throttle) window.advance(stream);
+            grouped_attention(blocks[i], n, cols, x, w);
+            chunked_mlp(blocks[i], n, x, w);
+            if (level < cfg.deepstack_count && i == cfg.deepstack[level]) {
+                merge(++level, n, x, w, w + tile_elems, dst, tile);
+            }
+        }
     }
 
     void encode_large(const uint8_t* bytes, size_t length, Features& features, size_t outputs) {
@@ -1012,17 +1039,7 @@ struct Encoder {
             auto* w = work.as<bf16>();
             constexpr size_t patches = size_t(tile) * 1536;
             decode_patches(bytes, length, rows, cols, w, w + patches, (count - patches) * sizeof(bf16), x);
-            add_position<<<n, 256, 0, stream>>>(x, positions.as<bf16>(), side, hidden, rows, cols);
-            uint32_t level = 0;
-            LaunchWindow window;
-            for (uint32_t i = 0; i < cfg.depth; ++i) {
-                window.advance(stream);
-                grouped_attention(blocks[i], n, cols, x, w);
-                chunked_mlp(blocks[i], n, x, w);
-                if (level < cfg.deepstack_count && i == cfg.deepstack[level]) {
-                    merge(++level, n, x, w, w + tile_elems, features.data, tile);
-                }
-            }
+            large_layers(rows, cols, x, w, features.data, true);
         }
         // Single-plane models can reuse the attention allocation for the final output.
         if (planes == 1) allocate_output();
@@ -1046,10 +1063,12 @@ struct Encoder {
         // Captured pointers stay valid across submissions. Replacement and
         // release are ordered after earlier launches on the media stream.
         if (plans.size() >= 256) plans.clear();
-        if (n <= 8192) {
+        const bool large = n > 8192;
+        if (large && !fits_large(n, high_water)) {
+            encode_large(bytes, length, *features, outputs);
+        } else {
             check_cuda(cudaMallocAsync(&features->data, outputs*sizeof(bf16), stream), "allocate vision features");
-            size_t capacity = small_workspace(n);
-            if (n > high_water) {
+            if (!large && n > high_water) {
                 graphs.clear();
                 storage = std::make_unique<Scratch>(stream, workspace_growth(n));
                 high_water = n;
@@ -1057,13 +1076,34 @@ struct Encoder {
             auto* x = storage->as<bf16>();
             auto* y = x + width;
             auto* activation = y + width;
-            auto* dst = x + capacity;
-            decode_patches(bytes, length, rows, cols, activation, x, 2 * width * sizeof(bf16));
-            launch_graph(rows, cols, x, y, activation, dst);
-            check_cuda(cudaMemcpyAsync(features->data, dst, outputs*sizeof(bf16), cudaMemcpyDeviceToDevice, stream),
-                       "publish vision features");
-        } else {
-            encode_large(bytes, length, *features, outputs);
+            auto* work = x + align128(width);
+            auto* dst = x + storage_elems(high_water) - outputs;
+            if (large) {
+                constexpr size_t patches = size_t(large_tile_rows) * 1536;
+                decode_patches(bytes, length, rows, cols, work, work + patches,
+                               (large_work_elems(n) - patches) * sizeof(bf16), x);
+            } else {
+                decode_patches(bytes, length, rows, cols, activation, x, 2 * width * sizeof(bf16));
+            }
+            auto run = [&](bf16* out, bool eager) {
+                if (large) {
+                    large_layers(rows, cols, x, work, out, eager);
+                    merge(0, n, x, work, work + size_t(large_tile_rows) * hidden, out, large_tile_rows);
+                } else {
+                    run_transformer(rows, cols, x, y, activation, out);
+                }
+            };
+            const uint64_t key = (uint64_t(active_adapter) << 32) | (uint64_t(rows) << 16) | uint32_t(cols);
+            // Capture only repeated shapes. One-off images can write the final planes directly.
+            if (seen_shapes.size() >= 256) seen_shapes.clear();
+            if (!graphs.count(key) && seen_shapes.insert(key).second) {
+                if (started) trace_path = "eager";
+                run(features->data, true);
+            } else {
+                launch_graph(key, [&] { run(dst, false); });
+                check_cuda(cudaMemcpyAsync(features->data, dst, outputs*sizeof(bf16), cudaMemcpyDeviceToDevice, stream),
+                           "publish vision features");
+            }
         }
         check_cuda(cudaGetLastError(), "encode vision features");
         check_cuda(cudaEventRecord(ready, stream), "record vision event");

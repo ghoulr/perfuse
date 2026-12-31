@@ -2811,6 +2811,15 @@ priv fn plan_waiting_forks(
     }
 }
 
+// A partial text prefix changes the attention reduction for the same LoRA prompt.
+// Defer only behind other prefill work so the first eligible request can progress.
+priv fn defer_lora_prefix(
+    s: SeqState, start: u64, take: u64, active_prefill: bool, cache: EngineCache, cfg: Config,
+) -> bool {
+    active_prefill && start == 0u64 && s.adapter_id != 0u32 && !cache.prefix_enabled &&
+        !s.images.is_empty() && take < s.images[0].start.to_u64() && s.images[0].start <= cfg.max_num_batched_tokens
+}
+
 priv fn schedule_running(
     mut running: Vec<SeqState>,
     mut waiting: Vec<SeqState>,
@@ -2824,7 +2833,8 @@ priv fn schedule_running(
     first_admissible: Option<u64>,
 ) needs { core.ModelRunner, Notifier } {
     let victims = Vec.new_linear<SeqState>()
-    let prefill = prefill_budget(running, mut waiting, first_admissible, capacity, cfg, admit_limit, budget, cache)
+    let initial_prefill = prefill_budget(running, mut waiting, first_admissible, capacity, cfg, admit_limit, budget, cache)
+    let prefill = initial_prefill
     let i = 0u64
     while i < running.len() && budget > 0u64 {
         let start = running[i].num_computed.to_u64()
@@ -2837,7 +2847,7 @@ priv fn schedule_running(
             let max_take = std.num.min(running[i].all_tokens.len() - start, std.num.min(budget, prefill))
             plan_prefill_step_tokens(running[i], start, running[i].cached_tokens, max_take, cache)
         }
-        if take == 0u64 {
+        if take == 0u64 || (!decode && defer_lora_prefix(running[i], start, take, prefill < initial_prefill, cache, cfg)) {
             i += 1u64
             continue
         }
@@ -3026,7 +3036,9 @@ priv fn admit_waiting(
                     s.next_image_idx = 0u64
                 }
                 if s.next_image_idx == 0u64 { apply_multimodal_plan(mut s, start, mut cache) }
-                take = ready_chunk(mut s, start, take, mut cache, model)
+                take = if defer_lora_prefix(s, start, take, active_prefill, cache, cfg) {
+                    0u64
+                } else { ready_chunk(mut s, start, take, mut cache, model) }
             }
             if fits && (take == 0u64 || alloc_blocks_for_seq(mut s, start + take, mut cache, model)) {
                 let seed_err: Option<str> = try {
