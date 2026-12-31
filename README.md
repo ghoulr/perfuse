@@ -177,6 +177,31 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
 
 显存紧张时可用 `--image-max-pixels 2097152` 限制单张送入视觉编码器的分辨率（默认 `0` 表示沿用模型上限；以 4K 图为例，默认约 8,160 图像 token，设此上限后降至约 1,980 token）。
 
+### 显式缓存断点和预热
+
+同一份图片或文档要回答多个问题时，可以把固定内容放在前面，在最后一个固定内容块上设置 `prompt_cache_breakpoint`。以下请求复用上面的 `--image-dir` 配置，先预热图片，再提问。
+
+```sh
+for question in '' '请提取发票金额'; do
+  jq -n --arg question "$question" '{
+    model: "qwen4-35b-a3b",
+    messages: [{role: "user", content: ([
+      {type: "image_url", image_url: {url: "photo.jpg"}, prompt_cache_breakpoint: {mode: "explicit"}}
+    ] + (if $question == "" then [] else [{type: "text", text: $question}] end))}],
+    max_tokens: (if $question == "" then 0 else 64 end)
+  }' | curl -fsS http://127.0.0.1:8000/v1/chat/completions \
+    -H 'Content-Type: application/json' --data-binary @-
+done
+```
+
+- `/v1/chat/completions` 的 `text` 和 `image_url` 块都可标记。断点覆盖从输入开头到该块末尾的完整前缀，包括模板、工具定义和图片。后续仍传完整输入，保持需要复用的部分一致。用 `usage.prompt_tokens_details.cached_tokens` 查看实际复用量。
+- 可以标记多处。调度器优先在下一个标记处保存状态，跳过此前的可选检查点。已有更长命中时直接复用。最后一个标记之后以及未标记的请求沿用自动策略。Qwen3 相邻文本块经过 BPE 合并后，若标记落在单个 token 内部则忽略该标记，保持分词结果不变。
+- `/v1/chat/completions` 和 `/v1/completions` 都支持 `max_tokens: 0`。服务端完成输入预填后返回 `finish_reason: "length"` 和 `completion_tokens: 0`，不采样。可以异步发起预热。等预热完成再提问，可避免与尚未完成的计算竞争。预热也消耗计算资源，前文尚未确定时可能产生额外预填。
+- 断点不锁定资源。是否保留取决于缓存容量和资源压力，无固定 TTL。关闭前缀缓存时仍执行预填，结果不会跨请求保留。
+- 显式断点可能改变预填分块。量化模型即使使用 `temperature: 0`，不同分块下的输出也可能不同。验证缓存恢复的结果时，请在冷启动和预热两组请求中使用相同的断点。
+
+即使图前内容发生变化，同一图片仍可按内容指纹和网格尺寸复用 GPU 视觉特征，语言模型按新上下文重新预填。启动时，服务端为并发工作池和视觉工作区预估余量，再用剩余显存确定图片特征缓存上限。显存信息不可用或余量不足时沿用 512 MiB 上限。特征按需分配，显存紧张时优先回收闲置特征。
+
 ### 工具调用与结构化输出
 
 `/v1/chat/completions` 支持：

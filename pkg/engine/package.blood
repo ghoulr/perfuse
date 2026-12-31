@@ -8,5 +8,6 @@ Package {
     ]
     test_deps: [
         Dep { name: "tokenizer" }
+        Dep { name: "verify", source: .Blood }
     ]
 }

@@ -5723,6 +5723,8 @@ test "overlapped EOS, cancellation, and immediate admit termination preserve sin
             cancel.share(), ch_c.sink()), mut d.waiting, mut d.next_id)
         prefill_ch(ch_c, 5u32)
         assert !d.step(model, cfg)
+        assert d.running[0].in_pending_ticket && !d.running[0].pending_finish && d.running[0].sample_slot < 0
+        assert !d.step(model, cfg)
         assert d.running.len() == 1u64 && d.running[0].pending_finish && d.running[0].resources_released
         std.sync.Shared.with<std.sync.Atomic<bool>, ()>(cancel, { a => a.store(true, std.sync.Ordering.Release) })
         assert !d.step(model, cfg) && d.idle() && cache_num_free(d.cache) == 8u64
@@ -9540,10 +9542,11 @@ priv fn TestDriver.run_single(
     max_new: u32,
     move images: Vec<core.Image> = [],
     sampling: core.SamplingParams = core.SamplingParams.greedy(),
+    move breakpoints: Vec<u64> = [],
 ) -> (Vec<u32>, u64) needs { core.ModelRunner, Notifier } {
     let ch = std.sync.Channel.new<TokenEvent>(32u64)
     enqueue(Request.new(move prompt, max_new, sampling,
-        std.sync.Shared.new_atomic<bool>(false), ch.sink(), move images), mut d.waiting, mut d.next_id)
+        std.sync.Shared.new_atomic<bool>(false), ch.sink(), move images, .None, [], move breakpoints), mut d.waiting, mut d.next_id)
     while !d.idle() { let _ = d.step(model, cfg, false) }
     let (toks, fin, cached) = collect_events_with_cache(move ch)
     assert fin == .Some(.Length)
@@ -10620,4 +10623,200 @@ test "saturated Host checkpoint pool preserves multi-turn returns across short a
     assert std.sync.Shared.with_mutex(st, { s =>
         s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty()
     })
+}
+
+test "prefill-only publishes exact multimodal breakpoints and reuses only the matching prefix" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
+        let model = test_qwen4_model(32, 4, 128, false, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = Config { max_concurrent: 1, host_cache_tokens: 0, max_num_batched_tokens: 5 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        // The image ends at 8, followed by vision_end at 9 and a second boundary at 11.
+        for (turn, expected) in [(0u32, 0u64), (0, 13), (1, 13), (2, 11), (3, 9)] {
+            let prompt: Vec<u32> = [5, 6, 3, 3, 3, 3, 3, 3, 7, 8, 9, 10, 11]
+            if turn == 1 { prompt.push(12) }
+            if turn == 2 { prompt[11] = 20 }
+            if turn == 3 { prompt[9] = 21 }
+            let image = core.Image { bytes: [1, 2], rows: 2, cols: 3, start: 2 }
+            let ch = std.sync.Channel.new<TokenEvent>(4)
+            let limit = if turn == 0 { 0u32 } else { 1u32 }
+            enqueue(Request.new(prompt, limit, core.SamplingParams.greedy(),
+                std.sync.Shared.new_atomic<bool>(false), ch.sink(), [image], .None, [4], [9, 11]),
+                mut d.waiting, mut d.next_id)
+            while !d.idle() { let _ = d.step(model, cfg) }
+            let (tokens, finish, cached) = collect_events_with_cache(move ch)
+            assert finish == .Some(.Length) && tokens.len() == limit.to_u64()
+            assert cached == expected
+            if turn == 0 {
+                evict_vision_cache(mut d, model)
+                assert std.sync.Shared.with_mutex(st, { s =>
+                    s.total_query_tokens == 13 && s.ckpt_saves == 3 && s.seq_rng_step.is_empty()
+                })
+            }
+        }
+        assert std.sync.Shared.with_mutex(st, { s => s.encode_image_calls == 1 })
+    }
+}
+
+test "explicit prefill stops visit precisely the requested boundaries after any restored prefix" {
+    verify.property(seed: 42, trials: 512) { mut t =>
+        let n = t.uint_span(2, 128)
+        let restored = t.pick(n)
+        let budget = t.uint_span(1, n)
+        let points: Vec<u64> = []
+        let expected: Vec<u64> = []
+        for i in 1u64..n {
+            if t.draw<bool>() {
+                points.push(i)
+                if i > restored { expected.push(i) }
+            }
+        }
+        let visited: Vec<u64> = []
+        let pos = restored
+        while pos < n {
+            let next = next_breakpoint(points.view_of(), pos, n)
+            let stop = if next == 0 { n } else { next }
+            pos += std.num.min(budget, stop - pos)
+            if pos == next { visited.push(pos) }
+        }
+        visited == expected
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum WarmStep { Proceed, FailCollect, Cancel }
+
+@derive(Copy)
+priv struct WarmModel {}
+
+// Replay the real overlapped scheduler. Three tickets end at 5, 9 and 13.
+// Only a successful collect may make that ticket's state visible.
+priv fn warm_invariant(trace: [WarmStep]) -> bool fails { core.EngineError } {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 4 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
+        let model = test_qwen4_model(16, 4, 64, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = Config { max_concurrent: 1, host_cache_tokens: 0, max_num_batched_tokens: 16 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let ch = std.sync.Channel.new<TokenEvent>(4)
+        defer std.sync.Channel.release(move ch)
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let ids = make_prompt(5, 13)
+        let units: Vec<kv.CacheUnit> = []
+        for id in ids { units.push(.Text { token_id: id }) }
+        enqueue(Request.new(ids, 0, core.SamplingParams.greedy(), cancel.share(), ch.sink(), [], .None, [], [5, 9]),
+            mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg)
+        let committed = 0u64
+        for op in trace {
+            if op == .FailCollect { std.sync.Shared.with_mutex(st, { mut s => s.fail_collect = true }) }
+            if op == .Cancel { set_cancel_flag(cancel) }
+            let _ = d.step(model, cfg)
+            if op != .FailCollect { committed += 1 }
+        }
+        let hit = d.cache.radix.peek_matched_tokens(units.view_of(), true, .ExactAllowed)
+        let expected = [0u64, 5, 9, 13][committed]
+        if hit > expected { return false }
+        let last = if trace.is_empty() { WarmStep.Proceed } else { trace[trace.len() - 1] }
+        if last == .Cancel { return d.idle() && ch.try_recv() is .Err(.Closed) }
+        if last == .FailCollect {
+            return d.idle() && ch.try_recv() is .Ok(.Failed { .. }) && ch.try_recv() is .Err(.Closed)
+        }
+        if hit != expected { return false }
+        if committed < 3 {
+            return !d.idle() && d.running[0].sample_slot < 0 && ch.try_recv() is .Err(.Empty)
+        }
+        d.idle() && ch.try_recv() is .Ok(.Done { reason: .Length, completion_tokens: 0, .. }) &&
+            ch.try_recv() is .Err(.Closed)
+    }
+}
+
+impl verify.Model<Vec<WarmStep>, WarmStep> for WarmModel {
+    fn init(_m: Self, mut out: Vec<Vec<WarmStep>>) { out.push([]) }
+    fn actions(_m: Self, trace: Vec<WarmStep>, mut out: Vec<WarmStep>) {
+        if trace.len() < 3 && (trace.is_empty() || trace[trace.len() - 1] == .Proceed) {
+            out.push(.Proceed)
+            out.push(.Cancel)
+            out.push(.FailCollect)
+        }
+    }
+    fn step(_m: Self, trace: Vec<WarmStep>, op: WarmStep) -> Option<Vec<WarmStep>> {
+        let next = trace.clone()
+        next.push(op)
+        .Some(next)
+    }
+    fn check(_m: Self, trace: Vec<WarmStep>, mut broken: Vec<verify.FailureId>) {
+        if !(warm_invariant(trace.view_of()) ?? false) {
+            broken.push(verify.FailureId.invariant("prefill_only", .Custom("invalid prefix or terminal event")))
+        }
+    }
+}
+
+test "prefill-only publication and terminal events under cancellation and failed collection" {
+    let model = verify.spec<WarmModel, Vec<WarmStep>, WarmStep>(WarmModel {})
+    let space = model.explore(.{ name: "prefill-only" })
+    assert space.is_exhausted() && space.states_len() == 10
+}
+
+test "elastic image cache growth preserves the projected concurrency and workspace reserve" {
+    verify.property(seed: 503, trials: 256) { mut t =>
+        let lanes = t.uint_span(1, 32)
+        let info = core.WorkingPoolInfo {
+            telemetry_state: t.pick(3).to_u32(), pool_capacity: t.pick(32).to_u32(),
+            free_vram_bytes: t.uint_span(0, 32 * 1073741824),
+            slot_bytes: t.uint_span(0, 536870912), grow_overlap_bytes: t.uint_span(0, 268435456),
+        }
+        let limit = vision_cache_budget(info, lanes.to_u32())
+        let need = slot_required_vram(lanes, info, VISION_PREFER_FREE_VRAM_BYTES - VRAM_MIN_HEADROOM_BYTES) ?? std.u64.MAX
+        if info.telemetry_state == 1 && std.u64.saturating_sub(info.free_vram_bytes, need) > DEFAULT_MAX_VISION_CACHE_BYTES {
+            limit > DEFAULT_MAX_VISION_CACHE_BYTES && limit + need <= info.free_vram_bytes
+        } else {
+            limit == DEFAULT_MAX_VISION_CACHE_BYTES
+        }
+    }
+}
+
+test "explicit and prefill-only requests retain greedy and same-page checkpoints" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
+        let model = test_qwen4_model(256, 16, 2048, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = Config { max_concurrent: 4, host_cache_tokens: 0, max_num_batched_tokens: 256 }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let greedy = core.SamplingParams.greedy()
+
+        // An aligned template extends beyond the first requested boundary.
+        let _ = d.run_single(model, cfg, make_prompt(10, 48), 1)
+        let (_, longer) = d.run_single(model, cfg, make_prompt(10, 96), 1, [], greedy, [32])
+        assert longer == 48
+
+        // A shorter template isolates the prefill under a ChunkStart key.
+        let _ = d.run_single(model, cfg, make_prompt(200, 16), 1)
+        let (_, cold) = d.run_single(model, cfg, make_prompt(200, 48), 0)
+        let (_, warm) = d.run_single(model, cfg, make_prompt(200, 48), 0)
+        assert cold == 0 && warm == 48
+        let (_, isolated) = d.run_single(model, cfg, make_prompt(200, 96), 1, [], greedy, [32])
+        assert isolated == 48
+
+        // Extending an unshared tail must preserve or publish the requested point on that page.
+        for point in [85u64, 87u64] {
+            let fresh = TestDriver.new(model, cfg)?
+            defer TestDriver.close(move fresh, model)
+            let _ = fresh.run_single(model, cfg, make_prompt(400, 85), 1, [], greedy, [64])
+            let (_, tail) = fresh.run_single(model, cfg, make_prompt(400, 100), 1, [], greedy, [point])
+            assert tail == 85
+            let fork = make_prompt(400, 100)
+            fork[point] = 999
+            let (_, shared) = fresh.run_single(model, cfg, fork, 1, [], greedy, [point])
+            assert shared == point
+        }
+    }
 }

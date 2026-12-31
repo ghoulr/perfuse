@@ -72,9 +72,15 @@ pub struct ToolCall {
 pub struct PartMessage {
     pub role: str
     pub parts: Vec<ContentPart>
+    /// Zero-based indices in parts, independent of template control tokens.
+    pub break_after: Vec<u64> = []
     pub reasoning: str = ""
     pub tool_calls: Vec<ToolCall> = []
     pub tool_call_id: Option<str> = .None
+}
+
+priv fn part_marked(m: PartMessage, idx: u64) -> bool {
+    !m.break_after.is_empty() && (try m.break_after.binary_search(idx)).is_ok()
 }
 
 @derive(Copy)
@@ -193,21 +199,15 @@ priv fn compute_message_order(messages: [PartMessage], roles: [str]) -> Vec<u64>
     order
 }
 
-priv fn encode_content_parts(parts: [ContentPart], mut out: Vec<u32>) needs { Encoding } {
-    for p in parts {
-        match p {
-            .Text { text } => Encoding.append(text, false, mut out)
-            .Image => Encoding.append(core.image_placeholder(), true, mut out)
-        }
-    }
-}
-
-priv fn encode_assistant_content(parts: [ContentPart], mut out: Vec<u32>) needs { Encoding } {
+priv fn encode_content_parts(
+    msg: PartMessage, mut out: Vec<u32>, mut breakpoints: Vec<u64>, trim: bool = false,
+) needs { Encoding } {
+    let parts = msg.parts.view_of()
     // Trim only outer data-text boundaries, stopping at the first image/control segment.
     let n = parts.len()
     let left_idx = 0u64
     let left_start = 0u64
-    while left_idx < n {
+    while trim && left_idx < n {
         match parts[left_idx] {
             .Image => break
             .Text { text } => {
@@ -223,7 +223,7 @@ priv fn encode_assistant_content(parts: [ContentPart], mut out: Vec<u32>) needs 
 
     let right_end_idx = n
     let right_end = 0u64
-    while right_end_idx > left_idx {
+    while trim && right_end_idx > left_idx {
         let idx = right_end_idx - 1u64
         match parts[idx] {
             .Image => break
@@ -243,7 +243,7 @@ priv fn encode_assistant_content(parts: [ContentPart], mut out: Vec<u32>) needs 
             .Image => Encoding.append(core.image_placeholder(), true, mut out)
             .Text { text } => {
                 let start = if idx == left_idx { left_start } else { 0u64 }
-                let end = if idx + 1u64 == right_end_idx { right_end } else { text.len() }
+                let end = if trim && idx + 1u64 == right_end_idx { right_end } else { text.len() }
                 if start == 0u64 && end == text.len() {
                     Encoding.append(text, false, mut out)
                 } else if start < end {
@@ -251,6 +251,7 @@ priv fn encode_assistant_content(parts: [ContentPart], mut out: Vec<u32>) needs 
                 }
             }
         }
+        if part_marked(msg, idx) { push_prefix_hint(mut breakpoints, out.len()) }
     }
 }
 
@@ -324,6 +325,7 @@ pub fn format_qwen4(
 
     let out: Vec<u32> = []
     let prefix_hints: Vec<u64> = []
+    let breakpoints: Vec<u64> = []
 
     // Leading synthetic system turn carrying reasoning effort and optional tool definitions.
     Encoding.append("<|im_start|>system\n", true, mut out)
@@ -346,7 +348,7 @@ pub fn format_qwen4(
         let role = roles[idx]
         if role == "system" {
             Encoding.append("<|im_start|>system\n", true, mut out)
-            encode_content_parts(m.parts.view_of(), mut out)
+            encode_content_parts(m, mut out, mut breakpoints)
             Encoding.append("<|im_end|>\n", true, mut out)
             if in_leading_system {
                 saw_leading_system = true
@@ -360,11 +362,11 @@ pub fn format_qwen4(
             }
             if role == "user" {
                 Encoding.append("<|im_start|>user\n", true, mut out)
-                encode_content_parts(m.parts.view_of(), mut out)
+                encode_content_parts(m, mut out, mut breakpoints)
                 Encoding.append("<|im_end|>\n", true, mut out)
             } else if role == "tool" {
                 Encoding.append("<|im_start|>tool\n", true, mut out)
-                encode_content_parts(m.parts.view_of(), mut out)
+                encode_content_parts(m, mut out, mut breakpoints)
                 Encoding.append("\n<|im_end|>\n", true, mut out)
             } else {
                 Encoding.append("<|im_start|>assistant\n", true, mut out)
@@ -375,7 +377,7 @@ pub fn format_qwen4(
                     Encoding.append(reasoning_text, false, mut out)
                 }
                 Encoding.append("</think>", true, mut out)
-                encode_assistant_content(m.parts.view_of(), mut out)
+                encode_content_parts(m, mut out, mut breakpoints, true)
                 for tc in m.tool_calls {
                     encode_tool_call(tc, mut out)
                 }
@@ -404,7 +406,7 @@ pub fn format_qwen4(
         }
     }
     trim_terminal_prefix_hints(mut prefix_hints, out.len())
-    EncodedChat { token_ids: move out, prefix_hints: move prefix_hints }
+    EncodedChat { token_ids: move out, breakpoints, prefix_hints: move prefix_hints }
 }
 
 /// Encodes a Qwen4 conversation into token IDs and stable prefix boundary offsets.
