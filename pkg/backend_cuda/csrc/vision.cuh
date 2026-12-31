@@ -439,6 +439,7 @@ struct Affine {
     int in = 0, out = 0;
     const void* host_weight = nullptr;
     size_t weight_bytes = 0;
+    std::unordered_map<uint32_t, DeviceBuf> loras;
 };
 struct Block { Affine norm1, qkv, proj, norm2, up, down; };
 struct Merger { Affine norm, up, down; };
@@ -487,6 +488,9 @@ struct Encoder {
     DeviceBuf positions;
     std::vector<Block> blocks;
     Merger mergers[4];
+    std::unordered_map<std::string, Affine*> lora_targets;
+    std::unordered_set<uint32_t> lora_adapters;
+    uint32_t active_adapter = 0;
 
     nvjpegJpegDecoder_t decoder = nullptr;
     nvjpegDecodeParams_t params = nullptr;
@@ -578,6 +582,7 @@ struct Encoder {
         // text projections use EXL3 and never touch a dense plan.
         dense_plan(plans, lt, workspace, CUDA_R_16BF, {4, patch.out, patch.in, false, GemmKey::Bias}, patch.bias.ptr);
         positions = model.take_weight(root + "pos_embed.weight", {side * side, hidden});
+        blocks.reserve(cfg.depth);
         for (uint32_t i = 0; i < cfg.depth; ++i) {
             const auto key = root + "blocks." + std::to_string(i) + ".";
             blocks.push_back({load(key + "norm1", hidden),
@@ -586,16 +591,48 @@ struct Encoder {
                               load(key + "norm2", hidden),
                               load(key + "mlp.linear_fc1", intermediate, hidden, true),
                               load(key + "mlp.linear_fc2", hidden, intermediate, true)});
+            auto& b = blocks.back();
+            lora_targets[key + "attn.qkv"] = &b.qkv;
+            lora_targets[key + "attn.proj"] = &b.proj;
+            lora_targets[key + "mlp.linear_fc1"] = &b.up;
+            lora_targets[key + "mlp.linear_fc2"] = &b.down;
         }
         for (int i = 0; i < planes; ++i) {
             auto key = root + (i ? "deepstack_merger_list." + std::to_string(i - 1) + "." : "merger.");
             mergers[i] = {load(key + "norm", i ? 4*hidden : hidden),
                           load(key + "linear_fc1", 4*hidden, 4*hidden), load(key + "linear_fc2", output, 4*hidden)};
+            lora_targets[key + "linear_fc1"] = &mergers[i].up;
+            lora_targets[key + "linear_fc2"] = &mergers[i].down;
         }
         if (max_staged_bytes > 0) {
             staging.ensure(max_staged_bytes);
         }
         prepare_kernels(model.qwen4 != nullptr, model.use_exl3);
+    }
+
+    template<class Merge>
+    void install_lora(uint32_t id, const std::string& name, Merge merge) {
+        if (id == 0) throw std::runtime_error("vision LoRA adapter id must be non-zero");
+        auto it = lora_targets.find(name);
+        if (it == lora_targets.end()) {
+            throw std::runtime_error("unsupported vision LoRA module: " + name);
+        }
+        Affine& op = *it->second;
+        if (op.host_weight != nullptr) {
+            throw std::runtime_error("cannot install vision LoRA on offloaded weight: " + name);
+        }
+        if (op.loras.count(id)) {
+            throw std::runtime_error("duplicate vision LoRA weight for adapter " +
+                                     std::to_string(id) + ": " + name);
+        }
+        const size_t expected_bytes = size_t(op.out) * size_t(op.in) * sizeof(bf16);
+        DeviceBuf merged = merge(op.weight, op.out, op.in);
+        if (!merged.ptr || merged.bytes != expected_bytes) {
+            throw std::runtime_error("invalid merged vision LoRA weight buffer: " + name);
+        }
+        op.loras.emplace(id, std::move(merged));
+        lora_adapters.insert(id);
+        graphs.clear();
     }
 
     // Loading a vision kernel during the first image can stall unrelated CUDA streams.
@@ -781,6 +818,10 @@ struct Encoder {
     }
 
     const void* stage_weight(const Affine& op, void* dst) {
+        if (active_adapter) {
+            auto it = op.loras.find(active_adapter);
+            if (it != op.loras.end()) return it->second.ptr;
+        }
         if (!op.host_weight) return op.weight.ptr;
         check_cuda(cudaMemcpyAsync(dst, op.host_weight, op.weight_bytes,
                                    cudaMemcpyHostToDevice, stream),
@@ -913,7 +954,8 @@ struct Encoder {
     }
 
     void launch_graph(int rows, int cols, bf16* x, bf16* y, bf16* work, bf16* dst) {
-        uint64_t key = (uint64_t(rows) << 32) | uint32_t(cols);
+        // Worker::submit bounds each grid dimension to 16384.
+        uint64_t key = (uint64_t(active_adapter) << 32) | (uint64_t(rows) << 16) | uint32_t(cols);
         auto it = graphs.find(key);
         if (started) trace_path = it == graphs.end() ? "capture" : "replay";
         if (it == graphs.end()) {
@@ -989,7 +1031,9 @@ struct Encoder {
         merge(0, n, x, tmp, tmp + tile_elems, features.data, tile);
     }
 
-    std::unique_ptr<Features> encode(const uint8_t* bytes, size_t length, int rows, int cols) {
+    std::unique_ptr<Features> encode(const uint8_t* bytes, size_t length, int rows, int cols,
+                                     uint32_t adapter_id = 0) {
+        active_adapter = (adapter_id && lora_adapters.count(adapter_id)) ? adapter_id : 0u;
         if (started) {
             trace_path = "large";
             check_cuda(cudaEventRecord(started, stream), "record vision start");
@@ -1072,23 +1116,28 @@ struct Worker {
                 if (cudaPeekAtLastError() == cudaErrorMemoryAllocation) (void)cudaGetLastError();
             }
             // A cancelled task must release its scratch and output before reuse.
-            busy = false;
+            {
+                std::lock_guard lock(mutex);
+                busy = false;
+            }
+            wake.notify_one();
         }
     }
 
     bool available() const { return !pending && !busy; }
 
-    void submit(uint64_t id, const uint8_t* data, size_t len, uint32_t rows, uint32_t cols) {
+    void submit(uint64_t id, const uint8_t* data, size_t len, uint32_t rows, uint32_t cols,
+                uint32_t adapter_id = 0) {
         if (!data || !len || !rows || !cols || uint64_t(rows) * cols > 16384)
             throw std::runtime_error("invalid image input");
         if (!available()) throw std::runtime_error("vision encoder busy");
         int device;
         check_cuda(cudaGetDevice(&device), "query vision device");
         const auto queued = trace_timing_enabled() ? trace_monotonic_now_ns() : 0ULL;
-        Task work([this, id, device, rows, cols, queued, bytes = std::vector<uint8_t>(data, data + len)] {
+        Task work([this, id, device, rows, cols, adapter_id, queued, bytes = std::vector<uint8_t>(data, data + len)] {
             const auto start = queued ? trace_monotonic_now_ns() : 0ULL;
             check_cuda(cudaSetDevice(device), "set vision device");
-            auto output = encoder.encode(bytes.data(), bytes.size(), rows, cols);
+            auto output = encoder.encode(bytes.data(), bytes.size(), rows, cols, adapter_id);
             if (queued) {
                 const auto done = trace_monotonic_now_ns();
                 const auto gpu = trace_event_elapsed_us(encoder.started, encoder.ready);
@@ -1114,7 +1163,12 @@ struct Worker {
 
     Result take(uint64_t id, bool wait) {
         if (!pending || id != pending) throw std::runtime_error("unknown image lease");
-        if (!wait && busy) return nullptr;
+        if (busy) {
+            if (!wait) return nullptr;
+            // The future can become ready before the worker finishes cleanup.
+            std::unique_lock lock(mutex);
+            wake.wait(lock, [&] { return !busy; });
+        }
         pending = 0;
         auto output = result.get();
         if (trace_timing_enabled()) {

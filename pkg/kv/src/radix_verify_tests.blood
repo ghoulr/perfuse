@@ -1,13 +1,25 @@
 namespace kv
 
-priv fn record_lease(opt: Option<PrefixLease>, mut refs: Map<u64, u32>, mut tw: Map<u64, u32>) -> Option<str> {
+priv fn record_lease(
+    opt: Option<PrefixLease>,
+    mut refs: Map<u64, u32>,
+    mut tw: Map<u64, u32>,
+    mut adapters: Map<u64, u32>,
+) -> Option<str> {
     let .Some(l) = opt else { return .None }
     if (l.owns_tail_writer && l.cow_tail) || l.page_gpu_blocks.len() != l.nodes.len() ||
         l.host_kv_nodes.len() != l.host_kv_page_indices.len() ||
         l.gpu_blocks.len() + l.host_kv_nodes.len() != l.page_gpu_blocks.len() {
         return .Some("malformed live PrefixLease")
     }
-    for nid in l.nodes { refs.insert(nid, (refs.lookup(nid) ?? 0u32) + 1u32) }
+    for nid in l.nodes {
+        refs.insert(nid, (refs.lookup(nid) ?? 0u32) + 1u32)
+        if adapters.lookup(nid) is .Some(prev) {
+            if prev != l.adapter_id { return .Some("cross-adapter lease shares radix node") }
+        } else {
+            adapters.insert(nid, l.adapter_id)
+        }
+    }
     if l.owns_tail_writer {
         if l.leaf_node == 0u64 { return .Some("owns_tail_writer without leaf_node") }
         tw.insert(l.leaf_node, (tw.lookup(l.leaf_node) ?? 0u32) + 1u32)
@@ -17,7 +29,12 @@ priv fn record_lease(opt: Option<PrefixLease>, mut refs: Map<u64, u32>, mut tw: 
 
 
 // Structural invariants over real `RadixStateCache` and live `PrefixLease`s.
-priv fn check_radix_invariants(c: RadixStateCache, exp_refs: Map<u64, u32>, exp_tw: Map<u64, u32>) -> Option<str> {
+priv fn check_radix_invariants(
+    c: RadixStateCache,
+    exp_refs: Map<u64, u32>,
+    exp_tw: Map<u64, u32>,
+    exp_adapters: Map<u64, u32>,
+) -> Option<str> {
     if c.free_gpu_blocks.len() > c.config.total_gpu_blocks.to_u64() ||
         c.free_host_slots.len() > c.config.total_host_slots.to_u64() ||
         c.gpu_prot_leaves.len() > c.protected_gpu_cap || c.host_prot_leaves.len() > c.protected_host_cap {
@@ -71,6 +88,9 @@ priv fn check_radix_invariants(c: RadixStateCache, exp_refs: Map<u64, u32>, exp_
             }
         }
         let tw = exp_tw.lookup(nid) ?? 0u32
+        if exp_adapters.lookup(nid) is .Some(aid) && n.key.adapter_id != aid {
+            return .Some("lease adapter_id mismatch")
+        }
         if n.offload_pending != c.pending_kv_offloads.contains(nid) || n.refs != (exp_refs.lookup(nid) ?? 0u32) ||
             tw > 1u32 || n.tail_writer != (tw == 1u32) ||
             (n.invalidated && n.refs == 0u32 && n.children.is_empty() && !n.offload_pending) {
@@ -80,7 +100,10 @@ priv fn check_radix_invariants(c: RadixStateCache, exp_refs: Map<u64, u32>, exp_
             if !root_set.contains(nid) { return .Some("root absent from root_children") }
         } else {
             let .Some(p) = c.nodes.get_view(n.parent) else { return .Some("dangling parent") }
-            if !p.children.contains(nid) || n.token_end <= p.token_end || p.refs < n.refs { return .Some("bad parent linkage") }
+            if !p.children.contains(nid) || n.token_end <= p.token_end || p.refs < n.refs ||
+                n.key.adapter_id != p.key.adapter_id {
+                return .Some("bad parent linkage")
+            }
         }
         let ch_set: Set<u64> = Set.new()
         let gpu_ch = 0u32
@@ -139,7 +162,7 @@ priv fn check_radix_invariants(c: RadixStateCache, exp_refs: Map<u64, u32>, exp_
     .None
 }
 
-priv fn check_idle_invariants(c: RadixStateCache) -> Option<str> { check_radix_invariants(c, Map.new(), Map.new()) }
+priv fn check_idle_invariants(c: RadixStateCache) -> Option<str> { check_radix_invariants(c, Map.new(), Map.new(), Map.new()) }
 
 // Deep-chain iterative reclamation regression (4096-node chains + 512-node mixed GPU/Host).
 priv fn build_deep_chain(depth: u64, extra_gpu: u32, host_slots: u32) -> (RadixStateCache, Vec<CacheUnit>, u64, u64) {
@@ -217,9 +240,10 @@ priv fn KvHarness.close(move h: KvHarness) -> RadixStateCache {
 priv fn check_harness(h: KvHarness) -> Option<str> {
     let refs: Map<u64, u32> = Map.new()
     let tw: Map<u64, u32> = Map.new()
-    if record_lease(h.l0, mut refs, mut tw) is .Some(err) { return .Some(err) }
-    if record_lease(h.l1, mut refs, mut tw) is .Some(err) { return .Some(err) }
-    check_radix_invariants(h.cache, refs, tw)
+    let adapters: Map<u64, u32> = Map.new()
+    if record_lease(h.l0, mut refs, mut tw, mut adapters) is .Some(err) { return .Some(err) }
+    if record_lease(h.l1, mut refs, mut tw, mut adapters) is .Some(err) { return .Some(err) }
+    check_radix_invariants(h.cache, refs, tw, adapters)
 }
 
 priv fn replay_ops(requires_checkpoint: bool, ops: [KvOp]) -> KvHarness {
@@ -366,5 +390,318 @@ test "bounded exhaustive verification of RadixStateCache reclamation, invalidati
         )
         let space = model.explore(.{ name: if req_ck { "radix lifecycle recurrent" } else { "radix lifecycle kv" } })
         assert space.is_exhausted() && space.states_len() >= 200u64
+    }
+}
+
+// Bounded exhaustive verify.spec over real RadixStateCache + ImageFeatureCache proving
+// multi-adapter isolation on identical token/media inputs without disabling same-adapter caching.
+@derive(Copy, Eq, Hash)
+priv enum IsoOp {
+    CommitA0, CommitA1,
+    MatchA0, MatchA1,
+    ExtendA0, ExtendA1,
+    ReleaseA0, ReleaseA1,
+    OffloadComplete,
+    InvalidateA0,
+    VisionInsertA0, VisionInsertA1,
+    VisionReleaseA0, VisionReleaseA1
+}
+
+priv struct IsoHarness {
+    cache: RadixStateCache
+    img_cache: ImageFeatureCache
+    l0: Option<PrefixLease>
+    l1: Option<PrefixLease>
+    img0: Option<ImageFeatureLease>
+    img1: Option<ImageFeatureLease>
+    next_id: u64
+    hit_a0: bool
+    hit_a1: bool
+    vhit_a0: bool
+    vhit_a1: bool
+}
+
+priv fn iso_media_span(adapter_id: u32) -> MediaSpan {
+    let fp = ContentFingerprint.from_bytes([0xAAu8, 0xBBu8, 0xCCu8])
+    MediaSpan { start: 1u32, rows: 1u32, cols: 2u32, fingerprint: fp, adapter_id }
+}
+
+priv fn iso_units() -> Vec<CacheUnit> {
+    let span = iso_media_span(0u32)
+    encode_cache_units([10u32, 99u32, 99u32, 20u32], [span], 99u32)
+}
+
+priv fn set_img_lease(
+    mut img_cache: ImageFeatureCache,
+    mut slot: Option<ImageFeatureLease>,
+    move next: Option<ImageFeatureLease>,
+) {
+    if move std.mem.replace(mut slot, move next) is .Some(l) { img_cache.release(move l) }
+}
+
+priv fn IsoHarness.close(move h: IsoHarness) -> RadixStateCache {
+    let IsoHarness { cache, img_cache, l0, l1, img0, img1, .. } = move h
+    if move l0 is .Some(a) { cache.release_lease(move a) }
+    if move l1 is .Some(b) { cache.release_lease(move b) }
+    if move img0 is .Some(ia) { img_cache.release(move ia) }
+    if move img1 is .Some(ib) { img_cache.release(move ib) }
+    let _ = img_cache.drain_all_ids()
+    let _ = cache.drain_deferred_evictions()
+    cache
+}
+
+priv fn adapter_has_nodes(c: RadixStateCache, adapter_id: u32) -> bool {
+    let vals = c.nodes.values_view()
+    for i in 0u64..vals.len() {
+        if !vals[i].invalidated && vals[i].key.adapter_id == adapter_id { return true }
+    }
+    false
+}
+
+priv fn check_iso_harness(h: IsoHarness) -> Option<str> {
+    let refs: Map<u64, u32> = Map.new()
+    let tw: Map<u64, u32> = Map.new()
+    let adapters: Map<u64, u32> = Map.new()
+    if record_lease(h.l0, mut refs, mut tw, mut adapters) is .Some(err) { return .Some(err) }
+    if record_lease(h.l1, mut refs, mut tw, mut adapters) is .Some(err) { return .Some(err) }
+    if check_radix_invariants(h.cache, refs, tw, adapters) is .Some(err) { return .Some(err) }
+
+    // Disjoint physical GPU blocks and adapter-tagged checkpoints (even=A0, odd=A1).
+    let blks0: Set<u32> = Set.new()
+    if h.l0 is .Some(la) {
+        if la.adapter_id != 0u32 { return .Some("l0 wrong adapter_id") }
+        if la.checkpoint_id is .Some(cid) && (cid % 2u64) != 0u64 { return .Some("l0 received A1 checkpoint") }
+        for b in la.gpu_blocks { let _ = blks0.insert(b) }
+    }
+    if h.l1 is .Some(lb) {
+        if lb.adapter_id != 1u32 { return .Some("l1 wrong adapter_id") }
+        if lb.checkpoint_id is .Some(cid) && (cid % 2u64) != 1u64 { return .Some("l1 received A0 checkpoint") }
+        for b in lb.gpu_blocks {
+            if blks0.contains(b) { return .Some("A0 and A1 leases share GPU block") }
+        }
+    }
+
+    // Cross-adapter read-only probes must never see another adapter's cached nodes/checkpoints.
+    let units = iso_units()
+    let tip = units.view_of()[0u64..3u64]
+    let req_ck = h.cache.config.requires_checkpoint
+    for aid in [0u32, 1u32] {
+        if !adapter_has_nodes(h.cache, aid) {
+            if h.cache.peek_matched_tokens(tip, req_ck, .ExactAllowed, aid) != 0u64 {
+                return .Some("cross-adapter peek_matched_tokens leak")
+            }
+            let pr = h.cache.probe_checkpoint_prefix(units.view_of(), aid)
+            if pr.kv_lcp_tokens != 0u64 || pr.matched_tokens != 0u64 || pr.pending_checkpoint_id.is_some() {
+                return .Some("cross-adapter probe_checkpoint_prefix leak")
+            }
+            if h.cache.has_exact_checkpoint_at_units(tip, aid) ||
+                h.cache.has_exact_checkpoint_at_units(units.view_of(), aid) {
+                return .Some("cross-adapter has_exact_checkpoint leak")
+            }
+            if h.cache.has_diverging_partial_child(0u64, 0u64, units.view_of(), 0u64, 1u64, aid) {
+                return .Some("cross-adapter has_diverging_partial_child leak")
+            }
+        }
+    }
+
+    // Vision feature leases must preserve exact adapter ownership (even=A0, odd=A1).
+    if h.img0 is .Some(ia) {
+        if ia.key.adapter_id != 0u32 || (ia.image_id % 2u64) != 0u64 { return .Some("img0 cross-adapter leak") }
+    }
+    if h.img1 is .Some(ib) {
+        if ib.key.adapter_id != 1u32 || (ib.image_id % 2u64) != 1u64 { return .Some("img1 cross-adapter leak") }
+    }
+    .None
+}
+
+priv fn replay_iso_ops(requires_checkpoint: bool, ops: [IsoOp]) -> IsoHarness {
+    let cache = RadixStateCache.new(RadixCacheConfig {
+        total_gpu_blocks: 4u32, requires_checkpoint, total_host_slots: 2u32, block_size: 2u32, anchor_interval_tokens: 0u64,
+    })
+    let h = IsoHarness {
+        cache,
+        img_cache: ImageFeatureCache.new(),
+        l0: .None,
+        l1: .None,
+        img0: .None,
+        img1: .None,
+        next_id: 10u64,
+        hit_a0: false,
+        hit_a1: false,
+        vhit_a0: false,
+        vhit_a1: false,
+    }
+    for op in ops {
+        let applied = h.apply(op)
+        assert applied
+    }
+    move h
+}
+
+priv fn IsoHarness.apply(mut h: IsoHarness, op: IsoOp) -> bool {
+    let units = iso_units()
+    let tip = units.view_of()[0u64..3u64]
+    let req_ck = h.cache.config.requires_checkpoint
+    let fx = EvictedResources {}
+    match op {
+        .CommitA0 | .CommitA1 => {
+            let aid = if op == .CommitA0 { 0u32 } else { 1u32 }
+            let l = h.cache.match_prefix(tip, req_ck, .ExactAllowed, aid)
+            if l.matched_tokens == tip.len() { h.cache.release_lease(move l); return false }
+            let need = if l.matched_tokens == 0u64 { 2u64 } else { 1u64 }
+            let .Some(b) = h.cache.alloc_gpu_blocks(need, mut fx) else { h.cache.release_lease(move l); return false }
+            h.next_id += 2u64
+            let cid = h.next_id + aid.to_u64()
+            let (leaf, _) = h.cache.commit_exact_end(move l, tip, b.view_of(), .Some(cid))
+            leaf != 0u64
+        }
+        .MatchA0 | .MatchA1 => {
+            let is_a0 = op == .MatchA0
+            if (is_a0 && h.l0.is_some()) || (!is_a0 && h.l1.is_some()) { return false }
+            let aid = if is_a0 { 0u32 } else { 1u32 }
+            let l = h.cache.match_prefix(tip, req_ck, .ExactAllowed, aid)
+            if l.matched_tokens == 0u64 { h.cache.release_lease(move l); return false }
+            if is_a0 {
+                h.hit_a0 = true
+                set_lease(mut h.cache, mut h.l0, .Some(move l))
+            } else {
+                h.hit_a1 = true
+                set_lease(mut h.cache, mut h.l1, .Some(move l))
+            }
+            true
+        }
+        .ExtendA0 | .ExtendA1 => {
+            let is_a0 = op == .ExtendA0
+            let aid = if is_a0 { 0u32 } else { 1u32 }
+            let opt = if is_a0 { std.mem.replace(mut h.l0, .None) } else { std.mem.replace(mut h.l1, .None) }
+            let .Some(l) = move opt else { return false }
+            let need = if l.matched_tokens >= 4u64 { 0u64 }
+                else if (l.matched_tokens % 2u64) != 0u64 { if l.owns_tail_writer { 0u64 } else { 1u64 } }
+                else { (4u64 - l.matched_tokens) / 2u64 }
+            let .Some(b) = h.cache.alloc_gpu_blocks(need, mut fx) else {
+                if is_a0 { set_lease(mut h.cache, mut h.l0, .Some(move l)) }
+                else { set_lease(mut h.cache, mut h.l1, .Some(move l)) }
+                return false
+            }
+            h.next_id += 2u64
+            let cid = h.next_id + aid.to_u64()
+            let _ = h.cache.commit_exact_end(move l, units.view_of(), b.view_of(), .Some(cid))
+            true
+        }
+        .ReleaseA0 | .ReleaseA1 => {
+            if op == .ReleaseA0 {
+                if h.l0.is_none() { return false }
+                set_lease(mut h.cache, mut h.l0, .None)
+            } else {
+                if h.l1.is_none() { return false }
+                set_lease(mut h.cache, mut h.l1, .None)
+            }
+            let _ = h.cache.drain_deferred_evictions()
+            true
+        }
+        .OffloadComplete => {
+            let ops = h.cache.plan_gpu_offloads(1u64, mut fx)
+            if ops.is_empty() { return false }
+            h.next_id += 2u64
+            let _ = h.cache.complete_kv_offload(ops[0].node_id, true, h.next_id)
+            let _ = h.cache.drain_deferred_evictions()
+            true
+        }
+        .InvalidateA0 => {
+            let root = for rc in h.cache.root_children {
+                if h.cache.nodes.get_view(rc) is .Some(rn) && !rn.invalidated && rn.key.adapter_id == 0u32 { break rc }
+            } else { 0u64 }
+            if root == 0u64 { return false }
+            h.cache.invalidate_host_subtree(root, mut fx)
+            true
+        }
+        .VisionInsertA0 | .VisionInsertA1 => {
+            let is_a0 = op == .VisionInsertA0
+            if (is_a0 && h.img0.is_some()) || (!is_a0 && h.img1.is_some()) { return false }
+            let aid = if is_a0 { 0u32 } else { 1u32 }
+            let key = iso_media_span(aid).cache_key()
+            if h.img_cache.acquire(key) is .Some(reused) {
+                if is_a0 { h.vhit_a0 = true; set_img_lease(mut h.img_cache, mut h.img0, .Some(move reused)) }
+                else { h.vhit_a1 = true; set_img_lease(mut h.img_cache, mut h.img1, .Some(move reused)) }
+            } else {
+                h.next_id += 2u64
+                let img_id = h.next_id + aid.to_u64()
+                let (lease, dup) = h.img_cache.insert(key, img_id, 64u64)
+                assert dup.is_none()
+                if is_a0 { set_img_lease(mut h.img_cache, mut h.img0, .Some(move lease)) }
+                else { set_img_lease(mut h.img_cache, mut h.img1, .Some(move lease)) }
+            }
+            true
+        }
+        .VisionReleaseA0 | .VisionReleaseA1 => {
+            if op == .VisionReleaseA0 {
+                if h.img0.is_none() { return false }
+                set_img_lease(mut h.img_cache, mut h.img0, .None)
+            } else {
+                if h.img1.is_none() { return false }
+                set_img_lease(mut h.img_cache, mut h.img1, .None)
+            }
+            true
+        }
+    }
+}
+
+@derive(Copy)
+priv struct AdapterIsolationModel { max_depth: u64, requires_checkpoint: bool }
+
+impl verify.Model<Vec<IsoOp>, IsoOp> for AdapterIsolationModel {
+    fn init(_m: Self, mut out: Vec<Vec<IsoOp>>) { out.push([]) }
+
+    fn actions(m: Self, s: Vec<IsoOp>, mut out: Vec<IsoOp>) {
+        if s.len() >= m.max_depth { return }
+        for op in [
+            IsoOp.CommitA0, IsoOp.CommitA1, IsoOp.MatchA0, IsoOp.MatchA1,
+            IsoOp.ExtendA0, IsoOp.ExtendA1, IsoOp.ReleaseA0, IsoOp.ReleaseA1,
+            IsoOp.OffloadComplete, IsoOp.InvalidateA0,
+            IsoOp.VisionInsertA0, IsoOp.VisionInsertA1, IsoOp.VisionReleaseA0, IsoOp.VisionReleaseA1,
+        ] { out.push(op) }
+    }
+
+    fn step(m: Self, s: Vec<IsoOp>, op: IsoOp) -> Option<Vec<IsoOp>> {
+        let h = replay_iso_ops(m.requires_checkpoint, s.view_of())
+        let moved = h.apply(op)
+        let _ = h.close()
+        if !moved { return .None }
+        let next = s.clone()
+        next.push(op)
+        .Some(next)
+    }
+
+    fn check(m: Self, s: Vec<IsoOp>, mut broken: Vec<verify.FailureId>) {
+        let h = replay_iso_ops(m.requires_checkpoint, s.view_of())
+        if check_iso_harness(h) is .Some(msg) {
+            broken.push(verify.FailureId.invariant("adapter_isolation", .Custom(msg)))
+        }
+        if check_idle_invariants(h.close()) is .Some(msg) {
+            broken.push(verify.FailureId.invariant("adapter_isolation_release", .Custom(msg)))
+        }
+    }
+}
+
+test "bounded exhaustive verification of multi-adapter KV radix and vision cache isolation" {
+    for req_ck in [false, true] {
+        let model = verify.spec<AdapterIsolationModel, Vec<IsoOp>, IsoOp>(
+            AdapterIsolationModel { max_depth: 4u64, requires_checkpoint: req_ck },
+        )
+        let space = model.explore(.{
+            name: if req_ck { "adapter isolation recurrent" } else { "adapter isolation kv" },
+        })
+        assert space.is_exhausted() && space.states_len() >= 200u64
+
+        // Confirm same-adapter KV and vision reuse remain active while cross-adapter isolation holds.
+        let h = replay_iso_ops(req_ck, [
+            IsoOp.CommitA0, IsoOp.CommitA1,
+            IsoOp.MatchA0, IsoOp.MatchA1,
+            IsoOp.VisionInsertA0, IsoOp.VisionReleaseA0, IsoOp.VisionInsertA0,
+            IsoOp.VisionInsertA1, IsoOp.VisionReleaseA1, IsoOp.VisionInsertA1,
+        ])
+        assert h.hit_a0 && h.hit_a1 && h.vhit_a0 && h.vhit_a1
+        assert check_iso_harness(h).is_none()
+        assert check_idle_invariants(h.close()).is_none()
     }
 }

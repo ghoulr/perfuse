@@ -1718,6 +1718,11 @@ priv struct StatePoolMock {
     grouped_prefill_accepted: u32 = 0u32
     grouped_prefill_last_tokens: u64 = 0u64
     grouped_prefill_last_start_pos: u32 = 0u32
+    encode_image_adapters: Vec<u32> = []
+    step_batches_adapters: Vec<Vec<u32>> = []
+    step_batches_seq_ids: Vec<Vec<u64>> = []
+    seq_adapter: Map<u64, u32> = Map.new()
+    mix_adapter_in_state: bool = false
 }
 
 priv struct PenaltySeedCall {
@@ -1754,7 +1759,7 @@ priv layer StatePoolMockRunner(
     fn supports_state_pool(_h: u64) -> bool { true }
     fn supports_images(_h: u64) -> bool { true }
     fn can_encode_image(_h: u64) -> bool fails { core.EngineError } { true }
-    fn encode_image(_h: u64, _image: core.Image) -> u64 fails { core.EngineError } {
+    fn encode_image(_h: u64, image: core.Image) -> u64 fails { core.EngineError } {
         let should_fail = std.sync.Shared.with_mutex(st, { mut s =>
             std.mem.replace(mut s.fail_next_encode_image, false)
         })
@@ -1763,6 +1768,7 @@ priv layer StatePoolMockRunner(
         }
         std.sync.Shared.with_mutex(st, { mut s =>
             s.encode_image_calls += 1u32
+            s.encode_image_adapters.push(image.adapter_id)
             let id = s.next_img_id
             s.next_img_id += 1u64
             s.active_image_ids.insert(id)
@@ -2049,9 +2055,19 @@ priv layer StatePoolMockRunner(
             s.last_batch_positions = batch.positions.clone()
             s.last_vision_slices = batch.vision.len()
             s.last_block_table = batch.block_tables.clone()
+            assert batch.query_starts.len() == batch.seq_ids.len() + 1u64
+            assert batch.adapter_ids.is_empty() || batch.adapter_ids.len() == batch.seq_ids.len()
+            s.step_batches_adapters.push(batch.adapter_ids.clone())
+            s.step_batches_seq_ids.push(batch.seq_ids.clone())
             s.total_query_tokens += batch.token_ids.len()
             for si in 0u64..batch.seq_ids.len() {
                 let sid = batch.seq_ids[si]
+                let aid = if batch.adapter_ids.is_empty() { 0u32 } else { batch.adapter_ids[si] }
+                if s.seq_adapter.lookup(sid) is .Some(prev_aid) {
+                    assert prev_aid == aid
+                } else {
+                    s.seq_adapter.insert(sid, aid)
+                }
                 let qs = batch.query_starts[si].to_u64()
                 let qe = batch.query_starts[si + 1u64].to_u64()
                 let ctx_len = batch.context_lens[si]
@@ -2091,9 +2107,14 @@ priv layer StatePoolMockRunner(
                 } else {
                     0u64
                 }
+                let aid_mix = if s.mix_adapter_in_state {
+                    (s.seq_adapter.lookup(sid) ?? 0u32).to_u64() * 137u64
+                } else {
+                    0u64
+                }
                 let sampled = match s.force_sample_token {
                     .Some(t) => t
-                    .None => ((cur + rng_mix) % 800u64 + 10u64).to_u32()
+                    .None => ((cur + rng_mix + aid_mix) % 800u64 + 10u64).to_u32()
                 }
                 out.push(sampled)
             }
@@ -2253,6 +2274,7 @@ priv layer StatePoolMockRunner(
             let _ = s.seq_state.remove(seq_id)
             let _ = s.seq_len.remove(seq_id)
             let _ = s.seq_rng_step.remove(seq_id)
+            let _ = s.seq_adapter.remove(seq_id)
         })
     }
     fn destroy_model(_h: u64) {
@@ -10620,4 +10642,355 @@ test "saturated Host checkpoint pool preserves multi-turn returns across short a
     assert std.sync.Shared.with_mutex(st, { s =>
         s.gpu_ckpts.is_empty() && s.host_ckpts.is_empty()
     })
+}
+
+test "mixed LoRA batching preserves adapter_ids, isolates radix prefix and inflight leader coalescing, and handles cancel" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32, mix_adapter_in_state: true })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
+        let model = test_model(256u32, 16u32, 1024u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = Config {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 0u64,
+            max_num_batched_tokens: 512u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let greedy = core.SamplingParams.greedy()
+        let prompt = make_prompt(10u32, 300u32)
+
+        // Seq 1 (base adapter 0), Seq 2 (adapter 1), Seq 3 (adapter 1 -> must coalesce behind Seq 2).
+        let c1 = std.sync.Shared.new_atomic<bool>(false)
+        let c2 = std.sync.Shared.new_atomic<bool>(false)
+        let c3 = std.sync.Shared.new_atomic<bool>(false)
+        let c4 = std.sync.Shared.new_atomic<bool>(false)
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch3 = std.sync.Channel.new<TokenEvent>(16u64)
+        let ch4 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(Request.new(prompt.clone(), 5u32, greedy, c1.share(), ch1.sink(), [], .None, [], 0u32), mut d.waiting, mut d.next_id)
+        enqueue(Request.new(prompt.clone(), 5u32, greedy, c2.share(), ch2.sink(), [], .None, [], 1u32), mut d.waiting, mut d.next_id)
+        enqueue(Request.new(prompt.clone(), 5u32, greedy, c3.share(), ch3.sink(), [], .None, [], 1u32), mut d.waiting, mut d.next_id)
+
+        // Tick 1: Seq 1 (adapter 0) and Seq 2 (adapter 1) are admitted TOGETHER in a mixed batch;
+        // Seq 2 does NOT coalesce behind Seq 1, while Seq 3 (adapter 1) defers behind Seq 2.
+        let _ = d.step(model, cfg, false)
+        assert d.running.len() == 2u64 && d.waiting.len() == 1u64
+        assert d.running[0].adapter_id == 0u32 && d.running[1].adapter_id == 1u32
+        assert d.waiting[0].adapter_id == 1u32
+
+        // Tick 2: Seq 2 finishes prefill and publishes; Seq 4 (adapter 2) arrives on identical prompt.
+        enqueue(Request.new(prompt.clone(), 2u32, greedy, c4.share(), ch4.sink(), [], .None, [], 2u32), mut d.waiting, mut d.next_id)
+        let _ = d.step(model, cfg, false)
+        // Tick 3: cancel Seq 2 mid-batch while Seq 1 (0), Seq 3 (1), and Seq 4 (2) continue.
+        set_cancel_flag(c2)
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+
+        let (t1, f1, cached1) = collect_events_with_cache(move ch1)
+        let t2 = assert_cancelled_events(move ch2)
+        let (t3, f3, cached3) = collect_events_with_cache(move ch3)
+        let (t4, f4, cached4) = collect_events_with_cache(move ch4)
+
+        assert f1 == .Some(.Length) && t1.len() == 5u64 && cached1 == 0u64
+        // Seq 2 prefilled 212 tokens on tick 1 (512 - 300), publishing 13 full blocks (208 tokens)
+        // which Seq 3 (same adapter 1) immediately reused on tick 2.
+        assert f3 == .Some(.Length) && t3.len() == 5u64 && cached3 == 208u64
+        assert f4 == .Some(.Length) && t4.len() == 2u64 && cached4 == 0u64
+        // Distinct adapters on identical prompts produce distinct outputs; same adapter matches.
+        assert t1[0] != t3[0] && t1[0] != t4[0] && t3[0] != t4[0]
+        if !t2.is_empty() { assert t2[0] == t3[0] }
+
+        // Verify every submitted batch matched seq_id -> adapter_id, included mixed [0, 1],
+        // and cleared adapter_ids back to [] when only base (adapter 0) remained.
+        let saw_mixed_01 = false
+        std.sync.Shared.with_mutex(st, { s =>
+            let expected: Map<u64, u32> = Map.new()
+            expected.insert(1u64, 0u32)
+            expected.insert(2u64, 1u32)
+            expected.insert(3u64, 1u32)
+            expected.insert(4u64, 2u32)
+            for bi in 0u64..s.step_batches_seq_ids.len() {
+                let sids = s.step_batches_seq_ids[bi]
+                let aids = s.step_batches_adapters[bi]
+                let any_nz = false
+                for k in 0u64..sids.len() {
+                    let want = expected.lookup(sids[k]) ?? 99u32
+                    if want != 0u32 { any_nz = true }
+                    let got = if aids.is_empty() { 0u32 } else { aids[k] }
+                    assert got == want
+                }
+                if !any_nz {
+                    assert aids.is_empty()
+                } else {
+                    assert aids.len() == sids.len()
+                    if sids.len() >= 2u64 && aids[0] == 0u32 && aids[1] == 1u32 { saw_mixed_01 = true }
+                }
+            }
+        })
+        assert saw_mixed_01
+        // Verify a subsequent base-only request also submits empty adapter_ids.
+        let ch5 = std.sync.Channel.new<TokenEvent>(8u64)
+        let c5 = std.sync.Shared.new_atomic<bool>(false)
+        enqueue(Request.new(make_prompt(500u32, 8u32), 2u32, greedy, c5.share(), ch5.sink(), [], .None, [], 0u32), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let (_, f5, _) = collect_events_with_cache(move ch5)
+        assert f5 == .Some(.Length)
+        std.sync.Shared.with_mutex(st, { s =>
+            let last_aids = s.step_batches_adapters[s.step_batches_adapters.len() - 1u64]
+            assert last_aids.is_empty()
+        })
+
+        std.sync.Shared.release_atomic(move c1)
+        std.sync.Shared.release_atomic(move c2)
+        std.sync.Shared.release_atomic(move c3)
+        std.sync.Shared.release_atomic(move c4)
+        std.sync.Shared.release_atomic(move c5)
+        assert cache_num_free(d.cache) == 256u64
+    }
+}
+
+test "LoRA adapter_id survives preemption, short-bypass reordering, and isolates async vision cache and encoding" {
+    // Part A: Async vision encoding, in-flight dedup isolation, cancel, and vision cache isolation.
+    let st = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 16u32,
+        media_ready: false,
+        mix_adapter_in_state: true,
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
+        let model = test_model(64u32, 16u32, 256u32, true)?
+        defer core.LoadedModel.close(move model)
+        let cfg = Config {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 0u64,
+            max_num_batched_tokens: 128u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let greedy = core.SamplingParams.greedy()
+
+        let img_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x01u8, 0x02u8]
+        // Prompt: [1, <img x4>, 10, 11, 12]
+        let p_img: Vec<u32> = [1u32, 3u32, 3u32, 3u32, 3u32, 10u32, 11u32, 12u32]
+        let img0 = core.Image { bytes: img_bytes.clone(), rows: 2u32, cols: 2u32, start: 1u32, adapter_id: 99u32 }
+        let img1 = core.Image { bytes: img_bytes.clone(), rows: 2u32, cols: 2u32, start: 1u32 }
+        let img2 = core.Image { bytes: img_bytes.clone(), rows: 2u32, cols: 2u32, start: 1u32 }
+
+        let ca = std.sync.Shared.new_atomic<bool>(false)
+        let cb = std.sync.Shared.new_atomic<bool>(false)
+        let cc = std.sync.Shared.new_atomic<bool>(false)
+        let cha = std.sync.Channel.new<TokenEvent>(8u64)
+        let chb = std.sync.Channel.new<TokenEvent>(8u64)
+        let chc = std.sync.Channel.new<TokenEvent>(8u64)
+
+        // Req A (adapter 0), Req B (adapter 1), Req C (adapter 1, shares B's in-flight key).
+        enqueue(Request.new(p_img.clone(), 2u32, greedy, ca.share(), cha.sink(), [img0], .None, [], 0u32), mut d.waiting, mut d.next_id)
+        enqueue(Request.new(p_img.clone(), 2u32, greedy, cb.share(), chb.sink(), [img1], .None, [], 1u32), mut d.waiting, mut d.next_id)
+        enqueue(Request.new(p_img.clone(), 2u32, greedy, cc.share(), chc.sink(), [img2], .None, [], 1u32), mut d.waiting, mut d.next_id)
+
+        // Step 1 while media_ready == false:
+        // Req A encodes with adapter 0 (overriding stale 99), Req B encodes with adapter 1 (not deduped with A),
+        // Req C waits on B's in-flight adapter-1 key (so only 2 encodes launched).
+        let _ = d.step(model, cfg, false)
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.encode_image_adapters == [0u32, 1u32]
+        })
+
+        // Cancel Req B while its async encode is still pending; then mark media ready.
+        set_cancel_flag(cb)
+        let _ = d.step(model, cfg, false)
+        std.sync.Shared.with_mutex(st, { mut s => s.media_ready = true })
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+
+        let (ta, fa, _) = collect_events_with_cache(move cha)
+        let _ = assert_cancelled_events(move chb)
+        let (tc, fc, _) = collect_events_with_cache(move chc)
+        assert fa == .Some(.Length) && fc == .Some(.Length) && ta != tc
+
+        // Req C (adapter 1) could NOT reuse Req A's (adapter 0) vision feature -> launched its own adapter-1 encode.
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.encode_image_adapters == [0u32, 1u32, 1u32]
+        })
+
+        // Req D (adapter 1, same image, different trailing text -> no KV prefix skip of image):
+        // MUST reuse Req C's cached adapter-1 vision feature (0 new encode_image calls).
+        let p_img_d: Vec<u32> = [2u32, 3u32, 3u32, 3u32, 3u32, 50u32, 51u32, 52u32]
+        let img3 = core.Image { bytes: img_bytes.clone(), rows: 2u32, cols: 2u32, start: 1u32 }
+        let cd = std.sync.Shared.new_atomic<bool>(false)
+        let chd = std.sync.Channel.new<TokenEvent>(8u64)
+        enqueue(Request.new(p_img_d, 2u32, greedy, cd.share(), chd.sink(), [img3], .None, [], 1u32), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let (_, fd, _) = collect_events_with_cache(move chd)
+        assert fd == .Some(.Length)
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.encode_image_adapters == [0u32, 1u32, 1u32]
+        })
+
+        std.sync.Shared.release_atomic(move ca)
+        std.sync.Shared.release_atomic(move cb)
+        std.sync.Shared.release_atomic(move cc)
+        std.sync.Shared.release_atomic(move cd)
+        assert cache_num_free(d.cache) == 64u64
+    }
+    assert std.sync.Shared.with_mutex(st, { s => s.active_image_ids.is_empty() })
+
+    // Part B: Preemption + recovery + short-bypass reordering preserve exact adapter_ids and outputs.
+    let st_p = std.sync.Shared.new_mutex(StatePoolMock { block_size: 16u32, mix_adapter_in_state: true })
+    defer std.sync.Shared.release_mutex(move st_p)
+    provide { StatePoolMockRunner(st_p, .None), IgnoreTrim, NoopNotifier } {
+        let model = test_model(4u32, 16u32, 64u32, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = Config {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 0u64,
+            max_num_batched_tokens: 64u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let greedy = core.SamplingParams.greedy()
+
+        // First compute un-preempted baseline output for adapter 2 on prompt_b.
+        let prompt_b = make_prompt(40u32, 32u32)
+        let cb0 = std.sync.Shared.new_atomic<bool>(false)
+        let chb0 = std.sync.Channel.new<TokenEvent>(8u64)
+        enqueue(Request.new(prompt_b.clone(), 3u32, greedy, cb0.share(), chb0.sink(), [], .None, [], 2u32), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let (baseline_a2, fb0, _) = collect_events_with_cache(move chb0)
+        assert fb0 == .Some(.Length) && baseline_a2.len() == 3u64
+        std.sync.Shared.release_atomic(move cb0)
+
+        // Fresh driver so preemption runs cold without cached blocks from baseline.
+        let d2 = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d2, model)
+        let c1 = std.sync.Shared.new_atomic<bool>(false)
+        let c2 = std.sync.Shared.new_atomic<bool>(false)
+        let c3 = std.sync.Shared.new_atomic<bool>(false)
+        let c4 = std.sync.Shared.new_atomic<bool>(false)
+        let ch1 = std.sync.Channel.new<TokenEvent>(8u64)
+        let ch2 = std.sync.Channel.new<TokenEvent>(8u64)
+        let ch3 = std.sync.Channel.new<TokenEvent>(8u64)
+        let ch4 = std.sync.Channel.new<TokenEvent>(8u64)
+
+        // Seq 1 (adapter 1, 32 tok = 2 blks) + Seq 2 (adapter 2, 32 tok = 2 blks) fill all 4 blocks.
+        // Next decode token on Seq 1 needs block 3 -> preempts Seq 2 (adapter 2)!
+        // Seq 3 (adapter 0, 48 tok) + Seq 4 (adapter 3, 8 tok) exercise short-bypass reordering.
+        enqueue(Request.new(make_prompt(10u32, 32u32), 3u32, greedy, c1.share(), ch1.sink(), [], .None, [], 1u32), mut d2.waiting, mut d2.next_id)
+        enqueue(Request.new(prompt_b.clone(), 3u32, greedy, c2.share(), ch2.sink(), [], .None, [], 2u32), mut d2.waiting, mut d2.next_id)
+        enqueue(Request.new(make_prompt(100u32, 48u32), 2u32, greedy, c3.share(), ch3.sink(), [], .None, [], 0u32), mut d2.waiting, mut d2.next_id)
+        enqueue(Request.new(make_prompt(200u32, 8u32), 2u32, greedy, c4.share(), ch4.sink(), [], .None, [], 3u32), mut d2.waiting, mut d2.next_id)
+
+        while !d2.idle() { let _ = d2.step(model, cfg, false) }
+
+        let (t1, f1, _) = collect_events_with_cache(move ch1)
+        let (t2, f2, _) = collect_events_with_cache(move ch2)
+        let (t3, f3, _) = collect_events_with_cache(move ch3)
+        let (t4, f4, _) = collect_events_with_cache(move ch4)
+        assert f1 == .Some(.Length) && t1.len() == 3u64
+        assert f2 == .Some(.Length) && t2 == baseline_a2
+        assert f3 == .Some(.Length) && t3.len() == 2u64
+        assert f4 == .Some(.Length) && t4.len() == 2u64
+        assert std.sync.Shared.with_mutex(st_p, { s => s.preempt_calls >= 1u32 })
+
+        std.sync.Shared.release_atomic(move c1)
+        std.sync.Shared.release_atomic(move c2)
+        std.sync.Shared.release_atomic(move c3)
+        std.sync.Shared.release_atomic(move c4)
+        assert cache_num_free(d2.cache) == 4u64
+    }
+}
+
+test "LoRA sequences bypass speculative rounds and grouped prefill, and submit_step validates adapter_ids length" {
+    let st = std.sync.Shared.new_mutex(StatePoolMock {
+        block_size: 16u32,
+        grouped_prefill_enabled: true,
+        mix_adapter_in_state: true,
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { StatePoolMockRunner(st, .None), IgnoreTrim, NoopNotifier } {
+        let model = test_qwen4_model(128u32, 16u32, 512u32, true, false)?
+        defer core.LoadedModel.close(move model)
+        let cfg = Config {
+            prefix_caching: true,
+            max_concurrent: 4u32,
+            host_cache_tokens: 0u64,
+            max_num_batched_tokens: 128u32,
+            draft_steps: 3u32,
+        }
+        let d = TestDriver.new(model, cfg)?
+        defer TestDriver.close(move d, model)
+        let greedy = core.SamplingParams.greedy()
+
+        // 1. LoRA sequence on speculative model stays on StepBatch (0 spec rounds, 0 grouped prefill).
+        let c1 = std.sync.Shared.new_atomic<bool>(false)
+        let ch1 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(Request.new(make_prompt(10u32, 16u32), 6u32, greedy, c1.share(), ch1.sink(), [], .None, [], 1u32), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let (t1, f1, _) = collect_events_with_cache(move ch1)
+        assert f1 == .Some(.Length) && t1.len() == 6u64
+        std.sync.Shared.with_mutex(st, { s =>
+            assert s.spec_rounds == 0u32 && s.grouped_prefill_calls == 0u32
+            assert !s.step_batches_adapters.is_empty()
+            for aids in s.step_batches_adapters {
+                assert aids == [1u32]
+            }
+        })
+        std.sync.Shared.release_atomic(move c1)
+
+        // 2. Base sequence (adapter 0) on the same model still uses speculative rounds.
+        let c2 = std.sync.Shared.new_atomic<bool>(false)
+        let ch2 = std.sync.Channel.new<TokenEvent>(16u64)
+        enqueue(Request.new(make_prompt(10u32, 16u32), 6u32, greedy, c2.share(), ch2.sink(), [], .None, [], 0u32), mut d.waiting, mut d.next_id)
+        while !d.idle() { let _ = d.step(model, cfg, false) }
+        let (t2, f2, cached2) = collect_events_with_cache(move ch2)
+        assert f2 == .Some(.Length) && t2.len() == 6u64 && cached2 == 0u64 && t2[0] != t1[0]
+        assert std.sync.Shared.with_mutex(st, { s => s.spec_rounds > 0u32 })
+        std.sync.Shared.release_atomic(move c2)
+
+        // 3. Long tiered-KV prompt with non-zero adapter_id skips try_grouped_prefill and uses StepBatch.
+        let st_gp = std.sync.Shared.new_mutex(StatePoolMock {
+            block_size: 16u32,
+            grouped_prefill_enabled: true,
+        })
+        defer std.sync.Shared.release_mutex(move st_gp)
+        provide { StatePoolMockRunner(st_gp, .None), IgnoreTrim, NoopNotifier } {
+            let (gp_model, gp_cfg) = tiered_prefill_fixture()?
+            defer core.LoadedModel.close(move gp_model)
+            let d_gp = TestDriver.new(gp_model, gp_cfg)?
+            defer TestDriver.close(move d_gp, gp_model)
+            let c_gp = std.sync.Shared.new_atomic<bool>(false)
+            let ch_gp = std.sync.Channel.new<TokenEvent>(8u64)
+            enqueue(Request.new(make_prompt(42u32, 17408u32), 1u32, greedy, c_gp.share(), ch_gp.sink(), [], .None, [], 1u32), mut d_gp.waiting, mut d_gp.next_id)
+            while !d_gp.idle() { let _ = d_gp.step(gp_model, gp_cfg, false) }
+            let (_, f_gp, _) = collect_events_with_cache(move ch_gp)
+            assert f_gp == .Some(.Length)
+            std.sync.Shared.with_mutex(st_gp, { s =>
+                assert s.grouped_prefill_calls == 0u32 && !s.step_batches_adapters.is_empty()
+                for aids in s.step_batches_adapters { assert aids == [1u32] }
+            })
+            std.sync.Shared.release_atomic(move c_gp)
+        }
+
+        // 4. LoadedModel.submit_step rejects mismatched adapter_ids length fast-fail.
+        let bad_batch = core.StepBatch.new()
+        bad_batch.token_ids.push(1u32)
+        bad_batch.prev_sample_slots.push(-1i32)
+        bad_batch.positions.push(0u32)
+        bad_batch.slot_mapping.push(0i32)
+        bad_batch.query_starts.push(0u32)
+        bad_batch.query_starts.push(1u32)
+        bad_batch.context_lens.push(1u32)
+        bad_batch.seq_ids.push(99u64)
+        bad_batch.adapter_ids.push(1u32)
+        bad_batch.adapter_ids.push(2u32)
+        let res = try model.submit_step(bad_batch)
+        assert res.is_err()
+        if move res is .Ok(ticket) {
+            let out: Vec<u32> = []
+            let _ = try model.collect_step(move ticket, mut out.items.slice_mut(0u64, 0u64))
+        }
+    }
 }

@@ -344,7 +344,7 @@ __device__ __forceinline__ bool query_tile(const uint32_t* starts, int seqs, uns
 // Share a 64-key tile across four warps. Long queries give each warp
 // 16 query rows. For short queries, split the keys instead and optionally
 // share the same tile between two adjacent GQA heads.
-template<class T, int Rows, int Group = 1>
+template<class T, int Rows, int Group = 1, bool SkipSingle = false>
 __global__ void paged_prefill(const T* __restrict__ query, const T* __restrict__ keys, const T* __restrict__ values,
                             const uint32_t* __restrict__ starts, const uint32_t* __restrict__ contexts,
                             const int32_t* __restrict__ tables, T* __restrict__ out,
@@ -359,6 +359,7 @@ __global__ void paged_prefill(const T* __restrict__ query, const T* __restrict__
     const unsigned index = gridDim.y - 1 - blockIdx.y;
     int s, base, end;
     if (!query_tile<Rows>(starts, seqs, index, s, base, end)) return;
+    if (SkipSingle && end == starts[s] + 1) return;
     const int tile_tokens = min(Rows, end - base);
     const int past = int(contexts[s]) - (end - base);
     const int limit = past + tile_tokens;
@@ -507,7 +508,9 @@ __global__ void verify(const T* q, const T* k, const T* v, const uint32_t* conte
 }
 
 template<class T, bool Verify = false>
-__global__ void merge(const Partial* partials, const uint32_t* contexts, T* out, int partitions, int width = 1) {
+__global__ void merge(const Partial* partials, const uint32_t* contexts, T* out, int partitions,
+                      int width = 1, const uint32_t* starts = nullptr) {
+    if (starts && starts[blockIdx.y+1] != starts[blockIdx.y]+1) return;
     int tid = threadIdx.x;
     int length = contexts[Verify ? blockIdx.y/width : blockIdx.y];
     int count = Verify ? min(partitions, (length+14)/16+1) : (length-1)/chunk_size(length, partitions) + 1;
@@ -530,6 +533,7 @@ __global__ void merge(const Partial* partials, const uint32_t* contexts, T* out,
     float value = 0;
     #pragma unroll 4
     for (int i = 0; i < count; ++i) value += weights[i]*blocks[i].values[tid];
+    if (starts) head = size_t(starts[blockIdx.y])*gridDim.x + blockIdx.x;
     out[head*128 + tid] = T(value / denominator);
 }
 } // namespace attention

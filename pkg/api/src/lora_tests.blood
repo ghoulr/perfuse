@@ -1,0 +1,68 @@
+namespace api
+
+
+test "take_lora_modules_flag supports repeatable multi-value specs and rejects malformed or duplicate entries" {
+    let argv: Vec<str> = [
+        "--lora-modules", "alpha=/lora/a", "beta=/lora/b=v2",
+        "--port", "8001",
+        "--lora-modules", "gamma=/lora/c",
+        "--lora-modules=delta=/lora/d",
+    ]
+    let modules: Vec<core.LoraModule> = []
+    let i = 0u64
+    let other_args: Vec<str> = []
+    while i < argv.len() {
+        if !take_lora_modules_flag(argv, mut i, mut modules)? {
+            other_args.push(argv[i].clone())
+            i += 1u64
+        }
+    }
+    assert other_args == ["--port", "8001"]
+    assert modules.len() == 4u64
+    assert modules[0].name == "alpha" && modules[0].path == "/lora/a"
+    assert modules[1].name == "beta" && modules[1].path == "/lora/b=v2"
+    assert modules[2].name == "gamma" && modules[2].path == "/lora/c"
+    assert modules[3].name == "delta" && modules[3].path == "/lora/d"
+
+    let invalid_argv: Vec<Vec<str>> = [
+        ["--lora-modules"],
+        ["--lora-modules", "--port", "8001"],
+        ["--lora-modules="],
+        ["--lora-modules", "no_equals"],
+        ["--lora-modules", "=/lora/a"],
+        ["--lora-modules", "  =/lora/a"],
+        ["--lora-modules", "a="],
+        ["--lora-modules", "a=   "],
+        ["--lora-modules", "dup=/lora/a", "dup=/lora/b"],
+    ]
+    for bad in invalid_argv {
+        let out: Vec<core.LoraModule> = []
+        let idx = 0u64
+        assert (try take_lora_modules_flag(bad, mut idx, mut out)) is .Err(.InvalidConfig { .. })
+    }
+
+    // Duplicate across repeated flags is also rejected.
+    let dup_across: Vec<core.LoraModule> = []
+    let idx = 0u64
+    assert take_lora_modules_flag(["--lora-modules", "dup=/lora/a"], mut idx, mut dup_across)?
+    let idx2 = 0u64
+    assert (try take_lora_modules_flag(["--lora-modules=dup=/lora/b"], mut idx2, mut dup_across)) is .Err(.InvalidConfig { .. })
+}
+
+test "LoRA loading requires a dense Qwen3-VL model without speculative decoding" {
+    let probe = make_pooling_test_meta(true, 1024u32)
+    probe.lora_modules = [core.LoraModule { name: "a", path: "/lora/a" }]
+    let request = core.LoadRequest { num_kv_blocks: 8u32, block_size: 16u32 }
+    probe.validate_lora(request)?
+    probe.config.use_fp8 = 1u8
+    probe.validate_lora(request)?
+    request.draft_model = "ngram"
+    assert (try probe.validate_lora(request)).is_err()
+    request.draft_model = ""
+    probe.quantization_config = r#"{"quant_method":"exl3"}"#
+    assert (try probe.validate_lora(request)).is_err()
+    probe.quantization_config = ""
+    probe.config.use_fp8 = 0u8
+    probe.vision = .None
+    assert (try probe.validate_lora(request)).is_err()
+}

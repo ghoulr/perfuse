@@ -1,6 +1,7 @@
 namespace server
 
 priv const HELP: str = r#"Usage: perfuse --model DIR [options]
+  --runner generate|pooling  Execution mode (default generate; pooling serves /v1/embeddings)
   --model-id NAME            Override the served model name
   --host HOST --port PORT    Bind to localhost, 127.0.0.1 or 0.0.0.0 (default 127.0.0.1:8000)
   --concurrent auto|N        Optional concurrency cap (default auto: elastic VRAM/KV-driven)
@@ -15,6 +16,7 @@ priv const HELP: str = r#"Usage: perfuse --model DIR [options]
   --mtp [N|auto]             Qwen4 defaults to adaptive MTP unless --draft-model is set (1-7=fixed drafts, 0=off)
   --draft-model ngram|DIR    Draft model (Qwen4 DFlash2 dir; Qwen3-VL EAGLE3 dir or Qwen3 ngram, greedy-only)
   --vision                   Enable Qwen4 image input
+  --image-min-pixels N       Minimum image area before encoding (default 65536)
   --image-max-pixels N       Per-image encoder pixel cap (default 0 uses the model limit)
   --image-dir DIR            Allow image filenames from DIR
   --asr-model PATH           File transcription and realtime final (Cohere GGUF or packed X-ASR dir)
@@ -22,6 +24,7 @@ priv const HELP: str = r#"Usage: perfuse --model DIR [options]
   --offload-mib auto|N       Qwen4 EXL3 offload: auto (embedding-only when VRAM is tight) or target MiB (default 0)
   --fp8                      Enable online FP8 on supported dense models
   --int8-prefill             Use approximate INT8 projections in Qwen4 EXL3 prefill steps (>=256 batch tokens, no vision)
+  --lora-modules SPEC...     Static LoRA adapters as NAME=DIR (repeatable; Qwen3-VL BF16 or --fp8)
 
 Per-field precedence: request > CLI > generation_config.json > defaults below
   --temperature F            Sampling temperature in 0..2 (default 1.0)
@@ -35,6 +38,7 @@ Per-field precedence: request > CLI > generation_config.json > defaults below
 "#
 
 priv struct ServerArgs {
+    runner: cli.RunnerMode
     image_dir: str
     model_dir: str
     draft_model: str
@@ -55,9 +59,11 @@ priv struct ServerArgs {
     prefill: core.PrefillPrecision
     kv_cache_dtype: core.KvCacheDType
     enable_vision: bool
+    lora_modules: Vec<core.LoraModule> = []
 }
 
 priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
+    let runner = cli.RunnerMode.Generate
     let model_dir = ""
     let draft_model = ""
     let mtp: Option<cli.MtpMode> = .None
@@ -68,22 +74,27 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     let asr_live_model = ""
     let asr_model = ""
     let max_queue = 64u64
+    let queue_set = false
     let kv_pool_req = core.KvPoolRequest {}
     let explicit_concurrent: Option<u32> = .None
     let offload = core.OffloadPolicy.Fixed(0u32)
-    let image_limit = core.ImageLimit.model_default()
+    let image_min_pixels = 65536u64
+    let image_max_pixels = 0u64
     let generation_flags: Vec<(str, str)> = []
     let max_batched_tokens = 2048u32
     let use_fp8 = false
     let prefill = core.PrefillPrecision.Native
     let kv_cache_dtype = core.KvCacheDType.Fp16
     let enable_vision = false
+    let lora_modules: Vec<core.LoraModule> = []
 
     let i = 0u64
     while i < args.len() {
         let arg = args[i]
         if cli.take_flag_value(args, mut i, "--model")? is .Some(v) {
             model_dir = v.clone()
+        } else if cli.take_flag_value(args, mut i, "--runner")? is .Some(raw) {
+            runner = cli.parse_runner_value(raw)?
         } else if cli.take_flag_value(args, mut i, "--image-dir")? is .Some(v) {
             image_dir = v.clone()
         } else if cli.take_flag_value(args, mut i, "--model-id")? is .Some(v) {
@@ -118,6 +129,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
             let _ = core.context_blocks(v.to_u32())?
             kv_pool_req.max_seq_len = v.to_u32()
         } else if cli.take_flag_value(args, mut i, "--max-queue")? is .Some(raw) {
+            queue_set = true
             max_queue = cli.parse_u64_flag(raw, "--max-queue")?
             if max_queue == 0u64 {
                 fail core.EngineError.InvalidConfig { msg: "--max-queue must be positive" }
@@ -152,8 +164,10 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
             if draft_model == "mtp" {
                 fail core.EngineError.InvalidConfig { msg: "use --mtp [N|auto] instead of --draft-model mtp" }
             }
+        } else if cli.take_flag_value(args, mut i, "--image-min-pixels")? is .Some(raw) {
+            image_min_pixels = cli.parse_u64_flag(raw, "--image-min-pixels")?
         } else if cli.take_flag_value(args, mut i, "--image-max-pixels")? is .Some(raw) {
-            image_limit = core.ImageLimit.from_pixels(cli.parse_u64_flag(raw, "--image-max-pixels")?)?
+            image_max_pixels = cli.parse_u64_flag(raw, "--image-max-pixels")?
         } else if cli.take_flag_value(args, mut i, "--offload-mib")? is .Some(raw) {
             offload = cli.parse_offload_mib_value(raw)?
         } else if arg == "--int8-prefill" {
@@ -173,6 +187,8 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         } else if arg == "--vision" {
             enable_vision = true
             i += 1u64
+        } else if api.take_lora_modules_flag(args, mut i, mut lora_modules)? {
+            ()
         } else {
             fail core.EngineError.InvalidConfig { msg: "unknown argument: $arg" }
         }
@@ -181,6 +197,21 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
     if model_dir.is_empty() {
         fail core.EngineError.InvalidConfig { msg: "missing required --model <dir>" }
     }
+    if runner == .Pooling {
+        if queue_set { fail core.EngineError.InvalidConfig { msg: "--runner pooling does not use --max-queue" } }
+        if !lora_modules.is_empty() { fail core.EngineError.InvalidConfig { msg: "--runner pooling conflicts with --lora-modules" } }
+        cli.validate_pooling_flags(cli.PoolingFlagCheck {
+            use_fp8,
+            has_asr: !asr_model.is_empty() || !asr_live_model.is_empty(),
+            has_draft: mtp.is_some() || !draft_model.is_empty(),
+            has_generation_flags: !generation_flags.is_empty(),
+            prefill,
+            kv_cache_dtype,
+            offload,
+            explicit_concurrent,
+        })?
+    }
+    let image_limit = core.ImageLimit.from_pixels(image_max_pixels, image_min_pixels)?
     let mode = mtp ?? cli.MtpMode.Off
     if mode != .Off && !draft_model.is_empty() {
         fail core.EngineError.InvalidConfig { msg: "--mtp conflicts with --draft-model" }
@@ -191,7 +222,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         }
         n
     } else { core.MAX_SPEC_DRAFTS }
-    let max_concurrent = explicit_concurrent ?? engine.DEFAULT_CONCURRENT
+    let max_concurrent = if runner == .Pooling { 1u32 } else { explicit_concurrent ?? engine.DEFAULT_CONCURRENT }
     let engine_cfg = engine.Config {
         max_concurrent,
         host_cache_tokens: 0u64,
@@ -200,7 +231,7 @@ priv fn parse_args(args: Vec<str>) -> ServerArgs fails { core.EngineError } {
         draft_steps,
         dynamic_draft: !(mode is .Fixed(_)),
     }
-    ServerArgs { model_dir, image_dir, model_id, host_any, port, asr_model, asr_live_model, max_queue, kv_pool_req, explicit_concurrent, engine_cfg, mtp, generation_flags, use_fp8, prefill, draft_model, kv_cache_dtype, offload, image_limit, enable_vision }
+    ServerArgs { runner, model_dir, image_dir, model_id, host_any, port, asr_model, asr_live_model, max_queue, kv_pool_req, explicit_concurrent, engine_cfg, mtp, generation_flags, use_fp8, prefill, draft_model, kv_cache_dtype, offload, image_limit, enable_vision, lora_modules }
 }
 
 priv fn run_server(
@@ -220,9 +251,25 @@ priv fn run_server(
 } fails { core.EngineError } {
     let loaded = try {
         let probe = core.ModelRunner.inspect_model(cfg.model_dir, core.ModelOptions { use_fp8: cfg.use_fp8, enable_vision: cfg.enable_vision })?
-        let defaults = api.GenerationDefaults.from_config(probe.generation_config)?
-        for (flag, value) in cfg.generation_flags {
-            defaults.set_flag(flag, value)?
+        let draft_model = cli.resolve_draft_model(cfg.mtp, cfg.draft_model, probe.capabilities().speculative)
+        if !cfg.lora_modules.is_empty() {
+            let base_id = if cfg.model_id.is_empty() { probe.capabilities().default_model_id } else { cfg.model_id.clone() }
+            let _ = api.extract_lora_names(cfg.lora_modules.view_of(), base_id,
+                !cfg.asr_model.is_empty() || !cfg.asr_live_model.is_empty(),
+                asr.Backend.model_id(), asr.Backend.live_model_id())?
+            probe.lora_modules = cfg.lora_modules.clone()
+        }
+        if cfg.runner == .Pooling {
+            api.validate_pooling_model(probe)?
+        }
+        let defaults = if cfg.runner == .Pooling {
+            api.GenerationDefaults.standard()
+        } else {
+            let d = api.GenerationDefaults.from_config(probe.generation_config)?
+            for (flag, value) in cfg.generation_flags {
+                d.set_flag(flag, value)?
+            }
+            d
         }
         probe.kv_cache_dtype = cfg.kv_cache_dtype
         let plan = probe.resolve_kv_pool_plan(cfg.kv_pool_req)?
@@ -233,7 +280,6 @@ priv fn run_server(
         let seq_cap = plan.max_seq_len.to_u64() * engine_cfg.max_concurrent.to_u64()
         let pool_limit = std.num.min(active_kv_tokens, seq_cap)
         let batch_limit = std.num.min(engine_cfg.max_num_batched_tokens.to_u64(), pool_limit).to_u32()
-        let draft_model = cli.resolve_draft_model(cfg.mtp, cfg.draft_model, probe.capabilities().speculative)
         let mtp_config = core.MtpConfig {
             wide_suffix: engine_cfg.dynamic_draft && engine_cfg.max_num_batched_tokens > core.SUFFIX_DRAFTS,
         }
@@ -282,7 +328,7 @@ priv fn run_server(
                 _ => "auto(0)"
             }
         }
-        std.sys.Stdio.eprintln("perfuse: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, concurrent=$concurrent_label, kv=${cfg.kv_cache_dtype}, kv_cache_tokens=${plan.total_kv_tokens}, gpu_kv_tokens=${plan.gpu_kv_tokens}, active_kv_tokens=$active_kv_tokens, host_l2_tokens=${plan.host_l2_tokens}, tiered_kv=${model.is_tiered_kv()}, $spec_label, vision=${model.supports_images()}, fp8=${cfg.use_fp8}, prefill=${cfg.prefill}, offload_mib=$offload_label)")
+        std.sys.Stdio.eprintln("perfuse: loaded tokenizer (${tok_ms}ms) + model (${model_ms}ms, concurrent=$concurrent_label, kv=${cfg.kv_cache_dtype}, kv_cache_tokens=${plan.total_kv_tokens}, gpu_kv_tokens=${plan.gpu_kv_tokens}, active_kv_tokens=$active_kv_tokens, host_l2_tokens=${plan.host_l2_tokens}, tiered_kv=${model.is_tiered_kv()}, $spec_label, vision=${model.supports_images()}, fp8=${cfg.use_fp8}, prefill=${cfg.prefill}, offload_mib=$offload_label, lora=${model.meta.lora_modules.len()})")
         (move model, tok, engine_cfg, defaults)
     } catch {
         e => {
@@ -292,7 +338,19 @@ priv fn run_server(
     }
     let (model, tok, engine_cfg, defaults) = move loaded
     let model_id = if !cfg.model_id.is_empty() { cfg.model_id.clone() }
+        else if cfg.runner == .Pooling { "qwen3-vl-embedding-2b" }
         else { model.meta.capabilities().default_model_id }
+    if cfg.runner == .Pooling {
+        api.serve_embeddings_on_signals(move model, tok, move signals, api.EmbeddingServerOptions {
+            host_any: cfg.host_any,
+            image_dir: cfg.image_dir.clone(),
+            image_limit: cfg.image_limit,
+            port: cfg.port,
+            model_id,
+            drain_ms: 5000u64,
+        })?
+        return
+    }
     api.serve_on_signals(move model, tok, move signals, api.ServerOptions {
         host_any: cfg.host_any,
         image_dir: cfg.image_dir.clone(),

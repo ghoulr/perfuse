@@ -327,6 +327,7 @@ priv struct TestLlmServerOpts {
     image_input: Option<ImageInput> = .None
     image_dir: str = ""
     model_id: str = "qwen3"
+    lora_names: Vec<str> = []
     asr_enabled: bool = false
     effective_max_seq: u32 = 4096u32
     max_queue: u64 = 8u64
@@ -434,6 +435,8 @@ priv fn loopback_run_with_adapters(
             fref,
             vref,
             opts.defaults,
+            false,
+            opts.lora_names,
         )
         if err is .Some(msg) {
             std.sys.Stdio.eprintln("HTTP test server error: $msg")
@@ -1853,6 +1856,154 @@ test "HTTP loopback delivers >262144-byte UTF-8/escaped SSE with long stop, cros
 
             assert wait_flights_idle(fix.flights)
         }
+        loopback_assert_no_leaked_flights(fix)
+    }
+}
+
+test "extract_lora_names preserves order and rejects empty, duplicate, base, and ASR collisions" {
+    let valid = extract_lora_names(
+        [
+            core.LoraModule { name: "sql", path: "/lora/sql" },
+            core.LoraModule { name: "vision-ft", path: "/lora/v" },
+        ],
+        "qwen3-vl",
+        true,
+        "cohere-transcribe-2.0",
+        "x-asr-zh-en",
+    )?
+    assert valid == ["sql", "vision-ft"]
+
+    assert (try extract_lora_names([core.LoraModule { name: "", path: "/a" }], "qwen3-vl", false, "", "")) is .Err(.InvalidConfig { .. })
+    assert (try extract_lora_names([core.LoraModule { name: "  ", path: "/a" }], "qwen3-vl", false, "", "")) is .Err(.InvalidConfig { .. })
+    assert (try extract_lora_names([core.LoraModule { name: "qwen3-vl", path: "/a" }], "qwen3-vl", false, "", "")) is .Err(.InvalidConfig { .. })
+    assert (try extract_lora_names(
+        [core.LoraModule { name: "a", path: "/1" }, core.LoraModule { name: "a", path: "/2" }],
+        "qwen3-vl", false, "", "",
+    )) is .Err(.InvalidConfig { .. })
+    assert (try extract_lora_names(
+        [core.LoraModule { name: "cohere-transcribe-2.0", path: "/1" }],
+        "qwen3-vl", true, "cohere-transcribe-2.0", "",
+    )) is .Err(.InvalidConfig { .. })
+    // When ASR is disabled, an adapter may use any name other than the base model id.
+    assert extract_lora_names(
+        [core.LoraModule { name: "cohere-transcribe-2.0", path: "/1" }],
+        "qwen3-vl", false, "cohere-transcribe-2.0", "",
+    )? == ["cohere-transcribe-2.0"]
+}
+
+test "LoRA aliases appear in /v1/models, route to adapter_id 0/1/2, echo requested model on stream and non-stream, and reject unknown models" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let fix = loopback_fixture_new(make_test_tokenizer()?)?
+        defer loopback_fixture_close(move fix)
+        let seen_adapters = std.sync.Shared.new_mutex(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex(move seen_adapters)
+
+        scope {
+            let t_engine = fork {
+                let adapters_ref = seen_adapters.share()
+                defer std.sync.Shared.release_mutex(move adapters_ref)
+                while (try fix.cmd_ch.recv()) is .Ok(req) {
+                    let aid = req.adapter_id
+                    std.sync.Shared.with_mutex(adapters_ref, { mut v => v.push(aid) })
+                    if req.max_new_tokens > 0u32 {
+                        let _ = req.tx.try_send(engine.TokenEvent.Token { id: 48u32 + aid })
+                        let _ = req.tx.try_send(engine.TokenEvent.Done { reason: .Stop, completion_tokens: 1u64 })
+                    } else {
+                        let _ = req.tx.try_send(engine.TokenEvent.Done { reason: .Length, completion_tokens: 0u64 })
+                    }
+                    engine.Request.drop_unused(move req)
+                    fix.handle.wake()
+                }
+            }
+
+            let t_srv = fork {
+                loopback_run_llm_server(fix, TestLlmServerOpts {
+                    model_id: "qwen3-vl",
+                    lora_names: ["lora-a", "lora-b"],
+                })
+            }
+
+            defer std.tasks.Task.join_ok<()>(move t_engine)
+            defer std.tasks.Task.join_ok<()>(move t_srv)
+            defer loopback_shutdown(fix)
+
+            // 1. GET /v1/models lists base + LoRA aliases in order.
+            let rm = test_get(fix.port, "/v1/models")?
+            assert rm.status == 200u16
+            let mc = std.json.Cursor.new(rm.body.view_of())
+            assert mc.field("data")?.index(0u64)?.field("id")?.as_str()? == "qwen3-vl"
+            assert mc.field("data")?.index(1u64)?.field("id")?.as_str()? == "lora-a"
+            assert mc.field("data")?.index(2u64)?.field("id")?.as_str()? == "lora-b"
+            assert (try mc.field("data")?.index(3u64)).is_err()
+
+            // 2. Unknown model is rejected with 404 on both endpoints before enqueueing.
+            let bad_chat: [u8] = r#"{"model":"no-such-lora","messages":[{"role":"user","content":"hi"}]}"#
+            let bad_cmpl: [u8] = r#"{"model":"no-such-lora","prompt":"hi"}"#
+            assert test_post(fix.port, "/v1/chat/completions", "application/json", bad_chat)?.status == 404u16
+            assert test_post(fix.port, "/v1/completions", "application/json", bad_cmpl)?.status == 404u16
+
+            // 3. Non-streaming chat: base -> adapter 0, lora-a -> adapter 1, lora-b -> adapter 2.
+            let c0 = test_post(fix.port, "/v1/chat/completions", "application/json",
+                r#"{"model":"qwen3-vl","messages":[{"role":"user","content":"hi"}]}"#)?
+            assert c0.status == 200u16
+            let c0c = std.json.Cursor.new(c0.body.view_of())
+            assert c0c.field("model")?.as_str()? == "qwen3-vl"
+            assert c0c.field("choices")?.index(0u64)?.field("message")?.field("content")?.as_str()? == "0"
+
+            let c1 = test_post(fix.port, "/v1/chat/completions", "application/json",
+                r#"{"model":"lora-a","messages":[{"role":"user","content":"hi"}]}"#)?
+            assert c1.status == 200u16
+            let c1c = std.json.Cursor.new(c1.body.view_of())
+            assert c1c.field("model")?.as_str()? == "lora-a"
+            assert c1c.field("choices")?.index(0u64)?.field("message")?.field("content")?.as_str()? == "1"
+
+            let c2 = test_post(fix.port, "/v1/chat/completions", "application/json",
+                r#"{"model":"lora-b","messages":[{"role":"user","content":"hi"}]}"#)?
+            assert c2.status == 200u16
+            let c2c = std.json.Cursor.new(c2.body.view_of())
+            assert c2c.field("model")?.as_str()? == "lora-b"
+            assert c2c.field("choices")?.index(0u64)?.field("message")?.field("content")?.as_str()? == "2"
+
+            // 4. Streaming chat (normal + 0-token empty role chunk + include_usage) echoes alias in every SSE frame.
+            let cs = test_post(fix.port, "/v1/chat/completions", "application/json",
+                r#"{"model":"lora-a","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}"#)?
+            assert cs.status == 200u16
+            let cs_frames = parse_sse_frames(cs.body.view_of())?
+            assert cs_frames.len() == 4u64 && cs_frames[3u64] == "[DONE]"
+            for idx in 0u64..3u64 {
+                assert std.json.Cursor.new(cs_frames[idx]).field("model")?.as_str()? == "lora-a"
+            }
+
+            let cs_empty = test_post(fix.port, "/v1/chat/completions", "application/json",
+                r#"{"model":"lora-b","messages":[{"role":"user","content":"hi"}],"max_tokens":0,"stream":true,"stream_options":{"include_usage":true}}"#)?
+            assert cs_empty.status == 200u16
+            let cs_empty_frames = parse_sse_frames(cs_empty.body.view_of())?
+            assert cs_empty_frames.len() == 4u64 && cs_empty_frames[3u64] == "[DONE]"
+            for idx in 0u64..3u64 {
+                assert std.json.Cursor.new(cs_empty_frames[idx]).field("model")?.as_str()? == "lora-b"
+            }
+
+            // 5. Completions non-streaming and streaming (with include_usage) route and echo alias.
+            let t1 = test_post(fix.port, "/v1/completions", "application/json",
+                r#"{"model":"lora-b","prompt":"hi"}"#)?
+            assert t1.status == 200u16
+            let t1c = std.json.Cursor.new(t1.body.view_of())
+            assert t1c.field("model")?.as_str()? == "lora-b"
+            assert t1c.field("choices")?.index(0u64)?.field("text")?.as_str()? == "2"
+
+            let ts = test_post(fix.port, "/v1/completions", "application/json",
+                r#"{"model":"lora-a","prompt":"hi","stream":true,"stream_options":{"include_usage":true}}"#)?
+            assert ts.status == 200u16
+            let ts_frames = parse_sse_frames(ts.body.view_of())?
+            assert ts_frames.len() == 4u64 && ts_frames[3u64] == "[DONE]"
+            for idx in 0u64..3u64 {
+                assert std.json.Cursor.new(ts_frames[idx]).field("model")?.as_str()? == "lora-a"
+            }
+
+            assert wait_flights_idle(fix.flights)
+        }
+        let recorded = std.sync.Shared.with_mutex(seen_adapters, { v => v.clone() })
+        assert recorded == [0u32, 1u32, 2u32, 1u32, 2u32, 2u32, 1u32]
         loopback_assert_no_leaked_flights(fix)
     }
 }

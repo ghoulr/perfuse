@@ -1564,20 +1564,20 @@ void test_end_to_end_speculative() {
         auto ready = [&] { return perfuse_cuda_image_ready(model.handle, img_id); };
         auto available = [&] { return perfuse_cuda_can_encode_image(model.handle); };
         require_api(perfuse_cuda_encode_image(
-            model.handle, jpeg.data(), 2, ROWS, COLS, &img_id), "3f submit truncated JPEG");
+            model.handle, jpeg.data(), 2, ROWS, COLS, 0, &img_id), "3f submit truncated JPEG");
         require(poll(ready) == -1 && last_api_error().find("JPEG") != std::string::npos,
                 "3f async decode error lost");
         perfuse_cuda_release_image(model.handle, img_id);
         require(available() == 1, "3f failed job blocked next image");
 
         require_api(perfuse_cuda_encode_image(
-            model.handle, jpeg.data(), jpeg.size(), ROWS, COLS, &img_id), "3f submit cancelled image");
+            model.handle, jpeg.data(), jpeg.size(), ROWS, COLS, 0, &img_id), "3f submit cancelled image");
         perfuse_cuda_release_image(model.handle, img_id);
         require(ready() == -1, "3f released lease was still visible");
         require(poll(available) == 1, "3f cancelled encoder did not recover");
 
         require_api(perfuse_cuda_encode_image(
-            model.handle, jpeg.data(), jpeg.size(), ROWS, COLS, &img_id), "3f encode_image");
+            model.handle, jpeg.data(), jpeg.size(), ROWS, COLS, 0, &img_id), "3f encode_image");
 
         std::fill(jpeg.begin(), jpeg.end(), 0);
         require(!available(), "3f unclaimed result lost backpressure");
@@ -1614,6 +1614,18 @@ void test_end_to_end_speculative() {
         uint32_t si[1] = {static_cast<uint32_t>(P - 1)};
         PerfuseCudaSamplingParams greedy{0.0f, 1.0f, 0u, 0u, 0.0f, 0.0f, 1.0f};
         uint32_t ticket = 0, tok0 = 0;
+        // Pooling claims images directly in submit_step, without polling image_ready.
+        const uint8_t truncated[] = {0xff, 0xd8};
+        auto bad = vslice;
+        require_api(perfuse_cuda_encode_image(model.handle, truncated, sizeof(truncated), ROWS, COLS, 0, &bad.id),
+                    "3f submit direct truncated JPEG");
+        require(perfuse_cuda_submit_step(
+            model.handle, vprompt.data(), P, nullptr, 0, vpos.data(), P, slots.data(), P,
+            qs, 2, ctx, 1, &sid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
+            si, 1, &sid, 1, &greedy, 1, &bad, 1, &ticket) != 0 && last_api_error().find("JPEG") != std::string::npos,
+            "3f direct decode error lost");
+        require(available() == 1, "3f blocking claim returned before encoder cleanup");
+        perfuse_cuda_release_image(model.handle, bad.id);
         require_api(perfuse_cuda_submit_step(
             model.handle, vprompt.data(), P, nullptr, 0, vpos.data(), P, slots.data(), P,
             qs, 2, ctx, 1, &sid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
@@ -2745,7 +2757,14 @@ void test_c1_c2_i4_regressions() {
 // ============================================================================
 // Test 9: Dense Qwen3 Penalty Slot Reuse (C3), Pure KV Hit Seeding (C3), & Preemption gen_counts (I1)
 // ============================================================================
-void test_dense_prefill_and_penalties(uint32_t head_dim, bool ngram = false) {
+void test_dense_prefill_and_penalties(uint32_t head_dim, bool ngram = false, bool lora = false, bool fp8 = false) {
+    if (fp8) {
+        int dev = 0, major = 0, minor = 0;
+        check_cuda(cudaGetDevice(&dev), "fp8 test device");
+        check_cuda(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "fp8 test cc major");
+        check_cuda(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev), "fp8 test cc minor");
+        if (major < 8 || (major == 8 && minor < 9)) return;
+    }
     PerfuseCudaModelConfig cfg{};
     cfg.vocab_size = 256;
     // Include full-size BF16 projections: tiny matrices can miss the GEMV dispatch.
@@ -2759,6 +2778,7 @@ void test_dense_prefill_and_penalties(uint32_t head_dim, bool ngram = false) {
     cfg.rms_norm_eps = 1e-6f;
     cfg.rope_theta = 100000.0f;
     cfg.tie_word_embeddings = 1;
+    cfg.use_fp8 = fp8 ? 1u : 0u;
 
     uint64_t handle = 0;
     require_api(perfuse_cuda_create(&cfg, &handle), "dense create");
@@ -2802,7 +2822,132 @@ void test_dense_prefill_and_penalties(uint32_t head_dim, bool ngram = false) {
 
     constexpr uint32_t BLOCK_SIZE = 16;
     constexpr uint32_t NUM_BLOCKS = 16;
+    if (lora) {
+        for (uint32_t id : {1u, 2u}) {
+            auto factor = [&](const std::string& suffix, uint32_t rows, uint32_t cols) {
+                std::string name = "model.language_model.layers.0." + suffix + ".weight";
+                std::vector<float> data(rows * cols);
+                for (auto& x : data) x = norm(rng);
+                require_api(perfuse_cuda_load_lora(handle, id, reinterpret_cast<const uint8_t*>(name.data()),
+                    name.size(), reinterpret_cast<const uint8_t*>(data.data()), data.size()*sizeof(float),
+                    rows, cols, 2, 8.f), "dense LoRA factor");
+            };
+            auto pair = [&](const std::string& name, int in, int out) {
+                factor(name + ".lora_A", id * 4, in);
+                factor(name + ".lora_B", out, id * 4);
+            };
+            pair("mlp.down_proj", I, H);
+            if (head_dim == 128) {
+                pair("self_attn.q_proj", H, Q);
+                if (id == 2) pair("self_attn.k_proj", H, KV);
+                pair("self_attn.v_proj", H, KV);
+                pair("mlp.gate_proj", H, I);
+                pair("mlp.up_proj", H, I);
+            }
+        }
+    }
     require_api(perfuse_cuda_finalize(handle, NUM_BLOCKS, BLOCK_SIZE), "dense finalize");
+
+    if (lora) {
+        // Replay the same graph with permuted adapters. All three rows use the same prompt.
+        auto run = [&](std::vector<uint32_t> ids, bool prefill) {
+            uint32_t input[] = {7, 7, 7}, pos[] = {0, 0, 0}, qs[] = {0, 1, 2, 3}, ctx[] = {1, 1, 1};
+            int32_t blocks[] = {0, 1, 2}, slots[] = {0, 16, 32};
+            uint64_t seq[] = {1, 2, 3};
+            PerfuseCudaSamplingParams params[] = {kGreedyParams, kGreedyParams, kGreedyParams};
+            uint32_t ticket = 0;
+            require_api(perfuse_cuda_submit_batch(handle, input, 3, nullptr, 0, pos, 3, slots, 3,
+                qs, 4, ctx, 3, seq, 3, blocks, 3, 1, qs, 3, seq, 3, params, 3, nullptr, 0,
+                nullptr, 0, 0, nullptr, 0, prefill, ids.data(), ids.size(), 0, &ticket), "mixed LoRA");
+            std::vector<uint32_t> out(3);
+            require_api(perfuse_cuda_collect_step(handle, ticket, out.data(), 3), "collect mixed LoRA");
+            for (auto sid : seq) perfuse_cuda_release_seq(handle, sid);
+            return out;
+        };
+        for (bool prefill : {true, false}) {
+            auto y = run({0, 1, 2}, prefill);
+            require(y[0] != y[1] && y[0] != y[2] && y[1] != y[2], "LoRA factors must affect logits");
+            require(run({2, 0, 1}, prefill) == std::vector<uint32_t>{y[2], y[0], y[1]}, "LoRA row identity");
+            if (fp8) {
+                // Online FP8 uses a batch-wide activation scale, so check uniformity across base rows.
+                auto base = run({}, prefill);
+                require(base[0] == base[1] && base[0] == base[2], "FP8 LoRA base reset uniformity");
+                require(run({0, 0, 0}, prefill) == base, "FP8 LoRA empty matches zero");
+            } else {
+                require(run({}, prefill) == std::vector<uint32_t>(3, y[0]), "LoRA base reset");
+            }
+        }
+        if (head_dim == 128 && !fp8) {
+            // A prefill in the first row moves both LoRA decode rows in the packed batch.
+            // Compare the entire distributions, including logits far from the greedy winner.
+            auto logits = [&] {
+                std::vector<uint16_t> values(3 * V);
+                require_api(perfuse_cuda_qwen4_test_copy_logits(handle, values.data(), values.size()), "LoRA logits");
+                return values;
+            };
+            run({0, 1, 2}, false);
+            auto decode = logits();
+            uint32_t input[18], pos[18]{}, qs[] = {0, 16, 17, 18}, ctx[] = {16, 1, 1};
+            uint32_t si[] = {15, 16, 17}, ids[] = {0, 1, 2}, ticket = 0, out[3];
+            int32_t blocks[] = {0, 1, 2}, slots[18];
+            std::fill_n(input, 18, 7u);
+            std::iota(pos, pos + 16, 0u);
+            std::iota(slots, slots + 17, 0);
+            slots[17] = 32;
+            uint64_t seq[] = {1, 2, 3};
+            PerfuseCudaSamplingParams params[] = {kGreedyParams, kGreedyParams, kGreedyParams};
+            require_api(perfuse_cuda_submit_batch(handle, input, 18, nullptr, 0, pos, 18, slots, 18,
+                qs, 4, ctx, 3, seq, 3, blocks, 3, 1, si, 3, seq, 3, params, 3, nullptr, 0,
+                nullptr, 0, 0, nullptr, 0, 1, ids, 3, 0, &ticket), "mixed BF16 LoRA prefill");
+            require_api(perfuse_cuda_collect_step(handle, ticket, out, 3), "collect mixed BF16 LoRA prefill");
+            auto mixed = logits();
+            require(std::equal(decode.begin() + V, decode.end(), mixed.begin() + V), "mixed LoRA decode drift");
+            for (auto sid : seq) perfuse_cuda_release_seq(handle, sid);
+        }
+        if (fp8) {
+            // Exercise eager multi-token prefill (T > num_seqs) and B=1 W8A16 GEMV decode graph.
+            auto run_prefill = [&](std::vector<uint32_t> ids) {
+                uint32_t input[] = {7, 11, 7, 11, 7, 11}, pos[] = {0, 1, 0, 1, 0, 1};
+                uint32_t qs[] = {0, 2, 4, 6}, ctx[] = {2, 2, 2}, si[] = {1, 3, 5};
+                int32_t blocks[] = {0, 1, 2}, slots[] = {0, 1, 16, 17, 32, 33};
+                uint64_t seq[] = {1, 2, 3};
+                PerfuseCudaSamplingParams params[] = {kGreedyParams, kGreedyParams, kGreedyParams};
+                uint32_t ticket = 0;
+                require_api(perfuse_cuda_submit_batch(handle, input, 6, nullptr, 0, pos, 6, slots, 6,
+                    qs, 4, ctx, 3, seq, 3, blocks, 3, 1, si, 3, seq, 3, params, 3, nullptr, 0,
+                    nullptr, 0, 0, nullptr, 0, 1, ids.data(), ids.size(), 0, &ticket), "mixed FP8 LoRA prefill");
+                std::vector<uint32_t> out(3);
+                require_api(perfuse_cuda_collect_step(handle, ticket, out.data(), 3), "collect FP8 LoRA prefill");
+                for (auto sid : seq) perfuse_cuda_release_seq(handle, sid);
+                return out;
+            };
+            auto p = run_prefill({0, 1, 2});
+            require(p[0] != p[1] && p[0] != p[2] && p[1] != p[2], "FP8 LoRA prefill factors must affect logits");
+            require(run_prefill({2, 0, 1}) == std::vector<uint32_t>{p[2], p[0], p[1]}, "FP8 LoRA prefill row identity");
+            auto pbase = run_prefill({});
+            require(pbase[0] == pbase[1] && pbase[0] == pbase[2], "FP8 LoRA prefill base reset uniformity");
+            require(run_prefill({0, 0, 0}) == pbase, "FP8 LoRA prefill empty matches zero");
+
+            auto run_one = [&](std::vector<uint32_t> ids) {
+                uint32_t input[] = {7}, pos[] = {0}, qs[] = {0, 1}, ctx[] = {1}, si[] = {0};
+                int32_t blocks[] = {0}, slots[] = {0};
+                uint64_t seq[] = {1};
+                PerfuseCudaSamplingParams params[] = {kGreedyParams};
+                uint32_t ticket = 0, out = 0;
+                require_api(perfuse_cuda_submit_batch(handle, input, 1, nullptr, 0, pos, 1, slots, 1,
+                    qs, 2, ctx, 1, seq, 1, blocks, 1, 1, si, 1, seq, 1, params, 1, nullptr, 0,
+                    nullptr, 0, 0, nullptr, 0, 0, ids.data(), ids.size(), 0, &ticket), "single FP8 LoRA decode");
+                require_api(perfuse_cuda_collect_step(handle, ticket, &out, 1), "collect single FP8 LoRA decode");
+                perfuse_cuda_release_seq(handle, 1);
+                return out;
+            };
+            uint32_t s0 = run_one({0}), s1 = run_one({1}), s2 = run_one({2});
+            require(s0 != s1 && s0 != s2 && s1 != s2, "FP8 LoRA B=1 GEMV factors must affect logits");
+            require(run_one({}) == s0, "FP8 LoRA B=1 base reset");
+            std::printf("[PASS] Test 9 (D=%u, fp8+lora): mixed-batch FP8+LoRA graph, prefill & B=1 GEMV\n", head_dim);
+        }
+        return;
+    }
 
     auto run_step = [&](uint64_t sid, const std::vector<uint32_t>& toks, uint32_t start_pos,
                         const std::vector<int32_t>& bt, PerfuseCudaSamplingParams sp, bool prefill = false) -> uint32_t {
@@ -2822,7 +2967,7 @@ void test_dense_prefill_and_penalties(uint32_t head_dim, bool ngram = false) {
             handle, toks.data(), T, nullptr, 0, pos.data(), T, slots.data(), T,
             qs, 2, ctx, 1, &sid, 1, bt.data(), bt.size(), static_cast<uint32_t>(bt.size()),
             si, 1, &sid, 1, &sp, 1, nullptr, 0, nullptr, 0, 0, nullptr, 0,
-            prefill || T > 1, &ticket), "dense submit_batch");
+            prefill || T > 1, nullptr, 0, 0, &ticket), "dense submit_batch");
         require_api(perfuse_cuda_collect_step(handle, ticket, &tok, 1), "dense collect_step");
         return tok;
     };
@@ -6741,7 +6886,7 @@ void test_dflash2_end_to_end() {
                 uint64_t img_id = 0;
                 constexpr uint32_t ROWS = 2, COLS = 3, IMG_TOKS = ROWS * COLS, MROPE_DELTA = IMG_TOKS - 3u;
                 require_api(perfuse_cuda_encode_image(
-                    model.handle, jpeg.data(), jpeg.size(), ROWS, COLS, &img_id), "13e encode_image");
+                    model.handle, jpeg.data(), jpeg.size(), ROWS, COLS, 0, &img_id), "13e encode_image");
                 std::vector<uint32_t> vprompt = {11, 12, 13, 250, 250, 250, 250, 250, 250, 40, 41, 42, 43};
                 std::vector<uint32_t> vpos = {0, 1, 2, 3, 3, 3, 3, 3, 3, 6, 7, 8, 9};
                 PerfuseCudaVisionSlice vslice{img_id, 3u, 0u, IMG_TOKS, 0u};
@@ -7309,7 +7454,7 @@ static void test_mtp_device_metadata_reuse_regressions() {
             uint64_t img_id = 0;
             constexpr uint32_t ROWS = 2, COLS = 3, IMG_TOKS = ROWS * COLS, T_PROMPT = 160;
             require_api(perfuse_cuda_encode_image(
-                model.handle, jpeg.data(), jpeg.size(), ROWS, COLS, &img_id), "15b encode_image");
+                model.handle, jpeg.data(), jpeg.size(), ROWS, COLS, 0, &img_id), "15b encode_image");
 
             // Place 5 vision slices (6 tokens each, spaced every 30 tokens) inside a 160-token prompt:
             // d_skip_mask[0] has length 160 (no OOB), and EVERY 31-token window in [0..159] hits a slice!
@@ -7662,7 +7807,10 @@ int main(int argc, char** argv) {
         test_gpu_penalties_kernels();
         test_c1_c2_i4_regressions();
         test_dense_prefill_and_penalties(32);
+        test_dense_prefill_and_penalties(32, false, true);
+        test_dense_prefill_and_penalties(32, false, true, true);
         test_dense_prefill_and_penalties(128);
+        test_dense_prefill_and_penalties(128, false, true);
 #if CUDART_VERSION >= 12080
         test_dense_prefill_and_penalties(128, true);
 #endif

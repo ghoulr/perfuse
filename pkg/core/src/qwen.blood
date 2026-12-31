@@ -35,6 +35,12 @@ pub service QwenLoader {
     fn fitq_table(_handle: u64, _path: [u8]) fails { EngineError } {
         fail EngineError.InvalidConfig { msg: "FITQ models require the CUDA backend" }
     }
+    fn load_lora(
+        _handle: u64, _adapter_id: u32, _name: [u8], _data: [u8],
+        _rows: u32, _cols: u32, _dtype: DType, _scale: f32,
+    ) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "this backend does not support LoRA" }
+    }
     fn load_weight(handle: u64, name: [u8], dtype: DType, shape: [i64], data: [u8]) fails { EngineError }
     fn finalize_model(handle: u64, num_kv_blocks: u32, block_size: u32) fails { EngineError }
     fn supports_images(_handle: u64) -> bool { false }
@@ -47,6 +53,7 @@ pub fn load_qwen_model(
     request: LoadRequest,
 ) -> LoadedModel needs { std.sys.Fs, QwenLoader } fails { EngineError } {
     let meta = move base_meta
+    meta.validate_lora(request)?
     let caps = meta.resolve_capabilities()?
     let offload_placement = prepare_qwen_options(mut meta, caps, request)?
     let fitq_plan = match parse_quantization_config(meta.quantization_config)? {
@@ -67,6 +74,7 @@ pub fn load_qwen_model(
         fail EngineError.InvalidConfig { msg: "--vision requires a CUDA backend built with nvJPEG" }
     }
 
+    load_lora_modules(handle, meta)?
     if fitq_plan is .Some(plan) {
         for m in plan.matrices {
             QwenLoader.fitq_matrix(
@@ -125,7 +133,7 @@ priv fn prepare_qwen_options(
     }
     meta.config.int8_prefill = if int8_prefill { 1u8 } else { 0u8 }
     meta.offload_mib = 0u32
-    meta.max_batched_tokens = 0u32
+    meta.max_batched_tokens = request.max_batched_tokens
     let .Fixed(budget_mib) = request.offload else { return .None }
     if budget_mib == 0u32 { return .None }
     if !caps.supports_weight_offload {

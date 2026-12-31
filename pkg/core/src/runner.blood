@@ -39,6 +39,7 @@ pub fn StepWork.prefill_kv(w: StepWork) -> u64 {
 
 pub struct StepBatch {
     pub work: StepWork = StepWork {}
+    pub embedding_dim: u32 = 0u32
     pub vision: Vec<VisionSlice> = []
     pub token_ids: Vec<u32>
     pub prev_sample_slots: Vec<i32>
@@ -47,6 +48,7 @@ pub struct StepBatch {
     pub query_starts: Vec<u32>
     pub context_lens: Vec<u32>
     pub seq_ids: Vec<u64> = []
+    pub adapter_ids: Vec<u32> = []
     pub block_tables: Vec<i32>
     pub max_blocks_per_seq: u32
     pub sample_token_indices: Vec<u32>
@@ -75,6 +77,7 @@ pub fn StepBatch.new() -> StepBatch {
 
 pub fn StepBatch.clear(mut b: StepBatch) {
     b.work = StepWork {}
+    b.embedding_dim = 0u32
     b.vision.clear()
     b.token_ids.clear()
     b.prev_sample_slots.clear()
@@ -83,6 +86,7 @@ pub fn StepBatch.clear(mut b: StepBatch) {
     b.query_starts.clear()
     b.context_lens.clear()
     b.seq_ids.clear()
+    b.adapter_ids.clear()
     b.block_tables.clear()
     b.max_blocks_per_seq = 0u32
     b.sample_token_indices.clear()
@@ -268,6 +272,9 @@ pub service ModelRunner {
     fn image_ready(_handle: u64, _id: u64) -> bool fails { EngineError } { true }
     fn release_image(_handle: u64, _id: u64) {}
     fn submit_step(handle: u64, batch: StepBatch) -> u32 fails { EngineError }
+    fn collect_embedding(_handle: u64, _slot: u32, mut _out: [f32]) fails { EngineError } {
+        fail EngineError.InvalidConfig { msg: "this backend does not support pooling" }
+    }
     fn collect_step(handle: u64, slot: u32, mut out_tokens: [u32]) fails { EngineError }
     fn last_step_gpu_us(_handle: u64) -> u64 { 0u64 }
     fn try_grouped_prefill(
@@ -506,6 +513,12 @@ pub fn LoadedModel.submit_step(
     m: LoadedModel,
     batch: StepBatch,
 ) -> StepTicket needs { ModelRunner } fails { EngineError } {
+    let num_seqs = if batch.query_starts.is_empty() { 0u64 } else { batch.query_starts.len() - 1u64 }
+    if !batch.adapter_ids.is_empty() && batch.adapter_ids.len() != num_seqs {
+        fail EngineError.InvalidConfig {
+            msg: "step batch adapter_ids length ${batch.adapter_ids.len()} must match sequence count $num_seqs"
+        }
+    }
     let slot = ModelRunner.submit_step(m.handle, batch)?
     StepTicket {
         owner: m.handle,

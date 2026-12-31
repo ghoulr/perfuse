@@ -209,7 +209,7 @@ StepResult run_batch_step(
             nullptr, 0,
             vocab_masks->data(), vocab_masks->size(), mask_words,
             mask_offsets->data(), mask_offsets->size(),
-            tokens.size() > num_seqs, &slot), "submit_batch");
+            tokens.size() > num_seqs, nullptr, 0, 0, &slot), "submit_batch");
     } else {
         require_api(perfuse_cuda_submit_step(
             model.handle,

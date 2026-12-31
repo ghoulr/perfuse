@@ -71,6 +71,7 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/draft_linear.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/eagle.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/linear.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/lora.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/fitq_codec.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/fitq.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/fitq_small.cuh"

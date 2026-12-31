@@ -1,0 +1,323 @@
+namespace api
+
+priv const TEST_IMG_PAD_ID: u32 = 260u32
+
+priv fn make_qwen3_vl_test_tokenizer() -> tokenizer.Tokenizer fails { core.EngineError } {
+    make_byte_test_tokenizer([
+        (256u64, "<|im_start|>"),
+        (257u64, "<|im_end|>"),
+        (261u64, "<|endoftext|>"),
+        (258u64, "<|vision_start|>"),
+        (259u64, "<|vision_end|>"),
+        (TEST_IMG_PAD_ID.to_u64(), "<|image_pad|>"),
+    ], [])?
+}
+
+priv fn make_test_png_data_uri(width: u32, height: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(33u64)
+    out.push_bytes([0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8])
+    out.push_u32_be(13u32)
+    out.push_bytes(b"IHDR")
+    out.push_u32_be(width)
+    out.push_u32_be(height)
+    out.push_bytes([8u8, 2u8, 0u8, 0u8, 0u8])
+    out.push_u32_be(0u32)
+    let b64 = std.enc.base64_str(out.view_of(), .Standard)
+    "data:image/png;base64,$b64"
+}
+
+priv struct PoolingMockState {
+    healthy: bool = true
+    fail_collect: bool = false
+    next_img_id: u64 = 1u64
+    live_images: u64 = 0u64
+    last_tokens: u64 = 0u64
+    last_vision_slices: u64 = 0u64
+    last_dim: u32 = 0u32
+    last_img: Option<(u32, u32, u32)> = .None
+    step_calls: u64 = 0u64
+    destroy_calls: u32 = 0u32
+}
+
+priv layer PoolingMockRunner(
+    st: std.sync.Shared<std.sync.Mutex<PoolingMockState>>,
+): core.ModelRunner {
+    fn is_healthy(_h: u64) -> bool {
+        std.sync.Shared.with_mutex(st, { s => s.healthy })
+    }
+    fn supports_images(_h: u64) -> bool { true }
+    fn encode_image(_h: u64, image: core.Image) -> u64 fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let id = s.next_img_id
+            s.next_img_id += 1u64
+            s.live_images += 1u64
+            s.last_img = .Some((image.start, image.rows, image.cols))
+            id
+        })
+    }
+    fn release_image(_h: u64, _id: u64) {
+        std.sync.Shared.with_mutex(st, { mut s => s.live_images -= 1u64 })
+    }
+    fn submit_step(_h: u64, batch: core.StepBatch) -> u32 fails { core.EngineError } {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.step_calls += 1u64
+            s.last_tokens = batch.context_lens[0].to_u64()
+            s.last_vision_slices = batch.vision.len()
+            s.last_dim = batch.embedding_dim
+        })
+        0u32
+    }
+    fn collect_step(_h: u64, _slot: u32, mut _out_tokens: [u32]) fails { core.EngineError } {}
+    fn collect_embedding(_h: u64, _slot: u32, mut out: [f32]) fails { core.EngineError } {
+        let (should_fail, tokens, slices) = std.sync.Shared.with_mutex(st, { s =>
+            (s.fail_collect, s.last_tokens, s.last_vision_slices)
+        })
+        if should_fail {
+            fail core.EngineError.Backend { msg: "simulated pooling failure" }
+        }
+        for i in 0u64..out.len() {
+            out[i] = if i == 0u64 { tokens.to_f32() } else if i == 1u64 { slices.to_f32() } else { 0.5f32 }
+        }
+    }
+    fn release_seq(_h: u64, _seq_id: u64) {}
+    fn destroy_model(_h: u64) {
+        std.sync.Shared.with_mutex(st, { mut s => s.destroy_calls += 1u32 })
+    }
+}
+
+priv fn make_pooling_test_meta(with_vision: bool = true, max_seq_len: u32 = 1024u32) -> core.ModelMeta {
+    let vision = if with_vision {
+        Option<core.VisionConfig>.Some(core.VisionConfig {
+            depth: 2u32,
+            hidden_size: 64u32,
+            intermediate_size: 128u32,
+            num_heads: 4u32,
+            num_position_embeddings: 64u32,
+            patch_size: 16u32,
+            merge_size: 2u32,
+            image_token_id: TEST_IMG_PAD_ID,
+            deepstack0: 0u32,
+            deepstack1: 0u32,
+            deepstack2: 0u32,
+            deepstack_count: 0u32,
+        })
+    } else {
+        Option<core.VisionConfig>.None
+    }
+    core.ModelMeta {
+        vision,
+        config: core.ModelConfig {
+            hidden_size: 2048u32,
+            intermediate_size: 4096u32,
+            num_hidden_layers: 2u32,
+            num_attention_heads: 16u32,
+            num_key_value_heads: 8u32,
+            head_dim: 128u32,
+            vocab_size: 512u32,
+            max_seq_len,
+            rms_norm_eps: 1e-6f32,
+            rope_theta: 1000000.0f32,
+            tie_word_embeddings: 0u8,
+        },
+        eos_token_ids: [257u32],
+        bos_token_id: 256u32,
+    }
+}
+
+test "parse_embedding_request and validate_pooling_model enforce pooling input contracts" {
+    let r1 = parse_embedding_request(b"{\"model\":\"m\",\"input\":\"hello\"}")?
+    assert r1.model == "m" && r1.dimensions == 2048u32
+    assert r1.input is .Texts { items } && items == ["hello"]
+
+    let r2 = parse_embedding_request(b"{\"model\":\"m\",\"input\":[\"a\",\"b\"],\"dimensions\":512,\"encoding_format\":\"float\"}")?
+    assert r2.dimensions == 512u32 && r2.input is .Texts { items } && items == ["a", "b"]
+
+    let r3 = parse_embedding_request(b"{\"model\":\"m\",\"messages\":[{\"role\":\"developer\",\"content\":\"Custom.\"},{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AA==\"}}]}]}")?
+    assert r3.input is .Messages { messages, image_urls }
+        && messages[0].role == "system" && image_urls == ["data:image/png;base64,AA=="]
+
+    for raw in [
+        r#"{"model":"m"}"#,
+        r#"{"model":"m","input":"a","messages":[{"role":"user","content":"b"}]}"#,
+        r#"{"model":"m","input":""}"#,
+        r#"{"model":"m","input":[]}"#,
+        r#"{"model":"m","input":["a",""]}"#,
+        r#"{"model":"m","input":[1,2]}"#,
+        r#"{"model":"m","input":"hi","dimensions":1024}"#,
+        r#"{"model":"m","input":"hi","dimensions":512.5}"#,
+        r#"{"model":"m","input":"hi","encoding_format":"base64"}"#,
+        r#"{"model":"m","messages":[{"role":"system","content":"only"}]}"#,
+        r#"{"model":"m","messages":[{"role":"user","content":""}]}"#,
+        r#"{"model":"m","messages":[{"role":"tool","content":"x"}]}"#,
+    ] {
+        let bs: [u8] = raw
+        assert (try parse_embedding_request(bs)).is_err()
+    }
+
+    let ok_meta = make_pooling_test_meta(true, 512u32)
+    validate_pooling_model(ok_meta)?
+    assert (try validate_pooling_model(make_pooling_test_meta(false, 512u32))) is .Err(.InvalidConfig { .. })
+    let fp8 = ok_meta.clone()
+    fp8.config.use_fp8 = 1u8
+    assert (try validate_pooling_model(fp8)) is .Err(.InvalidConfig { .. })
+    let exl3 = ok_meta.clone()
+    exl3.quantization_config = r#"{"quant_method":"exl3"}"#
+    assert (try validate_pooling_model(exl3)) is .Err(.InvalidConfig { .. })
+}
+
+test "pooling template applies default system, generation prompt, and 256x256 + normal image expansion" {
+    provide { std.sys.Host } {
+        let tok = make_qwen3_vl_test_tokenizer()?
+        let cache = tokenizer.TokenCache.new()
+        defer cache.release()
+        let img_input = Option<ImageInput>.Some(ImageInput {
+            token: TEST_IMG_PAD_ID,
+            limit: core.ImageLimit.model_default(),
+        })
+        provide { tokenizer.Encoding.CachedBpe(tok, cache) } {
+            let text_items = prepare_embedding_items(parse_embedding_request(b"{\"model\":\"m\",\"input\":\"hello\"}")?, "", img_input, 1024u32)?
+            assert tok.decode(text_items[0].ids.view_of(), false)
+                == "<|im_start|>system\nRepresent the user's input.<|im_end|>\n<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n<|endoftext|>"
+
+            let custom = prepare_embedding_items(
+                parse_embedding_request(b"{\"model\":\"m\",\"messages\":[{\"role\":\"system\",\"content\":\"Custom.\"},{\"role\":\"user\",\"content\":\"hi\"}]}")?,
+                "", img_input, 1024u32,
+            )?
+            assert tok.decode(custom[0].ids.view_of(), false)
+                == "<|im_start|>system\nCustom.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<|endoftext|>"
+
+            let uri_256 = make_test_png_data_uri(256u32, 256u32)
+            let uri_640 = make_test_png_data_uri(640u32, 480u32)
+            let raw = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"$uri_256\"}},{\"type\":\"text\",\"text\":\"x\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"$uri_640\"}}]}]}"
+            let raw_b: [u8] = raw
+            let prep = prepare_embedding_items(parse_embedding_request(raw_b)?, "", img_input, 1024u32)?
+            assert prep[0].images.len() == 2u64
+            let i0 = prep[0].images[0]
+            let i1 = prep[0].images[1]
+            assert i0.rows == 8u32 && i0.cols == 8u32 && i1.rows == 15u32 && i1.cols == 20u32
+            assert prep[0].ids[i0.start.to_u64() - 1u64] == 258u32
+            assert prep[0].ids[i0.start.to_u64()] == TEST_IMG_PAD_ID
+            assert prep[0].ids[i0.start.to_u64() + 64u64] == 259u32
+            assert prep[0].ids[i1.start.to_u64() - 1u64] == 258u32
+            assert prep[0].ids[i1.start.to_u64() + 300u64] == 259u32
+        }
+    }
+}
+
+test "pooling HTTP server serves health, models, and embeddings through core.LoadedModel.embed" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let tok = make_qwen3_vl_test_tokenizer()?
+        let st = std.sync.Shared.new_mutex(PoolingMockState {})
+        defer std.sync.Shared.release_mutex(move st)
+
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig {
+            config: http.Config { max_body: CONTROL_ROUTE_MAX_BODY },
+            drain_ms: 500u64,
+        })?
+        let port = srv.port()
+        let srv_ch = std.sync.Channel.new<http.BoundServer>(1u64)
+        match srv_ch.try_send(move srv) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => http.BoundServer.close(move item)
+            .Err(.Closed { item }) => http.BoundServer.close(move item)
+        }
+        defer std.sync.Channel.close_drain(move srv_ch, { move s => http.BoundServer.close(move s) })
+        defer handle.release()
+
+        scope {
+            let t_srv = fork {
+                let sref = st.share()
+                defer std.sync.Shared.release_mutex(move sref)
+                provide { PoolingMockRunner(sref) } {
+                    let meta = make_pooling_test_meta(true, 1024u32)
+                    let model = core.LoadedModel.from_handle(1u64, move meta, 64u32, core.KV_BLOCK_SIZE)
+                    defer core.LoadedModel.close(move model)
+                    let img_input = Option<ImageInput>.Some(ImageInput {
+                        token: TEST_IMG_PAD_ID,
+                        limit: core.ImageLimit.model_default(),
+                    })
+                    if (try srv_ch.recv()) is .Ok(wsrv) {
+                        assert run_embeddings_server(
+                            move wsrv, Option<std.sys.SignalWatcher>.None, model, tok,
+                            "qwen3-vl-embedding-2b", 1700000000u64, "", img_input, 1024u32,
+                        ).is_none()
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok<()>(move t_srv)
+            defer handle.shutdown()
+
+            // Health (200 and 503), /v1/models, CORS OPTIONS, and 404 for chat route.
+            let rh = test_get(port, "/health")?
+            assert rh.status == 200u16 && std.text.from_utf8_slice(rh.body.view_of())? == r#"{"status":"ok"}"#
+            std.sync.Shared.with_mutex(st, { mut s => s.healthy = false })
+            assert test_get(port, "/health")?.status == 503u16
+            std.sync.Shared.with_mutex(st, { mut s => s.healthy = true })
+
+            let rm = test_get(port, "/v1/models")?
+            assert rm.status == 200u16
+            assert std.json.Cursor.new(rm.body.view_of()).field("data")?.index(0u64)?.field("id")?.as_str()? == "qwen3-vl-embedding-2b"
+            assert test_options(port, "/v1/embeddings")?.status == 204u16
+            assert test_post(port, "/v1/chat/completions", "application/json", b"{}")?.status == 404u16
+
+            // Single string (default 2048) and ordered string list (512 + summed usage).
+            let r1 = test_post(port, "/v1/embeddings", "application/json", b"{\"model\":\"qwen3-vl-embedding-2b\",\"input\":\"hello\"}")?
+            assert r1.status == 200u16
+            let c1 = std.json.Cursor.new(r1.body.view_of())
+            let emb1 = c1.field("data")?.index(0u64)?.field("embedding")?
+            let n1 = 0u64
+            while emb1.next_elem()? is .Some(_) { n1 += 1u64 }
+            assert n1 == 2048u64
+
+            let r2 = test_post(port, "/v1/embeddings", "application/json", b"{\"model\":\"qwen3-vl-embedding-2b\",\"input\":[\"a\",\"abcd\"],\"dimensions\":512}")?
+            assert r2.status == 200u16
+            let c2 = std.json.Cursor.new(r2.body.view_of())
+            let d2 = c2.field("data")?
+            let sum_tok = d2.index(0u64)?.field("embedding")?.index(0u64)?.as_f64()?.to_u64()
+                + d2.index(1u64)?.field("embedding")?.index(0u64)?.as_f64()?.to_u64()
+            assert d2.index(0u64)?.field("index")?.as_u64()? == 0u64
+            assert d2.index(1u64)?.field("index")?.as_u64()? == 1u64
+            assert c2.field("usage")?.field("prompt_tokens")?.as_u64()? == sum_tok
+            assert c2.field("usage")?.field("total_tokens")?.as_u64()? == sum_tok
+
+            // Multimodal message with inline 256x256 PNG encodes and releases image cleanly.
+            let uri_256 = make_test_png_data_uri(256u32, 256u32)
+            let mm = "{\"model\":\"qwen3-vl-embedding-2b\",\"dimensions\":512,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"img\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"$uri_256\"}}]}]}"
+            let mm_b: [u8] = mm
+            let r3 = test_post(port, "/v1/embeddings", "application/json", mm_b)?
+            assert r3.status == 200u16
+            let c3 = std.json.Cursor.new(r3.body.view_of())
+            assert c3.field("data")?.index(0u64)?.field("embedding")?.index(1u64)?.as_f64()? == 1.0
+            assert std.sync.Shared.with_mutex(st, { s =>
+                s.live_images == 0u64 && s.last_dim == 512u32
+                    && s.last_img is .Some((_, 8u32, 8u32))
+            })
+
+            // Unknown model -> 404, invalid input / overflow -> 400 before submit_step, backend error -> 500.
+            assert test_post(port, "/v1/embeddings", "application/json", b"{\"model\":\"other\",\"input\":\"hi\"}")?.status == 404u16
+            assert test_post(port, "/v1/embeddings", "application/json", b"{\"model\":\"qwen3-vl-embedding-2b\",\"input\":\"hi\",\"dimensions\":128}")?.status == 400u16
+
+            let before_steps = std.sync.Shared.with_mutex(st, { s => s.step_calls })
+            let long_text = std.text.Builder.new()
+            for _ in 0u64..1100u64 { long_text.push_str("a") }
+            let over_s = "{\"model\":\"qwen3-vl-embedding-2b\",\"input\":[\"ok\",\"${long_text.finish()}\"]}"
+            let over_b: [u8] = over_s
+            assert test_post(port, "/v1/embeddings", "application/json", over_b)?.status == 400u16
+            let too_many = std.text.Builder.new()
+            too_many.push_str("{\"model\":\"qwen3-vl-embedding-2b\",\"input\":[")
+            for i in 0u64..(MAX_EMBEDDING_BATCH_SIZE + 1u64) {
+                if i > 0u64 { too_many.push_str(",") }
+                too_many.push_str("\"a\"")
+            }
+            too_many.push_str("]}")
+            let too_many_s = too_many.finish()
+            let too_many_b: [u8] = too_many_s
+            assert test_post(port, "/v1/embeddings", "application/json", too_many_b)?.status == 400u16
+            assert std.sync.Shared.with_mutex(st, { s => s.step_calls }) == before_steps
+
+            std.sync.Shared.with_mutex(st, { mut s => s.fail_collect = true })
+            assert test_post(port, "/v1/embeddings", "application/json", b"{\"model\":\"qwen3-vl-embedding-2b\",\"input\":\"hi\"}")?.status == 500u16
+        }
+        assert std.sync.Shared.with_mutex(st, { s => s.destroy_calls == 1u32 })
+    }
+}

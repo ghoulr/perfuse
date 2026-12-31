@@ -4,7 +4,7 @@ Perfuse 是面向单卡本地部署的 OpenAI 兼容推理服务。控制面由 
 
 ## 核心特性
 
-- **单一可执行文件**：`perfuse` 提供完整的 OpenAI 兼容 API（`/v1/chat/completions`、`/v1/completions`、`/v1/audio/transcriptions`、`/v1/realtime?intent=transcription`、`/v1/models`、`/health`）。
+- **单一可执行文件**：`perfuse` 提供完整的 OpenAI 兼容 API（`/v1/chat/completions`、`/v1/completions`、`/v1/embeddings`、`/v1/audio/transcriptions`、`/v1/realtime?intent=transcription`、`/v1/models`、`/health`）。
 - **已验证模型**：RTX 4090 上验证了 **Qwen4-35B-A3B**（推荐 EXL3-v3 3.0 bpw 零卸载，支持量化 Engram 与原图视觉）和 **Qwen3-VL-4B**（BF16 / EXL3），RTX 5070 Ti 上验证了 **Qwen4-35B-A3B** 的 [FITQ 2.0](#qwen4-fitq-20) 1.75 和 2.75 bpw 快照。支持同进程加载 **Cohere Transcribe 2.0 Q5_K** 或 **X-ASR-zh-en** 语音转写。
 - **无损投机解码**：Qwen4 默认使用内置 **MTP**（`--mtp auto`），可选 **DFlash2** 块扩散草稿模型（`--draft-model`），均支持贪心与随机采样的无损验收、历史匹配、CUDA Graph 和多路并发。
 - **统一 KV 池与 1M 上下文**：单参数 `--kv-cache-tokens` 统一管理 GPU 活跃池与 Host Pinned L2 前缀缓存；配合 Qwen4 INT4 KV 可在单张 24 GiB 显卡上支持单序列 1M 上下文及跨会话多模态前缀复用。
@@ -60,6 +60,44 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 ## 核心功能与配置
+
+### Qwen3-VL 的 LoRA 与向量服务
+
+每个进程只加载 `--model` 指定的底座。下面是两种可独立启动的 BF16 配置。生成模式默认仅提供底座，按需添加一个或多个静态 PEFT 目录。每个目录需包含 `adapter_config.json` 和 `adapter_model.safetensors`。
+
+```sh
+build/perfuse --model "$QWEN3_VL_4B" --model-id base --vision \
+  --lora-modules detect="$RELEASE/detect" ocr="$RELEASE/ocr" marks="$RELEASE/marks" \
+  --image-min-pixels 1024 --kv-cache-tokens 32K --max-seq-len 6144 \
+  --concurrent 8 --max-batched-tokens 4096
+```
+
+`GET /v1/models` 返回底座和已注册的别名。`/v1/completions` 与 `/v1/chat/completions` 均通过 `model` 选取一个别名，流式和非流式响应都回显该名称。使用 `"model":"base"` 可直接请求底座。未知名称返回 404。变更注册表需重启服务。
+
+```sh
+curl -fsS http://127.0.0.1:8000/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"ocr","prompt":"Hello","temperature":0,"max_tokens":16}'
+```
+
+各适配器共享语言底座，允许在同一批次中使用不同的秩。视觉编码器在启动时仅合并有增量的投影。KV 前缀、图像特征及在途编码按适配器隔离。当前支持标准 LoRA 的 A/B 权重和全局 `lora_alpha/r` 缩放，不支持 DoRA、逐层秩或缩放覆盖、预量化底座、权重卸载和投机解码。
+
+生成服务默认使用 BF16。在支持 FP8 的 GPU 上，可加 `--fp8` 对语言底座在线量化，视觉编码器及 LoRA 因子仍用 BF16。FP8 的激活缩放可能受同批其他请求影响，请用目标并发度验证业务精度。语言侧在投影结果上叠加增量，与提前把 LoRA 合入 BF16 权重的舍入顺序不同。
+
+上例面向 24 GiB 的 RTX 4090。Web 小图 OCR 使用 `--image-min-pixels 1024`，默认下限为 65536 像素。图像网格仍按 32 像素对齐。比较不同并发度的生成结果时，用 `--no-prefix-caching` 关闭跨请求前缀复用，并尽量让单个图文提示能在一步内完成预填。分块边界改变时，BF16 仍可能出现数值差异。
+
+**Qwen3-VL-Embedding-2B** 使用 `--runner pooling`，提供 `/health`、`/v1/models` 和 `/v1/embeddings`。默认维度为 2048，也可指定 512。仅支持 `float` 输出。单个请求使用 `input` 传一个字符串或至多 2048 个字符串，或使用与聊天相同的 `messages` 传一组图文消息。两者互斥。省略系统消息时默认使用 `Represent the user's input.`。
+
+```sh
+build/perfuse --runner pooling --model "$QWEN3_VL_EMBEDDING_2B" --model-id embed \
+  --vision --port 8001 --kv-cache-tokens 4K --max-seq-len 4096
+
+curl -fsS http://127.0.0.1:8001/v1/embeddings \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"embed","input":["示例一","示例二"],"dimensions":512}'
+```
+
+向量模式按顺序处理请求和数组元素，使用 `--max-batched-tokens` 控制单次预填充长度。GPU 对末尾的 `<|endoftext|>` 隐状态做归一化，跳过词表投影和采样。512 维结果取前 512 个分量，归一化后经 FP16 舍入再归一化。该模式目前不能与 LoRA 或生成模式混用。
 
 ### Qwen4 FITQ 2.0
 

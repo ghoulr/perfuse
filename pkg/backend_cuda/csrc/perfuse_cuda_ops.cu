@@ -254,7 +254,7 @@ struct GemmKey {
     int n;
     int k;
     int accum;
-    enum Kind { Dense, Prefill, Fp8, Bias, GeluBias, FloatOutput, Int8, Int8SplitK } kind;
+    enum Kind { Dense, Prefill, Stable, Fp8, Bias, GeluBias, FloatOutput, Int8, Int8SplitK } kind;
 
     bool operator==(const GemmKey& o) const {
         return m == o.m && n == o.n && k == o.k && accum == o.accum && kind == o.kind;
@@ -323,13 +323,23 @@ const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspa
         guard(pref, cublasLtMatmulPreferenceDestroy);
     check_cublas(cublasLtMatmulPreferenceSetAttribute(
         pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace, sizeof(workspace)), "PrefWorkspace");
-    if (key.kind == GemmKey::Prefill) {
+    if (key.kind == GemmKey::Prefill || key.kind == GemmKey::Stable) {
         // Split-K changes the reduction order when prefix reuse changes the row count.
         const uint32_t mask = CUBLASLT_REDUCTION_SCHEME_NONE;
         check_cublas(cublasLtMatmulPreferenceSetAttribute(
             pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &mask, sizeof(mask)), "PrefReduction");
     }
     cublasLtMatmulHeuristicResult_t best{};
+    // Disabling split-K alone still lets cuBLASLt change the reduction order.
+    // Retune tile sizes within the algorithm family used for decode.
+    if (key.kind == GemmKey::Stable && key.m > 16) {
+        auto reference = key;
+        reference.m = 16;
+        best.algo = dense_plan(cache, lt, workspace, dtype, reference).algo;
+        const uint32_t mode = CUBLASLT_SEARCH_LIMITED_BY_ALGO_ID;
+        check_cublas(cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_SEARCH_MODE, &mode, sizeof(mode)), "PrefSearchMode");
+    }
     int returned = 0;
     check_cublas(cublasLtMatmulAlgoGetHeuristic(
         lt, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
@@ -1046,7 +1056,11 @@ __global__ void paged_attention_d128_kernel(
         attend_len = int(context_lens[s])-1 + paths[t].length;
     } else if constexpr (Split) {
         s = t;
-        attend_len = context_lens[t];
+        if (query_starts) {
+            t = query_starts[s];
+            if (query_starts[s+1] != t+1) return;
+        }
+        attend_len = context_lens[s];
     } else {
         while (s + 1 < num_seqs && int(query_starts[s+1]) <= t) ++s;
         attend_len = int(context_lens[s]) - (int(query_starts[s+1]) - 1 - t);
@@ -1151,7 +1165,7 @@ __global__ void paged_attention_d128_kernel(
         }
     }
     if constexpr (Split) {
-        auto& dst = partials[(size_t(t)*num_heads + head)*gridDim.z + blockIdx.z];
+        auto& dst = partials[(size_t(s)*num_heads + head)*gridDim.z + blockIdx.z];
         dst.values[tid] = g_val;
         if (!tid) {
             dst.maximum = g_max;
@@ -1789,7 +1803,30 @@ __global__ void fp8_w8a16_generic_gemm_kernel(
     }
 }
 
+// Last-token pooling. The compact MRL representation follows the FP16
+// storage round trip before its final normalization.
+__global__ void pool_embedding(const __nv_bfloat16* hidden, float* out, int dim, int width) {
+    float sum = 0.f;
+    for (int i = threadIdx.x; i < dim; i += 32) {
+        float v = float(hidden[i]);
+        sum += v*v;
+    }
+    float inv = rsqrtf(fmaxf(warp_reduce_sum(sum), 1e-16f));
+    sum = 0.f;
+    for (int i = threadIdx.x; i < dim; i += 32) {
+        float v = float(hidden[i])*inv;
+        if (dim < width) v = __half2float(__float2half(v));
+        out[i] = v;
+        sum += v*v;
+    }
+    if (dim < width) {
+        inv = rsqrtf(fmaxf(warp_reduce_sum(sum), 1e-16f));
+        for (int i = threadIdx.x; i < dim; i += 32) out[i] *= inv;
+    }
+}
+
 #include "exl3.cuh"
+#include "lora.cuh"
 #include "linear.cuh"
 #include "fitq_materialize.cuh"
 #include "fitq_load.cuh"
@@ -1970,6 +2007,7 @@ struct SpecRoundTrace {
 
 // Both streams share the same compute buffers. A slot owns all host data until collect.
 struct StepSlot {
+    uint32_t embedding_dim = 0;
     PinnedBuf metadata;
     PinnedBuf tokens;
     PinnedBuf logit_masks;
@@ -2239,11 +2277,15 @@ struct Qwen3CudaState {
     DeviceBuf cublas_workspace;
     static constexpr size_t WORKSPACE_BYTES = 32ULL * 1024ULL * 1024ULL;
     static constexpr int GRAPH_MAX_BATCH = 32;
+    static constexpr int LORA_SPLITS = 8;
+
+    bool bf16_lora() const { return adapters.max_rank && !cfg.use_fp8; }
 
     GemmCache gemm_cache;
     std::unordered_map<int, GraphEntry> decode_graphs;
 
     WeightArena weight_arena;
+    lora::Adapters adapters;
     std::unordered_map<std::string, LoadedWeight> raw_weights;
 
 #ifdef PERFUSE_NVJPEG
@@ -2253,6 +2295,7 @@ struct Qwen3CudaState {
 
     void init_vision() {
         encoder->init(*this);
+        adapters.install_vision(*encoder, stream);
         vision_worker = std::make_unique<vision::Worker>(*encoder);
     }
 
@@ -2642,6 +2685,13 @@ struct Qwen3CudaState {
             return result;
         }
         Linear result = load_dense(inputs, group, tied);
+        if (!adapters.pending.empty() && group.begin()->name != "lm_head") {
+            int offset = 0;
+            for (const auto& part : group) {
+                adapters.bind(result.adapters, part.name, inputs, part.outputs, offset);
+                offset += part.outputs;
+            }
+        }
         if (cfg.use_fp8) {
             result.fp8 = quantize_to_fp8(result.dense, result.outputs, result.inputs);
             result.weight.reset();
@@ -2982,6 +3032,12 @@ struct Qwen3CudaState {
         const size_t max_act_k = std::max(H, std::max(Q_DIM, I));
 
         bool moved = false;
+        if (adapters.max_rank) {
+            moved |= adapters.ids.ensure(T_pad * sizeof(uint32_t));
+            moved |= adapters.low.ensure(T_pad * adapters.max_rank * sizeof(float));
+            if (bf16_lora() && cfg.head_dim == 128 && block_size == 16)
+                moved |= attn_partials.ensure(num_seqs * LORA_SPLITS * cfg.num_attention_heads * sizeof(attention::Partial));
+        }
         if (eagle) moved |= eagle->features.ensure(T_pad*3*H*sizeof(__nv_bfloat16));
         if (use_exl3) {
             size_t rows = std::min<size_t>(T_pad, exl3::chunk_rows);
@@ -3039,7 +3095,23 @@ struct Qwen3CudaState {
         check_cuda(cudaGetLastError(), "fused_qkv_norm_rope_cache_kernel");
 
         dim3 attn_grid(T, NH);
-        if (paths && partitions > 1) {
+        // Keep single-token rows on the same reduction tree even in a mixed prefill.
+        const size_t tiles64 = (size_t(T) + size_t(num_seqs)*63) / 64;
+        if (bf16_lora() && D == 128 && block_size == 16 && tiles64 <= 65535) {
+            if (T > num_seqs) {
+                attention::paged_prefill<Scalar, 64, 1, true><<<dim3(NH, tiles64), 128, 0, stream>>>(
+                    q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
+                    meta.starts, meta.contexts, meta.tables, attn_out_buf.as<Scalar>(),
+                    num_seqs, NKV, max_blocks_stride);
+            }
+            auto* partials = attn_partials.as<attention::Partial>();
+            paged_attention_d128_kernel<Scalar, true><<<dim3(num_seqs, NH, LORA_SPLITS), 128, 0, stream>>>(
+                q_buf.as<Scalar>(), k_cache[l].as<Scalar>(), v_cache[l].as<Scalar>(),
+                meta.starts, meta.contexts, meta.tables, attn_out_buf.as<Scalar>(),
+                num_seqs, NH, NKV, block_size, max_blocks_stride, partials);
+            attention::merge<<<dim3(NH, num_seqs), 128, 0, stream>>>(
+                partials, meta.contexts, attn_out_buf.as<Scalar>(), LORA_SPLITS, 1, meta.starts);
+        } else if (paths && partitions > 1) {
             auto* partials = attn_partials.as<attention::Partial>();
             int width = T / num_seqs, ratio = NH / NKV;
             int group = width <= 4 && ratio%4 == 0 ? 4 : width <= 8 && ratio%2 == 0 ? 2 : 1;
@@ -3067,7 +3139,7 @@ struct Qwen3CudaState {
                    ((prefill && max_blocks_stride <= 8) || (T >= 32 && T / num_seqs >= 4))) {
             // A single warp is cheaper for short prompts. Large tiles use
             // grid.y for the query dimension, which is limited to 65535.
-            int tiles = int((size_t(T) + size_t(num_seqs)*63) / 64);
+            int tiles = int(tiles64);
             int group = 1, threads = 128;
             auto kernel = attention::paged_prefill<Scalar, 64>;
             if (max_blocks_stride <= 8 || tiles > 65535) {
@@ -3339,13 +3411,15 @@ struct Qwen3CudaState {
             }
         };
         auto project_layer = [&](const Linear& op, const DeviceBuf& input, DeviceBuf& output, bool residual = false) {
-            if (prefill) {
+            if (prefill || bf16_lora()) {
                 // A single row lets cuBLASLt pick GEMV. Scratch rows are padded to 16.
-                run_cublas_gemm(std::max(T, 2), op.outputs, op.inputs, input.ptr, op.dense,
-                                output.ptr, residual, GemmKey::Prefill);
+                run_cublas_gemm(std::max(T, bf16_lora() ? 16 : 2), op.outputs, op.inputs, input.ptr, op.dense,
+                                output.ptr, residual, adapters.max_rank ? GemmKey::Stable : GemmKey::Prefill);
             } else {
                 project(op, T, input, output, residual);
             }
+            if (!op.adapters.empty())
+                adapters.apply(stream, op.adapters, T, op.inputs, op.outputs, input, output);
         };
         media.apply(stream, hidden, H, 0);
         for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
@@ -3395,7 +3469,12 @@ struct Qwen3CudaState {
         }
         check_cuda(cudaGetLastError(), "gather final norm");
 
-        project(lm_head, NS, sample_hidden_buf, logits_buf, false, false);
+        if (bf16_lora()) {
+            run_cublas_gemm(std::max(NS, 16), V, H, sample_hidden_buf.ptr, lm_head.dense,
+                            logits_buf.ptr, false, GemmKey::Stable);
+        } else {
+            project(lm_head, NS, sample_hidden_buf, logits_buf, false, false);
+        }
 
         if (skip_sample) return;
 
@@ -3407,13 +3486,16 @@ struct Qwen3CudaState {
     // At most one warp of partitions per head across the batch. For short
     // contexts and larger batches there is already enough parallel work.
     int decode_partitions(int batch, int pages) const {
-        if (cfg.head_dim != 128 || block_size != 16 || batch > 8 || pages <= (batch <= 4 ? 8 : 16)) return 1;
+        if (bf16_lora() || cfg.head_dim != 128 || block_size != 16 || batch > 8 || pages <= (batch <= 4 ? 8 : 16)) return 1;
         return 32 / batch;
     }
 
     void launch_decode(int batch, int partitions) {
         if (use_exl3) {
             launch_general_forward<__half>(batch, batch, graph_max_blocks, batch, {nullptr, 0, images}, partitions);
+        } else if (adapters.max_rank) {
+            // Keep LoRA updates before activation, including the packed gate/up projection.
+            launch_general_forward<__nv_bfloat16>(batch, batch, graph_max_blocks, batch, {nullptr, 0, images}, partitions);
         } else {
             launch_decode_forward(batch, partitions);
         }
@@ -3496,12 +3578,14 @@ struct Qwen3CudaState {
         const int V = static_cast<int>(cfg.vocab_size);
 
         if (cfg.use_fp8 == 0) {
-            if (lm_head.dense) (void)get_or_create_plan(B, V, H, false);
-            if (!use_exl3 && (B > 4 || (H & 7) || (cfg.intermediate_size & 7) ||
+            const auto kind = bf16_lora() ? GemmKey::Stable : GemmKey::Dense;
+            const int rows = bf16_lora() ? std::max(16, B) : B;
+            if (lm_head.dense) (void)get_or_create_plan(rows, V, H, false, kind);
+            if (!use_exl3 && (rows > 4 || (H & 7) || (cfg.intermediate_size & 7) ||
                               ((cfg.num_attention_heads * cfg.head_dim) & 7))) {
                 const auto& lw = layers.front();
                 auto warm = [&](const Linear& op, bool residual) {
-                    (void)get_or_create_plan(B, op.outputs, op.inputs, residual);
+                    (void)get_or_create_plan(rows, op.outputs, op.inputs, residual, kind);
                 };
                 warm(lw.qkv, false);
                 warm(lw.o, true);
@@ -3509,21 +3593,20 @@ struct Qwen3CudaState {
                 warm(lw.down, true);
             }
         } else if (B >= 3 && !layers.empty()) {
-            const int I = static_cast<int>(cfg.intermediate_size);
-            const int Q_DIM = static_cast<int>(cfg.num_attention_heads * cfg.head_dim);
-            const int KV_DIM = static_cast<int>(cfg.num_key_value_heads * cfg.head_dim);
-            const int QKV_DIM = Q_DIM + 2 * KV_DIM;
             const int B_pad = (B + 15) & ~15;
-            if ((H & 15) == 0 && (I & 15) == 0 && (Q_DIM & 15) == 0 && (QKV_DIM & 15) == 0 && (V & 15) == 0) {
-                const CudaLayerWeights& lw = layers[0];
-                const uint8_t* tx = act_fp8_buf.as<uint8_t>();
-                // All B in 3..16 share M_pad=16; B in 17..32 share M_pad=32 -> auto-tunes ONLY twice total!
-                (void)get_or_create_fp8_plan(B_pad, QKV_DIM, H, false, tx, &lw.qkv.fp8, qkv_buf.as<__nv_bfloat16>());
-                (void)get_or_create_fp8_plan(B_pad, H, Q_DIM, true, tx, &lw.o.fp8, hidden_buf.as<__nv_bfloat16>());
-                (void)get_or_create_fp8_plan(B_pad, 2 * I, H, false, tx, &lw.gate_up.fp8, gate_up_buf.as<__nv_bfloat16>());
-                (void)get_or_create_fp8_plan(B_pad, H, I, true, tx, &lw.down.fp8, hidden_buf.as<__nv_bfloat16>());
-                (void)get_or_create_fp8_plan(B_pad, V, H, false, tx, &lm_head.fp8, logits_buf.as<__nv_bfloat16>());
-            }
+            const CudaLayerWeights& lw = layers[0];
+            const uint8_t* tx = act_fp8_buf.as<uint8_t>();
+            auto warm_fp8 = [&](const Linear& op, bool residual, __nv_bfloat16* ty) {
+                if ((op.outputs & 15) == 0 && (op.inputs & 15) == 0) {
+                    (void)get_or_create_fp8_plan(B_pad, op.outputs, op.inputs, residual, tx, &op.fp8, ty);
+                }
+            };
+            // All B in 3..16 share M_pad=16; B in 17..32 share M_pad=32 -> auto-tunes ONLY twice total!
+            warm_fp8(lw.qkv, false, qkv_buf.as<__nv_bfloat16>());
+            warm_fp8(lw.o, true, hidden_buf.as<__nv_bfloat16>());
+            warm_fp8(lw.gate_up, false, gate_up_buf.as<__nv_bfloat16>());
+            warm_fp8(lw.down, true, hidden_buf.as<__nv_bfloat16>());
+            warm_fp8(lm_head, false, logits_buf.as<__nv_bfloat16>());
         }
     }
 
@@ -3539,6 +3622,8 @@ struct Qwen3CudaState {
     }
 
     void finalize(uint32_t n_blocks, uint32_t blk_size) {
+        if (!adapters.pending.empty() && (qwen4 || use_exl3 || draft))
+            throw std::runtime_error("LoRA requires a dense BF16 or FP8 model without a draft");
         if (cfg.int8_prefill && (!qwen4 || !use_exl3)) {
             throw std::runtime_error("--int8-prefill requires a Qwen4 EXL3 model");
         }
@@ -3672,6 +3757,8 @@ struct Qwen3CudaState {
             image_grid.ensure(size_t(cfg.max_seq_len) * sizeof(ushort2));
         }
 #endif
+        for (const auto& entries : adapters.pending)
+            if (!entries.empty()) throw std::runtime_error("unsupported LoRA target: " + entries.begin()->first);
         if (eagle) eagle->init(*this);
         raw_weights.clear();
 
@@ -3767,7 +3854,8 @@ struct Qwen3CudaState {
         const PerfuseCudaSamplingParams* sampling_ptr, size_t sampling_len,
         const PerfuseCudaVisionSlice* vision_ptr, size_t vision_len,
         const uint32_t* vocab_masks_ptr, size_t vocab_masks_len, uint32_t vocab_mask_words,
-        const int32_t* mask_seq_offsets_ptr, size_t mask_seq_offsets_len, uint32_t has_prefill
+        const int32_t* mask_seq_offsets_ptr, size_t mask_seq_offsets_len, uint32_t has_prefill,
+        const uint32_t* adapter_ids, size_t adapter_count, uint32_t embedding_dim
     ) {
         if (!finalized) throw std::runtime_error("model is not finalized");
         StepSlot& slot = slots[next_slot];
@@ -3788,6 +3876,13 @@ struct Qwen3CudaState {
             throw std::runtime_error("invalid query_starts or context_lens");
         }
         const size_t num_seqs = context_lens_len;
+        if (embedding_dim && (embedding_dim > cfg.hidden_size || num_seqs != 1 || sample_token_indices_len ||
+            qwen4 || draft || use_exl3 || cfg.use_fp8 || !adapters.pending.empty()))
+            throw std::runtime_error("pooling requires one dense BF16 input without sampling");
+        if (adapter_count && (!adapter_ids || adapter_count != num_seqs))
+            throw std::runtime_error("adapter count must match sequence count");
+        for (size_t i = 0; i < adapter_count; ++i)
+            if (adapter_ids[i] > adapters.pending.size()) throw std::runtime_error("unknown LoRA adapter");
         if ((seq_ids_len && !seq_ids_ptr) || ((seq_ids_len || qwen4) && seq_ids_len != num_seqs)) {
             throw std::runtime_error("seq_ids length mismatch");
         }
@@ -4026,9 +4121,11 @@ struct Qwen3CudaState {
         } else {
             ensure_scratchpads(T, NS, num_seqs, blocks);
         }
-        slot.metadata.ensure(bytes);
-        slot.snapshot.ensure(NS * sizeof(uint32_t));
-        slot.tokens.ensure(NS * sizeof(uint32_t));
+        slot.metadata.ensure(bytes + (adapters.max_rank ? T * sizeof(uint32_t) : 0));
+        const size_t result_bytes = embedding_dim ? embedding_dim * sizeof(float) : NS * sizeof(uint32_t);
+        slot.snapshot.ensure(result_bytes);
+        slot.tokens.ensure(result_bytes);
+        slot.embedding_dim = embedding_dim;
         StepMetadata meta(slot.metadata.ptr, T, NS, num_seqs);
         for (size_t i = 0; i < NS; ++i) {
             const auto& p = sampling_ptr[i];
@@ -4075,6 +4172,13 @@ struct Qwen3CudaState {
         const uint8_t* step_skip_mask_dev = nullptr;
         check_cuda(cudaEventRecord(slot.started, stream), "record step start");
         check_cuda(cudaMemcpyAsync(d_meta_packed.ptr, slot.metadata.ptr, bytes, cudaMemcpyHostToDevice, stream), "upload step");
+        if (adapters.max_rank) {
+            auto* ids = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(slot.metadata.ptr) + bytes);
+            for (size_t i = 0; i < num_seqs; ++i)
+                std::fill(ids + query_starts_ptr[i], ids + query_starts_ptr[i+1], adapter_count ? adapter_ids[i] : 0);
+            check_cuda(cudaMemcpyAsync(adapters.ids.ptr, ids, T * sizeof(uint32_t),
+                                       cudaMemcpyHostToDevice, stream), "upload LoRA row ids");
+        }
         if (has_logit_mask) {
             const size_t mask_bytes = vocab_masks_len * sizeof(uint32_t);
             const size_t off_bytes = mask_seq_offsets_len * sizeof(int32_t);
@@ -4256,6 +4360,15 @@ struct Qwen3CudaState {
             check_cuda(cudaGetLastError(), "penalty_commit_samples_kernel");
         }
 
+        if (embedding_dim) {
+            const int h = cfg.hidden_size;
+            launch_rmsnorm(hidden_buf.as<__nv_bfloat16>() + (T-1)*h, final_norm.as<__nv_bfloat16>(),
+                           sample_hidden_buf.as<__nv_bfloat16>(), 1);
+            pool_embedding<<<1, 32, 0, stream>>>(sample_hidden_buf.as<__nv_bfloat16>(),
+                slot.snapshot.as<float>(), embedding_dim, h);
+            check_cuda(cudaGetLastError(), "pool last token");
+        }
+
         // The next embedding reads out_tokens_dev directly. Snapshot before its sampler overwrites it.
         if (NS) {
             check_cuda(cudaMemcpyAsync(slot.snapshot.ptr, out_tokens_dev.ptr, NS * sizeof(uint32_t),
@@ -4281,8 +4394,8 @@ struct Qwen3CudaState {
         }
         check_cuda(cudaEventRecord(slot.computed, stream), "record compute");
         check_cuda(cudaStreamWaitEvent(copy_stream, slot.computed, 0), "wait for samples");
-        if (NS) {
-            check_cuda(cudaMemcpyAsync(slot.tokens.ptr, slot.snapshot.ptr, NS * sizeof(uint32_t),
+        if (result_bytes) {
+            check_cuda(cudaMemcpyAsync(slot.tokens.ptr, slot.snapshot.ptr, result_bytes,
                                        cudaMemcpyDeviceToHost, copy_stream), "download samples");
         }
         check_cuda(cudaEventRecord(slot.copied, copy_stream), "record copy");
@@ -4332,7 +4445,7 @@ struct Qwen3CudaState {
         return submitted;
     }
 
-    void collect_step(uint32_t index, uint32_t* tokens, size_t count) {
+    void collect_step(uint32_t index, void* tokens, size_t count, bool embedding = false) {
         last_step_gpu_us = 0;
         if (index >= 2 || !slots[index].pending) throw std::runtime_error("invalid or idle step slot");
         StepSlot& slot = slots[index];
@@ -4344,7 +4457,8 @@ struct Qwen3CudaState {
             if (qwen4_dflash2_rounds) qwen4_dflash2_rounds->poisoned = true;
             check_cuda(sync_rc, "collect step");
         }
-        if (slot.count != count || (count && !tokens)) throw std::runtime_error("collect_step output length mismatch");
+        if (bool(slot.embedding_dim) != embedding ||
+            (embedding ? slot.embedding_dim : slot.count) != count || (count && !tokens)) throw std::runtime_error("collect_step output length mismatch");
         if (count) std::memcpy(tokens, slot.tokens.ptr, count * sizeof(uint32_t));
         float elapsed_ms = 0.0f;
         check_cuda(cudaEventElapsedTime(&elapsed_ms, slot.started, slot.computed), "measure step time");
@@ -6011,13 +6125,14 @@ int32_t perfuse_cuda_can_encode_image(uint64_t handle) {
 }
 
 int32_t perfuse_cuda_encode_image(uint64_t handle, const uint8_t* data, size_t len,
-                                  uint32_t rows, uint32_t cols, uint64_t* out_id) {
+                                  uint32_t rows, uint32_t cols, uint32_t adapter_id, uint64_t* out_id) {
     clear_error();
 #ifdef PERFUSE_NVJPEG
     auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
     try {
         if (!state || !state->finalized || !state->encoder || !out_id) throw std::runtime_error("no vision encoder");
-        state->vision_worker->submit(state->next_image, data, len, rows, cols);
+        if (adapter_id > state->adapters.pending.size()) throw std::runtime_error("unknown vision adapter");
+        state->vision_worker->submit(state->next_image, data, len, rows, cols, adapter_id);
         *out_id = state->next_image++;
         return 0;
     } catch (const std::exception& e) {
@@ -6052,6 +6167,18 @@ void perfuse_cuda_release_image(uint64_t handle, uint64_t id) {
     if (state->vision_worker) state->vision_worker->release(id);
 #endif
     state->images.erase(id);
+}
+
+int32_t perfuse_cuda_load_lora(uint64_t handle, uint32_t id, const uint8_t* name, size_t name_len,
+                               const uint8_t* data, size_t bytes,
+                               uint32_t rows, uint32_t cols, uint32_t dtype, float scale) {
+    return ffi_call([&] {
+        auto* state = reinterpret_cast<Qwen3CudaState*>(handle);
+        if (!state || state->finalized) throw std::runtime_error("invalid LoRA load state");
+        state->adapters.load(id, std::string(reinterpret_cast<const char*>(name), name_len),
+            data, bytes, rows, cols, dtype, scale);
+        return 0;
+    });
 }
 
 int32_t perfuse_cuda_load_weight(
@@ -6372,7 +6499,7 @@ int32_t perfuse_cuda_submit_batch(
     const uint32_t* vocab_masks_ptr, size_t vocab_masks_len,
     uint32_t vocab_mask_words,
     const int32_t* mask_seq_offsets_ptr, size_t mask_seq_offsets_len,
-    uint32_t has_prefill, uint32_t* out_slot
+    uint32_t has_prefill, const uint32_t* adapter_ids, size_t adapter_count, uint32_t embedding_dim, uint32_t* out_slot
 ) {
     clear_error();
     if (handle == 0) { set_error("invalid model handle"); return -1; }
@@ -6393,7 +6520,7 @@ int32_t perfuse_cuda_submit_batch(
             sample_seq_ids_ptr, sample_seq_ids_len,
             sampling_ptr, sampling_len, vision_ptr, vision_len,
             vocab_masks_ptr, vocab_masks_len, vocab_mask_words,
-            mask_seq_offsets_ptr, mask_seq_offsets_len, has_prefill
+            mask_seq_offsets_ptr, mask_seq_offsets_len, has_prefill, adapter_ids, adapter_count, embedding_dim
         );
         return 0;
     } catch (const std::exception& e) {
@@ -6436,7 +6563,15 @@ int32_t perfuse_cuda_submit_step(
         sample_seq_ids_ptr, sample_seq_ids_len,
         sampling_ptr, sampling_len,
         vision_ptr, vision_len,
-        nullptr, 0, 0, nullptr, 0, token_ids_len > context_lens_len, out_slot);
+        nullptr, 0, 0, nullptr, 0, token_ids_len > context_lens_len, nullptr, 0, 0, out_slot);
+}
+
+int32_t perfuse_cuda_collect_embedding(uint64_t handle, uint32_t slot, float* out, size_t count) {
+    return ffi_call([&] {
+        if (!handle) throw std::runtime_error("invalid model handle");
+        reinterpret_cast<Qwen3CudaState*>(handle)->collect_step(slot, out, count, true);
+        return 0;
+    });
 }
 
 int32_t perfuse_cuda_collect_step(uint64_t handle, uint32_t slot, uint32_t* tokens, size_t count) {

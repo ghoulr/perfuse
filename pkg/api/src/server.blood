@@ -151,6 +151,7 @@ priv fn health_reply(asr_enabled: bool, h: EngineHealthState, asr_ok: bool, stat
 priv linear struct FlightState {
     id: u64
     req_id: str
+    model: str
     created: u64
     stream: bool
     include_usage: bool
@@ -397,12 +398,13 @@ priv fn write_sse_frame(mut out: std.bytes.Bytes, body: |mut std.json.Writer| ->
     out.push_str("\n\n")
 }
 
-priv fn emit_text_delta(mut f: FlightState, model_id: str, is_reasoning: bool, delta: str, mut out: std.bytes.Bytes) {
+priv fn emit_text_delta(mut f: FlightState, is_reasoning: bool, delta: str, mut out: std.bytes.Bytes) {
     if delta.is_empty() {
         return
     }
     if f.stream {
         let req_id = f.req_id
+        let model_id = f.model
         let created = f.created
         let include_usage = f.include_usage
         if is_reasoning {
@@ -433,11 +435,12 @@ priv fn emit_text_delta(mut f: FlightState, model_id: str, is_reasoning: bool, d
     }
 }
 
-priv fn emit_tool_call_delta(mut f: FlightState, model_id: str, move tc: ToolCallDelta, mut out: std.bytes.Bytes) {
+priv fn emit_tool_call_delta(mut f: FlightState, move tc: ToolCallDelta, mut out: std.bytes.Bytes) {
     if f.stream {
         let include_role = !f.sent_role
         f.sent_role = true
         let req_id = f.req_id
+        let model_id = f.model
         let created = f.created
         let include_usage = f.include_usage
         write_sse_frame(mut out, { mut w =>
@@ -466,11 +469,11 @@ priv fn emit_tool_call_delta(mut f: FlightState, model_id: str, move tc: ToolCal
 
 priv fn emit_final(
     mut f: FlightState,
-    model_id: str,
     reason: core.FinishReason,
     stopped_by_seq: bool,
     mut out: std.bytes.Bytes,
 ) {
+    let model_id = f.model
     let incomplete_tool = f.output.incomplete_tool_call
     let reason_str = if !stopped_by_seq && (reason is .Stop) && f.completed_tool_calls > 0u64 && !incomplete_tool {
         "tool_calls"
@@ -566,7 +569,6 @@ priv fn push_stop_buffer(mut buf: str, stops: [str], max_stop_len: u64, text: st
 /// Returns `true` if a stop sequence matched (caller should finish with `.Stop` and cancel engine).
 priv fn feed_with_stops(
     mut f: FlightState,
-    model_id: str,
     is_reasoning: bool,
     text: str,
     mut out: std.bytes.Bytes,
@@ -575,7 +577,7 @@ priv fn feed_with_stops(
         return false
     }
     if f.max_stop_len == 0u64 {
-        emit_text_delta(mut f, model_id, is_reasoning, text, mut out)
+        emit_text_delta(mut f, is_reasoning, text, mut out)
         return false
     }
     let (ready, matched) = if is_reasoning {
@@ -584,55 +586,54 @@ priv fn feed_with_stops(
         push_stop_buffer(mut f.hold_buf, f.stop.view_of(), f.max_stop_len, text)
     }
     if !ready.is_empty() {
-        emit_text_delta(mut f, model_id, is_reasoning, ready, mut out)
+        emit_text_delta(mut f, is_reasoning, ready, mut out)
     }
     matched
 }
 
-priv fn flush_stop_buffer(mut f: FlightState, model_id: str, is_reasoning: bool, mut out: std.bytes.Bytes) {
+priv fn flush_stop_buffer(mut f: FlightState, is_reasoning: bool, mut out: std.bytes.Bytes) {
     let rest = if is_reasoning {
         std.mem.replace(mut f.reasoning_hold_buf, "")
     } else {
         std.mem.replace(mut f.hold_buf, "")
     }
     if !rest.is_empty() {
-        emit_text_delta(mut f, model_id, is_reasoning, rest, mut out)
+        emit_text_delta(mut f, is_reasoning, rest, mut out)
     }
 }
 
 priv fn apply_stream_delta(
     mut f: FlightState,
-    model_id: str,
     move delta: AssistantStreamDelta,
     mut out: std.bytes.Bytes,
 ) -> bool {
     f.completed_tool_calls = f.completed_tool_calls + delta.completed_tool_calls
     if !delta.reasoning.is_empty() {
-        if feed_with_stops(mut f, model_id, true, delta.reasoning, mut out) {
+        if feed_with_stops(mut f, true, delta.reasoning, mut out) {
             return true
         }
     }
     if !delta.content.is_empty() {
-        flush_stop_buffer(mut f, model_id, true, mut out)
-        if feed_with_stops(mut f, model_id, false, delta.content, mut out) {
+        flush_stop_buffer(mut f, true, mut out)
+        if feed_with_stops(mut f, false, delta.content, mut out) {
             return true
         }
     }
     if !delta.tool_calls.is_empty() {
-        flush_stop_buffer(mut f, model_id, true, mut out)
-        flush_stop_buffer(mut f, model_id, false, mut out)
+        flush_stop_buffer(mut f, true, mut out)
+        flush_stop_buffer(mut f, false, mut out)
         for tc in move delta.tool_calls {
-            emit_tool_call_delta(mut f, model_id, move tc, mut out)
+            emit_tool_call_delta(mut f, move tc, mut out)
         }
     }
     false
 }
 
-priv fn flush_remaining_text(mut f: FlightState, model_id: str, mut out: std.bytes.Bytes) -> bool needs { OutputCodec } {
+priv fn flush_remaining_text(mut f: FlightState, mut out: std.bytes.Bytes) -> bool needs { OutputCodec } {
     let tail = OutputCodec.finish(mut f.output, f.tools.view_of())
-    if apply_stream_delta(mut f, model_id, move tail, mut out) { return true }
-    flush_stop_buffer(mut f, model_id, true, mut out)
-    flush_stop_buffer(mut f, model_id, false, mut out)
+    if apply_stream_delta(mut f, move tail, mut out) { return true }
+    flush_stop_buffer(mut f, true, mut out)
+    flush_stop_buffer(mut f, false, mut out)
     false
 }
 
@@ -652,7 +653,6 @@ priv enum FlightDrainOutcome {
 priv fn drain_flight_events(
     mut f: FlightState,
     tok: tokenizer.Vocabulary,
-    model_id: str,
     mut out: std.bytes.Bytes,
 ) -> FlightDrainOutcome needs { OutputCodec } {
     while true {
@@ -671,10 +671,10 @@ priv fn drain_flight_events(
                             f.token_ids = .Some(move ids)
                         }
                         let delta = OutputCodec.push(mut f.output, tok, id, f.tools.view_of())
-                        let stopped = apply_stream_delta(mut f, model_id, move delta, mut out)
+                        let stopped = apply_stream_delta(mut f, move delta, mut out)
                         if stopped {
                             std.sync.Shared.with<std.sync.Atomic<bool>, ()>(f.cancel, { a => a.store(true, std.sync.Ordering.Release) })
-                            emit_final(mut f, model_id, .Stop, true, mut out)
+                            emit_final(mut f, .Stop, true, mut out)
                             return FlightDrainOutcome.Finished
                         }
                         if f.stream && out.len() >= HTTP_PULL_HIGH_WATER {
@@ -684,9 +684,9 @@ priv fn drain_flight_events(
                     .Done { reason, completion_tokens, cached_tokens } => {
                         f.completion_tokens = completion_tokens
                         f.cached_tokens = cached_tokens
-                        let stopped = flush_remaining_text(mut f, model_id, mut out)
+                        let stopped = flush_remaining_text(mut f, mut out)
                         let final_reason = if stopped { core.FinishReason.Stop } else { reason }
-                        emit_final(mut f, model_id, final_reason, stopped, mut out)
+                        emit_final(mut f, final_reason, stopped, mut out)
                         return FlightDrainOutcome.Finished
                     }
                     .Failed { msg } => {
@@ -704,14 +704,13 @@ priv fn drain_flight_events(
 priv fn pull_flight(
     mut f: FlightState,
     tok: tokenizer.Vocabulary,
-    model_id: str,
     mut out: std.bytes.Bytes,
 ) -> http.PullStep needs { OutputCodec } {
     if f.abort_pending { return .Abort }
     if drain_pending_sse(mut f, mut out) is .Some(step) {
         return step
     }
-    let step = match drain_flight_events(mut f, tok, model_id, mut out) {
+    let step = match drain_flight_events(mut f, tok, mut out) {
         // Returning Wait still flushes bytes already written to `out` on this turn.
         .Pending => http.PullStep.Wait
         .More => http.PullStep.More
@@ -739,10 +738,9 @@ priv fn pull_flight(
 priv fn poll_deferred_flight(
     mut f: FlightState,
     tok: tokenizer.Vocabulary,
-    model_id: str,
 ) -> Option<http.Response> needs { OutputCodec } {
     let body_buf = std.bytes.Bytes.new()
-    match drain_flight_events(mut f, tok, model_id, mut body_buf) {
+    match drain_flight_events(mut f, tok, mut body_buf) {
         .Pending | .More => .None
         .Finished => .Some(http.Response.bytes(200u16, body_buf.into_vec()).with_content_type("application/json"))
         .Failed { msg } => {
@@ -860,11 +858,14 @@ priv struct LlmPreprocConfig {
     image_input: Option<ImageInput>
     image_dir: str
     model_id: str
+    lora_names: Vec<str> = []
     max_seq_len: u32
     defaults: GenerationDefaults
 }
 
 priv linear struct PreparedGeneration {
+    model: str
+    adapter_id: u32 = 0u32
     prompt_ids: Vec<u32>
     images: Vec<core.Image>
     prefix_hints: Vec<u64>
@@ -951,7 +952,7 @@ priv fn submit_generation(
     move job: http.OffloadJob<http.Outcome>,
 ) -> bool needs { std.sys.Clock } {
     let PreparedGeneration {
-        prompt_ids, images, prefix_hints, max_new_tokens, sampling,
+        model, adapter_id, prompt_ids, images, prefix_hints, max_new_tokens, sampling,
         stream, include_usage, return_token_ids, is_chat, stop, tools, output, matcher,
     } = move prep
 
@@ -978,6 +979,7 @@ priv fn submit_generation(
         move matcher,
         move prefix_hints,
     )
+    eng_req.adapter_id = adapter_id
 
     if prepare_ns > 0u64 {
         eng_req.prepare_ns = prepare_ns
@@ -989,6 +991,7 @@ priv fn submit_generation(
 
     let cancel_slot = Option<std.sync.Shared<std.sync.Atomic<bool>>>.Some(move cancel_a)
     let rx_slot = Option<std.sync.Channel<engine.TokenEvent>>.Some(move ev_ch)
+    let model_slot = move model
     let output_slot = move output
     let stop_slot = move stop
     let tools_slot = move tools
@@ -1007,6 +1010,7 @@ priv fn submit_generation(
         let s = st.next_seq
         st.next_seq = s + 1u64
         let req_id = if is_chat { "chatcmpl-perfuse-$s" } else { "cmpl-perfuse-$s" }
+        let stored_model = std.mem.replace(mut model_slot, "")
         let output = std.mem.replace(mut output_slot, OutputState {})
         output.req_seq = s
         let stored_job = std.mem.replace(mut job_slot, Option<http.OffloadJob<http.Outcome>>.None)
@@ -1024,6 +1028,7 @@ priv fn submit_generation(
         let fs = FlightState {
             id: fid,
             req_id,
+            model: move stored_model,
             created,
             stream,
             include_usage,
@@ -1099,11 +1104,7 @@ priv fn prepare_chat_request(
     vocab_cache: std.sync.Shared<std.sync.Mutex<VocabCache>>,
 ) -> PreparedGeneration needs { std.sys.Fs, PromptFormatter, OutputCodec } fails { Error } {
     let chat_req = parse_chat_request(body, cfg.defaults)?
-    if chat_req.model != cfg.model_id {
-        fail Error.NotFound {
-            msg: "model '${chat_req.model}' not found; loaded model is '${cfg.model_id}'",
-        }
-    }
+    let adapter_id = resolve_model_adapter(chat_req.model, cfg.model_id, cfg.lora_names.view_of())?
     if (!PromptFormatter.supports_tools() || !OutputCodec.supports_tools()) && (!chat_req.tools.is_empty() || chat_req.has_tool_history) {
         fail Error.BadRequest {
             msg: "the selected chat protocol does not support tool calls",
@@ -1158,6 +1159,8 @@ priv fn prepare_chat_request(
     }
     let flight_tools: Vec<ToolSchema> = if active_tools { move chat_req.tools } else { [] }
     PreparedGeneration {
+        model: move chat_req.model,
+        adapter_id,
         prompt_ids: move prompt_ids,
         images: move images,
         prefix_hints: move prefix_hints,
@@ -1180,15 +1183,13 @@ priv fn prepare_completion_request(
     tok: tokenizer.Vocabulary,
 ) -> PreparedGeneration needs { tokenizer.Encoding, OutputCodec } fails { Error } {
     let cmpl_req = parse_completion_request(body, cfg.defaults)?
-    if cmpl_req.model != cfg.model_id {
-        fail Error.NotFound {
-            msg: "model '${cmpl_req.model}' not found; loaded model is '${cfg.model_id}'",
-        }
-    }
+    let adapter_id = resolve_model_adapter(cmpl_req.model, cfg.model_id, cfg.lora_names.view_of())?
     let prompt_ids: Vec<u32> = []
     tokenizer.Encoding.append(cmpl_req.prompt, true, mut prompt_ids)
     validate_prompt_ids(prompt_ids.view_of(), cfg.max_seq_len)?
     PreparedGeneration {
+        model: move cmpl_req.model,
+        adapter_id,
         prompt_ids: move prompt_ids,
         images: [],
         prefix_hints: [],
@@ -1214,7 +1215,6 @@ priv fn remove_flight(flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>, fi
 priv fn poll_deferred_non_stream_flights(
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
     tok: tokenizer.Vocabulary,
-    model_id: str,
     mut out: Vec<http.OffloadResult<http.Outcome>>,
 ) -> u64 needs { OutputCodec } {
     let completed = 0u64
@@ -1225,7 +1225,7 @@ priv fn poll_deferred_non_stream_flights(
                 i += 1u64
                 continue
             }
-            let .Some(resp) = poll_deferred_flight(mut st.items[i], tok, model_id) else {
+            let .Some(resp) = poll_deferred_flight(mut st.items[i], tok) else {
                 i += 1u64
                 continue
             }
@@ -1685,7 +1685,6 @@ priv layer PerfuseWorkerLane(
     flights: std.sync.Shared<std.sync.Mutex<FlightsStore>>,
     asr_cancel: std.sync.Shared<AsrCancelState>,
     tok: tokenizer.Vocabulary,
-    model_id: str,
 ): http.WorkerLane needs { http.WorkerLane, OutputCodec } {
     fn is_active() -> bool { true }
 
@@ -1767,7 +1766,7 @@ priv layer PerfuseWorkerLane(
             count += http.WorkerLane.drain_into(reactor_id, mut out)
         }
         count += llm_pool_drain_into(llm_pool, reactor_id, mut out)
-        count += poll_deferred_non_stream_flights(flights, tok, model_id, mut out)
+        count += poll_deferred_non_stream_flights(flights, tok, mut out)
         count
     }
 
@@ -1781,6 +1780,7 @@ priv layer OpenAiExchange(
     llm_pool: LlmWorkerPool,
     vision_enabled: bool,
     model_id: str,
+    lora_names: Vec<str>,
     model_created: u64,
     asr_enabled: bool,
     max_seq_len: u32,
@@ -1863,7 +1863,7 @@ priv layer OpenAiExchange(
                 let asr_ok = if asr_enabled { asr.Backend.is_healthy() } else { true }
                 http.Outcome.Reply(health_reply(asr_enabled, h, asr_ok, snapshot))
             }
-            2u32 => http.Outcome.Reply(json_reply(200u16, encode_models_json(model_id, model_created, asr_enabled, asr.Backend.model_id(), asr.Backend.live_model_id())))
+            2u32 => http.Outcome.Reply(json_reply(200u16, encode_models_json(model_id, model_created, asr_enabled, asr.Backend.model_id(), asr.Backend.live_model_id(), lora_names.view_of())))
             3u32 | 4u32 => http.Outcome.Reply(error_reply(Error.Internal { msg: "generation worker lane is not active" }))
             10u32 => live_upgrade(req) ?? http.Outcome.Abort
             5u32 | 6u32 | 7u32 | 9u32 => http.Outcome.Reply(http.Response.status(204u16))
@@ -1891,7 +1891,7 @@ priv layer OpenAiExchange(
         let (step, detached) = std.sync.Shared.with_mutex(flights, { mut st =>
             for i in 0u64..st.items.len() {
                 if st.items[i].id != fid { continue }
-                let step = pull_flight(mut st.items[i], tok, model_id, mut out)
+                let step = pull_flight(mut st.items[i], tok, mut out)
                 if step is .Done || step is .Abort {
                     return (step, (try st.items.swap_remove(i)).ok())
                 }
@@ -1973,6 +1973,7 @@ priv fn run_llm_reactor(
     move worker_sig: Option<std.sys.SignalWatcher>,
     vision_enabled: bool,
     model_id: str,
+    lora_names: Vec<str>,
     model_created: u64,
     asr_enabled: bool,
     effective_max_seq: u32,
@@ -2030,9 +2031,9 @@ priv fn run_llm_reactor(
             llm_pool_run(lp_run, cfg_run, ts_run, tx_run, fl_run, vc_run)
         }
         let run_err = provide {
-            OpenAiExchange(llm_pool, vision_enabled, model_id, model_created, asr_enabled, effective_max_seq, tok_copy, stats, health, flights, asr_cancel, live),
+            OpenAiExchange(llm_pool, vision_enabled, model_id, lora_names, model_created, asr_enabled, effective_max_seq, tok_copy, stats, health, flights, asr_cancel, live),
             http.Ticker.None,
-            PerfuseWorkerLane(llm_pool, asr_enabled && !asr.Backend.model_id().is_empty(), max_queue, flights, asr_cancel, tok_copy, model_id),
+            PerfuseWorkerLane(llm_pool, asr_enabled && !asr.Backend.model_id().is_empty(), max_queue, flights, asr_cancel, tok_copy),
             http.PipeLane.None,
         } {
             run_bound_server(move worker_srv, move worker_sig)
@@ -2067,6 +2068,7 @@ priv fn run_reactor_with_protocol(
     vocab_cache: std.sync.Shared<std.sync.Mutex<VocabCache>>,
     defaults: GenerationDefaults,
     trace_timing: bool = false,
+    lora_names: Vec<str> = [],
 ) -> Option<str> needs {
     std.sys.Fs,
     std.sys.Net,
@@ -2087,7 +2089,7 @@ priv fn run_reactor_with_protocol(
 
     let preproc_cfg_shared = std.sync.Shared.new(LlmPreprocConfig {
         trace_timing, image_input, image_dir: dir.clone(),
-        model_id: model_id.clone(), max_seq_len: effective_max_seq, defaults,
+        model_id: model_id.clone(), lora_names: lora_names.clone(), max_seq_len: effective_max_seq, defaults,
     })
     defer std.sync.Shared.release(move preproc_cfg_shared)
 
@@ -2110,7 +2112,7 @@ priv fn run_reactor_with_protocol(
                 let run_err = provide { http.WorkerLane.FromPool(asr_pool) } {
                     run_llm_reactor(
                         move worker_srv, move worker_sig, image_input.is_some(),
-                        model_id, model_created, true, effective_max_seq, max_queue,
+                        model_id, lora_names, model_created, true, effective_max_seq, max_queue,
                         llm_pool, preproc_cfg_shared, tok_shared, tok_copy,
                         tx, stats, health, flights, vocab_cache, asr_cancel,
                     )
@@ -2125,7 +2127,7 @@ priv fn run_reactor_with_protocol(
         provide { http.SseHub.None, http.WorkerLane.None } {
             run_llm_reactor(
                 move worker_srv, move worker_sig, image_input.is_some(),
-                model_id, model_created, asr_enabled, effective_max_seq, max_queue,
+                model_id, lora_names, model_created, asr_enabled, effective_max_seq, max_queue,
                 llm_pool, preproc_cfg_shared, tok_shared, tok_copy,
                 tx, stats, health, flights, vocab_cache, asr_cancel,
             )
@@ -2201,6 +2203,21 @@ pub fn serve_with_adapters(
     let prefix = engine.prefix_caching_enabled(model, options.engine_cfg)
     let model_vocab_size = model.meta.config.vocab_size
     let model_eos = model.meta.eos_token_ids.clone()
+    let lora_names = try {
+        extract_lora_names(
+            model.meta.lora_modules.view_of(),
+            options.model_id,
+            asr_enabled,
+            asr.Backend.model_id(),
+            asr.Backend.live_model_id(),
+        )?
+    } catch {
+        e => {
+            core.LoadedModel.close(move model)
+            std.sys.Signals.close(move signals) ?? ()
+            fail e
+        }
+    }
     // Configure and validate the unified state pool once before binding the HTTP socket.
     let prepared = try {
         engine.PreparedEngine.prepare(move model, options.engine_cfg)?
@@ -2263,6 +2280,8 @@ pub fn serve_with_adapters(
 
     let model_id_shared = std.sync.Shared.new(options.model_id.clone())
     defer std.sync.Shared.release(move model_id_shared)
+    let lora_names_shared = std.sync.Shared.new(lora_names)
+    defer std.sync.Shared.release(move lora_names_shared)
     let tok_shared = std.sync.Shared.new(tok.clone())
     defer std.sync.Shared.release(move tok_shared)
     let model_eos_shared = std.sync.Shared.new(model_eos)
@@ -2286,6 +2305,8 @@ pub fn serve_with_adapters(
             defer std.sync.Sink.release(move tx)
             let mid_ref = model_id_shared.share()
             defer std.sync.Shared.release(move mid_ref)
+            let lora_ref = lora_names_shared.share()
+            defer std.sync.Shared.release(move lora_ref)
             let tok_ref = tok_shared.share()
             defer std.sync.Shared.release(move tok_ref)
             let eos_ref = model_eos_shared.share()
@@ -2293,6 +2314,7 @@ pub fn serve_with_adapters(
             let model_eos = std.sync.Shared.with<Vec<u32>, Vec<u32>>(eos_ref, { v => v.clone() })
 
             let model_id = std.sync.Shared.with<str, str>(mid_ref, { s => s.clone() })
+            let lora_names = std.sync.Shared.with<Vec<str>, Vec<str>>(lora_ref, { v => v.clone() })
 
             let srv_res: Option<http.BoundServer> = try {
                 Option<http.BoundServer>.Some(srv_ch.recv()?)
@@ -2336,6 +2358,7 @@ pub fn serve_with_adapters(
                                 vocab_cache,
                                 defaults,
                                 trace_timing,
+                                lora_names,
                             )
                         }
                     }

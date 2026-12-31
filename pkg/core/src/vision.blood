@@ -6,22 +6,27 @@ pub struct Image {
     pub rows: u32
     pub cols: u32
     pub start: u32 = 0u32
+    pub adapter_id: u32 = 0u32
 }
 
 /// Limit the encoder grid before expanding prompt placeholders or allocating device memory.
 @derive(Copy)
 pub struct ImageLimit {
+    priv min_tokens: u32 = 64u32
     priv tokens: u32 = 16384u32
 }
 
 pub fn ImageLimit.model_default() -> ImageLimit { ImageLimit {} }
 
-pub fn ImageLimit.from_pixels(pixels: u64) -> ImageLimit fails { EngineError } {
-    if pixels == 0u64 { return ImageLimit {} }
-    if pixels < 65536u64 || pixels > 16777216u64 {
+pub fn ImageLimit.from_pixels(pixels: u64, minimum: u64 = 65536u64) -> ImageLimit fails { EngineError } {
+    let maximum = if pixels == 0u64 { 16777216u64 } else { pixels }
+    if maximum < 65536u64 || maximum > 16777216u64 {
         fail EngineError.InvalidConfig { msg: "--image-max-pixels must be 0 or in 65536..16777216" }
     }
-    ImageLimit { tokens: (pixels / 1024u64).to_u32() }
+    if minimum < 1024u64 || minimum > maximum {
+        fail EngineError.InvalidConfig { msg: "--image-min-pixels must be at least 1024 and no larger than the image limit" }
+    }
+    ImageLimit { min_tokens: ((minimum + 1023u64) / 1024u64).to_u32(), tokens: (maximum / 1024u64).to_u32() }
 }
 
 pub fn image_placeholder() -> str {
@@ -170,10 +175,10 @@ priv fn image_grid(height: u32, width: u32, limit: ImageLimit = ImageLimit {}) -
     }
     let h = height.to_f64() / 32.0
     let w = width.to_f64() / 32.0
-    let rows = h.round_ties_even().to_u32()
-    let cols = w.round_ties_even().to_u32()
-    if rows * cols < 64u32 {
-        let scale = (64.0 / (h * w)).sqrt()
+    let rows = std.num.max(1u32, h.round_ties_even().to_u32())
+    let cols = std.num.max(1u32, w.round_ties_even().to_u32())
+    if rows * cols < limit.min_tokens {
+        let scale = (limit.min_tokens.to_f64() / (h * w)).sqrt()
         rows = (h * scale).ceil().to_u32()
         cols = (w * scale).ceil().to_u32()
     }

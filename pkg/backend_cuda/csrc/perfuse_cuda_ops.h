@@ -195,9 +195,13 @@ uint64_t perfuse_cuda_vision_workspace_growth(uint64_t handle, uint32_t tokens);
  * consume directly in a forward pass. Releasing a pending lease never waits. */
 int32_t perfuse_cuda_can_encode_image(uint64_t handle);
 int32_t perfuse_cuda_encode_image(uint64_t handle, const uint8_t* data, size_t len,
-                                  uint32_t rows, uint32_t cols, uint64_t* out_id);
+                                  uint32_t rows, uint32_t cols, uint32_t adapter_id, uint64_t* out_id);
 int32_t perfuse_cuda_image_ready(uint64_t handle, uint64_t id);
 void perfuse_cuda_release_image(uint64_t handle, uint64_t id);
+
+int32_t perfuse_cuda_load_lora(uint64_t handle, uint32_t id, const uint8_t* name, size_t name_len,
+                               const uint8_t* data, size_t bytes,
+                               uint32_t rows, uint32_t cols, uint32_t dtype, float scale);
 
 int32_t perfuse_cuda_load_weight(
     uint64_t handle,
@@ -301,9 +305,11 @@ int32_t perfuse_cuda_submit_batch(
     const int32_t* mask_seq_offsets_ptr,
     size_t mask_seq_offsets_len,
     uint32_t has_prefill,
+    const uint32_t* adapter_ids, size_t adapter_count, uint32_t embedding_dim,
     uint32_t* out_slot
 );
 
+int32_t perfuse_cuda_collect_embedding(uint64_t handle, uint32_t slot, float* out, size_t count);
 int32_t perfuse_cuda_collect_step(
     uint64_t handle,
     uint32_t slot,
