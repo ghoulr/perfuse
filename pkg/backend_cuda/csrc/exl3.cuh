@@ -410,7 +410,11 @@ void fused_single_project(const fp16* __restrict__ x, const fp16* __restrict__ s
         }
         __syncthreads();
         const fp16* sx = smem.x[slot][r_idx];
+#if defined(__HIP_PLATFORM_AMD__)
+        #pragma unroll 1
+#else
         #pragma unroll 2
+#endif
         for (int j = 0; j < 8; ++j) {
             const int k = k128 * 8 + j;
             const auto* p = reinterpret_cast<const uint32_t*>(sx + j * 16 + col);
@@ -951,10 +955,16 @@ void fused_splitk_product(const fp16* __restrict__ x, Product product, const fp1
         preload_k(k_first * 8, pre);
         transform_pair();
         __syncthreads();
+#if defined(__HIP_PLATFORM_AMD__)
+        // Bound unrolling on AMD WMMA emulation to prevent VGPR spilling across 16 K-tiles.
+        #pragma unroll 2
+#else
         #pragma unroll
+#endif
         for (int j = 0; j < 16; ++j) {
             mma_step(s_x[j / 8][r_idx], j % 8, j < 15, k_first * 8 + j + 1, pre);
         }
+#if !defined(__HIP_PLATFORM_AMD__)
     } else if constexpr (KBlocks == 1 && WK == 1 && PartialOnly) {
         // Two-ahead weight prefetch overlaps DRAM latency across all 8 K-tiles.
         RawWords3 pre0[NT], pre1[NT];
@@ -970,6 +980,7 @@ void fused_splitk_product(const fp16* __restrict__ x, Product product, const fp1
         for (int j = 0; j < 8; ++j) {
             mma_step(sx, j, j + 2 < 8, k_first * 8 + j + 2, (j & 1) ? pre1 : pre0);
         }
+#endif
     } else {
         #pragma unroll 1
         for (int k128 = k_first; k128 < k_last; ++k128) {
@@ -983,7 +994,13 @@ void fused_splitk_product(const fp16* __restrict__ x, Product product, const fp1
             }
             __syncthreads();
             const fp16* sx = s_x[slot][r_idx];
+#if defined(__HIP_PLATFORM_AMD__)
+            // Keep WK == 1 (8 K-tiles) rolled to avoid VGPR spilling on AMD; WK > 1 has <= 2 tiles.
+            constexpr int JJ_UNROLL = (WK == 1) ? 1 : J_PER_W;
+            #pragma unroll JJ_UNROLL
+#else
             #pragma unroll
+#endif
             for (int jj = 0; jj < J_PER_W; ++jj) {
                 const int j = wk * J_PER_W + jj;
                 mma_step(sx, j, jj + 1 < J_PER_W, k128 * 8 + j + 1, pre);
@@ -1100,7 +1117,12 @@ void launch_small_rows(cudaStream_t stream, const Matrix& m, int rows, int input
                 x, {m, partial}, m.svh.as<fp16>(), y, rows, inputs, m.outputs, stride, residual, counters);
         };
         if constexpr (KBlocks == 2) {
+#if defined(__HIP_PLATFORM_AMD__)
+            // Without CUDA cp.async, WN=4 (NT=2) reuses LDS activations across 2 N-tiles.
+            constexpr int WN = 4;
+#else
             constexpr int WN = Single ? 4 : 8;
+#endif
             launch(fused_splitk_product<Rate, Single, WN, 1, 8 / WN, Output, KBlocks, Splits, PartialOnly>, WN * 32);
         } else if (small_proj) {
             launch(fused_splitk_product<Rate, Single, 2, 4, 1, Output, KBlocks, Splits, PartialOnly>, 256);
