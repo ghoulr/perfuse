@@ -339,6 +339,43 @@ hipblasLtMatmulAlgo_t select_rocm_gemm_algo(
         }
     }
 
+    struct TunedAlgoKey {
+        int device;
+        int dtype;
+        int output_type;
+        bool has_bias;
+        size_t workspace;
+        GemmKey key;
+        bool operator==(const TunedAlgoKey& o) const {
+            return device == o.device && dtype == o.dtype && output_type == o.output_type &&
+                   has_bias == o.has_bias && workspace == o.workspace && key == o.key;
+        }
+    };
+    struct TunedAlgoKeyHash {
+        size_t operator()(const TunedAlgoKey& k) const {
+            size_t h = GemmKeyHash{}(k.key);
+            h = h * 1315423911ULL ^ static_cast<size_t>(k.device);
+            h = h * 1315423911ULL ^ static_cast<size_t>(k.dtype);
+            h = h * 1315423911ULL ^ static_cast<size_t>(k.output_type);
+            h = h * 1315423911ULL ^ static_cast<size_t>(k.has_bias);
+            h = h * 1315423911ULL ^ k.workspace;
+            return h;
+        }
+    };
+    static std::mutex algo_cache_mu;
+    static std::unordered_map<TunedAlgoKey, hipblasLtMatmulAlgo_t, TunedAlgoKeyHash> algo_cache;
+    int dev_id = 0;
+    const bool have_dev = (hipGetDevice(&dev_id) == hipSuccess);
+    const TunedAlgoKey cache_key{dev_id, static_cast<int>(dtype), static_cast<int>(output_type),
+                                 has_bias, workspace, key};
+    if (want_tune && have_dev) {
+        std::lock_guard<std::mutex> lk(algo_cache_mu);
+        auto it = algo_cache.find(cache_key);
+        if (it != algo_cache.end()) {
+            return it->second;
+        }
+    }
+
     constexpr int MAX_HEURS = 16;
     const int req = want_tune ? MAX_HEURS : 1;
     hipblasLtMatmulHeuristicResult_t heurs[MAX_HEURS]{};
@@ -470,6 +507,10 @@ hipblasLtMatmulAlgo_t select_rocm_gemm_algo(
             best_ms = ms;
             best_algo = cand.algo;
         }
+    }
+    if (have_dev && best_ms < 1e30f) {
+        std::lock_guard<std::mutex> lk(algo_cache_mu);
+        algo_cache.emplace(cache_key, best_algo);
     }
     return best_algo;
 }
