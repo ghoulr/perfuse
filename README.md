@@ -14,7 +14,7 @@ Perfuse 是面向单卡本地部署的 OpenAI 兼容推理服务。控制面由 
 
 ### 构建
 
-环境要求：Linux、Blood 0.0.25、CMake 3.20+、支持 CUDA 的 Clang、CUDA Toolkit 与 cuBLASLt（默认编译目标 `sm_89`）。设置 `CUDA_ROOT` 指向 CUDA 安装目录；如需图像输入，另确保 `NVJPEG_ROOT`（默认跟随 `CUDA_ROOT`）及 `libpng`/`libwebp` 可用，否则构建纯文本后端。
+环境要求：Linux、Blood 0.0.28、CMake 3.20+、支持 CUDA 的 Clang、CUDA Toolkit 与 cuBLASLt（默认编译目标 `sm_89`）。设置 `CUDA_ROOT` 指向 CUDA 安装目录；如需图像输入，另确保 `NVJPEG_ROOT`（默认跟随 `CUDA_ROOT`）及 `libpng`/`libwebp` 可用，否则构建纯文本后端。
 
 ```sh
 cmake -S pkg/backend_cuda/csrc -B pkg/backend_cuda/csrc/build \

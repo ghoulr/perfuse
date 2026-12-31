@@ -1,7 +1,6 @@
 #pragma once
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include "gpu_compat.cuh"
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -22,7 +21,11 @@ static constexpr int FUSED_UP_MIN_ROWS = 512;
 // apply+norm while streaming unpinned rows with L2::evict_first so normed_f16
 // (32 MiB at T=2048) stays hot for down GEMM inside the 72 MiB L2.
 static constexpr int L2_PIN_ROWS = 1024;
+#if defined(__HIP_PLATFORM_AMD__)
+static constexpr int FUSED_UP_BM = 64;
+#else
 static constexpr int FUSED_UP_BM = 128;
+#endif
 static constexpr int FUSED_UP_BN = 64;
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
@@ -546,9 +549,16 @@ inline cudaError_t launch_collapse_from_streams(
     return cudaGetLastError();
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// Bank-conflict-free 16-byte chunk swizzle for 32-FP16 (64B) rows across RDNA 3.5's 32 LDS banks.
+__device__ __forceinline__ int swz32_amd(int row, int chunk8) {
+    return row * 32 + ((chunk8 ^ ((row >> 1) & 3)) * 8);
+}
+#else
 __device__ __forceinline__ int swz32(int row, int chunk8) {
     return row * 32 + (chunk8 ^ (row & 3)) * 8;
 }
+#endif
 
 // Fused up GEMM (RANK=256 -> HC*H=8192) + stream collapse for HC=4, H=2048, RANK=256.
 // Eliminates the [rows, 8192] FP16 w_logits global round-trip while keeping FP32 MMA
@@ -565,7 +575,139 @@ void gr_fused_up_collapse_hc4_h2048_r256_kernel(
     fp16* __restrict__ mixed,            // [rows, 2048]
     int rows
 ) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIP_PLATFORM_AMD__)
+    // Native RDNA 3.5 wave32 16x16x16 WMMA path: 64x64 tile (4x2 waves, 1x2 WMMA per wave),
+    // single-buffered 8 KiB XOR-swizzled LDS, zero spills and zero ds_bpermute.
+    constexpr bool normalized = std::is_same_v<T, fp16>;
+    constexpr int BM = FUSED_UP_BM;
+    constexpr int BN = FUSED_UP_BN;
+    constexpr int RANK = FUSED_UP_RANK;
+    constexpr int KSTEP = 32;
+    constexpr int STEPS = RANK / KSTEP;
+    static_assert(BM == 64 && BN == 64 && RANK == 256 && KSTEP == 32 && (H % BN) == 0);
+
+    const int d0 = static_cast<int>(blockIdx.x) * BN;
+    const int t0 = static_cast<int>(blockIdx.y) * BM;
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = wid >> 1;
+    const int wn = wid & 1;
+    const int r16 = lane & 15;
+
+    union SharedMem {
+        struct {
+            alignas(16) fp16 a[BM * KSTEP];
+            alignas(16) fp16 b[BN * KSTEP];
+        } tile;
+        alignas(16) fp16 out[BM * BN];
+    };
+    __shared__ SharedMem smem;
+
+    amd_wmma::F32x8 acc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    amd_wmma::F32x8 acc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    const int lr = tid >> 2;
+    const int c8 = tid & 3;
+    const int swz = swz32_amd(lr, c8);
+    const int a_row = (t0 + lr < rows) ? (t0 + lr) : (rows - 1);
+    const fp16* a_ptr = tmp_act + static_cast<size_t>(a_row) * RANK + c8 * 8;
+    const fp16* b_base = up_w + static_cast<size_t>(d0 + lr) * RANK + c8 * 8;
+
+    const int col0 = d0 + wn * 32 + amd_wmma::acc_col(lane);
+    const int col1 = col0 + 16;
+
+    #pragma unroll 1
+    for (int h = 0; h < HC; ++h) {
+        amd_wmma::F32x8 w0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        amd_wmma::F32x8 w1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        const fp16* b_ptr = b_base + static_cast<size_t>(h) * H * RANK;
+
+        #pragma unroll 1
+        for (int ks = 0; ks < STEPS; ++ks) {
+            const int k = ks * KSTEP;
+            *reinterpret_cast<uint4*>(smem.tile.a + swz) = *reinterpret_cast<const uint4*>(a_ptr + k);
+            *reinterpret_cast<uint4*>(smem.tile.b + swz) = *reinterpret_cast<const uint4*>(b_ptr + k);
+            __syncthreads();
+
+            #pragma unroll 1
+            for (int kk = 0; kk < 2; ++kk) {
+                const int c_lo = kk * 2;
+                const int c_hi = c_lo + 1;
+                const int ar = wm * 16 + r16;
+                const int bc0 = wn * 32 + r16;
+                const int bc1 = bc0 + 16;
+
+                const amd_wmma::F16x16 a = amd_wmma::load_f16(
+                    smem.tile.a + swz32_amd(ar, c_lo),
+                    smem.tile.a + swz32_amd(ar, c_hi));
+                const amd_wmma::F16x16 b0 = amd_wmma::load_f16(
+                    smem.tile.b + swz32_amd(bc0, c_lo),
+                    smem.tile.b + swz32_amd(bc0, c_hi));
+                w0 = amd_wmma::mma_exact(a, b0, w0);
+                const amd_wmma::F16x16 b1 = amd_wmma::load_f16(
+                    smem.tile.b + swz32_amd(bc1, c_lo),
+                    smem.tile.b + swz32_amd(bc1, c_hi));
+                w1 = amd_wmma::mma_exact(a, b1, w1);
+            }
+            __syncthreads();
+        }
+
+        float one_plus_nw0 = 0.0f, one_plus_nw1 = 0.0f;
+        if constexpr (!normalized) {
+            const fp16* nw_h = norm_w + static_cast<size_t>(h) * H;
+            one_plus_nw0 = 1.0f + __half2float(nw_h[col0]);
+            one_plus_nw1 = 1.0f + __half2float(nw_h[col1]);
+        }
+
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = t0 + wm * 16 + amd_wmma::acc_row(lane, i);
+            if (r < rows) {
+                const size_t sb = (static_cast<size_t>(r) * HC + h) * H;
+                if constexpr (normalized) {
+                    const fp16 xh0 = streams[sb + col0];
+                    const fp16 xh1 = streams[sb + col1];
+                    const float g0 = 1.0f / (1.0f + expf(-__half2float(__float2half(w0[i]))));
+                    const float g1 = 1.0f / (1.0f + expf(-__half2float(__float2half(w1[i]))));
+                    acc0[i] = __fmaf_rn(g0, __half2float(xh0), acc0[i]);
+                    acc1[i] = __fmaf_rn(g1, __half2float(xh1), acc1[i]);
+                } else {
+                    const float inv = inv_rms[static_cast<size_t>(r) * HC + h];
+                    const float x0 = streams[sb + col0];
+                    const float x1 = streams[sb + col1];
+                    const float g0 = 1.0f / (1.0f + expf(-__half2float(__float2half(w0[i]))));
+                    const float g1 = 1.0f / (1.0f + expf(-__half2float(__float2half(w1[i]))));
+                    acc0[i] = __fmaf_rn(g0, x0 * inv * one_plus_nw0, acc0[i]);
+                    acc1[i] = __fmaf_rn(g1, x1 * inv * one_plus_nw1, acc1[i]);
+                }
+            }
+        }
+    }
+
+    // Reuse the 8 KiB shared tile buffer for coalesced 16-byte stores to mixed.
+    const int lc0 = wn * 32 + amd_wmma::acc_col(lane);
+    const int lc1 = lc0 + 16;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r_loc = wm * 16 + amd_wmma::acc_row(lane, i);
+        smem.out[r_loc * BN + lc0] = __float2half(acc0[i] / static_cast<float>(HC));
+        smem.out[r_loc * BN + lc1] = __float2half(acc1[i] / static_cast<float>(HC));
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int idx = tid + i * 256;
+        const int r_loc = idx >> 3;
+        const int lc8 = idx & 7;
+        if (t0 + r_loc < rows) {
+            const uint4 v = reinterpret_cast<const uint4*>(smem.out + r_loc * BN)[lc8];
+            reinterpret_cast<uint4*>(mixed + static_cast<size_t>(t0 + r_loc) * H + d0)[lc8] = v;
+        }
+    }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr bool normalized = std::is_same_v<T, fp16>;
     constexpr int BM = FUSED_UP_BM;
     constexpr int BN = FUSED_UP_BN;
@@ -787,6 +929,13 @@ inline cudaError_t configure_fused_up_collapse(bool& supported) {
     cudaFuncAttributes attr{};
     auto err = cudaFuncGetAttributes(&attr, gr_fused_up_collapse_hc4_h2048_r256_kernel<float>);
     if (err != cudaSuccess) return err;
+#if defined(__HIP_PLATFORM_AMD__)
+    cudaFuncAttributes attr_fp16{};
+    err = cudaFuncGetAttributes(&attr_fp16, gr_fused_up_collapse_hc4_h2048_r256_kernel<fp16>);
+    if (err != cudaSuccess) return err;
+    supported = true;
+    return cudaSuccess;
+#else
     supported = (attr.ptxVersion ? attr.ptxVersion : attr.binaryVersion) >= 80;
     if (!supported) return cudaSuccess;
     // Allow two blocks on each SM.
@@ -797,6 +946,7 @@ inline cudaError_t configure_fused_up_collapse(bool& supported) {
     return cudaFuncSetAttribute(gr_fused_up_collapse_hc4_h2048_r256_kernel<fp16>,
                                 cudaFuncAttributePreferredSharedMemoryCarveout,
                                 cudaSharedmemCarveoutMaxShared);
+#endif
 }
 
 inline cudaError_t launch_fused_up_collapse(
@@ -817,7 +967,11 @@ inline cudaError_t launch_fused_up_collapse(
         gr_fused_up_collapse_hc4_h2048_r256_kernel<<<grid, 256, 0, stream>>>(
             tmp_act, up_w, normalized, inv_rms, norm_w, mixed, rows);
     } else {
+#if defined(__HIP_PLATFORM_AMD__)
+        const dim3 grid(H / FUSED_UP_BN, m_tiles);
+#else
         const dim3 grid(m_tiles, H / FUSED_UP_BN);
+#endif
         gr_fused_up_collapse_hc4_h2048_r256_kernel<<<grid, 256, 0, stream>>>(
             tmp_act, up_w, streams, inv_rms, norm_w, mixed, rows);
     }

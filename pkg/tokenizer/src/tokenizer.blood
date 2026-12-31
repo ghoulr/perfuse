@@ -269,7 +269,7 @@ pub fn Tokenizer.from_json_bytes(raw: [u8]) -> Tokenizer fails { core.EngineErro
             let right_id_opt = bytes_to_id.get_view(right_bytes)
             let merged_id_opt = bytes_to_id.get_view(scratch)
             if left_id_opt is .Some(lid) && right_id_opt is .Some(rid) && merged_id_opt is .Some(mid) {
-                merges.insert(pack_pair(lid, rid), MergeRule { rank, merged_id: mid.to_owned() })
+                merges.insert(pack_pair(lid, rid), MergeRule { rank, merged_id: mid })
             } else {
                 fail core.EngineError.InvalidConfig { msg: "invalid BPE merge rule at rank $rank" }
             }

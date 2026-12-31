@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu_compat.cuh"
 #include "philox.cuh"
 
 struct alignas(8) GpuSamplingParams {

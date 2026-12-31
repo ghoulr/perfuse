@@ -4,7 +4,7 @@
 // Independent CUDA decoder for the 15 unified FITQ 2.0 trellis codes
 // (fq0p5..fq6, identified by W = uint32 words per 16x16 tile) and plain8 (W = 64).
 
-#include <cuda_runtime.h>
+#include "gpu_compat.cuh"
 #include <cstdint>
 
 namespace fitq {

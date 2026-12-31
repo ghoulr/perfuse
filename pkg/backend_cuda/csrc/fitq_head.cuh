@@ -10,6 +10,7 @@ namespace fitq {
 
 namespace head_detail {
 
+using proj_detail::fadd_rn;
 using proj_detail::mma_m16n8k32_s8;
 using proj_detail::store_out1;
 
@@ -17,7 +18,9 @@ constexpr int kMinHeadOutputs = proj_detail::kSplitkMinBaseCtas * 128;
 constexpr int kMaxHeadRows = 16;
 
 __device__ __forceinline__ void cp_async_cg_16_l2_128(void* smem_dst, const void* gmem_src) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIP_PLATFORM_AMD__)
+    *reinterpret_cast<uint4*>(smem_dst) = *reinterpret_cast<const uint4*>(gmem_src);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
     asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" :: "r"(dst), "l"(gmem_src));
 #else
@@ -32,15 +35,15 @@ __device__ __forceinline__ void store_pair(Out* dst, float v0, float v1, bool re
         if constexpr (std::is_same_v<Out, __half>) {
             if (residual) {
                 const float2 cur = __half22float2(*reinterpret_cast<const __half2*>(dst));
-                v0 = __fadd_rn(cur.x, v0);
-                v1 = __fadd_rn(cur.y, v1);
+                v0 = fadd_rn(cur.x, v0);
+                v1 = fadd_rn(cur.y, v1);
             }
             *reinterpret_cast<__half2*>(dst) = __floats2half2_rn(v0, v1);
         } else {
             if (residual) {
                 const float2 cur = *reinterpret_cast<const float2*>(dst);
-                v0 = __fadd_rn(cur.x, v0);
-                v1 = __fadd_rn(cur.y, v1);
+                v0 = fadd_rn(cur.x, v0);
+                v1 = fadd_rn(cur.y, v1);
             }
             *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
         }

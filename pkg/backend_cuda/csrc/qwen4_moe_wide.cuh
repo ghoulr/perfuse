@@ -85,12 +85,22 @@ __global__ void moe_wide_bucket_kernel(const int32_t* __restrict__ topk_idx,
         sc->tiles[tile_off + t] = {tid, row_off + t * BM, min(BM, cnt - t * BM)};
     }
     if (tid == 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+        // 40 CUs x 2 CTAs/CU = 80 CTAs/wave (20 tiles/wave at gridDim.x=4).
+        // Split K only when total_tiles under-fills a wave; otherwise keep
+        // splits=1 so all 8 K-partials stay in LDS without global traffic.
+        int splits = 1;
+        if (total_tiles <= 5) splits = 8;
+        else if (total_tiles <= 10) splits = 4;
+        else if (total_tiles <= 20) splits = 2;
+#else
         // Fill idle SMs on concentrated routes and shorten the second
         // wave when only a few tiles would spill past 128.
         int splits = 1;
         if (total_tiles <= 32) splits = 8;
         else if (total_tiles <= 64) splits = 4;
         else if (total_tiles > 128 && total_tiles <= MOE_WIDE_TAIL_SPLIT_HI) splits = 2;
+#endif
         sc->total_tiles = total_tiles;
         sc->hot_tiles = hot;
         sc->splits = splits;
@@ -134,7 +144,11 @@ __device__ __forceinline__ void moe_wide_xform128_pair_swz(
 // CTA, all eight sums stay in shared memory. Otherwise the last CTA to
 // finish reads the partials in the same order as the small decode kernel.
 template<int Rate2>
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ __launch_bounds__(256, 2)
+#else
 __global__ __launch_bounds__(256, 4)
+#endif
 void moe_wide_gate_up_kernel(
     const fp16* __restrict__ x,
     MoeWideScratch* __restrict__ sc,
@@ -194,7 +208,11 @@ void moe_wide_gate_up_kernel(
 
     #pragma unroll 1
     for (int sp = sp_begin; sp < sp_end; ++sp) {
+#if defined(__HIP_PLATFORM_AMD__)
+        amd_wmma::F32x8 sp_sum_w[NT] = {};
+#else
         float sp_sum[NT][2][4] = {};
+#endif
 
         #pragma unroll
         for (int kb_sub = 0; kb_sub < 2; ++kb_sub) {
@@ -224,6 +242,27 @@ void moe_wide_gate_up_kernel(
             }
             __syncthreads();
 
+#if defined(__HIP_PLATFORM_AMD__)
+            const int r16 = lane & 15;
+            const int r_swz = lane & 7;
+            #pragma unroll 1
+            for (int ks = 0; ks < 8; ++ks) {
+                const amd_wmma::F16x16 f0 = amd_wmma::load_f16(
+                    &u_a.a[is_up][r16][((ks * 2) ^ r_swz) << 3],
+                    &u_a.a[is_up][r16][((ks * 2 + 1) ^ r_swz) << 3]);
+                const bool has_next = (ks + 1 < 8);
+                if (has_next) tile_ptr += k_stride;
+                uint32_t b0[4], b1[4];
+                moe_grouped_decode_mul1<Rate2>(w0, lane, b0);
+                if (has_next) w0 = cold_tile ? moe_grouped_ld_cs_u32(tile_ptr) : *tile_ptr;
+                const amd_wmma::F16x16 bf0 = amd_wmma::pack_mul1_b16(b0[0], b0[1], b0[2], b0[3], lane);
+                sp_sum_w[0] = amd_wmma::mma_exact(f0, bf0, sp_sum_w[0]);
+                moe_grouped_decode_mul1<Rate2>(w1, lane, b1);
+                if (has_next) w1 = cold_tile ? moe_grouped_ld_cs_u32(tile_ptr + STEP) : *(tile_ptr + STEP);
+                const amd_wmma::F16x16 bf1 = amd_wmma::pack_mul1_b16(b1[0], b1[1], b1[2], b1[3], lane);
+                sp_sum_w[1] = amd_wmma::mma_exact(f0, bf1, sp_sum_w[1]);
+            }
+#else
             const int ldm_row0 = lane & 15;
             const int ldm_swz = lane & 7;
             const int ldm_half = lane >> 4;
@@ -244,9 +283,43 @@ void moe_wide_gate_up_kernel(
                 mma_m16n8k16<fp16>(sp_sum[1][0], f0, b1[0], b1[1]);
                 mma_m16n8k16<fp16>(sp_sum[1][1], f0, b1[2], b1[3]);
             }
+#endif
             if (kb_sub == 0 || sp + 1 < sp_end) __syncthreads();
         }
 
+#if defined(__HIP_PLATFORM_AMD__)
+        const int col_base = w_local * NT * 16 + amd_wmma::acc_col(lane);
+        if (sp_cta == 1) {
+            // Note: sp==0 adds 0.0f to match exact -0.0f semantics of moe_small.
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                const int col = col_base + n * 16;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int row = amd_wmma::acc_row(lane, i);
+                    const float val = sp_sum_w[n][i];
+                    if (sp == 0) {
+                        s_c[is_up][row][col] = 0.0f + val;
+                    } else {
+                        s_c[is_up][row][col] += val;
+                    }
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int row = amd_wmma::acc_row(lane, i);
+                if (row < row_count) {
+                    float* dst = partial + ((row_start + row) * n128 + n_block) * 8 * 256
+                               + (sp * 2 + is_up) * 128 + col_base;
+                    #pragma unroll
+                    for (int n = 0; n < NT; ++n) {
+                        dst[n * 16] = sp_sum_w[n][i];
+                    }
+                }
+            }
+        }
+#else
         const int group = lane >> 2;
         const int tid_l = lane & 3;
         const int cb = w_local * NT * 16 + tid_l * 2;
@@ -284,6 +357,7 @@ void moe_wide_gate_up_kernel(
                 }
             }
         }
+#endif
     }
 
     __syncthreads();
@@ -332,8 +406,10 @@ void moe_wide_down_kernel(
     const int n_block = blockIdx.x;
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
+#if !defined(__HIP_PLATFORM_AMD__)
     const int group = lane >> 2;
     const int tid_l = lane & 3;
+#endif
 
     const auto tile = sc->tiles[tile_id];
     const int e = tile.expert, row_start = tile.start, row_count = tile.count;
@@ -353,11 +429,17 @@ void moe_wide_down_kernel(
     const int n_tile_base = n_block * 8 + wid * 2;
     const size_t k_stride = static_cast<size_t>(cols) * STEP;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    amd_wmma::F32x8 sum0_w[2] = {};
+    amd_wmma::F32x8 sum1_w[2] = {};
+    const int r16 = lane & 15;
+#else
     float sum0[2][2][4] = {};
     float sum1[2][2][4] = {};
 
     const int ldm_row0 = lane & 15;
     const int ldm_col0 = (lane >> 4) * 8;
+#endif
     const int lr = threadIdx.x >> 3;
     const int lc = (threadIdx.x & 7) * 8;
 
@@ -382,6 +464,49 @@ void moe_wide_down_kernel(
     uint32_t w0 = load_w(tile_ptr);
     uint32_t w1 = load_w(tile_ptr + STEP);
 
+#if defined(__HIP_PLATFORM_AMD__)
+    auto run_half = [&] __attribute__((always_inline)) (int kb_lo, int kb_hi, amd_wmma::F32x8 (&acc)[2]) {
+        #pragma unroll 1
+        for (int kb = kb_lo; kb < kb_hi; ++kb) {
+            const int cur = kb & 1;
+            const int nxt = cur ^ 1;
+            if (kb + 1 < k_blocks) load_a(nxt, kb + 1);
+            #pragma unroll 1
+            for (int ks = 0; ks < 4; ++ks) {
+                const bool has_next = (ks < 3) || (kb + 1 < k_blocks);
+                if (has_next) tile_ptr += k_stride;
+                const amd_wmma::F16x16 f0 = amd_wmma::load_f16_32b(&smem.a[cur][r16][ks * 16]);
+                uint32_t b0[4], b1[4];
+                moe_grouped_decode_mul1<Rate2>(w0, lane, b0);
+                if (has_next) w0 = load_w(tile_ptr);
+                const amd_wmma::F16x16 bf0 = amd_wmma::pack_mul1_b16(b0[0], b0[1], b0[2], b0[3], lane);
+                acc[0] = amd_wmma::mma_exact(f0, bf0, acc[0]);
+                moe_grouped_decode_mul1<Rate2>(w1, lane, b1);
+                if (has_next) w1 = load_w(tile_ptr + STEP);
+                const amd_wmma::F16x16 bf1 = amd_wmma::pack_mul1_b16(b1[0], b1[1], b1[2], b1[3], lane);
+                acc[1] = amd_wmma::mma_exact(f0, bf1, acc[1]);
+            }
+            __syncthreads();
+        }
+    };
+
+    run_half(0, half_kb, sum0_w);
+    run_half(half_kb, k_blocks, sum1_w);
+
+    const int out_col = n_block * 128 + lane * 4;
+    const auto svd = *reinterpret_cast<const exl3::Pack<fp16>*>(svhs_d[e] + out_col);
+
+    const int col_off = amd_wmma::acc_col(lane);
+    #pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        const int col = (wid * 2 + n) * 16 + col_off;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int row = amd_wmma::acc_row(lane, i);
+            smem.c[row][col] = sum0_w[n][i] + sum1_w[n][i];
+        }
+    }
+#else
     auto run_half = [&] __attribute__((always_inline)) (int kb_lo, int kb_hi, float (&acc)[2][2][4]) {
         #pragma unroll 1
         for (int kb = kb_lo; kb < kb_hi; ++kb) {
@@ -426,6 +551,7 @@ void moe_wide_down_kernel(
         *reinterpret_cast<float2*>(&smem.c[group + 8][cb + 8]) =
             make_float2(sum0[n][1][2] + sum1[n][1][2], sum0[n][1][3] + sum1[n][1][3]);
     }
+#endif
     __syncthreads();
 
     moe_down_epilogue_had128<4>(
@@ -464,7 +590,12 @@ inline bool launch_moe_wide_routed_experts(
     moe_wide_bucket_kernel<<<1, MOE_WIDE_ROUTES, 0, stream>>>(topk_idx, scratch, T * K);
     check_cuda(cudaGetLastError(), "moe_wide_bucket_kernel");
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // Splits > 1 occurs only when total_tiles <= 20, so jobs <= 256 always.
+    constexpr int max_jobs = MOE_WIDE_ROUTES;
+#else
     constexpr int max_jobs = MOE_WIDE_TAIL_SPLIT_HI * 2;
+#endif
     static_assert(max_jobs >= MOE_WIDE_ROUTES);
     exl3::dispatch_mul1_sub4(gate_ptrs.uniform_rate2, [&](auto rate_tag) {
         constexpr int Rate2 = decltype(rate_tag)::value;

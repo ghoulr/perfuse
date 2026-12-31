@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gpu_compat.cuh"
+
 // Small-batch Qwen4 HyperConnection (HC=4, H=2048, rank=256, 1..8 rows).
 // Preserve the FP32 accumulation and reduction order across draft widths so
 // single-token decoding and batched verification agree bit for bit.
@@ -557,6 +559,219 @@ void gr_down_verify_h2048_hc4_kernel(
     }
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// T == 1 ROCm fused grouped RMSNorm + 2-row down projection + SiLU + folded inject.
+// Grid: (128, 1), Block: 128 (4 waves/CTA, zero idle threads, halves redundant RMSNorms
+// and LDS relative to the 256-CTA CUDA kernel). Bitwise identical to gr_norm_down_t1.
+__global__ __launch_bounds__(128, 6)
+void gr_norm_down_t1_r2_amd_kernel(
+    const float* __restrict__ streams,    // [1, 4, 2048]
+    const fp16* __restrict__ norm_w,      // [4, 2048]
+    const fp16* __restrict__ down_w,      // [256, 8192]
+    const fp16* __restrict__ inject_w,    // [4, 8192] or nullptr
+    float* __restrict__ normed_f32,       // [1, 4, 2048]
+    float* __restrict__ tmp_f32,          // [1, 256]
+    float* __restrict__ post,             // [1, 4] or nullptr
+    float eps
+) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int row0 = blockIdx.x * 2;
+    const bool blk_inj = (blockIdx.x < 4) && (post != nullptr) && (inject_w != nullptr);
+
+    __shared__ float s_buf[512];
+    __shared__ float s_wsum[16];
+    __shared__ float s_inv;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc_inj = 0.0f;
+
+    #pragma unroll 1
+    for (int h = 0; h < 4; ++h) {
+        const size_t stream_off = static_cast<size_t>(h) * 2048;
+        const float4* sp = reinterpret_cast<const float4*>(streams + stream_off);
+        const float4 va0 = sp[tid * 2];
+        const float4 va1 = sp[tid * 2 + 1];
+        const float4 vb0 = sp[(tid + 128) * 2];
+        const float4 vb1 = sp[(tid + 128) * 2 + 1];
+
+        const uint4* nw4 = reinterpret_cast<const uint4*>(norm_w + stream_off);
+        const uint4 nwa = nw4[tid];
+        const uint4 nwb = nw4[tid + 128];
+
+        // Exact 16-warp RMSNorm reduction matching gr_norm_vec4_kernel bitwise.
+        s_buf[tid * 2] = va0.x * va0.x + va0.y * va0.y + va0.z * va0.z + va0.w * va0.w;
+        s_buf[tid * 2 + 1] = va1.x * va1.x + va1.y * va1.y + va1.z * va1.z + va1.w * va1.w;
+        s_buf[(tid + 128) * 2] = vb0.x * vb0.x + vb0.y * vb0.y + vb0.z * vb0.z + vb0.w * vb0.w;
+        s_buf[(tid + 128) * 2 + 1] = vb1.x * vb1.x + vb1.y * vb1.y + vb1.z * vb1.z + vb1.w * vb1.w;
+        __syncthreads();
+
+        const float sq0 = warp_reduce_sum(s_buf[tid]);
+        const float sq1 = warp_reduce_sum(s_buf[tid + 128]);
+        const float sq2 = warp_reduce_sum(s_buf[tid + 256]);
+        const float sq3 = warp_reduce_sum(s_buf[tid + 384]);
+        if (lane == 0) {
+            s_wsum[wid] = sq0;
+            s_wsum[wid + 4] = sq1;
+            s_wsum[wid + 8] = sq2;
+            s_wsum[wid + 12] = sq3;
+        }
+        __syncthreads();
+
+        if (wid == 0) {
+            const float tot = warp_reduce_sum(lane < 16 ? s_wsum[lane] : 0.0f);
+            if (lane == 0) {
+                s_inv = rsqrtf(__fadd_rn(__fmul_rn(tot, 1.0f / 2048.0f), eps));
+            }
+        }
+        __syncthreads();
+
+        const float inv = s_inv;
+        float4 ya0, ya1, yb0, yb1;
+        hc_apply_norm_vec8(va0, va1, nwa, inv, ya0, ya1);
+        hc_apply_norm_vec8(vb0, vb1, nwb, inv, yb0, yb1);
+
+        if (blockIdx.x == 0) {
+            float4* dp = reinterpret_cast<float4*>(normed_f32 + stream_off);
+            dp[tid * 2] = ya0;
+            dp[tid * 2 + 1] = ya1;
+            dp[(tid + 128) * 2] = yb0;
+            dp[(tid + 128) * 2 + 1] = yb1;
+        }
+
+        const uint4* wp0 = reinterpret_cast<const uint4*>(
+            down_w + static_cast<size_t>(row0) * 8192 + stream_off);
+        const uint4* wp1 = reinterpret_cast<const uint4*>(
+            down_w + static_cast<size_t>(row0 + 1) * 8192 + stream_off);
+        acc0 += hc_dot_vec8_u4(ya0, ya1, ld_global_cs_u4(wp0 + tid));
+        acc0 += hc_dot_vec8_u4(yb0, yb1, ld_global_cs_u4(wp0 + tid + 128));
+        acc1 += hc_dot_vec8_u4(ya0, ya1, ld_global_cs_u4(wp1 + tid));
+        acc1 += hc_dot_vec8_u4(yb0, yb1, ld_global_cs_u4(wp1 + tid + 128));
+        if (blk_inj) {
+            const uint4* ip = reinterpret_cast<const uint4*>(
+                inject_w + static_cast<size_t>(blockIdx.x) * 8192 + stream_off);
+            acc_inj += hc_dot_vec8_u4(ya0, ya1, ld_global_cs_u4(ip + tid));
+            acc_inj += hc_dot_vec8_u4(yb0, yb1, ld_global_cs_u4(ip + tid + 128));
+        }
+        if (h < 3) __syncthreads();
+    }
+
+    __shared__ float ws[3][4];
+    const float s0 = warp_reduce_sum(acc0);
+    const float s1 = warp_reduce_sum(acc1);
+    if (lane == 0) {
+        ws[0][wid] = s0;
+        ws[1][wid] = s1;
+    }
+    if (blk_inj) {
+        const float si = warp_reduce_sum(acc_inj);
+        if (lane == 0) ws[2][wid] = si;
+    }
+    __syncthreads();
+
+    if (wid == 0 && lane < (blk_inj ? 3 : 2)) {
+        const float v = (ws[lane][0] + ws[lane][2]) + (ws[lane][1] + ws[lane][3]);
+        const float s = v * 0.25f;
+        if (lane == 2) {
+            post[blockIdx.x] = 2.0f / (1.0f + expf(-s));
+        } else {
+            tmp_f32[row0 + lane] = s / (1.0f + expf(-s));
+        }
+    }
+}
+
+// ROCm 4-row x 4-token down+inject kernel for rows >= 5.
+// Grid: dim3((rows + 3) / 4, do_inject ? 65 : 64), Block: 128.
+// Saturates 40 CUs better than 33-block 8-row tiles, cuts VGPR pressure (0 spills),
+// issues all 4 weight loads in parallel, and preserves exact reduction order bitwise.
+__global__ __launch_bounds__(128, 4)
+void gr_down_verify_r4_amd_kernel(
+    const float* __restrict__ x, const fp16* __restrict__ w, const fp16* __restrict__ inj,
+    float* __restrict__ tmp, float* __restrict__ post, int rows
+) {
+    const int t0 = blockIdx.x * 4;
+    const int n0 = blockIdx.y * 4;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const bool apply = (n0 == 256);
+    const int active_t = min(4, rows - t0);
+    const uint4* weight = reinterpret_cast<const uint4*>(
+        apply ? inj : w + static_cast<size_t>(n0) * 8192);
+    float sums[4][4] = {};
+
+    auto accumulate = [&](auto full_tag) __attribute__((always_inline)) {
+        constexpr bool kFull = decltype(full_tag)::value;
+        #pragma unroll 1
+        for (int i = tid; i < 1024; i += 128) {
+            uint4 wv[4];
+            #pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                wv[n] = ld_global_cs_u4(weight + n * 1024 + i);
+            }
+            float4 x0[4], x1[4];
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (kFull || t < active_t) {
+                    const auto* row = reinterpret_cast<const float4*>(
+                        x + static_cast<size_t>(t + t0) * 8192 + i * 8);
+                    x0[t] = row[0];
+                    x1[t] = row[1];
+                }
+            }
+            #pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                const __half2* hw = reinterpret_cast<const __half2*>(&wv[n]);
+                const float2 f0 = __half22float2(hw[0]);
+                const float2 f1 = __half22float2(hw[1]);
+                const float2 f2 = __half22float2(hw[2]);
+                const float2 f3 = __half22float2(hw[3]);
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    if (kFull || t < active_t) {
+                        sums[t][n] += hc_dot_vec8_unpacked(x0[t], x1[t], f0, f1, f2, f3);
+                    }
+                }
+            }
+        }
+    };
+
+    if (active_t == 4) {
+        accumulate(std::true_type{});
+    } else {
+        accumulate(std::false_type{});
+    }
+
+    __shared__ float ws[16][4];
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        if (t < active_t) {
+            #pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                const float v = warp_reduce_sum(sums[t][n]);
+                if (lane == 0) ws[t * 4 + n][wid] = v;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < active_t * 4) {
+        const int t_loc = tid >> 2;
+        const int col = tid & 3;
+        const float a = (ws[tid][0] + ws[tid][2]) + (ws[tid][1] + ws[tid][3]);
+        const float b = a * 0.25f;
+        const int t = t0 + t_loc;
+        if (apply) {
+            post[static_cast<size_t>(t) * 4 + col] = 2.0f / (1.0f + expf(-b));
+        } else {
+            tmp[static_cast<size_t>(t) * 256 + n0 + col] = b / (1.0f + expf(-b));
+        }
+    }
+}
+#endif // defined(__HIP_PLATFORM_AMD__)
+
 inline void launch_hc_small_h2048_hc4_r256(
     cudaStream_t stream,
     const float* in_streams,
@@ -577,6 +792,38 @@ inline void launch_hc_small_h2048_hc4_r256(
     const fp16* inj_w = do_inject ? inject_w : nullptr;
     float* post_ptr = do_inject ? out_post : nullptr;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    if (rows == 1) {
+        gr_norm_down_t1_r2_amd_kernel<<<128, 128, 0, stream>>>(
+            in_streams, norm_w, down_w, inj_w, normed_f32, tmp_f32, post_ptr, eps);
+        check_cuda(cudaGetLastError(), "gr_norm_down_t1_r2_amd_kernel");
+
+        gr_up_collapse_hw16_r256_hc4_kernel<1><<<dim3(1, (H + 7) / 8), 128, 0, stream>>>(
+            tmp_f32, up_w, normed_f32, out_mixed, 1, H);
+        check_cuda(cudaGetLastError(), "gr_up_collapse_hw16_r256_hc4_kernel<1>");
+    } else if (rows <= 4) {
+        gr_norm_down_r8_h2048_hc4_kernel<true><<<dim3(rows, 32), 512, 0, stream>>>(
+            in_streams, norm_w, down_w, inj_w, normed_f32, tmp_f32, post_ptr, eps);
+        check_cuda(cudaGetLastError(), "gr_norm_down_r8_h2048_hc4_kernel<true>");
+
+        gr_up_collapse_hw16_r256_hc4_kernel<1><<<dim3(rows, (H + 7) / 8), 128, 0, stream>>>(
+            tmp_f32, up_w, normed_f32, out_mixed, rows, H);
+        check_cuda(cudaGetLastError(), "gr_up_collapse_hw16_r256_hc4_kernel<1>");
+    } else {
+        gr_norm_vec4_kernel<<<dim3(rows, HC), 512, 0, stream>>>(
+            in_streams, norm_w, normed_f32, HC, H, eps);
+        check_cuda(cudaGetLastError(), "gr_norm_vec4_kernel");
+
+        const int t_tiles = (rows + 3) / 4;
+        gr_down_verify_r4_amd_kernel<<<dim3(t_tiles, do_inject ? 65 : 64), 128, 0, stream>>>(
+            normed_f32, down_w, inj_w, tmp_f32, post_ptr, rows);
+        check_cuda(cudaGetLastError(), "gr_down_verify_r4_amd_kernel");
+
+        gr_up_collapse_hw16_r256_hc4_kernel<4><<<dim3(t_tiles, (H + 7) / 8), 128, 0, stream>>>(
+            tmp_f32, up_w, normed_f32, out_mixed, rows, H);
+        check_cuda(cudaGetLastError(), "gr_up_collapse_hw16_r256_hc4_kernel<4>");
+    }
+#else
     if (rows == 1) {
         gr_norm_down_t1_h2048_hc4_kernel<<<256, 256, 0, stream>>>(
             in_streams, norm_w, down_w, inj_w, normed_f32, tmp_f32, post_ptr, eps);
@@ -614,6 +861,7 @@ inline void launch_hc_small_h2048_hc4_r256(
             tmp_f32, up_w, normed_f32, out_mixed, rows, H);
         check_cuda(cudaGetLastError(), "gr_up_collapse_hw16_r256_hc4_kernel<2>");
     }
+#endif
 }
 
 } // namespace qwen4

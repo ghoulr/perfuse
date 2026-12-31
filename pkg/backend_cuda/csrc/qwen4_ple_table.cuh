@@ -1,8 +1,6 @@
 #pragma once
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include "gpu_compat.cuh"
 
 #include <fcntl.h>
 #include <sys/mman.h>

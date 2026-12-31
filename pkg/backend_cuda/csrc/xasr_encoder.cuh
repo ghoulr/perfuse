@@ -67,8 +67,9 @@ struct Gemm {
         }
         const float one = 1, zero = 0;
         auto key = (uint64_t(rows) << 32) | (w.in << 16) | w.out;
-        auto& p = plans[key];
-        if (!p.op_desc) {
+        auto it = plans.find(key);
+        if (it == plans.end()) {
+            perfuse::CublasLtPlan p;
             check_cublas(cublasLtMatmulDescCreate(&p.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F), "X-ASR projection");
             cublasOperation_t trans = CUBLAS_OP_T;
             check_cublas(cublasLtMatmulDescSetAttribute(p.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof(trans)), "X-ASR transpose");
@@ -77,10 +78,37 @@ struct Gemm {
             check_cublas(cublasLtMatrixLayoutCreate(&p.c_desc, CUDA_R_32F, w.out, rows, w.out), "X-ASR output");
             cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
             check_cublas(cublasLtMatmulDescSetAttribute(p.op_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)), "X-ASR epilogue");
+#if defined(__HIP_PLATFORM_AMD__)
+            cublasLtMatmulPreference_t pref = nullptr;
+            check_cublas(cublasLtMatmulPreferenceCreate(&pref), "X-ASR preference");
+            std::unique_ptr<std::remove_pointer_t<cublasLtMatmulPreference_t>,
+                            decltype(&cublasLtMatmulPreferenceDestroy)>
+                pref_guard(pref, cublasLtMatmulPreferenceDestroy);
+            size_t max_ws = 0;
+            check_cublas(cublasLtMatmulPreferenceSetAttribute(
+                pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws)), "X-ASR workspace");
+            cublasLtMatmulHeuristicResult_t best{};
+            int returned = 0;
+            check_cublas(cublasLtMatmulAlgoGetHeuristic(
+                handle, p.op_desc, p.a_desc, p.b_desc, p.c_desc, p.c_desc,
+                pref, 1, &best, &returned), "X-ASR heuristic");
+            if (returned == 0 || best.state != CUBLAS_STATUS_SUCCESS) {
+                throw std::runtime_error("X-ASR hipBLASLt found no algorithm for FP32 projection");
+            }
+            p.algo = best.algo;
+#endif
+            it = plans.emplace(key, std::move(p)).first;
         }
+        auto& p = it->second;
         check_cublas(cublasLtMatmulDescSetAttribute(p.op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &w.bias, sizeof(w.bias)), "X-ASR bias");
         check_cublas(cublasLtMatmul(handle, p.op_desc, &one, w.weight, p.a_desc, x, p.b_desc, &zero,
-                                   y, p.c_desc, y, p.c_desc, nullptr, nullptr, 0, stream), "X-ASR matmul");
+                                   y, p.c_desc, y, p.c_desc,
+#if defined(__HIP_PLATFORM_AMD__)
+                                   &p.algo,
+#else
+                                   nullptr,
+#endif
+                                   nullptr, 0, stream), "X-ASR matmul");
     }
 };
 

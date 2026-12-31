@@ -1,8 +1,7 @@
 #pragma once
 
+#include "gpu_compat.cuh"
 #include "kv_transfer.cuh"
-
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <chrono>

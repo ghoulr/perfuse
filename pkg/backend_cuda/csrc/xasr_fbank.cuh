@@ -3,7 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cuda_runtime.h>
+#include "gpu_compat.cuh"
 #include <stdexcept>
 #include <string>
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gpu_compat.cuh"
+
 struct LoadedWeight {
     DeviceBuf buf;
     std::vector<int64_t> shape;

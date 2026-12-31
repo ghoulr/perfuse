@@ -7,9 +7,7 @@ Build and run from repository root:
   flock /tmp/perfuse-gpu.lock pkg/backend_cuda/csrc/build/test_cuda_logit_mask
 */
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include "gpu_compat.cuh"
 
 #include <algorithm>
 #include <cmath>

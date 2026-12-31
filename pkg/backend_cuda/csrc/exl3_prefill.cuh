@@ -18,7 +18,9 @@ namespace prefill {
 
 __device__ __forceinline__ void ldmatrix_x4(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIP_PLATFORM_AMD__)
+    qwen4::ldmatrix_x4(r0, r1, r2, r3, smem_ptr);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile(
         "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];"
@@ -31,7 +33,9 @@ __device__ __forceinline__ void ldmatrix_x4(
 }
 
 __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_ptr, bool pred) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIP_PLATFORM_AMD__)
+    qwen4::cp_async_cg_16_zfill(smem_ptr, gmem_ptr, pred ? 16 : 0);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     int src_size = pred ? 16 : 0;
     asm volatile(
@@ -44,7 +48,9 @@ __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_
 }
 
 __device__ __forceinline__ void cp_async_ca_16(void* smem_ptr, const void* gmem_ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIP_PLATFORM_AMD__)
+    qwen4::cp_async_cg_16(smem_ptr, gmem_ptr);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile(
         "cp.async.ca.shared.global [%0], [%1], 16;\n"
@@ -56,14 +62,14 @@ __device__ __forceinline__ void cp_async_ca_16(void* smem_ptr, const void* gmem_
 }
 
 __device__ __forceinline__ void cp_async_commit() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\n" ::);
 #endif
 }
 
 template<int N>
 __device__ __forceinline__ void cp_async_wait() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
 #endif
 }
@@ -73,6 +79,7 @@ __device__ __forceinline__ int swizzle_a64(int row, int col8) {
     return (col8 ^ (row & 7)) * 8;
 }
 
+#if !defined(__HIP_PLATFORM_AMD__)
 template<int BarId, int Count>
 __device__ __forceinline__ void bar_sync_group() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -81,6 +88,7 @@ __device__ __forceinline__ void bar_sync_group() {
     __trap();
 #endif
 }
+#endif
 
 // Shared Hadamard + svh scale + optional residual store (bit-identical to exl3::finish).
 template<class Output>
@@ -211,15 +219,24 @@ void prefill_mul1_kernel(
     const int n_quads = k16_count >> 2;
     const int rem_k16 = k16_count & 3;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr int PIPE_STAGES = 1;
+#else
+    constexpr int PIPE_STAGES = 2;
+#endif
     alignas(16) __shared__ union {
         struct {
-            fp16 a[2][BM][64];            // 16,384 B (XOR-swizzled)
-            uint32_t tr[2][4][8 * STEP];  // 8..12 KB (4 k16 x 8 N-tiles x 4*STEP B)
+            fp16 a[PIPE_STAGES][BM][64];            // 16,384 B (8,192 B on HIP single-stage, XOR-swizzled)
+            uint32_t tr[PIPE_STAGES][4][8 * STEP];  // 8..12 KB (4..6 KB on HIP)
         } pipe;
         float c[32][C_STRIDE];            // 17,408 B (2 M-tiles per epilogue barrier)
     } smem;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    qwen4::amd_wmma::F32x8 sum_w[MT][NT] = {};
+#else
     float sum[MT][NT][2][4] = {};
+#endif
 
     // 128 threads loading BM=64 x BK=64 fp16 via 16B (8 fp16) cp.async:
     // 8 threads/row -> 16 rows/pass -> 4 passes.
@@ -249,13 +266,61 @@ void prefill_mul1_kernel(
         cp_async_commit();
     };
 
+#if defined(__HIP_PLATFORM_AMD__)
+    auto mma_k16_amd = [&] __attribute__((always_inline)) (int stage, int ks) {
+        const int r16 = lane & 15;
+        qwen4::amd_wmma::F16x16 a_frag[MT];
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const int a_row = m * 16 + r16;
+            a_frag[m] = qwen4::amd_wmma::load_f16(
+                &smem.pipe.a[stage][a_row][swizzle_a64(a_row, ks * 2)],
+                &smem.pipe.a[stage][a_row][swizzle_a64(a_row, ks * 2 + 1)]);
+        }
+
+        const uint32_t* st0 = &smem.pipe.tr[stage][ks][wid * 2 * STEP];
+        const uint32_t* st1 = st0 + STEP;
+
+        uint32_t b0[4];
+        decode_mul1_dense_smem<Rate>(st0, lane, b0);
+        const qwen4::amd_wmma::F16x16 bf0 =
+            qwen4::amd_wmma::pack_mul1_b16(b0[0], b0[1], b0[2], b0[3], lane);
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            sum_w[m][0] = qwen4::amd_wmma::mma_exact(a_frag[m], bf0, sum_w[m][0]);
+        }
+
+        uint32_t b1[4];
+        decode_mul1_dense_smem<Rate>(st1, lane, b1);
+        const qwen4::amd_wmma::F16x16 bf1 =
+            qwen4::amd_wmma::pack_mul1_b16(b1[0], b1[1], b1[2], b1[3], lane);
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            sum_w[m][1] = qwen4::amd_wmma::mma_exact(a_frag[m], bf1, sum_w[m][1]);
+        }
+    };
+#endif
+
     if (n_quads > 0) {
+#if !defined(__HIP_PLATFORM_AMD__)
         issue_load_quad(0, k16_first);
         cp_async_wait<0>();
         __syncthreads();
+#endif
 
         #pragma unroll 1
         for (int step = 0; step < n_quads; ++step) {
+#if defined(__HIP_PLATFORM_AMD__)
+            const int cur = 0;
+            const bool has_next = (step + 1 < n_quads);
+            issue_load_quad(0, k16_first + step * 4);
+            __syncthreads();
+
+            #pragma unroll 1
+            for (int ks = 0; ks < 4; ++ks) {
+                mma_k16_amd(cur, ks);
+            }
+#else
             const int cur = step & 1;
             const int nxt = cur ^ 1;
             const bool has_next = (step + 1 < n_quads);
@@ -293,9 +358,12 @@ void prefill_mul1_kernel(
                     mma_m16n8k16<fp16>(sum[m][1][1], a[m], b1[2], b1[3]);
                 }
             }
+#endif
 
             if (has_next) {
+#if !defined(__HIP_PLATFORM_AMD__)
                 cp_async_wait<0>();
+#endif
                 __syncthreads();
             }
         }
@@ -329,6 +397,12 @@ void prefill_mul1_kernel(
             cp_async_wait<0>();
             __syncthreads();
 
+#if defined(__HIP_PLATFORM_AMD__)
+            #pragma unroll 1
+            for (int ks = 0; ks < rem_k16; ++ks) {
+                mma_k16_amd(0, ks);
+            }
+#else
             for (int ks = 0; ks < rem_k16; ++ks) {
                 uint32_t a[MT][4];
                 #pragma unroll
@@ -351,15 +425,35 @@ void prefill_mul1_kernel(
                     mma_m16n8k16<fp16>(sum[m][1][1], a[m], b1[2], b1[3]);
                 }
             }
+#endif
         }
     }
 
+#if !defined(__HIP_PLATFORM_AMD__)
     const int group = lane >> 2;
     const int col2 = (lane & 3) * 2;
+#endif
     const int n_tile_base = n_block_tile0 + wid * NT;
 
     if constexpr (SplitK) {
         const size_t z_base = size_t(blockIdx.z) * rows * outputs;
+#if defined(__HIP_PLATFORM_AMD__)
+        const int col_off = qwen4::amd_wmma::acc_col(lane);
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                const int c = (n_tile_base + n) * 16 + col_off;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int r = block_m + m * 16 + qwen4::amd_wmma::acc_row(lane, i);
+                    if (r < rows) {
+                        partial[z_base + size_t(r) * outputs + c] = sum_w[m][n][i];
+                    }
+                }
+            }
+        }
+#else
         #pragma unroll
         for (int m = 0; m < MT; ++m) {
             const int r0 = block_m + m * 16 + group;
@@ -377,6 +471,7 @@ void prefill_mul1_kernel(
                 }
             }
         }
+#endif
     } else {
         __syncthreads();
         const int out_col = block_n128 * 128 + lane * 4;
@@ -388,6 +483,18 @@ void prefill_mul1_kernel(
             #pragma unroll
             for (int ms = 0; ms < 2; ++ms) {
                 const int m = mb * 2 + ms;
+#if defined(__HIP_PLATFORM_AMD__)
+                const int col_off = qwen4::amd_wmma::acc_col(lane);
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    const int c = wid * 32 + n * 16 + col_off;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int sr = ms * 16 + qwen4::amd_wmma::acc_row(lane, i);
+                        smem.c[sr][c] = sum_w[m][n][i];
+                    }
+                }
+#else
                 const int sr0 = ms * 16 + group;
                 const int sr1 = sr0 + 8;
                 #pragma unroll
@@ -398,6 +505,7 @@ void prefill_mul1_kernel(
                     *reinterpret_cast<float2*>(&smem.c[sr0][cb + 8]) = make_float2(sum[m][n][1][0], sum[m][n][1][1]);
                     *reinterpret_cast<float2*>(&smem.c[sr1][cb + 8]) = make_float2(sum[m][n][1][2], sum[m][n][1][3]);
                 }
+#endif
             }
             __syncthreads();
 
@@ -454,15 +562,24 @@ void prefill_incta_splitk_kernel(
     const int k16_first = k16_per_split * wk;
     const int n_steps = k16_per_split / BK_TILES;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr int PIPE_STAGES = 1;
+#else
+    constexpr int PIPE_STAGES = 2;
+#endif
     alignas(16) __shared__ union {
         struct {
-            fp16 a[2][WK][BM][BK];
-            uint32_t tr[2][WK][BK_TILES][8 * STEP];
+            fp16 a[PIPE_STAGES][WK][BM][BK];
+            uint32_t tr[PIPE_STAGES][WK][BK_TILES][8 * STEP];
         } pipe;
         float c[WK][EPI_ROWS][C_STRIDE];
     } smem;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    qwen4::amd_wmma::F32x8 sum_w[MT][NT] = {};
+#else
     float sum[MT][NT][2][4] = {};
+#endif
 
     const int grp_tid = wn * 32 + lane;
     constexpr int grp_threads = WN * 32;
@@ -471,6 +588,13 @@ void prefill_incta_splitk_kernel(
 
     auto swiz = [](int r, int c8) { return (c8 ^ (r & (BK / 8 - 1))) * 8; };
     auto sync_wk = [&]() __attribute__((always_inline)) {
+#if defined(__HIP_PLATFORM_AMD__)
+        if constexpr (WN == 1) {
+            __syncwarp();
+        } else {
+            __syncthreads();
+        }
+#else
         if constexpr (WN == 1) {
             __syncwarp();
         } else if constexpr (WK == 2) {
@@ -482,6 +606,7 @@ void prefill_incta_splitk_kernel(
             else if (wk == 2) bar_sync_group<3, 64>();
             else              bar_sync_group<4, 64>();
         }
+#endif
     };
 
     auto issue_load_grp = [&](int stage, int kt_base) {
@@ -507,19 +632,54 @@ void prefill_incta_splitk_kernel(
         cp_async_commit();
     };
 
+#if !defined(__HIP_PLATFORM_AMD__)
     issue_load_grp(0, k16_first);
     cp_async_wait<0>();
     sync_wk();
+#endif
 
     #pragma unroll 1
     for (int step = 0; step < n_steps; ++step) {
+#if defined(__HIP_PLATFORM_AMD__)
+        const int cur = 0;
+        const bool has_next = (step + 1 < n_steps);
+        issue_load_grp(0, k16_first + step * BK_TILES);
+        sync_wk();
+
+        #pragma unroll 1
+#else
         const int cur = step & 1;
         const int nxt = cur ^ 1;
         const bool has_next = (step + 1 < n_steps);
         if (has_next) issue_load_grp(nxt, k16_first + (step + 1) * BK_TILES);
 
         #pragma unroll
+#endif
         for (int ks = 0; ks < BK_TILES; ++ks) {
+#if defined(__HIP_PLATFORM_AMD__)
+            const int r16 = lane & 15;
+            qwen4::amd_wmma::F16x16 a_frag[MT];
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                const int a_row = m * 16 + r16;
+                a_frag[m] = qwen4::amd_wmma::load_f16(
+                    &smem.pipe.a[cur][wk][a_row][swiz(a_row, ks * 2)],
+                    &smem.pipe.a[cur][wk][a_row][swiz(a_row, ks * 2 + 1)]);
+            }
+            const uint32_t* st_base = &smem.pipe.tr[cur][wk][ks][wn * NT * STEP];
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                const uint32_t* st = st_base + n * STEP;
+                uint32_t b[4];
+                decode_mul1_dense_smem<Rate>(st, lane, b);
+                const qwen4::amd_wmma::F16x16 b_frag =
+                    qwen4::amd_wmma::pack_mul1_b16(b[0], b[1], b[2], b[3], lane);
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    sum_w[m][n] = qwen4::amd_wmma::mma_exact(a_frag[m], b_frag, sum_w[m][n]);
+                }
+            }
+#else
             uint32_t a[MT][4];
             #pragma unroll
             for (int m = 0; m < MT; ++m) {
@@ -540,16 +700,21 @@ void prefill_incta_splitk_kernel(
                     mma_m16n8k16<fp16>(sum[m][n][1], a[m], b[2], b[3]);
                 }
             }
+#endif
         }
         if (has_next) {
+#if !defined(__HIP_PLATFORM_AMD__)
             cp_async_wait<0>();
+#endif
             sync_wk();
         }
     }
 
     __syncthreads();
+#if !defined(__HIP_PLATFORM_AMD__)
     const int group = lane >> 2;
     const int col2 = (lane & 3) * 2;
+#endif
     const int out_col = block_n128 * 128 + lane * 4;
     const auto sv = *reinterpret_cast<const Pack<fp16>*>(svh + out_col);
 
@@ -558,6 +723,20 @@ void prefill_incta_splitk_kernel(
     #pragma unroll
     for (int phase = 0; phase < 2; ++phase) {
         const int m = MT == 1 ? 0 : phase;
+#if defined(__HIP_PLATFORM_AMD__)
+        constexpr int I_CNT = EPI_ROWS / 2;
+        const int i_base = (MT == 1) ? (phase * 4) : 0;
+        const int col_off = qwen4::amd_wmma::acc_col(lane);
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            const int col = (wn * NT + n) * 16 + col_off;
+            #pragma unroll
+            for (int ii = 0; ii < I_CNT; ++ii) {
+                const int r = qwen4::amd_wmma::acc_row(lane, ii);
+                smem.c[wk][r][col] = sum_w[m][n][i_base + ii];
+            }
+        }
+#else
         #pragma unroll
         for (int h = 0; h < EPI_ROWS / 8; ++h) {
             const int pair = (MT == 1 ? phase : h) * 2;
@@ -572,6 +751,7 @@ void prefill_incta_splitk_kernel(
                 }
             }
         }
+#endif
         __syncthreads();
         #pragma unroll
         for (int r = wid; r < EPI_ROWS; r += 8) {

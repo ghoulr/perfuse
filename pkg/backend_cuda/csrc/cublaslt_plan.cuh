@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cublasLt.h>
+#include "gpu_compat.cuh"
 
 namespace perfuse {
 

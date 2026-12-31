@@ -7,10 +7,8 @@
 // Produces bit-identical (0-ULP) outputs to ungrouped fitq::project_routed.
 
 #include "fitq.cuh"
+#include "gpu_compat.cuh"
 #include "qwen4_mma.cuh"
-
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -73,9 +71,13 @@ inline int max_chunk_tokens(
 namespace detail {
 
 __device__ __forceinline__ uint32_t ld_cs_u32(const uint32_t* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __ldcs(p);
+#else
     uint32_t v;
     asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
+#endif
 }
 
 template<int W>
@@ -103,8 +105,10 @@ __device__ __forceinline__ void decode_mma_b(
     const uint32_t* st0, const uint32_t* st1, int words, int lane,
     uint32_t& b_top0, uint32_t& b_top1, uint32_t& b_bot0, uint32_t& b_bot1
 ) {
+#if !defined(__HIP_PLATFORM_AMD__)
     // Prevent LICM from hoisting codebook address calculations out of the K-loop.
     asm("" : "+r"(lane));
+#endif
     const int i_top = lane * 4;
     const int i_bot = i_top + 128;
     if constexpr (W0 > 0) {

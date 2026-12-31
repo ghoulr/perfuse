@@ -1,11 +1,10 @@
 #pragma once
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include "gpu_compat.cuh"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <random>
 #include <stdexcept>
@@ -27,10 +26,26 @@ inline void require(bool cond, const std::string& msg) {
     if (!cond) throw std::runtime_error("FAILED: " + msg);
 }
 
-inline uint16_t half_to_bits(__half h) { return static_cast<__half_raw>(h).x; }
-inline __half bits_to_half(uint16_t u) { return __half(__half_raw{u}); }
-inline uint16_t bf16_to_bits(__nv_bfloat16 b) { return static_cast<__nv_bfloat16_raw>(b).x; }
-inline __nv_bfloat16 bits_to_bf16(uint16_t u) { return __nv_bfloat16(__nv_bfloat16_raw{u}); }
+inline uint16_t half_to_bits(__half h) {
+    uint16_t u;
+    std::memcpy(&u, &h, sizeof(u));
+    return u;
+}
+inline __half bits_to_half(uint16_t u) {
+    __half h;
+    std::memcpy(&h, &u, sizeof(h));
+    return h;
+}
+inline uint16_t bf16_to_bits(__nv_bfloat16 b) {
+    uint16_t u;
+    std::memcpy(&u, &b, sizeof(u));
+    return u;
+}
+inline __nv_bfloat16 bits_to_bf16(uint16_t u) {
+    __nv_bfloat16 b;
+    std::memcpy(&b, &u, sizeof(b));
+    return b;
+}
 
 struct DevBuf {
     void* ptr = nullptr;
@@ -40,7 +55,7 @@ struct DevBuf {
     DevBuf(const DevBuf&) = delete;
     DevBuf& operator=(const DevBuf&) = delete;
     void reset() {
-        if (ptr) { cudaFree(ptr); ptr = nullptr; bytes = 0; }
+        if (ptr) { (void)cudaFree(ptr); ptr = nullptr; bytes = 0; }
     }
     void alloc(size_t n) {
         reset();

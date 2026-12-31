@@ -59,7 +59,11 @@ __global__ void shift_history(float* p, const float* input, int left, int rows, 
 // dynamic range in FP16 and accumulate two m16n8k16 products in FP32.
 __device__ inline unsigned fp8_pair(unsigned bits) {
     auto h = __nv_cvt_fp8x2_to_halfraw2(bits, __NV_E4M3);
+#if defined(__HIP_PLATFORM_AMD__)
+    return unsigned(h.x.x) | (unsigned(h.y.x) << 16);
+#else
     return unsigned(h.x) | (unsigned(h.y) << 16);
+#endif
 }
 
 __global__ void tensor_project(Linear w, const float* x, float* y, int rows) {

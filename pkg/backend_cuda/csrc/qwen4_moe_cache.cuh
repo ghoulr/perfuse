@@ -1,8 +1,7 @@
 #pragma once
 
+#include "gpu_compat.cuh"
 #include "tiered_slot_cache.cuh"
-
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstddef>

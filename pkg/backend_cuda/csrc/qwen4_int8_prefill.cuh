@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gpu_compat.cuh"
+
 // Opt-in, single-sequence text prefill. Expand the original mul1 codes only
 // for this projection. Keep the persistent trellis intact for exact decode.
 namespace qwen4::int8_prefill {
@@ -12,12 +14,20 @@ using exl3::Pack;
 constexpr float weight_step = 0.025f;
 
 __device__ __forceinline__ uint32_t quantize4(float a, float b, float c, float d, float inv_step) {
+#if defined(__HIP_PLATFORM_AMD__)
+    auto q = [inv_step](float v) -> uint32_t {
+        int32_t iv = __float2int_rn(fminf(fmaxf(v * inv_step, -128.0f), 127.0f));
+        return static_cast<uint32_t>(iv) & 0xffu;
+    };
+    return q(a) | (q(b) << 8) | (q(c) << 16) | (q(d) << 24);
+#else
     uint32_t pair, packed;
     asm("cvt.pack.sat.s8.s32.b32 %0, %1, %2, 0;"
         : "=r"(pair) : "r"(__float2int_rn(d * inv_step)), "r"(__float2int_rn(c * inv_step)));
     asm("cvt.pack.sat.s8.s32.b32 %0, %1, %2, %3;"
         : "=r"(packed) : "r"(__float2int_rn(b * inv_step)), "r"(__float2int_rn(a * inv_step)), "r"(pair));
     return packed;
+#endif
 }
 
 // Eight warps expand adjacent 16x16 MMA tiles. Each lane contributes the
@@ -114,6 +124,22 @@ inline bool supported(const exl3::Matrix& w, int inputs) {
          (inputs == 4096 && w.outputs == 2048));
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+inline size_t prepack_dense_bytes(const exl3::Matrix& w, int inputs) {
+    return supported(w, inputs) ? (static_cast<size_t>(w.outputs) * static_cast<size_t>(inputs)) : 0;
+}
+
+inline void prepack_dense_matrix(cudaStream_t stream, exl3::Matrix& w, int inputs) {
+    if (!supported(w, inputs)) return;
+    w.int8_dual.ensure(static_cast<size_t>(w.outputs) * static_cast<size_t>(inputs));
+    exl3::dispatch_mul1_dense(w.rate2, [&](auto rate_tag) {
+        expand_weights<decltype(rate_tag)::value><<<dim3(inputs / 128, w.outputs / 16), 256, 0, stream>>>(
+            w.trellis.as<uint32_t>(), w.int8_dual.as<int8_t>(), inputs, w.outputs);
+    });
+    check_cuda(cudaGetLastError(), "prepack_dense_matrix");
+}
+#endif
+
 template<class State, class T>
 void project(State& st, const exl3::Matrix& w, int total, int inputs, const fp16* x, T* dst, bool enabled) {
     const int n = w.outputs;
@@ -121,6 +147,58 @@ void project(State& st, const exl3::Matrix& w, int total, int inputs, const fp16
         return exl3::project(st.stream, w, total, inputs, n, x, dst, st.exl_scratch, false);
     }
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // On RDNA 3.5 (32 MiB MALL), capping chunks at 1024 rows without split-K keeps
+    // weights and INT32 sums MALL-resident while keeping hipBLASLt in its fastest regime.
+    constexpr int max_rows = 1024;
+    constexpr size_t kMaxExpandedBytes = 8192ULL * 2048ULL;
+    constexpr size_t kScalesBytes = max_rows * sizeof(float);
+    constexpr size_t kWsOffset = (kMaxExpandedBytes + kScalesBytes + 255ULL) & ~size_t(255);
+    static_assert(State::WORKSPACE_BYTES >= kWsOffset);
+    constexpr size_t kGemmWsBytes = State::WORKSPACE_BYTES - kWsOffset;
+
+    const bool prepacked = w.int8_dual.ptr != nullptr;
+    auto* ws_base = st.cublas_workspace.template as<uint8_t>();
+    const int8_t* weights = prepacked ? w.int8_dual.as<const int8_t>()
+                                      : reinterpret_cast<const int8_t*>(ws_base);
+    auto* scales = reinterpret_cast<float*>(ws_base + kMaxExpandedBytes);
+    void* gemm_ws = kGemmWsBytes ? static_cast<void*>(ws_base + kWsOffset) : nullptr;
+    auto* acts = st.exl_scratch.input.template as<int8_t>();
+    auto* sums = st.exl_scratch.partial.template as<int>();
+    const size_t by_partial = st.exl_scratch.partial.bytes / (size_t(n) * sizeof(int));
+    const size_t by_input = st.exl_scratch.input.bytes / size_t(inputs);
+    const int cap = static_cast<int>(std::min<size_t>({
+        size_t(max_rows), by_partial, by_input})) & ~127;
+    if (cap < 128) {
+        throw std::runtime_error("INT8 prefill scratch buffer is smaller than one 128-row tile");
+    }
+    if (!prepacked) {
+        exl3::dispatch_mul1_dense(w.rate2, [&](auto rate_tag) {
+            expand_weights<decltype(rate_tag)::value><<<dim3(inputs / 128, n / 16), 256, 0, st.stream>>>(
+                w.trellis.as<uint32_t>(), reinterpret_cast<int8_t*>(ws_base), inputs, n);
+        });
+    }
+    const auto rotate = inputs == 2048 ? rotate_input<2048> : rotate_input<4096>;
+    // Restrict cached plans to whole 128-row tiles. The original projection
+    // handles the remaining rows without padding or quantizing them.
+    while (total >= 128) {
+        const int rows = std::min(total, cap) & ~127;
+        rotate<<<rows, 256, 0, st.stream>>>(x, w.suh.as<fp16>(), acts, scales);
+        const auto& plan = dense_plan(st.gemm_cache, st.lt_handle, kGemmWsBytes, CUDA_R_8I,
+                                      {rows, n, inputs, false, GemmKey::Int8});
+        const int one = 1, zero = 0;
+        check_cublas(cublasLtMatmul(
+            st.lt_handle, plan.op_desc, &one, weights, plan.a_desc, acts, plan.b_desc, &zero,
+            sums, plan.c_desc, sums, plan.c_desc, &plan.algo, gemm_ws, kGemmWsBytes, st.stream
+        ), "Qwen4 INT8 prefill projection");
+        finish<T, false><<<dim3(n / 128, rows / 4), 128, 0, st.stream>>>(
+            sums, scales, w.svh.as<fp16>(), dst, n, rows);
+        x += size_t(rows) * inputs;
+        dst += size_t(rows) * n;
+        total -= rows;
+    }
+    if (total) exl3::project(st.stream, w, total, inputs, n, x, dst, st.exl_scratch, false);
+#else
     // Reuse the FP16 transform and FP32 split-K buffers. The zero-workspace
     // GEMM leaves the cuBLAS workspace available for weights and row scales.
     auto* weights = st.cublas_workspace.template as<int8_t>();
@@ -166,6 +244,7 @@ void project(State& st, const exl3::Matrix& w, int total, int inputs, const fp16
         total -= rows;
     }
     if (total) exl3::project(st.stream, w, total, inputs, n, x, dst, st.exl_scratch, false);
+#endif
 }
 
 } // namespace qwen4::int8_prefill

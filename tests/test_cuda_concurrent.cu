@@ -22,8 +22,9 @@ Build & run:
 
 #include "cuda_synthetic_qwen4.cuh"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#if defined(__HIP_PLATFORM_AMD__)
+#include <dlfcn.h>
+#endif
 #include <unistd.h>
 
 #include <algorithm>
@@ -1638,11 +1639,26 @@ void test_submit_and_checkpoint_failure_rollback() {
 
 void* operator new(std::size_t sz) {
     if (g_fail_new_after >= 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+        // ROCm's libamdhip64 is a C++ library sharing global operator new and deadlocks
+        // HSA queues if its internal allocations throw std::bad_alloc. Restrict fault
+        // injection to libperfuse_cuda_ops.so allocations (matching CUDA where libcudart
+        // does not go through C++ operator new).
+        Dl_info info{};
+        const bool in_perfuse = dladdr(__builtin_return_address(0), &info) &&
+            info.dli_fname && std::strstr(info.dli_fname, "libperfuse_cuda_ops") != nullptr;
+        if (in_perfuse && g_new_count++ == g_fail_new_after) {
+            g_fail_new_after = -1;
+            g_new_fail_triggered = true;
+            throw std::bad_alloc();
+        }
+#else
         if (g_new_count++ == g_fail_new_after) {
             g_fail_new_after = -1;
             g_new_fail_triggered = true;
             throw std::bad_alloc();
         }
+#endif
     }
     if (sz == 0) sz = 1;
     void* p = std::malloc(sz);

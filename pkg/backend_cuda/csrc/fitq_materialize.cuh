@@ -7,10 +7,7 @@
 // Expects DeviceBuf and check_cuda in the enclosing scope (perfuse_cuda_ops.cu).
 
 #include "fitq_codec.cuh"
-
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include "gpu_compat.cuh"
 
 #include <cmath>
 #include <cstdint>

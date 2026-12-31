@@ -219,7 +219,11 @@ struct RoundPleWorkItem {
     bool failed = false;
 };
 
+#if defined(__HIP_PLATFORM_AMD__)
+inline void ple_round_gather_cb(void* userdata) {
+#else
 inline void CUDART_CB ple_round_gather_cb(void* userdata) {
+#endif
     auto* w = static_cast<RoundPleWorkItem*>(userdata);
     w->failed = false;
     try {
@@ -546,7 +550,11 @@ struct RoundsEngine {
         const int RANK = static_cast<int>(q4.cfg.hc_lowrank);
         const int E = static_cast<int>(q4.cfg.num_experts);
         const int V = static_cast<int>(q4.model_cfg.vocab_size);
+#if defined(__HIP_PLATFORM_AMD__)
+        for (int m : {1, B, B * W, B * (W + 1)}) {
+#else
         for (int m : {B, B * W, B * (W + 1)}) {
+#endif
             (void)st.get_or_create_plan(m, RANK, HC_H, false);
             (void)st.get_or_create_plan(m, HC_H, RANK, false);
         }

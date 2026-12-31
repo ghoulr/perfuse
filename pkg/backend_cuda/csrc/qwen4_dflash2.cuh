@@ -1,11 +1,8 @@
 #pragma once
 
-#include <cublasLt.h>
+#include "gpu_compat.cuh"
 #include "cublaslt_plan.cuh"
 #include "philox.cuh"
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <climits>
@@ -62,7 +59,7 @@ struct DFlash2Buf {
 
     void reset() {
         if (ptr) {
-            cudaFree(ptr);
+            (void)cudaFree(ptr);
             ptr = nullptr;
             bytes = 0;
         }
