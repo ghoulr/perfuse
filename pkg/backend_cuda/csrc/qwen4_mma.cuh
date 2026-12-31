@@ -4,6 +4,10 @@
 #include <cstdint>
 
 // Shared tensor-core and cache-streaming primitives for Qwen4 kernels.
+#if defined(__HIP_PLATFORM_AMD__)
+#include "qwen4_mma_amd.cuh"
+#endif
+
 namespace qwen4 {
 
 __device__ __forceinline__ uint4 ld_global_cs_u4(const uint4* p) {
