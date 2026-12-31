@@ -810,7 +810,8 @@ priv fn remap_prefix_hints_for_images(
     hints: [u64],
     orig_len: u64,
     images: [core.Image],
-) -> Vec<u64> {
+) -> Vec<u64>
+ensures { mapped => mapped.len() <= hints.len() } {
     if hints.is_empty() || images.is_empty() {
         return hints.to_vec()
     }
@@ -834,6 +835,7 @@ priv fn prepare_images(
     input: Option<ImageInput>,
     mut ids: Vec<u32>,
     mut prefix_hints: Vec<u64>,
+    mut breakpoints: Vec<u64>,
     capacity: u32,
 ) -> Vec<core.Image> needs { std.sys.Fs } fails { core.EngineError } {
     let .Some(spec) = input else {
@@ -852,6 +854,7 @@ priv fn prepare_images(
     let orig_len = ids.len()
     core.expand_images(mut ids, mut images, spec.token, capacity)?
     prefix_hints = remap_prefix_hints_for_images(prefix_hints.view_of(), orig_len, images.view_of())
+    breakpoints = remap_prefix_hints_for_images(breakpoints.view_of(), orig_len, images.view_of())
     images
 }
 
@@ -868,6 +871,7 @@ priv linear struct PreparedGeneration {
     prompt_ids: Vec<u32>
     images: Vec<core.Image>
     prefix_hints: Vec<u64>
+    breakpoints: Vec<u64> = []
     max_new_tokens: u32
     sampling: core.SamplingParams
     stream: bool
@@ -951,7 +955,7 @@ priv fn submit_generation(
     move job: http.OffloadJob<http.Outcome>,
 ) -> bool needs { std.sys.Clock } {
     let PreparedGeneration {
-        prompt_ids, images, prefix_hints, max_new_tokens, sampling,
+        prompt_ids, images, prefix_hints, breakpoints, max_new_tokens, sampling,
         stream, include_usage, return_token_ids, is_chat, stop, tools, output, matcher,
     } = move prep
 
@@ -977,6 +981,7 @@ priv fn submit_generation(
         move images,
         move matcher,
         move prefix_hints,
+        move breakpoints,
     )
 
     if prepare_ns > 0u64 {
@@ -1082,7 +1087,7 @@ priv fn submit_generation(
 
     if defer_non_stream {
         cancel_opt_job(move sse_job)
-        // Wake reactor once after enqueueing so fast completions (e.g. max_tokens=0) never stall.
+        // Wake reactor once after enqueueing so fast completions never stall.
         return true
     }
 
@@ -1138,9 +1143,10 @@ priv fn prepare_chat_request(
     }
     let prompt_ids = move encoded.token_ids
     let prefix_hints = move encoded.prefix_hints
+    let breakpoints = move encoded.breakpoints
     let images: Vec<core.Image> = if chat_req.image_urls.is_empty() { [] } else {
         try {
-            prepare_images(chat_req.image_urls.view_of(), cfg.image_dir, cfg.image_input, mut prompt_ids, mut prefix_hints, cfg.max_seq_len)?
+            prepare_images(chat_req.image_urls.view_of(), cfg.image_dir, cfg.image_input, mut prompt_ids, mut prefix_hints, mut breakpoints, cfg.max_seq_len)?
         } catch {
             e => {
                 close_opt_matcher(move matcher)
@@ -1161,6 +1167,7 @@ priv fn prepare_chat_request(
         prompt_ids: move prompt_ids,
         images: move images,
         prefix_hints: move prefix_hints,
+        breakpoints: move breakpoints,
         max_new_tokens: chat_req.max_tokens,
         sampling: chat_req.sampling,
         stream: chat_req.stream,

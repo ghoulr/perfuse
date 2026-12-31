@@ -506,3 +506,18 @@ test "Tokenizer respects pre_tokenizer mark rules on Thai BPE and real Qwen voca
         }
     }
 }
+
+test "ChatML breakpoints never change BPE merges or split a token" {
+    let tok = make_bpe_test_tokenizer()?
+    provide { Encoding.Bpe(tok) } {
+        let msg = PartMessage { role: "user", parts: [
+            ContentPart.Text { text: "he" }, .Text { text: "llo" }, .Text { text: "!" },
+        ] }
+        let plain = format_qwen3([msg.clone()], .{})
+        msg.break_after = [0, 1, 2]
+        let marked = format_qwen3([msg], .{})
+        assert plain.token_ids == marked.token_ids && marked.breakpoints.len() == 2
+        assert marked.token_ids[marked.breakpoints[0] - 1] == 266
+        assert marked.breakpoints[1] == marked.breakpoints[0] + 1
+    }
+}

@@ -1872,3 +1872,21 @@ test "HTTP loopback delivers >262144-byte UTF-8/escaped SSE with long stop, cros
         loopback_assert_no_leaked_flights(fix)
     }
 }
+
+test "explicit text and image breakpoints follow the rendered Qwen4 prompt through image expansion" {
+    let raw: [u8] = r#"{"model":"vl","messages":[{"role":"user","content":[{"type":"text","text":"A","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"image_url","image_url":{"url":"a.jpg"},"prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"text","text":"B"},{"type":"image_url","image_url":{"url":"b.jpg"},"prompt_cache_breakpoint":{"mode":"explicit"}}]}]}"#
+    let req = parse_chat_request(raw)?
+    let tok = make_byte_test_tokenizer([(256,"<|vision_start|>"),(257,"<|image_pad|>"),(258,"<|vision_end|>")], [])?
+    provide { tokenizer.Encoding.Bpe(tok), PromptFormatter.Qwen4 } {
+        let chat = PromptFormatter.format(req, [])?
+        let ids = move chat.token_ids
+        let n = ids.len()
+        let imgs: Vec<core.Image> = [.{ bytes: [1], rows: 2, cols: 3 }, .{ bytes: [2], rows: 3, cols: 4 }]
+        core.expand_images(mut ids, mut imgs, 257, 1024)?
+        let points = remap_prefix_hints_for_images(chat.breakpoints.view_of(), n, imgs.view_of())
+        assert points == [imgs[0].start.to_u64() - 1, imgs[0].start.to_u64() + 7, imgs[1].start.to_u64() + 13]
+        assert ids[points[1] - 1] == 258 && ids[points[2] - 1] == 258
+    }
+    let bad: [u8] = r#"{"model":"vl","messages":[{"role":"user","content":[{"type":"text","text":"A","prompt_cache_breakpoint":{"mode":"unknown"}}]}]}"#
+    assert (try parse_chat_request(bad)).is_err()
+}
