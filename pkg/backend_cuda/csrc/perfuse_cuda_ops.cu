@@ -275,7 +275,207 @@ struct GemmKeyHash {
 
 using GemmPlan = perfuse::CublasLtPlan;
 
+#if defined(__HIP_PLATFORM_AMD__)
+struct GemmCache : std::unordered_map<GemmKey, GemmPlan, GemmKeyHash> {
+    hipStream_t owner_stream = nullptr;
+};
+
+inline size_t rocm_dtype_bytes(hipDataType dtype) noexcept {
+    switch (dtype) {
+        case HIP_R_8I:
+            return 1;
+        case HIP_R_16F:
+        case HIP_R_16BF:
+            return 2;
+        case HIP_R_32F:
+        case HIP_R_32I:
+            return 4;
+        default:
+            return 0;
+    }
+}
+
+hipblasLtMatmulAlgo_t select_rocm_gemm_algo(
+    hipblasLtHandle_t lt,
+    hipStream_t owner_stream,
+    const GemmPlan& plan,
+    hipblasLtMatmulPreference_t pref,
+    size_t workspace,
+    hipDataType dtype,
+    hipDataType output_type,
+    const GemmKey& key,
+    bool has_bias
+) {
+    const bool split_k = key.kind == GemmKey::Int8SplitK;
+    const bool int8 = split_k || key.kind == GemmKey::Int8;
+    const size_t in_elem = rocm_dtype_bytes(dtype);
+    const size_t out_elem = rocm_dtype_bytes(output_type);
+    const bool positive_dims = key.m > 0 && key.n > 0 && key.k > 0;
+    const int64_t ops = positive_dims
+        ? static_cast<int64_t>(key.m) * static_cast<int64_t>(key.n) * static_cast<int64_t>(key.k)
+        : 0;
+
+    auto align256 = [](size_t v) noexcept -> size_t {
+        return (v + 255ULL) & ~size_t(255);
+    };
+    constexpr size_t MAX_TUNE_SCRATCH_BYTES = 256ULL * 1024ULL * 1024ULL;
+    size_t a_bytes = 0, b_bytes = 0, c_bytes = 0;
+    bool scratch_fits = false;
+    if (positive_dims && in_elem > 0 && out_elem > 0) {
+        a_bytes = align256(static_cast<size_t>(key.n) * static_cast<size_t>(key.k) * in_elem);
+        b_bytes = align256(static_cast<size_t>(key.m) * static_cast<size_t>(key.k) * in_elem);
+        const size_t c_batches = split_k ? 2ULL : 1ULL;
+        c_bytes = align256(c_batches * static_cast<size_t>(key.m) * static_cast<size_t>(key.n) * out_elem);
+        scratch_fits = a_bytes <= MAX_TUNE_SCRATCH_BYTES && b_bytes <= MAX_TUNE_SCRATCH_BYTES &&
+            c_bytes <= MAX_TUNE_SCRATCH_BYTES && (a_bytes + b_bytes + c_bytes) > 0 &&
+            (a_bytes + b_bytes + c_bytes) <= MAX_TUNE_SCRATCH_BYTES;
+    }
+    bool want_tune = !has_bias && scratch_fits && key.m >= 128 && ops >= (1LL << 26);
+    if (want_tune && owner_stream != nullptr) {
+        hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(owner_stream, &cap_st) != hipSuccess ||
+            cap_st != hipStreamCaptureStatusNone) {
+            want_tune = false;
+        }
+    }
+
+    constexpr int MAX_HEURS = 16;
+    const int req = want_tune ? MAX_HEURS : 1;
+    hipblasLtMatmulHeuristicResult_t heurs[MAX_HEURS]{};
+    int returned = 0;
+    check_cublas(hipblasLtMatmulAlgoGetHeuristic(
+        lt, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+        pref, req, heurs, &returned), "GetHeuristic");
+    returned = std::min(returned, req);
+
+    int valid_idx[MAX_HEURS];
+    int num_valid = 0;
+    size_t max_ws = 0;
+    for (int i = 0; i < returned; ++i) {
+        if (heurs[i].state == HIPBLAS_STATUS_SUCCESS && heurs[i].workspaceSize <= workspace) {
+            valid_idx[num_valid++] = i;
+            max_ws = std::max(max_ws, heurs[i].workspaceSize);
+        }
+    }
+    if (num_valid == 0) {
+        throw std::runtime_error("cublasLt found no heuristic algorithm for dense GEMM");
+    }
+
+    hipblasLtMatmulAlgo_t best_algo = heurs[valid_idx[0]].algo;
+    if (!want_tune || num_valid <= 1) {
+        return best_algo;
+    }
+
+    const size_t ws_bytes = align256(max_ws);
+    if (ws_bytes > MAX_TUNE_SCRATCH_BYTES || (a_bytes + b_bytes + c_bytes + ws_bytes) > MAX_TUNE_SCRATCH_BYTES) {
+        return best_algo;
+    }
+    const size_t total_bytes = a_bytes + b_bytes + c_bytes + ws_bytes;
+
+    // Drain only the caller's compute stream (never hipDeviceSynchronize()) so
+    // in-flight compute kernels do not contend with candidate timing while
+    // keeping concurrent H2D transfer streams overlapped. Propagate any error.
+    if (owner_stream != nullptr) {
+        check_cuda(hipStreamSynchronize(owner_stream), "synchronize GEMM owner stream");
+    }
+
+    struct TuneResources {
+        hipStreamCaptureMode saved_mode = hipStreamCaptureModeGlobal;
+        bool mode_swapped = false;
+        void* scratch = nullptr;
+        hipStream_t stream = nullptr;
+        hipEvent_t e0 = nullptr;
+        hipEvent_t e1 = nullptr;
+
+        ~TuneResources() {
+            if (scratch && stream) (void)hipFreeAsync(scratch, stream);
+            if (stream) (void)hipStreamSynchronize(stream);
+            if (e1) (void)hipEventDestroy(e1);
+            if (e0) (void)hipEventDestroy(e0);
+            if (stream) (void)hipStreamDestroy(stream);
+            if (mode_swapped) (void)hipThreadExchangeStreamCaptureMode(&saved_mode);
+        }
+    } res;
+
+    auto clear_if_err = [](hipError_t rc) noexcept {
+        if (rc != hipSuccess && hipPeekAtLastError() == rc) {
+            (void)hipGetLastError();
+        }
+    };
+
+    res.saved_mode = hipStreamCaptureModeRelaxed;
+    if (hipThreadExchangeStreamCaptureMode(&res.saved_mode) == hipSuccess) {
+        res.mode_swapped = true;
+    }
+
+    hipError_t rc = hipStreamCreateWithFlags(&res.stream, hipStreamNonBlocking);
+    if (rc != hipSuccess ||
+        (rc = hipMallocAsync(&res.scratch, total_bytes, res.stream)) != hipSuccess ||
+        (rc = hipEventCreate(&res.e0)) != hipSuccess ||
+        (rc = hipEventCreate(&res.e1)) != hipSuccess ||
+        (rc = hipMemsetAsync(res.scratch, 0, total_bytes, res.stream)) != hipSuccess) {
+        clear_if_err(rc);
+        return best_algo;
+    }
+
+    auto* base = static_cast<uint8_t*>(res.scratch);
+    void* a_ptr = base;
+    void* b_ptr = base + a_bytes;
+    void* c_ptr = base + a_bytes + b_bytes;
+    void* ws_ptr = max_ws > 0 ? (base + a_bytes + b_bytes + c_bytes) : nullptr;
+
+    const int32_t alpha_i = 1;
+    const int32_t beta_i = key.accum ? 1 : 0;
+    const float alpha_f = 1.0f;
+    const float beta_f = key.accum ? 1.0f : 0.0f;
+    const void* alpha_ptr = int8 ? static_cast<const void*>(&alpha_i) : static_cast<const void*>(&alpha_f);
+    const void* beta_ptr = int8 ? static_cast<const void*>(&beta_i) : static_cast<const void*>(&beta_f);
+
+    constexpr int TUNE_ITERS = 3;
+    float best_ms = 1e30f;
+    for (int vi = 0; vi < num_valid; ++vi) {
+        const auto& cand = heurs[valid_idx[vi]];
+        auto run_once = [&]() {
+            return hipblasLtMatmul(
+                lt, plan.op_desc, alpha_ptr,
+                a_ptr, plan.a_desc, b_ptr, plan.b_desc, beta_ptr,
+                c_ptr, plan.c_desc, c_ptr, plan.c_desc,
+                &cand.algo, ws_ptr, max_ws, res.stream);
+        };
+        if (run_once() != HIPBLAS_STATUS_SUCCESS) {
+            (void)hipGetLastError();
+            continue;
+        }
+        if ((rc = hipStreamSynchronize(res.stream)) != hipSuccess ||
+            (rc = hipEventRecord(res.e0, res.stream)) != hipSuccess) {
+            clear_if_err(rc);
+            break;
+        }
+        bool ok = true;
+        for (int it = 0; it < TUNE_ITERS; ++it) {
+            if (run_once() != HIPBLAS_STATUS_SUCCESS) {
+                (void)hipGetLastError();
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) continue;
+        if ((rc = hipEventRecord(res.e1, res.stream)) != hipSuccess ||
+            (rc = hipEventSynchronize(res.e1)) != hipSuccess) {
+            clear_if_err(rc);
+            break;
+        }
+        float ms = 0.0f;
+        if (hipEventElapsedTime(&ms, res.e0, res.e1) == hipSuccess && ms > 0.0f && ms < best_ms) {
+            best_ms = ms;
+            best_algo = cand.algo;
+        }
+    }
+    return best_algo;
+}
+#else
 using GemmCache = std::unordered_map<GemmKey, GemmPlan, GemmKeyHash>;
+#endif
 
 const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspace,
                            cudaDataType_t dtype, const GemmKey& key, const void* bias = nullptr) {
@@ -332,6 +532,9 @@ const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspa
             pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &mask, sizeof(mask)), "PrefReduction");
 #endif
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    plan.algo = select_rocm_gemm_algo(lt, cache.owner_stream, plan, pref, workspace, dtype, output_type, key, bias != nullptr);
+#else
     cublasLtMatmulHeuristicResult_t best{};
     int returned = 0;
     check_cublas(cublasLtMatmulAlgoGetHeuristic(
@@ -341,6 +544,7 @@ const GemmPlan& dense_plan(GemmCache& cache, cublasLtHandle_t lt, size_t workspa
         throw std::runtime_error("cublasLt found no heuristic algorithm for dense GEMM");
     }
     plan.algo = best.algo;
+#endif
     return cache.emplace(key, std::move(plan)).first->second;
 }
 
@@ -5465,6 +5669,9 @@ int32_t perfuse_cuda_create(const PerfuseCudaModelConfig* cfg, uint64_t* out_han
         auto state = std::make_unique<Qwen3CudaState>();
         state->cfg = *cfg;
         check_cuda(cudaStreamCreateWithFlags(&state->stream, cudaStreamNonBlocking), "cudaStreamCreateWithFlags");
+#if defined(__HIP_PLATFORM_AMD__)
+        state->gemm_cache.owner_stream = state->stream;
+#endif
         check_cuda(cudaStreamCreateWithFlags(&state->copy_stream, cudaStreamNonBlocking), "create copy stream");
         check_cublas(cublasLtCreate(&state->lt_handle), "cublasLtCreate");
         *out_handle = reinterpret_cast<uint64_t>(state.release());
