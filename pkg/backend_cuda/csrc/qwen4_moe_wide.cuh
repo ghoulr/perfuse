@@ -457,6 +457,16 @@ inline bool launch_moe_wide_routed_experts(
     float* out,
     int T, int H, int MOE_I, int E, int K
 ) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // Fall back to <=8-row 0-spill moe_small chunks on ROCm: wide BM=16
+    // suffers severe VGPR spills and ldmatrix emulation overhead at T=16..32.
+    (void)stream; (void)x; (void)topk_idx; (void)topk_w;
+    (void)gate_ptrs; (void)up_ptrs; (void)down_ptrs;
+    (void)scratch; (void)partial; (void)partial_bytes;
+    (void)x_rot_d; (void)down_out; (void)out;
+    (void)T; (void)H; (void)MOE_I; (void)E; (void)K;
+    return false;
+#else
     constexpr size_t need = size_t(MOE_WIDE_ROUTES) * 512 * 2 * 8 * sizeof(float);
     if (T < 1 || T > MOE_WIDE_ROWS || H != 2048 || MOE_I != 512 || E != 256 || K != MOE_WIDE_K ||
         partial_bytes < need || !wide_experts_supported(gate_ptrs, up_ptrs, down_ptrs)) return false;
@@ -484,6 +494,7 @@ inline bool launch_moe_wide_routed_experts(
         down_out, topk_w, out, T, 0, K, H, 0, H);
     check_cuda(cudaGetLastError(), "moe_grouped_weighted_reduce_kernel");
     return true;
+#endif
 }
 
 } // namespace qwen4

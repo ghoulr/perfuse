@@ -72,7 +72,11 @@ void project_large(const fp16* __restrict__ rotated, const uint32_t* __restrict_
     for (int step = 0; step < steps; ++step) {
         const int cur = step & 1;
         if (step + 1 < steps) load(cur ^ 1, first + (step + 1) * 4);
+#if defined(__HIP_PLATFORM_AMD__)
+        #pragma unroll 1
+#else
         #pragma unroll
+#endif
         for (int k = 0; k < 4; ++k) {
             uint32_t a[MT][4];
             #pragma unroll
