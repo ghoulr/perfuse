@@ -38,10 +38,15 @@ void project_large(const fp16* __restrict__ rotated, const uint32_t* __restrict_
     const int first = blockIdx.z * (inputs / Splits / 16);
     const int steps = inputs / Splits / 64;
     const int stride = (outputs / 16) * STEP;
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr int PIPE_STAGES = 1;
+#else
+    constexpr int PIPE_STAGES = 2;
+#endif
     alignas(16) __shared__ union {
         struct {
-            fp16 a[2][MaxRows][64];
-            uint32_t tr[2][4][WORDS];
+            fp16 a[PIPE_STAGES][MaxRows][64];
+            uint32_t tr[PIPE_STAGES][4][WORDS];
         } pipe;
         float c[Splits == 1 ? MaxRows : 1][136];
     } smem;
@@ -64,6 +69,62 @@ void project_large(const fp16* __restrict__ rotated, const uint32_t* __restrict_
         prefill::cp_async_commit();
     };
 
+#if defined(__HIP_PLATFORM_AMD__)
+    qwen4::amd_wmma::F32x8 sum_w[MT][2] = {};
+    const int r16 = lane & 15;
+    #pragma unroll 1
+    for (int step = 0; step < steps; ++step) {
+        load(0, first + step * 4);
+        __syncthreads();
+        #pragma unroll 1
+        for (int k = 0; k < 4; ++k) {
+            qwen4::amd_wmma::F16x16 a_frag[MT];
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                const int r = m * 16 + r16;
+                a_frag[m] = qwen4::amd_wmma::load_f16(
+                    &smem.pipe.a[0][r][swizzle_a64(r, k * 2)],
+                    &smem.pipe.a[0][r][swizzle_a64(r, k * 2 + 1)]);
+            }
+            #pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                const auto* tr = &smem.pipe.tr[0][k][(warp * 2 + n) * STEP];
+                uint32_t b[4];
+                decode_mul1_dense_smem<Rate>(tr, lane, b);
+                const qwen4::amd_wmma::F16x16 bf =
+                    qwen4::amd_wmma::pack_mul1_b16(b[0], b[1], b[2], b[3], lane);
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    sum_w[m][n] = qwen4::amd_wmma::mma_exact(a_frag[m], bf, sum_w[m][n]);
+                }
+            }
+        }
+        if (step + 1 < steps) {
+            __syncthreads();
+        }
+    }
+
+    if constexpr (Splits == 1) __syncthreads();
+    const int col_off = qwen4::amd_wmma::acc_col(lane);
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const int c = (warp * 2 + n) * 16 + col_off;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int r = m * 16 + qwen4::amd_wmma::acc_row(lane, i);
+                if (r >= rows) continue;
+                if constexpr (Splits == 1) {
+                    smem.c[r][c] = sum_w[m][n][i];
+                } else {
+                    const size_t off = ((size_t(blockIdx.x) * rows + r) * Splits + blockIdx.z) * 128 + c;
+                    __stcg(partial + off, 0.0f + sum_w[m][n][i]);
+                }
+            }
+        }
+    }
+#else
     float sum[MT][2][2][4] = {};
     load(0, first);
     prefill::cp_async_wait<0>();
@@ -72,11 +133,7 @@ void project_large(const fp16* __restrict__ rotated, const uint32_t* __restrict_
     for (int step = 0; step < steps; ++step) {
         const int cur = step & 1;
         if (step + 1 < steps) load(cur ^ 1, first + (step + 1) * 4);
-#if defined(__HIP_PLATFORM_AMD__)
-        #pragma unroll 1
-#else
         #pragma unroll
-#endif
         for (int k = 0; k < 4; ++k) {
             uint32_t a[MT][4];
             #pragma unroll
@@ -127,6 +184,7 @@ void project_large(const fp16* __restrict__ rotated, const uint32_t* __restrict_
             }
         }
     }
+#endif
     if constexpr (Splits == 1) {
         __syncthreads();
         const int col = blockIdx.x * 128 + lane * 4;
@@ -186,6 +244,58 @@ void project_small(const fp16* __restrict__ x, Product product,
     }
     __syncthreads();
 
+#if defined(__HIP_PLATFORM_AMD__)
+    qwen4::amd_wmma::F32x8 sum_w[MT] = {};
+    const int r16 = lane & 15;
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        uint32_t b[4];
+        decode_raw3<Rate>(raw[j], lane, b);
+        const qwen4::amd_wmma::F16x16 b_frag =
+            qwen4::amd_wmma::pack_mul1_b16(b[0], b[1], b[2], b[3], lane);
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const int r = m * 16 + r16;
+            const qwen4::amd_wmma::F16x16 a_frag = qwen4::amd_wmma::load_f16(
+                &smem.x[r][swizzle_a64(r, wk * 4 + j * 2)],
+                &smem.x[r][swizzle_a64(r, wk * 4 + j * 2 + 1)]);
+            sum_w[m] = qwen4::amd_wmma::mma_exact(a_frag, b_frag, sum_w[m]);
+        }
+    }
+    __syncthreads();
+    const int c = wn * 16 + qwen4::amd_wmma::acc_col(lane);
+    if (wk) {
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int r = m * 16 + qwen4::amd_wmma::acc_row(lane, i);
+                if (r < rows) smem.c[wk - 1][r][c] = sum_w[m][i];
+            }
+        }
+    }
+    __syncthreads();
+    if (!wk) {
+        const int col = blockIdx.x * 32 + c;
+        const int g128 = col >> 7;
+        const int local = col & 127;
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int r = m * 16 + qwen4::amd_wmma::acc_row(lane, i);
+                if (r >= rows) continue;
+                float v = 0.0f + sum_w[m][i];
+                #pragma unroll
+                for (int w = 0; w < 3; ++w) {
+                    v += smem.c[w][r][c];
+                }
+                const size_t off = ((size_t(g128) * rows + r) * Splits + k) * 128 + local;
+                __stcg(partial + off, v);
+            }
+        }
+    }
+#else
     float sum[MT][2][4] = {};
     #pragma unroll
     for (int j = 0; j < 2; ++j) {
@@ -230,6 +340,7 @@ void project_small(const fp16* __restrict__ x, Product product,
     if (wk) store_fragments();
     __syncthreads();
     if (!wk) store_fragments();
+#endif
 }
 
 template<int Rate, int Splits, bool Small, int MaxRows, class Out>
