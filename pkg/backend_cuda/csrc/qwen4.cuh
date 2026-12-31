@@ -859,7 +859,137 @@ __global__ void gdn_ba_gate_mma_kernel(
     float* __restrict__ out_g,        // [T, NV]
     int T, int H, int NV
 ) {
-#if defined(__HIP_PLATFORM_AMD__) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
+#if defined(__HIP_PLATFORM_AMD__)
+    // Native RDNA 3.5 wave32 16x16x16 WMMA dual-projection gate.
+    // Stages coalesced [BM, BK] tiles of x in LDS (XOR-swizzled for conflict-free
+    // WMMA A loads) to avoid 4 KiB power-of-2 row-stride cache thrashing, while
+    // keeping KW=8 split-K order + mma_exact bit-exact with the reference path.
+    constexpr int BM = MT_TILES * 16;
+    constexpr int NH_TILE = 16;
+    constexpr int BK = (MT_TILES == 1) ? 1024 : 512;
+    constexpr int KW = 8;
+    const int h0 = static_cast<int>(blockIdx.x) * NH_TILE;
+    const int t0 = static_cast<int>(blockIdx.y + blockIdx.z * gridDim.y) * BM;
+    const int tid = threadIdx.x;
+    const int kw = tid >> 5;
+    const int lane = tid & 31;
+    const int r16 = lane & 15;
+
+    auto swiz8 = [](int r, int c) { return c ^ ((r & 7) << 3); };
+
+    alignas(16) __shared__ union {
+        fp16 x[BM][BK];             // 32 KiB (2 CTAs/CU)
+        float red[KW][BM][NH_TILE]; // 8 KiB (MT=1) or 16 KiB (MT=2)
+    } smem;
+
+    amd_wmma::F32x8 acc_b[MT_TILES];
+    amd_wmma::F32x8 acc_a[MT_TILES];
+    #pragma unroll
+    for (int mt = 0; mt < MT_TILES; ++mt) {
+        acc_b[mt] = {};
+        acc_a[mt] = {};
+    }
+
+    const int hv_lane = h0 + r16;
+    const bool valid_h = (hv_lane < NV);
+    const fp16* br = valid_h ? (w_b + static_cast<size_t>(hv_lane) * H) : nullptr;
+    const fp16* ar = valid_h ? (w_a + static_cast<size_t>(hv_lane) * H) : nullptr;
+
+    constexpr int U4_PER_ROW = BK / 8;
+    constexpr int TOTAL_U4 = BM * U4_PER_ROW;
+    const amd_wmma::F16x16 zero_f16 = {};
+
+    for (int k_blk = 0; k_blk < H; k_blk += BK) {
+        #pragma unroll 1
+        for (int idx = tid; idx < TOTAL_U4; idx += 256) {
+            const int r = idx / U4_PER_ROW;
+            const int c8 = (idx % U4_PER_ROW) * 8;
+            const int row = t0 + r;
+            *reinterpret_cast<uint4*>(&smem.x[r][swiz8(r, c8)]) =
+                (row < T && k_blk + c8 < H)
+                    ? *reinterpret_cast<const uint4*>(x + static_cast<size_t>(row) * H + k_blk + c8)
+                    : make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
+
+        #pragma unroll 1
+        for (int ks = 0; ks < BK; ks += KW * 16) {
+            const int k_local = ks + kw * 16;
+            const int k0 = k_blk + k_local;
+            if (k0 < H) {
+                const int sc0 = swiz8(r16, k_local);
+                const int sc1 = swiz8(r16, k_local + 8);
+                amd_wmma::F16x16 ax[MT_TILES];
+                #pragma unroll
+                for (int mt = 0; mt < MT_TILES; ++mt) {
+                    const int xr = mt * 16 + r16;
+                    ax[mt] = amd_wmma::load_f16(&smem.x[xr][sc0], &smem.x[xr][sc1]);
+                }
+
+                const amd_wmma::F16x16 bb = valid_h ? amd_wmma::load_f16_32b(br + k0) : zero_f16;
+                #pragma unroll
+                for (int mt = 0; mt < MT_TILES; ++mt) {
+                    acc_b[mt] = amd_wmma::mma_exact(ax[mt], bb, acc_b[mt]);
+                }
+
+                const amd_wmma::F16x16 ba = valid_h ? amd_wmma::load_f16_32b(ar + k0) : zero_f16;
+                #pragma unroll
+                for (int mt = 0; mt < MT_TILES; ++mt) {
+                    acc_a[mt] = amd_wmma::mma_exact(ax[mt], ba, acc_a[mt]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const int col_local = amd_wmma::acc_col(lane);
+    constexpr int TOTAL = BM * NH_TILE;
+
+    #pragma unroll
+    for (int mt = 0; mt < MT_TILES; ++mt) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            smem.red[kw][mt * 16 + amd_wmma::acc_row(lane, i)][col_local] = acc_b[mt][i];
+        }
+    }
+    __syncthreads();
+    for (int idx = tid; idx < TOTAL; idx += KW * 32) {
+        const int m = idx >> 4;
+        const int n = idx & 15;
+        const int t = t0 + m;
+        const int hv = h0 + n;
+        if (t < T && hv < NV) {
+            float sb = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < KW; ++w) sb += smem.red[w][m][n];
+            out_beta[static_cast<size_t>(t) * NV + hv] = 1.0f / (1.0f + expf(-sb));
+        }
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int mt = 0; mt < MT_TILES; ++mt) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            smem.red[kw][mt * 16 + amd_wmma::acc_row(lane, i)][col_local] = acc_a[mt][i];
+        }
+    }
+    __syncthreads();
+    for (int idx = tid; idx < TOTAL; idx += KW * 32) {
+        const int m = idx >> 4;
+        const int n = idx & 15;
+        const int t = t0 + m;
+        const int hv = h0 + n;
+        if (t < T && hv < NV) {
+            float sa = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < KW; ++w) sa += smem.red[w][m][n];
+            const float x_sp = sa + __half2float(dt_bias[hv]);
+            const float sp = x_sp > 20.0f ? x_sp : log1pf(expf(x_sp));
+            out_g[static_cast<size_t>(t) * NV + hv] = -sp * expf(__half2float(a_log[hv]));
+        }
+    }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int BM = MT_TILES * 16;
     constexpr int NH_TILE = 8;
     constexpr int KW = 8;
@@ -1001,6 +1131,22 @@ inline void launch_gdn_ba_gate(
         check_cuda(cudaGetLastError(), "gdn_ba_gate_split_kernel");
         return;
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(x) & 15) == 0) &&
+        ((reinterpret_cast<uintptr_t>(w_b) & 15) == 0) &&
+        ((reinterpret_cast<uintptr_t>(w_a) & 15) == 0);
+    // Keep the original reduction order on short prompts, where MMA saves little time.
+    if (T >= 128 && (H & 15) == 0 && aligned && gdn_ba_gate_mma_supported()) {
+        const int n_blocks = (NV + 15) / 16;
+        const int m_blocks = (T + 15) / 16;
+        const dim3 grid(n_blocks, std::min(m_blocks, 65535), (m_blocks + 65534) / 65535);
+        gdn_ba_gate_mma_kernel<1><<<grid, 256, 0, stream>>>(
+            x, w_b, w_a, dt_bias, a_log, out_beta, out_g, T, H, NV);
+        check_cuda(cudaGetLastError(), "gdn_ba_gate_mma_kernel<1>");
+        return;
+    }
+#else
     const bool aligned4 =
         ((reinterpret_cast<uintptr_t>(x) & 3) == 0) &&
         ((reinterpret_cast<uintptr_t>(w_b) & 3) == 0) &&
@@ -1019,6 +1165,7 @@ inline void launch_gdn_ba_gate(
         }
         return;
     }
+#endif
     gdn_ba_gate_kernel<<<dim3(T, NV), 256, 0, stream>>>(
         x, w_b, w_a, dt_bias, a_log, out_beta, out_g, H, NV);
     check_cuda(cudaGetLastError(), "gdn_ba_gate_kernel");

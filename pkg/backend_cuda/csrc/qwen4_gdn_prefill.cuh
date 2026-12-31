@@ -310,8 +310,10 @@ __device__ __forceinline__ void build_chunks_device(
 }
 
 // L2-normalizes Q (scaled by 1/sqrt(128)) and K in FP32, storing compact FP16 for MMA.
-// Block (0, 0) also builds chunk_meta / seq_chunk_starts concurrently to avoid a separate launch.
-// Grid: ((T + 3) / 4, NK), Block: 256 (8 warps = 4 tokens x {Q, K}).
+// Block (0, 0, 0) also builds chunk_meta / seq_chunk_starts concurrently to avoid a separate launch.
+// CUDA Grid: ((T + 3) / 4, NK), Block: 256 (8 warps = 4 tokens x {Q, K}).
+// HIP Grid: ((NK + 3) / 4, min(T, 65535), ceil(T / 65535)), Block: 256 (4 heads x {Q, K} of 1 token)
+// to keep head accesses contiguous per token and avoid 16 KiB power-of-2 DRAM/MALL set conflicts.
 __global__ void gdn_qk_norm_d128_fp16_kernel(
     const fp16* __restrict__ qkv, // [T, 2*NK*128 + NV*128]
     fp16* __restrict__ q_norm,    // [T, NK, 128]
@@ -321,6 +323,18 @@ __global__ void gdn_qk_norm_d128_fp16_kernel(
     int32_t* __restrict__ seq_chunk_starts,
     int T, int num_seqs, int max_chunks, int NK, int NV
 ) {
+#if defined(__HIP_PLATFORM_AMD__)
+    if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0) {
+        build_chunks_device(query_starts, chunk_meta, seq_chunk_starts, num_seqs, max_chunks);
+    }
+
+    const int wid = threadIdx.x >> 5; // 0..7
+    const int lane = threadIdx.x & 31;
+    const int hk = static_cast<int>(blockIdx.x) * 4 + (wid >> 1);
+    const int t = static_cast<int>(blockIdx.y + blockIdx.z * gridDim.y);
+    if (hk >= NK || t >= T) return;
+    const int is_k = wid & 1;
+#else
     if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
         build_chunks_device(query_starts, chunk_meta, seq_chunk_starts, num_seqs, max_chunks);
     }
@@ -331,6 +345,7 @@ __global__ void gdn_qk_norm_d128_fp16_kernel(
     if (t >= T) return;
     const int is_k = wid & 1;
     const int hk = blockIdx.y;
+#endif
 
     const int k_dim = NK * HEAD_DIM;
     const int qkv_stride = 2 * k_dim + NV * HEAD_DIM;
@@ -379,9 +394,14 @@ __global__ void gdn_chunk_prep_d128_fp16_kernel(
     fp16* __restrict__ u_win,           // [win_chunks, NV, 64, 128]
     int c_begin, int NK, int NV
 ) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const int hv = blockIdx.x;
+    const int lci = blockIdx.y;
+#else
     const int lci = blockIdx.x;
-    const int ci = c_begin + lci;
     const int hv = blockIdx.y;
+#endif
+    const int ci = c_begin + lci;
     const ChunkMeta cm = chunk_meta[ci];
     if (cm.len <= 0) return;
 
@@ -1606,7 +1626,12 @@ inline cudaError_t launch_chunk_scan_d128(
 ) {
     const int max_chunks = static_cast<int>(max_chunk_count(T, num_seqs));
 
+#if defined(__HIP_PLATFORM_AMD__)
+    const dim3 qk_grid((NK + 3) / 4, std::min(T, 65535), (T + 65534) / 65535);
+    gdn_qk_norm_d128_fp16_kernel<<<qk_grid, 256, 0, stream>>>(
+#else
     gdn_qk_norm_d128_fp16_kernel<<<dim3((T + 3) / 4, NK), 256, 0, stream>>>(
+#endif
         qkv, scratch.q_norm, scratch.k_norm,
         query_starts, scratch.chunk_meta, scratch.seq_chunk_starts,
         T, num_seqs, max_chunks, NK, NV);
@@ -1617,7 +1642,12 @@ inline cudaError_t launch_chunk_scan_d128(
         const int win = std::min(CHUNK_WINDOW, max_chunks - c_begin);
         const int c_end = c_begin + win;
 
+#if defined(__HIP_PLATFORM_AMD__)
+        // Dispatch head-major per chunk so adjacent CUs share q_norm/k_norm and coalesce V/output writes.
+        gdn_chunk_prep_d128_fp16_kernel<<<dim3(NV, win), 256, 0, stream>>>(
+#else
         gdn_chunk_prep_d128_fp16_kernel<<<dim3(win, NV), 256, 0, stream>>>(
+#endif
             qkv,
             scratch.q_norm,
             scratch.k_norm,
